@@ -30,6 +30,8 @@ vi.mock('../log/logger', () => ({
 }));
 
 import type { RaceEvent, RaceGroup, RaceRoleConfigs } from '@shared/race';
+import { toPersistedRaceGroup } from '@shared/raceReducer';
+import type { SteerCancelResult } from '@shared/types';
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 
 const dirs: string[] = [];
@@ -64,6 +66,8 @@ interface Harness {
   spawns: RaceSpawnSpec[];
   cancels: string[];
   steers: Array<{ sessionId: string; text: string; attachments?: string[] }>;
+  steerMessages: Array<{ sessionId: string; text: string; attachments?: string[]; messageId?: string }>;
+  cancelSteers: Array<{ sessionId: string; messageId: string }>;
   emits: Array<{ raceId: string; event: RaceEvent }>;
   /** 让挂住的回合交卷（stopReason 缺省 end_turn），阶段链随之继续。 */
   endTurn(sessionId: string, stopReason?: string): void;
@@ -78,6 +82,9 @@ function makeHarness(opts: {
   hold?: string[];
   steer?: boolean | 'absent';
   canned?: Record<string, string>;
+  cancelResult?: SteerCancelResult | ((sessionId: string, messageId: string) => SteerCancelResult);
+  steerCaps?: { confirmable: boolean; cancellable: boolean };
+  hasEcho?: boolean;
 } = {}): Harness {
   const listeners = new Map<string, TurnEnded>();
   const held = new Set(opts.hold ?? []);
@@ -86,6 +93,8 @@ function makeHarness(opts: {
   const spawns: RaceSpawnSpec[] = [];
   const cancels: string[] = [];
   const steers: Harness['steers'] = [];
+  const steerMessages: Harness['steerMessages'] = [];
+  const cancelSteers: Harness['cancelSteers'] = [];
   const emits: Harness['emits'] = [];
   let seq = 0;
   const host: RaceSessionHost = {
@@ -112,11 +121,20 @@ function makeHarness(opts: {
       emits.push({ raceId, event });
     },
     persist: () => undefined,
+    ...(opts.steerCaps ? { steerCapabilities: () => opts.steerCaps! } : {}),
+    ...(opts.hasEcho !== undefined ? { hasMessageEcho: () => opts.hasEcho! } : {}),
+    cancelSteer: async (sessionId, messageId) => {
+      cancelSteers.push({ sessionId, messageId });
+      return typeof opts.cancelResult === 'function'
+        ? opts.cancelResult(sessionId, messageId)
+        : (opts.cancelResult ?? 'cancelled');
+    },
   };
   const mode = opts.steer ?? true;
   if (mode !== 'absent') {
-    host.steer = async (sessionId, text, attachments) => {
+    host.steer = async (sessionId, text, attachments, messageId) => {
       steers.push({ sessionId, text, attachments });
+      steerMessages.push({ sessionId, text, attachments, messageId });
       return mode;
     };
   }
@@ -126,6 +144,8 @@ function makeHarness(opts: {
     spawns,
     cancels,
     steers,
+    steerMessages,
+    cancelSteers,
     emits,
     endTurn: (sessionId, stopReason = 'end_turn') => {
       listeners.get(sessionId)?.(stopReason, undefined, false, undefined);
@@ -184,11 +204,10 @@ describe('赛马 sendSteering · 受理路径', () => {
     expect(h.steers).toEqual([
       { sessionId: BUILDER_SID, text: '先把空态补上', attachments: ['/tmp/shot-a.png'] },
     ]);
-    // 不打断（无 cancelTurn）、不重发（无第二个 prompt）、不发任何 race 事件
-    // —— 回显由 SessionManager 在引擎受理后补，编排器不许抢跑。
+    // 不打断（无 cancelTurn）、不重发（无第二个 prompt）、不发假回显事件（仅同步 pendingSteers 等待列表）。
     expect(h.cancels).toEqual([]);
     expect(h.prompts).toHaveLength(promptsBefore);
-    expect(h.emits).toHaveLength(emitsBefore);
+    expect(h.emits.slice(emitsBefore).map((e) => e.event.type)).toEqual(['race.steerPending']);
   });
 
   it('T2 仅图片（空白文本）放行；文本与图片皆空 → race_empty_steering 且引擎不被触碰', async () => {
@@ -299,5 +318,120 @@ describe('赛马 sendSteering · 拒绝路径（不假成功、不排队）', ()
       expect(h.prompts.every((p) => !p.text.includes('MARKER-未受理'))).toBe(true);
       expect(h.steers).toHaveLength(steer === 'absent' ? 0 : 1); // 拒绝后无自动重试
     }
+  });
+});
+
+describe('RaceOrchestrator · pendingSteers 瞬态等待队列生命周期', () => {
+  it('Q1 steer 受理入 accepted → user.echo 消解 → toPersistedRaceGroup 永不落盘', async () => {
+    const { h, g, orch } = await startLive({
+      hold: [BUILDER_SID],
+      steerCaps: { confirmable: true, cancellable: true },
+    });
+
+    await orch.sendSteering(g.id, BUILDER_SID, '补充边界检查', ['/tmp/a.png'], { clientId: 'c-1' });
+
+    expect(h.steerMessages[0]?.messageId).toBe('c-1');
+    expect(g.pendingSteers?.builder).toHaveLength(1);
+    expect(g.pendingSteers?.builder?.[0]).toMatchObject({
+      id: 'c-1',
+      sessionId: BUILDER_SID,
+      text: '补充边界检查',
+      attachmentCount: 1,
+      attachments: ['/tmp/a.png'],
+      status: 'accepted',
+      confirmable: true,
+      cancellable: true,
+    });
+    // 瞬态禁止落盘
+    expect((toPersistedRaceGroup(g) as RaceGroup).pendingSteers).toBeUndefined();
+
+    // 匹配 user.echo 到达：从 waiting 列表清走
+    orch.onSteerConsumed(BUILDER_SID, 'c-1');
+    expect(g.pendingSteers?.builder).toBeUndefined();
+    const lastEvt = h.emits[h.emits.length - 1]?.event;
+    expect(lastEvt).toEqual({ type: 'race.steerPending', role: 'builder', items: [] });
+  });
+
+  it('Q2 引擎退回 / 切换阶段 / 人工取消整场均将 accepted 转为 returned（含原因与附件保留）', async () => {
+    // 2a: engine 退回 + replaceSteerId 替换重发
+    const r1 = await startLive({ hold: [BUILDER_SID, AUDITOR_SID], canned: { [AUDITOR_SID]: PASS_AUDIT } });
+    await r1.orch.sendSteering(r1.g.id, BUILDER_SID, '第一次指令', ['/tmp/x.png'], { clientId: 'c-eng' });
+    r1.orch.onSteerReturned(BUILDER_SID, 'c-eng', 'engine');
+    expect(r1.g.pendingSteers?.builder?.[0]).toMatchObject({
+      id: 'c-eng',
+      status: 'returned',
+      returnReason: 'engine',
+      attachments: ['/tmp/x.png'],
+    });
+    expect(r1.orch.getPendingSteerAttachments(r1.g.id, 'builder', 'c-eng')).toEqual(['/tmp/x.png']);
+
+    // replaceSteerId 替换旧退回项
+    await r1.orch.sendSteering(r1.g.id, BUILDER_SID, '第二次指令', ['/tmp/x.png'], {
+      clientId: 'c-eng-2',
+      replaceSteerId: 'c-eng',
+    });
+    expect(r1.g.pendingSteers?.builder?.map((s) => s.id)).toEqual(['c-eng-2']);
+
+    // 2b: builder 结束进入 auditing → stage-changed 自动退回未读取的 accepted
+    r1.h.endTurn(BUILDER_SID);
+    await flush();
+    expect(r1.g.stage).toBe('auditing');
+    expect(r1.g.pendingSteers?.builder?.[0]).toMatchObject({
+      id: 'c-eng-2',
+      status: 'returned',
+      returnReason: 'stage-changed',
+    });
+
+    // 2c: auditor 挂着一条 accepted，停止单角色并交回 cancelled → halt.markInterrupted 转为 halted；另开一场 cancel → finish 转为 stage-changed
+    await r1.orch.sendSteering(r1.g.id, AUDITOR_SID, '等一下审计', [], { clientId: 'c-aud' });
+    r1.orch.stopRole(r1.g.id, 'auditor');
+    r1.h.endTurn(AUDITOR_SID, 'cancelled');
+    await flush();
+    expect(r1.g.pendingSteers?.auditor?.[0]).toMatchObject({
+      id: 'c-aud',
+      status: 'returned',
+      returnReason: 'halted',
+    });
+
+    const rCancel = await startLive({ hold: [AUDITOR_SID] }, { stage: 'auditing' });
+    await rCancel.orch.sendSteering(rCancel.g.id, AUDITOR_SID, '取消整场退回', [], { clientId: 'c-fin' });
+    rCancel.orch.cancel(rCancel.g.id);
+    expect(rCancel.g.pendingSteers?.auditor?.[0]).toMatchObject({
+      id: 'c-fin',
+      status: 'returned',
+      returnReason: 'stage-changed',
+    });
+  });
+
+  it('Q3 cancelSteering：cancelled 退回或移除，consumed 遵循契约 446 保持 accepted 不抢消；dismiss 仅清 returned', async () => {
+    const rCancelled = await startLive({
+      hold: [BUILDER_SID],
+      steerCaps: { confirmable: true, cancellable: true },
+      cancelResult: 'cancelled',
+    });
+    await rCancelled.orch.sendSteering(rCancelled.g.id, BUILDER_SID, '可撤回指令', [], { clientId: 'c-can' });
+    await expect(rCancelled.orch.cancelSteering(rCancelled.g.id, 'builder', 'c-can')).resolves.toBe('cancelled');
+    expect(rCancelled.h.cancelSteers).toEqual([{ sessionId: BUILDER_SID, messageId: 'c-can' }]);
+    expect(rCancelled.g.pendingSteers?.builder?.[0]).toMatchObject({
+      id: 'c-can',
+      status: 'returned',
+      returnReason: 'user',
+    });
+    // accepted 时不可 dismiss，returned 后可 dismiss
+    expect(rCancelled.orch.dismissSteering(rCancelled.g.id, 'builder', 'c-can')).toBe(true);
+    expect(rCancelled.g.pendingSteers?.builder).toBeUndefined();
+
+    // 契约 446：引擎回 'consumed' 时不提前把 waiting 标记成 consumed，等真 user.echo
+    const rConsumed = await startLive({
+      hold: [BUILDER_SID],
+      steerCaps: { confirmable: true, cancellable: true },
+      cancelResult: 'consumed',
+    });
+    await rConsumed.orch.sendSteering(rConsumed.g.id, BUILDER_SID, '已被引擎吞掉的指令', [], { clientId: 'c-con' });
+    expect(rConsumed.orch.dismissSteering(rConsumed.g.id, 'builder', 'c-con')).toBe(false);
+    await expect(rConsumed.orch.cancelSteering(rConsumed.g.id, 'builder', 'c-con')).resolves.toBe('consumed');
+    expect(rConsumed.g.pendingSteers?.builder?.[0]?.status).toBe('accepted');
+    rConsumed.orch.onSteerConsumed(BUILDER_SID, 'c-con');
+    expect(rConsumed.g.pendingSteers?.builder).toBeUndefined();
   });
 });

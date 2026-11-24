@@ -138,6 +138,33 @@ describe('赛马终局性质（outcome 盖章与硬终态）', () => {
     expect(raceOutcome(g)).toBe('undelivered');
   }, 60000);
 
+  it('T1b 默认修复回环上限为 5 轮：create() 缺省 maxRepairRounds=5，第 6 次审计仍失败才收口为 undelivered', async () => {
+    const auditablePlan = `${FINAL_PLAN}\n## 风险与回滚\n${'保持改动聚焦，确保单测与类型检查全量通过。'.repeat(12)}`;
+    const { host } = makeHarness({
+      'role-spawned-1': [{ transcript: 'A方案' }, { transcript: 'A反驳' }],
+      'role-spawned-2': [{ transcript: 'B方案' }, { transcript: 'B反驳' }],
+      'role-spawned-3': [{ transcript: auditablePlan }],
+      'role-spawned-4': [
+        { transcript: BUILD_DONE },
+        ...Array.from({ length: 5 }, () => ({ transcript: '已修复。\nREPAIR_DECISION: ACCEPT_ALL' })),
+      ],
+      'role-spawned-5': Array.from({ length: 6 }, () => ({ transcript: FAIL })),
+    });
+    const orch = new RaceOrchestrator(host);
+    const g = orch.create({ prompt: '把 X 改成 Y', cwd: 'D:/repo', roles: ROLES, preJudgeMode: 'off' });
+    expect(g.maxRepairRounds).toBe(5);
+    await flush();
+    orch.adoptStrategy(g.id, 'adoptA');
+    await flush();
+    orch.finalize(g.id);
+    await flush();
+
+    expect(g.stage).toBe('done');
+    expect(g.repairRound).toBe(5);
+    expect(g.outcome).toBe('undelivered');
+    expect(g.delivered).toBe(false);
+  }, 60000);
+
   it('T2 审计通过 → delivered；人工放行 → overridden（delivered 仍为 true）', async () => {
     const { host } = makeHarness({
       [AUDITOR_SID]: [{ transcript: PASS }],

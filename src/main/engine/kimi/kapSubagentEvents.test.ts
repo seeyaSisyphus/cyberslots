@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
+import { buildTranscriptMessages } from '@shared/subagentTranscript';
 import { TurnLifecycleKernel } from '../ir';
 import { KAP_MAIN_AGENT_ID, KapSubagentEvents, type KapSubagentEventsHost } from './kapSubagentEvents';
+import { displayViewCore } from './kapToolView';
 import type { TranscriptTask } from './kapTranscriptIngress';
 
 function createSubagentHarness() {
@@ -127,5 +129,70 @@ describe('KapSubagentEvents', () => {
           e.status === 'canceled',
       ),
     ).toBe(true);
+  });
+
+  it('★ 子代理同 toolCallId 二次 tool.call.started（裸名 → enriched）原地 patch 同 seq，不产重复幽灵 in_progress', () => {
+    const h = createSubagentHarness();
+    h.sub.onSubagentLifecycle('subagent.spawned', {
+      subagentId: 'sub-enrich',
+      subagentName: 'explore',
+      description: '审核阶段一行为契约',
+      swarmIndex: 0,
+    });
+    const view = h.sub.subagents.get('sub-enrich')!;
+    // 复用真实 displayViewCore 逻辑：覆盖 display.kind=command/file_io → execute/read
+    const hostWithDisplay = (h.sub as unknown as { host: KapSubagentEventsHost }).host;
+    hostWithDisplay.displayView = (d) => displayViewCore(d);
+
+    // 1. 裸 started（尚无 display / args）
+    h.sub.onSubagentStream('tool.call.started', { toolCallId: 'tc-1', name: 'Bash' }, view);
+    // 2. enriched started（display 与 args 就绪，同 toolCallId）
+    h.sub.onSubagentStream(
+      'tool.call.started',
+      {
+        toolCallId: 'tc-1',
+        name: 'Bash',
+        display: { kind: 'command', command: 'git diff' },
+        args: { command: 'git diff' },
+      },
+      view,
+    );
+    // 3. 意外的迟到裸帧不得把已 enriched 的条目降级回 Bash / other
+    h.sub.onSubagentStream('tool.call.started', { toolCallId: 'tc-1', name: 'Bash' }, view);
+    // 4. tool.result 收尾
+    h.sub.onSubagentStream(
+      'tool.result',
+      { toolCallId: 'tc-1', name: 'Bash', output: 'diff ok', isError: false },
+      view,
+    );
+
+    const tx = view.stream.transcript;
+    expect(tx.filter((e) => e.kind === 'tool_call')).toHaveLength(1);
+    expect(tx[0]).toMatchObject({
+      seq: 1,
+      kind: 'tool_call',
+      toolCallId: 'tc-1',
+      text: 'git diff',
+      toolName: 'Bash',
+      toolKind: 'execute',
+      input: '{"command":"git diff"}',
+    });
+    expect(tx[1]).toMatchObject({
+      seq: 2,
+      kind: 'tool_result',
+      toolCallId: 'tc-1',
+      output: 'diff ok',
+      ok: true,
+    });
+
+    const msgs = buildTranscriptMessages(tx, { closed: false });
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toMatchObject({
+      kind: 'tool_call',
+      title: 'git diff',
+      toolName: 'Bash',
+      toolKind: 'execute',
+      status: 'completed',
+    });
   });
 });

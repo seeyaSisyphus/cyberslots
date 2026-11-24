@@ -291,13 +291,27 @@ export class SubagentStream {
    * （codex/opencode 曾各写一份同款的「下标平移」补丁）。
    * 返回是否命中。
    */
-  patchTool(toolCallId: string, patch: { ok?: boolean; output?: string; text?: string; streaming?: boolean }): boolean {
-    const idx = this.entries.findIndex((e) => e.toolCallId === toolCallId);
+  patchTool(
+    toolCallId: string,
+    patch: {
+      ok?: boolean;
+      output?: string;
+      text?: string;
+      input?: string;
+      toolKind?: string;
+      toolName?: string;
+      streaming?: boolean;
+    },
+  ): boolean {
+    const idx = this.entries.findIndex((e) => e.kind === 'tool_call' && e.toolCallId === toolCallId);
     if (idx < 0) return false;
     const patched: SubagentTranscriptEntry = { ...this.entries[idx]! };
     if (patch.ok !== undefined) patched.ok = patch.ok;
     if (patch.output !== undefined) patched.output = patch.output; // 全文（调用方亦不再截断）
     if (patch.text !== undefined) patched.text = patch.text;
+    if (patch.input !== undefined) patched.input = patch.input;
+    if (patch.toolKind !== undefined) patched.toolKind = patch.toolKind;
+    if (patch.toolName !== undefined) patched.toolName = patch.toolName;
     if (patch.streaming !== undefined) patched.streaming = patch.streaming;
     this.entries[idx] = patched; // 写时复制（同上：不得追溯改写已下发的帧）
     // 修补的是历史条目（非 open 段）→ 立发，不等尾沿窗口。

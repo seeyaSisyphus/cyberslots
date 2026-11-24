@@ -1,5 +1,4 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Check } from 'lucide-react';
 import type { EngineId } from '@shared/types';
 import { engineLabel, isKnownEngineId } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
@@ -173,7 +172,6 @@ export function EnginePicker({
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center">{o.icon}</span>
               )}
               <span className="min-w-0 truncate">{o.label}</span>
-              {multi && active ? <Check size={12} className="shrink-0 text-accent" /> : null}
             </button>
           );
         })}

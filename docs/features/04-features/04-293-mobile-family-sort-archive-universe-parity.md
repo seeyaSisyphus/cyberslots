@@ -108,4 +108,32 @@ const visible = useMemo(
 
 ---
 
+## 6. 2026-11-25 追加：排序键收敛为三项 + 列表与分组共用一份家族排序快照（契约 682）
+
+### 6.1 背景与判据
+
+用户提请「手机端首页排序和桌面做成一样的，默认进行中优先。规则与选项统一」（选项层收口见 [04-334](04-334-mobile-home-filter-sheet-redesign.md) 的 2026-11-25 小节）。算法层原本还有两处与桌面不同口径：
+
+* 移动端排序键是 5 个（`updatedAt` / `updatedAtAsc` / `title` / `status` / `unread`），桌面只有 3 个（`status` / `updated` / `created`）；
+* 项目/工作区分组只在 `sortKey === 'title'` 时重排，`status` / 更新时间口径下继承「组的首次出现顺序」，在跑/在等的组不会像桌面那样顶到前排；同时列表与分组各自推导家族键（分组另起一份 `Math.min/max` 口径）。
+
+属**双端排序口径同源收口**（同一套家族排行榜，两台端各自维护了排序键表与分组次序规则）。
+
+### 6.2 改法（`mobile/src/components/sessionTree.tsx` / `mobile/src/pages/homeHelpers.ts`）
+
+* `SessionSortKey` 收敛为 `'status' | 'updated' | 'created'`；新增 `computeSessionSortData(universe, dispatching, raceSignals, bgRunning, derivedSignals)` 返回 `{ familyTimes, familyRanks, rankOf }` 快照，`sortSessionsWithData(list, key, data)` 只负责比较，`sortSessions(...)` 退化为「算一次快照 + 排一次」的薄封装；`HomePage` 用 `useMemo` 算一份 `sortData`，列表排序与 `groupSessions` 共用。
+* **三个排序键的同源规则**：`status` = 家族梯队升序 → 家族时间降序（排序键与桌面同为 `familyRank → familyTime`，不再叠自身 `updatedAt` 次级）；`updated` = 家族时间降序 → 自身 `updatedAt` 降序；`created` = 会话自身 `createdAt ?? updatedAt` 降序，**不做家族冒泡**（与桌面侧栏一致，避免「旧会话带新子代」在创建时间口径里被顶上去）。
+* **归档节点梯队**：`rankOf` 对 `archivedAt != null` 的节点恒返 `SESSION_STATUS_RANK.idle`，但仍留在 `universe` 中 —— 已归档子孙上的残留 `error / running / awaiting` 不得把活着的根抬进在途梯队，而未归档的活跃后代仍可沿 `parentId` 链穿透归档中间层冒泡（与契约 183 的全量宇宙同源要求一致）。
+* **分组同口径**：`groupSessions(sorted, workspaces, sortKey, chatLabel, emptyUniverse, sortData)` 用同一份快照算「组内最小家族梯队」与「组内最大家族时间」：`status` 按 `(minRank 升序, maxRecency 降序)`、`updated` 按 `maxRecency 降序`、`created` 沿用已按创建时间排好的首次出现顺序；空组仍追加在末尾。
+
+### 6.3 验证
+
+* `mobile/src/components/sessionTree.test.ts`：新增「创建时间按自身 `createdAt` 降序、不受子代/赛马冒泡影响」与「归档残态不抬升活根、未归档活跃后代仍可穿透」两例；既有「进行中优先 / 更新时间 / 赛马信号 / 后台任务 / 只向上冒泡」用例改为新排序键并全绿。
+* `mobile/src/pages/homeHelpers.test.ts`（新增文件）：分组四例 —— `status` 最小梯队 + 最大时间、归档残态不抬升分组、`updated` 忽略梯队只按时间且空组置尾、`created` 只按自身创建时间。
+* 定向 `npx vitest run mobile/src/components/sessionTree.test.ts mobile/src/components/HomeFilterSheet.test.tsx mobile/src/pages/homeHelpers.test.ts mobile/src/pages/HomePage.raceSort.test.tsx test/i18nParity.test.ts` → **5 文件 / 49 例全绿**；全套定向 25 文件 / 186 例全绿；`typecheck:mobile` / `typecheck:tests` 与 `hooks-guard` / `ui-guard` / `check-reuse` / `oxlint` 通过。按契约 417 **未跑全量**。
+* **待用户实测**：手机端首页默认态为「进行中优先」，在跑/待审批的会话及其所属项目组排在空闲家族之前；切「创建时间」时旧会话即使子代刚活动过也不会被顶上来。
+
+---
+
+
 > [← 返回功能列表总指引](../index.md)

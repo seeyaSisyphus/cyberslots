@@ -267,8 +267,8 @@ describe('tuneableRolesForStage（按环节可调角色真源）', () => {
     expect(tuneableRolesForStage('rebuttal')).toEqual(['racerA', 'racerB', 'racerC']);
   });
 
-  it('裁判融合 → 参赛选手 + 裁判（选手用于「重跑规划」前置调整）', () => {
-    expect(tuneableRolesForStage('judging')).toEqual(['racerA', 'racerB', 'racerC', 'judge']);
+  it('裁判融合 → 参赛选手 + 初审 + 裁判（选手用于「重跑规划」前置调整）', () => {
+    expect(tuneableRolesForStage('judging')).toEqual(['racerA', 'racerB', 'racerC', 'preJudge', 'judge']);
   });
 
   it('执行 → 执行者；独立审计 → 审计', () => {
@@ -283,7 +283,7 @@ describe('tuneableRolesForStage（按环节可调角色真源）', () => {
 
   it('已剔除选手不出现在选手环节（与编排器一致）', () => {
     expect(tuneableRolesForStage('planning', ['racerB'])).toEqual(['racerA', 'racerC']);
-    expect(tuneableRolesForStage('judging', ['racerA', 'racerB'])).toEqual(['racerC', 'judge']);
+    expect(tuneableRolesForStage('judging', ['racerA', 'racerB'])).toEqual(['racerC', 'preJudge', 'judge']);
   });
 
   it('config / done 无环节在跑 → 空集（不误导可调）', () => {
@@ -291,8 +291,9 @@ describe('tuneableRolesForStage（按环节可调角色真源）', () => {
     expect(tuneableRolesForStage('done')).toEqual([]);
   });
 
-  it('preJudge 永不出现在可调集合（编排器内部临时角色）', () => {
-    for (const st of ['config', 'planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing', 'done'] as const) {
+  it('preJudge 仅在裁判融合环节可调（规划/执行/审计/终态不列）', () => {
+    expect(tuneableRolesForStage('judging')).toContain('preJudge');
+    for (const st of ['config', 'planning', 'rebuttal', 'building', 'auditing', 'repairing', 'done'] as const) {
       expect(tuneableRolesForStage(st)).not.toContain('preJudge');
     }
   });
@@ -304,22 +305,22 @@ describe('tuneableRolesForStage（按环节可调角色真源）', () => {
  * 环节本来就走「只落配置」分支，可调性由 `raceCommandAllowed`（NOT_DONE）决定。
  */
 describe('allTuneableRoles（整场总控真源）', () => {
-  it('任意工作阶段 → 全部角色（选手 + 裁判 + 执行者 + 审计）', () => {
+  it('任意工作阶段 → 全部角色（选手 + 初审 + 裁判 + 执行者 + 审计）', () => {
     for (const st of ['config', 'planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing'] as const) {
-      expect(allTuneableRoles(st)).toEqual(['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor']);
+      expect(allTuneableRoles(st)).toEqual(['racerA', 'racerB', 'racerC', 'preJudge', 'judge', 'builder', 'auditor']);
     }
   });
 
   it('已剔除选手不列（与编排器一致）', () => {
-    expect(allTuneableRoles('planning', ['racerB'])).toEqual(['racerA', 'racerC', 'judge', 'builder', 'auditor']);
+    expect(allTuneableRoles('planning', ['racerB'])).toEqual(['racerA', 'racerC', 'preJudge', 'judge', 'builder', 'auditor']);
   });
 
   it('done → 空集（updateRole 的门是 NOT_DONE，列出来只会点了没反应）', () => {
     expect(allTuneableRoles('done')).toEqual([]);
   });
 
-  it('preJudge 永不出现在总控集合（编排器内部临时角色）', () => {
-    expect(allTuneableRoles('judging')).not.toContain('preJudge');
+  it('preJudge 在总控候选集合（由视图层按是否启用与模式过滤）', () => {
+    expect(allTuneableRoles('judging')).toContain('preJudge');
   });
 });
 

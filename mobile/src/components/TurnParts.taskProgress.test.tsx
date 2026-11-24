@@ -18,6 +18,7 @@ const rpcMock = vi.hoisted(() => ({
     { seq: 1, kind: 'tool_call', text: 'Read', toolName: 'Read', toolCallId: 'c1', ts: 1 },
   ] as Array<{ seq: number; kind: 'tool_call' | 'text'; text: string; toolName?: string; toolCallId?: string; ts: number }>,
   nextByte: 100 as number | undefined,
+  source: undefined as 'file' | 'rpc-fallback' | 'live-only' | undefined,
 }));
 
 vi.mock('../rpc/client', async (importOriginal) =>
@@ -28,6 +29,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
         return Promise.resolve({
           entries: [...rpcMock.entries],
           ...(rpcMock.nextByte !== undefined ? { nextByte: rpcMock.nextByte } : {}),
+          ...(rpcMock.source !== undefined ? { source: rpcMock.source } : {}),
         });
       }
       return Promise.resolve({});
@@ -101,6 +103,7 @@ beforeEach(() => {
   rpcMock.calls = [];
   rpcMock.entries = [{ seq: 1, kind: 'tool_call', text: 'Read', toolName: 'Read', toolCallId: 'c1', ts: 1 }];
   rpcMock.nextByte = 100;
+  rpcMock.source = undefined;
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -288,5 +291,55 @@ describe('TurnParts 实时子代理执行过程推进', () => {
 
     expect(rpcMock.calls).toHaveLength(2);
     expect(document.body.textContent).toContain('WF_STEP_27');
+  });
+
+  it('TaskCard 放大抽屉收到 source=live-only 时不弹降级提示、停表且不再被 taskProgress 唤醒重打 RPC', async () => {
+    vi.useFakeTimers();
+    rpcMock.entries = [];
+    rpcMock.nextByte = undefined;
+    rpcMock.source = 'live-only';
+    const msg = makeTaskMessage(26);
+    await act(async () => {
+      root.render(
+        <SessionIdContext.Provider value="s1">
+          <ToolStandalone msg={msg} />
+        </SessionIdContext.Provider>,
+      );
+    });
+
+    const zoomBtn = host.querySelector('button[aria-label]') as HTMLButtonElement | null;
+    expect(zoomBtn).not.toBeNull();
+    await act(async () => {
+      zoomBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+    expect(rpcMock.calls).toHaveLength(1);
+    expect(document.body.textContent).not.toContain('Full history is unavailable');
+    expect(document.body.textContent).toContain('26 steps');
+
+    // 超过退避周期也不续排定时轮询
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    await flush();
+    expect(rpcMock.calls).toHaveLength(1);
+
+    // 实时推送推进到 27 步：抽屉内活流继续更新，但不再唤醒 session.workflowTranscript
+    await act(async () => {
+      useRemoteStore.getState().handleEvent('session.taskProgress', {
+        sessionId: 's1',
+        messageId: 'msg-task-1',
+        status: 'in_progress',
+        runEpoch: 1,
+        transcript: makeSteps(1, 27),
+      });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    await flush();
+    expect(rpcMock.calls, 'live-only 首探后不得再被 taskProgress 唤醒打 RPC').toHaveLength(1);
+    expect(document.body.textContent).toContain('27 steps');
+    expect(document.body.textContent).not.toContain('Full history is unavailable');
   });
 });

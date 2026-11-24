@@ -90,9 +90,9 @@ function seedSession(status: SessionSummary['status']): void {
 
 const scrollEl = (): HTMLElement | null => document.querySelector<HTMLElement>('.session-scroll');
 const hasWorkingText = (): boolean =>
-  Array.from(scrollEl()?.querySelectorAll<HTMLElement>('.activity-text[data-text="Working…"]') ?? []).some((el) => !el.closest('[hidden]'));
+  Array.from(scrollEl()?.querySelectorAll<HTMLElement>('.activity-text[data-text="Working"]') ?? []).some((el) => !el.closest('[hidden]'));
 
-describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保护', () => {
+describe('SessionPage 流尾 Working：准入判据与尾行残影重绘保护', () => {
   let host: HTMLDivElement;
   let root: Root | null = null;
 
@@ -124,20 +124,21 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
     host.remove();
   });
 
-  it('本回合未收尾且流尾是活动组 → 组驻留展开（顶栏原位显 Working…），不挂独立流尾第二份 Working…', async () => {
+  it('本回合未收尾且流尾是活动组 → 组驻留展开（顶栏原位显 Working），不挂独立流尾第二份 Working', async () => {
     await mountWith([user(1), readTool(1)]);
     // 独立的流尾指示行不得挂载，避免双份进行态。
     expect(scrollEl()?.querySelector('[data-tail-activity-exit]')).toBeNull();
-    // 活动窗仍在（Working… 原位顶栏 + 已完成工具行，静线停表但保留时间），没有退回单行摘要。
+    // 活动窗仍在（Working 原位顶栏 + 已完成工具行，静线停表但保留时间），没有退回单行摘要。
     const header = scrollEl()?.querySelector('[data-activity-mode]');
     expect(header?.getAttribute('data-activity-mode')).toBe('working');
-    expect(scrollEl()?.textContent ?? '').toContain('Working…');
+    expect(scrollEl()?.textContent ?? '').toContain('Working');
+    expect(scrollEl()?.textContent ?? '').not.toContain('Working…');
     expect(scrollEl()?.textContent ?? '').toContain('1 step ·');
     expect(scrollEl()?.textContent ?? '').not.toContain('Exploring');
-    expect(scrollEl()?.querySelectorAll('.activity-text[data-text="Working…"]')).toHaveLength(1);
+    expect(scrollEl()?.querySelectorAll('.activity-text[data-text="Working"]')).toHaveLength(1);
   });
 
-  it('流尾活动组随 runtime.bg 与 status=awaiting 原位切 Waiting… / Waiting for approval', async () => {
+  it('流尾活动组随 runtime.bg 与 status=awaiting 原位切 Waiting / Waiting for approval', async () => {
     await mountWith([user(1), readTool(1)]);
     expect(scrollEl()?.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
 
@@ -153,7 +154,8 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
       }));
     });
     expect(scrollEl()?.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
-    expect(scrollEl()?.textContent ?? '').toContain('Waiting…');
+    expect(scrollEl()?.textContent ?? '').toContain('Waiting');
+    expect(scrollEl()?.textContent ?? '').not.toContain('Waiting…');
 
     await act(async () => {
       seedSession('awaiting');
@@ -162,13 +164,13 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
     expect(scrollEl()?.textContent ?? '').toContain('Waiting for approval');
     expect(scrollEl()?.querySelector('[data-activity-awaiting-dot]')).toBeTruthy();
   });
-  it('流尾是独立产物卡（edit）且回合在途 → Working… 正常补位', async () => {
+  it('流尾是独立产物卡（edit）且回合在途 → Working 正常补位', async () => {
     await mountWith([user(1), editTool(1)]);
     expect(hasWorkingText()).toBe(true);
   });
-  it('流尾 Working… 排版契约：包裹 14px RowIconSlot 且容器为 gap-2（与 ToolSummary 22px 轴线同轴）', async () => {
+  it('流尾 Working 排版契约：包裹 14px RowIconSlot 且容器为 gap-2（与 ToolSummary 22px 轴线同轴）', async () => {
     await mountWith([user(1), editTool(1)]);
-    const workingEl = Array.from(scrollEl()?.querySelectorAll<HTMLElement>('.activity-text[data-text="Working…"]') ?? []).find(
+    const workingEl = Array.from(scrollEl()?.querySelectorAll<HTMLElement>('.activity-text[data-text="Working"]') ?? []).find(
       (el) => !el.closest('[hidden]'),
     );
     expect(workingEl).toBeTruthy();
@@ -251,7 +253,7 @@ describe('SessionPage 流尾 Working…：准入判据与尾行残影重绘保�
       expect(exitRow!.hidden).toBe(true);
       expect(exitRow!.style.display).toBe('none');
       expect(exitRow!.querySelector('.brand-sparkle')).toBeNull();
-      expect(exitRow!.querySelector('.activity-text[data-text="Working…"]')!.closest('[hidden]')).toBe(exitRow);
+      expect(exitRow!.querySelector('.activity-text[data-text="Working"]')!.closest('[hidden]')).toBe(exitRow);
       expect(frames.callbacks.length).toBeGreaterThan(0);
       expect(el.style.opacity).toBe('0.999');
       await frames.flush();

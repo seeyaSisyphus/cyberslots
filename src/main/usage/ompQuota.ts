@@ -6,7 +6,6 @@
  * Google 账号额度统一且唯一由官方 `agy` 二进制账号池（`AntigravityAccountPool`）承接；
  * 本查询入口保留传输层兼容但永久短路为空结果，绝不再拉起 `omp` 子进程。
  */
-import { ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL } from '@shared/antigravity';
 import type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaChannel, OmpQuotaWindow } from '@shared/types';
 import { log } from '../log/logger';
 
@@ -28,7 +27,6 @@ type Json = Record<string, unknown>;
  * limit id 是**四段结构**：`<provider>:<scope>:<project>:<windowKey>`
  *   google-antigravity:google:default:gemini-weekly
  *   google-antigravity:google:default:gemini-5h
- *   google-antigravity:google:default:gemini-argon-wtu-weekly   ← Gemini 4 Argon 独立周桶
  *   google-antigravity:anthropic:default:3p-5h                  ┐ Claude & GPT 共享 3P 池
  *   google-antigravity:openai:default:3p-weekly                 ┘ （两条 id 值恒等）
  *
@@ -43,7 +41,9 @@ function classifyLimitId(id: string): { family: OmpModelFamily; channel: OmpQuot
   const scope = parts[1] ?? '';
   const windowKey = parts[parts.length - 1] ?? '';
   if (scope === 'google') {
-    return { family: 'gemini', channel: windowKey.includes('argon') ? 'gemini-argon' : 'gemini' };
+    // Argon 已并入 Gemini 主池；忽略旧版独立的 gemini-argon-wtu-weekly，避免覆盖主池 weekly
+    if (windowKey.includes('argon')) return undefined;
+    return { family: 'gemini', channel: 'gemini' };
   }
   // anthropic / openai 是同一个共享池的两条投影，归入同一条 claude 通道后去重。
   if (scope === 'anthropic' || scope === 'openai') return { family: 'claude', channel: 'claude' };
@@ -53,8 +53,7 @@ function classifyLimitId(id: string): { family: OmpModelFamily; channel: OmpQuot
 function channelRank(c?: OmpQuotaChannel): number {
   if (c === 'claude') return 0;
   if (c === 'gemini') return 1;
-  if (c === 'gemini-argon') return 2;
-  return 3;
+  return 2;
 }
 
 /**
@@ -69,10 +68,9 @@ function scopeRank(id: string): number {
   return 2;
 }
 
-/** 解析一条 report 的 limits，返回各通道（Claude / Gemini / Gemini Argon）时间窗余量。 */
+/** 解析一条 report 的 limits，返回各通道（Claude / Gemini）时间窗余量。 */
 function extractWindows(limits: Json[]): OmpQuotaWindow[] {
   const windows: OmpQuotaWindow[] = [];
-  let geminiDescIncludesArgon = false;
   const ordered = [...limits].sort((a, b) => {
     const rankA = scopeRank(typeof a.id === 'string' ? a.id : '');
     const rankB = scopeRank(typeof b.id === 'string' ? b.id : '');
@@ -82,16 +80,12 @@ function extractWindows(limits: Json[]): OmpQuotaWindow[] {
     const id = typeof limit.id === 'string' ? limit.id : '';
     const kind = classifyLimitId(id);
     if (!kind) continue;
-    if (kind.channel === 'gemini' && typeof limit.description === 'string' && limit.description.toLowerCase().includes('argon')) {
-      geminiDescIncludesArgon = true;
-    }
 
     const win = (typeof limit.window === 'object' && limit.window ? limit.window : {}) as Json;
     const windowId = typeof win.id === 'string' && win.id ? win.id
       : typeof win.label === 'string' && win.label ? win.label : 'default';
 
-    // 同 channel + windowId 去重（anthropic / openai 共享池两条 id 值恒等，只留第一条；
-    // argon 与 gemini 主桶是不同的 channel，各自保留）。
+    // 同 channel + windowId 去重（anthropic / openai 共享池两条 id 值恒等，只留第一条）。
     if (windows.some((w) => w.channel === kind.channel && w.windowId === windowId)) continue;
 
     const amount = (typeof limit.amount === 'object' && limit.amount ? limit.amount : {}) as Json;
@@ -110,13 +104,7 @@ function extractWindows(limits: Json[]): OmpQuotaWindow[] {
     });
   }
 
-  if (geminiDescIncludesArgon && !windows.some((w) => w.channel === 'gemini-argon')) {
-    for (const w of windows) {
-      if (w.channel === 'gemini') w.channelLabel = ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL;
-    }
-  }
-
-  // 先 Claude、再 Gemini 主池、最后 Gemini Argon；窗口 daily/5h 在前，weekly/7d 在后
+  // 先 Claude、再 Gemini；窗口 daily/5h 在前，weekly/7d 在后
   return windows.sort((a, b) => {
     const cDiff = channelRank(a.channel) - channelRank(b.channel);
     if (cDiff !== 0) return cDiff;

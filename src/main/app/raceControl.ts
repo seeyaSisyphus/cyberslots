@@ -4,10 +4,10 @@
  * 注意 D6 依赖约束：`src/main/app/**` 对 `src/main/race/**` 仅允许 `import type`。
  */
 
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceGroup, RaceRole, RaceRoleConfig } from '@shared/race';
+import type { RaceAdoptStrategy, RaceCreateRequest, RaceGroup, RaceRole, RaceRoleConfig, RaceSteerableRole } from '@shared/race';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
 import type { RemoteRaceArtifactKind } from '@shared/remote';
-import type { EngineId } from '@shared/types';
+import type { EngineId, SteerCancelResult } from '@shared/types';
 import { log } from '../log/logger';
 import type { RaceManager } from '../race/RaceManager';
 import { trustService } from '../trust/trustService';
@@ -46,6 +46,9 @@ export type RaceControlPort = Pick<
   | 'acceptPreJudge'
   | 'dismissPreJudge'
   | 'sendSteering'
+  | 'cancelSteering'
+  | 'dismissSteering'
+  | 'getPendingSteerAttachments'
   | 'rerunJudge'
   | 'revokeAdopt'
 >;
@@ -64,6 +67,8 @@ export interface SteerRoleInput {
   role: string;
   text: string;
   hasAttachments?: boolean;
+  clientId?: string;
+  fromSteerId?: string;
   /** 异步附件落盘回调：应用层在 await 前后二次复核 stage / interrupted / sessionId / config 一致性。 */
   ingestAttachments?: (ctx: { sessionId: string; engine: EngineId }) => Promise<string[] | undefined>;
 }
@@ -313,12 +318,17 @@ export class RaceControlAppService {
     const stageAtRequest = group.stage;
     const configAtRequest = group.roles[role];
     const text = input.text.trim();
-    if (!text && !input.hasAttachments) {
+    const reusedPaths =
+      !input.hasAttachments && input.fromSteerId
+        ? race.getPendingSteerAttachments(group.id, role as RaceSteerableRole, input.fromSteerId)
+        : undefined;
+    if (!text && !input.hasAttachments && !reusedPaths?.length) {
       throw new AppCodedError('invalid-params', 'invalid_params: text');
     }
     const paths = input.ingestAttachments
       ? await input.ingestAttachments({ sessionId, engine: configAtRequest.engine })
       : undefined;
+    const finalPaths = paths?.length ? paths : reusedPaths;
     // 异步附件落盘后二次复核：阶段、角色会话与模型配置未漂移才允许投递 steer。
     const current = race.get(group.id);
     if (
@@ -330,8 +340,17 @@ export class RaceControlAppService {
     ) {
       throw new AppCodedError('race-invalid-state', 'race_invalid_state');
     }
+    const steerOpts =
+      input.clientId || input.fromSteerId
+        ? {
+            ...(input.clientId ? { clientId: input.clientId } : {}),
+            ...(input.fromSteerId ? { replaceSteerId: input.fromSteerId } : {}),
+          }
+        : undefined;
     try {
-      return await race.sendSteering(group.id, sessionId, text, paths);
+      return steerOpts
+        ? await race.sendSteering(group.id, sessionId, text, finalPaths, steerOpts)
+        : await race.sendSteering(group.id, sessionId, text, finalPaths);
     } catch (err) {
       if (err instanceof Error && (err.message === 'race_not_steerable' || err.message === 'race_steer_unsupported')) {
         throw new AppCodedError('race-invalid-state', err.message);
@@ -340,7 +359,13 @@ export class RaceControlAppService {
     }
   }
 
-  async sendSteering(raceId: string, sessionId: string, text: string, attachments?: string[]): Promise<{ delivery: 'steered' }> {
+  async sendSteering(
+    raceId: string,
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    opts?: { clientId?: string; replaceSteerId?: string },
+  ): Promise<{ delivery: 'steered' }> {
     const race = this.requireRace();
     const group = race.get(raceId);
     const role =
@@ -353,12 +378,36 @@ export class RaceControlAppService {
       throw new AppCodedError('race-invalid-state', 'race_not_steerable');
     }
     try {
-      return await race.sendSteering(raceId, sessionId, text, attachments);
+      return opts
+        ? await race.sendSteering(raceId, sessionId, text, attachments, opts)
+        : await race.sendSteering(raceId, sessionId, text, attachments);
     } catch (err) {
       if (err instanceof Error && (err.message === 'race_not_steerable' || err.message === 'race_steer_unsupported')) {
         throw new AppCodedError('race-invalid-state', err.message);
       }
       throw err;
     }
+  }
+
+  async cancelSteering(raceId: string, role: string, steerId: string): Promise<SteerCancelResult> {
+    const race = this.requireRace();
+    this.requireGroup(raceId);
+    if (role !== 'builder' && role !== 'auditor') {
+      throw new AppCodedError('invalid-params', 'invalid_params: role');
+    }
+    const id = steerId.trim();
+    if (!id) throw new AppCodedError('invalid-params', 'invalid_params: steerId');
+    return race.cancelSteering(raceId, role, id);
+  }
+
+  dismissSteering(raceId: string, role: string, steerId: string): boolean {
+    const race = this.requireRace();
+    this.requireGroup(raceId);
+    if (role !== 'builder' && role !== 'auditor') {
+      throw new AppCodedError('invalid-params', 'invalid_params: role');
+    }
+    const id = steerId.trim();
+    if (!id) throw new AppCodedError('invalid-params', 'invalid_params: steerId');
+    return race.dismissSteering(raceId, role, id);
   }
 }

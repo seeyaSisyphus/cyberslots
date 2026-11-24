@@ -156,14 +156,14 @@ export default function RoleTuneDialog(): JSX.Element | null {
         <div className="mb-4 flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <SlidersHorizontal size={15} className="shrink-0 text-ink-soft" />
-            <span className="shrink-0 text-sm font-semibold">{t('raceTuneDialogTitle')}</span>
+            <span className="shrink-0 text-sm font-semibold leading-5">{t('raceTuneDialogTitle')}</span>
             {overall && (
-              <span className="shrink-0 rounded-full bg-bg-panel px-2 py-0.5 text-[10.5px] font-medium text-ink-faint">
+              <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-bg-panel px-2 text-[10.5px] font-medium leading-4 text-ink-faint">
                 {t('raceTuneOverallBadge')}
               </span>
             )}
             {singleRole && (
-              <span className="shrink-0 rounded-full bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft">
+              <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-bg-panel px-2.5 text-[11.5px] font-medium leading-4 text-ink-soft">
                 {t(raceRoleKey(singleRole))}
               </span>
             )}

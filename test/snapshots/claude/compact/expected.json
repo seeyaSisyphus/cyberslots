@@ -58,7 +58,7 @@
       "type": "tool.upsert"
     },
     {
-      "count": 57,
+      "count": 56,
       "type": "commands.update"
     },
     {
@@ -70,13 +70,13 @@
     {
       "size": 0,
       "type": "usage.update",
-      "used": 5739
+      "used": 5647
     },
     {
-      "costUsd": 0.151254,
+      "costUsd": 0.164276,
       "size": 1000000,
       "type": "usage.update",
-      "used": 5739
+      "used": 5647
     },
     {
       "backgroundPending": false,
@@ -87,15 +87,15 @@
       "usage": {
         "byModel": [
           {
-            "cachedInputTokens": 18688,
-            "inputTokens": 20213,
-            "outputTokens": 4095
+            "cachedInputTokens": 18944,
+            "inputTokens": 20509,
+            "outputTokens": 4649
           }
         ],
-        "cachedInputTokens": 18688,
-        "inputTokens": 20213,
-        "outputTokens": 4095,
-        "totalTokens": 24308
+        "cachedInputTokens": 18944,
+        "inputTokens": 20509,
+        "outputTokens": 4649,
+        "totalTokens": 25158
       }
     },
     {
@@ -137,28 +137,28 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 11,
+        "proc:in": 12,
         "proc:out": 1
       },
       "in": {
         "result:success": 1,
         "system:compact_boundary": 1,
         "system:init": 1,
-        "system:status": 6,
+        "system:status": 7,
         "user": 2
       },
       "out": {
         "user": 1
       },
-      "total": 12
+      "total": 13
     },
     "replayed": {
-      "frames": 11,
+      "frames": 12,
       "in": {
         "result:success": 1,
         "system:compact_boundary": 1,
         "system:init": 1,
-        "system:status": 6,
+        "system:status": 7,
         "user": 2
       }
     }

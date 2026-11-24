@@ -135,7 +135,10 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
     error: r.error,
     repairRound: r.repairRound,
     maxRepairRounds: r.maxRepairRounds,
-    preJudgeMode: r.preJudgeRecommendation || r.preJudgeReviewing ? 'suggest' : undefined,
+    preJudgeMode:
+      r.preJudgeRecommendation || r.preJudgeReviewing || r.roles.preJudge || r.roleViews.preJudge
+        ? 'suggest'
+        : undefined,
     preJudgeRecommendation: r.preJudgeRecommendation ? { ...r.preJudgeRecommendation, detail: '' } : undefined,
     stats: r.stats,
     createdAt: r.createdAt,
@@ -145,7 +148,9 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
   const outcomeKind = r.outcome ?? raceOutcome(pseudoGroup);
   const needsAttention = outcomeKind === 'undelivered' || (!r.outcome && raceTerminalNeedsAttention(pseudoGroup));
   const canResumeDirectly = raceResumeDirectly(pseudoGroup);
-  const tuneableRoles = isTerminalStage(r.stage) ? [] : tuneableRolesForStage(r.stage, pseudoGroup.eliminated);
+  const tuneableRoles = (isTerminalStage(r.stage) ? [] : tuneableRolesForStage(r.stage, pseudoGroup.eliminated)).filter(
+    (role) => (role === 'preJudge' ? raceCommandAllowed(pseudoGroup, { type: 'updateRole', role: 'preJudge' }).ok : true),
+  );
   const availableCommands = raceAvailableCommands(pseudoGroup);
   const canRevokeAdopt =
     r.stage === 'judging' && Boolean(r.adoptStrategy) && !r.hasFinalPlan && availableCommands.includes('revokeAdopt');
@@ -210,6 +215,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
       ...(rv?.contextHandover !== undefined ? { contextHandover: rv.contextHandover } : {}),
       ...(rv?.turnElapsedMs !== undefined ? { turnElapsedMs: rv.turnElapsedMs, turnClockId: rv.turnClockId } : {}),
       ...(rv?.stageRoleDurationMs !== undefined ? { stageRoleDurationMs: rv.stageRoleDurationMs } : {}),
+      ...(rv?.pendingSteers?.length ? { pendingSteers: rv.pendingSteers } : {}),
       canStop:
         !isTerminalStage(r.stage) &&
         !eliminated &&
@@ -227,9 +233,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
         !eliminated &&
         !r.interrupted &&
         tuneableRolesForStage(r.stage, pseudoGroup.eliminated).includes(role) &&
-        (role === 'preJudge'
-          ? Boolean(cfg)
-          : raceCommandAllowed(pseudoGroup, { type: 'updateRole', role }).ok),
+        raceCommandAllowed(pseudoGroup, { type: 'updateRole', role }).ok,
       canEliminate:
         isRacer &&
         !eliminated &&

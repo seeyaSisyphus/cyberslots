@@ -576,8 +576,9 @@ export interface WorkflowAgentTranscript {
   /** 文件被重写（压缩等）导致 `fromByte > size`：调用方必须清空本地累计后重读。 */
   reset?: boolean;
   /** 本次结果的来源：file = 主进程直接读转写文件（可增量轮询）；
-   *  rpc-fallback = 文件不可读时的一次性引擎兜底（不应被反复轮询）。 */
-  source?: 'file' | 'rpc-fallback';
+   *  rpc-fallback = 文件不可读时的一次性引擎兜底（不应被反复轮询）；
+   *  live-only = 该引擎无独立完整历史通道，卡内实时流即权威源（不报降级、首探即停表）。 */
+  source?: 'file' | 'rpc-fallback' | 'live-only';
 }
 
 /**

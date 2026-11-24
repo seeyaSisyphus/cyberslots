@@ -73,7 +73,7 @@ import type { XAgentParentSignal, XAgentTaskPublicView } from './xagent';
 import type { PricingRefreshStatus } from './pricingRefresh';
 import type { RemoteFsListing } from './remote';
 import type { BackgroundTaskSnapshot } from './backgroundTask';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceRole, RaceRoleConfig } from './race';
+import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceRole, RaceRoleConfig, RaceSteerableRole } from './race';
 import type { RaceViewModel } from './raceViewModel';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
@@ -194,6 +194,8 @@ export const IPC = {
   dataDirRemoveOld: 'data-dir:remove-old',
   /** 迁移完成后的整 app 重启（relaunch + exit）。 */
   appRelaunch: 'app:relaunch',
+  /** 应用版本与运行时环境元信息（设置「关于」页展示）。 */
+  appInfoGet: 'app:info-get',
   /** 托盘/外部入口「新建会话」主动推送（主 → 渲染）。 */
   appNewChat: 'app:new-chat',
   /** 开机自启状态（打包版 Windows/macOS/Linux 才支持）。 */
@@ -359,6 +361,8 @@ export const IPC = {
   raceAcceptPreJudge: 'race:accept-pre-judge',
   raceDismissPreJudge: 'race:dismiss-pre-judge',
   raceSendSteering: 'race:send-steering',
+  raceCancelSteering: 'race:cancel-steering',
+  raceDismissSteering: 'race:dismiss-steering',
   // 受管浏览器（browser use 工具服务层；settings.browserUse 开关控制）
   browserGetState: 'browser:get-state',
   browserEnsure: 'browser:ensure',
@@ -1753,6 +1757,16 @@ export interface AntigravityCatalogSnapshot {
   revision?: number;
 }
 
+/** 主进程实时版本与运行环境信息（供设置「关于」页展示）。 */
+export interface AppRuntimeInfo {
+  version: string;
+  electron: string;
+  chrome: string;
+  node: string;
+  platform: string;
+  arch: string;
+}
+
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
   /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
@@ -1946,6 +1960,8 @@ export interface CyberSlotsApi {
   dataDirRemoveOld(path: string): Promise<void>;
   /** 迁移完成后整 app 重启（relaunch + exit）。 */
   appRelaunch(): Promise<void>;
+  /** 查询主进程版本与 Electron/Chromium/Node 运行环境信息。 */
+  appInfoGet(): Promise<AppRuntimeInfo>;
   /** 订阅托盘「新建会话」动作。 */
   onAppNewChat(listener: () => void): () => void;
   /** 开机自启状态查询（打包版 Windows/macOS/Linux 才支持）。 */
@@ -2411,7 +2427,17 @@ export interface CyberSlotsApi {
   /** 忽略 AI 初审推荐，回到纯人工 4 选 1。 */
   raceDismissPreJudge(raceId: string): Promise<void>;
   /** Inject a human intervention into the active builder/auditor turn; rejects if not delivered. */
-  raceSendSteering(raceId: string, sessionId: string, text: string, attachments?: string[]): Promise<{ delivery: 'steered' }>;
+  raceSendSteering(
+    raceId: string,
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    opts?: { clientId?: string; replaceSteerId?: string },
+  ): Promise<{ delivery: 'steered' }>;
+  /** Withdraw an accepted but unconsumed race steering instruction. */
+  raceCancelSteering(raceId: string, role: RaceSteerableRole, steerId: string): Promise<SteerCancelResult>;
+  /** Dismiss a returned race steering instruction from the lane rail. */
+  raceDismissSteering(raceId: string, role: RaceSteerableRole, steerId: string): Promise<boolean>;
   /** 订阅赛马阶段/角色/融合方案/审计等编排事件（main → renderer）。 */
   onRaceEvent(listener: (e: RaceEventEnvelope) => void): () => void;
   /** 渲染进程日志批量上报（fire-and-forget；主进程落 renderer-*.jsonl）。 */

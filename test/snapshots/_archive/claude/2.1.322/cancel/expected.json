@@ -1,0 +1,176 @@
+{
+  "eventTypes": [
+    "session.status",
+    "background.status",
+    "models.update",
+    "modes.update",
+    "goal.update",
+    "turn.started",
+    "session.meta",
+    "commands.update",
+    "thinking.delta",
+    "usage.update",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "type": "background.status"
+    },
+    {
+      "current": "default",
+      "type": "models.update"
+    },
+    {
+      "current": "default",
+      "planMode": false,
+      "type": "modes.update"
+    },
+    {
+      "goal": null,
+      "type": "goal.update"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "patch": {
+        "engineSessionId": "<uuid>"
+      },
+      "type": "session.meta"
+    },
+    {
+      "count": 57,
+      "type": "commands.update"
+    },
+    {
+      "text": "<text:length=1><text:length=5><text:length=8><text:length=3><text:length=5><text:length=5><text:length=2>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "costUsd": 0,
+      "size": 0,
+      "type": "usage.update",
+      "used": 18924
+    },
+    {
+      "backgroundPending": false,
+      "resolvedModel": "<text:length=12>",
+      "stopReason": "interrupted",
+      "turnId": 1,
+      "type": "turn.ended"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=1><text:length=5><text:length=8><text:length=3><text:length=5><text:length=5><text:length=2>",
+      "turnId": 1
+    },
+    {
+      "backgroundPending": false,
+      "engine": "claude",
+      "kind": "turn_end",
+      "resolvedModel": "<text:length=12>",
+      "stopReason": "interrupted",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=1><text:length=5><text:length=8><text:length=3><text:length=5><text:length=5><text:length=2>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "interrupted",
+      "turnId": 1
+    }
+  ],
+  "scenario": "cancel",
+  "wire": {
+    "outbound": [
+      {
+        "message": {
+          "content": [
+            {
+              "text": "<text:length=110>",
+              "type": "text"
+            }
+          ],
+          "role": "user"
+        },
+        "type": "user"
+      },
+      {
+        "request": {
+          "subtype": "interrupt"
+        },
+        "request_id": "<requestId>",
+        "type": "control_request"
+      }
+    ],
+    "recorded": {
+      "channels": {
+        "proc:in": 24,
+        "proc:out": 2
+      },
+      "in": {
+        "control_response": 1,
+        "result:error_during_execution": 1,
+        "stream_event:content_block_delta": 7,
+        "stream_event:content_block_start": 1,
+        "stream_event:content_block_stop": 1,
+        "stream_event:message_delta": 1,
+        "stream_event:message_start": 1,
+        "stream_event:message_stop": 1,
+        "system:init": 1,
+        "system:status": 1,
+        "system:thinking_tokens": 7,
+        "user": 1
+      },
+      "out": {
+        "control_request": 1,
+        "user": 1
+      },
+      "total": 26
+    },
+    "replayed": {
+      "frames": 24,
+      "in": {
+        "control_response": 1,
+        "result:error_during_execution": 1,
+        "stream_event:content_block_delta": 7,
+        "stream_event:content_block_start": 1,
+        "stream_event:content_block_stop": 1,
+        "stream_event:message_delta": 1,
+        "stream_event:message_start": 1,
+        "stream_event:message_stop": 1,
+        "system:init": 1,
+        "system:status": 1,
+        "system:thinking_tokens": 7,
+        "user": 1
+      }
+    }
+  }
+}

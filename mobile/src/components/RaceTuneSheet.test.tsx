@@ -381,4 +381,40 @@ describe('RaceTuneSheet 按环节可调角色', () => {
     const presetButtons = Array.from(host.querySelectorAll('[data-tune-role="builder"] button'));
     expect(presetButtons.some((b) => (b.textContent ?? '').includes('标准模式'))).toBe(false);
   });
+
+  it('AI 初审失败/运行中：支持 preJudge 聚焦并下发 race.updateRole(preJudge)', async () => {
+    const withPre = race('judging', {
+      preJudgeMode: 'suggest',
+      preJudgeSettled: true,
+      roles: { ...ROLES, preJudge: { engine: 'codex', modelId: 'm' } },
+    });
+    await mount(withPre, 'preJudge');
+    expect(host.querySelector('[data-tune-role="preJudge"]')).not.toBeNull();
+
+    const engineBtn = host.querySelector('[data-tune-role="preJudge"] button[data-role-field="engine"]') as HTMLButtonElement;
+    await act(async () => {
+      engineBtn.click();
+    });
+    const kimiBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim() === 'Kimi Code',
+    );
+    expect(kimiBtn).toBeDefined();
+    await act(async () => {
+      kimiBtn!.click();
+    });
+
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存配置'),
+    );
+    await act(async () => {
+      saveBtn!.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const calls = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+    const update = calls.filter((c) => c[0] === 'race.updateRole').pop();
+    expect(update).toBeDefined();
+    expect((update![1] as { role: string; cfg: { engine: string } }).role).toBe('preJudge');
+    expect((update![1] as { role: string; cfg: { engine: string } }).cfg.engine).toBe('kimi');
+  });
 });

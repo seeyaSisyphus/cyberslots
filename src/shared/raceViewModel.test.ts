@@ -259,6 +259,7 @@ describe('raceViewModel · resolveRaceSurfaceActions', () => {
     });
     expect(preFail.failed).toBe(true);
     expect(preFail.memberStatus).toBe('stopped');
+    expect(preFail.canTune).toBe(true);
   });
 
   it('排序与归属过滤按待决策 > 异常/中断 > 进行中排布', () => {
@@ -306,6 +307,32 @@ describe('raceViewModel · resolveRaceSurfaceActions', () => {
     expect(resolveTuneDialogRoles(vm, false)).toEqual(['auditor']);
     expect(resolveTuneDialogRoles(vm, true, 'builder')).toEqual(['builder']);
     expect(resolveTuneDialogRoles(vm, false, 'racerA')).toEqual(['auditor']);
+
+    // judging + AI 初审开启：初审进入环节与总控列表并支持 focusRole；off / designate 自动过滤
+    const judgingPreJudge = makeViewModel(
+      { stage: 'judging', preJudgeMode: 'suggest' },
+      {
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          racerC: { engine: 'claude', modelId: 'sonnet' },
+          preJudge: { engine: 'kimi', modelId: 'k3' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'codex', modelId: 'gpt-5' },
+        },
+      },
+    );
+    expect(resolveTuneDialogRoles(judgingPreJudge, false)).toEqual([
+      'racerA',
+      'racerB',
+      'racerC',
+      'preJudge',
+      'judge',
+    ]);
+    expect(resolveTuneDialogRoles(judgingPreJudge, false, 'preJudge')).toEqual(['preJudge']);
+    expect(resolveTuneDialogRoles({ ...judgingPreJudge, preJudgeMode: 'off' }, true)).not.toContain('preJudge');
+    expect(resolveTuneDialogRoles({ ...judgingPreJudge, preJudgeMode: 'designate' }, true)).not.toContain('preJudge');
 
     // 非选手停跑在手机端暴露 showRetry，桌面泳道不经此路径；运行中不暴露
     const stoppedAuditor = makeViewModel(

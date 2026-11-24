@@ -143,17 +143,27 @@ describe('RaceView · 调整角色入口全环节覆盖', () => {
     expect(tuneEntries(c).length).toBeGreaterThanOrEqual(1);
   });
 
-  it('building：执行者泳道有入口', async () => {
+  it('building：执行者泳道头保留单角色入口，卡片外不再重复渲染底栏按钮', async () => {
     const c = await mount(race({ stage: 'building', sessions: { builder: 'sess-builder' } }));
-    expect(tuneEntries(c).length).toBeGreaterThanOrEqual(1);
+    expect(tuneEntries(c)).toHaveLength(1);
+    expect(Array.from(c.querySelectorAll('button')).filter((b) => (b.textContent ?? '').includes('调整角色'))).toHaveLength(0);
   });
 
-  it('auditing：审计卡有入口', async () => {
+  it('auditing：审计卡头采用纯图标入口（无文字），点击打开调校弹窗', async () => {
     const c = await mount(race({ stage: 'auditing', sessions: { auditor: 'sess-auditor' } }));
-    expect(tuneEntries(c).length).toBeGreaterThanOrEqual(1);
+    const entries = tuneEntries(c);
+    expect(entries).toHaveLength(1);
+    expect((entries[0]!.textContent ?? '').trim()).toBe('');
+    expect(entries[0]!.getAttribute('aria-label')).toBe('调整角色');
+    expect(entries[0]!.querySelector('svg.lucide-sliders-horizontal')).not.toBeNull();
+    await act(async () => {
+      entries[0]!.click();
+    });
+    expect(useRaceStore.getState().tuneOpen).toBe(true);
+    expect(useRaceStore.getState().tuneOverall).toBe(false);
   });
 
-  it('repairing：执行者与审计各有一个入口', async () => {
+  it('repairing：执行者泳道头与审计卡头各有一个纯图标入口（均无文字）', async () => {
     const c = await mount(
       race({
         stage: 'repairing',
@@ -163,7 +173,12 @@ describe('RaceView · 调整角色入口全环节覆盖', () => {
         repairHistory: [{ round: 1, trigger: { passed: false, issues: ['x'], body: '' }, startedAt: 1 }],
       }),
     );
-    expect(tuneEntries(c).length).toBeGreaterThanOrEqual(2);
+    const entries = tuneEntries(c);
+    expect(entries).toHaveLength(2);
+    for (const btn of entries) {
+      expect((btn.textContent ?? '').trim()).toBe('');
+      expect(btn.getAttribute('aria-label')).toBe('调整角色');
+    }
   });
 
   it('done：无可调角色 → 不出现入口', async () => {
@@ -174,17 +189,18 @@ describe('RaceView · 调整角色入口全环节覆盖', () => {
 
 /**
  * 顶栏整场总控（2026-10-28 用户裁决）：全角色一次可调、可提前配置后续环节；
- * 与手机端顶栏同位置（中止左侧）。分区标题栏的重复入口已删除 —— 入口只剩
- * 「顶栏总控」+「角色卡/泳道头聚焦 ⚙」两类。
+ * 与手机端顶栏同位置（中止左侧）。分区标题栏与 Builder 底栏的重复入口已删除 ——
+ * 入口只剩「顶栏总控（带『调整整场』短字区分）」+「角色卡/泳道头聚焦 ⚙」。
  */
 describe('RaceView · 顶栏整场总控', () => {
   const globalEntry = (c: HTMLElement): HTMLButtonElement | null =>
     c.querySelector('button[aria-label="调整整场角色"]') as HTMLButtonElement | null;
 
-  it('planning：顶栏总控常驻，点击以总控档打开弹窗', async () => {
+  it('planning：顶栏总控常驻且带「调整整场」短文案，点击以总控档打开弹窗', async () => {
     const c = await mount(race({ stage: 'planning' }));
     const btn = globalEntry(c);
     expect(btn, '顶栏应有整场总控入口').not.toBeNull();
+    expect(btn!.textContent).toContain('调整整场');
     await act(async () => {
       btn!.click();
     });
@@ -257,8 +273,37 @@ describe('RaceView · 调整角色按钮图标统一为 SlidersHorizontal', () =
     );
   });
 
-  it('BuilderSection 内的 TuneEntryButton 保持基线对齐（按钮 items-baseline + 图标 self-center）', async () => {
-    const c = await mount(race({ stage: 'building', sessions: { builder: 'sess-builder' } }));
+  it('全角色卡/泳道头（选手/裁判/执行/审计）均统一为纯图标（无文字且居中对齐）', async () => {
+    const scenarios: Array<[string, RaceViewModel]> = [
+      ['planning', race({ stage: 'planning' })],
+      ['rebuttal', race({ stage: 'rebuttal' })],
+      ['judging-working-lane', race({ stage: 'judging', preJudgeMode: 'off', adopt: { strategy: 'adoptA' }, sessions: { judge: 'sess-judge' } })],
+      ['building', race({ stage: 'building', sessions: { builder: 'sess-builder' } })],
+      ['auditing', race({ stage: 'auditing', sessions: { auditor: 'sess-auditor' } })],
+      [
+        'repairing',
+        race({
+          stage: 'repairing',
+          sessions: { builder: 'sess-builder', auditor: 'sess-auditor' },
+          audit: { passed: false, issues: ['x'], body: '' },
+          repairHistory: [{ round: 1, trigger: { passed: false, issues: ['x'], body: '' }, startedAt: 1 }],
+        }),
+      ],
+    ];
+    for (const [name, vm] of scenarios) {
+      const c = await mount(vm);
+      const entries = tuneEntries(c);
+      expect(entries.length, name).toBeGreaterThanOrEqual(1);
+      for (const btn of entries) {
+        expect((btn.textContent ?? '').trim(), `${name} 角色卡调整按钮不应含文字`).toBe('');
+        expect(btn.className, `${name} 纯图标按钮应使用 flex items-center justify-center`).toContain('items-center justify-center');
+        expect(btn.querySelector('svg.lucide-sliders-horizontal'), `${name} 应渲染滑杆图标`).not.toBeNull();
+      }
+    }
+  });
+
+  it('带文案的 TuneEntryButton（裁判决策/横幅）保持基线对齐（按钮 items-baseline + 图标 self-center）', async () => {
+    const c = await mount(race({ stage: 'judging', preJudgeMode: 'off' }));
     const tune = tuneEntries(c).find((b) => (b.textContent ?? '').includes('调整角色'));
     expect(tune).toBeDefined();
     expect(tune!.className).toContain('items-baseline');
@@ -268,30 +313,46 @@ describe('RaceView · 调整角色按钮图标统一为 SlidersHorizontal', () =
   });
 });
 
-describe('BuilderSection · 「调整角色」与「打开执行会话」水平对齐', () => {
-  /** 「↗ 打开执行会话」链接按钮（按文案定位，避开角色卡同名入口）。 */
-  const openBuilderLink = (c: HTMLElement): HTMLButtonElement | undefined =>
-    Array.from(c.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('打开执行会话')) as
-      | HTMLButtonElement
-      | undefined;
+describe('BuilderSection · 泳道头打开执行会话入口与底栏去重', () => {
+  const openBuilderBtn = (c: HTMLElement): HTMLButtonElement | null =>
+    c.querySelector('button[aria-label="打开执行会话"]') as HTMLButtonElement | null;
 
-  it('building / repairing：与「调整角色」同行，容器走 items-baseline，链接不得挂 self-start', async () => {
-    for (const stage of ['building', 'repairing'] as const) {
-      const c = await mount(race({ stage, sessions: { builder: 'sess-builder' } }));
-      const tune = tuneEntries(c).find((b) => (b.textContent ?? '').includes('调整角色'));
-      const open = openBuilderLink(c);
-      expect(tune, stage).toBeDefined();
-      expect(open, stage).toBeDefined();
-      expect(open!.parentElement, `${stage}：两者必须同处一个行容器`).toBe(tune!.parentElement);
-      expect(open!.parentElement!.className, `${stage}：同行文字必须按基线对齐`).toContain('items-baseline');
-      expect(open!.className, `${stage}：self-start 会把链接顶格上飘 ~4px`).not.toContain('self-start');
+  it('building / repairing / done 有执行会话时在泳道头渲染 ↗ 图标按钮，不再渲染底部长文字链与重复计时', async () => {
+    for (const stage of ['building', 'repairing', 'done'] as const) {
+      const c = await mount(
+        race({
+          stage,
+          sessions: { builder: 'sess-builder' },
+          ...(stage === 'done' ? { delivered: true } : {}),
+        }),
+      );
+      const btn = openBuilderBtn(c);
+      expect(btn, stage).not.toBeNull();
+      expect(btn!.querySelector('svg.lucide-arrow-up-right'), stage).not.toBeNull();
+      // 底部长教学句链接与重复「调整角色」底栏已移除
+      expect(c.textContent ?? '', stage).not.toContain('右侧「变更」面板');
+      expect(Array.from(c.querySelectorAll('button')).filter((b) => (b.textContent ?? '').includes('调整角色'))).toHaveLength(0);
     }
   });
 
-  it('done：独立成行挂在 flex-col 下，保留 self-start 防按钮铺满整宽', async () => {
-    const c = await mount(race({ stage: 'done', sessions: { builder: 'sess-builder' }, delivered: true }));
-    const open = openBuilderLink(c);
-    expect(open).toBeDefined();
-    expect(open!.className).toContain('self-start');
+  it('无执行会话时不渲染 ↗ 打开执行会话按钮', async () => {
+    const c = await mount(race({ stage: 'building', sessions: {} }));
+    expect(openBuilderBtn(c)).toBeNull();
+  });
+
+  it('点击泳道头 ↗ 刷新会话列表并跳转到执行会话', async () => {
+    const selectSpy = vi.spyOn(useChatStore.getState(), 'selectSession').mockImplementation(() => undefined);
+    const sessionList = vi.fn().mockResolvedValue([]);
+    window.cyberslots = { ...window.cyberslots, sessionList };
+    try {
+      const c = await mount(race({ stage: 'building', sessions: { builder: 'sess-builder' } }));
+      await act(async () => {
+        openBuilderBtn(c)!.click();
+      });
+      expect(sessionList).toHaveBeenCalledTimes(1);
+      expect(selectSpy).toHaveBeenCalledWith('sess-builder');
+    } finally {
+      selectSpy.mockRestore();
+    }
   });
 });

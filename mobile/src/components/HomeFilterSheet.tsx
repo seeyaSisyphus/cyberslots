@@ -20,12 +20,12 @@ import { Sheet } from './Sheet';
 import { Ic } from './TurnParts';
 import type { SessionSortKey } from './sessionTree';
 
+export const DEFAULT_HOME_SORT: SessionSortKey = 'status';
+
 export const HOME_SORT_OPTIONS: ReadonlyArray<{ key: SessionSortKey; msgKey: MobileMsgKey }> = [
-  { key: 'updatedAt', msgKey: 'sortRecent' },
-  { key: 'updatedAtAsc', msgKey: 'sortOldest' },
-  { key: 'title', msgKey: 'sortTitle' },
   { key: 'status', msgKey: 'sortStatus' },
-  { key: 'unread', msgKey: 'sortUnread' },
+  { key: 'updated', msgKey: 'sortUpdated' },
+  { key: 'created', msgKey: 'sortCreated' },
 ];
 
 const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
@@ -50,9 +50,9 @@ export function useHomeFilterPrefs(): {
   const [sortKey, setSortKey] = useState<SessionSortKey>(() => {
     try {
       const v = localStorage.getItem(SORT_STORAGE_KEY);
-      return HOME_SORT_OPTIONS.some((o) => o.key === v) ? (v as SessionSortKey) : 'updatedAt';
+      return HOME_SORT_OPTIONS.some((o) => o.key === v) ? (v as SessionSortKey) : DEFAULT_HOME_SORT;
     } catch {
-      return 'updatedAt';
+      return DEFAULT_HOME_SORT;
     }
   });
   // 「隐藏无对话的工作区与项目」默认开启：显式存 '0' 才显示空组。

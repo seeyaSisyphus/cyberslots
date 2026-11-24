@@ -49,7 +49,7 @@
       "engineVersionSource": "probe",
       "sanitizerPolicy": "legacy-unknown-v0",
       "anomalies": [],
-      "evidenceStatus": "live"
+      "evidenceStatus": "superseded"
     },
     {
       "engine": "codex",
@@ -851,7 +851,7 @@
         "filesSha256": "8c2aa30c96f2a46287ae3b77ac516667217a81bc69188491ff91a6e597e4e101"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -1084,8 +1084,123 @@
         "filesSha256": "1d99ac042c08ff048420d803a91e5b3cb6d8e4e02fac89a3c2ccb4475e3daca6"
       },
       "rollbackCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "claude",
+      "version": "2.1.331",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "41c48235887b5d3b0916fc91e23037d82ad55badf0f3a328c86b9ec430de61cd",
+      "recordedAt": "2026-11-24T01:39:31.020Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 逐条核对 2.1.331 真机 14 场景 wire：结构差异全部落在既知帧 in:proc:system 与 in:proc:result 上 —— 新增可选字段 $.served_by_anthropic / $.sandbox_enabled / $.messaging_socket_path / $.begun_message_ids；删除的 $.plugins[].version 是本机卸载 better-harness 插件所致（同批 skills / slash_commands 也少了该插件条目），不是上游协议变更。无新增帧类型、方法或工具（census added 全为空），适配器不消费这些字段，故无行为差异。approval 的 $.request.input.skill / $.tool_use_result 差异、plan 的 WebSearch 输入差异，都是模型本轮改选 Bash/WebSearch 造成的频谱内模型行为差异，两遍复录方差 0。 (basic-turn:6, edit:6, question:6, question-multi:5, cancel:36, approval:22, shell:5, shell-error:5, subagent:6, plan:41, resume:8, compact:5, background:5, steer:6)",
+        "accepted-review: 重录后 expected.json 的差异逐场景核对：basic-turn、edit、question、question-multi、shell、shell-error、steer、resume、compact、background、subagent、approval、plan、cancel 的变化均源于本轮模型实际产出（正文占位长度、costUsd 数值、approval 工具由 Skill 改选 Bash、plan 的 WebSearch 缺席、background 子代理 totalDurationMs 时长）与新增可选字段带来的事件重排，不是适配器映射退化；回放语义不变量（turn 起收各一次、stopReason、无 error 事件、usage 入账、resume 续接 id 一致、plan 模式帧、approval 权限卡、background 续跑收口）在 14 场景全部 drive=ok，无用户可见退化。"
+      ],
+      "revision": {
+        "gitHead": "66060f9048edf49b0bfb081289755a7d16c8e405",
+        "dirty": true,
+        "filesSha256": "2e6767e6df9af021fd7f67065a990dbb3c009d32d5e54f94548a4821c06437f6"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "certified"
+    },
+    {
+      "engine": "omp",
+      "version": "19.1.1",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "f1644fa1875109e6e7fe6bc4e774e74f3d5580bda671cfc2f5230f930ec83fc6",
+      "recordedAt": "2026-11-24T01:42:24.142Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 终审 omp 19.1.0→19.1.1：engine:protocol:diff v19.1.0→v19.1.1 的生成协议产物 9/9 文件逐字节相同（$defs/required/properties 零增删、无类型变化、无搬家），14 场景真机录制（engineVersionSource=probe，探针 deepseek/deepseek-v4-pro）真实适配器回放全部 drive=ok、unclassifiedFrames 为空。系统性结构新增只有 in:rpc:response 里的模型兼容性元数据：basic-turn、edit、question、question-multi、cancel、approval、shell、shell-error、subagent、background、compact、question-choice-free-text、resume、steer 全部 14 场景都新增 $.data.model.compat.splitToolCalls、$.data.model.compat.whenThinking.splitToolCalls、$.data.models[].compat.splitToolCalls、$.data.models[].compat.whenThinking.splitToolCalls 四个纯加性 boolean（上游 openai-completions 的 tool-call 消息拆分重放开关），src/main/engine/omp/** 对 model.compat 零读取点，不进卡片/提问/审批/子代理任何用户可见面。question 的 out:rpc:extension_ui_response 由 $.data.session 变为 $.data.focus 是模型自撰 HTML 表单的字段名不同（同一表单一次性提交的单键），question-multi、question-choice-free-text 同批无此差异，适配器按字段名原样回传。subagent 的 in:rpc:subagent_progress 少 $.payload.progress.streaming（可选对象，仅当进度快照瞬间有在途流式调用时出现）、in:rpc:tool_execution_update 少 $.partialResult.details.jobs[].contextTokens（可选数值），两项本应用均零消费点（全目录 grep 无读取），属进度快照时刻差异而非版本移除。用户后果为零。 (basic-turn:4, edit:4, question:6, question-multi:4, cancel:4, approval:4, shell:4, shell-error:4, subagent:7, background:4, compact:4, question-choice-free-text:4, resume:4, steer:4)",
+        "accepted-review: Class-C 语义终审 omp 19.1.0→19.1.1：14 场景回放 drive=ok、断言零违例，Staging expected.json 只有 5 个场景 SEMANTIC_CHANGED，且全部落在契约 598 的非不变量面。approval 的 events.counts.tool.upsert 5→6：工具调用名册不变（仍为单张 bash 卡，tool_execution_start 只有 bash 一次），多出的一条是同卡的过程补丁帧。edit、question 的 messages 5→6：本轮模型先输出一段 thinking 再出正文（messages[3].kind text→thinking、turn_end 顺延一位），remote 投影同构变化；question 的 answeredOptionId dev→race 来自模型自撰的 ask 表单选项 id（表单字段名 session→focus 同源），卡片形态与作答链路不变。question-choice-free-text 的 messages 6→5：少一段 thinking/正文气泡，提问作答与自由文本回填不变。subagent 的 tool.upsert 32→29、messages 10→11、transcript 2→1、transcriptIds ReplySubagentOk→EchoSubagentOk、stats.totalDurationMs/totalTokens 差异：子代理 id 是模型自起名，转录条数与思考块由本轮模型是否先推理决定，用量本身逐回合浮动；task 卡、wait 卡、审批卡与子代理终态计数未减，展开区仍有过程流转录。basic-turn、cancel、compact、background、question-multi、resume、shell、shell-error、steer 均为 VALUE_ONLY（思考/正文 delta 计数、token 与脱敏文本长度、contextUsed 数值浮动）。无可感知外观或交互变化。"
+      ],
+      "revision": {
+        "gitHead": "66060f9048edf49b0bfb081289755a7d16c8e405",
+        "dirty": true,
+        "filesSha256": "9a041d3e9449cb2de758692b97ff4c46da0c36ebb72107d1b315d00a4019b448"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "certified"
+    },
+    {
+      "engine": "opencode",
+      "version": "2.4.1",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "capability-probe",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "steer",
+        "steer-ack",
+        "steer-cancel",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "80fffe105cc498418c99f4b7c5aa2c1ce7ec4cc6a8de288e9aefa6dac2b70a30",
+      "recordedAt": "2026-11-24T01:50:26.345Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: resume：两份 2.4.1 probe 录制相对 2.3.2 均仅删除 in:ws:session.agent.selected 的 data.previous，run1/run2 结构方差=0；该帧已登记为内部 agent 选择回显，无卡片或会话状态消费方，删除不影响提问、工具、用量、回合收尾或 resume 续接，故接受此结构变化。 (resume:1)",
+        "accepted-review: 已审阅 18 场景 staging expected 与真实回放：approval/background/basic-turn/cancel/capability-probe/edit/plan/question-free-text/question-multi/steer/steer-ack/steer-cancel 为 toolCallId/requestId、usage.used/costUsd 和脱敏正文/分片值波动（cancel 的 expected 为 CLEAN）；question/shell/subagent/todowrite/compact/resume 的 thinking.delta 有无、text.delta 分片及 I/O 顺序变化不改变 permission.request/resolved、plan.update、tool.upsert、background.status、turn.started/ended 语义；subagent 后台收卡与自发 turn 2、compact 压缩卡、resume 两阶段续接均正常，18 场景 EngineTestDriver drive=ok 且无用户可见能力退化。"
+      ],
+      "revision": {
+        "gitHead": "66060f9048edf49b0bfb081289755a7d16c8e405",
+        "dirty": true,
+        "filesSha256": "8c714669ca785195cdaff1d8a8280e28414feef4557e764142fd3ddc9c6d1441"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
     }
   ]
 }

@@ -88,6 +88,18 @@
 - **i18n 四处齐备**：`raceHomeMultiTitle` / `raceHomeMultiDecision` / `raceHomeMultiAttention` / `raceHomeExpand` / `raceHomeCollapse` 在手机端 `zh.ts` / `en.ts` / `types.ts` 与桌面 `src/renderer/src/i18n/domains/race.ts` 同步补齐，占位符 `{n}` 双端与端内严格一致；英文采用分词形式（`{n} awaiting decision` / `{n} needing attention`）规避单复数动词一致性。
 - **测试**：`mobile/src/pages/HomePage.raceStrip.test.tsx` 新增「多场聚合收起/展开 + 优先级排序 + 批量隐藏与撤销」用例（全套件 5/5 PASS）；`HomePage.raceNoticeDismiss.test.tsx` 10/10 PASS 保证单场契约零回归；按契约 203 做三处变异自检（撤销改 no-op / 砍掉优先级排序 / 砍掉多场分支）**逐条确认转红**后还原复验绿。
 
+#### 4.2 首页赛马提示卡去黄底与中性卡体系收口（2026-11-25，契约 681）
+
+- **用户诉求**：附手机端首页实拍截图反馈「顶部赛马黄色背景太重了，抢占了视觉重心。根据整体风格好好设计下」。
+- **判据（设计规范遗漏）**：卡片原为整块 `color-mix(in srgb, var(--accent) 10%, var(--bg-panel))` 底 + `30%` 金边，图标圆片再叠 `16%` 品牌金底，环节名 `text-accent` —— 首页第一屏一块整金黄压过下方中性灰白 / 深曜石体系的会话卡、项目组头与待审批卡。既有契约只规划过「金色高亮提示条」（契约 71 / 105）与「列表行去彩色底」（契约 149）、「图形信号充足即去同义文字」（契约 356），漏了「常驻提示卡与列表同源」。
+- **改法**：
+  - **tone 表单一真源** `cardChromeStyle(tone)`：`running` 走中性底 `color-mix(in srgb, var(--bg-panel) 82%, var(--bg))` + `1px solid color-mix(in srgb, var(--line) 80%, transparent)` + `0 1px 2px`（`ink` 4%）；`decision` / `interrupted` 只换语义细边框（`warn` 34% / 28%）；`error` 才用极淡语义底（`err` 4% + 32% 边）。单场与多场共用同一张表。
+  - **状态三通道**：图标圆片 `RaceHorseDisc`（`h-7 w-7`）恒中性底 `var(--bg-hover)`，仅 `running` 叠 `ring-1 ring-accent/35` + `PlanetOrbit targetSize={28}` 星轨；非运行态靠右上角 2px 状态点（待决策 `accent` 呼吸 / 失败 `err` / 打断 `warn`）。环节名 `stageLabelClass`：进行中 `text-ink-soft`、待决策 `warn`、失败 `err`；行尾箭头中性态 `text-ink-faint`。多场头部紧急徽标 `rounded-full` → `rounded-md` 语义微标（10.5px），按「待决策 > 失败 > 打断」互斥择一。
+  - **组件抽离**：单场 / 多场两段内联 JSX（展开态 `racesExpanded`、徽标计数、`HomeRaceResumeChip` / `HomeRaceBatchResumeChip` 接线）抽成 `mobile/src/components/HomeRaceNoticeCard.tsx`；`HomePage.tsx` 只保留 `<HomeRaceNoticeCard races={visibleHomeRaces} … />`，净减约 230 行（`arch-budget-guard` 新增越界 0）。
+  - **展开区对轴**：去掉行间 `divide-y` 硬线，改头部 `line` 40% 微细线 + `space-y-0.5` 留白；行首状态槽 `w-7`（28px）与头部圆片同宽，外层 `px-1.5` + 行按钮 `px-1.5` = 12px 与头部 `pl-3` 同轴贯通。
+- **不变项**：左滑隐藏 + 签名自动重现（Snooze）、行动紧迫度排序、多场限高内滚 `max-h-[232px]`、就地续跑胶囊、`#race/:id` 直达与 i18n 键全部不动。
+- **测试**：`mobile/src/pages/HomePage.raceStrip.test.tsx` 新增 2 例并强化 1 例（进行态背景含 `var(--bg-panel)` 且不含 `var(--accent)`、边框含 `var(--line)`、圆片底 `var(--bg-hover)`、环节名 `text-ink-soft`；待决策态中性底 + `warn` 细边；展开行状态槽 `w-7` 与微标 `rounded-md`）。定向 `npx vitest run mobile/src/pages/HomePage.raceStrip.test.tsx mobile/src/pages/HomePage.raceNoticeDismiss.test.tsx` **17 例全绿**，`HomePage.*` 19 套件 **117 例全绿**；`typecheck:mobile` / `typecheck:web` / `typecheck:tests` / `lint` / `build:mobile` / `i18nEnglishPurity` 通过。真机连线上游桌面**待用户实测**。
+
 ### 5. 手机端首发赛马宿主会话自动命名（Commit `0e2eb6c`，`src/main/remote/rpcHandler.ts`）
 
 - **问题根因**：

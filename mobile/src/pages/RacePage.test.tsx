@@ -302,6 +302,87 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     expect(container.textContent).toContain('已冲线 🏁');
   });
 
+  it('裁判环节：步骤条高亮线停在第 3 步（2/5）且第 3 步圆形数字「3」与行星轨道拆为兄弟节点', async () => {
+    const race = makeRace({ stage: 'judging', interrupted: false });
+    useRemoteStore.setState({
+      raceViewModels: { [race.id]: race },
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    // 进度条不能因 fillRank=3 越过裁判画到第 4 步（building）
+    // calc((100% - 100% / 6) * 0.4) -> calc(33.3333%)（若误用 fillRank=3 则是 50%）
+    const fillBar = Array.from(container.querySelectorAll('div')).find(
+      (el) => el.style.background === 'var(--accent)' && el.style.width.includes('calc('),
+    );
+    expect(fillBar).toBeTruthy();
+    expect(fillBar?.style.width).toMatch(/33\.33/);
+
+    // 第 3 步节点圆形徽标「3」独立于行星轨道 SVG（兄弟节点而非嵌套在 scale-110 容器里）
+    const stepBadge = Array.from(container.querySelectorAll('div.rounded-full')).find(
+      (el) => el.textContent?.trim() === '3',
+    );
+    expect(stepBadge).toBeTruthy();
+    expect(stepBadge?.querySelector('svg')).toBeNull();
+    expect(stepBadge?.parentElement?.querySelector('circle[r="15"]')).not.toBeNull();
+  });
+
+  it('初审执行失败（stopped）：初审卡片保留并同时提供「重试」与「调整角色」（预聚焦 preJudge）', async () => {
+    const race = makeRace(
+      {
+        stage: 'judging',
+        interrupted: false,
+        preJudgeMode: 'suggest',
+        preJudgeSettled: true,
+        roles: {
+          racerA: { engine: 'codex', modelId: 'm1' },
+          racerB: { engine: 'codex', modelId: 'm2' },
+          preJudge: { engine: 'kimi', modelId: 'k3.1-pro' },
+          judge: { engine: 'codex', modelId: 'm1' },
+          builder: { engine: 'codex', modelId: 'm1' },
+        },
+        sessions: { racerA: 'sa', racerB: 'sb', preJudge: 'sp' },
+      },
+      {},
+      { sessionStatuses: { preJudge: 'error' } },
+    );
+    useRemoteStore.setState({
+      raceViewModels: { [race.id]: race },
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    // 定位包含「初审」的卡片，确认同一张卡既有「重试」也有「调整角色」
+    const preJudgeCard = Array.from(container.querySelectorAll('div.rounded-2xl')).find(
+      (el) =>
+        (el.textContent ?? '').includes('初审') &&
+        el.querySelector('button[aria-label="重试"]') &&
+        el.querySelector('button[aria-label="调整角色"]'),
+    );
+    expect(preJudgeCard).toBeTruthy();
+    const preJudgeTuneBtn = preJudgeCard!.querySelector('button[aria-label="调整角色"]') as HTMLButtonElement;
+    await act(async () => {
+      preJudgeTuneBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(document.body.querySelector('[data-race-tune-sheet]')).not.toBeNull();
+    expect(document.body.querySelector('[data-tune-role="preJudge"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-tune-role="judge"]')).toBeNull();
+  });
+
   it('选手对决区：Token 用量一律展示为 M/k 紧凑格式，彻底杜绝千分位逗号', async () => {
     const race = makeRace(
       {
@@ -1847,5 +1928,80 @@ describe('RacePage · 终局摘要与同步态及执行⇄审计闭环细分状�
 
     const text = container.textContent ?? '';
     expect((text.match(/已冲线 🏁/g) ?? []).length).toBe(2);
+  });
+});
+
+describe('RacePage · 角色卡放大图标同构（与 subagent 一致使用 Maximize2 双向箭头）', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, racesLoaded: true });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('参赛选手卡与裁决/实施角色卡底部放大入口均渲染 Maximize2（无 ArrowUpRight）', async () => {
+    const planningVm = makeRace(
+      {
+        stage: 'planning',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { racerA: 'sess-a', racerB: 'sess-b' },
+      },
+      {},
+      { sessionStatuses: { racerA: 'running', racerB: 'idle' } },
+    );
+    useRemoteStore.setState({
+      raceViewModels: { [planningVm.id]: planningVm },
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const racerCards = [...container.querySelectorAll('div.cursor-pointer.rounded-2xl')];
+    expect(racerCards.length).toBe(2);
+    for (const card of racerCards) {
+      expect(card.querySelector('svg.lucide-maximize2')).not.toBeNull();
+      expect(card.querySelector('svg.lucide-arrow-up-right')).toBeNull();
+    }
+
+    const buildingVm = makeRace(
+      {
+        stage: 'building',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          builder: { engine: 'kimi', modelId: 'k3.1-pro' },
+        },
+        sessions: { racerA: 'sess-a', racerB: 'sess-b', builder: 'sess-builder' },
+      },
+      {},
+      { sessionStatuses: { builder: 'running' } },
+    );
+    await act(async () => {
+      useRemoteStore.setState({ raceViewModels: { [buildingVm.id]: buildingVm } });
+    });
+
+    const execCards = [...container.querySelectorAll('div.cursor-pointer.rounded-2xl')];
+    expect(execCards.length).toBe(1);
+    expect(execCards[0]!.querySelector('svg.lucide-maximize2')).not.toBeNull();
+    expect(execCards[0]!.querySelector('svg.lucide-arrow-up-right')).toBeNull();
   });
 });

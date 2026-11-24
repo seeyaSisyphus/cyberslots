@@ -29,8 +29,8 @@ describe('antigravityWarmup shared helpers', () => {
   it('按模型通道拆分并保留跨账号目录去重并集', () => {
     expect(antigravityChannelForModel('claude-opus-4-6-thinking')).toBe('thirdParty');
     expect(antigravityChannelForModel('gemini-3.1-pro-high')).toBe('gemini');
-    expect(antigravityChannelForModel('gemini-4-argon-high')).toBe('argon');
-    expect(antigravityRequiredQuotaWindows('argon')).toEqual(['weekly']);
+    expect(antigravityChannelForModel('gemini-4-argon-high')).toBe('gemini');
+    expect(antigravityRequiredQuotaWindows('gemini')).toEqual(['5h', 'weekly']);
 
     const freeCatalog = [{ slug: 'gemini-3-flash', displayName: 'Gemini 3 Flash', efforts: ['low', 'medium'], defaultEffort: 'low' }];
     const paidCatalog = [
@@ -42,7 +42,7 @@ describe('antigravityWarmup shared helpers', () => {
     expect(merged.map((m) => m.slug)).toEqual(['gemini-3-flash', 'claude-sonnet-4-6', 'gemini-4-argon']);
     expect(merged[0]?.efforts).toEqual(['low', 'medium', 'high']);
     expect(antigravityModelsForChannel(merged, 'thirdParty').map((m) => m.slug)).toEqual(['claude-sonnet-4-6']);
-    expect(antigravityModelsForChannel(merged, 'argon').map((m) => m.slug)).toEqual(['gemini-4-argon']);
+    expect(antigravityModelsForChannel(merged, 'gemini').map((m) => m.slug)).toEqual(['gemini-3-flash', 'gemini-4-argon']);
   });
 
   it('账号分级检测：缺省 quota 返回 undefined，有 windows 只暴露真实通道交集', () => {
@@ -82,11 +82,11 @@ describe('antigravityWarmup shared helpers', () => {
     const step2 = mergeAntigravityWarmupPatch(step1, {
       channels: {
         thirdParty: { modelId: null, effort: '' },
-        argon: { enabled: false },
+        gemini: { enabled: false },
       },
     });
     expect(step2.channels.thirdParty).toEqual({ enabled: true });
-    expect(step2.channels.argon).toEqual({ enabled: false });
+    expect(step2.channels.gemini).toEqual({ enabled: false });
     expect(step2.slots).toEqual([1, 2, 5]);
   });
 
@@ -107,7 +107,13 @@ describe('antigravityWarmup shared helpers', () => {
       efforts: ['low', 'high'],
       explicitModel: true,
     });
-    expect(resolveWarmupChannelSelection({ enabled: true, modelId: 'claude-sonnet-4-6' }, models, 'argon')).toBeUndefined();
+    expect(resolveWarmupChannelSelection({ enabled: true, modelId: 'claude-sonnet-4-6' }, models, 'gemini')).toEqual({
+      modelId: 'gemini-3-flash',
+      effort: 'low',
+      efforts: ['low', 'medium'],
+      explicitModel: false,
+    });
+    expect(resolveWarmupChannelSelection({ enabled: true, modelId: 'claude-sonnet-4-6' }, [models[1]!], 'gemini')).toBeUndefined();
   });
 
   it('周限额刷新判定：处理账号缺桶、5h 耗尽、已滚动及同周期幂等去重', () => {
@@ -176,11 +182,11 @@ describe('antigravityWarmup shared helpers', () => {
     const sanitizedCross = sanitizeAntigravityWarmup({
       channels: {
         gemini: { enabled: true, modelId: 'claude-sonnet-4-6' },
-        argon: { enabled: true, modelId: 'custom-experimental-model' },
+        thirdParty: { enabled: true, modelId: 'custom-experimental-model' },
       },
     });
     expect(sanitizedCross.channels.gemini?.modelId).toBeUndefined();
-    expect(sanitizedCross.channels.argon?.modelId).toBe('custom-experimental-model');
+    expect(sanitizedCross.channels.thirdParty?.modelId).toBe('custom-experimental-model');
 
     const mergedCross = mergeAntigravityWarmupPatch(
       defaultAntigravityWarmupSettings(),

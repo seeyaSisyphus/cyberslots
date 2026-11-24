@@ -1,0 +1,353 @@
+{
+  "changes": [],
+  "events": {
+    "counts": {
+      "error": 0,
+      "permission.request": 2,
+      "permission.resolved": 2,
+      "text.delta": 6,
+      "thinking.delta": 71,
+      "tool.upsert": 2,
+      "turn.ended": 1,
+      "turn.started": 1
+    },
+    "endings": [
+      {
+        "stopReason": "end_turn",
+        "turnId": 1,
+        "usage": {
+          "apiCalls": 2,
+          "cachedInputTokens": 27008,
+          "contextMax": 1048576,
+          "contextUsed": 13676,
+          "inputTokens": 27602,
+          "outputTokens": 252,
+          "totalTokens": 27854
+        }
+      }
+    ]
+  },
+  "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          5,
+          6,
+          3,
+          3,
+          4,
+          4,
+          4,
+          5,
+          3,
+          4,
+          8,
+          4,
+          9,
+          7,
+          10,
+          3,
+          4,
+          5,
+          1,
+          3,
+          4,
+          5,
+          9,
+          4,
+          5,
+          5,
+          1,
+          6,
+          4,
+          8,
+          9,
+          10,
+          1,
+          3,
+          2,
+          3,
+          7,
+          4,
+          5,
+          5,
+          4,
+          6,
+          3,
+          7,
+          1
+        ],
+        "placeholders": 46,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "red",
+      "answeredOptionIds": null,
+      "isQuestion": true,
+      "kind": "ask_user",
+      "multiSelect": false,
+      "optionCount": 3,
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "small",
+      "answeredOptionIds": null,
+      "isQuestion": true,
+      "kind": "ask_user",
+      "multiSelect": false,
+      "optionCount": 3,
+      "turnId": 1
+    },
+    {
+      "additions": null,
+      "changeKind": null,
+      "deletions": null,
+      "diff": null,
+      "kind": "tool_call",
+      "locations": [],
+      "patch": null,
+      "status": "completed",
+      "text": {
+        "lengths": [
+          53
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "title": {
+        "lengths": [
+          53
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "other",
+      "toolName": "ask",
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          5,
+          9,
+          1,
+          6,
+          1,
+          3,
+          1,
+          5,
+          1,
+          5,
+          1,
+          2,
+          7,
+          6,
+          5,
+          2,
+          3,
+          2,
+          3,
+          2,
+          3,
+          4,
+          7,
+          1
+        ],
+        "placeholders": 25,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          1,
+          3,
+          2,
+          3,
+          2,
+          3
+        ],
+        "placeholders": 6,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "engine": "omp",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 27008,
+        "contextMax": 1048576,
+        "contextUsed": 13676,
+        "inputTokens": 27602,
+        "outputTokens": 252,
+        "totalTokens": 27854
+      }
+    }
+  ],
+  "remote": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          5,
+          6,
+          3,
+          3,
+          4,
+          4,
+          4,
+          5,
+          3,
+          4,
+          8,
+          4,
+          9,
+          7,
+          10,
+          3,
+          4,
+          5,
+          1,
+          3,
+          4,
+          5,
+          9,
+          4,
+          5,
+          5,
+          1,
+          6,
+          4,
+          8,
+          9,
+          10,
+          1,
+          3,
+          2,
+          3,
+          7,
+          4,
+          5,
+          5,
+          4,
+          6,
+          3,
+          7,
+          1
+        ],
+        "placeholders": 46,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "ask_user",
+      "turnId": 1
+    },
+    {
+      "kind": "ask_user",
+      "turnId": 1
+    },
+    {
+      "detail": {
+        "lengths": [
+          53
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "kind": "tool_call",
+      "locations": [],
+      "status": "completed",
+      "title": {
+        "lengths": [
+          53
+        ],
+        "placeholders": 1,
+        "residualChars": 0
+      },
+      "toolKind": "other",
+      "toolName": "ask",
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          3,
+          5,
+          9,
+          1,
+          6,
+          1,
+          3,
+          1,
+          5,
+          1,
+          5,
+          1,
+          2,
+          7,
+          6,
+          5,
+          2,
+          3,
+          2,
+          3,
+          2,
+          3,
+          4,
+          7,
+          1
+        ],
+        "placeholders": 25,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": {
+        "lengths": [
+          1,
+          3,
+          2,
+          3,
+          2,
+          3
+        ],
+        "placeholders": 6,
+        "residualChars": 0
+      },
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "turnId": 1
+    }
+  ],
+  "terminal": {
+    "ends": 1,
+    "openTurns": [],
+    "starts": 1
+  }
+}

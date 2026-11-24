@@ -391,6 +391,24 @@
 
 ---
 
+## 17. 2026-11-25 收口：多选引擎网格去掉行尾对号（选中态只留白底抬升）
+
+用户附手机端「跨引擎子代理」抽屉截图提「**已选中的引擎右侧不要有对号**」，追问范围后裁定「**都去掉**」（移动端与桌面端同步）。判据：**功能设计遗漏 / 选中态视觉通道收口**（非纯代码 bug）—— 引擎网格的选中态自始由抬升白底滑块承载（单选档滑动滑块；网格是等权均分的定宽格，契约 265），§16 加多选档时又在格内尾部追加一枚 12px 对号，同一件事出现两个视觉通道；且这枚对号不参与均分：手机端把「品牌图标 + 名字」整体推离列轴（已选格图标与未选格不同轴），桌面 2 列网格 `flex-1` 文字 + `ml-auto` 对号把短名挤到左侧、右端留一大块空白。属「多选档只按『一眼看出选中』追加标记、未按引擎网格既有选中视觉通道与对齐公理规划」的设计遗漏。
+
+### 17.1 改法
+
+- `mobile/src/components/EnginePicker.tsx`：删 `lucide-react` 的 `Check` 导入与格内尾部 `{multi && active ? <Check size={12} className="shrink-0 text-accent" /> : null}`；多选选中态只剩 `bg-bg shadow-[0_1px_4px_rgba(0,0,0,.18)] text-ink`，命中语义仍由 `aria-pressed` 承载。
+- `src/renderer/src/components/composer/XAgentPopover.tsx`：删 `Check` 导入与 `{selected ? <Check size={12} className="ml-auto shrink-0 text-accent" /> : null}`；选中态仍为 `bg-bg font-medium text-ink shadow-sm`。
+- **一律不变**：单选档的滑动白底滑块（`!multi && pill`）、未安装隐藏 / 达 `maxSelected` 禁点 / 已选但不可用引擎仍可取消、多选档不展开 DSH 附翼、多目标胶囊与「模型与思考深度」二级视图；模型列表行尾的 Accent 勾号（契约 102）是列表行「当前值」标记，与网格格内选中态不是同一件事，不动。
+
+### 17.2 回归锚点与验证
+
+- `mobile/src/components/EnginePicker.test.tsx`：多选用例补断言 —— 已选格内 `svg` 恰 1 个（只有品牌字形）、`.lucide-check` 为 `null`。
+- `src/renderer/src/components/composer/XAgentUi.test.tsx`：桌面浮层用例按 `bg-bg` 筛出已选格，同构断言 1 个 `svg` 且无 `.lucide-check`（夹具为 2 个已选引擎，断言计数兼作选择器有效性的自检）。
+- 定向 `npx vitest run mobile/src/components/EnginePicker.test.tsx mobile/src/components/XAgentMobileUi.test.tsx src/renderer/src/components/composer/XAgentUi.test.tsx mobile/src/components/EnginePickerSheet.test.tsx` → **4 文件 / 25 例全绿**；`npm run typecheck` 四段与全链静态守卫通过，改动 4 文件 `oxlint` 0 warning / 0 error，`node scripts/scope-guard.mjs` 通过。按契约 417 **未跑全量**；双端观感**待用户实测**。
+
+---
+
 ## 相关
 
 - §4.156 跨引擎子代理/后台派发回执正名与后台活跃生命周期契约（任务卡语义、后台活跃态）

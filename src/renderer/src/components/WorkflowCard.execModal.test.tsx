@@ -668,4 +668,22 @@ describe('子代理执行过程大窗：TaskCard 完整历史', () => {
     expect(container.textContent).toContain('LIVE_ONLY');
     expect(container.textContent).toContain('完整历史暂不可用');
   });
+
+  it('后端返回 source=live-only（无独立完整历史通道）→ 展示 live、不弹降级提示且首探即停表', async () => {
+    vi.useFakeTimers();
+    transcriptSpy().mockResolvedValue({ entries: [], source: 'live-only' });
+    const { container } = await mount(
+      <MessageList sessionId="s1" messages={[user('u1', 1), taskWithTranscript('LIVE_ONLY')]} />,
+    );
+    await openTaskModal(container);
+    expect(transcriptSpy()).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain('LIVE_ONLY');
+    expect(container.textContent).not.toContain('完整历史暂不可用');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    await flush();
+    expect(transcriptSpy(), 'live-only 引擎首探后不得继续退避轮询').toHaveBeenCalledTimes(1);
+  });
 });

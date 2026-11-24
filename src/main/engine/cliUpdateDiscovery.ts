@@ -201,12 +201,16 @@ export function npmLaunch(args: readonly string[], prefix?: string): NpmLaunchSp
 const LATEST_TTL_MS = 10 * 60_000;
 const LATEST_TIMEOUT_MS = 12_000;
 
-interface LatestEntry {
+export interface LatestVersionLookup {
   value?: string;
+  error?: string;
+}
+
+interface LatestEntry extends LatestVersionLookup {
   failedAt?: number;
 }
 const latestCache = new Map<string, LatestEntry>();
-const latestInFlight = new Map<string, Promise<string | undefined>>();
+const latestInFlight = new Map<string, Promise<LatestVersionLookup>>();
 
 let registryCache: string | undefined;
 export function npmRegistry(): string {
@@ -234,47 +238,60 @@ export function resetNpmRegistryCache(): void {
   registryCache = undefined;
 }
 
-function registryUrl(packageName: string): string {
-  const base = npmRegistry();
-  const path = packageName.startsWith('@') ? packageName.replace('/', '%2F') : packageName;
-  return `${base}/${path}`;
+function npmViewFailure(res: { status: number | null; stdout: string; stderr: string; error?: string }): string {
+  const output = `${res.stderr}\n${res.stdout}`;
+  const http = /\bE(\d{3})\b/.exec(output) ?? /\b([45]\d{2})\s+(?:Unauthorized|Forbidden|Not Found|Payment Required|Too Many Requests)\b/i.exec(output);
+  if (http) return `HTTP ${http[1]}`;
+  const network = /\b(ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|EAI_AGAIN)\b/.exec(output);
+  if (network) return network[1]!;
+  if (res.error) return res.error;
+  return `npm view exited with code ${res.status ?? 'unknown'}`;
 }
 
-async function fetchLatest(packageName: string, tag: string): Promise<string | undefined> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), LATEST_TIMEOUT_MS);
+async function queryLatest(packageName: string, tag: string): Promise<string> {
+  const launch = npmLaunch(['view', `${packageName}@${tag}`, 'version', '--json']);
+  const res = await spawnProbe(
+    {
+      command: launch.command,
+      args: launch.args,
+      shell: launch.shell,
+      env: launch.env,
+    },
+    LATEST_TIMEOUT_MS,
+  );
+  if (res.timedOut) throw new Error(`npm view timed out after ${LATEST_TIMEOUT_MS}ms`);
+  if (res.status !== 0) throw new Error(npmViewFailure(res));
+  let data: unknown;
   try {
-    const res = await fetch(registryUrl(packageName), {
-      signal: ctrl.signal,
-      headers: { accept: 'application/json' },
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as { 'dist-tags'?: Record<string, unknown> };
-    const latest = data['dist-tags']?.[tag];
-    return typeof latest === 'string' && latest.trim() ? latest.trim() : undefined;
-  } finally {
-    clearTimeout(timer);
+    data = JSON.parse(res.stdout);
+  } catch {
+    throw new Error('npm view returned invalid JSON');
   }
+  if (typeof data !== 'string' || !data.trim()) throw new Error('npm view returned no version');
+  return data.trim();
 }
 
-export function latestFor(packageName: string, force: boolean, tag = 'latest'): Promise<string | undefined> {
+export function latestFor(packageName: string, force: boolean, tag = 'latest'): Promise<LatestVersionLookup> {
   const key = `${packageName}@${tag}`;
   const cached = latestCache.get(key);
   if (!force && cached) {
-    if (cached.value) return Promise.resolve(cached.value);
-    if (cached.failedAt && Date.now() - cached.failedAt < LATEST_TTL_MS) return Promise.resolve(undefined);
+    if (cached.value) return Promise.resolve({ value: cached.value });
+    if (cached.failedAt && Date.now() - cached.failedAt < LATEST_TTL_MS) {
+      return Promise.resolve({ error: cached.error ?? 'npm view failed' });
+    }
   }
   const running = latestInFlight.get(key);
   if (running) return running;
-  const p = fetchLatest(packageName, tag)
+  const p = queryLatest(packageName, tag)
     .then((value) => {
-      latestCache.set(key, value ? { value } : { failedAt: Date.now() });
-      return value;
+      latestCache.set(key, { value });
+      return { value };
     })
     .catch((err) => {
-      latestCache.set(key, { failedAt: Date.now() });
+      const error = err instanceof Error && err.message.trim() ? err.message.trim() : String(err);
+      latestCache.set(key, { failedAt: Date.now(), error });
       log.warn('engine.update', 'latest version lookup failed', { packageName, tag, registry: npmRegistry() }, err);
-      return undefined;
+      return { error };
     })
     .finally(() => {
       if (latestInFlight.get(key) === p) latestInFlight.delete(key);

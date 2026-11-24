@@ -55,7 +55,7 @@ function poolFor(slot: AntigravityAccountSlotId, remainingFraction: number): Ant
 }
 
 describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', () => {
-  it('优先用 label 展示，通道精简为 Claude/Gemini/Argon，右对齐无进度条且水位按 min(5h,7d)', async () => {
+  it('优先用 label 展示，通道精简为 Claude/Gemini，右对齐无进度条且水位按 min(5h,7d)', async () => {
     const resetsAt = Date.now() + 2 * 3_600_000 + 5 * 60_000 + 30_000;
     const data: OmpQuota = {
       ok: true,
@@ -68,7 +68,6 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
             { channel: 'claude', channelLabel: 'Claude / GPT', windowId: '5h', windowLabel: '5h', remainingFraction: 1, resetsAt, status: 'ok' },
             { channel: 'claude', channelLabel: 'Claude / GPT', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.25, resetsAt: undefined, status: 'ok' },
             { channel: 'gemini', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.4, resetsAt: undefined, status: 'ok' },
-            { channel: 'gemini-argon', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.65, resetsAt: undefined, status: 'ok' },
           ],
         },
         {
@@ -88,7 +87,7 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
     expect(text).not.toContain('hidden@example.com');
     expect(text).toContain('Claude');
     expect(text).not.toContain('Claude / GPT');
-    expect(text).toContain('Argon');
+    expect(text).not.toContain('Argon');
     expect(text).not.toContain('Gemini Argon');
     expect(text).toContain('legacy@example.com');
     expect(text.match(/Gemini/g)?.length).toBeGreaterThanOrEqual(2);
@@ -114,7 +113,6 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
     expect(levels).toEqual([
       { level: '25', tone: 'warn' },
       { level: '40', tone: 'ok' },
-      { level: '65', tone: 'ok' },
       { level: '0', tone: 'err' },
     ]);
     const claudeCell = [...container.querySelectorAll('span')].find((el) => el.textContent === 'Claude')?.parentElement;
@@ -139,7 +137,7 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
     expect(text).toContain('余量查询中');
   });
 
-  it('合并计费池账号（argonInGemini: true）显示为 Gemini + Argon，不重复渲染独立 Argon 行', async () => {
+  it('已合并 Argon 的账号统一显示为 Gemini，不再展示 Gemini + Argon', async () => {
     const now = Date.now();
     const mergedPool: AntigravityAccountPoolSnapshot = {
       activeSlot: 8,
@@ -154,7 +152,6 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
           email: 'merged@example.com',
           quota: {
             queriedAt: now,
-            argonInGemini: true,
             windows: [
               { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
               { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
@@ -173,7 +170,8 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
     const text = container.textContent ?? '';
     expect(text).toContain('merged@example.com');
     expect(text).toContain('Claude');
-    expect(text).toContain('Gemini + Argon');
+    expect(text).toContain('Gemini');
+    expect(text).not.toContain('Argon');
     expect(text).toContain('99%');
     expect(text).toContain('28%');
     const levels = [...container.querySelectorAll('svg[data-quota-level]')].map((el) => ({
@@ -326,7 +324,6 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
               { channel: 'thirdParty', window: '5h', remainingFraction: 0.8 },
               { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.5 },
               { channel: 'gemini', window: 'weekly', remainingFraction: 0.9 },
-              { channel: 'argon', window: 'weekly', remainingFraction: 0, resetsAt: now + 3_600_000 },
             ],
           },
         },
@@ -340,7 +337,6 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
             windows: [
               { channel: 'thirdParty', window: 'weekly', remainingFraction: 0 },
               { channel: 'gemini', window: 'weekly', remainingFraction: 0.7 },
-              { channel: 'argon', window: 'weekly', remainingFraction: 0, resetsAt: now + 7_200_000 },
             ],
           },
         },
@@ -381,11 +377,10 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
       level: el.getAttribute('data-quota-level'),
       tone: el.getAttribute('data-quota-tone'),
     }));
-    // Claude: (50 + 0) / 2 = 25 (warn), Gemini: (90 + 70) / 2 = 80 (ok), Argon: (0 + 0) / 2 = 0 (err)
+    // Claude: (50 + 0) / 2 = 25 (warn), Gemini: (90 + 70) / 2 = 80 (ok)
     expect(levels).toEqual([
       { level: '25', tone: 'warn' },
       { level: '80', tone: 'ok' },
-      { level: '0', tone: 'err' },
     ]);
 
     const accounts = [...agyRow.querySelectorAll('[data-antigravity-accounts]')].map((el) => ({
@@ -395,11 +390,9 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
     expect(accounts).toEqual([
       { text: '1/2', err: false },
       { text: '2/2', err: false },
-      { text: '0/2', err: true },
     ]);
     expect(agyRow.textContent).toContain('剩25%');
     expect(agyRow.textContent).toContain('剩80%');
-    expect(agyRow.textContent).toContain('剩0%');
 
     // 对齐契约：Kimi 与 Antigravity 共享同一三列网格（含 gap-x-2 与 62px 尾列防两位数小时倒计时碰撞）且尾列右贴边缘，DeepSeek 余额行铺满右栏
     expect(text).toContain('95%');
@@ -409,7 +402,7 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
     expect(FLYOUT_QUOTA_GRID_CLS).toContain('grid-cols-[1fr_48px_62px]');
     expect(FLYOUT_QUOTA_GRID_CLS).toContain('gap-x-2');
     const sharedGridRows = [...container.querySelectorAll('.grid-cols-\\[1fr_48px_62px\\]')];
-    expect(sharedGridRows.length).toBe(5); // 2 条 Kimi (5h/7d) + 3 条 Antigravity 通道同源共享网格
+    expect(sharedGridRows.length).toBe(4); // 2 条 Kimi (5h/7d) + 2 条 Antigravity 通道同源共享网格
     expect(container.querySelector('.justify-between.gap-2')?.textContent).toContain('¥812.50');
   });
 
@@ -428,7 +421,6 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
             status: 'ready',
             quota: {
               queriedAt: now,
-              argonInGemini: true,
               windows: [
                 { channel: 'thirdParty', window: '5h', remainingFraction: 0.9 },
                 { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.4, resetsAt: now + 2 * 3_600_000 + 600_000 },
@@ -446,7 +438,8 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
     await flush();
     expect(container.querySelector('[data-antigravity-accounts]')).toBeNull();
     expect(container.textContent).toContain('Claude');
-    expect(container.textContent).toContain('Gemini+');
+    expect(container.textContent).toContain('Gemini');
+    expect(container.textContent).not.toContain('Gemini+');
     expect(container.textContent).toContain('剩40%');
     expect(container.textContent).toMatch(/2h\d+m/);
     expect(container.querySelector('[data-antigravity-channel]')?.className).toBe(FLYOUT_QUOTA_GRID_CLS);

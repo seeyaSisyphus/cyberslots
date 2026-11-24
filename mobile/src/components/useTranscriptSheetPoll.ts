@@ -64,7 +64,7 @@ export function useTranscriptSheetPoll({
     let stall = 0;
     let inFlight = false;
     let rerunQueued = false;
-    let permanentError = false;
+    let pollingStopped = false;
     let lastPullAt = 0;
     let entryCount = 0;
     let wasLive = isLiveRef.current();
@@ -109,6 +109,10 @@ export function useTranscriptSheetPoll({
             );
         if (!cancelled) {
           setRecord({ forId: targetId, data: r });
+          if (r.source === 'live-only') {
+            pollingStopped = true;
+            rerunQueued = false;
+          }
           entryCount = r.entries.length;
           const fp = fingerprintRef.current(r);
           advanced = fp !== undefined && fp !== lastAdvance;
@@ -116,13 +120,13 @@ export function useTranscriptSheetPoll({
         }
       } catch {
         failed = true;
-        permanentError = true;
+        pollingStopped = true;
         if (!cancelled) {
           setRecord({ forId: targetId, data: { entries: [], unavailable: true } });
         }
       } finally {
         inFlight = false;
-        if (!cancelled && !failed) {
+        if (!cancelled && !failed && !pollingStopped) {
           const liveNow = isLiveRef.current();
           if (rerunQueued) {
             rerunQueued = false;
@@ -144,7 +148,7 @@ export function useTranscriptSheetPoll({
     };
 
     triggerWakeRef.current = () => {
-      if (cancelled || permanentError) return;
+      if (cancelled || pollingStopped) return;
       const liveNow = isLiveRef.current();
       const justSettled = wasLive && !liveNow;
       if (!liveNow && !justSettled) return;

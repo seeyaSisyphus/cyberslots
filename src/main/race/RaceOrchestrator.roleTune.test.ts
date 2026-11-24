@@ -794,5 +794,93 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
     orch.overrideAudit(g.id);
     expect(g.outcome).toBe('overridden');
     expect(g.delivered).toBe(true);
-    expect(g.auditOverridden).toBe(true);  });
+    expect(g.auditOverridden).toBe(true);
+  });
+
+  it('T15 初审失败后调整 preJudge 引擎/模型 → 弃用旧会话、清停摆状态并自动重跑初审', async () => {
+    const preRec = '## 推荐策略\nadoptA\n\n## 一句话结论\n新模型认为 A 更稳';
+    const { host, spawns, prompts, cancels } = makeHarness({
+      'role-spawned-1': [preRec],
+    });
+    const g = makeGroup({
+      stage: 'judging',
+      preJudgeMode: 'suggest',
+      preJudgeSettled: true,
+      roles: { ...ROLES, preJudge: { engine: 'codex', modelId: 'm' } },
+      sessions: { racerA: 'ra', racerB: 'rb', preJudge: 'role-pre-old' },
+      artifacts: { planA: 'plan-a', planB: 'plan-b', rebuttalA: 'reb-a', rebuttalB: 'reb-b' },
+      finalPlan: undefined,
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+
+    orch.updateRole(g.id, 'preJudge', NEW_CFG);
+    await flush();
+
+    expect(cancels).toContain('role-pre-old');
+    expect(g.roles.preJudge).toEqual(NEW_CFG);
+    expect(g.sessions.preJudge).toBe('role-spawned-1');
+    expect(spawns).toHaveLength(1);
+    expect(spawns[0]).toMatchObject({ role: 'preJudge', engine: NEW_CFG.engine, modelId: NEW_CFG.modelId });
+    expect(prompts.some((p) => p.sessionId === 'role-spawned-1')).toBe(true);
+    expect(g.preJudgeRecommendation).toMatchObject({ strategy: 'adoptA', summary: '新模型认为 A 更稳' });
+    expect(g.preJudgeSettled).toBe(true);
+  }, 60000);
+
+  it('T16 初审仅调思考档：停摆/失败时自动重跑，在飞时不打断；judging 之前或已采纳后只落配置', async () => {
+    // 1. 失败停摆态改 effort → 复用原会话按新 effort 重跑
+    const preRec = '## 推荐策略\nadoptB\n\n## 一句话结论\nB 更佳';
+    const h1 = makeHarness({ 'role-pre-old': [preRec] });
+    const gFailed = makeGroup({
+      stage: 'judging',
+      preJudgeMode: 'suggest',
+      preJudgeSettled: true,
+      roles: { ...ROLES, preJudge: { engine: 'kimi', modelId: 'k3', effort: 'high' } },
+      sessions: { racerA: 'ra', racerB: 'rb', preJudge: 'role-pre-old' },
+      artifacts: { planA: 'a', planB: 'b', rebuttalA: 'ra', rebuttalB: 'rb' },
+      finalPlan: undefined,
+    });
+    new RaceOrchestrator(h1.host, [gFailed]).updateRole(gFailed.id, 'preJudge', { engine: 'kimi', modelId: 'k3', effort: 'max' });
+    await flush();
+    expect(h1.spawns).toHaveLength(0);
+    expect(h1.prompts).toHaveLength(1);
+    expect(gFailed.preJudgeRecommendation?.strategy).toBe('adoptB');
+
+    // 2. 在飞态仅改 effort → 不打断
+    const h2 = makeHarness({ 'role-pre-live': ['__HANG__'] });
+    const gRunning = makeGroup({
+      stage: 'judging',
+      preJudgeMode: 'suggest',
+      roles: { ...ROLES, preJudge: { engine: 'kimi', modelId: 'k3', effort: 'high' } },
+      sessions: { racerA: 'ra', racerB: 'rb', preJudge: 'role-pre-live' },
+      finalPlan: undefined,
+    });
+    const orch2 = new RaceOrchestrator(h2.host, [gRunning]);
+    const inFlight = (orch2 as unknown as {
+      runTurn: (group: RaceGroup, sid: string, text: string, cfg: RaceRoleConfig) => Promise<string>;
+    }).runTurn(gRunning, 'role-pre-live', 'pre', ROLES.judge);
+    inFlight.catch(() => undefined);
+    h2.prompts.length = 0;
+    orch2.updateRole(gRunning.id, 'preJudge', { engine: 'kimi', modelId: 'k3', effort: 'max' });
+    await flush();
+    expect(gRunning.roles.preJudge?.effort).toBe('max');
+    expect(h2.spawns).toHaveLength(0);
+    expect(h2.prompts).toHaveLength(0);
+    orch2.cancel(gRunning.id);
+    await inFlight.catch(() => undefined);
+
+    // 3. planning 提前改 preJudge 或 judging 已采纳 → 只落配置不重跑
+    const h3 = makeHarness({});
+    const gPlan = makeGroup({
+      stage: 'planning',
+      preJudgeMode: 'suggest',
+      roles: { ...ROLES, preJudge: { engine: 'codex', modelId: 'm' } },
+      sessions: {},
+      finalPlan: undefined,
+    });
+    new RaceOrchestrator(h3.host, [gPlan]).updateRole(gPlan.id, 'preJudge', NEW_CFG);
+    await flush();
+    expect(gPlan.roles.preJudge).toEqual(NEW_CFG);
+    expect(h3.spawns).toHaveLength(0);
+    expect(h3.prompts).toHaveLength(0);
+  }, 60000);
 });

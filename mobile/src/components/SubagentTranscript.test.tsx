@@ -541,3 +541,160 @@ describe('SubagentTranscriptSheet 顶栏两层排版', () => {
     expect(titleEl!.className).toContain('break-words');
   });
 });
+
+describe('手机端子代理转录活动组收拢（与桌面 TranscriptPane 同口径）', () => {
+  it('★ 同 toolCallId 重复条目 + 多段历史工具组：历史组折为摘要且步数不翻倍，仅尾组保持活动窗', async () => {
+    const entries: RemoteTranscriptEntry[] = [
+      // 第一组（模拟 KAP 裸名 + enriched 重复落盘）
+      { seq: 1, kind: 'tool_call', toolCallId: 'tc-1', text: 'Read', input: '', toolKind: 'other', ts: 100 },
+      { seq: 2, kind: 'tool_call', toolCallId: 'tc-1', text: 'read design.md', input: '{"path":"design.md"}', toolKind: 'read', ts: 101 },
+      { seq: 3, kind: 'tool_result', toolCallId: 'tc-1', output: 'plan content', ok: true, ts: 102 },
+      { seq: 4, kind: 'text', text: 'Found the plan. Now checking git diff.', ts: 103 },
+      // 第二组（同样重复）
+      { seq: 5, kind: 'tool_call', toolCallId: 'tc-2', text: 'Bash', input: '', toolKind: 'other', ts: 104 },
+      { seq: 6, kind: 'tool_call', toolCallId: 'tc-2', text: 'git diff', input: '{"command":"git diff"}', toolKind: 'execute', ts: 105 },
+      { seq: 7, kind: 'tool_result', toolCallId: 'tc-2', output: 'diff ok', ok: true, ts: 106 },
+      { seq: 8, kind: 'text', text: 'Now running tests.', ts: 107 },
+      // 尾组：仍在运行
+      { seq: 9, kind: 'tool_call', toolCallId: 'tc-3', text: 'Bash', input: '', toolKind: 'other', ts: 108 },
+      { seq: 10, kind: 'tool_call', toolCallId: 'tc-3', text: 'npm test', input: '{"command":"npm test"}', toolKind: 'execute', ts: 109 },
+    ];
+    await act(async () => {
+      root.render(<SubagentTranscript entries={entries} closed={false} taskId="kap-multi-group" />);
+    });
+    // 只有尾组是活动窗，且识别为 Running（execute）而非 Exploring；前两组全部收拢为单行摘要且步数不翻倍。
+    const activeWindows = host.querySelectorAll('[data-activity-mode]');
+    expect(activeWindows).toHaveLength(1);
+    expect(activeWindows[0]!.getAttribute('data-activity-mode')).toBe('running');
+    expect(host.textContent).toContain('Read 1 file');
+    expect(host.textContent).toContain('Ran 1 command');
+    expect(host.textContent).not.toContain('Exploring');
+  });
+
+  it('★ 非流尾历史组内即使有未收口 tool_call（如丢帧/空结果），仍强制收拢为摘要，仅流尾组展活动窗', async () => {
+    const entries: RemoteTranscriptEntry[] = [
+      // 历史组 1：c-dangling 没有 tool_result，旧实现会让该组永远停在 Exploring 活动窗
+      { seq: 1, kind: 'tool_call', toolCallId: 'c-dangling', text: 'read a.ts', toolKind: 'read', toolName: 'Read', ts: 100 },
+      { seq: 2, kind: 'tool_call', toolCallId: 'c-done', text: 'read b.ts', toolKind: 'read', toolName: 'Read', output: 'ok', ok: true, ts: 101 },
+      { seq: 3, kind: 'text', text: 'Moving to next step.', ts: 102 },
+      // 尾组：运行中
+      { seq: 4, kind: 'tool_call', toolCallId: 'c-live', text: 'read c.ts', toolKind: 'read', toolName: 'Read', ts: 103 },
+    ];
+    await act(async () => {
+      root.render(<SubagentTranscript entries={entries} closed={false} taskId="tail-only-window" />);
+    });
+    const activeWindows = host.querySelectorAll('[data-activity-mode]');
+    expect(activeWindows).toHaveLength(1);
+    expect(activeWindows[0]!.getAttribute('data-activity-mode')).toBe('exploring');
+    expect(host.textContent).toContain('Read 2 files');
+  });
+
+  it('流尾已是正文时，即使前序工具组有未收口 tool_call，也不应残留 Exploring 活动窗', async () => {
+    const entries: RemoteTranscriptEntry[] = [
+      { seq: 1, kind: 'tool_call', toolCallId: 'c-dangling', text: 'read a.ts', toolKind: 'read', toolName: 'Read', ts: 100 },
+      { seq: 2, kind: 'tool_call', toolCallId: 'c-done', text: 'read b.ts', toolKind: 'read', toolName: 'Read', output: 'ok', ok: true, ts: 101 },
+      { seq: 3, kind: 'text', text: 'Final observation.', ts: 102 },
+    ];
+    await act(async () => {
+      root.render(<SubagentTranscript entries={entries} closed={false} taskId="no-tail-window" />);
+    });
+    expect(host.querySelectorAll('[data-activity-mode]')).toHaveLength(0);
+    expect(host.textContent).toContain('Read 2 files');
+    expect(host.textContent).not.toContain('Exploring');
+  });
+});
+
+describe('手机端结果摘要对齐与全引擎信封去重', () => {
+  it('大抽屉（SubagentTranscriptSheet）内结果摘要走 bare：无多余 px-3 / bg-bg-canvas/40 嵌套盒，分隔线铺满内容区', async () => {
+    const long = `SUM_ALIGN_HEAD_${'a'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_SUM_ALIGN_TAIL`;
+    await act(async () => {
+      root.render(
+        <SubagentTranscriptSheet
+          open={true}
+          title="对齐验证"
+          onClose={() => {}}
+          entries={[{ seq: 1, kind: 'text', text: '过程正文', ts: 1 } as RemoteTranscriptEntry]}
+          closed={true}
+          summary={long}
+          taskId="sheet-align"
+        />,
+      );
+    });
+    const scrollPane = document.body.querySelector('[data-stream-pane]') as HTMLElement | null;
+    expect(scrollPane, '找不到 StreamPane 滚动容器').toBeTruthy();
+    // bare 下不再叠一层 px-3 / bg-bg-canvas/40 导致缩进错位
+    expect(scrollPane!.querySelector('.bg-bg-canvas\\/40.px-3')).toBeNull();
+
+    // 收起态「展开长正文」按钮不得被包进 ml-[6px] border-l-2 pl-3.5，避免与上方同轴错开 22px
+    const summaryExpandBtn = [...scrollPane!.querySelectorAll('button')].find((b) =>
+      (b.textContent ?? '').includes(String(long.length)),
+    );
+    expect(summaryExpandBtn, '找不到结果摘要的展开长正文按钮').toBeTruthy();
+    expect(summaryExpandBtn!.closest('.border-l-2')).toBeNull();
+
+    // 展开后正文容器带左缘强调条与 scroll-quiet
+    await clickEl(summaryExpandBtn!);
+    const bodyRail = scrollPane!.querySelector('.ml-\\[6px\\].border-l-2.pl-3\\.5') as HTMLElement | null;
+    expect(bodyRail, '展开后正文容器应带左缘强调条').toBeTruthy();
+    expect(bodyRail!.className).toContain('scroll-quiet');
+    expect(bodyRail!.textContent).toContain('SUM_ALIGN_HEAD_');
+  });
+
+  it('大抽屉内 Kimi 信封包裹的同文长摘要自动去重隐藏；Claude <usage> 随 statsPresent 分流', async () => {
+    const body = '阶段 1 已完成，以下为全部核查结论与详细清单。'.repeat(6);
+    const kimiWrapped =
+      `agent_id: agent-0\nactual_subagent_type: coder\nstatus: completed\nstop_reason: completed\n\n[summary]\n${body}\n\n` +
+      'resume_hint: Continue with Agent(resume="agent-0", prompt="...").';
+    await act(async () => {
+      root.render(
+        <SubagentTranscriptSheet
+          open={true}
+          title="Kimi 去重"
+          onClose={() => {}}
+          entries={[{ seq: 1, kind: 'text', text: body, ts: 1 } as RemoteTranscriptEntry]}
+          closed={true}
+          summary={kimiWrapped}
+          taskId="sheet-kimi-dedup"
+        />,
+      );
+    });
+    expect(document.body.textContent).toContain('阶段 1 已完成');
+    expect(document.body.textContent).not.toContain('结果摘要');
+    expect(document.body.textContent).not.toContain('resume_hint:');
+
+    // Claude <usage> 尾注：无 statsPresent 时保留，有 statsPresent 时抑制
+    const usageWrapped = `${body}\n<usage>total_tokens: 77</usage>`;
+    await act(async () => {
+      root.render(
+        <SubagentTranscriptSheet
+          open={true}
+          title="Claude 用量保留"
+          onClose={() => {}}
+          entries={[{ seq: 1, kind: 'text', text: body, ts: 1 } as RemoteTranscriptEntry]}
+          closed={true}
+          summary={usageWrapped}
+          statsPresent={false}
+          taskId="sheet-usage-keep"
+        />,
+      );
+    });
+    expect(document.body.textContent).toContain('结果摘要');
+    expect(document.body.textContent).toContain('total_tokens: 77');
+
+    await act(async () => {
+      root.render(
+        <SubagentTranscriptSheet
+          open={true}
+          title="Claude 用量抑制"
+          onClose={() => {}}
+          entries={[{ seq: 1, kind: 'text', text: body, ts: 1 } as RemoteTranscriptEntry]}
+          closed={true}
+          summary={usageWrapped}
+          statsPresent={true}
+          taskId="sheet-usage-hide"
+        />,
+      );
+    });
+    expect(document.body.textContent).not.toContain('结果摘要');
+  });
+});

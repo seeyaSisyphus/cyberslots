@@ -25,7 +25,7 @@ import {
   RACE_MEMBER_BUSY_STATUSES,
   isRaceRoleBackgroundPending,
 } from '@shared/raceMemberStatus';
-import { raceLatestActivity, raceRoleActive, raceRoleFinished } from '@shared/raceRoleState';
+import { raceLatestActivity, raceRoleActive, raceRoleConfigOf, raceRoleFinished } from '@shared/raceRoleState';
 import { deriveRacePill } from '@shared/raceView';
 import {
   buildRaceRoleViewModelFields,
@@ -53,6 +53,7 @@ const IMMEDIATE_EVENT_TYPES = new Set<string>([
   'race.audit',
   'race.repair',
   'race.bgDrain',
+  'race.steerPending',
   'race.error',
   'race.done',
   'race.preJudgeRecommendation',
@@ -183,6 +184,7 @@ function projectRoleView(
   claudeLabels: Record<string, string> | undefined,
   nowMs: number,
   isAwaitingBgDrain?: (sessionId: string) => boolean,
+  includeBodies = true,
 ): RaceRoleViewModel {
   const sessionId = g.sessions[role];
   const meta = sessionId ? sessions.metaOf?.(sessionId) : undefined;
@@ -241,6 +243,18 @@ function projectRoleView(
       ? claudeLabels?.[cfg.modelId] ?? cfg.modelId
       : cfg?.modelId || undefined;
 
+  const rawPendingSteers = role === 'builder' || role === 'auditor' ? g.pendingSteers?.[role] : undefined;
+  const pendingSteers = rawPendingSteers?.length
+    ? rawPendingSteers.map((item) => {
+        const elapsedMs = item.status === 'accepted' ? Math.max(0, nowMs - item.createdAt) : item.elapsedMs;
+        if (!includeBodies && item.attachments !== undefined) {
+          const { attachments: _omitted, ...rest } = item;
+          return { ...rest, ...(elapsedMs !== undefined ? { elapsedMs } : {}) };
+        }
+        return { ...item, ...(elapsedMs !== undefined ? { elapsedMs } : {}) };
+      })
+    : undefined;
+
   return buildRaceRoleViewModelFields({
     group: g,
     role,
@@ -261,6 +275,7 @@ function projectRoleView(
     turnElapsedMs: turnClock?.ms,
     turnClockId: turnClock?.id,
     stageRoleDurationMs,
+    pendingSteers,
   });
 }
 
@@ -301,11 +316,14 @@ export function buildRaceViewModel(
         ...(role === 'builder' && g.sessions.builder ? { presetLocked: true } : {}),
       };
     }
-    roleViews[role] = projectRoleView(g, role, sessions, claudeLabels, nowMs, options.isAwaitingBgDrain);
+    roleViews[role] = projectRoleView(g, role, sessions, claudeLabels, nowMs, options.isAwaitingBgDrain, includeBodies);
   }
 
   if (g.roles.preJudge || g.sessions.preJudge || (g.preJudgeMode && g.preJudgeMode !== 'off')) {
-    const cfg = g.roles.preJudge;
+    const cfg =
+      g.preJudgeMode && g.preJudgeMode !== 'off' && g.preJudgeMode !== 'designate'
+        ? raceRoleConfigOf(g.roles, 'preJudge')
+        : g.roles.preJudge;
     if (cfg) {
       roles.preJudge = {
         engine: cfg.engine,
@@ -314,7 +332,7 @@ export function buildRaceViewModel(
         agentPreset: cfg.agentPreset || undefined,
       };
     }
-    roleViews.preJudge = projectRoleView(g, 'preJudge', sessions, claudeLabels, nowMs, options.isAwaitingBgDrain);
+    roleViews.preJudge = projectRoleView(g, 'preJudge', sessions, claudeLabels, nowMs, options.isAwaitingBgDrain, includeBodies);
   }
 
   let activeAt: number | undefined;

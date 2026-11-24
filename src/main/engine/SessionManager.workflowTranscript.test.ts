@@ -349,6 +349,48 @@ describe('SessionManager.workflowAgentTranscript（task 卡）', () => {
     expect(r.source).toBe('file');
     expect(r.entries.map((e) => e.kind)).toEqual(['text', 'tool_call']);
   });
+
+  it('无本地转写文件布局且无 RPC 通道的单成员 task 卡（如 kimi）→ 返回 live-only（不标 unavailable）', async () => {
+    const sm = makeSM();
+    injectSession(
+      sm,
+      makeTestSessionMeta('s1', 'kimi', { cwd: state.dir, modelId: 'kimi-for-coding' }),
+      {},
+    );
+    appendCard(sm, {
+      ...taskCard(''),
+      content: { taskPrompt: 'CARD_PROMPT', subagent: { transcriptIds: ['agent-0'] } },
+    });
+
+    const r = await sm.workflowAgentTranscript('s1', 'm1', 'agent-0');
+    expect(r).toEqual({ entries: [], source: 'live-only' });
+    expect(r.unavailable).toBeUndefined();
+    expect(r.missing).toBeUndefined();
+  });
+
+  it('对照：具备文件布局的引擎（omp）缺 sessionFile 且无 RPC，以及旧批量卡 → 仍报 unavailable', async () => {
+    const sm = makeSM();
+    injectSession(sm, metaOf('s1', join(state.dir, 'parent.jsonl')), {});
+    appendCard(sm, {
+      ...taskCard(''),
+      content: { taskPrompt: 'CARD_PROMPT', subagent: { transcriptIds: ['SubA'] } },
+    });
+    const ompMissing = await sm.workflowAgentTranscript('s1', 'm1', 'SubA');
+    expect(ompMissing).toEqual({ entries: [], unavailable: true, source: 'file' });
+
+    const smBatch = makeSM();
+    injectSession(
+      smBatch,
+      makeTestSessionMeta('s1', 'kimi', { cwd: state.dir, modelId: 'kimi-for-coding' }),
+      {},
+    );
+    appendCard(smBatch, {
+      ...taskCard(''),
+      content: { taskPrompt: 'CARD_PROMPT', subagent: { transcriptIds: ['agent-0', 'agent-1'] } },
+    });
+    const batch = await smBatch.workflowAgentTranscript('s1', 'm1', 'agent-0');
+    expect(batch).toEqual({ entries: [], unavailable: true, source: 'file' });
+  });
 });
 
 /**

@@ -15,12 +15,11 @@ export const ANTIGRAVITY_DEFAULT_SLOTS = [1, 2, 3, 4] as const;
 export const ANTIGRAVITY_ACCOUNT_SLOTS = ANTIGRAVITY_DEFAULT_SLOTS;
 export const ANTIGRAVITY_MAX_SLOT_ID = 9999;
 export type AntigravityAccountSlotId = number;
-export type AntigravityQuotaChannel = 'argon' | 'gemini' | 'thirdParty';
+export type AntigravityQuotaChannel = 'gemini' | 'thirdParty';
 export type AntigravityQuotaModelChannel = AntigravityQuotaChannel | 'unknown';
 export type AntigravityQuotaWindowId = '5h' | 'weekly';
 
-export const ANTIGRAVITY_QUOTA_CHANNELS: readonly AntigravityQuotaChannel[] = ['thirdParty', 'gemini', 'argon'] as const;
-export const ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL = 'Gemini + Argon';
+export const ANTIGRAVITY_QUOTA_CHANNELS: readonly AntigravityQuotaChannel[] = ['thirdParty', 'gemini'] as const;
 /** 额度读数作为「当前权威值」的实时新鲜窗口（30 分钟）；超时后降级为仅作展示参考的历史读数。 */
 export const ANTIGRAVITY_QUOTA_TTL_MS = 30 * 60_000;
 /** 超过 24 小时的陈旧读数不再展示（防止未装 CLI 或多日离线机器投影过期数据）。 */
@@ -31,7 +30,6 @@ export const ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS = 5 * 60_000;
 export function antigravityChannelForModel(modelId: string): AntigravityQuotaModelChannel {
   const id = modelId.trim().toLowerCase().split('/').at(-1) ?? '';
   if (!id) return 'unknown';
-  if (id.includes('argon') || id.includes('orchestrator-g1-pro')) return 'argon';
   if (
     id.includes('claude') ||
     id.includes('sonnet') ||
@@ -50,6 +48,7 @@ export function antigravityChannelForModel(modelId: string): AntigravityQuotaMod
     id === 'flash' ||
     id === 'flash_lite' ||
     id === 'flash-lite' ||
+    id.includes('argon') ||
     id.includes('hydrogen') ||
     id.includes('neon') ||
     id.includes('orchestrator')
@@ -59,20 +58,20 @@ export function antigravityChannelForModel(modelId: string): AntigravityQuotaMod
   return 'unknown';
 }
 
-export function antigravityRequiredQuotaWindows(channel: AntigravityQuotaChannel): readonly AntigravityQuotaWindowId[] {
-  return channel === 'argon' ? ['weekly'] : ['5h', 'weekly'];
+export function antigravityRequiredQuotaWindows(_channel: AntigravityQuotaChannel): readonly AntigravityQuotaWindowId[] {
+  return ['5h', 'weekly'];
 }
 
 export function isAntigravityAccountSlot(value: unknown): value is AntigravityAccountSlotId {
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= ANTIGRAVITY_MAX_SLOT_ID;
 }
 
-/** 模型是否仅 Pro / 高阶订阅账号可用（`argon`、`thirdParty` 或 `hydrogen` / `orchestrator` 系列）。 */
+/** 模型是否仅 Pro / 高阶订阅账号可用（`thirdParty` 或 `argon` / `hydrogen` / `orchestrator` 系列）。 */
 export function antigravityModelRequiresPro(modelId: string): boolean {
   const channel = antigravityChannelForModel(modelId);
-  if (channel === 'argon' || channel === 'thirdParty') return true;
+  if (channel === 'thirdParty') return true;
   const id = modelId.trim().toLowerCase().split('/').at(-1) ?? '';
-  return id.includes('hydrogen') || id.includes('orchestrator');
+  return id.includes('argon') || id.includes('hydrogen') || id.includes('orchestrator');
 }
 
 const ANTIGRAVITY_EFFORT_SUFFIX = /^(.*)-(low|medium|high|xhigh)$/i;
@@ -87,52 +86,21 @@ export function antigravityModelKey(modelId: string): string {
   return match?.[1] ?? base;
 }
 
-/** 账号是否把 Argon 并入 Gemini 主池计费（无独立 `argon` 桶，但 `Gemini Models` 的 description 包含 Argon）。 */
-export function antigravityQuotaMergesArgonIntoGemini(
-  quota: AntigravityAccountQuotaView | undefined,
-): boolean {
-  if (!quota || quota.argonInGemini !== true) return false;
-  return (
-    !quota.windows.some((item) => item.channel === 'argon') &&
-    quota.windows.some((item) => item.channel === 'gemini')
-  );
-}
-
-/** 将逻辑模型通道映射为该账号实际承接计费的通道（合并池下 `'argon'` 映射至 `'gemini'`）。 */
-export function antigravityEffectiveQuotaChannel(
-  quota: AntigravityAccountQuotaView | undefined,
-  channel: AntigravityQuotaChannel,
-): AntigravityQuotaChannel;
-export function antigravityEffectiveQuotaChannel(
-  quota: AntigravityAccountQuotaView | undefined,
-  channel: AntigravityQuotaModelChannel,
-): AntigravityQuotaModelChannel;
-export function antigravityEffectiveQuotaChannel(
-  quota: AntigravityAccountQuotaView | undefined,
-  channel: AntigravityQuotaModelChannel,
-): AntigravityQuotaModelChannel {
-  return channel === 'argon' && antigravityQuotaMergesArgonIntoGemini(quota) ? 'gemini' : channel;
-}
-
-/** 账号已有 `/usage` 额度桶但完全不含目标模型通道（如纯 Gemini 免费号没有 `thirdParty` / `argon` 桶）。 */
+/** 账号已有 `/usage` 额度桶但完全不含目标模型通道（如纯 Gemini 免费号没有 `thirdParty` 桶）。 */
 export function antigravityQuotaLacksChannel(
   quota: AntigravityAccountQuotaView | undefined,
   channel: AntigravityQuotaModelChannel,
 ): boolean {
   if (!quota || quota.windows.length === 0 || channel === 'unknown') return false;
-  const effective = antigravityEffectiveQuotaChannel(quota, channel);
-  return !quota.windows.some((item) => item.channel === effective);
+  return !quota.windows.some((item) => item.channel === channel);
 }
 
-/** 账号 `/usage` 额度桶是否包含 Pro 专属通道（`thirdParty` / `argon` / 已并入 Argon 的 `gemini`）。 */
+/** 账号 `/usage` 额度桶是否包含 Pro 专属通道（`thirdParty`）。 */
 export function antigravityQuotaHasProChannels(
   quota: AntigravityAccountQuotaView | undefined,
 ): boolean {
   if (!quota || quota.windows.length === 0) return false;
-  return (
-    antigravityQuotaMergesArgonIntoGemini(quota) ||
-    quota.windows.some((item) => item.channel === 'thirdParty' || item.channel === 'argon')
-  );
+  return quota.windows.some((item) => item.channel === 'thirdParty');
 }
 
 /** 账号已有 `/usage` 额度桶但完全不含任何 Pro 专属通道（即已坐实降级为免费 Gemini 账号）。 */
@@ -154,25 +122,13 @@ export function antigravityQuotaLacksModelAccess(
   return antigravityModelRequiresPro(modelId) && antigravityQuotaLacksProChannels(quota);
 }
 
-/** 计算账号在目标通道之外额外拥有多少高阶稀缺通道（`gemini` 时优先消耗纯 Gemini 号、保留 Claude/Argon 号；`argon` 时优先独立周桶）。 */
+/** 计算账号在目标通道之外额外拥有多少高阶稀缺通道（`gemini` 时优先消耗纯 Gemini 号、保留 Claude 号）。 */
 export function antigravityQuotaExtraHigherChannels(
   quota: AntigravityAccountQuotaView | undefined,
   channel: AntigravityQuotaModelChannel,
 ): number {
   if (!quota || quota.windows.length === 0) return 0;
-  const hasStandaloneArgon = quota.windows.some((item) => item.channel === 'argon');
-  const hasMergedArgon = antigravityQuotaMergesArgonIntoGemini(quota);
-  const hasArgon = hasStandaloneArgon || hasMergedArgon;
-  let extra = 0;
-  if (channel === 'gemini') {
-    if (quota.windows.some((item) => item.channel === 'thirdParty')) extra += 1;
-    if (hasArgon) extra += 1;
-  } else if (channel === 'thirdParty') {
-    if (hasArgon) extra += 1;
-  } else if (channel === 'argon' && !hasStandaloneArgon && hasMergedArgon) {
-    extra += 1;
-  }
-  return extra;
+  return channel === 'gemini' && quota.windows.some((item) => item.channel === 'thirdParty') ? 1 : 0;
 }
 
 /** 计算候选账号针对指定模型的层级排序代价：Pro 模型优先 Pro 号，普通模型优先消耗纯 Gemini 号。 */
@@ -233,8 +189,6 @@ export interface AntigravityQuotaWindowView {
 export interface AntigravityAccountQuotaView {
   windows: AntigravityQuotaWindowView[];
   queriedAt: number;
-  /** `agy /usage` 未下发独立 Argon 周桶，但 `Gemini Models` 分组 description 明确包含 Argon（与 Gemini 主池共用 5h + 7d）。 */
-  argonInGemini?: boolean;
 }
 
 export interface AntigravityLoginView {
@@ -402,13 +356,11 @@ export interface AntigravityConfigSnapshot {
 const ANTIGRAVITY_OMP_CHANNEL: Record<AntigravityQuotaChannel, OmpQuotaChannel> = {
   thirdParty: 'claude',
   gemini: 'gemini',
-  argon: 'gemini-argon',
 };
 
 const ANTIGRAVITY_CHANNEL_ORDER: Record<AntigravityQuotaChannel, number> = {
   thirdParty: 0,
   gemini: 1,
-  argon: 2,
 };
 
 const ANTIGRAVITY_WINDOW_ORDER: Record<AntigravityQuotaWindowId, number> = {
@@ -456,8 +408,8 @@ export function antigravityDisplayQuota(
 /**
  * AntigravityAccountPoolSnapshot → OmpQuota 纯只读投影（双端共用）。
  *
- * 通道映射：thirdParty → claude（展示名「Claude / GPT」）、gemini → gemini、
- * argon → gemini-argon。仅保留有真实 `/usage` 数据的账号；不读取凭据，
+ * 通道映射：thirdParty → claude（展示名「Claude / GPT」）、gemini → gemini。
+ * 仅保留有真实 `/usage` 数据的账号；不读取凭据，
  * 也不把槽位名塞进 email（由 `label` 承载）。
  */
 export function antigravityAccountPoolToOmpQuota(
@@ -496,16 +448,10 @@ export function antigravityAccountPoolToOmpQuota(
       }
       continue;
     }
-    const mergedArgon = antigravityQuotaMergesArgonIntoGemini(display!.quota);
     const projected: OmpQuotaWindow[] = windows
       .map((bucket) => {
         const channel = ANTIGRAVITY_OMP_CHANNEL[bucket.channel];
-        const channelLabel =
-          bucket.channel === 'thirdParty'
-            ? 'Claude / GPT'
-            : bucket.channel === 'gemini' && mergedArgon
-              ? ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL
-              : undefined;
+        const channelLabel = bucket.channel === 'thirdParty' ? 'Claude / GPT' : undefined;
         return {
           rank: [ANTIGRAVITY_CHANNEL_ORDER[bucket.channel], ANTIGRAVITY_WINDOW_ORDER[bucket.window]] as const,
           window: {
@@ -543,16 +489,6 @@ export function antigravityAccountAvailableChannels(
   return new Set(windows.map((win) => win.channel));
 }
 
-/** 获取某个账号实际可用的模型通道集合（若 Argon 已并入 Gemini 主池，则补全 `'argon'`）。 */
-export function antigravityAccountModelChannels(
-  account: Pick<AntigravityAccountView, 'quota'> | undefined,
-): Set<AntigravityQuotaChannel> | undefined {
-  const channels = antigravityAccountAvailableChannels(account);
-  if (!channels) return undefined;
-  if (antigravityQuotaMergesArgonIntoGemini(account?.quota)) channels.add('argon');
-  return channels;
-}
-
 export type AntigravityQuotaTone = 'ok' | 'warn' | 'err';
 
 export interface AntigravityChannelQuotaWindowSummary {
@@ -563,9 +499,9 @@ export interface AntigravityChannelQuotaWindowSummary {
 
 export interface AntigravityChannelQuotaSummary {
   channel: AntigravityQuotaChannel;
-  /** 设置页紧凑展示短名（Claude / Gemini / Argon）。 */
+  /** 设置页紧凑展示短名（Claude / Gemini）。 */
   label: string;
-  /** 用量与悬浮提示完整展示名（Claude / GPT / Gemini / Gemini Argon）。 */
+  /** 用量与悬浮提示完整展示名（Claude / GPT / Gemini）。 */
   fullLabel: string;
   windows: AntigravityChannelQuotaWindowSummary[];
 }
@@ -573,7 +509,6 @@ export interface AntigravityChannelQuotaSummary {
 const ANTIGRAVITY_CHANNEL_META: Record<AntigravityQuotaChannel, { label: string; fullLabel: string }> = {
   thirdParty: { label: 'Claude', fullLabel: 'Claude / GPT' },
   gemini: { label: 'Gemini', fullLabel: 'Gemini' },
-  argon: { label: 'Argon', fullLabel: 'Gemini Argon' },
 };
 
 /** 剩余百分比着色语义（双端共用）：>30% 健康绿，11–30% 警示黄，≤10% 耗尽/危急红。 */
@@ -584,8 +519,8 @@ export function antigravityQuotaTone(percent: number): AntigravityQuotaTone {
 }
 
 /**
- * 提取单个账号在设置页账号池展示的紧凑三通道 5h/7d 额度摘要（双端共用真源）。
- * - 通道固定按 `thirdParty → gemini → argon` 排序；
+ * 提取单个账号在设置页账号池展示的紧凑双通道 5h/7d 额度摘要（双端共用真源）。
+ * - 通道固定按 `thirdParty → gemini` 排序；
  * - 通道内固定按 `5h → weekly` 排序（同窗口去重）；
  * - `configured === false` 或无有效额度数据时返回空数组，不展示残留缓存。
  */
@@ -609,20 +544,18 @@ export function antigravityAccountQuotaSummary(
     channelMap.set(bucket.window, percent);
   }
 
-  const mergedArgon = antigravityQuotaMergesArgonIntoGemini(display!.quota);
   const out: AntigravityChannelQuotaSummary[] = [];
   for (const channel of ANTIGRAVITY_QUOTA_CHANNELS) {
     const channelMap = byChannel.get(channel);
     if (!channelMap || channelMap.size === 0) continue;
     const meta = ANTIGRAVITY_CHANNEL_META[channel];
-    const mergedLabel = channel === 'gemini' && mergedArgon ? ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL : undefined;
     const items = [...channelMap.entries()]
       .sort((a, b) => ANTIGRAVITY_WINDOW_ORDER[a[0]] - ANTIGRAVITY_WINDOW_ORDER[b[0]])
       .map(([windowId, percent]) => ({ window: windowId, percent, tone: antigravityQuotaTone(percent) }));
     out.push({
       channel,
-      label: mergedLabel ?? meta.label,
-      fullLabel: mergedLabel ?? meta.fullLabel,
+      label: meta.label,
+      fullLabel: meta.fullLabel,
       windows: items,
     });
   }
@@ -631,9 +564,9 @@ export function antigravityAccountQuotaSummary(
 
 export interface AntigravityPoolChannelItem {
   channel: AntigravityQuotaChannel;
-  /** 小窗紧凑短名（Claude / Gemini / Argon；全池合并时收拢为 Gemini+）。 */
+  /** 小窗紧凑短名（Claude / Gemini）。 */
   label: string;
-  /** 悬浮提示完整通道名（Claude / GPT / Gemini / Gemini Argon / Gemini + Argon）。 */
+  /** 悬浮提示完整通道名（Claude / GPT / Gemini）。 */
   fullLabel: string;
   /** 通道总油箱剩余百分比（0–100 整数，拥有该通道的各号木桶余量均值）。 */
   percent: number;
@@ -657,10 +590,9 @@ export interface AntigravityPoolQuotaSummary {
 }
 
 /**
- * 聚合整个 Antigravity 账号池在今日用量悬浮小窗中的通道总油箱摘要（方案 B 三行同轴真源）：
+ * 聚合整个 Antigravity 账号池在今日用量悬浮小窗中的通道总油箱摘要：
  * - 单号先取木桶余量 `min(5h, 7d)`（受限/未认证或处于该通道 429 冷却的槽有效余量记 0）；
- * - 多账号按拥有该通道的已配置账号集合取均值（纯免费 Gemini 号不计入 Claude/Argon 分母）；
- * - 若全池 Gemini 账号均将 Argon 并入主桶且无独立 Argon 桶，收拢为 `Gemini+` 单行免重复。
+ * - 多账号按拥有该通道的已配置账号集合取均值（纯免费 Gemini 号不计入 Claude 分母）。
  */
 export function antigravityPoolQuotaSummary(
   pool: AntigravityAccountPoolSnapshot | undefined,
@@ -686,20 +618,8 @@ export function antigravityPoolQuotaSummary(
   const staleTimes = staleDisplays.map((d) => d.quota.queriedAt).filter((t) => t > 0);
   const oldestStaleAt = staleTimes.length > 0 ? Math.min(...staleTimes) : undefined;
 
-  const hasBucket = (a: AntigravityAccountView, ch: AntigravityQuotaChannel): boolean =>
-    Boolean(displayQuotaOf(a)?.windows.some((w) => w.channel === ch && Number.isFinite(w.remainingFraction)));
-  const geminiOwners = withQuota.filter((a) => hasBucket(a, 'gemini'));
-  const hasStandaloneArgon = withQuota.some((a) => hasBucket(a, 'argon'));
-  const collapseMergedArgon =
-    !hasStandaloneArgon &&
-    geminiOwners.length > 0 &&
-    geminiOwners.every((a) => antigravityQuotaMergesArgonIntoGemini(displayQuotaOf(a)));
-  const targetChannels: readonly AntigravityQuotaChannel[] = collapseMergedArgon
-    ? ['thirdParty', 'gemini']
-    : ANTIGRAVITY_QUOTA_CHANNELS;
-
   const channels: AntigravityPoolChannelItem[] = [];
-  for (const channel of targetChannels) {
+  for (const channel of ANTIGRAVITY_QUOTA_CHANNELS) {
     let totalAccounts = 0;
     let availableAccounts = 0;
     let sumPercent = 0;
@@ -709,10 +629,9 @@ export function antigravityPoolQuotaSummary(
 
     for (const account of withQuota) {
       const q = displayQuotaOf(account);
-      const eff = antigravityEffectiveQuotaChannel(q, channel);
       const byWin = new Map<AntigravityQuotaWindowId, { percent: number; resetsAt?: number }>();
       for (const w of q?.windows ?? []) {
-        if (w.channel !== eff || !Number.isFinite(w.remainingFraction)) continue;
+        if (w.channel !== channel || !Number.isFinite(w.remainingFraction)) continue;
         const pct = Math.max(0, Math.min(100, Math.round(w.remainingFraction * 100)));
         byWin.set(w.window, { percent: pct, ...(w.resetsAt !== undefined ? { resetsAt: w.resetsAt } : {}) });
       }
@@ -724,7 +643,7 @@ export function antigravityPoolQuotaSummary(
       );
       const rawMin = Math.min(...entries.map(([, v]) => v.percent));
       const statusBlocked = account.status === 'restricted' || account.status === 'auth-required';
-      const cdUntil = account.cooldowns ? account.cooldowns[eff] : account.cooldownUntil;
+      const cdUntil = account.cooldowns ? account.cooldowns[channel] : account.cooldownUntil;
       const cooldownActive = typeof cdUntil === 'number' && cdUntil > now;
       const usable = !statusBlocked && !cooldownActive && rawMin > 0;
 
@@ -761,7 +680,6 @@ export function antigravityPoolQuotaSummary(
     const rawAvg = Math.round(sumPercent / totalAccounts);
     const percent = availableAccounts > 0 ? Math.max(1, rawAvg) : 0;
     const meta = ANTIGRAVITY_CHANNEL_META[channel];
-    const isCollapsedGemini = collapseMergedArgon && channel === 'gemini';
     const resetsAt = multiAccount
       ? unavailableRecoveries.length > 0
         ? Math.min(...unavailableRecoveries)
@@ -772,8 +690,8 @@ export function antigravityPoolQuotaSummary(
 
     channels.push({
       channel,
-      label: isCollapsedGemini ? 'Gemini+' : meta.label,
-      fullLabel: isCollapsedGemini ? ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL : meta.fullLabel,
+      label: meta.label,
+      fullLabel: meta.fullLabel,
       percent,
       tone: antigravityQuotaTone(percent),
       availableAccounts,
@@ -798,7 +716,7 @@ export interface OmpAccountChannelGroup {
   windows: OmpQuotaWindow[];
 }
 
-const OMP_CHANNEL_ORDER: Record<string, number> = { claude: 0, gemini: 1, 'gemini-argon': 2 };
+const OMP_CHANNEL_ORDER: Record<string, number> = { claude: 0, gemini: 1, 'gemini-argon': 1 };
 
 /** 判断 OmpQuotaWindow 是否为 7 天（weekly）滚动窗。 */
 export function isOmpWeeklyWindow(w: Pick<OmpQuotaWindow, 'windowId' | 'resetsAt'>, now = Date.now()): boolean {
@@ -833,33 +751,31 @@ export function ompAccountStatusTone(
   return 'ok';
 }
 
-/** 通道紧凑短名（双端用量卡片行首展示：Claude / Gemini / Gemini + Argon / Argon）。 */
+/** 通道紧凑短名（双端用量卡片行首展示：Claude / Gemini）。 */
 export function ompChannelShortName(channel?: string, channelLabel?: string): string {
   if (channel === 'claude') return 'Claude';
-  if (channel === 'gemini') {
-    return channelLabel === ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL ? ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL : 'Gemini';
-  }
-  if (channel === 'gemini-argon') return 'Argon';
+  if (channel === 'gemini' || channel === 'gemini-argon') return 'Gemini';
   return channelLabel ?? (channel ? channel.toUpperCase() : 'Model');
 }
 
-/** 通道完整展示名（桌面端悬浮提示用：Claude / GPT、Gemini、Gemini Argon）。 */
+/** 通道完整展示名（桌面端悬浮提示用：Claude / GPT、Gemini）。 */
 export function ompChannelFullName(channel?: string, channelLabel?: string): string {
+  if (channel === 'gemini-argon') return 'Gemini';
   if (channelLabel) return channelLabel;
   if (channel === 'claude') return 'Claude';
   if (channel === 'gemini') return 'Gemini';
-  if (channel === 'gemini-argon') return 'Gemini Argon';
   return channel ? channel.toUpperCase() : 'Model';
 }
 
 /**
- * 按通道分组 OmpQuotaWindow（不是按 family）：argon 与 gemini 主池同属 gemini，
- * 只有 channel 能区分；旧版投影无 channel 时回落 family。
+ * 按通道分组 OmpQuotaWindow（不是按 family）：旧版 `gemini-argon` 一律并入 `gemini`；
+ * 旧版投影无 channel 时回落 family。
  */
 export function groupOmpQuotaWindows(windows: readonly OmpQuotaWindow[]): OmpAccountChannelGroup[] {
   const grouped: Record<string, OmpQuotaWindow[]> = {};
   for (const w of windows) {
-    const c = w.channel ?? w.family ?? 'claude';
+    const raw: string = w.channel ?? w.family ?? 'claude';
+    const c = raw === 'gemini-argon' ? 'gemini' : raw;
     (grouped[c] ??= []).push(w);
   }
   return Object.keys(grouped)
@@ -918,11 +834,11 @@ export interface AntigravitySessionSwitchOption {
   current: boolean;
   /** true = 该账号可作为当前对话手动切号的目标；false = 当前槽或凭据/Pro 权限不可用。 */
   selectable: boolean;
-  /** 是否拥有 Pro 专属额度通道（thirdParty/argon）；undefined = 尚未查回额度，未知。 */
+  /** 是否拥有 Pro 专属额度通道（thirdParty）；undefined = 尚未查回额度，未知。 */
   hasPro: boolean | undefined;
   /** 当前模型要求 Pro，且 `/usage` 已坐实该账号仅含免费通道。 */
   proMissingForModel: boolean;
-  /** 当前账号缺少目标模型所需的细分额度通道（如仅有 thirdParty 却在跑 argon 模型）。 */
+  /** 当前账号缺少目标模型所需的细分额度通道（如仅有 thirdParty 却在跑 gemini 模型）。 */
   channelMissingForModel?: boolean;
   disabledReason?: AntigravitySessionSwitchDisabledReason;
   quotaSummary: AntigravityChannelQuotaSummary[];

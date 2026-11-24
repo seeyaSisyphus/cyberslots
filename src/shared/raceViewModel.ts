@@ -34,6 +34,7 @@ import {
   type RaceArtifacts,
   type RaceGroup,
   type RaceOutcome,
+  type RacePendingSteer,
   type RacePreJudgeMode,
   type RaceRepairRound,
   type RaceRole,
@@ -128,6 +129,8 @@ export interface RaceRoleViewModel {
   turnClockId?: string;
   /** 角色在当前工作阶段累计 AI 用时（ms = 已落账 + 当前在飞）。 */
   stageRoleDurationMs?: number;
+  /** 进程内瞬态（不落盘）：待引擎读取或未读取已退回的补充指令。 */
+  pendingSteers?: RacePendingSteer[];
   /** 权威角色级动作许可（客户端不再自写判断）。 */
   canStop: boolean;
   canRetry: boolean;
@@ -562,12 +565,13 @@ export function resolveRaceStageElapsedMs(
 
 /** 角色调校弹窗/抽屉的可调角色列表（环节快捷 vs 顶栏全角色总控，可选预聚焦单角色）。 */
 export function resolveTuneDialogRoles(
-  vm: Pick<RaceViewModel<string>, 'stage' | 'eliminated' | 'roles' | 'banner'>,
+  vm: Pick<RaceViewModel<string>, 'stage' | 'eliminated' | 'roles' | 'banner' | 'preJudgeMode'>,
   overall: boolean,
   focusRole?: RaceRole,
 ): RaceRole[] {
+  const preJudgeOff = vm.preJudgeMode === 'off' || vm.preJudgeMode === 'designate';
   const candidates = overall ? allTuneableRoles(vm.stage, vm.eliminated) : vm.banner.tuneableRoles;
-  const allowed = candidates.filter((r) => Boolean(vm.roles[r]));
+  const allowed = candidates.filter((r) => Boolean(vm.roles[r]) && !(r === 'preJudge' && preJudgeOff));
   return focusRole && allowed.includes(focusRole) ? [focusRole] : allowed;
 }
 
@@ -652,7 +656,9 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
     g.preJudgeMode !== 'designate' &&
     availableCommands.includes('revokeAdopt');
   const canResumeDirectly = raceResumeDirectly(g);
-  const tuneableRoles = isTerminalStage(g.stage) ? [] : tuneableRolesForStage(g.stage, g.eliminated);
+  const tuneableRoles = (isTerminalStage(g.stage) ? [] : tuneableRolesForStage(g.stage, g.eliminated)).filter((role) =>
+    role === 'preJudge' ? raceCommandAllowed(g, { type: 'updateRole', role: 'preJudge' }).ok : true,
+  );
   const haltedAvailable = Boolean(g.interrupted && !isTerminalStage(g.stage));
   let bannerKind: RaceBannerViewModel['kind'] = 'none';
   if (g.error) {
@@ -733,13 +739,13 @@ export function buildRaceRoleViewModelFields(params: {
   turnElapsedMs?: number;
   turnClockId?: string;
   stageRoleDurationMs?: number;
+  pendingSteers?: RacePendingSteer[];
 }): RaceRoleViewModel {
   const { group: g, role, sessionId, status, backgroundPending } = params;
   const failed = role === 'preJudge' && preJudgeFailed(g);
   const isRacer = (RACER_ROLES as readonly string[]).includes(role);
   const eliminated = isRacer && Boolean(g.eliminated?.includes(role as RacerRole));
   const hasSession = Boolean(sessionId);
-  const cfg = g.roles[role];
   const liveBusy = hasSession && isRaceRoleLiveBusy(status, backgroundPending, g.interrupted);
   const memberStatus = raceMemberStatus({
     finished: params.finished,
@@ -771,7 +777,7 @@ export function buildRaceRoleViewModelFields(params: {
     !eliminated &&
     !g.interrupted &&
     tuneableRolesForStage(g.stage, g.eliminated).includes(role) &&
-    (role === 'preJudge' ? Boolean(cfg) : raceCommandAllowed(g, { type: 'updateRole', role }).ok);
+    raceCommandAllowed(g, { type: 'updateRole', role }).ok;
 
   const canEliminate =
     isRacer &&
@@ -801,9 +807,34 @@ export function buildRaceRoleViewModelFields(params: {
     ...(params.turnElapsedMs !== undefined ? { turnElapsedMs: params.turnElapsedMs } : {}),
     ...(params.turnClockId !== undefined ? { turnClockId: params.turnClockId } : {}),
     ...(params.stageRoleDurationMs !== undefined ? { stageRoleDurationMs: params.stageRoleDurationMs } : {}),
+    ...(params.pendingSteers?.length ? { pendingSteers: params.pendingSteers } : {}),
     canStop,
     canRetry,
     canTune,
     canEliminate,
   };
+}
+
+export type RaceSteerBadgeSummary = Partial<Record<'building' | 'auditing', { count: number; returned: boolean }>>;
+
+/** 汇总可引导环节（执行 / 审计）的待送达与退回指令角标，供双端电路节点共用（R8）。 */
+export function summarizeRaceSteerBadges(
+  vm: Pick<RaceViewModel<string>, 'roleViews'>,
+): RaceSteerBadgeSummary {
+  const out: RaceSteerBadgeSummary = {};
+  const builderSteers = vm.roleViews.builder?.pendingSteers;
+  if (builderSteers?.length) {
+    out.building = {
+      count: builderSteers.length,
+      returned: builderSteers.some((s) => s.status === 'returned'),
+    };
+  }
+  const auditorSteers = vm.roleViews.auditor?.pendingSteers;
+  if (auditorSteers?.length) {
+    out.auditing = {
+      count: auditorSteers.length,
+      returned: auditorSteers.some((s) => s.status === 'returned'),
+    };
+  }
+  return out;
 }

@@ -29,7 +29,7 @@
 
 - **4 个固定槽位（平台能力门控，2026-11-13 修订）**：账号 1 使用默认配置；账号 2–4 仅在具备独立文件凭据隔离的宿主（当前 Linux）使用独立 `HOME`、`GEMINI_HOME` 与 ACP 数据目录，并禁用系统 keyring，凭据以官方 CLI 文件形式落在各自槽位。Windows/macOS 的槽 2–4 共享 OS 凭据，快照下发 `multiAccountSupported=false`，双端设置只展示默认槽、自动切号开关隐藏且恢复链强制关闭（见 [04-23](04-23-antigravity-accounts.md) / [04-25](04-25-antigravity-failover.md)）。
 - **登录**：只走官方 `agy` OAuth；应用生成一次性授权 URL，接收授权码/回调后仅写入官方 CLI stdin，**不读取、不复制、不落盘 refresh token**，日志与远程快照不含授权码。
-- **额度**：`/usage` 返回三组五窗口 —— Gemini 5 小时/周、Claude 与 GPT 共享 5 小时/周、Argon 仅周。冷却按「账号 + 通道 + 时间窗」记录，任一必需窗口耗尽才阻塞该通道。
+- **额度**：`/usage` 返回两组四窗口 —— Gemini 5 小时/周、Claude 与 GPT 共享 5 小时/周（2026-11-25 起 Argon 已并入 Gemini 主池，不再有独立 Argon 周桶，见 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §17）。冷却按「账号 + 通道 + 时间窗」记录，任一必需窗口耗尽才阻塞该通道。
 - **首屏性能**：`antigravity.accounts` 立即返回当前快照（含槽位与上次额度），后台按槽位串行刷新；前端按 `refreshing` 轮询补齐。账号卡先出现，其他用量内容不被阻塞。冷启动先展示 `quota-cache.json` 的上次成功额度（只有比例/重置时刻，无凭据），随后由后台刷新覆盖。
 - **自动切号**：默认关闭、需用户显式开启；只有「硬额度错误 + 同槽 `/usage` 坐实」才允许串行切换；403 / ToS 熔断整条链；候选成功交接后才提交 `activeSlot`；同一时刻只允许一个切换事务。
 - **邮箱显示**：独立槽优先读 token 的 `id_token_email`，缺失时回退该槽自己的 agy 认证日志；默认槽读默认日志。日志只读尾部并带 mtime/大小缓存。

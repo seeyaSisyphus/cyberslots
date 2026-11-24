@@ -155,4 +155,22 @@ describe('taskCardViewModel', () => {
     expect(deferredBriefMatch.briefOnly).toBe(true);
     expect(deferredBriefMatch.resultLabelKey).toBe('subagentResult');
   });
+
+  it('forwards subagent.stats presence into showResult for <usage>-enveloped summaries', () => {
+    const body = 'M'.repeat(80);
+    const summary = `${body}\n<usage>total_tokens: 99</usage>`;
+    const common = {
+      active: false,
+      open: false,
+      wait: false,
+      summary,
+      eventsCount: 0,
+      tailLength: 0,
+      transcript: [{ kind: 'text', text: body }],
+    } as const;
+    expect(deriveTaskCardViewModel({ ...common, subagent: {} }).showResult).toBe(true);
+    expect(
+      deriveTaskCardViewModel({ ...common, subagent: { stats: { totalTokens: 99 } } }).showResult,
+    ).toBe(false);
+  });
 });

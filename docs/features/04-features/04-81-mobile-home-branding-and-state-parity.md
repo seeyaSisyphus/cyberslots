@@ -1,6 +1,6 @@
 # 4.81 手机端首页品牌化与拉霸动效 · 首屏占位态 · 会话转场平滑化 · 状态徽章对齐
 
-## 0. 首页 / 卡片 / 组头 / 搜索活跃态同源（2026-11-25 追加，功能设计遗漏收口 · 契约 681）
+## 0. 首页 / 卡片 / 组头 / 搜索活跃态同源（2026-11-25 追加，功能设计遗漏收口 · 契约 684）
 
 背景与判据：手机首页卡片、折叠组头与搜索面板此前各自拼装运行态（`status === 'running'` / `dispatching` / `digests.bg` / `mobileRaceHintForSession`），与桌面侧栏、自动任务选择器口径不一；`HomePage.isSessionActive`（分页豁免）还把 `error` 一并算作活跃、并逐会话重复调两次 `mobileRaceHintForSession`。收口到双端共用的 `@shared/sessionActivity` 裁决核与手机端 `useSessionActivity` 签名订阅层（详见 [index.md](../index.md) 与 [00-changelog.md](../00-changelog.md) 同日条目）：
 

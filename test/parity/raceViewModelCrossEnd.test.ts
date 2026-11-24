@@ -269,6 +269,7 @@ describe('RaceViewModel cross-end parity & action matrix (P2.3)', () => {
     for (const vm of [pairJudging.desktop, pairJudging.mobile]) {
       expect(vm.roleViews.preJudge?.memberStatus).toBe('stopped');
       expect(vm.roleViews.preJudge?.failed).toBe(true);
+      expect(vm.roleViews.preJudge?.canTune).toBe(true);
     }
   });
 

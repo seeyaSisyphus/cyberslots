@@ -72,6 +72,8 @@ type TranscriptProps = {
   summary?: string;
   /** 派发回执卡标记：回执文案不是结论，不得被等价去重抑制（与卡内 `!receipt` 同款）。 */
   receipt?: boolean;
+  /** 卡上是否已有结构化用量统计（控制 `<usage>` 尾注去重剥离）。 */
+  statsPresent?: boolean;
   taskId?: string;
   /** 降级/不可得说明（如 workflow 转录缺失/被清理/超限只给尾部）：流首如实告知（契约 225）。 */
   notice?: string;
@@ -82,30 +84,31 @@ type TranscriptProps = {
  *
  *  外壳（标签 / 段级 chrome / 长正文折叠）已下沉 `@shared-ui/components/
  *  SubagentResultSectionView`（经本目录 `./SubagentResultSection` 薄包装器引用）；
- *  本函数保留公开名，只做端内注入：`useT` 文案 + 正文块（`max-h-60` 限高 + 左缘强调条 +
- *  `LongBodyMd`）。
+ *  本函数保留公开名与 `bare` 档（在已自带 padding 的容器如 `StreamPane` / 旧面板内
+ *  不重复加 `px-3`/底色/顶线，与桌面 `SubagentSection` 同口径），只做端内注入：
+ *  `useT` 文案 + 正文块（`max-h-60` 限高 + 左缘强调条 + `LongBodyMd`）。
  *
- *  **本段唯一的水平分隔线在此**（`border-t`）：它把「过程区」与「结论」分开，是卡内
- *  语义上唯一必要的分隔线（2026-09-27 分隔线收敛：过程区内的 stats/转录一律不画线）。
- *
- *  左缘强调条口径与桌面 SubagentSection 同轴：`ml-[6px] border-l-2 pl-3.5`
- *  （2px 边框中心落在左缘 +7px，与手风琴/思考/工具行同列）。旧实现是裸
- *  `border-l-2 pl-2.5` 无 `ml`，比同卡过程流缩进差 4px（桌面 2026-09-26 已统一，
- *  手机端此次跟上）。
- *
- *  超 `SUBAGENT_LONG_BODY_CHARS` 的摘要**默认收起**（与桌面同阈值同交互）：结果正文
- *  没有尺寸上限（数据层已整体去截断），`max-h-60` 只裁视觉 —— DOM 与 markdown 解析
- *  照样全量，展开那一刻就是一次卡顿；折叠把解析与挂载推迟到点开那一刻，展开后仍是
- *  逐字全文。手机端的折叠由 `LongBodyMd` 在正文内部承担（与过程流正文 / 任务书同一枚
- *  chevron 行 + 触觉反馈 + 220ms 动画），故段级 `collapsible={false}`：段级再折一次就是
- *  第二套折叠交互（`TurnParts.LongBodyMd` 明文要求三处共用）。 */
-export function SubagentResultSummary({ text, label }: { text: string; label: string }): JSX.Element {
+ *  左缘强调条只包裹 `LongBodyMd` 的正文体（`bodyClassName`，不包折叠按钮）：收起态
+ *  的「展开长正文」按钮留在外层 0px 左缘，与同流 `Worked for` / 正文折叠按钮同轴。
+ *  展开态与短正文仍保留 `ml-[6px] border-l-2 border-accent/40 pl-3.5`（2px 边框中心
+ *  落在左缘 +7px，与上方 14px 行图标槽中心贯通）。 */
+export function SubagentResultSummary({
+  text,
+  label,
+  bare,
+}: {
+  text: string;
+  label: string;
+  /** 去掉外层面板 chrome（`border-t`/`bg-bg-canvas/40`/`px-3`）：供已自带同类容器
+   *  与横向内边距的宿主（`StreamPane` / 旧卡面板）复用，避免双层缩进与嵌套底盒。 */
+  bare?: boolean;
+}): JSX.Element {
   const t = useT();
   return (
     <SubagentResultSectionView
       label={label}
       text={text}
-      chromeClassName="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5"
+      chromeClassName={bare ? undefined : 'border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5'}
       labelClassName="text-[9.5px]"
       collapsible={false}
       /* 段级不折叠（见上），labels 不参与呈现；接口按共享契约必填，端内仍注入真源文案。 */
@@ -114,15 +117,16 @@ export function SubagentResultSummary({ text, label }: { text: string; label: st
         expand: (n) => t('subagentLongBody', { n }),
       }}
       renderMarkdown={(text) => (
-        <div className="max-h-60 overflow-auto ml-[6px] border-l-2 border-accent/40 pl-3.5">
-          <LongBodyMd text={text} />
-        </div>
+        <LongBodyMd
+          text={text}
+          bodyClassName="max-h-60 overflow-auto scroll-quiet ml-[6px] border-l-2 border-accent/40 pl-3.5"
+        />
       )}
     />
   );
 }
 
-export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, receipt, taskId = 'subagent', className, style, showMissing = false, showBackToBottom = true, notice }:
+export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, receipt, statsPresent, taskId = 'subagent', className, style, showMissing = false, showBackToBottom = true, notice }:
   TranscriptProps & { className?: string; style?: CSSProperties; showMissing?: boolean; showBackToBottom?: boolean; notice?: string }): JSX.Element {
   const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
@@ -143,7 +147,7 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
   // 结果摘要段：与任务书同文本时不重复（KAP 的卡 text 就是派发任务书）；
   // 已被转录正文覆盖时同样不重复（双端同源判据）—— 回执卡除外（回执文案不是结论）。
   // 回执行本身：卡上已有任务书时不再呈现（卡内 / 大窗 / 宿主三处同一判据）。
-  const showSummary = shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt });
+  const showSummary = shouldRenderSubagentResult({ summary, taskPrompt, entries, receipt, statsPresent });
   const beforeNotice = taskPromptTruncated || (showMissing && !taskPrompt)
     ? <div className="mb-2 text-[11px] text-ink-faint">{t(taskPromptTruncated ? 'subagentPromptTruncated' : 'subagentPromptMissing')}</div>
     : null;
@@ -153,6 +157,7 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
       hideUndo: true,
       busy: !closed,
       foldLongBody: true,
+      activityWindowTailOnly: true,
       onCopyUserPrompt: (text) => {
         // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined）。
         void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
@@ -170,7 +175,13 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
         {beforeNotice}
       </>
     }
-    after={showSummary ? <SubagentResultSummary text={summary!} label={t('subagentResult')} /> : undefined}
+    after={
+      showSummary ? (
+        <div className="mt-2 border-t border-line/60 pt-2.5">
+          <SubagentResultSummary bare text={summary!} label={t('subagentResult')} />
+        </div>
+      ) : undefined
+    }
     empty={<div className="flex items-center justify-center gap-2 py-8 text-[12px] text-ink-faint">{!closed && <BrandSpinner size={13} />}{t(closed ? 'raceNoOutput' : 'raceWaitingOutput')}</div>}
   />;
 }

@@ -1,11 +1,12 @@
 /**
  * rpcRaceHandlers — 赛马（Race）控制与读取远端 RPC 处理函数。
  */
-import { type WorkflowAgentTranscript, coerceEngineId } from '@shared/types';
+import { type SteerCancelResult, type WorkflowAgentTranscript, coerceEngineId } from '@shared/types';
 import type { RemoteMessage, RemoteMessageBody, RemoteRaceGroup, RemoteRaceDefaults, RemoteRaceCreateResult, RemoteRaceArtifact } from '@shared/remote';
 import { RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import type { RaceManager } from '../race/RaceManager';
 import { RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RaceGroup, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
+import { raceRoleConfigOf } from '@shared/raceRoleState';
 import type { ApplicationServices } from '../composition/application';
 import { RemoteError } from './deviceRegistry';
 import { mergeAttachmentParams, raceAttachmentLimits, sessionAttachmentLimits } from './attachmentStore';
@@ -169,6 +170,8 @@ export async function raceSteer(host: RpcRaceHost, params: Record<string, unknow
   const { group } = requireRace(host, params.raceId);
   if (typeof params.role !== 'string') throw new RemoteError(-32602, 'invalid_params: role');
   const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
+  const clientId = params.clientId === undefined ? undefined : str(params.clientId, 'clientId', 128).trim() || undefined;
+  const fromSteerId = params.fromSteerId === undefined ? undefined : str(params.fromSteerId, 'fromSteerId', 128).trim() || undefined;
   const mergedAttachments = mergeAttachmentParams(params.images, params.attachments);
   const hasAttachments = Array.isArray(mergedAttachments) && mergedAttachments.length > 0;
   return wrapAppRpc(() =>
@@ -177,10 +180,40 @@ export async function raceSteer(host: RpcRaceHost, params: Record<string, unknow
       role: params.role as string,
       text,
       hasAttachments,
-      ingestAttachments: ({ sessionId, engine }) =>
-        ingestAttachments(host.deps, sessionId, mergedAttachments, sessionAttachmentLimits(engine)),
+      ...(clientId ? { clientId } : {}),
+      ...(fromSteerId ? { fromSteerId } : {}),
+      ...(mergedAttachments !== undefined
+        ? {
+            ingestAttachments: ({ sessionId, engine }) =>
+              ingestAttachments(host.deps, sessionId, mergedAttachments, sessionAttachmentLimits(engine)),
+          }
+        : {}),
     }),
   );
+}
+
+export async function raceCancelSteer(
+  host: RpcRaceHost,
+  params: Record<string, unknown>,
+): Promise<{ result: SteerCancelResult }> {
+  const { group } = requireRace(host, params.raceId);
+  if (typeof params.role !== 'string') throw new RemoteError(-32602, 'invalid_params: role');
+  const steerId = str(params.steerId, 'steerId', 128).trim();
+  if (!steerId) throw new RemoteError(-32602, 'invalid_params: steerId');
+  const result = await wrapAppRpc(() => host.apps.raceControl.cancelSteering(group.id, params.role as string, steerId));
+  return { result };
+}
+
+export function raceDismissSteer(
+  host: RpcRaceHost,
+  params: Record<string, unknown>,
+): { ok: boolean } {
+  const { group } = requireRace(host, params.raceId);
+  if (typeof params.role !== 'string') throw new RemoteError(-32602, 'invalid_params: role');
+  const steerId = str(params.steerId, 'steerId', 128).trim();
+  if (!steerId) throw new RemoteError(-32602, 'invalid_params: steerId');
+  const ok = wrapAppRpcSync(() => host.apps.raceControl.dismissSteering(group.id, params.role as string, steerId));
+  return { ok };
 }
 
 export function raceStop(host: RpcRaceHost, params: Record<string, unknown>): Record<string, never> {
@@ -259,9 +292,11 @@ export function raceDismissPreJudge(host: RpcRaceHost, params: Record<string, un
 export function raceUpdateRole(host: RpcRaceHost, params: Record<string, unknown>): RemoteRaceGroup {
   const { group } = requireRace(host, params.raceId);
   const role = params.role;
-  if (typeof role !== 'string' || !(RACE_ROLES as readonly string[]).includes(role)) throw new RemoteError(-32602, 'invalid_params: role');
+  if (typeof role !== 'string' || (role !== 'preJudge' && !(RACE_ROLES as readonly string[]).includes(role))) {
+    throw new RemoteError(-32602, 'invalid_params: role');
+  }
   const raw = params.cfg && typeof params.cfg === 'object' ? (params.cfg as Record<string, unknown>) : {};
-  const prev = group.roles[role as RaceRole];
+  const prev = raceRoleConfigOf(group.roles, role as RaceRole);
   const engine = typeof raw.engine === 'string' && raw.engine.trim() ? coerceEngineId(raw.engine) : prev?.engine;
   if (!engine) throw new RemoteError(-32602, 'invalid_params: cfg.engine');
   const modelId = typeof raw.modelId === 'string' ? raw.modelId.trim().slice(0, 200) : prev?.modelId ?? '';

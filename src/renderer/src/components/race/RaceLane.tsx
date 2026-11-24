@@ -4,7 +4,7 @@
  * thinking 动效与折叠、shell/explore 分组进行中展开·结束自动折叠、
  * 活动指示器等交互与主对话完全一致，主区逻辑演进时泳道自动同步。
  */
-import { GitFork, ImagePlus, Maximize2, MessageCircle, RotateCcw, SlidersHorizontal, Square } from 'lucide-react';
+import { GitFork, ImagePlus, Maximize2, MessageCircle, RotateCcw, Square } from 'lucide-react';
 import { Tip } from '../Tip';
 import { type ChangeEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 
@@ -18,14 +18,18 @@ import { usePasteImages } from '../../hooks/usePasteImages';
 import { useSendKeyHandler } from '../../hooks/useSendKeyHandler';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
 import EliminateButton from './EliminateButton';
+import TuneEntryButton from './TuneEntryButton';
 import { IconButton } from '../IconButton';
 import MessageList from '../MessageList';
 import { PastedImageTray } from '../PastedImageTray';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
 import { findRaceRoleViewBySession, resolveRoleLaneElapsedMs } from '@shared/raceViewModel';
+import type { RacePendingSteer } from '@shared/race';
+import type { SteerCancelResult } from '@shared/types';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
+import RaceSteerRail, { type SendingSteerItem } from './RaceSteerRail';
 
 /** 无消息时的稳定空数组：选择器每次返回新 [] 会让 hook 的 items 依赖抖动。 */
 const EMPTY_MESSAGES: never[] = [];
@@ -62,6 +66,9 @@ export default function RaceLane({
   steeringOpen,
   onSteeringOpenChange,
   sendSteering,
+  pendingSteers,
+  onCancelSteering,
+  onDismissSteering,
   anchorMessageId,
   hideHeader = false,
   borderless = false,
@@ -103,7 +110,17 @@ export default function RaceLane({
   onSteeringOpenChange?: (open: boolean) => void;
   /** 提供则在运行中显示 💬 追加指令入口；走 steer 通道即时发送（可带图片附件）。
    *  引擎/环节不受理时 Promise reject（不静默排队）—— UI 据此如实报失败并保留草稿。 */
-  sendSteering?: (text: string, attachments?: string[]) => Promise<{ delivery: 'steered' }>;
+  sendSteering?: (
+    text: string,
+    attachments?: string[],
+    opts?: { clientId?: string; replaceSteerId?: string },
+  ) => Promise<{ delivery: 'steered' }>;
+  /** 待读取 / 已退回的追加指令列表（主进程瞬态投影）。 */
+  pendingSteers?: RacePendingSteer[];
+  /** 撤回一条已受理待读取指令。 */
+  onCancelSteering?: (steerId: string) => Promise<SteerCancelResult>;
+  /** 移除一条已退回指令。 */
+  onDismissSteering?: (steerId: string) => Promise<boolean>;
   /** 只显示该用户消息起、下一条用户消息前的区间（回看单轮修复）。 */
   anchorMessageId?: string;
   /** 隐藏泳道内置标题栏（嵌入已有独立标题栏的卡片如 AuditCard 时使用）。 */
@@ -233,6 +250,8 @@ export default function RaceLane({
   const [steeringOpenInner, setSteeringOpenInner] = useState(false);
   const [steeringText, setSteeringText] = useState('');
   const [steeringSending, setSteeringSending] = useState(false);
+  const [sendingSteers, setSendingSteers] = useState<SendingSteerItem[]>([]);
+  const [replacingSteerId, setReplacingSteerId] = useState<string | null>(null);
   const images = usePasteImages({
     onFileError: () => showToast({ message: t('raceSteeringImageFailed'), kind: 'error' }),
   });
@@ -252,28 +271,83 @@ export default function RaceLane({
     if (!steerable) setSteeringOpenInner(false);
   }
   const steeringShown = steerable && (steeringOpen ?? steeringOpenInner);
+
+  const makeSteerId = (): string =>
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? `steer-${crypto.randomUUID()}`
+      : `steer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+  const dispatchSteering = async (
+    text: string,
+    attachmentPaths: string[],
+    replaceSteerId?: string,
+  ): Promise<boolean> => {
+    if (!sendSteering) return false;
+    const clientId = makeSteerId();
+    setSendingSteers((prev) => [
+      ...prev,
+      { id: clientId, text, attachmentCount: attachmentPaths.length, createdAt: Date.now() },
+    ]);
+    try {
+      const ack = await sendSteering(text, attachmentPaths.length ? attachmentPaths : undefined, {
+        clientId,
+        ...(replaceSteerId ? { replaceSteerId } : {}),
+      });
+      // 只有真实 steer 受理才算成功（resolve 但无投递标记 = 异常通道，报失败不装成功）。
+      if (ack?.delivery !== 'steered') throw new Error('steer_not_acknowledged');
+      showToast({ message: t('raceSteeringSent'), kind: 'success' });
+      return true;
+    } catch {
+      // 失败不清草稿、不 clear 图片（预览 objectURL 一并保留）：原样可重试。
+      showToast({ message: t('raceSteeringFailed'), kind: 'error', duration: 5000 });
+      return false;
+    } finally {
+      setSendingSteers((prev) => prev.filter((s) => s.id !== clientId));
+    }
+  };
+
   const submitSteering = async (): Promise<void> => {
     const text = steeringText.trim();
     const paths = images.paths;
     // 上传在途时禁发：刚落盘的图还没进 paths，此刻发会静默漏附件。
     if (!sendSteering || steeringSending || images.saving) return;
     if (!text && !paths.length) return; // 文字与图片至少有一项
+    const effectiveReplaceId =
+      replacingSteerId && pendingSteers?.some((s) => s.id === replacingSteerId && s.status === 'returned')
+        ? replacingSteerId
+        : undefined;
     setSteeringSending(true);
     try {
-      const ack = await sendSteering(text, paths.length ? paths : undefined);
-      // 只有真实 steer 受理才算成功（resolve 但无投递标记 = 异常通道，报失败不装成功）。
-      if (ack?.delivery !== 'steered') throw new Error('steer_not_acknowledged');
-      showToast({ message: t('raceSteeringSent'), kind: 'success' });
-      setSteeringText('');
-      images.clear();
-      setSteeringOpen(false);
-    } catch {
-      // 失败不清草稿、不 clear 图片（预览 objectURL 一并保留）：原样可重试。
-      showToast({ message: t('raceSteeringFailed'), kind: 'error', duration: 5000 });
+      const ok = await dispatchSteering(text, paths, effectiveReplaceId);
+      if (ok) {
+        setSteeringText('');
+        images.clear();
+        setReplacingSteerId(null);
+        setSteeringOpen(false);
+      }
     } finally {
       setSteeringSending(false);
     }
   };
+
+  const resendSteering = async (item: RacePendingSteer): Promise<void> => {
+    if (!steerable || !sendSteering) return;
+    await dispatchSteering(item.text, item.attachments?.length ? item.attachments : [], item.id);
+  };
+
+  const editSteering = (item: RacePendingSteer): void => {
+    if (!steerable) return;
+    setSteeringText(item.text);
+    images.clear();
+    if (item.attachments?.length) images.restorePaths(item.attachments);
+    setReplacingSteerId(item.id);
+    setSteeringOpen(true);
+  };
+
+  const persistedIds = new Set((pendingSteers ?? []).map((s) => s.id));
+  const inFlightSendingCount = sendingSteers.filter((s) => !persistedIds.has(s.id)).length;
+  const railSteerCount = (pendingSteers?.length ?? 0) + inFlightSendingCount;
+  const railHasReturned = Boolean(pendingSteers?.some((s) => s.status === 'returned'));
   const pickImageFiles = (e: ChangeEvent<HTMLInputElement>): void => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = ''; // 清值：同一张图连选两次也要触发 change
@@ -340,11 +414,20 @@ export default function RaceLane({
                       onClick={() => setSteeringOpen(!steeringShown)}
                       aria-label={t('raceSteeringLabel')}
                       aria-expanded={steeringShown}
-                      className={`ml-1 rounded-md p-1 transition hover:bg-bg-hover hover:text-accent ${
+                      className={`ml-1 inline-flex items-center gap-1 rounded-md p-1 transition hover:bg-bg-hover hover:text-accent ${
                         steeringShown ? 'text-accent' : 'text-ink-faint'
                       }`}
                     >
                       <MessageCircle size={12} />
+                      {railSteerCount > 0 && (
+                        <span
+                          className={`rounded-full px-1 text-[9.5px] font-semibold leading-[14px] ${
+                            railHasReturned ? 'bg-warn/20 text-warn' : 'bg-accent-soft text-accent'
+                          }`}
+                        >
+                          {railSteerCount}
+                        </span>
+                      )}
                     </button>
                   </Tip>
                 )}
@@ -366,17 +449,7 @@ export default function RaceLane({
             )}
             {headerExtra}
             {onEliminate && <EliminateButton label={title} onConfirm={onEliminate} />}
-            {onTune && (
-              <Tip content={t('raceTuneRoleTitle')}>
-                <button
-                  onClick={onTune}
-                  aria-label={t('raceTuneRacers')}
-                  className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                >
-                  <SlidersHorizontal size={12} />
-                </button>
-              </Tip>
-            )}
+            {onTune && <TuneEntryButton onClick={onTune} variant="icon" />}
             {onZoom && (
               <Tip content={t('raceZoom')}>
                 <button
@@ -489,32 +562,68 @@ export default function RaceLane({
           </div>
         </div>
       )}
-      <div
-        ref={scrollRef}
-        onScroll={stick.onScroll}
-        className={`overflow-y-auto overflow-x-hidden ${borderless ? '' : 'rounded-xl border border-line bg-bg-panel'} ${fill ? 'min-h-0 flex-1' : 'max-h-[60vh] min-h-40'
-          }`}
-      >
-        {handover && (!sessionId || !visible?.length) && <HandoverHint handover={handover} className="px-3 pt-3" />}
-        {!sessionId || !visible?.length ? (
-          <div className="flex h-full min-h-32 flex-col items-center justify-center gap-2 text-[12px] text-ink-faint">
-            {/* 泳道级等待按规范用 BrandHero；（无输出）是终态非 loading，保持纯文字 */}
-            {showBusy ? (
-              <>
-                <BrandHero size={48} />
-                {t('raceWaitingOutput')}
-              </>
+      {(() => {
+        const scrollBody = (
+          <>
+            {handover && (!sessionId || !visible?.length) && <HandoverHint handover={handover} className="px-3 pt-3" />}
+            {!sessionId || !visible?.length ? (
+              <div className="flex h-full min-h-32 flex-col items-center justify-center gap-2 text-[12px] text-ink-faint">
+                {/* 泳道级等待按规范用 BrandHero；（无输出）是终态非 loading，保持纯文字 */}
+                {showBusy ? (
+                  <>
+                    <BrandHero size={48} />
+                    {t('raceWaitingOutput')}
+                  </>
+                ) : (
+                  t('raceNoOutput')
+                )}
+              </div>
             ) : (
-              t('raceNoOutput')
+              <div ref={contentRef} className={`flex min-w-0 flex-col gap-3 ${borderless ? 'px-0 pt-1' : 'px-3 pt-3'} pb-6 text-[13px]`} style={{ overflowWrap: 'anywhere' }}>
+                {handover && <HandoverHint handover={handover} />}
+                <MessageList sessionId={sessionId} messages={visible} />
+              </div>
             )}
+          </>
+        );
+        const rail = (
+          <RaceSteerRail
+            borderless={borderless}
+            pendingSteers={pendingSteers}
+            sendingSteers={sendingSteers}
+            onCancel={onCancelSteering}
+            onResend={steerable ? resendSteering : undefined}
+            onEdit={steerable ? editSteering : undefined}
+            onDismiss={onDismissSteering}
+          />
+        );
+        if (borderless) {
+          return (
+            <>
+              <div
+                ref={scrollRef}
+                onScroll={stick.onScroll}
+                className={`overflow-y-auto overflow-x-hidden ${fill ? 'min-h-0 flex-1' : 'max-h-[60vh] min-h-40'}`}
+              >
+                {scrollBody}
+              </div>
+              {rail}
+            </>
+          );
+        }
+        return (
+          <div
+            className={`flex flex-col overflow-hidden rounded-xl border border-line bg-bg-panel ${
+              fill ? 'min-h-0 flex-1' : 'max-h-[60vh] min-h-40'
+            }`}
+          >
+            <div ref={scrollRef} onScroll={stick.onScroll} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+              {scrollBody}
+            </div>
+            {rail}
           </div>
-        ) : (
-          <div ref={contentRef} className={`flex min-w-0 flex-col gap-3 ${borderless ? 'px-0 pt-1' : 'px-3 pt-3'} pb-6 text-[13px]`} style={{ overflowWrap: 'anywhere' }}>
-            {handover && <HandoverHint handover={handover} />}
-            <MessageList sessionId={sessionId} messages={visible} />
-          </div>
-        )}
-      </div>
+        );
+      })()}
     </div>
   );
 }

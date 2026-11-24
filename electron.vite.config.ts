@@ -1,7 +1,22 @@
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite';
 import react from '@vitejs/plugin-react';
 import type { Plugin } from 'vite';
+
+const pkg = JSON.parse(readFileSync(resolve('package.json'), 'utf8')) as {
+  version?: string;
+  author?: string;
+  license?: string;
+  repository?: { url?: string };
+};
+const APP_VERSION = pkg.version ?? '0.1.0';
+const APP_AUTHOR = typeof pkg.author === 'string' ? pkg.author : 'seeyaSisyphus';
+const APP_LICENSE = pkg.license ?? 'MIT';
+const APP_REPO_URL = (pkg.repository?.url ?? 'https://github.com/seeyaSisyphus/cyberslots.git')
+  .replace(/^git\+/, '')
+  .replace(/\.git$/, '');
+const BUILD_AT = new Date().toISOString();
 
 // HMR_OFF=1 时冻结渲染进程热更新（配合 dev:frozen 使用）
 const hmrOff = process.env.HMR_OFF === '1';
@@ -87,6 +102,13 @@ export default defineConfig({
       },
     },
     plugins: [react(), watcherErrorGuard],
+    define: {
+      __APP_VERSION__: JSON.stringify(APP_VERSION),
+      __BUILD_AT__: JSON.stringify(BUILD_AT),
+      __APP_AUTHOR__: JSON.stringify(APP_AUTHOR),
+      __APP_LICENSE__: JSON.stringify(APP_LICENSE),
+      __APP_REPO_URL__: JSON.stringify(APP_REPO_URL),
+    },
     build: {
       rollupOptions: {
         // 多入口：index = 主窗口；popup = 内置浏览器弹出窗的自绘工具条页面

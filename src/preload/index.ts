@@ -146,6 +146,7 @@ const api: CyberSlotsApi = {
   dataDirMigrate: (path) => ipcRenderer.invoke(IPC.dataDirMigrate, path),
   dataDirRemoveOld: (path) => ipcRenderer.invoke(IPC.dataDirRemoveOld, path),
   appRelaunch: () => ipcRenderer.invoke(IPC.appRelaunch),
+  appInfoGet: () => ipcRenderer.invoke(IPC.appInfoGet),
   onAppNewChat: (listener) => {
     const wrapped = (): void => listener();
     ipcRenderer.on(IPC.appNewChat, wrapped);
@@ -527,7 +528,12 @@ const api: CyberSlotsApi = {
   raceCancel: (raceId) => ipcRenderer.invoke(IPC.raceCancel, raceId),
   raceAcceptPreJudge: (raceId) => ipcRenderer.invoke(IPC.raceAcceptPreJudge, raceId),
   raceDismissPreJudge: (raceId) => ipcRenderer.invoke(IPC.raceDismissPreJudge, raceId),
-  raceSendSteering: (raceId, sessionId, text, attachments) => ipcRenderer.invoke(IPC.raceSendSteering, raceId, sessionId, text, attachments),
+  raceSendSteering: (raceId, sessionId, text, attachments, opts) =>
+    ipcRenderer.invoke(IPC.raceSendSteering, raceId, sessionId, text, attachments, opts),
+  raceCancelSteering: (raceId, role, steerId) =>
+    ipcRenderer.invoke(IPC.raceCancelSteering, raceId, role, steerId),
+  raceDismissSteering: (raceId, role, steerId) =>
+    ipcRenderer.invoke(IPC.raceDismissSteering, raceId, role, steerId),
   onRaceEvent: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, envelope: RaceEventEnvelope): void => listener(envelope);
     ipcRenderer.on(IPC.raceEvent, wrapped);

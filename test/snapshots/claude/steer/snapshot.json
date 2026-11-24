@@ -1,10 +1,13 @@
 {
   "description": "claude steer: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "2.1.322",
+  "engineVersion": "2.1.331",
   "protocolGen": "claude.stream.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
+  "recordedAt": "2026-11-24T01:39:31.020Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "claude.streamJson",
+  "driverType": "adapter",
   "configProfile": "probe-default",
   "assembly": "public-adapter-direct",
   "serverPolicy": "own-process",
@@ -12,5 +15,5 @@
     "home": "real",
     "cwd": "temp"
   },
-  "driverType": "adapter"
+  "modelId": "opus"
 }

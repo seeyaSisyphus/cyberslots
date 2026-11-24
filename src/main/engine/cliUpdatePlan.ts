@@ -249,7 +249,9 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
     return { info: { ...base, state: 'unmanaged', channel: 'native' } };
   }
 
-  const latest = await latestFor(packageName, force, spec.distTag);
+  const latestLookup = await latestFor(packageName, force, spec.distTag);
+  const latest = latestLookup.value;
+  const latestError = latestLookup.error;
   const certifiedList = certifiedVersionList(engine);
   const target = resolveUpdateTarget({
     latest,
@@ -275,7 +277,11 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
 
   const globalPrefix = npmGlobalPrefix();
   const state: EngineCliVersionInfo['state'] =
-    !currentVersion && anchor ? 'unknown' : versionState(target.to ?? latest, currentVersion);
+    !currentVersion && anchor
+      ? 'unknown'
+      : currentVersion && !latest && latestError
+        ? 'check-failed'
+        : versionState(target.to ?? latest, currentVersion);
 
   if (!globalPrefix) {
     return {
@@ -325,6 +331,14 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
     updateMethod: 'npm',
     updateCommand,
     certified: target.certified,
+    ...(state === 'check-failed'
+      ? {
+          reason: L(
+            `已安装，更新检查失败（${latestError}）`,
+            `Installed, but the update check failed (${latestError})`,
+          ),
+        }
+      : {}),
   };
 
   if (state !== 'outdated' || target.to === undefined) return { info };

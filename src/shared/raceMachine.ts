@@ -44,7 +44,7 @@ export type RaceCommandVerdict = { ok: true } | { ok: false; code: typeof RACE_I
 /** 准入判定读取的 RaceGroup 最小结构子集（不把任何端的协议类型带进来）。 */
 export type RaceMachineState = Pick<
   RaceGroup,
-  'stage' | 'adopt' | 'finalPlan' | 'preJudgeRecommendation' | 'roles' | 'eliminated' | 'audit' | 'delivered' | 'auditOverridden' | 'outcome' | 'repairRound' | 'maxRepairRounds'
+  'stage' | 'adopt' | 'finalPlan' | 'preJudgeMode' | 'preJudgeRecommendation' | 'roles' | 'eliminated' | 'audit' | 'delivered' | 'auditOverridden' | 'outcome' | 'repairRound' | 'maxRepairRounds'
 >;
 
 const ALL_STAGES: readonly RaceStage[] = ['planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing', 'done'];
@@ -98,10 +98,15 @@ const EXTRA_RULES: Partial<Record<RaceCommandType, ExtraRule>> = {
     return RACER_ROLES.filter((r) => !!g.roles[r] && !g.eliminated?.includes(r)).length > 2;
   },
   retryRacer: (_g, cmd) => cmd.type === 'retryRacer' && (RACER_ROLES as readonly string[]).includes(cmd.role),
-  // 未参赛 / 已剔除的选手不接受调整；裁判永远可调（出方案前换裁判是常规操作）。
+  // 未参赛 / 已剔除的选手不接受调整；裁判永远可调（出方案前换裁判是常规操作）；
+  // 初审在 AI 初审模式或已配初审配置时可调（off / designate 不调）。
   updateRole: (g, cmd) => {
     if (cmd.type !== 'updateRole') return false;
     if (cmd.role === 'judge') return true;
+    if (cmd.role === 'preJudge') {
+      if (g.preJudgeMode === 'off' || g.preJudgeMode === 'designate') return false;
+      return Boolean(g.roles.preJudge || g.preJudgeMode === 'suggest' || g.preJudgeMode === 'auto');
+    }
     if (!g.roles[cmd.role]) return false;
     return !g.eliminated?.includes(cmd.role as RacerRole);
   },

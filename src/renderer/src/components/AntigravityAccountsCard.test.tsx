@@ -17,7 +17,7 @@ const pool: AntigravityAccountPoolSnapshot = {
   activeSlot: 1,
   queriedAt: FRESH_AT,
   accounts: [
-    { slot: 1, isolated: false, configured: true, status: 'ready', email: 'account1@example.com', quota: { queriedAt: FRESH_AT, windows: [{ channel: 'argon', window: 'weekly', remainingFraction: 0.5 }] } },
+    { slot: 1, isolated: false, configured: true, status: 'ready', email: 'account1@example.com', quota: { queriedAt: FRESH_AT, windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.5 }] } },
     { slot: 2, isolated: true, status: 'auth-required', login: { status: 'waiting-for-code', authorizationUrl: url } },
     { slot: 3, isolated: true, status: 'unverified' },
     { slot: 4, isolated: true, status: 'restricted' },
@@ -127,13 +127,13 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(currentBadge?.parentElement?.querySelector('svg')).toBeTruthy();
     expect(container.textContent).not.toContain('新会话当前使用');
     expect(container.textContent).not.toContain('用于新会话');
-    // 账号池内直接展示三通道紧凑 5h/7d 剩余百分比（无进度条），文案精简为「已登录」与「重置倒计时见「用量」页」。
+    // 账号池内直接展示双通道紧凑 5h/7d 剩余百分比（无进度条），文案精简为「已登录」与「重置倒计时见「用量」页」。
     expect(container.textContent).toContain('账号池管理');
     expect(container.textContent).toContain('重置倒计时见「用量」页');
     expect(container.textContent).toContain('account1@example.com');
     expect(container.textContent).toContain('账号 1 · 已登录');
     expect(container.querySelectorAll('[role="progressbar"]')).toHaveLength(0);
-    expect(container.textContent).toContain('Argon50%');
+    expect(container.textContent).toContain('Gemini50%');
   });
 
   it('登录 ready 后面板关闭并清空登录槽，旧授权 URL 与粘贴提示不再出现', async () => {

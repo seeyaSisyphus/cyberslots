@@ -4,7 +4,7 @@
  * 收敛后角色会话仍是普通 session，可在侧栏继续使用（毕业机制）。
  */
 
-import { ArrowLeft, CircleAlert, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, CircleAlert, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useCallback, useEffect, useState } from 'react';
 
@@ -36,10 +36,12 @@ import ArtifactsPreview from './ArtifactsPreview';
 import JudgePanel from './JudgePanel';
 import RaceCircuit from './RaceCircuit';
 import RaceLane from './RaceLane';
+import RaceSteerRail from './RaceSteerRail';
 import {
   raceErrorDismissSignature,
   resolveRaceSurfaceActions,
   roleStatusForStageView,
+  summarizeRaceSteerBadges,
   type RaceViewModel,
 } from '@shared/raceViewModel';
 import RaceStatsCard from './RaceStatsCard';
@@ -240,9 +242,10 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
             <button
               onClick={openTuneOverall}
               aria-label={t('raceTuneAdjustGlobal')}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+              className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-[12px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
             >
               <SlidersHorizontal size={13} />
+              <span>{t('raceTuneGlobalShort')}</span>
             </button>
           </Tip>
         )}
@@ -278,6 +281,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
         viewing={reviewing ? shown : undefined}
         viewingRepair={reviewing && reviewRepair}
         hasRacerC={hasRacerC}
+        steerBadges={summarizeRaceSteerBadges(race)}
         onPick={pickStage}
         onPickRepair={repairReviewTarget === undefined ? undefined : pickRepairLoop}
       />
@@ -682,7 +686,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
   const overrideAudit = useRaceStore((s) => s.overrideAudit);
   const openTune = useRaceStore((s) => s.openTune);
   const [zoomed, setZoomed] = useState(false);
-  // 现场实时泳道的放大弹层（LaneZoom 直播/轨迹双页签）。与报告 ArtifactZoom 分开
+  // 现场实时泳道的放大弹层（LaneZoom）。与报告 ArtifactZoom 分开
   // 两份状态：两者渲染分支互斥（现场泳道 vs 已出报告），但同一卡片内并存。
   const [zoomedLane, setZoomedLane] = useState(false);
   // 审计卡头 💬 追加指令按钮的展开态（泳道 hideHeader，按钮挂卡头；输入框仍在泳道内嵌）。
@@ -698,10 +702,21 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
   // 稳定身份：赛马流每拍重渲染，内联箭头会让 RaceLane 每次拿到新回调（钩子/记忆化
   // 依赖它的实现会跟着每拍失效）。依赖只取原子量，身份跨流式更新不变。
   const sendAuditorSteering = useCallback(
-    (text: string, attachments?: string[]) =>
-      window.cyberslots.raceSendSteering(race.id, auditorSessionId!, text, attachments),
+    (text: string, attachments?: string[], opts?: { clientId?: string; replaceSteerId?: string }) =>
+      window.cyberslots.raceSendSteering(race.id, auditorSessionId!, text, attachments, opts),
     [race.id, auditorSessionId],
   );
+  const cancelAuditorSteering = useCallback(
+    (steerId: string) => window.cyberslots.raceCancelSteering(race.id, 'auditor', steerId),
+    [race.id],
+  );
+  const dismissAuditorSteering = useCallback(
+    (steerId: string) => window.cyberslots.raceDismissSteering(race.id, 'auditor', steerId),
+    [race.id],
+  );
+  const auditorPendingSteers = review ? undefined : auditorRoleView?.pendingSteers;
+  const auditorSteerCount = auditorPendingSteers?.length ?? 0;
+  const auditorSteerReturned = Boolean(auditorPendingSteers?.some((s) => s.status === 'returned'));
   const auditorCancelling = useChatStore((s) => (auditorSessionId ? !!s.cancelling[auditorSessionId] : false));
   const auditorStatus = auditorRoleView?.status;
   // 最近一次收笔原因（选择器只返回字符串：流式期间每拍同值，不触发重渲染）。
@@ -762,7 +777,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
   // 「正文是现场等待态」—— 不加这一项会让该窗口内的 ⤢ 无理由消失（正文其实可放大）。
   const zoomable = !!audit && (review || race.stage !== 'auditing') && (!audit.passed || layout === 'full');
   // 现场实时泳道的 ⤢：审计进行中（含等待会话建立前无会话窗口外的全窗口）可放大
-  // 观看直播/轨迹。与报告 ⤢ 互斥（现场审计中 `zoomable` 恒 false）。
+  // 观看实时流。与报告 ⤢ 互斥（现场审计中 `zoomable` 恒 false）。
   const laneZoomable = !review && !auditorPreparing && race.stage === 'auditing' && !!auditorSessionId;
   const shell =
     layout === 'full' || (layout === 'done' && !!audit && !audit.passed)
@@ -828,11 +843,20 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
                         onClick={() => setAuditorSteeringOpen((v) => !v)}
                         aria-label={t('raceSteeringLabel')}
                         aria-expanded={auditorSteeringOpen}
-                        className={`ml-0.5 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-accent ${
+                        className={`ml-0.5 inline-flex items-center gap-1 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-accent ${
                           auditorSteeringOpen ? 'text-accent' : ''
                         }`}
                       >
                         <MessageCircle size={12} />
+                        {auditorSteerCount > 0 && (
+                          <span
+                            className={`rounded-full px-1 text-[9.5px] font-semibold leading-[14px] ${
+                              auditorSteerReturned ? 'bg-warn/20 text-warn' : 'bg-accent-soft text-accent'
+                            }`}
+                          >
+                            {auditorSteerCount}
+                          </span>
+                        )}
                       </button>
                     </Tip>
                   )}
@@ -893,7 +917,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
               按新配置重跑审计 —— 审计员卡住/跑偏时不必等报错横幅。打断态由页面级
               横幅独占入口（契约 352），此处让位。 */}
           {!review && auditorActions?.showTune && (
-            <TuneEntryButton onClick={openTune} compact />
+            <TuneEntryButton onClick={openTune} variant="icon" />
           )}
           {zoomable && (
             <Tip content={t('raceZoom')}>
@@ -941,6 +965,9 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
               steeringOpen={auditorSteeringOpen}
               onSteeringOpenChange={setAuditorSteeringOpen}
               sendSteering={auditorActions?.showSteer ? sendAuditorSteering : undefined}
+              pendingSteers={auditorPendingSteers}
+              onCancelSteering={cancelAuditorSteering}
+              onDismissSteering={dismissAuditorSteering}
             />
           </div>
         ) : (
@@ -963,6 +990,14 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
           )}
         </>
       ) : null}
+      {!review && race.stage !== 'auditing' && (auditorPendingSteers?.length ?? 0) > 0 && (
+        <RaceSteerRail
+          borderless
+          pendingSteers={auditorPendingSteers}
+          onCancel={cancelAuditorSteering}
+          onDismiss={dismissAuditorSteering}
+        />
+      )}
       {!review && audit && !audit.passed && !race.delivered && (
         <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2 border-t border-line pt-3">
           <Tip content={t('raceOverrideAuditTitle')}>
@@ -1019,9 +1054,17 @@ export function BuilderSection({ race, review = false, hideAudit = false }: { ra
   const builderSessionId = race.sessions.builder;
   // 稳定身份：赛马流每拍重渲染，内联箭头会让 RaceLane 每次拿到新回调（同 AuditCard）。
   const sendBuilderSteering = useCallback(
-    (text: string, attachments?: string[]) =>
-      window.cyberslots.raceSendSteering(race.id, builderSessionId!, text, attachments),
+    (text: string, attachments?: string[], opts?: { clientId?: string; replaceSteerId?: string }) =>
+      window.cyberslots.raceSendSteering(race.id, builderSessionId!, text, attachments, opts),
     [race.id, builderSessionId],
+  );
+  const cancelBuilderSteering = useCallback(
+    (steerId: string) => window.cyberslots.raceCancelSteering(race.id, 'builder', steerId),
+    [race.id],
+  );
+  const dismissBuilderSteering = useCallback(
+    (steerId: string) => window.cyberslots.raceDismissSteering(race.id, 'builder', steerId),
+    [race.id],
   );
   // 冲线口径由主进程 roleViews.builder.finished 与 roleStatusForStageView 单一裁决。
   const builderFinished = review
@@ -1048,6 +1091,18 @@ export function BuilderSection({ race, review = false, hideAudit = false }: { ra
       }),
     ),
   );
+  const openBuilderHeaderBtn = race.sessions.builder ? (
+    <Tip content={t('raceOpenBuilder')}>
+      <button
+        type="button"
+        onClick={() => void openBuilderSession(race.sessions.builder!)}
+        aria-label={t('raceOpenBuilderLabel')}
+        className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+      >
+        <ArrowUpRight size={13} />
+      </button>
+    </Tip>
+  ) : undefined;
   const lane = (
     <RaceLane
       title={t('raceRoleBuilder')}
@@ -1060,28 +1115,18 @@ export function BuilderSection({ race, review = false, hideAudit = false }: { ra
       runningLabel={builderRunningLabel}
       finishedLabel={builderFinishedLabel}
       fill
+      headerExtra={openBuilderHeaderBtn}
       onStop={
         race.sessions.builder ? () => void useChatStore.getState().cancelSession(race.sessions.builder!) : undefined
       }
       onTune={showTune ? openTune : undefined}
       onZoom={() => setZoomed(true)}
       sendSteering={!review && builderActions?.showSteer ? sendBuilderSteering : undefined}
+      pendingSteers={review ? undefined : race.roleViews.builder?.pendingSteers}
+      onCancelSteering={cancelBuilderSteering}
+      onDismissSteering={dismissBuilderSteering}
     />
   );
-  // done 分支直接挂在 flex-col 下，需要 self-start 防止按钮横向铺满；
-  // 执行/修复分支与 TuneEntryButton 同处横向行（items-baseline），不得挂 self-start，
-  // 否则右侧文字会顶格上飘 ~4px，与「调整角色」基线错位（2026-11-15 用户报障）。
-  const doneLayout = race.stage === 'done' && !review;
-  const openLink = race.sessions.builder ? (
-    <button
-      onClick={() => void openBuilderSession(race.sessions.builder!)}
-      className={`max-w-full shrink-0 text-left text-[12px] text-accent transition hover:underline${
-        doneLayout ? ' self-start' : ''
-      }`}
-    >
-      {t('raceOpenBuilder')}
-    </button>
-  ) : null;
   const laneZoom = zoomed && (
     <LaneZoom
       title={t('raceRoleBuilder')}
@@ -1101,7 +1146,6 @@ export function BuilderSection({ race, review = false, hideAudit = false }: { ra
     return (
       <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-3">
         <div className="flex min-h-0 flex-1">{lane}</div>
-        {openLink}
         {race.audit && <AuditCard race={race} layout="done" />}
         <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-4 text-[13px] text-ink">
           {race.outcomeKind === 'overridden' || race.auditOverridden || (race.delivered && !!race.audit && !race.audit.passed)
@@ -1128,19 +1172,6 @@ export function BuilderSection({ race, review = false, hideAudit = false }: { ra
           此前审计卡用 `max-h-[60vh] shrink-0` 时，1024×728 窗口下它会独占整个
           容器，泳道被压成一条标题（用户报「执行者都被压没了」）。 */}
       <div className="flex min-h-[45%] min-w-0 flex-1 flex-col">{lane}</div>
-      {(showTune || openLink || building) && (
-        // 行内文字必须走 items-baseline：「调整角色」（11.5px）、「打开执行会话」（12px）
-        // 与右侧等宽 StageElapsed（10.5px）字号/字体不同，items-center 只对齐行盒、基线仍错位（契约 390）。
-        <div className="flex shrink-0 flex-wrap items-baseline gap-2">
-          {showTune && <TuneEntryButton onClick={openTune} compact />}
-          {openLink}
-          {building && (
-            <span className="ml-auto flex items-baseline gap-1 text-[11px] text-ink-faint">
-              <StageElapsed race={race} stage={race.stage === 'repairing' ? 'repairing' : 'building'} />
-            </span>
-          )}
-        </div>
-      )}
       {!hideAudit && (race.audit || race.stage === 'auditing') && <AuditCard race={race} review={review} layout="dock" />}
       {laneZoom}
     </div>

@@ -191,6 +191,70 @@ describe('HomePage · 赛马条与行星环绕 Loading 测试', () => {
     );
     expect(itemButtons.length).toBe(3);
     expect(itemButtons[0].textContent).toContain('重构鉴权模块数据流方案');
+
+    // 5. 同轴与圆角契约：行首状态槽 28px（w-7）与头部赛马圆片同宽对齐，状态微标使用 rounded-md
+    const statusSlots = itemButtons.map((b) => b.querySelector('span.w-7'));
+    expect(statusSlots.every(Boolean)).toBe(true);
+    const decisionBadge = Array.from(container.querySelectorAll('span')).find((s) =>
+      s.textContent?.includes('1 场待决策'),
+    );
+    expect(decisionBadge?.className).toContain('rounded-md');
+    expect(decisionBadge?.className).not.toContain('rounded-full');
+  });
+
+  it('视觉去重黄底：正常进行态使用中性底板/中性圆片/中性阶段字色，杜绝大面积黄底抢视觉重心', async () => {
+    const race = makeRace({ stage: 'planning', prompt: '极简克制赛马卡片' });
+    useRemoteStore.setState({
+      raceViewModels: { [race.id]: race },
+      racesLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<HomePage />);
+    });
+
+    const rail = container.querySelector('.rail-row-in') as HTMLElement | null;
+    expect(rail).not.toBeNull();
+    // 卡片背景与边框均为中性体系，不得掺入 --accent 黄底/黄框
+    expect(rail?.style.background).toContain('var(--bg-panel)');
+    expect(rail?.style.background).not.toContain('var(--accent)');
+    expect(rail?.style.border).toContain('var(--line)');
+    expect(rail?.style.border).not.toContain('var(--accent)');
+
+    // 赛马圆片背景为中性 var(--bg-hover)，不叠黄底
+    const horseDisc = Array.from(rail?.querySelectorAll('span') ?? []).find(
+      (s) => s.textContent?.includes('🏇') && s.className.includes('rounded-full'),
+    ) as HTMLElement | undefined;
+    expect(horseDisc).toBeDefined();
+    expect(horseDisc?.style.background).toBe('var(--bg-hover)');
+
+    // 运行态环节名采用中性 text-ink-soft，不再使用 text-accent 抢重心
+    const stageSpan = Array.from(rail?.querySelectorAll('span') ?? []).find((s) =>
+      s.textContent?.includes('双规划'),
+    );
+    expect(stageSpan?.className).toContain('text-ink-soft');
+    expect(stageSpan?.className).not.toContain('text-accent');
+  });
+
+  it('待决策与异常态：保留中性底板，仅通过语义细边框与状态文字提示', async () => {
+    const decisionRace = makeRace({ id: 'r-decision', stage: 'judging', prompt: '待决策场次' });
+    useRemoteStore.setState({
+      raceViewModels: { [decisionRace.id]: decisionRace },
+      racesLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<HomePage />);
+    });
+
+    const rail = container.querySelector('.rail-row-in') as HTMLElement | null;
+    expect(rail?.style.background).toContain('var(--bg-panel)');
+    expect(rail?.style.background).not.toContain('var(--accent)');
+    expect(rail?.style.border).toContain('var(--warn)');
+    const stageWrap = Array.from(rail?.querySelectorAll('span') ?? []).find(
+      (s) => s.textContent?.includes('裁判融合') && s.className.includes('text-warn'),
+    );
+    expect(stageWrap).toBeDefined();
   });
 
   it('多赛马聚合卡片支持左滑一键隐藏全部赛马', async () => {

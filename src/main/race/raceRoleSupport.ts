@@ -1,4 +1,5 @@
-import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
+import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC, type SteerCancelResult } from '@shared/types';
+import { capabilityOf } from '@shared/engineCapabilities';
 import {
   RACE_ROLES,
   RACER_ROLES,
@@ -6,14 +7,11 @@ import {
   type RaceRole,
   type RaceRoleConfig,
   type RaceRoleConfigs,
+  type RaceSteerableRole,
   type RacerRole,
 } from '@shared/race';
-import {
-  raceCommandAllowed,
-  type RaceRuntimeState,
-  type RaceTransition,
-  type RaceTransitionResult,
-} from '@shared/raceReducer';
+import { raceCommandAllowed, type RaceRuntimeState, type RaceTransition, type RaceTransitionResult } from '@shared/raceReducer';
+import { raceRoleConfigOf } from '@shared/raceRoleState';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { log } from '../log/logger';
 import { automatedPromptBlockedDisplayText } from '../infra/automatedPromptGuard';
@@ -29,6 +27,8 @@ export interface RaceRoleSupportHost {
   readonly groups: Map<string, RaceGroup>;
   readonly host: RaceSessionHost;
   readonly roleRunner: RoleTurnRunner;
+  nextId(): string;
+  nowMs(): number;
   touch(g: RaceGroup): void;
   planKeyOf(r: RacerRole): 'planA' | 'planB' | 'planC';
   rebutKeyOf(r: RacerRole): 'rebuttalA' | 'rebuttalB' | 'rebuttalC';
@@ -54,6 +54,7 @@ export interface RaceRoleSupportHost {
   advanceIfChainDead(g: RaceGroup): void;
   safe(raceId: string, fn: () => Promise<void>, lane?: RacerRole): Promise<void>;
   runFuse(g: RaceGroup): Promise<void>;
+  runPreJudge(g: RaceGroup): Promise<void>;
   runRevise(g: RaceGroup, annotation: string): Promise<void>;
   resume(raceId: string): void;
 }
@@ -86,12 +87,12 @@ export function normalizeRaceCreateRoles(roles: RaceRoleConfigs): RaceRoleConfig
   return out;
 }
 
-/** 重试前调整角色配置（选手 A/B/C、裁判、执行者、审计）。 */
+/** 重试前调整角色配置（选手 A/B/C、初审、裁判、执行者、审计）。 */
 export function applyRaceUpdateRole(ctx: RaceRoleSupportHost, raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
   const g = ctx.groups.get(raceId);
   if (!g || !raceCommandAllowed(g, { type: 'updateRole', role }).ok) return;
   cfg = normalizeRaceRoleConfig(role, cfg);
-  const prevCfg = g.roles[role];
+  const prevCfg = raceRoleConfigOf(g.roles, role);
   if (prevCfg) {
     const locked = role === 'builder' && !!g.sessions.builder;
     const engineSwitched = cfg.engine !== prevCfg.engine;
@@ -107,6 +108,7 @@ export function applyRaceUpdateRole(ctx: RaceRoleSupportHost, raceId: string, ro
         : undefined;
     cfg = { ...cfg, agentPreset: mergedPreset };
   }
+  if (role === 'preJudge') return applyRaceUpdatePreJudge(ctx, g, cfg);
   if (role === 'judge') return applyRaceUpdateJudge(ctx, g, cfg);
   if (role === 'builder') return applyRaceUpdateBuilder(ctx, g, cfg);
   if (role === 'auditor') return applyRaceUpdateAuditor(ctx, g, cfg);
@@ -130,6 +132,32 @@ export function applyRaceUpdateRole(ctx: RaceRoleSupportHost, raceId: string, ro
   });
   if (!respawn && wasRunning) return;
   if (racerStage) applyRaceRetryRacer(ctx, raceId, racer);
+}
+
+function applyRaceUpdatePreJudge(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceRoleConfig): void {
+  const prev = raceRoleConfigOf(g.roles, 'preJudge');
+  if (prev && prev.engine === cfg.engine && prev.modelId === cfg.modelId && prev.effort === cfg.effort) return;
+  const respawn = !prev || prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
+  const preJudgeId = g.sessions.preJudge;
+  const running = preJudgeId ? ctx.isRoleSessionBusy(preJudgeId) : false;
+  const inPreJudgeWindow =
+    g.stage === 'judging' &&
+    !g.adopt &&
+    Boolean(g.preJudgeMode && g.preJudgeMode !== 'off' && g.preJudgeMode !== 'designate');
+  if (respawn && preJudgeId) {
+    ctx.roleRunner.abortRoleTurn(g.id, 'preJudge', 'retire-session');
+  }
+  ctx.commitTransition(g, {
+    type: 'role.updateConfig',
+    role: 'preJudge',
+    config: cfg,
+    invalidateStageArtifacts: inPreJudgeWindow && (respawn || !running),
+    retireSession: respawn,
+  });
+  if (!inPreJudgeWindow) return;
+  if (!respawn && running) return;
+  ctx.clearInterrupted(g, true);
+  void ctx.safe(g.id, () => ctx.runPreJudge(g));
 }
 
 function applyRaceUpdateJudge(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceRoleConfig): void {
@@ -242,10 +270,11 @@ export async function applyRaceSendSteering(
   sessionId: string,
   text: string,
   attachments: string[] = [],
+  opts?: { clientId?: string; replaceSteerId?: string },
 ): Promise<{ delivery: 'steered' }> {
   const g = ctx.groups.get(raceId);
   if (!g) throw new Error('race_not_found');
-  const role =
+  const role: RaceSteerableRole | undefined =
     g.stage === 'building' || g.stage === 'repairing'
       ? 'builder'
       : g.stage === 'auditing'
@@ -254,11 +283,87 @@ export async function applyRaceSendSteering(
   if (!role || g.interrupted || g.sessions[role] !== sessionId || !ctx.roleRunner.hasPendingTurnForSession(raceId, role, sessionId)) {
     throw new Error('race_not_steerable');
   }
-  if (!text.trim() && attachments.length === 0) throw new Error('race_empty_steering');
-  const accepted = await ctx.host.steer?.(sessionId, text.trim(), attachments);
+  const trimmed = text.trim();
+  if (!trimmed && attachments.length === 0) throw new Error('race_empty_steering');
+  const messageId = opts?.clientId?.trim() || ctx.nextId();
+  const accepted = await ctx.host.steer?.(sessionId, trimmed, attachments, messageId);
   if (!accepted) throw new Error('race_steer_unsupported');
-  log.info('race', 'steering delivered', { raceId, sessionId, chars: text.length, attachments: attachments.length });
+  const replaceId = opts?.replaceSteerId?.trim() || undefined;
+  const alreadyEchoed = Boolean(ctx.host.hasMessageEcho?.(sessionId, messageId));
+  if (!alreadyEchoed) {
+    const caps = ctx.host.steerCapabilities?.(sessionId) ?? {
+      confirmable: capabilityOf(g.roles[role]?.engine, 'steerAck')?.state === 'native',
+      cancellable: false,
+    };
+    const stillActive =
+      !g.interrupted &&
+      g.sessions[role] === sessionId &&
+      (role === 'builder' ? g.stage === 'building' || g.stage === 'repairing' : g.stage === 'auditing');
+    ctx.commitTransition(
+      g,
+      {
+        type: 'runtime.steerAccepted',
+        role,
+        replaceId,
+        item: {
+          id: messageId,
+          sessionId,
+          text: trimmed,
+          attachmentCount: attachments.length,
+          ...(attachments.length ? { attachments: [...attachments] } : {}),
+          createdAt: ctx.nowMs(),
+          ...(stillActive
+            ? { status: 'accepted' as const }
+            : { status: 'returned' as const, returnReason: g.interrupted ? ('halted' as const) : ('stage-changed' as const), elapsedMs: 0 }),
+          confirmable: caps.confirmable,
+          cancellable: caps.cancellable,
+        },
+      },
+      { persist: false },
+    );
+  } else if (replaceId) {
+    ctx.commitTransition(g, { type: 'runtime.steerDismissed', role, steerId: replaceId }, { persist: false });
+  }
+  log.info('race', 'steering delivered', { raceId, sessionId, messageId, chars: text.length, attachments: attachments.length });
   return { delivery: 'steered' };
+}
+
+export async function applyRaceCancelSteering(
+  ctx: RaceRoleSupportHost,
+  raceId: string,
+  role: RaceSteerableRole,
+  steerId: string,
+): Promise<SteerCancelResult> {
+  const g = ctx.groups.get(raceId);
+  if (!g) return 'unknown';
+  const item = g.pendingSteers?.[role]?.find((it) => it.id === steerId);
+  if (!item) {
+    const sid = g.sessions[role];
+    if (sid && ctx.host.hasMessageEcho?.(sid, steerId)) return 'consumed';
+    return 'unknown';
+  }
+  if (item.status === 'returned') return 'cancelled';
+  if (!ctx.host.cancelSteer) return 'unsupported';
+  const result = await ctx.host.cancelSteer(item.sessionId, steerId);
+  if (result === 'cancelled') {
+    ctx.commitTransition(
+      g,
+      { type: 'runtime.steerReturned', sessionId: item.sessionId, messageId: steerId, reason: 'user' },
+      { persist: false },
+    );
+  }
+  return result;
+}
+
+export function applyRaceDismissSteering(
+  ctx: RaceRoleSupportHost,
+  raceId: string,
+  role: RaceSteerableRole,
+  steerId: string,
+): boolean {
+  const g = ctx.groups.get(raceId);
+  if (!g) return false;
+  return ctx.commitTransition(g, { type: 'runtime.steerDismissed', role, steerId }, { persist: false }).runtimeChanged;
 }
 
 export function handleRaceChainFailure(

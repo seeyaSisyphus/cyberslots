@@ -91,11 +91,13 @@ vi.mock('./antigravity/resolveAntigravity', () => ({
 // node+bin.ts，编排层判 unmanaged。这里与其它解析器一样受控返回。
 vi.mock('./dsh/resolveDsh', () => ({ resolveDshCliForUpdate: () => resolveStub.dsh }));
 
-// spawnProbe：npm 安装子进程的受控应答（默认成功）。
-// 升级执行改走 spawnProbeWithProgress（进度/停滞），两条口共用同一 stub。
+// spawnProbe：npm view / npm 安装 / 引擎更新器子进程的受控应答。
+// latest 查询单独记账，升级执行与 self check 继续共用原 stub，避免互相覆盖调用次数。
 const spawnProbeStub = vi.hoisted(() => ({ fn: vi.fn() }));
+const latestProbeStub = vi.hoisted(() => ({ fn: vi.fn() }));
 vi.mock('./spawnProbe', () => ({
-  spawnProbe: (...args: unknown[]) => spawnProbeStub.fn(...args),
+  spawnProbe: (spec: { args: string[] }, ...args: unknown[]) =>
+    spec.args.includes('view') ? latestProbeStub.fn(spec, ...args) : spawnProbeStub.fn(spec, ...args),
   spawnProbeWithProgress: (...args: unknown[]) => spawnProbeStub.fn(...args),
 }));
 
@@ -129,10 +131,6 @@ vi.mock('node:child_process', async (importOriginal) => {
   return { ...actual, spawnSync: (...args: unknown[]) => spawnSyncStub.fn(...args) };
 });
 
-// fetch：registry latest 的受控应答。
-const fetchStub = vi.hoisted(() => ({ fn: vi.fn() }));
-vi.stubGlobal('fetch', (...args: unknown[]) => fetchStub.fn(...args));
-
 const PREFIX = 'C:/npm-global';
 const NODE_MODULES = `${PREFIX}/node_modules`;
 
@@ -145,22 +143,27 @@ function primeNpm(prefix = PREFIX, registry = 'https://registry.example'): void 
   });
 }
 
-/** 让 registry 返回指定 latest。 */
+/** 让 npm view 返回指定 latest；失败形态复现私有源的 E401。 */
 function primeLatest(version: string | undefined, ok = true): void {
-  fetchStub.fn.mockResolvedValue({
-    ok,
-    status: ok ? 200 : 500,
-    json: async () => ({ 'dist-tags': version ? { latest: version } : {} }),
+  latestProbeStub.fn.mockResolvedValue({
+    status: ok ? 0 : 1,
+    stdout: ok ? `${JSON.stringify(version ?? null)}\n` : '',
+    stderr: ok ? '' : 'npm error code E401\nnpm error 401 Unauthorized - GET http://registry.example/pkg',
+    timedOut: false,
   });
 }
 
-/** 让 registry 返回完整的 dist-tags（dsh 的 next 通道用）。 */
+/** 按 npm view 实际请求的 dist-tag 返回版本（dsh 的 next 通道用）。 */
 function primeDistTags(tags: Record<string, string>): void {
-  fetchStub.fn.mockResolvedValue({
-    ok: true,
-    status: 200,
-    json: async () => ({ 'dist-tags': tags }),
+  latestProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+    const requested = spec.args[spec.args.indexOf('view') + 1] ?? '';
+    const tag = requested.slice(requested.lastIndexOf('@') + 1);
+    return { status: 0, stdout: `${JSON.stringify(tags[tag] ?? null)}\n`, stderr: '', timedOut: false };
   });
+}
+
+function expectNoLatestLookup(): void {
+  expect(latestProbeStub.fn).not.toHaveBeenCalled();
 }
 
 /** 造一份「PATH 上的 npm」：bin 目录 + 该安装自己的 npm-cli.js。
@@ -198,7 +201,7 @@ beforeEach(() => {
   resetNpmGlobalPrefixCache();
   resetNpmRegistryCache();
   spawnSyncStub.fn.mockReset();
-  fetchStub.fn.mockReset();
+  latestProbeStub.fn.mockReset();
   spawnProbeStub.fn.mockReset();
   engineConfigsStub.invalidate.mockReset();
   ompVersionErrorStub.fn.mockReset().mockReturnValue(undefined);
@@ -417,12 +420,25 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(plan).toBeUndefined();
   });
 
-  it('latest 拿不到（离线）→ unknown，不误报可更新', async () => {
+  it('current 已探测但 latest 查询 401 → check-failed + HTTP 401，不误报未安装或可更新', async () => {
     primeLatest(undefined, false);
     resolveStub.codex = { command: `${NODE_MODULES}/@openai/codex/bin/codex.js`, args: [] };
     const { info, plan } = await computeEngineCliPlan({ engine: 'codex', settings, currentVersion: '1.0.0', force: true });
-    expect(info.state).toBe('unknown');
+    expect(info.state).toBe('check-failed');
+    expect(info.current).toBe('1.0.0');
+    expect(info.reason).toContain('HTTP 401');
     expect(plan).toBeUndefined();
+  });
+
+  it('latest 失败摘要随负缓存保留，非强制重读不会退化成笼统未知', async () => {
+    primeLatest(undefined, false);
+    resolveStub.codex = { command: `${NODE_MODULES}/@openai/codex/bin/codex.js`, args: [] };
+    const input = { engine: 'codex', settings, currentVersion: '1.0.0' } as const;
+    const first = await computeEngineCliPlan({ ...input, force: true });
+    const second = await computeEngineCliPlan({ ...input, force: false });
+    expect(latestProbeStub.fn).toHaveBeenCalledTimes(1);
+    expect(first.info.state).toBe('check-failed');
+    expect(second.info).toMatchObject({ state: 'check-failed', current: '1.0.0', reason: first.info.reason });
   });
 
   it('锚定到非 npm 全局根（pnpm/nvm）→ unmanaged 拒绝执行（红线①）', async () => {
@@ -506,7 +522,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(plan).toMatchObject({ method: 'self', from: '1.0.0' });
     // PATH 形态必须保留 resolver 的 shell 开关，否则 Windows 上裸命令名起不来。
     expect(exec).toMatchObject({ method: 'self', command: 'omp', args: ['update'], shell: true });
-    expect(fetchStub.fn).not.toHaveBeenCalled();
+    expectNoLatestLookup();
   });
 
   it('PATH 形态且没有版本读数 → unmanaged（不谎报「未安装」，也不贸然升级）', async () => {
@@ -540,7 +556,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
       expect(info.reason).toBeUndefined();
       expect(plan).toBeUndefined();
       // 安装态已知：不该为了猜状态再打一次 registry。
-      expect(fetchStub.fn).not.toHaveBeenCalled();
+      expectNoLatestLookup();
     },
   );
 
@@ -592,7 +608,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
     const plans = await computeAllEngineCliPlans(settings, readings, false);
     expect(plans).toHaveLength(Object.keys(ENGINE_LABELS).length);
     for (const plan of plans) expect(plan.state).toBe('not-installed');
-    expect(fetchStub.fn).not.toHaveBeenCalled();
+    expectNoLatestLookup();
   });
 
   it('自定义 JS 入口（源码检出）→ unmanaged，不把用户 checkout 交给它自己的 update', async () => {
@@ -678,7 +694,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
       args: ['update'],
     });
     // 关键：原生频道不查 npm registry（两条分发不一定同源）。
-    expect(fetchStub.fn).not.toHaveBeenCalled();
+    expectNoLatestLookup();
   });
 
   it('omp 原生安装 check 显示已最新 → current 且不给计划', async () => {
@@ -701,7 +717,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
     });
     expect(info.state).toBe('current');
     expect(plan).toBeUndefined();
-    expect(fetchStub.fn).not.toHaveBeenCalled();
+    expectNoLatestLookup();
   });
 
   it('自带更新器 check 成功结果按 TTL 过期（不是永久缓存）', async () => {
@@ -745,7 +761,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
     });
     expect(info.state).toBe('delegated');
     expect(plan?.method).toBe('self');
-    expect(fetchStub.fn).not.toHaveBeenCalled();
+    expectNoLatestLookup();
     // 必须真的跑了 check（否则「跳过 check」也会得到 delegated，测试会假绿）。
     expect(spawnProbeStub.fn).toHaveBeenCalledWith(
       expect.objectContaining({ args: ['update', '--check'] }),
@@ -771,7 +787,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(info.updateMethod).toBe('self');
     expect(plan).toMatchObject({ method: 'self', from: '2.1.296' });
     expect(exec).toMatchObject({ method: 'self', command: 'C:/Users/x/.local/bin/claude.exe', args: ['update'] });
-    expect(fetchStub.fn).not.toHaveBeenCalled();
+    expectNoLatestLookup();
   });
 
   it('opencode install script 原生/PATH 形态 → delegated 且执行 opencode upgrade', async () => {
@@ -814,7 +830,7 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(info.state).toBe('unmanaged');
     expect(plan).toBeUndefined();
     // 源码树 = 自定义 JS 入口：连 registry 都不该打。
-    expect(fetchStub.fn).not.toHaveBeenCalled();
+    expectNoLatestLookup();
     expect(info.reason).toContain('源码检出');
   });
 
@@ -840,7 +856,8 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(plan?.command).toContain(
       '--allow-scripts=@deepseek-ai/dsh,@deepseek-ai/dsh-subprocess-local,koffi,node-pty,@google/genai,protobufjs',
     );
-    expect(String(fetchStub.fn.mock.calls[0]![0])).toContain('@deepseek-ai%2Fdsh');
+    const args = (latestProbeStub.fn.mock.calls[0]![0] as { args: string[] }).args;
+    expect(args.slice(args.indexOf('view'))).toEqual(['view', '@deepseek-ai/dsh@next', 'version', '--json']);
   });
 
   it('dsh 绝不按 registry latest 降级：next 也低于当前时判 ahead、不给计划', async () => {
@@ -857,19 +874,23 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(plan).toBeUndefined();
   });
 
-  it('latest 查询走本机 npm registry（镜像用户不得看到假可更新）', async () => {
+  it('latest 查询交给 npm view（registry 与 npmrc 认证由 npm 自己读取）', async () => {
     primeNpm(PREFIX, 'https://registry.npmmirror.com');
     primeLatest('2.0.0');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
     await computeEngineCliPlan({ engine: 'kimi', settings, currentVersion: '1.0.0', force: true });
-    expect(String(fetchStub.fn.mock.calls[0]![0])).toContain('registry.npmmirror.com');
+    const args = (latestProbeStub.fn.mock.calls[0]![0] as { args: string[] }).args;
+    expect(args.slice(args.indexOf('view'))).toEqual(['view', '@moonshot-ai/kimi-code@latest', 'version', '--json']);
+    expect(args).not.toContain('--registry');
   });
 
-  it('scoped 包名在 registry URL 里编码为 %2F', async () => {
+  it('scoped 包名与 dist-tag 作为同一个 argv 直传（不拼 shell / 不改造成 URL）', async () => {
     primeLatest('2.0.0');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
     await computeEngineCliPlan({ engine: 'kimi', settings, currentVersion: '1.0.0', force: true });
-    expect(String(fetchStub.fn.mock.calls[0]![0])).toContain('@moonshot-ai%2Fkimi-code');
+    const args = (latestProbeStub.fn.mock.calls[0]![0] as { args: string[] }).args;
+    expect(args).toContain('@moonshot-ai/kimi-code@latest');
+    expect(args).not.toContain('@moonshot-ai%2Fkimi-code');
   });
 
   it('npm prefix 探测失败（npm 不可用）→ 一律判 unmanaged（装不了就不动）', async () => {
@@ -1181,16 +1202,17 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(stopEngine).not.toHaveBeenCalled();
   });
 
-  it('unknown / not-installed 不得伪装成 not-outdated（否则 UI 会静默吞掉原因）', async () => {
-    // registry 失败 → unknown。
+  it('check-failed / not-installed 不得伪装成 not-outdated（否则 UI 会静默吞掉原因）', async () => {
+    // current 已探测、latest 查询失败 → check-failed，原因必须随结果保留。
     primeLatest(undefined, false);
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
-    const unknown = await runEngineCliUpdate(
+    const checkFailed = await runEngineCliUpdate(
       'kimi',
       settings,
       deps({ readCurrent: async () => '1.0.0' }),
     );
-    expect(unknown.code).toBe('not-upgradable');
+    expect(checkFailed.code).toBe('not-upgradable');
+    expect(checkFailed.message).toContain('HTTP 401');
 
     // PATH 形态且没有版本读数 → unmanaged。
     resolveStub.opencode = { command: 'opencode', args: [], shell: true, installType: 'path' };
@@ -1527,16 +1549,12 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
   it('计划阶段变忙 → 入队，npm 未执行，不回滚', async () => {
     primeLatest('2.0.0');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
-    let releaseFetch!: () => void;
-    fetchStub.fn.mockImplementationOnce(
+    let releaseLookup!: () => void;
+    latestProbeStub.fn.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          releaseFetch = () =>
-            resolve({
-              ok: true,
-              status: 200,
-              json: async () => ({ 'dist-tags': { latest: '2.0.0' } }),
-            });
+          releaseLookup = () =>
+            resolve({ status: 0, stdout: '"2.0.0"\n', stderr: '', timedOut: false });
         }),
     );
     let busy = 0;
@@ -1546,9 +1564,9 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       settings,
       deps({ gate: { busySessions: () => busy, stopEngine }, readCurrent: async () => '1.0.0' }),
     );
-    await vi.waitFor(() => expect(fetchStub.fn).toHaveBeenCalled());
+    await vi.waitFor(() => expect(latestProbeStub.fn).toHaveBeenCalled());
     busy = 1;
-    releaseFetch();
+    releaseLookup();
     const res = await first;
     expect(res.queued).toBe(true);
     expect(stopEngine).not.toHaveBeenCalled();
@@ -1559,22 +1577,18 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
   it('用户取消（计划期）→ cancelled，npm 未执行，不回滚', async () => {
     primeLatest('2.0.0');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
-    let releaseFetch!: () => void;
-    fetchStub.fn.mockImplementationOnce(
+    let releaseLookup!: () => void;
+    latestProbeStub.fn.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          releaseFetch = () =>
-            resolve({
-              ok: true,
-              status: 200,
-              json: async () => ({ 'dist-tags': { latest: '2.0.0' } }),
-            });
+          releaseLookup = () =>
+            resolve({ status: 0, stdout: '"2.0.0"\n', stderr: '', timedOut: false });
         }),
     );
     const first = runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
-    await vi.waitFor(() => expect(fetchStub.fn).toHaveBeenCalled());
+    await vi.waitFor(() => expect(latestProbeStub.fn).toHaveBeenCalled());
     expect(cancelEngineCliUpdate('kimi')).toBe(true);
-    releaseFetch();
+    releaseLookup();
     const res = await first;
     expect(res).toMatchObject({ ok: false, code: 'cancelled' });
     expect(spawnProbeStub.fn).not.toHaveBeenCalled();
@@ -1820,26 +1834,22 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
   it('计划阶段（registry/check 在途）并发 → 第二次直接 busy，不重复停进程', async () => {
     primeLatest('2.0.0');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
-    let releaseFetch!: () => void;
-    fetchStub.fn.mockImplementationOnce(
+    let releaseLookup!: () => void;
+    latestProbeStub.fn.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          releaseFetch = () =>
-            resolve({
-              ok: true,
-              status: 200,
-              json: async () => ({ 'dist-tags': { latest: '2.0.0' } }),
-            });
+          releaseLookup = () =>
+            resolve({ status: 0, stdout: '"2.0.0"\n', stderr: '', timedOut: false });
         }),
     );
     const stopEngine = vi.fn(async () => undefined);
     const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '1.0.0' });
     const first = runEngineCliUpdate('kimi', settings, d);
-    await vi.waitFor(() => expect(fetchStub.fn).toHaveBeenCalled());
+    await vi.waitFor(() => expect(latestProbeStub.fn).toHaveBeenCalled());
     const second = await runEngineCliUpdate('kimi', settings, d);
     expect(second.code).toBe('busy');
     expect(stopEngine).not.toHaveBeenCalled();
-    releaseFetch();
+    releaseLookup();
     await first;
   });
 
@@ -1847,16 +1857,12 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     primeLatest('2.0.0');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
     let busy = 0;
-    let releaseFetch!: () => void;
-    fetchStub.fn.mockImplementationOnce(
+    let releaseLookup!: () => void;
+    latestProbeStub.fn.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          releaseFetch = () =>
-            resolve({
-              ok: true,
-              status: 200,
-              json: async () => ({ 'dist-tags': { latest: '2.0.0' } }),
-            });
+          releaseLookup = () =>
+            resolve({ status: 0, stdout: '"2.0.0"\n', stderr: '', timedOut: false });
         }),
     );
     const stopEngine = vi.fn(async () => undefined);
@@ -1865,9 +1871,9 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
       readCurrent: async () => '1.0.0',
     });
     const first = runEngineCliUpdate('kimi', settings, d);
-    await vi.waitFor(() => expect(fetchStub.fn).toHaveBeenCalled());
+    await vi.waitFor(() => expect(latestProbeStub.fn).toHaveBeenCalled());
     busy = 1;
-    releaseFetch();
+    releaseLookup();
     const res = await first;
     expect(res.queued).toBe(true);
     expect(stopEngine).not.toHaveBeenCalled();

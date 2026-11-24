@@ -38,8 +38,8 @@ import type { EngineId } from './types';
 export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
   dsh: ['0.2.2-rc.5'],
   kimi: ['2.7.2'],
-  omp: ['19.1.0'],
-  claude: ['2.1.322'],
+  omp: ['19.1.1'],
+  claude: ['2.1.331'],
   codex: ['0.171.0'],
   antigravity: [],
   // pi：T2 引擎 —— 1.6.0 在「1.5.2 → 1.6.0」跃迁里录得 11 个真机场景（probe 证据）并晋级
@@ -57,7 +57,7 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
 /** 观察期版本清单（晋级先入观察期，自动开启 FlightRecorder 取证，零事故后再转正）。 */
 export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
   antigravity: ['1.5.14'],
-  opencode: ['2.3.2'],
+  opencode: ['2.4.1'],
   pi: ['1.6.0'],
 };
 

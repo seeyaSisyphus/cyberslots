@@ -16,7 +16,7 @@
 import { randomUUID } from 'node:crypto';
 
 import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
-import type { EngineEventEnvelope, EngineId, PermissionMode, UsageInfo } from '@shared/types';
+import type { EngineEventEnvelope, EngineId, PermissionMode, SteerCancelResult, UsageInfo } from '@shared/types';
 import type {
   RaceAdoptStrategy,
   RaceArtifacts,
@@ -25,11 +25,14 @@ import type {
   RaceEvent,
   RaceGroup,
   RaceOutcome,
+  RacePendingSteer,
+  RacePendingSteerReturnReason,
   RaceRepairDecision,
   RaceRepairRound,
   RaceRole,
   RaceRoleConfig,
   RaceStage,
+  RaceSteerableRole,
   RaceWorkStage,
   RacerRole,
 } from '@shared/race';
@@ -46,6 +49,8 @@ import { log } from '../log/logger';
 import { RaceControlError } from './raceChainError';
 import { RoleTurnRunner, type RoleTurnLiveState } from './RoleTurnRunner';
 import {
+  applyRaceCancelSteering,
+  applyRaceDismissSteering,
   applyRaceRetryRacer,
   applyRaceSendSteering,
   applyRaceUpdateRole,
@@ -114,7 +119,13 @@ export interface RaceSessionHost {
   /** 取消会话当前回合（剔除选手时就地叫停其运行中回合）。 */
   cancelTurn(sessionId: string): void;
   /** Inject into a role's active turn. False means the adapter did not accept the steer. */
-  steer?(sessionId: string, text: string, attachments?: string[]): Promise<boolean>;
+  steer?(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean>;
+  /** 撤回一条已受理但尚未被引擎消费的 steer。 */
+  cancelSteer?(sessionId: string, messageId: string): Promise<SteerCancelResult>;
+  /** 查询会话 steer 确认/撤回能力（confirmable / cancellable）。 */
+  steerCapabilities?(sessionId: string): { confirmable: boolean; cancellable: boolean } | undefined;
+  /** 查询消息库中是否已落入指定 id 的用户回显气泡。 */
+  hasMessageEcho?(sessionId: string, messageId: string): boolean;
   /** 会话是否仍存活（未被删除/归档）。ensureRole 用它避免复用死 id：
    *  角色会话被外部删除后（桌面归档页/未来入口），缓存的 g.sessions[role]
    *  会指向一个不存在的会话，prompt 抛 unknown session → 阶段永久报错循环。 */
@@ -146,7 +157,7 @@ export interface RaceSessionHost {
 /** Transient per-race artifacts — superseded: 产物现在直接落在
  *  RaceGroup.artifacts（持久化 + race.artifacts 事件推送裁判预览）。 */
 
-const DEFAULT_MAX_REPAIR = 3;
+const DEFAULT_MAX_REPAIR = 5;
 
 export interface RaceClock {
   now(): number;
@@ -168,7 +179,7 @@ export interface RaceOrchestratorOptions {
  *  而不是修复配额。 */
 const MAX_AUDIT_ATTEMPTS = 2;
 
-const RUNTIME_VIEW_KEYS: ReadonlySet<string> = new Set(['stageAt', 'roleAt', 'bgDrainSessions', 'stats']);
+const RUNTIME_VIEW_KEYS: ReadonlySet<string> = new Set(['stageAt', 'roleAt', 'bgDrainSessions', 'stats', 'pendingSteers']);
 
 /** 将纯 reducer 返回的持久化快照同步回内存 RaceGroup 引用（保留仅内存计时视图键）。 */
 function syncPersistedRecord(target: RaceGroup, next: RaceGroup): void {
@@ -262,6 +273,8 @@ export class RaceOrchestrator {
       groups: this.groups,
       host: this.host,
       roleRunner: this.roleRunner,
+      nextId: () => this.nextId(),
+      nowMs: () => this.nowMs(),
       touch: (g) => this.touch(g),
       planKeyOf: (r) => this.planKeyOf(r),
       rebutKeyOf: (r) => this.rebutKeyOf(r),
@@ -277,6 +290,7 @@ export class RaceOrchestrator {
       advanceIfChainDead: (g) => this.advanceIfChainDead(g),
       safe: (raceId, fn, lane) => this.safe(raceId, fn, lane),
       runFuse: (g) => this.runFuse(g),
+      runPreJudge: (g) => this.runPreJudge(g),
       runRevise: (g, annotation) => this.runRevise(g, annotation),
       resume: (raceId) => this.resume(raceId),
     };
@@ -309,6 +323,17 @@ export class RaceOrchestrator {
       ...(opts.generation !== undefined ? { generation: opts.generation } : {}),
     });
     this.runtimes.set(g.id, res.runtime);
+    if (res.runtimeChanged) {
+      const nextSteers: Partial<Record<RaceSteerableRole, RacePendingSteer[]>> = {};
+      if (res.runtime.pendingSteers.builder?.length) {
+        nextSteers.builder = res.runtime.pendingSteers.builder.map((i) => ({ ...i }));
+      }
+      if (res.runtime.pendingSteers.auditor?.length) {
+        nextSteers.auditor = res.runtime.pendingSteers.auditor.map((i) => ({ ...i }));
+      }
+      if (nextSteers.builder || nextSteers.auditor) g.pendingSteers = nextSteers;
+      else delete g.pendingSteers;
+    }
     if (res.changed) {
       syncPersistedRecord(g, res.record);
       if (opts.persist !== false) this.host.persist(this.list());
@@ -402,6 +427,7 @@ export class RaceOrchestrator {
       promptChars: g.prompt.length,
       attachments: g.attachments?.length ?? 0,
       roles: Object.fromEntries(Object.entries(g.roles).map(([r, c]) => [r, `${c.engine}${c.modelId ? ':' + c.modelId : ''}`])),
+      efforts: Object.fromEntries(Object.entries(g.roles).map(([r, c]) => [r, c.effort || 'engine-current'])),
       maxRepairRounds: g.maxRepairRounds,
       parentSessionId: g.parentSessionId,
     });
@@ -583,7 +609,7 @@ export class RaceOrchestrator {
     void this.safe(raceId, () => this.runBuilding(g));
   }
 
-  /** 重试前调整角色配置（选手 A/B/C、裁判、执行者、审计）；引擎/模型变更时
+  /** 重试前调整角色配置（选手 A/B/C、初审、裁判、执行者、审计）；引擎/模型变更时
    *  弃用旧会话（保留为普通会话），重跑阶段时以新配置重建。 */
   updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
     applyRaceUpdateRole(this.roleHost, raceId, role, cfg);
@@ -1042,7 +1068,7 @@ export class RaceOrchestrator {
 
   /**
    * ★ AI 初审 —— 在裁判选策略前，由 AI 评审各方方案并给出推荐策略 + 理由。
-   *  独立于裁判会话（避免污染裁判上下文），复用裁判的角色配置。
+   *  独立于裁判会话（避免污染裁判上下文），优先用初审专属配置，旧数据回落裁判配置。
    *  - suggest 模式：产出推荐后 emit 事件，等用户一键采纳或自己改
    *  - auto 模式：产出推荐后自动采纳 → runFuse → autoFinalize
    *  失败/超时/解析失败 → emit preJudgeUnavailable 降级为纯人工，不阻塞。
@@ -1051,8 +1077,17 @@ export class RaceOrchestrator {
     if (g.preJudgeRecommendation || g.adopt) return; // 已有推荐或已采纳 → 跳过
     const myGen = this.generationOf(g.id);
     if (!this.commitTransition(g, { type: 'preJudge.reviewing' }).changed) return;
-    const cfg = g.roles.judge;
+    const { configRole, cfg } = this.preJudgeConfig(g);
     const sessionId = await this.ensurePreJudgeSession(g);
+    log.info('race', 'pre-judge config resolved', {
+      raceId: g.id,
+      role: 'preJudge',
+      configRole,
+      sessionId,
+      engine: cfg.engine,
+      modelId: cfg.modelId || 'engine-default',
+      effort: cfg.effort || 'engine-current',
+    });
     const art = g.artifacts ?? {};
     const racers = this.racersOf(g).map((r) => ({
       label: this.racerLetter(r),
@@ -1098,7 +1133,19 @@ export class RaceOrchestrator {
       { type: 'preJudge.fallback', reason },
       myGen !== undefined ? { generation: myGen } : {},
     );
-    log.warn('race', 'pre-judge unavailable, falling back to manual', { raceId: g.id, reason });
+    log.warn('race', 'pre-judge unavailable, falling back to manual', {
+      raceId: g.id,
+      role: 'preJudge',
+      sessionId: g.sessions.preJudge,
+      reason,
+    });
+  }
+
+  private preJudgeConfig(g: RaceGroup): { configRole: 'preJudge' | 'judge'; cfg: RaceRoleConfig } {
+    const configRole = g.roles.preJudge ? 'preJudge' : 'judge';
+    const cfg = g.roles[configRole];
+    if (!cfg) throw new Error(L('裁判角色未配置', 'Judge role not configured'));
+    return { configRole, cfg };
   }
 
   /** 确保 AI 初审会话存在（独立于裁判会话，避免上下文污染）。
@@ -1112,8 +1159,7 @@ export class RaceOrchestrator {
       log.warn('race', 'preJudge session gone; respawning', { raceId: g.id, sessionId: existing });
       this.commitTransition(g, { type: 'role.sessionUnlinked', role: 'preJudge', expectedSessionId: existing });
     }
-    const cfg = g.roles.preJudge ?? g.roles.judge;
-    if (!cfg) throw new Error(L('裁判角色未配置', 'Judge role not configured'));
+    const { cfg } = this.preJudgeConfig(g);
     const myGen = this.generationOf(g.id);
     const id = await this.host.spawn({
       role: 'preJudge',
@@ -1150,8 +1196,57 @@ export class RaceOrchestrator {
 
   /** Only the live builder or auditor may receive an intervention. A rejected steer
    *  is an error, not a promise to deliver on an unrelated future prompt. */
-  sendSteering(raceId: string, sessionId: string, text: string, attachments: string[] = []): Promise<{ delivery: 'steered' }> {
-    return applyRaceSendSteering(this.roleHost, raceId, sessionId, text, attachments);
+  sendSteering(
+    raceId: string,
+    sessionId: string,
+    text: string,
+    attachments: string[] = [],
+    opts?: { clientId?: string; replaceSteerId?: string },
+  ): Promise<{ delivery: 'steered' }> {
+    return applyRaceSendSteering(this.roleHost, raceId, sessionId, text, attachments, opts);
+  }
+
+  cancelSteering(raceId: string, role: RaceSteerableRole, steerId: string): Promise<SteerCancelResult> {
+    return applyRaceCancelSteering(this.roleHost, raceId, role, steerId);
+  }
+
+  dismissSteering(raceId: string, role: RaceSteerableRole, steerId: string): boolean {
+    return applyRaceDismissSteering(this.roleHost, raceId, role, steerId);
+  }
+
+  getPendingSteerAttachments(raceId: string, role: RaceSteerableRole, steerId: string): string[] | undefined {
+    const g = this.groups.get(raceId);
+    if (!g) return undefined;
+    const item = g.pendingSteers?.[role]?.find((it) => it.id === steerId);
+    if (!item || !item.attachments?.length) return undefined;
+    if (g.sessions[role] !== item.sessionId) return undefined;
+    return [...item.attachments];
+  }
+
+  onSteerConsumed(sessionId: string, messageId: string): void {
+    if (!sessionId || !messageId) return;
+    for (const g of this.groups.values()) {
+      if (
+        !g.pendingSteers?.builder?.some((i) => i.sessionId === sessionId && i.id === messageId) &&
+        !g.pendingSteers?.auditor?.some((i) => i.sessionId === sessionId && i.id === messageId)
+      ) {
+        continue;
+      }
+      this.commitTransition(g, { type: 'runtime.steerConsumed', sessionId, messageId }, { persist: false });
+    }
+  }
+
+  onSteerReturned(sessionId: string, messageId: string, reason: RacePendingSteerReturnReason): void {
+    if (!sessionId || !messageId) return;
+    for (const g of this.groups.values()) {
+      if (
+        !g.pendingSteers?.builder?.some((i) => i.sessionId === sessionId && i.id === messageId && i.status === 'accepted') &&
+        !g.pendingSteers?.auditor?.some((i) => i.sessionId === sessionId && i.id === messageId && i.status === 'accepted')
+      ) {
+        continue;
+      }
+      this.commitTransition(g, { type: 'runtime.steerReturned', sessionId, messageId, reason }, { persist: false });
+    }
   }
 
   private async runBuilding(g: RaceGroup): Promise<void> {

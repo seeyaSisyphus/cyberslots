@@ -63,6 +63,9 @@ const MOBILE_RAIL_COMPONENTS = MOBILE_RAIL_FILES.filter(
   (f) => !f.endsWith('/SessionPage.tsx') && !f.endsWith('/SwipeRail.tsx'),
 );
 
+/** 挂载在专页抽屉底部的嵌入式行条（不属于 SessionPage top rail 槽位，但共用 ./RailRow 壳原语与一致契约）。 */
+const MOBILE_EMBEDDED_RAIL_FILES = ['mobile/src/components/RaceSteerRail.tsx'] as const;
+
 const ROW_SHELL = 'mobile/src/components/RailRow.tsx';
 const ROW_HEIGHT = 'min-h-[34px]';
 const TOP_LINE_LITERAL = '1px solid color-mix(in srgb, var(--line) 40%, transparent)';
@@ -385,18 +388,24 @@ export function railOrder(src: string): string[] {
 
 describe('rails.conformance · 移动端行条壳与顶线单一真源（契约 443 / 492）', () => {
   it('行条文件不再手抄 34px 行高 / 点击背景色，行壳保留中性按压反馈', () => {
-    const files = Object.fromEntries([...MOBILE_RAIL_FILES, ROW_SHELL].map((f) => [f, read(f)]));
+    const files = Object.fromEntries(
+      [...MOBILE_RAIL_FILES, ...MOBILE_EMBEDDED_RAIL_FILES, ROW_SHELL].map((f) => [f, read(f)]),
+    );
     expect(rowShellViolations(files)).toEqual([]);
   });
 
   it('单向顶线字面量只出现在 RAIL_TOP_LINE（行条文件一律 import / 走 RailShell）', () => {
-    const files = Object.fromEntries([...MOBILE_RAIL_FILES, ROW_SHELL].map((f) => [f, read(f)]));
+    const files = Object.fromEntries(
+      [...MOBILE_RAIL_FILES, ...MOBILE_EMBEDDED_RAIL_FILES, ROW_SHELL].map((f) => [f, read(f)]),
+    );
     expect(topLineViolations(files)).toEqual([]);
     expect(read(ROW_SHELL)).toContain(`export const RAIL_TOP_LINE = '${TOP_LINE_LITERAL}'`);
   });
 
   it('每个移动端行条主行都真实渲染 RailHeaderRow，且 ChevronRight 不错放图标槽', () => {
-    const files = Object.fromEntries(MOBILE_RAIL_COMPONENTS.map((f) => [f, read(f)]));
+    const files = Object.fromEntries(
+      [...MOBILE_RAIL_COMPONENTS, ...MOBILE_EMBEDDED_RAIL_FILES].map((f) => [f, read(f)]),
+    );
     expect(rowShellUsageViolations(files)).toEqual([]);
   });
 
@@ -572,7 +581,12 @@ describe('rails.conformance · 两端行条栈注册表（契约 80 / 492）', (
 
   it('全部双端行条类别图标永不被 loading 覆盖且纯净化不叠星轨（契约 49 方案 A · 全量覆盖无盲区）', () => {
     const allRailFiles = Object.fromEntries(
-      [...MOBILE_RAIL_COMPONENTS, ...DESKTOP_RAIL_FILES].map((f) => [f, read(f)]),
+      [
+        ...MOBILE_RAIL_COMPONENTS,
+        ...MOBILE_EMBEDDED_RAIL_FILES,
+        ...DESKTOP_RAIL_FILES,
+        ...DESKTOP_EMBEDDED_RAIL_FILES,
+      ].map((f) => [f, read(f)]),
     );
     expect(orbitIconViolations(allRailFiles)).toEqual([]);
   });
@@ -715,6 +729,9 @@ const DESKTOP_RAIL_FILES = [
   'src/renderer/src/components/WorktreeMergeBar.tsx',
   'src/renderer/src/components/WorkflowRail.tsx',
 ] as const;
+
+/** 挂载在赛马泳道底部的嵌入式行条（不属于 Composer railSlots，但共用 railRow 原语与五槽对齐/芯片规范）。 */
+const DESKTOP_EMBEDDED_RAIL_FILES = ['src/renderer/src/components/race/RaceSteerRail.tsx'] as const;
 
 const ROW_PRIMITIVES = 'src/renderer/src/components/railRow.tsx';
 const ROW_LAYOUT = 'src/renderer/src/components/railLayout.ts';
@@ -1071,7 +1088,7 @@ export function railSlotSpecViolations(src: string, platform: 'desktop' | 'mobil
 /** 扫描移动端 `mobile/src/components/*.tsx` 中所有 import `./RailRow` 的文件：必须全数在 `MOBILE_RAIL_COMPONENTS` 登记。 */
 export function unregisteredMobileRailImporters(root = ROOT): string[] {
   const relDir = 'mobile/src/components';
-  const registered = new Set<string>(MOBILE_RAIL_COMPONENTS);
+  const registered = new Set<string>([...MOBILE_RAIL_COMPONENTS, ...MOBILE_EMBEDDED_RAIL_FILES]);
   const bad: string[] = [];
   for (const e of readdirSync(path.join(root, relDir), { withFileTypes: true })) {
     if (!e.isFile() || !e.name.endsWith('.tsx') || e.name.includes('.test.')) continue;
@@ -1173,7 +1190,10 @@ export function unregisteredRailImporters(root = ROOT): string[] {
     }
     return out;
   };
-  const registered = new Set(DESKTOP_RAIL_ALIGNMENT.map((s) => `${COMPONENT_DIR}${s.file}`));
+  const registered = new Set([
+    ...DESKTOP_RAIL_ALIGNMENT.map((s) => `${COMPONENT_DIR}${s.file}`),
+    ...DESKTOP_EMBEDDED_RAIL_FILES,
+  ]);
   return walk(dir).filter((f) => {
     if (f === ROW_PRIMITIVES) return false;
     if (registered.has(f)) return false;
@@ -1183,12 +1203,19 @@ export function unregisteredRailImporters(root = ROOT): string[] {
 
 describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542）', () => {
   it('每个桌面行条都经行壳原语渲染主行（import 不算，必须真有 <RailHeaderRow>）', () => {
-    const files = Object.fromEntries(DESKTOP_RAIL_FILES.map((f) => [f, read(f)]));
+    const files = Object.fromEntries(
+      [...DESKTOP_RAIL_FILES, ...DESKTOP_EMBEDDED_RAIL_FILES].map((f) => [f, read(f)]),
+    );
     expect(railShellViolations(files)).toEqual([]);
   });
 
   it('行条文件不再手写几何字面量，也不自己造折叠箭头', () => {
-    const files = Object.fromEntries([...DESKTOP_RAIL_FILES, ROW_PRIMITIVES, ROW_LAYOUT].map((f) => [f, read(f)]));
+    const files = Object.fromEntries(
+      [...DESKTOP_RAIL_FILES, ...DESKTOP_EMBEDDED_RAIL_FILES, ROW_PRIMITIVES, ROW_LAYOUT].map((f) => [
+        f,
+        read(f),
+      ]),
+    );
     expect(railGeometryLiteralViolations(files)).toEqual([]);
     // 真源侧必须仍然持有这些字面量，否则上面的「不在行条里」是假绿。
     const shell = read(ROW_PRIMITIVES);
@@ -1199,7 +1226,9 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
   });
 
   it('类别 chip 不得复用 disabled 灰底（rounded-full bg-bg-active）', () => {
-    const files = Object.fromEntries(DESKTOP_RAIL_FILES.map((f) => [f, read(f)]));
+    const files = Object.fromEntries(
+      [...DESKTOP_RAIL_FILES, ...DESKTOP_EMBEDDED_RAIL_FILES].map((f) => [f, read(f)]),
+    );
     expect(railKindChipViolations(files)).toEqual([]);
   });
 

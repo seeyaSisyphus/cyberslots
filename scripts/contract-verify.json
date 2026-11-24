@@ -2997,7 +2997,243 @@
         "mobile/src/components/SelectSheet.tsx"
       ]
     },
+    "662": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceOrchestrator.steer.test.ts",
+        "src/main/remote/rpcHandler.raceSteer.test.ts",
+        "src/renderer/src/components/race/RaceLane.test.tsx",
+        "mobile/src/components/RaceLaneSheet.test.tsx"
+      ],
+      "owner": [
+        "src/shared/raceReducer.ts",
+        "src/main/race/raceRoleSupport.ts",
+        "src/main/race/RaceOrchestrator.ts",
+        "src/main/race/RaceManager.ts",
+        "src/renderer/src/components/race/RaceSteerRail.tsx",
+        "mobile/src/components/RaceSteerRail.tsx"
+      ]
+    },
+    "663": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceManager.costKey.test.ts",
+        "src/main/infra/turnSettle.test.ts"
+      ],
+      "owner": [
+        "src/main/race/RaceManager.ts",
+        "src/main/infra/turnSettle.ts",
+        "src/main/usage/effectiveUsageCore.ts"
+      ]
+    },
+    "664": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/RaceView.tuneEntry.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/TuneEntryButton.tsx",
+        "src/renderer/src/components/race/RaceLane.tsx",
+        "src/renderer/src/components/race/RaceView.tsx",
+        "mobile/src/components/RaceLaneSheet.tsx",
+        "mobile/src/pages/RacePage.tsx"
+      ]
+    },
+    "665": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/RaceCircuit.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/RaceCircuit.tsx"
+      ]
+    },
+    "666": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/LaneZoom.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/LaneZoom.tsx",
+        "src/renderer/src/components/race/RaceView.tsx"
+      ]
+    },
+    "667": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/RaceCircuit.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/RaceCircuit.tsx"
+      ]
+    },
+    "668": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/SwarmPill.test.tsx",
+        "src/renderer/src/components/SwarmRail.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/SwarmPill.tsx",
+        "src/renderer/src/components/SwarmRail.tsx"
+      ]
+    },
+    "669": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.workflowTranscript.test.ts",
+        "src/renderer/src/components/WorkflowCard.execModal.test.tsx",
+        "mobile/src/components/TurnParts.taskProgress.test.tsx"
+      ],
+      "owner": [
+        "src/shared/domain/session.ts",
+        "src/main/engine/session/sessionPersistenceHelpers.ts",
+        "src/renderer/src/components/ExecTranscriptModalHost.tsx",
+        "mobile/src/components/useTranscriptSheetPoll.ts"
+      ]
+    },
+    "670": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/SubagentTranscript.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/ActivityGroup.tsx",
+        "mobile/src/components/StreamItems.tsx",
+        "mobile/src/components/streamContext.ts"
+      ]
+    },
+    "671": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/SettingsAboutPane.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/SettingsAboutPane.tsx",
+        "electron.vite.config.ts",
+        "src/main/ipc/system.ipc.ts"
+      ]
+    },
+    "672": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/SettingsRace.piCatalog.test.tsx",
+        "mobile/src/pages/SettingsPage.raceDefaults.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/SettingsRace.tsx",
+        "mobile/src/components/RaceSettingsPanel.tsx"
+      ]
+    },
+    "673": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.codexFork.test.ts",
+        "src/main/engine/SessionManager.engineSwitch.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionSwitchCoordinator.ts"
+      ]
+    },
+    "674": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/pages/RacePage.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/RacePage.tsx"
+      ]
+    },
+    "675": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/EnginePicker.test.tsx",
+        "src/renderer/src/components/composer/XAgentUi.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/EnginePicker.tsx",
+        "src/renderer/src/components/composer/XAgentPopover.tsx"
+      ]
+    },
+    "676": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceOrchestrator.roleTune.test.ts",
+        "src/main/remote/rpcHandler.raceUpdateRole.test.ts",
+        "src/shared/raceMachine.test.ts",
+        "mobile/src/components/RaceTuneSheet.test.tsx"
+      ],
+      "owner": [
+        "src/shared/race.ts",
+        "src/shared/raceMachine.ts",
+        "src/shared/raceViewModel.ts",
+        "src/main/race/raceRoleSupport.ts",
+        "src/main/remote/rpcRaceHandlers.ts"
+      ]
+    },
+    "677": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/pages/RacePage.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/RacePage.tsx"
+      ]
+    },
+    "678": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/pages/RacePage.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/RacePage.tsx",
+        "src/shared-ui/components/PlanetOrbit.tsx"
+      ]
+    },
+    "679": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceOrchestrator.preJudge.test.ts"
+      ],
+      "owner": [
+        "src/main/race/RaceOrchestrator.ts",
+        "src/main/race/RoleTurnRunner.ts"
+      ]
+    },
+    "680": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/RaceLaneSheet.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/RaceLaneSheet.tsx"
+      ]
+    },
     "681": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/pages/HomePage.raceStrip.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/HomeRaceNoticeCard.tsx"
+      ]
+    },
+    "682": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/components/sessionTree.test.ts",
+        "mobile/src/components/HomeFilterSheet.test.tsx",
+        "mobile/src/pages/homeHelpers.test.ts",
+        "src/renderer/src/components/sidebar/sidebarModel.test.ts"
+      ],
+      "owner": [
+        "mobile/src/components/sessionTree.tsx",
+        "mobile/src/components/HomeFilterSheet.tsx",
+        "mobile/src/pages/homeHelpers.ts",
+        "src/renderer/src/components/sidebar/sidebarModel.ts"
+      ]
+    },
+    "684": {
       "kind": "invariant",
       "verify": [
         "src/shared/sessionActivity.test.ts",

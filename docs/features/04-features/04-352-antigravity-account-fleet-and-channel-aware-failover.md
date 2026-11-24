@@ -15,9 +15,9 @@
 ### 2.1 共享判定层：动态槽位与通道感知（`src/shared/antigravity.ts`）
 
 - **槽位类型放开**：`AntigravityAccountSlotId` 由 `1 | 2 | 3 | 4` 放宽为 `number`；`ANTIGRAVITY_DEFAULT_SLOTS = [1, 2, 3, 4]` 只作**初始值**（兼容旧 `accounts.json` 格式），新增 `ANTIGRAVITY_MAX_SLOT_ID = 9999` 作上限；`isAntigravityAccountSlot` 改为「正整数且 ≤ 上限」校验（拒绝 `0` / 负数 / 小数 / 字符串）。
-- **通道判定单一真源**：`antigravityChannelForModel(modelId)` 把模型 id 归类为 `thirdParty`（Claude / GPT）、`gemini`、`argon` 或 `unknown`；`antigravityRequiredQuotaWindows(channel)` 给出该通道必须核对的窗口（`argon` 只看 `weekly`，其余看 `5h` + `weekly`）。二者与预热分桶共用同一份实现，不另立第二套判定。
+- **通道判定单一真源**：`antigravityChannelForModel(modelId)` 把模型 id 归类为 `thirdParty`（Claude / GPT）、`gemini` 或 `unknown`；`antigravityRequiredQuotaWindows(channel)` 给出该通道必须核对的窗口（2026-11-25 起两条通道统一为 `5h` + `weekly`，`argon` 独立通道已并入 `gemini`，见 §17）。二者与预热分桶共用同一份实现，不另立第二套判定。
 - **通道缺权限判定**：`antigravityQuotaLacksChannel(quota, channel)` —— 账号已有 `/usage` 额度桶但**完全不含目标通道**时返回 true（额度未拉取 / 桶为空 / 通道 `unknown` 一律返回 false，即「未知不当作无权」）。
-- **稀缺通道保底**：`antigravityQuotaExtraHigherChannels(quota, channel)` 计算账号在目标通道之外额外拥有多少高阶稀缺通道（`gemini` 目标下额外有 `thirdParty` / `argon` 各记 1；`thirdParty` 目标下额外有 `argon` 记 1）—— 用 Gemini 时优先消耗「只有 Gemini」的普通号，把 Claude / Argon 号留给它们真正能跑的模型。
+- **稀缺通道保底**：`antigravityQuotaExtraHigherChannels(quota, channel)` 计算账号在目标通道之外额外拥有多少高阶稀缺通道（2026-11-25 起只剩一档：目标 `gemini` 且账号另有 `thirdParty` 记 1，见 §17）—— 用 Gemini 时优先消耗「只有 Gemini」的普通号，把 Claude 号留给真正需要它的模型。
 - **行动作扩展**：`antigravityAccountRowActionState` 新增 `showRemove`（多账号平台且非槽 1 才可移除），双端账号卡共用同一份显隐口径。
 
 ### 2.2 主进程账号池：动态舰队 + 通道感知选号 + 并发刷新（`src/main/engine/antigravity/accountPool.ts`）
@@ -201,7 +201,7 @@
 
 - **浮层与滚动**：容器 `w-[340px] max-w-[calc(100vw-32px)]`（原 `w-72`）；列表区 `max-h-64 space-y-0.5 overflow-y-auto overscroll-contain scroll-quiet px-1`，行内边距 `py-2`。
 - **首行身份**：`formatAccountId()` **只**去掉 `@gmail.com` 后缀（大小写不敏感；非 gmail 域邮箱如 `a@example.com` 完整保留），账号 ID 以 `truncate text-[11px] text-ink-faint` 紧贴槽位号同行；右端仍是「✓ 当前使用」或切换中的 `BrandSpinner`。
-- **次行额度**：仅对可用账号渲染，按通道出芯片 —— 通道色点（`thirdParty` 琥珀 / `gemini` 蓝 / `argon` 紫）+ 共享短名 `q.label` + 百分比；百分比走共享真源 `antigravityQuotaTone` 三档着色（`>30%` 绿 / `11–30%` 黄 / `≤10%` 红），容器 `flex-wrap` + `tabular-nums`，折行而非省略；数值取该通道各窗口最小值 `min(5h, 7d)`，与后端「任一窗口归零即通道耗尽」的木桶判定同口径（契约 566）。
+- **次行额度**：仅对可用账号渲染，按通道出芯片 —— 通道色点（`thirdParty` 琥珀 / `gemini` 蓝，2026-11-25 起 Argon 并入 Gemini，见 §17）+ 共享短名 `q.label` + 百分比；百分比走共享真源 `antigravityQuotaTone` 三档着色（`>30%` 绿 / `11–30%` 黄 / `≤10%` 红），容器 `flex-wrap` + `tabular-nums`，折行而非省略；数值取该通道各窗口最小值 `min(5h, 7d)`，与后端「任一窗口归零即通道耗尽」的木桶判定同口径（契约 566）。
 - **优先级**：`disabledReason`（需要 Pro 会员 / 缺通道 / 受限 / 未登录 / 未验证）优先占次行文案位，额度行让位；`quotaSummary` 为空（尚未拉到 `/usage`）时次行不渲染，不展示残留缓存。
 - **徽标**：桌面行不再渲染 Pro/免费徽标（`antigravitySessionSwitchTierPro/Free` 仅手机端继续使用）。
 
@@ -217,7 +217,7 @@
 
 ### 9.5 待用户实测
 
-1. 桌面端打开一个 Antigravity 对话 → 输入框 `+` →「切换账号」：浮层宽度足以横排三通道芯片，账号 ID 紧跟「账号 N」且不带 `@gmail.com`，Pro/免费徽标已消失。
+1. 桌面端打开一个 Antigravity 对话 → 输入框 `+` →「切换账号」：浮层宽度足以横排两条通道芯片（2026-11-25 起 Argon 并入 Gemini，见 §17），账号 ID 紧跟「账号 N」且不带 `@gmail.com`，Pro/免费徽标已消失。
 2. 账号行次行完整显示 `Claude 100% · Gemini 100%` 一类通道额度（低额度时数字转黄 / 红），无 `…` 省略号；缺 Pro / 缺通道的账号次行显示不可用原因且整行置灰禁选。
 
 ## 10. 2026-11-19 追加：额度新鲜度分层与切号秒开（24h 参考读数只展示 · 逐槽渐进推送 · 脏槽定向探测）
@@ -342,7 +342,7 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 ### 12.2 改法
 
 - **通道映射逐项覆盖目录全量（`src/shared/antigravity.ts`）** —— `antigravityChannelForModel` 的 `argon` 判据改为 `id.includes('argon') || id.includes('orchestrator-g1-pro')`，`neon` 变体仍归 `gemini`。该函数是选号（`accountPool`）、通道感知切号（`accountFailover`）、`accountChannelHealth`、预热（`antigravityWarmup` / `antigravityWarmupExecutor`）与用量分组共用的唯一真源，一处修正 7 个消费点同时对齐；`antigravityModelRequiresPro` 仍按 `orchestrator` 子串判 Pro（两条变体都是 Pro 模型），未改判。
-- **Ultra 合并池行为不变** —— 合并计费账号（`argonInGemini`）仍由 `antigravityEffectiveQuotaChannel` 把 `'argon'` 折叠回 `'gemini'`，即「有独立 Argon 周桶的号按 Argon 算、并入 Gemini 主池的号按主池算」的口径不变。
+- **Ultra 合并池行为不变（当期）** —— 合并计费账号（`argonInGemini`）由 `antigravityEffectiveQuotaChannel` 把 `'argon'` 折叠回 `'gemini'`（**2026-11-25 起该折叠与 `argonInGemini` 已整体删除**，上游全量合并后通道只剩 `gemini` / `thirdParty`，见 §17）。
 - **回归锚点** —— `src/shared/antigravity.test.ts`（`Orchestrator (Argon)` / `-g1-pro` / 带网关前缀与思考档后缀均判 `argon`、`neon` 判 `gemini`；切号候选项对「仅 thirdParty」「仅 argon」两类号的 `channel-missing` 判定）、`src/main/providers/antigravity/antigravityQuota.test.ts`（`antigravityChannelForModel` 表驱动用例）。
 
 ### 12.3 关键文件与验证
@@ -370,7 +370,7 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 
 纯内存、不落盘，按 `slot:channel` 记账，四本台账 + 一套失效收口：
 
-- **健康时刻（`healthyAt`）** —— 在干净收尾的真实成功回合（`turn.ended`，取 `resolvedModel || modelId`）与预热成功时写入，5 分钟窗口（`FAILOVER_HEALTHY_TURN_WINDOW_MS`）内可作「近期健康」快切信号；账本按 `slot:channel` 与有效通道（`argonInGemini` 折叠）双写。
+- **健康时刻（`healthyAt`）** —— 在干净收尾的真实成功回合（`turn.ended`，取 `resolvedModel || modelId`）与预热成功时写入，5 分钟窗口（`FAILOVER_HEALTHY_TURN_WINDOW_MS`）内可作「近期健康」快切信号；账本按 `slot:channel` 记账（2026-11-25 起有效通道折叠已退役，见 §17）。
 - **429 疑似窗（`suspectUntil`）** —— `noteQuotaSuspect()` 写 60 秒（`FAILOVER_SUSPECT_SUPPRESS_MS`），期间该槽该通道严禁快切；窗口到期或时间戳异常（超前）自动清理。
 - **通道热槽（`preferredByChannel`）** —— 最近一次成功切入的目标槽，5 分钟 TTL，用于同通道会话收敛；过期自动删除，防「几小时前的偏好」把会话锁死。
 - **切入短租约（`leases`）** —— 30 秒（`FAILOVER_SWITCH_LEASE_MS`），带 `sessionId` / `fromSlot`：让「已决定切入但交接尚未提交」的会话计入目标槽负载，并与活跃会话列表按 `sessionId` 去重（`activeSessions` 也先按 `sessionId` 归一）。
@@ -386,7 +386,7 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 
 - **双信号快切（`fastSwitchCandidateReason`）** —— 命中任一即 0 探测切入：
   - **信号 (a) 实时缓存**：`candidateCacheFreshAvailable()` 判定 `status === 'ready'`、年龄在窗（**干净槽 5 分钟** `FAILOVER_READY_CACHE_MS` / **脏槽 30 秒** `FAILOVER_DIRTY_READY_CACHE_MS`，用 `ageWithin` 带负年龄下界防时钟回拨）、必填窗口余量均 ≥ **5%**（`FAILOVER_FAST_SWITCH_MIN_FRACTION`）；
-  - **信号 (b) 近期真实成功回合**：`recentHealthyAt()` 5 分钟内有过成功回合（`markSlotChannelHealthy` 写入；`argonInGemini` 合并池允许 `argon` 读 `gemini` 的健康点）。
+  - **信号 (b) 近期真实成功回合**：`recentHealthyAt()` 5 分钟内有过成功回合（`markSlotChannelHealthy` 写入；2026-11-25 起合并池折叠退役，只读本通道健康点，见 §17）。
   - 共同护栏：通道已知、非登录过渡态、未被 429 疑似、无通道冷却；`knownQuota` 走 30 分钟 TTL 过滤（过期读数不当真），Pro 模型必须目录支持或额度含 Pro 通道；`view.status` 为 `error` / `auth-required` / `restricted` / `unverified` 一律拒绝；信号 (b) 还要过反证检查 —— 有更新的 `exhausted` 读数、或目标通道仍有**未跨重置**的 <5% 低余量窗口即拒绝（`channelLowWindowsAllReset()` 只检查目标有效通道的必填窗口，不再用全槽「任一窗口重置」放行）。
 - **策略 C 软上限** —— `activeChannelLoad(slot, channel, { sessionId, activeSessions })` 统计该槽该通道的**去重活跃会话数**（在跑 / 待办 / 后台任务 + 30 秒切入租约）；软上限默认 **2** 个会话，通道余量低于 **25%**（`FAILOVER_SOFT_CAP_LOW_QUOTA_FRACTION`）降为 **1**。排序键：`statusBucket → overloadedRank → tierPenalty → (过载时 activeLoad 升序) → activeRank(activeSlot) → channelPreferredRank(通道热槽) → slot`：轻并发时同通道会话汇聚到热槽（0 探测、少点亮备用号的 5h 窗口），超过软上限自动溢出到最轻的可用槽，**全池都过载时按负载升序均衡、不误报 `exhausted`**。
 - **并发合流** —— `findFailover` 的 in-flight 合并键带上**规范化模型名**（`antigravityModelKey`）与 reason，同通道不同模型、不同 Pro 档不再共用一次选号结果；waiter 复用结果前经 `pickSwitchSlotForCoalescedWaiter()` 按实时负载与自身模型资格重新分配（可 `use` / `reprobe` / 直接返回），溢流重试复用已完成的源槽验证（`skipSourceVerify`）不重复探测；切入目标在 `task` 内先登记租约再 `release()` 唤醒 waiter，保证后续 waiter 读到最新负载。
@@ -503,3 +503,24 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 **关键文件**：`src/renderer/src/store/{toastStore,chatStoreTypes,chatStore,chatStoreSessionActions,chatStoreManageActions}.ts`、`src/renderer/src/components/{Toast.tsx,Composer.tsx}`、`src/renderer/src/components/composer/{AntigravityAccountMenu,ComposerAccountSlot}.tsx`、`src/renderer/src/i18n/domains/antigravity.ts`、`mobile/src/store/remoteStore.ts`、`mobile/src/App.tsx`、`mobile/src/components/{SelectSheet,MobileAntigravitySessionSwitch}.tsx`、`mobile/src/pages/session/SessionComposerFooter.tsx`、`mobile/src/i18n/{types,zh,en}.ts`。
 
 **验证**：`npm run typecheck` 四段（node / web / mobile / tests）0 错误；定向 **5 套件 26 例全绿**（`src/renderer/src/components/Toast.test.tsx` 6、`src/renderer/src/components/Composer.addMenuAccount.test.tsx` 7、`mobile/src/App.toast.test.tsx` 3、`mobile/src/pages/session/SessionComposerFooter.antigravitySwitch.test.tsx` 6、`mobile/src/components/SelectSheet.test.tsx` 4），同回合早前 10 套件 83 例亦全绿（含 i18n parity / 英文纯净 / 切引擎与瞬态 Toast 回归）；`hooks-guard` / `check-reuse` / `ui-guard` / `contract-verify` / `agents-md check` 通过；按契约 417 **未跑全量**。真实多账号切号的观感与耗时**待用户实测**：桌面 `+` → 切换账号 → 选目标槽后立即收起菜单，确认 `+` 按钮与入口行持续转 spinner、顶部 Toast 不自动消失，切完替换为完成提示；手机同理确认抽屉不瞬关、收起后入口胶囊仍显示「切换中…」。
+
+## 17. 2026-11-25 追加：额度通道随上游收敛为两条（Argon 并入 Gemini 主池）
+
+**用户诉求**：「谷歌更新了，把 argon 通道和 gemini 通道合并了，cyberslots 里也要更新，通道名就显示 gemini」。
+
+**判据：功能设计收口（上游计费池已收敛，本端仍按旧三桶建模）** —— 真机 `agy 1.5.16` 的 `/usage` 只返回两组：`Gemini Models`（`weekly` + `5h`，`description` 已把 `Gemini 4 Argon` / `Orchestrator (Argon)` 列入同一组模型清单）与 `Claude and GPT models`，**Argon 不再有独立周桶**。而 §12 / [4.357](04-357-antigravity-merged-argon-pool-compatibility.md) 把「Argon 并入 Gemini」实现为**部分账号的兼容变体**（`argonInGemini` 标记 + `antigravityEffectiveQuotaChannel` 折叠），默认口径仍是「独立 Argon 周桶」——上游全量合并后这套双轨成为设计债：未带标记的账号、旧 `accounts.json` 的 `cooldowns.argon`、旧 `quota-cache.json` 的 `argon` 窗口与旧 `gemini-argon` 投影各自仍会造出第三条通道，表现为「Argon 行长期缺桶 / 冷却钉在不存在的通道 / 预热多一个永不生效的桶」。属「通道模型只按上游某一时刻的计费变体规划、未按最终计费池收敛」的设计收口（非纯代码 bug）。
+
+**改法（共享真源 → 主进程）**
+
+- **共享层（`src/shared/antigravity.ts`）** —— `AntigravityQuotaChannel` 收敛为 `'gemini' | 'thirdParty'`，`ANTIGRAVITY_QUOTA_CHANNELS = ['thirdParty','gemini']`；`antigravityChannelForModel` 让 Gemini 家族（`gemini-*` / `gemma-*` / `flash` / `argon` / `hydrogen` / `neon` / `orchestrator`）全归 `gemini`、`claude` / `sonnet` / `opus` / `haiku` / `gpt-oss` / `gpt*` 归 `thirdParty`；`antigravityRequiredQuotaWindows` 恒为 `['5h','weekly']`（旧口径下 `argon` 只查 `weekly`）。删除 `ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL`、`AntigravityAccountQuotaView.argonInGemini`、`antigravityQuotaMergesArgonIntoGemini`、`antigravityEffectiveQuotaChannel`、`antigravityAccountModelChannels`；`antigravityQuotaHasProChannels` 收敛为「有 `thirdParty` 桶」（免费号只有 `Gemini Models` 组，不可能是 Pro），`antigravityModelRequiresPro` 仍按模型名认 `argon` / `hydrogen` / `orchestrator`（Pro 门槛不受影响），`antigravityQuotaExtraHigherChannels` 收敛为「目标 `gemini` 且账号另有 `thirdParty` → 1」。
+- **额度解析（`src/main/providers/antigravity/antigravityQuota.ts`）** —— `channelForGroup` 只认 `claude|gpt` → `thirdParty`、`gemini` → `gemini`，旧版响应里残留的独立 `Gemini 4 Argon` 组返回 `undefined` 直接忽略（若同时写入会与主池 `weekly` 抢同一窗口）；`antigravityQuotaStatus` / `antigravityQuotaResetAt` 直接按目标通道查找必填窗口，不再经有效通道映射。
+- **账号池（`src/main/providers/antigravity/accountPool.ts`）** —— 删除 `effectiveAccountChannel` 折叠：`setCooldown` / `slotCooldownFor` / `channelCooldownFor` / `candidateCacheFreshAvailable` / `pickPreTurnFailover` / `findFailover` 的通道健康与租约全部按两条通道键操作，`persistQuota` 不再写 `argonInGemini`。
+- **通道健康（`accountChannelHealth.ts`）** —— `ALL_CHANNELS` 改由 `ANTIGRAVITY_QUOTA_CHANNELS` 派生；`recentHealthyAt` 删掉「`argon` 读 `gemini` 健康点」的跨通道合并（合并池退役后不存在该映射）。
+- **持久化兼容（`accountPoolStore.ts` / `accountQuotaCache.ts`）** —— `loadPoolState` 读旧 `accounts.json` 时把 `cooldowns.argon` 取 `max` 并入 `cooldowns.gemini`（升级后不丢已坐实的耗尽冷却）；`restoreQuota` 只接受 `gemini` / `thirdParty` 窗口，旧 `argon` 窗口丢弃；`loadQuotaCache` / `loadPoolState` 的冷却 pin 遇旧 `:argon` 键即标脏并清理；`channelWindowMetrics` / `channelLowWindowsAllReset` 按通道直接取窗口。
+- **OMP 额度投影（`src/main/usage/ompQuota.ts`）** —— `classifyLimitId` 对 `google` scope 下旧 `gemini-argon-wtu-weekly` 指标返回 `undefined`（该探测自 2026-11-18 合规收口后恒空，仍守住旧数据不冒充 Gemini 周桶）。
+
+**验证** —— 定向 `npx vitest run src/shared/antigravity.test.ts src/main/providers/antigravity/antigravityQuota.test.ts src/main/providers/antigravity/accountPool.test.ts src/main/usage/ompQuota.test.ts` 全绿（锚点：两通道映射与窗口集合、旧 Argon 组忽略、旧 `argon` 冷却并入 `gemini` 且冷启动对账、合并池标记移除后 `gemini-4-argon` 仍按 `gemini` 判可用）；`npm run typecheck` 四段与全链静态门禁通过；按契约 417 **未跑全量**。
+
+**待用户实测**：旧版本升级后账号池 / 切号菜单 / 用量页不再出现 Argon 行；升级前已坐实 argon 耗尽的账号不会立刻被当成「Gemini 满额」切回去（继承的 `gemini` 冷却仍生效）。
+
+**行为口诀**：**「上游只剩两个池，本端就不许有第三个键 —— 旧的 argon 冷却并进 gemini，旧的 argon 窗口丢掉」**。

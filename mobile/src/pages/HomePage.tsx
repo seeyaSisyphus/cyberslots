@@ -6,7 +6,7 @@
  *  + 选定目标后的隔离 worktree 创建条），引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, ChevronDown, CircleHelp, Pencil, RefreshCw, X } from 'lucide-react';
+import { CircleHelp, Pencil, RefreshCw, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
 import { useAsyncRailDismiss } from '../hooks/useRailDismiss';
@@ -20,18 +20,16 @@ import { useMobileHostRaceActiveAt, useSessionActivityMap } from '../hooks/useSe
 import { SessionListRows, sliceSessionTreeRows, DEFAULT_TREE_LIMIT, TREE_ALL_STEP, TREE_STEP_LIMITS } from '../components/SessionListRows';
 export { sliceSessionTreeRows, DEFAULT_TREE_LIMIT, TREE_ALL_STEP, TREE_STEP_LIMITS };
 import { PositionGroupHeader, type GroupNewChatTarget } from '../components/PositionGroupHeader';
-import { mergeSessionUniverse, sortSessions } from '../components/sessionTree';
+import { computeSessionSortData, mergeSessionUniverse, sortSessionsWithData } from '../components/sessionTree';
 import { baseName } from '@shared/format';
 import { compareRaceViewModelPriority, isRaceViewModelDismissed } from '@shared/raceViewModel';
 import { isKnownEngineId } from '@shared/types';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
-import { SwipeRail } from '../components/SwipeRail';
 import { InterruptedTasksCard } from '../components/InterruptedTasksCard';
-import { HomeRaceBatchResumeChip, HomeRaceResumeChip } from '../components/HomeRaceResumeChip';
+import { HomeRaceNoticeCard } from '../components/HomeRaceNoticeCard';
 import { selectInterruptedCronRuns, useInterruptedStoreVersion } from '../store/interruptedTasks';
 import { type WorkspaceRef } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
-import { PlanetOrbit } from '../components/PlanetOrbit';
 import { SearchSheet } from '../components/SearchSheet';
 import { canAdoptMobileSearch } from '@shared/searchReturn';
 import { useSearchReturnStore } from '../services/searchReturn';
@@ -43,14 +41,13 @@ import {
   PINNED_GROUP_KEY,
   readStoredCollapsed,
   readStoredGroupSteps,
-  stageLabelForRace,
   writeStoredCollapsed,
   writeStoredGroupSteps,
 } from './homeHelpers';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { HomeConnectState } from '../components/ConnectionRecoveryCard';
 import { Sheet } from '../components/Sheet';
-import { HomeFilterSheet, useHomeFilterPrefs } from '../components/HomeFilterSheet';
+import { DEFAULT_HOME_SORT, HomeFilterSheet, useHomeFilterPrefs } from '../components/HomeFilterSheet';
 import { starPath, BrandHero } from '../components/BrandHero';
 import { BrandMark } from '../components/BrandMark';
 import { Ic } from '../components/TurnParts';
@@ -149,10 +146,6 @@ export default function HomePage(): JSX.Element {
   }, [activeHomeRaces, raceNoticeDismissed]);
 
   const activeHomeRace = visibleHomeRaces[0];
-  const homeRaceNotice = activeHomeRace ?? null;
-
-  // 多赛马手风琴展开状态（默认收起，多场聚合展示；用户可点按展开/收起）
-  const [racesExpanded, setRacesExpanded] = useState(false);
 
   const {
     dismissing: dismissingRaceNotice,
@@ -278,7 +271,7 @@ export default function HomePage(): JSX.Element {
     const snapshot = useSearchReturnStore.getState().snapshot;
     return canAdoptMobileSearch(snapshot, 'mobile-home', history.state);
   });
-  // 首页会话整理：按项目分组 + 排序（默认与桌面侧栏一致：项目分组、最近更新）
+  // 首页会话整理：按项目分组 + 排序（默认与桌面侧栏一致：项目分组、进行中优先）
   // 初始值从 localStorage 恢复，用户选择后写回，下次进入首页保持同一视图偏好。
   const {
     groupByProject,
@@ -723,9 +716,13 @@ export default function HomePage(): JSX.Element {
     () => mergeMobileXAgentSignals(digests, xagentLiveSignals),
     [digests, xagentLiveSignals],
   );
+  const sortData = useMemo(
+    () => computeSessionSortData(treeUniverse, dispatching, hostRaceActiveAt, undefined, xagentSignals, activities),
+    [treeUniverse, dispatching, hostRaceActiveAt, xagentSignals, activities],
+  );
   const visible = useMemo(
-    () => sortSessions(sessions, sortKey, dispatching, treeUniverse, hostRaceActiveAt, undefined, xagentSignals, activities),
-    [sessions, sortKey, dispatching, treeUniverse, hostRaceActiveAt, xagentSignals, activities],
+    () => sortSessionsWithData(sessions, sortKey, sortData),
+    [sessions, sortKey, sortData],
   );
   // 运行中的对话应该不受默认展示的对话数量限制：只认共享裁决的
   // isRunning / isAwaiting / isInterrupted；error/starting/idle 不豁免。
@@ -760,9 +757,10 @@ export default function HomePage(): JSX.Element {
             sortKey,
             t('groupChatLabel'),
             hideEmptyGroups ? undefined : treeUniverse,
+            sortData,
           )
         : [],
-    [regularSessions, workspaces, groupByProject, sortKey, isZh, hideEmptyGroups, treeUniverse],
+    [regularSessions, workspaces, groupByProject, sortKey, isZh, hideEmptyGroups, treeUniverse, sortData],
   );
   // 展开阶段落盘（PWA 生命周期记忆）：进会话再返回时组内已展开到哪一档原样恢复。
   useEffect(() => {
@@ -842,7 +840,7 @@ export default function HomePage(): JSX.Element {
     </div>
   );
   // 非默认排序、切到平铺、关闭隐藏空组或开启仅看待合流视为筛选生效。
-  const filterActive = sortKey !== 'updatedAt' || !groupByProject || pendingOnly || !hideEmptyGroups;
+  const filterActive = sortKey !== DEFAULT_HOME_SORT || !groupByProject || pendingOnly || !hideEmptyGroups;
   const [manualRefreshing, setManualRefreshing] = useState(false);
   /** 手动刷新：loading 持续到对账真实成功/失败才结束 —— 断线时先强制重连并
    *  等连接就绪（上限 15s）再拉数据，杜绝「只转一下就停」的假刷新。 */
@@ -954,242 +952,16 @@ export default function HomePage(): JSX.Element {
             <Empty text={t('noSessions')} />
           ) : (
             <>
-              {/* 活跃/待处理赛马专属条：
-                  1. 存在多场（>=2）活跃赛马时：手风琴聚合卡片，默认紧凑单行，点击展开全量列表；
-                  2. 仅 1 场活跃赛马时：保持单行直显，无多余层级；
-                  3. 均支持左滑隐藏（SwipeRail），签名机制保障新进展自愈重现。 */}
-              {visibleHomeRaces.length > 1 ? (() => {
-                // 单次遍历聚合头部所需全部计数（此前 4 次独立遍历同一数组）。
-                let runningCount = 0;
-                let awaitingCount = 0;
-                let failedCount = 0;
-                let interruptedCount = 0;
-                const resumableRaceIds: string[] = [];
-                for (const r of visibleHomeRaces) {
-                  if (r.error || r.needsAttention) failedCount += 1;
-                  else if (r.interrupted) interruptedCount += 1;
-                  if (r.canResumeDirectly) resumableRaceIds.push(r.id);
-                  if (r.awaitingDecision || r.awaitingFinalize) awaitingCount += 1;
-                  if (r.running) runningCount += 1;
-                }
-
-                return (
-                  <SwipeRail
-                    onDismiss={handleDismissAllVisibleRaces}
-                    onUndoDismiss={handleUndoDismissAllVisibleRaces}
-                    dismissToastText={t('raceNoticeDismissToast')}
-                    dismissing={dismissingAllVisibleRaces}
-                    className="rounded-[18px]"
-                    style={{
-                      background: 'color-mix(in srgb, var(--accent) 10%, var(--bg-panel))',
-                      border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)',
-                    }}
-                  >
-                    <div className="flex w-full flex-col">
-                      {/* 卡片头部（点击切换展开/收起；有可直接恢复赛马时右侧并列批量恢复胶囊） */}
-                      <div className="flex w-full items-center gap-1.5 pr-2.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            haptics.impact('light');
-                            setRacesExpanded(!racesExpanded);
-                          }}
-                          className="flex min-w-0 flex-1 items-center justify-between gap-2.5 py-2.5 pl-2.5 text-left transition active:opacity-90"
-                          aria-expanded={racesExpanded}
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            {/* 赛马图标圆片 */}
-                            <span
-                              className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
-                                runningCount > 0 ? 'ring-1 ring-accent/35 shadow-sm' : ''
-                              }`}
-                              style={{ background: 'color-mix(in srgb, var(--accent) 16%, var(--bg-panel))' }}
-                              aria-hidden
-                            >
-                              <span className="text-[14px] leading-none select-none">🏇</span>
-                              {runningCount > 0 ? (
-                                <PlanetOrbit targetSize={28} />
-                              ) : awaitingCount > 0 ? (
-                                <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-accent ring-1.5 ring-bg-panel animate-pulse" />
-                              ) : failedCount > 0 ? (
-                                <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
-                              ) : interruptedCount > 0 ? (
-                                <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
-                              ) : null}
-                            </span>
-
-                            {/* 头部标题与徽标：待决策（琥珀，最高优先）> 失败（红）> 打断（琥珀） */}
-                            <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                              <span className="text-[12.5px] font-semibold text-ink">
-                                {t('raceHomeMultiTitle', { n: visibleHomeRaces.length })}
-                              </span>
-                              {awaitingCount > 0 && (
-                                <span className="rounded-md bg-warn/15 px-1.5 py-0.5 text-[10.5px] font-medium text-warn animate-pulse">
-                                  {t('raceHomeMultiDecision', { n: awaitingCount })}
-                                </span>
-                              )}
-                              {awaitingCount === 0 && failedCount > 0 && (
-                                <span className="rounded-md bg-err/10 px-1.5 py-0.5 text-[10.5px] font-medium text-err">
-                                  {t('raceHomeMultiAttention', { n: failedCount })}
-                                </span>
-                              )}
-                              {awaitingCount === 0 && failedCount === 0 && interruptedCount > 0 && (
-                                <span className="rounded-md bg-warn/15 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
-                                  {t('raceHomeMultiAttention', { n: interruptedCount })}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-
-                          {/* 右侧展开/收起指示 */}
-                          <span className="flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-ink-faint">
-                            <span>{racesExpanded ? t('raceHomeCollapse') : t('raceHomeExpand')}</span>
-                            <ChevronDown
-                              size={13}
-                              className={`transition-transform duration-200 ${racesExpanded ? 'rotate-180' : ''}`}
-                            />
-                          </span>
-                        </button>
-                        <HomeRaceBatchResumeChip raceIds={resumableRaceIds} />
-                      </div>
-
-                      {/* 展开列表：CollapsibleGroup 0fr↔1fr 平滑动画。
-                          限高内滚：一是防长列表把下方会话区顶出视口，二是
-                          SwipeRail 离场动画（rail-row-out）首帧 max-height
-                          为 320px —— 卡片总高必须低于它，否则左滑隐藏时
-                          会先被钳到 320px 再收拢（高度跳变）。 */}
-                      <CollapsibleGroup open={racesExpanded}>
-                        <div className="no-scrollbar max-h-[232px] divide-y divide-line/30 overflow-y-auto overscroll-contain border-t border-line/25 px-1 pb-1 pt-0.5">
-                          {visibleHomeRaces.map((r) => {
-                            const isBusy = r.running;
-                            const label = stageLabelForRace(r, t);
-                            return (
-                              <div key={r.id} className="flex w-full items-center gap-1.5">
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    haptics.impact('light');
-                                    location.hash = `#race/${r.id}`;
-                                  }}
-                                  className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition active:bg-bg-hover/60"
-                                >
-                                  <div className="flex min-w-0 flex-1 items-center gap-2">
-                                    {/* 单项状态指示 */}
-                                    <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                                      {isBusy ? (
-                                        <BrandSpinner size={12} color="var(--accent)" />
-                                      ) : r.awaitingDecision || r.awaitingFinalize ? (
-                                        <span className="h-2 w-2 rounded-full bg-accent animate-pulse" />
-                                      ) : r.error || r.needsAttention ? (
-                                        <span className="h-2 w-2 rounded-full bg-err" />
-                                      ) : r.interrupted ? (
-                                        <span className="h-2 w-2 rounded-full bg-warn" />
-                                      ) : (
-                                        <span className="h-1.5 w-1.5 rounded-full bg-line" />
-                                      )}
-                                    </span>
-                                    <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">
-                                      {r.prompt}
-                                    </span>
-                                  </div>
-                                  <span
-                                    className={`flex shrink-0 items-center gap-0.5 text-[11px] font-semibold ${
-                                      r.awaitingDecision || r.awaitingFinalize ? 'text-warn' : 'text-accent'
-                                    }`}
-                                  >
-                                    <span>{label}</span>
-                                    <ArrowUpRight size={11} className="opacity-75" />
-                                  </span>
-                                </button>
-                                {r.canResumeDirectly && (
-                                  <div className="pr-1.5 shrink-0">
-                                    <HomeRaceResumeChip raceId={r.id} />
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </CollapsibleGroup>
-                    </div>
-                  </SwipeRail>
-                );
-              })() : homeRaceNotice ? (() => {
-                const raceBusy = homeRaceNotice.running;
-                const stageLabel = stageLabelForRace(homeRaceNotice, t);
-
-                return (
-                  <SwipeRail
-                    onDismiss={handleDismissRaceNotice}
-                    onUndoDismiss={handleUndoRaceNoticeDismiss}
-                    dismissToastText={t('raceNoticeDismissToast')}
-                    dismissing={dismissingRaceNotice}
-                    className="rounded-[18px]"
-                    style={{
-                      background: 'color-mix(in srgb, var(--accent) 10%, var(--bg-panel))',
-                      border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)',
-                    }}
-                  >
-                  {(() => {
-                    const mainBtn = (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          haptics.impact('light');
-                          location.hash = `#race/${homeRaceNotice.id}`;
-                        }}
-                        className={homeRaceNotice.canResumeDirectly
-                          ? 'flex min-w-0 flex-1 items-center justify-between gap-2 text-left transition active:opacity-90'
-                          : 'flex w-full items-center justify-between gap-2.5 p-2.5 text-left transition active:opacity-90'}
-                      >
-                        <div className="flex min-w-0 flex-1 items-center gap-2">
-                          {/* 赛马图标圆片：执行态外圈行星引力星轨公转绕转 */}
-                          <span
-                            className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
-                              raceBusy ? 'ring-1 ring-accent/35 shadow-sm' : ''
-                            }`}
-                            style={{ background: 'color-mix(in srgb, var(--accent) 16%, var(--bg-panel))' }}
-                            aria-hidden
-                          >
-                            <span className="text-[14px] leading-none select-none">🏇</span>
-                            {raceBusy ? (
-                              <PlanetOrbit targetSize={28} />
-                            ) : homeRaceNotice.error || homeRaceNotice.needsAttention ? (
-                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
-                            ) : homeRaceNotice.interrupted ? (
-                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
-                            ) : homeRaceNotice.awaitingDecision || homeRaceNotice.awaitingFinalize ? (
-                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-accent ring-1.5 ring-bg-panel animate-pulse" />
-                            ) : null}
-                          </span>
-
-                          {/* 赛马任务标题：居中独占主要横向视口 */}
-                          <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">
-                            {homeRaceNotice.prompt}
-                          </span>
-                        </div>
-
-                        {/* 右侧环节名：精炼呈现当前环节并保留直达箭头 */}
-                        <span className="flex shrink-0 items-center gap-0.5 text-[11.5px] font-semibold text-accent">
-                          <span>{stageLabel}</span>
-                          <ArrowUpRight size={12} className="opacity-75" />
-                        </span>
-                      </button>
-                    );
-                    if (homeRaceNotice.canResumeDirectly) {
-                      return (
-                        <div className="flex w-full items-center gap-2 p-2.5">
-                          {mainBtn}
-                          <HomeRaceResumeChip raceId={homeRaceNotice.id} />
-                        </div>
-                      );
-                    }
-                    return mainBtn;
-                  })()}
-                  </SwipeRail>
-                );
-              })() : null}
+              {/* 活跃/待处理赛马专属条：单场直达，多场默认聚合收起、点击原地展开，均支持左滑隐藏，签名机制保障新进展自愈重现。 */}
+              <HomeRaceNoticeCard
+                races={visibleHomeRaces}
+                dismissingMulti={dismissingAllVisibleRaces}
+                onDismissMulti={handleDismissAllVisibleRaces}
+                onUndoDismissMulti={handleUndoDismissAllVisibleRaces}
+                dismissingSingle={dismissingRaceNotice}
+                onDismissSingle={handleDismissRaceNotice}
+                onUndoDismissSingle={handleUndoRaceNoticeDismiss}
+              />
               {/* 待审批动态提醒卡片：有待审批或待提问时在会话列表最顶部自然浮现 */}
               {approvals.length > 0 && (
                 <div
@@ -1562,7 +1334,7 @@ export default function HomePage(): JSX.Element {
         filterActive={filterActive}
         onReset={() => {
           setGroupByProject(true);
-          setSortKey('updatedAt');
+          setSortKey(DEFAULT_HOME_SORT);
           setPendingOnly(false);
           setHideEmptyGroups(true);
         }}

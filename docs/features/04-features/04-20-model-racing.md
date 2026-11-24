@@ -1,5 +1,5 @@
 # 4.20 大模型赛马（竞争式规划工作流，DAG 编排）
-- **宿主赛马聚合唯一真源与相位语义（2026-11-25，功能设计遗漏收口，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目 · 契约 681）**：
+- **宿主赛马聚合唯一真源与相位语义（2026-11-25，功能设计遗漏收口，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目 · 契约 684）**：
   - **判据**：宿主赛马聚合此前有三套副本 —— 桌面 `sidebarModel.hostRaceState`、手机 `RaceStatusPill.mobileRaceHintForSession` / `raceHostSignals`、主进程萌宠完全不读赛马；三者对 `interrupted` / `judging` 初审 / 多场并存的相位判定各不相同。属「赛马只规划了单场展示，未规划宿主级正交事实与跨端聚合真源」的功能设计遗漏。
   - **① 三端一套聚合（`src/shared/sessionActivity.ts`）** —— `summarizeHostRaces(list)` 输出正交位 `hasRace` / `hasAwaiting` / `hasRunning` / `hasInterrupted` / `active` + 展示相位 `phase` + `latestId` / `latestActive`；`indexRacesByHost`（保留调用点完整模型类型）、`collectHostRaceActiveAt`（仅顶层排序用）、`encode/parseHostRaceStatusSignature`（低频签名）同批落地。桌面 `hostRaceState`、手机 `mobileRaceHintForSession` / `raceHostSignals` 均降为薄委托或一行 re-export，公开符号零破坏；主进程萌宠、远程归档闸口与双端自动任务 / 侧栏 / 首页共享同一份。
   - **② 相位口径** —— AI 初审执行中的 `judging` 没有 awaiting 位 → 落进 `hasRunning`（星轨常亮）；只有 `awaitingDecision` / `awaitingFinalize` 进 `hasAwaiting`；`phase` 优先级 `awaiting > running > interrupted > null`；`active = hasRunning || hasAwaiting`（被打断不算 active，宿主仍可归档）。
@@ -22,7 +22,7 @@
   - **验证**：`src/main/race/RaceOrchestrator.dropSession.test.ts` 11 例全绿（含走真 `runTurn` 的集成用例锁住「**reject 而非 resolve**」语义、`preJudge` 槽位摘除），含契约 203 可失败性反向自检（把 wake 改为 `resolve('')` / 去掉 `preJudge` / 去掉存活校验，各自精确转红）。
 - **定位与铁律**：重要任务的多模型竞争式规划（烧 token 换方案质量）；每个角色 = 真实独立引擎会话（RaceGroup 编排层，非特殊会话）；**只有执行者写盘**（codex/opencode/omp 只读角色走 plan 沙箱；kimi 无只读模式 → 强制 auto 自动批准（防泳道无审批区的死锁）+ READONLY_GUARD 提示词护栏兑底）；收敛后角色会话“毕业”为普通会话可继续使用
 - **角色档位两轴表达（2026-08-12 两轴正交收口）**：`resolveRoleMode(role, cfg)` 返回 `{permissionMode, planMode}` 两轴——只读角色（racerA/B/preJudge/judge）用 `{permissionMode:'default', planMode:true}` 表达只读意图（codex/opencode/omp/claude）；kimi 无真 plan、维持 `{permissionMode:'auto', planMode:false}`（泛化审批兜底）+ 提示词护栏；builder 覆盖为 `{permissionMode:'auto', planMode:false}`；旧配置 `permissionMode:'plan'` 字符串兼容翻译为 `default + planMode:true`；显式覆盖时两轴各自生效
-- **完整流程**：双/三选手盲跑并行规划（互不可见）→ 交叉反驳（单轮对称，方案冻结不改稿）→ 裁判（两道人工关口）→ 执行者实施 → 独立审计 → 修复回环（≤maxRepairRounds=3；执行者每轮先 `REPAIR_DECISION` 表态，全部拒绝即停等人工；超限终止未交付）
+- **完整流程**：双/三选手盲跑并行规划（互不可见）→ 交叉反驳（单轮对称，方案冻结不改稿）→ 裁判（两道人工关口）→ 执行者实施 → 独立审计 → 修复回环（≤maxRepairRounds=5，2026-11-24 起缺省；执行者每轮先 `REPAIR_DECISION` 表态，全部拒绝即停等人工；超限终止未交付）
 - **★ 审计摘要宽召回与「未交卷」闸（2026-09-26，功能设计遗漏收口）**：一场真实赛马跑完全程却以「未交付」终止（`repairRound:3/maxRepairRounds:3`），审计连续 4 轮 FAIL 耗尽修复配额，两处设计遗漏叠加：
   - **① 审计摘要宽召回（`ChangeTracker.auditList`）** —— 根因：审计输入的【改动摘要】四轮**逐字节相同**、恒为 2 个文件，而 Builder 实际写了 +791 行。机制：`scanTurnEnd` 的兜底归因链里 `ledgeredByOther`（查 touched/accepted/turns 三账、**不问时间窗**）让共享 cwd 下的后来者恒被否决 → `mine=[]` → 连回合记录都不落 → `changesDigest`（只取 Builder 自己台账）永远残缺 → 审计对缺失主体的证据判 FAIL。修法：**归因分双轨** —— 回退轨口径一字不动（宁缺毋滥，错挂会让 revert 误伤别会话文件），新增独立 `SessionState.auditTurns`（**不进 `turns` 索引、不参与 MAX_TURNS 淘汰、不参与 undo/revert**）记录「本回合工具窗口内确有变更、但归属被别会话台账否决」的文件；`auditList()` = `list()` 原样打底 + 仅对未覆盖的 audit-only 文件补条目（保证与保守口径零分歧：accepted 冻结统计与 ✓ 渲染、isForeign 过滤时机、顺序全部保真）。`changesDigest` 改走 `auditList`，宽召回时在摘要末尾追加**归属存疑注记（带补入条数）**交审计员对照方案核实，不让摘要冒充铁证。
   - **② 「未交卷」审计不烧修复配额（`parseAuditVerdict.hasVerdict` + `runAuditing` 可执行性闸）** —— 根因：auditor 第 3 回合查到一半就 `end_turn`，最后一段正文只剩 74 字符且**无 `VERDICT:` 行** → `parseAuditVerdict` 返回 `passed=false, issues=[]`（均为解析缺省值而非审计结论）→ 旧实现直接落盘并 `runRepair([])`，`repairPrompt([])` 生成零条目修复指令，**烧掉最后一个修复配额**（审计已发现的真问题再无轮次可修）。修法：`parseAuditVerdict` 增 `hasVerdict`（有裁决行或关键词 PASS 命中）；`runAuditing` 加可执行性闸 `actionable = passed || issues.length > 0`，不可执行 → **不落 `g.audit`、不发 `race.audit`、不推进阶段、不消耗 `repairRound`**，整体重审（上限 `MAX_AUDIT_ATTEMPTS=2`，复用同一审计会话保留部分核查上下文）；连续不可执行 → 抛 `AUDIT_STALL_FLAG` 走 `safe()` 的「待人工介入」分支（**必须落 `g.error`** 而非只发瞬态事件 —— 手机端错误横幅与「调整选手/重试当前阶段」按钮全部由投影字段 `g.error` 驱动，只发事件会让移动端停在永远转圈的「审计中」且无入口）。`auditPrompt` 补合同告知：无法完成核查也必须输出裁决行，无裁决行视为未交卷整体重审。**配额语义随之明确**：`repairRound += 1` 位置不变，但闸口保证 `runRepair` 只在 `issues.length > 0` 时可达 —— 实际含义变为「只对携带真实编号条目的修复指令计数」。
@@ -110,7 +110,7 @@
   - **⑥ 编译断点修复（纯代码 bug）** —— 补回 `openBuilderSession`（刷新会话列表后打开执行会话）、done 分支不可能的 `stage === 'auditing'` 判断改为 `race.audit`。
   - **验证** —— `npm run typecheck` 双配置通过；`RaceView.auditCard.test.tsx` 新增六用例全过（done 通过单行 / done 未通过占位 + 放大 + Esc / done body 缺省退化 issues / dock 等待态 / full 回看态 / onClose 同 ArtifactZoom 遮罩透明空白关闭）。
 - **★ 修复回环支线 + 逐轮台账 + 逐轮回看（2026-09-26，交互设计收口）**：用户反馈「修复回环属于哪个环节？点『执行者』和『审计』都不是，这个交互有问题」——修复回环此前**没有任何专属视觉承载**：`RACE_STAGE_ORDER` 里根本没有 `repairing`（它是审计失败后的回环分支），于是 UI 在四处各自「借位」表达且口径不一 —— 脉冲高亮落在**执行**节点（`activeIndex('repairing')=3`）、「⟲ 修复第 n 轮」红字挂在**审计**节点下方（看着像审计的子状态）、顶栏阶段标签写「修复回环」、统计卡单列一行。原型 `race-prototype.html` 本来画了一条虚线回环弧（`loop-path`，审计→执行），实现时只留了文字、弧线丢了，那行红字因此失去归属说明。更实的问题是**修复期间点「执行」节点**：`viewStage='building'` 被判为「回看」→ 主区换成只读（横幅说「仍在后台按实际进度继续」），但回看环判定是 `viewIdx !== active` 而 repairing 下两者相等 → 电路上零反馈；`BuilderSection` 回看时 `running=false` 又让 `RaceLane` 按 `!running` 兜底翻成**已冲线 🏁**，与横幅自相矛盾；且这个「回看」**永不自动退出**（自动归位只在 `viewStage === race.stage` 时触发，而 `'building'` 永不等于 `'repairing'`/`'done'`），赛马收官后仍卡在只读态看不到完成页。属「修复回环未按『审计⇄执行的有界往复』建模、逐轮明细只留最后一轮」的功能设计遗漏。落地：
-  - **① 回环支线（`RaceCircuit.tsx`）** —— 六节点下方、执行与审计两节点中心之间画一条**虚线 U 形弧**（`calc` 定位 + `border-dashed`，不测量、不挂 ResizeObserver）。**几何口径**：桌面节点行不是六等分（前 5 个 `flex-1` + 末位 `flex-none w-16` = 64px），故单格宽 = `(100% − 64px) / 5`，弧左 = `calc((100% - 64px) * 0.7)`、弧宽 = `calc((100% - 64px) * 0.2)` —— 按 1/6 等分近似会整体右偏约半格（实测 1024 宽窗口下偏 21px）；手机端 `RacePage` 用的是 `grid-cols-6` 真等分，那边才用 1/6（58.33% / 16.67%），**两端几何不同源**。轮次标注**从审计节点搬到弧线中央**（归属修正）；三态：无回环不渲染（与引入前逐像素一致）/ live 回环（err 色 + 呼吸动画）/ 已收场（muted 静态 + 结局后缀「· 后通过」/「· 未通过」）。**审计节点新增「回环态」**：repairing 期间它此前落在「未激活且未完成」的灰档，看着像没跑过，实际是跑过且判了 FAIL —— 改 err 边框 + 🛡（不打勾、不脉冲）。
+  - **① 回环支线（`RaceCircuit.tsx`）** —— 六节点下方、执行与审计两节点中心之间画一条**虚线 U 形弧**（`calc` 定位 + `border-dashed`，不测量、不挂 ResizeObserver）。**几何口径**：桌面节点行不是六等分（前 5 个 `flex-1` + 末位 `flex-none w-16` = 64px），故单格宽 = `S = (100% − 64px) / 5`，而每格内的图标簇靠左 `w-16`（64px）、右侧余量留给横向连线 ⇒ **圆心 = `i × S + 32px`**；**几何定稿（2026-11-24，见文末「修复回环支线端点对齐图标中心」小节）**：弧左 = `calc((100% - 64px) * 0.6 + 31.5px)`、弧宽 = `calc((100% - 64px) * 0.2 + 1px)` —— `0.6 / 0.8 × S + 32px` 正是执行（i=3）与审计（i=4）的圆心，`31.5px` / `+1px` 是 1px 边框按 `borderWidth / 2` 内缩，使**描边中线**落在圆心；此前按「两节点正中间」估成 `0.7 × S` 会让两端整体右偏约半格。按 1/6 等分近似同样会整体右偏半格（实测 1024 宽窗口下偏 21px）；手机端 `RacePage` 用的是 `grid-cols-6` 真等分，那边才用 1/6（58.33% / 16.67%），**两端几何不同源**。轮次标注**从审计节点搬到弧线中央**（归属修正）；三态：无回环不渲染（与引入前逐像素一致）/ live 回环（err 色 + 呼吸动画）/ 已收场（muted 静态 + 结局后缀「· 后通过」/「· 未通过」）。**审计节点新增「回环态」**：repairing 期间它此前落在「未激活且未完成」的灰档，看着像没跑过，实际是跑过且判了 FAIL —— 改 err 边框 + 🛡（不打勾、不脉冲）。
   - **② 节点可点契约修正** —— 新增「**当前进行中的节点不可点回看**」（点了会立刻被判成回看，横幅说只读而内容是现场）；回看环只在真回看时画（此前 done 态点「统计」会出现有环无回看）。
   - **③ 逐轮台账（`RaceGroup.repairHistory: RaceRepairRound[]`）** —— 每轮落一条：`trigger`（打回它的那份 FAIL，n=1 即初次审计）/ `decision`（表态原档）/ `builderMessageId`（该轮修复在 builder 会话的消息锚点，回看切区间用）/ `outcome`（该轮修完后的重审结论）/ `startedAt`·`endedAt`。`parseRepairDecision` 返回值从 `{rejectedAll}` 扩为带 `decision` 原档（控制流仍只看 `rejectedAll`，但 UI 要如实区分「全同意」与「压根没表态」——后者显示成「已同意」会误导）；顺手把裁决行正则的冒号放宽为半角/全角（与 `VERDICT_LINE` 同口径，此前只认半角会把 `REPAIR_DECISION：ACCEPT_ALL` 误判成未表态）。新增 `race.repair` 事件（**整表替换**：逐字段增量会让渲染层重复实现一遍合并规则）；`RaceSessionHost.prompt` 增 `echoMessageId` 透传（回显气泡 id 预生成交给 host，锚点才能对上；重试分支不传 —— 同 id 二次到达会落成两条同 id 消息）。
   - **④ 逐轮回看（`RepairRoundView`）** —— 点弧线进只读回看：轮次 pager（多轮才出，单轮退化为一行说明）+ 该轮执行者泳道（`RaceLane` 新增 `anchorMessageId`，按 `@shared/raceTranscript.sliceRepairRound` 切出「锚点起、下一条用户消息前」的区间；锚点缺失退化整条泳道）+ 触发该轮的审计报告全文（台账优先，非最新审计）。只读：不渲染人工放行按钮（放行是「对当前」的动作，只留现场）。台账缺失的存量赛马如实显示「无逐轮台账」并兜底展示最新那份。
@@ -542,7 +542,7 @@
 
 **② 主进程投影与写链（`src/main/remote/settingsProjection.ts` / `src/main/remote/rpcHandler.ts`）**：新增 `toRemoteRaceDefaults` 单一投影 —— 只下发公开四字段（`enableRacerC` / `defaultPreJudgeMode` / `defaultDesignateStrategy` / `roles`）与已知角色的 `engine` / `modelId` / `effort`，桌面专有开关绝不外发；`race.defaults`（发令面板预填）与 `PublicSettings.race`（设置页读）改为**共用这一个函数**，消除两处各写一套角色映射的漂移面。写链复用既有 `settings.update → SettingsStore.set → broadcastSettings`：`sanitizeRemotePublicPatch` 先合并出完整 `RaceSettings` 再落盘（`SettingsStore.set` 对 `race` 是整体替换，不先合并就会冲掉未投影字段），落库后广播桌面渲染层与其它在线手机，双端实时一致。
 
-**③ 手机端协议与面板（`mobile/src/rpc/protocol.ts` / `mobile/src/pages/SettingsPage.tsx` / `mobile/src/components/RaceSettingsPanel.tsx`）**：协议侧新增 `PublicSettings.race?`（旧桌面未下发时为 undefined）与 `PublicRaceSettingsPatch`（按角色 / 字段部分更新；`PublicSettingsPatch` 把 `race` 整表 Omit 后单独声明，杜绝手机端整表回写）。设置页在「引擎」之后新增「赛马」分类；面板分两块 —— **参赛阵容**（默认启用选手 C 开关 / AI 初审默认模式四档 Segmented / designate 模式下的默认采纳策略选择器，候选 A/B/C 随 C 开关增减）与**各角色默认**（选手 A/B/C、裁判、执行者、审计各一行「引擎 / 模型 / 思考深度」三列选择器；初审模式为「仅建议 / 全自动」时追加初审角色行）。每个角色只发最小 patch（如 `{ race: { roles: { racerA: { modelId, effort: '' } } } }`），切引擎同时清空旧模型与档位、切模型重置档位；本地乐观更新按角色深合并，服务端回包与 `settings.updated` 为权威对账。模型候选后续按 [§4.337](04-337-model-list-unified-reuse.md) 统一走 `@shared/modelCatalog`（provider 组头 + 短名 + 当前值哨兵），与对话内抽屉、赛马发令 / 调整同形。
+**③ 手机端协议与面板（`mobile/src/rpc/protocol.ts` / `mobile/src/pages/SettingsPage.tsx` / `mobile/src/components/RaceSettingsPanel.tsx`）**：协议侧新增 `PublicSettings.race?`（旧桌面未下发时为 undefined）与 `PublicRaceSettingsPatch`（按角色 / 字段部分更新；`PublicSettingsPatch` 把 `race` 整表 Omit 后单独声明，杜绝手机端整表回写）。设置页在「引擎」之后新增「赛马」分类；面板分两块 —— **参赛阵容**（默认启用选手 C 开关 / AI 初审默认模式四档 Segmented / designate 模式下的默认采纳策略选择器，候选 A/B/C 随 C 开关增减）与**各角色默认**（选手 A/B/C、裁判、执行者、审计各一行「引擎 / 模型 / 思考深度」三列选择器；初审模式为「仅建议 / 全自动」时追加初审角色行。**结构顺序已于 2026-11-25 对齐发令面板**：各角色默认 + 「默认启用第三选手（选手 C）」在前、AI 初审在后，契约 672，详见本文「设置 → 赛马」顺序对齐小节）。每个角色只发最小 patch（如 `{ race: { roles: { racerA: { modelId, effort: '' } } } }`），切引擎同时清空旧模型与档位、切模型重置档位；本地乐观更新按角色深合并，服务端回包与 `settings.updated` 为权威对账。模型候选后续按 [§4.337](04-337-model-list-unified-reuse.md) 统一走 `@shared/modelCatalog`（provider 组头 + 短名 + 当前值哨兵），与对话内抽屉、赛马发令 / 调整同形。
 
 **④ 边界与容错**：模型目录加载失败显式报错并可重试（旧实现静默吞掉会让下拉只剩「跟随引擎默认」、用户侧是「改了没反应」）；旧桌面未下发 `race` 时整块只读（复用 `mvReadOnly` 文案），不渲染任何可写控件；未安装引擎标注「（未安装）」并禁用；冻结引擎（antigravity）既有值只读展示、不进其它角色的新候选，服务端对冻结角色的远程写入整包拒绝（不因新设置面给冻结引擎新增配置能力）。
 
@@ -788,7 +788,7 @@
 - **② 打断态运行判据（`src/shared/raceMemberStatus.ts` 的 `isRaceRoleLiveBusy`）** —— `starting`/`running`/`awaiting` 恒判忙（应用重启会把历史会话重置为 `closed`，三态只可能来自本进程真实在飞的回合），`interrupted` 只收束「未水合 / 已关闭 / 空闲 + 后台残余」；`raceMemberStatus` 改为委托该判据。双端消费：桌面 `RaceLane`、`RacePitWall`、`RaceView`（审计卡头与内嵌泳道同口径）、双端 `RaceStatusPill`、手机 `RacePage` 角色卡与 `RaceLaneSheet` 抽屉头；`RaceLane` 的收笔宽限窗叠加 `!raceInterrupted`。桌面打断态一律收起 `💬` 补充指令（与 `RaceOrchestrator.sendSteering` 及手机端同口径，契约 422），审计卡 `LaneZoom` 绑 `laneZoomable` 并在离开 `auditing` 时自动关闭、恒传 `finished={false}`（契约 591）。
 - **③ 编排器在飞判据收口（`RaceOrchestrator.ts` / `RaceManager.ts`）** —— `RaceSessionHost` 新增可选 `isSessionBusy`，`RaceManager.isSessionBusy` = 会话忙 ∪ `awaitingBgDrain`；编排器统一走 `isRoleSessionBusy`（`pendingTurns` ∪ `retryWaits` ∪ `host.isSessionBusy`），`stopRole` / `cancel` / `overrideAudit` / `updateRole`（含 `updateJudge`）全部改用它；`cancelTurn` 对「仅等 drain 且前台空闲」的会话直接摘挂起并按 `cancelled` 结算，绝不透传空转的 `sessions.cancel`。另补三处防呆：`finish()` 幂等（`done` 只放行 `undelivered → overridden` 这一次人工放行翻案）、`runBuilding`/`runAuditing`/`runRepair` 跨 `await` 的 `stale(g, myGen)` 代次守卫、`resume` 的 `busyStageSession` 守卫（角色仍在飞时保留 `interrupted` 与 `stageAt` 并提示先停止，不再清计时表）。
 - **④ 审计问题抽取正则（`src/main/race/racePrompts.ts`）** —— 抽出 `AUDIT_ISSUE_LIST_LINE` / `AUDIT_ISSUE_MARKER_HEAD` / `AUDIT_ISSUE_SECONDARY_BULLET` 三条同源正则：`-`/`*`/`+` 与 `1.`/`1)` 后必须紧跟空白（不吃 `**加粗**`、不把 `0.1ms` / `1.5倍` 当编号），`•`/`·` 与 `1、` 保留零空白兼容；兜底模式与剥符号共用同一组正则，杜绝「判定一套、剥离另一套」。
-- **⑤ 费率与费用展示（`src/main/usage/pricing.ts` / `RaceManager.estimateTurnCost` / `raceStatsTracker.ts` / `src/shared/race.ts` / 双端 `RaceStatsCard`）** —— 内置费率表补 `gemini-4-carbon`（2 / 10 / 0.1 USD/M），并让 `queryVariants` 把 `gemini-pro-orchestrator` 映射到它（**不在表里再登记一条同名行**，否则设置页重复展示、且用户/在线覆盖 `gemini-4-carbon` 时会被静态行短路）；`estimateTurnCost` 改为返回 `{ costUsd, costPartial }`：`usage.byModel` 逐段按「原样分段（含网关定制价）→ 归一裸名」查价累加，有正耗分段未命中即标 `costPartial`，`byModel` 全是零 token 分段时回退单模型口径；`RaceStatsTracker.bump` 保留 `costUsd: undefined` 语义（不再把 `undefined + undefined` 折成 `0`）并汇总 `costPartial`；`@shared/race` 新增 `formatRaceStatsCost`（未计价 / 0 值 → `—`，部分计价 → `≥` 前缀，含 `≥<$0.01`）与 `resolveRaceStats` 的正价汇总 + 历史「有 token 但 `costUsd: 0`」兼容判据，双端统计卡共用同一出口；手机统计卡费用列 44px → 56px（防 `≥¥88.56` / `≥$12.34` 挤进相邻列）。
+- **⑤ 费率与费用展示（`src/main/usage/pricing.ts` / `RaceManager.estimateTurnCost` / `raceStatsTracker.ts` / `src/shared/race.ts` / 双端 `RaceStatsCard`）** —— 内置费率表补 `gemini-4-carbon`（2 / 10 / 0.1 USD/M），并让 `queryVariants` 把 `gemini-pro-orchestrator` 映射到它（**不在表里再登记一条同名行**，否则设置页重复展示、且用户/在线覆盖 `gemini-4-carbon` 时会被静态行短路）；`estimateTurnCost` 改为返回 `{ costUsd, costPartial }`：`usage.byModel` 逐段按「原样分段（含网关定制价）→ 归一裸名」查价累加，有正耗分段未命中即标 `costPartial`，`byModel` 全是零 token 分段时回退单模型口径（**2026-11-24 更新**：该出口已收敛到 `computePricedRowSegments` 统一算术并放行残差 `byModel` —— 残差归主模型、`contextUsed` 只作用于主模型段，见本文件 2026-11-24「赛马角色回合费用按模型分账修正」小节与契约 663；上述逐段累加语义仅在「分段即全量」时等价）；`RaceStatsTracker.bump` 保留 `costUsd: undefined` 语义（不再把 `undefined + undefined` 折成 `0`）并汇总 `costPartial`；`@shared/race` 新增 `formatRaceStatsCost`（未计价 / 0 值 → `—`，部分计价 → `≥` 前缀，含 `≥<$0.01`）与 `resolveRaceStats` 的正价汇总 + 历史「有 token 但 `costUsd: 0`」兼容判据，双端统计卡共用同一出口；手机统计卡费用列 44px → 56px（防 `≥¥88.56` / `≥$12.34` 挤进相邻列）。
 - **⑥ 投影缓存与内容戳（`src/main/remote/raceProjection.ts` / `rpcRaceHandlers.ts` / `messageStore.ts` / `SessionManager.ts`）** —— `roleMessageSummaryCache` 按 `SessionManager` 实例（`WeakMap` + epoch）+ LRU 512 缓存角色消息摘要，键为「载入前磁盘戳 / 载入后驻留戳」双签名 + `forkSeedCount`（`MessageStore` 淘汰回磁盘后仍能命中，无需重读）；`liveBusy` 时跳过生成期热路径 `sessionUsageCost` 但保留在飞计时走针；`rpcRaceHandlers` 统一经 `projectRace` 注入 `isAwaitingBgDrain`，`race.list` 单批复用 Claude 别名映射读取。配套修「淘汰窗口滑回旧戳」：`MessageStore` 暴露 `pendingEvictRev` 且 `stamp()` 覆盖 `pendingEvict`，`SessionManager.messageStampForRemote` 优先取常驻/在飞淘汰的权威 `rev`，冷态把 `.json` 与 `.journal.jsonl` 的 `mtimeMs:size` 一起纳入签名。
 - **⑦ 关键文件**：`src/main/infra/turnSettle.ts`、`src/shared/raceMemberStatus.ts`、`src/shared/race.ts`、`src/main/race/{RaceOrchestrator,RaceManager,racePrompts,raceStatsTracker}.ts`、`src/main/usage/pricing.ts`、`src/main/remote/{raceProjection,rpcRaceHandlers}.ts`、`src/main/engine/{messageStore,SessionManager}.ts`、`src/renderer/src/components/race/{RaceLane,RacePitWall,RaceView,RaceStatsCard}.tsx`、`mobile/src/components/{RaceStatsCard,RaceStatusPill,RaceLaneSheet}.tsx`、`mobile/src/pages/RacePage.tsx`。
 
@@ -836,5 +836,257 @@
 **待用户实测**：① 找一场处于 `repairing` / `judging` 且带错误横幅（含重启后的旧拦截报错）的赛马，点「继续 / 重试当前阶段」或改角色模型保存 → 双端横幅与「赛马需要处理」应即刻消失并回到正常进行中。② 人为压出「修复预算耗尽」终局 → 若后台执行者仍在跑应立即停转，且「人工放行」入口仍在。③ 执行者触发后台子代理等待超过 15 分钟仍未归零 → 应收束为打断待重试，而不是把半成品送审。
 
 **行为口诀**：**「恢复先清旧横幅；收官先收在飞人；drain 超时看后台，活着就打断不交卷」**。
+
+## 赛马插话（steer）等待送达与退回的双端可见性（2026-11-24 追加，契约 662）
+
+**诉求与判据**：用户报「赛马插话就提示已用 steer 排队但没发出去，之前也看不到等待队列。怎么设计页面和交互」，并裁定「行条放泳道底部、被退回的指令也放泳道底部、复用现有行条壳组件」。逐条落代码后确认是**三处功能设计遗漏**（只规划了投递动作，没规划投递后的在途态与失败态）：
+
+- **① 受理即报「已送达」** —— `applyRaceSendSteering` 只要适配器受理就返回 `steered`，`RaceLane` 随即弹「✓ 追加指令已送达」并清草稿、收输入框。但**受理 ≠ 引擎读到**：Kimi 一类不回传确认，回显要等当前工具结束才出现（契约 504），长工具期间用户完全看不到这条指令还在等待。
+- **② 等待期界面零痕迹** —— 赛马 steer 的 `messageId` 由主进程随机生成，渲染层手里没有这条记录；它也不进主对话 `chatStore.queues`（那个队列在回合结束后会自动把排队项当 prompt 发出，套到赛马上正好违反契约 422），于是无处可显示。
+- **③ 退回无人告知** —— 回合结束时仍未被读取的 steer 会发 `steer.cancelled`，泳道没有监听这一事件，指令静默丢失。
+
+**落地**：
+
+- **① 共享域与纯状态机（`src/shared/race.ts` / `raceReducer.ts` / `raceViewModel.ts`）** —— 新增 `RacePendingSteer`（`id` / `sessionId` / `text` / `attachmentCount` / 可选 `attachments` / `createdAt` / `elapsedMs` / `status: accepted | returned` / `returnReason: user | engine | stage-changed | halted` / `confirmable` / `cancellable`）与 `RaceSteerableRole = 'builder' | 'auditor'`。`RaceGroup.pendingSteers` 是**进程内瞬态**：`toPersistedRaceGroup` 与 `bgDrainSessions` / `roleAt` 同口径剔除，重启后不会复活一条假等待。reducer 新增 4 个迁移：`runtime.steerAccepted`（带 `replaceId` 原子替换被重发的退回项）/ `runtime.steerConsumed`（`user.echo` / `steer.confirmed` 命中即消，迟到回显也能命中）/ `runtime.steerReturned`（幂等翻 `returned`，已退回再退回是 noop）/ `runtime.steerDismissed`（**只允许删 `returned`**；在途项必须走真实撤回，不得直接丢弃）。并在 `stage.set` / `repair.openRound` / `halt.markInterrupted` / `finish` / `audit.override` / `role.sessionUnlinked` / 换会话退役等出口经 `returnAcceptedSteers` 把仍 `accepted` 的项按 `stage-changed` / `halted` 翻成 `returned`——「环节已经走了、指令还在等」不会永久挂着。事件新增 `race.steerPending`；VM 侧 `RaceRoleViewModel.pendingSteers` 对在飞 `accepted` 现算 `elapsedMs`（渲染层只负责每秒外推，口径不分裂），远程投影 `includeBodies=false` 时剥掉本机附件路径只留 `attachmentCount`；新增共享 `summarizeRaceSteerBadges`（`building` / `auditing` 的条数与是否含退回）供双端角标同源消费（R8）。
+- **② 主进程真源与对账（`raceRoleSupport.ts` / `RaceOrchestrator.ts` / `RaceManager.ts` / `app/raceControl.ts`）** —— `applyRaceSendSteering(..., opts{clientId, replaceSteerId})` 以 `messageId = clientId || nextId()` 投递；受理后登记 `accepted`，`confirmable` 由 `@shared/engineCapabilities` 的 `steerAck` 判定、`cancellable` 取会话能力位（**不硬编码引擎字面量**）；若该 id 的用户回显已同步落库（非确认引擎的同步 `user.echo`），直接不留假等待。新增 `cancelSteering` / `dismissSteering` / `getPendingSteerAttachments`：撤回只在引擎返回 `cancelled` 时翻 `returned(user)`，`consumed` / `unsupported` / `unknown` 一律保持原位（守住契约 446，不抢消、不伪造成功）。`RaceManager` 在域事件批处理**先于**「是否属于本赛马」过滤捕获 `user.echo`（→ `onSteerConsumed`）与 `steer.cancelled`（→ `onSteerReturned`），含刚切入 `done` 的迟到回显；`RaceSessionHost` 补 `steerCapabilities` / `hasMessageEcho` / `cancelSteer` 三个端口。**退回的指令绝不自动变成下一条 prompt**（契约 422），只给手动重发 / 编辑回填入口。
+- **③ 通道（IPC + 远程 RPC）** —— IPC 新增 `race:cancel-steering` / `race:dismiss-steering`，`raceSendSteering` 增第 5 参 `opts`，preload 一一对齐；RPC 新增 `race.cancelSteer` / `race.dismissSteer`，`race.steer` 增 `clientId` / `fromSteerId`（≤128 字符）；带 `fromSteerId` 且未附新文件时，服务端复用**已落盘**的附件路径（`mergedAttachments === undefined` 才不触发一次空落盘），重发受理后原子替换旧退回项。
+- **④ 桌面 UI（`race/RaceSteerRail.tsx` + `RaceLane` / `RaceView` / `RaceCircuit` + `usePasteImages.restorePaths`）** —— 新行条复用 `railRow` 的五槽行壳原语与 `CollapsibleGroup`（**不搬** `QueuePanel`：它绑定自动派发的 `chatStore.queues` 并自带拖拽排序 / 手动 steer / 回填主输入框，套到赛马会把两套互斥语义混进一个组件）：`sending` 转圈 / `accepted` 走针 + 状态文案（非确认引擎挂「工具结束后读取」Tip）+ 仅 `cancellable` 露出撤回（`consumed` 回提示但不删行）/ `returned` 琥珀底 + 退回原因 + 重发 / 编辑 / 移除。`RaceLane` 在内容区底部常驻该行条，**不受 `steerable` 限制**（停跑、阶段切换后仍可处理退回项），头部 💬 挂待送达 / 退回数字角标；`RaceCircuit` 在执行与审计节点右上角挂角标（含退回转琥珀色）；`AuditCard` 在阶段已走开时仍渲染只读行条。`usePasteImages` 新增 `restorePaths`，让「编辑退回项」能把已落盘附件一并回填。
+- **⑤ 移动端 UI（`mobile/src/components/RaceSteerRail.tsx` + `RaceLaneSheet` / `RacePage`）** —— 同一条语义、换成 `RailRow` 行壳原语（按压只用 `active:opacity-70`、不手抄行高、不在图标槽塞 spinner）；`RaceLaneSheet` 在抽屉底部挂行条与头部 💬 角标，编辑退回项且未重新附文件时给「沿用原 N 个附件」提示，撤回 / 移除 / 重发后 `refreshRaces()` 立即同步；`RacePage` 在赛道执行 / 审计节点挂角标，并在执行与审计角色卡内补「N 条待读取 / N 条已退回」微胶囊，不进抽屉也能发现退回的指令。
+- **⑥ 文案** —— `raceSteeringSent` / `raceLaneSteerSent` 由「已送达 / 已注入」改为「引擎已受理，等待读取」（如实口径：真正的送达信号是消息流里出现用户气泡）；新增 `raceSteerRailTitle` / `raceSteerWaitingCount` / `raceSteerAcceptedLabel` / `raceSteerAcceptedNonConfirmableTip` / `raceSteerReturnedLabel` 与各自原因文案 / `raceSteerResendAction` / `raceSteerEditAction` / `raceSteerDismissAction` / `raceCircuitSteerWaitingTip` / `raceCircuitSteerReturnedTip` / `raceRoleSteerWaiting` / `raceRoleSteerReturned` 等双端键。
+
+**验证**：改动覆盖共享域（`race.ts` / `raceReducer.ts` / `raceViewModel.ts` / `remote.ts` / `raceSnapshotSync.ts` / `ipc.ts`）、主进程（`raceRoleSupport.ts` / `RaceOrchestrator.ts` / `RaceManager.ts` / `raceViewModel.ts` / `app/raceControl.ts` / `sessionPort.ts` / `ipc/race.ipc.ts` / `preload`）、远程（`raceProjection.ts` / `rpcRaceHandlers.ts` / `rpcRaceRoutes.ts`）与双端 UI。定向 `npx vitest run src/main/race/RaceOrchestrator.steer.test.ts src/main/remote/rpcHandler.raceSteer.test.ts src/main/remote/rpcHandler.attachmentDocs.test.ts src/main/race/raceReducer.property.test.ts src/main/race/raceViewModel.test.ts src/main/app/appServices.test.ts src/renderer/src/components/race/RaceLane.test.tsx src/renderer/src/components/race/RaceCircuit.test.tsx src/renderer/src/components/race/RaceView.auditCard.test.tsx mobile/src/components/RaceLaneSheet.test.tsx test/conformance/rails.conformance.test.ts test/parity/raceViewModelCrossEnd.test.ts` → **12 文件 / 173 例全绿**（新增用例覆盖：受理登记与 `toPersistedRaceGroup` 不落盘、`user.echo` 消解、`steer.cancelled` 与阶段切换 / 停角色自动退回、撤回的 `cancelled` / `consumed` 双分支、只删退回项的 dismiss、`clientId` 入队与 `fromSteerId` 附件复用、桌面三态行条与诚实 toast、手机端抽屉底部行条与重发 / 编辑 / 移除）；`tsc` node / web / mobile / tests 四段 0 错误；`hooks-guard` / `check-reuse`（含 R8）/ `ui-guard` / `rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `arch-hub-guard` 与行条合规（`rails.conformance`）通过。按契约 417 **未跑全量**。
+
+**待用户实测**：① 桌面端在「执行 / 审计」回合进行中（最好让它跑一个长工具）发一条追加指令：应看到「✓ 引擎已受理，等待读取」而非「已送达」，泳道底部出现折叠行条、条目带 1s 走针，头部 💬 与赛程节点出现数字角标；等引擎读完（消息流出现用户气泡）后该条目自动消失。② 同一场景对支持撤回的引擎点「撤回」：应变为「已撤回」；若已进入当前回合，应提示「已进入当前回合，无法撤回」且条目仍在。③ 指令未被读取就切阶段 / 停角色 / 中止：条目应转为琥珀色「未读取并已退回」，并可「重发」（带原附件）/「编辑」（图片路径回填到输入框）/「移除」。④ 手机端进执行者或审计员抽屉重复 ①–③，并确认抽屉底部行条、头部角标、赛道节点角标与角色卡微胶囊同步出现。
+
+**行为口诀**：**「受理不算送达，等引擎读了才消；退回不转下一条，留在泳道底部等重发」**。
+
+## 赛马角色回合费用按模型分账修正 —— 残差 `byModel` 放行 · 费用出口统一口径（2026-11-24 追加，契约 585 / 663）
+
+**用户诉求**：用户附手机端「赛马统计」与「用量」两张截图问「**这个赛马执行环节的费用统计不对吧？kimi k3.1 pro 派发了很多 deepseek-flash 的子代理**」——同一场赛马，执行环节统计卡显示 `≈费用 ¥909.60`，而用量页里同期 `kimi/k3.1 pro`（¥200.20）与 `deepseek-flash`（¥28.64）的合计只有它的零头。
+
+**判据：功能设计遗漏（两处口径分叉，不是纯逻辑错）**——
+
+- **① 回合结算只规划了「全量分账」一种引擎口径** —— `settleEngineTurn` 的 `finish()` 要求 `ΣbyModel` 与回合总量**逐字段全等**才肯带出 `byModel`，否则整批丢弃（当时为了防双计，见契约 213 / 585）。但 Kimi / Codex / OpenCode / DSH 的 `byModel` 是**子代理分段 + 主代理残差**约定（主代理 step 不传 `model`，残差留在 `usage` 总量里，与契约 216 的残差语义一致）：只要同一回合主代理与子代理都有消耗，全等就必败 → `byModel` 被整块扔掉。
+- **② 费用出口只把统一计价落在用量页与 XAgent** —— 用量页（`effectiveUsageCore.computeRowSegments`）与 XAgent（`sessionPortImpl` → `priceRowSegments`）早已按分段计价并把残差归回主模型；赛马角色回合的 `estimateTurnCost` 却自己手写 `for (const seg of usage.byModel)` 求和：拿到残差型分段时只算子代理、漏掉主代理，拿到被丢弃的 `usage` 时又把整笔 token 按会话主模型计价（同时主回合 `contextUsed` 会被透传给子代理分段，把上下文档位算高）。
+- **数值对账** —— 该场执行环节 ↑555.01M / ↓1.94M（≈99.1% 缓存命中，≈4.8M 未命中 + 550.2M 命中）：全按 `kimi-k3.1-pro`（¥13 / ¥68 / 缓存读 ¥1.30 每百万）算 ≈ **¥909.6**，与截图完全吻合；而其中 505M 是 `deepseek-flash` 子代理（¥2 / ¥8 / 缓存读 **¥0.04**，缓存读便宜 32.5 倍）。
+
+**落地**：
+
+- **① 回合结算放行残差（`src/main/infra/turnSettle.ts`）** —— `fold()` 逐回合统计分段总量：`ΣbyModel > 回合总量`（任何一维）标 `invalidByModel`（**双计风险不向多计方向容错**），否则：带 `resolvedModel` 的回合**立刻**把本回合残差（`总量 − ΣbyModel`，含 `cachedInputTokens` 与 `calls` 差额）落进**该回合自己的模型桶**——不等到 `finish()` 再归末回合模型，跨内部回合切模型时残差不会被错记到新模型头上。`finish()` 的出口判据由「全等」改为「`≤`」：合法残差保留 `byModel`，只有溢出越界才整批放弃。
+- **② 角色费用出口统一口径（`src/main/race/RaceManager.ts`）** —— `estimateTurnCost` 构造 `UsageRow`（`model` = 归一计费键、`display` = 回合自报原样名）后直接交给 `effectiveUsageCore.computePricedRowSegments`：分段按自身模型计价、残差归回主模型、`contextUsed` 只作用于主模型段；保留「先用原始分段链查用户自定义费率、落空再按归一裸名查官方条目」的既有优先级与 `normalizeModelName` 别名兜底（窄端口替身没有 `readClaudeAliases` 时仍可解析 `sonnet` 一类槽位），未命中的正耗分段照常上报并置 `costPartial`（统计卡走 `formatRaceStatsCost` 显示 `≥` 前缀）。
+- **③ 回归单测** —— `turnSettle.test.ts` 三条（无 `resolvedModel` 的跨回合残差 `byModel` 保留、切模型时残差落本回合桶、`ΣbyModel > 总量` 仍整批放弃）；`RaceManager.costKey.test.ts` 两条（`kimi/k3.1-pro` 派发 `deepseek-flash` 的单回合与 `backgroundPending` 多回合续跑都按「子代理价 + 主模型残差价」计价，并做上下双向夹紧；残差局部缺价时 `costPartial=true` 且 600k `contextUsed` 不推高 `minimax-m3` 子代理档位）。
+
+**验证**：定向 `npx vitest run src/main/infra/turnSettle.test.ts src/main/race/RaceManager.costKey.test.ts src/main/race/raceStatsTracker.test.ts src/main/race/RaceOrchestrator.usageAttribution.test.ts src/main/xagent/XAgentService.test.ts` → **5 文件 / 104 例全绿**；`npx tsc --noEmit -p tsconfig.node.json --composite false` → 0 错误；`oxlint` 对本轮 4 个文件 0 error；`check-deps` / `arch-budget-guard` 对本轮文件无新增越界。反向自检由用例内夹紧断言承担（去掉残差放行 → 费用涨到 ≈¥909.6 的整笔口径；去掉主模型残差计费 → 跌到只剩子代理价）。按契约 417 **未跑全量**。
+
+**待用户实测**：① 新起一场赛马，执行者用 `kimi/k3.1-pro` 并让它派发 `deepseek-flash` 子代理；执行（或修复回环）回合交卷后看「赛马统计」费用列。② 同一时段到「用量」页按模型看 `kimi/k3.1 pro` 与 `deepseek-flash` 的分项费用。③ 期望：赛马执行环节费用 ≈ 两者分项之和（不再被整笔按主模型放大），统计卡不再出现 `¥0` 或数十倍偏高；历史已落盘的旧统计保持原样（不重算）。
+
+**行为口诀**：**「分段能对上就信分段，残差归主模型；费用只有一条算术，赛马与用量页同源」**。
+
+## 赛马角色卡「调整角色」入口统一纯图标（2026-11-24 追加，契约 571 / 664）
+
+**用户诉求**：用户两次实拍截图提「**调整选手的图标一律不需要文字，就图标，统一起来**」「**选手卡片里的调整选手按钮一律不要文字**」，圈出桌面端执行者泳道头、独立审计卡头上的调整入口与同屏其余带文字按钮。
+
+**判据：功能设计遗漏收口（同一交互两种呈现）**——「调整角色」在桌面端并存两条路径：泳道头是 `rounded-md p-1` 的纯图标钮（与 `■` / `💬` / `⤢` 同规），`AuditCard` 卡头与 `BuilderSection` 底栏却是带边框带文字的 `TuneEntryButton`（`compact` 档）；于是同一张卡片上半是纯图标、下半是文字按钮。执行者卡底栏还额外堆了「↗ 打开执行会话」长文字链与一份重复的阶段计时（泳道头本身已带计时），窄窗口下把泳道压成一条标题。根因与契约 571 同类：同一入口只规划了「哪里能点进去」，没规划「角色卡边界内只能承载一枚图标」。
+
+**落地**：
+
+- **① 共享入口组件新增纯图标档（`src/renderer/src/components/race/TuneEntryButton.tsx`）** —— `VARIANT_CLASSES` 新增 `icon: 'rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink'`；`variant === 'icon'` 时**提前返回**，只渲染 `<SlidersHorizontal size={12} />` + `Tip`（提示仍用 `tipKey`）+ `aria-label={t(labelKey)}`，容器 `flex items-center justify-center`，**无文字、无边框**；`panel`（面板 / 等待卡）/ `banner`（打断与错误横幅）/ `action`（裁判台底栏）三档不变，仍是「图标 + 文案」的 `inline-flex items-baseline gap-1`（图标 `self-center`，与同行文字链接基线对齐，契约 390 / 571 / 573）。
+- **② 泳道头与审计卡头收口（`RaceLane.tsx` / `RaceView.tsx`）** —— `RaceLane` 头部内联按钮删除、直引的 `SlidersHorizontal` 一并清掉，改为 `<TuneEntryButton onClick={onTune} variant="icon" />`（`aria-label` 仍为「调整角色」，与手机端 `RaceLaneSheet` 完全同款）；`AuditCard` 卡头的调整入口由 `compact` 改 `variant="icon"`，与同排的停止（`■`）/ 追加指令（`💬`）/ 放大（`⤢`）同位同规。**顶栏整场总控由 7×7 纯图标改为「滑杆 + 短标签『调整整场 / All roles』」**（新增 `raceTuneGlobalShort`，容器由 `h-7 w-7 items-center justify-center` 改 `flex items-center gap-1 whitespace-nowrap px-2 py-1 text-[12px]`）：角色卡只剩纯图标后，面板级全量语义必须靠文字拉开层级，否则同屏两枚同款滑杆无从分辨；打断 / 错误横幅照旧保留文字（页面级 CTA，不与角色卡边界混规）。
+- **③ 执行者卡底栏去重与「打开执行会话」上提（`RaceView.tsx` 的 `BuilderSection`）** —— 整条底栏（文字版 `TuneEntryButton compact` + 「↗ 打开执行会话」长文字链 + 重复 `StageElapsed`）删除：调整入口统一由泳道头那枚图标承担；「打开执行会话」改为泳道头 `headerExtra` 的 `ArrowUpRight` 13px 纯图标按钮（`aria-label` 走 `raceOpenBuilderLabel`，点击仍先 `sessionList()` 刷新会话列表再 `selectSession(hiddenRace)`），`building` / `repairing` / `done` 三个有执行会话的阶段一致可用，无会话时不渲染；`raceOpenBuilder` 由「↗ 打开执行会话 —— 右侧「变更」面板可逐文件查看 diff / 拒绝回退」这句操作长文案改为一句短提示「打开执行会话（可单独续聊；工作区改动已在宿主对话变更栏同步）」—— 赛马 Builder 的改动早已经主进程 `linkChanges` 并入宿主会话变更 Rail，不必再教用户去右侧面板里找；底栏那句教学长句随整行移除。手机端本轮零改动（`RacePage` / `RaceLaneSheet` 本来就是纯图标、卡片外无重复入口，变更看宿主对话的 `ChangesStatusPill`）。
+- **④ 回归错点（`src/renderer/src/components/race/RaceView.tuneEntry.test.tsx`）** —— `building` / `auditing` / `repairing` 改为断言入口**恰 1 / 恰 2 枚且 `textContent.trim() === ''`**；新增「全角色卡 / 泳道头（选手指驳 / 裁判泳道 / 执行 / 审计 / 修复）均统一为纯图标」的全量遍历用例（断言含 `svg.lucide-sliders-horizontal`、容器含 `items-center justify-center`）；带文案档只保留「裁判决策面 / 横幅」一条用例并继续断言 `items-baseline` + 图标 `self-center`；`BuilderSection` 组改为「泳道头 `↗` 图标存在 / 无会话不渲染 / 点击先刷新会话列表再跳转」，并断言页面里不再出现文字「调整角色」按钮与底部长教学句。
+
+**验证**：终态定向 `npx vitest run src/renderer/src/components/race/RaceView.tuneEntry.test.tsx` → **1 文件 / 17 例全绿**；同批 7 个桌面赛马测试文件（`RaceView.tuneEntry` / `RaceView.auditCard` / `RaceView.interruptedTune` / `RaceView.repairReview` / `RaceLane` / `RoleTuneDialog` / `JudgePanel.preJudge`）**85 例全绿**；`oxlint` 对本轮 4 个文件 0 warning / 0 error；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `contract-verify` 通过。按契约 417 **未跑全量**（本工作树同时有并行会话在改 `src/main/engine/**` 与 `src/shared/race*`，全量口径不可信）。
+
+**待用户实测**：① 桌面端进任意进行中的赛马，推进到「执行（building）」：执行者泳道头右侧应只有一枚滑杆图标（悬停出 Tip「调整该角色的引擎 / 模型 / 思考档」），泳道下方不再出现带文字的「调整角色」与「↗ 打开执行会话」长链；点泳道头 `↗` 应直接跳到执行者会话。② 推进到「审计（auditing）」或「修复回环（repairing）」：`🛡` 审计卡右上角操作区同样只剩一枚滑杆图标，点击应打开调整角色弹窗并预聚焦对应角色。③ 打断 / 报错横幅**仍带文字**、外观不变；顶栏应显示「滑杆 + 调整整场」短标签（不再是纯图标），悬停 Tip 为「可提前配置后续环节」。
+
+**行为口诀**：**「角色卡边界内只留一枚滑杆图标；要文字的只有横幅与整场总控」**。
+
+## 修复回环支线端点对齐图标中心 · 默认上限 3 → 5 轮（2026-11-24 追加，契约 665）
+
+**用户诉求**：用户附赛程电路截图问「**修复回环，上扬处应该对齐环节图标的中心吧？**」，同一回合要求「**修复回环最大轮次改为 5 次**」。
+
+**判据**：「上扬处没对上」属**纯代码 bug**（实现与上一节「① 回环支线」既定几何口径不符）：当时只记住了「桌面节点行不是六等分」，锚点却仍按「执行与审计两节点正中间」估成 `0.7 × S`；而格子里的图标簇是**左缘 `w-16`**、右侧余量留给横向连线，真实圆心 = `i × S + 32px`，于是弧线两端整体右偏约半格（720px 宽实测 `+33.89px` / `+32.89px`）。「上限 3 → 5 轮」不是缺陷，是**产品规则调整**（用户裁决）。
+
+**落地**：
+
+- **① 几何收口（`src/renderer/src/components/race/RaceCircuit.tsx`）** —— `LOOP_LEFT = 'calc((100% - 64px) * 0.6 + 31.5px)'`、`LOOP_WIDTH = 'calc((100% - 64px) * 0.2 + 1px)'`：`0.6 / 0.8 × S + 32px` 即执行（i=3）与审计（i=4）的图标圆心；`31.5px` 与 `+1px` 是 1px `border` 按 `borderWidth / 2` 内缩补偿，使**描边中线**（`left + 0.5` / `left + width − 0.5`）严格落在圆心，两端上扬段与 🛠 / 🛡 同轴。中段轮次标注「⟲ 修复 n 轮」仍在两节点正下方居中。
+- **② 默认上限改 5（`src/main/race/RaceOrchestrator.ts` / `src/shared/race.ts`）** —— `DEFAULT_MAX_REPAIR` 由 `3` 改为 `5`，`RaceCreateRequest.maxRepairRounds` 注释同步 `Default 5`；只对**未显式传值的新场次**生效，历史场次仍用 `races.json` 已落盘的 `maxRepairRounds`（不改写旧数据、不重算旧统计）。「修复 n/N」胶囊与「修复预算耗尽 → `undelivered`」判据自动跟着走，无第二处门槛需要改。
+- **③ 回归单测** —— `RaceCircuit.test.tsx` 新增「支线上扬处与执行 / 审计图标中心对齐」用例：断言两个 `calc` 表达式（jsdom 的 `cssstyle` 会把加法规范化成 `calc(31.5px + 0.6 * (100% - 64px))`，两序皆认），并按 `480 / 720 / 960` 三档容器宽验算描边中线严格等于 `i × S + 32`；`RaceOrchestrator.outcome.test.ts` 新增 `T1b`：缺省 `create()` 得 `maxRepairRounds === 5`，执行者连修 5 轮、审计连续 6 次 FAIL 后才 `finish(undelivered)`。
+
+**验证**：定向 `npx vitest run src/renderer/src/components/race/RaceCircuit.test.tsx src/main/race/RaceOrchestrator.outcome.test.ts` → **2 文件 / 24 例全绿**；同批 9 文件 / 145 例（含 `RaceOrchestrator.repairLedger / auditStall / roleTune`、`RaceView.repairReview`、`@shared/race` / `raceTranscript` / `raceMachine`）全绿；**Chromium 静态几何探针（1920×1080）**：修复前左 / 右端点相对图标圆心 `+33.89px` / `+32.89px`，修复后 `-0.02px` / `-0.02px`；`oxlint` 对本轮 5 个文件 0 warning / 0 error，`hooks-guard` / `typecheck:mobile` / `typecheck:tests` 通过（`typecheck` 的 node / web 两段当时在本工作树并行会话的脏文件上报错，与本次改动无关）。按契约 417 **未跑全量**。
+
+**待用户实测**：① 在桌面端发起赛马推进到「执行 → 审计未通过 → 修复回环」，看顶部赛程电路：虚线回环左右两端的竖直上扬段应正对 🛠 执行与 🛡 审计圆形图标**中心**（不再右偏半格），「⟲ 修复第 n 轮」居中在两节点正下方。② 让审计连续失败，应能自动跑到第 5 轮修复，并在第 6 次审计仍不通过时才以「未交付」收场。③ 手机端 `RacePage` 的回环弧是 `grid-cols-6` 真等分、几何本来就对得上，本轮**未改**，仅确认无回归。
+
+**行为口诀**：**「装饰线端点对的是图标圆心（i×S + 簇偏移），不是槽位中点；修复预算只写给新场次」**。
+
+## 泳道放大弹层去重复 header 与「轨迹」页签 · 轨迹面板整体下线（2026-11-25 追加，契约 666）
+
+**用户诉求**：用户附放大弹层截图先提「赛马查看角色的放大弹窗里，header 的什么轨迹功能去掉。这样整个顶部 header 就可以都去掉了，这样 header 标题还和下面重复了也一起解决了」，确认后追加「轨迹不仅入口，整个功能都没用，去掉」。
+
+**判据**：属**呈现层设计收敛 + 功能下线**（既非纯 bug、也不是新能力）。`LaneZoom` 初版按「一个弹层装两种看法」规划：自带一条 `border-b` 顶栏（标题 + 「直播 / 轨迹」分段 + 独立关闭钮），body 里再嵌一份 `RaceLane`。后果：同一角色名一屏出现两次（顶栏标题 + 泳道头）、关闭钮有两套；而「轨迹」页签（`RaceTrajectory` 的 `TimelineStrip` + 事件列表 + 检视器）与「直播」读的是**同一条消息流**的另一种结构，无人使用。
+
+**落地**：
+
+- **① 弹层去顶栏（`src/renderer/src/components/race/LaneZoom.tsx`）** —— 删除 `tab` 状态、`RaceTrajectory` 引用与整条顶栏；卡片下直接是 `flex min-h-0 flex-1 flex-col overflow-hidden` 的 body（`px-4 pt-2.5 pb-4`），内层只渲染 `<RaceLane … fill />`。关闭钮改挂泳道头 `headerExtra`（`ml-1` + 1:1 正圆 `rounded-full` 图标纽，`label` / `aria-label` 走 `raceZoomClose`，契约 234）；`useEscClose` 与点遮罩关闭不变。`RaceView.tsx` 两处注释同步为「LaneZoom」不再提直播 / 轨迹双页签。
+- **② 轨迹面板整体删除** —— 删 `src/renderer/src/components/race/RaceTrajectory.tsx`（`buildRaceTrajectory` / `TimelineStrip` / `TrajectoryInspector` / `RaceTrajectory`）与 `RaceTrajectory.test.ts`；`src/renderer/src/i18n/domains/race.ts` 移除 `raceTraj*` 中英各 13 条（`raceTrajLive` / `raceTrajTimeline` / `raceTrajEmpty` / `raceTrajNoSession` / `raceTrajTurn` / `raceTrajApi` / `raceTrajDuration` / `raceTrajKindUser|Text|Thinking|Tool|System|TurnEnd`）。全仓 `RaceTrajectory` / `raceTraj` / `TimelineStrip` / `TrajectoryInspector` 零残留（仅 `src/shared/text.ts` 一行历史注释提到旧三处重复实现，与功能无关，未动）。
+- **③ 回归锚点** —— `LaneZoom.test.tsx` 首例改为「无顶部重复 header 与轨迹页签，关闭钮收归泳道头」：断言弹层卡片（`.max-w-4xl`）只有 1 个子节点且即 body、正文不含「直播 / 轨迹 / Live / Trajectory」、角色名只出现一次、关闭钮 `className` 含 `rounded-full` 且位于泳道头状态簇（`.flex.items-center.gap-2`），并保留 `flex min-h-0 flex-1 flex-col` + 内部 `.overflow-y-auto` 的滚动约束断言与点击 / 遮罩 / Esc 三路关闭用例（含「赛道仍在跑但该选手已冲线」契约 591 用例不变）；`RaceView.auditCard.test.tsx` 与 `JudgePanel.preJudge.test.tsx` 的页签断言由「含直播 / 轨迹」反转为「不含」，并改验关闭钮在位。三例均做过「临时注入旧 `border-b` 顶栏 → 转红」的反向自检后还原。
+
+**验证**：终态定向 `npx vitest run src/renderer/src/components/race test/i18nParity.test.ts test/i18nEnglishPurity.test.ts` → **19 文件 / 225 例全绿**（`LaneZoom.test.tsx` 3/3、`i18nParity.test.ts` 17/17）；`tsc` 的 node / web / mobile / tests 四段 0 错误；`hooks-guard` / `airspace-guard` / `check-reuse` / `split-i18n --selftest` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `notes-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `test-policy-guard` / `xagent-boundary-guard` / `rpc-wire-parity-guard` / `ipc-surface-parity-guard` / `engine-lifecycle-bypass-guard` / `arch-hub-guard` / `baseline-ratchet-guard` / `shell-spawn-guard` 通过；改动文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。
+
+**待用户实测**：① 在任意赛马视图（选手指驳 / 裁判 / 执行者 / 审计卡）点角色右上角 `⤢` 放大：弹层顶部不应再有独立顶栏、重复角色标题与「直播 / 轨迹」分段，首行即泳道头（徽标 + 角色名 + 引擎·模型副标题 + 右侧状态 / 耗时），正圆 `×` 紧邻状态右侧；② 点 `×`、点遮罩、按 `Esc` 均应关闭；③ 内容超长时泳道内可纵向滚动、弹层高度不溢出。
+
+**行为口诀**：**「放大弹层不另起一条顶栏 —— 标题与关闭钮都借被放大组件的头部；同一份消息流不设第二个平行视图」**。
+
+## 赛马「调整角色」弹窗头行标题与角色胶囊行盒中线对齐（2026-11-25 追加）
+
+**用户诉求**：用户附桌面端「调整角色」弹窗截图问「**adjust roles 和右侧 builder 没水平对齐**」—— 同一行还有「整场」总控胶囊。
+
+**判据**：属**呈现层对齐规范缺失（设计遗漏收口，非纯代码 bug）**。该头行自 2026-10-28 视觉重构起就摆了三档字号（15px `SlidersHorizontal` 图标 + `text-sm font-semibold` 标题 + `text-[10.5px]` / `text-[11.5px]` 胶囊），却只规划了横向 `gap-2`，从未规划三者**共用哪条行盒**：标题 `text-sm` 自带 20px 行盒，而两枚胶囊靠 `py-0.5` 撑高（`text-[11.5px]` × 默认 1.5 行高 17.25px + 上下各 2px = **21.25px**，渲染 22px）且未锁 `items-center`。行容器 `items-center` 只能把「盒」摆齐，盒内文字仍是行高自然落点 —— 胶囊文字比标题墨迹心偏上（用户截图按 dpr 折算 `Adjust roles` 墨迹中线 47.5px、`Builder` 胶囊盒中线 45.0px ≈ 2.5px）。
+
+**落地**：
+
+- **① 标题显式 20px 行盒（`src/renderer/src/components/race/RoleTuneDialog.tsx`）** —— `text-sm font-semibold` 补 `leading-5`，不再依赖 `text-sm` 的隐式行高。
+- **② 两枚胶囊改定高居中** —— 「整场」（`raceTuneOverallBadge`）与单角色（`raceRoleKey(singleRole)`）统一为 `inline-flex h-5 shrink-0 items-center rounded-full bg-bg-panel px-2 / px-2.5 … leading-4`：去掉 `py-0.5`、盒高写死 20px 与标题同高，`items-center` 让盒内文字按盒心居中，`leading-4` 压掉 1.5 倍行高带来的行内偏移。配色、字号、`font-medium`、左右 `px` 与 `shrink-0` 保持原样，横向节奏不变。
+- **③ 回归锚点（`src/renderer/src/components/race/RoleTuneDialog.test.tsx`）** —— 新增 `describe('RoleTuneDialog 头行徽标与标题水平对齐')`：`building` 单角色档断言标题 `className` 含 `leading-5`、角色胶囊含 `inline-flex` / `h-5` / `items-center` / `leading-4`；`planning` + 总控档同口径断言「整场」胶囊。任一枚退回 `py-0.5` 或漏 `items-center` 即转红。
+
+**验证**：定向 `npx vitest run src/renderer/src/components/race/RoleTuneDialog.test.tsx` → **1 文件 / 14 例全绿**（含新增对齐用例）；同批 `src/renderer/src/components/race/RaceView.tuneEntry.test.tsx` 一并复跑通过。**Chrome 离屏像素复核**（dpr=1、按组件真实 DOM / 类名 + 真实编译产物 CSS `out/renderer/assets/index-*.css`、中英各一组）：修复后滑杆图标 / 标题 / 「整场」/ 角色胶囊的墨迹中线英文落在 121.0~122.0px、中文 190.0~190.5px（极差 ≤0.5px），修复前胶囊比标题偏上约 1.5px。`npx oxlint` 改动两文件 0 warning / 0 error；`npx tsc --noEmit -p tsconfig.web.json --composite false`、`npm run typecheck:tests` 与 `node scripts/contract-verify.mjs` 均通过。按契约 417 **未跑全量**。
+
+**待用户实测**：① 桌面端任意进行中的赛马 → 「调整角色」（泳道头滑杆图标 / 顶栏「调整整场」）：头行滑杆图标、标题「调整角色 / Adjust roles」与右侧「整场 / All」「执行者 / Builder」等胶囊应共用一条水平中线，胶囊内文字上下对称、不再偏高。② 中英双语界面各看一次。③ 手机端 `RaceTuneSheet` 头行本轮未改，确认无回归即可。
+
+**行为口诀**：**「同一行里的标题与胶囊先对齐行盒，再谈盒内居中 —— 胶囊高度写死 `h-5`，不要靠 `py` 撑」**。
+
+## 赛马赛程电路节点标签英文单行不折行（2026-11-25 追加，契约 667）
+
+**用户诉求**：用户附英文界面赛马赛程状态栏截图问「**英文版赛马状态栏，规划和反驳不用分行吧？**」—— 英文下首节点 `Dual planning` / `Triple planning` 与第二节点 `Cross-rebuttal` 在圆圈下方折成两行，而同排中文「双规划 / 交叉反驳」都是单行。
+
+**判据**：属**呈现层排版规范缺失（设计遗漏收口，非纯代码 bug）**。节点簇宽度固定 `w-16`（64px —— 该宽度同时决定圆圈中心 `i × S + 32px` 与修复回环弧 `LOOP_LEFT` / `LOOP_WIDTH` 的几何同源，见契约 665），而标签 `<span>` 只规划了字号 / 配色 / 状态三档，**从未规划「超 64px 的英文标签在簇内怎么摆」**：中文 2–4 字天然装得下 `64px`，英文在空格与连字符处折行，把节点行撑高、也让标签基线与圆圈中轴的观感不一致。
+
+**落地**：
+
+- **① 标签强制单行（`src/renderer/src/components/race/RaceCircuit.tsx`）** —— 节点标签 `<span>` 补 `whitespace-nowrap`（`text-[11px]` 与三档状态配色一字未动）；**不改 `w-16` 簇宽** —— 长英文按簇中心向两侧留白溢出即可，节点行前 5 格是 `flex-1`、图标簇靠左摆放，横向余量足够；末位「统计 / Stats」列最窄也仍单行。回环支线的轮次标注本就带 `whitespace-nowrap`（`mt-0.5 text-[10px]`），口径自此统一：**电路上所有文字都不折行**。
+- **② 回归锚点（`src/renderer/src/components/race/RaceCircuit.test.tsx`）** —— 新增「节点标签强制单行不折行」：遍历六个节点的标签 `<span>`，逐枚断言 `className` 含 `whitespace-nowrap`；该档被删或改成 `break-words` 即转红。
+
+**验证**：定向 `npx vitest run src/renderer/src/components/race/RaceCircuit.test.tsx` → **1 文件 / 16 例全绿**（含新增单行用例）；`npx oxlint` 对该两文件 0 warning / 0 error；`tsc` 的 node / web / mobile / tests 四段 0 错误。按契约 417 **未跑全量**。
+
+**待用户实测**：① 语言切英文（English）发起一场三选手赛马，看顶部赛程电路：`Dual planning` / `Triple planning` 与 `Cross-rebuttal` 应**单行居中**在圆圈下方，不再折成两行；② 中文界面确认「双规划 / 三规划 / 交叉反驳」与回环标注「⟲ 修复 n 轮」观感不变；③ 审计失败进入修复回环后，回环弧两端仍正对 🛠 / 🛡 图标圆心（几何未受影响）。
+
+**行为口诀**：**「定宽节点簇里的阶段标签一律 `whitespace-nowrap` —— 英文长文案向留白溢出，不要去改簇宽（那会连带推翻连线与弧线几何）」**。
+
+## 双端「设置 → 赛马」结构顺序对齐发起赛马（2026-11-25 追加，契约 672）
+
+**用户诉求**：用户附桌面端「设置 → 赛马」截图提「**赛马设置应该把 AI 初审那块放到下面？这样才和对话里配置赛马时的结构顺序一致**」，随后裁定「**和赛马顺序一致**」（手机端一并调整）。
+
+**判据：功能设计遗漏 / 交互收口（非纯代码 bug）** —— 同一份赛马默认配置在两处呈现却用了两套顺序：发令面板（桌面 `RaceSetup` / 手机 `RaceFireSheet`）是「角色配置 → 同时启用第三选手（选手 C）→ 上下文摘录 / 工作目录 → AI 初审」；而双端「设置 → 赛马」自 2026-10-29 首版起把 `默认启用第三选手` 与 `AI 初审默认模式`（含 `指定选手` 的预置采纳策略、`仅建议 / 全自动` 的 `初审` 角色行）打包成前置「参赛阵容」分组压在「各角色默认」之上。`指定选手` 档因此出现依赖倒置：**先选采纳 A / B / C，再往下才看到 A / B / C 各配了什么引擎与模型**。
+
+**① 桌面端（`src/renderer/src/components/SettingsRace.tsx`）**：撤销「参赛阵容」分组，改为两组 ——
+- 第一组「各角色默认（引擎 / 模型 / 思考深度）」= `RaceRoleColumns` + `RaceRoleRows(RACE_ROLES)`（`mode="followDefault"`、`onRowChange` 语义不变），末尾紧跟 `SettingGroup mt-2` 内的「默认启用第三选手（选手 C）」`SettingRow` + `Toggle`（补 `ariaLabel`，供无障碍与测试精确定位）；
+- 第二组为独立「AI 初审」：四档 `seg-track` / `seg-pill` 动效胶囊（`data-active` + 隐形加粗占位层、`Tip` 悬浮说明）一字未动，`仅建议 / 全自动` 的 `初审` 角色行、`指定选手` 的预置采纳策略网格都收进该分组并位于模式选项下方（策略网格候选仍随 C 开关增减）；
+- 角色行统一走新抽出的 `renderRoleRows()`（主表与 `初审` 行同一渲染路径，避免两处再次漂移）。
+
+**② 手机端（`mobile/src/components/RaceSettingsPanel.tsx`）**：分组同步为「各角色默认」→「AI 初审」两节 ——
+- 首节 `RaceRoleConfigList(RACE_ROLES)` 之后补一张 `SettingGroup mt-2.5` 挂「默认启用第三选手（选手 C）」`SettingRow` + `Toggle`：**改用 `mobile/src/components/SettingRow.tsx` 的共享 `Toggle` 并传 `ariaLabel`，删除本文件内的重复实现**（与桌面同口径）；
+- 次节标题改用发令面同名键 `raceFirePreJudgeLabel`（「AI 初审」，双端叫法自此一致），内保留四档 `Segmented` 与 `指定选手` 时的策略 `MobileSelect`（`textOverflow="fade"`）；`仅建议 / 全自动` 的 `初审` 角色卡改为该分组下方的追加块，仍在页尾就地展开。
+
+**③ 搜索命中口径同步（`src/renderer/src/components/SettingsView.tsx`）**：`CATEGORY_SEARCH_TERMS.race` 用 `racePreJudgeLabel` 替掉已无渲染主体的 `raceLineup`，设置搜索输入「AI 初审」可命中「赛马」分类（`raceLineup` 文案键暂留未删，双端 i18n parity 不受影响）。
+
+**④ 回归锚点**：
+- `src/renderer/src/components/SettingsRace.piCatalog.test.tsx` 新增「结构顺序对齐发起赛马」——分组标题恰为 `['各角色默认（引擎 / 模型 / 思考深度）', 'AI 初审']`；`[data-race-role="auditor"]` → 第三选手开关行 → `AI 初审默认模式` 行 → `[data-race-role="preJudge"]` 逐级满足 `DOCUMENT_POSITION_FOLLOWING`，且 `preJudge` 行被初审模式行包含；`designate` 档的 `预置采纳策略` 网格同样在开关之后。
+- `mobile/src/pages/SettingsPage.raceDefaults.test.tsx` 新增同构顺序用例（两节标题、`auditor` → 开关 → 初审节；`指定选手` 策略按钮与 `初审` 角色行都归属第 2 节），并把开关定位由 `button[aria-pressed]` 改为 `button[aria-label="默认启用第三选手（选手 C）"]`（角色行的段选控件也带 `aria-pressed`，旧选择器会误命中）。
+
+**验证**：定向 6 文件 / **62 例全绿**（`SettingsRace.piCatalog.test.tsx` 4 例、`SettingsPage.raceDefaults.test.tsx` 7 例、`SettingRow.test.tsx` 8 例、`race/RaceSetup.test.tsx` 15 例、`test/i18nParity.test.ts` 17 例、`test/i18nEnglishPurity.test.ts` 11 例）；`npm run typecheck:node` / `typecheck:mobile` / `typecheck:tests` 通过，`typecheck:web` 当轮仅被并行会话新增的 `src/renderer/src/vite-env.d.ts` 引起的 3 个无关测试文件 `TS2578` 阻断（本改动文件 0 错误）；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `contract-verify` 全过；`npx oxlint` 改动文件 0 warning / 0 error。按契约 417 **未跑全量**。
+
+**待用户实测**：① 桌面端「设置 → 赛马」自上而下应是「各角色默认（引擎 / 模型 / 思考深度）」→「默认启用第三选手（选手 C）」开关 →「AI 初审」（切 `仅建议` 看 `初审` 行、切 `指定选手` 看预置采纳策略，均在底部就地展开）；② 手机端「设置 → 赛马」同上两节顺序，`初审` 角色卡在页尾展开；③ 双端改任一角色默认后回到发令面板，确认仍按新默认预填（配置读写链路未动）。
+
+**行为口诀**：**「设置页跟着发令面板排 —— 先配角色与选手 C，再定 AI 初审；初审的展开项留在初审分组里，不要再起一个前置『参赛阵容』」**。
+
+## 手机端赛马角色卡「查看执行过程」提示图标与 subagent 同构为 `Maximize2`（2026-11-25 追加，契约 466 / 674）
+
+**用户诉求**：用户附手机端赛马角色卡截图提「**赛马选手放大的图标现在是一个右上角箭头，应该做成和 subagent 一样的双向箭头**」。
+
+**判据：功能设计遗漏 / 跨端图标语义收口（非纯代码 bug）** —— 同一个交互（整卡点按 → 就地弹出执行过程抽屉）在不同入口用了两种图标：手机 subagent 卡（`mobile/src/components/TurnParts.tsx`）与桌面赛马泳道头 / 放大弹层（`RaceLane.tsx` / `LaneZoom.tsx`）都是 `Maximize2`（`⤢` 展开语义），只有手机赛马角色卡底栏行尾是 `ArrowUpRight`（`↗`）。而 `↗` 在本应用一贯代表「跳出去」（如泳道头「打开执行会话」），角色卡点按却是**就地展开**抽屉、不跳转，图标语义与行为不符；契约 466 当初只规划了「子代理与工作流」入口的图标同构，把赛马角色卡这个同义入口漏了。
+
+**落地（`mobile/src/pages/RacePage.tsx`）** —— 「参赛选手」区与「裁决与实施」区两处角色卡底栏行尾的 `<ArrowUpRight size={11} className="text-ink-faint shrink-0" />` 统一改为 `<Maximize2 size={13} className="text-ink-faint shrink-0" />`，`lucide-react` 导入同步替换（`ArrowUpRight` 移出、`Maximize2` 移入）。**纯图标替换**：整卡点按打开 `RaceLaneSheet` 的热区、行首文案（`raceLaneViewAction` / `raceLaneRunningAction`）与并列的停止 / 重试 / 调整图标一律不动；13px 与桌面泳道头、手机 subagent 卡取值齐平。
+
+**回归锚点（`mobile/src/pages/RacePage.test.tsx`）** —— 新增「角色卡放大图标同构（与 subagent 一致使用 Maximize2 双向箭头）」用例：`planning` 场取两张参赛选手卡、`building` 场取执行角色卡，逐卡断言存在 `svg.lucide-maximize2` 且不存在 `svg.lucide-arrow-up-right`。
+
+**验证**：`npx vitest run mobile/src/pages/RacePage.test.tsx -t "角色卡放大图标同构"` → **1 例全绿**（其余 50 例按 `-t` 跳过，按契约 417 **未跑全量**）；`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）通过；`npx oxlint mobile/src/pages/RacePage.tsx mobile/src/pages/RacePage.test.tsx` 0 warning / 0 error。
+
+**待用户实测**：手机端打开任意赛马详情页 → 看「参赛选手」与「裁决与实施」角色卡底栏最右侧：应为 `⤢` 双向放大箭头（不再是 `↗`），点按卡片仍正常弹出执行过程抽屉。
+
+**行为口诀**：**「就地展开用 `⤢`，跳出去才用 `↗` —— 赛马角色卡与 subagent 卡同规」**。
+
+## 赛马 AI 初审可调可重跑 + 手机端赛程节点还原（2026-11-25 追加，契约 484 改写 / 676 / 677 / 678）
+
+**用户诉求**：用户附手机端赛马截图报两条「**初审执行失败，没有调整选手重新执行的配置之处**」「**顶部步骤条裁判处也少了图标，星芒围绕没有图标的中线转**」。
+
+**判据：一条功能设计遗漏 + 两条纯代码问题** ——
+- **① 初审不可调 = 功能设计遗漏**：`preJudge` 自 2026-08 起被定义为「编排器内部临时角色，不计入 `RACE_ROLES`」，于是四处按角色的清单都不放行它 —— 可调集合 `tuneableRolesForStage` / `allTuneableRoles`、视图裁决 `resolveTuneDialogRoles` + `canTune`、状态机 `raceCommandAllowed(updateRole)`、远程 `race.updateRole` 白名单。但 AI 初审**本就是用户可开启的角色**（`suggest` / `auto` 且已配 `roles.preJudge`，历史场次还会回落裁判配置），初审一旦失败（模型没额度 / 看门狗降级）整场就卡在裁判阶段：角色卡只有「重试」，换不了引擎与模型，重试只会再撞同一个死模型。契约 94 / 352 当初只规划了「选手 / 裁判 / 执行者 / 审计」四类角色的入口覆盖，漏了「内部角色一旦可被用户开启，就同属可调面」。
+- **② 进度线越过「裁判」 = 纯代码问题**：手机端 `fillIdx` 取的是 `race.fillRank`（= `raceStageRank`，含 `config` 的 1..6「已到达」语义），与 0..5 的电路下标差一位，`judging` 直接被画到第 4 步「执行」。
+- **③ 第 3 步圆片只剩星芒 = 纯代码问题**：节点圆片与常驻星轨同层 —— 动画 SVG 嵌在带 `scale-110`、`transition-all` 与 `box-shadow` 的容器里，移动端 Chromium 把动画子层独立合成后，静态圆片背景与编号整层丢失，看到的就是「星芒绕着一根中线转」。
+
+**落地**：
+- **共享可调真源（`src/shared/race.ts`）** —— `tuneableRolesForStage('judging')` 改为 `选手 A/B/C + preJudge + 裁判`；`allTuneableRoles` 总控集合同步加入（`done` 仍返回空集，`updateRole` 的门是 NOT_DONE）。
+- **准入（`src/shared/raceMachine.ts`）** —— `updateRole` 为 `preJudge` 单列判据：`preJudgeMode` 为 `off` / `designate` 时拒，既无 `roles.preJudge` 又非 `suggest` / `auto` 时拒，其余放行；`RaceMachineState` 补 `preJudgeMode` 字段。
+- **视图（`src/shared/raceViewModel.ts`）** —— `resolveTuneDialogRoles` 按 `preJudgeMode` 过滤（`off` / `designate` 自动剔除，不靠调用方各自判）并支持 `focusRole = 'preJudge'`；`canTune` 与 `banner.tuneableRoles` 统一走 `raceCommandAllowed(updateRole)`。
+- **主进程（`src/main/race/raceRoleSupport.ts`）** —— 新增 `applyRaceUpdatePreJudge`：引擎 / 模型变更即 `abortRoleTurn(…, 'retire-session')` 弃旧会话并落 `retireSession`；`judging && !adopt` 窗口内先 `clearInterrupted` 再立即 `runPreJudge(g)` 用新配置重跑；在飞且**只调思考档**时不打断当回合。写入配置时把 `preJudgeRecommendation` / `preJudgeSettled` 一并复位（`raceReducer` 的 `role.updateConfig`），避免旧推荐继续冒充新配置的结论。
+- **远程（`src/main/remote/rpcRaceHandlers.ts` / `src/main/remote/rpcRaceHandlers` 的 `raceUpdateRole`）** —— 白名单由「仅 `RACE_ROLES`」改为放行 `preJudge`，并按 `raceRoleConfigOf` 合并旧配置（历史场次无 `roles.preJudge` 时回落裁判配置），`agentPreset` 一律剥掉（初审没有模式档）。
+- **手机端（`mobile/src/pages/RacePage.tsx`）** —— `fillIdx` 改回 `race.stage === 'repairing' ? raceCircuitRank('building') : race.circuitRank`（回环中不越过起点，与桌面 `RaceCircuit` 连线同口径）；节点徽标结构改为「静态圆片」与「星轨 `PlanetOrbit`」兄弟并列（外层 `relative isolate` + 底线 `z-0` / 网格 `z-10` / 星轨 `z-20`），圆片容器过渡由 `transition-all` 改 `transition-colors`，编号恒可见。
+
+**回归锚点**：
+- `mobile/src/pages/RacePage.test.tsx` —— 新增「裁判环节：步骤条高亮线停在第 3 步（2/5）且第 3 步圆形数字「3」与行星轨道拆为兄弟节点」（断言进度线宽 `33.33%`、圆片内无 `svg`、星轨为兄弟节点且带 `circle[r="15"]`）与「初审执行失败（stopped）：初审卡片保留并同时提供「重试」与「调整角色」（预聚焦 preJudge）」。
+- `src/shared/raceMachine.test.ts`（`preJudge` 准入四态：未配置 / `suggest` / `auto` + 配置 / `off` / `designate` / `done`）、`src/shared/race.test.ts` 与 `src/shared/raceViewModel.test.ts`（可调集合、`focusRole`、`canTune`）、`test/parity/raceViewModelCrossEnd.test.ts`（双端 `canTune` 一致）。
+- `src/main/race/RaceOrchestrator.roleTune.test.ts`（保存即弃旧会话 + `judging && !adopt` 窗口按新配置重跑、在飞只调思考档不打断）、`src/main/remote/rpcHandler.raceUpdateRole.test.ts`（白名单放行 `preJudge` 且剥 `agentPreset`）、桌面 `RoleTuneDialog.test.tsx` 与手机 `RaceTuneSheet.test.tsx`（初审行可调、`off` / `designate` 不列、保存下发 `race.updateRole(preJudge)`）。
+
+**验证**：定向 `npx vitest run` **8 文件 / 138 例全绿**；`mobile/src/pages/RacePage.test.tsx` **50 通过 / 1 例既有失败**（`完赛（done）` 收束计数 3≠2 —— 该例在改动前 HEAD 的临时 worktree 中单独复跑同样失败，与本改动无导入交集，未在本次顺手改）；`npm run typecheck:node` / `typecheck:mobile` 通过；`contract-verify` / `agents-md check` 通过。按契约 417 **未跑全量**。
+
+**待用户实测**：① 开 AI 初审（`仅建议` / `全自动`）跑到裁判阶段、让初审失败停下 → 初审角色卡应同时有「重试」与滑杆「调整角色」，点滑杆抽屉应预聚焦「初审」行（只列初审）；② 换成另一引擎 / 模型保存 → 抽屉关闭后初审卡片切回运行中并按新配置重跑（旧会话保留可回看）；③ 手机端步骤条：`裁判` 环节时金色进度线停在第 3 步（不再画到「执行」），第 3 步圆片金底 + 白色「3」清晰可见、三颗星芒在圆片外圈公转。
+
+**行为口诀**：**「初审也是角色 —— 能开就能调，调完立刻按新配置重跑；进度线只认电路下标，圆片和星芒不许同层」**。
+
+## 赛马 AI 初审执行错用裁判配置收口 + 编排层配置 / 派发日志补链（2026-11-25 追加，契约 679）
+
+**用户诉求**：用户附 KAP 报错截图问「**这赛马我配置的 kimi，思考深度 max，为何报错传了 xhigh**」（`Thinking effort "xhigh" is not supported by model "kimi/k3.1-pro". Supported efforts: off, low, high, max. (code 40001)`）。追问日志后追加两问：「为何没有 log？日志有遗漏？」
+
+**取证链**：
+- 持久化配置（`races.json`）：`roles.preJudge = kimi · kimi/k3.1-pro · max`，`roles.judge = antigravity · gemini-4-neon · xhigh`。
+- 会话层日志：初审会话 `session created … modelId: "kimi/k3.1-pro", effort: "max"`（建会话按用户配置，正确）。
+- 实际派发：三次 `prompt dispatched … effort: "xhigh"`，紧随三条 KAP `40001`（发题已错档）；赛马层只落了一条泛化 `pre-judge unavailable, falling back to manual`。
+- 代码：`runPreJudge()` 取 `const cfg = g.roles.judge` 发题，而 `ensurePreJudgeSession()` 取 `g.roles.preJudge ?? g.roles.judge` 建会话。
+
+**判据：功能设计遗漏 / 两处配置解析不一致（非纯代码 bug）** —— 同一角色（AI 初审）在「建会话」与「发题」两个入口各取一份配置源，只要初审与裁判的引擎 / 模型 / 思考档不同，就必然「会话按 A 建、回合按 B 发」：会话层与持久化配置都显示正确值，**错在编排层没有任何一处能看出来**。契约 94 / 350 只规定了「角色配置由编排器持有、保存即重跑」，没规定「同一角色必须共用同一份配置解析」；日志侧的问题是同一件事的第二面 —— 创建 / 配置解析 / 实际派发三层只有会话层有记录，编排层没留任何摘要，所以单看赛马日志无法回答「这次初审按谁、按哪档跑」。
+
+**落地**：
+- **配置单一真源（`src/main/race/RaceOrchestrator.ts`）** —— 新增私有 `preJudgeConfig(g)`：`configRole = g.roles.preJudge ? 'preJudge' : 'judge'`（旧场次无 `roles.preJudge` 回落裁判），缺配置抛「裁判角色未配置」；`runPreJudge()` 与 `ensurePreJudgeSession()` 一律经它取 `cfg`，删掉两处各自的内联取法。
+- **日志补链（同文件 + `src/main/race/RoleTurnRunner.ts`）** ——
+  - `race created` 增逐角色 `efforts`（未设档记 `engine-current`），与会话层 `session created` 对账即可发现「建会话 max / 发题 xhigh」；
+  - 新增 `pre-judge config resolved`：`raceId` / `role` / `configRole` / `sessionId` / `engine` / `modelId` / `effort` —— 直接回答「这次初审按谁、按哪档跑」；
+  - `pre-judge unavailable, falling back to manual` 增 `role` + `sessionId`，可与会话 / 引擎层详细错误关联；
+  - `RoleTurnRunner` 在每次派发前新增 `role turn dispatched`（`raceId` / `role` / `sessionId` / `engine` / `modelId` / `effort` / `attemptId` / `commandId`），覆盖规划 / 反驳 / 初审 / 裁判 / 执行 / 审计全部角色，把「编排层选了什么」与「会话层实际发了什么」串成一条链。
+  - 口径：三层日志只记角色 / 引擎 / 模型 / 档位 / 会话与回合 ID 等摘要，**不记提示词正文**（`docs/logging.md`）；运行日志真实目录是 `userData/logs/`（仓库内 `logs/` 不是桌面端写入目录）。
+- **回归锚点（`src/main/race/RaceOrchestrator.preJudge.test.ts`）** —— 四例：①初审专属配置与裁判不同档（`kimi·max` vs `antigravity·xhigh`）时，`spawn` 与 `prompt` 的引擎 / 模型 / 档位均为初审配置，且 `pre-judge config resolved`（`configRole: 'preJudge'`、`effort: 'max'`）与 `role turn dispatched`（`role: 'preJudge'`、`effort: 'max'`）两条日志字段齐备；②删掉 `roles.preJudge` 后建会话与发题一致回落裁判（`xhigh`、`configRole: 'judge'`）；③`create()` 的 `race created` 带 `efforts`（`judge: 'xhigh'` / `preJudge: 'max'` / `builder: 'max'`）；④`cancelled` 收场时降级日志带 `role: 'preJudge'` + `sessionId`。
+
+**验证**：定向 `npx vitest run src/main/race/RaceOrchestrator.preJudge.test.ts src/main/race/RoleTurnRunner.test.ts src/main/race/RaceOrchestrator.rerunJudge.test.ts` → **3 文件 / 13 例全绿**；可失败性自检（契约 203）：把 `preJudgeConfig` 临时改回取 `roles.judge`，第①例立即转红（`engine` 实收 `antigravity` / `modelId` 实收 `gemini-4-neon`），恢复后转绿；`npm run typecheck` 四段（node / web / mobile / tests）与全链门禁通过，改动文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。
+
+**待用户实测**：重启桌面端加载新代码后，在原赛马点「重试当前阶段」——①初审应按 Kimi `k3.1-pro · max` 跑，不再出现 `xhigh` 的 40001；②主日志依次出现 `pre-judge config resolved`（`configRole: "preJudge"`、`effort: "max"`）与 `role turn dispatched`（`role: "preJudge"`、`effort: "max"`）；③若把初审改配成与裁判同引擎，日志里 `configRole` 应变为 `judge` 且两处档位一致。
+
+**行为口诀**：**「同一个角色只认一份配置 —— 建会话按谁、发题就按谁；日志要能从『建了什么』一路查到『发了什么』」**。
+
+## 手机端赛马交接回执多段披露整列换行（2026-11-25 追加，契约 680）
+
+**用户诉求**：用户附手机端赛马执行过程抽屉顶部截图问「**顶部那行交接情况的小字，为何 agy 引擎和 kimi 引擎文字不一样？换行排列有点问题吧？**」。
+
+**判据：一段文案差异属既有设计（不改）+ 一条折行布局属功能设计遗漏** ——
+- **① 文案不同 = 窗口预算的真实披露**：回执主文案恒为「已注入筛选后的对话上下文 · N 轮（原生交接 / 文本重放）」，只在 `RaceHandoverReceipt` 命中 `truncated` / `droppedTurns > 0` / `droppedToolOutputs > 0` 时追加「交接按窗口预算有精简（含工具输出裁剪）」。agy 既无原生 codec（走文本重放），`MODEL_CONTEXT_WINDOW_RESOLVERS['antigravity-probe']` 又恒返回 `undefined`（目录不声明窗口，按「不猜值」口径不回推），`handoverSeedBudget(undefined)` 落到 `SEED_MAX_CHARS`（4 万字符）地板，本场历史超预算即被裁；kimi 的窗口读自 `~/.kimi-code/config.toml` 的 `max_context_size`，预算数倍于地板，本场未命中裁剪判据。差异是两台引擎**窗口解析结果**的如实披露，属既定「算不出窗口就保守、裁了就写清楚」口径，本次不动预算。
+- **② 换行错列 = 功能设计遗漏**：手机端 `RaceLaneSheet` 把图标、主文案、裁剪提示平铺成三个横向 `flex` 兄弟节点，外层还是 `items-center`。只有一段时（kimi）表现为单行；多出第二段时（agy）两个长 `<span>` 各自收缩、各自换行，窄抽屉里就排成左右两列，图标还被 `items-center` 居中到多行块中部。旧设计只规划过「一行浅色提示」一种形态，没规划「主文案 + 附属披露」在窄容器的折行。
+
+**落地（`mobile/src/components/RaceLaneSheet.tsx`）**：行容器由 `items-center` 改 `items-start`、`GitFork` 图标 `mt-1` 对齐首行；主文案与裁剪说明收进同一个 `min-w-0` 文本列（`data-testid="race-context-handover-copy"`），两段各为 `block` 上下排列（裁剪段 `data-testid="race-context-handover-trimmed"`），不再各占一个横向槽位；无裁剪时文本列只有一段、不产生空行。**不变**：回执数据与判定、文案键、图标、行内尺度（`mb-2.5` / `px-3` / `text-[11px] leading-5`），桌面 `RaceLane` 的行内 `ⓘ` 形态也不动。
+
+**回归锚点（`mobile/src/components/RaceLaneSheet.test.tsx`）**：①「完整对话脉络」例改断言结构而非纯文案 —— 外层 `items-start`、恰两个子节点、`svg` 带 `mt-1`、文本列 `min-w-0` 且内含两个 `block` 段、三段文案（主文案 / 文本重放 / 含工具输出裁剪）仍齐全；②「协议级仅排定注入」例补断言无裁剪时文本列只有 1 段、裁剪节点为 `null`。可失败性自检（契约 203）：先在旧实现上跑新断言 → 转红（`expected 'mb-2.5 flex items-center justify-cent…' to contain 'items-start'`），再改实现转绿。
+
+**验证**：`npx vitest run mobile/src/components/RaceLaneSheet.test.tsx` → **29 例全绿**；`npm run typecheck` 四段（node / web / mobile / tests）与全链静态 / 架构 / 契约门禁通过。按契约 417 **未跑全量**。
+
+**待用户实测**：更新手机端后重开同一场赛马（agy 选手）的「执行过程」抽屉 —— 顶部提示应为图标对齐首行、两段文字居中整列换行（不再左右分栏）；kimi 选手仍只显示一段主文案、不多出空行。
+
+**行为口诀**：**「同一句提示的多段披露住在同一个文本列里上下排 —— 各占一个 flex 槽位就会各自折行成两列；窗口算不出来就如实说裁了，不猜」**。
 
 > [← 返回总览](../index.md)

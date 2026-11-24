@@ -1,6 +1,5 @@
 import {
   antigravityChannelForModel,
-  antigravityEffectiveQuotaChannel,
   antigravityRequiredQuotaWindows,
   type AntigravityAccountQuotaView,
   type AntigravityQuotaChannel as KnownQuotaChannel,
@@ -33,8 +32,9 @@ export function classifyAntigravityAccountError(message: string): 'auth-required
 
 function channelForGroup(value: unknown): KnownQuotaChannel | undefined {
   const name = str(value)?.toLowerCase() ?? '';
-  if (name.includes('argon')) return 'argon';
   if (name.includes('claude') || name.includes('gpt')) return 'thirdParty';
+  // Argon 已并入 Gemini 主池；若旧版响应仍附带独立 Argon 组则忽略，避免重复写入 gemini 窗口
+  if (name.includes('argon')) return undefined;
   if (name.includes('gemini')) return 'gemini';
   return undefined;
 }
@@ -46,14 +46,10 @@ export function parseAntigravityUsage(result: AntigravityHeadlessResult, queried
     throw new AntigravityUsageError('protocol', 'agy /usage 未返回结构化额度数据');
   }
   const windows: AntigravityQuotaWindowView[] = [];
-  let geminiDescIncludesArgon = false;
   for (const group of result.command.data.groups) {
     if (!isRecord(group)) continue;
     const channel = channelForGroup(group.name);
     if (!channel || !Array.isArray(group.buckets)) continue;
-    if (channel === 'gemini' && str(group.description)?.toLowerCase().includes('argon')) {
-      geminiDescIncludesArgon = true;
-    }
     for (const bucket of group.buckets) {
       if (!isRecord(bucket)) continue;
       const window = bucket.window === '5h' || bucket.window === 'weekly' ? bucket.window : undefined;
@@ -72,11 +68,7 @@ export function parseAntigravityUsage(result: AntigravityHeadlessResult, queried
     }
   }
   if (!windows.length) throw new AntigravityUsageError('protocol', 'agy /usage 未返回任何已知额度通道');
-  const argonInGemini =
-    geminiDescIncludesArgon &&
-    windows.some((w) => w.channel === 'gemini') &&
-    !windows.some((w) => w.channel === 'argon');
-  return { windows, queriedAt, ...(argonInGemini ? { argonInGemini: true } : {}) };
+  return { windows, queriedAt };
 }
 
 /** agy /usage 返回单精度浮点余量，偶现 0.0004–0.0008（UI 取整为 0%）却已拒收；仅吸收浮点底噪，不影响 1%+ 真余量。 */
@@ -120,17 +112,15 @@ export function antigravityQuotaStatus(
   channel: AntigravityQuotaChannel,
 ): 'available' | 'exhausted' | 'unknown' {
   if (!quota || channel === 'unknown') return 'unknown';
-  const effective = antigravityEffectiveQuotaChannel(quota, channel);
-  const required = antigravityRequiredQuotaWindows(effective);
-  const windows = required.map((window) => quota.windows.find((item) => item.channel === effective && item.window === window));
+  const required = antigravityRequiredQuotaWindows(channel);
+  const windows = required.map((window) => quota.windows.find((item) => item.channel === channel && item.window === window));
   if (windows.some((item) => !item)) return 'unknown';
   return windows.some((item) => isAntigravityQuotaFractionExhausted(item!.remainingFraction)) ? 'exhausted' : 'available';
 }
 
 export function antigravityQuotaResetAt(quota: AntigravityAccountQuotaView, channel: KnownQuotaChannel): number | undefined {
-  const effective = antigravityEffectiveQuotaChannel(quota, channel);
-  const required = antigravityRequiredQuotaWindows(effective);
-  const matching = quota.windows.filter((item) => item.channel === effective && required.includes(item.window));
+  const required = antigravityRequiredQuotaWindows(channel);
+  const matching = quota.windows.filter((item) => item.channel === channel && required.includes(item.window));
   const exhausted = matching.filter((item) => isAntigravityQuotaFractionExhausted(item.remainingFraction));
   // 哪个窗口归零就只等哪个窗口重置：5h 耗尽而 weekly 仍有余额时，绝不能把 weekly 的几天重置时间当成冷却期。
   const source = exhausted.length > 0 ? exhausted : matching;

@@ -266,4 +266,31 @@
 - **待用户实测**：手机端搜索命中 → 系统返回应带回原关键词/结果/筛选/折叠/滚动且不弹键盘，再按返回只关搜索、第三次返回才离开来源页；页头返回与归档删除/还原后返回同样生效；桌面 Ctrl+F 重开恢复原滚动位置，切到别的会话后重开必须是空态。jsdom 无法证明真实 PWA / Android 历史栈行为，以上需真机验证。
 - **行为口诀**：**「命中先存现场，返回接管原帧；一次关搜索再离开，换会话不复活」**。
 
+## 4.35.10 跨端搜索共享架构抽取与三端结果区收口（仅标题单层直达 · 组头去占宽文字 · 归档搜索五缺陷修复，2026-11-25）
+
+- **背景与用户诉求**：用户连续多轮实拍截图提问 ——
+  1. 「搜索，仅搜索标题时，不应该每个对话标题占一行，搜索结果的标题又占一行，重复了。怎么设计」；
+  2. 「搜索结果对话行右侧那个 hover 后的展开/收起文字不需要吧？通过左侧箭头就可以体现了，文字还占据那么大位置」；
+  3. 「这么多对话搜索，手机端也有，组件是复用的吗」「架构上也要好好设计下」；
+  4. 归档对话搜索五条实机缺陷：上下两个重复的搜索提示词、结果里引擎名占一大块且下方纵向全是空白、点击对话行应展开折叠而非跳转、改词重搜 loading 时仍显示上次结果、顶部「仅标题 / 仅消息」胶囊点击没反应。
+  用户裁决边界：`All`（全部）模式与 `Messages only`（仅消息）模式**保持现状不动**，只收拢 `Titles only`；归档搜索态引擎标识只留图标、弹窗宽度不变、支持 `Tab` 切换模式。
+- **根因与判据**：**功能设计遗漏（三处，不是纯逻辑错）** ——
+  1. **同一检索面三套手写 UI**：`GlobalSearchDialog` / `ArchivedView` 搜索态 / `SearchSheet` 各写一份筛选条、会话分组头与命中子行，逻辑层虽已共享 `useSessionSearchController` 与 `@shared/searchIntent`，但「视图阶段判定（idle / loading / empty / results）」「折叠态生命周期」「按模式过滤计数」散落三处 —— 于是归档页独自写出双 loading、重搜残留旧结果、`SearchModeButton` 漏接 `onClick` 等只有一处存在的缺陷；
+  2. **只规划了 `Titles only` 的过滤，没规划它的呈现**：该模式本质是「一个会话 = 一次标题命中」，却仍套用「分组头 + `[标题匹配] 完整标题` 子行 + `N 处匹配`」的聚合卡结构，标题在同一张卡里被高亮渲染两遍；桌面键盘序列还为同一会话产出 `group-` 与 `title-` 两项，`↓` 在同一个对话上要停两次；
+  3. **组头右侧 `↵ 展开此会话的匹配 / ↵ 打开对话` 用 `opacity-0` 占位而非隐藏**：即使未 hover / 未选中，每行右侧也要永久空出约 90–120px 空白列，把标题与项目胶囊挤短。
+  归档侧另有两个纯实现缺陷（`SearchModeButton` 漏传 `onClick`、加载条与居中占位重复渲染），随本轮共享件收口一并消灭。
+- **架构落地（四层，依赖严格单向 `renderer / mobile → shared-ui → shared`）**：
+  1. **纯规则真源 `src/shared/searchModel.ts`（新增，R2 纯净）** —— `resolveSearchPanelPhase`（主动提交搜索时强制 `loading` 遮蔽旧结果，后台对账 `quietRefresh` 保留现场）、`isSearchGroupFoldable`（`mode !== 'titles' && contentHits.length > 0`）、`shouldRenderSearchHitChildren`（`titles` 恒 `false`，`all` 保留既定结构）、`buildSearchNavItems`（`titles` 下每会话只产出 1 条 `kind:'title'`）、`resolveVisibleMatchesCount`（Tab 徽标读全量 `counts`，卡片与底栏读当前模式可见数）。
+  2. **共享无头控制器升级（`src/shared-ui/hooks/useSessionSearchController.ts`）** —— 新增 `phase` / `quietRefreshing` / `visibleMatchesCount` 与内置折叠态（`collapsedGroups` / `toggleGroupCollapsed` / `clearCollapsedGroups` / `initialCollapsedGroups`，只在**已提交词 trim 后变化**时清空，切换过滤模式不清）；`runSearch(text, { quiet })` 区分「用户回车重搜」与「归档范围对账」；`aggregateSessionHits` 同步返回 `visibleMatchesCount`。
+  3. **三枚共享表现积木（`src/shared-ui/components/`，登记 `scripts/shared-ui-registry.json`）** —— `SearchFilterTabsView`（`desktop-bar` / `desktop-inline` / `mobile` 三档外观，加载期隐藏计数徽标防假 `0` 闪烁）、`SearchHitListView`（受 `shouldRenderSearchHitChildren` 控制，`compact` 档用 `pl-6 pr-1` 对齐标题起首）、`SearchSessionCardView`（`titles` 档单层平铺圆角行 / 其余档大圆角分组卡；头部无嵌套 `<button>`，右侧**不再渲染任何 `↵ 展开 / 收起 / 打开对话` 文字**，动作语义只走左侧 `Chevron` + `aria-expanded` + `aria-label` + 调用端 `<Tip>`；提供 `leadingSlot` / `trailingSlot` / `trailingActionsSlot` / `wrapHeader` / `onHeaderClick` 注入端内特性）。双端各配薄包装器 `SearchFilterTabs` / `SearchHitList` / `SearchSessionCard`（桌面 `src/renderer/src/components/`、移动 `mobile/src/components/`），注册表由 21 条增至 **24 条**，R7 纯净性 + 方向 + 包装器 parity + 接线全过。
+- **端内落地**：
+  1. **桌面全局搜索（`GlobalSearchDialog.tsx`）** —— `Titles only` 退化为单层直达行（无折叠箭头、无 `N matches` 角标、无 `[标题匹配]` 重复子行，右侧只剩 14px `↵` 图标），底栏改 `searchTitlesResultCount`（「找到 N 个对话 / N matching sessions」）；`All` / `Messages only` 保留既有分组结构，仅移除组头右侧占宽文字；键盘序列改由 `buildSearchNavItems` 统一产出（`titles` 下每会话一项、游标默认落首条命中）；`filterHitsByMode: true` 让底栏 `matches` 与当前模式同口径。
+  2. **桌面归档搜索（`ArchivedView.tsx`，弹窗保持 `w-[600px]`）** —— ① 删除列表顶部重复加载条、加载期隐藏输入框内小 spinner 与 Tab 计数，只留唯一居中 `BrandSpinner` + `archivedSearchLoading`，并遮蔽上一次结果；② 搜索态引擎标识由 `w-[74px]` 文字方块改为 14px `<EngineIcon>`（`Tip` 显示全名），命中子行由 `ml-[94px]` 改 `pl-6`，左侧纵向空白带消失；**浏览态 `w-[74px]` 定宽列原样保留**；③ 可折叠会话整行点击即展开/折叠（左侧箭头指示），右侧 `N` 退化为静态角标，悬停动作区新增「打开对话」`ArrowUpRight` 图标钮承担直达；`batchMode` 下整行点击仍优先勾选/取消（`onHeaderClick` 接 `onToggleSelect`）；④ 主动回车重搜走 `quiet: false` 立即进入 `loading`，归档范围变化 / 重开弹窗对账走 `quiet: true` 保留现场不闪白；⑤ 移除漏接 `onClick` 的本地 `SearchModeButton`，接入 `SearchFilterTabs` 并支持输入框内 `Tab`（含 IME `isComposing` 守卫）循环切换 `全部 → 仅标题 → 仅消息`。
+  3. **移动端搜索（`SearchSheet.tsx`，首页与归档页共用）** —— 接入共享控制器与三枚积木；`Titles only` 收敛为单层 `rounded-2xl` 卡片（点击即打开）；`All` / `Messages only` 保留折叠与命中子行；`archivedOnly` 全模式仍由 `renderSession` 包裹，右滑还原 / 左滑删除手势不受影响；`useSearchReturnStore` 返场快照与轻触觉反馈原样保留。
+- **i18n**：桌面 `src/renderer/src/i18n/domains/shell.ts` 新增 `searchTitlesResultCount`（zh「找到 {sessions} 个对话」/ en "{sessions} matching sessions"）；共享层不持有文案，`labels` 由双端包装器注入（契约 206 / 455）。
+- **改动文件**：新增 `src/shared/searchModel.ts` + `searchModel.test.ts`；`src/shared-ui/components/Search{FilterTabs,HitList,SessionCard}View.tsx` 与 colocated 单测、`src/shared-ui/hooks/useSessionSearchController.ts`（+单测）；桌面 `src/renderer/src/components/Search{FilterTabs,HitList,SessionCard}.tsx`、`GlobalSearchDialog.tsx`、`ArchivedView.tsx`（各含单测）、`src/renderer/src/i18n/domains/shell.ts`；移动 `mobile/src/components/Search{FilterTabs,HitList,SessionCard}.tsx`、`SearchSheet.tsx`（+单测）；登记 `scripts/shared-ui-registry.json`。
+- **验证**：`npm run typecheck` 四配置（node / web / mobile / tests）0 错误，链上 `hooks-guard` / `airspace-guard` / `check-reuse`（3335 文件、R7 **24 个在册**+接线）/ `ui-guard` / `arch-budget-guard` / `contract-verify` 等全套门禁通过；`npx oxlint` 覆盖本次 23 个代码文件 0 warning / 0 error；定向 **42 个测试文件 / 97 套件 / 239 例全绿**（`searchModel` 10、`SearchFilterTabsView` 3、`SearchHitListView` 3、`SearchSessionCardView` 4、`GlobalSearchDialog` 21、`ArchivedView` 15、`SearchSheet` 19、`useSessionSearchController` 3，另含 `src/shared-ui` 全量、`HomePage.searchBack`、`ArchivePage.searchSwipe`、`i18nParity`、`i18nEnglishPurity`）；按契约 417 **未跑全量**。两轮独立审核（跨端架构 / 门禁 + 定向测试）结论：阻断 0、主要 0；非阻断观察项 3 条（`SearchHitList` 包装器为泛型函数未 `memo` 且已在注册表登记说明、移动端 `preserveOnCloseRef` 既有行为、`ENGINE_LABELS` 查表前未 `coerceEngineId` 的既有写法）。
+- **待用户实测**：桌面 `Ctrl+F` 输入后切「仅标题」应为每会话单行、无重复标题行与角标、`↑↓` 逐行、回车直达；`All` 分组头右侧不再有占宽文字；归档搜索「回车 → 唯一居中 loading 遮蔽旧结果 → 结果出来点筛选胶囊或按 Tab 即时切换 → 整行点击折叠 / 悬停 ↗ 直达 / 批量勾选」；手机端首页与归档页「仅标题」单层卡片可点开，归档页左右滑动还原 / 删除仍正常。jsdom 无法证明真实渲染观感与手势，以上需真机验证。
+- **行为口诀**：**「一个会话只出现一次标题 —— 仅标题就是单层直达行；组头的展开语义交给左侧箭头，不占右侧宽度；搜索规则一份纯函数、一套积木，端内只留外壳」**。
+
 > [← 返回总览](../index.md)

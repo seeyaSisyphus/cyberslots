@@ -179,7 +179,7 @@ describe('antigravityWarmupExecutor', () => {
       account: fakeAccount(2, root),
       cwd: root,
       prompt: 'hi',
-      channel: 'argon',
+      channel: 'thirdParty',
       resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'native' }),
       createProcess: () => proc,
     });
@@ -335,7 +335,6 @@ describe('AntigravityWarmupService', () => {
           { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
           { channel: 'gemini', window: '5h', remainingFraction: 0.9 },
           { channel: 'gemini', window: 'weekly', remainingFraction: 0.7, resetsAt: paidReset },
-          { channel: 'argon', window: 'weekly', remainingFraction: 1 },
         ],
       },
       2: {
@@ -366,7 +365,6 @@ describe('AntigravityWarmupService', () => {
               { channel: 'thirdParty', window: 'weekly', remainingFraction: 1, resetsAt: paidReset },
               { channel: 'gemini', window: '5h', remainingFraction: 0.9 },
               { channel: 'gemini', window: 'weekly', remainingFraction: 0.7, resetsAt: paidReset },
-              { channel: 'argon', window: 'weekly', remainingFraction: 1, resetsAt: paidReset },
             ],
           };
         }
@@ -392,7 +390,6 @@ describe('AntigravityWarmupService', () => {
       channels: {
         thirdParty: { enabled: true, modelId: 'claude-sonnet-4-6', effort: 'high' },
         gemini: { enabled: true, modelId: 'gemini-3-flash', effort: 'low' },
-        argon: { enabled: true, modelId: 'gemini-4-argon', effort: 'medium' },
       },
     });
 
@@ -422,11 +419,10 @@ describe('AntigravityWarmupService', () => {
 
     await svc.tickAuto(true);
 
-    // 账号 1：thirdParty + argon 未开始滚动 → 预热；gemini 已消耗(0.7 < 1) → 不预热
-    // 账号 2（免费号只有 gemini 桶）：只预热 gemini；thirdParty/argon 自动标为 skipped-tier
+    // 账号 1：thirdParty 未开始滚动 → 预热；gemini 已消耗(0.7 < 1) → 不预热
+    // 账号 2（免费号只有 gemini 桶）：只预热 gemini；thirdParty 自动标为 skipped-tier
     expect(execCalls).toEqual([
       { slot: 1, channel: 'thirdParty', modelId: 'claude-sonnet-4-6', effort: 'high', prompt: 'hello-cycle' },
-      { slot: 1, channel: 'argon', modelId: 'gemini-4-argon', effort: 'medium', prompt: 'hello-cycle' },
       { slot: 2, channel: 'gemini', modelId: 'gemini-3-flash', effort: 'low', prompt: 'hello-cycle' },
     ]);
 
@@ -437,7 +433,6 @@ describe('AntigravityWarmupService', () => {
     // 瘦身设计：预热完成后不再立即强查 /usage，weeklyResetsAt 等后续自然查询再回填
     expect(acc1?.results?.thirdParty?.weeklyResetsAt).toBeUndefined();
     expect(acc2?.results?.thirdParty?.outcome).toBe('skipped-tier');
-    expect(acc2?.results?.argon?.outcome).toBe('skipped-tier');
     expect(acc2?.results?.gemini?.outcome).toBe('ok');
 
     // 同周期再次轮询不重复预热（即便过 6 小时且重实例化 Service 读持久化台账）
@@ -453,7 +448,7 @@ describe('AntigravityWarmupService', () => {
     });
     services.push(svcRestarted);
     await svcRestarted.tickAuto(true);
-    expect(execCalls).toHaveLength(3);
+    expect(execCalls).toHaveLength(2);
     expect(svcRestarted.status().accounts.find((a) => a.slot === 1)?.results?.thirdParty?.weeklyResetsAt).toBe(paidReset);
 
     // 周限额到期刷新后（resetsAt 已过 + 剩余回到 1.0），再次自动触发一次预热
@@ -467,7 +462,6 @@ describe('AntigravityWarmupService', () => {
         { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
         { channel: 'gemini', window: '5h', remainingFraction: 1 },
         { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
-        { channel: 'argon', window: 'weekly', remainingFraction: 1 },
       ],
     };
     quotas[2] = {
@@ -479,10 +473,9 @@ describe('AntigravityWarmupService', () => {
     };
 
     await svcRestarted.tickAuto(true);
-    expect(execCalls.slice(3).map((c) => `${c.slot}:${c.channel}`)).toEqual([
+    expect(execCalls.slice(2).map((c) => `${c.slot}:${c.channel}`)).toEqual([
       '1:thirdParty',
       '1:gemini',
-      '1:argon',
       '2:gemini',
     ]);
   });
@@ -1229,7 +1222,6 @@ rl.on('line', (line) => {
       channels: [
         { channel: 'thirdParty', requestedModelId: 'claude-sonnet-4-6', requestedEffort: 'high' },
         { channel: 'gemini', requestedModelId: 'gemini-3-flash', requestedEffort: 'low' },
-        { channel: 'argon' },
       ],
       interChannelDelayMs: 1,
       resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'native' }),
@@ -1245,13 +1237,12 @@ rl.on('line', (line) => {
     expect(newSessionCalls).toBe(1);
     expect(closeCalls).toBe(1);
     expect(disposed).toBe(true);
-    expect(setModels).toEqual(['claude-sonnet-4-6', 'gemini-3-flash', 'gemini-4-argon']);
-    expect(promptModels).toEqual(['claude-sonnet-4-6', 'gemini-3-flash', 'gemini-4-argon']);
-    expect(completed).toEqual(['thirdParty', 'gemini', 'argon']);
+    expect(setModels).toEqual(['claude-sonnet-4-6', 'gemini-3-flash']);
+    expect(promptModels).toEqual(['claude-sonnet-4-6', 'gemini-3-flash']);
+    expect(completed).toEqual(['thirdParty', 'gemini']);
     expect(batchRes).toEqual({
       thirdParty: { outcome: 'ok', modelId: 'claude-sonnet-4-6', effort: 'high' },
       gemini: { outcome: 'ok', modelId: 'gemini-3-flash', effort: 'low' },
-      argon: { outcome: 'ok', modelId: 'gemini-4-argon' },
     });
     expect(getAntigravityCatalog(acc.catalogKey)?.models.map((m) => m.slug)).toEqual([
       'gemini-3-flash',
@@ -1582,8 +1573,9 @@ rl.on('line', (line) => {
     expect(res1.thirdParty).toMatchObject({ outcome: 'error', quotaExhausted: true });
     expect(res1.gemini).toMatchObject({ outcome: 'error' });
 
-    // 2) 旧版无 variant 矩阵下第 2 通道需切换 effort 时重开 newSession：若第 2 通道 newSession 瞬时失败，第 3 通道必须继续重开新 session，绝不复用第 1 通道已关闭的 sessionId
+    // 2) 第 1 通道在中途执行失败后，第 2 通道必须关闭污染会话并重开新 newSession，绝不复用已污染的 clean-1
     let newSessCount = 0;
+    let promptAttempt = 0;
     const seenPromptSessions: string[] = [];
     const makeLegacySession = (sessionId: string) => ({
       sessionId,
@@ -1618,13 +1610,14 @@ rl.on('line', (line) => {
       initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
       newSession: async () => {
         newSessCount += 1;
-        if (newSessCount === 2) throw new Error('temporary session creation glitch');
         return makeLegacySession(`clean-${newSessCount}`);
       },
       unstable_setSessionModel: async () => ({}),
       loadSession: async () => makeLegacySession(`clean-${newSessCount}`),
       setSessionConfigOption: async () => ({ configOptions: [] }),
       prompt: async (params) => {
+        promptAttempt += 1;
+        if (promptAttempt === 1) throw new Error('temporary session creation glitch');
         seenPromptSessions.push((params as { sessionId: string }).sessionId);
         return { stopReason: 'end_turn' };
       },
@@ -1637,16 +1630,14 @@ rl.on('line', (line) => {
       channels: [
         { channel: 'thirdParty', requestedEffort: 'high' },
         { channel: 'gemini', requestedEffort: 'low' },
-        { channel: 'argon' },
       ],
       quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
       resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'native' }),
       createProcess: () => proc2,
     });
-    expect(res2.thirdParty).toMatchObject({ outcome: 'ok' });
-    expect(res2.gemini).toMatchObject({ outcome: 'error' });
-    expect(res2.argon).toMatchObject({ outcome: 'ok' });
-    expect(seenPromptSessions).toEqual(['clean-1', 'clean-3']);
+    expect(res2.thirdParty).toMatchObject({ outcome: 'error' });
+    expect(res2.gemini).toMatchObject({ outcome: 'ok' });
+    expect(seenPromptSessions).toEqual(['clean-2']);
 
     // 3) 第 1 通道报 403 restricted 时立即中断，且为后续未执行通道统一补齐 restricted 错误结果
     const completedChannels: string[] = [];

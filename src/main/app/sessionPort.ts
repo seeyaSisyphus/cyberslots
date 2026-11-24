@@ -23,6 +23,7 @@ import type {
   SessionUsageCost,
   ShadowRefusal,
   SlashCommandInfo,
+  SteerCancelResult,
   UnifiedMessage,
   WebDebugCard,
 } from '@shared/types';
@@ -109,6 +110,7 @@ export interface SessionCommandPort {
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
   ): Promise<boolean>;
+  cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   rename(sessionId: string, title: string): void;
   setModel(sessionId: string, modelId: string): Promise<void>;
   forkToEngine(sessionId: string, engine: SessionMeta['engine'], opts?: EngineSwitchOptions): Promise<SessionMeta>;

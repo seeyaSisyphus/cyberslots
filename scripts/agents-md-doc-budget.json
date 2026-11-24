@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 159030,
-      "updatedAt": "2026-11-23",
-      "reason": "新增契约 656（托管宿主就绪前失败必须抛 EngineStartError 归 engine/ready 并带根因首行+栈尾、根因行提取须容忍前导空白）：2026-11-23 dsh 会话连续报错事故的机制收口 —— 共享宿主在 createAdapter 的 build 阶段被 ensure 拉起，裸 Error 被通用归因标成 app.startup 且缩进 Error 行被末 6 行吞掉，用户只能看到「本程序启动失败」，属跨引擎通用不变式；engine.md 原预算无余量，仅上调到本次实测体积"
+      "max": 160087,
+      "updatedAt": "2026-11-24",
+      "reason": "新增契约 669（子代理完整历史通道三态语义：无独立通道必须返回 source=live-only 而非 unavailable，双端首探停表）：2026-11-24 用户实测 kimi 子代理过程弹窗必弹「完整历史暂不可用」，实为该引擎本无完整历史通道属正常形态；engine.md 原预算无余量（159030/159030），仅上调到本次实测体积"
     }
   },
   "history": [
@@ -133,6 +133,13 @@
       "from": 158213,
       "to": 159030,
       "reason": "新增契约 656（托管宿主就绪前失败必须抛 EngineStartError 归 engine/ready 并带根因首行+栈尾、根因行提取须容忍前导空白）：2026-11-23 dsh 会话连续报错事故的机制收口 —— 共享宿主在 createAdapter 的 build 阶段被 ensure 拉起，裸 Error 被通用归因标成 app.startup 且缩进 Error 行被末 6 行吞掉，用户只能看到「本程序启动失败」，属跨引擎通用不变式；engine.md 原预算无余量，仅上调到本次实测体积"
+    },
+    {
+      "at": "2026-11-24",
+      "file": "engine.md",
+      "from": 159030,
+      "to": 160087,
+      "reason": "新增契约 669（子代理完整历史通道三态语义：无独立通道必须返回 source=live-only 而非 unavailable，双端首探停表）：2026-11-24 用户实测 kimi 子代理过程弹窗必弹「完整历史暂不可用」，实为该引擎本无完整历史通道属正常形态；engine.md 原预算无余量（159030/159030），仅上调到本次实测体积"
     }
   ]
 }

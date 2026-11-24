@@ -100,12 +100,13 @@ function clickButtonWithText(container: HTMLElement, text: string): void {
 }
 
 describe('mobile activity tail hold', () => {
-  it('holdOpen 保持活动窗：工具间隙原位显示 Working…（停扫停表保留时间），下一工具续写同一组', async () => {
+  it('holdOpen 保持活动窗：工具间隙原位显示 Working（停扫停表保留时间），下一工具续写同一组', async () => {
     vi.setSystemTime(1000);
     const entries = [readTool('t1', 'completed', 1000)];
     const { container, root } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
     expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
-    expect(container.textContent).toContain('Working…');
+    expect(container.textContent).toContain('Working');
+    expect(container.textContent).not.toContain('Working…');
     expect(container.textContent).toContain('1 step · 0s');
     expect(container.querySelector('.tool-scan')).toBeNull();
     expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
@@ -123,7 +124,7 @@ describe('mobile activity tail hold', () => {
     });
     expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('exploring');
     expect(container.textContent?.split('Exploring').length).toBe(2); // 只有一份顶栏
-    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Working');
     expect(container.querySelector('.tool-scan')).toBeTruthy();
     expect(container.textContent).toContain('2 steps ·');
     expect(container.textContent).toContain('t2');
@@ -132,13 +133,13 @@ describe('mobile activity tail hold', () => {
   it('holdOpen 翻转 false：摘要立即接顶栏（静线收拢），220ms 后预览卸载，后续帧不再重开', async () => {
     const entries = [readTool('t1', 'completed', 1000)];
     const { container, root } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
-    expect(container.textContent).toContain('Working…');
+    expect(container.textContent).toContain('Working');
 
     await act(async () => {
       root.render(<ActivityGroup group={group(entries)} holdOpen={false} />);
     });
     expect(container.textContent).toContain('Read 1 file');
-    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Working');
     expect(container.textContent).not.toContain('Exploring');
     expect(container.querySelector('.tool-scan')).toBeNull();
     expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
@@ -153,7 +154,7 @@ describe('mobile activity tail hold', () => {
       root.render(<ActivityGroup group={group(entries)} holdOpen={false} />);
     });
     expect(container.textContent?.split('Read 1 file').length).toBe(2);
-    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Working');
     expect(container.textContent).not.toContain('Exploring');
   });
 
@@ -441,12 +442,13 @@ describe('mobile ActivityGroup 4 态头部与选项 A 计时收敛', () => {
     expect(container.textContent).toContain('2 steps · 5s');
   });
 
-  it('在途 blocking wait 工具：显示 Waiting…、静线分隔，时间保留显示且停表不动', async () => {
+  it('在途 blocking wait 工具：显示 Waiting、静线分隔，时间保留显示且停表不动', async () => {
     vi.setSystemTime(1000);
     const entries = [executeTool('b1', 1000), waitTool('w1', 'in_progress')];
     const { container } = await mount(<ActivityGroup group={group(entries)} holdOpen />);
     expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
-    expect(container.textContent).toContain('Waiting…');
+    expect(container.textContent).toContain('Waiting');
+    expect(container.textContent).not.toContain('Waiting…');
     expect(container.querySelector('.tool-scan')).toBeNull();
     expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
     expect(container.textContent).toContain('2 steps · 0s');
@@ -458,12 +460,13 @@ describe('mobile ActivityGroup 4 态头部与选项 A 计时收敛', () => {
     expect(container.textContent).not.toContain('5s');
   });
 
-  it('holdOpen + bgActive=true 显示 Waiting…；bgActive 变 false 原位切回 Working…（均保留时间且冻结）', async () => {
+  it('holdOpen + bgActive=true 显示 Waiting；bgActive 变 false 原位切回 Working（均保留时间且冻结）', async () => {
     vi.setSystemTime(1000);
     const entries = [executeTool('b1', 1000)];
     const { container, root } = await mount(<ActivityGroup group={group(entries)} holdOpen bgActive />);
     expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('waiting');
-    expect(container.textContent).toContain('Waiting…');
+    expect(container.textContent).toContain('Waiting');
+    expect(container.textContent).not.toContain('Waiting…');
     expect(container.querySelector('[data-tool-divider]')).toBeTruthy();
     expect(container.textContent).toContain('1 step · 0s');
 
@@ -471,8 +474,9 @@ describe('mobile ActivityGroup 4 态头部与选项 A 计时收敛', () => {
       root.render(<ActivityGroup group={group(entries)} holdOpen bgActive={false} />);
     });
     expect(container.querySelector('[data-activity-mode]')?.getAttribute('data-activity-mode')).toBe('working');
-    expect(container.textContent).toContain('Working…');
-    expect(container.textContent).not.toContain('Waiting…');
+    expect(container.textContent).toContain('Working');
+    expect(container.textContent).not.toContain('Working…');
+    expect(container.textContent).not.toContain('Waiting');
     expect(container.textContent).toContain('1 step · 0s');
   });
 

@@ -25,6 +25,30 @@ import type { RaceContextRecipe } from './raceContext';
  *  不计入 RACE_ROLES（配置 UI 不展示），仅用于 sessions/preJudgeRecommendation。 */
 export type RaceRole = 'racerA' | 'racerB' | 'racerC' | 'judge' | 'builder' | 'auditor' | 'preJudge';
 
+/** 允许在运行中人工追加补充指令（steer 通道）的角色子集（契约 422）。 */
+export type RaceSteerableRole = 'builder' | 'auditor';
+
+export type RacePendingSteerStatus = 'accepted' | 'returned';
+
+export type RacePendingSteerReturnReason = 'user' | 'engine' | 'stage-changed' | 'halted';
+
+/** 赛马泳道待引擎读取或未读取已退回的补充指令（进程内瞬态，不落盘）。 */
+export interface RacePendingSteer {
+  id: string;
+  sessionId: string;
+  text: string;
+  attachmentCount: number;
+  /** 仅桌面本机投影附带；远程投影一律省略本机路径。 */
+  attachments?: string[];
+  createdAt: number;
+  /** 退回冻结时记录或在投影中估算；accepted 态以 now - createdAt 计算。 */
+  elapsedMs?: number;
+  status: RacePendingSteerStatus;
+  returnReason?: RacePendingSteerReturnReason;
+  confirmable: boolean;
+  cancellable: boolean;
+}
+
 export const RACE_ROLES: readonly RaceRole[] = ['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor'] as const;
 
 /** 选手角色子集（A/B 必选，C 可选）。 */
@@ -132,9 +156,7 @@ export function isTerminalStage(stage: RaceStage): boolean {
  * - 执行 → 执行者
  * - 独立审计 → 审计
  * - 修复回环 → 执行者 + 审计（修复中可预置审计员，停摆时换审计员解卡）
- * - 其余（config / done）→ 空（无环节在跑）
- *
- * `preJudge`（AI 初审，编排器内部临时角色）永不出现在可调集合里。
+ * `judging` 里同时列出参赛选手（供「重跑规划」前置调整）与 `preJudge`（AI 初审开启且存在配置时由视图层过滤保留）。
  */
 export function tuneableRolesForStage(
   stage: RaceStage,
@@ -146,7 +168,7 @@ export function tuneableRolesForStage(
     case 'rebuttal':
       return [...racers];
     case 'judging':
-      return [...racers, 'judge'];
+      return [...racers, 'preJudge', 'judge'];
     case 'building':
       return ['builder'];
     case 'auditing':
@@ -169,8 +191,7 @@ export function tuneableRolesForStage(
  * 都有 `if (stage !== 'x' && stage !== 'repairing') return;` 的纯落盘分支），
  * 提前配置是**天然支持**的能力，前端无权把它锁死。
  *
- * 顺序与界面呈现一致：选手 A/B/C（已剔除的不列）→ 裁判 → 执行者 → 审计；
- * `preJudge`（编排器内部临时角色）永不出现在这里。
+ * 顺序与界面呈现一致：选手 A/B/C（已剔除的不列）→ 初审（启用且非 off/designate 时由视图层保留）→ 裁判 → 执行者 → 审计。
  *
  * `done` 返回空集：`raceCommandAllowed` 对 `updateRole` 的门是 NOT_DONE，
  * 赛马终结后再列角色只会让用户点了没反应。
@@ -178,7 +199,7 @@ export function tuneableRolesForStage(
 export function allTuneableRoles(stage: RaceStage, eliminated?: readonly RaceRole[]): RaceRole[] {
   if (stage === 'done') return [];
   const racers = RACER_ROLES.filter((r) => !eliminated?.includes(r));
-  return [...racers, 'judge', 'builder', 'auditor'];
+  return [...racers, 'preJudge', 'judge', 'builder', 'auditor'];
 }
 
 /** 角色相对当前环节的位置（仅用于界面标注「当前环节 / 待执行 / 已过」）。 */
@@ -862,6 +883,8 @@ export interface RaceGroup {
   /** 进程内瞬态：当前阶段已切入但尚未向引擎发出 prompt 的角色（如二审前置 changesDigest 窗口），
    *  用于避免复用上轮空闲会话时在派发前被误判为「已停止」或被并发 resume 双发。落盘时剔除。 */
   preparingRoles?: RaceRole[];
+  /** 进程内瞬态（不落盘）：各可引导角色已受理但尚未被引擎读取（或未读取已退回）的补充指令。 */
+  pendingSteers?: Partial<Record<RaceSteerableRole, RacePendingSteer[]>>;
   createdAt: number;
   updatedAt: number;
 }
@@ -906,7 +929,7 @@ export interface RaceCreateRequest {
   contextSeed?: string;
   /** 双端编辑器的选择配方；conversation 由主进程用完整消息库重建快照。 */
   contextRecipe?: RaceContextRecipe;
-  /** Default 3; audit↔repair loop bound. */
+  /** Default 5; audit↔repair loop bound. */
   maxRepairRounds?: number;
   /** AI 初审模式；省略 = off（纯人工 4 选 1）。 */
   preJudgeMode?: RacePreJudgeMode;
@@ -950,6 +973,8 @@ export type RaceEvent =
   | { type: 'race.preparing'; preparingRoles?: RaceRole[] }
   /** 角色回合后台挂起等待 drain 状态变化（awaiting=true 时客户端应维持「运行中」）。 */
   | { type: 'race.bgDrain'; sessionId: string; awaiting: boolean }
+  /** 可引导角色（builder/auditor）待送达/退回补充指令清单变化。 */
+  | { type: 'race.steerPending'; role: RaceSteerableRole; items: RacePendingSteer[] }
   /** Recoverable orchestration error (a role failed, etc.). */
   | { type: 'race.error'; message: string; role?: RaceRole }
   /** Whole race finished (audit passed, repair budget exhausted, or user

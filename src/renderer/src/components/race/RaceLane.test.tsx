@@ -13,6 +13,9 @@ import RaceLane from './RaceLane';
 import { makeTestRaceViewModel } from '../../../../../test/raceViewModelFixture';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
+import { useToastStore } from '../../store/toastStore';
+import type { RacePendingSteer } from '@shared/race';
+import type { SteerCancelResult } from '@shared/types';
 
 const roots: Root[] = [];
 
@@ -391,5 +394,156 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     expect(container.textContent).toContain('第二行详细要求正文内容_EXPANDED_DETAIL');
     expect(container.textContent).toContain('开始分析');
     expect(Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('收起'))).toBeUndefined();
+  });
+
+  it('底部 RaceSteerRail：accepted 状态、不可确认提示、撤回与 consumed 语义不误消', async () => {
+    useToastStore.getState().dismiss();
+    const cancelMock = vi.fn<(_id: string) => Promise<SteerCancelResult>>().mockResolvedValueOnce('consumed');
+    const pendingSteers: RacePendingSteer[] = [
+      {
+        id: 's-wait',
+        sessionId: 'sess-builder',
+        text: '请补充空态单元测试',
+        attachmentCount: 0,
+        createdAt: 1,
+        elapsedMs: 12_000,
+        status: 'accepted',
+        confirmable: false,
+        cancellable: true,
+      },
+      {
+        id: 's-lock',
+        sessionId: 'sess-builder',
+        text: '不可撤回的队列项',
+        attachmentCount: 0,
+        createdAt: 1,
+        elapsedMs: 4_000,
+        status: 'accepted',
+        confirmable: true,
+        cancellable: false,
+      },
+    ];
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="Kimi · k3.1-pro"
+          sessionId="sess-builder"
+          running
+          sendSteering={vi.fn(async () => ({ delivery: 'steered' as const }))}
+          pendingSteers={pendingSteers}
+          onCancelSteering={cancelMock}
+          fill
+        />,
+      );
+    });
+
+    const rail = container.querySelector('[data-race-steer-rail]');
+    expect(rail).not.toBeNull();
+    expect(rail?.textContent).toContain('2 条待读取');
+    expect(rail?.textContent).toContain('请补充空态单元测试');
+    expect(rail?.textContent).toContain('12s');
+    expect(rail?.textContent).toContain('ⓘ');
+
+    // 点击 s-wait 的撤回钮 → 返回 'consumed' 时展示离开等待提示而不自行删项
+    const cancelBtn = rail?.querySelector('[data-race-steer-item="s-wait"] button[aria-label="撤回"]') as HTMLButtonElement | null;
+    expect(cancelBtn).not.toBeNull();
+    await act(async () => {
+      cancelBtn?.click();
+      await Promise.resolve();
+    });
+    expect(cancelMock).toHaveBeenCalledWith('s-wait');
+    expect(rail?.textContent).toContain('当前指令已从等待列表移出');
+    // s-lock 不可撤回时无撤回 button
+    expect(rail?.querySelector('[data-race-steer-item="s-lock"] button[aria-label="撤回"]')).toBeNull();
+  });
+
+  it('底部 RaceSteerRail：退回条目在停跑时仍可移除；运行中支持重发、编辑回填附件与诚实 toast', async () => {
+    useToastStore.getState().dismiss();
+    const returnedItem: RacePendingSteer = {
+      id: 's-ret',
+      sessionId: 'sess-builder',
+      text: '先修边界再跑编译',
+      attachmentCount: 1,
+      attachments: ['/tmp/steer-edit.png'],
+      createdAt: 1,
+      status: 'returned',
+      returnReason: 'stage-changed',
+      confirmable: true,
+      cancellable: false,
+    };
+    const sendMock = vi.fn(async () => ({ delivery: 'steered' as const }));
+    const dismissMock = vi.fn(async () => true);
+
+    const root = createRoot(container);
+    roots.push(root);
+    // 非运行态：仍展示退回项与移除钮，但不开放重发/编辑
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="Codex"
+          sessionId="sess-builder"
+          running={false}
+          pendingSteers={[returnedItem]}
+          onDismissSteering={dismissMock}
+          fill
+        />,
+      );
+    });
+    expect(container.querySelector('[data-race-steer-item="s-ret"]')?.textContent).toContain('环节已切换或结束');
+    expect(container.querySelector('button[aria-label="重发"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="编辑"]')).toBeNull();
+    await act(async () => {
+      (container.querySelector('button[aria-label="移除"]') as HTMLButtonElement | null)?.click();
+      await Promise.resolve();
+    });
+    expect(dismissMock).toHaveBeenCalledWith('s-ret');
+
+    // 切到可引导运行态：点重发直通 sendSteering（带 attachments + replaceSteerId），点编辑回填草稿与附件并重提
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="Codex"
+          sessionId="sess-builder"
+          running
+          sendSteering={sendMock}
+          pendingSteers={[returnedItem]}
+          onDismissSteering={dismissMock}
+          fill
+        />,
+      );
+    });
+    await act(async () => {
+      (container.querySelector('button[aria-label="重发"]') as HTMLButtonElement | null)?.click();
+      await Promise.resolve();
+    });
+    expect(sendMock).toHaveBeenLastCalledWith(
+      '先修边界再跑编译',
+      ['/tmp/steer-edit.png'],
+      expect.objectContaining({ clientId: expect.any(String), replaceSteerId: 's-ret' }),
+    );
+    expect(useToastStore.getState().active?.message).toBe('✓ 引擎已受理，等待读取');
+
+    await act(async () => {
+      (container.querySelector('button[aria-label="编辑"]') as HTMLButtonElement | null)?.click();
+    });
+    const ta = container.querySelector('textarea') as HTMLTextAreaElement | null;
+    expect(ta?.value).toBe('先修边界再跑编译');
+    // 已恢复图片预览占位 → 不加文字只点发送也可送出原附件 + replaceSteerId
+    const submitBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '发送');
+    expect(submitBtn?.disabled).toBe(false);
+    await act(async () => {
+      submitBtn?.click();
+      await Promise.resolve();
+    });
+    expect(sendMock).toHaveBeenLastCalledWith(
+      '先修边界再跑编译',
+      ['/tmp/steer-edit.png'],
+      expect.objectContaining({ clientId: expect.any(String), replaceSteerId: 's-ret' }),
+    );
   });
 });

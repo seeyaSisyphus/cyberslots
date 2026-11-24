@@ -1,5 +1,5 @@
 # 4.28 桌面萌宠（Desktop Pet，2026-08-12）
-- **萌宠接入宿主赛马活跃态（2026-11-25，功能设计遗漏收口，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目 · 契约 681）**：
+- **萌宠接入宿主赛马活跃态（2026-11-25，功能设计遗漏收口，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目 · 契约 684）**：
   - **判据**：萌宠此前只按会话本体 + 后台任务分桶（`boardSessionLane` + `isBackgroundRunning`），单跑一场赛马时宿主 `status` 仍是 `idle`，萌宠误显空闲、悬浮气泡也列不出该任务，与首页 / 侧栏 / 总控台的赛马可见性不一致。
   - **① 注入只读赛马投影（`src/main/pet/PetWindow.ts` / `src/main/index.ts`）** —— 新增 `bindRaces(race, domainBus)`：只读 `RaceManager.viewModels({ includeBodies: false })`（不另读 `RaceGroup` 阶段）、`race.updated` 事件触发 `syncStatus()`；`destroy` 成对解绑 `offRaceUpdated`，重复绑定先退旧 listener。`index.ts` 在 `new PetWindow(...)` 后装配。
   - **② 统一裁决取任务种类** —— `boardActivityRows()` 把每个看板会话裁决成 `{ session, lane, activity, hostRace }`，`boardTaskKind()` 优先级 `awaiting > error > working`：赛马待决策 → `awaiting`（气泡「等待你的审批」）、赛马在跑（含 AI 初审）→ `working`、被打断 → `error`（文案「任务已被手动打断」）；心境仲裁复用既有 `tempMoodTimer` / `lastMood` 去重，临时庆祝 / 报错心境不被打断。

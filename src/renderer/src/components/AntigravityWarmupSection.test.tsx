@@ -88,7 +88,6 @@ const multiPool: AntigravityAccountPoolSnapshot = {
         windows: [
           { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
           { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
-          { channel: 'argon', window: 'weekly', remainingFraction: 1 },
         ],
       },
     },
@@ -124,7 +123,7 @@ describe('AntigravityWarmupSection (Desktop)', () => {
     // 账号列表采用契约 149 中性复选行，含检测桶摘要；且扁平化去内层边框（整块仅一层 SettingGroup 外框）
     expect(container.textContent).toContain('paid@example.com');
     expect(container.textContent).toContain('free@example.com');
-    expect(container.textContent).toContain('已检测桶：Claude / GPT · Gemini · Gemini Argon');
+    expect(container.textContent).toContain('已检测桶：Claude / GPT · Gemini');
     expect(container.textContent).toContain('已检测桶：Gemini');
     expect(container.querySelectorAll('div.divide-y.rounded-xl.border')).toHaveLength(1);
     const firstCheckbox = container.querySelector('[role="checkbox"]');
@@ -320,14 +319,14 @@ describe('AntigravityWarmupSection (Desktop)', () => {
     const slot2Catalog = vi.fn(async () => ({ models: [] }));
     mockDesktopApi({ antigravityCatalogGet: slot2Catalog });
 
-    // Slot 1 是只有 gemini 桶的账号，Slot 2 有 thirdParty/argon：挂载设置页不得后台唤醒备用槽跑目录探针
+    // Slot 1 是只有 gemini 桶的账号，Slot 2 有 thirdParty + gemini：挂载设置页不得后台唤醒备用槽跑目录探针
     const freeActivePool: AntigravityAccountPoolSnapshot = {
       activeSlot: 1,
       queriedAt: 1,
       multiAccountSupported: true,
       accounts: [
         { slot: 1, isolated: false, configured: true, status: 'ready', email: 'free@example.com', quota: { queriedAt: 1, windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 1 }] } },
-        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'ultra@example.com', quota: { queriedAt: 1, windows: [{ channel: 'thirdParty', window: 'weekly', remainingFraction: 1 }, { channel: 'argon', window: 'weekly', remainingFraction: 1 }] } },
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'ultra@example.com', quota: { queriedAt: 1, windows: [{ channel: 'thirdParty', window: 'weekly', remainingFraction: 1 }, { channel: 'gemini', window: 'weekly', remainingFraction: 1 }] } },
       ],
     };
 

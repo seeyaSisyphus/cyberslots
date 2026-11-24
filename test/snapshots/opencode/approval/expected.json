@@ -1,18 +1,18 @@
 [
   {
-    "text": "<text:length=32>",
+    "text": "<text:length=8>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
-    "text": "<text:length=34>",
+    "text": "<text:length=59>",
     "turnId": 1,
     "type": "thinking.delta"
   },
   {
     "status": "in_progress",
     "title": "shell",
-    "toolCallId": "call_00_zb4dFx3NWr91xjmDPAl64752",
+    "toolCallId": "call_00_PuAYIWN4IRfWy4wBmvs15927",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -24,7 +24,7 @@
     },
     "status": "in_progress",
     "title": "<text:length=21>",
-    "toolCallId": "call_00_zb4dFx3NWr91xjmDPAl64752",
+    "toolCallId": "call_00_PuAYIWN4IRfWy4wBmvs15927",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -50,7 +50,7 @@
         "optionId": "reject"
       }
     ],
-    "requestId": "per_1f7c476e1001WnDa2nc7jzlewD",
+    "requestId": "per_20b27ef7f001fC0n4fU1R4FGTY",
     "title": "shell",
     "turnId": 1,
     "type": "permission.request"
@@ -65,7 +65,7 @@
     },
     "status": "completed",
     "title": "<text:length=21>",
-    "toolCallId": "call_00_zb4dFx3NWr91xjmDPAl64752",
+    "toolCallId": "call_00_PuAYIWN4IRfWy4wBmvs15927",
     "toolKind": "execute",
     "toolName": "shell",
     "turnId": 1,
@@ -74,33 +74,23 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12705
+    "used": 14208
   },
   {
-    "text": "<text:length=40>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=12>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=15>",
+    "text": "<text:length=26>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12743
+    "used": 14240
   },
   {
-    "costUsd": 0.0035136639999999997,
+    "costUsd": 0.009817896,
     "size": 0,
     "type": "usage.update",
-    "used": 12743
+    "used": 14240
   },
   {
     "backgroundPending": false,
@@ -109,11 +99,11 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 2,
-      "cachedInputTokens": 20992,
-      "contextUsed": 12743,
-      "inputTokens": 25364,
-      "outputTokens": 84,
-      "totalTokens": 25448
+      "cachedInputTokens": 14208,
+      "contextUsed": 14240,
+      "inputTokens": 28367,
+      "outputTokens": 81,
+      "totalTokens": 28448
     }
   }
 ]

@@ -27,6 +27,7 @@ import {
   bubbleFamilyRanks,
   computeFamilyTimestamps,
   effectiveSessionRank,
+  SESSION_STATUS_RANK,
   statusRank,
   withDerivedFamilyNodes,
   type DerivedFamilySignal,
@@ -61,14 +62,20 @@ export function mergeSessionUniverse(
   return mergeSharedSessionUniverse(sessions, hidden);
 }
 
-/** 会话列表排序键（移动端首页）。updatedAt 为默认（与桌面侧栏一致）；标题/状态/未读为快速整理。 */
-export type SessionSortKey = 'updatedAt' | 'updatedAtAsc' | 'title' | 'status' | 'unread';
+/** 会话列表排序键（移动端首页，与桌面侧栏 FilterMenu 三选完全对齐）。默认 'status'（进行中优先）。 */
+export type SessionSortKey = 'status' | 'updated' | 'created';
 
 export { statusRank };
 
 /** 宿主排序信号表：新调用点可传 `activeAt` 数字表（共享 hook 产物），旧调用点传
  *  `RaceSortSignal` 对象表；两种输入语义等价（number 即 activeAt）。 */
 export type MobileRaceSignalMap = ReadonlyMap<string, RaceSortSignal | number>;
+
+export interface SessionSortData {
+  familyTimes: ReadonlyMap<string, number>;
+  familyRanks: ReadonlyMap<string, number>;
+  rankOf: (s: SessionSummary) => number;
+}
 
 /** 空信号表（默认参数与无赛马场景共用的稳定引用，避免每次渲染新建）。 */
 export const EMPTY_RACE_SIGNALS: MobileRaceSignalMap = new Map();
@@ -100,21 +107,69 @@ export function raceFamilyUniverse(
 // 桌面侧栏与移动端「进行中优先」排序共用同一份逻辑，只保留调用处传入各自信号表（dispatching/bgRunning/raceSignals）。
 
 /**
- * 首页会话列表排序：家族聚合仅用于排序期时间推导（内存实时计算、不落盘），
- * 子孙活动把整块顶起，展示时间恒用会话自身 updatedAt。
- * 家族时间戳必须基于「全量宇宙」（mergeSessionUniverse 装配，含已归档等隐藏
- * 成员）推导 —— 只传展示集会在归档中间层处断链，子孙最新活动顶不起根行，
- * 整族排序按根自身时间掉落。「进行中优先」的状态梯队按家族子树最优有效状态
- * 冒泡（bubbleFamilyRanks：树形拓扑下家族块位置由根行决定，只看根自身会把
- * 「子分支在跑」的整族沉到空闲堆）；未读一律用会话自身值，不跨对话集协同。
- * 赛马宿主：角色会话不在手机端宇宙内，经 raceFamilyUniverse 合成家族节点补链；
- * 「进行中优先」下宿主自身空闲（idle/closed/starting）时由名下赛马信号接管梯队
- * （与卡片状态图标/桌面 RowIndicator 同口径，自身有明确状态时不越权）。
- *
- * `bgRunning`：回合已收尾但引擎侧后台任务仍存活/待接续的会话集（调用点按
- * `@shared/boardSessions.isBackgroundRunning` 投影）。它们与前台在跑同属
- * 「进行中」梯队 —— 主进程不盖 `completedAt`、不发完成通知，排序若只看自身
- * status 会把正在干活的会话沉到「已完成」堆里。
+ * 预计算首页排序所需的家族时间与状态梯队快照（供列表排序与项目分组排序复用）。
+ * - 家族时间：融合普通父子树 + 赛马宿主/选手虚拟边 + XAgent 派发时间。
+ * - 状态梯队：归档节点自身视为 idle（不让归档子树上的残留错误/待审顶起在途家族），
+ *   但仍保留在 universe 中使未归档活跃后代可穿透冒泡（与桌面侧栏 sidebarModel 口径一致）。
+ */
+export function computeSessionSortData(
+  universe: SessionSummary[],
+  dispatching: Record<string, boolean> = {},
+  raceSignals: MobileRaceSignalMap = EMPTY_RACE_SIGNALS,
+  bgRunning?: ReadonlySet<string>,
+  derivedSignals?: Readonly<Record<string, DerivedFamilySignal>>,
+  activities?: ReadonlyMap<string, SessionActivitySnapshot>,
+): SessionSortData {
+  const familyTimes = computeFamilyTimestamps(
+    withDerivedFamilyNodes(raceFamilyUniverse(universe, raceSignals), derivedSignals, '__xagent__'),
+  );
+  const rankOf = (s: SessionSummary): number => {
+    if (s.archivedAt != null) return SESSION_STATUS_RANK.idle;
+    const fromTable = activities?.get(s.id)?.rank;
+    if (fromTable !== undefined) return fromTable;
+    const raceSignal = raceSignals.get(s.id);
+    return effectiveSessionRank(s.status, {
+      dispatching: dispatching[s.id],
+      bgRunning: bgRunning?.has(s.id),
+      raceHint: typeof raceSignal === 'object' ? raceSignal?.hint ?? undefined : undefined,
+    });
+  };
+  const familyRanks = bubbleFamilyRanks(universe, rankOf);
+  return { familyTimes, familyRanks, rankOf };
+}
+
+/** 使用预计算的 SessionSortData 执行会话列表排序（status / updated / created）。 */
+export function sortSessionsWithData(
+  list: SessionSummary[],
+  key: SessionSortKey,
+  data: SessionSortData,
+): SessionSummary[] {
+  const arr = [...list];
+  const recencyOf = (s: SessionSummary): number => data.familyTimes.get(s.id) ?? s.updatedAt;
+  const familyRankOf = (s: SessionSummary): number => data.familyRanks.get(s.id) ?? data.rankOf(s);
+  switch (key) {
+    case 'status':
+      arr.sort(
+        (a, b) => familyRankOf(a) - familyRankOf(b) || recencyOf(b) - recencyOf(a),
+      );
+      break;
+    case 'created':
+      // 「创建时间」按会话自身创建时间降序（不做家族冒泡，与桌面侧栏 sidebarModel 一致）。
+      arr.sort((a, b) => (b.createdAt ?? b.updatedAt) - (a.createdAt ?? a.updatedAt));
+      break;
+    case 'updated':
+    default:
+      arr.sort((a, b) => recencyOf(b) - recencyOf(a) || b.updatedAt - a.updatedAt);
+      break;
+  }
+  return arr;
+}
+
+/**
+ * 首页会话列表排序：规则与桌面侧栏完全对齐。
+ * - status（进行中优先，默认）：家族有效状态梯队升序 → 家族时间降序 → 自身更新时间降序；
+ * - updated（更新时间）：家族时间降序 → 自身更新时间降序；
+ * - created（创建时间）：自身创建时间降序 → 自身更新时间降序。
  */
 export function sortSessions(
   list: SessionSummary[],
@@ -126,46 +181,8 @@ export function sortSessions(
   derivedSignals?: Readonly<Record<string, DerivedFamilySignal>>,
   activities?: ReadonlyMap<string, SessionActivitySnapshot>,
 ): SessionSummary[] {
-  const arr = [...list];
-  const familyTimes = computeFamilyTimestamps(
-    withDerivedFamilyNodes(raceFamilyUniverse(universe, raceSignals), derivedSignals, '__xagent__'),
-  );
-  const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
-  const rankOf = (s: SessionSummary): number => {
-    const fromTable = activities?.get(s.id)?.rank;
-    if (fromTable !== undefined) return fromTable;
-    const raceSignal = raceSignals.get(s.id);
-    return effectiveSessionRank(s.status, {
-      dispatching: dispatching[s.id],
-      bgRunning: bgRunning?.has(s.id),
-      raceHint: typeof raceSignal === 'object' ? raceSignal?.hint ?? undefined : undefined,
-    });
-  };
-  switch (key) {
-    case 'updatedAtAsc':
-      arr.sort((a, b) => a.updatedAt - b.updatedAt);
-      break;
-    case 'title':
-      arr.sort((a, b) => a.title.localeCompare(b.title, 'zh') || b.updatedAt - a.updatedAt);
-      break;
-    case 'status': {
-      // 状态梯队按「家族整体」取子树最优有效状态（bubbleFamilyRanks 契约注释）：
-      // dispatching/running/赛马信号/后台任务仍按各会话自身优先（rankOf），
-      // 再沿祖先链冒泡 —— 在跑/在等的子分支把根行（家族块）顶进对应梯队。
-      // 次级键用家族时间。
-      const familyRanks = bubbleFamilyRanks(universe, rankOf);
-      const familyRankOf = (s: SessionSummary): number => familyRanks.get(s.id) ?? rankOf(s);
-      arr.sort((a, b) => familyRankOf(a) - familyRankOf(b) || recencyOf(b) - recencyOf(a));
-      break;
-    }
-    case 'unread':
-      // 未读按各会话自身未读排，次级键用家族时间。
-      arr.sort((a, b) => Number(!!b.unread) - Number(!!a.unread) || recencyOf(b) - recencyOf(a));
-      break;
-    default:
-      arr.sort((a, b) => recencyOf(b) - recencyOf(a) || b.updatedAt - a.updatedAt);
-  }
-  return arr;
+  const data = computeSessionSortData(universe, dispatching, raceSignals, bgRunning, derivedSignals, activities);
+  return sortSessionsWithData(list, key, data);
 }
 
 /**

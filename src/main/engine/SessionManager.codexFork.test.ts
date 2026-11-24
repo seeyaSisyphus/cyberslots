@@ -6,8 +6,8 @@
  *   ② 分支 meta 落 `forkPendingFromId` / `forkPendingLastTurnId`，且**不写 contextSeed**
  *      （原生分叉无需重放历史；写了就会双份灌）；
  *   ③ 两个待就标记**不进广播**（纯主进程与适配器之间的状态，渲染层不消费）；
- *   ④ 派生前置：源忙或历史被恢复 → 禁用原生分叉、改走种子并公告（只按真实忙源公告）；
- *      裸 starting/warmup 不算忙 → 可原生分叉且无公告。
+ *   ④ 派生前置：源忙或历史被恢复 → 禁用原生分叉、改走种子并按需公告（仅普通 fork / 切引擎写忙源公告，
+ *      sidechat 隐藏继承历史且依附源会话，不落忙源公告）；裸 starting/warmup 不算忙 → 可原生分叉且无公告。
  */
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -132,7 +132,7 @@ describe('SessionManager.fork · codex 惰性分叉', () => {
 });
 
 describe('SessionManager.fork · 源会话进行中', () => {
-  it('★ 忙时源：不调用 fork/forkSource，历史按崩溃语义收口且种子标「被中断」', async () => {
+  it('★ 忙时源（普通 fork）：不调用 fork/forkSource，历史按崩溃语义收口、种子标「被中断」且写忙源公告', async () => {
     const sm = makeSM();
     const calls: string[] = [];
     const parent = injectParent(sm, {
@@ -155,10 +155,11 @@ describe('SessionManager.fork · 源会话进行中', () => {
       toolKind: 'read', status: 'in_progress', content: { text: '半截输出' }, createdAt: 3,
     });
 
-    const branch = await sm.fork('p1', { sidechat: true });
+    const branch = await sm.fork('p1');
 
     // 忙时不得为 fork 唤醒/驱动源引擎，原生分叉一律禁用。
     expect(calls).toEqual([]);
+    expect(branch.sidechat).toBeUndefined();
     expect(branch.forkPendingFromId).toBeUndefined();
     expect(branch.engineSessionId).toBeUndefined();
     expect(branch.contextSeed).toBeTruthy();
@@ -183,7 +184,94 @@ describe('SessionManager.fork · 源会话进行中', () => {
     );
   });
 
-  it('★ 忙时源 + worktree：公告说明保留切换时的消息和代码', async () => {
+  it('★ 忙时源 + worktree（普通 fork）：公告说明保留切换时的消息和代码', async () => {
+    const sm = makeSM();
+    const parent = injectParent(sm, {
+      forkSource: async () => {
+        throw new Error('source is busy — forkSource must not be called');
+      },
+      dispose: async () => undefined,
+    });
+    parent.sessions.get('p1')!.meta.status = 'running';
+    parent.sessions.get('p1')!.meta.worktree = { branch: 'cs/source', entries: [] };
+    const forkFrom = vi.spyOn(worktreeService, 'forkFrom').mockResolvedValue({
+      worktree: { branch: 'cs/branch', entries: [] },
+      warnings: [],
+      pathMap: [],
+    });
+
+    try {
+      const branch = await sm.fork('p1');
+      expect(forkFrom).toHaveBeenCalledTimes(1);
+      expect(branch.worktree?.branch).toBe('cs/branch');
+      const notes = branchNotes(sm, branch.id);
+      expect(notes).toContain(
+        '源会话在切换时有任务执行：分支保留切换时的消息记录和代码，未完成的步骤显示为已取消；后续进展请查看源会话。',
+      );
+      expect(branch.contextSeed).toBeTruthy();
+    } finally {
+      forkFrom.mockRestore();
+    }
+  });
+
+  it('★ 忙时源且 adapter 未启动（普通 fork）：不为 fork 冷唤醒源引擎（adapter 仍 undefined）', async () => {
+    const sm = makeSM();
+    const parent = injectParent(sm); // 冷会话：没有 adapter
+    parent.sessions.get('p1')!.meta.status = 'running';
+
+    const branch = await sm.fork('p1');
+
+    expect(parent.sessions.get('p1')!.adapter).toBeUndefined();
+    expect(branch.contextSeed).toBeTruthy();
+    expect(branchNotes(sm, branch.id).some((t) => t.includes('切换时有任务执行'))).toBe(true);
+  });
+
+  it('★ 运行中开 sidechat：不调用 fork/forkSource、历史按 handover 收口且不写忙源公告', async () => {
+    const sm = makeSM();
+    const calls: string[] = [];
+    const parent = injectParent(sm, {
+      fork: async () => {
+        calls.push('fork');
+        return { engineSessionId: 'native-thread' };
+      },
+      forkSource: async () => {
+        calls.push('forkSource');
+        return { threadId: 'thread-parent', lastTurnId: 'turn-done' };
+      },
+      dispose: async () => undefined,
+    });
+    parent.sessions.get('p1')!.meta.status = 'running';
+    parent.messageStore.append('p1', {
+      kind: 'thinking', id: 'th1', turnId: 1, text: '思考到一半', streaming: true, createdAt: 2,
+    });
+    parent.messageStore.append('p1', {
+      kind: 'tool_call', id: 'tc1', turnId: 1, toolCallId: 'call-1', title: '正在读文件',
+      toolKind: 'read', status: 'in_progress', content: { text: '半截输出' }, createdAt: 3,
+    });
+
+    const branch = await sm.fork('p1', { sidechat: true });
+
+    expect(calls).toEqual([]);
+    expect(branch.sidechat).toBe(true);
+    expect(branch.forkPendingFromId).toBeUndefined();
+    expect(branch.engineSessionId).toBeUndefined();
+    expect(branch.contextSeed).toBeTruthy();
+    expect(branch.contextSeed).toContain('被中断');
+
+    const messages = sm.getMessages(branch.id);
+    expect(messages.find((m) => m.kind === 'thinking')).toMatchObject({ text: '思考到一半', streaming: false });
+    expect(messages.find((m) => m.kind === 'tool_call')).toMatchObject({
+      status: 'canceled',
+      content: { text: '半截输出' },
+    });
+    expect(sm.getMessages('p1').find((m) => m.kind === 'tool_call')).toMatchObject({ status: 'in_progress' });
+
+    // sidechat 隐藏 forkSeedCount 之前历史，不得在顶部追加「源会话在切换时有任务执行」公告。
+    expect(branchNotes(sm, branch.id)).toEqual([]);
+    expect(messages.length).toBe(branch.forkSeedCount);
+  });
+
+  it('★ 运行中开 sidechat + worktree：同样不写忙源公告', async () => {
     const sm = makeSM();
     const parent = injectParent(sm, {
       forkSource: async () => {
@@ -203,26 +291,25 @@ describe('SessionManager.fork · 源会话进行中', () => {
       const branch = await sm.fork('p1', { sidechat: true });
       expect(forkFrom).toHaveBeenCalledTimes(1);
       expect(branch.worktree?.branch).toBe('cs/branch');
-      const notes = branchNotes(sm, branch.id);
-      expect(notes).toContain(
-        '源会话在切换时有任务执行：分支保留切换时的消息记录和代码，未完成的步骤显示为已取消；后续进展请查看源会话。',
-      );
       expect(branch.contextSeed).toBeTruthy();
+      expect(branchNotes(sm, branch.id)).toEqual([]);
+      expect(sm.getMessages(branch.id).length).toBe(branch.forkSeedCount);
     } finally {
       forkFrom.mockRestore();
     }
   });
 
-  it('★ 忙时源且 adapter 未启动：不为 fork 冷唤醒源引擎（adapter 仍 undefined）', async () => {
+  it('★ 运行中开 sidechat 且 adapter 未启动：不冷唤醒源引擎且不写忙源公告', async () => {
     const sm = makeSM();
-    const parent = injectParent(sm); // 冷会话：没有 adapter
+    const parent = injectParent(sm);
     parent.sessions.get('p1')!.meta.status = 'running';
 
     const branch = await sm.fork('p1', { sidechat: true });
 
     expect(parent.sessions.get('p1')!.adapter).toBeUndefined();
     expect(branch.contextSeed).toBeTruthy();
-    expect(branchNotes(sm, branch.id).some((t) => t.includes('切换时有任务执行'))).toBe(true);
+    expect(branchNotes(sm, branch.id)).toEqual([]);
+    expect(sm.getMessages(branch.id).length).toBe(branch.forkSeedCount);
   });
 });
 

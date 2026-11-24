@@ -1,7 +1,8 @@
+import { SESSION_STATUS_RANK, statusRank } from '@shared/sessionFamily';
 import type { RaceViewModel } from '@shared/raceViewModel';
 
 import { TREE_ALL_STEP } from '../components/SessionListRows';
-import type { SessionSortKey } from '../components/sessionTree';
+import type { SessionSortData, SessionSortKey } from '../components/sessionTree';
 import { translate, type MobileMsgKey } from '../i18n';
 import type { SessionSummary } from '../rpc/protocol';
 import { appendEmptyPositionGroups, groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
@@ -123,11 +124,32 @@ export function groupSessions(
   sortKey: SessionSortKey,
   chatLabel = translate('groupChatLabel'),
   emptyUniverse?: ReadonlyArray<SessionSummary>,
+  sortData?: SessionSortData,
 ): ProjectGroup<SessionSummary>[] {
-  let result = groupSessionsByProject(sorted, workspaces, chatLabel);
-  if (emptyUniverse) result = appendEmptyPositionGroups(result, emptyUniverse, workspaces);
-  if (sortKey === 'title') {
-    result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || (b.sessions[0]?.updatedAt ?? 0) - (a.sessions[0]?.updatedAt ?? 0));
+  const result = groupSessionsByProject(sorted, workspaces, chatLabel);
+  if (result.length > 1) {
+    const rankOf = (s: SessionSummary): number => {
+      if (sortData) return sortData.familyRanks.get(s.id) ?? sortData.rankOf(s);
+      return s.archivedAt != null ? SESSION_STATUS_RANK.idle : statusRank(s.status);
+    };
+    const recencyOf = (s: SessionSummary): number =>
+      sortData ? (sortData.familyTimes.get(s.id) ?? s.updatedAt) : s.updatedAt;
+    const minGroupRank = (g: ProjectGroup<SessionSummary>): number =>
+      g.sessions.length ? Math.min(...g.sessions.map(rankOf)) : SESSION_STATUS_RANK.idle;
+    const maxGroupRecency = (g: ProjectGroup<SessionSummary>): number =>
+      g.sessions.length ? Math.max(...g.sessions.map(recencyOf)) : 0;
+
+    if (sortKey === 'status') {
+      // 进行中优先：分组内最小家族状态梯队升序，其次组内最大家族更新时间降序（与桌面侧栏一致）。
+      result.sort(
+        (a, b) =>
+          minGroupRank(a) - minGroupRank(b) || maxGroupRecency(b) - maxGroupRecency(a),
+      );
+    } else if (sortKey === 'updated') {
+      // 更新时间：按组内最大家族更新时间降序（考虑子代与赛马冒泡，避免纯首条时间偏差）。
+      result.sort((a, b) => maxGroupRecency(b) - maxGroupRecency(a));
+    }
+    // created：沿用 groupSessionsByProject 基于已按 createdAt 降序排好之列表的首次出现顺序。
   }
-  return result;
+  return emptyUniverse ? appendEmptyPositionGroups(result, emptyUniverse, workspaces) : result;
 }

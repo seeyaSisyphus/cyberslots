@@ -86,12 +86,19 @@ describe('raceMachine · 选手命令', () => {
     expect(ok(st('planning'), { type: 'retryRacer', role: 'builder' })).toBe(false);
   });
 
-  it('updateRole：done 后不可调；未参赛/已剔除的选手不可调；裁判恒可调', () => {
+  it('updateRole：done 后不可调；未参赛/已剔除的选手不可调；裁判恒可调；初审按开关/配置放行', () => {
     expect(ok(st('building'), { type: 'updateRole', role: 'builder' })).toBe(true);
     expect(ok(st('done'), { type: 'updateRole', role: 'builder' })).toBe(false);
     expect(ok(st('planning'), { type: 'updateRole', role: 'racerC' })).toBe(false);
     expect(ok(st('planning', { roles: ROLES3, eliminated: ['racerC'] }), { type: 'updateRole', role: 'racerC' })).toBe(false);
     expect(ok(st('judging', { roles: { ...ROLES2, judge: undefined } as unknown as RaceRoleConfigs }), { type: 'updateRole', role: 'judge' })).toBe(true);
+    // preJudge：未配置且未开 AI 初审 → 拒；已配 preJudge 或 suggest/auto → 放行；off/designate/done → 拒
+    expect(ok(st('judging'), { type: 'updateRole', role: 'preJudge' })).toBe(false);
+    expect(ok(st('judging', { preJudgeMode: 'suggest' }), { type: 'updateRole', role: 'preJudge' })).toBe(true);
+    expect(ok(st('judging', { preJudgeMode: 'auto', roles: { ...ROLES2, preJudge: cfg } as unknown as RaceRoleConfigs }), { type: 'updateRole', role: 'preJudge' })).toBe(true);
+    expect(ok(st('judging', { preJudgeMode: 'off', roles: { ...ROLES2, preJudge: cfg } as unknown as RaceRoleConfigs }), { type: 'updateRole', role: 'preJudge' })).toBe(false);
+    expect(ok(st('judging', { preJudgeMode: 'designate', roles: { ...ROLES2, preJudge: cfg } as unknown as RaceRoleConfigs }), { type: 'updateRole', role: 'preJudge' })).toBe(false);
+    expect(ok(st('done', { preJudgeMode: 'suggest', roles: { ...ROLES2, preJudge: cfg } as unknown as RaceRoleConfigs }), { type: 'updateRole', role: 'preJudge' })).toBe(false);
   });
 
   it('stopRole：未终结可停单角色；未参赛/已剔除不可停；done 后不可停', () => {

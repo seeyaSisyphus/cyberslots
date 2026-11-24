@@ -45,7 +45,6 @@ const DISABLED_REASON_KEY: Partial<Record<NonNullable<AntigravitySessionSwitchOp
 const CHANNEL_DOT_CLASS: Record<AntigravityQuotaChannel, string> = {
   thirdParty: 'bg-amber-500',
   gemini: 'bg-blue-500',
-  argon: 'bg-violet-500',
 };
 
 const TONE_TEXT_CLASS: Record<AntigravityQuotaTone, string> = {

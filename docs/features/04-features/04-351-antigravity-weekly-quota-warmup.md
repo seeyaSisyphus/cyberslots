@@ -14,7 +14,7 @@
 
 ### 2.1 共享判定层：配置模型 + 分桶过滤 + 周期判定（`src/shared/antigravityWarmup.ts`）
 
-- **配置模型**：`AntigravityWarmupSettings = { enabled, slots[], prompt, channels }`；`channels` 按 `thirdParty` / `gemini` / `argon` 三条通道各自持有 `{ enabled, modelId?, effort? }`。**按桶而非按账号配置** —— 一份模型配置即可覆盖多账号，执行时再与每个账号实有桶求交集。
+- **配置模型**：`AntigravityWarmupSettings = { enabled, slots[], prompt, channels }`；`channels` 按 `thirdParty` / `gemini` 两条通道各自持有 `{ enabled, modelId?, effort? }`（2026-11-25 起 Argon 并入 Gemini，见文末同名小节）。**按桶而非按账号配置** —— 一份模型配置即可覆盖多账号，执行时再与每个账号实有桶求交集。
 - **账号分级的表达**：`antigravityAccountAvailableChannels(account)` 从账号实测 `/usage` 窗口反推它真实拥有的通道集合（`quota` 未拉取或为空时返回 `undefined` = 未知分级，与「确实没有该桶」严格区分）。执行时对每条通道求交集：无该桶的账号记 `skipped-tier`（预期结果，非错误），**不报错也不阻塞其它桶**。
 - **周期判定（`evaluateChannelWarmupNeed`）**：weekly 窗口剩余 `< 0.999` → 跳过（已滚动）；`5h` 窗口硬耗尽 → 跳过并给出下一个重置时刻；weekly 剩余额满但尚未开始滚动 → `warm`。同周期去重靠 `isWarmedInObservedCycle`（精准命中 `lastWarmedResetsAt`；或预热 / 真实对话发生在尚未拿到新 `resetsAt` 的休眠阶段 → 其后 7 天 + 1 小时容差内首次观测到的未来 `resetsAt` 归属该次起表，见 §2.7）；「服务端已重置但仍报旧 `resetsAt`」的滞留场景由 12 小时休眠冷却兜底。
 - **配置清洗**：`sanitizeAntigravityWarmup` / `mergeAntigravityWarmupPatch` 做字段级合并（`modelId` / `effort` 传 `null` 或空串显式清除），并用 `isWarmupModelCompatibleWithChannel` 拒绝**跨桶错配**的模型（例如把 Gemini 模型填进 Claude 桶）。
@@ -30,7 +30,7 @@
 
 ### 2.3 双端设置页（桌面 `AntigravityWarmupSection.tsx` / 手机 `AntigravityWarmup.tsx`）
 
-- **结构**：①「启用周限额自动预热」开关 + 最近一次预热时间（L2 常驻副标）；②「预热词」单行输入（空值回落 `hi`，桌面 `onBlur` + `Enter` 失焦保存、手机同款，卸载时冲刷未失焦草稿）；③「参与预热的账号」复选列表（仅多账号平台显示，每行附**实测桶摘要**「已检测桶：Claude / GPT · Gemini · Gemini Argon」，契约 149 的金色勾选框是选中态唯一真源）；④「限额桶与模型设置」三组，每组一个桶开关 + 模型选择 + 思考深度选择。
+- **结构**：①「启用周限额自动预热」开关 + 最近一次预热时间（L2 常驻副标）；②「预热词」单行输入（空值回落 `hi`，桌面 `onBlur` + `Enter` 失焦保存、手机同款，卸载时冲刷未失焦草稿）；③「参与预热的账号」复选列表（仅多账号平台显示，每行附**实测桶摘要**「已检测桶：Claude / GPT · Gemini · Gemini Argon」，契约 149 的金色勾选框是选中态唯一真源）；④「限额桶与模型设置」两组（2026-11-25 起，原三桶的 `argon` 已并入 `Gemini`，见文末同名小节），每组一个桶开关 + 模型选择 + 思考深度选择。
 - **组件复用**：模型选择走共享 `@shared/modelCatalog` 的 `withCurrent` + `<Select items>` / `<MobileSelect listStyle="model">`（底层即跨端共享的 `ModelList`，自带 provider 分组、搜索阈值、Accent 勾号）；思考深度走 `effortLabel` + 同款选择器，**不另写星尘滑块**。
 - **目录合并**：当前激活账号若缺某个桶的模型（典型：激活的是只有 `gemini` 桶的免费号），前端按需补采就绪备用槽的目录并按 `mergeAntigravityCatalogModels` 去重合并，保证「Claude / GPT」桶仍能选到模型。
 - **结果收纳（用户实测反馈后的收口）**：多账号逐桶明细原先直接平铺在设置页，把页面撑得很长。现改为**主页面只留一行摘要**（最近预热时间 + 「查看预热结果」按钮），点击后弹出：手机端贴底 `Sheet`、桌面端 `DialogFrame` 模态框；弹窗内**账号邮箱独占顶行**、每个限额桶**独占一行**，两者严格分行不再混排。
@@ -86,7 +86,7 @@
 - `npx tsc --noEmit -p tsconfig.web.json` / `-p mobile/tsconfig.json` / `npm run typecheck:tests` 通过；`npm run lint` 通过（基线内 141/144，无新增违规）；`hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` 全部通过（新增越界 0）。按契约 417 **未跑全量**。
 - **2026-11-18 调度瘦身与加固批次**：定向 `npx vitest run` **5 文件 / 44 例全绿**（`src/shared/antigravityWarmup.test.ts` / `src/main/engine/antigravity/{antigravityWarmup,antigravityCatalogProbe}.test.ts` / 双端预热面板用例），覆盖单进程三桶批量、30m~3h 错峰单槽与 20m~40m 跨槽冷却、冷启动静默与跨重启保留计划、真实对话抵扣、`end_turn` 伪装的配额耗尽与非 `end_turn` 停止原因、中途 `newSession` 失败与 403 尾通道回填、缓存过期保留 `futureReset` 与 `/usage` 报错退避；`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁，含 `engine-lifecycle-bypass-guard` 预热与目录探针 **0 违规**、`arch-budget-guard` 新增越界 0）exit 0；`oxlint --type-aware` 0 error；`npm run verify:artifacts` 通过；按契约 417 **未跑全量**。
 - **待用户实测**（本会话无真实多账号 agy 登录态与手机真机连线）：
-  1. 桌面与手机端「设置 → 引擎 → Antigravity」应看到「周限额预热」区块：开关、预热词、参与预热的账号（每行带实测桶摘要）、三组限额桶（模型 + 思考深度）；
+  1. 桌面与手机端「设置 → 引擎 → Antigravity」应看到「周限额预热」区块：开关、预热词、参与预热的账号（每行带实测桶摘要）、两组限额桶（模型 + 思考深度，2026-11-25 起）；
   2. 点「立即预热」后点「查看预热结果」：弹窗内每个账号邮箱独占顶行，其下每个限额桶独占一行，付费号应有「已预热 · <模型名>」，免费号缺桶应显示「账号无此桶」而非报错；
   3. 开启自动预热后，同一周限周期内重复查看不应产生第二次预热；某账号未登录时不应每 5 分钟自动弹 Google 登录页。
   4. 多账号开启自动预热后，同一时刻只应有一个账号被预热，预热进程数 = 账号数而非桶数；真实对话用过的桶当天不应再自动预热；上游以 `end_turn` 返回配额耗尽时预热应记失败并等到 `resetsAt`，403 应锁槽且后续桶不再发。
@@ -109,3 +109,18 @@
 - 最近预热状态与「查看预热结果」收进卡片底栏（`bg-bg-panel/50`），结果弹窗关闭按钮对齐契约 234 的 1:1 正圆。
 - **测试与验证** —— `AntigravityWarmupSection.test.tsx` 3 例全绿，新增断言：整块只有 1 个 `divide-y.rounded-xl.border` 容器、账号复选行的父级不含 `border`、桶模型触发器带 `border` 与 `bg-bg-input`。与账号卡 / 登录用例合计 3 文件 23 例全绿；类型与静态守卫结果见 [04-23-antigravity-accounts.md](04-23-antigravity-accounts.md) 同日小节。按契约 417 **未跑全量**。
 - **待用户实测**：设置 → 引擎 → Antigravity → 周限额预热：整块只有一层圆角外框，账号行无内层边框，三条限额桶的模型 / 思考深度下拉与开关在同一行齐平，底部状态栏与「查看预热结果」正常。
+
+## 2026-11-25：限额桶收敛为两桶（Claude / GPT · Gemini）
+
+**判据：功能设计收口** —— 上游 `agy 1.5.16` 已把 Argon 额度并入 `Gemini Models` 主池（详见 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §17），预热的三桶配置里 `argon` 桶既不可能被账号拥有、模型选择器也筛不出该桶的模型，双端设置页等于多一行永不工作的控件。
+
+**改法**
+
+- **共享层（`src/shared/antigravityWarmup.ts`）** —— `ANTIGRAVITY_WARMUP_CHANNELS` 随 `ANTIGRAVITY_QUOTA_CHANNELS` 收敛为 `['thirdParty','gemini']`；`antigravityWarmupChannelLabel` 只剩 `Claude / GPT` 与 `Gemini`，`antigravityWarmupAccountTierLabels` 删掉 `Gemini + Argon` 合并标签（直接按账号实有桶给名）。
+- **配置清洗** —— `sanitizeAntigravityWarmup` / `mergeAntigravityWarmupPatch` 只遍历两条通道，旧 `settings.json` 的 `channels.argon` 静默丢弃：不迁移成其它桶、不影响兄弟桶的字段级合并；`isWarmupModelCompatibleWithChannel` 的跨桶错配拒绝照旧。
+- **台账兼容（`src/main/engine/antigravity/antigravityWarmup.ts`）** —— `restoreChannelLedger` 只接受 `thirdParty` / `gemini` 两键，旧 `warmup-state.json` 的 `argon` 桶结果加载时忽略；`noteSlotModelUsed` 删掉「argon 无桶时改记 gemini」的补偿分支（`antigravityChannelForModel` 现在直接给出 `gemini`）。
+- **不变面** —— 错峰单槽滴灌、单进程多桶批量、周周期幂等台账、真实对话抵扣、结果弹窗（账号邮箱与限额桶分行）与双端模型 / 思考深度选择器全部照旧；账号复选行的实测桶摘要只显示账号真实拥有的两桶。
+
+**验证** —— 定向 `npx vitest run src/shared/antigravityWarmup.test.ts src/main/engine/antigravity/antigravityWarmup.test.ts src/renderer/src/components/AntigravityWarmupSection.test.tsx mobile/src/components/settings/AntigravityWarmup.test.tsx mobile/src/components/settings/AntigravityWarmup.sync.test.tsx` 全绿（锚点：免费号只有 `Gemini` 桶时 `thirdParty` 记 `skipped-tier`、旧 `argon` 台账与旧桶配置被忽略、两桶在单进程内批量执行）；`npm run typecheck` 四段与全链静态门禁通过；按契约 417 **未跑全量**。**待用户实测**：设置 →「周限额预热」只剩 `Claude / GPT` 与 `Gemini` 两组桶，旧配置升级后不会冒出 Argon 行。
+
+**行为口诀**：**「上游只剩两个桶，预热就只配两组 —— 旧 argon 台账与旧 argon 配置一律丢弃，不做迁移」**。

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import {
   ANTIGRAVITY_DEFAULT_SLOTS,
   ANTIGRAVITY_MAX_SLOT_ID,
-  antigravityEffectiveQuotaChannel,
+  ANTIGRAVITY_QUOTA_CHANNELS,
   antigravityModelKey,
   antigravityModelRequiresPro,
   antigravityQuotaLacksModelAccess,
@@ -360,13 +360,6 @@ export class AntigravityAccountPool {
     persistPoolState(this.options.rootDir, this.state);
   }
 
-  private effectiveAccountChannel(slot: AntigravityAccountSlotId, channel: KnownQuotaChannel): KnownQuotaChannel;
-  private effectiveAccountChannel(slot: AntigravityAccountSlotId, channel: AntigravityQuotaChannel): AntigravityQuotaChannel;
-  private effectiveAccountChannel(slot: AntigravityAccountSlotId, channel: AntigravityQuotaChannel): AntigravityQuotaChannel {
-    const known = this.views.get(slot)?.quota ?? this.quotaCache.get(slot);
-    return antigravityEffectiveQuotaChannel(known, channel);
-  }
-
   private setCooldown(
     slot: AntigravityAccountSlotId,
     channel: AntigravityQuotaChannel,
@@ -374,11 +367,10 @@ export class AntigravityAccountPool {
     pinBaseline?: { minFraction: number; shortestResetAt?: number },
   ): void {
     if (channel === 'unknown') return;
-    const effective = this.effectiveAccountChannel(slot, channel);
-    this.channelHealth.clearChannel(slot, channel, effective);
+    this.channelHealth.clearChannel(slot, channel, channel);
     const current = this.state.accounts[slot] ?? {};
-    const channelUntil = Math.max(current.cooldowns?.[effective] ?? 0, resetAt ?? this.now() + 5 * 60_000);
-    const cooldowns = { ...current.cooldowns, [effective]: channelUntil };
+    const channelUntil = Math.max(current.cooldowns?.[channel] ?? 0, resetAt ?? this.now() + 5 * 60_000);
+    const cooldowns = { ...current.cooldowns, [channel]: channelUntil };
     this.state.accounts[slot] = {
       ...current,
       cooldowns,
@@ -386,7 +378,7 @@ export class AntigravityAccountPool {
     };
     this.persist();
     if (pinBaseline) {
-      this.disagreedCooldowns.set(pinKey(slot, effective), {
+      this.disagreedCooldowns.set(pinKey(slot, channel), {
         until: channelUntil,
         ...pinBaseline,
       });
@@ -579,7 +571,7 @@ export class AntigravityAccountPool {
     if (!key) return;
     const channel = antigravityChannelForModel(modelId);
     if (channel !== 'unknown') {
-      this.channelHealth.clearChannel(slot, channel, this.effectiveAccountChannel(slot, channel));
+      this.channelHealth.clearChannel(slot, channel, channel);
     }
     let set = this.unavailableModels.get(slot);
     if (!set) {
@@ -616,8 +608,7 @@ export class AntigravityAccountPool {
   private channelCooldownFor(slot: AntigravityAccountSlotId, channel: KnownQuotaChannel): number {
     const cooldowns = this.state.accounts[slot]?.cooldowns;
     if (!cooldowns) return 0;
-    const effective = this.effectiveAccountChannel(slot, channel);
-    return Math.max(cooldowns[channel] ?? 0, cooldowns[effective] ?? 0);
+    return cooldowns[channel] ?? 0;
   }
 
   markSlotChannelHealthy(slot: AntigravityAccountSlotId, modelId: string): void {
@@ -635,13 +626,13 @@ export class AntigravityAccountPool {
     }
     const now = this.now();
     if (this.slotCooldownFor(slot, channel) > now) return;
-    this.channelHealth.markHealthy(slot, channel, this.effectiveAccountChannel(slot, channel), now);
+    this.channelHealth.markHealthy(slot, channel, channel, now);
   }
 
   noteQuotaSuspect(slot: AntigravityAccountSlotId, modelId: string): void {
     const channel = antigravityChannelForModel(modelId);
     if (this.disposed || channel === 'unknown') return;
-    this.channelHealth.noteSuspect(slot, channel, this.effectiveAccountChannel(slot, channel), this.now());
+    this.channelHealth.noteSuspect(slot, channel, channel, this.now());
   }
 
   pickPreTurnFailover(
@@ -656,7 +647,7 @@ export class AntigravityAccountPool {
         this.channelHealth.noteSwitchTarget(
           decision.toSlot,
           channel,
-          this.effectiveAccountChannel(decision.toSlot, channel),
+          channel,
           context?.sessionId,
           this.now(),
           decision.fromSlot,
@@ -701,18 +692,18 @@ export class AntigravityAccountPool {
           this.now(),
         ),
       isChannelSuspected: (slot, channel) =>
-        this.channelHealth.isSuspected(slot, channel, this.effectiveAccountChannel(slot, channel), this.now()),
+        this.channelHealth.isSuspected(slot, channel, channel, this.now()),
       noteQuotaSuspect: (slot, modelId) => this.noteQuotaSuspect(slot, modelId),
       preferredSlotFor: (channel) => this.channelHealth.preferredSlotFor(channel, this.now()),
       activeChannelLoad: (slot, channel, context) =>
         this.channelHealth.activeLoadFor({
           slot,
           channel,
-          effective: this.effectiveAccountChannel(slot, channel),
+          effective: channel,
           now: this.now(),
           excludeSessionId: context?.sessionId,
           activeSessions: context?.activeSessions,
-          resolveEffectiveChannel: (s, ch) => this.effectiveAccountChannel(s, ch),
+          resolveEffectiveChannel: (_s, ch) => ch,
         }),
       activeSlotLoad: (slot, context) =>
         this.channelHealth.activeSlotLoadFor({
@@ -1096,14 +1087,13 @@ export class AntigravityAccountPool {
       if (!wasProDowngraded && this.proDowngraded.has(slot)) {
         this.channelHealth.clearSlot(slot);
       } else {
-        for (const ch of ['argon', 'gemini', 'thirdParty'] as const) {
-          const eff = antigravityEffectiveQuotaChannel(quota, ch);
-          const m = channelWindowMetrics(quota, eff);
+        for (const ch of ANTIGRAVITY_QUOTA_CHANNELS) {
+          const m = channelWindowMetrics(quota, ch);
           if (
             antigravityQuotaStatus(quota, ch) !== 'available' ||
             (m && m.minFraction < FAILOVER_FAST_SWITCH_MIN_FRACTION)
           ) {
-            this.channelHealth.clearChannel(slot, ch, eff);
+            this.channelHealth.clearChannel(slot, ch, ch);
           }
         }
       }
@@ -1111,7 +1101,6 @@ export class AntigravityAccountPool {
       this.persistQuota(slot, {
         queriedAt: quota.queriedAt,
         windows: quota.windows.map((window) => ({ ...window })),
-        ...(quota.argonInGemini ? { argonInGemini: true } : {}),
       });
       log.info('engine.antigravity', 'account quota checked', { slot, windows: quota.windows.length });
       for (const listener of this.quotaListeners) listener(slot, view);
@@ -1353,22 +1342,20 @@ export class AntigravityAccountPool {
     if (!state) return 0;
     if (channel === 'unknown') return state.cooldownUntil ?? 0;
     if (!state.cooldowns) return state.cooldownUntil ?? 0;
-    const effective = this.effectiveAccountChannel(slot, channel);
-    return Math.max(state.cooldowns[channel] ?? 0, state.cooldowns[effective] ?? 0);
+    return state.cooldowns[channel] ?? 0;
   }
 
   private candidateCacheFreshAvailable(slot: AntigravityAccountSlotId, channel: KnownQuotaChannel): boolean {
     const view = this.views.get(slot);
     if (!view || view.status !== 'ready' || !view.quota) return false;
     const now = this.now();
-    const effective = antigravityEffectiveQuotaChannel(view.quota, channel);
-    if (this.isSlotTransitioning(slot) || this.channelHealth.isSuspected(slot, channel, effective, now)) return false;
+    if (this.isSlotTransitioning(slot) || this.channelHealth.isSuspected(slot, channel, channel, now)) return false;
     const maxAge = this.dirtySlots.has(slot) ? FAILOVER_DIRTY_READY_CACHE_MS : FAILOVER_READY_CACHE_MS;
     if (!ageWithin(view.quota.queriedAt, now, maxAge)) return false;
-    if (antigravityQuotaStatus(view.quota, effective) !== 'available') return false;
-    const required = antigravityRequiredQuotaWindows(effective);
+    if (antigravityQuotaStatus(view.quota, channel) !== 'available') return false;
+    const required = antigravityRequiredQuotaWindows(channel);
     return required.every((window) => {
-      const item = view.quota!.windows.find((w) => w.channel === effective && w.window === window);
+      const item = view.quota!.windows.find((w) => w.channel === channel && w.window === window);
       return item !== undefined && item.remainingFraction >= FAILOVER_FAST_SWITCH_MIN_FRACTION;
     });
   }
@@ -1480,7 +1467,7 @@ export class AntigravityAccountPool {
             this.channelHealth.noteSwitchTarget(
               targetSlot,
               channel,
-              this.effectiveAccountChannel(targetSlot, channel),
+              channel,
               context?.sessionId,
               this.now(),
               current,
@@ -1511,7 +1498,7 @@ export class AntigravityAccountPool {
             this.channelHealth.noteSwitchTarget(
               res.slot,
               channel,
-              this.effectiveAccountChannel(res.slot, channel),
+              channel,
               context?.sessionId,
               this.now(),
               current,

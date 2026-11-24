@@ -147,10 +147,12 @@ describe('HomePage · 赛马直连恢复与中断会话可见性', () => {
   });
 
   it('error 不豁免（即使叠了 running 赛马，本体 error 仍非活跃）', () => {
+    // 默认 sortKey='status' 下 error 排在 idle 前（SESSION_STATUS_RANK）；用同梯队更新的 error 会话占位以验证限额截断。
+    const errorFillers = fillers().map((s) => ({ ...s, status: 'error' as const }));
     const old: SessionSummary = { ...fillers()[0]!, id: 'old-error', title: '老的报错会话', status: 'error', updatedAt: 100 };
     const race = makeRace('r-err', { parentSessionId: 'old-error', interrupted: false });
     useRemoteStore.setState({
-      sessions: [...fillers(), old],
+      sessions: [...errorFillers, old],
       raceViewModels: { [race.id]: race },
     });
     act(() => root.render(<HomePage />));

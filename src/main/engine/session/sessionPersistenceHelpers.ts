@@ -466,6 +466,18 @@ export class SessionPersistenceCoordinator {
         source: cached.source,
       };
     }
+    // 单成员 task 卡且该引擎既无本地转写文件布局、卡上无 sessionFile、适配器也未提供
+    // readSubagentTranscript（如 kimi KAP：过程流随卡内 2000 条 live 窗口直达）：
+    // 并非完整历史通道故障，而是仅卡内实时流 —— 返回 live-only（不置 unavailable），
+    // 双端据此不弹误导降级提示并在首探后立即停表。
+    // 具备文件布局（omp / antigravity）却缺失/失败，或旧批量卡（legacyIds > 1）仍如实报 unavailable。
+    const hasExternalChannel =
+      subagentTranscriptFileLayoutOf(s?.meta.engine) !== undefined ||
+      fileToRead !== undefined ||
+      Boolean(subInspectable?.readSubagentTranscript);
+    if (s && !hasExternalChannel && legacyIds.length <= 1) {
+      return { entries: [], source: 'live-only' };
+    }
     return { entries: [], unavailable: true, source: 'file' };
   }
 

@@ -47,9 +47,6 @@ const groups = [
     { window: 'weekly', remaining_fraction: fraction, reset_time: '2030-01-01T00:00:00Z' },
     { window: '5h', remaining_fraction: fraction, reset_time: '2030-01-01T00:00:00Z' },
   ] },
-  { name: 'Gemini 4 Argon', buckets: [
-    { window: 'weekly', remaining_fraction: fraction, reset_time: '2030-01-01T00:00:00Z' },
-  ] },
 ];
 process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
 `;

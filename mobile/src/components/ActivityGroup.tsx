@@ -74,11 +74,14 @@ function SnapshotRun({ row }: { row: CollapsedRow<GroupEntry> }): JSX.Element {
 export function ActivityGroup({
   group,
   holdOpen = false,
+  tailOnly = false,
   awaiting = false,
   bgActive = false,
 }: {
   group: ToolGroupItem;
   holdOpen?: boolean;
+  /** 仅允许流尾驻留组（`holdOpen`）展成活动窗（子代理转录专用，对齐桌面 TranscriptPane）。 */
+  tailOnly?: boolean;
   awaiting?: boolean;
   bgActive?: boolean;
 }): JSX.Element {
@@ -86,7 +89,7 @@ export function ActivityGroup({
   const active = group.entries.some((e) =>
     e.kind === 'tool_call' ? isToolCallActive(e) : e.streaming,
   );
-  const windowOpen = active || holdOpen;
+  const windowOpen = tailOnly ? holdOpen : active || holdOpen;
 
   // 活动窗 ↔ 完成摘要按 windowOpen 条件渲染会卸载/重挂载子树：用户手动展开的
   // 思考正文会在迟到的 thinking 流式开始→结束的往返切换中丢失。把两个视图

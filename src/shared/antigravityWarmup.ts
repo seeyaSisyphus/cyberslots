@@ -2,20 +2,18 @@
  * Antigravity (agy) 周限额预热配置、分桶模型过滤与周刷新判定逻辑（双端与主进程共用 SSOT）。
  *
  * 设计要点：
- * - 按额度通道（thirdParty / gemini / argon）配置模型与思考深度；
- * - Google 账号分级（有的账号无 Claude/Argon 桶）：执行时与账号实际拥有的通道求交集，
+ * - 按额度通道（thirdParty / gemini）配置模型与思考深度；
+ * - Google 账号分级（有的账号无 Claude 桶）：执行时与账号实际拥有的通道求交集，
  *   不支持的通道自动记为 `skipped-tier`，不报错、不阻塞支持的通道；
  * - 配置补丁采用字段级合并，`modelId` / `effort` 传 `null` 或空串时显式清除。
  */
 
 import {
-  ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL,
   ANTIGRAVITY_QUOTA_CHANNELS,
   antigravityAccountAvailableChannels,
   antigravityCanonicalModelId,
   antigravityChannelForModel,
   antigravityMultiAccountSupported,
-  antigravityQuotaMergesArgonIntoGemini,
   antigravityRequiredQuotaWindows,
   isAntigravityAccountSlot,
   type AntigravityAccountPoolSnapshot,
@@ -128,21 +126,16 @@ export function antigravityWarmupChannelLabel(channel: AntigravityQuotaChannel):
       return 'Claude / GPT';
     case 'gemini':
       return 'Gemini';
-    case 'argon':
-      return 'Gemini Argon';
   }
 }
 
-/** 预热账号区展示的分级桶标签（若 Argon 已并入 Gemini 主池，输出 `'Gemini + Argon'`）。 */
+/** 预热账号区展示的分级桶标签（Claude / GPT · Gemini）。 */
 export function antigravityWarmupAccountTierLabels(
   account: Pick<AntigravityAccountView, 'quota'> | undefined,
 ): string[] | undefined {
   const available = antigravityAccountAvailableChannels(account);
   if (!available) return undefined;
-  const mergedArgon = antigravityQuotaMergesArgonIntoGemini(account?.quota);
-  return [...available].map((ch) =>
-    ch === 'gemini' && mergedArgon ? ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL : antigravityWarmupChannelLabel(ch),
-  );
+  return [...available].map((ch) => antigravityWarmupChannelLabel(ch));
 }
 
 export function defaultAntigravityWarmupSettings(): AntigravityWarmupSettings {
@@ -153,7 +146,6 @@ export function defaultAntigravityWarmupSettings(): AntigravityWarmupSettings {
     channels: {
       thirdParty: { enabled: true },
       gemini: { enabled: true },
-      argon: { enabled: true },
     },
   };
 }

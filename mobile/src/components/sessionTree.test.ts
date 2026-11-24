@@ -144,21 +144,21 @@ describe('sessionTree 移动端树形编排算法', () => {
     const universe = mergeSessionUniverse(display, [mid]);
 
     // 全量宇宙推导：R 家族时间 = 9000（穿透归档的 M），整族顶到 O(5000) 之前
-    expect(sortSessions(display, 'updatedAt', {}, universe).map((s) => s.id)).toEqual(['L', 'R', 'O']);
+    expect(sortSessions(display, 'updated', {}, universe).map((s) => s.id)).toEqual(['L', 'R', 'O']);
     // 误传展示集会断链：R 家族时间退回自身 1000，整族掉到 O 之后 —— 本轮回归
-    expect(sortSessions(display, 'updatedAt', {}).map((s) => s.id)).toEqual(['L', 'O', 'R']);
+    expect(sortSessions(display, 'updated', {}).map((s) => s.id)).toEqual(['L', 'O', 'R']);
   });
 
-  it('sortSessions 赛马宿主经合成家族节点顶起：「最近更新」不靠宿主自身旧时间沉底', () => {
+  it('sortSessions 赛马宿主经合成家族节点顶起：「更新时间」不靠宿主自身旧时间沉底', () => {
     // 场景回归（2026-09-29 用户报障）：宿主自身 1000，名下赛马角色跑到 9000。
     // 角色会话不进手机端 session.list，家族边由 raceSignals 合成补全 ——
     // 缺这条边宿主会按自身旧时间排在普通完成会话（5000）之后。
     const host = makeSession('H', { updatedAt: 1000 });
     const finished = makeSession('F', { updatedAt: 5000 });
     const signals = new Map([['H', { hint: 'running' as const, activeAt: 9000 }]]);
-    expect(sortSessions([host, finished], 'updatedAt', {}, [host, finished], signals).map((s) => s.id)).toEqual(['H', 'F']);
+    expect(sortSessions([host, finished], 'updated', {}, [host, finished], signals).map((s) => s.id)).toEqual(['H', 'F']);
     // 无信号时保持既有家族口径：宿主按自身 1000 排在 F 之后（本修复不改变无关会话行为）
-    expect(sortSessions([host, finished], 'updatedAt', {}, [host, finished]).map((s) => s.id)).toEqual(['F', 'H']);
+    expect(sortSessions([host, finished], 'updated', {}, [host, finished]).map((s) => s.id)).toEqual(['F', 'H']);
   });
 
   it('sortSessions「进行中优先」：后台任务仍在跑的会话与前台在跑同梯队', () => {
@@ -277,7 +277,7 @@ describe('sessionTree 移动端树形编排算法', () => {
     const peer = makeSession('P', { updatedAt: 5000 });
     const list = [root, host, peer];
 
-    const byUpdated = sortSessions(list, 'updatedAt', {}, list, undefined, undefined, {
+    const byUpdated = sortSessions(list, 'updated', {}, list, undefined, undefined, {
       H: { activeAt: 9000 },
     });
     expect(byUpdated.map((s) => s.id)).toEqual(['H', 'R', 'P']);
@@ -288,6 +288,49 @@ describe('sessionTree 移动端树形编排算法', () => {
       H: { activeAt: 9000 },
     });
     expect(byStatus.map((s) => s.id)).toEqual(['R', 'H', 'P']);
+  });
+
+  it('sortSessions「创建时间」：按会话自身 createdAt 降序，不受家族子代/赛马新时间冒泡影响（与桌面一致）', () => {
+    const oldRootWithNewChild = makeSession('R_OLD', {
+      status: 'running',
+      createdAt: 1000,
+      updatedAt: 9000,
+    });
+    const newChild = makeSession('C_NEW', {
+      parentId: 'R_OLD',
+      status: 'running',
+      createdAt: 8000,
+      updatedAt: 9500,
+    });
+    const newerSession = makeSession('S_MID', {
+      status: 'idle',
+      createdAt: 5000,
+      updatedAt: 5000,
+    });
+    const list = [oldRootWithNewChild, newChild, newerSession];
+    expect(sortSessions(list, 'created', {}, list).map((s) => s.id)).toEqual(['C_NEW', 'S_MID', 'R_OLD']);
+  });
+
+  it('sortSessions「进行中优先」：归档子孙自身残留 error/running 不抬升活根，未归档活跃后代仍可穿透冒泡', () => {
+    const idleRootWithArchivedErr = makeSession('R_ARCH_ERR', { status: 'idle', updatedAt: 1000 });
+    const archivedErrChild = makeSession('C_ARCH_ERR', {
+      parentId: 'R_ARCH_ERR',
+      status: 'error',
+      updatedAt: 9000,
+      archivedAt: 9100,
+    });
+    const newerIdle = makeSession('I_NEW', { status: 'idle', updatedAt: 5000 });
+    // 归档子节点虽状态为 error 但不得把 R_ARCH_ERR 抬进错误梯队（仍按 R_ARCH_ERR 的状态/时间判）；
+    // R_ARCH_ERR 与 I_NEW 同处 idle，家族时间穿透 archivedErrChild (9000 > 5000) 使 R_ARCH_ERR 先，
+    // 但两者都会排在普通 error/awaiting 会话之后：
+    const plainError = makeSession('E_LIVE', { status: 'error', updatedAt: 2000 });
+    const displayWithError = [idleRootWithArchivedErr, newerIdle, plainError];
+    const universeWithError = mergeSessionUniverse(displayWithError, [archivedErrChild]);
+    expect(sortSessions(displayWithError, 'status', {}, universeWithError).map((s) => s.id)).toEqual([
+      'E_LIVE',
+      'R_ARCH_ERR',
+      'I_NEW',
+    ]);
   });
 });
 

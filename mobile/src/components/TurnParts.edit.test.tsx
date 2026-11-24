@@ -113,7 +113,7 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
     host.remove();
   });
 
-  it('ToolStandalone 在 toolKind === "edit" 处于进行态时显示 Generating… 流光动词', async () => {
+  it('ToolStandalone 在 toolKind === "edit" 处于进行态时显示 Generating 流光动词', async () => {
     const activeMsg: ToolCallMsg = {
       kind: 'tool_call',
       id: 'tc3',
@@ -133,7 +133,8 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
     });
 
     expect(host.textContent).toContain('index.ts');
-    expect(host.textContent).toContain('Generating…');
+    expect(host.textContent).toContain('Generating');
+    expect(host.textContent).not.toContain('Generating…');
     // 进行态渲染 12px BrandSpinner，且移除生硬重叠的 card-sweep 底部扫描线，fill 恒为主体色 var(--accent)
     const spinner = host.querySelector('svg[aria-label="loading"]');
     expect(spinner).not.toBeNull();
@@ -164,7 +165,8 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
       root.render(<ToolStandalone msg={deltaMsg} />);
     });
     expect(host.textContent).toContain('Edit');
-    expect(host.textContent).toContain('Generating…');
+    expect(host.textContent).toContain('Generating');
+    expect(host.textContent).not.toContain('Generating…');
     expect(host.textContent).not.toContain('Edited');
     expect(host.firstElementChild?.className).toContain('border-accent/25');
 
@@ -181,7 +183,8 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
       root.render(<ToolStandalone msg={startedMsg} />);
     });
     expect(host.textContent).toContain('capability.anchors.test.ts');
-    expect(host.textContent).toContain('Generating…');
+    expect(host.textContent).toContain('Generating');
+    expect(host.textContent).not.toContain('Generating…');
     expect(host.textContent).not.toContain('Edited');
 
     await act(async () => {
@@ -190,7 +193,7 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
     expect(host.textContent).toContain('capability.anchors.test.ts');
     expect(host.textContent).toContain('+1');
     expect(host.textContent).toContain('−1');
-    expect(host.textContent).not.toContain('Generating…');
+    expect(host.textContent).not.toContain('Generating');
 
     await act(async () => root.unmount());
     host.remove();

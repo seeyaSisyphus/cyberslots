@@ -60,7 +60,7 @@ vi.mock('../engine/claude/resolveClaude', async (importOriginal) => {
 });
 
 import { SessionManager } from '../engine/SessionManager';
-import { findPricing, pricingTable, setUserPricing } from '../usage/pricing';
+import { estimateRowCostUsd, findPricing, findPricingWithGatewayFallback, pricingTable, setUserPricing } from '../usage/pricing';
 import { RaceManager } from './RaceManager';
 
 const dirs: string[] = [];
@@ -308,5 +308,193 @@ describe('RaceManager 角色回合费用出口（端到端）', () => {
     for (let i = 0; i < 60 && !done; i++) await new Promise((r) => setTimeout(r, 250));
     expect(mixedCost).toBeCloseTo(2.1, 10);
     expect(mixedPartial).toBe(true);
+  }, 60_000);
+
+  it('★ 回归：kimi/k3.1-pro 派发 deepseek-flash 子代理（残差 byModel）按子代理价与主模型残差价分别计费', async () => {
+    // 事故现场：执行者 kimi/k3.1-pro 派发大量 deepseek-flash 子代理，总用量 555.01M / 1.94M，
+    // turn.ended 不带 resolvedModel 且 usage.byModel 仅含 deepseek-flash 分段（残差 = 主代理 kimi/k3.1-pro）。
+    // 旧实现两处叠加失真：
+    //   1) turnSettle 严格要求 ΣbyModel === 总量，导致整份 byModel 被丢弃；
+    //   2) RaceManager.estimateTurnCost 未做残差归主模型，且拿到无 byModel 后把全部 555.01M 按
+    //      kimi-k3.1-pro 计费（¥909.60），比真实费用高出数倍。
+    const pinnedNow = Date.UTC(2026, 10, 24, 4, 0, 0); // 周二北京时间 12:00（非错峰，结果确定）
+    const cnyRate = 7.2;
+    const settings = { get: () => ({ cnyRate, displayCurrency: 'cny' }) };
+    const mgr = new RaceManager(makeSessions('kimi/k3.1-pro'), settings as never, {
+      settleMsOverride: 20,
+      clock: { now: () => pinnedNow },
+    });
+
+    let settled: number | undefined;
+    let settledPartial: boolean | undefined;
+    let done = false;
+    mgr.onTurnEnded('role-x', (_r, _u, _q, costUsd, costPartial) => {
+      settled = costUsd;
+      settledPartial = costPartial;
+      done = true;
+    });
+
+    const totalIn = 555_010_000;
+    const totalOut = 1_940_000;
+    const totalCached = 550_200_000;
+    const subIn = 505_000_000;
+    const subOut = 1_740_000;
+    const subCached = 501_000_000;
+    for (const cb of listeners) {
+      cb({
+        type: 'turn.ended',
+        turnId: 1,
+        stopReason: 'end_turn',
+        usage: {
+          inputTokens: totalIn,
+          outputTokens: totalOut,
+          cachedInputTokens: totalCached,
+          apiCalls: 4000,
+          byModel: [
+            {
+              model: 'deepseek-flash',
+              inputTokens: subIn,
+              outputTokens: subOut,
+              cachedInputTokens: subCached,
+              calls: 3700,
+            },
+          ],
+        },
+      });
+    }
+    for (let i = 0; i < 60 && !done; i++) await new Promise((r) => setTimeout(r, 20));
+
+    const tbl = pricingTable();
+    const kimiEntry = findPricingWithGatewayFallback('kimi/k3.1-pro', tbl)!;
+    const dsEntry = findPricingWithGatewayFallback('deepseek-flash', tbl)!;
+    const expectedSubUsd = estimateRowCostUsd(dsEntry, pinnedNow, subIn, subOut, subCached, cnyRate);
+    const expectedMainUsd = estimateRowCostUsd(
+      kimiEntry,
+      pinnedNow,
+      totalIn - subIn,
+      totalOut - subOut,
+      totalCached - subCached,
+      cnyRate,
+    );
+    const allKimiWrongUsd = estimateRowCostUsd(kimiEntry, pinnedNow, totalIn, totalOut, totalCached, cnyRate);
+
+    expect(settled).toBeCloseTo(expectedSubUsd + expectedMainUsd, 10);
+    expect(settledPartial).toBeUndefined();
+    // 双向夹紧：删掉 turnSettle 残差放行会涨到 allKimiWrongUsd（≈¥909.6），删掉主模型残差计费会跌到 expectedSubUsd。
+    expect(settled!).toBeLessThan(allKimiWrongUsd * 0.25);
+    expect(settled!).toBeGreaterThan(expectedSubUsd * 2);
+
+    // 多内部回合（backgroundPending 续跑）：Turn 1 仅主代理无 byModel + Turn 2 含 deepseek-flash 残差 byModel
+    let multiCost: number | undefined;
+    let multiPartial: boolean | undefined;
+    done = false;
+    mgr.onTurnEnded('role-x', (_r, _u, _q, costUsd, costPartial) => {
+      multiCost = costUsd;
+      multiPartial = costPartial;
+      done = true;
+    });
+    for (const cb of listeners) {
+      cb({
+        type: 'turn.ended',
+        turnId: 2,
+        stopReason: 'end_turn',
+        backgroundPending: true,
+        usage: { inputTokens: 1_000_000, outputTokens: 10_000, cachedInputTokens: 900_000, apiCalls: 2 },
+      });
+      cb({ type: 'turn.started', turnId: 3 });
+      cb({
+        type: 'turn.ended',
+        turnId: 3,
+        stopReason: 'end_turn',
+        usage: {
+          inputTokens: 11_000_000,
+          outputTokens: 110_000,
+          cachedInputTokens: 10_000_000,
+          apiCalls: 22,
+          byModel: [{ model: 'deepseek-flash', inputTokens: 10_000_000, outputTokens: 100_000, cachedInputTokens: 9_500_000, calls: 20 }],
+        },
+      });
+    }
+    for (let i = 0; i < 60 && !done; i++) await new Promise((r) => setTimeout(r, 20));
+    const multiExpected =
+      estimateRowCostUsd(dsEntry, pinnedNow, 10_000_000, 100_000, 9_500_000, cnyRate) +
+      estimateRowCostUsd(kimiEntry, pinnedNow, 2_000_000, 20_000, 1_400_000, cnyRate);
+    expect(multiCost).toBeCloseTo(multiExpected, 10);
+    expect(multiPartial).toBeUndefined();
+  }, 60_000);
+
+  it('★ 残差 byModel 局部缺价时如实标 costPartial，且主回合 contextUsed 不误套子代理分档', async () => {
+    const pinnedNow = Date.UTC(2026, 10, 24, 4, 0, 0);
+    const cnyRate = 7.2;
+    const settings = { get: () => ({ cnyRate, displayCurrency: 'cny' }) };
+
+    // 1) 主模型无价、子代理有价 → 返回子代理价并置 costPartial=true
+    const mgrUnknownMain = new RaceManager(makeSessions('totally-unknown-model-xyz'), settings as never, {
+      settleMsOverride: 20,
+      clock: { now: () => pinnedNow },
+    });
+    let cost1: number | undefined;
+    let partial1: boolean | undefined;
+    let done = false;
+    mgrUnknownMain.onTurnEnded('role-x', (_r, _u, _q, costUsd, costPartial) => {
+      cost1 = costUsd;
+      partial1 = costPartial;
+      done = true;
+    });
+    for (const cb of listeners) {
+      cb({
+        type: 'turn.ended',
+        turnId: 1,
+        stopReason: 'end_turn',
+        usage: {
+          inputTokens: 2_000_000,
+          outputTokens: 20_000,
+          byModel: [{ model: 'deepseek-flash', inputTokens: 1_000_000, outputTokens: 10_000 }],
+        },
+      });
+    }
+    for (let i = 0; i < 60 && !done; i++) await new Promise((r) => setTimeout(r, 20));
+    const dsEntry = findPricingWithGatewayFallback('deepseek-flash', pricingTable())!;
+    expect(cost1).toBeCloseTo(estimateRowCostUsd(dsEntry, pinnedNow, 1_000_000, 10_000, 0, cnyRate), 10);
+    expect(partial1).toBe(true);
+
+    // 2) 主模型 contextUsed=600k 触发 >512k 高档，但不同模型的子代理（minimax-m3）不得被主回合 contextUsed 误推高档
+    listeners = [];
+    const mgrTier = new RaceManager(makeSessions('kimi/k3.1-pro'), settings as never, {
+      settleMsOverride: 20,
+      clock: { now: () => pinnedNow },
+    });
+    let tierCost: number | undefined;
+    done = false;
+    mgrTier.onTurnEnded('role-x', (_r, _u, _q, costUsd) => {
+      tierCost = costUsd;
+      done = true;
+    });
+    for (const cb of listeners) {
+      cb({
+        type: 'turn.ended',
+        turnId: 1,
+        stopReason: 'end_turn',
+        usage: {
+          inputTokens: 2_000_000,
+          outputTokens: 20_000,
+          contextUsed: 600_000,
+          byModel: [{ model: 'minimax-m3', inputTokens: 1_000_000, outputTokens: 10_000 }],
+        },
+      });
+    }
+    for (let i = 0; i < 60 && !done; i++) await new Promise((r) => setTimeout(r, 20));
+    const tbl = pricingTable();
+    const kimiEntry = findPricingWithGatewayFallback('kimi/k3.1-pro', tbl)!;
+    const m3Entry = findPricingWithGatewayFallback('minimax-m3', tbl)!;
+    // 子代理 minimax-m3 不吃主回合 600k contextUsed（按 <=512k 基准档 2.1/8.4 计，不按翻倍档 4.2/16.8 计）
+    const expectedTierCost =
+      estimateRowCostUsd(m3Entry, pinnedNow, 1_000_000, 10_000, 0, cnyRate, undefined) +
+      estimateRowCostUsd(kimiEntry, pinnedNow, 1_000_000, 10_000, 0, cnyRate, 600_000);
+    const wrongHighTierCost =
+      estimateRowCostUsd(m3Entry, pinnedNow, 1_000_000, 10_000, 0, cnyRate, 600_000) +
+      estimateRowCostUsd(kimiEntry, pinnedNow, 1_000_000, 10_000, 0, cnyRate, 600_000);
+    expect(tierCost).toBeCloseTo(expectedTierCost, 10);
+    expect(tierCost).not.toBeCloseTo(wrongHighTierCost, 4);
   }, 60_000);
 });

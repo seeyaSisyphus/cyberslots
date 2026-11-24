@@ -374,30 +374,100 @@ describe('turnSettle', () => {
     h.off();
   });
 
-  it('drops byModel when an earlier model-less turn prevents exact sum equality (Contract 213)', async () => {
+  it('preserves residual byModel when earlier or same-turn main-agent tokens lack resolvedModel (Contract 216)', async () => {
     vi.useFakeTimers();
     const h = createHarness();
+    // 场景 1（Kimi / Codex / OpenCode / DSH 典型路径）：首回合主代理纯开销无 resolvedModel，
+    // 续跑回合带子代理 byModel 且主代理自身用量留在残差（ΣbyModel < 总量）。
     h.emit({
       type: 'turn.ended',
       turnId: 1,
       stopReason: 'end_turn',
-      usage: { inputTokens: 400, outputTokens: 20 },
+      backgroundPending: true,
+      usage: { inputTokens: 400, outputTokens: 20, cachedInputTokens: 100, apiCalls: 2 },
     });
     h.emit({ type: 'turn.started', turnId: 2 });
     h.emit({
       type: 'turn.ended',
       turnId: 2,
       stopReason: 'end_turn',
-      resolvedModel: 'kimi/k3.1-pro',
       usage: {
-        inputTokens: 200,
-        outputTokens: 30,
-        byModel: [{ model: 'kimi/k3.1-pro', inputTokens: 200, outputTokens: 30 }],
+        inputTokens: 1_000,
+        outputTokens: 80,
+        cachedInputTokens: 700,
+        apiCalls: 10,
+        byModel: [{ model: 'deepseek-flash', inputTokens: 800, outputTokens: 60, cachedInputTokens: 600, calls: 8 }],
       },
     });
     await vi.advanceTimersByTimeAsync(120);
     expect(h.settled).toHaveLength(1);
-    expect(h.settled[0]?.usage.inputTokens).toBe(600);
+    expect(h.settled[0]?.usage).toEqual({
+      inputTokens: 1_400,
+      outputTokens: 100,
+      cachedInputTokens: 800,
+      apiCalls: 12,
+      byModel: [{ model: 'deepseek-flash', inputTokens: 800, outputTokens: 60, cachedInputTokens: 600, calls: 8 }],
+    });
+    h.off();
+  });
+
+  it('materializes turn-local residual into turn resolvedModel so later model switch does not misattribute it', async () => {
+    vi.useFakeTimers();
+    const h = createHarness();
+    h.emit({
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      resolvedModel: 'kimi/k3.1-pro',
+      usage: {
+        inputTokens: 1_000,
+        outputTokens: 100,
+        cachedInputTokens: 700,
+        apiCalls: 6,
+        byModel: [{ model: 'deepseek-flash', inputTokens: 800, outputTokens: 80, cachedInputTokens: 600, calls: 4 }],
+      },
+    });
+    h.emit({ type: 'turn.started', turnId: 2 });
+    h.emit({
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'end_turn',
+      resolvedModel: 'kimi/k3.1-pro-highspeed',
+      usage: { inputTokens: 300, outputTokens: 30, cachedInputTokens: 100, apiCalls: 2 },
+    });
+    await vi.advanceTimersByTimeAsync(120);
+    expect(h.settled).toHaveLength(1);
+    expect(h.settled[0]?.usage.byModel).toEqual([
+      { model: 'deepseek-flash', inputTokens: 800, outputTokens: 80, cachedInputTokens: 600, calls: 4 },
+      { model: 'kimi/k3.1-pro', inputTokens: 200, outputTokens: 20, cachedInputTokens: 100, calls: 2 },
+      { model: 'kimi/k3.1-pro-highspeed', inputTokens: 300, outputTokens: 30, cachedInputTokens: 100, calls: 2 },
+    ]);
+    h.off();
+  });
+
+  it('drops byModel when segment totals overflow turn usage (ΣbyModel > total)', async () => {
+    vi.useFakeTimers();
+    const h = createHarness();
+    h.emit({
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      usage: {
+        inputTokens: 100,
+        outputTokens: 20,
+        byModel: [{ model: 'deepseek-flash', inputTokens: 150, outputTokens: 20 }],
+      },
+    });
+    h.emit({ type: 'turn.started', turnId: 2 });
+    h.emit({
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'end_turn',
+      usage: { inputTokens: 200, outputTokens: 30 },
+    });
+    await vi.advanceTimersByTimeAsync(120);
+    expect(h.settled).toHaveLength(1);
+    expect(h.settled[0]?.usage.inputTokens).toBe(300);
     expect(h.settled[0]?.usage.outputTokens).toBe(50);
     expect(h.settled[0]?.usage.byModel).toBeUndefined();
     h.off();

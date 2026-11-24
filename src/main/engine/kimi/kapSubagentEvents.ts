@@ -428,15 +428,32 @@ export class KapSubagentEvents {
         }
         return;
       }
-      const summary = displaySummary(p.display) || String(p.name ?? '');
+      const displayText = displaySummary(p.display);
+      const rawName = p.name == null ? undefined : String(p.name);
+      const summary = displayText || (rawName ?? '');
       if (summary) view.stream.setLine(`⚙ ${summary}`, { force: true });
       view.stream.clearLineSource();
-      view.stream.pushToolCall({
-        text: displaySummary(p.display) || String(p.name ?? 'tool'),
-        input: p.args == null ? '' : JSON.stringify(p.args),
-        toolCallId: p.toolCallId == null ? undefined : String(p.toolCallId),
-        toolKind: this.host.displayView(p.display as Json | undefined).toolKind ?? 'other',
-      });
+      const toolCallId = p.toolCallId == null ? undefined : String(p.toolCallId);
+      const input = p.args == null ? '' : JSON.stringify(p.args);
+      const toolKind = this.host.displayView(p.display as Json | undefined).toolKind ?? 'other';
+      const patch = {
+        ...(displayText ? { text: displayText } : {}),
+        ...(rawName ? { toolName: rawName } : {}),
+        ...(input ? { input } : {}),
+        ...(toolKind !== 'other' ? { toolKind } : {}),
+      };
+      // KAP 对同一 toolCallId 先发裸 started（仅工具名），入参/display 就绪后再发一次
+      // enriched tool.call.started：二次到达原地 patch 同 seq 条目，绝不再 push 第二条
+      // （否则前一条永久停在 in_progress 且步数翻倍）。
+      if (!toolCallId || !view.stream.patchTool(toolCallId, patch)) {
+        view.stream.pushToolCall({
+          text: displayText || rawName || 'tool',
+          ...(rawName ? { toolName: rawName } : {}),
+          input,
+          toolCallId,
+          toolKind,
+        });
+      }
       return;
     }
     if (type === 'tool.result') {

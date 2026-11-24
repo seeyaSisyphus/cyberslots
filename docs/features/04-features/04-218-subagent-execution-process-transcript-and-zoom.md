@@ -278,7 +278,7 @@
 
 ### 9.5 摘要等价去重与卡内收口
 
-- `isSummaryRedundantByTranscript(summary, entries)`（双端唯一真源）：**末条可渲染**正文包含摘要即抑制卡尾摘要段（消除「同一份文本在卡内渲染两遍」—— kimi 卡上下各一个「展开长正文」）。三条口径：① 只认**末条**（它恒默认可见；中间陈述那条会被折进 `Worked for`，拿它判会把屏幕上看不到的文本当依据）；② 末条若属 `buildStream` 会丢弃的类型（空 / 纯围栏 / 引擎记账文本）则不抑制（否则该文本从屏幕上消失）；③ 短摘要（< `SUMMARY_SHORT_CHARS = 40`）走**精确相等，或逐段（`\n\n`）相等**而非包含（否则「完成」会被「任务完成。其余见上文。」误吞 —— 真机实测 26 条短摘要 0 条冗余）。逐段相等服务「一卡多回合」形态：dsh 的逐回合转录条目在适配器侧以空行分段拼进同一气泡（见 `04-291`），末回合产出与结算摘要同文时不得在「结果」区再渲染一遍。
+- `isSummaryRedundantByTranscript(summary, entries, { statsPresent })`（双端唯一真源）：摘要已被上方转录正文覆盖即抑制卡尾摘要段（消除「同一份文本在卡内渲染两遍」—— kimi 卡上下各一个「展开长正文」）。口径：① 跳过 `buildStream` 会整条丢弃的类型（空 / 纯围栏 / 引擎记账文本），否则该文本会从屏幕上消失；② 短摘要（< `SUMMARY_SHORT_CHARS = 40`）走**末气泡精确相等，或逐段（`\n\n`）相等**而非包含（否则「完成」会被「任务完成。其余见上文。」误吞 —— 真机实测 26 条短摘要 0 条冗余）；逐段相等服务「一卡多回合」形态：dsh 的逐回合转录条目在适配器侧以空行分段拼进同一气泡（见 `04-291`）；③ 长摘要先**引擎中立地剥掉结果信封**，再在全部可见气泡的拼接串里查命中，且命中段须 ≥ 80% 落在**末气泡**内（它恒默认可见，中间陈述那条会被折进 `Worked for`，拿它判会把屏幕上看不到的文本当依据）。信封白名单、`statsPresent` 分流与保守边界见 §27.2。
 - **派发回执卡不回退本判据**（桌面 `MessageItem` 的 `!c?.receipt`、卡内 `receipt !== true`）：回执文案是派发 ack、不是结论，被抑制会让用户看不到「已派发」。
 - 卡内用量行双端一致：新增 `SubagentStats`（桌面 `SubagentTranscript.tsx` 导出、手机 `TurnParts.tsx` 镜像件）+ `subagentUsage` 标签。桌面此前**有转录时根本不渲染本块** —— 那是引入转录流时把整个旧面板（stats/events/tail/summary）原样降级成 `transcript === 0` 回退分支的连带结果，并非有意设计（契约 29 明确「展开首位呈现性能指标」）。
 - 过程区**只保留一条入口分隔线**：stats 与转录同属「过程区」，区内不画线（旧实现 stats 与转录各画一条，与结果摘要顶边叠成三根连排横线）。
@@ -915,5 +915,78 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 - 新增锚点 `mobile/src/components/SubagentTranscript.test.tsx`「SubagentTranscriptSheet 顶栏两层排版」：断言顶栏第一行含「子代理任务 · 执行过程」+ 停止 + ✕ 且**不含**长标题与实例名，标题元素在顶栏外壳内为独立子节点并带 `break-words`。
 - 定向 `npx vitest run mobile/src/components/SubagentTranscript.test.tsx mobile/src/components/TurnParts.taskProgress.test.tsx` → **2 文件 / 24 例全绿**；`npm run typecheck`（node / web / mobile / tests 四段含守卫链）通过。按契约 417 **未跑全量**。
 - **待用户实测**：手机端打开标题较长的运行中子代理抽屉 → 顶栏第一行为「子代理任务 · 执行过程」+ 停止 / ✕，标题与实例名整行折行，右侧不再出现空白竖条。
+
+## 26. 子代理过程流双端收口：活动窗只展开流尾组 · 无完整历史通道判 `live-only`（2026-11-25，功能设计遗漏收口，新增契约 669 / 670）
+
+### 26.1 用户诉求与判据（同一份转录两端两种表现 + 一个从未被规划的合法形态）
+
+用户先附手机端 / 桌面端对照截图问「**手机端赛马执行者详情里派发的 subagent 过程弹窗，里面有多个 `Exploring` 好像已经完成了但没折叠，图二是桌面端的样子**」，接着追问弹窗顶部「**完整历史暂不可用，显示最近过程**」是什么、「**这个提示有 bug 吗？这个子代理才跑了 11 分钟，不至于超出 2000 条吧**」。两条判据：
+
+- **ⓐ 双端活动窗判据不一致（功能设计遗漏收口）** —— 桌面 `src/renderer/src/components/stream/TranscriptPane.tsx` 只把**末项**工具组标 `live`，其余历史组一律渲染折叠摘要 `Used N tools`；手机端子代理转录复用对话流的 `mobile/src/components/ActivityGroup.tsx`，展开条件却是「组内存在在途条目 || `holdOpen`」——只要某历史组里残留一条未收口条目，该组就永久停在 `Exploring` 并持续走表。同一交互的多条入口只规划了其中一条（与契约 515 / 560 同源）。
+- **ⓑ 「引擎本无完整历史通道」从未被规划（功能设计遗漏补齐）** —— 卡上 `content.subagent.transcriptIds` 非空时，双端一律去拉 `session.workflowTranscript` / `race.workflowTranscript`；而主进程只有「直接读转写文件」（omp / antigravity，见 `src/main/engine/subagentTranscriptFile.ts`）与「适配器 `readSubagentTranscript` 兜底」（同两个引擎）两条通道。`kimi` KAP 的过程流本就随卡内 2000 条 live 窗口直达、没有任何独立通道，于是每次开弹窗都被返回 `unavailable` ⇒ 必弹「完整历史暂不可用」假降级（11 分钟 / 几百条远未到 2000 条上限，内容其实一条未丢），手机端还会被 `session.taskProgress` 每帧唤醒一次必败 RPC。
+
+### 26.2 双端活动窗判据同源（契约 670）
+
+- `mobile/src/components/streamContext.ts` 新增 `StreamRenderContext.activityWindowTailOnly`；
+- `mobile/src/components/StreamItems.tsx` 把它透传给 `ActivityGroup`，`ActivityGroup` 的展开条件收为 `windowOpen = tailOnly ? holdOpen : active || holdOpen`；
+- `mobile/src/components/SubagentTranscript.tsx` 的 `SubagentTranscriptBody` 注入 `activityWindowTailOnly: true`（`StreamRenderContext` 构造处），历史组一律折为摘要，只有流尾驻留组（`holdOpen`，契约 515）可展开；
+- 主对话 / 赛马泳道不注入该开关，行为零变化。
+
+### 26.3 完整历史三态语义与首探停表（契约 669）
+
+- `src/shared/domain/session.ts`：`WorkflowAgentTranscript.source` 由 `'file' | 'rpc-fallback'` 扩为三态，新增 `'live-only' = 该引擎无独立完整历史通道，卡内实时流即权威源`；
+- `src/main/engine/session/sessionPersistenceHelpers.ts`：在既有读盘 / RPC 兜底都落空后增加判定 —— 「无 `subagentTranscriptFileLayout` + 卡上无 `sessionFile` + 适配器无 `readSubagentTranscript`」且单成员卡 ⇒ `{ entries: [], source: 'live-only' }`（**不置 `unavailable`**，存量已落盘的 kimi 卡片同样生效）；具备通道却缺文件 / 读取失败、旧批量卡（`transcriptIds.length > 1`）仍如实 `missing` / `unavailable`；
+- `src/renderer/src/components/ExecTranscriptModalHost.tsx`：收到 `source === 'live-only'` 时 `stopPolling = true`，`finally` 不再续排退避定时器（异常不续排的旧口径保留）；
+- `mobile/src/components/useTranscriptSheetPoll.ts`：同判据把原 `permanentError` 位泛化为 `pollingStopped`（异常与 `live-only` 共用），置位后清掉排队重拉、`wakeSignal` 直接早退 ⇒ 不再被 `session.taskProgress` 唤醒空转 RPC；
+- live 内容照旧展示与推进（卡片内 `progress.transcript` 每帧合并），只是不再打「完整历史」这条必败的通道。
+
+### 26.4 同轮纯代码 bug：KAP 重复 `tool_call` 的幽灵 `in_progress`（BP-ENG-032，只记 changelog / bug-patterns）
+
+KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），入参 / display 就绪后再发 enriched 帧。子代理侧原实现两次都 `pushToolCall`，且 `buildTranscriptMessages` 用后一条覆写 `toolAt` ⇒ 前一条永久停在 `in_progress`、步数翻倍、每张 `Edit` 卡成对冒出 `Generating…` 幽灵。修复三处（均不改变正常单帧路径）：`src/main/engine/subagentStream.ts` 的 `patchTool` 支持 `input` / `toolKind` / `toolName` 原地富化且只匹配 `tool_call` 条目；`src/main/engine/kimi/kapSubagentEvents.ts` 优先按 `toolCallId` patch、未命中才 push（迟到裸帧不降级已富化字段）；`src/shared/subagentTranscript.ts` 的 `buildTranscriptMessages` 遇同 `toolCallId` 重复条目原地合并（保留更丰富标题 / 分类 / 正文，不回退终态），历史已落盘数据同样自愈。
+
+### 26.5 验证
+
+- 定向 `npx vitest run` 两批 **8 文件 362 例 + 6 文件 109 例全绿**（手机 `SubagentTranscript.test.tsx` 两轮各跑一次）：第一轮 8 文件 362 例（`src/main/engine/subagentStream.test.ts`、`kimi/kapSubagentEvents.test.ts`、`kimi/KimiKapAdapter.test.ts`、`src/shared/subagentTranscript.test.ts`、`mobile/src/components/SubagentTranscript.test.tsx`、`mobile/src/components/TurnParts.thinkingFold.test.tsx`、`src/renderer/src/components/SubagentTranscript.liveWindow.test.tsx` / `.window.test.tsx`），第二轮 6 文件 109 例（`SessionManager.workflowTranscript.test.ts`、`WorkflowCard.execModal.test.tsx`、`TurnParts.taskProgress.test.tsx`、`TurnParts.taskCancel.test.tsx`、`TurnParts.workflowCard.test.tsx`、`SubagentTranscript.test.tsx`）。
+- `npm run typecheck` 四配置（node / web / mobile / tests）0 错误，链上 `hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `contract-verify` 等守卫全过；改动文件 `oxlint` 0 warning / 0 error。
+- 按契约 417 **未跑全量**。**待用户实测**：重新构建桌面端并部署手机端 PWA 后，打开运行中 / 已完成的 kimi 子代理执行过程 —— ①历史工具组折为摘要、仅末尾活动窗；②顶部不再出现「完整历史暂不可用」，过程流照常实时更新；③不再出现成对的 `Edit Generating…` 与步数翻倍。
+
+## 27. 子代理「结果摘要」全引擎信封去重 + 手机端摘要段左缘对齐（2026-11-25，两处功能设计遗漏收口，契约 11 / 225 收口）
+
+### 27.1 用户诉求与判据（两条都是设计遗漏）
+
+用户附手机端子代理抽屉截图连问两题：「**子代理这个结果摘要不需要缩进那么多吧，跟上面都没对齐**」+「**而且，结果摘要和上面的展开长正文内容是大部分重复的吧？有必要这么做吗**」。
+
+- **ⓐ 两条去重漏网属功能设计遗漏** —— 去重判据自 2026-09-23 起是「末条可渲染正文**字面包含**摘要即抑制」，只按「引擎原样文本」规划：结论一旦被引擎 / 宿主包进自己的结果信封（kimi 体系的结果头尾、跨引擎 hand-back / harness 提示、claude 用量尾注），摘要恒比转录末条多出一截外壳，`last.includes(summary)` 必然 false。真机取证（截图那张 kimi 卡）：摘要 4766 字 / 转录末条 4462 字，多出的 304 字全是 `agent_id: … / actual_subagent_type / status: completed / stop_reason / [summary]` 头 + `resume_hint: …` 尾，**剥壳后逐字相同**（原串公共前缀 / 后缀均为 0，只是被头尾隔断）。属「判据只按原样文本规划、未按各引擎结果信封规划」。
+- **ⓑ 手机端摘要段缩进与对齐属功能设计遗漏** —— 桌面 `SubagentSection` 早有 `bare` 档（在已自带 padding 的容器内不再叠 `px-3`），手机端 `SubagentResultSummary` 没有；`SubagentTranscriptBody` 的 `after` 槽又位于 `StreamPane` 的 `px-4` 之内，于是「分隔线 + 标题」被多推 12px、还多套一层灰底盒。同时手机上把**整块** `LongBodyMd`（连折叠按钮）塞进 `ml-[6px] border-l-2 pl-3.5` 强调条，收起态「展开长正文 (N 字)」比上方 `Worked for` 多缩 22px 且与行图标轴错位；桌面同一件事是 `collapsible` 档 —— 标签与折叠钮留在 0px 左缘、强调条只包正文。
+
+### 27.2 全引擎去重（`src/shared/subagentTranscript.ts`，双端唯一真源）
+
+- `stripSubagentEnvelopes` —— **白名单 + 引擎中立**，只认固定文本形态，不按引擎 id 分支：头部 `[Subagent hand-back]…`、`[harness: subagent output matched…]`、kimi `agent_id…[summary]`（**仅 `status: completed`**）；尾部 `resume_hint:…`、`agentId: … (use SendMessage…)`、`<usage>…</usage>`（**仅 `statsPresent` 为真时**）、尾截断 `…` / `...`。头部循环剥（可叠多层）、尾部循环剥（顺序无关）；返回 `null` = 外壳携带不可丢弃语义（非 `completed`、缺 `stats` 时的用量尾注），调用方必须保留摘要段。
+- `collectVisibleTextBubbles` —— 与 `buildTranscriptMessages` / `buildStream` 同口径：相邻 `text` 合并、剥旧 omp tool-arg echo、跳过围栏碎片与引擎记账信封，得到**全部**可见气泡（不再只看末条）。
+- `normalizeSummaryCompare` —— NFC + 还原 harness 对 `<` 的中和转义（`<\` → `<`）+ 去全部空白 ⇒ 换行 / 缩进 / 流式分片差异不再影响判据。
+- `matchesTranscriptBubbles` —— 长串（归一后 ≥ `SUMMARY_SHORT_CHARS = 40`）须在**可见气泡拼接串**里命中，且命中段至少 `SUMMARY_VISIBLE_MIN`（0.8）落在末气泡内；占比不足说明内容主要留在 `Worked for` 折叠区，必须保留摘要。短串仍走既有「末气泡整段 / 空行分段相等」。
+- `isSummaryRedundantByTranscript(summary, entries, { statsPresent })` —— 先判原串（原串整体已在屏幕上可见时，即使带 `<usage>` 也直接抑制），再判剥壳结果，最后判去省略号的截断副本（核心 ≥ 40 字才判）。
+- `statsPresent` 六处同源接线：`src/shared/taskCardViewModel.ts`（`Boolean(subagent?.stats)`）、桌面 `SubagentTranscript` 卡内与 `SubagentTranscriptModal`、`ExecTranscriptModalHost`、手机 `SubagentTranscriptBody` / `SubagentTranscriptSheet`、`mobile/src/components/TurnParts.tsx`（卡内与旧卡）。
+- **保守边界（刻意保留摘要段）**：无转录卡、kimi 非 `completed` 信封（`status` / `stop_reason` 是有效信息）、缺 `stats` 块时的 `<usage>`（可能是唯一用量出处）、错误包装（`Agent terminated early due to an API error: …` 比转录多出 request id / 错误类型）、摘要尾段超出末气泡、内容主要在折叠区。
+
+### 27.3 手机端对齐（`mobile/src/components/LongBodyMd.tsx` · `SubagentTranscript.tsx` · `TurnParts.tsx`）
+
+- `LongBodyMd` 新增 `bodyClassName`：**只包 markdown 正文本体**，不包收起 / 展开按钮 —— 折叠钮回到外层 0px 左缘与同流 `Worked for` / 正文折叠钮同轴，点开后正文才进 `ml-[6px] border-l-2 border-accent/40 pl-3.5` 强调条（`ml-[6px]` 让 2px 边框中心落在左缘 +7px，与上方 14px 行图标槽中心贯通，契约 11）。
+- `SubagentResultSummary` 新增 `bare` 档（与桌面 `SubagentSection` 同口径）：缺省即不再自带 `border-t` / `bg-bg-canvas/40` / `px-3`。
+- `SubagentTranscriptBody` 的 `after` 槽改为 `mt-2 border-t border-line/60 pt-2.5` 外壳 + `<SubagentResultSummary bare>`：分隔线铺满内容区、标题与正文左缘回到 `StreamPane` 的 `px-4` 轴；`TurnParts` 旧卡无转录分支外层本就有 `px-3 py-2.5` + `border-t`，同样改走 `bare` 消除双层缩进与嵌套底盒；限高滚动区补 `.scroll-quiet`（触屏无 hover，全局滚动条会常驻）。
+- `briefOnly` 分支（卡面文本即任务书）同改 `LongBodyMd` + `bodyClassName`，折叠钮与上方 `Worked for` 同轴。
+- **桌面端逐处核查，无需改 DOM**：卡内 / 大窗 / `TaskCard` 的 `briefOnly` 与无转录分支都已走 `bare`，`SubagentSection` 走 `collapsible` 档（标签与折叠钮在外层、只有正文进强调条），本就符合契约 11；本轮只补 `statsPresent` 透传。
+
+### 27.4 真实数据回测（用生产函数跑本机消息库）
+
+- 921 张「有转录、非派发回执」子代理卡：隐藏 **428 张**（既有判据 163 张）—— kimi 144/184、dsh 106/324、opencode 18/37、omp 30/49、pi 21/101、claude 3/6、codex 8/8、未知引擎 10/12（含已退役 antigravity 的历史卡）。
+- 新增命中的 265 张里，摘要落在末气泡的比例最低 0.86、九成 ≥ 0.99（0.8 闸不误挡）；截图那张 kimi 卡 `isSummaryRedundantByTranscript === true`、`shouldRenderSubagentResult === false`。
+
+### 27.5 验证
+
+- 定向 `npx vitest run` **31 文件 / 557 例全绿**（`src/shared/subagentTranscript.test.ts`、`taskCardViewModel.test.ts`、`src/shared-ui/components/SubagentResultSectionView.test.tsx`、桌面 `SubagentTranscript` 六套件 + `MessageItem.taskSummary` / `MessageItem.taskStats` / `MessageItem.workflowCard` / `WorkflowCard.execModal`、手机 `SubagentTranscript` 与 `TurnParts` 十一套件、`src/main/remote/settingsProjection.test.ts` / `remoteService.taskProgress.test.ts`、`test/transcriptCrossEnd.parity.test.tsx`、`test/streamKernel.imports.test.ts`、`test/conformance/capability.subagentCard.test.ts`、`test/engineParity.test.ts`）；改动定稿后再跑 9 文件 217 例复核全绿。
+- 新增锚点：`src/shared/subagentTranscript.test.ts` 八条（kimi completed 信封 / 非 completed 保留 / handback+harness 归一 / 尾注顺序互换 / 省略号截断 / 多气泡 + 可见占比闸 / omp echo / 错误包装与尾部新增句）+ `statsPresent` 透传一条；`mobile/src/components/TurnParts.taskCard.test.tsx`（收起钮不在强调条内、旧卡 `bare` 无双层 `px-3` 与 `border-t`、Kimi 卡内去重与 `<usage>` 分流）、`MessageItem.taskSummary.test.tsx`（桌面卡内 + 大窗）、`test/transcriptCrossEnd.parity.test.tsx`（双端同源隐藏 / 非 completed 双端保留）。
+- `npm run typecheck` 四配置（node / web / mobile / tests）0 错误，链上 `hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `check-deps` / `contract-verify` 等守卫全过；改动文件 `oxlint` 0 error（`mobile/src/components/SubagentTranscript.tsx` 既有的 1 条 unused `Md` warning 未动）。
+- 按契约 417 **未跑全量**。**待用户实测**：① 手机端打开截图那张 kimi 子代理抽屉 → 底部不再出现「结果摘要」；有独立摘要的卡 → 分隔线通宽、「结果摘要」标题与 `Worked for` 左缘对齐、收起态折叠钮外侧无竖条、点开后正文才带强调条；② 桌面端同一张卡卡内与 `⤢` 大窗同样不再重复，桌面版式不变。
 
 > [← 返回功能索引](../index.md)

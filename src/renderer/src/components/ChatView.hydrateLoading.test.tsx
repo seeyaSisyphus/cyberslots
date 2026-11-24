@@ -108,7 +108,7 @@ describe('ChatView hydration loading hero', () => {
     } as unknown as typeof window.cyberslots;
 
     useChatStore.setState({
-      // Deliberately mark status='running' to verify ActivityIndicator ("Working…") is also suppressed before hydration.
+      // Deliberately mark status='running' to verify ActivityIndicator ("Working") is also suppressed before hydration.
       sessions: [makeMeta(sid, 'running')],
     });
     useChatStore.getState().selectSession(sid);
@@ -117,7 +117,7 @@ describe('ChatView hydration loading hero', () => {
     expect(host.querySelector('svg')).not.toBeNull();
     expect(host.textContent).toContain('加载中…');
     expect(host.textContent).not.toContain('发送第一条消息开始对话');
-    expect(host.textContent).not.toContain('Working…');
+    expect(host.textContent).not.toContain('Working');
 
     await act(async () => {
       d.resolve([makeUserMessage('m-1', 'Historical prompt text')]);

@@ -88,4 +88,19 @@
 
 **行为口诀**：**「公告只说保留到哪、没做完的怎么显示、去哪看进展；崩溃原子快照一概不提」**。
 
+## 忙源派生公告的适用面（2026-11-25 追加，功能设计遗漏收口）
+
+**用户诉求与判据**：用户附 Sidechat 面板截图（箭头指向顶部那条公告）提「**运行中开 sidechat，不需要提示顶部那个箭头所指的话吧，这个是运行时切引擎和 fork 对话时才有的**」。判据为**功能设计遗漏（适用范围收口）**——忙源派生公告自 2026-11-09 落地时是为「切引擎 / 建分支」规划的：这两条路的产出是**永久分支**，源会话的后续进展不会流进来，用户必须被告知「后续进展请查看源会话」。但公告出口挂在 `SessionSwitchCoordinator.fork` 上、判据只问「源是否忙」，sidechat 临时分支一并吃到——而 Sidechat 靠 `forkSeedCount` 隐藏种子之前的整段继承历史、依附源会话、只以「快照点」继续问答，公告恰恰落在**用户唯一可见的位置**，把永久分支才成立的说法搬到一次临时提问上。
+
+**改法**（`src/main/engine/session/sessionSwitchCoordinator.ts` 的 `fork()`）：
+- 公告出口收窄为 `if (sourceBusy && !opts?.sidechat)`；桌面 `chatStore.openSidechat` 与手机端 `SessionDispatchAppService.openSidechat` 都传 `{ sidechat: true }`，一处收口双端生效。
+- **不变的部分**：sidechat 遇忙源的隔离行为照旧——不为 fork 冷唤醒 / 驱动源引擎、禁用原生与惰性 fork、历史按 `handover` 模式收口（在途工具卡 → `canceled`、未答审批 → `__cancelled__`、`streaming → false`）、文本种子仍带「被中断」标记。
+- **保留面**：运行时**切引擎**（`forkToEngineInner`）与**普通 fork 对话**（菜单「创建分支」）的忙源公告一字不动；已落盘进旧分支消息库的公告不自动改写（本轮只改出口判据）。
+
+**关键文件**：`src/main/engine/session/sessionSwitchCoordinator.ts`、`src/main/engine/SessionManager.codexFork.test.ts`。
+
+**验证**：`SessionManager.codexFork.test.ts` 把原「源会话进行中」三条把 `{ sidechat: true }` 当通用 fork 的用例拆正为普通 `fork()`（仍逐字断言非 worktree / worktree 两档公告），并新增三条「运行中开 sidechat」用例（非 worktree / worktree / 冷会话：不调 `fork`·`forkSource`、不冷唤醒源引擎、历史与种子正常收口、`branchNotes` 为空、消息总数 === `forkSeedCount`）；先跑新断言，未改生产代码前三条全红，改后全绿。定向 `npx vitest run` **8 文件 / 105 例全绿**（codexFork 14 / sidechatDefaults 3 / sidechatNotify 3 / engineSwitch 50 / sessionCoordinators.unit / SideChatPanel.undo 3 / SessionPage.sidechat / appServices 11），改动文件 `oxlint` 0 warning / 0 error；`npm run typecheck` 的 node / web / mobile 三配置与全链静态门禁通过，`typecheck:tests` 当轮被并行会话在途的 `src/main/engine/ir/questionKernel.ts` 阻断（与本改动无关）。按契约 417 **未跑全量**。**待用户实测**：对话执行中打开 Sidechat，面板顶部不应再出现「源会话在切换时有任务执行…」；同一时刻切引擎或建普通分支，新会话里那条公告应照旧出现。
+
+**行为口诀**：**「忙源公告只给永久分支和切引擎 —— 临时 Sidechat 依附源会话、种子前的历史本来就看不见，别把『去哪看进展』塞给它」**。
+
 > [← 返回总览](../index.md)

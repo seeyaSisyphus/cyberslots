@@ -65,7 +65,6 @@ function baseSettings(prompt = 'initial-p'): PublicSettings {
       channels: {
         thirdParty: { enabled: true },
         gemini: { enabled: true },
-        argon: { enabled: true },
       },
     },
   };

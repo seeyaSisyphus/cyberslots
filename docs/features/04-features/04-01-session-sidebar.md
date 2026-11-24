@@ -1,5 +1,5 @@
 # 4.1 会话与侧栏
-- **对话活跃态单一真源：侧栏筛选 / 行指示 / 折叠组头 / 归档闸口 / 快捷键 / 任务栏角标同源（2026-11-25，功能设计遗漏收口，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目 · 契约 681）**：
+- **对话活跃态单一真源：侧栏筛选 / 行指示 / 折叠组头 / 归档闸口 / 快捷键 / 任务栏角标同源（2026-11-25，功能设计遗漏收口，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目 · 契约 684）**：
   - **判据**：侧栏此前把「是否在跑 / 待处理 / 禁止归档」拆成 5 路信号在组件内各拼一份（`SessionMeta.status` / `sending` / `dispatching` / 后台任务集 / 赛马 `hostRaceState`），导致：宿主跑赛马时 `status === 'running'` 判否 → 「进行中」筛选看不到它、「已完成」筛选反而收下它（同一文件的 `sort === 'status'` 却又算进了赛马）；`hostRaceState` 还把 `interrupted` 当成 `awaiting`；`starting + bgRunning` 在行指示与 `isBackgroundRunning` 两处口径不一。
   - **① 筛选四态严格互斥（`sidebar/sidebarModel.ts`）** —— `applyFilter` 的 `running` / `awaiting` / `error` / `done` 一律按共享 `displayPhase` 分流，`done` 严格等于 `idle`（排除 running / awaiting / error / starting / interrupted）；`interrupted` 与 `starting` 只在「全部」视图可见。`sessionRankForSort` 有整表快照时直接取 `activity.rank`，无快照按逐项信号交共享核（不再手写 hint/rank 拼装）。
   - **② 排序与快捷键同源** —— `Sidebar.tsx` 用 `useSessionActivityMap()` 一份整表快照供筛选 / 分组 / 组头 / 行共用，删除 `SidebarRaceIndexContext` 与逐行 races 索引；`shortcuts.ts` 改经 `getSessionActivityMap()` 装配同一份 `SidebarSortSignals`，`Alt+↑/↓` 序与侧栏视觉严格同源（契约 563）。

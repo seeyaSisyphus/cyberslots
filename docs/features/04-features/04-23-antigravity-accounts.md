@@ -58,14 +58,14 @@
 
 **实现**：
 
-- **① 共享额度摘要真源（`src/shared/antigravity.ts`）** —— 新增 `antigravityAccountQuotaSummary(account)`：通道序固定 `thirdParty → gemini → argon`，通道内窗口序固定 `5h → weekly`，同窗口去重，`configured === false` 或无有效额度数据时返回空数组（不展示残留缓存）；每个窗口百分比带 `tone` 色阶，由 `antigravityQuotaTone(percent)` 统一判定（`>30%` → `ok` 绿 / `11–30%` → `warn` 琥珀 / `≤10%` → `err` 红）；通道同时给出短名（`Claude` / `Gemini` / `Argon`）与完整名（`Claude / GPT` / `Gemini` / `Gemini Argon`）。同一色阶与短/全名口径也服务用量页的 `omp*` 派生 helper，双端双处共用一份阈值。
-- **② 双端账号卡展示紧凑三通道 `5h/7d` 摘要（`src/renderer/src/components/AntigravityAccountsCard.tsx` / `mobile/src/components/settings/AntigravityAccounts.tsx`）** —— 状态行下方新增一行无进度条、无边框胶囊的通道摘要（通道色点 + 短名 + `100%/48%` 斜杠串，按色阶着色）；桌面端另提供通道完整名与 5 小时 / 7 天明细的悬浮提示。用户在设置页即可判断各号余量，重置倒计时仍引导至「用量」页。
+- **① 共享额度摘要真源（`src/shared/antigravity.ts`）** —— 新增 `antigravityAccountQuotaSummary(account)`：通道序固定 `thirdParty → gemini`（2026-11-25 起 Argon 并入 Gemini，见文末同名小节），通道内窗口序固定 `5h → weekly`，同窗口去重，`configured === false` 或无有效额度数据时返回空数组（不展示残留缓存）；每个窗口百分比带 `tone` 色阶，由 `antigravityQuotaTone(percent)` 统一判定（`>30%` → `ok` 绿 / `11–30%` → `warn` 琥珀 / `≤10%` → `err` 红）；通道同时给出短名与完整名（2026-11-25 起只有 `Claude` / `Gemini`：Argon 已并入 Gemini 主池，见文末「账号额度摘要收敛为双通道」）。同一色阶与短/全名口径也服务用量页的 `omp*` 派生 helper，双端双处共用一份阈值。
+- **② 双端账号卡展示紧凑通道 `5h/7d` 摘要（`src/renderer/src/components/AntigravityAccountsCard.tsx` / `mobile/src/components/settings/AntigravityAccounts.tsx`）** —— 状态行下方新增一行无进度条、无边框胶囊的通道摘要（通道色点 + 短名 + `100%/48%` 斜杠串，按色阶着色）；桌面端另提供通道完整名与 5 小时 / 7 天明细的悬浮提示。用户在设置页即可判断各号余量，重置倒计时仍引导至「用量」页。
 - **③ 状态与动作拆开（双端账号卡）** —— 当前生效槽改为**无边框纯状态标识 `✓ 当前使用`**（不再是可点击按钮）；其余已登录槽保留纯动词按钮 **`切换`**；未登录 / 失效槽保留 `登录`。
 - **④ 低频高危动作收进 `⋯` 更多菜单（双端账号卡）** —— `退出登录` 收进行末 `⋯`：桌面端复用 `PopoverSurface` + `useMenuAnimation` + `useEscClose`（Esc 仅关菜单，不误关设置弹窗），手机端为 Portal 浮层 + `useEnterLeave` + `useBackIntercept`（返回键收起）+ 滚动 / 缩放自动收起；点击后仍在行内**原地**展开二次确认框，防误删凭据。
 - **⑤ 文案精简（双端 i18n）** —— `已登录，额度查询成功` → `已登录`；`新会话当前使用` → `当前使用`；`用于新会话` → `切换`；新增 `antigravityAccountActions`（`账号更多操作`）；提示语「三通道详细额度见「用量」页」→「重置倒计时见「用量」页」（额度已在本页展示，倒计时仍在用量页）。
 - **关键文件**：`src/shared/antigravity.ts`、`src/shared/antigravity.test.ts`、`src/renderer/src/components/AntigravityAccountsCard.tsx`、`mobile/src/components/settings/AntigravityAccounts.tsx`、`mobile/src/i18n/{types,zh,en}.ts`、`src/renderer/src/i18n/domains/antigravity.ts`。
 - **测试与验证** —— 定向 `npx vitest run src/shared/antigravity.test.ts mobile/src/components/settings/AntigravityAccounts.test.tsx src/renderer/src/components/AntigravityAccountsCard.test.tsx test/i18nParity.test.ts` **4 文件 / 34 例全绿**（新增锚点：摘要的通道序 / 窗口序 / 去重 / 色阶阈值与空数组兜底、`✓ 当前使用` 为非按钮文本、`切换` 按钮触发 `antigravity.accountSelect`、`⋯` 菜单默认不渲染「退出登录」且展开后可见、展开后点击触发原地二次确认、Esc 关闭菜单、单账号平台不出现 `⋯` 与 `切换`）；`tsc --noEmit -p tsconfig.web.json` 与 `-p mobile/tsconfig.json` 双配置零错误；`hooks-guard` / `ui-guard` / `check-reuse` / `airspace-guard` / `agents-md check` / `contract-verify` 全通过。按契约 417 **未跑全量**。
-- **待用户实测**：设置 → 引擎 → Antigravity 账号池，每个已登录账号应直接列出三通道 `5h/7d` 百分比（余量低的显红 / 显琥珀）；当前账号显示无框 `✓ 当前使用`、其余显示 `切换` 按钮；「退出登录」默认隐藏在 `⋯` 内，点开后在该行原地出现确认框，取消不生效、确认才退出。
+- **待用户实测**：设置 → 引擎 → Antigravity 账号池，每个已登录账号应直接列出各通道（2026-11-25 起为 `Claude` / `Gemini` 两行）`5h/7d` 百分比（余量低的显红 / 显琥珀）；当前账号显示无框 `✓ 当前使用`、其余显示 `切换` 按钮；「退出登录」默认隐藏在 `⋯` 内，点开后在该行原地出现确认框，取消不生效、确认才退出。
 
 ## 2026-11-17：桌面端设置信息架构重整与登录交互收口
 
@@ -99,3 +99,9 @@
 - **测试与验证** —— 本对话改完当期定向 `npx vitest run` **7 文件 / 148 例全绿**（`accountCliLog.test.ts` 新增瞬态识别 4 例：TLS 超时命中 / 真拒收 `invalid_grant` 不命中 / 探测窗口外的旧日志不误命中 / 无网络特征返回 undefined；`accountPool.test.ts` 新增「TLS 握手超时回退 OAuth → 临时 error 而非粘性 `auth-required`」与登录在途状态用例；`antigravityWarmup.test.ts` 新增「预热 ACP `-32000` 命中瞬态不标记 `authRequired`」；`src/shared/antigravity.test.ts` 补 `antigravityLoginInProgress` 与行动作 / 切号选项黄金表；双端账号卡各补「等待完成登录…」「正在完成登录…」两例）。文档回合在终态复跑 `accountCliLog` / `accountPool` / `shared/antigravity` / 桌面卡 / 手机卡 **5 文件 / 130 例全绿**（`antigravityWarmup.test.ts` 当期正被并发会话改写，未纳入复跑）。`tsc --noEmit` 对 `tsconfig.node.json` / `web` / `mobile` / `tests` 分离核验，本对话改动文件零类型报错；`npx oxlint` 16 个改动文件 0 警告 0 错误；`hooks-guard` / `arch-budget-guard` / `check-deps` / `check-reuse` / `ui-guard` / `agents-md check` 通过。按契约 417 **未跑全量**。
 - **待用户实测**：设置 → 引擎 → Antigravity 账号池点「登录」后，账号行应显示「等待完成登录…」且**不出现**「切换」与 `⋯`；提交授权码后显示「正在完成登录…」；只有 `agy` 真正报登录成功后才短暂显示「已登录，额度查询中…」并转「已登录」；中途取消回到「未登录或登录已失效」。若后台额度刷新恰好撞上 OAuth 刷新超时，账号行显示含「刷新登录态网络超时（凭据可能仍有效）」的临时错误，网络恢复后点「刷新」或等下一轮即自愈，无需重新登录。
 - **行为口诀**：**「网络超时不是掉线，粘性锁号只认真拒收；登录没走完不叫登录，URL 与授权码都落地才亮已登录」**。
+
+## 2026-11-25：账号额度摘要收敛为双通道（Claude · Gemini）
+
+**判据与改法**：上游已把 Argon 额度并入 Gemini 主池（详见 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §17），共享真源 `antigravityAccountQuotaSummary` 的通道序固定为 `thirdParty → gemini`、短名 / 全名只剩 `Claude` / `Claude / GPT` 与 `Gemini`；双端账号卡（桌面 `AntigravityAccountsCard.tsx`、手机 `mobile/src/components/settings/AntigravityAccounts.tsx`）与桌面 `+` 切号菜单（`composer/AntigravityAccountMenu.tsx`）去掉紫色 Argon 指示点与 `Gemini Argon` / `Gemini + Argon` 分支。**不变面**：窗口序 `5h → weekly`、`antigravityQuotaTone` 三档色阶、`✓ 当前使用 / 切换 / 登录` 状态与动作拆分、`⋯` 更多菜单与原地二次确认。
+
+**验证** —— `src/shared/antigravity.test.ts`（摘要黄金表：两通道顺序、窗口序、色阶、无数据返回空数组）、`src/renderer/src/components/AntigravityAccountsCard.test.tsx`、`mobile/src/components/settings/AntigravityAccounts.test.tsx`、`src/renderer/src/components/Composer.addMenuAccount.test.tsx` 全绿；`npm run typecheck` 四段通过；按契约 417 **未跑全量**。**待用户实测**：账号卡与切号菜单每账号只列 `Claude` 与 `Gemini` 两行百分比。

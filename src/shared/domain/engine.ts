@@ -675,12 +675,9 @@ export type OmpModelFamily = 'claude' | 'gemini' | 'openai';
  * omp 配额通道（分组/计费口径）：
  * - `claude` —— Claude & GPT 共享 3P 池（上游 scope `anthropic` / `openai` 两条 id
  *   值恒等，同属一个池；展示沿用既有 Claude 徽标）。
- * - `gemini` —— Gemini 主池（5h + 周）。
- * - `gemini-argon` —— **Gemini 4 Argon 独立周桶**（`gemini-argon-wtu-weekly`）。
- *   实测：跑一次 `google-antigravity/gemini-4-argon-*` 只扣这条桶，主池纹丝不动，
- *   故必须与 `gemini` 分开展示，严禁并桶/去重。
+ * - `gemini` —— Gemini 主池（5h + 周，含 Gemini 4 Neon / Carbon / Argon / Hydrogen / Orchestrator / Flash）。
  */
-export type OmpQuotaChannel = 'claude' | 'gemini' | 'gemini-argon';
+export type OmpQuotaChannel = 'claude' | 'gemini';
 
 /** omp (_omp/usage) 返回的单个时间窗额度条目（Claude / Gemini 等）。 */
 export interface OmpQuotaWindow {
@@ -731,11 +728,12 @@ export interface OmpQuota {
 /** 引擎 CLI 相对「可升级」的状态。
  *  - `current` 已是最新；`ahead` 本机版本高于 registry latest（抢先/预发布通道，
  *    **绝不提示更新** —— 否则点完升级会得到「版本未变」的永久误报）；
- *  - `outdated` 落后且可升级；`not-installed` 未探到版本；
+ *  - `outdated` 落后且可升级；`not-installed` 快照确认本机未安装；
  *  - `delegated` 原生/PATH 安装且自带更新器没有 check-only 能力，或 check 失败/
  *    超时/不可解析 —— 不知道是否有新版，但用户可显式点击委托更新器检查并安装；
  *  - `unmanaged` 装在不归本程序管的位置（pnpm/nvm 等）或无法定位升级目标；
- *  - `unknown` 探测失败 / 离线（latest 拿不到）。
+ *  - `unknown` 本机版本或安装状态无法确认；
+ *  - `check-failed` 本机版本已探到，但 latest 查询失败（离线 / 认证失败等）。
  *
  *  注：本功能**不纳入 dsh**（尚未发布稳定版 + 常以源码树形态运行，见
  *  `engineCliUpdate` 的 ENGINE_CLI_SPECS 注释），故无「源码运行」态。 */
@@ -746,7 +744,8 @@ export type EngineCliVersionState =
   | 'delegated'
   | 'not-installed'
   | 'unmanaged'
-  | 'unknown';
+  | 'unknown'
+  | 'check-failed';
 
 /** 安装渠道（决定「升级」是否可点，以及行内徽标文案）。 */
 export type EngineCliChannel =
