@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-24 追加（赛马修复回环支线端点对齐图标中心 · 修复回环缺省上限 3 → 5 轮，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-24 回环小节 · 契约 665）**：用户附赛程电路截图问「修复回环，上扬处应该对齐环节图标的中心吧？」，并要求「修复回环最大轮次改为 5 次」。
+> - **① 判据** —— 「上扬处歪了」= **纯代码 bug**：桌面节点行前 5 格 `flex-1` + 末位「统计」`w-16`，每格内图标簇靠左 `w-16`（64px）、右侧留给横向连线 ⇒ 真实圆心 = `i × S + 32px`（`S = (100% − 64px) / 5`），而弧线仍按「两节点正中间」估成 `0.7 × S`，两端整体右偏约半格（720px 宽实测 `+33.89px` / `+32.89px`）。**上限 3 → 5 轮**是产品口径调整（用户裁决），不是缺陷。
+> - **② 几何收口（`src/renderer/src/components/race/RaceCircuit.tsx`）** —— `LOOP_LEFT = 'calc((100% - 64px) * 0.6 + 31.5px)'`、`LOOP_WIDTH = 'calc((100% - 64px) * 0.2 + 1px)'`：`0.6 / 0.8 × S + 32px` 即执行（i=3）与审计（i=4）的圆心，`31.5px` / `+1px` 为 1px 边框按 `borderWidth / 2` 内缩，使**描边中线**落在圆心，两端竖直上扬段与 🛠 / 🛡 同轴；轮次标注仍在两节点正下方居中。
+> - **③ 缺省上限改 5（`src/main/race/RaceOrchestrator.ts` / `src/shared/race.ts`）** —— `DEFAULT_MAX_REPAIR` `3 → 5`，`RaceCreateRequest.maxRepairRounds` 注释同步 `Default 5`；只对未显式传值的新场次生效，历史场次沿用 `races.json` 落盘值，「修复 n/N」与「预算耗尽 → `undelivered`」判据自动同口径。
+> - **④ 验证** —— 定向 `npx vitest run src/renderer/src/components/race/RaceCircuit.test.tsx src/main/race/RaceOrchestrator.outcome.test.ts` → **2 文件 / 24 例全绿**（几何用例按 480 / 720 / 960 三档容器宽验算描边中线 = `i × S + 32`、`calc` 两序皆认；`T1b` 断言缺省 5 轮且第 6 次审计仍 FAIL 才 `undelivered`），同批 9 文件 / 145 例全绿；Chromium 几何探针（1920×1080）修复前 `+33.89 / +32.89px` → 修复后 `-0.02 / -0.02px`；`oxlint` 0 error、`hooks-guard` / `typecheck:mobile` / `typecheck:tests` 通过（node / web 两段当时在并行会话脏文件上报错，与本次无关）。按契约 417 **未跑全量**；真机观感**待用户实测**。
+> - **行为口诀**：**「装饰线端点对的是图标圆心（i×S + 簇偏移），不是槽位中点；修复预算只写给新场次」**。
+>
+> 最后更新：2026-11-24（**赛马修复回环支线端点对齐图标中心 + 缺省上限 3 → 5 轮** —— 回环弧左右改为 `0.6 / 0.8 × S + 32px` 并按 1px 描边内缩、`DEFAULT_MAX_REPAIR` 改 5 且历史场次不重算；定向 2 文件 24 例 + 同批 145 例全绿、几何探针残差 ≤0.02px，真机待用户实测）
+
 > 🆕 **2026-11-24 追加（赛马角色卡「调整角色」入口统一纯图标 —— 泳道头 / 审计卡头去文字 · 执行者卡底栏重复入口与「↗ 打开执行会话」长文字链收进泳道头，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-24 入口小节 · 契约 571 / 664）**：用户实拍截图两次提「调整选手的图标一律不需要文字，就图标，统一起来」「选手卡片里的调整选手按钮一律不要文字」，圈出角色卡上调整入口与同屏带文字按钮并存。
 > - **① 判据：功能设计遗漏收口（同一交互两种呈现）** —— 泳道头是 `rounded-md p-1` 纯图标钮（与 `■` / `💬` / `⤢` 同规），`AuditCard` 卡头与 `BuilderSection` 底栏却是带边框带文字的 `compact` 档；执行者卡底栏还堆着「↗ 打开执行会话」长文字链与重复阶段计时，窄窗口把泳道压成一条标题。同一入口只规划了「哪里能点进去」，没规划「角色卡边界内只承载一枚图标」。
 > - **② 共享组件双档（`TuneEntryButton.tsx`）** —— 新增 `variant="icon"`：仅 `<SlidersHorizontal size={12} />` + `Tip` + `aria-label`，容器 `flex items-center justify-center rounded-md p-1`，无文字无边框；`panel` / `banner` / `action` 三档保持「图标 + 文案」（`items-baseline` + 图标 `self-center`）。

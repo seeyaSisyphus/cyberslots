@@ -185,9 +185,31 @@ describe('RaceCircuit · 「统计」终点节点', () => {
   });
 
   it('修复回环：未通过结局如实标注', async () => {
-    const { container } = await mount({ stage: 'done', repairRound: 3, repairEnd: 'failed' });
-    expect(loop(container).textContent).toContain('修复 3 轮');
+    const { container } = await mount({ stage: 'done', repairRound: 5, repairEnd: 'failed' });
+    expect(loop(container).textContent).toContain('修复 5 轮');
     expect(loop(container).textContent).toContain('未通过');
+  });
+
+  it('修复回环：支线上扬处与执行/审计图标中心对齐（非 3.5×格宽误算）', async () => {
+    const { container } = await mount({ stage: 'repairing', repairRound: 1 });
+    const arc = loop(container);
+    // jsdom 的 cssstyle 会把 calc((100% - 64px) * 0.6 + 31.5px) 规范化为加法交换顺序
+    expect([
+      'calc((100% - 64px) * 0.6 + 31.5px)',
+      'calc(31.5px + 0.6 * (100% - 64px))',
+    ]).toContain(arc.style.left);
+    expect([
+      'calc((100% - 64px) * 0.2 + 1px)',
+      'calc(1px + 0.2 * (100% - 64px))',
+    ]).toContain(arc.style.width);
+    // 验证典型容器宽度下描边中线（left+0.5 / left+width-0.5）严格等于 i=3,4 图标圆心 (i*S + 32)
+    for (const width of [480, 720, 960]) {
+      const slot = (width - 64) / 5;
+      const leftPx = (width - 64) * 0.6 + 31.5;
+      const widthPx = (width - 64) * 0.2 + 1;
+      expect(leftPx + 0.5).toBeCloseTo(3 * slot + 32, 6);
+      expect(leftPx + widthPx - 0.5).toBeCloseTo(4 * slot + 32, 6);
+    }
   });
 
   it('修复回环：支线可点进逐轮回看（含键盘 Enter）', async () => {

@@ -3038,6 +3038,15 @@
         "mobile/src/components/RaceLaneSheet.tsx",
         "mobile/src/pages/RacePage.tsx"
       ]
+    },
+    "665": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/race/RaceCircuit.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/race/RaceCircuit.tsx"
+      ]
     }
   }
 }
