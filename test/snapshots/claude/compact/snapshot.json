@@ -1,10 +1,13 @@
 {
   "description": "claude compact: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "2.1.322",
+  "engineVersion": "2.1.331",
   "protocolGen": "claude.stream.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
+  "recordedAt": "2026-11-24T01:33:22.568Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "claude.streamJson",
+  "driverType": "adapter",
   "configProfile": "probe-default",
   "assembly": "public-adapter-direct",
   "serverPolicy": "own-process",
@@ -15,12 +18,12 @@
   "phases": [
     {
       "phase": 1,
-      "frames": 51
+      "frames": 133
     },
     {
       "phase": 2,
-      "frames": 12
+      "frames": 13
     }
   ],
-  "driverType": "adapter"
+  "modelId": "opus"
 }

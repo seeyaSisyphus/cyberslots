@@ -1,0 +1,26 @@
+{
+  "description": "claude resume: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
+  "engineVersion": "2.1.322",
+  "protocolGen": "claude.stream.v1",
+  "source": "recorded",
+  "engineVersionSource": "probe",
+  "normalizer": "claude.streamJson",
+  "configProfile": "probe-default",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  },
+  "phases": [
+    {
+      "phase": 1,
+      "frames": 140
+    },
+    {
+      "phase": 2,
+      "frames": 389
+    }
+  ],
+  "driverType": "adapter"
+}

@@ -1,5 +1,28 @@
 # 4.12 引擎层
 
+## Claude Code `2.1.322` → `2.1.331` 对接与认证晋级：wire 面纯加性 · 2 个未登记能力位补齐 · 14 场景 probe 取证零适配（2026-11-25，引擎版本跃迁与工具链功能设计遗漏补齐，契约 282 复用）
+
+**背景与判据**：用户提出「claude code 更新了做适配」。`engine:doctor --status --engine claude` 报清单 `2.1.322`（`CERTIFIED`、台账来源 `probe`），零消耗 `engine-wire-recorder --preflight` 探到本机 CLI **`2.1.331`**。claude 没有上游生成式协议产物（wire 由 Claude Code CLI / SDK 手写契约），`engine:protocol:diff --engine claude` 报 `unsupported`，版本因果只能由真机 wire + 真实适配器回放给出。上一条同名小节的 `2.1.329` 候选（2026-11-21）**从未落 live**（晋级在写盘前被并行会话造成的 native 能力面缺口棘轮拒绝），它的适配成果（`get_context_usage` 选 `summary` 档 / 8 位能力面登记 / approval 录制剧本）已随该版合入继续生效，因此本次是 `2.1.322` 直接跃到 `2.1.331`，不重走已落地的部分。
+
+**判级：纯加性（`Class-A` 条件）+ 两处能力面登记遗漏**。14 个认证场景各录两遍，逐场景 `run1 vs run2` 方差 **0**、`engineVersionSource=probe`、真实适配器回放 `drive=ok`、`unclassifiedFrames` 为空；`censusDiff` 新增帧类型 / 方法 / 工具**全为零**（报告里「消失」的 `tool_progress` 只出现在不在候选内的辅助探针 `capability-probe`，属覆盖差异而非协议删除）。真实结构变更只有四条可选字段：`in:proc:system` 的 `$.served_by_anthropic` / `$.sandbox_enabled` / `$.messaging_socket_path`，`in:proc:result` 的 `$.begun_message_ids` —— 适配器均不消费，不进卡片 / 提问 / 审批 / 子代理任何用户可见面。两处「像版本变更、实为环境或模型」的差异已逐条证伪：① `init.plugins[].version` 消失，同批 `skills` / `slash_commands` 也少了同一插件（本机卸载 better-harness），不是上游协议变更；② `approval` 的工具从 `Skill` 改选 `Bash`（`$.request.input.skill` / `$.tool_use_result.*` 随之变化）、`plan` 少了 `WebSearch` 的 `$.message.content[].input` —— 同一版本两遍录制结构完全一致，属模型本轮选择差异，不是映射退化。
+
+**改法（两处，均只登记协议面）**：
+
+- **① 能力面登记（`src/main/engine/claude/dialect.ts`）** —— `CLAUDE_CAPABILITY_CATALOG` 补 2 位：`mcp_call_soft_error_result_v1`（MCP 调用软错误结果）与 `withdrawn_tools_v1`（工具撤回）。两者都是可选成员门控，当前适配器不发这些成员，只登记不新增行为（契约 282：上游新增能力必须可见但不阻断）。`withdrawn_tools_v1` 在本机 11-22 的真实会话里已经作为 `surface:init.capabilities:+withdrawn_tools_v1` 落进 `compat-audit.jsonl`（即契约 590 三通道会真的亮黄点），登记后该告警不再出现。
+- **② 成对回归锚点（`src/main/engine/claude/ClaudeAdapter.initSurface.test.ts`）** —— 新增「2.1.331 真机 init 的 2 个新位不再触发 `surface:` 漂移」正向用例，与既有「真正未知的位仍会留下 `surface:init.capabilities:+…` 审计」反向锚点成对，防「把已知集一删就假绿」。
+
+**取证与晋级（唯一写口）**：`--from <候选目录>` 零重录复验后执行 `--promote --write --graduate --accept-structural-change "<逐场景点名 14 场景 + 四条字段路径 + 用户后果>" --accept-review "<14 场景 staging expected 差异的契约 598 审阅依据>"`：live 14 场景三件套全部刷新为 `2.1.331`，旧版归档 `test/snapshots/_archive/claude/2.1.322/`，台账 `2.1.322 → superseded`、`2.1.331 live(certified)`（`evidenceSha256=41c48235…`），认证清单 `claude: ['2.1.331']`（观察期清单不含 claude，`--graduate` 直接转正）；`rollbackCompatible: true` / `wireCompatible: false` —— 后者是归档 `2.1.322` 的 `resume` 出站帧与当前适配器不符（成因是 `2.1.329` 已合入的 `get_context_usage detail: 'summary'`），属既有事实、如实记账不伪造。4 个辅助探针（`capability-probe` / `question-free-text` / `steer-ack` / `steer-cancel`，`2.1.326`）按纪律留在 live、不进正式认证集，覆盖总表把 claude 记为「14 格 `2.1.331` + 4 格 `2.1.326` 受控版本漂移」。
+
+**关键文件**：`src/main/engine/claude/dialect.ts`、`src/main/engine/claude/ClaudeAdapter.initSurface.test.ts`、`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`test/snapshots/claude/**`、`test/snapshots/_archive/claude/2.1.322/**`。
+
+**验证**：`test/snapshot/claude.replay.test.ts` **28 例**全绿（真实 `ClaudeAdapter` 逐字段比对 expected）；`test/engineCertification.snapshots.test.ts` **25 例**全绿（含 live 版本、sha 三件套、台账场景集）；`engine-upgrade` 第 2 层门禁手动跑齐 **10 文件 / 200 例**（decoder / replay / `engineCompatibility.claude` / 不变量 / tiers / 场景覆盖 / 能力面 / 能力面 emit 对等 / capability 与 lifecycle conformance）；`productionComposition.smoke`（claude 3 例）与 `projectionParity`（36 例）通过；`npm run typecheck` 四段 exit 0、`verify:artifacts`、`engine:lifecycle:guard`、`engine-scenario-coverage --check`（134 格 / `unregisteredDrift=0`）通过。按契约 417 **未跑全量**。
+
+**边界（非本任务）**：`test/snapshot/journey.test.ts` 的 claude 复合场景在 `resume` 阶段报 `code=resume-session-mismatch`（把本轮两个源文件临时移出后同样失败 ⇒ 与本次改动无关，根因是 HEAD 的 resume 身份硬校验与 journey 假 CLI 固定 `session_id` 的交互）；`engine:compat:guard` 的 16 处棘轮新增全在 antigravity / kimi / `SessionManager` 测试；`engine-fixture:guard` 命中三笔历史提交（`2c9edb97` / `f60a80c0` / `408c0fd6`）缺同批夹具 —— 该红会让 `run-gates engine-upgrade` 跳过第 2 层，故第 2 层手动直跑。均只点名归属、未回退未改写。
+
+**待用户实测**：① 设置 › 引擎 › Claude 行显示 `2.1.331` 且**不**出现「当前版本未认证」徽标；② 新开 claude 会话发一条消息，流式正常、无新增 error，侧栏齿轮无新黄点、设置 › 诊断无新增 `surface:init.capabilities:+…` 告警；③ 发消息 → 切走 → 回来继续发，上下文延续且**不**出现「引擎未能恢复目标会话」。
+
+**行为口诀**：**「没有生成式协议产物的引擎只能靠真机 wire 判级；能力位只登记不加行为，插件/模型差异先证伪再归因」**。
+
 ## 引擎版本表「本机安装态」与「更新检查态」两轴分离 · latest 查询改走 `npm view` 继承私有源认证（2026-11-25，功能设计遗漏补齐）
 
 **背景与现场**：用户报 Windows 上 DeepSeek Harness `0.2.2-rc.5`、opencode `2.3.2`、Codex `0.171.0`、Kimi Code `2.7.2` 均已安装且 `--version` 正常，设置 → 引擎 → 引擎版本左侧**版本列已显示本机版本**，右侧状态却全是「未检测到」。主日志 `latest version lookup failed` 四条均带 `registry: <私有源>` 与 `Error: HTTP 401`；本机 npm token 亦已失效（手动 `npm view` 同样 `E401`）。

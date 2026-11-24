@@ -147,5 +147,8 @@ export const CLAUDE_CAPABILITY_CATALOG = defineDialectCatalog({
     'ask_user_question_unanswered_v1', 'mcp_call_check_permissions_v1', 'voice_call_talk_line_v1',
     'withdrawn_files_note_v2', 'ui_pane_widget_v1', 'reload_plugins_refuse_if_busy_v1',
     'get_usage_detached_v1', 'silent_resend_files_v1',
+    // 2.1.330+ 新增（2.1.331 真机 init 实测）：MCP 调用软错误结果、工具撤回。均为可选成员
+    // 门控位，只认协议面不加行为（契约 282：上游新增能力必须可见但不阻断）。
+    'mcp_call_soft_error_result_v1', 'withdrawn_tools_v1',
   ],
 });
