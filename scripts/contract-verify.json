@@ -3208,6 +3208,15 @@
       "owner": [
         "mobile/src/components/RaceLaneSheet.tsx"
       ]
+    },
+    "681": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/pages/HomePage.raceStrip.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/HomeRaceNoticeCard.tsx"
+      ]
     }
   }
 }
