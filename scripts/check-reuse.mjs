@@ -79,6 +79,16 @@ const SINGLE_SOURCE_ROOTS = ['src/shared', 'src/main/util', 'src/main/infra'];
  * 名单随迁移梯队推进收紧 —— 加名字前先把全部副本切到共享实现。
  */
 const REPEAT_DENYLIST = [
+  // 会话活跃态 / 宿主赛马聚合 / 家族排序的唯一真源（契约 202：双端与主进程共用，
+  // 端内只许做订阅与渲染适配，不得再造相位、签名或排序判据）。
+  'resolveSessionActivity',
+  'summarizeHostRaces',
+  'indexRacesByHost',
+  'encodeHostRaceStatusSignature',
+  'parseHostRaceStatusSignature',
+  'collectHostRaceActiveAt',
+  'isBackgroundRunning',
+  'effectiveSessionRank',
   // 交互（审批/提问卡）生命周期判据的唯一真源 @shared/interactionPolicy：
   // 折叠层、双生命周期内核、远程审批投影、通知、休眠与历史恢复此前各写一份。
   'isBlockingInteraction',
