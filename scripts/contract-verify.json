@@ -3124,6 +3124,16 @@
         "src/renderer/src/components/SettingsRace.tsx",
         "mobile/src/components/RaceSettingsPanel.tsx"
       ]
+    },
+    "673": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.codexFork.test.ts",
+        "src/main/engine/SessionManager.engineSwitch.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionSwitchCoordinator.ts"
+      ]
     }
   }
 }
