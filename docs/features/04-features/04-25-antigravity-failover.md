@@ -31,7 +31,7 @@
 **判据（两处）**：
 
 1. **冷却终点（`antigravityQuota.ts` 的 `antigravityQuotaResetAt`）** —— 通道「何时恢复」只取 `remainingFraction <= 0` 的必需窗口（`5h` / `weekly`）的 `resetsAt` 最大值；归零窗口缺 `resetsAt` 时返回 `undefined`，由调用方走 5 分钟短回退，**绝不**借未耗尽窗口（如还有一半余额的 `weekly`）的重置时间。无归零窗口时保持原口径（取整组 `resetsAt`，供非冷却用途）。
-2. **撤冷却（`accountPool.ts` 的 `reconcileCooldowns`）** —— 任何 `cooldowns` / `cooldownUntil` 的写入都必须配一条撤销路径：已知额度对 `argon` / `gemini` / `thirdParty` 逐通道校正，`available` 或已过期 → 删除；仍 `exhausted` 但记录晚于真实重置 → 缩回；`cooldownUntil` 按剩余通道重算，全清则删除账号状态键（不留空壳）。
+2. **撤冷却（`accountPool.ts` 的 `reconcileCooldowns`）** —— 任何 `cooldowns` / `cooldownUntil` 的写入都必须配一条撤销路径：已知额度对 `gemini` / `thirdParty` 逐通道校正（2026-11-25 起 Argon 已并入 Gemini 主池，旧 `argon` 冷却加载时并入 `gemini`），`available` 或已过期 → 删除；仍 `exhausted` 但记录晚于真实重置 → 缩回；`cooldownUntil` 按剩余通道重算，全清则删除账号状态键（不留空壳）。
 
 **挂点**：`loadQuotaCache`（冷启动读 `quota-cache.json` 后立即对账，脏则 `persist`，升级后首次启动自愈历史 `accounts.json` 的虚高冷却）与 `fetchAccount`（每次 `/usage` 成功后对账并持久化）。**实时证据永远压过历史记录**。
 
@@ -127,3 +127,10 @@
 **验证**：定向 **11 文件 / 277 例全绿**（`RaceManager.antigravityFailover` 9、`RoleTurnRunner` 6、`xagentAntigravityFailover` 5、`commandCausality`、`antigravityRecovery`、`antigravityContinuation`、`AntigravityAdapter.continuation` 52、`antigravitySubagentController`、`subagentHandoverProgress`、`historySeed`、`accountPool` 92）。`npm run typecheck` 四段（node / web + 全链静态守卫 / mobile / tests）与 `arch-budget-guard` / `check-deps`（race 不再对 engine 形成值依赖）/ `check-reuse` / `contract-verify` 全绿。按契约 417 **未跑全量**；**待用户实测**：① 双 Antigravity 选手赛马中途真实额度耗尽后自动切号并正常交卷；② 原生 `invoke_subagent` / Swarm 命中平台硬额度后父会话切号、新槽种子带子代理进度；③ 并发 XAgent / 赛马开局槽位分散。
 
 **行为口诀**：**「切号换的是账号不是命令：commandId 跟回合走到底；硬额度才上浮，通用 429 只收卡；子代理进度进种子，并发开局先看负载」**。
+
+## 2026-11-25：通道口径收敛（Argon 并入 Gemini）后的切号影响
+
+- 通道真源只剩 `gemini` / `thirdParty`（详见 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §17），自动切号 / 快切缓存 / 通道健康 / 发问前预切全部按两通道键记账，不再有「有效通道折叠」。
+- 旧 `accounts.json` 的 `cooldowns.argon` 在加载时取 `max` 并入 `cooldowns.gemini`，升级后不会把「argon 已耗尽」误判成「Gemini 满额」而切回该号。
+- **Pro 门槛不变**：`antigravityModelRequiresPro` 仍把 `argon` / `hydrogen` / `orchestrator` 系列判为 Pro 模型；`antigravityQuotaHasProChannels` 现在等价于「有 `thirdParty` 桶」（免费号只有 `Gemini Models` 组，不能承接 Pro 模型）。
+- **切号门槛不变**：仍是「硬错误 + `/usage` 坐实」双证据，`antigravityAutoSwitch` 默认关闭、风险自担的口径与文案一字不动。

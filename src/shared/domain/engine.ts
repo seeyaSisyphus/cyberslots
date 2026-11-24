@@ -675,12 +675,9 @@ export type OmpModelFamily = 'claude' | 'gemini' | 'openai';
  * omp 配额通道（分组/计费口径）：
  * - `claude` —— Claude & GPT 共享 3P 池（上游 scope `anthropic` / `openai` 两条 id
  *   值恒等，同属一个池；展示沿用既有 Claude 徽标）。
- * - `gemini` —— Gemini 主池（5h + 周）。
- * - `gemini-argon` —— **Gemini 4 Argon 独立周桶**（`gemini-argon-wtu-weekly`）。
- *   实测：跑一次 `google-antigravity/gemini-4-argon-*` 只扣这条桶，主池纹丝不动，
- *   故必须与 `gemini` 分开展示，严禁并桶/去重。
+ * - `gemini` —— Gemini 主池（5h + 周，含 Gemini 4 Neon / Carbon / Argon / Hydrogen / Orchestrator / Flash）。
  */
-export type OmpQuotaChannel = 'claude' | 'gemini' | 'gemini-argon';
+export type OmpQuotaChannel = 'claude' | 'gemini';
 
 /** omp (_omp/usage) 返回的单个时间窗额度条目（Claude / Gemini 等）。 */
 export interface OmpQuotaWindow {

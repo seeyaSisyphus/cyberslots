@@ -1,9 +1,8 @@
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 
 import {
+  ANTIGRAVITY_QUOTA_CHANNELS,
   ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS,
-  antigravityEffectiveQuotaChannel,
-  antigravityQuotaMergesArgonIntoGemini,
   antigravityRequiredQuotaWindows,
   isAntigravityAccountSlot,
   type AntigravityAccountQuotaView,
@@ -75,18 +74,14 @@ export function restoreQuota(value: unknown): AntigravityAccountQuotaView | unde
     const channel = item.channel;
     const window = item.window;
     const remainingFraction = num(item.remainingFraction);
-    if (channel !== 'argon' && channel !== 'gemini' && channel !== 'thirdParty') continue;
+    if (channel !== 'gemini' && channel !== 'thirdParty') continue;
     if (window !== '5h' && window !== 'weekly') continue;
     if (remainingFraction === undefined || remainingFraction < 0 || remainingFraction > 1) continue;
     const resetsAt = num(item.resetsAt);
     windows.push({ channel, window, remainingFraction, ...(resetsAt !== undefined ? { resetsAt } : {}) });
   }
   if (windows.length === 0) return undefined;
-  const restored: AntigravityAccountQuotaView = { queriedAt, windows };
-  if (antigravityQuotaMergesArgonIntoGemini({ queriedAt, windows, argonInGemini: value.argonInGemini === true })) {
-    restored.argonInGemini = true;
-  }
-  return restored;
+  return { queriedAt, windows };
 }
 
 export interface LoadedQuotaCache {
@@ -114,7 +109,7 @@ export function loadQuotaCacheFromFile(
       for (const [key, value] of Object.entries(raw.pins)) {
         const [rawSlot, channel] = key.split(':');
         const slot = Number(rawSlot);
-        if (!isAntigravityAccountSlot(slot) || (channel !== 'argon' && channel !== 'gemini' && channel !== 'thirdParty') || !isRecord(value)) {
+        if (!isAntigravityAccountSlot(slot) || (channel !== 'gemini' && channel !== 'thirdParty') || !isRecord(value)) {
           pinsDirty = true;
           continue;
         }
@@ -245,9 +240,8 @@ export function channelWindowMetrics(
   quota: AntigravityAccountQuotaView,
   channel: AntigravityQuotaChannel,
 ): { minFraction: number; shortestResetAt?: number } | undefined {
-  const effective = antigravityEffectiveQuotaChannel(quota, channel);
-  const required = antigravityRequiredQuotaWindows(effective);
-  const matching = quota.windows.filter((item) => item.channel === effective && required.includes(item.window));
+  const required = antigravityRequiredQuotaWindows(channel);
+  const matching = quota.windows.filter((item) => item.channel === channel && required.includes(item.window));
   if (matching.length < required.length) return undefined;
   const minFraction = Math.min(...matching.map((item) => item.remainingFraction));
   const resets = matching.map((item) => item.resetsAt).filter((value): value is number => value !== undefined);
@@ -292,7 +286,7 @@ export function reconcileSlotCooldowns<T extends CooldownStateFields>(params: {
 
   if (current.cooldowns) {
     const nextCooldowns: Partial<Record<CooldownQuotaChannel, number>> = { ...current.cooldowns };
-    for (const channel of ['argon', 'gemini', 'thirdParty'] as const) {
+    for (const channel of ANTIGRAVITY_QUOTA_CHANNELS) {
       const until = nextCooldowns[channel];
       if (until === undefined) continue;
       const key = `${params.slot}:${channel}`;
@@ -335,7 +329,7 @@ export function reconcileSlotCooldowns<T extends CooldownStateFields>(params: {
       delete next.cooldownUntil;
     }
   } else if (next.cooldownUntil !== undefined) {
-    const statuses = (['argon', 'gemini', 'thirdParty'] as const).map((channel) => antigravityQuotaStatus(params.quota, channel));
+    const statuses = ANTIGRAVITY_QUOTA_CHANNELS.map((channel) => antigravityQuotaStatus(params.quota, channel));
     const allKnownAvailable = statuses.some((status) => status === 'available') && !statuses.some((status) => status === 'exhausted');
     if (next.cooldownUntil <= params.now || allKnownAvailable) {
       delete next.cooldownUntil;
@@ -353,7 +347,7 @@ export function windowCrossedReset(quota: AntigravityAccountQuotaView | undefine
   );
 }
 
-/** 仅当目标有效通道下所有低于阈值的必填窗口都已跨过各自重置时刻时才返回 true；任一低余量窗口未重置均继续拦截快切。 */
+/** 仅当目标通道下所有低于阈值的必填窗口都已跨过各自重置时刻时才返回 true；任一低余量窗口未重置均继续拦截快切。 */
 export function channelLowWindowsAllReset(
   quota: AntigravityAccountQuotaView | undefined,
   channel: AntigravityQuotaChannel | 'unknown',
@@ -361,9 +355,8 @@ export function channelLowWindowsAllReset(
   now: number,
 ): boolean {
   if (!quota || channel === 'unknown') return false;
-  const effective = antigravityEffectiveQuotaChannel(quota, channel);
-  const required = antigravityRequiredQuotaWindows(effective);
-  const matching = quota.windows.filter((w) => w.channel === effective && required.includes(w.window));
+  const required = antigravityRequiredQuotaWindows(channel);
+  const matching = quota.windows.filter((w) => w.channel === channel && required.includes(w.window));
   if (matching.length < required.length) return false;
   const low = matching.filter((w) => w.remainingFraction < minFraction);
   if (low.length === 0) return false;

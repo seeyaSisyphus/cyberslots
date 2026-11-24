@@ -72,7 +72,6 @@ function baseSettings(over: Partial<PublicSettings> = {}): PublicSettings {
       channels: {
         thirdParty: { enabled: true },
         gemini: { enabled: true },
-        argon: { enabled: true },
       },
     },
     ...over,
@@ -101,7 +100,6 @@ const multiPool: AntigravityAccountPoolSnapshot = {
         windows: [
           { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
           { channel: 'gemini', window: 'weekly', remainingFraction: 1 },
-          { channel: 'argon', window: 'weekly', remainingFraction: 1 },
         ],
       },
     },
@@ -207,8 +205,8 @@ describe('AntigravityWarmup (mobile)', () => {
     expect(committed.at(-1)).toEqual({
       antigravityWarmup: { channels: { gemini: { enabled: false } } },
     });
-    // 关闭 1 个通道后，仅剩 2 组 模型 + 思考深度 行
-    expect(container.textContent?.match(/思考深度/g)).toHaveLength(2);
+    // 关闭 1 个通道后，仅剩 1 组 模型 + 思考深度 行
+    expect(container.textContent?.match(/思考深度/g)).toHaveLength(1);
 
     // 点开 Claude / GPT 模型 MobileSelect（走 SelectSheet + ModelList）选定具体模型
     const claudeModelTrigger = [...container.querySelectorAll<HTMLButtonElement>('button')].find(
@@ -358,8 +356,7 @@ describe('AntigravityWarmup (mobile)', () => {
         prompt: 'ping',
         channels: {
           thirdParty: { enabled: true, modelId: 'claude-sonnet-4-6', effort: 'high' },
-          gemini: { enabled: false },
-          argon: { enabled: true, modelId: 'gemini-4-argon' },
+          gemini: { enabled: true, modelId: 'gemini-4-argon' },
         },
       },
     });
@@ -372,8 +369,7 @@ describe('AntigravityWarmup (mobile)', () => {
       prompt: 'ping',
       channels: {
         thirdParty: { enabled: false, modelId: 'claude-sonnet-4-6', effort: 'high' },
-        gemini: { enabled: false },
-        argon: { enabled: true, modelId: 'gemini-4-argon' },
+        gemini: { enabled: true, modelId: 'gemini-4-argon' },
       },
     });
   });
@@ -389,7 +385,6 @@ describe('AntigravityWarmup (mobile)', () => {
           channels: {
             thirdParty: { enabled: true, modelId: 'legacy-claude-custom' },
             gemini: { enabled: false },
-            argon: { enabled: false },
           },
         },
       }),

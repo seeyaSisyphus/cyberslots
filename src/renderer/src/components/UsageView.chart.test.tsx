@@ -165,7 +165,7 @@ describe('UsageView 折线图图例点击显隐', () => {
     }
   });
 
-  it('Antigravity 整卡展示三通道，单账号刷新失败保留旧额度并显示原因', async () => {
+  it('Antigravity 整卡展示双通道，单账号刷新失败保留旧额度并显示原因', async () => {
     const now = Date.now();
     const pool: AntigravityAccountPoolSnapshot = {
       activeSlot: 1,
@@ -179,7 +179,6 @@ describe('UsageView 折线图图例点击显隐', () => {
           windows: [
             { channel: 'thirdParty', window: '5h', remainingFraction: 0.82 },
             { channel: 'gemini', window: 'weekly', remainingFraction: 0.4 },
-            { channel: 'argon', window: 'weekly', remainingFraction: 0.65 },
           ],
         },
       }],
@@ -202,9 +201,9 @@ describe('UsageView 折线图图例点击显隐', () => {
     expect(container.textContent).toContain('账号 1');
     expect(container.textContent).toContain('Claude');
     expect(container.textContent).toContain('Gemini');
-    expect(container.textContent).toContain('Argon');
+    expect(container.textContent).not.toContain('Argon');
     expect(container.textContent).toContain('82%');
-    expect(container.querySelectorAll('svg[data-quota-level]').length).toBe(3);
+    expect(container.querySelectorAll('svg[data-quota-level]').length).toBe(2);
 
     const heading = [...container.querySelectorAll('h2')].find((item) => item.textContent === 'Antigravity')!;
     const refresh = heading.parentElement?.querySelector('button');

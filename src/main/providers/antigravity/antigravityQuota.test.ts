@@ -17,9 +17,8 @@ const RESET_5H = Date.parse('2026-11-09T13:00:00.000Z');
 const RESET_GEMINI_WEEKLY = Date.parse('2026-11-15T00:00:00.000Z');
 const RESET_3P_5H = Date.parse('2026-11-09T14:00:00.000Z');
 const RESET_3P_WEEKLY = Date.parse('2026-11-16T00:00:00.000Z');
-const RESET_ARGON_WEEKLY = Date.parse('2026-11-17T00:00:00.000Z');
 
-/** 真实 `/usage` 形状：三类分组、共五桶（Gemini 2 + thirdParty 2 + Argon 1）。 */
+/** 真实 `/usage` 形状（agy 1.5.16）：双通道共四桶（Gemini 2 + thirdParty 2）。 */
 const REAL_USAGE: AntigravityHeadlessResult = {
   status: 'SUCCESS',
   response: 'usage',
@@ -29,6 +28,8 @@ const REAL_USAGE: AntigravityHeadlessResult = {
       groups: [
         {
           name: 'Gemini Models',
+          description:
+            'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon), Gemini 3.8 Flash',
           buckets: [
             { window: '5h', remaining_fraction: 0.82, reset_time: '2026-11-09T13:00:00.000Z' },
             { window: 'weekly', remaining_fraction: 0.41, reset_time: '2026-11-15T00:00:00.000Z' },
@@ -41,12 +42,6 @@ const REAL_USAGE: AntigravityHeadlessResult = {
             { window: 'weekly', remaining_fraction: 0, reset_time: '2026-11-16T00:00:00.000Z' },
           ],
         },
-        {
-          name: 'Gemini 4 Argon',
-          buckets: [
-            { window: 'weekly', remaining_fraction: 0.67, reset_time: '2026-11-17T00:00:00.000Z' },
-          ],
-        },
       ],
     },
   },
@@ -54,10 +49,11 @@ const REAL_USAGE: AntigravityHeadlessResult = {
 
 describe('antigravityQuota', () => {
   it.each([
-    ['gemini-4-argon-high', 'argon'],
-    ['Gemini 4 Argon (High)', 'argon'],
-    ['gemini-pro-orchestrator-g1-pro', 'argon'],
-    ['Orchestrator (Argon)', 'argon'],
+    ['gemini-4-argon-high', 'gemini'],
+    ['Gemini 4 Argon (High)', 'gemini'],
+    ['gemini-pro-orchestrator-g1-pro', 'gemini'],
+    ['gemini-pro-orchestrator-argon', 'gemini'],
+    ['Orchestrator (Argon)', 'gemini'],
     ['gemini-pro-orchestrator-neon', 'gemini'],
     ['gemini-4-neon-xhigh', 'gemini'],
     ['claude-sonnet-4-6', 'thirdParty'],
@@ -72,17 +68,12 @@ describe('antigravityQuota', () => {
     expect(antigravityChannelForModel(model)).toBe(expected);
   });
 
-  it('Argon 先判，避免被普通 Gemini 规则吞掉', () => {
-    expect(antigravityChannelForModel('gemini-4-argon-medium')).toBe('argon');
-    expect(antigravityRequiredQuotaWindows('argon')).toEqual(['weekly']);
-  });
-
-  it('普通 Gemini 与第三方池都必须同时检查 5 小时和周窗口', () => {
+  it('Gemini（含原 Argon/Orchestrator）与第三方池都必须同时检查 5 小时和周窗口', () => {
     expect(antigravityRequiredQuotaWindows('gemini')).toEqual(['5h', 'weekly']);
     expect(antigravityRequiredQuotaWindows('thirdParty')).toEqual(['5h', 'weekly']);
   });
 
-  it('真实三类五桶样本：通道、窗口、余量与 reset 时间逐格解析', () => {
+  it('真实双类四桶样本：通道、窗口、余量与 reset 时间逐格解析', () => {
     const quota = parseAntigravityUsage(REAL_USAGE, 1_700_000_000_000);
     expect(quota.queriedAt).toBe(1_700_000_000_000);
     expect(quota.windows).toEqual([
@@ -90,30 +81,41 @@ describe('antigravityQuota', () => {
       { channel: 'gemini', window: 'weekly', remainingFraction: 0.41, resetsAt: RESET_GEMINI_WEEKLY },
       { channel: 'thirdParty', window: '5h', remainingFraction: 0, resetsAt: RESET_3P_5H },
       { channel: 'thirdParty', window: 'weekly', remainingFraction: 0, resetsAt: RESET_3P_WEEKLY },
-      { channel: 'argon', window: 'weekly', remainingFraction: 0.67, resetsAt: RESET_ARGON_WEEKLY },
     ]);
     expect(antigravityQuotaStatus(quota, 'gemini')).toBe('available');
     expect(antigravityQuotaStatus(quota, 'thirdParty')).toBe('exhausted');
-    expect(antigravityQuotaStatus(quota, 'argon')).toBe('available');
   });
 
-  it('Argon 只认独立周桶：weekly 有余额即 available，weekly 为 0 即 exhausted', () => {
-    const weeklyOnly = (remaining: number) =>
-      parseAntigravityUsage(
-        {
-          status: 'SUCCESS',
-          response: '',
-          command: {
-            name: 'usage',
-            data: { groups: [{ name: 'Gemini 4 Argon', buckets: [{ window: 'weekly', remaining_fraction: remaining }] }] },
+  it('若旧版上游仍附带独立 Gemini 4 Argon 分组，解析时直接忽略不重复污染 gemini 窗口', () => {
+    const parsed = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        response: '',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [
+                  { window: '5h', remaining_fraction: 0.8, reset_time: '2026-11-09T13:00:00.000Z' },
+                  { window: 'weekly', remaining_fraction: 0.9, reset_time: '2026-11-15T00:00:00.000Z' },
+                ],
+              },
+              {
+                name: 'Gemini 4 Argon',
+                buckets: [{ window: 'weekly', remaining_fraction: 0.1, reset_time: '2026-11-17T00:00:00.000Z' }],
+              },
+            ],
           },
         },
-        1,
-      );
-    expect(antigravityQuotaStatus(weeklyOnly(1), 'argon')).toBe('available');
-    expect(antigravityQuotaStatus(weeklyOnly(0), 'argon')).toBe('exhausted');
-    // 同一份 quota 里没有 Gemini 5h/周桶 → 普通 Gemini 不得被 Argon 周桶代偿。
-    expect(antigravityQuotaStatus(weeklyOnly(1), 'gemini')).toBe('unknown');
+      },
+      1,
+    );
+    expect(parsed.windows).toEqual([
+      { channel: 'gemini', window: '5h', remainingFraction: 0.8, resetsAt: RESET_5H },
+      { channel: 'gemini', window: 'weekly', remainingFraction: 0.9, resetsAt: RESET_GEMINI_WEEKLY },
+    ]);
   });
 
   it('缺桶 / 未知模型不判 exhausted（未知 ≠ 耗尽）', () => {
@@ -130,7 +132,6 @@ describe('antigravityQuota', () => {
     );
     expect(antigravityQuotaStatus(gemini5hOnly, 'gemini')).toBe('unknown');
     expect(antigravityQuotaStatus(gemini5hOnly, 'thirdParty')).toBe('unknown');
-    expect(antigravityQuotaStatus(gemini5hOnly, 'argon')).toBe('unknown');
     expect(antigravityQuotaStatus(undefined, 'gemini')).toBe('unknown');
     expect(antigravityQuotaStatus(parseAntigravityUsage(REAL_USAGE, 1), 'unknown')).toBe('unknown');
   });
@@ -139,7 +140,6 @@ describe('antigravityQuota', () => {
     const quota = parseAntigravityUsage(REAL_USAGE, 1);
     expect(antigravityQuotaResetAt(quota, 'gemini')).toBe(RESET_GEMINI_WEEKLY);
     expect(antigravityQuotaResetAt(quota, 'thirdParty')).toBe(RESET_3P_WEEKLY);
-    expect(antigravityQuotaResetAt(quota, 'argon')).toBe(RESET_ARGON_WEEKLY);
     const noResets = parseAntigravityUsage(
       {
         status: 'SUCCESS',
@@ -359,7 +359,7 @@ describe('antigravityQuota', () => {
     ).toBeUndefined();
   });
 
-  it('真实 slot-8 合并计费响应（Gemini Models description 含 Argon 且无第 3 组）：打标 argonInGemini 并联动状态与冷却', () => {
+  it('仅保留 Gemini 与 Claude/GPT 两组（Gemini 5h 耗尽时复位时间只取 5h 绝不锁一周）', () => {
     const mergedResult: AntigravityHeadlessResult = {
       status: 'SUCCESS',
       response: '',
@@ -388,10 +388,15 @@ describe('antigravityQuota', () => {
       },
     };
     const mergedQuota = parseAntigravityUsage(mergedResult, 1_700_000_000_000);
-    expect(mergedQuota.argonInGemini).toBe(true);
-    expect(antigravityQuotaStatus(mergedQuota, 'argon')).toBe('available');
+    expect(mergedQuota.windows.map((w) => `${w.channel}:${w.window}`)).toEqual([
+      'gemini:weekly',
+      'gemini:5h',
+      'thirdParty:weekly',
+      'thirdParty:5h',
+    ]);
+    expect(antigravityQuotaStatus(mergedQuota, 'gemini')).toBe('available');
 
-    // 仅 gemini 5h 耗尽时：argon 状态也判 exhausted，且重置时间只取 5h（绝不锁一周）
+    // 仅 gemini 5h 耗尽时：gemini 状态判 exhausted，且重置时间只取 5h（绝不锁一周）
     const fiveHourExhausted: AntigravityHeadlessResult = {
       status: 'SUCCESS',
       response: '',
@@ -412,36 +417,7 @@ describe('antigravityQuota', () => {
       },
     };
     const exhaustedQuota = parseAntigravityUsage(fiveHourExhausted, 1);
-    expect(exhaustedQuota.argonInGemini).toBe(true);
-    expect(antigravityQuotaStatus(exhaustedQuota, 'argon')).toBe('exhausted');
-    expect(antigravityQuotaResetAt(exhaustedQuota, 'argon')).toBe(RESET_5H);
-
-    // 若同时存在独立的 Gemini 4 Argon 分组，不得置 argonInGemini
-    const standalonePlusDesc: AntigravityHeadlessResult = {
-      status: 'SUCCESS',
-      response: '',
-      command: {
-        name: 'usage',
-        data: {
-          groups: [
-            {
-              name: 'Gemini Models',
-              description: 'Models within this group: Gemini 4 Carbon, Gemini 4 Argon',
-              buckets: [
-                { window: '5h', remaining_fraction: 1, reset_time: '2026-11-09T13:00:00.000Z' },
-                { window: 'weekly', remaining_fraction: 1, reset_time: '2026-11-15T00:00:00.000Z' },
-              ],
-            },
-            {
-              name: 'Gemini 4 Argon',
-              buckets: [{ window: 'weekly', remaining_fraction: 0.5, reset_time: '2026-11-17T00:00:00.000Z' }],
-            },
-          ],
-        },
-      },
-    };
-    const standaloneQuota = parseAntigravityUsage(standalonePlusDesc, 1);
-    expect(standaloneQuota.argonInGemini).toBeUndefined();
-    expect(antigravityQuotaResetAt(standaloneQuota, 'argon')).toBe(RESET_ARGON_WEEKLY);
+    expect(antigravityQuotaStatus(exhaustedQuota, 'gemini')).toBe('exhausted');
+    expect(antigravityQuotaResetAt(exhaustedQuota, 'gemini')).toBe(RESET_5H);
   });
 });

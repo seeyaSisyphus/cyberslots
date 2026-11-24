@@ -1,6 +1,6 @@
 import {
+  ANTIGRAVITY_QUOTA_CHANNELS,
   antigravityChannelForModel,
-  antigravityQuotaMergesArgonIntoGemini,
   type AntigravityAccountQuotaView,
   type AntigravityAccountSlotId,
   type AntigravityQuotaChannel as KnownQuotaChannel,
@@ -17,7 +17,7 @@ export const FAILOVER_SWITCH_LEASE_MS = 30_000;
 export const FAILOVER_SOFT_CAP_ACTIVE_SESSIONS = 2;
 export const FAILOVER_SOFT_CAP_LOW_QUOTA_FRACTION = 0.25;
 
-const ALL_CHANNELS: readonly KnownQuotaChannel[] = ['argon', 'gemini', 'thirdParty'];
+const ALL_CHANNELS: readonly KnownQuotaChannel[] = ANTIGRAVITY_QUOTA_CHANNELS;
 
 interface SwitchLease {
   slot: AntigravityAccountSlotId;
@@ -107,21 +107,14 @@ export class AntigravityChannelHealth {
   recentHealthyAt(
     slot: AntigravityAccountSlotId,
     channel: KnownQuotaChannel,
-    knownQuota: AntigravityAccountQuotaView | undefined,
+    _knownQuota: AntigravityAccountQuotaView | undefined,
     now: number,
   ): number | undefined {
-    const candidates: number[] = [];
     const direct = this.healthyAt.get(healthKey(slot, channel));
     if (direct !== undefined && ageWithin(direct, now, FAILOVER_HEALTHY_TURN_WINDOW_MS, FAILOVER_HEALTH_SKEW_MS)) {
-      candidates.push(direct);
+      return direct;
     }
-    if (channel === 'argon' && antigravityQuotaMergesArgonIntoGemini(knownQuota)) {
-      const merged = this.healthyAt.get(healthKey(slot, 'gemini'));
-      if (merged !== undefined && ageWithin(merged, now, FAILOVER_HEALTHY_TURN_WINDOW_MS, FAILOVER_HEALTH_SKEW_MS)) {
-        candidates.push(merged);
-      }
-    }
-    return candidates.length > 0 ? Math.max(...candidates) : undefined;
+    return undefined;
   }
 
   private pruneLeases(now: number): void {

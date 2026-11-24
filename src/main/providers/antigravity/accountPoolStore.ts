@@ -126,7 +126,7 @@ export function restoreQuota(value: unknown): AntigravityAccountQuotaView | unde
     const channel = item.channel;
     const window = item.window;
     const remainingFraction = num(item.remainingFraction);
-    if (channel !== 'argon' && channel !== 'gemini' && channel !== 'thirdParty') continue;
+    if (channel !== 'gemini' && channel !== 'thirdParty') continue;
     if (window !== '5h' && window !== 'weekly') continue;
     if (remainingFraction === undefined || remainingFraction < 0 || remainingFraction > 1) continue;
     const resetsAt = num(item.resetsAt);
@@ -152,7 +152,7 @@ export function clearSlotCooldownPins(
   slot: AntigravityAccountSlotId,
 ): boolean {
   let removed = false;
-  for (const channel of ['argon', 'gemini', 'thirdParty'] as const) {
+  for (const channel of ['gemini', 'thirdParty'] as const) {
     if (disagreedCooldowns.delete(pinKey(slot, channel))) removed = true;
   }
   return removed;
@@ -358,8 +358,13 @@ export function loadPoolState(input: {
         if (!isAntigravityAccountSlot(slot) || !isRecord(value)) continue;
         const rawCooldowns = isRecord(value.cooldowns) ? value.cooldowns : {};
         const cooldowns: AccountState['cooldowns'] = {};
-        for (const ch of ['argon', 'gemini', 'thirdParty'] as const) {
+        for (const ch of ['gemini', 'thirdParty'] as const) {
           if (num(rawCooldowns[ch]) !== undefined) cooldowns[ch] = num(rawCooldowns[ch]);
+        }
+        // 旧版持久化 accounts.json 若仍含独立的 argon 冷却时间戳，升级加载时并入 gemini 主池冷却
+        const legacyArgonCooldown = num(rawCooldowns.argon);
+        if (legacyArgonCooldown !== undefined) {
+          cooldowns.gemini = Math.max(cooldowns.gemini ?? 0, legacyArgonCooldown);
         }
         const loggedOutAt = num(value.loggedOutAt);
         const stillLoggedOut = loggedOutAt !== undefined && slot > 1 && !input.hasStoredCredentials(slot);
@@ -426,7 +431,7 @@ export function reconcileSlotCooldowns(input: {
 
   if (current.cooldowns) {
     const nextCooldowns: Partial<Record<AntigravityQuotaChannel, number>> = { ...current.cooldowns };
-    for (const channel of ['argon', 'gemini', 'thirdParty'] as const) {
+    for (const channel of ['gemini', 'thirdParty'] as const) {
       const until = nextCooldowns[channel];
       if (until === undefined) continue;
       const key = pinKey(input.slot, channel);
@@ -471,7 +476,7 @@ export function reconcileSlotCooldowns(input: {
       delete next.cooldownUntil;
     }
   } else if (next.cooldownUntil !== undefined) {
-    const statuses = (['argon', 'gemini', 'thirdParty'] as const).map((channel) =>
+    const statuses = (['gemini', 'thirdParty'] as const).map((channel) =>
       antigravityQuotaStatus(input.quota, channel),
     );
     const allKnownAvailable =
@@ -513,7 +518,7 @@ export function loadQuotaCache(input: {
         const slot = Number(rawSlot);
         if (
           !isAntigravityAccountSlot(slot) ||
-          (channel !== 'argon' && channel !== 'gemini' && channel !== 'thirdParty') ||
+          (channel !== 'gemini' && channel !== 'thirdParty') ||
           !isRecord(value)
         ) {
           pinsDirty = true;

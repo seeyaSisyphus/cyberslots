@@ -16,7 +16,6 @@ import {
 import {
   antigravityAccountAvailableChannels,
   antigravityChannelForModel,
-  antigravityEffectiveQuotaChannel,
   antigravityMultiAccountSupported,
   isAntigravityAccountSlot,
   type AntigravityAccountPoolSnapshot,
@@ -122,7 +121,7 @@ function restoreChannelLedger(rawValue: unknown): AntigravityWarmupChannelLedger
     const outcome = str(lastResultRec.outcome);
     const at = num(lastResultRec.at);
     if (
-      (ch === 'thirdParty' || ch === 'gemini' || ch === 'argon') &&
+      (ch === 'thirdParty' || ch === 'gemini') &&
       (outcome === 'ok' || outcome === 'skipped-tier' || outcome === 'skipped-cooldown' || outcome === 'skipped-no-model' || outcome === 'error') &&
       at !== undefined
     ) {
@@ -410,20 +409,13 @@ export class AntigravityWarmupService {
    */
   noteSlotModelUsed(slot: AntigravityAccountSlotId, modelId?: string, at?: number): void {
     if (this.disposed || !isAntigravityAccountSlot(slot) || !modelId || !this.managedSlots().has(slot)) return;
-    const rawChannel = antigravityChannelForModel(modelId);
-    if (rawChannel === 'unknown') return;
+    const channel = antigravityChannelForModel(modelId);
+    if (channel === 'unknown') return;
     const snap = this.deps.getPool().snapshot();
     const view = snap.accounts.find((a) => a.slot === slot);
     if (!view || view.configured === false || view.status === 'unverified' || view.status === 'restricted') return;
 
     const entry = this.ensureAccountLedger(slot);
-    const channel =
-      !view.quota &&
-      rawChannel === 'argon' &&
-      entry.channels.argon?.lastResult?.outcome === 'skipped-tier' &&
-      entry.channels.gemini !== undefined
-        ? 'gemini'
-        : antigravityEffectiveQuotaChannel(view.quota, rawChannel);
     const ts = at ?? this.now();
     const prev = entry.channels[channel] ?? {};
     const weekly = view.quota?.windows.find((w) => w.channel === channel && w.window === 'weekly');

@@ -3,7 +3,7 @@
  *
  * 手机端用量页 Antigravity 账号池卡片：
  * - 仅渲染有真实 quota 的账号，标题用 `account.label`（「账号 N」），不拿 email 冒充；
- * - 三通道（Claude / GPT、Gemini、Gemini Argon）与 5h/weekly、百分比、倒计时同轴；
+ * - 三通道改为双通道（Claude / GPT、Gemini）与 5h/weekly、百分比、倒计时同轴；
  * - 卡片刷新只调 `antigravity.accounts({ refresh: true })`，不复用整体统计刷新；
  * - 刷新失败保留旧快照并就地报错；初次失败也给出带错误信息的卡片而不是静默空白。
  */
@@ -39,7 +39,7 @@ const EMPTY_STATS: UsageStatsResult = {
 
 const NOW = new Date('2026-11-09T08:00:00Z').getTime();
 
-/** 账号 1 有三通道真实额度；账号 2 没有 `/usage` 数据 → 不应出卡。 */
+/** 账号 1 有双通道真实额度；账号 2 没有 `/usage` 数据 → 不应出卡。 */
 function accountPool(base = NOW, gemini5h = 0.5): AntigravityAccountPoolSnapshot {
   return {
     activeSlot: 1,
@@ -56,7 +56,6 @@ function accountPool(base = NOW, gemini5h = 0.5): AntigravityAccountPoolSnapshot
             { channel: 'gemini', window: 'weekly', remainingFraction: 0.8, resetsAt: base + 3 * 86_400_000 + 2 * 3_600_000 + 30_000 },
             { channel: 'thirdParty', window: '5h', remainingFraction: 1, resetsAt: base + 4 * 3_600_000 + 30_000 },
             { channel: 'thirdParty', window: 'weekly', remainingFraction: 0.25, resetsAt: base + 6 * 86_400_000 + 30_000 },
-            { channel: 'argon', window: 'weekly', remainingFraction: 0.9 },
           ],
         },
       },
@@ -130,11 +129,11 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(text).not.toContain('账号 2');
     expect(text).toContain('Antigravity');
 
-    // 三通道短名称：Claude / Gemini / Argon（不再堆叠冗余后缀），且每通道带 min(5h, 7d) 水位图。
+    // 双通道短名称：Claude / Gemini（不再堆叠冗余后缀），且每通道带 min(5h, 7d) 水位图。
     expect(text).toContain('Claude');
     expect(text).not.toContain('Claude / GPT');
     expect(text).toContain('Gemini');
-    expect(text).toContain('Argon');
+    expect(text).not.toContain('Argon');
     expect(text).not.toContain('Gemini Argon');
     const levels = [...host.querySelectorAll('svg[data-quota-level]')].map((el) => ({
       level: el.getAttribute('data-quota-level'),
@@ -143,7 +142,6 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(levels).toEqual([
       { level: '25', tone: 'warn' },
       { level: '50', tone: 'ok' },
-      { level: '90', tone: 'ok' },
     ]);
 
     // 5h / weekly 窗口标签与百分比。
@@ -153,9 +151,8 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(text).toContain('25%');
     expect(text).toContain('50%');
     expect(text).toContain('80%');
-    expect(text).toContain('90%');
 
-    // 倒计时逐行同轴展示；argon 无 resetsAt 时不伪造倒计时。
+    // 倒计时逐行同轴展示。
     expect(text).toContain('恢复 5h30m');
     expect(text).toContain('恢复 4h0m');
     expect(text).toContain('恢复 3d2h');
@@ -442,7 +439,6 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
           { channel: 'claude', channelLabel: 'Claude / GPT', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.48, resetsAt: base + 3 * 86_400_000, status: 'ok' },
           { channel: 'gemini', windowId: '5h', windowLabel: '5h', remainingFraction: 1, resetsAt: base + 3_600_000, status: 'ok' },
           { channel: 'gemini', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.25, resetsAt: base + 5 * 86_400_000, status: 'ok' },
-          { channel: 'gemini-argon', windowId: 'weekly', windowLabel: 'weekly', remainingFraction: 0.9, resetsAt: undefined, status: 'ok' },
         ],
       },
       {
@@ -490,7 +486,6 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(tanks).toEqual([
       { level: '48', tone: 'ok' },
       { level: '25', tone: 'warn' },
-      { level: '90', tone: 'ok' },
       { level: '0', tone: 'err' },
       { level: '0', tone: 'err' },
       { level: '0', tone: 'err' },
@@ -509,7 +504,7 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(statusDots).toEqual(['var(--warn)', 'var(--warn)', 'var(--err)']);
   });
 
-  it('合并计费池账号（argonInGemini: true）显示为 Gemini + Argon，不重复渲染独立 Argon 行', async () => {
+  it('合并后的账号统一显示为 Gemini，不再渲染 Gemini + Argon 或独立 Argon 行', async () => {
     const mergedPool: AntigravityAccountPoolSnapshot = {
       activeSlot: 8,
       queriedAt: NOW,
@@ -523,7 +518,6 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
           email: 'merged@example.com',
           quota: {
             queriedAt: NOW,
-            argonInGemini: true,
             windows: [
               { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
               { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
@@ -549,7 +543,8 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     const text = host.textContent ?? '';
     expect(text).toContain('merged@example.com');
     expect(text).toContain('Claude');
-    expect(text).toContain('Gemini + Argon');
+    expect(text).toContain('Gemini');
+    expect(text).not.toContain('Argon');
     expect(text).toContain('5小时');
     expect(text).toContain('7天');
     expect(text).toContain('99%');

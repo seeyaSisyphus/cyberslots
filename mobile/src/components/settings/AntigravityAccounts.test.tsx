@@ -30,7 +30,6 @@ const pool: AntigravityAccountPoolSnapshot = {
           { channel: 'gemini', window: '5h', remainingFraction: 1 },
           { channel: 'thirdParty', window: 'weekly', remainingFraction: 1 },
           { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
-          { channel: 'argon', window: 'weekly', remainingFraction: 1 },
         ],
       },
     },
@@ -62,7 +61,7 @@ async function click(container: HTMLElement, label: string, index = 0): Promise<
 }
 
 describe('AntigravityAccounts · 手机账号与登录', () => {
-  it('设置卡显示三通道 5h/7d 紧凑额度、当前使用标识，并完成完整登录接线', async () => {
+  it('设置卡显示双通道 5h/7d 紧凑额度、当前使用标识，并完成完整登录接线', async () => {
     useI18nStore.setState({ locale: 'zh' });
     callMock.mockImplementation(async () => pool);
     const hapticSpy = vi.spyOn(haptics, 'impact');
@@ -75,14 +74,14 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     });
 
-    // 账号池展示三通道紧凑剩余百分比（无进度条），重置倒计时引导至用量页。
+    // 账号池展示双通道紧凑剩余百分比（无进度条），重置倒计时引导至用量页。
     expect(container.textContent).toContain('账号池管理');
     expect(container.textContent).toContain('account1@example.com');
     expect(container.textContent).toContain('重置倒计时见「用量」页');
     expect(container.querySelectorAll('[role="progressbar"]')).toHaveLength(0);
     expect(container.textContent).toContain('Claude100%/100%');
     expect(container.textContent).toContain('Gemini100%/99%');
-    expect(container.textContent).toContain('Argon100%');
+    expect(container.textContent).not.toContain('Argon');
     expect(container.textContent).not.toContain('98.5%');
     expect(container.textContent).not.toContain('Claude / GPT');
 

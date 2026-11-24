@@ -479,7 +479,6 @@ describe('accountPool · findFailover 选号', () => {
       ...GEMINI_READY,
       ['thirdParty', 'weekly', weekly],
       ['thirdParty', '5h', fiveHour],
-      ['argon', 'weekly', 1],
     ];
     const pool = makePool(root, async (account) => account.slot === 1 ? quota(thirdParty(0, 0.33)) : quota(thirdParty(0.53, 1)), () => 1000);
     await expect(pool.findFailover(1, 'claude-opus-5-5')).resolves.toEqual({ kind: 'switch', slot: 2 });
@@ -518,7 +517,7 @@ describe('accountPool · findFailover 选号', () => {
     expect(readState(root).accounts?.['1']?.cooldownUntil).toBe(1000 + 5 * 60_000);
   });
 
-  it('Argon 只按独立周桶判定：Gemini 主池全满也救不了 Argon 耗尽', async () => {
+  it('Argon 并入 Gemini 主池：主池耗尽时 gemini-4-argon-high 切到可用 Pro 槽并写 gemini 冷却', async () => {
     const root = makeRoot();
     seedCredentials(root, 2);
     const queried: number[] = [];
@@ -528,26 +527,29 @@ describe('accountPool · findFailover 选号', () => {
         queried.push(account.slot);
         if (account.slot === 1) {
           return quota([
-            ['argon', 'weekly', 0, 9000],
-            ['gemini', '5h', 1, 1000],
+            ['gemini', '5h', 0, 9000],
             ['gemini', 'weekly', 1, 2000],
+            ['thirdParty', '5h', 1, 9000],
+            ['thirdParty', 'weekly', 1, 9500],
           ]);
         }
         return quota([
-          ['argon', 'weekly', 1, 9500],
-          ['gemini', '5h', 0, 1001],
-          ['gemini', 'weekly', 0, 1002],
+          ['gemini', '5h', 1, 9500],
+          ['gemini', 'weekly', 1, 9500],
+          ['thirdParty', '5h', 1, 9500],
+          ['thirdParty', 'weekly', 1, 9500],
         ]);
       },
       () => 1000,
     );
     await expect(pool.findFailover(1, 'gemini-4-argon-high')).resolves.toEqual({ kind: 'switch', slot: 2 });
     expect(queried).toEqual([1, 2]);
-    // 冷却取 Argon 周桶 reset（9000），不是 Gemini 主池的 2000。
+    // 冷却只取耗尽的 5h reset（9000），不是未耗尽 weekly 的 2000。
+    expect(readState(root).accounts?.['1']?.cooldowns).toEqual({ gemini: 9000 });
     expect(readState(root).accounts?.['1']?.cooldownUntil).toBe(9000);
   });
 
-  it('Argon 周桶有余额时，Gemini 主池耗尽不触发切换', async () => {
+  it('Gemini 主池仍有余额时 gemini-4-argon-high 不触发切换', async () => {
     const root = makeRoot();
     const queried: number[] = [];
     const pool = makePool(
@@ -555,9 +557,10 @@ describe('accountPool · findFailover 选号', () => {
       async (account) => {
         queried.push(account.slot);
         return quota([
-          ['argon', 'weekly', 1, 9000],
-          ['gemini', '5h', 0, 1000],
-          ['gemini', 'weekly', 0, 2000],
+          ['gemini', '5h', 1, 9000],
+          ['gemini', 'weekly', 1, 9000],
+          ['thirdParty', '5h', 0, 1000],
+          ['thirdParty', 'weekly', 0, 2000],
         ]);
       },
       () => 1000,
@@ -642,7 +645,6 @@ describe('accountPool · findFailover 选号', () => {
       ...GEMINI_READY,
       ['thirdParty', '5h', fiveHour, 5_000],
       ['thirdParty', 'weekly', weekly, 900_000],
-      ['argon', 'weekly', 1, 900_000],
     ];
     const pool = makePool(
       root,
@@ -668,9 +670,9 @@ describe('accountPool · findFailover 选号', () => {
     await expect(pool.findFailover(3, 'claude-opus-5-5')).resolves.toEqual({ kind: 'switch', slot: 2 });
   });
 
-  it('冷启动加载 quota-cache.json 时自动修复旧版遗留的虚高周冷却', async () => {
+  it('冷启动加载 quota-cache.json 时自动修复旧版遗留的虚高周冷却，并把 legacy argon 冷却并入 gemini', async () => {
     const root = makeRoot();
-    // 复现线上故障：accounts.json 留有旧版误写的 weekly 重置冷却，但 quota-cache.json 已证明可用或仅 5h 耗尽。
+    // 复现线上故障：accounts.json 留有旧版 argon 冷却与误写的 weekly 重置冷却，但 quota-cache.json 已证明可用或仅 5h 耗尽。
     seedState(root, {
       version: 1,
       activeSlot: 3,
@@ -685,7 +687,8 @@ describe('accountPool · findFailover 选号', () => {
         version: 1,
         accounts: {
           1: quota([
-            ['argon', 'weekly', 0, 600_000],
+            ['gemini', '5h', 1, 600_000],
+            ['gemini', 'weekly', 0, 600_000],
             ['thirdParty', '5h', 1, 5_000],
             ['thirdParty', 'weekly', 0.48, 900_000],
           ], 1_500),
@@ -706,8 +709,8 @@ describe('accountPool · findFailover 选号', () => {
       () => 10_000,
     );
 
-    // 槽 1 的 thirdParty 冷却应被清除（只保留仍耗尽的 argon），槽 2 的虚高冷却应缩回 4_000（已过期）。
-    expect(readState(root).accounts?.['1']).toEqual({ cooldownUntil: 600_000, cooldowns: { argon: 600_000 } });
+    // 槽 1 的 thirdParty 冷却应被清除（只保留由 legacy argon 并入且仍耗尽的 gemini 冷却），槽 2 的虚高冷却应缩回 4_000（已过期）。
+    expect(readState(root).accounts?.['1']).toEqual({ cooldownUntil: 600_000, cooldowns: { gemini: 600_000 } });
     expect(readState(root).accounts?.['2']).toBeUndefined();
     await expect(pool.findFailover(3, 'claude-opus-5-5')).resolves.toEqual({ kind: 'switch', slot: 1 });
   });
@@ -1518,14 +1521,12 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
           ...GEMINI_READY,
           ['thirdParty', '5h', 0, 5000],
           ['thirdParty', 'weekly', 0, 6000],
-          ['argon', 'weekly', 0, 7000],
         ], 1000);
       }
       return quota([
         ...GEMINI_READY,
         ['thirdParty', '5h', 1, 9000],
         ['thirdParty', 'weekly', 0.8, 9000],
-        ['argon', 'weekly', 0.9, 9000],
       ], 1000);
     }, () => 1000);
 
@@ -1533,7 +1534,7 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     expect(queried).toEqual([1, 5]);
   });
 
-  it('Gemini 切换优先消耗纯 Gemini 号、保留含 Claude/Argon 的 Pro 号；纯 Gemini 耗尽后再兜底 Pro 号', async () => {
+  it('Gemini 切换优先消耗纯 Gemini 号、保留含 Claude 的 Pro 号；纯 Gemini 耗尽后再兜底 Pro 号', async () => {
     const root = makeRoot();
     seedCredentials(root, 2);
     seedCredentials(root, 5);
@@ -1545,7 +1546,6 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
           ...GEMINI_READY,
           ['thirdParty', '5h', 1, 9000],
           ['thirdParty', 'weekly', 1, 9000],
-          ['argon', 'weekly', 1, 9000],
         ], clock.now);
       }
       if (account.slot === 5) {
@@ -1849,9 +1849,8 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
       () => clock.now,
     );
 
-    // 1. 初始持有 thirdParty（无 argon）：Claude 可用、Argon 被通道级拦截
+    // 1. 初始仅持有 thirdParty（无 gemini）：Claude 可用、Argon 因缺 gemini 通道被通道级拦截
     nextWindows = [
-      ...GEMINI_READY,
       ['thirdParty', '5h', 1, 9000],
       ['thirdParty', 'weekly', 1, 9000],
     ];
@@ -2300,30 +2299,26 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
     }
   });
 
-  it('argonInGemini 落盘并在冷启动恢复，且支持切入合并池 0ms 秒切与共享 gemini 冷却', async () => {
+  it('Argon 模型走 Gemini 通道配额、冷启动恢复并支持 0ms 秒切与共享 gemini 冷却', async () => {
     const root = makeRoot();
     seedCredentials(root, 2);
     seedCredentials(root, 3);
     let clock = 10_000;
     const queries: number[] = [];
 
-    const slot2Quota = (): AntigravityAccountQuotaView => ({
-      ...quota([
+    const slot2Quota = (): AntigravityAccountQuotaView =>
+      quota([
         ...GEMINI_READY,
         ['thirdParty', '5h', 1, 90_000],
         ['thirdParty', 'weekly', 1, 90_000],
-        ['argon', 'weekly', 0.8, 95_000],
-      ], clock),
-    });
-    const slot3MergedQuota = (): AntigravityAccountQuotaView => ({
-      ...quota([
+      ], clock);
+    const slot3Quota = (): AntigravityAccountQuotaView =>
+      quota([
         ['gemini', '5h', 0.9, 50_000],
         ['gemini', 'weekly', 0.9, 800_000],
         ['thirdParty', '5h', 1, 90_000],
         ['thirdParty', 'weekly', 1, 90_000],
-      ], clock),
-      argonInGemini: true,
-    });
+      ], clock);
 
     const pool = makePool(
       root,
@@ -2331,35 +2326,29 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
         queries.push(acc.slot);
         if (acc.slot === 1) {
           return quota([
-            ...GEMINI_READY,
+            ['gemini', '5h', 0, 70_000],
+            ['gemini', 'weekly', 1, 70_000],
             ['thirdParty', '5h', 1, 90_000],
             ['thirdParty', 'weekly', 1, 90_000],
-            ['argon', 'weekly', 0, 70_000],
           ], clock);
         }
         if (acc.slot === 2) return slot2Quota();
-        return slot3MergedQuota();
+        return slot3Quota();
       },
       () => clock,
     );
 
-    // 1. 先预热各槽视图并验证 quota-cache.json 持久保留 argonInGemini
+    // 1. 先预热各槽视图并验证 quota-cache.json 落盘与冷启动恢复后 gemini-4-argon 可用
     await pool.queryAccount(2, true);
     await pool.queryAccount(3, true);
-    const cacheRaw = JSON.parse(readFileSync(join(root, 'quota-cache.json'), 'utf8')) as {
-      accounts?: Record<string, AntigravityAccountQuotaView>;
-    };
-    expect(cacheRaw.accounts?.['3']?.argonInGemini).toBe(true);
-
-    // 冷启动恢复新实例，确认 argonInGemini 保留且 gemini-4-argon 可用
-    const restored = makePool(root, async () => slot3MergedQuota(), () => clock);
-    expect(restored.snapshot().accounts.find((a) => a.slot === 3)?.quota?.argonInGemini).toBe(true);
+    const restored = makePool(root, async () => slot3Quota(), () => clock);
+    expect(restored.snapshot().accounts.find((a) => a.slot === 3)?.quota?.windows.some((w) => w.channel === 'gemini')).toBe(true);
     expect(restored.isSlotModelUnavailable(3, 'gemini-4-argon')).toBe(false);
 
-    // 2. 独立 Argon 槽（槽 2）与合并池槽（槽 3）均就绪时，优先切到独立 Argon 槽 2
+    // 2. 槽 1 Gemini 耗尽跑 gemini-4-argon-high 时切到高优先级 Pro 槽 2
     await expect(pool.findFailover(1, 'gemini-4-argon-high')).resolves.toEqual({ kind: 'switch', slot: 2 });
 
-    // 3. 槽 2 的 Argon 耗尽后，槽 3 在 30s 缓存期内命中 0ms 秒切（不再额外 spawn 槽 3 查询）
+    // 3. 槽 2 的 Gemini 耗尽后，槽 3 在 30s 缓存期内命中 0ms 秒切（不再额外 spawn 槽 3 查询）
     clock += 1_000;
     queries.length = 0;
     const poolExhausted2 = makePool(
@@ -2368,13 +2357,13 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
         queries.push(acc.slot);
         if (acc.slot === 2) {
           return quota([
-            ...GEMINI_READY,
+            ['gemini', '5h', 0, 70_000],
+            ['gemini', 'weekly', 1, 70_000],
             ['thirdParty', '5h', 1, 90_000],
             ['thirdParty', 'weekly', 1, 90_000],
-            ['argon', 'weekly', 0, 70_000],
           ], clock);
         }
-        return slot3MergedQuota();
+        return slot3Quota();
       },
       () => clock,
     );
@@ -2383,7 +2372,7 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
     await expect(poolExhausted2.findFailover(2, 'gemini-4-argon-high')).resolves.toEqual({ kind: 'switch', slot: 3 });
     expect(queries).toEqual([2]);
 
-    // 4. 合并池槽（槽 3）跑 gemini-4-argon 触发 gemini 5h 耗尽 → 坐实耗尽切出并把共享 gemini 通道冷却设为 5h 重置时刻
+    // 4. 槽 3 跑 gemini-4-argon 触发 gemini 5h 耗尽 → 坐实耗尽切出并把共享 gemini 通道冷却设为 5h 重置时刻
     const rootExhausted = makeRoot();
     seedCredentials(rootExhausted, 2);
     seedCredentials(rootExhausted, 3);
@@ -2393,23 +2382,19 @@ describe('accountPool · 额度新鲜度与未安装 CLI', () => {
       rootExhausted,
       async (acc) => {
         if (acc.slot === 3) {
-          return {
-            ...quota([
-              ['gemini', '5h', 0, 50_000],
-              ['gemini', 'weekly', 0.85, 800_000],
-              ['thirdParty', '5h', 1, 90_000],
-              ['thirdParty', 'weekly', 1, 90_000],
-            ], clock),
-            argonInGemini: true,
-          };
+          return quota([
+            ['gemini', '5h', 0, 50_000],
+            ['gemini', 'weekly', 0.85, 800_000],
+            ['thirdParty', '5h', 1, 90_000],
+            ['thirdParty', 'weekly', 1, 90_000],
+          ], clock);
         }
-        if (acc.slot === 4) return slot3MergedQuota();
+        if (acc.slot === 4) return slot3Quota();
         if (acc.slot === 2) {
           return quota([
             ...GEMINI_READY,
             ['thirdParty', '5h', 1, 90_000],
             ['thirdParty', 'weekly', 1, 90_000],
-            ['argon', 'weekly', 1, 95_000],
           ], clock);
         }
         return quota(GEMINI_READY, clock);
@@ -2912,57 +2897,53 @@ describe('accountPool · 三层统一切号、双快切信号、策略 C 与 Pre
     await expect(stdP).resolves.toEqual({ kind: 'switch', slot: 2 });
     await expect(proP).resolves.toEqual({ kind: 'switch', slot: 3 });
 
-    // 4) argonInGemini 合并池下的显式钉子冷却在冷重启后仍按共享 gemini 通道正确对账，且共享 Signal (b)
+    // 4) gemini 通道下的显式钉子冷却在冷重启后正确对账，且共享 Signal (b)
     const root4 = makeRoot();
     seedCredentials(root4, 2);
     const clock4 = { now: 1_000_000 };
     let slot1GemFrac = 0.3;
     const pool4 = makePool(root4, async (acc) => {
       if (acc.slot === 1) {
-        return {
-          ...quota([
-            ['gemini', '5h', slot1GemFrac, clock4.now + 600_000],
-            ['gemini', 'weekly', 0.8, clock4.now + 7 * 86_400_000],
-            ['thirdParty', '5h', 1, clock4.now + 600_000],
-            ['thirdParty', 'weekly', 1, clock4.now + 7 * 86_400_000],
-          ], clock4.now),
-          argonInGemini: true,
-        };
+        return quota([
+          ['gemini', '5h', slot1GemFrac, clock4.now + 600_000],
+          ['gemini', 'weekly', 0.8, clock4.now + 7 * 86_400_000],
+          ['thirdParty', '5h', 1, clock4.now + 600_000],
+          ['thirdParty', 'weekly', 1, clock4.now + 7 * 86_400_000],
+        ], clock4.now);
       }
       return quota([
         ...GEMINI_READY,
-        ['argon', 'weekly', 1, clock4.now + 7 * 86_400_000],
+        ['thirdParty', '5h', 1, clock4.now + 600_000],
+        ['thirdParty', 'weekly', 1, clock4.now + 7 * 86_400_000],
       ], clock4.now);
     }, () => clock4.now);
     await expect(pool4.findFailover(1, 'gemini-4-argon-high', { quotaResetMs: 600_000 })).resolves.toEqual({ kind: 'switch', slot: 2 });
     expect(readState(root4).accounts?.['1']?.cooldowns).toEqual({ gemini: clock4.now + 600_000 });
-    // 冷重启后加载 quota-cache.json，仍能识别 argonInGemini 并保持 gemini 钉子冷却
+    // 冷重启后加载 quota-cache.json，仍保持 gemini 钉子冷却
     clock4.now += 60_000;
     const pool4Restarted = makePool(root4, async () => quota(GEMINI_READY, clock4.now), () => clock4.now);
     expect(readState(root4).accounts?.['1']?.cooldowns).toEqual({ gemini: 1_000_000 + 600_000 });
     slot1GemFrac = 1;
     await pool4Restarted.queryAccount(1, true);
     expect(readState(root4).accounts?.['1']).toBeUndefined();
-    // argonInGemini 合并池上 markSlotChannelHealthy('gemini-3-flash') 同时覆盖 gemini-4-argon Signal (b)
+    // Gemini 主池上 markSlotChannelHealthy('gemini-3-flash') 同时覆盖 gemini-4-argon Signal (b)
     await pool4Restarted.queryAccount(2, true);
     pool4Restarted.markSlotChannelHealthy(1, 'gemini-3-flash');
     expect(pool4Restarted.pickPreTurnFailover(2, 'gemini-4-argon')).toEqual({ kind: 'stay' });
-    // 将槽 1 设成带 argonInGemini 的已查询视图，再令槽 2 冷却，即可命中槽 1 Signal (b) 切过去
+    // 将槽 1 设成已查询 Pro 视图，再令槽 2 冷却，即可命中槽 1 Signal (b) 切过去
     rmSync(join(root4, 'quota-cache.json'), { force: true });
     seedState(root4, {
       version: 1,
       activeSlot: 2,
-      accounts: { 2: { cooldownUntil: clock4.now + 30 * 60_000, cooldowns: { argon: clock4.now + 30 * 60_000 } } },
+      accounts: { 2: { cooldownUntil: clock4.now + 30 * 60_000, cooldowns: { gemini: clock4.now + 30 * 60_000 } } },
     });
-    const pool4Reloaded = makePool(root4, async () => ({
-      ...quota([
+    const pool4Reloaded = makePool(root4, async () =>
+      quota([
         ['gemini', '5h', 0.9, clock4.now + 600_000],
         ['gemini', 'weekly', 0.9, clock4.now + 7 * 86_400_000],
         ['thirdParty', '5h', 1, clock4.now + 600_000],
         ['thirdParty', 'weekly', 1, clock4.now + 7 * 86_400_000],
-      ], clock4.now),
-      argonInGemini: true,
-    }), () => clock4.now);
+      ], clock4.now), () => clock4.now);
     await pool4Reloaded.queryAccount(1, true);
     clock4.now += 6 * 60_000; // 超过 Signal (a) 5m，仅靠 Signal (b) 维持
     // 先把缓存降为 6m 过期但仍在 30m knownQuota 内，再 markSlotChannelHealthy

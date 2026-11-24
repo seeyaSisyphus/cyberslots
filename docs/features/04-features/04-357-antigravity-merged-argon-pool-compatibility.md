@@ -1,5 +1,7 @@
 # 4.357 Antigravity 合并计费池（Gemini + Argon）全链路兼容与双端卡池展示
 
+> **状态（2026-11-25）：本页描述的「合并池兼容层」已整体退役** —— 上游把 Argon 全量并入 `Gemini Models` 主池后，本端通道模型收敛为 `gemini` / `thirdParty` 两条，`argonInGemini` / `antigravityEffectiveQuotaChannel` / `Gemini + Argon` 标签同批删除；当前实现见 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §17 与文末「2026-11-25：合并池专用分支整体退役」。以下 §1–§4 仅作历史记录保留，**不是当前实现**。
+
 > 2026-11-18 落地 · 部分 Antigravity Pro 账号的 `/usage` 返回中，Argon 额度被合并到 Gemini 主桶（无独立 `Gemini 4 Argon` 分组），原有逻辑按通道名精确匹配导致合并账号的 Argon 通道「凭空消失」——用量面板不显示 Argon、切号跳过合并账号、预热桶摘要缺 Argon。本次补齐全链路兼容：解析 `/usage` 合并标记、共享判定层通道映射、主进程账号池冷却与切号对齐、OMP 额度同步、双端卡池展示 `Gemini + Argon`。
 
 ## 1. 概述与设计背景
@@ -78,3 +80,18 @@
 | 桌面预热 | `src/renderer/src/components/AntigravityWarmupSection.tsx` | 合并桶摘要展示 |
 | 手机预热 | `mobile/src/components/settings/AntigravityWarmup.tsx` | 合并桶摘要展示 |
 | 用量面板 | `src/renderer/src/components/UsageQuota.tsx` | 合并标签主题与 Tip |
+
+## 2026-11-25：合并池专用分支整体退役（被上游全量合并取代）
+
+**判据**：2026-11-18 的兼容层只服务「部分 Pro 账号只返回 2 组、Argon 并入 Gemini」这一变体，靠 `/usage` 分组 `description` 含 `argon` 打 `argonInGemini` 标记。`agy 1.5.16` 起该形态成为**唯一形态**，兼容层从兜底变成唯一路径，却仍以「独立 Argon 桶是常态」建模，于是未打标账号 / 旧持久化数据 / 旧投影各自继续造出第三条通道（详见 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §17）。
+
+**退役清单（§2 各节对应实现已删除）**
+
+- §2.1 共享判定层：`antigravityQuotaMergesArgonIntoGemini` / `antigravityEffectiveQuotaChannel` / `antigravityAccountModelChannels` 删除；`AntigravityQuotaChannel` 收敛为 `'gemini' | 'thirdParty'`，`ANTIGRAVITY_QUOTA_CHANNELS` 两元素；`antigravityQuotaHasProChannels` 只看 `thirdParty`；`antigravityQuotaExtraHigherChannels` 收敛为单档。
+- §2.2 预热：`antigravityWarmupAccountTierLabels` 不再输出 `Gemini + Argon`，预热桶只剩 `Claude / GPT` 与 `Gemini`。
+- §2.3 额度解析：`parseAntigravityUsage` 不再注入 `argonInGemini`；旧版响应里仍带独立 `Gemini 4 Argon` 组时直接忽略（避免与主池 `weekly` 双写）。
+- §2.4 账号池：`effectiveAccountChannel` 折叠删除，冷却 / 通道健康 / 候选探测直接按两通道键；`loadPoolState` 把旧 `cooldowns.argon` 取 `max` 并入 `cooldowns.gemini`；`restoreQuota` / `loadQuotaCache` 丢弃旧 `argon` 窗口与 pin。
+- §2.5 OMP 额度：`classifyLimitId` 忽略旧 `gemini-argon-wtu-weekly` 指标；`OmpQuotaChannel` 收敛为 `'claude' | 'gemini'`。
+- §2.7 / §2.8 双端展示：`UsageQuota.tsx` 的 `channelTheme` 只留 Gemini 主题，紫色 Argon 点与 `Gemini + Argon` / `Gemini+` 标签、合并池专用 Tip 全部删除；旧 `gemini-argon` 投影由 `groupOmpQuotaWindows` / `ompChannelShortName` / `ompChannelFullName` 折进 Gemini。
+
+**验证** —— 覆盖见 04-352 §17（`src/shared/antigravity.test.ts` / `antigravityQuota.test.ts` / `accountPool.test.ts` / `ompQuota.test.ts` 与双端面板用例）；按契约 417 **未跑全量**。
