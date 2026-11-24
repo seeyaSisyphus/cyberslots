@@ -426,6 +426,41 @@ describe('buildTranscriptMessages 子代理 notice / streaming', () => {
     expect(msgs.map((m) => m.kind)).toEqual(['text', 'notice', 'text']);
     expect(msgs[1]).toMatchObject({ kind: 'notice', text: 'Compacting context…', noticeLevel: 'warning' });
   });
+
+  it('★ 同 toolCallId 重复 tool_call（裸名 → enriched → tool_result）原地合并为 1 条终态工具，不遗留 in_progress 幽灵条目', () => {
+    // 复现 KAP 二次 tool.call.started 历史数据：旧实现推两条 tool_call 且覆写 toolAt，
+    // 第一条裸 Bash 永久停在 in_progress 并使步数翻倍。
+    const msgs = buildTranscriptMessages(
+      [
+        { seq: 1, kind: 'tool_call', toolCallId: 'tc-1', text: 'Bash', input: '', toolKind: 'other', ts: 100 },
+        {
+          seq: 2,
+          kind: 'tool_call',
+          toolCallId: 'tc-1',
+          text: 'cd /repo && git diff',
+          input: '{"command":"cd /repo && git diff"}',
+          toolKind: 'execute',
+          ts: 101,
+        },
+        { seq: 3, kind: 'tool_result', toolCallId: 'tc-1', output: 'diff body', ok: true, ts: 102 },
+        // 迟到的裸副本不得把已终态的卡回退为 in_progress 或降级标题/分类/正文。
+        { seq: 4, kind: 'tool_call', toolCallId: 'tc-1', text: 'Bash', input: '', toolKind: 'other', ts: 103 },
+      ],
+      { closed: false },
+    );
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toMatchObject({
+      id: 'st-1',
+      kind: 'tool_call',
+      toolCallId: 'tc-1',
+      title: 'cd /repo && git diff',
+      toolName: 'Bash',
+      toolKind: 'execute',
+      status: 'completed',
+      content: { text: 'diff body' },
+      createdAt: 100,
+    });
+  });
 });
 
 /**

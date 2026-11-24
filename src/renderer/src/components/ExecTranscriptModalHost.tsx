@@ -169,11 +169,13 @@ export default function ExecTranscriptModalHost({
     }
     const pull = async (): Promise<void> => {
       let failed = false;
+      let stopPolling = false;
       let advanced = false;
       try {
         const r = await window.cyberslots.sessionWorkflowTranscript(sessionId, msgId, transcriptAgentId);
         if (!cancelled) {
           setData({ forId: transcriptAgentId, data: r });
+          if (r.source === 'live-only') stopPolling = true;
           const fingerprint = r.nextByte ?? r.entries.at(-1)?.seq;
           advanced = fingerprint !== undefined && fingerprint !== lastAdvance;
           lastAdvance = fingerprint;
@@ -182,10 +184,10 @@ export default function ExecTranscriptModalHost({
         failed = true;
         if (!cancelled) setData({ forId: transcriptAgentId, data: { entries: [], unavailable: true } });
       } finally {
-        // 拉取**异常**不续排：永久性失败（IPC 通道异常）会让轮询每 3s 必败空转；
-        // 关窗重开即可重试。正常返回（含 missing/unavailable 标记）照旧按 live 续排，
+        // 拉取**异常**或后端明确标 live-only（该引擎无独立完整历史通道）时不续排；
+        // 正常返回（含 missing/unavailable 标记）照旧按 live 续排，
         // 但零推进时逐级退避、连续停滞后停表。
-        if (!cancelled && !failed && liveRef.current) {
+        if (!cancelled && !failed && !stopPolling && liveRef.current) {
           stall = advanced ? 0 : stall + 1;
           if (stall < TRANSCRIPT_STALL_LIMIT) {
             timer = setTimeout(() => void pull(), transcriptPollDelayMs(stall));

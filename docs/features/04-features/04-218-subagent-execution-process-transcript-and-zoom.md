@@ -916,4 +916,38 @@ omp 恰好是唯一「派发后无逐任务进度帧」的引擎（claude/codex/
 - 定向 `npx vitest run mobile/src/components/SubagentTranscript.test.tsx mobile/src/components/TurnParts.taskProgress.test.tsx` → **2 文件 / 24 例全绿**；`npm run typecheck`（node / web / mobile / tests 四段含守卫链）通过。按契约 417 **未跑全量**。
 - **待用户实测**：手机端打开标题较长的运行中子代理抽屉 → 顶栏第一行为「子代理任务 · 执行过程」+ 停止 / ✕，标题与实例名整行折行，右侧不再出现空白竖条。
 
+## 26. 子代理过程流双端收口：活动窗只展开流尾组 · 无完整历史通道判 `live-only`（2026-11-25，功能设计遗漏收口，新增契约 669 / 670）
+
+### 26.1 用户诉求与判据（同一份转录两端两种表现 + 一个从未被规划的合法形态）
+
+用户先附手机端 / 桌面端对照截图问「**手机端赛马执行者详情里派发的 subagent 过程弹窗，里面有多个 `Exploring` 好像已经完成了但没折叠，图二是桌面端的样子**」，接着追问弹窗顶部「**完整历史暂不可用，显示最近过程**」是什么、「**这个提示有 bug 吗？这个子代理才跑了 11 分钟，不至于超出 2000 条吧**」。两条判据：
+
+- **ⓐ 双端活动窗判据不一致（功能设计遗漏收口）** —— 桌面 `src/renderer/src/components/stream/TranscriptPane.tsx` 只把**末项**工具组标 `live`，其余历史组一律渲染折叠摘要 `Used N tools`；手机端子代理转录复用对话流的 `mobile/src/components/ActivityGroup.tsx`，展开条件却是「组内存在在途条目 || `holdOpen`」——只要某历史组里残留一条未收口条目，该组就永久停在 `Exploring` 并持续走表。同一交互的多条入口只规划了其中一条（与契约 515 / 560 同源）。
+- **ⓑ 「引擎本无完整历史通道」从未被规划（功能设计遗漏补齐）** —— 卡上 `content.subagent.transcriptIds` 非空时，双端一律去拉 `session.workflowTranscript` / `race.workflowTranscript`；而主进程只有「直接读转写文件」（omp / antigravity，见 `src/main/engine/subagentTranscriptFile.ts`）与「适配器 `readSubagentTranscript` 兜底」（同两个引擎）两条通道。`kimi` KAP 的过程流本就随卡内 2000 条 live 窗口直达、没有任何独立通道，于是每次开弹窗都被返回 `unavailable` ⇒ 必弹「完整历史暂不可用」假降级（11 分钟 / 几百条远未到 2000 条上限，内容其实一条未丢），手机端还会被 `session.taskProgress` 每帧唤醒一次必败 RPC。
+
+### 26.2 双端活动窗判据同源（契约 670）
+
+- `mobile/src/components/streamContext.ts` 新增 `StreamRenderContext.activityWindowTailOnly`；
+- `mobile/src/components/StreamItems.tsx` 把它透传给 `ActivityGroup`，`ActivityGroup` 的展开条件收为 `windowOpen = tailOnly ? holdOpen : active || holdOpen`；
+- `mobile/src/components/SubagentTranscript.tsx` 的 `SubagentTranscriptBody` 注入 `activityWindowTailOnly: true`（`StreamRenderContext` 构造处），历史组一律折为摘要，只有流尾驻留组（`holdOpen`，契约 515）可展开；
+- 主对话 / 赛马泳道不注入该开关，行为零变化。
+
+### 26.3 完整历史三态语义与首探停表（契约 669）
+
+- `src/shared/domain/session.ts`：`WorkflowAgentTranscript.source` 由 `'file' | 'rpc-fallback'` 扩为三态，新增 `'live-only' = 该引擎无独立完整历史通道，卡内实时流即权威源`；
+- `src/main/engine/session/sessionPersistenceHelpers.ts`：在既有读盘 / RPC 兜底都落空后增加判定 —— 「无 `subagentTranscriptFileLayout` + 卡上无 `sessionFile` + 适配器无 `readSubagentTranscript`」且单成员卡 ⇒ `{ entries: [], source: 'live-only' }`（**不置 `unavailable`**，存量已落盘的 kimi 卡片同样生效）；具备通道却缺文件 / 读取失败、旧批量卡（`transcriptIds.length > 1`）仍如实 `missing` / `unavailable`；
+- `src/renderer/src/components/ExecTranscriptModalHost.tsx`：收到 `source === 'live-only'` 时 `stopPolling = true`，`finally` 不再续排退避定时器（异常不续排的旧口径保留）；
+- `mobile/src/components/useTranscriptSheetPoll.ts`：同判据把原 `permanentError` 位泛化为 `pollingStopped`（异常与 `live-only` 共用），置位后清掉排队重拉、`wakeSignal` 直接早退 ⇒ 不再被 `session.taskProgress` 唤醒空转 RPC；
+- live 内容照旧展示与推进（卡片内 `progress.transcript` 每帧合并），只是不再打「完整历史」这条必败的通道。
+
+### 26.4 同轮纯代码 bug：KAP 重复 `tool_call` 的幽灵 `in_progress`（BP-ENG-032，只记 changelog / bug-patterns）
+
+KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），入参 / display 就绪后再发 enriched 帧。子代理侧原实现两次都 `pushToolCall`，且 `buildTranscriptMessages` 用后一条覆写 `toolAt` ⇒ 前一条永久停在 `in_progress`、步数翻倍、每张 `Edit` 卡成对冒出 `Generating…` 幽灵。修复三处（均不改变正常单帧路径）：`src/main/engine/subagentStream.ts` 的 `patchTool` 支持 `input` / `toolKind` / `toolName` 原地富化且只匹配 `tool_call` 条目；`src/main/engine/kimi/kapSubagentEvents.ts` 优先按 `toolCallId` patch、未命中才 push（迟到裸帧不降级已富化字段）；`src/shared/subagentTranscript.ts` 的 `buildTranscriptMessages` 遇同 `toolCallId` 重复条目原地合并（保留更丰富标题 / 分类 / 正文，不回退终态），历史已落盘数据同样自愈。
+
+### 26.5 验证
+
+- 定向 `npx vitest run` 两批 **8 文件 362 例 + 6 文件 109 例全绿**（手机 `SubagentTranscript.test.tsx` 两轮各跑一次）：第一轮 8 文件 362 例（`src/main/engine/subagentStream.test.ts`、`kimi/kapSubagentEvents.test.ts`、`kimi/KimiKapAdapter.test.ts`、`src/shared/subagentTranscript.test.ts`、`mobile/src/components/SubagentTranscript.test.tsx`、`mobile/src/components/TurnParts.thinkingFold.test.tsx`、`src/renderer/src/components/SubagentTranscript.liveWindow.test.tsx` / `.window.test.tsx`），第二轮 6 文件 109 例（`SessionManager.workflowTranscript.test.ts`、`WorkflowCard.execModal.test.tsx`、`TurnParts.taskProgress.test.tsx`、`TurnParts.taskCancel.test.tsx`、`TurnParts.workflowCard.test.tsx`、`SubagentTranscript.test.tsx`）。
+- `npm run typecheck` 四配置（node / web / mobile / tests）0 错误，链上 `hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `contract-verify` 等守卫全过；改动文件 `oxlint` 0 warning / 0 error。
+- 按契约 417 **未跑全量**。**待用户实测**：重新构建桌面端并部署手机端 PWA 后，打开运行中 / 已完成的 kimi 子代理执行过程 —— ①历史工具组折为摘要、仅末尾活动窗；②顶部不再出现「完整历史暂不可用」，过程流照常实时更新；③不再出现成对的 `Edit Generating…` 与步数翻倍。
+
 > [← 返回功能索引](../index.md)

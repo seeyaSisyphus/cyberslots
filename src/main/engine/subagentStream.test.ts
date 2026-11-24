@@ -316,6 +316,34 @@ describe('subagentStream 环形窗口与修补', () => {
     expect(stream.patchTool('nope', { ok: true })).toBe(false);
     expect(frames).toHaveLength(n);
   });
+
+  it('★ patchTool 原地富化 tool_call 的 text/input/toolKind/toolName（保 seq、不新增重复条目、不误命中 tool_result）', () => {
+    const { stream, entries } = makeStream();
+    stream.pushToolResult({ toolCallId: 'tc-res-first', output: 'orphan', ok: true });
+    expect(stream.patchTool('tc-res-first', { text: 'should-not-hit' })).toBe(false);
+
+    stream.pushToolCall({ toolCallId: 'tc-1', toolName: 'Bash', text: 'Bash', input: '', toolKind: 'other' });
+    const seqBefore = stream.transcript.find((e) => e.toolCallId === 'tc-1')!.seq;
+    expect(
+      stream.patchTool('tc-1', {
+        text: 'git diff',
+        input: '{"command":"git diff"}',
+        toolKind: 'execute',
+        toolName: 'Bash',
+      }),
+    ).toBe(true);
+    const matches = stream.transcript.filter((e) => e.toolCallId === 'tc-1');
+    expect(matches).toHaveLength(1);
+    expect(matches[0]).toMatchObject({
+      seq: seqBefore,
+      kind: 'tool_call',
+      text: 'git diff',
+      input: '{"command":"git diff"}',
+      toolKind: 'execute',
+      toolName: 'Bash',
+    });
+    expect(entries().at(-1)).toMatchObject({ seq: seqBefore, text: 'git diff', toolKind: 'execute' });
+  });
 });
 
 describe('subagentStream 去截断（2026-09-23）', () => {

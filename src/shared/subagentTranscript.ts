@@ -694,6 +694,52 @@ export function buildTranscriptMessages(
                 : e.output == null && opts?.closed === true
                   ? 'canceled'
                   : 'in_progress';
+        const existingAt = e.toolCallId ? toolAt.get(e.toolCallId) : undefined;
+        if (existingAt != null) {
+          // 同一 toolCallId 多次下发 tool_call（如 KAP 先发裸名再发 enriched 参数，
+          // 或历史落盘重复条目）：就地合并进原卡而非另起重复卡，避免覆写 toolAt 后
+          // 把前一条永久遗留成 in_progress 并使步数翻倍。
+          const prev = out[existingAt]!;
+          const prevTerminal = prev.status === 'completed' || prev.status === 'failed' || prev.status === 'canceled';
+          const nextTerminal = status === 'completed' || status === 'failed' || status === 'canceled';
+          const nextTitle = legacy?.text ?? (e.text?.trim() ? titleOf(e) : undefined);
+          const prevIsBareName =
+            prev.title !== undefined &&
+            prev.toolName !== undefined &&
+            prev.title.toLowerCase() === prev.toolName.toLowerCase();
+          const incomingName = e.toolName ?? legacy?.toolName;
+          const mergedToolName = incomingName ?? prev.toolName ?? e.text;
+          const nextIsBareName =
+            nextTitle !== undefined &&
+            mergedToolName !== undefined &&
+            nextTitle.toLowerCase() === mergedToolName.toLowerCase();
+          const mergedTitle =
+            nextTitle && (!prev.title || prev.title === 'tool' || prevIsBareName || !nextIsBareName)
+              ? nextTitle
+              : prev.title;
+          const incomingKind = e.toolKind ?? legacy?.toolKind;
+          const mergedKind =
+            incomingKind && incomingKind !== 'other'
+              ? incomingKind
+              : prev.toolKind && prev.toolKind !== 'other'
+                ? prev.toolKind
+                : (incomingKind ?? 'other');
+          const mergedStatus = nextTerminal ? status : prevTerminal ? prev.status : status;
+          const mergedText =
+            e.output ?? (prevTerminal ? (prev.content?.text || e.input) : e.input || prev.content?.text);
+          out[existingAt] = {
+            ...prev,
+            title: mergedTitle ?? prev.title,
+            toolName: mergedToolName,
+            toolKind: mergedKind,
+            status: mergedStatus,
+            content: mergedText !== undefined ? { text: mergedText } : prev.content,
+          };
+          openKind = undefined;
+          openAt = -1;
+          continue;
+        }
+        if (e.toolCallId) toolAt.set(e.toolCallId, out.length);
         out.push({
           id,
           turnId: 0,

@@ -153,6 +153,7 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
       hideUndo: true,
       busy: !closed,
       foldLongBody: true,
+      activityWindowTailOnly: true,
       onCopyUserPrompt: (text) => {
         // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined）。
         void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));

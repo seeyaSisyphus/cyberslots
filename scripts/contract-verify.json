@@ -3077,6 +3077,31 @@
         "mobile/src/components/SwarmPill.tsx",
         "src/renderer/src/components/SwarmRail.tsx"
       ]
+    },
+    "669": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.workflowTranscript.test.ts",
+        "src/renderer/src/components/WorkflowCard.execModal.test.tsx",
+        "mobile/src/components/TurnParts.taskProgress.test.tsx"
+      ],
+      "owner": [
+        "src/shared/domain/session.ts",
+        "src/main/engine/session/sessionPersistenceHelpers.ts",
+        "src/renderer/src/components/ExecTranscriptModalHost.tsx",
+        "mobile/src/components/useTranscriptSheetPoll.ts"
+      ]
+    },
+    "670": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/SubagentTranscript.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/ActivityGroup.tsx",
+        "mobile/src/components/StreamItems.tsx",
+        "mobile/src/components/streamContext.ts"
+      ]
     }
   }
 }

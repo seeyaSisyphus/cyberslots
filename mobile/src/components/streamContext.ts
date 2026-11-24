@@ -54,6 +54,10 @@ export interface StreamRenderContext {
    *  false** —— 提问/回答是用户要连读的正文，不能因为长就加一次点击；阈值与折叠件见
    *  LongBodyMd（双端同阈值同口径）。 */
   foldLongBody?: boolean;
+  /** 仅允许流尾驻留的活动组（`holdOpen`）以活动窗展开；非流尾历史组强制折为摘要
+   *  （子代理转录专用，与桌面 `TranscriptPane.liveToolsKey` 同口径：防止历史组内
+   *  因单条未收口 tool_call 残留多个 Exploring 活动窗）。主对话缺省 false。 */
+  activityWindowTailOnly?: boolean;
   /** 完整 tool_call 渲染槽位（由 SessionPage / SideChatOverlay / RaceLaneSheet 传入 TurnParts.renderToolStandalone，
    *  避免 StreamItems → TurnParts → SubagentTranscript → StreamPane → StreamItems 依赖环）。 */
   renderToolCall?: (msg: ToolCallMsg) => JSX.Element;
