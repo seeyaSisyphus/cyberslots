@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-25 追加（跨端会话搜索共享架构抽取 + 三端结果区收口 —— 仅标题单层直达 · 组头去占宽文字 · 归档搜索五缺陷修复，详见 [index.md](index.md) 同日条目与 [04-features/04-35-session-search.md](04-features/04-35-session-search.md) 的 4.35.10 小节 · 契约 227）**：用户提「**仅搜索标题时，对话标题占一行、搜索结果的标题又占一行，重复了**」「**对话行右侧 hover 后的展开/收起文字不需要吧，文字还占据那么大位置**」「**这么多对话搜索，手机端也有，组件是复用的吗 / 架构上也要好好设计下**」，并列出归档搜索五条实机缺陷。用户裁定 `All` / `Messages only` 模式不动，只收拢 `Titles only`。
+> - **① 判据**：**功能设计遗漏（三处）** —— 同一检索面手写三套 UI（阶段 / 折叠 / 计数散落三处，归档页因此独自写出双 loading、旧结果残留、筛选钮漏接 `onClick`）；`Titles only` 只规划了过滤没规划呈现（同一标题同卡渲染两遍、键盘要停两次）；组头右侧动作文字用 `opacity-0` 占位而非隐藏（永久吃掉 ~90–120px）。
+> - **② 共享层**：新增 `src/shared/searchModel.ts`（`resolveSearchPanelPhase` / `isSearchGroupFoldable` / `shouldRenderSearchHitChildren` / `buildSearchNavItems` / `resolveVisibleMatchesCount`）；`useSessionSearchController` 升级出 `phase` / `quietRefreshing` / `visibleMatchesCount` / 内置折叠态 / `quiet` 对账；新增 `SearchFilterTabsView` / `SearchHitListView` / `SearchSessionCardView` + 双端薄包装器，注册表 21 → 24 条。
+> - **③ 三端**：桌面全局「仅标题」单层直达行 + 底栏会话数 + 组头去文字；归档页修齐五缺陷（唯一居中 loading 遮蔽旧结果、搜索态 14px 引擎图标与 `pl-6` 子行、整行折叠 + 悬停 `↗` 直达 + 批量态优先勾选、回车重搜清屏 / 范围对账静默、筛选胶囊接 `onChange` 且支持 `Tab`）；手机端「仅标题」单层卡片，`renderSession` 滑动手势与返场快照不变。
+> - **④ 验证**：`npm run typecheck` 四配置 0 错误且门禁链全过（`check-reuse` 3335 文件 / R7 24 个在册）；`oxlint` 0 warning / 0 error；定向 **42 文件 / 97 套件 / 239 例全绿**。按契约 417 **未跑全量**；真机待用户实测。
+> - **行为口诀**：**「一个会话只出现一次标题 —— 仅标题就是单层直达行；组头的展开语义交给左侧箭头；搜索规则一份纯函数、一套积木，端内只留外壳」**。
+>
+> 最后更新：2026-11-25（**跨端会话搜索共享架构抽取 + 三端结果区收口** —— `@shared/searchModel` + 控制器升级 + `shared-ui` 三枚积木（注册表 24 条）· 仅标题单层直达 / 组头去占宽文字 / 归档搜索五缺陷修复 · 契约 227；定向 239 例全绿，真机待用户实测）
+
 > 🆕 **2026-11-25 追加（赛马赛程电路节点标签英文单行不折行 —— `whitespace-nowrap` 按簇中心单行 · 簇宽与回环弧几何不动，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的 2026-11-25 单行小节 · 契约 667）**：用户附英文界面赛马赛程状态栏截图问「**英文版赛马状态栏，规划和反驳不用分行吧？**」。
 > - **① 判据** —— **呈现层排版规范缺失（设计遗漏收口，非纯代码 bug）**：节点簇宽度固定 `w-16`（64px，同时决定圆圈中心 `i × S + 32px` 与修复回环弧 `LOOP_LEFT` / `LOOP_WIDTH`，见契约 665），标签 `<span>` 只规划了字号 / 配色 / 状态，从未规划「超 64px 的英文标签在簇内怎么摆」—— 中文 2–4 字装得下，`Dual planning` / `Triple planning` / `Cross-rebuttal` 在空格与连字符处折行。
 > - **② 标签强制单行（`src/renderer/src/components/race/RaceCircuit.tsx`）** —— 节点标签补 `whitespace-nowrap`，字号与三档状态配色不变；**不改簇宽**（那会推翻连线与弧线几何），长英文按簇中心向两侧留白溢出。回环轮次标注本就单行，电路上文字口径自此统一。

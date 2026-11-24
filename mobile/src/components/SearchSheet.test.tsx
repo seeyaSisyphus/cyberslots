@@ -392,10 +392,20 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
     // 仅标题模式下只有 s-mobile-1 命中了标题，s-mobile-2 应当被过滤隐藏
     expect(container.textContent).toContain('移动端搜索体验升级');
     expect(container.textContent).not.toContain('重构通知中心气泡');
-    // 仅标题模式下所有分组都不可折叠：头部恢复「打开对话」语义（无 aria-expanded）
+    // 仅标题模式为单层平铺圆角卡：无「标题匹配」子行、无「N 处匹配」角标、无折叠语义，点击卡片直接打开会话
+    expect(container.textContent).not.toContain('标题匹配');
+    expect(container.textContent).not.toContain('处匹配');
     const titlesModeHeader = findAnyGroupHeader(container, '移动端搜索体验升级')!;
+    expect(titlesModeHeader.className).toContain('rounded-2xl');
     expect(titlesModeHeader.hasAttribute('aria-expanded')).toBe(false);
     expect(titlesModeHeader.getAttribute('aria-label')).toContain('打开对话');
+
+    await act(async () => {
+      titlesModeHeader.click();
+    });
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(onSelect).toHaveBeenLastCalledWith('s-mobile-1', undefined);
+    expect(onClose).toHaveBeenCalledTimes(1);
 
     // 找到 "仅消息" 按钮并点击
     const msgFilterBtn = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -407,17 +417,28 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
       msgFilterBtn!.click();
     });
 
-    // 此时两个会话都有消息命中，但标题匹配标签不显示
+    // 此时两个会话都有消息命中，标题匹配标签不显示，且 s-mobile-1 仅统计正文命中数（1 处匹配）
     expect(container.textContent).toContain('重构通知中心气泡');
     expect(container.textContent).not.toContain('标题匹配');
+    expect(container.textContent).toContain('移动端需要无硬线设计');
+    expect(container.textContent).not.toContain('2 处匹配');
+    expect(container.textContent).toContain('1 处匹配');
   });
 
-  it('archivedOnly 模式使用归档会话并携带 sessionIds 限定搜索范围', async () => {
+  it('archivedOnly 模式使用归档会话并携带 sessionIds 限定搜索范围，全模式均走 renderSession 包装', async () => {
     useRemoteStore.setState({ sessions: [], archivedSessions: mockSessions });
     const onClose = vi.fn();
     const onSelect = vi.fn();
     const { container } = await mount(
-      <SearchSheet open onClose={onClose} onSelectSession={onSelect} archivedOnly />,
+      <SearchSheet
+        open
+        onClose={onClose}
+        onSelectSession={onSelect}
+        archivedOnly
+        renderSession={(sess, content) => (
+          <div data-archived-wrap={sess.id}>{content}</div>
+        )}
+      />,
     );
     const input = container.querySelector('input')!;
 
@@ -431,9 +452,73 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
       limit: 100,
       sessionIds: ['s-mobile-1', 's-mobile-2'],
     });
-    // 空输入态最近列表与结果卡片都来自归档投影。
+    // 空输入态最近列表与结果卡片都来自归档投影，且 all/titles/messages 三种过滤模式下都被 renderSession 包装。
     expect(container.textContent).toContain('移动端搜索体验升级');
     expect(container.textContent).toContain('重构通知中心气泡');
+    expect(container.querySelector('[data-archived-wrap="s-mobile-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-archived-wrap="s-mobile-2"]')).not.toBeNull();
+
+    const titleFilterBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('仅标题'),
+    )!;
+    await act(async () => {
+      titleFilterBtn.click();
+    });
+    expect(container.querySelector('[data-archived-wrap="s-mobile-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-archived-wrap="s-mobile-2"]')).toBeNull();
+    expect(container.textContent).not.toContain('标题匹配');
+    expect(container.textContent).not.toContain('处匹配');
+
+    const msgFilterBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('仅消息'),
+    )!;
+    await act(async () => {
+      msgFilterBtn.click();
+    });
+    expect(container.querySelector('[data-archived-wrap="s-mobile-1"]')).not.toBeNull();
+    expect(container.querySelector('[data-archived-wrap="s-mobile-2"]')).not.toBeNull();
+  });
+
+  it('加载中阶段隐藏旧结果与计数角标，仅展示 loading 指示器', async () => {
+    let resolveSearch!: (hits: SearchHit[]) => void;
+    vi.spyOn(client, 'call').mockImplementation(
+      async (method: string) => {
+        if (method === 'session.search') {
+          return new Promise<SearchHit[]>((resolve) => {
+            resolveSearch = resolve;
+          });
+        }
+        return [];
+      },
+    );
+
+    const { container } = await mount(
+      <SearchSheet open onClose={vi.fn()} onSelectSession={vi.fn()} />,
+    );
+    const input = container.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, '搜索');
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).toContain(t('searchSearching'));
+    expect(container.textContent).not.toContain(t('searchRecent'));
+    const filterBtns = Array.from(container.querySelectorAll('button')).filter((b) =>
+      ['全部', '仅标题', '仅消息'].some((label) => b.textContent?.includes(label)),
+    );
+    filterBtns.forEach((btn) => {
+      expect(btn.querySelector('span.rounded-md')).toBeNull();
+    });
+
+    await act(async () => {
+      resolveSearch([{ sessionId: 's-mobile-1', kind: 'title', snippet: '移动端搜索体验升级' }]);
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    });
+
+    expect(container.textContent).not.toContain(t('searchSearching'));
+    expect(container.textContent).toContain('移动端搜索体验升级');
   });
 
   it('过滤标签与计数字标严格遵循圆角规范（rounded-xl 与 rounded-md，严禁 rounded-full）', async () => {

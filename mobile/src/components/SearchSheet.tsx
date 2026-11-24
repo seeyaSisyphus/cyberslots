@@ -13,16 +13,11 @@
 
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  ChevronDown,
-  ChevronRight,
   Clock,
   CornerDownLeft,
-  FileText,
   FolderGit2,
   MessageSquare,
   Search,
-  Sparkles,
-  User,
   X,
 } from 'lucide-react';
 
@@ -40,13 +35,12 @@ import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/session
 import { mergeSessionUniverse, raceFamilyUniverse } from './sessionTree';
 import { raceHostSignals } from './RaceStatusPill';
 import { baseName as pathBaseName } from '@shared/format';
-import {
-  aggregateSessionHits,
-  useSessionSearchController,
-} from '@shared-ui/hooks/useSessionSearchController';
-import { canAdoptMobileSearch, pruneSearchHitsByScope } from '@shared/searchReturn';
+import { useSessionSearchController } from '@shared-ui/hooks/useSessionSearchController';
+import { canAdoptMobileSearch } from '@shared/searchReturn';
 import { useSearchReturnStore } from '../services/searchReturn';
-import { HighlightText } from './HighlightText';
+import { SearchFilterTabs } from './SearchFilterTabs';
+import { SearchHitList } from './SearchHitList';
+import { SearchSessionCard } from './SearchSessionCard';
 
 /** 水合竞态兜底：数组字段缺失时返回稳定引用，避免 useSyncExternalStore 无限重渲染。 */
 const EMPTY_ARR: never[] = [];
@@ -85,8 +79,16 @@ export function SearchSheet({
   const digests = useRemoteStore((s) => s.digests);
   const xagentLiveSignals = useMobileXAgentStore((s) => s.parentSignals);
 
-  // 折叠的会话分组：一个会话命中太多条时点标题收起，命中数角标保持可见
-  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set(initialReturn?.collapsedGroups));
+  // 会话字典与搜索作用域（随可见/归档范围变化自动裁剪已消失会话）
+  const { sessionMap, scopeSessionIds } = useMemo(() => {
+    const map = new Map<string, SessionSummary>();
+    const ids = new Set<string>();
+    for (const s of sessions) {
+      map.set(s.id, s);
+      ids.add(s.id);
+    }
+    return { sessionMap: map, scopeSessionIds: ids };
+  }, [sessions]);
 
   const executeSearch = useCallback(
     async (q: string): Promise<SearchHit[]> => {
@@ -121,6 +123,12 @@ export function SearchSheet({
     rawHits,
     searching,
     stale,
+    phase,
+    groups,
+    counts,
+    collapsedGroups,
+    toggleGroupCollapsed,
+    clearCollapsedGroups,
     invalidate,
     handleInputChange,
     submitSearch,
@@ -131,9 +139,10 @@ export function SearchSheet({
     initialCommittedQuery: initialReturn?.committedQuery,
     initialFilterMode: initialReturn?.filterMode,
     initialRawHits: initialReturn?.rawHits,
+    initialCollapsedGroups: initialReturn?.collapsedGroups,
+    scopeSessionIds,
+    filterHitsByMode: true,
     onQueryChange,
-    onClearCommitted: () => setCollapsedGroups(new Set()),
-    onCommitSubmit: () => setCollapsedGroups(new Set()),
   });
 
   const inputRef = useRef<HTMLInputElement>(null);
@@ -170,38 +179,16 @@ export function SearchSheet({
         useSearchReturnStore.getState().set(null);
         scrollRestoreRef.current = null;
         clearSearch({ resetFilterMode: true });
-        setCollapsedGroups(new Set());
+        clearCollapsedGroups();
       }
     }
-  }, [open, invalidate, clearSearch]);
+  }, [open, invalidate, clearSearch, clearCollapsedGroups]);
 
   // 回车提交：输入 trim 后与已提交词不同才发起搜索；相同则按现状处理（当前无选中项语义 → no-op）
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
     if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
     submitSearch();
   };
-
-  // 会话字典
-  const sessionMap = useMemo(() => {
-    const map = new Map<string, SessionSummary>();
-    for (const s of sessions) {
-      map.set(s.id, s);
-    }
-    return map;
-  }, [sessions]);
-
-  // 聚合逻辑
-  const { groups, counts } = useMemo(() => {
-    const scoped = pruneSearchHitsByScope(rawHits, new Set(sessionMap.keys()));
-    const aggregated = aggregateSessionHits(scoped, filterMode);
-    return {
-      groups: aggregated.groups.map((g) => ({
-        ...g,
-        session: sessionMap.get(g.sessionId),
-      })),
-      counts: aggregated.counts,
-    };
-  }, [rawHits, sessionMap, filterMode]);
 
   useLayoutEffect(() => {
     if (!open || scrollRestoreRef.current === null || groups.length === 0) return;
@@ -253,17 +240,9 @@ export function SearchSheet({
     onClose();
   };
 
-  // 分组头部专用：点击只折叠/展开，不再跳转会话（按用户「点击标题折叠」需求的取舍——
-  // 折叠态下头部已无其它可点区域，保留跳转会产生「点标题到底跳还是折叠」的歧义）；
-  // 展开后点任意命中行仍经 handlePick 直达对应消息，行为不变。
-  const toggleGroupCollapsed = (sessionId: string): void => {
+  const handleToggleGroupCollapsed = (sessionId: string): void => {
     haptics.impact('light');
-    setCollapsedGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(sessionId)) next.delete(sessionId);
-      else next.add(sessionId);
-      return next;
-    });
+    toggleGroupCollapsed(sessionId);
   };
 
   return (
@@ -298,7 +277,7 @@ export function SearchSheet({
               type="button"
               onClick={() => {
                 clearSearch();
-                setCollapsedGroups(new Set());
+                clearCollapsedGroups();
                 inputRef.current?.focus();
               }}
               className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-ink/10 text-ink-soft active:scale-90"
@@ -322,69 +301,12 @@ export function SearchSheet({
       </div>
 
       {/* ── 次顶部分类胶囊栏 ── */}
-      <div className="flex shrink-0 items-center gap-1.5 px-4 pb-2.5 pt-0.5">
-        <button
-          type="button"
-          onClick={() => {
-            haptics.impact('light');
-            setFilterMode('all');
-          }}
-          className={`flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
-            filterMode === 'all'
-              ? 'bg-accent/15 text-accent shadow-sm'
-              : 'bg-bg-panel/50 text-ink-soft'
-          }`}
-        >
-          <span>{t('searchAll')}</span>
-          {committedQuery && counts.all > 0 && (
-            <span className="rounded-md bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
-              {counts.all}
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            haptics.impact('light');
-            setFilterMode('titles');
-          }}
-          className={`flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
-            filterMode === 'titles'
-              ? 'bg-accent/15 text-accent shadow-sm'
-              : 'bg-bg-panel/50 text-ink-soft'
-          }`}
-        >
-          <FileText size={12} className="self-center" />
-          <span>{t('searchTitlesOnly')}</span>
-          {committedQuery && counts.titles > 0 && (
-            <span className="rounded-md bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
-              {counts.titles}
-            </span>
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={() => {
-            haptics.impact('light');
-            setFilterMode('messages');
-          }}
-          className={`flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
-            filterMode === 'messages'
-              ? 'bg-accent/15 text-accent shadow-sm'
-              : 'bg-bg-panel/50 text-ink-soft'
-          }`}
-        >
-          <MessageSquare size={12} className="self-center" />
-          <span>{t('searchMessagesOnly')}</span>
-          {committedQuery && counts.messages > 0 && (
-            <span className="rounded-md bg-bg/80 px-2 py-0.2 text-[10px] tabular-nums text-ink-faint">
-              {counts.messages}
-            </span>
-          )}
-        </button>
-      </div>
+      <SearchFilterTabs
+        activeMode={filterMode}
+        counts={counts}
+        showCounts={Boolean(committedQuery) && phase !== 'loading'}
+        onChange={setFilterMode}
+      />
 
       {/* ── 内容列表区（去嵌套框，纯净呼吸） ── */}
       <div
@@ -395,7 +317,7 @@ export function SearchSheet({
         }}
       >
         {/* 脏态提示：输入未提交的新词，当前展示的内容属于旧搜索词/未提交态 */}
-        {stale && (
+        {stale && phase !== 'loading' && (
           <div className="flex items-center justify-center gap-1.5 py-1 text-[11.5px] text-ink-faint">
             <CornerDownLeft size={12} className="self-center" />
             <span>{t('searchPressEnter')}</span>
@@ -403,7 +325,7 @@ export function SearchSheet({
         )}
 
         {/* 1. 空输入状态：最近活跃会话（以已提交词为准，输入未提交的新词不打断；脏态微暗） */}
-        {!committedQuery && (
+        {phase === 'idle' && (
           <div className={stale ? 'space-y-2 pt-1 opacity-55 transition-opacity' : 'space-y-2 pt-1'}>
             <div className="flex items-center px-3 text-xs font-medium text-ink-soft">
               <div className="flex items-center gap-2.5">
@@ -451,7 +373,7 @@ export function SearchSheet({
         )}
 
         {/* 2. 搜索中占位 */}
-        {searching && committedQuery && (
+        {phase === 'loading' && (
           <div className="flex flex-col items-center justify-center gap-2.5 py-20">
             <BrandSpinner size={22} color="var(--brand-star)" />
             <span className="text-xs text-ink-soft">{t('searchSearching')}</span>
@@ -459,7 +381,7 @@ export function SearchSheet({
         )}
 
         {/* 3. 搜索无结果（脏态同步微暗） */}
-        {!searching && committedQuery && groups.length === 0 && (
+        {phase === 'empty' && (
           <div className={`flex flex-col items-center justify-center gap-2 py-20 text-center${stale ? ' opacity-55 transition-opacity' : ''}`}>
             <div className="flex h-12 w-12 items-center justify-center rounded-full bg-bg-panel text-ink-faint">
               <Search size={20} />
@@ -470,121 +392,39 @@ export function SearchSheet({
         )}
 
         {/* 4. 搜索结果呈现：按会话智能聚合的大圆角卡片（脏态微暗，滚动与点按保持可用） */}
-        {!searching && committedQuery && groups.length > 0 && (
+        {phase === 'results' && (
           <div className={stale ? 'space-y-2.5 opacity-55 transition-opacity' : 'space-y-2.5 transition-opacity'}>
             {groups.map((group) => {
-              const sess = group.session;
+              const sess = sessionMap.get(group.sessionId);
               const title = sess?.title || group.titleHit?.snippet || 'Untitled';
               const engine = sess?.engine || 'codex';
 
-              // 只有折叠真能收起正文命中行时才给头部折叠语义；否则（典型是仅标题命中）
-              // 头部回归最自然的「点标题进对话」，与「标题匹配」行同语义。
-              const foldable = filterMode !== 'titles' && group.contentHits.length > 0;
-              const collapsed = foldable && collapsedGroups.has(group.sessionId);
-
               const content = (
-                <div
-                  key={group.sessionId}
-                  className="rounded-2xl bg-bg-panel/70 p-3.5 space-y-2 transition"
+                <SearchSessionCard
+                  sessionId={group.sessionId}
+                  title={title}
+                  engine={engine}
+                  query={committedQuery}
+                  filterMode={filterMode}
+                  totalMatches={group.totalMatches}
+                  contentHitsCount={group.contentHits.length}
+                  hasTitleHit={Boolean(group.titleHit)}
+                  collapsed={collapsedGroups.has(group.sessionId)}
+                  onToggleCollapse={() => handleToggleGroupCollapsed(group.sessionId)}
+                  onOpenSession={() => handlePick(group.sessionId)}
+                  timeText={sess ? timeAgo(sess.updatedAt, useI18nStore.getState().locale) : undefined}
                 >
-                  {/* 会话头：可折叠分组点击折叠/展开命中列表（折叠态仍展示「N 处匹配」角标）；
-                      不可折叠分组（折叠收不起任何正文行）恢复「点标题进对话」的既有语义。
-                      展开后点任意命中行依旧直达对应消息。 */}
-                  <button
-                    type="button"
-                    onClick={() => (foldable ? toggleGroupCollapsed(group.sessionId) : handlePick(group.sessionId))}
-                    aria-expanded={foldable ? !collapsed : undefined}
-                    aria-label={
-                      foldable
-                        ? `${title}${t('punctColon')}${collapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`
-                        : `${title}${t('punctColon')}${t('searchGroupOpen')}`
-                    }
-                    className="flex w-full items-center justify-between text-left active:opacity-70"
-                  >
-                    <div className="flex min-w-0 flex-1 items-center gap-2">
-                      {foldable &&
-                        (collapsed ? (
-                          <ChevronRight size={14} className="shrink-0 self-center text-ink-faint transition-transform" />
-                        ) : (
-                          <ChevronDown size={14} className="shrink-0 self-center text-ink-faint transition-transform" />
-                        ))}
-                      <EngineIcon engine={engine} size={14} className="shrink-0 self-center text-ink-faint" />
-                      <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">
-                        <HighlightText text={title} query={committedQuery} />
-                      </span>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-2 pl-2">
-                      {sess && (
-                        <span className="text-[10.5px] tabular-nums text-ink-faint">
-                          {timeAgo(sess.updatedAt, useI18nStore.getState().locale)}
-                        </span>
-                      )}
-                      <span className="rounded-md bg-bg/80 px-2 py-0.5 text-[10px] font-medium text-ink-soft">
-                        {group.totalMatches} {t('searchMatchesCount')}
-                      </span>
-                    </div>
-                  </button>
-
-                  {/* 命中详情条目：折叠时整块不渲染（标题命中行 + 正文命中行） */}
-                  {!collapsed && (
-                    <div className="space-y-1.5 pt-0.5">
-                      {/* 标题匹配 */}
-                      {filterMode !== 'messages' && group.titleHit && (
-                        <button
-                          type="button"
-                          onClick={() => handlePick(group.sessionId)}
-                          className="flex w-full items-center justify-between rounded-xl bg-bg/80 px-2.5 py-2 text-left transition active:scale-[0.99]"
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            <span className="shrink-0 rounded-md bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                              {t('searchTitleMatch')}
-                            </span>
-                            <span className="min-w-0 flex-1 truncate text-xs text-ink-soft">
-                              <HighlightText text={title} query={committedQuery} />
-                            </span>
-                          </div>
-                        </button>
-                      )}
-
-                      {/* 正文消息命中 */}
-                      {filterMode !== 'titles' &&
-                        group.contentHits.map((hit, idx) => {
-                          const isUser = hit.msgKind === 'user';
-
-                          return (
-                            <button
-                              key={`${group.sessionId}-${hit.messageId || idx}`}
-                              type="button"
-                              onClick={() => handlePick(group.sessionId, hit.messageId)}
-                              className="flex w-full flex-col gap-1 rounded-xl bg-bg/80 px-2.5 py-2 text-left transition active:scale-[0.99]"
-                            >
-                              <div className="flex items-center justify-between">
-                                <span
-                                  className={`flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                                    isUser
-                                      ? 'bg-accent/15 text-accent'
-                                      : 'bg-bg-panel text-ink-soft'
-                                  }`}
-                                >
-                                  {isUser ? (
-                                    <User size={10} className="self-center" />
-                                  ) : (
-                                    <Sparkles size={10} className="self-center" />
-                                  )}
-                                  <span>{isUser ? t('searchSenderUser') : t('searchSenderAssistant')}</span>
-                                </span>
-                              </div>
-
-                              <div className="line-clamp-2 text-xs leading-relaxed text-ink-soft">
-                                <HighlightText text={hit.snippet} query={committedQuery} />
-                              </div>
-                            </button>
-                          );
-                        })}
-                      </div>
-                  )}
-                </div>
+                  <SearchHitList
+                    sessionId={group.sessionId}
+                    titleText={title}
+                    titleHit={group.titleHit}
+                    contentHits={group.contentHits}
+                    query={committedQuery}
+                    filterMode={filterMode}
+                    onSelectTitle={() => handlePick(group.sessionId)}
+                    onSelectContent={(hit) => handlePick(group.sessionId, hit.messageId)}
+                  />
+                </SearchSessionCard>
               );
               return (
                 <Fragment key={group.sessionId}>

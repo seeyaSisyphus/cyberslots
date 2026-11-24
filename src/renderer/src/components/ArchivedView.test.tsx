@@ -318,11 +318,11 @@ describe('ArchivedView', () => {
       expect(row.querySelector('button[aria-expanded]')).toBeNull();
       // 命中数退化为静态角标，仍然可见。
       const badge = [...row.querySelectorAll<HTMLSpanElement>('span')].find(
-        (el) => el.className.includes('rounded-full') && el.textContent?.trim() === '1',
+        (el) => el.className.includes('rounded-full') && el.textContent?.trim() === '1 处匹配',
       );
       expect(badge).toBeDefined();
 
-      // 「仅标题」模式下不存在正文命中 → 所有行都退化为静态角标。
+      // 「仅标题」模式下不存在正文命中 → 单行平铺展示，隐藏「标题匹配」子行与计数角标。
       const modeBtn = (label: string): HTMLButtonElement | undefined =>
         [...document.body.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
           (b.textContent ?? '').trim().startsWith(label),
@@ -330,7 +330,10 @@ describe('ArchivedView', () => {
       await act(async () => {
         modeBtn('仅标题')!.click();
       });
+      const titlesRow = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
       expect(document.body.querySelector('[data-session-id] button[aria-expanded]')).toBeNull();
+      expect(titlesRow.textContent).not.toContain('标题匹配');
+      expect(titlesRow.textContent).not.toContain('处匹配');
       await act(async () => {
         modeBtn('全部')!.click();
       });
@@ -347,13 +350,14 @@ describe('ArchivedView', () => {
       expect(useChatStore.getState().activeSessionId).toBe('s-1');
       expect(useChatStore.getState().archivedOpen).toBe(false);
 
-      // 会话行本体点击仍是「打开会话」：降级只改角标形态，不动既有交互。
+      // 会话行头部点击仍是「打开会话」：非折叠行点击头部直达打开，不动既有交互。
       await act(async () => {
         useChatStore.setState({ archivedOpen: true, activeSessionId: null });
       });
       const rowAgain = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
+      const headerBtn = rowAgain.querySelector<HTMLButtonElement>('button')!;
       await act(async () => {
-        rowAgain.click();
+        headerBtn.click();
       });
       expect(useChatStore.getState().activeSessionId).toBe('s-1');
     } finally {
@@ -745,5 +749,202 @@ describe('ArchivedView', () => {
       showMoreBtn.click();
     });
     expect(document.body.querySelectorAll('[data-session-id]').length).toBe(60);
+  });
+
+  it('filters results when clicking inline tabs and cycles filter mode via Tab key', async () => {
+    await mount(<ArchivedView />);
+    const input = document.body.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, 'needle');
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+
+    const tabBtn = (label: string): HTMLButtonElement =>
+      [...document.body.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+        (b.textContent ?? '').trim().startsWith(label),
+      )!;
+
+    // 全部模式：s-1 与 s-2 均可见，且全部标签处于激活态
+    expect(tabBtn('全部').className).toContain('text-accent');
+    expect(tabBtn('全部').textContent).toContain('3');
+    expect(tabBtn('仅标题').textContent).toContain('1');
+    expect(tabBtn('仅消息').textContent).toContain('2');
+    expect(document.body.querySelector('[data-session-id="s-1"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-session-id="s-2"]')).not.toBeNull();
+
+    // 点击「仅标题」：激活态切换，仅保留有标题命中的 s-1，无标题匹配子行与处匹配角标
+    await act(async () => {
+      tabBtn('仅标题').click();
+    });
+    expect(tabBtn('仅标题').className).toContain('text-accent');
+    expect(tabBtn('全部').className).not.toContain('text-accent');
+    expect(document.body.querySelector('[data-session-id="s-1"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-session-id="s-2"]')).toBeNull();
+    const s1TitleRow = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
+    expect(s1TitleRow.textContent).not.toContain('标题匹配');
+    expect(s1TitleRow.textContent).not.toContain('处匹配');
+    expect(s1TitleRow.querySelector('button[aria-expanded]')).toBeNull();
+
+    // 「仅标题」卡片头部点击直接打开会话
+    await act(async () => {
+      s1TitleRow.querySelector<HTMLButtonElement>('button')!.click();
+    });
+    expect(useChatStore.getState().activeSessionId).toBe('s-1');
+    expect(useChatStore.getState().archivedOpen).toBe(false);
+
+    // 重开后按 Tab 循环切换：仅标题 → 仅消息（输入法组合态下 Tab 不切换）
+    await act(async () => {
+      useChatStore.setState({ archivedOpen: true, activeSessionId: null });
+    });
+    const inputAfter = document.body.querySelector('input')!;
+    await act(async () => {
+      const composingEvt = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true });
+      Object.defineProperty(composingEvt, 'isComposing', { value: true });
+      inputAfter.dispatchEvent(composingEvt);
+    });
+    expect(tabBtn('仅标题').className).toContain('text-accent');
+
+    await act(async () => {
+      inputAfter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    });
+    expect(tabBtn('仅消息').className).toContain('text-accent');
+    expect(document.body.querySelector('[data-session-id="s-1"]')).not.toBeNull();
+    expect(document.body.querySelector('[data-session-id="s-2"]')).not.toBeNull();
+    const s1MsgCard = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
+    expect(s1MsgCard.textContent).toContain('1 处匹配');
+    expect(s1MsgCard.textContent).not.toContain('标题匹配');
+    expect(s1MsgCard.textContent).toContain('正文命中 needle 的上下文');
+
+    // 再按 Tab 回到「全部」
+    await act(async () => {
+      inputAfter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    });
+    expect(tabBtn('全部').className).toContain('text-accent');
+    expect(document.body.querySelector('[data-session-id="s-1"]')?.textContent).toContain('标题匹配');
+  });
+
+  it('hides previous results during loading, renders a single loading indicator, and shows stale hint only outside loading', async () => {
+    let resolveNext!: (hits: SearchHit[]) => void;
+    const searchMock = window.cyberslots.sessionSearch as unknown as Mock;
+
+    await mount(<ArchivedView />);
+    const input = document.body.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, 'needle');
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(document.body.textContent).toContain('正文命中 needle 的上下文');
+
+    // 输入未提交新词：出现脏态提示与 opacity-55 淡化
+    await act(async () => {
+      typeInput(input, 'needle2');
+    });
+    expect(document.body.textContent).toContain('按 Enter 检索');
+    const listWrap = document.body.querySelector<HTMLElement>('.overflow-y-auto')!;
+    expect(listWrap.className).toContain('opacity-55');
+
+    // 提交新搜索且处于挂起态：隐藏旧结果与脏态提示/输入转圈/假 0 计数，仅渲染一处居中加载态
+    searchMock.mockImplementationOnce(
+      () =>
+        new Promise<SearchHit[]>((resolve) => {
+          resolveNext = resolve;
+        }),
+    );
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+
+    expect(document.body.textContent).not.toContain('正文命中 needle 的上下文');
+    expect(document.body.textContent).not.toContain('按 Enter 检索');
+    expect(listWrap.className).not.toContain('opacity-55');
+    expect(document.body.textContent?.match(/正在检索归档会话…/g)).toHaveLength(1);
+    expect(input.parentElement!.querySelector('svg:not(.lucide)')).toBeNull();
+    const allTab = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      (b.textContent ?? '').trim().startsWith('全部'),
+    )!;
+    expect(allTab.textContent?.trim()).toBe('全部');
+
+    // 搜索完成：切回新结果
+    await act(async () => {
+      resolveNext([{ sessionId: 's-1', kind: 'content', messageId: 'm-9', snippet: '换词 needle2 命中', msgKind: 'text' }]);
+      await Promise.resolve();
+    });
+    expect(document.body.textContent).toContain('换词 needle2 命中');
+    expect(document.body.textContent).not.toContain('正在检索归档会话…');
+  });
+
+  it('uses compact card layout in search mode with hover-open action, flat position badge, and batch click selection', async () => {
+    const archiveSessionSpy = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ archiveSession: archiveSessionSpy });
+
+    await mount(<ArchivedView />);
+    const input = document.body.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, 'needle');
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+
+    // 搜索态取消 74px 引擎文本栏与 ml-[94px] 左侧留白
+    const s1Card = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
+    expect(s1Card.querySelector('.w-\\[74px\\]')).toBeNull();
+    expect(s1Card.querySelector('.ml-\\[94px\\]')).toBeNull();
+    expect(s1Card.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+
+    // 切换到「平铺」视图：搜索卡片内联显示 positionBadge
+    const flatBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button[aria-pressed]')].find((b) =>
+      b.textContent?.includes('平铺'),
+    )!;
+    await act(async () => {
+      flatBtn.click();
+    });
+    expect(document.body.querySelector('[data-session-id="s-1"] [data-position-badge="chat"]')).not.toBeNull();
+
+    // 悬浮「打开查看」按钮直接打开可折叠会话，不改变折叠态；还原按钮仍可用
+    const restoreBtn = document.body.querySelector<HTMLButtonElement>('[data-session-id="s-1"] button[aria-label="还原到侧栏"]')!;
+    await act(async () => {
+      restoreBtn.click();
+    });
+    expect(archiveSessionSpy).toHaveBeenCalledWith('s-1', false);
+
+    const openActionBtn = document.body.querySelector<HTMLButtonElement>('[data-session-id="s-1"] button[aria-label="打开查看"]')!;
+    expect(openActionBtn).not.toBeNull();
+    await act(async () => {
+      openActionBtn.click();
+    });
+    expect(useChatStore.getState().activeSessionId).toBe('s-1');
+    expect(useChatStore.getState().archivedOpen).toBe(false);
+
+    // 批量模式：点击搜索卡片任意头部（包括全部与仅标题模式）仅切换勾选态，不折叠、不打开会话
+    await act(async () => {
+      useChatStore.setState({ archivedOpen: true, activeSessionId: null });
+    });
+    await act(async () => {
+      document.body.querySelector<HTMLButtonElement>('button[aria-label="批量选择"]')!.click();
+    });
+    const cardHeaderAll = document.body.querySelector<HTMLButtonElement>('[data-session-id="s-1"] button[aria-expanded]')!;
+    await act(async () => {
+      cardHeaderAll.click();
+    });
+    expect(document.body.textContent).toContain('已选 1 项');
+    expect(cardHeaderAll.getAttribute('aria-expanded')).toBe('true');
+    expect(useChatStore.getState().activeSessionId).toBeNull();
+
+    const titlesTab = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      (b.textContent ?? '').trim().startsWith('仅标题'),
+    )!;
+    await act(async () => {
+      titlesTab.click();
+    });
+    const cardHeaderTitles = [...document.body.querySelectorAll<HTMLButtonElement>('[data-session-id="s-1"] button')].find(
+      (b) => !b.hasAttribute('aria-checked'),
+    )!;
+    await act(async () => {
+      cardHeaderTitles.click();
+    });
+    expect(document.body.textContent).toContain('已选 0 项');
+    expect(useChatStore.getState().activeSessionId).toBeNull();
   });
 });

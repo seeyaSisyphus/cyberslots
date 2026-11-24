@@ -12,17 +12,10 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronDown,
-  ChevronRight,
   Clock,
   CornerDownLeft,
-  FileText,
   FolderGit2,
-  MessageSquare,
   Search,
-  SlidersHorizontal,
-  Sparkles,
-  User,
   X,
 } from 'lucide-react';
 
@@ -30,7 +23,8 @@ import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { computeFamilyTimestamps, withDerivedFamilyNodes } from '@shared/sessionFamily';
 import { timeAgoLong } from '@shared/format';
-import { useSessionSearchController, type SessionSearchFilterMode } from '@shared-ui/hooks/useSessionSearchController';
+import { buildSearchNavItems, isSearchGroupFoldable, type SearchNavItem } from '@shared/searchModel';
+import { useSessionSearchController } from '@shared-ui/hooks/useSessionSearchController';
 import { useChatStore } from '../store/chatStore';
 import { useXAgentStore } from '../store/xagentStore';
 import { pathBaseName, worktreeDisplayRoot } from '../workspaceContext';
@@ -38,13 +32,13 @@ import { useT } from '../i18n';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import DialogFrame, { COLUMN_DIALOG_WIDTH } from './DialogFrame';
-import { HighlightText } from './HighlightText';
+import { SearchFilterTabs } from './SearchFilterTabs';
+import { SearchHitList } from './SearchHitList';
+import { SearchSessionCard } from './SearchSessionCard';
 import { Tip } from './Tip';
 import { canRestoreSearchReturn, clearSearchReturn, retainSearchReturn } from './searchReturn';
 
 let searchNonce = 0;
-
-type FilterMode = SessionSearchFilterMode;
 
 /** 会话聚合分组 */
 interface AggregatedSessionGroup {
@@ -56,72 +50,7 @@ interface AggregatedSessionGroup {
 }
 
 /** 扁平化可导航项（供键盘方向键上下定位） */
-interface SelectableHitItem {
-  key: string;
-  sessionId: string;
-  messageId?: string;
-  kind: 'title' | 'content' | 'group';
-  snippet: string;
-  msgKind?: string;
-  meta: SessionMeta;
-}
-
-/**
- * 分组是否真的可折叠：只有能收起至少一条正文命中行时，头部才值得做折叠开关；
- * 仅标题命中（或「仅标题」过滤）的分组头部应保持「打开对话」语义。
- */
-function isGroupFoldable(group: AggregatedSessionGroup, filterMode: FilterMode): boolean {
-  return filterMode !== 'titles' && group.contentHits.length > 0;
-}
-
-/**
- * 构建搜索结果的可导航项序列（纯函数）：
- * 每个分组头部恒为该分组首个可导航项；折叠分组只贡献头部本身，
- * 标题/正文命中一律不进序列，保证键盘游标永不落到不可见条目上。
- */
-function buildGroupedSelectableItems(
-  groups: AggregatedSessionGroup[],
-  filterMode: FilterMode,
-  collapsed: ReadonlySet<string>,
-): SelectableHitItem[] {
-  const items: SelectableHitItem[] = [];
-  for (const g of groups) {
-    items.push({
-      key: `group-${g.sessionId}`,
-      sessionId: g.sessionId,
-      kind: 'group',
-      snippet: g.meta.title,
-      meta: g.meta,
-    });
-    // 不可折叠的分组恒展开：陈旧折叠 id 不生效，保证渲染与导航序列一致
-    if (collapsed.has(g.sessionId) && isGroupFoldable(g, filterMode)) continue;
-
-    if (filterMode !== 'messages' && g.titleHit) {
-      items.push({
-        key: `title-${g.sessionId}`,
-        sessionId: g.sessionId,
-        kind: 'title',
-        snippet: g.meta.title,
-        meta: g.meta,
-      });
-    }
-    if (filterMode !== 'titles') {
-      for (let i = 0; i < g.contentHits.length; i++) {
-        const hit = g.contentHits[i]!;
-        items.push({
-          key: `content-${g.sessionId}-${hit.messageId ?? i}`,
-          sessionId: g.sessionId,
-          messageId: hit.messageId,
-          kind: 'content',
-          snippet: hit.snippet,
-          msgKind: hit.msgKind,
-          meta: g.meta,
-        });
-      }
-    }
-  }
-  return items;
-}
+type SelectableHitItem = SearchNavItem<AggregatedSessionGroup, SearchHit>;
 
 export default function GlobalSearchDialog({
   open,
@@ -132,17 +61,26 @@ export default function GlobalSearchDialog({
 }): JSX.Element | null {
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const xagentSignals = useXAgentStore((s) => s.parentSignals);
   const [cursor, setCursor] = useState(0);
   const preserveOnCloseRef = useRef(false);
   const restoreScrollTopRef = useRef<number | null>(null);
-  // 折叠态按 sessionId 记录：折叠的分组只保留头部，命中行整段隐藏
-  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set<string>());
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   // 自动落点标记：搜索词/过滤变化后把游标交给首条真实命中（分组头部只保留为可导航项），
   // 用户一旦主动移动游标（↑/↓ / hover / 点击头部）即清除，绝不和用户抢游标
   const autoCursorRef = useRef(true);
+
+  const sessionMap = useMemo(() => {
+    const map = new Map<string, SessionMeta>();
+    for (const s of sessions) {
+      map.set(s.id, s);
+    }
+    return map;
+  }, [sessions]);
+
+  const scopeSessionIds = useMemo(() => new Set(sessionMap.keys()), [sessionMap]);
 
   const {
     query,
@@ -150,21 +88,24 @@ export default function GlobalSearchDialog({
     filterMode,
     setFilterMode,
     cycleFilterMode,
-    rawHits,
     searching,
     stale,
+    phase,
     groups: hitGroups,
     counts,
+    visibleMatchesCount,
+    collapsedGroups,
+    toggleGroupCollapsed: toggleControllerGroupCollapsed,
+    clearCollapsedGroups,
     invalidate,
     handleInputChange,
     submitSearch,
     clearSearch,
   } = useSessionSearchController<SearchHit>({
     executeSearch: (q) => window.cyberslots.sessionSearch({ query: q, limit: 60 }),
-    onClearCommitted: () => setCollapsedGroups(new Set()),
+    scopeSessionIds,
+    filterHitsByMode: true,
   });
-  // trim 后的搜索词：折叠态与游标归零都以此为变化边界，避免尾部空格误清状态
-  const normalizedQuery = query.trim();
 
   // 弹窗打开时重置并自动聚焦
   useEffect(() => {
@@ -173,7 +114,7 @@ export default function GlobalSearchDialog({
         clearSearchReturn();
         restoreScrollTopRef.current = null;
         clearSearch({ resetFilterMode: true });
-        setCollapsedGroups(new Set());
+        clearCollapsedGroups();
         setCursor(0);
       }
       const timer = setTimeout(() => inputRef.current?.focus(), 50);
@@ -184,23 +125,14 @@ export default function GlobalSearchDialog({
         clearSearchReturn();
         restoreScrollTopRef.current = null;
         clearSearch();
+        clearCollapsedGroups();
         setCursor(0);
-        setCollapsedGroups(new Set<string>());
       }
       preserveOnCloseRef.current = false;
     }
-  }, [open, clearSearch, invalidate]);
+  }, [open, clearSearch, clearCollapsedGroups, invalidate]);
 
-  // 聚合逻辑：按会话聚合搜索结果
-  const sessionMap = useMemo(() => {
-    const map = new Map<string, SessionMeta>();
-    for (const s of sessions) {
-      map.set(s.id, s);
-    }
-    return map;
-  }, [sessions]);
-
-  const { groups, totalMatchedHits } = useMemo(() => {
+  const groups = useMemo<AggregatedSessionGroup[]>(() => {
     const filteredGroups: AggregatedSessionGroup[] = [];
     for (const g of hitGroups) {
       const meta = sessionMap.get(g.sessionId);
@@ -213,12 +145,8 @@ export default function GlobalSearchDialog({
         totalMatches: g.totalMatches,
       });
     }
-    let total = 0;
-    for (const hit of rawHits) {
-      if (sessionMap.has(hit.sessionId)) total += 1;
-    }
-    return { groups: filteredGroups, totalMatchedHits: total };
-  }, [hitGroups, rawHits, sessionMap]);
+    return filteredGroups;
+  }, [hitGroups, sessionMap]);
 
   // 最近活跃对话（供空输入状态直接快速直达）。家族时间戳基于全量会话计算
   //（候选里已滤掉 sidechat/赛马角色，但它们作为不可见子孙仍参与冒泡，
@@ -233,27 +161,25 @@ export default function GlobalSearchDialog({
       .slice(0, 5);
   }, [sessions, xagentSignals]);
 
-  // 按 sessionId 查「可折叠」：渲染头部与键盘 Enter 共用同一判定（纯函数单一真源）
-  const foldableBySession = useMemo(() => {
-    const map = new Map<string, boolean>();
-    for (const g of groups) map.set(g.sessionId, isGroupFoldable(g, filterMode));
-    return map;
-  }, [groups, filterMode]);
-
   // 构建当前可供键盘导航的项目列表
   const selectableItems = useMemo<SelectableHitItem[]>(() => {
-    if (!normalizedQuery) {
+    if (phase === 'idle') {
       // 空搜索态：展示最近活跃会话
       return recentSessions.map((meta) => ({
         key: `recent-${meta.id}`,
         sessionId: meta.id,
         kind: 'title',
         snippet: meta.title,
-        meta,
+        group: {
+          sessionId: meta.id,
+          meta,
+          contentHits: [],
+          totalMatches: 0,
+        },
       }));
     }
-    return buildGroupedSelectableItems(groups, filterMode, collapsedGroups);
-  }, [normalizedQuery, recentSessions, groups, filterMode, collapsedGroups]);
+    return buildSearchNavItems(groups, filterMode, collapsedGroups);
+  }, [phase, recentSessions, groups, filterMode, collapsedGroups]);
 
   useLayoutEffect(() => {
     if (!open || restoreScrollTopRef.current === null || groups.length === 0) return;
@@ -261,12 +187,6 @@ export default function GlobalSearchDialog({
     restoreScrollTopRef.current = null;
     if (listRef.current) listRef.current.scrollTop = top;
   }, [open, groups.length]);
-
-  // 已提交搜索词变化时清空折叠态：结果集整体换血，旧分组的折叠不再有意义
-  //（键在 committed 而非输入现值：打字不换血，回车提交才换血）
-  useEffect(() => {
-    setCollapsedGroups(new Set());
-  }, [committedQuery]);
 
   // 搜索词提交/过滤模式变化：先归零并标记「待自动落点」（折叠只改列表长度，不弹回顶部）
   useEffect(() => {
@@ -303,20 +223,20 @@ export default function GlobalSearchDialog({
   };
 
   // 执行直达跳转
-  const handleOpenHit = (item: SelectableHitItem): void => {
+  const handleOpenSession = (sessionId: string, messageId?: string): void => {
     preserveOnCloseRef.current = committedQuery.trim().length > 0;
     restoreScrollTopRef.current = preserveOnCloseRef.current ? listRef.current?.scrollTop ?? 0 : null;
-    if (preserveOnCloseRef.current) retainSearchReturn(item.sessionId);
+    if (preserveOnCloseRef.current) retainSearchReturn(sessionId);
     else clearSearchReturn();
     // 搜索面板是全局入口（Ctrl+F 随处可开）：命中即「去看这条」，若设置页等
     // 覆盖层还盖着会切了看不见，先按导航口径清掉。
     useChatStore.getState().closeNavigationOverlays();
-    useChatStore.getState().selectSession(item.sessionId);
-    if (item.messageId) {
+    useChatStore.getState().selectSession(sessionId);
+    if (messageId) {
       useChatStore.setState({
         searchHighlight: {
-          sessionId: item.sessionId,
-          messageId: item.messageId,
+          sessionId,
+          messageId,
           query: committedQuery,
           nonce: ++searchNonce,
         },
@@ -326,19 +246,19 @@ export default function GlobalSearchDialog({
   };
 
   // 折叠/展开会话分组：游标锚定到该分组头部，列表收缩/展开时不跳顶
-  const toggleGroupCollapsed = useCallback((sessionId: string): void => {
+  const handleToggleGroupCollapsed = useCallback((sessionId: string): void => {
     // 用户主动操作：取消自动落点，折叠锚定的游标不被后续结果刷新覆盖
     autoCursorRef.current = false;
+    toggleControllerGroupCollapsed(sessionId);
     const next = new Set(collapsedGroups);
     if (next.has(sessionId)) next.delete(sessionId);
     else next.add(sessionId);
-    setCollapsedGroups(next);
     // 用「新折叠态」预演下一份导航序列，保证游标落在切换后分组头部的真实索引上
-    const idx = buildGroupedSelectableItems(groups, filterMode, next).findIndex(
+    const idx = buildSearchNavItems(groups, filterMode, next).findIndex(
       (it) => it.kind === 'group' && it.sessionId === sessionId,
     );
     if (idx >= 0) setCursor(idx);
-  }, [collapsedGroups, groups, filterMode]);
+  }, [collapsedGroups, groups, filterMode, toggleControllerGroupCollapsed]);
 
   // 键盘导航
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
@@ -367,11 +287,11 @@ export default function GlobalSearchDialog({
       const active = selectableItems[cursor];
       if (active) {
         e.preventDefault();
-        if (active.kind === 'group' && foldableBySession.get(active.sessionId)) {
+        if (active.kind === 'group' && isSearchGroupFoldable(active.group, filterMode)) {
           // 只有真能收起正文命中的分组头部是折叠开关；标题类分组头部即「打开对话」
-          toggleGroupCollapsed(active.sessionId);
+          handleToggleGroupCollapsed(active.sessionId);
         } else {
-          handleOpenHit(active);
+          handleOpenSession(active.sessionId, active.messageId);
         }
       }
     } else if (e.key === 'Tab') {
@@ -419,73 +339,27 @@ export default function GlobalSearchDialog({
       </div>
 
       {/* ── 次顶部分类切换 Tab ── */}
-      <div className="flex shrink-0 items-center justify-between border-b border-line/40 bg-bg-panel/40 px-4 py-1.5">
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setFilterMode('all')}
-            className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
-              filterMode === 'all'
-                ? 'bg-bg-active text-accent'
-                : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
-            }`}
-          >
-            <span>{t('searchAll')}</span>
-            {committedQuery && (
-              <span className="rounded-full bg-bg-active px-1.5 text-[10px] tabular-nums text-ink-faint">
-                {counts.all}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setFilterMode('titles')}
-            className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
-              filterMode === 'titles'
-                ? 'bg-bg-active text-accent'
-                : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
-            }`}
-          >
-            <FileText size={12} className="self-center" />
-            <span>{t('searchTitlesOnly')}</span>
-            {committedQuery && (
-              <span className="rounded-full bg-bg-active px-1.5 text-[10px] tabular-nums text-ink-faint">
-                {counts.titles}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setFilterMode('messages')}
-            className={`flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition ${
-              filterMode === 'messages'
-                ? 'bg-bg-active text-accent'
-                : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
-            }`}
-          >
-            <MessageSquare size={12} className="self-center" />
-            <span>{t('searchMessagesOnly')}</span>
-            {committedQuery && (
-              <span className="rounded-full bg-bg-active px-1.5 text-[10px] tabular-nums text-ink-faint">
-                {counts.messages}
-              </span>
-            )}
-          </button>
-        </div>
-
-        <div className="hidden items-center gap-1 text-[11px] text-ink-faint md:flex">
-          <SlidersHorizontal size={11} className="self-center" />
-          <span>{t('searchFilterTabHint')}</span>
-        </div>
-      </div>
+      <SearchFilterTabs
+        variant="desktop-bar"
+        activeMode={filterMode}
+        counts={counts}
+        showCounts={Boolean(committedQuery) && phase !== 'loading'}
+        onChange={setFilterMode}
+      />
 
       {/* ── 核心内容列表区 ── */}
       <div ref={listRef} className="scroll-quiet min-h-0 flex-1 overflow-y-auto p-3">
+        {/* 脏态提示：输入未提交的新词，当前展示的内容属于旧搜索词/未提交态 */}
+        {stale && phase !== 'loading' && (
+          <div className="flex items-center justify-center gap-1.5 py-1 text-[11.5px] text-ink-faint">
+            <CornerDownLeft size={12} className="self-center" />
+            <span>{t('searchPressEnter')}</span>
+          </div>
+        )}
+
         {/* 1. 空查询提示：展示最近活跃会话 */}
-        {!query.trim() && (
-          <div className="flex flex-col gap-3 py-1">
+        {phase === 'idle' && (
+          <div className={`flex flex-col gap-3 py-1 transition-opacity ${stale ? 'opacity-55' : ''}`}>
             <div className="flex items-center px-3.5 text-xs font-medium text-ink-soft">
               <div className="flex items-center gap-2.5">
                 <div className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
@@ -503,7 +377,7 @@ export default function GlobalSearchDialog({
                     key={meta.id}
                     type="button"
                     data-hit-index={idx}
-                    onClick={() => handleOpenHit(selectableItems[idx]!)}
+                    onClick={() => handleOpenSession(meta.id)}
                     onMouseEnter={() => moveCursorByUser(idx)}
                     className={`group relative flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-left transition ${
                       isSelected ? 'bg-bg-hover' : 'hover:bg-bg-hover/60'
@@ -523,7 +397,7 @@ export default function GlobalSearchDialog({
                         </span>
                       )}
                       <span className="w-[62px] shrink-0 text-right text-[11px] tabular-nums text-ink-faint">
-                        {timeAgoLong(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
+                        {timeAgoLong(meta.updatedAt, lang)}
                       </span>
                       <div className="flex w-3.5 shrink-0 items-center justify-center">
                         <CornerDownLeft
@@ -539,16 +413,8 @@ export default function GlobalSearchDialog({
           </div>
         )}
 
-        {/* 脏态提示：输入未提交的新词，当前展示的内容属于旧搜索词/未提交态 */}
-        {stale && (
-          <div className="flex items-center justify-center gap-1.5 py-1 text-[11.5px] text-ink-faint">
-            <CornerDownLeft size={12} className="self-center" />
-            <span>{t('searchPressEnter')}</span>
-          </div>
-        )}
-
         {/* 2. 搜索中状态 */}
-        {searching && committedQuery && (
+        {phase === 'loading' && (
           <div className="flex flex-col items-center justify-center gap-2.5 py-16">
             <BrandSpinner size={20} color="var(--brand-star)" />
             <span className="text-xs text-ink-soft">{t('searchSearching')}</span>
@@ -556,8 +422,8 @@ export default function GlobalSearchDialog({
         )}
 
         {/* 3. 搜索无结果状态 */}
-        {!searching && committedQuery && groups.length === 0 && (
-          <div className="flex flex-col items-center justify-center gap-2.5 py-16 text-center">
+        {phase === 'empty' && (
+          <div className={`flex flex-col items-center justify-center gap-2.5 py-16 text-center transition-opacity ${stale ? 'opacity-55' : ''}`}>
             <div className="flex h-10 w-10 items-center justify-center rounded-full bg-bg-panel text-ink-faint">
               <Search size={18} />
             </div>
@@ -567,176 +433,98 @@ export default function GlobalSearchDialog({
         )}
 
         {/* 4. 搜索结果呈现：按会话聚合渲染（脏态微暗：结果属于旧搜索词） */}
-        {!searching && committedQuery && groups.length > 0 && (
+        {phase === 'results' && (
           <div className={`flex flex-col gap-3 transition-opacity ${stale ? 'opacity-55' : ''}`}>
             {groups.map((group) => {
               const meta = group.meta;
-              const foldable = foldableBySession.get(group.sessionId) ?? false;
+              const foldable = isSearchGroupFoldable(group, filterMode);
               // 不可折叠的分组恒按展开渲染：陈旧折叠 id 对它不生效
               const collapsed = foldable && collapsedGroups.has(group.sessionId);
-              const groupItemIndex = selectableItems.findIndex(
-                (it) => it.kind === 'group' && it.sessionId === group.sessionId,
+              const headerItemIndex = selectableItems.findIndex((it) =>
+                filterMode === 'titles'
+                  ? it.sessionId === group.sessionId && it.kind === 'title'
+                  : it.sessionId === group.sessionId && it.kind === 'group',
               );
-              const isGroupSelected = cursor === groupItemIndex;
-              // 头部动作文案：可折叠 → 折叠/展开；不可折叠（如只有标题命中）→ 打开对话
-              const groupAction = foldable
-                ? (collapsed ? t('searchGroupExpand') : t('searchGroupCollapse'))
-                : t('searchGroupOpen');
+              const isGroupSelected = cursor === headerItemIndex;
 
               return (
-                <div
+                <SearchSessionCard
                   key={group.sessionId}
-                  className="flex flex-col rounded-2xl border border-line/40 bg-bg-panel/30 p-2.5 transition"
+                  variant="desktop"
+                  sessionId={group.sessionId}
+                  title={meta.title}
+                  engine={meta.engine}
+                  query={committedQuery}
+                  filterMode={filterMode}
+                  totalMatches={group.totalMatches}
+                  contentHitsCount={group.contentHits.length}
+                  hasTitleHit={Boolean(group.titleHit)}
+                  collapsed={collapsed}
+                  selected={isGroupSelected}
+                  onToggleCollapse={() => handleToggleGroupCollapsed(group.sessionId)}
+                  onOpenSession={() => handleOpenSession(group.sessionId)}
+                  inlineMetaSlot={
+                    meta.cwd ? (
+                      <span className="hidden shrink-0 items-center gap-1 rounded bg-bg px-1.5 py-0.5 text-[10.5px] text-ink-faint sm:flex">
+                        <FolderGit2 size={10.5} className="self-center text-ink-softer" />
+                        <span className="max-w-[130px] truncate">{pathBaseName(worktreeDisplayRoot(meta.worktree, meta.cwd))}</span>
+                      </span>
+                    ) : undefined
+                  }
+                  timeText={timeAgoLong(meta.updatedAt, lang)}
+                  trailingSlot={
+                    filterMode === 'titles' ? (
+                      <div className="flex w-3.5 shrink-0 items-center justify-center">
+                        <CornerDownLeft
+                          size={12}
+                          className={`transition ${isGroupSelected ? 'text-accent opacity-100' : 'opacity-0'}`}
+                        />
+                      </div>
+                    ) : undefined
+                  }
+                  headerButtonProps={{
+                    'data-hit-index': headerItemIndex,
+                    onMouseEnter: () => moveCursorByUser(headerItemIndex),
+                  }}
+                  wrapHeader={(button, ctx) => (
+                    <Tip content={ctx.foldable ? ctx.actionLabel : `${meta.title}${t('punctColon')}${ctx.actionLabel}`}>
+                      {button}
+                    </Tip>
+                  )}
                 >
-                  {/* 会话卡片头部：可折叠分组是折叠/展开开关；只有标题命中的分组即打开对话 */}
-                  <Tip content={foldable ? groupAction : `${meta.title}${t('punctColon')}${groupAction}`}>
-                    <button
-                      type="button"
-                      data-hit-index={groupItemIndex}
-                      onClick={() => (foldable
-                        ? toggleGroupCollapsed(group.sessionId)
-                        : handleOpenHit(selectableItems[groupItemIndex]!))}
-                      onMouseEnter={() => moveCursorByUser(groupItemIndex)}
-                      aria-expanded={foldable ? !collapsed : undefined}
-                      aria-label={`${meta.title}${t('punctColon')}${groupAction}`}
-                      className={`mb-1.5 flex w-full items-center justify-between rounded-lg px-1.5 py-1 text-left transition ${
-                        isGroupSelected ? 'bg-bg-hover' : 'hover:bg-bg-hover/60'
-                      }`}
-                    >
-                      <div className="flex min-w-0 flex-1 items-center gap-2">
-                        {foldable && (collapsed ? (
-                          <ChevronRight size={14} className="shrink-0 self-center text-ink-faint transition-transform" />
-                        ) : (
-                          <ChevronDown size={14} className="shrink-0 self-center text-ink-faint transition-transform" />
-                        ))}
-                        <EngineIcon engine={meta.engine} size={14} className="shrink-0 self-center text-ink-faint" />
-                        <span className="min-w-0 flex-1 truncate text-xs font-semibold text-ink">
-                          <HighlightText text={meta.title} query={committedQuery} />
-                        </span>
-                        {meta.cwd && (
-                          <span className="hidden shrink-0 items-center gap-1 rounded bg-bg px-1.5 py-0.5 text-[10.5px] text-ink-faint sm:flex">
-                            <FolderGit2 size={10.5} className="self-center text-ink-softer" />
-                            <span className="max-w-[130px] truncate">{pathBaseName(worktreeDisplayRoot(meta.worktree, meta.cwd))}</span>
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex shrink-0 flex-nowrap items-center gap-2 pl-2">
-                        <span className="whitespace-nowrap text-[10.5px] tabular-nums text-ink-faint">
-                          {timeAgoLong(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
-                        </span>
-                        <span className="whitespace-nowrap rounded-full bg-bg px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
-                          {t('searchMatchesCount', { n: group.totalMatches })}
-                        </span>
-                        <span
-                          className={`whitespace-nowrap text-[11px] text-accent transition ${
-                            isGroupSelected ? 'opacity-100' : 'opacity-0'
-                          }`}
-                        >
-                          ↵ {groupAction}
-                        </span>
-                      </div>
-                    </button>
-                  </Tip>
-
-                  {/* 会话内部命中的条目列表：折叠态整段隐藏，只保留头部 */}
-                  {!collapsed && (
-                  <div className="flex flex-col gap-1">
-                    {/* 标题匹配条目 */}
-                    {filterMode !== 'messages' && group.titleHit && (() => {
+                  <SearchHitList
+                    variant="desktop"
+                    sessionId={group.sessionId}
+                    titleText={meta.title}
+                    titleHit={group.titleHit}
+                    contentHits={group.contentHits}
+                    query={committedQuery}
+                    filterMode={filterMode}
+                    showTrailingHints
+                    onSelectTitle={() => handleOpenSession(group.sessionId)}
+                    onSelectContent={(hit) => handleOpenSession(group.sessionId, hit.messageId)}
+                    getTitleButtonProps={() => {
                       const itemIndex = selectableItems.findIndex(
                         (it) => it.sessionId === group.sessionId && it.kind === 'title',
                       );
-                      const isSelected = cursor === itemIndex;
-
-                      return (
-                        <button
-                          key={`hit-title-${group.sessionId}`}
-                          type="button"
-                          data-hit-index={itemIndex}
-                          onClick={() => handleOpenHit(selectableItems[itemIndex]!)}
-                          onMouseEnter={() => moveCursorByUser(itemIndex)}
-                          className={`group relative flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition ${
-                            isSelected ? 'bg-bg-hover' : 'bg-bg/40 hover:bg-bg-hover/60'
-                          }`}
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            <span className="shrink-0 rounded bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                              {t('searchTitleMatch')}
-                            </span>
-                            <span className="min-w-0 flex-1 truncate text-xs text-ink-soft">
-                              <HighlightText text={meta.title} query={committedQuery} />
-                            </span>
-                          </div>
-                          <div className="flex shrink-0 items-center pl-2">
-                            <span
-                              className={`text-[11px] text-accent transition ${
-                                isSelected ? 'opacity-100' : 'opacity-0'
-                              }`}
-                            >
-                              ↵ {t('searchOpen')}
-                            </span>
-                          </div>
-                        </button>
+                      return {
+                        'data-hit-index': itemIndex,
+                        selected: cursor === itemIndex,
+                        onMouseEnter: () => moveCursorByUser(itemIndex),
+                      };
+                    }}
+                    getContentButtonProps={(hit, idx) => {
+                      const itemIndex = selectableItems.findIndex(
+                        (it) => it.key === `content-${group.sessionId}-${hit.messageId ?? idx}`,
                       );
-                    })()}
-
-                    {/* 正文消息命中条目 */}
-                    {filterMode !== 'titles' &&
-                      group.contentHits.map((hit, hitIdx) => {
-                        const itemIndex = selectableItems.findIndex(
-                          (it) =>
-                            it.sessionId === group.sessionId &&
-                            it.kind === 'content' &&
-                            it.messageId === hit.messageId,
-                        );
-                        const isSelected = cursor === itemIndex;
-                        const isUser = hit.msgKind === 'user';
-
-                        return (
-                          <button
-                            key={`hit-content-${group.sessionId}-${hit.messageId ?? hitIdx}`}
-                            type="button"
-                            data-hit-index={itemIndex}
-                            onClick={() => handleOpenHit(selectableItems[itemIndex]!)}
-                          onMouseEnter={() => moveCursorByUser(itemIndex)}
-                          className={`group relative flex w-full flex-col gap-1 rounded-xl px-2.5 py-2 text-left transition ${
-                            isSelected ? 'bg-bg-hover' : 'bg-bg/40 hover:bg-bg-hover/60'
-                          }`}
-                          >
-                            <div className="flex items-center justify-between">
-                              <span
-                                className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                                  isUser
-                                    ? 'bg-accent/15 text-accent'
-                                    : 'bg-bg-active text-ink-soft'
-                                }`}
-                              >
-                                {isUser ? (
-                                  <User size={10} className="self-center" />
-                                ) : (
-                                  <Sparkles size={10} className="self-center" />
-                                )}
-                                <span>{isUser ? t('searchSenderUser') : t('searchSenderAssistant')}</span>
-                              </span>
-
-                              <span
-                                className={`text-[11px] text-accent transition ${
-                                  isSelected ? 'opacity-100' : 'opacity-0'
-                                }`}
-                              >
-                                ↵ {t('searchEnterJump')}
-                              </span>
-                            </div>
-
-                            <div className="line-clamp-2 text-xs leading-relaxed text-ink-soft">
-                              <HighlightText text={hit.snippet} query={committedQuery} />
-                            </div>
-                          </button>
-                        );
-                      })}
-                  </div>
-                  )}
-                </div>
+                      return {
+                        'data-hit-index': itemIndex,
+                        selected: cursor === itemIndex,
+                        onMouseEnter: () => moveCursorByUser(itemIndex),
+                      };
+                    }}
+                  />
+                </SearchSessionCard>
               );
             })}
           </div>
@@ -746,12 +534,14 @@ export default function GlobalSearchDialog({
       {/* ── 底部精致状态行 ── */}
       <div className="flex shrink-0 items-center justify-between border-t border-line/40 bg-bg-panel/40 px-4 py-2.5 text-xs text-ink-faint">
         <div>
-          {committedQuery ? (
+          {committedQuery && phase !== 'loading' ? (
             <span>
-              {t('searchResultCount', {
-                sessions: groups.length,
-                matches: totalMatchedHits,
-              })}
+              {filterMode === 'titles'
+                ? t('searchTitlesResultCount', { sessions: groups.length })
+                : t('searchResultCount', {
+                    sessions: groups.length,
+                    matches: visibleMatchesCount,
+                  })}
             </span>
           ) : (
             <span>{t('searchFooterBrand')}</span>

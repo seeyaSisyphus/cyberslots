@@ -104,6 +104,16 @@ beforeEach(() => {
       if (query === '标题') {
         return [{ sessionId: 's-1', kind: 'title', snippet: '优化搜索组件样式' }];
       }
+      if (query === '多标题') {
+        return [
+          { sessionId: 's-1', kind: 'title', snippet: '优化搜索组件样式' },
+          { sessionId: 's-1', kind: 'content', messageId: 'm-1', snippet: '多标题正文命中', msgKind: 'user' },
+          { sessionId: 's-2', kind: 'title', snippet: '重构侧栏导航面板' },
+        ];
+      }
+      if (query === '空结果') {
+        return [];
+      }
       return [];
     }),
   } as unknown as typeof window.cyberslots;
@@ -154,6 +164,8 @@ describe('GlobalSearchDialog', () => {
     expect(container.textContent).toContain('3 处匹配');
     // s-2 有 1 处匹配
     expect(container.textContent).toContain('1 处匹配');
+    // 底部状态行汇总
+    expect(container.textContent).toContain('找到 2 个对话，共 4 处匹配');
     // 呈现提问与回复标签
     expect(container.textContent).toContain('提问');
     expect(container.textContent).toContain('回复');
@@ -207,18 +219,35 @@ describe('GlobalSearchDialog', () => {
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
     });
 
-    // 仅标题模式下只有 s-1 命中了标题，s-2 不应该显示
+    // 仅标题模式下只有 s-1 命中了标题，s-2 不应该显示；无重复标题匹配行、无处匹配角标、底部显示对话总数
     expect(container.textContent).toContain('优化搜索组件样式');
     expect(container.textContent).not.toContain('重构侧栏导航面板');
+    expect(container.textContent).not.toContain('标题匹配');
+    expect(container.textContent).not.toContain('处匹配');
+    expect(container.textContent).toContain('找到 1 个对话');
 
     // 再次按 Tab 切换到 "仅消息"
     await act(async () => {
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
     });
 
-    // 此时 s-1 和 s-2 都有消息命中，但标题匹配标签不显示
+    // 此时 s-1 和 s-2 都有消息命中，但标题匹配标签不显示，s-1 分组角标仅统计 2 条消息命中
     expect(container.textContent).toContain('重构侧栏导航面板');
     expect(container.textContent).not.toContain('标题匹配');
+    const s1Header = container.querySelector('[data-hit-index="0"]')!;
+    expect(s1Header.textContent).toContain('2 处匹配');
+    expect(s1Header.textContent).not.toContain('3 处匹配');
+    expect(container.textContent).toContain('找到 2 个对话，共 3 处匹配');
+
+    // 点击筛选标签直接切换过滤模式
+    const titlesBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('仅标题'),
+    )!;
+    await act(async () => {
+      titlesBtn.click();
+    });
+    expect(container.textContent).not.toContain('重构侧栏导航面板');
+    expect(container.textContent).toContain('找到 1 个对话');
   });
 
   it('renders body-column width (780px) with an X close button and never grows an in-input clear button', async () => {
@@ -364,6 +393,10 @@ describe('GlobalSearchDialog group collapse', () => {
     expect(container.textContent).toContain('搜索结果需要按会话聚合呈现');
     const header = headerAt(container, 0);
     expect(header.getAttribute('aria-expanded')).toBe('true');
+    // 头部不再渲染占空间的 `↵ 折叠此会话的匹配` / `↵ 打开对话` 文本，但保留读屏 aria-label
+    expect(header.textContent).not.toContain('↵');
+    expect(header.textContent).not.toContain('折叠此会话的匹配');
+    expect(header.textContent).not.toContain('打开对话');
     // 头部 aria-label 保留会话标题上下文，读屏不丢所属会话
     expect(header.getAttribute('aria-label')).toContain('优化搜索组件样式');
     expect(header.getAttribute('aria-label')).toContain('折叠此会话的匹配');
@@ -569,9 +602,11 @@ describe('GlobalSearchDialog group collapse', () => {
     const { container, pressKey, onClose } = await setupSearch('标题');
     const selectSession = vi.spyOn(useChatStore.getState(), 'selectSession');
 
-    // 只有标题命中的分组不可折叠：头部无展开态属性，文案是打开对话
+    // 只有标题命中的分组不可折叠：头部无展开态属性，aria-label 是打开对话，但头部文本不再渲染 `↵ 打开对话`
     const header = headerAt(container, 0);
     expect(header.hasAttribute('aria-expanded')).toBe(false);
+    expect(header.textContent).not.toContain('↵');
+    expect(header.textContent).not.toContain('打开对话');
     expect(header.getAttribute('aria-label')).toContain('优化搜索组件样式');
     expect(header.getAttribute('aria-label')).toContain('打开对话');
 
@@ -609,9 +644,81 @@ describe('GlobalSearchDialog group collapse', () => {
 
     await pressKey('Tab');
 
-    // 仅标题过滤下没有可收起的正文命中行：唯一分组头部即打开对话，无折叠态
+    // 仅标题过滤下为单层平铺行：每个命中会话仅 1 项，无标题匹配子行、无处匹配角标、无头部操作提示字样
+    expect(container.querySelectorAll('[data-hit-index]')).toHaveLength(1);
+    expect(selectedIndex(container)).toBe(0);
+    const row = headerAt(container, 0);
+    expect(row.hasAttribute('aria-expanded')).toBe(false);
+    expect(row.getAttribute('aria-label')).toContain('打开对话');
+    expect(row.textContent).not.toContain('↵');
+    expect(row.textContent).not.toContain('展开此会话的匹配');
+    expect(row.textContent).not.toContain('折叠此会话的匹配');
+    expect(row.textContent).not.toContain('打开对话');
+    expect(container.textContent).not.toContain('标题匹配');
+    expect(container.textContent).not.toContain('处匹配');
+    expect(container.textContent).toContain('找到 1 个对话');
+  });
+
+  it('navigates 1-to-1 per session with arrows and opens directly on Enter in titles-only mode', async () => {
+    const { container, pressKey, onClose } = await setupSearch('多标题');
+    const selectSession = vi.spyOn(useChatStore.getState(), 'selectSession');
+
+    await pressKey('Tab');
+
     expect(container.querySelectorAll('[data-hit-index]')).toHaveLength(2);
-    expect(headerAt(container, 0).hasAttribute('aria-expanded')).toBe(false);
-    expect(headerAt(container, 0).getAttribute('aria-label')).toContain('打开对话');
+    expect(selectedIndex(container)).toBe(0);
+    expect(container.textContent).toContain('找到 2 个对话');
+    expect(container.textContent).not.toContain('标题匹配');
+    expect(container.textContent).not.toContain('处匹配');
+
+    await pressKey('ArrowDown');
+    expect(selectedIndex(container)).toBe(1);
+    await pressKey('ArrowUp');
+    expect(selectedIndex(container)).toBe(0);
+    await pressKey('ArrowDown');
+    expect(selectedIndex(container)).toBe(1);
+
+    await pressKey('Enter');
+    expect(selectSession).toHaveBeenCalledWith('s-2');
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().searchHighlight).toBeNull();
+    selectSession.mockRestore();
+  });
+
+  it('drives loading, empty, and stale phases cleanly and hides tab counts during loading', async () => {
+    const { container, input } = await setupSearch();
+
+    // 脏态（结果阶段输入新词）：提示按 Enter 检索且结果区微暗
+    await act(async () => {
+      typeInput(input, '快捷键');
+    });
+    expect(container.textContent).toContain('按 Enter 检索');
+    expect(container.querySelector('.opacity-55')).not.toBeNull();
+
+    // 提交后进入 loading 态：隐藏旧结果、隐藏 tab 计数字标与脏态提示，仅展示居中加载状态
+    let resolveSearch!: (hits: SearchHit[]) => void;
+    (window.cyberslots.sessionSearch as unknown as Mock).mockImplementationOnce(
+      () => new Promise<SearchHit[]>((resolve) => { resolveSearch = resolve; }),
+    );
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(container.textContent).toContain('正在全量检索');
+    expect(container.textContent).not.toContain('按 Enter 检索');
+    expect(container.textContent).not.toContain('搜索结果需要按会话聚合呈现');
+    expect(container.textContent).not.toContain('找到 2 个对话');
+    const allTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('全部'),
+    )!;
+    expect(allTab.textContent).toBe('全部');
+
+    // 返回空结果 -> empty 态
+    await act(async () => {
+      resolveSearch([]);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(container.textContent).toContain('未找到相关对话或消息');
+    expect(container.textContent).toContain('找到 0 个对话，共 0 处匹配');
   });
 });

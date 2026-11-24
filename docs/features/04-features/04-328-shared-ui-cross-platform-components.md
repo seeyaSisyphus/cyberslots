@@ -104,3 +104,15 @@ R7 与 R1-R6 同文件、同一次扫描，分四组：
 - CSS 类名 / 关键帧的跨端契约尚未门禁化（当前靠两端 Tailwind 共同 token 与人工对照）。
 - **待用户实测**：移动端 `CompactionCard` 失败态 / 完成态视觉等价性 —— 旧实现用 inline `color-mix`，新实现改为 `border-err/35` + `text-err` class；产物 CSS 已确认生成等价规则，但未做真机像素级对比。建议触发一次 `status=failed` 的压缩回执查看。
 - 全量 `test:full` / `check:ci:coverage` 未跑（契约 417），发布/CI 全量入口需复核 `src/shared-ui` 分区。
+
+## 10. 后续新增（2026-11-25）：会话搜索三枚积木
+
+会话搜索面（桌面全局搜索 / 桌面归档搜索 / 手机端搜索抽屉）此前是「1 套共享逻辑 + 3 套手写 UI」，本轮按同一条判据再下沉三枚纯表现组件（详见 [04-35-session-search.md](04-35-session-search.md) 的 4.35.10 小节）：
+
+| 组件 | 共享实现 | 桌面包装器 | 移动包装器 | 跨端差异 |
+|---|---|---|---|---|
+| **SearchFilterTabs** | `src/shared-ui/components/SearchFilterTabsView.tsx` | `src/renderer/src/components/SearchFilterTabs.tsx` | `mobile/src/components/SearchFilterTabs.tsx` | `variant` 三档：`desktop-bar`（弹窗次顶栏）/ `desktop-inline`（归档搜索框内联）/ `mobile`（圆角胶囊，契约 43） |
+| **SearchHitList** | `src/shared-ui/components/SearchHitListView.tsx` | `src/renderer/src/components/SearchHitList.tsx` | `mobile/src/components/SearchHitList.tsx` | `variant='compact'`（归档）改 `pl-6` 紧凑排布；桌面通过 `getTitleButtonProps` / `getContentButtonProps` 注入键盘游标，移动端不传即纯触控态 |
+| **SearchSessionCard** | `src/shared-ui/components/SearchSessionCardView.tsx` | `src/renderer/src/components/SearchSessionCard.tsx` | `mobile/src/components/SearchSessionCard.tsx` | `titles` 档单层直达行 / 其余档分组卡；`leadingSlot` / `trailingActionsSlot` / `wrapHeader` / `onHeaderClick` 承担归档批量勾选、悬停动作与端内 `<Tip>` |
+
+注册表由 21 条增至 **24 条**，`node scripts/check-reuse.mjs` 报 3335 文件 / R7 24 个在册+接线 / 0 条已知债；三枚积木均无 i18n hook、无 store、无平台全局，文案统一由包装器以 `labels` 注入，符合 R7-P。

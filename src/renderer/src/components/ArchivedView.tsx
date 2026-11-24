@@ -15,28 +15,26 @@ import { createPortal } from 'react-dom';
 import {
   Archive,
   ArchiveRestore,
+  ArrowUpRight,
   CalendarX2,
   CheckSquare,
-  ChevronDown,
   ChevronRight,
   ChevronsUpDown,
   CornerDownLeft,
   Eye,
-  FileText,
   Folder,
   Layers,
   List,
   MessageCircle,
   Search,
-  Sparkles,
   Trash2,
-  User,
   X,
 } from 'lucide-react';
 
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { timeAgo } from '@shared/format';
+import { isSearchGroupFoldable } from '@shared/searchModel';
 import {
   clampArchiveCleanupDays,
   compareArchivedSessions,
@@ -63,11 +61,13 @@ import { useChatStore } from '../store/chatStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
 import { useT } from '../i18n';
 import { pathBaseName, sessionProjectKey } from '../workspaceContext';
-import { ENGINE_SHORT_LABELS } from './EngineIcon';
+import { ENGINE_LABELS, ENGINE_SHORT_LABELS, EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
-import { HighlightText } from './HighlightText';
+import { SearchFilterTabs } from './SearchFilterTabs';
+import { SearchHitList } from './SearchHitList';
+import { SearchSessionCard } from './SearchSessionCard';
 import { TriStateCheckbox } from './TriStateCheckbox';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
@@ -176,10 +176,14 @@ export default function ArchivedView(): JSX.Element | null {
     committedQuery,
     filterMode: searchMode,
     setFilterMode: setSearchMode,
+    cycleFilterMode,
     searching,
     stale,
+    phase: searchPhase,
     bySession: hitsBySession,
     counts: searchCounts,
+    collapsedGroups: searchCollapsedGroups,
+    toggleGroupCollapsed: toggleSearchGroupCollapsed,
     runSearch,
     handleInputChange,
     submitSearch,
@@ -316,7 +320,7 @@ export default function ArchivedView(): JSX.Element | null {
   useEffect(() => {
     if (open) {
       archiveScopeDirtyRef.current = false;
-      runSearch(committedQueryRef.current, { keepOnError: true });
+      runSearch(committedQueryRef.current, { keepOnError: true, quiet: true });
     } else archiveScopeDirtyRef.current = true;
   }, [archiveScopeKey, runSearch]);
 
@@ -327,7 +331,7 @@ export default function ArchivedView(): JSX.Element | null {
     if (open) {
       if (archiveScopeDirtyRef.current) {
         archiveScopeDirtyRef.current = false;
-        runSearch(committedQueryRef.current, { keepOnError: true });
+        runSearch(committedQueryRef.current, { keepOnError: true, quiet: true });
       }
       // 列表 DOM 已重新挂载，恢复上次滚动位置（soft keep-alive）。
       const el = listRef.current;
@@ -558,13 +562,19 @@ export default function ArchivedView(): JSX.Element | null {
                     value={query}
                     onChange={(e) => handleInputChange(e.target.value)}
                     onKeyDown={(e) => {
+                      // Tab 键循环切换过滤模式（输入法组合态不拦截）。
+                      if (e.key === 'Tab' && !e.nativeEvent.isComposing) {
+                        e.preventDefault();
+                        cycleFilterMode();
+                        return;
+                      }
                       // 回车提交搜索（打字零请求）；与全局搜索同一意图判定真源。
-                      if (e.key === 'Enter' && submitSearch()) {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing && submitSearch()) {
                         e.preventDefault();
                         return;
                       }
                       // 有关键词时 Esc 先清空过滤（阻止冒泡，以免直接关掉整个弹窗）。
-                      if (e.key === 'Escape' && query) {
+                      if (e.key === 'Escape' && query && !e.nativeEvent.isComposing) {
                         e.stopPropagation();
                         handleInputChange('');
                       }
@@ -572,42 +582,27 @@ export default function ArchivedView(): JSX.Element | null {
                     placeholder={preview ? t('archivedCleanupSearch') : t('searchPlaceholder')}
                     className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-ink-faint"
                   />
-                  {searching && (
+                  {searching && searchPhase !== 'loading' && (
                     <span className="shrink-0 self-center">
                       <BrandSpinner size={13} color="var(--accent)" />
                     </span>
                   )}
                   {query && (
                     <button
+                      type="button"
                       onClick={() => handleInputChange('')}
                       className="shrink-0 self-center rounded-md p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                     >
                       <X size={12} />
                     </button>
                   )}
-                  <div className="ml-0.5 flex shrink-0 items-center gap-0.5 border-l border-line/60 pl-1.5">
-                    <SearchModeButton
-                      active={searchMode === 'all'}
-                      label={t('searchAll')}
-                      count={searchCounts.all}
-                      showCount={!!q}
-                      onClick={() => setSearchMode('all')}
-                    />
-                    <SearchModeButton
-                      active={searchMode === 'titles'}
-                      label={t('searchTitlesOnly')}
-                      count={searchCounts.titles}
-                      showCount={!!q}
-                      onClick={() => setSearchMode('titles')}
-                    />
-                    <SearchModeButton
-                      active={searchMode === 'messages'}
-                      label={t('searchMessagesOnly')}
-                      count={searchCounts.messages}
-                      showCount={!!q}
-                      onClick={() => setSearchMode('messages')}
-                    />
-                  </div>
+                  <SearchFilterTabs
+                    variant="desktop-inline"
+                    activeMode={searchMode}
+                    counts={searchCounts}
+                    showCounts={Boolean(committedQuery) && searchPhase !== 'loading'}
+                    onChange={setSearchMode}
+                  />
                 </div>
 
                 <div className="mt-2 flex items-center justify-between gap-2">
@@ -842,16 +837,12 @@ export default function ArchivedView(): JSX.Element | null {
                   }
                 }
               }}
-              className={`min-h-0 flex-1 overflow-y-auto px-3.5 pb-3 transition-opacity ${stale ? 'opacity-55' : ''}`}
+              className={`min-h-0 flex-1 overflow-y-auto px-3.5 pb-3 transition-opacity ${
+                stale && searchPhase !== 'loading' && archived.length > 0 ? 'opacity-55' : ''
+              }`}
             >
-              {q && searching && (
-                <div className="flex items-center justify-center gap-2 py-3 text-[11px] text-ink-faint">
-                  <BrandSpinner size={13} color="var(--accent)" />
-                  <span>{t('archivedSearchLoading')}</span>
-                </div>
-              )}
               {/* 脏态提示：输入未提交的新词，当前展示的结果属于旧搜索词 */}
-              {stale && (
+              {stale && searchPhase !== 'loading' && archived.length > 0 && (
                 <div className="flex items-center justify-center gap-1.5 py-1 text-[11.5px] text-ink-faint">
                   <CornerDownLeft size={12} className="self-center" />
                   <span>{t('searchPressEnter')}</span>
@@ -863,7 +854,7 @@ export default function ArchivedView(): JSX.Element | null {
                 <div className="flex h-full items-center justify-center text-ui text-ink-faint">
                   {t('archivedCleanupPreviewEmpty', { n: days })}
                 </div>
-              ) : q && searching && filtered.length === 0 ? (
+              ) : searchPhase === 'loading' ? (
                 <div className="flex h-full flex-col items-center justify-center gap-2 text-ui text-ink-faint">
                   <BrandSpinner size={16} color="var(--brand-star)" />
                   <span>{t('archivedSearchLoading')}</span>
@@ -902,6 +893,8 @@ export default function ArchivedView(): JSX.Element | null {
                         searchResults={hitsBySession}
                         searchMode={searchMode}
                         searchQuery={committedQuery}
+                        searchCollapsedGroups={searchCollapsedGroups}
+                        onToggleSearchCollapsed={toggleSearchGroupCollapsed}
                         onOpenHit={openHit}
                         collect={() => {
                           const validWsIds = new Set(
@@ -932,7 +925,7 @@ export default function ArchivedView(): JSX.Element | null {
                   })}
                 </>
               ) : (
-                <div className="pt-1">
+                <div className={q ? 'flex flex-col gap-1.5 pt-1' : 'pt-1'}>
                   {displayedFlat.map((meta) => (
                     <ArchivedRow
                       key={meta.id}
@@ -942,6 +935,8 @@ export default function ArchivedView(): JSX.Element | null {
                       result={hitsBySession.get(meta.id)}
                       searchMode={searchMode}
                       searchQuery={committedQuery}
+                      searchCollapsed={searchCollapsedGroups.has(meta.id)}
+                      onToggleSearchCollapsed={toggleSearchGroupCollapsed}
                       onOpen={closeModal}
                       onOpenHit={openHit}
                       batchMode={batchMode}
@@ -1261,6 +1256,8 @@ function GroupBlock({
   searchResults,
   searchMode,
   searchQuery,
+  searchCollapsedGroups,
+  onToggleSearchCollapsed,
   collect,
   onOpen,
   onOpenHit,
@@ -1288,6 +1285,8 @@ function GroupBlock({
   searchResults: ReadonlyMap<string, SessionSearchResult>;
   searchMode: ArchiveSearchMode;
   searchQuery: string;
+  searchCollapsedGroups: ReadonlySet<string>;
+  onToggleSearchCollapsed: (sessionId: string) => void;
   /** 清空时取全量快照重算本组成员（与侧栏批量操作同 idiom，防列表中途变化）。 */
   collect: () => SessionMeta[];
   onOpen: () => void;
@@ -1320,6 +1319,7 @@ function GroupBlock({
 
   const visibleSessions = list.slice(0, visibleLimit);
   const remaining = list.length - visibleSessions.length;
+  const isSearchActive = searchQuery.trim().length > 0;
 
   const groupSessionIds = useMemo(() => list.map((s) => s.id), [list]);
   const groupState = selectedIds ? deriveTriSelectionState(groupSessionIds, selectedIds) : 'unchecked';
@@ -1371,7 +1371,7 @@ function GroupBlock({
           ))}
       </div>
       <CollapsibleGroup expanded={!isCollapsed}>
-        <div className="pl-[18px]">
+        <div className={isSearchActive ? 'flex flex-col gap-1.5 pl-[18px]' : 'pl-[18px]'}>
           {visibleSessions.map((meta) => (
             <ArchivedRow
               key={meta.id}
@@ -1380,6 +1380,8 @@ function GroupBlock({
               result={searchResults.get(meta.id)}
               searchMode={searchMode}
               searchQuery={searchQuery}
+              searchCollapsed={searchCollapsedGroups.has(meta.id)}
+              onToggleSearchCollapsed={onToggleSearchCollapsed}
               onOpen={onOpen}
               onOpenHit={onOpenHit}
               batchMode={batchMode}
@@ -1412,6 +1414,8 @@ function ArchivedRow({
   result,
   searchMode,
   searchQuery,
+  searchCollapsed,
+  onToggleSearchCollapsed,
   onOpen,
   onOpenHit,
   batchMode,
@@ -1427,6 +1431,8 @@ function ArchivedRow({
   result?: SessionSearchResult;
   searchMode: ArchiveSearchMode;
   searchQuery: string;
+  searchCollapsed?: boolean;
+  onToggleSearchCollapsed?: (sessionId: string) => void;
   onOpen: () => void;
   onOpenHit: (sessionId: string, messageId?: string) => void;
   batchMode?: boolean;
@@ -1443,16 +1449,6 @@ function ArchivedRow({
   const selectSession = useChatStore((s) => s.selectSession);
   const archiveSession = useChatStore((s) => s.archiveSession);
 
-  // 本会话命中列表折叠态：默认展开。换搜索词 = 换结果集，残留折叠会让新词
-  // 命中静默隐藏 —— 搜索词一变即回默认展开。边界取 trim 后的词（与桌面
-  // GlobalSearchDialog / 移动端 SearchSheet 同口径：只追加尾随空格不算换词）；
-  // 状态随组件卸载自然清理，不引入跨行共享状态，避免一行折叠带走其他行。
-  const trimmedQuery = searchQuery.trim();
-  const [hitsCollapsed, setHitsCollapsed] = useState(false);
-  useEffect(() => {
-    setHitsCollapsed(false);
-  }, [trimmedQuery]);
-
   const openSession = (): void => {
     // 查看不强制还原 —— 仍是归档态，只是临时打开阅读。
     selectSession(meta.id);
@@ -1460,11 +1456,139 @@ function ArchivedRow({
   };
 
   const searching = searchQuery.trim().length > 0;
+  const foldable = result ? isSearchGroupFoldable(result, searchMode) : false;
+  const lang = useChatStore.getState().settings?.language ?? 'zh';
 
-  // 折叠只在「真能收起至少一条正文命中行」时有意义：仅标题命中的会话（典型即
-  // 「标题匹配」结果）点了没有任何收益，还多一层状态 —— 退化为静态角标；
-  // 该行命中列表也恒按展开渲染，标题命中行点击直达会话的能力不受影响。
-  const foldable = searchMode !== 'titles' && (result?.contentHits.length ?? 0) > 0;
+  const positionBadgeNode = positionBadge ? (
+    <span
+      data-position-badge={positionBadge.kind}
+      className={`flex shrink-0 items-center gap-1 text-[10.5px] text-ink-faint ${
+        searching ? 'max-w-[120px] rounded bg-bg px-1.5 py-0.5' : 'max-w-[140px]'
+      }`}
+    >
+      {positionBadge.kind === 'workspace' ? (
+        <Layers size={10} className="shrink-0" />
+      ) : positionBadge.kind === 'project' ? (
+        <Folder size={10} className="shrink-0" />
+      ) : (
+        <MessageCircle size={10} className="shrink-0" />
+      )}
+      <span className="truncate">{positionBadge.label}</span>
+    </span>
+  ) : null;
+
+  const restoreAndDeleteActions = (
+    <>
+      <Tip content={t('unarchive')}>
+        <button
+          type="button"
+          aria-label={t('unarchive')}
+          disabled={locked}
+          onClick={(e) => {
+            e.stopPropagation();
+            void archiveSession(meta.id, false);
+          }}
+          className={`rounded-lg p-1 text-ink-faint transition-opacity duration-150 hover:bg-bg-active hover:text-accent disabled:cursor-default ${locked ? 'opacity-0' : 'opacity-0 group-hover:opacity-100'}`}
+        >
+          <ArchiveRestore size={14} />
+        </button>
+      </Tip>
+      <ConfirmTrashButton
+        title={t('remove')}
+        confirmTitle={t('confirmDelete')}
+        hoverReveal
+        disabled={locked}
+        busy={busy}
+        onConfirm={() => onDelete(meta.id)}
+      />
+    </>
+  );
+
+  if (searching && result) {
+    return (
+      <SearchSessionCard
+        variant="compact"
+        sessionId={meta.id}
+        dataSessionId={meta.id}
+        title={meta.title}
+        engine={meta.engine}
+        query={searchQuery}
+        filterMode={searchMode}
+        totalMatches={result.totalMatches}
+        contentHitsCount={result.contentHits.length}
+        hasTitleHit={Boolean(result.titleHit)}
+        collapsed={searchCollapsed}
+        onToggleCollapse={() => onToggleSearchCollapsed?.(meta.id)}
+        onOpenSession={openSession}
+        onHeaderClick={batchMode ? () => onToggleSelect?.(meta.id) : undefined}
+        engineSlot={
+          <Tip content={ENGINE_LABELS[meta.engine] ?? meta.engine}>
+            <span className="inline-flex shrink-0 items-center justify-center self-center">
+              <EngineIcon engine={meta.engine} size={14} className="text-ink-faint" />
+            </span>
+          </Tip>
+        }
+        inlineMetaSlot={positionBadgeNode}
+        timeText={timeAgo(archivedDisplayTimestamp(meta, timestampBasis), lang)}
+        leadingSlot={
+          batchMode ? (
+            <TriStateCheckbox
+              state={selected ? 'checked' : 'unchecked'}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSelect?.(meta.id);
+              }}
+            />
+          ) : undefined
+        }
+        trailingActionsSlot={
+          !batchMode ? (
+            <div className="flex shrink-0 items-center gap-0.5">
+              {foldable && (
+                <Tip content={t('archivedOpenSession')}>
+                  <button
+                    type="button"
+                    aria-label={t('archivedOpenSession')}
+                    disabled={locked}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openSession();
+                    }}
+                    className={`rounded-lg p-1 text-ink-faint transition-opacity duration-150 hover:bg-bg-active hover:text-accent disabled:cursor-default ${locked ? 'opacity-0' : 'opacity-0 group-hover:opacity-100'}`}
+                  >
+                    <ArrowUpRight size={14} />
+                  </button>
+                </Tip>
+              )}
+              {restoreAndDeleteActions}
+            </div>
+          ) : undefined
+        }
+        wrapHeader={
+          batchMode
+            ? undefined
+            : (btn, ctx) => (
+                <Tip content={ctx.foldable ? ctx.actionLabel : t('archivedOpenSession')} side="bottom">
+                  {btn}
+                </Tip>
+              )
+        }
+      >
+        <SearchHitList
+          variant="compact"
+          sessionId={meta.id}
+          titleText={result.titleHit?.snippet || meta.title}
+          titleHit={result.titleHit}
+          contentHits={result.contentHits}
+          query={searchQuery}
+          filterMode={searchMode}
+          showTitleIcon
+          onSelectTitle={() => onOpenHit(meta.id)}
+          onSelectContent={(hit) => onOpenHit(meta.id, hit.messageId)}
+        />
+      </SearchSessionCard>
+    );
+  }
 
   return (
     <div>
@@ -1489,163 +1613,16 @@ function ArchivedRow({
           <span className="w-[74px] shrink-0 truncate rounded-lg border border-line/40 bg-bg-panel/90 px-1.5 py-0.5 text-center font-mono text-[10px] text-ink-soft">
             {ENGINE_SHORT_LABELS[meta.engine] ?? meta.engine}
           </span>
-          <span className="min-w-0 flex-1 truncate text-ui text-ink">
-            {searching && result ? <HighlightText text={meta.title} query={searchQuery} /> : meta.title}
-          </span>
-          {/* 折叠开关（仅 foldable 会话渲染）：整行点击面是「打开会话」，故这里必须
-              stopPropagation 独立成钮；搜索态常显可点，不与还原/删除的 group-hover
-              显隐联动。命中数（totalMatches）始终可见 —— 它就是「该会话 N 处匹配」
-              的唯一指示；仅标题命中时退化为静态角标，不提供无收益的折叠。 */}
-          {searching && result && (foldable ? (
-            <Tip content={hitsCollapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}>
-              <button
-                type="button"
-                aria-expanded={!hitsCollapsed}
-                aria-label={`${meta.title}${t('punctColon')}${hitsCollapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setHitsCollapsed((c) => !c);
-                }}
-                className="flex h-6 shrink-0 items-center gap-0.5 rounded-full bg-bg-panel px-1.5 text-[9.5px] tabular-nums text-ink-faint transition hover:bg-bg-active hover:text-ink"
-              >
-                {hitsCollapsed ? (
-                  <ChevronRight size={12} className="shrink-0 transition-transform" />
-                ) : (
-                  <ChevronDown size={12} className="shrink-0 transition-transform" />
-                )}
-                <span>{result.totalMatches}</span>
-              </button>
-            </Tip>
-          ) : (
-            <span className="shrink-0 rounded-full bg-bg-panel px-1.5 py-0.5 text-[9.5px] tabular-nums text-ink-faint">
-              {result.totalMatches}
-            </span>
-          ))}
-          {positionBadge && (
-            <span
-              data-position-badge={positionBadge.kind}
-              className="flex max-w-[140px] shrink-0 items-center gap-1 truncate text-[10.5px] text-ink-faint"
-            >
-              {positionBadge.kind === 'workspace' ? (
-                <Layers size={10} className="shrink-0" />
-              ) : positionBadge.kind === 'project' ? (
-                <Folder size={10} className="shrink-0" />
-              ) : (
-                <MessageCircle size={10} className="shrink-0" />
-              )}
-              <span className="truncate">{positionBadge.label}</span>
-            </span>
-          )}
+          <span className="min-w-0 flex-1 truncate text-ui text-ink">{meta.title}</span>
+          {positionBadgeNode}
           {/* 非响应式读语言：本视图随 settings 变更重渲染，相对时间随当前排序基准刷新。 */}
           <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">
-            {timeAgo(
-              archivedDisplayTimestamp(meta, timestampBasis),
-              useChatStore.getState().settings?.language ?? 'zh',
-            )}
+            {timeAgo(archivedDisplayTimestamp(meta, timestampBasis), lang)}
           </span>
-          {!batchMode && (
-            <>
-              <Tip content={t('unarchive')}>
-                <button
-                  disabled={locked}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void archiveSession(meta.id, false);
-                  }}
-                  className={`rounded-lg p-1 text-ink-faint transition-opacity duration-150 hover:bg-bg-active hover:text-accent disabled:cursor-default ${locked ? 'opacity-0' : 'opacity-0 group-hover:opacity-100'}`}
-                >
-                  <ArchiveRestore size={14} />
-                </button>
-              </Tip>
-              <ConfirmTrashButton
-                title={t('remove')}
-                confirmTitle={t('confirmDelete')}
-                hoverReveal
-                disabled={locked}
-                busy={busy}
-                onConfirm={() => onDelete(meta.id)}
-              />
-            </>
-          )}
+          {!batchMode && restoreAndDeleteActions}
         </div>
       </Tip>
-
-      {searching && result && (!foldable || !hitsCollapsed) && (
-        <div className="ml-[94px] mr-2.5 mt-0.5 flex flex-col gap-0.5">
-          {searchMode !== 'messages' && result.titleHit && (
-            <button
-              type="button"
-              onClick={() => onOpenHit(meta.id)}
-              className="flex min-w-0 items-center gap-2 rounded-lg px-2 py-1 text-left transition hover:bg-bg-hover"
-            >
-              <span className="flex shrink-0 items-center gap-1 rounded-md bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                <FileText size={10} className="self-center" />
-                {t('searchTitleMatch')}
-              </span>
-              <span className="min-w-0 truncate text-[11.5px] text-ink-soft">
-                <HighlightText text={result.titleHit.snippet} query={searchQuery} />
-              </span>
-            </button>
-          )}
-          {searchMode !== 'titles' &&
-            result.contentHits.map((hit, idx) => {
-              const isUser = hit.msgKind === 'user';
-              return (
-                <button
-                  key={`${meta.id}-${hit.messageId ?? idx}`}
-                  type="button"
-                  onClick={() => onOpenHit(meta.id, hit.messageId)}
-                  className="flex min-w-0 flex-col gap-0.5 rounded-lg px-2 py-1 text-left transition hover:bg-bg-hover"
-                >
-                  <span
-                    className={`flex w-max max-w-full items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                      isUser ? 'bg-accent/15 text-accent' : 'bg-bg-active text-ink-soft'
-                    }`}
-                  >
-                    {isUser ? (
-                      <User size={10} className="shrink-0 self-center" />
-                    ) : (
-                      <Sparkles size={10} className="shrink-0 self-center" />
-                    )}
-                    <span className="truncate">{isUser ? t('searchSenderUser') : t('searchSenderAssistant')}</span>
-                  </span>
-                  <span className="line-clamp-2 pb-0.5 text-[11.5px] leading-normal text-ink-soft">
-                    <HighlightText text={hit.snippet} query={searchQuery} />
-                  </span>
-                </button>
-              );
-            })}
-        </div>
-      )}
     </div>
-  );
-}
-
-function SearchModeButton({
-  active,
-  label,
-  count,
-  showCount,
-  onClick,
-}: {
-  active: boolean;
-  label: string;
-  count: number;
-  showCount: boolean;
-  onClick: () => void;
-}): JSX.Element {
-  return (
-    <button
-      type="button"
-      className={`flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition ${
-        active ? 'bg-bg-active text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
-      }`}
-    >
-      <span>{label}</span>
-      {showCount && (
-        <span className="rounded-full bg-bg-active px-1.5 text-[9.5px] tabular-nums text-ink-faint">{count}</span>
-      )}
-    </button>
   );
 }
 

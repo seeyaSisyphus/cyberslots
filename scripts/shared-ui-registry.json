@@ -239,6 +239,48 @@
       },
       "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "SearchFilterTabs",
+      "shared": "src/shared-ui/components/SearchFilterTabsView.tsx",
+      "desktop": "src/renderer/src/components/SearchFilterTabs.tsx",
+      "mobile": "mobile/src/components/SearchFilterTabs.tsx",
+      "exports": ["SearchFilterTabsView"],
+      "publicExports": { "SearchFilterTabs": "SearchFilterTabsView" },
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入筛选与 Tab 提示文案，默认 desktop-bar（支持 desktop-inline）",
+        "mobile": "memo 适配器：useT 注入筛选文案并挂载 haptics.impact('light')，variant=mobile"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "SearchHitList",
+      "shared": "src/shared-ui/components/SearchHitListView.tsx",
+      "desktop": "src/renderer/src/components/SearchHitList.tsx",
+      "mobile": "mobile/src/components/SearchHitList.tsx",
+      "exports": ["SearchHitListView"],
+      "publicExports": { "SearchHitList": "SearchHitListView" },
+      "adapter": {
+        "desktop": "泛型适配器：useT 注入标题/提问/回复与键盘提示文案，默认 desktop（支持 compact）",
+        "mobile": "泛型适配器：useT 注入标题/提问/回复文案，variant=mobile"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
+    },
+    {
+      "name": "SearchSessionCard",
+      "shared": "src/shared-ui/components/SearchSessionCardView.tsx",
+      "desktop": "src/renderer/src/components/SearchSessionCard.tsx",
+      "mobile": "mobile/src/components/SearchSessionCard.tsx",
+      "exports": ["SearchSessionCardView"],
+      "publicExports": { "SearchSessionCard": "SearchSessionCardView" },
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入折叠/打开/匹配数文案与桌面 EngineIcon，默认 desktop（支持 compact）",
+        "mobile": "memo 适配器：useT 注入折叠/打开/空格拼接匹配数文案与移动 EngineIcon，variant=mobile"
+      },
+      "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
     }
   ]
 }
