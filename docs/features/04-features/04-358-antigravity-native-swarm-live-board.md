@@ -86,6 +86,14 @@
 - **回归锚点**：`mobile/src/components/SwarmPill.test.tsx` / `src/renderer/src/components/SwarmRail.test.tsx` 夹具换真实长 slug（`t-platform-engines` / `opencode-agy-dsh-fixer`），断言行文本不含该 slug、标题与计数在位、`plan.tasks` 键名走 `truncate` 且不再带 `w-7` / `w-8`；契约 655。
 - **验证**：定向 3 文件 / **34 例全绿**（`SwarmPill` 5 / `SwarmRail` 6 / `rails.conformance` 23）；4 个改动文件 `oxlint` 0 告警 0 错误、`ui-guard` U1–U9 全 OK、`npm run typecheck` 四段全绿。按契约 417 **未跑全量**；双端观感与真机会话**待用户实测**。
 
+### 5.2 协作计划标题 / 说明分块 + `Run /swarm board` 提示来源（2026-11-25）
+
+- **现场与判据**：用户附双端行条截图连问两件事 —— 「那句 `Run /swarm board` 提示是正文里的？」「行条里开始加粗的是大标题，后面 extract xxx 应该换行不该同行吧？」。后半句是**呈现层层级规范缺失**（设计遗漏收口，非纯代码 bug）：`swarm_pane` 规范里 `goal.title`（4–8 词）是标题、`goal.line`（≤12 词）是副标题，行条却把两者用 ` · ` 拼进同一个 `<div>` 的同一行，副标题与标题同权重，窄屏折行位置不可控。
+- **`Run /swarm board` 提示来源（本回合只核实，未改代码）**：该句在模型回复正文里（`agent_message_chunk` 文本），不是宿主拼接 —— `agy` 的 `swarm{action:"add"|"status"}` 结果自带 `open_board` 字段（值即 `Run /swarm board (default shortcut alt+s) to open the live board.`），其协调者指令要求模型把该值**单独一行原文**附在回复末尾（`headless -p` 不产出该值、IDE 侧为 `sidecar://` 链接）。适配器与渲染层均未截除该句，保持上游原文。
+- **改法（双端同构）**：去掉 ` · ` 分隔符，`goalTitle` / `goalLine` 各自成块级 `<div>`，容器挂 `data-swarm-plan-goal="1"` 锚点；桌面 `space-y-0.5 py-0.5`（`text-[11.5px] leading-[18px]`）配 `font-medium text-ink` 标题 + `text-ink-soft` 说明，手机 `space-y-0.5 pb-0.5`（`text-[11px] leading-5`）配 `font-medium` + `var(--ink)` 与 `var(--ink-soft)`；两处均补 `break-words` 吸收长英文标题。
+- **回归锚点**：`src/renderer/src/components/SwarmRail.test.tsx` / `mobile/src/components/SwarmPill.test.tsx` 夹具补齐 `goalLine`，断言容器不含 `·`、子节点恰为两个 `DIV`（先加粗标题、后说明）；契约 668。
+- **验证**：定向 3 文件 / **34 例全绿**（`SwarmRail` 6 / `SwarmPill` 5 / `rails.conformance` 23）；4 个改动文件 `oxlint` 0 告警 0 错误；`npm run typecheck` 四段 + 全链静态守卫全过；`scope:check` 通过。按契约 417 **未跑全量**；双端观感**待用户实测**。
+
 ## 6. 行为口诀
 
 **「磁盘只读投影、宿主发事件；一个真源两端口径，专属成员去重但仍保活；结项看板不看单帖，多波次必须复位」**。
@@ -124,3 +132,5 @@
    - 期望：同一态势保持隐藏（手动刷新不顶回），有新帖上板或成员状态跃迁时自动重现。
 5. **多波次续派**：第一波全员 `[done]` 后再复派同一成员。
    - 期望：第一波结项态被复位，进度回到进行中；第二波全员结束才出现绿色「已完成」。
+6. **协作计划标题与说明分块**：打开含 `plan.json`（`goal.title` + `goal.line`）的会话 → 展开行条看「协作计划」顶部。
+   - 期望：标题加粗独立成行，说明文字从其下一行起排布，同一行内不再出现 ` · ` 分隔符。

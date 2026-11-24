@@ -3066,6 +3066,17 @@
       "owner": [
         "src/renderer/src/components/race/RaceCircuit.tsx"
       ]
+    },
+    "668": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/components/SwarmPill.test.tsx",
+        "src/renderer/src/components/SwarmRail.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/SwarmPill.tsx",
+        "src/renderer/src/components/SwarmRail.tsx"
+      ]
     }
   }
 }

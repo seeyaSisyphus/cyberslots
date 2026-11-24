@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-25 追加（Swarm 行条协作计划标题与说明分块 —— 加粗大标题独立成行 · 去掉 ` · ` 串写 · 澄清 `Run /swarm board` 提示来自模型正文，详见 [index.md](index.md) 同日条目与 [04-features/04-358-antigravity-native-swarm-live-board.md](04-features/04-358-antigravity-native-swarm-live-board.md) 的 5.2 小节 · 契约 668）**：用户附双端行条截图问「**那句「Run /swarm board」提示是正文里的？**」「**行条里开始加粗的是大标题，后面 extract xxx 应该换行不该同行吧？**」。
+> - **① 判据** —— **呈现层层级规范缺失（设计遗漏收口，非纯代码 bug）**：`swarm_pane` 规范里 `goal.title`（4–8 词）与 `goal.line`（≤12 词）是标题 / 副标题两级语义，行条自接入起就把两者用 ` · ` 拼进同一行、同一字号，副标题与标题同权重、窄屏折行位置随文案长度漂移。
+> - **② 双端同构（`src/renderer/src/components/SwarmRail.tsx` / `mobile/src/components/SwarmPill.tsx`）** —— 去掉 ` · `，`goalTitle` / `goalLine` 各自成块级 `<div>`，容器挂 `data-swarm-plan-goal="1"`；桌面 `space-y-0.5 py-0.5` + `font-medium text-ink` / `text-ink-soft`，手机 `space-y-0.5 pb-0.5` + `font-medium` + `var(--ink)` / `var(--ink-soft)`，两处均补 `break-words`；字号、配色档位与其余计划区排版不动。
+> - **③ `Run /swarm board` 提示澄清（只核实，未改代码）** —— 该句属模型回复正文（`agent_message_chunk`），非宿主拼接：`agy` 的 `swarm{action:"add"|"status"}` 结果自带 `open_board` 字段，其协调者指令要求把该值原文单独一行附在回复末尾（`headless -p` 不产出、IDE 侧为 `sidecar://` 链接）；适配器与渲染层保持上游原文。
+> - **④ 回归锚点与验证** —— `SwarmRail.test.tsx` / `SwarmPill.test.tsx` 夹具补齐 `goalLine`，断言容器不含 `·` 且子节点恰为两个 `DIV`（先加粗标题、后说明）；定向 3 文件 / **34 例全绿**，4 个改动文件 `oxlint` 0 告警 0 错误，`npm run typecheck` 四段 + 全链静态守卫全过，`scope:check` 通过。按契约 417 **未跑全量**；双端观感**待用户实测**。
+> - **行为口诀**：**「计划区的标题与说明是两级文案 —— 各占一行，不要用 ` · ` 串成一句；正文里的 `Run /swarm board` 是引擎原话，不是 UI 加的」**。
+>
+> 最后更新：2026-11-25（**Swarm 行条协作计划标题与说明分块** —— 双端去 ` · ` 串写、标题加粗独立成行、说明次级墨色另起一行并挂 `data-swarm-plan-goal` 锚点 · 契约 668；定向 34 例全绿，真机待用户实测）
+
 > 🆕 **2026-11-25 追加（跨端会话搜索共享架构抽取 + 三端结果区收口 —— 仅标题单层直达 · 组头去占宽文字 · 归档搜索五缺陷修复，详见 [index.md](index.md) 同日条目与 [04-features/04-35-session-search.md](04-features/04-35-session-search.md) 的 4.35.10 小节 · 契约 227）**：用户提「**仅搜索标题时，对话标题占一行、搜索结果的标题又占一行，重复了**」「**对话行右侧 hover 后的展开/收起文字不需要吧，文字还占据那么大位置**」「**这么多对话搜索，手机端也有，组件是复用的吗 / 架构上也要好好设计下**」，并列出归档搜索五条实机缺陷。用户裁定 `All` / `Messages only` 模式不动，只收拢 `Titles only`。
 > - **① 判据**：**功能设计遗漏（三处）** —— 同一检索面手写三套 UI（阶段 / 折叠 / 计数散落三处，归档页因此独自写出双 loading、旧结果残留、筛选钮漏接 `onClick`）；`Titles only` 只规划了过滤没规划呈现（同一标题同卡渲染两遍、键盘要停两次）；组头右侧动作文字用 `opacity-0` 占位而非隐藏（永久吃掉 ~90–120px）。
 > - **② 共享层**：新增 `src/shared/searchModel.ts`（`resolveSearchPanelPhase` / `isSearchGroupFoldable` / `shouldRenderSearchHitChildren` / `buildSearchNavItems` / `resolveVisibleMatchesCount`）；`useSessionSearchController` 升级出 `phase` / `quietRefreshing` / `visibleMatchesCount` / 内置折叠态 / `quiet` 对账；新增 `SearchFilterTabsView` / `SearchHitListView` / `SearchSessionCardView` + 双端薄包装器，注册表 21 → 24 条。

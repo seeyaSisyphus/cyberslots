@@ -352,14 +352,17 @@ export function SwarmPill({
                       {hasSwarmPlan(plan) && (
                         <SwarmSection title={t('swarmSectionPlan')} n={swarmPlanEntryCount(plan)}>
                           {(plan.goalTitle || plan.goalLine) && (
-                            <div className="text-[11px] leading-5" style={{ color: 'var(--ink-soft)' }}>
+                            <div data-swarm-plan-goal="1" className="space-y-0.5 pb-0.5 text-[11px] leading-5">
                               {plan.goalTitle && (
-                                <span className="font-medium" style={{ color: 'var(--ink)' }}>
+                                <div className="break-words font-medium" style={{ color: 'var(--ink)' }}>
                                   {plan.goalTitle}
-                                </span>
+                                </div>
                               )}
-                              {plan.goalTitle && plan.goalLine && <span> · </span>}
-                              {plan.goalLine && <span>{plan.goalLine}</span>}
+                              {plan.goalLine && (
+                                <div className="break-words" style={{ color: 'var(--ink-soft)' }}>
+                                  {plan.goalLine}
+                                </div>
+                              )}
                             </div>
                           )}
                           {plan.threads.map((th) => (

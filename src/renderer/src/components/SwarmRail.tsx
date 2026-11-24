@@ -264,10 +264,9 @@ export default function SwarmRail({ sessionId }: { sessionId: string }): JSX.Ele
               {hasSwarmPlan(plan) && (
                 <SwarmSection title={t('swarmSectionPlan')} n={swarmPlanEntryCount(plan)}>
                   {(plan.goalTitle || plan.goalLine) && (
-                    <div className="py-0.5 text-[11.5px] leading-[18px] text-ink-soft">
-                      {plan.goalTitle && <span className="font-medium text-ink">{plan.goalTitle}</span>}
-                      {plan.goalTitle && plan.goalLine && <span className="text-ink-faint"> · </span>}
-                      {plan.goalLine && <span>{plan.goalLine}</span>}
+                    <div data-swarm-plan-goal="1" className="space-y-0.5 py-0.5 text-[11.5px] leading-[18px]">
+                      {plan.goalTitle && <div className="break-words font-medium text-ink">{plan.goalTitle}</div>}
+                      {plan.goalLine && <div className="break-words text-ink-soft">{plan.goalLine}</div>}
                     </div>
                   )}
                   {plan.threads.map((th) => (

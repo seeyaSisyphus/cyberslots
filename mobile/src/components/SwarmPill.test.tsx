@@ -55,6 +55,7 @@ function makeSnapshot(over: Partial<RemoteSwarmSnapshot> = {}): RemoteSwarmSnaps
     ],
     plan: {
       goalTitle: '统一魔法贴胶囊',
+      goalLine: '双端视觉与交互对齐',
       threads: [{ id: 't-platform-engines', title: '胶囊渲染与灯箱', tasks: ['T1.1', 'T1.2'] }],
     },
     readAt: 1_763_458_920_000,
@@ -132,6 +133,15 @@ describe('SwarmPill (Mobile)', () => {
     });
     expect(onRefresh).toHaveBeenCalledTimes(1);
     expect(host.textContent).toContain('协作计划');
+    expect(host.textContent).toContain('统一魔法贴胶囊');
+    expect(host.textContent).toContain('双端视觉与交互对齐');
+    const goalBox = host.querySelector('[data-swarm-plan-goal="1"]');
+    expect(goalBox).not.toBeNull();
+    expect(goalBox?.textContent).not.toContain('·');
+    expect([...(goalBox?.children ?? [])].map((el) => [el.tagName, el.textContent])).toEqual([
+      ['DIV', '统一魔法贴胶囊'],
+      ['DIV', '双端视觉与交互对齐'],
+    ]);
     expect(host.textContent).toContain('胶囊渲染与灯箱');
     const threadRow = host.querySelector('[data-swarm-plan-thread="t-platform-engines"]');
     expect(threadRow).not.toBeNull();
