@@ -1849,3 +1849,78 @@ describe('RacePage · 终局摘要与同步态及执行⇄审计闭环细分状�
     expect((text.match(/已冲线 🏁/g) ?? []).length).toBe(2);
   });
 });
+
+describe('RacePage · 角色卡放大图标同构（与 subagent 一致使用 Maximize2 双向箭头）', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, racesLoaded: true });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('参赛选手卡与裁决/实施角色卡底部放大入口均渲染 Maximize2（无 ArrowUpRight）', async () => {
+    const planningVm = makeRace(
+      {
+        stage: 'planning',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { racerA: 'sess-a', racerB: 'sess-b' },
+      },
+      {},
+      { sessionStatuses: { racerA: 'running', racerB: 'idle' } },
+    );
+    useRemoteStore.setState({
+      raceViewModels: { [planningVm.id]: planningVm },
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const racerCards = [...container.querySelectorAll('div.cursor-pointer.rounded-2xl')];
+    expect(racerCards.length).toBe(2);
+    for (const card of racerCards) {
+      expect(card.querySelector('svg.lucide-maximize2')).not.toBeNull();
+      expect(card.querySelector('svg.lucide-arrow-up-right')).toBeNull();
+    }
+
+    const buildingVm = makeRace(
+      {
+        stage: 'building',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          builder: { engine: 'kimi', modelId: 'k3.1-pro' },
+        },
+        sessions: { racerA: 'sess-a', racerB: 'sess-b', builder: 'sess-builder' },
+      },
+      {},
+      { sessionStatuses: { builder: 'running' } },
+    );
+    await act(async () => {
+      useRemoteStore.setState({ raceViewModels: { [buildingVm.id]: buildingVm } });
+    });
+
+    const execCards = [...container.querySelectorAll('div.cursor-pointer.rounded-2xl')];
+    expect(execCards.length).toBe(1);
+    expect(execCards[0]!.querySelector('svg.lucide-maximize2')).not.toBeNull();
+    expect(execCards[0]!.querySelector('svg.lucide-arrow-up-right')).toBeNull();
+  });
+});

@@ -3134,6 +3134,15 @@
       "owner": [
         "src/main/engine/session/sessionSwitchCoordinator.ts"
       ]
+    },
+    "674": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/pages/RacePage.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/RacePage.tsx"
+      ]
     }
   }
 }

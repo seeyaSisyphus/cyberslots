@@ -1,5 +1,13 @@
 # 更新记录
 
+> 🆕 **2026-11-25 追加（手机端赛马角色卡「查看执行过程」提示图标与 subagent 同构 —— 右上角箭头 `↗` 换双向展开放大 `⤢` `Maximize2`，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 的同名小节 · 契约 466 / 674）**：用户附手机端赛马角色卡截图提「**赛马选手放大的图标现在是一个右上角箭头，应该做成和 subagent 一样的双向箭头**」。
+> - **① 判据：功能设计遗漏 / 跨端图标语义收口（非纯代码 bug）** —— 同一个交互（整卡点按 → 就地弹出执行过程抽屉）在不同入口用了两种图标：手机 subagent 卡（`TurnParts`）与桌面赛马泳道头 / 放大弹层（`RaceLane` / `LaneZoom`）都是 `Maximize2`（`⤢`），只有手机赛马角色卡底栏行尾是 `ArrowUpRight`（`↗`）。而 `↗` 在本应用一贯代表「跳出去」（如泳道头「打开执行会话」），角色卡点按却是**就地展开**抽屉、不跳转；契约 466 当初只规划了「子代理与工作流」入口的图标同构，把赛马角色卡这个同义入口漏了。
+> - **② 落地（`mobile/src/pages/RacePage.tsx`）** —— 「参赛选手」区与「裁决与实施」区两处角色卡底栏行尾的 `ArrowUpRight`（11px）统一换成 `Maximize2`（13px，与桌面泳道头 / 手机 subagent 卡齐平），`lucide-react` 导入同步替换。**纯图标替换**：整卡点按打开 `RaceLaneSheet` 的热区、行首文案（`raceLaneViewAction` / `raceLaneRunningAction`）与并列的停止 / 重试 / 调整图标一律不动。
+> - **③ 回归锚点与验证** —— `mobile/src/pages/RacePage.test.tsx` 新增「角色卡放大图标同构」用例（`planning` 两张选手卡 + `building` 执行角色卡逐卡断言有 `svg.lucide-maximize2`、无 `svg.lucide-arrow-up-right`）；定向 `npx vitest run mobile/src/pages/RacePage.test.tsx -t "角色卡放大图标同构"` → **1 例全绿**；`npm run typecheck` 四段与全链静态门禁通过，改动文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**；真机观感**待用户实测**。
+> - **行为口诀**：**「就地展开用 `⤢`，跳出去才用 `↗` —— 赛马角色卡与 subagent 卡同规」**。
+>
+> 最后更新：2026-11-25（**手机端赛马角色卡放大入口图标同构** —— `↗` 换 `⤢` `Maximize2`，对齐 subagent 卡与桌面泳道 · 契约 466 / 674；定向用例全绿，真机待用户实测）
+
 > 🆕 **2026-11-25 追加（运行中开 Sidechat 不再写「源会话在切换时有任务执行」忙源公告 —— 该公告只属切引擎与普通 fork 对话，详见 [index.md](index.md) 同日条目与 [04-features/04-08-sidechat.md](04-features/04-08-sidechat.md) 的「忙源派生公告的适用面」小节 · 契约 673）**：用户附 Sidechat 面板截图（箭头指向顶部那条公告）提「**运行中开 sidechat，不需要提示顶部那个箭头所指的话吧，这个是运行时切引擎和 fork 对话时才有的**」。
 > - **① 判据：功能设计遗漏 / 适用范围收口（非纯代码 bug）** —— 忙源派生公告是 2026-11-09 为「切引擎 / 建分支」规划的：产出是**永久分支**，源会话后续进展不会流进来，必须告知用户去哪看。`appendBusyHandoverNote` 却按「源忙就公告」的无差别判据挂在 `SessionSwitchCoordinator.fork` 上 —— sidechat 靠 `forkSeedCount` 隐藏种子历史、依附源会话、只以「快照点」续问，公告恰好落在**用户唯一可见的位置**，把永久分支才成立的说法搬到一次临时提问上。
 > - **② 落地（`src/main/engine/session/sessionSwitchCoordinator.ts`）** —— `fork()` 公告出口收窄为 `if (sourceBusy && !opts?.sidechat)`（桌面 `chatStore.openSidechat` 与手机端 `SessionDispatchAppService.openSidechat` 均传 `{ sidechat: true }`，一处收口双端生效）。sidechat 的其余忙源隔离行为不变：不冷唤醒 / 驱动源引擎、禁原生与惰性 fork、历史按 `handover` 收口、种子照旧带「被中断」标记；切引擎（`forkToEngineInner`）与普通 fork 对话的公告一字不动；已落盘的旧公告不自动改写。

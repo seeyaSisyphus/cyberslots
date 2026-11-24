@@ -992,4 +992,20 @@
 
 **行为口诀**：**「设置页跟着发令面板排 —— 先配角色与选手 C，再定 AI 初审；初审的展开项留在初审分组里，不要再起一个前置『参赛阵容』」**。
 
+## 手机端赛马角色卡「查看执行过程」提示图标与 subagent 同构为 `Maximize2`（2026-11-25 追加，契约 466 / 674）
+
+**用户诉求**：用户附手机端赛马角色卡截图提「**赛马选手放大的图标现在是一个右上角箭头，应该做成和 subagent 一样的双向箭头**」。
+
+**判据：功能设计遗漏 / 跨端图标语义收口（非纯代码 bug）** —— 同一个交互（整卡点按 → 就地弹出执行过程抽屉）在不同入口用了两种图标：手机 subagent 卡（`mobile/src/components/TurnParts.tsx`）与桌面赛马泳道头 / 放大弹层（`RaceLane.tsx` / `LaneZoom.tsx`）都是 `Maximize2`（`⤢` 展开语义），只有手机赛马角色卡底栏行尾是 `ArrowUpRight`（`↗`）。而 `↗` 在本应用一贯代表「跳出去」（如泳道头「打开执行会话」），角色卡点按却是**就地展开**抽屉、不跳转，图标语义与行为不符；契约 466 当初只规划了「子代理与工作流」入口的图标同构，把赛马角色卡这个同义入口漏了。
+
+**落地（`mobile/src/pages/RacePage.tsx`）** —— 「参赛选手」区与「裁决与实施」区两处角色卡底栏行尾的 `<ArrowUpRight size={11} className="text-ink-faint shrink-0" />` 统一改为 `<Maximize2 size={13} className="text-ink-faint shrink-0" />`，`lucide-react` 导入同步替换（`ArrowUpRight` 移出、`Maximize2` 移入）。**纯图标替换**：整卡点按打开 `RaceLaneSheet` 的热区、行首文案（`raceLaneViewAction` / `raceLaneRunningAction`）与并列的停止 / 重试 / 调整图标一律不动；13px 与桌面泳道头、手机 subagent 卡取值齐平。
+
+**回归锚点（`mobile/src/pages/RacePage.test.tsx`）** —— 新增「角色卡放大图标同构（与 subagent 一致使用 Maximize2 双向箭头）」用例：`planning` 场取两张参赛选手卡、`building` 场取执行角色卡，逐卡断言存在 `svg.lucide-maximize2` 且不存在 `svg.lucide-arrow-up-right`。
+
+**验证**：`npx vitest run mobile/src/pages/RacePage.test.tsx -t "角色卡放大图标同构"` → **1 例全绿**（其余 50 例按 `-t` 跳过，按契约 417 **未跑全量**）；`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）通过；`npx oxlint mobile/src/pages/RacePage.tsx mobile/src/pages/RacePage.test.tsx` 0 warning / 0 error。
+
+**待用户实测**：手机端打开任意赛马详情页 → 看「参赛选手」与「裁决与实施」角色卡底栏最右侧：应为 `⤢` 双向放大箭头（不再是 `↗`），点按卡片仍正常弹出执行过程抽屉。
+
+**行为口诀**：**「就地展开用 `⤢`，跳出去才用 `↗` —— 赛马角色卡与 subagent 卡同规」**。
+
 > [← 返回总览](../index.md)
