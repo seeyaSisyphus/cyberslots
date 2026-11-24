@@ -1,38 +1,8 @@
 [
   {
-    "text": "<text:length=3>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=61>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=30>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=73>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=35>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=62>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
     "status": "in_progress",
     "title": "subagent",
-    "toolCallId": "call_00_AGBoG087RIqf6DPQj68M9784",
+    "toolCallId": "call_00_ET_1I2kOTlix8fyEIAp2L7k0456",
     "toolKind": "task",
     "toolName": "subagent",
     "turnId": 1,
@@ -41,7 +11,7 @@
   {
     "status": "in_progress",
     "title": "<text:length=17>",
-    "toolCallId": "call_00_AGBoG087RIqf6DPQj68M9784",
+    "toolCallId": "call_00_ET_1I2kOTlix8fyEIAp2L7k0456",
     "toolKind": "task",
     "toolName": "subagent",
     "turnId": 1,
@@ -52,12 +22,12 @@
       "subagent": {
         "agentType": "general"
       },
-      "taskPrompt": "<text:length=58>",
+      "taskPrompt": "<text:length=30>",
       "taskPromptTruncated": false
     },
     "status": "in_progress",
     "title": "<text:length=17>",
-    "toolCallId": "call_00_AGBoG087RIqf6DPQj68M9784",
+    "toolCallId": "call_00_ET_1I2kOTlix8fyEIAp2L7k0456",
     "toolKind": "task",
     "toolName": "subagent",
     "turnId": 1,
@@ -70,7 +40,7 @@
         "modelSource": "engine"
       }
     },
-    "toolCallId": "call_00_AGBoG087RIqf6DPQj68M9784",
+    "toolCallId": "call_00_ET_1I2kOTlix8fyEIAp2L7k0456",
     "turnId": 1,
     "type": "tool.upsert"
   },
@@ -89,11 +59,11 @@
         "model": "<text:length=8>/deepseek-v4-pro",
         "modelSource": "engine"
       },
-      "text": "<text:length=477>"
+      "text": "<text:length=502>"
     },
     "status": "in_progress",
     "title": "<text:length=17>",
-    "toolCallId": "call_00_AGBoG087RIqf6DPQj68M9784",
+    "toolCallId": "call_00_ET_1I2kOTlix8fyEIAp2L7k0456",
     "toolKind": "task",
     "toolName": "subagent",
     "turnId": 1,
@@ -102,17 +72,42 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12809
+    "used": 14244
   },
   {
-    "text": "<text:length=13>",
+    "text": "<text:length=1>",
     "turnId": 1,
     "type": "text.delta"
   },
   {
-    "text": "<text:length=42>",
+    "text": "<text:length=83>",
     "turnId": 1,
     "type": "text.delta"
+  },
+  {
+    "size": 0,
+    "type": "usage.update",
+    "used": 14395
+  },
+  {
+    "costUsd": 0.004098468,
+    "size": 0,
+    "type": "usage.update",
+    "used": 14395
+  },
+  {
+    "backgroundPending": true,
+    "stopReason": "end_turn",
+    "turnId": 1,
+    "type": "turn.ended",
+    "usage": {
+      "apiCalls": 2,
+      "cachedInputTokens": 23424,
+      "contextUsed": 14395,
+      "inputTokens": 28532,
+      "outputTokens": 107,
+      "totalTokens": 28639
+    }
   },
   {
     "alive": 0,
@@ -130,86 +125,61 @@
         "model": "<text:length=8>/deepseek-v4-pro",
         "modelSource": "engine"
       },
-      "taskPrompt": "<text:length=58>",
+      "taskPrompt": "<text:length=30>",
       "taskPromptTruncated": false,
-      "text": "<text:length=127>"
+      "text": "<text:length=161>"
     },
     "status": "completed",
     "title": "<text:length=17>",
-    "toolCallId": "call_00_AGBoG087RIqf6DPQj68M9784",
+    "toolCallId": "call_00_ET_1I2kOTlix8fyEIAp2L7k0456",
     "toolKind": "task",
     "toolName": "subagent",
     "turnId": 1,
     "type": "tool.upsert"
   },
   {
-    "text": "<text:length=16>",
-    "turnId": 1,
+    "turnId": 2,
+    "type": "turn.started"
+  },
+  {
+    "status": "running",
+    "type": "session.status"
+  },
+  {
+    "text": "<text:length=52>",
+    "turnId": 2,
     "type": "text.delta"
   },
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12952
+    "used": 14465
   },
   {
-    "text": "<text:length=43>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=25>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=16>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=29>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=32>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=36>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
-    "text": "<text:length=15>",
-    "turnId": 1,
-    "type": "text.delta"
-  },
-  {
+    "costUsd": 0.000419012,
     "size": 0,
     "type": "usage.update",
-    "used": 13059
+    "used": 14465
   },
   {
-    "costUsd": 0.004196896,
-    "size": 0,
-    "type": "usage.update",
-    "used": 13059
-  },
-  {
+    "backgroundKind": "task",
     "backgroundPending": false,
-    "stopReason": "end_turn",
-    "turnId": 1,
+    "durationMs": 0,
+    "showStats": true,
+    "stopReason": "background",
+    "turnId": 2,
     "type": "turn.ended",
     "usage": {
-      "apiCalls": 3,
-      "cachedInputTokens": 34048,
-      "contextUsed": 13059,
-      "inputTokens": 38594,
-      "outputTokens": 226,
-      "totalTokens": 38820
+      "apiCalls": 1,
+      "cachedInputTokens": 14336,
+      "contextUsed": 14465,
+      "inputTokens": 14451,
+      "outputTokens": 14,
+      "totalTokens": 14465
     }
+  },
+  {
+    "status": "idle",
+    "type": "session.status"
   }
 ]

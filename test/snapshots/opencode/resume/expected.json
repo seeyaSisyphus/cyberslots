@@ -1,60 +1,5 @@
 [
   {
-    "text": "<text:length=3>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=30>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=47>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=36>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=63>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=34>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=25>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=28>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=42>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=97>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
-    "text": "<text:length=50>",
-    "turnId": 1,
-    "type": "thinking.delta"
-  },
-  {
     "text": "<text:length=13>",
     "turnId": 1,
     "type": "text.delta"
@@ -62,13 +7,13 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12741
+    "used": 14132
   },
   {
-    "costUsd": 0.00325402,
+    "costUsd": 0.0034552320000000004,
     "size": 0,
     "type": "usage.update",
-    "used": 12741
+    "used": 14132
   },
   {
     "backgroundPending": false,
@@ -77,11 +22,11 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 1,
-      "cachedInputTokens": 8320,
-      "contextUsed": 12741,
-      "inputTokens": 12625,
-      "outputTokens": 116,
-      "totalTokens": 12741
+      "cachedInputTokens": 9216,
+      "contextUsed": 14132,
+      "inputTokens": 14126,
+      "outputTokens": 6,
+      "totalTokens": 14132
     }
   },
   {
@@ -93,6 +38,26 @@
     "type": "session.status"
   },
   {
+    "text": "<text:length=3>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=27>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=50>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
+    "text": "<text:length=38>",
+    "turnId": 2,
+    "type": "thinking.delta"
+  },
+  {
     "text": "<text:length=16>",
     "turnId": 2,
     "type": "text.delta"
@@ -100,13 +65,13 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12781
+    "used": 14200
   },
   {
-    "costUsd": 0.00036128399999999996,
+    "costUsd": 0.00043648,
     "size": 0,
     "type": "usage.update",
-    "used": 12781
+    "used": 14200
   },
   {
     "backgroundKind": "task",
@@ -118,11 +83,11 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 1,
-      "cachedInputTokens": 12672,
-      "contextUsed": 12781,
-      "inputTokens": 12773,
-      "outputTokens": 8,
-      "totalTokens": 12781
+      "cachedInputTokens": 14080,
+      "contextUsed": 14200,
+      "inputTokens": 14164,
+      "outputTokens": 36,
+      "totalTokens": 14200
     }
   },
   {

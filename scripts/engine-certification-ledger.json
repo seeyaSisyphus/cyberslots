@@ -851,7 +851,7 @@
         "filesSha256": "8c2aa30c96f2a46287ae3b77ac516667217a81bc69188491ff91a6e597e4e101"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -1086,6 +1086,47 @@
       "rollbackCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "certified"
+    },
+    {
+      "engine": "opencode",
+      "version": "2.4.1",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "capability-probe",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "steer",
+        "steer-ack",
+        "steer-cancel",
+        "subagent",
+        "todowrite"
+      ],
+      "evidenceSha256": "80fffe105cc498418c99f4b7c5aa2c1ce7ec4cc6a8de288e9aefa6dac2b70a30",
+      "recordedAt": "2026-11-24T01:50:26.345Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: resume：两份 2.4.1 probe 录制相对 2.3.2 均仅删除 in:ws:session.agent.selected 的 data.previous，run1/run2 结构方差=0；该帧已登记为内部 agent 选择回显，无卡片或会话状态消费方，删除不影响提问、工具、用量、回合收尾或 resume 续接，故接受此结构变化。 (resume:1)",
+        "accepted-review: 已审阅 18 场景 staging expected 与真实回放：approval/background/basic-turn/cancel/capability-probe/edit/plan/question-free-text/question-multi/steer/steer-ack/steer-cancel 为 toolCallId/requestId、usage.used/costUsd 和脱敏正文/分片值波动（cancel 的 expected 为 CLEAN）；question/shell/subagent/todowrite/compact/resume 的 thinking.delta 有无、text.delta 分片及 I/O 顺序变化不改变 permission.request/resolved、plan.update、tool.upsert、background.status、turn.started/ended 语义；subagent 后台收卡与自发 turn 2、compact 压缩卡、resume 两阶段续接均正常，18 场景 EngineTestDriver drive=ok 且无用户可见能力退化。"
+      ],
+      "revision": {
+        "gitHead": "66060f9048edf49b0bfb081289755a7d16c8e405",
+        "dirty": true,
+        "filesSha256": "8c714669ca785195cdaff1d8a8280e28414feef4557e764142fd3ddc9c6d1441"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
     }
   ]
 }

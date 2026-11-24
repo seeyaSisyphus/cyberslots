@@ -1,10 +1,10 @@
 {
   "description": "opencode cancel: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "2.3.2",
+  "engineVersion": "2.4.1",
   "protocolGen": "opencode.sse.v2",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-20T07:06:43.672Z",
+  "recordedAt": "2026-11-24T01:27:18.738Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "opencode.onSse",
   "driverType": "adapter",

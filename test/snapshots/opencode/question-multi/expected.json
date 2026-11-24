@@ -2,7 +2,7 @@
   {
     "status": "in_progress",
     "title": "question",
-    "toolCallId": "call_00_ET_CkcByBQFMiR6ItKR1KCE0451",
+    "toolCallId": "call_00_ET_6QTBvKv5PxcNJZ2eLfoY8384",
     "toolKind": "other",
     "toolName": "question",
     "turnId": 1,
@@ -11,7 +11,7 @@
   {
     "status": "in_progress",
     "title": "question",
-    "toolCallId": "call_00_ET_CkcByBQFMiR6ItKR1KCE0451",
+    "toolCallId": "call_00_ET_6QTBvKv5PxcNJZ2eLfoY8384",
     "toolKind": "other",
     "toolName": "question",
     "turnId": 1,
@@ -19,7 +19,7 @@
   },
   {
     "allowFreeText": true,
-    "body": "<text:length=5>\n• <text:length=3> — <text:length=13>\n• <text:length=4> — <text:length=14>",
+    "body": "<text:length=5>\n• <text:length=3> — <text:length=9>\n• <text:length=4> — <text:length=10>",
     "canBack": false,
     "isQuestion": true,
     "options": [
@@ -39,7 +39,7 @@
         "optionId": "skip"
       }
     ],
-    "requestId": "frm_1f7c9f53d001v4fDeg8HLv3I7l#0",
+    "requestId": "frm_20b2adab2001ih4IKiWa3KYFr5#0",
     "title": "(1/2) <text:length=26>",
     "turnId": 1,
     "type": "permission.request"
@@ -49,7 +49,7 @@
     "type": "session.status"
   },
   {
-    "requestId": "frm_1f7c9f53d001v4fDeg8HLv3I7l#0",
+    "requestId": "frm_20b2adab2001ih4IKiWa3KYFr5#0",
     "type": "permission.resolved"
   },
   {
@@ -62,7 +62,7 @@
     },
     "status": "completed",
     "title": "question",
-    "toolCallId": "call_00_ET_CkcByBQFMiR6ItKR1KCE0451",
+    "toolCallId": "call_00_ET_6QTBvKv5PxcNJZ2eLfoY8384",
     "toolKind": "other",
     "toolName": "question",
     "turnId": 1,
@@ -71,7 +71,7 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12838
+    "used": 14335
   },
   {
     "text": "<text:length=14>",
@@ -81,13 +81,13 @@
   {
     "size": 0,
     "type": "usage.update",
-    "used": 12894
+    "used": 14391
   },
   {
-    "costUsd": 0.00370392,
+    "costUsd": 0.004207368,
     "size": 0,
     "type": "usage.update",
-    "used": 12894
+    "used": 14391
   },
   {
     "backgroundPending": false,
@@ -96,11 +96,11 @@
     "type": "turn.ended",
     "usage": {
       "apiCalls": 2,
-      "cachedInputTokens": 21120,
-      "contextUsed": 12894,
-      "inputTokens": 25584,
-      "outputTokens": 148,
-      "totalTokens": 25732
+      "cachedInputTokens": 23424,
+      "contextUsed": 14391,
+      "inputTokens": 28580,
+      "outputTokens": 146,
+      "totalTokens": 28726
     }
   }
 ]
