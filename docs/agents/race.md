@@ -56,7 +56,7 @@
 
 483. **赛马内部只读约束不得串到施工方案 · 零改动不得判 PASS 交付（强制）**：规划/裁判角色的 `READONLY_GUARD` 是赛马**内部流程指令**、不是用户需求，严禁经最终方案【约束与不做的事】小节传给执行者（裁判提示词须显式排除，`finalPlanProblems` 须把整轮只读方案判为不可审计并重出）；执行者与审计员面对的是**实施结果**（`builderPrompt` / `auditPrompt` 须声明当前是实施与实施验收，不是规划评审），审计 PASS 与「改动摘要为空」同现时**一律驳回**并转为带问题的 FAIL 进入修复/未交付 —— 零改动严禁盖章为「已交付」。
 
-484. **赛马角色准入清单必须与状态机同源（强制）**：凡按角色的准入判定（远程 RPC 参数白名单、UI 入口可见性、编排器执行）一律以 `@shared/raceMachine` 中**该命令**的准入判据为唯一真源 —— 内部临时角色 `preJudge` 可被 `stopRole` 停止、却永不入 `updateRole` 可调集合，正是「同源」的含义；RPC 侧严禁拿「配置展示用」角色表 `RACE_ROLES`（不含 `preJudge`）当白名单，否则内部角色的动作会在进入业务逻辑前被 `-32602 invalid_params: role` 静默拒绝（2026-10-28 用户报障：手机端停不掉赛马初审）。新增角色或新增按角色的命令时，必须同批在状态机登记准入判据与回归锚点。
+484. **赛马角色准入清单必须与状态机同源（强制）**：凡按角色的准入判定（远程 RPC 参数白名单、UI 入口可见性、编排器执行）一律以 `@shared/raceMachine` 中**该命令**的准入判据为唯一真源 —— 内部临时角色 `preJudge` 可被 `stopRole` 停止，**也在 AI 初审开启时进入 `updateRole` 可调集合**（2026-11-25 起，见契约 676），正是「同源」的含义；RPC 侧严禁拿「配置展示用」角色表 `RACE_ROLES`（不含 `preJudge`）当白名单，否则内部角色的动作会在进入业务逻辑前被 `-32602 invalid_params: role` 静默拒绝（2026-10-28 用户报障：手机端停不掉赛马初审）。新增角色或新增按角色的命令时，必须同批在状态机登记准入判据与回归锚点。
 
 488. **赛马默认配置双端同源与跨端增量合并契约（强制）**：手机端「设置 → 赛马」与桌面 `RacePane` 必须写同一份 `AppSettings.race`，且发令面板预填（`race.defaults`）与公开设置投影必须复用同一投影函数（`toRemoteRaceDefaults`），严禁两处各写一套角色映射；远程写入必须经 `@shared/raceSettings` 的 `mergeRaceSettingsPatch` 按「角色维度 + 字段维度」增量合并后整份落盘（未提供的角色与字段保留原值，桌面专有开关一并保留），严禁手机端整表覆盖 —— 未知引擎在写入前整包拒绝，不得静默落到别家引擎。
 
@@ -95,3 +95,7 @@
 672. **赛马默认设置面板结构顺序必须对齐发起赛马契约（强制）**：双端「设置 → 赛马」的分组顺序必须与发令面板同构 —— 先「各角色默认（引擎 / 模型 / 思考深度）」角色行，紧随其下「默认启用第三选手（选手 C）」开关，再是独立的「AI 初审」分组（四档默认模式；`指定选手` 的预置采纳策略与 `仅建议` / `全自动` 的 `初审` 角色行就地展开于该分组内、模式选项之下）；**严禁**把第三选手开关与 AI 初审再打包成前置「参赛阵容」分组压在角色行之上（否则出现「先选采纳 A/B/C、才看到 A/B/C 配了什么引擎」的依赖倒置）。回归锚点：`src/renderer/src/components/SettingsRace.piCatalog.test.tsx`、`mobile/src/pages/SettingsPage.raceDefaults.test.tsx`。
 
 674. **赛马角色卡「查看执行过程」提示图标同构契约（强制）**：手机端赛马角色卡（参赛选手 / 裁决与实施两区）底栏行尾的「查看执行过程」提示图标必须与手机 subagent 卡、桌面泳道头同构，统一使用 `Maximize2`（对角双向展开箭头 `⤢`）；**严禁**再用 `ArrowUpRight`（`↗` 在本应用代表「跳出去 / 外部链接」，与整卡点按就地弹抽屉的行为语义不符）。整卡点按仍是唯一热区，图标只作提示，不得改成独立按钮或另叠文字。回归锚点：`mobile/src/pages/RacePage.test.tsx`（「角色卡放大图标同构」）。
+
+676. **赛马 AI 初审角色可调四层同源契约（强制）**：`preJudge` 一旦可被用户开启（`preJudgeMode` 为 `suggest` / `auto`，含「未显式配 `roles.preJudge`、回落裁判配置」的历史场次），四处按角色的清单必须**同批放行** —— 可调集合（`tuneableRolesForStage('judging')` / `allTuneableRoles`）、视图裁决（`resolveTuneDialogRoles` 与 `canTune`）、状态机准入（`raceCommandAllowed(updateRole)`）、远程 `race.updateRole` 白名单；`off` / `designate` 档一律不放行（关闭与预决策无初审角色可调）。保存必须落配置即弃旧会话，并在 `judging && !adopt` 窗口内清打断标记后按新配置**立刻重跑**初审（在飞且只改思考档不打断当回合）—— 否则「换了引擎还得手点重试」等于没修。回归锚点：`src/main/race/RaceOrchestrator.roleTune.test.ts`、`src/main/remote/rpcHandler.raceUpdateRole.test.ts`、`src/shared/raceMachine.test.ts`、`mobile/src/components/RaceTuneSheet.test.tsx`。
+
+677. **赛马阶段进度秩单一真源契约（强制）**：阶段进度可视化（进度线宽度、节点已完成 / 当前态）只许用电路下标 `raceCircuitRank`（`config` 不入赛道；`repairing` 一律按 `building` 取，避免越过回环起点）；`fillRank` / `raceStageRank` 的「已到达」语义只供角色冲线判定（`roleStatusForStageView`）消费，**严禁**拿来画进度线 —— 两套秩差一位，`judging` 会被画到第 4 步「执行」（2026-11-24 手机端实测越界）。回归锚点：`mobile/src/pages/RacePage.test.tsx`（裁判环节断言进度线宽 `33.33%`）。

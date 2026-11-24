@@ -180,6 +180,28 @@ describe('RoleTuneDialog 整场总控档', () => {
     expect(hasRoleRow(c, '选手 A')).toBe(false);
     expect(hasRoleRow(c, '执行者')).toBe(false);
   });
+
+  it('judging + AI 初审开启 → 列出初审行且规划阶段总控标为待执行；off/designate 不列', async () => {
+    const withPre = race('judging', {
+      preJudgeMode: 'suggest',
+      roles: { ...ROLES, preJudge: { engine: 'kimi', modelId: 'k3' } },
+    });
+    const c = await mount(withPre);
+    expect(hasRoleRow(c, '初审')).toBe(true);
+
+    const planOverall = await mount(
+      race('planning', {
+        preJudgeMode: 'suggest',
+        roles: { ...ROLES, preJudge: { engine: 'kimi', modelId: 'k3' } },
+      }),
+      true,
+    );
+    expect(hasRoleRow(planOverall, '初审')).toBe(true);
+    expect(planOverall.querySelector('[data-tune-role="preJudge"] [data-tune-phase]')?.getAttribute('data-tune-phase')).toBe('upcoming');
+
+    const off = await mount({ ...withPre, preJudgeMode: 'off' }, true);
+    expect(hasRoleRow(off, '初审')).toBe(false);
+  });
 });
 
 /**

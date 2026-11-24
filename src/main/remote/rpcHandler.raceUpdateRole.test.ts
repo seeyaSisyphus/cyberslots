@@ -116,9 +116,22 @@ describe('race.updateRole · 角色白名单', () => {
     expect(updates.map((u) => u.role)).toEqual(['judge', 'racerA']);
   });
 
-  it('preJudge / 垃圾值 → invalid_params: role', () => {
+  it('preJudge 放行（AI 初审可调整并丢弃 agentPreset）', () => {
+    const roles: RaceRoleConfigs = { ...ROLES, preJudge: { engine: 'codex', modelId: 'm' } };
+    const { raceUpdateRole, updates } = makeHandler('judging', roles);
+    raceUpdateRole({
+      raceId: 'race-1',
+      role: 'preJudge',
+      cfg: { engine: 'kimi', modelId: 'k3', effort: 'high', agentPreset: 'minimal' },
+    });
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.role).toBe('preJudge');
+    expect(updates[0]!.cfg).toMatchObject({ engine: 'kimi', modelId: 'k3', effort: 'high' });
+    expect(updates[0]!.cfg).not.toHaveProperty('agentPreset');
+  });
+
+  it('垃圾值 / 缺省 role → invalid_params: role', () => {
     const { raceUpdateRole } = makeHandler();
-    expect(() => raceUpdateRole({ raceId: 'race-1', role: 'preJudge', cfg })).toThrow(/role/);
     expect(() => raceUpdateRole({ raceId: 'race-1', role: 'nope', cfg })).toThrow(/role/);
     expect(() => raceUpdateRole({ raceId: 'race-1', cfg })).toThrow(/role/);
   });

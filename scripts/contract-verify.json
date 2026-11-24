@@ -3154,6 +3154,41 @@
         "mobile/src/components/EnginePicker.tsx",
         "src/renderer/src/components/composer/XAgentPopover.tsx"
       ]
+    },
+    "676": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/race/RaceOrchestrator.roleTune.test.ts",
+        "src/main/remote/rpcHandler.raceUpdateRole.test.ts",
+        "src/shared/raceMachine.test.ts",
+        "mobile/src/components/RaceTuneSheet.test.tsx"
+      ],
+      "owner": [
+        "src/shared/race.ts",
+        "src/shared/raceMachine.ts",
+        "src/shared/raceViewModel.ts",
+        "src/main/race/raceRoleSupport.ts",
+        "src/main/remote/rpcRaceHandlers.ts"
+      ]
+    },
+    "677": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/pages/RacePage.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/RacePage.tsx"
+      ]
+    },
+    "678": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/pages/RacePage.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/pages/RacePage.tsx",
+        "src/shared-ui/components/PlanetOrbit.tsx"
+      ]
     }
   }
 }

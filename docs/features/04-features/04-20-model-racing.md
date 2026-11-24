@@ -1008,4 +1008,32 @@
 
 **行为口诀**：**「就地展开用 `⤢`，跳出去才用 `↗` —— 赛马角色卡与 subagent 卡同规」**。
 
+## 赛马 AI 初审可调可重跑 + 手机端赛程节点还原（2026-11-25 追加，契约 484 改写 / 676 / 677 / 678）
+
+**用户诉求**：用户附手机端赛马截图报两条「**初审执行失败，没有调整选手重新执行的配置之处**」「**顶部步骤条裁判处也少了图标，星芒围绕没有图标的中线转**」。
+
+**判据：一条功能设计遗漏 + 两条纯代码问题** ——
+- **① 初审不可调 = 功能设计遗漏**：`preJudge` 自 2026-08 起被定义为「编排器内部临时角色，不计入 `RACE_ROLES`」，于是四处按角色的清单都不放行它 —— 可调集合 `tuneableRolesForStage` / `allTuneableRoles`、视图裁决 `resolveTuneDialogRoles` + `canTune`、状态机 `raceCommandAllowed(updateRole)`、远程 `race.updateRole` 白名单。但 AI 初审**本就是用户可开启的角色**（`suggest` / `auto` 且已配 `roles.preJudge`，历史场次还会回落裁判配置），初审一旦失败（模型没额度 / 看门狗降级）整场就卡在裁判阶段：角色卡只有「重试」，换不了引擎与模型，重试只会再撞同一个死模型。契约 94 / 352 当初只规划了「选手 / 裁判 / 执行者 / 审计」四类角色的入口覆盖，漏了「内部角色一旦可被用户开启，就同属可调面」。
+- **② 进度线越过「裁判」 = 纯代码问题**：手机端 `fillIdx` 取的是 `race.fillRank`（= `raceStageRank`，含 `config` 的 1..6「已到达」语义），与 0..5 的电路下标差一位，`judging` 直接被画到第 4 步「执行」。
+- **③ 第 3 步圆片只剩星芒 = 纯代码问题**：节点圆片与常驻星轨同层 —— 动画 SVG 嵌在带 `scale-110`、`transition-all` 与 `box-shadow` 的容器里，移动端 Chromium 把动画子层独立合成后，静态圆片背景与编号整层丢失，看到的就是「星芒绕着一根中线转」。
+
+**落地**：
+- **共享可调真源（`src/shared/race.ts`）** —— `tuneableRolesForStage('judging')` 改为 `选手 A/B/C + preJudge + 裁判`；`allTuneableRoles` 总控集合同步加入（`done` 仍返回空集，`updateRole` 的门是 NOT_DONE）。
+- **准入（`src/shared/raceMachine.ts`）** —— `updateRole` 为 `preJudge` 单列判据：`preJudgeMode` 为 `off` / `designate` 时拒，既无 `roles.preJudge` 又非 `suggest` / `auto` 时拒，其余放行；`RaceMachineState` 补 `preJudgeMode` 字段。
+- **视图（`src/shared/raceViewModel.ts`）** —— `resolveTuneDialogRoles` 按 `preJudgeMode` 过滤（`off` / `designate` 自动剔除，不靠调用方各自判）并支持 `focusRole = 'preJudge'`；`canTune` 与 `banner.tuneableRoles` 统一走 `raceCommandAllowed(updateRole)`。
+- **主进程（`src/main/race/raceRoleSupport.ts`）** —— 新增 `applyRaceUpdatePreJudge`：引擎 / 模型变更即 `abortRoleTurn(…, 'retire-session')` 弃旧会话并落 `retireSession`；`judging && !adopt` 窗口内先 `clearInterrupted` 再立即 `runPreJudge(g)` 用新配置重跑；在飞且**只调思考档**时不打断当回合。写入配置时把 `preJudgeRecommendation` / `preJudgeSettled` 一并复位（`raceReducer` 的 `role.updateConfig`），避免旧推荐继续冒充新配置的结论。
+- **远程（`src/main/remote/rpcRaceHandlers.ts` / `src/main/remote/rpcRaceHandlers` 的 `raceUpdateRole`）** —— 白名单由「仅 `RACE_ROLES`」改为放行 `preJudge`，并按 `raceRoleConfigOf` 合并旧配置（历史场次无 `roles.preJudge` 时回落裁判配置），`agentPreset` 一律剥掉（初审没有模式档）。
+- **手机端（`mobile/src/pages/RacePage.tsx`）** —— `fillIdx` 改回 `race.stage === 'repairing' ? raceCircuitRank('building') : race.circuitRank`（回环中不越过起点，与桌面 `RaceCircuit` 连线同口径）；节点徽标结构改为「静态圆片」与「星轨 `PlanetOrbit`」兄弟并列（外层 `relative isolate` + 底线 `z-0` / 网格 `z-10` / 星轨 `z-20`），圆片容器过渡由 `transition-all` 改 `transition-colors`，编号恒可见。
+
+**回归锚点**：
+- `mobile/src/pages/RacePage.test.tsx` —— 新增「裁判环节：步骤条高亮线停在第 3 步（2/5）且第 3 步圆形数字「3」与行星轨道拆为兄弟节点」（断言进度线宽 `33.33%`、圆片内无 `svg`、星轨为兄弟节点且带 `circle[r="15"]`）与「初审执行失败（stopped）：初审卡片保留并同时提供「重试」与「调整角色」（预聚焦 preJudge）」。
+- `src/shared/raceMachine.test.ts`（`preJudge` 准入四态：未配置 / `suggest` / `auto` + 配置 / `off` / `designate` / `done`）、`src/shared/race.test.ts` 与 `src/shared/raceViewModel.test.ts`（可调集合、`focusRole`、`canTune`）、`test/parity/raceViewModelCrossEnd.test.ts`（双端 `canTune` 一致）。
+- `src/main/race/RaceOrchestrator.roleTune.test.ts`（保存即弃旧会话 + `judging && !adopt` 窗口按新配置重跑、在飞只调思考档不打断）、`src/main/remote/rpcHandler.raceUpdateRole.test.ts`（白名单放行 `preJudge` 且剥 `agentPreset`）、桌面 `RoleTuneDialog.test.tsx` 与手机 `RaceTuneSheet.test.tsx`（初审行可调、`off` / `designate` 不列、保存下发 `race.updateRole(preJudge)`）。
+
+**验证**：定向 `npx vitest run` **8 文件 / 138 例全绿**；`mobile/src/pages/RacePage.test.tsx` **50 通过 / 1 例既有失败**（`完赛（done）` 收束计数 3≠2 —— 该例在改动前 HEAD 的临时 worktree 中单独复跑同样失败，与本改动无导入交集，未在本次顺手改）；`npm run typecheck:node` / `typecheck:mobile` 通过；`contract-verify` / `agents-md check` 通过。按契约 417 **未跑全量**。
+
+**待用户实测**：① 开 AI 初审（`仅建议` / `全自动`）跑到裁判阶段、让初审失败停下 → 初审角色卡应同时有「重试」与滑杆「调整角色」，点滑杆抽屉应预聚焦「初审」行（只列初审）；② 换成另一引擎 / 模型保存 → 抽屉关闭后初审卡片切回运行中并按新配置重跑（旧会话保留可回看）；③ 手机端步骤条：`裁判` 环节时金色进度线停在第 3 步（不再画到「执行」），第 3 步圆片金底 + 白色「3」清晰可见、三颗星芒在圆片外圈公转。
+
+**行为口诀**：**「初审也是角色 —— 能开就能调，调完立刻按新配置重跑；进度线只认电路下标，圆片和星芒不许同层」**。
+
 > [← 返回总览](../index.md)
