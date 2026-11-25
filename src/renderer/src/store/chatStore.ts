@@ -83,6 +83,7 @@ import {
 } from './chatStoreHelpers';
 import {
   applyEnvelope,
+  applyEnvelopeBatch,
   cancelWatchdogs,
   chatRuntimeFlags,
   clearCancelling,
@@ -121,6 +122,7 @@ export { buildRecordingSelectionText as buildWebRecordingMessage } from '@shared
 export {
   announceSystem,
   applyEnvelope,
+  applyEnvelopeBatch,
   applyRaceResultPatched,
   applySessionMessagesTruncated,
   bumpSessionUpdatedAt,

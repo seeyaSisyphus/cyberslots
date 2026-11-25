@@ -12,6 +12,7 @@ import { join } from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { DEFAULT_XAGENT_SETTINGS } from '@shared/xagent';
 import { SettingsStore } from '../config/settings';
 import { DirectUsageRecorder } from '../usage/directUsage';
 import { DshCatalogService } from './dsh/DshCatalog';
@@ -117,5 +118,44 @@ describe('契约 448 · session/*.ts 运行时解耦边界与生产清理路径'
     expect(clearQueueCoordinator).toHaveBeenCalledTimes(1);
     expect(clearClock).toHaveBeenCalledTimes(1);
     expect(seen3).toBeDefined();
+  });
+
+  it('缺少 onChanged 的最小 settings 替身可正常装配与销毁；真实 SettingsStore 在 xagent.enabled 恢复时唤醒队列并在 disposeAll 后退订', async () => {
+    const minimalSm = new SessionManager(
+      { get: () => ({ cnyRate: 7.2, errorRetry: { enabled: false }, notifications: {}, workspaces: [] }) } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+    managers.push(minimalSm);
+    await expect(minimalSm.disposeAll()).resolves.toBeUndefined();
+
+    const settings = new SettingsStore(state.dir);
+    settings.set({ xagent: { ...DEFAULT_XAGENT_SETTINGS, enabled: false } });
+    const sm = new SessionManager(
+      settings,
+      new OpencodeServerHost(),
+      new OpencodeEventHub(new OpencodeServerHost()),
+      new KapServerHost({ adoptExternal: false }),
+      new DshServerHost({}, undefined),
+      new DshCatalogService(new DshServerHost({}, undefined)),
+      new DirectUsageRecorder(join(state.dir, 'usage-direct-ledger-xagent.json')),
+    );
+    managers.push(sm);
+    const restoreSpy = vi.spyOn(SessionQueueCoordinator.prototype, 'onDispatchCapabilityRestored');
+    try {
+      settings.set({ xagent: { ...DEFAULT_XAGENT_SETTINGS, enabled: true } });
+      expect(restoreSpy).toHaveBeenCalledTimes(1);
+
+      await sm.disposeAll();
+      settings.set({ xagent: { ...DEFAULT_XAGENT_SETTINGS, enabled: false } });
+      settings.set({ xagent: { ...DEFAULT_XAGENT_SETTINGS, enabled: true } });
+      expect(restoreSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      restoreSpy.mockRestore();
+    }
   });
 });

@@ -74,5 +74,13 @@ describe('envelopeSequence', () => {
     expect(classifyEnvelopeSequence(cur, 2, 6)).toBe('contiguous');
     expect(classifyEnvelopeSequence(cur, 2, 7)).toBe('gap');
     expect(classifyEnvelopeSequence(cur, 3, 1)).toBe('contiguous');
+
+    // Coalesced contiguous ranges [seqStart, seq]:
+    expect(classifyEnvelopeSequence(undefined, 2, 12, 10)).toBe('contiguous');
+    expect(classifyEnvelopeSequence(cur, 2, 8, 6)).toBe('contiguous');
+    expect(classifyEnvelopeSequence(cur, 2, 8, 7)).toBe('gap');
+    expect(classifyEnvelopeSequence(cur, 2, 5, 3)).toBe('stale');
+    expect(classifyEnvelopeSequence(cur, 2, 7, 4)).toBe('gap');
+    expect(classifyEnvelopeSequence(cur, 3, 4, 1)).toBe('contiguous');
   });
 });

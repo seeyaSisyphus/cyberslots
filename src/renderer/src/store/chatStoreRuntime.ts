@@ -3,6 +3,7 @@ import type { EngineEvent, EngineEventEnvelope, UnifiedMessage } from '@shared/t
 import { rlog } from '../log/logger';
 import {
   applyDesktopEnvelope,
+  applyDesktopEnvelopeBatch,
   resetDesktopEnvelopeCursorsForTest,
   type DesktopProjectorHost,
 } from './desktopEventProjector';
@@ -284,9 +285,14 @@ export const PROJECTOR_HOST: DesktopProjectorHost = {
   turnErrorRetryInFlight,
 };
 
-/** 引擎事件归约入口（onEngineEvent 合批后逐条调用；导出供测试直喂）。 */
+/** 引擎事件单条归约入口（导出供测试直喂）。 */
 export function applyEnvelope(set: ChatSetFn, get: ChatGetFn, envelope: EngineEventEnvelope): void {
   applyDesktopEnvelope(set, get, PROJECTOR_HOST, envelope);
+}
+
+/** 引擎事件批量归约入口（onEngineEvent 原始批次直入：先序检后合批）。 */
+export function applyEnvelopeBatch(set: ChatSetFn, get: ChatGetFn, envelopes: readonly EngineEventEnvelope[]): void {
+  applyDesktopEnvelopeBatch(set, get, PROJECTOR_HOST, envelopes);
 }
 
 /** 清理已删除会话在模块级 Map/Set/Timer 中持有的瞬态状态，防止句柄泄漏。 */

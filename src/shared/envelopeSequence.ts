@@ -40,23 +40,26 @@ export function isSequenceStale(
 }
 
 /**
- * Classify incoming `(epoch, seq)` against `cursor` for ordered consumers that recover gaps:
+ * Classify incoming `(epoch, seq)` (or coalesced contiguous range `[seqStart, seq]`)
+ * against `cursor` for ordered consumers that recover gaps:
  * - `'unsequenced'`: missing `epoch` or `seq`
- * - `'stale'`: older epoch, duplicate `seq`, or earlier `seq` in the same epoch
- * - `'contiguous'`: first sequenced frame (`!cursor`), bumped epoch, or exact `cursor.seq + 1`
- * - `'gap'`: same epoch with `seq > cursor.seq + 1`
+ * - `'stale'`: older epoch, duplicate `seq`, or earlier `seq` (entire range `<= cursor.seq`) in the same epoch
+ * - `'contiguous'`: first sequenced frame (`!cursor`), bumped epoch, or exact `start === cursor.seq + 1`
+ * - `'gap'`: same epoch with missing frames before `start` (`start > cursor.seq + 1`) or partial overlap
  */
 export function classifyEnvelopeSequence(
   cursor: EnvelopeCursor | undefined,
   epoch: number | undefined,
   seq: number | undefined,
+  seqStart?: number,
 ): EnvelopeSequenceKind {
   if (epoch === undefined || seq === undefined) return 'unsequenced';
   if (!cursor) return 'contiguous';
   if (epoch < cursor.producerEpoch) return 'stale';
   if (epoch > cursor.producerEpoch) return 'contiguous';
   if (seq <= cursor.seq) return 'stale';
-  return seq === cursor.seq + 1 ? 'contiguous' : 'gap';
+  const start = seqStart ?? seq;
+  return start === cursor.seq + 1 ? 'contiguous' : 'gap';
 }
 
 /**

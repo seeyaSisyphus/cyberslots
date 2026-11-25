@@ -131,3 +131,30 @@
 **验证**：`sessionEventRouter.errorIsolation.test.ts`（运行时归约抛错 → `resync` 且省略 `ops`/`runtimePatch`，后续事件不受影响）、`chatStore.opsView.test.ts`（`resync` 阻断半残 `turn.ended` 副作用，仅重水合）、`remoteService.errorIsolation.test.ts`（`resync` 不推 stream；失败事件不预烧 `seq`，同 `seq` 重放可正常投影；`dropSession` 清账帧经 JSON 往返仍是 `retry: null`）、`remoteStore.runtimePartial.test.ts`（JSON 往返后 `retry` 键被删除、`models`/`usage` 保留）全部通过。
 
 **行为口诀**：**「失败只发 resync，半残事件不许穿透；游标处理完再走，清零走 JSON 安全值」**。
+
+---
+
+## 八、信封序号连续性检查前置于合批：合批携带 `seqStart..seq` 区间（2026-11-26，功能设计遗漏收口（契约 686））
+
+用户在 Windows 上报「流式输出时界面严重卡顿，输入、滚动明显卡顿，其他软件正常」，并附现场采样：整机 CPU 23.9% / 内存 61.4%，渲染进程私有内存约 952 MB、CPU 8.2%（12 逻辑核下约吃满 1 核）；`renderer-2026-11-25.jsonl` 每 1–2 秒出现一次 `desktop envelope seq gap; resyncing session`（2026-11-24 全天 36,183 次），样本 `expectedFromSeq: 64518 / firstBufferedSeq: 64519 / resumedAtSeq: 64548` 满足 `firstBufferedSeq = expectedFromSeq + 1`。
+
+**根因（判据：功能设计遗漏收口，非纯代码 bug）**
+
+- ⓐ 主进程 `SessionEventRouter.forward()` 给**每条** `text.delta` / `thinking.delta` 各盖一个严格递增 `seq`（`MainEnvelopeSequencer`），再按 16 ms 窗口整批经 `IPC.engineEvent` 下发；渲染层 `chatStoreCatalogInit` 却在**序号检查之前**调用 `coalesceEngineEventEnvelopes(envelopes)`，而合批只保留末条 `seq`（区间信息丢失）⇒ 中间序号从序检视角「凭空消失」。
+- ⓑ 两条相邻设计各自成立却从未对接：「合批降派发」（性能优化，2026-10 引入）与「乱序缓冲 + 缺口恢复」（可靠性，2026-11-16 引入，`classifyEnvelopeSequence` 要求严格 `cursor.seq + 1`）属同一交互的两条路径只规划了其中一条 ⇒ 流式期稳定进入 `合批 → 假 gap → 50 ms 缓冲 → flushGapRecovery 强制 hydrateSession(force) + sessionList() → 下一批再合批` 死循环，表现为单核持续繁忙与内存膨胀。
+
+**落地**
+
+- **① 序检前置与批量入口（`src/renderer/src/store/desktopEventProjector.ts`）** —— 新增 `applyDesktopEnvelopeBatch`：`onEngineEvent` 原始批次整批直入，逐条按 `(producerEpoch, seq)` 分类（`stale` 丢弃 / 真 `gap` 原始单帧入 `gapBuffers` / `contiguous` 收进就绪队列并排空缓冲中已连续帧），**只对已确认有序的就绪帧**合批后归约；`applyDesktopEnvelope` 退化为单条委托（`applyDesktopEnvelopeBatch(set, get, host, [envelope])`）；`flushGapRecovery` 排空同样按「同 `set`/`get`/`host` 的连续簇」合批（`flushReadyItems`），避免恢复期又退回逐条派发。
+- **② 缓冲按区间对齐** —— `enqueueGapFrame` 以 `(seqStart, seq)` 去重、先按 `seqStart` 再按 `seq` 排序；`drainContiguousGapFrames` 只认 `headStart === cur.seq + 1` 并把游标推进到区间末端 `headEnd`；`flushGapRecovery` 的游标推进改为「只前进不后退」（同代际 `envSeq > cur.seq` 或换代才写），`firstBufferedSeq` 取区间起点。
+- **③ 合批区间与严格连续性（`src/shared/domain/session.ts` / `src/shared/envelopeSequence.ts` / `src/renderer/src/store/pendingMessages.ts`）** —— `EngineEventEnvelope` 新增可选 `seqStart`（仅渲染层合批连续流式 delta 时写入，与 `seq` 构成闭区间，未合批/无序号帧一律省略）；`classifyEnvelopeSequence(cursor, epoch, seq, seqStart?)` 按区间**起点**判 `contiguous` / `gap`（整段 `<= cursor.seq` 才算 `stale`，部分重叠按 `gap` 交缓冲而不是静默重放）；`coalesceEngineEventEnvelopes` 收紧为「双方均无序号」或「同代际且 `nextSeqStart === 前一帧 seq + 1`」才合并并保留 `seqStart` —— 跳号（`1,3`）与有序/无序混排一律不合并，**真丢帧绝不被合批掩盖**。
+- **④ 接线（`src/renderer/src/store/chatStoreCatalogInit.ts` / `chatStoreRuntime.ts` / `chatStore.ts`）** —— `onEngineEvent` 改调 `applyEnvelopeBatch(set, get, envelopes)` 并导出该入口，删除原先 `coalesceEngineEventEnvelopes → applyEnvelope` 循环；`applyEnvelope` 保留给单条测试路径。
+- **⑤ 附带的纯代码 bug（`src/main/engine/session/sessionCoordinatorAssembly.ts`）** —— `deps.settings.onChanged(...)` 无条件调用，8 个以最小替身 `{ get: () => … } as never` 构造 `SessionManager` 的测试文件集体崩 `TypeError: deps.settings.onChanged is not a function`；改为能力探测 `typeof deps.settings?.onChanged === 'function'` 与 `offSettingsChanged?.()`，与 `SessionManager` / `PetBubbleWindow` / `remoteService` 既有写法同口径。
+
+**关键文件**：`src/renderer/src/store/desktopEventProjector.ts`、`src/renderer/src/store/pendingMessages.ts`、`src/renderer/src/store/chatStoreRuntime.ts`、`src/renderer/src/store/chatStoreCatalogInit.ts`、`src/shared/envelopeSequence.ts`、`src/shared/domain/session.ts`、`src/main/engine/session/sessionCoordinatorAssembly.ts`、`docs/agents/session.md`（契约 686）。
+
+**验证**：定向 **6 文件 / 36 例全绿**（`desktopEventProjector` / `desktopEventProjector.sessionMeta` / `chatStore.coalesce` / `chatStore.opsView` / `envelopeSequence` / `SessionManager.contract448`）。新增锚点：连续 `seq=1,2,3` 流式在三种走法（批量入口、`coalesce → applyEnvelope`、`init()` 真实 `onEngineEvent` 接线）下都不触发 `hydrateSession(force)` / `sessionList()` / `desktop envelope seq gap`，且单批 N 条 delta 仍折叠为 1 次派发；真缺口（批内缺 `seq`、跨批缺 `seq`）仍缓冲、迟到回补与超时强制重水合，并覆盖批内乱序 `[1,3,2]`、部分重叠重放与 `DESKTOP_SEQ_GAP_MAX_BUFFERED` 触顶；持续 600 批（约 2,100 帧）高频流式零 gap 日志、零重水合；`coalesceEngineEventEnvelopes` 对 `seq=1,3` 与有序/无序混排不再合并。按契约 417 **未跑全量**。
+
+**待用户实测（Windows 端）**：开一个历史较长的会话发起 1–3 分钟持续流式输出并同时滚动、输入草稿，期望不再每 1–2 秒卡顿、渲染进程 CPU 不再吃满单核，`renderer-YYYY-MM-DD.jsonl` 在流式期间不再周期性出现 `desktop envelope seq gap; resyncing session`。
+
+**行为口诀**：**「先验序号再合批 —— 只合严格相邻的帧，且必须带上完整序号区间；真缺口永远不许被合批吞掉」**。

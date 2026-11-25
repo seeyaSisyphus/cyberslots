@@ -1051,8 +1051,12 @@ export interface EngineEventEnvelope {
   lane?: import('../envelopeSequence').EngineEventLane;
   /** 主进程事件生产者世代号（重连 / clearAll 时递增），与 `seq` 配对用于乱序与回放去重。 */
   producerEpoch?: number;
-  /** 同一 `(producerEpoch, sessionId, lane)` 下严格递增序列号（1 起步）。 */
+  /** 同一 `(producerEpoch, sessionId, lane)` 下严格递增序列号（1 起步）。
+   *  渲染层合批连续流式 delta 时表示该合并片段覆盖的末尾序号，起始序号见 `seqStart`。 */
   seq?: number;
+  /** 仅渲染层合批连续流式 delta 时写入：覆盖的起始序号（与 `seq` 构成闭区间 `[seqStart, seq]`）。
+   *  未合批或无序号的信封一律省略该键。 */
+  seqStart?: number;
   /** 宿主经统一纯归约器 `foldSessionRuntime` 算出的运行态增量补丁（wire 上以 `null` 表达显式清零）。 */
   runtimePatch?: import('../sessionRuntimeFold').RuntimeFoldWirePatch;
   /** 主进程权威折叠（messageStore）对本事件产出的消息变更 ops —— 渲染层

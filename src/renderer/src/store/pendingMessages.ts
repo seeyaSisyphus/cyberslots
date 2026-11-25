@@ -66,13 +66,23 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
     const prev = out[out.length - 1];
     const sameLane = (prev?.lane ?? 'session') === (envelope.lane ?? 'session');
     const sameEpoch = prev?.producerEpoch === envelope.producerEpoch;
-    const monotonicOk =
+    const prevSeq = prev?.seq;
+    const nextSeq = envelope.seq;
+    const nextSeqStart = envelope.seqStart ?? nextSeq;
+    // 仅允许「双方均无序号」或「同代际且严格相邻 (nextSeqStart === prevSeq + 1)」合并：
+    // 禁止把跳号（真丢帧）或有序/无序帧混并，否则会掩盖真实缺口。
+    const contiguousSeqOk =
       sameEpoch &&
-      (prev?.seq === undefined || envelope.seq === undefined || envelope.seq > prev.seq);
+      ((prevSeq === undefined && nextSeq === undefined) ||
+        (prevSeq !== undefined &&
+          nextSeq !== undefined &&
+          nextSeqStart !== undefined &&
+          nextSeq >= nextSeqStart &&
+          nextSeqStart === prevSeq + 1));
     if (
       prev &&
       sameLane &&
-      monotonicOk &&
+      contiguousSeqOk &&
       prev.sessionId === envelope.sessionId &&
       isStreamDelta(prev.event) &&
       isStreamDelta(envelope.event) &&
@@ -84,11 +94,13 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
       const resync = prev.resync || envelope.resync;
       const lane = envelope.lane ?? prev.lane;
       const producerEpoch = envelope.producerEpoch ?? prev.producerEpoch;
-      const seq = envelope.seq ?? prev.seq;
+      const seq = nextSeq;
+      const seqStart = prevSeq !== undefined && seq !== undefined ? (prev.seqStart ?? prevSeq) : undefined;
       const runtimePatch = envelope.runtimePatch ?? prev.runtimePatch;
       const carry = {
         ...(lane !== undefined ? { lane } : {}),
         ...(producerEpoch !== undefined ? { producerEpoch } : {}),
+        ...(seqStart !== undefined && seqStart !== seq ? { seqStart } : {}),
         ...(seq !== undefined ? { seq } : {}),
         ...(runtimePatch !== undefined ? { runtimePatch } : {}),
         ...(ops.length ? { ops } : {}),

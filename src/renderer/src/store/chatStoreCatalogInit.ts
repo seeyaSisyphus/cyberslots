@@ -14,13 +14,12 @@ import {
   seedEffortsFromMetas,
   sessionMetasEqual,
 } from './chatStoreHelpers';
-import { applyEnvelope, chatRuntimeFlags } from './chatStoreRuntime';
+import { applyEnvelopeBatch, chatRuntimeFlags } from './chatStoreRuntime';
 import type { ChatGetFn, ChatSetFn, ChatState, ChatSubscribeFn } from './chatStoreTypes';
 import { notifyNewCompatAudit, seedCompatAuditBaseline } from './compatAlertBridge';
 import { refreshEngineConfigsTrackedAction } from './engineConfigsRefresh';
 import { loadPiCatalogAction } from './piCatalogLoader';
 import { bindOutboxSnapshotListener } from './outboxBridge';
-import { coalesceEngineEventEnvelopes } from './pendingMessages';
 import { useWebNotifyStore } from './webNotifyStore';
 import { useWebPasswordStore } from './webPasswordStore';
 import { useWebPermissionStore } from './webPermissionStore';
@@ -275,13 +274,10 @@ export function createChatCatalogInitActions(
       unsubscribe?.();
       unsubscribe = window.cyberslots.onEngineEvent((payload) => {
         // 主进程 16ms 合批后一次可能送来多个 envelope（兼容旧单条路径）。
+        // 先按原始信封完成 (producerEpoch, seq) 连续性检查与乱序排空，再对已确认有序的
+        // 连续 text/thinking delta 合批归约 —— 避免合批吞掉中间 seq 引发虚假 gap 重水合。
         const envelopes = Array.isArray(payload) ? payload : [payload];
-        // 同会话、同回合、同类型的连续 text/thinking delta 合并后再进 reducer：
-        // 主进程每帧可送来几十个 token，合并能把 React/Zustand 的 set 与
-        // MessageList 折叠次数从「每 token 一次」降到「每帧每个流片段一次」。
-        for (const envelope of coalesceEngineEventEnvelopes(envelopes)) {
-          applyEnvelope(set, get, envelope);
-        }
+        applyEnvelopeBatch(set, get, envelopes);
       });
       // 系统通知点击 → 定位到对应会话（主进程 session:activate 推送）。
       activateUnsubscribe?.();

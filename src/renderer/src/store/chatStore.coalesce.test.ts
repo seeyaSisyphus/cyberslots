@@ -92,4 +92,36 @@ describe('coalesceEngineEventEnvelopes', () => {
     expect(out).toHaveLength(1);
     expect(out[0]!.resync).toBe(true);
   });
+
+  it('有序流式 delta 仅在严格相邻 seq 时合并并保留 seqStart..seq 区间，跳号或混排不合并', () => {
+    const contiguous = coalesceEngineEventEnvelopes([
+      { sessionId: 's1', ts: 1, lane: 'session', producerEpoch: 1, seq: 1, event: { type: 'text.delta', turnId: 1, text: 'a' } },
+      { sessionId: 's1', ts: 2, lane: 'session', producerEpoch: 1, seq: 2, event: { type: 'text.delta', turnId: 1, text: 'b' } },
+      { sessionId: 's1', ts: 3, lane: 'session', producerEpoch: 1, seq: 3, event: { type: 'text.delta', turnId: 1, text: 'c' } },
+    ]);
+    expect(contiguous).toHaveLength(1);
+    expect(contiguous[0]).toMatchObject({
+      lane: 'session',
+      producerEpoch: 1,
+      seqStart: 1,
+      seq: 3,
+      event: { type: 'text.delta', turnId: 1, text: 'abc' },
+    });
+
+    // 真实缺口（缺 seq=2）不得被合批吞掉。
+    const withGap = coalesceEngineEventEnvelopes([
+      { sessionId: 's1', ts: 1, lane: 'session', producerEpoch: 1, seq: 1, event: { type: 'text.delta', turnId: 1, text: 'a' } },
+      { sessionId: 's1', ts: 3, lane: 'session', producerEpoch: 1, seq: 3, event: { type: 'text.delta', turnId: 1, text: 'c' } },
+    ]);
+    expect(withGap).toHaveLength(2);
+    expect(withGap[0]!.seq).toBe(1);
+    expect(withGap[1]!.seq).toBe(3);
+
+    // 有序帧与无序帧混排不得合并。
+    const mixed = coalesceEngineEventEnvelopes([
+      { sessionId: 's1', ts: 1, lane: 'session', producerEpoch: 1, seq: 1, event: { type: 'text.delta', turnId: 1, text: 'a' } },
+      { sessionId: 's1', ts: 2, lane: 'session', producerEpoch: 1, event: { type: 'text.delta', turnId: 1, text: 'b' } },
+    ]);
+    expect(mixed).toHaveLength(2);
+  });
 });

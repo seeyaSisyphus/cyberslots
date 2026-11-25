@@ -34,7 +34,12 @@ import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
 import { rlog } from '../log/logger';
 import { bumpSwarmRefreshSeq, clearSessionSwarmDismiss } from './chatStoreHelpers';
 import { isMainOwnedQueueEvent } from './outboxBridge';
-import { applySessionDispatchAborted, scheduleMissingAnchorHydration, triggerFoldResyncIfNeeded } from './pendingMessages';
+import {
+  applySessionDispatchAborted,
+  coalesceEngineEventEnvelopes,
+  scheduleMissingAnchorHydration,
+  triggerFoldResyncIfNeeded,
+} from './pendingMessages';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { useWebAcceptStore } from './webAcceptStore';
 import type { ChatGetFn, ChatSetFn, SessionUiState } from './chatStoreTypes';
@@ -377,6 +382,35 @@ function handleDefaultEventSideEffects(
   host.noteActivity(set, get, sessionId, event);
 }
 
+function envelopeSeqStart(envelope: EngineEventEnvelope): number | undefined {
+  return envelope.seqStart ?? envelope.seq;
+}
+
+function flushReadyItems(items: PendingGapItem[]): void {
+  if (items.length === 0) return;
+  let i = 0;
+  while (i < items.length) {
+    const head = items[i]!;
+    let j = i + 1;
+    while (
+      j < items.length &&
+      items[j]!.set === head.set &&
+      items[j]!.get === head.get &&
+      items[j]!.host === head.host
+    ) {
+      j += 1;
+    }
+    const coalesced =
+      j - i > 1
+        ? coalesceEngineEventEnvelopes(items.slice(i, j).map((item) => item.envelope))
+        : [head.envelope];
+    for (const envelope of coalesced) {
+      processDesktopEnvelope(head.set, head.get, head.host, envelope);
+    }
+    i = j;
+  }
+}
+
 function flushGapRecovery(cursorKey: string): void {
   const entry = gapBuffers.get(cursorKey);
   if (!entry) return;
@@ -385,15 +419,18 @@ function flushGapRecovery(cursorKey: string): void {
   if (entry.queued.length === 0) return;
 
   const expectedFromSeq = (envelopeCursors.get(cursorKey)?.seq ?? 0) + 1;
-  const firstBufferedSeq = entry.queued[0]!.envelope.seq;
+  const firstBufferedSeq = envelopeSeqStart(entry.queued[0]!.envelope);
   for (const item of entry.queued) {
     const envEpoch = item.envelope.producerEpoch;
     const envSeq = item.envelope.seq;
     if (envEpoch !== undefined && envSeq !== undefined) {
-      envelopeCursors.set(cursorKey, { producerEpoch: envEpoch, seq: envSeq });
+      const cur = envelopeCursors.get(cursorKey);
+      if (!cur || envEpoch > cur.producerEpoch || (envEpoch === cur.producerEpoch && envSeq > cur.seq)) {
+        envelopeCursors.set(cursorKey, { producerEpoch: envEpoch, seq: envSeq });
+      }
     }
-    processDesktopEnvelope(item.set, item.get, item.host, item.envelope);
   }
+  flushReadyItems(entry.queued);
 
   const last = entry.queued[entry.queued.length - 1]!;
   const sessionId = last.envelope.sessionId;
@@ -446,6 +483,7 @@ function flushGapRecovery(cursorKey: string): void {
 function enqueueGapFrame(cursorKey: string, item: PendingGapItem): void {
   const producerEpoch = item.envelope.producerEpoch!;
   const seq = item.envelope.seq!;
+  const seqStart = envelopeSeqStart(item.envelope)!;
   let buffer = gapBuffers.get(cursorKey);
   if (buffer && buffer.producerEpoch < producerEpoch) {
     clearGapBuffer(cursorKey);
@@ -455,9 +493,13 @@ function enqueueGapFrame(cursorKey: string, item: PendingGapItem): void {
     buffer = { producerEpoch, queued: [], timer: undefined };
     gapBuffers.set(cursorKey, buffer);
   }
-  if (!buffer.queued.some((q) => q.envelope.seq === seq)) {
+  if (!buffer.queued.some((q) => envelopeSeqStart(q.envelope) === seqStart && q.envelope.seq === seq)) {
     buffer.queued.push(item);
-    buffer.queued.sort((a, b) => (a.envelope.seq ?? 0) - (b.envelope.seq ?? 0));
+    buffer.queued.sort(
+      (a, b) =>
+        (envelopeSeqStart(a.envelope) ?? 0) - (envelopeSeqStart(b.envelope) ?? 0) ||
+        (a.envelope.seq ?? 0) - (b.envelope.seq ?? 0),
+    );
   }
   if (buffer.queued.length >= DESKTOP_SEQ_GAP_MAX_BUFFERED) {
     flushGapRecovery(cursorKey);
@@ -468,7 +510,7 @@ function enqueueGapFrame(cursorKey: string, item: PendingGapItem): void {
   }
 }
 
-function drainContiguousGapFrames(cursorKey: string): void {
+function drainContiguousGapFrames(cursorKey: string, sink: PendingGapItem[]): void {
   const buffer = gapBuffers.get(cursorKey);
   if (!buffer) return;
   const initialCount = buffer.queued.length;
@@ -479,15 +521,16 @@ function drainContiguousGapFrames(cursorKey: string): void {
       clearGapBuffer(cursorKey);
       return;
     }
-    const headSeq = head.envelope.seq!;
-    if (headSeq <= cur.seq) {
+    const headEnd = head.envelope.seq!;
+    const headStart = envelopeSeqStart(head.envelope)!;
+    if (headEnd <= cur.seq) {
       buffer.queued.shift();
       continue;
     }
-    if (headSeq !== cur.seq + 1) break;
+    if (headStart !== cur.seq + 1) break;
     buffer.queued.shift();
-    envelopeCursors.set(cursorKey, { producerEpoch: cur.producerEpoch, seq: headSeq });
-    processDesktopEnvelope(head.set, head.get, head.host, head.envelope);
+    envelopeCursors.set(cursorKey, { producerEpoch: cur.producerEpoch, seq: headEnd });
+    sink.push(head);
   }
   if (buffer.queued.length === 0) {
     clearGapBuffer(cursorKey);
@@ -499,32 +542,60 @@ function drainContiguousGapFrames(cursorKey: string): void {
   }
 }
 
-/** 桌面渲染层事件归约入口（由 `chatStore.applyEnvelope` 委托调用）。 */
+/**
+ * 桌面渲染层批量事件归约入口（由 `onEngineEvent` 调用）：
+ * 先按原始信封完成 `(producerEpoch, seq)` 连续性校验与乱序排空，
+ * 再对已确认有序的连续流式 delta 合批后交给 `processDesktopEnvelope`，
+ * 避免合批吞掉中间序号触发虚假 gap 重水合。
+ */
+export function applyDesktopEnvelopeBatch(
+  set: DesktopSetFn,
+  get: DesktopGetFn,
+  host: DesktopProjectorHost,
+  envelopes: readonly EngineEventEnvelope[],
+): void {
+  if (envelopes.length === 0) return;
+  const ready: PendingGapItem[] = [];
+  const flushReady = (): void => {
+    if (ready.length === 0) return;
+    flushReadyItems(ready.splice(0, ready.length));
+  };
+
+  for (const envelope of envelopes) {
+    const { sessionId, lane, producerEpoch, seq } = envelope;
+    const seqStart = envelopeSeqStart(envelope);
+    const cursorKey = envelopeCursorKey(sessionId, lane ?? 'session');
+    const prevCursor = envelopeCursors.get(cursorKey);
+    const kind = classifyEnvelopeSequence(prevCursor, producerEpoch, seq, seqStart);
+    if (kind === 'stale') continue;
+    if (kind === 'gap') {
+      // enqueueGapFrame 触顶时会同步 flushGapRecovery；先落盘已就绪前序帧以保严格顺序。
+      flushReady();
+      enqueueGapFrame(cursorKey, { set, get, host, envelope });
+      continue;
+    }
+    if (kind === 'contiguous') {
+      if (prevCursor && producerEpoch! > prevCursor.producerEpoch) {
+        clearGapBuffer(cursorKey);
+      }
+      envelopeCursors.set(cursorKey, { producerEpoch: producerEpoch!, seq: seq! });
+    }
+    ready.push({ set, get, host, envelope });
+    if (kind === 'contiguous') {
+      drainContiguousGapFrames(cursorKey, ready);
+    }
+  }
+  flushReady();
+}
+
+/** 桌面渲染层单条事件归约入口（由 `chatStore.applyEnvelope` 委托调用）。 */
 export function applyDesktopEnvelope(
   set: DesktopSetFn,
   get: DesktopGetFn,
   host: DesktopProjectorHost,
   envelope: EngineEventEnvelope,
 ): void {
-  const { sessionId, lane, producerEpoch, seq } = envelope;
-  const cursorKey = envelopeCursorKey(sessionId, lane ?? 'session');
-  const prevCursor = envelopeCursors.get(cursorKey);
-  const kind = classifyEnvelopeSequence(prevCursor, producerEpoch, seq);
-  if (kind === 'stale') return;
-  if (kind === 'gap') {
-    enqueueGapFrame(cursorKey, { set, get, host, envelope });
-    return;
-  }
-  if (kind === 'contiguous') {
-    if (prevCursor && producerEpoch! > prevCursor.producerEpoch) {
-      clearGapBuffer(cursorKey);
-    }
-    envelopeCursors.set(cursorKey, { producerEpoch: producerEpoch!, seq: seq! });
-  }
-  processDesktopEnvelope(set, get, host, envelope);
-  if (kind === 'contiguous') {
-    drainContiguousGapFrames(cursorKey);
-  }
+  applyDesktopEnvelopeBatch(set, get, host, [envelope]);
 }
 
 function processDesktopEnvelope(

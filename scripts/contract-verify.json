@@ -3273,6 +3273,20 @@
         "src/renderer/src/components/stream/leaves/RaceResultDivider.tsx",
         "mobile/src/components/MessageBubble.tsx"
       ]
+    },
+    "686": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/store/desktopEventProjector.test.ts",
+        "src/renderer/src/store/chatStore.coalesce.test.ts",
+        "src/shared/envelopeSequence.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/store/desktopEventProjector.ts",
+        "src/renderer/src/store/pendingMessages.ts",
+        "src/shared/envelopeSequence.ts",
+        "src/renderer/src/store/chatStoreCatalogInit.ts"
+      ]
     }
   }
 }

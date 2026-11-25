@@ -10,9 +10,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEventEnvelope, SessionMeta } from '@shared/types';
 
-import { applyEnvelope, useChatStore } from './chatStore';
+import { rlog } from '../log/logger';
+import { applyEnvelope, applyEnvelopeBatch, useChatStore } from './chatStore';
 import {
   applyDesktopEnvelope,
+  applyDesktopEnvelopeBatch,
   resetDesktopEnvelopeCursorsForTest,
   type DesktopProjectorHost,
 } from './desktopEventProjector';
@@ -393,6 +395,7 @@ describe('coalesceEngineEventEnvelopes metadata preservation', () => {
     expect(merged[0]).toMatchObject({
       lane: 'session',
       producerEpoch: 1,
+      seqStart: 1,
       seq: 2,
       event: { type: 'text.delta', text: 'hello world' },
     });
@@ -402,8 +405,9 @@ describe('coalesceEngineEventEnvelopes metadata preservation', () => {
       seq: 1,
       event: { type: 'text.delta', text: '!' },
     });
+    expect('seqStart' in merged[1]!).toBe(false);
 
-    // Different lanes or non-increasing seq within the same epoch must not merge.
+    // Different lanes, gaps, or non-increasing seq within the same epoch must not merge.
     const unmerged = coalesceEngineEventEnvelopes([
       {
         sessionId: SID,
@@ -441,6 +445,368 @@ describe('coalesceEngineEventEnvelopes metadata preservation', () => {
     expect('lane' in plain[0]!).toBe(false);
     expect('producerEpoch' in plain[0]!).toBe(false);
     expect('seq' in plain[0]!).toBe(false);
+    expect('seqStart' in plain[0]!).toBe(false);
     expect('runtimePatch' in plain[0]!).toBe(false);
+  });
+});
+
+describe('desktopEventProjector batch coalescing & sequence continuity', () => {
+  beforeEach(() => {
+    resetDesktopEnvelopeCursorsForTest();
+    (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
+      sessionMarkRead: vi.fn(async () => {}),
+      sessionMessagesGet: vi.fn(async () => []),
+    };
+    useChatStore.setState({
+      sessions: [baseSession()],
+      ui: {},
+      goals: {},
+      turnRetry: {},
+      dispatching: {},
+      queues: {},
+    });
+  });
+
+  it('does not trigger gap recovery or force rehydrate when streaming deltas seq=1,2,3 are coalesced in batches or via coalesce->applyEnvelope', () => {
+    vi.useFakeTimers();
+    const hydrateSpy = vi.fn();
+    const sessionListSpy = vi.fn(async () => [baseSession()]);
+    const warnSpy = vi.spyOn(rlog, 'warn');
+    const origHydrate = useChatStore.getState().hydrateSession;
+    try {
+      const win = window as unknown as { cyberslots: Record<string, unknown> };
+      win.cyberslots.sessionList = sessionListSpy;
+      useChatStore.setState({
+        hydrateSession: hydrateSpy,
+        ui: {
+          [SID]: {
+            hydrated: true,
+            messages: [
+              { id: 'msg-1', kind: 'text', role: 'assistant', turnId: 1, text: '', createdAt: 1000 },
+            ],
+            models: { current: 'm0', available: ['m0'] },
+            modes: { current: 'default', available: ['default'], planMode: false },
+            commands: [],
+            lastActivityAt: 0,
+          },
+        },
+      } as never);
+
+      const deltaEnv = (seq: number, text: string): EngineEventEnvelope => ({
+        sessionId: SID,
+        ts: 1000 + seq,
+        lane: 'session',
+        producerEpoch: 1,
+        seq,
+        event: { type: 'text.delta', turnId: 1, text, messageId: 'msg-1' },
+        ops: [{ op: 'appendText', id: 'msg-1', text }],
+      });
+
+      // 1) Batch path (mirrors onEngineEvent): seq=1,2,3 then seq=4,5,6.
+      applyEnvelopeBatch(
+        (fn) => useChatStore.setState(fn),
+        useChatStore.getState,
+        [deltaEnv(1, 'A'), deltaEnv(2, 'B'), deltaEnv(3, 'C')],
+      );
+      applyEnvelopeBatch(
+        (fn) => useChatStore.setState(fn),
+        useChatStore.getState,
+        [deltaEnv(4, 'D'), deltaEnv(5, 'E'), deltaEnv(6, 'F')],
+      );
+
+      // 2) Manual coalesceEngineEventEnvelopes -> applyEnvelope path: seq=7,8,9.
+      for (const env of coalesceEngineEventEnvelopes([deltaEnv(7, 'G'), deltaEnv(8, 'H'), deltaEnv(9, 'I')])) {
+        applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, env);
+      }
+
+      vi.advanceTimersByTime(200);
+
+      const msg = useChatStore.getState().ui[SID]?.messages[0];
+      expect(msg?.kind === 'text' ? msg.text : '').toBe('ABCDEFGHI');
+      expect(hydrateSpy).not.toHaveBeenCalled();
+      expect(sessionListSpy).not.toHaveBeenCalled();
+      expect(
+        warnSpy.mock.calls.filter(([, message]) => message === 'desktop envelope seq gap; resyncing session'),
+      ).toHaveLength(0);
+
+      // 3) Verify coalescing still reduces projector dispatches from N deltas to 1 per batch.
+      const noteSpy = vi.fn();
+      const fakeHost: DesktopProjectorHost = {
+        mutateUi: () => {},
+        removePendingMessage: () => {},
+        clearCancelling: () => {},
+        isBusyStatus: () => false,
+        sessionTurnBusy: () => false,
+        stampTurnStart: () => {},
+        bumpSessionUpdatedAt: (sessions) => sessions,
+        clearActivity: () => {},
+        noteActivity: noteSpy,
+        touchHistory: () => {},
+        persistDismissMap: () => {},
+        towerDismissKey: 'test-dismiss',
+        activityTerminalSessions: new Set(),
+        activityLatestTurn: new Map(),
+        turnErrorRetryInFlight: () => false,
+      };
+      applyDesktopEnvelopeBatch(
+        (fn) => useChatStore.setState(fn),
+        useChatStore.getState,
+        fakeHost,
+        [deltaEnv(10, 'J'), deltaEnv(11, 'K'), deltaEnv(12, 'L'), deltaEnv(13, 'M')],
+      );
+      expect(noteSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+      useChatStore.setState({ hydrateSession: origHydrate } as never);
+      vi.useRealTimers();
+    }
+  });
+
+  it('still buffers and recovers genuine missing seq inside streaming batches, and handles partial overlap and intra-batch reordering cleanly', () => {
+    vi.useFakeTimers();
+    const hydrateSpy = vi.fn();
+    const sessionListSpy = vi.fn(async () => [baseSession()]);
+    const warnSpy = vi.spyOn(rlog, 'warn');
+    const origHydrate = useChatStore.getState().hydrateSession;
+    try {
+      const win = window as unknown as { cyberslots: Record<string, unknown> };
+      win.cyberslots.sessionList = sessionListSpy;
+      useChatStore.setState({
+        hydrateSession: hydrateSpy,
+        ui: {
+          [SID]: {
+            hydrated: true,
+            messages: [
+              { id: 'msg-gap', kind: 'text', role: 'assistant', turnId: 1, text: '', createdAt: 1000 },
+            ],
+            models: { current: 'm0', available: ['m0'] },
+            modes: { current: 'default', available: ['default'], planMode: false },
+            commands: [],
+            lastActivityAt: 0,
+          },
+        },
+      } as never);
+
+      const deltaEnv = (seq: number, text: string): EngineEventEnvelope => ({
+        sessionId: SID,
+        ts: 1000 + seq,
+        lane: 'session',
+        producerEpoch: 1,
+        seq,
+        event: { type: 'text.delta', turnId: 1, text, messageId: 'msg-gap' },
+        ops: [{ op: 'appendText', id: 'msg-gap', text }],
+      });
+      const readText = (): string => {
+        const msg = useChatStore.getState().ui[SID]?.messages[0];
+        return msg?.kind === 'text' ? msg.text : '';
+      };
+
+      // Intra-batch reordering: [1, 3, 2] resolves without false gap recovery.
+      applyEnvelopeBatch(
+        (fn) => useChatStore.setState(fn),
+        useChatStore.getState,
+        [deltaEnv(1, '1'), deltaEnv(3, '3'), deltaEnv(2, '2')],
+      );
+      expect(readText()).toBe('123');
+
+      // Partial overlap replay: [3 (dup), 4 (new), 5 (new)] drops dup 3 and applies 4,5.
+      applyEnvelopeBatch(
+        (fn) => useChatStore.setState(fn),
+        useChatStore.getState,
+        [deltaEnv(3, 'DUP'), deltaEnv(4, '4'), deltaEnv(5, '5')],
+      );
+      expect(readText()).toBe('12345');
+      vi.advanceTimersByTime(100);
+      expect(hydrateSpy).not.toHaveBeenCalled();
+
+      // Genuine gap across batches (missing seq=6): 7,8 buffer until late 6 arrives.
+      applyEnvelopeBatch(
+        (fn) => useChatStore.setState(fn),
+        useChatStore.getState,
+        [deltaEnv(7, '7'), deltaEnv(8, '8')],
+      );
+      expect(readText()).toBe('12345');
+      applyEnvelopeBatch((fn) => useChatStore.setState(fn), useChatStore.getState, [deltaEnv(6, '6')]);
+      expect(readText()).toBe('12345678');
+      vi.advanceTimersByTime(100);
+      expect(hydrateSpy).not.toHaveBeenCalled();
+
+      // Permanent missing seq=9 inside batch [10, 11] triggers grace recovery + force rehydrate.
+      applyEnvelopeBatch(
+        (fn) => useChatStore.setState(fn),
+        useChatStore.getState,
+        [deltaEnv(10, 'A'), deltaEnv(11, 'B')],
+      );
+      expect(readText()).toBe('12345678');
+      vi.advanceTimersByTime(60);
+      expect(readText()).toBe('12345678AB');
+      expect(hydrateSpy).toHaveBeenCalledWith(SID, { force: true });
+      expect(sessionListSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        'chat',
+        'desktop envelope seq gap; resyncing session',
+        expect.objectContaining({
+          sessionId: SID,
+          expectedFromSeq: 9,
+          firstBufferedSeq: 10,
+          resumedAtSeq: 11,
+        }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+      useChatStore.setState({ hydrateSession: origHydrate } as never);
+      vi.useRealTimers();
+    }
+  });
+
+  it('sustained multi-batch streaming produces zero seq-gap warnings or force rehydrations', () => {
+    vi.useFakeTimers();
+    const hydrateSpy = vi.fn();
+    const sessionListSpy = vi.fn(async () => [baseSession()]);
+    const warnSpy = vi.spyOn(rlog, 'warn');
+    const origHydrate = useChatStore.getState().hydrateSession;
+    try {
+      const win = window as unknown as { cyberslots: Record<string, unknown> };
+      win.cyberslots.sessionList = sessionListSpy;
+      useChatStore.setState({
+        hydrateSession: hydrateSpy,
+        ui: {
+          [SID]: {
+            hydrated: true,
+            messages: [
+              { id: 'msg-long', kind: 'text', role: 'assistant', turnId: 1, text: '', createdAt: 1000 },
+            ],
+            models: { current: 'm0', available: ['m0'] },
+            modes: { current: 'default', available: ['default'], planMode: false },
+            commands: [],
+            lastActivityAt: 0,
+          },
+        },
+      } as never);
+
+      // Simulate ~10s of continuous 16ms streaming bursts (600 batches x 2..5 deltas = ~2100 frames).
+      let seq = 0;
+      let expectedLength = 0;
+      for (let batchIdx = 0; batchIdx < 600; batchIdx += 1) {
+        const count = 2 + (batchIdx % 4);
+        const batch: EngineEventEnvelope[] = [];
+        for (let k = 0; k < count; k += 1) {
+          seq += 1;
+          const chunk = `x`;
+          expectedLength += chunk.length;
+          batch.push({
+            sessionId: SID,
+            ts: 1000 + batchIdx * 16 + k,
+            lane: 'session',
+            producerEpoch: 1,
+            seq,
+            event: { type: 'text.delta', turnId: 1, text: chunk, messageId: 'msg-long' },
+            ops: [{ op: 'appendText', id: 'msg-long', text: chunk }],
+          });
+        }
+        applyEnvelopeBatch((fn) => useChatStore.setState(fn), useChatStore.getState, batch);
+        vi.advanceTimersByTime(16);
+      }
+      vi.advanceTimersByTime(200);
+
+      const msg = useChatStore.getState().ui[SID]?.messages[0];
+      expect(msg?.kind === 'text' ? msg.text.length : 0).toBe(expectedLength);
+      expect(hydrateSpy).not.toHaveBeenCalled();
+      expect(sessionListSpy).not.toHaveBeenCalled();
+      expect(
+        warnSpy.mock.calls.filter(([, message]) => message === 'desktop envelope seq gap; resyncing session'),
+      ).toHaveLength(0);
+    } finally {
+      warnSpy.mockRestore();
+      useChatStore.setState({ hydrateSession: origHydrate } as never);
+      vi.useRealTimers();
+    }
+  });
+
+  it('init() onEngineEvent wiring sequences batches before coalescing and preserves genuine gap recovery', async () => {
+    vi.useFakeTimers();
+    const hydrateSpy = vi.fn();
+    const warnSpy = vi.spyOn(rlog, 'warn');
+    const origHydrate = useChatStore.getState().hydrateSession;
+    let onEngineEventCb: ((payload: EngineEventEnvelope | EngineEventEnvelope[]) => void) | undefined;
+    const sessionListSpy = vi.fn(async () => [baseSession()]);
+    try {
+      const overrides: Record<string, unknown> = {
+        sessionList: sessionListSpy,
+        settingsGet: async () => ({ language: 'zh', browserUse: { enabled: false }, computerUse: false }),
+        outboxLoad: async () => ({}),
+        onEngineEvent: (fn: (payload: EngineEventEnvelope | EngineEventEnvelope[]) => void) => {
+          onEngineEventCb = fn;
+          return () => {};
+        },
+      };
+      (window as unknown as { cyberslots?: unknown }).cyberslots = new Proxy(overrides, {
+        get(target, prop) {
+          if (typeof prop !== 'string') return undefined;
+          if (prop in target) return target[prop];
+          return prop.startsWith('on') ? () => () => {} : async () => undefined;
+        },
+      });
+
+      await useChatStore.getState().init();
+      expect(onEngineEventCb).toBeTypeOf('function');
+      // Clear initial init() sessionList call count before testing streaming events.
+      sessionListSpy.mockClear();
+
+      useChatStore.setState({
+        hydrateSession: hydrateSpy,
+        ui: {
+          [SID]: {
+            hydrated: true,
+            messages: [
+              { id: 'msg-init', kind: 'text', role: 'assistant', turnId: 1, text: '', createdAt: 1000 },
+            ],
+            models: { current: 'm0', available: ['m0'] },
+            modes: { current: 'default', available: ['default'], planMode: false },
+            commands: [],
+            lastActivityAt: 0,
+          },
+        },
+      } as never);
+
+      const deltaEnv = (seq: number, text: string): EngineEventEnvelope => ({
+        sessionId: SID,
+        ts: 1000 + seq,
+        lane: 'session',
+        producerEpoch: 1,
+        seq,
+        event: { type: 'text.delta', turnId: 1, text, messageId: 'msg-init' },
+        ops: [{ op: 'appendText', id: 'msg-init', text }],
+      });
+
+      // Normal streaming batches with 3+ deltas must NOT trigger gap recovery or force rehydrate.
+      onEngineEventCb!([deltaEnv(1, '你'), deltaEnv(2, '好'), deltaEnv(3, '世界')]);
+      onEngineEventCb!([deltaEnv(4, '！'), deltaEnv(5, '继续')]);
+      await vi.advanceTimersByTimeAsync(100);
+
+      const readText = (): string => {
+        const msg = useChatStore.getState().ui[SID]?.messages[0];
+        return msg?.kind === 'text' ? msg.text : '';
+      };
+      expect(readText()).toBe('你好世界！继续');
+      expect(hydrateSpy).not.toHaveBeenCalled();
+      expect(sessionListSpy).not.toHaveBeenCalled();
+      expect(
+        warnSpy.mock.calls.filter(([, message]) => message === 'desktop envelope seq gap; resyncing session'),
+      ).toHaveLength(0);
+
+      // Genuine gap (missing seq=6) still triggers recovery + force rehydrate + sessionList resync.
+      onEngineEventCb!([deltaEnv(7, '跳'), deltaEnv(8, '号')]);
+      expect(readText()).toBe('你好世界！继续');
+      await vi.advanceTimersByTimeAsync(60);
+
+      expect(readText()).toBe('你好世界！继续跳号');
+      expect(hydrateSpy).toHaveBeenCalledWith(SID, { force: true });
+      expect(sessionListSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+      useChatStore.setState({ hydrateSession: origHydrate } as never);
+      vi.useRealTimers();
+    }
   });
 });
