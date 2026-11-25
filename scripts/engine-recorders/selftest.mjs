@@ -967,6 +967,7 @@ export async function runSelftest(options = {}) {
         'edit',
         'question',
         'question-multi',
+        'question-background',
         'approval',
         'shell',
         'shell-error',
@@ -974,7 +975,7 @@ export async function runSelftest(options = {}) {
         'subagent',
       ];
       const CONCRETE_TOOL =
-        /(?:^|[^a-z])(?:bash|shell|task|subagent|ask_user|write|edit|apply_patch|todo|workflow|notebook|read|glob|grep)(?:[^a-z]|$)/i;
+        /(?:^|[^a-z])(?:bash|shell|task|subagent|ask_user|askuserquestion|write|edit|apply_patch|todo|workflow|notebook|read|glob|grep)(?:[^a-z]|$)/i;
       for (const scenario of TOOL_SCENARIOS) {
         const definition = SCENARIO_DEFINITIONS[scenario];
         assert(definition !== undefined, `${scenario} 场景定义缺失`);
@@ -998,6 +999,60 @@ export async function runSelftest(options = {}) {
           }
         }
       }
+    });
+
+    await check('question-background：extra 真机探针（定义 + 观察器都必须在回合结束后才作答）', async () => {
+      const definition = SCENARIO_DEFINITIONS['question-background'];
+      assert(definition !== undefined, 'question-background 场景定义缺失');
+      assert(definition.coverage === 'extra', 'question-background 必须标记 coverage:extra（不得自动进 formal）');
+      assert(
+        definition.answerTiming === 'after-turn-end',
+        'question-background 必须以 after-turn-end 作答（后台提问不阻塞主回合）',
+      );
+      const prompt = defaultScenarioPrompt('question-background', 'kimi');
+      assert(/AskUserQuestion/i.test(prompt), '提示词必须点名 AskUserQuestion');
+      assert(/background\s*[:=]\s*true/i.test(prompt), '提示词必须写 background: true');
+      assert(/WIRE_QUESTION_BG_OK/.test(prompt), '提示词缺少收尾标记');
+      assert(/multiple-choice/i.test(prompt), '提示词必须是一问多选');
+
+      const observer = createScenarioObserver('question-background');
+      assert(
+        observer.report.answerTiming === 'after-turn-end',
+        `观察器未采用 after-turn-end（实际 ${String(observer.report.answerTiming)}）`,
+      );
+      const calls = [];
+      bindScenarioAnswerer(observer, {
+        answerPermission: (requestId, optionId) => calls.push({ requestId, optionId }),
+      });
+      observer.emit({
+        type: 'permission.request',
+        turnId: 7,
+        requestId: 'qbg-1',
+        isQuestion: true,
+        background: true,
+        title: 'WIRE background question',
+        options: [
+          { optionId: 'red', name: 'red', kind: 'option' },
+          { optionId: 'blue', name: 'blue', kind: 'option' },
+        ],
+      });
+      await new Promise((done) => setTimeout(done, 0));
+      assert(calls.length === 0, 'after-turn-end 不得在回合结束前作答（否则就是 immediate）');
+      observer.emit({ type: 'turn.ended', turnId: 7, stopReason: 'end_turn' });
+      await new Promise((done) => setTimeout(done, 0));
+      assert(calls.length === 1, `回合结束后应恰好作答一次（实际 ${calls.length}）`);
+      assert(calls[0].optionId === 'red', '应选第一个选项');
+      observer.emit({
+        type: 'permission.request',
+        turnId: 7,
+        requestId: 'foreground-approval',
+        isQuestion: false,
+        title: 'foreground approval',
+        options: [{ optionId: 'allow', name: 'allow', kind: 'allow_once' }],
+      });
+      await new Promise((done) => setTimeout(done, 0));
+      assert(calls.length === 2, 'after-turn-end 不得延迟普通前台审批（否则主回合死锁）');
+      assert(observer.report.questions === 1, '提问计数不符');
     });
 
     await check('--settle-after-turn：非负数秒解析，负数/非数字拒绝', () => {

@@ -224,6 +224,25 @@ export async function runPreflightProbe({ engine, mod, args = {}, spawnSyncImpl 
   };
 }
 
+/**
+ * 把场景定义里的作答时机/选项显式传给观察器。
+ *
+ * 观察器也会从已注册定义里回退解析，但真实 runner 显式传一份才不会被
+ * 「只在 replay/selftest 里注册过定义」的路径掩盖 —— 录真机时必须生效。
+ */
+function observerOptionsFor(args) {
+  const definition = args?.scenarioDefinition;
+  if (!definition || typeof definition !== 'object') return {};
+  return {
+    ...(typeof definition.answerTiming === 'string' ? { answerTiming: definition.answerTiming } : {}),
+    ...(definition.options && typeof definition.options === 'object' ? definition.options : {}),
+  };
+}
+
+function createObserver(args, engine = undefined) {
+  return createScenarioObserver(args.scenario, engine, observerOptionsFor(args));
+}
+
 async function runStandardLifecycle(makeAdapter, { engine, args, observer, recorder, supportsCompact = false }) {
   if (args.scenario === 'resume') {
     await runResumePhases({ engine, args, observer, recorder, makeAdapter });
@@ -272,7 +291,7 @@ function writePiUiProbeExtension(dir, method) {
 
 const ENGINE_RUNNERS = {
   async dsh({ mod, args, recorder, cwd }) {
-    const observer = createScenarioObserver(args.scenario);
+    const observer = createObserver(args);
     const host = new mod.DshServerHost({});
     const makeAdapter = (extra = {}) =>
       new mod.DshAdapter(
@@ -295,7 +314,7 @@ const ENGINE_RUNNERS = {
   },
 
   async kimi({ mod, args, recorder, cwd }) {
-    const observer = createScenarioObserver(args.scenario);
+    const observer = createObserver(args);
     const host = new mod.KapServerHost({ adoptExternal: false });
     const catalog = await host.fetchModelCatalog().catch(() => []);
     const modelId = args.modelId ?? catalog[0]?.model;
@@ -312,7 +331,7 @@ const ENGINE_RUNNERS = {
   },
 
   async claude({ mod, engine, args, recorder, cwd }) {
-    const observer = createScenarioObserver(args.scenario);
+    const observer = createObserver(args);
     const AdapterCtor = engine === 'claude' ? mod.ClaudeAdapter : mod.CodexAdapter;
     const makeAdapter = (extra = {}) =>
       new AdapterCtor(
@@ -335,7 +354,7 @@ const ENGINE_RUNNERS = {
   },
 
   async antigravity({ mod, args, recorder, cwd }) {
-    const observer = createScenarioObserver(args.scenario);
+    const observer = createObserver(args);
     const procTap = createAntigravityProcTap(recorder);
     const makeAdapter = (extra = {}) =>
       new mod.AntigravityAdapter(
@@ -365,7 +384,7 @@ const ENGINE_RUNNERS = {
     process.env.PI_NODE = process.env.PI_NODE ?? process.execPath;
     // 传引擎 id：pi 是**延迟落盘**引擎（首条消息才建 .jsonl），observer 需要允许
     // 用 `session.meta.patch.engineSessionId` 兜底会话锚点，否则 resume 录制必然失败。
-    const observer = createScenarioObserver(args.scenario, 'pi');
+    const observer = createObserver(args, 'pi');
     const tapOptions = (options) => ({
       ...options,
       onFrame: (frame) => {
@@ -429,7 +448,7 @@ const ENGINE_RUNNERS = {
         );
       }
     }
-    const observer = createScenarioObserver(args.scenario);
+    const observer = createObserver(args);
     const host = new mod.OpencodeServerHost();
     const hub = new mod.OpencodeEventHub(host);
     const makeAdapter = (extra = {}) =>
@@ -487,7 +506,7 @@ const ENGINE_RUNNERS = {
   },
 
   async omp({ mod, args, recorder, cwd, plan }) {
-    const observer = createScenarioObserver(args.scenario);
+    const observer = createObserver(args);
     const sessionDir = plan.sessionDir;
     mkdirSync(sessionDir, { recursive: true });
     const makeAdapter = (extra = {}) =>

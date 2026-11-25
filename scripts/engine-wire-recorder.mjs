@@ -330,6 +330,22 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
         'Wait for my answer, then reply with WIRE_CHOICE_FREE_TEXT_OK and echo my exact answer. Do not use any other tools.',
     }),
   }),
+  /**
+   * 后台非阻塞提问（真机探针，不自动进 formal 认证集）：
+   * Kimi 的 AskUserQuestion 支持 `background: true` —— 工具立即返回 task_id，当前回合继续
+   * 做别的事并正常结束，用户答案在**后续回合**自动送达。这个场景就是要证明「回合结束后
+   * 作答」这条真实链路，而不是 replay 一下合成帧。
+   */
+  'question-background': Object.freeze({
+    prompt:
+      'Call your native AskUserQuestion tool exactly once with `background: true` and exactly ONE ' +
+      'multiple-choice question: "WIRE background question" with options "red" and "blue". ' +
+      'Do not wait for my answer and do not poll. Then keep working in this same turn: use your ' +
+      'native Bash tool to run exactly `echo WIRE_QUESTION_BG_WORK`, then reply with exactly ' +
+      'WIRE_QUESTION_BG_OK and finish. Do not call any other tools.',
+    answerTiming: 'after-turn-end',
+    coverage: 'extra',
+  }),
   'steer-ack': Object.freeze({
     prompt:
       'Write a long, detailed explanation of how a CPU pipeline works, in at least 15 sentences. ' +
@@ -438,6 +454,8 @@ async function recordScenario(args, deps = {}) {
     );
   }
   args.prompt = args.prompt ?? defaultScenarioPrompt(args.scenario, args.engine);
+  // runner 显式把定义的 answerTiming/options 传给观察器：真机录制不靠「selftest 里注册过定义」兜底。
+  args.scenarioDefinition = SCENARIO_DEFINITIONS[args.scenario];
   assertOutputWritable(args.output, args.force);
   const tempRoot = createBundleTempRoot('.wire-recorder-');
   let restoreEnv = () => {};

@@ -123,6 +123,30 @@ describe('引擎×场景 覆盖总表', () => {
     expect(byEngine.pi?.legacy ?? 0).toBe(0);
   });
 
+  it('legacy 集合精确为 kimi/question-background（合成回归夹具，非认证证据）', () => {
+    const table = JSON.parse(readFileSync(TABLE, 'utf8')) as {
+      rows?: Array<{
+        engine: string;
+        scenario: string;
+        status: string;
+        source?: string;
+        engineVersion?: string;
+      }>;
+    };
+    const legacyRows = (table.rows ?? []).filter((row) => row.status === 'legacy');
+    expect(legacyRows.map((row) => `${row.engine}/${row.scenario}`).sort()).toEqual([
+      'kimi/question-background',
+    ]);
+    const row = legacyRows[0];
+    expect(row?.source).toBe('synthetic');
+    // 有效 prerelease 且**不等于**已认证的 2.7.2：合成夹具不得借用真机版本的认证身份。
+    expect(row?.engineVersion).toBe('2.7.2-synthetic');
+    const legacy = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-legacy'], {
+      encoding: 'utf8',
+    });
+    expect(legacy.status, `legacy 集合非空时 --fail-on-legacy 必须退出 1：${legacy.stderr}`).toBe(1);
+  });
+
   it('严格档：有 legacy / drift 时对应开关必须退出 1，无该类问题时必须 0', () => {
     const drift = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-drift'], { encoding: 'utf8' });
     expect(drift.status, `当前无版本漂移时 --fail-on-drift 必须放行：${drift.stderr}`).toBe(0);
@@ -130,7 +154,7 @@ describe('引擎×场景 覆盖总表', () => {
       strictFailuresFor({ blocked: 0, legacy: 0, unregisteredDrift: 1 }, [], { drift: true }),
     ).toEqual(['unregisteredDrift=1']);
     const legacy = spawnSync(process.execPath, [SCRIPT, '--check', '--fail-on-legacy'], { encoding: 'utf8' });
-    expect(legacy.status, `当前无 legacy 夹具时 --fail-on-legacy 必须放行：${legacy.stderr}`).toBe(0);
+    expect(legacy.status, `当前 legacy 集合非空，--fail-on-legacy 必须退出 1：${legacy.stderr}`).toBe(1);
     expect(
       strictFailuresFor({ blocked: 0, legacy: 1, unregisteredDrift: 0 }, [], { legacy: true }),
     ).toEqual(['legacy=1']);

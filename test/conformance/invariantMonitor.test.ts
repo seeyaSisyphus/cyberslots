@@ -11,10 +11,16 @@ import {
   type BackgroundTaskStatus,
   type BackgroundTaskView,
 } from '@shared/backgroundTask';
-import type { EngineEvent } from '@shared/types';
+import type { CompatAuditKind, EngineEvent } from '@shared/types';
 
+import { compatAudit } from '../../src/main/engine/compatAudit';
 import type { EngineAdapter } from '../../src/main/engine/EngineAdapter';
 import type { EmittedEventSink } from '../../src/main/engine/ir';
+import { TurnInvariantMonitor } from '../../src/main/engine/turnInvariantMonitor';
+import {
+  aggregateVerdict,
+  extractRuntimeInvariantCodes,
+} from '../../scripts/engine-candidate-eval.mjs';
 import {
   EngineTestDriver,
   createEngineEventSource,
@@ -71,15 +77,24 @@ function permissionResolved(requestId: string, optionId?: string | string[], not
 function permissionRequest(
   requestId: string,
   optionIds: readonly string[],
-  extra: { multiSelect?: boolean } = {},
+  extra: {
+    multiSelect?: boolean;
+    background?: boolean;
+    blocking?: boolean;
+    persistence?: 'turn' | 'session';
+    turnId?: number;
+  } = {},
 ): EngineEvent {
   return {
     type: 'permission.request',
-    turnId: 1,
+    turnId: extra.turnId ?? 1,
     requestId,
     isQuestion: true,
     title: 'question',
     ...(extra.multiSelect === true ? { multiSelect: true } : {}),
+    ...(extra.background === true ? { background: true } : {}),
+    ...(extra.blocking === undefined ? {} : { blocking: extra.blocking }),
+    ...(extra.persistence === undefined ? {} : { persistence: extra.persistence }),
     options: optionIds.map((optionId) => ({ optionId, name: optionId, kind: 'allow_once' })),
   };
 }
@@ -721,5 +736,201 @@ describe('EngineInvariantMonitor / seal 与 finalize', () => {
     expect(report.openTurns).toEqual([]);
     expect(report.activeRetries).toEqual([]);
     expect(report.background).toEqual({ alive: 0, pending: 0, openTaskIds: [] });
+  });
+});
+
+describe('EngineInvariantMonitor / G1 交互生命周期四规则（公开门面）', () => {
+  it('blocking-mismatch：awaiting 只有非阻塞卡报错配，有阻塞卡不报', () => {
+    const mismatch = observeAll(makeMonitor(), [
+      permissionRequest('bg-1', ['a'], { background: true }),
+      { type: 'session.status', status: 'awaiting' },
+    ]).finalize();
+    expect(codes(mismatch)).toEqual(['permission.blocking-mismatch']);
+    expect(mismatch.violations[0]?.detail).toMatchObject({
+      reason: 'awaiting-with-non-blocking',
+      status: 'awaiting',
+    });
+
+    const normal = observeAll(makeMonitor(), [
+      permissionRequest('fg-1', ['a']),
+      { type: 'session.status', status: 'awaiting' },
+    ]).finalize();
+    expect(normal.violations).toEqual([]);
+  });
+
+  it('blocking-mismatch：idle 仍有阻塞卡报错配，非阻塞卡合法', () => {
+    const mismatch = observeAll(makeMonitor(), [
+      permissionRequest('fg-1', ['a']),
+      { type: 'session.status', status: 'awaiting' },
+      { type: 'session.status', status: 'idle' },
+    ]).finalize();
+    expect(codes(mismatch)).toEqual(['permission.blocking-mismatch']);
+    expect(mismatch.violations[0]?.detail).toMatchObject({ reason: 'idle-with-blocking' });
+
+    const backgroundOnly = observeAll(makeMonitor(), [
+      permissionRequest('bg-1', ['a'], { blocking: false }),
+      { type: 'session.status', status: 'idle' },
+    ]).finalize();
+    expect(backgroundOnly.violations).toEqual([]);
+  });
+
+  it('premature-cancel：正常收尾后裸取消会话卡报错，带答案/显式中止不报', () => {
+    const bareCancel = observeAll(makeMonitor(), [
+      started(1),
+      permissionRequest('bg-1', ['a'], { background: true }),
+      ended(1),
+      permissionResolved('bg-1'),
+    ]).finalize();
+    expect(codes(bareCancel)).toEqual(['permission.premature-cancel-on-turn-end']);
+
+    const delayedAnswer = observeAll(makeMonitor(), [
+      started(1),
+      permissionRequest('bg-1', ['a'], { background: true }),
+      ended(1),
+      permissionResolved('bg-1', 'a'),
+    ]).finalize();
+    expect(delayedAnswer.violations).toEqual([]);
+
+    const aborted = observeAll(makeMonitor(), [
+      started(1),
+      permissionRequest('bg-1', ['a'], { background: true }),
+      { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' },
+      permissionResolved('bg-1'),
+    ]).finalize();
+    expect(aborted.violations).toEqual([]);
+  });
+
+  it('foreground-unsettled（ci-only）：正常收尾仍开着前台卡报错，结清/中止不报', () => {
+    const unsettled = observeAll(makeMonitor(), [
+      started(1),
+      permissionRequest('fg-1', ['a']),
+      ended(1),
+    ]).finalize();
+    expect(codes(unsettled)).toEqual(['permission.foreground-unsettled-at-turn-end']);
+
+    const settled = observeAll(makeMonitor(), [
+      started(1),
+      permissionRequest('fg-1', ['a']),
+      permissionResolved('fg-1', 'a'),
+      ended(1),
+    ]).finalize();
+    expect(settled.violations).toEqual([]);
+
+    const aborted = observeAll(makeMonitor(), [
+      started(1),
+      permissionRequest('fg-1', ['a']),
+      { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' },
+    ]).finalize();
+    expect(aborted.violations).toEqual([]);
+  });
+
+  it('真实 compatAudit.record → 生产 Monitor 订阅 → 台账（不是只测 isolated ledger）', () => {
+    const seen: Array<{ sessionId: string; code: string }> = [];
+    const sessionId = 'g1-real-compat-session';
+    const monitor = new TurnInvariantMonitor({
+      onRuntimeViolation: (sid, _engine, violation) => {
+        seen.push({ sessionId: sid, code: violation.code });
+      },
+    });
+    try {
+      expect(() =>
+        compatAudit.record(
+          'kimi',
+          'interaction-tombstone-replay-conflict' as CompatAuditKind,
+          'kap-summary',
+          {
+            sessionId,
+            id: 'int-real-1',
+            kind: 'approval',
+            source: 'reconcile-absent',
+            count: 1,
+          },
+        ),
+      ).not.toThrow();
+      // 同会话同码去重：第二次真实 record 只累计计数。
+      compatAudit.record(
+        'kimi',
+        'interaction-tombstone-replay-conflict' as CompatAuditKind,
+        'kap-summary',
+        { sessionId, id: 'int-real-2', kind: 'approval', source: 'authoritative-ended', count: 1 },
+      );
+      expect(seen).toEqual([
+        { sessionId, code: 'permission.tombstone-replay-conflict' },
+      ]);
+    } finally {
+      monitor.dispose();
+    }
+
+    // dispose 注销后，真实审计不再路由到该 monitor。
+    compatAudit.record(
+      'kimi',
+      'interaction-tombstone-replay-conflict' as CompatAuditKind,
+      'kap-summary',
+      { sessionId: 'g1-after-dispose', id: 'int-real-3', kind: 'approval' },
+    );
+    expect(seen).toHaveLength(1);
+  });
+
+  it('compatAudit 监听器抛错 fail-open：不影响 record 调用方与其它监听器', () => {
+    const received: string[] = [];
+    const unsubscribeThrowing = compatAudit.subscribe(() => {
+      throw new Error('listener boom');
+    });
+    const unsubscribeHealthy = compatAudit.subscribe((entry) => {
+      received.push(String(entry.kind));
+    });
+    try {
+      expect(() =>
+        compatAudit.record(
+          'kimi',
+          'interaction-tombstone-replay-conflict' as CompatAuditKind,
+          'kap-summary',
+          { sessionId: 'g1-listener-failopen', id: 'int-real-4' },
+        ),
+      ).not.toThrow();
+      expect(received).toContain('interaction-tombstone-replay-conflict');
+    } finally {
+      unsubscribeThrowing();
+      unsubscribeHealthy();
+    }
+  });
+
+  it('候选评估自检：真实 Monitor 违例 → [engine-invariant] 输出 → 结构化提取 → BLOCKED', () => {
+    const warnings: string[] = [];
+    const spy = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map((arg) => String(arg)).join(' '));
+    });
+    const monitor = new TurnInvariantMonitor({ consoleHighlight: true });
+    try {
+      monitor.observe('candidate-invariant-real', 'kimi', permissionRequest('bg-real', ['a'], { background: true }));
+      monitor.observe('candidate-invariant-real', 'kimi', { type: 'session.status', status: 'awaiting' });
+    } finally {
+      monitor.dispose();
+      spy.mockRestore();
+    }
+
+    const output = warnings.join('\n');
+    expect(output).toContain('[engine-invariant]');
+    expect(output).toContain('permission.blocking-mismatch');
+    const violations = extractRuntimeInvariantCodes(output);
+    expect(violations).toEqual(['permission.blocking-mismatch']);
+    expect(
+      aggregateVerdict([
+        {
+          drive: 'ok',
+          structural: { verdict: 'PASS', skipped: false, summary: { structural: 0 } },
+          runtimeInvariantViolations: violations,
+          runtimeBlocking: violations.length > 0,
+        },
+      ]),
+    ).toBe('BLOCKED');
+  });
+
+  it('候选评估自检：通过用例标题里的码名（非 [engine-invariant] 前缀）不得阻断', () => {
+    expect(
+      extractRuntimeInvariantCodes(
+        'PASS basic-turn > permission.blocking-mismatch 回归用例\nPASS interaction-resolve-unknown 幂等',
+      ),
+    ).toEqual([]);
   });
 });

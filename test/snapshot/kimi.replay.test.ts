@@ -36,9 +36,14 @@ import {
   waitUntil,
   withDeadline,
   type FakeKapRecordedHttp,
+  type FakeKapRequest,
   type KimiPublicPipeline,
 } from '../helpers/engineCompatibility/kimiDriver';
-import { assertScenarioOutcome } from '../../scripts/engine-recorders/observer.mjs';
+import {
+  assertScenarioOutcome,
+  bindScenarioAnswerer,
+  createScenarioObserver,
+} from '../../scripts/engine-recorders/observer.mjs';
 import {
   assertRecordAllowed,
   assertBuildStreamProjection,
@@ -69,6 +74,7 @@ const SCENARIOS = [
   'compact',
   'background',
   'subagent',
+  'question-background',
 ] as const;
 type ScenarioName = (typeof SCENARIOS)[number];
 
@@ -326,6 +332,97 @@ function recoverQuestions(frames: readonly unknown[]): MultiQuestionAnswer | und
   return { interactionId, steps };
 }
 
+interface BackgroundQuestionStep {
+  interactionId: string;
+  requestId: string;
+  toolCallId: string;
+  optionId: string;
+}
+
+interface QuestionBackgroundRecording {
+  /**
+   * `true` = 真机录制件，**恰好一张**后台提问卡；`false` = 合成事故件，Order A/B 两张。
+   * 回放分支与断言都按它分叉：单卡件绝不允许被补出第二张卡或第二次作答 POST。
+   */
+  singleBackground: boolean;
+  a: BackgroundQuestionStep;
+  /** 合成件的第二张卡（Order B）；单卡真机件必须为 undefined。 */
+  b?: BackgroundQuestionStep;
+  /** 与后台卡同帧流出现的前台审批（非提问）：pending 到达即答，不进入后台延迟检查点。 */
+  foregroundApprovals: ApprovalAnswer[];
+  /** 夹具里的 `turn.ended` 条数：真机单卡件作答后会起后续回合（2），合成件只有 1。 */
+  turnEndCount: number;
+}
+
+/**
+ * 后台提问夹具恢复：
+ *   · 合成事故件 —— 两个后台非阻塞提问，Order A（interaction pending → tool_call ended）
+ *     与 Order B（tool_call ended → interaction pending），且服务端各重推一次 pending。
+ *   · 真机录制件 —— 恰好一张后台提问卡，同样含一次服务端重推；期间可能夹**前台审批**
+ *     （真机提示词会跑 Bash），那类卡必须即时作答，不算第二张后台卡。
+ * 选项 id 直接从待答帧读取，不猜标签；多出第三张卡一律判为不支持（返回 undefined），
+ * 绝不在回放里替录制补卡。
+ */
+function recoverQuestionBackground(
+  frames: readonly unknown[],
+): QuestionBackgroundRecording | undefined {
+  const pending = new Map<string, Json[]>();
+  for (const raw of frames) {
+    const envelope = asRecord(raw);
+    const payload = asRecord(envelope?.payload);
+    if (envelope?.channel !== 'ws' || envelope.direction !== 'in' || !payload) continue;
+    if (payload.type !== 'interaction' || payload.kind !== 'question' || payload.status !== 'pending') continue;
+    const interactionId = asString(payload.interaction_id);
+    if (!interactionId) continue;
+    const list = pending.get(interactionId) ?? [];
+    list.push(payload);
+    pending.set(interactionId, list);
+  }
+  const flows = [...pending.entries()];
+  const toStep = ([interactionId, payloads]: [string, Json[]]): BackgroundQuestionStep | undefined => {
+    const first = payloads[0];
+    const request = asRecord(first?.request);
+    const questions = Array.isArray(request?.questions) ? request.questions : [];
+    const question = asRecord(questions[0]);
+    const options = Array.isArray(question?.options) ? question.options : [];
+    const optionId = asString(asRecord(options[0])?.id);
+    const toolCallId = asString(first?.tool_call_id);
+    if (!optionId || !toolCallId) return undefined;
+    // 服务端重推同一 pending 是事故形状的一部分：少于两次就不算「各重推一次」。
+    if (payloads.length < 2) return undefined;
+    return {
+      interactionId,
+      requestId: `${interactionId}#0`,
+      toolCallId,
+      optionId,
+    };
+  };
+  const turnEndCount = frames.filter((raw) => {
+    const envelope = asRecord(raw);
+    const payload = asRecord(envelope?.payload);
+    return envelope?.channel === 'ws' && envelope.direction === 'in' && payload?.type === 'turn.ended';
+  }).length;
+  const foregroundApprovals = recoverApprovals(frames);
+
+  if (flows.length === 2) {
+    const [firstEntry, secondEntry] = flows;
+    if (!firstEntry || !secondEntry) return undefined;
+    const a = toStep(firstEntry);
+    const b = toStep(secondEntry);
+    // 两张卡必须有各自的 interaction / tool_call：同一个 id 再推一次只是重推，不是第二张。
+    if (!a || !b || a.interactionId === b.interactionId || a.toolCallId === b.toolCallId) return undefined;
+    return { singleBackground: false, a, b, foregroundApprovals, turnEndCount };
+  }
+  if (flows.length === 1) {
+    const only = flows[0];
+    if (!only) return undefined;
+    const a = toStep(only);
+    if (!a) return undefined;
+    return { singleBackground: true, a, foregroundApprovals, turnEndCount };
+  }
+  return undefined;
+}
+
 interface ApprovalAnswer {
   interactionId: string;
   requestId: string;
@@ -335,35 +432,53 @@ interface ApprovalAnswer {
   recordedDecision?: string;
 }
 
-/** 从 pending/ended interaction 恢复审批身份；选项本身由适配器定义（不在 wire 里）。 */
-function recoverApproval(frames: readonly unknown[]): ApprovalAnswer | undefined {
-  let pending: Json | undefined;
-  let ended: Json | undefined;
+/**
+ * 从 pending/ended interaction 恢复**全部**审批身份；选项本身由适配器定义（不在 wire 里）。
+ * 按 pending 首次出现顺序返回：同一 interaction 的重推只算一条。
+ */
+function recoverApprovals(frames: readonly unknown[]): ApprovalAnswer[] {
+  const pending = new Map<string, Json>();
+  const ended = new Map<string, Json>();
+  const order: string[] = [];
   for (const raw of frames) {
     const envelope = asRecord(raw);
     const payload = asRecord(envelope?.payload);
     if (envelope?.channel !== 'ws' || envelope.direction !== 'in' || !payload) continue;
     if (payload.type !== 'interaction' || payload.kind !== 'approval') continue;
-    if (payload.status === 'pending' && !pending) pending = payload;
-    if (payload.status === 'ended') ended = payload;
+    const interactionId = asString(payload.interaction_id);
+    if (!interactionId) continue;
+    if (payload.status === 'pending') {
+      if (!pending.has(interactionId)) order.push(interactionId);
+      pending.set(interactionId, payload);
+    } else if (payload.status === 'ended') {
+      ended.set(interactionId, payload);
+    }
   }
-  const interactionId = asString(pending?.interaction_id);
-  if (!interactionId) return undefined;
-  const request = asRecord(pending?.request);
-  const response = asRecord(ended?.response);
-  return {
-    interactionId,
-    // KAP 审批的 requestId 就是 interaction_id（提问才带 `#idx` 后缀）。
-    requestId: interactionId,
-    ...(asString(request?.tool_name) === undefined ? {} : { toolName: asString(request?.tool_name) }),
-    ...(asString(pending?.tool_call_id) === undefined
-      ? {}
-      : { toolCallId: asString(pending?.tool_call_id) }),
-    optionId: 'approve',
-    ...(asString(response?.decision) === undefined
-      ? {}
-      : { recordedDecision: asString(response?.decision) }),
-  };
+  return order.flatMap((interactionId) => {
+    const pendingFrame = pending.get(interactionId);
+    const request = asRecord(pendingFrame?.request);
+    const response = asRecord(ended.get(interactionId)?.response);
+    return [
+      {
+        interactionId,
+        // KAP 审批的 requestId 就是 interaction_id（提问才带 `#idx` 后缀）。
+        requestId: interactionId,
+        ...(asString(request?.tool_name) === undefined ? {} : { toolName: asString(request?.tool_name) }),
+        ...(asString(pendingFrame?.tool_call_id) === undefined
+          ? {}
+          : { toolCallId: asString(pendingFrame?.tool_call_id) }),
+        optionId: 'approve',
+        ...(asString(response?.decision) === undefined
+          ? {}
+          : { recordedDecision: asString(response?.decision) }),
+      },
+    ];
+  });
+}
+
+/** 单审批场景（approval / shell）取第一条；其余由 `recoverApprovals` 全量消费。 */
+function recoverApproval(frames: readonly unknown[]): ApprovalAnswer | undefined {
+  return recoverApprovals(frames)[0];
 }
 
 interface SubagentRecording {
@@ -482,6 +597,7 @@ interface ScenarioData {
   multi?: MultiQuestionAnswer;
   approval?: ApprovalAnswer;
   subagent?: SubagentRecording;
+  questionBackground?: QuestionBackgroundRecording;
 }
 
 function loadScenario(scenario: ScenarioName, cwd: string): ScenarioData {
@@ -553,6 +669,14 @@ function loadScenario(scenario: ScenarioName, cwd: string): ScenarioData {
   const wantsApproval = scenario === 'approval' || scenario === 'shell' || scenario === 'shell-error';
   const approval = wantsApproval ? recoverApproval(frames) : undefined;
   if (scenario === 'approval' && !approval) throw new Error('approval: 录制缺少可恢复的 pending approval');
+  const questionBackground =
+    scenario === 'question-background' ? recoverQuestionBackground(frames) : undefined;
+  if (scenario === 'question-background' && !questionBackground) {
+    throw new Error(
+      'question-background: 夹具必须是「两张各重推一次 pending 的后台提问（合成 Order A/B）」或' +
+        '「恰好一张重推一次 pending 的后台提问（真机单卡）」，第三张不补',
+    );
+  }
   const subagent = scenario === 'subagent' ? recoverSubagent(frames) : undefined;
   if (scenario === 'subagent' && !subagent) throw new Error('subagent: 录制缺少子代理派发证据');
   if (scenario === 'subagent' && subagent && subagent.transcriptKinds.length === 0) {
@@ -628,6 +752,7 @@ function loadScenario(scenario: ScenarioName, cwd: string): ScenarioData {
     ...(multi === undefined ? {} : { multi }),
     ...(approval === undefined ? {} : { approval }),
     ...(subagent === undefined ? {} : { subagent }),
+    ...(questionBackground === undefined ? {} : { questionBackground }),
   };
 }
 
@@ -639,6 +764,12 @@ interface ScenarioRun {
   answerPost?: { path: string; body: unknown };
   resolved?: Extract<EngineEvent, { type: 'permission.resolved' }>;
   abortRequest?: { path: string; body: unknown };
+  questionBackgroundAnswers?: Array<{
+    step: BackgroundQuestionStep;
+    asked: Extract<EngineEvent, { type: 'permission.request' }>;
+    post: FakeKapRequest;
+    resolved: Extract<EngineEvent, { type: 'permission.resolved' }>;
+  }>;
   report: ReturnType<KimiPublicPipeline['driver']['finalize']>;
 }
 
@@ -689,7 +820,13 @@ async function waitForSecondStatus(
   );
 }
 
-async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
+type AnswerTiming = 'immediate' | 'after-tool-end' | 'after-turn-end';
+
+async function runScenario(
+  scenario: ScenarioName,
+  options: { answerTiming?: AnswerTiming } = {},
+): Promise<ScenarioRun> {
+  const answerTiming = options.answerTiming ?? 'after-tool-end';
   const cwd = mkdtempSync(join(state.dir, 'cwd-'));
   const data = loadScenario(scenario, cwd);
   const server = await FakeKapServer.start({
@@ -704,6 +841,16 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
     ...(scenario === 'resume' ? { resumeSessionId: data.sessionId } : {}),
   });
   rigs.push(rig);
+  // question-background 用真实观察器生命周期驱动作答检查点：只调公开 answerPermission。
+  const observer =
+    scenario === 'question-background'
+      ? createScenarioObserver(scenario, ENGINE, { answerTiming })
+      : undefined;
+  if (observer) {
+    expect(observer.answerTiming).toBe(answerTiming);
+    rig.eventSource.subscribe(observer.emit);
+    bindScenarioAnswerer(observer, rig.adapter);
+  }
 
   const started = await rig.driver.start();
   // resume 的核心语义：续接后仍是同一个 KAP 会话（不是新建）。
@@ -737,6 +884,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
     ),
   ).toBe(false);
 
+  observer?.beginPrompt();
   const promptPromise = rig.driver.prompt(data.promptText);
   const submitted = await server.waitForPrompt();
   expect(submitted.body).toMatchObject({ content: [{ type: 'text', text: data.promptText }] });
@@ -754,6 +902,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
   let answerPost: ScenarioRun['answerPost'];
   let resolved: ScenarioRun['resolved'];
   let abortRequest: ScenarioRun['abortRequest'];
+  let questionBackgroundAnswers: ScenarioRun['questionBackgroundAnswers'];
 
   if (scenario === 'question' && data.question) {
     await sendFrames(server, data.beforeFrames);
@@ -837,6 +986,282 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
     );
     await cancellation;
     await sendFrames(server, data.afterFrames);
+  } else if (scenario === 'question-background' && data.questionBackground && observer) {
+    const qbg = data.questionBackground;
+    // 合成件：Order A/B 两张后台卡；真机件：恰好一张，另一张不存在也不得被补出来。
+    const single = qbg.singleBackground;
+    const steps: BackgroundQuestionStep[] = qbg.b === undefined ? [qbg.a] : [qbg.a, qbg.b];
+    // 边界必须按**脱敏后的 WS 帧列表**计算：原始 fx 帧里夹着 HTTP 配对，下标不可复用。
+    const frames = data.beforeFrames;
+    const pendingIndexes = (interactionId: string): number[] =>
+      frames.flatMap((frame, index) =>
+        frame.type === 'interaction' &&
+        frame.status === 'pending' &&
+        frame.interaction_id === interactionId
+          ? [index]
+          : [],
+      );
+    const pendingAIndexes = pendingIndexes(qbg.a.interactionId);
+    const pendingBIndexes = qbg.b === undefined ? [] : pendingIndexes(qbg.b.interactionId);
+    const turnEndIndex = frames.findIndex((frame) => frame.type === 'turn.ended');
+    if (pendingAIndexes.length < 2 || (!single && pendingBIndexes.length < 2) || turnEndIndex < 0) {
+      throw new Error('question-background: 回放帧缺少重推 pending / turn.ended 边界');
+    }
+    if (turnEndIndex <= pendingAIndexes[1]!) {
+      throw new Error('question-background: 作答检查点必须早于第一个 turn.ended');
+    }
+    // 单卡件没有 B 边界：`duplicatePendingB` 保持 -1，任何代码都不得把它当作已到达。
+    const boundaries = {
+      pendingA: pendingAIndexes[0]!,
+      duplicatePendingA: pendingAIndexes[1]!,
+      duplicatePendingB: single ? -1 : pendingBIndexes[1]!,
+      turnEnd: turnEndIndex,
+    };
+    const resolvedFor = (requestId: string) =>
+      rig.driver.events.filter(
+        (event): event is Extract<EngineEvent, { type: 'permission.resolved' }> =>
+          event.type === 'permission.resolved' && event.requestId === requestId,
+      );
+    const askedFor = (requestId: string) =>
+      rig.driver.events.filter(
+        (event): event is Extract<EngineEvent, { type: 'permission.request' }> =>
+          event.type === 'permission.request' && event.requestId === requestId,
+      );
+    const answers: NonNullable<ScenarioRun['questionBackgroundAnswers']> = [];
+    const collectAnswer = async (step: BackgroundQuestionStep): Promise<void> => {
+      const asked = await waitForEvent(
+        rig,
+        'permission.request',
+        (event) => event.requestId === step.requestId && event.isQuestion === true,
+      );
+      const post = await server.waitForRequest(
+        (request) =>
+          request.method === 'POST' &&
+          request.path === `/api/v1/sessions/${data.sessionId}/interactions/${step.interactionId}`,
+        `POST interactions/${step.interactionId}`,
+      );
+      const resolvedEvent = await waitForEvent(
+        rig,
+        'permission.resolved',
+        (event) => event.requestId === step.requestId,
+      );
+      answers.push({ step, asked, post, resolved: resolvedEvent });
+    };
+    const assertNoEarlyAnswer = (label: string): void => {
+      for (const step of steps) {
+        expect(resolvedFor(step.requestId), `${label}: ${step.requestId} 不得提前 resolved`).toEqual([]);
+      }
+      expect(
+        rig.driver.events.some(
+          (event) => event.type === 'turn.ended' && event.stopReason === 'cancelled',
+        ),
+        `${label}: 不得取消回合`,
+      ).toBe(false);
+    };
+    // 前台审批（真机提示词会跑 Bash，故夹带审批）：pending 到达即答，不进入后台延迟队列。
+    const waitApproval = async (approval: ApprovalAnswer): Promise<void> => {
+      await waitForEvent(
+        rig,
+        'permission.request',
+        (event) => event.requestId === approval.requestId && event.isQuestion === false,
+      );
+      await waitForEvent(
+        rig,
+        'permission.resolved',
+        (event) => event.requestId === approval.requestId && event.optionId === approval.optionId,
+      );
+    };
+    /**
+     * 按**帧序**注入，但在前台审批 pending 之后停一拍等它真的答完再继续。
+     *
+     * 录制里审批应答（POST，往返约 15s）与后台提问 pending 交错：提问卡在等待审批
+     * 往返期间就已打开，审批 resolved 一到，不变量台账会看到「awaiting + 只剩
+     * 非阻塞卡」的一帧（`permission.blocking-mismatch`）。零延迟 fake server 把这段
+     * 交错压成同一拍，更会稳定命中；这里按帧序等审批真的收口再放下一帧，
+     * 不增删帧、不改顺序，也不降低任何卡片断言。
+     */
+    const approvalPendingAt = new Map<number, ApprovalAnswer>();
+    for (const approval of qbg.foregroundApprovals) {
+      const index = frames.findIndex(
+        (frame) =>
+          frame.type === 'interaction' &&
+          frame.status === 'pending' &&
+          frame.interaction_id === approval.interactionId,
+      );
+      if (index >= 0) approvalPendingAt.set(index, approval);
+    }
+    const sendThrough = async (from: number, through: number): Promise<void> => {
+      if (from > through) return;
+      let cursor = from;
+      for (const [index, approval] of [...approvalPendingAt].sort(
+        (left, right) => left[0] - right[0],
+      )) {
+        if (index < cursor || index > through) continue;
+        await sendFrames(server, frames.slice(cursor, index + 1));
+        await waitApproval(approval);
+        cursor = index + 1;
+      }
+      await sendFrames(server, frames.slice(cursor, through + 1));
+    };
+
+    if (observer.answerTiming === 'after-tool-end') {
+      // Order A：interaction pending 先到；tool_call ended 才放行作答。
+      await sendThrough(0, boundaries.pendingA);
+      await waitForEvent(
+        rig,
+        'permission.request',
+        (event) => event.requestId === qbg.a.requestId && event.isQuestion === true,
+      );
+      assertNoEarlyAnswer('pending A');
+      expect(askedFor(qbg.a.requestId)).toHaveLength(1);
+      expect(observer.pendingAnswerCount()).toBe(1);
+
+      // tool_call ended + 服务端重推同一 pending：检查点放行 A，重推不应再出卡。
+      await sendThrough(boundaries.pendingA + 1, boundaries.duplicatePendingA);
+      await collectAnswer(qbg.a);
+      // 检查点只放行 A；B 尚未到达，更不得提前 resolved，也不得有取消。
+      if (qbg.b !== undefined) expect(resolvedFor(qbg.b.requestId)).toEqual([]);
+      expect(observer.pendingAnswerCount()).toBe(0);
+    } else {
+      // Order A：tool_call ended、重复 pending、非中止 turn.ended 前都不得提前作答。
+      await sendThrough(0, boundaries.duplicatePendingA);
+      await waitForEvent(
+        rig,
+        'permission.request',
+        (event) => event.requestId === qbg.a.requestId && event.isQuestion === true,
+      );
+      assertNoEarlyAnswer('tool A ended + duplicate pending A');
+      expect(askedFor(qbg.a.requestId)).toHaveLength(1);
+      expect(observer.pendingAnswerCount()).toBe(1);
+    }
+
+    if (qbg.b !== undefined) {
+      const stepB = qbg.b;
+      // Order B：tool_call ended 先到，interaction pending 后到；after-tool-end 在 pending
+      // 到达时就能识别「工具已结束」，after-turn-end 仍须等到 turn.ended。
+      await sendThrough(boundaries.duplicatePendingA + 1, boundaries.duplicatePendingB);
+      await waitForEvent(
+        rig,
+        'permission.request',
+        (event) => event.requestId === stepB.requestId && event.isQuestion === true,
+      );
+      expect(askedFor(stepB.requestId)).toHaveLength(1);
+      if (observer.answerTiming === 'after-turn-end') {
+        // 仍未到 turn.ended：A/B 都不得提前 resolved。
+        assertNoEarlyAnswer('tool B ended + pending B');
+        expect(observer.pendingAnswerCount()).toBe(2);
+      } else {
+        // after-tool-end 的检查点已到：B 刚在 pending 命中「工具已结束」而放行。
+        expect(observer.pendingAnswerCount()).toBe(0);
+        expect(
+          rig.driver.events.some(
+            (event) => event.type === 'turn.ended' && event.stopReason === 'cancelled',
+          ),
+        ).toBe(false);
+      }
+    }
+
+    // 作答阶段起点：合成件 B 的重复 pending 之后；单卡件 A 的重复 pending 之后。
+    const answerPhaseFrom = single
+      ? boundaries.duplicatePendingA + 1
+      : boundaries.duplicatePendingB + 1;
+    if (observer.answerTiming === 'after-turn-end') {
+      // 非中止 turn.ended 是 after-turn-end 的唯一检查点；此刻才放行 A（及合成件的 B）。
+      await sendThrough(answerPhaseFrom, boundaries.turnEnd);
+      // 到达前 A/B 都未 resolved（上一段已断言），到达后才放行作答。
+      const turnEndedEvent = await waitForEvent(rig, 'turn.ended');
+      expect(turnEndedEvent.stopReason).toBe('end_turn');
+      for (const step of steps) await collectAnswer(step);
+      // 检查点只放行「第一个真实回合」；真机单卡件的后续回合在作答后才起。
+      const checkpointEnds = rig.driver.events.filter(
+        (event): event is Extract<EngineEvent, { type: 'turn.ended' }> => event.type === 'turn.ended',
+      );
+      expect(checkpointEnds).toHaveLength(1);
+      expect(checkpointEnds[0]?.stopReason).toBe('end_turn');
+      await sendThrough(boundaries.turnEnd + 1, frames.length - 1);
+    } else {
+      if (qbg.b !== undefined) await collectAnswer(qbg.b);
+      await sendThrough(answerPhaseFrom, frames.length - 1);
+    }
+
+    // 回合收口：夹具里有几段真实回合就收几段；作答触发的后续回合按 background 收口
+    // （答案在回合结束后送达，引擎自发起续跑），绝不是取消/中断。
+    await waitUntil(
+      () =>
+        rig.driver.events.filter((event) => event.type === 'turn.ended').length >=
+        qbg.turnEndCount,
+      'recorded turn ends',
+    );
+    const turnEnds = rig.driver.events.filter(
+      (event): event is Extract<EngineEvent, { type: 'turn.ended' }> => event.type === 'turn.ended',
+    );
+    expect(turnEnds).toHaveLength(qbg.turnEndCount);
+    if (single && observer.answerTiming === 'after-tool-end') {
+      // 真机单卡件在工具结束时就答（比录制里更早）：引擎据此提前起后台续跑，
+      // 本地回合号先收续跑回合、后收原回合。只钉「每段各收一次、各按语义收口」。
+      expect(countBy(turnEnds.map((event) => event.stopReason))).toEqual({
+        background: 1,
+        end_turn: 1,
+      });
+    } else {
+      expect(turnEnds[0]?.stopReason).toBe('end_turn');
+      for (const event of turnEnds.slice(1)) expect(event.stopReason).toBe('background');
+    }
+
+    // 每张卡只出一次、只答一次、只 POST 一次；答案定格到卡面。
+    for (const { step, resolved: resolvedEvent } of answers) {
+      expect(askedFor(step.requestId)).toHaveLength(1);
+      expect(resolvedFor(step.requestId)).toHaveLength(1);
+      expect(resolvedEvent.optionId).toBe(step.optionId);
+      expect(
+        server.requests.filter(
+          (request) =>
+            request.method === 'POST' &&
+            request.path === `/api/v1/sessions/${data.sessionId}/interactions/${step.interactionId}`,
+        ),
+      ).toHaveLength(1);
+    }
+    const questionRequestIds = rig.driver.events.filter(
+      (event) => event.type === 'permission.request' && event.isQuestion === true,
+    );
+    expect(questionRequestIds).toHaveLength(steps.length);
+    const cards = rig.driver.messages.filter(
+      (message): message is Extract<UnifiedMessage, { kind: 'ask_user' }> => message.kind === 'ask_user',
+    );
+    expect(cards).toHaveLength(steps.length);
+    expect(cards[0]?.answeredOptionId).toBe(qbg.a.optionId);
+    if (qbg.b !== undefined) expect(cards[1]?.answeredOptionId).toBe(qbg.b.optionId);
+    // 前台审批（真机录制夹带）：恰好一张卡、一次 POST、一次 resolved，且早于后台卡作答。
+    for (const approval of qbg.foregroundApprovals) {
+      const approvalRequests = askedFor(approval.requestId);
+      expect(approvalRequests, `${approval.requestId} 审批卡应恰好一张`).toHaveLength(1);
+      expect(approvalRequests[0]?.isQuestion).toBe(false);
+      expect(approval.recordedDecision).toBe('approved');
+      const approvalPosts = server.requests.filter(
+        (request) =>
+          request.method === 'POST' &&
+          request.path === `/api/v1/sessions/${data.sessionId}/interactions/${approval.interactionId}`,
+      );
+      expect(approvalPosts, `${approval.requestId} 审批应答应恰好一次 POST`).toHaveLength(1);
+      expect(approvalPosts[0]?.body).toEqual({ kind: 'approval', decision: 'approved' });
+      const approvalResolved = resolvedFor(approval.requestId);
+      expect(approvalResolved).toHaveLength(1);
+      expect(approvalResolved[0]?.optionId).toBe(approval.optionId);
+      const approvalIndex = rig.driver.events.indexOf(approvalResolved[0]!);
+      for (const answer of answers) {
+        expect(
+          approvalIndex,
+          `${approval.requestId} 是前台审批，必须在后台卡作答前即时 resolved`,
+        ).toBeLessThan(rig.driver.events.indexOf(answer.resolved));
+      }
+    }
+    expect(observer.pendingAnswerCount()).toBe(0);
+    expect(
+      rig.driver.events.filter(
+        (event) => event.type === 'turn.ended' && event.stopReason === 'cancelled',
+      ),
+    ).toEqual([]);
+    questionBackgroundAnswers = answers;
   } else {
     await sendFrames(server, data.beforeFrames);
   }
@@ -857,6 +1282,7 @@ async function runScenario(scenario: ScenarioName): Promise<ScenarioRun> {
     ...(answerPost === undefined ? {} : { answerPost }),
     ...(resolved === undefined ? {} : { resolved }),
     ...(abortRequest === undefined ? {} : { abortRequest }),
+    ...(questionBackgroundAnswers === undefined ? {} : { questionBackgroundAnswers }),
     report,
   };
 }
@@ -919,6 +1345,11 @@ function summarizeEvents(events: readonly EngineEvent[], cwd: string): unknown[]
           isQuestion: event.isQuestion === true,
           multiSelect: event.multiSelect === true,
           optionIds: event.options.map((option) => option.optionId),
+          // 后台非阻塞提问必须钉住 id 与 background 位：没有这两项，「跨 turn 仍可作答」
+          // 的核心语义在 expected 里不可见（普通前台提问不改变既有期望）。
+          ...(event.background === true
+            ? { requestId: event.requestId, background: true }
+            : {}),
         });
         break;
       case 'permission.resolved':
@@ -1161,14 +1592,20 @@ function normalizeTurnEndOrder(summary: unknown): Json {
     }
     out[key] = rest;
   }
-  // ② `session.status(idle)` 是幂等的 UI 信号：与哪次回合终态相邻取决于收口时机。
-  //    只放弃**位置**、保留**条数**（比对时以 idleStatusCount 单独断言）。
+  // ② `session.status` 是幂等的 UI 信号：与哪次回合终态/收卡相邻取决于收口时机。
+  //    只放弃**位置**、保留各状态**条数**（idle 另按既有字段兼容）。
   const events = out.events;
   if (Array.isArray(events)) {
     const list = events as Json[];
     const idle = list.filter((entry) => entry.type === 'session.status' && entry.status === 'idle');
     out.idleStatusCount = idle.length;
-    out.events = list.filter((entry) => !(entry.type === 'session.status' && entry.status === 'idle'));
+    const statusCounts: Record<string, number> = {};
+    for (const entry of list) {
+      if (entry.type !== 'session.status' || typeof entry.status !== 'string') continue;
+      statusCounts[entry.status] = (statusCounts[entry.status] ?? 0) + 1;
+    }
+    out.sessionStatusCounts = statusCounts;
+    out.events = list.filter((entry) => entry.type !== 'session.status');
   }
   // ③ `eventTypes` 只归一顺序、**保留集合**：`summarizeEvents` 会跳过只存在于事件族、
   //    不落 events 条目的类型（plan.update / usage.update / models.update 等），若从归一后
@@ -1204,9 +1641,18 @@ for (const scenario of SCENARIOS) {
       expect(listScenarios(ENGINE)).toContain(scenario);
       const meta = readMeta(REF_OF(scenario));
       expect(meta.normalizer).toBe('kimi.kap.wire');
-      expect(meta.source).toBe('recorded');
       expect(meta.protocolGen).toBe('kimi.kap.conv.v1');
       expect(meta.engineVersion).toBeTruthy();
+      if (scenario === 'question-background') {
+        // 合成事故回放与真机 extra 探针共用驱动；合成件不得冒充认证，真机件只作观察期证据。
+        expect(['synthetic', 'recorded']).toContain(meta.source);
+        expect('engineVersionSource' in meta ? meta.engineVersionSource : undefined).toBe(
+          meta.source === 'recorded' ? 'probe' : 'synthetic',
+        );
+        expect(meta.driverType).toBe('adapter');
+      } else {
+        expect(meta.source).toBe('recorded');
+      }
       expect(readWireFrames(REF_OF(scenario)).length).toBeGreaterThan(0);
     });
 
@@ -1405,6 +1851,56 @@ for (const scenario of SCENARIOS) {
         expect(ended[0]).toMatchObject({ stopReason: 'cancelled' });
       }
 
+      if (scenario === 'question-background' && run.data.questionBackground) {
+        const qbg = run.data.questionBackground;
+        const steps = qbg.b === undefined ? [qbg.a] : [qbg.a, qbg.b];
+        // 真机单卡件一问一答一次；合成件两张卡各答一次（不得少答，也不得补答）。
+        expect(run.questionBackgroundAnswers).toHaveLength(steps.length);
+        for (const answer of run.questionBackgroundAnswers ?? []) {
+          expect(answer.post.body).toEqual({
+            kind: 'question',
+            method: 'click',
+            answers: {
+              q_0: { kind: 'single', option_id: answer.step.optionId },
+            },
+          });
+        }
+        // Order A：interaction(pending) 先于 tool_call ended；Order B：tool_call ended 先于 interaction(pending)。
+        const frames = run.data.beforeFrames;
+        const pendingIndex = (interactionId: string) =>
+          frames.findIndex(
+            (frame) =>
+              frame.type === 'interaction' &&
+              frame.status === 'pending' &&
+              frame.interaction_id === interactionId,
+          );
+        const toolEndIndex = (interactionId: string) => {
+          const item = frames.find(
+            (frame) =>
+              frame.type === 'item.ended' &&
+              asRecord(frame.item)?.type === 'tool_call' &&
+              asRecord(frame.item)?.interaction_id === interactionId,
+          );
+          return item === undefined ? -1 : frames.indexOf(item);
+        };
+        expect(pendingIndex(qbg.a.interactionId)).toBeGreaterThanOrEqual(0);
+        expect(toolEndIndex(qbg.a.interactionId)).toBeGreaterThan(pendingIndex(qbg.a.interactionId));
+        if (qbg.b !== undefined) {
+          expect(qbg.singleBackground).toBe(false);
+          expect(toolEndIndex(qbg.b.interactionId)).toBeGreaterThanOrEqual(0);
+          expect(pendingIndex(qbg.b.interactionId)).toBeGreaterThan(toolEndIndex(qbg.b.interactionId));
+        } else {
+          // 真机单卡件：录制里只有这一张后台提问 interaction —— 第二张只可能来自回放侧伪造。
+          expect(qbg.singleBackground).toBe(true);
+          const questionIds = new Set(
+            run.data.recordedFrames
+              .filter((frame) => frame.type === 'interaction' && frame.kind === 'question')
+              .map((frame) => String(frame.interaction_id ?? '')),
+          );
+          expect([...questionIds]).toEqual([qbg.a.interactionId]);
+        }
+      }
+
       if (scenario === 'edit') {
         const toolCard = run.rig.driver.messages.find(
           (message) => message.kind === 'tool_call',
@@ -1425,5 +1921,286 @@ for (const scenario of SCENARIOS) {
         expect(terminal?.locations ?? []).toEqual([`${run.data.cwd}/WIRE_EDIT.txt`]);
       }
     });
+
+    if (scenario === 'question-background') {
+      it('after-turn-end：turn.end 前不提前作答；turn.end 后唯一 POST/resolved 且答案定格', async () => {
+        const mode = snapshotMode();
+        assertRecordAllowed(mode);
+        const run = await runScenario(scenario, { answerTiming: 'after-turn-end' });
+        const qbg = run.data.questionBackground!;
+        const steps = qbg.b === undefined ? [qbg.a] : [qbg.a, qbg.b];
+        // 真机单卡件一问一答一次；合成件两张卡各一次。
+        expect(run.questionBackgroundAnswers).toHaveLength(steps.length);
+        const byRequest = new Map(
+          (run.questionBackgroundAnswers ?? []).map((answer) => [answer.step.requestId, answer]),
+        );
+        for (const step of steps) {
+          const answer = byRequest.get(step.requestId);
+          expect(answer, `${step.requestId} 未在 turn.end 后作答`).toBeDefined();
+          expect(answer?.post.body).toEqual({
+            kind: 'question',
+            method: 'click',
+            answers: { q_0: { kind: 'single', option_id: step.optionId } },
+          });
+          expect(answer?.resolved.requestId).toBe(step.requestId);
+          expect(answer?.resolved.optionId).toBe(step.optionId);
+        }
+        // 作答确实发生在第一个回合结束之后（检查点语义的事件级证据）。
+        const firstTurnEndIndex = run.rig.driver.events.findIndex(
+          (event) => event.type === 'turn.ended',
+        );
+        expect(firstTurnEndIndex).toBeGreaterThanOrEqual(0);
+        for (const answer of run.questionBackgroundAnswers ?? []) {
+          expect(run.rig.driver.events.indexOf(answer.resolved)).toBeGreaterThan(firstTurnEndIndex);
+        }
+        const cards = run.rig.driver.messages.filter(
+          (message): message is Extract<UnifiedMessage, { kind: 'ask_user' }> =>
+            message.kind === 'ask_user',
+        );
+        expect(cards).toHaveLength(steps.length);
+        expect(cards.map((card) => card.answeredOptionId)).toEqual(steps.map((step) => step.optionId));
+        expect(
+          run.rig.driver.events.filter(
+            (event) => event.type === 'turn.ended' && event.stopReason === 'cancelled',
+          ),
+        ).toEqual([]);
+        const turnEnded = run.rig.driver.events.filter((event) => event.type === 'turn.ended');
+        // 夹具里有几段真实回合就收几段：真机单卡件作答后会起后续回合（2 段）。
+        expect(turnEnded).toHaveLength(qbg.turnEndCount);
+        expect(turnEnded[0]).toMatchObject({ stopReason: 'end_turn' });
+        // 答案在回合结束后送达，引擎自发的后续回合按 background 收口 —— 绝不是取消/中断。
+        for (const event of turnEnded.slice(1)) expect(event.stopReason).toBe('background');
+        expect(run.report.ok).toBe(true);
+        expect(run.report.violations).toEqual([]);
+        expect(run.rig.driver.errors).toEqual([]);
+      });
+    }
   });
 }
+
+describe('question-background 观察器作答时机声明', () => {
+  it('默认 immediate；可由 options/extras 显式声明，非法值回落默认', () => {
+    expect(createScenarioObserver('question-background', 'kimi').answerTiming).toBe('immediate');
+    expect(
+      createScenarioObserver('question-background', 'kimi', { answerTiming: 'after-tool-end' }).answerTiming,
+    ).toBe('after-tool-end');
+    expect(
+      createScenarioObserver('question-background', 'kimi', {
+        options: { answerTiming: 'after-turn-end' },
+      }).answerTiming,
+    ).toBe('after-turn-end');
+    expect(
+      createScenarioObserver('question-background', 'kimi', {
+        extras: { answerTiming: 'after-tool-end' },
+      }).answerTiming,
+    ).toBe('after-tool-end');
+    expect(
+      createScenarioObserver('question-background', 'kimi', { answerTiming: 'sometimes' as AnswerTiming })
+        .answerTiming,
+    ).toBe('immediate');
+  });
+});
+
+describe('kimi transcript 权威对账（KAP 1.0 没有 GET /interactions）', () => {
+  it('失败工具触发按 agent GET transcript，真实往返收缺席卡；不再调用不存在的 /interactions', async () => {
+    const cwd = mkdtempSync(join(state.dir, 'cwd-'));
+    const server = await FakeKapServer.start();
+    const rig = await startKimiPublicPipeline({ cwd, server });
+    rigs.push(rig);
+    await rig.driver.start();
+    await server.waitForSubscription();
+
+    server.sendInteraction({
+      interactionId: 'int-transcript-probe',
+      kind: 'approval',
+      request: { tool_name: 'Shell', action: 'execute' },
+    });
+    await waitForEvent(
+      rig,
+      'permission.request',
+      (event) => event.requestId === 'int-transcript-probe',
+    );
+
+    // 权威列表：主 agent 已不 pending（覆盖自动跟踪），其它 agent 默认空集。
+    server.setPendingInteractions('main', []);
+    server.sendConvFrame({
+      type: 'turn.started',
+      turn: {
+        turn_id: 't_transcript_probe',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'running',
+        started_at: '2026-11-24T05:00:00.000Z',
+        steps: [],
+      },
+    });
+    server.sendConvFrame({
+      type: 'item.ended',
+      turn_id: 't_transcript_probe',
+      item: {
+        type: 'tool_call',
+        item_id: 'tc_transcript_probe',
+        status: 'ended',
+        outcome: 'failed',
+        created_at: '2026-11-24T05:00:00.000Z',
+        started_at: '2026-11-24T05:00:00.000Z',
+        ended_at: '2026-11-24T05:00:00.000Z',
+        name: 'Shell',
+        interaction_id: 'int-transcript-probe',
+      },
+    });
+
+    const transcriptGet = await server.waitForRequest(
+      (request) =>
+        request.method === 'GET' &&
+        request.path === `/api/v1/sessions/${server.sessionId}/transcript`,
+      'GET /sessions/:id/transcript?agent_id=main&page_size=1',
+    );
+    expect(transcriptGet.query?.agent_id).toBe('main');
+    await waitForEvent(
+      rig,
+      'permission.resolved',
+      (event) => event.requestId === 'int-transcript-probe',
+    );
+    expect(
+      server.requests.filter(
+        (request) => request.method === 'GET' && request.path.endsWith('/interactions'),
+      ),
+      '不得调用不存在的 GET /sessions/:id/interactions',
+    ).toEqual([]);
+    expect(
+      server.requests.filter(
+        (request) =>
+          request.method === 'GET' &&
+          request.path === `/api/v1/sessions/${server.sessionId}/transcript`,
+      ),
+    ).toHaveLength(1);
+    await rig.driver.dispose();
+  });
+});
+
+describe('kimi 对账 agent 域闭合（公开链路）', () => {
+  async function startProbeRig(): Promise<{
+    server: FakeKapServer;
+    rig: KimiPublicPipeline;
+  }> {
+    const cwd = mkdtempSync(join(state.dir, 'cwd-'));
+    const server = await FakeKapServer.start();
+    const rig = await startKimiPublicPipeline({ cwd, server });
+    rigs.push(rig);
+    await rig.driver.start();
+    await server.waitForSubscription();
+    return { server, rig };
+  }
+
+  function sendFailedTool(server: FakeKapServer, interactionId: string, itemId: string): void {
+    server.sendConvFrame({
+      type: 'turn.started',
+      turn: {
+        turn_id: 't_agent_probe',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'running',
+        started_at: '2026-11-24T06:00:00.000Z',
+        steps: [],
+      },
+    });
+    server.sendConvFrame({
+      type: 'item.ended',
+      turn_id: 't_agent_probe',
+      item: {
+        type: 'tool_call',
+        item_id: itemId,
+        status: 'ended',
+        outcome: 'failed',
+        created_at: '2026-11-24T06:00:00.000Z',
+        started_at: '2026-11-24T06:00:00.000Z',
+        ended_at: '2026-11-24T06:00:00.000Z',
+        name: 'Shell',
+        interaction_id: interactionId,
+      },
+    });
+  }
+
+  it('子代理 interaction 不在 subagentEvents 也按卡片 agent 查询；main 空列表不误收', async () => {
+    const { server, rig } = await startProbeRig();
+    const interactionId = 'int-child-agent';
+    server.sendInteraction({
+      agentId: 'agent-child',
+      interactionId,
+      kind: 'approval',
+      request: { tool_name: 'Shell', action: 'execute' },
+    });
+    await waitForEvent(rig, 'permission.request', (event) => event.requestId === interactionId);
+    server.setPendingInteractions('main', []);
+    server.setPendingInteractions('agent-child', [interactionId]);
+    sendFailedTool(server, interactionId, 'tc-child-agent');
+
+    const childGet = await server.waitForRequest(
+      (request) =>
+        request.method === 'GET' &&
+        request.path === `/api/v1/sessions/${server.sessionId}/transcript` &&
+        request.query?.agent_id === 'agent-child',
+      'GET transcript agent_id=agent-child',
+    );
+    expect(childGet.query?.page_size).toBe('1');
+    expect(
+      server.requests.some(
+        (request) =>
+          request.method === 'GET' &&
+          request.path === `/api/v1/sessions/${server.sessionId}/transcript` &&
+          request.query?.agent_id === 'main',
+      ),
+    ).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(
+      rig.driver.events.some(
+        (event) => event.type === 'permission.resolved' && event.requestId === interactionId,
+      ),
+      'child 仍 pending 时不得按 main 空列表收卡',
+    ).toBe(false);
+    await rig.driver.dispose();
+  });
+
+  it('卡片所属 agent 未知时不收卡（只按 main 查询，保留卡片）', async () => {
+    const { server, rig } = await startProbeRig();
+    const interactionId = 'int-unknown-agent';
+    server.sendInteraction({
+      agentId: 'agent-unknown',
+      interactionId,
+      kind: 'approval',
+      request: { tool_name: 'Shell', action: 'execute' },
+    });
+    await waitForEvent(rig, 'permission.request', (event) => event.requestId === interactionId);
+    // 模拟台账丢失：卡片所属 agent 查不到。
+    rig.adapter.interactionAgentIds.delete(interactionId);
+    server.setPendingInteractions('main', []);
+    server.setPendingInteractions('agent-unknown', []);
+    sendFailedTool(server, interactionId, 'tc-unknown-agent');
+
+    await server.waitForRequest(
+      (request) =>
+        request.method === 'GET' &&
+        request.path === `/api/v1/sessions/${server.sessionId}/transcript` &&
+        request.query?.agent_id === 'main',
+      'GET transcript agent_id=main',
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    expect(
+      server.requests.some(
+        (request) =>
+          request.method === 'GET' &&
+          request.path === `/api/v1/sessions/${server.sessionId}/transcript` &&
+          request.query?.agent_id === 'agent-unknown',
+      ),
+      '未知 agent 不应进入查询域',
+    ).toBe(false);
+    expect(
+      rig.driver.events.some(
+        (event) => event.type === 'permission.resolved' && event.requestId === interactionId,
+      ),
+      '未知 agent 的卡不得被 resolve',
+    ).toBe(false);
+    await rig.driver.dispose();
+  });
+});

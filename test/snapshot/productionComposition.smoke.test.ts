@@ -30,7 +30,10 @@ import type {
   EngineId,
   PermissionMode,
   SessionMeta,
+  UnifiedMessage,
 } from '../../src/shared/types';
+import { CANCELLED_INTERACTION_OPTION_ID } from '../../src/shared/interactionPolicy';
+import { recoverInterruptedMessages } from '../../src/main/engine/historyRecovery';
 import { SettingsStore } from '../../src/main/config/settings';
 import { disposeAntigravityAccountPool } from '../../src/main/providers/antigravity/accountPool';
 import { DshCatalogService } from '../../src/main/engine/dsh/DshCatalog';
@@ -40,9 +43,10 @@ import { KapServerHost } from '../../src/main/engine/kimi/KapServerHost';
 import { OpencodeEventHub, type OpencodeSseEvent } from '../../src/main/engine/opencode/OpencodeEventHub';
 import { OpencodeServerHost } from '../../src/main/engine/opencode/OpencodeServerHost';
 import { SessionManager } from '../../src/main/engine/SessionManager';
-import { initNotificationCenter } from '../../src/main/notify/NotificationCenter';
+import { initNotificationCenter, notificationCenter } from '../../src/main/notify/NotificationCenter';
 import { DirectUsageRecorder } from '../../src/main/usage/directUsage';
 import { createEngineEventSource, EngineTestDriver } from '../helpers/engineCompatibility/driver';
+import type { EngineInvariantReport } from '../helpers/engineCompatibility/invariantMonitor';
 import { FakeKapServer, sanitizeRecordedKimiConvFrame } from '../helpers/engineCompatibility/kimiDriver';
 import { PI_TEST_SESSION_ID } from '../helpers/engineCompatibility/piDriver';
 import {
@@ -66,7 +70,19 @@ const ALL_ENGINES: readonly EngineId[] = [
   'pi',
 ];
 
-type SmokeMode = 'basic' | 'interactive' | 'fixture-basic-turn';
+type SmokeMode = 'basic' | 'interactive' | 'fixture-basic-turn' | 'question-background' | 'question-background-abandoned';
+
+/** G1 交互生命周期四码（定义见 src/main/engine/turnInvariantLedger.ts:80-83）。 */
+const G1_PERMISSION_CODES: ReadonlySet<string> = new Set([
+  'permission.tombstone-replay-conflict',
+  'permission.blocking-mismatch',
+  'permission.premature-cancel-on-turn-end',
+  'permission.foreground-unsettled-at-turn-end',
+]);
+
+function g1PermissionViolationCodes(violations: readonly { code: string }[]): string[] {
+  return violations.map((violation) => violation.code).filter((code) => G1_PERMISSION_CODES.has(code));
+}
 
 interface RecordedEnvelope {
   channel: string;
@@ -120,6 +136,7 @@ const harness = vi.hoisted(() => ({
   nextPid: 91000,
   children: [] as Array<{ cleanup: () => void }>,
   prevPiNode: undefined as string | undefined,
+  kapServer: undefined as FakeKapServer | undefined,
 }));
 
 vi.mock('electron', () => {
@@ -1071,6 +1088,112 @@ function createProductionHarness(mode: SmokeMode) {
   return { sm, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog };
 }
 
+async function sendKimiBackgroundQuestionFrames(
+  kapServer: FakeKapServer,
+  waitForAnswers: boolean,
+): Promise<void> {
+  const turnId = 't_qbg_prod';
+  const startedAt = new Date().toISOString();
+  const now = (): string => new Date().toISOString();
+  const questions = (label: string): Record<string, unknown> => ({
+    questions: [
+      {
+        id: 'q_0',
+        question: label,
+        options: [
+          { id: 'opt_0_0', label: '继续', description: '继续执行' },
+          { id: 'opt_0_1', label: '停止', description: '停止执行' },
+        ],
+        header: label,
+        multi_select: false,
+        allow_other: true,
+      },
+    ],
+  });
+  const interaction = (id: string, status: 'pending' | 'ended', label: string): Record<string, unknown> => ({
+    type: 'interaction',
+    interaction_id: id,
+    status,
+    tool_call_id: id === 'question_qbg_a' ? 'call_qbg_a' : 'call_qbg_b',
+    kind: 'question',
+    request: questions(label),
+    ...(status === 'ended'
+      ? { outcome: 'answered', ended_at: now(), response: { answers: { q_0: 'opt_0_0' } } }
+      : {}),
+  });
+  const toolItem = (id: 'a' | 'b', ended: boolean): Record<string, unknown> => ({
+    type: 'tool_call',
+    item_id: `call_qbg_${id}`,
+    status: ended ? 'ended' : 'running',
+    outcome: ended ? 'completed' : undefined,
+    created_at: startedAt,
+    started_at: startedAt,
+    ...(ended ? { ended_at: now() } : {}),
+    name: 'AskUserQuestion',
+    input: { background: true, ...questions(`后台提问 ${id.toUpperCase()}`) },
+    ...(ended
+      ? {
+          interaction_id: `question_qbg_${id}`,
+          task_id: `askuserquestion-qbg-${id}`,
+          output: `task_id: askuserquestion-qbg-${id}\nstatus: running\nnext_step: Continue your work.`,
+        }
+      : {}),
+  });
+
+  kapServer.sendConvFrame({
+    type: 'turn.started',
+    turn: { turn_id: turnId, ordinal: 0, kind: 'agent', status: 'running', started_at: startedAt, steps: [] },
+  });
+  kapServer.sendConvFrame({
+    type: 'item.started',
+    turn_id: turnId,
+    item: {
+      type: 'user_message',
+      item_id: 'u_qbg_prod',
+      status: 'ended',
+      outcome: 'completed',
+      created_at: startedAt,
+      prompt_ids: [kapServer.promptId],
+      placement: 'opener',
+      origin: { kind: 'user' },
+      text: 'smoke prompt',
+    },
+  });
+  // Order A：pending → tool ended → pending 重推；Order B：tool ended → pending → 重推。
+  kapServer.sendConvFrame({ type: 'item.started', turn_id: turnId, item: toolItem('a', false) });
+  kapServer.sendConvFrame(interaction('question_qbg_a', 'pending', '后台提问 A'));
+  kapServer.sendConvFrame({ type: 'item.ended', turn_id: turnId, item: toolItem('a', true) });
+  kapServer.sendConvFrame(interaction('question_qbg_a', 'pending', '后台提问 A'));
+  kapServer.sendConvFrame({ type: 'item.started', turn_id: turnId, item: toolItem('b', false) });
+  kapServer.sendConvFrame({ type: 'item.ended', turn_id: turnId, item: toolItem('b', true) });
+  kapServer.sendConvFrame(interaction('question_qbg_b', 'pending', '后台提问 B'));
+  kapServer.sendConvFrame(interaction('question_qbg_b', 'pending', '后台提问 B'));
+  kapServer.sendConvFrame({
+    type: 'turn.ended',
+    turn: {
+      turn_id: turnId,
+      ordinal: 0,
+      kind: 'agent',
+      status: 'ended',
+      outcome: 'completed',
+      started_at: startedAt,
+      ended_at: now(),
+      steps: [],
+    },
+  });
+  if (!waitForAnswers) return;
+  await kapServer.waitForRequest(
+    (r) => r.method === 'POST' && r.path.includes('/interactions/question_qbg_a'),
+    'kimi answer A',
+  );
+  await kapServer.waitForRequest(
+    (r) => r.method === 'POST' && r.path.includes('/interactions/question_qbg_b'),
+    'kimi answer B',
+  );
+  kapServer.sendConvFrame(interaction('question_qbg_a', 'ended', '后台提问 A'));
+  kapServer.sendConvFrame(interaction('question_qbg_b', 'ended', '后台提问 B'));
+}
+
 async function wireHttpEngineBoundary(
   engine: 'kimi' | 'opencode' | 'dsh',
   mode: SmokeMode,
@@ -1140,6 +1263,7 @@ async function wireHttpEngineBoundary(
       ],
     });
     cleanups.push(() => kapServer.close());
+    harness.kapServer = kapServer;
     vi.spyOn(deps.kapHost, 'ensure').mockResolvedValue(kapServer.info);
     vi.spyOn(deps.kapHost, 'fetchServerMeta').mockResolvedValue({
       serverVersion: '2.7.2',
@@ -1160,6 +1284,10 @@ async function wireHttpEngineBoundary(
       clearInterval(poll);
       void (async () => {
         await kapServer.waitForSubscription();
+        if (mode === 'question-background' || mode === 'question-background-abandoned') {
+          await sendKimiBackgroundQuestionFrames(kapServer, mode === 'question-background');
+          return;
+        }
         if (mode === 'fixture-basic-turn') {
           const promptOutIdx = fixtureEnvelopes.findIndex(
             (env) =>
@@ -1592,6 +1720,171 @@ async function runProductionCompositionSmoke(engine: EngineId, mode: SmokeMode):
   }
 }
 
+async function runKimiBackgroundQuestionComposition(
+  mode: 'question-background' | 'question-background-abandoned',
+): Promise<{
+  openMessages: UnifiedMessage[];
+  answeredMessages: UnifiedMessage[];
+  sessionStatus: SessionMeta['status'] | undefined;
+  questionNotificationRequestIds: string[];
+  /** 该用例整段事件经真实 EngineTestDriver 监视后的终局报告（含 G1 四码）。 */
+  report: EngineInvariantReport;
+}> {
+  const deps = createProductionHarness(mode);
+  await wireHttpEngineBoundary('kimi', mode, deps);
+  const meta: SessionMeta = await deps.sm.create({
+    engine: 'kimi',
+    cwd: harness.cwd,
+    title: `prod-comp-kimi-${mode}`,
+    permissionMode: 'default',
+  });
+  const eventSource = createEngineEventSource();
+  const unsub = deps.sm.subscribe(meta.id, (ev: EngineEvent) => eventSource.emit(ev));
+  const driver = new EngineTestDriver({
+    adapter: asEngineAdapterFacade(deps.sm, meta.id, 'kimi'),
+    engine: 'kimi',
+    sessionId: meta.id,
+    cwd: harness.cwd,
+    eventSource,
+    modelId: meta.modelId,
+  });
+
+  const answered = new Set<string>();
+  const answerOrder: string[] = [];
+  const answerOnce = (requestId: string, optionId: string): void => {
+    if (answered.has(requestId)) return;
+    answered.add(requestId);
+    answerOrder.push(requestId);
+    queueMicrotask(() => driver.answerPermission(requestId, optionId));
+  };
+  const answerUnsub = eventSource.subscribe((ev) => {
+    if (mode !== 'question-background') return;
+    // Order A：工具卡收终态后才作答（after-tool-end）；Order B：turn.ended 之后才作答
+    // （after-turn-end）—— 两者都不得被提前取消。
+    if (ev.type === 'tool.upsert' && ev.toolCallId === 'call_qbg_a' && ev.status === 'completed') {
+      answerOnce('question_qbg_a#0', 'opt_0_0');
+    } else if (ev.type === 'turn.ended') {
+      answerOnce('question_qbg_b#0', 'opt_0_0');
+    }
+  });
+
+  let openMessages: UnifiedMessage[] = [];
+  let closed = false;
+  try {
+    await driver.start();
+    await Promise.race([
+      driver.prompt('kimi background question probe'),
+      new Promise<never>((_resolve, reject) => {
+        setTimeout(() => reject(new Error('kimi question-background prompt hung')), 5_000);
+      }),
+    ]);
+    const deadline = Date.now() + 5_000;
+    while (!driver.events.some((ev) => ev.type === 'turn.ended')) {
+      if (Date.now() > deadline) {
+        throw new Error(
+          `kimi question-background timed out waiting for turn.ended; events=${driver.events.map((e) => e.type).join(',')}`,
+        );
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 15));
+    }
+
+    if (mode === 'question-background') {
+      const resolvedDeadline = Date.now() + 5_000;
+      const resolved = (): Array<Extract<EngineEvent, { type: 'permission.resolved' }>> =>
+        driver.events.filter(
+          (ev): ev is Extract<EngineEvent, { type: 'permission.resolved' }> =>
+            ev.type === 'permission.resolved',
+        );
+      while (resolved().length < 2) {
+        if (Date.now() > resolvedDeadline) {
+          throw new Error(
+            `kimi question-background missing permission.resolved; events=${driver.events.map((e) => e.type).join(',')}`,
+          );
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 15));
+      }
+      expect(answerOrder).toEqual(['question_qbg_a#0', 'question_qbg_b#0']);
+      const cards = driver.messages.filter(
+        (m): m is Extract<UnifiedMessage, { kind: 'ask_user' }> => m.kind === 'ask_user',
+      );
+      expect(cards).toHaveLength(2);
+      expect(cards.map((c) => c.requestId).sort()).toEqual(['question_qbg_a#0', 'question_qbg_b#0']);
+      expect(cards.every((c) => c.answeredOptionId === 'opt_0_0')).toBe(true);
+      expect(cards.some((c) => c.answeredOptionId === CANCELLED_INTERACTION_OPTION_ID)).toBe(false);
+
+      const endIdx = driver.events.findIndex((ev) => ev.type === 'turn.ended');
+      const resolvedBIdx = driver.events.findIndex(
+        (ev) => ev.type === 'permission.resolved' && ev.requestId === 'question_qbg_b#0',
+      );
+      expect(resolvedBIdx, 'after-turn-end 的作答必须晚于 turn.ended').toBeGreaterThan(endIdx);
+      expect(
+        resolved().filter((ev) => ev.requestId === 'question_qbg_a#0'),
+        'A 只允许一次 resolved',
+      ).toHaveLength(1);
+      expect(
+        resolved().filter((ev) => ev.requestId === 'question_qbg_b#0'),
+        'B 只允许一次 resolved（延迟作答不得重复）',
+      ).toHaveLength(1);
+      expect(
+        driver.events.some((ev) => ev.type === 'session.status' && ev.status === 'awaiting'),
+        '后台提问不得把会话推进 awaiting',
+      ).toBe(false);
+
+      const posts = harness.kapServer?.requests.filter((r) => r.method === 'POST') ?? [];
+      expect(posts.filter((r) => r.path.includes('/interactions/question_qbg_a'))).toHaveLength(1);
+      expect(posts.filter((r) => r.path.includes('/interactions/question_qbg_b'))).toHaveLength(1);
+      const questionNotificationRequestIds = notificationCenter()
+        .list()
+        .filter((it) => it.kind === 'question')
+        .map((it) => it.requestId ?? '');
+      expect(questionNotificationRequestIds.sort()).toEqual(
+        ['question_qbg_a#0', 'question_qbg_b#0'],
+      );
+      await driver.dispose({ waitForSettle: true });
+      closed = true;
+      return {
+        openMessages: [],
+        answeredMessages: driver.messages,
+        sessionStatus: deps.sm.metaOf(meta.id)?.status,
+        questionNotificationRequestIds,
+        report: driver.finalize(),
+      };
+    }
+
+    // abandoned：turn.ended 后仍开着后台提问（无应答、无取消），用于恢复诚实性断言。
+    const openB = driver.messages.find(
+      (m): m is Extract<UnifiedMessage, { kind: 'ask_user' }> =>
+        m.kind === 'ask_user' && m.requestId === 'question_qbg_b#0',
+    );
+    expect(openB?.answeredOptionId).toBeUndefined();
+    expect(
+      driver.events.some(
+        (ev) => ev.type === 'permission.resolved' && ev.requestId === 'question_qbg_b#0',
+      ),
+    ).toBe(false);
+    openMessages = driver.messages;
+    await deps.sm.close(meta.id);
+    closed = true;
+    return {
+      openMessages,
+      answeredMessages: [],
+      sessionStatus: deps.sm.metaOf(meta.id)?.status,
+      questionNotificationRequestIds: notificationCenter()
+        .list()
+        .filter((it) => it.kind === 'question')
+        .map((it) => it.requestId ?? ''),
+      report: driver.finalize(),
+    };
+  } finally {
+    answerUnsub();
+    unsub();
+    if (!closed) {
+      if (mode === 'question-background') await driver.dispose({ waitForSettle: true }).catch(() => undefined);
+      else await deps.sm.close(meta.id).catch(() => undefined);
+    }
+  }
+}
+
 describe(`生产装配全链路冒烟（driverType=${PRODUCTION_COMPOSITION_DRIVER_TYPE}）`, () => {
   for (const engine of ALL_ENGINES) {
     it(`${engine} · basic-turn：经 SessionManager.buildAdapter 装配 + EngineTestDriver 不变量零违例`, async () => {
@@ -1613,4 +1906,53 @@ describe(`生产装配真实快照回放（driverType=${PRODUCTION_COMPOSITION_D
       await runProductionCompositionSmoke(engine, 'fixture-basic-turn');
     }, 60_000);
   }
+});
+
+describe('P1.6 生产装配补充：kimi 后台提问跨 turn.ended（八引擎 basic/interactive 见上方 describe）', () => {
+  it('后台提问存活 → 公开 answerPermission 延迟作答：各一次 POST / 一次 resolved，无提前取消，G1 四码=0', async () => {
+    const result = await runKimiBackgroundQuestionComposition('question-background');
+    expect(result.sessionStatus).toBe('closed');
+    const cards = result.answeredMessages.filter(
+      (m): m is Extract<UnifiedMessage, { kind: 'ask_user' }> => m.kind === 'ask_user',
+    );
+    expect(cards.map((c) => c.answeredOptionId)).toEqual(['opt_0_0', 'opt_0_0']);
+    expect(cards.some((c) => c.answeredOptionId === CANCELLED_INTERACTION_OPTION_ID)).toBe(false);
+    expect(
+      g1PermissionViolationCodes(result.report.violations),
+      'Kimi 后台提问延迟作答全程不得命中 G1 四码',
+    ).toEqual([]);
+    // 本用例所有交互都已作答且适配器已 dispose：允许并要求整份报告静默。
+    expect(result.report.violations, '合法 dispose 后不得漏报或残留不变量').toEqual([]);
+  }, 60_000);
+
+  it('无活适配器 / 无权威 pending：restart 与 handover 都诚实 __cancelled__ 收口，不留可点击假卡', async () => {
+    const result = await runKimiBackgroundQuestionComposition('question-background-abandoned');
+    expect(result.sessionStatus).toBe('closed');
+    // abandoned 场景 turn.ended 后仍开着提问卡、会话被 close：finalize 只会报
+    // 「未决权限」这类预期内的 ci-only 码；G1 四码必须为 0（不得提前取消/误判 blocking）。
+    expect(
+      g1PermissionViolationCodes(result.report.violations),
+      'abandoned 收口不得命中 G1 四码',
+    ).toEqual([]);
+    const open = result.openMessages.filter(
+      (m): m is Extract<UnifiedMessage, { kind: 'ask_user' }> => m.kind === 'ask_user',
+    );
+    expect(open.map((c) => c.requestId)).toContain('question_qbg_b#0');
+    expect(open.every((c) => c.answeredOptionId === undefined)).toBe(true);
+
+    for (const mode of ['restart', 'handover'] as const) {
+      const recovered = recoverInterruptedMessages(result.openMessages, { mode });
+      const recoveredCards = recovered.filter(
+        (m): m is Extract<UnifiedMessage, { kind: 'ask_user' | 'permission' }> =>
+          m.kind === 'ask_user' || m.kind === 'permission',
+      );
+      expect(recoveredCards.length).toBeGreaterThan(0);
+      expect(recoveredCards.every((c) => c.answeredOptionId === CANCELLED_INTERACTION_OPTION_ID)).toBe(true);
+      expect(
+        recovered.filter(
+          (m) => (m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined,
+        ),
+      ).toEqual([]);
+    }
+  }, 60_000);
 });

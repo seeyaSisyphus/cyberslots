@@ -242,6 +242,12 @@
       "reason": "auto-retry 是 **SessionManager 层**的行为（retryChain），录制器直连适配器走不到重试链 —— 所以它本质上不是「录制场景」，而是「错误码 → 重试判定」的真值表问题。该真值表已用 scripts/engine-retry-codes.json + turnRetry.engineCodes.test.ts 冻结（新增码/判定翻转都会红）；重试链状态机另有 turnRetry.test.ts 与 SessionManager.turnRetry.test.ts 覆盖。"
     }
   ],
-  "legacyAccepted": [],
+  "legacyAccepted": [
+    {
+      "engine": "kimi",
+      "scenario": "question-background",
+      "reason": "确定性事故回归夹具，非真机认证：按事故前段协议形状合成的后台非阻塞提问（source=synthetic），用于锁定跨 turn.ended 存活与延迟作答；不得当作 recorded 或认证证据。"
+    }
+  ],
   "environmentBlocked": []
 }

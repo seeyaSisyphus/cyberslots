@@ -24,6 +24,7 @@
   "summary": {
     "covered": 81,
     "extra": 46,
+    "legacy": 1,
     "n/a": 7,
     "byEngine": {
       "claude": {
@@ -39,7 +40,8 @@
       "kimi": {
         "covered": 14,
         "extra": 2,
-        "total": 16
+        "legacy": 1,
+        "total": 17
       },
       "omp": {
         "covered": 14,
@@ -70,10 +72,10 @@
       }
     },
     "byDriverType": {
-      "adapter": 119,
+      "adapter": 120,
       "normalize-only": 0,
       "production-composition": 8,
-      "adapterEquivalent": 127
+      "adapterEquivalent": 128
     },
     "plannedScenarios": 0,
     "notRecordableScenarios": 1,
@@ -537,6 +539,14 @@
       "source": "recorded",
       "driverType": "adapter",
       "engineVersion": "2.7.2"
+    },
+    {
+      "engine": "kimi",
+      "scenario": "question-background",
+      "status": "legacy",
+      "source": "synthetic",
+      "driverType": "adapter",
+      "engineVersion": "2.7.2-synthetic"
     },
     {
       "engine": "kimi",

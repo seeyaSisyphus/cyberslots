@@ -10,7 +10,9 @@
  */
 import type { EngineEvent, EngineEventEnvelope, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import type { SessionRuntimeView } from '@shared/remote';
+import type { PendingApproval } from '@shared/remote';
 import { buildFoldCtx } from '../../src/shared/foldContext';
+import { CANCELLED_INTERACTION_OPTION_ID } from '../../src/shared/interactionPolicy';
 import { foldMessages, type FoldCtx } from '../../src/shared/messageFold';
 import { diffMessages } from '../../src/shared/messageOps';
 import { buildRenderItems } from '../../src/shared/streamItems';
@@ -37,6 +39,7 @@ import {
   foldMobileUsagePush,
   resetMobileRuntimeCursors,
 } from '../../mobile/src/store/remoteRuntimePush';
+import { windowFromTail } from '../../mobile/src/pages/messageWindow';
 
 function createEmptyUiState(): SessionUiState {
   return {
@@ -74,6 +77,21 @@ export interface ThreeEndParityResult {
   /** 桌面增量视图缺条目、按生产「权威重水合」路径收敛过一次（见 §3.5）。 */
   desktopResynced: boolean;
   desktopUi: SessionUiState | undefined;
+  desktopMessages: UnifiedMessage[];
+  mobileRemoteMessages: UnifiedMessage[];
+  mainMessages: UnifiedMessage[];
+  /** 主进程折叠后仍未答的交互 requestId（按消息顺序）。 */
+  mainPendingRequestIds: string[];
+  /** 桌面投影仍未答的交互 requestId（按消息顺序）。 */
+  desktopPendingRequestIds: string[];
+  /** 主进程消息里已落取消哨兵的交互 requestId。 */
+  mainCancelledRequestIds: string[];
+  /** RemoteService 投影的待审批/提问快照（`approval.list` 真源）。 */
+  remoteApprovals: PendingApproval[];
+  /** 本批事件产生的全部远程推送（未消费的原始方法/参数，供移动端投影重放）。 */
+  remotePushes: Array<{ method: string; params: Record<string, unknown> }>;
+  approvalNewRequestIds: string[];
+  approvalResolvedRequestIds: string[];
   mobileRuntime: SessionRuntimeView | undefined;
 }
 
@@ -118,6 +136,39 @@ function opsNeedAuthoritativeHydration(
     if (typeof op.afterId === 'string' && !viewIds.has(op.afterId)) return true;
   }
   return false;
+}
+
+/** 未答交互 requestId（与折叠/渲染同一判据：answeredOptionId 缺省才算 open）。 */
+function pendingInteractionRequestIds(messages: readonly UnifiedMessage[]): string[] {
+  return messages
+    .filter(
+      (m): m is Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }> =>
+        (m.kind === 'permission' || m.kind === 'ask_user') &&
+        m.answeredOptionId === undefined &&
+        m.requestId !== undefined,
+    )
+    .map((m) => m.requestId);
+}
+
+/** 已落取消哨兵的交互 requestId。 */
+function cancelledInteractionRequestIds(messages: readonly UnifiedMessage[]): string[] {
+  return messages
+    .filter(
+      (m): m is Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }> =>
+        (m.kind === 'permission' || m.kind === 'ask_user') &&
+        m.answeredOptionId === CANCELLED_INTERACTION_OPTION_ID &&
+        m.requestId !== undefined,
+    )
+    .map((m) => m.requestId);
+}
+
+function pushRequestIds(
+  pushes: ReadonlyArray<{ method: string; params: Record<string, unknown> }>,
+  method: string,
+): string[] {
+  return pushes
+    .filter((p) => p.method === method && typeof p.params.requestId === 'string')
+    .map((p) => String(p.params.requestId));
 }
 
 export function assertThreeEndProjectionParity(
@@ -208,6 +259,7 @@ export function assertThreeEndProjectionParity(
 
   // ---- 3. 移动端状态机（RemoteService -> JSON 往返 -> remoteRuntimePush） ----
   const pushedRpcs: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const rpcLog: Array<{ method: string; params: Record<string, unknown> }> = [];
   const deps: RemoteServiceDeps = {
     settings: {
       get: () => ({
@@ -252,6 +304,7 @@ export function assertThreeEndProjectionParity(
   const processPushedRpcs = (): void => {
     while (pushedRpcs.length > 0) {
       const rpc = pushedRpcs.shift()!;
+      rpcLog.push(rpc);
       if (rpc.method === 'session.runtime') {
         const folded = foldMobileRuntimePush(rpc.params, mobileRuntimeView);
         if (folded) mobileRuntimeView = folded.merged;
@@ -352,8 +405,17 @@ export function assertThreeEndProjectionParity(
     : rawDesktopMsgs;
   const mainRemoteMsgs = toRemoteMessages(mainMessages);
   const desktopRemoteMsgs = toRemoteMessages(desktopMsgs);
-  // 移动端通过 session.invalidate/refetch 消费主进程 toRemoteMessages 投影（JSON 往返）
-  const mobileRemoteMsgs = JSON.parse(JSON.stringify(mainRemoteMsgs)) as typeof mainRemoteMsgs;
+  // 移动端消息腿**不自比**：模拟 `session.getMessages` 的真实回包（主进程
+  // `toRemoteMessages` 全量投影经 JSON 往返 = `{ total, items }`），再交给手机端
+  // 真实消费入口 `mobile/src/pages/messageWindow.ts` 的 `windowFromTail`。手机会话页
+  // 渲染的是该窗口的 `items`（首屏/刷新/翻页都落在这套窗口状态机），所以这里用
+  // 窗口 items 作为 `mobileRemoteMessages` —— 窗口逻辑一旦改坏（丢条/重排/截断），
+  // 下面的消息、`buildStream`、`buildRenderItems` 比对都会立刻红。
+  const mobileRpcResult = JSON.parse(
+    JSON.stringify({ total: mainRemoteMsgs.length, items: mainRemoteMsgs }),
+  ) as { total: number; items: typeof mainRemoteMsgs };
+  const mobileMessageWindow = windowFromTail(sid, mobileRpcResult.total, mobileRpcResult.items);
+  const mobileRemoteMsgs = mobileMessageWindow.items;
 
   if (JSON.stringify(desktopRemoteMsgs) !== JSON.stringify(mainRemoteMsgs)) {
     throw new Error(`[parity:${engine}/${scenario}] desktop vs main messages diverged`);
@@ -415,6 +477,12 @@ export function assertThreeEndProjectionParity(
     );
   }
 
+  const mainPendingRequestIds = pendingInteractionRequestIds(mainMessages);
+  const mainCancelledRequestIds = cancelledInteractionRequestIds(mainMessages);
+  const remoteApprovals = remoteService.tracker.list();
+  const approvalNewRequestIds = pushRequestIds(rpcLog, 'approval.new');
+  const approvalResolvedRequestIds = pushRequestIds(rpcLog, 'approval.resolved');
+
   remoteService.dispose();
 
   return {
@@ -430,6 +498,16 @@ export function assertThreeEndProjectionParity(
     mainFoldedRuntime: mainRuntime,
     desktopResynced,
     desktopUi: desktopSnap.ui[sid],
+    desktopMessages: desktopMsgs,
+    mobileRemoteMessages: mobileRemoteMsgs,
+    mainMessages,
+    mainPendingRequestIds,
+    desktopPendingRequestIds: pendingInteractionRequestIds(desktopMsgs),
+    mainCancelledRequestIds,
+    remoteApprovals,
+    remotePushes: rpcLog,
+    approvalNewRequestIds,
+    approvalResolvedRequestIds,
     mobileRuntime: mobileRuntimeView,
   };
 }

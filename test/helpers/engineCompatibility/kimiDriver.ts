@@ -53,8 +53,10 @@ const FAKE_KAP_ORIGIN_VERSION = '2.7.2';
 
 export interface FakeKapRequest {
   method: string;
-  /** URL pathname（含 `:abort` 这类 action 后缀）。 */
+  /** URL pathname（含 `:abort` 这类 action 后缀；不含 query）。 */
   path: string;
+  /** URL query（对账 transcript GET 的 agent_id 走这里）。 */
+  query?: Record<string, string>;
   body: unknown;
   at: number;
 }
@@ -165,6 +167,8 @@ export class FakeKapServer {
 
   private readonly recordedHttp: FakeKapRecordedHttp[];
   private readonly recordedHttpCursor = new Map<string, number>();
+  /** 按 agent 记录当前仍 pending 的 interaction id（transcript GET 的真实数据源）。 */
+  private readonly pendingInteractions = new Map<string, Set<string>>();
   /** KAP 每个 prompt 都分配**唯一** id（同名 id 会被适配器的终态去重表当成重放）。 */
   private readonly basePromptId: string;
   private readonly issuedPromptIds: string[] = [];
@@ -428,6 +432,15 @@ export class FakeKapServer {
     return this.broadcast(payload);
   }
 
+  /** 测试控制面：直接设定某 agent 的 pending interaction 列表（覆盖自动跟踪）。 */
+  setPendingInteractions(agentId: string, ids: readonly string[]): void {
+    this.pendingInteractions.set(agentId, new Set(ids));
+  }
+
+  pendingInteractionsOf(agentId: string): string[] {
+    return [...(this.pendingInteractions.get(agentId) ?? [])];
+  }
+
   /** 扁平 interaction 帧（2.5：无 seq/epoch/payload 包装）。 */
   sendInteraction(input: FakeKapInteractionInput): number {
     const status = input.status ?? 'pending';
@@ -488,7 +501,20 @@ export class FakeKapServer {
     return id;
   }
 
+  private trackInteractionFrame(frame: Json): void {
+    if (frame.type !== 'interaction' || typeof frame.interaction_id !== 'string') return;
+    const agentId = typeof frame.agent_id === 'string' && frame.agent_id ? frame.agent_id : 'main';
+    let ids = this.pendingInteractions.get(agentId);
+    if (!ids) {
+      ids = new Set<string>();
+      this.pendingInteractions.set(agentId, ids);
+    }
+    if (frame.status === 'pending') ids.add(frame.interaction_id);
+    else if (frame.status === 'ended') ids.delete(frame.interaction_id);
+  }
+
   private broadcast(frame: Json): number {
+    this.trackInteractionFrame(frame);
     this.outboundFrames.push(frame);
     const raw = JSON.stringify(frame);
     let sent = 0;
@@ -543,6 +569,7 @@ export class FakeKapServer {
       const request: FakeKapRequest = {
         method: req.method ?? '',
         path: url.pathname,
+        query: Object.fromEntries(url.searchParams.entries()),
         body,
         at: Date.now(),
       };
@@ -575,6 +602,16 @@ export class FakeKapServer {
     }
     if (method === 'POST' && path === '/api/v1/sessions') {
       this.sendEnvelope(res, 200, 0, 'ok', { id: this.sessionId });
+      return;
+    }
+    if (method === 'GET' && path === `/api/v1/sessions/${this.sessionId}/transcript`) {
+      const agentId = request.query?.agent_id || 'main';
+      this.sendEnvelope(res, 200, 0, 'ok', {
+        agent_id: agentId,
+        items: [],
+        has_more: false,
+        pending_interactions: this.pendingInteractionsOf(agentId),
+      });
       return;
     }
     if (method === 'GET' && path === `/api/v1/sessions/${this.sessionId}`) {

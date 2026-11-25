@@ -58,7 +58,7 @@ import {
   coverageSummary,
 } from './engine-scenario-coverage.mjs';
 import { scanText } from './engine-fixture-privacy-guard.mjs';
-import { SCENARIO_NAMES } from './engine-wire-recorder.mjs';
+import { SCENARIO_DEFINITIONS, SCENARIO_NAMES } from './engine-wire-recorder.mjs';
 
 export { DIFF_NOISE_LABELS, diffOptionsFor };
 
@@ -118,6 +118,65 @@ function readScenarioExtras() {
 }
 
 const SCENARIO_EXTRAS = readScenarioExtras();
+
+/**
+ * 按引擎登记的真机探针场景（`engine-scenario-extras.json#probes`）。
+ *
+ * 与 `extras` 的区别是**不进入必需清单**：它们可以在体检里用 `--scenarios` 显式点名运行，
+ * 但不参与矩阵/覆盖的 missing 判定，也不会被 `deriveFormalScenarios` 自动写进认证台账。
+ * 登记必须与录制器定义对齐（`coverage:'extra'`），否则「探针」只是换个名字的正式场景。
+ */
+function readScenarioProbes() {
+  const file = join(HERE, 'engine-scenario-extras.json');
+  if (!existsSync(file)) return {};
+  const raw = JSON.parse(readFileSync(file, 'utf8'));
+  const probes = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw.probes : undefined;
+  if (probes === undefined || probes === null) return {};
+  if (typeof probes !== 'object' || Array.isArray(probes)) {
+    throw new Error('engine-scenario-extras.json: probes 必须是对象');
+  }
+  const out = {};
+  for (const [engine, list] of Object.entries(probes)) {
+    if (!Array.isArray(list) || list.some((item) => typeof item !== 'string')) {
+      throw new Error(`engine-scenario-extras.json: probes.${engine} 必须是字符串数组`);
+    }
+    for (const scenario of list) {
+      const definition = SCENARIO_DEFINITIONS[scenario];
+      if (definition === undefined) {
+        throw new Error(`engine-scenario-extras.json: probes.${engine} 引用了未定义的场景 ${scenario}`);
+      }
+      if (definition.coverage !== 'extra') {
+        throw new Error(
+          `engine-scenario-extras.json: probes.${engine}/${scenario} 必须在录制器定义里标记 coverage:'extra'`,
+        );
+      }
+      if ((raw.extras?.[engine] ?? []).includes(scenario)) {
+        throw new Error(`engine-scenario-extras.json: probes.${engine}/${scenario} 不得同时进 extras（必需清单）`);
+      }
+    }
+    out[engine] = [...list];
+  }
+  return out;
+}
+
+const SCENARIO_PROBES = readScenarioProbes();
+
+/**
+ * 辅助证据场景：不得自动进正式认证集。
+ *
+ * 两种登记方式都算：录制器定义里的 `coverage:'extra'`（如 question-background）与
+ * `capabilityProbe:true`（capability-probe，覆盖表按 status='extra' 落列）。首次
+ * 晋级（无 live 台账）也必须剔除它们，否则一次默认全量晋级就会把能力探针烤成
+ * 正式认证场景。
+ */
+const EXTRA_COVERAGE_SCENARIOS = new Set(
+  Object.entries(SCENARIO_DEFINITIONS)
+    .filter(
+      ([, definition]) =>
+        definition?.coverage === 'extra' || definition?.capabilityProbe === true,
+    )
+    .map(([scenario]) => scenario),
+);
 
 /** 该引擎的必需场景 = 基础清单 + 它的 extras。 */
 /** T2 引擎的体检场景 = 现场已 recorded 的夹具清单（按目录名排序，确定性）。 */
@@ -242,15 +301,25 @@ export function liveLedgerScenarios(engine, ledgerPath = LEDGER_PATH) {
  *   ② 现有 **live** 台账声明过的场景 ∩ 候选（沿用上一次的正式集，升级不改变口径）；
  *   ③ 都没有 → 全部候选（首次晋级与老行为一致）。
  * 结果永远 ⊆ 候选；交集为空时退回候选（避免把一次正常晋级卡死）。
+ * `coverage:'extra'` 的真机探针（如 question-background）与 `capabilityProbe` 探针
+ * （capability-probe）从②③里剔除：它们可以被录、被存档，但**不能靠一次默认晋级**
+ * 变成正式认证场景；要正式化必须显式 `--formal-scenarios`。
  */
-export function deriveFormalScenarios({ candidateNames, liveLedgerScenarios, explicit }) {
+export function deriveFormalScenarios({
+  candidateNames,
+  liveLedgerScenarios,
+  explicit,
+  extraScenarios = [],
+}) {
   const candidates = [...candidateNames];
   if (Array.isArray(explicit) && explicit.length > 0) return [...new Set(explicit)];
+  const notFormal = new Set(extraScenarios);
+  const formalCandidates = candidates.filter((scenario) => !notFormal.has(scenario));
   if (liveLedgerScenarios !== undefined && liveLedgerScenarios.size > 0) {
-    const kept = candidates.filter((scenario) => liveLedgerScenarios.has(scenario)).sort();
+    const kept = formalCandidates.filter((scenario) => liveLedgerScenarios.has(scenario)).sort();
     if (kept.length > 0) return kept;
   }
-  return [...candidates].sort();
+  return formalCandidates.sort();
 }
 
 /** 重复录制上限：再多也只是烧 token，方差地板 n<=5 足够暴露时序/文案抖动。 */
@@ -873,10 +942,14 @@ function assertPromoteEvaluationGate({ report, outDir, engine, scenarios, args, 
     throw new Error(`语义评估未通过（verdict=${String(evaluation.verdict)}）：${detail}`);
   }
   if (evaluation.verdict === 'REVIEW') {
-    const reason = (args.acceptReview ?? args.acceptStructuralChange ?? '').trim();
+    // REVIEW 是语义层的独立拦截：结构变化理由不能替它背书（两种理由审的是不同东西）。
+    const reason = (args.acceptReview ?? '').trim();
     if (!reason) {
       throw new Error(
-        '语义评估为 REVIEW：禁止无审阅理由直接晋级；请人工核对差异后加 --accept-review "<审阅依据>"',
+        '语义评估为 REVIEW：禁止无审阅理由直接晋级；请人工核对差异后加 --accept-review "<审阅依据>"' +
+          (args.acceptStructuralChange === undefined
+            ? ''
+            : '（--accept-structural-change 只接受结构变化，不能代替 --accept-review）'),
       );
     }
     if (args.acceptReview !== undefined) {
@@ -1158,7 +1231,13 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       candidateNames: new Set(names),
       liveLedgerScenarios: args.formalScenarios === undefined ? liveLedgerScenarios(engine) : undefined,
       explicit: args.formalScenarios,
+      extraScenarios: [...EXTRA_COVERAGE_SCENARIOS],
     });
+    if (formalScenarios.length === 0) {
+      throw new Error(
+        '正式场景集为空：候选全是 coverage:extra 真机探针；如确要认证，必须用 --formal-scenarios 显式点名正式集',
+      );
+    }
 
     if (args.write !== true) {
       const missing = ['expected.json'].filter((file) =>
@@ -1237,10 +1316,7 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
         : structural.length > 0
           ? `accepted-structural-change: ${acceptReason} (${structural.map((item) => `${item.scenario}:${item.structural}`).join(', ')})`
           : `accepted-structural-change: ${acceptReason}`;
-    const reviewReason =
-      report.evaluation?.verdict === 'REVIEW'
-        ? (args.acceptReview ?? args.acceptStructuralChange)
-        : args.acceptReview;
+    const reviewReason = args.acceptReview;
     const promote = io.promote ?? promoteEvidence;
     const result = promote({
       candidateRoot: viewRoot,
@@ -2852,6 +2928,70 @@ function selftest() {
     }).join(',') === 'basic-turn,capability-probe',
     '（反例）live 声明与候选无交集时必须退回全部候选，不得产出空正式集',
   );
+  // coverage:'extra' 真机探针（question-background）不得自动晋 formal：
+  // 它可以被录、被存档，但只有显式 --formal-scenarios 才能进认证台账。
+  assert(
+    deriveFormalScenarios({
+      candidateNames: new Set(['basic-turn', 'question-background']),
+      liveLedgerScenarios: undefined,
+      extraScenarios: ['question-background'],
+    }).join(',') === 'basic-turn',
+    'coverage:extra 探针不得自动进正式认证集',
+  );
+  assert(
+    deriveFormalScenarios({
+      candidateNames: new Set(['basic-turn', 'question-background']),
+      liveLedgerScenarios: new Set(['basic-turn', 'question-background']),
+      extraScenarios: [...EXTRA_COVERAGE_SCENARIOS],
+    }).join(',') === 'basic-turn',
+    'live 台账里混入探针时也不得自动重登为正式场景',
+  );
+  assert(
+    deriveFormalScenarios({
+      candidateNames: new Set(['question-background']),
+      extraScenarios: [...EXTRA_COVERAGE_SCENARIOS],
+    }).length === 0,
+    '只有 extra 探针时候选集应为空（调用方必须显式 --formal-scenarios）',
+  );
+  assert(
+    EXTRA_COVERAGE_SCENARIOS.has('question-background'),
+    'question-background 必须由录制器定义标记 coverage:extra',
+  );
+  assert(
+    EXTRA_COVERAGE_SCENARIOS.has('capability-probe'),
+    'capability-probe 必须由 capabilityProbe:true 归入辅助证据（不得自动晋 formal）',
+  );
+  assert(
+    deriveFormalScenarios({
+      candidateNames: new Set(['basic-turn', 'capability-probe']),
+      liveLedgerScenarios: undefined,
+      extraScenarios: [...EXTRA_COVERAGE_SCENARIOS],
+    }).join(',') === 'basic-turn',
+    '首次晋级（无 live 台账）也必须排除 capability-probe，不得把它烤成正式认证场景',
+  );
+  assert(
+    deriveFormalScenarios({
+      candidateNames: new Set(['basic-turn', 'capability-probe']),
+      liveLedgerScenarios: undefined,
+      explicit: ['capability-probe'],
+      extraScenarios: [...EXTRA_COVERAGE_SCENARIOS],
+    }).join(',') === 'capability-probe',
+    '显式 --formal-scenarios 仍可正式化辅助探针（唯一合法晋级通道）',
+  );
+  assert(
+    !scenariosFor('kimi').includes('question-background'),
+    'extra 探针不得进入 doctor 必需清单（否则矩阵/覆盖会要求真机夹具）',
+  );
+  assert(
+    (SCENARIO_PROBES.kimi ?? []).includes('question-background'),
+    'engine-scenario-extras.json#probes 未登记 kimi/question-background',
+  );
+  assert(
+    parseArgs(['--engine', 'kimi', '--scenarios', 'question-background']).scenarios.includes(
+      'question-background',
+    ),
+    '--scenarios 应能显式点名运行 extra 探针',
+  );
 
   const preserved = preservedAuxiliaryScenarios({
     candidateNames: new Set(['basic-turn']),
@@ -3968,6 +4108,31 @@ function selftest() {
       bad = /REVIEW/.test(err instanceof Error ? err.message : String(err));
     }
     assert(bad, 'REVIEW 评估缺少 --accept-review 时必须拒绝晋级');
+    // 反例：--accept-structural-change 不能代替 --accept-review（语义 REVIEW 独立拦截）。
+    bad = false;
+    try {
+      runDoctor(
+        {
+          engine: 'kimi',
+          scenarios: ['basic-turn'],
+          out: join(featureDir, 'promote-review-fallback-refuse'),
+          timeoutSec: 1,
+          promote: true,
+          write: true,
+          acceptStructuralChange: '已逐条确认 basic-turn 的 in:ws:turn.step.completed 结构差异',
+        },
+        {
+          spawnSync: probeSpawn,
+          snapshotsRoot: baselineRoot,
+          evaluate: reviewEval,
+          stageExpected: fakeStage,
+          log: () => {},
+        },
+      );
+    } catch (err) {
+      bad = /accept-review/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(bad, 'REVIEW 不得接受 --accept-structural-change 代替 --accept-review');
     let reviewPromoteCall;
     const reviewOk = runDoctor(
       {
@@ -4110,6 +4275,7 @@ function selftest() {
         timeoutSec: 1,
         promote: true,
         write: true,
+        acceptReview: '已逐条确认 basic-turn 的结构 BLOCKING 可接受（wire diff 已人工核对）',
         acceptStructuralChange: '已逐条审阅 kimi 2.0.0 basic-turn 的 in:ws:turn.step.completed wire diff',
       },
       {
@@ -4136,6 +4302,7 @@ function selftest() {
           timeoutSec: 1,
           promote: true,
           write: true,
+          acceptReview: '已确认 basic-turn 的语义差异可接受（但结构行未标 accepted）',
           acceptStructuralChange: '只有命令带了 basic-turn 的 in:ws:turn.step.completed 理由、评估行却没标 accepted',
         },
         {
@@ -4162,6 +4329,7 @@ function selftest() {
           timeoutSec: 1,
           promote: true,
           write: true,
+          acceptReview: '已确认 basic-turn 的价值差异可接受（方差问题另计）',
           acceptStructuralChange: 'basic-turn 方差没消掉，但想直接接受 turn.step.completed',
         },
         {

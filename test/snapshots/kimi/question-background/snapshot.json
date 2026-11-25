@@ -1,0 +1,18 @@
+{
+  "description": "kimi question-background：按事故前段协议形状合成（非真机录制）的后台非阻塞提问夹具 —— Order A interaction pending→tool_call ended、Order B tool_call ended→interaction pending，服务端各重推一次 pending；覆盖 after-tool-end / after-turn-end 延迟作答检查点",
+  "engineVersion": "2.7.2-synthetic",
+  "protocolGen": "kimi.kap.conv.v1",
+  "source": "synthetic",
+  "engineVersionSource": "synthetic",
+  "recordedAt": "2026-11-24T03:00:00.000Z",
+  "sanitizerPolicy": "wire-sanitize-v2",
+  "normalizer": "kimi.kap.wire",
+  "driverType": "adapter",
+  "configProfile": "synthetic-question-background",
+  "assembly": "public-adapter-direct",
+  "serverPolicy": "own-process",
+  "isolation": {
+    "home": "real",
+    "cwd": "temp"
+  }
+}

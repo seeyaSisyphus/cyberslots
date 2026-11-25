@@ -10,7 +10,7 @@
  * 适配器自己拼一张 `status: 'completed'` 的卡，registry 就被绕过，回归锚点仍在
  * 单测里，线上照样丢字段。本门禁把「终态只能经 registry」从口头约定变成可执行论断。
  *
- * 七条规则：
+ * 规则：
  *   1. **零容忍**：引擎目录下不得出现 `type: 'tool.upsert'` 事件字面量构造
  *      （注释/测试不算；共享件 `toolCard.ts` 不在扫描面）。
  *   2. **棘轮**：`buildToolCard({... status: <终态字面量 / as const / 三元 / && / ||> })`
@@ -26,6 +26,17 @@
  *   8. **棘轮（P1.2）**：引擎子目录内直调 `*.ingest(...)`（`direct-kernel-ingest`），只减不增（P2 迁移上收时逐引擎清退）。
  *   9. **棘轮（P1.2）**：方言目录外读取 raw wire（`asRecord(...)` / `isRecord(...)` / `JSON.parse(...)`；排除 `dialect/`、`dialect*.ts`、`*WireDecoder.ts`、`dsh/{dshNormalize,protocol}.ts`），只减不增。
  *      基线由**提交树**生成（HEAD），避免并发会话的脏工作区把存量算错。
+ *  10. **零容忍（G6 K6 接线真值）**：扫描 `src/main/engine/**` 全部生产文件（含 lifecycle / ir helper），
+ *      `new QuestionKernelController(...)` 唯一允许点在 `ir/engineSessionPipeline.ts`；其余位置
+ *      （含工厂函数与 import 别名）一律红。`new QuestionFlowController(...)` 必须静态证明注入了
+ *      pipeline K6：允许 `pipeline.question` / `*.questionKernel` / 合法 shorthand / 可解析到
+ *      对象字面量的 spread；缺属性、`undefined` / `null`、未知 spread 等一律红。authoritative
+ *      引擎由插件 `kernels.question` 判定，形状无法识别时 fail-closed 报错（不静默降档棘轮）。
+ *  11. **零容忍（G6 交互终态单点写口）**：`src/` 与 `mobile/src/` 生产代码中的 `'__cancelled__'`
+ *      字面量只允许 `src/shared/interactionPolicy.ts` 的 `CANCELLED_INTERACTION_OPTION_ID` 定义
+ *      与读取比较（===/!==/switch/includes/has）；异地同名定义与其余写口一律红。测试文件不算生产。
+ *  12. **零容忍（G6 解码入口单点）**：引擎目录内禁止 `kernel / turnKernel.applyDecodeResult(...)`；
+ *      解码结果只经 `pipeline.applyDecodeResult(...)` 或注入的 `host.applyDecodeResult(...)` 消费。
  * 明示局限（避免「结构上做不到」的过度宣称）：变量/简写/spread 传入终态、别名
  * import 包装不在静态判据内；它们由 G6 的后续棘轮或 code review 兜底。
  *
@@ -141,6 +152,258 @@ function listEngineDirs(root) {
   return engines.sort();
 }
 
+const KERNEL_MODES = new Set(['legacy', 'shadow', 'authoritative']);
+
+function pluginShapeError(file, reason) {
+  return new Error(
+    `[engine-lifecycle-guard] 无法识别 ${file} 的 kernels 形状：${reason}（fail-closed，拒绝静默降档）`,
+  );
+}
+
+/**
+ * 从各插件源码解析 `kernels.question` 是否 authoritative（G6 K6 接线真值）。
+ *
+ * 只读插件单源（`src/main/engine/plugins/<engine>.plugin.ts`）：协议档是 K6 模式
+ * 的唯一声明处，适配器/测试都从它派生。`createAuthoritativeKernelModes(...)` 视为
+ * 全 authoritative（除非显式 `question` 覆盖）。任何无法静态求值的形态都必须抛错，
+ * 不能回落成「非 authoritative + 基线棘轮」—— 那会让新增 K6 旁路被静默冻结。
+ */
+function loadQuestionAuthoritativeEngines(root) {
+  const pluginsDir = join(root, 'src', 'main', 'engine', 'plugins');
+  const result = new Map();
+  let files;
+  try {
+    files = readdirSync(pluginsDir).filter((file) => file.endsWith('.plugin.ts'));
+  } catch {
+    throw new Error(
+      `[engine-lifecycle-guard] 无法读取 ${toPosix(relative(root, pluginsDir)) || pluginsDir}：K6 接线真值不可判定（fail-closed）`,
+    );
+  }
+  if (files.length === 0) {
+    throw new Error('[engine-lifecycle-guard] plugins 目录没有 .plugin.ts：K6 接线真值不可判定（fail-closed）');
+  }
+  for (const file of files) {
+    const engineId = file.slice(0, -'.plugin.ts'.length);
+    let text;
+    try {
+      text = readFileSync(join(pluginsDir, file), 'utf8');
+    } catch {
+      throw new Error(`[engine-lifecycle-guard] 无法读取 plugins/${file}：K6 接线真值不可判定（fail-closed）`);
+    }
+    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+    const profileObject = findProtocolProfileObject(source);
+    if (profileObject === undefined) {
+      throw pluginShapeError(`plugins/${file}`, '未找到 defineProtocolProfile({...}) 或含 kernels 的顶层对象字面量');
+    }
+    const kernelsProp = findProperty(profileObject, 'kernels');
+    if (kernelsProp === undefined) {
+      throw pluginShapeError(`plugins/${file}`, 'profile 缺少 kernels 属性');
+    }
+    const mode = questionModeOfKernels(kernelsProp.initializer, `plugins/${file}`);
+    result.set(engineId, mode === 'authoritative');
+  }
+  return result;
+}
+
+function findProtocolProfileObject(source) {
+  let profile;
+  const visit = (node) => {
+    if (profile !== undefined) return;
+    if (ts.isCallExpression(node) && calleeName(node.expression) === 'defineProtocolProfile') {
+      const first = node.arguments[0];
+      if (first !== undefined && ts.isObjectLiteralExpression(unwrap(first))) {
+        profile = unwrap(first);
+        return;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (profile !== undefined) return profile;
+  for (const statement of source.statements) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (declaration.initializer === undefined) continue;
+      const init = unwrap(declaration.initializer);
+      if (ts.isObjectLiteralExpression(init) && findProperty(init, 'kernels') !== undefined) return init;
+    }
+  }
+  return undefined;
+}
+
+/** 求值 `kernels` 初始化式里的 `question` 模式；无法静态证明时抛错（fail-closed）。 */
+function questionModeOfKernels(node, file) {
+  const cur = unwrap(node);
+  if (ts.isObjectLiteralExpression(cur)) {
+    const mode = questionModeOfObject(cur, file, true);
+    if (mode === undefined) throw pluginShapeError(file, 'kernels 对象未声明 question');
+    return mode;
+  }
+  if (ts.isCallExpression(cur)) {
+    const name = calleeName(cur.expression);
+    if (name === 'createAuthoritativeKernelModes' || name === 'createLegacyKernelModes') {
+      const fallback = name === 'createAuthoritativeKernelModes' ? 'authoritative' : 'legacy';
+      if (cur.arguments.length === 0) return fallback;
+      if (cur.arguments.length > 1) throw pluginShapeError(file, `${name} 参数数量无法静态判定`);
+      const overrides = unwrap(cur.arguments[0]);
+      if (!ts.isObjectLiteralExpression(overrides)) {
+        throw pluginShapeError(file, `${name} 的覆盖参数不是对象字面量`);
+      }
+      return questionModeOfObject(overrides, file, true) ?? fallback;
+    }
+  }
+  throw pluginShapeError(file, 'kernels 既不是对象字面量也不是 create*KernelModes(...)');
+}
+
+/** 返回 question 模式；allowAbsent=true 时允许对象未声明 question（覆盖参数）。 */
+function questionModeOfObject(objectLiteral, file, allowAbsent) {
+  let mode;
+  for (const prop of objectLiteral.properties) {
+    if (ts.isPropertyAssignment(prop) && propName(prop.name) === 'question') {
+      mode = questionModeOfValue(prop.initializer, file);
+      continue;
+    }
+    if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === 'question') {
+      throw pluginShapeError(file, 'question 使用 shorthand，无法静态判定');
+    }
+    if (ts.isSpreadAssignment(prop)) {
+      const spread = unwrap(prop.expression);
+      if (ts.isObjectLiteralExpression(spread)) {
+        const spreadMode = questionModeOfObject(spread, file, true);
+        if (spreadMode !== undefined) mode = spreadMode;
+        continue;
+      }
+      if (ts.isCallExpression(spread)) {
+        const name = calleeName(spread.expression);
+        if (name === 'createAuthoritativeKernelModes' || name === 'createLegacyKernelModes') {
+          mode = questionModeOfKernels(spread, file);
+          continue;
+        }
+      }
+      throw pluginShapeError(file, 'kernels spread 不是可静态求值的对象字面量 / create*KernelModes(...)');
+    }
+    if (
+      (ts.isMethodDeclaration(prop) ||
+        ts.isGetAccessorDeclaration(prop) ||
+        ts.isSetAccessorDeclaration(prop) ||
+        ts.isPropertyAssignment(prop)) &&
+      propName(prop.name) === 'question'
+    ) {
+      throw pluginShapeError(file, 'question 不是字符串字面量赋值');
+    }
+    if (ts.isPropertyAssignment(prop) && ts.isComputedPropertyName(prop.name)) {
+      if (stringValue(prop.name.expression) === 'question') {
+        mode = questionModeOfValue(prop.initializer, file);
+        continue;
+      }
+      throw pluginShapeError(file, 'kernels 含无法静态判定的计算属性');
+    }
+  }
+  if (mode === undefined && !allowAbsent) throw pluginShapeError(file, 'kernels 未声明 question');
+  return mode;
+}
+
+function questionModeOfValue(node, file) {
+  const cur = unwrap(node);
+  if (!isStringLiteral(cur)) throw pluginShapeError(file, 'question 不是字符串字面量');
+  if (!KERNEL_MODES.has(cur.text)) throw pluginShapeError(file, `question 取值 ${JSON.stringify(cur.text)} 不在 legacy/shadow/authoritative`);
+  return cur.text;
+}
+
+function collectProductionFiles(root) {
+  const out = [];
+  for (const relBase of ['src', 'mobile/src']) {
+    const base = join(root, relBase);
+    let exists = true;
+    try {
+      readdirSync(base);
+    } catch {
+      exists = false;
+    }
+    if (!exists) continue;
+    const walk = (dir) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (entry.name === 'fixtures' || entry.name === '__fixtures__' || entry.name === 'node_modules') continue;
+          walk(full);
+          continue;
+        }
+        if (!entry.name.endsWith('.ts') && !entry.name.endsWith('.tsx')) continue;
+        if (entry.name.endsWith('.d.ts')) continue;
+        if (TEST_FILE_RE.test(entry.name)) continue;
+        out.push(full);
+      }
+    };
+    walk(base);
+  }
+  return out.sort();
+}
+
+/** `'__cancelled__'` 字面量的合法读取上下文（唯一常量定义 / 比较 / switch / includes）。 */
+function isSentinelReadContext(node, relPath) {
+  let cur = node;
+  for (;;) {
+    const parent = cur.parent;
+    if (parent === undefined) break;
+    if (
+      ts.isParenthesizedExpression(parent) ||
+      ts.isAsExpression(parent) ||
+      ts.isTypeAssertionExpression(parent) ||
+      ts.isNonNullExpression(parent)
+    ) {
+      cur = parent;
+      continue;
+    }
+    // `['__cancelled__'].includes(x)` / `.has(...)`：数组只是比较的接收者。
+    if (
+      ts.isArrayLiteralExpression(parent) &&
+      ts.isPropertyAccessExpression(parent.parent) &&
+      (parent.parent.name.text === 'includes' || parent.parent.name.text === 'has') &&
+      parent.parent.expression === parent
+    ) {
+      cur = parent;
+      continue;
+    }
+    break;
+  }
+  const parent = cur.parent;
+  if (parent === undefined) return false;
+  if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) {
+    return (
+      parent.name.text === 'CANCELLED_INTERACTION_OPTION_ID' &&
+      toPosix(relPath) === 'src/shared/interactionPolicy.ts'
+    );
+  }
+  if (
+    ts.isBinaryExpression(parent) &&
+    (parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+      parent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+      parent.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken ||
+      parent.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken)
+  ) {
+    return true;
+  }
+  if (ts.isCaseClause(parent) && parent.expression === cur) return true;
+  if (
+    ts.isPropertyAccessExpression(parent) &&
+    (parent.name.text === 'includes' || parent.name.text === 'has') &&
+    parent.expression === cur
+  ) {
+    return true;
+  }
+  if (ts.isCallExpression(parent)) {
+    const callee = parent.expression;
+    if (
+      ts.isPropertyAccessExpression(callee) &&
+      (callee.name.text === 'includes' || callee.name.text === 'has')
+    ) {
+      return parent.arguments.includes(cur);
+    }
+  }
+  return false;
+}
+
 function collectFiles(dir) {
   const out = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -156,6 +419,205 @@ function collectFiles(dir) {
     out.push(full);
   }
   return out;
+}
+
+/** `src/main/engine/**` 全部生产 `.ts`（含 lifecycle / ir helper；测试与 fixtures 除外）。 */
+function collectEngineProductionFiles(root) {
+  const out = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name === 'fixtures' || entry.name === '__fixtures__') continue;
+        walk(full);
+        continue;
+      }
+      if (!entry.name.endsWith('.ts')) continue;
+      if (entry.name.endsWith('.d.ts')) continue;
+      if (TEST_FILE_RE.test(entry.name)) continue;
+      out.push(full);
+    }
+  };
+  walk(join(root, 'src', 'main', 'engine'));
+  return out.sort();
+}
+
+function isPipelineFile(relPath) {
+  return toPosix(relPath) === 'src/main/engine/ir/engineSessionPipeline.ts';
+}
+
+function collectCtorAliases(source) {
+  const aliases = new Map();
+  for (const statement of source.statements) {
+    if (!ts.isImportDeclaration(statement)) continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (bindings === undefined || !ts.isNamedImports(bindings)) continue;
+    for (const element of bindings.elements) {
+      const imported = (element.propertyName ?? element.name).text;
+      if (imported === 'QuestionKernelController' || imported === 'QuestionFlowController') {
+        aliases.set(element.name.text, imported);
+      }
+    }
+  }
+  return aliases;
+}
+
+/** `new QuestionKernelController` / `new K6`（import 别名）统一解析成原始类名。 */
+function resolveCtorName(expression, aliases) {
+  const name = calleeName(expression);
+  if (name === undefined) return undefined;
+  if (ts.isIdentifier(expression)) return aliases.get(name) ?? name;
+  return name;
+}
+
+function isPipelineQuestion(node) {
+  const cur = unwrap(node);
+  if (!ts.isPropertyAccessExpression(cur) || cur.name.text !== 'question') return false;
+  const receiver = unwrap(cur.expression);
+  if (ts.isIdentifier(receiver)) return receiver.text === 'pipeline';
+  return ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'pipeline';
+}
+
+function isInjectedKernelRef(node) {
+  const cur = unwrap(node);
+  return ts.isPropertyAccessExpression(cur) && cur.name.text === 'questionKernel';
+}
+
+/** 单个 `questionKernel:` 值的静态状态：valid / invalid / branch（分支表达式待合并）。 */
+function kernelValueState(node) {
+  const cur = unwrap(node);
+  if (isPipelineQuestion(cur) || isInjectedKernelRef(cur)) return 'valid';
+  if (ts.isConditionalExpression(cur)) {
+    return kernelValueState(cur.whenTrue) === 'valid' && kernelValueState(cur.whenFalse) === 'valid'
+      ? 'valid'
+      : 'invalid';
+  }
+  if (
+    ts.isBinaryExpression(cur) &&
+    (cur.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+      cur.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+  ) {
+    return kernelValueState(cur.left) === 'valid' && kernelValueState(cur.right) === 'valid'
+      ? 'valid'
+      : 'invalid';
+  }
+  return 'invalid';
+}
+
+function collectObjectLiteralEnv(source) {
+  const env = new Map();
+  const ambiguous = new Set();
+  const visit = (node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+      if (node.initializer === undefined) {
+        ambiguous.add(node.name.text);
+      } else {
+        const init = unwrap(node.initializer);
+        if (ts.isObjectLiteralExpression(init) && !env.has(node.name.text)) {
+          env.set(node.name.text, init);
+        } else {
+          ambiguous.add(node.name.text);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  for (const name of ambiguous) env.delete(name);
+  return env;
+}
+
+function spreadKernelState(node, env, visiting) {
+  const cur = unwrap(node);
+  if (ts.isObjectLiteralExpression(cur)) return objectKernelState(cur, env, visiting);
+  if (!ts.isIdentifier(cur)) return 'unknown';
+  if (visiting.has(cur.text)) return 'unknown';
+  const target = env.get(cur.text);
+  if (target === undefined) return 'unknown';
+  visiting.add(cur.text);
+  const state = objectKernelState(target, env, visiting);
+  visiting.delete(cur.text);
+  return state;
+}
+
+/**
+ * 求值 QuestionFlowController 首参对象里 `questionKernel` 的最终状态。
+ * `absent` = 从未声明；`unknown` = 有无法解析的 spread / 计算属性可能覆盖。
+ */
+function objectKernelState(objectLiteral, env, visiting = new Set()) {
+  let state = 'absent';
+  for (const prop of objectLiteral.properties) {
+    if (ts.isPropertyAssignment(prop)) {
+      if (ts.isComputedPropertyName(prop.name)) {
+        state = 'unknown';
+        continue;
+      }
+      if (propName(prop.name) === 'questionKernel') {
+        state = kernelValueState(prop.initializer);
+      }
+      continue;
+    }
+    if (ts.isShorthandPropertyAssignment(prop)) {
+      if (prop.name.text === 'questionKernel') state = 'valid';
+      continue;
+    }
+    if (ts.isSpreadAssignment(prop)) {
+      const spread = spreadKernelState(prop.expression, env, visiting);
+      if (spread !== 'absent') state = spread;
+      continue;
+    }
+    if (
+      (ts.isMethodDeclaration(prop) || ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) &&
+      propName(prop.name) === 'questionKernel'
+    ) {
+      state = 'invalid';
+    }
+  }
+  return state;
+}
+
+/** K6 接线扫描：全 engine 面共用（引擎目录 + lifecycle/ir helper）。 */
+export function scanK6Source(filePath, text, relPath = toPosix(filePath)) {
+  const source = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
+  const aliases = collectCtorAliases(source);
+  const env = collectObjectLiteralEnv(source);
+  const violations = [];
+  const visit = (node) => {
+    if (ts.isNewExpression(node)) {
+      const ctor = resolveCtorName(node.expression, aliases);
+      if (ctor === 'QuestionKernelController') {
+        if (!isPipelineFile(relPath)) {
+          violations.push({
+            kind: 'k6-local-kernel',
+            line: lineOf(source, node.getStart(source)),
+            text: normalizeSource(node.getText(source)),
+          });
+        }
+      } else if (ctor === 'QuestionFlowController') {
+        const first = node.arguments?.[0];
+        const state =
+          first !== undefined && ts.isObjectLiteralExpression(unwrap(first))
+            ? objectKernelState(unwrap(first), env)
+            : 'unknown';
+        if (state !== 'valid') {
+          violations.push({
+            kind: 'k6-flow-without-kernel',
+            line: lineOf(source, node.getStart(source)),
+            text: normalizeSource(node.getText(source)),
+          });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return violations.sort((a, b) => a.line - b.line);
 }
 
 function propName(node) {
@@ -214,12 +676,31 @@ function calleeName(expression) {
   return undefined;
 }
 
+/** `this.kernel.applyDecodeResult(...)` → `kernel`；元素访问同口径。 */
+function applyDecodeReceiverName(expression) {
+  let receiver;
+  if (ts.isPropertyAccessExpression(expression) && expression.name.text === 'applyDecodeResult') {
+    receiver = expression.expression;
+  } else if (
+    ts.isElementAccessExpression(expression) &&
+    stringValue(expression.argumentExpression) === 'applyDecodeResult'
+  ) {
+    receiver = expression.expression;
+  } else {
+    return undefined;
+  }
+  const cur = unwrap(receiver);
+  if (ts.isIdentifier(cur)) return cur.text;
+  if (ts.isPropertyAccessExpression(cur)) return cur.name.text;
+  return undefined;
+}
+
 function normalizeSource(text) {
   return text.replace(/\s+/gu, ' ').trim();
 }
 
 /** 扫描单个文件，返回旁路清单（不抛错，便于 selftest 直接喂源码）。 */
-export function scanSource(filePath, text, extraIrKinds = DEFAULT_EXTRA_IR_FRAME_KINDS) {
+export function scanSource(filePath, text, extraIrKinds = DEFAULT_EXTRA_IR_FRAME_KINDS, relPath = toPosix(filePath)) {
   const source = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
   const inDialect = isDialectFile(filePath);
   const violations = [];
@@ -262,6 +743,14 @@ export function scanSource(filePath, text, extraIrKinds = DEFAULT_EXTRA_IR_FRAME
     //   · 规则 3（raw-build-tool-card）：引擎子目录内直接调用 buildToolCard(...)（零基线，须走 ToolCardController / CanonicalLifecycleKernel）
     if (ts.isCallExpression(node)) {
       const fnName = calleeName(node.expression);
+      const decodeReceiver = applyDecodeReceiverName(node.expression);
+      if (decodeReceiver === 'kernel' || decodeReceiver === 'turnKernel') {
+        violations.push({
+          kind: 'kernel-apply-decode-result',
+          line: lineOf(source, node.getStart(source)),
+          text: normalizeSource(node.getText(source)),
+        });
+      }
       if (fnName === 'buildToolCard') {
         const first = node.arguments[0];
         const statusProp = first && ts.isObjectLiteralExpression(first) ? findProperty(first, 'status') : undefined;
@@ -313,6 +802,33 @@ export function scanSource(filePath, text, extraIrKinds = DEFAULT_EXTRA_IR_FRAME
     ts.forEachChild(node, visit);
   };
   visit(source);
+  return [...violations, ...scanK6Source(filePath, text, relPath)].sort((a, b) => a.line - b.line);
+}
+
+/**
+ * G6 交互终态单点写口：生产代码中的 `'__cancelled__'` 只允许常量定义与读取比较。
+ *
+ * 禁止的是「写口」：`answeredOptionId: '__cancelled__'`、`return '__cancelled__'`、
+ * `resolve('__cancelled__')` 等任何会产出哨兵的裸字面量。合法读取上下文由
+ * `isSentinelReadContext` 定义（`CANCELLED_INTERACTION_OPTION_ID` 定义、===/!== 比较、
+ * switch case、includes/has 参数）。零基线，不允许新增豁免。
+ */
+export function scanSentinelSource(filePath, text, relPath = toPosix(filePath)) {
+  const source = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
+  const violations = [];
+  const visit = (node) => {
+    if (isStringLiteral(node) && node.text === '__cancelled__') {
+      if (!isSentinelReadContext(node, relPath)) {
+        violations.push({
+          kind: 'cancelled-sentinel-write',
+          line: lineOf(source, node.getStart(source)),
+          text: normalizeSource(node.getText(source)),
+        });
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
   return violations.sort((a, b) => a.line - b.line);
 }
 
@@ -336,14 +852,24 @@ export function readBaseline(root) {
 export function evaluate(root, baseline = readBaseline(root)) {
   const engines = listEngineDirs(root);
   const extraIrKinds = loadExtraIrFrameKinds(root);
+  const authoritative = loadQuestionAuthoritativeEngines(root);
   const counts = new Map();
   const violations = [];
+  const engineDirFiles = new Set();
   let scanned = 0;
   for (const engineDir of engines) {
+    const engineId = engineDir.split(sep).pop();
+    if (!authoritative.has(engineId)) {
+      throw new Error(
+        `[engine-lifecycle-guard] 引擎目录 ${toPosix(relative(root, engineDir))} 缺少 plugins/${engineId}.plugin.ts：K6 接线真值不可判定（fail-closed）`,
+      );
+    }
+    const k6Authoritative = authoritative.get(engineId) === true;
     for (const file of collectFiles(engineDir)) {
       scanned += 1;
+      engineDirFiles.add(file);
       const rel = toPosix(relative(root, file));
-      const findings = scanSource(file, readFileSync(file, 'utf8'), extraIrKinds);
+      const findings = scanSource(file, readFileSync(file, 'utf8'), extraIrKinds, rel);
       const raw = findings.filter((item) => item.kind === 'raw-tool-upsert').length;
       const terminal = findings.filter((item) => item.kind === 'terminal-build').length;
       const rawBuild = findings.filter((item) => item.kind === 'raw-build-tool-card').length;
@@ -353,6 +879,8 @@ export function evaluate(root, baseline = readBaseline(root)) {
       const rawUnknownEventAudit = findings.filter((item) => item.kind === 'raw-unknown-event-audit').length;
       const directIngest = findings.filter((item) => item.kind === 'direct-kernel-ingest').length;
       const rawWireRead = findings.filter((item) => item.kind === 'raw-wire-outside-dialect').length;
+      const k6LocalKernel = findings.filter((item) => item.kind === 'k6-local-kernel').length;
+      const k6FlowWithoutKernel = findings.filter((item) => item.kind === 'k6-flow-without-kernel').length;
       const fingerprint = findings.length
         ? createHash('sha256')
             .update(findings.map((item) => item.text).sort().join('\n'))
@@ -368,7 +896,9 @@ export function evaluate(root, baseline = readBaseline(root)) {
         rawIrEvent +
         rawUnknownEventAudit +
         directIngest +
-        rawWireRead;
+        rawWireRead +
+        k6LocalKernel +
+        k6FlowWithoutKernel;
       if (currentTotal > 0) {
         counts.set(rel, {
           raw,
@@ -380,6 +910,8 @@ export function evaluate(root, baseline = readBaseline(root)) {
           rawUnknownEventAudit,
           directIngest,
           rawWireRead,
+          k6LocalKernel,
+          k6FlowWithoutKernel,
           fingerprint,
         });
       }
@@ -398,6 +930,8 @@ export function evaluate(root, baseline = readBaseline(root)) {
         rawUnknownEventAudit: 0,
         directIngest: 0,
         rawWireRead: 0,
+        k6LocalKernel: 0,
+        k6FlowWithoutKernel: 0,
       };
       if (terminal > (allowed.terminal ?? 0)) {
         for (const finding of findings.filter((item) => item.kind === 'terminal-build')) {
@@ -439,6 +973,24 @@ export function evaluate(root, baseline = readBaseline(root)) {
           violations.push({ file: rel, ...finding, rule: 'raw-wire-outside-dialect' });
         }
       }
+      // G6 解码入口单点：引擎目录内不得直调 kernel / turnKernel.applyDecodeResult。
+      for (const finding of findings.filter((item) => item.kind === 'kernel-apply-decode-result')) {
+        violations.push({ file: rel, ...finding, rule: 'kernel-apply-decode-result', zeroTolerance: true });
+      }
+      // K6 接线：`new QuestionKernelController` 绝对零容忍（唯一装配点 = ir/engineSessionPipeline）。
+      // flow 注入在 authoritative 引擎零容忍；非 authoritative 只许随基线棘轮收敛。
+      for (const finding of findings.filter((item) => item.kind === 'k6-local-kernel')) {
+        violations.push({ file: rel, ...finding, rule: 'k6-local-kernel', zeroTolerance: true });
+      }
+      if (k6Authoritative) {
+        for (const finding of findings.filter((item) => item.kind === 'k6-flow-without-kernel')) {
+          violations.push({ file: rel, ...finding, rule: 'k6-flow-without-kernel', zeroTolerance: true });
+        }
+      } else if (k6FlowWithoutKernel > (allowed.k6FlowWithoutKernel ?? 0)) {
+        for (const finding of findings.filter((item) => item.kind === 'k6-flow-without-kernel')) {
+          violations.push({ file: rel, ...finding, rule: 'k6-flow-without-kernel' });
+        }
+      }
       // 等量替换：计数相同但构造点指纹不同，说明用一处新旁路抵掉了一处旧旁路。
       const allowedTotal =
         (allowed.raw ?? 0) +
@@ -449,7 +1001,9 @@ export function evaluate(root, baseline = readBaseline(root)) {
         (allowed.rawIrEvent ?? 0) +
         (allowed.rawUnknownEventAudit ?? 0) +
         (allowed.directIngest ?? 0) +
-        (allowed.rawWireRead ?? 0);
+        (allowed.rawWireRead ?? 0) +
+        (allowed.k6LocalKernel ?? 0) +
+        (allowed.k6FlowWithoutKernel ?? 0);
       if (
         allowedTotal === currentTotal &&
         allowed.fingerprint !== undefined &&
@@ -458,6 +1012,29 @@ export function evaluate(root, baseline = readBaseline(root)) {
       ) {
         violations.push({ file: rel, line: 0, rule: 'site-drift' });
       }
+    }
+  }
+  // K6 接线真值不只在「有 *Adapter.ts 的引擎目录」：lifecycle / ir helper 同样可能
+  // 自行造核或构造未注入的 QuestionFlowController。共享 helper 没有引擎归属，
+  // 一律零容忍，不进基线。
+  let helperScanned = 0;
+  for (const file of collectEngineProductionFiles(root)) {
+    if (engineDirFiles.has(file)) continue;
+    helperScanned += 1;
+    const rel = toPosix(relative(root, file));
+    const findings = scanK6Source(file, readFileSync(file, 'utf8'), rel);
+    for (const finding of findings) {
+      violations.push({ file: rel, ...finding, rule: finding.kind, zeroTolerance: true });
+    }
+  }
+  // G6 交互终态单点写口：`'__cancelled__'` 裸写 / 异地同名定义零容忍（跨 src / mobile/src 生产代码）。
+  let sentinelScanned = 0;
+  for (const file of collectProductionFiles(root)) {
+    sentinelScanned += 1;
+    const rel = toPosix(relative(root, file));
+    const findings = scanSentinelSource(file, readFileSync(file, 'utf8'), rel);
+    for (const finding of findings) {
+      violations.push({ file: rel, ...finding, rule: 'cancelled-sentinel-write', zeroTolerance: true });
     }
   }
   const tighten = [];
@@ -472,6 +1049,8 @@ export function evaluate(root, baseline = readBaseline(root)) {
       rawUnknownEventAudit: 0,
       directIngest: 0,
       rawWireRead: 0,
+      k6LocalKernel: 0,
+      k6FlowWithoutKernel: 0,
     };
     if (
       (count.raw ?? 0) > current.raw ||
@@ -482,12 +1061,14 @@ export function evaluate(root, baseline = readBaseline(root)) {
       (count.rawIrEvent ?? 0) > current.rawIrEvent ||
       (count.rawUnknownEventAudit ?? 0) > current.rawUnknownEventAudit ||
       (count.directIngest ?? 0) > current.directIngest ||
-      (count.rawWireRead ?? 0) > current.rawWireRead
+      (count.rawWireRead ?? 0) > current.rawWireRead ||
+      (count.k6LocalKernel ?? 0) > current.k6LocalKernel ||
+      (count.k6FlowWithoutKernel ?? 0) > current.k6FlowWithoutKernel
     ) {
       tighten.push({ file, baseline: count, current });
     }
   }
-  return { scanned, engines: engines.length, counts, violations, tighten };
+  return { scanned, helperScanned, sentinelScanned, engines: engines.length, authoritativeEngines: [...authoritative].filter(([, v]) => v).map(([k]) => k), counts, violations, tighten };
 }
 
 export function formatReport(result) {
@@ -498,7 +1079,10 @@ export function formatReport(result) {
     const tighten = result.tighten.length
       ? `\n  · 可收紧：${result.tighten.map((item) => item.file).join(', ')}`
       : '';
-    return `[engine-lifecycle-guard] OK：${result.engines} 个引擎 / ${result.scanned} 文件，无新增生命周期旁路。${tighten}`;
+    const k6 = result.authoritativeEngines?.length
+      ? `，K6 authoritative=${result.authoritativeEngines.join('/')}`
+      : '';
+    return `[engine-lifecycle-guard] OK：${result.engines} 个引擎 / ${result.scanned} 文件 + ${result.helperScanned ?? 0} 个 helper / ${result.sentinelScanned ?? 0} 个生产文件（取消哨兵）${k6}，无新增生命周期旁路。${tighten}`;
   }
   return [
     '[engine-lifecycle-guard] 违规：适配器绕过了生命周期内核（G6）',
@@ -506,11 +1090,26 @@ export function formatReport(result) {
     '',
     '补救：',
     '  · 引擎内请走 ToolCardController / CanonicalLifecycleKernel / reportProtocolIssue，不得直调 buildToolCard(...)、裸拼 IR 事件或直调 unknown-event 审计；',
+    '  · K6 只由 EngineSessionPipeline 装配：src/main/engine 全域不得 new QuestionKernelController（唯一装配点 ir/engineSessionPipeline.ts），QuestionFlowController 必须静态证明注入了 pipeline 的 questionKernel；',
+    '  · 解码结果只经 pipeline.applyDecodeResult / host.applyDecodeResult 消费，引擎目录不得直调 kernel / turnKernel.applyDecodeResult；',
+    '  · 取消哨兵只许引用 @shared/interactionPolicy 的 CANCELLED_INTERACTION_OPTION_ID，不得手写 \'__cancelled__\' 字面量或异地定义同名常量；',
     '  · 确属无法归 registry 的合成卡，才用 --update-baseline --accept-increase 并写机制级理由。',
   ].join('\n');
 }
 
 export function writeBaseline(root, result, reason, options = {}) {
+  const zeroTolerance = result.violations.filter(
+    (item) =>
+      item.rule === 'cancelled-sentinel-write' ||
+      item.rule === 'k6-local-kernel' ||
+      item.rule === 'kernel-apply-decode-result' ||
+      (item.rule === 'k6-flow-without-kernel' && item.zeroTolerance === true),
+  );
+  if (zeroTolerance.length > 0) {
+    throw new Error(
+      `零容忍违规不得写入基线：${zeroTolerance.map((item) => `${item.file}:${item.line} [${item.rule}]`).join(', ')}`,
+    );
+  }
   const previous = readBaseline(root);
   const files = {};
   for (const [file, count] of [...result.counts].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
@@ -524,6 +1123,8 @@ export function writeBaseline(root, result, reason, options = {}) {
       ...(count.rawUnknownEventAudit ? { rawUnknownEventAudit: count.rawUnknownEventAudit } : {}),
       ...(count.directIngest ? { directIngest: count.directIngest } : {}),
       ...(count.rawWireRead ? { rawWireRead: count.rawWireRead } : {}),
+      ...(count.k6LocalKernel ? { k6LocalKernel: count.k6LocalKernel } : {}),
+      ...(count.k6FlowWithoutKernel ? { k6FlowWithoutKernel: count.k6FlowWithoutKernel } : {}),
       fingerprint: count.fingerprint,
     };
   }
@@ -541,6 +1142,8 @@ export function writeBaseline(root, result, reason, options = {}) {
         rawUnknownEventAudit: 0,
         directIngest: 0,
         rawWireRead: 0,
+        k6LocalKernel: 0,
+        k6FlowWithoutKernel: 0,
       };
       const grew =
         next.raw > (before.raw ?? 0) ||
@@ -551,7 +1154,9 @@ export function writeBaseline(root, result, reason, options = {}) {
         (next.rawIrEvent ?? 0) > (before.rawIrEvent ?? 0) ||
         (next.rawUnknownEventAudit ?? 0) > (before.rawUnknownEventAudit ?? 0) ||
         (next.directIngest ?? 0) > (before.directIngest ?? 0) ||
-        (next.rawWireRead ?? 0) > (before.rawWireRead ?? 0);
+        (next.rawWireRead ?? 0) > (before.rawWireRead ?? 0) ||
+        (next.k6LocalKernel ?? 0) > (before.k6LocalKernel ?? 0) ||
+        (next.k6FlowWithoutKernel ?? 0) > (before.k6FlowWithoutKernel ?? 0);
       const nextTotal =
         next.raw +
         next.terminal +
@@ -561,7 +1166,9 @@ export function writeBaseline(root, result, reason, options = {}) {
         (next.rawIrEvent ?? 0) +
         (next.rawUnknownEventAudit ?? 0) +
         (next.directIngest ?? 0) +
-        (next.rawWireRead ?? 0);
+        (next.rawWireRead ?? 0) +
+        (next.k6LocalKernel ?? 0) +
+        (next.k6FlowWithoutKernel ?? 0);
       const replaced =
         !grew &&
         nextTotal > 0 &&
@@ -574,6 +1181,8 @@ export function writeBaseline(root, result, reason, options = {}) {
         (next.rawUnknownEventAudit ?? 0) === (before.rawUnknownEventAudit ?? 0) &&
         (next.directIngest ?? 0) === (before.directIngest ?? 0) &&
         (next.rawWireRead ?? 0) === (before.rawWireRead ?? 0) &&
+        (next.k6LocalKernel ?? 0) === (before.k6LocalKernel ?? 0) &&
+        (next.k6FlowWithoutKernel ?? 0) === (before.k6FlowWithoutKernel ?? 0) &&
         before.fingerprint !== undefined &&
         before.fingerprint !== next.fingerprint;
       if (grew || replaced) {
@@ -603,6 +1212,7 @@ function initTree() {
     writeFileSync(join(dir, rel), body, 'utf8');
   };
   write('src/main/engine/fake/FakeAdapter.ts', 'export const a = 1;\n');
+  write('src/main/engine/plugins/fake.plugin.ts', "export const profile = { kernels: { question: 'authoritative' } };\n");
   write('src/main/engine/toolCard.ts', 'export const b = 2;\n');
   write('README.md', 'seed\n');
   return { dir, write };
@@ -707,13 +1317,13 @@ export function runSelftest() {
     write(adapter, "emit({ type: 'session.status', status: 'idle' });\n");
     assert(evaluateNow().violations.some((v) => v.rule === 'raw-session-status'), '裸 session.status 必须红');
 
-    // ⑪ 裸其余 IR_FRAME_KINDS 事件字面量 → 红；wire { type: 'error', streamId } 与 kernel.ingest({ kind: ... }) → 绿。
+    // ⑪ 裸其余 IR_FRAME_KINDS 事件字面量 → 红；wire { type: 'error', streamId } 与 pipeline 解码入口 → 绿。
     write(adapter, "emit({ type: 'text.delta', turnId: 1, text: 'hi' });\n");
     assert(evaluateNow().violations.some((v) => v.rule === 'raw-ir-event'), '裸 text.delta 必须红');
     write(adapter, "emit({ type: 'error', turnId: 1, source: 'provider', message: 'boom' });\n");
     assert(evaluateNow().violations.some((v) => v.rule === 'raw-ir-event'), '裸 IR error 必须红');
-    write(adapter, "const wire = { type: 'error', streamId: 's1', code: 'x' };\nkernel.applyDecodeResult(res);\n");
-    assert(evaluateNow().violations.length === 0, 'wire 错误帧与 applyDecodeResult 必须绿');
+    write(adapter, "const wire = { type: 'error', streamId: 's1', code: 'x' };\nthis.pipeline.applyDecodeResult(res);\n");
+    assert(evaluateNow().violations.length === 0, 'wire 错误帧与 pipeline.applyDecodeResult 必须绿');
 
     // ⑫ 直接 compatAudit.record(..., 'unknown-event', ...) / ompAudit('unknown-event', ...) → 红；reportProtocolIssue → 绿。
     write(adapter, "compatAudit.record('fake', 'unknown-event', 'evt:x', {});\n");
@@ -732,13 +1342,190 @@ export function runSelftest() {
     write('src/main/engine/fake/dialectInbound.ts', "const r = asRecord(JSON.parse('{}'));\n");
     assert(evaluateNow().violations.length === 0, '方言文件内读 raw 必须绿');
 
-    // ⑭ 空扫描面拒绝空转。
+    // ⑭ G6 K6：authoritative 引擎目录内孤立 new K6 / 工厂造核 / import 别名 → 红，且不得进基线。
+    rmSync(join(dir, BASELINE_FILE), { force: true });
+    write(adapter, 'const q = new QuestionKernelController(profile, kernel);\n');
+    assert(evaluateNow().violations.some((v) => v.rule === 'k6-local-kernel'), '孤立 new QuestionKernelController 必须红');
+    let refusedK6 = false;
+    try {
+      writeBaseline(dir, evaluateNow(), '试图豁免孤立 K6');
+    } catch {
+      refusedK6 = true;
+    }
+    assert(refusedK6, 'authoritative K6 违规不得写入基线');
+    write(adapter, 'function makeKernel() { return new QuestionKernelController(profile, kernel); }\n');
+    assert(evaluateNow().violations.some((v) => v.rule === 'k6-local-kernel'), '工厂本地造核必须红');
+    write(adapter, "import { QuestionKernelController as K6 } from '../ir';\nconst q = new K6(profile, kernel);\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'k6-local-kernel'), 'import 别名造核必须红');
+
+    // ⑮ lifecycle / ir helper 也进扫描面：唯一允许的装配点是 ir/engineSessionPipeline.ts。
     write(adapter, 'export const a = 1;\n');
+    write('src/main/engine/lifecycle/someHelper.ts', 'const q = new QuestionKernelController(profile, kernel);\n');
+    assert(evaluateNow().violations.some((v) => v.rule === 'k6-local-kernel'), 'lifecycle helper 造核必须红');
+    let refusedHelperKernel = false;
+    try {
+      writeBaseline(dir, evaluateNow(), '试图豁免 helper 造核');
+    } catch {
+      refusedHelperKernel = true;
+    }
+    assert(refusedHelperKernel, 'helper 造核零容忍不得写入基线');
+    write('src/main/engine/lifecycle/someHelper.ts', 'const q = new QuestionFlowController({ emit: () => {} });\n');
+    assert(
+      evaluateNow().violations.some((v) => v.rule === 'k6-flow-without-kernel'),
+      'lifecycle helper 未注入 K6 的 QuestionFlowController 必须红',
+    );
+    write('src/main/engine/lifecycle/someHelper.ts', 'export {};\n');
+    write('src/main/engine/ir/engineSessionPipeline.ts', 'const q = new QuestionKernelController(this.profile.question, this.turnKernel, {});\n');
+    assert(evaluateNow().violations.length === 0, 'ir/engineSessionPipeline.ts 是唯一允许的 K6 装配点');
+    write('src/main/engine/ir/engineSessionPipeline.ts', 'export {};\n');
+
+    // ⑯ QuestionFlowController 注入判据：缺属性 / undefined / null / 未知 spread 全红；
+    //    合法 shorthand / host.questionKernel / 可静态证明的 spread 绿。
+    write(adapter, 'const q = new QuestionFlowController({ emit: () => {} });\n');
+    assert(
+      evaluateNow().violations.some((v) => v.rule === 'k6-flow-without-kernel'),
+      '未传 questionKernel 的 QuestionFlowController 必须红',
+    );
+    write(adapter, 'const q = new QuestionFlowController({ questionKernel: undefined });\n');
+    assert(evaluateNow().violations.some((v) => v.rule === 'k6-flow-without-kernel'), 'questionKernel: undefined 必须红');
+    write(adapter, 'const q = new QuestionFlowController({ questionKernel: null });\n');
+    assert(evaluateNow().violations.some((v) => v.rule === 'k6-flow-without-kernel'), 'questionKernel: null 必须红');
+    write(adapter, 'function build(questionKernel) { return new QuestionFlowController({ questionKernel }); }\n');
+    assert(evaluateNow().violations.length === 0, '合法 shorthand 注入必须绿');
+    write(adapter, 'const q = new QuestionFlowController({ questionKernel: host.questionKernel });\n');
+    assert(evaluateNow().violations.length === 0, 'host.questionKernel 注入必须绿');
+    write(
+      adapter,
+      'const base = { questionKernel: this.pipeline.question };\nconst q = new QuestionFlowController({ ...base, emit: () => {} });\n',
+    );
+    assert(evaluateNow().violations.length === 0, '可静态证明含 pipeline question 的 spread 必须绿');
+    write(adapter, 'const q = new QuestionFlowController({ ...unknownOptions });\n');
+    assert(evaluateNow().violations.some((v) => v.rule === 'k6-flow-without-kernel'), '未知 spread 必须红');
+    write(adapter, 'const base = { questionKernel: undefined };\nconst q = new QuestionFlowController({ ...base });\n');
+    assert(evaluateNow().violations.some((v) => v.rule === 'k6-flow-without-kernel'), 'spread 里的 undefined 注入必须红');
+    write(adapter, 'const q = new QuestionFlowController({ questionKernel: this.localKernel });\n');
+    assert(evaluateNow().violations.some((v) => v.rule === 'k6-flow-without-kernel'), '非 pipeline/host 表达式必须红');
+
+    // ⑰ 正确注入 pipeline K6 + 合法 applyIntent → 绿（applyIntent 函数名不得误伤）。
+    write(
+      adapter,
+      'const q = new QuestionFlowController({ questionKernel: pipeline.question, emit: () => {} });\nkernel.applyIntent({ kind: \'permission.resolved\', requestId: \'r1\' });\n',
+    );
+    assert(evaluateNow().violations.length === 0, '正确注入 pipeline K6 与 applyIntent 必须绿');
+
+    // ⑱ 解码入口单点：kernel / turnKernel.applyDecodeResult 红；pipeline / host / 自身方法绿。
+    write(adapter, "const wire = { type: 'error', streamId: 's1', code: 'x' };\nthis.kernel.applyDecodeResult(wire);\n");
+    assert(
+      evaluateNow().violations.some((v) => v.rule === 'kernel-apply-decode-result'),
+      'this.kernel.applyDecodeResult 必须红',
+    );
+    write(adapter, "this.turnKernel.applyDecodeResult(wire);\n");
+    assert(
+      evaluateNow().violations.some((v) => v.rule === 'kernel-apply-decode-result'),
+      'this.turnKernel.applyDecodeResult 必须红',
+    );
+    write(adapter, "kernel['applyDecodeResult'](wire);\n");
+    assert(
+      evaluateNow().violations.some((v) => v.rule === 'kernel-apply-decode-result'),
+      'kernel[applyDecodeResult] 必须红',
+    );
+    write(adapter, 'this.pipeline.applyDecodeResult(wire);\n');
+    assert(evaluateNow().violations.length === 0, 'pipeline.applyDecodeResult 必须绿');
+    write(adapter, 'this.host.applyDecodeResult(wire);\n');
+    assert(evaluateNow().violations.length === 0, 'host.applyDecodeResult 必须绿');
+    write(adapter, 'this.applyDecodeResult(wire);\n');
+    assert(evaluateNow().violations.length === 0, '适配器自身 applyDecodeResult 必须绿');
+
+    // ⑲ 交互终态单点写口：裸写 → 红；定义只允许 src/shared/interactionPolicy.ts，异地同名定义也红。
+    write('src/shared/interactionPolicy.ts', "export const CANCELLED_INTERACTION_OPTION_ID = '__cancelled__';\n");
+    assert(evaluateNow().violations.length === 0, 'interactionPolicy 内的唯一常量定义必须绿');
+    write('src/shared/someFold.ts', "export const m = { answeredOptionId: '__cancelled__' };\n");
+    let out19 = evaluateNow();
+    assert(
+      out19.violations.some((v) => v.rule === 'cancelled-sentinel-write'),
+      '手写取消哨兵写口必须红',
+    );
+    let refusedSentinel = false;
+    try {
+      writeBaseline(dir, out19, '试图豁免取消哨兵');
+    } catch {
+      refusedSentinel = true;
+    }
+    assert(refusedSentinel, '取消哨兵零容忍不得写入基线');
+    write('src/shared/someFold.ts', "export const CANCELLED_INTERACTION_OPTION_ID = '__cancelled__';\n");
+    assert(
+      evaluateNow().violations.some((v) => v.rule === 'cancelled-sentinel-write'),
+      '异地同名常量定义必须红',
+    );
+    write(
+      'src/shared/someFold.ts',
+      "import { CANCELLED_INTERACTION_OPTION_ID } from './interactionPolicy';\nexport const same = (id) => id === CANCELLED_INTERACTION_OPTION_ID;\nexport const list = [CANCELLED_INTERACTION_OPTION_ID].includes(id);\n",
+    );
+    out19 = evaluateNow();
+    assert(out19.violations.length === 0, '读取比较 / includes 引用共享常量必须绿');
+    const anchor = 'src/main/engine/fake/FakeAdapter.test.ts';
+    write(anchor, "export const m = { answeredOptionId: '__cancelled__' };\n");
+    out19 = evaluateNow();
+    assert(out19.violations.length === 0, '测试文件不得算生产写口');
+
+    // ⑳ 非 authoritative 引擎：flow 注入随基线棘轮；本地造核仍绝对零容忍。
+    write('src/main/engine/plugins/fake.plugin.ts', "export const profile = { kernels: { question: 'legacy' } };\n");
+    write(adapter, 'const q = new QuestionFlowController({ emit: () => {} });\n');
+    let out20 = evaluateNow();
+    assert(out20.violations.some((v) => v.rule === 'k6-flow-without-kernel'), '非 authoritative 零基线仍须红');
+    writeBaseline(dir, out20, 'selftest legacy flow 棘轮');
+    assert(evaluateNow().violations.length === 0, '非 authoritative flow 冻结基线后须绿');
+    write('src/main/engine/plugins/fake.plugin.ts', "export const profile = { kernels: { question: 'authoritative' } };\n");
+    out20 = evaluateNow();
+    assert(out20.violations.some((v) => v.rule === 'k6-flow-without-kernel'), 'authoritative 引擎不得被基线豁免');
+    write('src/main/engine/plugins/fake.plugin.ts', "export const profile = { kernels: { question: 'legacy' } };\n");
+    write(adapter, 'const q = new QuestionKernelController(profile, kernel);\n');
+    out20 = evaluateNow();
+    assert(out20.violations.some((v) => v.rule === 'k6-local-kernel'), '非 authoritative 本地造核仍须红');
+    let refusedLegacyKernel = false;
+    try {
+      writeBaseline(dir, out20, '试图豁免 legacy 本地造核');
+    } catch {
+      refusedLegacyKernel = true;
+    }
+    assert(refusedLegacyKernel, '本地造核零容忍不得写入基线');
+    write('src/main/engine/plugins/fake.plugin.ts', "export const profile = { kernels: { question: 'authoritative' } };\n");
+    rmSync(join(dir, BASELINE_FILE), { force: true });
+
+    // ㉑ authoritative kernels 形状无法静态识别 → fail-closed 抛错，不静默降档。
+    const plugin = 'src/main/engine/plugins/fake.plugin.ts';
+    const expectThrow = (label) => {
+      let threw = false;
+      try {
+        evaluateNow();
+      } catch {
+        threw = true;
+      }
+      assert(threw, `${label} 必须 fail-closed 抛错`);
+    };
+    write(plugin, 'const unknownModes = {};\nexport const profile = { kernels: unknownModes };\n');
+    expectThrow('kernels 为变量');
+    write(plugin, "export const profile = { kernels: { ...unknownModes, question: 'authoritative' } };\n");
+    expectThrow('kernels 含未知 spread');
+    write(plugin, "export const profile = { kernels: { question: someMode } };\n");
+    expectThrow('question 非字符串字面量');
+    write(plugin, "export const profile = { kernels: createAuthoritativeKernelModes(unknownOverrides) };\n");
+    expectThrow('createAuthoritativeKernelModes 覆盖参数不可静态求值');
+    write(plugin, "export const profile = { kernels: { question: 'authoritative' } };\n");
+
+    // ㉒ 引擎目录缺少插件单源 → fail-closed（无法判定 K6 接线真值）。
+    write('src/main/engine/ghost/GhostAdapter.ts', 'export const a = 1;\n');
+    expectThrow('引擎目录缺少 plugin');
+    rmSync(join(dir, 'src', 'main', 'engine', 'ghost'), { recursive: true, force: true });
+
+    // ㉓ 空扫描面拒绝空转。
+    write(adapter, 'export const a = 1;\n');
+    write(anchor, 'export {};\n');
     rmSync(join(dir, 'src', 'main', 'engine', 'fake'), { recursive: true, force: true });
     out = evaluateNow();
     assert(out.scanned === 0, '扫描面为空时 scanned=0');
 
-    console.log('engine-lifecycle-bypass-guard selftest：14 组正/反例全部通过');
+    console.log('engine-lifecycle-bypass-guard selftest：全部正/反例通过');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

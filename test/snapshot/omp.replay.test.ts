@@ -553,9 +553,26 @@ function assertPromptCorrespondence(
   expect(replayedPromptResult?.id).toBe(promptRequest?.id);
 }
 
+/**
+ * G1 交互生命周期四码（定义见 src/main/engine/turnInvariantLedger.ts:80-83）。
+ * 所有走 `buildRichSummary` 的 OMP 回放用例统一观测，消除「只有 cancel 场景断言
+ * finalize().violations」的盲区。断言只读终局报告，不写入 expected 数据。
+ */
+const G1_PERMISSION_CODES: ReadonlySet<string> = new Set([
+  'permission.tombstone-replay-conflict',
+  'permission.blocking-mismatch',
+  'permission.premature-cancel-on-turn-end',
+  'permission.foreground-unsettled-at-turn-end',
+]);
+
 async function buildRichSummary(harness: OmpTestHarness, env: ReplayEnv) {
   const events = harness.driver.events;
   assertBuildStreamProjection(harness.driver.messages, harness.driver.remoteMessages, 'omp');
+  const report = harness.driver.finalize();
+  expect(
+    report.violations.map((violation) => violation.code).filter((code) => G1_PERMISSION_CODES.has(code)),
+    'omp 回放不得命中 G1 交互生命周期四码',
+  ).toEqual([]);
   const ends = eventsOf(events, 'turn.ended');
   const starts = eventsOf(events, 'turn.started');
   const counts = new Map<string, number>();
@@ -594,7 +611,7 @@ async function buildRichSummary(harness: OmpTestHarness, env: ReplayEnv) {
     terminal: {
       starts: starts.length,
       ends: ends.length,
-      openTurns: harness.driver.finalize().openTurns,
+      openTurns: report.openTurns,
     },
   });
 }

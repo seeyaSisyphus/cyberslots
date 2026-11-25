@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -16,6 +16,8 @@ import {
   classifyCausality,
   diffJsonSchema,
   diffTextBlob,
+  diffTsLifecycle,
+  isLifecycleField,
   parseArgs,
   stripSchemaText,
 } from './engine-protocol-diff.mjs';
@@ -190,6 +192,426 @@ describe('engine-protocol-diff 结构判据（S1）', () => {
   });
 });
 
+describe('engine-protocol-diff TS/ArkType 生命周期提取', () => {
+  const framesBase = [
+    'export const frameDefs = {',
+    `  ReadyEvent: doc({ type: "'ready'", "protocolVersion?": "number.integer" }, "First frame after startup."),`,
+    '  SubagentLifecyclePayload: {',
+    '    id: "string",',
+    '    "detached?": doc("boolean", "The subagent runs as a detached background job."),',
+    '  },',
+    '  SelectUiRequest: {',
+    `    type: UI, id: "string", method: "'select'",`,
+    '    "timeout?": "number.integer",',
+    '  },',
+    `  AskUiRequest: doc({ type: UI, id: "string", method: "'ask'", questions: "AskQuestion[]", "timeout?": "number.integer" }, "Every question of one extension ui.askDialog call."),`,
+    '} satisfies WireDefs;',
+    '',
+  ].join('\n');
+
+  it('普通对象字面量 frameDefs：detached/timeout 增删、类型与 required 变化', () => {
+    const removed = diffTsLifecycle(framesBase, framesBase.replace(/    "detached\?"[^\n]*\n/, ''));
+    expect(removed).toEqual([
+      {
+        path: 'frameDefs.SubagentLifecyclePayload.detached',
+        before: 'optional:boolean',
+        after: '<absent>',
+      },
+    ]);
+
+    const added = diffTsLifecycle(framesBase.replace(/    "detached\?"[^\n]*\n/, ''), framesBase);
+    expect(added).toEqual([
+      {
+        path: 'frameDefs.SubagentLifecyclePayload.detached',
+        before: '<absent>',
+        after: 'optional:boolean',
+      },
+    ]);
+
+    const retyped = diffTsLifecycle(
+      framesBase,
+      framesBase.replace('"boolean", "The subagent runs', '"string", "The subagent runs'),
+    );
+    expect(retyped).toEqual([
+      {
+        path: 'frameDefs.SubagentLifecyclePayload.detached',
+        before: 'optional:boolean',
+        after: 'optional:string',
+      },
+    ]);
+
+    const required = diffTsLifecycle(
+      framesBase,
+      framesBase.replace('"detached?":', '"detached":'),
+    );
+    expect(required[0]).toMatchObject({
+      path: 'frameDefs.SubagentLifecyclePayload.detached',
+      after: 'required:boolean',
+    });
+
+    const timeoutTypes = diffTsLifecycle(
+      framesBase,
+      framesBase.replaceAll('"timeout?": "number.integer"', '"timeout?": "string"'),
+    );
+    expect(timeoutTypes.map((change) => change.path).sort()).toEqual([
+      'frameDefs.AskUiRequest.timeout',
+      'frameDefs.SelectUiRequest.timeout',
+    ]);
+    for (const change of timeoutTypes) {
+      expect(change).toMatchObject({
+        before: 'optional:number.integer',
+        after: 'optional:string',
+      });
+    }
+  });
+
+  it('doc(...) 文案、.describe 文案、注释与字符串示例都不算结构', () => {
+    expect(
+      diffTsLifecycle(
+        framesBase,
+        framesBase
+          .replace('The subagent runs as a detached background job.', 'Rewritten doc text.')
+          .replace('Every question of one extension ui.askDialog call.', 'Rewritten doc text.'),
+      ),
+    ).toEqual([]);
+
+    const withComment = diffTsLifecycle(
+      framesBase,
+      `/** "detached?: string" 只是注释里的例子 */\n${framesBase}`,
+    );
+    expect(withComment).toEqual([]);
+
+    const stringExample = 'const examples = ["detached?: boolean", "timeout?: number"];\n';
+    expect(
+      diffTsLifecycle(
+        stringExample,
+        stringExample.replace('detached?: boolean', 'detached?: string'),
+      ),
+    ).toEqual([]);
+  });
+
+  it('运行时结果对象 / 普通常量不是 schema，不得强写成 lifecycle', () => {
+    const before = [
+      'function runBash() {',
+      '  const details: BashToolDetails = { async: { state: "running", jobId } };',
+      '  return details;',
+      '}',
+      'const defaults = { timeout: 30 };',
+      '',
+    ].join('\n');
+    const after = before.replace('state: "running"', 'state: "done"').replace('timeout: 30', 'timeout: 60');
+    expect(diffTsLifecycle(before, after)).toEqual([]);
+  });
+
+  it('once(() => type(...)) 与 doc(type, ...) 包装也能抽真实 timeout 变化', () => {
+    const onceBase = [
+      'const getComputerParamsSchema = once(() =>',
+      '  type({',
+      `    action: "'run'",`,
+      '    "timeout?": type("number").describe("run budget in seconds"),',
+      `    "+": "reject",`,
+      '  })',
+      `    .or({ action: "'call'", "timeout?": type("number").describe("run budget in seconds"), "+": "reject" })`,
+      `    .or({ action: "'capabilities'", "+": "reject" }),`,
+      ');',
+      '',
+    ].join('\n');
+
+    expect(
+      diffTsLifecycle(onceBase, onceBase.replace(/run budget in seconds/g, 'rewritten budget words')),
+    ).toEqual([]);
+    expect(diffTsLifecycle(onceBase, onceBase.replace('type("number")', 'type("string")'))).toEqual([
+      {
+        path: 'getComputerParamsSchema.action=run.timeout',
+        before: 'optional:number',
+        after: 'optional:string',
+      },
+    ]);
+    expect(
+      diffTsLifecycle(onceBase, onceBase.replace(/    "timeout\?"[^\n]*\n/, ''))[0],
+    ).toMatchObject({
+      path: 'getComputerParamsSchema.action=run.timeout',
+      after: '<absent>',
+    });
+    expect(
+      diffTsLifecycle(
+        onceBase,
+        onceBase.replace(
+          `{ action: "'capabilities'", "+": "reject" }`,
+          `{ action: "'capabilities'", "timeout?": type("boolean"), "+": "reject" }`,
+        ),
+      ),
+    ).toEqual([
+      {
+        path: 'getComputerParamsSchema.action=capabilities.timeout',
+        before: '<absent>',
+        after: 'optional:boolean',
+      },
+    ]);
+
+    const docWrappedBase = [
+      'const bashSchema = doc(',
+      '  type({',
+      '    command: "string",',
+      '    "timeout?": type("number").describe("seconds to wait"),',
+      '  }),',
+      '  "bash tool definition",',
+      ');',
+      '',
+    ].join('\n');
+    expect(
+      diffTsLifecycle(
+        docWrappedBase,
+        docWrappedBase
+          .replace('seconds to wait', 'rewritten words')
+          .replace('bash tool definition', 'rewritten'),
+      ),
+    ).toEqual([]);
+    expect(
+      diffTsLifecycle(docWrappedBase, docWrappedBase.replace('type("number")', 'type("string")')),
+    ).toEqual([
+      {
+        path: 'bashSchema.timeout',
+        before: 'optional:number',
+        after: 'optional:string',
+      },
+    ]);
+  });
+
+  it('LIFECYCLE_FIELD_RE 必须覆盖 detached/timeout（收窄成 background|async 会红）', () => {
+    for (const name of [
+      'background',
+      'detached',
+      'async',
+      'timeout',
+      'timeoutMs',
+      'detachedAt',
+      'run_in_background',
+      'waitMsBeforeAsync',
+    ]) {
+      expect(isLifecycleField(name), name).toBe(true);
+    }
+    expect(isLifecycleField('question')).toBe(false);
+  });
+});
+
+describe('engine-protocol-diff $ref 与 fail-closed', () => {
+  it('生命周期字段 $ref 解析目标类型：目标 boolean→string 必须报类型变化', () => {
+    const before = {
+      type: 'object',
+      $defs: {
+        AskUiRequest: {
+          type: 'object',
+          required: ['timeout'],
+          properties: { timeout: { $ref: '#/$defs/TimeoutMs' } },
+        },
+        TimeoutMs: { type: 'number' },
+      },
+    };
+    const after = JSON.parse(JSON.stringify(before));
+    after.$defs.TimeoutMs.type = 'string';
+    const diff = diffJsonSchema(before, after);
+    expect(diff.lifecycleChanges).toEqual([
+      {
+        path: '$defs.AskUiRequest.properties.timeout',
+        before: 'required:ref:#/$defs/TimeoutMs(number)',
+        after: 'required:ref:#/$defs/TimeoutMs(string)',
+      },
+    ]);
+  });
+
+  it('$ref 目标内部变化（标签不变）→ REVIEW fail-closed，且不伪造 lifecycleChanges', () => {
+    const before = {
+      type: 'object',
+      $defs: {
+        AskUiRequest: {
+          type: 'object',
+          required: ['timeout'],
+          properties: { timeout: { $ref: '#/$defs/TimeoutPolicy' } },
+        },
+        TimeoutPolicy: { type: 'object', properties: { value: { type: 'number' } } },
+      },
+    };
+    const after = JSON.parse(JSON.stringify(before));
+    after.$defs.TimeoutPolicy.properties.value.type = 'string';
+    const diff = diffJsonSchema(before, after);
+    expect(diff.structural).toBe(true);
+    expect(diff.lifecycleChanges).toEqual([]);
+    expect(diff.reviewEvidence).toEqual([
+      {
+        path: '$defs.AskUiRequest.properties.timeout',
+        reason: 'ref-target-changed',
+        before: '#/$defs/TimeoutPolicy',
+        after: '#/$defs/TimeoutPolicy',
+      },
+    ]);
+
+    const report = buildProtocolReport({
+      engine: 'omp',
+      from: 'v1',
+      to: 'v2',
+      files: [
+        {
+          path: 'rpc-wire.schema.json',
+          kind: 'json',
+          status: 'changed',
+          oldContent: JSON.stringify(before),
+          newContent: JSON.stringify(after),
+        },
+      ],
+    });
+    expect(report.structural).toBe(true);
+    expect(report.lifecycleChanges).toEqual([]);
+    expect(report.review).toMatchObject({ verdict: 'REVIEW', failClosed: true });
+  });
+
+  it('相关文件增删：新增文件里的 lifecycle 字段必须 REVIEW（含内容不可读时 fail-closed）', () => {
+    const addedJson = buildProtocolReport({
+      engine: 'omp',
+      from: 'v1',
+      to: 'v2',
+      files: [
+        {
+          path: 'schema/NewTimeout.json',
+          kind: 'json',
+          status: 'added',
+          newContent: JSON.stringify({
+            type: 'object',
+            properties: { timeout: { type: 'number' } },
+          }),
+        },
+      ],
+    });
+    expect(addedJson.lifecycleChanges).toEqual([
+      {
+        file: 'schema/NewTimeout.json',
+        path: 'properties.timeout',
+        before: '<absent>',
+        after: 'optional:number',
+      },
+    ]);
+    expect(addedJson.review).toMatchObject({ verdict: 'REVIEW' });
+
+    const addedText = buildProtocolReport({
+      engine: 'omp',
+      from: 'v1',
+      to: 'v2',
+      files: [
+        {
+          path: 'tools/timeout-policy.ts',
+          kind: 'text',
+          status: 'added',
+          newContent: 'export interface TimeoutPolicy {\n  timeout?: number;\n}\n',
+        },
+      ],
+    });
+    expect(addedText.lifecycleChanges).toEqual([
+      {
+        file: 'tools/timeout-policy.ts',
+        path: 'TimeoutPolicy.timeout',
+        before: '<absent>',
+        after: 'optional:number',
+      },
+    ]);
+    expect(addedText.review).toMatchObject({ verdict: 'REVIEW' });
+
+    const pathOnly = buildProtocolReport({
+      engine: 'omp',
+      from: 'v1',
+      to: 'v2',
+      files: [{ path: 'tools/timeout-policy.ts', kind: 'text', status: 'added' }],
+    });
+    expect(pathOnly.review).toMatchObject({ verdict: 'REVIEW', failClosed: true });
+  });
+
+  it('structural=true 但抽不出前后态、变更行含 lifecycle 声明 → fail-closed REVIEW', () => {
+    const classBefore = 'export class Runner {\n  timeout?: number;\n}\n';
+    const classAfter = classBefore.replace('timeout?: number', 'timeout?: string');
+    const report = buildProtocolReport({
+      engine: 'omp',
+      from: 'v1',
+      to: 'v2',
+      files: [
+        {
+          path: 'schema/unrelated.json',
+          kind: 'json',
+          status: 'changed',
+          oldContent: JSON.stringify({ type: 'object', properties: { a: { type: 'string' } } }),
+          newContent: JSON.stringify({ type: 'object', properties: { a: { type: 'number' } } }),
+        },
+        {
+          path: 'tools/runner.ts',
+          kind: 'text',
+          status: 'changed',
+          oldContent: classBefore,
+          newContent: classAfter,
+        },
+      ],
+    });
+    expect(report.structural).toBe(true);
+    expect(report.lifecycleChanges).toEqual([]);
+    expect(report.reviewEvidence).toEqual([
+      {
+        file: 'tools/runner.ts',
+        path: 'tools/runner.ts',
+        reason: 'lifecycle-declaration-changed',
+      },
+    ]);
+    expect(report.review).toMatchObject({ verdict: 'REVIEW', failClosed: true });
+  });
+
+  it('字符串示例 / 注释行不参与 fail-closed 证据', () => {
+    const before = 'export const examples = [\n  "timeout?: number",\n];\n/*\ntimeout?: number\n*/\n';
+    const after = before.replaceAll('timeout?: number', 'timeout?: string');
+    const report = buildProtocolReport({
+      engine: 'omp',
+      from: 'v1',
+      to: 'v2',
+      files: [
+        {
+          path: 'schema/unrelated.json',
+          kind: 'json',
+          status: 'changed',
+          oldContent: JSON.stringify({ type: 'object', properties: { a: { type: 'string' } } }),
+          newContent: JSON.stringify({ type: 'object', properties: { a: { type: 'number' } } }),
+        },
+        {
+          path: 'tools/examples.ts',
+          kind: 'text',
+          status: 'changed',
+          oldContent: before,
+          newContent: after,
+        },
+      ],
+    });
+    expect(report.structural).toBe(true);
+    expect(report.lifecycleChanges).toEqual([]);
+    expect(report.reviewEvidence).toEqual([]);
+    expect(report.review).toMatchObject({ verdict: 'CLEAR', failClosed: false });
+  });
+
+  it('普通无关结构变化 → CLEAR，且不得写进 lifecycleChanges / reviewEvidence', () => {
+    const report = buildProtocolReport({
+      engine: 'omp',
+      from: 'v1',
+      to: 'v2',
+      files: [
+        {
+          path: 'schema/unrelated.json',
+          kind: 'json',
+          status: 'changed',
+          oldContent: JSON.stringify({ type: 'object', properties: { a: { type: 'string' } } }),
+          newContent: JSON.stringify({ type: 'object', properties: { a: { type: 'number' } } }),
+        },
+      ],
+    });
+    expect(report.structural).toBe(true);
+    expect(report.lifecycleChanges).toEqual([]);
+    expect(report.reviewEvidence).toEqual([]);
+    expect(report.review).toMatchObject({ verdict: 'CLEAR', failClosed: false });
+  });
+});
+
 describe('engine-protocol-diff CLI', () => {
   const script = join(process.cwd(), 'scripts', 'engine-protocol-diff.mjs');
 
@@ -229,5 +651,65 @@ describe('engine-protocol-diff CLI', () => {
     }
     expect(status).not.toBe(0);
     expect(stderr).toContain('unsupported');
+  });
+
+  it('$ref 目标内部变化 → REVIEW fail-closed 且 exit 1（不得静默 exit 0）', () => {
+    const enginesRoot = dir();
+    const repo = join(enginesRoot, 'oh-my-pi');
+    const wireDir = join(repo, 'packages', 'coding-agent', 'src', 'modes', 'rpc', 'wire');
+    mkdirSync(wireDir, { recursive: true });
+    const gitRun = (args: string[]): string =>
+      execFileSync(
+        'git',
+        [
+          '-C',
+          repo,
+          '-c',
+          'user.name=protocol-diff-test',
+          '-c',
+          'user.email=test@example.invalid',
+          ...args,
+        ],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+    execFileSync('git', ['-C', repo, 'init', '-q'], { stdio: 'ignore' });
+    const before = {
+      type: 'object',
+      $defs: {
+        AskUiRequest: {
+          type: 'object',
+          required: ['timeout'],
+          properties: { timeout: { $ref: '#/$defs/TimeoutPolicy' } },
+        },
+        TimeoutPolicy: { type: 'object', properties: { value: { type: 'number' } } },
+      },
+    };
+    writeFileSync(join(wireDir, 'rpc-wire.schema.json'), JSON.stringify(before));
+    gitRun(['add', '-A']);
+    gitRun(['commit', '-q', '-m', 'before']);
+    const after = JSON.parse(JSON.stringify(before));
+    after.$defs.TimeoutPolicy.properties.value.type = 'string';
+    writeFileSync(join(wireDir, 'rpc-wire.schema.json'), JSON.stringify(after));
+    gitRun(['add', '-A']);
+    gitRun(['commit', '-q', '-m', 'after']);
+
+    let status = 0;
+    let stdout = '';
+    let stderr = '';
+    try {
+      execFileSync(
+        process.execPath,
+        [script, '--engine', 'omp', '--from', 'HEAD~1', '--to', 'HEAD', '--engines-root', enginesRoot, '--json'],
+        { encoding: 'utf8', stdio: 'pipe' },
+      );
+    } catch (err) {
+      status = (err as { status?: number }).status ?? 0;
+      stdout = String((err as { stdout?: string }).stdout ?? '');
+      stderr = String((err as { stderr?: string }).stderr ?? '');
+    }
+    expect(status).toBe(1);
+    expect(stdout).toContain('"verdict": "REVIEW"');
+    expect(stdout).toContain('"failClosed": true');
+    expect(stderr).toContain('fail-closed');
   });
 });

@@ -155,6 +155,107 @@ export const CANDIDATE_FILES = Object.freeze(['wire.jsonl', 'snapshot.json']);
 
 export const CANDIDATE_ENGINES = Object.freeze(Object.keys(ENGINE_REPLAY_TESTS));
 
+/**
+ * 高确定性运行期不变量：证据一旦出现在回放输出里，候选判定直接 BLOCKED。
+ *
+ * 只收「事件时、跨引擎普适」且语义无歧义的三条 G1 规则（与
+ * `turnInvariantLedger.INVARIANT_CODE_DISPOSITION` 的 runtime 分区对齐）：
+ *   · tombstone 重放冲突 = 服务端仍等、本端已按缺席/终态收掉；
+ *   · blocking 错配 = awaiting 只有非阻塞卡 / idle 仍有阻塞卡；
+ *   · 正常回合收尾后裸取消跨回合存活的会话卡 = 引擎静默丢问题。
+ *
+ * **绝不阻断**的近似码：`permission.foreground-unsettled-at-turn-end` 是 ci-only
+ * 取证（回合收尾瞬间的观测缺口，不代表候选坏），`interaction-resolve-unknown`
+ * 是 KAP 叶子审计 kind（卡片已不在本地，收卡请求幂等落空），都不得因子串误伤。
+ */
+export const HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES = Object.freeze([
+  'permission.tombstone-replay-conflict',
+  'permission.blocking-mismatch',
+  'permission.premature-cancel-on-turn-end',
+]);
+
+/** 绝不阻断的近似码 / ci-only 码（显式登记用于自检与报告区分）。 */
+export const NON_BLOCKING_INVARIANT_CODES = Object.freeze([
+  'permission.foreground-unsettled-at-turn-end',
+  'interaction-resolve-unknown',
+]);
+
+const BLOCKING_INVARIANT_SET = new Set(HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES);
+
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*m/g;
+const ENGINE_INVARIANT_PREFIX = '[engine-invariant]';
+const RUNTIME_FIELD_RE = /"runtimeInvariantViolations"\s*:\s*(\[[^\]]*\])/g;
+
+/** 码 token 边界：前后不得是标识符/点/连字符（防 `xxxpermission...` / `...-extra` 误伤）。 */
+function hasBoundedToken(text, code) {
+  const escaped = code.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\w.-])${escaped}(?![\\w.-])`).test(text);
+}
+
+/** 结构化 JSON 字段：只认 `runtimeInvariantViolations` 数组本体，不扫正文/用例标题。 */
+function jsonFieldCodes(source) {
+  const found = [];
+  for (const match of source.matchAll(RUNTIME_FIELD_RE)) {
+    try {
+      const parsed = JSON.parse(match[1]);
+      if (!Array.isArray(parsed)) continue;
+      for (const value of parsed) {
+        if (typeof value === 'string' && BLOCKING_INVARIANT_SET.has(value)) found.push(value);
+      }
+    } catch {
+      /* 非 JSON 数组的近似文本一律不认（宁可漏报也不凭空阻断）。 */
+    }
+  }
+  return found;
+}
+
+/**
+ * 从回放输出里提取高确定性运行期码 —— 只认**带边界的结构化命中**：
+ *   1. 行内 `[engine-invariant]` 标记之后、作为完整 token 出现的码（生产 Monitor 的
+ *      显式高亮通道）；
+ *   2. JSON 字段 `"runtimeInvariantViolations": ["…"]`（报告/诊断行显式携带）。
+ *
+ * 刻意不做的：不 `Text.includes(code)`、不扫 vitest 用例 fullName/title —— 通过用例的
+ * 标题里出现码名（例如回归用例名点名某条不变量）不是违例证据。
+ */
+export function extractRuntimeInvariantCodes(text) {
+  const source = (typeof text === 'string' ? text : '').replace(ANSI_ESCAPE_RE, '');
+  const hit = new Set();
+  for (const line of source.split(/\r?\n/)) {
+    const marker = line.indexOf(ENGINE_INVARIANT_PREFIX);
+    if (marker < 0) continue;
+    const rest = line.slice(marker + ENGINE_INVARIANT_PREFIX.length);
+    for (const code of HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES) {
+      if (hasBoundedToken(rest, code)) hit.add(code);
+    }
+  }
+  for (const code of jsonFieldCodes(source)) hit.add(code);
+  return HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES.filter((code) => hit.has(code));
+}
+
+/** 构造回放子进程的「输出全文」：stdout/stderr + vitest JSON 失败正文 + 用例标题。 */
+function replayOutputText(parsed, output) {
+  const parts = [typeof output === 'string' ? output : ''];
+  for (const file of parsed?.testResults ?? []) {
+    for (const assertion of file.assertionResults ?? []) {
+      if (typeof assertion.fullName === 'string') parts.push(assertion.fullName);
+      if (typeof assertion.title === 'string') parts.push(assertion.title);
+      for (const message of assertion.failureMessages ?? []) {
+        parts.push(typeof message === 'string' ? message : String(message));
+      }
+    }
+  }
+  return parts.join('\n');
+}
+
+function runtimeInvariantFields(text) {
+  const runtimeInvariantViolations = extractRuntimeInvariantCodes(text);
+  return {
+    runtimeInvariantViolations,
+    runtimeBlocking: runtimeInvariantViolations.length > 0,
+  };
+}
+
 const DEFAULT_TIMEOUT_SEC = 600;
 
 export function parseArgs(argv) {
@@ -601,15 +702,18 @@ export function runReplayScenario({
     return {
       status: 'failed',
       error: `子进程无法启动：${err instanceof Error ? err.message : String(err)}`,
+      ...runtimeInvariantFields(''),
     };
   }
   const output = `${result?.stdout ?? ''}\n${result?.stderr ?? ''}`;
   const parsed = readJsonFile(reportPath);
+  const outputText = replayOutputText(parsed, output);
   if (result?.error !== undefined && result.error !== null) {
     return {
       status: 'failed',
       error: firstLine(result.error.message) || '子进程执行失败（可能是超时）',
       output: tail(output),
+      ...runtimeInvariantFields(outputText),
     };
   }
   const exitCode = typeof result?.status === 'number' ? result.status : 1;
@@ -622,6 +726,7 @@ export function runReplayScenario({
         `vitest 退出码 ${exitCode}`,
       exitCode,
       output: tail(output),
+      ...runtimeInvariantFields(outputText),
     };
   }
   if (parsed === undefined) {
@@ -630,6 +735,7 @@ export function runReplayScenario({
       error: `vitest 未产出 JSON 报告（${reportPath}），无法确认驱动结果`,
       exitCode,
       output: tail(output),
+      ...runtimeInvariantFields(outputText),
     };
   }
   const passed = Number(parsed.numPassedTests ?? 0);
@@ -640,6 +746,7 @@ export function runReplayScenario({
       error: failureFirstLine(parsed) || `${failed} 个 replay 用例失败`,
       exitCode,
       output: tail(output),
+      ...runtimeInvariantFields(outputText),
     };
   }
   if (passed === 0) {
@@ -648,9 +755,10 @@ export function runReplayScenario({
       error: `没有匹配到场景 ${scenario} 的 replay 用例（测试被全部跳过，不能算驱动成功）`,
       exitCode,
       output: tail(output),
+      ...runtimeInvariantFields(outputText),
     };
   }
-  return { status: 'ok', passed, failed };
+  return { status: 'ok', passed, failed, ...runtimeInvariantFields(outputText) };
 }
 
 /**
@@ -1156,6 +1264,18 @@ export function acceptStructuralChanges(rows, reason) {
  */
 export function aggregateVerdict(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return 'BLOCKED';
+  // 高确定性运行期不变量与驱动/结构判定解耦：即使 vitest 用例通过（例如某条路径
+  // 只打印未断言），只要输出里带这三条码之一就阻断；ci-only 近似码不在此列。
+  if (
+    rows.some(
+      (row) =>
+        row?.runtimeBlocking === true ||
+        (Array.isArray(row?.runtimeInvariantViolations) &&
+          row.runtimeInvariantViolations.some((code) => BLOCKING_INVARIANT_SET.has(code))),
+    )
+  ) {
+    return 'BLOCKED';
+  }
   if (rows.some((row) => row.drive !== 'ok')) return 'BLOCKED';
   const structures = rows.map((row) => row.structural).filter(Boolean);
   if (structures.length !== rows.length) return 'BLOCKED';
@@ -1239,6 +1359,10 @@ export function evaluateCandidate(args, io = {}) {
         ...(drive.error === undefined ? {} : { error: drive.error }),
         ...(drive.dryRun === true ? { dryRun: true } : {}),
         ...(drive.passed === undefined ? {} : { passed: drive.passed }),
+        runtimeInvariantViolations: Array.isArray(drive.runtimeInvariantViolations)
+          ? [...drive.runtimeInvariantViolations]
+          : [],
+        runtimeBlocking: drive.runtimeBlocking === true,
         structural,
       });
       const structuralLabel =
@@ -1327,6 +1451,10 @@ export function evaluateCandidate(args, io = {}) {
     overall: {
       verdict,
       driveFailed: rows.some((row) => row.drive !== 'ok'),
+      runtimeInvariantViolations: [
+        ...new Set(rows.flatMap((row) => row.runtimeInvariantViolations ?? [])),
+      ],
+      runtimeBlocking: rows.some((row) => row.runtimeBlocking === true),
       structuralBlocking: rows.some(
         (row) =>
           row.structural?.error !== undefined ||
@@ -1381,6 +1509,12 @@ export function formatMarkdown(report) {
     '- 结构层：基线 wire vs 候选 wire（`buildReport`，只比结构）',
     '- expected：**未重算**（候选根 refresh 被 `assertRecordAllowed` 拒绝，只允许基线根显式授权）',
     `- 总判定：**${report.overall.verdict}**`,
+    `- runtimeInvariantViolations：${
+      report.overall.runtimeInvariantViolations?.length
+        ? report.overall.runtimeInvariantViolations.join(', ')
+        : '（无）'
+    }`,
+    `- runtimeBlocking：${report.overall.runtimeBlocking === true ? 'true' : 'false'}`,
     ...(report.acceptStructuralChange === undefined
       ? []
       : [
@@ -1388,8 +1522,8 @@ export function formatMarkdown(report) {
           `  · 接受场景：${report.acceptStructuralChange.scenarios.join(', ')}（结构差异计数不变，仅降级为 REVIEW）`,
         ]),
     '',
-    '| 场景 | drive | 结构 | 新增 | 删除 | 类型变化 | 疑似搬家 | label 变化 | 结构判定 |',
-    '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
+    '| 场景 | drive | 结构 | 新增 | 删除 | 类型变化 | 疑似搬家 | label 变化 | 结构判定 | runtimeInvariantViolations | runtimeBlocking |',
+    '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
   ];
   for (const row of report.scenarios) {
     const summary = row.structural?.summary;
@@ -1403,6 +1537,8 @@ export function formatMarkdown(report) {
         row.structural?.accepted === undefined
           ? (row.structural?.verdict ?? (row.structural?.skipped === true ? 'skipped' : 'error'))
           : `${String(row.structural?.verdict)}（已人工审阅接受）`
+      } | ${row.runtimeInvariantViolations?.length ? row.runtimeInvariantViolations.join(', ') : '（无）'} | ${
+        row.runtimeBlocking === true ? 'true' : 'false'
       } |`,
     );
   }
@@ -1415,6 +1551,18 @@ export function formatMarkdown(report) {
     }
     if (row.structural?.skipped === true) {
       lines.push('', `> ${row.scenario}：${row.structural.reason}（基线缺失，证据不完整，总判定阻断为 BLOCKED）`);
+    }
+  }
+  const invariantRows = report.scenarios.filter(
+    (row) => (row.runtimeInvariantViolations?.length ?? 0) > 0,
+  );
+  if (invariantRows.length > 0) {
+    lines.push('', '## 运行期不变量命中', '');
+    for (const row of invariantRows) {
+      lines.push(
+        `- ${row.scenario}：${row.runtimeInvariantViolations.join(', ')}` +
+          `${row.runtimeBlocking === true ? '（runtimeBlocking=true）' : ''}`,
+      );
     }
   }
   lines.push(...formatExpectedDiffMarkdown(report.expectedDiff));
@@ -1493,12 +1641,24 @@ export function runSelftest() {
       'dry-run 应把装配成功标为 ok',
     );
     assert(report.overall.verdict === 'PASS', '同结构夹具 dry-run 应 PASS');
+    assert(
+      report.scenarios.every(
+        (row) => Array.isArray(row.runtimeInvariantViolations) && row.runtimeBlocking === false,
+      ),
+      'dry-run rows 必须携带空 runtimeInvariantViolations / runtimeBlocking=false',
+    );
+    assert(
+      report.overall.runtimeBlocking === false &&
+        Array.isArray(report.overall.runtimeInvariantViolations) &&
+        report.overall.runtimeInvariantViolations.length === 0,
+      'overall 必须明示 runtimeInvariantViolations / runtimeBlocking',
+    );
     assert(report.expectedRecomputed === false, 'must 明确 expected 未重算');
     assert(existsSync(join(temp, 'out', 'report.md')), '报告 md 未落盘');
-    assert(
-      readFileSync(join(temp, 'out', 'report.md'), 'utf8').includes('expected：**未重算**'),
-      '报告必须写明 expected 未重算',
-    );
+    const dryRunMarkdown = readFileSync(join(temp, 'out', 'report.md'), 'utf8');
+    assert(dryRunMarkdown.includes('expected：**未重算**'), '报告必须写明 expected 未重算');
+    assert(dryRunMarkdown.includes('runtimeInvariantViolations'), '报告 Markdown 必须明示 runtimeInvariantViolations');
+    assert(dryRunMarkdown.includes('runtimeBlocking'), '报告 Markdown 必须明示 runtimeBlocking');
 
     // 3) 不存在的 replay 测试文件必须报错，而不是静默成功。
     rejected = false;
@@ -1887,6 +2047,207 @@ export function runSelftest() {
       readFileSync(join(temp, 'out-flat', 'report.md'), 'utf8').includes('## Staging Expected Diff'),
       'report.md 应渲染 Staging Expected Diff',
     );
+
+    // 10) 高确定性运行期不变量（G1 三码）：
+    //   · 每条码单独出现都必须 BLOCKED（数组/布尔/runtimeBlocking 三种携带方式）；
+    //   · foreground（ci-only）与 interaction-resolve-unknown 绝不阻断；
+    //   · 普通输出 / 通过用例标题不得误报；
+    //   · 走**真实** runReplayScenario（假子进程产出 vitest JSON）证明「从输出提取」，
+    //     不是只测纯函数；
+    //   · 真实 TurnInvariantMonitor → `[engine-invariant]` 输出 → 提取 → BLOCKED 的
+    //     端到端自检在 `test/conformance/invariantMonitor.test.ts`（本 mjs 无法 import
+    //     TS 生产模块，故不在本进程内手写 stdout 冒充真实 monitor）。
+    const passStructure = {
+      verdict: 'PASS',
+      skipped: false,
+      summary: { structural: 0 },
+      affectedFrames: [],
+      affectedPaths: [],
+    };
+    const cleanRow = (extra = {}) => ({
+      drive: 'ok',
+      structural: passStructure,
+      runtimeInvariantViolations: [],
+      runtimeBlocking: false,
+      ...extra,
+    });
+    assert(cleanRow() && aggregateVerdict([cleanRow()]) === 'PASS', '无运行期码应 PASS');
+    assert(
+      HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES.length === 3 &&
+        HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES.every((code) => BLOCKING_INVARIANT_SET.has(code)),
+      '高确定性阻断集合必须恰好是 G1 三条 runtime 码',
+    );
+    assert(
+      NON_BLOCKING_INVARIANT_CODES.includes('permission.foreground-unsettled-at-turn-end') &&
+        NON_BLOCKING_INVARIANT_CODES.includes('interaction-resolve-unknown'),
+      '非阻断集合必须显式登记 foreground(ci-only) 与 interaction-resolve-unknown',
+    );
+    for (const code of HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES) {
+      assert(
+        extractRuntimeInvariantCodes(`[engine-invariant] ${code} {"sessionId":"s1"}`).includes(code),
+        `[engine-invariant] 前缀必须命中 ${code}`,
+      );
+      assert(
+        extractRuntimeInvariantCodes(JSON.stringify({ runtimeInvariantViolations: [code] })).includes(
+          code,
+        ),
+        `runtimeInvariantViolations JSON 字段必须命中 ${code}`,
+      );
+      // 前后缀反例：只有完整 token 才算，不能被近似字符串误伤。
+      for (const decoy of [`xx${code}`, `${code}xx`, `${code}-extra`, `v2.${code}`]) {
+        assert(
+          extractRuntimeInvariantCodes(`[engine-invariant] ${decoy}`).length === 0,
+          `近似 token ${decoy} 不得命中 ${code}`,
+        );
+      }
+      assert(
+        extractRuntimeInvariantCodes(`noise ${code} noise`).length === 0,
+        `无结构化边界的裸正文不得命中 ${code}`,
+      );
+      assert(
+        aggregateVerdict([cleanRow({ runtimeInvariantViolations: [code], runtimeBlocking: true })]) ===
+          'BLOCKED',
+        `${code}（runtimeBlocking=true）必须阻断`,
+      );
+      assert(
+        aggregateVerdict([cleanRow({ runtimeInvariantViolations: [code] })]) === 'BLOCKED',
+        `${code} 即使布尔未置也必须阻断`,
+      );
+    }
+    for (const code of NON_BLOCKING_INVARIANT_CODES) {
+      assert(
+        extractRuntimeInvariantCodes(`[engine-invariant] ${code}`).length === 0,
+        `非阻断码 ${code} 不得进入阻断提取（前缀通道）`,
+      );
+      assert(
+        extractRuntimeInvariantCodes(JSON.stringify({ runtimeInvariantViolations: [code] })).length ===
+          0,
+        `非阻断码 ${code} 不得进入阻断提取（JSON 通道）`,
+      );
+      assert(
+        aggregateVerdict([cleanRow({ runtimeInvariantViolations: [code] })]) === 'PASS',
+        `非阻断码 ${code} 不得把总判定拉成 BLOCKED`,
+      );
+    }
+    assert(
+      extractRuntimeInvariantCodes(
+        'PASS basic-turn interaction resolution ok; permission request resolved normally',
+      ).length === 0,
+      '普通输出不得误报',
+    );
+    assert(
+      extractRuntimeInvariantCodes('PASS kimi > permission.blocking-mismatch 回归用例').length === 0,
+      '通过用例标题/fullName 里的码名不是违例证据',
+    );
+
+    const invariantWorkRoot = join(temp, 'invariant-work');
+    mkdirSync(invariantWorkRoot, { recursive: true });
+    const invariantVitest = join(temp, 'fake-vitest-invariant.mjs');
+    writeFileSync(invariantVitest, '// fake vitest\n');
+    const stagedInvariant = join(temp, 'staged-invariant');
+    const fakeReplaySpawn =
+      ({ stdout = '', status = 0, report } = {}) =>
+      (_cmd, argv) => {
+        const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+        writeFileSync(
+          outArg,
+          JSON.stringify(report ?? { numPassedTests: 1, numFailedTests: 0 }),
+        );
+        return { status, stdout, stderr: '' };
+      };
+    const runInvariantReplay = (spawn) =>
+      runReplayScenario({
+        scenario: 'basic-turn',
+        testFile: invariantVitest,
+        vitestEntry: invariantVitest,
+        stagedRoot: stagedInvariant,
+        workRoot: invariantWorkRoot,
+        timeoutSec: 1,
+        spawn,
+        mode: 'eval',
+      });
+    for (const code of HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES) {
+      const run = runInvariantReplay(fakeReplaySpawn({ stdout: `[engine-invariant] ${code}` }));
+      assert(run.status === 'ok', `${code} 的输出提取不应改变驱动状态`);
+      assert(run.runtimeBlocking === true, `${code} 必须随 row 标记 runtimeBlocking`);
+      assert(run.runtimeInvariantViolations.includes(code), `${code} 必须随 row 返回`);
+      assert(
+        aggregateVerdict([cleanRow({ ...run, drive: run.status })]) === 'BLOCKED',
+        `${code} 通过真实 runReplayScenario 提取后必须阻断`,
+      );
+    }
+    const foregroundRun = runInvariantReplay(
+      fakeReplaySpawn({
+        stdout:
+          '[engine-invariant] permission.foreground-unsettled-at-turn-end / interaction-resolve-unknown',
+      }),
+    );
+    assert(foregroundRun.status === 'ok', 'foreground / resolve-unknown 不应改变驱动状态');
+    assert(foregroundRun.runtimeBlocking === false, 'foreground / resolve-unknown 不得阻断');
+    assert(
+      foregroundRun.runtimeInvariantViolations.length === 0,
+      'foreground / resolve-unknown 不得进入 runtimeInvariantViolations',
+    );
+    assert(
+      aggregateVerdict([cleanRow({ ...foregroundRun, drive: foregroundRun.status })]) === 'PASS',
+      'foreground / resolve-unknown 的 row 必须 PASS',
+    );
+    const ordinaryRun = runInvariantReplay(
+      fakeReplaySpawn({ stdout: 'PASS: adapter replay completed; no invariant output' }),
+    );
+    assert(ordinaryRun.runtimeBlocking === false, '普通输出不得误报 runtimeBlocking');
+    // 通过用例的 fullName/title 里出现码名（回归用例命名）不是违例证据。
+    const titleOnlyRun = runInvariantReplay(
+      fakeReplaySpawn({
+        report: {
+          numPassedTests: 1,
+          numFailedTests: 0,
+          testResults: [
+            {
+              assertionResults: [
+                {
+                  status: 'passed',
+                  fullName: 'kimi 回放 > permission.blocking-mismatch 回归用例',
+                  title: 'permission.blocking-mismatch 回归用例',
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    assert(
+      titleOnlyRun.runtimeBlocking === false &&
+        titleOnlyRun.runtimeInvariantViolations.length === 0,
+      '通过用例标题里的码名不得被当成运行期违例',
+    );
+    const failedReport = {
+      numPassedTests: 0,
+      numFailedTests: 1,
+      testResults: [
+        {
+          assertionResults: [
+            {
+              status: 'failed',
+              fullName: 'kimi 录制回放：approval > 真实 adapter 回放',
+              title: '真实 adapter 回放',
+              failureMessages: [
+                'AssertionError: {"runtimeInvariantViolations":["permission.blocking-mismatch"]}',
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const failedRun = runInvariantReplay(
+      fakeReplaySpawn({ status: 1, report: failedReport }),
+    );
+    assert(failedRun.status === 'failed', '失败回放必须保持 failed');
+    assert(
+      failedRun.runtimeInvariantViolations.includes('permission.blocking-mismatch'),
+      '必须从 vitest 失败正文里提取运行期码',
+    );
+    assert(failedRun.runtimeBlocking === true, '失败正文里的运行期码必须标 runtimeBlocking');
     return true;
   } finally {
     rmSync(temp, { recursive: true, force: true });

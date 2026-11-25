@@ -37,11 +37,44 @@ const PI_COMPACT_FILLER = Array.from(
 const COMMAND_CATALOG_RECORDED_ENGINES = new Set(['opencode', 'omp', 'dsh', 'pi']);
 
 /**
+ * 作答时机（声明式）：默认 immediate 保持既有场景行为。
+ *   · immediate        —— 收到 permission.request 后微任务作答（原行为）；
+ *   · after-tool-end   —— 等对应 tool.upsert 终态才作答；工具已先结束时，pending 到达即答；
+ *   · after-turn-end   —— 等该请求所属 turn.ended 才作答；回合已先结束时，pending 到达即答。
+ * 非 immediate 一律只在真实生命周期检查点触发，绝不「微任务恒秒答」。
+ */
+const ANSWER_TIMINGS = new Set(['immediate', 'after-tool-end', 'after-turn-end']);
+
+function normalizeAnswerTiming(value) {
+  return typeof value === 'string' && ANSWER_TIMINGS.has(value) ? value : undefined;
+}
+
+/** 显式 options > scenario 定义（options/extras/顶层）> 默认 immediate。 */
+function resolveAnswerTiming(scenario, options) {
+  const definition = getScenarioDefinitions()[scenario];
+  const candidates = [
+    options?.answerTiming,
+    options?.options?.answerTiming,
+    options?.extras?.answerTiming,
+    definition?.answerTiming,
+    definition?.options?.answerTiming,
+    definition?.extras?.answerTiming,
+  ];
+  for (const candidate of candidates) {
+    const timing = normalizeAnswerTiming(candidate);
+    if (timing !== undefined) return timing;
+  }
+  return 'immediate';
+}
+
+/**
  * 场景观察器：三引擎共用的事件断言台账 + 自动作答。
  * 只消费公开 EngineEvent；自动作答只调公开 `answerPermission`，不碰适配器私有态。
  */
-export function createScenarioObserver(scenario, engine) {
+export function createScenarioObserver(scenario, engine, options = {}) {
   const TERMINAL_BG_STATUSES = new Set(['completed', 'failed', 'canceled', 'lost']);
+  const TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'canceled']);
+  const answerTiming = resolveAnswerTiming(scenario, options);
   /**
    * 是否接受 `session.meta.patch.engineSessionId` 作为会话锚点兜底。
    *
@@ -96,8 +129,25 @@ export function createScenarioObserver(scenario, engine) {
     forked: undefined,
     freeTextNotes: [],
     choiceQuestionCards: 0,
+    answerTiming,
   };
   const answered = new Set();
+  /** 已到 permission.request、但按 answerTiming 尚未到检查点的请求（只答一次）。 */
+  const deferredAnswers = new Map();
+  /** 已终态的工具卡 id：Order B（tool_call ended 先到）在 pending 到达时据此立即放行。 */
+  const terminalToolCallIds = new Set();
+  /** 已结束的回合 id：after-turn-end 的补答判据。 */
+  const endedTurnIds = new Set();
+  const rememberBounded = (set, id) => {
+    if (id === undefined || id === null) return;
+    set.delete(id);
+    set.add(id);
+    while (set.size > 256) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  };
   const activeBgTaskIds = new Set();
   let answerer;
   let waiters = [];
@@ -128,6 +178,25 @@ export function createScenarioObserver(scenario, engine) {
     for (const waiter of waiters.splice(0)) {
       clearTimeout(waiter.timer);
       waiter.resolve();
+    }
+  };
+  /** 只答一次：登记在 answered，微任务里调公开 answerPermission（不抢在登记完成之前）。 */
+  const scheduleAnswer = (event) => {
+    if (answered.has(event.requestId)) return;
+    answered.add(event.requestId);
+    queueMicrotask(() => {
+      try {
+        answerer?.(event);
+      } catch (err) {
+        report.answerErrors.push(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  };
+  const flushDeferredAnswers = (predicate) => {
+    for (const [requestId, event] of [...deferredAnswers]) {
+      if (!predicate(event)) continue;
+      deferredAnswers.delete(requestId);
+      scheduleAnswer(event);
     }
   };
   const emit = (event) => {
@@ -181,17 +250,25 @@ export function createScenarioObserver(scenario, engine) {
           }
         } else report.approvals += 1;
         markActivity();
-        if (!answered.has(event.requestId)) {
-          answered.add(event.requestId);
+        if (!answered.has(event.requestId) && !deferredAnswers.has(event.requestId)) {
           // 必须异步作答：适配器通常在 emit(permission.request) 之后才 pause 看门狗/
           // 完成挂起登记；同步回调会把先 resume 再 pause 的顺序倒过来。
-          queueMicrotask(() => {
-            try {
-              answerer?.(event);
-            } catch (err) {
-              report.answerErrors.push(err instanceof Error ? err : new Error(String(err)));
-            }
-          });
+          // 非 immediate 只延迟 background:true 的提问并等待真实检查点：Order B（工具先结束）
+          // 命中已终态工具即答，其余挂起等待 tool.upsert 终态 / turn.ended；普通前台审批立即答。
+          const toolAlreadyEnded =
+            typeof event.toolCallId === 'string' && terminalToolCallIds.has(event.toolCallId);
+          const turnAlreadyEnded = endedTurnIds.has(event.turnId);
+          if (
+            answerTiming === 'immediate' ||
+            event.isQuestion !== true ||
+            event.background !== true ||
+            (answerTiming === 'after-tool-end' && toolAlreadyEnded) ||
+            (answerTiming === 'after-turn-end' && turnAlreadyEnded)
+          ) {
+            scheduleAnswer(event);
+          } else {
+            deferredAnswers.set(event.requestId, event);
+          }
         }
         break;
       }
@@ -212,6 +289,12 @@ export function createScenarioObserver(scenario, engine) {
           report.planOutput = true;
         }
         markActivity();
+        if (typeof event.toolCallId === 'string' && TERMINAL_TOOL_STATUSES.has(event.status)) {
+          rememberBounded(terminalToolCallIds, event.toolCallId);
+          if (answerTiming === 'after-tool-end') {
+            flushDeferredAnswers((pending) => pending.toolCallId === event.toolCallId);
+          }
+        }
         break;
       }
       case 'plan.update': {
@@ -264,6 +347,14 @@ export function createScenarioObserver(scenario, engine) {
         if (event.stopReason === 'cancelled') report.cancelled += 1;
         if (event.stopReason === 'interrupted') report.interrupted += 1;
         report.backgroundOpenCount = activeBgTaskIds.size;
+        rememberBounded(endedTurnIds, event.turnId);
+        // after-turn-end：本回合的挂起作答在真实 turn.ended 检查点统一放行；
+        // after-tool-end：工具从未给终态（如审批被回合收掉）也在这里兜底放行。
+        if (answerTiming === 'after-turn-end') {
+          flushDeferredAnswers((pending) => pending.turnId === event.turnId);
+        } else if (answerTiming === 'after-tool-end') {
+          flushDeferredAnswers((pending) => pending.turnId === event.turnId);
+        }
         if (event.usage && typeof event.usage === 'object') {
           const inp = Number(event.usage.inputTokens ?? 0);
           const out = Number(event.usage.outputTokens ?? 0);
@@ -296,6 +387,12 @@ export function createScenarioObserver(scenario, engine) {
   return {
     emit,
     report,
+    /** 本次观察器声明的作答时机（回放/录制断言用）。 */
+    answerTiming,
+    /** 尚未到检查点的挂起作答数（0 = 所有 permission.request 都已放行）。 */
+    pendingAnswerCount() {
+      return deferredAnswers.size;
+    },
     setAnswerer(fn) {
       answerer = fn;
     },
@@ -1516,10 +1613,3 @@ export async function prepareScenario(adapter, args, observer) {
 
 /** 探针里「档位随 prompt 下发、无 setThinkingLevel facet」的引擎（与能力面 thinkingTier 声明同源）。 */
 const CAPABILITY_PROBE_THINKING_ENGINES = new Set(['omp', 'antigravity']);
-
-/**
- * goal RPC 在**当前实测版本**不应答的引擎：omp 18.22.0 的 `goal` 控制帧无回包
- * （conformance anchor 用的是假传输，不能证明活引擎）。跳过 setGoal，避免整份
- * 探针被一条可选通道挂死；该面维持缺口，不以假证据充数。
- */
-const CAPABILITY_PROBE_SKIP_GOAL = new Set([]);
