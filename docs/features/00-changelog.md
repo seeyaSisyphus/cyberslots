@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-26 追加（赛马动作按钮顺序双端统一 —— 配置/辅助在前 · 暂停/重试/中止居后 · 放大或关闭收口最右，详见 [index.md](index.md) 同日条目与 [04-features/04-20-model-racing.md](04-features/04-20-model-racing.md) 末节 · 契约 687）**：用户附手机端赛马页与执行卡截图指出「**赛马顶部是先调整选手够暂停，执行卡里是先暂停后调整选手，这个按钮顺序应该统一规则**」。
+> - **① 判据：功能设计收口** —— 同一组「暂停/停止」与「调整角色」在两类角色区各排一套：赛马页顶栏与桌面泳道头 / 审计卡头为「辅助 → 调整 → 暂停 → 放大」，手机角色卡底栏却是「暂停 → 重试 → 调整 → 放大」；同一交互只给其中一类入口规划过顺序，属「两处行为设计不一致，收口对齐」，不是实现与设计不符的纯 bug。
+> - **② 统一三段序** —— 动作按钮簇恒为：**配置/辅助（`💬` 补充指令 → 剔除 / 外跳等辅助 → `SlidersHorizontal` 调整角色）→ 启停控制（停止或重试，互斥同占一位；停止仍是 3 秒武装二段确认）→ 视图收口（`Maximize2` 放大 / `X` 关闭贴最右）**。
+> - **③ 落地** —— 手机 `RaceStageReview.tsx` 角色卡底栏改「调整 → 重试 → 停止 → 放大」；`RaceLaneSheet.tsx` 抽屉头改「补充指令 → 调整 → 重试 → 停止 → 关闭」；桌面 `RaceLane.tsx` 泳道头与 `RaceView.tsx` 审计卡头为「追加指令 → 辅助项 → 调整 → 停止/重试 → 放大」；赛马页顶栏「调整整场角色」保持在中止左侧（契约 94 例外不变）。
+> - **④ 验证与待实测** —— 定向 `npx vitest run src/renderer/src/components/race/RaceLane.test.tsx src/renderer/src/components/race/RaceView.auditCard.test.tsx mobile/src/components/RaceLaneSheet.test.tsx` → **3 文件 / 79 例全绿**，`npx vitest run mobile/src/pages/RacePage.test.tsx -t "动作按钮顺序统一"` → **1 例通过**；按契约 417 **未跑全量**。**待用户实测**：双端赛马角色卡、执行过程抽屉、泳道头与审计卡头均为「先调整、后暂停/重试、放大或关闭最右」。
+> - **行为口诀**：**「同簇按钮只有一个顺序 —— 先配置、再启停、视图贴最右」**。
+>
+> 最后更新：2026-11-26（**赛马动作按钮顺序双端统一** —— 手机角色卡底栏改「调整 → 重试 → 停止 → 放大」、执行过程抽屉头改「补充指令 → 调整 → 重试 → 停止 → 关闭」，桌面泳道头与审计卡头同序收口；契约 687 新增；定向 3 文件 79 例 + RacePage 顺序 1 例全绿，按契约 417 未跑全量，双端真机顺序待用户实测）
+
 > 🆕 **2026-11-26 追加（桌面流式输出卡顿根治 —— 信封序号连续性检查前置于合批 · 合批携带 `seqStart..seq` 完整区间且只合严格相邻帧 · 根除「正常合批被误判丢帧 → 反复强制重水合」死循环，详见 [index.md](index.md) 同日条目与 [04-features/04-355-engine-arch-v2-canonical-ir-and-coordinators.md](04-features/04-355-engine-arch-v2-canonical-ir-and-coordinators.md) §八 · 契约 686）**：用户报 Windows 上「流式输出时界面严重卡顿，输入、滚动明显卡顿，而其他软件正常」，附现场采样（整机 CPU 23.9% / 内存 61.4%，渲染进程私有内存 ~952 MB、CPU 8.2% ≈ 12 逻辑核吃满 1 核）与 `renderer-2026-11-25.jsonl` 里每 1–2 秒一次的 `desktop envelope seq gap; resyncing session`（11-24 全天 36,183 次），要求核实并修复。
 > - **① 判据：功能设计遗漏收口（非纯代码 bug）** —— 主进程 16 ms 合批给每条 `text.delta` / `thinking.delta` 各盖一个严格递增 `seq` 后整批下发，渲染层却在**序号检查之前**先合批，而合批只保留末条 `seq` ⇒ 中间序号被吞，与 2026-11-16 引入的严格 `cursor.seq + 1` 缺口判据结构性冲突（「合批降派发」与「乱序缓冲 + 缺口恢复」属同一交互两条路径只规划了其中一条）⇒ 流式期稳定进入「合批 → 假 gap → 50 ms 缓冲 → 强制 `hydrateSession(force)` + `sessionList()` → 下一批再合批」死循环。
 > - **② 序检前置与批量入口（`desktopEventProjector.ts`）** —— 新增 `applyDesktopEnvelopeBatch`：原始批次逐条分类（`stale` 丢弃 / 真 `gap` 原始单帧入 `gapBuffers` / `contiguous` 收进就绪队列并排空缓冲中已连续帧），**只对已确认有序的就绪帧**合批后归约；`applyDesktopEnvelope` 退化为单条委托，`flushGapRecovery` 排空也按「同 `set`/`get`/`host` 连续簇」合批；缓冲改按 `(seqStart, seq)` 去重、先按 `seqStart` 再按 `seq` 排序，排空只认 `headStart === cur.seq + 1` 并推进到区间末端，游标推进改为只前进不后退。

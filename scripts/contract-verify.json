@@ -3287,6 +3287,22 @@
         "src/shared/envelopeSequence.ts",
         "src/renderer/src/store/chatStoreCatalogInit.ts"
       ]
+    },
+    "687": {
+      "kind": "visual",
+      "verify": [
+        "mobile/src/pages/RacePage.test.tsx",
+        "src/renderer/src/components/race/RaceLane.test.tsx",
+        "src/renderer/src/components/race/RaceView.auditCard.test.tsx",
+        "mobile/src/components/RaceLaneSheet.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/RaceStageReview.tsx",
+        "mobile/src/components/RaceLaneSheet.tsx",
+        "mobile/src/pages/RacePage.tsx",
+        "src/renderer/src/components/race/RaceLane.tsx",
+        "src/renderer/src/components/race/RaceView.tsx"
+      ]
     }
   }
 }
