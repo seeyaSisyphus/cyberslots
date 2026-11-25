@@ -49,4 +49,12 @@ export const ANTIGRAVITY_MANIFEST = {
   slashPolicy: { commandSeparator: '/' },
   cliPlanReading: (snap) => ({ version: snap.antigravity.version, installed: snap.antigravity.installed }),
   availableInSnapshot: (snap) => snap.antigravity?.installed ?? false,
+  onboarding: {
+    loginCmd: 'agy',
+    configHint: '~/.gemini',
+    readStatus: (snap) => {
+      const a = snap.antigravity;
+      return { status: a?.installed ? 'ready' : 'missing', version: a?.version };
+    },
+  },
 } as const satisfies EngineManifest<'antigravity'>;

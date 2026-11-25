@@ -569,3 +569,64 @@ describe('NewSessionView 引擎胶囊材质与选中态', () => {
     expect(iconBox?.className).toContain('border-line/80');
   });
 });
+
+describe('NewSessionView 新手软着陆与引导直达', () => {
+  it('零历史会话时显示 3 步快速上手卡，并支持一键打开赛马、远控设置与不再提示关闭', async () => {
+    const openSettings = vi.fn();
+    useChatStore.setState({
+      sessions: [],
+      openSettings,
+    });
+    const { container } = await mount();
+
+    const starter = container.querySelector('[data-testid="new-session-starter-card"]');
+    expect(starter).not.toBeNull();
+    expect(starter!.textContent).toContain('快速上手');
+    expect(starter!.textContent).toContain('手机 PWA 远控');
+
+    const remoteBtn = Array.from(starter!.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('手机 PWA 远控'),
+    );
+    expect(remoteBtn).toBeTruthy();
+    await act(async () => {
+      remoteBtn!.click();
+    });
+    expect(openSettings).toHaveBeenCalledWith({ category: 'tool-remote' });
+
+    const dismissBtn = Array.from(starter!.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('不再提示'),
+    );
+    expect(dismissBtn).toBeTruthy();
+    await act(async () => {
+      dismissBtn!.click();
+    });
+    expect(localStorage.getItem('cyberslots:onboarding-starter-dismissed')).toBe('true');
+    expect(container.querySelector('[data-testid="new-session-starter-card"]')).toBeNull();
+  });
+
+  it('收到 newSessionPickFolderNonce 信号时自动拉起目录选择器并消费信号', async () => {
+    const dialogPickFolder = vi.fn().mockResolvedValue(null);
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      worktreeInspect: vi.fn().mockResolvedValue({ available: true, nonGitFolders: [] }),
+      dialogPickFolder,
+    };
+    const clearNewSessionPickFolder = vi.fn(() => {
+      useChatStore.setState({ newSessionPickFolderNonce: 0 });
+    });
+    useChatStore.setState({
+      sessions: [],
+      settings: {
+        workspaces: [],
+        engineOrder: ['codex', 'kimi'],
+        language: 'zh',
+        folderPickerMode: 'native',
+      } as unknown as AppSettings,
+      newSessionPickFolderNonce: 1,
+      clearNewSessionPickFolder,
+    });
+
+    await mount();
+    expect(clearNewSessionPickFolder).toHaveBeenCalledTimes(1);
+    expect(dialogPickFolder).toHaveBeenCalledTimes(1);
+  });
+});

@@ -74,6 +74,7 @@ import { BackgroundRail, useBackgroundRailData } from './BackgroundRail';
 import { anyRailSlotActive, RailStack, type RailSlot } from './RailStack';
 import { buildDesktopRailSlots } from '@shared/topRailsRegistry';
 import { QueuePanel } from './QueuePanel';
+import OnboardingTipBanner from './onboarding/OnboardingTipBanner';
 import {
   composerPlaceholderText,
   EFFORT_LABEL_KEYS,
@@ -119,6 +120,7 @@ export { GoalBar, PlanToggle };
 export default function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
+  const isFirstSessionOnboarding = useChatStore((s) => s.sessions.length <= 1);
   // 已归档会话是只读查看态：输入/发送/回退全部冻结，仅允许阅读与复制。
   const archived = !!meta?.archived;
   // 有序草稿快照（胶囊位置）与「已恢复」门闩：草稿 state/附件/卸载写回走共享
@@ -560,6 +562,14 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               {ENGINE_LABELS[meta.engine]} · {t('mcpToolUnsupported')}
             </div>
           )}
+
+          <OnboardingTipBanner
+            storageKey="cyberslots:composer-tip-dismissed"
+            text={t('onboardingTipComposer')}
+            visible={!archived && isFirstSessionOnboarding}
+            className="mx-3 mb-1"
+            testId="composer-onboarding-tip"
+          />
 
           <div className={`flex items-center gap-1.5 ${COMPOSER_BAR_PL} pr-2 pb-2 ${archived ? 'pointer-events-none opacity-60' : ''}`}>
             <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} />

@@ -40,6 +40,7 @@ import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { IconButton } from '../IconButton';
 import OverlaySurface from '../OverlaySurface';
+import OnboardingTipBanner from '../onboarding/OnboardingTipBanner';
 
 interface RoleDraft {
   engine: EngineId;
@@ -251,6 +252,13 @@ export default function RaceSetup(): JSX.Element | null {
             <X size={16} />
           </button>
         </div>
+
+        <OnboardingTipBanner
+          storageKey="cyberslots:race-tip-dismissed"
+          text={t('onboardingTipRace')}
+          className="mb-3"
+          testId="race-setup-onboarding-tip"
+        />
 
         <div
           onDrop={onDrop}

@@ -47,4 +47,12 @@ export const DSH_MANIFEST = {
   slashPolicy: { commandSeparator: '/' },
   cliPlanReading: (snap) => ({ version: snap.dsh?.version, installed: snap.dsh?.installed }),
   availableInSnapshot: (snap) => snap.dsh?.installed ?? false,
+  onboarding: {
+    installCmd: 'npm i -g @deepseek-ai/dsh',
+    configHint: '~/.dsh',
+    readStatus: (snap) => {
+      const d = snap.dsh;
+      return { status: d?.installed ? 'ready' : 'missing', version: d?.version };
+    },
+  },
 } as const satisfies EngineManifest<'dsh'>;

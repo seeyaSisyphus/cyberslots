@@ -62,4 +62,16 @@ export const OMP_MANIFEST = {
     installed: snap['omp'].installed ? true : undefined,
   }),
   availableInSnapshot: (snap) => snap['omp']?.installed ?? false,
+  onboarding: {
+    installCmd: 'npm i -g @oh-my-pi/pi-coding-agent',
+    win32InstallCmd: 'irm https://omp.sh/install.ps1 | iex',
+    loginCmd: 'omp',
+    configHint: '~/.omp/agent',
+    readStatus: (snap) => {
+      const o = snap['omp'];
+      if (!o?.installed) return { status: 'missing', version: o?.version };
+      if (o.configExists === false) return { status: 'needs-auth', version: o.version };
+      return { status: 'ready', version: o.version };
+    },
+  },
 } as const satisfies EngineManifest<'omp'>;

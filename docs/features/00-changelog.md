@@ -1,5 +1,17 @@
 # 更新记录
 
+> 🆕 **2026-11-26 追加（新用户引导两阶段自适应重构 —— 引擎三态真源 · 首屏语言/主题快切 · 快路径/手风琴双分支 · 落地页三步快上手 · 三条就地微提示，详见 [index.md](index.md) 同日条目与 [04-features/04-48-onboarding.md](04-features/04-48-onboarding.md) 的同名小节）**：用户问「新用户引导该怎么设计」并确定「状态分流 + 可点击自救 + 场景按需披露」三层结构，随后拍板实施方案。
+> - **① 判据：功能设计遗漏（三处）** —— 首启引导只按 `engineAvailability` 布尔渲染 8 行状态表（装了 CLI 未登录 / 没配 Key 同样显示「已就绪」，「未检测到」的行不给安装与登录命令）；欢迎层一张静态弹窗给所有人（已有 CLI 的开发者也得先读完清单与四张卡，语言 / 主题还要先进设置页）；赛马 / 手机远控 / 内置浏览器 / Worktree 只在欢迎层留一行静态小字，落地页与功能入口零引导。
+> - **② 三态真源** —— `EngineManifest.onboarding: EngineOnboardingSpec`（`installCmd` / `win32InstallCmd` / `loginCmd` / `configHint` / `readStatus`）八家引擎逐家声明、编译期穷尽；`src/shared/onboarding.ts` 的 `resolveOnboardingInstallCmd` / `resolveOnboardingEngineState` / `summarizeOnboardingEngines` 派生 `checking` / `ready` / `needs-auth` / `missing`，可用引擎不误降级、探测未返回时 `anyUsable` 兜底。判据读各家只读快照（codex `authMode` / kimi `providers[].hasKey` / claude `loggedIn` / omp `configExists`，其余 `installed`）。
+> - **③ 欢迎层** —— 顶部语言 + 主题胶囊即时生效；`adaptive` 双分支：≥1 就绪走快路径（就绪徽章条 + 待登录行 + 「查看另外 N 个未检测到引擎」折叠抽屉，主 CTA「选择项目目录开始」+「进入工作台」）；0 就绪走完整手风琴（ready → needs-auth → missing），主 CTA「仍要继续」不锁死。
+> - **④ 行内自救** —— 展开行给安装命令（Windows 走 `win32InstallCmd`，无命令时说明由 CLI 安装包 / PATH 提供）、登录/初始化命令（均可一键复制，按 `id:install` / `id:login` 分键不串亮）、配置目录与「去设置指定 CLI 路径」深链。
+> - **⑤ 落地页与深链** —— 零会话时「快速上手 · 选一条路径开始」卡（打开本地项目 / 多模型赛马（≥2 就绪直开赛马配置，否则跳引擎设置并显示可用数）/ 手机 PWA 远控配对），关闭记忆 `cyberslots:onboarding-starter-dismissed`；`openSettings({ category })` → `settingsFocusCategory`、`openNewSession({ pickFolder: true })` → `newSessionPickFolderNonce`（落地页消费一次后清零并弹目录选择器）。
+> - **⑥ 就地微提示** —— 共享原语 `OnboardingTipBanner` + `useDismissibleFlag`（localStorage 记忆，受限环境退化为会话内）：输入框（首会话：`@` / `/` / `Shift+Tab`）、赛马配置（四步流程）、内置浏览器（Console / Network 喂 agent + 批注录制回传），各带「知道了」。
+> - **⑦ 验证** —— 定向 4 文件 **34 例全绿**（三态推导与 win32 覆写 / 快路径徽章条与折叠 / 目录优先 CTA / 快速上手卡与关闭记忆 / 设置深链消费即清）、同轮更宽 19 文件 137 例全绿；`typecheck:web`（含全链静态门禁）/ `typecheck:mobile` / `typecheck:tests` 与 `npx electron-vite build` 通过。按契约 417 **未跑全量**，真机首启**待用户实测**。
+> - **行为口诀**：**「引导不是说明书 —— 装上等于没说，能跑才算就绪；先给一条最短路径，缺的那步就地可点、可抄、可直达」**。
+>
+> 最后更新：2026-11-26（**新用户引导两阶段自适应重构** —— `EngineManifest.onboarding` 三态真源与 `@shared/onboarding` 派生、欢迎层语言/主题快切 + 快路径/手风琴双分支、目录优先主 CTA、落地页「快速上手」与跨页深链、三条可关闭微提示；定向 4 文件 34 例 + 19 文件 137 例全绿，typecheck 三段与构建通过，按契约 417 未跑全量，真机待用户实测）
+
 > 🆕 **2026-11-25 追加（引导（steer）生命周期四阶段重构 —— `ackMode × turnTopology` 二维协议画像 · `@shared/steerPolicy` 单一策略层 · 宿主 `SteerLifecycleCoordinator` 唯一回显写口 · K8 `SteerKernel` 收编八引擎 · 五道门禁升维，详见 [index.md](index.md) 同日条目与 [04-features/04-05-send-queue-steer.md](04-features/04-05-send-queue-steer.md) 的同名小节 · 契约 504 口径沿用；编号契约未新增（`docs/agents/engine.md` 已达预算上限））**：一维 `steerConfirmable` 开关撑不住真实引擎拓扑。Kimi 2.7.2 约 74% 用 steer 切开物理回合、Claude 同样 `turn-splitting`、opencode 的 `inbox.delivered` 甚至晚于 `turn.ended`，而宿主一律按「归属当前回合」建模：切回合 steer 在旧回合结束瞬间被取消（气泡丢失 + 队列二次重发）、`settleByTurn` 把未绑回合的被引导命令提前结算、队列在交接窗口抢发。
 > - **① 二维画像** —— `ProtocolProfile.steer: SteerKernelProfile`（`ackMode` × `turnTopology` + `cancelSupported` / `boundarySignalKind` / `handoffTimeoutMs`）8 引擎逐家声明；画像只用于 `turn.ended` 空窗的「取消 vs 有界交接」裁决，单条 steer 归属恒由 `steer.confirmed` 带真实 `turnId` 决定。
 > - **② 共享策略** —— `src/shared/steerPolicy.ts`（零依赖、入 `check-reuse` R1/R2）：中止口径归一、回合末决策、派发挂起、被引导命令结算门控、回显落位（含 `bindNextTurnOwner`）、边界 owner 认领与流形态异常巡检。

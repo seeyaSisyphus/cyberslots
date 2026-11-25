@@ -274,14 +274,31 @@ export default function SettingsView(): JSX.Element | null {
     const justOpened = open && !prevOpenRef.current;
     prevOpenRef.current = open;
     if (justOpened) {
-      const focus = useChatStore.getState().settingsFocusEngine;
+      const state = useChatStore.getState();
+      const focus = state.settingsFocusEngine;
       if (focus && isEngine(focus)) {
         // 直达该引擎子页：清搜索、从头看（该页旧记忆位置作废，否则落在半截）。
         // setCategory 触发重渲染 → 本拍不量胶囊也不回贴（下一拍按新分类走）。
         setCategory(focus);
-        useChatStore.getState().clearSettingsFocusEngine();
+        state.clearSettingsFocusEngine();
+        state.clearSettingsFocusCategory?.();
         if (settingsQuery) setSettingsQuery('');
         scrollByCategoryRef.current.delete(focus);
+        return;
+      }
+      const focusCat = state.settingsFocusCategory;
+      if (
+        focusCat &&
+        (focusCat === 'engines' ||
+          focusCat === 'tools' ||
+          CATEGORIES.some((c) => c.id === focusCat) ||
+          TOOL_CATEGORIES.some((c) => c.id === focusCat))
+      ) {
+        const nextCat = focusCat as Category;
+        setCategory(nextCat);
+        state.clearSettingsFocusCategory?.();
+        if (settingsQuery) setSettingsQuery('');
+        scrollByCategoryRef.current.delete(nextCat);
         return;
       }
       // 搜索词保留 → 搜索 effect 会因 DOM 节点身份全变而 scrollIntoView 抢滚动，

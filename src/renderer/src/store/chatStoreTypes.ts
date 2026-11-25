@@ -383,15 +383,20 @@ export interface ChatState {
   closeNavigationOverlays: () => void;
   /** 导航到「新建会话」落地页的唯一出口（托盘新建会话 / Ctrl+N / 侧栏「新建会话」
    *  / 系统右键「通过 CyberSlots 打开」共用）：退出赛马全屏 + 关闭全部覆盖层，
-   *  可选携带预选项目目标（project 传 null 表示显式清除）。 */
-  openNewSession: (options?: { project?: { cwd: string; name: string } | null }) => void;
+   *  可选携带预选项目目标（project 传 null 表示显式清除），或触发一次目录选择。 */
+  openNewSession: (options?: { project?: { cwd: string; name: string } | null; pickFolder?: boolean }) => void;
+  /** 一次性「新建页打开即弹出目录选择」递增信号（WelcomeOverlay 主 CTA 触发，NewSessionView 消费后清零）。 */
+  newSessionPickFolderNonce?: number;
+  clearNewSessionPickFolder?: () => void;
   /** 打开设置页（Ctrl+, 等入口共用）：先清掉其它覆盖层，防被 z-40 的定时任务/
    *  归档覆盖层盖住导致「快捷键没反应」。engine 传入时直达该引擎子页
-   *  （对话内「去引擎设置修改」跳转用）。 */
-  openSettings: (opts?: { engine?: EngineId }) => void;
+   *  （对话内「去引擎设置修改」跳转用），category 传入时直达对应工具/主分类页。 */
+  openSettings: (opts?: { engine?: EngineId; category?: string }) => void;
   /** 一次性跳转目标：SettingsView 消费后即清（避免下次手动打开仍被拽走）。 */
   settingsFocusEngine: EngineId | null;
   clearSettingsFocusEngine: () => void;
+  settingsFocusCategory?: string | null;
+  clearSettingsFocusCategory?: () => void;
   /** 响应系统右键/命令行打开文件夹：清空当前会话、聚焦新建页并预选目标项目。 */
   openExternalFolder: (folderPath: string) => void;
   /** codex model_catalog_json 目录（init 时读取，↻/选择器打开时刷新；模型/思考深度选择器用）。 */

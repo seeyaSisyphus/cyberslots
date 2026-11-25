@@ -1,0 +1,142 @@
+import { describe, expect, it } from 'vitest';
+
+import type { EngineConfigsSnapshot, EngineId, EngineMap } from './types';
+import { ENGINE_IDS, engineManifest } from './engines';
+import {
+  resolveOnboardingEngineState,
+  resolveOnboardingInstallCmd,
+  summarizeOnboardingEngines,
+} from './onboarding';
+
+function emptySnap(overrides: Partial<EngineConfigsSnapshot> = {}): EngineConfigsSnapshot {
+  return {
+    kimi: { home: '/home/.kimi-code', configPath: '/home/.kimi-code/config.toml', exists: false, providers: [] },
+    codex: { home: '/home/.codex', configPath: '/home/.codex/config.toml', exists: false, authMode: 'none', providers: [] },
+    opencode: { installed: false },
+    dsh: { installed: false },
+    pi: { installed: false },
+    omp: { installed: false },
+    claude: { installed: false },
+    antigravity: { installed: false },
+    ...overrides,
+  };
+}
+
+function allFalseAvailability(overrides: Partial<EngineMap<boolean>> = {}): EngineMap<boolean> {
+  return {
+    kimi: false,
+    codex: false,
+    opencode: false,
+    omp: false,
+    claude: false,
+    dsh: false,
+    pi: false,
+    antigravity: false,
+    ...overrides,
+  };
+}
+
+describe('onboarding shared state & manifests', () => {
+  it('每个引擎的 EngineManifest 都完整声明了 onboarding 指引字段', () => {
+    for (const id of ENGINE_IDS) {
+      const m = engineManifest(id);
+      expect(m?.onboarding.configHint).toBeTruthy();
+      expect(typeof m?.onboarding.readStatus).toBe('function');
+    }
+  });
+
+  it('Windows 与非 Windows 区分平台安装命令（omp 使用 PowerShell 脚本，其余回落默认 npm 命令）', () => {
+    const ompSpec = engineManifest('omp')!.onboarding;
+    expect(resolveOnboardingInstallCmd(ompSpec, 'win32')).toContain('irm https://omp.sh/install.ps1');
+    expect(resolveOnboardingInstallCmd(ompSpec, 'linux')).toContain('@oh-my-pi/pi-coding-agent');
+
+    const agySpec = engineManifest('antigravity')!.onboarding;
+    expect(resolveOnboardingInstallCmd(agySpec, 'win32')).toBeUndefined();
+  });
+
+  it('探测尚未返回（availability=null）时全部处于 checking 且 anyUsable=true 防止闪烁降级', () => {
+    const summary = summarizeOnboardingEngines(ENGINE_IDS, null, null);
+    expect(summary.checking).toBe(true);
+    expect(summary.anyUsable).toBe(true);
+    expect(summary.entries.every((e) => e.status === 'checking')).toBe(true);
+  });
+
+  it('区分 CLI 已装待登录/待配置（needs-auth）与完全未检测到（missing）', () => {
+    const snap = emptySnap({
+      codex: {
+        home: '/home/.codex',
+        configPath: '/home/.codex/config.toml',
+        exists: false,
+        version: '0.48.0',
+        authMode: 'none',
+        providers: [],
+      },
+      claude: {
+        installed: true,
+        version: '2.1.0',
+        loggedIn: false,
+        authMethod: 'none',
+      },
+      omp: {
+        installed: true,
+        version: '1.0.0',
+        configExists: false,
+      },
+      kimi: {
+        home: '/home/.kimi-code',
+        configPath: '/home/.kimi-code/config.toml',
+        exists: false,
+        version: '2.7.2',
+        providers: [],
+        kap: { installed: true, running: false },
+      },
+    });
+    const avail = allFalseAvailability();
+    const summary = summarizeOnboardingEngines(ENGINE_IDS, avail, snap);
+    expect(summary.anyUsable).toBe(false);
+    expect(summary.ready).toEqual([]);
+    expect(summary.needsAuth).toEqual(expect.arrayContaining(['codex', 'claude', 'omp', 'kimi']));
+    expect(summary.missing).toEqual(expect.arrayContaining(['opencode', 'dsh', 'pi', 'antigravity']));
+  });
+
+  it('已配置认证 / CLI 可用引擎进入 ready 分组并激活 Fast Path（anyUsable=true）', () => {
+    const snap = emptySnap({
+      codex: {
+        home: '/home/.codex',
+        configPath: '/home/.codex/config.toml',
+        exists: true,
+        version: '0.48.0',
+        authMode: 'chatgpt',
+        providers: [],
+      },
+      claude: {
+        installed: true,
+        version: '2.1.0',
+        loggedIn: true,
+        authMethod: 'oauth',
+      },
+      opencode: { installed: true, version: '2.0.1' },
+      dsh: { installed: true, version: '0.1.5' },
+      pi: { installed: true, version: '0.5.0' },
+      antigravity: { installed: true, version: '1.0.0' },
+    });
+    const avail = allFalseAvailability({
+      codex: true,
+      claude: true,
+      opencode: true,
+      dsh: true,
+      pi: true,
+      antigravity: true,
+    });
+    const summary = summarizeOnboardingEngines(ENGINE_IDS, avail, snap);
+    expect(summary.anyUsable).toBe(true);
+    expect(summary.ready).toEqual(expect.arrayContaining(['codex', 'claude', 'opencode', 'dsh', 'pi', 'antigravity']));
+    expect(summary.missing).toEqual(expect.arrayContaining(['kimi', 'omp']));
+  });
+
+  it('snap 为 null 时回落到 availability 布尔判定（兼容独立渲染/单测）', () => {
+    const avail = allFalseAvailability({ codex: true });
+    expect(resolveOnboardingEngineState('codex' as EngineId, avail, null)).toEqual({ status: 'ready' });
+    expect(resolveOnboardingEngineState('kimi' as EngineId, avail, null)).toEqual({ status: 'missing' });
+  });
+});

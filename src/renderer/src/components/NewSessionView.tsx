@@ -4,7 +4,7 @@
  */
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Folder, FolderGit2, FolderOpen, GitBranch, MessageCircle, Layers, Sparkles, TriangleAlert, X } from 'lucide-react';
+import { ChevronRight, Flag, Folder, FolderGit2, FolderOpen, GitBranch, MessageCircle, Layers, Smartphone, Sparkles, TriangleAlert, X } from 'lucide-react';
 import { useEscClose } from '../hooks/useEscClose';
 import { isEditableTarget } from '../shortcuts';
 
@@ -14,6 +14,7 @@ import { deriveProjects } from '@shared/projects';
 import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { useChatStore } from '../store/chatStore';
+import { useRaceStore } from '../store/raceStore';
 import { useXAgentStore } from '../store/xagentStore';
 import { engineHintTooltip, enginePseudoWsKey, useLang, useT } from '../i18n';
 import WorkspaceDialog from './WorkspaceDialog';
@@ -23,9 +24,11 @@ import { Toggle } from './SettingsPrimitives';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
 import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
+import { useDismissibleFlag } from './onboarding/OnboardingTipBanner';
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 const WORKTREE_STORAGE_KEY = 'cyberslots:new-session-worktree';
+const STARTER_DISMISSED_KEY = 'cyberslots:onboarding-starter-dismissed';
 // 方案B：Projects/Workspaces 独立限高，超出后用内部滚动，避免把顶部引擎选择器顶出视口。
 const PROJECTS_MAX_HEIGHT = 148;
 const WORKSPACES_MAX_HEIGHT = 252;
@@ -54,6 +57,11 @@ export default function NewSessionView(): JSX.Element {
   const externalProjectTarget = useChatStore((s) => s.externalProjectTarget);
   const setExternalProjectTarget = useChatStore((s) => s.setExternalProjectTarget);
   const availability = useChatStore((s) => s.engineAvailability);
+  const sessionsEmpty = useChatStore((s) => s.sessions.length === 0);
+  const openSettings = useChatStore((s) => s.openSettings);
+  const newSessionPickFolderNonce = useChatStore((s) => s.newSessionPickFolderNonce ?? 0);
+  const clearNewSessionPickFolder = useChatStore((s) => s.clearNewSessionPickFolder);
+  const [starterDismissed, dismissStarter] = useDismissibleFlag(STARTER_DISMISSED_KEY);
   // dsh 模式清单（仅 dsh 选中时用于渲染模式下拉；其余引擎不读）。
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
@@ -294,11 +302,24 @@ export default function NewSessionView(): JSX.Element {
       setFolderBrowserOpen(true);
     }
   };
+  const pickFolderRef = useRef(pickFolder);
+  pickFolderRef.current = pickFolder;
+  const consumedPickNonceRef = useRef(0);
+  useEffect(() => {
+    if (!newSessionPickFolderNonce || newSessionPickFolderNonce === consumedPickNonceRef.current) return;
+    consumedPickNonceRef.current = newSessionPickFolderNonce;
+    clearNewSessionPickFolder?.();
+    void pickFolderRef.current();
+  }, [newSessionPickFolderNonce, clearNewSessionPickFolder]);
 
   const projects = useProjects();
   // 全引擎未装（04-48）：跳过了首启引导的用户在落地页仍有常驻出口 ——
   // 探测未返回（null）不算，避免探测慢时误报。
   const allMissing = !!availability && !engineOrder.some((id) => availability[id]);
+  const readyEngineCount = useMemo(
+    () => (availability ? engineOrder.filter((id) => availability[id]).length : 0),
+    [availability, engineOrder],
+  );
   // 当前选中的 dsh 模式项：胶囊 Tip 用它显示「名字 + 一句话描述」。清单未到/选中项
   // 不在清单里 → undefined，Tip 回落通用提示（不猜、不空白）。
   const selectedPreset = (dshCatalog?.presets ?? []).find((p) => p.id === agentPreset);
@@ -648,6 +669,74 @@ export default function NewSessionView(): JSX.Element {
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* 新手软着陆：仅在零历史会话时显示可关闭的 3 步快速路径（不挤占顶部锚定与三入口几何） */}
+          {sessionsEmpty && !starterDismissed && (
+            <div
+              data-testid="new-session-starter-card"
+              className="w-full max-w-[504px] rounded-2xl border border-line/70 bg-bg-panel/80 p-3.5"
+            >
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="text-[11.5px] font-semibold text-ink-soft">{t('onboardingStarterTitle')}</span>
+                <button
+                  type="button"
+                  onClick={dismissStarter}
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <span>{t('onboardingStarterDismiss')}</span>
+                  <X size={11} />
+                </button>
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <button
+                  type="button"
+                  disabled={creating}
+                  onClick={() => void pickFolder()}
+                  className="flex items-center gap-3 rounded-xl border border-line/70 bg-bg-input px-3 py-2 text-left transition hover:border-accent/40 hover:bg-bg-hover disabled:opacity-50"
+                >
+                  <FolderOpen size={15} className="shrink-0 text-accent" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12px] font-medium text-ink">{t('onboardingStarterFolderTitle')}</div>
+                    <div className="truncate text-[11px] text-ink-faint">{t('onboardingStarterFolderDesc')}</div>
+                  </div>
+                  <ChevronRight size={13} className="shrink-0 text-ink-faint" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (readyEngineCount >= 2) useRaceStore.getState().openSetup();
+                    else openSettings({ category: 'engines' });
+                  }}
+                  className="flex items-center gap-3 rounded-xl border border-line/70 bg-bg-input px-3 py-2 text-left transition hover:border-accent/40 hover:bg-bg-hover"
+                >
+                  <Flag size={15} className="shrink-0 text-accent" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12px] font-medium text-ink">{t('onboardingStarterRaceTitle')}</div>
+                    <div className="truncate text-[11px] text-ink-faint">
+                      {readyEngineCount >= 2
+                        ? t('onboardingStarterRaceDesc')
+                        : t('onboardingStarterRaceDescSingle', { n: readyEngineCount })}
+                    </div>
+                  </div>
+                  <ChevronRight size={13} className="shrink-0 text-ink-faint" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => openSettings({ category: 'tool-remote' })}
+                  className="flex items-center gap-3 rounded-xl border border-line/70 bg-bg-input px-3 py-2 text-left transition hover:border-accent/40 hover:bg-bg-hover"
+                >
+                  <Smartphone size={15} className="shrink-0 text-accent" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12px] font-medium text-ink">{t('onboardingStarterRemoteTitle')}</div>
+                    <div className="truncate text-[11px] text-ink-faint">{t('onboardingStarterRemoteDesc')}</div>
+                  </div>
+                  <span className="shrink-0 text-[11px] font-medium text-accent">{t('onboardingStarterRemoteAction')}</span>
+                </button>
+              </div>
             </div>
           )}
         </>

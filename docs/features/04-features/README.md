@@ -49,7 +49,7 @@
 | 4.45 引擎后台任务挂起交互（启动嗅探 → 主回合挂起 → 完成通知 → 接续回合；跨引擎一致；BrandSpinner 徽章 + SessionManager deferral + RaceManager 挂起门） | [04-45-background-task-hang.md](04-45-background-task-hang.md) |
 | 4.46 shadow-git 存储自动维护 + 用户数据占用卡（启动延迟 20s 单飞：孤儿清扫 + 陈旧 tmp_pack 清扫 + 安全 gc；设置→存储 11 类归并桶卡 + 影子快照清理/压缩按钮） | [04-46-shadow-git-storage-maintenance.md](04-46-shadow-git-storage-maintenance.md) |
 | 4.47 DSH 引擎（DeepSeek Harness，统一 web profile：共享单例 server + HTTP RPC/mux WS 协议 + 固定 minimal preset 会话 + 模型目录事件驱动重拉 + Plan 轴全链路禁切） | [04-47-dsh-engine.md](04-47-dsh-engine.md) |
-| 4.48 新用户首启引导（Onboarding：欢迎层 + 引擎就绪检查 EngineReadyPanel + 全引擎未装落地兜底横幅 + 关于页重放，状态驱动三层漏斗） | [04-48-onboarding.md](04-48-onboarding.md) |
+| 4.48 新用户首启引导（Onboarding：欢迎层语言/主题快切 + 引擎三态手风琴（就绪 / 待登录 / 未装，安装与登录命令由 `EngineManifest.onboarding` 派生）+ 目录优先主 CTA + 落地页「快速上手」三路径 + 赛马/浏览器/输入框就地微提示 + 全引擎未装兜底横幅 + 关于页重放，状态驱动自适应漏斗） | [04-48-onboarding.md](04-48-onboarding.md) |
 | 4.49 浮层 airspace 避让（ColumnOverlay 会话列底座 + 右下角角标 dock 避让：dock「网页」tab 原生 WebContentsView 恒在 HTML 之上，全屏浮层收敛进会话列、fixed 角标左移避让；后续补充：rail 终端/外部打开与 dock「+」/全部标签页四下拉经 useAirspaceMenu 计数开关接入隐藏链） | [04-49-overlay-airspace-escape.md](04-49-overlay-airspace-escape.md) |
 | 4.50 手机端会话标题操作菜单 + 重命名（mobile SessionPage 头部 ⋯ 菜单首项；与桌面 ChatView 同款 `SessionManager.rename` 路径，乐观更新 + listChanged 推送对账；不拦 busy 同桌面口径；80 字硬上限仅 RPC 端，与手机 input `maxLength` 双向夹紧） | [04-50-mobile-session-rename.md](04-50-mobile-session-rename.md) |
 | 4.51 ShadowGit diffStat 行尾内容口径（`--ignore-cr-at-eol` 过滤纯行尾翻转；M+0/0 非二进制不入统计；A/D+0/0 空文件增删保留；numstat 失败时 name-status 兜底保可见性） | [04-51-shadow-git-diffstat-eol-content.md](04-51-shadow-git-diffstat-eol-content.md) |

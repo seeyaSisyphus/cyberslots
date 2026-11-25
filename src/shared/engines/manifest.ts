@@ -63,6 +63,26 @@ export type EngineModelCatalogSource =
   | 'antigravity-probe'
   | 'claude-aliases';
 
+export type OnboardingEngineStatus = 'checking' | 'ready' | 'needs-auth' | 'missing';
+
+export interface EngineOnboardingReading {
+  readonly status: OnboardingEngineStatus;
+  readonly version?: string;
+}
+
+export interface EngineOnboardingSpec {
+  /** Default CLI install command (Linux / macOS / npm global). */
+  readonly installCmd?: string;
+  /** Optional Windows PowerShell install override. */
+  readonly win32InstallCmd?: string;
+  /** Login / initial CLI setup command when applicable. */
+  readonly loginCmd?: string;
+  /** Technical config directory / binary path hint shown in onboarding. */
+  readonly configHint: string;
+  /** Derive 3-state onboarding readiness (`ready` / `needs-auth` / `missing`) from EngineConfigsSnapshot. */
+  readonly readStatus: (snap: EngineConfigsSnapshot) => EngineOnboardingReading;
+}
+
 export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly id: Id;
   readonly label: string;
@@ -140,4 +160,5 @@ export interface EngineManifest<Id extends EngineId = EngineId> {
   readonly multiRootSkillSubdirs?: { readonly skills: string; readonly commands: string };
   readonly cliPlanReading: (snap: EngineConfigsSnapshot) => EngineCliPlanReading;
   readonly availableInSnapshot: (snap: EngineConfigsSnapshot) => boolean;
+  readonly onboarding: EngineOnboardingSpec;
 }

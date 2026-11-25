@@ -51,4 +51,18 @@ export const KIMI_MANIFEST = {
     installed: snap.kimi.version !== undefined || snap.kimi.kap?.installed === true ? true : undefined,
   }),
   availableInSnapshot: (snap) => snap.kimi?.exists ?? false,
+  onboarding: {
+    installCmd: 'npm i -g @moonshot-ai/kimi-code',
+    loginCmd: 'kimi login',
+    configHint: '~/.kimi-code',
+    readStatus: (snap) => {
+      const k = snap.kimi;
+      const version = k?.version ?? k?.kap?.version;
+      const installed = version !== undefined || k?.kap?.installed === true;
+      const hasAuth = !!k?.exists && k.providers.some((p) => p.hasKey);
+      if (hasAuth) return { status: 'ready', version };
+      if (installed || k?.exists) return { status: 'needs-auth', version };
+      return { status: 'missing', version };
+    },
+  },
 } as const satisfies EngineManifest<'kimi'>;

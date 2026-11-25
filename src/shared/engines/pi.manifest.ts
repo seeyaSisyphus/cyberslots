@@ -48,4 +48,13 @@ export const PI_MANIFEST = {
   slashPolicy: { commandSeparator: '/' },
   cliPlanReading: (snap) => ({ version: snap.pi.version, installed: snap.pi.installed }),
   availableInSnapshot: (snap) => snap.pi?.installed ?? false,
+  onboarding: {
+    installCmd: 'npm i -g @earendil-works/pi-coding-agent',
+    loginCmd: 'pi',
+    configHint: '~/.pi',
+    readStatus: (snap) => {
+      const p = snap.pi;
+      return { status: p?.installed ? 'ready' : 'missing', version: p?.version };
+    },
+  },
 } as const satisfies EngineManifest<'pi'>;

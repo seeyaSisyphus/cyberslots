@@ -35,6 +35,7 @@ import WebPasswordSaveDialog from './WebPasswordSaveDialog';
 import WebErrorReportReview from './WebErrorReportReview';
 import WebRecordingReview from './WebRecordingReview';
 import PopoverSurface from './PopoverSurface';
+import OnboardingTipBanner from './onboarding/OnboardingTipBanner';
 import { useChatStore } from '../store/chatStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useAirspaceHidden, useAirspaceLayer, useAirspaceStore } from '../store/airspaceStore';
@@ -1073,6 +1074,12 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           )
         )}
       </header>
+      <OnboardingTipBanner
+        storageKey="cyberslots:web-tip-dismissed"
+        text={t('onboardingTipBrowser')}
+        className="mx-2 mt-1.5 shrink-0"
+        testId="web-browser-onboarding-tip"
+      />
       {/* 主体：占位 div（view 叠加区）或状态占位 */}
       {blocking ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center">

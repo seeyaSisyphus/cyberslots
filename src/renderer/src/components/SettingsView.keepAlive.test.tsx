@@ -113,6 +113,7 @@ beforeEach(() => {
     settings: baseSettings(),
     settingsOpen: false,
     settingsFocusEngine: null,
+    settingsFocusCategory: null,
     engineAvailability: null,
     compatAudit: null,
     // 打开设置会探测引擎可用性 → 该 action 直连 window.cyberslots（jsdom 无此桥），打桩。
@@ -231,6 +232,20 @@ describe('设置页 soft keep-alive：关闭再打开保留位置', () => {
     expect(container.querySelector('h1')?.textContent).toBe('Codex');
     // 一次性语义：消费后即清，重开不再被拽走。
     expect(useChatStore.getState().settingsFocusEngine).toBeNull();
+  });
+
+  it('深链 category 直达目标分组页（新手引导跳转引擎/工具子页用）并在消费后清空', () => {
+    act(() => root.render(<SettingsView />));
+    setOpen(true);
+    act(() => navButton('快捷键').click());
+    setOpen(false);
+
+    act(() => {
+      useChatStore.getState().openSettings({ category: 'tools' });
+    });
+
+    expect(container.querySelector('h1')?.textContent).toBe('工具');
+    expect(useChatStore.getState().settingsFocusCategory).toBeNull();
   });
 
   it('左侧分类导航宽度与侧栏宽度（sidebarWidth）同源对齐', () => {

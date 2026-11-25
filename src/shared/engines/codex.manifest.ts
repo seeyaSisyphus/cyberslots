@@ -54,4 +54,19 @@ export const CODEX_MANIFEST = {
     installed: snap.codex.version !== undefined ? true : undefined,
   }),
   availableInSnapshot: (snap) => snap.codex?.exists ?? false,
+  onboarding: {
+    installCmd: 'npm i -g @openai/codex',
+    loginCmd: 'codex login',
+    configHint: '~/.codex',
+    readStatus: (snap) => {
+      const c = snap.codex;
+      const version = c?.version;
+      const hasAuth = !!c && (c.authMode !== 'none' || c.providers.length > 0);
+      if (c?.exists && hasAuth) return { status: 'ready', version };
+      if (c?.exists || version !== undefined || (!!c && c.authMode !== 'none')) {
+        return { status: 'needs-auth', version };
+      }
+      return { status: 'missing', version };
+    },
+  },
 } as const satisfies EngineManifest<'codex'>;

@@ -55,4 +55,13 @@ export const OPENCODE_MANIFEST = {
   slashPolicy: { hideUnnamedSkills: true, skillCommandDispatch: true, commandSeparator: '/' },
   cliPlanReading: (snap) => ({ version: snap.opencode.version, installed: snap.opencode.installed }),
   availableInSnapshot: (snap) => snap.opencode?.installed ?? false,
+  onboarding: {
+    installCmd: 'npm i -g @opencode/cli',
+    loginCmd: 'opencode auth login',
+    configHint: '~/.config/opencode',
+    readStatus: (snap) => {
+      const o = snap.opencode;
+      return { status: o?.installed ? 'ready' : 'missing', version: o?.version };
+    },
+  },
 } as const satisfies EngineManifest<'opencode'>;

@@ -77,4 +77,15 @@ export const CLAUDE_MANIFEST = {
     installed: snap.claude.installed ? true : undefined,
   }),
   availableInSnapshot: (snap) => snap.claude?.installed ?? false,
+  onboarding: {
+    installCmd: 'npm i -g @anthropic-ai/claude-code',
+    loginCmd: 'claude login',
+    configHint: '~/.claude',
+    readStatus: (snap) => {
+      const c = snap.claude;
+      if (!c?.installed) return { status: 'missing', version: c?.version };
+      if (c.loggedIn === false) return { status: 'needs-auth', version: c.version };
+      return { status: 'ready', version: c.version };
+    },
+  },
 } as const satisfies EngineManifest<'claude'>;
