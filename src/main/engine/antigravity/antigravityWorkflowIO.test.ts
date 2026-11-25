@@ -265,4 +265,29 @@ describe('antigravityWorkflowIO', () => {
     if (!existsSync(link)) return;
     expect(readAntigravityWorkflowChildTranscript(OTHER_SESSION_ID, { acpArgs })).toBeUndefined();
   });
+
+  it('子转录传入已匹配的 knownRevision 时跳过重复读盘，文件变更后再恢复读取', () => {
+    const root = makeRoot();
+    const { appData, acpArgs } = makeAppData(root);
+    const full = childTranscriptPath(appData, FAST_ID);
+    const largeLine = JSON.stringify({
+      step_index: 0,
+      source: 'USER_EXPLICIT',
+      type: 'USER_INPUT',
+      content: `<USER_REQUEST>\n${'x'.repeat(300 * 1024)}\n</USER_REQUEST>`,
+    });
+    writeFileAt(full, `${largeLine}\n`);
+
+    const first = readAntigravityWorkflowChildTranscript(FAST_ID, { acpArgs });
+    expect(first).toBeDefined();
+    const rev = `${first!.size}:${first!.mtimeMs}`;
+    expect(
+      readAntigravityWorkflowChildTranscript(FAST_ID, { acpArgs, knownRevision: rev }),
+    ).toBeUndefined();
+
+    writeFileAt(full, `${largeLine}\n${CHILD_TRANSCRIPT}`);
+    const updated = readAntigravityWorkflowChildTranscript(FAST_ID, { acpArgs, knownRevision: rev });
+    expect(updated).toBeDefined();
+    expect(updated!.size).toBeGreaterThan(first!.size);
+  });
 });

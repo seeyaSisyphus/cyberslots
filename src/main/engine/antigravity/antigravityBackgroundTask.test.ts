@@ -5,6 +5,7 @@ import {
   extractAntigravityManageTaskKill,
   parseAntigravityTaskCompletion,
   parseAntigravityTaskWaitInput,
+  taskCompletionOutcome,
 } from './antigravityBackgroundTask';
 
 describe('antigravityBackgroundTask', () => {
@@ -63,6 +64,30 @@ describe('antigravityBackgroundTask', () => {
       output: 'Tool execution was canceled',
     });
     expect(parseAntigravityTaskWaitInput(text)).toBeUndefined();
+  });
+
+  it('识别后台任务失败通知（failed with result）并标记 failed 与失败结局', () => {
+    const taskId = 'c1421cf6-db51-495c-b2ab-5db0bf1c3fa7/task-191';
+    const text = [
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=2026-11-25T05:59:52Z sender=${taskId} priority=MESSAGE_PRIORITY_HIGH content=Task id "${taskId}" failed with result:`,
+      'Encountered error in tool execution: workflow execution failed (line 243): WorkflowError: quota reached',
+      `Log: file:///tmp/${taskId.split('/')[1]}.log`,
+      '</SYSTEM_MESSAGE>',
+    ].join('\n');
+    const parsed = parseAntigravityTaskCompletion(text);
+    expect(parsed).toEqual({
+      taskId,
+      failed: true,
+      text: `Task id "${taskId}" failed with result:\nEncountered error in tool execution: workflow execution failed (line 243): WorkflowError: quota reached\nLog: file:///tmp/task-191.log`,
+      output:
+        'Encountered error in tool execution: workflow execution failed (line 243): WorkflowError: quota reached\nLog: file:///tmp/task-191.log',
+    });
+    expect(taskCompletionOutcome(parsed!)).toBe('failed');
+    expect(parseAntigravityTaskWaitInput(text)).toBeUndefined();
+    expect(
+      parseAntigravityTaskCompletion(text.replace(`sender=${taskId}`, 'sender=other/task-2')),
+    ).toBeUndefined();
   });
 
   it('非完成任务、子代理消息和普通用户回声不命中', () => {

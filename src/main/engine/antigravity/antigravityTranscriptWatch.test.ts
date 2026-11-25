@@ -1130,4 +1130,110 @@ describe('antigravityTranscriptWatch', () => {
     watcher.pollOnce(200);
     expect(events).toEqual(['open', 'open', 'text:NEXT_TURN_OK', 'done']);
   });
+
+  it('peekWorkflowTaskBindings 在活跃回合内增量探测 run_workflow taskId，排除 run_command 且不推进消费游标', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-wf-peek');
+    const windowSteps: number[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => true,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: () => {},
+      onSubagentMessage: () => {},
+      onOpenTurn: () => {},
+      onThinking: () => {},
+      onText: () => {},
+      onToolCall: () => {},
+      onTurnWindowSteps: (steps) => {
+        for (const s of steps) windowSteps.push(s.stepIndex);
+      },
+      onTurnComplete: () => {},
+      onInteractionStall: () => {},
+    });
+
+    // 上一回合遗留的旧 workflow 不得被本回合 peek 捞出
+    appendFileSync(
+      file,
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'run_workflow', args: { Description: 'Old WF', Script: 'old()' } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: `Tool is running as a background task with task id: ${sessionId}/task-2\nTask Description: Old WF`,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    watcher.markPromptTurnStart();
+    expect(watcher.peekWorkflowTaskBindings()).toEqual([]);
+
+    // 本回合先落盘 planner（含 update_steps + run_workflow + run_command）
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 10,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'update_steps', args: {} },
+          { name: 'run_workflow', args: { Description: 'New WF', ScriptPath: '/tmp/wf.py' } },
+          { name: 'run_command', args: { CommandLine: 'npm test' } },
+        ],
+      }) + '\n',
+    );
+    expect(watcher.peekWorkflowTaskBindings()).toEqual([]);
+
+    // 随后落盘三个 GENERIC：run_workflow 与 run_command 均转后台，只有 run_workflow 被识别
+    appendFileSync(
+      file,
+      [
+        JSON.stringify({ step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'OK' }),
+        JSON.stringify({
+          step_index: 12,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: `Created At: 2026-11-25T13:45:25+08:00\nTool is running as a background task with task id: ${sessionId}/task-12\nTask Description: New WF`,
+        }),
+        JSON.stringify({
+          step_index: 13,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'RUNNING',
+          content: `Tool is running as a background task with task id: ${sessionId}/task-13\nTask Description: New WF`,
+        }),
+      ].join('\n') + '\n',
+    );
+
+    const bindings = watcher.peekWorkflowTaskBindings();
+    expect(bindings).toEqual([
+      {
+        stepId: 'tx_step_12',
+        resultStepIndex: 12,
+        taskId: `${sessionId}/task-12`,
+        isWorkflowCall: true,
+        rawInput: { name: 'run_workflow', Description: 'New WF', ScriptPath: '/tmp/wf.py' },
+        description: 'New WF',
+      },
+    ]);
+
+    // 关键不变式：peek 未推进 turnStartOffset/watchOffset，回合末扫描仍能看到全部本轮步骤
+    expect(watcher.collectTurnEndRunningTaskIds()).toEqual([
+      `${sessionId}/task-12`,
+      `${sessionId}/task-13`,
+    ]);
+    expect(windowSteps).toEqual([10, 11, 12, 13]);
+  });
 });

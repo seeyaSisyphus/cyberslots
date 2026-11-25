@@ -1790,6 +1790,173 @@ describe('AntigravityAdapter · run_workflow 聚合卡', () => {
     expect(latestWorkflow(h.events)?.status).toBe('in_progress');
   });
 
+  it('session/prompt 保持打开期间实时从转录发现 taskId 并轮询成员，ACP failed 时保留已完结阶段与用量', async () => {
+    const root = wfRoot();
+    const appData = join(root, 'app-data');
+    const txFile = wfTranscriptPath(appData);
+    const taskLog = wfTaskLogPath(appData);
+    const phase2ErrId = '98d07289-b4fa-4dc4-8a9e-bb4f5158dd16';
+    writeAt(txFile, '');
+    const h = createAntigravityHarness({
+      sessionId: WF_SESSION,
+      adapter: {
+        permissionMode: 'yolo',
+        selfResumedQuietMs: 100,
+        transcriptPollMs: 10,
+        workflowPollMs: 10,
+        workflowDrainMs: 30_000,
+        acpArgs: ['acp', '--app-data-dir', appData],
+      },
+      promptHandler: `
+        const args = ${JSON.stringify(WF_INPUT)};
+        update({ sessionUpdate: 'tool_call', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '工作流已在后台启动。' } });
+        // 保持 session/prompt 打开不返回（模拟 agy 1.5.16 行为），等待测试写入转录与日志后再发 ACP failed
+        const waitTrigger = () => {
+          const trigger = ${JSON.stringify(join(root, 'finish.trigger'))};
+          if (fs.existsSync(trigger)) {
+            update({
+              sessionUpdate: 'tool_call_update',
+              toolCallId: '${WF_ACP_ID}',
+              status: 'failed',
+              content: [{ type: 'content', content: { type: 'text', text: 'workflow execution failed (line 243): WorkflowError: quota reached' } }],
+            });
+            result(message.id, { stopReason: 'end_turn' });
+            return;
+          }
+          setTimeout(waitTrigger, 15);
+        };
+        setTimeout(waitTrigger, 15);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    const promptDone = h.adapter.prompt('run workflow in open turn');
+    await waitFor(() => latestWorkflow(h.events)?.status === 'in_progress');
+    expect(of(h.events, 'turn.ended')).toHaveLength(0);
+
+    // 在 session/prompt 仍未返回时，写入转录与任务日志 + 子代理转录
+    writeAt(
+      txFile,
+      `${[WF_PLANNER_ROW, WF_BACKGROUND_ROW].map((row) => JSON.stringify(row)).join('\n')}\n`,
+    );
+    writeAt(taskLog, WF_TASK_LOG_IDS);
+    writeAt(
+      wfChildPath(appData, WF_FAST_ID),
+      wfChildLog({ inputTokens: 120, cacheReadTokens: 10, outputTokens: 20, result: 'FAST_AGENT_DONE' }),
+    );
+
+    // 关键断言：回合尚未结束（turn.ended 仍为 0）就已经实时看到 taskId、两路成员与用量
+    await waitFor(() => {
+      const wf = latestWorkflow(h.events)?.content?.workflow;
+      return wf?.taskId === WF_TASK_ID && wf.phases[0]?.agents[0]?.id === WF_FAST_ID && (wf.usage?.totalTokens ?? 0) === 150;
+    });
+    expect(of(h.events, 'turn.ended')).toHaveLength(0);
+    expect(workflowCards(h.events).every((card) => card.toolCallId === WF_ACP_ID)).toBe(true);
+    expect(of(h.events, 'tool.upsert').some((card) => card.toolCallId.startsWith('tx_step_'))).toBe(false);
+
+    // 阶段 1 完成、阶段 2 失败后，ACP 发 tool_call_update(failed) 结束回合
+    writeAt(
+      wfChildPath(appData, WF_SLOW_ID),
+      wfChildLog({ inputTokens: 200, cacheReadTokens: 0, outputTokens: 30, result: 'SLOW_AGENT_DONE' }),
+    );
+    writeAt(
+      taskLog,
+      [
+        '- [phase] Background Probe',
+        `- [agent:self] Fast Agent: done (${WF_FAST_ID}): "FAST_AGENT_DONE"`,
+        `- [agent:self] Slow Agent: done (${WF_SLOW_ID}): "SLOW_AGENT_DONE"`,
+        '- [phase] Phase 2',
+        `- [agent:self] Integrator: error (${phase2ErrId}): quota reached`,
+        '',
+      ].join('\n'),
+    );
+    writeAt(join(root, 'finish.trigger'), 'go');
+    await promptDone;
+
+    const finalCard = latestWorkflow(h.events);
+    expect(finalCard?.status).toBe('failed');
+    expect(finalCard?.content?.workflow).toMatchObject({
+      taskId: WF_TASK_ID,
+      status: 'failed',
+      error: 'workflow execution failed (line 243): WorkflowError: quota reached',
+      usage: { totalTokens: 380 },
+    });
+    expect(finalCard?.content?.workflow?.phases).toHaveLength(2);
+    expect(finalCard?.content?.workflow?.phases[0]?.agents.map((a) => a.state)).toEqual([
+      'done',
+      'done',
+    ]);
+    expect(finalCard?.content?.workflow?.phases[1]?.agents[0]).toMatchObject({
+      id: phase2ErrId,
+      state: 'failed',
+    });
+  });
+
+  it('回合结束后转录落盘 failed with result 通知：workflow 按 failed 收口并带清洗后错误', async () => {
+    const root = wfRoot();
+    const appData = join(root, 'app-data');
+    const txFile = wfTranscriptPath(appData);
+    const taskLog = wfTaskLogPath(appData);
+    writeAt(txFile, '');
+    writeAt(taskLog, WF_TASK_LOG_IDS);
+    const h = createAntigravityHarness({
+      sessionId: WF_SESSION,
+      adapter: {
+        permissionMode: 'yolo',
+        selfResumedQuietMs: 100,
+        transcriptPollMs: 10,
+        workflowPollMs: 10,
+        workflowDrainMs: 30_000,
+        acpArgs: ['acp', '--app-data-dir', appData],
+      },
+      promptHandler: `
+        const args = ${JSON.stringify(WF_INPUT)};
+        fs.appendFileSync(${JSON.stringify(txFile)}, ${JSON.stringify(`${JSON.stringify(WF_PLANNER_ROW)}\n${JSON.stringify(WF_BACKGROUND_ROW)}\n`)});
+        update({ sessionUpdate: 'tool_call', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: '${WF_ACP_ID}', title: 'Run run_workflow', status: 'in_progress', rawInput: args });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('run workflow');
+    await waitFor(() => latestWorkflow(h.events)?.content?.workflow?.phases[0]?.agents.length === 2);
+
+    appendFileSync(
+      txFile,
+      `${JSON.stringify({
+        step_index: 5,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-25T05:59:52Z sender=${WF_TASK_ID} priority=MESSAGE_PRIORITY_HIGH content=Task id "${WF_TASK_ID}" failed with result:\nEncountered error in tool execution: workflow execution failed (line 99): boom\nLog: file:///tmp/task-4.log\n</SYSTEM_MESSAGE>`,
+      })}\n`,
+      'utf8',
+    );
+
+    await waitFor(() => latestWorkflow(h.events)?.status === 'failed');
+    expect(latestWorkflow(h.events)?.content?.workflow).toMatchObject({
+      taskId: WF_TASK_ID,
+      status: 'failed',
+      error: 'workflow execution failed (line 99): boom',
+    });
+    expect(
+      of(h.events, 'background.task.settled').some(
+        (event) => event.status === 'failed' && event.taskId.includes('workflow'),
+      ),
+    ).toBe(true);
+  });
+
   it('agy >= 1.5.16 子代理复合 <childUuid>:<callId> 权限与提问转发可应答且不污染父工具卡列表', async () => {
     const childId = '26d92c99-36d6-4622-8e4b-69bc15e64c32';
     const childCmdCall = `${childId}:call_cmd_1`;

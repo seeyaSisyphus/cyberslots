@@ -592,6 +592,37 @@ Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/u
 
 **行为口诀**：**「子会话的帧回子会话收 —— 父层只留一张派发卡；预付费与容量枚举不认 503 字样就判不死，后台探针跟回合语义走」**。
 
+## 30. 2026-11-26：活跃回合内工作流成员实时绑定与失败通知收口（agy 把 `session/prompt` 挂到工作流结束）
+
+**背景**：用户附截图问「antigravity 的 workflow 卡显示等待子代理」（会话 `dc1e3f83`，`agy 1.5.16`，`gemini-4-hydrogen` / xhigh，`/run-workflow 都处理好`）。卡上 `phases: []`、`agentsTotal/Done = 0/0`、`totalTokens: 0`，从 `13:45` 一直显示到 `13:59` 失败为止；同一时间 `task-191.log` 早已落盘 phase 1 的三个成员与 phase 2 的失败成员。实盘取证：
+
+- 回合 3 从 `13:39:36` 派发到 `13:59:55` 收尾（`prompt turn completed ms=1218352`）—— **`session/prompt` 全程未返回**，agy 把整个工作流挂在同一条 prompt 里跑完；
+- ACP `tool_call` / `tool_call_update(in_progress)` **不带 `taskId`**，真实 `c1421cf6-…/task-191` 只出现在 `transcript_full.jsonl` 的 `GENERIC(status:"RUNNING")` 步骤与 `task-191.log`；
+- 阶段 2 撞 429 后，ACP 直接下发 `tool_call_update(failed)`，协调器按 ACP 结局收口，**收口前没有补读最终任务日志**，于是持久化成 `phases: []` / `0/0` / `totalTokens: 0`，phase 1 三个已完成成员、phase 2 的失败成员与累计用量全部丢失；
+- 失败通知的形状是 `Task id "<id>" failed with result:` —— 解析器只认 `finished` / `was canceled`，第三条终态动词被静默丢弃（回合结束后才到的失败通知永远收不了卡）。
+
+**判据**：**功能设计遗漏（三条，非纯代码 bug）** —— ⓐ §24 的绑定只规划了「回合结束扫描（`collectTurnEndRunningTaskIds`）+ 回合后尾随 `pollOnce`」两条通道，依据的是「prompt 很快返回」的当时样本；「引擎把长任务整段挂在 prompt 内 ⇒ 回合永不结束 ⇒ 扫描永不触发」这条形态从未被规划，绑定通道在结构上不可能命中。ⓑ 收口只规划了「ACP 终帧即最终结论」，没规划「ACP 终帧之前必须补读一次最终任务日志」，于是冻结在日志里的进度被 ACP 结局覆盖。ⓒ 后台任务终态词只规划了完成与取消两种，漏了引擎真实存在的失败动词。
+
+**实现**：
+
+- **① 只读增量发现（`antigravityTranscriptWatch.ts`）** —— 新增 `peekWorkflowTaskBindings()`：独立维护 `workflowPeekOffset`，在 `markPromptTurnStart` / `markSpontaneousTurnStart` 处把游标锚定到本轮起点（上一回合遗留的 `run_workflow` 行不会被本轮捞出）；把 `PLANNER_RESPONSE` 里 `run_workflow` 调用的 `resultStepIndex` 与同 `resultStepIndex` 的 `GENERIC(RUNNING)` 后台任务行精确配对，**同一 planner 里出现过 `run_command` 等非 `run_workflow` 工具步骤**的后台行一律排除（并行命令不冒充工作流）；结果按 `resultStepIndex` 排序，`stepId = tx_step_<idx>`，附带 `isWorkflowCall` / `rawInput` / `description`（`Task Description:` 行）。**绝不推进** `watchOffset` / `turnStartOffset` / `maxSeenStepIndex`，回合末扫描与尾随消费完全不受影响（用例直接锚定：peek 之后 `collectTurnEndRunningTaskIds()` 仍返回两个 task、`onTurnWindowSteps` 仍看到全部 4 步）。
+- **② 协调器主动绑定（`antigravityWorkflow.ts`）** —— 新增 `discoverTaskBinding(run)`：未绑定的活跃 run 按 `pollMs` 自行探测，候选先过四道剪枝（退休别名 / 已退休 task / 已被别的 run 占用的 `taskId` / 旧 run 的别名残留），再按「别名 → 入参指纹 → 任务描述」三级匹配，`!runDesc` 且仅一个候选时兜底；命中后 `bindAlias` +（默认）`onTaskId` 正常登记后台，收口前补绑走 `{ registerBackground: false }` 只写 `taskId` 不登记台账。审批 `pending` 态**清掉探测定时器**并停止探测（不提前绑后台、不提前起轮询），`ensureBackground` 只在「批准后的 `in_progress` 或转录回放」时成立这一既有判据不变。
+- **③ 收口前补读最终日志** —— `failed` / `canceled`、ACP `completed(Logs)`、`cancelAll`、`startDrain`、`onTaskCancelled`、`onAcpCompleted`、后台终态通知 `onTaskCompletion` 七条收口路径全部先补绑 + `refreshTaskLog(run, { emit: false })` 再发终态帧：阶段、成员（done / failed / error）与逐成员用量都保留，不再退化成空卡；`emit: false` 避免收口前多推一版中间帧。`pollTimer` 在 `taskId` 未绑定时只做发现、绑上后转回日志轮询，`pending` 直接不续排。
+- **④ 失败通知第三态（`antigravityBackgroundTask.ts`）** —— `TASK_RESULT_RE` 扩展为 `finished|failed|was cancel(ed|led)`，`AntigravityTaskCompletion` 新增 `failed`，`taskCompletionOutcome` → `'failed'`；协调器 `terminalStatusOf` 优先 `failed`，新增 `taskFailureErrorOf` 清洗 `Encountered error in tool execution:` 前缀与尾行 `Log: file://…` 后写进 `workflow.error`（若通知里带 `Logs:` 汇总块则仍以汇总块为准，错误不覆盖）。
+- **⑤ 大子转录不重复读盘（`antigravityWorkflowIO.ts`）** —— `readAntigravityWorkflowChildTranscript` / `readAntigravityWorkflowTaskLog` 支持 `knownRevision`（`${size}:${mtimeMs}`）：命中水位直接返回 `undefined` 跳过 `readFileSync`；协调器用 `run.memberRevisions` 传上一次的水位。此前 350ms 一轮的轮询会把 404 KB / 1.02 MB / 1.45 MB 三份子转录整份重读再被 revision 丢弃。
+- **⑥ 适配器接线（`AntigravityAdapter.ts`）** —— `discoverWorkflowBindings: () => this.transcriptWatcher.peekWorkflowTaskBindings()`；`readChildTranscript(childId, knownRevision)` 透传水位。
+
+**验证**：
+
+- 定向 **8 文件 / 207 例全绿**：`antigravityBackgroundTask`（23）、`antigravityBackgroundCommandTracker`、`antigravityTranscriptWatch`（19）、`antigravityWorkflowIO`（9）、`antigravityWorkflowLog`（12）、`antigravityWorkflow`（24）、`AntigravityAdapter`（65）、`AntigravityAdapter.continuation`（52）。
+- 新增用例的锚点：① 活跃回合内（`turnActive=true`、`turn.ended` 仍为 0）写入转录与任务日志后，1 个 `pollMs` 内卡上出现 `taskId`、两路成员与 `usage.totalTokens`；阶段 2 失败时终态卡保留两个阶段、`phases[0]` 全 `done`、`phases[1][0]` `failed`、定时器清零。② 并发双 workflow 按序认领各自 `tx_step_N` 且**不提前生成合成卡**，`pending` 时定时器为 0 且不登记后台。③ `failed with result:` 通知按失败收口、错误正文清洗为 `workflow execution failed (line 243): …`、阶段快照保留。④ `peekWorkflowTaskBindings` 排除同回合 `run_command`、不吞上一回合旧 run、不推进消费游标。⑤ `knownRevision` 命中跳过读盘、文件变更后恢复读取。
+- 改动 10 个文件 `oxlint` 0 warning / 0 error；`tsc --noEmit` node 与 tests 两份配置 exit 0；`arch-budget-guard` / `check-deps` / `contract-verify` 全绿。按契约 417 **未跑全量**。
+- **待用户实测**：① 用 `/run-workflow` 跑多阶段工作流，在底部仍显示「执行中」、回合尚未收尾时观察卡片 —— 期望一轮轮询（默认 350 ms）内出现 Phase 标题、成员列表与 `0/3 → 1/3 → 3/3` 计数，点成员可展开子代理过程流；② 让工作流中途失败（如额度耗尽）—— 期望卡片保留已执行阶段、成员状态与累计用量，并显示清洗后的引擎失败原因，不再退化为 `0/0` 空卡；③ 回合结束后才到的失败通知同样能收口。
+
+**关键文件**：`src/main/engine/antigravity/antigravityTranscriptWatch.ts`、`antigravityWorkflow.ts`、`antigravityBackgroundTask.ts`、`antigravityWorkflowIO.ts`、`AntigravityAdapter.ts` 及各自测试。
+
+**行为口诀**：**「回合没结束不等于没进展 —— 绑定要自己去找，收口前先读一次最终日志；失败也是终态」**。
+
 ## 行为口诀
 
-**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；Worker 失败只收自己那张卡，通用 429 只是暂时不是没额度；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；Worker 失败只收自己那张卡，通用 429 只是暂时不是没额度；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；回合挂着也要找绑定，收口前先读最终日志；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**

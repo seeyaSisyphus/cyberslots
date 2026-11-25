@@ -3,8 +3,8 @@ import { str } from './antigravityProtocol';
 
 const BACKGROUND_START_RE = /^(?:Created At:[^\r\n]*\r?\n)*Tool is running as a background task with task id:[ \t]*([^\s"'`]+\/task-[A-Za-z0-9_-]+)[ \t]*(?=\r?\n|$)/i;
 const TASK_SENDER_RE = /\bsender=([^\s]+\/task-\d+)\b/i;
-const TASK_RESULT_RE = /Task id "([^"]+)" (finished|was cancel(?:ed|led)) with result:/i;
-const RESULT_PREFIX_RE = /^Task id "[^"]+" (?:finished|was cancel(?:ed|led)) with result:\r?\n?/i;
+const TASK_RESULT_RE = /Task id "([^"]+)" (finished|failed|was cancel(?:ed|led)) with result:/i;
+const RESULT_PREFIX_RE = /^Task id "[^"]+" (?:finished|failed|was cancel(?:ed|led)) with result:\r?\n?/i;
 const TRAILING_TAG_RE = /\s*<\/SYSTEM_MESSAGE>\s*$/i;
 const EXIT_CODE_RE = /Command exited with code (\d+)/i;
 const MANAGE_TASK_CANCEL_RE = /\bTask\s+"([^"\s]+\/task-[A-Za-z0-9_-]+)"\s+cancel(?:ed|led)\./i;
@@ -19,6 +19,7 @@ export interface AntigravityTaskCompletion {
   output: string;
   exitCode?: number;
   canceled?: boolean;
+  failed?: boolean;
 }
 
 /** 只从已完成 manage_task(kill) 的真实工具帧提取取消目标，失败回执与非 kill 动作一律放行。 */
@@ -56,15 +57,17 @@ export function antigravityBackgroundTaskId(text: string): string | undefined {
   return BACKGROUND_START_RE.exec(text)?.[1];
 }
 
-/** `manage_task` / 后台命令终态通知（完成或被取消）：只认 SYSTEM_MESSAGE 里的 task-* 发送者与
- * `finished with result` / `was canceled with result`，普通用户正文和子代理 send_message 不会命中。 */
+/** `manage_task` / 后台命令终态通知（完成、失败或被取消）：只认 SYSTEM_MESSAGE 里的 task-* 发送者与
+ * `finished with result` / `failed with result` / `was canceled with result`，普通用户正文和子代理 send_message 不会命中。 */
 export function parseAntigravityTaskCompletion(text: string): AntigravityTaskCompletion | undefined {
   if (!text.includes('<SYSTEM_MESSAGE>') || !text.includes('[Message]')) return undefined;
   const sender = TASK_SENDER_RE.exec(text)?.[1];
   const match = TASK_RESULT_RE.exec(text);
   const taskId = match?.[1];
   if (!sender || !taskId || sender !== taskId) return undefined;
-  const canceled = /^was\s/i.test(match?.[2] ?? '');
+  const verb = (match?.[2] ?? '').toLowerCase();
+  const canceled = verb.startsWith('was ');
+  const failed = verb === 'failed';
   const content = (/\bcontent=([\s\S]*)$/.exec(text)?.[1] ?? '')
     .replace(TRAILING_TAG_RE, '')
     .trim();
@@ -75,6 +78,7 @@ export function parseAntigravityTaskCompletion(text: string): AntigravityTaskCom
     text: content,
     output,
     ...(canceled ? { canceled: true } : {}),
+    ...(failed ? { failed: true } : {}),
     ...(rawCode === undefined ? {} : { exitCode: Number.parseInt(rawCode, 10) }),
   };
 }
@@ -101,6 +105,7 @@ export function parseAntigravityTaskWaitInput(text: string): AntigravityTaskWait
 
 export function taskCompletionOutcome(task: AntigravityTaskCompletion): AntigravityTaskOutcome {
   if (task.canceled) return 'canceled';
+  if (task.failed) return 'failed';
   return task.exitCode === 0 || task.exitCode === undefined ? 'completed' : 'failed';
 }
 

@@ -525,11 +525,13 @@ export class AntigravityAdapter
             acpArgs: this.acpArgsForSubagent(),
             ...(this.opts.env ? { env: this.opts.env } : {}),
           }),
-        readChildTranscript: (childId) =>
+        readChildTranscript: (childId, knownRevision) =>
           readAntigravityWorkflowChildTranscript(childId, {
             acpArgs: this.acpArgsForSubagent(),
             ...(this.opts.env ? { env: this.opts.env } : {}),
+            ...(knownRevision !== undefined ? { knownRevision } : {}),
           }),
+        discoverWorkflowBindings: () => this.transcriptWatcher.peekWorkflowTaskBindings(),
         addBackgroundUsage: (delta, usageOpts) =>
           this.backgroundUsage.addRaw(delta, usageOpts),
         addBackgroundDurationMs: (ms) => {

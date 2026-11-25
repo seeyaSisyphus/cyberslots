@@ -31,6 +31,8 @@ export interface AntigravityWorkflowIoOptions {
   userDataDir?: string;
   acpArgs?: readonly string[];
   env?: NodeJS.ProcessEnv;
+  /** 上一次已读出的 `${size}:${mtimeMs}` 水位；命中时跳过大文件重读直接返回 `undefined`。 */
+  knownRevision?: string;
 }
 
 export interface AntigravityWorkflowTextSnapshot {
@@ -42,9 +44,15 @@ export interface AntigravityWorkflowTextSnapshot {
 
 const textCache = new Map<string, { size: number; mtimeMs: number; snapshot: AntigravityWorkflowTextSnapshot }>();
 
-function readTextSnapshot(path: string): AntigravityWorkflowTextSnapshot | undefined {
+function readTextSnapshot(
+  path: string,
+  knownRevision?: string,
+): AntigravityWorkflowTextSnapshot | undefined {
   try {
     const stat = statSync(path);
+    if (knownRevision !== undefined && `${stat.size}:${stat.mtimeMs}` === knownRevision) {
+      return undefined;
+    }
     const cached = textCache.get(path);
     if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.snapshot;
     const snapshot = { path, text: readFileSync(path, 'utf8'), size: stat.size, mtimeMs: stat.mtimeMs };
@@ -138,7 +146,7 @@ export function readAntigravityWorkflowTaskLog(
     const real = realDescendantPath(candidate.root, candidate.path);
     if (!real) continue;
     try {
-      return readTextSnapshot(real);
+      return readTextSnapshot(real, options?.knownRevision);
     } catch {
       continue;
     }
@@ -177,7 +185,7 @@ export function readAntigravityWorkflowChildTranscript(
     const real = realDescendantPath(root, path);
     if (!real) continue;
     try {
-      return readTextSnapshot(real);
+      return readTextSnapshot(real, options?.knownRevision);
     } catch {
       continue;
     }

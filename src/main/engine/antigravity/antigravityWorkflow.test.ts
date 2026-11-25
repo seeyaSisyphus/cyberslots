@@ -5,6 +5,7 @@ import {
   AntigravityWorkflowCoordinator,
   type AntigravityWorkflowHost,
 } from './antigravityWorkflow';
+import type { AntigravityWorkflowTaskBinding } from './antigravityTranscriptWatch';
 
 const ACP_ID = 'call_10018524510735019050';
 const TX_ID = 'tx_step_4';
@@ -102,7 +103,7 @@ interface Timer {
   fn: () => void;
 }
 
-function createHarness() {
+function createHarness(opts?: { enableDiscovery?: boolean }) {
   const frames: CanonicalFrame[] = [];
   const bgRegisters: Array<{ key: string; title: string }> = [];
   const bgSettles: Array<{ key: string; expectContinuation?: boolean }> = [];
@@ -116,6 +117,7 @@ function createHarness() {
   const released: string[] = [];
   const taskLogs = new Map<string, string>();
   const childLogs = new Map<string, string>();
+  const discoveredBindings: AntigravityWorkflowTaskBinding[] = [];
   const timers = new Map<number, Timer>();
   let timerSeq = 0;
   let now = 1_000;
@@ -138,6 +140,7 @@ function createHarness() {
       const text = childLogs.get(childId);
       return text === undefined ? undefined : { path: `/${childId}.jsonl`, text };
     },
+    ...(opts?.enableDiscovery ? { discoverWorkflowBindings: () => [...discoveredBindings] } : {}),
     addBackgroundUsage: (delta, opts) => usage.push({ delta, opts }),
     addBackgroundDurationMs: (ms) => durations.push(ms),
     isTurnActive: () => turnActive,
@@ -266,6 +269,7 @@ function createHarness() {
     released,
     taskLogs,
     childLogs,
+    discoveredBindings,
     toolFrames,
     latestCard,
     workflowFrames,
@@ -1015,5 +1019,178 @@ describe('antigravityWorkflow 协调器', () => {
     const byAbort = runCancelFlow('cancel-all');
     expect(byAbort.bgRevokes).toEqual(['workflow:1']);
     expect(byAbort.bgSettles).toEqual([]);
+  });
+
+  it('活跃回合内 ACP 不含 taskId 时经 discoverWorkflowBindings 实时绑定并轮询成员；ACP failed 收口前补读最终日志', () => {
+    const h = createHarness({ enableDiscovery: true });
+    h.setTurnActive(true);
+    h.openRunning();
+    expect(h.latestCard()?.content?.workflow?.taskId).toBeUndefined();
+    expect(h.latestCard()?.content?.workflow?.phases).toEqual([]);
+
+    // 稍后转录落盘 taskId 与任务日志，仍在同一活跃回合内（不依赖回合结束扫描）
+    h.discoveredBindings.push({
+      stepId: TX_ID,
+      resultStepIndex: 4,
+      taskId: TASK_ID,
+      isWorkflowCall: true,
+      rawInput: TRANSCRIPT_INPUT,
+      description: DESC,
+    });
+    h.taskLogs.set(TASK_ID, TASK_LOG_IDS);
+    h.childLogs.set(
+      FAST_ID,
+      childLog({ inputTokens: 120, cacheReadTokens: 10, outputTokens: 20, result: FAST_RESULT }),
+    );
+    h.advance(101);
+
+    expect(h.latestCard()?.content?.workflow?.taskId).toBe(TASK_ID);
+    expect(h.latestCard()?.content?.workflow?.phases[0]?.agents.map((a) => a.id)).toEqual([
+      FAST_ID,
+      SLOW_ID,
+    ]);
+    expect(h.latestCard()?.content?.workflow?.usage?.totalTokens).toBe(150);
+
+    // 阶段 2 失败前任务日志落盘最终状态，紧接着 ACP 直接下发 tool_call_update(failed)
+    const phase2ErrId = '98d07289-b4fa-4dc4-8a9e-bb4f5158dd16';
+    h.taskLogs.set(
+      TASK_ID,
+      [
+        '- [phase] Background Probe',
+        `- [agent:self] Fast Agent: done (${FAST_ID}): "FAST_AGENT_DONE"`,
+        `- [agent:self] Slow Agent: done (${SLOW_ID}): "SLOW_AGENT_DONE"`,
+        '- [phase] Integrate',
+        `- [agent:self] Integrate Agent: error (${phase2ErrId}): quota exhausted`,
+        '',
+      ].join('\n'),
+    );
+    h.childLogs.set(
+      SLOW_ID,
+      childLog({ inputTokens: 200, cacheReadTokens: 0, outputTokens: 30, result: SLOW_RESULT }),
+    );
+    h.coordinator.handleToolUpdate({
+      id: ACP_ID,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        status: 'failed',
+        content: [{ type: 'content', content: { type: 'text', text: 'workflow execution failed: quota' } }],
+      },
+      isUpdate: true,
+      status: 'failed',
+      turnId: 1,
+    });
+
+    const finalCard = h.latestCard();
+    expect(finalCard?.status).toBe('failed');
+    expect(finalCard?.content?.workflow).toMatchObject({
+      taskId: TASK_ID,
+      status: 'failed',
+      error: 'workflow execution failed: quota',
+      usage: { totalTokens: 380 },
+    });
+    expect(finalCard?.content?.workflow?.phases).toHaveLength(2);
+    expect(finalCard?.content?.workflow?.phases[0]?.agents.map((a) => a.state)).toEqual([
+      'done',
+      'done',
+    ]);
+    expect(finalCard?.content?.workflow?.phases[1]?.agents[0]).toMatchObject({
+      id: phase2ErrId,
+      state: 'failed',
+    });
+    expect(h.timerCount()).toBe(0);
+  });
+
+  it('并发双 workflow 探测绑定按序认领且不提前生成 tx_step 合成卡；pending 清除探测轮询', () => {
+    const h = createHarness({ enableDiscovery: true });
+    const t1 = `${WF_SESSION}/task-11`;
+    const t2 = `${WF_SESSION}/task-12`;
+    h.discoveredBindings.push(
+      { stepId: 'tx_step_11', resultStepIndex: 11, taskId: t1, isWorkflowCall: true, rawInput: TRANSCRIPT_INPUT, description: DESC },
+      { stepId: 'tx_step_12', resultStepIndex: 12, taskId: t2, isWorkflowCall: true, rawInput: TRANSCRIPT_INPUT, description: DESC },
+    );
+
+    // call_1 先到达，只绑定 tx_step_11，不得替 call_2 创建 tx_step_12 卡片
+    h.coordinator.handleToolUpdate({
+      id: 'call_1',
+      update: { sessionUpdate: 'tool_call_update', title: 'Run run_workflow', status: 'in_progress' },
+      rawInput: ACP_INPUT,
+      isUpdate: true,
+      status: 'in_progress',
+      turnId: 1,
+    });
+    expect(h.latestCard('call_1')?.content?.workflow?.taskId).toBe(t1);
+    expect(h.workflowFrames().some((f) => f.toolCallId.startsWith('tx_step_'))).toBe(false);
+
+    // call_2 到达后顺位认领 tx_step_12
+    h.coordinator.handleToolUpdate({
+      id: 'call_2',
+      update: { sessionUpdate: 'tool_call_update', title: 'Run run_workflow', status: 'in_progress' },
+      rawInput: ACP_INPUT,
+      isUpdate: true,
+      status: 'in_progress',
+      turnId: 1,
+    });
+    expect(h.latestCard('call_2')?.content?.workflow?.taskId).toBe(t2);
+    expect(h.workflowFrames().some((f) => f.toolCallId.startsWith('tx_step_'))).toBe(false);
+
+    // 审批 pending 必须停掉探测轮询，不提前绑定后台
+    const hPending = createHarness({ enableDiscovery: true });
+    hPending.discoveredBindings.push({
+      stepId: TX_ID,
+      resultStepIndex: 4,
+      taskId: TASK_ID,
+      isWorkflowCall: true,
+      rawInput: TRANSCRIPT_INPUT,
+      description: DESC,
+    });
+    hPending.openAcp('in_progress');
+    hPending.coordinator.handleToolUpdate({
+      id: ACP_ID,
+      update: { sessionUpdate: 'tool_call_update', status: 'pending' },
+      isUpdate: true,
+      status: 'pending',
+      turnId: 1,
+    });
+    expect(hPending.timerCount()).toBe(0);
+    hPending.advance(1_000);
+    expect(hPending.bgRegisters).toHaveLength(0);
+    expect(hPending.latestCard()?.status).toBe('pending');
+  });
+
+  it('后台失败通知（failed:true）按失败收口并保留清洗后的引擎错误与最终成员快照', () => {
+    const h = createHarness();
+    h.openRunning();
+    h.claimTranscript();
+    h.startTask();
+    h.taskLogs.set(TASK_ID, TASK_LOG_PARTIAL);
+    h.advance(101);
+
+    const failOutput = [
+      'Encountered error in tool execution: workflow execution failed (line 243): WorkflowError: 429 quota',
+      `Log: file:///tmp/task-4.log`,
+    ].join('\n');
+    expect(
+      h.coordinator.onTaskCompletion(
+        {
+          taskId: TASK_ID,
+          failed: true,
+          text: `Task id "${TASK_ID}" failed with result:\n${failOutput}`,
+          output: failOutput,
+        },
+        false,
+      ),
+    ).toBe(true);
+
+    const card = h.latestCard();
+    expect(card?.status).toBe('failed');
+    expect(card?.content?.workflow).toMatchObject({
+      taskId: TASK_ID,
+      status: 'failed',
+      error: 'workflow execution failed (line 243): WorkflowError: 429 quota',
+    });
+    expect(card?.content?.workflow?.phases[0]?.agents.map((a) => a.state)).toEqual([
+      'done',
+      'failed',
+    ]);
   });
 });

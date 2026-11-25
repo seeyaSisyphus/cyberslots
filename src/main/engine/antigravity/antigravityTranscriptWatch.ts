@@ -55,6 +55,7 @@ import { agyRecord, parseAgyJsonRecord } from './dialect/wireParse';
 
 const INITIAL_TAIL_BYTES = 128 * 1024;
 const READ_CHUNK_BYTES = 256 * 1024;
+const TASK_DESCRIPTION_LINE_RE = /^Task Description:[ \t]*(.+)$/m;
 export const DEFAULT_TRANSCRIPT_POLL_MS = 350;
 export const DEFAULT_INTERACTION_STALL_MS = 2_500;
 
@@ -729,6 +730,17 @@ export interface TurnEndTaskState {
   completions: readonly AntigravityTaskCompletion[];
 }
 
+export interface AntigravityWorkflowTaskBinding {
+  /** 对应转录步骤别名 `tx_step_<resultStepIndex>`。 */
+  stepId: string;
+  resultStepIndex: number;
+  taskId: string;
+  /** 是否由同回合 `PLANNER_RESPONSE(run_workflow)` 精确配对。 */
+  isWorkflowCall: boolean;
+  rawInput?: Record<string, unknown>;
+  description?: string;
+}
+
 function isInteractiveQuestionTool(name: string): boolean {
   const normalized = name.trim().toLowerCase();
   const bare = normalized.includes(':') ? normalized.slice(normalized.lastIndexOf(':') + 1) : normalized;
@@ -758,6 +770,11 @@ export class AntigravityTranscriptWatcher {
   private stalledPlanner:
     | { step: Extract<AntigravityTranscriptStep, { kind: 'planner' }>; since: number }
     | undefined;
+  private workflowPeekFile: string | undefined;
+  private workflowPeekOffset = 0;
+  private readonly workflowPeekedPlanners = new Map<number, Record<string, unknown>>();
+  private readonly workflowPeekedNonWorkflowSteps = new Set<number>();
+  private readonly workflowPeekedBindings = new Map<number, AntigravityWorkflowTaskBinding>();
 
   constructor(
     private readonly cb: TranscriptWatcherCallbacks,
@@ -796,12 +813,14 @@ export class AntigravityTranscriptWatcher {
       this.turnStartOffset = 0;
       this.watchOffset = 0;
       this.maxSeenStepIndex = -1;
+      this.resetWorkflowPeek(undefined, 0);
       return;
     }
     const { size, maxStepIndex } = tailMaxStepIndex(resolved);
     this.turnStartOffset = size;
     this.watchOffset = size;
     this.maxSeenStepIndex = maxStepIndex;
+    this.resetWorkflowPeek(resolved, size);
   }
 
   /**
@@ -815,7 +834,10 @@ export class AntigravityTranscriptWatcher {
     this.stopTimer();
     this.resetTurnState();
     const resolved = this.resolveFile();
-    if (!resolved) return;
+    if (!resolved) {
+      this.resetWorkflowPeek(undefined, 0);
+      return;
+    }
     this.file = resolved;
     if (this.watchOffset === 0 && this.maxSeenStepIndex < 0) {
       const { size, maxStepIndex } = tailMaxStepIndex(resolved);
@@ -823,6 +845,88 @@ export class AntigravityTranscriptWatcher {
       this.watchOffset = size;
       this.maxSeenStepIndex = maxStepIndex;
     }
+    this.resetWorkflowPeek(resolved, this.watchOffset);
+  }
+
+  /**
+   * 活跃回合内只读增量探测本轮 `run_workflow` 的后台 `task-<n>` 绑定：
+   * 独立维护 `workflowPeekOffset`，绝不推进 `watchOffset` / `turnStartOffset` / `maxSeenStepIndex`，
+   * 避免干扰回合末 `collectTurnEndRunningTaskIds` 或尾随器消费。
+   */
+  peekWorkflowTaskBindings(): readonly AntigravityWorkflowTaskBinding[] {
+    const resolved = this.file && existsSync(this.file) ? this.file : this.resolveFile();
+    if (!resolved) return [];
+    if (this.workflowPeekFile !== resolved) {
+      this.resetWorkflowPeek(resolved, 0);
+    }
+    let size = 0;
+    try {
+      size = statSync(resolved).size;
+    } catch {
+      return this.sortedWorkflowPeekBindings();
+    }
+    if (size < this.workflowPeekOffset) {
+      this.resetWorkflowPeek(resolved, 0);
+    }
+    if (size > this.workflowPeekOffset) {
+      const { consumedOffset } = streamCompleteLines(resolved, this.workflowPeekOffset, (line) => {
+        if (!line) return;
+        const step = parseAntigravityTranscriptStep(line);
+        if (!step) return;
+        if (step.kind === 'planner') {
+          for (const call of step.toolCalls) {
+            if (call.name.toLowerCase() === 'run_workflow') {
+              const rawInput: Record<string, unknown> = { name: call.name, ...call.args };
+              this.workflowPeekedPlanners.set(call.resultStepIndex, rawInput);
+              const existing = this.workflowPeekedBindings.get(call.resultStepIndex);
+              if (existing && !existing.isWorkflowCall) {
+                this.workflowPeekedBindings.set(call.resultStepIndex, {
+                  ...existing,
+                  isWorkflowCall: true,
+                  rawInput,
+                });
+              }
+            } else {
+              this.workflowPeekedNonWorkflowSteps.add(call.resultStepIndex);
+            }
+          }
+          return;
+        }
+        if (step.kind === 'generic' && step.status === 'RUNNING' && step.backgroundTaskId) {
+          const rawInput = this.workflowPeekedPlanners.get(step.stepIndex);
+          const isWorkflowCall = rawInput !== undefined;
+          if (!isWorkflowCall && this.workflowPeekedNonWorkflowSteps.has(step.stepIndex)) return;
+          const description = step.content
+            ? TASK_DESCRIPTION_LINE_RE.exec(step.content)?.[1]?.trim()
+            : undefined;
+          if (!isWorkflowCall && !description) return;
+          this.workflowPeekedBindings.set(step.stepIndex, {
+            stepId: `tx_step_${step.stepIndex}`,
+            resultStepIndex: step.stepIndex,
+            taskId: step.backgroundTaskId,
+            isWorkflowCall,
+            ...(rawInput ? { rawInput } : {}),
+            ...(description ? { description } : {}),
+          });
+        }
+      });
+      this.workflowPeekOffset = consumedOffset;
+    }
+    return this.sortedWorkflowPeekBindings();
+  }
+
+  private resetWorkflowPeek(file: string | undefined, offset: number): void {
+    this.workflowPeekFile = file;
+    this.workflowPeekOffset = offset;
+    this.workflowPeekedPlanners.clear();
+    this.workflowPeekedNonWorkflowSteps.clear();
+    this.workflowPeekedBindings.clear();
+  }
+
+  private sortedWorkflowPeekBindings(): AntigravityWorkflowTaskBinding[] {
+    return [...this.workflowPeekedBindings.values()].sort(
+      (a, b) => a.resultStepIndex - b.resultStepIndex,
+    );
   }
 
   turnEndSubagentDispatches(): readonly AntigravitySubagentDispatchEvidence[] {

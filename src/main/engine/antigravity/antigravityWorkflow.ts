@@ -29,6 +29,7 @@ import {
   taskCompletionOutcome,
   type AntigravityTaskCompletion,
 } from './antigravityBackgroundTask';
+import type { AntigravityWorkflowTaskBinding } from './antigravityTranscriptWatch';
 import {
   ANTIGRAVITY_WORKFLOW_TOOL_NAME,
   isAntigravityWorkflowPendingAgentId,
@@ -49,6 +50,8 @@ const RETIRED_ALIAS_LIMIT = 256;
 const WORKFLOW_FALLBACK_NAME = 'run_workflow';
 const WORKFLOW_HEADER_RE = /Workflow "[^"]*" (completed|failed|canceled|cancelled)\./;
 const TASK_DESCRIPTION_RE = /^Task Description:[ \t]*(.+)$/m;
+const TASK_LOG_FOOTER_RE = /(?:\r?\n)?Log:[^\r\n]*\s*$/i;
+const TASK_EXEC_ERR_PREFIX_RE = /^Encountered error in tool execution:[ \t]*/i;
 
 export interface AntigravityWorkflowHost {
   emitFrame(frame: CanonicalFrame): void;
@@ -62,7 +65,12 @@ export interface AntigravityWorkflowHost {
     expectContinuation?: boolean;
   }): void;
   readTaskLog(taskId: string): { path: string; text: string; size?: number; mtimeMs?: number } | undefined;
-  readChildTranscript(childId: string): { path: string; text: string; size?: number; mtimeMs?: number } | undefined;
+  readChildTranscript(
+    childId: string,
+    knownRevision?: string,
+  ): { path: string; text: string; size?: number; mtimeMs?: number } | undefined;
+  /** 活跃回合内只读增量探测本轮 `run_workflow` 后台 `task-<n>` 绑定（不推进转录消费游标）。 */
+  discoverWorkflowBindings?(): readonly AntigravityWorkflowTaskBinding[];
   addBackgroundUsage(
     delta: { input: number; cacheRead: number; output: number },
     opts: { calls?: number; toolCalls?: number; model?: string },
@@ -166,9 +174,19 @@ function completionStatusOf(text: string | undefined): WorkflowTerminalStatus | 
 
 function terminalStatusOf(task: AntigravityTaskCompletion): WorkflowTerminalStatus {
   if (task.canceled) return 'canceled';
+  if (task.failed) return 'failed';
   const fromText = completionStatusOf(task.text);
   if (fromText) return fromText;
   return taskCompletionOutcome(task) === 'failed' ? 'failed' : 'completed';
+}
+
+function taskFailureErrorOf(task: AntigravityTaskCompletion): string | undefined {
+  if (!task.failed) return undefined;
+  const cleaned = task.output
+    .replace(TASK_LOG_FOOTER_RE, '')
+    .replace(TASK_EXEC_ERR_PREFIX_RE, '')
+    .trim();
+  return cleaned || undefined;
 }
 
 function allAgents(view: WorkflowRunView): WorkflowAgentView[] {
@@ -302,7 +320,7 @@ export class AntigravityWorkflowCoordinator {
       run.view.taskId = task.taskId;
     }
     this.clearRunTimers(run);
-    this.refreshTaskLog(run);
+    this.refreshTaskLog(run, { emit: false });
     const logs = parseAntigravityWorkflowCompletionLogs(task.text);
     if (logs) this.applyCompletionLogs(run, logs);
     const wasRegistered = run.registered;
@@ -311,9 +329,12 @@ export class AntigravityWorkflowCoordinator {
       adoptOverAcp,
       task,
     );
-    this.settleRun(run, terminalStatusOf(task), {
+    const status = terminalStatusOf(task);
+    const error = !logs && status === 'failed' ? taskFailureErrorOf(task) : undefined;
+    this.settleRun(run, status, {
       expectContinuation,
       broadcast: true,
+      ...(error !== undefined ? { error } : {}),
     });
     if (adoptOverAcp && wasRegistered) this.host.continueTurn('workflow-task');
     return true;
@@ -326,7 +347,7 @@ export class AntigravityWorkflowCoordinator {
     const run = this.findRun((candidate) => !candidate.final && candidate.taskId === taskId);
     if (!run) return false;
     this.clearRunTimers(run);
-    this.refreshTaskLog(run);
+    this.refreshTaskLog(run, { emit: false });
     this.settleRun(run, 'canceled', { expectContinuation: false, broadcast: true });
     return true;
   }
@@ -348,6 +369,12 @@ export class AntigravityWorkflowCoordinator {
   ): void {
     for (const run of [...this.runs.values()]) {
       if (run.final) continue;
+      if (run.view.status !== 'pending') {
+        if (run.taskId === undefined && run.registered) {
+          this.discoverTaskBinding(run, { registerBackground: false });
+        }
+        this.refreshTaskLog(run, { emit: false });
+      }
       this.settleRun(run, status, {
         broadcast: opts.broadcast ?? true,
         ...(opts.error !== undefined ? { error: opts.error } : {}),
@@ -510,6 +537,7 @@ export class AntigravityWorkflowCoordinator {
     const status = input.status;
     if (status === 'pending') {
       if (run.registered) return;
+      this.clearTimer(run, 'pollTimer');
       run.view.status = 'pending';
       this.emit(run, 'patch');
       return;
@@ -527,8 +555,13 @@ export class AntigravityWorkflowCoordinator {
       }
       // ACP 首帧是声明（isUpdate=false）；批准后的 in_progress 或转录回放才是真正起跑。
       // ACP 已 completed 的短 run 即使转录稍后回放 planner，也不该再登记后台。
-      if (input.isUpdate || (!isAcp && !run.acpCompleted)) this.ensureBackground(run);
+      const startedRunning = input.isUpdate || (!isAcp && !run.acpCompleted);
+      if (startedRunning) this.ensureBackground(run);
       if (text) this.onTaskText(run, text);
+      if (run.taskId === undefined && this.host.discoverWorkflowBindings) {
+        if (startedRunning) this.discoverTaskBinding(run);
+        if (run.taskId === undefined && !run.final) this.schedulePoll(run);
+      }
       return;
     }
 
@@ -536,6 +569,10 @@ export class AntigravityWorkflowCoordinator {
       if (text) {
         const logs = parseAntigravityWorkflowCompletionLogs(text);
         if (logs) {
+          if (run.taskId === undefined) {
+            this.discoverTaskBinding(run, { registerBackground: false });
+          }
+          this.refreshTaskLog(run, { emit: false });
           this.applyCompletionLogs(run, logs);
           this.settleRun(run, completionStatusOf(text) ?? 'completed', {
             expectContinuation: false,
@@ -549,6 +586,12 @@ export class AntigravityWorkflowCoordinator {
     }
 
     if (status === 'failed' || status === 'canceled') {
+      if (run.view.status !== 'pending') {
+        if (run.taskId === undefined) {
+          this.discoverTaskBinding(run, { registerBackground: false });
+        }
+        this.refreshTaskLog(run, { emit: false });
+      }
       this.settleRun(run, status === 'failed' ? 'failed' : 'canceled', {
         broadcast: true,
         ...(status === 'failed' && text?.trim() ? { error: text.trim() } : {}),
@@ -635,9 +678,77 @@ export class AntigravityWorkflowCoordinator {
     });
   }
 
+  private isTaskIdClaimed(taskId: string, exclude: WorkflowRun): boolean {
+    for (const other of this.runs.values()) {
+      if (other !== exclude && other.taskId === taskId) return true;
+    }
+    return false;
+  }
+
+  private discoverTaskBinding(
+    run: WorkflowRun,
+    opts: { registerBackground?: boolean } = {},
+  ): boolean {
+    if (
+      run.final ||
+      this.disposed ||
+      run.taskId !== undefined ||
+      run.view.status === 'pending' ||
+      !this.host.discoverWorkflowBindings
+    ) {
+      return false;
+    }
+    const candidates = this.host.discoverWorkflowBindings().filter((binding) => {
+      if (!binding.taskId) return false;
+      if (this.retiredAliases.has(binding.stepId) || this.retiredTasks.has(binding.taskId)) {
+        return false;
+      }
+      const bound = this.byAlias.get(binding.stepId);
+      if (bound !== undefined && bound !== run) return false;
+      if (this.isTaskIdClaimed(binding.taskId, run)) return false;
+      return true;
+    });
+    if (candidates.length === 0) return false;
+
+    const runDesc =
+      run.view.description?.trim() ||
+      (run.view.name !== WORKFLOW_FALLBACK_NAME ? run.view.name : undefined);
+    const match =
+      candidates.find((b) => run.aliases.has(b.stepId)) ??
+      (run.fingerprint !== '\u0000'
+        ? candidates.find(
+            (b) => b.rawInput !== undefined && fingerprintOf(b.rawInput) === run.fingerprint,
+          )
+        : undefined) ??
+      (runDesc
+        ? candidates.find((b) => {
+            const bDesc =
+              b.description?.trim() || antigravityArg(b.rawInput, 'Description', 'description')?.trim();
+            return bDesc === runDesc && (b.isWorkflowCall || b.rawInput === undefined);
+          })
+        : undefined) ??
+      (!runDesc && candidates.length === 1 && candidates[0]!.isWorkflowCall
+        ? candidates[0]
+        : undefined);
+    if (!match) return false;
+
+    this.bindAlias(run, match.stepId, false);
+    if (opts.registerBackground === false) {
+      run.taskId = match.taskId;
+      run.view.taskId = match.taskId;
+      return true;
+    }
+    this.onTaskId(run, match.taskId, match.description);
+    return true;
+  }
+
   private onAcpCompleted(run: WorkflowRun): void {
     if (run.final || this.disposed) return;
     run.acpCompleted = true;
+    if (run.taskId === undefined && run.registered && this.host.discoverWorkflowBindings) {
+      this.discoverTaskBinding(run);
+      if (run.taskId === undefined && !run.final) this.schedulePoll(run);
+    }
     this.startDrain(run);
   }
 
@@ -646,6 +757,7 @@ export class AntigravityWorkflowCoordinator {
     run.drainTimer = this.host.setTimeout(() => {
       run.drainTimer = undefined;
       if (run.final || this.disposed) return;
+      if (run.taskId === undefined) this.discoverTaskBinding(run);
       this.refreshTaskLog(run);
       if (run.final) return;
       const now = this.host.now();
@@ -675,12 +787,23 @@ export class AntigravityWorkflowCoordinator {
     run.pollTimer = this.host.setTimeout(() => {
       run.pollTimer = undefined;
       if (run.final || this.disposed) return;
-      this.refreshTaskLog(run);
-      if (!run.final) this.schedulePoll(run);
+      if (run.taskId === undefined) {
+        if (run.view.status === 'pending') return;
+        this.discoverTaskBinding(run);
+      } else {
+        this.refreshTaskLog(run);
+      }
+      if (
+        !run.final &&
+        (run.taskId !== undefined ||
+          (this.host.discoverWorkflowBindings !== undefined && run.view.status === 'in_progress'))
+      ) {
+        this.schedulePoll(run);
+      }
     }, this.pollMs);
   }
 
-  private refreshTaskLog(run: WorkflowRun): boolean {
+  private refreshTaskLog(run: WorkflowRun, opts?: { emit?: boolean }): boolean {
     if (run.taskId === undefined || run.final || this.disposed) return false;
     let changed = false;
     const read = this.host.readTaskLog(run.taskId);
@@ -694,7 +817,7 @@ export class AntigravityWorkflowCoordinator {
       if (this.refreshMember(run, childId)) changed = true;
     }
     if (this.addAggregateUsage(run)) changed = true;
-    if (changed) this.emit(run, 'patch');
+    if (changed && opts?.emit !== false) this.emit(run, 'patch');
     return changed;
   }
 
@@ -720,7 +843,7 @@ export class AntigravityWorkflowCoordinator {
   }
 
   private refreshMember(run: WorkflowRun, childId: string): boolean {
-    const read = this.host.readChildTranscript(childId);
+    const read = this.host.readChildTranscript(childId, run.memberRevisions.get(childId));
     if (!read) return false;
     const revision = read.mtimeMs === undefined ? read.text : `${read.size}:${read.mtimeMs}`;
     if (run.memberRevisions.get(childId) === revision) return false;
