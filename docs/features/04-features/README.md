@@ -106,7 +106,7 @@
 | 4.109 手机端不可见会话溯源与通知定位文案精确化（桌面 session.locate 轻量 RPC · 已归档/已删除/赛马/分支多状态精准区分 · 消除「不可在手机查看」与直达页误报「会话已删除」） | [04-109-mobile-session-locate-and-invisible-reasons.md](04-109-mobile-session-locate-and-invisible-reasons.md) |
 | 4.110 手机端首页品牌大标题常驻 · Logo 墨迹文字齐高 · Tab 切换拉霸动效联动（BrandMark 36px 放大 · 消除切 Tab 标题换字 · pullingNonce 驱动 3.2s 单次拉霸开奖与静止态平滑回归） | [04-110-mobile-home-header-logo-scale-and-tab-slot-pull.md](04-110-mobile-home-header-logo-scale-and-tab-slot-pull.md) |
 | 4.111 手机端多图发送全链路高可用 · 选图 Canvas 重采样压缩 · 动态超时扩容 · 本机队列 5s 自动重派防卡死 | [04-111-mobile-image-compression-and-queue-retry.md](04-111-mobile-image-compression-and-queue-retry.md) |
-| 4.112 手机端远程流式输出平滑度升级 · 正文 Drip 打字机与收尾无缝交接 · Thinking 默认折叠 · 跨端队列 Ack 真实回环确认 | [04-112-mobile-stream-drip-handover-and-queue-ack-loop.md](04-112-mobile-stream-drip-handover-and-queue-ack-loop.md) |
+| 4.112 手机端远程流式输出平滑度升级 · 正文 Drip 打字机与收尾无缝交接 · Thinking 默认折叠 · 跨端队列 Ack 真实回环确认 · **2026-11-26 赛马泳道按需单播订阅 + `session.thinking` 独立通道 + 中途基线缝合** | [04-112-mobile-stream-drip-handover-and-queue-ack-loop.md](04-112-mobile-stream-drip-handover-and-queue-ack-loop.md) |
 | 4.113 手机端审批与计划评审全链路体验升级 · 流内等待行交互待办卡片化 · Plan 评审抽屉卡专属排版 · 消息流计划卡文末一键实施 · planImplemented 防重置灰与全端状态机同构 | [04-113-mobile-approval-plan-review-and-implementation-state.md](04-113-mobile-approval-plan-review-and-implementation-state.md) |
 | 4.114 移动端全量抽屉去硬线与去嵌套框重构 · 等待发送队列与输入框间距紧凑化 · doc/doc-and-commit 共性规范收敛 | [04-114-mobile-borderless-sheets-and-queue-layout-compact.md](04-114-mobile-borderless-sheets-and-queue-layout-compact.md) |
 | 4.115 会话锁定保护与置顶对话跨端对齐（锁定防误归档 · 主进程兜底与 4011 错误码 · 移动端 PinnedGroup 置顶区块 · 跨端 setPinned/setLocked 协议对齐 · 置顶文案统一） | [04-115-session-lock-and-pinned-parity.md](04-115-session-lock-and-pinned-parity.md) |

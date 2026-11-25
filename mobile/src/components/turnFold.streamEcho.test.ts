@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { buildStream, type StreamItemOf } from '@shared/turnFold';
-import { mergeStreamEcho } from './turnFold';
+import { mergeStreamEcho, mergeThinkingEcho } from './turnFold';
 import type { RemoteMessage } from '../rpc/protocol';
 
 type StreamItem = StreamItemOf<RemoteMessage>;
@@ -203,6 +203,13 @@ describe('mergeStreamEcho', () => {
     expect(textItems[0]).toMatchObject({ msg: { kind: 'text', text: '前置中文结论' } });
     expect(textItems[1]).toMatchObject({ msg: { kind: 'text', text: '流式尾巴' } });
   });
+
+  it('已有更新回合落盘时，拒绝把陈旧旧回合流缓冲拼到列表尾', () => {
+    const msgs = [user(1), text(1, '第一轮回答'), user(2), text(2, '第二轮回答')];
+    const r = mergeStreamEcho(msgs, streamOf(1, '第一轮残留尾巴'), 99);
+    expect(r.base).toBe(msgs);
+    expect(r.live).toBeNull();
+  });
 });
 
 describe('mergeStreamEcho 思考收尾（实时正文 = 收尾证据）', () => {
@@ -272,5 +279,57 @@ describe('buildStream 过滤裸围栏碎片', () => {
       tool(1),
     ]);
     expect(items.map((it) => it.type)).toEqual(['msg', 'tools']);
+  });
+});
+
+describe('mergeThinkingEcho · 思考流实时对齐', () => {
+  it('尾部已有流式思考块：原位扩展正文并保持原 message id（不丢展开态）', () => {
+    const th = thinking(1, true, '先分析');
+    const msgs = [user(1), th];
+    const res = mergeThinkingEcho(msgs, { turnId: 1, text: '先分析代码结构与依赖' }, 50);
+    expect(res.liveThinking).toBeNull();
+    expect(res.base).toHaveLength(2);
+    expect(res.base[1]).toMatchObject({ kind: 'thinking', id: th.id, text: '先分析代码结构与依赖', streaming: true });
+    expect(msgs[1]).toBe(th);
+  });
+
+  it('尚无落盘思考块且思考进行中：通过 liveThinking 单独返回（可复用权威 messageId）；已结束不再合成', () => {
+    const msgs = [user(1)];
+    const live = mergeThinkingEcho(msgs, { turnId: 1, text: '刚起步的思考', messageId: 'srv-th-1' }, 88);
+    expect(live.base).toBe(msgs);
+    expect(live.liveThinking).toMatchObject({
+      kind: 'thinking',
+      id: 'srv-th-1',
+      turnId: 1,
+      text: '刚起步的思考',
+      streaming: true,
+      createdAt: 88,
+    });
+
+    const ended = mergeThinkingEcho(msgs, { turnId: 1, text: '刚起步的思考', ended: true }, 88);
+    expect(ended.base).toBe(msgs);
+    expect(ended.liveThinking).toBeNull();
+  });
+
+  it('同回合前段思考后已进入工具行：按前缀/权威 messageId 去重，绝不在工具下方合成幽灵思考块', () => {
+    const th: ThinkingMsg = { ...thinking(1, false, '分析完成，准备执行命令'), id: 'srv-th-2' };
+    const msgs = [user(1), th, tool(1, 'in_progress')];
+    // 即使 drip 还在吐前缀或携带相同权威 messageId，也不得在工具行后重复合成
+    const byPrefix = mergeThinkingEcho(msgs, { turnId: 1, text: '分析完成' }, 90);
+    expect(byPrefix.base).toBe(msgs);
+    expect(byPrefix.liveThinking).toBeNull();
+
+    const byId = mergeThinkingEcho(msgs, { turnId: 1, text: '改写过的文本', messageId: 'srv-th-2' }, 91);
+    expect(byId.base).toBe(msgs);
+    expect(byId.liveThinking).toBeNull();
+  });
+
+  it('与 mergeStreamEcho 组合：实时正文到达时仍能就地收尾思考', () => {
+    const th = thinking(1, true, '思考前半');
+    const msgs = [user(1), th];
+    const withThink = mergeThinkingEcho(msgs, { turnId: 1, text: '思考前半+尾巴', ended: true }, 42);
+    const merged = mergeStreamEcho(withThink.base, streamOf(1, '开始写正文'), 43);
+    expect(merged.live).toMatchObject({ kind: 'text', text: '开始写正文', streaming: true });
+    expect(merged.base[1]).toMatchObject({ kind: 'thinking', id: th.id, text: '思考前半+尾巴', streaming: false });
   });
 });

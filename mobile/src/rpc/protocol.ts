@@ -98,6 +98,8 @@ export type {
   RemoteWorkflowAgentView,
   RemoteWorkflowPhaseView,
   RemoteWorkflowRunView,
+  RemoteStreamSnapshot,
+  RemoteRaceLaneSubscribeResult,
   RemoteSkillProposalSaveRequest,
   RemoteSkillProposalTargetOutcome,
   RemoteSkillProposalSaveResult,

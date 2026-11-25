@@ -12,7 +12,7 @@
  *    re-export，公开签名与导出名逐字不变。
  */
 
-import type { RemoteMessage, RemoteRaceRole, SessionRuntimeView } from '../rpc/protocol';
+import type { RemoteMessage, RemoteRaceRole, RemoteStreamSnapshot, SessionRuntimeView } from '../rpc/protocol';
 import { RpcError, type RpcClient } from '../rpc/client';
 
 // ------------------------------------------------------------- 自适应页大小
@@ -326,16 +326,26 @@ export async function loadRaceTailWindow(
   raceId: string,
   role: RemoteRaceRole,
   limit: number = 120,
-): Promise<{ total: number; items: RemoteMessage[] }> {
+): Promise<{ total: number; items: RemoteMessage[]; stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot }> {
   const used = Math.max(1, Math.min(GET_MESSAGES_LIMIT_MAX, Math.floor(limit)));
-  const res = await client.call<{ total: number; items: RemoteMessage[] }>(
+  const res = await client.call<{
+    total: number;
+    items: RemoteMessage[];
+    stream?: RemoteStreamSnapshot;
+    thinking?: RemoteStreamSnapshot;
+  }>(
     'race.messages',
     { raceId, role, limit: used, tail: true },
     30_000,
   );
   const items = Array.isArray(res?.items) ? res.items : [];
   const total = typeof res?.total === 'number' ? res.total : items.length;
-  return { total, items };
+  return {
+    total,
+    items,
+    ...(res?.stream ? { stream: res.stream } : {}),
+    ...(res?.thinking ? { thinking: res.thinking } : {}),
+  };
 }
 
 export async function fetchOlderRange(
@@ -410,11 +420,16 @@ export async function loadTailWindow(
   sessionId: string,
   limit: number,
   opts: { adaptive?: boolean } = {},
-): Promise<{ total: number; items: RemoteMessage[] }> {
+): Promise<{ total: number; items: RemoteMessage[]; stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot }> {
   const adaptive = opts.adaptive === true;
   const used = adaptive ? adaptivePageLimit(sessionId, limit) : Math.max(1, Math.min(500, Math.floor(limit)));
   try {
-    const res = await client.call<{ total: number; items: RemoteMessage[] }>(
+    const res = await client.call<{
+      total: number;
+      items: RemoteMessage[];
+      stream?: RemoteStreamSnapshot;
+      thinking?: RemoteStreamSnapshot;
+    }>(
       'session.getMessagesTail',
       { sessionId, limit: used },
       30_000,
@@ -422,7 +437,12 @@ export async function loadTailWindow(
     const items = Array.isArray(res?.items) ? res.items : [];
     const total = typeof res?.total === 'number' ? res.total : items.length;
     if (adaptive) learnPageBytes(sessionId, items.length > 0 ? items.length : used, items);
-    return { total, items };
+    return {
+      total,
+      items,
+      ...(res?.stream ? { stream: res.stream } : {}),
+      ...(res?.thinking ? { thinking: res.thinking } : {}),
+    };
   } catch (err) {
     if (!(err instanceof RpcError) || err.code !== -32601) throw err;
     const head = await client.call<{ total: number; items: RemoteMessage[] }>('session.getMessages', { sessionId, offset: 0, limit: 1 }, 30_000);

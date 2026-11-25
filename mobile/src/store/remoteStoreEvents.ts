@@ -33,6 +33,7 @@ import { normalizeDispatchAborted } from './dispatchAborted';
 import { reduceRaceUpdatedPush } from './raceSnapshotReducer';
 import { clearRuntimeSwarmOnUndo, shouldClearSwarmDismiss } from './remoteRuntimePush';
 import { archivedPatchFor, mergeVisibleSessions, upsertSession } from './sessionListReconcile';
+import { applyStreamChunk, type StreamBufferEntry } from './streamBuffer';
 import { remoteSyncGate, type PullToken } from './syncRequestGate';
 import { applyTaskProgressEvent, applyToolActivityEvent, pruneTaskProgressForSession } from './taskProgressOverlay';
 import type { RemoteStore } from './remoteStore';
@@ -82,15 +83,18 @@ export function workspaceFileRefs(paths: string[] | undefined): string[] | undef
   return kept.length > 0 ? kept : undefined;
 }
 
-/** 全量刷新兜底清理：会话已回 idle/error/closed，清掉遗留的 dispatching/stream 标。 */
+/** 全量刷新兜底清理：会话已回 idle/error/closed，清掉遗留的 dispatching/stream/thinking 标。 */
 export function stripStaleActivity(
   summaries: SessionSummary[],
   dispatching: Record<string, boolean>,
-  streamBySession: Record<string, { turnId: number; text: string; ended?: boolean }>,
-): Partial<Pick<RemoteStore, 'dispatching' | 'streamBySession'>> {
+  streamBySession: Record<string, StreamBufferEntry>,
+  thinkingBySession?: Record<string, StreamBufferEntry>,
+): Partial<Pick<RemoteStore, 'dispatching' | 'streamBySession' | 'thinkingBySession'>> {
   let touched = false;
+  let thinkingTouched = false;
   const d = { ...dispatching };
   const s = { ...streamBySession };
+  const th = thinkingBySession ? { ...thinkingBySession } : undefined;
   for (const sum of summaries) {
     if (sum.status === 'idle' || sum.status === 'error' || sum.status === 'closed') {
       if (d[sum.id] !== undefined) {
@@ -101,9 +105,17 @@ export function stripStaleActivity(
         delete s[sum.id];
         touched = true;
       }
+      if (th && th[sum.id] !== undefined) {
+        delete th[sum.id];
+        thinkingTouched = true;
+      }
     }
   }
-  return touched ? { dispatching: d, streamBySession: s } : {};
+  if (!touched && !thinkingTouched) return {};
+  return {
+    ...(touched ? { dispatching: d, streamBySession: s } : {}),
+    ...(thinkingTouched && th ? { thinkingBySession: th } : {}),
+  };
 }
 
 export type SettledRpc<T> = { ok: true; v: T; sync?: RemoteSyncEnvelopeMeta } | { ok: false; err: unknown };
@@ -242,7 +254,7 @@ export function resolveRefreshAllPatch(
         crons: safeCrons,
         settings: safeSettings,
         sessionsLoaded: true,
-        ...stripStaleActivity(visible, current.dispatching, current.streamBySession),
+        ...stripStaleActivity(visible, current.dispatching, current.streamBySession, current.thinkingBySession),
       };
     } else {
       patch = {
@@ -384,11 +396,16 @@ export function applyRemoteStoreEvent(
       ) {
         const d = { ...get().dispatching };
         const s = { ...get().streamBySession };
+        const th = { ...get().thinkingBySession };
         const hadD = d[summary.id] !== undefined;
         const cur = s[summary.id];
+        const curTh = th[summary.id];
         if (hadD) delete d[summary.id];
         if (cur && !cur.ended) s[summary.id] = { ...cur, ended: true };
-        if (hadD || (cur && !cur.ended)) set({ dispatching: d, streamBySession: s });
+        if (curTh && !curTh.ended) th[summary.id] = { ...curTh, ended: true };
+        if (hadD || (cur && !cur.ended) || (curTh && !curTh.ended)) {
+          set({ dispatching: d, streamBySession: s, thinkingBySession: th });
+        }
       }
       break;
     }
@@ -408,9 +425,12 @@ export function applyRemoteStoreEvent(
       const cur = get().streamBySession[sid];
       const streamBySession = { ...get().streamBySession };
       if (cur) streamBySession[sid] = { ...cur, ended: true };
+      const curTh = get().thinkingBySession[sid];
+      const thinkingBySession = { ...get().thinkingBySession };
+      if (curTh) thinkingBySession[sid] = { ...curTh, ended: true };
       const dispatching = { ...get().dispatching };
       delete dispatching[sid];
-      set({ streamBySession, dispatching });
+      set({ streamBySession, thinkingBySession, dispatching });
       get().invalidateMessages(sid);
       deps.scheduleDigestRefresh();
       break;
@@ -431,15 +451,48 @@ export function applyRemoteStoreEvent(
     }
     case 'session.stream': {
       const sid = String(p.sessionId);
-      const cur = get().streamBySession[sid];
       if (document.hidden) break;
-      const sameTurn = cur && cur.turnId === Number(p.turnId);
-      set({
-        streamBySession: {
-          ...get().streamBySession,
-          [sid]: { turnId: Number(p.turnId), text: (sameTurn ? cur.text : '') + String(p.append ?? '') },
-        },
-      });
+      const turnId = Number(p.turnId);
+      const append = String(p.append ?? '');
+      const offset = typeof p.offset === 'number' && Number.isFinite(p.offset) ? p.offset : undefined;
+      const cur = get().streamBySession[sid];
+      const { next, needResync } = applyStreamChunk(cur, { turnId, append, offset });
+      const curTh = get().thinkingBySession[sid];
+      const closeThinking = curTh && curTh.turnId === turnId && !curTh.ended;
+      const patch: Partial<RemoteStore> = {};
+      if (next !== cur) {
+        patch.streamBySession = { ...get().streamBySession, [sid]: next };
+      }
+      if (closeThinking) {
+        patch.thinkingBySession = { ...get().thinkingBySession, [sid]: { ...curTh, ended: true } };
+      }
+      if (patch.streamBySession || patch.thinkingBySession) set(patch);
+      if (needResync) get().invalidateMessages(sid);
+      break;
+    }
+    case 'session.thinking': {
+      const sid = String(p.sessionId);
+      const turnId = Number(p.turnId);
+      const ended = p.ended === true;
+      if (document.hidden) {
+        if (ended) {
+          const cur = get().thinkingBySession[sid];
+          if (cur && cur.turnId === turnId && !cur.ended) {
+            set({ thinkingBySession: { ...get().thinkingBySession, [sid]: { ...cur, ended: true } } });
+          }
+        }
+        break;
+      }
+      const append = String(p.append ?? '');
+      const offset = typeof p.offset === 'number' && Number.isFinite(p.offset) ? p.offset : undefined;
+      const reset = p.reset === true;
+      const messageId = typeof p.messageId === 'string' && p.messageId ? p.messageId : undefined;
+      const cur = get().thinkingBySession[sid];
+      const { next, needResync } = applyStreamChunk(cur, { turnId, append, offset, reset, ended, messageId });
+      if (next !== cur) {
+        set({ thinkingBySession: { ...get().thinkingBySession, [sid]: next } });
+      }
+      if (needResync) get().invalidateMessages(sid);
       break;
     }
     case 'session.runtime': {

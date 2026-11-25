@@ -38,6 +38,7 @@ import {
   type EffortFallback,
 } from '@shared/sessionRuntimeSelect';
 import { SUBAGENT_APPLY_EVENT, normalizeSubagentApplyStatus } from '@shared/subagentApply';
+import { sliceInheritedHistory } from '@shared/raceContext';
 import type { RemoteEventMap, RemoteEventMethod } from '@shared/remoteEventContracts';
 import type { RemoteSyncEnvelopeMeta } from '@shared/remoteSync';
 import { RemoteSyncVersionTracker } from './remoteSyncVersions';
@@ -58,6 +59,7 @@ import {
   type RemoteRelayProviderView,
   type RemoteScreencastFrame,
   type RemoteStatusView,
+  type RemoteStreamSnapshot,
   type SessionRuntimeView,
   type TailscaleRelayView,
   type WebPushPayload,
@@ -115,6 +117,15 @@ import { InputUnlockManager } from './inputUnlock';
 import { ScreencastHub } from './screencastHub';
 import { TaskProgressCoalescer } from './taskProgressCoalescer';
 import { RemoteSessionResume } from './remoteSessionResume';
+import {
+  LaneStreamTracker,
+  MAX_STREAM_ACCUMULATED_CHARS,
+  buildTurnStreamBaseline,
+  buildTurnThinkingBaseline,
+  collectOpenTurnToolIds,
+  findTrailingThinkingMessageId,
+  type ThinkingBuffer,
+} from './laneStreamTracker';
 const SCOPE = 'remote';
 
 /**
@@ -158,11 +169,10 @@ const LIST_CHANGED_DEBOUNCE_MS = 500;
  *  worktree.pendingSummary 到底是几个 worktree、几个 git 进程、卡在哪一阶段，
  *  全靠人肉反推。1s 是「用户能感觉到卡」的量级，低于它的调用不刷屏。 */
 const SLOW_RPC_WARN_MS = 1_000;
-/** 流式快照节流：text.delta 攒批后以 append 增量推手机（实时回显）。
- *  300ms 一批（~3.3 帧/s，个人 relay 带宽仍无压力）——手机端有 drip 平滑层
- *  （mobile/src/hooks/useDripText.ts）按 40ms 节拍匀速释放，攒批越短批次间
- *  的空窗越小，观感越接近连续打字。 */
-const STREAM_FLUSH_MS = 300;
+/** 流式快照节流：text.delta / thinking.delta 攒批后以 append 增量推手机（实时回显）。
+ *  150ms 一批（~6.7 帧/s，与终端流同频）——手机端有 drip 平滑层
+ *  （mobile/src/hooks/useDripText.ts）按 40ms 节拍匀速释放，缩短首字延迟与批次空窗。 */
+const STREAM_FLUSH_MS = 150;
 /** 远程终端输出攒批：PTY 输出是高频小 chunk，逐条推会打穿 per-conn 限速；
  *  150ms 窗口合并成一条 terminal.data（人眼感知仍近实时）。 */
 const TERMINAL_FLUSH_MS = 150;
@@ -287,6 +297,12 @@ export class RemoteService {
    *  缝成一整块（桌面渲染层 foldMessage 按「尾部流式段」自然分段，手机
    *  流通道只有 turnId + append，边界信号必须在这里重建）。 */
   private streamBuffers = new Map<string, StreamBuffer>();
+  /** 活跃回合思考流缓冲（sessionId → 单段思考增量批）：独立于正文流，避免互相污染。 */
+  private thinkingBuffers = new Map<string, ThinkingBuffer>();
+  /** 本回合已见 toolCallId（独立于 streamBuffers，避免正文尚未开始时的工具就地刷新误切段/误关思考）。 */
+  private seenToolIds = new Map<string, { turnId: number; ids: Set<string> }>();
+  /** 赛马泳道按需流订阅表（connId ↔ sessionId）：仅单播给正在查看该泳道的连接。 */
+  private readonly laneStreams = new LaneStreamTracker();
 
   /** 远程终端输出攒批（PTY key → 待冲刷 chunk 串 + 路由信息）。断线期入栈即丢
    *  （ingest 入口查 connected），重连后手机端重新 open/attach 拿 replay 兜底。 */
@@ -415,6 +431,7 @@ export class RemoteService {
     if (this.disposed || this.startedOnce) return;
     this.startedOnce = true;
     if (!this.enabled()) return;
+    this.primeActiveVisibleSessions();
     this.syncLegs();
   }
 
@@ -546,6 +563,14 @@ export class RemoteService {
       // 远程停用 = 信任域整体关闭：观测流全停、全部口令放行即时作废。
       this.hub.stopAll();
       this.inputUnlock.clearAll('remote disabled');
+      this.laneStreams.clearAllConns();
+      for (const buf of this.streamBuffers.values()) clearTimeout(buf.timer);
+      this.streamBuffers.clear();
+      for (const buf of this.thinkingBuffers.values()) clearTimeout(buf.timer);
+      this.thinkingBuffers.clear();
+      this.seenToolIds.clear();
+    } else {
+      this.primeActiveVisibleSessions();
     }
     for (const provider of this.orderedProviders()) {
       try {
@@ -609,6 +634,10 @@ export class RemoteService {
     powerMonitor.off('unlock-screen', this.onPowerWake);
     for (const buf of this.streamBuffers.values()) clearTimeout(buf.timer);
     this.streamBuffers.clear();
+    for (const buf of this.thinkingBuffers.values()) clearTimeout(buf.timer);
+    this.thinkingBuffers.clear();
+    this.seenToolIds.clear();
+    this.laneStreams.clearAllConns();
     this.taskProgress.dispose();
     this.clearConns();
     if (this.eventTimer) clearTimeout(this.eventTimer);
@@ -628,6 +657,7 @@ export class RemoteService {
     }
     this.conns.clear();
     this.resume.clearAllConns();
+    this.pruneOrphanedLaneBuffers(this.laneStreams.clearAllConns());
     this.clearTerminalBuffers();
   }
 
@@ -638,6 +668,7 @@ export class RemoteService {
         if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
         this.conns.delete(key);
         this.resume.clearConn(key);
+        this.pruneOrphanedLaneBuffers(this.laneStreams.clearConn(key));
         this.hub.detachConn(key);
       }
     }
@@ -687,6 +718,7 @@ export class RemoteService {
     if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
     this.conns.delete(connId);
     this.resume.clearConn(connId);
+    this.pruneOrphanedLaneBuffers(this.laneStreams.clearConn(connId));
     this.hub.detachConn(connId);
     if (conn?.leg && conn.rawConnId !== undefined) {
       conn.leg.sendRaw({
@@ -728,6 +760,7 @@ export class RemoteService {
           if (conn?.unauthTimer) clearTimeout(conn.unauthTimer);
           this.conns.delete(key);
           this.resume.clearConn(key);
+          this.pruneOrphanedLaneBuffers(this.laneStreams.clearConn(key));
           this.hub.detachConn(key);
         },
       },
@@ -917,6 +950,7 @@ export class RemoteService {
     if (conn.unauthTimer) clearTimeout(conn.unauthTimer);
     conn.unauthTimer = undefined;
     this.resume.clearConn(conn.connId);
+    this.pruneOrphanedLaneBuffers(this.laneStreams.clearConn(conn.connId));
     this.registry.touchLastSeen(deviceId);
     // 同一设备允许并存的多个页签/连接（按 deviceId 信任，不再互踢）。
     log.info(SCOPE, 'auth ok', { conn: conn.connId, deviceId, invite: type === 'invite', tokenFp: tokenFingerprint(token) });
@@ -1068,20 +1102,28 @@ export class RemoteService {
         runtimeCache: this.runtimeCache,
         runtimeCacheEngine: this.runtimeCacheEngine,
         streamBuffers: this.streamBuffers,
+        thinkingBuffers: this.thinkingBuffers,
         tracker: this.tracker,
         notifications: this.deps.notifications,
         taskProgress: this.taskProgress,
         metaOf: (id) => this.metaOf(id),
+        hasStreamConsumer: (id, meta) => this.hasStreamConsumer(id, meta),
         runtimeFor: (m) => this.runtimeFor(m),
         invalidateRuntime: (id) => this.invalidateRuntime(id),
         markUpdated: (id) => this.markUpdated(id),
         pushRuntime: (m) => this.pushRuntime(m),
         push: (method, params) => this.push(method, params),
+        pushSessionInvalidate: (id) => this.pushSessionInvalidate(id),
         nextRuntimeSeq: (id) => this.nextRuntimeSeq(id),
         flushStream: (id, sb) => this.flushStream(id, sb),
+        flushThinking: (id, tb, ended) => this.flushThinking(id, tb, ended),
+        clearSessionStreamState: (id) => this.clearSessionStreamState(id),
         scheduleTurnEnded: (id, tid) => this.scheduleTurnEnded(id, tid),
         noteStreamDivider: (id, tid) => this.noteStreamDivider(id, tid),
-        noteStreamDelta: (id, tid, t) => this.noteStreamDelta(id, tid, t),
+        noteStreamDelta: (id, tid, t, mid) => this.noteStreamDelta(id, tid, t, mid),
+        noteThinkingDelta: (id, tid, t, mid) => this.noteThinkingDelta(id, tid, t, mid),
+        closeThinkingSegment: (id, tid) => this.closeThinkingSegment(id, tid),
+        handleThinkingPromote: (id, tid) => this.handleThinkingPromote(id, tid),
         noteToolDivider: (id, tid, tcid) => this.noteToolDivider(id, tid, tcid),
         dispatchApprovalPush: (card) => { void this.dispatchApprovalPush(card); },
       },
@@ -1157,11 +1199,8 @@ export class RemoteService {
     if (opts?.deleted || !meta) {
       this.queueMirror.delete(sessionId);
     }
-    const stream = this.streamBuffers.get(sessionId);
-    if (stream) {
-      clearTimeout(stream.timer);
-      this.streamBuffers.delete(sessionId);
-    }
+    this.clearSessionStreamState(sessionId);
+    this.laneStreams.dropSession(sessionId);
     this.taskProgress.dropSession(sessionId);
     const turnEnded = this.turnEndedTimers.get(sessionId);
     if (turnEnded) {
@@ -1314,7 +1353,165 @@ export class RemoteService {
 
   // ------------------------------------------------------- stream snapshot
 
-  private noteStreamDelta(sessionId: string, turnId: number, text: string): void {
+  private isActiveStreamSession(meta: SessionMeta | undefined): boolean {
+    return !!meta && !meta.archived && (meta.status === 'running' || meta.status === 'awaiting');
+  }
+
+  private scopedSessionMessages(sessionId: string, meta?: SessionMeta) {
+    const raw = this.deps.sessions.getMessages?.(sessionId) ?? [];
+    return sliceInheritedHistory(raw, meta?.forkSeedCount);
+  }
+
+  private clearSessionStreamState(sessionId: string): void {
+    const sb = this.streamBuffers.get(sessionId);
+    if (sb) {
+      clearTimeout(sb.timer);
+      this.streamBuffers.delete(sessionId);
+    }
+    const tb = this.thinkingBuffers.get(sessionId);
+    if (tb) {
+      clearTimeout(tb.timer);
+      this.thinkingBuffers.delete(sessionId);
+    }
+    this.seenToolIds.delete(sessionId);
+  }
+
+  private pruneOrphanedLaneBuffers(sessionIds: readonly string[]): void {
+    for (const sid of sessionIds) {
+      if (this.laneStreams.hasSubscribers(sid)) continue;
+      const meta = this.metaOf(sid);
+      if (meta && isRemoteEventVisible(meta)) continue;
+      this.clearSessionStreamState(sid);
+    }
+  }
+
+  private primeActiveVisibleSessions(): void {
+    this.deps.sessions.flushBatchNow?.();
+    for (const meta of this.deps.sessions.list()) {
+      if (isRemoteEventVisible(meta) && this.isActiveStreamSession(meta)) {
+        this.primeActiveStreamBuffers(meta.id);
+      }
+    }
+  }
+
+  private hasStreamConsumer(sessionId: string, meta?: SessionMeta): boolean {
+    const resolved = meta ?? this.metaOf(sessionId);
+    if (!resolved) return false;
+    return isRemoteEventVisible(resolved) || this.laneStreams.hasSubscribers(sessionId);
+  }
+
+  /** 向订阅指定赛马泳道的连接按需单播事件（遵守后台隐藏连接流式抑制，绝不污染全局回放环）。 */
+  private pushToLaneSubscribers<M extends RemoteEventMethod>(
+    sessionId: string,
+    method: M,
+    params: RemoteEventMap[M],
+  ): void {
+    for (const connId of this.laneStreams.subscribersFor(sessionId)) {
+      if (this.resume.shouldSuppressForHiddenConn(connId, method, params)) continue;
+      this.pushTo(connId, method, params);
+    }
+  }
+
+  private pushSessionInvalidate(sessionId: string): void {
+    const meta = this.metaOf(sessionId);
+    if (meta && isRemoteEventVisible(meta)) {
+      this.push('session.invalidate', { sessionId });
+    } else if (this.laneStreams.hasSubscribers(sessionId)) {
+      this.pushToLaneSubscribers(sessionId, 'session.invalidate', { sessionId });
+    }
+  }
+
+  /** 赛马泳道按需流式订阅（race.subscribeLane）：先冲刷 16ms 合批防重放，再登记连接并预热基线。 */
+  subscribeLane(
+    connId: string,
+    sessionId: string,
+  ): { stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot } {
+    this.deps.sessions.flushBatchNow?.();
+    this.pruneOrphanedLaneBuffers(this.laneStreams.subscribe(connId, sessionId));
+    return this.primeActiveStreamBuffers(sessionId);
+  }
+
+  /** 赛马泳道取消订阅（race.unsubscribeLane）：无剩余订阅者时回收赛马角色缓冲。 */
+  unsubscribeLane(connId: string, sessionId?: string): void {
+    this.pruneOrphanedLaneBuffers(this.laneStreams.unsubscribe(connId, sessionId));
+  }
+
+  /** 获取活跃会话当前回合的正文/思考累积基线（仅 running/awaiting 且已剥离 forkSeedCount 继承历史）。 */
+  getActiveStreamSnapshots(sessionId: string): { stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot } {
+    const meta = this.metaOf(sessionId);
+    if (!this.isActiveStreamSession(meta)) return {};
+    const sb = this.streamBuffers.get(sessionId);
+    const tb = this.thinkingBuffers.get(sessionId);
+    const msgs = !sb || !tb ? this.scopedSessionMessages(sessionId, meta) : [];
+    const stream = sb
+      ? (!sb.overflowed && sb.accumulated ? { turnId: sb.turnId, text: sb.accumulated } : undefined)
+      : (() => {
+          const base = buildTurnStreamBaseline(msgs);
+          return base ? { turnId: base.turnId, text: base.text } : undefined;
+        })();
+    const thinking = tb
+      ? (tb.active && !tb.overflowed && tb.accumulated
+          ? { turnId: tb.turnId, text: tb.accumulated, ...(tb.messageId ? { messageId: tb.messageId } : {}) }
+          : undefined)
+      : (() => {
+          const base = buildTurnThinkingBaseline(msgs);
+          return base ? { turnId: base.turnId, text: base.text, ...(base.messageId ? { messageId: base.messageId } : {}) } : undefined;
+        })();
+    return {
+      ...(stream ? { stream } : {}),
+      ...(thinking ? { thinking } : {}),
+    };
+  }
+
+  /** 中途订阅/启服时，若内存缓冲尚空则从已切片的当前回合消息预热，保证后续 offset 与工具去重严格衔接。 */
+  private primeActiveStreamBuffers(
+    sessionId: string,
+  ): { stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot } {
+    const meta = this.metaOf(sessionId);
+    if (!this.isActiveStreamSession(meta)) return {};
+    const msgs = this.scopedSessionMessages(sessionId, meta);
+    if (!this.seenToolIds.has(sessionId)) {
+      const openTools = collectOpenTurnToolIds(msgs);
+      if (openTools && openTools.toolIds.size > 0) {
+        this.seenToolIds.set(sessionId, { turnId: openTools.turnId, ids: openTools.toolIds });
+      }
+    }
+    if (!this.streamBuffers.has(sessionId)) {
+      const base = buildTurnStreamBaseline(msgs);
+      if (base) {
+        this.streamBuffers.set(sessionId, {
+          turnId: base.turnId,
+          chunks: [],
+          accumulated: base.text,
+          emittedLen: base.text.length,
+          sawDivider: base.sawDivider,
+          produced: base.text.length > 0,
+          toolIds: base.toolIds,
+          ...(base.lastMessageId ? { lastMessageId: base.lastMessageId } : {}),
+          timer: undefined,
+        });
+      }
+    }
+    if (!this.thinkingBuffers.has(sessionId)) {
+      const thinkBase = buildTurnThinkingBaseline(msgs);
+      if (thinkBase) {
+        this.thinkingBuffers.set(sessionId, {
+          turnId: thinkBase.turnId,
+          chunks: [],
+          accumulated: thinkBase.text,
+          emittedLen: thinkBase.text.length,
+          pendingReset: false,
+          active: true,
+          ...(thinkBase.messageId ? { messageId: thinkBase.messageId } : {}),
+          ...(thinkBase.lastMessageId ? { lastMessageId: thinkBase.lastMessageId } : {}),
+          timer: undefined,
+        });
+      }
+    }
+    return this.getActiveStreamSnapshots(sessionId);
+  }
+
+  private noteStreamDelta(sessionId: string, turnId: number, text: string, messageId?: string): void {
     if (!text) return;
     // 裸 ``` / ~~~ 碎片也必须进流：落盘侧 foldMessage 原样保留它们，流通道若
     // 丢弃会让手机端 mergeStreamEcho 的前缀对齐永久分叉（段序错位的源头）。
@@ -1324,14 +1521,31 @@ export class RemoteService {
       // 新回合：冲刷上一回合尾巴后换新缓冲（边界状态随缓冲换代清零）。
       if (buf && buf.chunks.length > 0) this.flushStream(sessionId, buf);
       if (buf?.timer) clearTimeout(buf.timer);
-      buf = { turnId, chunks: [], sawDivider: false, produced: false, toolIds: new Set(), timer: undefined };
+      buf = {
+        turnId,
+        chunks: [],
+        accumulated: '',
+        emittedLen: 0,
+        sawDivider: false,
+        produced: false,
+        toolIds: new Set(),
+        timer: undefined,
+      };
       this.streamBuffers.set(sessionId, buf);
     }
+    if (messageId && buf.lastMessageId && buf.lastMessageId !== messageId && buf.produced) {
+      buf.sawDivider = true;
+    }
+    if (messageId) buf.lastMessageId = messageId;
     // 段边界落成 markdown 段落分隔：手机端流式气泡按 \n\n 分段渲染，
     // 同回合多个 text 碎段不再缝成一整块（桌面端 foldMessage 天然分段，无此问题）。
-    if (buf.sawDivider) buf.chunks.push('\n\n');
+    const added = buf.sawDivider ? `\n\n${text}` : text;
     buf.sawDivider = false;
-    buf.chunks.push(text);
+    buf.chunks.push(added);
+    if (!buf.overflowed) {
+      if (buf.accumulated.length + added.length <= MAX_STREAM_ACCUMULATED_CHARS) buf.accumulated += added;
+      else buf.overflowed = true;
+    }
     buf.produced = true;
     buf.timer ??= setTimeout(() => {
       const cur = this.streamBuffers.get(sessionId);
@@ -1340,23 +1554,28 @@ export class RemoteService {
     if (buf.timer.unref) buf.timer.unref();
   }
 
-  /** 段边界登记：text.delta 之间出现过思考流 / 审批卡时，下一批正文前补段落分隔。
-   *  判据用 produced（本回合是否产出过正文）而非 chunks 非空 —— 缓冲每 600ms
-   *  冲刷一次，思考/工具事件几乎总落在冲刷后的空窗里。缓冲不存在或已换代
-   *  （新回合未产出正文）时为无害 no-op。 */
+  /** 段边界登记：text.delta 之间出现过思考流 / 审批卡 / 计划卡 / 插话时，下一批正文前补段落分隔。 */
   private noteStreamDivider(sessionId: string, turnId: number): void {
     const buf = this.streamBuffers.get(sessionId);
     if (buf && buf.turnId === turnId && buf.produced) buf.sawDivider = true;
   }
 
-  /** 工具行边界：仅新 toolCallId 切段 —— kimi 等引擎会在正文流式途中对仍在跑的
-   *  工具高频推同 id 就地刷新（桌面 foldMessage 同规则不收尾流式段），误切会把
-   *  一段正文劈成多段。 */
-  private noteToolDivider(sessionId: string, turnId: number, toolCallId: string): void {
+  /** 工具行边界（独立于 streamBuffers 追踪）：仅新 toolCallId 返回 true 并切正文/思考段，
+   *  同 id 就地刷新（kimi / 后台子代理进度）返回 false，不劈开正文或误关思考流。 */
+  private noteToolDivider(sessionId: string, turnId: number, toolCallId: string): boolean {
+    let seen = this.seenToolIds.get(sessionId);
+    if (!seen || seen.turnId !== turnId) {
+      seen = { turnId, ids: new Set() };
+      this.seenToolIds.set(sessionId, seen);
+    }
+    if (seen.ids.has(toolCallId)) return false;
+    seen.ids.add(toolCallId);
     const buf = this.streamBuffers.get(sessionId);
-    if (!buf || buf.turnId !== turnId || buf.toolIds.has(toolCallId)) return;
-    buf.toolIds.add(toolCallId);
-    if (buf.produced) buf.sawDivider = true;
+    if (buf && buf.turnId === turnId) {
+      buf.toolIds.add(toolCallId);
+      if (buf.produced) buf.sawDivider = true;
+    }
+    return true;
   }
 
   private flushStream(sessionId: string, buf: StreamBuffer): void {
@@ -1365,19 +1584,138 @@ export class RemoteService {
     if (buf.timer) clearTimeout(buf.timer);
     buf.timer = undefined;
     if (!append) return;
-    this.push('session.stream', { sessionId, turnId: buf.turnId, append });
+    if (buf.overflowed) {
+      // 超 200k 上限后不再发无法与快照缝合的高位 offset 帧，回退常规节流 invalidate。
+      this.taskProgress.noteActivityInvalidate(sessionId);
+      return;
+    }
+    const offset = buf.emittedLen;
+    buf.emittedLen += append.length;
+    const payload = { sessionId, turnId: buf.turnId, append, offset };
+    const meta = this.metaOf(sessionId);
+    if (meta && isRemoteEventVisible(meta)) {
+      this.push('session.stream', payload);
+    } else if (this.laneStreams.hasSubscribers(sessionId)) {
+      this.pushToLaneSubscribers(sessionId, 'session.stream', payload);
+    }
+  }
+
+  private noteThinkingDelta(sessionId: string, turnId: number, text: string, messageId?: string): void {
+    if (!text) return;
+    let buf = this.thinkingBuffers.get(sessionId);
+    const msgIdChanged = Boolean(messageId && buf?.lastMessageId && buf.lastMessageId !== messageId);
+    if (!buf || buf.turnId !== turnId || !buf.active || msgIdChanged) {
+      if (buf && buf.chunks.length > 0) this.flushThinking(sessionId, buf, true);
+      if (buf?.timer) clearTimeout(buf.timer);
+      buf = {
+        turnId,
+        chunks: [],
+        accumulated: '',
+        emittedLen: 0,
+        pendingReset: true,
+        active: true,
+        ...(messageId ? { lastMessageId: messageId } : {}),
+        timer: undefined,
+      };
+      this.thinkingBuffers.set(sessionId, buf);
+    } else if (messageId) {
+      buf.lastMessageId = messageId;
+    }
+    buf.chunks.push(text);
+    if (!buf.overflowed) {
+      if (buf.accumulated.length + text.length <= MAX_STREAM_ACCUMULATED_CHARS) buf.accumulated += text;
+      else buf.overflowed = true;
+    }
+    buf.timer ??= setTimeout(() => {
+      const cur = this.thinkingBuffers.get(sessionId);
+      if (cur === buf && cur.chunks.length > 0) this.flushThinking(sessionId, cur);
+    }, STREAM_FLUSH_MS);
+    if (buf.timer.unref) buf.timer.unref();
+  }
+
+  private closeThinkingSegment(sessionId: string, turnId: number): void {
+    const buf = this.thinkingBuffers.get(sessionId);
+    if (!buf || buf.turnId > turnId || !buf.active) return;
+    if (buf.chunks.length > 0) {
+      this.flushThinking(sessionId, buf, true);
+    } else if (buf.emittedLen > 0 && !buf.overflowed) {
+      // 显式发空尾收口帧（ended=true），防止工具行先于正文到达时手机端合成幽灵思考块。
+      this.emitThinkingFrame(sessionId, {
+        sessionId,
+        turnId: buf.turnId,
+        append: '',
+        offset: buf.emittedLen,
+        ended: true,
+        ...(buf.messageId ? { messageId: buf.messageId } : {}),
+      });
+    }
+    if (buf.timer) clearTimeout(buf.timer);
+    buf.timer = undefined;
+    buf.active = false;
+  }
+
+  private handleThinkingPromote(sessionId: string, turnId: number): void {
+    this.closeThinkingSegment(sessionId, turnId);
+    // thinking.promote 不经 text.delta 直接改写落盘消息：清掉旧正文流缓冲，由 invalidate 拉取权威基线。
+    const sb = this.streamBuffers.get(sessionId);
+    if (sb && sb.turnId <= turnId) {
+      clearTimeout(sb.timer);
+      this.streamBuffers.delete(sessionId);
+    }
+    this.pushSessionInvalidate(sessionId);
+  }
+
+  private emitThinkingFrame(sessionId: string, payload: RemoteEventMap['session.thinking']): void {
+    const meta = this.metaOf(sessionId);
+    if (meta && isRemoteEventVisible(meta)) {
+      this.push('session.thinking', payload);
+    } else if (this.laneStreams.hasSubscribers(sessionId)) {
+      this.pushToLaneSubscribers(sessionId, 'session.thinking', payload);
+    }
+  }
+
+  private flushThinking(sessionId: string, buf: ThinkingBuffer, ended = false): void {
+    const append = buf.chunks.join('');
+    buf.chunks = [];
+    if (buf.timer) clearTimeout(buf.timer);
+    buf.timer = undefined;
+    if (!append) return;
+    if (buf.overflowed) {
+      this.taskProgress.noteActivityInvalidate(sessionId);
+      return;
+    }
+    const meta = this.metaOf(sessionId);
+    buf.messageId ??= findTrailingThinkingMessageId(this.scopedSessionMessages(sessionId, meta), buf.turnId);
+    const offset = buf.emittedLen;
+    const reset = buf.pendingReset;
+    buf.pendingReset = false;
+    buf.emittedLen += append.length;
+    this.emitThinkingFrame(sessionId, {
+      sessionId,
+      turnId: buf.turnId,
+      append,
+      offset,
+      ...(reset ? { reset: true } : {}),
+      ...(ended ? { ended: true } : {}),
+      ...(buf.messageId ? { messageId: buf.messageId } : {}),
+    });
   }
 
   // ------------------------------------------------- activity invalidate
   // 执行过程可见性（tool.upsert / plan.update / thinking.delta）：按会话节流推
-  // session.invalidate，手机端收到后走既有三段式 refetch 拉最新消息（工具行、
-  // 计划卡、思考卡）。间隔取 2.5s：一次 refetch ≈ 1–2 个 RPC，稳态 < 1 req/s，
-  // 远低于 per-conn 限速；同时保证执行中的界面最多滞后 ~3s。
+  // session.invalidate，手机端收到后拉最新消息（工具行、计划卡、思考卡）。
 
   /** 同会话两次 invalidate 的最小间隔与子代理增量合批（实现见 taskProgressCoalescer.ts）。 */
   private readonly taskProgress = new TaskProgressCoalescer({
-    pushInvalidate: (sessionId) => this.push('session.invalidate', { sessionId }),
-    pushTaskProgress: (p) => this.push('session.taskProgress', p),
+    pushInvalidate: (sessionId) => this.pushSessionInvalidate(sessionId),
+    pushTaskProgress: (p) => {
+      const meta = this.metaOf(p.sessionId);
+      if (meta && isRemoteEventVisible(meta)) {
+        this.push('session.taskProgress', p);
+      } else if (this.laneStreams.hasSubscribers(p.sessionId)) {
+        this.pushToLaneSubscribers(p.sessionId, 'session.taskProgress', p);
+      }
+    },
     getSessionMessages: (sessionId) => this.deps.sessions.getMessages?.(sessionId),
   });
 
@@ -1409,7 +1747,11 @@ export class RemoteService {
       setTimeout(() => {
         this.turnEndedTimers.delete(sessionId);
         const meta = this.metaOf(sessionId);
-        if (meta && isRemoteEventVisible(meta)) this.push('session.turnEnded', { sessionId, turnId });
+        if (meta && isRemoteEventVisible(meta)) {
+          this.push('session.turnEnded', { sessionId, turnId });
+        } else if (this.laneStreams.hasSubscribers(sessionId)) {
+          this.pushToLaneSubscribers(sessionId, 'session.turnEnded', { sessionId, turnId });
+        }
       }, TURN_ENDED_DELAY_MS),
     );
   }

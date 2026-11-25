@@ -25,6 +25,7 @@ export interface StreamEchoMerge {
 }
 
 type TextMsg = Extract<RemoteMessage, { kind: 'text' }>;
+type ThinkingMsg = Extract<RemoteMessage, { kind: 'thinking' }>;
 
 const liveBubble = (turnId: number, text: string, createdAt: number): TextMsg => ({
   kind: 'text',
@@ -34,6 +35,84 @@ const liveBubble = (turnId: number, text: string, createdAt: number): TextMsg =>
   streaming: true,
   createdAt,
 });
+
+export interface ThinkingEchoMerge {
+  base: RemoteMessage[];
+  liveThinking: RemoteMessage | null;
+}
+
+const liveThinkingBubble = (turnId: number, text: string, createdAt: number, messageId?: string): ThinkingMsg => ({
+  kind: 'thinking',
+  id: messageId || `thinking-stream-${turnId}`,
+  turnId,
+  text,
+  streaming: true,
+  createdAt,
+});
+
+/**
+ * 实时思考流对齐（与 mergeStreamEcho 同构）：
+ * - 若活跃回合尾部已有 `streaming: true` 的思考块，且实时思考文本领先于落盘快照，
+ *   原位扩展该消息正文（保持稳定 message id，不丢失用户已展开的思考阅读态）；
+ * - 若尚未落盘当前思考段且思考未结束，经 `liveThinking` 单独返回（由调用方置于乐观
+ *   `pending` 提问之后、`liveText` 之前，避免思考行跑到刚发出的问题上方）；
+ * - 若更早位置已有该思考段的落盘记录且其后已出现工具/正文，坚决不重复合成幽灵思考块。
+ */
+export function mergeThinkingEcho(
+  messages: RemoteMessage[],
+  thinking: { turnId: number; text: string; ended?: boolean; messageId?: string } | null,
+  liveCreatedAt: number,
+): ThinkingEchoMerge {
+  if (!thinking || !thinking.text.trim()) return { base: messages, liveThinking: null };
+  const { turnId, text, ended, messageId } = thinking;
+  if (messages.some((m) => (m.kind === 'turn_end' && m.turnId === turnId) || m.turnId > turnId)) {
+    return { base: messages, liveThinking: null };
+  }
+
+  // 定位本回合尾部边界：最后一条非 thinking 消息之后才属于当前活跃思考段。
+  let lastNonThinkingIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i]!;
+    if (m.turnId !== turnId) continue;
+    if (m.kind !== 'thinking') {
+      lastNonThinkingIdx = i;
+      break;
+    }
+  }
+
+  let trailingThinking: { msg: ThinkingMsg; idx: number } | null = null;
+  for (let i = messages.length - 1; i > lastNonThinkingIdx; i -= 1) {
+    const m = messages[i]!;
+    if (m.turnId === turnId && m.kind === 'thinking') {
+      trailingThinking = { msg: m, idx: i };
+      break;
+    }
+  }
+
+  if (trailingThinking) {
+    const { msg, idx } = trailingThinking;
+    if (!msg.streaming) return { base: messages, liveThinking: null };
+    if (text.length > msg.text.length && (msg.text.length === 0 || text.startsWith(msg.text))) {
+      return { base: spliceAt(messages, idx, { ...msg, text, streaming: true }), liveThinking: null };
+    }
+    return { base: messages, liveThinking: null };
+  }
+
+  if (ended) return { base: messages, liveThinking: null };
+  // 若按权威 messageId 或前缀/包含关系已能在更早位置定位到同段思考（其后已有工具/正文），绝不重复合成。
+  if (
+    messages.some(
+      (m) =>
+        m.turnId === turnId &&
+        m.kind === 'thinking' &&
+        ((messageId && m.id === messageId) ||
+          (m.text.length > 0 && (m.text.startsWith(text) || text.startsWith(m.text)))),
+    )
+  ) {
+    return { base: messages, liveThinking: null };
+  }
+  return { base: messages, liveThinking: liveThinkingBubble(turnId, text, liveCreatedAt, messageId) };
+}
 
 /**
  * 流式回显对齐（手机端段序修复）：stream 通道给的是整回合正文累积（段间
@@ -60,6 +139,8 @@ export function mergeStreamEcho(
   liveCreatedAt: number,
 ): StreamEchoMerge {
   if (!stream || !stream.text.trim()) return { base: messages, live: null };
+  // 已有更新回合落盘时，拒绝把陈旧旧回合的流缓冲拼到列表尾。
+  if (messages.some((m) => m.turnId > stream.turnId)) return { base: messages, live: null };
   const live = stream.text;
   // 段带下标：思考收尾要用「实时正文覆盖到哪一条」判定新旧（见 endStaleThinking）。
   const segs: Array<{ msg: TextMsg; idx: number }> = [];

@@ -2,7 +2,7 @@
  * 桌面 → 手机推送事件契约表（`src/shared/remoteEventContracts.ts`）单测。
  *
  * 契约表是 RemoteService / 恢复重放 / 手机 RpcClient / 线协议守卫的唯一真源：
- * 30 条事件各自的投递面、payload 语义、消费方、重放策略、dedupe 键与宿主同步车道
+ * 31 条事件各自的投递面、payload 语义、消费方、重放策略、dedupe 键与宿主同步车道
  * 一旦漂移，就会出现「重放重复上屏」「迟到推送覆盖新状态」「手机不知道按哪个 key
  * 对账」这类跨端事故。这里逐项钉住表内容与派生函数的所有出口。
  */
@@ -38,7 +38,7 @@ interface ExpectedContract {
   sync?: { lane: RemoteSyncLane; keyFields: readonly string[]; authoritative?: boolean };
 }
 
-/** 30 条事件的完整期望态：任何一条被误改都会在下面的逐项断言里红。 */
+/** 31 条事件的完整期望态：任何一条被误改都会在下面的逐项断言里红。 */
 const EXPECTED: Record<string, ExpectedContract> = {
   'antigravity.accountsUpdated': {
     delivery: 'broadcast',
@@ -131,7 +131,7 @@ const EXPECTED: Record<string, ExpectedContract> = {
     replayKind: 'entity-latest',
   },
   'session.invalidate': {
-    delivery: 'broadcast',
+    delivery: 'both',
     payloadKind: 'invalidation',
     consumer: 'store',
     replayKind: 'entity-latest-unless',
@@ -162,13 +162,19 @@ const EXPECTED: Record<string, ExpectedContract> = {
     replayKind: 'append',
   },
   'session.stream': {
-    delivery: 'broadcast',
+    delivery: 'both',
     payloadKind: 'stream',
     consumer: 'store',
     replayKind: 'stream-fold',
   },
   'session.taskProgress': {
-    delivery: 'broadcast',
+    delivery: 'both',
+    payloadKind: 'stream',
+    consumer: 'store',
+    replayKind: 'stream-fold',
+  },
+  'session.thinking': {
+    delivery: 'both',
     payloadKind: 'stream',
     consumer: 'store',
     replayKind: 'stream-fold',
@@ -181,7 +187,7 @@ const EXPECTED: Record<string, ExpectedContract> = {
     sync: { lane: 'toolActivity', keyFields: ['sessionId', 'kind'] },
   },
   'session.turnEnded': {
-    delivery: 'broadcast',
+    delivery: 'both',
     payloadKind: 'edge-event',
     consumer: 'store',
     replayKind: 'append',
@@ -238,10 +244,10 @@ const EXPECTED: Record<string, ExpectedContract> = {
 const ALL_METHODS = Object.keys(EXPECTED);
 
 describe('REMOTE_EVENT_CONTRACTS · 全量契约表', () => {
-  it('恰好 30 条事件，方法与期望表一一对应且列表冻结', () => {
-    expect(REMOTE_EVENT_METHODS).toHaveLength(30);
-    expect(ALL_METHODS).toHaveLength(30);
-    expect(new Set(REMOTE_EVENT_METHODS).size).toBe(30);
+  it('恰好 31 条事件，方法与期望表一一对应且列表冻结', () => {
+    expect(REMOTE_EVENT_METHODS).toHaveLength(31);
+    expect(ALL_METHODS).toHaveLength(31);
+    expect(new Set(REMOTE_EVENT_METHODS).size).toBe(31);
     expect(Object.isFrozen(REMOTE_EVENT_METHODS)).toBe(true);
     expect([...REMOTE_EVENT_METHODS].sort()).toEqual([...ALL_METHODS].sort());
     expect(Object.keys(REMOTE_EVENT_CONTRACTS).sort()).toEqual([...ALL_METHODS].sort());
@@ -314,6 +320,7 @@ describe('isResumeIgnoredMethod / isResumeStreamFoldedMethod', () => {
     for (const method of [
       'approval.new',
       'session.stream',
+      'session.thinking',
       'session.taskProgress',
       'session.updated',
       'unknown.method',
@@ -322,8 +329,9 @@ describe('isResumeIgnoredMethod / isResumeStreamFoldedMethod', () => {
     }
   });
 
-  it('仅 session.stream / session.taskProgress 走流折叠', () => {
+  it('仅 session.stream / session.thinking / session.taskProgress 走流折叠', () => {
     expect(isResumeStreamFoldedMethod('session.stream')).toBe(true);
+    expect(isResumeStreamFoldedMethod('session.thinking')).toBe(true);
     expect(isResumeStreamFoldedMethod('session.taskProgress')).toBe(true);
     expect(isResumeStreamFoldedMethod('session.runtime')).toBe(false);
     expect(isResumeStreamFoldedMethod('usage.update')).toBe(false);
@@ -334,6 +342,7 @@ describe('isResumeIgnoredMethod / isResumeStreamFoldedMethod', () => {
 describe('extractResumeStreamSessionId', () => {
   it('按契约 sessionField 取出会话 id', () => {
     expect(extractResumeStreamSessionId('session.stream', { sessionId: 's1', turnId: 1, append: 'x' })).toBe('s1');
+    expect(extractResumeStreamSessionId('session.thinking', { sessionId: 's3', turnId: 1, append: 'y' })).toBe('s3');
     expect(extractResumeStreamSessionId('session.taskProgress', { sessionId: 's2' })).toBe('s2');
   });
 
@@ -429,6 +438,7 @@ describe('dedupeKeyForRemoteEvent', () => {
       'session.queueConsumed',
       'session.runtime',
       'session.stream',
+      'session.thinking',
       'session.taskProgress',
       'session.turnEnded',
       'usage.update',
@@ -459,6 +469,7 @@ describe('resolveSyncTargetForRemoteEvent', () => {
       'device.metrics',
       'race.updated',
       'session.stream',
+      'session.thinking',
       'session.runtime',
       'usage.update',
       'unknown.method',

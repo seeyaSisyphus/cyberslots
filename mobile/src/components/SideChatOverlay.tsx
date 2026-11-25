@@ -39,11 +39,11 @@ import { SessionIdContext } from './sessionScope';
 import { hasTailOpenActivityGroup, hasVisibleActivity, shouldShowWorkingTail } from '@shared/turnFold';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
-import { mergeStreamEcho } from './turnFold';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { useForeground } from '../hooks/useForeground';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { useBackIntercept } from '../hooks/useBackIntercept';
-import { useDripText } from '../hooks/useDripText';
+import { useLiveStreamMessages } from '../hooks/useLiveStream';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useDocumentDrafts } from '../hooks/useDocumentDrafts';
@@ -65,7 +65,7 @@ import { applyOlderSlice, canApplyOlderSlice, emptyWindow, mergeTailWindow, olde
 import { applyPrependCompensation, capturePrependSnapshot, isPrependScrollBusy, olderPrefetchThresholdPx, waitForPrependIdle, type PrependAnchorSnapshot } from '../pages/prependAnchor';
 
 /** turnEnded/invalidate 后的三段式 refetch 节奏（同 SessionPage）。 */
-const REFETCH_DELAYS = [300, 1200, 4000];
+const REFETCH_DELAYS = [150, 1000, 3500];
 /** 尾部刷新窗口（分支消息量小，与 SessionPage 同值即可）。 */
 const REFRESH_TAIL = 140;
 /** 历史前插分页大小。 */
@@ -122,7 +122,7 @@ export default function SideChatOverlay({
   useBackIntercept(open, requestClose, { modal: 'sidechat' });
 
   // ── 数据订阅（store 天然按 id 分键，分支 id 对列表外无副作用）──
-  const stream = useRemoteStore((s) => s.streamBySession[sessionId]);
+  const connState = useRemoteStore((s) => s.connState);
   const dispatching = useRemoteStore((s) => !!s.dispatching[sessionId]);
   const invalidated = useRemoteStore((s) => s.messagesInvalidated[sessionId] ?? 0);
   const runtime = useRemoteStore((s) => s.runtimeBySession[sessionId]);
@@ -304,13 +304,18 @@ export default function SideChatOverlay({
     const st = useRemoteStore.getState();
     const d = { ...st.dispatching };
     const s = { ...st.streamBySession };
+    const th = { ...st.thinkingBySession };
     delete d[sessionId];
     delete s[sessionId];
-    useRemoteStore.setState({ dispatching: d, streamBySession: s });
+    delete th[sessionId];
+    useRemoteStore.setState({ dispatching: d, streamBySession: s, thinkingBySession: th });
     let alive = true;
     void loadTailWindow(sessionId, REFRESH_TAIL)
       .then((r) => {
         if (!alive) return;
+        const curSt = useRemoteStore.getState();
+        if (r.stream) curSt.seedStreamSnapshot?.(sessionId, r.stream, { snapFloor: true });
+        curSt.reconcileThinkingSnapshot?.(sessionId, r.thinking, r.items, { snapFloor: true });
         setMsgWindow((cur) => mergeTailWindow(cur, r.total, r.items));
         setTailLoaded(true);
       })
@@ -335,11 +340,15 @@ export default function SideChatOverlay({
     setRunning(branch.status === 'starting' || branch.status === 'running' || branch.status === 'awaiting');
   }, [branch]);
 
-  /** 尾部刷新（invalidate/发送对账共用）：合并保留已前插历史，顺带对账乐观气泡。 */
+  /** 尾部刷新（invalidate/发送对账/回前台共用）：合并保留已前插历史，顺带对账乐观气泡。 */
   const refetch = useCallback(
-    async (expectId?: string): Promise<boolean> => {
+    async (expectId?: string, opts?: { snapFloor?: boolean }): Promise<boolean> => {
       try {
         const r = await loadTailWindow(sessionId, REFRESH_TAIL);
+        const curSt = useRemoteStore.getState();
+        const seedOpts = opts?.snapFloor ? { snapFloor: true } : undefined;
+        if (r.stream) curSt.seedStreamSnapshot?.(sessionId, r.stream, seedOpts);
+        curSt.reconcileThinkingSnapshot?.(sessionId, r.thinking, r.items, seedOpts);
         setMsgWindow((cur) => mergeTailWindow(cur, r.total, r.items));
         setTailLoaded(true);
         if (expectId && r.items.some((m) => m.id === expectId)) {
@@ -361,7 +370,7 @@ export default function SideChatOverlay({
     [sessionId],
   );
 
-  // 三段式：invalidate 计数变化 → 300/1200/4000ms 各试一次（同 SessionPage）。
+  // 三段式：invalidate 计数变化 → 150/1000/3500ms 各试一次（同 SessionPage）。
   useEffect(() => {
     if (invalidated === 0) return;
     let alive = true;
@@ -377,6 +386,42 @@ export default function SideChatOverlay({
       alive = false;
     };
   }, [invalidated, refetch]);
+
+  // 回前台与断线重连对账：锁屏/隐藏期间流式增量被跳过且 turnEnded 可能丢失，
+  // 恢复后立即补拉尾窗（snapFloor 越过历史前缀）、runtime 与最新运行态。
+  const syncSidechatState = useCallback((): void => {
+    if (!sessionId) return;
+    void refetch(undefined, { snapFloor: true });
+    const expectedPushGen = getRuntimePushGen(sessionId);
+    void loadRuntime(sessionId)
+      .then((v) => setRuntime(sessionId, v, { expectedPushGen }))
+      .catch(() => undefined);
+    void client
+      .call<{ status?: string }>('session.getMeta', { sessionId }, 10_000)
+      .then((meta) => {
+        if (!meta?.status) return;
+        setRunning(meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting');
+      })
+      .catch((err: unknown) => {
+        if (err instanceof RpcError && err.code === 4004) {
+          toast(translate('sidechatDeleted'));
+          requestClose();
+        }
+      });
+  }, [sessionId, refetch, setRuntime, toast, requestClose]);
+
+  useForeground(() => {
+    if (useRemoteStore.getState().connState === 'ready') syncSidechatState();
+  });
+
+  const prevConnStateRef = useRef(connState);
+  useEffect(() => {
+    const wasReady = prevConnStateRef.current === 'ready';
+    prevConnStateRef.current = connState;
+    if (!wasReady && connState === 'ready' && sessionId && tailLoaded) {
+      syncSidechatState();
+    }
+  }, [connState, sessionId, tailLoaded, syncSidechatState]);
 
   // ── 事件：turnEnded 复位进行态；listChanged 探活（分支被桌面删/重启孤儿清理
   //    时 getMeta 4004 → toast + 关层）。占位态（sessionId 空串）不订阅。 ──
@@ -825,28 +870,17 @@ export default function SideChatOverlay({
   //    原位对齐 → 未对账乐观气泡 → 相邻过程块归组 + 已结束回合折叠。 ──
   const seedOffset = Math.max(0, seed - msgWindow.start);
   const visibleBase = useMemo(() => (seedOffset > 0 ? messages.slice(seedOffset) : messages), [messages, seedOffset]);
-  const streamStartRef = useRef<{ turnId: number; at: number }>({ turnId: -1, at: 0 });
-  // drip 平滑：session.stream ~300ms 攒批到达，按 40ms 节拍匀速释放成打字机。
-  // ended（回合收尾）：立即定格全量，live 气泡留到落盘 refetch 前缀覆盖后自然让位。
-  const streamText = useDripText(stream?.text ?? '', !!stream && !stream.ended);
-  // 流式回显入参**必须 useMemo 稳定身份**（与 SessionPage 同款）：字面量每渲染新建
-  // 会让下游 echo/shown/items 的 useMemo 全部失效 —— drip 每 40ms 重渲染一次，
-  // 等于每拍把整段分支历史重新折叠一遍（契约 315 的真机 FPS 事故）。
-  const streamForMerge = useMemo<{ turnId: number; text: string } | null>(() => {
-    if (!stream || !streamText.trim()) return null;
-    if (streamStartRef.current.turnId !== stream.turnId) {
-      streamStartRef.current = { turnId: stream.turnId, at: Date.now() };
-    }
-    return { turnId: stream.turnId, text: streamText };
-  }, [stream, streamText]);
-  const echo = useMemo(
-    () => mergeStreamEcho(visibleBase, streamForMerge, streamStartRef.current.at),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [visibleBase, streamForMerge],
-  );
+  const echo = useLiveStreamMessages(sessionId || undefined, visibleBase, {
+    enabled: tailLoaded && Boolean(sessionId),
+  });
   const shown = useMemo(
-    () => [...echo.base, ...pending.filter((p) => !echo.base.some((m) => m.id === p.id)), ...(echo.live ? [echo.live] : [])],
-    [echo, pending],
+    () => [
+      ...echo.base,
+      ...pending.filter((p) => !echo.base.some((m) => m.id === p.id)),
+      ...(echo.liveThinking ? [echo.liveThinking] : []),
+      ...(echo.live ? [echo.live] : []),
+    ],
+    [echo.base, echo.liveThinking, echo.live, pending],
   );
 
   /** 拉取历史用户消息图片（懒加载 + 内存缓存，同 SessionPage）：分支重开后

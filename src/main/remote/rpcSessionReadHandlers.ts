@@ -11,7 +11,7 @@ import { subagentTranscriptFileLayoutOf } from '@shared/engineCapabilities';
 import { ENGINE_MANIFESTS } from '@shared/engines';
 import { isAnnotationSelection } from '@shared/selectionChips';
 import { xagentDigestFields } from './xagentRpc';
-import { isRemoteVisible, type RemoteMessage, type RemoteMessageBody, type RemoteSelectionSnapshotResult, type SafeSessionMeta, type SessionDigest, type SessionSummary, type RemoteTurnOutlineResult } from '@shared/remote';
+import { isRemoteVisible, type RemoteMessage, type RemoteMessageBody, type RemoteSelectionSnapshotResult, type RemoteStreamSnapshot, type SafeSessionMeta, type SessionDigest, type SessionSummary, type RemoteTurnOutlineResult } from '@shared/remote';
 import { buildSessionExportContent, exportFormatExtension, safeFileName } from '../engine/sessionExport';
 import { assertFsEditAllowed } from '../fs/guard';
 import { buildRemoteTurnOutline, sliceRemoteMessages, tailRemoteMessages } from './sessionMessageReads';
@@ -144,10 +144,19 @@ export function sessionGetMessages(host: RpcSessionReadHost, params: Record<stri
   return sliceRemoteMessages(host.deps.sessions.getMessages(meta.id), params, msgLang(host.deps));
 }
 
-/** 手机端渐进式首屏专用：一次 RPC 同时返回 total 与尾部窗口。 */
-export function sessionGetMessagesTail(host: RpcSessionReadHost, params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
+/** 手机端渐进式首屏专用：一次 RPC 同时返回 total、尾部窗口与活跃流基线（中途进入/回前台无缝续流）。 */
+export function sessionGetMessagesTail(
+  host: RpcSessionReadHost,
+  params: Record<string, unknown>,
+): { total: number; items: RemoteMessage[]; stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot } {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
-  return tailRemoteMessages(host.deps.sessions.getMessages(meta.id), params, msgLang(host.deps));
+  const result = tailRemoteMessages(host.deps.sessions.getMessages(meta.id), params, msgLang(host.deps));
+  const live = host.deps.service?.getActiveStreamSnapshots?.(meta.id);
+  return {
+    ...result,
+    ...(live?.stream ? { stream: live.stream } : {}),
+    ...(live?.thinking ? { thinking: live.thinking } : {}),
+  };
 }
 
 /** session.getTurnOutline：手机端「回合目录」抽屉读取全会话轻量问答大纲（放行已归档会话）。 */

@@ -110,8 +110,9 @@ export function ActivityGroup({
     const wasOpen = prevWindowOpen.current;
     prevWindowOpen.current = windowOpen;
     if (!wasOpen || windowOpen) return;
-    // 手动阅读现场（摘要已展开 / 任一思考已展开）：直接落定，不播自动收拢。
-    if (summaryOpen || Object.values(thinkOverrides).some(Boolean)) {
+    // 手动阅读现场（摘要已展开 / 组内当前存在已展开思考）：直接落定，不播自动收拢。
+    // 只检组内现存条目（避免临时合成思考 id 替换后残留键把摘要误展开）。
+    if (summaryOpen || group.entries.some((e) => e.kind === 'thinking' && thinkOverrides[e.id] === true)) {
       setSummaryOpen(true);
       return;
     }

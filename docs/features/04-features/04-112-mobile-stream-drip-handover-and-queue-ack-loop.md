@@ -1,11 +1,11 @@
-# 4.112 手机端远程流式输出平滑度升级 · 正文 Drip 打字机与收尾无缝交接 · Thinking 默认折叠 · 跨端队列 Ack 真实回环确认
+# 4.112 手机端远程流式输出平滑度升级 · 正文 Drip 打字机与收尾无缝交接 · Thinking 默认折叠 · 跨端队列 Ack 真实回环确认 · 赛马泳道按需单播订阅与思考流打字机（2026-11-26 ⑥）
 
 ## 1. 概述与背景
 
 本模块聚焦移动端（PWA `mobile/`）与桌面端在远程会话执行过程中的**流式渲染平滑度**、**回合收尾无缝交接**、**思考过程（Thinking）交互降噪**以及**跨端排队操作 Ack 真实性与时序一致性**的系统性升级与缺陷收口：
 
 1. **正文流式输出分段突顿（用户体验优化）**：此前桌面端 `remoteService` 采用 600ms 批处理窗口（`STREAM_FLUSH_MS`）推送 `session.stream` 增量，移动端收到后直接整段上屏，导致长文本生成时呈现「每秒蹦出大段文本、停顿、再蹦出大段」的跳动卡顿感，缺失现代 AI 客户端的打字机流式观感。
-2. **思考过程（Thinking）流式大段跳动与突发折叠（功能设计遗漏收口）**：桌面端为避免 `session.stream` 污染，未向移动端下发 `thinking.delta` 细粒度流，而是通过 2.5s 节流的 `session.invalidate` 通知手机端增量拉取；而独立 `ThinkingBlock` 此前在流式中无条件自动展开，导致手机端呈现「大段思考文本突现 → 停顿 → 又突现一大段 → 结束后突然折叠」的剧烈跳动，且与组内紧凑行 `ThinkRow`（默认点击展开）交互模式不一致。
+2. **思考过程（Thinking）流式大段跳动与突发折叠（功能设计遗漏收口）**：桌面端为避免 `session.stream` 污染，未向移动端下发 `thinking.delta` 细粒度流，而是通过节流的 `session.invalidate` 通知手机端增量拉取（节流窗口 2026-11-26 由 2.5s 收紧至 **1.5s**，见 ⑥）；而独立 `ThinkingBlock` 此前在流式中无条件自动展开，导致手机端呈现「大段思考文本突现 → 停顿 → 又突现一大段 → 结束后突然折叠」的剧烈跳动，且与组内紧凑行 `ThinkRow`（默认点击展开）交互模式不一致。
 3. **回合结尾正文消失回跳闪烁（功能设计遗漏收口）**：在回答输出接近尾声时，手机端收到 `session.turnEnded` 或 `session.updated`（idle/closed）会**瞬间删除本地 `streamBySession` 实时流式气泡**；而落盘正文的拉取依赖随后的三段式 `refetch`（300ms/1200ms/4000ms），在响应落地前的数百毫秒网络空窗期内，消息列表中的正文瞬间蒸发并回跳至工具调用列表，待 refetch 到达后又重新显示完整结尾，产生严重的视觉闪烁与断层感。
 4. **跨端排队四操作「假成功」与丢单风险（时序与一致性收口）**：此前 `session.enqueue`、`removeQueued`、`moveQueued`、`steerQueued` 四个 RPC 在主进程接收后即刻返回 `ok`，但实际仅是将事件转发进桌面渲染层的 16ms 合批队列；若遭遇渲染窗口重载（Reload）、崩溃或后台合批丢弃，手机端已显示「已入队·桌面同步可见」却再也无法被真正执行；此外 `markPlanImplemented` 仅写磁盘未通知渲染层导致被二次防抖落盘覆盖，远程 undo 成功后缺少跨端广播等。
 
@@ -16,7 +16,7 @@
 ### ① 客户端滴漏缓冲区与打字机平滑（`useDripText` + `remoteService.ts`）
 
 - **双端协同平滑策略**：
-  - **主进程攒批提速**：`src/main/remote/remoteService.ts` 将 `STREAM_FLUSH_MS` 攒批窗口从 600ms 缩短至 300ms，在不增加过多 relay 流量的前提下将数据到达密度提升一倍；
+  - **主进程攒批提速**：`src/main/remote/remoteService.ts` 将 `STREAM_FLUSH_MS` 攒批窗口从 600ms 缩短至 300ms（2026-11-26 再收紧至 **150ms**，见 ⑥），在不增加过多 relay 流量的前提下将数据到达密度提升；
   - **移动端 Drip 自适应释放（`mobile/src/hooks/useDripText.ts`）**：引入专用滴漏 hook，将到达的整段累计正文作为目标值，按 40ms 节拍（`TICK_MS`）匀速释放字符；
   - **自适应排空算法**：每拍释放量基于积压量自适应提速（`Math.ceil(backlog / (DRAIN_MS / TICK_MS))`，默认排空基准 `DRAIN_MS = 320ms`），持续流式输入时维持稳定约 320ms 的微小感知滞后，单次大段到达时呈几何级数快速追平；
   - **非前缀延续与 Unicode 保护**：当输入文本发生非前缀替换（换回合、清空、落盘替换）时立即全量同步，严禁历史段拼接到新段；严格避开 UTF-16 代理对（Surrogate Pairs），防止 emoji 字符被拆半产生乱码；
@@ -72,6 +72,36 @@
 | `mobile/src/store/remoteStore.streamEnd.test.ts` | 修改 | 新增 1 例：普通 invalidate 保留 ended 缓存、undo invalidate 只清目标会话 |
 | `mobile/src/pages/SessionPage.undo.test.tsx` | 修改 | 回退链路用例补入旧回答断言（回退后旧回答不得残留、较早回答保留、缓存清空） |
 | `src/main/remote/rpcHandler.attachmentDocs.test.ts` | 修改 | 新增 1 例：`session.undo` 的失效通知必须携带 `reason: 'undo'` |
+
+### ⑥ 赛马泳道按需单播订阅 + 思考流独立通道 + 全链路打字机（2026-11-26，契约 691）
+
+- **问题形态（判据：功能设计遗漏收口）**：本模块 ①～③ 规划的「主进程攒批推 `session.stream` → 手机端 `useDripText` 匀速释字 → `mergeStreamEcho` 与落盘消息无缝合并」管线**只覆盖了主对话与 SideChat**，赛马「执行过程」抽屉三个环全在规划之外 —— ⓐ 主进程 `isRemoteEventVisible` 恒排除带 `raceId` 的角色会话 ⇒ 选手的 `text.delta` / `thinking.delta` / `tool.upsert` / `turn.ended` 一条都不推；ⓑ 手机端 `RaceLaneSheet` 只靠 2s 整窗轮询、完全没接平滑层；ⓒ 思考流只有节流 `session.invalidate` + 整窗 refetch，无独立增量通道，中途进入又无基线 ⇒ 前缀对齐必失配、整回合冻结到 `turnEnded` 才跳全文。故表现为「静止 2 秒 → 整段拍上屏 → 再静止 2 秒 → 再跳一大段」。
+- **① 按需单播订阅（新建 `src/main/remote/laneStreamTracker.ts`）**：放宽 `isRemoteEventVisible` 会把 3 路并发选手的高频增量广播给所有在线手机并污染 `RemoteSessionResume` 回放环，故改为**谁打开谁订阅**：`race.subscribeLane` / `race.unsubscribeLane`（`src/main/remote/rpcRaceRoutes.ts` 注册、`rpcRaceHandlers.ts` 服务端权威解析 `raceId + role → sessionId`，含 `preJudge`）维护 `connId ↔ sessionId` 双向账本，单连接最多 8 条泳道（超出按 LRU 淘汰最旧），**所有可能清空订阅者集合的写方法都返回「刚归零的 `sessionId` 列表」**，由 `remoteService.pruneOrphanedLaneBuffers` 单点回收正文 / 思考缓冲（连接断开、重认证、LRU 淘汰、会话销毁、通配退订等七处入口统一接这一条）；单播只用 `pushToLaneSubscribers`（**永不** `resume.recordBroadcast`），隐藏连接仍走 `resume` 的抑制 + `dirtySessionIds` 记账。退订目标解析失败时安全空操作，绝不误清同连接其他泳道。
+- **② 思考流独立通道与事件契约（`src/shared/remoteEventContracts.ts` / `src/shared/remote.ts`）**：新增 `session.thinking` 契约（`delivery: 'both'`、`payloadKind: 'stream'`、`replay: stream-fold`，字段 `turnId / append / offset? / reset? / ended? / messageId?`），`session.stream` 补可选 `offset`，`RemoteStreamSnapshot` 补 `messageId`；主进程按「段」推送思考增量（`noteThinkingDelta`），工具 / 非会话级计划卡 / 用户插话打断时 `closeThinkingSegment` 补发 `ended: true` 空帧并透传权威 `messageId` —— 手机端复用同一 id，`refetch` 替换时不再折叠用户已展开的思考。
+- **③ 基线重建与中途对齐（`laneStreamTracker.buildTurnStreamBaseline` / `remoteService.getActiveStreamSnapshots`）**：中途打开泳道或回前台时先 `flushBatchNow()` 冲刷 16ms 合批窗（避免订阅基线与在途批量帧重复），再按 `SessionManager` 内存消息重建：按 `forkSeedCount` 切掉继承历史、跳过 `turnId < 0` 的系统 / 错误哨兵、仅未归档且 `running/awaiting` 才当活跃回合；正文基线记录 `sawDivider` 与已见 `toolCallId` 集合（同 `toolCallId` 原位刷新不误切思考段，新 `plan.update` / `user.echo` 补段分隔）；单回合累计超 200k 字符置 `overflowed` 停推高偏移帧并退回 `session.invalidate`。`session.getMessagesTail` 与 `race.messages` 均回带当前活跃流快照。
+- **④ 手机端平滑管线复用与自愈（新建 `mobile/src/store/streamBuffer.ts` / `mobile/src/hooks/useLiveStream.ts`）**：`applyStreamChunk` 按 `offset` 单调合并（重叠切片去重、空洞暂存 `pendingTail` 并触发一次快照缝合）；`seedStreamEntry` 只在冷启动 / 缝合 / 分叉 / 显式 `snapFloor`（首屏、首次订阅、回前台）时抬高 `floor`，**常规周期 refetch 只推进文本、绝不跳字**；`reconcileThinkingEndedWithItems` 在尾窗无活跃思考快照时按落盘消息收口，防幽灵思考块。`useLiveStreamMessages` 统一供 `SessionPage` / `SideChatOverlay` / `RaceLaneSheet` 消费，`useDripText` 新增 `resetKey`（切会话 / 换泳道即刻对齐、不重播历史前缀）、`floor`（中途进入跳过已落盘前缀、只对新字打字机）、`active → false` 立即补齐尾巴（不再冻结到下次 refetch），渲染期派生态改 StrictMode 安全，`DRAIN_MS` 200ms 与主进程 150ms 攒批配对。`mergeThinkingEcho` 以权威 `messageId` + 同回合已有同段前缀双重去重，并把合成的 `liveThinking` 单独返回，由调用方排在乐观提问之后、正文之前；`SessionPage` / `SideChatOverlay` 用 `tailLoaded` 门控实时叠加（首屏加载期间不凭空冒出孤立 AI 气泡），SideChat 补 `useForeground` 与重连 `ready` 对账（含 `session.getMeta` 复原运行态）。
+- **⑤ 抽屉生命周期（`mobile/src/components/RaceLaneSheet.tsx` / `mobile/src/store/raceMessageWindow.ts`）**：打开即 `race.subscribeLane` 并接入共享平滑管线，订阅生效后兜底轮询从 2s 降为 8s（老桌面 `-32601` 自动回退 2s），页面隐藏暂停轮询、回前台立即对账；非活跃泳道（`finished/stopped`）停订阅停轮询并清陈旧流，`running → finished/stopped` 终态补拉一次；`acquireLaneSub / releaseLaneSub / isLaneSubActive` 引用计数防「快关快开」把新订阅退掉、断连期不白发退订；`raceMessageWindow` 补 `epoch` + 按泳道单调请求序号（慢响应不得覆盖新快照，被取代请求失败不闪报错），并按 `sessionId` 记在途计数供兜底轮询去重。
+- **⑥ 节奏收紧**：`STREAM_FLUSH_MS` 300 → **150ms**，`ACTIVITY_MIN_INTERVAL_MS` 2500 → **1500ms**、`TASK_PROGRESS_FLUSH_MS` 300 → **200ms**（`src/main/remote/taskProgressCoalescer.ts`），手机端 invalidate 三段式 `REFETCH_DELAYS` 首拍 300 → **150ms**。
+- **⑦ 回归锚点与验证**：新增 `src/main/remote/laneStreamTracker.test.ts`（连接隔离 / 多连接共享 / LRU / `dropSession` / 哨兵与 `turnId === 0` / 基线 `sawDivider` 与 `toolIds`）、`src/main/remote/remoteService.raceLaneStream.test.ts`（未订阅零推送且回放游标不动 · 订阅后仅单播给该连接 · 基线 + 精确 `offset` 衔接 · 隐藏连接抑制与 `dirtySessionIds` · 退订 / 断连重连 / 同 id 工具刷新不切思考段 / `forkSeedCount` 切片 / 未激活会话不出假流 · `race.unsubscribeLane` 缺参不误清）、`mobile/src/store/streamBuffer.test.ts`、`mobile/src/store/raceMessageWindow.test.ts`（乱序丢弃 / `epoch` 护栏 / 引用计数）、`mobile/src/hooks/useDripText.test.tsx`（`resetKey` / 收尾补齐 / `floor` 基线）、`mobile/src/components/turnFold.streamEcho.test.ts`（幽灵思考块与陈旧回合并拒绝）、`mobile/src/components/RaceLaneSheet.test.tsx`（订阅即打字机 · 思考增量平滑 · 老桌面降级 2s 且隐藏期暂停）。终态定向 **25 文件 / 225 例全绿**，`npm run typecheck` 全链 exit 0，按契约 417 **未跑全量**。**待用户实测**：赛马进行中打开手机端「执行过程」抽屉应按打字机连续吐字，中途重开续流不回退，思考收笔即收尾无幽灵行，切后台回前台自动补齐，已冲线 / 已停止泳道重开不闪旧流。
+
+| 文件 | 改动性质 | 关键内容 |
+|---|---|---|
+| `src/main/remote/laneStreamTracker.ts` | 新增 | 泳道订阅账本（`connId ↔ sessionId` 双向索引、单连接 8 条 LRU、归零返回孤儿列表）+ 活跃回合正文 / 思考基线重建（`forkSeedCount` 切片、哨兵跳过、200k 熔断、已见 `toolCallId`） |
+| `src/main/remote/remoteService.ts` | 修改 | `subscribeLane / unsubscribeLane / pruneOrphanedLaneBuffers / pushToLaneSubscribers`、`primeActiveVisibleSessions`、`flushBatchNow` 前置冲刷、`session.thinking` 分节推送与收口帧、`STREAM_FLUSH_MS` 150ms |
+| `src/main/remote/remoteProjectionHelpers.ts` | 修改 | 赛马会话按订阅单播、思考收口 / 段分隔、`env.resync` 清缓冲 |
+| `src/main/remote/rpcRaceHandlers.ts` / `rpcRaceRoutes.ts` | 修改 | 新增 `race.subscribeLane` / `race.unsubscribeLane`（服务端权威解析 `raceId + role`，含 `preJudge`），退订目标缺失时空操作 |
+| `src/main/remote/rpcSessionReadHandlers.ts` | 修改 | `session.getMessagesTail` 回带活跃 `stream` / `thinking` 快照 |
+| `src/main/remote/taskProgressCoalescer.ts` | 修改 | 活动节流 1.5s、子代理增量 200ms |
+| `src/main/engine/SessionManager.ts` | 修改 | 公开 `flushBatchNow()`（订阅建基线前同步冲刷 16ms 合批窗） |
+| `src/shared/remoteEventContracts.ts` / `src/shared/remote.ts` | 修改 | 新增 `session.thinking` 契约、`session.stream` 补 `offset`、`RemoteStreamSnapshot` 补 `messageId` |
+| `mobile/src/store/streamBuffer.ts` | 新增 | `applyStreamChunk` / `seedStreamEntry` / `reconcileThinkingEndedWithItems`（offset 单调合并、空洞缝合、常规 refetch 不跳字、思考对账收口） |
+| `mobile/src/hooks/useLiveStream.ts` | 新增 | 正文 + 思考双通道平滑与回显对齐共享 hook（`SessionPage` / `SideChatOverlay` / `RaceLaneSheet` 同一管线） |
+| `mobile/src/hooks/useDripText.ts` | 修改 | 新增 `resetKey` / `floor`、Active 收尾立即补齐、StrictMode 安全派生态、`DRAIN_MS` 200ms |
+| `mobile/src/components/turnFold.ts` | 修改 | `mergeThinkingEcho` 权威 `messageId` 去重 + `liveThinking` 分离、`mergeStreamEcho` 拒绝陈旧回合 |
+| `mobile/src/components/RaceLaneSheet.tsx` | 修改 | 订阅 / 退订、兜底 8s（老桌面 2s）、隐藏暂停、终态停订与补拉、引用计数、接入共享平滑管线 |
+| `mobile/src/store/raceMessageWindow.ts` | 修改 | 按泳道请求序号 + `epoch` 护栏 + 订阅引用计数 + `snapFloor` 种子 |
+| `mobile/src/store/remoteStore.ts` / `remoteStoreEvents.ts` | 修改 | `seedStreamSnapshot / seedThinkingSnapshot / reconcileThinkingSnapshot`（`snapFloor`）、`session.stream` / `session.thinking` 应用 offset 与收口 |
+| `mobile/src/pages/SessionPage.tsx` / `SideChatOverlay.tsx` / `session/useSessionMessages.ts` | 修改 | `tailLoaded` 门控叠加、`liveThinking` 排在乐观提问之后、SideChat 回前台 / 重连对账、`REFETCH_DELAYS` 150ms |
 
 ---
 

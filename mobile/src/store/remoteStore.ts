@@ -49,6 +49,7 @@ import {
   RemoteRaceRole,
   RemoteRaceRoleConfig,
   RaceViewModel,
+  RemoteStreamSnapshot,
   RemoteToolActivity,
   SafeSessionMeta,
   SessionDigest,
@@ -62,6 +63,12 @@ import {
 } from '../rpc/protocol';
 import { buildSyncEntityKey } from '@shared/remoteEventContracts';
 import { buildHostProjectionResetPatch } from './remoteHostProjection';
+import {
+  reconcileThinkingEndedWithItems,
+  seedStreamEntry,
+  type SeedStreamOptions,
+  type StreamBufferEntry,
+} from './streamBuffer';
 import { remoteSyncGate } from './syncRequestGate';
 import {
   mergeVisibleSessions,
@@ -74,6 +81,7 @@ import {
   applyRemoteStoreEvent,
   buildQueuedSnapshotList,
   resolveRefreshAllPatch,
+  stripStaleActivity,
   type QueuedMessage,
 } from './remoteStoreEvents';
 export type { QueuedMessage };
@@ -155,7 +163,6 @@ import {
   persistDismissedMap,
   readDismissedMap,
   reviveSession,
-  stripStaleActivity,
   workspaceFileRefs,
 } from './remoteStoreHelpers';
 export { workspaceFileRefs };
@@ -313,7 +320,9 @@ export interface RemoteStore extends PersistedState {
    *  ended=true——mergeStreamEcho 的前缀对齐会让 live 气泡随落盘 refetch 逐段
    *  让位、被完全覆盖时自然消失，消除「正文先消失回工具页、完整结尾再出现」
    *  的空窗；条目由 stripStaleActivity（refreshAll）/ 新回合换代清理。 */
-  streamBySession: Record<string, { turnId: number; text: string; ended?: boolean }>;
+  streamBySession: Record<string, StreamBufferEntry>;
+  /** 实时思考流回显（sessionId → 当前段累计思考正文）：session.thinking 增量追加。 */
+  thinkingBySession: Record<string, StreamBufferEntry>;
   metaBySession: Record<string, SafeSessionMeta>;
   messagesInvalidated: Record<string, number>; // sessionId → 递增序号，SessionPage 订阅后 refetch
   /** 发送排队（busy 时入队，回合结束自动出队；同桌面 outbox 语义）。 */
@@ -374,7 +383,7 @@ export interface RemoteStore extends PersistedState {
   refreshRaceDefaults: () => Promise<void>;
   fireRace: (input: RaceFireInput) => Promise<RemoteRaceCreateResult | null>;
   loadRace: (raceId: string) => Promise<void>;
-  loadRaceMessages: (raceId: string, role: RemoteRaceRole) => Promise<boolean>;
+  loadRaceMessages: (raceId: string, role: RemoteRaceRole, opts?: SeedStreamOptions) => Promise<boolean>;
   loadOlderRaceMessages: (raceId: string, role: RemoteRaceRole, opts?: LoadOlderRaceOptions) => Promise<RaceOlderLoadResult>;
   stopRace: (raceId: string) => Promise<void>;
   /** 单角色停止：只中止该角色当前回合（race.stopRole；不终止整场赛马）。 */
@@ -472,6 +481,17 @@ export interface RemoteStore extends PersistedState {
   setRuntime: (sessionId: string, view: SessionRuntimeView, opts?: { expectedPushGen?: number }) => void;
   handleEvent: (method: string, params: unknown, sync?: RemoteSyncEnvelopeMeta) => void;
   clearStream: (sessionId: string) => void;
+  /** 用 RPC 返回的活跃回合流快照单调种子化（中途进入 / 回前台对齐基线，不倒退已领先正文）。 */
+  seedStreamSnapshot: (sessionId: string, snap: RemoteStreamSnapshot | undefined, opts?: SeedStreamOptions) => void;
+  /** 用 RPC 返回的活跃思考流快照单调种子化。 */
+  seedThinkingSnapshot: (sessionId: string, snap: RemoteStreamSnapshot | undefined, opts?: SeedStreamOptions) => void;
+  /** 用尾窗快照对账活跃思考流：有快照即种子化，无快照时按落盘消息收口陈旧思考。 */
+  reconcileThinkingSnapshot: (
+    sessionId: string,
+    snap: RemoteStreamSnapshot | undefined,
+    items: readonly RemoteMessage[],
+    opts?: SeedStreamOptions,
+  ) => void;
   invalidateMessages: (sessionId: string) => void;
   enqueueTo: (sessionId: string, item: QueuedMessage) => boolean;
   removeQueued: (sessionId: string, id: string) => void;
@@ -736,6 +756,7 @@ export const useRemoteStore = create<RemoteStore>()(
       toolActivity: {},
       taskProgressByKey: {},
       streamBySession: {},
+      thinkingBySession: {},
       metaBySession: {},
       messagesInvalidated: {},
       queues: {},
@@ -1031,7 +1052,11 @@ export const useRemoteStore = create<RemoteStore>()(
             const res = remoteSyncGate.resolveCollectionPull(tok, get().sessions, filtered, (s) => s.id, sync);
             if (res.applied) {
               const visible = mergeVisibleSessions(get().sessions, res.items);
-              set({ sessions: visible, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
+              set({
+                sessions: visible,
+                sessionsLoaded: true,
+                ...stripStaleActivity(visible, get().dispatching, get().streamBySession, get().thinkingBySession),
+              });
             }
           } else {
             remoteSyncGate.abortPull(tok);
@@ -1145,7 +1170,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
-      loadRaceMessages: (raceId, role) => loadRaceMessagesAction(client, set, get, raceId, role),
+      loadRaceMessages: (raceId, role, opts) => loadRaceMessagesAction(client, set, get, raceId, role, opts),
       loadOlderRaceMessages: (raceId, role, opts) => loadOlderRaceMessagesAction(client, set, get, raceId, role, opts),
 
       stopRace: async (raceId) => {
@@ -1719,11 +1744,59 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       clearStream: (sessionId) => {
-        const current = get().streamBySession;
-        if (!current[sessionId]) return;
-        const streamBySession = { ...current };
-        delete streamBySession[sessionId];
-        set({ streamBySession });
+        const curStream = get().streamBySession;
+        const curThinking = get().thinkingBySession;
+        if (!curStream[sessionId] && !curThinking[sessionId]) return;
+        const patch: Partial<RemoteStore> = {};
+        if (curStream[sessionId]) {
+          const streamBySession = { ...curStream };
+          delete streamBySession[sessionId];
+          patch.streamBySession = streamBySession;
+        }
+        if (curThinking[sessionId]) {
+          const thinkingBySession = { ...curThinking };
+          delete thinkingBySession[sessionId];
+          patch.thinkingBySession = thinkingBySession;
+        }
+        set(patch);
+      },
+
+      seedStreamSnapshot: (sessionId, snap, opts) => {
+        if (!sessionId || !snap?.text) return;
+        const curMap = get().streamBySession;
+        const cur = curMap[sessionId];
+        const next = seedStreamEntry(cur, snap, opts);
+        if (next && next !== cur) {
+          set({ streamBySession: { ...curMap, [sessionId]: next } });
+        }
+      },
+
+      seedThinkingSnapshot: (sessionId, snap, opts) => {
+        if (!sessionId || !snap?.text) return;
+        const curMap = get().thinkingBySession;
+        const cur = curMap[sessionId];
+        const next = seedStreamEntry(cur, snap, opts);
+        if (next && next !== cur) {
+          set({ thinkingBySession: { ...curMap, [sessionId]: next } });
+        }
+      },
+
+      reconcileThinkingSnapshot: (sessionId, snap, items, opts) => {
+        if (!sessionId) return;
+        const curMap = get().thinkingBySession;
+        const cur = curMap[sessionId];
+        const next = snap?.text
+          ? seedStreamEntry(cur, snap, opts)
+          : reconcileThinkingEndedWithItems(cur, items);
+        if (next !== cur) {
+          if (next) {
+            set({ thinkingBySession: { ...curMap, [sessionId]: next } });
+          } else if (cur) {
+            const thinkingBySession = { ...curMap };
+            delete thinkingBySession[sessionId];
+            set({ thinkingBySession });
+          }
+        }
       },
 
       invalidateMessages: (sessionId) => {
@@ -2384,7 +2457,7 @@ async function loadTailWindowWithClient(
   sessionId: string,
   limit: number,
   opts: { adaptive?: boolean } = {},
-): Promise<{ total: number; items: RemoteMessage[] }> {
+): Promise<{ total: number; items: RemoteMessage[]; stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot }> {
   return rpcLoadTailWindow(client, sessionId, limit, opts);
 }
 

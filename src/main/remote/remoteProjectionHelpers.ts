@@ -40,6 +40,7 @@ import { MAX_SEND_TEXT_CHARS, REMOTE_TERMINAL_PREFIX } from './rpcHandler';
 import { projectEnvelopeResync, projectSessionOrderingEvent } from './sessionOrderingProjection';
 import { pickQueueAttachmentFields, pickQueueSelectionFields, pickQueueXAgentFields } from './settingsProjection';
 import type { TaskProgressCoalescer } from './taskProgressCoalescer';
+import type { ThinkingBuffer } from './laneStreamTracker';
 
 const SCOPE = 'remote';
 
@@ -48,11 +49,19 @@ const SCOPE = 'remote';
 export interface StreamBuffer {
   turnId: number;
   chunks: string[];
+  /** 本回合已累计的正文（含已冲刷与待冲刷、含 \n\n 分隔），供中途进入/回前台对齐基线。 */
+  accumulated: string;
+  /** 已冲刷下发给客户端的累计字符长度，用作下一次增量帧的 `offset`。 */
+  emittedLen: number;
+  /** 累计文本超过内存上限时置真，回退常规落盘对齐。 */
+  overflowed?: boolean;
   sawDivider: boolean;
   /** 本回合是否产出过正文：段边界只在该标记为真时才生效（回合开头的事件不预留分隔）。 */
   produced: boolean;
   /** 本回合已见 toolCallId：tool.upsert 就地刷新（同 id）不切段，新 id 才切。 */
   toolIds: Set<string>;
+  /** 最近一条 text.delta 的上游 messageId：变化时按 messageFold 同规则切新段。 */
+  lastMessageId?: string;
   timer?: NodeJS.Timeout;
 }
 
@@ -101,21 +110,29 @@ export interface RemoteEnvelopeHost {
   runtimeCache: Map<string, SessionRuntimeFoldState>;
   runtimeCacheEngine: Map<string, string>;
   streamBuffers: Map<string, StreamBuffer>;
+  thinkingBuffers?: Map<string, ThinkingBuffer>;
   tracker: ApprovalTracker;
   notifications: Pick<NotificationCenter, 'markReadForRequest'>;
   taskProgress: Pick<TaskProgressCoalescer, 'onTurnEnded' | 'noteActivityInvalidate' | 'noteToolUpsert'>;
   metaOf(sessionId: string): SessionMeta | undefined;
+  hasStreamConsumer?(sessionId: string, meta?: SessionMeta): boolean;
   runtimeFor(meta: SessionMeta): SessionRuntimeFoldState;
   invalidateRuntime(sessionId: string): void;
   markUpdated(sessionId: string): void;
   pushRuntime(meta: SessionMeta): void;
   push: RemotePushFn;
+  pushSessionInvalidate?(sessionId: string): void;
   nextRuntimeSeq(sessionId: string): { producerEpoch: number; runtimeSeq: number };
   flushStream(sessionId: string, buf: StreamBuffer): void;
+  flushThinking?(sessionId: string, buf: ThinkingBuffer, ended?: boolean): void;
+  clearSessionStreamState?(sessionId: string): void;
   scheduleTurnEnded(sessionId: string, turnId: number): void;
   noteStreamDivider(sessionId: string, turnId: number): void;
-  noteStreamDelta(sessionId: string, turnId: number, text: string): void;
-  noteToolDivider(sessionId: string, turnId: number, toolCallId: string): void;
+  noteStreamDelta(sessionId: string, turnId: number, text: string, messageId?: string): void;
+  noteThinkingDelta?(sessionId: string, turnId: number, text: string, messageId?: string): void;
+  closeThinkingSegment?(sessionId: string, turnId: number): void;
+  handleThinkingPromote?(sessionId: string, turnId: number): void;
+  noteToolDivider(sessionId: string, turnId: number, toolCallId: string): boolean | void;
   dispatchApprovalPush(card: PendingApproval): void;
 }
 
@@ -126,11 +143,15 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
   const ev = env.event;
   const meta = remote.metaOf(env.sessionId);
   if (env.resync) {
+    remote.clearSessionStreamState?.(env.sessionId);
     projectEnvelopeResync(meta, env, {
       invalidateRuntime: (id) => remote.invalidateRuntime(id),
       markUpdated: (id) => remote.markUpdated(id),
       invalidate: (id) => remote.push('session.invalidate', { sessionId: id }),
     });
+    if ((!meta || !isRemoteEventVisible(meta)) && remote.hasStreamConsumer?.(env.sessionId, meta)) {
+      remote.pushSessionInvalidate?.(env.sessionId);
+    }
     advanceEnvelopeCursor(remote.envelopeCursors, cursorKey, env.producerEpoch, env.seq);
     return;
   }
@@ -215,12 +236,19 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
         remote.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
       }
       // 冲刷流式尾巴并结束该会话的实时回显（整页 refetch 收口最终态）。
+      const tb = remote.thinkingBuffers?.get(env.sessionId);
+      if (tb) {
+        if (tb.chunks.length > 0) remote.flushThinking?.(env.sessionId, tb, true);
+        clearTimeout(tb.timer);
+        remote.thinkingBuffers?.delete(env.sessionId);
+      }
       const sb = remote.streamBuffers.get(env.sessionId);
       if (sb) {
         if (sb.chunks.length > 0) remote.flushStream(env.sessionId, sb);
         clearTimeout(sb.timer);
         remote.streamBuffers.delete(env.sessionId);
       }
+      remote.clearSessionStreamState?.(env.sessionId);
       // 收口在途 activity invalidate：turnEnded 已带全量 refetch，不再叠加。
       remote.taskProgress.onTurnEnded(env.sessionId);
       remote.markUpdated(env.sessionId);
@@ -252,7 +280,8 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
       remote.markUpdated(env.sessionId);
       break;
     case 'permission.request': {
-      // 审批/提问卡打断正文流：应答后的续写是新 text 段，先登记段边界。
+      // 审批/提问卡打断正文流：应答后的续写是新 text 段，先登记段边界并收尾当前思考段。
+      remote.closeThinkingSegment?.(env.sessionId, ev.turnId);
       remote.noteStreamDivider(env.sessionId, ev.turnId);
       const duplicateSurface = isDuplicateInteractionSurface(
         remote.tracker.get(env.sessionId, ev.requestId),
@@ -291,29 +320,55 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
       if (meta) remote.pushRuntime(meta);
       break;
     case 'text.delta':
-      // 实时回显：仅可见会话、攒批节流推增量（规格 MVP 曾排除，应用户要求补充）。
-      if (meta && isRemoteEventVisible(meta)) remote.noteStreamDelta(env.sessionId, ev.turnId, ev.text);
+      // 实时回显：可见会话（广播）或被按需订阅的赛马泳道（单播），攒批节流推增量。
+      if (remote.hasStreamConsumer ? remote.hasStreamConsumer(env.sessionId, meta) : Boolean(meta && isRemoteEventVisible(meta))) {
+        remote.closeThinkingSegment?.(env.sessionId, ev.turnId);
+        remote.noteStreamDelta(env.sessionId, ev.turnId, ev.text, ev.messageId);
+      }
       break;
     case 'thinking.delta':
-      // 思考流不单独转发（与正文共用 session.stream 通道会互相污染）；
-      // 但要触发一次节流 invalidate，让手机端 refetch 拉到思考卡，执行过程不再长时间静默。
-      // 同时思考流是 text 段边界（桌面 foldMessage 同规则收尾上一段）。
-      if (meta && isRemoteEventVisible(meta)) {
+      // 思考流走独立 session.thinking 通道（不污染正文流），同时登记正文段边界与节流 invalidate。
+      if (remote.hasStreamConsumer ? remote.hasStreamConsumer(env.sessionId, meta) : Boolean(meta && isRemoteEventVisible(meta))) {
         remote.noteStreamDivider(env.sessionId, ev.turnId);
+        remote.noteThinkingDelta?.(env.sessionId, ev.turnId, ev.text, ev.messageId);
         remote.taskProgress.noteActivityInvalidate(env.sessionId);
       }
       break;
+    case 'thinking.promote':
+      // omp 将 signed thinking 后缀提升为正文（不走 text.delta）：收尾思考段并使缓冲重同步。
+      if (remote.hasStreamConsumer ? remote.hasStreamConsumer(env.sessionId, meta) : Boolean(meta && isRemoteEventVisible(meta))) {
+        remote.handleThinkingPromote?.(env.sessionId, ev.turnId);
+      }
+      break;
     case 'tool.upsert':
-      // 执行过程可见性：工具行 → 节流 invalidate（手机端三段式 refetch 拉最新
-      // 消息），并对 task/workflow 卡按 300ms 合并增量推 `session.taskProgress`。
-      if (meta && isRemoteEventVisible(meta)) {
-        remote.noteToolDivider(env.sessionId, ev.turnId, ev.toolCallId);
+      // 执行过程可见性：仅新 toolCallId 才切正文/思考段（同 id 就地刷新不打断思考或正文流）。
+      if (remote.hasStreamConsumer ? remote.hasStreamConsumer(env.sessionId, meta) : Boolean(meta && isRemoteEventVisible(meta))) {
+        const isNewTool = remote.noteToolDivider(env.sessionId, ev.turnId, ev.toolCallId);
+        if (isNewTool !== false) remote.closeThinkingSegment?.(env.sessionId, ev.turnId);
         remote.taskProgress.noteToolUpsert(env, ev.toolCallId);
         remote.taskProgress.noteActivityInvalidate(env.sessionId);
       }
       break;
     case 'plan.update':
-      if (meta && isRemoteEventVisible(meta)) remote.taskProgress.noteActivityInvalidate(env.sessionId);
+      if (remote.hasStreamConsumer ? remote.hasStreamConsumer(env.sessionId, meta) : Boolean(meta && isRemoteEventVisible(meta))) {
+        if (!ev.sessionLevel && typeof ev.turnId === 'number') {
+          remote.closeThinkingSegment?.(env.sessionId, ev.turnId);
+          remote.noteStreamDivider(env.sessionId, ev.turnId);
+        }
+        remote.taskProgress.noteActivityInvalidate(env.sessionId);
+      }
+      break;
+    case 'user.echo':
+      // 回合中插话（steer）：与 messageFold 同规则结束当前流式段；订阅的赛马泳道补发 invalidate。
+      if (remote.hasStreamConsumer ? remote.hasStreamConsumer(env.sessionId, meta) : Boolean(meta && isRemoteEventVisible(meta))) {
+        remote.closeThinkingSegment?.(env.sessionId, ev.turnId);
+        remote.noteStreamDivider(env.sessionId, ev.turnId);
+        if (meta && isRemoteEventVisible(meta)) {
+          remote.push('session.invalidate', { sessionId: env.sessionId });
+        } else if (remote.pushSessionInvalidate) {
+          remote.pushSessionInvalidate(env.sessionId);
+        }
+      }
       break;
     case 'usage.update':
       // 上下文占用（手机端 ContextRing 数据源）：已在 foldSessionRuntime 更新 fold.usage，
@@ -329,7 +384,10 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
     case 'session.noteAppended':
       // 主进程直写磁盘的系统公告（自动切号/合流落账等）：
       // 触发手机端三段式 refetch 拉到新公告，不再只在桌面可见。
-      if (meta && isRemoteEventVisible(meta)) remote.push('session.invalidate', { sessionId: env.sessionId });
+      if (remote.hasStreamConsumer ? remote.hasStreamConsumer(env.sessionId, meta) : Boolean(meta && isRemoteEventVisible(meta))) {
+        if (remote.pushSessionInvalidate) remote.pushSessionInvalidate(env.sessionId);
+        else remote.push('session.invalidate', { sessionId: env.sessionId });
+      }
       break;
     case 'session.contextLost':
       // 不推给手机；只清审批残留。

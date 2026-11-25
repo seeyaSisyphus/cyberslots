@@ -96,7 +96,7 @@ export interface UseSessionMessagesResult {
   loadOlder: (opts?: { auto?: boolean; manual?: boolean; trigger?: 'scroll' | 'program' }) => Promise<void>;
   loadAllOlder: (opts?: { auto?: boolean }) => Promise<void>;
   startInitialLoad: () => Promise<void>;
-  refetch: (expectId?: string) => Promise<boolean>;
+  refetch: (expectId?: string, opts?: { snapFloor?: boolean }) => Promise<boolean>;
   syncForeground: (opts?: { silentGrace?: boolean }) => Promise<boolean>;
   refetchLadder: (expectId: string) => Promise<void>;
   loadUserImages: (ids: string[]) => Promise<void>;
@@ -446,7 +446,15 @@ export function useSessionMessages({
         fullLoadPage: FULL_LOAD_PAGE,
         isAborted: () => gen !== sessionGenRef.current || tailLoadedRef.current,
         hasVisibleActivity,
-        loadTail: (limit) => loadTailWindow(sessionId, limit),
+        loadTail: async (limit) => {
+          const r = await loadTailWindow(sessionId, limit);
+          if (gen === sessionGenRef.current) {
+            const st = useRemoteStore.getState();
+            if (r.stream) st.seedStreamSnapshot?.(sessionId, r.stream, { snapFloor: true });
+            st.reconcileThinkingSnapshot?.(sessionId, r.thinking, r.items, { snapFloor: true });
+          }
+          return r;
+        },
         fetchRange: (start, total, shouldCancel, anchorId) =>
           fetchOlderRange(sessionId, start, total, FULL_LOAD_PAGE, shouldCancel, anchorId),
         getBackfillCount: (remaining) =>
@@ -492,11 +500,15 @@ export function useSessionMessages({
   /** 尾部刷新（turnEnded/invalidate/发送对账/回前台）：只刷最新窗口并合并，
    *  保留用户已经向上翻出来的旧前缀。expectId 命中时撤下对应乐观气泡。 */
   const refetch = useCallback(
-    async (expectId?: string): Promise<boolean> => {
+    async (expectId?: string, opts?: { snapFloor?: boolean }): Promise<boolean> => {
       const gen = sessionGenRef.current;
       try {
         const r = await loadTailWindow(sessionId, REFRESH_TAIL, { adaptive: true });
         if (gen !== sessionGenRef.current) return false;
+        const st = useRemoteStore.getState();
+        const seedOpts = opts?.snapFloor ? { snapFloor: true } : undefined;
+        if (r.stream) st.seedStreamSnapshot?.(sessionId, r.stream, seedOpts);
+        st.reconcileThinkingSnapshot?.(sessionId, r.thinking, r.items, seedOpts);
         await enqueueWindowUpdate((cur) => {
           if (cur.sessionId !== sessionId) return null;
           // 尾部刷新只在「提交前真实贴底」时跟随钉底；用户已离底但 stick
@@ -612,7 +624,7 @@ export function useSessionMessages({
           await new Promise((r) => setTimeout(r, FOREGROUND_SYNC_RETRY_MS));
           continue;
         }
-        const ok = await refetch();
+        const ok = await refetch(undefined, { snapFloor: true });
         if (ok) {
           clearTimeout(pillTimer);
           setSyncState('idle');
@@ -783,7 +795,7 @@ export function useSessionMessages({
     [refetch, showToast],
   );
 
-  // 三段式：invalidate 计数变化 → 300/1200/4000ms 各试一次。
+  // 三段式：invalidate 计数变化 → 150/1000/3500ms 各试一次。
   useEffect(() => {
     if (messagesInvalidated === 0) return;
     let alive = true;

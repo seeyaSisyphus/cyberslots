@@ -1201,4 +1201,10 @@
 
 **行为口诀**：**「不在场的角色不许出现；收笔到推进之间仍算在跑；手机也能翻回走过的环节」**。
 
+### 赛马执行过程抽屉实时流式输出（2026-11-26，详见 [04-112 §2 ⑥](04-112-mobile-stream-drip-handover-and-queue-ack-loop.md) · 契约 691）
+
+- **判据：功能设计遗漏收口** —— 主对话与 SideChat 的「攒批推 `session.stream` → 手机端打字机 → 与落盘消息无缝合并」管线**只覆盖了普通会话**：赛马角色会话被 `isRemoteEventVisible` 恒排除（`raceId`），手机端「执行过程」抽屉只靠 2s 整窗轮询、没接平滑层，思考流又无独立增量通道 ⇒ 抽屉表现为「静止 2 秒 → 整段跳变」，中途打开还会因缺基线而冻结到回合结束。
+- **改法** —— 新增 `race.subscribeLane` / `race.unsubscribeLane`（`laneStreamTracker` 账本，单连接 8 条 LRU）按连接**单播**该角色的 `session.stream` / `session.thinking` / `session.taskProgress` / `session.invalidate` / `session.turnEnded`，**不放宽可见面、不进全局回放环**；订阅与 `session.getMessagesTail` / `race.messages` 均回带中途基线（16ms 合批先冲刷、`forkSeedCount` 切片、哨兵跳过）；手机端 `RaceLaneSheet` 接入共享 `useLiveStreamMessages`（`streamBuffer` offset 单调合并 + `useDripText` 打字机），订阅生效后兜底轮询降为 8s（老桌面 `-32601` 回 2s），非活跃泳道停订停轮询并在终态补拉一次。
+- **锚点与待实测** —— `src/main/remote/remoteService.raceLaneStream.test.ts`（未订阅零推送 · 仅单播订阅连接 · 基线 + 精确 offset · 断连重连 · 同 id 工具刷新不切思考段）、`src/main/remote/laneStreamTracker.test.ts`、`mobile/src/components/RaceLaneSheet.test.tsx`（订阅即打字机 · 思考增量平滑 · 老桌面降级 2s 且隐藏期暂停）；**待用户实测**：赛马进行中打开抽屉正文与思考应连续逐字流出、中途重开续流、思考收笔即收尾、已冲线 / 已停止泳道重开不闪旧流。
+
 > [← 返回总览](../index.md)

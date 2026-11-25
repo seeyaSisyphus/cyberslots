@@ -67,8 +67,17 @@ export interface RemoteEventMap {
     producerEpoch?: number;
     runtimeSeq?: number;
   };
-  'session.stream': { sessionId: string; turnId: number; append: string };
+  'session.stream': { sessionId: string; turnId: number; append: string; offset?: number };
   'session.taskProgress': RemoteTaskProgressEvent;
+  'session.thinking': {
+    sessionId: string;
+    turnId: number;
+    append: string;
+    offset?: number;
+    reset?: boolean;
+    ended?: boolean;
+    messageId?: string;
+  };
   'session.toolActivity': RemoteToolActivity;
   'session.turnEnded': { sessionId: string; turnId: number };
   'session.updated': SessionSummary;
@@ -241,7 +250,7 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
   },
   'session.invalidate': {
     method: 'session.invalidate',
-    delivery: 'broadcast',
+    delivery: 'both',
     payloadKind: 'invalidation',
     consumer: 'store',
     replay: {
@@ -282,14 +291,21 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
   },
   'session.stream': {
     method: 'session.stream',
-    delivery: 'broadcast',
+    delivery: 'both',
     payloadKind: 'stream',
     consumer: 'store',
     replay: { kind: 'stream-fold', sessionField: 'sessionId' },
   },
   'session.taskProgress': {
     method: 'session.taskProgress',
-    delivery: 'broadcast',
+    delivery: 'both',
+    payloadKind: 'stream',
+    consumer: 'store',
+    replay: { kind: 'stream-fold', sessionField: 'sessionId' },
+  },
+  'session.thinking': {
+    method: 'session.thinking',
+    delivery: 'both',
     payloadKind: 'stream',
     consumer: 'store',
     replay: { kind: 'stream-fold', sessionField: 'sessionId' },
@@ -304,7 +320,7 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
   },
   'session.turnEnded': {
     method: 'session.turnEnded',
-    delivery: 'broadcast',
+    delivery: 'both',
     payloadKind: 'edge-event',
     consumer: 'store',
     replay: { kind: 'append' },

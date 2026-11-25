@@ -1,5 +1,5 @@
 import type { RpcClient } from '../rpc/client';
-import type { RaceViewModel, RemoteMessage, RemoteRaceGroup, RemoteRaceRole } from '../rpc/protocol';
+import type { RaceViewModel, RemoteMessage, RemoteRaceGroup, RemoteRaceRole, RemoteStreamSnapshot } from '../rpc/protocol';
 import {
   applyOlderSlice,
   canApplyOlderSlice,
@@ -16,6 +16,12 @@ import {
   learnPageBytes,
   loadRaceTailWindow,
 } from '../services/remoteRpc';
+import {
+  reconcileThinkingEndedWithItems,
+  seedStreamEntry,
+  type SeedStreamOptions,
+  type StreamBufferEntry,
+} from './streamBuffer';
 
 const RACE_TAIL_LIMIT = 120;
 const RACE_OLDER_CHUNK = 80;
@@ -33,6 +39,8 @@ export interface RaceMessageSliceState {
   raceViewModels?: Record<string, RaceViewModel<string>>;
   raceMessages: Record<string, RemoteMessage[]>;
   raceMessageWindows: Record<string, MessageWindow>;
+  streamBySession?: Record<string, StreamBufferEntry>;
+  thinkingBySession?: Record<string, StreamBufferEntry>;
 }
 
 type SetRaceSlice = (
@@ -44,10 +52,52 @@ type SetRaceSlice = (
 type GetRaceSlice = () => RaceMessageSliceState;
 
 let raceWindowEpoch = 0;
+/** 按泳道单调递增的尾窗请求序号：慢响应晚于新响应到达时自动丢弃，防旧快照覆写新进展。 */
+const laneTailSeq = new Map<string, number>();
+/** 当前仍有在途尾窗拉取的泳道计数：兜底定时轮询据此跳过重叠请求，防网络抖动堆积。 */
+const laneTailInFlight = new Map<string, number>();
+/** 活跃赛马泳道流式订阅引用计数（按 sessionId）：防快关快开 / StrictMode 双挂载误发退订。 */
+const activeLaneSubs = new Map<string, number>();
 
 /** 断连/unpair 时推进代次，确保在途的 race.messages 响应不回写已清空的 store。 */
 export function bumpRaceWindowEpoch(): void {
   raceWindowEpoch += 1;
+  laneTailSeq.clear();
+  laneTailInFlight.clear();
+  activeLaneSubs.clear();
+}
+
+export function isRaceTailInFlight(raceId: string, role: RemoteRaceRole): boolean {
+  return (laneTailInFlight.get(`${raceId}:${role}`) ?? 0) > 0;
+}
+
+export function acquireLaneSub(sessionId: string): number {
+  const next = (activeLaneSubs.get(sessionId) ?? 0) + 1;
+  activeLaneSubs.set(sessionId, next);
+  return next;
+}
+
+export function releaseLaneSub(sessionId: string): boolean {
+  const left = (activeLaneSubs.get(sessionId) ?? 1) - 1;
+  if (left <= 0) {
+    activeLaneSubs.delete(sessionId);
+    return true;
+  }
+  activeLaneSubs.set(sessionId, left);
+  return false;
+}
+
+export function isLaneSubActive(sessionId: string): boolean {
+  return (activeLaneSubs.get(sessionId) ?? 0) > 0;
+}
+
+function resolveRaceRoleSessionId(
+  races: readonly RemoteRaceGroup[],
+  raceId: string,
+  role: RemoteRaceRole,
+  raceViewModels?: Record<string, RaceViewModel<string>>,
+): string | undefined {
+  return raceViewModels?.[raceId]?.sessions?.[role] ?? races.find((r) => r.id === raceId)?.sessions?.[role];
 }
 
 export function raceWindowSessionId(
@@ -56,25 +106,62 @@ export function raceWindowSessionId(
   role: RemoteRaceRole,
   raceViewModels?: Record<string, RaceViewModel<string>>,
 ): string {
-  const sid = raceViewModels?.[raceId]?.sessions?.[role] ?? races.find((r) => r.id === raceId)?.sessions?.[role];
+  const sid = resolveRaceRoleSessionId(races, raceId, role, raceViewModels);
   return sid ? `${raceId}:${role}:${sid}` : `${raceId}:${role}`;
 }
 
-/** 赛马泳道尾部窗口拉取与前缀融合：已向上翻开的前缀在 2s 轮询期间保留，不因尾部刷新丢顶。 */
+function buildLiveSeedPatch(
+  state: RaceMessageSliceState,
+  sessionId: string | undefined,
+  items: readonly RemoteMessage[],
+  stream?: RemoteStreamSnapshot,
+  thinking?: RemoteStreamSnapshot,
+  opts?: SeedStreamOptions,
+): Partial<Pick<RaceMessageSliceState, 'streamBySession' | 'thinkingBySession'>> {
+  if (!sessionId) return {};
+  const patch: Partial<Pick<RaceMessageSliceState, 'streamBySession' | 'thinkingBySession'>> = {};
+  if (stream && state.streamBySession) {
+    const cur = state.streamBySession[sessionId];
+    const next = seedStreamEntry(cur, stream, opts);
+    if (next && next !== cur) {
+      patch.streamBySession = { ...state.streamBySession, [sessionId]: next };
+    }
+  }
+  if (state.thinkingBySession) {
+    const cur = state.thinkingBySession[sessionId];
+    const next = thinking?.text
+      ? seedStreamEntry(cur, thinking, opts)
+      : reconcileThinkingEndedWithItems(cur, items);
+    if (next && next !== cur) {
+      patch.thinkingBySession = { ...state.thinkingBySession, [sessionId]: next };
+    }
+  }
+  return patch;
+}
+
+/** 赛马泳道尾部窗口拉取与前缀融合：已向上翻开的前缀在轮询/刷新期间保留，
+ *  不因尾部刷新丢顶；带按泳道请求序号护栏防乱序覆盖，并顺带种子化活跃流基线。 */
 export async function loadRaceMessagesAction(
   client: RpcClient,
   set: SetRaceSlice,
   get: GetRaceSlice,
   raceId: string,
   role: RemoteRaceRole,
+  opts?: SeedStreamOptions,
 ): Promise<boolean> {
   const epoch = raceWindowEpoch;
+  const key = `${raceId}:${role}`;
+  const reqSeq = (laneTailSeq.get(key) ?? 0) + 1;
+  laneTailSeq.set(key, reqSeq);
+  laneTailInFlight.set(key, (laneTailInFlight.get(key) ?? 0) + 1);
   try {
     const result = await loadRaceTailWindow(client, raceId, role, RACE_TAIL_LIMIT);
     if (epoch !== raceWindowEpoch) return false;
-    const key = `${raceId}:${role}`;
+    // 已有更新的尾窗请求发出：放弃本次较老快照，绝不用旧数据覆写新内容。
+    if (laneTailSeq.get(key) !== reqSeq) return true;
     set((state) => {
       const winSid = raceWindowSessionId(state.races, raceId, role, state.raceViewModels);
+      const roleSessionId = resolveRaceRoleSessionId(state.races, raceId, role, state.raceViewModels);
       const prev = state.raceMessageWindows[key];
       // 同一次会话且已有前部/尾部缓存、且 total 未退到当前窗口起点之前时融合保留前缀；
       // 重跑/换角色会话或首次加载则以 tail 为起点重建窗口。
@@ -89,12 +176,21 @@ export async function loadRaceMessagesAction(
       return {
         raceMessageWindows: { ...state.raceMessageWindows, [key]: nextWin },
         raceMessages: { ...state.raceMessages, [key]: nextWin.items },
+        ...buildLiveSeedPatch(state, roleSessionId, nextWin.items, result.stream, result.thinking, opts),
       };
     });
     return true;
   } catch {
+    // 已被更新请求取代的旧失败不汇报为失败，防止闪出错误态覆盖在途新请求。
+    if (epoch === raceWindowEpoch && laneTailSeq.get(key) !== reqSeq) return true;
     // 失败保留旧缓存：lane Sheet 据此区分「仍在加载/加载失败」与「真的没有输出」。
     return false;
+  } finally {
+    if (epoch === raceWindowEpoch) {
+      const left = (laneTailInFlight.get(key) ?? 1) - 1;
+      if (left <= 0) laneTailInFlight.delete(key);
+      else laneTailInFlight.set(key, left);
+    }
   }
 }
 

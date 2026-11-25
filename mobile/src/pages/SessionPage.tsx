@@ -1,7 +1,7 @@
 /** SessionPage — 会话详情（规格 §5.4）。
  *  - 打开即 warmUp + markRead；busy 时发送委托桌面队列（同桌面 outbox），桌面回合结束自动出队；
  *  - 发送 nonce 一次一换；session.send 即时返回（桌面后台投递、状态走事件推送）；
- *  - turnEnded 三段式 refetch：300ms / 1200ms / 4000ms；
+ *  - turnEnded 三段式 refetch：150ms / 1000ms / 3500ms；
  *  - 空会话显示引导文案而非加载态（tailLoaded 区分），首次拉取失败每 2.5s 韧性补拉；
  *  - 回前台 visibilitychange 对账补拉（后台错过的 turnEnded/invalidate 事件自愈）；
  *  - ＋ 菜单支持从系统相册选图片 / 从系统文件选择器选文档作附件发送。 */
@@ -14,7 +14,6 @@ import { useComposerExpand } from '../hooks/useComposerExpand';
 import { useDocumentDrafts, useDraftInputActions } from '../hooks/useDocumentDrafts';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useAnchoredPopup } from '../hooks/useAnchoredPopup';
-import { useDripText } from '../hooks/useDripText';
 import { useMobileXAgentBridge } from '../hooks/useMobileXAgentComposerPresence';
 import { useEngineSettingsCatalog } from '../hooks/useEngineSettingsCatalog';
 import { useTurnCosts } from '../hooks/useTurnCosts';
@@ -89,7 +88,7 @@ import { TowerPill, useTowerPillView } from '../components/TowerPill';
 import { renderToolStandalone, useTurnTexts } from '../components/TurnParts';
 import WorkflowRailPill from '../components/WorkflowRailPill';
 import { hasInFlightTurn, shouldShowTailIndicator, turnActiveOf } from '../components/activityTail';
-import { mergeStreamEcho } from '../components/turnFold';
+import { useLiveStreamMessages } from '../hooks/useLiveStream';
 import { translate, useI18nStore, useT } from '../i18n';
 import { hasOlderMessages, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import { useBackIntercept, useSessionSearchReturn } from './sessionSearchReturn';
@@ -127,7 +126,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const crons = useRemoteStore((s) => (Array.isArray(s.crons) ? s.crons : (EMPTY_ARR as never)));
   const runtimeBySession = useRemoteStore((s) => s.runtimeBySession);
   const dispatching = useRemoteStore((s) => s.dispatching);
-  const streamBySession = useRemoteStore((s) => s.streamBySession);
   const messagesInvalidated = useRemoteStore((s) => s.messagesInvalidated[sessionId] ?? 0);
   const showToast = useRemoteStore((s) => s.showToast);
   const settings = useRemoteStore((s) => s.settings);
@@ -1033,22 +1031,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   });
 
   // ── 展示列表与回合折叠管线（必须在早退分支之前）──
-  const stream = streamBySession[sessionId];
-  const streamStartRef = useRef<{ turnId: number; at: number }>({ turnId: -1, at: 0 });
-  const streamText = useDripText(stream?.text ?? '', !!stream && !stream.ended);
-  const streamForMerge = useMemo<{ turnId: number; text: string } | null>(() => {
-    if (!stream || !streamText.trim()) return null;
-    if (streamStartRef.current.turnId !== stream.turnId) {
-      streamStartRef.current = { turnId: stream.turnId, at: Date.now() };
-    }
-    return { turnId: stream.turnId, text: streamText };
-  }, [stream, streamText]);
-  const echo = useMemo(
-    () => mergeStreamEcho(messages, streamForMerge, streamStartRef.current.at),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [messages, streamForMerge],
-  );
+  const echo = useLiveStreamMessages(sessionId, messages, { enabled: tailLoaded && !effectiveArchivedView });
   const baseMessages = echo.base;
+  const liveThinking = echo.liveThinking;
   const liveText = echo.live;
   const shown = useMemo(() => {
     const rawId = (id: string): string =>
@@ -1057,17 +1042,22 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const visiblePending = pending.filter((p) => !baseIds.has(p.id) && !baseIds.has(rawId(p.id)));
     const steerPending = visiblePending.filter((p) => p.id.startsWith('steer-'));
     const promptPending = visiblePending.filter((p) => !p.id.startsWith('steer-'));
+    const liveTail = [
+      ...(liveThinking ? [liveThinking] : []),
+      ...(liveText ? [liveText] : []),
+    ];
+    if (liveTail.length === 0) return [...baseMessages, ...steerPending, ...promptPending];
+    const anchor = liveText ?? liveThinking!;
     const liveTurnClosedInBase =
-      liveText !== null &&
-      (baseMessages.some((m) => (m.kind === 'turn_end' || m.kind === 'user') && m.turnId === liveText.turnId) ||
-        baseMessages.some((m) => m.turnId > liveText.turnId) ||
-        (stream?.ended === true &&
-          (baseMessages.some((m) => m.turnId === liveText.turnId) ||
-            promptPending.some((p) => p.createdAt > liveText.createdAt))));
-    if (!liveText) return [...baseMessages, ...steerPending, ...promptPending];
-    if (liveTurnClosedInBase) return [...baseMessages, ...steerPending, liveText, ...promptPending];
-    return [...baseMessages, ...steerPending, ...promptPending, liveText];
-  }, [baseMessages, pending, liveText, stream?.ended]);
+      baseMessages.some((m) => (m.kind === 'turn_end' || m.kind === 'user') && m.turnId === anchor.turnId) ||
+      baseMessages.some((m) => m.turnId > anchor.turnId) ||
+      (liveText !== null &&
+        echo.streamEnded &&
+        (baseMessages.some((m) => m.turnId === liveText.turnId) ||
+          promptPending.some((p) => p.createdAt > liveText.createdAt)));
+    if (liveTurnClosedInBase) return [...baseMessages, ...steerPending, ...liveTail, ...promptPending];
+    return [...baseMessages, ...steerPending, ...promptPending, ...liveTail];
+  }, [baseMessages, pending, liveThinking, liveText, echo.streamEnded]);
 
   useLayoutEffect(() => {
     const el = listRef.current;

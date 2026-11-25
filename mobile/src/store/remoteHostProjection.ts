@@ -32,6 +32,7 @@ import type {
 } from '../rpc/protocol';
 import type { DispatchAbortedNotice } from './dispatchAborted';
 import type { QueuedMessage } from './remoteStoreEvents';
+import type { StreamBufferEntry } from './streamBuffer';
 import type { TaskProgressMap, ToolActivityMap } from './taskProgressOverlay';
 
 export interface RemoteHostProjectionState {
@@ -67,7 +68,8 @@ export interface RemoteHostProjectionState {
   dispatchAborted: Record<string, DispatchAbortedNotice | undefined>;
   toolActivity: ToolActivityMap;
   taskProgressByKey: TaskProgressMap;
-  streamBySession: Record<string, { turnId: number; text: string; ended?: boolean }>;
+  streamBySession: Record<string, StreamBufferEntry>;
+  thinkingBySession: Record<string, StreamBufferEntry>;
   metaBySession: Record<string, SafeSessionMeta>;
   messagesInvalidated: Record<string, number>;
   consumedQueued: Record<string, RemoteQueueConsumedItem[]>;
@@ -138,6 +140,7 @@ export function buildHostProjectionResetPatch(
     toolActivity: {},
     taskProgressByKey: {},
     streamBySession: {},
+    thinkingBySession: {},
     metaBySession: {},
     messagesInvalidated: {},
     consumedQueued: {},

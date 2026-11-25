@@ -3366,6 +3366,18 @@
         "src/main/engine/runtimeWire/flightRecorder.ts",
         "src/shared/engineCertification.ts"
       ]
+    },
+    "692": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/remoteService.raceLaneStream.test.ts",
+        "src/main/remote/laneStreamTracker.test.ts"
+      ],
+      "owner": [
+        "src/main/remote/remoteService.ts",
+        "src/main/remote/laneStreamTracker.ts",
+        "src/main/remote/remoteProjectionHelpers.ts"
+      ]
     }
   }
 }

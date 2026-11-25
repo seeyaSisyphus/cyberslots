@@ -3,7 +3,7 @@ import type { MobileMsgKey } from '../../i18n';
 import type { RemoteEngineSwitchPlan } from '../../rpc/protocol';
 import { isJumpLockActive } from '../../services/jumpLockSignal';
 
-export const REFETCH_DELAYS = [300, 1200, 4000];
+export const REFETCH_DELAYS = [150, 1000, 3500];
 /** 停止确认超时（与桌面 chatStore.cancelSession 的 15s 兜底同值）：超过则判定
  *  引擎未确认停止，恢复按钮并显性告警，不再假装「已停止」。 */
 export const STOP_CONFIRM_TIMEOUT_MS = 15_000;

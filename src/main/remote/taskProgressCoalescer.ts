@@ -1,9 +1,9 @@
 /**
- * taskProgressCoalescer — 会话活动节流（session.invalidate 2.5s）与子代理/工作流增量推送（session.taskProgress 300ms）。
+ * taskProgressCoalescer — 会话活动节流（session.invalidate 1.5s）与子代理/工作流增量推送（session.taskProgress 200ms）。
  *
  * 为什么拆分出独立模块：
  *  1) 将主进程节流状态从祖父基线 `remoteService.ts` 迁出，守住契约 452 体量棘轮；
- *  2) `tool.upsert` 对 task / workflow 卡不再只触发 2.5s 一次整窗 refetch，而是按卡 300ms 合并
+ *  2) `tool.upsert` 对 task / workflow 卡不再只触发整窗 refetch，而是按卡 200ms 合并
  *     增量推送（终态立即冲刷），手机端内联过程流与抽屉唤醒不再每批卡 3–10s 后跳步。
  */
 
@@ -17,8 +17,8 @@ import {
   toRemoteWorkflowView,
 } from './settingsProjection';
 
-export const ACTIVITY_MIN_INTERVAL_MS = 2_500;
-export const TASK_PROGRESS_FLUSH_MS = 300;
+export const ACTIVITY_MIN_INTERVAL_MS = 1_500;
+export const TASK_PROGRESS_FLUSH_MS = 200;
 const MAX_SENT_CARDS = 200;
 
 export interface TaskProgressCoalescerDeps {
