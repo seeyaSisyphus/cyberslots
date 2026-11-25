@@ -115,6 +115,13 @@ describe('raceAwaitingDecision（等你决策判定）', () => {
     expect(raceAwaitingDecision(g({ stage: 'judging', adopt: { strategy: 'adoptB' } as never }))).toBe(false);
     expect(raceAwaitingDecision(g({ stage: 'planning', preJudgeMode: 'suggest' }))).toBe(false);
   });
+
+  it('designate 模式不视作初审评审中：未采纳时算等决策，已采纳后不算', () => {
+    expect(raceAwaitingDecision(g({ stage: 'judging', preJudgeMode: 'designate' }))).toBe(true);
+    expect(
+      raceAwaitingDecision(g({ stage: 'judging', preJudgeMode: 'designate', adopt: { strategy: 'preferA' } })),
+    ).toBe(false);
+  });
 });
 
 /**

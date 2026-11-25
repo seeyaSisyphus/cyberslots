@@ -133,7 +133,7 @@
   - **④ 逐轮回看（`RepairRoundView`）** —— 点弧线进只读回看：轮次 pager（多轮才出，单轮退化为一行说明）+ 该轮执行者泳道（`RaceLane` 新增 `anchorMessageId`，按 `@shared/raceTranscript.sliceRepairRound` 切出「锚点起、下一条用户消息前」的区间；锚点缺失退化整条泳道）+ 触发该轮的审计报告全文（台账优先，非最新审计）。只读：不渲染人工放行按钮（放行是「对当前」的动作，只留现场）。台账缺失的存量赛马如实显示「无逐轮台账」并兜底展示最新那份。
   - **⑤ 状态与归位修正（`RaceView.tsx`）** —— `viewStage` 升为 `{stage, repairRound}`（多轮下光有 stage 无法表达「看第几轮」）；**自动归位把轮次也算进位置**（看完第 1 轮而实际已进第 2 轮时保持回看，否则多轮对比刚点开就被拽回现场）；`ReviewStageView` 的 `'repairing'` 死分支（`onPick` 只能传节点 stage，该分支永远进不来）删除，回环走独立分支；`BuilderSection` 回看时补传 `finished`（走 `raceRoleFinished` 的正确口径，修掉「已冲线 🏁 与横幅矛盾」）。
   - **⑥ 编排器恢复不白烧回合** —— `resume` 的 `repairing` 分支此前一律重跑执行者；现在先查台账，**已有表态 = 修复回合其实已收笔**（中断发生在「修完 → 重审」之间）→ 直接进重审，不重跑执行者。台账缺失的存量数据（停在 repairing 但有 `g.audit`）现场补一条，`repairRound` 不 +1（配额语义不变）。
-  - **⑦ 双端与文档对齐** —— 手机端 `RacePage` 阶段轨道画同几何回环弧（执行=第 4 格中心、审计=第 5 格中心）+ 审计节点回环态（手机无回看机制，故仅展示）；新增 `raceRepairLoopShort`；清掉死键 `racePageReview`；**修正文档漂移**：§4.144 写手机第 6 节点是「修复回环」，实际是「统计」（`done: 'raceStageDone'`）。
+  - **⑦ 双端与文档对齐** —— 手机端 `RacePage` 阶段轨道画同几何回环弧（执行=第 4 格中心、审计=第 5 格中心）+ 审计节点回环态（手机端当时无回看机制，故仅展示；2026-11-26 已补齐步骤条只读回看，见本文件末节）；新增 `raceRepairLoopShort`；清掉死键 `racePageReview`；**修正文档漂移**：§4.144 写手机第 6 节点是「修复回环」，实际是「统计」（`done: 'raceStageDone'`）。
   - **⑧ 回看目标选择单一真源（`@shared/raceTranscript.repairReviewRound`）** —— 回看入口的**可点性**与**点击目标**必须同源，否则会出现「看着能点却点不动」或「点了弹回现场」这类只有上手才发现的错位（真机点验即暴露过一次：最初把「已收笔的轮」当可回看条件，live 第 2 轮时点弧线会打开第 2 轮 → 立刻被自动归位弹回）。规则收口为一个纯函数：**「正在跑的那一轮」不算可回看**（它是现场不是历史），取台账里除 live 轮外最近一轮；台账缺失的存量赛马（非 repairing）退化为看最后一轮。
   - **验证** —— `npm run typecheck` 三配置 + 三道守卫（hooks-guard / check-reuse / ui-guard）全绿；全量 `npm test` **587 文件 / 5697 用例全过**；`RaceCircuit.test.tsx` 由 6 例扩至 15 例（弧线标注 / 无回环不渲染 / 审计回环态 / 结局标注 / 键盘可达 / 当前节点不可点 / 无可回看轮次不可点）；新增 `RaceOrchestrator.repairLedger.test.ts` 6 例（逐轮落账 / 锚点透传 / 未表态如实入账 / 恢复不白烧 / 存量补账 / 事件外发）、`RaceView.repairReview.test.tsx` 6 例、`@shared/raceTranscript.test.ts` 18 例（区间切分 + 回看目标选择 8 例）。**真机点验**（`CS_USER_DATA_DIR` 隔离跑 dev 版造三种种子截图）：live 两轮回环（点弧线正确打开第 1 轮，泳道只显示该轮输出）、单轮回环（无可回看 → 弧线不可点）、存量赛马（如实提示无台账 + 兜底展示最新审计）。
 
@@ -249,7 +249,7 @@
   - **① 痛点与根因（功能设计遗漏收口）** —— 用户在手机端赛马进入执行环节后查看产物，报障「回看看不到初审意见呢？」（附截图：阶段处于「执行」进行中，产物区列出方案 A/B/C、反驳 A/B/C、最终方案，唯独缺少 AI 初审意见）。根因在于 AI 初审意见此前在双端均只被当作「采纳决策前的一次性辅助提示」，仅内联在选策略（桌面 `AdoptStep` / 手机 `awaitingDecision`）分支里；一旦采纳（suggest 模式用户确认采纳、auto 模式自动采纳、或 designate 赛前预决策自动采纳），该分支即被卸载，初审推荐结论与详情在出方案等待窗口、方案评审关口（`ReviewStep`）、电路阶段回看（`readOnly`）以及产物区全部没有入口，导致用户在后续环节或赛后回看时完全找不到初审意见。
   - **② 桌面端横幅抽离与全关口复用（`src/renderer/src/components/race/JudgePanel.tsx`）** —— 提取自包含详情放大弹层（`ArtifactZoom`）的 `PreJudgeBanner` 纯组件（调用方零接线）；除采纳决策关口保留采纳/忽略动作外，在出方案等待窗口（`Working`）、最终方案评审关口（`ReviewStep` 顶部）以及电路历史回看（`readOnly`，包括无最终方案与有最终方案两分支）均常驻挂载 `actions=false` 的只读初审横幅，展示推荐策略、一句话总结与「展开」详情弹窗入口。
   - **③ 移动端决策卡同构横幅（`mobile/src/components/RaceDecisionCard.tsx`）** —— 同样抽象自包含的 `PreJudgeBanner`；在 `awaitingDecision`（含采纳/忽略动作）、`awaitingFinalize`（定稿评审只读横幅）与出方案等待窗口（`adoptStrategy && !hasFinalPlan` 伴随 `WaitingCard` 只读横幅）三分支全覆盖，消除决策后的信息断层。
-  - **④ 移动端产物区「初审详情」芯片常驻可达（`mobile/src/pages/RacePage.tsx`）** —— 手机端无桌面式电路节点历史回看，产物区是贯穿所有阶段与赛后回看的唯一总入口。在 `deliveryChips` 中新增 `kind: 'preJudgeDetail'` 交付产物芯片（展示引擎图标与模型名称），点击直通 `RaceArtifactSheet` 查看器；正文复用 `race.artifact kind='preJudgeDetail'` RPC 端点按需拉取，与桌面详情弹窗同源，彻底根治赛马中后期与完赛后无法回看初审意见的缺陷。
+  - **④ 移动端产物区「初审详情」芯片常驻可达（`mobile/src/pages/RacePage.tsx`）** —— 手机端当时无桌面式电路节点历史回看（2026-11-26 已补齐步骤条只读回看，见本文件末节），产物区是贯穿所有阶段与赛后回看的总入口。在 `deliveryChips` 中新增 `kind: 'preJudgeDetail'` 交付产物芯片（展示引擎图标与模型名称），点击直通 `RaceArtifactSheet` 查看器；正文复用 `race.artifact kind='preJudgeDetail'` RPC 端点按需拉取，与桌面详情弹窗同源，彻底根治赛马中后期与完赛后无法回看初审意见的缺陷。
   - **⑤ 研发规范沉淀** —— 根目录 `AGENTS.md` 固化沉淀第 281 条契约「赛马 AI 初审意见产出物全关口可达契约（强制）」。
   - **⑥ 验证** —— 双端针对回看、定稿评审、出方案等待与产物芯片补充 8 条严密回归用例（`JudgePanel.preJudge.test.tsx` 4 例、`RaceDecisionCard.test.tsx` 2 例、`RacePage.test.tsx` 2 例）；全部通过契约 203 能红反向自检（禁用横幅/芯片条件断言即刻报红，恢复即绿）；三套件 22/22 绿，赛马相关套件 109/109 绿；`typecheck:mobile` 与代码规范静态门禁全部通过。
 - **★ 赛马各环节产物魔法贴（选区引用）双端交互收口 · 完赛与环节产物一键引用到对话 · RaceArtifactSheet 与 RaceStatusPill 引用闭环 · 产物快照去重与混合信封序列化（2026-10-01，功能设计补齐，契约 302，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
@@ -1150,5 +1150,55 @@
 **待用户实测**：① 手机端进任意进行中的赛马（规划或执行阶段），角色卡底栏应为「调整（滑杆）→ 暂停（方块）→ 放大」；点暂停进入已停止态后变为「调整 → 重试 → 放大」；② 点开角色执行过程抽屉，右上角为「补充指令（若可用）→ 调整 → 重试/暂停 → 关闭」；③ 桌面端执行 / 审计 / 竞速泳道头为「追加指令 → 调整 → 停止/重试 → 放大」；④ 赛马页顶栏仍是「调整整场角色 → 中止」。
 
 **行为口诀**：**「同簇按钮只有一个顺序 —— 先配置、再启停、视图贴最右；顶栏、角色卡、泳道头、抽屉头一视同仁」**。
+
+## 赛马三处收口：指定选手模式不出初审卡 · 回合正常收尾不闪「已停止」· 手机端步骤条只读回看（2026-11-26 追加，契约 688 / 689 / 690）
+
+**用户诉求（同一回合连问三处）**：①「指定了以 A 为准这种选手胜出策略，裁判环节就不需要显示初审卡了吧？」（附手机端赛马截图：`裁决与实施` 区除裁判卡外还挂着一张无引擎图标、无模型的「初审 · 已冲线 🏁」卡）；②「裁判执行完成时卡片会一闪而过『已停止』然后就进入执行环节了，正常完成时不应该出现『已停止』吧？」；③「手机端在赛马没结束的进行态，点击顶部步骤条里已完成的环节无法回看呢」。
+
+### ① designate ≡ off：AI 初审角色存在性单源（契约 688）
+
+**判据：功能设计遗漏收口** ——「AI 初审是否在场」这条判据此前散落在五处，且都只排除了 `off`：`preJudgeVisible`、`pitRolesForStageView`、`computeRaceViewStaticMeta`、主进程 `buildRaceViewModel` 的外层条件与 `raceAwaitingDecision`。而 `designate`（赛前预置「以 A 为准」）走的是 `runJudging` 里的独立分支 —— 直接 `adoptStrategy` 后 `return`，**不会 spawn 初审、不会产出推荐**。更巧的是 designate 一进裁判环节就写入 `adopt`，于是共享的 `raceRoleFinished` 把这张从未跑过的卡判成「已冲线 🏁」；主进程外层条件又为它合成了 `roleViews.preJudge`（配置仍被内层正确排除），手机端在没有推荐结果时也不会隐藏它 —— 三重叠加就出现截图里的幽灵卡。
+
+**改法**：
+- **共享判据（`src/shared/raceRoleState.ts`）** —— `preJudgeVisible(g)` 只认 `preJudgeMode === 'suggest' || 'auto'`；`off` 与 `designate` 同口径「无初审角色」。`racePitRolesForStage` 直接消费它。
+- **视图层（`src/shared/raceViewModel.ts`）** —— `pitRolesForStageView` 在 designate 下过滤 `preJudge`；`computeRaceViewStaticMeta` 的 `pitRoles` 同口径过滤，`availableRoles` 只在水位 `suggest` / `auto`（或已有 `roles.preJudge` / `sessions.preJudge`）时纳入。
+- **主进程投影（`src/main/race/raceViewModel.ts`）** —— 外层合成条件改为 `roles.preJudge || sessions.preJudge || suggest || auto`，不再为 designate 生成 `roles.preJudge` / `roleViews.preJudge`；designate 下 `pitRoles` 同步剔除。
+- **等待决策判据（`src/shared/race.ts`）** —— `raceAwaitingDecision` 的 `preJudging` 只认 `suggest` / `auto`（此前只排 `off`，designate 会被判成「初审在飞」而延迟人工关口）。
+- **手机端** —— `mobile/src/pages/RacePage.tsx` 的 `executionRoles` 对 designate 兜底剔除 `preJudge`（即便投影异常也不出卡）。编排器 `runJudging` 保持不变：designate 分支永远先于 `runPreJudge`。
+
+**回归锚点**：`src/main/race/raceViewModel.test.ts`（designate 不合成 `roles.preJudge` / `roleViews.preJudge` / `pitRoles`，且不在 `availableRoles`）、`src/main/race/RaceManager.settlingStatus.test.ts`（真实编排链 designate 全量 envelope 断言 `roles.preJudge` / `roleViews.preJudge` 为 `undefined` 且 `pitRoles` 不含 `preJudge`）、`mobile/src/pages/RacePage.test.tsx`（裁判阶段只出裁判卡、无初审详情）、`src/shared/raceRoleState.test.ts`、`src/renderer/src/components/race/RacePitWall.test.tsx`、`src/main/remote/raceProjection.test.ts`。
+
+### ② 结算持有期按「运行中」投影：正常收尾不再闪「已停止」（契约 689）
+
+**判据：功能设计遗漏收口** —— 成员状态只规划了「引擎会话状态」一个维度：引擎发 `turn.ended` 后 `session.status` 立即变 `idle`，而编排器要走 `settleEngineTurn` 的 `quietWindowMs = 2000ms` 静默确认才回调 `onSettled`（`runFuse` / `runAuditing` 收到后才写产物、推进阶段）。这段「模型已收笔、编排器仍持有回合」的窗口里，`roleViews` 拿 `finished: false, active: true, status: 'idle', backgroundPending: false` 落底返回 `stopped` —— 于是**每一个角色、每一个正常回合**都会闪 2 秒「已停止」。桌面端 `RaceLane` / `RaceView` 曾用渲染层 `graceBusy` 定时器遮住，但手机端 `RacePage`、桌面态势条 `RacePitWall` / `RaceStatusPill` 与远程投影直接消费主进程 `memberStatus`，就把这段假停止如实画了出来。
+
+**改法**：
+- **持有期真源（`src/main/race/RoleTurnRunner.ts`）** —— 新增 `isRoleTurnSettling(raceId, role, sessionId)`：active 尝试态 `delivering` / `running` / `awaiting` / `bg-drain` / `settling` 一律算持有；`retryWaits` 退避同样算持有；并新增 `completingKeys` 记录「正常收笔后到编排器推进阶段」这段**同步收尾微任务链**（`onTurnEnded` → `closeWindow` / `recordUsage` → `runFuse` / `runAuditing` 的 `await` 解包），5 跳微任务后自动清；`cancelled` / `error` / `interrupted`、终场、同角色换代、会话退役与 `dispose` 立即清。`getRoleLiveState` 的 sessionId 回落也认 `completing`，角色计时不断表。
+- **共享判定（`src/shared/raceMemberStatus.ts`）** —— `RaceMemberStatusInput` 新增 `settling`，优先级位于「有效运行忙态」之后、`preparing` 之前 → 返回 `running`；`finished` / `failed` / 非本环节 / 无会话 / 打断 / `error` / `closed` 一律不被 `settling` 覆盖（真实停止照旧「已停止」）。
+- **视图字段（`src/shared/raceViewModel.ts`）** —— `buildRaceRoleViewModelFields` 把 `settling` 并入 `liveBusy` 与 `memberStatus`：结算窗内 `running`、可停止、`canRetry: false`（不会露出假重试钮）。
+- **接线（`src/main/race/raceViewModel.ts` / `RaceManager.ts`）** —— `projectRoleView` 计算 `settling = 有会话 && !interrupted && !终局 && isRoleTurnSettling(...)` 并下传；`RaceManager.isRoleTurnSettling` 委托 `roleRunner`，桌面 IPC 视图与远程移动端投影共用同一实例。
+
+**回归锚点**：`src/main/race/RoleTurnRunner.test.ts`（`delivering` → `settling` 全程为真、同步收尾回调内为真、微任务排空后转假；`cancelled` / `error` / `interrupted` 立即转假；`retryWaits` 为真）、`src/shared/raceMemberStatus.test.ts`（优先级与「不覆盖 finished / failed / !active / !hasSession / interrupted / error / closed」）、`src/main/race/raceViewModel.test.ts`（idle + settling → `running` / `canStop` / 非 `canRetry`，打断与 error 抑制）、`src/main/race/RaceManager.settlingStatus.test.ts`（真实 `RaceManager` + `SessionManager` + `settleEngineTurn`：600ms 静默窗内每一帧 `race.sync` / `race.stats` / `race.timer` / `race.roleTimer` 的 judge / preJudge 恒为 `running`，推进到 `building` 才转 `finished`）、`src/main/remote/raceProjection.test.ts`。
+
+### ③ 手机端步骤条只读回看（契约 690）
+
+**判据：功能设计遗漏收口** —— 阶段只读回看此前只规划了桌面一条入口：`RaceCircuit` 节点可点 → `RaceView.viewStage` → `ReviewStageView`（含修复回环 `repairHistory` 逐轮）。手机端 `RacePage` 顶部 6 个节点是纯展示 `<div>`（无 `onClick`、无 `viewStage`），源码注释直接写着「手机端无回看，故仅作展示」——同一交互两端只实现了一端。
+
+**改法**：
+- **回看壳（新建 `mobile/src/components/RaceStageReview.tsx`）** —— 顶部只读横幅「正在回看「X」环节（只读）· 赛马仍在后台继续」+「回到当前（Y）」；主体按环节呈现：规划 / 反驳（选手 `MobileRaceRoleCard` + 方案 / 反驳产物芯片）、裁判（策略名 + 最终方案正文按需 `race.artifact kind='finalPlan'` 拉取 + 初审摘要）、执行 / 审计（角色卡，审计走 `RaceAuditCard review` 只读档）、修复回环（轮次 pager + 触发该轮的审计报告全文）。角色卡与动作钮抽成 `MobileRaceRoleCard` / `StopRoleButton` / `RoleActionButton` 等导出件，现场与回看共用一张卡（不再各写一份）。
+- **可点性与目标同源（`mobile/src/pages/RacePage.tsx`）** —— 新增 `resolveStepperNodeAction` 纯函数：未回看时「已到达且非当前且非回环中」才可点；回看态下当前节点 / 正在看的节点即「返回当前」。修复回环支线的可点性与目标同样单源取 `race.repairReviewRound`（有已收笔轮次才可点，正在跑的那轮不可点）。节点仍是 `<button>`（键盘可达 + `aria-label`），圆片与 `PlanetOrbit` 保持契约 678 的兄弟分层、进度秩仍取 `raceCircuitRank`（契约 677）。
+- **归位与复位** —— `view` 升为 `{stage, repairRound}`；实际阶段推进到所看环节（回环还需轮次一致）自动退出回看；换场次（`raceId` 变化）复位；「回到当前」/ 当前节点点击同样退出。
+- **只读闸门** —— `RaceAuditCard.tsx` 新增 `review?: boolean`：不受审计阶段 `auditCardMode === 'hidden'` 限制（否则回看审计环节是空的），隐藏「人工放行」与「修复中」徽标；`RaceLaneSheet.tsx` 新增 `readOnly` / `reviewStage` / `anchorMessageId`：隐藏停止 / 重试 / 调参 / 补充指令，非运行态不轮询（修复回环回看按 `@shared/raceTranscript.sliceRepairRound` 只切该轮区间，锚点缺失退化整条泳道）。
+- **i18n** —— 手机 `mobile/src/i18n/{types,zh,en}` 新增 `raceReviewingBanner` / `raceBackToCurrent`；`raceRepairLoopShort` 复用既有键。
+
+**回归锚点**：`mobile/src/pages/RacePage.test.tsx` 四例（designate 不渲染初审卡与初审详情 · building 进行态点已完成步骤进只读回看且当前 / 未达节点不可点、点「回到当前」/ 当前节点 / 阶段推进退出 · 修复回环有已收笔轮次才可点 · 完赛（done）点「统计」或「回到当前」返回完赛汇总）、`mobile/src/components/RaceLaneSheet.test.tsx`（只读回看不轮询、按锚点切轮次区间、隐藏变更动作）、`mobile/src/components/RaceAuditCard.test.tsx`（`review` 档不受阶段隐藏门限制且无人工放行）。
+
+### 验证与待用户实测
+
+- `npm run typecheck:web`（含 `hooks-guard` / `check-reuse` / `ui-guard` / `arch-budget` / `contract-verify` 等全链静态门禁）+ `typecheck:mobile` + `typecheck:tests` exit 0。
+- 定向 **20 文件 / 380 例，379 通过**：`src/shared/race*.test.ts`、`src/main/race/{RoleTurnRunner,raceViewModel,RaceOrchestrator.preJudge,RaceManager.settlingStatus,raceMachine,RaceOrchestrator.roleTune}.test.ts`、`src/main/remote/raceProjection.test.ts`、`src/renderer/src/components/race/{RacePitWall,RaceStatusPill}.test.tsx`、`mobile/src/pages/RacePage.test.tsx`、`mobile/src/components/{RaceLaneSheet,RaceAuditCard,RaceDecisionCard,RaceStatusPill}.test.tsx`、`test/parity/raceViewModelCrossEnd.test.ts`、`test/i18nParity.test.ts`。唯一失败为改动前既有的「完赛（done）：执行者与审计统一收束为『已冲线 🏁』」：旧期望 2，而 `done` 阶段 `pitRoles` 含裁判实得 3（与本轮改动无关，未改该用例）。按契约 417 **未跑全量**。
+- **待用户实测**：① 以「指定选手（以 A 为准）」发起赛马 → 进入裁判环节后，桌面态势条与手机「裁决与实施」区只应有裁判卡，无「初审」卡与「初审详情」芯片；② 任一角色正常收笔（选手→反驳、裁判→执行、执行→审计）时，角色卡应直接由「进行中」过渡到「已冲线 🏁」或下一环节，不闪「已停止」、不出重试钮（真实取消 / 出错 / 打断仍显示「已停止」）；③ 赛马进行中点手机顶部已完成步骤（双规划 / 交叉反驳 / 裁判、或已收笔的修复回环轮次）→ 进入只读回看，可看角色过程与产物、无停止 / 重试 / 调参按钮；点「回到当前」或当前节点返回现场，阶段自然推进时自动归位，后台赛马不受影响。
+
+**行为口诀**：**「不在场的角色不许出现；收笔到推进之间仍算在跑；手机也能翻回走过的环节」**。
 
 > [← 返回总览](../index.md)

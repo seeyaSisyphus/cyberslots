@@ -161,6 +161,14 @@ function roleSlotKey(raceId: string, role: RaceRole): string {
   return `${raceId}:${role}`;
 }
 
+const SETTLING_ACTIVE_STATES: ReadonlySet<RoleTurnAttemptState> = new Set<RoleTurnAttemptState>([
+  'delivering',
+  'running',
+  'awaiting',
+  'bg-drain',
+  'settling',
+]);
+
 export class RoleTurnRunner {
   private readonly clock?: RoleTurnRunnerClock;
   private readonly nextId: () => string;
@@ -170,6 +178,7 @@ export class RoleTurnRunner {
   private readonly sessionToKey = new Map<string, string>();
   private readonly retryWaits = new Map<string, RetryWaitHandle>();
   private readonly bgDrains = new Map<string, BgDrainEntry>();
+  private readonly completingKeys = new Map<string, { sessionId: string; attemptId: string }>();
   private offDomainEvents: (() => void) | undefined;
 
   constructor(
@@ -362,6 +371,28 @@ export class RoleTurnRunner {
     });
   }
 
+  private clearCompleting(key: string, attemptId?: string): void {
+    if (!attemptId) {
+      this.completingKeys.delete(key);
+      return;
+    }
+    if (this.completingKeys.get(key)?.attemptId === attemptId) {
+      this.completingKeys.delete(key);
+    }
+  }
+
+  private scheduleCompletingCleanup(key: string, attemptId: string): void {
+    // 覆盖 executeRoleTurn -> runTurnWithRetry/runTurn -> runRepairTurn/runFuse -> runAuditing 等多跳 async/await 与 Promise 解包微任务。
+    const step = (remaining: number): void => {
+      if (remaining <= 0) {
+        this.clearCompleting(key, attemptId);
+        return;
+      }
+      queueMicrotask(() => step(remaining - 1));
+    };
+    step(5);
+  }
+
   private runSingleAttempt(
     g: RaceGroup,
     role: RaceRole,
@@ -372,6 +403,7 @@ export class RoleTurnRunner {
     echoMessageId?: string,
   ): Promise<string> {
     const key = roleSlotKey(g.id, role);
+    this.completingKeys.delete(key);
     // 若同角色槽位仍有未结清旧尝试，先按 superseded 清理后再启动新尝试。
     if (this.attempts.has(key)) {
       this.abortRoleTurn(g.id, role, 'supersede', { cancelHost: false });
@@ -419,6 +451,7 @@ export class RoleTurnRunner {
         active.settled = true;
         active.state = state;
         active.updatedAt = this.nowMs();
+        this.clearCompleting(key, causal.attemptId);
         detachAttempt();
         off();
         closeWindow();
@@ -480,9 +513,18 @@ export class RoleTurnRunner {
           active.updatedAt = this.nowMs();
           detachAttempt();
           off();
+          const normalCompletion =
+            !this.host.isTerminal(causal.raceId) &&
+            stopReason !== 'cancelled' &&
+            stopReason !== 'error' &&
+            stopReason !== 'interrupted';
+          if (normalCompletion) {
+            this.completingKeys.set(key, { sessionId, attemptId: causal.attemptId });
+          }
           closeWindow();
           this.host.recordUsage(g, usage, costUsd, ownerStage, costPartial);
           if (this.host.isTerminal(causal.raceId)) {
+            this.clearCompleting(key, causal.attemptId);
             active.state = 'superseded';
             reject(
               new RaceControlError(
@@ -494,6 +536,7 @@ export class RoleTurnRunner {
           }
 
           if (stopReason === 'cancelled') {
+            this.clearCompleting(key, causal.attemptId);
             active.state = 'cancelled';
             reject(
               new RaceControlError(
@@ -508,6 +551,7 @@ export class RoleTurnRunner {
             return;
           }
           if (stopReason === 'error' || stopReason === 'interrupted') {
+            this.clearCompleting(key, causal.attemptId);
             active.state = stopReason === 'interrupted' ? 'interrupted' : 'failed';
             reject(
               new RaceControlError(
@@ -521,8 +565,18 @@ export class RoleTurnRunner {
             );
             return;
           }
+          let transcriptText = '';
+          try {
+            transcriptText = this.host.transcript(sessionId);
+          } catch (err) {
+            this.clearCompleting(key, causal.attemptId);
+            active.state = 'failed';
+            reject(err);
+            return;
+          }
           active.state = 'succeeded';
-          resolve(this.host.transcript(sessionId));
+          resolve(transcriptText);
+          this.scheduleCompletingCleanup(key, causal.attemptId);
         },
         causal.commandId,
       );
@@ -563,7 +617,14 @@ export class RoleTurnRunner {
     const key = roleSlotKey(raceId, role);
     const active = this.attempts.get(key);
     const retryWait = this.retryWaits.get(key);
-    const sessionId = opts?.sessionId ?? active?.causal.sessionId ?? retryWait?.sessionId ?? this.host.resolveSessionId?.(raceId, role);
+    const completing = this.completingKeys.get(key);
+    this.completingKeys.delete(key);
+    const sessionId =
+      opts?.sessionId ??
+      active?.causal.sessionId ??
+      retryWait?.sessionId ??
+      completing?.sessionId ??
+      this.host.resolveSessionId?.(raceId, role);
 
     const idleBgDrain =
       Boolean(sessionId) &&
@@ -651,6 +712,10 @@ export class RoleTurnRunner {
         this.abortRoleTurn(raceId, rw.role, mode, opts);
       }
     }
+    const prefix = `${raceId}:`;
+    for (const k of [...this.completingKeys.keys()]) {
+      if (k.startsWith(prefix)) this.completingKeys.delete(k);
+    }
     const allRoles: RaceRole[] = ['racerA', 'racerB', 'racerC', 'preJudge', 'judge', 'builder', 'auditor'];
     for (const role of allRoles) {
       if (seenRoles.has(role)) continue;
@@ -674,6 +739,9 @@ export class RoleTurnRunner {
       if (rw.sessionId === sessionId) {
         this.abortRoleTurn(rw.raceId, rw.role, 'retire-session', { cancelHost: false, sessionId });
       }
+    }
+    for (const [k, entry] of [...this.completingKeys.entries()]) {
+      if (entry.sessionId === sessionId) this.completingKeys.delete(k);
     }
     this.unmarkBgDrain(sessionId);
   }
@@ -725,6 +793,25 @@ export class RoleTurnRunner {
   hasPendingTurnForSession(raceId: string, role: RaceRole, sessionId: string): boolean {
     const active = this.attempts.get(roleSlotKey(raceId, role));
     return Boolean(active && !active.settled && active.causal.sessionId === sessionId);
+  }
+
+  /** 该角色回合是否仍在编排器/结算器持有期内（派发中 / 运行中 / 等审批 / 后台 drain / 静默防抖窗 / 重试退避 / 同步收尾衔接）。 */
+  isRoleTurnSettling(raceId: string, role: RaceRole, sessionId: string | undefined): boolean {
+    if (!sessionId) return false;
+    const key = roleSlotKey(raceId, role);
+    const active = this.attempts.get(key);
+    if (
+      active &&
+      !active.settled &&
+      active.causal.sessionId === sessionId &&
+      SETTLING_ACTIVE_STATES.has(active.state)
+    ) {
+      return true;
+    }
+    const retryWait = this.retryWaits.get(key);
+    if (retryWait && retryWait.sessionId === sessionId) return true;
+    const completing = this.completingKeys.get(key);
+    return Boolean(completing && completing.sessionId === sessionId);
   }
 
   isSessionBusy(sessionId: string | undefined): boolean {
@@ -789,6 +876,7 @@ export class RoleTurnRunner {
   dispose(): void {
     this.offDomainEvents?.();
     this.offDomainEvents = undefined;
+    this.completingKeys.clear();
     for (const sid of [...this.bgDrains.keys()]) {
       this.unmarkBgDrain(sid);
     }

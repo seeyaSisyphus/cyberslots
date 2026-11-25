@@ -159,3 +159,20 @@ describe('raceMemberStatus · preparing（阶段内前置准备窗口）', () =>
     expect(raceMemberStatus(input({ status: 'running', preparing: true }))).toBe('running');
   });
 });
+
+describe('raceMemberStatus · settling（回合结算持有期）', () => {
+  it('idle + settling=true → running，且优先级高于 preparing', () => {
+    expect(raceMemberStatus(input({ status: 'idle', settling: true }))).toBe('running');
+    expect(raceMemberStatus(input({ status: 'idle', settling: true, preparing: true }))).toBe('running');
+  });
+
+  it('settling 不覆盖 finished / failed / !active / !hasSession / interrupted / error / closed', () => {
+    expect(raceMemberStatus(input({ finished: true, status: 'idle', settling: true }))).toBe('finished');
+    expect(raceMemberStatus(input({ failed: true, status: 'idle', settling: true }))).toBe('stopped');
+    expect(raceMemberStatus(input({ active: false, status: 'idle', settling: true }))).toBe('waiting');
+    expect(raceMemberStatus(input({ hasSession: false, status: 'idle', settling: true }))).toBe('waiting');
+    expect(raceMemberStatus(input({ interrupted: true, status: 'idle', settling: true }))).toBe('stopped');
+    expect(raceMemberStatus(input({ status: 'error', settling: true }))).toBe('stopped');
+    expect(raceMemberStatus(input({ status: 'closed', settling: true }))).toBe('stopped');
+  });
+});

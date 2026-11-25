@@ -8,8 +8,8 @@
  * 执行过程抽屉打开期 2s 轮询该角色消息（低延迟链路下的近实时，关闭即停）。
  */
 
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { ArrowLeft, CircleAlert, Maximize2, Play, RotateCcw, Scissors, SlidersHorizontal, Square, Undo2, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, CircleAlert, Play, RotateCcw, SlidersHorizontal, Square, Undo2, X } from 'lucide-react';
 
 import { useI18nStore, useT } from '../i18n';
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
@@ -24,35 +24,23 @@ import RaceArtifactSheet from '../components/RaceArtifactSheet';
 import RaceLaneSheet from '../components/RaceLaneSheet';
 import RaceAuditCard from '../components/RaceAuditCard';
 import RaceDecisionCard from '../components/RaceDecisionCard';
-import { RaceRoleElapsed } from '../components/RaceRoleElapsed';
+import RaceStageReview, { MobileRaceRoleCard } from '../components/RaceStageReview';
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
-import { artifactRoleOf, auditSummaryFallback, buildMobileRaceArtifactSelection, mobileRoleDisplayText } from '../components/RaceStatusPill';
+import { artifactRoleOf, auditSummaryFallback, buildMobileRaceArtifactSelection } from '../components/RaceStatusPill';
 import { RACE_STAGE_ORDER, isTerminalStage, type RaceRole, type RaceStage } from '@shared/race';
-import type { RaceMemberStatus } from '@shared/raceMemberStatus';
-import { raceCircuitRank, resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
+import { raceCircuitRank } from '@shared/raceRoleState';
 import {
   pitRolesForStageView,
   resolveRaceAdoptRacer,
   resolveRaceSurfaceActions,
   summarizeRaceSteerBadges,
 } from '@shared/raceViewModel';
-import { fmtCost, fmtTokens } from '@shared/format';
 import type { RemoteRaceArtifactKind } from '../rpc/protocol';
 
 /** 阶段轨道节点 = 共享阶段序去掉 `config`（未开跑的配置态不占赛道节点）。
  *  顺序唯一真源在 @shared/race 的 RACE_STAGE_ORDER，端内不再重定义。 */
 const STAGE_ORDER: RaceStage[] = RACE_STAGE_ORDER.filter((stage) => stage !== 'config');
-
-const ROLE_KEYS: Record<RaceRole, MobileMsgKey> = {
-  racerA: 'raceRoleRacerA',
-  racerB: 'raceRoleRacerB',
-  racerC: 'raceRoleRacerC',
-  judge: 'raceRoleJudge',
-  builder: 'raceRoleBuilder',
-  auditor: 'raceRoleAuditor',
-  preJudge: 'raceRolePreJudge',
-};
 
 const STRATEGY_KEYS: Record<string, MobileMsgKey> = {
   adoptA: 'raceAdoptAdoptA',
@@ -77,122 +65,24 @@ const STAGE_KEYS: Record<RaceStage, MobileMsgKey> = {
 /** race 尚未同步时的 roles 兜底（hook 需要无条件执行，缺省态退化为空数组）。 */
 const EMPTY_ROLES: RaceRole[] = [];
 
-/** ✂ 剔除选手：二段确认（武装 3s 自动复位，同桌面 EliminateButton 交互）。
- *  剔除不可逆，由父级保证仅在允许窗口内渲染。 */
-function EliminateLaneButton({ onConfirm }: { onConfirm: () => void }): JSX.Element {
-  const t = useT();
-  const [armed, setArmed] = useState(false);
-  useEffect(() => {
-    if (!armed) return;
-    const timer = window.setTimeout(() => setArmed(false), 3000);
-    return () => window.clearTimeout(timer);
-  }, [armed]);
-  return (
-    <button
-      type="button"
-      onClick={(e) => {
-        e.stopPropagation();
-        if (armed) {
-          setArmed(false);
-          onConfirm();
-        } else {
-          setArmed(true);
-        }
-      }}
-      className="flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px]"
-      style={armed ? { background: 'var(--err)', color: '#fff' } : { border: '1px solid var(--line)', color: 'var(--ink-faint)' }}
-    >
-      <Scissors size={10} /> {armed ? t('raceEliminateArmed') : t('raceEliminate')}
-    </button>
-  );
-}
+type StepperViewTarget = { stage: RaceStage; repairRound?: number };
 
-/** 角色卡动作钮（停止/重试/换角色）：触屏无 hover 必须常驻（契约 346），
- *  28px 热区；stopPropagation 防触发整卡的「打开执行过程」。 */
-function RoleActionButton({
-  label,
-  onClick,
-  danger = false,
-  children,
-}: {
-  label: string;
-  onClick: () => void;
-  danger?: boolean;
-  children: ReactNode;
-}): JSX.Element {
-  return (
-    <button
-      type="button"
-      aria-label={label}
-      title={label}
-      onClick={(e) => {
-        e.stopPropagation();
-        onClick();
-      }}
-      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition active:scale-90 ${
-        danger ? 'text-ink-faint active:bg-err/10 active:text-err' : 'text-ink-faint active:bg-bg-hover active:text-ink'
-      }`}
-    >
-      {children}
-    </button>
-  );
-}
-/** 角色卡预估费用：紧随 token 数量。
- *  - `≈` = 估算值；`≥` = 有模型未匹配费率，仅报下限；金额恒由主进程下发 USD，
- *    端内按设置币种折算（与用量页 / 赛马统计卡同口径，契约 376）。
- *  - `fmtCost` 已用 `<¥0.07` / `<$0.01` 表达极小额时**不再叠前缀**，否则会拼成
- *    `≈<¥0.07` 这种双重比较符。 */
-function RoleCost({
-  costUsd,
-  costPartial,
-  currency,
-  cnyRate,
-}: {
-  costUsd?: number;
-  costPartial?: boolean;
-  currency: 'usd' | 'cny';
-  cnyRate: number;
-}): JSX.Element | null {
-  if (!((costUsd ?? 0) > 0)) return null;
-  const text = fmtCost(costUsd ?? 0, currency, cnyRate);
-  const mark = costPartial ? '≥' : text.startsWith('<') ? '' : '≈';
-  return (
-    <span data-testid="race-role-cost" className="inline-flex items-center gap-1 whitespace-nowrap">
-      {mark && <span className="font-semibold text-ink-soft">{mark}</span>}
-      <span>{text}</span>
-    </span>
-  );
-}
-
-/** 选手与实施角色引擎图标圆片（运行态挂载行星引力公转星轨 Loading 动效） */
-function RacerEngineBadge({
-  engine,
-  status,
-}: {
-  engine?: string;
-  status: 'running' | 'finished' | 'stopped' | 'waiting';
-}): JSX.Element | null {
-  if (!engine) return null;
-  const isRunning = status === 'running';
-  return (
-    <span
-      className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
-        isRunning ? 'ring-1 ring-accent/35 shadow-sm' : ''
-      }`}
-      style={{
-        background: isRunning
-          ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-hover))'
-          : 'var(--bg-hover)',
-      }}
-      aria-hidden
-    >
-      <EngineIcon engine={engine} size={14} className="shrink-0" />
-      {isRunning && <PlanetOrbit orbitRadius={14} starSizes={[3.2, 2.6, 2.0]} />}
-      {status === 'stopped' && (
-        <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-warn ring-1 ring-bg-panel" />
-      )}
-    </span>
-  );
+/** 顶部步骤条节点「可点性」与「点击目标」单一真源（process.md 规范）。 */
+function resolveStepperNodeAction(opts: {
+  stage: RaceStage;
+  isReached: boolean;
+  isCurrent: boolean;
+  isLooping: boolean;
+  reviewing: boolean;
+  isViewingNode: boolean;
+}): { clickable: true; nextView: StepperViewTarget | null } | { clickable: false } {
+  const { stage, isReached, isCurrent, isLooping, reviewing, isViewingNode } = opts;
+  if (!reviewing) {
+    return isReached && !isCurrent && !isLooping ? { clickable: true, nextView: { stage } } : { clickable: false };
+  }
+  if (isCurrent || isViewingNode) return { clickable: true, nextView: null };
+  if (isReached && !isLooping) return { clickable: true, nextView: { stage } };
+  return { clickable: false };
 }
 
 export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
@@ -222,6 +112,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     if (!sessionsLoaded) void refreshSessions();
   }, [sessionsLoaded, refreshSessions]);
   const [laneRole, setLaneRole] = useState<RaceRole | null>(null);
+  const [laneAnchorId, setLaneAnchorId] = useState<string | undefined>(undefined);
+  const [view, setView] = useState<StepperViewTarget | null>(null);
   const [artifactKind, setArtifactKind] = useState<RemoteRaceArtifactKind | null>(null);
   const [artifactTitle, setArtifactTitle] = useState('');
   const [tuneOpen, setTuneOpen] = useState(false);
@@ -398,6 +290,26 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
 
   useBackIntercept(!!artifactKind, () => setArtifactKind(null), { modal: 'race-artifact' });
 
+  useEffect(() => {
+    setView(null);
+    setLaneAnchorId(undefined);
+  }, [raceId]);
+
+  // 实际阶段推进到恰好等于正在回看的阶段时自动退出只读回看（修复回环额外比对轮次）。
+  useEffect(() => {
+    if (!race || !view) return;
+    if (view.stage !== race.stage) return;
+    if (view.stage !== 'repairing') {
+      setView(null);
+      setLaneAnchorId(undefined);
+      return;
+    }
+    if ((view.repairRound ?? race.repairRound) === race.repairRound) {
+      setView(null);
+      setLaneAnchorId(undefined);
+    }
+  }, [race, view]);
+
   // race 派生值：相关 hook 必须在 early return 之前无条件执行（React Hook 规则，否则 race 从
   // 有到无会切换 hook 数量触发 React #310）；race 缺省时退化为空/空串，渲染分支里不会被用到。
   const roles = race ? pitRolesForStageView(race, race.stage) : EMPTY_ROLES;
@@ -409,11 +321,14 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     () =>
       roles
         .filter((r) => r !== 'racerA' && r !== 'racerB' && r !== 'racerC')
-        // 初审产出推荐后（含 auto 自动采纳）角色卡退场：结论已固定在决策卡横幅与
-        // 产物区「初审详情」芯片，再留一张同源卡只是重复（2026-10-27 用户裁决）。
+        // 初审产出推荐后（含 auto 自动采纳）或 designate 预置策略跳过初审时，初审角色卡不出现（契约 73/676）。
         // 初审**失败**（无推荐、preJudgeSettled）必须保留，停止态要如实可见。
-        .filter((r) => !(race?.stage === 'judging' && r === 'preJudge' && !!race?.preJudgeRecommendation)),
-    [roles, race?.stage, race?.preJudgeRecommendation],
+        .filter((r) => {
+          if (r !== 'preJudge') return true;
+          if (race?.preJudgeMode === 'designate') return false;
+          return !(race?.stage === 'judging' && Boolean(race?.preJudgeRecommendation));
+        }),
+    [roles, race?.stage, race?.preJudgeRecommendation, race?.preJudgeMode],
   );
   const hasRacerC = Boolean(race?.roles.racerC);
   const surface = race ? resolveRaceSurfaceActions(race, { platform: 'mobile', errorDismissed }) : null;
@@ -462,6 +377,21 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   // 画到「当前节点」building（3）而非越过到审计（与桌面 RaceCircuit 连线同口径）。
   const currentIdx = race.circuitRank;
   const fillIdx = race.stage === 'repairing' ? raceCircuitRank('building') : currentIdx;
+  const shown = view?.stage ?? race.stage;
+  const reviewRepair = view?.stage === 'repairing';
+  const viewRepairRound = reviewRepair ? (view?.repairRound ?? race.repairRound) : 0;
+  const reviewing =
+    view !== null &&
+    (view.stage !== race.stage || (reviewRepair && viewRepairRound !== race.repairRound));
+  const repairReviewTarget = race.repairReviewRound;
+  const repairLoopAction:
+    | { clickable: true; nextView: StepperViewTarget | null }
+    | { clickable: false } =
+    repairReviewTarget !== undefined
+      ? reviewing && reviewRepair
+        ? { clickable: true, nextView: null }
+        : { clickable: true, nextView: { stage: 'repairing', repairRound: repairReviewTarget } }
+      : { clickable: false };
 
   const stageShortLabel = (stage: RaceStage): string => {
     switch (stage) {
@@ -658,6 +588,21 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const isLooping = race.stage === 'repairing' && stage === 'auditing';
                 const isReached = rank <= currentIdx;
                 const isRunning = isCurrent && !isTerminalStage(race.stage) && !race.interrupted;
+                const isViewingNode = reviewing && !reviewRepair && shown === stage;
+                const nodeAction = resolveStepperNodeAction({
+                  stage,
+                  isReached,
+                  isCurrent,
+                  isLooping,
+                  reviewing,
+                  isViewingNode,
+                });
+                const nodeLabel = stageShortLabel(stage);
+                const nodeAriaLabel = nodeAction.clickable
+                  ? nodeAction.nextView
+                    ? t('raceCircuitViewTitle', { label: nodeLabel })
+                    : t('raceBackToCurrent', { stage: nodeLabel })
+                  : undefined;
                 const stageBadge =
                   stage === 'building'
                     ? steerBadges.building
@@ -666,7 +611,24 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                       : undefined;
 
                 return (
-                  <div key={stage} className="flex flex-col items-center text-center">
+                  <button
+                    key={stage}
+                    type="button"
+                    disabled={!nodeAction.clickable}
+                    onClick={
+                      nodeAction.clickable
+                        ? () => {
+                            setView(nodeAction.nextView);
+                            if (nodeAction.nextView === null) setLaneAnchorId(undefined);
+                          }
+                        : undefined
+                    }
+                    aria-label={nodeAriaLabel}
+                    title={nodeAriaLabel}
+                    className={`flex flex-col items-center border-0 bg-transparent p-0 text-center ${
+                      nodeAction.clickable ? 'cursor-pointer' : 'cursor-default'
+                    }`}
+                  >
                     {/* 节点微徽标：将星轨拆为非缩放兄弟节点，避免 scale-110/阴影与动态 SVG 合成层冲突导致圆片丢失 */}
                     <div className="relative z-10 flex h-[22px] w-[22px] items-center justify-center">
                       <div
@@ -693,7 +655,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                             : isCurrent
                               ? '2px solid color-mix(in srgb, var(--accent) 35%, transparent)'
                               : '1px solid var(--line)',
-                          boxShadow: isCurrent ? '0 0 10px color-mix(in srgb, var(--accent) 45%, transparent)' : 'none',
+                          boxShadow: isViewingNode
+                            ? '0 0 0 2px var(--bg-panel), 0 0 0 4px var(--accent)'
+                            : isCurrent
+                              ? '0 0 10px color-mix(in srgb, var(--accent) 45%, transparent)'
+                              : 'none',
                         }}
                       >
                         {isPassed && !isCurrent ? '✓' : i + 1}
@@ -713,461 +679,321 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     {/* 节点文案：mt-2.5 预留充足垂直呼吸空间，彻底杜绝星芒与文字重叠 */}
                     <span
                       className={`mt-2.5 truncate text-[10.5px] leading-tight ${
-                        isLooping
-                          ? 'font-bold'
-                          : isCurrent
-                            ? 'font-bold text-accent'
-                            : isReached
-                              ? 'font-medium text-ink'
-                              : 'text-ink-faint'
+                        isViewingNode
+                          ? 'font-bold text-accent'
+                          : isLooping
+                            ? 'font-bold'
+                            : isCurrent
+                              ? 'font-bold text-accent'
+                              : isReached
+                                ? 'font-medium text-ink'
+                                : 'text-ink-faint'
                       }`}
-                      style={{ maxWidth: '100%', color: isLooping ? 'var(--err)' : undefined }}
+                      style={{ maxWidth: '100%', color: isLooping && !isViewingNode ? 'var(--err)' : undefined }}
                     >
-                      {stageShortLabel(stage)}
+                      {nodeLabel}
                     </span>
-                  </div>
+                  </button>
                 );
               })}
             </div>
             {/* 修复回环支线（审计 → 执行 的折返）：与桌面 RaceCircuit 同构、
                 同几何（执行=第 4 格中心 58.33%、审计=第 5 格中心 75%）。
-                手机端无回看，故仅作展示：虚线弧 + 轮次标注。 */}
-            {(race.repairRound > 0 || race.stage === 'repairing') && (
-              <div className="relative mt-0.5 h-8">
-                <div
-                  className={`absolute flex flex-col items-center ${race.stage === 'repairing' ? 'race-repair-loop--live' : ''}`}
-                  style={{ left: 'calc(100% / 12 * 7)', width: 'calc(100% / 6)' }}
-                >
-                  <div
-                    className="h-2.5 w-full rounded-b-[10px]"
-                    style={{
-                      borderLeft: `1px dashed ${race.stage === 'repairing' ? 'var(--err)' : 'var(--line)'}`,
-                      borderRight: `1px dashed ${race.stage === 'repairing' ? 'var(--err)' : 'var(--line)'}`,
-                      borderBottom: `1px dashed ${race.stage === 'repairing' ? 'var(--err)' : 'var(--line)'}`,
-                    }}
-                  />
-                  <span
-                    className="mt-0.5 whitespace-nowrap text-[9.5px]"
-                    style={{ color: race.stage === 'repairing' ? 'var(--err)' : 'var(--ink-faint)' }}
+                可点性与点击目标同源于 race.repairReviewRound（有已收笔轮次时可点入只读回看）。 */}
+            {(race.repairRound > 0 || race.stage === 'repairing') && (() => {
+              const isViewingLoop = reviewing && reviewRepair;
+              const loopColor = isViewingLoop
+                ? 'var(--accent)'
+                : race.stage === 'repairing'
+                  ? 'var(--err)'
+                  : 'var(--line)';
+              const loopTextColor = isViewingLoop
+                ? 'var(--accent)'
+                : race.stage === 'repairing'
+                  ? 'var(--err)'
+                  : repairLoopAction.clickable
+                    ? 'var(--ink-soft)'
+                    : 'var(--ink-faint)';
+              const loopLabel = repairLoopAction.clickable
+                ? repairLoopAction.nextView
+                  ? t('raceRepairLoopTitle')
+                  : t('raceBackToCurrent', { stage: t('raceRepairLoopStage') })
+                : undefined;
+              return (
+                <div className="relative mt-0.5 h-8">
+                  <button
+                    type="button"
+                    disabled={!repairLoopAction.clickable}
+                    onClick={
+                      repairLoopAction.clickable
+                        ? () => {
+                            setView(repairLoopAction.nextView);
+                            if (repairLoopAction.nextView === null) setLaneAnchorId(undefined);
+                          }
+                        : undefined
+                    }
+                    aria-label={loopLabel}
+                    title={loopLabel}
+                    className={`absolute flex flex-col items-center border-0 bg-transparent p-0 ${
+                      race.stage === 'repairing' ? 'race-repair-loop--live' : ''
+                    } ${repairLoopAction.clickable ? 'cursor-pointer' : 'cursor-default'}`}
+                    style={{ left: 'calc(100% / 12 * 7)', width: 'calc(100% / 6)' }}
                   >
-                    {t('raceRepairLoopShort', { n: race.repairRound })}
-                  </span>
+                    <div
+                      className="h-2.5 w-full rounded-b-[10px]"
+                      style={{
+                        borderLeft: `1px dashed ${loopColor}`,
+                        borderRight: `1px dashed ${loopColor}`,
+                        borderBottom: `1px dashed ${loopColor}`,
+                      }}
+                    />
+                    <span
+                      className={`mt-0.5 whitespace-nowrap text-[9.5px] ${isViewingLoop ? 'font-semibold' : ''}`}
+                      style={{ color: loopTextColor }}
+                    >
+                      {t('raceRepairLoopShort', { n: race.repairRound })}
+                    </span>
+                  </button>
                 </div>
-              </div>
-            )}
+              );
+            })()}
           </div>
         </div>
 
-        {/* 错误横幅（动作裁决由 resolveRaceSurfaceActions 统一收口）：✕ 仅隐藏提示。 */}
-        {surface?.banner.showError && race.error && (
-          <div
-            className="mb-3 rounded-2xl px-3 py-2.5"
-            style={{
-              border: '1px solid color-mix(in srgb, var(--err) 40%, transparent)',
-              background: 'color-mix(in srgb, var(--err) 6%, var(--bg-panel))',
+        {reviewing ? (
+          <RaceStageReview
+            race={race}
+            viewStage={shown}
+            repairRound={reviewRepair ? viewRepairRound : undefined}
+            onPickRepairRound={(round) => setView({ stage: 'repairing', repairRound: round })}
+            onBackToCurrent={() => {
+              setView(null);
+              setLaneAnchorId(undefined);
             }}
-          >
-            <div className="flex items-start gap-1.5">
-              <CircleAlert size={13} className="mt-[3px] shrink-0" style={{ color: 'var(--err)' }} />
-              <span className="min-w-0 flex-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--err)' }}>
-                {race.error}
-              </span>
-              <button
-                type="button"
-                onClick={() => setErrorDismissed(true)}
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md transition active:scale-90"
-                style={{ color: 'var(--ink-faint)' }}
-                aria-label={t('close')}
+            onOpenLane={(role, anchorId) => {
+              setLaneAnchorId(anchorId);
+              setLaneRole(role);
+            }}
+            onViewArtifact={openArtifact}
+          />
+        ) : (
+          <>
+            {/* 错误横幅（动作裁决由 resolveRaceSurfaceActions 统一收口）：✕ 仅隐藏提示。 */}
+            {surface?.banner.showError && race.error && (
+              <div
+                className="mb-3 rounded-2xl px-3 py-2.5"
+                style={{
+                  border: '1px solid color-mix(in srgb, var(--err) 40%, transparent)',
+                  background: 'color-mix(in srgb, var(--err) 6%, var(--bg-panel))',
+                }}
               >
-                <X size={12} />
-              </button>
-            </div>
-            {!isTerminalStage(race.stage) && (
-              <div className="mt-2 flex gap-1.5">
-                {surface.banner.showRevokeAdopt && (
+                <div className="flex items-start gap-1.5">
+                  <CircleAlert size={13} className="mt-[3px] shrink-0" style={{ color: 'var(--err)' }} />
+                  <span className="min-w-0 flex-1 text-[11.5px] leading-relaxed" style={{ color: 'var(--err)' }}>
+                    {race.error}
+                  </span>
                   <button
                     type="button"
-                    onClick={() =>
-                      void revokeRaceAdopt(race.id).then((ok) => {
-                        if (!ok) showToast(t('raceDecisionError'));
-                      })
-                    }
-                    className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98]"
-                    style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+                    onClick={() => setErrorDismissed(true)}
+                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md transition active:scale-90"
+                    style={{ color: 'var(--ink-faint)' }}
+                    aria-label={t('close')}
                   >
-                    <Undo2 size={12} /> {t('raceRevokeAdopt')}
+                    <X size={12} />
                   </button>
+                </div>
+                {!isTerminalStage(race.stage) && (
+                  <div className="mt-2 flex gap-1.5">
+                    {surface.banner.showRevokeAdopt && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void revokeRaceAdopt(race.id).then((ok) => {
+                            if (!ok) showToast(t('raceDecisionError'));
+                          })
+                        }
+                        className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98]"
+                        style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+                      >
+                        <Undo2 size={12} /> {t('raceRevokeAdopt')}
+                      </button>
+                    )}
+                    {surface.banner.showTuneStage && (
+                      <button
+                        type="button"
+                        onClick={() => openTuneFor()}
+                        className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98]"
+                        style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+                      >
+                        <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setErrorDismissed(false);
+                        void resumeRace(race.id).then(() => {
+                          const latest = useRemoteStore.getState().raceViewModels?.[race.id];
+                          if (!latest || !latest.interrupted) showToast(t('racePageResume'));
+                        });
+                      }}
+                      className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] font-semibold text-white transition active:scale-[0.98]"
+                      style={{ background: 'var(--accent)' }}
+                    >
+                      <RotateCcw size={12} /> {t('raceRetryStage')}
+                    </button>
+                  </div>
                 )}
-                {surface.banner.showTuneStage && (
-                  <button
-                    type="button"
-                    onClick={() => openTuneFor()}
-                    className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98]"
-                    style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
-                  >
-                    <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
-                  </button>
-                )}
+              </div>
+            )}
+
+            {/* 打断横幅（错误横幅关闭或无错误时由 resolveRaceSurfaceActions 裁决展示）。 */}
+            {surface?.banner.showHalted && surface.banner.showTuneStage && (
+              <div
+                className="mb-3 flex items-center gap-2 rounded-2xl px-3 py-2"
+                style={{
+                  border: '1px solid color-mix(in srgb, var(--warn) 40%, transparent)',
+                  background: 'color-mix(in srgb, var(--warn) 6%, var(--bg-panel))',
+                }}
+              >
+                <span className="min-w-0 flex-1 text-[11.5px]" style={{ color: 'var(--warn)' }}>
+                  {/* 真·应用重启才说重启；用户手动停止/阶段失败收尾（race.error 存在）
+                      用中性「已停下」文案（2026-10-27 用户报障：停选手却提示被重启打断）。 */}
+                  {t(race.error ? 'raceTuneHaltedHint' : 'raceTuneInterruptedHint')}
+                </span>
                 <button
                   type="button"
-                  onClick={() => {
-                    setErrorDismissed(false);
-                    void resumeRace(race.id).then(() => {
-                      const latest = useRemoteStore.getState().raceViewModels?.[race.id];
-                      if (!latest || !latest.interrupted) showToast(t('racePageResume'));
-                    });
-                  }}
-                  className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] font-semibold text-white transition active:scale-[0.98]"
-                  style={{ background: 'var(--accent)' }}
+                  onClick={() => openTuneFor()}
+                  className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl px-3 text-[11.5px] font-medium transition active:scale-[0.98]"
+                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
                 >
-                  <RotateCcw size={12} /> {t('raceRetryStage')}
+                  <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
                 </button>
               </div>
             )}
-          </div>
+
+            {/* 裁判决策闭环（采纳/批注/定稿；非 judging 阶段内部返回 null） */}
+            <RaceDecisionCard key={race.id} race={race} onViewArtifact={openArtifact} onTune={() => openTuneFor()} />
+
+            {/* 审计卡（审计中/修复回环/未通过人工放行/通过；无审计相关态内部返回 null） */}
+            <RaceAuditCard race={race} onViewArtifact={openArtifact} />
+
+            {isTerminalStage(race.stage) ? (
+              <div
+                className="mb-3 rounded-2xl border px-3.5 py-2.5 text-[12px]"
+                style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-medium text-ink">
+                    <span>{race.outcomeKind === 'delivered' || race.outcomeKind === 'overridden' || race.delivered ? '✓' : '—'}</span>
+                    <span>
+                      {race.outcomeKind === 'overridden' || race.auditOverridden
+                        ? t('raceSummaryDoneOverridden')
+                        : race.outcomeKind === 'delivered' || race.delivered
+                          ? t('raceSummaryDoneTitle')
+                          : race.outcomeKind === 'undelivered'
+                            ? t('raceSummaryUndelivered')
+                            : t('racePageDoneEnded')}
+                    </span>
+                  </span>
+                  {race.adoptStrategy && (
+                    <span className="text-[11px] text-ink-faint">
+                      {t('raceStrategyLabel', { strategy: t(STRATEGY_KEYS[race.adoptStrategy] ?? race.adoptStrategy) })}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : null}
+
+            {/* 产物区：每选手占一行（方案 + 反驳），交付产物独立一行 */}
+            {/* 完赛（done）以交付物优先；执行期把角色区上提，产物芯片下沉到角色区之后
+                （2026-10-27 用户裁决：执行期先看谁在跑）。 */}
+            {!rolesFirst && artifactsSection}
+
+            {/* 参赛选手对决区 */}
+            {racerRoles.length > 0 && (
+              <div className="mb-3">
+                <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
+                  <span className="text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
+                    {t('raceSectionRacers')}
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {racerRoles.map((role) => {
+                    const laneActions = surface?.laneHeader[role];
+                    return (
+                      <MobileRaceRoleCard
+                        key={role}
+                        race={race}
+                        role={role}
+                        isWinner={adoptedRacer === role}
+                        canStop={laneActions?.showStop ?? false}
+                        canRetry={laneActions?.showRetry ?? false}
+                        canTune={laneActions?.showTune ?? false}
+                        canEliminate={laneActions?.showEliminate ?? false}
+                        onStop={() => stopRoleTurn(role)}
+                        onRetry={() => retryRoleTurn(role)}
+                        onTune={() => openTuneFor(role)}
+                        onEliminate={() =>
+                          void eliminateRacer(race.id, role).then((ok) => {
+                            if (!ok) showToast(t('raceDecisionError'));
+                          })
+                        }
+                        currency={currency}
+                        cnyRate={cnyRate}
+                        onOpen={() => {
+                          setLaneAnchorId(undefined);
+                          setLaneRole(role);
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 裁决与实施阶段区 */}
+            {executionRoles.length > 0 && (
+              <div className="mb-3">
+                <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
+                  <span className="text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
+                    {t('raceSectionExecution')}
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  {executionRoles.map((role) => {
+                    const laneActions = surface?.laneHeader[role];
+                    return (
+                      <MobileRaceRoleCard
+                        key={role}
+                        race={race}
+                        role={role}
+                        canStop={laneActions?.showStop ?? false}
+                        canRetry={laneActions?.showRetry ?? false}
+                        canTune={laneActions?.showTune ?? false}
+                        onStop={() => stopRoleTurn(role)}
+                        onRetry={() => retryRoleTurn(role)}
+                        onTune={() => openTuneFor(role)}
+                        currency={currency}
+                        cnyRate={cnyRate}
+                        onOpen={() => {
+                          setLaneAnchorId(undefined);
+                          setLaneRole(role);
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* 执行期产物芯片下沉到角色区之后（角色区已上提）。 */}
+            {rolesFirst && artifactsSection}
+
+            {/* 赛马统计卡（有数据才渲染） */}
+            <RaceStatsCard race={race} />
+          </>
         )}
-
-        {/* 打断横幅（错误横幅关闭或无错误时由 resolveRaceSurfaceActions 裁决展示）。 */}
-        {surface?.banner.showHalted && surface.banner.showTuneStage && (
-          <div
-            className="mb-3 flex items-center gap-2 rounded-2xl px-3 py-2"
-            style={{
-              border: '1px solid color-mix(in srgb, var(--warn) 40%, transparent)',
-              background: 'color-mix(in srgb, var(--warn) 6%, var(--bg-panel))',
-            }}
-          >
-            <span className="min-w-0 flex-1 text-[11.5px]" style={{ color: 'var(--warn)' }}>
-              {/* 真·应用重启才说重启；用户手动停止/阶段失败收尾（race.error 存在）
-                  用中性「已停下」文案（2026-10-27 用户报障：停选手却提示被重启打断）。 */}
-              {t(race.error ? 'raceTuneHaltedHint' : 'raceTuneInterruptedHint')}
-            </span>
-            <button
-              type="button"
-              onClick={() => openTuneFor()}
-              className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl px-3 text-[11.5px] font-medium transition active:scale-[0.98]"
-              style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
-            >
-              <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
-            </button>
-          </div>
-        )}
-
-        {/* 裁判决策闭环（采纳/批注/定稿；非 judging 阶段内部返回 null） */}
-        <RaceDecisionCard key={race.id} race={race} onViewArtifact={openArtifact} onTune={() => openTuneFor()} />
-
-        {/* 审计卡（审计中/修复回环/未通过人工放行/通过；无审计相关态内部返回 null） */}
-        <RaceAuditCard race={race} onViewArtifact={openArtifact} />
-
-        {isTerminalStage(race.stage) ? (
-          <div
-            className="mb-3 rounded-2xl border px-3.5 py-2.5 text-[12px]"
-            style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 font-medium text-ink">
-                <span>{race.outcomeKind === 'delivered' || race.outcomeKind === 'overridden' || race.delivered ? '✓' : '—'}</span>
-                <span>
-                  {race.outcomeKind === 'overridden' || race.auditOverridden
-                    ? t('raceSummaryDoneOverridden')
-                    : race.outcomeKind === 'delivered' || race.delivered
-                      ? t('raceSummaryDoneTitle')
-                      : race.outcomeKind === 'undelivered'
-                        ? t('raceSummaryUndelivered')
-                        : t('racePageDoneEnded')}
-                </span>
-              </span>
-              {race.adoptStrategy && (
-                <span className="text-[11px] text-ink-faint">
-                  {t('raceStrategyLabel', { strategy: t(STRATEGY_KEYS[race.adoptStrategy] ?? race.adoptStrategy) })}
-                </span>
-              )}
-            </div>
-          </div>
-        ) : null}
-
-        {/* 产物区：每选手占一行（方案 + 反驳），交付产物独立一行 */}
-        {/* 完赛（done）以交付物优先；执行期把角色区上提，产物芯片下沉到角色区之后
-            （2026-10-27 用户裁决：执行期先看谁在跑）。 */}
-        {!rolesFirst && artifactsSection}
-
-        {/* 参赛选手对决区 */}
-        {racerRoles.length > 0 && (
-          <div className="mb-3">
-            <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
-              <span className="text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
-                {t('raceSectionRacers')}
-              </span>
-            </div>
-            <div className="space-y-2">
-              {racerRoles.map((role) => {
-                const view = race.roleViews[role];
-                const cfg = race.roles[role];
-                const hasSession = view?.hasSession ?? Boolean(race.sessions[role]);
-                const status: RaceMemberStatus = view?.memberStatus ?? (hasSession ? 'stopped' : 'waiting');
-                const displayStatus = resolveRaceRoleDisplayStatus({
-                  role,
-                  stage: race.stage,
-                  repairRound: race.repairRound,
-                  status,
-                });
-                const statusText = mobileRoleDisplayText(t, displayStatus);
-                const laneActions = surface?.laneHeader[role];
-                const canEliminate = laneActions?.showEliminate ?? false;
-                const canRetry = laneActions?.showRetry ?? false;
-                const canStop = laneActions?.showStop ?? false;
-                const canTune = laneActions?.showTune ?? false;
-                const isWinner = adoptedRacer === role;
-
-                return (
-                  <div
-                    key={role}
-                    onClick={() => setLaneRole(role)}
-                    className="w-full cursor-pointer rounded-2xl border p-3 text-left transition active:scale-[0.99]"
-                    style={{
-                      borderColor: isWinner ? 'color-mix(in srgb, var(--accent) 30%, var(--line))' : 'var(--line)',
-                      background: 'var(--bg-panel)',
-                    }}
-                  >
-                    <div className="flex items-center gap-2">
-                      <RacerEngineBadge engine={cfg?.engine} status={status} />
-                      <span className="shrink-0 text-[13px] font-semibold leading-none" style={{ color: 'var(--ink)' }}>
-                        {t(ROLE_KEYS[role])}
-                      </span>
-                      {/* 型号名吸收全部剩余宽度、只在真正放不下时才省略：
-                          同排其余项一律 shrink-0（旧版硬封顶 120px，右侧还有
-                          余量也照样打省略号）。 */}
-                      {cfg?.modelId && (
-                        <span className="min-w-0 truncate text-[10.5px] font-mono leading-[1.2] text-ink-faint">
-                          {engineRoleModelLabel(cfg.engine, cfg.modelId, race.modelLabels, locale, { short: true })}
-                        </span>
-                      )}
-                      {isWinner && (
-                        <span className="shrink-0 rounded px-1.5 py-0.5 text-[9.5px] font-medium leading-none text-accent" style={{ background: 'var(--accent-soft)' }}>
-                          {t('raceWinnerBadge')}
-                        </span>
-                      )}
-                      <div className="ml-auto flex shrink-0 items-center gap-1.5">
-                        {canEliminate && (
-                          <EliminateLaneButton
-                            onConfirm={() =>
-                              void eliminateRacer(race.id, role).then((ok) => {
-                                if (!ok) showToast(t('raceDecisionError'));
-                              })
-                            }
-                          />
-                        )}
-                        <span className="whitespace-nowrap text-[10.5px] leading-none" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
-                          {statusText}
-                        </span>
-                        <RaceRoleElapsed
-                          raceId={race.id}
-                          stage={race.stage}
-                          role={role}
-                          view={view}
-                          running={status === 'running'}
-                        />
-                      </div>
-                    </div>
-                    {view?.activity && (
-                      <div
-                        className={`mt-1.5 text-[11px] font-sans ${status === 'running' ? 'line-clamp-2 min-h-8 leading-4 pb-[2px]' : 'truncate'}`}
-                        style={{ color: 'var(--ink-soft)' }}
-                      >
-                        {view.activity}
-                      </div>
-                    )}
-                    {view && (view.inputTokens != null || view.outputTokens != null || (view.costUsd ?? 0) > 0) && (
-                      <div className="mt-1.5 inline-flex items-center gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-                        <span className="inline-flex items-center gap-1">
-                          <span className="font-semibold text-ink-soft">↑</span>
-                          <span>{fmtTokens(view.inputTokens)}</span>
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <span className="font-semibold text-ink-soft">↓</span>
-                          <span>{fmtTokens(view.outputTokens)}</span>
-                        </span>
-                        <RoleCost
-                          costUsd={view.costUsd}
-                          costPartial={view.costPartial}
-                          currency={currency}
-                          cnyRate={cnyRate}
-                        />
-                      </div>
-                    )}
-                    <div className="mt-2 flex items-center gap-0.5 border-t pt-1.5" style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}>
-                      <span className="min-w-0 flex-1 truncate text-[10.5px] text-ink-faint">
-                        {status === 'running' ? t('raceLaneRunningAction') : t('raceLaneViewAction')}
-                      </span>
-                      {canStop && (
-                        <RoleActionButton label={t('raceStopRole')} danger onClick={() => stopRoleTurn(role)}>
-                          <Square size={11} fill="currentColor" />
-                        </RoleActionButton>
-                      )}
-                      {canRetry && (
-                        <RoleActionButton label={t('raceRetry')} onClick={() => retryRoleTurn(role)}>
-                          <RotateCcw size={14} />
-                        </RoleActionButton>
-                      )}
-                      {canTune && (
-                        <RoleActionButton label={t('raceTuneAdjust')} onClick={() => openTuneFor(role)}>
-                          <SlidersHorizontal size={14} />
-                        </RoleActionButton>
-                      )}
-                      <Maximize2 size={13} className="text-ink-faint shrink-0" />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* 裁决与实施阶段区 */}
-        {executionRoles.length > 0 && (
-          <div className="mb-3">
-            <div className="mb-1.5 flex items-center justify-between gap-2 px-0.5">
-              <span className="text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
-                {t('raceSectionExecution')}
-              </span>
-            </div>
-            <div className="space-y-2">
-              {executionRoles.map((role) => {
-                const view = race.roleViews[role];
-                const cfg = race.roles[role];
-                const hasSession = view?.hasSession ?? Boolean(race.sessions[role]);
-                const status: RaceMemberStatus = view?.memberStatus ?? (hasSession ? 'stopped' : 'waiting');
-                const displayStatus = resolveRaceRoleDisplayStatus({
-                  role,
-                  stage: race.stage,
-                  repairRound: race.repairRound,
-                  status,
-                });
-                const statusText = mobileRoleDisplayText(t, displayStatus);
-                const laneActions = surface?.laneHeader[role];
-                const canStop = laneActions?.showStop ?? false;
-                const canRetry = laneActions?.showRetry ?? false;
-                const canTune = laneActions?.showTune ?? false;
-                return (
-                  <div
-                    key={role}
-                    onClick={() => setLaneRole(role)}
-                    className="w-full cursor-pointer rounded-2xl border p-3 text-left transition active:scale-[0.99]"
-                    style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
-                  >
-                    <div className="flex items-center gap-2">
-                      <RacerEngineBadge engine={cfg?.engine} status={status} />
-                      <span className="shrink-0 text-[13px] font-semibold leading-none" style={{ color: 'var(--ink)' }}>
-                        {t(ROLE_KEYS[role])}
-                      </span>
-                      {/* 型号名吸收全部剩余宽度、只在真正放不下时才省略：
-                          同排其余项一律 shrink-0（旧版硬封顶 120px，右侧还有
-                          余量也照样打省略号）。 */}
-                      {cfg?.modelId && (
-                        <span className="min-w-0 truncate text-[10.5px] font-mono leading-[1.2] text-ink-faint">
-                          {engineRoleModelLabel(cfg.engine, cfg.modelId, race.modelLabels, locale, { short: true })}
-                        </span>
-                      )}
-                      <div className="ml-auto flex shrink-0 items-center gap-1.5">
-                        <span className="whitespace-nowrap text-[10.5px] leading-none" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
-                          {statusText}
-                        </span>
-                        <RaceRoleElapsed
-                          raceId={race.id}
-                          stage={race.stage}
-                          role={role}
-                          view={view}
-                          running={status === 'running'}
-                        />
-                      </div>
-                    </div>
-                    {view?.activity && (
-                      <div
-                        className={`mt-1.5 text-[11px] font-sans ${status === 'running' ? 'line-clamp-2 min-h-8 leading-4 pb-[2px]' : 'truncate'}`}
-                        style={{ color: 'var(--ink-soft)' }}
-                      >
-                        {view.activity}
-                      </div>
-                    )}
-                    {(() => {
-                      const steers = view?.pendingSteers;
-                      if (!steers?.length) return null;
-                      const waitN = steers.filter((s) => s.status === 'accepted').length;
-                      const retN = steers.filter((s) => s.status === 'returned').length;
-                      return (
-                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                          {waitN > 0 && (
-                            <span
-                              className="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-                            >
-                              {t('raceRoleSteerWaiting', { n: waitN })}
-                            </span>
-                          )}
-                          {retN > 0 && (
-                            <span
-                              className="rounded px-1.5 py-0.5 text-[10px] font-medium"
-                              style={{
-                                background: 'color-mix(in srgb, var(--warn) 16%, transparent)',
-                                color: 'var(--warn)',
-                              }}
-                            >
-                              {t('raceRoleSteerReturned', { n: retN })}
-                            </span>
-                          )}
-                        </div>
-                      );
-                    })()}
-                    {view && (view.inputTokens != null || view.outputTokens != null || (view.costUsd ?? 0) > 0) && (
-                      <div className="mt-1.5 inline-flex items-center gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-                        <span className="inline-flex items-center gap-1">
-                          <span className="font-semibold text-ink-soft">↑</span>
-                          <span>{fmtTokens(view.inputTokens)}</span>
-                        </span>
-                        <span className="inline-flex items-center gap-1">
-                          <span className="font-semibold text-ink-soft">↓</span>
-                          <span>{fmtTokens(view.outputTokens)}</span>
-                        </span>
-                        <RoleCost
-                          costUsd={view.costUsd}
-                          costPartial={view.costPartial}
-                          currency={currency}
-                          cnyRate={cnyRate}
-                        />
-                      </div>
-                    )}
-                    <div className="mt-2 flex items-center gap-0.5 border-t pt-1.5" style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}>
-                      <span className="min-w-0 flex-1 truncate text-[10.5px] text-ink-faint">
-                        {status === 'running' ? t('raceLaneRunningAction') : t('raceLaneViewAction')}
-                      </span>
-                      {canStop && (
-                        <RoleActionButton label={t('raceStopRole')} danger onClick={() => stopRoleTurn(role)}>
-                          <Square size={11} fill="currentColor" />
-                        </RoleActionButton>
-                      )}
-                      {canRetry && (
-                        <RoleActionButton label={t('raceRetry')} onClick={() => retryRoleTurn(role)}>
-                          <RotateCcw size={14} />
-                        </RoleActionButton>
-                      )}
-                      {canTune && (
-                        <RoleActionButton label={t('raceTuneAdjust')} onClick={() => openTuneFor(role)}>
-                          <SlidersHorizontal size={14} />
-                        </RoleActionButton>
-                      )}
-                      <Maximize2 size={13} className="text-ink-faint shrink-0" />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* 执行期产物芯片下沉到角色区之后（角色区已上提）。 */}
-        {rolesFirst && artifactsSection}
-
-        {/* 赛马统计卡（有数据才渲染） */}
-        <RaceStatsCard race={race} />
       </div>
 
       {/* 单角色执行过程抽屉：与主对话同一条渲染管线（StreamItems），
@@ -1176,7 +1002,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         raceId={raceId}
         race={race}
         role={laneRole}
-        onClose={() => setLaneRole(null)}
+        readOnly={reviewing}
+        reviewStage={reviewing ? shown : undefined}
+        anchorMessageId={laneAnchorId}
+        onClose={() => {
+          setLaneRole(null);
+          setLaneAnchorId(undefined);
+        }}
         onTune={(role) => openTuneFor(role)}
       />
 

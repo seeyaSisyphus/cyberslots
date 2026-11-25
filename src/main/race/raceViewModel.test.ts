@@ -278,4 +278,59 @@ describe('main raceViewModel · buildRaceViewModel', () => {
     expect(doneVm.roleViews.racerA?.backgroundPending).toBeUndefined();
     expect(doneVm.roleViews.racerA?.memberStatus).toBe('finished');
   });
+
+  it('preJudgeMode=designate（无 roles.preJudge/sessions.preJudge）不合成 roles.preJudge、roleViews.preJudge 与 pitRoles 中的 preJudge', () => {
+    const g = makeGroup({
+      stage: 'judging',
+      preJudgeMode: 'designate',
+      designateStrategy: 'adoptA',
+      sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj' },
+    });
+    const vm = buildRaceViewModel(g, {
+      metaOf: (id) => meta(id, id === 'sj' ? 'running' : 'idle'),
+      getMessages: () => [],
+    });
+    expect(vm.roles.preJudge).toBeUndefined();
+    expect(vm.roleViews.preJudge).toBeUndefined();
+    expect(vm.availableRoles).not.toContain('preJudge');
+    expect(vm.pitRoles).not.toContain('preJudge');
+  });
+
+  it('isRoleTurnSettling 在底层 idle 时维持 memberStatus=running/canStop=true/canRetry=false；interrupted/done/error 下抑制', () => {
+    const g = makeGroup({
+      stage: 'judging',
+      adopt: { strategy: 'adoptA' },
+      finalPlan: undefined,
+      sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj' },
+    });
+    const idleSessions: Partial<SessionQueryPort> = {
+      metaOf: (id) => meta(id, 'idle'),
+      getMessages: () => [],
+    };
+    const settlingVm = buildRaceViewModel(g, idleSessions, {
+      isRoleTurnSettling: (_raceId, role, sid) => role === 'judge' && sid === 'sj',
+    });
+    expect(settlingVm.roleViews.judge?.memberStatus).toBe('running');
+    expect(settlingVm.roleViews.judge?.canStop).toBe(true);
+    expect(settlingVm.roleViews.judge?.canRetry).toBe(false);
+
+    const interruptedVm = buildRaceViewModel({ ...g, interrupted: true }, idleSessions, {
+      isRoleTurnSettling: () => true,
+    });
+    expect(interruptedVm.roleViews.judge?.memberStatus).toBe('stopped');
+
+    const errorSessions: Partial<SessionQueryPort> = {
+      metaOf: (id) => meta(id, id === 'sj' ? 'error' : 'idle'),
+      getMessages: () => [],
+    };
+    const erroredVm = buildRaceViewModel(g, errorSessions, {
+      isRoleTurnSettling: () => true,
+    });
+    expect(erroredVm.roleViews.judge?.memberStatus).toBe('stopped');
+
+    const doneVm = buildRaceViewModel({ ...g, stage: 'done' }, idleSessions, {
+      isRoleTurnSettling: () => true,
+    });
+    expect(doneVm.roleViews.judge?.memberStatus).toBe('finished');
+  });
 });

@@ -174,4 +174,50 @@ describe('RaceOrchestrator AI 初审配置与诊断日志', () => {
       reason: expect.any(String),
     }));
   });
+
+  it('designate 模式进 judging 跳过 AI 初审，不建 preJudge 会话并立即采纳预置策略给裁判', async () => {
+    const h = makeHarness();
+    const g = makeGroup({
+      stage: 'rebuttal',
+      preJudgeMode: 'designate',
+      designateStrategy: 'preferA',
+      sessions: { racerA: 's-a', racerB: 's-b' },
+      artifacts: { planA: 'plan A', planB: 'plan B', rebuttalA: 'reb A', rebuttalB: 'reb B' },
+    });
+    const orch = new RaceOrchestrator(h.host, [g]);
+    const adoptSpy = vi.spyOn(orch, 'adoptStrategy');
+
+    orch.resume(g.id);
+    await flush();
+
+    expect(h.spawns.some((s) => s.role === 'preJudge')).toBe(false);
+    expect(h.spawns.some((s) => s.role === 'judge')).toBe(true);
+    expect(adoptSpy).toHaveBeenCalledWith(g.id, 'preferA', undefined);
+    expect(g.adopt).toEqual({ strategy: 'preferA' });
+    expect(g.sessions.preJudge).toBeUndefined();
+    expect(g.preJudgeSettled).toBeUndefined();
+    expect(g.preJudgeRecommendation).toBeUndefined();
+    expect(h.prompts.some((p) => p.sessionId === g.sessions.judge)).toBe(true);
+  });
+
+  it('designate 模式即使缺省 designateStrategy，runJudging 也不得回落触发 runPreJudge', async () => {
+    const h = makeHarness();
+    const g = makeGroup({
+      stage: 'rebuttal',
+      preJudgeMode: 'designate',
+      designateStrategy: undefined,
+      sessions: { racerA: 's-a', racerB: 's-b' },
+      artifacts: { planA: 'plan A', planB: 'plan B', rebuttalA: 'reb A', rebuttalB: 'reb B' },
+    });
+    const orch = new RaceOrchestrator(h.host, [g]);
+
+    orch.resume(g.id);
+    await flush();
+
+    expect(g.stage).toBe('judging');
+    expect(h.spawns.some((s) => s.role === 'preJudge')).toBe(false);
+    expect(h.spawns.some((s) => s.role === 'judge')).toBe(true);
+    expect(h.prompts).toEqual([]);
+    expect(g.sessions.preJudge).toBeUndefined();
+  });
 });

@@ -210,11 +210,15 @@ describe('raceViewModel · resolveRaceSurfaceActions', () => {
       makeGroup({ stage: 'judging', preJudgeMode: 'designate' }),
     );
     expect(designateJudging.preJudgeReviewing).toBe(false);
+    expect(designateJudging.availableRoles).not.toContain('preJudge');
+    expect(designateJudging.pitRoles).not.toContain('preJudge');
 
     const suggestJudging = computeRaceViewStaticMeta(
       makeGroup({ stage: 'judging', preJudgeMode: 'suggest' }),
     );
     expect(suggestJudging.preJudgeReviewing).toBe(true);
+    expect(suggestJudging.availableRoles).toContain('preJudge');
+    expect(suggestJudging.pitRoles).toContain('preJudge');
 
     const repairingVm = makeViewModel({ stage: 'repairing', audit: undefined });
     expect(resolveRaceSurfaceActions(repairingVm, { platform: 'mobile' }).stageBody.auditCardMode).toBe('verdict');
@@ -354,5 +358,56 @@ describe('raceViewModel · resolveRaceSurfaceActions', () => {
     );
     expect(resolveRaceSurfaceActions(stoppedAuditor, { platform: 'mobile' }).laneHeader.auditor?.showRetry).toBe(true);
     expect(resolveRaceSurfaceActions(stoppedAuditor, { platform: 'desktop' }).laneHeader.auditor?.showRetry).toBe(false);
+  });
+
+  it('buildRaceRoleViewModelFields · settling=true 在 idle 时保持 running / canStop=true / canRetry=false', () => {
+    const g = makeGroup({
+      stage: 'planning',
+      sessions: { racerA: 'sa', racerB: 'sb' },
+    });
+    const settlingRacer = buildRaceRoleViewModelFields({
+      group: g,
+      role: 'racerA',
+      sessionId: 'sa',
+      status: 'idle',
+      backgroundPending: false,
+      settling: true,
+      activity: 'writing plan',
+      finished: false,
+      active: true,
+    });
+    expect(settlingRacer.memberStatus).toBe('running');
+    expect(settlingRacer.canStop).toBe(true);
+    expect(settlingRacer.canRetry).toBe(false);
+
+    const interruptedRacer = buildRaceRoleViewModelFields({
+      group: { ...g, interrupted: true },
+      role: 'racerA',
+      sessionId: 'sa',
+      status: 'idle',
+      backgroundPending: false,
+      settling: true,
+      activity: undefined,
+      finished: false,
+      active: true,
+    });
+    expect(interruptedRacer.memberStatus).toBe('stopped');
+    expect(interruptedRacer.canStop).toBe(false);
+    expect(interruptedRacer.canRetry).toBe(true);
+
+    const erroredRacer = buildRaceRoleViewModelFields({
+      group: g,
+      role: 'racerA',
+      sessionId: 'sa',
+      status: 'error',
+      backgroundPending: false,
+      settling: true,
+      activity: undefined,
+      finished: false,
+      active: true,
+    });
+    expect(erroredRacer.memberStatus).toBe('stopped');
+    expect(erroredRacer.canStop).toBe(false);
+    expect(erroredRacer.canRetry).toBe(true);
   });
 });

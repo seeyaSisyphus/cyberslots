@@ -13,6 +13,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { RaceGroup } from './race';
 import {
+  preJudgeVisible,
   raceLatestActivity,
   racePitRolesForStage,
   raceRoleActive,
@@ -211,9 +212,21 @@ describe('raceRoleState · racePitRolesForStage', () => {
     expect(racePitRolesForStage(noC, 'rebuttal')).toEqual(['racerA', 'racerB']);
   });
 
-  it('judging：AI 初审开启时先 preJudge 再 judge；关闭时只有 judge', () => {
+  it('judging：AI 初审开启时先 preJudge 再 judge；关闭或 designate 时只有 judge', () => {
     expect(racePitRolesForStage(makeRace({ preJudgeMode: 'suggest' }), 'judging')).toEqual(['preJudge', 'judge']);
+    expect(racePitRolesForStage(makeRace({ preJudgeMode: 'auto' }), 'judging')).toEqual(['preJudge', 'judge']);
     expect(racePitRolesForStage(makeRace({ preJudgeMode: 'off' }), 'judging')).toEqual(['judge']);
+    expect(racePitRolesForStage(makeRace({ preJudgeMode: 'designate', adopt: { strategy: 'preferA' } }), 'judging')).toEqual([
+      'judge',
+    ]);
+  });
+
+  it('preJudgeVisible：仅 suggest / auto 为 true，designate / off / undefined 为 false', () => {
+    expect(preJudgeVisible(makeRace({ preJudgeMode: 'suggest' }))).toBe(true);
+    expect(preJudgeVisible(makeRace({ preJudgeMode: 'auto' }))).toBe(true);
+    expect(preJudgeVisible(makeRace({ preJudgeMode: 'designate' }))).toBe(false);
+    expect(preJudgeVisible(makeRace({ preJudgeMode: 'off' }))).toBe(false);
+    expect(preJudgeVisible(makeRace())).toBe(false);
   });
 
   it('building/auditing/repairing/done 的集合', () => {

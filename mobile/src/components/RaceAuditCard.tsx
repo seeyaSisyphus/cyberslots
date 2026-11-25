@@ -19,9 +19,11 @@ import type { RemoteRaceArtifactKind } from '../rpc/protocol';
 
 export default function RaceAuditCard({
   race,
+  review = false,
   onViewArtifact,
 }: {
   race: RaceViewModel<string>;
+  review?: boolean;
   onViewArtifact: (kind: RemoteRaceArtifactKind, title: string) => void;
 }): JSX.Element | null {
   const t = useT();
@@ -41,8 +43,12 @@ export default function RaceAuditCard({
   const stage = race.stage;
   const surface = resolveRaceSurfaceActions(race, { platform: 'mobile' });
   // 契约 271 平台不对称：手机 `auditing` 阶段 auditCardMode === 'hidden'（让位给审计角色卡）；
-  // 修复回环即便尚未写入结论/豁免也在 resolveRaceSurfaceActions 中保持 'verdict' 呈现头部徽标。
-  if (surface.stageBody.auditCardMode === 'hidden') return null;
+  // 回看模式（review=true）不受现场让位门限制，只要存在历史结论/豁免/修复信息即呈现只读结论卡。
+  if (review) {
+    if (!audit && !race.auditOverridden && stage !== 'repairing') return null;
+  } else if (surface.stageBody.auditCardMode === 'hidden') {
+    return null;
+  }
 
   const submitOverride = async (): Promise<void> => {
     if (sending) return;
@@ -56,7 +62,7 @@ export default function RaceAuditCard({
     <div className="mb-3 rounded-2xl px-3 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
       <div className="flex items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
         <span>🛡</span> {t('raceStageAuditing')}
-        {stage === 'repairing' && (
+        {!review && stage === 'repairing' && (
           <span className="text-[10.5px] font-normal" style={{ color: 'var(--warn)' }}>
             {t('raceAuditRepairing', { n: race.repairRound, max: race.maxRepairRounds })}
           </span>
@@ -98,8 +104,8 @@ export default function RaceAuditCard({
               ))}
             </div>
           )}
-          {/* 人工放行（条件与桌面同：未通过 && 未收官 && 未交付）；二段确认防误触（契约 74/516） */}
-          {surface.stageBody.canOverrideAudit && (
+          {/* 人工放行（条件与桌面同：未通过 && 未收官 && 未交付）；只读回看态隐藏，二段确认防误触（契约 74/516） */}
+          {!review && surface.stageBody.canOverrideAudit && (
             <button
               type="button"
               disabled={sending}

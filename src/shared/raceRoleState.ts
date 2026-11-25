@@ -95,10 +95,11 @@ export function raceCircuitRank(stage: RaceStage): number {
   return RACE_CIRCUIT_RANK[stage];
 }
 
-/** preJudge 是编排器内部临时角色：只有显式开启 AI 初审模式时才上态势条。
+/** preJudge 是编排器内部临时角色：只有显式开启 AI 初审模式（suggest / auto）时才上态势条；
+ *  off 与 designate（预置采纳策略、跳过 AI 初审）均不上态势条。
  *  （`RacePitWall` 与远程投影曾各抄一份，现统一从这里取，禁止再端内重写。） */
 export function preJudgeVisible(g: Pick<RaceGroup, 'preJudgeMode'>): boolean {
-  return g.preJudgeMode !== undefined && g.preJudgeMode !== 'off';
+  return g.preJudgeMode === 'suggest' || g.preJudgeMode === 'auto';
 }
 
 /**

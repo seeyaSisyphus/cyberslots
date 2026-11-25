@@ -51,6 +51,8 @@ export interface RaceMemberStatusInput {
   backgroundPending?: boolean;
   /** 当前阶段链正在前置准备该角色回合（尚未发 prompt）：非打断态下按 waiting 处理，避免复用上轮 idle 会话时误闪「已停止」。 */
   preparing?: boolean;
+  /** 角色回合仍被编排器/结算器持有（派发中 / 静默防抖窗 / 同步收尾微任务尚未推进阶段）：非打断且未出错/关闭时按 running 处理，避免误闪「已停止」。 */
+  settling?: boolean;
   /** 整场处于打断态：已停止/未水合/后台挂起成员收敛为停止态；真实在飞（starting/running/awaiting）仍按运行中处理（isRaceRoleLiveBusy）。 */
   interrupted?: boolean;
 }
@@ -105,7 +107,8 @@ export function isRaceRoleLiveBusy(
 /**
  * 成员状态（顺序即优先级，**不要调整**）：
  * `finished` → `failed` → 非本环节 `waiting` → 无会话 `waiting` →
- * 有效运行忙态（`starting/running/awaiting` 恒算运行中；`interrupted` 仅收束未水合/空闲）`running` → 其余 `stopped`。
+ * 有效运行忙态（`starting/running/awaiting` 恒算运行中；`interrupted` 仅收束未水合/空闲）`running` →
+ * 回合结算持有期（`settling` 且未打断/未出错/未关闭）`running` → 前置准备 `waiting` → 其余 `stopped`。
  *
  * `failed` 必须排在 `!active` 之前：初审降级后 `raceRoleActive` 已判 false，
  * 若先判 inactive 会把它显示成「等待中」（桌面上正是这个缺口）。
@@ -116,6 +119,7 @@ export function raceMemberStatus(s: RaceMemberStatusInput): RaceMemberStatus {
   if (!s.active) return 'waiting';
   if (!s.hasSession) return 'waiting';
   if (isRaceRoleLiveBusy(s.status, s.backgroundPending === true, s.interrupted === true)) return 'running';
+  if (s.settling && !s.interrupted && s.status !== 'error' && s.status !== 'closed') return 'running';
   if (s.preparing && !s.interrupted) return 'waiting';
   return 'stopped';
 }

@@ -1007,37 +1007,65 @@ describe('RacePage · 打断态调整角色入口', () => {
     expect(container.querySelector('button[aria-label="调整整场角色"]')).toBeNull();
   });
 
-  it('角色运行中：卡面提供「停止此角色」（单角色停止，不终止整场）', async () => {
-    const stopRaceRole = vi.fn().mockResolvedValue(true);
-    useRemoteStore.setState({ stopRaceRole });
-    setRace(
-      makeRace(
-        {
-          stage: 'auditing',
-          interrupted: false,
-          roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
-          sessions: { auditor: 'sess-auditor' },
-        },
-        {},
-        {
-          sessionStatuses: { auditor: 'running' },
-          activities: { auditor: '审计中' },
-        },
-      ),
-    );
+  it('角色运行中：卡面「停止此角色」支持 3 秒二段原地确认（含执行者），不触发整卡打开与单点直接终止', async () => {
+    vi.useFakeTimers();
+    try {
+      const stopRaceRole = vi.fn().mockResolvedValue(true);
+      useRemoteStore.setState({ stopRaceRole });
+      setRace(
+        makeRace(
+          {
+            stage: 'building',
+            interrupted: false,
+            roles: { builder: { engine: 'kimi', modelId: 'k3-256k' } },
+            sessions: { builder: 'sess-builder' },
+          },
+          {},
+          {
+            sessionStatuses: { builder: 'running' },
+            activities: { builder: '正在修改代码' },
+          },
+        ),
+      );
 
-    await act(async () => {
-      root.render(<RacePage raceId="race-test-1" />);
-    });
+      await act(async () => {
+        root.render(<RacePage raceId="race-test-1" />);
+      });
 
-    const stop = container.querySelector('button[aria-label="停止此角色"]') as HTMLButtonElement | null;
-    expect(stop).not.toBeNull();
-    await act(async () => {
-      stop!.click();
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    // 走 race.stopRole（不是整场 race.stop）。
-    expect(stopRaceRole).toHaveBeenCalledWith('race-test-1', 'auditor');
+      const stop = container.querySelector('button[aria-label="停止此角色"]') as HTMLButtonElement | null;
+      expect(stop).not.toBeNull();
+      expect(stop?.textContent).not.toContain('确认停止？');
+
+      // 首次点击：进入原地确认态，不调用 stopRaceRole，也不冒泡打开执行过程抽屉
+      await act(async () => {
+        stop!.click();
+      });
+      expect(stopRaceRole).not.toHaveBeenCalled();
+      expect(stop?.textContent).toContain('确认停止？');
+      expect(stop?.getAttribute('aria-label')).toBe('确认停止？');
+      expect(document.body.textContent).not.toContain('执行者 · 执行过程');
+
+      // 3 秒未确认自动复位
+      await act(async () => {
+        vi.advanceTimersByTime(3100);
+      });
+      expect(stopRaceRole).not.toHaveBeenCalled();
+      expect(stop?.textContent).not.toContain('确认停止？');
+      expect(stop?.getAttribute('aria-label')).toBe('停止此角色');
+
+      // 再次武装并二次点击：触发 race.stopRole（不是整场 race.stop）
+      await act(async () => {
+        stop!.click();
+      });
+      expect(stop?.textContent).toContain('确认停止？');
+      await act(async () => {
+        stop!.click();
+      });
+      expect(stopRaceRole).toHaveBeenCalledTimes(1);
+      expect(stopRaceRole).toHaveBeenCalledWith('race-test-1', 'builder');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('整场 interrupted=true 且角色会话仍在飞（running）：卡面如实显示运行中与「停止此角色」，不出「重试」', async () => {
@@ -2003,5 +2031,435 @@ describe('RacePage · 角色卡放大图标同构（与 subagent 一致使用 Ma
     expect(execCards.length).toBe(1);
     expect(execCards[0]!.querySelector('svg.lucide-maximize2')).not.toBeNull();
     expect(execCards[0]!.querySelector('svg.lucide-arrow-up-right')).toBeNull();
+  });
+});
+
+describe('RacePage · designate 模式隐藏初审与进行态顶部步骤条只读回看', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {}, raceMessages: {} });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  function mountRace(race: RaceViewModel<string>, artifacts: Record<string, string> = {}): void {
+    useRemoteStore.setState({
+      raceViewModels: { [race.id]: race },
+      racesLoaded: true,
+      raceMessages: {},
+      raceArtifacts: artifacts,
+      sessions: [],
+      sessionsLoaded: true,
+    });
+  }
+
+  function stepperButtons(): HTMLButtonElement[] {
+    return Array.from(container.querySelectorAll('div.grid.grid-cols-6 > button')) as HTMLButtonElement[];
+  }
+
+  const flushTick = async (): Promise<void> => {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  };
+
+  it('designate 模式（如 preferA）：judging 阶段只展示裁判卡，绝不渲染初审卡与初审详情', async () => {
+    const base = makeRace({
+      stage: 'judging',
+      preJudgeMode: 'designate',
+      designateStrategy: 'preferA',
+      adopt: { strategy: 'preferA' },
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+        judge: { engine: 'codex', modelId: 'gpt-5' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+      },
+      sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj' },
+    });
+    // 连带验证旧服务端快照即便误带 preJudge 进入 pitRoles，页面兜底门控也能拦住
+    const withStalePit: RaceViewModel<string> = {
+      ...base,
+      pitRoles: ['preJudge', 'judge'],
+    };
+    mountRace(withStalePit);
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    await flushTick();
+
+    const cards = Array.from(container.querySelectorAll('div.cursor-pointer.rounded-2xl'));
+    expect(cards.some((el) => (el.textContent ?? '').includes('裁判'))).toBe(true);
+    expect(cards.some((el) => (el.textContent ?? '').includes('初审'))).toBe(false);
+    expect(container.textContent).not.toContain('初审详情');
+  });
+
+  it('进行态（building）：点击已完成步骤可只读回看、当前/未达节点不可点，点「回到当前」或当前节点或阶段推进可退出回看', async () => {
+    const race = makeRace(
+      {
+        stage: 'building',
+        preJudgeMode: 'designate',
+        adopt: { strategy: 'adoptA' },
+        finalPlan: '# 最终方案正文\n\n详细步骤',
+        finalPlanVersion: 1,
+        artifacts: { planA: 'A 方案', planB: 'B 方案', rebuttalA: 'A 反驳', rebuttalB: 'B 反驳' },
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj', builder: 'sbld' },
+      },
+      {},
+      { sessionStatuses: { racerA: 'idle', racerB: 'idle', judge: 'idle', builder: 'running' } },
+    );
+    mountRace(race, { 'race-test-1:finalPlan': '# 最终方案正文\n\n详细步骤' });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    await flushTick();
+
+    const steps = stepperButtons();
+    expect(steps).toHaveLength(6);
+    const [planBtn, rebutBtn, judgeBtn, buildBtn, auditBtn, doneBtn] = steps;
+
+    // 1. 进行态下：已完成（双规划/交叉反驳/裁判）可点；当前（执行）与未达（审计/统计）不可点
+    expect(planBtn!.disabled).toBe(false);
+    expect(rebutBtn!.disabled).toBe(false);
+    expect(judgeBtn!.disabled).toBe(false);
+    expect(buildBtn!.disabled).toBe(true);
+    expect(auditBtn!.disabled).toBe(true);
+    expect(doneBtn!.disabled).toBe(true);
+
+    // 契约 678 回归：执行中第 4 步圆片与行星轨道仍保持兄弟节点
+    const buildBadge = buildBtn!.querySelector('div.rounded-full');
+    expect(buildBadge?.querySelector('svg')).toBeNull();
+    expect(buildBadge?.parentElement?.querySelector('circle[r="15"]')).not.toBeNull();
+
+    // 点未达/当前节点无动作
+    await act(async () => {
+      buildBtn!.click();
+      auditBtn!.click();
+    });
+    expect(container.textContent).not.toContain('正在回看');
+    expect(container.querySelector('button[aria-label="停止此角色"]')).not.toBeNull();
+
+    // 2. 点击「双规划」进入只读回看
+    await act(async () => {
+      planBtn!.click();
+    });
+    expect(container.textContent).toContain('正在回看「双规划」环节（只读）');
+    expect(container.textContent).toContain('选手 A');
+    expect(container.textContent).toContain('选手 B');
+    expect(container.textContent).toContain('方案 A');
+    expect(container.textContent).toContain('方案 B');
+    // 只读态禁止任何变更按钮
+    expect(container.querySelector('button[aria-label="停止此角色"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="重试"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="调整角色"]')).toBeNull();
+    expect(container.textContent).not.toContain('剔除');
+
+    // 点击「选手 A」卡片打开只读 RaceLaneSheet（无停止/重试/调参按钮）
+    const racerACard = Array.from(container.querySelectorAll('div.cursor-pointer.rounded-2xl')).find((el) =>
+      (el.textContent ?? '').includes('选手 A'),
+    ) as HTMLElement | undefined;
+    expect(racerACard).toBeTruthy();
+    await act(async () => {
+      racerACard!.click();
+    });
+    await flushTick();
+    expect(document.body.querySelector('button[aria-label="停止此角色"]')).toBeNull();
+    expect(document.body.querySelector('button[aria-label="调整角色"]')).toBeNull();
+    const closeSheetBtn = document.body.querySelector('button[aria-label="关闭"]') as HTMLButtonElement | null;
+    await act(async () => {
+      closeSheetBtn?.click();
+    });
+
+    // 3. 回看态切换到「裁判」环节：展示只读最终方案与裁判卡，不出现批注输入框/定稿钮
+    await act(async () => {
+      judgeBtn!.click();
+    });
+    await flushTick();
+    expect(container.textContent).toContain('正在回看「裁判融合」环节（只读）');
+    expect(container.textContent).toContain('最终方案正文');
+    expect(container.textContent).toContain('裁判');
+    expect(container.querySelector('textarea')).toBeNull();
+
+    // 4. 回看态点击当前节点「执行」可回到现场
+    expect(buildBtn!.disabled).toBe(false);
+    await act(async () => {
+      buildBtn!.click();
+    });
+    expect(container.textContent).not.toContain('正在回看');
+    expect(container.querySelector('button[aria-label="停止此角色"]')).not.toBeNull();
+
+    // 5. 再进回看，点击「回到当前（执行）」按钮同样退出回看
+    await act(async () => {
+      planBtn!.click();
+    });
+    expect(container.textContent).toContain('正在回看「双规划」环节（只读）');
+    const backToLiveBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('回到当前'),
+    );
+    expect(backToLiveBtn).toBeTruthy();
+    await act(async () => {
+      backToLiveBtn!.click();
+    });
+    expect(container.textContent).not.toContain('正在回看');
+
+    // 6. 实际阶段恰好推进/切到正在回看的阶段时自动归位
+    await act(async () => {
+      planBtn!.click();
+    });
+    expect(container.textContent).toContain('正在回看「双规划」环节（只读）');
+    const backToPlanning = makeRace({
+      stage: 'planning',
+      preJudgeMode: 'designate',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+        judge: { engine: 'codex', modelId: 'gpt-5' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'kimi', modelId: 'k3' },
+      },
+      sessions: { racerA: 'sa', racerB: 'sb' },
+    });
+    await act(async () => {
+      useRemoteStore.setState({ raceViewModels: { [backToPlanning.id]: backToPlanning } });
+    });
+    expect(container.textContent).not.toContain('正在回看');
+  });
+
+  it('修复回环支线：有已结束轮次（repairReviewRound）时可点入只读逐轮回看；进行中首轮不可点', async () => {
+    const liveRound1 = makeRace(
+      {
+        stage: 'repairing',
+        repairRound: 1,
+        maxRepairRounds: 3,
+        audit: { passed: false, issues: ['缺少测试'], body: 'audit body' },
+        repairHistory: [
+          {
+            round: 1,
+            trigger: { passed: false, issues: ['缺少测试'], body: 'audit body' },
+            startedAt: 1000,
+          },
+        ],
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { builder: 'sbld', auditor: 'saud' },
+      },
+      {},
+      { sessionStatuses: { builder: 'running', auditor: 'idle' } },
+    );
+    mountRace(liveRound1);
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    await flushTick();
+
+    const liveLoopBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('修复第 1 轮'),
+    ) as HTMLButtonElement | undefined;
+    expect(liveLoopBtn).toBeTruthy();
+    expect(liveLoopBtn!.disabled).toBe(true);
+
+    // 切到第 1 轮重审（auditing，repairReviewRound=1）：修复回环支线变为可点
+    const reauditing = makeRace(
+      {
+        stage: 'auditing',
+        repairRound: 1,
+        maxRepairRounds: 3,
+        audit: { passed: false, issues: ['缺少单测覆盖'], body: 'audit body' },
+        repairHistory: [
+          {
+            round: 1,
+            trigger: { passed: false, issues: ['缺少单测覆盖'], body: 'audit body' },
+            decision: 'accept_all',
+            builderMessageId: 'u-r1',
+            startedAt: 1000,
+            endedAt: 2000,
+          },
+        ],
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { builder: 'sbld', auditor: 'saud' },
+      },
+      {},
+      { sessionStatuses: { builder: 'idle', auditor: 'running' } },
+    );
+    await act(async () => {
+      useRemoteStore.setState({ raceViewModels: { [reauditing.id]: reauditing } });
+    });
+
+    const loopBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('修复第 1 轮'),
+    ) as HTMLButtonElement | undefined;
+    expect(loopBtn).toBeTruthy();
+    expect(loopBtn!.disabled).toBe(false);
+
+    await act(async () => {
+      loopBtn!.click();
+    });
+
+    expect(container.textContent).toContain('正在回看「修复回环 · 第 1 轮」环节（只读）');
+    expect(container.textContent).toContain('执行者：全部接受');
+    expect(container.textContent).toContain('缺少单测覆盖');
+    expect(container.textContent).not.toContain('人工放行');
+    expect(container.querySelector('button[aria-label="停止此角色"]')).toBeNull();
+  });
+
+  it('完赛（done）：顶部步骤条可回看前置环节，点击「统计」或「回到当前」返回完赛汇总', async () => {
+    const doneRace = makeRace(
+      {
+        stage: 'done',
+        delivered: true,
+        outcome: 'delivered',
+        audit: { passed: true, issues: [], body: 'ok' },
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj', builder: 'sbld', auditor: 'saud' },
+      },
+      {},
+      { sessionStatuses: { builder: 'idle', auditor: 'idle' } },
+    );
+    mountRace(doneRace);
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    await flushTick();
+
+    const [, , , buildBtn, auditBtn, doneBtn] = stepperButtons();
+    expect(buildBtn!.disabled).toBe(false);
+    expect(auditBtn!.disabled).toBe(false);
+    expect(doneBtn!.disabled).toBe(true);
+
+    await act(async () => {
+      auditBtn!.click();
+    });
+    expect(container.textContent).toContain('正在回看「独立审计」环节（只读）');
+    expect(container.textContent).toContain('审计通过');
+    expect(doneBtn!.disabled).toBe(false);
+
+    await act(async () => {
+      doneBtn!.click();
+    });
+    expect(container.textContent).not.toContain('正在回看');
+    expect(container.textContent).toContain('赛马圆满收官');
+  });
+});
+
+describe('RacePage · 顶栏与角色卡动作按钮顺序统一', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ races: [], raceViewModels: {}, raceArtifacts: {}, raceMessages: {} });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  const isBefore = (a: Element | null, b: Element | null): boolean =>
+    Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+
+  it('顶栏与执行卡/选手卡统一「调整在前、暂停/重试在后、放大最右」', async () => {
+    const buildingVm = makeRace(
+      {
+        stage: 'building',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          builder: { engine: 'kimi', modelId: 'k3.1-pro' },
+        },
+        sessions: { racerA: 'sess-a', racerB: 'sess-b', builder: 'sess-builder' },
+      },
+      {},
+      { sessionStatuses: { builder: 'running' } },
+    );
+    useRemoteStore.setState({
+      raceViewModels: { [buildingVm.id]: buildingVm },
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const topTune = container.querySelector('button[aria-label="调整整场角色"]');
+    const topStop = container.querySelector('button[aria-label="中止"]');
+    expect(isBefore(topTune, topStop)).toBe(true);
+
+    const execCard = container.querySelector('div.cursor-pointer.rounded-2xl');
+    expect(execCard).not.toBeNull();
+    const cardTune = execCard!.querySelector('button[aria-label="调整角色"]');
+    const cardStop = execCard!.querySelector('button[aria-label="停止此角色"]');
+    const cardZoom = execCard!.querySelector('svg.lucide-maximize2');
+    expect(isBefore(cardTune, cardStop)).toBe(true);
+    expect(isBefore(cardStop, cardZoom)).toBe(true);
+
+    const stoppedRacerVm = makeRace(
+      {
+        stage: 'planning',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+        },
+        sessions: { racerA: 'sess-a', racerB: 'sess-b' },
+      },
+      {},
+      { sessionStatuses: { racerA: 'idle', racerB: 'running' } },
+    );
+    await act(async () => {
+      useRemoteStore.setState({ raceViewModels: { [stoppedRacerVm.id]: stoppedRacerVm } });
+    });
+
+    const cards = [...container.querySelectorAll('div.cursor-pointer.rounded-2xl')];
+    expect(cards.length).toBe(2);
+    const stoppedTune = cards[0]!.querySelector('button[aria-label="调整角色"]');
+    const stoppedRetry = cards[0]!.querySelector('button[aria-label="重试"]');
+    const stoppedZoom = cards[0]!.querySelector('svg.lucide-maximize2');
+    expect(isBefore(stoppedTune, stoppedRetry)).toBe(true);
+    expect(isBefore(stoppedRetry, stoppedZoom)).toBe(true);
   });
 });

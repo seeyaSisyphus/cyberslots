@@ -304,6 +304,22 @@ describe('raceProjection · toRemoteRaceGroup', () => {
     expect(okView.roleViews.preJudge?.finished).toBe(true);
   });
 
+  it('preJudgeMode=designate 不投影 roles.preJudge、roleViews.preJudge，且 pitRoles 不含 preJudge', () => {
+    const g = makeRace({
+      stage: 'judging',
+      preJudgeMode: 'designate',
+      designateStrategy: 'adoptA',
+      sessions: { racerA: 'sA', racerB: 'sB', judge: 'sJ' },
+    });
+    const r = toRemoteRaceGroup(g, sessionsMock({}, [meta('sJ', 'running')]));
+    expect(r.roles.preJudge).toBeUndefined();
+    expect(r.roleViews.preJudge).toBeUndefined();
+    expect(r.viewModel?.roles.preJudge).toBeUndefined();
+    expect(r.viewModel?.roleViews.preJudge).toBeUndefined();
+    expect(r.viewModel?.pitRoles).not.toContain('preJudge');
+    expect(r.viewModel?.availableRoles).not.toContain('preJudge');
+  });
+
   it('active 的 false 位：planning 阶段裁判不活跃、building 阶段审计员不活跃', () => {
     // 防「active 判据放宽」：把 planning 分支写成 return true，或把 building 分支
     // 照抄 repairing 的 `builder || auditor`，都会让这两条 false 断言当场红。

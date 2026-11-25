@@ -407,4 +407,110 @@ describe('RoleTurnRunner', () => {
     await expect(runPromise).resolves.toBe('output text');
     h.runner.dispose();
   });
+
+  it('isRoleTurnSettling covers delivering/settling/retryWaits/completing windows and clears on terminal/error/cancel/microtask flush', async () => {
+    const h = makeRunnerHarness();
+    const settlingSnapshots: Array<{ phase: string; value: boolean }> = [];
+    const origRecordUsage = h.host.recordUsage;
+    h.host.openRoleTurnWindow = () => () => {
+      h.order.push('closeRoleWindow');
+      settlingSnapshots.push({
+        phase: 'closeRoleWindow',
+        value: h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1'),
+      });
+    };
+    h.host.openTurnWindow = () => () => {
+      h.order.push('closeTurnWindow');
+      settlingSnapshots.push({
+        phase: 'closeTurnWindow',
+        value: h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1'),
+      });
+    };
+    h.host.recordUsage = (...args) => {
+      settlingSnapshots.push({
+        phase: 'recordUsage',
+        value: h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1'),
+      });
+      return origRecordUsage(...args);
+    };
+
+    expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', undefined)).toBe(false);
+    expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1')).toBe(false);
+
+    const runPromise = h.runner.executeRoleTurn({
+      group: h.group,
+      role: 'builder',
+      sessionId: 'sid-builder-1',
+      text: 'build',
+      cfg: h.group.roles.builder,
+      retryOnTransient: false,
+    });
+
+    // delivering
+    expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1')).toBe(true);
+    expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'other-sid')).toBe(false);
+
+    // running -> settling (turn.ended with end_turn)
+    h.emitDomain({ producerEpoch: 2, event: { type: 'turn.started', turnId: 1 } });
+    expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1')).toBe(true);
+    h.emitDomain({ producerEpoch: 2, event: { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' } });
+    h.emitDomain({ producerEpoch: 2, event: { type: 'session.status', status: 'idle' } });
+    expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1')).toBe(true);
+
+    // Synchronous closeRoleWindow / closeTurnWindow / recordUsage inside onTurnEnded must see settling = true
+    h.emitTurnEnded('end_turn');
+    expect(settlingSnapshots).toEqual([
+      { phase: 'closeRoleWindow', value: true },
+      { phase: 'closeTurnWindow', value: true },
+      { phase: 'recordUsage', value: true },
+    ]);
+    // Immediately after onTurnEnded resolves, completing is still held until microtask chain finishes
+    expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1')).toBe(true);
+
+    await expect(runPromise).resolves.toBe('output text');
+    // Drain remaining microtask hops
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1')).toBe(false);
+
+    // cancelled / error / interrupted turn.ended transitions immediately flip settling to false
+    for (const stopReason of ['cancelled', 'error', 'interrupted'] as const) {
+      const p = h.runner.executeRoleTurn({
+        group: h.group,
+        role: 'builder',
+        sessionId: 'sid-builder-1',
+        text: 'build',
+        cfg: h.group.roles.builder,
+        retryOnTransient: false,
+      });
+      h.emitDomain({ producerEpoch: 2, event: { type: 'turn.started', turnId: 2 } });
+      expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1')).toBe(true);
+      h.emitDomain({ producerEpoch: 2, event: { type: 'turn.ended', turnId: 2, stopReason } });
+      expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1')).toBe(false);
+      h.emitTurnEnded(stopReason);
+      await expect(p).rejects.toThrow();
+      expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1')).toBe(false);
+    }
+
+    // retryWaits keeps isRoleTurnSettling = true
+    h.setPromptImpl(async () => {
+      throw new Error('network timeout');
+    });
+    const retryPromise = h.runner.executeRoleTurn({
+      group: h.group,
+      role: 'builder',
+      sessionId: 'sid-builder-1',
+      text: 'build',
+      retryText: 'continue',
+      cfg: h.group.roles.builder,
+      retryOnTransient: true,
+    });
+    await new Promise((r) => setTimeout(r, 1));
+    expect(h.runner.getRoleLiveState(h.group.id, 'builder')?.retryingWait).toBe(true);
+    expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1')).toBe(true);
+
+    h.runner.abortRoleTurn(h.group.id, 'builder', 'user-stop');
+    await expect(retryPromise).rejects.toMatchObject({ kind: 'user-abort' });
+    expect(h.runner.isRoleTurnSettling(h.group.id, 'builder', 'sid-builder-1')).toBe(false);
+    h.runner.dispose();
+  });
 });

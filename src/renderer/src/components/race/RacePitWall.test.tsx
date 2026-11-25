@@ -10,7 +10,7 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import type { RaceGroup, RaceStage } from '@shared/race';
+import type { RaceGroup } from '@shared/race';
 import {
   preJudgeVisible,
   raceLatestActivity,
@@ -84,12 +84,15 @@ describe('RacePitWall · racePitRolesForStage', () => {
     expect(racePitRolesForStage(eliminated, 'planning')).toEqual(['racerA', 'racerC']);
   });
 
-  it('judging：AI 初审开启时先展示 preJudge + judge；关闭时只有 judge', () => {
+  it('judging：AI 初审开启时先展示 preJudge + judge；关闭或 designate 时只有 judge', () => {
     expect(racePitRolesForStage(makeRace({ stage: 'judging', preJudgeMode: 'suggest' }), 'judging')).toEqual([
       'preJudge',
       'judge',
     ]);
     expect(racePitRolesForStage(makeRace({ stage: 'judging', preJudgeMode: 'off' }), 'judging')).toEqual(['judge']);
+    expect(racePitRolesForStage(makeRace({ stage: 'judging', preJudgeMode: 'designate' }), 'judging')).toEqual([
+      'judge',
+    ]);
   });
 
   it('auditing/repairing = Builder + Auditor；done = 全体收束摘要；config = 无芯片', () => {
@@ -145,8 +148,10 @@ describe('RacePitWall · raceRoleActive / raceRoleFinished', () => {
     expect(raceRoleFinished(done, 'auditor', 'done')).toBe(true);
   });
 
-  it('preJudge 显隐只认显式开启模式', () => {
+  it('preJudge 显隐只认显式开启的 AI 初审模式（suggest / auto）', () => {
     expect(preJudgeVisible(makeRace({ preJudgeMode: 'suggest' }))).toBe(true);
+    expect(preJudgeVisible(makeRace({ preJudgeMode: 'auto' }))).toBe(true);
+    expect(preJudgeVisible(makeRace({ preJudgeMode: 'designate' }))).toBe(false);
     expect(preJudgeVisible(makeRace({ preJudgeMode: 'off' }))).toBe(false);
     expect(preJudgeVisible(makeRace())).toBe(false);
   });
