@@ -734,6 +734,8 @@ export function hasInFlightTurn<T extends StreamMsg>(messages: T[]): boolean {
       continue;
     }
     if (closedTurns.has(m.turnId)) continue;
+    // 历史未绑号用户回显（turnId <= 0）位于更新的已封口回合之前时，不代表流尾仍在跑。
+    if (m.kind === 'user' && m.turnId <= 0 && closedTurns.size > 0) continue;
     return true;
   }
   return false;

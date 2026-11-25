@@ -1,4 +1,5 @@
 import type { UnifiedMessage } from './types';
+import { isBlockingInteraction } from './interactionPolicy';
 
 /**
  * Message-flow ordering guard for the ask_user card.
@@ -26,7 +27,9 @@ import type { UnifiedMessage } from './types';
 export function pendingQuestionInsertIndex(messages: readonly UnifiedMessage[], turnId: number): number {
   for (let i = 0; i < messages.length; i += 1) {
     const m = messages[i];
-    if (m?.kind === 'ask_user' && m.turnId === turnId && m.answeredOptionId === undefined) return i;
+    if (m?.kind === 'ask_user' && m.turnId === turnId && m.answeredOptionId === undefined && isBlockingInteraction(m)) {
+      return i;
+    }
   }
   return -1;
 }
@@ -49,7 +52,7 @@ export function hoistLateQuestionPreamble(messages: UnifiedMessage[]): UnifiedMe
       i += 1;
       continue;
     }
-    if (m.kind !== 'ask_user' || m.resolvedAt === undefined) {
+    if (m.kind !== 'ask_user' || m.resolvedAt === undefined || !isBlockingInteraction(m)) {
       out.push(m);
       i += 1;
       continue;

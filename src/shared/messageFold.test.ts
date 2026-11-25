@@ -293,13 +293,28 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(again).toHaveLength(1);
   });
 
-  it('permission.request：同 requestId 提问卡复位（清作答痕迹）', () => {
+  it('permission.request：reopen 省略/false 的已答重放都保留答案，reopen=true 才复位旧卡', () => {
     let msgs = fold([], { type: 'permission.request', turnId: 1, requestId: 'q1', isQuestion: true, title: '题1', options: [] }, ctx);
     msgs = fold(msgs, { type: 'permission.resolved', requestId: 'q1', optionId: 'a' }, ctx);
     expect((msgs[0] as { answeredOptionId?: string }).answeredOptionId).toBe('a');
+
+    // 普通 requested 省略 reopen：不重开、不改写答案。
     msgs = fold(msgs, { type: 'permission.request', turnId: 1, requestId: 'q1', isQuestion: true, title: '题1-改', options: [] }, ctx);
     expect(msgs).toHaveLength(1);
-    expect(msgs[0]).toMatchObject({ question: '题1-改', answeredOptionId: undefined, resolvedAt: undefined });
+    expect(msgs[0]).toMatchObject({ question: '题1', answeredOptionId: 'a' });
+
+    // 显式 false 同为普通重放语义。
+    msgs = fold(msgs, { type: 'permission.request', turnId: 1, requestId: 'q1', isQuestion: true, title: '题1-改2', options: [], reopen: false }, ctx);
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toMatchObject({ question: '题1', answeredOptionId: 'a' });
+
+    // 显式 reopen（多问返回上一题）：复位作答痕迹，允许重答。
+    msgs = fold(msgs, {
+      type: 'permission.request', turnId: 1, requestId: 'q1', isQuestion: true,
+      title: '题1-再答', options: [], reopen: true,
+    }, ctx);
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toMatchObject({ question: '题1-再答', answeredOptionId: undefined, resolvedAt: undefined });
   });
 
   it('permission.request planReview：计划全文落 planDoc 卡 + 降级同回合旧卡', () => {
@@ -588,6 +603,170 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     // showStats 例外（goal 续跑）
     const withStats = fold([], { type: 'turn.ended', turnId: 1, stopReason: 'background', showStats: true }, ctx);
     expect(withStats.some((m) => m.kind === 'turn_end')).toBe(true);
+  });
+
+  it('turn.ended：普通 permission 卡照旧取消，非阻塞 permission 卡按会话级策略存活', () => {
+    let msgs = fold([], {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'p-fg',
+      isQuestion: false,
+      title: '前台审批',
+      options: [],
+    }, ctx);
+    msgs = fold(msgs, {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'p-session',
+      isQuestion: false,
+      blocking: false,
+      title: '非阻塞审批',
+      options: [],
+    }, ctx);
+
+    const out = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, ctx);
+    const fg = out.find((m) => m.kind === 'permission' && m.requestId === 'p-fg') as Extract<UnifiedMessage, { kind: 'permission' }>;
+    const session = out.find((m) => m.kind === 'permission' && m.requestId === 'p-session') as Extract<UnifiedMessage, { kind: 'permission' }>;
+    expect(fg.answeredOptionId).toBe('__cancelled__');
+    expect(session).toMatchObject({ blocking: false });
+    expect(session.answeredOptionId).toBeUndefined();
+  });
+
+  it('turn.ended：后台非阻塞 ask_user 在正常/background 收尾时保持未答，中止收尾或显式停止时取消', () => {
+    let msgs = fold([], {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'q-bg',
+      isQuestion: true,
+      background: true,
+      title: '后台提问？',
+      options: [{ optionId: 'a', name: 'A', kind: 'allow_once' }],
+    }, ctx);
+    // 附带一条前景普通 ask_user 对比
+    msgs = fold(msgs, {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'q-fg',
+      isQuestion: true,
+      title: '前景提问？',
+      options: [],
+    }, ctx);
+
+    const afterBgEnd = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'background', backgroundPending: true }, ctx);
+    const bgCard = afterBgEnd.find((m) => m.kind === 'ask_user' && m.requestId === 'q-bg') as Extract<UnifiedMessage, { kind: 'ask_user' }>;
+    const fgCard = afterBgEnd.find((m) => m.kind === 'ask_user' && m.requestId === 'q-fg') as Extract<UnifiedMessage, { kind: 'ask_user' }>;
+    expect(bgCard.background).toBe(true);
+    expect(bgCard.answeredOptionId).toBeUndefined();
+    expect(fgCard.answeredOptionId).toBe('__cancelled__');
+
+    // end_turn 同样是非中止收尾：后台提问跨回合存活。
+    const afterNormalEnd = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, ctx);
+    expect(
+      (afterNormalEnd.find((m) => m.kind === 'ask_user' && m.requestId === 'q-bg') as Extract<UnifiedMessage, { kind: 'ask_user' }>)
+        .answeredOptionId,
+    ).toBeUndefined();
+
+    // error 属中止口径（buildFoldCtx.aborted=true）：后台提问也必须诚实取消。
+    const afterError = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'error' }, ctx);
+    expect(
+      (afterError.find((m) => m.kind === 'ask_user' && m.requestId === 'q-bg') as Extract<UnifiedMessage, { kind: 'ask_user' }>)
+        .answeredOptionId,
+    ).toBe('__cancelled__');
+
+    // 显式用户中止（stopReason=cancelled + userStopped）仍取消后台提问
+    const afterAbort = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'cancelled', userStopped: true }, { ...ctx, aborted: true });
+    const bgAborted = afterAbort.find((m) => m.kind === 'ask_user' && m.requestId === 'q-bg') as Extract<UnifiedMessage, { kind: 'ask_user' }>;
+    expect(bgAborted.answeredOptionId).toBe('__cancelled__');
+  });
+
+  it('turn.ended：显式 persistence 两维正交，non-abort 只让 session 级存活', () => {
+    let msgs = fold([], {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'q-session',
+      isQuestion: true,
+      blocking: true,
+      persistence: 'session',
+      title: '显式会话级提问',
+      options: [],
+    }, ctx);
+    msgs = fold(msgs, {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'q-turn',
+      isQuestion: true,
+      background: true,
+      persistence: 'turn',
+      title: '显式回合级提问',
+      options: [],
+    }, ctx);
+
+    const out = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, ctx);
+    const sessionCard = out.find((m) => m.kind === 'ask_user' && m.requestId === 'q-session') as Extract<UnifiedMessage, { kind: 'ask_user' }>;
+    const turnCard = out.find((m) => m.kind === 'ask_user' && m.requestId === 'q-turn') as Extract<UnifiedMessage, { kind: 'ask_user' }>;
+    expect(sessionCard).toMatchObject({ blocking: true, persistence: 'session' });
+    expect(sessionCard.answeredOptionId).toBeUndefined();
+    expect(turnCard).toMatchObject({ background: true, persistence: 'turn', answeredOptionId: '__cancelled__' });
+  });
+
+  it('permission.request：已开 ask_user 原位升级 background/blocking/persistence 不新增重复卡且保持原 createdAt', () => {
+    let msgs = fold([], {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'q-up',
+      isQuestion: true,
+      title: '原问题',
+      options: [{ optionId: 'a', name: 'A', kind: 'allow_once' }],
+    }, { ...ctx, now: () => 12345 });
+    msgs = fold(msgs, {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'q-up',
+      isQuestion: true,
+      background: true,
+      blocking: false,
+      persistence: 'session',
+      title: '原问题',
+      options: [{ optionId: 'a', name: 'A', kind: 'allow_once' }],
+    }, { ...ctx, now: () => 99999 });
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toMatchObject({
+      kind: 'ask_user',
+      requestId: 'q-up',
+      background: true,
+      blocking: false,
+      persistence: 'session',
+      createdAt: 12345,
+    });
+  });
+
+  it('permission.request：显式陈旧重放不降级 background/blocking/persistence，turn.ended 仍保留会话卡', () => {
+    let msgs = fold([], {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'q-monotonic',
+      isQuestion: true,
+      background: true,
+      blocking: false,
+      persistence: 'session',
+      title: '后台提问',
+      options: [],
+    }, ctx);
+    msgs = fold(msgs, {
+      type: 'permission.request',
+      turnId: 1,
+      requestId: 'q-monotonic',
+      isQuestion: true,
+      background: false,
+      blocking: true,
+      persistence: 'turn',
+      title: '旧重放',
+      options: [],
+    }, ctx);
+    expect(msgs[0]).toMatchObject({ background: true, blocking: false, persistence: 'session' });
+    const out = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, ctx);
+    expect(out[0]).toMatchObject({ background: true, blocking: false, persistence: 'session' });
+    expect(out[0] && 'answeredOptionId' in out[0] ? out[0].answeredOptionId : undefined).toBeUndefined();
   });
 
   it('turn.ended：Kimi 同一引擎回合被拆号后，空 active 不再追加同时长幽灵统计', () => {

@@ -17,6 +17,7 @@ import { runContinueTurn } from './continueTurnAction';
 import { clearXAgentAskReturn } from './xagentStore';
 import { translate } from '../i18n';
 
+import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import { AUTOMATED_PROMPT_BLOCKED, planModeSupported } from '@shared/types';
 import type { UnifiedMessage } from '@shared/types';
 import type { SessionWorkspaceUpdateRequest } from '@shared/ipc';
@@ -1452,19 +1453,19 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
             return {
               ...m,
               answeredOptionIds: optionId,
-              answeredOptionId: optionId[0] ?? (cleanNote ? '__note__' : '__cancelled__'),
+              answeredOptionId: optionId[0] ?? (cleanNote ? '__note__' : CANCELLED_INTERACTION_OPTION_ID),
               answeredNote: cleanNote ? note : m.answeredNote,
             };
           }
           return {
             ...m,
-            answeredOptionId: optionId ?? (cleanNote ? '__note__' : '__cancelled__'),
+            answeredOptionId: optionId ?? (cleanNote ? '__note__' : CANCELLED_INTERACTION_OPTION_ID),
             answeredNote: cleanNote ? note : m.answeredNote,
           };
         }
         return {
           ...m,
-          answeredOptionId: Array.isArray(optionId) ? optionId[0] ?? '__cancelled__' : optionId ?? '__cancelled__',
+          answeredOptionId: Array.isArray(optionId) ? optionId[0] ?? CANCELLED_INTERACTION_OPTION_ID : optionId ?? CANCELLED_INTERACTION_OPTION_ID,
         };
       }),
     }));

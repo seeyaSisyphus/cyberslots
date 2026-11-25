@@ -40,8 +40,10 @@ describe('pendingQuestionInsertIndex', () => {
     expect(pendingQuestionInsertIndex(messages, 1)).toBe(3);
   });
 
-  it('ignores answered cards and other turns', () => {
+  it('ignores answered cards, background questions, non-blocking cards, and other turns', () => {
     expect(pendingQuestionInsertIndex([ask({ answeredOptionId: 'a' })], 1)).toBe(-1);
+    expect(pendingQuestionInsertIndex([ask({ background: true })], 1)).toBe(-1);
+    expect(pendingQuestionInsertIndex([ask({ blocking: false })], 1)).toBe(-1);
     expect(pendingQuestionInsertIndex([ask({})], 2)).toBe(-1);
     expect(pendingQuestionInsertIndex([text()], 1)).toBe(-1);
   });
@@ -70,13 +72,24 @@ describe('hoistLateQuestionPreamble', () => {
     expect(next.map((m) => m.id)).toEqual(['p1', 'p2', 'q']);
   });
 
-  it('keeps post-answer continuation after the question card', () => {
+  it('keeps post-answer continuation and background question continuation after the question card', () => {
     const messages = [
       ask({ id: 'q', createdAt: 100, resolvedAt: 200 }),
       text({ id: 'after', createdAt: 201 }),
     ];
-
     expect(hoistLateQuestionPreamble(messages)).toBe(messages);
+
+    const bgMessages = [
+      ask({ id: 'q-bg', background: true, createdAt: 100, resolvedAt: 900 }),
+      text({ id: 'during-bg', createdAt: 150 }),
+    ];
+    expect(hoistLateQuestionPreamble(bgMessages)).toBe(bgMessages);
+
+    const nonBlockingMessages = [
+      ask({ id: 'q-nb', blocking: false, createdAt: 100, resolvedAt: 900 }),
+      text({ id: 'during-nb', createdAt: 150 }),
+    ];
+    expect(hoistLateQuestionPreamble(nonBlockingMessages)).toBe(nonBlockingMessages);
   });
 
   it('stops the contiguous scan at another message kind', () => {

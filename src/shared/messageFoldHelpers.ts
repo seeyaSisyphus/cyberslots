@@ -12,6 +12,12 @@ import type {
   UnifiedMessage,
 } from './types';
 import { engineManifest, mapEngineManifests } from './engines';
+import {
+  CANCELLED_INTERACTION_OPTION_ID,
+  interactionPersistenceOf,
+  isBlockingInteraction,
+  survivesTurnEnd,
+} from './interactionPolicy';
 import { pendingQuestionInsertIndex } from './messageOrder';
 import { healWorkflowCardMessage, isTerminalToolStatus, workflowViewHasActiveMembers } from './workflowSettle';
 
@@ -342,6 +348,17 @@ export function foldPermissionRequestEvent(
     const hit = base.findIndex((m) => m.kind === 'ask_user' && m.requestId === event.requestId);
     const prev = hit >= 0 ? base[hit] : undefined;
     if (prev && prev.kind === 'ask_user') {
+      // 已答 / 已取消卡的重放：只要不是合法「返回上一题」的显式 reopen，
+      // 一律保留答案、不复活。undefined 与 false 同义（普通 requested 省略该键）。
+      const previousAnswered =
+        prev.answeredOptionId !== undefined || prev.resolvedAt !== undefined;
+      if (previousAnswered && event.reopen !== true) return base;
+      const background = prev.background === true || event.background === true;
+      const blocking = isBlockingInteraction(prev) && isBlockingInteraction(event);
+      const persistence =
+        interactionPersistenceOf(prev) === 'session' || interactionPersistenceOf(event) === 'session'
+          ? 'session'
+          : 'turn';
       const next = [...base];
       next[hit] = {
         ...prev,
@@ -353,12 +370,15 @@ export function foldPermissionRequestEvent(
         ...(event.prefill ? { prefill: event.prefill } : {}),
         planReviewIntent: event.planReviewIntent,
         allowFreeText: event.allowFreeText,
+        ...(background ? { background: true } : {}),
+        ...(prev.blocking !== undefined || event.blocking !== undefined ? { blocking } : {}),
+        ...(prev.persistence !== undefined || event.persistence !== undefined ? { persistence } : {}),
         options: event.options,
         answeredOptionId: undefined,
         answeredOptionIds: undefined,
         answeredNote: undefined,
         resolvedAt: undefined,
-        createdAt: now,
+        createdAt: prev.answeredOptionId === undefined ? prev.createdAt : now,
       };
       return next;
     }
@@ -384,6 +404,9 @@ export function foldPermissionRequestEvent(
           body: event.body,
           planReviewIntent: event.planReviewIntent,
           ...(event.allowFreeText !== undefined ? { allowFreeText: event.allowFreeText } : {}),
+          ...(event.background ? { background: true } : {}),
+          ...(event.blocking !== undefined ? { blocking: event.blocking } : {}),
+          ...(event.persistence !== undefined ? { persistence: event.persistence } : {}),
           options: event.options,
           createdAt: now,
         }
@@ -396,6 +419,9 @@ export function foldPermissionRequestEvent(
           body: event.body,
           toolCallId: event.toolCallId,
           planReview: event.planReview,
+          ...(event.background ? { background: true } : {}),
+          ...(event.blocking !== undefined ? { blocking: event.blocking } : {}),
+          ...(event.persistence !== undefined ? { persistence: event.persistence } : {}),
           options: event.options,
           origin: event.origin,
           browserAction: event.browserAction,
@@ -420,21 +446,21 @@ export function foldPermissionResolvedEvent(
         return {
           ...m,
           answeredOptionIds: event.optionId,
-          answeredOptionId: event.optionId[0] ?? settled ?? (effectiveNote ? '__note__' : '__cancelled__'),
+          answeredOptionId: event.optionId[0] ?? settled ?? (effectiveNote ? '__note__' : CANCELLED_INTERACTION_OPTION_ID),
           answeredNote: effectiveNote,
           resolvedAt: now,
         };
       }
       return {
         ...m,
-        answeredOptionId: event.optionId ?? settled ?? (effectiveNote ? '__note__' : '__cancelled__'),
+        answeredOptionId: event.optionId ?? settled ?? (effectiveNote ? '__note__' : CANCELLED_INTERACTION_OPTION_ID),
         answeredNote: effectiveNote,
         resolvedAt: now,
       };
     }
     return {
       ...m,
-      answeredOptionId: Array.isArray(event.optionId) ? event.optionId[0] ?? settled ?? '__cancelled__' : event.optionId ?? settled ?? '__cancelled__',
+      answeredOptionId: Array.isArray(event.optionId) ? event.optionId[0] ?? settled ?? CANCELLED_INTERACTION_OPTION_ID : event.optionId ?? settled ?? CANCELLED_INTERACTION_OPTION_ID,
       resolvedAt: now,
     };
   });
@@ -517,7 +543,12 @@ export function foldTurnEndedEvent(
       return { ...m, content: { ...(m.content ?? {}), bgFallbackSettled: true } };
     }
     if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) {
-      return { ...m, answeredOptionId: '__cancelled__' };
+      // 回合收尾的存活判据统一走 shared interactionPolicy：显式中止/上下文丢失/销毁
+      // 一律取消；非中止时只有会话级交互留下，普通前台卡照旧诚实收口。
+      if (survivesTurnEnd(m, { stopReason: event.stopReason, userStopped: event.userStopped === true })) {
+        return m;
+      }
+      return { ...m, answeredOptionId: CANCELLED_INTERACTION_OPTION_ID };
     }
     return m;
   });

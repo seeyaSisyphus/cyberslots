@@ -3055,6 +3055,23 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
       expect(hasInFlightTurn([turnEnd(1, 'end_turn')])).toBe(false);
       expect(shouldShowWorkingTail([turnEnd(1, 'end_turn')])).toBe(false);
     });
+
+    it('未绑号历史 user(turnId=0) 在已封口新回合之前不污染在途判据，落在流尾仍算在途', () => {
+      const trailingUnbound = [user(1), doneTool(1), turnEnd(1, 'end_turn'), user(0, 'steer-tail')];
+      expect(hasInFlightTurn(trailingUnbound)).toBe(true);
+
+      const closedAfterUnbound = [
+        user(1),
+        doneTool(1),
+        turnEnd(1, 'end_turn'),
+        user(0, 'steer-mid'),
+        user(2),
+        doneTool(2),
+        turnEnd(2, 'end_turn'),
+      ];
+      expect(hasInFlightTurn(closedAfterUnbound)).toBe(false);
+      expect(shouldShowWorkingTail(closedAfterUnbound)).toBe(false);
+    });
   });
 
   // ── 活动组流尾驻留（holdOpen）：工具间隙保持展开、永久后继单次封口。
