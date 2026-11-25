@@ -338,6 +338,7 @@ export class KapSubagentEvents {
         toolName: 'subagent',
         ...(p.model == null ? {} : { model: String(p.model) }),
         ...(rawName === TOWER_WORKER_PROFILE ? { agentType: rawName } : {}),
+        ...(spawnAccepted ? { ids: [id] } : {}),
         transcriptIds: [id],
         ...(spawnAccepted ? { isBackground: p.runInBackground === true || !adopt } : { isBackground: false }),
         emitFrame: false,
@@ -382,12 +383,18 @@ export class KapSubagentEvents {
         : type === 'subagent.failed'
           ? String(p.error ?? '')
           : '';
+    const settledSubagent = {
+      transcriptIds: [id],
+      ...(view.model === undefined ? {} : { model: view.model }),
+      ...(view.agentType === undefined ? {} : { agentType: view.agentType }),
+    };
     this.cardKernel.submit({
       kind: 'subagent.signal',
       phase: 'settled',
       toolCallId: view.toolCallId,
       turnId: view.turnId ?? turnId,
       status: terminal === 'failed' ? 'failed' : terminal === 'canceled' ? 'canceled' : 'completed',
+      ids: [],
       summary: summaryText || undefined,
       isBackground: false,
       receipt: false,
@@ -399,6 +406,7 @@ export class KapSubagentEvents {
       toolCallId: view.toolCallId,
       status: terminal,
       summaryText,
+      subagent: settledSubagent,
     });
     if (terminalFrame) this.host.emitFrame(terminalFrame);
   }
@@ -494,7 +502,7 @@ export class KapSubagentEvents {
       cancelText,
       forceEmit: false,
     });
-    for (const [, view] of this.subagents) {
+    for (const [id, view] of this.subagents) {
       if (view.cancelled) continue;
       view.cancelled = true;
       view.stream.close();
@@ -502,6 +510,11 @@ export class KapSubagentEvents {
         turnId: view.turnId ?? this.host.getTurnId(),
         toolCallId: view.toolCallId,
         cancelText,
+        subagent: {
+          transcriptIds: [id],
+          ...(view.model === undefined ? {} : { model: view.model }),
+          ...(view.agentType === undefined ? {} : { agentType: view.agentType }),
+        },
       });
       if (cancelFrame) this.host.emitFrame(cancelFrame);
     }

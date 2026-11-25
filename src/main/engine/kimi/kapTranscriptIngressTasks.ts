@@ -65,6 +65,28 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     if (view.spawned) this.flushBuffer(agentId);
   }
 
+  /** 根据子代理 id（child_agent_id，回落 task_id）定位所属 owner agent 与 task_id，供 WS `task.stop` 寻址。 */
+  public findTaskBySubagentId(subagentId: string): {
+    ownerAgentId: string;
+    taskId: string;
+    state: TranscriptTask['state'];
+  } | undefined {
+    let fallback: { ownerAgentId: string; taskId: string; state: TranscriptTask['state'] } | undefined;
+    for (const [ownerAgentId, proj] of this.agents) {
+      for (const [taskId, task] of proj.tasks) {
+        if (task.agentId === subagentId && task.kind === 'subagent') {
+          const match = { ownerAgentId, taskId, state: task.state };
+          if (!TERMINAL_TASK_STATES.has(task.state)) return match;
+          fallback ??= match;
+        } else if (taskId === subagentId) {
+          const match = { ownerAgentId, taskId, state: task.state };
+          fallback ??= match;
+        }
+      }
+    }
+    return fallback;
+  }
+
   protected override emitPromptTerminal(
     agentId: string,
     promptId: string,
@@ -827,6 +849,15 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     }
     if (level === 'info') return;
     if (level === 'warning') {
+      if (code === 'model.not_configured' && message) {
+        this.deps.notice(
+          this.l(
+            `当前会话所选模型「${message}」未配置或已失效，请切换模型或检查配置`,
+            `Configured model "${message}" is not configured or unavailable — switch model or check config`,
+          ),
+        );
+        return;
+      }
       if (message) this.deps.notice(message);
       return;
     }

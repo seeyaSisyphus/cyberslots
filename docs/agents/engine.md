@@ -26,7 +26,7 @@
 
 154. **子代理转录与增量过程流下发契约（强制，2026-09-17 收口）**：子会话（子代理）事件按 `properties.sessionID` 分发到**独立 listener**，角色登记、`<think>` 分流器等**有状态解析器必须按会话独立持有**，严禁与主会话共用（会导致转录恒空或文本串台）；part 的角色过滤只丢**确知 `user`** 的（未知角色 fail-open，宁可多画不得丢空），子会话终态以引擎自身 idle 信号为准（先冲刷尾段再释放订阅）。转录/过程流文本条目**一律不计大小全文**（数据层不得有任何内容刀口，2026-09-23 用户裁定删除全部截断常量）并走**尾沿节流 + 体积自适应窗口**下发（`@shared/subagentTranscript` 的 `createTailCoalescer`，窗口随当前正文长度自适应：每 64KB 涨一档、上限 2s；结构事件与终态 `flush`、卡销毁 `cancel`、`onFlush` 现场读回当前全文），严禁逐 delta 直发全文造成 O(n²) 放大（正文条目只存本次增量、全文由单份累积在收敛点物化）；结构事件须**先 flush 旧尾条再 push 新条目**。增量事件携带的进度行必须是**卡内当前真值**，严禁以空串占位（渲染层浅合并会把卡面实时行冲空）。
 
-158. **引擎原生 Goal 运行时替换（Live Edit）与编辑门禁契约（强制）**：Goal 在执行中途（`busy`/`inFlight`）的实时替换能力严格由引擎适配层 `supportsLiveGoalEdit`（单一真源，Codex 官方原生支持）结合会话能力快照 `capabilities.goalLiveEdit` 判定；支持的引擎在执行中直发 `setGoal` 立即替换目标（当前回合不打断跑完、下一续跑回合按新目标接力）、GoalBar 保留编辑入口；不支持的引擎（Kimi 替换连坐杀回合、Claude 延迟软模拟）在 `busy` 时必须严格隐藏 GoalBar 编辑按钮，发送时强制入 FIFO 队列等待，杜绝虚假交互与连坐杀回合；会话处于回退事务（`undoing`）时为防重置冲突一律强制入队。
+158. **引擎原生 Goal 运行时替换（Live Edit）与编辑门禁契约（强制）**：Goal 在执行中途（`busy`/`inFlight`）的实时替换能力严格由引擎适配层 `supportsLiveGoalEdit`（单一真源；codex 与 kimi 均与活跃回合正交）结合会话能力快照 `capabilities.goalLiveEdit` 判定；支持的引擎在执行中直发 `setGoal` 立即替换目标（当前回合不打断跑完、下一续跑回合按新目标接力）、GoalBar 保留编辑入口；不支持的引擎（Claude 延迟软模拟）在 `busy` 时必须严格隐藏 GoalBar 编辑按钮，发送时强制入 FIFO 队列等待，杜绝虚假交互；会话处于回退事务（`undoing`）时为防重置冲突一律强制入队。
 
 169. **移动端用户消息 sent as goal 底部对齐与跨端同构契约（强制）**：目标模式提交消息（`sentAsGoal: true`）的标注指示条双端必须保持严格同构的视觉层级与交互心智 —— 严禁将指示条作为小字内嵌在提问气泡内容顶部（杜绝污染正文阅读与破坏长按手势选区），必须与桌面端（`MessageItem.tsx`）保持一致收敛于气泡卡片外层正下方右侧（`mt-1 flex items-center justify-end gap-1 pr-1 text-[11px] text-ink-faint`）；必须前置挂载 `<Target size={10} />` 专属目标图标，文本全量接入多语言字典（`t('sentAsGoal')`：中文「已作为 Goal 发送」、英文「Sent as goal」），严禁硬编码英文死字符串。
 

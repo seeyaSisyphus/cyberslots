@@ -671,6 +671,18 @@ describe('KapTranscriptIngress goal / retry / compaction / notice', () => {
       retryable: true,
     });
     expect(h.notices).toEqual(['Heads up']);
+
+    h.ingress.onConversationFrame({
+      type: 'notice',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: NOW,
+      level: 'warning',
+      title: 'legacy-alias',
+      code: 'model.not_configured',
+    });
+    expect(h.notices).toHaveLength(2);
+    expect(h.notices[1]).toContain('legacy-alias');
   });
 });
 

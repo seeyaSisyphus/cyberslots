@@ -166,10 +166,38 @@ describe('kapCommon mapKapNotice（契约 496：整码枚举，禁止前缀/子�
 
   it('整码表白名单只含已核实码（新增未核实 code 必须改这里并说明来源）', () => {
     expect(Object.keys(KAP_ERROR_META).sort()).toEqual([
+      'context.overflow',
       'model.not_configured',
+      'provider.api_error',
+      'provider.auth_error',
+      'provider.connection_error',
+      'provider.filtered',
       'provider.overloaded',
       'provider.rate_limit',
       'provider.timeout',
     ]);
+  });
+
+  it('2.7.3 已核实新增码归类：provider.filtered 非瞬时、context.overflow 瞬时', () => {
+    expect(mapKapNotice({ code: 'provider.filtered' })).toEqual({
+      source: 'provider',
+      transient: false,
+      quotaExhausted: false,
+    });
+    expect(mapKapNotice({ code: 'provider.auth_error' })).toEqual({
+      source: 'provider',
+      transient: false,
+      quotaExhausted: false,
+    });
+    expect(mapKapNotice({ code: 'provider.connection_error' })).toEqual({
+      source: 'provider',
+      transient: true,
+      quotaExhausted: false,
+    });
+    expect(mapKapNotice({ code: 'context.overflow' })).toEqual({
+      source: 'provider',
+      transient: true,
+      quotaExhausted: false,
+    });
   });
 });

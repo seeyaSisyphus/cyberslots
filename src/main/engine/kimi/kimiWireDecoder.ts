@@ -363,6 +363,8 @@ export function decodeKapSubagentSpawnFrame(input: {
     subagent: {
       ...(input.model == null ? {} : { model: String(input.model) }),
       ...(input.rawName === TOWER_WORKER_PROFILE ? { agentType: input.rawName } : {}),
+      // 运行中成员 id 列表：UI（ExecTranscriptModalHost / TurnParts）凭 subagent.ids 显示单停按钮并调 cancelSubagent。
+      ...(input.accepted ? { ids: [input.childAgentId] } : {}),
       transcriptIds: [input.childAgentId],
     },
     background: input.accepted ? (input.runInBackground === true || !input.adopt ? true : undefined) : false,
@@ -407,9 +409,11 @@ export function decodeKapSubagentTerminalFrame(input: {
   toolCallId: string;
   status: ToolCallStatus;
   summaryText?: string;
+  subagent?: { model?: string; agentType?: string; transcriptIds?: string[] };
 }): CanonicalToolUpsertFrame | undefined {
   if (!input.toolCallId.trim()) return undefined;
   const content = buildToolContent({
+    ...(input.subagent === undefined ? {} : { subagent: input.subagent }),
     text: input.summaryText ? input.summaryText : undefined,
     receipt: false,
     background: false,
@@ -444,9 +448,11 @@ export function decodeKapSubagentCancelFrame(input: {
   turnId: number;
   toolCallId: string;
   cancelText: string;
+  subagent?: { model?: string; agentType?: string; transcriptIds?: string[] };
 }): CanonicalToolUpsertFrame | undefined {
   if (!input.toolCallId.trim()) return undefined;
   const content = buildToolContent({
+    ...(input.subagent === undefined ? {} : { subagent: input.subagent }),
     background: false,
     text: input.cancelText,
   });

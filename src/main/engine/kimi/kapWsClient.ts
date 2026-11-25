@@ -3,6 +3,7 @@
  * 全局事件路由与 Conversation v1 / feed / task 帧分发（kimi-code 2.7.2 / KAP 1.0）。
  */
 
+import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 
 import type { KimiCatalogModel } from '@shared/types';
@@ -105,6 +106,14 @@ export class KapWsClient {
   private transcriptTick: NodeJS.Timeout | undefined;
   private readonly globalRefresh: KapRefreshDebouncer;
   readonly globalDialectCensus: DialectCensusTracker;
+  private readonly pendingControlRequests = new Map<
+    string,
+    {
+      resolve: (frame: KapControlResponseFrame) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
 
   constructor(
     private readonly host: KapWsClientHost,
@@ -145,6 +154,7 @@ export class KapWsClient {
 
   closeSocket(): void {
     this.clearInboundWatchdog();
+    this.rejectPendingControlRequests('KAP WebSocket closed');
     if (this.reconnectTimer !== undefined) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -155,6 +165,38 @@ export class KapWsClient {
       ws?.close();
     } catch {
       /* already closed */
+    }
+  }
+
+  /** 发送 WS 控制请求并等待匹配 `request_id` 的 `response` 帧（如 `task.stop`）。 */
+  sendControlRequest(payload: Json, timeoutMs = 15_000): Promise<KapControlResponseFrame> {
+    const ws = this.ws;
+    if (this.host.isDisposed() || this.terminatedByEngine || !ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(new Error('KAP WebSocket is not open'));
+    }
+    const requestId = randomUUID();
+    return new Promise<KapControlResponseFrame>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingControlRequests.delete(requestId);
+        reject(new Error(`KAP WS request timed out: ${String(payload.type ?? 'unknown')}`));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingControlRequests.set(requestId, { resolve, reject, timer });
+      try {
+        ws.send(JSON.stringify({ ...payload, request_id: requestId }));
+      } catch (err) {
+        this.pendingControlRequests.delete(requestId);
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  private rejectPendingControlRequests(reason: string): void {
+    for (const [id, entry] of this.pendingControlRequests) {
+      this.pendingControlRequests.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
     }
   }
 
@@ -314,6 +356,7 @@ export class KapWsClient {
       ws.on('close', () => {
         if (this.ws !== ws) return;
         this.clearInboundWatchdog();
+        this.rejectPendingControlRequests('KAP WebSocket closed');
         if (!settled) finish(new Error('KAP WebSocket closed before subscribe handshake'));
         this.ws = undefined;
         this.host.resetSubscriptions();
@@ -462,6 +505,13 @@ export class KapWsClient {
         this.wire = selectKapWire({ meta: this.lastMeta, legacyHello: true, gen: this.wireGen });
       } else {
         this.upgradeWire();
+      }
+      const pending = this.pendingControlRequests.get(msg.request_id);
+      if (pending) {
+        this.pendingControlRequests.delete(msg.request_id);
+        clearTimeout(pending.timer);
+        pending.resolve(msg);
+        return;
       }
       this.host.onControlResponse(msg);
       return;

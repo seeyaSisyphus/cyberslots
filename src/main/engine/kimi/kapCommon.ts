@@ -95,12 +95,17 @@ export function mimeOf(path: string): string {
 
 export type KapNoticeSource = 'provider' | 'engine' | 'client';
 
-/** 协议错误码整码表（契约 496）：只收录已核实码；禁止前缀/子串推导；未登记码回落 engine/非瞬时/非配额，调用侧按本表记 unknown-error-code。 */
+/** 协议错误码整码表（契约 496）：只收录已核实码（来自 kimi-code `llm-adapter/protocol/errors.ts` 与 `profile/errors.ts`）；禁止前缀/子串推导；未登记码回落 engine/非瞬时/非配额，调用侧按本表记 unknown-error-code。 */
 export const KAP_ERROR_META: Readonly<Record<string, { source: KapNoticeSource; transient?: boolean; quota?: boolean }>> = {
   'model.not_configured': { source: 'engine' },
+  'provider.api_error': { source: 'provider' },
+  'provider.auth_error': { source: 'provider', transient: false },
+  'provider.connection_error': { source: 'provider', transient: true },
+  'provider.filtered': { source: 'provider', transient: false },
   'provider.rate_limit': { source: 'provider', transient: true },
   'provider.timeout': { source: 'provider', transient: true },
   'provider.overloaded': { source: 'provider', transient: true },
+  'context.overflow': { source: 'provider', transient: true },
 };
 
 /** notice/error 归一：显式字段优先，其次整码表，最后安全默认（绝不猜）。 */
