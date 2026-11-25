@@ -614,6 +614,8 @@
 - 定向 `npx vitest run mobile/src/pages/RacePage.test.tsx` → **38 例全绿**，新增三组用例：剔除按钮与状态同处 `ml-auto` 右侧簇（且该簇内不含型号名节点）、中止首次点击不触发 `stopRace` 且 3s 后自动复位、二次点击才调用 `stopRace`、打断态「继续」单次直通；
 - 契约 203 能红自检：改坏右侧簇断言与武装态文案，对应用例精准转红，还原后全绿；
 - `npm run typecheck` node / web / mobile / tests 四配置 0 错误；改动文件 `oxlint` 零违规；`scope-guard` 全部改动在允许面内；按契约 417 **未跑全量**。
+
+**后续修订（2026-11-26）**：单角色停止不再「保持即时生效」—— 执行者 / 审计员 / 裁判 / AI 初审 / 选手的停止钮已双端统一为 3 秒武装原地确认，契约 516 已改写为「停止类动作必须原地二段确认」，详见本文件末「赛马单角色/环节停止二段原地确认」小节。整场中止的二段确认与打断态「继续」单次直通不变。
 ## 赛马角色配置面双端收口 · 执行者 dsh 模式建会话前可调（2026-11-05 追加，契约 261 / 350 / 518）
 
 **用户诉求**：先问「赛马里调整角色为何不是复用的新建赛马时角色选择器组件？双端都是」，随后指出「我 builder 都没开始呢，应该可以调整 dsh 模式的啊」。
@@ -1105,5 +1107,25 @@
 **待用户实测**：更新手机端后重开同一场赛马（agy 选手）的「执行过程」抽屉 —— 顶部提示应为图标对齐首行、两段文字居中整列换行（不再左右分栏）；kimi 选手仍只显示一段主文案、不多出空行。
 
 **行为口诀**：**「同一句提示的多段披露住在同一个文本列里上下排 —— 各占一个 flex 槽位就会各自折行成两列；窗口算不出来就如实说裁了，不猜」**。
+
+## 赛马单角色/环节停止二段原地确认（双端统一 3 秒武装 · 执行者/审计/裁判/选手/初审全覆盖）（2026-11-26 追加，契约 516 改写）
+
+**用户诉求**：用户报「**赛马里点击某个环节暂停，需要二次原地确认，现在中止执行者点击一次就终止了**」。
+
+**判据：交互入口覆盖遗漏（功能设计遗漏收口，非纯代码 bug）** —— 二段确认此前只规划了**三条**入口：移动端顶栏整场中止、剔除（`EliminateButton` / `RaceStageReview` 的 `EliminateLaneButton`）、手机端审计人工放行（契约 74/516/517 明写「单角色停止保持即时生效」）。但用户视角里「停掉某个环节的执行者回合」与「整场中止」是同一类破坏性动作 —— 两者都不可撤销地丢弃在飞回合的产出，也都会让阶段链停在半途。同一交互（停止）只在整场粒度上有误触闸门、在角色粒度上裸奔，属「一条交互只规划了其中一条入口」的设计遗漏；契约 516 原文把 `stopRole` 显式排除在确认之外，也是这条遗漏的书面固化。
+
+**落地**：
+- **① 桌面 `RaceStopButton`（新建 `src/renderer/src/components/race/RaceStopButton.tsx`）** —— 只保留一个武装态：首次点击原地展开为 `■ 确认停止？`（`border-err` / `bg-err/10` / `text-err`），二次点击才 `onConfirm()`；`3s` 超时、`resetKey`（角色会话 / `raceId`）变化、`busy` 或 `disabled` 自动复位。`busy` 时显示 `BrandSpinner`，`idleLabel` 有值的面板等待态渲染为带文字的胶囊（无值即纯图标），`onClick` 统一 `stopPropagation` 防冒泡触发放大/打开会话。
+- **② 桌面接线** —— `RaceLane.tsx` 泳道头停止钮换成 `RaceStopButton`（`resetKey={sessionId}`），并新增 `stopTitle` 透传：选手/裁判沿用 `raceLaneStopTitle`，执行者传 `raceStopBuilderTitle`；`RaceView.tsx` 独立 `AuditCard` 头部传 `raceStopAuditorTitle`、`BuilderSection` 执行者泳道传 `raceStopBuilderTitle`；`JudgePanel.tsx` 裁判工作态卡（`idleLabel={t('raceCancel')}`）与裁判泳道传 `raceStopJudgeTitle`。各环节不再共用「中止该选手」这一句话术。
+- **③ 手机 `StopRoleButton`（`mobile/src/components/RaceStageReview.tsx` 导出）** —— 同款 3 秒武装（红底 `确认停止？`），`shape` 支持 `rounded-lg` / `rounded-full` 以适配卡内与抽屉头两处形态，`resetKey` / `disabled` 复位，武装态点击同样 `stopPropagation`，绝不冒泡触达整卡的「打开执行过程」。
+- **④ 手机接线** —— `MobileRaceRoleCard`（执行者 / 审计员 / 裁判 / 初审 / 选手共用一张卡）的停止位由 `RoleActionButton` 换成 `StopRoleButton`（`resetKey={race.id}:{role}`），手机端赛马页面各角色卡因此全部获得二段确认；执行过程抽屉头 `RaceLaneSheet.tsx` 复用同一组件（`rounded-full`）。
+- **⑤ i18n（契约 206）** —— 桌面 `src/renderer/src/i18n/domains/race.ts` 新增 `raceStopBuilderTitle` / `raceStopAuditorTitle` / `raceStopRoleArmed`（`确认停止？`）/ `raceStopRoleArmedTitle`（`再次点击确认停止当前回合`）；手机 `mobile/src/i18n` 的 `types` / `zh` / `en` 新增 `raceStopRoleArmed`。
+- **⑥ 不变** —— 停止命令本身仍是「只中止该角色在飞回合」（`stopRole`，与整场 `cancel` 严格区分，契约 74 的解耦保持不变）；停止后仍由错误横幅「↻ 重试当前阶段」或泳道「重试」续跑；移动端顶栏整场中止的既有 3 秒武装、打断态「继续」与「重试」的单次直通、剔除与人工放行的既有确认档位全部不动。
+
+**验证**：`npx vitest run src/renderer/src/components/race/RaceLane.test.tsx src/renderer/src/components/race/RaceView.auditCard.test.tsx src/renderer/src/components/race/JudgePanel.preJudge.test.tsx mobile/src/components/RaceLaneSheet.test.tsx` → **4 文件 / 89 例全绿**（锚点：执行者/审计/裁判泳道与审计卡首次点击只武装、3 秒自动复位、切换会话复位、二次点击才 `cancelSession`、手机抽屉头首次点击不 `stopRole` 且不打开整卡）；`npx vitest run mobile/src/pages/RacePage.test.tsx -t "停止此角色|顶栏中止|整卡打开"` → **6 例通过**；`npm run typecheck` 四段（node / web / mobile / tests，含全链静态门禁）exit 0。按契约 417 **未跑全量**。
+
+**待用户实测**：① 桌面端赛马执行/审计/裁判环节点一次 `■` —— 执行者应继续跑、按钮原地变红「■ 确认停止？」，3 秒不点自动恢复原样；② 3 秒内点第二次才真正中止该回合（不误触整场中止）；③ 手机端角色卡与「执行过程」抽屉头的停止钮同款二段确认，首次点击不打开抽屉；④ 武装态下切换角色卡 / 换场次应自动复位。
+
+**行为口诀**：**「停止不是点击即执行 —— 先原地武装，3 秒内二次确认才真的停；超时、换目标、在途都自动撤回，整场与单角色一个心智」**。
 
 > [← 返回总览](../index.md)

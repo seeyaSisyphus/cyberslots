@@ -21,7 +21,7 @@ import {
   type TestRaceGroupOverrides,
 } from '../../../../../test/raceViewModelFixture';
 
-import { AuditCard } from './RaceView';
+import { AuditCard, BuilderSection } from './RaceView';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 
@@ -147,15 +147,23 @@ describe('AuditCard · 审计中实时进展', () => {
     expect(scrollArea?.className).not.toContain('border-line');
     expect(scrollArea?.className).not.toContain('bg-bg-panel');
 
-    // 顶部标题行挂载运行态指示与中止按钮
+    // 顶部标题行挂载运行态指示与二段确认中止按钮
     expect(c.textContent).toContain('进行中');
     const stopBtn = c.querySelector('svg.lucide-square')?.closest('button');
     expect(stopBtn).not.toBeNull();
     const cancelSpy = vi.spyOn(useChatStore.getState(), 'cancelSession').mockImplementation(vi.fn());
+    // 首次点击进入原地确认态，不直接中止
+    await act(async () => {
+      stopBtn?.click();
+    });
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(stopBtn?.textContent).toContain('确认停止？');
+    // 二次点击才调用 cancelSession
     await act(async () => {
       stopBtn?.click();
     });
     expect(cancelSpy).toHaveBeenCalledWith(AUDITOR_SID);
+    cancelSpy.mockRestore();
   });
 
   it('审计进行中：顶部标题行提供 ⤢ 放大入口，打开 LaneZoom 实时流弹窗（无轨迹页签与顶部重复 header）', async () => {
@@ -614,5 +622,137 @@ describe('AuditCard · 审计走针口径', () => {
     expect(c.textContent).toContain('进行中');
     expect(c.textContent).not.toContain('已停止');
     expect(c.querySelector('svg.lucide-square')).not.toBeNull();
+  });
+
+  it('审计卡头按钮遵循「追加指令 → 调整角色 → 停止/重试 → 放大」统一顺序', async () => {
+    const isBefore = (a: Element | null, b: Element | null): boolean =>
+      Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+    const AUDITOR = 'sess-auditor-order';
+    const runningVm = makeTestRaceViewModel(
+      {
+        id: 'r-order',
+        stage: 'auditing',
+        roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
+        sessions: { auditor: AUDITOR },
+        delivered: false,
+      },
+      {},
+      { sessionStatuses: { auditor: 'running' } },
+    );
+    useChatStore.setState({
+      sessions: [
+        {
+          id: AUDITOR, engine: 'kimi', title: '独立审计', cwd: 'D:/repo', chatMode: 'work',
+          modelId: 'k3-256k', permissionMode: 'default', planMode: true, status: 'running',
+          createdAt: 1, updatedAt: 1, pinned: false, raceId: 'r-order',
+        },
+      ],
+      ui: { [AUDITOR]: { hydrated: true, messages: [] } },
+    } as never);
+
+    const runningCard = await mount(<AuditCard race={runningVm} layout="dock" />);
+    const steerBtn = runningCard.querySelector('button[aria-label="追加指令"]');
+    const tuneBtn = runningCard.querySelector('button[aria-label="调整角色"]');
+    const stopBtn = runningCard.querySelector('svg.lucide-square')?.closest('button') ?? null;
+    const zoomBtn = runningCard.querySelector('svg.lucide-maximize2')?.closest('button') ?? null;
+    expect(isBefore(steerBtn, tuneBtn)).toBe(true);
+    expect(isBefore(tuneBtn, stopBtn)).toBe(true);
+    expect(isBefore(stopBtn, zoomBtn)).toBe(true);
+
+    const stoppedVm = makeTestRaceViewModel(
+      {
+        id: 'r-order',
+        stage: 'auditing',
+        roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
+        sessions: { auditor: AUDITOR },
+        delivered: false,
+      },
+      {},
+      { sessionStatuses: { auditor: 'idle' } },
+    );
+    useChatStore.setState({
+      sessions: [
+        {
+          id: AUDITOR, engine: 'kimi', title: '独立审计', cwd: 'D:/repo', chatMode: 'work',
+          modelId: 'k3-256k', permissionMode: 'default', planMode: true, status: 'idle',
+          createdAt: 1, updatedAt: 1, pinned: false, raceId: 'r-order',
+        },
+      ],
+      ui: {
+        [AUDITOR]: {
+          hydrated: true,
+          messages: [{ kind: 'turn_end', id: 'e1', turnId: 1, stopReason: 'cancelled', createdAt: 5 }],
+        },
+      },
+    } as never);
+
+    const stoppedCard = await mount(<AuditCard race={stoppedVm} layout="dock" />);
+    const stoppedTune = stoppedCard.querySelector('button[aria-label="调整角色"]');
+    const retryBtn = stoppedCard.querySelector('svg.lucide-rotate-ccw')?.closest('button') ?? null;
+    const stoppedZoom = stoppedCard.querySelector('svg.lucide-maximize2')?.closest('button') ?? null;
+    expect(isBefore(stoppedTune, retryBtn)).toBe(true);
+    expect(isBefore(retryBtn, stoppedZoom)).toBe(true);
+  });
+
+  it('执行阶段 BuilderSection 中止执行者需要二段原地确认（首次武装、3秒自动复位、二次确认才调用 cancelSession）', async () => {
+    vi.useFakeTimers();
+    const BUILDER_SID = 'sess-builder-confirm';
+    const vm = makeTestRaceViewModel(
+      {
+        id: 'r-builder-confirm',
+        stage: 'building',
+        roles: { builder: { engine: 'codex', modelId: 'gpt-5' } },
+        sessions: { builder: BUILDER_SID },
+        delivered: false,
+      },
+      {},
+      { sessionStatuses: { builder: 'running' } },
+    );
+    useChatStore.setState({
+      sessions: [
+        {
+          id: BUILDER_SID, engine: 'codex', title: '执行者', cwd: 'D:/repo', chatMode: 'work',
+          modelId: 'gpt-5', permissionMode: 'default', planMode: false, status: 'running',
+          createdAt: 1, updatedAt: 1, pinned: false, raceId: 'r-builder-confirm',
+        },
+      ],
+      ui: { [BUILDER_SID]: { hydrated: true, messages: [] } },
+    } as never);
+
+    const cancelSpy = vi.spyOn(useChatStore.getState(), 'cancelSession').mockImplementation(vi.fn());
+    try {
+      const c = await mount(<BuilderSection race={vm} />);
+      const stopBtn = c.querySelector('svg.lucide-square')?.closest('button') as HTMLButtonElement | null;
+      expect(stopBtn).not.toBeNull();
+      expect(stopBtn?.getAttribute('aria-label')).toContain('中止执行者');
+
+      // 首次点击进入武装态，不调用 cancelSession
+      await act(async () => {
+        stopBtn?.click();
+      });
+      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(stopBtn?.textContent).toContain('确认停止？');
+
+      // 3 秒未确认自动复位
+      await act(async () => {
+        vi.advanceTimersByTime(3100);
+      });
+      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(stopBtn?.textContent).not.toContain('确认停止？');
+
+      // 再次点击武装并在 3 秒内二次点击才调用 cancelSession
+      await act(async () => {
+        stopBtn?.click();
+      });
+      expect(stopBtn?.textContent).toContain('确认停止？');
+      await act(async () => {
+        stopBtn?.click();
+      });
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(cancelSpy).toHaveBeenCalledWith(BUILDER_SID);
+    } finally {
+      cancelSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

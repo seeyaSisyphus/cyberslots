@@ -409,4 +409,34 @@ describe('JudgePanel · 方案一结构收敛（单主轴聚焦 + 参考条）',
     expect(container.textContent).toContain('AI 自动采纳：以 A 为准，结合其余');
     expect(container.textContent).toContain('裁判思考输出中');
   });
+
+  it('裁判工作中停止按钮支持二段原地确认（首次武装、3秒内二次点击才调用 cancelSession）', async () => {
+    const race = makeRace({
+      preJudgeMode: 'auto',
+      preJudgeRecommendation: REC,
+      adopt: { strategy: 'preferA' },
+      sessions: { racerA: 'sess-a', racerB: 'sess-b', judge: 'sess-judge' },
+    });
+    const cancelSpy = vi.spyOn(useChatStore.getState(), 'cancelSession').mockImplementation(vi.fn());
+    try {
+      await act(async () => {
+        root.render(<JudgePanel race={race} />);
+      });
+      const stopBtn = container.querySelector('svg.lucide-square')?.closest('button') as HTMLButtonElement | null;
+      expect(stopBtn).not.toBeNull();
+      await act(async () => {
+        stopBtn?.click();
+      });
+      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(stopBtn?.textContent).toContain('确认停止？');
+
+      await act(async () => {
+        stopBtn?.click();
+      });
+      expect(cancelSpy).toHaveBeenCalledTimes(1);
+      expect(cancelSpy).toHaveBeenCalledWith('sess-judge');
+    } finally {
+      cancelSpy.mockRestore();
+    }
+  });
 });

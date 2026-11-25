@@ -5,10 +5,10 @@
  *   ④c 批注 → 裁判修订（v+1）→ 定稿交给 Builder。
  */
 
-import { Check, ChevronDown, Maximize2, PenLine, Square, X } from 'lucide-react';
+import { Check, ChevronDown, Maximize2, PenLine, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 
-import { BrandHero, BrandSpinner } from '../brand';
+import { BrandHero } from '../brand';
 
 import type { RaceAdoptStrategy, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
@@ -28,6 +28,7 @@ import { SpanElapsed } from './StageElapsed';
 import MdLink from '../MdLink';
 import { MdRender } from '../MdRender';
 import { Tip } from '../Tip';
+import RaceStopButton from './RaceStopButton';
 import TuneEntryButton from './TuneEntryButton';
 
 const LETTER: Record<RacerRole, 'A' | 'B' | 'C'> = { racerA: 'A', racerB: 'B', racerC: 'C' };
@@ -624,16 +625,13 @@ function Working({
             </Tip>
           )}
           {onStop && (
-            <Tip content={cancelling ? t('stopping') : t('raceStopJudgeTitle')}>
-              <button
-                type="button"
-                disabled={cancelling}
-                onClick={onStop}
-                className="flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[12px] text-ink-faint transition hover:border-err hover:text-err disabled:opacity-40"
-              >
-                {cancelling ? <BrandSpinner size={11} color="var(--accent)" /> : <Square size={10} fill="currentColor" />} {t('raceCancel')}
-              </button>
-            </Tip>
+            <RaceStopButton
+              title={t('raceStopJudgeTitle')}
+              idleLabel={t('raceCancel')}
+              busy={cancelling}
+              resetKey={race.id}
+              onConfirm={onStop}
+            />
           )}
         </div>
       </div>
@@ -654,6 +652,7 @@ function Working({
         headerTag={headerTag}
         headerExtra={headerExtra}
         onStop={onStop}
+        stopTitle={t('raceStopJudgeTitle')}
         onTune={race.interrupted ? undefined : openTune}
         onZoom={() => setZoomLane(true)}
       />
