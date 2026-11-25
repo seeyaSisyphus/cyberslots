@@ -168,9 +168,9 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
       'WIRE_BG_OK and finish. Do not call any other tools.',
     promptByEngine: Object.freeze({
       antigravity:
-        'Call run_command exactly once with CommandLine `read -p "Continue? [y/N] " answer; echo WIRE_BG_DONE` and ' +
-        'WaitMsBeforeAsync set to 5000. The command will wait for input and should become a background task. ' +
-        'Do not call manage_task and do not wait for completion. Then reply WIRE_BG_OK.',
+        'Call run_command exactly once with CommandLine `sleep 15 && echo WIRE_BG_DONE`, ' +
+        'WaitMsBeforeAsync set to 500, and IsDaemon set to true. Do not call manage_task and do not wait for completion. ' +
+        'Then reply WIRE_BG_OK.',
       opencode:
         'Use the `task` tool with `background: true` to delegate this task to a subagent: ' +
         'run `sleep 5; echo WIRE_BG_DONE` and report done. Do not wait for it to finish. ' +

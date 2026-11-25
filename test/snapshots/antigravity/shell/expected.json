@@ -8,6 +8,7 @@
     "turn.started",
     "commands.update",
     "session.meta",
+    "thinking.delta",
     "tool.upsert",
     "permission.request",
     "permission.resolved",
@@ -21,17 +22,13 @@
     },
     {
       "available": [
-        "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
-        "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6-thinking",
         "gpt-oss-120b-medium"
       ],
-      "current": "gemini-4-neon",
+      "current": "gemini-4-hydrogen",
       "type": "models.update"
     },
     {
@@ -42,7 +39,7 @@
         "xhigh"
       ],
       "current": "high",
-      "model": "gemini-4-neon",
+      "model": "gemini-4-hydrogen",
       "type": "thinking.update"
     },
     {
@@ -57,14 +54,10 @@
     },
     {
       "available": [
-        "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
-        "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6-thinking",
         "gpt-oss-120b-medium"
       ],
       "current": "gemini-3.8-flash",
@@ -110,14 +103,10 @@
     },
     {
       "available": [
-        "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
-        "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6-thinking",
         "gpt-oss-120b-medium"
       ],
       "current": "gemini-3.8-flash",
@@ -145,14 +134,10 @@
     },
     {
       "available": [
-        "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
-        "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6-thinking",
         "gpt-oss-120b-medium"
       ],
       "current": "gemini-3.8-flash",
@@ -177,6 +162,10 @@
       "current": "default",
       "planMode": false,
       "type": "modes.update"
+    },
+    {
+      "count": 24,
+      "type": "commands.update"
     },
     {
       "count": 24,
@@ -192,19 +181,20 @@
       "used": 0
     },
     {
-      "count": 24,
-      "type": "commands.update"
-    },
-    {
       "patch": {
-        "title": "<text:length=30>"
+        "title": "<text:length=35>"
       },
       "type": "session.meta"
     },
     {
+      "text": "<text:length=45>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
       "size": 1048576,
       "type": "usage.update",
-      "used": 14714
+      "used": 16037
     },
     {
       "command": "<text:length=18>",
@@ -270,19 +260,19 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=70><text:length=3>",
+      "text": "<text:length=41><text:length=4>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 14857
+      "used": 16175
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 14857
+      "used": 16175
     },
     {
       "backgroundPending": false,
@@ -295,18 +285,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 12503,
+            "cachedInputTokens": 13569,
             "calls": 2,
-            "inputTokens": 29359,
-            "outputTokens": 212
+            "inputTokens": 31747,
+            "outputTokens": 465
           }
         ],
-        "cachedInputTokens": 12503,
+        "cachedInputTokens": 13569,
         "contextMax": 1048576,
-        "contextUsed": 14857,
-        "inputTokens": 29359,
-        "outputTokens": 212,
-        "totalTokens": 29571
+        "contextUsed": 16175,
+        "inputTokens": 31747,
+        "outputTokens": 465,
+        "totalTokens": 32212
       }
     },
     {
@@ -315,6 +305,12 @@
     }
   ],
   "messages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=45>",
+      "turnId": 1
+    },
     {
       "command": "<text:length=18>",
       "exitCode": 0,
@@ -337,7 +333,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=70><text:length=3>",
+      "text": "<text:length=41><text:length=4>",
       "turnId": 1
     },
     {
@@ -353,22 +349,28 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 12503,
+            "cachedInputTokens": 13569,
             "calls": 2,
-            "inputTokens": 29359,
-            "outputTokens": 212
+            "inputTokens": 31747,
+            "outputTokens": 465
           }
         ],
-        "cachedInputTokens": 12503,
+        "cachedInputTokens": 13569,
         "contextMax": 1048576,
-        "contextUsed": 14857,
-        "inputTokens": 29359,
-        "outputTokens": 212,
-        "totalTokens": 29571
+        "contextUsed": 16175,
+        "inputTokens": 31747,
+        "outputTokens": 465,
+        "totalTokens": 32212
       }
     }
   ],
   "remoteMessages": [
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=45>",
+      "turnId": 1
+    },
     {
       "command": "<text:length=18>",
       "detail": "<text:length=138>",
@@ -391,7 +393,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=70><text:length=3>",
+      "text": "<text:length=41><text:length=4>",
       "turnId": 1
     },
     {
@@ -488,13 +490,13 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 22,
+        "proc:in": 23,
         "proc:out": 7
       },
       "in": {
         "result": 6,
         "session/request_permission": 1,
-        "session/update": 15
+        "session/update": 16
       },
       "out": {
         "initialize": 1,
@@ -505,10 +507,10 @@
         "session/set_config_option": 1,
         "session/set_model": 1
       },
-      "total": 29
+      "total": 30
     },
     "replayed": {
-      "frames": 22,
+      "frames": 23,
       "inbound": 7,
       "unmatched": []
     }

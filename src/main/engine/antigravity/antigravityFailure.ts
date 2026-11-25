@@ -4,7 +4,12 @@ import { join } from 'node:path';
 
 import { L } from '../../i18n';
 import { antigravityDiagnostic } from './antigravityProtocol';
-import { isAntigravityGenericResourceExhausted, isAntigravityModelUnavailableDetail } from './antigravityTurnError';
+import {
+  isAntigravityGenericResourceExhausted,
+  isAntigravityModelUnavailableDetail,
+  isAntigravityPrepaidBalanceDetail,
+  isAntigravityTransientCapacityDetail,
+} from './antigravityTurnError';
 
 const TERMINAL_FAILURE_PATTERN =
   /(?:^|\n)\s*(?:⚠?\s*(?:Agent execution terminated due to error\.|NOT_FOUND \(code 404\): Requested entity was not found\.)|⚠\s+(?:agent executor error|failed to construct executor):[^\n]+)\s*$/i;
@@ -129,8 +134,12 @@ function classifyAntigravityGrpcDetail(
     return buildLocationFailure(raw, detectedLocation ?? extractDetectedLocation(contextText ?? raw));
   }
   const detail = antigravityDiagnostic(raw);
-  if (isAntigravityGenericResourceExhausted(detail)) return { kind: 'transient', detail };
-  if (/RESOURCE_EXHAUSTED|quota|usage limit/i.test(detail)) return { kind: 'quota', detail };
+  if (isAntigravityGenericResourceExhausted(detail) || isAntigravityTransientCapacityDetail(detail)) {
+    return { kind: 'transient', detail };
+  }
+  if (/RESOURCE_EXHAUSTED|quota|usage limit/i.test(detail) || isAntigravityPrepaidBalanceDetail(detail)) {
+    return { kind: 'quota', detail };
+  }
   if (OAUTH_TOKEN_EXPIRED_RE.test(detail) && !AUTH_REVOKED_RE.test(contextText ?? detail)) {
     return { kind: 'token-expired', detail };
   }

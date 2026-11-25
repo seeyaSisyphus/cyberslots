@@ -1789,4 +1789,50 @@ describe('AntigravityAdapter · run_workflow 聚合卡', () => {
     expect(of(h.events, 'background.task.settled')).toHaveLength(settledBefore);
     expect(latestWorkflow(h.events)?.status).toBe('in_progress');
   });
+
+  it('agy >= 1.5.16 子代理复合 <childUuid>:<callId> 权限与提问转发可应答且不污染父工具卡列表', async () => {
+    const childId = '26d92c99-36d6-4622-8e4b-69bc15e64c32';
+    const childCmdCall = `${childId}:call_cmd_1`;
+    const childAskCall = `${childId}:call_ask_1`;
+    const h = harness({
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'parent-sub-1', name: 'invoke_subagent', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'check', Role: 'Tester', TypeName: 'self' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'parent-sub-1', name: 'invoke_subagent', status: 'completed', rawOutput: { conversationId: '${childId}' } });
+        update({ sessionUpdate: 'tool_call', toolCallId: '${childCmdCall}', name: 'run_command', kind: 'execute', title: 'echo CHILD_OK', status: 'pending', rawInput: { CommandLine: 'echo CHILD_OK' } });
+        send({ jsonrpc: '2.0', id: 701, method: 'session/request_permission', params: { sessionId: state.sessionId, toolCall: { toolCallId: '${childCmdCall}', title: 'echo CHILD_OK', rawInput: { CommandLine: 'echo CHILD_OK' } }, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'deny', name: 'Deny', kind: 'reject_once' }] } });
+      `,
+      responseHandler: `
+        if (message.id === 701 && message.result) {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: '${childCmdCall}', name: 'run_command', kind: 'execute', title: 'echo CHILD_OK', status: 'completed', rawOutput: { output: 'CHILD_OK\\n', exitCode: 0 } });
+          update({ sessionUpdate: 'tool_call', toolCallId: '${childAskCall}', name: 'ask_question', kind: 'other', title: 'Run ask_question', status: 'pending', rawInput: { questions: [{ question: 'Pick one', options: ['red', 'blue'] }] } });
+          send({ jsonrpc: '2.0', id: 702, method: 'elicitation/create', params: { sessionId: state.sessionId, toolCallId: '${childAskCall}', mode: 'form', message: 'The agent has a question.', requestedSchema: { type: 'object', properties: { q1: { type: 'string', title: 'Pick one', oneOf: [{ const: '1', title: 'red' }, { const: '2', title: 'blue' }] }, q1_other: { type: 'string', title: 'Other' } } } } });
+          continue;
+        }
+        if (message.id === 702 && message.result) {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: '${childAskCall}', name: 'ask_question', kind: 'other', title: 'Run ask_question', status: 'completed' });
+          result(lastPromptId, { stopReason: 'end_turn' });
+          continue;
+        }
+      `,
+    });
+
+    await h.adapter.start();
+    const turn = h.adapter.prompt('run subagent with approvals');
+
+    await waitFor(() => of(h.events, 'permission.request').some((e) => !e.isQuestion));
+    const permReq = of(h.events, 'permission.request').find((e) => !e.isQuestion)!;
+    expect(permReq.requestId).toBe(childCmdCall);
+    h.adapter.answerPermission(permReq.requestId, 'allow');
+
+    await waitFor(() => of(h.events, 'permission.request').some((e) => e.isQuestion === true));
+    const askReq = of(h.events, 'permission.request').find((e) => e.isQuestion === true)!;
+    expect(askReq.title).toBe('Pick one');
+    h.adapter.answerPermission(askReq.requestId, '1');
+
+    await turn;
+    // 子会话转发的工具帧绝不生成父聊天的独立 tool_call 卡
+    expect(of(h.events, 'tool.upsert').some((e) => e.toolCallId.startsWith(`${childId}:`))).toBe(false);
+    // 父级 invoke_subagent 卡保留
+    expect(of(h.events, 'tool.upsert').some((e) => e.toolCallId === 'parent-sub-1')).toBe(true);
+  });
 });

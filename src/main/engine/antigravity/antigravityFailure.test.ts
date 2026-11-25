@@ -213,5 +213,25 @@ describe('pollAntigravityFailureLog', () => {
     expect(parseAntigravityTerminalNotice(notice)).toMatchObject({ kind: 'token-expired' });
     expect(parseAntigravityTerminalNotice('⚠ Agent execution terminated due to error.')).toBeUndefined();
   });
+
+  it('识别 agy 1.5.17 预付费余额不足为 quota，503 MODEL_CAPACITY_EXHAUSTED 为 transient', () => {
+    const prepaid = parseAntigravityFailureLog(
+      'E1125 10:00:00.000000 101 errorreport.go:307] agent executor error: generating and executing: FAILED_PRECONDITION (code 400): Your organization\'s prepaid balance is insufficient. Contact your administrator to add funds.',
+    );
+    expect(prepaid).toMatchObject({ kind: 'quota' });
+    expect(antigravityFailureError(prepaid)).toMatchObject({
+      code: 'antigravity-quota-exhausted',
+      quotaExhausted: true,
+    });
+
+    const capacity = parseAntigravityFailureLog(
+      'E1125 10:01:00.000000 101 errorreport.go:307] agent executor error: generating and executing: UNAVAILABLE (code 503): MODEL_CAPACITY_EXHAUSTED',
+    );
+    expect(capacity).toMatchObject({ kind: 'transient' });
+    expect(antigravityFailureError(capacity)).toMatchObject({
+      code: 'antigravity-transient',
+      transient: true,
+    });
+  });
 });
 

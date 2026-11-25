@@ -110,7 +110,7 @@ const OMP_NOISE_PATHS = Object.freeze([
  * 路径；同一层的其它入参（Command / FilePath / Content 等）与问卷的其它字段仍照常阻断。
  */
 const ANTIGRAVITY_NOISE_PATHS = Object.freeze([
-  /^\$\.params\.(?:update|toolCall)\.(?:args|rawInput)(?:\.questions\[\])?\.(?:IsDaemon|Overwrite|Model|is_multi_select)$/,
+  /^\$\.params\.(?:update|toolCall)\.(?:args|rawInput)(?:\.questions\[\])?\.(?:IsDaemon|Overwrite|Model|NotificationTimeoutSeconds|is_multi_select)$/,
 ]);
 
 /** 构造引擎统一的 wire 结构对比选项（忽略瞬时 http 传输与模型行为可选噪声）。 */

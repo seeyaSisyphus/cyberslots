@@ -25,17 +25,13 @@
     },
     {
       "available": [
-        "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
-        "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6-thinking",
         "gpt-oss-120b-medium"
       ],
-      "current": "gemini-4-neon",
+      "current": "gemini-4-hydrogen",
       "type": "models.update"
     },
     {
@@ -46,7 +42,7 @@
         "xhigh"
       ],
       "current": "high",
-      "model": "gemini-4-neon",
+      "model": "gemini-4-hydrogen",
       "type": "thinking.update"
     },
     {
@@ -61,14 +57,10 @@
     },
     {
       "available": [
-        "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
-        "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6-thinking",
         "gpt-oss-120b-medium"
       ],
       "current": "gemini-3.8-flash",
@@ -114,14 +106,10 @@
     },
     {
       "available": [
-        "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
-        "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6-thinking",
         "gpt-oss-120b-medium"
       ],
       "current": "gemini-3.8-flash",
@@ -149,14 +137,10 @@
     },
     {
       "available": [
-        "gemini-4-neon",
-        "gemini-4-argon",
         "gemini-4-hydrogen",
-        "gemini-pro-orchestrator-neon",
-        "gemini-pro-orchestrator-g1-pro",
         "gemini-3.8-flash",
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
+        "claude-sonnet-4-6",
+        "claude-opus-4-6-thinking",
         "gpt-oss-120b-medium"
       ],
       "current": "gemini-3.8-flash",
@@ -201,33 +185,33 @@
     },
     {
       "patch": {
-        "title": "<text:length=32>"
+        "title": "<text:length=33>"
       },
       "type": "session.meta"
     },
     {
-      "text": "<text:length=168>",
+      "text": "<text:length=568>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15012
+      "used": 16012
     },
     {
-      "command": "<text:length=52>",
+      "command": "<text:length=29>",
       "status": "in_progress",
       "toolKind": "execute",
-      "toolName": "<text:length=52>",
+      "toolName": "<text:length=29>",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
-      "command": "<text:length=52>",
+      "command": "<text:length=29>",
       "status": "pending",
       "toolKind": "execute",
-      "toolName": "<text:length=52>",
+      "toolName": "<text:length=29>",
       "turnId": 1,
       "type": "tool.upsert"
     },
@@ -261,10 +245,10 @@
       "type": "session.status"
     },
     {
-      "command": "<text:length=52>",
+      "command": "<text:length=29>",
       "status": "in_progress",
       "toolKind": "execute",
-      "toolName": "<text:length=52>",
+      "toolName": "<text:length=29>",
       "turnId": 1,
       "type": "tool.upsert"
     },
@@ -276,11 +260,11 @@
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15305
+      "used": 16269
     },
     {
       "background": true,
-      "command": "<text:length=52>",
+      "command": "<text:length=29>",
       "status": "in_progress",
       "toolKind": "execute",
       "turnId": 1,
@@ -295,7 +279,7 @@
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15305
+      "used": 16269
     },
     {
       "backgroundPending": true,
@@ -308,18 +292,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 12549,
+            "cachedInputTokens": 13602,
             "calls": 2,
-            "inputTokens": 29810,
-            "outputTokens": 507
+            "inputTokens": 31872,
+            "outputTokens": 409
           }
         ],
-        "cachedInputTokens": 12549,
+        "cachedInputTokens": 13602,
         "contextMax": 1048576,
-        "contextUsed": 15305,
-        "inputTokens": 29810,
-        "outputTokens": 507,
-        "totalTokens": 30317
+        "contextUsed": 16269,
+        "inputTokens": 31872,
+        "outputTokens": 409,
+        "totalTokens": 32281
       }
     },
     {
@@ -337,16 +321,16 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=168>",
+      "text": "<text:length=568>",
       "turnId": 1
     },
     {
       "background": true,
-      "command": "<text:length=52>",
+      "command": "<text:length=29>",
       "kind": "tool_call",
       "status": "in_progress",
       "toolKind": "execute",
-      "toolName": "<text:length=52>",
+      "toolName": "<text:length=29>",
       "turnId": 1
     },
     {
@@ -377,18 +361,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 12549,
+            "cachedInputTokens": 13602,
             "calls": 2,
-            "inputTokens": 29810,
-            "outputTokens": 507
+            "inputTokens": 31872,
+            "outputTokens": 409
           }
         ],
-        "cachedInputTokens": 12549,
+        "cachedInputTokens": 13602,
         "contextMax": 1048576,
-        "contextUsed": 15305,
-        "inputTokens": 29810,
-        "outputTokens": 507,
-        "totalTokens": 30317
+        "contextUsed": 16269,
+        "inputTokens": 31872,
+        "outputTokens": 409,
+        "totalTokens": 32281
       }
     }
   ],
@@ -396,15 +380,15 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=168>",
+      "text": "<text:length=568>",
       "turnId": 1
     },
     {
-      "command": "<text:length=52>",
+      "command": "<text:length=29>",
       "kind": "tool_call",
       "status": "in_progress",
       "toolKind": "execute",
-      "toolName": "<text:length=52>",
+      "toolName": "<text:length=29>",
       "turnId": 1
     },
     {
@@ -488,7 +472,7 @@
         "params": {
           "prompt": [
             {
-              "text": "<text:length=284>",
+              "text": "<text:length=214>",
               "type": "text"
             }
           ],

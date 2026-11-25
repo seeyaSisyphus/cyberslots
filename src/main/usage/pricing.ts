@@ -204,6 +204,7 @@ function modelVariants(model: string): string[] {
 const ORCHESTRATOR_PRICING_ALIASES: ReadonlyArray<readonly [string, string]> = [
   ['gemini-pro-orchestrator-neon', 'gemini-4-neon'],
   ['gemini-pro-orchestrator-g1-pro', 'gemini-4-argon'],
+  ['gemini-pro-orchestrator-argon', 'gemini-4-argon'],
 ];
 
 /** 查询侧别名：Kimi 官方/CLI 常用裸名 `k3`（实际配置可能是 `kimi/k3`，

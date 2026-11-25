@@ -884,7 +884,7 @@
         "filesSha256": "dade43694a44ab9259026badd92873d9c7a8b42334e6c632e1f0d21fb1dd044c"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -1196,6 +1196,40 @@
         "gitHead": "66060f9048edf49b0bfb081289755a7d16c8e405",
         "dirty": true,
         "filesSha256": "8c714669ca785195cdaff1d8a8280e28414feef4557e764142fd3ddc9c6d1441"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.5.17",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "67221524b14059408bf76fa5918d811a0fcda9cf54d4fc8c8427754a62da0611",
+      "recordedAt": "2026-11-25T14:18:21.187Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: 1.5.17 结构差异为0且census无新增/未分类帧；12个场景(approval,background,basic-turn,cancel,edit,plan,question,question-multi,resume,shell,shell-error,subagent)的expected差异仅为accounts可用模型列表变动(events[1].available/current从9模型变5模型)与shell新增thinking.delta，已在staging验证drive=ok"
+      ],
+      "revision": {
+        "gitHead": "5765a47ef20e103f62f3dfeb61e644140c7baaef",
+        "dirty": true,
+        "filesSha256": "3b7aee20a041cc2548773cc0d453745746207d43b3d8e0d04a258614765c1fdb"
       },
       "rollbackCompatible": true,
       "wireCompatible": false,

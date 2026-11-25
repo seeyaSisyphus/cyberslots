@@ -71,7 +71,12 @@ import {
   type AntigravityAcpProcessOptions,
 } from './AntigravityAcpProcess';
 import { acpConfigValues as configValues, acpToolStatus } from '../acp/acpWire';
-import { acpToolOutputText, resolveAntigravityModelId, resumeOrLoadAntigravitySession } from './antigravityAcp';
+import {
+  acpToolOutputText,
+  parseAntigravityChildToolCallId,
+  resolveAntigravityModelId,
+  resumeOrLoadAntigravitySession,
+} from './antigravityAcp';
 import { AntigravityBackgroundCommandTracker } from './antigravityBackgroundCommandTracker';
 import {
   extractAntigravityManageTaskKill,
@@ -1718,6 +1723,20 @@ export class AntigravityAdapter
     const id = str(update.toolCallId);
     if (!id) {
       compatAudit.record('antigravity', 'parse-error', 'tool update without toolCallId');
+      return;
+    }
+    if (parseAntigravityChildToolCallId(id, this.sessionId)) {
+      this.turnWatchdog.feed();
+      const childStatus = forcedStatus ?? acpToolStatus(update.status);
+      if (childStatus !== undefined && isTerminal(childStatus)) {
+        this.turnWatchdog.releaseTool(id);
+      } else {
+        this.turnWatchdog.holdTool(id);
+      }
+      this.seenToolCallIds.add(id);
+      if (this.subagents.hasBindingPending) {
+        this.subagents.bindFromTranscript();
+      }
       return;
     }
     const turnId = this.turnDriver.resolveTurnId(ownerTurnId);

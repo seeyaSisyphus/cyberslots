@@ -57,6 +57,16 @@ export function isAntigravityGenericResourceExhausted(detail: string): boolean {
   );
 }
 
+/** Gemini Enterprise 预付费余额耗尽（agy 1.5.17+）。 */
+export function isAntigravityPrepaidBalanceDetail(detail: string): boolean {
+  return /prepaid\s+balance\s+is\s+insufficient|insufficient.*prepaid\s+balance/i.test(detail);
+}
+
+/** 上游容量过载 / 503 瞬时故障（agy 1.5.17 流式续接/退避目标）。 */
+export function isAntigravityTransientCapacityDetail(detail: string): boolean {
+  return /MODEL_CAPACITY_EXHAUSTED|PREFILL_QUEUE_OVERLOADED|\bUNAVAILABLE\s*\(code\s+503\)/i.test(detail);
+}
+
 export function classifyAntigravityTurnError(
   detail: string,
   quota: AntigravityQuotaClassifier = NOOP_QUOTA_CLASSIFIER,
@@ -90,7 +100,10 @@ export function classifyAntigravityTurnError(
       transient: true,
     };
   }
-  if (/resource_exhausted|resource has been exhausted|quota|usage limit/i.test(detail)) {
+  if (
+    /resource_exhausted|resource has been exhausted|quota|usage limit/i.test(detail) ||
+    isAntigravityPrepaidBalanceDetail(detail)
+  ) {
     return {
       message: L(
         `Antigravity 当前账号或模型通道额度已耗尽：${detail}`,
@@ -131,7 +144,10 @@ export function classifyAntigravityTurnError(
       transient: true,
     };
   }
-  if (/overloaded|high traffic|503|529|timeout|timed out|ECONNRESET|ENOTFOUND|network/i.test(detail)) {
+  if (
+    isAntigravityTransientCapacityDetail(detail) ||
+    /overloaded|high traffic|503|529|timeout|timed out|ECONNRESET|ENOTFOUND|network/i.test(detail)
+  ) {
     return {
       message: L(
         `Antigravity 服务暂时不可用：${detail}`,

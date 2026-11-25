@@ -89,4 +89,18 @@ describe('classifyAntigravityTurnError', () => {
     // auth / restricted / quota 优先级仍高于 model-unavailable
     expect(classifyAntigravityTurnError('RESOURCE_EXHAUSTED: selected model is not among the models available', DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER).code).toBe('antigravity-quota-exhausted');
   });
+
+  it('agy 1.5.17 预付费余额不足归 quota，MODEL_CAPACITY_EXHAUSTED 归 transient', () => {
+    const prepaid = classifyAntigravityTurnError(
+      "Your organization's prepaid balance is insufficient. Contact your administrator to add funds.",
+      DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+    );
+    expect(prepaid).toMatchObject({ code: 'antigravity-quota-exhausted', quotaExhausted: true });
+
+    const cap = classifyAntigravityTurnError(
+      'UNAVAILABLE: MODEL_CAPACITY_EXHAUSTED',
+      DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+    );
+    expect(cap).toMatchObject({ code: 'antigravity-transient', transient: true });
+  });
 });

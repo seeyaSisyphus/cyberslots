@@ -16,7 +16,7 @@ import { compatAudit } from '../compatAudit';
 import type { DialectCensusTracker, TurnLifecycleKernel, WireDecodeResult } from '../ir';
 import type { buildToolContent } from '../toolCard';
 import type { TurnWatchdog } from '../turnWatchdog';
-import { resolveAntigravityModelId } from './antigravityAcp';
+import { parseAntigravityChildToolCallId, resolveAntigravityModelId } from './antigravityAcp';
 import type { AntigravityBackgroundCommandTracker } from './antigravityBackgroundCommandTracker';
 import {
   antigravityTerminalFailure,
@@ -34,6 +34,7 @@ import type { AntigravityTranscriptWatcher } from './antigravityTranscriptWatch'
 import { isAntigravityModelUnavailableDetail, type AntigravityTurnError } from './antigravityTurnError';
 import {
   hasExistingAntigravityCardFrame,
+  isAntigravityToolUpdateKind,
   readAntigravityCompletionForSuppression,
   type AntigravityTurnSuppression,
 } from './antigravityTurnSuppression';
@@ -317,6 +318,12 @@ export function dispatchAntigravitySessionUpdate(
   }
   if (completion) {
     host.onUserMessage(completion.text);
+    return;
+  }
+  const childToolFrame =
+    isAntigravityToolUpdateKind(kind) &&
+    Boolean(inbound.toolCallId && parseAntigravityChildToolCallId(inbound.toolCallId, host.sessionId));
+  if (!host.turnActive && childToolFrame) {
     return;
   }
   if (!host.turnActive && kind && SELF_RESUME_UPDATE_KINDS.has(kind)) {

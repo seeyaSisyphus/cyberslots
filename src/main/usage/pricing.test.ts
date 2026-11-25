@@ -1017,14 +1017,20 @@ describe('手动刷新（force 跳过节流）与未定价补价刷新', () => {
 
     const argon = findPricing('gemini-4-argon', BUILTIN_TABLE_FOR_TEST);
     const orchArgon = findPricing('gemini-pro-orchestrator-g1-pro', BUILTIN_TABLE_FOR_TEST);
+    const orchArgonAlias = findPricing('gemini-pro-orchestrator-argon', BUILTIN_TABLE_FOR_TEST);
     expect(argon).toBeDefined();
     expect([argon!.input, argon!.output, argon!.cacheRead]).toEqual([2, 10, 0.1]);
     expect(orchArgon).toBe(argon);
+    expect(orchArgonAlias).toBe(argon);
     expect(findPricing('gemini-pro-orchestrator-g1-pro-high', BUILTIN_TABLE_FOR_TEST)).toBe(argon);
+    expect(findPricing('gemini-pro-orchestrator-argon-high', BUILTIN_TABLE_FOR_TEST)).toBe(argon);
 
     expect(
       BUILTIN_TABLE_FOR_TEST.filter(
-        (e) => e.model === 'gemini-pro-orchestrator-neon' || e.model === 'gemini-pro-orchestrator-g1-pro',
+        (e) =>
+          e.model === 'gemini-pro-orchestrator-neon' ||
+          e.model === 'gemini-pro-orchestrator-g1-pro' ||
+          e.model === 'gemini-pro-orchestrator-argon',
       ),
     ).toHaveLength(0);
     expect(
@@ -1032,6 +1038,9 @@ describe('手动刷新（force 跳过节流）与未定价补价刷新', () => {
     ).toBe('gemini-4-neon');
     expect(
       findPricingWithGatewayFallback('antigravity/gemini-pro-orchestrator-g1-pro', BUILTIN_TABLE_FOR_TEST)?.model,
+    ).toBe('gemini-4-argon');
+    expect(
+      findPricingWithGatewayFallback('antigravity/gemini-pro-orchestrator-argon', BUILTIN_TABLE_FOR_TEST)?.model,
     ).toBe('gemini-4-argon');
     expect(findPricingWithGatewayFallback('gemini-pro-orchestrator-neon:max', BUILTIN_TABLE_FOR_TEST)).toBeUndefined();
 

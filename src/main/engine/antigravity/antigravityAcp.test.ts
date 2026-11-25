@@ -10,7 +10,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { UnifiedMessage } from '@shared/types';
 
-import { acpSubagentIsDetached, acpToolContent, acpToolKind, isInvokeSubagent, reconcileAntigravityToolHistory, resolveAntigravityModelId } from './antigravityAcp';
+import { acpSubagentIsDetached, acpToolContent, acpToolKind, isInvokeSubagent, parseAntigravityChildToolCallId, reconcileAntigravityToolHistory, resolveAntigravityModelId } from './antigravityAcp';
 
 const tool = (over: Record<string, unknown>): UnifiedMessage =>
   ({
@@ -136,5 +136,19 @@ describe('acpToolContent', () => {
     ).toMatchObject({ text: '{"ok":true,"tasks":[]}' });
 
     expect(acpToolContent({ kind: 'execute', rawOutput: { exit_code: 1 } }, {})).not.toHaveProperty('text');
+  });
+});
+
+describe('parseAntigravityChildToolCallId', () => {
+  it('识别 agy 1.5.16+ <childUuid>:<callId> 复合子代理工具调用并排除父会话自身 id', () => {
+    const childId = '26d92c99-36d6-4622-8e4b-69bc15e64c32';
+    const parentId = 'f6d71ffb-2676-417a-8f9f-13741c3ee599';
+    expect(parseAntigravityChildToolCallId(`${childId}:call_123`, parentId)).toEqual({
+      childId,
+      callId: 'call_123',
+    });
+    expect(parseAntigravityChildToolCallId(`${parentId}:call_123`, parentId)).toBeUndefined();
+    expect(parseAntigravityChildToolCallId('call_123', parentId)).toBeUndefined();
+    expect(parseAntigravityChildToolCallId('elicitation-1:0', parentId)).toBeUndefined();
   });
 });

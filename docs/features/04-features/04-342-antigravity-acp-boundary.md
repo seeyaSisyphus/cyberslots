@@ -565,6 +565,33 @@ Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/u
 
 **行为口诀**：**「成员类型按语法放行，别按样本写死；取消证据在工具帧，别等整轮转录」**。
 
+## 29. 2026-11-25：agy `1.5.14` → `1.5.17` 对接与观察期认证晋级（子会话转发工具帧 / 预付费与容量枚举错误码 / `IsDaemon` 后台探针）
+
+**背景**：用户提出「`/engine-onboard` agy 引擎升级了完成对接」并给出官方 changelog。`engine:doctor --status` 报清单 `1.5.14`（`PROMOTED_PROBATION`、台账来源 `probe`），本机 CLI 已是 `1.5.17`。逐条比对官方 1.5.15–1.5.17 changelog、二进制串与 live ACP 探针后，有四处上游变更会直接影响本端行为，按**功能设计遗漏补齐**处理（不是纯代码 bug）。
+
+**判据与实现**：
+
+- **① 子会话转发工具帧（`antigravityAcp.ts` / `AntigravityAdapter.ts` / `antigravityAdapterTurnFlow.ts`）** —— 1.5.16 起「子代理的审批请求 / 表单提问 / 提问转发给编辑器」：`agy acp` 把子会话工具帧以 `toolCallId = <childUuid>:<childCallId>` 转发到**父** ACP 流（`session/request_permission`、`elicitation/create`、`tool_call(_update)`）。旧实现按普通工具调用处理，于是父聊天层多出一张与 `invoke_subagent` 卡内容重复的 `call_xxx` 顶层卡；空闲期到达时还会命中 `adoptSelfResumedTurn`，开出一个没有正文的幽灵回合。改法：新增 `parseAntigravityChildToolCallId()`（UUID 前缀 + `:`，父 `sessionId` 自身前缀不算子会话）；`upsertTool()` 命中子会话 id 时只 `turnWatchdog.feed/hold/release` + 必要时 `subagents.bindFromTranscript()`，**不建父层卡**；`dispatchAntigravitySessionUpdate()` 在回合未活跃时直接丢弃这类工具帧（不进自起回合判据）。审批 / 提问回执链路 `onPermissionRequest` / `onElicitation` 不受影响，子代理的授权与提问照常出卡应答。
+- **② 预付费余额与容量过载归类（`antigravityTurnError.ts` / `antigravityFailure.ts`）** —— 1.5.17 新增两类上游文案：`Your organization's prepaid balance is insufficient. …`（Gemini Enterprise 预付费额度耗尽）旧实现只认 `resource_exhausted|quota|usage limit`，会落成 `antigravity-turn-failed`（不切号、不重试）；现归 `antigravity-quota-exhausted`（`quotaExhausted: true`），与 `RESOURCE_EXHAUSTED` 同档，进入连座收卡与自动切号链。`MODEL_CAPACITY_EXHAUSTED` / `PREFILL_QUEUE_OVERLOADED` / `UNAVAILABLE (code 503)` 这两个枚举码不含 `503`/`overloaded` 字样，旧正则一条也命不中 → 现归 `antigravity-transient`（可重试）。两条判定提取成共享纯函数 `isAntigravityPrepaidBalanceDetail()` / `isAntigravityTransientCapacityDetail()`，日志扫描通道（`classifyAntigravityGrpcDetail`）与回合错误通道（`classifyAntigravityTurnError`）读同一份判据，避免两条通道再次分叉。
+- **③ 计费别名（`src/main/usage/pricing.ts`）** —— 1.5.17 二进制里 orchestrator 角色名出现 `gemini-pro-orchestrator-argon` 形态；`ORCHESTRATOR_PRICING_ALIASES` 补 `→ gemini-4-argon`，否则该角色用量页只显示「—」并触发无谓的在线补价刷新（`pricing.test.ts` 成对锚定别名与「内置表无重复行」）。
+- **④ 录制器 `background` 探针改写（`scripts/engine-wire-recorder.mjs` / `scripts/engine-candidate-eval.mjs`）** —— 1.5.15+ 改了后台命令的回合语义：非 daemon 命令（含 `read -p` 这类等输入的交互命令）**不再**在 `WaitMsBeforeAsync` 之后回后台回执，而是挂住整个 `session/prompt` 直到命令结束，旧探针因此被拖到超时。改用 `sleep 15 && echo WIRE_BG_DONE` + `WaitMsBeforeAsync: 500` + `IsDaemon: true`：daemon 命令仍在 `end_turn` 后由 `bgCommands.promoteAtTurnEnd` 落后台账本，`background` 场景「回合先收尾、任务继续跑」的证据形状不变。`run_command` 新增的可选参数 `NotificationTimeoutSeconds` 进 `ANTIGRAVITY_NOISE_PATHS`（随模型方差出现，不是同层结构差异）。
+- **⑤ `steer` 复核仍为 `unsupported`** —— live 探针（1.5.17）：回合进行中并发第二个 `session/prompt`，第一个 prompt 会在 **~3 ms** 内以 `stopReason: "end_turn"` 返回（正文还在流），回合边界被打碎，第二个也拿不到「逐条消费确认」。能力面与 `ProtocolProfile.steer` 维持 `unsupported`，不冒充 steer。
+
+**取证与晋级**：
+
+- 12 个正式场景（`basic-turn` / `edit` / `question` / `question-multi` / `cancel` / `approval` / `shell` / `shell-error` / `subagent` / `plan` / `resume` / `background`）`--repeat 2` 真机录制：结构差异 **0 个 label**、两遍方差 **0**、`drive=ok`、census 新增 / 消失 / 未分类帧 **全 0**、本引擎 native 能力面 9/10（唯一缺口 `askUserFreeText` 仍是未录 `question-free-text` 夹具，如实留在缺口里）。
+- staging `expected` 报 `SEMANTIC_CHANGED`，两类均属**账号态而非协议**：①`models.update` 可见模型列表 9 → 5（当前账号 tier 的真实下发）；②`shell` 场景回合内新增前置 `thinking.delta`。按高阶审阅流程写明 `--accept-review` 理由后 `--promote --write`：`ENGINE_PROBATION_VERSIONS.antigravity = ['1.5.17']`（观察期，自动开 FlightRecorder）、旧版归档 `test/snapshots/_archive/antigravity/1.5.14/`、台账 `evidenceSha256=67221524…` + `rollbackCompatible: true`（1.5.14 归档 12/12 回放通过）/ `wireCompatible: false`（如实记账，不伪造兼容）、`engine-scenario-coverage.json` 的 antigravity 12 格统一 `1.5.17`。
+
+**验证**：
+
+- 定向 **51 文件 / 961 例全绿**：`src/main/engine/antigravity/`（41 文件 598 例）、`src/main/usage/pricing.test.ts`、`test/snapshot/antigravity.replay.test.ts`（真实适配器回放 12 场景）、`engineScenarioMatrix` / `engineDoctorStatus` / `engineMinSupported` / `engineCapabilities(.typecheck)`、`capability.anchors` / `capability.subagentCard`、`projectionParity` / `productionComposition.smoke`；在**提交态**（仅本对话改动、剔除并行会话在途文件）复跑同一套 + `test/engineCertification.snapshots.test.ts` → **52 文件 / 962 例全绿**（node 与 tests 两份 `tsc --noEmit` 均 exit 0，`engine-scenario-coverage --check` 135 格 `unregisteredDrift=0`）；会话内 `npm run typecheck` 四段 exit 0；`engine-scenario-coverage --check`、`engine:lifecycle:guard`、`verify:artifacts`、`engine-candidate-eval --selftest`、`engine-wire-recorder --selftest`（30/30）通过，改动文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。
+- 并行会话在 `codex` / `kimi` / `onboarding` 上的在途改动令 `engine:compat:guard`、`engine:onboard:inventory`、`engineParity`（`capability.consumed:swarm`）、`journey`（claude）与台账 sha 的**非 antigravity** 项红灯，只点名归属、未回退未改写。
+- **待用户实测**：① Antigravity + `default` 权限模式下让子代理跑命令 / 提问 —— 父聊天层只有 `invoke_subagent` 卡与对应审批（提问）卡，答完子代理正常续跑，不额外冒 `<uuid>:<callId>` 独立卡、不出现空白幽灵回合；② 非 daemon 长命令（如等输入的交互命令）回合保持运行到命令结束、daemon 命令回合先收尾且后台任务条收敛；③ 企业版预付费余额不足时回合直接进 `quota-exhausted` 终态并走切号，不重试。
+
+**关键文件**：`src/main/engine/antigravity/antigravityAcp.ts`、`AntigravityAdapter.ts`、`antigravityAdapterTurnFlow.ts`、`antigravityTurnError.ts`、`antigravityFailure.ts`、`src/main/usage/pricing.ts`、`scripts/engine-wire-recorder.mjs`、`scripts/engine-candidate-eval.mjs`、`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`。
+
+**行为口诀**：**「子会话的帧回子会话收 —— 父层只留一张派发卡；预付费与容量枚举不认 503 字样就判不死，后台探针跟回合语义走」**。
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；Worker 失败只收自己那张卡，通用 429 只是暂时不是没额度；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**

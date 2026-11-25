@@ -507,6 +507,21 @@ export function resolveAntigravityModelId(
 
 export type AntigravityPromptBlock = ContentBlock;
 
+const CHILD_SCOPED_TOOL_CALL_RE =
+  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.+)$/i;
+
+/** 识别 agy >= 1.5.16 转发到父 ACP 流的子会话工具调用 id（`<childUuid>:<childCallId>`）。 */
+export function parseAntigravityChildToolCallId(
+  toolCallId: string,
+  parentSessionId?: string,
+): { childId: string; callId: string } | undefined {
+  const match = CHILD_SCOPED_TOOL_CALL_RE.exec(toolCallId);
+  if (!match) return undefined;
+  const childId = match[1]!;
+  if (parentSessionId && childId.toLowerCase() === parentSessionId.toLowerCase()) return undefined;
+  return { childId, callId: match[2]! };
+}
+
 /** Prefer history-free `session/resume` on an already-open session; fall back to `session/load` with replay suppression only when allowed. */
 export async function resumeOrLoadAntigravitySession(input: {
   connection: Pick<ClientSideConnection, 'loadSession' | 'resumeSession'>;
