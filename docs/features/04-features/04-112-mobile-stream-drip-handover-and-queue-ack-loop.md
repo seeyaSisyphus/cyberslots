@@ -73,7 +73,7 @@
 | `mobile/src/pages/SessionPage.undo.test.tsx` | 修改 | 回退链路用例补入旧回答断言（回退后旧回答不得残留、较早回答保留、缓存清空） |
 | `src/main/remote/rpcHandler.attachmentDocs.test.ts` | 修改 | 新增 1 例：`session.undo` 的失效通知必须携带 `reason: 'undo'` |
 
-### ⑥ 赛马泳道按需单播订阅 + 思考流独立通道 + 全链路打字机（2026-11-26，契约 691）
+### ⑥ 赛马泳道按需单播订阅 + 思考流独立通道 + 全链路打字机（2026-11-26，契约 692）
 
 - **问题形态（判据：功能设计遗漏收口）**：本模块 ①～③ 规划的「主进程攒批推 `session.stream` → 手机端 `useDripText` 匀速释字 → `mergeStreamEcho` 与落盘消息无缝合并」管线**只覆盖了主对话与 SideChat**，赛马「执行过程」抽屉三个环全在规划之外 —— ⓐ 主进程 `isRemoteEventVisible` 恒排除带 `raceId` 的角色会话 ⇒ 选手的 `text.delta` / `thinking.delta` / `tool.upsert` / `turn.ended` 一条都不推；ⓑ 手机端 `RaceLaneSheet` 只靠 2s 整窗轮询、完全没接平滑层；ⓒ 思考流只有节流 `session.invalidate` + 整窗 refetch，无独立增量通道，中途进入又无基线 ⇒ 前缀对齐必失配、整回合冻结到 `turnEnded` 才跳全文。故表现为「静止 2 秒 → 整段拍上屏 → 再静止 2 秒 → 再跳一大段」。
 - **① 按需单播订阅（新建 `src/main/remote/laneStreamTracker.ts`）**：放宽 `isRemoteEventVisible` 会把 3 路并发选手的高频增量广播给所有在线手机并污染 `RemoteSessionResume` 回放环，故改为**谁打开谁订阅**：`race.subscribeLane` / `race.unsubscribeLane`（`src/main/remote/rpcRaceRoutes.ts` 注册、`rpcRaceHandlers.ts` 服务端权威解析 `raceId + role → sessionId`，含 `preJudge`）维护 `connId ↔ sessionId` 双向账本，单连接最多 8 条泳道（超出按 LRU 淘汰最旧），**所有可能清空订阅者集合的写方法都返回「刚归零的 `sessionId` 列表」**，由 `remoteService.pruneOrphanedLaneBuffers` 单点回收正文 / 思考缓冲（连接断开、重认证、LRU 淘汰、会话销毁、通配退订等七处入口统一接这一条）；单播只用 `pushToLaneSubscribers`（**永不** `resume.recordBroadcast`），隐藏连接仍走 `resume` 的抑制 + `dirtySessionIds` 记账。退订目标解析失败时安全空操作，绝不误清同连接其他泳道。

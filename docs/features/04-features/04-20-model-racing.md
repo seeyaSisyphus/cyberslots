@@ -1201,7 +1201,7 @@
 
 **行为口诀**：**「不在场的角色不许出现；收笔到推进之间仍算在跑；手机也能翻回走过的环节」**。
 
-### 赛马执行过程抽屉实时流式输出（2026-11-26，详见 [04-112 §2 ⑥](04-112-mobile-stream-drip-handover-and-queue-ack-loop.md) · 契约 691）
+### 赛马执行过程抽屉实时流式输出（2026-11-26，详见 [04-112 §2 ⑥](04-112-mobile-stream-drip-handover-and-queue-ack-loop.md) · 契约 692）
 
 - **判据：功能设计遗漏收口** —— 主对话与 SideChat 的「攒批推 `session.stream` → 手机端打字机 → 与落盘消息无缝合并」管线**只覆盖了普通会话**：赛马角色会话被 `isRemoteEventVisible` 恒排除（`raceId`），手机端「执行过程」抽屉只靠 2s 整窗轮询、没接平滑层，思考流又无独立增量通道 ⇒ 抽屉表现为「静止 2 秒 → 整段跳变」，中途打开还会因缺基线而冻结到回合结束。
 - **改法** —— 新增 `race.subscribeLane` / `race.unsubscribeLane`（`laneStreamTracker` 账本，单连接 8 条 LRU）按连接**单播**该角色的 `session.stream` / `session.thinking` / `session.taskProgress` / `session.invalidate` / `session.turnEnded`，**不放宽可见面、不进全局回放环**；订阅与 `session.getMessagesTail` / `race.messages` 均回带中途基线（16ms 合批先冲刷、`forkSeedCount` 切片、哨兵跳过）；手机端 `RaceLaneSheet` 接入共享 `useLiveStreamMessages`（`streamBuffer` offset 单调合并 + `useDripText` 打字机），订阅生效后兜底轮询降为 8s（老桌面 `-32601` 回 2s），非活跃泳道停订停轮询并在终态补拉一次。
