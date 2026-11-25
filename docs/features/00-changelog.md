@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-26 追加（加号菜单活跃高亮口径统一 —— 权限「偏离全局默认才点亮」+ 桌面改加号整钮着色、去掉右上角金点，详见 [index.md](index.md) 同日条目与 [04-features/04-04-composer.md](04-features/04-04-composer.md) 置顶条目 · 契约 659 补写）**：用户先问「为何新建对话加号菜单图标是金色的」，说明「设置默认 yolo、现在档位也是 yolo」，拍板「偏离默认才高亮」；接着要求「桌面端要显示也是加号变色，不要右上角有小点」。
+> - **① 判据：功能设计收口（两条）** —— ⓐ 权限活跃判定此前是绝对值：手机 `permissionCurrent !== 'default'`、桌面 `perm.current === 'yolo'`，不认用户全局默认 `defaultPermissionMode` 且两端口径分叉 —— 默认 YOLO 的用户每个新对话 `+` 都常亮，提醒失效；ⓑ 桌面用 `+` 右上角 1.5px 金点、手机用整钮着色，同一交互两套表现（权限判据已并入同日「输入框功能区设置」条目，本条补齐其设计理由、共享判据与桌面指示形态）。
+> - **② 共享判据（`src/shared/composerLayout.ts`）** —— 新增 `isComposerPermissionActive(engine, currentMode, defaultMode)`：两端档位先经 `normalizePermissionMode` 按引擎值域收敛再比较，单档引擎（Pi）不会误判激活；桌面 `composerBarLayout.ts` / `Composer.tsx`（`AddMenu`）、手机 `useSessionComposerLayout.ts` 共同消费（`settingsLoaded && …`：设置未就绪不先点亮，`menuActive` 仍由 `menuActions × active` 求得）。
+> - **③ 加号指示（`Composer.tsx`）** —— 删除右上角金点 `span`，改为 `hasActiveCollapsed` 时整钮 `text-accent`（打开 / 悬停仍金、不被 `text-ink` 覆盖），与手机 `+` 的 `var(--accent)` 同构；禁用态半透中性。
+> - **④ 验证与待实测** —— 定向 **11 文件 / 114 例全绿**（含 `composerLayout` / `composerBarLayout` / `useSessionComposerLayout` / `SessionComposerFooter.layout` / `Composer.layout` / `Composer.barAdaptive`），断言「与默认一致 → 无 `text-accent`、无 `.bg-accent` 金点」「偏离默认 → `+` 带 `text-accent`」；改动文件 `oxlint` 0/0；`tsc` 三段被平行会话在途文件阻断（与本对话无关）、全链静态门禁通过；按契约 417 **未跑全量**。**待用户实测**：默认 YOLO 新建对话 `+` 中性灰，切到 `auto` / `default` 后变金、切回复原；桌面同规则且无右上角小点。
+> - **行为口诀**：**「默认不是警报 —— 只有偏离用户默认档才算激活；活跃只说一件事：整颗加号变金，不在角上贴点」**。
+>
+> 最后更新：2026-11-26（**加号菜单活跃高亮口径统一** —— `isComposerPermissionActive` 按引擎值域收敛后比「当前档 vs `defaultPermissionMode`」，双端同源接线、设置未就绪不闪亮；桌面移除 `+` 右上角金点改整钮 `text-accent`；契约 659 补写；定向 11 文件 114 例全绿、静态门禁通过，未跑全量，双端真机待实测）
+
 > 🆕 **2026-11-26 追加（输入框功能区设置并入「通用」+ 设备单档可排序 —— 通用动作前置与派生短能力标注 · 典型宽度实时预览软提醒 · Swarm 扩到 Kimi 手机端与 Antigravity 双端 · 加号菜单 Plan/权限整行可点与 Plan 文案国际化，详见 [index.md](index.md) 同日条目、[04-features/04-04-composer.md](04-features/04-04-composer.md) 与 [04-features/04-10-settings.md](04-features/04-10-settings.md) · 契约 659 改写）**：用户先说「设置里的输入框设置应该移到通用里，作为『输入框功能区设置』类似的文案；按引擎区分要设置的内容太多，各引擎都有的放前面、引擎特有的标注」，拍板「去掉按引擎配置 / 取短标注 / 通用内平铺」，又追问「还要支持调整顺序怎么设计」与「输入框尤其移动端空间有限，应该有按钮数量上限吧」并选定软上限；随后要求「swarm 的 Kimi 移动端也要、Antigravity 引擎也要」，报障「plan 和权限收到加号菜单里点击不生效、plan 文案还没国际化」，最后要求「文字精简不要换行」。
 > - **① 判据：功能设计收口（三处）** —— ⓐ 11-23 首版把位置偏好按「设备 × 引擎」存成 16 套档案，改一个通用按钮要切 8 次引擎，而真实会话本就按能力面过滤，用户要的是跨引擎一致的肌肉记忆；ⓑ 只规划了「放哪」，没规划「顺序」—— 底栏左到右、加号从上到下与窄屏谁先退本是同一心智；ⓒ 设置页不给「这样设能不能显示」的反馈，手机上塞满内联项后困惑于「设了却没出现」。
 > - **② 共享真源（`src/shared/composerLayout.ts`）** —— `ComposerLayout` 收口为 `desktop / mobile → { placements, order }` + `mobileActiveShortcuts`；出厂默认顺序改为「全引擎通用动作在前、受限引擎动作在后」；`normalizeComposerActionOrder` 保留用户顺序并在新增动作时补默认位、`moveComposerActionInOrder` 驱动重排；`resolveComposerBarLayout` 输出 `orderedActions`，**排序同时决定底栏左到右、加号菜单顺序与窄屏退避优先级**（活跃项优先留存、±6px 迟滞、模型与发送死守）；新增 `DESKTOP_PREVIEW_CARD_WIDTH=640` / `MOBILE_PREVIEW_CARD_WIDTH=347`，**不设硬性数量上限**。
