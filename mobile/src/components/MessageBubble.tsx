@@ -419,7 +419,7 @@ function PlanDocCard({
             <Lightbulb size={14} className="text-accent" />
           )}
           <span className="text-[12.5px] font-semibold tracking-wide text-ink-soft">
-            {msg.streaming ? t('planStreaming') : 'Plan'}
+            {msg.streaming ? t('planStreaming') : t('permModePlan')}
           </span>
         </div>
         {!msg.streaming && (

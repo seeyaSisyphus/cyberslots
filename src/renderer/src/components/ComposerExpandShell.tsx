@@ -153,7 +153,11 @@ export function AddMenuExpandItem({
   const t = useT();
   return (
     <button onClick={onClick} className={className}>
-      {expanded ? <Minimize2 size={13} className="text-ink-faint" /> : <Maximize2 size={13} className="text-ink-faint" />}
+      {expanded ? (
+        <Minimize2 size={13} className="shrink-0 text-ink-faint" />
+      ) : (
+        <Maximize2 size={13} className="shrink-0 text-ink-faint" />
+      )}
       {expanded ? t('collapse') : t('expandInput')}
     </button>
   );

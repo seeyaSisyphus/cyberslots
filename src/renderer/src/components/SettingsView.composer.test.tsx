@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 /**
- * SettingsView × 输入框分类集成契约：
- * 1. 左侧导航出现「输入框」，点击后渲染设备 / 引擎 / 动作位置；
- * 2. 在真实 SettingsView → SettingsComposer → chatStore.saveSettings 链路上，
- *    改动一行会让内层 window.cyberslots.settingsSet 收到 composerLayout 稀疏 patch。
+ * SettingsView × 通用内联「输入框功能区设置」集成契约：
+ * 1. 左侧不再单独存在「输入框」一级分类；
+ * 2. 「通用」页内置「输入框功能区设置」，不再展示按引擎选择框；
+ * 3. 在真实 SettingsView → SettingsComposer → chatStore.saveSettings 链路上，
+ *    改动一行会让内层 window.cyberslots.settingsSet 收到按设备 composerLayout 稀疏 patch。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -44,12 +45,10 @@ function mount(): { container: HTMLDivElement; root: Root } {
   return { container, root };
 }
 
-function navButton(container: HTMLElement, label: string): HTMLButtonElement {
-  const button = Array.from(container.querySelectorAll<HTMLButtonElement>('aside button')).find(
-    (b) => (b.textContent ?? '').trim() === label,
+function navButtons(container: HTMLElement): string[] {
+  return Array.from(container.querySelectorAll<HTMLButtonElement>('aside button')).map((b) =>
+    (b.textContent ?? '').trim(),
   );
-  if (!button) throw new Error(`nav button not found: ${label}`);
-  return button;
 }
 
 function rowByText(container: HTMLElement, text: string): HTMLElement {
@@ -104,23 +103,19 @@ afterEach(() => {
   useChatStore.setState({ settingsOpen: false, settings: null });
 });
 
-describe('SettingsView · 输入框分类', () => {
-  it('左侧「输入框」分类可进入，并出现设备 / 引擎 / 动作位置', () => {
+describe('SettingsView · 输入框功能区设置在通用内', () => {
+  it('左侧不再独立出现「输入框」分类，通用页内直接呈现「输入框功能区设置」', () => {
     const { container } = mount();
 
-    act(() => navButton(container, '输入框').click());
-
-    expect(container.textContent).toContain('设备与引擎');
-    expect(container.textContent).toContain('设备');
-    expect(container.textContent).toContain('引擎');
-    expect(container.textContent).toContain('动作位置');
+    expect(navButtons(container)).not.toContain('输入框');
+    expect(container.textContent).toContain('输入框功能区设置');
+    expect(container.querySelector('button[aria-label="引擎"]')).toBeNull();
     expect(container.textContent).toContain('电脑端');
     expect(container.textContent).toContain('手机端');
   });
 
-  it('改动一行后最内层 settingsSet 收到 composerLayout patch', async () => {
+  it('改动一行后最内层 settingsSet 收到按设备的 composerLayout patch', async () => {
     const { container } = mount();
-    act(() => navButton(container, '输入框').click());
     settingsSet.mockClear();
 
     await act(async () => {
@@ -129,7 +124,7 @@ describe('SettingsView · 输入框分类', () => {
     });
 
     expect(settingsSet).toHaveBeenCalledWith({
-      composerLayout: { desktop: { codex: { goal: 'menu' } } },
+      composerLayout: { desktop: { placements: { goal: 'menu' } } },
     });
   });
 });

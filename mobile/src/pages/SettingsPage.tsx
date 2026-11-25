@@ -76,7 +76,7 @@ function encodeBase64Url(json: string): string {
 /** 引擎显示名 —— 直接用 `@shared/types` 的单一真源 `engineDisplayLabel`：
  *  别名安全（宿主仍旧版时 `omp-rpc` 也显示为「Oh My Pi」），未知 id 原样返回。 */
 
-type Category = 'general' | 'composer' | 'permissions' | 'context' | 'engines' | 'race' | 'notifications' | 'tools' | 'info';
+type Category = 'general' | 'permissions' | 'context' | 'engines' | 'race' | 'notifications' | 'tools' | 'info';
 
 /** 引擎目录 RPC 显式超时：桌面侧要探 opencode/dsh 目录并 spawn `omp models --json`，
  *  实测 4–46s，吃默认 20s 会被砍掉（同 RPC 的 CronSheet/RaceFireSheet 都写了 30s）。 */
@@ -107,7 +107,6 @@ export function resetSettingsBrowseStateForTest(): void {
 
 const CATEGORIES: CategoryItem[] = [
   { id: 'general', key: 'catGeneral' },
-  { id: 'composer', key: 'catComposer' },
   { id: 'permissions', key: 'catPermissions' },
   { id: 'context', key: 'catContext' },
   { id: 'engines', key: 'catEngines' },
@@ -864,6 +863,8 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
               </SettingGroup>
             </Section>
 
+            <ComposerLayoutSettings settings={settings} commit={commit} />
+
             {/* 安装到桌面：三态卡片（已安装 / 可一键安装 / 手动引导），见 install.ts */}
             <InstallCard />
 
@@ -893,10 +894,6 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
               </SettingGroup>
             </Section>
           </>
-        )}
-
-        {category === 'composer' && (
-          <ComposerLayoutSettings settings={settings} commit={commit} engines={engineOrder} />
         )}
 
         {category === 'permissions' && (

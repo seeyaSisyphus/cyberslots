@@ -448,6 +448,7 @@ export function createSessionRoutes(getHost: () => RpcSessionRouteHost): RpcRout
     'session.switchAntigravityAccount': (params) => sessionControlHandlers.sessionSwitchAntigravityAccount(getHost().sessionControlHost(), params),
     'session.swarmSnapshot': (params) => sessionControlHandlers.sessionSwarmSnapshot(getHost().sessionControlHost(), params),
     'session.swarmBoard': (params) => sessionControlHandlers.sessionSwarmBoard(getHost().sessionControlHost(), params),
+    'session.setSwarm': (params) => sessionControlHandlers.sessionSetSwarm(getHost().sessionControlHost(), params),
     'session.setTower': (params) => sessionControlHandlers.sessionSetTower(getHost().sessionControlHost(), params),
     'session.towerInbox': (params) => sessionControlHandlers.sessionTowerInbox(getHost().sessionControlHost(), params),
     'session.towerSnapshot': (params) => sessionControlHandlers.sessionTowerSnapshot(getHost().sessionControlHost(), params),

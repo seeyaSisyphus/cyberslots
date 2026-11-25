@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 
 import { MCP_TOOL_SUPPORT, planModeSupported, engineLabel, type ChatSelection, type EngineId, type McpToolSupport, type PermissionMode, type TowerBranchList } from '@shared/types';
-import type { ComposerActionId } from '@shared/composerLayout';
+import { composerSwarmKind, isComposerPermissionActive, type ComposerActionId } from '@shared/composerLayout';
 import { canSessionTriggerXAgent, withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
@@ -93,6 +93,7 @@ import {
 import {
   ADD_MENU_ITEM_CLASS,
   AddMenuItems,
+  AddMenuPermissionSubmenu,
   AnimatedBarItem,
   ComposerSendButton,
   DropdownItem,
@@ -158,6 +159,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   });
   const [ctxFullOpen, setCtxFullOpen] = useState(false);
   const [goalMode, setGoalMode] = useState(false);
+  const [swarmMode, setSwarmMode] = useState(false);
+  useEffect(() => {
+    setGoalMode(false);
+    setSwarmMode(false);
+  }, [sessionId]);
   // 无会话级 MCP 注入面的引擎点 + 菜单的浏览器/电脑控制 → 同款瞬态提示。
   const [toolBlocked, setToolBlocked] = useState<Exclude<McpToolSupport, 'supported'> | null>(null);
   useEffect(() => {
@@ -332,6 +338,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       attachments,
       selections,
       goalMode,
+      swarmMode,
       inFlight,
       undoing,
       goalLiveEdit,
@@ -340,6 +347,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       setText,
       setAttachments,
       setGoalMode,
+      setSwarmMode,
       setCtxFullOpen,
       collapseExpanded,
       sendPrompt,
@@ -355,7 +363,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   /** 目标控件可见性（底栏 + 收进 + 菜单单一真源）：引擎支持则保留；
    *  不支持则整体隐藏，但已有活跃 goal 时例外保留（防状态被静默降级）。 */
   const showGoal = goalCapable || goalActive;
-  // ⚡ Swarm 仅 kimi KAP 原生面可切（会话能力快照）：底栏显隐与 + 菜单归属都由共享布局决定。
+  // ⚡ Swarm：kimi KAP 为原生会话切换，antigravity 为 `/swarm` 前缀开关。
   const barLayout = useComposerBarLayout(sessionId, cardRef, {
     isPlan,
     planSupported,
@@ -363,6 +371,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     showGoal,
     goalMode,
     goalActive,
+    swarmMode,
     xagentCapable: canXAgent,
     xagentActive: xagentController.active,
     showCornerToggle: showCornerToggle && !archived,
@@ -373,14 +382,18 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const onXAgentOpenChange = useCallback((next: boolean): void => {
     setXagentOpen(next);
     if (!next) setXagentAutoExpandParams(false);
-    if (next) setGoalMode(false);
+    if (next) {
+      setGoalMode(false);
+      setSwarmMode(false);
+    }
   }, []);
   const xagentAnchorRef = barLayout.hideXAgent ? xagentPlusRef : xagentTriggerRef;
   const toggleGoalMode = (): void => {
     if (archived) return;
     if (!goalCapable) return; // 兜底：控件本不渲染，仅防能力快照竞态
-    if (isPlan) void useChatStore.getState().setPlanMode(false); // 互斥：退出 Plan
+    if (isPlan) void useChatStore.getState().setPlanMode(false, sessionId); // 互斥：退出 Plan
     if (!goalMode) {
+      setSwarmMode(false);
       xagentController.clear();
       setXagentOpen(false);
     }
@@ -388,11 +401,25 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     chipRef.current?.focus();
   };
 
+  const toggleSwarmSlashMode = (): void => {
+    if (archived) return;
+    setSwarmMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setGoalMode(false);
+        xagentController.clear();
+        setXagentOpen(false);
+      }
+      return next;
+    });
+    chipRef.current?.focus();
+  };
+
   const cycleMode = (): void => {
     if (archived || !planSupported) return;
     const setPlanMode = useChatStore.getState().setPlanMode;
     if (!isPlan) setGoalMode(false); // 进入 Plan → 退出目标模式（二者互斥）
-    void setPlanMode(!isPlan);
+    void setPlanMode(!isPlan, sessionId);
   };
 
   const menus = useComposerMenusAndHotkeys({
@@ -414,6 +441,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const composerPlaceholder = composerPlaceholderText(t, {
     archived,
     goalMode,
+    swarmMode,
     isPlan,
     inFlight,
     starting,
@@ -562,7 +590,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               {ENGINE_LABELS[meta.engine]} · {t('mcpToolUnsupported')}
             </div>
           )}
-
           <OnboardingTipBanner
             storageKey="cyberslots:composer-tip-dismissed"
             text={t('onboardingTipComposer')}
@@ -575,7 +602,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             <EngineBadge sessionId={sessionId} onSwitchEngine={flushDraft} />
             {/* + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器 / 电脑控制。
                 当输入框因右侧面板变窄时，按梯队承接从底栏退避的模式开关（Goal/Swarm/Race/Plan/Permission），
-                并在内部存在活跃模式时点亮金色微标，彻底释放右侧空间以保全模型与思考深度。 */}
+                并在内部存在活跃模式时将加号图标着色为金色，彻底释放右侧空间以保全模型与思考深度。 */}
             <AddMenu
               sessionId={sessionId}
               disabled={archived}
@@ -589,6 +616,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               isPlan={isPlan}
               onTogglePlan={cycleMode}
               planSupported={planSupported}
+              swarmMode={swarmMode}
+              onToggleSwarmMode={toggleSwarmSlashMode}
               goalMode={goalMode}
               goalActive={goalActive}
               goalEditable={goalCapable}
@@ -612,83 +641,94 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               }}
             />
 
-            {/* files 内联入口：位置由共享布局决定（默认 menu，不占底栏）。 */}
-            <AnimatedBarItem visible={barLayout.barFiles}>
-              <Tip content={t('addFiles')}>
-                <button
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={archived}
-                  aria-label={t('addFiles')}
-                  className="flex items-center rounded-full px-2.5 py-1 text-ui text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
-                >
-                  <Paperclip size={13} className="shrink-0" />
-                </button>
-              </Tip>
-            </AnimatedBarItem>
-
-            {/* PermissionPicker: 独立平滑动画展开/收起（引擎只有一档 → 整条隐藏） */}
-            <AnimatedBarItem visible={barLayout.barPermission}>
-              <PermissionPicker sessionId={sessionId} />
-            </AnimatedBarItem>
-
-            {/* PlanToggle: 独立平滑动画展开/收起（引擎级无 Plan 轴 → 整条隐藏） */}
-            <AnimatedBarItem visible={barLayout.barPlan}>
-              <PlanToggle
-                isPlan={isPlan}
-                onToggle={cycleMode}
-                planSupported={planSupported}
-              />
-            </AnimatedBarItem>
-
-            {/* SwarmToggle: 独立平滑动画展开/收起（显隐来自共享布局的可用性与宽度退避） */}
-            <AnimatedBarItem visible={barLayout.barSwarm}>
-              <SwarmToggle sessionId={sessionId} />
-            </AnimatedBarItem>
-
-            {/* TowerToggle: 独立平滑动画展开/收起（合取 towerCapable，消除不支持引擎下的 6px 空壳间距） */}
-            <AnimatedBarItem visible={barLayout.barTower}>
-              <TowerToggle sessionId={sessionId} />
-            </AnimatedBarItem>
-
-            {/* RaceToggle: 独立平滑动画展开/收起 */}
-            <AnimatedBarItem visible={barLayout.barRace}>
-              <RaceToggle sessionId={sessionId} />
-            </AnimatedBarItem>
-
-            {canXAgent && (
-              <AnimatedBarItem visible={barLayout.barXAgent}>
-                <XAgentTriggerSlot
-                  controller={xagentController}
-                  open={xagentOpen}
-                  onOpenChange={onXAgentOpenChange}
-                  activeEngine={activeXAgentEngine}
-                  onActiveEngine={setActiveXAgentEngine}
-                  anchorRef={xagentAnchorRef}
-                  buttonRef={xagentTriggerRef}
-                  autoExpandParams={xagentAutoExpandParams}
-                />
-              </AnimatedBarItem>
-            )}
-
-            {/* Goal: 独立平滑动画展开/收起 */}
-            <AnimatedBarItem visible={barLayout.barGoal}>
-              <Tip content={t('goalToggle')}>
-                <button
-                  onClick={toggleGoalMode}
-                  disabled={!goalCapable}
-                  className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition disabled:cursor-not-allowed disabled:opacity-60 ${goalMode || goalActive ? 'bg-accent-soft font-medium text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
-                >
-                  {/* Target 是三层同心圆，fill 会糊成纯色圆点 — 保持描边，激活态靠底色/文字色区分 */}
-                  <Target size={13} />
-                </button>
-              </Tip>
-            </AnimatedBarItem>
-            <ComposerCornerExpandButton
-              visible={barLayout.barExpand}
-              expanded={expanded}
-              archived={archived}
-              onToggle={toggleExpanded}
-            />
+            {(() => {
+              const barItems: Partial<Record<ComposerActionId, JSX.Element | null>> = {
+                files: (
+                  <AnimatedBarItem key="files" visible={barLayout.barFiles}>
+                    <Tip content={t('addFiles')}>
+                      <button
+                        onClick={() => fileInputRef.current?.click()}
+                        disabled={archived}
+                        aria-label={t('addFiles')}
+                        className="flex items-center rounded-full px-2.5 py-1 text-ui text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+                      >
+                        <Paperclip size={13} className="shrink-0" />
+                      </button>
+                    </Tip>
+                  </AnimatedBarItem>
+                ),
+                permission: (
+                  <AnimatedBarItem key="permission" visible={barLayout.barPermission}>
+                    <PermissionPicker sessionId={sessionId} />
+                  </AnimatedBarItem>
+                ),
+                plan: (
+                  <AnimatedBarItem key="plan" visible={barLayout.barPlan}>
+                    <PlanToggle
+                      isPlan={isPlan}
+                      onToggle={cycleMode}
+                      planSupported={planSupported}
+                    />
+                  </AnimatedBarItem>
+                ),
+                swarm: (
+                  <AnimatedBarItem key="swarm" visible={barLayout.barSwarm}>
+                    <SwarmToggle
+                      sessionId={sessionId}
+                      swarmOn={swarmMode}
+                      onToggleSlash={toggleSwarmSlashMode}
+                    />
+                  </AnimatedBarItem>
+                ),
+                tower: (
+                  <AnimatedBarItem key="tower" visible={barLayout.barTower}>
+                    <TowerToggle sessionId={sessionId} />
+                  </AnimatedBarItem>
+                ),
+                race: (
+                  <AnimatedBarItem key="race" visible={barLayout.barRace}>
+                    <RaceToggle sessionId={sessionId} />
+                  </AnimatedBarItem>
+                ),
+                xagent: canXAgent ? (
+                  <AnimatedBarItem key="xagent" visible={barLayout.barXAgent}>
+                    <XAgentTriggerSlot
+                      controller={xagentController}
+                      open={xagentOpen}
+                      onOpenChange={onXAgentOpenChange}
+                      activeEngine={activeXAgentEngine}
+                      onActiveEngine={setActiveXAgentEngine}
+                      anchorRef={xagentAnchorRef}
+                      buttonRef={xagentTriggerRef}
+                      autoExpandParams={xagentAutoExpandParams}
+                    />
+                  </AnimatedBarItem>
+                ) : null,
+                goal: (
+                  <AnimatedBarItem key="goal" visible={barLayout.barGoal}>
+                    <Tip content={t('goalToggle')}>
+                      <button
+                        onClick={toggleGoalMode}
+                        disabled={!goalCapable}
+                        className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition disabled:cursor-not-allowed disabled:opacity-60 ${goalMode || goalActive ? 'bg-accent-soft font-medium text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
+                      >
+                        <Target size={13} />
+                      </button>
+                    </Tip>
+                  </AnimatedBarItem>
+                ),
+                expand: (
+                  <ComposerCornerExpandButton
+                    key="expand"
+                    visible={barLayout.barExpand}
+                    expanded={expanded}
+                    archived={archived}
+                    onToggle={toggleExpanded}
+                  />
+                ),
+              };
+              return barLayout.orderedActions.map((action) => barItems[action] ?? null);
+            })()}
 
             <div className="flex-1" />
 
@@ -1918,7 +1958,7 @@ function CtxFullDialog({
 
 /** 控件条的 + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器控制 / 电脑控制。
  *  当控件条因右侧面板挤压变窄时，按梯队承接底栏退避的模式开关（Goal/Swarm/Race/Plan/Permission），
- *  并在内部存在活跃模式时点亮金色微标，彻底释放右侧空间以保全模型与思考深度。 */
+ *  并在内部存在活跃模式时将加号图标着色为金色，彻底释放右侧空间以保全模型与思考深度。 */
 export function AddMenu({
   sessionId,
   disabled = false,
@@ -1930,6 +1970,8 @@ export function AddMenu({
   isPlan = false,
   onTogglePlan,
   planSupported = true,
+  swarmMode = false,
+  onToggleSwarmMode,
   goalMode = false,
   goalActive = false,
   goalEditable = true,
@@ -1951,6 +1993,8 @@ export function AddMenu({
   isPlan?: boolean;
   onTogglePlan?: () => void;
   planSupported?: boolean;
+  swarmMode?: boolean;
+  onToggleSwarmMode?: () => void;
   goalMode?: boolean;
   goalActive?: boolean;
   goalEditable?: boolean;
@@ -1963,7 +2007,7 @@ export function AddMenu({
 }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const [menuView, setMenuView] = useState<'root' | 'accounts'>('root');
+  const [menuView, setMenuView] = useState<'root' | 'accounts' | 'permissions'>('root');
   useEffect(() => {
     if (disabled) setOpen(false);
   }, [disabled]);
@@ -1971,6 +2015,8 @@ export function AddMenu({
     if (!open) setMenuView('root');
   }, [open]);
   const { menuOpen, leaving } = useMenuAnimation(open);
+  const settingsLoaded = useChatStore((s) => s.settings !== null);
+  const defaultPermissionMode = useChatStore((s) => s.settings?.defaultPermissionMode);
   const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
@@ -2004,10 +2050,23 @@ export function AddMenu({
   };
 
   // --- 折叠收纳项的状态与交互 ---
-  // 1. Swarm（仅 kimi KAP 原生面有此项：其余引擎菜单不收录，委派交由模型自主）
-  const swarmOn = useChatStore((s) => !!s.ui[sessionId]?.swarm);
+  // 1. Swarm（Kimi KAP 为原生会话切换，Antigravity 为 /swarm 前缀开关）
+  const swarmKind = composerSwarmKind(meta?.engine, meta?.capabilities);
+  const nativeSwarmOn = useChatStore((s) => !!s.ui[sessionId]?.swarm);
+  const swarmOn =
+    swarmKind === 'session-toggle'
+      ? nativeSwarmOn
+      : swarmKind === 'slash-prefix'
+        ? swarmMode
+        : false;
   const toggleSwarm = (): void => {
-    void useChatStore.getState().setSwarm(sessionId, !swarmOn);
+    if (swarmKind === 'session-toggle') {
+      void useChatStore.getState().setSwarm(sessionId, !nativeSwarmOn);
+      return;
+    }
+    if (swarmKind === 'slash-prefix') {
+      onToggleSwarmMode?.();
+    }
   };
 
   // 2. Race
@@ -2033,18 +2092,24 @@ export function AddMenu({
   // 5. Tower（仅 kimi KAP 原生面）：菜单承接的活跃态与开启入口复用 TowerToggle。
   const towerOn = useChatStore((s) => s.ui[sessionId]?.tower === true);
 
-  // 可见性完全来自共享菜单归属；active 状态只点亮金色微标与分割线，
+  // 可见性完全来自共享菜单归属；active 状态只着色金色加号与分割线，
   // 菜单不支持的项不会出现，因此也不会留下孤立空分割线。
   const collapsed = resolveAddMenuCollapsedState({
     menuActions,
     isPlan,
-    permActive: perm.current === 'yolo',
+    permActive:
+      settingsLoaded && isComposerPermissionActive(meta?.engine, perm.current, defaultPermissionMode),
     swarmOn,
     towerOn,
     raceActive: unfinishedRaces.length > 0,
     xagentActive,
     goalOn,
   });
+  const triggerClass = disabled
+    ? `cursor-not-allowed opacity-50 ${collapsed.hasActiveCollapsed ? 'text-accent' : 'text-ink-faint'}`
+    : `${open ? 'bg-bg-hover' : 'hover:bg-bg-hover'} ${
+        collapsed.hasActiveCollapsed ? 'text-accent' : open ? 'text-ink' : 'text-ink-faint hover:text-ink'
+      }`;
   return (
     <div className={`relative ${className ?? ''}`}>
       <Tip content={accountSlot.switchingLabel ?? t('addMenu')}>
@@ -2052,17 +2117,14 @@ export function AddMenu({
           ref={xagentAnchorRef}
           onClick={() => setOpen(!open)}
           disabled={disabled}
-          className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition ${disabled ? 'cursor-not-allowed text-ink-faint opacity-50' : open ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition ${triggerClass}`}
         >
           {accountSlot.switching ? <BrandSpinner size={13} color="var(--accent)" /> : <Plus size={14} />}
-          {collapsed.hasActiveCollapsed && (
-            <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-accent pointer-events-none" />
-          )}
         </button>
       </Tip>
       {menuOpen && !disabled && (
         <Dropdown
-          onClose={menuView === 'accounts' ? () => setMenuView('root') : () => setOpen(false)}
+          onClose={menuView !== 'root' ? () => setMenuView('root') : () => setOpen(false)}
           overlayOnClose={() => setOpen(false)}
           leaving={leaving}
         >
@@ -2077,16 +2139,26 @@ export function AddMenu({
               onBack={() => setMenuView('root')}
               onClose={() => setOpen(false)}
             />
+          ) : menuView === 'permissions' ? (
+            <AddMenuPermissionSubmenu
+              options={perm.options}
+              current={perm.current}
+              onSelect={perm.select}
+              onBack={() => setMenuView('root')}
+              onClose={() => setOpen(false)}
+            />
           ) : (
             <AddMenuItems
               expanded={expanded}
               blockedHint={blockedHint}
               toolSupport={toolSupport}
               collapsed={collapsed}
+              menuActions={menuActions}
               planSupported={planSupported}
               isPlan={isPlan}
               permCurrent={perm.current}
               permCycle={perm.cycle}
+              onOpenPermissions={() => setMenuView('permissions')}
               swarmOn={swarmOn}
               raceRunning={raceRunning}
               unfinishedRacesCount={unfinishedRaces.length}
@@ -2169,7 +2241,7 @@ function Dropdown({
       )}
       <div
         style={anchor ? anchorStyle() : undefined}
-        className={`z-40 min-w-40 rounded-[18px] border border-line/70 bg-bg-input py-1 shadow-xl ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${anchor ? '' : `absolute bottom-9 ${align === 'left' ? 'left-0' : 'right-0'}`}`}
+        className={`z-40 min-w-40 max-w-[calc(100vw-16px)] rounded-[18px] border border-line/70 bg-bg-input py-1 shadow-xl ${leaving ? 'pop-out pointer-events-none' : 'pop-in'} ${anchor ? '' : `absolute bottom-9 ${align === 'left' ? 'left-0' : 'right-0'}`}`}
       >
         {children}
       </div>

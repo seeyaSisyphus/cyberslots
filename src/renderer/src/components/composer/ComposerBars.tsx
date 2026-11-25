@@ -2,6 +2,9 @@ import { useRef, useState } from 'react';
 import {
   ArrowUp,
   Bot,
+  Check,
+  ChevronLeft,
+  ChevronRight,
   ClipboardList,
   Clock,
   CornerDownRight,
@@ -12,6 +15,11 @@ import {
   Target,
   Zap,
 } from 'lucide-react';
+import {
+  COMPOSER_ACTION_PRIORITY,
+  composerSwarmKind,
+  type ComposerActionId,
+} from '@shared/composerLayout';
 import type { McpToolSupport, PermissionMode, TowerBranchList } from '@shared/types';
 import { useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
@@ -25,11 +33,11 @@ import type { AddMenuCollapsedState } from '../composerBarLayout';
 import { RaceHorse } from '../RaceHorse';
 import { Select } from '../Select';
 import { Tip } from '../Tip';
-import { PERM_ICONS, PERM_ICON_TINTS, PERM_LABEL_KEYS } from './composerHelpers';
+import { PERM_DESC_KEYS, PERM_ICONS, PERM_ICON_TINTS, PERM_LABEL_KEYS } from './composerHelpers';
 
 /** `+` 菜单行样式：AddMenuItems 的折叠项与 Tower 菜单承接变体共用，避免复制一份行样式。 */
 export const ADD_MENU_ITEM_CLASS =
-  'flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover';
+  'flex w-full items-center gap-2 whitespace-nowrap px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover';
 
 /** 底栏模式开关的平滑收放包装容器（水平宽度/透明度/缩放协同平滑过渡，右外边距抵消父级 gap）。 */
 export function AnimatedBarItem({
@@ -93,21 +101,42 @@ export function PlanToggle({
   );
 }
 
-/** ⚡ Swarm — 仅 kimi KAP 有原生面（capabilities.swarm）：会话级 swarm_mode 开关。 */
-export function SwarmToggle({ sessionId }: { sessionId: string }): JSX.Element | null {
+/** ⚡ Swarm — Kimi KAP 原生切换 `swarm_mode`；Antigravity 为下条消息挂载 `/swarm` 前缀。 */
+export function SwarmToggle({
+  sessionId,
+  swarmOn = false,
+  onToggleSlash,
+}: {
+  sessionId: string;
+  swarmOn?: boolean;
+  onToggleSlash?: () => void;
+}): JSX.Element | null {
   const t = useT();
-  const nativeCapable = useChatStore(
-    (s) => !!s.sessions.find((m) => m.id === sessionId)?.capabilities?.swarm,
-  );
-  const on = useChatStore((s) => !!s.ui[sessionId]?.swarm);
-  if (!nativeCapable) return null;
+  const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
+  const nativeOn = useChatStore((s) => !!s.ui[sessionId]?.swarm);
+  const kind = composerSwarmKind(meta?.engine, meta?.capabilities);
+  if (!kind) return null;
+  const on = kind === 'session-toggle' ? nativeOn : swarmOn;
+  const tip =
+    kind === 'session-toggle'
+      ? `${on ? t('swarmOn') : t('swarmOff')}${t('swarmNativeTag')}`
+      : on
+        ? t('swarmSlashOn')
+        : t('swarmSlashOff');
   const toggle = (): void => {
-    void useChatStore.getState().setSwarm(sessionId, !on);
+    if (kind === 'session-toggle') {
+      void useChatStore.getState().setSwarm(sessionId, !nativeOn);
+      return;
+    }
+    onToggleSlash?.();
   };
   return (
-    <Tip content={`${on ? t('swarmOn') : t('swarmOff')}${t('swarmNativeTag')}`}>
+    <Tip content={tip}>
       <button
+        type="button"
         onClick={toggle}
+        aria-label={t('composerSettingsActionSwarm')}
+        aria-pressed={on}
         className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${
           on
             ? 'bg-accent-soft font-medium text-accent'
@@ -529,15 +558,79 @@ export function TowerBasePickerBody({
   );
 }
 
+export function AddMenuPermissionSubmenu({
+  options,
+  current,
+  onSelect,
+  onBack,
+  onClose,
+}: {
+  options: PermissionMode[];
+  current: PermissionMode;
+  onSelect: (mode: PermissionMode) => void;
+  onBack: () => void;
+  onClose: () => void;
+}): JSX.Element {
+  const t = useT();
+  return (
+    <div className="w-[260px] max-w-[calc(100vw-32px)] py-0.5">
+      <div className="grid grid-cols-[1fr_minmax(0,auto)_1fr] items-center gap-2 px-2 pb-1">
+        <button
+          type="button"
+          onClick={onBack}
+          className="flex h-6 min-w-0 items-center justify-self-start gap-0.5 rounded-lg px-1.5 text-[11px] font-medium leading-6 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        >
+          <ChevronLeft size={13} className="relative top-px shrink-0" />
+          <span className="truncate">{t('back')}</span>
+        </button>
+        <span className="min-w-0 truncate text-center text-[12px] font-semibold leading-6 text-ink">
+          {t('permission')}
+        </span>
+        <span />
+      </div>
+      <div className="space-y-0.5 px-1">
+        {options.map((m) => {
+          const Icon = PERM_ICONS[m];
+          const active = m === current;
+          return (
+            <button
+              key={m}
+              type="button"
+              onClick={() => {
+                onSelect(m);
+                onClose();
+              }}
+              className={`flex w-full items-start gap-2 rounded-lg px-2.5 py-1.5 text-left text-ui transition hover:bg-bg-hover ${
+                active ? 'bg-accent-soft/60 font-semibold text-accent' : 'text-ink'
+              }`}
+            >
+              <Icon size={13} className={`mt-[3.5px] shrink-0 ${PERM_ICON_TINTS[m]}`} />
+              <span className="min-w-0 flex-1">
+                <span className="block">{t(PERM_LABEL_KEYS[m])}</span>
+                <span className="mt-0.5 block text-[11px] font-normal leading-4 text-ink-faint">
+                  {t(PERM_DESC_KEYS[m])}
+                </span>
+              </span>
+              {active && <Check size={13} className="mt-1 shrink-0 text-accent" />}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export function AddMenuItems({
   expanded,
   blockedHint,
   toolSupport,
   collapsed,
+  menuActions,
   planSupported,
   isPlan,
   permCurrent,
   permCycle,
+  onOpenPermissions,
   swarmOn,
   raceRunning,
   unfinishedRacesCount,
@@ -561,10 +654,12 @@ export function AddMenuItems({
   blockedHint: string | undefined;
   toolSupport: McpToolSupport;
   collapsed: AddMenuCollapsedState;
+  menuActions?: readonly ComposerActionId[];
   planSupported: boolean;
   isPlan: boolean;
   permCurrent: PermissionMode;
   permCycle: () => void;
+  onOpenPermissions?: () => void;
   swarmOn: boolean;
   raceRunning: boolean;
   unfinishedRacesCount: number;
@@ -589,41 +684,172 @@ export function AddMenuItems({
   const item = ADD_MENU_ITEM_CLASS;
   const blockedCls = toolSupport !== 'supported' ? ' opacity-45 cursor-not-allowed' : '';
   const CurrentPermIcon = PERM_ICONS[permCurrent];
-
-  return (
-    <>
-      {/* files / expand 由共享菜单归属决定：可见 inline 时不在菜单重复（expand=auto 除外）。 */}
-      {collapsed.filesMenuVisible && (
+  const orderSource = menuActions ?? COMPOSER_ACTION_PRIORITY;
+  const utilityNodes: Partial<Record<ComposerActionId, JSX.Element | null>> = {
+    files: collapsed.filesMenuVisible ? (
+      <button
+        key="files"
+        onClick={() => {
+          onClose();
+          onPickFiles();
+        }}
+        className={item}
+      >
+        <Paperclip size={13} className="shrink-0 text-ink-faint" />
+        {t('addFiles')}
+      </button>
+    ) : null,
+    expand: collapsed.expandMenuVisible ? (
+      <AddMenuExpandItem
+        key="expand"
+        expanded={expanded}
+        className={item}
+        onClick={() => {
+          onClose();
+          onExpand();
+        }}
+      />
+    ) : null,
+  };
+  const modeNodes: Partial<Record<ComposerActionId, JSX.Element | null>> = {
+    plan: collapsed.planVisible ? (
+      <Tip key="plan" content={!planSupported ? t('planUnsupportedDsh') : undefined} disabled={planSupported}>
         <button
           onClick={() => {
             onClose();
-            onPickFiles();
+            onTogglePlan?.();
           }}
-          className={item}
+          disabled={!planSupported}
+          className={`${item} justify-between ${!planSupported ? 'opacity-45 cursor-not-allowed' : ''}`}
         >
-          <Paperclip size={13} className="text-ink-faint" />
-          {t('addFiles')}
+          <span className="flex items-center gap-2">
+            <ClipboardList size={13} className={`shrink-0 ${isPlan ? 'text-accent' : 'text-ink-faint'}`} />
+            <span>{t('modePlan')}</span>
+          </span>
+          {isPlan && (
+            <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+              ON
+            </span>
+          )}
         </button>
-      )}
-      {collapsed.expandMenuVisible && (
-        <AddMenuExpandItem
-          expanded={expanded}
-          className={item}
-          onClick={() => {
-            onClose();
-            onExpand();
-          }}
-        />
-      )}
+      </Tip>
+    ) : null,
+    permission: collapsed.permCollapsedVisible ? (
+      <button
+        key="permission"
+        onClick={onOpenPermissions ?? permCycle}
+        className={`${item} justify-between`}
+      >
+        <span className="flex items-center gap-2">
+          <CurrentPermIcon size={13} className={`shrink-0 ${PERM_ICON_TINTS[permCurrent]}`} />
+          <span>{t('permission')}</span>
+        </span>
+        <span className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-ink-soft">
+          {t(PERM_LABEL_KEYS[permCurrent])}
+          {onOpenPermissions && <ChevronRight size={12} className="text-ink-faint" />}
+        </span>
+      </button>
+    ) : null,
+    swarm: collapsed.swarmCollapsedVisible ? (
+      <button
+        key="swarm"
+        onClick={() => {
+          onClose();
+          onToggleSwarm();
+        }}
+        className={`${item} justify-between`}
+      >
+        <span className="flex items-center gap-2">
+          <Zap size={13} className={`shrink-0 ${swarmOn ? 'text-accent' : 'text-ink-faint'}`} fill={swarmOn ? 'currentColor' : 'none'} />
+          <span>{t('composerSettingsActionSwarm')}</span>
+        </span>
+        {swarmOn && (
+          <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+            ON
+          </span>
+        )}
+      </button>
+    ) : null,
+    tower: collapsed.towerCollapsedVisible && towerItem ? <span key="tower">{towerItem}</span> : null,
+    race: collapsed.raceCollapsedVisible ? (
+      <button
+        key="race"
+        onClick={() => {
+          onClose();
+          onHandleRace();
+        }}
+        className={`${item} justify-between`}
+      >
+        <span className="flex items-center gap-2">
+          <RaceHorse size={14} className={`shrink-0 ${raceRunning ? 'text-accent' : 'text-ink-faint'}`} />
+          <span>{t('composerRaceMenu')}</span>
+        </span>
+        {raceRunning ? (
+          <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+            {t('statusRunning')}
+          </span>
+        ) : unfinishedRacesCount > 0 ? (
+          <span className="shrink-0 rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">
+            {t('interrupted')}
+          </span>
+        ) : null}
+      </button>
+    ) : null,
+    xagent: collapsed.xagentCollapsedVisible ? (
+      <button
+        key="xagent"
+        onClick={() => {
+          onClose();
+          onOpenXAgent?.();
+        }}
+        className={`${item} justify-between`}
+      >
+        <span className="flex items-center gap-2">
+          <Bot size={13} className={`shrink-0 ${xagentOn ? 'text-accent' : 'text-ink-faint'}`} />
+          <span>{t('xagentTitle')}</span>
+        </span>
+        {xagentOn && xagentSummary && (
+          <span className="max-w-[96px] shrink-0 truncate rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+            {xagentSummary}
+          </span>
+        )}
+      </button>
+    ) : null,
+    goal: collapsed.goalCollapsedVisible ? (
+      <button
+        key="goal"
+        onClick={() => {
+          onClose();
+          onToggleGoal?.();
+        }}
+        disabled={!goalEditable}
+        className={`${item} justify-between disabled:cursor-not-allowed disabled:opacity-55`}
+      >
+        <span className="flex items-center gap-2">
+          <Target size={13} className={`shrink-0 ${goalOn ? 'text-accent' : 'text-ink-faint'}`} />
+          <span>{t('goalSet')}</span>
+        </span>
+        {goalOn && (
+          <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+            ON
+          </span>
+        )}
+      </button>
+    ) : null,
+  };
+
+  return (
+    <>
+      {orderSource.map((id) => utilityNodes[id] ?? null)}
       <Tip content={blockedHint} disabled={!blockedHint}>
         <button onClick={() => onOpenControl('browser')} className={item + blockedCls}>
-          <Globe size={13} className="text-ink-faint" />
+          <Globe size={13} className="shrink-0 text-ink-faint" />
           {t('browserControl')}
         </button>
       </Tip>
       <Tip content={blockedHint} disabled={!blockedHint}>
         <button onClick={() => onOpenControl('computer')} className={item + blockedCls}>
-          <Monitor size={13} className="text-ink-faint" />
+          <Monitor size={13} className="shrink-0 text-ink-faint" />
           {t('computerControl')}
         </button>
       </Tip>
@@ -633,128 +859,7 @@ export function AddMenuItems({
       {collapsed.hasAnyCollapsed && (
         <>
           <div className="my-1 border-t border-line" />
-
-          {collapsed.planVisible && (
-            <Tip content={!planSupported ? t('planUnsupportedDsh') : undefined} disabled={planSupported}>
-              <button
-                onClick={() => {
-                  onClose();
-                  onTogglePlan?.();
-                }}
-                disabled={!planSupported}
-                className={`${item} justify-between ${!planSupported ? 'opacity-45 cursor-not-allowed' : ''}`}
-              >
-                <span className="flex items-center gap-2">
-                  <ClipboardList size={13} className={isPlan ? 'text-accent' : 'text-ink-faint'} />
-                  <span>{t('modePlan')}</span>
-                </span>
-                {isPlan && (
-                  <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                    ON
-                  </span>
-                )}
-              </button>
-            </Tip>
-          )}
-
-          {collapsed.permCollapsedVisible && (
-            <button onClick={permCycle} className={`${item} justify-between`}>
-              <span className="flex items-center gap-2">
-                <CurrentPermIcon size={13} className={PERM_ICON_TINTS[permCurrent]} />
-                <span>{t('permission')}</span>
-              </span>
-              <span className="text-[11px] font-medium text-ink-soft">
-                {t(PERM_LABEL_KEYS[permCurrent])}
-              </span>
-            </button>
-          )}
-
-          {collapsed.swarmCollapsedVisible && (
-            <button
-              onClick={() => {
-                onClose();
-                onToggleSwarm();
-              }}
-              className={`${item} justify-between`}
-            >
-              <span className="flex items-center gap-2">
-                <Zap size={13} className={swarmOn ? 'text-accent' : 'text-ink-faint'} fill={swarmOn ? 'currentColor' : 'none'} />
-                <span>Swarm</span>
-              </span>
-              {swarmOn && (
-                <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                  ON
-                </span>
-              )}
-            </button>
-          )}
-
-          {collapsed.towerCollapsedVisible && towerItem}
-
-          {collapsed.raceCollapsedVisible && (
-            <button
-              onClick={() => {
-                onClose();
-                onHandleRace();
-              }}
-              className={`${item} justify-between`}
-            >
-              <span className="flex items-center gap-2">
-                <RaceHorse size={14} className={raceRunning ? 'text-accent' : 'text-ink-faint'} />
-                <span>{t('composerRaceMenu')}</span>
-              </span>
-              {raceRunning ? (
-                <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                  {t('statusRunning')}
-                </span>
-              ) : unfinishedRacesCount > 0 ? (
-                <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">
-                  {t('interrupted')}
-                </span>
-              ) : null}
-            </button>
-          )}
-
-          {collapsed.xagentCollapsedVisible && (
-            <button
-              onClick={() => {
-                onClose();
-                onOpenXAgent?.();
-              }}
-              className={`${item} justify-between`}
-            >
-              <span className="flex items-center gap-2">
-                <Bot size={13} className={xagentOn ? 'text-accent' : 'text-ink-faint'} />
-                <span>{t('xagentTitle')}</span>
-              </span>
-              {xagentOn && xagentSummary && (
-                <span className="max-w-[96px] truncate rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                  {xagentSummary}
-                </span>
-              )}
-            </button>
-          )}
-
-          {collapsed.goalCollapsedVisible && (
-            <button
-              onClick={() => {
-                onClose();
-                onToggleGoal?.();
-              }}
-              disabled={!goalEditable}
-              className={`${item} justify-between disabled:cursor-not-allowed disabled:opacity-55`}
-            >
-              <span className="flex items-center gap-2">
-                <Target size={13} className={goalOn ? 'text-accent' : 'text-ink-faint'} />
-                <span>{t('goalSet')}</span>
-              </span>
-              {goalOn && (
-                <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                  ON
-                </span>
-              )}
-            </button>
-          )}
+          {orderSource.map((id) => modeNodes[id] ?? null)}
         </>
       )}
     </>

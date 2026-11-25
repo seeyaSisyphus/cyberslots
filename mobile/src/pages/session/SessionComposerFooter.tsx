@@ -1,5 +1,5 @@
 import type { MutableRefObject, ReactNode, RefObject } from 'react';
-import { useEffect, useRef } from 'react';
+import { Fragment, useEffect, useRef } from 'react';
 import {
   ArrowUpRight,
   ArchiveRestore,
@@ -14,7 +14,11 @@ import {
   Square,
   Target,
   Trash2,
+  Zap,
 } from 'lucide-react';
+import type { ComposerActionId } from '@shared/composerLayout';
+import { normalizeEngineId } from '@shared/domain/engine';
+import { permissionModesFor } from '@shared/permissionModes';
 import { useT } from '../../i18n';
 import { addImageFiles, triggerImagePicker } from '../../services/images';
 import { haptics } from '../../services/haptics';
@@ -111,6 +115,7 @@ export interface SessionComposerFooterProps {
   recordSelection: (el: HTMLTextAreaElement) => void;
   tailLoaded: boolean;
   goalMode: boolean;
+  swarmMode?: boolean;
   queueBusy: boolean;
   busy: boolean;
   bgRunning: boolean;
@@ -141,6 +146,7 @@ export interface SessionComposerFooterProps {
   towerActive: boolean;
   onTogglePlanMode: (next: boolean) => void;
   onToggleGoalMode: (next: boolean) => void;
+  onToggleSwarmMode?: () => void;
   onSetTowerMode: (next: boolean) => void;
   setShowPlanTip: (update: boolean | ((v: boolean) => boolean)) => void;
   setShowGoalTip: (update: boolean | ((v: boolean) => boolean)) => void;
@@ -189,43 +195,54 @@ function PermissionMenuRow({
   onClose: () => void;
 }): JSX.Element | null {
   const t = useT();
-  const modes = runtime?.modes?.available ?? [];
-  if (!runtime?.modes || modes.length <= 1) return null;
-  const mode = runtime.modes.current ?? 'default';
+  const engineId = normalizeEngineId(engine);
+  const modes = runtime?.modes?.available?.length
+    ? runtime.modes.available
+    : engineId
+      ? [...permissionModesFor(engineId)]
+      : [];
+  if (modes.length <= 1) return null;
+  const mode = runtime?.modes?.current ?? 'default';
   const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
   const permTint = mode === 'yolo' ? 'text-warn' : mode === 'auto' ? 'text-ok' : 'text-info';
   return (
-    <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-        <PermIcon size={14} className={permTint} />
-      </span>
-      <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
-      <MobileSelect
-        title={t('permission')}
-        value={mode}
-        options={modes.map((m) => ({ value: m, label: permissionModeLabel(m, t) }))}
-        onChange={(m) =>
-          switchPermissionMode({
-            sessionId,
-            engine,
-            from: mode,
-            to: m,
-            busy: sessionRunning,
-            closeMenu: onClose,
-          })
-        }
-        searchable={false}
-        renderTrigger={(selected, handleOpen) => (
+    <MobileSelect
+      title={t('permission')}
+      value={mode}
+      options={modes.map((m) => ({ value: m, label: permissionModeLabel(m, t) }))}
+      onChange={(m) =>
+        switchPermissionMode({
+          sessionId,
+          engine,
+          from: mode,
+          to: m,
+          busy: sessionRunning,
+          closeMenu: onClose,
+        })
+      }
+      searchable={false}
+      renderTrigger={(selected, handleOpen) => (
+        <div
+          onClick={handleOpen}
+          className="flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+        >
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+            <PermIcon size={14} className={permTint} />
+          </span>
+          <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
           <button
             type="button"
-            onClick={handleOpen}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleOpen();
+            }}
             className="rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95"
           >
-            <span className="font-mono">{selected?.label ?? runtime.modes?.current}</span>
+            <span className="font-mono">{selected?.label ?? permissionModeLabel(mode, t)}</span>
           </button>
-        )}
-      />
-    </div>
+        </div>
+      )}
+    />
   );
 }
 
@@ -241,9 +258,14 @@ function PermissionInlineTrigger({
   sessionRunning: boolean;
 }): JSX.Element | null {
   const t = useT();
-  const modes = runtime?.modes?.available ?? [];
-  if (!runtime?.modes || modes.length <= 1) return null;
-  const mode = runtime.modes.current ?? 'default';
+  const engineId = normalizeEngineId(engine);
+  const modes = runtime?.modes?.available?.length
+    ? runtime.modes.available
+    : engineId
+      ? [...permissionModesFor(engineId)]
+      : [];
+  if (modes.length <= 1) return null;
+  const mode = runtime?.modes?.current ?? 'default';
   const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
   const tint = mode === 'yolo' ? 'var(--warn)' : mode === 'auto' ? 'var(--ok)' : 'var(--info)';
   return (
@@ -479,6 +501,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     recordSelection,
     tailLoaded,
     goalMode,
+    swarmMode = false,
     queueBusy,
     busy,
     bgRunning,
@@ -509,6 +532,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     towerActive,
     onTogglePlanMode,
     onToggleGoalMode,
+    onToggleSwarmMode,
     onSetTowerMode,
     setShowPlanTip,
     setShowGoalTip,
@@ -547,6 +571,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     planCapable,
     goalCapable,
     goalMode,
+    swarmMode,
     towerCapable,
     towerActive,
     raceActive: !!unfinishedRaceId,
@@ -557,10 +582,18 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     isOverThreeLines,
     showExpandedInput,
   });
-  const { hide, hideEffort, hideContextRing, menuActions, menuActive, placements, expandVisible, supported } =
-    composerLayout;
-  const menu = new Set(menuActions);
-  const inMenu = (id: (typeof menuActions)[number]): boolean => menu.has(id);
+  const {
+    hide,
+    hideEffort,
+    hideContextRing,
+    menuActions,
+    menuActive,
+    placements,
+    expandVisible,
+    supported,
+    orderedActions,
+    active,
+  } = composerLayout;
   const voiceCapable = supported.voice === true;
   const permissionCapable = supported.permission === true;
   const goalActive = !!runtime?.goal;
@@ -700,7 +733,9 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
             placeholder={
               goalMode
                 ? t('inputPlaceholderGoal')
-                : queueBusy
+                : swarmMode
+                  ? t('swarmModePlaceholder')
+                  : queueBusy
                   ? isZh
                     ? '执行中…（发送即排队）'
                     : 'Running… (send to queue)'
@@ -767,128 +802,175 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                     >
                       <div className="pl-[13px] pr-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">{t('sessionOptions')}</div>
                       <div className="space-y-0.5">
-                        {inMenu('photos') && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              triggerImagePicker(fileInputRef.current, () => setShowMore(false));
-                            }}
-                            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                          >
-                            <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                              <ImageIcon size={14} className="text-info" />
-                            </span>
-                            <span className="min-w-0 flex-1 text-ink">{t('composerSettingsActionPhotos')}</span>
-                            <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                              {t('composerPhotosLimit', { n: imageLimit })}
-                            </span>
-                          </button>
-                        )}
-                        {inMenu('files') && (
-                          <AddFileMenuItem onPick={() => pickDocuments(() => setShowMore(false))} />
-                        )}
-                        {inMenu('expand') && (
-                          <MobileMoreMenuExpandItem
-                            expanded={showExpandedInput}
-                            onToggleFromMenu={() => {
-                              setShowMore(false);
-                              toggleExpandedInput();
-                            }}
-                          />
-                        )}
-                        {inMenu('race') && (
-                          <RaceMenuRows
-                            unfinishedRaceId={unfinishedRaceId}
-                            lastFinishedRaceId={lastFinishedRaceId}
-                            onOpenRaceFire={onOpenRaceFire}
-                            onClose={() => setShowMore(false)}
-                          />
-                        )}
-                        {inMenu('permission') && (
-                          <PermissionMenuRow
-                            sessionId={sessionId}
-                            engine={session.engine}
-                            runtime={runtime}
-                            sessionRunning={sessionRunning}
-                            onClose={() => setShowMore(false)}
-                          />
-                        )}
-
-                        {inMenu('plan') && (
-                          <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-                            <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                              <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
-                            </span>
-                            <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
-                            <button
-                              onClick={() => {
-                                haptics.impact('light');
-                                onTogglePlanMode(!isPlan);
-                                setShowMore(false);
-                              }}
-                              className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
-                              style={{
-                                borderColor: isPlan ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
-                                background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
-                                color: isPlan ? '#fff' : 'var(--ink-faint)',
-                              }}
-                            >
-                              {isPlan ? t('composerSwitchOn') : t('composerSwitchOff')}
-                            </button>
-                          </div>
-                        )}
-
-                        {inMenu('goal') && (
-                          <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-                            <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                              <Target size={14} className={goalMode || goalActive ? 'text-accent' : 'text-ink-soft'} />
-                            </span>
-                            <span className="min-w-0 flex-1 text-ink">{t('goalMode')}</span>
-                            {goalCapable ? (
+                        {(() => {
+                          const togglePlan = (): void => {
+                            haptics.impact('light');
+                            onTogglePlanMode(!isPlan);
+                            setShowMore(false);
+                          };
+                          const toggleGoal = (): void => {
+                            haptics.impact('light');
+                            onToggleGoalMode(!goalMode);
+                            setShowMore(false);
+                          };
+                          const toggleSwarm = (): void => {
+                            if (!onToggleSwarmMode) return;
+                            haptics.impact('light');
+                            onToggleSwarmMode();
+                            setShowMore(false);
+                          };
+                          const menuNodes: Partial<Record<ComposerActionId, ReactNode>> = {
+                            photos: (
                               <button
+                                type="button"
                                 onClick={() => {
-                                  haptics.impact('light');
-                                  onToggleGoalMode(!goalMode);
-                                  setShowMore(false);
+                                  triggerImagePicker(fileInputRef.current, () => setShowMore(false));
                                 }}
-                                className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
-                                style={{
-                                  borderColor: goalMode ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
-                                  background: goalMode ? 'var(--accent)' : 'var(--bg-panel)',
-                                  color: goalMode ? '#fff' : 'var(--ink-faint)',
-                                }}
+                                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                               >
-                                {goalMode ? t('composerSwitchOn') : t('composerSwitchOff')}
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                  <ImageIcon size={14} className="text-info" />
+                                </span>
+                                <span className="min-w-0 flex-1 text-ink">{t('composerSettingsActionPhotos')}</span>
+                                <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                                  {t('composerPhotosLimit', { n: imageLimit })}
+                                </span>
                               </button>
-                            ) : (
-                              <span className="rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent">
-                                {t('composerSwitchOn')}
-                              </span>
-                            )}
-                          </div>
-                        )}
-
-                        {inMenu('tower') && (
-                          <TowerSwitch capable={towerCapable} active={towerActive} onSetTower={onSetTowerMode} />
-                        )}
-
-                        {inMenu('xagent') && (
-                          <XAgentTriggerMenuItem
-                            active={xagentActive}
-                            summary={xagentSummary}
-                            onOpen={() => {
-                              setShowMore(false);
-                              onOpenXAgent();
-                            }}
-                          />
-                        )}
-                        {inMenu('voice') && (
-                          <VoiceMenuRow
-                            active={sttActive}
-                            onToggle={onToggleVoiceInput}
-                            onClose={() => setShowMore(false)}
-                          />
-                        )}
+                            ),
+                            files: <AddFileMenuItem onPick={() => pickDocuments(() => setShowMore(false))} />,
+                            expand: (
+                              <MobileMoreMenuExpandItem
+                                expanded={showExpandedInput}
+                                onToggleFromMenu={() => {
+                                  setShowMore(false);
+                                  toggleExpandedInput();
+                                }}
+                              />
+                            ),
+                            race: (
+                              <RaceMenuRows
+                                unfinishedRaceId={unfinishedRaceId}
+                                lastFinishedRaceId={lastFinishedRaceId}
+                                onOpenRaceFire={onOpenRaceFire}
+                                onClose={() => setShowMore(false)}
+                              />
+                            ),
+                            permission: (
+                              <PermissionMenuRow
+                                sessionId={sessionId}
+                                engine={session.engine}
+                                runtime={runtime}
+                                sessionRunning={sessionRunning}
+                                onClose={() => setShowMore(false)}
+                              />
+                            ),
+                            plan: (
+                              <div
+                                onClick={togglePlan}
+                                className="flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                              >
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                  <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
+                                </span>
+                                <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    togglePlan();
+                                  }}
+                                  className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                                  style={{
+                                    borderColor: isPlan ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                                    background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
+                                    color: isPlan ? '#fff' : 'var(--ink-faint)',
+                                  }}
+                                >
+                                  {isPlan ? t('composerSwitchOn') : t('composerSwitchOff')}
+                                </button>
+                              </div>
+                            ),
+                            swarm: (
+                              <div
+                                onClick={toggleSwarm}
+                                className="flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                              >
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                  <Zap size={14} className={active.swarm ? 'text-accent' : 'text-ink-soft'} fill={active.swarm ? 'currentColor' : 'none'} />
+                                </span>
+                                <span className="min-w-0 flex-1 text-ink">{t('composerSettingsActionSwarm')}</span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleSwarm();
+                                  }}
+                                  className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                                  style={{
+                                    borderColor: active.swarm ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                                    background: active.swarm ? 'var(--accent)' : 'var(--bg-panel)',
+                                    color: active.swarm ? '#fff' : 'var(--ink-faint)',
+                                  }}
+                                >
+                                  {active.swarm ? t('composerSwitchOn') : t('composerSwitchOff')}
+                                </button>
+                              </div>
+                            ),
+                            goal: (
+                              <div
+                                onClick={goalCapable ? toggleGoal : undefined}
+                                className={`flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] ${goalCapable ? 'cursor-pointer transition active:bg-bg-hover active:scale-[0.98]' : ''}`}
+                              >
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                  <Target size={14} className={goalMode || goalActive ? 'text-accent' : 'text-ink-soft'} />
+                                </span>
+                                <span className="min-w-0 flex-1 text-ink">{t('goalMode')}</span>
+                                {goalCapable ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      toggleGoal();
+                                    }}
+                                    className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                                    style={{
+                                      borderColor: goalMode ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                                      background: goalMode ? 'var(--accent)' : 'var(--bg-panel)',
+                                      color: goalMode ? '#fff' : 'var(--ink-faint)',
+                                    }}
+                                  >
+                                    {goalMode ? t('composerSwitchOn') : t('composerSwitchOff')}
+                                  </button>
+                                ) : (
+                                  <span className="rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent">
+                                    {t('composerSwitchOn')}
+                                  </span>
+                                )}
+                              </div>
+                            ),
+                            tower: <TowerSwitch capable={towerCapable} active={towerActive} onSetTower={onSetTowerMode} />,
+                            xagent: (
+                              <XAgentTriggerMenuItem
+                                active={xagentActive}
+                                summary={xagentSummary}
+                                onOpen={() => {
+                                  setShowMore(false);
+                                  onOpenXAgent();
+                                }}
+                              />
+                            ),
+                            voice: (
+                              <VoiceMenuRow
+                                active={sttActive}
+                                onToggle={onToggleVoiceInput}
+                                onClose={() => setShowMore(false)}
+                              />
+                            ),
+                          };
+                          return menuActions.map((action) =>
+                            menuNodes[action] ? <Fragment key={action}>{menuNodes[action]}</Fragment> : null,
+                          );
+                        })()}
                         <MobileAntigravitySessionSwitch
                           sessionId={sessionId}
                           session={session}
@@ -903,85 +985,112 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                   </>
                 )}
               </div>
-              <MobileComposerBarExpandButton
-                isOverThreeLines={isOverThreeLines}
-                expanded={showExpandedInput}
-                onToggle={toggleExpandedInput}
-                visible={expandVisible}
-              />
-              {!hide.plan && (
-                <MobileInlineModeButton
-                  icon={<ClipboardList size={14.5} />}
-                  label={t('planMode')}
-                  active={isPlan}
-                  direct={placements.plan === 'inline'}
-                  onDirect={() => onTogglePlanMode(!isPlan)}
-                  onTip={() => setShowPlanTip((v) => !v)}
-                  buttonRef={placements.plan === 'inline' ? undefined : planBtnRef}
-                />
-              )}
-              {!hide.goal && (
-                <MobileInlineModeButton
-                  icon={<Target size={14.5} />}
-                  label={t('goalMode')}
-                  active={goalMode}
-                  direct={placements.goal === 'inline'}
-                  onDirect={() => onToggleGoalMode(!goalMode)}
-                  onTip={() => setShowGoalTip((v) => !v)}
-                  buttonRef={placements.goal === 'inline' ? undefined : goalBtnRef}
-                />
-              )}
-              {!hide.xagent && <XAgentQuickButton onOpen={onOpenXAgent} />}
-              {!hide.permission && permissionCapable && (
-                <PermissionInlineTrigger
-                  sessionId={sessionId}
-                  engine={session.engine}
-                  runtime={runtime}
-                  sessionRunning={sessionRunning}
-                />
-              )}
-              {!hide.tower && (
-                <TowerSwitch
-                  capable={towerCapable}
-                  active={towerActive}
-                  onSetTower={onSetTowerMode}
-                  variant="inline"
-                />
-              )}
-              {!hide.race && (
-                <button
-                  type="button"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={openRaceInline}
-                  aria-label={unfinishedRaceId ? t('raceHomeStripEnter') : t('raceMenuFireNew')}
-                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
-                  style={{ color: 'var(--accent)' }}
-                >
-                  <RaceHorse size={15} strokeWidth={1.5} />
-                </button>
-              )}
-              {!hide.files && (
-                <button
-                  type="button"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => pickDocuments()}
-                  aria-label={t('addFile')}
-                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:scale-90"
-                >
-                  <Paperclip size={14.5} />
-                </button>
-              )}
-              {!hide.photos && (
-                <button
-                  type="button"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={() => triggerImagePicker(fileInputRef.current)}
-                  aria-label={t('composerSettingsActionPhotos')}
-                  className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:scale-90"
-                >
-                  <ImageIcon size={14.5} />
-                </button>
-              )}
+              {(() => {
+                const inlineNodes: Partial<Record<ComposerActionId, ReactNode>> = {
+                  expand: (
+                    <MobileComposerBarExpandButton
+                      isOverThreeLines={isOverThreeLines}
+                      expanded={showExpandedInput}
+                      onToggle={toggleExpandedInput}
+                      visible={expandVisible}
+                    />
+                  ),
+                  plan: !hide.plan ? (
+                    <MobileInlineModeButton
+                      icon={<ClipboardList size={14.5} />}
+                      label={t('planMode')}
+                      active={isPlan}
+                      direct={placements.plan === 'inline'}
+                      onDirect={() => onTogglePlanMode(!isPlan)}
+                      onTip={() => setShowPlanTip((v) => !v)}
+                      buttonRef={placements.plan === 'inline' ? undefined : planBtnRef}
+                    />
+                  ) : null,
+                  swarm: !hide.swarm ? (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (!onToggleSwarmMode) return;
+                        haptics.impact('light');
+                        onToggleSwarmMode();
+                      }}
+                      aria-label={t('composerSettingsActionSwarm')}
+                      aria-pressed={active.swarm === true}
+                      className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
+                      style={{ color: active.swarm ? 'var(--accent)' : 'var(--ink-soft)' }}
+                    >
+                      <Zap size={14.5} fill={active.swarm ? 'currentColor' : 'none'} />
+                    </button>
+                  ) : null,
+                  goal: !hide.goal ? (
+                    <MobileInlineModeButton
+                      icon={<Target size={14.5} />}
+                      label={t('goalMode')}
+                      active={goalMode}
+                      direct={placements.goal === 'inline'}
+                      onDirect={() => onToggleGoalMode(!goalMode)}
+                      onTip={() => setShowGoalTip((v) => !v)}
+                      buttonRef={placements.goal === 'inline' ? undefined : goalBtnRef}
+                    />
+                  ) : null,
+                  xagent: !hide.xagent ? <XAgentQuickButton onOpen={onOpenXAgent} /> : null,
+                  permission:
+                    !hide.permission && permissionCapable ? (
+                      <PermissionInlineTrigger
+                        sessionId={sessionId}
+                        engine={session.engine}
+                        runtime={runtime}
+                        sessionRunning={sessionRunning}
+                      />
+                    ) : null,
+                  tower: !hide.tower ? (
+                    <TowerSwitch
+                      capable={towerCapable}
+                      active={towerActive}
+                      onSetTower={onSetTowerMode}
+                      variant="inline"
+                    />
+                  ) : null,
+                  race: !hide.race ? (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onClick={openRaceInline}
+                      aria-label={unfinishedRaceId ? t('raceHomeStripEnter') : t('raceMenuFireNew')}
+                      className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      <RaceHorse size={15} strokeWidth={1.5} />
+                    </button>
+                  ) : null,
+                  files: !hide.files ? (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onClick={() => pickDocuments()}
+                      aria-label={t('addFile')}
+                      className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:scale-90"
+                    >
+                      <Paperclip size={14.5} />
+                    </button>
+                  ) : null,
+                  photos: !hide.photos ? (
+                    <button
+                      type="button"
+                      onPointerDown={(e) => e.preventDefault()}
+                      onClick={() => triggerImagePicker(fileInputRef.current)}
+                      aria-label={t('composerSettingsActionPhotos')}
+                      className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:scale-90"
+                    >
+                      <ImageIcon size={14.5} />
+                    </button>
+                  ) : null,
+                };
+                return orderedActions.map((action) =>
+                  inlineNodes[action] ? <Fragment key={action}>{inlineNodes[action]}</Fragment> : null,
+                );
+              })()}
             </div>
             <div className="min-w-0 flex-1" />
             <div className="flex min-w-0 shrink items-center gap-1.5">

@@ -10,6 +10,8 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 're
 
 import {
   COMPOSER_PLATFORM_ACTIONS,
+  composerSwarmKind,
+  isComposerPermissionActive,
   resolveComposerBarLayout,
   resolveComposerMenuActions,
   resolveComposerMobileActiveShortcuts,
@@ -25,6 +27,7 @@ import { engineStripsModelPrefix } from '@shared/engineModelCatalog';
 import { effortLabel } from '@shared/format';
 import { modelDisplayLabel } from '@shared/modelCatalog';
 import { normalizeEngineId } from '@shared/domain/engine';
+import { permissionModesFor } from '@shared/permissionModes';
 
 import { useI18nStore, useT } from '../../i18n';
 import type { SessionRuntimeView } from '../../rpc/protocol';
@@ -69,6 +72,7 @@ export interface SessionComposerLayoutInput {
   planCapable: boolean;
   goalCapable: boolean;
   goalMode: boolean;
+  swarmMode?: boolean;
   towerCapable: boolean;
   towerActive: boolean;
   raceActive: boolean;
@@ -93,6 +97,10 @@ export interface SessionComposerLayoutView {
   supported: Readonly<Partial<Record<ComposerActionId, boolean>>>;
   active: Readonly<Partial<Record<ComposerActionId, boolean>>>;
   mobileActiveShortcuts: boolean;
+  /** 动作从左到右的排列顺序（同步控制底栏与加号菜单排序）。 */
+  orderedActions: ComposerActionId[];
+  /** 当前会话是否支持 ⚡ Swarm（Kimi KAP 或 Antigravity /swarm 前缀）。 */
+  swarmCapable: boolean;
   /** 长文展开按钮是否内联显示（auto = 长文/已展开；inline = 直显；menu = 仅菜单）。 */
   expandVisible: boolean;
   cardWidth: number;
@@ -110,7 +118,9 @@ export function readMobileComposerLayout(
 export function useSessionComposerLayout(input: SessionComposerLayoutInput): SessionComposerLayoutView {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
+  const settingsLoaded = useRemoteStore((s) => s.settings !== null);
   const layout = useRemoteStore((s) => s.settings?.composerLayout);
+  const defaultPermissionMode = useRemoteStore((s) => s.settings?.defaultPermissionMode);
   const [cardWidth, setCardWidth] = useState(MOBILE_DEFAULT_CARD_WIDTH);
   const prevRef = useRef<ComposerBarLayoutResult | null>(null);
 
@@ -153,9 +163,21 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
       : effortLabel(currentEffort)
     : '';
 
-  const permissionModes = runtime?.modes?.available ?? [];
+  const permissionModes = runtime?.modes?.available?.length
+    ? runtime.modes.available
+    : engine
+      ? [...permissionModesFor(engine)]
+      : [];
   const permissionCurrent = runtime?.modes?.current ?? 'default';
   const permissionCapable = permissionModes.length > 1;
+  const swarmKind = composerSwarmKind(engine, runtime?.capabilities);
+  const swarmCapable = swarmKind !== null;
+  const swarmActive =
+    swarmKind === 'session-toggle'
+      ? !!runtime?.swarm
+      : swarmKind === 'slash-prefix'
+        ? !!input.swarmMode
+        : false;
   const xagentCapable = input.xagentCapable || input.xagentActive;
   const goalCapable = input.goalCapable || !!runtime?.goal;
   const voiceCapable = input.sttEnabled || input.sttActive;
@@ -163,6 +185,7 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
   const supported = {
     plan: input.planCapable || isPlan,
     permission: permissionCapable,
+    swarm: swarmCapable,
     tower: input.towerCapable,
     race: true,
     xagent: xagentCapable,
@@ -174,7 +197,9 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
   };
   const active: Partial<Record<ComposerActionId, boolean>> = {
     plan: isPlan,
-    permission: permissionCurrent !== 'default',
+    permission:
+      settingsLoaded && isComposerPermissionActive(engine, permissionCurrent, defaultPermissionMode),
+    swarm: swarmActive,
     tower: input.towerActive,
     race: input.raceActive,
     xagent: input.xagentActive,
@@ -208,19 +233,19 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
       hide: next.hide,
       hideEffort: next.hideEffort,
       hideContextRing: next.hideContextRing,
+      orderedActions: next.orderedActions,
     };
   }, [next]);
 
   const placements: Partial<Record<ComposerActionId, ComposerPlacement | null>> = {};
   for (const action of COMPOSER_PLATFORM_ACTIONS.mobile) {
-    placements[action] = resolveComposerPlacement(layout, 'mobile', engine, action);
+    placements[action] = resolveComposerPlacement(layout, 'mobile', action);
   }
 
   const hide = next.hide;
   const expandPlacement = placements.expand ?? null;
   const menuActions = resolveComposerMenuActions({
     platform: 'mobile',
-    engine,
     layout,
     supported,
     hide,
@@ -238,6 +263,8 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
     supported,
     active,
     mobileActiveShortcuts,
+    orderedActions: next.orderedActions,
+    swarmCapable,
     expandVisible,
     cardWidth,
   };

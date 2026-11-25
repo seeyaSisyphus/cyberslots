@@ -4,7 +4,7 @@
  * 1. ModelPicker 胶囊触发器必须带 flex min-w-0 + w-full max-w-full overflow-hidden，
  *    内部模型名 span 带 truncate（不与 overflow-* 同元素，守契约 270），杜绝长模型名越界覆盖 ContextRing / Stop 按钮；
  * 2. ModelPicker 在 hideEffort=true 时隐去「｜思考深度」文字，释放胶囊宽度给模型名；
- * 3. AddMenu 只按共享菜单归属渲染：menuActions 未收录的项不占位、不留孤立空分割线或假阳金点；
+ * 3. AddMenu 只按共享菜单归属渲染：menuActions 未收录的项不占位、不留孤立空分割线或误染加号金色；
  * 4. useComposerBarLayout 绑定 ResizeObserver 随卡片宽度变化实时驱动渐进收起与 ±6px 迟滞防抖。
  */
 import { act, useRef } from 'react';
@@ -161,7 +161,7 @@ describe('AddMenu 折叠区能力门禁与防空分割线', () => {
     document.body.innerHTML = '';
   });
 
-  it('menuActions 未收录 Goal 时不渲染孤立分割线，也不误亮金色活跃角标', () => {
+  it('menuActions 未收录 Goal 时不渲染孤立分割线，也不误染加号金色', () => {
     const { container, root } = mount(
       <AddMenu
         sessionId={SID}
@@ -176,9 +176,10 @@ describe('AddMenu 折叠区能力门禁与防空分割线', () => {
       />,
     );
 
-    // 触发按钮上不应出现活跃微标
+    // 触发按钮不应染金，也不应渲染右上角小点
     const triggerBtn = container.querySelector('button')!;
     expect(triggerBtn.querySelector('.bg-accent')).toBeNull();
+    expect(triggerBtn.className).not.toContain('text-accent');
 
     // 打开菜单：不应出现 border-t 分割线
     act(() => {
@@ -186,7 +187,7 @@ describe('AddMenu 折叠区能力门禁与防空分割线', () => {
     });
     expect(container.querySelector('.border-t.border-line')).toBeNull();
 
-    // 反例自检：共享归属收录 Goal 后，活跃微标与分割线立即出现
+    // 反例自检：共享归属收录 Goal 后，加号变色与分割线立即出现，仍不渲染小点
     act(() => {
       root.render(
         <AddMenu
@@ -202,7 +203,8 @@ describe('AddMenu 折叠区能力门禁与防空分割线', () => {
         />,
       );
     });
-    expect(triggerBtn.querySelector('.bg-accent')).not.toBeNull();
+    expect(triggerBtn.querySelector('.bg-accent')).toBeNull();
+    expect(triggerBtn.className).toContain('text-accent');
     expect(container.querySelector('.border-t.border-line')).not.toBeNull();
   });
 });
@@ -247,24 +249,24 @@ describe('AddMenu 按共享菜单归属渲染 files/expand/Tower', () => {
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(container.textContent).toContain('选择文件');
-    expect(container.textContent).toContain('展开为大输入框');
+    expect(container.textContent).toContain('放大输入框');
 
     // files 已内联可见：菜单不再出现 files，expand 仍在（auto 常驻）。
     act(() => {
       root.render(<AddMenu {...menuProps} menuActions={['expand']} />);
     });
     expect(container.textContent).not.toContain('选择文件');
-    expect(container.textContent).toContain('展开为大输入框');
+    expect(container.textContent).toContain('放大输入框');
 
     // expand=inline 可见：菜单只剩 files。
     act(() => {
       root.render(<AddMenu {...menuProps} menuActions={['files']} />);
     });
     expect(container.textContent).toContain('选择文件');
-    expect(container.textContent).not.toContain('展开为大输入框');
+    expect(container.textContent).not.toContain('放大输入框');
   });
 
-  it('偏好 menu 的 Goal 即使非宽度收起也在菜单中出现，并点亮活跃金点', () => {
+  it('偏好 menu 的 Goal 即使非宽度收起也在菜单中出现，并使加号变色（无右上角小点）', () => {
     const { container } = mount(
       <AddMenu
         {...menuProps}
@@ -273,7 +275,8 @@ describe('AddMenu 按共享菜单归属渲染 files/expand/Tower', () => {
       />,
     );
     const trigger = container.querySelector('button')!;
-    expect(trigger.querySelector('.bg-accent')).not.toBeNull();
+    expect(trigger.querySelector('.bg-accent')).toBeNull();
+    expect(trigger.className).toContain('text-accent');
     act(() => {
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
@@ -283,7 +286,7 @@ describe('AddMenu 按共享菜单归属渲染 files/expand/Tower', () => {
     expect(goalBtn).toBeTruthy();
   });
 
-  it('Tower 被宽度收起时菜单可承接开塔入口，并计入活跃金点', () => {
+  it('Tower 被宽度收起时菜单可承接开塔入口，并使加号变色（无右上角小点）', () => {
     useChatStore.setState({ ui: { [SID]: { ...baseUi(), tower: true } } });
     const { container } = mount(
       <AddMenu
@@ -292,7 +295,8 @@ describe('AddMenu 按共享菜单归属渲染 files/expand/Tower', () => {
       />,
     );
     const trigger = container.querySelector('button')!;
-    expect(trigger.querySelector('.bg-accent')).not.toBeNull();
+    expect(trigger.querySelector('.bg-accent')).toBeNull();
+    expect(trigger.className).toContain('text-accent');
     act(() => {
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
@@ -345,11 +349,11 @@ describe('useComposerBarLayout 响应式 ResizeObserver 联动', () => {
     useChatStore.setState({ sessions: [], ui: {}, piModels: [], efforts: {}, activeSessionId: null });
   });
 
-  it('从 settings.composerLayout 读取当前引擎的 files/expand 位置偏好', () => {
+  it('从 settings.composerLayout 读取设备统一的 files/expand 位置偏好', () => {
     useChatStore.setState({
       settings: {
         language: 'zh',
-        composerLayout: { desktop: { pi: { files: 'inline', expand: 'menu' } } },
+        composerLayout: { desktop: { placements: { files: 'inline', expand: 'menu' } } },
       } as never,
     });
     let latest: ComposerBarLayoutResult | null = null;
@@ -441,13 +445,13 @@ describe('useComposerBarLayout 响应式 ResizeObserver 联动', () => {
     expect(latest!.barContextRing).toBe(true);
     expect(latest!.hideEffort).toBe(false);
 
-    // 缩窄到 465px：未开启的 goal 与 race 退入 + 菜单，plan 与 permission 仍在底栏
-    mockWidth = 465;
+    // 缩窄到 495px：尾部 goal 退入 + 菜单，通用在前的 race 与 permission / plan 仍在底栏
+    mockWidth = 495;
     act(() => {
       resizeCallback?.();
     });
     expect(latest!.barGoal).toBe(false);
-    expect(latest!.barRace).toBe(false);
+    expect(latest!.barRace).toBe(true);
     expect(latest!.barPermission).toBe(true);
     expect(latest!.barPlan).toBe(true);
 

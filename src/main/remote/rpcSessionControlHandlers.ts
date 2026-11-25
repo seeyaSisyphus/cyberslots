@@ -368,6 +368,20 @@ export async function sessionSwitchAntigravityAccount(
   return { session: summary };
 }
 
+export async function sessionSetSwarm(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<null> {
+  const sessions = host.deps.sessions;
+  const meta = requireRemoteSession(sessions, params.sessionId);
+  assertNotUndoing(sessions, meta);
+  if (typeof params.active !== 'boolean') throw new RemoteError(-32602, 'invalid_params: active');
+  try {
+    await sessions.setSwarm(meta.id, params.active);
+  } catch (err) {
+    throw err instanceof RemoteError ? err : new RemoteError(4000, (err instanceof Error ? err.message : String(err)).slice(0, 500));
+  }
+  host.pushRuntime(meta.id);
+  return null;
+}
+
 /**
  * session.setTower — 手机端开关塔（kimi 原生 `tower_mode`）。
  *

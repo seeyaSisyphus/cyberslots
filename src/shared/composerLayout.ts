@@ -1,18 +1,25 @@
 /**
- * composerLayout — 双端输入框（Composer）功能动作的位置偏好、稀疏持久化与宽度退避真源。
+ * composerLayout — 双端输入框（Composer）功能动作的统一配置、排序、能力注解与宽度退避真源。
  *
- * 纯规则层：不读 store / DOM / React；桌面与移动端只负责把真实会话能力、激活态与
- * 卡片宽度传进来，再按 `hide` / `hideEffort` / `hideContextRing` 接线。
+ * 纯规则层：不读 store / DOM / React；不再区分引擎，仅按设备（desktop / mobile）保存
+ * `{ placements, order }` 与移动端 `mobileActiveShortcuts`。不支持当前会话的能力仍由
+ * 双端 Composer 依据真实会话能力动态隐藏，设置页仅给出派生出的短能力标注。
  */
 
 import { ENGINE_IDS } from './engines';
-import { planModeEngineSupported, normalizeEngineId, type EngineId } from './domain/engine';
+import {
+  engineDisplayLabel,
+  normalizeEngineId,
+  planModeEngineSupported,
+  type EngineId,
+} from './domain/engine';
 import { capabilityOf, engineSupportsAgentPreset } from './engineCapabilities';
-import { hasPermissionAxis } from './permissionModes';
+import { hasPermissionAxis, normalizePermissionMode } from './permissionModes';
+import type { PermissionMode, SessionCapabilities } from './types';
 
 export type ComposerPlatform = 'desktop' | 'mobile';
 
-/** 可自定义位置的动作。浏览器控制、电脑控制、账号切换固定入口，不在本模型内。 */
+/** 可自定义位置与顺序的动作。浏览器控制、电脑控制、账号切换固定在加号菜单内，不在本模型内。 */
 export type ComposerActionId =
   | 'plan'
   | 'permission'
@@ -28,29 +35,32 @@ export type ComposerActionId =
 
 export type ComposerPlacement = 'inline' | 'menu' | 'auto';
 
+export type ComposerSwarmKind = 'session-toggle' | 'slash-prefix';
+
 export const COMPOSER_PLATFORMS: readonly ComposerPlatform[] = ['desktop', 'mobile'];
 
+/** 全动作规范清单（全引擎通用动作在前，受限引擎动作在后）。 */
 export const COMPOSER_ACTION_IDS: readonly ComposerActionId[] = [
-  'plan',
-  'permission',
-  'swarm',
-  'tower',
   'race',
   'xagent',
-  'goal',
   'files',
   'photos',
   'voice',
   'expand',
+  'permission',
+  'plan',
+  'goal',
+  'swarm',
+  'tower',
 ];
 
-/** 单设备可用的动作集合：swarm 仅桌面；photos / voice 仅移动。 */
+/** 单设备可用的动作集合兼出厂默认顺序：通用动作在前，特定引擎动作在后；photos / voice 仅移动。 */
 export const COMPOSER_PLATFORM_ACTIONS: Readonly<Record<ComposerPlatform, readonly ComposerActionId[]>> = {
-  desktop: ['plan', 'permission', 'swarm', 'tower', 'race', 'xagent', 'goal', 'files', 'expand'],
-  mobile: ['plan', 'permission', 'tower', 'race', 'xagent', 'goal', 'files', 'photos', 'voice', 'expand'],
+  desktop: ['race', 'xagent', 'files', 'expand', 'permission', 'plan', 'goal', 'swarm', 'tower'],
+  mobile: ['race', 'xagent', 'files', 'photos', 'voice', 'expand', 'permission', 'plan', 'goal', 'swarm', 'tower'],
 };
 
-/** 宽度退避优先级（越靠前越晚收起）；前七项冻结桌面既有顺序。 */
+/** 默认退避优先级（越靠前越晚收起；用户重排 `order` 时按用户顺序覆写）。 */
 export const COMPOSER_ACTION_PRIORITY: readonly ComposerActionId[] = COMPOSER_ACTION_IDS;
 
 export const COMPOSER_AUTO_PLACEMENT_ACTIONS: readonly ComposerActionId[] = ['expand'];
@@ -63,27 +73,28 @@ export const COMPOSER_DEFAULT_PLACEMENTS: Readonly<
   Record<ComposerPlatform, Readonly<Partial<Record<ComposerActionId, ComposerPlacement>>>>
 > = {
   desktop: {
-    plan: 'inline',
-    permission: 'inline',
-    swarm: 'inline',
-    tower: 'inline',
     race: 'inline',
     xagent: 'inline',
-    goal: 'inline',
     files: 'menu',
     expand: 'auto',
+    permission: 'inline',
+    plan: 'inline',
+    goal: 'inline',
+    swarm: 'inline',
+    tower: 'inline',
   },
   mobile: {
-    plan: 'menu',
-    permission: 'menu',
-    tower: 'menu',
     race: 'menu',
     xagent: 'menu',
-    goal: 'menu',
     files: 'menu',
     photos: 'menu',
     voice: 'inline',
     expand: 'auto',
+    permission: 'menu',
+    plan: 'menu',
+    goal: 'menu',
+    swarm: 'menu',
+    tower: 'menu',
   },
 };
 
@@ -92,17 +103,34 @@ export const MOBILE_ACTIVE_SHORTCUTS_DEFAULT = true;
 
 export const COMPOSER_BAR_HYSTERESIS_PX = 6;
 
-export type ComposerActionPlacements = Partial<Record<ComposerActionId, ComposerPlacement | null>>;
-export type ComposerEngineLayout = Partial<Record<EngineId, ComposerActionPlacements>>;
-export type ComposerLayout = Partial<Record<ComposerPlatform, ComposerEngineLayout>> & {
-  mobileActiveShortcuts?: boolean;
-};
+/** 设置页宽度预览的典型卡片宽（桌面 / 主流紧凑手机 375px 视口扣除左右边距）。 */
+export const DESKTOP_PREVIEW_CARD_WIDTH = 640;
+export const MOBILE_PREVIEW_CARD_WIDTH = 347;
 
-/** 合并补丁：引擎值 null = 清空该引擎覆盖，动作值 null = 只清该动作。 */
-export type ComposerEnginePatch = Partial<Record<EngineId, ComposerActionPlacements | null>>;
-export type ComposerLayoutPatch = Partial<Record<ComposerPlatform, ComposerEnginePatch>> & {
+export type ComposerActionPlacements = Partial<Record<ComposerActionId, ComposerPlacement | null>>;
+
+export interface ComposerDeviceLayout {
+  placements?: Partial<Record<ComposerActionId, ComposerPlacement>>;
+  order?: ComposerActionId[];
+}
+
+export interface ComposerLayout {
+  desktop?: ComposerDeviceLayout;
+  mobile?: ComposerDeviceLayout;
+  mobileActiveShortcuts?: boolean;
+}
+
+/** 合并补丁：设备 null = 恢复整端默认；placements/order null = 复位对应子项；单动作 null = 删覆盖。 */
+export interface ComposerDeviceLayoutPatch {
+  placements?: ComposerActionPlacements | null;
+  order?: ComposerActionId[] | null;
+}
+
+export interface ComposerLayoutPatch {
+  desktop?: ComposerDeviceLayoutPatch | null;
+  mobile?: ComposerDeviceLayoutPatch | null;
   mobileActiveShortcuts?: boolean | null;
-};
+}
 
 export interface ComposerActionAvailabilityInput {
   platform: ComposerPlatform;
@@ -130,7 +158,7 @@ export interface ComposerBarMetrics {
   effortMinCardWidthPx: number;
 }
 
-/** 桌面既有像素口径（迁移自 renderer/composerBarLayout.ts，默认结果必须逐位一致）。 */
+/** 桌面既有像素口径（默认值保留，确保窄宽退避一致）。 */
 export const DESKTOP_COMPOSER_BAR_METRICS: Readonly<ComposerBarMetrics> = {
   baseFixedPx: 140,
   itemSlotPx: 39,
@@ -176,11 +204,12 @@ export interface ComposerBarLayoutResult {
   hide: Record<ComposerActionId, boolean>;
   hideEffort: boolean;
   hideContextRing: boolean;
+  /** 当前设备解析后的动作展示顺序（同时决定底栏顺序与窄屏保留优先级）。 */
+  orderedActions: ComposerActionId[];
 }
 
 export interface ComposerMenuActionsInput {
   platform: ComposerPlatform;
-  engine?: EngineId;
   layout?: ComposerLayout;
   supported?: Readonly<Partial<Record<ComposerActionId, boolean>>>;
   hide?: Readonly<Partial<Record<ComposerActionId, boolean>>>;
@@ -198,9 +227,7 @@ const PLATFORM_ACTION_SETS: Readonly<Record<ComposerPlatform, ReadonlySet<Compos
   mobile: new Set(COMPOSER_PLATFORM_ACTIONS.mobile),
 };
 
-const ACTION_PRIORITY_INDEX: ReadonlyMap<ComposerActionId, number> = new Map(
-  COMPOSER_ACTION_PRIORITY.map((id, index) => [id, index]),
-);
+const SWARM_SLASH_PREFIX_RE = /^\/swarm(?=\s|$)/i;
 
 function actionMap<T>(value: T): Record<ComposerActionId, T> {
   return {
@@ -238,6 +265,10 @@ function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
+function arraysEqual(a: readonly ComposerActionId[], b: readonly ComposerActionId[]): boolean {
+  return a.length === b.length && a.every((v, i) => v === b[i]);
+}
+
 export function isComposerActionSupportedOnPlatform(
   platform: ComposerPlatform,
   action: ComposerActionId,
@@ -253,6 +284,180 @@ export function getComposerDefaultPlacement(
   return COMPOSER_DEFAULT_PLACEMENTS[platform][action] ?? null;
 }
 
+/**
+ * 规范化单个设备的动作顺序：保留平台允许且去重后的用户排序，缺失项按出厂默认顺序补齐。
+ */
+export function normalizeComposerActionOrder(
+  platform: ComposerPlatform,
+  rawOrder: unknown,
+): ComposerActionId[] {
+  const defaults = COMPOSER_PLATFORM_ACTIONS[platform];
+  const out: ComposerActionId[] = [];
+  const seen = new Set<ComposerActionId>();
+  if (Array.isArray(rawOrder)) {
+    for (const item of rawOrder) {
+      if (typeof item !== 'string' || !isComposerActionId(item)) continue;
+      if (!isComposerActionSupportedOnPlatform(platform, item) || seen.has(item)) continue;
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  for (const def of defaults) {
+    if (!seen.has(def)) {
+      seen.add(def);
+      out.push(def);
+    }
+  }
+  return out;
+}
+
+/** 查询设备当前有效的完整动作顺序（缺省 = 出厂默认，通用在前、受限在后）。 */
+export function resolveComposerOrderedActions(
+  layout: ComposerLayout | undefined,
+  platform: ComposerPlatform,
+): ComposerActionId[] {
+  return normalizeComposerActionOrder(platform, layout?.[platform]?.order);
+}
+
+/** 在顺序表中把下标 fromIndex 的项移动到 toIndex，返回新数组。 */
+export function moveComposerActionInOrder(
+  order: readonly ComposerActionId[],
+  fromIndex: number,
+  toIndex: number,
+): ComposerActionId[] {
+  if (
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= order.length ||
+    toIndex >= order.length ||
+    fromIndex === toIndex
+  ) {
+    return [...order];
+  }
+  const next = [...order];
+  const [moved] = next.splice(fromIndex, 1);
+  if (moved !== undefined) next.splice(toIndex, 0, moved);
+  return next;
+}
+
+/**
+ * 判断会话级 ⚡ Swarm 入口的模式与支持性（单一真源）：
+ * - Kimi KAP (`capabilities.swarm === true`) → `'session-toggle'`（会话级 `swarm_mode` RPC）；
+ * - Antigravity → `'slash-prefix'`（原生 `/swarm` 斜杠指令激活开关，发下一条时自动加 `/swarm ` 前缀）；
+ * - 其余引擎（以及降级到 ACP 的 Kimi）→ `null`（隐藏控件，交由模型自主决定）。
+ */
+export function composerSwarmKind(
+  engine: EngineId | string | undefined,
+  capabilities?: Pick<SessionCapabilities, 'swarm'> | null,
+): ComposerSwarmKind | null {
+  const id = normalizeEngineId(engine);
+  if (!id) return null;
+  if (capabilities?.swarm === true) return 'session-toggle';
+  if (id === 'antigravity') return 'slash-prefix';
+  return null;
+}
+
+/** 为开启 Composer Swarm 开关的 Antigravity 发送文本规范化 `/swarm` 前缀（已带则幂等保留）。 */
+export function applySwarmSlashPrefix(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return '/swarm';
+  if (SWARM_SLASH_PREFIX_RE.test(trimmed)) return trimmed;
+  return `/swarm ${trimmed}`;
+}
+
+export interface ComposerActionEngineSupport {
+  /** 是否全部引擎可用且无条件限制（true 时设置页不显示角标）。 */
+  universal: boolean;
+  supportedEngines: EngineId[];
+  unsupportedEngines: EngineId[];
+  /** 按会话模式条件支持的引擎（如 DSH minimal 不含 Plan）。 */
+  conditionalEngines: EngineId[];
+  summaryKind: 'all' | 'only-supported' | 'except-unsupported';
+  /** 与 summaryKind 搭配的较短引擎清单（已剔除仅条件性说明重复项）。 */
+  listEngines: EngineId[];
+}
+
+function isEngineListedForSettingsAction(engine: EngineId, action: ComposerActionId): boolean {
+  switch (action) {
+    case 'plan':
+      return planModeEngineSupported(engine);
+    case 'permission':
+      return hasPermissionAxis(engine);
+    case 'goal':
+    case 'tower':
+      return capabilityOf(engine, action)?.state === 'native';
+    case 'swarm':
+      return capabilityOf(engine, 'swarm')?.state === 'native' || composerSwarmKind(engine) !== null;
+    default:
+      return true;
+  }
+}
+
+/** 从共享引擎能力表实时派生该动作的支持分布与较短标注列表，避免手写两份。 */
+export function resolveComposerActionEngineSupport(action: ComposerActionId): ComposerActionEngineSupport {
+  const supportedEngines: EngineId[] = [];
+  const unsupportedEngines: EngineId[] = [];
+  const conditionalEngines: EngineId[] = [];
+
+  for (const engine of ENGINE_IDS) {
+    if (isEngineListedForSettingsAction(engine, action)) {
+      supportedEngines.push(engine);
+      if (action === 'plan' && engineSupportsAgentPreset(engine)) {
+        conditionalEngines.push(engine);
+      }
+    } else {
+      unsupportedEngines.push(engine);
+    }
+  }
+
+  if (unsupportedEngines.length === 0 && conditionalEngines.length === 0) {
+    return {
+      universal: true,
+      supportedEngines,
+      unsupportedEngines,
+      conditionalEngines,
+      summaryKind: 'all',
+      listEngines: [],
+    };
+  }
+
+  const useOnlySupported =
+    supportedEngines.length > 0 && supportedEngines.length <= unsupportedEngines.length;
+  return {
+    universal: false,
+    supportedEngines,
+    unsupportedEngines,
+    conditionalEngines,
+    summaryKind: useOnlySupported ? 'only-supported' : 'except-unsupported',
+    listEngines: useOnlySupported ? supportedEngines : unsupportedEngines,
+  };
+}
+
+/** 把引擎支持分布格式化成设置行紧凑短标注；全引擎通用返回 `undefined`。 */
+export function formatComposerActionEngineNote(
+  support: ComposerActionEngineSupport,
+  labels: {
+    only: (engines: string) => string;
+    unsupported: (engines: string) => string;
+    dshMode: string;
+  },
+): string | undefined {
+  if (support.universal) return undefined;
+  const parts: string[] = [];
+  if (support.listEngines.length > 0) {
+    const joined = support.listEngines.map((id) => engineDisplayLabel(id, { short: true })).join(' / ');
+    parts.push(
+      support.summaryKind === 'only-supported'
+        ? labels.only(joined)
+        : labels.unsupported(joined),
+    );
+  }
+  if (support.conditionalEngines.length > 0) {
+    parts.push(labels.dshMode);
+  }
+  return parts.length > 0 ? parts.join(' · ') : undefined;
+}
+
 /** 平台与当前会话能力求交；结果只表达「是否渲染」，不掺 placement。 */
 export function resolveComposerActionAvailability(
   input: ComposerActionAvailabilityInput,
@@ -264,44 +469,26 @@ export function resolveComposerActionAvailability(
   return out;
 }
 
-/**
- * 设置页的动作可用性：available = 可配置；conditional = 依赖会话模式/preset，
- * 仍展示但标注「随会话模式可用」；unsupported = 不展示。
- *
- * 引擎能力判定全部走共享真源，消费端（桌面设置页、后续移动端）不得再写引擎名单：
- *   · plan → `planModeEngineSupported`（dsh 等 preset 引擎标 conditional，不隐藏）；
- *   · permission → `hasPermissionAxis`（Pi 无审批轴）；
- *   · goal / swarm / tower → `capabilityOf(...).state === 'native'`（emulated/unsupported 不外露）；
- *   · 其余动作只受平台动作面约束（files / photos / voice / expand / race / xagent）。
- *
- * 真实会话的动态能力（adapter 实况、dsh 具体 preset）仍由 Composer 侧最终裁决，
- * 本函数只决定设置项是否值得展示。
- */
-export type ComposerSettingsActionState = 'available' | 'conditional' | 'unsupported';
-
-export function resolveComposerSettingsActionState(
+function sanitizePlacementsObject(
   platform: ComposerPlatform,
-  engine: EngineId,
-  action: ComposerActionId,
-): ComposerSettingsActionState {
-  if (!isComposerActionSupportedOnPlatform(platform, action)) return 'unsupported';
-
-  switch (action) {
-    case 'plan':
-      if (!planModeEngineSupported(engine)) return 'unsupported';
-      return engineSupportsAgentPreset(engine) ? 'conditional' : 'available';
-    case 'permission':
-      return hasPermissionAxis(engine) ? 'available' : 'unsupported';
-    case 'goal':
-    case 'swarm':
-    case 'tower':
-      return capabilityOf(engine, action)?.state === 'native' ? 'available' : 'unsupported';
-    default:
-      return 'available';
+  rawPlacements: Record<string, unknown>,
+  forPatch: boolean,
+): ComposerActionPlacements {
+  const out: ComposerActionPlacements = {};
+  for (const [rawAction, rawPlacement] of Object.entries(rawPlacements)) {
+    if (!isComposerActionId(rawAction)) continue;
+    if (!isComposerActionSupportedOnPlatform(platform, rawAction)) continue;
+    if (rawPlacement === null) {
+      if (forPatch) out[rawAction] = null;
+      continue;
+    }
+    if (!isPlacement(rawPlacement) || !isPlacementAllowedForAction(rawAction, rawPlacement)) continue;
+    out[rawAction] = rawPlacement;
   }
+  return out;
 }
 
-/** 清洗持久化配置：未知平台/引擎/动作、非法 placement 与非 expand 的 auto 一律剔除。 */
+/** 清洗持久化配置：非法平台、不支持动作、非法 placement 与非 expand 的 auto 一律剔除；默认顺序省略落盘。 */
 export function sanitizeComposerLayout(raw: unknown): ComposerLayout;
 export function sanitizeComposerLayout(raw: unknown, forPatch: true): ComposerLayoutPatch;
 export function sanitizeComposerLayout(raw: unknown, forPatch = false): ComposerLayoutPatch {
@@ -310,34 +497,47 @@ export function sanitizeComposerLayout(raw: unknown, forPatch = false): Composer
 
   for (const platform of COMPOSER_PLATFORMS) {
     const rawDevice = raw[platform];
+    if (rawDevice === null) {
+      if (forPatch) out[platform] = null;
+      continue;
+    }
     if (!isPlainObject(rawDevice)) continue;
 
-    const device: ComposerEnginePatch = {};
-    for (const [rawEngine, rawActions] of Object.entries(rawDevice)) {
-      const engine = normalizeEngineId(rawEngine);
-      if (!engine) continue;
-      if (rawActions === null && forPatch) {
-        device[engine] = null;
-        continue;
-      }
-      if (!isPlainObject(rawActions)) continue;
+    const devicePatch: ComposerDeviceLayoutPatch = {};
+    let hasDeviceField = false;
 
-      const existing = device[engine];
-      const actions: ComposerActionPlacements = existing ?? {};
-      for (const [rawAction, rawPlacement] of Object.entries(rawActions)) {
-        if (!isComposerActionId(rawAction)) continue;
-        if (!isComposerActionSupportedOnPlatform(platform, rawAction)) continue;
-        if (rawPlacement === null) {
-          actions[rawAction] = null;
-          continue;
-        }
-        if (!isPlacement(rawPlacement) || !isPlacementAllowedForAction(rawAction, rawPlacement)) continue;
-        actions[rawAction] = rawPlacement;
+    if (rawDevice.placements === null) {
+      if (forPatch) {
+        devicePatch.placements = null;
+        hasDeviceField = true;
       }
-      if (Object.keys(actions).length > 0) device[engine] = actions;
+    } else if (isPlainObject(rawDevice.placements)) {
+      const cleanedPlacements = sanitizePlacementsObject(platform, rawDevice.placements, forPatch);
+      if (Object.keys(cleanedPlacements).length > 0) {
+        devicePatch.placements = cleanedPlacements;
+        hasDeviceField = true;
+      }
     }
-    if (Object.keys(device).length > 0) out[platform] = device;
+
+    if (rawDevice.order === null) {
+      if (forPatch) {
+        devicePatch.order = null;
+        hasDeviceField = true;
+      }
+    } else if (Array.isArray(rawDevice.order)) {
+      const normalized = normalizeComposerActionOrder(platform, rawDevice.order);
+      if (forPatch) {
+        devicePatch.order = normalized;
+        hasDeviceField = true;
+      } else if (!arraysEqual(normalized, COMPOSER_PLATFORM_ACTIONS[platform])) {
+        devicePatch.order = normalized;
+        hasDeviceField = true;
+      }
+    }
+
+    if (hasDeviceField) out[platform] = devicePatch;
   }
+
   if (typeof raw.mobileActiveShortcuts === 'boolean' || (forPatch && raw.mobileActiveShortcuts === null)) {
     out.mobileActiveShortcuts = raw.mobileActiveShortcuts;
   }
@@ -349,7 +549,92 @@ export function sanitizeComposerLayoutPatch(raw: unknown): ComposerLayoutPatch {
   return sanitizeComposerLayout(raw, true);
 }
 
-/** 按设备/引擎/动作增量合并；未出现在补丁里的层级原样保留且不与输入共享引用。 */
+/**
+ * 把 v1 旧版「设备 × 引擎 × 动作」布局转换为新版按设备统一 `{ placements }` 结构。
+ * 优先级按用户 `engineOrder`（先列优先），未包含的引擎按 `ENGINE_IDS` 补齐；若原本已为新版则原样清洗。
+ */
+export function migrateLegacyComposerLayout(
+  raw: unknown,
+  rawEngineOrder?: unknown,
+): ComposerLayout | undefined {
+  if (!isPlainObject(raw)) return undefined;
+
+  const isLegacyDevice = (dev: unknown): boolean => {
+    if (!isPlainObject(dev)) return false;
+    return Object.keys(dev).some(
+      (k) => k !== 'placements' && k !== 'order' && normalizeEngineId(k) !== undefined,
+    );
+  };
+
+  if (!isLegacyDevice(raw.desktop) && !isLegacyDevice(raw.mobile)) {
+    const already = sanitizeComposerLayout(raw);
+    return Object.keys(already).length > 0 ? already : undefined;
+  }
+
+  const orderedEngines: EngineId[] = [];
+  if (Array.isArray(rawEngineOrder)) {
+    for (const item of rawEngineOrder) {
+      const id = normalizeEngineId(item);
+      if (id && !orderedEngines.includes(id)) orderedEngines.push(id);
+    }
+  }
+  for (const id of ENGINE_IDS) {
+    if (!orderedEngines.includes(id)) orderedEngines.push(id);
+  }
+
+  const out: ComposerLayout = {};
+  for (const platform of COMPOSER_PLATFORMS) {
+    const rawDev = raw[platform];
+    if (!isPlainObject(rawDev)) continue;
+
+    if (!isLegacyDevice(rawDev)) {
+      const sanitizedDev = sanitizeComposerLayout({ [platform]: rawDev })[platform];
+      if (sanitizedDev) out[platform] = sanitizedDev;
+      continue;
+    }
+
+    // 把历史多引擎键按规范名归一化，同归属后按优先级折叠，主用引擎偏好优先生效。
+    const byEngine = new Map<EngineId, Record<string, unknown>>();
+    for (const [rawEngine, rawActs] of Object.entries(rawDev)) {
+      const eid = normalizeEngineId(rawEngine);
+      if (!eid || !isPlainObject(rawActs)) continue;
+      // 保留优先见到或非 omp-rpc 覆盖
+      const prev = byEngine.get(eid);
+      byEngine.set(eid, prev ? { ...rawActs, ...prev } : rawActs);
+    }
+
+    const placements: Partial<Record<ComposerActionId, ComposerPlacement>> = {};
+    // 逆序扫描使靠前（更常用）的引擎覆盖靠后引擎；若显式异于默认也保留。
+    for (let i = orderedEngines.length - 1; i >= 0; i--) {
+      const eid = orderedEngines[i]!;
+      const rawActs = byEngine.get(eid);
+      if (!rawActs) continue;
+      const cleaned = sanitizePlacementsObject(platform, rawActs, false);
+      for (const [act, pl] of Object.entries(cleaned) as Array<[ComposerActionId, ComposerPlacement]>) {
+        if (pl) placements[act] = pl;
+      }
+    }
+
+    // 若高优引擎未设置但其他引擎显式改过非默认 placement，已由循环采集；去除与默认一致的多余项。
+    for (const act of Object.keys(placements) as ComposerActionId[]) {
+      if (placements[act] === getComposerDefaultPlacement(platform, act)) {
+        delete placements[act];
+      }
+    }
+
+    if (Object.keys(placements).length > 0) {
+      out[platform] = { placements };
+    }
+  }
+
+  if (typeof raw.mobileActiveShortcuts === 'boolean') {
+    out.mobileActiveShortcuts = raw.mobileActiveShortcuts;
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/** 按设备增量合并 `placements` / `order` 与 `mobileActiveShortcuts`，不与输入共享引用。 */
 export function mergeComposerLayout(
   base: ComposerLayout | undefined,
   patch: ComposerLayoutPatch | undefined,
@@ -358,52 +643,58 @@ export function mergeComposerLayout(
   if (!isPlainObject(patch)) return out;
 
   for (const platform of COMPOSER_PLATFORMS) {
-    const rawDevice = patch[platform];
-    if (!isPlainObject(rawDevice)) continue;
+    const rawPatch = patch[platform];
+    if (rawPatch === null) {
+      delete out[platform];
+      continue;
+    }
+    if (!isPlainObject(rawPatch)) continue;
 
-    for (const [rawEngine, rawEnginePatch] of Object.entries(rawDevice)) {
-      const engine = normalizeEngineId(rawEngine);
-      if (!engine) continue;
+    const currentDevice: ComposerDeviceLayout = {
+      ...(out[platform]?.placements ? { placements: { ...out[platform]!.placements } } : {}),
+      ...(out[platform]?.order ? { order: [...out[platform]!.order!] } : {}),
+    };
 
-      if (rawEnginePatch === null) {
-        const device = out[platform];
-        if (!device || !(engine in device)) continue;
-        delete device[engine];
-        if (Object.keys(device).length === 0) delete out[platform];
-        continue;
-      }
-      if (!isPlainObject(rawEnginePatch)) continue;
-
-      const device = out[platform] ?? {};
-      const actions: ComposerActionPlacements = device[engine] ?? {};
-      let changed = false;
-
-      for (const [rawAction, rawPlacement] of Object.entries(rawEnginePatch)) {
+    if (rawPatch.placements === null) {
+      delete currentDevice.placements;
+    } else if (isPlainObject(rawPatch.placements)) {
+      const nextPlacements = { ...(currentDevice.placements ?? {}) };
+      for (const [rawAction, rawPlacement] of Object.entries(rawPatch.placements)) {
         if (!isComposerActionId(rawAction)) continue;
         if (!isComposerActionSupportedOnPlatform(platform, rawAction)) continue;
-
         if (rawPlacement === null) {
-          if (rawAction in actions) {
-            delete actions[rawAction];
-            changed = true;
-          }
+          delete nextPlacements[rawAction];
           continue;
         }
         if (!isPlacement(rawPlacement) || !isPlacementAllowedForAction(rawAction, rawPlacement)) continue;
-        actions[rawAction] = rawPlacement;
-        changed = true;
+        if (rawPlacement === getComposerDefaultPlacement(platform, rawAction)) {
+          delete nextPlacements[rawAction];
+        } else {
+          nextPlacements[rawAction] = rawPlacement;
+        }
       }
-
-      if (!changed) continue;
-      if (Object.keys(actions).length > 0) device[engine] = actions;
-      else delete device[engine];
-      if (Object.keys(device).length > 0) out[platform] = device;
-      else delete out[platform];
+      if (Object.keys(nextPlacements).length > 0) currentDevice.placements = nextPlacements;
+      else delete currentDevice.placements;
     }
+
+    if (rawPatch.order === null) {
+      delete currentDevice.order;
+    } else if (Array.isArray(rawPatch.order)) {
+      const normalized = normalizeComposerActionOrder(platform, rawPatch.order);
+      if (arraysEqual(normalized, COMPOSER_PLATFORM_ACTIONS[platform])) {
+        delete currentDevice.order;
+      } else {
+        currentDevice.order = normalized;
+      }
+    }
+
+    if (currentDevice.placements || currentDevice.order) out[platform] = currentDevice;
+    else delete out[platform];
   }
 
   if (patch.mobileActiveShortcuts === null) delete out.mobileActiveShortcuts;
   else if (typeof patch.mobileActiveShortcuts === 'boolean') out.mobileActiveShortcuts = patch.mobileActiveShortcuts;
+
   return out;
 }
 
@@ -411,16 +702,34 @@ export function resolveComposerMobileActiveShortcuts(layout: ComposerLayout | un
   return layout?.mobileActiveShortcuts ?? MOBILE_ACTIVE_SHORTCUTS_DEFAULT;
 }
 
-/** 查询某设备×引擎×动作的有效位置；非法/未知值回退设备默认，平台不支持的动作返回 null。 */
+/**
+ * 权限档是否「偏离默认」而视为激活（用于 `+` 菜单高亮与窄宽优先留存）。
+ * 只有当前档位不同于该引擎下经过值域收敛的全局默认权限档时才返回 true。
+ */
+export function isComposerPermissionActive(
+  engine: EngineId | string | undefined,
+  currentMode: PermissionMode | undefined,
+  defaultMode: PermissionMode | undefined,
+): boolean {
+  const engineId = normalizeEngineId(engine);
+  const effectiveDefault = engineId
+    ? normalizePermissionMode(engineId, defaultMode)
+    : (defaultMode ?? 'default');
+  const effectiveCurrent = engineId
+    ? normalizePermissionMode(engineId, currentMode)
+    : (currentMode ?? 'default');
+  return effectiveCurrent !== effectiveDefault;
+}
+
+/** 查询某设备×动作的有效位置；缺省/未知回退设备默认，平台不支持的动作返回 null。 */
 export function resolveComposerPlacement(
   layout: ComposerLayout | undefined,
   platform: ComposerPlatform,
-  engine: EngineId | undefined,
   action: ComposerActionId,
 ): ComposerPlacement | null {
   if (!isComposerActionSupportedOnPlatform(platform, action)) return null;
 
-  const stored = engine ? layout?.[platform]?.[engine]?.[action] : undefined;
+  const stored = layout?.[platform]?.placements?.[action];
   if (stored === 'inline' || stored === 'menu' || stored === 'auto') {
     if (isPlacementAllowedForAction(action, stored)) return stored;
   }
@@ -429,8 +738,8 @@ export function resolveComposerPlacement(
 
 /**
  * 生成「把 from 设备档案复制到 to」的增量补丁：
- * 对每个已知引擎逐动作比较源有效位置与目标默认值 —— 不同则覆盖，相同则写 null 清除；
- * 目标平台独有动作（源端没有）不写入，保留目标已有偏好。返回的对象不与源 layout 共享引用。
+ * 1) 共有动作的位置：不同则覆盖，等于目标默认则写 null 清除；目标独有动作不改；
+ * 2) 共有动作的相对顺序映射进目标序列（独有动作停在原地），等于出厂序则写 order: null。
  */
 export function buildComposerDeviceCopyPatch(
   layout: ComposerLayout | undefined,
@@ -438,20 +747,39 @@ export function buildComposerDeviceCopyPatch(
   to: ComposerPlatform,
 ): ComposerLayoutPatch {
   const source = sanitizeComposerLayout(layout);
-  const devicePatch: ComposerEnginePatch = {};
+  const placements: ComposerActionPlacements = {};
 
-  for (const engine of ENGINE_IDS) {
-    const actions: ComposerActionPlacements = {};
-    for (const action of COMPOSER_PLATFORM_ACTIONS[to]) {
-      if (!isComposerActionSupportedOnPlatform(from, action)) continue;
-      const targetDefault = getComposerDefaultPlacement(to, action);
-      const sourcePlacement = resolveComposerPlacement(source, from, engine, action);
-      if (targetDefault === null) continue;
-      actions[action] = sourcePlacement === targetDefault ? null : sourcePlacement;
-    }
-    devicePatch[engine] = actions;
+  for (const action of COMPOSER_PLATFORM_ACTIONS[to]) {
+    if (!isComposerActionSupportedOnPlatform(from, action)) continue;
+    const targetDefault = getComposerDefaultPlacement(to, action);
+    if (targetDefault === null) continue;
+    const sourcePlacement = resolveComposerPlacement(source, from, action);
+    placements[action] = sourcePlacement === targetDefault ? null : sourcePlacement;
   }
 
+  const fromOrder = resolveComposerOrderedActions(source, from);
+  const toOrder = resolveComposerOrderedActions(source, to);
+  const sharedPositions: number[] = [];
+  const sharedItems: ComposerActionId[] = [];
+  for (let i = 0; i < toOrder.length; i++) {
+    const action = toOrder[i]!;
+    if (isComposerActionSupportedOnPlatform(from, action)) {
+      sharedPositions.push(i);
+      sharedItems.push(action);
+    }
+  }
+  const fromIdx = new Map(fromOrder.map((id, idx) => [id, idx]));
+  sharedItems.sort((a, b) => (fromIdx.get(a) ?? 0) - (fromIdx.get(b) ?? 0));
+
+  const nextOrder = [...toOrder];
+  for (let k = 0; k < sharedPositions.length; k++) {
+    nextOrder[sharedPositions[k]!] = sharedItems[k]!;
+  }
+
+  const devicePatch: ComposerDeviceLayoutPatch = {
+    placements,
+    order: arraysEqual(nextOrder, COMPOSER_PLATFORM_ACTIONS[to]) ? null : nextOrder,
+  };
   return { [to]: devicePatch };
 }
 
@@ -472,13 +800,12 @@ export function estimateBarTextWidthPx(text: string): number {
 }
 
 /**
- * 纯函数：按卡片宽度、可用动作及其 placement 计算内联显隐。
- * 只有 placement=inline 的动作参与退避；menu 动作永不因宽度或 active 被提升为内联。
+ * 纯函数：按卡片宽度、可用动作、用户顺序及 placement 计算内联显隐。
+ * 只有 placement=inline 的动作参与常规内联；用户顺序越靠前越晚退避，激活项优先保留。
  */
 export function resolveComposerBarLayout(input: ComposerBarLayoutInput): ComposerBarLayoutResult {
   const {
     platform,
-    engine,
     cardWidth,
     layout,
     supported,
@@ -493,6 +820,8 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
 
   const metrics: ComposerBarMetrics = { ...DESKTOP_COMPOSER_BAR_METRICS, ...metricOverrides };
   const availability = resolveComposerActionAvailability({ platform, supported });
+  const orderedActions = resolveComposerOrderedActions(layout, platform);
+  const orderIndex = new Map<ComposerActionId, number>(orderedActions.map((id, i) => [id, i]));
 
   const modelTextPx = modelLabel ? estimateBarTextWidthPx(modelLabel) : metrics.modelFallbackPx;
   const naturalModelOnlyPx = clamp(
@@ -506,9 +835,8 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     : naturalModelOnlyPx;
 
   const hide = actionMap(true);
-
   const expandPlacement = availability.expand
-    ? resolveComposerPlacement(layout, platform, engine, 'expand')
+    ? resolveComposerPlacement(layout, platform, 'expand')
     : null;
   const expandAutoInline = expandPlacement === 'auto' && showCornerToggle === true;
   const expandPreferenceInline = expandPlacement === 'inline';
@@ -523,18 +851,18 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     availability[action] &&
     active[action] === true &&
     MOBILE_ACTIVE_SHORTCUT_SET.has(action) &&
-    resolveComposerPlacement(layout, platform, engine, action) === 'menu';
+    resolveComposerPlacement(layout, platform, action) === 'menu';
 
-  const candidateIds = COMPOSER_ACTION_PRIORITY.filter((action) => {
+  const candidateIds = orderedActions.filter((action) => {
     if (!availability[action]) return false;
-    const placement = resolveComposerPlacement(layout, platform, engine, action);
+    const placement = resolveComposerPlacement(layout, platform, action);
     return placement === 'inline' || isActiveShortcut(action);
   });
 
   candidateIds.sort((a, b) => {
     const activeDelta = (active[b] ? 1 : 0) - (active[a] ? 1 : 0);
     if (activeDelta !== 0) return activeDelta;
-    return (ACTION_PRIORITY_INDEX.get(a) ?? 0) - (ACTION_PRIORITY_INDEX.get(b) ?? 0);
+    return (orderIndex.get(a) ?? 0) - (orderIndex.get(b) ?? 0);
   });
 
   const fixedExpandSlotPx = expandAutoInline ? metrics.expandSlotPx : 0;
@@ -585,11 +913,11 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     (pillAvailPx < effortKeepFloorPx + effortHysteresis ||
       cardWidth < metrics.effortMinCardWidthPx + effortHysteresis);
 
-  return { hide, hideEffort, hideContextRing };
+  return { hide, hideEffort, hideContextRing, orderedActions };
 }
 
 /**
- * 菜单归属：menu 项必在；inline 项仅在 hide 标记为收纳后进入；
+ * 菜单归属（严格按用户排序）：menu 项必在；inline 项仅在 hide 标记为收纳后进入；
  * 不支持项不占位；expand=auto 即使临时内联也始终保留菜单入口。
  */
 export function resolveComposerMenuActions(input: ComposerMenuActionsInput): ComposerActionId[] {
@@ -597,11 +925,12 @@ export function resolveComposerMenuActions(input: ComposerMenuActionsInput): Com
     platform: input.platform,
     supported: input.supported,
   });
+  const ordered = resolveComposerOrderedActions(input.layout, input.platform);
   const out: ComposerActionId[] = [];
 
-  for (const action of COMPOSER_ACTION_PRIORITY) {
+  for (const action of ordered) {
     if (!availability[action]) continue;
-    const placement = resolveComposerPlacement(input.layout, input.platform, input.engine, action);
+    const placement = resolveComposerPlacement(input.layout, input.platform, action);
     if (placement === null) continue;
 
     if (action === 'expand') {

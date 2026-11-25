@@ -252,6 +252,7 @@ export function selectRuntimeView(
     bg: fold.bg ?? ctx.bgCountsFallback ?? { alive: 0, pending: 0 },
     backgroundTasks,
     shadowRefusal: fold.shadowRefusal ?? ctx.shadowRefusalFallback ?? undefined,
+    swarm: fold.swarm,
     tower: fold.tower,
     towerSnapshot: fold.towerSnapshot ?? ctx.towerSnapshotFallback ?? undefined,
     towerRunning: fold.towerRunning ?? ctx.towerRunningFallback ?? 0,

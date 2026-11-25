@@ -56,12 +56,15 @@ function runtime(): SessionRuntimeView {
   };
 }
 
-function settingsWith(layout?: ComposerLayout): PublicSettings {
+function settingsWith(
+  layout?: ComposerLayout,
+  defaultPermissionMode: PublicSettings['defaultPermissionMode'] = 'default',
+): PublicSettings {
   return {
     themeMode: 'dark',
     language: 'zh',
     closeBehavior: 'tray',
-    defaultPermissionMode: 'default',
+    defaultPermissionMode,
     defaultPlanMode: false,
     engineOrder: ['kimi'],
     workspaces: [],
@@ -76,10 +79,14 @@ function settingsWith(layout?: ComposerLayout): PublicSettings {
   } as unknown as PublicSettings;
 }
 
-function renderFooter(over: Partial<SessionComposerFooterProps> = {}, layout?: ComposerLayout): HTMLDivElement {
+function renderFooter(
+  over: Partial<SessionComposerFooterProps> = {},
+  layout?: ComposerLayout,
+  defaultPermissionMode: PublicSettings['defaultPermissionMode'] = 'default',
+): HTMLDivElement {
   for (const root of roots.splice(0)) act(() => root.unmount());
   document.body.innerHTML = '';
-  useRemoteStore.setState({ settings: settingsWith(layout) });
+  useRemoteStore.setState({ settings: settingsWith(layout, defaultPermissionMode) });
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -233,11 +240,11 @@ describe('inline / menu 归属', () => {
     expect(onTogglePlanMode).not.toHaveBeenCalled();
   });
 
-  it('plan 偏好 inline 时空闲也直显，点击切换模式且菜单不重复', async () => {
+  it('plan 偏好 inline 时空闲也直显，点击切换模式且菜单不重复；点击菜单内行文案同样生效', async () => {
     const onTogglePlanMode = vi.fn();
     const container = renderFooter(
       { onTogglePlanMode },
-      { mobile: { kimi: { plan: 'inline', files: 'inline' } } },
+      { mobile: { placements: { plan: 'inline', files: 'inline' } } },
     );
     const planBtn = label(container, '计划模式');
     expect(planBtn?.getAttribute('aria-pressed')).toBe('false');
@@ -247,13 +254,28 @@ describe('inline / menu 归属', () => {
 
     expect(label(container, '添加文件')).toBeTruthy();
     expect(container.textContent).not.toContain('添加文件');
+
+    const menuTogglePlan = vi.fn();
+    const setShowMore = vi.fn();
+    const menuHost = renderFooter({ onTogglePlanMode: menuTogglePlan, setShowMore });
+    const planLabel = Array.from(menuHost.querySelectorAll('span')).find((s) => s.textContent === '计划模式')!;
+    await click(planLabel);
+    expect(menuTogglePlan).toHaveBeenCalledWith(true);
+    expect(setShowMore).toHaveBeenCalledWith(false);
   });
 
-  it('菜单按 menuActions 渲染固定动作；不支持项不出现', async () => {
-    const container = renderFooter();
-    for (const text of ['权限模式', '塔', '发起新赛马', '跨引擎子代理', '目标模式', '添加文件', '照片', '放大输入框']) {
+  it('菜单按 menuActions 渲染固定动作（含 Swarm）；不支持项不出现', async () => {
+    const onToggleSwarmMode = vi.fn();
+    const container = renderFooter({
+      runtime: { ...runtime(), capabilities: { goal: true, steer: true, fork: true, compact: true, tower: true, swarm: true } },
+      onToggleSwarmMode,
+    });
+    for (const text of ['权限模式', 'Swarm', '塔', '发起新赛马', '跨引擎子代理', '目标模式', '添加文件', '照片', '放大输入框']) {
       expect(container.textContent).toContain(text);
     }
+    const swarmLabel = Array.from(container.querySelectorAll('span')).find((s) => s.textContent === 'Swarm')!;
+    await click(swarmLabel);
+    expect(onToggleSwarmMode).toHaveBeenCalledTimes(1);
     // 账号切换固定项不受 menuActions 影响。
     expect(container.querySelector('[data-testid="account-switch"]')).toBeTruthy();
 
@@ -271,7 +293,7 @@ describe('语音菜单入口', () => {
     const setShowMore = vi.fn();
     const container = renderFooter(
       { onToggleVoiceInput, setShowMore },
-      { mobile: { kimi: { voice: 'menu' } } },
+      { mobile: { placements: { voice: 'menu' } } },
     );
     expect(label(container, '语音输入')).toBeNull();
     expect(container.textContent).toContain('语音输入');
@@ -286,7 +308,7 @@ describe('语音菜单入口', () => {
     const stopToggle = vi.fn();
     const active = renderFooter(
       { onToggleVoiceInput: stopToggle, sttActive: true },
-      { mobile: { kimi: { voice: 'menu' } } },
+      { mobile: { placements: { voice: 'menu' } } },
     );
     expect(active.textContent).toContain('点击停止录音');
     const stopRow = Array.from(active.querySelectorAll('button')).find((b) =>
@@ -316,15 +338,15 @@ describe('长文展开三态', () => {
   });
 
   it('inline：直显且菜单不重复；menu：展开后仍只走菜单', () => {
-    const inline = renderFooter({}, { mobile: { kimi: { expand: 'inline' } } });
+    const inline = renderFooter({}, { mobile: { placements: { expand: 'inline' } } });
     expect(label(inline, '放大输入框')).toBeTruthy();
     expect(inline.textContent).not.toContain('放大输入框');
 
-    const menu = renderFooter({}, { mobile: { kimi: { expand: 'menu' } } });
+    const menu = renderFooter({}, { mobile: { placements: { expand: 'menu' } } });
     expect(label(menu, '放大输入框')).toBeNull();
     expect(menu.textContent).toContain('放大输入框');
 
-    const expanded = renderFooter({ showExpandedInput: true }, { mobile: { kimi: { expand: 'menu' } } });
+    const expanded = renderFooter({ showExpandedInput: true }, { mobile: { placements: { expand: 'menu' } } });
     expect(label(expanded, '收起')).toBeNull();
     expect(expanded.textContent).toContain('收起');
   });
@@ -336,5 +358,21 @@ describe('加号高亮', () => {
     expect(label(idle, '会话选项')?.style.color).toContain('ink-soft');
     const active = renderFooter({ isPlan: true });
     expect(label(active, '会话选项')?.style.color).toContain('accent');
+  });
+
+  it('权限档与全局默认一致（如默认 yolo）时不点亮加号，偏离默认时高亮', () => {
+    const sameYolo = renderFooter(
+      { runtime: { ...runtime(), modes: { current: 'yolo', available: ['default', 'auto', 'yolo'], planMode: false } } },
+      undefined,
+      'yolo',
+    );
+    expect(label(sameYolo, '会话选项')?.style.color).toContain('ink-soft');
+
+    const switchedAuto = renderFooter(
+      { runtime: { ...runtime(), modes: { current: 'auto', available: ['default', 'auto', 'yolo'], planMode: false } } },
+      undefined,
+      'yolo',
+    );
+    expect(label(switchedAuto, '会话选项')?.style.color).toContain('accent');
   });
 });

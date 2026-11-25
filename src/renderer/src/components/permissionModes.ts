@@ -33,6 +33,7 @@ export interface PermissionModesView {
 export function usePermissionModes(sessionId: string): PermissionModesView {
   const ui = useChatStore((s) => s.ui[sessionId]);
   const engine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
+  const metaMode = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.permissionMode);
   const effectBusy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
     return st === 'running' || st === 'awaiting';
@@ -42,7 +43,7 @@ export function usePermissionModes(sessionId: string): PermissionModesView {
   // engine 缺失（无会话 meta）时给空值域 → 权限入口隐藏，不猜别家语义。
   const fallback = engine ? [...permissionModesFor(engine)] : [];
   const options = ui?.modes.available?.length ? ui.modes.available : fallback;
-  const rawCurrent = ui?.modes.current ?? 'default';
+  const rawCurrent = ui?.modes.current ?? metaMode ?? 'default';
   const current = options.includes(rawCurrent) ? rawCurrent : (options[0] ?? 'default');
   const visible = options.length > 1;
 
@@ -51,9 +52,9 @@ export function usePermissionModes(sessionId: string): PermissionModesView {
       if (effectBusy && mode !== current) {
         useChatStore.getState().raiseSettingEffectNotice(engine, 'permission');
       }
-      void setMode(mode);
+      void setMode(mode, sessionId);
     },
-    [current, effectBusy, engine, setMode],
+    [current, effectBusy, engine, sessionId, setMode],
   );
 
   const cycle = useCallback(() => {

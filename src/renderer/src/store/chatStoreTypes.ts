@@ -694,9 +694,9 @@ export interface ChatState {
   /** 手动切换单条 Antigravity 会话绑定的账号槽位（跨组件挂载保活在途状态与 Toast 提示）。 */
   switchAntigravityAccount(sessionId: string, slot: AntigravityAccountSlotId): Promise<boolean>;
 
-  setMode(mode: PermissionMode): Promise<void>;
+  setMode(mode: PermissionMode, sessionId?: string): Promise<void>;
   /** 计划模式独立开关 — 与权限档正交；生效值由主进程返回后回写 meta/ui。 */
-  setPlanMode(active: boolean): Promise<void>;
+  setPlanMode(active: boolean, sessionId?: string): Promise<void>;
   /** 弹出「运行中切换设置」生效说明浮窗（非空即渲染，5s 自消 + 可手动关闭）。 */
   raiseSettingEffectNotice(engine: EngineId | undefined, item: SettingEffectItem): void;
   dismissSettingEffectNotice(): void;

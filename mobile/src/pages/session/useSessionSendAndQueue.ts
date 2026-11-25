@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from 'react';
+import { applySwarmSlashPrefix } from '@shared/composerLayout';
 import { composeWithFileChips } from '@shared/fileChips';
 import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { MOBILE_IMAGE_BASE64_MAX, imageDraftIssue, imageLimitForEngine } from '@shared/mobileImagePolicy';
@@ -55,6 +56,8 @@ export interface UseSessionSendAndQueueParams {
   tailLoadedRef: MutableRefObject<boolean>;
   goalMode: boolean;
   setGoalMode: Dispatch<SetStateAction<boolean>>;
+  swarmMode?: boolean;
+  setSwarmMode?: Dispatch<SetStateAction<boolean>>;
   setXagentOpen: Dispatch<SetStateAction<boolean>>;
   goalCapable: boolean;
   goalLiveEdit: boolean;
@@ -136,6 +139,8 @@ export function useSessionSendAndQueue({
   tailLoadedRef,
   goalMode,
   setGoalMode,
+  swarmMode,
+  setSwarmMode,
   setXagentOpen,
   goalCapable,
   goalLiveEdit,
@@ -584,11 +589,14 @@ export function useSessionSendAndQueue({
       showToast(t('goalNeedsText'));
       return;
     }
+    const asSwarm = !asGoal && !!swarmMode;
     const sels = explicitText === undefined ? selectionChips : [];
     const selRefs = toRemoteSelectionRefs(sels, lang);
     if (explicitText === undefined && fileChips.length > 0) text = composeWithFileChips(text, fileChips);
     if (explicitText === undefined && sels.length > 0) text = composeWithSelections(text, sels, selLabelT);
+    if (asSwarm) text = applySwarmSlashPrefix(text);
     if (asGoal) setGoalMode(false);
+    if (asSwarm) setSwarmMode?.(false);
     haptics.impact('light');
     if (connState !== 'ready') {
       const xagentBlocked = !!xagentDispatch && !canTriggerXAgentNow;

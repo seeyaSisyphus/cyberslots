@@ -41,7 +41,7 @@ function sleep(ms: number): Promise<void> {
   return promise;
 }
 
-/** 点 + 菜单里的「展开为大输入框」，验证原地上浮激活且返回同一编辑宿主。 */
+/** 点 + 菜单里的「放大输入框」，验证原地上浮激活且返回同一编辑宿主。 */
 function openExpand(): HTMLElement {
   const before = inputEl();
   const plus = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -49,7 +49,7 @@ function openExpand(): HTMLElement {
   )!;
   act(() => plus.click());
   const item = Array.from(container.querySelectorAll('button')).find((b) =>
-    (b.textContent ?? '').includes('展开为大输入框'),
+    (b.textContent ?? '').includes('放大输入框'),
   )!;
   act(() => item.click());
   expect(expandedHost(), 'Composer 未进入原地上浮态').not.toBeNull();

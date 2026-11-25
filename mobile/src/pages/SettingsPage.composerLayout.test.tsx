@@ -61,35 +61,44 @@ function baseSettings(composerLayout?: ComposerLayout): PublicSettings {
 }
 
 describe('applyPublicSettingsPatch · composerLayout 增量合并', () => {
-  it('单项补丁只改目标引擎，桌面档案与其他引擎保持原样', () => {
+  it('单项补丁只改移动设备档案，桌面端保持原样', () => {
     const layout: ComposerLayout = {
-      desktop: { kimi: { goal: 'menu' } },
-      mobile: { codex: { plan: 'inline' }, kimi: { goal: 'inline' } },
+      desktop: { placements: { goal: 'menu' } },
+      mobile: { placements: { plan: 'inline', goal: 'inline' } },
       mobileActiveShortcuts: false,
     };
     const next = applyPublicSettingsPatch(baseSettings(layout), {
-      composerLayout: { mobile: { kimi: { files: 'inline' } } },
+      composerLayout: { mobile: { placements: { files: 'inline' } } },
     });
     expect(readMobileComposerLayout(next)).toEqual({
-      desktop: { kimi: { goal: 'menu' } },
+      desktop: { placements: { goal: 'menu' } },
       mobile: {
-        codex: { plan: 'inline' },
-        kimi: { goal: 'inline', files: 'inline' },
+        placements: { plan: 'inline', goal: 'inline', files: 'inline' },
       },
       mobileActiveShortcuts: false,
     });
   });
 
-  it('null 清除指定引擎覆盖，不影响 mobileActiveShortcuts 与其他引擎', () => {
+  it('null 清除指定动作或整端覆盖，不影响 mobileActiveShortcuts 与桌面端', () => {
     const layout: ComposerLayout = {
-      mobile: { codex: { plan: 'inline' }, kimi: { files: 'inline' } },
+      desktop: { placements: { goal: 'menu' } },
+      mobile: { placements: { plan: 'inline', files: 'inline' } },
       mobileActiveShortcuts: false,
     };
-    const next = applyPublicSettingsPatch(baseSettings(layout), {
-      composerLayout: { mobile: { kimi: null } },
+    const clearedAction = applyPublicSettingsPatch(baseSettings(layout), {
+      composerLayout: { mobile: { placements: { files: null } } },
     });
-    expect(readMobileComposerLayout(next)).toEqual({
-      mobile: { codex: { plan: 'inline' } },
+    expect(readMobileComposerLayout(clearedAction)).toEqual({
+      desktop: { placements: { goal: 'menu' } },
+      mobile: { placements: { plan: 'inline' } },
+      mobileActiveShortcuts: false,
+    });
+
+    const resetMobile = applyPublicSettingsPatch(baseSettings(layout), {
+      composerLayout: { mobile: null },
+    });
+    expect(readMobileComposerLayout(resetMobile)).toEqual({
+      desktop: { placements: { goal: 'menu' } },
       mobileActiveShortcuts: false,
     });
   });
@@ -106,13 +115,6 @@ async function flush(): Promise<void> {
 
 function buttonsIn(host: ParentNode, text: string): HTMLButtonElement[] {
   return Array.from(host.querySelectorAll('button')).filter((b) => (b.textContent ?? '').trim() === text);
-}
-
-async function openComposerCategory(host: HTMLElement): Promise<void> {
-  await act(async () => {
-    buttonsIn(host, '输入框')[0]?.click();
-  });
-  await flush();
 }
 
 function rowFor(host: HTMLElement, label: string): HTMLElement | null {
@@ -139,7 +141,7 @@ beforeEach(() => {
   resetSettingsBrowseStateForTest();
   useRemoteStore.setState({
     connState: 'ready',
-    settings: baseSettings({ mobile: { codex: { goal: 'inline' } } }),
+    settings: baseSettings({ mobile: { placements: { goal: 'inline' } } }),
     updateSettings: vi.fn().mockResolvedValue(undefined) as never,
     deviceName: 'phone',
     deviceId: 'dev-1',
@@ -171,26 +173,60 @@ async function renderPage(settings: PublicSettings): Promise<HTMLDivElement> {
   return host;
 }
 
-describe('SettingsPage · 输入框分类', () => {
-  it('单项 Segmented 写入只发 mobile[engine][action] 补丁', async () => {
-    const host = await renderPage(baseSettings({ mobile: { codex: { goal: 'inline' } } }));
-    await openComposerCategory(host);
+describe('SettingsPage · 通用内联输入框功能区设置', () => {
+  it('不再单独出现「输入框」分类，通用页直接呈现「输入框功能区设置」且无引擎下拉框', async () => {
+    const host = await renderPage(baseSettings({}));
+    const catTabs = Array.from(host.querySelectorAll('.no-scrollbar button')).map((b) =>
+      (b.textContent ?? '').trim(),
+    );
+    expect(catTabs).not.toContain('输入框');
+    expect(host.textContent).toContain('输入框功能区设置');
+    expect(host.textContent).not.toContain('选择引擎');
+    expect(rowFor(host, 'Swarm')?.textContent).toContain('仅 Kimi Code / Antigravity');
+  });
+
+  it('单项 Segmented 写入发 mobile.placements 补丁，上移按钮发 mobile.order 补丁', async () => {
+    const host = await renderPage(baseSettings({ mobile: { placements: { goal: 'inline' } } }));
     await toggleInRow(host, '文件', '输入框');
 
     const updateSettings = useRemoteStore.getState().updateSettings as unknown as ReturnType<typeof vi.fn>;
     expect(updateSettings).toHaveBeenLastCalledWith({
-      composerLayout: { mobile: { kimi: { files: 'inline' } } },
+      composerLayout: { mobile: { placements: { files: 'inline' } } },
     });
-    // 乐观投影保留另一引擎的档案。
     expect(readMobileComposerLayout(useRemoteStore.getState().settings)).toEqual({
-      mobile: { codex: { goal: 'inline' }, kimi: { files: 'inline' } },
+      mobile: { placements: { goal: 'inline', files: 'inline' } },
+    });
+
+    const moveUp = host.querySelector<HTMLButtonElement>('button[aria-label="上移 Swarm"]');
+    expect(moveUp).toBeTruthy();
+    await act(async () => {
+      moveUp!.click();
+    });
+    await flush();
+    expect(updateSettings).toHaveBeenLastCalledWith({
+      composerLayout: {
+        mobile: {
+          order: [
+            'race',
+            'xagent',
+            'files',
+            'photos',
+            'voice',
+            'expand',
+            'permission',
+            'plan',
+            'swarm',
+            'goal',
+            'tower',
+          ],
+        },
+      },
     });
   });
 
-  it('从电脑复制与恢复此引擎默认都发结构化补丁', async () => {
-    const layout: ComposerLayout = { mobile: { kimi: { files: 'inline' } } };
+  it('从电脑复制与恢复默认都发结构化补丁', async () => {
+    const layout: ComposerLayout = { mobile: { placements: { files: 'inline' } } };
     const host = await renderPage(baseSettings(layout));
-    await openComposerCategory(host);
 
     await act(async () => {
       buttonsIn(host, '从电脑复制')[0]?.click();
@@ -202,18 +238,17 @@ describe('SettingsPage · 输入框分类', () => {
     });
 
     await act(async () => {
-      buttonsIn(host, '恢复此引擎默认')[0]?.click();
+      buttonsIn(host, '恢复默认')[0]?.click();
     });
     await flush();
     expect(updateSettings).toHaveBeenLastCalledWith({
-      composerLayout: { mobile: { kimi: null } },
+      composerLayout: { mobile: null },
     });
   });
 
-  it('激活快捷图标开关写入 mobileActiveShortcuts，不覆盖引擎档案', async () => {
-    const layout: ComposerLayout = { mobile: { codex: { goal: 'inline' } }, mobileActiveShortcuts: false };
+  it('激活快捷图标开关写入 mobileActiveShortcuts，不覆盖设备档案', async () => {
+    const layout: ComposerLayout = { mobile: { placements: { goal: 'inline' } }, mobileActiveShortcuts: false };
     const host = await renderPage(baseSettings(layout));
-    await openComposerCategory(host);
 
     const row = rowFor(host, '激活模式显示快捷图标');
     expect(row).toBeTruthy();
@@ -227,27 +262,25 @@ describe('SettingsPage · 输入框分类', () => {
     const updateSettings = useRemoteStore.getState().updateSettings as unknown as ReturnType<typeof vi.fn>;
     expect(updateSettings).toHaveBeenLastCalledWith({ composerLayout: { mobileActiveShortcuts: true } });
     expect(readMobileComposerLayout(useRemoteStore.getState().settings)).toEqual({
-      mobile: { codex: { goal: 'inline' } },
+      mobile: { placements: { goal: 'inline' } },
       mobileActiveShortcuts: true,
     });
   });
 
   it('旧宿主 undefined 只读升级提示，不渲染编辑控件', async () => {
     const host = await renderPage(baseSettings());
-    await openComposerCategory(host);
     expect(host.textContent).toContain('桌面端版本过旧');
     expect(buttonsIn(host, '从电脑复制')).toHaveLength(0);
-    expect(buttonsIn(host, '恢复此引擎默认')).toHaveLength(0);
+    expect(buttonsIn(host, '恢复默认')).toHaveLength(0);
     expect(rowFor(host, '文件')).toBeNull();
   });
 
-  it('新宿主空档案 {} 可编辑（目录仍显示文件/照片/语音/长文展开，Swarm 不出现）', async () => {
+  it('新宿主空档案 {} 可编辑且显示含 Swarm 在内的动作与 347px 预览', async () => {
     const host = await renderPage(baseSettings({}));
-    await openComposerCategory(host);
-    for (const label of ['文件', '照片', '语音输入', '长文展开']) {
+    for (const label of ['文件', '照片', '语音输入', '长文展开', 'Swarm']) {
       expect(rowFor(host, label), `缺少「${label}」行`).toBeTruthy();
     }
-    expect(rowFor(host, 'Swarm')).toBeNull();
+    expect(host.querySelector('[data-composer-preview]')?.textContent).toContain('手机端典型宽度（347px）');
     expect(buttonsIn(host, '从电脑复制')).toHaveLength(1);
   });
 });

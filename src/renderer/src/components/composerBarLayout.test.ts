@@ -53,8 +53,8 @@ describe('resolveComposerBarLayout', () => {
     expect(res.barContextRing).toBe(true);
   });
 
-  it('progressively collapses inactive items in base priority order (goal → race → tower → swarm → permission → plan)', () => {
-    expect(COMPOSER_BAR_BASE_PRIORITY).toEqual(['plan', 'permission', 'swarm', 'tower', 'race', 'xagent', 'goal']);
+  it('progressively collapses inactive items in base priority order (tower → swarm → goal → plan → permission → xagent → race)', () => {
+    expect(COMPOSER_BAR_BASE_PRIORITY).toEqual(['race', 'xagent', 'permission', 'plan', 'goal', 'swarm', 'tower']);
 
     const collapsedAtWidth = (cardWidth: number): ComposerBarItemId[] => {
       const r = resolveComposerBarLayout({
@@ -126,7 +126,7 @@ describe('resolveComposerBarLayout', () => {
   });
 
   it('pins active (ON / running / yolo) items on the bottom bar ahead of inactive higher-priority items', () => {
-    // 当宽度只够保留 2 个左侧开关时：默认保留 plan + permission，收起 goal + race
+    // 宽度受限时默认保留头部 race / xagent，收起尾部的 goal / swarm / tower
     const defaultRes = resolveComposerBarLayout({
       cardWidth: 465,
       present: ALL_PRESENT,
@@ -136,20 +136,20 @@ describe('resolveComposerBarLayout', () => {
       hasContextRing: true,
     });
     expect(defaultRes.hideGoal).toBe(true);
-    expect(defaultRes.hideRace).toBe(true);
-    expect(defaultRes.hidePlan).toBe(false);
+    expect(defaultRes.hideTower).toBe(true);
+    expect(defaultRes.hideRace).toBe(false);
 
-    // 反例对照：若用户开启了 Goal 与 Race（活跃中），则 Goal 与 Race 获得留存加成留在底栏，未开启的 Plan 反而先收进 + 菜单
+    // 反例对照：若用户开启了尾部的 Goal 与 Tower（活跃中），它们获得留存加成留在底栏，未开启的 Plan / Permission 反而先收进 + 菜单
     const activeRes = resolveComposerBarLayout({
       cardWidth: 465,
       present: ALL_PRESENT,
-      active: { goal: true, race: true },
+      active: { goal: true, tower: true },
       modelLabel: 'DeepSeek V4.1 Flash',
       effortLabel: 'Max',
       hasContextRing: true,
     });
     expect(activeRes.hideGoal).toBe(false);
-    expect(activeRes.hideRace).toBe(false);
+    expect(activeRes.hideTower).toBe(false);
     expect(activeRes.hidePlan).toBe(true);
     expect(activeRes.hidePermission).toBe(true);
   });
@@ -170,8 +170,8 @@ describe('resolveComposerBarLayout', () => {
       effortLabel: 'Max',
       hasContextRing: true,
     });
-    expect(shortModel.hideGoal).toBe(false);
-    expect(longModel.hideGoal).toBe(true);
+    expect(shortModel.hideTower).toBe(false);
+    expect(longModel.hideTower).toBe(true);
 
     // 当宽度收窄到左侧未激活项全退尽、右侧胶囊开始拥挤（如 350px）时：先收起 effort，但保留 ContextRing
     const midNarrow = resolveComposerBarLayout({
@@ -322,7 +322,7 @@ describe('共享 composerLayout 接线：files/expand 与菜单归属', () => {
   });
 
   it('files=inline：宽屏直显且菜单不重复；窄屏收回菜单', () => {
-    const layout = { desktop: { kimi: { files: 'inline' as const } } };
+    const layout = { desktop: { placements: { files: 'inline' as const } } };
     const wide = resolveComposerBarLayout({
       cardWidth: 1200,
       present: ALL_PRESENT,
@@ -361,7 +361,7 @@ describe('共享 composerLayout 接线：files/expand 与菜单归属', () => {
     expect(autoWithText.barExpand).toBe(true);
     expect(autoWithText.menuActions).toContain('expand');
 
-    const inlineLayout = { desktop: { kimi: { expand: 'inline' as const } } };
+    const inlineLayout = { desktop: { placements: { expand: 'inline' as const } } };
     const inlineWide = resolveComposerBarLayout({
       cardWidth: 1000,
       present: ALL_PRESENT,
@@ -380,7 +380,7 @@ describe('共享 composerLayout 接线：files/expand 与菜单归属', () => {
     expect(inlineNarrow.barExpand).toBe(false);
     expect(inlineNarrow.menuActions).toContain('expand');
 
-    const menuLayout = { desktop: { kimi: { expand: 'menu' as const } } };
+    const menuLayout = { desktop: { placements: { expand: 'menu' as const } } };
     const menuWide = resolveComposerBarLayout({
       cardWidth: 1000,
       present: ALL_PRESENT,
@@ -394,7 +394,7 @@ describe('共享 composerLayout 接线：files/expand 与菜单归属', () => {
   });
 
   it('偏好 menu 的 Goal 即使超宽也不内联，且菜单项与活跃金点仍成立', () => {
-    const layout = { desktop: { kimi: { goal: 'menu' as const } } };
+    const layout = { desktop: { placements: { goal: 'menu' as const } } };
     const res = resolveComposerBarLayout({
       cardWidth: 2000,
       present: ALL_PRESENT,

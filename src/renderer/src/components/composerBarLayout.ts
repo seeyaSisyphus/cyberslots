@@ -11,6 +11,8 @@ import { useEffect, useRef, useState, type RefObject } from 'react';
 
 import {
   COMPOSER_ACTION_PRIORITY,
+  composerSwarmKind,
+  isComposerPermissionActive,
   resolveComposerBarLayout as resolveSharedComposerBarLayout,
   resolveComposerMenuActions,
   type ComposerActionId,
@@ -95,6 +97,8 @@ export interface ComposerBarLayoutResult {
   hide: Record<ComposerActionId, boolean>;
   /** 当前应出现在 + 菜单里的动作（共享归属；auto expand 常驻菜单）。 */
   menuActions: ComposerActionId[];
+  /** 当前设备的动作顺序（决定底栏左到右顺序）。 */
+  orderedActions: ComposerActionId[];
   hideFiles: boolean;
   barFiles: boolean;
   hideExpand: boolean;
@@ -117,7 +121,12 @@ function supportedFromPresent(
 function toSharedPrev(prev: ComposerBarLayoutResult | null | undefined): SharedComposerBarLayoutResult | null {
   if (!prev) return null;
   if (prev.hide) {
-    return { hide: prev.hide, hideEffort: prev.hideEffort, hideContextRing: prev.hideContextRing };
+    return {
+      hide: prev.hide,
+      hideEffort: prev.hideEffort,
+      hideContextRing: prev.hideContextRing,
+      orderedActions: prev.orderedActions ?? [...COMPOSER_ACTION_PRIORITY],
+    };
   }
   return {
     hide: {
@@ -135,6 +144,7 @@ function toSharedPrev(prev: ComposerBarLayoutResult | null | undefined): SharedC
     },
     hideEffort: prev.hideEffort,
     hideContextRing: prev.hideContextRing,
+    orderedActions: [...COMPOSER_ACTION_PRIORITY],
   };
 }
 
@@ -174,7 +184,6 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
 
   const menuActions = resolveComposerMenuActions({
     platform: 'desktop',
-    engine,
     layout,
     supported,
     hide: shared.hide,
@@ -201,6 +210,7 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     barContextRing: hasContextRing && !shared.hideContextRing,
     hide,
     menuActions,
+    orderedActions: shared.orderedActions,
     hideFiles: hide.files,
     barFiles: supported.files === true && !hide.files,
     hideExpand: hide.expand,
@@ -309,6 +319,7 @@ export function useComposerBarLayout(
     goalActive: boolean;
     xagentCapable?: boolean;
     xagentActive?: boolean;
+    swarmMode?: boolean;
     showCornerToggle: boolean;
   },
 ): ComposerBarLayoutResult {
@@ -397,9 +408,15 @@ export function useComposerBarLayout(
         : resolvedEffort.value
     : '';
 
-  const swarmCapable = !!meta?.capabilities?.swarm;
+  const swarmKind = composerSwarmKind(meta?.engine, meta?.capabilities);
+  const swarmCapable = swarmKind !== null;
   const towerCapable = !!meta?.capabilities?.tower;
-  const swarmOn = !!ui?.swarm;
+  const swarmOn =
+    swarmKind === 'session-toggle'
+      ? !!ui?.swarm
+      : swarmKind === 'slash-prefix'
+        ? !!opts.swarmMode
+        : false;
   const towerOn = ui?.tower === true;
   const usage = ui?.usage;
   const hasContextRing = !!usage && usage.size > 0;
@@ -417,7 +434,9 @@ export function useComposerBarLayout(
     },
     active: {
       plan: opts.isPlan,
-      permission: perm.current === 'yolo',
+      permission:
+        settings !== null &&
+        isComposerPermissionActive(meta?.engine, perm.current, settings.defaultPermissionMode),
       swarm: swarmOn,
       tower: towerOn,
       race: raceActive,

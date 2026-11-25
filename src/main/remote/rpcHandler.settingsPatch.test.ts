@@ -144,61 +144,87 @@ describe('sanitizeRemotePublicPatch — Composer 布局增量写', () => {
     settings({
       composerLayout: {
         desktop: {
-          kimi: { plan: 'menu', goal: 'inline' },
-          codex: { race: 'menu' },
+          placements: { plan: 'menu', goal: 'inline', race: 'menu' },
         },
         mobile: {
-          kimi: { goal: 'inline', tower: 'menu' },
-          codex: { voice: 'menu' },
+          placements: { goal: 'inline', tower: 'menu', voice: 'menu' },
         },
         mobileActiveShortcuts: false,
       },
     });
 
-  it('只改单设备单引擎单动作：其它引擎/设备/开关原样保留', () => {
+  it('只改移动端与快捷开关：忽略桌面端修改，保留其它设备动作', () => {
     const patch = sanitizeRemotePublicPatch(
-      { composerLayout: {
-        desktop: { kimi: { plan: 'menu' } },
-        mobile: { kimi: { plan: 'inline' } },
-      } },
+      {
+        composerLayout: {
+          desktop: { placements: { plan: 'inline' } },
+          mobile: { placements: { plan: 'inline' }, order: ['plan', 'goal'] },
+        },
+      },
       base(),
     );
-    expect(patch?.composerLayout).toEqual({ mobile: { kimi: { plan: 'inline' } } });
-
-    const layout = mergeComposerLayout(base().composerLayout, patch?.composerLayout);
-    expect(layout).toEqual({
-      ...base().composerLayout,
+    expect(patch?.composerLayout).toEqual({
       mobile: {
-        ...base().composerLayout?.mobile,
-        kimi: { ...base().composerLayout?.mobile?.kimi, plan: 'inline' },
+        placements: { plan: 'inline' },
+        order: [
+          'plan',
+          'goal',
+          'race',
+          'xagent',
+          'files',
+          'photos',
+          'voice',
+          'expand',
+          'permission',
+          'swarm',
+          'tower',
+        ],
       },
     });
-  });
-
-  it('引擎 null 清整引擎覆盖；动作 null 只清该动作并回落到默认', () => {
-    const patch = sanitizeRemotePublicPatch(
-      { composerLayout: { desktop: { codex: null }, mobile: { kimi: { goal: null } } } },
-      base(),
-    );
-    expect(patch?.composerLayout).toEqual({ mobile: { kimi: { goal: null } } });
 
     const layout = mergeComposerLayout(base().composerLayout, patch?.composerLayout);
-    expect(layout.desktop?.codex).toEqual({ race: 'menu' });
-    expect(layout.desktop?.kimi).toEqual({ plan: 'menu', goal: 'inline' });
-    expect(layout.mobile?.kimi).toEqual({ tower: 'menu' });
+    expect(layout.desktop).toEqual(base().composerLayout?.desktop);
+    expect(layout.mobile?.placements).toEqual({
+      ...base().composerLayout?.mobile?.placements,
+      plan: 'inline',
+    });
+    expect(layout.mobile?.order?.[0]).toBe('plan');
+  });
+
+  it('动作 null 只清该动作并回落到默认；mobile: null 可整端复位且桌面不动', () => {
+    const patch = sanitizeRemotePublicPatch(
+      {
+        composerLayout: {
+          desktop: null,
+          mobile: { placements: { goal: null }, order: null },
+        },
+      },
+      base(),
+    );
+    expect(patch?.composerLayout).toEqual({ mobile: { placements: { goal: null }, order: null } });
+
+    const layout = mergeComposerLayout(base().composerLayout, patch?.composerLayout);
+    expect(layout.desktop?.placements).toEqual({ plan: 'menu', goal: 'inline', race: 'menu' });
+    expect(layout.mobile?.placements).toEqual({ tower: 'menu', voice: 'menu' });
     expect(layout.mobileActiveShortcuts).toBe(false);
     // 动作覆盖清掉后查询回落到移动端默认 menu。
-    expect(resolveComposerPlacement(layout, 'mobile', 'kimi', 'goal')).toBe('menu');
+    expect(resolveComposerPlacement(layout, 'mobile', 'goal')).toBe('menu');
+
+    const fullReset = sanitizeRemotePublicPatch({ composerLayout: { mobile: null } }, base());
+    expect(fullReset?.composerLayout).toEqual({ mobile: null });
+    const resetMerged = mergeComposerLayout(layout, fullReset?.composerLayout);
+    expect(resetMerged.mobile).toBeUndefined();
+    expect(resetMerged.desktop).toEqual(layout.desktop);
   });
 
   it('非法 auto 不进入设置；mobileActiveShortcuts 可写可清', () => {
     const invalidAuto = sanitizeRemotePublicPatch(
-      { composerLayout: { mobile: { kimi: { plan: 'auto', expand: 'auto' } } } },
+      { composerLayout: { mobile: { placements: { plan: 'auto', expand: 'auto' } } } },
       settings(),
     );
-    expect(invalidAuto?.composerLayout).toEqual({ mobile: { kimi: { expand: 'auto' } } });
+    expect(invalidAuto?.composerLayout).toEqual({ mobile: { placements: { expand: 'auto' } } });
     expect(
-      mergeComposerLayout(undefined, invalidAuto?.composerLayout).mobile?.kimi?.plan,
+      mergeComposerLayout(undefined, invalidAuto?.composerLayout).mobile?.placements?.plan,
     ).toBeUndefined();
 
     const toggled = sanitizeRemotePublicPatch(
@@ -230,15 +256,15 @@ describe('sanitizeRemotePublicPatch — Composer 布局增量写', () => {
 });
 
 describe('SettingsStore — composerLayout 迁移与增量 set', () => {
-  it('migrate 消毒、set 按设备/引擎/动作合并并落盘；非法 auto 不进入设置', () => {
+  it('migrate 消毒、set 按设备/子字段增量合并并落盘；非法 auto 不进入设置', () => {
     const dir = mkdtempSync(join(tmpdir(), 'cyberslots-composer-layout-'));
     try {
       writeFileSync(
         join(dir, 'settings.json'),
         JSON.stringify({
           composerLayout: {
-            desktop: { kimi: { plan: 'auto', goal: 'menu', photos: 'inline' } },
-            mobile: { codex: { voice: 'menu' }, swarm: 'menu' },
+            desktop: { placements: { plan: 'auto', goal: 'menu', photos: 'inline' } },
+            mobile: { placements: { voice: 'menu', swarm: 'menu' } },
             mobileActiveShortcuts: false,
           },
         }),
@@ -246,29 +272,25 @@ describe('SettingsStore — composerLayout 迁移与增量 set', () => {
       );
 
       const store = new SettingsStore(dir);
-      // migrate：非法 auto / 平台不支持动作 / 未知引擎剔除，用户偏好保留。
       expect(store.get().composerLayout).toEqual({
-        desktop: { kimi: { goal: 'menu' } },
-        mobile: { codex: { voice: 'menu' } },
+        desktop: { placements: { goal: 'menu' } },
+        mobile: { placements: { voice: 'menu', swarm: 'menu' } },
         mobileActiveShortcuts: false,
       });
 
-      // 桌面稀疏 patch 直达 store：只提交 kimi 的 plan 与新增 codex，其它引擎/设备/开关原样保留。
       const merged = store.set({
-        composerLayout: { desktop: { kimi: { plan: 'inline' }, codex: { race: 'menu' } } },
+        composerLayout: { desktop: { placements: { plan: 'inline', files: 'inline', race: 'menu' } } },
       });
       expect(merged.composerLayout).toEqual({
-        desktop: { kimi: { plan: 'inline', goal: 'menu' }, codex: { race: 'menu' } },
-        mobile: { codex: { voice: 'menu' } },
+        desktop: { placements: { goal: 'menu', files: 'inline', race: 'menu' } },
+        mobile: { placements: { voice: 'menu', swarm: 'menu' } },
         mobileActiveShortcuts: false,
       });
 
-      // 引擎 null 清整引擎；动作 null 只清该动作（清空后的空引擎不残留）。
       const cleared = store.set({
-        composerLayout: { desktop: { codex: null }, mobile: { codex: { voice: null } } },
+        composerLayout: { desktop: null, mobile: { placements: { voice: null, swarm: null } } },
       });
       expect(cleared.composerLayout).toEqual({
-        desktop: { kimi: { plan: 'inline', goal: 'menu' } },
         mobileActiveShortcuts: false,
       });
 
@@ -288,8 +310,8 @@ describe('settings.update — Composer 布局真实 handler 接缝', () => {
   it('只写 mobile，回包与权威值保留其他档案；清除后不复活', async () => {
     let current = settings({
       composerLayout: {
-        desktop: { codex: { race: 'menu' } },
-        mobile: { kimi: { goal: 'inline' } },
+        desktop: { placements: { race: 'menu' } },
+        mobile: { placements: { goal: 'inline', swarm: 'inline' } },
         mobileActiveShortcuts: false,
       },
     });
@@ -317,23 +339,23 @@ describe('settings.update — Composer 布局真实 handler 接缝', () => {
 
     const res = await rpc.handle('settings.update', {
       composerLayout: {
-        desktop: { codex: { race: 'inline' } },
-        mobile: { kimi: { goal: 'menu' } },
+        desktop: { placements: { race: 'inline' } },
+        mobile: { placements: { goal: 'menu' } },
       },
     }, ctx);
     expect(current.composerLayout).toEqual({
-      desktop: { codex: { race: 'menu' } },
-      mobile: { kimi: { goal: 'menu' } },
+      desktop: { placements: { race: 'menu' } },
+      mobile: { placements: { swarm: 'inline' } },
       mobileActiveShortcuts: false,
     });
     expect((res as PublicSettings).composerLayout).toEqual(current.composerLayout);
 
     const cleared = await rpc.handle('settings.update', {
-      composerLayout: { mobile: { kimi: { goal: null } } },
+      composerLayout: { mobile: { placements: { swarm: null } } },
     }, ctx);
-    expect(current.composerLayout?.mobile?.kimi).toBeUndefined();
-    expect((cleared as PublicSettings).composerLayout?.mobile?.kimi).toBeUndefined();
-    expect(current.composerLayout?.desktop).toEqual({ codex: { race: 'menu' } });
+    expect(current.composerLayout?.mobile).toBeUndefined();
+    expect((cleared as PublicSettings).composerLayout?.mobile).toBeUndefined();
+    expect(current.composerLayout?.desktop).toEqual({ placements: { race: 'menu' } });
   });
 });
 

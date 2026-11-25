@@ -163,7 +163,7 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
     if (!p.composerLayout || typeof p.composerLayout !== 'object' || Array.isArray(p.composerLayout)) return null;
     const cleaned = sanitizeComposerLayoutPatch(p.composerLayout);
     patch.composerLayout = {
-      ...(cleaned.mobile ? { mobile: cleaned.mobile } : {}),
+      ...(cleaned.mobile !== undefined ? { mobile: cleaned.mobile } : {}),
       ...(cleaned.mobileActiveShortcuts !== undefined
         ? { mobileActiveShortcuts: cleaned.mobileActiveShortcuts }
         : {}),

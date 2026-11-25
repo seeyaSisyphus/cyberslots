@@ -90,6 +90,7 @@ export function composerPlaceholderText(
   state: {
     archived: boolean;
     goalMode: boolean;
+    swarmMode?: boolean;
     isPlan: boolean;
     inFlight: boolean;
     starting: boolean;
@@ -99,6 +100,7 @@ export function composerPlaceholderText(
 ): string {
   if (state.archived) return t('inputArchived');
   if (state.goalMode) return t('goalPlaceholder');
+  if (state.swarmMode) return t('swarmModePlaceholder');
   if (state.isPlan && !state.inFlight && !state.starting && !state.bgRunning) return t('planPlaceholder');
   if (state.starting && !state.inFlight) return t('inputStarting');
   if (state.inFlight) return t('inputBusy');

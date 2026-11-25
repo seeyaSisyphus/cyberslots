@@ -191,10 +191,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const setDraftSelections = useRemoteStore((s) => s.setDraftSelections);
   const removeDraftSelection = useRemoteStore((s) => s.removeDraftSelection);
   const [goalMode, setGoalMode] = useState(false);
+  const [swarmMode, setSwarmMode] = useState(false);
   const xagentSpec = useRemoteStore((s) => s.draftXAgent[sessionId]);
   const setDraftXAgent = useRemoteStore((s) => s.setDraftXAgent);
   const onXAgentSpecChange = useCallback((next: typeof xagentSpec): void => {
-    if (next) setGoalMode(false);
+    if (next) {
+      setGoalMode(false);
+      setSwarmMode(false);
+    }
     setDraftXAgent(sessionId, next);
   }, [sessionId, setDraftXAgent]);
   const input = draft;
@@ -506,6 +510,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     tailLoadedRef,
     goalMode,
     setGoalMode,
+    swarmMode,
+    setSwarmMode,
     setXagentOpen,
     goalCapable,
     goalLiveEdit,
@@ -640,6 +646,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     openChangesSheet,
     togglePlanMode,
     toggleGoalMode,
+    toggleSwarmMode,
     setTowerMode,
     stopping,
     stopTurn,
@@ -662,11 +669,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     handleConfirmUndo,
   } = useSessionActions({
     sessionId,
+    engine: session?.engine,
+    runtime,
     isZh,
     isPlan,
     goalCapable,
     goalMode,
     setGoalMode,
+    setSwarmMode,
     setXagentOpen,
     showEnginePicker,
     setShowEnginePicker,
@@ -1751,6 +1761,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           recordSelection={recordSelection}
           tailLoaded={tailLoaded}
           goalMode={goalMode}
+          swarmMode={swarmMode}
           queueBusy={queueBusy}
           busy={busy}
           bgRunning={bgRunning}
@@ -1791,6 +1802,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             if (active) setXagentOpen(false);
             toggleGoalMode(active);
           }}
+          onToggleSwarmMode={toggleSwarmMode}
           onSetTowerMode={setTowerMode}
           setShowPlanTip={setShowPlanTip}
           setShowGoalTip={setShowGoalTip}

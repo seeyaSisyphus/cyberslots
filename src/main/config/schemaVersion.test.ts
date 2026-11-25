@@ -64,10 +64,9 @@ describe('迁移表自检', () => {
   });
 
   it('validateMigrations 对缺代/重复/超界都报错（防自检空转）', () => {
-    // 用一张假表直接验证判定逻辑：目标 v3 但只有 v0 一步 → 必须报缺 v1、v2。
-    const errors = validateMigrations(3);
-    expect(errors.some((e) => e.includes('缺少 v1'))).toBe(true);
-    expect(errors.some((e) => e.includes('缺少 v2'))).toBe(true);
+    const errors = validateMigrations(SCHEMA_VERSION + 2);
+    expect(errors.some((e) => e.includes(`缺少 v${SCHEMA_VERSION}`))).toBe(true);
+    expect(errors.some((e) => e.includes(`缺少 v${SCHEMA_VERSION + 1}`))).toBe(true);
   });
 });
 
@@ -340,5 +339,50 @@ describe('★ 数组文件：代次记在 sidecar，不再每次启动被重写'
     expect(readFileSync(join(dir, 'sessions.json'), 'utf8')).toBe(sessionsRaw);
     expect(existsSync(join(dir, 'sessions.json.v0.bak'))).toBe(false);
     expect(readSidecar()).toEqual({ 'sessions.json': SCHEMA_VERSION });
+  });
+
+  it('v1 settings.json：旧按引擎 composerLayout 无损迁移到 v2 按设备结构并留 .v1.bak', () => {
+    const v1Raw = JSON.stringify(
+      {
+        schemaVersion: 1,
+        theme: 'dark',
+        composerLayout: {
+          desktop: {
+            kimi: { files: 'inline', goal: 'menu' },
+            codex: { plan: 'menu' },
+          },
+          mobile: {
+            kimi: { voice: 'menu', photos: 'inline' },
+          },
+          mobileActiveShortcuts: false,
+        },
+      },
+      null,
+      2,
+    );
+    writeFileSync(join(dir, 'settings.json'), v1Raw, 'utf8');
+
+    const report = migrateDataDirSchemas(dir, dirIo());
+    expect(report.failed).toEqual([]);
+    expect(report.migrated.map((m) => m.file)).toEqual(['settings.json']);
+    expect(readFileSync(join(dir, 'settings.json.v1.bak'), 'utf8')).toBe(v1Raw);
+
+    const migrated = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as {
+      schemaVersion: number;
+      theme: string;
+      composerLayout: unknown;
+    };
+    expect(migrated.schemaVersion).toBe(SCHEMA_VERSION);
+    expect(migrated.theme).toBe('dark');
+    expect(migrated.composerLayout).toEqual({
+      desktop: { placements: { files: 'inline', goal: 'menu', plan: 'menu' } },
+      mobile: { placements: { voice: 'menu', photos: 'inline' } },
+      mobileActiveShortcuts: false,
+    });
+
+    // 幂等：再次启动不重写、不再备份
+    const second = migrateDataDirSchemas(dir, dirIo());
+    expect(second.migrated).toEqual([]);
+    expect(second.failed).toEqual([]);
   });
 });

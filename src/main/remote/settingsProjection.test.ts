@@ -84,25 +84,53 @@ describe('toPublicSettings — Composer 布局投影', () => {
     expect(Object.prototype.hasOwnProperty.call(pub, 'composerLayout')).toBe(true);
   });
 
-  it('深度消毒后投影：剔除非法 auto / 平台不支持动作 / 未知引擎，保留 mobileActiveShortcuts', () => {
+  it('深度消毒后投影：剔除非法 auto / 平台不支持动作，保留顺序与 mobileActiveShortcuts', () => {
     const pub = toPublicSettings(
       legacySettings({
         composerLayout: {
           desktop: {
-            kimi: { plan: 'menu', goal: 'auto', photos: 'inline', race: null },
-            bogus: { race: 'menu' },
+            placements: { plan: 'menu', goal: 'auto', photos: 'inline', race: null },
+            order: ['goal', 'photos', 'goal'],
           },
           mobile: {
-            codex: { voice: 'menu' },
-            swarm: 'menu',
+            placements: { voice: 'menu', swarm: 'inline' },
+            order: ['swarm', 'voice'],
           },
           mobileActiveShortcuts: false,
         },
       }),
     );
     expect(pub.composerLayout).toEqual({
-      desktop: { kimi: { plan: 'menu' } },
-      mobile: { codex: { voice: 'menu' } },
+      desktop: {
+        placements: { plan: 'menu' },
+        order: [
+          'goal',
+          'race',
+          'xagent',
+          'files',
+          'expand',
+          'permission',
+          'plan',
+          'swarm',
+          'tower',
+        ],
+      },
+      mobile: {
+        placements: { voice: 'menu', swarm: 'inline' },
+        order: [
+          'swarm',
+          'voice',
+          'race',
+          'xagent',
+          'files',
+          'photos',
+          'expand',
+          'permission',
+          'plan',
+          'goal',
+          'tower',
+        ],
+      },
       mobileActiveShortcuts: false,
     });
   });

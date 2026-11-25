@@ -10,6 +10,7 @@ import {
   type SetStateAction,
   type TouchEvent,
 } from 'react';
+import { composerSwarmKind } from '@shared/composerLayout';
 import { fullHandoverBlocked } from '@shared/engineSwitch';
 import { withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
@@ -53,11 +54,14 @@ import type { SessionSharedRefs } from './sessionSharedRefs';
 
 export interface UseSessionActionsParams {
   sessionId: string;
+  engine?: string;
+  runtime?: SessionRuntimeView;
   isZh: boolean;
   isPlan: boolean;
   goalCapable: boolean;
   goalMode: boolean;
   setGoalMode: Dispatch<SetStateAction<boolean>>;
+  setSwarmMode?: Dispatch<SetStateAction<boolean>>;
   setXagentOpen: Dispatch<SetStateAction<boolean>>;
   showEnginePicker: boolean;
   setShowEnginePicker: Dispatch<SetStateAction<boolean>>;
@@ -153,6 +157,7 @@ export interface UseSessionActionsResult {
   openChangesSheet: () => Promise<void>;
   togglePlanMode: (active: boolean) => void;
   toggleGoalMode: (active: boolean) => void;
+  toggleSwarmMode: () => void;
   setTowerMode: (active: boolean) => void;
   stopping: boolean;
   stopTurn: () => Promise<void>;
@@ -177,11 +182,14 @@ export interface UseSessionActionsResult {
 
 export function useSessionActions({
   sessionId,
+  engine,
+  runtime,
   isZh,
   isPlan,
   goalCapable,
   goalMode,
   setGoalMode,
+  setSwarmMode,
   setXagentOpen,
   showEnginePicker,
   setShowEnginePicker,
@@ -313,7 +321,10 @@ export function useSessionActions({
     if (ok) onOk();
   };
 
-  useEffect(() => setGoalMode(false), [sessionId, setGoalMode]);
+  useEffect(() => {
+    setGoalMode(false);
+    setSwarmMode?.(false);
+  }, [sessionId, setGoalMode, setSwarmMode]);
   useEffect(() => {
     if (!goalMode) setShowGoalTip(false);
   }, [goalMode, setShowGoalTip]);
@@ -345,6 +356,7 @@ export function useSessionActions({
   const toggleGoalMode = (active: boolean): void => {
     if (!goalCapable) return;
     if (active) {
+      setSwarmMode?.(false);
       useRemoteStore.getState().setDraftXAgent(sessionId, undefined);
       setXagentOpen(false);
       if (isPlan) {
@@ -356,6 +368,30 @@ export function useSessionActions({
     }
     setGoalMode(active);
   };
+
+  const swarmKind = composerSwarmKind(engine, runtime?.capabilities);
+  const nativeSwarmOn = !!runtime?.swarm;
+  const toggleSwarmMode = useCallback((): void => {
+    if (swarmKind === 'session-toggle') {
+      const next = !nativeSwarmOn;
+      void client
+        .call('session.setSwarm', { sessionId, active: next }, 60_000)
+        .then(() => fetchRuntimeGuarded())
+        .catch(() => showToast(t('swarmSwitchFailed')));
+      return;
+    }
+    if (swarmKind === 'slash-prefix') {
+      setSwarmMode?.((prev) => {
+        const next = !prev;
+        if (next) {
+          setGoalMode(false);
+          useRemoteStore.getState().setDraftXAgent(sessionId, undefined);
+          setXagentOpen(false);
+        }
+        return next;
+      });
+    }
+  }, [fetchRuntimeGuarded, nativeSwarmOn, sessionId, setGoalMode, setSwarmMode, setXagentOpen, showToast, swarmKind, t]);
 
   const setTowerMode = (active: boolean): void => {
     void client
@@ -954,6 +990,7 @@ export function useSessionActions({
     openChangesSheet,
     togglePlanMode,
     toggleGoalMode,
+    toggleSwarmMode,
     setTowerMode,
     stopping,
     stopTurn,

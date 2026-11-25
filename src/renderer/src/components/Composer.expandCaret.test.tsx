@@ -18,7 +18,7 @@ import { COMPOSER_INPUT_PX } from './chatColumnLayout';
 import { TREE_NODE_MIME } from './workspace/FileTree';
 const SID = 's-expand-caret';
 const DRAFT = 'hello world';
-const EXPAND_LABEL = '展开为大输入框';
+const EXPAND_LABEL = '放大输入框';
 
 class FakeResizeObserver {
   observe(): void {}
@@ -50,7 +50,7 @@ function isExpanded(container: HTMLElement): boolean {
   return container.querySelector('[data-composer-expanded="1"]') !== null;
 }
 
-/** 点 + 菜单里的「展开为大输入框」，返回原位上浮后的同一个 ChipInput 节点。 */
+/** 点 + 菜单里的「放大输入框」，返回原位上浮后的同一个 ChipInput 节点。 */
 function openExpandFromMenu(container: HTMLElement): HTMLElement {
   const before = inputEl(container);
   const plus = Array.from(container.querySelectorAll('button')).find((b) =>
@@ -61,7 +61,7 @@ function openExpandFromMenu(container: HTMLElement): HTMLElement {
   const item = Array.from(container.querySelectorAll('button')).find((b) =>
     (b.textContent ?? '').includes(EXPAND_LABEL),
   );
-  expect(item, '「展开为大输入框」菜单项未渲染').toBeTruthy();
+  expect(item, '「放大输入框」菜单项未渲染').toBeTruthy();
   act(() => item!.click());
   expect(isExpanded(container), '点击菜单后未进入原地上浮态').toBe(true);
   const after = inputEl(container);
@@ -235,13 +235,13 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
   it('超出 3 行在底栏工具条浮现快捷放大钮（mousedown 防失焦、零右上角遮挡），发送后自动收起原地上浮态', () => {
     useChatStore.setState({ drafts: { [SID]: '1\n2\n3' } } as never);
     const h = mountComposer();
-    expect(h.container.querySelector('button[aria-label="展开为大输入框"]')).toBeNull();
+    expect(h.container.querySelector(`button[aria-label="${EXPAND_LABEL}"]`)).toBeNull();
 
     act(() => h.root.unmount());
     useChatStore.setState({ drafts: { [SID]: '1\n2\n3\n4' } } as never);
     const h2 = mountComposer();
 
-    const barExpand = h2.container.querySelector<HTMLButtonElement>('button[aria-label="展开为大输入框"]');
+    const barExpand = h2.container.querySelector<HTMLButtonElement>(`button[aria-label="${EXPAND_LABEL}"]`);
     expect(barExpand, '达到 4 行应在底栏工具区浮现快捷放大按钮').not.toBeNull();
     expect(h2.container.querySelector('.right-2.top-2'), '输入框右上角严禁渲染浮动按钮或折角弧线遮挡文字').toBeNull();
     const sendBtn = h2.container.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!;
@@ -281,7 +281,7 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
     // 2. DOM 实测：达到 4 行在底栏渲染 Maximize2 按钮，无右上角绝对定位遮挡层
     useChatStore.setState({ drafts: { [SID]: '1\n2\n3\n4' } } as never);
     const h = mountComposer();
-    const btn = h.container.querySelector<HTMLButtonElement>('button[aria-label="展开为大输入框"]')!;
+    const btn = h.container.querySelector<HTMLButtonElement>(`button[aria-label="${EXPAND_LABEL}"]`)!;
     expect(btn).not.toBeNull();
     expect(btn.querySelector('svg'), '底栏未展开长文态应直接渲染清晰的 Maximize2 图标').not.toBeNull();
     expect(h.container.querySelector('.right-2.top-2')).toBeNull();
@@ -366,7 +366,7 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
       };
 
       // 1. 点击展开 → 首帧锁定起始高度 132px（transition: none），双 rAF 后向 592px（620 - 28）插值；TopRails 原位不卸载
-      const expandBtn = h.container.querySelector<HTMLButtonElement>('button[aria-label="展开为大输入框"]')!;
+      const expandBtn = h.container.querySelector<HTMLButtonElement>(`button[aria-label="${EXPAND_LABEL}"]`)!;
       act(() => expandBtn.click());
       expect(slot.dataset.composerPhase).toBe('expanding');
       expect(slot.dataset.composerFloating).toBe('1');
@@ -410,7 +410,7 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
 
       // 4. 收起半途（280px）再次点击展开 → 无缝从当前半空高度反向进入 expanding
       midFlightHeight = 280;
-      const reExpandBtn = h.container.querySelector<HTMLButtonElement>('button[aria-label="展开为大输入框"]')!;
+      const reExpandBtn = h.container.querySelector<HTMLButtonElement>(`button[aria-label="${EXPAND_LABEL}"]`)!;
       act(() => reExpandBtn.click());
       expect(slot.dataset.composerPhase).toBe('expanding');
       expect(slot.style.height).toBe('280px');

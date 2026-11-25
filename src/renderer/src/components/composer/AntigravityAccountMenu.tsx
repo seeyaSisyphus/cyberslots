@@ -158,7 +158,7 @@ export function AntigravityAddMenuRow({
     <button
       type="button"
       onClick={onOpenAccounts}
-      className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover"
+      className="flex w-full items-center justify-between gap-2 whitespace-nowrap px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover"
     >
       <span className="flex min-w-0 items-center gap-2">
         <Users size={13} className="shrink-0 text-ink-faint" />

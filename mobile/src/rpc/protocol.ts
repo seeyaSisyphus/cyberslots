@@ -280,6 +280,7 @@ export interface SessionRuntimeView {
   turnElapsedMs?: number;
   turnClockId?: string;
   shadowRefusal?: RemoteShadowRefusal;
+  swarm?: boolean;
   tower?: boolean;
   towerSnapshot?: RemoteTowerSnapshot;
   towerRunning?: number;

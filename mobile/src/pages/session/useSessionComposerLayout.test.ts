@@ -56,12 +56,15 @@ function runtime(over: Partial<SessionRuntimeView> = {}): SessionRuntimeView {
   };
 }
 
-function baseSettings(composerLayout?: ComposerLayout): PublicSettings {
+function baseSettings(
+  composerLayout?: ComposerLayout,
+  defaultPermissionMode: PublicSettings['defaultPermissionMode'] = 'default',
+): PublicSettings {
   return {
     themeMode: 'dark',
     language: 'zh',
     closeBehavior: 'tray',
-    defaultPermissionMode: 'default',
+    defaultPermissionMode,
     defaultPlanMode: false,
     engineOrder: ['kimi'],
     workspaces: [],
@@ -119,9 +122,18 @@ beforeEach(() => {
 
 async function mount(
   input: Partial<Omit<SessionComposerLayoutInput, 'cardRef'>> = {},
-  opts: { layout?: ComposerLayout; width?: number } = {},
+  opts: {
+    layout?: ComposerLayout;
+    width?: number;
+    defaultPermissionMode?: PublicSettings['defaultPermissionMode'] | null;
+  } = {},
 ): Promise<Harness> {
-  useRemoteStore.setState({ settings: baseSettings(opts.layout) });
+  useRemoteStore.setState({
+    settings:
+      opts.defaultPermissionMode === null
+        ? null
+        : baseSettings(opts.layout, opts.defaultPermissionMode ?? 'default'),
+  });
   const props = { ...BASE_INPUT, ...input };
   const widthRef = { current: opts.width ?? MOBILE_DEFAULT_CARD_WIDTH };
   let latest: SessionComposerLayoutView | null = null;
@@ -171,7 +183,7 @@ describe('readMobileComposerLayout / 旧宿主', () => {
     expect(readMobileComposerLayout(null)).toBeUndefined();
     expect(readMobileComposerLayout({ composerLayout: [] })).toBeUndefined();
     expect(readMobileComposerLayout({ composerLayout: {} })).toEqual({});
-    const layout: ComposerLayout = { mobile: { kimi: { goal: 'inline' } } };
+    const layout: ComposerLayout = { mobile: { placements: { goal: 'inline' } } };
     expect(readMobileComposerLayout({ composerLayout: layout })).toBe(layout);
   });
 });
@@ -182,7 +194,7 @@ describe('默认档案与菜单归属', () => {
     const r = h.result();
     expect(r.cardWidth).toBe(MOBILE_DEFAULT_CARD_WIDTH);
     expect(r.mobileActiveShortcuts).toBe(true);
-    for (const id of ['plan', 'permission', 'tower', 'race', 'xagent', 'goal', 'files', 'photos'] as const) {
+    for (const id of ['plan', 'permission', 'tower', 'race', 'xagent', 'goal', 'files', 'photos', 'swarm'] as const) {
       expect(r.hide[id]).toBe(true);
     }
     expect(r.hide.voice).toBe(false);
@@ -190,19 +202,43 @@ describe('默认档案与菜单归属', () => {
     expect(r.hideEffort).toBe(false);
     expect(r.hideContextRing).toBe(false);
     expect(r.menuActions).toEqual([
-      'plan',
-      'permission',
-      'tower',
       'race',
       'xagent',
-      'goal',
       'files',
       'photos',
       'expand',
+      'permission',
+      'plan',
+      'goal',
+      'tower',
     ]);
     expect(r.menuActive).toBe(false);
     expect(r.expandVisible).toBe(false);
     await h.unmount();
+  });
+
+  it('Kimi KAP（capabilities.swarm）与 Antigravity 都支持 Swarm 且默认进菜单', async () => {
+    const kimiKap = await mount({
+      engine: 'kimi',
+      runtime: runtime({
+        capabilities: { goal: true, steer: true, fork: true, compact: true, tower: true, swarm: true },
+        swarm: true,
+      }),
+    });
+    expect(kimiKap.result().swarmCapable).toBe(true);
+    expect(kimiKap.result().active.swarm).toBe(true);
+    expect(kimiKap.result().menuActions).toContain('swarm');
+    await kimiKap.unmount();
+
+    const agy = await mount({
+      engine: 'antigravity',
+      swarmMode: true,
+      runtime: runtime({ capabilities: { goal: false, steer: true, fork: true, compact: true } }),
+    });
+    expect(agy.result().swarmCapable).toBe(true);
+    expect(agy.result().active.swarm).toBe(true);
+    expect(agy.result().menuActions).toContain('swarm');
+    await agy.unmount();
   });
 
   it('激活 plan/goal/xagent 时走 activeShortcut 内联，菜单双入口保留；关闭开关后回到 menu', async () => {
@@ -227,11 +263,46 @@ describe('默认档案与菜单归属', () => {
     expect(r.mobileActiveShortcuts).toBe(false);
     await off.unmount();
   });
+
+  it('权限模式偏离全局默认时才置 active 与 menuActive，与默认一致（如默认 yolo）不高亮', async () => {
+    const sameYolo = await mount(
+      { runtime: runtime({ modes: { current: 'yolo', available: ['default', 'auto', 'yolo'], planMode: false } }) },
+      { defaultPermissionMode: 'yolo' },
+    );
+    expect(sameYolo.result().active.permission).toBe(false);
+    expect(sameYolo.result().menuActive).toBe(false);
+    await sameYolo.unmount();
+
+    const diffAuto = await mount(
+      { runtime: runtime({ modes: { current: 'auto', available: ['default', 'auto', 'yolo'], planMode: false } }) },
+      { defaultPermissionMode: 'yolo' },
+    );
+    expect(diffAuto.result().active.permission).toBe(true);
+    expect(diffAuto.result().menuActive).toBe(true);
+    await diffAuto.unmount();
+
+    const diffDefault = await mount(
+      { runtime: runtime({ modes: { current: 'default', available: ['default', 'auto', 'yolo'], planMode: false } }) },
+      { defaultPermissionMode: 'yolo' },
+    );
+    expect(diffDefault.result().active.permission).toBe(true);
+    expect(diffDefault.result().menuActive).toBe(true);
+    await diffDefault.unmount();
+
+    // settings 尚未拉取前不提前把 yolo 误判为偏离默认。
+    const coldBoot = await mount(
+      { runtime: runtime({ modes: { current: 'yolo', available: ['default', 'auto', 'yolo'], planMode: false } }) },
+      { defaultPermissionMode: null },
+    );
+    expect(coldBoot.result().active.permission).toBe(false);
+    expect(coldBoot.result().menuActive).toBe(false);
+    await coldBoot.unmount();
+  });
 });
 
 describe('placement 直显与能力过滤', () => {
   it('inline 偏好不依赖 active 直显，菜单不重复', async () => {
-    const layout: ComposerLayout = { mobile: { kimi: { goal: 'inline', files: 'inline', photos: 'inline' } } };
+    const layout: ComposerLayout = { mobile: { placements: { goal: 'inline', files: 'inline', photos: 'inline' } } };
     const h = await mount({}, { layout });
     const r = h.result();
     expect(r.hide.goal).toBe(false);
@@ -289,28 +360,28 @@ describe('expand 三态', () => {
   });
 
   it('inline：空间足够直显且菜单不重复；空间不足退回菜单', async () => {
-    const inline = await mount({}, { layout: { mobile: { kimi: { expand: 'inline' } } } });
+    const inline = await mount({}, { layout: { mobile: { placements: { expand: 'inline' } } } });
     expect(inline.result().expandVisible).toBe(true);
     expect(inline.result().menuActions).not.toContain('expand');
     await inline.unmount();
 
     const narrow = await mount(
       {},
-      { layout: { mobile: { kimi: { expand: 'inline' } } }, width: 200 },
+      { layout: { mobile: { placements: { expand: 'inline' } } }, width: 200 },
     );
     expect(narrow.result().expandVisible).toBe(false);
     expect(narrow.result().hide.expand).toBe(true);
     expect(narrow.result().menuActions).toContain('expand');
     await narrow.unmount();
 
-    const menu = await mount({}, { layout: { mobile: { kimi: { expand: 'menu' } } } });
+    const menu = await mount({}, { layout: { mobile: { placements: { expand: 'menu' } } } });
     expect(menu.result().expandVisible).toBe(false);
     expect(menu.result().menuActions).toContain('expand');
     await menu.unmount();
 
     const expanded = await mount(
       { showExpandedInput: true },
-      { layout: { mobile: { kimi: { expand: 'menu' } } } },
+      { layout: { mobile: { placements: { expand: 'menu' } } } },
     );
     expect(expanded.result().expandVisible).toBe(false);
     expect(expanded.result().menuActions).toContain('expand');
@@ -331,7 +402,7 @@ describe('宽度回写与迟滞', () => {
   });
 
   it('inline 项被宽度收纳后进菜单；扩宽恢复需要越过 ±6px 迟滞', async () => {
-    const h = await mount({}, { layout: { mobile: { kimi: { files: 'inline' } } }, width: 286 });
+    const h = await mount({}, { layout: { mobile: { placements: { files: 'inline' } } }, width: 286 });
     expect(h.result().hide.files).toBe(false);
     await h.setWidth(271);
     expect(h.result().hide.files).toBe(true);

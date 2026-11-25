@@ -187,6 +187,7 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
       }
       break;
     case 'goal.update':
+    case 'swarm.update':
     case 'tower.update':
       if (meta) remote.pushRuntime(meta);
       break;

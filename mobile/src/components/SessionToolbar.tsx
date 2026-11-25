@@ -943,7 +943,7 @@ export function ModeSwitch({ sessionId, runtime, onToast }: { sessionId: string;
           color: runtime.modes.planMode ? '#fff' : 'var(--ink-soft)',
         }}
       >
-        Plan
+        {t('permModePlan')}
       </button>
     </div>
   );
@@ -1016,7 +1016,10 @@ export function TowerSwitch({
           <TowerGlyph size={14.5} />
         </button>
       ) : (
-        <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+        <div
+          onClick={toggle}
+          className="flex cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+        >
           <span className="flex h-5 w-5 shrink-0 items-center justify-center">
             <span style={{ color: active ? 'var(--accent)' : 'var(--ink-soft)' }}>
               <TowerGlyph size={14} />
@@ -1024,7 +1027,11 @@ export function TowerSwitch({
           </span>
           <span className="min-w-0 flex-1 text-ink">{t('towerRailTitle')}</span>
           <button
-            onClick={toggle}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggle();
+            }}
             className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
             style={{
               borderColor: active ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',

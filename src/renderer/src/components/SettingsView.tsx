@@ -7,7 +7,7 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowLeft, Bell, Bot, Box, ChevronRight, CircleAlert, Coins, Database, FileLock2, FileText, GitBranch, Globe, Info, Keyboard, Monitor, Plug, RefreshCw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, TextCursorInput, Wand2, X } from 'lucide-react';
+import { ArrowLeft, Bell, Bot, Box, ChevronRight, CircleAlert, Coins, Database, FileLock2, FileText, GitBranch, Globe, Info, Keyboard, Monitor, Plug, RefreshCw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Wand2, X } from 'lucide-react';
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 import type { AppSettings, ContextMenuStatus, EngineConfigsSnapshot, EngineId, NotificationSettings, TitleGenSettings } from '@shared/types';
@@ -55,7 +55,7 @@ import { AboutPane } from './SettingsAboutPane';
 import { DataDirCard, StorageUsageCard, FsGuardSection } from './SettingsStorageCards';
 import { CodexConfigCard, KimiConfigCard, OpencodeConfigCard, OmpConfigCard, ClaudeConfigCard, DshConfigCard, CompatAuditCard, LogsCard } from './SettingsEngineCards';
 
-type MainCategory = 'general' | 'composer' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
+type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
 type ToolId = 'tool-browser' | 'tool-webbrowser' | 'tool-voice' | 'tool-documents' | 'tool-mcp' | 'tool-skills' | 'tool-xagent' | 'tool-worktree' | 'tool-title' | 'tool-remote';
@@ -66,9 +66,7 @@ type Category = MainCategory | 'engines' | 'tools' | EngineId | ToolId;
 
 const CATEGORIES: Array<{ id: MainCategory; key: MsgKey; icon: React.ReactNode }> = [
   { id: 'general', key: 'settingsGeneral', icon: <Settings2 size={15} /> },
-  // 输入框（Composer 动作位置）— 排在通用之后、权限之前。
-  { id: 'composer', key: 'settingsComposer', icon: <TextCursorInput size={15} /> },
-  // 权限（默认权限模式 / 工作区信任 / 敏感目录权限）独立成页 — 排在输入框之后、引擎分组之前。
+  // 权限（默认权限模式 / 工作区信任 / 敏感目录权限）独立成页 — 排在通用之后、引擎分组之前。
   { id: 'permissions', key: 'settingsPermissions', icon: <ShieldCheck size={15} /> },
   { id: 'race', key: 'settingsRace', icon: <RaceHorse size={16} /> },
   { id: 'notifications', key: 'settingsNotifications', icon: <Bell size={15} /> },
@@ -113,15 +111,12 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'motionPackHint', 'folderPickerModeHint', 'folderPickerStartHint', 'engineTurnTimeoutHint',
     'errorRetryHint', 'codeCollapseThresholdHint', 'htmlPreviewEnabledHint', 'htmlPreviewExternalResourcesHint',
     'settingsPanelWidthHint', 'settingsTreeMiniWidthHint', 'settingsZoomHint',
-  ],
-  composer: [
-    'settingsComposer', 'settingsComposerHint',
-    'composerSettingsSectionTarget', 'composerSettingsDevice', 'composerSettingsDeviceHint',
-    'composerSettingsDesktop', 'composerSettingsMobile', 'composerSettingsEngine', 'composerSettingsEngineHint',
-    'composerSettingsActions', 'composerSettingsCopyFrom', 'composerSettingsResetEngine',
-    'composerSettingsSectionActions', 'composerSettingsSectionMobile',
+    'composerFeatureSettingsTitle', 'composerFeatureSettingsHint', 'composerSettingsDevice',
+    'composerSettingsDeviceHintUnified', 'composerSettingsDesktop', 'composerSettingsMobile',
+    'composerSettingsActions', 'composerSettingsCopyFrom', 'composerSettingsResetDevice',
+    'composerSettingsReorderHint', 'composerSettingsPreview', 'composerSettingsPreviewFits',
     'composerSettingsPositionInline', 'composerSettingsPositionMenu', 'composerSettingsPositionAuto',
-    'composerSettingsConditional', 'composerSettingsMobileShortcuts', 'composerSettingsMobileShortcutsHint',
+    'composerSettingsMobileShortcuts', 'composerSettingsMobileShortcutsHint',
     'composerSettingsActionSwarm', 'composerSettingsActionTower', 'composerSettingsActionFiles',
     'composerSettingsActionPhotos', 'composerSettingsActionExpand',
     'modePlan', 'permission', 'goal', 'settingsRace', 'xagentTitle', 'settingsToolVoice',
@@ -488,9 +483,9 @@ export default function SettingsView(): JSX.Element | null {
     if (categoryLabel(c).toLocaleLowerCase().includes(query)) return true;
     return categorySearchTerms(c).some((key) => t(key).toLocaleLowerCase().includes(query));
   };
-  // 前三个固定页（通用 / 输入框 / 权限）置于导航顶部，其余固定页排到引擎与工具分组之后。
-  const fixedTop = CATEGORIES.slice(0, 3).filter((c) => categoryVisible(c.id));
-  const fixedBottom = CATEGORIES.slice(3).filter((c) => categoryVisible(c.id));
+  // 前两个固定页（通用 / 权限）置于导航顶部，其余固定页排到引擎与工具分组之后。
+  const fixedTop = CATEGORIES.slice(0, 2).filter((c) => categoryVisible(c.id));
+  const fixedBottom = CATEGORIES.slice(2).filter((c) => categoryVisible(c.id));
   const engineMatches = engineOrder.filter((id) => categoryVisible(id));
   const toolMatches = TOOL_CATEGORIES.filter((c) => categoryVisible(c.id));
   const enginesGroupVisible = categoryVisible('engines') || engineMatches.length > 0;
@@ -664,7 +659,6 @@ export default function SettingsView(): JSX.Element | null {
             <h1 data-settings-title className="mb-6 text-xl font-semibold leading-7">{categoryLabel(category)}</h1>
             <div ref={settingsPaneRef}>
             {category === 'general' && <GeneralPane settings={settings} commit={commit} />}
-            {category === 'composer' && <SettingsComposer settings={settings} commit={commit} />}
             {category === 'permissions' && <PermissionsPane settings={settings} commit={commit} />}
             {category === 'storage' && <StoragePane settings={settings} commit={commit} />}
             {category === 'pricing' && <PricingPane settings={settings} commit={commit} />}
@@ -1132,6 +1126,10 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           </button>
         </SettingRow>
       </SettingGroup>
+
+      <Section title={t('composerFeatureSettingsTitle')} hint={t('composerFeatureSettingsHint')}>
+        <SettingsComposer settings={settings} commit={commit} />
+      </Section>
     </div>
   );
 }

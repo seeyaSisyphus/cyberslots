@@ -1397,18 +1397,18 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     }
   },
 
-  async setMode(mode) {
-    const { activeSessionId } = get();
-    if (!activeSessionId) return;
+  async setMode(mode, sessionId) {
+    const targetSessionId = sessionId ?? get().activeSessionId;
+    if (!targetSessionId) return;
     try {
       // Main returns the effective permission mode; sync meta and UI directly.
-      const effective = await window.cyberslots.sessionSetMode(activeSessionId, mode);
+      const effective = await window.cyberslots.sessionSetMode(targetSessionId, mode);
       set((s) => ({
         sessions: s.sessions.map((m) =>
-          m.id === activeSessionId ? { ...m, permissionMode: effective } : m,
+          m.id === targetSessionId ? { ...m, permissionMode: effective } : m,
         ),
       }));
-      mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, current: effective } }));
+      mutateUi(set, targetSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, current: effective } }));
     } catch (err) {
       // Same as setModel: surface failures without optimistic UI updates.
       showToast({ message: translate('switchModeFailed', { msg: stripIpcError(err) }), kind: 'warn' });
@@ -1416,22 +1416,22 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     }
   },
 
-  async setPlanMode(active) {
-    const { activeSessionId } = get();
-    if (!activeSessionId) return;
+  async setPlanMode(active, sessionId) {
+    const targetSessionId = sessionId ?? get().activeSessionId;
+    if (!targetSessionId) return;
     // dsh + minimal 会话无 Plan 轴（引擎未挂载 plan-mode）：渲染层在任何调用点
     // 都不把请求 true 发往主进程（UI 按钮已禁用，这里是未来调用点的兜底）。
-    const meta = get().sessions.find((m) => m.id === activeSessionId);
+    const meta = get().sessions.find((m) => m.id === targetSessionId);
     const requested = meta && !planModeSupported(meta.engine, meta.agentPreset) ? false : active;
     try {
       // Main returns the effective plan toggle; sync meta and UI directly.
-      const effective = await window.cyberslots.sessionSetPlanMode(activeSessionId, requested);
+      const effective = await window.cyberslots.sessionSetPlanMode(targetSessionId, requested);
       set((s) => ({
         sessions: s.sessions.map((m) =>
-          m.id === activeSessionId ? { ...m, planMode: effective } : m,
+          m.id === targetSessionId ? { ...m, planMode: effective } : m,
         ),
       }));
-      mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, planMode: effective } }));
+      mutateUi(set, targetSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, planMode: effective } }));
     } catch (err) {
       // Same as setMode: surface failures without optimistic UI updates.
       showToast({ message: translate('switchPlanModeFailed', { msg: stripIpcError(err) }), kind: 'warn' });

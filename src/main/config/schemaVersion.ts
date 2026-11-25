@@ -28,8 +28,10 @@
  * 就多一个文件被截断的窗口。
  */
 
+import { migrateLegacyComposerLayout } from '@shared/composerLayout';
+
 /** 当前持久化代次。**改这个数字必须同时新增一个迁移函数**（见 MIGRATIONS）。 */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /** 未标版本的旧数据 = v0（历史数据全部由此起步）。 */
 export const LEGACY_VERSION = 0;
@@ -60,6 +62,19 @@ export const MIGRATIONS: readonly Migration[] = [
     from: LEGACY_VERSION,
     description: '为历史数据补写 schemaVersion 标记（字段本身不变）',
     migrate: (data) => data,
+  },
+  // v1 → v2：把 settings.composerLayout 从「设备 × 引擎 × 动作」折叠为按设备统一「{ placements, order }」。
+  {
+    from: 1,
+    description: '将 composerLayout 从按引擎配置迁移为按设备统一偏好',
+    migrate: (data) => {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
+      const obj = data as Record<string, unknown>;
+      if (!Object.prototype.hasOwnProperty.call(obj, 'composerLayout')) return data;
+      const migratedLayout = migrateLegacyComposerLayout(obj.composerLayout, obj.engineOrder);
+      const { composerLayout: _legacy, ...rest } = obj;
+      return migratedLayout ? { ...rest, composerLayout: migratedLayout } : rest;
+    },
   },
 ];
 
