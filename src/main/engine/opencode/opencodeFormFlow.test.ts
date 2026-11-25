@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { TurnLifecycleKernel } from '../ir';
+import { EngineSessionPipeline } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
+import { DEFAULT_OPENCODE_FALLBACK_PROFILE } from './OpencodeAdapter';
 import {
   FORM_SKIP_OPTION_ID,
   OpencodeFormFlow,
@@ -27,13 +28,17 @@ function makeHarness(opts: HarnessOpts = {}) {
   let paused = 0;
   let resumed = 0;
 
-  const kernel = new TurnLifecycleKernel({
-    sessionId: 'opencode-form-test',
+  // 生产同构：提问卡直接记在 pipeline 的 K6 上（单一权威账，不 private new 第二个）。
+  const pipeline = new EngineSessionPipeline({
     engine: 'opencode',
+    sessionId: 'opencode-form-test',
     emit: (ev) => events.push(ev),
+    profile: DEFAULT_OPENCODE_FALLBACK_PROFILE,
   });
+  const kernel = pipeline.turnKernel;
 
   const questions = new QuestionFlowController<PendingFormFlow>({
+    questionKernel: pipeline.question,
     emit: (ev) => {
       if (ev.type !== 'permission.resolved') return;
       kernel.ingest({
@@ -70,7 +75,16 @@ function makeHarness(opts: HarnessOpts = {}) {
     },
   });
 
-  return { events, questionRequests, apiCalls, questions, forms, getPaused: () => paused, getResumed: () => resumed };
+  return {
+    events,
+    questionRequests,
+    apiCalls,
+    questions,
+    forms,
+    pipeline,
+    getPaused: () => paused,
+    getResumed: () => resumed,
+  };
 }
 
 describe('OpencodeFormFlow', () => {
@@ -269,5 +283,76 @@ describe('OpencodeFormFlow', () => {
     expect(h.apiCalls).toHaveLength(1);
     expect(h.apiCalls[0]?.path).toBe('/api/session/sess_parent/form/frm_strict/reply');
     expect(JSON.parse(String(h.apiCalls[0]?.init?.body))).toEqual({ answer: { env: 'prod' } });
+  });
+
+  it('K6 单一权威账：pipeline.settleQuestionsOnTurnEnd 直接收口 form 卡（本地无第二份 registry）', () => {
+    const h = makeHarness();
+    feedForm(h.forms, 'sess_parent', 'form.created', {
+      form: {
+        id: 'frm_turn',
+        fields: [{ key: 'q0', description: 'Turn end?', type: 'select', options: [{ value: 'ok', label: 'OK' }] }],
+      },
+    });
+    expect(h.questions.pendingCount()).toBe(1);
+
+    const res = h.pipeline.settleQuestionsOnTurnEnd({ stopReason: 'end_turn', turnId: 5 });
+    expect(res.settled.map((record) => record.requestId)).toEqual(['frm_turn#0']);
+    expect(h.questions.getQuestion('frm_turn#0')?.status).toBe('settled');
+    expect(h.questions.pendingCount()).toBe(0);
+    expect(
+      h.events.some((e) => e.type === 'permission.resolved' && e.requestId === 'frm_turn#0'),
+    ).toBe(true);
+  });
+
+  it('已 settled 的 form.created 服务端重放不出卡、不 awaiting、不暂停看门狗', async () => {
+    const h = makeHarness();
+    const form = {
+      id: 'frm_dup',
+      fields: [{ key: 'q0', description: 'Pick?', type: 'select', options: [{ value: 'ok', label: 'OK' }] }],
+    };
+    feedForm(h.forms, 'sess_parent', 'form.created', { form });
+    h.forms.answerStep(h.questions.getStep('frm_dup#0')!, 'ok');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const requests = h.questionRequests.length;
+    const paused = h.getPaused();
+    const awaiting = h.events.filter((e) => e.type === 'session.status' && e.status === 'awaiting').length;
+    expect(requests).toBe(1);
+    expect(paused).toBe(1);
+
+    // 服务端重放同一张已答表单：K6 duplicateIgnored，宿主不得再造卡/切 awaiting。
+    feedForm(h.forms, 'sess_parent', 'form.created', { form });
+    expect(h.questionRequests).toHaveLength(requests);
+    expect(h.getPaused()).toBe(paused);
+    expect(h.events.filter((e) => e.type === 'session.status' && e.status === 'awaiting').length).toBe(
+      awaiting,
+    );
+  });
+
+  it('提问出卡：普通 requested 省略 reopen，__back__ 重开才带 true', () => {
+    const h = makeHarness();
+    feedForm(h.forms, 'sess_parent', 'form.created', {
+      form: {
+        id: 'frm_back',
+        fields: [
+          { key: 'q0', description: '第一问', type: 'select', options: [{ value: 'a', label: 'A' }] },
+          { key: 'q1', description: '第二问', type: 'select', options: [{ value: 'x', label: 'X' }] },
+        ],
+      },
+    });
+    expect(h.questionRequests[0]).toMatchObject({ requestId: 'frm_back#0' });
+    expect(h.questionRequests[0]).not.toHaveProperty('reopen');
+
+    h.forms.answerStep(h.questions.getStep('frm_back#0')!, 'a');
+    expect(h.questionRequests[1]).toMatchObject({ requestId: 'frm_back#1' });
+    expect(h.questionRequests[1]).not.toHaveProperty('reopen');
+
+    h.forms.answerStep(h.questions.getStep('frm_back#1')!, '__back__');
+    expect(h.questionRequests[2]).toMatchObject({ requestId: 'frm_back#0', reopen: true });
+
+    // 改答后向前重出被 back 收掉的卡，同属本次合法导航。
+    h.forms.answerStep(h.questions.getStep('frm_back#0')!, 'a');
+    expect(h.questionRequests[3]).toMatchObject({ requestId: 'frm_back#1', reopen: true });
   });
 });

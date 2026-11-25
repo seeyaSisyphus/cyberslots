@@ -1,5 +1,6 @@
 import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { fmtCostNative, fmtDurationShort, fmtInt, fmtWorkedStages } from '@shared/format';
+import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import type { RenderItemOf } from '@shared/turnFold';
 import { deriveTurnStatsViewModel } from '@shared/turnStatsViewModel';
@@ -74,7 +75,9 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
     msg.answeredOptionIds && msg.answeredOptionIds.length > 0
       ? msg.answeredOptionIds.map((id) => msg.options.find((o) => o.optionId === id)?.name ?? id).join(t('punctListSep'))
       : undefined;
-  const skipped = !msg.answeredNote && (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === '__cancelled__');
+  const skipped =
+    !msg.answeredNote &&
+    (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === CANCELLED_INTERACTION_OPTION_ID);
   return (
     <div className="overflow-hidden rounded-xl border" style={{ borderColor: 'var(--line)' }}>
       <button

@@ -54,7 +54,7 @@ export interface EventRouterHost {
   readonly turnOrdering: Pick<
     TurnOrdering,
     'dropRetiredEvent' | 'beforeEngineEvent' | 'retireTurn' | 'dispatchOwnerFor' | 'completeTurnStart'
-  >;
+  > & Partial<Pick<TurnOrdering, 'afterEngineEvent'>>;
   readonly turnError: Map<string, TurnErrorEntry>;
   readonly retryChains: Map<string, RetryChain>;
   readonly userStopPending: Set<string>;

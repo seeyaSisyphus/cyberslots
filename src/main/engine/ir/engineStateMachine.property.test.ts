@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fc from 'fast-check';
 import type { EngineEvent, SessionStatus, UsageInfo } from '@shared/types';
+
+vi.mock('electron', () => ({
+  app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false },
+}));
 import {
   DEFAULT_COMPACTION_KERNEL_PROFILE,
   DEFAULT_QUESTION_KERNEL_PROFILE,
@@ -9,6 +13,7 @@ import {
   EngineSessionPipeline,
   UsageKernelController,
   createAuthoritativeKernelModes,
+  decodeResult,
   defineProtocolProfile,
   type ProtocolProfile,
   type TurnSettlementClock,
@@ -190,6 +195,361 @@ describe('engine state-machine property invariants', () => {
         expect(timers.size).toBe(0);
       }),
       { numRuns: 300, seed: 20_261_119 },
+    );
+  });
+
+  it('K6 × pipeline legal interleavings keep background non-blocking and settle by turn/abort (fixed seed)', () => {
+    const base = pipelineProfile();
+    const profile: ProtocolProfile = {
+      ...base,
+      question: {
+        ...base.question,
+        authority: 'interaction-channel',
+        settleOpenOnTurnEnd: true,
+        emitResolvedOnSettleOpen: true,
+      },
+    };
+    interface PendingShape {
+      readonly background: boolean;
+      readonly blocking: boolean;
+      readonly persistence: 'turn' | 'session';
+      readonly turnId: number;
+      readonly answer?: readonly string[];
+    }
+    type Action =
+      | { type: 'request'; id: string; reopen?: boolean }
+      | { type: 'answer'; id: string }
+      | { type: 'duplicate'; id: string }
+      | { type: 'normal-end'; turnId: number }
+      | { type: 'abort' }
+      | { type: 'reconcile' }
+      | { type: 'dispose' };
+    const TURN_ID = 'turn-q';
+    const BG_ID = 'bg-q';
+    const SESSION_BLOCKING_ID = 'session-blocking-q';
+    const TURN_NONBLOCK_ID = 'turn-nonblock-q';
+
+    const requestSpec = (id: string): {
+      flowId: string;
+      turnId: number;
+      background: boolean;
+      blocking: boolean;
+      persistence: 'turn' | 'session';
+      toolCallId?: string;
+    } => {
+      if (id === TURN_ID) return { flowId: 'turn-flow', turnId: 1, background: false, blocking: true, persistence: 'turn' };
+      if (id === BG_ID) return { flowId: 'bg-flow', turnId: 1, background: true, blocking: false, persistence: 'session', toolCallId: 'tc-bg' };
+      if (id === SESSION_BLOCKING_ID) return { flowId: 'sb-flow', turnId: 1, background: false, blocking: true, persistence: 'session' };
+      return { flowId: 'tn-flow', turnId: 1, background: false, blocking: false, persistence: 'turn' };
+    };
+
+    fc.assert(
+      fc.property(
+        fc.array(fc.nat({ max: 10_000 }), { minLength: 1, maxLength: 24 }),
+        (decisions) => {
+          const events: EngineEvent[] = [];
+          let now = 2_000;
+          const pipeline = new EngineSessionPipeline({
+            engine: 'kimi',
+            sessionId: 'k6-pipeline-property',
+            profile,
+            emit: (event) => events.push(event),
+            clock: {
+              now: () => now,
+              setTimeout: () => 1,
+              clearTimeout: () => undefined,
+            },
+          });
+          const pending = new Map<string, PendingShape>();
+          const settledIds = new Set<string>();
+          const counters = { request: 0, answer: 0, duplicate: 0, normalEnd: 0, abort: 0, reconcile: 0, dispose: 0 };
+          let disposed = false;
+
+          const legalActions = (): Action[] => {
+            if (disposed) return [];
+            const actions: Action[] = [
+              { type: 'request', id: TURN_ID },
+              { type: 'request', id: TURN_ID, reopen: true },
+              { type: 'request', id: BG_ID },
+              { type: 'request', id: BG_ID, reopen: true },
+              { type: 'request', id: SESSION_BLOCKING_ID },
+              { type: 'request', id: TURN_NONBLOCK_ID },
+              { type: 'normal-end', turnId: 1 },
+              { type: 'normal-end', turnId: 2 },
+              { type: 'abort' },
+              { type: 'reconcile' },
+              { type: 'dispose' },
+            ];
+            for (const id of pending.keys()) {
+              actions.push({ type: 'answer', id });
+              actions.push({ type: 'duplicate', id });
+            }
+            return actions;
+          };
+
+          const assertParity = (): void => {
+            expect(pipeline.question.pendingIds().sort()).toEqual([...pending.keys()].sort());
+            for (const [id, shape] of pending) {
+              const record = pipeline.question.getQuestion(id);
+              expect(record?.status, id).toBe('pending');
+              expect(record?.background).toBe(shape.background);
+              expect(record?.blocking).toBe(shape.blocking);
+              expect(record?.persistence).toBe(shape.persistence);
+            }
+            const hasBlockingPending = [...pending.values()].some((shape) => shape.blocking);
+            if (!hasBlockingPending) {
+              expect(pipeline.turnKernel.state()).not.toBe('awaiting');
+            }
+          };
+
+          const applyPermissionFrame = (
+            id: string,
+            spec: ReturnType<typeof requestSpec>,
+            reopen: boolean,
+          ): void => {
+            pipeline.applyDecodeResult(
+              decodeResult([
+                {
+                  kind: 'permission.request',
+                  turnId: spec.turnId,
+                  requestId: id,
+                  isQuestion: true,
+                  background: spec.background || undefined,
+                  blocking: spec.blocking,
+                  persistence: spec.persistence,
+                  ...(reopen ? { reopen: true } : {}),
+                  title: id,
+                  options: [],
+                },
+              ]),
+            );
+          };
+
+          const request = (id: string, reopen: boolean): void => {
+            counters.request += 1;
+            const spec = requestSpec(id);
+            if (id === BG_ID) {
+              // Order B：tool_call 先到，requested 命中 detached 元数据并落到 record.toolCallId。
+              pipeline.question.submit({
+                kind: 'question.control',
+                op: 'upgrade-detached',
+                toolCallId: 'tc-bg',
+                atMs: now,
+              });
+            }
+            const settled = settledIds.has(id);
+            if (settled && !reopen) {
+              const duplicate = pipeline.question.submit({
+                kind: 'question.signal',
+                phase: 'requested',
+                requestId: id,
+                flowId: spec.flowId,
+                stepIdx: 0,
+                turnId: spec.turnId,
+                atMs: now,
+              });
+              expect(duplicate.duplicateIgnored).toBe(true);
+              return;
+            }
+            if (settled) settledIds.delete(id);
+            const existing = pending.get(id);
+            if (existing === undefined) {
+              pending.set(id, {
+                background: spec.background,
+                blocking: spec.blocking,
+                persistence: spec.persistence,
+                turnId: spec.turnId,
+              });
+            } else {
+              // 重复 pending 只允许升级为非阻塞（background/session），不降级。
+              const background = existing.background || spec.background;
+              pending.set(id, {
+                background,
+                blocking: existing.blocking && spec.blocking,
+                persistence: background ? 'session' : existing.persistence,
+                turnId: existing.turnId,
+                ...(existing.answer === undefined ? {} : { answer: existing.answer }),
+              });
+            }
+            pipeline.question.submit({
+              kind: 'question.signal',
+              phase: 'requested',
+              requestId: id,
+              flowId: spec.flowId,
+              stepIdx: 0,
+              turnId: spec.turnId,
+              ...(spec.background ? { background: true } : {}),
+              blocking: spec.blocking,
+              persistence: spec.persistence,
+              ...(spec.toolCallId === undefined ? {} : { toolCallId: spec.toolCallId }),
+              ...(reopen ? { reopen: true } : {}),
+              atMs: now,
+            });
+            const record = pipeline.question.getQuestion(id);
+            if (id === BG_ID) expect(record?.toolCallId).toBe('tc-bg');
+            applyPermissionFrame(id, spec, reopen);
+            if (![...pending.values()].some((shape) => shape.blocking)) {
+              expect(pipeline.turnKernel.state()).not.toBe('awaiting');
+            }
+          };
+
+          for (const decision of decisions) {
+            const actions = legalActions();
+            if (actions.length === 0) break;
+            const action = actions[decision % actions.length]!;
+            now += 10;
+            if (action.type === 'request') {
+              request(action.id, action.reopen === true);
+            } else if (action.type === 'answer') {
+              counters.answer += 1;
+              const existing = pending.get(action.id);
+              if (existing !== undefined) {
+                pending.set(action.id, { ...existing, answer: ['opt-a'] });
+                pipeline.question.submit({
+                  kind: 'question.signal',
+                  phase: 'answered',
+                  requestId: action.id,
+                  selected: ['opt-a'],
+                  recordOnly: true,
+                  atMs: now,
+                });
+              }
+            } else if (action.type === 'duplicate') {
+              counters.duplicate += 1;
+              const shape = pending.get(action.id);
+              if (shape !== undefined) {
+                const spec = requestSpec(action.id);
+                const beforeOpenedAt = pipeline.question.getQuestion(action.id)?.openedAtMs;
+                pipeline.question.submit({
+                  kind: 'question.signal',
+                  phase: 'requested',
+                  requestId: action.id,
+                  flowId: spec.flowId,
+                  stepIdx: 0,
+                  turnId: spec.turnId,
+                  atMs: now,
+                });
+                expect(pipeline.question.getQuestion(action.id)?.openedAtMs).toBe(beforeOpenedAt);
+              }
+            } else if (action.type === 'normal-end') {
+              counters.normalEnd += 1;
+              const expected: string[] = [];
+              for (const [id, shape] of pending) {
+                if (shape.persistence === 'session') continue;
+                if (shape.turnId > action.turnId) continue;
+                expected.push(id);
+              }
+              const expectedOutcomes = new Map<string, 'answered' | 'skipped'>();
+              for (const id of expected) {
+                expectedOutcomes.set(id, (pending.get(id)?.answer?.length ?? 0) > 0 ? 'answered' : 'skipped');
+                pending.delete(id);
+                settledIds.add(id);
+              }
+              events.length = 0;
+              pipeline.applyDecodeResult(
+                decodeResult([
+                  { kind: 'turn.started', turnId: action.turnId },
+                  { kind: 'turn.ended', turnId: action.turnId, stopReason: 'end_turn' },
+                ]),
+              );
+              const resolved = events
+                .filter((event): event is Extract<EngineEvent, { type: 'permission.resolved' }> =>
+                  event.type === 'permission.resolved',
+                )
+                .map((event) => event.requestId)
+                .sort();
+              expect(resolved).toEqual(expected.sort());
+              expect(
+                events
+                  .filter((event) => event.type === 'permission.resolved')
+                  .every((event) => event.optionId === undefined && event.note === undefined),
+              ).toBe(true);
+              for (const id of expected) {
+                expect(pipeline.question.getQuestion(id)?.outcome).toBe(expectedOutcomes.get(id));
+              }
+            } else if (action.type === 'abort') {
+              counters.abort += 1;
+              const expected = [...pending.keys()].sort();
+              const abortOutcomes = new Map<string, 'answered' | 'cancelled'>();
+              for (const [id, shape] of pending) {
+                settledIds.add(id);
+                abortOutcomes.set(id, (shape.answer?.length ?? 0) > 0 ? 'answered' : 'cancelled');
+              }
+              pending.clear();
+              events.length = 0;
+              pipeline.applyDecodeResult(
+                decodeResult([
+                  { kind: 'turn.ended', turnId: 1, stopReason: 'cancelled', userStopped: true },
+                ]),
+              );
+              expect(pipeline.question.pendingIds()).toEqual([]);
+              for (const id of expected) {
+                expect(pipeline.question.getQuestion(id)?.outcome).toBe(abortOutcomes.get(id));
+              }
+            } else if (action.type === 'reconcile') {
+              counters.reconcile += 1;
+              const inFlightId = `in-flight-q-${now}`;
+              const inFlightSpec = {
+                flowId: 'in-flight-flow', turnId: 2, background: false, blocking: true, persistence: 'turn' as const,
+              };
+              pending.set(inFlightId, {
+                background: false, blocking: true, persistence: 'turn', turnId: 2,
+              });
+              pipeline.question.submit({
+                kind: 'question.signal',
+                phase: 'requested',
+                requestId: inFlightId,
+                flowId: inFlightSpec.flowId,
+                stepIdx: 0,
+                turnId: 2,
+                atMs: now,
+              });
+              applyPermissionFrame(inFlightId, inFlightSpec, false);
+              for (const id of [...pending.keys()]) {
+                if (id === inFlightId) continue;
+                const spec = requestSpec(id);
+                pipeline.question.submit({
+                  kind: 'question.signal',
+                  phase: 'requested',
+                  requestId: id,
+                  flowId: spec.flowId,
+                  stepIdx: 0,
+                  turnId: spec.turnId,
+                  atMs: now,
+                });
+              }
+              for (const id of settledIds) {
+                const replay = pipeline.question.submit({
+                  kind: 'question.signal',
+                  phase: 'requested',
+                  requestId: id,
+                  flowId: requestSpec(id).flowId,
+                  stepIdx: 0,
+                  turnId: requestSpec(id).turnId,
+                  atMs: now,
+                });
+                expect(replay.duplicateIgnored, `${id} settled replay`).toBe(true);
+                expect(pending.has(id), `${id} replay must not revive`).toBe(false);
+              }
+            } else {
+              counters.dispose += 1;
+              pending.clear();
+              disposed = true;
+              pipeline.dispose();
+              expect(pipeline.isDisposed()).toBe(true);
+              expect(pipeline.question.pendingIds()).toEqual([]);
+              break;
+            }
+            assertParity();
+          }
+          assertParity();
+          const total = Object.values(counters).reduce((sum, value) => sum + value, 0);
+          expect(total).toBeGreaterThan(0);
+          expect(total).toBeLessThanOrEqual(decisions.length);
+          pipeline.dispose();
+        },
+      ),
+      { numRuns: 200, seed: 20_261_125 },
     );
   });
 

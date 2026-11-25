@@ -5,7 +5,10 @@
  * - pending 卡**只**由扁平 interaction 帧产出；transcript/reset/REST 一律不出卡；
  * - 所有幂等按 `interaction_id`：重复帧、重订阅重放、跨宿主 ended 都不得重复
  *   `permission.request` / 重复收卡；
- * - ended 先到 → tombstone（有界 256），后续同 id pending 一律丢弃；
+ * - ended 先到 → tombstone（有界 256 条元信息，带来源/会话/适配器代次），
+ *   后续同 id pending 一律丢弃；命中 answered/local-cancel 的短尾重放为普通去重，
+ *   命中 reconcile-absent/authoritative-ended（或跨代）必须发
+ *   `interaction-tombstone-replay-conflict` 高危审计；
  * - question 的 UI requestId 是 `${interaction_id}#${idx}`（契约 326 全局唯一），
  *   一个 flow 的 ended 必须收掉全部 step；
  * - `expires_at` 只做提示与对账，**绝不按时间静默 resolved**（契约 485）。
@@ -14,7 +17,11 @@
  * 消费 `onFrame` 的返回值（§5.2 的另一种接线），回调可以省略。两者二选一，
  * 同时接也不会重复出卡（surfaceApproval/adoptQuestion 自身按 id 幂等）。
  */
-import { type KapAuditSummary, type KapLeafLogger } from './kapCommon';
+import {
+  type KapAuditSummary,
+  type KapInteractionTerminalSource,
+  type KapLeafLogger,
+} from './kapCommon';
 import { kapRecord } from './dialect/wireParse';
 import {
   toApprovalItem,
@@ -26,6 +33,8 @@ import {
 
 export interface KapInteractionIngressDeps {
   sessionId(): string;
+  /** 适配器逻辑代次（wire gen；缺省 0 以兼容既有测试）。tombstone 记录来源代次。 */
+  generation?(): number;
   log: KapLeafLogger;
   audit(kind: string, summary: KapAuditSummary): void;
   notice(text: string): void;
@@ -35,8 +44,8 @@ export interface KapInteractionIngressDeps {
   surfaceApproval?(item: KapApprovalItem): void;
   /** 可选：本端出提问 flow（逐问卡由 adapter 的 adoptQuestion 展开）。 */
   adoptQuestion?(item: KapQuestionItem): void;
-  /** 可选：跨宿主 ended 的本地收卡（按 interaction_id 收全部 step）。 */
-  resolveInteraction?(interactionId: string): void;
+  /** 可选：跨宿主 ended 的本地收卡（按 interaction_id 收全部 step，来源恒为权威 ended）。 */
+  resolveInteraction?(interactionId: string, source?: KapInteractionTerminalSource): void;
   /** 可选：30 分钟对账（GET /transcript，只收卡/对账，不造卡）。 */
   reconcile?(): void;
   /** 可选：expires_at 到点仍 pending 的提示（由内部时钟触发）。 */
@@ -69,10 +78,19 @@ export interface KapInteractionFrameResult {
 interface ApprovalState {
   expiresAt?: number;
   expiredNotified: boolean;
+  /** 卡片创建时所处的适配器代次（reset 期间按旧代次盖 tombstone）。 */
+  generation: number;
 }
 
 interface QuestionFlowState {
   stepIds: string[];
+  generation: number;
+}
+
+interface KapInteractionTombstone {
+  source: KapInteractionTerminalSource;
+  sessionId: string;
+  generation: number;
 }
 
 const TOMBSTONE_LIMIT = 256;
@@ -91,9 +109,15 @@ export class KapInteractionIngress {
   private readonly approvals = new Map<string, ApprovalState>();
   private readonly questions = new Map<string, QuestionFlowState>();
   private readonly kinds = new Map<string, 'approval' | 'question'>();
-  private readonly tombstones = new Set<string>();
+  /** 有界 LRU：最近 resolved 的 interaction 元信息（含来源与代次），只用于去重。 */
+  private readonly tombstones = new Map<string, KapInteractionTombstone>();
   /** 每次同 id 帧到达都递增；ack 回放看护用它判断「ack 后有没有再收到帧」。 */
   private readonly frameCounts = new Map<string, number>();
+
+  /** 当前帧/卡所属代次（惰性从 deps 读取；只有在 resetAll 完成时才切换）。 */
+  private generationCache: number | undefined;
+  /** resetAll 的 onReset 期间用旧代次盖章（宿主侧卡可能已被 ingress 清空）。 */
+  private generationStamp: number | undefined;
 
   private lastReplayAt = 0;
   private reconcileDueAt: number | undefined;
@@ -176,27 +200,43 @@ export class KapInteractionIngress {
     return { staleIds };
   }
 
-  /** 本地已收卡：写 tombstone，防止重订阅/重连把同一 interaction 再开出来。 */
-  markResolved(interactionId: string): void {
+  /** 本地已收卡：写带来源的 tombstone，防止重订阅/重连把同一 interaction 再开出来。 */
+  markResolved(
+    interactionId: string,
+    source: KapInteractionTerminalSource = 'answered',
+  ): void {
     if (this.disposed || interactionId.length === 0) return;
-    this.addTombstone(interactionId);
+    this.addTombstone(interactionId, source);
     this.forget(interactionId);
   }
 
+  /**
+   * 换代/重置：**先**以旧代次让宿主收卡（onReset 期间 markResolved 盖旧代章），
+   * 再清空本地卡并切到新代次；tombstone 有界保留，不在这里清空 —— 否则
+   * 「新代 pending 命中旧代 local-cancel」永远走不到高危冲突分支。
+   * 只有 dispose 才全清（会话对象已不存在，无需保留证据）。
+   */
   resetAll(): void {
     this.stopClock();
     this.clearAckTimer();
-    this.approvals.clear();
-    this.questions.clear();
-    this.kinds.clear();
-    this.tombstones.clear();
-    this.frameCounts.clear();
-    this.lastReplayAt = 0;
-    this.reconcileDueAt = undefined;
-    this.replayDueAt = undefined;
-    this.replayIntervalMs = RECONCILE_INTERVAL_MS;
-    // 换代/重置后 ingress 已不记得这些卡；宿主必须同步收掉自己的 pending 投影。
-    this.deps.onReset?.();
+    const previous = this.effectiveGeneration();
+    this.generationStamp = previous;
+    try {
+      // 卡仍在册：markResolved 可从卡面拿到旧代次；宿主卡不在 ingress 时用 stamp 兜底。
+      this.deps.onReset?.();
+    } finally {
+      this.approvals.clear();
+      this.questions.clear();
+      this.kinds.clear();
+      this.frameCounts.clear();
+      this.lastReplayAt = 0;
+      this.reconcileDueAt = undefined;
+      this.replayDueAt = undefined;
+      this.replayIntervalMs = RECONCILE_INTERVAL_MS;
+      this.generationStamp = undefined;
+      // onReset 完成后才切代次：新代 pending 与旧代 tombstone 必然跨代冲突。
+      this.generationCache = this.readGeneration();
+    }
   }
 
   dispose(): void {
@@ -207,7 +247,10 @@ export class KapInteractionIngress {
     this.approvals.clear();
     this.questions.clear();
     this.kinds.clear();
+    this.tombstones.clear();
     this.frameCounts.clear();
+    this.generationCache = undefined;
+    this.generationStamp = undefined;
   }
 
   // ---------------------------------------------------------------- queries
@@ -248,8 +291,33 @@ export class KapInteractionIngress {
   // -------------------------------------------------------------- internals
 
   private onPending(frame: KapInteractionFrame, interactionId: string): KapInteractionFrameResult {
-    if (this.tombstones.has(interactionId)) {
-      this.deps.audit('interaction-tombstoned', { id: interactionId, kind: frame.kind });
+    const tombstone = this.tombstones.get(interactionId);
+    if (tombstone) {
+      // 权威 pending 命中本地 tombstone：绝不复活卡片。answered / local-cancel 的
+      // 短尾重放属合法竞态（POST 已成功、旧的 pending 仍在途），普通去重即可；
+      // reconcile-absent / authoritative-ended 以及跨代 tombstone 是**真冲突**
+      //（服务端仍在等、本端已按缺席/终态收掉），必须显性审计，不得静默吞。
+      const conflict =
+        tombstone.source === 'reconcile-absent' ||
+        tombstone.source === 'authoritative-ended' ||
+        tombstone.generation !== this.effectiveGeneration() ||
+        tombstone.sessionId !== this.deps.sessionId();
+      if (conflict) {
+        this.deps.audit('interaction-tombstone-replay-conflict', {
+          sessionId: this.deps.sessionId(),
+          id: interactionId,
+          kind: frame.kind,
+          source: tombstone.source,
+          count: this.frameCounts.get(interactionId) ?? 1,
+        });
+      } else {
+        this.deps.audit('interaction-tombstoned', {
+          id: interactionId,
+          kind: frame.kind,
+          source: tombstone.source,
+          count: this.frameCounts.get(interactionId) ?? 1,
+        });
+      }
       return {};
     }
     if (frame.kind === 'approval') return this.onPendingApproval(frame, interactionId);
@@ -283,6 +351,7 @@ export class KapInteractionIngress {
     this.approvals.set(interactionId, {
       expiresAt: parseExpiresAt(frame.request?.expires_at),
       expiredNotified: false,
+      generation: this.effectiveGeneration(),
     });
     this.kinds.set(interactionId, 'approval');
     this.deps.log.debug('interaction pending approval', { id: interactionId, agentId: item.agentId });
@@ -315,7 +384,7 @@ export class KapInteractionIngress {
       return {};
     }
     const stepIds = item.questions.map((_, index) => `${interactionId}#${index}`);
-    this.questions.set(interactionId, { stepIds });
+    this.questions.set(interactionId, { stepIds, generation: this.effectiveGeneration() });
     this.kinds.set(interactionId, 'question');
     this.deps.log.debug('interaction pending question', {
       id: interactionId,
@@ -345,12 +414,12 @@ export class KapInteractionIngress {
       this.frameCounts.delete(interactionId);
       if (this.deps.isKnownInteraction?.(interactionId)) {
         // ingress 换代后仍收到旧卡的 ended：宿主本地已知 id 必须收掉，不能只落 tombstone。
-        this.deps.resolveInteraction?.(interactionId);
-        this.addTombstone(interactionId);
+        this.deps.resolveInteraction?.(interactionId, 'authoritative-ended');
+        this.addTombstone(interactionId, 'authoritative-ended');
         this.deps.audit('interaction-ended-known-local', { id: interactionId, kind: frame.kind });
         return { ended: { interactionId, requestIds: [], outcome: frame.outcome ?? '' } };
       }
-      this.addTombstone(interactionId);
+      this.addTombstone(interactionId, 'authoritative-ended');
       this.deps.audit('interaction-ended-unknown', { id: interactionId, kind: frame.kind });
       return {};
     }
@@ -364,8 +433,8 @@ export class KapInteractionIngress {
       kind,
       count: requestIds.length,
     });
-    this.deps.resolveInteraction?.(interactionId);
-    this.addTombstone(interactionId);
+    this.deps.resolveInteraction?.(interactionId, 'authoritative-ended');
+    this.addTombstone(interactionId, 'authoritative-ended');
     return {
       ended: { interactionId, requestIds, outcome: frame.outcome ?? '' },
     };
@@ -390,14 +459,46 @@ export class KapInteractionIngress {
     this.replayIntervalMs = expired ? EXPIRED_REPLAY_INTERVAL_MS : RECONCILE_INTERVAL_MS;
   }
 
-  private addTombstone(interactionId: string): void {
+  private addTombstone(interactionId: string, source: KapInteractionTerminalSource): void {
+    const existing = this.tombstones.get(interactionId);
+    // 冲突级来源（权威 ended / 权威列表缺席）不得被后续 answered/local-cancel 降级：
+    // 同 id 的迟到 POST 成功不能把「服务端仍在等」的冲突证据抹成普通去重。
+    const kept =
+      existing !== undefined &&
+      (existing.source === 'authoritative-ended' || existing.source === 'reconcile-absent') &&
+      source !== 'authoritative-ended' &&
+      source !== 'reconcile-absent'
+        ? existing.source
+        : source;
     this.tombstones.delete(interactionId);
-    this.tombstones.add(interactionId);
+    this.tombstones.set(interactionId, {
+      source: kept,
+      sessionId: this.deps.sessionId(),
+      generation:
+        this.generationStamp ??
+        this.cardGeneration(interactionId) ??
+        this.effectiveGeneration(),
+    });
     while (this.tombstones.size > TOMBSTONE_LIMIT) {
-      const oldest = this.tombstones.values().next().value;
+      const oldest = this.tombstones.keys().next().value;
       if (oldest === undefined) break;
       this.tombstones.delete(oldest);
     }
+  }
+
+  /** 当前帧/卡所属代次（惰性缓存；只在 resetAll 完成时切换）。 */
+  private effectiveGeneration(): number {
+    if (this.generationCache === undefined) this.generationCache = this.readGeneration();
+    return this.generationCache;
+  }
+
+  private readGeneration(): number {
+    const gen = this.deps.generation?.();
+    return typeof gen === 'number' && Number.isFinite(gen) ? gen : 0;
+  }
+
+  private cardGeneration(interactionId: string): number | undefined {
+    return this.approvals.get(interactionId)?.generation ?? this.questions.get(interactionId)?.generation;
   }
 
   private reconcile(): void {

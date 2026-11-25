@@ -8,6 +8,7 @@
  * **定义形**复活（`function answeredLabel` / `function toolResultBody`）。
  */
 
+import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import type { UnifiedMessage } from '@shared/types';
 
 /** 工具调用消息（IR）。 */
@@ -33,6 +34,6 @@ export function toolResultBody(m: ToolCallMsg): string {
  *  id 缺省 → 未回答；`__cancelled__` → 未回答（已取消）；命中 → 选项名；未命中 → 原 id。 */
 export function answeredLabel(options: { optionId: string; name: string }[], id?: string): string {
   if (!id) return '未回答';
-  if (id === '__cancelled__') return '未回答（已取消）';
+  if (id === CANCELLED_INTERACTION_OPTION_ID) return '未回答（已取消）';
   return options.find((o) => o.optionId === id)?.name ?? id;
 }

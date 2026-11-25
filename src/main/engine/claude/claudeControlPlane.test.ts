@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
-import { TurnLifecycleKernel } from '../ir';
+import { QuestionKernelController, TurnLifecycleKernel, questionSettleReasonOfStop } from '../ir';
+import { CLAUDE_PROTOCOL_PROFILE } from '../plugins/claude.plugin';
 import { ClaudeControlPlane } from './claudeControlPlane';
 import { decodeClaudeInboundObject } from './claudeWireDecoder';
 
@@ -13,6 +14,9 @@ function setup(overrides?: { mode?: PermissionMode; unattended?: boolean; prompt
     emit: (e) => events.push(e),
     toolCardOptions: { getCwd: () => '/tmp/proj', cleanTitle: 'execute-only' },
   });
+  // 生产同构：提问账本唯一真源 = pipeline.question（K6），控制平面只做映射。
+  const questionKernel = new QuestionKernelController(CLAUDE_PROTOCOL_PROFILE.question, kernel);
+  const settleCalls: Array<{ stopReason: string; turnId?: number; userStopped?: boolean }> = [];
   const sent: Array<Record<string, unknown>> = [];
   let promptActive = overrides?.promptActive ?? true;
   let paused = 0;
@@ -32,6 +36,7 @@ function setup(overrides?: { mode?: PermissionMode; unattended?: boolean; prompt
         title: payload.title,
         body: payload.body,
         options: payload.options,
+        ...(payload.reopen === true ? { reopen: true } : {}),
       }),
     hasChild: () => true,
     send: (obj) => {
@@ -56,17 +61,53 @@ function setup(overrides?: { mode?: PermissionMode; unattended?: boolean; prompt
     onGoalProposalApproved: () => {
       goalApproved += 1;
     },
+    questionKernel,
+    settleQuestionsOnTurnEnd: (opts) => {
+      settleCalls.push(opts);
+      return questionKernel.submit({
+        kind: 'question.control',
+        op: 'turn-ended',
+        reason: questionSettleReasonOfStop(opts.stopReason, opts.userStopped),
+        ...(opts.turnId === undefined ? {} : { turnId: opts.turnId }),
+        forceSettle: true,
+        emitResolved: true,
+      });
+    },
   });
   return {
     control,
     events,
     sent,
+    questionKernel,
+    settleCalls,
     setPromptActive: (v: boolean) => {
       promptActive = v;
     },
     counts: () => ({ paused, resumed, goalApproved }),
   };
 }
+
+/** 一条带两个子问题的 AskUserQuestion 控制请求（多问逐卡 + 回退用）。 */
+function askTwoQuestions(control: ClaudeControlPlane): void {
+  const reqEv = decodeClaudeInboundObject({
+    type: 'control_request',
+    request_id: 'cli-q-1',
+    request: {
+      subtype: 'can_use_tool',
+      tool_name: 'AskUserQuestion',
+      input: {
+        questions: [
+          { question: 'Pick color', options: [{ label: 'Red' }, { label: 'Blue' }] },
+          { question: 'Pick size', options: [{ label: 'S' }, { label: 'L' }] },
+        ],
+      },
+    },
+  }).event;
+  if (reqEv.kind === 'control_request') control.handleControlRequest(reqEv);
+}
+
+const questionCards = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request');
 
 describe('ClaudeControlPlane', () => {
   it('handles AskUserQuestion flow, back navigation, and injects answers on final step', () => {
@@ -107,6 +148,75 @@ describe('ClaudeControlPlane', () => {
         },
       },
     });
+  });
+
+  it('提问流只记 K6 单账：step 卡 pending 落在注入内核，回退重开带 reopen=true', () => {
+    const { control, events, questionKernel, counts } = setup();
+    askTwoQuestions(control);
+    expect(control.questions.questionKernel).toBe(questionKernel);
+    const uiId = [...control.questions.flowKeys()][0]!;
+    expect(questionKernel.pendingIds()).toEqual([`${uiId}#0`]);
+
+    const first = questionCards(events)[0]!;
+    expect('reopen' in first).toBe(false);
+
+    control.answerPermission(first.requestId, 'Red');
+    expect(questionKernel.pendingIds()).toEqual([`${uiId}#1`]);
+
+    control.answerPermission(`${uiId}#1`, '__back__');
+    // 回切：Q2 收卡、Q1 同 id 重出 —— 只有显式 back 才允许 K6 开新代并带 reopen=true。
+    const reopened = questionCards(events)[2]!;
+    expect(reopened.requestId).toBe(first.requestId);
+    expect(reopened.reopen).toBe(true);
+    expect(questionKernel.pendingIds()).toEqual([first.requestId]);
+    expect(counts().paused).toBe(3);
+  });
+
+  it('已 settled 的服务端重放不再出卡、不切 awaiting', () => {
+    const { control, events, questionKernel, counts } = setup();
+    askTwoQuestions(control);
+    const uiId = [...control.questions.flowKeys()][0]!;
+    const first = questionCards(events)[0]!;
+    control.answerPermission(first.requestId, 'Red');
+    const cardsBefore = questionCards(events).length;
+    const pausedBefore = counts().paused;
+
+    // 服务端重放已答卡：K6 duplicateIgnored，重放点必须直接收手。
+    const flow = control.questions.getFlow(uiId)!;
+    control.surfaceQuestionStep(flow, 0);
+
+    expect(questionCards(events)).toHaveLength(cardsBefore);
+    expect(counts().paused).toBe(pausedBefore);
+    expect(questionKernel.pendingIds()).toEqual([`${uiId}#1`]);
+  });
+
+  it('回合终态统一走 pipeline.settleQuestionsOnTurnEnd：stopReason 决定口径，本地 flow 同步摘除', () => {
+    const { control, events, questionKernel, settleCalls, counts } = setup();
+    askTwoQuestions(control);
+    const first = questionCards(events)[0]!;
+
+    control.settleQuestionsForTurn('interrupted');
+    expect(settleCalls).toEqual([{ stopReason: 'interrupted', turnId: 3, userStopped: true }]);
+    expect(questionKernel.pendingCount()).toBe(0);
+    expect(control.questions.flowCount).toBe(0);
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === first.requestId)).toBe(true);
+    // K6 裸 resolved 不伪造作答。
+    const resolved = events.find((e) => e.type === 'permission.resolved' && e.requestId === first.requestId);
+    expect(resolved && 'optionId' in resolved ? resolved.optionId : undefined).toBeUndefined();
+    expect(counts().paused).toBe(1);
+  });
+
+  it('dispose：本地 flow/step 先摘除，K6 账本留给 pipeline.dispose 结清', () => {
+    const { control, events, questionKernel, sent } = setup();
+    askTwoQuestions(control);
+    const first = questionCards(events)[0]!;
+    control.dispose();
+
+    expect(control.questions.flowCount).toBe(0);
+    // 引擎侧仍收到 deny（解除 control_request），但 K6 记录此时必须还在（由 pipeline 统一结清）。
+    expect(sent.some((m) => m.type === 'control_response')).toBe(true);
+    expect(questionKernel.pendingIds()).toEqual([first.requestId]);
+    expect(events.some((e) => e.type === 'permission.resolved')).toBe(false);
   });
 
   it('tracks steer lifecycle confirmation and user cancelSteer response', async () => {

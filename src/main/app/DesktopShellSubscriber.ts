@@ -8,6 +8,7 @@
  * 全部宿主能力经 `DesktopShellPort` 注入。
  */
 import { IPC } from '@shared/ipc';
+import { survivesTurnEnd, type OpenInteraction } from '@shared/interactionPolicy';
 import type { AppSettings, CronRun, CronTask, SessionMeta } from '@shared/types';
 import type { DomainEventBus } from './domainEventBus';
 import { log } from '../log/logger';
@@ -15,6 +16,10 @@ import { log } from '../log/logger';
 export interface DesktopShellPort {
   send(channel: string, ...args: unknown[]): void;
   listMetasForBroadcast(): SessionMeta[];
+  /** 当前会话仍 open 的审批/提问卡（装配层从消息库只读映射；不反向依赖 SessionManager）。 */
+  listOpenInteractions(sessionId: string): readonly OpenInteraction[];
+  /** 当前会话未读 question 通知对应的 requestId（混合存活时逐条精确已读）。 */
+  listQuestionNotificationRequestIds(sessionId: string): readonly string[];
   listCronTasks(): CronTask[];
   listCronRuns(): CronRun[];
   refreshTrayMenu(): void;
@@ -54,9 +59,29 @@ export function attachDesktopShellSubscriber(
           const ev = env.event;
           if (ev.type === 'permission.resolved') {
             port.markNotificationReadForRequest(env.sessionId, ev.requestId);
-          } else if (ev.type === 'turn.ended' || ev.type === 'session.contextLost') {
+          } else if (ev.type === 'turn.ended') {
+            // 未读保留只由「仍有存活交互」决定，绝不复用 backgroundPending（那是
+            // 引擎后台工作信号，与提问是否可答正交）。没有存活交互时整类清；
+            // 有存活时只清掉本回合已取消的前台卡通知，保留后台存活通知。
+            const ctx = { stopReason: ev.stopReason, userStopped: ev.userStopped === true };
+            const survivingRequestIds = new Set(
+              port
+                .listOpenInteractions(env.sessionId)
+                .filter((it) => survivesTurnEnd(it, ctx))
+                .map((it) => it.requestId),
+            );
+            if (survivingRequestIds.size === 0) {
+              port.markNotificationReadForKind(env.sessionId, 'question');
+            } else {
+              for (const requestId of port.listQuestionNotificationRequestIds(env.sessionId)) {
+                if (!survivingRequestIds.has(requestId)) {
+                  port.markNotificationReadForRequest(env.sessionId, requestId);
+                }
+              }
+            }
+            port.onParentTurnEnded?.(env.sessionId);
+          } else if (ev.type === 'session.contextLost') {
             port.markNotificationReadForKind(env.sessionId, 'question');
-            if (ev.type === 'turn.ended') port.onParentTurnEnded?.(env.sessionId);
           }
         } catch (err) {
           log.warn('app.bus', 'desktop shell batch hook failed', { sessionId: env?.sessionId, type: env?.event?.type }, err);

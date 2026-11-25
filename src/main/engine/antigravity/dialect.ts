@@ -8,7 +8,6 @@ import {
   defineDialectCatalog,
   mergeDecodeResults,
   type DialectCensusTracker,
-  type TurnLifecycleKernel,
   type WireDecodeResult,
 } from '../ir';
 
@@ -230,27 +229,27 @@ export function classifyAntigravityStopReason(
   }).result;
 }
 
-/** 将未知 `session/update` 分类并经由 `TurnLifecycleKernel.applyDecodeResult` 统一记账。 */
+/** 将未知 `session/update` 分类并经由统一解码入口（pipeline）记账。 */
 export function emitAntigravityUnknownSessionUpdate(
   unknownKind: string | undefined,
   raw: unknown,
-  kernel: Pick<TurnLifecycleKernel, 'applyDecodeResult'>,
+  applyDecodeResult: (result: WireDecodeResult) => void,
   census?: DialectCensusTracker,
 ): void {
   const cls = classifyInboundFrame(ANTIGRAVITY_SESSION_UPDATE_CATALOG, unknownKind, raw, {
     census,
     issueDetail: `session-update:${unknownKind ?? 'missing'}`,
   });
-  kernel.applyDecodeResult(cls.result);
+  applyDecodeResult(cls.result);
 }
 
-/** 将未知 `PromptResponse.stopReason` 经由 `TurnLifecycleKernel.applyDecodeResult` 统一记账。 */
+/** 将未知 `PromptResponse.stopReason` 经由统一解码入口（pipeline）记账。 */
 export function emitAntigravityUnknownStopReason(
   stopReason: string,
-  kernel: Pick<TurnLifecycleKernel, 'applyDecodeResult'>,
+  applyDecodeResult: (result: WireDecodeResult) => void,
   census?: DialectCensusTracker,
 ): void {
-  kernel.applyDecodeResult(classifyAntigravityStopReason(stopReason, stopReason, census));
+  applyDecodeResult(classifyAntigravityStopReason(stopReason, stopReason, census));
 }
 
 export interface AntigravityDecodedUpdateHandlers {

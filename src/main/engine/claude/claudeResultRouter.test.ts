@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PlanEntry, UsageInfo } from '@shared/types';
-import { TurnLifecycleKernel } from '../ir';
+import { QuestionKernelController, TurnLifecycleKernel, questionSettleReasonOfStop } from '../ir';
+import { CLAUDE_PROTOCOL_PROFILE } from '../plugins/claude.plugin';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { ClaudeAgentInit } from './claudeAgentInit';
 import { ClaudeControlPlane } from './claudeControlPlane';
@@ -77,6 +78,7 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
     emitBackgroundStatus: (s) => events.push({ type: 'background.status', ...s }),
     finishTurn: (sr, sa, u, d) => finishTurnFn(sr, sa, u, d),
   });
+  const questionKernel = new QuestionKernelController(CLAUDE_PROTOCOL_PROFILE.question, kernel);
   const controlPlane = new ClaudeControlPlane({
     kernel,
     emitSteerConfirmed: vi.fn(),
@@ -95,6 +97,16 @@ function setup(overrides?: { promptActive?: boolean; hasTurnDone?: boolean; hasR
     pauseTurnWatchdog: vi.fn(),
     resumeTurnWatchdog: vi.fn(),
     onGoalProposalApproved: vi.fn(),
+    questionKernel,
+    settleQuestionsOnTurnEnd: (opts) =>
+      questionKernel.submit({
+        kind: 'question.control',
+        op: 'turn-ended',
+        reason: questionSettleReasonOfStop(opts.stopReason, opts.userStopped),
+        ...(opts.turnId === undefined ? {} : { turnId: opts.turnId }),
+        forceSettle: true,
+        emitResolved: true,
+      }),
   });
   const goalRuntime = new ClaudeGoalRuntime(
     {

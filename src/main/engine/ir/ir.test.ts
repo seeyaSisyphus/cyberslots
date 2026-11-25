@@ -4,6 +4,10 @@ vi.mock('electron', () => ({
   app: { getPath: () => '/tmp', getVersion: () => 'test', isPackaged: false },
 }));
 
+import {
+  readInteractionResolution,
+  withInteractionResolution,
+} from '@shared/interactionResolution';
 import type { EngineEvent } from '@shared/types';
 import {
   CanonicalLifecycleKernel,
@@ -150,6 +154,53 @@ describe('Canonical IR & CanonicalLifecycleKernel', () => {
     expect(resEmptyId.ok).toBe(false);
   });
 
+  it('permission.request 校验 blocking/persistence/reopen 并经 IR 转换原样落到 EngineEvent', () => {
+    const frame = {
+      kind: 'permission.request' as const,
+      turnId: 1,
+      requestId: 'q-bg',
+      isQuestion: true,
+      background: true,
+      blocking: false,
+      persistence: 'session' as const,
+      reopen: true,
+      title: '后台提问',
+      options: [],
+    };
+    expect(validateCanonicalFrame(frame)).toEqual({ ok: true });
+    expect(canonicalFrameToEngineEvent(frame)).toMatchObject({
+      type: 'permission.request',
+      requestId: 'q-bg',
+      background: true,
+      blocking: false,
+      persistence: 'session',
+      reopen: true,
+    });
+
+    const badPersistence = validateCanonicalFrame({ ...frame, persistence: 'forever' });
+    expect(badPersistence.ok).toBe(false);
+    const badBlocking = validateCanonicalFrame({ ...frame, blocking: 'no' });
+    expect(badBlocking.ok).toBe(false);
+    const badReopen = validateCanonicalFrame({ ...frame, reopen: 'yes' });
+    expect(badReopen.ok).toBe(false);
+  });
+
+  it('canonicalFrameToEngineEvent 复制收口来源元数据，但不写进事件字段/JSON', () => {
+    const frame = withInteractionResolution(
+      { kind: 'permission.resolved' as const, requestId: 'q-back' },
+      'navigation',
+    );
+    const event = canonicalFrameToEngineEvent(frame);
+    expect(readInteractionResolution(event)).toBe('navigation');
+    expect(event).toEqual({ type: 'permission.resolved', requestId: 'q-back' });
+    expect(JSON.stringify(event)).not.toContain('navigation');
+
+    // 未标记帧不产生来源；复制后的新对象不带来源（WeakMap 按对象身份）。
+    const plain = canonicalFrameToEngineEvent({ kind: 'permission.resolved', requestId: 'q-1' });
+    expect(readInteractionResolution(plain)).toBeUndefined();
+    expect(readInteractionResolution({ ...event })).toBeUndefined();
+  });
+
   it('生产态/开发态默认 onInvalid="warn"（告警 + issue + 回调取证，不崩溃）', async () => {
     const { compatAudit } = await import('../compatAudit');
     const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
@@ -288,6 +339,36 @@ describe('Canonical IR & CanonicalLifecycleKernel', () => {
     expect(emitted).toHaveLength(countBeforeLate);
     expect(anomalies).toContain('post-dispose-frame:text.delta');
   });
+
+  it('permission.request 只由阻塞交互切 awaiting：background 帧不改变状态', () => {
+    const kernel = new CanonicalLifecycleKernel({ emit: () => undefined });
+    kernel.ingest({ kind: 'turn.started', turnId: 1 });
+    expect(kernel.currentState()).toBe('running');
+
+    kernel.ingest({
+      kind: 'permission.request',
+      turnId: 1,
+      requestId: 'q-bg',
+      isQuestion: true,
+      background: true,
+      title: '后台提问',
+      options: [],
+    });
+    expect(kernel.currentState()).toBe('running');
+
+    kernel.ingest({
+      kind: 'permission.request',
+      turnId: 1,
+      requestId: 'q-fg',
+      isQuestion: true,
+      title: '前台提问',
+      options: [],
+    });
+    expect(kernel.currentState()).toBe('awaiting');
+
+    kernel.ingest({ kind: 'permission.resolved', requestId: 'q-fg', optionId: 'ok' });
+    expect(kernel.currentState()).toBe('running');
+  });
 });
 
 describe('TurnLifecycleKernel · WireDecodeResult · ShadowDualRunComparator', () => {
@@ -372,6 +453,33 @@ describe('TurnLifecycleKernel · WireDecodeResult · ShadowDualRunComparator', (
     expect(tk.state()).toBe('closed');
     const afterClose = tk.beginPrompt();
     expect(afterClose.initial.status).toBe('commandRejected');
+  });
+
+  it('TurnLifecycleKernel permission.request 同样只由阻塞交互切 awaiting', () => {
+    const tk = new TurnLifecycleKernel({ sessionId: 'sess-bg', emit: () => undefined });
+    tk.beginPrompt();
+    expect(tk.state()).toBe('running');
+
+    tk.ingest({
+      kind: 'permission.request',
+      turnId: 1,
+      requestId: 'q-bg',
+      isQuestion: true,
+      background: true,
+      title: '后台提问',
+      options: [],
+    });
+    expect(tk.state()).toBe('running');
+
+    tk.ingest({
+      kind: 'permission.request',
+      turnId: 1,
+      requestId: 'q-fg',
+      isQuestion: true,
+      title: '前台提问',
+      options: [],
+    });
+    expect(tk.state()).toBe('awaiting');
   });
 
   it('applyDecodeResult 统一吞吐 intents 与 ProtocolIssue（info 静默、warn/error 入 compatAudit）', async () => {

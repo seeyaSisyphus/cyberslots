@@ -64,7 +64,10 @@ export interface KapTranscriptIngressDeps {
   notice(text: string): void;
   audit(kind: string, summary: KapAuditSummary): void;
   sessionId(): string;
-  resolveInteraction(interactionId: string): void;
+  /** 真实交互终态只由 interaction ending/POST/权威列表裁决；transcript 不再有收卡入口。 */
+  noteDetachedQuestion?(toolCallId: string, interactionId?: string): void;
+  /** 工具 failed/interrupted：请求一次权威 reconcile（宿主按交互/代次去重）。 */
+  requestInteractionReconcile?(interactionId: string): void;
   log: KapLeafLogger;
   bindTranscriptTurn(
     agentId: string,
@@ -376,7 +379,6 @@ export interface AgentProjection {
   retryKernel: RetryKernelController;
   turnErrors: Set<string>;
   recentErrors: Set<string>;
-  resolvedInteractions: Set<string>;
   parentRefs: Map<string, ParentRef>;
   tasks: Map<string, TaskProjection>;
   registered: Set<string>;
@@ -404,7 +406,6 @@ export function newProjection(retryKernel: RetryKernelController): AgentProjecti
     retryKernel,
     turnErrors: new Set(),
     recentErrors: new Set(),
-    resolvedInteractions: new Set(),
     parentRefs: new Map(),
     tasks: new Map(),
     registered: new Set(),

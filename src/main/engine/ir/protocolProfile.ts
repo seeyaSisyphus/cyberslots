@@ -134,7 +134,12 @@ export interface RetryKernelProfile {
   readonly emitsCancelOnAbort?: boolean;
 }
 
+/** 提问真源通道：交互通道（interaction 承载提问，可跨回合）/ 工具生命周期（随工具调用收口）。 */
+export type QuestionKernelAuthority = 'interaction-channel' | 'tool-lifecycle';
+
 export interface QuestionKernelProfile {
+  /** 提问权威通道（缺省 `tool-lifecycle`；Kimi 为 `interaction-channel`）。 */
+  readonly authority?: QuestionKernelAuthority;
   readonly flow: 'multi-step-form' | 'single-request' | 'unsupported';
   readonly settleOpenOnTurnEnd: boolean;
   /** 是否支持多步提问中的「返回上一题」（`__back__`；缺省 true）。 */
@@ -318,6 +323,7 @@ const DEFAULT_PROTOCOL_PROFILE_BASE: ProtocolProfileBase = {
     retryableStopReasons: ['error'],
   },
   question: {
+    authority: 'tool-lifecycle',
     flow: 'multi-step-form',
     settleOpenOnTurnEnd: false,
   },

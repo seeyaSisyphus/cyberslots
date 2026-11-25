@@ -51,6 +51,7 @@ export interface KapQuestionItem {
   questions: Record<string, unknown>[];
   agent_id?: string;
   turn_id?: number;
+  tool_call_id?: string;
 }
 
 export type KapQuestionAnswer =
@@ -159,6 +160,8 @@ export function toQuestionItem(frame: KapInteractionFrame): KapQuestionItem | un
   if (agentId) item.agent_id = agentId;
   const turnId = request.turn_id ?? request.turnId;
   if (typeof turnId === 'number' && Number.isFinite(turnId)) item.turn_id = turnId;
+  const toolCallId = nonEmptyString(frame.tool_call_id);
+  if (toolCallId) item.tool_call_id = toolCallId;
   return item;
 }
 

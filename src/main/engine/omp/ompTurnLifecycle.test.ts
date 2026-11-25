@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { BackgroundLedger } from '../backgroundLedger';
-import { TurnLifecycleKernel } from '../ir';
+import { QuestionKernelController, TurnLifecycleKernel } from '../ir';
 import { SettledTools } from '../toolCard';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
@@ -73,8 +73,23 @@ function setup() {
     requireTransport: () => ({ request: vi.fn().mockResolvedValue({ success: true }) }),
     emitTaskToolCard: (input) => kernel.ingest(decodeOmpTaskToolCardFrame(input)),
   });
+  const questionKernel = new QuestionKernelController(
+    { flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip' },
+    kernel,
+  );
   const controlPlane = new OmpControlPlane({
     kernel,
+    applyDecodeResult: (result) => kernel.applyDecodeResult(result),
+    questionKernel,
+    settleQuestionsOnTurnEnd: (opts) =>
+      questionKernel.submit({
+        kind: 'question.control',
+        op: 'turn-ended',
+        reason: opts?.reason ?? 'turn-end',
+        ...(opts?.turnId === undefined ? {} : { turnId: opts.turnId }),
+        forceSettle: true,
+        emitResolved: opts?.emitResolved !== false,
+      }),
     turnWatchdog,
     approvalMode,
     getCwd: () => '/tmp/project',

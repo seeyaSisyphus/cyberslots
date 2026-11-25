@@ -63,6 +63,7 @@ function makeProfile(overrides?: Partial<ProtocolProfile>): ProtocolProfile {
     },
     question: {
       ...DEFAULT_QUESTION_KERNEL_PROFILE,
+      settleOpenOnTurnEnd: true,
     },
     subagentCard: {
       ...DEFAULT_SUBAGENT_CARD_KERNEL_PROFILE,
@@ -217,6 +218,93 @@ describe('TurnLifecycleKernel multi-slot isolation & EngineSessionPipeline (P3.1
     pipeline.dispose();
     expect(pipeline.isDisposed()).toBe(true);
     expect(timers.size).toBe(0);
+  });
+
+  it('derives normal turn-end settle/emit from profile.question, forces abort/dispose, and never duplicates frames', () => {
+    const events: EngineEvent[] = [];
+    const quietProfile = makeProfile({
+      question: {
+        ...DEFAULT_QUESTION_KERNEL_PROFILE,
+        settleOpenOnTurnEnd: false,
+        emitResolvedOnSettleOpen: false,
+      },
+    });
+    const pipeline = new EngineSessionPipeline({
+      engine: 'codex',
+      sessionId: 's-question-profile-defaults',
+      profile: quietProfile,
+      emit: (event) => events.push(event),
+    });
+    pipeline.question.submit({
+      kind: 'question.signal',
+      phase: 'requested',
+      requestId: 'q-quiet',
+      turnId: 1,
+      header: 'quiet',
+      options: [],
+    });
+    pipeline.applyDecodeResult(
+      decodeResult([
+        { kind: 'turn.started', turnId: 1 },
+        { kind: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+      ]),
+    );
+    expect(pipeline.question.pendingCount()).toBe(1);
+    expect(events.some((event) => event.type === 'permission.resolved')).toBe(false);
+
+    // abort 始终强制：profile 关闭也要收口，且重复 settle 不重复帧。
+    pipeline.settleQuestionsOnTurnEnd({ reason: 'cancel' });
+    pipeline.settleQuestionsOnTurnEnd({ reason: 'cancel' });
+    expect(pipeline.question.pendingCount()).toBe(0);
+    expect(events.filter((event) => event.type === 'permission.resolved')).toHaveLength(1);
+    pipeline.dispose();
+  });
+
+  it('background turn end settles turn cards, keeps session cards, and emits one bare resolved', () => {
+    const events: EngineEvent[] = [];
+    const pipeline = new EngineSessionPipeline({
+      engine: 'codex',
+      sessionId: 's-question-background-end',
+      profile: makeProfile({
+        question: {
+          ...DEFAULT_QUESTION_KERNEL_PROFILE,
+          settleOpenOnTurnEnd: true,
+          emitResolvedOnSettleOpen: true,
+        },
+      }),
+      emit: (event) => events.push(event),
+    });
+    pipeline.question.submit({
+      kind: 'question.signal',
+      phase: 'requested',
+      requestId: 'q-turn',
+      turnId: 1,
+      header: 'turn',
+      options: [],
+    });
+    pipeline.question.submit({
+      kind: 'question.signal',
+      phase: 'requested',
+      requestId: 'q-bg',
+      turnId: 1,
+      background: true,
+      header: 'bg',
+      options: [],
+    });
+    pipeline.applyDecodeResult(
+      decodeResult([
+        { kind: 'turn.started', turnId: 1 },
+        { kind: 'turn.ended', turnId: 1, stopReason: 'background' },
+      ]),
+    );
+    expect(pipeline.question.getQuestion('q-turn')?.status).toBe('settled');
+    expect(pipeline.question.getQuestion('q-bg')?.status).toBe('pending');
+    const resolved = events.filter(
+      (event): event is Extract<EngineEvent, { type: 'permission.resolved' }> =>
+        event.type === 'permission.resolved',
+    );
+    expect(resolved).toEqual([{ type: 'permission.resolved', requestId: 'q-turn' }]);
+    pipeline.dispose();
   });
 
   it('forwards settleOpenTurn: false to settlement.submit on dispose', () => {

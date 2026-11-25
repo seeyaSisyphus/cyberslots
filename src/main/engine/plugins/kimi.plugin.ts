@@ -1,27 +1,92 @@
-import { ENGINE_CAPABILITIES, ENGINE_TURN_SETTLE_QUIET_MS } from '@shared/engineCapabilities';
+import { ENGINE_CAPABILITIES } from '@shared/engineCapabilities';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
-import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
+import {
+  createAuthoritativeKernelModes,
+  defineProtocolProfile,
+  resolveProtocolProfile,
+  type ProtocolProfile,
+} from '../ir';
 import { resolveKimiCli } from '../kimi/resolveKimi';
 import { buildKimiSecondaryModelConfig, defaultCwdResumeBlocked } from './subagentHelpers';
 import type { MainEnginePlugin } from './types';
+
+/**
+ * Kimi 协议档单源（插件与适配器共用）。
+ *
+ * 适配器必须引用本常量，禁止再内联第二份 fallback —— 两份档位漂移会让
+ * `plugins`/`KimiKapAdapter` 的 K6 行为分叉（契约 521）。
+ */
+export const DEFAULT_KIMI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
+  kernels: createAuthoritativeKernelModes(),
+  background: {
+    keyed: true,
+    pendingChannel: true,
+    pendingTtlMs: 30_000,
+    retiredMax: 64,
+    underflowPolicy: 'compensate',
+    survivableAcrossTurnKinds: ['subagent', 'shell', 'other'],
+    scenarioLifecycle: 'spontaneous-two-turn',
+  },
+  turnSettlement: {
+    supportsSpontaneousTurns: true,
+    spontaneousStopReason: 'background',
+    continuationFlagMode: 'spontaneous',
+    supportsNoOpReplayGuard: true,
+    watchdogKillStopReason: 'cancelled',
+    settleOpenQuestionsOnTurnEnd: true,
+  },
+  usage: {
+    accountingSource: 'step-snapshot',
+    rawInputIncludesCache: false,
+    foldSubagentIntoParent: true,
+    allowApproxFallback: false,
+    contextResetOnCompaction: true,
+  },
+  compaction: {
+    mode: 'rest-async',
+    autoTriggersSpontaneousTurn: true,
+    noopMeansCancel: true,
+    requiresProjectionRefreshAfter: false,
+    openCardMode: 'patch',
+    settleCardMode: 'snapshot',
+    allowStandaloneCompleted: false,
+    ignoreStartedDuringActiveTurn: true,
+  },
+  retry: {
+    ownership: 'engine-frames',
+    maxEngineAttempts: 5,
+    supportsCancelRetry: false,
+    retryableStopReasons: ['error'],
+    emitsRetryFrames: true,
+    noticeMode: 'first-per-chain',
+    settleOpenOnTurnEnd: false,
+    defaultMaxAttempts: 5,
+  },
+  question: {
+    authority: 'interaction-channel',
+    flow: 'multi-step-form',
+    settleOpenOnTurnEnd: true,
+    supportsBackNavigation: true,
+    defaultSkipOptionId: 'skip',
+    emitResolvedOnSettleOpen: true,
+    clearFlowsOnSettleOpen: true,
+  },
+  subagentCard: {
+    cardMode: 'patch',
+    closeDebounceMs: 0,
+    splitCardsSupported: false,
+    emitCancelOnInterrupt: true,
+  },
+});
 
 export const KIMI_PLUGIN: MainEnginePlugin<'kimi'> = {
   id: 'kimi',
   tier: ENGINE_TIER.kimi,
   capability: ENGINE_CAPABILITIES.kimi,
   certification: ENGINE_CERTIFIED_VERSIONS.kimi,
-  protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
-    background: { keyed: true, pendingChannel: true, pendingTtlMs: 30_000, retiredMax: 64, underflowPolicy: 'compensate', survivableAcrossTurnKinds: ['subagent', 'shell', 'other'], scenarioLifecycle: 'spontaneous-two-turn' },
-    turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.kimi, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, watchdogKillStopReason: 'cancelled', settleOpenQuestionsOnTurnEnd: true },
-    usage: { accountingSource: 'step-snapshot', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false, contextResetOnCompaction: true },
-    compaction: { mode: 'rest-async', autoTriggersSpontaneousTurn: true, noopMeansCancel: true, requiresProjectionRefreshAfter: false, openCardMode: 'patch', settleCardMode: 'snapshot', allowStandaloneCompleted: false, ignoreStartedDuringActiveTurn: true },
-    retry: { ownership: 'engine-frames', maxEngineAttempts: 5, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'first-per-chain', settleOpenOnTurnEnd: false, defaultMaxAttempts: 5 },
-    question: { flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: false, clearFlowsOnSettleOpen: true },
-    subagentCard: { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: false, emitCancelOnInterrupt: true },
-  }),
+  protocolProfile: DEFAULT_KIMI_FALLBACK_PROFILE,
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,

@@ -1,7 +1,7 @@
 /**
  * claudeControlPlane — Claude Code 控制平面：
  *  - `control_request`（`can_use_tool` / `request_user_dialog`）与 `control_cancel_request`
- *  - `AskUserQuestion` 多步提问流（委托共享 `QuestionFlowController`）
+ *  - `AskUserQuestion` 多步提问流（委托共享 `QuestionFlowController`，账本即 pipeline K6）
  *  - 回合内 `steer` / `cancelSteer` 与 `command_lifecycle` 命运跟踪
  */
 
@@ -14,8 +14,8 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import type { SteerCancelResult } from '../EngineAdapter';
-import { reportProtocolIssue, type QuestionKernelProfile, type TurnLifecycleKernel } from '../ir';
-import { QuestionFlowController, type QuestionSettleReason } from '../lifecycle/questionFlowController';
+import { reportProtocolIssue, type QuestionKernelController, type QuestionKernelStepResult, type TurnLifecycleKernel } from '../ir';
+import { QuestionFlowController, questionResolvedEventFromState, type QuestionSettleReason } from '../lifecycle/questionFlowController';
 import type {
   ClaudeDecodedCommandLifecycle,
   ClaudeDecodedControlRequest,
@@ -39,6 +39,8 @@ export interface ClaudeControlPlaneHost {
     multiSelect: boolean;
     canBack: boolean;
     allowFreeText?: boolean;
+    /** 合法「返回上一题」重开；普通请求省略该键（不写 false）。 */
+    reopen?: boolean;
     title: string;
     body?: string;
     options: PermissionOptionView[];
@@ -57,7 +59,14 @@ export interface ClaudeControlPlaneHost {
   pauseTurnWatchdog: () => void;
   resumeTurnWatchdog: () => void;
   onGoalProposalApproved: () => void;
-  questionProfile?: QuestionKernelProfile;
+  /** K6 单一权威账（`pipeline.question`）：提问流只做映射，不再持有第二份账。 */
+  questionKernel: QuestionKernelController;
+  /** 回合终态统一收口（`pipeline.settleQuestionsOnTurnEnd`）：K6 发裸 resolved。 */
+  settleQuestionsOnTurnEnd: (opts: {
+    stopReason: string;
+    turnId?: number;
+    userStopped?: boolean;
+  }) => QuestionKernelStepResult;
 }
 
 export class ClaudeControlPlane {
@@ -68,7 +77,8 @@ export class ClaudeControlPlane {
 
   constructor(private readonly host: ClaudeControlPlaneHost) {
     this.questions = new QuestionFlowController<PendingQuestionFlow>({
-      profile: host.questionProfile,
+      // K6 单一权威账：直接复用 pipeline 的提问内核，绝不再 private new 第二个。
+      questionKernel: host.questionKernel,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.host.kernel.applyIntent({
@@ -113,8 +123,12 @@ export class ClaudeControlPlane {
     for (const flow of this.questions.flowValues()) {
       this.respondPermission(flow.cliRequestId, { behavior: 'deny', message: 'session disposed' });
     }
-    this.questions.settleOpen('dispose');
-    this.questions.clear();
+    // K6 的 dispose 结清统一由 `pipeline.dispose` 负责（reason=dispose，逐卡发裸 resolved）。
+    // 这里只摘本地 flow/step 镜像：先清 step 再删 flow，绝不在 K6 结清前 reset 账本。
+    for (const uiId of [...this.questions.flowKeys()]) {
+      this.questions.clearFlowSteps(uiId);
+      this.questions.deleteFlow(uiId);
+    }
     this.clearPendingSteerCancels();
     this.pendingSteerUuids.clear();
   }
@@ -138,12 +152,8 @@ export class ClaudeControlPlane {
       if (flow.cliRequestId !== requestId) continue;
       this.questions.finishFlow(uiId, {
         settleOutcome: 'cancelled',
-        emitResolved: (settled, echo) => {
-          this.host.kernel.applyIntent({
-            kind: 'permission.resolved',
-            requestId: settled.requestId,
-            ...(echo ?? {}),
-          });
+        emitResolved: (settled) => {
+          this.host.kernel.applyIntent(questionResolvedEventFromState(settled));
         },
       });
       closed = true;
@@ -370,18 +380,21 @@ export class ClaudeControlPlane {
     this.surfaceQuestionStep(flow, 0);
   }
 
-  private surfaceQuestionStep(flow: PendingQuestionFlow, idx: number): void {
+  surfaceQuestionStep(flow: PendingQuestionFlow, idx: number): void {
     const q = flow.questions[idx]!;
     const requestId = `${flow.uiId}#${idx}`;
     const turnId = this.host.getTurnId();
     const options: PermissionOptionView[] = q.options.map((o) => ({ optionId: o.label, name: o.label, kind: 'allow_once' }));
     options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
-    this.questions.openStep(requestId, flow.uiId, flow, idx, {
+    const opened = this.questions.openStep(requestId, flow.uiId, flow, idx, {
       options,
       multi: q.multiSelect,
       ...(q.header === undefined ? {} : { header: q.header }),
       turnId,
     });
+    // 已答 / 已取消卡的服务端重放：K6 保留原结论（duplicateIgnored），绝不再出卡，
+    // 也不把会话切回 awaiting —— 否则前端会看到一张「复活」的旧卡。
+    if (opened.status !== 'pending') return;
     const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
     const detail = [q.header ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
       .filter(Boolean)
@@ -392,6 +405,9 @@ export class ClaudeControlPlane {
       multiSelect: q.multiSelect,
       canBack: idx > 0,
       allowFreeText: true,
+      // 合法「返回上一题」= true（折叠层复位旧卡）；普通 requested 省略该键，
+      // 保持既有卡帧逐字段不变。
+      ...(opened.reopened === true ? { reopen: true } : {}),
       title: `${prefix}${q.question}`,
       body: detail || undefined,
       options,
@@ -400,14 +416,30 @@ export class ClaudeControlPlane {
     this.host.pauseTurnWatchdog();
   }
 
-  /** 回合终态 / 取消 / dispose / 换代：仍 pending 的问题显式结清。 */
-  settleOpenQuestions(reason: QuestionSettleReason): void {
-    const settled = this.questions.settleOpen(reason);
+  /**
+   * 回合终态：开放提问统一交给 `pipeline.settleQuestionsOnTurnEnd` / K6 结清。
+   * 正常 end_turn/background 只收口回合级前台卡；取消 / 错误一律全清（stopReason 决定口径）。
+   * K6 自己把 `permission.resolved` 推进 turnKernel，本方法只按结果同步本地 flow/step 镜像。
+   */
+  settleQuestionsForTurn(stopReason: string): void {
+    const settled = this.host.settleQuestionsOnTurnEnd({
+      stopReason,
+      turnId: this.host.getTurnId(),
+      ...(stopReason === 'interrupted' ? { userStopped: true } : {}),
+    }).settled;
     if (settled.length === 0) return;
-    log.debug('engine.claude', 'settled open questions', {
-      reason,
+    const flowIds = new Set<string>();
+    for (const record of settled) {
+      this.questions.dropStep(record.requestId);
+      if (record.flowId !== undefined) flowIds.add(record.flowId);
+    }
+    for (const flowId of flowIds) {
+      if (this.questions.getStepIdsForFlow(flowId).length === 0) this.questions.deleteFlow(flowId);
+    }
+    log.debug('engine.claude', 'settled open questions via pipeline', {
+      stopReason,
       count: settled.length,
-      answered: settled.filter((state) => state.outcome === 'answered').length,
+      answered: settled.filter((record) => record.outcome === 'answered').length,
     });
   }
 

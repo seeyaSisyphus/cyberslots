@@ -599,6 +599,33 @@ describe('CodexAdapter request_user_input 提问流', () => {
     expect(permRequests(events)).toHaveLength(0);
     await session.dispose();
   });
+
+  it('回合结束时开放提问由 pipeline/K6 结清（adapter 注入缺失则无裸 resolved）', async () => {
+    const { session, events } = await makeAdapter();
+    const { done } = await session.startTurn();
+    await session.pushServerRequest(1, 'item/tool/requestUserInput', ASK_PARAMS);
+    const card = permRequests(events)[0]!;
+    expect(card).not.toHaveProperty('reopen');
+    await session.pushNotification('turn/completed', {
+      threadId: 'thread-parent',
+      turn: { id: 'turn-1', status: 'completed' },
+    });
+    await done;
+    expect(
+      events.filter((e) => e.type === 'permission.resolved' && e.requestId === card.requestId),
+    ).toHaveLength(1);
+    await session.dispose();
+  });
+
+  it('dispose 先由 pipeline/K6 结清开放提问（裸 resolved）再清本地视图', async () => {
+    const { session, events } = await makeAdapter();
+    await session.pushServerRequest(1, 'item/tool/requestUserInput', ASK_PARAMS);
+    const card = permRequests(events)[0]!;
+    await session.dispose();
+    expect(
+      events.filter((e) => e.type === 'permission.resolved' && e.requestId === card.requestId),
+    ).toHaveLength(1);
+  });
 });
 
 

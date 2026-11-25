@@ -155,6 +155,8 @@ describe('domainEventBus', () => {
     const desktopPort: DesktopShellPort = {
       send: (ch) => desktopCalls.push(`ipc:${ch}`),
       listMetasForBroadcast: () => [makeMeta()],
+      listOpenInteractions: () => [],
+      listQuestionNotificationRequestIds: () => [],
       listCronTasks: () => [],
       listCronRuns: () => [],
       refreshTrayMenu: () => desktopCalls.push('tray'),
@@ -239,6 +241,86 @@ describe('domainEventBus', () => {
     expect(clearWire.modelLabel).toBeNull();
   });
 
+  it('DesktopShellSubscriber turn.ended 按存活交互清未读，绝不借用 backgroundPending', () => {
+    const bus = createDomainEventBus();
+    const readKinds: string[] = [];
+    const readRequests: string[] = [];
+    const turnEnded: string[] = [];
+    let open: Array<{ kind: 'permission' | 'ask_user'; requestId: string; background?: boolean; blocking?: boolean; persistence?: 'turn' | 'session' }> = [];
+    let notificationRequestIds: string[] = [];
+
+    const port: DesktopShellPort = {
+      send: () => undefined,
+      listMetasForBroadcast: () => [],
+      listOpenInteractions: () => open,
+      listQuestionNotificationRequestIds: () => notificationRequestIds,
+      listCronTasks: () => [],
+      listCronRuns: () => [],
+      refreshTrayMenu: () => undefined,
+      syncPetStatus: () => undefined,
+      markNotificationReadForRequest: (sid, rid) => readRequests.push(`${sid}:${rid}`),
+      markNotificationReadForKind: (sid, kind) => readKinds.push(`${sid}:${kind}`),
+      markNotificationReadForSession: () => undefined,
+      onParentTurnEnded: (sid) => turnEnded.push(sid),
+    };
+    attachDesktopShellSubscriber(bus, port);
+    const emitTurnEnd = (stopReason: string, extra: Record<string, unknown> = {}) =>
+      bus.emit({
+        type: 'session.eventsBatch',
+        batch: [{
+          sessionId: 's-vis',
+          ts: 1,
+          event: { type: 'turn.ended', turnId: 1, stopReason, ...extra },
+        } as EngineEventEnvelope],
+      });
+    const emitContextLost = () =>
+      bus.emit({
+        type: 'session.eventsBatch',
+        batch: [{
+          sessionId: 's-vis',
+          ts: 1,
+          event: { type: 'session.contextLost', reason: 'provider-session-conflict', transcript: '' },
+        } as EngineEventEnvelope],
+      });
+
+    // 没有任何 open 交互：backgroundPending=true 也不得扣留未读（正交性回归锚点）。
+    emitTurnEnd('end_turn', { backgroundPending: true });
+    expect(readKinds).toEqual(['s-vis:question']);
+    expect(turnEnded).toEqual(['s-vis']);
+
+    // 后台会话级交互 + 非中止收尾：保留未读。
+    readKinds.length = 0;
+    open = [{ kind: 'ask_user', requestId: 'q-bg', background: true }];
+    emitTurnEnd('end_turn');
+    expect(readKinds).toEqual([]);
+
+    // 混合：1 张后台存活 + 1 张本回合已取消前台卡通知 → 只逐条清前台。
+    readRequests.length = 0;
+    notificationRequestIds = ['q-bg', 'q-fg-cancelled'];
+    emitTurnEnd('end_turn');
+    expect(readKinds).toEqual([]);
+    expect(readRequests).toEqual(['s-vis:q-fg-cancelled']);
+    notificationRequestIds = [];
+
+    // 前台交互 + 非中止收尾：不可再答，清未读。
+    readKinds.length = 0;
+    open = [{ kind: 'ask_user', requestId: 'q-fg' }];
+    emitTurnEnd('background');
+    expect(readKinds).toEqual(['s-vis:question']);
+
+    // 显式停止 / 中止：后台卡也必须清。
+    readKinds.length = 0;
+    open = [{ kind: 'ask_user', requestId: 'q-bg', background: true }];
+    emitTurnEnd('cancelled', { userStopped: true });
+    expect(readKinds).toEqual(['s-vis:question']);
+
+    // contextLost 仍无条件清。
+    readKinds.length = 0;
+    emitContextLost();
+    expect(readKinds).toEqual(['s-vis:question']);
+    expect(turnEnded.filter((sid) => sid === 's-vis')).toHaveLength(5);
+  });
+
   it('settings.changed：DesktopShellSubscriber 过滤内部键与心跳，RemoteProjectionSubscriber 走 toPublicSettings 差集守卫', () => {
     const dir = mkdtempSync(join(tmpdir(), 'cs-bus-settings-'));
     try {
@@ -253,6 +335,8 @@ describe('domainEventBus', () => {
       const desktopPort: DesktopShellPort = {
         send: (ch, ...args) => desktopSent.push([ch, ...args]),
         listMetasForBroadcast: () => [],
+        listOpenInteractions: () => [],
+        listQuestionNotificationRequestIds: () => [],
         listCronTasks: () => [],
         listCronRuns: () => [],
         refreshTrayMenu: vi.fn(),

@@ -25,6 +25,7 @@ import {
 import type { SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
 import { KAP_WS_ENVELOPE_CATALOG } from './dialect';
+import { parseKapJsonValue } from './dialect/wireParse';
 import { asRecord, mapGoalInfo, mapKapNotice, stringifyOutputFull } from './kapCommon';
 import { mapTodoEntries } from './kapToolView';
 import type { ConversationToolCallItem } from './kapTranscriptTypes';
@@ -36,22 +37,45 @@ function strOf(v: unknown): string | undefined {
   return typeof v === 'string' && v.length > 0 ? v : undefined;
 }
 
-/**
- * 判断 tool_call 上附带的 `interaction_id` 是否已可视为解决：
- *   · `status === 'ended'` 时无论审批还是提问均已结束；
- *   · 仅审批在 pending 期间置 `stage = 'awaiting_approval'`，获批后转为 `'executing'`；
- *   · KAP `AskUserQuestion` 在等待提问应答期间 `stage` 本身就是 `'executing'`（见上游 `refreshToolCall`），
- *     不能凭 `'executing'` 提前 tombstone 提问交互。
- */
-export function isKapToolInteractionResolved(item: ConversationToolCallItem): boolean {
-  if (!item.interaction_id) return false;
-  if (item.status === 'ended') return true;
-  if (item.stage !== 'executing') return false;
+function isKapQuestionToolItem(item: ConversationToolCallItem): boolean {
   const taskKind = strOf(asRecord(asRecord(item.fields)?.task)?.kind);
   return (
-    !item.interaction_id.startsWith('question_') &&
-    item.name !== 'AskUserQuestion' &&
-    taskKind !== 'question'
+    Boolean(item.interaction_id?.startsWith('question_')) ||
+    item.name === 'AskUserQuestion' ||
+    taskKind === 'question'
+  );
+}
+
+/**
+ * 判断 `tool_call` 是否是 KAP 2.7.2+ 的后台非阻塞提问（`AskUserQuestion` with `background: true`）。
+ *
+ * **仅用于元信息**（adapter 的 `noteDetachedQuestion` / 卡面 `background` 标记），
+ * 绝不用于推断 interaction 终态：tool_call 的 ended/failed/interrupted 只代表
+ * 派发工具自身，真正的 `interaction` 是否收口只由服务端 `interaction ended`、
+ * 成功 POST 与权威列表裁决。
+ *
+ * 结构化证据优先：`task_id`、`input.background`（含 `input_text` 里的 JSON），
+ * 以及 interaction 帧带来的 `tool_call_id` 关联（adapter 侧按该 id 记 detached）；
+ * 都缺时才用工具回执兜底 —— 且必须是**严格行首**的 `task_id:` 与
+ * `status: running` 两行同时命中，正文里偶然出现的同形文本不算。
+ * 若 `outcome` 为 `failed` / `interrupted`，说明工具自身已失败/被中断，不算仍在挂起的提问。
+ */
+export function isKapDetachedQuestionToolItem(item: ConversationToolCallItem): boolean {
+  if (!isKapQuestionToolItem(item)) return false;
+  if (item.outcome === 'failed' || item.outcome === 'interrupted') return false;
+  if (strOf(item.task_id) !== undefined) return true;
+  if (asRecord(item.input)?.background === true) return true;
+  if (item.input == null && typeof item.input_text === 'string' && item.input_text.trim().length > 0) {
+    try {
+      if (asRecord(parseKapJsonValue(item.input_text))?.background === true) return true;
+    } catch {
+      /* 流式 JSON 未闭合时不猜 */
+    }
+  }
+  return (
+    typeof item.output === 'string' &&
+    /^\s*task_id:\s*\S+/m.test(item.output) &&
+    /^\s*status:\s*running\b/m.test(item.output)
   );
 }
 

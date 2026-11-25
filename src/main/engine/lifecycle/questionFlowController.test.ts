@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { readInteractionResolution } from '@shared/interactionResolution';
 import { ASK_BACK_OPTION_ID, type EngineEvent } from '@shared/types';
+import { QuestionKernelController } from '../ir';
 import {
   QuestionFlowController,
   isAskBackOption,
@@ -71,7 +73,7 @@ describe('questionEchoFromState', () => {
   it('formats single, multi, note-only, and skip echoes accurately', () => {
     expect(questionEchoFromState(undefined)).toBeUndefined();
 
-    const ctrl = new QuestionFlowController<DummyFlow>();
+    const ctrl = new QuestionFlowController<DummyFlow>({ questionKernel: new QuestionKernelController() });
     ctrl.openQuestion('single', { multi: false, options: sampleOptions });
     expect(ctrl.echo('single')).toBeUndefined();
 
@@ -108,7 +110,7 @@ describe('questionEchoFromState', () => {
 describe('QuestionFlowController', () => {
   it('handles standalone answers idempotently and avoids double-emission on settle', () => {
     const events: EngineEvent[] = [];
-    const ctrl = new QuestionFlowController<DummyFlow>({ emit: (ev) => events.push(ev) });
+    const ctrl = new QuestionFlowController<DummyFlow>({ questionKernel: new QuestionKernelController(), emit: (ev) => events.push(ev) });
 
     ctrl.openQuestion('q-1', { multi: false, options: sampleOptions, turnId: 1 });
     expect(ctrl.answerPending('q-1', { selected: ['opt-a'] })).toBe(true);
@@ -134,7 +136,7 @@ describe('QuestionFlowController', () => {
 
   it('manages flows, atomic openStep registration, step isolation, and finishFlow', () => {
     const events: EngineEvent[] = [];
-    const ctrl = new QuestionFlowController<DummyFlow>({ emit: (ev) => events.push(ev) });
+    const ctrl = new QuestionFlowController<DummyFlow>({ questionKernel: new QuestionKernelController(), emit: (ev) => events.push(ev) });
     const flowA: DummyFlow = { id: 'flow-a', answers: {} };
     const flowB: DummyFlow = { id: 'flow-b', answers: {} };
 
@@ -176,6 +178,7 @@ describe('QuestionFlowController', () => {
     expect(ctrl.getStepIdsForFlow('flow-a')).toEqual([]);
     expect(ctrl.pendingStep('req-a0')).toBeUndefined();
     expect(events).toEqual([{ type: 'permission.resolved', requestId: 'req-a0' }]);
+    expect(readInteractionResolution(events[0])).toBe('local-cancel');
 
     expect(ctrl.hasFlow('flow-b')).toBe(true);
     expect(ctrl.clearFlowSteps('flow-b')).toBe(1);
@@ -185,7 +188,7 @@ describe('QuestionFlowController', () => {
 
   it('supports handleBack at idx > 0, no-ops at idx 0, and allows reopening previous step', () => {
     const events: EngineEvent[] = [];
-    const ctrl = new QuestionFlowController<DummyFlow>({ emit: (ev) => events.push(ev) });
+    const ctrl = new QuestionFlowController<DummyFlow>({ questionKernel: new QuestionKernelController(), emit: (ev) => events.push(ev) });
     const flow: DummyFlow = { id: 'flow-1', answers: {} };
     ctrl.beginFlow('flow-1', flow);
 
@@ -204,6 +207,8 @@ describe('QuestionFlowController', () => {
     expect(backRes?.settled.outcome).toBe('cancelled');
     expect(ctrl.pendingStep('f1#q1')).toBeUndefined();
     expect(events).toEqual([{ type: 'permission.resolved', requestId: 'f1#q1' }]);
+    // 返回上一题是合法导航：手工 emit 的事件必须带来源，G1 不得当静默丢卡。
+    expect(readInteractionResolution(events[0])).toBe('navigation');
 
     expect(ctrl.handleBack('f1#q1')).toBeUndefined();
 
@@ -222,7 +227,7 @@ describe('QuestionFlowController', () => {
   });
 
   it('carries back pending answer only when strictly one pending card matches flow', () => {
-    const ctrl = new QuestionFlowController<DummyFlow>();
+    const ctrl = new QuestionFlowController<DummyFlow>({ questionKernel: new QuestionKernelController() });
     const flow: DummyFlow = { id: 'f1', answers: {} };
     ctrl.beginFlow('f1', flow);
 
@@ -239,7 +244,7 @@ describe('QuestionFlowController', () => {
 
   it('settleOpen handles pre-answered cards, skips, unanswered cards, turn filters, and clear()', () => {
     const events: EngineEvent[] = [];
-    const ctrl = new QuestionFlowController<DummyFlow>({ emit: (ev) => events.push(ev) });
+    const ctrl = new QuestionFlowController<DummyFlow>({ questionKernel: new QuestionKernelController(), emit: (ev) => events.push(ev) });
     const flow1: DummyFlow = { id: 'flow-1', answers: {} };
     const flow2: DummyFlow = { id: 'flow-2', answers: {} };
     ctrl.beginFlow('flow-1', flow1);
@@ -272,18 +277,106 @@ describe('QuestionFlowController', () => {
     expect(ctrl.hasFlow('flow-2')).toBe(true);
     expect(ctrl.pendingCount()).toBe(1);
     expect(events).toEqual([
-      { type: 'permission.resolved', requestId: 't1-answered', optionId: 'opt-a', note: 'keep me' },
-      { type: 'permission.resolved', requestId: 't1-skip', optionId: 'skip' },
+      { type: 'permission.resolved', requestId: 't1-answered' },
+      { type: 'permission.resolved', requestId: 't1-skip' },
       { type: 'permission.resolved', requestId: 't1-open' },
     ]);
+    // cancel / dispose 是本地收口：门面手工 emit 必须标 local-cancel。
+    for (const event of events) expect(readInteractionResolution(event)).toBe('local-cancel');
 
-    const settledT2 = ctrl.settleOpen('dispose', { clearFlows: false });
+    const settledT2 = ctrl.settleOpen('dispose', { clearFlows: false, emitResolved: true });
     expect(settledT2.map((s) => s.requestId)).toEqual(['t2-open']);
     expect(ctrl.hasFlow('flow-2')).toBe(true);
     expect(ctrl.pendingCount()).toBe(0);
+    // dispose 与 cancel 同属本地收口：裸 resolved 必须带 local-cancel 来源。
+    expect(readInteractionResolution(events.at(-1))).toBe('local-cancel');
 
     ctrl.clear();
     expect(ctrl.flowCount).toBe(0);
     expect(ctrl.snapshot()).toEqual([]);
+  });
+
+  it('手工 emit 来源映射：本地 turn-end / error 不冒充权威收口，answered 带答案时为 answered', () => {
+    for (const reason of ['turn-end', 'error'] as const) {
+      const events: EngineEvent[] = [];
+      const ctrl = new QuestionFlowController<DummyFlow>({
+        questionKernel: new QuestionKernelController(),
+        emit: (ev) => events.push(ev),
+      });
+      ctrl.openQuestion('q-turn', { multi: false, options: sampleOptions });
+      ctrl.settleOpen(reason, { emitResolved: true });
+      expect(readInteractionResolution(events[0]), reason).toBeUndefined();
+    }
+
+    const events: EngineEvent[] = [];
+    const ctrl = new QuestionFlowController<DummyFlow>({
+      questionKernel: new QuestionKernelController(),
+      emit: (ev) => events.push(ev),
+    });
+    ctrl.openQuestion('q-answer', { multi: false, options: sampleOptions });
+    ctrl.answerPending('q-answer', { selected: ['opt-a'] });
+    ctrl.settle('q-answer', 'answered', { emitResolved: true });
+    expect(readInteractionResolution(events[0])).toBe('answered');
+  });
+
+  it('injected K6 is the single ledger: openedAt mapping, no replay reopen, handleBack marks legitimate reopen', () => {
+    const kernel = new QuestionKernelController(
+      { authority: 'interaction-channel', flow: 'multi-step-form', settleOpenOnTurnEnd: true },
+      undefined,
+      { clock: { now: () => 1234 } },
+    );
+    const ctrl = new QuestionFlowController<DummyFlow>({ questionKernel: kernel });
+    const flow: DummyFlow = { id: 'flow-1', answers: {} };
+    ctrl.beginFlow('flow-1', flow);
+
+    const first = ctrl.openStep('f1#0', 'flow-1', flow, 0, { options: sampleOptions, turnId: 1 });
+    expect(first.openedAt).toBe(1234);
+    expect(first.reopened).toBeUndefined();
+    expect(kernel.pendingCount()).toBe(1);
+
+    ctrl.recordAnswer('f1#0', { selected: ['opt-a'] });
+    expect(kernel.getQuestion('f1#0')?.status).toBe('settled');
+    expect(ctrl.getQuestion('f1#0')?.answer?.selected).toEqual(['opt-a']);
+
+    // 普通重放（无 reopen）绝不复活已答卡：门面返回 settled，K6 保留答案与 openedAt。
+    const replay = ctrl.openStep('f1#0', 'flow-1', flow, 0, { options: sampleOptions, turnId: 1 });
+    expect(replay.status).toBe('settled');
+    expect(replay.reopened).toBeUndefined();
+    expect(kernel.getQuestion('f1#0')?.answer?.selected).toEqual(['opt-a']);
+    expect(kernel.getQuestion('f1#0')?.openedAtMs).toBe(1234);
+
+    ctrl.openStep('f1#1', 'flow-1', flow, 1, { options: sampleOptions, turnId: 1 });
+    const back = ctrl.handleBack('f1#1');
+    expect(back?.prevIdx).toBe(0);
+
+    // handleBack 后重出上一题 = 显式 reopen（新代、清答案）。
+    const reopenedFirst = ctrl.openStep('f1#0', 'flow-1', flow, 0, { options: sampleOptions, turnId: 1 });
+    expect(reopenedFirst.status).toBe('pending');
+    expect(reopenedFirst.reopened).toBe(true);
+    expect(kernel.getQuestion('f1#0')?.answer).toBeUndefined();
+
+    // 改答后继续下一题：被 back 收掉的 f1#1 也属于同一次合法导航。
+    ctrl.recordAnswer('f1#0', { selected: ['opt-b'] });
+    const reopenedSecond = ctrl.openStep('f1#1', 'flow-1', flow, 1, { options: sampleOptions, turnId: 1 });
+    expect(reopenedSecond.status).toBe('pending');
+    expect(reopenedSecond.reopened).toBe(true);
+  });
+
+  it('clears back markers when a flow is pruned so a later replay cannot reopen', () => {
+    const kernel = new QuestionKernelController({ flow: 'multi-step-form', settleOpenOnTurnEnd: true });
+    const ctrl = new QuestionFlowController<DummyFlow>({ questionKernel: kernel });
+    const flow: DummyFlow = { id: 'flow-prune', answers: {} };
+    ctrl.beginFlow('flow-prune', flow);
+    ctrl.openStep('p#0', 'flow-prune', flow, 0, { options: sampleOptions });
+    ctrl.recordAnswer('p#0', { selected: ['opt-a'] });
+    ctrl.openStep('p#1', 'flow-prune', flow, 1, { options: sampleOptions });
+    ctrl.handleBack('p#1');
+    ctrl.settleOpen('cancel', { clearFlows: true });
+    expect(ctrl.hasFlow('flow-prune')).toBe(false);
+
+    const replay = ctrl.openStep('p#0', 'flow-prune', flow, 0, { options: sampleOptions });
+    expect(replay.status).toBe('settled');
+    expect(replay.reopened).toBeUndefined();
+    expect(kernel.getQuestion('p#0')?.status).toBe('settled');
   });
 });

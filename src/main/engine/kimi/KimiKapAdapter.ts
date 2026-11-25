@@ -45,6 +45,7 @@ import type {
   Towerable,
 } from '../EngineAdapter';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
+import { isBlockingInteraction } from '@shared/interactionPolicy';
 import { AskFreeTextUnsupportedError } from '../askFreeTextError';
 import type { BackgroundLedger } from '../backgroundLedger';
 import type { ToolCardController } from '../lifecycle/toolCardController';
@@ -52,77 +53,16 @@ import {
   EngineSessionPipeline,
   TurnLifecycleKernel,
   TurnSettlementController,
-  createAuthoritativeKernelModes,
-  defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
-  type ProtocolProfile,
   type ResolvedProtocolProfile,
 } from '../ir';
+import { DEFAULT_KIMI_FALLBACK_PROFILE } from '../plugins/kimi.plugin';
 import { kapRecord } from './dialect/wireParse';
 
-export const DEFAULT_KIMI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createAuthoritativeKernelModes(),
-  background: {
-    keyed: true,
-    pendingChannel: true,
-    pendingTtlMs: 30_000,
-    retiredMax: 64,
-    underflowPolicy: 'compensate',
-    survivableAcrossTurnKinds: ['subagent', 'shell', 'other'],
-    scenarioLifecycle: 'spontaneous-two-turn',
-  },
-  turnSettlement: {
-    supportsSpontaneousTurns: true,
-    spontaneousStopReason: 'background',
-    continuationFlagMode: 'spontaneous',
-    supportsNoOpReplayGuard: true,
-    watchdogKillStopReason: 'cancelled',
-    settleOpenQuestionsOnTurnEnd: true,
-  },
-  usage: {
-    accountingSource: 'step-snapshot',
-    rawInputIncludesCache: false,
-    foldSubagentIntoParent: true,
-    allowApproxFallback: false,
-    contextResetOnCompaction: true,
-  },
-  compaction: {
-    mode: 'rest-async',
-    autoTriggersSpontaneousTurn: true,
-    noopMeansCancel: true,
-    requiresProjectionRefreshAfter: false,
-    openCardMode: 'patch',
-    settleCardMode: 'snapshot',
-    allowStandaloneCompleted: false,
-    ignoreStartedDuringActiveTurn: true,
-  },
-  retry: {
-    ownership: 'engine-frames',
-    maxEngineAttempts: 5,
-    supportsCancelRetry: false,
-    retryableStopReasons: ['error'],
-    emitsRetryFrames: true,
-    noticeMode: 'first-per-chain',
-    settleOpenOnTurnEnd: false,
-    defaultMaxAttempts: 5,
-  },
-  question: {
-    flow: 'multi-step-form',
-    settleOpenOnTurnEnd: true,
-    supportsBackNavigation: true,
-    defaultSkipOptionId: 'skip',
-    emitResolvedOnSettleOpen: false,
-    clearFlowsOnSettleOpen: true,
-  },
-  subagentCard: {
-    cardMode: 'patch',
-    closeDebounceMs: 0,
-    splitCardsSupported: false,
-    emitCancelOnInterrupt: true,
-  },
-});
-import { QuestionFlowController, questionAnswerInputFrom } from '../lifecycle/questionFlowController';
+export { DEFAULT_KIMI_FALLBACK_PROFILE } from '../plugins/kimi.plugin';
+
+import { QuestionFlowController, questionAnswerInputFrom, questionResolvedEventFromState, type QuestionState } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
@@ -144,6 +84,7 @@ import {
   mapStopReason,
   type KapAuditSummary,
   type KapContextUpdateInput,
+  type KapInteractionTerminalSource,
   type KapLeafLogger,
   type KapPendingTaskFrame,
 } from './kapCommon';
@@ -195,6 +136,10 @@ interface QuestionFlow {
   qid: string;
   items: Json[];
   answers: Record<string, KapQuestionAnswer>;
+  /** interaction 帧的 agent_id（协议必填；缺省按 main）。 */
+  agentId: string;
+  toolCallId?: string;
+  turnId?: number;
 }
 
 /** `QuestionFlowController` ↔ `KapInteractionLifecycle` 的薄适配壳。 */
@@ -347,6 +292,14 @@ export class KimiKapAdapter
   private readonly pendingApprovals = new Set<string>();
   /** plan_review 的本地 optionId → 引擎原始 label（selected_label 回传用）。 */
   private readonly planOptionLabels = new Map<string, Map<string, string>>();
+  /** 工具 failed/interrupted 触发的权威对账去重键（`gen:interactionId`，有界）。 */
+  private readonly reconcileTriggered = new Set<string>();
+  /** 失败工具先于 pending 到达：本地无卡时暂存，待卡到达后再补触发（有界）。 */
+  private readonly reconcileNeeded = new Set<string>();
+  /** 已派发但尚未成功完成的对账去重键（失败/超时后释放，允许下次重试，有界）。 */
+  private readonly reconcilePending = new Set<string>();
+  /** 交互卡所属 agent（出卡时记录；对账查询域闭合用，有界）。 */
+  readonly interactionAgentIds = new Map<string, string>();
   private static nextKernelSeq = 0;
 
   private readonly opts: KimiKapAdapterOptions;
@@ -355,8 +308,10 @@ export class KimiKapAdapter
   private readonly kernel: TurnLifecycleKernel;
   /** 工具卡状态控制器（由 `TurnLifecycleKernel` 持有）。 */
   private readonly toolCards: ToolCardController;
-  /** 待答问题流与子问题卡状态控制器（`QuestionFlowController` + `QuestionRegistry`）。 */
+  /** 待答问题流与子问题卡控制器（`QuestionFlowController` → pipeline 注入的 K6 单账）。 */
   private readonly questions: QuestionFlowController<QuestionFlow>;
+  /** 已成功 POST 确认作答的 interaction id（answered 来源保护）。 */
+  private readonly answeredInteractions = new Set<string>();
   /** 交互卡本地生命周期（收卡/终态清卡/30min 对账）。 */
   private readonly interactionLifecycle: KapInteractionLifecycle;
   /** interaction 应答编排（post/notice/audit/resolve 回调注入；同名 private shim 在下方）。 */
@@ -405,7 +360,8 @@ export class KimiKapAdapter
     this.toolCards = this.kernel.toolCards;
     this.turnSettlement = this.pipeline.settlement;
     this.questions = new QuestionFlowController<QuestionFlow>({
-      profile: this.pipeline.profile.question,
+      // K6 单一权威账：直接复用 pipeline 的提问内核，绝不再 private new 第二个。
+      questionKernel: this.pipeline.question,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.kernel.applyIntent({
@@ -420,13 +376,17 @@ export class KimiKapAdapter
       pendingApprovals: this.pendingApprovals,
       planOptionLabels: this.planOptionLabels,
       ...kapQuestionHost(this.questions),
+      hasBlockingQuestion: () => this.hasBlockingQuestion(),
       emitFrame: (frame) => this.kernel.applyIntent(frame),
-      markResolved: (id) => this.interactionIngress.markResolved(id),
+      markResolved: (id, source) => this.interactionIngress.markResolved(id, source),
       audit: (kind, summary) => this.audit(kind, summary),
       resumeWatchdog: () => this.turnWatchdog.resume(),
       busy: () => !!(this.active || this.bgTurn),
       agentIds: () => ['main', ...this.subagentEvents.subagents.keys()],
       sessionId: () => this.sessionId,
+      generation: () => this.wireGen,
+      isDisposed: () => this.disposed,
+      interactionAgentId: (id) => this.interactionAgentIds.get(id),
       api: (method, path) => this.api<Json>(method, path),
     });
     this.interactionResponder = new KapInteractionResponder({
@@ -434,7 +394,7 @@ export class KimiKapAdapter
       post: (path, body) => this.api('POST', path, body),
       notice: (text) => this.kernel.applyIntent({ kind: 'system.notice', turnId: -1, text }),
       audit: (kind, summary) => this.audit(kind, summary),
-      resolve: (id, answer) => this.resolveInteraction(id, answer),
+      resolve: (id, answer, source) => this.resolveInteraction(id, answer, source),
     });
     this.mode = opts.permissionMode ?? 'default';
     this.desiredMode = this.mode;
@@ -465,13 +425,14 @@ export class KimiKapAdapter
     });
     this.interactionIngress = new KapInteractionIngress({
       sessionId: () => this.sessionId,
+      generation: () => this.wireGen,
       log: leafLog,
       audit,
       notice,
       requestReplay: () => this.wsClient.requestPendingInteractions(),
       surfaceApproval: (item) => this.surfaceApproval({ ...item }),
       adoptQuestion: (item) => this.adoptQuestion({ ...item }),
-      resolveInteraction: (id) => this.resolveInteraction(id),
+      resolveInteraction: (id, source) => this.resolveInteraction(id, undefined, source),
       reconcile: () => this.reconcileInteractions(),
       onExpired: (ids) => {
         this.audit('interaction-expired', { count: ids.length });
@@ -486,7 +447,8 @@ export class KimiKapAdapter
       notice,
       audit,
       sessionId: () => this.sessionId,
-      resolveInteraction: (id) => this.resolveInteraction(id),
+      noteDetachedQuestion: (toolCallId, interactionId) => this.noteDetachedQuestion(toolCallId, interactionId),
+      requestInteractionReconcile: (interactionId) => this.requestInteractionReconcile(interactionId),
       log: leafLog,
       bindTranscriptTurn: (agentId, wireTurnId, promptId, turnOrdinal) =>
         this.bindTranscriptTurn(agentId, wireTurnId, promptId, turnOrdinal),
@@ -545,6 +507,11 @@ export class KimiKapAdapter
     });
     this.eventStream = new KapEventStream(
       {
+        applyDecodeResult: (result) => this.applyDecodeResult(result),
+        settleQuestionsOnTurnEnd: (opts) => {
+          const res = this.pipeline.settleQuestionsOnTurnEnd(opts);
+          this.reconcileSettledQuestions(res.settled);
+        },
         emitModels: (current) => this.emitModels(current),
         syncModeFromEngine: (reported) => this.syncModeFromEngine(reported),
         requestPendingInteractions: () => this.wsClient.requestPendingInteractions(),
@@ -632,6 +599,11 @@ export class KimiKapAdapter
           this.transcriptIngress.resetAll();
           this.interactionIngress.resetAll();
           this.questions.clear();
+          this.reconcileTriggered.clear();
+          this.reconcileNeeded.clear();
+          this.reconcilePending.clear();
+          this.interactionAgentIds.clear();
+          this.answeredInteractions.clear();
           this.subagentEvents.drainLedgerForGeneration();
           this.subagentEvents.cancelOpenSubagentCards();
           this.subagentEvents.pendingTaskFrames.clear();
@@ -665,8 +637,13 @@ export class KimiKapAdapter
     // 新一代引擎的 toolCallId 空间与旧代无关：工具卡状态机随 spawn 作废（同 claude）。
     this.toolCards.clear();
     // 提问卡 / flow 同样按代作废：旧代 requestId 不会再有事件能收卡，残留的
-    // pending 会让新一轮的 id 复用串到旧答案（QuestionRegistry 的跨代不串）。
+    // pending 会让新一轮的 id 复用串到旧答案（K6 的跨代不串）。
     this.questions.clear();
+    this.reconcileTriggered.clear();
+    this.reconcileNeeded.clear();
+    this.reconcilePending.clear();
+    this.interactionAgentIds.clear();
+    this.answeredInteractions.clear();
     this.startTranscriptTick();
     this.kernel.setStatus('starting');
     this.server = await this.opts.host.ensure();
@@ -812,9 +789,11 @@ export class KimiKapAdapter
 
   async dispose(): Promise<void> {
     this.disposed = true;
-    // 销毁后不再有任何出口能收卡：未答问题必须在最外层显式结清（不悬空），
-    // 已答卡按答案结算（答案不因 dispose 丢失）。
-    this.questions.settleOpen('dispose');
+    this.answeredInteractions.clear();
+    this.reconcileTriggered.clear();
+    this.reconcileNeeded.clear();
+    this.reconcilePending.clear();
+    this.interactionAgentIds.clear();
     this.wsClient.stopTranscriptTick();
     this.subscriptions.dispose();
     this.interactionIngress.dispose();
@@ -841,6 +820,8 @@ export class KimiKapAdapter
       }
     }
     this.pipeline.dispose({ settleOpenTurn: false, sweepReason: false });
+    // pipeline.dispose 已统一结清；随后清本地 flow/step 视图，避免下一轮/测试看到残影。
+    this.questions.clear();
     this.turnWatchdog.disarm();
     this.wsClient.closeSocket();
   }
@@ -944,6 +925,7 @@ export class KimiKapAdapter
     // 丢帧时用户不必等到下一次 60s 心跳才自愈（每次只是一条轻量 GET）。
     const watchdog = setInterval(() => void this.reconcileActivePrompt().catch(() => undefined), 15_000);
     watchdog.unref?.();
+    let promptStopReason: string | undefined;
     try {
       const body: Json = { content: await this.buildContent(text, attachments) };
       if (effort) body.thinking = effort;
@@ -955,8 +937,10 @@ export class KimiKapAdapter
       this.flushPendingCancel();
 
       const reason = await done;
+      promptStopReason = mapStopReason(reason);
       this.emitActivePromptEnded(localTurn, reason, started);
     } catch (err) {
+      promptStopReason = 'error';
       this.emitApiError(err, localTurn);
       if (!this.kernel.isDisposed()) {
         this.turnSettlement.submit({
@@ -973,9 +957,9 @@ export class KimiKapAdapter
       clearInterval(watchdog);
       this.turnWatchdog.disarm();
       this.active = undefined;
-      // 回合终态出口：仍 pending 的提问卡已不可能再作答 —— 显式结清为 skipped
-      // （已答的按答案结算），绝不把 pending 留给下一回合。
-      this.questions.settleOpen('turn-end');
+      // 回合终态出口统一走 pipeline：正常 end_turn/background 只收口回合级前台卡，
+      // 后台会话级提问跨回合存活；取消/错误全清。宿主只补 tombstone。
+      this.finalizeQuestionsOnTurnEnd(promptStopReason, localTurn);
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
       if (!this.disposed && !this.bgTurn && this.compactTurn === undefined && !this.terminatedByEngine) {
@@ -1025,14 +1009,8 @@ export class KimiKapAdapter
   }
 
   async cancel(): Promise<void> {
-    // 先取消挂起的审批/提问 — abort 只停回合，不撤销 pending 交互的话，
-    // 引擎可能继续等审批、回合迟迟不收尾（实测「停止无效」的主要形态之一）。
-    for (const requestId of [...this.pendingApprovals]) {
-      this.respondApproval(requestId, {});
-    }
-    for (const flow of [...this.questions.flowValues()]) {
-      this.respondQuestion(flow, buildQuestionBody({ dismissed: true }));
-    }
+    // 显式停止**不得**伪造用户作答或擅自 dismiss：不向 interaction 发任何 POST，
+    // 只做本地裸收卡（local-cancel）+ 既有 turn abort/cancel。
     this.cancelAllInteractions();
     if (this.active) {
       // skill 激活回合无 prompt id — 用会话级 cancel；40903 = 已结束（幂等）静默。
@@ -1311,6 +1289,7 @@ export class KimiKapAdapter
     // 间隔同 prompt() 的 15s（对齐移动端停止确认窗口）。
     const watchdog = setInterval(() => void this.reconcileActivePrompt().catch(() => undefined), 15_000);
     watchdog.unref?.();
+    let skillStopReason: string | undefined;
     try {
       await this.api(
         'POST',
@@ -1321,10 +1300,12 @@ export class KimiKapAdapter
       // 会话状态查询才有判据意义（见 ActivePrompt.submitDone）。
       if (this.active?.localTurn === localTurn) this.active.submitDone = true;
       const reason = await done;
+      skillStopReason = mapStopReason(reason);
       this.emitActivePromptEnded(localTurn, reason, started);
     } catch (err) {
       // 刻意不重试 :activate：recordActivation 在 loop.submit 前已派发/持久化
       // SkillActivated，重试会留下重复激活标记与遥测。占用错误只做显性化。
+      skillStopReason = 'error';
       this.emitApiError(err, localTurn);
       if (!this.kernel.isDisposed()) {
         this.turnSettlement.submit({
@@ -1340,8 +1321,8 @@ export class KimiKapAdapter
     } finally {
       clearInterval(watchdog);
       this.active = undefined;
-      // 同 prompt()：skill 回合的终态出口也必须显式结清提问卡。
-      this.questions.settleOpen('turn-end');
+      // 同 prompt()：skill 回合的终态出口统一走 pipeline。
+      this.finalizeQuestionsOnTurnEnd(skillStopReason, localTurn);
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
       if (!this.disposed && !this.bgTurn && this.compactTurn === undefined && !this.terminatedByEngine) {
@@ -1435,7 +1416,7 @@ export class KimiKapAdapter
       this.respondApproval(requestId, { optionId, note, selectedLabel });
       return;
     }
-    // 提问卡：待答状态、步序与作答统一由 QuestionFlowController（底层 QuestionRegistry）维护。
+    // 提问卡：待答状态、步序与作答统一由 QuestionFlowController（底层注入的 K6）维护。
     const step = this.questions.pendingStep(requestId);
     // 已结清/未知的迟到作答幂等丢弃：POST 不重复发、答案不回退（契约 521）。
     if (step === undefined) return;
@@ -1491,8 +1472,17 @@ export class KimiKapAdapter
    * 先把仍 pending 的提问卡结清并回带答案，保留 flows 供下方 cancelAll() 补记 markResolved 并清空。
    */
   private cancelAllInteractions(): void {
-    this.questions.settleOpen('cancel', { emitResolved: true, clearFlows: false });
+    // 逐 settled 发**裸** permission.resolved：不带 registry 里的本地 optionId/note
+    // （取消不是作答，绝不能把未确认答案当成 answered 定格）。
+    this.questions.settleOpen('cancel', {
+      emitResolved: (state) => {
+        this.kernel.applyIntent(questionResolvedEventFromState(state));
+      },
+      clearFlows: false,
+    });
     this.interactionLifecycle.cancelAll();
+    this.interactionAgentIds.clear();
+    this.answeredInteractions.clear();
   }
 
   private surfaceApproval(item: Json): void {
@@ -1500,6 +1490,8 @@ export class KimiKapAdapter
     const requestId = String(item.approval_id ?? '');
     if (!requestId || this.pendingApprovals.has(requestId)) return;
     this.pendingApprovals.add(requestId);
+    this.rememberInteractionAgent(requestId, this.agentIdOf(item.agentId));
+    this.flushReconcileNeeded(requestId);
     const toolName = String(item.tool_name ?? L('工具', 'tool'));
     const action = item.action == null ? '' : String(item.action);
     // tool_input_display 是结构化 display 块（非纯文本）— 按 kind 摘要，
@@ -1550,6 +1542,8 @@ export class KimiKapAdapter
           { optionId: 'approve_session', name: L('本会话总是允许', 'Always allow in this session'), kind: 'allow_always' },
           { optionId: 'reject', name: L('拒绝', 'Reject'), kind: 'reject_once' },
         ];
+    this.kernel.setStatus('awaiting');
+    this.turnWatchdog.pause();
     this.kernel.applyIntent({
       kind: 'permission.request',
       turnId: this.currentTurn(),
@@ -1562,8 +1556,109 @@ export class KimiKapAdapter
       toolCallId: item.tool_call_id == null ? undefined : String(item.tool_call_id),
       options,
     });
-    this.kernel.setStatus('awaiting');
-    this.turnWatchdog.pause();
+  }
+
+  private hasBlockingQuestion(): boolean {
+    const kernel = this.pipeline.question;
+    for (const requestId of kernel.pendingIds()) {
+      if (isBlockingInteraction(kernel.getQuestion(requestId))) return true;
+    }
+    return false;
+  }
+
+  /** 提问/审批共用状态口径：阻塞 → awaiting + 暂停看门狗；从阻塞升级为非阻塞 →
+   *  恢复看门狗并拉回 running/idle。首次后台卡不额外发状态帧。 */
+  private syncQuestionInteractionState(
+    intent?: { background?: boolean; blocking?: boolean; persistence?: 'turn' | 'session' },
+    transitionedToNonBlocking = false,
+  ): void {
+    const intentBlocking = intent === undefined ? false : isBlockingInteraction(intent);
+    if (intentBlocking || this.pendingApprovals.size > 0 || this.hasBlockingQuestion()) {
+      this.kernel.setStatus('awaiting');
+      this.turnWatchdog.pause();
+      return;
+    }
+    if (!transitionedToNonBlocking) return;
+    this.turnWatchdog.resume();
+    this.kernel.setStatus(this.active || this.bgTurn ? 'running' : 'idle');
+  }
+
+  /** 每次实际结算后立即清理本地镜像与 tombstone；重复结算保持幂等。 */
+  private reconcileSettledQuestions(settled: readonly { requestId: string }[]): void {
+    if (settled.length === 0) return;
+    const touched = settled.map((record) => record.requestId);
+    this.questions.dropSettledSteps(touched);
+    const flowIds = new Set<string>();
+    for (const requestId of touched) {
+      const record = this.pipeline.question.getQuestion(requestId);
+      if (record?.flowId !== undefined && record.status === 'settled') flowIds.add(record.flowId);
+    }
+    for (const qid of flowIds) {
+      if (this.questions.getStepIdsForFlow(qid).length > 0) continue;
+      const confirmedAnswered = this.answeredInteractions.delete(qid);
+      if (!confirmedAnswered) this.interactionIngress.markResolved(qid, 'local-cancel');
+      this.interactionAgentIds.delete(qid);
+      this.questions.deleteFlow(qid);
+    }
+  }
+
+  /** 统一解码入口：pipeline 自动结清的提问也必须即时清理，不能等待活跃 prompt 的 finally。 */
+  private applyDecodeResult(result: Parameters<EngineSessionPipeline['applyDecodeResult']>[0]): void {
+    const before = new Set(this.pipeline.question.pendingIds());
+    this.pipeline.applyDecodeResult(result);
+    const settled = [...before].filter(
+      (requestId) => this.pipeline.question.getQuestion(requestId)?.status === 'settled',
+    );
+    this.reconcileSettledQuestions(settled.map((requestId) => ({ requestId })));
+  }
+
+  /** 活跃 prompt 的终态出口与自发回合共用同一结算和即时清理。 */
+  private finalizeQuestionsOnTurnEnd(
+    stopReason: string | undefined,
+    turnId: number,
+  ): void {
+    const res = this.pipeline.settleQuestionsOnTurnEnd({
+      stopReason: stopReason ?? 'cancelled',
+      turnId,
+      ...(stopReason === 'cancelled' || stopReason === undefined ? { userStopped: true } : {}),
+    });
+    this.reconcileSettledQuestions(res.settled);
+  }
+
+  /**
+   * 工具调用声明的 detached（后台非阻塞）：元信息与升级全部交给 K6。
+   * tool_call 或 interaction 任意先到都成立；已 settled 的卡绝不被升级复活。
+   */
+  private noteDetachedQuestion(toolCallId: string, interactionId?: string): void {
+    const blockingFlowIds = new Set<string>();
+    for (const requestId of this.pipeline.question.pendingIds()) {
+      const record = this.pipeline.question.getQuestion(requestId);
+      if (record?.flowId !== undefined && isBlockingInteraction(record)) {
+        blockingFlowIds.add(record.flowId);
+      }
+    }
+    const res = this.pipeline.question.submit({
+      kind: 'question.control',
+      op: 'upgrade-detached',
+      ...(toolCallId.length > 0 ? { toolCallId } : {}),
+      ...(interactionId !== undefined && interactionId.length > 0 ? { flowId: interactionId } : {}),
+    });
+    if (res.upgraded.length === 0) return;
+    const flowIds = new Set<string>();
+    for (const record of res.upgraded) {
+      if (record.flowId !== undefined) flowIds.add(record.flowId);
+    }
+    for (const qid of flowIds) {
+      const flow = this.questions.getFlow(qid);
+      if (flow === undefined) continue;
+      if (flow.toolCallId === undefined && toolCallId.length > 0) flow.toolCallId = toolCallId;
+      for (const requestId of this.questions.getStepIdsForFlow(qid)) {
+        const step = this.questions.pendingStep(requestId);
+        if (step !== undefined) {
+          this.surfaceQuestionStep(flow, step.idx, blockingFlowIds.has(qid));
+        }
+      }
+    }
   }
 
   /** 单个提问项 → 逐问出卡。REST 列表项与 `event.question.requested` 的载荷同形
@@ -1573,16 +1668,29 @@ export class KimiKapAdapter
     if (this.terminatedByEngine) return;
     const qid = String(item.question_id ?? '');
     if (!qid.trim() || this.questions.hasFlow(qid)) return;
+    // 已收口的 flow 被服务端重放：K6 拒绝重开（无显式 reopen），宿主也不得再造卡。
+    if (this.pipeline.question.getQuestion(`${qid}#0`)?.status === 'settled') return;
     const items = Array.isArray(item.questions) ? (item.questions as Json[]) : [];
     if (items.length === 0) return;
-    const flow: QuestionFlow = { qid, items, answers: {} };
+    const toolCallId =
+      typeof item.tool_call_id === 'string' && item.tool_call_id.length > 0 ? item.tool_call_id : undefined;
+    const agentId = this.agentIdOf(item.agent_id);
+    const flow: QuestionFlow = {
+      qid,
+      items,
+      answers: {},
+      agentId,
+      turnId: this.currentTurn(),
+      ...(toolCallId ? { toolCallId } : {}),
+    };
     this.questions.beginFlow(qid, flow);
+    this.rememberInteractionAgent(qid, agentId);
     this.surfaceQuestionStep(flow, 0);
+    // 步骤卡入 registry 后本地才算「有卡」，此时补触发失败工具暂存的对账。
+    this.flushReconcileNeeded(qid);
   }
 
-  /** 逐问出卡：子问题 idx → 一张 ask_user 卡（多问时标题带 (n/N) 进度）。 */
-  private surfaceQuestionStep(flow: QuestionFlow, idx: number): void {
-    if (this.terminatedByEngine) return;
+  private questionStepView(flow: QuestionFlow, idx: number) {
     const item = flow.items[idx] ?? {};
     const requestId = `${flow.qid}#${idx}`;
     const rawOpts = Array.isArray(item.options) ? item.options : [];
@@ -1600,30 +1708,71 @@ export class KimiKapAdapter
     const detail = [item.header, item.body]
       .filter((x): x is string => typeof x === 'string' && !!x.trim())
       .join('\n\n');
-    // 开卡即入 registry：待答状态单一真源，作答/收卡/终态结清都落在它上面。
-    // 「回上一题」重开同一 requestId 时 open 走新代（清旧答案），不会串答。
-    this.questions.openStep(requestId, flow.qid, flow, idx, {
-      multi: item.multi_select === true,
-      options,
-      ...(detail ? { header: detail } : {}),
-      turnId: this.currentTurn(),
-    });
-    this.kernel.applyIntent({
-      kind: 'permission.request',
-      turnId: this.currentTurn(),
+    return {
       requestId,
+      item,
+      options,
+      detail,
+      prefix,
+      turnId: flow.turnId ?? this.currentTurn(),
+    };
+  }
+
+  private buildQuestionIntent(
+    flow: QuestionFlow,
+    idx: number,
+    view: ReturnType<KimiKapAdapter['questionStepView']>,
+    opened: QuestionState,
+    reopen: boolean,
+  ) {
+    const background = opened.background === true;
+    const toolCallId = opened.toolCallId ?? flow.toolCallId;
+    return {
+      kind: 'permission.request' as const,
+      turnId: view.turnId,
+      requestId: view.requestId,
       isQuestion: true,
       // 多选题（multi_select）标记给渲染层：出复选卡，确认回 optionId 数组。
-      multiSelect: item.multi_select === true,
+      multiSelect: view.item.multi_select === true,
       // 多问流程第 2 题起可回上一题（前端出回切按钮，应答 __back__）。
       canBack: idx > 0,
-      allowFreeText: item.allow_other !== false,
-      title: `${prefix}${String(item.question ?? L('模型提问', 'Model question'))}`,
-      body: detail || undefined,
-      options,
+      allowFreeText: view.item.allow_other !== false,
+      ...(background ? { background: true } : {}),
+      blocking: opened.blocking,
+      persistence: opened.persistence,
+      // 普通 requested / 服务端重放一律省略；只有合法「返回上一题」才带 true。
+      ...(reopen ? { reopen: true } : {}),
+      // interaction.tool_call_id 的结构化关联：提问卡与派发它的 AskUserQuestion 工具卡
+      // 共用同一 toolCallId（观察器按它对齐 after-tool-end 检查点；UI 不依赖该字段）。
+      ...(toolCallId ? { toolCallId } : {}),
+      title: `${view.prefix}${String(view.item.question ?? L('模型提问', 'Model question'))}`,
+      body: view.detail || undefined,
+      options: view.options,
+    };
+  }
+
+  /** 逐问出卡：子问题 idx → 一张 ask_user 卡（多问时标题带 (n/N) 进度）。 */
+  private surfaceQuestionStep(flow: QuestionFlow, idx: number, upgradedFromBlocking = false): void {
+    if (this.terminatedByEngine) return;
+    const view = this.questionStepView(flow, idx);
+    const before = this.questions.getQuestion(view.requestId);
+    // 开卡即入 K6（唯一权威账）。已答卡的服务端重放返回 settled → 不再发卡。
+    const opened = this.questions.openStep(view.requestId, flow.qid, flow, idx, {
+      multi: view.item.multi_select === true,
+      options: view.options,
+      ...(view.detail ? { header: view.detail } : {}),
+      turnId: view.turnId,
+      ...(flow.toolCallId ? { toolCallId: flow.toolCallId } : {}),
     });
-    this.kernel.setStatus('awaiting');
-    this.turnWatchdog.pause();
+    if (opened.status !== 'pending') return;
+    const intent = this.buildQuestionIntent(flow, idx, view, opened, opened.reopened === true);
+    this.kernel.applyIntent(intent);
+    const upgradedToNonBlocking =
+      upgradedFromBlocking ||
+      (before !== undefined &&
+        isBlockingInteraction(before) &&
+        !isBlockingInteraction(intent));
+    this.syncQuestionInteractionState(intent, upgradedToNonBlocking);
   }
 
   // -------------------------------------------------- wire / v2 ingress
@@ -1656,16 +1805,81 @@ export class KimiKapAdapter
    * `carryBackAnswer` 补回去，生命周期叶子就不会发裸 `permission.resolved`，
    * 折叠层也就不会把已答卡落成「已跳过」（kimi `f3183b76`）。
    */
-  private resolveInteraction(interactionId: string, answer?: KapAnswerEcho): void {
-    this.interactionLifecycle.resolve(
-      interactionId,
-      answer ?? this.questions.carryBackAnswer(interactionId, `${interactionId}#`),
-    );
+  private resolveInteraction(
+    interactionId: string,
+    answer?: KapAnswerEcho,
+    source: KapInteractionTerminalSource = 'answered',
+  ): void {
+    // 只有成功 POST（answered）才允许从 registry 回带本地答案；权威 ended/对账缺席/
+    // 本地取消都没有「用户已成功作答」证据，裸收卡，绝不把未确认答案冒充作答。
+    const resolvedAnswer =
+      source === 'answered'
+        ? (answer ?? this.questions.carryBackAnswer(interactionId, `${interactionId}#`))
+        : undefined;
+    if (source === 'answered') this.answeredInteractions.add(interactionId);
+    this.interactionLifecycle.resolve(interactionId, resolvedAnswer, source);
+    this.interactionAgentIds.delete(interactionId);
   }
 
-  /** 30min 对账（实现见 kapInteractionResponder.reconcile）。 */
-  private reconcileInteractions(): void {
-    this.interactionLifecycle.reconcile();
+  /** 30min / 失败工具对账（实现见 kapInteractionResponder.reconcile）。 */
+  private reconcileInteractions(onSettled?: (ok: boolean) => void): boolean {
+    return this.interactionLifecycle.reconcile(onSettled);
+  }
+
+  /**
+   * 工具 failed/interrupted 触发的权威对账：服务端裁决 interaction 是否仍 pending。
+   * 同一代次同一 interaction 只触发一次；`gen:` 前缀让重连换代后重新获得对账机会。
+   */
+  private requestInteractionReconcile(interactionId: string): void {
+    if (this.disposed || interactionId.length === 0) return;
+    const key = `${this.wireGen}:${interactionId}`;
+    if (this.reconcileTriggered.has(key) || this.reconcilePending.has(key)) return;
+    // 本地还没有卡时不发请求，也**不消费**去重键：Order B（failed tool 先于
+    // interaction pending）要等卡片到达后再补触发，否则这次对账永远丢失。
+    const dispatched = this.reconcileInteractions((ok) => {
+      this.reconcilePending.delete(key);
+      // 只有成功完成有效对账才消费一次性去重键；HTTP/shape/timeout/未知 agent 失败
+      // 都释放，让下次失败帧/周期对账还能重试，而不是同代永久等 30min。
+      if (ok) this.rememberReconcileKey(this.reconcileTriggered, key);
+    });
+    if (dispatched) {
+      this.rememberReconcileKey(this.reconcilePending, key);
+      this.reconcileNeeded.delete(key);
+    } else {
+      this.rememberReconcileKey(this.reconcileNeeded, key);
+    }
+  }
+
+  private agentIdOf(raw: unknown): string {
+    return typeof raw === 'string' && raw.length > 0 ? raw : 'main';
+  }
+
+  private rememberInteractionAgent(interactionId: string, agentId: string): void {
+    this.interactionAgentIds.delete(interactionId);
+    this.interactionAgentIds.set(interactionId, agentId);
+    while (this.interactionAgentIds.size > 512) {
+      const oldest = this.interactionAgentIds.keys().next().value;
+      if (oldest === undefined) break;
+      this.interactionAgentIds.delete(oldest);
+    }
+  }
+
+  private rememberReconcileKey(set: Set<string>, key: string): void {
+    set.delete(key);
+    set.add(key);
+    while (set.size > 256) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
+
+  /** 卡片到达后补触发此前因「本地无卡」暂存的失败工具对账。 */
+  private flushReconcileNeeded(interactionId: string): void {
+    const key = `${this.wireGen}:${interactionId}`;
+    if (!this.reconcileNeeded.has(key)) return;
+    this.reconcileNeeded.delete(key);
+    this.requestInteractionReconcile(interactionId);
   }
 
   private startTranscriptTick(): void {

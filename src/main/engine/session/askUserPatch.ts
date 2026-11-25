@@ -2,6 +2,7 @@
  * askUserPatch — 原位落库 ask_user 卡片应答字段（answeredNote / answeredOptionId(s) / resolvedAt）。
  * 从 SessionManager.answerPermission 抽离，服务引擎直连与 xagent 路由双路径。
  */
+import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import type { UnifiedMessage } from '@shared/types';
 
 export function persistAskUserAnswer(
@@ -28,10 +29,10 @@ export function persistAskUserAnswer(
               answeredOptionId:
                 singleOption ??
                 (cleanNote
-                  ? m.answeredOptionId && m.answeredOptionId !== '__cancelled__'
+                  ? m.answeredOptionId && m.answeredOptionId !== CANCELLED_INTERACTION_OPTION_ID
                     ? m.answeredOptionId
                     : '__note__'
-                  : '__cancelled__'),
+                  : CANCELLED_INTERACTION_OPTION_ID),
               answeredOptionIds: Array.isArray(optionId) ? optionId : m.answeredOptionIds,
               resolvedAt: Date.now(),
             },

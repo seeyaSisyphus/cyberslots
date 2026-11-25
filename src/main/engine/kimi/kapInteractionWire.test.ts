@@ -102,9 +102,15 @@ describe('kapInteractionWire question 映射', () => {
       },
     ];
     const item = toQuestionItem(
-      frame({ kind: 'question', agent_id: 'sub-1', request: { questions, turn_id: 7 } }),
+      frame({ kind: 'question', agent_id: 'sub-1', tool_call_id: 'tool-ask-1', request: { questions, turn_id: 7 } }),
     );
-    expect(item).toEqual({ question_id: 'int-1', questions, agent_id: 'sub-1', turn_id: 7 });
+    expect(item).toEqual({
+      question_id: 'int-1',
+      questions,
+      agent_id: 'sub-1',
+      turn_id: 7,
+      tool_call_id: 'tool-ask-1',
+    });
     expect(item?.questions[0]?.id).toBe('q_0');
     expect(item?.questions[1]?.multi_select).toBe(true);
   });

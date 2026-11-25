@@ -5,7 +5,7 @@ import { sessionPolicyFor } from '@shared/sessionPolicy';
 import { OMP_BASE_EFFORTS } from '@shared/types';
 import { ompNativeCodec } from '../codec/ompCodec';
 import { forkOmpTranscript, readOmpCompaction } from '../compactionReaders';
-import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
+import { defineProtocolProfile, resolveProtocolProfile, type ProtocolProfile } from '../ir';
 import { resolveOmpResumeTarget, sameOmpSessionRef } from '../omp/resumeTarget';
 import { lastOmpVersionError, fetchOmpCatalogCached, resolveOmpCli } from '../ompShared/resolveOmp';
 import { parseOmpUpdateCheck } from '../engineCliUpdateParsers';
@@ -13,21 +13,32 @@ import { mergeSystemPrompt } from '../systemPromptSeed';
 import { defaultCwdResumeBlocked, ompConfigFilesFor } from './subagentHelpers';
 import type { MainEnginePlugin } from './types';
 
+/**
+ * OMP 协议 profile 的唯一真源。适配器构造兜底（`OmpAdapter` 的
+ * `DEFAULT_OMP_FALLBACK_PROFILE`）与本插件共用同一份定义 —— 两处各写一份会在
+ * 演进时悄悄分叉（适配器直跑测试与真实插件路径拿到不同内核参数）。
+ */
+export const DEFAULT_OMP_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
+  kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
+  background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', exemptTaskKinds: ['task'], perJobCeilingMs: 30 * 60_000, survivableAcrossTurnKinds: ['subagent', 'bash', 'eval'], scenarioLifecycle: 'spontaneous-two-turn' },
+  turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.omp, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false },
+  usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: true, contextResetOnCompaction: true },
+  compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: true, openCardMode: 'patch', settleCardMode: 'snapshot' },
+  retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: true, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'none', settleOpenOnTurnEnd: true, defaultMaxAttempts: 10, requireActiveOnEnd: true, emitsCancelOnAbort: true },
+  // `supportsBackNavigation` 是 K6 的「step-back 信号受理」闸门，不是 UI 能力位：
+  // OMP 的 ask 富帧 / HTML form 都按字段逐问出卡并由本端支持 `__back__`（回上一题），
+  // 故必须为 true；否则 K6 忽略 step-back，旧卡仍是 pending，重开拿不到 reopened=true。
+  // flow 同理：一次 ask/form 可含多问（q0/q1…），真实形态是 multi-step-form。
+  question: { authority: 'tool-lifecycle', flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: true, clearFlowsOnSettleOpen: false },
+  subagentCard: { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: true },
+});
+
 export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
   id: 'omp',
   tier: ENGINE_TIER.omp,
   capability: ENGINE_CAPABILITIES.omp,
   certification: ENGINE_CERTIFIED_VERSIONS.omp,
-  protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
-    background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', exemptTaskKinds: ['task'], perJobCeilingMs: 30 * 60_000, survivableAcrossTurnKinds: ['subagent', 'bash', 'eval'], scenarioLifecycle: 'spontaneous-two-turn' },
-    turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.omp, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false },
-    usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: true, contextResetOnCompaction: true },
-    compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: true, openCardMode: 'patch', settleCardMode: 'snapshot' },
-    retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: true, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'none', settleOpenOnTurnEnd: true, defaultMaxAttempts: 10, requireActiveOnEnd: true, emitsCancelOnAbort: true },
-    question: { flow: 'single-request', settleOpenOnTurnEnd: false, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: false, clearFlowsOnSettleOpen: false },
-    subagentCard: { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: true },
-  }),
+  protocolProfile: DEFAULT_OMP_FALLBACK_PROFILE,
   supportsAgentPreset: false,
   catalogProvider: {
     mode: 'shared-runtime',

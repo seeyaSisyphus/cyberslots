@@ -127,6 +127,17 @@ export type EngineStreamEvent =
       planReviewIntent?: boolean;
       /** 请求级自由文本能力位；false 明确禁自由文本，缺省兼容回落引擎级能力。 */
       allowFreeText?: boolean;
+      /** 后台非阻塞提问（Kimi AskUserQuestion background=true）：不把会话切为 awaiting，
+       *  不阻塞本回合后续正文顺序，且允许跨 turn.ended 存活至显式作答或取消。 */
+      background?: boolean;
+      /** 是否阻塞前台回合（缺省 true）。与 `background` 同轴：任一后台语义即为 false。 */
+      blocking?: boolean;
+      /** 存活维度（二维模型）：turn = 回合末诚实取消；session = 跨回合等待作答。
+       *  缺省映射：background=true / blocking=false → session，否则 turn。 */
+      persistence?: 'turn' | 'session';
+      /** 显式「返回上一题」重开（同一 requestId 的新一代卡片）：折叠层据此复位
+       *  已答痕迹；普通服务端 pending 重放**不得**携带，否则已答卡会被错误复活。 */
+      reopen?: boolean;
       toolCallId?: string;
       options: PermissionOptionView[];
       /** 请求来源：缺省 = 引擎原生审批；'browser' = 工具服务层（browser use）

@@ -14,8 +14,9 @@ import {
   type RetryKernelController,
   type TurnLifecycleKernel,
   type TurnSettlementController,
+  type WireDecodeResult,
 } from '../ir';
-import type { QuestionFlowController } from '../lifecycle/questionFlowController';
+import type { QuestionFlowController, QuestionState } from '../lifecycle/questionFlowController';
 import { bucketsToBreakdown, diffBreakdown, type TurnUsageAccumulator } from '../turnUsage';
 import type { TurnWatchdog } from '../turnWatchdog';
 import { decidePiStreamRepair } from './piStreamRepair';
@@ -75,6 +76,8 @@ export interface PiTurnErrorState {
 export interface PiEventHost {
   isDisposed(): boolean;
   readonly kernel: TurnLifecycleKernel;
+  /** 统一解码入口（= `pipeline.applyDecodeResult`），turn.ended 时自动收口 K6。 */
+  applyDecodeResult(result: WireDecodeResult): void;
   readonly dialectCensus: DialectCensusTracker;
   readonly turnWatchdog: TurnWatchdog;
   readonly compaction: CompactionKernelController;
@@ -131,11 +134,32 @@ export function handlePiFrame(host: PiEventHost, frame: PiFrame): void {
 /** 分发一条 Pi 扩展 UI 请求帧。 */
 export function handlePiUiRequest(host: PiEventHost, req: PiExtensionUIRequest): void {
   const decoded = decodePiUiInbound(req, { census: host.dialectCensus });
-  host.kernel.applyDecodeResult(decoded.result);
+  host.applyDecodeResult(decoded.result);
   const e = decoded.event;
   switch (e.kind) {
     case 'prompt': {
       const requestId = e.requestId;
+      // 已答 / 已取消卡的服务端重放：K6 保留原结论（duplicateIgnored），绝不再出卡、
+      // 也不把会话切回 awaiting —— 否则前端会看到一张「复活」的旧卡。
+      if (host.questions.getQuestion(requestId)?.status === 'settled') return;
+      const turnId = host.getTurnId();
+      const card = buildPiUiCard(e.req, turnId)!;
+      let opened: QuestionState;
+      try {
+        opened = host.questions.openQuestion(requestId, {
+          options: card.options,
+          turnId,
+          ...(e.title ? { header: e.title } : {}),
+        });
+      } catch (err) {
+        // 同 id 跨回合/跨流冲突（协议异常）：留痕不出卡，绝不把旧账改成新回合。
+        compatAudit.record('pi', 'protocol-mismatch', 'question-open-conflict', {
+          requestId,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+      if (opened.status !== 'pending') return;
       const prior = host.pendingUi.get(requestId);
       if (prior?.timer) clearTimeout(prior.timer);
       const pending: PiPendingUi = { method: e.method, requestId, options: e.options };
@@ -155,14 +179,9 @@ export function handlePiUiRequest(host: PiEventHost, req: PiExtensionUIRequest):
         }, e.timeout);
         pending.timer.unref?.();
       }
-      const turnId = host.getTurnId();
-      const card = buildPiUiCard(e.req, turnId)!;
-      host.questions.openQuestion(requestId, {
-        options: card.options,
-        turnId,
-        ...(e.title ? { header: e.title } : {}),
-      });
-      host.kernel.applyIntent(card.frame);
+      // true = 合法「返回上一题」重开（折叠层复位旧卡）；普通 requested 省略该键，
+      // 保持既有卡帧/快照逐字段不变。
+      host.kernel.applyIntent(opened.reopened === true ? { ...card.frame, reopen: true } : card.frame);
       if (host.isTurnActive()) host.kernel.applyIntent(decodePiSessionStatusFrame('awaiting'));
       host.pauseWatchdog('ui');
       return;
@@ -182,7 +201,7 @@ export function handlePiUiRequest(host: PiEventHost, req: PiExtensionUIRequest):
 export function handlePiEvent(host: PiEventHost, frame: PiEventFrame): void {
   const modelSlug = host.getModelSlug();
   const decoded = decodePiEventInbound(frame, { census: host.dialectCensus, fallbackModel: modelSlug || undefined });
-  host.kernel.applyDecodeResult(decoded.result);
+  host.applyDecodeResult(decoded.result);
   const e = decoded.event;
   switch (e.kind) {
     case 'agent_start':

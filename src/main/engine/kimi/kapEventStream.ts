@@ -11,8 +11,10 @@ import {
   TurnSettlementController,
   type CompactionKernelProfile,
   type TurnLifecycleKernel,
+  type SettleQuestionsOnTurnEndOptions,
   type TurnSettlementKernelProfile,
   type UsageKernelProfile,
+  type WireDecodeResult,
 } from '../ir';
 
 const DEFAULT_KIMI_TURN_SETTLEMENT_PROFILE: TurnSettlementKernelProfile = {
@@ -87,6 +89,10 @@ export interface KapBackgroundTurn {
   localTurn: number;
 }
 export interface KapEventStreamHost {
+  /** 由会话管线消费解码结果（turn.ended 时统一收口开放提问）；生产必须注入。 */
+  applyDecodeResult(result: WireDecodeResult): void;
+  /** 自发/后台回合的显式 K6 收口（handled 帧 result 为空时不能只靠 applyDecodeResult）。 */
+  settleQuestionsOnTurnEnd(opts: SettleQuestionsOnTurnEndOptions): void;
   emitModels(current: string): void;
   syncModeFromEngine(reported: { perm?: PermissionMode; plan?: boolean }): boolean;
   requestPendingInteractions(): void;
@@ -317,7 +323,7 @@ export class KapEventStream {
   onEvent(type: string, p: Json): void {
     if (this.host.isTerminated()) return;
     const decoded = decodeKapInboundEvent(type, p, { census: this.dialectCensus });
-    this.kernel.applyDecodeResult(decoded.result);
+    this.host.applyDecodeResult(decoded.result);
     const e = decoded.event;
     if (e.kind === 'turn.retry' || e.kind === 'permission.resolved') {
       const frame = decodeKapInternalFrame(e.kind, e.raw);
@@ -502,6 +508,9 @@ export class KapEventStream {
         ...(e.durationMs === undefined ? {} : { durationMs: e.durationMs }),
         backgroundPending: this.subagentEvents.hasPendingBackground(),
       });
+      // handled 的 turn.ended 不一定在 decoded.result 里：自发回合必须显式走 pipeline 收口，
+      // 否则后台会话级提问永远等不到 turn-end 结算。
+      this.host.settleQuestionsOnTurnEnd({ stopReason: 'background', turnId: local });
       const active = this.host.getActive();
       if ((!active || active.settled === true) && this.host.getBgTurns().length === 0 &&
         this.host.getCompactTurn() === undefined && !this.host.isTerminated()) {

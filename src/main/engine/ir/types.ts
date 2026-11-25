@@ -86,6 +86,13 @@ export type CanonicalFrame =
       planReview?: boolean;
       planReviewIntent?: boolean;
       allowFreeText?: boolean;
+      background?: boolean;
+      /** 是否阻塞前台回合（缺省由 background 推导，见 `@shared/interactionPolicy`）。 */
+      blocking?: boolean;
+      /** 存活维度：turn = 回合末收口；session = 跨回合等待作答。 */
+      persistence?: 'turn' | 'session';
+      /** 显式「返回上一题」重开：折叠层据此复位旧卡（普通服务端重放不得携带）。 */
+      reopen?: boolean;
       toolCallId?: string;
       options: PermissionOptionView[];
       origin?: 'engine' | 'browser' | 'computer';

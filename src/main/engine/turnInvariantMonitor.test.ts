@@ -8,7 +8,24 @@ const logState = vi.hoisted(() => ({
   debug: vi.fn(),
   error: vi.fn(),
 }));
-const auditState = vi.hoisted(() => ({ record: vi.fn() }));
+const auditState = vi.hoisted(() => {
+  const listeners = new Set<(entry: unknown) => void>();
+  return {
+    record: vi.fn(),
+    listeners,
+    subscribe: vi.fn((listener: (entry: unknown) => void) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    }),
+    /** 只投递给最新订阅者：测试隔离，避免历史 monitor 的监听器串味。 */
+    emit(entry: unknown) {
+      const listener = [...listeners].at(-1);
+      if (listener !== undefined) listener(entry);
+    },
+  };
+});
 
 vi.mock('../log/logger', () => ({ log: logState }));
 vi.mock('./compatAudit', () => ({ compatAudit: auditState }));
@@ -64,6 +81,8 @@ function malformedEvent(payload: Record<string, unknown>): EngineEvent {
 beforeEach(() => {
   logState.warn.mockClear();
   auditState.record.mockClear();
+  auditState.subscribe.mockClear();
+  auditState.listeners.clear();
 });
 
 describe('TurnInvariantMonitor（生产侧运行时观测）', () => {
@@ -270,8 +289,12 @@ describe('TurnInvariantMonitor（runtime / ci-only 分流）', () => {
         'event.after-close',
         'event.after-seal',
         'permission.answer.unresolved-at-finalize',
+        'permission.blocking-mismatch',
+        'permission.foreground-unsettled-at-turn-end',
         'permission.option-not-offered',
+        'permission.premature-cancel-on-turn-end',
         'permission.resolved.answer-mismatch',
+        'permission.tombstone-replay-conflict',
         'session.status.activity-after-idle',
         'tool.in-progress-at-turn-end',
         'tool.structure-lost',
@@ -921,5 +944,100 @@ describe('TurnInvariantLedger（有界与语义细节）', () => {
     });
     expect(ledger.finalize(SESSION).background.openTaskIds).toEqual([]);
     expect(ledger.violations(SESSION)).toEqual([]);
+  });
+});
+
+describe('TurnInvariantMonitor（compatAudit 冲突审计订阅）', () => {
+  const conflictEntry = (sessionId: string, requestId: string) => ({
+    engine: 'kimi',
+    kind: 'interaction-tombstone-replay-conflict',
+    detail: 'kap-summary',
+    raw: {
+      sessionId,
+      id: requestId,
+      kind: 'approval',
+      source: 'reconcile-absent',
+      count: 1,
+    },
+  });
+
+  it('构造即订阅；冲突按 sessionId 路由进台账，同一会话同码只记录一次', () => {
+    const seen: Array<{ sessionId: string; code: string }> = [];
+    const m = new TurnInvariantMonitor({
+      onRuntimeViolation: (sessionId, _engine, violation) => {
+        seen.push({ sessionId, code: violation.code });
+      },
+    });
+    expect(auditState.subscribe).toHaveBeenCalledTimes(1);
+    expect(auditState.listeners.size).toBe(1);
+
+    auditState.emit(conflictEntry('s1', 'int-1'));
+    auditState.emit(conflictEntry('s1', 'int-2'));
+    auditState.emit(conflictEntry('s2', 'int-3'));
+
+    expect(seen).toEqual([
+      { sessionId: 's1', code: 'permission.tombstone-replay-conflict' },
+      { sessionId: 's2', code: 'permission.tombstone-replay-conflict' },
+    ]);
+    expect(auditState.record).toHaveBeenCalledWith(
+      'kimi',
+      'protocol-mismatch',
+      'permission.tombstone-replay-conflict',
+      {
+        sessionId: 's1',
+        requestId: 'int-1',
+        interactionKind: 'approval',
+        source: 'reconcile-absent',
+        count: 1,
+      },
+    );
+    m.dispose();
+  });
+
+  it('dispose 注销订阅且幂等：之后冲突审计不再进台账，已观测状态不受影响', () => {
+    const m = new TurnInvariantMonitor();
+    expect(auditState.listeners.size).toBe(1);
+    m.dispose();
+    m.dispose();
+    expect(auditState.listeners.size).toBe(0);
+
+    auditState.emit(conflictEntry('s1', 'int-1'));
+    expect(codes()).toEqual([]);
+  });
+
+  it('监听器异常 fail-open：坏 raw 不打断后续业务观测', () => {
+    const m = new TurnInvariantMonitor();
+    const hostile = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error('hostile audit summary');
+        },
+      },
+    );
+    expect(() =>
+      auditState.emit({
+        engine: 'kimi',
+        kind: 'interaction-tombstone-replay-conflict',
+        detail: 'kap-summary',
+        raw: hostile,
+      }),
+    ).not.toThrow();
+
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    expect(codes()).toEqual(['turn.started.duplicate']);
+    m.dispose();
+  });
+
+  it('非冲突 kind / 非 kimi / 缺 sessionId 一律不路由（不误记到别的会话）', () => {
+    const m = new TurnInvariantMonitor();
+    auditState.emit({ engine: 'kimi', kind: 'interaction-tombstoned', detail: 'kap-summary', raw: { sessionId: 's1', id: 'x' } });
+    auditState.emit({ engine: 'opencode', kind: 'interaction-tombstone-replay-conflict', detail: 'kap-summary', raw: { sessionId: 's1', id: 'x' } });
+    auditState.emit({ engine: 'kimi', kind: 'interaction-tombstone-replay-conflict', detail: 'kap-summary', raw: { id: 'x' } });
+    auditState.emit({ engine: 'kimi', kind: 'interaction-tombstone-replay-conflict', detail: 'kap-summary', raw: 'not-an-object' });
+
+    expect(codes()).toEqual([]);
+    m.dispose();
   });
 });

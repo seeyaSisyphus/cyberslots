@@ -279,7 +279,9 @@ export class ClaudeResultRouter {
     this.apiCallsReportedByModel.clear();
     this.host.subagents.heldDurationMs = 0;
     this.host.subagents.turnHeld = false;
-    this.host.controlPlane.settleOpenQuestions('turn-end');
+    // 回合终态：开放提问统一交给 pipeline/K6 按 stopReason 结清（正常回合末只收口前台卡，
+    // 取消 / 错误 / interrupted 全清）；turnHeld 挂起路径在 result 到达时已提前 return，不在此结清。
+    this.host.controlPlane.settleQuestionsForTurn(stopReason);
     if (!this.host.isPromptActive() && !this.host.hasTurnDone() && !this.host.goalRuntime.injectedTurnActive) {
       const postSettle =
         (usage && (usage.inputTokens || usage.outputTokens || usage.cachedInputTokens) ? usage : undefined) ??

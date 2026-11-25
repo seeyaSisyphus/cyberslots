@@ -5,7 +5,12 @@ import { ENGINE_CAPABILITIES, ENGINE_TURN_SETTLE_QUIET_MS } from '@shared/engine
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { ENGINE_TIER } from '@shared/engineTiers';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
-import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
+import {
+  createAuthoritativeKernelModes,
+  defineProtocolProfile,
+  resolveProtocolProfile,
+  type ProtocolProfile,
+} from '../ir';
 import { piEffortsForModel } from '../pi/piCatalog';
 import { piCatalogSnapshotFromProbe, warmPiCatalog } from '../pi/piCatalogProbe';
 import { PI_NPM_PACKAGE, piSessionsDir, resolvePiCli } from '../pi/resolvePi';
@@ -13,21 +18,32 @@ import { mergeSystemPrompt } from '../systemPromptSeed';
 import { defaultCwdResumeBlocked } from './subagentHelpers';
 import type { MainEnginePlugin } from './types';
 
+/**
+ * Pi 协议档单源（插件与适配器共用）。
+ *
+ * 适配器必须引用本常量，禁止再内联第二份 fallback —— 两份档位漂移会让
+ * `plugins`/`PiAdapter` 的 K6 行为分叉（契约 521）。
+ *
+ * `supportsBackNavigation: false` 是**真实能力**：Pi 的扩展 UI 是独立单对话框
+ * （每个 `extension_ui_request` 一问一答），没有多问流，也没有「上一题」导航。
+ */
+export const DEFAULT_PI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
+  kernels: createAuthoritativeKernelModes(),
+  background: { keyed: false, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: [], scenarioLifecycle: 'unsupported' },
+  turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.pi, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false, spontaneousShowStats: false, keepDurationKey: true, keepUsageKey: true },
+  usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: false, allowApproxFallback: false, contextResetOnCompaction: true },
+  compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: false, emitsCard: false },
+  retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: true, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'none', settleOpenOnTurnEnd: false, defaultMaxAttempts: 3, requireActiveOnEnd: false, emitsCancelOnAbort: false },
+  question: { authority: 'tool-lifecycle', flow: 'single-request', settleOpenOnTurnEnd: true, supportsBackNavigation: false, defaultSkipOptionId: null, emitResolvedOnSettleOpen: true, clearFlowsOnSettleOpen: true },
+  subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, supportsCards: false },
+});
+
 export const PI_PLUGIN: MainEnginePlugin<'pi'> = {
   id: 'pi',
   tier: ENGINE_TIER.pi,
   capability: ENGINE_CAPABILITIES.pi,
   certification: ENGINE_CERTIFIED_VERSIONS.pi,
-  protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
-    background: { keyed: false, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: [], scenarioLifecycle: 'unsupported' },
-    turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.pi, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false, spontaneousShowStats: false, keepDurationKey: true, keepUsageKey: true },
-    usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: false, allowApproxFallback: false, contextResetOnCompaction: true },
-    compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: true, requiresProjectionRefreshAfter: false, emitsCard: false },
-    retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: true, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'none', settleOpenOnTurnEnd: false, defaultMaxAttempts: 3, requireActiveOnEnd: false, emitsCancelOnAbort: false },
-    question: { flow: 'single-request', settleOpenOnTurnEnd: true, supportsBackNavigation: false, defaultSkipOptionId: null, emitResolvedOnSettleOpen: false, clearFlowsOnSettleOpen: true },
-    subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, supportsCards: false },
-  }),
+  protocolProfile: DEFAULT_PI_FALLBACK_PROFILE,
   supportsAgentPreset: false,
   catalogProvider: {
     mode: 'cli-probe',

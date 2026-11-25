@@ -820,6 +820,13 @@ export type UnifiedMessage =
       body?: string;
       toolCallId?: string;
       planReview?: boolean;
+      /** 后台非阻塞请求：不把会话切为 awaiting，回合结束后仍保持未答。
+       *  仅作为策略输入落库；权限审批当前恒为前台。 */
+      background?: boolean;
+      /** 是否阻塞前台回合（缺省 true，由共享 interactionPolicy 判定）。 */
+      blocking?: boolean;
+      /** 存活维度：turn = 回合末诚实取消；session = 跨回合等待作答。 */
+      persistence?: 'turn' | 'session';
       options: PermissionOptionView[];
       /** 请求来源（'browser' = 工具服务层出口钩子审批，缺省 = 引擎原生）。 */
       origin?: 'engine' | 'browser' | 'computer';
@@ -862,6 +869,13 @@ export type UnifiedMessage =
       planReviewIntent?: boolean;
       /** 请求级自由文本能力位；false 明确禁自由文本，缺省兼容回落引擎级能力。 */
       allowFreeText?: boolean;
+      /** 后台非阻塞提问：不抢占本回合正文顺序，允许跨 turn.ended 存活至作答或中止。 */
+      background?: boolean;
+      /** 是否阻塞前台回合（缺省 true）；与 background 同轴，任一后台语义即 false。 */
+      blocking?: boolean;
+      /** 存活维度（二维模型）：turn = 回合末诚实取消；session = 跨回合等待作答。
+       *  缺省映射：background=true / blocking=false → session，否则 turn。 */
+      persistence?: 'turn' | 'session';
       /** 用户在提问卡输入框里的自定义回答原文（Other: …），仅增不改。 */
       answeredNote?: string;
       /** 提问作答时刻（会话用量里的独立提问等待计时用）。 */

@@ -13,7 +13,7 @@ import type { AcpSessionCore } from '../acp/acpSessionCore';
 import { acpConfigValues as configValues } from '../acp/acpWire';
 import type { BackgroundLedger } from '../backgroundLedger';
 import { compatAudit } from '../compatAudit';
-import type { DialectCensusTracker, TurnLifecycleKernel } from '../ir';
+import type { DialectCensusTracker, TurnLifecycleKernel, WireDecodeResult } from '../ir';
 import type { buildToolContent } from '../toolCard';
 import type { TurnWatchdog } from '../turnWatchdog';
 import { resolveAntigravityModelId } from './antigravityAcp';
@@ -127,6 +127,8 @@ export function classifyAntigravityStartFailure(input: {
 export interface AntigravityTurnFlowHost {
   readonly core: AcpSessionCore<PendingPermission, SessionConfigOption>;
   readonly kernel: TurnLifecycleKernel;
+  /** 统一解码入口（= `pipeline.applyDecodeResult`）。 */
+  applyDecodeResult(result: WireDecodeResult): void;
   readonly turnWatchdog: TurnWatchdog;
   readonly dialectCensus: DialectCensusTracker;
   readonly suppression: AntigravityTurnSuppression;
@@ -197,7 +199,7 @@ export async function resolveAntigravityTurnDecision(
     terminalFailure,
   });
   if (decision.kind !== 'unknown') {
-    host.kernel.applyDecodeResult(
+    host.applyDecodeResult(
       classifyAntigravityStopReason(stopReason, response, host.dialectCensus),
     );
   }
@@ -238,7 +240,7 @@ export async function resolveAntigravityTurnDecision(
     return;
   }
   if (decision.kind === 'unknown') {
-    emitAntigravityUnknownStopReason(decision.stopReason, host.kernel, host.dialectCensus);
+    emitAntigravityUnknownStopReason(decision.stopReason, host.applyDecodeResult, host.dialectCensus);
     host.setTurnError({
       message: L(
         `Antigravity 返回未知停止原因：${decision.stopReason}`,
@@ -274,7 +276,7 @@ export function dispatchAntigravitySessionUpdate(
 ): void {
   if (host.disposed || (params.sessionId && params.sessionId !== host.sessionId)) return;
   const inbound = decodeAntigravityInboundUpdate(params, host.dialectCensus);
-  host.kernel.applyDecodeResult(inbound.result);
+  host.applyDecodeResult(inbound.result);
   if (inbound.decoded.kind === 'invalid') return;
   host.turnWatchdog.feed();
   const kind = inbound.updateKind;

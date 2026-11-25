@@ -229,7 +229,10 @@ export class SessionEventRouter {
     markEventProducerEpoch(event, eventEpoch);
     this.host.emitLocal(sessionId, event);
     this.host.forward(sessionId, event);
-    if (event.type === 'turn.ended') this.host.turnOrdering.retireTurn(sessionId, event.turnId);
+    if (event.type === 'turn.ended') {
+      this.host.turnOrdering.afterEngineEvent?.(sessionId, event);
+      this.host.turnOrdering.retireTurn(sessionId, event.turnId);
+    }
   }
 
   private handleEngineStreamEvent(

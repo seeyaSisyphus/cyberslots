@@ -217,6 +217,22 @@ describe('recoverInterruptedMessages', () => {
     expect(pendingAsk.answeredOptionId).toBeUndefined();
   });
 
+  it('restart / handover 都不保留后台或会话级未答交互（无可回传通道，绝不挂死卡）', () => {
+    for (const mode of ['restart', 'handover'] as const) {
+      const bg = askUserMsg({ id: 'ask-bg', requestId: 'req-bg', background: true, persistence: 'session' });
+      const sessionPerm = permissionMsg({
+        id: 'perm-session',
+        requestId: 'req-session',
+        blocking: false,
+        persistence: 'session',
+      });
+      const out = recoverInterruptedMessages([bg, sessionPerm], { mode });
+
+      expect(out[0]).toMatchObject({ kind: 'ask_user', answeredOptionId: '__cancelled__' });
+      expect(out[1]).toMatchObject({ kind: 'permission', answeredOptionId: '__cancelled__' });
+    }
+  });
+
   it('计划项 in_progress → pending，其它项与源数组保持原引用', () => {
     const msg = planMsg();
     const completedEntry = msg.entries[1]!;

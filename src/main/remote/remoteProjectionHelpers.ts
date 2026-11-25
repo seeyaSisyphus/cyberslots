@@ -6,6 +6,7 @@
  */
 
 import { planModeSupported, type AppSettings, type EngineEventEnvelope, type SessionMeta } from '@shared/types';
+import { isDuplicateInteractionSurface } from '@shared/interactionPolicy';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import {
@@ -101,8 +102,8 @@ export interface RemoteEnvelopeHost {
   runtimeCacheEngine: Map<string, string>;
   streamBuffers: Map<string, StreamBuffer>;
   tracker: ApprovalTracker;
-  notifications: NotificationCenter;
-  taskProgress: TaskProgressCoalescer;
+  notifications: Pick<NotificationCenter, 'markReadForRequest'>;
+  taskProgress: Pick<TaskProgressCoalescer, 'onTurnEnded' | 'noteActivityInvalidate' | 'noteToolUpsert'>;
   metaOf(sessionId: string): SessionMeta | undefined;
   runtimeFor(meta: SessionMeta): SessionRuntimeFoldState;
   invalidateRuntime(sessionId: string): void;
@@ -203,7 +204,12 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
     }
     case 'turn.ended': {
       // 清掉本回合残留审批并补发 resolved（正常应答路径已移除的不会重复推）。
-      for (const removed of remote.tracker.clearSession(env.sessionId)) {
+      // 存活判据统一走 shared interactionPolicy：直接传事件 ctx，不在投影层重抄
+      // userStopped/stopReason 中止表；只有会话级交互跨回合留存。
+      for (const removed of remote.tracker.clearSession(env.sessionId, {
+        stopReason: ev.stopReason,
+        userStopped: ev.userStopped === true,
+      })) {
         remote.notifications.markReadForRequest(removed.sessionId, removed.requestId);
         remote.push('approval.resolved', { sessionId: removed.sessionId, requestId: removed.requestId });
       }
@@ -247,10 +253,14 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
     case 'permission.request': {
       // 审批/提问卡打断正文流：应答后的续写是新 text 段，先登记段边界。
       remote.noteStreamDivider(env.sessionId, ev.turnId);
+      const duplicateSurface = isDuplicateInteractionSurface(
+        remote.tracker.get(env.sessionId, ev.requestId),
+        ev,
+      );
       const card = remote.tracker.add(meta, env);
       if (card) {
         remote.push('approval.new', card);
-        remote.dispatchApprovalPush(card);
+        if (!duplicateSurface) remote.dispatchApprovalPush(card);
       }
       break;
     }

@@ -65,7 +65,9 @@ export {
 } from './turnLifecycleKernel';
 export {
   EngineSessionPipeline,
+  questionSettleReasonOfStop,
   type EngineSessionPipelineOptions,
+  type SettleQuestionsOnTurnEndOptions,
 } from './engineSessionPipeline';
 export {
   ShadowDualRunComparator,

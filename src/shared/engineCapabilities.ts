@@ -532,7 +532,7 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     seam: 'event-family',
     normalized: 'steer.confirmed（turnId/messageId：引擎真正消费该 steer 时）',
     consumers: ['编排层 SessionManager（延迟 user.echo 到真正消费）', '桌面/移动端 引导回显时序'],
-    degradation: '不发射该族：受理后挂起，在工具终态与下段新输出之间（无新输出则 turn_end 前）回显；不伪造确认',
+    degradation: '不发射该族：受理后挂起，在工具终态与下段新输出之间（无新输出则 turn_end 后）回显；不伪造确认',
   },
   contextLostSignal: {
     seam: 'event-family',
@@ -648,7 +648,7 @@ export const ENGINE_CAPABILITIES = {
       '档位选择器用静态/快照值域，不等待事件回声',
     ),
     steerAck: E(
-      'SessionManager.steerInner：无 steer.confirmed；受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 前）回显',
+      'SessionManager.steerInner：无 steer.confirmed；受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 后）回显',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'kimi 负锚点：不产 steer.confirmed（引擎无该事件）' },
       { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '主进程权威队列：steer 未命中队列项 → reject' },
     ),
@@ -1013,7 +1013,7 @@ export const ENGINE_CAPABILITIES = {
       '`set_thinking_level` **无 data 回执**（raw/29/thinking：事件先于响应、非法值静默降级、xhigh→high clamp）→「生效」只认 `thinking_level_changed` / `config_update` 两个事件，绝不把「发出去」当「已生效」（红线 1 的 omp 思考档旧伤就出在这里）。',
     ),
     steerAck: E(
-      'SessionManager.steerInner：omp 不打 steerConfirmable（RPC 的 steer 不回声任何 client id），受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 前）回显',
+      'SessionManager.steerInner：omp 不打 steerConfirmable（RPC 的 steer 不回声任何 client id），受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 后）回显',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不产 steer.confirmed（不打 steerConfirmable）' },
       { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '主进程权威队列：steer 未命中队列项 → reject' },
     ),
@@ -1355,7 +1355,7 @@ export const ENGINE_CAPABILITIES = {
       '`get_available_thinking_levels` 返回当前模型支持的档（非 reasoning 模型只有 off；xhigh/max 需 thinkingLevelMap 显式映射）；`thinking_level_changed` 是权威回声。`set_thinking_level` 默认 session-only，不写用户全局设置（1.4.0 起如此，1.6.0 未变）。',
     ),
     steerAck: E(
-      'SessionManager.steerInner：pi 不打 steerConfirmable（steer 不回声 per-message id，1.6.0 同；官方在 message_start **之前**就移出队列并发 queue_update，文本匹配必然晚一拍）→ 受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 前）回显',
+      'SessionManager.steerInner：pi 不打 steerConfirmable（steer 不回声 per-message id，1.6.0 同；官方在 message_start **之前**就移出队列并发 queue_update，文本匹配必然晚一拍）→ 受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 后）回显',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'pi 负锚点：不产 steer.confirmed（无 per-message id，且官方队列顺序使文本匹配不可用）' },
       { file: 'test/piSteerEcho.test.ts', title: 'pi 降级路径：工具终态后、下段输出前回显，不伪造确认也不重复派发' },
     ),

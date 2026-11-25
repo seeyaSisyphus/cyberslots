@@ -33,7 +33,15 @@ import {
   toolTerminalCarriesStructure,
   type ToolTerminalSemantics,
 } from '@shared/engineCapabilities';
-import { ASK_BACK_OPTION_ID, type EngineEvent, type EngineId } from '@shared/types';
+import {
+  interactionPersistenceOf,
+  isBlockingInteraction,
+  survivesTurnEnd,
+  type InteractionPersistence,
+  type TurnEndCtx,
+} from '@shared/interactionPolicy';
+import { readInteractionResolution } from '@shared/interactionResolution';
+import { ASK_BACK_OPTION_ID, type EngineEvent, type EngineId, type SessionStatus } from '@shared/types';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
 
 export const INVARIANT_TURN_WINDOW = 64;
@@ -51,6 +59,7 @@ export const INVARIANT_MAX_EVICTED_SESSIONS = 256;
 /** 每个驱逐 tombstone 记录的活跃工具 id 数（只用于抑制迟到终态的误判）。 */
 export const INVARIANT_MAX_EVICTED_TOOL_IDS = 64;
 export const INVARIANT_MAX_BACKGROUND_TASKS = 512;
+export const INVARIANT_MAX_OPEN_INTERACTIONS = 128;
 export const INVARIANT_MAX_RETAINED_VIOLATIONS = 2_000;
 export const INVARIANT_RETIRED_TTL_MS = 5 * 60_000;
 
@@ -68,6 +77,10 @@ export type TurnInvariantCode =
   | 'permission.option-not-offered'
   | 'permission.resolved.answer-mismatch'
   | 'permission.answer.unresolved-at-finalize'
+  | 'permission.tombstone-replay-conflict'
+  | 'permission.blocking-mismatch'
+  | 'permission.premature-cancel-on-turn-end'
+  | 'permission.foreground-unsettled-at-turn-end'
   | 'background.status.negative'
   | 'background.task.settled-duplicate'
   | 'background.status.active-at-finalize'
@@ -97,6 +110,10 @@ export const INVARIANT_CODE_DISPOSITION: Readonly<
   'permission.option-not-offered': 'runtime',
   'permission.resolved.answer-mismatch': 'ci-only',
   'permission.answer.unresolved-at-finalize': 'ci-only',
+  'permission.tombstone-replay-conflict': 'runtime',
+  'permission.blocking-mismatch': 'runtime',
+  'permission.premature-cancel-on-turn-end': 'runtime',
+  'permission.foreground-unsettled-at-turn-end': 'ci-only',
   'background.status.negative': 'runtime',
   'background.task.settled-duplicate': 'ci-only',
   'background.status.active-at-finalize': 'ci-only',
@@ -184,6 +201,7 @@ export interface TurnInvariantLedgerStats {
   activeRetries: number;
   offeredOptions: number;
   permissionAnswers: number;
+  openInteractions: number;
   reported: number;
   /** `reported` 里各 code 的累计出现次数（去重模式下首条之后也计数）。 */
   reportedOccurrences: number;
@@ -227,6 +245,21 @@ interface ToolCardState {
   hasDiff: boolean;
 }
 
+/** 已观测、尚未结算的交互卡（审批 / 提问）。只存判据与 id，不存标题/正文。 */
+interface OpenInteractionState {
+  requestId: string;
+  turnId: number;
+  isQuestion: boolean;
+  background: boolean;
+  blocking: boolean;
+  persistence: InteractionPersistence;
+  /** 最近一次正常回合收尾（end_turn / background 且非显式中止）时是否按共享策略存活。
+   *  显式中止会把它清回 false：随后被裸 resolved 取消属合法收口。 */
+  survivedTurnEnd: boolean;
+  /** 最近一次让该卡「存活」的回合收尾原因（只用于 violation detail）。 */
+  survivedStopReason?: string;
+}
+
 interface SessionState {
   openTurns: Map<number, true>;
   recentStarted: Set<number>;
@@ -238,6 +271,11 @@ interface SessionState {
   terminalTools: Map<string, ToolCardState>;
   offeredOptions: Map<string, ReadonlySet<string>>;
   permissionAnswers: Map<string, PermissionAnswerRef>;
+  openInteractions: Map<string, OpenInteractionState>;
+  /** 最近一次 session.status（缺省 = 尚未观测）。 */
+  sessionStatus?: SessionStatus;
+  /** 当前生效的 blocking-mismatch 原因；同一原因重复事件不重复报（幂等）。 */
+  blockingMismatch?: 'awaiting-with-non-blocking' | 'idle-with-blocking';
   settledTaskIds: Set<string>;
   openTaskIds: Set<string>;
   hostTaskIds: Set<string>;
@@ -313,6 +351,7 @@ function emptySessionState(): SessionState {
     terminalTools: new Map(),
     offeredOptions: new Map(),
     permissionAnswers: new Map(),
+    openInteractions: new Map(),
     settledTaskIds: new Set(),
     openTaskIds: new Set(),
     hostTaskIds: new Set(),
@@ -451,9 +490,12 @@ export class TurnInvariantLedger {
     }
 
     switch (event.type) {
-      case 'session.status':
+      case 'session.status': {
+        state.sessionStatus = event.status;
         state.idle = event.status === 'idle';
+        this.evaluateBlockingMismatch(sessionId, engine, state, eventIndex, event.type);
         return;
+      }
 
       case 'turn.started': {
         state.idle = false;
@@ -507,6 +549,11 @@ export class TurnInvariantLedger {
             : Math.max(state.endedHighWater, event.turnId);
         addBounded(state.recentEnded, event.turnId, INVARIANT_TURN_WINDOW);
         state.openTurns.delete(event.turnId);
+        // 回合收尾先结清交互卡的存活判定：正常 end_turn/background 下会话级卡可跨回合
+        // 等待作答；显式中止则把存活位清掉（随后被裸 resolved 取消属合法收口）。
+        this.applyTurnEndToInteractions(sessionId, engine, state, event, eventIndex);
+        // 收尾后仍开着的卡也参与 status 一致性重评（存活会话卡 + awaiting 可能已错配）。
+        this.evaluateBlockingMismatch(sessionId, engine, state, eventIndex, event.type);
         for (const retry of state.activeRetries.values()) {
           if (retry.turnId !== event.turnId) continue;
           this.record(
@@ -577,10 +624,79 @@ export class TurnInvariantLedger {
           offered,
           INVARIANT_MAX_OFFERED_OPTIONS,
         );
+        const shape = {
+          requestId: event.requestId,
+          background: event.background,
+          blocking: event.blocking,
+          persistence: event.persistence,
+        };
+        const existing = state.openInteractions.get(event.requestId);
+        touchBounded(
+          state.openInteractions,
+          event.requestId,
+          {
+            requestId: event.requestId,
+            turnId: event.turnId,
+            isQuestion: event.isQuestion,
+            background: existing?.background === true || event.background === true,
+            blocking:
+              existing === undefined
+                ? isBlockingInteraction(shape)
+                : isBlockingInteraction(existing) && isBlockingInteraction(shape),
+            persistence:
+              (existing !== undefined && interactionPersistenceOf(existing) === 'session') ||
+              interactionPersistenceOf(shape) === 'session'
+                ? 'session'
+                : 'turn',
+            // 同一 requestId 的 pending 重放只刷新寿命，不抹掉已判定的跨回合存活位。
+            survivedTurnEnd: existing?.survivedTurnEnd ?? false,
+            ...(existing?.survivedStopReason === undefined
+              ? {}
+              : { survivedStopReason: existing.survivedStopReason }),
+          },
+          INVARIANT_MAX_OPEN_INTERACTIONS,
+        );
+        // 新卡可能即时改变前台/后台混合态（awaiting 新增非阻塞卡、idle 新增阻塞卡）：
+        // 不等下一帧 session.status，立即按当前 status 重评。
+        this.evaluateBlockingMismatch(sessionId, engine, state, eventIndex, event.type);
         return;
       }
 
       case 'permission.resolved': {
+        const interaction = state.openInteractions.get(event.requestId);
+        if (interaction !== undefined) {
+          // 裸 resolved = 无 optionId 也无 note：只能表达「取消」。若这张会话级卡刚刚
+          // 在正常回合收尾时被判存活，它本应等用户作答，此刻被静默取消就是提前取消。
+          // 只豁免明确的合法来源；本地 turn-end 不得借 authoritative-ended 或新来源逃逸。
+          const bare = event.optionId === undefined && event.note === undefined;
+          const resolutionSource = readInteractionResolution(event);
+          const exempt =
+            resolutionSource === 'authoritative-ended' ||
+            resolutionSource === 'local-cancel' ||
+            resolutionSource === 'reconcile-absent' ||
+            resolutionSource === 'navigation';
+          if (bare && interaction.survivedTurnEnd && !exempt) {
+            this.record(
+              sessionId,
+              engine,
+              'permission.premature-cancel-on-turn-end',
+              eventIndex,
+              event.type,
+              {
+                requestId: event.requestId,
+                turnId: interaction.turnId,
+                isQuestion: interaction.isQuestion,
+                persistence: interaction.persistence,
+                ...(interaction.survivedStopReason === undefined
+                  ? {}
+                  : { stopReason: interaction.survivedStopReason }),
+              },
+            );
+          }
+          state.openInteractions.delete(event.requestId);
+        }
+        // 结清后重评；awaiting 只剩非阻塞卡的收卡过渡留给下一状态帧 / finalize。
+        this.evaluateBlockingMismatch(sessionId, engine, state, eventIndex, event.type);
         const offered = state.offeredOptions.get(event.requestId);
         if (offered !== undefined && offered.size > 0 && event.optionId !== undefined) {
           const selected = Array.isArray(event.optionId) ? event.optionId : [event.optionId];
@@ -876,6 +992,162 @@ export class TurnInvariantLedger {
     );
   }
 
+  /**
+   * KAP `interaction-tombstone-replay-conflict` 的运行时入口。
+   *
+   * 该冲突只存在于 compatAudit 审计通道（tombstone 是 ingress 私有状态，不会变成
+   * `EngineEvent`），生产由 `TurnInvariantMonitor` 订阅审计后按 sessionId 路由到这里。
+   * 只记一次 per session+code 交给上层 `dedupeByCode`；detail 只收 id/来源/计数，
+   * **绝不收 payload/正文**。观测故障 fail-open。
+   */
+  observeInteractionTombstoneReplayConflict(
+    sessionId: string,
+    engine?: EngineId,
+    detail: InvariantDetail = {},
+  ): void {
+    try {
+      const retired = this.retired.get(sessionId);
+      if (retired !== undefined) {
+        if (this.now() - retired.at <= INVARIANT_RETIRED_TTL_MS) return;
+        this.retired.delete(sessionId);
+      }
+      const state = this.ensureState(sessionId);
+      if (state.sealed !== undefined) return;
+      this.record(
+        sessionId,
+        engine,
+        'permission.tombstone-replay-conflict',
+        null,
+        null,
+        detail,
+      );
+    } catch {
+      this.monitorErrors += 1;
+    }
+  }
+
+  /**
+   * `session.status` 与开放交互卡的一致性检查。
+   *
+   * 两向都算错配：
+   *   · `awaiting` 但只开着**非阻塞**卡 —— 后台提问绝不能把会话切进 awaiting；
+   *   · `idle` 却仍开着**阻塞**卡 —— 会话已宣称空闲，前台卡却永远等不到收口。
+   *
+   * 只按「当前生效原因」latch 一次：重复 status 帧幂等；条件消失/原因切换后重新评估。
+   * 同一状态里既有阻塞又有非阻塞卡属正常混合态（awaiting 由阻塞卡解释），不报。
+   */
+  private blockingMismatchOf(state: SessionState): {
+    reason: NonNullable<SessionState['blockingMismatch']>;
+    blockingOpen: number;
+    nonBlockingOpen: number;
+    sampleId?: string;
+  } | undefined {
+    let blockingOpen = 0;
+    let nonBlockingOpen = 0;
+    let sampleId: string | undefined;
+    for (const interaction of state.openInteractions.values()) {
+      if (interaction.blocking) blockingOpen += 1;
+      else {
+        nonBlockingOpen += 1;
+        sampleId ??= interaction.requestId;
+      }
+    }
+    if (state.sessionStatus === 'awaiting' && nonBlockingOpen > 0 && blockingOpen === 0) {
+      return { reason: 'awaiting-with-non-blocking', blockingOpen, nonBlockingOpen, sampleId };
+    }
+    if (state.sessionStatus === 'idle' && blockingOpen > 0) {
+      return { reason: 'idle-with-blocking', blockingOpen, nonBlockingOpen };
+    }
+    return undefined;
+  }
+
+  private evaluateBlockingMismatch(
+    sessionId: string,
+    engine: EngineId | undefined,
+    state: SessionState,
+    eventIndex: number,
+    eventType: EngineEvent['type'],
+  ): void {
+    const mismatch = this.blockingMismatchOf(state);
+    // 合法的 resolved → session.status 收卡序列中，前台卡消失后可能只剩后台卡；
+    // 等状态帧到位再判，若状态帧始终没来则由 finalize 捕捉稳定错配。
+    if (eventType === 'permission.resolved' && mismatch?.reason === 'awaiting-with-non-blocking') return;
+    if (mismatch === undefined) {
+      state.blockingMismatch = undefined;
+      return;
+    }
+    const { reason, blockingOpen, nonBlockingOpen, sampleId } = mismatch;
+    if (state.blockingMismatch === reason) return;
+    state.blockingMismatch = reason;
+    this.record(sessionId, engine, 'permission.blocking-mismatch', eventIndex, eventType, {
+      reason,
+      status: state.sessionStatus ?? null,
+      blockingOpen,
+      nonBlockingOpen,
+      ...(reason === 'awaiting-with-non-blocking' && sampleId !== undefined
+        ? { requestId: sampleId }
+        : {}),
+    });
+  }
+
+  /**
+   * `turn.ended` 对交互卡的两条判定（都只消费共享 `interactionPolicy`）：
+   *   · 存活判定：正常 end_turn/background 下 `survivesTurnEnd` 为真 → 记存活位；
+   *     显式中止（userStopped / cancelled 等）一律清位，随后裸 resolved 不算提前取消；
+   *   · ci-only 取证：本回合的**普通前台**卡（blocking 且回合级）在正常收尾时仍未结清。
+   *
+   * 提前取消不在这里报，而是在随后那张卡的裸 `permission.resolved` 上判定 —— 只有
+   * 真正被取消才算，避免「回合结束瞬间还没结算」被误判。
+   */
+  private applyTurnEndToInteractions(
+    sessionId: string,
+    engine: EngineId | undefined,
+    state: SessionState,
+    event: Extract<EngineEvent, { type: 'turn.ended' }>,
+    eventIndex: number,
+  ): void {
+    const ctx: TurnEndCtx = {
+      stopReason: event.stopReason,
+      userStopped: event.userStopped === true,
+    };
+    const ordinary =
+      event.userStopped !== true &&
+      (event.stopReason === 'end_turn' || event.stopReason === 'background');
+    for (const interaction of state.openInteractions.values()) {
+      // 并发回合：较新回合的卡不属于本次收尾，保持原判定。
+      if (interaction.turnId > event.turnId) continue;
+      const survives = survivesTurnEnd(
+        {
+          requestId: interaction.requestId,
+          background: interaction.background,
+          blocking: interaction.blocking,
+          persistence: interaction.persistence,
+        },
+        ctx,
+      );
+      interaction.survivedTurnEnd = survives;
+      if (survives) interaction.survivedStopReason = event.stopReason;
+      else delete interaction.survivedStopReason;
+    }
+    if (!ordinary) return;
+    for (const interaction of state.openInteractions.values()) {
+      if (interaction.turnId !== event.turnId) continue;
+      if (!interaction.blocking || interaction.persistence !== 'turn') continue;
+      this.record(
+        sessionId,
+        engine,
+        'permission.foreground-unsettled-at-turn-end',
+        eventIndex,
+        event.type,
+        {
+          requestId: interaction.requestId,
+          turnId: interaction.turnId,
+          isQuestion: interaction.isQuestion,
+        },
+      );
+    }
+  }
+
   violations(sessionId?: string): readonly TurnInvariantViolation[] {
     if (sessionId !== undefined) return this.retained.get(sessionId) ?? [];
     return [...this.retained.values()].flat();
@@ -897,6 +1169,18 @@ export class TurnInvariantLedger {
       .sort((a, b) => a.requestId.localeCompare(b.requestId));
 
     const finalizeViolations: TurnInvariantViolation[] = [];
+    const blockingMismatch = this.blockingMismatchOf(state);
+    if (blockingMismatch !== undefined && state.blockingMismatch !== blockingMismatch.reason) {
+      finalizeViolations.push(
+        this.finalizeViolation('permission.blocking-mismatch', {
+          reason: blockingMismatch.reason,
+          status: state.sessionStatus ?? null,
+          blockingOpen: blockingMismatch.blockingOpen,
+          nonBlockingOpen: blockingMismatch.nonBlockingOpen,
+          ...(blockingMismatch.sampleId === undefined ? {} : { requestId: blockingMismatch.sampleId }),
+        }),
+      );
+    }
     for (const turnId of openTurns) {
       finalizeViolations.push(this.finalizeViolation('turn.open-at-finalize', { turnId }));
     }
@@ -967,6 +1251,7 @@ export class TurnInvariantLedger {
       activeRetries: 0,
       offeredOptions: 0,
       permissionAnswers: 0,
+      openInteractions: 0,
       reported: 0,
       reportedOccurrences: 0,
       settledTaskIds: 0,
@@ -987,6 +1272,7 @@ export class TurnInvariantLedger {
       total.activeRetries += state.activeRetries.size;
       total.offeredOptions += state.offeredOptions.size;
       total.permissionAnswers += state.permissionAnswers.size;
+      total.openInteractions += state.openInteractions.size;
       total.reported += state.reported.size;
       for (const count of state.reported.values()) total.reportedOccurrences += count;
       total.settledTaskIds += state.settledTaskIds.size;

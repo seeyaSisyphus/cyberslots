@@ -46,13 +46,14 @@ import type {
 import {
   DialectCensusTracker,
   EngineSessionPipeline,
-  createAuthoritativeKernelModes,
-  defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
-  type ProtocolProfile,
   type TurnLifecycleKernel,
 } from '../ir';
+// 单源：profile 定义在插件层，适配器只引用（保留 `DEFAULT_OMP_FALLBACK_PROFILE`
+// 这个既有导出名，测试与 wire 解码仍从本文件取）。插件对适配器只是 createAdapter
+// 里的**动态** import，故此处静态引用不构成模块初始化环。
+import { DEFAULT_OMP_FALLBACK_PROFILE } from '../plugins/omp.plugin';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { BackgroundLedger } from '../backgroundLedger';
 import type { SubagentProgressFrame } from '../subagentStream';
@@ -109,72 +110,8 @@ export {
 } from './ompWire';
 export { validateModelBeforeSpawn } from './ompRuntimeSync';
 
-export const DEFAULT_OMP_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createAuthoritativeKernelModes(),
-  background: {
-    keyed: true,
-    pendingChannel: false,
-    pendingTtlMs: 0,
-    retiredMax: 64,
-    underflowPolicy: 'ignore',
-    exemptTaskKinds: ['task'],
-    perJobCeilingMs: ASYNC_WORK_CEILING_MS,
-    survivableAcrossTurnKinds: ['subagent', 'bash', 'eval'],
-    scenarioLifecycle: 'spontaneous-two-turn',
-  },
-  turnSettlement: {
-    quietWindowMs: 2_000,
-    selfResumedQuietMs: 0,
-    noOpVerifyMs: 45_000,
-    supportsSpontaneousTurns: true,
-    spontaneousStopReason: 'background',
-    continuationFlagMode: 'spontaneous',
-    supportsNoOpReplayGuard: false,
-    watchdogKillStopReason: 'interrupted',
-    settleOpenQuestionsOnTurnEnd: false,
-  },
-  usage: {
-    accountingSource: 'delta',
-    rawInputIncludesCache: false,
-    foldSubagentIntoParent: true,
-    allowApproxFallback: true,
-    contextResetOnCompaction: true,
-    supportsNegativeResetDetection: false,
-  },
-  compaction: {
-    mode: 'control-rpc',
-    autoTriggersSpontaneousTurn: false,
-    noopMeansCancel: true,
-    requiresProjectionRefreshAfter: true,
-    openCardMode: 'patch',
-    settleCardMode: 'snapshot',
-  },
-  retry: {
-    ownership: 'engine-frames',
-    maxEngineAttempts: 3,
-    supportsCancelRetry: true,
-    retryableStopReasons: ['error'],
-    emitsRetryFrames: true,
-    noticeMode: 'none',
-    settleOpenOnTurnEnd: true,
-    defaultMaxAttempts: 10,
-    requireActiveOnEnd: true,
-    emitsCancelOnAbort: true,
-  },
-  question: {
-    flow: 'single-request',
-    settleOpenOnTurnEnd: false,
-    supportsBackNavigation: true,
-    defaultSkipOptionId: 'skip',
-    emitResolvedOnSettleOpen: false,
-    clearFlowsOnSettleOpen: false,
-  },
-  subagentCard: {
-    cardMode: 'patch',
-    closeDebounceMs: 0,
-    splitCardsSupported: true,
-  },
-});
+/** 独立实例化 OmpAdapter 未从 plugin 注入时的保底协议画像（单源在 `plugins/omp.plugin.ts`）。 */
+export { DEFAULT_OMP_FALLBACK_PROFILE };
 
 export class OmpAdapter
   implements
@@ -326,6 +263,10 @@ export class OmpAdapter
     });
     this.controlPlane = new OmpControlPlane({
       kernel: this.kernel,
+      applyDecodeResult: (result) => this.pipeline.applyDecodeResult(result),
+      // K6 单一权威账：控制面直接复用 pipeline 的提问内核与回合末结算入口。
+      questionKernel: this.pipeline.question,
+      settleQuestionsOnTurnEnd: (opts) => this.pipeline.settleQuestionsOnTurnEnd(opts),
       census: this.dialectCensus,
       turnWatchdog: this.turnWatchdog,
       approvalMode: this.approvalMode,
@@ -340,7 +281,6 @@ export class OmpAdapter
         this.emitError(source, message, code, status, transient),
       emitQuestionRequest: (req) =>
         this.kernel.applyIntent({ kind: 'permission.request', ...req, isQuestion: true }),
-      questionProfile: this.pipeline.profile.question,
     });
     this.runtimeSync = new OmpRuntimeSync({
       emitFrame: (frame) => this.kernel.applyIntent(frame),
@@ -753,7 +693,7 @@ export class OmpAdapter
     this.turnWatchdog.feed();
     const e = decoded.event;
     if (e.kind !== 'extension_ui_request') {
-      this.kernel.applyDecodeResult(decoded.result);
+      this.pipeline.applyDecodeResult(decoded.result);
     }
 
     switch (e.kind) {

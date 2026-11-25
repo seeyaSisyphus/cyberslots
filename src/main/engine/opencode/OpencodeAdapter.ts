@@ -62,14 +62,15 @@ import {
   EngineSessionPipeline,
   TurnLifecycleKernel,
   TurnSettlementController,
-  createAuthoritativeKernelModes,
-  defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
-  type ProtocolProfile,
   type ResolvedProtocolProfile,
 } from '../ir';
-import { QuestionFlowController } from '../lifecycle/questionFlowController';
+// 单源：profile 定义在插件层，适配器只引用（保留 `DEFAULT_OPENCODE_FALLBACK_PROFILE`
+// 这个既有导出名，协议档测试与 wire 解码仍从本文件取）。插件对适配器只是
+// createAdapter 里的**动态** import，故此处静态引用不构成模块初始化环。
+import { DEFAULT_OPENCODE_FALLBACK_PROFILE } from '../plugins/opencode.plugin';
+import { QuestionFlowController, questionResolvedEventFromState } from '../lifecycle/questionFlowController';
 import type {
   CommandCatalogAware,
   Compactable,
@@ -192,67 +193,8 @@ function internalDirRules(): Json[] {
   return internalDirRuleCache;
 }
 
-export const DEFAULT_OPENCODE_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createAuthoritativeKernelModes(),
-  background: {
-    keyed: true,
-    pendingChannel: false,
-    pendingTtlMs: 0,
-    retiredMax: 64,
-    underflowPolicy: 'ignore',
-    survivableAcrossTurnKinds: ['subagent'],
-    scenarioLifecycle: 'spontaneous-two-turn',
-  },
-  turnSettlement: {
-    supportsSpontaneousTurns: true,
-    spontaneousStopReason: 'background',
-    continuationFlagMode: 'spontaneous',
-    supportsNoOpReplayGuard: true,
-  },
-  usage: {
-    accountingSource: 'step-snapshot',
-    rawInputIncludesCache: false,
-    foldSubagentIntoParent: true,
-    allowApproxFallback: false,
-    contextResetOnCompaction: true,
-    supportsNegativeResetDetection: true,
-  },
-  compaction: {
-    mode: 'rest-async',
-    autoTriggersSpontaneousTurn: true,
-    noopMeansCancel: false,
-    requiresProjectionRefreshAfter: true,
-    openCardMode: 'patch',
-    settleCardMode: 'snapshot',
-    includeSummaryContent: true,
-  },
-  retry: {
-    ownership: 'engine-frames',
-    maxEngineAttempts: 5,
-    supportsCancelRetry: false,
-    retryableStopReasons: ['error'],
-    emitsRetryFrames: true,
-    noticeMode: 'first-per-chain',
-    settleOpenOnTurnEnd: true,
-    defaultMaxAttempts: 11,
-    requireActiveOnEnd: true,
-    emitsCancelOnAbort: true,
-  },
-  question: {
-    flow: 'multi-step-form',
-    settleOpenOnTurnEnd: false,
-    supportsBackNavigation: true,
-    defaultSkipOptionId: 'skip',
-    emitResolvedOnSettleOpen: false,
-    clearFlowsOnSettleOpen: true,
-  },
-  subagentCard: {
-    cardMode: 'patch',
-    closeDebounceMs: 0,
-    splitCardsSupported: false,
-    emitCancelOnInterrupt: true,
-  },
-});
+/** 既有导出名保持稳定（`ir/protocolProfile.test`、`opencodeWireDecoder.test` 从这里取）。 */
+export { DEFAULT_OPENCODE_FALLBACK_PROFILE };
 
 export class OpencodeAdapter
   implements
@@ -342,8 +284,8 @@ export class OpencodeAdapter
    */
   private readonly childSessionByPermission = new Map<string, string>();
   /**
-   * 提问流 + 卡状态机（共享控制器 `QuestionFlowController`，契约 521）：
-   * 多问表单（`form.id` → flow）逐问出卡，每个子问题卡按 `${formId}#${idx}`
+   * 提问流 + 卡状态机（共享控制器 `QuestionFlowController` + pipeline K6 单一权威账，
+   * 契约 521）：多问表单（`form.id` → flow）逐问出卡，每个子问题卡按 `${formId}#${idx}`
    * 落账，整单 `Form.Answer` 从账推导（`buildFormAnswer`）。
    */
   private readonly questions: QuestionFlowController<PendingFormFlow>;
@@ -426,7 +368,8 @@ export class OpencodeAdapter
     );
     this.turnSettlement = this.pipeline.settlement;
     this.questions = new QuestionFlowController<PendingFormFlow>({
-      profile: this.pipeline.profile.question,
+      // K6 单一权威账：直接复用 pipeline 的提问内核，绝不再 private new 第二个。
+      questionKernel: this.pipeline.question,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.kernel.applyIntent({
@@ -472,7 +415,7 @@ export class OpencodeAdapter
       subscribeHub: (dir, sid, fn) => this.hub.subscribe(dir, sid, fn),
       toolCards: this.toolCards,
       emitFrame: (frame) => this.kernel.applyIntent(frame),
-      applyDecodeResult: (res) => this.kernel.applyDecodeResult(res),
+      applyDecodeResult: (res) => this.pipeline.applyDecodeResult(res),
       census: this.dialectCensus,
       emitToolSingle: (frame) => this.toolCards.emitSettle({ ...frame, mode: 'snapshot' }),
       registerBg: (id, bgOpts) => this.bg.register(id, bgOpts),
@@ -678,13 +621,17 @@ export class OpencodeAdapter
     this.hostExitUnsub = undefined;
     this.pendingPermissions.clear();
     this.childSessionByPermission.clear();
-    // 提问流同样清账：**只清本端台账，不向引擎发取消**。dispose 是「拆会话」，
-    // 共享 server 不随之停止（会话服务端持久化，下次 resume 还能续上）；此刻发
-    // DELETE 会把用户「稍后回这个会话继续答」的可能性一并抹掉。真正的「不再等应答」
-    // 由 cancel()（用户主动停止）与引擎侧的会话关闭兜底。
-    this.questions.clear();
     // 释放 = 本代内核与工具卡账作废（对齐其余引擎的 dispose 清账点；此后只可能是迟到帧兜底）。
+    // 开放提问由 `pipeline.dispose` 统一按 dispose 结清（K6 发裸 resolved，此后不再有
+    // 任何作答通道）；本地 flow/step 视图清理由 `questions.clear()` 跟随其后 ——
+    // 顺序反了会先 reset K6 账本，让 dispose 结算变成空操作。
+    //
+    // 清账**只清本端台账，不向引擎发取消**：dispose 是「拆会话」，共享 server 不随之
+    // 停止（会话服务端持久化，下次 resume 还能续上）；此刻发 DELETE 会把用户「稍后
+    // 回这个会话继续答」的可能性一并抹掉。真正的「不再等应答」由 cancel()（用户主动
+    // 停止）与引擎侧的会话关闭兜底。
     this.pipeline.dispose({ settleOpenTurn: false });
+    this.questions.clear();
     this.turnWatchdog.disarm();
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
   }
@@ -954,7 +901,7 @@ export class OpencodeAdapter
     // 引擎侧必须一并取消：v2 的 pending 表单 Cache `timeToLive = infinity`
     //（`core/form.ts`），不取消就永不回收，中断后模型仍卡在 question 工具上。
     this.questions.settleOpen('cancel', {
-      emitResolved: (state) => this.kernel.applyIntent({ kind: 'permission.resolved', requestId: state.requestId }),
+      emitResolved: (state) => this.kernel.applyIntent(questionResolvedEventFromState(state)),
       clearFlows: true,
       onFlowCleared: (_flowId, flow) => {
         // 带 message 的 DELETE：question 工具据此返回 ToolFailure（模型可见反馈、继续），
@@ -1295,7 +1242,7 @@ export class OpencodeAdapter
     }
     this.turnWatchdog.feed();
     const decoded = decodeOpencodeInboundSse(evt, { census: this.dialectCensus });
-    this.kernel.applyDecodeResult(decoded.result);
+    this.pipeline.applyDecodeResult(decoded.result);
     const e = decoded.event;
     switch (e.kind) {
       // -------------------------------------------- 回合收尾（v2 唯一真源）
@@ -1464,6 +1411,28 @@ export class OpencodeAdapter
     }
   }
 
+  /**
+   * 回合终态：开放提问统一交给 pipeline/K6 结清（正常 end_turn/background 只收口
+   * 回合级前台卡，会话级提问存活；取消/错误全清；dispose 另走 pipeline.dispose）。
+   * 适配器只按 K6 结果同步本地 flow/step 视图 —— 不再用 `questions.settleOpen(...)`
+   * 这类与 stopReason 无关的手工口径（它会把取消/错误也按「正常回合末」处理）。
+   */
+  private settleQuestionsForTurn(stopReason: string): void {
+    const res = this.pipeline.settleQuestionsOnTurnEnd({
+      stopReason,
+      turnId: this.turnId,
+      ...(stopReason === 'cancelled' ? { userStopped: true } : {}),
+    });
+    const flowIds = new Set<string>();
+    for (const record of res.settled) {
+      this.questions.dropStep(record.requestId);
+      if (record.flowId !== undefined) flowIds.add(record.flowId);
+    }
+    for (const flowId of flowIds) {
+      if (this.questions.getStepIdsForFlow(flowId).length === 0) this.questions.deleteFlow(flowId);
+    }
+  }
+
   private settleCurrentTurn(
     stopReason: string,
     explicitBackgroundKind?: 'compact' | 'goal-idle' | 'task',
@@ -1471,6 +1440,7 @@ export class OpencodeAdapter
   ): void {
     if (!this.turnSettlement.isTurnActive()) return;
     const wasSpontaneous = this.turnSettlement.isSpontaneous();
+    this.settleQuestionsForTurn(stopReason);
     this.engineRetry.settle(this.cancelRequested ? 'cancelled' : 'exhausted');
     if (stopReason === 'cancelled') this.steers.cancelUnconsumedSteers();
     for (const p of this.splitter.flush()) {

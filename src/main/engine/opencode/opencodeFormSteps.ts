@@ -8,7 +8,7 @@
  *   · `buildFormAnswer`：从 registry 里逐问答案拼服务端 `Form.Answer`：
  *     自由文本独占答案（多选回数组）、显式跳过 = 整键缺席、多选拷贝数组、单选取首项。
  *
- * 状态（`QuestionRegistry.open/answer`、`formSteps` 表）仍留在适配器。
+ * 状态（K6 的 open/answer 单账、`formSteps` 表）仍留在适配器。
  */
 import type { PermissionOptionView } from '@shared/types';
 

@@ -22,8 +22,24 @@ import type {
 } from './kapTranscriptTypes';
 
 /** compat-audit 的结构化摘要白名单 — 只允许标量计数/标识，禁止原始帧。 */
+/**
+ * 交互本地收口的权威来源（ingress tombstone 与 lifecycle resolve 共用）：
+ *   · authoritative-ended —— 服务端 `interaction ended` / 定性终态错误（40404/40902/41001/41002）；
+ *   · answered            —— 本端 POST 2xx（唯一「用户真答了」的出口）；
+ *   · reconcile-absent    —— 权威 pending 列表缺席；
+ *   · local-cancel        —— 会话终态/显式停止/回合末前台清理/换代时本地全收。
+ */
+export type KapInteractionTerminalSource =
+  | 'authoritative-ended'
+  | 'answered'
+  | 'reconcile-absent'
+  | 'local-cancel';
+
 export interface KapAuditSummary {
+  /** 冲突归属会话（仅 tombstone 冲突审计携带；用于运行时按会话路由不变量）。 */
+  sessionId?: string;
   id?: string; agentId?: string; kind?: string; phase?: string; code?: string;
+  source?: string;
   count?: number; bytes?: number; expected?: number; got?: number;
 }
 

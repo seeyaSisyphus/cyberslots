@@ -8,7 +8,8 @@ import type { EngineEvent } from '@shared/types';
 
 import { compatAudit } from '../compatAudit';
 import type { FacetedEngineAdapter } from '../EngineAdapter';
-import { QuestionRegistry } from '../lifecycle/questionRegistry';
+import { EngineSessionPipeline } from '../ir';
+import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { TurnWatchdog } from '../turnWatchdog';
 import type { AntigravityAdapterOptions } from './AntigravityAdapter';
 import {
@@ -1058,7 +1059,7 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
   });
 
   it('★ dispose 先以 dispose 理由结清挂起提问（而非被 turn-end 记为 skipped）', async () => {
-    const settleSpy = vi.spyOn(QuestionRegistry.prototype, 'settleOpen');
+    const settleSpy = vi.spyOn(EngineSessionPipeline.prototype, 'settleQuestionsOnTurnEnd');
     try {
       const h = harness({
         promptHandler: `
@@ -1070,9 +1071,29 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
       await waitFor(() => of(h.events, 'permission.request').length > 0);
       await h.adapter.dispose();
       await turn;
-      expect(settleSpy.mock.calls[0]?.[0]).toBe('dispose');
+      // K6 单账：dispose 的第一笔结算必须是 dispose 理由（早于 driver 的 turn-end 兜底）。
+      expect(settleSpy.mock.calls[0]?.[0]).toMatchObject({ reason: 'dispose' });
+      expect(of(h.events, 'permission.resolved')).toHaveLength(1);
     } finally {
       settleSpy.mockRestore();
+    }
+  });
+
+  it('★ 回合终态按真实 stopReason 交 pipeline/K6 结清，不再走本地 settleOpen 口径', async () => {
+    const settleSpy = vi.spyOn(EngineSessionPipeline.prototype, 'settleQuestionsOnTurnEnd');
+    const localSettleSpy = vi.spyOn(QuestionFlowController.prototype, 'settleOpen');
+    try {
+      const h = harness({
+        promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+      });
+      await h.adapter.start();
+      await h.adapter.prompt('plain');
+      expect(settleSpy.mock.calls.some(([opts]) => opts?.stopReason === 'end_turn' && opts.turnId === 1)).toBe(true);
+      expect(localSettleSpy).not.toHaveBeenCalled();
+      expect(of(h.events, 'turn.ended').at(-1)?.stopReason).toBe('end_turn');
+    } finally {
+      settleSpy.mockRestore();
+      localSettleSpy.mockRestore();
     }
   });
 

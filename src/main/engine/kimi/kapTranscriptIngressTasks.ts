@@ -122,13 +122,6 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     });
   }
 
-  protected override resolveInteractionOnce(agentId: string, interactionId: string): void {
-    const proj = this.projection(agentId);
-    if (proj.resolvedInteractions.has(interactionId)) return;
-    proj.resolvedInteractions.add(interactionId);
-    this.deps.resolveInteraction(interactionId);
-  }
-
   /**
    * 扁平 `task` 帧（KAP 1.0 的 task 实体线，**没有** transcript op 包装）→ 同一套
    * task 投影。帧上 `parent_tool_call_id` 是父卡绑定证据（与 turn header 的

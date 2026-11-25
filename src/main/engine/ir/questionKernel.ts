@@ -1,5 +1,16 @@
 import type { EngineEvent } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
+import {
+  interactionPersistenceOf,
+  isBlockingInteraction,
+  survivesTurnEnd,
+  type InteractionPersistence,
+  type TurnEndCtx,
+} from '@shared/interactionPolicy';
+import {
+  withInteractionResolution,
+  type InteractionResolutionSource,
+} from '@shared/interactionResolution';
 
 export interface QuestionKernelOptionView {
   readonly optionId: string;
@@ -24,6 +35,7 @@ export type QuestionOutcome = 'answered' | 'skipped' | 'cancelled';
 export type QuestionSettleReason = 'turn-end' | 'cancel' | 'dispose' | 'error';
 
 export const DEFAULT_QUESTION_KERNEL_PROFILE: QuestionKernelProfile = {
+  authority: 'tool-lifecycle',
   flow: 'multi-step-form',
   settleOpenOnTurnEnd: false,
   supportsBackNavigation: true,
@@ -53,8 +65,22 @@ export interface QuestionRecord {
   readonly status: 'pending' | 'settled';
   readonly outcome?: QuestionOutcome;
   readonly answer?: QuestionAnswerSnapshot;
+  /** 兼容旧字段：后台提问（等价于 `blocking === false`）。 */
+  readonly background: boolean;
+  /** 是否阻塞前台回合（正交维度，见 `@shared/interactionPolicy`）。 */
+  readonly blocking: boolean;
+  /** 存活维度：turn = 回合末收口；session = 跨回合等待作答。 */
+  readonly persistence: InteractionPersistence;
+  readonly toolCallId?: string;
   readonly openedAtMs: number;
   readonly settledAtMs?: number;
+}
+
+/** 工具调用先于 interaction 到达时的有界 detached 元数据（供 requested 原位升级）。 */
+export interface DetachedQuestionRef {
+  readonly toolCallId?: string;
+  readonly flowId?: string;
+  readonly atMs: number;
 }
 
 export interface QuestionKernelState {
@@ -63,6 +89,12 @@ export interface QuestionKernelState {
   readonly settledOrder: readonly string[];
   readonly steps: Readonly<Record<string, { readonly flowId: string; readonly idx: number }>>;
   readonly flows: readonly string[];
+  /** 有界 detached 元数据（tool_call 或 interaction 任意先到）。 */
+  readonly detached: readonly DetachedQuestionRef[];
+  /** 已结清 requestId 的有界 FIFO tombstone（payload 淘汰后仍拒绝重放复活）。 */
+  readonly settledTombstones: readonly string[];
+  /** dispose 后拒绝一切迟到 requested/answer；`reset` 才重新开。 */
+  readonly disposed: boolean;
   readonly lastTransitionAtMs: number;
 }
 
@@ -77,6 +109,15 @@ export type QuestionKernelSignal =
       readonly header?: string;
       readonly multi?: boolean;
       readonly options?: readonly QuestionKernelOptionView[];
+      readonly toolCallId?: string;
+      /** 后台提问兼容位。 */
+      readonly background?: boolean;
+      /** 是否阻塞前台（缺省由 background 推导）。 */
+      readonly blocking?: boolean;
+      /** 显式存活维度（缺省由 background / blocking 推导）。 */
+      readonly persistence?: InteractionPersistence;
+      /** 仅显式「返回上一题」才允许重开已结清卡（普通服务端重放永不重开）。 */
+      readonly reopen?: boolean;
       readonly atMs?: number;
     }
   | {
@@ -136,6 +177,14 @@ export type QuestionKernelSignal =
     }
   | {
       readonly kind: 'question.control';
+      readonly op: 'upgrade-detached';
+      readonly toolCallId?: string;
+      readonly flowId?: string;
+      readonly requestId?: string;
+      readonly atMs?: number;
+    }
+  | {
+      readonly kind: 'question.control';
       readonly op: 'turn-ended';
       readonly reason?: QuestionSettleReason;
       readonly turnId?: number;
@@ -158,9 +207,13 @@ export interface QuestionKernelStepResult {
   readonly echos: Readonly<Record<string, QuestionAnswerEcho | undefined>>;
   readonly conflict?: string;
   readonly duplicateIgnored: boolean;
+  /** `upgrade-detached` 原位升级的 pending 卡（含 requested 命中 detached 元数据的升级）。 */
+  readonly upgraded: readonly QuestionRecord[];
 }
 
 const MAX_SETTLED_RECORDS = 256;
+const MAX_SETTLED_TOMBSTONES = 4096;
+const MAX_DETACHED_REFS = 64;
 
 export function createInitialQuestionState(): QuestionKernelState {
   return {
@@ -169,8 +222,20 @@ export function createInitialQuestionState(): QuestionKernelState {
     settledOrder: [],
     steps: {},
     flows: [],
+    detached: [],
+    settledTombstones: [],
+    disposed: false,
     lastTransitionAtMs: 0,
   };
+}
+
+function rememberSettledTombstone(
+  tombstones: readonly string[],
+  requestId: string,
+): readonly string[] {
+  if (tombstones[tombstones.length - 1] === requestId) return tombstones;
+  const kept = tombstones.filter((id) => id !== requestId);
+  return [...kept, requestId].slice(-MAX_SETTLED_TOMBSTONES);
 }
 
 export function isQuestionBackOption(optionId: string | string[] | undefined, note?: string): boolean {
@@ -235,6 +300,7 @@ function pruneSettledRecords(
 
 function resolveQuestionProfile(profile: QuestionKernelProfile): Required<QuestionKernelProfile> {
   return {
+    authority: profile.authority ?? 'tool-lifecycle',
     flow: profile.flow,
     settleOpenOnTurnEnd: profile.settleOpenOnTurnEnd,
     supportsBackNavigation: profile.supportsBackNavigation !== false,
@@ -255,7 +321,87 @@ function noopQuestionResult(
     settled: [],
     echos: {},
     duplicateIgnored: false,
+    upgraded: [],
     ...extra,
+  };
+}
+
+function rememberDetachedRef(
+  refs: readonly DetachedQuestionRef[],
+  ref: DetachedQuestionRef,
+): readonly DetachedQuestionRef[] {
+  if (ref.toolCallId === undefined && ref.flowId === undefined) return refs;
+  const kept = refs.filter(
+    (entry) =>
+      !(ref.toolCallId !== undefined && entry.toolCallId === ref.toolCallId) &&
+      !(ref.flowId !== undefined && entry.flowId === ref.flowId),
+  );
+  return [...kept, ref].slice(-MAX_DETACHED_REFS);
+}
+
+function findDetachedRef(
+  refs: readonly DetachedQuestionRef[],
+  signal: { readonly toolCallId?: string; readonly flowId?: string },
+): DetachedQuestionRef | undefined {
+  for (let i = refs.length - 1; i >= 0; i -= 1) {
+    const ref = refs[i];
+    if (ref === undefined) continue;
+    if (signal.toolCallId !== undefined && ref.toolCallId === signal.toolCallId) return ref;
+    if (signal.flowId !== undefined && ref.flowId === signal.flowId) return ref;
+  }
+  return undefined;
+}
+
+/** 记录级交互维度：只允许「升级」（background/session），绝不因重复帧降级。 */
+function mergeInteractionFlags(
+  record: QuestionRecord,
+  incoming: {
+    readonly background: boolean;
+    readonly blocking: boolean;
+    readonly persistence: InteractionPersistence;
+    readonly toolCallId?: string;
+  },
+): QuestionRecord {
+  const background = record.background || incoming.background;
+  const blocking = record.blocking && incoming.blocking;
+  const persistence: InteractionPersistence =
+    record.persistence === 'session' || incoming.persistence === 'session' ? 'session' : 'turn';
+  const toolCallId = record.toolCallId ?? incoming.toolCallId;
+  if (
+    background === record.background &&
+    blocking === record.blocking &&
+    persistence === record.persistence &&
+    toolCallId === record.toolCallId
+  ) {
+    return record;
+  }
+  return {
+    ...record,
+    background,
+    blocking,
+    persistence,
+    ...(toolCallId === undefined ? {} : { toolCallId }),
+  };
+}
+
+function interactionDefaults(signal: {
+  readonly background?: boolean;
+  readonly blocking?: boolean;
+  readonly persistence?: InteractionPersistence;
+}): {
+  background: boolean;
+  blocking: boolean;
+  persistence: InteractionPersistence;
+} {
+  const shape = {
+    background: signal.background === true,
+    blocking: signal.blocking,
+    persistence: signal.persistence,
+  };
+  return {
+    background: shape.background,
+    blocking: isBlockingInteraction(shape),
+    persistence: interactionPersistenceOf(shape),
   };
 }
 
@@ -309,16 +455,40 @@ function buildAnswerSnapshot(
   return undefined;
 }
 
+/** 回合收口原因 → 收口来源；本地 turn-end/error 不冒充服务端权威终态。 */
+function settleReasonResolution(reason: QuestionSettleReason): InteractionResolutionSource | undefined {
+  switch (reason) {
+    case 'cancel':
+    case 'dispose':
+      return 'local-cancel';
+    case 'error':
+    case 'turn-end':
+      return undefined;
+  }
+}
+
+/** 单卡终结信号 → 合法收口来源。 */
+function signalResolution(
+  phase: 'answered' | 'skipped' | 'cancelled' | 'engine-settled',
+  echo: QuestionAnswerEcho | undefined,
+): InteractionResolutionSource {
+  if (phase === 'answered' || phase === 'skipped') return echo === undefined ? 'local-cancel' : 'answered';
+  if (phase === 'cancelled') return 'local-cancel';
+  return 'authoritative-ended';
+}
+
 function settledFrameFor(
   requestId: string,
   echo: QuestionAnswerEcho | undefined,
+  source: InteractionResolutionSource | undefined,
 ): CanonicalFrame {
-  return {
+  const frame = {
     kind: 'permission.resolved',
     requestId,
     ...(echo?.optionId === undefined ? {} : { optionId: echo.optionId }),
     ...(echo?.note === undefined ? {} : { note: echo.note }),
-  };
+  } as const;
+  return source === undefined ? frame : withInteractionResolution(frame, source);
 }
 
 export function reduceQuestionKernel(
@@ -329,6 +499,10 @@ export function reduceQuestionKernel(
 ): QuestionKernelStepResult {
   const p = resolveQuestionProfile(profile);
   const atMs = signal.atMs ?? clockMs;
+
+  if (state.disposed && !(signal.kind === 'question.control' && signal.op === 'reset')) {
+    return noopQuestionResult(state, { duplicateIgnored: true });
+  }
 
   if (signal.kind === 'question.control') {
     switch (signal.op) {
@@ -393,6 +567,49 @@ export function reduceQuestionKernel(
         });
       }
 
+      case 'upgrade-detached': {
+        const toolCallId =
+          signal.toolCallId !== undefined && signal.toolCallId.trim().length > 0
+            ? signal.toolCallId
+            : undefined;
+        const flowId =
+          signal.flowId !== undefined && signal.flowId.trim().length > 0 ? signal.flowId : undefined;
+        if (toolCallId === undefined && flowId === undefined && signal.requestId === undefined) {
+          return noopQuestionResult(state, { conflict: 'empty detached ref' });
+        }
+        const detached = rememberDetachedRef(state.detached, {
+          ...(toolCallId === undefined ? {} : { toolCallId }),
+          ...(flowId === undefined ? {} : { flowId }),
+          atMs,
+        });
+        const nextRecords: Record<string, QuestionRecord> = { ...state.records };
+        const upgraded: QuestionRecord[] = [];
+        for (const requestId of state.pendingOrder) {
+          const rec = nextRecords[requestId];
+          if (rec === undefined || rec.status !== 'pending') continue;
+          const matchesRequest = signal.requestId !== undefined && requestId === signal.requestId;
+          const matchesTool =
+            toolCallId !== undefined && rec.toolCallId !== undefined && rec.toolCallId === toolCallId;
+          const matchesFlow = flowId !== undefined && rec.flowId === flowId;
+          if (!matchesRequest && !matchesTool && !matchesFlow) continue;
+          const next = mergeInteractionFlags(rec, {
+            background: true,
+            blocking: false,
+            persistence: 'session',
+            ...(toolCallId === undefined ? {} : { toolCallId }),
+          });
+          if (next === rec) continue;
+          nextRecords[requestId] = next;
+          upgraded.push(next);
+        }
+        return noopQuestionResult(
+          upgraded.length > 0
+            ? { ...state, records: nextRecords, detached, lastTransitionAtMs: atMs }
+            : { ...state, detached },
+          { upgraded },
+        );
+      }
+
       case 'finish-flow': {
         const nextRecords: Record<string, QuestionRecord> = { ...state.records };
         let nextSettledOrder = [...state.settledOrder];
@@ -425,7 +642,13 @@ export function reduceQuestionKernel(
             const echo = questionKernelEcho(done, skipOptionId);
             echos[reqId] = echo;
             if (signal.emitResolved === true) {
-              frames.push(settledFrameFor(reqId, echo));
+              frames.push(
+                settledFrameFor(
+                  reqId,
+                  echo,
+                  signal.settleOutcome === 'cancelled' ? 'local-cancel' : 'authoritative-ended',
+                ),
+              );
             }
           } else {
             nextPendingOrder.push(reqId);
@@ -436,6 +659,10 @@ export function reduceQuestionKernel(
         for (const [reqId, step] of Object.entries(nextSteps)) {
           if (step.flowId === signal.flowId) delete nextSteps[reqId];
         }
+        let nextTombstones = state.settledTombstones;
+        for (const record of settled) {
+          nextTombstones = rememberSettledTombstone(nextTombstones, record.requestId);
+        }
         const pruned = pruneSettledRecords(nextRecords, nextSettledOrder);
         return {
           state: {
@@ -444,28 +671,40 @@ export function reduceQuestionKernel(
             settledOrder: pruned.settledOrder,
             steps: nextSteps,
             flows: state.flows.filter((id) => id !== signal.flowId),
+            detached: state.detached,
+            settledTombstones: nextTombstones,
+            disposed: state.disposed,
             lastTransitionAtMs: atMs,
           },
           frames,
           settled,
           echos,
           duplicateIgnored: false,
+          upgraded: [],
         };
       }
 
       case 'turn-ended': {
         const reason = signal.reason ?? 'turn-end';
-        const isTurnEnd = reason === 'turn-end' || reason === 'error';
+        const isTurnEnd = reason === 'turn-end';
         if (isTurnEnd && !signal.forceSettle && !p.settleOpenOnTurnEnd) {
           return noopQuestionResult(state);
         }
-        const requested: QuestionOutcome = isTurnEnd ? 'skipped' : 'cancelled';
+        const requested: QuestionOutcome =
+          reason === 'turn-end' || reason === 'error' ? 'skipped' : 'cancelled';
         const skipOptionId =
           signal.skipOptionId !== undefined ? signal.skipOptionId : p.defaultSkipOptionId;
         const shouldEmitResolved =
           signal.emitResolved !== undefined ? signal.emitResolved : p.emitResolvedOnSettleOpen;
         const shouldClearFlows =
           signal.clearFlows !== undefined ? signal.clearFlows : p.clearFlowsOnSettleOpen;
+        const turnEndCtx: TurnEndCtx = isTurnEnd
+          ? { stopReason: 'end_turn' }
+          : reason === 'dispose'
+            ? { dispose: true }
+            : reason === 'error'
+              ? { stopReason: 'error' }
+              : { userStopped: true };
 
         const nextRecords: Record<string, QuestionRecord> = { ...state.records };
         const nextSettledOrder = [...state.settledOrder];
@@ -478,9 +717,22 @@ export function reduceQuestionKernel(
         for (const reqId of state.pendingOrder) {
           const rec = nextRecords[reqId];
           if (!rec || rec.status !== 'pending') continue;
-          if (signal.turnId !== undefined && rec.turnId !== signal.turnId) {
-            remainingPending.push(reqId);
-            continue;
+          // 正常回合末：只有「明确属于后续在途回合」的卡才保留（避免把新回合的
+          // 提问误收口）；同回合 / 旧回合 / 无 turnId 的回合级卡一律结清，
+          // 会话级卡仍由 survivesTurnEnd 决定是否跨回合存活。
+          if (isTurnEnd) {
+            if (
+              signal.turnId !== undefined &&
+              rec.turnId !== undefined &&
+              rec.turnId > signal.turnId
+            ) {
+              remainingPending.push(reqId);
+              continue;
+            }
+            if (survivesTurnEnd(rec, turnEndCtx)) {
+              remainingPending.push(reqId);
+              continue;
+            }
           }
           const done: QuestionRecord = {
             ...rec,
@@ -495,7 +747,9 @@ export function reduceQuestionKernel(
           const echo = questionKernelEcho(done, skipOptionId);
           echos[reqId] = echo;
           if (shouldEmitResolved) {
-            frames.push(settledFrameFor(reqId, echo));
+            // turn-end 一律裸 resolved：recordOnly 的未确认答案不得当成作答回带。
+            // cancel/dispose 标本地取消；turn-end/error 留空，绝不冒充服务端权威终态。
+            frames.push(settledFrameFor(reqId, undefined, settleReasonResolution(reason)));
           }
         }
 
@@ -515,6 +769,10 @@ export function reduceQuestionKernel(
           nextFlows = nextFlows.filter((id) => activeFlowIds.has(id));
         }
 
+        let nextTombstones = state.settledTombstones;
+        for (const record of settled) {
+          nextTombstones = rememberSettledTombstone(nextTombstones, record.requestId);
+        }
         const pruned = pruneSettledRecords(nextRecords, nextSettledOrder);
         return {
           state: {
@@ -523,12 +781,16 @@ export function reduceQuestionKernel(
             settledOrder: pruned.settledOrder,
             steps: nextSteps,
             flows: nextFlows,
+            detached: state.detached,
+            settledTombstones: nextTombstones,
+            disposed: state.disposed || reason === 'dispose',
             lastTransitionAtMs: atMs,
           },
           frames,
           settled,
           echos,
           duplicateIgnored: false,
+          upgraded: [],
         };
       }
     }
@@ -542,6 +804,17 @@ export function reduceQuestionKernel(
   switch (signal.phase) {
     case 'requested': {
       const existing = state.records[signal.requestId];
+      const reopen = signal.reopen === true;
+      const tombstoned = state.settledTombstones.includes(signal.requestId);
+      // 已答 / 已取消卡的服务端重放：payload 即使已淘汰，tombstone 仍拒绝复活。
+      // 只有显式 reopen（多问「返回上一题」）才允许开新代。
+      if (!reopen && (existing?.status === 'settled' || (existing === undefined && tombstoned))) {
+        return noopQuestionResult(state, { duplicateIgnored: true });
+      }
+      const detachedHit = findDetachedRef(state.detached, signal);
+      const incoming = detachedHit !== undefined
+        ? { background: true, blocking: false, persistence: 'session' as const }
+        : interactionDefaults(signal);
       if (existing && existing.status === 'pending') {
         if (
           existing.turnId !== undefined &&
@@ -565,7 +838,23 @@ export function reduceQuestionKernel(
           signal.flowId !== undefined && signal.stepIdx !== undefined
             ? { ...state.steps, [signal.requestId]: { flowId: signal.flowId, idx: signal.stepIdx } }
             : state.steps;
-        return noopQuestionResult({ ...state, steps: nextSteps });
+        const merged = mergeInteractionFlags(existing, {
+          ...incoming,
+          ...(signal.toolCallId === undefined ? {} : { toolCallId: signal.toolCallId }),
+        });
+        const upgraded = merged === existing ? [] : [merged];
+        return noopQuestionResult(
+          {
+            ...state,
+            records: merged === existing ? state.records : { ...state.records, [signal.requestId]: merged },
+            steps: nextSteps,
+            ...(tombstoned
+              ? { settledTombstones: state.settledTombstones.filter((id) => id !== signal.requestId) }
+              : {}),
+            ...(upgraded.length > 0 ? { lastTransitionAtMs: atMs } : {}),
+          },
+          { upgraded },
+        );
       }
 
       const record: QuestionRecord = {
@@ -574,10 +863,14 @@ export function reduceQuestionKernel(
         options: signal.options ? [...signal.options] : [],
         status: 'pending',
         openedAtMs: atMs,
+        background: incoming.background,
+        blocking: incoming.blocking,
+        persistence: incoming.persistence,
         ...(signal.header === undefined ? {} : { header: signal.header }),
         ...(signal.flowId === undefined ? {} : { flowId: signal.flowId }),
         ...(signal.stepIdx === undefined ? {} : { stepIdx: signal.stepIdx }),
         ...(signal.turnId === undefined ? {} : { turnId: signal.turnId }),
+        ...(signal.toolCallId === undefined ? {} : { toolCallId: signal.toolCallId }),
       };
       const nextSettledOrder = state.settledOrder.filter((id) => id !== signal.requestId);
       const nextPendingOrder = state.pendingOrder.includes(signal.requestId)
@@ -599,6 +892,7 @@ export function reduceQuestionKernel(
         settledOrder: nextSettledOrder,
         steps: nextSteps,
         flows: nextFlows,
+        settledTombstones: state.settledTombstones.filter((id) => id !== signal.requestId),
         lastTransitionAtMs: atMs,
       });
     }
@@ -625,7 +919,7 @@ export function reduceQuestionKernel(
       const pruned = pruneSettledRecords(nextRecords, nextSettledOrder);
       const frames: CanonicalFrame[] =
         signal.emitResolved !== false
-          ? [{ kind: 'permission.resolved', requestId: signal.requestId }]
+          ? [settledFrameFor(signal.requestId, undefined, 'navigation')]
           : [];
       return {
         state: {
@@ -634,12 +928,16 @@ export function reduceQuestionKernel(
           settledOrder: pruned.settledOrder,
           steps: nextSteps,
           flows: state.flows,
+          detached: state.detached,
+          settledTombstones: rememberSettledTombstone(state.settledTombstones, signal.requestId),
+          disposed: state.disposed,
           lastTransitionAtMs: atMs,
         },
         frames,
         settled: [done],
         echos: {},
         duplicateIgnored: false,
+        upgraded: [],
       };
     }
 
@@ -669,6 +967,7 @@ export function reduceQuestionKernel(
           settled: [existing],
           echos: { [signal.requestId]: questionKernelEcho(existing, skipOptionId) },
           duplicateIgnored: true,
+          upgraded: [],
         };
       }
 
@@ -705,7 +1004,9 @@ export function reduceQuestionKernel(
       const pruned = pruneSettledRecords(nextRecords, nextSettledOrder);
       const echo = questionKernelEcho(done, skipOptionId);
       const frames: CanonicalFrame[] =
-        signal.emitResolved === true ? [settledFrameFor(signal.requestId, echo)] : [];
+        signal.emitResolved === true
+          ? [settledFrameFor(signal.requestId, echo, signalResolution(signal.phase, echo))]
+          : [];
       return {
         state: {
           records: pruned.records,
@@ -713,12 +1014,16 @@ export function reduceQuestionKernel(
           settledOrder: pruned.settledOrder,
           steps: nextSteps,
           flows: state.flows,
+          detached: state.detached,
+          settledTombstones: rememberSettledTombstone(state.settledTombstones, signal.requestId),
+          disposed: state.disposed,
           lastTransitionAtMs: atMs,
         },
         frames,
         settled: [done],
         echos: { [signal.requestId]: echo },
         duplicateIgnored: false,
+        upgraded: [],
       };
     }
   }

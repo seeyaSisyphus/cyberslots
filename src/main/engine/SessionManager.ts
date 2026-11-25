@@ -2467,6 +2467,7 @@ export class SessionManager implements SessionPort {
   async disposeAll(): Promise<void> {
     this.offProtocolIssue();
     await this.runtimeLifecycle.disposeAll();
+    this.turnInvariants.dispose();
     this.towerOps.clearAll();
     disposeAllManagerState(this.lifecycleResetHost);
     this.runtimeWireRecorders.clear();

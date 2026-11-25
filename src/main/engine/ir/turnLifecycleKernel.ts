@@ -1,4 +1,5 @@
 import type { EngineId, SessionStatus, TurnOrigin } from '@shared/types';
+import { isBlockingInteraction } from '@shared/interactionPolicy';
 import type { ToolCardController, ToolCardControllerCallOpts, ToolCardControllerOptions } from '../lifecycle/toolCardController';
 import type { SweepReason, ToolCardState } from '../lifecycle/toolCardRegistry';
 import type { NormalizedIntent, WireDecodeResult } from './decoderContract';
@@ -425,7 +426,7 @@ export class TurnLifecycleKernel {
         }
         break;
       case 'permission.request':
-        if (this.lifecycleState === 'running' || this.lifecycleState === 'idle') {
+        if (isBlockingInteraction(frame) && (this.lifecycleState === 'running' || this.lifecycleState === 'idle')) {
           this.lifecycleState = 'awaiting';
         }
         break;

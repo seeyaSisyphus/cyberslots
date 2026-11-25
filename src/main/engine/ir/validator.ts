@@ -96,6 +96,22 @@ export function validateCanonicalFrame(frame: unknown): CanonicalValidationResul
       if (f.allowFreeText !== undefined && typeof f.allowFreeText !== 'boolean') {
         errors.push('permission.request.allowFreeText 必须是布尔值');
       }
+      if (f.background !== undefined && typeof f.background !== 'boolean') {
+        errors.push('permission.request.background 必须是布尔值');
+      }
+      if (f.blocking !== undefined && typeof f.blocking !== 'boolean') {
+        errors.push('permission.request.blocking 必须是布尔值');
+      }
+      if (
+        f.persistence !== undefined &&
+        f.persistence !== 'turn' &&
+        f.persistence !== 'session'
+      ) {
+        errors.push('permission.request.persistence 必须是 turn / session');
+      }
+      if (f.reopen !== undefined && typeof f.reopen !== 'boolean') {
+        errors.push('permission.request.reopen 必须是布尔值');
+      }
       if (typeof f.title !== 'string') errors.push('permission.request.title 必须是字符串');
       if (!Array.isArray(f.options)) errors.push('permission.request.options 必须是数组');
       break;

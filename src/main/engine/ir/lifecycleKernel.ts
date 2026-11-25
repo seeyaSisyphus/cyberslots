@@ -1,4 +1,6 @@
 import type { EngineEvent, EngineId, SessionStatus } from '@shared/types';
+import { isBlockingInteraction } from '@shared/interactionPolicy';
+import { readInteractionResolution, withInteractionResolution } from '@shared/interactionResolution';
 import { log } from '../../log/logger';
 import {
   ToolCardController,
@@ -63,7 +65,11 @@ export interface CanonicalLifecycleDisposeOptions {
  */
 export function canonicalFrameToEngineEvent(frame: CanonicalFrame): EngineEvent {
   const { kind, ...rest } = frame;
-  return { ...rest, type: kind } as EngineEvent;
+  const event = { ...rest, type: kind } as EngineEvent;
+  // 收口来源只活在对象身份的 WeakMap 里：帧 → 事件的桥接必须原样带上，
+  // 否则 G1 提前取消判定会把所有合法取消都当成无来源裸收口。
+  const source = readInteractionResolution(frame);
+  return source === undefined ? event : withInteractionResolution(event, source);
 }
 
 /**
@@ -199,7 +205,7 @@ export class CanonicalLifecycleKernel {
     } else if (frame.kind === 'session.status') {
       this.state = frame.status;
     } else if (frame.kind === 'permission.request') {
-      if (this.state === 'running' || this.state === 'idle') {
+      if (isBlockingInteraction(frame) && (this.state === 'running' || this.state === 'idle')) {
         this.state = 'awaiting';
       }
     } else if (frame.kind === 'permission.resolved') {

@@ -260,7 +260,6 @@ export class TurnOrdering {
       return;
     }
     if (event.type === 'turn.ended') {
-      this.flushBoundarySteers(sessionId, event.turnId, 'turn-end');
       const messageIds = this.host.pendingConfirmableSteerIds(sessionId);
       for (const messageId of messageIds) this.host.cancelConfirmableSteer(sessionId, messageId);
       if (messageIds.length > 0) {
@@ -274,6 +273,22 @@ export class TurnOrdering {
       return;
     }
     this.flushBoundarySteersBeforeOutput(sessionId, event);
+  }
+
+  /** turn.ended 落盘后兑现未在旧回合内产出新回复的边界 steer：落在 turn_end 之后，
+   *  避免上一回合的耗时/token 统计行挂在用户 steer 气泡下方；正常收尾时登记
+   *  dispatchOwner，让 Kimi 等「steer 切新回合」引擎的下一轮 turn.started 自动认领。 */
+  afterEngineEvent(sessionId: string, event: EngineEvent): void {
+    if (event.type !== 'turn.ended') return;
+    const bindNextTurnOwner =
+      event.userStopped !== true &&
+      event.stopReason !== 'cancelled' &&
+      event.stopReason !== 'interrupted' &&
+      event.stopReason !== 'error';
+    this.flushBoundarySteers(sessionId, event.turnId, 'turn-end', false, {
+      afterTurnEnd: true,
+      bindNextTurnOwner,
+    });
   }
 
   queueBoundarySteer(sessionId: string, item: PendingSteerBoundary): void {
@@ -298,7 +313,13 @@ export class TurnOrdering {
     return this.pendingSteerBoundaries.has(sessionId);
   }
 
-  private flushBoundarySteers(sessionId: string, turnId: number | undefined, reason: string, onlyReady = false): void {
+  private flushBoundarySteers(
+    sessionId: string,
+    turnId: number | undefined,
+    reason: string,
+    onlyReady = false,
+    opts?: { afterTurnEnd?: boolean; bindNextTurnOwner?: boolean },
+  ): void {
     const pending = this.pendingSteerBoundaries.get(sessionId);
     if (!pending?.length) return;
     const matches = (item: PendingSteerBoundary): boolean =>
@@ -312,13 +333,24 @@ export class TurnOrdering {
     for (const item of selected) {
       this.host.forward(sessionId, {
         type: 'user.echo',
-        turnId: item.activeTurnId ?? turnId ?? 0,
+        turnId: opts?.afterTurnEnd ? 0 : (item.activeTurnId ?? turnId ?? 0),
         text: item.text,
         attachments: item.attachments,
         ...(item.selections?.length ? { selections: item.selections } : {}),
         ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
         messageId: item.messageId,
       });
+    }
+    if (opts?.afterTurnEnd && opts.bindNextTurnOwner) {
+      const epoch = this.host.adapterEpoch(sessionId);
+      const lastWithId = [...selected].reverse().find((item) => item.messageId);
+      if (lastWithId?.messageId && !this.dispatchOwnerFor(sessionId, epoch)) {
+        this.setDispatchOwner(sessionId, {
+          messageId: lastWithId.messageId,
+          origin: 'steer',
+          epoch,
+        });
+      }
     }
     this.host.log('info', 'pending steer echoed at clean boundary', {
       sessionId,

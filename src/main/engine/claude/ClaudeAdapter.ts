@@ -48,80 +48,14 @@ import {
   reportProtocolIssue,
   TurnLifecycleKernel,
   TurnSettlementController,
-  createAuthoritativeKernelModes,
-  defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
-  type ProtocolProfile,
 } from '../ir';
+import { CLAUDE_PROTOCOL_PROFILE } from '../plugins/claude.plugin';
 import { parseClaudeWireLine } from './dialect/wireParse';
 
-export const DEFAULT_CLAUDE_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createAuthoritativeKernelModes(),
-  background: {
-    keyed: true,
-    pendingChannel: true,
-    pendingTtlMs: 30_000,
-    retiredMax: 64,
-    underflowPolicy: 'compensate',
-    survivableAcrossTurnKinds: ['subagent', 'monitor', 'local_bash'],
-    scenarioLifecycle: 'held-single-turn',
-  },
-  turnSettlement: {
-    supportsSpontaneousTurns: true,
-    spontaneousStopReason: 'background',
-    continuationFlagMode: 'held',
-    supportsNoOpReplayGuard: true,
-    settleOpenQuestionsOnTurnEnd: true,
-  },
-  usage: {
-    accountingSource: 'cumulative',
-    rawInputIncludesCache: false,
-    foldSubagentIntoParent: true,
-    allowApproxFallback: true,
-    contextResetOnCompaction: true,
-    supportsNegativeResetDetection: true,
-  },
-  compaction: {
-    mode: 'prompt-command',
-    autoTriggersSpontaneousTurn: false,
-    noopMeansCancel: true,
-    requiresProjectionRefreshAfter: false,
-    openCardMode: 'snapshot',
-    settleCardMode: 'patch',
-    reuseCardWithinTurn: true,
-  },
-  retry: {
-    ownership: 'hybrid',
-    maxEngineAttempts: 3,
-    supportsCancelRetry: false,
-    retryableStopReasons: ['error'],
-    emitsRetryFrames: false,
-    noticeMode: 'threshold',
-    noticeThreshold: 3,
-    settleOpenOnTurnEnd: false,
-  },
-  question: {
-    flow: 'multi-step-form',
-    settleOpenOnTurnEnd: true,
-    supportsBackNavigation: true,
-    defaultSkipOptionId: 'skip',
-    emitResolvedOnSettleOpen: false,
-    clearFlowsOnSettleOpen: true,
-  },
-  subagentCard: {
-    cardMode: 'patch',
-    closeDebounceMs: 500,
-    splitCardsSupported: false,
-    emitCancelOnInterrupt: true,
-  },
-  versionGates: { goalCommand: true, forwardSubagentText: true, subagentModelOverridesAll: true },
-  versionOverrides: [
-    { range: '<2.1.0', patch: { versionGates: { goalCommand: false } } },
-    { range: '<2.1.220', patch: { versionGates: { forwardSubagentText: false } } },
-    { range: '>=2.1.251', patch: { versionGates: { subagentModelOverridesAll: false } } },
-  ],
-});
+/** 兼容旧引用：与插件 `CLAUDE_PROTOCOL_PROFILE` 同一对象（单源，见 plugins/claude.plugin.ts）。 */
+export { CLAUDE_PROTOCOL_PROFILE as DEFAULT_CLAUDE_FALLBACK_PROFILE } from '../plugins/claude.plugin';
 import type { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { createStdioLineReader } from '../stdioLines';
 import type { TurnUsageAccumulator } from '../turnUsage';
@@ -283,7 +217,7 @@ export class ClaudeAdapter
       engine: 'claude',
       sessionId: this.sessionId || `claude:${opts.cwd}`,
       emit,
-      profile: opts.protocolProfile ?? DEFAULT_CLAUDE_FALLBACK_PROFILE,
+      profile: opts.protocolProfile ?? CLAUDE_PROTOCOL_PROFILE,
       toolCardOptions: {
         getCwd: () => this.opts.cwd,
         cleanTitle: 'execute-only',
@@ -362,6 +296,8 @@ export class ClaudeAdapter
       kernel: this.kernel,
       emitSteerConfirmed: (turnId, messageId) => this.kernel.applyIntent({ kind: 'steer.confirmed', turnId, messageId }),
       emitQuestionCard: (payload) => this.kernel.applyIntent({ kind: 'permission.request', ...payload, isQuestion: true }),
+      questionKernel: this.pipeline.question,
+      settleQuestionsOnTurnEnd: (opts) => this.pipeline.settleQuestionsOnTurnEnd(opts),
       hasChild: () => !!this.child,
       send: (obj) => this.send(obj),
       hasCapability: (cap) => this.engineCapabilities.has(cap),
@@ -376,7 +312,6 @@ export class ClaudeAdapter
       pauseTurnWatchdog: () => this.pauseTurnWatchdog(),
       resumeTurnWatchdog: () => this.resumeTurnWatchdog(),
       onGoalProposalApproved: () => this.goalRuntime.onGoalProposalApproved(),
-      questionProfile: this.pipeline.profile.question,
     });
 
     this.goalRuntime = new ClaudeGoalRuntime(
@@ -759,6 +694,7 @@ export class ClaudeAdapter
       log.warn('claude', 'background usage dropped at dispose (not flushed to ledger)', { apiCalls: calls, tokens });
     }
     this.agentInit.resetGenerationState({ resetMcpFailureReported: false, resetAppliedKey: false });
+    // 本地提问镜像在此摘除；K6 账本留给 `pipeline.dispose` 统一按 dispose 结清（逐卡裸 resolved）。
     this.controlPlane.dispose();
     if (this.turnDone) {
       this.turnDone();
@@ -1039,7 +975,7 @@ export class ClaudeAdapter
     if (e.kind === 'stream_event' || e.kind === 'assistant' || e.kind === 'user' || e.kind === 'result') {
       this.systemRouter.resetOnProgressFrame();
     }
-    this.kernel.applyDecodeResult(decoded.result);
+    this.pipeline.applyDecodeResult(decoded.result);
     switch (e.kind) {
       case 'system':
         this.systemRouter.handleSystem(e.system, e.sessionId);

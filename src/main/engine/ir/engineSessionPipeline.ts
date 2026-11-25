@@ -22,6 +22,8 @@ import {
 import {
   QuestionKernelController,
   type QuestionKernelControllerOptions,
+  type QuestionKernelStepResult,
+  type QuestionSettleReason,
 } from './questionKernel';
 import { RetryKernelController, type RetryKernelControllerOptions } from './retryKernel';
 import type { ShadowDualRunComparator } from './shadowComparator';
@@ -42,6 +44,31 @@ import {
 import type { CanonicalFrame } from './types';
 import { UsageKernelController } from './usageKernel';
 import type { ToolCardController, ToolCardControllerCallOpts, ToolCardControllerOptions } from '../lifecycle/toolCardController';
+
+export interface SettleQuestionsOnTurnEndOptions {
+  /** 显式结清原因（缺省由 stopReason / userStopped 推导）。 */
+  readonly reason?: QuestionSettleReason;
+  readonly stopReason?: string;
+  readonly userStopped?: boolean;
+  readonly turnId?: number;
+  /** 是否发 `permission.resolved`（缺省 true；turn-end 一律裸 resolved）。 */
+  readonly emitResolved?: boolean;
+  readonly skipOptionId?: string | null;
+  readonly clearFlows?: boolean;
+  readonly forceSettle?: boolean;
+}
+
+/** stopReason → K6 结清原因：只有 end_turn / background 是正常收尾。 */
+export function questionSettleReasonOfStop(
+  stopReason: string | undefined,
+  userStopped?: boolean,
+): QuestionSettleReason {
+  if (userStopped === true) return 'cancel';
+  if (stopReason === 'end_turn' || stopReason === 'background') return 'turn-end';
+  if (stopReason === 'error') return 'error';
+  if (stopReason === 'dispose') return 'dispose';
+  return 'cancel';
+}
 
 export interface EngineSessionPipelineOptions {
   readonly engine: EngineId;
@@ -200,7 +227,38 @@ export class EngineSessionPipeline {
     });
   }
 
-  /** 将纯解码结果推进到内核；校验告警自动落库，并在回合结束按配置收尾未答提问流。 */
+  /**
+   * 回合终态 / 取消 / dispose 的开放提问统一收口。
+   *
+   * K6 自己把 `permission.resolved` 推进 turnKernel；本方法只返回 settled ids/frames，
+   * 调用方不得重复发帧（只用于写 tombstone、清本地台账等宿主侧副作用）。
+   * 正常 end_turn/background 只收口回合级前台卡，会话级（background）卡存活；
+   * 取消 / 错误 / dispose 全清。
+   */
+  settleQuestionsOnTurnEnd(opts: SettleQuestionsOnTurnEndOptions = {}): QuestionKernelStepResult {
+    const reason = opts.reason ?? questionSettleReasonOfStop(opts.stopReason, opts.userStopped);
+    // abort / error / dispose 始终强制收口；正常 end_turn/background 缺省从
+    // profile.question 派生（与 K6 的真实行为一致，不写“假档”）。
+    const forced = reason === 'cancel' || reason === 'error' || reason === 'dispose';
+    const forceSettle = forced
+      ? true
+      : (opts.forceSettle ?? this.profile.question.settleOpenOnTurnEnd);
+    const emitResolved = forced
+      ? true
+      : (opts.emitResolved ?? this.profile.question.emitResolvedOnSettleOpen === true);
+    return this.question.submit({
+      kind: 'question.control',
+      op: 'turn-ended',
+      reason,
+      ...(opts.turnId === undefined ? {} : { turnId: opts.turnId }),
+      forceSettle,
+      emitResolved,
+      ...(opts.skipOptionId !== undefined ? { skipOptionId: opts.skipOptionId } : {}),
+      ...(opts.clearFlows !== undefined ? { clearFlows: opts.clearFlows } : {}),
+    });
+  }
+
+  /** 将纯解码结果推进到内核；校验告警自动落库，并在回合结束统一收口开放提问。 */
   applyDecodeResult(result: WireDecodeResult, toolOpts?: Omit<ToolCardControllerCallOpts, 'emit'>): void {
     if (result.issues.length > 0) {
       reportProtocolIssues(
@@ -209,16 +267,13 @@ export class EngineSessionPipeline {
     }
     for (const intent of result.intents) {
       this.turnKernel.ingest(intent, toolOpts);
-      if (
-        intent.kind === 'turn.ended' &&
-        this.profile.turnSettlement.settleOpenQuestionsOnTurnEnd &&
-        this.question.pendingCount() > 0
-      ) {
-        this.question.submit({
-          kind: 'question.control',
-          op: 'turn-ended',
+      if (intent.kind === 'turn.ended' && this.profile.turnSettlement.settleOpenQuestionsOnTurnEnd) {
+        // K6 发裸 resolved（不重复发 frame）；settled ids/frames 由需要写 tombstone 的
+        // 适配器从返回值 / 自身快照获取。
+        this.settleQuestionsOnTurnEnd({
+          stopReason: intent.stopReason,
+          userStopped: intent.userStopped === true,
           turnId: intent.turnId,
-          forceSettle: true,
         });
       }
     }
@@ -228,9 +283,8 @@ export class EngineSessionPipeline {
     if (this.disposed) return;
     this.disposed = true;
     this.clearBgTimer();
-    if (this.profile.turnSettlement.settleOpenQuestionsOnTurnEnd && this.question.pendingCount() > 0) {
-      this.question.submit({ kind: 'question.control', op: 'turn-ended', forceSettle: true });
-    }
+    // dispose 无条件全清开放交互（与 profile 无关）：销毁后不再有任何作答通道。
+    this.settleQuestionsOnTurnEnd({ reason: 'dispose', emitResolved: true });
     this.settlement.submit({
       kind: 'turn.settlement',
       op: 'disposed',

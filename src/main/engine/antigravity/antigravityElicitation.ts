@@ -178,7 +178,7 @@ export function elicitationValue(
  * 逐问出卡的**载荷构造**（P3 第四刀）：从 `AntigravityAdapter.presentElicitationField` 搬出。
  *
  * 纯映射：表单 + 当前下标 + 回合号 → 一张提问卡的 requestId / options / 事件载荷。
- * 有状态的部分（`QuestionRegistry.open` 入账、`session.status` 广播）留在适配器。
+ * 有状态的部分（K6 open 入账、`session.status` 广播）留在适配器。
  *
  * 语义细节（都有历史形态）：
  *   · 题干字段耗尽（下标越界）→ `exhausted`，调用方按「整单取消」收尾；

@@ -234,6 +234,8 @@ export function decodeDshPermissionRequestFrame(input: {
   body?: string;
   planReviewIntent?: boolean;
   allowFreeText?: boolean;
+  /** 仅合法「返回上一题」置 true；普通 requested / 服务端重放省略。 */
+  reopen?: boolean;
 }): CanonicalFrame {
   return {
     kind: 'permission.request',
@@ -247,6 +249,7 @@ export function decodeDshPermissionRequestFrame(input: {
     ...(input.body !== undefined ? { body: input.body } : {}),
     ...(input.planReviewIntent !== undefined ? { planReviewIntent: input.planReviewIntent } : {}),
     ...(input.allowFreeText !== undefined ? { allowFreeText: input.allowFreeText } : {}),
+    ...(input.reopen === true ? { reopen: true } : {}),
   };
 }
 

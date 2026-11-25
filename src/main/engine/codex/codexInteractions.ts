@@ -8,7 +8,12 @@ import { randomUUID } from 'node:crypto';
 import type { PermissionOptionView } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import type { QuestionKernelProfile, TurnLifecycleKernel } from '../ir';
+import type {
+  QuestionKernelController,
+  QuestionKernelStepResult,
+  SettleQuestionsOnTurnEndOptions,
+  TurnLifecycleKernel,
+} from '../ir';
 import {
   QuestionFlowController,
   questionAnswerInputFrom,
@@ -26,6 +31,8 @@ import type { CodexDecodedQuestionItem, CodexDecodedServerRequest } from './dial
 
 export interface CodexInteractionsHost {
   readonly kernel: Pick<TurnLifecycleKernel, 'applyIntent' | 'setStatus'>;
+  /** 统一管线 K6 提问内核（唯一权威账；本模块禁止再 private new 第二个）。 */
+  readonly questionKernel: QuestionKernelController;
   getTurnId(): number;
   isTurnRunning(): boolean;
   isDisposed(): boolean;
@@ -36,7 +43,8 @@ export interface CodexInteractionsHost {
   subagentTagForThread(threadId: string): string;
   busyAdd(key: string): void;
   busyRemove(key: string): void;
-  readonly questionProfile?: QuestionKernelProfile;
+  /** 回合终态 / 取消 / dispose 统一走 pipeline/K6 结清；本模块只按结果清本地视图。 */
+  settleQuestionsOnTurnEnd(opts: SettleQuestionsOnTurnEndOptions): QuestionKernelStepResult;
 }
 
 export class CodexInteractions {
@@ -47,7 +55,8 @@ export class CodexInteractions {
 
   constructor(private readonly host: CodexInteractionsHost) {
     this.questions = new QuestionFlowController<PendingQuestionFlow>({
-      profile: host.questionProfile,
+      // K6 单一权威账：直接复用 pipeline 的提问内核，绝不再 private new 第二个。
+      questionKernel: host.questionKernel,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.host.kernel.applyIntent({
@@ -76,8 +85,10 @@ export class CodexInteractions {
     }
     this.rpcRequestIds.clear();
     this.surfacedWarnings.clear();
+    // K6 已由 `pipeline.dispose` 统一结清（含裸 resolved）；这里只清本地 flow/step
+    // 视图，顺序必须在 pipeline.dispose 之后 —— 先 clear 会 reset K6 账本，让
+    // dispose 结算变成空操作。
     for (const flow of this.questions.flowValues()) flow.resolve({ answers: {} });
-    this.questions.settleOpen('dispose', { emitResolved: false, clearFlows: true });
     this.questions.clear();
   }
 
@@ -186,27 +197,42 @@ export class CodexInteractions {
     this.emitQuestionSettled();
   }
 
+  /**
+   * 回合终态 / 取消 / 进程退出：结清由 pipeline/K6 统一执行（与 stopReason 无关的
+   * 手工口径一律废弃）。本地 flow/step 只按 K6 `settled` 结果同步 —— 先结算再清
+   * 本地视图，绝不能先 clear 把 K6 账本 reset 掉。
+   */
   settleOpenQuestions(
     reason: QuestionSettleReason,
     opts: { resolveFlows?: boolean; turnId?: number } = {},
   ): readonly string[] {
-    const settled = this.questions.settleOpen(reason, {
-      filter: opts.turnId === undefined ? undefined : (state) => state.turnId === opts.turnId,
-      emitResolved: false,
-      clearFlows: true,
-      onFlowCleared: (uiId, flow) => {
-        this.forgetRpcRequest(`flow:${uiId}`);
-        if (opts.resolveFlows !== false) flow.resolve({ answers: {} });
-      },
+    const res = this.host.settleQuestionsOnTurnEnd({
+      reason,
+      ...(opts.turnId === undefined ? {} : { turnId: opts.turnId }),
     });
-    if (settled.length > 0) {
+    const flowIds = new Set<string>();
+    for (const record of res.settled) {
+      this.questions.dropStep(record.requestId);
+      if (record.flowId !== undefined) flowIds.add(record.flowId);
+    }
+    // 无待答步骤的残留 flow（重复重放 / 已收口）同样按旧 prune 语义清掉。
+    for (const flowId of this.questions.flowKeys()) flowIds.add(flowId);
+    for (const flowId of flowIds) {
+      // 同 flow 仍有存活卡（会话级提问）时保留：流与 rpc 映射都还要继续用。
+      if (this.questions.getStepIdsForFlow(flowId).length > 0) continue;
+      const flow = this.questions.getFlow(flowId);
+      this.forgetRpcRequest(`flow:${flowId}`);
+      if (opts.resolveFlows !== false) flow?.resolve({ answers: {} });
+      this.questions.deleteFlow(flowId);
+    }
+    if (res.settled.length > 0) {
       log.debug('engine.codex', 'settled open questions', {
         reason,
-        count: settled.length,
-        answered: settled.filter((state) => state.outcome === 'answered').length,
+        count: res.settled.length,
+        answered: res.settled.filter((record) => record.outcome === 'answered').length,
       });
     }
-    return settled.map((state) => state.requestId);
+    return res.settled.map((record) => record.requestId);
   }
 
   private enqueueApproval(
@@ -289,11 +315,14 @@ export class CodexInteractions {
       kind: 'allow_once',
     }));
     options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
-    this.questions.openStep(requestId, flow.uiId, flow, idx, {
+    const opened = this.questions.openStep(requestId, flow.uiId, flow, idx, {
       options,
       ...(q.header === undefined ? {} : { header: q.header }),
       turnId: flow.turnId,
     });
+    // 已答 / 已取消卡的服务端重放：K6 保留原结论（duplicateIgnored），绝不再出卡，
+    // 也不把会话切回 awaiting —— 否则前端会看到一张「复活」的旧卡。
+    if (opened.status !== 'pending') return;
     const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
     const detail = [q.header ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
       .filter(Boolean)
@@ -305,6 +334,8 @@ export class CodexInteractions {
       isQuestion: true,
       canBack: idx > 0,
       allowFreeText: true,
+      // 普通 requested / 服务端重放省略；只有合法「返回上一题」才带 true。
+      ...(opened.reopened === true ? { reopen: true } : {}),
       title: `${prefix}${q.question}`,
       body: detail || undefined,
       options,

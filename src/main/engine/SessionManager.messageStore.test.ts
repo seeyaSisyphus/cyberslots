@@ -43,7 +43,10 @@ beforeEach(() => {
 
 function makeSM(): SessionManager {
   const sm = new SessionManager(
-    { get: () => ({ cnyRate: 7.2, errorRetry: { enabled: false }, notifications: {}, workspaces: [] }) } as never,
+    {
+      get: () => ({ cnyRate: 7.2, errorRetry: { enabled: false }, notifications: {}, workspaces: [] }),
+      onChanged: () => () => undefined,
+    } as never,
     {} as never,
     {} as never,
     {} as never,
@@ -414,7 +417,7 @@ describe('无逐条确认引擎的 steer 消费边界', () => {
     expect(adapter.steer).toHaveBeenCalledTimes(1);
   });
 
-  it('回合无新输出时在 turn_end 前兑现且不二次 prompt', async () => {
+  it('回合无新输出时在 turn_end 后兑现且不二次 prompt（旧回合统计行不挂在 steer 气泡下方）', async () => {
     const sm = makeSM();
     const adapter = orderingAdapter(sm, 's1');
     injectOrderingSession(sm, 's1', 'pi', adapter);
@@ -424,8 +427,8 @@ describe('无逐条确认引擎的 steer 消费边界', () => {
     fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'completed' });
     fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
 
-    expect(messageKinds(sm.getMessages('s1'))).toEqual(['tool_call', 'user', 'turn_end']);
-    expect(sm.getMessages('s1')[1]).toMatchObject({ id: 'guide-2', turnId: 1 });
+    expect(messageKinds(sm.getMessages('s1'))).toEqual(['tool_call', 'turn_end', 'user']);
+    expect(sm.getMessages('s1')[2]).toMatchObject({ id: 'guide-2', turnId: 0 });
     expect(adapter.steer).toHaveBeenCalledTimes(1);
     expect(adapter.prompt).not.toHaveBeenCalled();
   });
@@ -464,7 +467,7 @@ describe('无逐条确认引擎的 steer 消费边界', () => {
     expect(sm.getMessages('s1').find((message) => message.id === 'q-1')).toMatchObject({ kind: 'user', text: typed });
   });
 
-  it('无逐条确认引擎在正文流式输出中途 steer：不得劈开正在流式的同一句并插在句中', async () => {
+  it('无逐条确认引擎在正文流式输出中途 steer：不得劈开正在流式的同一句并插在句中，无后续新输出时落在 turn_end 后', async () => {
     const sm = makeSM();
     const adapter = orderingAdapter(sm, 's1');
     injectOrderingSession(sm, 's1', 'pi', adapter);
@@ -476,12 +479,67 @@ describe('无逐条确认引擎的 steer 消费边界', () => {
     fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
 
     const messages = sm.getMessages('s1');
-    expect(messageKinds(messages)).toEqual(['text', 'user', 'turn_end']);
+    expect(messageKinds(messages)).toEqual(['text', 'turn_end', 'user']);
     expect(messages[0]).toMatchObject({ kind: 'text', text: '前半段输出继续原句' });
-    expect(messages[1]).toMatchObject({ kind: 'user', id: 'guide-stream', turnId: 1 });
+    expect(messages[2]).toMatchObject({ kind: 'user', id: 'guide-stream', turnId: 0 });
   });
 
-  it('steer 在途期间原回合已 turn.ended 且 steer 受理成功：user.echo 仍落在该 turn_end 之后，不永久滞留', async () => {
+  it('Kimi 2.7.2 steer 切回合回归：旧回合 turn_end 落在 steer 气泡之前，新回合 turn.started 自动认领该气泡', async () => {
+    const sm = makeSM();
+    const adapter = orderingAdapter(sm, 's1');
+    injectOrderingSession(sm, 's1', 'kimi', adapter);
+    attachTarget(sm);
+
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '第一回合正文' });
+    sm.outboxEnqueue({ sessionId: 's1', id: 'steer-kimi-split', text: '看看这个定位' });
+    const steerRes = await sm.outboxSteer('s1', 'steer-kimi-split');
+    expect(steerRes.outcome).toBe('steered');
+
+    // Kimi 2.7.2 收到 prompts:steer 后中断旧 step、结束 turn 1，再开启 turn 2 承载 steer。
+    fire(sm, 's1', {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'end_turn',
+      durationMs: 1_440_956,
+      usage: { inputTokens: 8_633_247, outputTokens: 32_086 },
+      backgroundPending: true,
+    });
+
+    const afterTurn1 = sm.getMessages('s1');
+    expect(messageKinds(afterTurn1)).toEqual(['text', 'turn_end', 'user']);
+    expect(afterTurn1[1]).toMatchObject({ kind: 'turn_end', turnId: 1, durationMs: 1_440_956 });
+    expect(afterTurn1[2]).toMatchObject({ kind: 'user', id: 'steer-kimi-split', turnId: 0, text: '看看这个定位' });
+    expect(sm.outboxList('s1')).toEqual([]);
+
+    fire(sm, 's1', { type: 'turn.started', turnId: 2 });
+    fire(sm, 's1', { type: 'thinking.delta', turnId: 2, text: '核对新指令' });
+    fire(sm, 's1', { type: 'text.delta', turnId: 2, text: '已按定位修复' });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 2, stopReason: 'end_turn', durationMs: 42_000 });
+
+    const finalMsgs = sm.getMessages('s1');
+    expect(messageKinds(finalMsgs)).toEqual(['text', 'turn_end', 'user', 'thinking', 'text', 'turn_end']);
+    expect(finalMsgs[2]).toMatchObject({ kind: 'user', id: 'steer-kimi-split', turnId: 2 });
+    expect(finalMsgs[5]).toMatchObject({ kind: 'turn_end', turnId: 2, durationMs: 42_000 });
+  });
+
+  it('原回合以 cancelled 收尾时：未产出新回复的 steer 仍落在 turn_end 后且不抢占后续无关回合', async () => {
+    const sm = makeSM();
+    const adapter = orderingAdapter(sm, 's1');
+    injectOrderingSession(sm, 's1', 'kimi', adapter);
+
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '中止前输出' });
+    await expect(sm.steer('s1', '被中止前的引导', undefined, 'guide-cancel')).resolves.toBe(true);
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'cancelled', userStopped: true });
+    fire(sm, 's1', { type: 'turn.started', turnId: 2, origin: 'background' });
+
+    const msgs = sm.getMessages('s1');
+    expect(messageKinds(msgs)).toEqual(['text', 'turn_end', 'user']);
+    expect(msgs[2]).toMatchObject({ kind: 'user', id: 'guide-cancel', turnId: 0 });
+  });
+
+  it('steer 在途期间原回合已 turn.ended 且 steer 受理成功：user.echo 仍落在该 turn_end 之后，新回合启动后自动认领', async () => {
     const sm = makeSM();
     let releaseSteer!: (v: boolean) => void;
     const adapter = orderingAdapter(sm, 's1');
@@ -503,7 +561,10 @@ describe('无逐条确认引擎的 steer 消费边界', () => {
 
     const messages = sm.getMessages('s1');
     expect(messageKinds(messages)).toEqual(['text', 'turn_end', 'user']);
-    expect(messages[2]).toMatchObject({ kind: 'user', id: 'guide-race' });
+    expect(messages[2]).toMatchObject({ kind: 'user', id: 'guide-race', turnId: 0 });
+
+    fire(sm, 's1', { type: 'turn.started', turnId: 2 });
+    expect(sm.getMessages('s1')[2]).toMatchObject({ kind: 'user', id: 'guide-race', turnId: 2 });
   });
 
   it('可确认引擎未显式传 messageId 调 steer（如 xagent 派发）时补全非空 id，不走 messageIds:[null] 盲兜底', async () => {

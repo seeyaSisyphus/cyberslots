@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
-import { TurnLifecycleKernel, TurnSettlementController } from '../ir';
+import {
+  DEFAULT_QUESTION_KERNEL_PROFILE,
+  QuestionKernelController,
+  TurnLifecycleKernel,
+  TurnSettlementController,
+} from '../ir';
 import { CodexInteractions } from './codexInteractions';
 import { CodexSubagents } from './codexSubagents';
 import { CodexTurnStream, type CodexTurnStreamHost } from './codexTurnStream';
@@ -49,8 +54,10 @@ function createFixture() {
       throw new Error('rpc not expected');
     },
   });
-  const interactions = new CodexInteractions({
+  const questionKernel = new QuestionKernelController(DEFAULT_QUESTION_KERNEL_PROFILE, kernel);
+  const interactions: CodexInteractions = new CodexInteractions({
     kernel,
+    questionKernel,
     getTurnId: () => turnSettlement.turnId,
     isTurnRunning: () => turnSettlement.isTurnActive(),
     isDisposed: () => false,
@@ -59,11 +66,20 @@ function createFixture() {
     pauseWatchdog: vi.fn(),
     resumeWatchdog: vi.fn(),
     subagentTagForThread: () => '',
-    busyAdd: (k) => stream.busyAdd(k),
-    busyRemove: (k) => stream.busyRemove(k),
+    settleQuestionsOnTurnEnd: (opts) => questionKernel.submit({
+      kind: 'question.control',
+      op: 'turn-ended',
+      reason: opts.reason ?? 'turn-end',
+      ...(opts.turnId === undefined ? {} : { turnId: opts.turnId }),
+      forceSettle: opts.forceSettle !== false,
+      emitResolved: opts.emitResolved !== false,
+    }),
+    busyAdd: (k: string): void => stream.busyAdd(k),
+    busyRemove: (k: string): void => stream.busyRemove(k),
   });
   const host: CodexTurnStreamHost = {
     kernel,
+    applyDecodeResult: (result) => kernel.applyDecodeResult(result),
     turnSettlement,
     emitPlanUpdate: (id, entries) => kernel.applyIntent({ kind: 'plan.update', turnId: id, entries }),
     emitPlanDocument: (id, text) => kernel.applyIntent({ kind: 'plan.document', turnId: id, text }),

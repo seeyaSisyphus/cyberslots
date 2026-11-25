@@ -54,23 +54,21 @@ import { readCommandBody, skillReadInstruction, substituteArgs } from '../../sla
 import {
   DialectCensusTracker,
   EngineSessionPipeline,
-  createAuthoritativeKernelModes,
-  defineProtocolProfile,
   type CompactionKernelController,
   type DialectCensusSnapshot,
   type EmittedEventSink,
-  type ProtocolProfile,
   type ResolvedProtocolProfile,
   type RetryKernelController,
   type SubagentCardKernelController,
   type TurnLifecycleKernel,
   type TurnSettlementController,
 } from '../ir';
+// 单源：profile 定义在插件层，适配器只引用（保留 `DEFAULT_PI_FALLBACK_PROFILE`
+// 的 re-export 以兼容既有引用；契约 521）。
+import { DEFAULT_PI_FALLBACK_PROFILE } from '../plugins/pi.plugin';
+export { DEFAULT_PI_FALLBACK_PROFILE } from '../plugins/pi.plugin';
 import type { ToolCardController } from '../lifecycle/toolCardController';
-import {
-  QuestionFlowController,
-  type QuestionSettleReason,
-} from '../lifecycle/questionFlowController';
+import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { TurnUsageAccumulator, bucketsToBreakdown } from '../turnUsage';
 import { TurnWatchdog } from '../turnWatchdog';
 import { rememberPiCatalog, setPiCatalogAuthority } from './piCatalog';
@@ -159,74 +157,6 @@ export interface PiAdapterOptions {
   protocolProfile?: ResolvedProtocolProfile;
 }
 
-export const DEFAULT_PI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createAuthoritativeKernelModes(),
-  background: {
-    keyed: false,
-    pendingChannel: false,
-    pendingTtlMs: 0,
-    retiredMax: 64,
-    underflowPolicy: 'ignore',
-    exemptTaskKinds: [],
-    survivableAcrossTurnKinds: [],
-    scenarioLifecycle: 'unsupported',
-  },
-  turnSettlement: {
-    quietWindowMs: 2_000,
-    selfResumedQuietMs: 0,
-    noOpVerifyMs: 45_000,
-    supportsSpontaneousTurns: true,
-    spontaneousStopReason: 'background',
-    continuationFlagMode: 'spontaneous',
-    supportsNoOpReplayGuard: false,
-    watchdogKillStopReason: 'interrupted',
-    settleOpenQuestionsOnTurnEnd: false,
-    spontaneousShowStats: false,
-    keepDurationKey: true,
-    keepUsageKey: true,
-  },
-  usage: {
-    accountingSource: 'delta',
-    rawInputIncludesCache: false,
-    foldSubagentIntoParent: false,
-    allowApproxFallback: false,
-    contextResetOnCompaction: true,
-    supportsNegativeResetDetection: false,
-  },
-  compaction: {
-    mode: 'control-rpc',
-    autoTriggersSpontaneousTurn: false,
-    noopMeansCancel: true,
-    requiresProjectionRefreshAfter: false,
-    emitsCard: false,
-  },
-  retry: {
-    ownership: 'engine-frames',
-    maxEngineAttempts: 3,
-    supportsCancelRetry: true,
-    retryableStopReasons: ['error'],
-    emitsRetryFrames: true,
-    noticeMode: 'none',
-    settleOpenOnTurnEnd: false,
-    defaultMaxAttempts: 3,
-    requireActiveOnEnd: false,
-    emitsCancelOnAbort: false,
-  },
-  question: {
-    flow: 'single-request',
-    settleOpenOnTurnEnd: true,
-    supportsBackNavigation: false,
-    defaultSkipOptionId: null,
-    emitResolvedOnSettleOpen: false,
-    clearFlowsOnSettleOpen: true,
-  },
-  subagentCard: {
-    cardMode: 'snapshot',
-    closeDebounceMs: 0,
-    splitCardsSupported: false,
-    supportsCards: false,
-  },
-});
 export class PiAdapter
   implements
     EngineAdapter,
@@ -243,7 +173,7 @@ export class PiAdapter
     DialectCensusAware
 {
   private readonly opts: PiAdapterOptions;
-  private readonly pipeline: EngineSessionPipeline;
+  readonly pipeline: EngineSessionPipeline;
   private readonly kernel: TurnLifecycleKernel;
   private channel: PiChannel | undefined;
   private started = false;
@@ -332,7 +262,17 @@ export class PiAdapter
     this.compaction = this.pipeline.compaction;
     this.retryKernel = this.pipeline.retry;
     this.questions = new QuestionFlowController<never>({
-      profile: this.pipeline.profile.question,
+      // K6 单一权威账：直接复用 pipeline 的提问内核，绝不再 private new 第二个。
+      questionKernel: this.pipeline.question,
+      emit: (event) => {
+        if (event.type !== 'permission.resolved') return;
+        this.kernel.applyIntent({
+          kind: 'permission.resolved',
+          requestId: event.requestId,
+          ...(event.optionId !== undefined ? { optionId: event.optionId } : {}),
+          ...(event.note !== undefined ? { note: event.note } : {}),
+        });
+      },
     });
     this.subagentCards = this.pipeline.subagentCard;
     this.turnWatchdog = new TurnWatchdog(
@@ -986,15 +926,22 @@ export class PiAdapter
     this.turnWatchdog.disarm();
     const channel = this.channel;
     this.channel = undefined;
-    this.settlePendingUi('dispose');
     this.pauseReasons.clear();
     this.clearRetryTimer();
     this.toolCards.clear({ keepSettled: true });
     // 未完成回合的账必须收尾（红线 2：终态减记；不发 error 帧，也不覆写 closed 为 idle）。
+    // 有在途回合时由它按取消口径把开放提问一并全清；无在途回合（空闲挂卡）则由下面
+    // 的 dispose 口径兜底 —— 两条路都走 pipeline/K6，本地只清 timer/表。
     this.settleCurrentTurn('cancelled', undefined, false);
+    this.pipeline.settleQuestionsOnTurnEnd({ reason: 'dispose' });
+    this.clearSettledPendingUi();
     if (channel) await channel.dispose();
     this.kernel.applyIntent(decodePiSessionStatusFrame('closed', 'disposed'));
     this.pipeline.dispose({ settleOpenTurn: false, sweepReason: false, clearToolCards: false });
+    // K6 已在 pipeline.dispose 里按 dispose 全清（含裸 resolved）；这里只清本地
+    // flow/step 视图，顺序必须在 pipeline 之后（先 clear 会把 K6 账本 reset 掉，
+    // 让 dispose 结算变成空操作）。
+    this.questions.clear();
   }
 
   setContextWindow(size: number): void {
@@ -1176,7 +1123,8 @@ export class PiAdapter
     this.stream.repairNoticed = false;
     this.retryKernel.submit({ kind: 'retry.control', op: 'turn-started', clearActive: true });
     this.toolCards.clear();
-    this.settlePendingUi('cancel');
+    // 新回合开跑前，上一回合遗留的开放提问按取消口径全清（不跨回合串卡）。
+    this.settleQuestionsForTurn('cancelled');
     this.clearPauseReasons();
     this.toolArgs.clear();
     this.toolProgressAt.clear();
@@ -1220,7 +1168,7 @@ export class PiAdapter
     if (!this.turnActive) return;
     this.turnWatchdog.disarm();
     this.clearRetryTimer();
-    this.settlePendingUi();
+    this.settleQuestionsForTurn(stopReason);
     this.clearPauseReasons();
     this.turnUsage.setContext({ used: this.contextUsed || undefined, max: this.contextMax || undefined });
     const usage = this.turnUsage.finish();
@@ -1296,7 +1244,9 @@ export class PiAdapter
     this.disposed = true;
     this.turnWatchdog.disarm();
     this.clearRetryTimer();
-    this.settlePendingUi('cancel');
+    // 终止旧进程 = 不再有作答通道：提问按取消口径全清（K6 发裸 resolved）。
+    this.pipeline.settleQuestionsOnTurnEnd({ reason: 'cancel' });
+    this.clearSettledPendingUi();
     this.pauseReasons.clear();
     const channel = this.channel;
     this.channel = undefined;
@@ -1305,6 +1255,7 @@ export class PiAdapter
     } finally {
       this.kernel.applyIntent(decodePiSessionStatusFrame('closed', 'engine-exited'));
       this.pipeline.dispose({ settleOpenTurn: false, sweepReason: false, clearToolCards: false });
+      this.questions.clear();
     }
   }
 
@@ -1332,24 +1283,40 @@ export class PiAdapter
   }
 
   /**
-   * **本地结算全部挂起 UI**（回合收尾 / abort / dispose / terminate）。
+   * 回合终态：开放提问统一交给 pipeline/K6 结清（正常 end_turn/background 只收口
+   * 回合级前台卡，取消/错误全清；dispose 另走 pipeline.dispose）。K6 自会把裸
+   * `permission.resolved` 推进 turnKernel —— 适配器只按结算结果同步本地 timer/表，
+   * 绝不再用 `questions.settleOpen(...)` 这类与 stopReason 无关的手工口径，也不
+   * 重复发 resolved（否则同一张卡会收到两条终态）。
+   */
+  private settleQuestionsForTurn(stopReason: string): void {
+    const res = this.pipeline.settleQuestionsOnTurnEnd({
+      stopReason,
+      turnId: this.turnId,
+      ...(stopReason === 'cancelled' ? { userStopped: true } : {}),
+    });
+    for (const record of res.settled) this.questions.dropStep(record.requestId);
+    this.clearSettledPendingUi();
+  }
+
+  /**
+   * 清掉已不再 pending 的本地挂起 UI（timer + 表项），并释放 UI 暂停原因。
    *
    * 官方 `rpc-mode.ts` 在 dialog 的 `signal` 被 abort 时直接 `resolve(defaultValue)`，
    * **不发任何帧** —— 只删本地条目会让卡片悬挂、`pauseReasons` 残留，下一回合的新卡
-   * 永远等不到 `pendingUi.size===0`，看门狗从此永久暂停。故这里逐条清 timer +
-   * `permission.resolved`，再释放 UI 原因。
+   * 永远等不到 `pendingUi.size===0`，看门狗从此永久暂停。提问账已由 pipeline/K6
+   * 收口（含裸 resolved），这里只做本地资源清理；仍 pending 的卡（若将来出现会话级
+   * 提问）保留 timer 与暂停原因。
    */
-  private settlePendingUi(reason: QuestionSettleReason = 'turn-end'): void {
-    // 提问账先按出口原因收口：turn-end/error → 未答落 skipped，cancel/dispose →
-    // cancelled；已答卡按答案结算为 answered（答案不因终态出口丢失）。
-    this.questions.settleOpen(reason);
-    if (this.pendingUi.size === 0) return;
+  private clearSettledPendingUi(): void {
+    let cleared = false;
     for (const [requestId, pending] of this.pendingUi) {
+      if (this.questions.getQuestion(requestId)?.status === 'pending') continue;
       if (pending.timer) clearTimeout(pending.timer);
-      this.kernel.applyIntent(decodePiPermissionResolvedFrame(requestId));
+      this.pendingUi.delete(requestId);
+      cleared = true;
     }
-    this.pendingUi.clear();
-    this.resumeWatchdog('ui');
+    if (cleared && this.pendingUi.size === 0) this.resumeWatchdog('ui');
   }
 
   // ---------------------------------------------------------------- 事件投影
@@ -1362,6 +1329,7 @@ export class PiAdapter
     return {
       isDisposed: () => this.disposed,
       kernel: this.kernel,
+      applyDecodeResult: (result) => this.pipeline.applyDecodeResult(result),
       dialectCensus: this.dialectCensus,
       turnWatchdog: this.turnWatchdog,
       compaction: this.compaction,

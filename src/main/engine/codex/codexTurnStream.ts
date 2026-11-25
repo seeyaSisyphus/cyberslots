@@ -16,6 +16,7 @@ import {
   type TurnLifecycleKernel,
   type TurnSettlementController,
   type UsageKernelProfile,
+  type WireDecodeResult,
 } from '../ir';
 
 const DEFAULT_CODEX_COMPACTION_PROFILE: CompactionKernelProfile = {
@@ -64,7 +65,9 @@ import {
   type CodexDecodedNotification,
 } from './codexWireDecoder';
 export interface CodexTurnStreamHost {
-  readonly kernel: Pick<TurnLifecycleKernel, 'applyIntent' | 'applyDecodeResult' | 'setStatus'>;
+  readonly kernel: Pick<TurnLifecycleKernel, 'applyIntent' | 'setStatus'>;
+  /** 统一解码入口（= `pipeline.applyDecodeResult`）。 */
+  applyDecodeResult(result: WireDecodeResult): void;
   readonly turnSettlement: TurnSettlementController;
   readonly usageProfile?: UsageKernelProfile;
   readonly compactionProfile?: CompactionKernelProfile;
@@ -223,7 +226,7 @@ export class CodexTurnStream {
       parentThreadId: parentThread,
       census: this.census,
     });
-    this.host.kernel.applyDecodeResult(outcome.result);
+    this.host.applyDecodeResult(outcome.result);
 
     const n = outcome.notification;
     switch (n.kind) {

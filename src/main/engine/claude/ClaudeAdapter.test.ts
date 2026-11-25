@@ -19,11 +19,13 @@ vi.mock('../killTree', () => ({
 }));
 import {
   ClaudeAdapter,
+  DEFAULT_CLAUDE_FALLBACK_PROFILE,
   clampEffortToListed,
   claudeSpawnEffortLevel,
   effectiveClaudeMode,
   parseEffortOptions,
 } from './ClaudeAdapter';
+import { CLAUDE_PLUGIN } from '../plugins/claude.plugin';
 import {
   createFakeClaudeSession,
   type FakeClaudeSession,
@@ -888,9 +890,12 @@ describe('ClaudeAdapter AskUserQuestion 提问流', () => {
     driveAskUser(as);
     const first = permRequests(events)[0]!;
     expect(first.canBack).toBe(false);
+    // 普通 requested 省略 reopen 键（不写 false）。
+    expect('reopen' in first).toBe(false);
     adapter.answerPermission(first.requestId, '暂不做');
     const second = permRequests(events)[1]!;
     expect(second.canBack).toBe(true);
+    expect('reopen' in second).toBe(false);
     adapter.answerPermission(second.requestId, '__back__');
     // Q2 收卡（resolved 不带 optionId），Q1 用同一 requestId 重出。
     const resolvedQ2 = events
@@ -904,10 +909,12 @@ describe('ClaudeAdapter AskUserQuestion 提问流', () => {
     expect(q1Again.requestId).toBe(first.requestId);
     expect(q1Again.title).toBe('(1/2) 是否需要命令面板？');
     expect(q1Again.canBack).toBe(false);
+    expect(q1Again.reopen).toBe(true);
     // 改答 Q1 → 推进 Q2（同一 requestId 再出）→ 作答收齐，answers 是改后的值。
     adapter.answerPermission(q1Again.requestId, '做');
     const q2Again = permRequests(events)[3]!;
     expect(q2Again.requestId).toBe(second.requestId);
+    expect(q2Again.reopen).toBe(true);
     adapter.answerPermission(q2Again.requestId, 'Esc');
     const inner = (lastControlResponse(written)?.response as Json)?.response as Json;
     expect(inner?.behavior).toBe('allow');
@@ -951,6 +958,50 @@ describe('ClaudeAdapter AskUserQuestion 提问流', () => {
     expect(inner?.behavior).toBe('allow');
     expect((inner?.updatedInput as Json)?.answers).toBeUndefined();
     await adapter.dispose();
+  });
+
+  it('回合末仍挂起的提问由 pipeline/K6 结清：result 到达即回带裸 resolved', async () => {
+    const h = await makeAdapterWithStdin();
+    const { adapter, as, events, written } = h;
+    const turn = await h.startTurn();
+    driveAskUser(as);
+    const card = permRequests(events)[0]!;
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === card.requestId)).toBe(false);
+
+    as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      usage: { input_tokens: 10, output_tokens: 5 },
+      duration_ms: 5,
+    }));
+    await turn.promise;
+
+    const resolved = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'permission.resolved' }> => e.type === 'permission.resolved',
+    );
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0]!.requestId).toBe(card.requestId);
+    // K6 回合末一律裸 resolved：未作答不得伪造 optionId。
+    expect(resolved[0]!.optionId).toBeUndefined();
+    expect(turnEnded(events).at(-1)?.stopReason).toBe('end_turn');
+    // 引擎侧没有被伪造的应答（挂起 control_request 由回合终止自行失效）。
+    expect(written.filter((w) => w.type === 'control_response')).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('dispose：本地 flow 先摘除，挂起提问由 pipeline.dispose 统一结清', async () => {
+    const { adapter, as, events } = await makeAdapterWithStdin();
+    driveAskUser(as);
+    const card = permRequests(events)[0]!;
+    await adapter.dispose();
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === card.requestId)).toBe(true);
+  });
+});
+
+describe('ClaudeAdapter 协议面单源', () => {
+  it('缺省 profile 与插件 protocolProfile 是同一对象（禁止适配器内再抄一份）', () => {
+    expect(DEFAULT_CLAUDE_FALLBACK_PROFILE).toBe(CLAUDE_PLUGIN.protocolProfile);
   });
 });
 

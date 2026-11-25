@@ -817,6 +817,48 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
     expect(disposed).toEqual({ agy: 1, flushAll: 1, ledger: 1, rollback: 1, checkpoint: 1, pool: 1, bgTimers: 1 });
   });
 
+  it('7b. SessionRuntimeLifecycle.canSuspendAdapter 由未决交互（含后台）阻止挂起', () => {
+    const session = makeSession({
+      adapter: {} as LiveSession['adapter'],
+      meta: { status: 'idle', engine: 'kimi' },
+    });
+    let messages: UnifiedMessage[] = [];
+    const host = {
+      sessions: new Map([['s1', session]]),
+      isDispatching: () => false,
+      hasPendingDispatchAbort: () => false,
+      hasPendingSteer: () => false,
+      steerEcho: { hasPending: () => false },
+      undoingSessions: new Set<string>(),
+      compactingSessions: new Set<string>(),
+      turnOpen: new Set<string>(),
+      goalStatus: new Map<string, string>(),
+      hasActiveSwarm: () => false,
+      messageStore: { isResident: () => true },
+      getMessages: () => messages,
+    };
+    const lifecycle = { host, handshakes: { isStartingOrHandovering: () => false } };
+    const canSuspendAdapter = (current: LiveSession) =>
+      SessionRuntimeLifecycle.prototype.canSuspendAdapter.call(lifecycle, current);
+
+    expect(canSuspendAdapter(session)).toBe(true);
+
+    messages = [
+      { kind: 'ask_user', id: 'a1', turnId: 1, requestId: 'q-answered', question: 'Q', options: [], answeredOptionId: 'ok', createdAt: 1 },
+    ];
+    expect(canSuspendAdapter(session)).toBe(true);
+
+    messages = [
+      { kind: 'permission', id: 'p1', turnId: 1, requestId: 'p-open', title: '审批', options: [], createdAt: 1 },
+    ];
+    expect(canSuspendAdapter(session)).toBe(false);
+
+    messages = [
+      { kind: 'ask_user', id: 'a2', turnId: 1, requestId: 'q-bg', question: 'Q', options: [], background: true, createdAt: 1 },
+    ];
+    expect(canSuspendAdapter(session)).toBe(false);
+  });
+
   it('8. SessionSubagentCoordinator 附着配置回调、追踪并修剪待生效状态', () => {
     const applyPending = new Map<EngineId, Set<string>>();
     const attached = vi.fn();

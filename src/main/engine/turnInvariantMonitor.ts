@@ -11,15 +11,17 @@
  * 会话生命周期：close / rehome 调 `reset`（清 state，留待新代 pre-turn 帧重建；
  * 不留 tombstone）；delete / dispose 调 `forget`（短 TTL tombstone，迟到旧代帧
  * 才记 `event.after-close`）。生产不调用 ledger 的 `seal`（那是测试门面的永久封口）。
+ * `dispose()` 注销 compatAudit 订阅（KAP tombstone 冲突经审计通道路由进台账）。
  *
  * 审计指纹只按 `code`（同一会话同一个 code 只记一次，后续同码计数汇总），id/字段
  * 进 log data；台账与去重集合在 ledger 内全部有界。刻意不做的事：不 finalize、
  * 不抛错、不改变任何事件 —— 判定错误的代价必须只是一条可观测记录。
  */
+import { engineManifest } from '@shared/engines';
 import type { EngineEvent, EngineId } from '@shared/types';
 
 import { log } from '../log/logger';
-import { compatAudit } from './compatAudit';
+import { compatAudit, type CompatAuditNotification } from './compatAudit';
 import {
   createInvariantLedger,
   isRuntimeInvariantCode,
@@ -49,6 +51,8 @@ export class TurnInvariantMonitor {
   private onRuntimeViolation: TurnInvariantViolationHandler | undefined;
   private onSilentInvariant: TurnInvariantViolationHandler | undefined;
   private readonly silentFinalizeReported = new Set<string>();
+  private unsubscribeAudit: (() => void) | undefined;
+  private disposed = false;
 
   constructor(options: TurnInvariantMonitorOptions = {}) {
     this.consoleHighlight = options.consoleHighlight ?? process.env.NODE_ENV === 'development';
@@ -67,6 +71,42 @@ export class TurnInvariantMonitor {
         }
       },
     });
+    // KAP 的 tombstone 冲突只走 compatAudit（不是 EngineEvent）：订阅审计通道，
+    // 按 sessionId 路由到同一本台账，让「生产可达」不是一句注释。
+    this.unsubscribeAudit = compatAudit.subscribe((entry) => this.onCompatAudit(entry));
+  }
+
+  /** 注销审计订阅（SessionManager.disposeAll 调用）；幂等，不影响已观测状态。 */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.unsubscribeAudit?.();
+    this.unsubscribeAudit = undefined;
+    this.silentFinalizeReported.clear();
+  }
+
+  private onCompatAudit(entry: CompatAuditNotification): void {
+    try {
+      if (this.disposed) return;
+      // tombstone 冲突是 KAP 私有状态机的审计 kind：非 KAP 文档通道的引擎即使
+      // 偶发同名 kind（或别处复用字符串）也无从解释，按能力面过滤而不是引擎 id 字面量。
+      if (engineManifest(entry.engine)?.documentChannel !== 'kimiKap') return;
+      if (entry.kind !== 'interaction-tombstone-replay-conflict') return;
+      const summary = entry.raw;
+      if (summary === null || typeof summary !== 'object') return;
+      const fields = summary as Readonly<Record<string, unknown>>;
+      const sessionId = typeof fields.sessionId === 'string' ? fields.sessionId : '';
+      // 没有会话归属就无法路由（也绝不把正文当 id 猜）：静默丢弃，不误记到别的会话。
+      if (sessionId === '') return;
+      const detail: Record<string, string | number> = {};
+      if (typeof fields.id === 'string') detail.requestId = fields.id;
+      if (typeof fields.kind === 'string') detail.interactionKind = fields.kind;
+      if (typeof fields.source === 'string') detail.source = fields.source;
+      if (typeof fields.count === 'number') detail.count = fields.count;
+      this.ledger.observeInteractionTombstoneReplayConflict(sessionId, entry.engine, detail);
+    } catch {
+      /* 审计消费者失败必须 fail-open：业务流与其它监听器不受影响。 */
+    }
   }
 
   setViolationHandlers(handlers: {

@@ -35,11 +35,9 @@ import {
   EngineSessionPipeline,
   TurnLifecycleKernel,
   TurnSettlementController,
-  createAuthoritativeKernelModes,
-  defineProtocolProfile,
   type EmittedEventSink,
-  type ProtocolProfile,
 } from '../ir';
+import { DEFAULT_CODEX_FALLBACK_PROFILE } from '../plugins/codex.plugin';
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import type { CumulativeUsageSnapshot } from '../turnUsage';
 import { L } from '../../i18n';
@@ -119,65 +117,8 @@ const SANDBOX_POLICY_TAG: Record<string, string> = {
   'danger-full-access': 'dangerFullAccess',
 };
 
-export const DEFAULT_CODEX_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createAuthoritativeKernelModes(),
-  background: {
-    keyed: true,
-    pendingChannel: false,
-    pendingTtlMs: 0,
-    retiredMax: 0,
-    underflowPolicy: 'ignore',
-    survivableAcrossTurnKinds: ['subagent'],
-    scenarioLifecycle: 'subagent-intra-turn',
-  },
-  turnSettlement: {
-    quietWindowMs: 8_000,
-    supportsSpontaneousTurns: true,
-    spontaneousStopReason: 'background',
-    continuationFlagMode: 'spontaneous',
-    supportsNoOpReplayGuard: true,
-  },
-  usage: {
-    accountingSource: 'delta',
-    rawInputIncludesCache: true,
-    foldSubagentIntoParent: true,
-    allowApproxFallback: false,
-    supportsNegativeResetDetection: true,
-  },
-  compaction: {
-    mode: 'control-rpc',
-    autoTriggersSpontaneousTurn: false,
-    noopMeansCancel: false,
-    requiresProjectionRefreshAfter: false,
-    openCardMode: 'snapshot',
-    settleCardMode: 'patch',
-    requestPendingWindowMs: 120_000,
-    enrichTitleOnTokenDrop: true,
-  },
-  retry: {
-    ownership: 'hybrid',
-    maxEngineAttempts: 3,
-    supportsCancelRetry: false,
-    retryableStopReasons: ['error'],
-    emitsRetryFrames: false,
-    noticeMode: 'first-per-chain',
-    settleOpenOnTurnEnd: false,
-  },
-  question: {
-    flow: 'multi-step-form',
-    settleOpenOnTurnEnd: true,
-    supportsBackNavigation: true,
-    defaultSkipOptionId: 'skip',
-    emitResolvedOnSettleOpen: false,
-    clearFlowsOnSettleOpen: true,
-  },
-  subagentCard: {
-    cardMode: 'patch',
-    closeDebounceMs: 0,
-    splitCardsSupported: false,
-    defaultBackground: true,
-  },
-});
+/** Codex 协议档单源在 `plugins/codex.plugin.ts`（适配器直跑与真实插件路径共用）。 */
+export { DEFAULT_CODEX_FALLBACK_PROFILE } from '../plugins/codex.plugin';
 
 export class CodexAdapter
   implements
@@ -333,6 +274,8 @@ export class CodexAdapter
     );
     this.interactions = new CodexInteractions({
       kernel: this.kernel,
+      // K6 单一权威账：直接用 pipeline 的提问内核，绝不再 private new 第二个。
+      questionKernel: this.pipeline.question,
       getTurnId: () => this.turnId,
       isTurnRunning: () => this.turnSettlement.isTurnActive(),
       isDisposed: () => this.disposed,
@@ -343,11 +286,12 @@ export class CodexAdapter
       subagentTagForThread: (threadId) => this.subagents.subagentTagForThread(threadId),
       busyAdd: (key) => this.turnStream.busyAdd(key),
       busyRemove: (key) => this.turnStream.busyRemove(key),
-      questionProfile: this.pipeline.profile.question,
+      settleQuestionsOnTurnEnd: (opts) => this.pipeline.settleQuestionsOnTurnEnd(opts),
     });
     this.turnStream = new CodexTurnStream(
       {
         kernel: this.kernel,
+        applyDecodeResult: (result) => this.pipeline.applyDecodeResult(result),
         turnSettlement: this.turnSettlement,
         usageProfile: this.pipeline.profile.usage,
         compactionProfile: this.pipeline.profile.compaction,
@@ -605,8 +549,11 @@ export class CodexAdapter
     this.turnWatchdog.disarm();
     this.pendingSteerIds.clear();
     this.subagents.dispose();
-    this.interactions.dispose();
+    // 开放提问由 pipeline.dispose 统一按 dispose 结清（K6 发裸 resolved）；本地
+    // flow/step 视图清理由 interactions.dispose 跟随其后 —— 顺序反了会先 reset
+    // K6 账本，让 dispose 结算变成空操作。
     this.pipeline.dispose({ settleOpenTurn: false });
+    this.interactions.dispose();
     this.rpc?.close('disposed');
     const child = this.child;
     if (child) {
@@ -947,7 +894,7 @@ export class CodexAdapter
 
   private onServerRequest(method: string, params: Json, rpcRequestId?: number | string): Promise<unknown> {
     const outcome = decodeCodexServerRequest(method, params, this.turnStream.census);
-    this.kernel.applyDecodeResult(outcome.result);
+    this.pipeline.applyDecodeResult(outcome.result);
     return this.interactions.handleDecodedServerRequest(outcome.request, rpcRequestId);
   }
   private ensureSubagentMeta(thread: string): void {

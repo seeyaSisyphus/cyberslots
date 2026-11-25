@@ -41,11 +41,12 @@ function endedFrame(overrides: Partial<KapInteractionFrame> = {}): KapInteractio
 
 const inflight: KapInteractionIngress[] = [];
 
-function setup() {
+function setup(options: { generation?: () => number; onReset?: () => void } = {}) {
   const calls = {
     surface: [] as unknown[],
     adopt: [] as unknown[],
     resolve: [] as string[],
+    resolveSources: [] as Array<{ id: string; source?: string }>,
     notices: [] as string[],
     audits: [] as { kind: string; summary: KapAuditSummary }[],
     replays: 0,
@@ -54,6 +55,8 @@ function setup() {
   };
   const ingress = new KapInteractionIngress({
     sessionId: () => 'sess-1',
+    ...(options.generation === undefined ? {} : { generation: options.generation }),
+    ...(options.onReset === undefined ? {} : { onReset: options.onReset }),
     log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
     audit: (kind, summary) => calls.audits.push({ kind, summary }),
     notice: (text) => calls.notices.push(text),
@@ -62,7 +65,10 @@ function setup() {
     },
     surfaceApproval: (item) => calls.surface.push(item),
     adoptQuestion: (item) => calls.adopt.push(item),
-    resolveInteraction: (id) => calls.resolve.push(id),
+    resolveInteraction: (id, source) => {
+      calls.resolve.push(id);
+      calls.resolveSources.push({ id, source });
+    },
     reconcile: () => {
       calls.reconciles += 1;
     },
@@ -99,6 +105,7 @@ describe('KapInteractionIngress approval pending/ended', () => {
     const ended = ingress.onFrame(endedFrame({ outcome: 'approved' }));
     expect(ended.ended).toEqual({ interactionId: 'int-1', requestIds: ['int-1'], outcome: 'approved' });
     expect(calls.resolve).toEqual(['int-1']);
+    expect(calls.resolveSources.at(-1)).toEqual({ id: 'int-1', source: 'authoritative-ended' });
     expect(ingress.hasCards()).toBe(false);
 
     expect(ingress.onFrame(endedFrame())).toEqual({});
@@ -372,5 +379,114 @@ describe('KapInteractionIngress tombstone 边界', () => {
     // 最近的仍在 tombstone 内：不重新出卡。
     expect(ingress.onFrame(interaction({ interaction_id: 'old-299' })).pending).toBeUndefined();
     expect(calls.surface).toHaveLength(1);
+  });
+
+  it('answered / local-cancel 来源的短尾 pending 普通去重，不升级为冲突审计', () => {
+    const { ingress, calls } = setup();
+    ingress.onFrame(interaction({ interaction_id: 'int-answered' }));
+    ingress.markResolved('int-answered', 'answered');
+    ingress.onFrame(interaction({ interaction_id: 'int-answered' }));
+    expect(calls.surface).toHaveLength(1);
+    expect(calls.audits.filter((a) => a.kind === 'interaction-tombstone-replay-conflict')).toEqual([]);
+    expect(calls.audits.filter((a) => a.kind === 'interaction-tombstoned').at(-1)?.summary).toMatchObject({
+      id: 'int-answered',
+      source: 'answered',
+      count: 1,
+    });
+
+    ingress.onFrame(interaction({ interaction_id: 'int-cancel' }));
+    ingress.markResolved('int-cancel', 'local-cancel');
+    ingress.onFrame(interaction({ interaction_id: 'int-cancel' }));
+    expect(calls.surface).toHaveLength(2);
+    expect(calls.audits.filter((a) => a.kind === 'interaction-tombstone-replay-conflict')).toEqual([]);
+    expect(calls.audits.filter((a) => a.kind === 'interaction-tombstoned').at(-1)?.summary).toMatchObject({
+      id: 'int-cancel',
+      source: 'local-cancel',
+    });
+    // 不盲目复活：被 tombstone 的卡一张都不出。
+    expect(calls.surface.map((item) => (item as { approval_id: string }).approval_id)).toEqual([
+      'int-answered',
+      'int-cancel',
+    ]);
+  });
+
+  it('reconcile-absent / authoritative-ended 命中权威 pending → 高危 replay-conflict（只记 id/kind/source/count）', () => {
+    const { ingress, calls } = setup();
+    ingress.markResolved('int-absent', 'reconcile-absent');
+    ingress.onFrame(interaction({ interaction_id: 'int-absent' }));
+
+    ingress.onFrame(endedFrame({ interaction_id: 'int-ended', kind: 'question', outcome: 'answered' }));
+    // 迟到的成功 POST 不得把权威 ended 的冲突来源降级成 answered（否则高危审计被静默抹掉）。
+    ingress.markResolved('int-ended', 'answered');
+    ingress.onFrame(interaction({ interaction_id: 'int-ended', kind: 'question', request: { questions: [{ id: 'q' }] } }));
+
+    const conflicts = calls.audits.filter((a) => a.kind === 'interaction-tombstone-replay-conflict');
+    expect(conflicts.map((a) => a.summary)).toEqual([
+      { sessionId: 'sess-1', id: 'int-absent', kind: 'approval', source: 'reconcile-absent', count: 1 },
+      { sessionId: 'sess-1', id: 'int-ended', kind: 'question', source: 'authoritative-ended', count: 1 },
+    ]);
+    // 不静默吞：不复活卡片、不写新 pending 事件。
+    expect(calls.surface).toHaveLength(0);
+    expect(calls.adopt).toHaveLength(0);
+    expect(calls.resolve).toEqual([]);
+  });
+
+  it('代次切换（resetAll）后旧 tombstone 仍挡卡，并升级为跨代冲突审计', () => {
+    let gen = 0;
+    const { ingress, calls } = setup({ generation: () => gen });
+    ingress.markResolved('int-old-gen', 'answered');
+    gen = 1;
+    ingress.resetAll();
+    expect(ingress.onFrame(interaction({ interaction_id: 'int-old-gen' }))).toEqual({});
+    expect(calls.surface).toHaveLength(0);
+    expect(calls.audits.filter((a) => a.kind === 'interaction-tombstone-replay-conflict').at(-1)?.summary).toEqual({
+      sessionId: 'sess-1',
+      id: 'int-old-gen',
+      kind: 'approval',
+      source: 'answered',
+      count: 1,
+    });
+  });
+
+  it('resetAll 的 onReset 期间用旧代次给宿主卡盖 local-cancel；完成后才切新代次', () => {
+    let gen = 0;
+    let ingress!: KapInteractionIngress;
+    const calls = { audits: [] as { kind: string; summary: KapAuditSummary }[] };
+    ingress = new KapInteractionIngress({
+      sessionId: () => 'sess-1',
+      generation: () => gen,
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn() },
+      audit: (kind, summary) => calls.audits.push({ kind, summary }),
+      notice: vi.fn(),
+      requestReplay: vi.fn(),
+      surfaceApproval: vi.fn(),
+      resolveInteraction: vi.fn(),
+      onReset: () => ingress.markResolved('int-host-card', 'local-cancel'),
+    });
+    inflight.push(ingress);
+    ingress.onFrame(interaction({ interaction_id: 'int-host-card' }));
+    gen = 1;
+    ingress.resetAll();
+    // 新代 pending 命中旧代 local-cancel：高危冲突，绝不按合法尾帧静默去重。
+    expect(ingress.onFrame(interaction({ interaction_id: 'int-host-card' }))).toEqual({});
+    expect(calls.audits.filter((a) => a.kind === 'interaction-tombstone-replay-conflict').at(-1)?.summary).toEqual({
+      sessionId: 'sess-1',
+      id: 'int-host-card',
+      kind: 'approval',
+      source: 'local-cancel',
+      count: 1,
+    });
+  });
+
+  it('dispose 全清 tombstone；resetAll 保留有界 tombstone', () => {
+    const { ingress } = setup();
+    ingress.markResolved('int-reset', 'reconcile-absent');
+    ingress.resetAll();
+    expect(ingress.onFrame(interaction({ interaction_id: 'int-reset' })).pending).toBeUndefined();
+
+    ingress.markResolved('int-disposed', 'reconcile-absent');
+    ingress.dispose();
+    expect(ingress.hasCards()).toBe(false);
+    expect(ingress.onFrame(interaction({ interaction_id: 'int-disposed' }))).toEqual({});
   });
 });

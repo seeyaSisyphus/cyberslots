@@ -168,6 +168,21 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
     ]);
   });
 
+  it('declares real question authority / settle / emit metadata on all 8 plugins', () => {
+    for (const id of Object.keys(ENGINE_PLUGINS) as EngineId[]) {
+      const question = resolvePluginProtocolProfile(id)?.question;
+      expect(question, `${id}.question`).toBeDefined();
+      expect(question?.emitResolvedOnSettleOpen, `${id}.emitResolvedOnSettleOpen`).toBe(true);
+      expect(question?.flow, `${id}.flow`).toBeTruthy();
+      expect(question?.authority, `${id}.authority`).toBe(
+        id === 'kimi' ? 'interaction-channel' : 'tool-lifecycle',
+      );
+      if (id === 'omp') {
+        expect(question?.settleOpenOnTurnEnd, 'omp.settleOpenOnTurnEnd').toBe(true);
+      }
+    }
+  });
+
   it('keeps every adapter fallback profile identical to its plugin profile', () => {
     for (const id of Object.keys(ENGINE_PLUGINS) as EngineId[]) {
       const plugin = resolvePluginProtocolProfile(id);
@@ -188,7 +203,7 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
       ['UsageKernelProfile', 6],
       ['CompactionKernelProfile', 14],
       ['RetryKernelProfile', 11],
-      ['QuestionKernelProfile', 6],
+      ['QuestionKernelProfile', 7],
       ['SubagentCardKernelProfile', 7],
     ]);
     const seen = new Set<string>();

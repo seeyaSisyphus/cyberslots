@@ -27,7 +27,9 @@ import {
   decodeKapToolStartedFrame,
   decodeKimiWireEnvelope,
   decodeKimiWireResult,
+  isKapDetachedQuestionToolItem,
 } from './kimiWireDecoder';
+import type { ConversationToolCallItem } from './kapTranscriptTypes';
 
 const KIMI_SNAPSHOT_ROOT = join(process.cwd(), 'test', 'snapshots', 'kimi');
 
@@ -283,5 +285,68 @@ describe('kimiWireDecoder (pure wire -> CanonicalFrame)', () => {
     );
     expect(contextRes.issues).toEqual([]);
     expect(contextRes.intents).toEqual([{ kind: 'usage.update', used: 1200, size: 8192 }]);
+  });
+
+  it('distinguishes detached background AskUserQuestion from foreground AskUserQuestion', () => {
+    const baseItem = (over: Partial<ConversationToolCallItem> = {}): ConversationToolCallItem => ({
+      type: 'tool_call',
+      item_id: 'tc-ask',
+      status: 'running',
+      created_at: '2026-11-24T02:08:38.532Z',
+      started_at: '2026-11-24T02:08:38.532Z',
+      name: 'AskUserQuestion',
+      interaction_id: 'question_bf5c',
+      stage: 'executing',
+      ...over,
+    });
+
+    // Foreground pending: executing -> not detached.
+    expect(isKapDetachedQuestionToolItem(baseItem())).toBe(false);
+
+    // Foreground completed: ended with JSON answers -> a normal tool end, still not detached
+    // （终态不再由本函数推断；interaction 收口只认服务端 ending/POST/权威列表）。
+    const fgEnded = baseItem({ status: 'ended', outcome: 'completed', output: '{"answers":{"q_0":"A"}}' });
+    expect(isKapDetachedQuestionToolItem(fgEnded)).toBe(false);
+
+    // Background detached: task_id / input.background / input_text.background / strict receipt -> detached.
+    const bgByTaskId = baseItem({ status: 'ended', outcome: 'completed', task_id: 'askuserquestion-4i7qvw3n' });
+    const bgByInput = baseItem({ status: 'ended', outcome: 'completed', input: { background: true, questions: [] } });
+    const bgByInputText = baseItem({
+      status: 'ended',
+      outcome: 'completed',
+      input_text: '{"background":true,"questions":[]}',
+    });
+    const bgByOutput = baseItem({
+      status: 'ended',
+      outcome: 'completed',
+      output: 'task_id: askuserquestion-4i7qvw3n\nstatus: running\nnext_step: Continue your work.',
+    });
+    for (const item of [bgByTaskId, bgByInput, bgByInputText, bgByOutput]) {
+      expect(isKapDetachedQuestionToolItem(item)).toBe(true);
+    }
+
+    // 回执兜底必须严格行首：正文里顺带出现的同形文本不算后台派发。
+    const inlineReceipt = baseItem({
+      status: 'ended',
+      outcome: 'completed',
+      output: 'note: task_id: askuserquestion-4i7qvw3n status: running',
+    });
+    expect(isKapDetachedQuestionToolItem(inlineReceipt)).toBe(false);
+    const runningOnly = baseItem({
+      status: 'ended',
+      outcome: 'completed',
+      output: 'task_id: askuserquestion-4i7qvw3n\nstatus: completed',
+    });
+    expect(isKapDetachedQuestionToolItem(runningOnly)).toBe(false);
+
+    // Background failed/interrupted -> 工具自身失败/中断，不再算挂起的后台提问。
+    const bgFailed = baseItem({ status: 'ended', outcome: 'failed', task_id: 'askuserquestion-4i7qvw3n' });
+    expect(isKapDetachedQuestionToolItem(bgFailed)).toBe(false);
+    const bgInterrupted = baseItem({ status: 'ended', outcome: 'interrupted', task_id: 'askuserquestion-4i7qvw3n' });
+    expect(isKapDetachedQuestionToolItem(bgInterrupted)).toBe(false);
+
+    // 非提问工具即便带 task_id 也不能被认成后台提问。
+    const shellTask = baseItem({ name: 'Bash', interaction_id: undefined, task_id: 'shell-1' });
+    expect(isKapDetachedQuestionToolItem(shellTask)).toBe(false);
   });
 });

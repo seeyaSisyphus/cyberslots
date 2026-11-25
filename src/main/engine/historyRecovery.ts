@@ -24,6 +24,7 @@
  */
 
 import type { UnifiedMessage } from '@shared/types';
+import { CANCELLED_INTERACTION_OPTION_ID, survivesAppRestart } from '@shared/interactionPolicy';
 import { healWorkflowCardMessage, isTerminalToolStatus } from '@shared/workflowSettle';
 
 /** 派生 / 冷加载的恢复模式：执行所有权不同，未终态工具卡的结局也不同。
@@ -99,8 +100,11 @@ export function recoverInterruptedMessages(
       }
     }
     if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) {
+      // restart / handover 都没有可回传回答的通道：无论前台/后台一律 __cancelled__。
+      // 判据统一走 shared interactionPolicy（live 模式才可能存活，冷加载永远不满足）。
+      if (survivesAppRestart(m, { mode })) return m;
       changed = true;
-      return { ...m, answeredOptionId: '__cancelled__' };
+      return { ...m, answeredOptionId: CANCELLED_INTERACTION_OPTION_ID };
     }
     if (m.kind === 'plan' && m.entries.some((e) => e.status === 'in_progress')) {
       changed = true;

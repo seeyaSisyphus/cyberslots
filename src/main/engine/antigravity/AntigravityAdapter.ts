@@ -50,14 +50,15 @@ import {
   DialectCensusTracker,
   EngineSessionPipeline,
   TurnLifecycleKernel,
-  createAuthoritativeKernelModes,
-  defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
-  type ProtocolProfile,
   type ResolvedProtocolProfile,
   type TurnSettlementController,
 } from '../ir';
+// 单源：profile 定义在插件层，适配器只引用（保留 `DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE`
+// 这个既有导出名，测试与 wire 解码仍从本文件取）。插件对适配器只是 createAdapter
+// 里的**动态** import，故此处静态引用不构成模块初始化环。
+import { DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE } from '../plugins/antigravity.plugin';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
@@ -89,8 +90,8 @@ import {
   isSelfResumedTurnBusy,
   shouldEscalateAntigravitySubagentQuota,
   parseAntigravitySubagentFailure,
-  parseAntigravitySubagentQuotaFailure,
   parseAntigravitySubagentMessage,
+  parseAntigravitySubagentQuotaFailure,
   runAntigravityInteractionContinuation,
   settleAntigravitySpontaneousTurnStop,
   type AntigravitySubagentFailure,
@@ -209,66 +210,8 @@ export interface AntigravityAdapterOptions {
   protocolProfile?: ResolvedProtocolProfile;
 }
 
-/** 独立实例化 AntigravityAdapter 未从 plugin 注入时的保底协议画像（与 antigravity.plugin.ts 对齐）。 */
-export const DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createAuthoritativeKernelModes(),
-  background: {
-    keyed: true,
-    pendingChannel: true,
-    pendingTtlMs: ANTIGRAVITY_BG_PENDING_TIMEOUT_MS,
-    retiredMax: 64,
-    underflowPolicy: 'ignore',
-    survivableAcrossTurnKinds: ['subagent', 'command'],
-    scenarioLifecycle: 'dispatch-pending',
-  },
-  turnSettlement: {
-    quietWindowMs: 2_000,
-    selfResumedQuietMs: 30_000,
-    supportsSpontaneousTurns: true,
-    spontaneousStopReason: 'background',
-    continuationFlagMode: 'spontaneous',
-    supportsNoOpReplayGuard: true,
-    spontaneousShowStats: false,
-    keepDurationKey: true,
-    errorCodeFallbackToMessage: true,
-  },
-  usage: {
-    accountingSource: 'result-only',
-    rawInputIncludesCache: false,
-    foldSubagentIntoParent: true,
-    allowApproxFallback: false,
-  },
-  compaction: {
-    mode: 'prompt-command',
-    autoTriggersSpontaneousTurn: false,
-    noopMeansCancel: false,
-    requiresProjectionRefreshAfter: false,
-    emitsCard: false,
-  },
-  retry: {
-    ownership: 'client-chain',
-    maxEngineAttempts: 0,
-    supportsCancelRetry: false,
-    retryableStopReasons: ['error'],
-    emitsRetryFrames: false,
-    noticeMode: 'none',
-    settleOpenOnTurnEnd: false,
-  },
-  question: {
-    flow: 'multi-step-form',
-    settleOpenOnTurnEnd: true,
-    supportsBackNavigation: true,
-    defaultSkipOptionId: 'skip',
-    emitResolvedOnSettleOpen: false,
-    clearFlowsOnSettleOpen: true,
-  },
-  subagentCard: {
-    cardMode: 'snapshot',
-    closeDebounceMs: 0,
-    splitCardsSupported: false,
-    emitCancelOnInterrupt: true,
-  },
-});
+/** 独立实例化 AntigravityAdapter 未从 plugin 注入时的保底协议画像（单源在 `plugins/antigravity.plugin.ts`）。 */
+export { DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE };
 
 export class AntigravityAdapter
   implements EngineAdapter, CommandCatalogAware, ContextWindowAware, PromptPreparable, DialectCensusAware
@@ -394,7 +337,8 @@ export class AntigravityAdapter
       profile: this.pipeline.profile.usage,
     });
     this.questions = new QuestionFlowController<PendingElicitation>({
-      profile: this.pipeline.profile.question,
+      // K6 单一权威账：直接复用 pipeline 的提问内核，绝不再 private new 第二个。
+      questionKernel: this.pipeline.question,
       emit: (ev) => {
         if (ev.type !== 'permission.resolved') return;
         this.kernel.applyIntent({
@@ -666,7 +610,7 @@ export class AntigravityAdapter
         log.info('engine.antigravity', 'self-resumed turn adopted', { reason, nextTurnId });
       },
       onCancelPermissions: (reason) => {
-        if (reason === 'turn-end') this.cancelPendingRequests('turn-end');
+        this.cancelPendingRequests(reason);
       },
       prepareTurnEnd: (endCtx) => {
         const error = this.turnError;
@@ -688,6 +632,7 @@ export class AntigravityAdapter
     this.interactions = new AntigravityInteractionCoordinator({
       core: this.core,
       kernel: this.kernel,
+      applyDecodeResult: (result) => this.pipeline.applyDecodeResult(result),
       questions: this.questions,
       turnWatchdog: this.turnWatchdog,
       dialectCensus: this.dialectCensus,
@@ -700,6 +645,7 @@ export class AntigravityAdapter
         this.turnHasVisibleOutput = true;
       },
       nextElicitationId: () => `elicitation-${++this.elicitationCounter}`,
+      settleQuestionsOnTurnEnd: (opts) => this.pipeline.settleQuestionsOnTurnEnd(opts),
     });
     this.commandsReady = new Promise<void>((resolve) => {
       this.markCommandsReady = resolve;
@@ -711,6 +657,7 @@ export class AntigravityAdapter
     return {
       core: this.core,
       kernel: this.kernel,
+      applyDecodeResult: (result) => this.pipeline.applyDecodeResult(result),
       turnWatchdog: this.turnWatchdog,
       dialectCensus: this.dialectCensus,
       suppression: this.suppression,
@@ -1492,15 +1439,21 @@ export class AntigravityAdapter
     clearAntigravityWorkflowIoCache();
     if (this.background.hasPending()) this.background.rollback();
     this.bgCommands.clear();
-    const hadPending = this.core.pendingPermissions.size > 0 || this.questions.flowCount > 0;
+    const hadPending =
+      this.core.pendingPermissions.size > 0 ||
+      this.questions.flowCount > 0 ||
+      this.pipeline.question.pendingCount() > 0;
+    // dispose 全清：先按 dispose 理由交 pipeline/K6 结清（裸 resolved 由 K6 发），
+    // 本地 flow/step 只按结算结果同步；随后 driver/turnKernel 收口，最后才重置本地视图。
     this.cancelPendingRequests('dispose');
     // 再按取消结清在途回合（与 dsh/omp/kimi 的 dispose 同口径）：进程销毁后的
     // exit 回调会把残留回合判成 error，用户看到的却是「停止」——语义不一致。
     this.turnDriver.dispose({ emitIdle: false });
-    // 释放即作废本代工具卡与提问流（本回合已在上一条收口；此后只可能是迟到帧兜底）。
     this.core.clearGenerationState();
-    this.questions.clear();
     this.pipeline.dispose({ settleOpenTurn: false });
+    // K6 已在 pipeline.dispose 里按 dispose 全清（含裸 resolved）；这里只清本地
+    // flow/step 视图与 K6 残态，顺序在结算之后，绝不先 clear 把账本 reset 掉。
+    this.questions.clear();
     this.turnWatchdog.disarm();
     if (hadPending) await new Promise<void>((resolve) => setImmediate(resolve));
     const process = this.process;
@@ -1652,6 +1605,10 @@ export class AntigravityAdapter
     if (stopReason === 'error' && this.turnError?.quotaExhausted === true) {
       this.settleBackgroundWork('failed', this.turnError.message);
     }
+    // 开放提问先按本次真实 stopReason 交 pipeline/K6 结清（正常 end_turn/background 只
+    // 收口回合级前台卡；取消/错误全清），再由 driver 发唯一 turn.ended —— K6 自会把裸
+    // resolved 推进 turnKernel，本地 flow/step 只按结算结果同步。
+    this.settleQuestionsForTurn(stopReason);
     this.turnDriver.finishTurn(stopReason, opts);
     this.subagents.onTurnFinished(false);
     if (stopReason === 'error' || stopReason === 'cancelled') {
@@ -2086,6 +2043,11 @@ export class AntigravityAdapter
 
   private cancelPendingRequests(reason: QuestionSettleReason = 'cancel'): void {
     this.interactions.cancelPendingRequests(reason);
+  }
+
+  /** 回合终态入口：把真实 stopReason / turnId 交给 pipeline.settleQuestionsOnTurnEnd。 */
+  private settleQuestionsForTurn(stopReason: string): void {
+    this.interactions.settleQuestionsForTurn(stopReason);
   }
 
   private onProcessExit(info: {

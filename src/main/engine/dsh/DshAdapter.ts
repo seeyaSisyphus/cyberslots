@@ -60,75 +60,15 @@ import {
   RetryKernelController,
   TurnLifecycleKernel,
   TurnSettlementController,
-  createAuthoritativeKernelModes,
-  defineProtocolProfile,
   type DialectCensusSnapshot,
   type EmittedEventSink,
-  type ProtocolProfile,
   type ResolvedProtocolProfile,
 } from '../ir';
+// 单源：profile 定义在插件层，适配器只引用（保留 `DEFAULT_DSH_FALLBACK_PROFILE`
+// 这个既有导出名，测试与 wire 解码仍从本文件取）。插件对适配器只是 createAdapter
+// 里的**动态** import，故此处静态引用不构成模块初始化环。
+import { DEFAULT_DSH_FALLBACK_PROFILE } from '../plugins/dsh.plugin';
 
-export const DEFAULT_DSH_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: createAuthoritativeKernelModes(),
-  background: {
-    keyed: true,
-    pendingChannel: false,
-    pendingTtlMs: 0,
-    retiredMax: 64,
-    underflowPolicy: 'ignore',
-    survivableAcrossTurnKinds: ['subagent', 'workflow'],
-    scenarioLifecycle: 'intra-or-spontaneous',
-  },
-  turnSettlement: {
-    supportsSpontaneousTurns: true,
-    spontaneousStopReason: 'background',
-    continuationFlagMode: 'spontaneous',
-    supportsNoOpReplayGuard: true,
-  },
-  usage: {
-    accountingSource: 'step-snapshot',
-    rawInputIncludesCache: false,
-    foldSubagentIntoParent: true,
-    allowApproxFallback: false,
-    contextResetOnCompaction: true,
-  },
-  compaction: {
-    mode: 'slash-execute',
-    autoTriggersSpontaneousTurn: false,
-    noopMeansCancel: true,
-    requiresProjectionRefreshAfter: true,
-    autoCardDedupMax: 16,
-    openCardMode: 'patch',
-    settleCardMode: 'snapshot',
-  },
-  retry: {
-    ownership: 'engine-frames',
-    maxEngineAttempts: 3,
-    supportsCancelRetry: false,
-    retryableStopReasons: ['error'],
-    emitsRetryFrames: false,
-    noticeMode: 'first-per-chain',
-    settleOpenOnTurnEnd: false,
-  },
-  question: {
-    flow: 'multi-step-form',
-    settleOpenOnTurnEnd: true,
-    supportsBackNavigation: false,
-    defaultSkipOptionId: 'skip',
-    emitResolvedOnSettleOpen: false,
-    clearFlowsOnSettleOpen: true,
-  },
-  subagentCard: {
-    cardMode: 'snapshot',
-    closeDebounceMs: 0,
-    splitCardsSupported: false,
-  },
-  versionGates: { protocolCompatible: true, nativeHandoverAvailable: true },
-  versionOverrides: [
-    { range: '<0.1.3-alpha.1', patch: { versionGates: { protocolCompatible: false, nativeHandoverAvailable: false } } },
-    { range: '>=0.1.3-alpha.1 <0.1.5-alpha.1', patch: { versionGates: { protocolCompatible: true, nativeHandoverAvailable: false } } },
-  ],
-});
 import type { ToolCardController } from '../lifecycle/toolCardController';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { isWorkflowToolName } from '../workflowView';
@@ -188,6 +128,9 @@ import { dshPromptErrorText, queueDshPromptWithWriterRecovery } from './dshWrite
 import { DSH_CARD_IMAGE_CACHE_MAX_BYTES, dshImageRefToDataUrl, type DshCardImageFailure } from '../codec/dshCodec';
 import { DshCatalogService } from './DshCatalog';
 import type { DshServerHost } from './DshServerHost';
+
+/** 既有导出名保持稳定（ir/protocolProfile.test、dshWireDecoder.test 从这里取）。 */
+export { DEFAULT_DSH_FALLBACK_PROFILE };
 
 export type DshServerHostLike = Pick<
   DshServerHost,
@@ -452,7 +395,8 @@ export class DshAdapter
     this.kernel = this.pipeline.turnKernel;
     this.toolCards = this.kernel.toolCards;
     this.questions = new QuestionFlowController<DshQuestionFlow>({
-      profile: this.pipeline.profile.question,
+      // K6 单一权威账：直接复用 pipeline 的提问内核，绝不再 private new 第二个。
+      questionKernel: this.pipeline.question,
       emit: (ev) => {
         if (ev.type !== 'permission.resolved') return;
         this.kernel.applyIntent({
@@ -713,7 +657,6 @@ export class DshAdapter
     this.catalogUnsub = undefined;
     this.commandsPlugins.dispose();
     this.pendingApprovals.clear();
-    this.questions.clear();
     this.workflow.clearViewsAndPending();
     // goal 快照不跨适配器实例存活：新实例的首订会回放快照里的 goal 事件重建
     //（见 followSnapshot 分支的首订例外 —— 不回放则重启后 goal 显示与「停止即暂停」
@@ -723,6 +666,10 @@ export class DshAdapter
     // 会话销毁：主工具卡状态机与内核同组作废（dispose 不广播收卡，与子代理/工作流卡同口径；
     // 对齐 claude/kimi/codex 的 dispose 清账点）。
     this.pipeline.dispose({ settleOpenTurn: false, sweepReason: false });
+    // K6 已在 pipeline.dispose 里按 dispose 全清（含裸 resolved）；这里只清本地
+    // flow/step 视图，顺序必须在 pipeline 之后（先 clear 会把 K6 账本 reset 掉，
+    // 让 dispose 结算变成空操作）。
+    this.questions.clear();
     // 共享 server 不杀 —— host 生命周期由主进程退出流程管理。
   }
 
@@ -1136,7 +1083,7 @@ export class DshAdapter
       cardImageDataUrls: (refs, callId) => this.cardImageDataUrls(refs, callId),
       questionHost: this.questionHost(),
       applyIntent: (frame) => this.kernel.applyIntent(frame),
-      applyDecodeResult: (result) => this.kernel.applyDecodeResult(result),
+      applyDecodeResult: (result) => this.pipeline.applyDecodeResult(result),
     };
   }
 
@@ -1204,7 +1151,7 @@ export class DshAdapter
       this.cancelRequested,
       this.turnHadError,
       this.dialectCensus,
-      (result) => this.kernel.applyDecodeResult(result),
+      (result) => this.pipeline.applyDecodeResult(result),
     );
   }
 
@@ -1570,10 +1517,32 @@ export class DshAdapter
     this.turnUsage.setContext({ used: this.lastCallTotal || undefined, max: this.contextMax });
   }
 
+  /**
+   * 回合终态：开放提问统一交给 pipeline/K6 结清（正常 end_turn/background 只收口
+   * 回合级前台卡，取消/错误全清；dispose 另走 pipeline.dispose）。适配器只按 K6
+   * 结果同步本地 flow/step 视图 —— 不再用 `questions.settleOpen('turn-end')` 这类
+   * 与 stopReason 无关的手工口径（它会把取消/错误也按「正常回合末」处理）。
+   */
+  private settleQuestionsForTurn(stopReason: string): void {
+    const res = this.pipeline.settleQuestionsOnTurnEnd({
+      stopReason,
+      turnId: this.turnId,
+      ...(stopReason === 'cancelled' ? { userStopped: true } : {}),
+    });
+    const flowIds = new Set<string>();
+    for (const record of res.settled) {
+      this.questions.dropStep(record.requestId);
+      if (record.flowId !== undefined) flowIds.add(record.flowId);
+    }
+    for (const flowId of flowIds) {
+      if (this.questions.getStepIdsForFlow(flowId).length === 0) this.questions.deleteFlow(flowId);
+    }
+  }
+
   private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
     if (!this.turnSettlement.isTurnActive()) return;
     this.turnWatchdog.disarm();
-    this.questions.settleOpen('turn-end');
+    this.settleQuestionsForTurn(stopReason);
     this.engineTurn = undefined;
     this.retryKernel.submit({
       kind: 'retry.control',

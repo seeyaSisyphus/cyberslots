@@ -12,7 +12,10 @@ const mocks = vi.hoisted(() => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-vi.mock('node:child_process', () => ({ spawn: mocks.spawn }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawn: mocks.spawn };
+});
 vi.mock('../../log/logger', () => ({ log: mocks.logger }));
 vi.mock('./resolveCodex', () => ({
   resolveCodexCli: (args: string[]) => ({ command: 'codex.exe', args, label: 'codex.exe' }),

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { projectBackgroundActivity } from '@shared/backgroundTask';
 import { projectSessionCapabilities } from '@shared/engineCapabilities';
 import { redactErrorRaw } from '@shared/errorDetail';
+import { keepsAdapterResident } from '@shared/interactionPolicy';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import {
   antigravityAccountPoolSupported,
@@ -856,7 +857,15 @@ export class SessionRuntimeLifecycle {
       }).anyActive
     ) return false;
     if (this.host.hasActiveSwarm?.(id)) return false;
-    if (this.host.messageStore.isResident(id) && hasUnsettledToolCards(this.host.getMessages(id))) return false;
+    if (this.host.messageStore.isResident(id)) {
+      const msgs = this.host.getMessages(id);
+      if (
+        hasUnsettledToolCards(msgs) ||
+        keepsAdapterResident(msgs.filter((m) => m.kind === 'ask_user' || m.kind === 'permission'))
+      ) {
+        return false;
+      }
+    }
     return true;
   }
 

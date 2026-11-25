@@ -55,6 +55,11 @@ function makeAdapter(overrides: Partial<PiAdapterOptions> = {}, channel = new Fa
 const of = <T extends EngineEvent['type']>(events: EngineEvent[], type: T): Extract<EngineEvent, { type: T }>[] =>
   events.filter((e): e is Extract<EngineEvent, { type: T }> => e.type === type);
 
+/** 读适配器内注入的 K6 账（测试只断言账本，不绕过公开入口）。 */
+function k6(h: Harness) {
+  return h.adapter.pipeline.question;
+}
+
 /** 等一个断言条件成立（最多 ~1s）—— 适配器在 prompt 前可能有异步目录拉取。 */
 async function waitFor(predicate: () => boolean): Promise<void> {
   for (let i = 0; i < 100; i++) {
@@ -1312,6 +1317,75 @@ describe('PiAdapter · R3 挂起 UI 的回合收尾结算', () => {
     await done;
     expect(of(h.events, 'permission.resolved').filter((r) => r.requestId === 'ui-e')).toHaveLength(1);
     expect(wd.paused).toBe(false);
+  });
+
+  it('★ K6 单账：扩展 UI 提问登记进 pipeline.question，回合末由 K6 结清且只发一条 resolved', async () => {
+    const h = makeAdapter({ turnTimeoutMin: 30 });
+    await h.adapter.start();
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-k6', method: 'select', title: 'Pick', options: ['A', 'B'] });
+    // 单账：卡片 pending 落在注入的 K6，而不是适配器私有的第二本账。
+    expect(k6(h).getQuestion('ui-k6')?.status).toBe('pending');
+    expect(k6(h).pendingCount()).toBe(1);
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+    expect(k6(h).pendingCount()).toBe(0);
+    expect(k6(h).getQuestion('ui-k6')?.status).toBe('settled');
+    expect(of(h.events, 'permission.resolved').filter((r) => r.requestId === 'ui-k6')).toHaveLength(1);
+  });
+
+  it('★ K6 单账：已 settled 的 id 再重放不出卡、不切 awaiting', async () => {
+    const h = makeAdapter({ turnTimeoutMin: 30 });
+    await h.adapter.start();
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-replay', method: 'input', title: 'Name?' });
+    h.adapter.answerPermission('ui-replay', undefined, 'answered');
+    expect(k6(h).getQuestion('ui-replay')?.status).toBe('settled');
+    const awaited = of(h.events, 'session.status').filter((s) => s.status === 'awaiting').length;
+
+    // 服务端重放同一 id（扩展 bug / 恢复重放）：K6 保留原结论，绝不再出卡/复活。
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-replay', method: 'input', title: 'Name?' });
+    expect(of(h.events, 'permission.request').filter((r) => r.requestId === 'ui-replay')).toHaveLength(1);
+    expect(of(h.events, 'session.status').filter((s) => s.status === 'awaiting')).toHaveLength(awaited);
+    expect(k6(h).getQuestion('ui-replay')?.status).toBe('settled');
+
+    h.channel.emit({ type: 'agent_settled', aborted: false });
+    await done;
+  });
+
+  it('★ dispose 空闲挂卡：pipeline.dispose 全清 K6，本地作答通道不残留', async () => {
+    const h = makeAdapter({ turnTimeoutMin: 30 });
+    await h.adapter.start();
+    h.events.length = 0;
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-idle', method: 'input', title: 'Name?', timeout: 10_000 });
+    expect(k6(h).pendingCount()).toBe(1);
+
+    await h.adapter.dispose();
+    expect(k6(h).pendingCount()).toBe(0);
+    expect(of(h.events, 'permission.resolved').filter((r) => r.requestId === 'ui-idle')).toHaveLength(1);
+    const responseCount = h.channel.uiResponses.length;
+    h.adapter.answerPermission('ui-idle', undefined, 'late');
+    expect(h.channel.uiResponses).toHaveLength(responseCount);
+    expect(h.channel.exited).toBe(true);
+  });
+
+  it('★ cancel：K6 与本地 pending 全清，只发一条 resolved', async () => {
+    const h = makeAdapter({ turnTimeoutMin: 30 });
+    await h.adapter.start();
+    const done = h.adapter.prompt('hi');
+    await Promise.resolve();
+    h.channel.emit({ type: 'agent_start' });
+    h.channel.emit({ type: 'extension_ui_request', id: 'ui-cancel', method: 'confirm', title: 'OK?', message: 'x' });
+    expect(k6(h).pendingCount()).toBe(1);
+    await h.adapter.cancel();
+    h.channel.emit({ type: 'agent_settled', aborted: true });
+    await done;
+    expect(k6(h).pendingCount()).toBe(0);
+    expect(of(h.events, 'permission.resolved').filter((r) => r.requestId === 'ui-cancel')).toHaveLength(1);
   });
 });
 

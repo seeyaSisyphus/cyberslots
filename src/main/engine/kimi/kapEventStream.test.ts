@@ -17,6 +17,7 @@ function createEventStreamHarness() {
   let lastGoalStatus: string | undefined;
   let mode: PermissionMode = 'default';
   let statusRefreshCount = 0;
+  let hostDecodeCalls = 0;
 
   const kernel = new TurnLifecycleKernel({
     sessionId: 'kap-stream-test',
@@ -46,6 +47,11 @@ function createEventStreamHarness() {
   const subagentEvents = new KapSubagentEvents(subHost);
 
   const host: KapEventStreamHost = {
+    applyDecodeResult: (result) => {
+      hostDecodeCalls += 1;
+      kernel.applyDecodeResult(result);
+    },
+    settleQuestionsOnTurnEnd: () => undefined,
     emitModels: (current) => kernel.ingest({ kind: 'models.update', current, available: [] }),
     syncModeFromEngine: (reported) => {
       if (reported.perm) mode = reported.perm;
@@ -112,6 +118,7 @@ function createEventStreamHarness() {
     },
     getMode: () => mode,
     getStatusRefreshCount: () => statusRefreshCount,
+    getHostDecodeCalls: () => hostDecodeCalls,
   };
 }
 
@@ -141,6 +148,12 @@ describe('KapEventStream', () => {
       durationMs: 321,
       usage: { inputTokens: 170, cachedInputTokens: 50, outputTokens: 15 },
     });
+  });
+
+  it('解码结果经 host.applyDecodeResult 注入会话管线（不再回退内核自身）', () => {
+    const h = createEventStreamHarness();
+    h.stream.onEvent('assistant.delta', { delta: 'hi' });
+    expect(h.getHostDecodeCalls()).toBeGreaterThan(0);
   });
 
   it('compaction.started 与 compaction.completed 配对同一张压缩卡并关闭合成回合', () => {

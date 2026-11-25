@@ -3,11 +3,16 @@
  * 从 sessionEventRouter.ts 抽出。
  */
 import { cleanGoalObjective } from '@shared/goal';
-import type { EngineEvent, SessionMeta } from '@shared/types';
+import { isDuplicateInteractionSurface } from '@shared/interactionPolicy';
+import type { AppSettings, EngineEvent, SessionMeta, UnifiedMessage } from '@shared/types';
 import { L } from '../../i18n';
 import type { EventRouterHost } from './sessionRouterTypes';
 
-export function notifyGoalComplete(host: EventRouterHost, meta: SessionMeta, objective: string): void {
+type SessionNotifierHost = Pick<EventRouterHost, 'notify' | 'getMessages' | 'deferredCompletion'> & {
+  settings: { get: () => Pick<AppSettings, 'notifications'> };
+};
+
+export function notifyGoalComplete(host: SessionNotifierHost, meta: SessionMeta, objective: string): void {
   if (meta.sidechat) return;
   const prefs = host.settings.get().notifications;
   if (!prefs.taskComplete) return;
@@ -19,7 +24,7 @@ export function notifyGoalComplete(host: EventRouterHost, meta: SessionMeta, obj
   });
 }
 
-export function notifyTaskComplete(host: EventRouterHost, meta: SessionMeta): void {
+export function notifyTaskComplete(host: SessionNotifierHost, meta: SessionMeta): void {
   if (meta.sidechat) return;
   host.notify({
     title: L(`任务完成：${meta.title}`, `Task done: ${meta.title}`),
@@ -30,7 +35,7 @@ export function notifyTaskComplete(host: EventRouterHost, meta: SessionMeta): vo
 }
 
 export function maybeNotify(
-  host: EventRouterHost,
+  host: SessionNotifierHost,
   meta: SessionMeta,
   event: EngineEvent,
   hasActiveRetry: (sessionId: string) => boolean,
@@ -50,6 +55,13 @@ export function maybeNotify(
     if (event.backgroundPending === true || host.deferredCompletion.has(meta.id)) return;
     notifyTaskComplete(host, meta);
   } else if (event.type === 'permission.request' && prefs.question) {
+    // 同 requestId 的重放 / 原位升级是同一 surface：通知只发一次（已答旧卡重放
+    // 同样不重复弹），由 shared interactionPolicy 统一判定。
+    const existing = host.getMessages?.(meta.id)?.find(
+      (m): m is Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }> =>
+        (m.kind === 'ask_user' || m.kind === 'permission') && m.requestId === event.requestId,
+    );
+    if (isDuplicateInteractionSurface(existing, event)) return;
     host.notify({
       title: L(`需要你的确认：${meta.title}`, `Needs your confirmation: ${meta.title}`),
       body: event.title,

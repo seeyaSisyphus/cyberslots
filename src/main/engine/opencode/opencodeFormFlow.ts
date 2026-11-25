@@ -2,8 +2,9 @@
  * opencodeFormFlow — opencode v2 Form 提问流（逐问出卡、台账缺失兜底、reply/DELETE 提交）。
  *
  * 从 `OpencodeAdapter` 抽出的独立提问控制器：承载 v2 `Form.Info` 字段解析、
- * 逐问卡片激活（复用共享 `QuestionFlowController`）、`__back__`/`skip`/自由文本/多选分流、
- * 在途互斥与回帧并发裁决（`form.replied`/`form.cancelled`）以及跨重启无台账兜底反查。
+ * 逐问卡片激活（复用共享 `QuestionFlowController`，账本即 pipeline K6）、`__back__`/`skip`/
+ * 自由文本/多选分流、在途互斥与回帧并发裁决（`form.replied`/`form.cancelled`）以及跨重启
+ * 无台账兜底反查。
  */
 
 import type { PermissionOptionView } from '@shared/types';
@@ -12,7 +13,9 @@ import type { TurnLifecycleKernel } from '../ir';
 import {
   type QuestionFlowController,
   questionAnswerInputFrom,
+  questionResolvedEventFromState,
   type QuestionFlowStep,
+  type QuestionState,
 } from '../lifecycle/questionFlowController';
 import { L } from '../../i18n';
 import { AskFreeTextUnsupportedError } from '../askFreeTextError';
@@ -74,6 +77,8 @@ export interface QuestionRequestPayload {
   multiSelect?: boolean;
   canBack: boolean;
   allowFreeText?: boolean;
+  /** 仅合法「返回上一题」置 true；普通 requested / 服务端重放省略。 */
+  reopen?: boolean;
   title: string;
   body?: string;
   options: PermissionOptionView[];
@@ -176,9 +181,12 @@ export class OpencodeFormFlow {
   surfaceFormStep(flow: PendingFormFlow, idx: number): void {
     const q = flow.questions[idx];
     if (!q) return;
-    const opened = this.openFormStep(flow, idx);
-    if (!opened) return;
-    const { requestId, options } = opened;
+    const openedStep = this.openFormStep(flow, idx);
+    if (!openedStep) return;
+    const { requestId, options, opened } = openedStep;
+    // 已答 / 已取消卡的服务端重放：K6 保留原结论（duplicateIgnored），绝不再出卡，
+    // 也不把会话切回 awaiting —— 否则前端会看到一张「复活」的旧卡。
+    if (opened.status !== 'pending') return;
     const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
     const header = q.title && q.title !== q.description ? q.title : '';
     const detail = [header, ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
@@ -190,6 +198,8 @@ export class OpencodeFormFlow {
       multiSelect: q.multiSelect || undefined,
       canBack: idx > 0,
       allowFreeText: opencodeFieldAllowsFreeText(q),
+      // 普通 requested / 服务端重放省略；只有合法「返回上一题」才带 true。
+      ...(opened.reopened === true ? { reopen: true } : {}),
       title: `${prefix}${q.description ?? q.title ?? q.key}`,
       body: detail || undefined,
       options,
@@ -305,7 +315,8 @@ export class OpencodeFormFlow {
       });
       return;
     }
-    if (!this.openFormStep(flow, idx)) return;
+    const openedStep = this.openFormStep(flow, idx);
+    if (!openedStep || openedStep.opened.status !== 'pending') return;
     const step = this.host.questions.getStep(requestId);
     if (!step) return;
     this.answerStep(step, optionId, note);
@@ -331,7 +342,10 @@ export class OpencodeFormFlow {
     return false;
   }
 
-  private openFormStep(flow: PendingFormFlow, idx: number): { requestId: string; options: PermissionOptionView[] } | undefined {
+  private openFormStep(
+    flow: PendingFormFlow,
+    idx: number,
+  ): { requestId: string; options: PermissionOptionView[]; opened: QuestionState } | undefined {
     const q = flow.questions[idx];
     if (!q) return undefined;
     const requestId = formStepId(flow.formId, idx);
@@ -341,12 +355,12 @@ export class OpencodeFormFlow {
       kind: 'allow_once',
     }));
     options.push({ optionId: FORM_SKIP_OPTION_ID, name: L('跳过', 'Skip'), kind: 'reject_once' });
-    this.host.questions.openStep(requestId, flow.formId, flow, idx, {
+    const opened = this.host.questions.openStep(requestId, flow.formId, flow, idx, {
       options,
       multi: q.multiSelect,
       turnId: this.host.getTurnId(),
     });
-    return { requestId, options };
+    return { requestId, options, opened };
   }
 
   private buildFormAnswer(flow: PendingFormFlow): Record<string, string | string[]> {
@@ -489,7 +503,7 @@ export class OpencodeFormFlow {
   private settleStepsOfForm(formId: string): void {
     this.host.questions.settleOpen('cancel', {
       filter: (state) => formIdOf(state.requestId) === formId,
-      emitResolved: (state) => this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId: state.requestId }),
+      emitResolved: (state) => this.host.kernel.applyIntent(questionResolvedEventFromState(state)),
       clearFlows: false,
     });
   }

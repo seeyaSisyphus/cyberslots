@@ -39,6 +39,24 @@ type AdapterInternals = {
   active?: unknown;
   reconcileActivePrompt?(): Promise<void>;
   refreshStatus?(): Promise<void>;
+  turnWatchdog: { pause(): void; resume(): void };
+  pendingApprovals: Set<string>;
+  reconcileInteractions(onSettled?: (ok: boolean) => void): boolean;
+  interactionIngress: {
+    resetAll(): void;
+    hasCards(): boolean;
+    approvals: Map<string, unknown>;
+    kinds: Map<string, unknown>;
+    frameCounts: Map<string, unknown>;
+  };
+  questions: {
+    pendingCount(): number;
+    flowCount: number;
+    getStepIdsForFlow(flowId: string): string[];
+  };
+  wsClient: { host: { onGenerationChanged(): void } };
+  adoptQuestion(item: Json): void;
+  respondQuestion(flow: { qid: string }, body: unknown): void;
 };
 
 type ApiCall = { method: string; path: string; body?: Json };
@@ -2403,6 +2421,17 @@ describe('KimiKapAdapter 权限档热切放行在途审批', () => {
     tool_input_display: { kind: 'command', command: 'rm -rf _use' },
   };
 
+  it('idle 中的阻塞审批先进入 awaiting 再出卡，避免 G1 瞬时错配', async () => {
+    const { adapter, as, events } = makeAdapter({ permissionMode: 'default' });
+    events.length = 0;
+    as.surfaceApproval(shellItem);
+    const awaitingIndex = events.findIndex((event) => event.type === 'session.status' && event.status === 'awaiting');
+    const requestIndex = events.findIndex((event) => event.type === 'permission.request');
+    expect(awaitingIndex).toBeGreaterThanOrEqual(0);
+    expect(requestIndex).toBeGreaterThan(awaitingIndex);
+    await adapter.dispose();
+  });
+
   it('切到 yolo：在途挂起审批一次性放行 + 出本地 resolved（已出卡收掉）', async () => {
     const { adapter, as, events, calls } = makeAdapter({ permissionMode: 'default' });
     as.surfaceApproval(shellItem);
@@ -3610,7 +3639,7 @@ describe('KimiKapAdapter KapApiError / 40931 退避', () => {
       pendingApprovals: Set<string>;
       questions: QuestionFlowController<unknown>;
     };
-    const flow = { qid: 'q-1', items: [{}], answers: {} };
+    const flow = { qid: 'q-1', items: [{}], answers: {}, agentId: 'main' };
     internals.pendingApprovals.add('ap-1');
     internals.questions.beginFlow('q-1', flow);
     internals.questions.openStep('q-1#0', 'q-1', flow, 0, { options: [] });
@@ -3642,6 +3671,7 @@ describe('KimiKapAdapter KapApiError / 40931 退避', () => {
  */
 type V2Internals = {
   wire?: Json;
+  wireGen: number;
   onWsMessage(msg: Json): void;
   onEvent(type: string, p: Json): void;
 };
@@ -3866,7 +3896,299 @@ describe('KimiKapAdapter v2 interaction 帧（单卡入口）', () => {
     const cards = events.filter((e) => e.type === 'permission.request');
     expect(cards).toHaveLength(1);
     expect(cards[0]?.requestId).toBe('int-q4#0');
+    expect(cards[0]?.reopen).toBe(true);
     expect(calls.some((c) => c.path.endsWith('/interactions/int-q4'))).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('后台 AskUserQuestion（Order A）：tool_call ended 不提前收卡/写 tombstone，不切 awaiting，跨 turn.ended 后仍可作答', async () => {
+    const { adapter, as, calls, events } = makeV2Adapter();
+    const watchdog = as.turnWatchdog;
+    const pause = vi.spyOn(watchdog, 'pause');
+    const nowIso = '2026-11-24T02:08:38.532Z';
+    as.api = async (method, path, body) => {
+      calls.push({ method, path, body });
+      if (method === 'POST' && path === '/sessions/sess-1/prompts') return { prompt_id: 'p-bgq' };
+      return {};
+    };
+    const promptPromise = adapter.prompt('test');
+    await new Promise((r) => setTimeout(r, 0));
+
+    as.onWsMessage({
+      type: 'turn.started',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: nowIso,
+      turn: { turn_id: 't_1', ordinal: 1, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+    });
+    as.onWsMessage({
+      type: 'item.ended',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: nowIso,
+      turn_id: 't_1',
+      item: {
+        type: 'user_message',
+        item_id: 'u_1',
+        status: 'ended',
+        outcome: 'completed',
+        created_at: nowIso,
+        prompt_ids: ['p-bgq'],
+        placement: 'opener',
+        origin: { kind: 'user' },
+        text: 'test',
+      },
+    });
+    // Order A: tool_call item.started 先携带 background:true
+    as.onWsMessage({
+      type: 'item.started',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: nowIso,
+      turn_id: 't_1',
+      item: {
+        type: 'tool_call',
+        item_id: 'tc-ask-bg',
+        status: 'running',
+        created_at: nowIso,
+        started_at: nowIso,
+        name: 'AskUserQuestion',
+        input: { background: true, questions: [{ question: '允许纳入？', options: [{ label: '允许' }] }] },
+      },
+    });
+    const pendingFrame = interactionFrame({
+      interaction_id: 'question_bgA',
+      kind: 'question',
+      tool_call_id: 'tc-ask-bg',
+      request: {
+        questions: [{ id: 'q_0', question: '允许纳入？', options: [{ id: 'opt_0_0', label: '允许' }] }],
+      },
+    });
+    as.onWsMessage(pendingFrame);
+
+    const reqs = events.filter((e) => e.type === 'permission.request');
+    expect(reqs).toHaveLength(1);
+    expect(reqs[0]).toMatchObject({ requestId: 'question_bgA#0', isQuestion: true, background: true });
+    expect(pause).not.toHaveBeenCalled();
+    expect(events.some((e) => e.type === 'session.status' && e.status === 'awaiting')).toBe(false);
+
+    // Kimi detach 后立刻结束 tool_call（仍保留 interaction_id & task_id），且注册后台 task
+    as.onWsMessage({
+      type: 'task',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: nowIso,
+      task_id: 'askuserquestion-4i7qvw3n',
+      kind: 'other',
+      status: 'running',
+      detached: true,
+      description: '允许纳入？',
+    });
+    as.onWsMessage({
+      type: 'item.ended',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: nowIso,
+      turn_id: 't_1',
+      item: {
+        type: 'tool_call',
+        item_id: 'tc-ask-bg',
+        status: 'ended',
+        outcome: 'completed',
+        created_at: nowIso,
+        started_at: nowIso,
+        ended_at: nowIso,
+        name: 'AskUserQuestion',
+        interaction_id: 'question_bgA',
+        task_id: 'askuserquestion-4i7qvw3n',
+        output: 'task_id: askuserquestion-4i7qvw3n\nstatus: running\nnext_step: Continue your work.',
+      },
+    });
+    expect(events.some((e) => e.type === 'permission.resolved')).toBe(false);
+
+    // 服务端重推同一 pending 帧，不得被 tombstone 拦截；回合结束后提问依然保持可答
+    as.onWsMessage(pendingFrame);
+    as.onWsMessage({
+      type: 'turn.ended',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: nowIso,
+      turn: { turn_id: 't_1', ordinal: 1, kind: 'agent', status: 'ended', outcome: 'completed', started_at: nowIso, ended_at: nowIso, steps: [] },
+    });
+    await promptPromise;
+    expect(events.some((e) => e.type === 'permission.resolved')).toBe(false);
+
+    adapter.answerPermission('question_bgA#0', 'opt_0_0');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(calls.find((c) => c.path === '/sessions/sess-1/interactions/question_bgA')?.body).toEqual({
+      kind: 'question',
+      answers: { q_0: { kind: 'single', option_id: 'opt_0_0' } },
+      method: 'click',
+    });
+    expect(events.filter((e) => e.type === 'permission.resolved').at(-1)).toMatchObject({
+      requestId: 'question_bgA#0',
+      optionId: 'opt_0_0',
+    });
+    await adapter.dispose();
+  });
+
+  it('无活跃 prompt 的自发回合收尾即时清理前台提问、agent 映射与 local-cancel tombstone', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    const audit = vi.spyOn(compatAudit, 'record');
+    const qid = 'q-spontaneous';
+    try {
+      const pending = interactionFrame({
+        interaction_id: qid,
+        kind: 'question',
+        request: {
+          questions: [{ id: 'q_0', question: '继续？', options: [{ id: 'opt-yes', label: '继续' }] }],
+        },
+      });
+      as.onWsMessage(pending);
+      expect(as.questions.pendingCount()).toBe(1);
+      expect(as.interactionIngress.hasCards()).toBe(true);
+      expect(adapter.interactionAgentIds.get(qid)).toBe('main');
+      const nowIso = '2026-11-25T00:00:00.000Z';
+      as.onWsMessage({
+        type: 'turn.started',
+        session_id: 'sess-1',
+        agent_id: 'main',
+        event_created_at: nowIso,
+        turn: { turn_id: 't-spontaneous', ordinal: 1, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+      });
+      as.onWsMessage({
+        type: 'turn.ended',
+        session_id: 'sess-1',
+        agent_id: 'main',
+        event_created_at: nowIso,
+        turn: {
+          turn_id: 't-spontaneous',
+          ordinal: 1,
+          kind: 'agent',
+          status: 'ended',
+          outcome: 'completed',
+          started_at: nowIso,
+          ended_at: nowIso,
+          steps: [],
+        },
+      });
+
+      expect(as.questions.pendingCount()).toBe(0);
+      expect(as.questions.flowCount).toBe(0);
+      expect(as.interactionIngress.hasCards()).toBe(false);
+      expect(adapter.interactionAgentIds.has(qid)).toBe(false);
+      expect(events.filter((event) => event.type === 'permission.resolved' && event.requestId === `${qid}#0`)).toHaveLength(1);
+
+      as.onWsMessage(pending);
+      expect(events.filter((event) => event.type === 'permission.request')).toHaveLength(1);
+      expect(audit.mock.calls.at(-1)?.[1]).toBe('interaction-tombstoned');
+      expect(audit.mock.calls.at(-1)?.[3]).toMatchObject({ id: qid, source: 'local-cancel' });
+    } finally {
+      audit.mockRestore();
+      await adapter.dispose();
+    }
+  });
+
+  it('后台 AskUserQuestion（Order B）：interaction 先到再收到 detached tool_call → 升级 background=true 并恢复看门狗与 running', async () => {
+    const { adapter, as, calls, events } = makeV2Adapter();
+    const watchdog = as.turnWatchdog;
+    const pause = vi.spyOn(watchdog, 'pause');
+    const resume = vi.spyOn(watchdog, 'resume');
+    const nowIso = '2026-11-24T02:08:38.532Z';
+    as.api = async (method, path, body) => {
+      calls.push({ method, path, body });
+      if (method === 'POST' && path === '/sessions/sess-1/prompts') return { prompt_id: 'p-bgq-b' };
+      return {};
+    };
+    const promptPromise = adapter.prompt('test');
+    await new Promise((r) => setTimeout(r, 0));
+
+    as.onWsMessage({
+      type: 'turn.started',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: nowIso,
+      turn: { turn_id: 't_1', ordinal: 1, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+    });
+    as.onWsMessage({
+      type: 'item.ended',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: nowIso,
+      turn_id: 't_1',
+      item: {
+        type: 'user_message',
+        item_id: 'u_1',
+        status: 'ended',
+        outcome: 'completed',
+        created_at: nowIso,
+        prompt_ids: ['p-bgq-b'],
+        placement: 'opener',
+        origin: { kind: 'user' },
+        text: 'test',
+      },
+    });
+    // Order B: interaction.pending 先于 tool_call 到
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'question_bgB',
+        kind: 'question',
+        tool_call_id: 'tc-ask-b',
+        request: {
+          questions: [{ id: 'q_0', question: '确认升级？', options: [{ id: 'opt_0_0', label: '确认' }] }],
+        },
+      }),
+    );
+    expect(pause).toHaveBeenCalledTimes(1);
+    const firstBgBReq = events.filter((e) => e.type === 'permission.request').at(-1);
+    expect(firstBgBReq).toMatchObject({ requestId: 'question_bgB#0' });
+    expect((firstBgBReq as Extract<EngineEvent, { type: 'permission.request' }>)?.background).toBeUndefined();
+
+    // 随后到达 detached item.ended → 升级为 background=true、恢复 watchdog、恢复 running、不 tombstone
+    as.onWsMessage({
+      type: 'item.ended',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: nowIso,
+      turn_id: 't_1',
+      item: {
+        type: 'tool_call',
+        item_id: 'tc-ask-b',
+        status: 'ended',
+        outcome: 'completed',
+        created_at: nowIso,
+        started_at: nowIso,
+        ended_at: nowIso,
+        name: 'AskUserQuestion',
+        interaction_id: 'question_bgB',
+        task_id: 'askuserquestion-xyz',
+      },
+    });
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(events.filter((e) => e.type === 'permission.request').at(-1)).toMatchObject({
+      requestId: 'question_bgB#0',
+      background: true,
+    });
+    expect(events.filter((e) => e.type === 'session.status').at(-1)?.status).toBe('running');
+    expect(events.some((e) => e.type === 'permission.resolved')).toBe(false);
+
+    // 回合结束仍可作答
+    as.onWsMessage({
+      type: 'turn.ended',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: nowIso,
+      turn: { turn_id: 't_1', ordinal: 1, kind: 'agent', status: 'ended', outcome: 'completed', started_at: nowIso, ended_at: nowIso, steps: [] },
+    });
+    await promptPromise;
+    expect(events.some((e) => e.type === 'permission.resolved')).toBe(false);
+
+    adapter.answerPermission('question_bgB#0', 'opt_0_0');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(events.filter((e) => e.type === 'permission.resolved').at(-1)).toMatchObject({
+      requestId: 'question_bgB#0',
+      optionId: 'opt_0_0',
+    });
     await adapter.dispose();
   });
 
@@ -4312,7 +4634,7 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
     vi.setSystemTime(new Date('2026-10-30T00:00:00.000Z'));
     try {
       const { adapter, as, events } = makeV2Adapter();
-      const watchdog = (as as unknown as { turnWatchdog: { pause(): void; resume(): void } }).turnWatchdog;
+      const watchdog = as.turnWatchdog;
       const pause = vi.spyOn(watchdog, 'pause');
       const resume = vi.spyOn(watchdog, 'resume');
       as.onWsMessage(
@@ -4329,7 +4651,7 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
       expect(pause).toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1_100);
       expect(resume).toHaveBeenCalled();
-      expect((as as unknown as { pendingApprovals: Set<string> }).pendingApprovals.has('int-exp')).toBe(true);
+      expect(as.pendingApprovals.has('int-exp')).toBe(true);
       expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === 'int-exp')).toBe(false);
       expect(notices(events).some((n) => n.text.includes('时限'))).toBe(true);
       await adapter.dispose();
@@ -4338,7 +4660,7 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
     }
   });
 
-  it('B6：turns 快照里 interaction_id 已终态收掉本地 pending 卡；interactionIngress.resetAll 同样收卡', async () => {
+  it('B6：turns 快照里的 tool_call ended 不再收卡（只认权威源）；权威列表缺席才收卡；resetAll 收卡', async () => {
     const { adapter, as, events } = makeV2Adapter();
     const nowIso = '2026-11-16T00:00:00.000Z';
     as.onWsMessage(
@@ -4347,7 +4669,7 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
         request: { tool_name: 'Shell', action: 'execute', tool_input_display: { kind: 'command', command: 'ls' } },
       }),
     );
-    expect((as as unknown as { pendingApprovals: Set<string> }).pendingApprovals.has('int-b1')).toBe(true);
+    expect(as.pendingApprovals.has('int-b1')).toBe(true);
     events.length = 0;
     as.onWsMessage({
       type: 'turns',
@@ -4381,8 +4703,21 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
         },
       ],
     });
+    // transcript 快照里的 tool_call ended 只说明工具卡结束，不是 interaction 终态。
+    expect(events.some((e) => e.type === 'permission.resolved')).toBe(false);
+    expect(as.pendingApprovals.has('int-b1')).toBe(true);
+
+    // 权威 pending 列表缺席（transcript.pending_interactions 返回空集）才收卡。
+    as.api = async (method, path) => {
+      if (method === 'GET' && path.startsWith('/sessions/sess-1/transcript')) {
+        return { pending_interactions: [] };
+      }
+      return {};
+    };
+    as.reconcileInteractions();
+    await new Promise((r) => setTimeout(r, 0));
     expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === 'int-b1')).toBe(true);
-    expect((as as unknown as { pendingApprovals: Set<string> }).pendingApprovals.size).toBe(0);
+    expect(as.pendingApprovals.size).toBe(0);
 
     as.onWsMessage(
       interactionFrame({
@@ -4391,10 +4726,507 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
       }),
     );
     events.length = 0;
-    (as as unknown as { interactionIngress: { resetAll(): void } }).interactionIngress.resetAll();
+    as.interactionIngress.resetAll();
     expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === 'int-b2')).toBe(true);
-    expect((as as unknown as { pendingApprovals: Set<string> }).pendingApprovals.size).toBe(0);
+    expect(as.pendingApprovals.size).toBe(0);
     await adapter.dispose();
+  });
+
+  it('B6：失败/中断工具只触发一次权威对账，不自行收卡；同代同交互去重', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    const calls: string[] = [];
+    as.api = async (method, path) => {
+      calls.push(`${method} ${path}`);
+      return { pending_interactions: ['int-live'] };
+    };
+    as.onWsMessage({
+      type: 'turn.started',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-24T00:00:00.000Z',
+      turn: {
+        turn_id: 't-fail',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'running',
+        started_at: '2026-11-24T00:00:00.000Z',
+        steps: [],
+      },
+    });
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'int-live',
+        request: { tool_name: 'Shell', action: 'execute' },
+      }),
+    );
+    const failedToolFrame = (itemId: string) => ({
+      type: 'item.ended',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-24T00:00:00.000Z',
+      turn_id: 't-fail',
+      item: {
+        type: 'tool_call',
+        item_id: itemId,
+        status: 'ended',
+        outcome: 'failed',
+        created_at: '2026-11-24T00:00:00.000Z',
+        started_at: '2026-11-24T00:00:00.000Z',
+        ended_at: '2026-11-24T00:00:00.000Z',
+        name: 'Shell',
+        interaction_id: 'int-fail',
+      },
+    });
+    as.onWsMessage(failedToolFrame('tc-fail-1'));
+    as.onWsMessage(failedToolFrame('tc-fail-2'));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(calls.filter((c) => c === 'GET /sessions/sess-1/transcript?agent_id=main&page_size=1')).toHaveLength(1);
+    // 服务端仍报告 pending：不收卡、不伪造终态。
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === 'int-fail')).toBe(false);
+    expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === 'int-live')).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('B6：墓碑来源冲突 —— reconcile 缺席后再来权威 pending 必须发高危审计；answered 短尾只普通去重', async () => {
+    const audit = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const { adapter, as, events } = makeV2Adapter();
+      as.api = async (method, path) => {
+        if (method === 'GET' && path.startsWith('/sessions/sess-1/transcript')) {
+          return { pending_interactions: [] };
+        }
+        return {};
+      };
+      as.onWsMessage(
+        interactionFrame({ interaction_id: 'int-absent', request: { tool_name: 'Shell', action: 'execute' } }),
+      );
+      as.reconcileInteractions();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(events.some((e) => e.type === 'permission.resolved' && e.requestId === 'int-absent')).toBe(true);
+
+      // 服务端重发权威 pending：本地已按缺席收掉 → 高危冲突审计，绝不复活卡片。
+      as.onWsMessage(
+        interactionFrame({ interaction_id: 'int-absent', request: { tool_name: 'Shell', action: 'execute' } }),
+      );
+      expect(
+        events.filter((e) => e.type === 'permission.request' && e.requestId === 'int-absent'),
+      ).toHaveLength(1);
+      const conflicts = audit.mock.calls.filter((c) => String(c[1]) === 'interaction-tombstone-replay-conflict');
+      expect(conflicts).toHaveLength(1);
+      expect(conflicts[0]?.[3]).toEqual({
+        sessionId: 'sess-1',
+        id: 'int-absent',
+        kind: 'approval',
+        source: 'reconcile-absent',
+        count: 1,
+      });
+
+      // 成功 POST 的 answered 墓碑：短尾 pending 只是普通去重，不升级为冲突。
+      as.onWsMessage(
+        interactionFrame({ interaction_id: 'int-answer', request: { tool_name: 'Shell', action: 'execute' } }),
+      );
+      adapter.answerPermission('int-answer', 'approve');
+      await new Promise((r) => setTimeout(r, 0));
+      as.onWsMessage(
+        interactionFrame({ interaction_id: 'int-answer', request: { tool_name: 'Shell', action: 'execute' } }),
+      );
+      expect(
+        events.filter((e) => e.type === 'permission.request' && e.requestId === 'int-answer'),
+      ).toHaveLength(1);
+      expect(audit.mock.calls.filter((c) => String(c[1]) === 'interaction-tombstone-replay-conflict')).toHaveLength(1);
+      expect(audit.mock.calls.filter((c) => String(c[1]) === 'interaction-tombstoned').at(-1)?.[3]).toMatchObject({
+        id: 'int-answer',
+        source: 'answered',
+      });
+      await adapter.dispose();
+    } finally {
+      audit.mockRestore();
+    }
+  });
+
+  it('定性终态错误收卡不回带 registry 未确认答案（authoritative-ended 裸 resolved）', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    as.api = async (method, path) => {
+      if (method === 'POST' && path === '/sessions/sess-1/interactions/question_term') {
+        throw Object.assign(new Error('interaction not found'), { code: 40404 });
+      }
+      return {};
+    };
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'question_term',
+        kind: 'question',
+        tool_call_id: 'tc-term',
+        request: {
+          questions: [{ id: 'q_0', question: 'Q', options: [{ id: 'opt_0_0', label: 'A' }] }],
+        },
+      }),
+    );
+    adapter.answerPermission('question_term#0', 'opt_0_0');
+    await new Promise((r) => setTimeout(r, 0));
+    const resolved = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'permission.resolved' }> => e.type === 'permission.resolved',
+    );
+    expect(resolved).toHaveLength(1);
+    expect(resolved[0]?.requestId).toBe('question_term#0');
+    expect(resolved[0]?.optionId).toBeUndefined();
+    expect(resolved[0]?.note).toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('最后题答案 POST 在途→dismiss 成功：裸 resolved/local-cancel；迟到 answer 2xx 不回带', async () => {
+    const audit = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const { adapter, as, calls, events } = makeV2Adapter();
+      let releaseAnswer: (() => void) | undefined;
+      as.api = async (method, path, body) => {
+        calls.push({ method, path, body });
+        if (method === 'POST' && path === '/sessions/sess-1/interactions/question_dismiss') {
+          if (body?.dismissed === true) return {};
+          return new Promise((resolve) => {
+            releaseAnswer = () => resolve({});
+          });
+        }
+        return {};
+      };
+      const pendingQuestion = interactionFrame({
+        interaction_id: 'question_dismiss',
+        kind: 'question',
+        tool_call_id: 'tc-dismiss',
+        request: {
+          questions: [{ id: 'q_0', question: 'Q', options: [{ id: 'opt_0_0', label: 'A' }] }],
+        },
+      });
+      as.onWsMessage(pendingQuestion);
+      adapter.answerPermission('question_dismiss#0', 'opt_0_0');
+      await new Promise((r) => setTimeout(r, 0));
+      expect(
+        calls.find((c) => c.path === '/sessions/sess-1/interactions/question_dismiss')?.body,
+      ).toEqual({
+        kind: 'question',
+        answers: { q_0: { kind: 'single', option_id: 'opt_0_0' } },
+        method: 'click',
+      });
+      events.length = 0;
+
+      // 答案 POST 仍在途，用户 dismiss：dismiss POST 成功 → 裸取消，绝不回带 registry 里的答案。
+      adapter.answerPermission('question_dismiss#0');
+      await new Promise((r) => setTimeout(r, 0));
+      const dismissCall = calls.filter(
+        (c) => c.path === '/sessions/sess-1/interactions/question_dismiss',
+      ).at(-1);
+      expect(dismissCall?.body).toEqual({ kind: 'question', dismissed: true });
+      const resolved = events.filter(
+        (e): e is Extract<EngineEvent, { type: 'permission.resolved' }> => e.type === 'permission.resolved',
+      );
+      expect(resolved).toHaveLength(1);
+      expect(resolved[0]?.requestId).toBe('question_dismiss#0');
+      expect(resolved[0]?.optionId).toBeUndefined();
+      expect(resolved[0]?.note).toBeUndefined();
+
+      // 迟到的 answers POST 2xx：hit=false，只审计 unknown，不二次 resolved、不改 tombstone。
+      releaseAnswer?.();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(events.filter((e) => e.type === 'permission.resolved')).toHaveLength(1);
+      expect(audit.mock.calls.some((c) => String(c[1]) === 'interaction-resolve-unknown')).toBe(true);
+
+      as.onWsMessage(pendingQuestion);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(0);
+      expect(
+        audit.mock.calls.filter((c) => String(c[1]) === 'interaction-tombstoned').at(-1)?.[3],
+      ).toMatchObject({ id: 'question_dismiss', source: 'local-cancel' });
+      await adapter.dispose();
+    } finally {
+      audit.mockRestore();
+    }
+  });
+
+  it('对账 HTTP 失败不消费一次性去重键：同交互下一次失败帧仍会重试', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    let attempts = 0;
+    as.api = async (method, path) => {
+      if (method === 'GET' && path.startsWith('/sessions/sess-1/transcript')) {
+        attempts += 1;
+        if (attempts === 1) throw new Error('network down');
+        return { pending_interactions: ['int-retry'] };
+      }
+      return {};
+    };
+    as.onWsMessage(
+      interactionFrame({ interaction_id: 'int-retry', request: { tool_name: 'Shell', action: 'execute' } }),
+    );
+    as.onWsMessage({
+      type: 'turn.started',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-24T04:20:00.000Z',
+      turn: {
+        turn_id: 't_retry',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'running',
+        started_at: '2026-11-24T04:20:00.000Z',
+        steps: [],
+      },
+    });
+    const failedTool = (itemId: string) => ({
+      type: 'item.ended',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-24T04:20:00.000Z',
+      turn_id: 't_retry',
+      item: {
+        type: 'tool_call',
+        item_id: itemId,
+        status: 'ended',
+        outcome: 'failed',
+        created_at: '2026-11-24T04:20:00.000Z',
+        started_at: '2026-11-24T04:20:00.000Z',
+        ended_at: '2026-11-24T04:20:00.000Z',
+        name: 'Shell',
+        interaction_id: 'int-retry',
+      },
+    });
+    as.onWsMessage(failedTool('tc-retry-1'));
+    await vi.waitFor(() => expect(attempts).toBe(1));
+    // 等第一次 HTTP 失败结算（callback false 释放 pending 键）后再发第二次。
+    await new Promise((r) => setTimeout(r, 20));
+    as.onWsMessage(failedTool('tc-retry-2'));
+    await vi.waitFor(() => expect(attempts).toBe(2));
+    expect(events.some((e) => e.type === 'permission.resolved')).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('显式停止：pending 审批/提问零 interaction POST，resolved 全为裸取消', async () => {
+    const { adapter, as, calls, events } = makeV2Adapter();
+    as.bgTurn = { localTurn: 1, startedAt: Date.now() };
+    as.onWsMessage(
+      interactionFrame({ interaction_id: 'int-ap-cancel', request: { tool_name: 'Shell', action: 'execute' } }),
+    );
+    as.onWsMessage(
+      interactionFrame({
+        interaction_id: 'question_cancel',
+        kind: 'question',
+        tool_call_id: 'tc-cancel',
+        request: {
+          questions: [{ id: 'q_0', question: 'Q', options: [{ id: 'opt_0_0', label: 'A' }] }],
+        },
+      }),
+    );
+    expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(2);
+    calls.length = 0;
+    events.length = 0;
+
+    await adapter.cancel();
+
+    expect(calls.filter((c) => c.path.includes('/interactions/'))).toEqual([]);
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /sessions/sess-1:cancel']);
+    const resolved = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'permission.resolved' }> => e.type === 'permission.resolved',
+    );
+    expect(resolved.map((e) => e.requestId)).toEqual(['question_cancel#0', 'int-ap-cancel']);
+    for (const event of resolved) {
+      expect(event.optionId).toBeUndefined();
+      expect(event.note).toBeUndefined();
+    }
+    await adapter.dispose();
+  });
+
+  it('回合末清理：答案 POST 在途→turn.ended 只发一次裸取消；迟到 2xx/重放 pending 不复活', async () => {
+    const audit = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const { adapter, as, calls, events } = makeV2Adapter();
+      const nowIso = '2026-11-24T04:00:00.000Z';
+      let releasePost: (() => void) | undefined;
+      as.api = async (method, path, body) => {
+        calls.push({ method, path, body });
+        if (method === 'POST' && path === '/sessions/sess-1/prompts') return { prompt_id: 'p-late' };
+        if (method === 'POST' && path === '/sessions/sess-1/interactions/question_late') {
+          return new Promise((resolve) => {
+            releasePost = () => resolve({});
+          });
+        }
+        return {};
+      };
+      const promptPromise = adapter.prompt('test');
+      await new Promise((r) => setTimeout(r, 0));
+      as.onWsMessage({
+        type: 'turn.started',
+        session_id: 'sess-1',
+        agent_id: 'main',
+        event_created_at: nowIso,
+        turn: { turn_id: 't_late', ordinal: 1, kind: 'agent', status: 'running', started_at: nowIso, steps: [] },
+      });
+      as.onWsMessage({
+        type: 'item.ended',
+        session_id: 'sess-1',
+        agent_id: 'main',
+        event_created_at: nowIso,
+        turn_id: 't_late',
+        item: {
+          type: 'user_message',
+          item_id: 'u_late',
+          status: 'ended',
+          outcome: 'completed',
+          created_at: nowIso,
+          prompt_ids: ['p-late'],
+          placement: 'opener',
+          origin: { kind: 'user' },
+          text: 'test',
+        },
+      });
+      const pendingQuestion = interactionFrame({
+        interaction_id: 'question_late',
+        kind: 'question',
+        tool_call_id: 'tc-late',
+        request: {
+          questions: [{ id: 'q_0', question: 'Q', options: [{ id: 'opt_0_0', label: 'A' }] }],
+        },
+      });
+      as.onWsMessage(pendingQuestion);
+      expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(1);
+      adapter.answerPermission('question_late#0', 'opt_0_0');
+      await new Promise((r) => setTimeout(r, 0));
+      expect(calls.some((c) => c.path === '/sessions/sess-1/interactions/question_late')).toBe(true);
+
+      events.length = 0;
+      as.onWsMessage({
+        type: 'turn.ended',
+        session_id: 'sess-1',
+        agent_id: 'main',
+        event_created_at: nowIso,
+        turn: {
+          turn_id: 't_late',
+          ordinal: 1,
+          kind: 'agent',
+          status: 'ended',
+          outcome: 'completed',
+          started_at: nowIso,
+          ended_at: nowIso,
+          steps: [],
+        },
+      });
+      await promptPromise;
+      await new Promise((r) => setTimeout(r, 0));
+      const cancelled = events.filter(
+        (e): e is Extract<EngineEvent, { type: 'permission.resolved' }> => e.type === 'permission.resolved',
+      );
+      expect(cancelled).toHaveLength(1);
+      expect(cancelled[0]?.requestId).toBe('question_late#0');
+      expect(cancelled[0]?.optionId).toBeUndefined();
+      expect(cancelled[0]?.note).toBeUndefined();
+
+      // 答案 POST 迟到成功：hit=false，绝不把取消覆盖成 answered，也不二次 resolved。
+      releasePost?.();
+      await new Promise((r) => setTimeout(r, 0));
+      expect(events.filter((e) => e.type === 'permission.resolved')).toHaveLength(1);
+      expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(0);
+      expect(audit.mock.calls.some((c) => String(c[1]) === 'interaction-resolve-unknown')).toBe(true);
+
+      // 服务端重放 pending：local-cancel tombstone 挡住，不复活卡片（审计可查）。
+      as.onWsMessage(pendingQuestion);
+      await new Promise((r) => setTimeout(r, 0));
+      expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(0);
+      expect(audit.mock.calls.some((c) => String(c[1]) === 'interaction-tombstoned')).toBe(true);
+      await adapter.dispose();
+    } finally {
+      audit.mockRestore();
+    }
+  });
+
+  it('失败工具先于 pending：本地无卡不消费去重键，pending 到达后补触发 transcript 对账', async () => {
+    const { adapter, as, events } = makeV2Adapter();
+    const gets: string[] = [];
+    as.api = async (method, path) => {
+      if (method === 'GET' && path.startsWith('/sessions/sess-1/transcript')) {
+        gets.push(path);
+        return { pending_interactions: ['int-fail-late'] };
+      }
+      return {};
+    };
+    as.onWsMessage({
+      type: 'turn.started',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-24T04:10:00.000Z',
+      turn: {
+        turn_id: 't_fail_first',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'running',
+        started_at: '2026-11-24T04:10:00.000Z',
+        steps: [],
+      },
+    });
+    as.onWsMessage({
+      type: 'item.ended',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-24T04:10:00.000Z',
+      turn_id: 't_fail_first',
+      item: {
+        type: 'tool_call',
+        item_id: 'tc-fail-late',
+        status: 'ended',
+        outcome: 'failed',
+        created_at: '2026-11-24T04:10:00.000Z',
+        started_at: '2026-11-24T04:10:00.000Z',
+        ended_at: '2026-11-24T04:10:00.000Z',
+        name: 'Shell',
+        interaction_id: 'int-fail-late',
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(gets).toEqual([]);
+
+    as.onWsMessage(
+      interactionFrame({ interaction_id: 'int-fail-late', request: { tool_name: 'Shell', action: 'execute' } }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(gets).toEqual(['/sessions/sess-1/transcript?agent_id=main&page_size=1']);
+    expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(1);
+    expect(events.some((e) => e.type === 'permission.resolved')).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('生产 onGenerationChanged：onReset 期间用旧代盖章，新代 pending 命中旧代 local-cancel 走高危冲突', async () => {
+    const audit = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    try {
+      const { adapter, as, events } = makeV2Adapter();
+      as.wireGen = 1;
+      const frame = interactionFrame({
+        interaction_id: 'int-gen',
+        request: { tool_name: 'Shell', action: 'execute' },
+      });
+      as.onWsMessage(frame);
+      expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(1);
+      events.length = 0;
+
+      as.wireGen = 2;
+      as.wsClient.host.onGenerationChanged();
+      const resolved = events.filter((e) => e.type === 'permission.resolved');
+      expect(resolved).toHaveLength(1);
+      expect(resolved[0]).toMatchObject({ requestId: 'int-gen' });
+      expect((resolved[0] as Extract<EngineEvent, { type: 'permission.resolved' }>).optionId).toBeUndefined();
+
+      as.onWsMessage(frame);
+      // 新代 pending 被旧代 tombstone 挡住：不复活卡片（events 在换代码前已清空）。
+      expect(events.filter((e) => e.type === 'permission.request')).toHaveLength(0);
+      const conflicts = audit.mock.calls.filter(
+        (c) => String(c[1]) === 'interaction-tombstone-replay-conflict',
+      );
+      expect(conflicts.at(-1)?.[3]).toEqual({
+        sessionId: 'sess-1',
+        id: 'int-gen',
+        kind: 'approval',
+        source: 'local-cancel',
+        count: 1,
+      });
+      await adapter.dispose();
+    } finally {
+      audit.mockRestore();
+    }
   });
 
   it('B6：ingress 换代丢状态后，同 id ended 仍按 adapter 已知卡收掉', async () => {
@@ -4405,13 +5237,7 @@ describe('KimiKapAdapter 对账/状态/收卡/reset 差分（B4/B5/B6/B7/B8）',
         request: { tool_name: 'Shell', action: 'execute', tool_input_display: { kind: 'command', command: 'ls' } },
       }),
     );
-    const ingress = (as as unknown as {
-      interactionIngress: {
-        approvals: Map<string, unknown>;
-        kinds: Map<string, unknown>;
-        frameCounts: Map<string, unknown>;
-      };
-    }).interactionIngress;
+    const ingress = as.interactionIngress;
     ingress.approvals.clear();
     ingress.kinds.clear();
     ingress.frameCounts.clear();
@@ -5099,15 +5925,11 @@ describe('子代理历史补种 / 公开面 parity（A-04 / A-02）', () => {
   it('question.requested：allow_other:false 标记 allowFreeText:false 且本地拒收自由文本 note（不发 POST），随后选合法项正常提交', async () => {
     const { adapter, as, events } = makeEventAdapter();
     const responded: Array<{ qid: string; body: unknown }> = [];
-    const internal = as as unknown as {
-      adoptQuestion(item: Json): void;
-      respondQuestion(flow: { qid: string }, body: unknown): void;
-    };
-    internal.respondQuestion = (flow, body) => {
+    as.respondQuestion = (flow, body) => {
       responded.push({ qid: flow.qid, body });
     };
 
-    internal.adoptQuestion({
+    as.adoptQuestion({
       question_id: 'q-no-other',
       questions: [
         {

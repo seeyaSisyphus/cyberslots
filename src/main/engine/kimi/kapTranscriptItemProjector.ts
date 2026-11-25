@@ -38,7 +38,7 @@ import type {
   KapAgentFeedFrame,
   KapGoalFeedFrame,
 } from './kapTranscriptTypes';
-import { isKapToolInteractionResolved } from './kimiWireDecoder';
+import { isKapDetachedQuestionToolItem } from './kimiWireDecoder';
 
 export interface KapProjectorContext {
   readonly deps: KapTranscriptIngressDeps;
@@ -55,7 +55,10 @@ export interface KapProjectorContext {
   isReplayTurn(agentId: string, state: Readonly<KapConvAgentState> | undefined, wireTurnId: string): boolean;
   ensureStarted(agentId: string, wireTurnId: string, promptId?: string, originKind?: string): number;
   startRetry(agentId: string, proj: AgentProjection, stepId: string): void;
-  resolveInteractionOnce(agentId: string, interactionId: string): void;
+  /** 后台非阻塞提问的**元信息**：只标记 detached/background，绝不据此收卡或写 tombstone。 */
+  noteDetachedQuestion(toolCallId: string, interactionId?: string): void;
+  /** 工具 failed/interrupted：请求一次权威 reconcile，由服务端裁决 interaction 终态。 */
+  requestInteractionReconcile(interactionId: string): void;
   flushPendingSpawns(now: number, forceDue: boolean): void;
 }
 
@@ -112,10 +115,19 @@ export function scanToolMetadata(
     if (Array.isArray(item.agent_refs) && item.agent_refs.length > 0) {
       recordToolAgentRefs(ctx, agentId, item.item_id, item.agent_refs, kapRecord(item.display), discoverChild);
     }
-    if (item.interaction_id && isKapToolInteractionResolved(item)) {
-      ctx.resolveInteractionOnce(agentId, item.interaction_id);
+    // tool_call 的 ended/failed/interrupted 只说明派发工具自身，不是 interaction 终态：
+    // 正常 ended 仅登记 detached 元信息；failed/interrupted 才请求一次权威对账。
+    if (isKapDetachedQuestionToolItem(item)) {
+      ctx.noteDetachedQuestion(item.item_id, item.interaction_id);
+    }
+    if (item.interaction_id && isKapToolFailureOutcome(item)) {
+      ctx.requestInteractionReconcile(item.interaction_id);
     }
   }
+}
+
+function isKapToolFailureOutcome(item: ConversationToolCallItem): boolean {
+  return item.status === 'ended' && (item.outcome === 'failed' || item.outcome === 'interrupted');
 }
 
 export function emitStepUsage(
@@ -288,8 +300,12 @@ function projectToolCallItem(
   const displayKind = strOf(display?.kind);
   if (item.name === 'TodoList' || displayKind === 'todo_list') return;
 
-  if (item.interaction_id && isKapToolInteractionResolved(item)) {
-    ctx.resolveInteractionOnce(agentId, item.interaction_id);
+  if (isKapDetachedQuestionToolItem(item)) {
+    ctx.noteDetachedQuestion(toolCallId, item.interaction_id);
+  }
+  // 普通 ended 只登记元信息，不据此收卡/写 tombstone；failed/interrupted 交给权威对账。
+  if (item.interaction_id && isKapToolFailureOutcome(item)) {
+    ctx.requestInteractionReconcile(item.interaction_id);
   }
   const hadRefs = Array.isArray(item.agent_refs) && item.agent_refs.length > 0;
   if (hadRefs) recordToolAgentRefs(ctx, agentId, toolCallId, item.agent_refs!, display, true);

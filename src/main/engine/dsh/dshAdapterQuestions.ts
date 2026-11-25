@@ -195,12 +195,15 @@ export function surfaceDshQuestionStep(
         .filter(Boolean)
         .join('\n');
   const turnId = host.getTurnId();
-  host.questions.openStep(requestId, flow.uiId, flow, idx, {
+  const opened = host.questions.openStep(requestId, flow.uiId, flow, idx, {
     ...(q.header === undefined ? {} : { header: q.header }),
     ...(q.multiSelect === true ? { multi: true } : {}),
     options,
     turnId,
   });
+  // 已答 / 已取消卡的服务端重放：K6 保留原结论（duplicateIgnored），绝不再出卡、
+  // 也不把会话切回 awaiting —— 否则前端会看到一张「复活」的旧卡。
+  if (opened.status !== 'pending') return;
   host.applyIntent(
     decodeDshPermissionRequestFrame({
       turnId,
@@ -208,6 +211,8 @@ export function surfaceDshQuestionStep(
       isQuestion: true,
       multiSelect: q.multiSelect,
       allowFreeText: true,
+      // 普通 requested / 服务端重放省略；只有合法「返回上一题」才带 true。
+      ...(opened.reopened === true ? { reopen: true } : {}),
       title: isPlanReview ? L('计划评审', 'Plan review') : `${prefix}${q.question}`,
       body: detail || undefined,
       // 显式呈现位（勿与 planReview 合并：后者会触发 planDoc 正文卡合成，

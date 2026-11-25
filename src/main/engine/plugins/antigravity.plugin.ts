@@ -11,26 +11,36 @@ import { getAntigravityWarmupService } from '../antigravity/antigravityWarmup';
 import { reconcileAntigravityToolHistory } from '../antigravity/antigravityAcp';
 import { resolveAntigravityCli } from '../antigravity/resolveAntigravity';
 import { antigravityAccountPool } from '../../providers/antigravity/accountPool';
-import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
+import { defineProtocolProfile, resolveProtocolProfile, type ProtocolProfile } from '../ir';
 import { mergeSystemPrompt } from '../systemPromptSeed';
 import { defaultCwdResumeBlocked, registryAcpServers } from './subagentHelpers';
 import type { MainEnginePlugin } from './types';
+
+/**
+ * Antigravity 协议 profile 的唯一真源。适配器的构造兜底（`AntigravityAdapter` 的
+ * `DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE`）与本插件共用同一份定义 —— 两处各写一份会在
+ * 演进时悄悄分叉（适配器直跑测试与真实插件路径拿到不同内核参数）。
+ */
+export const DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
+  kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
+  background: { keyed: true, pendingChannel: true, pendingTtlMs: ANTIGRAVITY_BG_PENDING_TIMEOUT_MS, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'command'], scenarioLifecycle: 'dispatch-pending' },
+  turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.antigravity, selfResumedQuietMs: 30_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, spontaneousShowStats: false, keepDurationKey: true, errorCodeFallbackToMessage: true },
+  usage: { accountingSource: 'result-only', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false },
+  compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false, emitsCard: false },
+  retry: { ownership: 'client-chain', maxEngineAttempts: 0, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'none', settleOpenOnTurnEnd: false },
+  // supportsBackNavigation 是 K6 的「step-back 信号受理」闸门，不是 UI 能力位：
+  // Antigravity 的 elicitation 多问表单由本端逐问控制器支持 `__back__`（回上一题），
+  // 故必须为 true；否则 K6 忽略 step-back，旧卡仍是 pending，重开拿不到 reopened=true。
+  question: { authority: 'tool-lifecycle', flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: true, clearFlowsOnSettleOpen: true },
+  subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, emitCancelOnInterrupt: true },
+});
 
 export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   id: 'antigravity',
   tier: ENGINE_TIER.antigravity,
   capability: ENGINE_CAPABILITIES.antigravity,
   certification: ENGINE_CERTIFIED_VERSIONS.antigravity,
-  protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
-    background: { keyed: true, pendingChannel: true, pendingTtlMs: ANTIGRAVITY_BG_PENDING_TIMEOUT_MS, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'command'], scenarioLifecycle: 'dispatch-pending' },
-    turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.antigravity, selfResumedQuietMs: 30_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, spontaneousShowStats: false, keepDurationKey: true, errorCodeFallbackToMessage: true },
-    usage: { accountingSource: 'result-only', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false },
-    compaction: { mode: 'prompt-command', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false, emitsCard: false },
-    retry: { ownership: 'client-chain', maxEngineAttempts: 0, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'none', settleOpenOnTurnEnd: false },
-    question: { flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: false, clearFlowsOnSettleOpen: true },
-    subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, emitCancelOnInterrupt: true },
-  }),
+  protocolProfile: DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE,
   supportsAgentPreset: false,
   hasNativeAccountRecovery: true,
   accountPoolProvider: {

@@ -50,6 +50,7 @@ import { attachRemoteProjectionSubscriber, initRemoteSafely, registerRemoteIpc, 
 import { createApplicationServices } from './composition/application';
 import { bridgeSessionDomainPort, createDomainEventBus } from './app/domainEventBus';
 import { attachDesktopShellSubscriber } from './app/DesktopShellSubscriber';
+import { isOpenInteraction, type OpenInteraction } from '@shared/interactionPolicy';
 import { warmAntigravityAccountCatalog } from './remote/antigravityAccounts';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
@@ -982,6 +983,32 @@ function startApp(): void {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, ...args);
       },
       listMetasForBroadcast: () => sessions?.listForBroadcast() ?? [],
+      // 只读查询：桌面壳判断「回合结束后提问是否仍可答」的唯一数据源。
+      // 不从 SessionManager 反向导出未决表，也不依赖 remote 的审批快照。
+      // close/delete 竞态下 getMessages 会触发全量加载，故先确认会话仍存在。
+      listOpenInteractions: (sessionId): OpenInteraction[] => {
+        if (!sessions?.hasSession(sessionId)) return [];
+        return (sessions.getMessages(sessionId) ?? []).flatMap((m) => {
+          if ((m.kind !== 'permission' && m.kind !== 'ask_user') || !isOpenInteraction(m)) return [];
+          return [
+            {
+              kind: m.kind,
+              requestId: m.requestId,
+              ...(m.background !== undefined ? { background: m.background } : {}),
+              ...(m.blocking !== undefined ? { blocking: m.blocking } : {}),
+              ...(m.persistence !== undefined ? { persistence: m.persistence } : {}),
+            },
+          ];
+        });
+      },
+      // 混合存活时逐条精确已读：只清本回合已取消的前台卡通知。
+      listQuestionNotificationRequestIds: (sessionId) =>
+        [...new Set(
+          notificationCenter()
+            .list()
+            .filter((n) => n.sessionId === sessionId && n.kind === 'question' && !n.read && n.requestId !== undefined)
+            .map((n) => n.requestId as string),
+        )],
       listCronTasks: () => cron?.list() ?? [],
       listCronRuns: () => cron?.listRuns() ?? [],
       refreshTrayMenu,

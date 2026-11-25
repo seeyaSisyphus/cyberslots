@@ -6,25 +6,36 @@ import { codexTrusted, codexTrustWrite } from '../../trust/trustDrivers';
 import { codexNativeCodec } from '../codec/codexCodec';
 import { resolveCodexCli } from '../codex/resolveCodex';
 import { readCodexCompaction } from '../compactionReaders';
-import { defineProtocolProfile, resolveProtocolProfile } from '../ir';
+import { defineProtocolProfile, resolveProtocolProfile, type ProtocolProfile } from '../ir';
 import { codexSubagentOverrideArgsForDir, defaultCwdResumeBlocked } from './subagentHelpers';
 import type { MainEnginePlugin } from './types';
+
+/**
+ * Codex 协议档单源（插件与适配器共用）。
+ *
+ * 适配器必须引用本常量，禁止再内联第二份 fallback —— 两份档位漂移会让
+ * `plugins`/`CodexAdapter` 的 K6 行为分叉（契约 521）。
+ */
+export const DEFAULT_CODEX_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
+  kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
+  background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 0, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'], scenarioLifecycle: 'subagent-intra-turn' },
+  turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.codex, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
+  usage: { accountingSource: 'delta', rawInputIncludesCache: true, foldSubagentIntoParent: true, allowApproxFallback: false, supportsNegativeResetDetection: true },
+  compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false, openCardMode: 'snapshot', settleCardMode: 'patch', requestPendingWindowMs: 120_000, enrichTitleOnTokenDrop: true },
+  retry: { ownership: 'hybrid', maxEngineAttempts: 3, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'first-per-chain', settleOpenOnTurnEnd: false },
+  // supportsBackNavigation 是 K6 的「step-back 信号受理」闸门，不是 UI 能力位：
+  // codex request_user_input 的多问流由本端逐问控制器支持回上一题（`__back__`），
+  // 故必须为 true；否则 K6 忽略 step-back，旧卡仍是 pending，重开拿不到 reopened=true。
+  question: { authority: 'tool-lifecycle', flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: true, clearFlowsOnSettleOpen: true },
+  subagentCard: { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: false, defaultBackground: true },
+});
 
 export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {
   id: 'codex',
   tier: ENGINE_TIER.codex,
   capability: ENGINE_CAPABILITIES.codex,
   certification: ENGINE_CERTIFIED_VERSIONS.codex,
-  protocolProfile: defineProtocolProfile({
-    kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
-    background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 0, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'], scenarioLifecycle: 'subagent-intra-turn' },
-    turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.codex, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
-    usage: { accountingSource: 'delta', rawInputIncludesCache: true, foldSubagentIntoParent: true, allowApproxFallback: false, supportsNegativeResetDetection: true },
-    compaction: { mode: 'control-rpc', autoTriggersSpontaneousTurn: false, noopMeansCancel: false, requiresProjectionRefreshAfter: false, openCardMode: 'snapshot', settleCardMode: 'patch', requestPendingWindowMs: 120_000, enrichTitleOnTokenDrop: true },
-    retry: { ownership: 'hybrid', maxEngineAttempts: 3, supportsCancelRetry: false, retryableStopReasons: ['error'], emitsRetryFrames: false, noticeMode: 'first-per-chain', settleOpenOnTurnEnd: false },
-    question: { flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: false, clearFlowsOnSettleOpen: true },
-    subagentCard: { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: false, defaultBackground: true },
-  }),
+  protocolProfile: DEFAULT_CODEX_FALLBACK_PROFILE,
   supportsAgentPreset: false,
   hasNativeAccountRecovery: false,
   tagsUsageRepairedOnWrite: false,

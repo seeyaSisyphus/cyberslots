@@ -6,6 +6,7 @@
 import { useState } from 'react';
 import { Check, ChevronRight, Circle, CircleCheck, MessageCircleQuestion, X } from 'lucide-react';
 
+import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import type { PlanEntry, UnifiedMessage } from '@shared/types';
 import { useT } from '../../../i18n';
 import { BrandSpinner } from '../../brand';
@@ -44,7 +45,9 @@ export function QuestionRecord({ msg }: { msg: Extract<UnifiedMessage, { kind: '
     msg.answeredOptionIds && msg.answeredOptionIds.length > 0
       ? msg.answeredOptionIds.map((id) => msg.options.find((o) => o.optionId === id)?.name ?? id).join(t('punctListSep'))
       : undefined;
-  const skipped = !msg.answeredNote && (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === '__cancelled__');
+  const skipped =
+    !msg.answeredNote &&
+    (chosen ? chosen.kind.startsWith('reject') : msg.answeredOptionId === CANCELLED_INTERACTION_OPTION_ID);
   return (
     <div className="overflow-hidden rounded-lg border border-line">
       <div className="flex items-center gap-2 border-b border-line bg-bg-panel px-3 py-2 text-ui">

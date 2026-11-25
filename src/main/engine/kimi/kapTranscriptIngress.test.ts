@@ -34,7 +34,8 @@ interface Harness {
   events: Array<{ type: string; payload: Record<string, unknown> }>;
   notices: string[];
   audits: Array<{ kind: string; summary: KapAuditSummary }>;
-  resolved: string[];
+  reconcileRequests: string[];
+  detached: Array<{ toolCallId: string; interactionId?: string }>;
   resyncs: Array<{ agentId: string; reason: string }>;
   discovered: string[];
   bindCalls: Array<{ agentId: string; wireTurnId: string; promptId?: string; turnOrdinal?: number }>;
@@ -48,7 +49,8 @@ function makeHarness(options: { attachedAt?: number } = {}): Harness {
   const events: Harness['events'] = [];
   const notices: string[] = [];
   const audits: Harness['audits'] = [];
-  const resolved: string[] = [];
+  const reconcileRequests: string[] = [];
+  const detached: Harness['detached'] = [];
   const resyncs: Harness['resyncs'] = [];
   const discovered: string[] = [];
   const bindCalls: Harness['bindCalls'] = [];
@@ -64,7 +66,8 @@ function makeHarness(options: { attachedAt?: number } = {}): Harness {
     notice: (text) => notices.push(text),
     audit: (kind, summary) => audits.push({ kind, summary }),
     sessionId: () => 'sess-1',
-    resolveInteraction: (id) => resolved.push(id),
+    noteDetachedQuestion: (toolCallId, interactionId) => detached.push({ toolCallId, interactionId }),
+    requestInteractionReconcile: (id) => reconcileRequests.push(id),
     log: { debug: () => undefined, info: () => undefined, warn: () => undefined },
     bindTranscriptTurn: (agentId, wireTurnId, promptId, turnOrdinal) => {
       bindCalls.push({
@@ -94,7 +97,8 @@ function makeHarness(options: { attachedAt?: number } = {}): Harness {
     events,
     notices,
     audits,
-    resolved,
+    reconcileRequests,
+    detached,
     resyncs,
     discovered,
     bindCalls,
@@ -688,7 +692,7 @@ describe('KapTranscriptIngress tool / agent feed / background / subagent / todo'
     expect(h.events[3]?.payload).toMatchObject({ toolCallId: 'tc-1', isError: false, output: 'final ok' });
   });
 
-  it('tool_call 带 interaction_id 在 executing/ended 时调 resolveInteraction；agent_refs 触发子代理增量订阅', () => {
+  it('tool_call 带 interaction_id 的 executing/ended 不再收卡；agent_refs 触发子代理增量订阅', () => {
     const h = makeHarness();
     h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_1', 1)));
     h.ingress.onConversationFrame(
@@ -704,11 +708,19 @@ describe('KapTranscriptIngress tool / agent feed / background / subagent / todo'
         }),
       ),
     );
-    expect(h.resolved).toEqual(['int-1']);
+    h.ingress.onConversationFrame(
+      itemFrame(
+        'item.ended',
+        't_1',
+        toolItem('tc-agent', { name: 'Agent', status: 'ended', outcome: 'completed', interaction_id: 'int-1' }),
+      ),
+    );
+    // 工具卡结束不是 interaction 终态：transcript 没有收卡入口（只认服务端 ending/POST/权威列表）。
+    expect(h.reconcileRequests).toEqual([]);
     expect(h.discovered).toEqual(['child-99']);
   });
 
-  it('AskUserQuestion 在 pending 期间 stage=executing 不得提前 resolveInteraction，ended 才收卡', () => {
+  it('AskUserQuestion 在 pending 期间 executing/正常 ended 均不收卡，也不请求对账', () => {
     const h = makeHarness();
     h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_1', 1)));
     h.ingress.onConversationFrame(
@@ -723,8 +735,6 @@ describe('KapTranscriptIngress tool / agent feed / background / subagent / todo'
         }),
       ),
     );
-    expect(h.resolved).toEqual([]);
-
     h.ingress.onConversationFrame(
       itemFrame(
         'item.ended',
@@ -737,7 +747,85 @@ describe('KapTranscriptIngress tool / agent feed / background / subagent / todo'
         }),
       ),
     );
-    expect(h.resolved).toEqual(['question_123']);
+    expect(h.reconcileRequests).toEqual([]);
+    expect(h.detached).toEqual([]);
+  });
+
+  it('后台 detached AskUserQuestion 在 item.ended 时不得收卡或写 tombstone，只通知 noteDetachedQuestion', () => {
+    const h = makeHarness();
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_1', 1)));
+    h.ingress.onConversationFrame(
+      itemFrame(
+        'item.started',
+        't_1',
+        toolItem('tc-ask-bg', {
+          name: 'AskUserQuestion',
+          interaction_id: 'question_bg1',
+          stage: 'executing',
+          input: { background: true, questions: [{ question: 'Allow?' }] },
+        }),
+      ),
+    );
+    h.ingress.onConversationFrame(
+      itemFrame(
+        'item.ended',
+        't_1',
+        toolItem('tc-ask-bg', {
+          name: 'AskUserQuestion',
+          status: 'ended',
+          outcome: 'completed',
+          interaction_id: 'question_bg1',
+          task_id: 'askuserquestion-4i7qvw3n',
+          output: 'task_id: askuserquestion-4i7qvw3n\nstatus: running\nnext_step: Continue your work.',
+        }),
+      ),
+    );
+    expect(h.reconcileRequests).toEqual([]);
+    expect(h.detached).toEqual([
+      { toolCallId: 'tc-ask-bg', interactionId: 'question_bg1' },
+      { toolCallId: 'tc-ask-bg', interactionId: 'question_bg1' },
+    ]);
+  });
+
+  it('工具 failed/interrupted 各触发一次权威对账；正常 ended 不触发', () => {
+    const h = makeHarness();
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_1', 1)));
+    h.ingress.onConversationFrame(
+      itemFrame(
+        'item.ended',
+        't_1',
+        toolItem('tc-fail', {
+          name: 'Shell',
+          status: 'ended',
+          outcome: 'failed',
+          interaction_id: 'approval_fail',
+        }),
+      ),
+    );
+    expect(h.reconcileRequests).toEqual(['approval_fail']);
+
+    h.ingress.onConversationFrame(
+      itemFrame(
+        'item.ended',
+        't_1',
+        toolItem('tc-interrupt', {
+          name: 'Shell',
+          status: 'ended',
+          outcome: 'interrupted',
+          interaction_id: 'approval_interrupt',
+        }),
+      ),
+    );
+    expect(h.reconcileRequests).toEqual(['approval_fail', 'approval_interrupt']);
+
+    h.ingress.onConversationFrame(
+      itemFrame(
+        'item.ended',
+        't_1',
+        toolItem('tc-ok', { name: 'Shell', status: 'ended', outcome: 'completed', interaction_id: 'approval_ok' }),
+      ),
+    );
+    expect(h.reconcileRequests).toEqual(['approval_fail', 'approval_interrupt']);
   });
 
   it('agent feed 差分发射 agent.status.updated，并在非 user 活跃回合转 idle 2s 后自动收尾', () => {

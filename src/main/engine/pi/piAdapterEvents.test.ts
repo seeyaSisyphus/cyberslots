@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest';
 import type { EngineEvent } from '@shared/types';
 import {
   CompactionKernelController,
+  DEFAULT_QUESTION_KERNEL_PROFILE,
   DialectCensusTracker,
+  QuestionKernelController,
   RetryKernelController,
   TurnLifecycleKernel,
   TurnSettlementController,
@@ -69,7 +71,7 @@ function createHost(overrides: Partial<PiEventHost> = {}) {
     },
     kernel,
   );
-  const questions = new QuestionFlowController<never>();
+  const questions = new QuestionFlowController<never>({ questionKernel: new QuestionKernelController() });
   const pendingUi = new Map<string, PiPendingUi>();
   const toolArgs = new Map<string, Record<string, unknown>>();
   const toolProgressAt = new Map<string, number>();
@@ -83,6 +85,7 @@ function createHost(overrides: Partial<PiEventHost> = {}) {
   const host: PiEventHost = {
     isDisposed: () => disposed,
     kernel,
+    applyDecodeResult: (result) => kernel.applyDecodeResult(result),
     dialectCensus: new DialectCensusTracker('pi'),
     turnWatchdog,
     compaction,
@@ -199,5 +202,59 @@ describe('piAdapterEvents', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('注入 K6：extension_ui_request 落在同一本账，已 settled 的 id 重放不出卡/不进 awaiting', () => {
+    const kernel = new QuestionKernelController(DEFAULT_QUESTION_KERNEL_PROFILE);
+    const questions = new QuestionFlowController<never>({
+      questionKernel: kernel,
+    });
+    const h = createHost({ questions });
+    h.turnSettlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', emitFrames: false });
+    const request = { type: 'extension_ui_request' as const, id: 'ui-k6', method: 'input' as const, title: 'Name?' };
+    handlePiFrame(h.host, request);
+    expect(kernel.getQuestion('ui-k6')?.status).toBe('pending');
+    expect(h.events.filter((e) => e.type === 'permission.request')).toHaveLength(1);
+    expect(h.events.filter((e) => e.type === 'session.status' && e.status === 'awaiting')).toHaveLength(1);
+
+    // 作答路径会先删本地 pending，再由 K6 收卡。
+    h.pendingUi.delete('ui-k6');
+    questions.settle('ui-k6', 'answered', { emitResolved: false });
+    expect(kernel.getQuestion('ui-k6')?.status).toBe('settled');
+
+    // 服务端重放同一 id：K6 保留原结论，绝不再出卡 / 切回 awaiting。
+    handlePiFrame(h.host, request);
+    expect(kernel.getQuestion('ui-k6')?.status).toBe('settled');
+    expect(h.events.filter((e) => e.type === 'permission.request')).toHaveLength(1);
+    expect(h.events.filter((e) => e.type === 'session.status' && e.status === 'awaiting')).toHaveLength(1);
+  });
+
+  it('出卡点只在 opened.reopened=true 时带 reopen；普通 requested 省略该键', () => {
+    const plain = createHost();
+    plain.turnSettlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', emitFrames: false });
+    handlePiFrame(plain.host, { type: 'extension_ui_request', id: 'ui-plain', method: 'input', title: 'Name?' });
+    const plainReq = plain.events.find((e) => e.type === 'permission.request');
+    expect(plainReq).toBeDefined();
+    expect(plainReq !== undefined && 'reopen' in plainReq).toBe(false);
+
+    const questions = new QuestionFlowController<never>({ questionKernel: new QuestionKernelController() });
+    vi.spyOn(questions, 'openQuestion').mockReturnValue({
+      requestId: 'ui-reopen',
+      status: 'pending',
+      multi: false,
+      options: [],
+      openedAt: 1,
+      background: false,
+      blocking: true,
+      persistence: 'turn',
+      reopened: true,
+    });
+    const h = createHost({ questions });
+    h.turnSettlement.submit({ kind: 'turn.settlement', op: 'prompt-dispatched', emitFrames: false });
+    handlePiFrame(h.host, { type: 'extension_ui_request', id: 'ui-reopen', method: 'input', title: 'Name?' });
+    expect(h.events.find((e) => e.type === 'permission.request')).toMatchObject({
+      requestId: 'ui-reopen',
+      reopen: true,
+    });
   });
 });

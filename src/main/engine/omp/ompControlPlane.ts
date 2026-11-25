@@ -16,11 +16,15 @@ import {
   classifyInboundFrame,
   DialectCensusTracker,
   reportProtocolIssue,
-  type QuestionKernelProfile,
+  type QuestionKernelController,
+  type QuestionKernelStepResult,
+  type SettleQuestionsOnTurnEndOptions,
   type TurnLifecycleKernel,
+  type WireDecodeResult,
 } from '../ir';
 import {
   QuestionFlowController,
+  questionResolvedEventFromState,
   type QuestionSettleReason,
   type QuestionState,
 } from '../lifecycle/questionFlowController';
@@ -71,7 +75,13 @@ import {
 } from './ompWire';
 
 export interface OmpControlPlaneHost {
-  readonly kernel: Pick<TurnLifecycleKernel, 'applyIntent' | 'setStatus' | 'applyDecodeResult'>;
+  readonly kernel: Pick<TurnLifecycleKernel, 'applyIntent' | 'setStatus'>;
+  /** 统一解码入口（= `pipeline.applyDecodeResult`），turn.ended 时自动收口 K6。 */
+  applyDecodeResult(result: WireDecodeResult): void;
+  /** K6 单一权威账（= `EngineSessionPipeline.question`）：本控制面绝不自建第二份。 */
+  readonly questionKernel: QuestionKernelController;
+  /** 回合终态 / 取消 / dispose 的提问收口（= `pipeline.settleQuestionsOnTurnEnd`）。 */
+  settleQuestionsOnTurnEnd: (opts?: SettleQuestionsOnTurnEndOptions) => QuestionKernelStepResult;
   readonly census?: DialectCensusTracker;
   readonly turnWatchdog: TurnWatchdog;
   readonly approvalMode: OmpApprovalMode;
@@ -98,8 +108,9 @@ export interface OmpControlPlaneHost {
     multiSelect?: boolean;
     canBack?: boolean;
     allowFreeText?: boolean;
+    /** 显式「返回上一题」重开（普通 requested 省略该键，不写 false）。 */
+    reopen?: boolean;
   }) => void;
-  readonly questionProfile?: QuestionKernelProfile;
 }
 
 export class OmpControlPlane {
@@ -119,7 +130,9 @@ export class OmpControlPlane {
 
   constructor(private readonly host: OmpControlPlaneHost) {
     this.questions = new QuestionFlowController<OmpFlow>({
-      profile: host.questionProfile,
+      // K6 单一权威账：直接复用 pipeline 的提问内核，绝不再 private new 第二个
+      // （否则回合末结算只收口流水线账本，本地卡会留下永远 pending 的孤账）。
+      questionKernel: host.questionKernel,
       emit: (event) => {
         if (event.type !== 'permission.resolved') return;
         this.host.kernel.applyIntent({
@@ -156,7 +169,7 @@ export class OmpControlPlane {
       census: this.host.census ?? this.uiDialectCensus,
       issueDetail: `extension_ui_request:${method}`,
     });
-    this.host.kernel.applyDecodeResult(uiClass.result);
+    this.host.applyDecodeResult(uiClass.result);
     if (uiClass.status === 'ignored') return;
     if (uiClass.status === 'unknown') {
       this.respondUi(id, { cancelled: true });
@@ -249,48 +262,49 @@ export class OmpControlPlane {
     log.debug('engine.omp', 'answerPermission for unknown requestId', { requestId });
   }
 
+  /**
+   * 中止/销毁路径：撤挂起审批，并把开放提问交给 K6 统一结清（`pipeline.settleQuestionsOnTurnEnd`，
+   * 裸 `permission.resolved` 由 K6 经 turnKernel 发出）。本方法只补做引擎侧取消回执与
+   * 本地镜像（flow / step / pendingSingle / 两步接力 note）清理。
+   */
   withdrawPendingInputs(reason: QuestionSettleReason = 'cancel'): void {
     for (const [requestId] of this.pendingApprovals) {
       this.respondUi(requestId, { cancelled: true });
       this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId });
     }
-    this.questions.settleOpen(reason, { clearFlows: false });
-    for (const [uiId, flow] of this.questions.flowsIterable()) {
-      this.respondUi(uiId, { cancelled: true });
-      for (let idx = 0; idx < flow.questions.length; idx += 1) {
-        const requestId = `${uiId}#${idx}`;
-        this.host.kernel.applyIntent({
-          kind: 'permission.resolved',
-          requestId,
-          ...(this.questions.echo(requestId, SKIP_OPTION_ID) ?? {}),
-        });
-      }
-    }
-    for (const [requestId, pending] of this.pendingSingles) {
-      this.respondUi(pending.uiId, { cancelled: true });
-      this.host.kernel.applyIntent({
-        kind: 'permission.resolved',
-        requestId,
-        ...(this.questions.echo(requestId, SKIP_OPTION_ID) ?? {}),
-      });
-    }
     this.pendingApprovals.clear();
+    const res = this.host.settleQuestionsOnTurnEnd({
+      reason,
+      turnId: this.host.getTurnId(),
+      emitResolved: true,
+    });
+    // 回执必须先于镜像清理读取（flow / single 台账是应答路由的唯一真源）。
     for (const uiId of [...this.questions.flowKeys()]) {
-      this.questions.deleteFlow(uiId);
+      this.respondUi(uiId, { cancelled: true });
+    }
+    for (const [, pending] of this.pendingSingles) {
+      this.respondUi(pending.uiId, { cancelled: true });
     }
     this.pendingSingles.clear();
     this.pendingSelectOtherNote = undefined;
+    this.applySettledQuestions(res.settled);
   }
 
+  /**
+   * 回合终态：开放提问统一交给 pipeline/K6 结清，本方法只按 K6 结果清理本地镜像。
+   *
+   * 顺序必须是「先 K6 结算、后清镜像」：K6 账本若被提前 `questions.clear()` reset，
+   * 本次结算会变成空操作，卡片在 K6 侧永久 pending。K6 自己把裸 `permission.resolved`
+   * 推进 turnKernel；这里不再重复发帧。
+   */
   settleOpenQuestions(reason: QuestionSettleReason): readonly QuestionState[] {
     this.pendingSelectOtherNote = undefined;
-    const settled = this.questions.settleOpen(reason, { clearFlows: false });
-    for (const requestId of [...this.pendingSingles.keys()]) {
-      if (this.questions.getQuestion(requestId)?.status !== 'pending') this.pendingSingles.delete(requestId);
-    }
-    for (const uiId of [...this.questions.flowKeys()]) {
-      if (this.questions.getStepIdsForFlow(uiId).length === 0) this.questions.deleteFlow(uiId);
-    }
+    const res = this.host.settleQuestionsOnTurnEnd({
+      reason,
+      turnId: this.host.getTurnId(),
+      emitResolved: true,
+    });
+    const settled = this.applySettledQuestions(res.settled);
     if (settled.length > 0) {
       log.debug('engine.omp', 'settled open questions', {
         reason,
@@ -299,6 +313,31 @@ export class OmpControlPlane {
       });
     }
     return settled;
+  }
+
+  /** 把 K6 已结算的记录同步到本地 flow/step/pendingSingle 镜像（不碰 K6 账本）。 */
+  private applySettledQuestions(
+    records: QuestionKernelStepResult['settled'],
+  ): readonly QuestionState[] {
+    const settled: QuestionState[] = [];
+    for (const record of records) {
+      this.pendingSingles.delete(record.requestId);
+      const state = this.questions.getQuestion(record.requestId);
+      if (state !== undefined) settled.push(state);
+      this.questions.dropStep(record.requestId);
+    }
+    for (const requestId of [...this.pendingSingles.keys()]) {
+      if (this.questions.getQuestion(requestId)?.status !== 'pending') this.pendingSingles.delete(requestId);
+    }
+    for (const uiId of [...this.questions.flowKeys()]) {
+      if (this.questions.getStepIdsForFlow(uiId).length === 0) this.questions.deleteFlow(uiId);
+    }
+    return settled;
+  }
+
+  /** 已收口 flow 的服务端重放：不留空 flow（K6 与本地镜像同删）。 */
+  private dropFlowIfNoPending(flowId: string): void {
+    if (this.questions.getStepIdsForFlow(flowId).length === 0) this.questions.deleteFlow(flowId);
   }
 
   async setupHostTools(): Promise<void> {
@@ -463,8 +502,8 @@ export class OmpControlPlane {
       this.questions.finishFlow(requestId, {
         settleOutcome: 'cancelled',
         skipOptionId: SKIP_OPTION_ID,
-        emitResolved: (settled, echo) => {
-          this.host.kernel.applyIntent({ kind: 'permission.resolved', requestId: settled.requestId, ...(echo ?? {}) });
+        emitResolved: (settled) => {
+          this.host.kernel.applyIntent(questionResolvedEventFromState(settled));
         },
       });
       this.host.turnWatchdog.resume();
@@ -575,12 +614,18 @@ export class OmpControlPlane {
     }));
     options.push({ optionId: SKIP_OPTION_ID, name: L('跳过', 'Skip'), kind: 'reject_once' });
     const turnId = this.host.getTurnId();
-    this.questions.openStep(requestId, flow.uiId, flow, idx, {
+    const opened = this.questions.openStep(requestId, flow.uiId, flow, idx, {
       options,
       multi: question.multi,
       ...(question.header === undefined ? {} : { header: question.header }),
       turnId,
     });
+    // 已答 / 已取消卡的服务端重放：K6 保留原结论（settled），绝不再出卡、
+    // 也不把会话切回 awaiting —— 否则前端会看到一张「复活」的旧卡。
+    if (opened.status !== 'pending') {
+      this.dropFlowIfNoPending(flow.uiId);
+      return;
+    }
     const recommended = recommendedLabel(question);
     const bodyLines = [
       question.header ?? '',
@@ -597,6 +642,9 @@ export class OmpControlPlane {
       ...(question.multi ? { multiSelect: true } : {}),
       ...(idx > 0 ? { canBack: true } : {}),
       allowFreeText: true,
+      // 合法「返回上一题」= true（折叠层复位旧卡）；普通 requested 省略该键，
+      // 保持既有卡帧逐字段不变。
+      ...(opened.reopened === true ? { reopen: true } : {}),
       title: `${prefix}${question.question}`,
       ...(bodyLines.length > 0 ? { body: bodyLines.join('\n') } : {}),
       options,
@@ -755,11 +803,17 @@ export class OmpControlPlane {
     if (!field.required && !fieldOptions.some((option) => option.value === SKIP_OPTION_ID)) {
       options.push({ optionId: SKIP_OPTION_ID, name: L('跳过', 'Skip'), kind: 'reject_once' });
     }
-    this.questions.openStep(requestId, flow.uiId, flow, idx, {
+    const opened = this.questions.openStep(requestId, flow.uiId, flow, idx, {
       options,
       multi: field.kind === 'choice' && isOmpFormArrayChoice(field),
       turnId: this.host.getTurnId(),
     });
+    // 已答 / 已取消卡的服务端重放：K6 保留原结论（settled），绝不再出卡、
+    // 也不把会话切回 awaiting。
+    if (opened.status !== 'pending') {
+      this.dropFlowIfNoPending(flow.uiId);
+      return;
+    }
     const bodyLines: string[] = [];
     for (const line of field.context) bodyLines.push(line);
     if (flow.droppedBlocks > 0) {
@@ -792,6 +846,8 @@ export class OmpControlPlane {
       ...(field.kind === 'choice' && isOmpFormArrayChoice(field) ? { multiSelect: true } : {}),
       ...(idx > 0 ? { canBack: true } : {}),
       allowFreeText: field.kind === 'text' || field.other,
+      // 合法「返回上一题」= true；普通 requested 省略该键。
+      ...(opened.reopened === true ? { reopen: true } : {}),
       title: `${prefix}${field.question}`,
       ...(bodyLines.length > 0 ? { body: bodyLines.join('\n') } : {}),
       options,
@@ -905,7 +961,6 @@ export class OmpControlPlane {
       this.respondUi(id, autoResponseFor(question));
       return;
     }
-    this.host.turnWatchdog.pause();
     const options: PermissionOptionView[] =
       question.method === 'confirm'
         ? [
@@ -919,16 +974,23 @@ export class OmpControlPlane {
       question.prefill ? L(`预填：${question.prefill}`, `Prefilled: ${question.prefill}`) : '',
     ].filter((part) => part.length > 0);
     const turnId = this.host.getTurnId();
-    this.questions.openQuestion(id, { options, turnId });
+    // 已收口卡的服务端重放：K6 保留原结论（settled），不再造卡、也不切回 awaiting。
+    // 单值帧没有「返回上一题」语义，故不存在合法 reopen。
+    if (this.questions.getQuestion(id)?.status === 'settled') return;
+    const opened = this.questions.openQuestion(id, { options, turnId });
+    if (opened.status !== 'pending') return;
     this.pendingSingles.set(id, { question, uiId: id });
     const allowFreeText =
       question.method === 'input' ||
       question.method === 'editor' ||
       (question.method === 'select' && findSelectOtherOption(question.options) !== undefined);
+    this.host.turnWatchdog.pause();
     this.host.emitQuestionRequest({
       turnId,
       requestId: id,
       allowFreeText,
+      // 普通 requested 省略该键；只有合法「返回上一题」才带 reopen:true。
+      ...(opened.reopened === true ? { reopen: true } : {}),
       title: question.title || defaultSingleTitle(question.method),
       ...(bodyParts.length > 0 ? { body: bodyParts.join('\n') } : {}),
       options,

@@ -161,7 +161,8 @@ export abstract class KapTranscriptIngressBase {
       ensureStarted: (agentId, wireTurnId, promptId, originKind) =>
         this.ensureStarted(agentId, wireTurnId, promptId, originKind),
       startRetry: (agentId, proj, stepId) => this.startRetry(agentId, proj, stepId),
-      resolveInteractionOnce: (agentId, interactionId) => this.resolveInteractionOnce(agentId, interactionId),
+      noteDetachedQuestion: (toolCallId, interactionId) => this.deps.noteDetachedQuestion?.(toolCallId, interactionId),
+      requestInteractionReconcile: (interactionId) => this.deps.requestInteractionReconcile?.(interactionId),
       flushPendingSpawns: (now, forceDue) => this.flushPendingSpawns(now, forceDue),
     };
   }
@@ -172,7 +173,6 @@ export abstract class KapTranscriptIngressBase {
     state: Readonly<KapConvAgentState> | undefined,
     items: ReadonlyArray<{ title?: string; content?: string; status?: string }>,
   ): void;
-  protected abstract resolveInteractionOnce(agentId: string, interactionId: string): void;
   protected abstract handleRemovedTurns(agentId: string, removedTurns: KapStoredTurn[]): void;
   protected abstract handleNotice(
     agentId: string,

@@ -1052,6 +1052,48 @@ describe('OpencodeAdapter v2 表单面（真机 Form 形状）', () => {
       vi.useRealTimers();
     }
   });
+
+  it('★ 回合收尾结算挂起表单：execution.succeeded → K6 收卡 + resolved，不留永久 awaiting', async () => {
+    const a = await makeAdapter();
+    const { done } = await startTurn(a);
+    a.onSse(created('frm_end', [qField(0, '收尾？', [{ value: 'a', label: 'A' }])]));
+    expect(perms(a.events)).toHaveLength(1);
+
+    a.onSse(sse('session.execution.succeeded', withSid()));
+    await done;
+    expect(of(a.events, 'permission.resolved').map((e) => e.requestId)).toEqual(['frm_end#0']);
+
+    // 已收口：迟到作答不得再发 reply / DELETE。
+    a.adapter.answerPermission('frm_end#0', 'a');
+    await settle();
+    expect(a.calls.some((c) => c.path.includes('/form/frm_end'))).toBe(false);
+    await a.adapter.dispose();
+  });
+
+  it('★ dispose 统一结算挂起表单：pipeline.dispose 先结算、本地再清账（顺序反了会变空操作）', async () => {
+    const a = await makeAdapter();
+    a.onSse(created('frm_dispose', [qField(0, '还答吗？', [{ value: 'a', label: 'A' }])]));
+    expect(perms(a.events)).toHaveLength(1);
+
+    await a.adapter.dispose();
+    expect(of(a.events, 'permission.resolved').map((e) => e.requestId)).toContain('frm_dispose#0');
+  });
+
+  it('★ 已答表单的服务端重放不再出卡、不切 awaiting（K6 duplicateIgnored）', async () => {
+    const a = await makeAdapter();
+    const form = created('frm_replay', [qField(0, '答过了？', [{ value: 'a', label: 'A' }])]);
+    a.onSse(form);
+    a.adapter.answerPermission('frm_replay#0', 'a');
+    await settle();
+    const cards = perms(a.events).length;
+    const awaiting = of(a.events, 'session.status').filter((e) => e.status === 'awaiting').length;
+    expect(cards).toBe(1);
+
+    a.onSse(form);
+    expect(perms(a.events)).toHaveLength(cards);
+    expect(of(a.events, 'session.status').filter((e) => e.status === 'awaiting')).toHaveLength(awaiting);
+    await a.adapter.dispose();
+  });
 });
 
 describe('OpencodeAdapter POST 通道静默（回合终态归 session.execution.*）', () => {
