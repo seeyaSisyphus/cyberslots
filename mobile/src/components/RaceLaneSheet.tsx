@@ -18,26 +18,44 @@
  *    并保留草稿（不做「排队到下一条」假成功：执行/审计常常没有下一条 prompt）。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CircleAlert, GitFork, ImagePlus, MessageCircle, Paperclip, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
+import { CircleAlert, GitFork, MessageCircle, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 
-import type { RemoteMessage, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
+import type { RemoteMessage, RemoteRaceLaneSubscribeResult, RemoteWorkflowAgentTranscript } from '../rpc/protocol';
 import { rpcErrorMessage } from '../rpc/errors';
 import { useI18nStore, useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import {
+  acquireLaneSub,
+  isLaneSubActive,
+  isRaceTailInFlight,
+  releaseLaneSub,
+} from '../store/raceMessageWindow';
 import { useBackIntercept } from '../hooks/useBackIntercept';
+import { useForeground } from '../hooks/useForeground';
+import { useLiveStreamMessages } from '../hooks/useLiveStream';
 import { ApprovalCard } from './ApprovalCard';
 import { BrandHero } from './BrandHero';
-import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
+import RaceInterventionDock from './RaceInterventionDock';
 import { RaceRoleElapsed } from './RaceRoleElapsed';
 import RaceSteerRail, { type MobileSendingSteerItem } from './RaceSteerRail';
+import { StopRoleButton } from './RaceStageReview';
 import { MOBILE_ROLE_KEYS, MOBILE_ROLE_SHORT_KEYS, mobileMemberDotStyle, mobileRoleDisplayText } from './RaceStatusPill';
 import { PlanetOrbit } from './PlanetOrbit';
 import { fmtTokens } from '@shared/format';
-import type { RacePendingSteer, RaceRole, RaceSteerableRole } from '@shared/race';
-import type { SteerCancelResult } from '@shared/types';
+import {
+  raceRoleSupportsNativeSteer,
+  type RaceInterventionMode,
+  type RacePendingSteer,
+  type RaceRole,
+  type RaceStage,
+  type RaceSteerableRole,
+  type RaceSteeringDelivery,
+} from '@shared/race';
+import type { EngineId, SteerCancelResult, UnifiedMessage } from '@shared/types';
 import type { RaceMemberStatus } from '@shared/raceMemberStatus';
 import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
+import { sliceRepairRound } from '@shared/raceTranscript';
 import { resolveRaceSurfaceActions, roleStatusForStageView, type RaceViewModel } from '@shared/raceViewModel';
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { Sheet } from './Sheet';
@@ -48,19 +66,15 @@ import { hasOlderMessages } from '../pages/messageWindow';
 import { SessionIdContext, MessageBodyFetcherContext, WorkflowTranscriptFetcherContext } from './sessionScope';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { client, type DraftDocument, type LocalImage } from '../store/remoteStore';
-import { addImageFiles, sendTimeoutMs, triggerImagePicker } from '../services/images';
+import { addImageFiles, sendTimeoutMs } from '../services/images';
 import {
   addDocumentFiles,
   attachmentSendErrorMessage,
   attachmentTotalIssue,
-  DRAFT_DOCUMENT_ACCEPT,
   documentDraftIssue,
   documentIssueText,
   draftDocumentsToPayload,
-  triggerDocumentPicker,
 } from '../services/attachments';
-import AttachmentChip from './AttachmentChip';
-import { HiddenAttachmentInput } from './AttachmentDraftRow';
 import { imageDraftIssue, imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
 import { copyText } from '../services/clipboard';
 
@@ -77,6 +91,9 @@ export default function RaceLaneSheet({
   raceId,
   race,
   role,
+  readOnly = false,
+  reviewStage,
+  anchorMessageId,
   onClose,
   onTune,
 }: {
@@ -84,6 +101,12 @@ export default function RaceLaneSheet({
   race: RaceViewModel<string> | undefined;
   /** 当前打开的角色；关闭动画期间为 null（内容沿用最后一份）。 */
   role: RaceRole | null;
+  /** 只读回看模式：隐藏停止/重试/调参/补充指令，非运行态不轮询。 */
+  readOnly?: boolean;
+  /** 回看目标环节（用于派生历史角色展示态）。 */
+  reviewStage?: RaceStage;
+  /** 修复回环轮次锚点消息 id：仅展示从该锚点到下一轮前的消息片段。 */
+  anchorMessageId?: string;
   onClose: () => void;
   /** 调整当前角色（引擎/模型/思考档）：打开 RaceTuneSheet 并预聚焦该角色。 */
   onTune?: (role: RaceRole) => void;
@@ -99,6 +122,10 @@ export default function RaceLaneSheet({
   const loadRaceMessages = useRemoteStore((s) => s.loadRaceMessages);
   const loadOlderRaceMessages = useRemoteStore((s) => s.loadOlderRaceMessages);
   const loadRaceMessageBody = useRemoteStore((s) => s.loadRaceMessageBody);
+  const connState = useRemoteStore((s) => s.connState);
+  const clearStream = useRemoteStore((s) => s.clearStream);
+  const seedStreamSnapshot = useRemoteStore((s) => s.seedStreamSnapshot);
+  const seedThinkingSnapshot = useRemoteStore((s) => s.seedThinkingSnapshot);
   const approvals = useRemoteStore((s) => s.approvals);
 
   // 离场动画期间 role 已置 null：沿用最后一份角色 + 缓存消息，避免标题/正文闪空。
@@ -112,47 +139,239 @@ export default function RaceLaneSheet({
   const messages = rawMessages ?? msgWindow?.items ?? EMPTY_MESSAGES;
   const handover = shownRole ? race?.roleViews[shownRole]?.contextHandover : undefined;
 
+  const view = shownRole ? race?.roleViews[shownRole] : undefined;
+  const cfg = shownRole ? race?.roles[shownRole] : undefined;
+  const sessionId = shownRole ? race?.sessions[shownRole] : undefined;
+  const messagesInvalidated = useRemoteStore((s) => (sessionId ? s.messagesInvalidated[sessionId] ?? 0 : 0));
+  const anchoredRound = anchorMessageId
+    ? race?.repairHistory?.find((h) => h.builderMessageId === anchorMessageId)
+    : undefined;
+  const state: LaneState = shownRole && race
+    ? reviewStage
+      ? reviewStage === 'repairing' && (anchoredRound?.endedAt != null || race.stage === 'done')
+        ? 'finished'
+        : (() => {
+            const st = roleStatusForStageView(race, shownRole, reviewStage);
+            return st === 'done' ? 'finished' : st;
+          })()
+      : view?.memberStatus ??
+        (() => {
+          const st = roleStatusForStageView(race, shownRole, race.stage);
+          return st === 'done' ? 'finished' : st;
+        })()
+    : 'waiting';
+
   const [fetch, setFetch] = useState<{ key: string; state: 'loading' | 'ready' | 'failed' }>({ key: '', state: 'loading' });
   const [reloadNonce, setReloadNonce] = useState(0);
+  const currentLaneKeyRef = useRef(laneKey);
+  currentLaneKeyRef.current = laneKey;
 
-  // 打开期 2s 轮询该角色消息 tail 窗口，关闭即停。
+  // 首次打开 / 切换角色 / 手动重试拉取该角色消息 tail 窗口。
   useEffect(() => {
     if (!role) return;
     const key = `${raceId}:${role}`;
     let alive = true;
     setFetch({ key, state: 'loading' });
-    const load = async (): Promise<void> => {
-      const ok = await loadRaceMessages(raceId, role);
+    void loadRaceMessages(raceId, role).then((ok) => {
       if (!alive) return;
+      if (!ok && isRaceTailInFlight(raceId, role)) return;
       setFetch((prev) => (prev.key === key && prev.state === 'ready' ? prev : { key, state: ok ? 'ready' : 'failed' }));
-    };
-    void load();
-    const timer = window.setInterval(() => void load(), 2000);
+    });
     return () => {
       alive = false;
-      window.clearInterval(timer);
     };
   }, [raceId, role, loadRaceMessages, reloadNonce]);
+
+  // 断线重连恢复 ready 或角色 sessionId 首次落位时，静默补拉一次最新尾窗（不闪 loading）。
+  const prevConnRef = useRef(connState);
+  const prevSessionIdRef = useRef<string | undefined>(sessionId);
+  useEffect(() => {
+    const wasReady = prevConnRef.current === 'ready';
+    prevConnRef.current = connState;
+    const prevSid = prevSessionIdRef.current;
+    prevSessionIdRef.current = sessionId;
+    if (!role) return;
+    const reconnected = !wasReady && connState === 'ready';
+    const sidAppeared = !prevSid && Boolean(sessionId);
+    if (!reconnected && !sidAppeared) return;
+    const key = `${raceId}:${role}`;
+    let alive = true;
+    void loadRaceMessages(raceId, role, { snapFloor: true }).then((ok) => {
+      if (!alive) return;
+      if (!ok && isRaceTailInFlight(raceId, role)) return;
+      setFetch((prev) => (prev.key === key && prev.state === 'ready' ? prev : { key, state: ok ? 'ready' : 'failed' }));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [raceId, role, connState, sessionId, loadRaceMessages]);
+
+  // ── 实时流式订阅（race.subscribeLane）：桌面按连接单播该角色的 session.stream /
+  //    session.thinking / session.taskProgress / session.invalidate / session.turnEnded，
+  //    并回传中途进入基线快照；老桌面不支持（-32601）或离线时自动回退 2s 轮询。
+  //    已冲线/已停止的非活跃泳道不再建立订阅、不再轮询、也不叠实时流缓冲。 ──
+  const laneActive = state === 'running' || (!readOnly && state === 'waiting');
+  const shouldPoll = Boolean(role) && laneActive;
+  const shouldStream = shouldPoll && !anchorMessageId;
+  const [laneSubscribed, setLaneSubscribed] = useState(false);
+
+  // 运行中转入已冲线/已停止（含只读回看态）：补一次终态对账拉取，确保最后一段正文落地。
+  const prevStateRef = useRef<{ key: string; state: LaneState }>({ key: laneKey, state });
+  useEffect(() => {
+    const prev = prevStateRef.current;
+    prevStateRef.current = { key: laneKey, state };
+    if (!role || prev.key !== laneKey) return;
+    if (prev.state === 'running' && (state === 'finished' || state === 'stopped')) {
+      const key = `${raceId}:${role}`;
+      let alive = true;
+      void loadRaceMessages(raceId, role).then((ok) => {
+        if (!alive) return;
+        if (!ok && isRaceTailInFlight(raceId, role)) return;
+        setFetch((p) => (p.key === key && p.state === 'ready' ? p : { key, state: ok ? 'ready' : 'failed' }));
+      });
+      return () => {
+        alive = false;
+      };
+    }
+    return undefined;
+  }, [raceId, role, laneKey, state, loadRaceMessages]);
+
+  useEffect(() => {
+    if (!role || !shouldStream || !sessionId || connState !== 'ready') {
+      setLaneSubscribed(false);
+      return;
+    }
+    acquireLaneSub(sessionId);
+    let alive = true;
+    let subscribed = false;
+    void client
+      .call<RemoteRaceLaneSubscribeResult>('race.subscribeLane', { raceId, role }, 10_000)
+      .then((res) => {
+        if (!alive) {
+          if (res?.ok && !isLaneSubActive(sessionId) && useRemoteStore.getState().connState === 'ready') {
+            void client.call('race.unsubscribeLane', { raceId, role, sessionId }, 5_000).catch(() => undefined);
+          }
+          return;
+        }
+        if (res?.ok) {
+          subscribed = true;
+          setLaneSubscribed(true);
+          const targetSid = res.sessionId ?? sessionId;
+          if (targetSid) {
+            if (res.stream) seedStreamSnapshot?.(targetSid, res.stream, { snapFloor: true });
+            if (res.thinking) seedThinkingSnapshot?.(targetSid, res.thinking, { snapFloor: true });
+          }
+        }
+      })
+      .catch(() => {
+        if (alive) setLaneSubscribed(false);
+      });
+    return () => {
+      alive = false;
+      setLaneSubscribed(false);
+      const isLast = releaseLaneSub(sessionId);
+      if (subscribed && isLast && useRemoteStore.getState().connState === 'ready') {
+        void client.call('race.unsubscribeLane', { raceId, role, sessionId }, 5_000).catch(() => undefined);
+      }
+    };
+  }, [raceId, role, sessionId, shouldStream, connState, seedStreamSnapshot, seedThinkingSnapshot]);
+
+  // 桌面工具/回合收尾推送 session.invalidate / session.turnEnded 后立即补拉尾窗（150ms 合并）。
+  const prevInvRef = useRef<{ key: string; seq: number }>({ key: '', seq: 0 });
+  useEffect(() => {
+    const invKey = role && sessionId ? `${raceId}:${role}:${sessionId}` : '';
+    if (!invKey || !shouldStream) {
+      prevInvRef.current = { key: invKey, seq: messagesInvalidated };
+      return;
+    }
+    if (prevInvRef.current.key !== invKey) {
+      prevInvRef.current = { key: invKey, seq: messagesInvalidated };
+      return;
+    }
+    if (messagesInvalidated === prevInvRef.current.seq) return;
+    prevInvRef.current = { key: invKey, seq: messagesInvalidated };
+    const key = `${raceId}:${role}`;
+    let alive = true;
+    const timer = window.setTimeout(() => {
+      if (document.visibilityState !== 'visible') return;
+      void loadRaceMessages(raceId, role!).then((ok) => {
+        if (!alive) return;
+        if (!ok && isRaceTailInFlight(raceId, role!)) return;
+        setFetch((prev) => (prev.key === key && prev.state === 'ready' ? prev : { key, state: ok ? 'ready' : 'failed' }));
+      });
+    }, 150);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [raceId, role, sessionId, shouldStream, messagesInvalidated, loadRaceMessages]);
+
+  const refreshLane = useCallback(
+    (skipIfInFlight: boolean, snapFloor = false): void => {
+      if (!role) return;
+      if (document.visibilityState !== 'visible') return;
+      if (skipIfInFlight && isRaceTailInFlight(raceId, role)) return;
+      const key = `${raceId}:${role}`;
+      void loadRaceMessages(raceId, role, snapFloor ? { snapFloor: true } : undefined).then((ok) => {
+        if (currentLaneKeyRef.current !== key) return;
+        if (!ok && isRaceTailInFlight(raceId, role)) return;
+        setFetch((prev) => (prev.key === key && prev.state === 'ready' ? prev : { key, state: ok ? 'ready' : 'failed' }));
+      });
+    },
+    [raceId, role, loadRaceMessages],
+  );
+
+  // 兜底轮询：实时订阅生效后降频为 8s 对账，老桌面回退 2s；后台页签暂停，回前台三通道立即补拉。
+  const pollIntervalMs = laneSubscribed ? 8000 : 2000;
+  useEffect(() => {
+    if (!role || !shouldPoll) return;
+    const timer = window.setInterval(() => refreshLane(true), pollIntervalMs);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [role, shouldPoll, pollIntervalMs, refreshLane]);
+
+  useForeground(() => {
+    if (role && shouldPoll) refreshLane(false, true);
+  });
 
   // key 不匹配说明新角色首帧还没发起拉取：按 loading 渲染，防止闪一帧空态。
   const fetchState = fetch.key === laneKey ? fetch.state : 'loading';
 
-  const view = shownRole ? race?.roleViews[shownRole] : undefined;
-  const cfg = shownRole ? race?.roles[shownRole] : undefined;
-  const sessionId = shownRole ? race?.sessions[shownRole] : undefined;
-  const state: LaneState = shownRole && race
-    ? view?.memberStatus ??
-      (() => {
-        const st = roleStatusForStageView(race, shownRole, race.stage);
-        return st === 'done' ? 'finished' : st;
-      })()
-    : 'waiting';
+  // 已冲线/已停止且最新快照落地后清理残留流缓冲；关闭抽屉/换道在 220ms 离场动画后清理（防闪空与泄漏）。
+  useEffect(() => {
+    if (!sessionId) return;
+    if ((state === 'finished' || state === 'stopped') && fetchState === 'ready') {
+      clearStream?.(sessionId);
+    }
+  }, [sessionId, state, fetchState, clearStream]);
+
+  const activeLaneSidRef = useRef<string | undefined>(undefined);
+  activeLaneSidRef.current = role ? sessionId : undefined;
+  useEffect(
+    () => () => {
+      activeLaneSidRef.current = undefined;
+    },
+    [],
+  );
+  useEffect(() => {
+    if (!role || !sessionId) return;
+    const sid = sessionId;
+    return () => {
+      window.setTimeout(() => {
+        if (activeLaneSidRef.current !== sid && !isLaneSubActive(sid)) {
+          clearStream?.(sid);
+        }
+      }, 260);
+    };
+  }, [role, sessionId, clearStream]);
 
   // 非运行态泳道（已冲线/已停止/等待）在本次打开的首次拉取成功前**不渲染旧缓存**：
   // 缓存可能是上次打开（选手还在跑）时的快照，会把已收笔的回合渲染成「子代理仍在执行」，
   // 与抽屉头「已冲线」自相矛盾。运行态泳道保留旧缓存即刻上屏（近实时直播不闪空）。
+  const anchorFound = Boolean(anchorMessageId && messages.some((m) => m.id === anchorMessageId));
   const staleCache = fetchState !== 'ready' && state !== 'running';
-  const hasOlder = !staleCache && winValid && hasOlderMessages(msgWindow);
+  const hasOlder = !staleCache && !anchorFound && winValid && hasOlderMessages(msgWindow);
   const gapKey =
     !staleCache && winValid && msgWindow.gap
       ? `${laneKey}:${msgWindow.gap.start}:${msgWindow.gap.end}`
@@ -206,17 +425,45 @@ export default function RaceLaneSheet({
     void handleLoadOlder({ trigger: 'program' });
   }, [gapKey, role, handleLoadOlder]);
 
+  const visibleMessages = useMemo(
+    () =>
+      anchorMessageId
+        ? (sliceRepairRound(
+            messages as unknown as readonly UnifiedMessage[],
+            anchorMessageId,
+          ) as unknown as RemoteMessage[])
+        : messages,
+    [messages, anchorMessageId],
+  );
+
+  // 实时正文/思考流平滑叠加（与主对话 / SideChat 共用 useLiveStreamMessages 管线）：
+  // 历史锚点切片、非活跃泳道（已冲线/已停止/只读非运行态）或陈旧缓存期间不叠实时流，防串台。
+  const liveEcho = useLiveStreamMessages(sessionId, visibleMessages, {
+    enabled: Boolean(sessionId) && !staleCache && !anchorMessageId && laneActive,
+  });
+  const liveMessages = useMemo(
+    () =>
+      liveEcho.liveThinking || liveEcho.live
+        ? [
+            ...liveEcho.base,
+            ...(liveEcho.liveThinking ? [liveEcho.liveThinking] : []),
+            ...(liveEcho.live ? [liveEcho.live] : []),
+          ]
+        : liveEcho.base,
+    [liveEcho.base, liveEcho.liveThinking, liveEcho.live],
+  );
+
   const items = useMemo(
     () =>
-      messages.length > 0 && !staleCache
-        ? buildRenderItems(messages, {
+      liveMessages.length > 0 && !staleCache
+        ? buildRenderItems(liveMessages, {
             hideTurnStats: true,
             taskRunSettled: state !== 'running',
             // 泳道复用同一渲染出口：只有该角色会话真实在跑时才对尾组驻留。
             turnActive: state === 'running',
           })
         : EMPTY_ITEMS,
-    [messages, staleCache, state],
+    [liveMessages, staleCache, state],
   );
 
   // ── 单角色停止 / 重试 / 换角色 ────────────────────────────────────────
@@ -224,10 +471,10 @@ export default function RaceLaneSheet({
   const [roleBusy, setRoleBusy] = useState(false);
   const surface = race ? resolveRaceSurfaceActions(race, { platform: 'mobile' }) : null;
   const laneActions = role ? surface?.laneHeader[role] : undefined;
-  const canStopRole = Boolean(role && sessionId && laneActions?.showStop);
-  const canRetryRole = Boolean(role && sessionId && laneActions?.showRetry);
-  // 打断态由页面级横幅独占 ⚙（契约 352 单一入口），抽屉内让位。
-  const canTuneRole = Boolean(role && laneActions?.showTune);
+  const canStopRole = !readOnly && Boolean(role && sessionId && laneActions?.showStop);
+  const canRetryRole = !readOnly && Boolean(role && sessionId && laneActions?.showRetry);
+  // 打断态由页面级横幅独占 ⚙（契约 352 单一入口），抽屉内让位；只读回看态一律隐藏。
+  const canTuneRole = !readOnly && Boolean(role && laneActions?.showTune);
   const stopRoleTurn = async (): Promise<void> => {
     if (!role || roleBusy) return;
     setRoleBusy(true);
@@ -256,12 +503,12 @@ export default function RaceLaneSheet({
     }
   };
 
-  // 角色会话等待审批：手机侧唯一应答入口（角色会话不入侧栏）。
+  // 角色会话等待审批：手机侧唯一应答入口（角色会话不入侧栏；只读回看态隐藏）。
   const [approvalOpen, setApprovalOpen] = useState(false);
   const [approvalId, setApprovalId] = useState<string | null>(null);
   const laneApprovals = useMemo(
-    () => (approvals ?? []).filter((a) => !!sessionId && a.sessionId === sessionId),
-    [approvals, sessionId],
+    () => (readOnly ? [] : (approvals ?? []).filter((a) => !!sessionId && a.sessionId === sessionId)),
+    [readOnly, approvals, sessionId],
   );
   const approvalCard =
     (approvalId ? laneApprovals.find((a) => a.requestId === approvalId) : undefined) ?? laneApprovals[0];
@@ -275,12 +522,21 @@ export default function RaceLaneSheet({
 
   // ── 💬 人工补充指令（执行者/审计员运行中；含图片附件）─────────────────
   // 只在**正在施工/审计**的角色泳道开放：选手规划/反驳阶段严禁人工插话（会污染
-  // 竞赛公平），执行/审计环节才是人机协同的补充通道；角色停跑即无入口。
+  // 竞赛公平），执行/审计环节才是人机协同的补充通道；角色停跑或只读回看即无入口。
   const steerRole: RaceSteerableRole | null = shownRole === 'builder' || shownRole === 'auditor' ? shownRole : null;
   const activeLaneActions = shownRole ? surface?.laneHeader[shownRole] : undefined;
-  const canSteer = Boolean(role && activeLaneActions?.showSteer);
+  const canSteer = !readOnly && Boolean(role && activeLaneActions?.showSteer);
   const rolePendingSteers = steerRole ? race?.roleViews?.[steerRole]?.pendingSteers : undefined;
+  const steerNative =
+    (steerRole ? race?.roleViews?.[steerRole]?.steerNative : undefined) ??
+    raceRoleSupportsNativeSteer(cfg?.engine as EngineId | undefined);
   const [steerOpen, setSteerOpen] = useState(false);
+  const [steerMode, setSteerMode] = useState<RaceInterventionMode>(steerNative ? 'steer' : 'after_turn');
+  const [prevSteerNative, setPrevSteerNative] = useState(steerNative);
+  if (prevSteerNative !== steerNative) {
+    setPrevSteerNative(steerNative);
+    setSteerMode(steerNative ? 'steer' : 'after_turn');
+  }
   const [steerText, setSteerText] = useState('');
   const [steerImages, setSteerImages] = useState<LocalImage[]>([]);
   /** 非图片文档草稿（PDF / Office / 文本 / 代码）：与图片同生命周期（换道/成功清空）。 */
@@ -313,7 +569,8 @@ export default function RaceLaneSheet({
     setSteerSending(false);
     setSendingSteers([]);
     setEditingSteer(null);
-  }, [raceId, role]);
+    setSteerMode(steerNative ? 'steer' : 'after_turn');
+  }, [raceId, role]); // eslint-disable-line react-hooks/exhaustive-deps
   // 角色转停（冲线/失败/等待）立即收起输入器：不给已停的泳道留可发送的假入口。
   useEffect(() => {
     if (!canSteer) setSteerOpen(false);
@@ -338,6 +595,7 @@ export default function RaceLaneSheet({
   const dispatchSteerRpc = async ({
     text,
     roleAtSend,
+    mode,
     imagesPayload,
     attachmentsPayload,
     timeoutItems,
@@ -346,6 +604,7 @@ export default function RaceLaneSheet({
   }: {
     text: string;
     roleAtSend: RaceSteerableRole;
+    mode: RaceInterventionMode;
     imagesPayload?: Array<{ mime: string; dataBase64: string }>;
     attachmentsPayload?: ReturnType<typeof draftDocumentsToPayload>;
     timeoutItems: Array<LocalImage | DraftDocument>;
@@ -359,13 +618,14 @@ export default function RaceLaneSheet({
       { id: clientId, text, attachmentCount, createdAt: Date.now() },
     ]);
     try {
-      const ack = await client.call<{ delivery: 'steered' }>(
+      const ack = await client.call<{ delivery: RaceSteeringDelivery }>(
         'race.steer',
         {
           raceId,
           role: roleAtSend,
           text,
           clientId,
+          ...(mode !== 'steer' ? { mode } : {}),
           ...(fromSteerId ? { fromSteerId } : {}),
           ...(imagesPayload?.length ? { images: imagesPayload } : {}),
           // 文档走独立字段：服务端与 images 合并后统一校验落盘（兼容两代客户端）。
@@ -374,10 +634,15 @@ export default function RaceLaneSheet({
         // 超时随载荷体积缩放（图片 + 文档 + 文本，与发送类 RPC 同口径），基线 30s。
         sendTimeoutMs(timeoutItems, 30_000, text),
       );
-      if (ack?.delivery !== 'steered') throw new Error('race_steer_unsupported');
+      const delivery = ack?.delivery;
+      if (delivery !== 'steered' && delivery !== 'queued_after_turn' && delivery !== 'interrupted_and_sent') {
+        throw new Error('race_steer_unsupported');
+      }
       // 只通知当前仍在看的泳道；换道/离场后的迟到回执不得打断新泳道。
       if (steerGenRef.current === gen) {
-        showToast(t('raceLaneSteerSent', { role: t(MOBILE_ROLE_KEYS[roleAtSend]) }));
+        if (delivery === 'queued_after_turn') showToast(t('raceSteerQueuedSent'));
+        else if (delivery === 'interrupted_and_sent') showToast(t('raceSteerInterruptSent'));
+        else showToast(t('raceLaneSteerSent', { role: t(MOBILE_ROLE_KEYS[roleAtSend]) }));
       }
       void useRemoteStore.getState().refreshRaces?.();
       return steerGenRef.current === gen;
@@ -402,9 +667,7 @@ export default function RaceLaneSheet({
     }
   };
 
-  /** 发送补充指令（文本/图片/文档至少其一）。桌面 race.steer 仅在**引擎确认注入**后
-   *  回执成功；引擎不支持/当前不可引导/角色未运行一律 4xxx 抛错 —— 失败保留
-   *  草稿与附件并如实报错，不做「排队到下一条」假成功（执行/审计常常没有下一条）。 */
+  /** 发送补充指令（文本/图片/文档至少其一）。支持实时 steer / 本轮后追加 / 打断并发送。 */
   const submitSteer = async (): Promise<void> => {
     const text = steerText.trim();
     const roleAtSend = steerRole;
@@ -447,6 +710,7 @@ export default function RaceLaneSheet({
       const ok = await dispatchSteerRpc({
         text,
         roleAtSend,
+        mode: steerMode,
         imagesPayload: steerImages.length
           ? steerImages.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 }))
           : undefined,
@@ -478,6 +742,25 @@ export default function RaceLaneSheet({
     return res;
   };
 
+  const handlePromoteSteer = async (steerId: string): Promise<void> => {
+    if (!steerRole || !canSteer) return;
+    try {
+      const ack = await client.call<{ delivery: RaceSteeringDelivery }>('race.steer', {
+        raceId,
+        role: steerRole,
+        text: '',
+        mode: 'interrupt',
+        promoteSteerId: steerId,
+      });
+      if (ack?.delivery === 'interrupted_and_sent') {
+        showToast(t('raceSteerInterruptSent'));
+      }
+      void useRemoteStore.getState().refreshRaces?.();
+    } catch {
+      showToast(t('raceLaneSteerFailed', { role: t(MOBILE_ROLE_KEYS[steerRole]) }));
+    }
+  };
+
   const handleDismissSteer = async (steerId: string): Promise<void> => {
     if (!steerRole) return;
     await client.call<{ ok: boolean }>('race.dismissSteer', {
@@ -490,9 +773,18 @@ export default function RaceLaneSheet({
 
   const handleResendSteer = async (item: RacePendingSteer): Promise<void> => {
     if (!steerRole || !canSteer) return;
+    const mode: RaceInterventionMode =
+      item.mode === 'after_turn'
+        ? 'after_turn'
+        : item.mode === 'interrupt' && !steerNative
+          ? 'interrupt'
+          : steerNative
+            ? 'steer'
+            : 'after_turn';
     await dispatchSteerRpc({
       text: item.text,
       roleAtSend: steerRole,
+      mode,
       timeoutItems: [],
       fromSteerId: item.id,
       attachmentCount: item.attachmentCount,
@@ -505,6 +797,9 @@ export default function RaceLaneSheet({
     setSteerImages([]);
     setSteerDocs([]);
     setEditingSteer({ id: item.id, attachmentCount: item.attachmentCount });
+    if (item.mode === 'after_turn') setSteerMode('after_turn');
+    else if (item.mode === 'interrupt' && !steerNative) setSteerMode('interrupt');
+    else setSteerMode(steerNative ? 'steer' : 'after_turn');
     setSteerOpen(true);
   };
 
@@ -536,11 +831,12 @@ export default function RaceLaneSheet({
     [cfg?.engine, cfg?.modelId, showToast, state, awaiting, t],
   );
 
+  const displayStage = reviewStage ? (state === 'finished' ? 'done' : reviewStage) : (race?.stage ?? 'config');
   const displayStatus =
     shownRole && race
       ? resolveRaceRoleDisplayStatus({
           role: shownRole,
-          stage: race.stage,
+          stage: displayStage,
           repairRound: race.repairRound,
           status: state,
         })
@@ -594,40 +890,8 @@ export default function RaceLaneSheet({
               </div>
             </div>
             <div className="flex shrink-0 items-center gap-0.5">
-              {/* 单角色停止 / 重试 / 换角色：与顶栏「中止」解耦（只动当前角色）。
+              {/* 顺序统一：辅助/调整（补充指令、换角色）在前，启停控制（重试/单角色停止，与顶栏「中止」解耦）居后，关闭贴最右；
                   触屏无 hover → 常驻可见（契约 346），热区 28px。 */}
-              {canStopRole && (
-                <button
-                  type="button"
-                  disabled={roleBusy}
-                  onClick={() => void stopRoleTurn()}
-                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-err/10 active:text-err disabled:opacity-40"
-                  aria-label={t('raceStopRole')}
-                >
-                  <Square size={12} fill="currentColor" />
-                </button>
-              )}
-              {canRetryRole && (
-                <button
-                  type="button"
-                  disabled={roleBusy}
-                  onClick={() => void retryRoleTurn()}
-                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-40"
-                  aria-label={t('raceRetry')}
-                >
-                  <RotateCcw size={15} />
-                </button>
-              )}
-              {canTuneRole && onTune && role && (
-                <button
-                  type="button"
-                  onClick={() => onTune(role)}
-                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-                  aria-label={t('raceTuneAdjust')}
-                >
-                  <SlidersHorizontal size={15} />
-                </button>
-              )}
               {canSteer && (
                 <button
                   type="button"
@@ -649,6 +913,36 @@ export default function RaceLaneSheet({
                   )}
                 </button>
               )}
+              {canTuneRole && onTune && role && (
+                <button
+                  type="button"
+                  onClick={() => onTune(role)}
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+                  aria-label={t('raceTuneAdjust')}
+                >
+                  <SlidersHorizontal size={15} />
+                </button>
+              )}
+              {canRetryRole && (
+                <button
+                  type="button"
+                  disabled={roleBusy}
+                  onClick={() => void retryRoleTurn()}
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-40"
+                  aria-label={t('raceRetry')}
+                >
+                  <RotateCcw size={15} />
+                </button>
+              )}
+              {canStopRole && (
+                <StopRoleButton
+                  shape="rounded-full"
+                  iconSize={12}
+                  disabled={roleBusy}
+                  resetKey={`${raceId}:${role ?? ''}`}
+                  onConfirm={() => void stopRoleTurn()}
+                />
+              )}
               <button
                 type="button"
                 onClick={onClose}
@@ -664,15 +958,17 @@ export default function RaceLaneSheet({
               <span style={mobileMemberDotStyle(state === 'stopped' ? 'stopped' : 'waiting')} />
             )}
             <span style={{ color: stateColor, fontWeight: state === 'running' ? 500 : 400 }}>{stateText}</span>
-            <RaceRoleElapsed
-              raceId={race?.id ?? ''}
-              stage={race?.stage ?? 'config'}
-              role={shownRole}
-              view={view}
-              running={state === 'running'}
-              prefix="· "
-              className="text-[10.5px] leading-normal"
-            />
+            {(!readOnly || (!anchorMessageId && (!reviewStage || reviewStage === race?.stage))) && (
+              <RaceRoleElapsed
+                raceId={race?.id ?? ''}
+                stage={race?.stage ?? 'config'}
+                role={shownRole}
+                view={view}
+                running={state === 'running'}
+                prefix="· "
+                className="text-[10.5px] leading-normal"
+              />
+            )}
             {(view?.inputTokens != null || view?.outputTokens != null) && (
               <span className="ml-auto shrink-0 font-mono tabular-nums" style={{ color: 'var(--ink-faint)' }}>
                 ↑ {fmtTokens(view?.inputTokens)} · ↓ {fmtTokens(view?.outputTokens)}
@@ -680,138 +976,6 @@ export default function RaceLaneSheet({
             )}
           </div>
         </div>
-
-        {/* 人工补充指令输入器（执行者/审计员运行中）：钉在头部与消息流之间 ——
-            shrink-0 定高、消息流 min-h-0 flex-1 自适应收缩，不遮挡流内容。
-            与桌面 RaceLane 内嵌 steering 框同构：Enter 发送 / Shift+Enter 换行 /
-            Esc 收起；触屏不拦截 Enter（换行交给原生），发送只走发送钮。
-            图片附件沿用手机端统一选图闸口（仅图片、压缩、按本角色引擎的张数/体积上限）。 */}
-        {steerOpen && canSteer && (
-          <div className="shrink-0 px-4 pb-3 pt-0">
-            <textarea
-              value={steerText}
-              onChange={(e) => setSteerText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !TOUCH) {
-                  e.preventDefault();
-                  void submitSteer();
-                } else if (e.key === 'Escape') {
-                  setSteerOpen(false);
-                }
-              }}
-              placeholder={t('raceLaneSteerPlaceholder')}
-              rows={2}
-              autoFocus
-              enterKeyHint={TOUCH ? 'enter' : 'send'}
-              className="no-scrollbar max-h-[120px] min-h-[48px] w-full resize-none rounded-xl border border-line bg-bg-input px-3 py-2 text-[13px] leading-snug text-ink outline-none placeholder:text-ink-faint focus:border-accent"
-            />
-            {steerImages.length > 0 && (
-              <div className="mt-1.5 flex gap-1.5 overflow-x-auto py-0.5 no-scrollbar">
-                {steerImages.map((im) => (
-                  <div key={im.previewUrl} className="relative shrink-0 pt-1.5 pr-1.5">
-                    <img
-                      src={im.previewUrl}
-                      alt=""
-                      className="h-12 w-12 rounded-lg object-cover"
-                      style={{ border: '1px solid var(--line)' }}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => removeSteerImage(im.previewUrl)}
-                      className="absolute right-0 top-0 flex h-4 w-4 items-center justify-center rounded-full text-white shadow-sm transition active:scale-90"
-                      style={{ background: 'var(--err)' }}
-                      aria-label={t('raceLaneSteerRemoveImage')}
-                    >
-                      <X size={10} strokeWidth={2.5} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-            {steerDocs.length > 0 && (
-              <div className="mt-1.5 flex gap-1.5 overflow-x-auto py-0.5 no-scrollbar">
-                {steerDocs.map((doc) => (
-                  <AttachmentChip
-                    key={doc.key}
-                    name={doc.name}
-                    mime={doc.mime}
-                    size={doc.size}
-                    compact
-                    onRemove={() => setSteerDocs((prev) => prev.filter((item) => item.key !== doc.key))}
-                  />
-                ))}
-              </div>
-            )}
-            {hasKeptAttachments && (
-              <div className="mt-1.5 text-[11px]" style={{ color: 'var(--warn)' }}>
-                {t('raceSteerEditKeepAttachments', { n: editingSteer!.attachmentCount })}
-              </div>
-            )}
-            <div className="mt-1.5 flex items-center gap-2">
-              {/* 隐藏选择器统一走共享 HiddenAttachmentInput（契约 202：不再手写第二份
-                  屏幕外 input；相册/文件两通道同一派发纪律，契约 358）。 */}
-              <HiddenAttachmentInput
-                inputRef={steerFileRef}
-                accept="image/*"
-                onFiles={(files) => addImageFiles(files, steerImages, setSteerImages, showToast, {
-                  limit: steerImageLimit,
-                  byteLimit: MOBILE_IMAGE_BASE64_MAX,
-                })}
-              />
-              <HiddenAttachmentInput
-                inputRef={steerDocRef}
-                accept={DRAFT_DOCUMENT_ACCEPT}
-                onFiles={(files) =>
-                  addDocumentFiles(files, steerDocs, setSteerDocs, showToast, {
-                    imageTarget: {
-                      images: steerImages,
-                      setImages: setSteerImages,
-                      limit: steerImageLimit,
-                      byteLimit: MOBILE_IMAGE_BASE64_MAX,
-                    },
-                  })
-                }
-              />
-              <button
-                type="button"
-                onClick={() => triggerImagePicker(steerFileRef.current)}
-                className="flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] text-ink-faint transition active:bg-bg-hover active:text-ink"
-                style={{ borderColor: 'var(--line)' }}
-              >
-                <ImagePlus size={12} /> {t('addImage')}
-              </button>
-              <button
-                type="button"
-                onClick={() => triggerDocumentPicker(steerDocRef.current)}
-                className="flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11.5px] text-ink-faint transition active:bg-bg-hover active:text-ink"
-                style={{ borderColor: 'var(--line)' }}
-              >
-                <Paperclip size={12} /> {t('addFile')}
-              </button>
-              <div className="ml-auto flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setSteerOpen(false)}
-                  className="rounded-lg px-2.5 py-1 text-[11.5px] text-ink-faint transition active:scale-95 active:bg-bg-hover active:text-ink"
-                >
-                  {t('cancel')}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void submitSteer()}
-                  disabled={
-                    steerSending ||
-                    (!steerText.trim() && steerImages.length === 0 && steerDocs.length === 0 && !hasKeptAttachments)
-                  }
-                  className="flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1 text-[11.5px] font-semibold text-white transition active:scale-95 disabled:opacity-40"
-                >
-                  {steerSending && <BrandSpinner size={10} color="#fff" />}
-                  {t('send')}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
 
         {/* 泳道也渲染工具卡（StreamPane → RenderItemNode）：注入本角色会话 id 与
             **race 面的取回通道** —— 角色会话带 raceId，`session.messageBody` 的守卫会
@@ -841,7 +1005,7 @@ export default function RaceLaneSheet({
         <StreamPane
           items={items}
           ctx={ctx}
-          scrollKey={laneKey}
+          scrollKey={anchorMessageId ? `${laneKey}:${anchorMessageId}` : laneKey}
           hasOlder={hasOlder}
           loadingOlder={loadingOlder}
           onLoadOlder={handleLoadOlder}
@@ -913,14 +1077,55 @@ export default function RaceLaneSheet({
         </WorkflowTranscriptFetcherContext.Provider>
         </MessageBodyFetcherContext.Provider>
         </SessionIdContext.Provider>
-        <RaceSteerRail
-          pendingSteers={rolePendingSteers}
-          sendingSteers={sendingSteers}
-          onCancel={steerRole ? handleCancelSteer : undefined}
-          onResend={canSteer && steerRole ? handleResendSteer : undefined}
-          onEdit={canSteer && steerRole ? handleEditSteer : undefined}
-          onDismiss={steerRole ? handleDismissSteer : undefined}
-        />
+        {!readOnly && (
+          <RaceSteerRail
+            pendingSteers={rolePendingSteers}
+            sendingSteers={sendingSteers}
+            onCancel={steerRole ? handleCancelSteer : undefined}
+            onPromote={canSteer && steerRole ? handlePromoteSteer : undefined}
+            onResend={canSteer && steerRole ? handleResendSteer : undefined}
+            onEdit={canSteer && steerRole ? handleEditSteer : undefined}
+            onDismiss={steerRole ? handleDismissSteer : undefined}
+          />
+        )}
+        {canSteer && (
+          <RaceInterventionDock
+            open={steerOpen}
+            onOpenChange={setSteerOpen}
+            steerNative={steerNative}
+            mode={steerMode}
+            onModeChange={setSteerMode}
+            text={steerText}
+            onTextChange={setSteerText}
+            images={steerImages}
+            docs={steerDocs}
+            hasKeptAttachments={hasKeptAttachments}
+            keptAttachmentCount={editingSteer?.attachmentCount ?? 0}
+            sending={steerSending}
+            touch={TOUCH}
+            fileInputRef={steerFileRef}
+            docInputRef={steerDocRef}
+            onAddImages={(files) =>
+              addImageFiles(files, steerImages, setSteerImages, showToast, {
+                limit: steerImageLimit,
+                byteLimit: MOBILE_IMAGE_BASE64_MAX,
+              })
+            }
+            onRemoveImage={removeSteerImage}
+            onAddDocs={(files) =>
+              addDocumentFiles(files, steerDocs, setSteerDocs, showToast, {
+                imageTarget: {
+                  images: steerImages,
+                  setImages: setSteerImages,
+                  limit: steerImageLimit,
+                  byteLimit: MOBILE_IMAGE_BASE64_MAX,
+                },
+              })
+            }
+            onRemoveDoc={(key) => setSteerDocs((prev) => prev.filter((item) => item.key !== key))}
+            onSubmit={() => void submitSteer()}
+          />
+        )}
       </Sheet>
 
       {/* 等待审批直通应答（嵌套 Sheet 盖在执行过程之上；应答成功后 approval.resolved

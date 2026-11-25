@@ -546,4 +546,218 @@ describe('RaceLane · 泳道内容区底部留白', () => {
       expect.objectContaining({ clientId: expect.any(String), replaceSteerId: 's-ret' }),
     );
   });
+
+  it('泳道头按钮遵循「补充指令 → 调整角色 → 停止/重试 → 放大」统一顺序', async () => {
+    const isBefore = (a: Element | null, b: Element | null): boolean =>
+      Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="Codex"
+          sessionId="sess-builder"
+          running
+          onStop={() => undefined}
+          onTune={() => undefined}
+          onZoom={() => undefined}
+          sendSteering={vi.fn()}
+          fill
+        />,
+      );
+    });
+
+    const steerBtn = container.querySelector('button[aria-label="追加指令"]');
+    const tuneBtn = container.querySelector('button[aria-label="调整角色"]');
+    const stopBtn = container.querySelector('svg.lucide-square')?.closest('button') ?? null;
+    const zoomBtn = container.querySelector('button[aria-label="放大查看"]');
+    expect(isBefore(steerBtn, tuneBtn)).toBe(true);
+    expect(isBefore(tuneBtn, stopBtn)).toBe(true);
+    expect(isBefore(stopBtn, zoomBtn)).toBe(true);
+
+    useChatStore.setState((s) => ({
+      sessions: s.sessions.map((m) => ({ ...m, status: 'idle' as const })),
+    }));
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="Codex"
+          sessionId="sess-builder"
+          running={false}
+          finished={false}
+          onRetry={() => undefined}
+          onTune={() => undefined}
+          onZoom={() => undefined}
+          fill
+        />,
+      );
+    });
+
+    const stoppedTune = container.querySelector('button[aria-label="调整角色"]');
+    const retryBtn = container.querySelector('svg.lucide-rotate-ccw')?.closest('button') ?? null;
+    const stoppedZoom = container.querySelector('button[aria-label="放大查看"]');
+    expect(isBefore(stoppedTune, retryBtn)).toBe(true);
+    expect(isBefore(retryBtn, stoppedZoom)).toBe(true);
+  });
+
+  it('泳道停止按钮（如执行者）：首次点击仅进入 3 秒原地确认态，再次点击才触发 onStop；超时或切会话自动复位', async () => {
+    vi.useFakeTimers();
+    const onStop = vi.fn();
+    const root = createRoot(container);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="Kimi · k3.1-pro"
+          sessionId="sess-builder"
+          running
+          onStop={onStop}
+          stopTitle="中止执行者当前回合"
+          fill
+        />,
+      );
+    });
+
+    const stopBtn = container.querySelector('svg.lucide-square')?.closest('button') as HTMLButtonElement | null;
+    expect(stopBtn).not.toBeNull();
+    expect(stopBtn?.textContent).not.toContain('确认停止？');
+    expect(stopBtn?.getAttribute('aria-label')).toBe('中止执行者当前回合');
+
+    // 首次点击：仅原地武装，不触发 onStop
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(onStop).not.toHaveBeenCalled();
+    expect(stopBtn?.textContent).toContain('确认停止？');
+    expect(stopBtn?.getAttribute('aria-label')).toBe('再次点击确认停止当前回合');
+
+    // 超过 3 秒未确认：自动复位为图标，未触发 onStop
+    await act(async () => {
+      vi.advanceTimersByTime(3100);
+    });
+    expect(onStop).not.toHaveBeenCalled();
+    expect(stopBtn?.textContent).not.toContain('确认停止？');
+    expect(stopBtn?.getAttribute('aria-label')).toBe('中止执行者当前回合');
+
+    // 再次武装后切会话：武装态自动清空，不沿用到新会话
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(stopBtn?.textContent).toContain('确认停止？');
+
+    useChatStore.setState((s) => ({
+      sessions: [
+        ...s.sessions,
+        { id: 'sess-builder-2', engine: 'codex', title: '执行者2', cwd: 'C:/work', chatMode: 'work', modelId: 'gpt-5', permissionMode: 'default', planMode: false, status: 'running', createdAt: 2, updatedAt: 2, pinned: false },
+      ],
+      ui: {
+        ...s.ui,
+        'sess-builder-2': {
+          hydrated: true,
+          messages: [],
+          models: { current: 'gpt-5', available: ['gpt-5'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          commands: [],
+        },
+      },
+    }));
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="Codex · gpt-5"
+          sessionId="sess-builder-2"
+          running
+          onStop={onStop}
+          stopTitle="中止执行者当前回合"
+          fill
+        />,
+      );
+    });
+    expect(stopBtn?.textContent).not.toContain('确认停止？');
+    expect(onStop).not.toHaveBeenCalled();
+
+    // 完整二段确认：首次点击武装 → 3 秒内二次点击触发 onStop
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(stopBtn?.textContent).toContain('确认停止？');
+    await act(async () => {
+      stopBtn!.click();
+    });
+    expect(onStop).toHaveBeenCalledTimes(1);
+    expect(stopBtn?.textContent).not.toContain('确认停止？');
+  });
+
+  it('底部一体式介入坞：支持点击底部收起条展开、切换「本轮后追加」、不支持 steer 引擎默认安全排队且队列支持「立即打断执行」', async () => {
+    useToastStore.getState().dismiss();
+    const sendMock = vi.fn(async (_text, _atts, opts) => ({
+      delivery: opts?.mode === 'after_turn' ? ('queued_after_turn' as const) : opts?.mode === 'interrupt' ? ('interrupted_and_sent' as const) : ('steered' as const),
+    }));
+    const queuedItem: RacePendingSteer = {
+      id: 'q-1',
+      sessionId: 'sess-builder',
+      text: '补上超时边界单测',
+      attachmentCount: 0,
+      createdAt: 1,
+      status: 'queued_after_turn',
+      mode: 'after_turn',
+      confirmable: true,
+      cancellable: true,
+    };
+
+    const root = createRoot(container);
+    roots.push(root);
+    // 1) 不支持原生 steer 的引擎（steerNative=false）：底部默认微标为「本轮后追加」，队列项支持一键提速「立即打断执行」
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="Antigravity · gemini"
+          sessionId="sess-builder"
+          running
+          steerNative={false}
+          sendSteering={sendMock}
+          pendingSteers={[queuedItem]}
+          onCancelSteering={vi.fn(async () => 'cancelled' as const)}
+          fill
+        />,
+      );
+    });
+
+    const trigger = container.querySelector('[data-race-steer-dock-trigger]') as HTMLButtonElement | null;
+    expect(trigger).not.toBeNull();
+    expect(trigger?.textContent).toContain('本轮后追加');
+
+    // 单条 queued_after_turn 胶囊直接展示（无多余折叠头），带「立即打断执行」按钮
+    const promoteBtn = container.querySelector('[data-race-steer-item="q-1"] button[aria-label="立即打断执行"]') as HTMLButtonElement | null;
+    expect(promoteBtn).not.toBeNull();
+    await act(async () => {
+      promoteBtn!.click();
+      await Promise.resolve();
+    });
+    expect(sendMock).toHaveBeenLastCalledWith('', undefined, { mode: 'interrupt', promoteSteerId: 'q-1' });
+
+    // 点击底部收起条原地展开介入坞：默认选中 after_turn，可切换到 interrupt 警示态
+    await act(async () => {
+      trigger!.click();
+    });
+    const afterRadio = container.querySelector('[data-steer-mode="after_turn"]') as HTMLButtonElement | null;
+    const interruptRadio = container.querySelector('[data-steer-mode="interrupt"]') as HTMLButtonElement | null;
+    expect(afterRadio?.getAttribute('aria-checked')).toBe('true');
+    expect(interruptRadio?.getAttribute('aria-checked')).toBe('false');
+
+    await act(async () => {
+      interruptRadio!.click();
+    });
+    expect(interruptRadio?.getAttribute('aria-checked')).toBe('true');
+    const ta = container.querySelector('textarea') as HTMLTextAreaElement | null;
+    expect(ta?.getAttribute('placeholder')).toContain('中止当前步骤');
+  });
 });

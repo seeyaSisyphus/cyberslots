@@ -4,7 +4,7 @@
  * 收敛后角色会话仍是普通 session，可在侧栏继续使用（毕业机制）。
  */
 
-import { ArrowLeft, ArrowUpRight, CircleAlert, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, SlidersHorizontal, Square, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, CircleAlert, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useCallback, useEffect, useState } from 'react';
 
@@ -50,6 +50,7 @@ import RoleTuneDialog from './RoleTuneDialog';
 
 export { LaneZoom };
 import { SpanElapsed, StageElapsed } from './StageElapsed';
+import RaceStopButton from './RaceStopButton';
 import TuneEntryButton from './TuneEntryButton';
 import { useEscClose } from '../../hooks/useEscClose';
 
@@ -702,7 +703,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
   // 稳定身份：赛马流每拍重渲染，内联箭头会让 RaceLane 每次拿到新回调（钩子/记忆化
   // 依赖它的实现会跟着每拍失效）。依赖只取原子量，身份跨流式更新不变。
   const sendAuditorSteering = useCallback(
-    (text: string, attachments?: string[], opts?: { clientId?: string; replaceSteerId?: string }) =>
+    (text: string, attachments?: string[], opts?: import('@shared/race').RaceSendSteeringOptions) =>
       window.cyberslots.raceSendSteering(race.id, auditorSessionId!, text, attachments, opts),
     [race.id, auditorSessionId],
   );
@@ -820,62 +821,11 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
                   <BrandSpinner size={11} color="var(--accent)" />
                   <span>{auditorRunningLabel}</span>
                   <StageElapsed race={race} stage="auditing" />
-                  {auditorSessionId && (
-                    <Tip content={auditorCancelling ? t('stopping') : t('raceLaneStopTitle')}>
-                      <button
-                        disabled={auditorCancelling}
-                        onClick={() => void useChatStore.getState().cancelSession(auditorSessionId)}
-                        className="ml-0.5 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
-                      >
-                        {auditorCancelling ? (
-                          <BrandSpinner size={11} color="var(--accent)" />
-                        ) : (
-                          <Square size={10} fill="currentColor" />
-                        )}
-                      </button>
-                    </Tip>
-                  )}
-                  {/* 审计进行中 💬 人工补充指令入口（输入框在下方泳道内嵌展开）。
-                      打断态下严禁开放 steer 入口（与 BuilderSection / 手机端同口径，契约 422）。 */}
-                  {auditorActions?.showSteer && (
-                    <Tip content={t('raceQuickQuestion')}>
-                      <button
-                        onClick={() => setAuditorSteeringOpen((v) => !v)}
-                        aria-label={t('raceSteeringLabel')}
-                        aria-expanded={auditorSteeringOpen}
-                        className={`ml-0.5 inline-flex items-center gap-1 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-accent ${
-                          auditorSteeringOpen ? 'text-accent' : ''
-                        }`}
-                      >
-                        <MessageCircle size={12} />
-                        {auditorSteerCount > 0 && (
-                          <span
-                            className={`rounded-full px-1 text-[9.5px] font-semibold leading-[14px] ${
-                              auditorSteerReturned ? 'bg-warn/20 text-warn' : 'bg-accent-soft text-accent'
-                            }`}
-                          >
-                            {auditorSteerCount}
-                          </span>
-                        )}
-                      </button>
-                    </Tip>
-                  )}
                 </>
               ) : auditorStopped ? (
                 <>
                   <span className="font-medium text-warn">{t('raceLaneStopped')}</span>
                   <StageElapsed race={race} stage="auditing" />
-                  {/* 重试必须走编排器的「重试当前阶段」：审计员停摆 = 整个阶段链已死
-                      （safe() 已落 interrupted/error，顶部横幅带同一入口）。直接给会话
-                      发「继续」是**假修复** —— 阶段链不会因此复活，审计产物也没人收。 */}
-                  <Tip content={t('raceRetryStage')}>
-                    <button
-                      onClick={() => void useRaceStore.getState().resumeRaceById(race.id)}
-                      className="ml-0.5 flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-                    >
-                      <RotateCcw size={10} /> {t('raceRetry')}
-                    </button>
-                  </Tip>
                 </>
               ) : (
                 <>
@@ -913,11 +863,57 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
               )}
             </span>
           )}
+          {/* 按钮顺序统一：辅助/配置（追加指令、调整角色）在前，启停控制（停止/重试）居后，放大视图收口最右。
+              审计进行中 💬 人工补充指令入口（打断态下严禁开放 steer 入口，契约 422）。 */}
+          {!review && race.stage === 'auditing' && auditorBusy && auditorActions?.showSteer && (
+            <Tip content={t('raceQuickQuestion')}>
+              <button
+                onClick={() => setAuditorSteeringOpen((v) => !v)}
+                aria-label={t('raceSteeringLabel')}
+                aria-expanded={auditorSteeringOpen}
+                className={`inline-flex items-center gap-1 rounded-md p-1 transition hover:bg-bg-hover hover:text-accent ${
+                  auditorSteeringOpen ? 'text-accent' : 'text-ink-faint'
+                }`}
+              >
+                <MessageCircle size={12} />
+                {auditorSteerCount > 0 && (
+                  <span
+                    className={`rounded-full px-1 text-[9.5px] font-semibold leading-[14px] ${
+                      auditorSteerReturned ? 'bg-warn/20 text-warn' : 'bg-accent-soft text-accent'
+                    }`}
+                  >
+                    {auditorSteerCount}
+                  </span>
+                )}
+              </button>
+            </Tip>
+          )}
           {/* 审计角色调整（审计/修复环节，健康运行中也可用）：保存即停旧回合、
               按新配置重跑审计 —— 审计员卡住/跑偏时不必等报错横幅。打断态由页面级
               横幅独占入口（契约 352），此处让位。 */}
           {!review && auditorActions?.showTune && (
             <TuneEntryButton onClick={openTune} variant="icon" />
+          )}
+          {!review && race.stage === 'auditing' && auditorBusy && auditorSessionId && (
+            <RaceStopButton
+              title={t('raceStopAuditorTitle')}
+              busy={auditorCancelling}
+              resetKey={auditorSessionId}
+              onConfirm={() => void useChatStore.getState().cancelSession(auditorSessionId)}
+            />
+          )}
+          {!review && race.stage === 'auditing' && !auditorBusy && auditorStopped && (
+            /* 重试必须走编排器的「重试当前阶段」：审计员停摆 = 整个阶段链已死
+               （safe() 已落 interrupted/error，顶部横幅带同一入口）。直接给会话
+               发「继续」是**假修复** —— 阶段链不会因此复活，审计产物也没人收。 */
+            <Tip content={t('raceRetryStage')}>
+              <button
+                onClick={() => void useRaceStore.getState().resumeRaceById(race.id)}
+                className="flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              >
+                <RotateCcw size={10} /> {t('raceRetry')}
+              </button>
+            </Tip>
           )}
           {zoomable && (
             <Tip content={t('raceZoom')}>
@@ -965,6 +961,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
               steeringOpen={auditorSteeringOpen}
               onSteeringOpenChange={setAuditorSteeringOpen}
               sendSteering={auditorActions?.showSteer ? sendAuditorSteering : undefined}
+              steerNative={auditorRoleView?.steerNative}
               pendingSteers={auditorPendingSteers}
               onCancelSteering={cancelAuditorSteering}
               onDismissSteering={dismissAuditorSteering}
@@ -1054,7 +1051,7 @@ export function BuilderSection({ race, review = false, hideAudit = false }: { ra
   const builderSessionId = race.sessions.builder;
   // 稳定身份：赛马流每拍重渲染，内联箭头会让 RaceLane 每次拿到新回调（同 AuditCard）。
   const sendBuilderSteering = useCallback(
-    (text: string, attachments?: string[], opts?: { clientId?: string; replaceSteerId?: string }) =>
+    (text: string, attachments?: string[], opts?: import('@shared/race').RaceSendSteeringOptions) =>
       window.cyberslots.raceSendSteering(race.id, builderSessionId!, text, attachments, opts),
     [race.id, builderSessionId],
   );
@@ -1119,9 +1116,11 @@ export function BuilderSection({ race, review = false, hideAudit = false }: { ra
       onStop={
         race.sessions.builder ? () => void useChatStore.getState().cancelSession(race.sessions.builder!) : undefined
       }
+      stopTitle={t('raceStopBuilderTitle')}
       onTune={showTune ? openTune : undefined}
       onZoom={() => setZoomed(true)}
       sendSteering={!review && builderActions?.showSteer ? sendBuilderSteering : undefined}
+      steerNative={race.roleViews.builder?.steerNative}
       pendingSteers={review ? undefined : race.roleViews.builder?.pendingSteers}
       onCancelSteering={cancelBuilderSteering}
       onDismissSteering={dismissBuilderSteering}

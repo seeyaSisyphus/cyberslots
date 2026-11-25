@@ -4,9 +4,9 @@
  * thinking 动效与折叠、shell/explore 分组进行中展开·结束自动折叠、
  * 活动指示器等交互与主对话完全一致，主区逻辑演进时泳道自动同步。
  */
-import { GitFork, ImagePlus, Maximize2, MessageCircle, RotateCcw, Square } from 'lucide-react';
+import { GitFork, Maximize2, MessageCircle, RotateCcw } from 'lucide-react';
 import { Tip } from '../Tip';
-import { type ChangeEvent, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useState } from 'react';
 
 import { BrandHero, BrandSpinner } from '../brand';
 
@@ -18,17 +18,23 @@ import { usePasteImages } from '../../hooks/usePasteImages';
 import { useSendKeyHandler } from '../../hooks/useSendKeyHandler';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
 import EliminateButton from './EliminateButton';
+import RaceStopButton from './RaceStopButton';
 import TuneEntryButton from './TuneEntryButton';
-import { IconButton } from '../IconButton';
 import MessageList from '../MessageList';
-import { PastedImageTray } from '../PastedImageTray';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
 import { findRaceRoleViewBySession, resolveRoleLaneElapsedMs } from '@shared/raceViewModel';
-import type { RacePendingSteer } from '@shared/race';
+import {
+  raceRoleSupportsNativeSteer,
+  type RaceInterventionMode,
+  type RacePendingSteer,
+  type RaceSendSteeringOptions,
+  type RaceSteeringDelivery,
+} from '@shared/race';
 import type { SteerCancelResult } from '@shared/types';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
+import RaceInterventionDock from './RaceInterventionDock';
 import RaceSteerRail, { type SendingSteerItem } from './RaceSteerRail';
 
 /** 无消息时的稳定空数组：选择器每次返回新 [] 会让 hook 的 items 依赖抖动。 */
@@ -55,6 +61,7 @@ export default function RaceLane({
   fill = false,
   badge,
   onStop,
+  stopTitle,
   onRetry,
   onEliminate,
   /** 提供则在头部显示 ⚙ 调整角色（引擎/模型/思考档；保存即停当前回合并按新配置重跑）。 */
@@ -66,6 +73,7 @@ export default function RaceLane({
   steeringOpen,
   onSteeringOpenChange,
   sendSteering,
+  steerNative: steerNativeProp,
   pendingSteers,
   onCancelSteering,
   onDismissSteering,
@@ -87,8 +95,10 @@ export default function RaceLane({
   fill?: boolean;
   /** 头像字符（缺省取标题末字：选手 A→A；中文角色名需显式指定）。 */
   badge?: string;
-  /** 提供则在进行中时显示 ■ 单选手中止按钮（中止后可重试该阶段）。 */
+  /** 提供则在进行中时显示 ■ 单角色停止按钮（二段原地确认，停止后可重试该阶段）。 */
   onStop?: () => void;
+  /** 停止按钮的提示文案（缺省为选手口径 raceLaneStopTitle）。 */
+  stopTitle?: string;
   /** 提供则在「已停止」态显示 ↻ 单选手重试按钮（只重跑本选手）。 */
   onRetry?: () => void;
   /** 提供则显示 ✂ 剔除按钮（二段确认；仅三人以上在场时由父层传入）。 */
@@ -108,14 +118,15 @@ export default function RaceLane({
   /** 受控展开态变更回调（缺省 = RaceLane 内部自管）。显式布尔而非 toggle：
    *  发送成功/取消的闭合动作必须幂等，不依赖调用时序。 */
   onSteeringOpenChange?: (open: boolean) => void;
-  /** 提供则在运行中显示 💬 追加指令入口；走 steer 通道即时发送（可带图片附件）。
-   *  引擎/环节不受理时 Promise reject（不静默排队）—— UI 据此如实报失败并保留草稿。 */
+  /** 提供则在运行中显示底部介入坞与 💬 快捷切换；支持立即插话 / 本轮后追加 / 打断并发送。 */
   sendSteering?: (
     text: string,
     attachments?: string[],
-    opts?: { clientId?: string; replaceSteerId?: string },
-  ) => Promise<{ delivery: 'steered' }>;
-  /** 待读取 / 已退回的追加指令列表（主进程瞬态投影）。 */
+    opts?: RaceSendSteeringOptions,
+  ) => Promise<{ delivery: RaceSteeringDelivery }>;
+  /** 当前角色是否支持原生回合内 steer（缺省按会话能力/引擎矩阵推断）。 */
+  steerNative?: boolean;
+  /** 待读取 / 待追加 / 已退回的追加指令列表（主进程瞬态投影）。 */
   pendingSteers?: RacePendingSteer[];
   /** 撤回一条已受理待读取指令。 */
   onCancelSteering?: (steerId: string) => Promise<SteerCancelResult>;
@@ -245,25 +256,30 @@ export default function RaceLane({
   const toneText = tone === 'neutral' ? 'text-ink-soft' : 'text-accent';
   const toneBorder = tone === 'neutral' ? 'border-line' : 'border-accent';
 
-  // 追加指令内嵌输入框：父层没给 onSteeringOpenChange 时自管展开态（普通泳道头部 💬）；
-  // 父层给了（如审计卡 hideHeader 把按钮挂卡头）则以父层为准。
+  // 底部一体式介入坞展开态：父层没给 onSteeringOpenChange 时自管；给了则以父层为准。
   const [steeringOpenInner, setSteeringOpenInner] = useState(false);
   const [steeringText, setSteeringText] = useState('');
   const [steeringSending, setSteeringSending] = useState(false);
   const [sendingSteers, setSendingSteers] = useState<SendingSteerItem[]>([]);
   const [replacingSteerId, setReplacingSteerId] = useState<string | null>(null);
+  const effectiveSteerNative =
+    steerNativeProp ??
+    roleView?.steerNative ??
+    raceRoleSupportsNativeSteer(meta?.engine, meta?.capabilities?.steer);
+  const defaultMode: RaceInterventionMode = effectiveSteerNative ? 'steer' : 'after_turn';
+  const [interventionMode, setInterventionMode] = useState<RaceInterventionMode>(defaultMode);
+  const [prevSteerNative, setPrevSteerNative] = useState(effectiveSteerNative);
+  if (prevSteerNative !== effectiveSteerNative) {
+    setPrevSteerNative(effectiveSteerNative);
+    setInterventionMode(effectiveSteerNative ? 'steer' : 'after_turn');
+  }
   const images = usePasteImages({
     onFileError: () => showToast({ message: t('raceSteeringImageFailed'), kind: 'error' }),
   });
-  const attachInputRef = useRef<HTMLInputElement>(null);
   const setSteeringOpen = (open: boolean): void => {
     if (onSteeringOpenChange) onSteeringOpenChange(open);
     else setSteeringOpenInner(open);
   };
-  // 只有「运行中 + 有会话 + 有 steer 通道」才可发指令：停摆/冲线后不该挂着可编辑
-  // 输入框。渲染期同步收起本地展开态 —— 不放进 effect 反向调父层回调（那等于在父层
-  // 渲染里 setState，且回调身份每拍变化会让 effect 反复跑）；受控方的展开态由父层按
-  // 同样的「停摆即收起」规则自行复位（见 AuditCard）。
   const steerable = showBusy && !!sessionId && !!sendSteering;
   const [prevSteerable, setPrevSteerable] = useState(steerable);
   if (prevSteerable !== steerable) {
@@ -280,10 +296,11 @@ export default function RaceLane({
   const dispatchSteering = async (
     text: string,
     attachmentPaths: string[],
-    replaceSteerId?: string,
+    opts: { replaceSteerId?: string; mode?: RaceInterventionMode } = {},
   ): Promise<boolean> => {
     if (!sendSteering) return false;
     const clientId = makeSteerId();
+    const mode = opts.mode ?? interventionMode;
     setSendingSteers((prev) => [
       ...prev,
       { id: clientId, text, attachmentCount: attachmentPaths.length, createdAt: Date.now() },
@@ -291,14 +308,23 @@ export default function RaceLane({
     try {
       const ack = await sendSteering(text, attachmentPaths.length ? attachmentPaths : undefined, {
         clientId,
-        ...(replaceSteerId ? { replaceSteerId } : {}),
+        ...(opts.replaceSteerId ? { replaceSteerId: opts.replaceSteerId } : {}),
+        ...(mode !== 'steer' ? { mode } : {}),
       });
-      // 只有真实 steer 受理才算成功（resolve 但无投递标记 = 异常通道，报失败不装成功）。
-      if (ack?.delivery !== 'steered') throw new Error('steer_not_acknowledged');
-      showToast({ message: t('raceSteeringSent'), kind: 'success' });
-      return true;
+      if (ack?.delivery === 'steered') {
+        showToast({ message: t('raceSteeringSent'), kind: 'success' });
+        return true;
+      }
+      if (ack?.delivery === 'queued_after_turn') {
+        showToast({ message: t('raceSteerQueuedSent'), kind: 'success' });
+        return true;
+      }
+      if (ack?.delivery === 'interrupted_and_sent') {
+        showToast({ message: t('raceSteerInterruptSent'), kind: 'success' });
+        return true;
+      }
+      throw new Error('steer_not_acknowledged');
     } catch {
-      // 失败不清草稿、不 clear 图片（预览 objectURL 一并保留）：原样可重试。
       showToast({ message: t('raceSteeringFailed'), kind: 'error', duration: 5000 });
       return false;
     } finally {
@@ -306,19 +332,30 @@ export default function RaceLane({
     }
   };
 
+  const promoteSteering = async (steerId: string): Promise<void> => {
+    if (!steerable || !sendSteering) return;
+    try {
+      const ack = await sendSteering('', undefined, { mode: 'interrupt', promoteSteerId: steerId });
+      if (ack?.delivery === 'interrupted_and_sent') {
+        showToast({ message: t('raceSteerInterruptSent'), kind: 'success' });
+      }
+    } catch {
+      showToast({ message: t('raceSteeringFailed'), kind: 'error', duration: 5000 });
+    }
+  };
+
   const submitSteering = async (): Promise<void> => {
     const text = steeringText.trim();
     const paths = images.paths;
-    // 上传在途时禁发：刚落盘的图还没进 paths，此刻发会静默漏附件。
     if (!sendSteering || steeringSending || images.saving) return;
-    if (!text && !paths.length) return; // 文字与图片至少有一项
+    if (!text && !paths.length) return;
     const effectiveReplaceId =
       replacingSteerId && pendingSteers?.some((s) => s.id === replacingSteerId && s.status === 'returned')
         ? replacingSteerId
         : undefined;
     setSteeringSending(true);
     try {
-      const ok = await dispatchSteering(text, paths, effectiveReplaceId);
+      const ok = await dispatchSteering(text, paths, { replaceSteerId: effectiveReplaceId, mode: interventionMode });
       if (ok) {
         setSteeringText('');
         images.clear();
@@ -332,7 +369,18 @@ export default function RaceLane({
 
   const resendSteering = async (item: RacePendingSteer): Promise<void> => {
     if (!steerable || !sendSteering) return;
-    await dispatchSteering(item.text, item.attachments?.length ? item.attachments : [], item.id);
+    const mode: RaceInterventionMode =
+      item.mode === 'after_turn'
+        ? 'after_turn'
+        : item.mode === 'interrupt' && !effectiveSteerNative
+          ? 'interrupt'
+          : effectiveSteerNative
+            ? 'steer'
+            : 'after_turn';
+    await dispatchSteering(item.text, item.attachments?.length ? item.attachments : [], {
+      replaceSteerId: item.id,
+      mode,
+    });
   };
 
   const editSteering = (item: RacePendingSteer): void => {
@@ -341,6 +389,9 @@ export default function RaceLane({
     images.clear();
     if (item.attachments?.length) images.restorePaths(item.attachments);
     setReplacingSteerId(item.id);
+    if (item.mode === 'after_turn') setInterventionMode('after_turn');
+    else if (item.mode === 'interrupt' && !effectiveSteerNative) setInterventionMode('interrupt');
+    else setInterventionMode(effectiveSteerNative ? 'steer' : 'after_turn');
     setSteeringOpen(true);
   };
 
@@ -348,11 +399,6 @@ export default function RaceLane({
   const inFlightSendingCount = sendingSteers.filter((s) => !persistedIds.has(s.id)).length;
   const railSteerCount = (pendingSteers?.length ?? 0) + inFlightSendingCount;
   const railHasReturned = Boolean(pendingSteers?.some((s) => s.status === 'returned'));
-  const pickImageFiles = (e: ChangeEvent<HTMLInputElement>): void => {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = ''; // 清值：同一张图连选两次也要触发 change
-    if (files.length) images.addFiles(files);
-  };
 
   // 流式期间贴底自动滚动；用户上翻离底后不打扰（与 SideChatPanel 同策略）。
   // 实现下沉到共享件 useStickToBottom（桌面唯一真源，含「输入层立即打断 + 位置归属
@@ -395,61 +441,56 @@ export default function RaceLane({
                 {elapsedMs !== undefined && (
                   <span className="tabular-nums">· {fmtElapsed(elapsedMs)}</span>
                 )}
-                {onStop && sessionId && (
-                  <Tip content={cancelling ? t('stopping') : t('raceLaneStopTitle')}>
-                    <button
-                      disabled={cancelling}
-                      onClick={onStop}
-                      className="ml-1 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
-                    >
-                      {cancelling ? <BrandSpinner size={11} color="var(--accent)" /> : <Square size={10} fill="currentColor" />}
-                    </button>
-                  </Tip>
-                )}
-                {/* 💬 追加指令：运行中且父层提供了 sendSteering 通道时显示。
-                    展开后输入框内嵌在泳道内容区顶部（见下方 steeringShown 分支）。 */}
-                {steerable && (
-                  <Tip content={t('raceQuickQuestion')}>
-                    <button
-                      onClick={() => setSteeringOpen(!steeringShown)}
-                      aria-label={t('raceSteeringLabel')}
-                      aria-expanded={steeringShown}
-                      className={`ml-1 inline-flex items-center gap-1 rounded-md p-1 transition hover:bg-bg-hover hover:text-accent ${
-                        steeringShown ? 'text-accent' : 'text-ink-faint'
-                      }`}
-                    >
-                      <MessageCircle size={12} />
-                      {railSteerCount > 0 && (
-                        <span
-                          className={`rounded-full px-1 text-[9.5px] font-semibold leading-[14px] ${
-                            railHasReturned ? 'bg-warn/20 text-warn' : 'bg-accent-soft text-accent'
-                          }`}
-                        >
-                          {railSteerCount}
-                        </span>
-                      )}
-                    </button>
-                  </Tip>
-                )}
               </>
             ) : (
-              <>
-                <span className="font-medium text-warn">{t('raceLaneStopped')}</span>
-                {onRetry && sessionId && (
-                  <Tip content={t('raceLaneRetryTitle')}>
-                    <button
-                      onClick={onRetry}
-                      className="ml-0.5 flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              <span className="font-medium text-warn">{t('raceLaneStopped')}</span>
+            )}
+            {/* 按钮顺序统一：辅助/配置（追加指令、外跳/重选策略、剔除、调整角色）在前，
+                启停控制（停止/重试）居后，放大视图收口最右（与顶栏「调整→中止」一致）。 */}
+            {!done && steerable && (
+              <Tip content={t('raceQuickQuestion')}>
+                <button
+                  onClick={() => setSteeringOpen(!steeringShown)}
+                  aria-label={t('raceSteeringLabel')}
+                  aria-expanded={steeringShown}
+                  className={`inline-flex items-center gap-1 rounded-md p-1 transition hover:bg-bg-hover hover:text-accent ${
+                    steeringShown ? 'text-accent' : 'text-ink-faint'
+                  }`}
+                >
+                  <MessageCircle size={12} />
+                  {railSteerCount > 0 && (
+                    <span
+                      className={`rounded-full px-1 text-[9.5px] font-semibold leading-[14px] ${
+                        railHasReturned ? 'bg-warn/20 text-warn' : 'bg-accent-soft text-accent'
+                      }`}
                     >
-                      <RotateCcw size={10} /> {t('raceRetry')}
-                    </button>
-                  </Tip>
-                )}
-              </>
+                      {railSteerCount}
+                    </span>
+                  )}
+                </button>
+              </Tip>
             )}
             {headerExtra}
             {onEliminate && <EliminateButton label={title} onConfirm={onEliminate} />}
             {onTune && <TuneEntryButton onClick={onTune} variant="icon" />}
+            {!done && showBusy && onStop && sessionId && (
+              <RaceStopButton
+                title={stopTitle ?? t('raceLaneStopTitle')}
+                busy={cancelling}
+                resetKey={sessionId}
+                onConfirm={onStop}
+              />
+            )}
+            {!done && !showBusy && onRetry && sessionId && (
+              <Tip content={t('raceLaneRetryTitle')}>
+                <button
+                  onClick={onRetry}
+                  className="flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <RotateCcw size={10} /> {t('raceRetry')}
+                </button>
+              </Tip>
+            )}
             {onZoom && (
               <Tip content={t('raceZoom')}>
                 <button
@@ -494,74 +535,6 @@ export default function RaceLane({
           </div>
         </div>
       )}
-      {/* 追加指令内嵌输入框（展开态）：钉在滚动区上方，与审批直通卡同层 ——
-          泳道无消息（等待输出）时也能发指令。submit 走父层 sendSteering → steer 通道，
-          可带图片附件（粘贴或选择图片，attachmentSaveTemp 落盘后随指令发送）。
-          Enter 发送 / Shift+Enter 换行；Esc 收起（草稿与图片保留）。 */}
-      {steeringShown && (
-        <div
-          role="group"
-          aria-label={t('raceSteeringLabel')}
-          className="mx-1 mb-1.5 shrink-0 rounded-lg border border-accent/40 bg-bg-input p-2"
-        >
-          <textarea
-            value={steeringText}
-            onChange={(e) => setSteeringText(e.target.value)}
-            onPaste={images.paste}
-            placeholder={t('raceSteeringPlaceholder')}
-            aria-label={t('raceSteeringLabel')}
-            className="w-full resize-none rounded-md border border-line bg-bg px-2.5 py-1.5 text-[12.5px] leading-snug outline-none placeholder:text-ink-faint focus:border-accent"
-            rows={2}
-            // eslint-disable-next-line jsx-a11y/no-autofocus
-            autoFocus
-            onKeyDown={onSteeringKeyDown}
-          />
-          <PastedImageTray
-            images={images.images}
-            onRemove={images.remove}
-            removeLabel={t('raceSteerRemoveImage')}
-            className="mt-1.5"
-          />
-          <div className="mt-1.5 flex items-center gap-1.5">
-            <input
-              ref={attachInputRef}
-              type="file"
-              accept="image/*"
-              multiple
-              className="hidden"
-              onChange={pickImageFiles}
-            />
-            <IconButton
-              label={t('addImage')}
-              onClick={() => attachInputRef.current?.click()}
-              disabled={steeringSending}
-            >
-              <ImagePlus size={14} />
-            </IconButton>
-            {images.saving && (
-              <span className="flex items-center gap-1 text-[11px] text-ink-faint">
-                <BrandSpinner size={10} color="var(--accent)" /> {t('raceSteeringUploading')}
-              </span>
-            )}
-            <div className="ml-auto flex items-center gap-2">
-              <button
-                onClick={() => setSteeringOpen(false)}
-                className="rounded-md px-2.5 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-              >
-                {t('cancel')}
-              </button>
-              <button
-                onClick={() => void submitSteering()}
-                disabled={(!steeringText.trim() && !images.paths.length) || steeringSending || images.saving}
-                className="flex items-center gap-1.5 rounded-md bg-accent px-3 py-1 text-[11.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
-              >
-                {steeringSending && <BrandSpinner size={10} color="#fff" />}
-                {t('send')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
       {(() => {
         const scrollBody = (
           <>
@@ -592,11 +565,33 @@ export default function RaceLane({
             pendingSteers={pendingSteers}
             sendingSteers={sendingSteers}
             onCancel={onCancelSteering}
+            onPromote={steerable ? promoteSteering : undefined}
             onResend={steerable ? resendSteering : undefined}
             onEdit={steerable ? editSteering : undefined}
             onDismiss={onDismissSteering}
           />
         );
+        const dock = steerable ? (
+          <RaceInterventionDock
+            open={steeringShown}
+            onOpenChange={setSteeringOpen}
+            steerNative={effectiveSteerNative}
+            mode={interventionMode}
+            onModeChange={setInterventionMode}
+            text={steeringText}
+            onTextChange={setSteeringText}
+            images={images.images}
+            imagePaths={images.paths}
+            imagesSaving={images.saving}
+            onPaste={images.paste}
+            onAddFiles={images.addFiles}
+            onRemoveImage={images.remove}
+            sending={steeringSending}
+            borderless={borderless}
+            onKeyDown={onSteeringKeyDown}
+            onSubmit={() => void submitSteering()}
+          />
+        ) : null;
         if (borderless) {
           return (
             <>
@@ -608,6 +603,7 @@ export default function RaceLane({
                 {scrollBody}
               </div>
               {rail}
+              {dock}
             </>
           );
         }
@@ -621,6 +617,7 @@ export default function RaceLane({
               {scrollBody}
             </div>
             {rail}
+            {dock}
           </div>
         );
       })()}

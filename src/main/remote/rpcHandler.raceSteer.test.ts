@@ -525,6 +525,38 @@ describe('race.cancelSteer & race.dismissSteer & fromSteerId 附件复用', () =
     );
     expect(e2.code).toBe(-32602);
   });
+
+  it('M14 race.steer 支持 mode=after_turn（不依赖原生 steer）、promoteSteerId 提速打断与非法 mode 拒绝', async () => {
+    const rig = makeRig({ hold: [BUILDER_SID], steer: 'absent', builderEngine: 'antigravity', canned: { [AUDITOR_SID]: PASS_AUDIT } });
+    await rig.startLive();
+
+    // 非法 mode 显式 32602 拒绝
+    const badMode = await rpcError(
+      rig.rpc.handle('race.steer', { raceId: RACE_ID, role: 'builder', text: 'hi', mode: 'bogus' }, ctx),
+    );
+    expect(badMode.code).toBe(-32602);
+
+    // after_turn 即使引擎无原生 steer 能力也可成功排队
+    const qRes = await rig.rpc.handle(
+      'race.steer',
+      { raceId: RACE_ID, role: 'builder', text: '本轮后补测', mode: 'after_turn', clientId: 'rpc-q1' },
+      ctx,
+    );
+    expect(qRes).toEqual({ delivery: 'queued_after_turn' });
+    expect(rig.group.pendingSteers?.builder?.[0]).toMatchObject({
+      id: 'rpc-q1',
+      status: 'queued_after_turn',
+      mode: 'after_turn',
+    });
+
+    // promoteSteerId 允许空 text 直接触发打断接管
+    const pRes = await rig.rpc.handle(
+      'race.steer',
+      { raceId: RACE_ID, role: 'builder', mode: 'interrupt', promoteSteerId: 'rpc-q1' },
+      ctx,
+    );
+    expect(pRes).toEqual({ delivery: 'interrupted_and_sent' });
+  });
 });
 
 /** 无赛马的 handler（race 管理器可用但 get 恒空）。 */

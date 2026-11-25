@@ -435,3 +435,146 @@ describe('RaceOrchestrator · pendingSteers 瞬态等待队列生命周期', () 
     expect(rConsumed.g.pendingSteers?.builder).toBeUndefined();
   });
 });
+
+describe('RaceOrchestrator · 跨引擎统一介入通道（after_turn / interrupt / promote）', () => {
+  it('U1 不支持原生 steer 的引擎（如 antigravity）：mode=after_turn 排队并在本轮结束后同会话追加一轮，完成后再进审计', async () => {
+    const { h, g, orch } = await startLive(
+      { hold: [BUILDER_SID], steer: 'absent', canned: { [AUDITOR_SID]: PASS_AUDIT } },
+      { roles: { ...ROLES, builder: { engine: 'antigravity', modelId: 'gemini' } } },
+    );
+    const promptsBefore = h.prompts.length;
+
+    await expect(
+      orch.sendSteering(g.id, BUILDER_SID, '补上空值校验和单测', ['/tmp/extra.png'], {
+        clientId: 'q-1',
+        mode: 'after_turn',
+      }),
+    ).resolves.toEqual({ delivery: 'queued_after_turn' });
+    expect(h.steers).toEqual([]);
+    expect(g.pendingSteers?.builder?.[0]).toMatchObject({
+      id: 'q-1',
+      status: 'queued_after_turn',
+      mode: 'after_turn',
+      cancellable: true,
+    });
+
+    // 本轮结束：编排器先不进 auditing，而是同会话追加执行一轮
+    h.endTurn(BUILDER_SID);
+    await flush();
+    expect(g.stage).toBe('building');
+    expect(g.pendingSteers?.builder).toBeUndefined();
+    expect(h.prompts).toHaveLength(promptsBefore + 1);
+    const followUp = h.prompts[h.prompts.length - 1]!;
+    expect(followUp.sessionId).toBe(BUILDER_SID);
+    expect(followUp.text).toContain('补上空值校验和单测');
+    expect(followUp.attachments).toEqual(['/tmp/extra.png']);
+
+    // 追加回合结束：正常进入审计并交付
+    h.endTurn(BUILDER_SID);
+    await flush();
+    expect(g.stage).toBe('done');
+    expect(g.delivered).toBe(true);
+  });
+
+  it('U2 after_turn 排队项可由编排器直接撤回（无需底层适配器支持 cancelSteer）', async () => {
+    const { h, g, orch } = await startLive({ hold: [BUILDER_SID], steer: 'absent', canned: { [AUDITOR_SID]: PASS_AUDIT } });
+    h.host.cancelSteer = undefined;
+
+    await orch.sendSteering(g.id, BUILDER_SID, '先别加这个', [], { clientId: 'q-cancel', mode: 'after_turn' });
+    await expect(orch.cancelSteering(g.id, 'builder', 'q-cancel')).resolves.toBe('cancelled');
+    expect(g.pendingSteers?.builder?.[0]).toMatchObject({
+      id: 'q-cancel',
+      status: 'returned',
+      returnReason: 'user',
+    });
+
+    // 已撤回项不会在回合结束时被误派发
+    const promptsBefore = h.prompts.length;
+    h.endTurn(BUILDER_SID);
+    await flush();
+    expect(g.stage).toBe('done');
+    expect(h.prompts.slice(promptsBefore).every((p) => !p.text.includes('先别加这个'))).toBe(true);
+  });
+
+  it('U3 mode=interrupt 立即打断当前步并带着新指令同会话原地续跑（不进入 interrupted 停摆态）', async () => {
+    const { h, g, orch } = await startLive({
+      hold: [BUILDER_SID],
+      steer: 'absent',
+      canned: { [AUDITOR_SID]: PASS_AUDIT },
+    });
+    const promptsBefore = h.prompts.length;
+
+    await expect(
+      orch.sendSteering(g.id, BUILDER_SID, '方向不对，改为复用共享 helper', [], {
+        clientId: 'int-1',
+        mode: 'interrupt',
+      }),
+    ).resolves.toEqual({ delivery: 'interrupted_and_sent' });
+    expect(h.cancels).toEqual([BUILDER_SID]);
+
+    // 引擎响应 cancelTurn 上报 cancelled → 编排器静默接管，立即在同会话续跑新指令，不落 interrupted/error
+    h.endTurn(BUILDER_SID, 'cancelled');
+    await flush();
+    expect(g.interrupted).toBeFalsy();
+    expect(g.error).toBeUndefined();
+    expect(g.stage).toBe('building');
+    expect(h.prompts).toHaveLength(promptsBefore + 1);
+    expect(h.prompts[h.prompts.length - 1]?.text).toContain('刚才已按用户要求暂停当前执行步骤');
+    expect(h.prompts[h.prompts.length - 1]?.text).toContain('方向不对，改为复用共享 helper');
+
+    // 新回合正常收笔 → 进审计交付
+    h.endTurn(BUILDER_SID);
+    await flush();
+    expect(g.stage).toBe('done');
+    expect(g.delivered).toBe(true);
+  });
+
+  it('U4 已排队的 after_turn 指令支持 promoteSteerId 提速为立即打断执行', async () => {
+    const { h, g, orch } = await startLive({
+      hold: [BUILDER_SID],
+      steer: 'absent',
+      canned: { [AUDITOR_SID]: PASS_AUDIT },
+    });
+    await orch.sendSteering(g.id, BUILDER_SID, '先处理边界条件', [], { clientId: 'q-prom', mode: 'after_turn' });
+    expect(h.cancels).toEqual([]);
+
+    await expect(
+      orch.sendSteering(g.id, BUILDER_SID, '', [], { mode: 'interrupt', promoteSteerId: 'q-prom' }),
+    ).resolves.toEqual({ delivery: 'interrupted_and_sent' });
+    expect(h.cancels).toEqual([BUILDER_SID]);
+
+    h.endTurn(BUILDER_SID, 'cancelled');
+    await flush();
+    expect(g.interrupted).toBeFalsy();
+    expect(h.prompts[h.prompts.length - 1]?.text).toContain('先处理边界条件');
+    expect(g.pendingSteers?.builder).toBeUndefined();
+
+    h.endTurn(BUILDER_SID);
+    await flush();
+    expect(g.stage).toBe('done');
+    expect(g.delivered).toBe(true);
+  });
+
+  it('U5 auditing 阶段 after_turn 追加关注点：续跑补审并附 VERDICT 提醒，不消耗修复轮次', async () => {
+    const { h, g, orch } = await startLive(
+      { hold: [AUDITOR_SID], steer: 'absent', canned: { [AUDITOR_SID]: PASS_AUDIT } },
+      { stage: 'auditing' },
+    );
+    await orch.sendSteering(g.id, AUDITOR_SID, '额外核查错误码映射', [], { clientId: 'aud-q', mode: 'after_turn' });
+    h.endTurn(AUDITOR_SID);
+    await flush();
+
+    // 仍在 auditing，已向同一审计会话发出补审提示词
+    expect(g.stage).toBe('auditing');
+    const lastPrompt = h.prompts[h.prompts.length - 1]!;
+    expect(lastPrompt.sessionId).toBe(AUDITOR_SID);
+    expect(lastPrompt.text).toContain('额外核查错误码映射');
+    expect(lastPrompt.text).toContain('VERDICT: PASS');
+
+    h.endTurn(AUDITOR_SID);
+    await flush();
+    expect(g.stage).toBe('done');
+    expect(g.delivered).toBe(true);
+    expect(g.repairRound).toBe(0);
+  });
+});

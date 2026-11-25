@@ -118,4 +118,66 @@ describe('SessionManager.changesDigest（赛马审计摘要）', () => {
     // 未知会话直接返回空串，不抛错、不建空摘要。
     await expect(sm.changesDigest('nope')).resolves.toBe('');
   });
+
+  it('changesDigestMany 汇总历任执行者改动：保留早任赛前基线 diff、合入新任文件并消去重叠存疑', async () => {
+    const sm = makeSM();
+    const cwd = join(state.dir, 'work');
+    injectMeta(sm, 'builder-1', cwd);
+    injectMeta(sm, 'builder-2', cwd);
+    const aPath = join(cwd, 'a.ts');
+    const bPath = join(cwd, 'b.ts');
+    const cPath = join(cwd, 'c.ts');
+    const dPath = join(cwd, 'd.ts');
+    const ePath = join(cwd, 'e.ts');
+
+    vi.spyOn(sessionManagerSeam(sm).changes, 'auditList').mockImplementation(async (sid) => {
+      if (sid === 'builder-1') {
+        return {
+          entries: [
+            entry(aPath, 100, 10, 'modified'), // 重叠文件：早任持有赛前累计 diff
+            entry(bPath, 50, 0, 'added'), // 仅早任改动
+            entry(dPath, 7, 2, 'accepted'), // 早任已接受，后任再改应采用后任非 accepted 条目
+            entry(ePath, 12, 1, 'modified'), // 早任为 widened（尾部 1 条）
+          ],
+          widened: 1,
+        };
+      }
+      return {
+        entries: [
+          entry(aPath, 5, 2, 'modified'), // 后任仅含增量 diff
+          entry(cPath, 30, 0, 'added'), // 仅后任新增
+          entry(dPath, 9, 3, 'modified'), // 后任改写早任已接受文件
+          entry(ePath, 4, 0, 'modified'), // 后任直接命中 ePath → 消去 widened 存疑
+        ],
+        widened: 0,
+      };
+    });
+
+    const digest = await sm.changesDigestMany(['builder-1', 'deleted-prev', 'builder-2']);
+    expect(digest).toContain(`M ${aPath} (+100/-10)`);
+    expect(digest).not.toContain(`M ${aPath} (+5/-2)`);
+    expect(digest).toContain(`A ${bPath} (+50/-0)`);
+    expect(digest).toContain(`A ${cPath} (+30/-0)`);
+    expect(digest).toContain(`M ${dPath} (+9/-3)`);
+    expect(digest).not.toContain('[已接受]');
+    expect(digest).toContain(`M ${ePath} (+12/-1)`);
+    // ePath 已被 builder-2 直接命中，不再标注归属存疑
+    expect(digest).not.toContain('归属存疑');
+  });
+
+  it('changesDigestMany 合并后仍存疑的条目按去重后真实条数标注', async () => {
+    const sm = makeSM();
+    const cwd = join(state.dir, 'work');
+    injectMeta(sm, 'builder-1', cwd);
+    injectMeta(sm, 'builder-2', cwd);
+    const sharedPath = join(cwd, 'shared.ts');
+    vi.spyOn(sessionManagerSeam(sm).changes, 'auditList').mockImplementation(async () => ({
+      entries: [entry(sharedPath, 8, 1, 'modified')],
+      widened: 1,
+    }));
+
+    const digest = await sm.changesDigestMany(['builder-1', 'builder-2']);
+    expect(digest).toContain(`M ${sharedPath} (+8/-1)`);
+    expect(digest).toContain('有 1 项');
+  });
 });

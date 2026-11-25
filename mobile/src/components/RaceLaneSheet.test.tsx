@@ -255,7 +255,12 @@ async function pickDoc(host: HTMLElement, file: File): Promise<void> {
 }
 
 function findSendButton(host: HTMLElement): HTMLButtonElement | undefined {
-  return Array.from(host.querySelectorAll("button")).find((b) => (b.textContent ?? "").includes("发送"));
+  return (
+    host.querySelector<HTMLButtonElement>("button[data-race-steer-submit]") ??
+    Array.from(host.querySelectorAll("button")).find(
+      (b) => b.getAttribute("role") !== "radio" && (b.textContent ?? "").includes("发送"),
+    )
+  );
 }
 
 describe("RaceLaneSheet 执行过程渲染", () => {
@@ -511,6 +516,10 @@ describe("RaceLaneSheet 人工补充指令（执行者/审计员运行中）", (
 
   beforeEach(() => {
     useI18nStore.setState({ locale: "zh" });
+    // 前序只读测试曾将 store.loadRaceMessages 替换为局部 stub，此处还原真实 action。
+    useRemoteStore.setState({
+      loadRaceMessages: useRemoteStore.getInitialState().loadRaceMessages,
+    });
     callMock.mockClear();
   });
 
@@ -718,9 +727,8 @@ describe("RaceLaneSheet 人工补充指令（执行者/审计员运行中）", (
     root = r.root;
     await clickEl(r.host.querySelector('button[aria-label="补充指令"]'));
 
-    // 输入器底栏图片按钮旁有文件入口
-    const labels = [...r.host.querySelectorAll("button")].map((b) => b.textContent ?? "");
-    expect(labels.some((text) => text.includes("添加文件"))).toBe(true);
+    // 输入器底栏图片按钮旁有紧凑文件图标入口
+    expect(r.host.querySelector('button[aria-label="添加文件"]')).not.toBeNull();
 
     await pickDoc(r.host, new File(["%PDF-1.4 fake"], "补充材料.pdf", { type: "application/pdf" }));
     // 文档 chip 上屏（名称），且仅文档、无文本也可发送
@@ -851,16 +859,55 @@ describe('RaceLaneSheet 单角色操作', () => {
   const btn = (host: HTMLElement, label: string): HTMLButtonElement | null =>
     host.querySelector(`button[aria-label="${label}"]`);
 
-  it('运行中：头部提供「停止此角色」，走 race.stopRole 而非整场中止', async () => {
+  it('运行中：头部「停止此角色」支持 3 秒二段原地确认，二次点击才走 race.stopRole，切角色自动复位', async () => {
     const stopRaceRole = vi.fn().mockResolvedValue(true);
     useRemoteStore.setState({ stopRaceRole });
     const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: 'builder' });
     root = r.root;
+    vi.useFakeTimers();
+    try {
+      const stop = btn(r.host, '停止此角色');
+      expect(stop).not.toBeNull();
+      expect(stop?.textContent).not.toContain('确认停止？');
 
-    const stop = btn(r.host, '停止此角色');
-    expect(stop).not.toBeNull();
-    await clickEl(stop);
-    expect(stopRaceRole).toHaveBeenCalledWith('r1', 'builder');
+      // 首次点击：仅进入武装态，不触发 stopRaceRole
+      await clickEl(stop);
+      expect(stopRaceRole).not.toHaveBeenCalled();
+      expect(stop?.textContent).toContain('确认停止？');
+      expect(stop?.getAttribute('aria-label')).toBe('确认停止？');
+
+      // 3 秒自动复位
+      await act(async () => {
+        vi.advanceTimersByTime(3100);
+      });
+      expect(stopRaceRole).not.toHaveBeenCalled();
+      expect(stop?.textContent).not.toContain('确认停止？');
+      expect(stop?.getAttribute('aria-label')).toBe('停止此角色');
+
+      // 武装后切换到另一角色抽屉时复位武装态
+      await clickEl(stop);
+      expect(stop?.textContent).toContain('确认停止？');
+      await act(async () => {
+        seedLane('auditor', RUNNING_MSGS);
+        r.root.render(<RaceLaneSheet raceId="r1" race={AUDITOR_RACE} role="auditor" onClose={() => undefined} />);
+      });
+      expect(btn(r.host, '停止此角色')).not.toBeNull();
+      expect(btn(r.host, '确认停止？')).toBeNull();
+
+      // 切回 builder 并在 3 秒内两次点击确认停止
+      await act(async () => {
+        r.root.render(<RaceLaneSheet raceId="r1" race={BUILDER_RACE} role="builder" onClose={() => undefined} />);
+      });
+      const builderStop = btn(r.host, '停止此角色');
+      expect(builderStop).not.toBeNull();
+      await clickEl(builderStop);
+      expect(builderStop?.textContent).toContain('确认停止？');
+      await clickEl(builderStop);
+      expect(stopRaceRole).toHaveBeenCalledTimes(1);
+      expect(stopRaceRole).toHaveBeenCalledWith('r1', 'builder');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('已停止：头部提供重试（执行者无单角色补跑通道 → resume 重跑当前阶段）', async () => {
@@ -1203,6 +1250,10 @@ describe("RaceLaneSheet 底部 RaceSteerRail 等待与退回交互", () => {
 
   beforeEach(() => {
     useI18nStore.setState({ locale: "zh" });
+    // 前序只读测试曾将 store.loadRaceMessages 替换为局部 stub，此处还原真实 action。
+    useRemoteStore.setState({
+      loadRaceMessages: useRemoteStore.getInitialState().loadRaceMessages,
+    });
     callMock.mockClear();
   });
 
@@ -1306,5 +1357,743 @@ describe("RaceLaneSheet 底部 RaceSteerRail 等待与退回交互", () => {
       fromSteerId: "m-ret",
     });
     expect(typeof steerCall?.clientId).toBe("string");
+  });
+
+  it("不支持原生 steer 的引擎（steerNative=false）：底部介入坞默认「本轮后追加」，队列支持「立即打断执行」", async () => {
+    const agyRace: RaceViewModel<string> = {
+      ...BUILDER_RACE,
+      roles: { ...BUILDER_RACE.roles, builder: { engine: "antigravity", modelId: "gemini" } },
+      roleViews: {
+        ...BUILDER_RACE.roleViews,
+        builder: {
+          ...BUILDER_RACE.roleViews.builder!,
+          steerNative: false,
+          pendingSteers: [
+            {
+              id: "m-q1",
+              sessionId: "sess-builder",
+              text: "收尾前补单测",
+              attachmentCount: 0,
+              createdAt: 1,
+              status: "queued_after_turn",
+              mode: "after_turn",
+              confirmable: true,
+              cancellable: true,
+            },
+          ],
+        },
+      },
+    };
+    const r = await renderSheet(RUNNING_MSGS, { race: agyRace, role: "builder" });
+    root = r.root;
+
+    const trigger = r.host.querySelector("[data-race-steer-dock-trigger]") as HTMLButtonElement | null;
+    expect(trigger).not.toBeNull();
+    expect(trigger?.textContent).toContain("本轮后追加");
+
+    // 点击底部收起条展开介入坞，默认选中 after_turn 并可发送 queued_after_turn
+    await clickEl(trigger);
+    expect(r.host.querySelector('[data-steer-mode="after_turn"]')?.getAttribute("aria-checked")).toBe("true");
+    await typeInto(r.host.querySelector("textarea")!, "顺便检查边界");
+    callMock.mockImplementation(async (method: string) => {
+      if (method === "race.steer") return { delivery: "queued_after_turn" };
+      return {};
+    });
+    await clickEl(findSendButton(r.host));
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 0));
+    });
+    const steerCall = callMock.mock.calls.find(([method]) => method === "race.steer")?.[1] as Record<string, unknown>;
+    expect(steerCall).toMatchObject({ raceId: "r1", role: "builder", text: "顺便检查边界", mode: "after_turn" });
+
+    // 队列胶囊支持一键「立即打断执行」
+    callMock.mockClear();
+    callMock.mockImplementation(async (method: string) => {
+      if (method === "race.steer") return { delivery: "interrupted_and_sent" };
+      return {};
+    });
+    await clickEl(r.host.querySelector('[data-race-steer-item="m-q1"] button[aria-label="立即打断执行"]'));
+    const promoteCall = callMock.mock.calls.find(([method]) => method === "race.steer")?.[1] as Record<string, unknown>;
+    expect(promoteCall).toMatchObject({ raceId: "r1", role: "builder", mode: "interrupt", promoteSteerId: "m-q1" });
+  });
+});
+
+describe("RaceLaneSheet 只读回看（readOnly / reviewStage / anchorMessageId）", () => {
+  let root: Root | null = null;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: "zh" });
+    // 前序只读测试曾将 store.loadRaceMessages 替换为局部 stub，此处还原真实 action。
+    useRemoteStore.setState({
+      loadRaceMessages: useRemoteStore.getInitialState().loadRaceMessages,
+    });
+    callMock.mockClear();
+  });
+
+  afterEach(async () => {
+    if (root) await act(async () => root?.unmount());
+    root = null;
+    document.body.innerHTML = "";
+    vi.useRealTimers();
+  });
+
+  it("readOnly=true 隐藏停止/重试/调整角色/补充指令入口与 steer 队列，且非运行态不开启 2s 轮询", async () => {
+    vi.useFakeTimers();
+    const loadRaceMessages = vi.fn().mockResolvedValue(true);
+    const raceWithSteers: RaceViewModel<string> = {
+      ...STOPPED_BUILDER_RACE,
+      roleViews: {
+        ...STOPPED_BUILDER_RACE.roleViews,
+        builder: {
+          ...STOPPED_BUILDER_RACE.roleViews.builder!,
+          pendingSteers: [
+            {
+              id: "m-ret",
+              sessionId: "sess-builder",
+              text: "未送达的指令",
+              attachmentCount: 0,
+              createdAt: 1,
+              status: "returned",
+              returnReason: "halted",
+              confirmable: false,
+              cancellable: false,
+            },
+          ],
+        },
+      },
+    };
+    // 运行中但只读同样必须隐藏全部变更入口与输入器
+    const runningWithSteers: RaceViewModel<string> = {
+      ...BUILDER_RACE,
+      roleViews: {
+        ...BUILDER_RACE.roleViews,
+        builder: {
+          ...BUILDER_RACE.roleViews.builder!,
+          pendingSteers: raceWithSteers.roleViews.builder!.pendingSteers,
+        },
+      },
+    };
+
+    useRemoteStore.setState({
+      raceMessages: { "r1:builder": RUNNING_MSGS },
+      approvals: [],
+      loadRaceMessages,
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <RaceLaneSheet
+          raceId="r1"
+          race={runningWithSteers}
+          role="builder"
+          readOnly
+          onClose={() => undefined}
+          onTune={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    expect(host.querySelector('button[aria-label="停止此角色"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="重试"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="调整角色"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="补充指令"]')).toBeNull();
+    expect(host.querySelector("[data-race-steer-rail]")).toBeNull();
+
+    // 先关闭并新挂载非运行态的只读回看：首开拉取一次，之后 2s 不轮询
+    await act(async () => {
+      root!.unmount();
+    });
+    root = createRoot(host);
+    loadRaceMessages.mockClear();
+    await act(async () => {
+      root!.render(
+        <RaceLaneSheet
+          raceId="r1"
+          race={raceWithSteers}
+          role="builder"
+          readOnly
+          reviewStage="building"
+          onClose={() => undefined}
+          onTune={vi.fn()}
+        />,
+      );
+      await Promise.resolve();
+    });
+    expect(loadRaceMessages).toHaveBeenCalledTimes(1);
+    expect(host.querySelector('button[aria-label="重试"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="调整角色"]')).toBeNull();
+    expect(host.querySelector("[data-race-steer-rail]")).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(loadRaceMessages).toHaveBeenCalledTimes(1);
+  });
+
+  it("reviewStage 传入已通过的历史阶段时，即使后台进入后续审计/修复仍显示「已冲线 🏁」", async () => {
+    const auditingRace = makeLaneRace(
+      {
+        stage: "auditing",
+        roles: {
+          builder: { engine: "codex", modelId: "gpt-5" },
+          auditor: { engine: "kimi", modelId: "k3" },
+        },
+        sessions: { builder: "sess-builder", auditor: "sess-auditor" },
+      },
+      {},
+      { sessionStatuses: { builder: "idle", auditor: "running" } },
+    );
+    seedLane("builder", CLOSED_MSGS);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <RaceLaneSheet
+          raceId="r1"
+          race={auditingRace}
+          role="builder"
+          readOnly
+          reviewStage="building"
+          onClose={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    expect(host.textContent).toContain("已冲线 🏁");
+    expect(host.textContent).not.toContain("待审阅");
+  });
+
+  it("anchorMessageId 按修复轮次锚点切出对应消息区间", async () => {
+    const multiRoundMsgs: RemoteMessage[] = [
+      { kind: "user", id: "u-build", turnId: 1, text: "初始施工指令", createdAt: 100 },
+      { kind: "text", id: "b-out", turnId: 1, text: "初始施工产物", streaming: false, createdAt: 110 },
+      { kind: "user", id: "u-r1", turnId: 2, text: "第1轮修复指令", createdAt: 200 },
+      { kind: "text", id: "r1-out", turnId: 2, text: "第1轮修复输出", streaming: false, createdAt: 210 },
+      { kind: "user", id: "u-r2", turnId: 3, text: "第2轮修复指令", createdAt: 300 },
+      { kind: "text", id: "r2-out", turnId: 3, text: "第2轮修复输出", streaming: false, createdAt: 310 },
+    ];
+    const doneRepairRace = makeLaneRace(
+      {
+        stage: "done",
+        delivered: true,
+        repairRound: 2,
+        roles: { builder: { engine: "codex", modelId: "gpt-5" } },
+        sessions: { builder: "sess-builder" },
+        repairHistory: [
+          { round: 1, trigger: { passed: false, issues: ["i1"] }, builderMessageId: "u-r1", startedAt: 200, endedAt: 250 },
+          { round: 2, trigger: { passed: false, issues: ["i2"] }, builderMessageId: "u-r2", startedAt: 300, endedAt: 350 },
+        ],
+      },
+      {},
+      { sessionStatuses: { builder: "idle" } },
+    );
+    seedLane("builder", multiRoundMsgs);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <RaceLaneSheet
+          raceId="r1"
+          race={doneRepairRace}
+          role="builder"
+          readOnly
+          reviewStage="repairing"
+          anchorMessageId="u-r1"
+          onClose={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const text = host.textContent ?? "";
+    expect(text).toContain("第1轮修复指令");
+    expect(text).toContain("第1轮修复输出");
+    expect(text).not.toContain("初始施工指令");
+    expect(text).not.toContain("初始施工产物");
+    expect(text).not.toContain("第2轮修复指令");
+    expect(text).not.toContain("第2轮修复输出");
+  });
+
+  it("头部动作按钮遵循「补充指令 → 调整角色 → 重试/暂停 → 关闭」统一顺序", async () => {
+    const isBefore = (a: Element | null, b: Element | null): boolean =>
+      Boolean(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0);
+
+    seedLane("builder", RUNNING_MSGS);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <RaceLaneSheet
+          raceId="r1"
+          race={BUILDER_RACE}
+          role="builder"
+          onTune={() => undefined}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const steerBtn = document.querySelector('button[aria-label="补充指令"]');
+    const tuneBtn = document.querySelector('button[aria-label="调整角色"]');
+    const stopBtn = document.querySelector('button[aria-label="停止此角色"]');
+    const closeBtn = document.querySelector('button[aria-label="关闭"]');
+    expect(isBefore(steerBtn, tuneBtn)).toBe(true);
+    expect(isBefore(tuneBtn, stopBtn)).toBe(true);
+    expect(isBefore(stopBtn, closeBtn)).toBe(true);
+
+    const stoppedRacer = makeLaneRace(
+      {
+        stage: "planning",
+        roles: { racerB: { engine: "kimi", modelId: "kimi-k2" } },
+        sessions: { racerB: "sess-race-b" },
+      },
+      {},
+      { sessionStatuses: { racerB: "idle" } },
+    );
+    seedLane("racerB", CLOSED_MSGS);
+    await act(async () => {
+      root!.render(
+        <RaceLaneSheet
+          raceId="r1"
+          race={stoppedRacer}
+          role="racerB"
+          onTune={() => undefined}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    const racerTune = document.querySelector('button[aria-label="调整角色"]');
+    const racerRetry = document.querySelector('button[aria-label="重试"]');
+    const racerClose = document.querySelector('button[aria-label="关闭"]');
+    expect(isBefore(racerTune, racerRetry)).toBe(true);
+    expect(isBefore(racerRetry, racerClose)).toBe(true);
+  });
+});
+
+describe("RaceLaneSheet 实时流式输出（打字机平滑与按需订阅）", () => {
+  let root: Root | null = null;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: "zh" });
+    // 前序只读测试曾将 store.loadRaceMessages 替换为局部 stub，此处还原真实 action。
+    useRemoteStore.setState({
+      loadRaceMessages: useRemoteStore.getInitialState().loadRaceMessages,
+    });
+    callMock.mockClear();
+  });
+
+  afterEach(async () => {
+    if (root) await act(async () => root?.unmount());
+    root = null;
+    document.body.innerHTML = "";
+    useRemoteStore.setState({
+      connState: "disconnected",
+      streamBySession: {},
+      thinkingBySession: {},
+      messagesInvalidated: {},
+      raceMessages: {},
+      raceMessageWindows: {},
+    });
+    vi.useRealTimers();
+  });
+
+  it("打开即订阅 race.subscribeLane，收到 session.stream 按节拍打字机释放，关闭即退订", async () => {
+    vi.useFakeTimers();
+    const initialMsgs: RemoteMessage[] = [
+      { kind: "user", id: "u1", turnId: 1, text: "分析方案", createdAt: 1000 },
+      { kind: "text", id: "t1", turnId: 1, text: "已落盘前缀：", streaming: true, createdAt: 1010 },
+    ];
+    useRemoteStore.setState({
+      connState: "ready",
+      raceMessages: { "r1:racerB": initialMsgs },
+      streamBySession: {},
+      thinkingBySession: {},
+      messagesInvalidated: {},
+      approvals: [],
+    });
+    callMock.mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === "race.messages") return { total: initialMsgs.length, items: initialMsgs };
+      if (method === "race.subscribeLane") {
+        return {
+          ok: true,
+          sessionId: "sess-race-b",
+          stream: { turnId: 1, text: "已落盘前缀：" },
+        };
+      }
+      if (method === "race.unsubscribeLane") return { ok: true };
+      return {};
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<RaceLaneSheet raceId="r1" race={RACE} role="racerB" onClose={() => undefined} />);
+      await vi.advanceTimersByTimeAsync(20);
+    });
+
+    expect(callMock).toHaveBeenCalledWith("race.subscribeLane", { raceId: "r1", role: "racerB" }, 10_000);
+    expect(host.textContent).toContain("已落盘前缀：");
+
+    // 收到主进程单播的 session.stream 增量：按 drip 节拍逐拍打字机释放（非整段跳变）
+    const appended = "这是实时流式输出的一长段赛马选手执行方案细节说明。";
+    await act(async () => {
+      useRemoteStore.getState().handleEvent("session.stream", {
+        sessionId: "sess-race-b",
+        turnId: 1,
+        append: appended,
+        offset: "已落盘前缀：".length,
+      });
+    });
+
+    // 40ms 首拍：已吐出部分新字，但尚未整段一次性上屏
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const midText = host.textContent ?? "";
+    expect(midText).toContain("已落盘前缀：这是");
+    expect(midText).not.toContain(appended);
+
+    // 排空后完整可见
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1200);
+    });
+    expect(host.textContent).toContain(`已落盘前缀：${appended}`);
+
+    // 关闭抽屉（role=null）必须发送 race.unsubscribeLane 停止单播
+    await act(async () => {
+      root!.render(<RaceLaneSheet raceId="r1" race={RACE} role={null} onClose={() => undefined} />);
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(callMock).toHaveBeenCalledWith(
+      "race.unsubscribeLane",
+      { raceId: "r1", role: "racerB", sessionId: "sess-race-b" },
+      5_000,
+    );
+  });
+
+  it("收到 session.thinking 实时增量时，无需等 2s 轮询即可平滑流式更新思考预览与展开区", async () => {
+    vi.useFakeTimers();
+    const initialMsgs: RemoteMessage[] = [
+      { kind: "user", id: "u1", turnId: 1, text: "先思考再回答", createdAt: 1000 },
+      { kind: "thinking", id: "th1", turnId: 1, text: "第一步：", streaming: true, createdAt: 1010 },
+    ];
+    useRemoteStore.setState({
+      connState: "ready",
+      raceMessages: { "r1:racerB": initialMsgs },
+      streamBySession: {},
+      thinkingBySession: {},
+      messagesInvalidated: {},
+      approvals: [],
+    });
+    callMock.mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === "race.messages") return { total: initialMsgs.length, items: initialMsgs };
+      if (method === "race.subscribeLane") {
+        return {
+          ok: true,
+          sessionId: "sess-race-b",
+          thinking: { turnId: 1, text: "第一步：" },
+        };
+      }
+      if (method === "race.unsubscribeLane") return { ok: true };
+      return {};
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<RaceLaneSheet raceId="r1" race={RACE} role="racerB" onClose={() => undefined} />);
+      await vi.advanceTimersByTimeAsync(20);
+    });
+
+    const thinkBtn = Array.from(host.querySelectorAll("button")).find((b) => (b.textContent ?? "").includes("Thinking"));
+    expect(thinkBtn).toBeTruthy();
+    await act(async () => {
+      thinkBtn?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(host.querySelector("[data-thinking-body]")?.textContent).toContain("第一步：");
+
+    const thinkAppend = "逐字检查赛马泳道流式管线是否连续输出。";
+    await act(async () => {
+      useRemoteStore.getState().handleEvent("session.thinking", {
+        sessionId: "sess-race-b",
+        turnId: 1,
+        append: thinkAppend,
+        offset: "第一步：".length,
+      });
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(40);
+    });
+    const midBody = host.querySelector("[data-thinking-body]")?.textContent ?? "";
+    expect(midBody.length).toBeGreaterThan("第一步：".length);
+    expect(midBody).not.toContain(thinkAppend);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1200);
+    });
+    expect(host.querySelector("[data-thinking-body]")?.textContent).toContain(`第一步：${thinkAppend}`);
+  });
+
+  it("老桌面返回 -32601 时平滑降级为 2s 轮询，且页面隐藏期间暂停轮询", async () => {
+    vi.useFakeTimers();
+    let fetchCount = 0;
+    useRemoteStore.setState({
+      connState: "ready",
+      raceMessages: {},
+      streamBySession: {},
+      thinkingBySession: {},
+      approvals: [],
+    });
+    callMock.mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === "race.subscribeLane") throw new RpcError(-32601, "method_not_found");
+      if (method === "race.messages") {
+        fetchCount += 1;
+        return { total: RUNNING_MSGS.length, items: RUNNING_MSGS };
+      }
+      return {};
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<RaceLaneSheet raceId="r1" race={RACE} role="racerB" onClose={() => undefined} />);
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(fetchCount).toBe(1);
+
+    // 前台每 2s 轮询一次
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2050);
+    });
+    expect(fetchCount).toBe(2);
+
+    // 切后台后暂停轮询（不再发 race.messages）
+    const origVis = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6000);
+      });
+      expect(fetchCount).toBe(2);
+    } finally {
+      if (origVis) Object.defineProperty(document, "visibilityState", origVis);
+      else Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
+    }
+  });
+
+  it("thinking 转 tool_call 时收到 ended=true 收口帧，不得在工具行下方合成幽灵思考块", async () => {
+    vi.useFakeTimers();
+    const msgsAfterTool: RemoteMessage[] = [
+      { kind: "user", id: "u1", turnId: 1, text: "查代码", createdAt: 1000 },
+      { kind: "thinking", id: "th1", turnId: 1, text: "先查一下目录结构", streaming: false, durationMs: 500, createdAt: 1010 },
+      { kind: "tool_call", id: "c1", turnId: 1, title: "Bash", toolName: "Bash", toolKind: "execute", status: "in_progress", createdAt: 1020 },
+    ];
+    useRemoteStore.setState({
+      connState: "ready",
+      raceMessages: { "r1:racerB": msgsAfterTool },
+      streamBySession: {},
+      thinkingBySession: { "sess-race-b": { turnId: 1, text: "先查一下目录结构", messageId: "th1" } },
+      approvals: [],
+    });
+    callMock.mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === "race.messages") return { total: msgsAfterTool.length, items: msgsAfterTool };
+      if (method === "race.subscribeLane") return { ok: true, sessionId: "sess-race-b" };
+      if (method === "race.unsubscribeLane") return { ok: true };
+      return {};
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<RaceLaneSheet raceId="r1" race={RACE} role="racerB" onClose={() => undefined} />);
+      await vi.advanceTimersByTimeAsync(20);
+    });
+
+    // 工具启动收口帧到达
+    await act(async () => {
+      useRemoteStore.getState().handleEvent("session.thinking", {
+        sessionId: "sess-race-b",
+        turnId: 1,
+        append: "",
+        offset: "先查一下目录结构".length,
+        ended: true,
+        messageId: "th1",
+      });
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    // 只有一个 Thought 行，不存在工具行下方的幽灵 Thinking 流式块
+    const thinkingButtons = Array.from(host.querySelectorAll("button")).filter((b) =>
+      (b.textContent ?? "").includes("Thinking"),
+    );
+    expect(thinkingButtons).toHaveLength(0);
+    expect(host.textContent).toContain("Thought");
+  });
+
+  it("已停止/已冲线泳道不轮询、不订阅，且重开时清理陈旧流缓冲防串台", async () => {
+    vi.useFakeTimers();
+    let fetchCount = 0;
+    const stoppedRace = makeLaneRace(
+      {
+        stage: "planning",
+        roles: { racerB: { engine: "kimi", modelId: "kimi-k2" } },
+        sessions: { racerB: "sess-race-b" },
+      },
+      {},
+      { sessionStatuses: { racerB: "closed" } },
+    );
+    useRemoteStore.setState({
+      connState: "ready",
+      raceMessages: {},
+      streamBySession: { "sess-race-b": { turnId: 1, text: "上次残留未清理的流正文" } },
+      thinkingBySession: { "sess-race-b": { turnId: 1, text: "上次残留思考" } },
+      approvals: [],
+    });
+    callMock.mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === "race.messages") {
+        fetchCount += 1;
+        return { total: CLOSED_MSGS.length, items: CLOSED_MSGS };
+      }
+      return { ok: true };
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<RaceLaneSheet raceId="r1" race={stoppedRace} role="racerB" onClose={() => undefined} />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    expect(fetchCount).toBe(1);
+    expect(callMock).not.toHaveBeenCalledWith("race.subscribeLane", expect.anything(), expect.anything());
+    expect(host.textContent).not.toContain("上次残留未清理的流正文");
+    expect(useRemoteStore.getState().streamBySession["sess-race-b"]).toBeUndefined();
+    expect(useRemoteStore.getState().thinkingBySession["sess-race-b"]).toBeUndefined();
+
+    // 6s 后不会再轮询已停止泳道
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6000);
+    });
+    expect(fetchCount).toBe(1);
+  });
+
+  it("快关快开且首次 subscribeLane 仍在途时，旧回执不得误发 unsubscribeLane 取消新订阅", async () => {
+    vi.useFakeTimers();
+    const sub1 = Promise.withResolvers<unknown>();
+    const sub2 = Promise.withResolvers<unknown>();
+    let subCalls = 0;
+    useRemoteStore.setState({
+      connState: "ready",
+      raceMessages: { "r1:racerB": RUNNING_MSGS },
+      approvals: [],
+    });
+    callMock.mockImplementation((method: string): Promise<unknown> => {
+      if (method === "race.messages") return Promise.resolve({ total: RUNNING_MSGS.length, items: RUNNING_MSGS });
+      if (method === "race.subscribeLane") {
+        subCalls += 1;
+        return subCalls === 1 ? sub1.promise : sub2.promise;
+      }
+      if (method === "race.unsubscribeLane") return Promise.resolve({ ok: true });
+      return Promise.resolve({});
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<RaceLaneSheet raceId="r1" race={RACE} role="racerB" onClose={() => undefined} />);
+    });
+    // 立即关闭再重开
+    await act(async () => {
+      root!.render(<RaceLaneSheet raceId="r1" race={RACE} role={null} onClose={() => undefined} />);
+    });
+    await act(async () => {
+      root!.render(<RaceLaneSheet raceId="r1" race={RACE} role="racerB" onClose={() => undefined} />);
+    });
+
+    // 第一次在途 subscribeLane 晚到返回：此时新订阅活跃，绝不能发 unsubscribeLane
+    await act(async () => {
+      sub1.resolve({ ok: true, sessionId: "sess-race-b" });
+      sub2.resolve({ ok: true, sessionId: "sess-race-b" });
+      await Promise.resolve();
+    });
+    expect(callMock).not.toHaveBeenCalledWith("race.unsubscribeLane", expect.anything(), expect.anything());
+  });
+
+  it("断线重连（reconnecting → ready）自动重订阅泳道并静默补拉最新消息，且断连期不白发退订", async () => {
+    vi.useFakeTimers();
+    let msgCalls = 0;
+    let subCalls = 0;
+    useRemoteStore.setState({
+      connState: "ready",
+      raceMessages: { "r1:racerB": RUNNING_MSGS },
+      approvals: [],
+    });
+    callMock.mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === "race.messages") {
+        msgCalls += 1;
+        return { total: RUNNING_MSGS.length, items: RUNNING_MSGS };
+      }
+      if (method === "race.subscribeLane") {
+        subCalls += 1;
+        return { ok: true, sessionId: "sess-race-b" };
+      }
+      if (method === "race.unsubscribeLane") return { ok: true };
+      return {};
+    });
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<RaceLaneSheet raceId="r1" race={RACE} role="racerB" onClose={() => undefined} />);
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(subCalls).toBe(1);
+    expect(msgCalls).toBe(1);
+
+    // 断线：不得浪费发送 race.unsubscribeLane
+    await act(async () => {
+      useRemoteStore.setState({ connState: "reconnecting" });
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(callMock).not.toHaveBeenCalledWith("race.unsubscribeLane", expect.anything(), expect.anything());
+
+    // 恢复 ready：自动重新 subscribeLane 并静默补拉 race.messages
+    await act(async () => {
+      useRemoteStore.setState({ connState: "ready" });
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(subCalls).toBe(2);
+    expect(msgCalls).toBe(2);
   });
 });

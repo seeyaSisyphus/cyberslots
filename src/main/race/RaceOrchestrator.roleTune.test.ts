@@ -437,11 +437,15 @@ describe('赛马按环节调整角色（roleTune）', () => {
     expect(spawns[0]?.modelId).toBe('k3');
   }, 60000);
 
-  it('T7 并发 resume 在跑时改审计员（M1 回归）：落配置但不杀旧会话、不留静默卡死', async () => {
-    // M1：先 cancelTurn + 删会话、再查守卫命中就 return → 旧链被 superseded
-    // 静默杀死、新链不起、g.error 又已被清 → 双端无横幅、赛马永久静默卡死。
-    // 修法：先落配置、过守卫，确认能接管舞台才杀会话。
-    const { host, spawns, prompts, cancels } = makeHarness({ 'role-auditor-old': ['__HANG__'] });
+  it('T7 并发 resume 在跑时改审计员：按 generation 换代接管，旧链静默退场、新审计员立即上场不卡死', async () => {
+    // 此前因 resume() 无换代能力，updateRole 看到 resuming=true 直接静默 return，
+    // 导致执行/审计期只要点过一次「继续」或换过一次角色，后续换引擎全部假成功不生效。
+    // 现改为 generation 换代接管（forceTakeover）：先停旧回合解绑旧会话，再以新代次起跑，
+    // 旧链退出时按旧 generation 不会误清新链的 resuming 状态。
+    const { host, spawns, prompts, cancels } = makeHarness({
+      'role-auditor-old': ['__HANG__'],
+      'role-spawned-1': [PASS_AUDIT],
+    });
     const g = makeGroup({ stage: 'auditing' });
     const orch = new RaceOrchestrator(host, [g]);
     const internals = orch as unknown as {
@@ -451,20 +455,20 @@ describe('赛马按环节调整角色（roleTune）', () => {
     const inFlight = internals.runTurn(g, 'role-auditor-old', 'audit', ROLES.auditor);
     inFlight.catch(() => undefined);
     prompts.length = 0;
-    internals.runtimes.get(g.id)!.resuming = true; // 另一条 resume 链正在跑（如另一端点了「重试当前阶段」）
+    internals.runtimes.get(g.id)!.resuming = true;
 
     orch.updateRole(g.id, 'auditor', NEW_CFG);
     await flush();
 
-    // 配置落盘，但守卫命中 → 既不杀旧会话也不重跑（旧链会自己收尾）。
+    // 旧会话被叫停退役，新配置审计会话立即创建并跑完交付，无静默卡死。
     expect(g.roles.auditor).toEqual(NEW_CFG);
-    expect(g.sessions.auditor).toBe('role-auditor-old');
-    expect(cancels).toHaveLength(0);
-    expect(spawns).toHaveLength(0);
-    expect(prompts).toHaveLength(0);
-    // 没有留下「既无在跑回合、又无 error/interrupted」的静默卡死态。
-    expect(orch.getRoleLiveState(g.id, 'auditor')?.inFlight).toBe(true);
-    orch.cancel(g.id);
+    expect(cancels).toContain('role-auditor-old');
+    expect(g.sessions.auditor).toBe('role-spawned-1');
+    expect(spawns).toHaveLength(1);
+    expect(spawns[0]?.engine).toBe(NEW_CFG.engine);
+    expect(prompts.some((p) => p.sessionId === 'role-spawned-1' && p.text.includes('VERDICT'))).toBe(true);
+    expect(g.stage).toBe('done');
+    expect(g.delivered).toBe(true);
     await inFlight.catch(() => undefined);
   }, 60000);
 });
@@ -882,5 +886,163 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
     expect(gPlan.roles.preJudge).toEqual(NEW_CFG);
     expect(h3.spawns).toHaveLength(0);
     expect(h3.prompts).toHaveLength(0);
+  }, 60000);
+
+  it('T17 审计期提前切换执行者引擎：解绑空闲旧会话并保留改动账本，审计 FAIL 后新执行者带最终方案上场', async () => {
+    const failAudit = '### 必须修复的问题\n1. 补齐 b.ts 实现\nVERDICT: FAIL';
+    const digestCalls: string[] = [];
+    const { host, spawns, prompts, cancels } = makeHarness({
+      'role-auditor-old': ['__HANG__', PASS_AUDIT],
+      'role-spawned-1': ['已按方案修复。\nREPAIR_DECISION: ACCEPT_ALL'],
+    });
+    const listeners = new Map<string, (stopReason: string) => void>();
+    const origOnTurnEnded = host.onTurnEnded;
+    host.onTurnEnded = (sid, cb, cmdId) => {
+      listeners.set(sid, (reason) => cb(reason, undefined, false, undefined));
+      return origOnTurnEnded(sid, cb, cmdId);
+    };
+    const origPrompt = host.prompt;
+    let auditorTurnCount = 0;
+    host.prompt = async (sid, text, effort, atts, echoId, cmdId) => {
+      if (sid === 'role-auditor-old') {
+        auditorTurnCount += 1;
+        prompts.push({ sessionId: sid, text });
+        if (auditorTurnCount === 1) return; // 首次审计保持在飞，等待测试中切 builder
+        listeners.get(sid)?.('end_turn');
+        return;
+      }
+      return origPrompt(sid, text, effort, atts, echoId, cmdId);
+    };
+    host.transcript = (sid) => (sid === 'role-auditor-old' ? (auditorTurnCount === 1 ? failAudit : PASS_AUDIT) : '已按方案修复。\nREPAIR_DECISION: ACCEPT_ALL');
+    host.changesDigest = async (sid) => {
+      digestCalls.push(sid);
+      return `M ${sid}.ts (+2/-0)`;
+    };
+    const g = makeGroup({
+      stage: 'auditing',
+      sessions: { builder: 'role-builder-old', auditor: 'role-auditor-old' },
+      builderPlanSessions: ['role-builder-old'],
+      builderSessions: ['role-builder-old'],
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+    orch.resume(g.id);
+    await flush();
+
+    // 审计在飞时通过总控提前切换执行者引擎：不打断审计，但解绑空闲旧 builder 会话
+    orch.updateRole(g.id, 'builder', NEW_CFG);
+    await flush();
+    expect(g.roles.builder).toEqual(NEW_CFG);
+    expect(g.sessions.builder).toBeUndefined();
+    expect(g.builderSessions).toEqual(['role-builder-old']);
+    expect(cancels).toHaveLength(0);
+    expect(spawns).toHaveLength(0);
+
+    // 首次审计收笔 FAIL → 进入 repairing → 按新配置重建执行者并注入最终方案 + 前任改动摘要
+    listeners.get('role-auditor-old')?.('end_turn');
+    await flush();
+    expect(spawns).toHaveLength(1);
+    expect(spawns[0]).toMatchObject({ role: 'builder', engine: NEW_CFG.engine, modelId: NEW_CFG.modelId });
+    const newBuilderPrompt = prompts.find((p) => p.sessionId === 'role-spawned-1')?.text ?? '';
+    expect(newBuilderPrompt).toContain('【最终方案】');
+    expect(newBuilderPrompt).toContain(FINAL_PLAN);
+    expect(newBuilderPrompt).toContain('M role-builder-old.ts (+2/-0)');
+    expect(digestCalls).toContain('role-builder-old');
+    expect(digestCalls).toContain('role-spawned-1');
+    expect(g.stage).toBe('done');
+    expect(g.delivered).toBe(true);
+  }, 60000);
+
+  it('T18 resume 拉起的执行阶段中途换执行者引擎：立即换代接管且注入结构化交接包（含进度/改动/用户插话）', async () => {
+    const { host, spawns, prompts, cancels } = makeHarness({
+      'role-builder-old': ['__HANG__'],
+      'role-spawned-1': ['已基于前任进度补完剩余改动。'],
+      'role-auditor-old': [PASS_AUDIT],
+    });
+    const origTranscript = host.transcript;
+    host.transcript = (sid) =>
+      sid === 'role-builder-old' ? '已改完 a.ts，正准备处理 b.ts' : origTranscript(sid);
+    host.steer = async () => true;
+    host.hasMessageEcho = () => true;
+    host.changesDigest = async (sid) => (sid === 'role-builder-old' ? 'M a.ts (+5/-1)' : 'M b.ts (+3/-0)');
+
+    const g = makeGroup({
+      stage: 'building',
+      sessions: { builder: 'role-builder-old', auditor: 'role-auditor-old' },
+      builderSessions: ['role-builder-old'],
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+    // 经 resume() 拉起 building（此时 runtime.resuming = true 且持续整个阶段链）
+    orch.resume(g.id);
+    await flush();
+
+    // 用户中途发过一条插话（已被引擎消费并记录到 stageNotes）
+    await orch.sendSteering(g.id, 'role-builder-old', '务必保持公共函数签名不变');
+
+    // 执行中直接切换执行者引擎：即使 resuming=true 也必须立即生效，不得静默忽略
+    orch.updateRole(g.id, 'builder', NEW_CFG);
+    await flush();
+
+    expect(cancels).toContain('role-builder-old');
+    expect(spawns).toHaveLength(1);
+    expect(spawns[0]).toMatchObject({ role: 'builder', engine: NEW_CFG.engine, modelId: NEW_CFG.modelId });
+    const handoffPrompt = prompts.find((p) => p.sessionId === 'role-spawned-1')?.text ?? '';
+    expect(handoffPrompt).toContain('接手纪律');
+    expect(handoffPrompt).toContain('已改完 a.ts，正准备处理 b.ts');
+    expect(handoffPrompt).toContain('务必保持公共函数签名不变');
+    expect(handoffPrompt).toContain('M a.ts (+5/-1)');
+    expect(handoffPrompt).toContain(FINAL_PLAN);
+    expect(g.stage).toBe('done');
+    expect(g.delivered).toBe(true);
+  }, 60000);
+
+  it('T19 执行失败后换执行者引擎：新执行者收到前任报错摘要与工作区改动交接包', async () => {
+    const { host, prompts } = makeHarness({
+      'role-spawned-1': ['已避开前任报错并完成实施。'],
+      'role-auditor-old': [PASS_AUDIT],
+    });
+    host.changesDigest = async (sid) => (sid === 'role-builder-old' ? 'M partial.ts (+4/-0)' : '');
+    const g = makeGroup({
+      stage: 'building',
+      interrupted: true,
+      error: '模型上下文超限失败',
+      sessions: { builder: 'role-builder-old', auditor: 'role-auditor-old' },
+      builderSessions: ['role-builder-old'],
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+
+    orch.updateRole(g.id, 'builder', NEW_CFG);
+    await flush();
+
+    const handoffPrompt = prompts.find((p) => p.sessionId === 'role-spawned-1')?.text ?? '';
+    expect(handoffPrompt).toContain('前任执行者异常失败退出');
+    expect(handoffPrompt).toContain('模型上下文超限失败');
+    expect(handoffPrompt).toContain('M partial.ts (+4/-0)');
+    expect(handoffPrompt).toContain(FINAL_PLAN);
+    expect(g.delivered).toBe(true);
+  }, 60000);
+
+  it('T20 审计期用户发过补充关注点后换审计员：新审计员独立重审并继承用户补充关注点', async () => {
+    const { host, prompts } = makeHarness({
+      'role-auditor-old': ['__HANG__'],
+      'role-spawned-1': [PASS_AUDIT],
+    });
+    host.steer = async () => true;
+    host.hasMessageEcho = () => true;
+    const g = makeGroup({
+      stage: 'auditing',
+      sessions: { builder: 'role-builder-1', auditor: 'role-auditor-old' },
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+    orch.resume(g.id);
+    await flush();
+
+    await orch.sendSteering(g.id, 'role-auditor-old', '重点核查竞态取消路径');
+    orch.updateRole(g.id, 'auditor', NEW_CFG);
+    await flush();
+
+    const newAuditPrompt = prompts.find((p) => p.sessionId === 'role-spawned-1')?.text ?? '';
+    expect(newAuditPrompt).toContain('【用户补充审计关注点（请一并重点核查）】');
+    expect(newAuditPrompt).toContain('重点核查竞态取消路径');
+    expect(g.delivered).toBe(true);
   }, 60000);
 });

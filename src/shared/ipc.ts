@@ -73,7 +73,16 @@ import type { XAgentParentSignal, XAgentTaskPublicView } from './xagent';
 import type { PricingRefreshStatus } from './pricingRefresh';
 import type { RemoteFsListing } from './remote';
 import type { BackgroundTaskSnapshot } from './backgroundTask';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceRole, RaceRoleConfig, RaceSteerableRole } from './race';
+import type {
+  RaceAdoptStrategy,
+  RaceCreateRequest,
+  RaceEventEnvelope,
+  RaceRole,
+  RaceRoleConfig,
+  RaceSendSteeringOptions,
+  RaceSteerableRole,
+  RaceSteeringDelivery,
+} from './race';
 import type { RaceViewModel } from './raceViewModel';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
@@ -239,6 +248,8 @@ export const IPC = {
   engineCliVersionsGet: 'engine-cli:versions-get',
   /** 引擎 CLI 一键升级（忙闸 + 停引擎 + npm 锚定安装 + 版本校验）。 */
   engineCliUpdate: 'engine-cli:update',
+  /** 引擎 CLI 一键回退（忙闸 + 停引擎 + npm 精确装回旧版或本地备份恢复 + 版本校验）。 */
+  engineCliRollback: 'engine-cli:rollback',
   /** 取消排队中的升级，或中止正在进行的升级（校验/安装阶段不可取消）。 */
   engineCliUpdateCancel: 'engine-cli:update-cancel',
   /** 排队升级的终态推送（主 → 渲染）：排队期用户可能已离开设置页。 */
@@ -2040,6 +2051,9 @@ export interface CyberSlotsApi {
     engine: EngineId,
     options?: { allowUncertified?: boolean },
   ): Promise<EngineCliUpdateResult>;
+  /** 一键回退某个引擎的 CLI 到主进程允许的历史版本（上次升级前版本或最近实测基线）。
+   *  引擎忙时同样入队等空闲。 */
+  engineCliRollback(engine: EngineId, targetVersion: string): Promise<EngineCliUpdateResult>;
   /** 取消排队中的升级，或中止正在进行的升级。返回是否确有动作被取消。 */
   engineCliUpdateCancel(engine: EngineId): Promise<boolean>;
   /** 订阅排队升级的终态（主进程在回合收尾后自动执行完推送）。 */
@@ -2426,14 +2440,14 @@ export interface CyberSlotsApi {
   raceAcceptPreJudge(raceId: string): Promise<void>;
   /** 忽略 AI 初审推荐，回到纯人工 4 选 1。 */
   raceDismissPreJudge(raceId: string): Promise<void>;
-  /** Inject a human intervention into the active builder/auditor turn; rejects if not delivered. */
+  /** Inject or queue a human intervention for the active builder/auditor turn. */
   raceSendSteering(
     raceId: string,
     sessionId: string,
     text: string,
     attachments?: string[],
-    opts?: { clientId?: string; replaceSteerId?: string },
-  ): Promise<{ delivery: 'steered' }>;
+    opts?: RaceSendSteeringOptions,
+  ): Promise<{ delivery: RaceSteeringDelivery }>;
   /** Withdraw an accepted but unconsumed race steering instruction. */
   raceCancelSteering(raceId: string, role: RaceSteerableRole, steerId: string): Promise<SteerCancelResult>;
   /** Dismiss a returned race steering instruction from the lane rail. */

@@ -194,16 +194,73 @@ export function judgePlanFixPrompt(plan: string, problems: string[]): string {
   ].join('\n');
 }
 
-/** ④ Builder: implement the finalized plan (this role writes to disk). */
-export function builderPrompt(finalPlan: string): string {
-  return [
-    '请严格按照下面这份**最终方案**在当前工作区实施改动。逐项完成，保持改动聚焦、可回滚。',
+export interface BuilderHandoffContext {
+  /** 换人触发原因：运行中切换 / 前任异常失败 / 前任被手动停止。 */
+  reason?: 'mid-turn' | 'failed' | 'stopped';
+  /** 前任执行者已在工作区产生的改动摘要。 */
+  changesDigest?: string;
+  /** 前任报错或停止摘要（若有）。 */
+  errorSummary?: string;
+  /** 前任最后一段进展自述（仅供参考，以工作区代码为准）。 */
+  lastProgress?: string;
+  /** 当前阶段用户已发出的补充指令（必须一并遵守）。 */
+  userNotes?: readonly string[];
+}
+
+function handoffReasonOpening(stage: 'building' | 'repairing', reason?: 'mid-turn' | 'failed' | 'stopped'): string {
+  const stageLabel = stage === 'building' ? '执行阶段' : '审计修复阶段';
+  if (reason === 'failed') {
+    return `你正在接手本场赛马的${stageLabel}（你是新切换的执行者，前任执行者异常失败退出，工作区可能留有部分改动；你没有前任执行者的对话上下文）。`;
+  }
+  if (reason === 'stopped') {
+    return `你正在接手本场赛马的${stageLabel}（你是新切换的执行者，前任执行者已被用户手动停止，工作区可能留有部分改动；你没有前任执行者的对话上下文）。`;
+  }
+  return `你正在中途接手本场赛马的${stageLabel}（你是新切换的执行者，没有前任执行者的对话上下文；前任执行者可能已在当前工作区完成了部分或全部改动）。`;
+}
+
+function appendHandoffNotes(lines: string[], handoff?: Pick<BuilderHandoffContext, 'errorSummary' | 'lastProgress' | 'userNotes'>): void {
+  const err = handoff?.errorSummary?.trim();
+  const progress = handoff?.lastProgress?.trim();
+  const notes = (handoff?.userNotes ?? []).map((n) => n.trim()).filter(Boolean);
+  if (err) {
+    lines.push('', '【前任退出/报错摘要】', err);
+  }
+  if (progress) {
+    lines.push('', '【前任最近进展自述（仅供参考，请以当前工作区实际代码为准）】', progress);
+  }
+  if (notes.length) {
+    lines.push('', '【用户中途补充指令（必须一并遵守）】', ...notes.map((n, i) => `${i + 1}. ${n}`));
+  }
+}
+
+/** ④ Builder: implement the finalized plan (this role writes to disk).
+ *  若执行阶段中途/失败/中止后换了新执行者，传入 `handoff` 附带接手纪律、
+ *  已有改动摘要、前任退场简报与用户补充约束，避免新会话盲目推倒重做。 */
+export function builderPrompt(finalPlan: string, handoff?: BuilderHandoffContext): string {
+  if (!handoff) {
+    return [
+      '请严格按照下面这份**最终方案**在当前工作区实施改动。逐项完成，保持改动聚焦、可回滚。',
+      '你现在是实施阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工或只交方案；具体文件或目录的禁改要求仍须遵守。',
+      '完成后对照方案中的验收标准逐项自检：未满足的继续修复；确无法自动验证的（如需人工确认），在汇报中说明。',
+      '',
+      '【最终方案】',
+      finalPlan,
+    ].join('\n');
+  }
+  const lines = [
+    handoffReasonOpening('building', handoff.reason),
+    '请先核对下方的【最终方案】、【当前工作区已有改动摘要】（如有）与实际代码现状，继续完成剩余实施并修正不完整或有偏差之处。',
+    '接手纪律：保留前任已正确落实的改动，不要无故推倒重做，也不要盲信前任半成品；保持改动聚焦、可回滚。',
     '你现在是实施阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工或只交方案；具体文件或目录的禁改要求仍须遵守。',
     '完成后对照方案中的验收标准逐项自检：未满足的继续修复；确无法自动验证的（如需人工确认），在汇报中说明。',
-    '',
-    '【最终方案】',
-    finalPlan,
-  ].join('\n');
+  ];
+  appendHandoffNotes(lines, handoff);
+  const digest = handoff.changesDigest?.trim();
+  if (digest) {
+    lines.push('', '【当前工作区已有改动摘要（前任执行者产出）】', digest);
+  }
+  lines.push('', '【最终方案】', finalPlan);
+  return lines.join('\n');
 }
 
 /**
@@ -211,7 +268,12 @@ export function builderPrompt(finalPlan: string): string {
  * its reply with a machine-readable verdict line so the orchestrator can
  * branch pass/fail deterministically.
  */
-export function auditPrompt(finalPlan: string, diffDigest: string): string {
+export function auditPrompt(
+  finalPlan: string,
+  diffDigest: string,
+  opts?: { userNotes?: readonly string[] },
+): string {
+  const userNotes = (opts?.userNotes ?? []).map((n) => n.trim()).filter(Boolean);
   return [
     '你是独立审计员。请对照【最终方案】审查下面的【改动摘要】，判断实现是否正确、完整、无越权写入与明显风险。',
     '你审计的是执行者的实施结果，不是方案文本质量。最终方案若混入「本轮只读、只做规划、不要写文件」等规划阶段内部流程串话，不得用它解释零交付；【改动摘要】为无文件改动时不得判 PASS，必须列出未实施问题。',
@@ -219,8 +281,11 @@ export function auditPrompt(finalPlan: string, diffDigest: string): string {
     '',
     '在回复的**最后一行**，必须输出且只输出以下两种裁决之一（供程序解析）：',
     '`VERDICT: PASS` 或 `VERDICT: FAIL`',
-    '若为 FAIL，请在裁决行之前用条目列出必须修复的问题。',
+    '若为 FAIL，请在裁决行之前使用「### 必须修复的问题」小节，逐条列出必须修复的问题（已通过项与非阻塞建议请单独分节书写，不要混入该小节）。',
     '即使无法完成全部核查（时间/上下文不足、只查到一半），也必须在收尾时输出裁决行 —— 拿不准就判 FAIL，并在「必须修复的问题」小节逐条写出你已确认的问题与未查完的部分。**不含裁决行的回复会被系统判为「未交卷」并整体重审，不会进入修复流程**，等于白跑一回合。',
+    ...(userNotes.length
+      ? ['', '【用户补充审计关注点（请一并重点核查）】', ...userNotes.map((n, i) => `${i + 1}. ${n}`)]
+      : []),
     '',
     `【最终方案】\n${finalPlan}`,
     '',
@@ -228,20 +293,101 @@ export function auditPrompt(finalPlan: string, diffDigest: string): string {
   ].join('\n');
 }
 
+export interface RepairPromptContext {
+  /** 新换上来的空白执行者尚未见过【最终方案】时传入，附带接手说明与完整方案。 */
+  finalPlan?: string;
+  /** 新执行者接手时附带前任执行者已有改动摘要，帮助快速定位工作区现状。 */
+  changesDigest?: string;
+  /** 触发本轮修复的完整审计报告正文（供核对具体文件、代码片段与上下文）。 */
+  auditBody?: string;
+  /** 修复中途/失败/中止换人时的轻量结构化交接简报与用户补充指令。 */
+  handoff?: Pick<BuilderHandoffContext, 'reason' | 'errorSummary' | 'lastProgress' | 'userNotes'>;
+}
+
 /** ⑥ Repair: feed audit issues back to the builder for another pass. Builder
  *  必须先表态：同意就修；不同意要说明理由。REJECT_ALL 时禁止改文件，
- *  由编排器停止回合并交给用户人工介入，避免审计-修复无限拉扯。 */
-export function repairPrompt(issues: string[]): string {
-  return [
-    '审计未通过。请先对下列问题逐条表态：同意就修复，不同意就说明技术理由。',
+ *  由编排器停止回合并交给用户人工介入，避免审计-修复无限拉扯。
+ *
+ *  若修复期换了新执行者（或空白会话），调用方必须传入 `context.finalPlan`
+ *  （及可选的前任改动摘要），让新执行者带着完整方案与工作区上下文接手，
+ *  严禁只发审计问题条目让空白会话盲修。 */
+export function repairPrompt(issues: string[], context?: RepairPromptContext): string {
+  const finalPlan = context?.finalPlan?.trim();
+  const changesDigest = context?.changesDigest?.trim();
+  const auditBody = context?.auditBody?.trim();
+  const lines: string[] = finalPlan
+    ? [
+        handoffReasonOpening('repairing', context?.handoff?.reason),
+        '请先对照下方的【最终方案】、【当前工作区已有改动摘要】（如有）和实际代码，对下列审计问题逐条表态：同意就修复，不同意就说明技术理由。',
+        '接手纪律：保留前任已正确落实的改动，不要无故推倒重做；只修复审计指出且你认同的问题（若前任遗漏了方案主体导致审计不通过，则按方案补齐）。',
+        '你现在是实施与修复阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工；具体文件或目录的禁改要求仍须遵守。',
+      ]
+    : [
+        '审计未通过。请先对下列问题逐条表态：同意就修复，不同意就说明技术理由。',
+      ];
+
+  lines.push(
     '',
     '回合结束前，**最后一行必须输出且只输出以下裁决之一**（供程序解析）：',
     '`REPAIR_DECISION: ACCEPT_ALL` —— 同意全部问题并已完成对应修复；',
     '`REPAIR_DECISION: ACCEPT_PARTIAL` —— 至少同意一条并已修复对应处，其余不同意的在正文说明理由；',
     '`REPAIR_DECISION: REJECT_ALL` —— 不同意全部问题，**不要改动文件**，只输出拒绝理由并结束回合。',
     '',
+    ...(finalPlan ? ['【待修复的审计问题】'] : []),
     ...issues.map((s, i) => `${i + 1}. ${s}`),
-  ].join('\n');
+  );
+
+  appendHandoffNotes(lines, context?.handoff);
+  if (auditBody) {
+    lines.push('', '【完整审计报告（供核对上下文与细节，仅针对上述待修复问题表态与修复）】', auditBody);
+  }
+  if (finalPlan) {
+    if (changesDigest) {
+      lines.push('', '【当前工作区已有改动摘要（前任执行者产出）】', changesDigest);
+    }
+    lines.push('', '【最终方案】', finalPlan);
+  }
+  return lines.join('\n');
+}
+
+/** ⑦ 编排器托管的同会话追加 / 打断续跑提示词（全 8 引擎统一通道）。 */
+export function followUpTurnPrompt(
+  role: 'builder' | 'auditor',
+  stage: 'building' | 'repairing' | 'auditing',
+  items: readonly { text: string; attachmentCount?: number }[],
+  opts?: { interrupted?: boolean },
+): string {
+  const interrupted = Boolean(opts?.interrupted);
+  const opening =
+    role === 'auditor'
+      ? interrupted
+        ? '刚才已按用户要求暂停当前审计步骤。请结合以下用户的最新关注点，继续完成对当前改动的核查并给出完整审计结论：'
+        : '上一轮审计已收笔，用户追加了以下补充关注点。请继续核查并输出最终完整的审计结论：'
+      : interrupted
+        ? '刚才已按用户要求暂停当前执行步骤。请从当前工作区进度出发，优先结合以下用户的最新指令继续完成（保留已完成的正确改动，勿无故推倒重做）：'
+        : '上一轮执行已收笔，用户在提交审计前追加了以下补充指令。请在当前改动基础上继续落实完成后汇报：';
+
+  const normalized = items.map((it) => {
+    const t = it.text.trim();
+    if (t) return t;
+    return it.attachmentCount ? `（见附带的 ${it.attachmentCount} 个附件）` : '（见附带附件）';
+  });
+  const body =
+    normalized.length === 1 ? [normalized[0]!] : normalized.map((line, i) => `${i + 1}. ${line}`);
+
+  const lines = [opening, '', ...body];
+  if (stage === 'repairing') {
+    lines.push(
+      '',
+      '完成后请仍在回复的**最后一行**输出最终裁决：`REPAIR_DECISION: ACCEPT_ALL`、`REPAIR_DECISION: ACCEPT_PARTIAL` 或 `REPAIR_DECISION: REJECT_ALL`。',
+    );
+  } else if (stage === 'auditing') {
+    lines.push(
+      '',
+      '完成后请仍在回复的**最后一行**输出最终裁决：`VERDICT: PASS` 或 `VERDICT: FAIL`（若为 FAIL，请在裁决行之前完整列出「### 必须修复的问题」小节，包含仍未解决的问题）。',
+    );
+  }
+  return lines.join('\n');
 }
 
 /** REPAIR_DECISION 裁决行正则：冒号接受半角与全角 —— 与 {@link VERDICT_LINE}
@@ -297,12 +443,74 @@ export function continueBuildPrompt(): string {
  *  只认半角会把它误判成「未交卷」而白烧一次重审）。三处消费点共用同一口径。 */
 const VERDICT_LINE = /VERDICT[:：]\s*(PASS|FAIL)/i;
 
-/** 「必须修复的问题」小节标题（中英兼容，含任务卡/待办式标题）。 */
-const MUST_FIX_HEADER =
-  /^\s*(?:#{1,6}\s*)?(?:必须修复的问题|需要修复的问题|待修复问题|必改项|必须修复|需修复|Must[- ]fix(?:ed)?\s+(?:issues?|problems?|items?)|Issues? to fix|Required fixes?|Blocking issues?)\s*[:：]?\s*$/i;
+/** Markdown ATX 章节标题行（提取层级与标题正文）。 */
+const MD_HEADING_CAPTURE = /^\s*(#{1,6})\s+(.+?)\s*$/;
+/** 独立加粗小节行（如 `**必须修复的问题**：` / `**已通过项**`）。 */
+const STANDALONE_BOLD_HEADER = /^\s*(?:\*\*|__)([^*\n_]+?)(?:\*\*|__)(\s*[:：])?\s*$/;
+/** 列表项包装的纯加粗小节头（如 `- **已通过项**：` / `1. **必须修复的问题**：`，冒号后无正文）。 */
+const BULLET_BOLD_HEADER = /^\s*(?:[-*+]\s+|[•·]\s*|\d+[.)]\s+|\d+、\s*)(?:\*\*|__)([^*\n_]+?)(?:\*\*|__)(\s*[:：])?\s*$/;
+/** 代码围栏起止行（避免把代码块里的注释/行误收为审计条目）。 */
+const FENCE_LINE = /^\s*(?:```|~~~)/;
 
-/** Markdown 章节标题行。 */
-const MD_HEADING = /^\s*#{1,6}\s/;
+/** 归一章节标题文本：剥离加粗、序号前缀（如 `2.` / `二、`）、尾部括号计数说明（如 `（共 3 项）`）及冒号。 */
+function normalizeAuditSectionTitle(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^(?:\*\*|__)(.+?)(?:\*\*|__)$/, '$1')
+    .trim()
+    .replace(/^(?:[一二三四五六七八九十]+[、.．)\s]+|\d+[.)、]\s*)/, '')
+    .trim()
+    .replace(/(?:\s*[（(][^）)\n]{1,32}[）)])+\s*[:：]?\s*$/, '')
+    .replace(/\s*[:：]\s*$/, '')
+    .trim();
+}
+
+/** 「必须修复的问题」类小节标题（中英同义兼容，归一后整串匹配，防正文句子误触发）。 */
+const MUST_FIX_SECTION_RE =
+  /^(?:必须修复的问题|需要修复的问题|待修复(?:的)?问题|待修复项|必改项|必须修复|需修复|需要修复|需修改的问题|需要修改的问题|未通过(?:的)?(?:项|问题|检查)|阻塞(?:问题|项)|阻断(?:问题|项)|发现的问题|存在的问题|主要问题|核心问题|问题清单|问题列表|缺陷清单|缺陷列表|Must[- ]fix(?:ed)?(?:\s+(?:issues?|problems?|items?))?|Issues?\s+to\s+fix|Required\s+fix(?:es)?|Blocking\s+(?:issues?|items?|problems?)|Failed\s+(?:items?|checks?)|Issues?\s+found|Problems?\s+found|Critical\s+issues?|Defects?)$/i;
+
+/** 「已通过项 / 非阻塞建议 / 总结」类非待修小节标题：兜底提取跳过，必改小节遇到时终止采集。 */
+const NON_ISSUE_SECTION_RE =
+  /^(?:已通过(?:的)?(?:项|检查|检查项|项目|验证)?|通过(?:的)?(?:项|检查|检查项)|已验证(?:项|通过)?|验证通过(?:项)?|核查通过(?:项)?|符合项|审查通过(?:项)?|非阻塞(?:建议|项|问题|说明|提示)?|可选(?:建议|改进|优化|项)|优化建议|改进建议|次要建议|建议项|建议|总结|审计总结|审查概要|审查结论|Passed(?:\s+(?:items?|checks?))?|Verified(?:\s+(?:items?|checks?))?|What\s+passed|Checks?\s+passed|Non[- ]blocking(?:\s+(?:issues?|items?|suggestions?|notes?))?|Optional(?:\s+(?:suggestions?|improvements?))?|Suggestions?|Nice\s+to\s+have|Summary)$/i;
+
+interface ParsedAuditSectionHeader {
+  kind: 'atx' | 'bold' | 'bullet-bold' | 'plain';
+  /** ATX 层级 1..6；非 ATX 标题为 7。 */
+  level: number;
+  indent: number;
+  title: string;
+}
+
+function parseAuditSectionHeader(raw: string): ParsedAuditSectionHeader | null {
+  const indent = raw.match(/^\s*/)?.[0].length ?? 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const atx = MD_HEADING_CAPTURE.exec(trimmed);
+  if (atx) {
+    return { kind: 'atx', level: atx[1]!.length, indent, title: normalizeAuditSectionTitle(atx[2]!) };
+  }
+  const bold = STANDALONE_BOLD_HEADER.exec(trimmed);
+  if (bold) {
+    const title = normalizeAuditSectionTitle(bold[1]!);
+    const hasColon = Boolean(bold[2]);
+    if (MUST_FIX_SECTION_RE.test(title) || NON_ISSUE_SECTION_RE.test(title) || (hasColon && title.length <= 24)) {
+      return { kind: 'bold', level: 7, indent, title };
+    }
+  }
+  const bulletBold = BULLET_BOLD_HEADER.exec(trimmed);
+  if (bulletBold) {
+    const title = normalizeAuditSectionTitle(bulletBold[1]!);
+    const hasColon = Boolean(bulletBold[2]);
+    if (MUST_FIX_SECTION_RE.test(title) || NON_ISSUE_SECTION_RE.test(title) || (hasColon && title.length <= 24)) {
+      return { kind: 'bullet-bold', level: 7, indent, title };
+    }
+  }
+  const plainTitle = normalizeAuditSectionTitle(trimmed);
+  if (plainTitle && (MUST_FIX_SECTION_RE.test(plainTitle) || NON_ISSUE_SECTION_RE.test(plainTitle))) {
+    return { kind: 'plain', level: 7, indent, title: plainTitle };
+  }
+  return null;
+}
 
 /** 列表项前缀正则：`-`/`*`/`+` 与 ASCII 编号 `1.`/`1)` 后必须跟空白，绝不能吞掉 `**加粗**`、`*斜体*` 或误把 `0.1ms` 小数点当编号列表；中文 `1、` 保留 `\s*` 兼容。 */
 const AUDIT_ISSUE_LIST_LINE = /^\s*(?:[-*+]\s+|[•·]\s*|\d+[.)]\s+|\d+、\s*)/;
@@ -310,28 +518,59 @@ const AUDIT_ISSUE_MARKER_HEAD = /^\s*(?:[-*+]\s+|[•·]\s*|\d+[.)]\s+|\d+、\s*
 const AUDIT_ISSUE_SECONDARY_BULLET = /^(?:[-*+]\s+|[•·]\s*)/;
 
 /** 审计正文 → 可执行问题条目：
- *  - afterHeaderOnly=true：只取「必须修复的问题」小节内的条目；
- *  - afterHeaderOnly=false（兜底）：取全文的列表行（跳过表格行/标题行）。
+ *  - afterHeaderOnly=true：只取「必须修复的问题」类小节内的条目（兼容 ATX / 加粗 / 列表加粗 / 序号 / 计数后缀，允许小节内子标题）；
+ *  - afterHeaderOnly=false（兜底）：取全文的列表行，跳过表格行、标题行、代码块以及「已通过项 / 非阻塞建议」小节。
  *  去重后返回，单条最短 5 字符。 */
 function extractAuditIssues(text: string, afterHeaderOnly: boolean): string[] {
   const issues: string[] = [];
   let capturing = !afterHeaderOnly;
-  let seenHeader = false;
+  let captureHeader: ParsedAuditSectionHeader | null = null;
+  let skippingNonIssue: ParsedAuditSectionHeader | null = null;
+  let inFence = false;
   for (const raw of text.split('\n')) {
     const line = raw.trim();
+    if (FENCE_LINE.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
     if (VERDICT_LINE.test(line)) break;
+    const header = parseAuditSectionHeader(raw);
     if (afterHeaderOnly) {
-      if (!seenHeader) {
-        if (MUST_FIX_HEADER.test(line)) {
-          seenHeader = true;
+      if (!captureHeader) {
+        if (header && MUST_FIX_SECTION_RE.test(header.title)) {
+          captureHeader = header;
           capturing = true;
         }
         continue;
       }
-      // 进入下一章节（非必须修复的标题）即结束采集。
-      if (MD_HEADING.test(line)) break;
+      if (header) {
+        const isNonIssue = NON_ISSUE_SECTION_RE.test(header.title);
+        const endsCapture =
+          isNonIssue ||
+          (captureHeader.kind === 'atx'
+            ? header.kind === 'atx' && header.level <= captureHeader.level
+            : header.kind === 'atx' ||
+              (header.kind !== 'bullet-bold' && captureHeader.kind !== 'bullet-bold') ||
+              header.indent <= captureHeader.indent);
+        if (endsCapture) break;
+        // 必改小节内的更深层级子标题/分组标签不中断采集，也不作为裸问题条目收入。
+        continue;
+      }
     } else {
-      if (MD_HEADING.test(line)) continue;
+      if (header) {
+        if (NON_ISSUE_SECTION_RE.test(header.title)) {
+          skippingNonIssue = header;
+        } else if (skippingNonIssue) {
+          const endsSkip =
+            skippingNonIssue.kind === 'atx'
+              ? header.kind === 'atx' && header.level <= skippingNonIssue.level
+              : header.kind === 'atx' || header.indent <= skippingNonIssue.indent;
+          if (endsSkip) skippingNonIssue = null;
+        }
+        continue;
+      }
+      if (skippingNonIssue) continue;
       // 兜底模式只收明确的列表条目，避免把正文段落当问题。
       if (!AUDIT_ISSUE_LIST_LINE.test(line)) continue;
     }

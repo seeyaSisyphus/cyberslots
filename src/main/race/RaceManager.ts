@@ -17,7 +17,7 @@ import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineEventEnvelope, EngineId, SteerCancelResult, UsageInfo } from '@shared/types';
 import { capabilityOf } from '@shared/engineCapabilities';
 import { engineManifest } from '@shared/engines';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceOutcome, RaceRole, RaceRoleConfig, RaceSteerableRole } from '@shared/race';
+import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceOutcome, RaceRole, RaceRoleConfig, RaceSendSteeringOptions, RaceSteerableRole, RaceSteeringDelivery } from '@shared/race';
 import { isTerminalStage, raceOutcome } from '@shared/race';
 import type { RaceViewEnvelopeHead, RaceViewModel } from '@shared/raceViewModel';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
@@ -172,12 +172,14 @@ export class RaceManager implements RaceSessionHost {
     if (needsWrite) this.persist(persisted);
     this.projector = new RaceViewModelProjector(sessions, {
       isAwaitingBgDrain: (sid) => this.isAwaitingBgDrain(sid),
+      isRoleTurnSettling: (raceId, role, sid) => this.isRoleTurnSettling(raceId, role, sid),
       readClaudeAliases: options.readClaudeAliases,
       initialEpoch: options.initialEpoch,
       now: this.nowMs,
     });
     this.remoteProjector = new RaceViewModelProjector(sessions, {
       isAwaitingBgDrain: (sid) => this.isAwaitingBgDrain(sid),
+      isRoleTurnSettling: (raceId, role, sid) => this.isRoleTurnSettling(raceId, role, sid),
       readClaudeAliases: options.readClaudeAliases,
       initialEpoch: this.projector.currentEpoch,
       now: this.nowMs,
@@ -307,6 +309,11 @@ export class RaceManager implements RaceSessionHost {
     return this.orchestrator.roleRunner.isAwaitingBgDrain(sessionId);
   }
 
+  /** 该角色回合是否仍在编排器/结算器持有期内（派发中 / 静默防抖窗 / 同步收尾衔接）。 */
+  isRoleTurnSettling(raceId: string, role: RaceRole, sessionId: string): boolean {
+    return this.orchestrator.roleRunner.isRoleTurnSettling(raceId, role, sessionId);
+  }
+
   /** 用户选定采纳策略（+可选评语）→ 裁判产出最终方案。 */
   adopt(raceId: string, strategy: RaceAdoptStrategy, comment?: string): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'adopt' })) return;
@@ -383,14 +390,14 @@ export class RaceManager implements RaceSessionHost {
     this.runSynchronizedCommand(raceId, () => this.orchestrator.dismissPreJudge(raceId));
   }
 
-  /** Inject into the current builder/auditor turn; resolve only after actual steer acceptance. */
+  /** Inject or queue an intervention for the current builder/auditor turn. */
   sendSteering(
     raceId: string,
     sessionId: string,
     text: string,
     attachments: string[] = [],
-    opts?: { clientId?: string; replaceSteerId?: string },
-  ): Promise<{ delivery: 'steered' }> {
+    opts?: RaceSendSteeringOptions,
+  ): Promise<{ delivery: RaceSteeringDelivery }> {
     return this.orchestrator.sendSteering(raceId, sessionId, text, attachments, opts);
   }
 
@@ -565,6 +572,12 @@ export class RaceManager implements RaceSessionHost {
 
   changesDigest(sessionId: string): Promise<string> {
     return this.sessions.changesDigest(sessionId);
+  }
+
+  changesDigestMany(sessionIds: readonly string[]): Promise<string> {
+    return this.sessions.changesDigestMany
+      ? this.sessions.changesDigestMany(sessionIds)
+      : this.sessions.changesDigest(sessionIds[sessionIds.length - 1] ?? '');
   }
 
   /** 回合完成判定 —— codex 对大 prompt 会拆多个内部回合（探索回合
@@ -1027,21 +1040,28 @@ export class RaceManager implements RaceSessionHost {
     return true;
   }
 
-  /** 把指定赛马的 Builder 会话挂到其宿主对话变更台账。 */
+  /** 把指定赛马历任 Builder 会话挂到其宿主对话变更台账。 */
   private linkBuilderToHost(raceId: string): void {
     const g = this.orchestrator.get(raceId);
     const parentSessionId = g?.parentSessionId;
-    const builderSessionId = g?.sessions.builder;
-    if (!parentSessionId || !builderSessionId) return;
-    this.sessions.linkChanges(parentSessionId, builderSessionId);
+    if (!g || !parentSessionId) return;
+    const ids = new Set<string>(g.builderSessions ?? []);
+    if (g.sessions.builder) ids.add(g.sessions.builder);
+    for (const sid of ids) {
+      this.sessions.linkChanges(parentSessionId, sid);
+    }
   }
 
   /** 启动时补齐历史赛马的 Builder 挂接（linkChanges 幂等，新赛马在
    *  builder 角色会话创建事件里即时挂接，不依赖这里的全量回填）。 */
   private backfillBuilderLinks(groups: RaceGroup[]): void {
     for (const g of groups) {
-      if (!g.parentSessionId || !g.sessions.builder) continue;
-      this.sessions.linkChanges(g.parentSessionId, g.sessions.builder);
+      if (!g.parentSessionId) continue;
+      const ids = new Set<string>(g.builderSessions ?? []);
+      if (g.sessions.builder) ids.add(g.sessions.builder);
+      for (const sid of ids) {
+        this.sessions.linkChanges(g.parentSessionId, sid);
+      }
     }
   }
 

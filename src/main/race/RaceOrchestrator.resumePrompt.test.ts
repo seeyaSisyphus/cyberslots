@@ -378,5 +378,185 @@ describe('赛马中断恢复的提示词口径', () => {
     expect(g.error).toBeUndefined();
     expect(g.interrupted).toBe(false);
     expect(h.events.some((e) => e.type === 'race.stage' && e.stage === 'repairing')).toBe(true);
+    // 换上来的空白新执行者（role-1）必须收到【最终方案】、接手说明与前任改动摘要
+    const newBuilderSent = h.sent.filter((s) => s.sessionId === 'role-1');
+    expect(newBuilderSent).toHaveLength(1);
+    expect(newBuilderSent[0]!.text).toContain('【最终方案】');
+    expect(newBuilderSent[0]!.text).toContain(FINAL_PLAN);
+    expect(newBuilderSent[0]!.text).toContain('新切换的执行者');
+    expect(newBuilderSent[0]!.text).toContain('M a.ts (+1/-1)');
+    expect(newBuilderSent[0]!.text).toContain('改 b.ts 未完成');
+    expect(g.builderPlanSessions).toContain('role-1');
+    expect(g.builderSessions).toEqual(['b1', 'role-1']);
+  });
+
+  it('T12 沿用原执行者进入修复不重发【最终方案】；换新执行者首轮附带方案，同新执行者第 2 轮修复不再重复灌方案', async () => {
+    const h = makeHarness();
+    const auditablePlan = [
+      '## 目标',
+      '将配置解析与修复交接逻辑收口到统一编排器入口，保证执行者在首次执行和修复期换引擎接手时都能获得完整实施方案与工作区上下文。',
+      '## 实施步骤',
+      '1. 在 src/a.ts 完成核心状态迁移与持久化字段记录，确保跨阶段不丢失执行者交接信息；',
+      '2. 在 src/b.ts 补齐边界校验、异常回滚与跨会话改动摘要聚合逻辑；',
+      '3. 在回归单测中覆盖首次实施、同执行者修复、换执行者接手与复审汇总全链路。',
+      '## 验收标准',
+      '定向单测与 typecheck 全部通过，换执行者后不再缺失最终方案，复审摘要包含历任执行者改动。',
+      '## 风险与回滚',
+      '改动局限在编排层与纯函数提示词模块，可按单提交整体回滚，无破坏性数据迁移。',
+    ].join('\n');
+    const digestManyCalls: Array<readonly string[]> = [];
+    const perSessionDigest: Record<string, string> = {
+      b1: 'M a.ts (+10/-2)',
+      'role-2': 'M b.ts (+8/-0)',
+    };
+    h.host.changesDigest = async (sid) => perSessionDigest[sid] ?? '';
+    h.host.changesDigestMany = async (sids) => {
+      digestManyCalls.push([...sids]);
+      return sids.map((id) => perSessionDigest[id]).filter(Boolean).join('\n');
+    };
+    const g = makeGroup({
+      stage: 'judging',
+      finalPlan: auditablePlan,
+      sessions: { builder: 'b1' },
+      maxRepairRounds: 3,
+    });
+    const orch = new RaceOrchestrator(h.host, [g]);
+
+    // 1) 真实发车路径 finalize → building：b1 收到方案并记入 builderPlanSessions
+    orch.finalize(g.id);
+    await flush();
+    expect(g.stage).toBe('building');
+    expect(g.builderPlanSessions).toEqual(['b1']);
+    expect(h.sent.at(-1)?.text).toContain('【最终方案】');
+
+    // 2) b1 完赛 → 审计（role-1）判 FAIL → 进入第 1 轮修复（仍由 b1 承担）
+    h.endTurn('b1');
+    await flush();
+    expect(g.stage).toBe('auditing');
+    const auditorSid = g.sessions.auditor!;
+    // 审计交卷 FAIL
+    const origTranscript = h.host.transcript;
+    let auditorReply = AUDIT_FAIL;
+    h.host.transcript = (sid) => (sid === auditorSid ? auditorReply : origTranscript(sid));
+    h.endTurn(auditorSid);
+    await flush();
+
+    // 沿用原执行者 b1 → 绝不重发【最终方案】
+    expect(g.stage).toBe('repairing');
+    const b1Repair = h.sent.filter((s) => s.sessionId === 'b1').at(-1)!.text;
+    expect(b1Repair).toContain('REPAIR_DECISION');
+    expect(b1Repair).toContain('改 b.ts 未完成');
+    expect(b1Repair).not.toContain('【最终方案】');
+
+    // 3) 第 1 轮修复途中切换执行者引擎 → 弃用 b1、新建 role-2 并附带方案 + 前任改动摘要
+    orch.updateRole(g.id, 'builder', { engine: 'kimi', modelId: 'k3' });
+    await flush();
+    const newBuilderSid = g.sessions.builder!;
+    expect(newBuilderSid).not.toBe('b1');
+    const firstNewPrompt = h.sent.filter((s) => s.sessionId === newBuilderSid)[0]!.text;
+    expect(firstNewPrompt).toContain('【最终方案】');
+    expect(firstNewPrompt).toContain(auditablePlan);
+    expect(firstNewPrompt).toContain('M a.ts (+10/-2)');
+    expect(g.builderSessions).toEqual(['b1', newBuilderSid]);
+    expect(g.builderPlanSessions).toEqual(['b1', newBuilderSid]);
+
+    // 4) 新执行者修完 → 复审必须通过 changesDigestMany 汇总 b1 + newBuilder 两任改动
+    h.host.transcript = (sid) =>
+      sid === newBuilderSid ? '已修。\nREPAIR_DECISION: ACCEPT_ALL' : sid === auditorSid ? auditorReply : origTranscript(sid);
+    h.endTurn(newBuilderSid);
+    await flush();
+    expect(g.stage).toBe('auditing');
+    expect(digestManyCalls.at(-1)).toEqual(['b1', newBuilderSid]);
+    const reauditPrompt = h.sent.filter((s) => s.sessionId === auditorSid).at(-1)!.text;
+    expect(reauditPrompt).toContain('M a.ts (+10/-2)');
+    expect(reauditPrompt).toContain('M b.ts (+8/-0)');
+
+    // 5) 复审再次 FAIL → 第 2 轮修复仍由同一个 newBuilderSid 承担 → 不再重复灌【最终方案】
+    auditorReply = '### 必须修复的问题\n1. 补充边界单测\nVERDICT: FAIL';
+    h.endTurn(auditorSid);
+    await flush();
+    expect(g.stage).toBe('repairing');
+    expect(g.repairRound).toBe(2);
+    const secondNewPrompt = h.sent.filter((s) => s.sessionId === newBuilderSid).at(-1)!.text;
+    expect(secondNewPrompt).toContain('补充边界单测');
+    expect(secondNewPrompt).not.toContain('【最终方案】');
+  });
+
+  it('T13 新执行者首轮交接被安全门拦下 → 撤回 builderPlanSessions，下次恢复仍补发【最终方案】', async () => {
+    let blockOnce = true;
+    const h = makeHarness({
+      failPromptFor: (sid) => {
+        if (sid === 'role-1' && blockOnce) {
+          blockOnce = false;
+          return true;
+        }
+        return false;
+      },
+    });
+    const g = makeGroup({
+      stage: 'repairing',
+      repairRound: 1,
+      sessions: { builder: 'b1' },
+      builderPlanSessions: ['b1'],
+      builderSessions: ['b1'],
+      audit: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL },
+      repairHistory: [
+        { round: 1, trigger: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL }, startedAt: 1 },
+      ],
+    });
+    const orch = new RaceOrchestrator(h.host, [g]);
+
+    orch.updateRole(g.id, 'builder', { engine: 'kimi', modelId: 'k3' });
+    await flush();
+    // 首次投递被拦截：role-1 未收到方案，必须撤回标记
+    expect(g.sessions.builder).toBe('role-1');
+    expect(g.builderPlanSessions).toEqual(['b1']);
+    expect(g.repairHistory![0]!.builderStartedFor).toBeUndefined();
+
+    // 下次恢复必须重新发完整交接方案，不能退化为缺方案或「从中断点继续」
+    orch.resume(g.id);
+    await flush();
+    const sent = h.sent.filter((s) => s.sessionId === 'role-1');
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.text).toContain('【最终方案】');
+    expect(sent[0]!.text).toContain(FINAL_PLAN);
+    expect(g.builderPlanSessions).toEqual(['b1', 'role-1']);
+  });
+
+  it('T14 前任执行者 REJECT_ALL 停等人工后切换新执行者 → 新执行者真正上场修复并携带【最终方案】', async () => {
+    const h = makeHarness();
+    const g = makeGroup({
+      stage: 'repairing',
+      repairRound: 1,
+      interrupted: true,
+      error: '执行者拒绝全部审计意见，回合已停止，请人工介入',
+      sessions: { builder: 'b1', auditor: 'a1' },
+      builderPlanSessions: ['b1'],
+      builderSessions: ['b1'],
+      audit: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL },
+      repairHistory: [
+        {
+          round: 1,
+          trigger: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL },
+          decision: 'reject_all',
+          builderStartedFor: 'b1',
+          startedAt: 1,
+          endedAt: 2,
+        },
+      ],
+    });
+    const orch = new RaceOrchestrator(h.host, [g]);
+
+    orch.updateRole(g.id, 'builder', { engine: 'kimi', modelId: 'k3' });
+    await flush();
+
+    // 不得因前任 decision='reject_all' 跳过修复直接重审
+    expect(g.stage).toBe('repairing');
+    expect(g.sessions.builder).toBe('role-1');
+    const newBuilderPrompts = h.sent.filter((s) => s.sessionId === 'role-1');
+    expect(newBuilderPrompts).toHaveLength(1);
+    expect(newBuilderPrompts[0]!.text).toContain('【最终方案】');
+    expect(newBuilderPrompts[0]!.text).toContain('改 b.ts 未完成');
+    expect(h.sent.some((s) => s.sessionId === 'a1')).toBe(false);
   });
 });

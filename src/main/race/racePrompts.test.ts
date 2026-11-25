@@ -7,7 +7,18 @@ import { describe, expect, it } from 'vitest';
 
 import { serializeContextSeed, type RaceSeedItem } from '@shared/raceSeed';
 
-import { finalPlanProblems, auditPrompt, judgeFusePrompt, judgePlanFixPrompt, parseAuditVerdict, taskWithRaceContext, taskWithSeed } from './racePrompts';
+import {
+  auditPrompt,
+  builderPrompt,
+  finalPlanProblems,
+  followUpTurnPrompt,
+  judgeFusePrompt,
+  judgePlanFixPrompt,
+  parseAuditVerdict,
+  repairPrompt,
+  taskWithRaceContext,
+  taskWithSeed,
+} from './racePrompts';
 
 const seedItem = (text: string, extra: Partial<RaceSeedItem> = {}): RaceSeedItem => ({
   id: `i-${text}`,
@@ -173,6 +184,119 @@ describe('parseAuditVerdict', () => {
       '**【阻塞项】缺少校验** — 必须补齐',
       '**第二条阻塞项**：详述',
     ]);
+  });
+
+  it('过滤「已通过项 / 非阻塞建议」并兼容列表加粗 / 编号 / 计数后缀必改标题', () => {
+    // 复现用户实拍：审计员用 `- **已通过项**：` 与 `- **必须修复的问题**：` 分节
+    const bulletBoldReport = [
+      '- **已通过项**：',
+      '  - `npm run typecheck` 全部通过 (退出码 `0`)。',
+      '  - 门禁自检全部通过：`check-reuse.mjs --selftest`。',
+      '- **必须修复的问题**：',
+      '  - `src/main/race/RaceOrchestrator.ts` 修复换执行者时未附带最终方案。',
+      '  - 缺少多任 builder 的改动摘要聚合。',
+      '- **非阻塞建议**：',
+      '  - 后续可补充注释说明。',
+      'VERDICT: FAIL',
+    ].join('\n');
+    const r1 = parseAuditVerdict(bulletBoldReport);
+    expect(r1.passed).toBe(false);
+    expect(r1.issues).toEqual([
+      '`src/main/race/RaceOrchestrator.ts` 修复换执行者时未附带最终方案。',
+      '缺少多任 builder 的改动摘要聚合。',
+    ]);
+
+    // 编号 + 计数后缀标题 + 节内子标题 + 代码块围栏
+    const numberedWithSub = [
+      '## 1. 已通过项',
+      '- typecheck 通过',
+      '## 2. 必须修复的问题（共 2 项）',
+      '### 2.1 空值边界',
+      '- `foo.ts` 未处理空指针输入。',
+      '```ts',
+      '- notAnIssueInsideCodeFence();',
+      '```',
+      '### 2.2 回归测试',
+      '- 缺少异常路径单测覆盖。',
+      '## 3. 优化建议',
+      '- 可提取一个小 helper。',
+      'VERDICT: FAIL',
+    ].join('\n');
+    const r2 = parseAuditVerdict(numberedWithSub);
+    expect(r2.issues).toEqual([
+      '`foo.ts` 未处理空指针输入。',
+      '缺少异常路径单测覆盖。',
+    ]);
+
+    // 纯加粗整条问题（不带冒号）不得被误判为小节标题而吞掉
+    const boldItem = parseAuditVerdict([
+      '### 必须修复的问题',
+      '1. **缺少空值校验导致运行时崩溃**',
+      '2. **未更新对应回归测试**',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(boldItem.issues).toEqual([
+      '**缺少空值校验导致运行时崩溃**',
+      '**未更新对应回归测试**',
+    ]);
+
+    // 兜底模式（无标准必改标题）：必须跳过「已通过项」与「非阻塞建议」小节，不把通过项当待修项
+    const fallbackWithPassed = parseAuditVerdict([
+      '- **已通过项**：',
+      '  - `npm run typecheck` 全部通过。',
+      '  - 门禁自检全部通过。',
+      '## 审查明细',
+      '- 缺少 builder 换人后的方案上下文交接。',
+      '## 非阻塞建议',
+      '- 注释可以更简洁。',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(fallbackWithPassed.issues).toEqual([
+      '缺少 builder 换人后的方案上下文交接。',
+    ]);
+
+    // 整篇 FAIL 报告只有已通过项、无真正问题 → 提取为空（交由编排器 audit-stalled 拦截而非空转修复）
+    const onlyPassed = parseAuditVerdict([
+      '- **已通过项**：',
+      '  - `npm run typecheck` 全部通过。',
+      'VERDICT: FAIL',
+    ].join('\n'));
+    expect(onlyPassed.passed).toBe(false);
+    expect(onlyPassed.issues).toEqual([]);
+  });
+});
+
+describe('repairPrompt（沿用原执行者 vs 换新执行者交接）', () => {
+  it('沿用原执行者（无 finalPlan）保持精简，不重复灌入最终方案，可选附带完整审计报告', () => {
+    const basic = repairPrompt(['缺少边界校验']);
+    expect(basic).toContain('审计未通过');
+    expect(basic).toContain('1. 缺少边界校验');
+    expect(basic).not.toContain('【最终方案】');
+    expect(basic).not.toContain('新切换的执行者');
+
+    const withBody = repairPrompt(['缺少边界校验'], { auditBody: '## 审计详情\nLine 42 缺 null 判空。' });
+    expect(withBody).toContain('【完整审计报告');
+    expect(withBody).toContain('Line 42 缺 null 判空');
+    expect(withBody).not.toContain('【最终方案】');
+  });
+
+  it('新切换执行者（带 finalPlan）附带接手纪律、已有改动摘要、审计报告与完整最终方案', () => {
+    const handoff = repairPrompt(['补齐 b.ts 逻辑'], {
+      finalPlan: '## 目标\n完成 X\n## 步骤\n1. 改 a.ts\n2. 改 b.ts',
+      changesDigest: 'M a.ts (+20/-3)',
+      auditBody: '### 必须修复的问题\n1. 补齐 b.ts 逻辑',
+    });
+    expect(handoff).toContain('新切换的执行者');
+    expect(handoff).toContain('不要无故推倒重做');
+    expect(handoff).toContain('不是规划评审');
+    expect(handoff).toContain('REPAIR_DECISION: ACCEPT_ALL');
+    expect(handoff).toContain('【待修复的审计问题】');
+    expect(handoff).toContain('1. 补齐 b.ts 逻辑');
+    expect(handoff).toContain('【完整审计报告');
+    expect(handoff).toContain('【当前工作区已有改动摘要（前任执行者产出）】');
+    expect(handoff).toContain('M a.ts (+20/-3)');
+    expect(handoff).toContain('【最终方案】');
+    expect(handoff).toContain('完成 X');
   });
 });
 
@@ -363,5 +487,48 @@ describe('taskWithSeed —— conversation 双模式导语', () => {
     const prompt = judgeFusePrompt(task, [{ label: 'A', plan: 'A 方案', rebuttal: 'A 反驳' }], 'adoptA');
     expect(prompt).toContain('严禁盲从前序助手的方案倾向');
     expect(prompt).toContain('【助手分析与定位】');
+  });
+});
+
+describe('builderPrompt / auditPrompt / followUpTurnPrompt · 换人结构化交接与统一追加提示词', () => {
+  it('builderPrompt 传入结构化交接包时包含退场原因、改动摘要、前任自述、用户补充指令与最终方案', () => {
+    const fresh = builderPrompt('## 方案正文');
+    expect(fresh).not.toContain('接手纪律');
+
+    const handoff = builderPrompt('## 方案正文', {
+      reason: 'failed',
+      errorSummary: 'rate limit exceeded',
+      lastProgress: '已完成 src/a.ts，尚未改 b.ts',
+      userNotes: ['注意保留旧接口兼容'],
+      changesDigest: 'M src/a.ts (+12/-3)',
+    });
+    expect(handoff).toContain('前任执行者异常失败退出');
+    expect(handoff).toContain('接手纪律');
+    expect(handoff).toContain('【前任退出/报错摘要】');
+    expect(handoff).toContain('rate limit exceeded');
+    expect(handoff).toContain('已完成 src/a.ts，尚未改 b.ts');
+    expect(handoff).toContain('【用户中途补充指令（必须一并遵守）】');
+    expect(handoff).toContain('1. 注意保留旧接口兼容');
+    expect(handoff).toContain('M src/a.ts (+12/-3)');
+    expect(handoff).toContain('## 方案正文');
+  });
+
+  it('auditPrompt 传入用户补充审计关注点时自动附带核查列表', () => {
+    const out = auditPrompt('## 方案', 'M a.ts (+1/-0)', { userNotes: ['重点核查并发锁顺序'] });
+    expect(out).toContain('【用户补充审计关注点（请一并重点核查）】');
+    expect(out).toContain('1. 重点核查并发锁顺序');
+  });
+
+  it('followUpTurnPrompt 按角色、阶段与是否打断生成明确收尾裁决要求', () => {
+    const repairFollow = followUpTurnPrompt('builder', 'repairing', [{ text: '补边界单测' }], { interrupted: true });
+    expect(repairFollow).toContain('刚才已按用户要求暂停当前执行步骤');
+    expect(repairFollow).toContain('补边界单测');
+    expect(repairFollow).toContain('REPAIR_DECISION: ACCEPT_ALL');
+
+    const auditFollow = followUpTurnPrompt('auditor', 'auditing', [{ text: '检查回滚路径' }, { text: '核对类型' }]);
+    expect(auditFollow).toContain('上一轮审计已收笔');
+    expect(auditFollow).toContain('1. 检查回滚路径');
+    expect(auditFollow).toContain('2. 核对类型');
+    expect(auditFollow).toContain('VERDICT: PASS');
   });
 });

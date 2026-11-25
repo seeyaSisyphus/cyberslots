@@ -52,6 +52,7 @@ export interface SessionQueryPort {
   getMessages(sessionId: string): UnifiedMessage[];
   transcript(sessionId: string): string;
   changesDigest(sessionId: string): Promise<string>;
+  changesDigestMany?(sessionIds: readonly string[]): Promise<string>;
   sessionModelOf(sessionId: string): string | undefined;
   normalizeModelName(model: string): string;
   engineRef(sessionId: string): { engine: EngineId; engineSessionId?: string } | undefined;

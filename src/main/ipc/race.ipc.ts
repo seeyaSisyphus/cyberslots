@@ -5,7 +5,15 @@
 import { statSync } from 'node:fs';
 import { IPC } from '@shared/ipc';
 import { imageLimitForEngine, MOBILE_IMAGE_BASE64_MAX } from '@shared/mobileImagePolicy';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig, RaceSteerableRole } from '@shared/race';
+import type {
+  RaceAdoptStrategy,
+  RaceCreateRequest,
+  RaceInterventionMode,
+  RaceRole,
+  RaceRoleConfig,
+  RaceSendSteeringOptions,
+  RaceSteerableRole,
+} from '@shared/race';
 import { inlineImageMime } from '../engine/attachments';
 import { handleIpc as handle } from '../util/ipcHandle';
 import type { IpcRegisterContext } from './types';
@@ -46,7 +54,7 @@ export function registerRaceIpc({ race, apps }: IpcRegisterContext): void {
       sessionId: string,
       text: string,
       attachments?: string[],
-      opts?: { clientId?: string; replaceSteerId?: string },
+      opts?: RaceSendSteeringOptions,
     ) => {
       const group = race.get(raceId);
       const role = group?.sessions.builder === sessionId && (group.stage === 'building' || group.stage === 'repairing')
@@ -67,11 +75,17 @@ export function registerRaceIpc({ race, apps }: IpcRegisterContext): void {
           if (totalBytes > MOBILE_IMAGE_BASE64_MAX * 0.75) throw new Error('race_invalid_image_attachment');
         }
       }
-      const cleanOpts =
+      const rawMode = opts && typeof opts === 'object' ? opts.mode : undefined;
+      const mode: RaceInterventionMode | undefined =
+        rawMode === 'steer' || rawMode === 'after_turn' || rawMode === 'interrupt' ? rawMode : undefined;
+      if (rawMode !== undefined && !mode) throw new Error('race_invalid_intervention_mode');
+      const cleanOpts: RaceSendSteeringOptions | undefined =
         opts && typeof opts === 'object'
           ? {
               ...(typeof opts.clientId === 'string' && opts.clientId.trim() ? { clientId: opts.clientId.trim().slice(0, 128) } : {}),
               ...(typeof opts.replaceSteerId === 'string' && opts.replaceSteerId.trim() ? { replaceSteerId: opts.replaceSteerId.trim().slice(0, 128) } : {}),
+              ...(mode ? { mode } : {}),
+              ...(typeof opts.promoteSteerId === 'string' && opts.promoteSteerId.trim() ? { promoteSteerId: opts.promoteSteerId.trim().slice(0, 128) } : {}),
             }
           : undefined;
       return apps.raceControl.sendSteering(raceId, sessionId, text, attachments, cleanOpts);

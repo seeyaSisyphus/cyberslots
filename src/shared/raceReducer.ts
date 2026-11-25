@@ -23,7 +23,9 @@ import type {
   RaceRepairRound,
   RaceRole,
   RaceRoleConfig,
+  RaceRoleHandoffNote,
   RaceStage,
+  RaceStageNote,
   RaceSteerableRole,
   RacerRole,
 } from './race';
@@ -55,6 +57,8 @@ export {
 export interface RaceRuntimeState {
   chainActive: boolean;
   resuming: boolean;
+  /** 当前持有 `resuming` 锁的阶段链代际；旧代链退出时不得误清新一代的 `resuming`。 */
+  resumingGeneration?: number;
   retryingRoles: RacerRole[];
   generation: number;
   activeAttempts: Partial<Record<RaceRole, string>>;
@@ -114,20 +118,23 @@ export type RaceTransition =
   | { type: 'role.sessionAssigned'; role: RaceRole; sessionId: string }
   | { type: 'role.sessionUnlinked'; role: RaceRole; expectedSessionId?: string }
   | { type: 'role.setPreparing'; role: RaceRole; preparing: boolean }
+  | { type: 'role.recordHandoff'; handoff: RaceRoleHandoffNote }
+  | { type: 'role.consumeHandoff' }
+  | { type: 'stageNotes.append'; role: RaceSteerableRole; id: string; text: string }
   | { type: 'racer.eliminate'; role: RacerRole; clearInterrupted?: boolean }
   | { type: 'racer.artifactStored'; key: keyof RaceArtifacts; value: string }
   | { type: 'planning.restart' }
   | { type: 'error.set'; message: string; role?: RaceRole }
   | { type: 'halt.markInterrupted'; message: string; clearChain?: boolean; pairError?: boolean }
   | { type: 'resume.clearInterrupted'; clearError?: boolean }
-  | { type: 'resume.begin' }
-  | { type: 'resume.end' }
+  | { type: 'resume.begin'; forceTakeover?: boolean }
+  | { type: 'resume.end'; generation?: number }
   | { type: 'building.markStarted'; sessionId: string }
   | { type: 'building.rollbackStarted'; sessionId: string }
   | { type: 'repair.openRound'; trigger: RaceAuditResult; startedAt?: number }
   | { type: 'repair.ensureRoundFromAudit'; startedAt?: number }
-  | { type: 'repair.startTurn'; round: number; builderMessageId: string; builderSessionId: string }
-  | { type: 'repair.rollbackStart'; round: number; builderSessionId: string }
+  | { type: 'repair.startTurn'; round: number; builderMessageId: string; builderSessionId: string; deliveredPlan?: boolean }
+  | { type: 'repair.rollbackStart'; round: number; builderSessionId: string; rollbackPlan?: boolean }
   | { type: 'repair.finishTurn'; round: number; decision?: RaceRepairDecision; endedAt?: number }
   | { type: 'repair.recordOutcome'; audit: RaceAuditResult }
   | { type: 'audit.record'; audit: RaceAuditResult }
@@ -141,6 +148,7 @@ export type RaceTransition =
   | { type: 'runtime.setAttempt'; role: RaceRole; attemptId?: string }
   | { type: 'runtime.setClocks'; stageAt?: number; roleAt?: Partial<Record<RaceRole, number>> }
   | { type: 'runtime.steerAccepted'; role: RaceSteerableRole; item: RacePendingSteer; replaceId?: string }
+  | { type: 'runtime.steerDequeueAfterTurn'; role: RaceSteerableRole; sessionId: string }
   | { type: 'runtime.steerConsumed'; sessionId: string; messageId: string }
   | { type: 'runtime.steerReturned'; sessionId: string; messageId: string; reason: RacePendingSteerReturnReason }
   | { type: 'runtime.steerDismissed'; role: RaceSteerableRole; steerId: string };
@@ -160,6 +168,18 @@ function planKeyOf(r: RacerRole): 'planA' | 'planB' | 'planC' {
 
 function rebutKeyOf(r: RacerRole): 'rebuttalA' | 'rebuttalB' | 'rebuttalC' {
   return r === 'racerA' ? 'rebuttalA' : r === 'racerB' ? 'rebuttalB' : 'rebuttalC';
+}
+
+function appendUniqueId(list: readonly string[] | undefined, id: string): string[] {
+  if (!id) return list ? [...list] : [];
+  if (list?.includes(id)) return [...list];
+  return [...(list ?? []), id];
+}
+
+function removeId(list: readonly string[] | undefined, id: string): string[] | undefined {
+  if (!list?.includes(id)) return list ? [...list] : undefined;
+  const next = list.filter((x) => x !== id);
+  return next.length > 0 ? next : undefined;
 }
 
 function nextRevision(record: RaceGroup, now: number, patch: Partial<RaceGroup>): RaceGroup {
@@ -186,6 +206,42 @@ export function toPersistedRaceGroup(g: RaceGroup): RaceGroup {
   return persisted;
 }
 
+const MAX_STAGE_NOTES = 12;
+const MAX_STAGE_NOTE_CHARS = 2000;
+
+function appendStageNotes(
+  cur: Partial<Record<RaceSteerableRole, RaceStageNote[]>> | undefined,
+  role: RaceSteerableRole,
+  entries: readonly RaceStageNote[],
+): Partial<Record<RaceSteerableRole, RaceStageNote[]>> | undefined {
+  const cleaned: RaceStageNote[] = [];
+  for (const e of entries) {
+    const text = e.text.trim().slice(0, MAX_STAGE_NOTE_CHARS);
+    if (text) cleaned.push({ id: e.id, text });
+  }
+  if (!cleaned.length) return cur;
+  const existing = cur?.[role] ? [...cur[role]!] : [];
+  let changed = false;
+  for (const e of cleaned) {
+    if (existing.some((x) => x.id === e.id || x.text === e.text)) continue;
+    existing.push(e);
+    changed = true;
+  }
+  if (!changed) return cur;
+  const bounded = existing.length > MAX_STAGE_NOTES ? existing.slice(-MAX_STAGE_NOTES) : existing;
+  return { ...(cur ?? {}), [role]: bounded };
+}
+
+function clearStageNotesForRole(
+  cur: Partial<Record<RaceSteerableRole, RaceStageNote[]>> | undefined,
+  role: RaceSteerableRole,
+): Partial<Record<RaceSteerableRole, RaceStageNote[]>> | undefined {
+  if (!cur?.[role]?.length) return cur;
+  const next = { ...cur };
+  delete next[role];
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
 const STEERABLE_ROLES: readonly RaceSteerableRole[] = ['builder', 'auditor'];
 
 function returnAcceptedSteers(
@@ -202,7 +258,7 @@ function returnAcceptedSteers(
     if (!list?.length) continue;
     let roleChanged = false;
     const nextList = list.map((item) => {
-      if (item.status !== 'accepted' || !predicate(role, item)) return item;
+      if ((item.status !== 'accepted' && item.status !== 'queued_after_turn') || !predicate(role, item)) return item;
       roleChanged = true;
       return {
         ...item,
@@ -329,29 +385,72 @@ export function applyRaceTransition(
       };
     }
 
+    case 'runtime.steerDequeueAfterTurn': {
+      const list = runtime.pendingSteers[transition.role];
+      if (!list?.length) return reject('noop');
+      const dequeued: RacePendingSteer[] = [];
+      const kept: RacePendingSteer[] = [];
+      for (const item of list) {
+        if (item.status === 'queued_after_turn' && item.sessionId === transition.sessionId) {
+          dequeued.push(item);
+        } else {
+          kept.push(item);
+        }
+      }
+      if (!dequeued.length) return reject('noop');
+      const nextPending = { ...runtime.pendingSteers };
+      if (kept.length > 0) nextPending[transition.role] = kept;
+      else delete nextPending[transition.role];
+      const nextNotes = appendStageNotes(
+        record.stageNotes,
+        transition.role,
+        dequeued.map((it) => ({ id: it.id, text: it.text })),
+      );
+      const notesChanged = nextNotes !== record.stageNotes;
+      const nextRec = notesChanged ? nextRevision(record, ctx.now, { stageNotes: nextNotes }) : record;
+      return {
+        record: nextRec,
+        runtime: { ...runtime, pendingSteers: nextPending },
+        events: [{ type: 'race.steerPending', role: transition.role, items: kept }],
+        changed: notesChanged,
+        runtimeChanged: true,
+      };
+    }
+
     case 'runtime.steerConsumed': {
       let anyChanged = false;
       const nextPending: Partial<Record<RaceSteerableRole, RacePendingSteer[]>> = { ...runtime.pendingSteers };
       const events: RaceEvent[] = [];
+      let nextNotes = record.stageNotes;
       for (const role of STEERABLE_ROLES) {
         const list = runtime.pendingSteers[role];
         if (!list?.length) continue;
-        const nextList = list.filter(
-          (it) => !(it.sessionId === transition.sessionId && it.id === transition.messageId),
-        );
-        if (nextList.length !== list.length) {
+        const consumed: RacePendingSteer[] = [];
+        const nextList: RacePendingSteer[] = [];
+        for (const it of list) {
+          if (it.sessionId === transition.sessionId && it.id === transition.messageId) consumed.push(it);
+          else nextList.push(it);
+        }
+        if (consumed.length > 0) {
           anyChanged = true;
+          nextNotes = appendStageNotes(
+            nextNotes,
+            role,
+            consumed.map((it) => ({ id: it.id, text: it.text })),
+          );
           if (nextList.length > 0) nextPending[role] = nextList;
           else delete nextPending[role];
           events.push({ type: 'race.steerPending', role, items: nextList });
         }
       }
       if (!anyChanged) return reject('noop');
+      const notesChanged = nextNotes !== record.stageNotes;
+      const nextRec = notesChanged ? nextRevision(record, ctx.now, { stageNotes: nextNotes }) : record;
       return {
-        record,
+        record: nextRec,
         runtime: { ...runtime, pendingSteers: nextPending },
         events,
-        changed: false,
+        changed: notesChanged,
         runtimeChanged: true,
       };
     }
@@ -419,6 +518,13 @@ export function applyRaceTransition(
               : runtime.chainActive,
         ...(isTerminalTarget ? { bgDrainSessions: [], activeAttempts: {}, retryingRoles: [] } : {}),
       };
+      let nextStageNotes = record.stageNotes;
+      if (transition.stage !== 'building' && transition.stage !== 'repairing') {
+        nextStageNotes = clearStageNotesForRole(nextStageNotes, 'builder');
+      }
+      if (transition.stage !== 'auditing') {
+        nextStageNotes = clearStageNotesForRole(nextStageNotes, 'auditor');
+      }
       const nextRec = nextRevision(record, ctx.now, {
         stage: transition.stage,
         ...(terminal ? { outcome: terminal.outcome, delivered: terminal.delivered } : {}),
@@ -426,6 +532,8 @@ export function applyRaceTransition(
         error: undefined,
         preparingRoles: undefined,
         ...(transition.stage !== 'building' ? { buildingStartedFor: undefined } : {}),
+        ...(transition.stage !== 'building' && transition.stage !== 'repairing' ? { builderHandoff: undefined } : {}),
+        ...(nextStageNotes !== record.stageNotes ? { stageNotes: nextStageNotes } : {}),
       });
       return {
         record: nextRec,
@@ -512,6 +620,7 @@ export function applyRaceTransition(
       if (!record.finalPlan && !record.error && !record.interrupted) return reject('noop');
       const nextRec = nextRevision(record, ctx.now, {
         finalPlan: undefined,
+        builderPlanSessions: undefined,
         error: undefined,
         interrupted: false,
         ...(record.finalPlan ? { finalPlanVersion: record.finalPlanVersion + 1 } : {}),
@@ -525,6 +634,7 @@ export function applyRaceTransition(
       const nextRec = nextRevision(record, ctx.now, {
         finalPlan: transition.plan,
         finalPlanVersion: version,
+        builderPlanSessions: undefined,
         error: undefined,
         interrupted: false,
       });
@@ -576,9 +686,12 @@ export function applyRaceTransition(
         transition.role === 'preJudge' &&
         record.stage === 'judging' &&
         !record.adopt;
+      const retiredBuilderId =
+        transition.retireSession && transition.role === 'builder' ? record.sessions.builder : undefined;
       const nextRec = nextRevision(record, ctx.now, {
         roles: nextRoles,
         sessions: nextSessions,
+        ...(retiredBuilderId ? { builderSessions: appendUniqueId(record.builderSessions, retiredBuilderId) } : {}),
         ...(nextArtifacts !== record.artifacts ? { artifacts: nextArtifacts } : {}),
         ...(resetPreJudge ? { preJudgeRecommendation: undefined, preJudgeSettled: false } : {}),
       });
@@ -599,6 +712,9 @@ export function applyRaceTransition(
       if (record.stage === 'done') return reject('terminal_stage_locked');
       const nextRec = nextRevision(record, ctx.now, {
         sessions: { ...record.sessions, [transition.role]: transition.sessionId },
+        ...(transition.role === 'builder'
+          ? { builderSessions: appendUniqueId(record.builderSessions, transition.sessionId) }
+          : {}),
       });
       return {
         record: nextRec,
@@ -615,7 +731,12 @@ export function applyRaceTransition(
       if (transition.expectedSessionId && existing !== transition.expectedSessionId) return reject('noop');
       const nextSessions = { ...record.sessions };
       delete nextSessions[transition.role];
-      const nextRec = nextRevision(record, ctx.now, { sessions: nextSessions });
+      const nextRec = nextRevision(record, ctx.now, {
+        sessions: nextSessions,
+        ...(transition.role === 'builder'
+          ? { builderSessions: appendUniqueId(record.builderSessions, existing) }
+          : {}),
+      });
       const steerRes =
         transition.role === 'builder' || transition.role === 'auditor'
           ? returnAcceptedSteers(
@@ -680,6 +801,10 @@ export function applyRaceTransition(
         interrupted: false,
         error: undefined,
         buildingStartedFor: undefined,
+        builderPlanSessions: undefined,
+        builderSessions: undefined,
+        builderHandoff: undefined,
+        stageNotes: undefined,
         stage: 'planning',
       });
       const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, () => true);
@@ -759,23 +884,70 @@ export function applyRaceTransition(
 
     case 'resume.begin': {
       if (!raceCommandAllowed(record, { type: 'resume' }).ok) return reject('invalid_state');
-      const shouldClear = Boolean(record.interrupted || record.error);
+      const shouldClear = Boolean(
+        record.interrupted || record.error || (transition.forceTakeover && record.preparingRoles?.length),
+      );
+      const nextGen = transition.forceTakeover ? runtime.generation + 1 : runtime.generation;
       const nextRec = shouldClear
-        ? nextRevision(record, ctx.now, { interrupted: false, error: undefined })
+        ? nextRevision(record, ctx.now, {
+            interrupted: false,
+            error: undefined,
+            ...(transition.forceTakeover ? { preparingRoles: undefined } : {}),
+          })
         : record;
-      const nextRuntime: RaceRuntimeState = { ...runtime, resuming: true };
+      const nextRuntime: RaceRuntimeState = {
+        ...runtime,
+        generation: nextGen,
+        resuming: true,
+        resumingGeneration: nextGen,
+      };
       return {
         record: nextRec,
         runtime: nextRuntime,
         events: [],
         changed: shouldClear,
-        runtimeChanged: !runtime.resuming,
+        runtimeChanged: !runtime.resuming || runtime.generation !== nextGen || runtime.resumingGeneration !== nextGen,
       };
     }
 
     case 'resume.end': {
       if (!runtime.resuming) return reject('noop');
-      return { record, runtime: { ...runtime, resuming: false }, events: [], changed: false, runtimeChanged: true };
+      if (
+        transition.generation !== undefined &&
+        runtime.resumingGeneration !== undefined &&
+        runtime.resumingGeneration !== transition.generation
+      ) {
+        return reject('stale_generation');
+      }
+      return {
+        record,
+        runtime: { ...runtime, resuming: false, resumingGeneration: undefined },
+        events: [],
+        changed: false,
+        runtimeChanged: true,
+      };
+    }
+
+    case 'role.recordHandoff': {
+      if (record.stage === 'done') return reject('terminal_stage_locked');
+      const nextRec = nextRevision(record, ctx.now, { builderHandoff: transition.handoff });
+      return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
+    }
+
+    case 'role.consumeHandoff': {
+      if (!record.builderHandoff) return reject('noop');
+      const nextRec = nextRevision(record, ctx.now, { builderHandoff: undefined });
+      return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
+    }
+
+    case 'stageNotes.append': {
+      if (record.stage === 'done') return reject('terminal_stage_locked');
+      const nextNotes = appendStageNotes(record.stageNotes, transition.role, [
+        { id: transition.id, text: transition.text },
+      ]);
+      if (nextNotes === record.stageNotes) return reject('noop');
+      const nextRec = nextRevision(record, ctx.now, { stageNotes: nextNotes });
+      return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
     }
 
     case 'role.setPreparing': {
@@ -794,13 +966,20 @@ export function applyRaceTransition(
 
     case 'building.markStarted': {
       if (record.stage === 'done') return reject('terminal_stage_locked');
-      const nextRec = nextRevision(record, ctx.now, { buildingStartedFor: transition.sessionId });
+      const nextRec = nextRevision(record, ctx.now, {
+        buildingStartedFor: transition.sessionId,
+        builderPlanSessions: appendUniqueId(record.builderPlanSessions, transition.sessionId),
+        builderSessions: appendUniqueId(record.builderSessions, transition.sessionId),
+      });
       return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
     }
 
     case 'building.rollbackStarted': {
       if (record.buildingStartedFor !== transition.sessionId) return reject('noop');
-      const nextRec = nextRevision(record, ctx.now, { buildingStartedFor: undefined });
+      const nextRec = nextRevision(record, ctx.now, {
+        buildingStartedFor: undefined,
+        builderPlanSessions: removeId(record.builderPlanSessions, transition.sessionId),
+      });
       return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
     }
 
@@ -809,6 +988,7 @@ export function applyRaceTransition(
       const round = record.repairRound + 1;
       const entry: RaceRepairRound = { round, trigger: transition.trigger, startedAt: transition.startedAt ?? ctx.now };
       const repairHistory = [...(record.repairHistory ?? []), entry];
+      const nextStageNotes = clearStageNotesForRole(record.stageNotes, 'auditor');
       const nextRec = nextRevision(record, ctx.now, {
         repairRound: round,
         repairHistory,
@@ -816,6 +996,7 @@ export function applyRaceTransition(
         interrupted: false,
         error: undefined,
         buildingStartedFor: undefined,
+        ...(nextStageNotes !== record.stageNotes ? { stageNotes: nextStageNotes } : {}),
       });
       const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, (role) => role === 'auditor');
       const nextRuntime: RaceRuntimeState = { ...runtime, stageAt: undefined, roleAt: {}, pendingSteers: steerRes.pendingSteers };
@@ -867,7 +1048,13 @@ export function applyRaceTransition(
         endedAt: undefined,
       };
       const repairHistory = hist.map((r, i) => (i === idx ? updated : r));
-      const nextRec = nextRevision(record, ctx.now, { repairHistory });
+      const nextRec = nextRevision(record, ctx.now, {
+        repairHistory,
+        builderSessions: appendUniqueId(record.builderSessions, transition.builderSessionId),
+        ...(transition.deliveredPlan
+          ? { builderPlanSessions: appendUniqueId(record.builderPlanSessions, transition.builderSessionId) }
+          : {}),
+      });
       return {
         record: nextRec,
         runtime,
@@ -882,7 +1069,12 @@ export function applyRaceTransition(
       const idx = hist.findIndex((r) => r.round === transition.round);
       if (idx < 0 || hist[idx]!.builderStartedFor !== transition.builderSessionId) return reject('noop');
       const repairHistory = hist.map((r, i) => (i === idx ? { ...r, builderStartedFor: undefined } : r));
-      const nextRec = nextRevision(record, ctx.now, { repairHistory });
+      const nextRec = nextRevision(record, ctx.now, {
+        repairHistory,
+        ...(transition.rollbackPlan
+          ? { builderPlanSessions: removeId(record.builderPlanSessions, transition.builderSessionId) }
+          : {}),
+      });
       return { record: nextRec, runtime, events: [], changed: true, runtimeChanged: false };
     }
 
@@ -960,6 +1152,8 @@ export function applyRaceTransition(
         interrupted: false,
         error: undefined,
         buildingStartedFor: undefined,
+        builderHandoff: undefined,
+        stageNotes: undefined,
       });
       const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, () => true);
       const nextRuntime: RaceRuntimeState = {
@@ -999,6 +1193,8 @@ export function applyRaceTransition(
         error: undefined,
         preparingRoles: undefined,
         buildingStartedFor: undefined,
+        builderHandoff: undefined,
+        stageNotes: undefined,
       });
       const steerRes = returnAcceptedSteers(runtime.pendingSteers, 'stage-changed', ctx.now, () => true);
       const nextRuntime: RaceRuntimeState = {

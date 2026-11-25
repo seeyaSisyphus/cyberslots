@@ -46,6 +46,7 @@ function toLegacyRoleView(rv: RaceRoleViewModel): RemoteRaceRoleView {
     ...(rv.turnElapsedMs !== undefined ? { turnElapsedMs: rv.turnElapsedMs, turnClockId: rv.turnClockId } : {}),
     ...(rv.stageRoleDurationMs !== undefined ? { stageRoleDurationMs: rv.stageRoleDurationMs } : {}),
     ...(rv.pendingSteers?.length ? { pendingSteers: rv.pendingSteers } : {}),
+    ...(rv.steerNative !== undefined ? { steerNative: rv.steerNative } : {}),
     inputTokens: rv.inputTokens,
     outputTokens: rv.outputTokens,
     ...(rv.costUsd !== undefined

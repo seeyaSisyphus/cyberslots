@@ -98,6 +98,7 @@ import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import { TurnInvariantMonitor } from './turnInvariantMonitor';
 import { MessageStore, type MessageStartupFacts } from './messageStore';
 import type { EngineCliUpdateBlocker } from './engineCliUpdate';
+import { getObservedEngineVersion } from './cliUpdateState';
 import { log } from '../log/logger';
 import type { UsageLedger, LedgerEngineId, UsageRow } from '../usage/usageLedger';
 import { type AuthoritativeRow } from '../usage/phantomCheckpointRows';
@@ -317,7 +318,9 @@ export class SessionManager implements SessionPort {
     getRecorder: (sessionId) => this.runtimeWireRecorders.get(sessionId),
     getSessionInfo: (sessionId) => {
       const s = this.sessions.get(sessionId);
-      return s ? { engine: s.meta.engine, cwd: s.meta.cwd } : undefined;
+      return s
+        ? { engine: s.meta.engine, engineVersion: getObservedEngineVersion(s.meta.engine), cwd: s.meta.cwd }
+        : undefined;
     },
   });
   private readonly offProtocolIssue: () => void;
@@ -1916,7 +1919,11 @@ export class SessionManager implements SessionPort {
     if (
       !isRuntimeWireRecorderEnabled() &&
       s.engineWireRuntime !== true &&
-      !shouldEnableFlightRecorder({ engine: meta.engine, settings: s })
+      !shouldEnableFlightRecorder({
+        engine: meta.engine,
+        settings: s,
+        engineVersion: getObservedEngineVersion(meta.engine),
+      })
     ) {
       return undefined;
     }
@@ -2847,6 +2854,11 @@ export class SessionManager implements SessionPort {
   /** Builder 改动的文本摘要（供审计角色对照 diff）；无改动返回空串， 占位文案由调用方（auditPrompt）决定。 */
   async changesDigest(sessionId: string): Promise<string> {
     return this.lifecycleOpsCoordinator.changesDigest(sessionId);
+  }
+
+  /** 汇总历任 Builder 会话的改动摘要（换执行者复审时保留前任改动）。 */
+  async changesDigestMany(sessionIds: readonly string[]): Promise<string> {
+    return this.lifecycleOpsCoordinator.changesDigestMany(sessionIds);
   }
 
   private require(sessionId: string): LiveSession {

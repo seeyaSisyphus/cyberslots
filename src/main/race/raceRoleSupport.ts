@@ -7,7 +7,10 @@ import {
   type RaceRole,
   type RaceRoleConfig,
   type RaceRoleConfigs,
+  type RaceRoleHandoffNote,
+  type RaceSendSteeringOptions,
   type RaceSteerableRole,
+  type RaceSteeringDelivery,
   type RacerRole,
 } from '@shared/race';
 import { raceCommandAllowed, type RaceRuntimeState, type RaceTransition, type RaceTransitionResult } from '@shared/raceReducer';
@@ -56,7 +59,9 @@ export interface RaceRoleSupportHost {
   runFuse(g: RaceGroup): Promise<void>;
   runPreJudge(g: RaceGroup): Promise<void>;
   runRevise(g: RaceGroup, annotation: string): Promise<void>;
-  resume(raceId: string): void;
+  resume(raceId: string, opts?: { forceTakeover?: boolean }): void;
+  requestInterruptTakeover(raceId: string, role: RaceSteerableRole, sessionId: string): void;
+  hasQueuedAfterTurn(raceId: string, role: RaceSteerableRole, sessionId: string, steerId?: string): boolean;
 }
 
 /** 单角色引擎归一/校验 —— 建场 / 载入 / 更新三条入口的**单一真源**：
@@ -181,6 +186,49 @@ function applyRaceUpdateJudge(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceR
   }
 }
 
+const HANDOFF_PROGRESS_MAX = 1500;
+const HANDOFF_ERROR_MAX = 500;
+
+export function clipTailText(text: string | undefined, maxChars: number): string | undefined {
+  const trimmed = text?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= maxChars) return trimmed;
+  return `…${trimmed.slice(-maxChars)}`;
+}
+
+function captureBuilderHandoff(
+  ctx: RaceRoleSupportHost,
+  g: RaceGroup,
+  builderId: string,
+  wasRunning: boolean,
+  prevError: string | undefined,
+): void {
+  if (g.stage !== 'building' && g.stage !== 'repairing') return;
+  const reason: RaceRoleHandoffNote['reason'] = wasRunning
+    ? 'mid-turn'
+    : prevError && /已手动停止|stopped manually/i.test(prevError)
+      ? 'stopped'
+      : prevError || g.interrupted
+        ? 'failed'
+        : 'mid-turn';
+  let lastProgress: string | undefined;
+  try {
+    lastProgress = clipTailText(ctx.host.transcript(builderId), HANDOFF_PROGRESS_MAX);
+  } catch {
+    lastProgress = undefined;
+  }
+  const errorSummary = !wasRunning && prevError?.trim() ? prevError.trim().slice(0, HANDOFF_ERROR_MAX) : undefined;
+  const handoff: RaceRoleHandoffNote = {
+    reason,
+    fromSessionId: builderId,
+    ...(errorSummary ? { errorSummary } : {}),
+    ...(lastProgress ? { lastProgress } : {}),
+    stage: g.stage,
+    ...(g.stage === 'repairing' ? { repairRound: g.repairRound } : {}),
+  };
+  ctx.commitTransition(g, { type: 'role.recordHandoff', handoff });
+}
+
 function applyRaceUpdateBuilder(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceRoleConfig): void {
   const prev = g.roles.builder;
   if (
@@ -192,17 +240,39 @@ function applyRaceUpdateBuilder(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: Rac
     return;
   }
   const respawn = prev.engine !== cfg.engine || prev.modelId !== cfg.modelId;
+  const prevError = g.error;
   ctx.commitTransition(g, { type: 'role.updateConfig', role: 'builder', config: cfg });
-  if (g.stage !== 'building' && g.stage !== 'repairing') return;
+  if (g.stage !== 'building' && g.stage !== 'repairing') {
+    // 审计期通过总控提前切换执行者引擎/模型：空闲旧会话须解绑，否则审计 FAIL 进入
+    // repairing 时 ensureRole 会继续复用旧引擎会话（旧 id 已由 sessionUnlinked 记入 builderSessions）。
+    if (g.stage === 'auditing' && respawn) {
+      const builderId = g.sessions.builder;
+      if (builderId && !ctx.isRoleSessionBusy(builderId)) {
+        ctx.roleRunner.abortRoleTurn(g.id, 'builder', 'retire-session', { cancelHost: false });
+        ctx.touch(g);
+      }
+    }
+    return;
+  }
   const builderId = g.sessions.builder;
   const running = ctx.isRoleSessionBusy(builderId);
   if (!respawn && running) return;
-  if (ctx.runtimeOf(g.id).resuming) return;
-  if (Object.entries(g.sessions).some(([r, sid]) => r !== 'builder' && ctx.isRoleSessionBusy(sid))) return;
+  // 仅避让同闭环配对角色（auditor），不被前序历史角色残留态误伤。
+  if (ctx.isRoleSessionBusy(g.sessions.auditor)) {
+    if (respawn && !running && builderId) {
+      captureBuilderHandoff(ctx, g, builderId, false, prevError);
+      ctx.roleRunner.abortRoleTurn(g.id, 'builder', 'retire-session', { cancelHost: false });
+      ctx.touch(g);
+    }
+    return;
+  }
   if (respawn && builderId) {
+    captureBuilderHandoff(ctx, g, builderId, running, prevError);
     ctx.roleRunner.abortRoleTurn(g.id, 'builder', 'retire-session');
   }
-  ctx.resume(g.id);
+  // 按代际接管当前阶段：即使当前阶段由先前的 resume() 链拉起（resuming=true），
+  // 换引擎/模型后也必须立即以新代次接管执行，不再被旧链锁死。
+  ctx.resume(g.id, { forceTakeover: true });
 }
 
 function applyRaceUpdateAuditor(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: RaceRoleConfig): void {
@@ -215,8 +285,8 @@ function applyRaceUpdateAuditor(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: Rac
   const preparing = Boolean(g.preparingRoles?.includes('auditor'));
   const running = ctx.isRoleSessionBusy(auditorId) || preparing;
   if (!respawn && running) return;
-  if (ctx.runtimeOf(g.id).resuming) return;
-  if (Object.entries(g.sessions).some(([r, sid]) => r !== 'auditor' && ctx.isRoleSessionBusy(sid))) {
+  // 仅避让同闭环配对角色（builder）。
+  if (ctx.isRoleSessionBusy(g.sessions.builder)) {
     if (respawn && !running && auditorId) {
       ctx.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session', { cancelHost: false });
       ctx.touch(g);
@@ -227,10 +297,9 @@ function applyRaceUpdateAuditor(ctx: RaceRoleSupportHost, g: RaceGroup, cfg: Rac
     ctx.roleRunner.abortRoleTurn(g.id, 'auditor', 'retire-session');
   }
   if (preparing) {
-    ctx.commitTransition(g, { type: 'runtime.bumpGeneration' }, { persist: false, emit: false });
     ctx.setRolePreparing(g, 'auditor', false);
   }
-  ctx.resume(g.id);
+  ctx.resume(g.id, { forceTakeover: true });
 }
 
 /** 单选手重试：只补跑该选手当前阶段回合。 */
@@ -270,8 +339,8 @@ export async function applyRaceSendSteering(
   sessionId: string,
   text: string,
   attachments: string[] = [],
-  opts?: { clientId?: string; replaceSteerId?: string },
-): Promise<{ delivery: 'steered' }> {
+  opts?: RaceSendSteeringOptions,
+): Promise<{ delivery: RaceSteeringDelivery }> {
   const g = ctx.groups.get(raceId);
   if (!g) throw new Error('race_not_found');
   const role: RaceSteerableRole | undefined =
@@ -283,12 +352,57 @@ export async function applyRaceSendSteering(
   if (!role || g.interrupted || g.sessions[role] !== sessionId || !ctx.roleRunner.hasPendingTurnForSession(raceId, role, sessionId)) {
     throw new Error('race_not_steerable');
   }
+  const mode = opts?.mode ?? 'steer';
+  const promoteSteerId = opts?.promoteSteerId?.trim() || undefined;
+  if (mode === 'interrupt' && promoteSteerId) {
+    if (!ctx.hasQueuedAfterTurn(raceId, role, sessionId, promoteSteerId)) {
+      throw new Error('race_not_steerable');
+    }
+    ctx.requestInterruptTakeover(raceId, role, sessionId);
+    ctx.roleRunner.abortRoleTurn(raceId, role, 'user-stop');
+    log.info('race', 'queued intervention promoted to interrupt takeover', { raceId, sessionId, role, promoteSteerId });
+    return { delivery: 'interrupted_and_sent' };
+  }
+
   const trimmed = text.trim();
   if (!trimmed && attachments.length === 0) throw new Error('race_empty_steering');
   const messageId = opts?.clientId?.trim() || ctx.nextId();
+  const replaceId = opts?.replaceSteerId?.trim() || undefined;
+
+  if (mode === 'after_turn' || mode === 'interrupt') {
+    ctx.commitTransition(
+      g,
+      {
+        type: 'runtime.steerAccepted',
+        role,
+        replaceId,
+        item: {
+          id: messageId,
+          sessionId,
+          text: trimmed,
+          attachmentCount: attachments.length,
+          ...(attachments.length ? { attachments: [...attachments] } : {}),
+          createdAt: ctx.nowMs(),
+          status: 'queued_after_turn',
+          mode,
+          confirmable: true,
+          cancellable: true,
+        },
+      },
+      { persist: false },
+    );
+    if (mode === 'interrupt') {
+      ctx.requestInterruptTakeover(raceId, role, sessionId);
+      ctx.roleRunner.abortRoleTurn(raceId, role, 'user-stop');
+      log.info('race', 'interrupt takeover requested', { raceId, sessionId, role, messageId, chars: trimmed.length, attachments: attachments.length });
+      return { delivery: 'interrupted_and_sent' };
+    }
+    log.info('race', 'after-turn intervention queued', { raceId, sessionId, role, messageId, chars: trimmed.length, attachments: attachments.length });
+    return { delivery: 'queued_after_turn' };
+  }
+
   const accepted = await ctx.host.steer?.(sessionId, trimmed, attachments, messageId);
   if (!accepted) throw new Error('race_steer_unsupported');
-  const replaceId = opts?.replaceSteerId?.trim() || undefined;
   const alreadyEchoed = Boolean(ctx.host.hasMessageEcho?.(sessionId, messageId));
   if (!alreadyEchoed) {
     const caps = ctx.host.steerCapabilities?.(sessionId) ?? {
@@ -312,6 +426,7 @@ export async function applyRaceSendSteering(
           attachmentCount: attachments.length,
           ...(attachments.length ? { attachments: [...attachments] } : {}),
           createdAt: ctx.nowMs(),
+          mode: 'steer',
           ...(stillActive
             ? { status: 'accepted' as const }
             : { status: 'returned' as const, returnReason: g.interrupted ? ('halted' as const) : ('stage-changed' as const), elapsedMs: 0 }),
@@ -321,8 +436,13 @@ export async function applyRaceSendSteering(
       },
       { persist: false },
     );
-  } else if (replaceId) {
-    ctx.commitTransition(g, { type: 'runtime.steerDismissed', role, steerId: replaceId }, { persist: false });
+  } else {
+    if (trimmed) {
+      ctx.commitTransition(g, { type: 'stageNotes.append', role, id: messageId, text: trimmed }, { persist: false });
+    }
+    if (replaceId) {
+      ctx.commitTransition(g, { type: 'runtime.steerDismissed', role, steerId: replaceId }, { persist: false });
+    }
   }
   log.info('race', 'steering delivered', { raceId, sessionId, messageId, chars: text.length, attachments: attachments.length });
   return { delivery: 'steered' };
@@ -343,6 +463,14 @@ export async function applyRaceCancelSteering(
     return 'unknown';
   }
   if (item.status === 'returned') return 'cancelled';
+  if (item.status === 'queued_after_turn') {
+    ctx.commitTransition(
+      g,
+      { type: 'runtime.steerReturned', sessionId: item.sessionId, messageId: steerId, reason: 'user' },
+      { persist: false },
+    );
+    return 'cancelled';
+  }
   if (!ctx.host.cancelSteer) return 'unsupported';
   const result = await ctx.host.cancelSteer(item.sessionId, steerId);
   if (result === 'cancelled') {

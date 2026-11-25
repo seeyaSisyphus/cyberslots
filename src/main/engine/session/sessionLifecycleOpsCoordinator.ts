@@ -30,7 +30,7 @@ import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { SessionPolicy } from '@shared/sessionPolicy';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
-import { isAbsolutePath, isPathWithin } from '../../util/pathFlavor';
+import { isAbsolutePath, isPathWithin, pathKeyOf } from '../../util/pathFlavor';
 import type { TrustService } from '../../trust/trustService';
 import { isSameWorkspacePath, normalizeWorkspacePath } from '../../workspace/workspacePaths';
 import type { WorktreeError, worktreeService } from '../../worktree/WorktreeService';
@@ -1009,11 +1009,7 @@ export class SessionLifecycleOpsCoordinator {
     log.info('session', 'session deleted', { sessionId, engine });
   }
 
-  async changesDigest(sessionId: string): Promise<string> {
-    await (this.host.scanSettle.get(sessionId) ?? Promise.resolve()).catch(() => {});
-    const s = this.host.sessions.get(sessionId);
-    if (!s) return '';
-    const { entries, widened } = await this.host.changes.auditList(sessionId, s.meta.cwd);
+  private formatChangesDigest(entries: readonly SessionChangeEntry[], widened: number): string {
     if (!entries.length) return '';
     const body = entries
       .map(
@@ -1026,5 +1022,53 @@ export class SessionLifecycleOpsCoordinator {
       `（注：以上清单中有 ${widened} 项是按「本会话各回合写窗口内的全部变化」补入的，归属存疑，可能属于并行会话的写入；请对照最终方案核实归属，勿据此直接判「越权写入」）`,
       `(Note: ${widened} entr${widened === 1 ? 'y' : 'ies'} in the list above ${widened === 1 ? 'was' : 'were'} added from all write windows of this session's turns; ${widened === 1 ? 'its attribution is' : 'their attributions are'} uncertain and may belong to parallel sessions. Verify ownership against the final plan rather than judging "unauthorized writes" from this digest alone.)`,
     )}`;
+  }
+
+  async changesDigest(sessionId: string): Promise<string> {
+    return this.changesDigestMany([sessionId]);
+  }
+
+  /** 汇总多个会话（如赛马修复期换执行者后的历任 builder）的审计改动摘要：
+   *  按上场先后去重合并同路径条目——优先保留早任会话（持有赛前基线 → 当前磁盘的累计 diff），
+   *  除非早任已标 `accepted` 而后任又对其改动；任一会话直接命中即消去 widened 存疑标记。 */
+  async changesDigestMany(sessionIds: readonly string[]): Promise<string> {
+    const uniqueIds = [...new Set(sessionIds.filter(Boolean))];
+    if (uniqueIds.length === 0) return '';
+    if (uniqueIds.length === 1) {
+      const sid = uniqueIds[0]!;
+      await (this.host.scanSettle.get(sid) ?? Promise.resolve()).catch(() => {});
+      const s = this.host.sessions.get(sid);
+      if (!s) return '';
+      const { entries, widened } = await this.host.changes.auditList(sid, s.meta.cwd);
+      return this.formatChangesDigest(entries, widened);
+    }
+    const merged = new Map<string, { entry: SessionChangeEntry; widened: boolean }>();
+    for (const sid of uniqueIds) {
+      await (this.host.scanSettle.get(sid) ?? Promise.resolve()).catch(() => {});
+      const s = this.host.sessions.get(sid);
+      if (!s) continue;
+      const { entries, widened } = await this.host.changes.auditList(sid, s.meta.cwd);
+      const directCount = Math.max(0, entries.length - widened);
+      entries.forEach((entry, idx) => {
+        const isWidened = idx >= directCount;
+        const key = pathKeyOf(entry.path);
+        const prev = merged.get(key);
+        if (!prev) {
+          merged.set(key, { entry, widened: isWidened });
+          return;
+        }
+        const nextWidened = prev.widened && isWidened;
+        const nextEntry =
+          prev.entry.status === 'accepted' && entry.status !== 'accepted' ? entry : prev.entry;
+        merged.set(key, { entry: nextEntry, widened: nextWidened });
+      });
+    }
+    const entries: SessionChangeEntry[] = [];
+    let widenedTotal = 0;
+    for (const item of merged.values()) {
+      entries.push(item.entry);
+      if (item.widened) widenedTotal += 1;
+    }
+    return this.formatChangesDigest(entries, widenedTotal);
   }
 }

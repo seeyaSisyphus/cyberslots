@@ -1534,6 +1534,8 @@ export interface SessionRuntimeView {
    *  ShadowGitPill 的数据源；缺省 = 未拒用。与 bg 同源：事件喂值 + 冷启动
    *  回落 SessionManager 的进程内记忆（事件在连接之前发生过也能补上）。 */
   shadowRefusal?: ShadowRefusal;
+  /** Swarm 模式开关（kimi 原生；swarm.update 事件喂值）。缺省 = 未开启。 */
+  swarm?: boolean;
   /** 塔（Tower）开关（kimi 原生；tower.update 事件喂值）。缺省 = 未开塔。 */
   tower?: boolean;
   /** 塔只读快照（手机端 TowerPill 数据源）。与 bg / shadowRefusal 同源：
@@ -1630,8 +1632,10 @@ export interface RemoteRaceRoleView {
   turnClockId?: string;
   /** 角色在当前工作阶段已累计的总 AI 用时（ms：已落账 + 当前在飞；无纪录缺省）。 */
   stageRoleDurationMs?: number;
-  /** 待引擎读取或未读取已退回的补充指令（仅远程投影用，不含本机路径）。 */
+  /** 待引擎读取、本轮后追加或未读取已退回的补充指令（仅远程投影用，不含本机路径）。 */
   pendingSteers?: import('./race').RacePendingSteer[];
+  /** 当前角色引擎/会话是否支持原生回合内 steer。 */
+  steerNative?: boolean;
 }
 
 /** 手机可渲染的赛马组投影（race.list 响应）。普通 session.list 仍排除角色会话。 */
@@ -2634,6 +2638,20 @@ export interface SessionExportToHostResult {
 }
 
 export type RemoteLogEntry = RendererLogPayload;
+
+export interface RemoteStreamSnapshot {
+  turnId: number;
+  text: string;
+  /** 活跃思考段在主进程落盘消息中的权威 id（存在时手机端复用同 id，避免 refetch 替换重挂）。 */
+  messageId?: string;
+}
+
+export interface RemoteRaceLaneSubscribeResult {
+  ok: true;
+  sessionId: string | null;
+  stream?: RemoteStreamSnapshot;
+  thinking?: RemoteStreamSnapshot;
+}
 
 export interface RemoteBootVerdict extends BootVerdict {
   bootId: string;

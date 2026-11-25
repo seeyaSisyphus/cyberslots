@@ -15,7 +15,7 @@
 import { engineManifest } from './engines';
 import { fmtCost } from './format';
 import type { EngineId, PermissionMode } from './types';
-import { engineSupportsAgentPreset } from './engineCapabilities';
+import { capabilityOf, engineSupportsAgentPreset } from './engineCapabilities';
 import type { RaceContextRecipe } from './raceContext';
 
 // ------------------------------------------------------------------ roles
@@ -28,11 +28,29 @@ export type RaceRole = 'racerA' | 'racerB' | 'racerC' | 'judge' | 'builder' | 'a
 /** 允许在运行中人工追加补充指令（steer 通道）的角色子集（契约 422）。 */
 export type RaceSteerableRole = 'builder' | 'auditor';
 
-export type RacePendingSteerStatus = 'accepted' | 'returned';
+/** 赛马运行中人工介入投递模式：
+ * - `'steer'`：原生回合内实时插话（需引擎支持 steer，不支持时明确报错，契约 422）
+ * - `'after_turn'`：编排器托管「本轮结束后追加执行」（全引擎统一支持；本轮收口前先同会话补跑一轮）
+ * - `'interrupt'`：立即中止当前步并在同会话带着新指令原地续跑（不进入停摆态）
+ */
+export type RaceInterventionMode = 'steer' | 'after_turn' | 'interrupt';
+
+export type RaceSteeringDelivery = 'steered' | 'queued_after_turn' | 'interrupted_and_sent';
+
+export interface RaceSendSteeringOptions {
+  clientId?: string;
+  replaceSteerId?: string;
+  /** 缺省 `'steer'` 以严格兼容既有原生 steer 语义。 */
+  mode?: RaceInterventionMode;
+  /** 仅当 `mode === 'interrupt'` 时可选：直接将已排队的某条 `queued_after_turn` 指令提速为立即打断执行。 */
+  promoteSteerId?: string;
+}
+
+export type RacePendingSteerStatus = 'accepted' | 'queued_after_turn' | 'returned';
 
 export type RacePendingSteerReturnReason = 'user' | 'engine' | 'stage-changed' | 'halted';
 
-/** 赛马泳道待引擎读取或未读取已退回的补充指令（进程内瞬态，不落盘）。 */
+/** 赛马泳道待引擎读取、待本轮结束后追加或未读取已退回的补充指令（进程内瞬态，不落盘）。 */
 export interface RacePendingSteer {
   id: string;
   sessionId: string;
@@ -41,12 +59,39 @@ export interface RacePendingSteer {
   /** 仅桌面本机投影附带；远程投影一律省略本机路径。 */
   attachments?: string[];
   createdAt: number;
-  /** 退回冻结时记录或在投影中估算；accepted 态以 now - createdAt 计算。 */
+  /** 退回冻结时记录或在投影中估算；accepted / queued_after_turn 态以 now - createdAt 计算。 */
   elapsedMs?: number;
   status: RacePendingSteerStatus;
+  /** 投递通道模式（缺省按 `'steer'` 兼容旧投影）。 */
+  mode?: RaceInterventionMode;
   returnReason?: RacePendingSteerReturnReason;
   confirmable: boolean;
   cancellable: boolean;
+}
+
+/** 判定某赛马角色当前引擎/会话是否支持原生回合内 steer（运行时能力位优先，缺省回落静态能力矩阵）。 */
+export function raceRoleSupportsNativeSteer(
+  engine: EngineId | undefined,
+  runtimeSteerCap?: boolean,
+): boolean {
+  if (runtimeSteerCap !== undefined) return runtimeSteerCap;
+  if (!engine) return true;
+  return capabilityOf(engine, 'steer')?.state !== 'unsupported';
+}
+
+/** 角色中途/失败/中止换人时的轻量结构化交接事实（不转发前任全量聊天，避免噪声与跑偏锚定）。 */
+export interface RaceRoleHandoffNote {
+  reason: 'mid-turn' | 'failed' | 'stopped';
+  fromSessionId: string;
+  errorSummary?: string;
+  lastProgress?: string;
+  stage: 'building' | 'repairing' | 'auditing';
+  repairRound?: number;
+}
+
+export interface RaceStageNote {
+  id: string;
+  text: string;
 }
 
 export const RACE_ROLES: readonly RaceRole[] = ['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor'] as const;
@@ -385,7 +430,8 @@ export function isRaceActive(g: RaceGroup): boolean {
  */
 export function raceAwaitingDecision(g: RaceGroup): boolean {
   if (g.stage !== 'judging' || g.adopt) return false;
-  const preJudging = !!g.preJudgeMode && g.preJudgeMode !== 'off' && !g.preJudgeSettled && !g.preJudgeRecommendation;
+  const preJudging =
+    (g.preJudgeMode === 'suggest' || g.preJudgeMode === 'auto') && !g.preJudgeSettled && !g.preJudgeRecommendation;
   return !preJudging;
 }
 
@@ -848,6 +894,18 @@ export interface RaceGroup {
    *  没有这个标记时只能无条件重发整份方案 —— 已在盘上做了一半的改动会被
    *  从头再做一遍（用户 2026-09-29 报障的实态）。 */
   buildingStartedFor?: string;
+  /** 已收到过当前【最终方案】正文的 builder 会话 id 列表（跨 building / repairing 持久保留）。
+   *  用于区分「沿用原执行者（上下文已有方案，修复只发审计意见）」与「修复期切换的新执行者/空白会话
+   *  （必须附带最终方案、已有改动摘要与接手说明，避免无方案盲修）」。仅在最终方案变更或回炉重赛时清空。 */
+  builderPlanSessions?: string[];
+  /** 本场赛马历任 builder 会话 id 列表（按上场先后追加、去重，含修复/审计期换配置退役的前任）。
+   *  用于复审时跨任汇总 `changesDigest` 以及把历任执行者改动挂接到宿主变更面板，
+   *  避免换执行者后复审只看到新会话而丢失前任在 building 阶段的主体改动。 */
+  builderSessions?: string[];
+  /** 执行者中途/失败/中止换人时捕获的轻量结构化交接笔记（下任消费或离场即清）。 */
+  builderHandoff?: RaceRoleHandoffNote;
+  /** 当前阶段用户已投递/生效的补充约束（按角色分桶、有界），换人重跑时自动延续。 */
+  stageNotes?: Partial<Record<RaceSteerableRole, RaceStageNote[]>>;
   /** 阶段执行失败/异常终止时记录的错误摘要；重试/恢复时清除。 */
   error?: string;
   /** Set when the race was started mid-conversation (forked context source). */

@@ -129,8 +129,10 @@ export interface RaceRoleViewModel {
   turnClockId?: string;
   /** 角色在当前工作阶段累计 AI 用时（ms = 已落账 + 当前在飞）。 */
   stageRoleDurationMs?: number;
-  /** 进程内瞬态（不落盘）：待引擎读取或未读取已退回的补充指令。 */
+  /** 进程内瞬态（不落盘）：待引擎读取、本轮后追加或未读取已退回的补充指令。 */
   pendingSteers?: RacePendingSteer[];
+  /** 当前角色引擎/会话是否支持原生回合内 steer（用于双端介入坞默认模式与按钮文案映射）。 */
+  steerNative?: boolean;
   /** 权威角色级动作许可（客户端不再自写判断）。 */
   canStop: boolean;
   canRetry: boolean;
@@ -589,7 +591,7 @@ export function pitRolesForStageView(
   viewStage: RaceStage,
 ): RaceRole[] {
   if (viewStage === vm.stage) return [...vm.pitRoles];
-  return racePitRolesForStage(
+  const roles = racePitRolesForStage(
     {
       roles: vm.roles as RaceGroup['roles'],
       eliminated: vm.eliminated.filter((r): r is RacerRole => (RACER_ROLES as readonly string[]).includes(r)),
@@ -597,6 +599,7 @@ export function pitRolesForStageView(
     },
     viewStage,
   );
+  return vm.preJudgeMode === 'designate' ? roles.filter((r) => r !== 'preJudge') : roles;
 }
 
 /** 根据底层角色会话 id 在赛马视图清单中查找所属赛马与角色只读视图。 */
@@ -673,9 +676,12 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
   for (const role of RACE_ROLES) {
     if (g.roles[role]) availableRoles.push(role);
   }
-  if (g.roles.preJudge || g.sessions.preJudge || (g.preJudgeMode && g.preJudgeMode !== 'off')) {
+  if (g.roles.preJudge || g.sessions.preJudge || g.preJudgeMode === 'suggest' || g.preJudgeMode === 'auto') {
     if (!availableRoles.includes('preJudge')) availableRoles.push('preJudge');
   }
+
+  const rawPitRoles = racePitRolesForStage(g, g.stage);
+  const pitRoles = g.preJudgeMode === 'designate' ? rawPitRoles.filter((r) => r !== 'preJudge') : rawPitRoles;
 
   return {
     circuitRank: raceCircuitRank(g.stage),
@@ -705,7 +711,7 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
       canRevokeAdopt,
       tuneableRoles,
     },
-    pitRoles: racePitRolesForStage(g, g.stage),
+    pitRoles,
     availableRoles,
     artifacts: {
       planA: Boolean(art.planA),
@@ -726,6 +732,7 @@ export function buildRaceRoleViewModelFields(params: {
   status: SessionStatus | undefined;
   backgroundPending: boolean;
   preparing?: boolean;
+  settling?: boolean;
   activity: string | undefined;
   finished: boolean;
   active: boolean;
@@ -740,13 +747,15 @@ export function buildRaceRoleViewModelFields(params: {
   turnClockId?: string;
   stageRoleDurationMs?: number;
   pendingSteers?: RacePendingSteer[];
+  steerNative?: boolean;
 }): RaceRoleViewModel {
   const { group: g, role, sessionId, status, backgroundPending } = params;
   const failed = role === 'preJudge' && preJudgeFailed(g);
   const isRacer = (RACER_ROLES as readonly string[]).includes(role);
   const eliminated = isRacer && Boolean(g.eliminated?.includes(role as RacerRole));
   const hasSession = Boolean(sessionId);
-  const liveBusy = hasSession && isRaceRoleLiveBusy(status, backgroundPending, g.interrupted);
+  const settlingBusy = Boolean(params.settling) && !g.interrupted && status !== 'error' && status !== 'closed';
+  const liveBusy = hasSession && (isRaceRoleLiveBusy(status, backgroundPending, g.interrupted) || settlingBusy);
   const memberStatus = raceMemberStatus({
     finished: params.finished,
     failed,
@@ -755,6 +764,7 @@ export function buildRaceRoleViewModelFields(params: {
     status,
     backgroundPending,
     preparing: params.preparing,
+    settling: params.settling,
     interrupted: g.interrupted,
   });
 
@@ -808,6 +818,7 @@ export function buildRaceRoleViewModelFields(params: {
     ...(params.turnClockId !== undefined ? { turnClockId: params.turnClockId } : {}),
     ...(params.stageRoleDurationMs !== undefined ? { stageRoleDurationMs: params.stageRoleDurationMs } : {}),
     ...(params.pendingSteers?.length ? { pendingSteers: params.pendingSteers } : {}),
+    ...(params.steerNative !== undefined ? { steerNative: params.steerNative } : {}),
     canStop,
     canRetry,
     canTune,

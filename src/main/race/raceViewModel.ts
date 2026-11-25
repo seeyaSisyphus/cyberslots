@@ -16,6 +16,7 @@ import {
   RACE_ROLES,
   isTerminalStage,
   isWorkStage,
+  raceRoleSupportsNativeSteer,
   roleStageAccumulatedMs,
   stageAccumulatedMs,
 } from '@shared/race';
@@ -185,6 +186,7 @@ function projectRoleView(
   nowMs: number,
   isAwaitingBgDrain?: (sessionId: string) => boolean,
   includeBodies = true,
+  isRoleTurnSettling?: (raceId: string, role: RaceRole, sessionId: string) => boolean,
 ): RaceRoleViewModel {
   const sessionId = g.sessions[role];
   const meta = sessionId ? sessions.metaOf?.(sessionId) : undefined;
@@ -210,6 +212,7 @@ function projectRoleView(
       : false;
 
   const preparing = Boolean(!g.interrupted && !isTerminalStage(g.stage) && g.preparingRoles?.includes(role));
+  const settling = Boolean(sessionId && !g.interrupted && !isTerminalStage(g.stage) && isRoleTurnSettling?.(g.id, role, sessionId));
   const finished = raceRoleFinished(g, role, g.stage);
   const active = raceRoleActive(g, role, g.stage);
   const canTick =
@@ -246,7 +249,10 @@ function projectRoleView(
   const rawPendingSteers = role === 'builder' || role === 'auditor' ? g.pendingSteers?.[role] : undefined;
   const pendingSteers = rawPendingSteers?.length
     ? rawPendingSteers.map((item) => {
-        const elapsedMs = item.status === 'accepted' ? Math.max(0, nowMs - item.createdAt) : item.elapsedMs;
+        const elapsedMs =
+          item.status === 'accepted' || item.status === 'queued_after_turn'
+            ? Math.max(0, nowMs - item.createdAt)
+            : item.elapsedMs;
         if (!includeBodies && item.attachments !== undefined) {
           const { attachments: _omitted, ...rest } = item;
           return { ...rest, ...(elapsedMs !== undefined ? { elapsedMs } : {}) };
@@ -254,6 +260,10 @@ function projectRoleView(
         return { ...item, ...(elapsedMs !== undefined ? { elapsedMs } : {}) };
       })
     : undefined;
+  const steerNative =
+    role === 'builder' || role === 'auditor'
+      ? raceRoleSupportsNativeSteer(cfg?.engine, meta?.capabilities?.steer)
+      : undefined;
 
   return buildRaceRoleViewModelFields({
     group: g,
@@ -262,6 +272,7 @@ function projectRoleView(
     status: meta?.status,
     backgroundPending,
     preparing,
+    settling,
     activity,
     finished,
     active,
@@ -276,11 +287,13 @@ function projectRoleView(
     turnClockId: turnClock?.id,
     stageRoleDurationMs,
     pendingSteers,
+    steerNative,
   });
 }
 
 export interface BuildRaceViewModelOptions {
   isAwaitingBgDrain?: (sessionId: string) => boolean;
+  isRoleTurnSettling?: (raceId: string, role: RaceRole, sessionId: string) => boolean;
   readClaudeAliases?: ReadClaudeAliasesFn;
   /** 是否在 `bodies` 携带完整产物正文（桌面本机 IPC 启用；远程中继禁止下发）。 */
   includeBodies?: boolean;
@@ -316,10 +329,19 @@ export function buildRaceViewModel(
         ...(role === 'builder' && g.sessions.builder ? { presetLocked: true } : {}),
       };
     }
-    roleViews[role] = projectRoleView(g, role, sessions, claudeLabels, nowMs, options.isAwaitingBgDrain, includeBodies);
+    roleViews[role] = projectRoleView(
+      g,
+      role,
+      sessions,
+      claudeLabels,
+      nowMs,
+      options.isAwaitingBgDrain,
+      includeBodies,
+      options.isRoleTurnSettling,
+    );
   }
 
-  if (g.roles.preJudge || g.sessions.preJudge || (g.preJudgeMode && g.preJudgeMode !== 'off')) {
+  if (g.roles.preJudge || g.sessions.preJudge || g.preJudgeMode === 'suggest' || g.preJudgeMode === 'auto') {
     const cfg =
       g.preJudgeMode && g.preJudgeMode !== 'off' && g.preJudgeMode !== 'designate'
         ? raceRoleConfigOf(g.roles, 'preJudge')
@@ -332,7 +354,16 @@ export function buildRaceViewModel(
         agentPreset: cfg.agentPreset || undefined,
       };
     }
-    roleViews.preJudge = projectRoleView(g, 'preJudge', sessions, claudeLabels, nowMs, options.isAwaitingBgDrain, includeBodies);
+    roleViews.preJudge = projectRoleView(
+      g,
+      'preJudge',
+      sessions,
+      claudeLabels,
+      nowMs,
+      options.isAwaitingBgDrain,
+      includeBodies,
+      options.isRoleTurnSettling,
+    );
   }
 
   let activeAt: number | undefined;
@@ -484,6 +515,7 @@ export function buildRaceViewModel(
 
 export interface RaceViewModelProjectorOptions {
   isAwaitingBgDrain?: (sessionId: string) => boolean;
+  isRoleTurnSettling?: (raceId: string, role: RaceRole, sessionId: string) => boolean;
   readClaudeAliases?: ReadClaudeAliasesFn;
   resolveWorkspace?: (cwd: string) => string | undefined;
   initialEpoch?: number;
@@ -540,6 +572,7 @@ export class RaceViewModelProjector {
     const head = this.nextHead(g.id, g.revision ?? 0);
     return buildRaceViewModel(g, this.sessions, {
       isAwaitingBgDrain: this.options.isAwaitingBgDrain,
+      isRoleTurnSettling: this.options.isRoleTurnSettling,
       readClaudeAliases: this.options.readClaudeAliases,
       workspace: opts.includeBodies ? this.options.resolveWorkspace?.(g.cwd) : undefined,
       includeBodies: opts.includeBodies,
@@ -553,6 +586,7 @@ export class RaceViewModelProjector {
     const head = this.currentHead(g.id, g.revision ?? 0);
     return buildRaceViewModel(g, this.sessions, {
       isAwaitingBgDrain: this.options.isAwaitingBgDrain,
+      isRoleTurnSettling: this.options.isRoleTurnSettling,
       readClaudeAliases: this.options.readClaudeAliases,
       workspace: opts.includeBodies ? this.options.resolveWorkspace?.(g.cwd) : undefined,
       includeBodies: opts.includeBodies,

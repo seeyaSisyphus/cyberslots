@@ -2,10 +2,22 @@
  * rpcRaceHandlers — 赛马（Race）控制与读取远端 RPC 处理函数。
  */
 import { type SteerCancelResult, type WorkflowAgentTranscript, coerceEngineId } from '@shared/types';
-import type { RemoteMessage, RemoteMessageBody, RemoteRaceGroup, RemoteRaceDefaults, RemoteRaceCreateResult, RemoteRaceArtifact } from '@shared/remote';
+import type { RemoteMessage, RemoteMessageBody, RemoteRaceGroup, RemoteRaceDefaults, RemoteRaceCreateResult, RemoteRaceArtifact, RemoteRaceLaneSubscribeResult, RemoteStreamSnapshot } from '@shared/remote';
 import { RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import type { RaceManager } from '../race/RaceManager';
-import { RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RaceGroup, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
+import {
+  RACER_ROLES,
+  RACE_ROLES,
+  type RaceAdoptStrategy,
+  type RaceCreateRequest,
+  type RaceGroup,
+  type RaceInterventionMode,
+  type RacePreJudgeMode,
+  type RaceRole,
+  type RaceRoleConfig,
+  type RaceSteeringDelivery,
+  type RacerRole,
+} from '@shared/race';
 import { raceRoleConfigOf } from '@shared/raceRoleState';
 import type { ApplicationServices } from '../composition/application';
 import { RemoteError } from './deviceRegistry';
@@ -15,7 +27,7 @@ import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
 import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
 import { assertRaceMessageVisible, readRaceMessages } from './raceMessageReads';
 import { parseRaceContextRecipe } from '@shared/raceContext';
-import { requireRemoteSession, str, MAX_SEND_TEXT_CHARS, RACE_PROMPT_MAX_CHARS, type RpcDeps, msgLang, messageBodyOf, ingestAttachments, wrapAppRpc, wrapAppRpcSync } from './rpcShared';
+import { requireRemoteSession, str, MAX_SEND_TEXT_CHARS, RACE_PROMPT_MAX_CHARS, type RpcCtx, type RpcDeps, msgLang, messageBodyOf, ingestAttachments, wrapAppRpc, wrapAppRpcSync } from './rpcShared';
 
 export interface RpcRaceHost {
   readonly deps: RpcDeps;
@@ -153,23 +165,91 @@ export function raceGet(host: RpcRaceHost, params: Record<string, unknown>): Rem
   return projectRace(host, group);
 }
 
-export function raceMessages(host: RpcRaceHost, params: Record<string, unknown>): { total: number; items: RemoteMessage[] } {
-  const { group } = requireRace(host, params.raceId);
-  const role = params.role;
+function parseRaceLaneRole(role: unknown): RaceRole {
   // preJudge 是编排器内部临时角色，不在 RACE_ROLES 配置遍历里，但手机端
-  // AI 初审直播 lane 需要单独拉取它的消息。
+  // AI 初审直播 lane 需要单独拉取与订阅它的实时流。
   if (typeof role !== 'string' || (role !== 'preJudge' && !(RACE_ROLES as readonly string[]).includes(role))) {
     throw new RemoteError(-32602, 'invalid_params: role');
   }
-  const sessionId = group.sessions[role as RaceRole];
-  if (!sessionId) return { total: 0, items: [] };
-  return readRaceMessages(host.deps.sessions, sessionId, params, msgLang(host.deps), toRemoteMessages);
+  return role as RaceRole;
 }
 
-export async function raceSteer(host: RpcRaceHost, params: Record<string, unknown>): Promise<{ delivery: 'steered' }> {
+export function raceMessages(
+  host: RpcRaceHost,
+  params: Record<string, unknown>,
+): { total: number; items: RemoteMessage[]; stream?: RemoteStreamSnapshot; thinking?: RemoteStreamSnapshot } {
+  const { group } = requireRace(host, params.raceId);
+  const role = parseRaceLaneRole(params.role);
+  const sessionId = group.sessions[role];
+  if (!sessionId) return { total: 0, items: [] };
+  const result = readRaceMessages(host.deps.sessions, sessionId, params, msgLang(host.deps), toRemoteMessages);
+  if (params.tail !== true) return result;
+  const live = host.deps.service?.getActiveStreamSnapshots?.(sessionId);
+  return {
+    ...result,
+    ...(live?.stream ? { stream: live.stream } : {}),
+    ...(live?.thinking ? { thinking: live.thinking } : {}),
+  };
+}
+
+/** race.subscribeLane — 手机打开赛马泳道抽屉时按需订阅该角色会话的实时流式增量，
+ *  返回当前活跃回合基线（中途进入可直接平滑续写，不依赖 2s 轮询整段跳变）。 */
+export function raceSubscribeLane(
+  host: RpcRaceHost,
+  params: Record<string, unknown>,
+  ctx?: RpcCtx,
+): RemoteRaceLaneSubscribeResult {
+  const { group } = requireRace(host, params.raceId);
+  const role = parseRaceLaneRole(params.role);
+  const sessionId = group.sessions[role];
+  if (!sessionId) return { ok: true, sessionId: null };
+  const snapshots = ctx?.connId
+    ? host.deps.service?.subscribeLane?.(ctx.connId, sessionId)
+    : host.deps.service?.getActiveStreamSnapshots?.(sessionId);
+  return {
+    ok: true,
+    sessionId,
+    ...(snapshots?.stream ? { stream: snapshots.stream } : {}),
+    ...(snapshots?.thinking ? { thinking: snapshots.thinking } : {}),
+  };
+}
+
+/** race.unsubscribeLane — 手机关闭/切换赛马泳道抽屉时解除按需流式订阅，零后台流量残留。 */
+export function raceUnsubscribeLane(
+  host: RpcRaceHost,
+  params: Record<string, unknown>,
+  ctx?: RpcCtx,
+): { ok: true } {
+  if (!ctx?.connId) return { ok: true };
+  const hasTarget = params.sessionId !== undefined || params.raceId !== undefined || params.role !== undefined;
+  let sessionId = typeof params.sessionId === 'string' && params.sessionId ? params.sessionId : undefined;
+  if (!sessionId && typeof params.raceId === 'string' && typeof params.role === 'string') {
+    const group = host.deps.race?.get(params.raceId);
+    if (group && (params.role === 'preJudge' || (RACE_ROLES as readonly string[]).includes(params.role))) {
+      sessionId = group.sessions[params.role as RaceRole];
+    }
+  }
+  // 显式指定了目标但解析不到有效 sessionId（如赛马已删/角色未生会话/角色非法）：安全 no-op，绝不误清同连接其他订阅。
+  if (hasTarget && !sessionId) return { ok: true };
+  host.deps.service?.unsubscribeLane?.(ctx.connId, sessionId);
+  return { ok: true };
+}
+
+export async function raceSteer(host: RpcRaceHost, params: Record<string, unknown>): Promise<{ delivery: RaceSteeringDelivery }> {
   const { group } = requireRace(host, params.raceId);
   if (typeof params.role !== 'string') throw new RemoteError(-32602, 'invalid_params: role');
-  const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
+  const rawMode = params.mode;
+  let mode: RaceInterventionMode | undefined;
+  if (rawMode !== undefined) {
+    if (rawMode !== 'steer' && rawMode !== 'after_turn' && rawMode !== 'interrupt') {
+      throw new RemoteError(-32602, 'invalid_params: mode');
+    }
+    mode = rawMode;
+  }
+  const promoteSteerId =
+    params.promoteSteerId === undefined ? undefined : str(params.promoteSteerId, 'promoteSteerId', 128).trim() || undefined;
+  const text =
+    params.text === undefined && promoteSteerId ? '' : str(params.text, 'text', MAX_SEND_TEXT_CHARS);
   const clientId = params.clientId === undefined ? undefined : str(params.clientId, 'clientId', 128).trim() || undefined;
   const fromSteerId = params.fromSteerId === undefined ? undefined : str(params.fromSteerId, 'fromSteerId', 128).trim() || undefined;
   const mergedAttachments = mergeAttachmentParams(params.images, params.attachments);
@@ -182,6 +262,8 @@ export async function raceSteer(host: RpcRaceHost, params: Record<string, unknow
       hasAttachments,
       ...(clientId ? { clientId } : {}),
       ...(fromSteerId ? { fromSteerId } : {}),
+      ...(mode ? { mode } : {}),
+      ...(promoteSteerId ? { promoteSteerId } : {}),
       ...(mergedAttachments !== undefined
         ? {
             ingestAttachments: ({ sessionId, engine }) =>
