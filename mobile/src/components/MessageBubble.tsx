@@ -609,7 +609,7 @@ function parseRaceResultText(text: string): {
   return { prompt, finalPlan, version, auditPassed, overridden };
 }
 
-/** 赛马结果里程碑分割线 — 移动端与桌面端同构（居中轻量提示行，替代展开数百行方案的大卡片）。 */
+/** 赛马结果里程碑卡片 — 移动端与桌面端同构（克制轻柔的提问同系底衬，替代展开数百行方案的大卡片）。 */
 function RaceResultDivider({
   result,
   rawText,
@@ -630,55 +630,54 @@ function RaceResultDivider({
   const repairRound = result?.repairRound ?? 0;
 
   return (
-    <div className="my-2 flex items-center gap-2 text-[11px] text-ink-faint select-none">
-      <span className="h-px flex-1 bg-line/60" />
-      <div className="inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 shrink-0">
-        <span className="text-[13px] leading-none select-none">🏇</span>
-        <span className="font-medium text-ink">{t('raceResultTitle')}</span>
-        <span className="rounded-md border border-line/60 px-1 py-0.5 font-mono text-[10px] text-ink-faint">
-          v{version}
-        </span>
-        <span
-          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-            auditPassed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'
-          }`}
-        >
-          {auditPassed ? t('raceResultAuditPassed') : t('raceResultAuditFailed')}
-        </span>
-        <span
-          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-            overridden
-              ? 'bg-warn/10 text-warn'
-              : delivered
-                ? 'bg-ok/10 text-ok'
-                : 'bg-err/10 text-err'
-          }`}
-        >
-          {overridden
-            ? t('raceResultDeliveredOverride')
+    <div
+      data-race-result-card=""
+      className="my-2 flex w-full flex-wrap items-center justify-center gap-x-1.5 gap-y-1 rounded-2xl border border-line/40 bg-bg-hover/65 px-3 py-2 text-[11px] text-ink-faint select-none"
+    >
+      <span className="text-[13px] leading-none select-none">🏇</span>
+      <span className="font-medium text-ink">{t('raceResultTitle')}</span>
+      <span className="rounded-md border border-line/60 px-1 py-0.5 font-mono text-[10px] text-ink-faint">
+        v{version}
+      </span>
+      <span
+        className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+          auditPassed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'
+        }`}
+      >
+        {auditPassed ? t('raceResultAuditPassed') : t('raceResultAuditFailed')}
+      </span>
+      <span
+        className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+          overridden
+            ? 'bg-warn/10 text-warn'
             : delivered
-              ? t('raceResultDelivered')
-              : t('raceResultNotDelivered')}
+              ? 'bg-ok/10 text-ok'
+              : 'bg-err/10 text-err'
+        }`}
+      >
+        {overridden
+          ? t('raceResultDeliveredOverride')
+          : delivered
+            ? t('raceResultDelivered')
+            : t('raceResultNotDelivered')}
+      </span>
+      {repairRound > 0 && (
+        <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
+          {t('raceResultRepairRound', { n: repairRound })}
         </span>
-        {repairRound > 0 && (
-          <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
-            {t('raceResultRepairRound', { n: repairRound })}
-          </span>
-        )}
-        {effectiveRaceId && (
-          <button
-            type="button"
-            onClick={() => {
-              window.location.hash = `#race/${effectiveRaceId}`;
-            }}
-            className="ml-0.5 inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] text-ink-soft transition active:bg-bg-hover active:text-accent"
-          >
-            <span>{t('raceResultViewFull')}</span>
-            <ArrowUpRight size={10} />
-          </button>
-        )}
-      </div>
-      <span className="h-px flex-1 bg-line/60" />
+      )}
+      {effectiveRaceId && (
+        <button
+          type="button"
+          onClick={() => {
+            window.location.hash = `#race/${effectiveRaceId}`;
+          }}
+          className="ml-0.5 inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] text-ink-soft transition active:bg-bg-active/50 active:text-accent"
+        >
+          <span>{t('raceResultViewFull')}</span>
+          <ArrowUpRight size={10} />
+        </button>
+      )}
     </div>
   );
 }

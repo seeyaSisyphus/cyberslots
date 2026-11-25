@@ -3262,6 +3262,17 @@
         "src/renderer/src/components/sidebar/sidebarModel.ts",
         "src/main/pet/PetWindow.ts"
       ]
+    },
+    "685": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/MessageItem.raceResult.test.tsx",
+        "mobile/src/components/RaceResultCard.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/stream/leaves/RaceResultDivider.tsx",
+        "mobile/src/components/MessageBubble.tsx"
+      ]
     }
   }
 }

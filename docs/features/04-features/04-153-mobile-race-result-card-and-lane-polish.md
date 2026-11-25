@@ -34,13 +34,13 @@
 
 ### 2. 手机端赛马结果卡同构渲染（`mobile/src/components/MessageBubble.tsx`）
 
-- **分派前置（`kind === 'user'` 分支）**：`msg.raceResult || isRaceResultText(msg.text)` 命中即渲染 `RaceResultCard`，不再落入 `UserMessageBubble`；
-- **历史消息兼容回退（`isRaceResultText` / `parseRaceResultText`）**：无 `raceResult` 字段的旧消息（离线历史、旧版桌面推送）按「`【最终方案` + （`以下是刚完成的方案赛马结果` / `【任务】` / `【执行结果】`）」特征识别，并从正文解析出 `prompt` / `finalPlan` / `version` / `auditPassed` / `overridden` / `raceId`；
-- **卡片结构（与桌面 `MessageItem.RaceResultCard` 同构）**：
-  - 标题行：🏇 + 「赛马完成 · 最终方案」+ 等宽版本徽标 `v{n}`；右侧徽标组依次为审计通过/未通过（`bg-ok/10` / `bg-warn/10`）、交付态（已交付 / 已交付（人工放行）/ 未交付）、修复轮次 `raceResultRepairRound`（`repairRound > 0` 时出现）；
-  - 人工放行告警条：`overridden` 时在标题行下渲染 `bg-warn/5` 提示「审计未通过，交付为人工放行：不代表问题已解决或代码已实施」；
-  - 折叠展开区：点击标题行切换，展示「📋 最终方案」小标题 + 正文；最终方案正文 `trim().length < 100` 时先给出「⚠ 最终方案内容过短，可能只是状态声明/占位符」告警，再以 `Md` 渲染完整 markdown（含图片 `onImage` 接线）；
-  - 底部操作行：`raceId` 存在时提供「查看完整赛马」按钮（`location.hash = '#race/<raceId>'`），右侧常驻「💡 可直接在下方就方案提问」提示。
+- **分派前置（`kind === 'user'` 分支）**：`msg.raceResult || isRaceResultText(msg.text)` 命中即渲染 `RaceResultDivider`，不再落入 `UserMessageBubble`；
+- **历史消息兼容回退（`isRaceResultText` / `parseRaceResultText`）**：无 `raceResult` 字段的旧消息（离线历史、旧版桌面推送）按「`【最终方案` + （`以下是刚完成的方案赛马结果` / `【任务】` / `【执行结果】`）」特征识别，并从正文解析出 `prompt` / `finalPlan` / `version` / `auditPassed` / `overridden` —— **`raceId` 无法从正文可靠取得**，故 legacy 文本消息不出现跳转按钮（最新实现 `effectiveRaceId = result?.raceId`）；
+- **节点形态（最新：2026-10-01 起由可折叠大卡改为轻量里程碑节点，2026-11-25 再加轻底衬成卡；与桌面 `RaceResultDivider` 同构）**：
+  - 卡片壳体：`data-race-result-card` + `my-2 w-full flex-wrap items-center justify-center gap-x-1.5 gap-y-1 rounded-2xl border border-line/40 bg-bg-hover/65 px-3 py-2`，**无阴影** —— 底色取用户提问气泡同一 `--bg-hover` token 的 65% 混色（气泡是本色，卡片轻一档），只求「一眼分得开」，不抢正文与提问气泡的层级；
+  - 内容：🏇 + 「赛马完成 · 最终方案」+ 等宽版本徽标 `v{n}` + 审计通过/未通过（`bg-ok/10` / `bg-warn/10`）+ 交付态（已交付 / 已交付（人工放行）/ 未交付）+ 修复轮次 `raceResultRepairRound`（`repairRound > 0` 时出现）+ 「查看完整赛马」（`window.location.hash = '#race/<raceId>'`，仅 `raceId` 存在时）；
+  - **已退场形态**：可折叠展开区「📋 最终方案」、人工放行告警条（`bg-warn/5`）、「💡 可直接在下方就方案提问」提示行 —— 方案正文改由赛马 Rail 与赛马页回看（2026-10-01 收口，避免在长文流里展开数百行）；
+  - 窄屏行为：折行由卡片内 `gap-y-1` 承担，旧版「内层 `shrink-0` + 两侧 `flex-1` 横线在折行时被压成 0 宽」的坍缩已根治。
 
 ### 3. 宿主会话完赛最终方案常驻入口与抽屉查看（`mobile/src/components/RaceStatusPill.tsx`）
 
@@ -79,10 +79,11 @@
 
 ## 四、自动化测试与验证
 
-1. **移动端赛马结果卡测试（`mobile/src/components/RaceResultCard.test.tsx`，3/3 PASS）**：
+1. **移动端赛马结果卡测试（`mobile/src/components/RaceResultCard.test.tsx`，原 3/3 PASS，现已扩为 4 例）**：
    - 验证含 `raceResult` 的消息渲染为赛马结果卡片而非普通黄色用户气泡（标题「赛马完成 · 最终方案」+ 版本徽标）；
-   - 验证历史文本消息经 `【最终方案 vN】` 特征回退解析为卡片，点击标题行可展开最终方案正文；
-   - 验证修复轮次徽标与人工放行告警、最终方案过短告警同桌面端同构呈现。
+   - 验证历史文本消息经 `【最终方案 vN】` 特征回退解析为卡片（**展开区已于 2026-10-01 随可折叠大卡退场，当前用例不再断言点击展开**）；
+   - 验证修复轮次徽标与人工放行告警、最终方案过短告警同桌面端同构呈现（**历史断言，告警条与过短告警随可折叠大卡于 2026-10-01 退场，该断言现已不在最新用例内**）。
+   - 2026-11-25 补底衬断言：卡片挂 `data-race-result-card`、`className` 含 `bg-bg-hover/65` 与 `rounded-2xl`、且**不含 `shadow-sm`**；同批新增桌面 `src/renderer/src/components/MessageItem.raceResult.test.tsx`（2 例）覆盖桌面侧同名卡片与 `openRace` 跳转。
 2. **泳道星轨与冲线测试（`mobile/src/components/RaceLaneSheet.test.tsx`）**：验证运行态角色圆片挂载引力星轨圆环（`circle[r="17.5"]`、`stroke="var(--accent)"`）与 `engine-orbit-ring` 三星芒（`brand-sparkle` × 3）。
 3. **赛马详情页顶栏测试（`mobile/src/pages/RacePage.test.tsx`）**：验证顶栏返回与中止按钮均为纯图标（`button[aria-label="中止"]` 文本为空），所属对话在内容区面包屑胶囊中。
 4. **全工程验证**：

@@ -75,6 +75,13 @@ describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () =
 
     // 4. 消息流不平铺全量方案正文（正文由输入框上方 Rail 承载）
     expect(container.textContent).not.toContain('核心架构设计说明');
+
+    // 5. 具备轻柔克制的提问同系背景底衬，不混入普通文字流，也不套用户气泡阴影
+    const card = container.querySelector('[data-race-result-card]') as HTMLElement | null;
+    expect(card).not.toBeNull();
+    expect(card!.className).toContain('bg-bg-hover/65');
+    expect(card!.className).toContain('rounded-2xl');
+    expect(card!.className).not.toContain('shadow-sm');
   });
 
   it('兼容历史文本消息：识别【最终方案 v1】特征并解析为卡片', async () => {
