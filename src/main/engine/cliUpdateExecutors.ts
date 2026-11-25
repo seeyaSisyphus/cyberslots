@@ -2,13 +2,14 @@
  * cliUpdateExecutors —— 引擎 CLI 升级执行器（vendor 自带更新器、可续传直连、npm 安装）与回滚实现。
  * 从 engineCliUpdate.ts 抽出。
  */
-import { closeSync, existsSync, lstatSync, openSync, readSync, statSync } from 'node:fs';
+import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, openSync, readSync, rmSync, statSync } from 'node:fs';
 
 import type { EngineCliUpdatePhase, EngineCliUpdatePlan, EngineId } from '@shared/types';
 import { sanitizeEngineUpdateRegistry } from '@shared/engineDefaults';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { npmLaunch, npmRegistry, selfSpawnEnv } from './cliUpdateDiscovery';
+import { isConfinedBackupPath, isSafeNativeBinaryTarget } from './cliUpdateHistory';
 import { npmAllowScripts, npmInstallTarget } from './cliUpdatePlan';
 import {
   aborters,
@@ -27,6 +28,7 @@ import {
   type NpmUpdatePlan,
   type RollbackPatch,
 } from './cliUpdateState';
+import { statFileIdentity } from './cliVersionProbe';
 import {
   adoptVendorTemp,
   backupPathFor,
@@ -36,6 +38,7 @@ import {
   moveFileWithRetry,
   partPathFor,
   probeDownloadSpeed,
+  pruneTimestampedBackups,
   removeUpdateArtifacts,
   resolveReleaseAsset,
   type ReleaseAsset,
@@ -186,6 +189,96 @@ function isPlainNativeBinary(exec: EngineCliExec): boolean {
   return true;
 }
 
+let backupSeq = 0;
+
+/** 独立副本复制：优先 CoW clone（APFS/Btrfs/XFS 零空间瞬时），不支持则常规复制。
+ *  绝不用硬链接：外部更新器若原地写（O_TRUNC）会同时破坏共享 inode 的备份，
+ *  且 POSIX rename(2) 对同 inode 硬链接是静默 no-op。 */
+function copyFileIndependent(src: string, dest: string): void {
+  try {
+    copyFileSync(src, dest, fsConstants.COPYFILE_FICLONE);
+  } catch {
+    copyFileSync(src, dest);
+  }
+}
+
+export interface NativePreBackup {
+  backupPath: string;
+  targetIdentity: string | undefined;
+}
+
+/**
+ * 原生单二进制升级前的独立备份：仅对普通本地可执行文件（非脚本/软链）生效，
+ * 备份失败绝不阻断升级；成功时返回实际备份路径与升级前文件身份（用于失败时判定目标是否被动过）。
+ */
+export function backupNativeBinaryIfPlain(
+  exec: EngineCliExec,
+  fromVersion: string | undefined,
+): NativePreBackup | undefined {
+  if (!fromVersion || !isPlainNativeBinary(exec)) return undefined;
+  const targetPath = exec.command;
+  const targetIdentity = statFileIdentity(targetPath);
+  const preferred = backupPathFor(targetPath, fromVersion);
+  const dest = existsSync(preferred) ? `${preferred}.${Date.now()}-${++backupSeq}` : preferred;
+  try {
+    copyFileIndependent(targetPath, dest);
+    return { backupPath: dest, targetIdentity };
+  } catch {
+    return undefined;
+  }
+}
+
+/** 安全清理未消费的临时/预备份文件（如取消、无新版、或回退直连前清理重复预备份）。 */
+export function cleanupUnusedBackup(backupPath: string | undefined): void {
+  if (!backupPath) return;
+  try {
+    rmSync(backupPath, { force: true });
+  } catch {
+    /* 清理失败不影响主流程 */
+  }
+}
+
+/** 清理本模块创建的旧带时间戳原生备份，保留最新 N 份。 */
+export function pruneNativeBackups(targetPath: string, keep = 2): void {
+  if (typeof pruneTimestampedBackups === 'function') pruneTimestampedBackups(targetPath, keep);
+}
+
+/**
+ * 从本地 `.bak` 恢复原生单二进制：校验目标非软链/脚本且备份路径严格受限于同目录，
+ * 先独立复制到临时文件再原子 rename 覆盖目标（替换失败时原备份完好无损、可重试）。
+ */
+export async function restoreNativeBinaryBackup(
+  targetPath: string,
+  backupPath: string,
+  expectedVersion?: string,
+): Promise<void> {
+  if (!isSafeNativeBinaryTarget(targetPath)) {
+    throw new Error(`refusing to overwrite non-plain native target: ${targetPath}`);
+  }
+  if (!isConfinedBackupPath(targetPath, backupPath, expectedVersion)) {
+    throw new Error(`backup path rejected or missing: ${backupPath}`);
+  }
+  const stagePath = `${targetPath}.rollback-${process.pid}-${Date.now()}-${++backupSeq}.tmp`;
+  try {
+    copyFileIndependent(backupPath, stagePath);
+    await moveFileWithRetry(stagePath, targetPath);
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(targetPath, 0o755);
+      } catch {
+        /* 权限位失败不阻断 */
+      }
+    }
+  } catch (err) {
+    try {
+      rmSync(stagePath, { force: true });
+    } catch {
+      /* 忽略临时文件清理错误 */
+    }
+    throw err;
+  }
+}
+
 export function cleanStaleArtifacts(target: string): void {
   const stale: string[] = [];
   for (const p of listUpdateArtifacts(target)) {
@@ -314,20 +407,20 @@ export async function runDirectDownload(engine: EngineId, dp: DirectPlan): Promi
     );
     if (ctrl.signal.aborted) throw new Error('upgrade cancelled');
     emitProgress(engine, { phase: 'installing', via: 'direct', receivedBytes: dl.receivedBytes, totalBytes: dl.totalBytes }, true);
-    await installDownloadedBinary({
+    const installed = await installDownloadedBinary({
       targetPath: dp.targetPath,
       partPath: dp.partPath,
       backupPath: dp.backupPath,
-      verify: async (installed) => {
+      verify: async (installedPath) => {
         for (let attempt = 0; attempt < 2; attempt++) {
-          const probe = await spawnProbe({ command: installed, args: ['--version'] }, 60_000);
+          const probe = await spawnProbe({ command: installedPath, args: ['--version'] }, 60_000);
           if (probe.status === 0) return true;
           if (attempt === 0) await new Promise((r) => setTimeout(r, 1_000));
         }
         return false;
       },
     });
-    return { ok: true };
+    return { ok: true, ...(installed?.backupPath ? { backupPath: installed.backupPath } : {}) };
   } catch (err) {
     let partialBytes = 0;
     try {
@@ -366,6 +459,7 @@ export async function runDirectDownload(engine: EngineId, dp: DirectPlan): Promi
       partialBytes,
       totalBytes: dp.asset.size,
     });
+    const rolledBack = /installed binary failed verification/.test(raw);
     return {
       ok: false,
       code: cancelled ? 'cancelled' : 'download-failed',
@@ -373,6 +467,7 @@ export async function runDirectDownload(engine: EngineId, dp: DirectPlan): Promi
       resumable: partialBytes > 0,
       partialBytes,
       totalBytes: dp.asset.size,
+      ...(rolledBack ? { rolledBack: true } : {}),
     };
   } finally {
     aborters.delete(engine);
@@ -500,8 +595,23 @@ async function rollbackSelfUpdate(
   targetPath: string,
   fromVersion: string | undefined,
   reason: string,
+  opts?: { backupPath?: string; preTargetIdentity?: string },
 ): Promise<RollbackPatch> {
-  const backupPath = backupPathFor(targetPath, fromVersion);
+  // 若预备份由本次运行创建且目标二进制根本未被修改，直接清理预备份，不谎报 rolledBack: true。
+  if (
+    opts?.backupPath &&
+    opts.preTargetIdentity !== undefined &&
+    statFileIdentity(targetPath) === opts.preTargetIdentity
+  ) {
+    cleanupUnusedBackup(opts.backupPath);
+    log.info('engine.update', 'self-updater failed before touching binary; removed unused pre-backup', {
+      engine,
+      reason,
+    });
+    return {};
+  }
+  const preferred = opts?.backupPath ?? backupPathFor(targetPath, fromVersion);
+  const backupPath = existsSync(preferred) ? preferred : backupPathFor(targetPath, fromVersion);
   let hasBackup = false;
   try {
     hasBackup = existsSync(backupPath) && lstatSync(backupPath).isFile();
@@ -554,6 +664,8 @@ export async function rollbackDestructiveFailure(args: {
   execCommand?: string;
   npmExecuted: boolean;
   reason: string;
+  backupPath?: string;
+  preTargetIdentity?: string;
 }): Promise<RollbackPatch> {
   if (cancelledEngines.has(args.engine)) {
     log.info('engine.update', 'engine CLI rollback skipped: upgrade cancelled', {
@@ -580,5 +692,8 @@ export async function rollbackDestructiveFailure(args: {
     });
     return { rollbackError: SELF_ROLLBACK_UNSUPPORTED };
   }
-  return rollbackSelfUpdate(args.engine, args.execCommand, args.plan.from, args.reason);
+  return rollbackSelfUpdate(args.engine, args.execCommand, args.plan.from, args.reason, {
+    backupPath: args.backupPath,
+    preTargetIdentity: args.preTargetIdentity,
+  });
 }

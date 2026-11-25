@@ -47,16 +47,22 @@ import {
 } from './cliUpdateDiscovery';
 import {
   adoptVendorTempFor,
+  backupNativeBinaryIfPlain,
   buildDirectPlan,
+  cleanupUnusedBackup,
   cleanStaleArtifacts,
   phaseFromUpdaterLine,
+  pruneNativeBackups,
   rollbackDestructiveFailure,
   runDirectDownload,
   spawnNpmInstall,
   spawnSelfUpdate,
   tail,
+  type NativePreBackup,
 } from './cliUpdateExecutors';
+import { recordCliAutoRollback, recordCliUpgradeSuccess } from './cliUpdateHistory';
 import { computeEngineCliPlan, npmAllowScripts } from './cliUpdatePlan';
+import { runEngineCliRollback } from './cliUpdateRollback';
 import {
   aborters,
   beginProgress,
@@ -68,16 +74,20 @@ import {
   emitProgress,
   endProgress,
   engineCliUpdateQueued,
+  engineCliUpdateQueuedRollingBack,
+  engineCliUpdateRollingBack,
   engineCliUpdateRunning,
   engineFamily,
   enqueue,
   FAILURE_TAIL_LINES,
   flushing,
+  getObservedEngineVersion,
   isAuthoritativeInfo,
   NPM_INSTALL_TIMEOUT_MS,
   onEngineCliUpdateOutcome,
   onEngineCliUpdateProgress,
   queued,
+  recordObservedEngineVersion,
   resetEngineCliUpdateQueue,
   resetEngineCliUpdateRunning,
   resetEngineCliUpdateStableInfo,
@@ -108,19 +118,24 @@ export {
   computeEngineCliPlan,
   emitEngineCliUpdateOutcome,
   engineCliUpdateQueued,
+  engineCliUpdateQueuedRollingBack,
+  engineCliUpdateRollingBack,
   engineCliUpdateRunning,
+  getObservedEngineVersion,
   npmGlobalPrefixForProbe,
   npmRegistryForProbe,
   onEngineCliUpdateOutcome,
   onEngineCliUpdateProgress,
   packageFromShimText,
   phaseFromUpdaterLine,
+  recordObservedEngineVersion,
   resetEngineCliUpdateQueue,
   resetEngineCliUpdateRunning,
   resetEngineCliUpdateStableInfo,
   resetLatestCache,
   resetNpmGlobalPrefixCache,
   resetNpmRegistryCache,
+  runEngineCliRollback,
   setEngineCliUpdateOutcomeListener,
   setEngineCliUpdateProgressListener,
 };
@@ -175,6 +190,9 @@ async function runEngineCliUpdateCore(
   const blocking = busyForEngine(engine, deps.gate);
   if (blocking > 0) return enqueue(engine, blocking, options, blockersOf(deps.gate, engine));
 
+  // 立即启动升级前，若存在反方向的陈旧排队回退项则立刻清除，防止 30s 兜底 sweep 事后静默回退；
+  // 同方向排队升级在本次升级进行期间保留（避免并发 flush 误删），升级成功后于 finally 清理。
+  if (queued.get(engine)?.rollbackTo) queued.delete(engine);
   running.add(engine);
   cancelledEngines.delete(engine);
   beginProgress(engine);
@@ -184,6 +202,8 @@ async function runEngineCliUpdateCore(
   let npmExecuted = false;
   let destructiveStarted = false;
   let updaterCommand: string | undefined;
+  let selfBackup: NativePreBackup | undefined;
+  let selfBackupPath: string | undefined;
   let plan: EngineCliUpdatePlan | undefined;
   const markInFlight = (phase: 'npm' | 'self-updater' | 'direct-download'): void => {
     const dir = deps.markerDir;
@@ -209,6 +229,7 @@ async function runEngineCliUpdateCore(
       currentVersion: await deps.readCurrent(engine),
       force: true,
       allowUncertified: options.allowUncertified,
+      historyDir: deps.markerDir,
     });
     const { info, exec } = computed;
     plan = computed.plan;
@@ -358,14 +379,18 @@ async function runEngineCliUpdateCore(
         updaterCommand = exec!.command;
         const outcome = await runDirectDownload(engine, direct);
         if (!outcome.ok) {
+          if (outcome.rolledBack) recordCliAutoRollback(deps.markerDir, { engine, badVersion: plan.to });
           return { engine, from: plan.from, to: plan.to, ...outcome };
         }
+        selfBackupPath = outcome.backupPath ?? direct.backupPath;
         res = { status: 0, stdout: '', stderr: '', timedOut: false };
       } else {
         const vendorStartedAt = Date.now();
         destructiveStarted = true;
         markInFlight('self-updater');
         updaterCommand = exec!.command;
+        selfBackup = backupNativeBinaryIfPlain(exec!, plan.from);
+        selfBackupPath = selfBackup?.backupPath;
         cleanStaleArtifacts(exec!.command);
         const vendor = await spawnSelfUpdate(engine, exec!, {
           totalBytes: directMeta.asset?.size,
@@ -374,6 +399,9 @@ async function runEngineCliUpdateCore(
         res = vendor.res;
         if (res.timedOut || res.status !== 0) {
           if (cancelledEngines.has(engine)) {
+            cleanupUnusedBackup(selfBackup?.backupPath);
+            selfBackup = undefined;
+            selfBackupPath = undefined;
             const asset = directMeta.asset;
             if (asset) {
               const targetPath = exec!.command;
@@ -422,11 +450,17 @@ async function runEngineCliUpdateCore(
             updaterSpec?.upToDatePattern?.test(updaterOut) === true;
           const fallback = managed ? undefined : await buildDirectPlan(engine, plan, exec!, { force: true });
           if (fallback) {
+            // 直连下载会自行创建受控备份：清掉厂商阶段未用上的预备份，避免同版本生成两份 .bak。
+            cleanupUnusedBackup(selfBackup?.backupPath);
+            selfBackup = undefined;
+            selfBackupPath = undefined;
             await adoptVendorTempFor(fallback, vendorStartedAt);
             const outcome = await runDirectDownload(engine, fallback);
             if (outcome.ok) {
+              selfBackupPath = outcome.backupPath ?? fallback.backupPath;
               res = { status: 0, stdout: '', stderr: '', timedOut: false };
             } else {
+              if (outcome.rolledBack) recordCliAutoRollback(deps.markerDir, { engine, badVersion: plan.to });
               return { engine, from: plan.from, to: plan.to, ...outcome };
             }
           } else {
@@ -486,6 +520,8 @@ async function runEngineCliUpdateCore(
           execCommand: method === 'self' ? exec?.command : undefined,
           npmExecuted,
           reason: 'upgrade-timeout',
+          backupPath: selfBackup?.backupPath,
+          preTargetIdentity: selfBackup?.targetIdentity,
         })),
       };
     }
@@ -545,6 +581,8 @@ async function runEngineCliUpdateCore(
               execCommand: method === 'self' ? exec?.command : undefined,
               npmExecuted,
               reason: 'upgrade-failed',
+              backupPath: selfBackup?.backupPath,
+              preTargetIdentity: selfBackup?.targetIdentity,
             })
           : {}),
       };
@@ -576,22 +614,24 @@ async function runEngineCliUpdateCore(
           `The upgrade command succeeded but the version is unreadable afterwards — the CLI may fail to start.${detail ? `\n${detail}` : ''}`,
         ),
       };
-      return {
-        ...failure,
-        ...(await rollbackDestructiveFailure({
-          engine,
-          method,
-          plan,
-          execCommand: method === 'self' ? exec?.command : undefined,
-          npmExecuted,
-          reason: 'version-unreadable',
-        })),
-      };
+      const rollbackPatch = await rollbackDestructiveFailure({
+        engine,
+        method,
+        plan,
+        execCommand: method === 'self' ? exec?.command : undefined,
+        npmExecuted,
+        reason: 'version-unreadable',
+        backupPath: selfBackup?.backupPath,
+        preTargetIdentity: selfBackup?.targetIdentity,
+      });
+      if (rollbackPatch.rolledBack) recordCliAutoRollback(deps.markerDir, { engine, badVersion: plan.to });
+      return { ...failure, ...rollbackPatch };
     }
     const updater = enginePlugin(engine)?.cliSpec?.selfUpdater;
     const updaterOutput = `${res.stdout}\n${res.stderr}`;
     if (method === 'self' && !plan.to) {
       if (updater?.manualPattern?.test(updaterOutput)) {
+        cleanupUnusedBackup(selfBackup?.backupPath);
         log.warn('engine.update', 'self-updater requires manual update', { engine, from: plan.from });
         return {
           ok: false,
@@ -637,6 +677,8 @@ async function runEngineCliUpdateCore(
           execCommand: method === 'self' ? exec?.command : undefined,
           npmExecuted,
           reason: 'version-unchanged',
+          backupPath: selfBackup?.backupPath,
+          preTargetIdentity: selfBackup?.targetIdentity,
         })),
       };
     }
@@ -682,6 +724,8 @@ async function runEngineCliUpdateCore(
           execCommand: method === 'self' ? exec?.command : undefined,
           npmExecuted,
           reason: 'uncertified-after-install',
+          backupPath: selfBackup?.backupPath,
+          preTargetIdentity: selfBackup?.targetIdentity,
         })),
       };
     }
@@ -689,6 +733,20 @@ async function runEngineCliUpdateCore(
     const to = after ?? plan.to;
     const upToDate =
       method === 'self' && !plan.to && updater?.upToDatePattern?.test(updaterOutput) === true;
+    const actuallyChanged = Boolean(plan.from && to && plan.from !== to);
+    if (!actuallyChanged) {
+      cleanupUnusedBackup(selfBackup?.backupPath);
+      selfBackupPath = undefined;
+    } else if (method === 'self' && selfBackup && exec?.command) {
+      pruneNativeBackups(exec.command, 2);
+    }
+    recordObservedEngineVersion(engine, to);
+    recordCliUpgradeSuccess(deps.markerDir, {
+      engine,
+      from: plan.from,
+      to,
+      backupPath: selfBackupPath,
+    });
     emitProgress(engine, { phase: 'done' }, true);
     log.info('engine.update', 'engine CLI upgrade finished', {
       engine,
@@ -710,6 +768,8 @@ async function runEngineCliUpdateCore(
             execCommand: updaterCommand,
             npmExecuted,
             reason: 'upgrade-threw',
+            backupPath: selfBackup?.backupPath,
+            preTargetIdentity: selfBackup?.targetIdentity,
           })
         : {};
     return {
@@ -721,6 +781,7 @@ async function runEngineCliUpdateCore(
       ...patch,
     };
   } finally {
+    if (succeeded) queued.delete(engine);
     running.delete(engine);
     aborters.delete(engine);
     cancelledEngines.delete(engine);
@@ -745,6 +806,7 @@ export async function computeAllEngineCliPlans(
   settings: AppSettings,
   readings: PartialEngineMap<EngineCliPlanReading>,
   force: boolean,
+  options: { allowUncertified?: boolean; historyDir?: string } = {},
 ): Promise<EngineCliVersionInfo[]> {
   const engines = ENGINE_IDS.filter((id) => ENGINE_PLUGINS[id].cliSpec !== undefined);
   if (force) {
@@ -765,6 +827,8 @@ export async function computeAllEngineCliPlans(
           currentVersion: reading?.version,
           installed: reading?.installed,
           force,
+          allowUncertified: options.allowUncertified,
+          historyDir: options.historyDir,
         })
       ).info;
       if (running.has(engine)) {
@@ -798,10 +862,14 @@ export async function flushQueuedEngineCliUpdate(
   flushing.add(target);
   queued.delete(target);
   try {
-    await runEngineCliUpdate(target, settings, deps, {
-      allowUncertified: queuedEntry.allowUncertified === true,
-      enforceCertification: queuedEntry.enforceCertification === true,
-    });
+    if (queuedEntry.rollbackTo) {
+      await runEngineCliRollback(target, queuedEntry.rollbackTo, settings, deps);
+    } else {
+      await runEngineCliUpdate(target, settings, deps, {
+        allowUncertified: queuedEntry.allowUncertified === true,
+        enforceCertification: queuedEntry.enforceCertification === true,
+      });
+    }
   } catch (err) {
     log.warn('engine.update', 'queued engine CLI upgrade flush failed', { engine: target }, err);
   } finally {

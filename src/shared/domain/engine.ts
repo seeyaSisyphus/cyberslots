@@ -760,6 +760,20 @@ export type EngineCliChannel =
   | 'native'
   | 'unknown';
 
+/** 单个可回退的目标版本候选（主进程推导，渲染层只读展示）。 */
+export interface EngineCliRollbackTarget {
+  /** 目标版本号（精确版本号）。 */
+  version: string;
+  /** 来源：previous = 经本应用上次升级前的版本；tested = 最近实测基线版本。 */
+  source: 'previous' | 'tested';
+  /** 执行方式：npm 精确安装指定版本 / 本地 .bak 二进制瞬时恢复。 */
+  method: 'npm' | 'backup';
+  /** 将执行的命令或本地恢复摘要（仅展示；执行时主进程重新推导）。 */
+  command: string;
+  /** 本地备份绝对路径（仅 method==='backup' 时提供）。 */
+  backupPath?: string;
+}
+
 /** 单引擎 CLI 版本信息（设置页「引擎版本」Section 的一行）。 */
 export interface EngineCliVersionInfo {
   engine: EngineId;
@@ -790,6 +804,12 @@ export interface EngineCliVersionInfo {
   /** 目标版本是否在认证清单内（`@shared/engineCertification`）。
    *  undefined = 该引擎尚未建立认证体系，不展示认证标记。 */
   certified?: boolean;
+  /** 最近实测基线版本（certified ∪ probation 最高版本，仅作弹窗参考与回退提示）。 */
+  testedVersion?: string;
+  /** 可用的回退目标列表（按优先级排序：previous 优先于 tested，去重；空/缺省 = 不可自动回退）。 */
+  rollbackTargets?: EngineCliRollbackTarget[];
+  /** 用户上次主动回退（或装后自动回滚）离开的版本：latest 仍等于该版时在升级弹窗中温和提醒。 */
+  rolledBackFrom?: string;
 }
 
 /** 升级计划（确认弹窗展示用）。真正执行时主进程会重新解析一遍 ——
@@ -835,6 +855,8 @@ export type EngineCliUpdatePhase =
 export interface EngineCliUpdateProgress {
   engine: EngineId;
   phase: EngineCliUpdatePhase;
+  /** 操作方向：upgrade（缺省同 upgrade）或 rollback。 */
+  action?: 'upgrade' | 'rollback';
   /** 下载通道：引擎自带更新器 / 本程序直连（可续传）。 */
   via?: 'updater' | 'direct';
   receivedBytes?: number;
@@ -854,6 +876,8 @@ export interface EngineCliUpdateProgress {
 export interface EngineCliUpdateResult {
   ok: boolean;
   engine: EngineId;
+  /** 操作方向：upgrade（缺省同 upgrade）或 rollback。 */
+  action?: 'upgrade' | 'rollback';
   from?: string;
   to?: string;
   /** 失败类别：busy 忙闸拒绝 / not-upgradable 位置不可升级 / not-outdated 已最新 /
@@ -894,10 +918,14 @@ export interface EngineCliUpdateResult {
 /** 「引擎版本」Section 的整表快照。 */
 export interface EngineCliVersionsSnapshot {
   versions: EngineCliVersionInfo[];
-  /** 正在升级中的引擎（并发保护 + 行内进度态）。 */
+  /** 正在升级或回退中的引擎（并发保护 + 行内进度态）。 */
   updating: EngineId[];
+  /** 正在回退中的引擎（`updating` 的子集，供 UI 区分「回退中」与「升级中」）。 */
+  rollingBack?: EngineId[];
   /** 排队等空闲的引擎（引擎忙，回合收尾后自动执行）。 */
   queued: EngineId[];
+  /** 排队等待回退中的引擎（`queued` 的子集，供重挂载/跨组件区分「排队回退」与「排队升级」）。 */
+  queuedRollingBack?: EngineId[];
 }
 
 /** 引擎级新会话默认：模型 + 思考深度（本程序设置，不写各 CLI 配置文件）。 */

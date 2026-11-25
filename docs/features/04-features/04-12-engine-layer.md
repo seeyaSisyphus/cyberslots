@@ -1076,4 +1076,60 @@
 
 > 行为口诀：**「协议键归 K8，回显归宿主；画像只裁空窗，归属只认证据」**。
 
+## 引擎升级「方案 A」：认证清单降级为开发者回归基线 · 用户侧默认放行 · 一键回退兜底（2026-11-26，功能设计遗漏收口，契约 528/544 改写 / 691 新增）
+
+**用户诉求**：「引擎升级我总不能每个版本都适配吧？所以只要做设置里引擎升级时，都会出现什么未认证的提示，该怎么设计呢」；拍板走**方案 A（默认放行 + 弹窗轻提示 + 事后护航）**，并追加两条约束：回退图标**平时不显示、悬停才出**；已知不兼容黑名单**本轮不做**。
+
+**判据：功能设计遗漏收口（非纯代码 bug）** —— 同一份认证清单被当成两种用途：开发者侧的「回归语料基线」与用户侧的「升级闸门」。默认拒绝 + 精确版本白名单意味着上游每发一个 patch 用户就被拦一次；界面还规划成两段式（点确认升级 → 主进程挡回 `uncertified` → 行下黄条再逼一次「仍要升级」），观察期引擎在 `ENGINE_CERTIFIED_VERSIONS` 里是 `[]`，于是**刚测过的版本也常驻「当前版本未认证」灰标**。8 个上游 CLI 高频发版与「逢升必拦」在结构上不可持续，只会训练用户无脑点「仍要升级」，闸门反而失效。
+
+### ① 四档兼容评估（`src/shared/engineCertification.ts`）
+
+新增 `latestTestedVersion` / `isVersionTested` / `isVersionAboveTestedBaseline` 与纯函数 `assessUpgradeCompatibility(engine, current, target)`，档位：`tested`（命中 certified ∪ probation）/ `below-tested`（不高于最近实测，滞后镜像专用）/ `untested-compatible`（同轨新版）/ `major-jump`（`x.y.z` 主版本跃迁，`0.y` 的次版本跃迁也算）/ `unknown-target`（目标未报或不可解析）/ `no-baseline`（无认证体系）。`testedRange` 改按 semver 全序（含 SemVer 2.0.0 §11.4.2 的 ASCII 预发布序、`x.y` 缺省 patch）排序，`assessUpgradeCompatibility` 先判 `target <= latestTested` 再判跨大版本 —— **绝不把更旧的版本说成「高于最近实测」**。认证清单语义本身不变（仍只收 `probe` 证据、仍由 `engine:doctor` 晋级），变的是它不再充当用户默认闸门。
+
+### ② 用户入口默认放行，认证策略保留（`src/main/ipc/engine.ipc.ts` / `src/preload/index.ts`）
+
+- `IPC.engineCliUpdate` 缺省 `allowUncertified: true`：日常升级不再因目标未进精确清单被挡回；显式传 `false` 仍可按认证闸走（契约 528 的 enforce 语义保留给显式调用方与单测）。
+- `engineCliUpdatePolicy` 的 `resolveUpdateTarget` / `needsCertification` / `decideAfterInstall` 原样保留（`allowUncertified` 时目标即 `latest`，装后不再认证回滚）；安装失败 / 版本未变 / 读不到版本的回滚链路不受影响。
+- preload 不再把 `engineCliUpdate(engine, {})` 折成 `{ allowUncertified: false }`（否则「计划显示升 latest、执行悄悄钉旧认证版」），缺省字段一律不下发。
+
+### ③ 弹窗一步到位（`src/renderer/src/components/EngineCliUpdateDialog.tsx`）
+
+同一弹窗支持 `mode: 'upgrade' | 'rollback'`，不再有第二套拦截壳：
+
+- **升级态**：`untested-compatible` 出中性一行「高于最近实测 vX，通常向下兼容；异常可回退」；`major-jump` 出琥珀风险提示；`unknown-target`（委托更新器）如实说「目标版本由更新器判断」；`current === rolledBackFrom` 时补一句「你曾从 vX 回退，建议等更高版本」。
+- **回退态**：回退目标 1 个时静态罗列，2 个时单选（`previous` 优先、`tested` 次之，各带来源标签与 `本地备份 · 无需下载` 标记），实时联动展示方式 / 目标 / 命令；确认按钮为警示主按钮并带目标版本号；`role="radiogroup"` + `ArrowUp/ArrowDown` + roving `tabIndex`。
+- **安全与可读性**：「取消」带 `data-autofocus`（破坏性操作绝不被回车误确认），关闭动画期间冻结 `confirmLabel`，`useLayoutEffect` 在 open 边沿重置选中；警示块改 `text-ink` + `text-warn` 图标/边框，浅色 / 纯白 / 暗色三主题均过 WCAG AA。
+
+### ④ 一键回退主进程链路（`cliUpdateHistory` / `cliUpdateRollback` / `cliUpdateExecutors` / `cliUpdatePlan`）
+
+- **本地账本**（新建 `src/main/engine/cliUpdateHistory.ts`）：`userData/engine-cli-history.json` 原子写，记录 `previousVersion` / `upgradedTo` / `backupPath` / `rolledBackFrom`；所有版本串经 `parseSemver` 严格校验并剥前导 `v`，非法串既不落盘也不进命令。
+- **回退目标推导**（`computeRollbackTargets`）：按「上次升级前版本（previous） → 最近实测基线（tested）」去重、**严格低于当前版本**；npm 全局锚定返回精确安装命令；原生 / PATH 形态只在该目标是普通原生二进制且同目录 `.bak` 通过校验时返回。
+- **原生备份安全**：升级前用 `COPYFILE_FICLONE`（不支持则普通复制）留**独立副本**，绝不用硬链接（外部更新器原地写会污染共享 inode，POSIX 对同 inode 的 rename 还是静默 no-op）；命名 `<target>.<ver>.bak(.seq)`，只保留最新 2 份；恢复前校验目标非软链/脚本、备份严格同目录且命名匹配，再「临时副本 + 原子 rename」落位。
+- **回退执行器**（新建 `src/main/engine/cliUpdateRollback.ts`）：`runEngineCliRollback` 由主进程按 `targetVersion` **重新解析计划**（`skipLatestCheck`，零网络，断网也能退），只接受重算后 `rollbackTargets` 内的精确目标；复用升级通道的忙闸 / 排队 / 停引擎 / `stableInfo`（契约 336）/ `upgradeMarker` 对账 / 进度与终态广播；进入 `running` 立刻清掉陈旧 `queued` 项（防 30s sweep 事后反向回放）；取消检查前置于停引擎；回退失败**绝不套娃二次回滚**；成功后作废缓存并按精确版本比对回读值，把刚离开的版本写进 `rolledBackFrom`。
+- **结构性收口**：`EngineCliVersionsSnapshot` 新增 `rollingBack` / `queuedRollingBack`（排队方向不再只存在渲染层局部 state），`EngineCliVersionInfo` 新增 `testedVersion` / `rollbackTargets` / `rolledBackFrom`，`IPC.engineCliRollback` 在边界校验引擎 id 与字符串参数。
+
+### ⑤ 入口与视觉（`EngineCliVersionSection` / `SettingsEngineCards`）
+
+- **行内 `↺` 回退钮**：仅当存在可回退目标时渲染，`24×24` 纯图标，常态 `opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100`（悬停或键盘聚焦才显形）；该引擎有 `compatAudit` 异常时常驻琥珀高亮，直接引导急救。第 5 列补齐 `overflow-hidden` 与 `truncate` + `<Tip onlyOverflow>`，英文文案在定宽 `156px` 内不溢出、不左侵渠道列（契约 623）。
+- **删掉旧噪音**：行内「当前版本未认证」灰标与两段式未认证拦截块整体移除，升级一次点击直达。
+- **升级后微提示**：升到高于实测基线时，行下出现可关闭中性条（「已升级至 vX（高于最近实测 vY）」+ 快捷「回退到 vY」）；等 `isSettling` 结束、按**真实** `rollbackTargets` 决定措辞 —— 没有可退目标时改为「异常请查看兼容性诊断」，绝不空口承诺「可随时回退」。
+- **失败 / 排队可读**：升级与回退共用行内失败卡（含「重试」保留原回退目标）、「排队中 · 回合结束后自动回退」+ 取消排队、`回退中 / 升级中 / 校验中` 文案分流，一律带 `BrandSpinner`。
+- **兼容性诊断卡急救入口**（`SettingsEngineCards.tsx` 的 `CompatAuditCard`）：有异常的引擎行显示「当前 vX · 最近实测 vY」+ 显式「回退到 vY」；失败就地展开失败卡（重试 / 关闭）、排队给「取消排队」，并把乐观在途态写回 `useChatStore.cliVersions`（切页返回不失效）；单引擎子页在 `cliVersions` 为空时补拉一次，避免急救入口缺席。
+
+### ⑥ 运行期护航（`flightRecorder` / `engineConfigs`）
+
+- `shouldEnableFlightRecorder` 新增 `engineVersion` 输入：运行版本**严格高于**最近实测基线即自动开启内存环形缓冲（正常零写盘，只有触发 `compatAudit` / 不变量异常才落盘取证）；设置项 `flightRecorder: false` 仍可显式关闭。
+- 观测版本不再只靠「打开设置页」：`engineConfigs` 各引擎探测完成即 `recordObservedEngineVersion`（未安装则清除），冷启动首会话、cron、远程/无头路径同样能命中；`SessionManager` 建适配器时把该版本传进判据。
+
+### ⑦ 验证与待实测
+
+- `npm run typecheck` 四段（node / web 含全部静态守卫 / mobile / tests）exit 0；`npx oxlint` 覆盖本对话 28 个文件 0 error（`src/preload/index.ts` 仅剩 4 条与本轮无关的存量 unused-type 告警，按改动边界未触碰）；`npm run verify:artifacts` 通过。
+- 定向单测 12 文件：**10 文件全绿（269 passed / 1 skipped）**，含 `cliUpdateHistory`（8 例）、`cliUpdateRollback`（8 例，含 npm 精确回退 + 写 `rolledBackFrom`、目标不在白名单拒绝、原生 `.bak` 越界拒绝、回退中取消不停引擎）、`flightRecorder`、`engineResumableDownload`（25 例）、`EngineCliVersionSection`（52 例）、`SettingsEngineCards.rollback`（4 例）、`ipc.application`、`autostart.ipc`、`packGate.smoke`。
+- 另 2 文件含 **6 条既有版本漂移断言**（并行会话把认证台账抬到 kimi `2.7.3` 观察期 / omp `19.1.1` 等，旧用例仍硬编码 `2.6.2` / `18.22.0` / `1.5.13`）：`engineCertification.test.ts` 5 条与 `engineCliUpdate.test.ts` 第 1041 行 1 条，与本轮代码无关，未越界改写；本轮新增用例全绿。按契约 417 **未跑全量**。
+- **待用户实测**：① 设置 → 引擎列表不再有「当前版本未认证」灰标，点升级在弹窗内一步确认（无二次拦截）；② 有回退目标的行悬停出 `↺`、兼容异常时常驻琥珀高亮，诊断卡内对应引擎右侧有「回退到 vX.Y.Z」；③ 回退（含双目标切换、引擎忙时排队与取消排队）完成后版本号恢复，再对该版本点升级会出现「你曾从 vX 回退」提醒。
+
+**关键文件**：`src/shared/engineCertification.ts`、`src/shared/domain/engine.ts`、`src/main/ipc/engine.ipc.ts`、`src/preload/index.ts`、`src/main/engine/{cliUpdateHistory,cliUpdateRollback,cliUpdateExecutors,cliUpdatePlan,cliUpdateState,engineCliUpdate,engineResumableDownload}.ts`、`src/main/engine/runtimeWire/flightRecorder.ts`、`src/main/config/engineConfigs.ts`、`src/renderer/src/components/{EngineCliUpdateDialog,EngineCliVersionSection,SettingsEngineCards}.tsx`、`src/renderer/src/store/chatStoreCatalogInit.ts`、`src/renderer/src/i18n/domains/settings.ts`。
+
+> 行为口诀：**「认证是开发者的回归基线，不是用户的升级闸门；升得动就得退得回 —— 回退目标只认主进程重算的白名单，绝不套娃、绝不静默反向回放」**。
+
 > [← 返回总览](../index.md)

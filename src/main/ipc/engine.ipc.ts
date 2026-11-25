@@ -5,6 +5,7 @@
 import { app } from 'electron';
 import { join } from 'node:path';
 import { isAntigravityAccountSlot, type AntigravityAccountSlotId } from '@shared/antigravity';
+import { ENGINE_IDS } from '@shared/engines';
 import { IPC } from '@shared/ipc';
 import type { EngineConfigsSnapshot, EngineId, TurnUsageCostRequest, UsageStatsQuery } from '@shared/types';
 import { readEngineConfigs } from '../config/engineConfigs';
@@ -15,8 +16,11 @@ import {
   cancelEngineCliUpdate,
   computeAllEngineCliPlans,
   engineCliUpdateQueued,
+  engineCliUpdateQueuedRollingBack,
+  engineCliUpdateRollingBack,
   engineCliUpdateRunning,
   flushQueuedEngineCliUpdate,
+  runEngineCliRollback,
   runEngineCliUpdate,
   setEngineCliUpdateOutcomeListener,
   setEngineCliUpdateProgressListener,
@@ -163,11 +167,16 @@ export function registerEngineIpc({
       piCliPath: s.piCliPath,
       antigravityCliPath: s.antigravityCliPath,
     });
-    const versions = await computeAllEngineCliPlans(s, engineCliReadingsFromSnapshot(snap), !!force);
+    const versions = await computeAllEngineCliPlans(s, engineCliReadingsFromSnapshot(snap), !!force, {
+      allowUncertified: true,
+      historyDir: app.getPath('userData'),
+    });
     return {
       versions,
       updating: engineCliUpdateRunning(),
+      rollingBack: engineCliUpdateRollingBack(),
       queued: engineCliUpdateQueued(),
+      queuedRollingBack: engineCliUpdateQueuedRollingBack(),
     };
   });
   // 一键升级：忙闸（在跑的引擎**入队等空闲**）+ 停引擎 + 锚定 npm 安装 + 版本校验。
@@ -272,14 +281,21 @@ export function registerEngineIpc({
   }, 3_000).unref?.();
 
   handle(IPC.engineCliUpdate, async (_e, engine: EngineId, options?: { allowUncertified?: boolean }) => {
-    // 用户一键升级：只升到认证清单内的版本（未认证时返回 uncertified，提示先跑 doctor）。
-    // `allowUncertified` = 用户在「未认证」提示里显式选择「仍要升级」（一次一确认，不记忆）。
+    // 方案 A：日常引擎升级默认放行（弹窗内提供非阻塞兼容提示 + 运行期诊断 + 一键回退兜底），
+    // 不再因上游小版本未进精确认证清单而拦截用户升级。
     const result = await runEngineCliUpdate(engine, settings.get(), cliUpdateDeps, {
-      enforceCertification: true,
-      allowUncertified: options?.allowUncertified === true,
+      allowUncertified: options?.allowUncertified ?? true,
     });
     // 升级尝试**无论成败**都可能动过包文件：engineConfigs 的 10s 快照必须失效，
     // 否则升级结束后的首屏仍可能读到替换窗口里的「未安装 / 无法自动升级」。
+    invalidateEngineConfigsSnapshot();
+    return result;
+  });
+  handle(IPC.engineCliRollback, async (_e, engine: EngineId, targetVersion: string) => {
+    if (!ENGINE_IDS.includes(engine) || typeof targetVersion !== 'string') {
+      return { ok: false, engine, action: 'rollback' as const, code: 'not-upgradable' as const };
+    }
+    const result = await runEngineCliRollback(engine, targetVersion, settings.get(), cliUpdateDeps);
     invalidateEngineConfigsSnapshot();
     return result;
   });

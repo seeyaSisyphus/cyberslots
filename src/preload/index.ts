@@ -200,7 +200,15 @@ const api: CyberSlotsApi = {
   claudeSkillProposalsProbe: (force) => ipcRenderer.invoke(IPC.claudeSkillProposalsProbe, force),
   engineCliVersionsGet: (force) => ipcRenderer.invoke(IPC.engineCliVersionsGet, force),
   engineCliUpdate: (engine, options) =>
-    ipcRenderer.invoke(IPC.engineCliUpdate, engine, options && { allowUncertified: options.allowUncertified === true }),
+    ipcRenderer.invoke(
+      IPC.engineCliUpdate,
+      engine,
+      options?.allowUncertified !== undefined
+        ? { allowUncertified: options.allowUncertified === true }
+        : undefined,
+    ),
+  engineCliRollback: (engine, targetVersion) =>
+    ipcRenderer.invoke(IPC.engineCliRollback, engine, targetVersion),
   engineCliUpdateCancel: (engine) => ipcRenderer.invoke(IPC.engineCliUpdateCancel, engine),
   onEngineCliUpdateDone: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, result: EngineCliUpdateResult): void => listener(result);

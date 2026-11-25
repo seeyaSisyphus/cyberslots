@@ -36,7 +36,7 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Globe, GripVertical, RefreshCw } from 'lucide-react';
+import { Globe, GripVertical, RefreshCw, RotateCcw } from 'lucide-react';
 
 import type {
   EngineCliUpdatePhase,
@@ -50,15 +50,15 @@ import type {
 import { engineManifest } from '@shared/engines';
 import { registryHost } from '@shared/engineDefaults';
 import { fmtBytes } from '@shared/format';
-import { certifiedState } from '@shared/engineCertification';
+import { isVersionAboveTestedBaseline, latestTestedVersion } from '@shared/engineCertification';
 import { engineHintKey, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { DEFAULT_ENGINE_ORDER, ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { IconButton } from './IconButton';
-import { EngineCliUpdateDialog } from './EngineCliUpdateDialog';
 import { EngineCliRegistryDialog } from './EngineCliRegistryDialog';
+import { EngineCliUpdateDialog, type EngineCliDialogMode } from './EngineCliUpdateDialog';
 /** 状态 → 徽标样式与文案 key。SSOT：不要在 JSX 里再散写判据。 */
 const STATE_BADGE: Record<
   EngineCliVersionInfo['state'],
@@ -121,18 +121,23 @@ const NO_ENGINES: ReadonlySet<EngineId> = new Set();
  *  右侧各列严格固定定宽，弹性自适应完全收敛在列 2，确保全引擎在任意屏幕宽度下像素级绝对对齐。 */
 const ROW_GRID_CLS =
   'grid grid-cols-[20px_minmax(0,1fr)_124px_64px_156px] items-center gap-3 px-4 py-2.5';
-/** 弹窗里要展示的计划（含该引擎的可读名）。 */
+/** 弹窗里要展示的计划（含操作方向：升级或回退）。 */
 interface PendingUpdate {
+  mode: EngineCliDialogMode;
   info: EngineCliVersionInfo;
-  /** 升级前版本，用于弹窗展示 from。 */
+  /** 操作前版本，用于弹窗展示 from。 */
   from?: string;
   /** 从失败卡的「继续下载」进入（弹窗确认键文案跟着变）。 */
   resume?: boolean;
+  /** 回退失败重试时保留用户先前选中的目标版本。 */
+  initialRollbackVersion?: string;
 }
 
 /** 就地失败详情：`resumable` = 分片已保留，按钮文案改成「继续下载」。 */
 interface FailureInfo {
   message: string;
+  action?: 'upgrade' | 'rollback';
+  targetVersion?: string;
   resumable?: boolean;
   partialBytes?: number;
   totalBytes?: number;
@@ -140,6 +145,13 @@ interface FailureInfo {
   cancelled?: boolean;
   /** 失败类别：`version-unchanged` 不给「重试下载」（会白下 214MB）。 */
   code?: EngineCliUpdateResult['code'];
+}
+
+/** 行下轻量回执（更新器无新版 / 刚升到高于实测基线版本后的就地反悔条）。 */
+interface NoteInfo {
+  kind: 'unchanged' | 'above-baseline';
+  version: string;
+  tested?: string;
 }
 
 export interface EngineCliVersionSectionProps {
@@ -173,10 +185,10 @@ export function EngineCliVersionSection({
   const [pending, setPending] = useState<PendingUpdate | null>(null);
   // 就地失败详情：挂在对应行下（不自动消失，用户看够了自行重试）。
   const [failures, setFailures] = useState<PartialEngineMap<FailureInfo>>({});
-  // 「更新器报告已是最新」回 receipt
-  const [notes, setNotes] = useState<PartialEngineMap<string>>({});
-  /** 未认证拦截：{ version } = 被拦下的目标版本（可能未知）。用户可显式「仍要升级」。 */
-  const [uncertified, setUncertified] = useState<PartialEngineMap<{ version?: string }>>({});
+  // 行下轻量回执（「更新器报告已是最新」或「刚升级至高于实测基线版本」的就地微条）。
+  const [notes, setNotes] = useState<PartialEngineMap<NoteInfo>>({});
+  // 排队动作方向：用于区分排队提示文案（「自动升级」vs「自动回退」）。
+  const [queuedAction, setQueuedAction] = useState<PartialEngineMap<'upgrade' | 'rollback'>>({});
   // 实时进度：主进程节流推送；无字节可观测时字段缺省（走不确定态）。
   const [progress, setProgress] = useState<PartialEngineMap<EngineCliUpdateProgress>>({});
   // 升级终态后正在重拉快照的引擎：期间禁用升级/重试入口（防用旧读数再跑一次安装）。
@@ -287,6 +299,17 @@ export function EngineCliVersionSection({
   /** 本实例最近一次收尾时刻：事件若晚于 invoke 回复到达，靠它去重。 */
   const settledAt = useRef<PartialEngineMap<number>>({});
 
+  /** 同步更新本地快照与全局 store，确保同页 CompatAuditCard 实时感知在途/排队态。 */
+  const commitSnap = useCallback(
+    (updater: (cur: EngineCliVersionsSnapshot | null) => EngineCliVersionsSnapshot | null): void => {
+      const next = updater(snapRef.current);
+      snapRef.current = next;
+      setSnap(next);
+      if (next) useChatStore.setState({ cliVersions: next });
+    },
+    [],
+  );
+
   // 请求代次：并发 load（例如取消排队后立刻重拉）时，旧响应不得覆盖新快照。
   const loadGen = useRef(0);
   const load = useCallback(
@@ -311,8 +334,7 @@ export function EngineCliVersionSection({
       try {
         const next = await window.cyberslots.engineCliVersionsGet(force);
         if (!mounted.current || gen !== loadGen.current) return;
-        snapRef.current = next;
-        setSnap(next);
+        commitSnap(() => next);
       } catch {
         /* 失败保留旧快照（离线/主进程忙时不该把已有信息清空） */
       } finally {
@@ -325,7 +347,7 @@ export function EngineCliVersionSection({
         }
       }
     },
-    [],
+    [commitSnap],
   );
 
   useEffect(() => {
@@ -392,7 +414,9 @@ export function EngineCliVersionSection({
   }, [snap, propOrder, order, resolveInfo]);
 
   const updating = useMemo(() => new Set(snap?.updating ?? []), [snap?.updating]);
+  const rollingBack = useMemo(() => new Set(snap?.rollingBack ?? []), [snap?.rollingBack]);
   const queued = useMemo(() => new Set(snap?.queued ?? []), [snap?.queued]);
+  const queuedRollingBack = useMemo(() => new Set(snap?.queuedRollingBack ?? []), [snap?.queuedRollingBack]);
   const updatable = useMemo(() => displayList.filter((v) => v.state === 'outdated'), [displayList]);
   const isAnyUpdating = updating.size > 0 || Object.keys(progress).length > 0;
   const savedHost = registryHost(savedRegistry);
@@ -425,6 +449,8 @@ export function EngineCliVersionSection({
         ...f,
         [res.engine]: {
           message: res.message ?? '',
+          action: res.action,
+          targetVersion: res.to,
           cancelled: true,
           resumable: res.resumable,
           partialBytes: res.partialBytes,
@@ -439,6 +465,8 @@ export function EngineCliVersionSection({
       ...f,
       [res.engine]: {
         message: res.message!,
+        action: res.action,
+        targetVersion: res.to,
         resumable: res.resumable,
         partialBytes: res.partialBytes,
         totalBytes: res.totalBytes,
@@ -456,16 +484,24 @@ export function EngineCliVersionSection({
     });
   }, []);
 
-  /** 终态统一收尾：摘「升级中/排队中」、成功时把读数推到校验到的新版本、
-   *  锁住入口直到强制重拉完成。本实例发起的升级与重挂载实例的事件共用。 */
+  /** 终态统一收尾：摘「升级中/回退中/排队中」、成功时把读数推到校验到的新版本、
+   *  锁住入口直到强制重拉完成。本实例发起的操作与重挂载实例的事件共用。 */
   const applyTerminal = useCallback(
     (res: EngineCliUpdateResult): void => {
-      setSnap((cur) => {
+      if (res.queued) {
+        setQueuedAction((q) => ({ ...q, [res.engine]: res.action ?? 'upgrade' }));
+      } else {
+        setQueuedAction((q) => ({ ...q, [res.engine]: undefined }));
+      }
+      commitSnap((cur) => {
         if (!cur) return cur;
         const versions =
           res.ok && res.to
             ? cur.versions.map((v) => {
                 if (v.engine !== res.engine) return v;
+                if (res.action === 'rollback') {
+                  return { ...v, current: res.to };
+                }
                 // 有已知目标版本的渠道才敢把 state 推到 current；delegated（无 check
                 // 目标）只更新 current，避免把「可委托更新」伪造成「已是最新」。
                 return v.latest !== undefined
@@ -473,37 +509,45 @@ export function EngineCliVersionSection({
                   : { ...v, current: res.to };
               })
             : cur.versions;
+        const nextQueuedRollingBack = res.queued
+          ? res.action === 'rollback'
+            ? [...new Set([...(cur.queuedRollingBack ?? []), res.engine])]
+            : (cur.queuedRollingBack ?? []).filter((e) => e !== res.engine)
+          : (cur.queuedRollingBack ?? []).filter((e) => e !== res.engine);
         return {
           ...cur,
           versions,
           updating: cur.updating.filter((e) => e !== res.engine),
-          queued: cur.queued.filter((e) => e !== res.engine),
+          rollingBack: (cur.rollingBack ?? []).filter((e) => e !== res.engine),
+          queued: res.queued
+            ? [...new Set([...cur.queued, res.engine])]
+            : cur.queued.filter((e) => e !== res.engine),
+          queuedRollingBack: nextQueuedRollingBack,
         };
       });
-      // 重拉在途期间禁止再点升级/重试：否则会用旧读数再跑一次安装。
+      // 重拉在途期间禁止再点升级/回退/重试：否则会用旧读数再跑一次安装。
       setSettling((cur) => new Set(cur).add(res.engine));
-      // 没有目标版本的引擎（原生安装、无 check 能力）：更新器退出 0 但版本没变时，
-      // 界面若毫无反应，用户只会反复点同一个按钮。这里如实回执「执行了、版本没变」，
-      // **不谎称「已是最新」**（静默退出 0 不等于已最新）。
-      //
-      // 判据只用终态：`ok && from === to` 只可能出现在 self + 无目标版本 —— npm 链路
-      // 的「装完版本没动」一律走 `version-unchanged` 失败，不会以 ok 收尾。
-      const unchanged = res.ok && !!res.from && !!res.to && res.from === res.to;
+      const unchanged = res.action !== 'rollback' && res.ok && !!res.from && !!res.to && res.from === res.to;
+      const upgradedAboveBaseline =
+        res.action !== 'rollback' &&
+        res.ok &&
+        !!res.to &&
+        !!res.from &&
+        res.from !== res.to &&
+        isVersionAboveTestedBaseline(res.engine, res.to);
+      const tested = upgradedAboveBaseline ? latestTestedVersion(res.engine) : undefined;
       setNotes((n) => ({
         ...n,
-        [res.engine]: unchanged ? t('cliUpdaterNoNewVersion', { version: res.to ?? '' }) : undefined,
+        [res.engine]: unchanged
+          ? { kind: 'unchanged', version: res.to ?? '' }
+          : upgradedAboveBaseline && tested
+            ? { kind: 'above-baseline', version: res.to ?? '', tested }
+            : undefined,
       }));
-      if (res.code === 'uncertified') {
-        // 认证拦截是**策略结论**而不是失败：重试只会再被拦一次。
-        // 这里给出显式分叉 —— 「仍要升级」（带 allowUncertified 重发一次）或「暂不升级」。
-        setUncertified((u) => ({ ...u, [res.engine]: { version: res.to } }));
-        setFailures((f) => ({ ...f, [res.engine]: undefined }));
-      } else {
-        rememberFailure(res);
-      }
+      rememberFailure(res);
       clearProgress(res.engine);
     },
-    [clearProgress, rememberFailure, t],
+    [clearProgress, commitSnap, rememberFailure],
   );
 
   /** 重拉在途的入口锁：afterUpdate 最长要跑 omp check / registry（十几秒），
@@ -525,79 +569,130 @@ export function EngineCliVersionSection({
   );
 
   const runUpdate = useCallback(
-    async (engine: EngineId, options?: { allowUncertified?: boolean }): Promise<void> => {
+    async (engine: EngineId): Promise<void> => {
       setPending(null);
-      // 一旦重新发起（含「仍要升级」），旧的未认证提示必须先收起。
-      setUncertified((u) => ({ ...u, [engine]: undefined }));
       runningHere.current.add(engine);
-      // 就地标记进行中（主进程也会回 updating，但先给即时反馈）。
-      setSnap((cur) => (cur ? { ...cur, updating: [...cur.updating, engine] } : cur));
+      // 就地标记进行中并同步到全局 store（同页 CompatAuditCard 同步置忙）。
+      commitSnap((cur) => (cur ? { ...cur, updating: [...new Set([...cur.updating, engine])] } : cur));
       setFailures((f) => ({ ...f, [engine]: undefined }));
       setNotes((n) => ({ ...n, [engine]: undefined }));
       let res: EngineCliUpdateResult | undefined;
       try {
-        // 常规升级保持单参调用（IPC 契约与既有断言都不变），只有「仍要升级」才带显式放行位。
-        res = options
-          ? await window.cyberslots.engineCliUpdate(engine, options)
-          : await window.cyberslots.engineCliUpdate(engine);
+        res = await window.cyberslots.engineCliUpdate(engine);
       } catch (err) {
-        setFailures((f) => ({ ...f, [engine]: { message: err instanceof Error ? err.message : String(err) } }));
+        setFailures((f) => ({
+          ...f,
+          [engine]: { message: err instanceof Error ? err.message : String(err), action: 'upgrade' },
+        }));
       }
       if (res) {
-        // 本实例也走同一套乐观收尾：成功立即显示新版本并锁住入口，不用等 15s 重拉。
         applyTerminal(res);
-        settledAt.current[engine] = Date.now();
-        // runningHere 保留到重拉结束：事件若在重拉期间到达，直接跳过（同一收尾）。
+        // 排队回执不是终态：绝不记入 settledAt，避免数秒内完成的排队操作被 5s 去重窗误吞。
+        if (!res.queued) settledAt.current[engine] = Date.now();
         await settleAfterReload(engine);
         runningHere.current.delete(engine);
       } else {
         runningHere.current.delete(engine);
-        setSnap((cur) => (cur ? { ...cur, updating: cur.updating.filter((e) => e !== engine) } : cur));
+        commitSnap((cur) => (cur ? { ...cur, updating: cur.updating.filter((e) => e !== engine) } : cur));
         clearProgress(engine);
         void afterUpdate(engine);
       }
     },
-    [applyTerminal, afterUpdate, clearProgress, clearSettling, settleAfterReload],
+    [applyTerminal, afterUpdate, clearProgress, commitSnap, settleAfterReload],
+  );
+
+  const runRollback = useCallback(
+    async (engine: EngineId, targetVersion: string): Promise<void> => {
+      setPending(null);
+      runningHere.current.add(engine);
+      commitSnap((cur) =>
+        cur
+          ? {
+              ...cur,
+              updating: [...new Set([...cur.updating, engine])],
+              rollingBack: [...new Set([...(cur.rollingBack ?? []), engine])],
+            }
+          : cur,
+      );
+      setFailures((f) => ({ ...f, [engine]: undefined }));
+      setNotes((n) => ({ ...n, [engine]: undefined }));
+      let res: EngineCliUpdateResult | undefined;
+      try {
+        res = await window.cyberslots.engineCliRollback(engine, targetVersion);
+      } catch (err) {
+        setFailures((f) => ({
+          ...f,
+          [engine]: {
+            message: err instanceof Error ? err.message : String(err),
+            action: 'rollback',
+            targetVersion,
+          },
+        }));
+      }
+      if (res) {
+        applyTerminal(res);
+        if (!res.queued) settledAt.current[engine] = Date.now();
+        await settleAfterReload(engine);
+        runningHere.current.delete(engine);
+      } else {
+        runningHere.current.delete(engine);
+        commitSnap((cur) =>
+          cur
+            ? {
+                ...cur,
+                updating: cur.updating.filter((e) => e !== engine),
+                rollingBack: (cur.rollingBack ?? []).filter((e) => e !== engine),
+              }
+            : cur,
+        );
+        clearProgress(engine);
+        void afterUpdate(engine);
+      }
+    },
+    [applyTerminal, afterUpdate, clearProgress, commitSnap, settleAfterReload],
   );
 
   /** 取消排队：主进程只删队列、不发终态事件 → 必须自己重拉快照，否则行停在「排队中」。 */
   const cancelQueued = useCallback(
-    async (engine: EngineId): Promise<void> => {
+    async (engine: EngineId, action: 'upgrade' | 'rollback'): Promise<void> => {
       try {
         const cancelled = await window.cyberslots.engineCliUpdateCancel(engine);
-        if (cancelled) await afterUpdate(engine);
+        if (cancelled) {
+          setQueuedAction((q) => ({ ...q, [engine]: undefined }));
+          await afterUpdate(engine);
+        }
       } catch (err) {
         setFailures((f) => ({
           ...f,
-          [engine]: { message: err instanceof Error ? err.message : String(err) },
+          [engine]: { message: err instanceof Error ? err.message : String(err), action },
         }));
       }
     },
     [afterUpdate],
   );
 
-  /** 取消正在跑的升级：runUpdate 的 promise 收尾会重拉，这里不重复 reload。 */
-  const cancelRunning = useCallback(async (engine: EngineId): Promise<void> => {
+  /** 取消正在跑的升级/回退：runUpdate/runRollback 的 promise 收尾会重拉，这里不重复 reload。 */
+  const cancelRunning = useCallback(async (engine: EngineId, action: 'upgrade' | 'rollback'): Promise<void> => {
     try {
       await window.cyberslots.engineCliUpdateCancel(engine);
     } catch (err) {
       setFailures((f) => ({
         ...f,
-        [engine]: { message: err instanceof Error ? err.message : String(err) },
+        [engine]: { message: err instanceof Error ? err.message : String(err), action },
       }));
     }
   }, []);
 
-  // 升级状态推送（直接升级 + 排队收口 + 计划期变忙入队）：设置页仍挂载时接收。
+  // 升级/回退状态推送（直接执行 + 排队收口 + 计划期变忙入队）：设置页仍挂载时接收。
   useEffect(() => {
     const off = window.cyberslots.onEngineCliUpdateDone?.((res) => {
-      // 本实例发起的升级由 runUpdate 收尾（它拿得到 IPC 返回值），且 runningHere
+      // 本实例发起的操作由 runUpdate/runRollback 收尾（它拿得到 IPC 返回值），且 runningHere
       // 会保留到重拉结束；这里再收一次会并发两路 afterUpdate。
       if (runningHere.current.has(res.engine)) return;
-      // 事件若晚于 invoke 回复到达（两路 IPC 投递顺序无契约），用时间窗去重。
-      if (Date.now() - (settledAt.current[res.engine] ?? 0) < 5_000) return;
+      // 排队回执不走 5s 终态去重，避免排队后快速收口的终态事件被吞。
+      if (!res.queued && Date.now() - (settledAt.current[res.engine] ?? 0) < 5_000) return;
       applyTerminal(res);
-      settledAt.current[res.engine] = Date.now();
+      if (!res.queued) settledAt.current[res.engine] = Date.now();
       void settleAfterReload(res.engine);
     });
     return () => off?.();
@@ -637,6 +732,7 @@ export function EngineCliVersionSection({
           </button>
         </Tip>
         <button
+          type="button"
           onClick={() => void load(true)}
           // 升级期间禁止手动刷新：engineCliVersionsGet(true) 会再 spawn 一次 omp
           // `--version` / `update --check`，Windows 上会和替换 exe 的 rename 抢句柄。
@@ -666,6 +762,8 @@ export function EngineCliVersionSection({
             // 排队升级被 flush 起来时，快照里的 updating 还没刷新（要等终态才重拉）：
             // 以实时进度为准把该行切到「升级中」，否则用户会一直看到「排队中」。
             const isUpdating = updating.has(info.engine) || (live !== undefined && live.phase !== 'done');
+            const isRollingBack =
+              rollingBack.has(info.engine) || (live !== undefined && live.action === 'rollback' && live.phase !== 'done');
             const isQueued = queued.has(info.engine) && !isUpdating;
             // 终态事件已到、快照重拉在途：入口先锁住，别让旧读数再触发一次安装。
             const isSettling = settling.has(info.engine);
@@ -673,7 +771,7 @@ export function EngineCliVersionSection({
             // 只覆盖被操作的那一行（别的行保留读数，不被整表「检查中」淹没）。
             const isChecking = checkingAll || rechecking.has(info.engine);
             const failure = failures[info.engine];
-            // 更新器回执（「已是最新」）：与 failure 互斥，只在成功收尾时出现。
+            // 行下轻量回执（无新版或刚升级至高于实测基线版本）：与 failure 互斥。
             const note = notes[info.engine];
             const pct =
               live && live.receivedBytes != null && live.totalBytes
@@ -690,10 +788,15 @@ export function EngineCliVersionSection({
             const dragging = dragId === info.engine;
             const off = info.state === 'not-installed';
             const hasCompatIssue = (compatByEngine?.[info.engine]?.length ?? 0) > 0;
-            // 「当前安装版本未认证」徽标：只看已安装版本，不是本轮待查结论（检查在途也
-            // 常驻）；无认证体系 / 版本未探到都不展示。中性色，与名称列的 warn 圆点
-            //（compatAudit 兼容问题）区分开。
-            const currentCert = certifiedState(info.engine, info.current);
+            const primaryRollback = info.rollbackTargets?.[0];
+            // 一键回退入口：仅在主进程确认存在可执行回退目标时出现；常态 hover 显形，兼容异常常驻高亮。
+            const canRollback =
+              Boolean(primaryRollback) &&
+              !isUpdating &&
+              !isQueued &&
+              !isSettling &&
+              !isChecking &&
+              !off;
             const showSwitchRegistry =
               (info.state === 'ahead' || info.state === 'check-failed') &&
               (info.channel === 'npm' ||
@@ -757,15 +860,8 @@ export function EngineCliVersionSection({
                     <EngineIcon engine={info.engine} size={18} className="shrink-0" />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5 leading-tight">
-                        <span className="truncate text-ui font-semibold text-ink">{ENGINE_LABELS[info.engine]}</span>
+                        <span className="shrink-0 text-ui font-semibold text-ink">{ENGINE_LABELS[info.engine]}</span>
                         {hasCompatIssue && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />}
-                        {currentCert === 'uncertified' && (
-                          <Tip content={t('cliCurrentUncertifiedHint')} side="top">
-                            <span className="inline-flex shrink-0 items-center rounded bg-bg-hover px-1 py-px text-[9.5px] font-normal text-ink-faint cursor-help">
-                              {t('cliCurrentUncertified')}
-                            </span>
-                          </Tip>
-                        )}
                       </div>
                       <div className="truncate text-[11px] leading-5 text-ink-faint" title={t(engineHintKey(info.engine))}>
                         {t(engineHintKey(info.engine))}
@@ -807,12 +903,12 @@ export function EngineCliVersionSection({
                     )}
                   </div>
 
-                  {/* 列 5：状态徽标与操作区（定宽 156px，右对齐；固定槽位杜绝错位） */}
-                  <div className="flex w-[156px] shrink-0 items-center justify-end gap-2">
+                  {/* 列 5：状态徽标与操作区（定宽 156px，右对齐；契约 623 溢出兜底 + 单宽控件） */}
+                  <div className="flex w-[156px] min-w-0 shrink-0 items-center justify-end gap-1.5 overflow-hidden">
                     {isUpdating ? (
                       <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-soft">
                         <BrandSpinner size={12} color="var(--accent)" />
-                        {t('cliUpdating')}
+                        {isRollingBack ? t('cliRollingBack') : t('cliUpdating')}
                       </span>
                     ) : isQueued ? (
                       <span className="inline-flex items-center gap-1.5 text-[11px] text-ink-soft">
@@ -831,26 +927,53 @@ export function EngineCliVersionSection({
                         <BrandSpinner size={12} color="var(--accent)" />
                         {t('cliChecking')}
                       </span>
-                    ) : canUpdate ? (
-                      <Tip content={t('cliStateDelegated')} disabled={info.state !== 'delegated'} side="top">
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setPending({ info, from: info.current });
-                          }}
-                          className="whitespace-nowrap rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent/20"
-                        >
-                          {info.state === 'delegated' ? t('cliCheckAndUpdate') : t('cliUpdate')}
-                        </button>
-                      </Tip>
-                    ) : badge ? (
-                      <span className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10px] ${badge.cls}`}>
-                        {t(badge.key)}
-                      </span>
                     ) : (
-                      <span className="text-[10.5px] text-ink-faint/70">
-                        {info.state === 'unmanaged' ? t('cliManual') : ''}
-                      </span>
+                      <>
+                        {canRollback && primaryRollback && (
+                          <Tip content={t('cliRollbackTip', { version: primaryRollback.version })} side="top">
+                            <button
+                              type="button"
+                              aria-label={t('cliRollbackTip', { version: primaryRollback.version })}
+                              data-rollback-btn={info.engine}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPending({ mode: 'rollback', info, from: info.current });
+                              }}
+                              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition ${
+                                hasCompatIssue
+                                  ? 'border border-warn/40 bg-warn/10 text-warn opacity-100 hover:bg-warn/20'
+                                  : 'text-ink-faint opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 hover:bg-bg-hover hover:text-ink'
+                              }`}
+                            >
+                              <RotateCcw size={12} />
+                            </button>
+                          </Tip>
+                        )}
+                        {canUpdate ? (
+                          <Tip content={t('cliStateDelegated')} disabled={info.state !== 'delegated'} side="top">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPending({ mode: 'upgrade', info, from: info.current });
+                              }}
+                              className="min-w-0 truncate whitespace-nowrap rounded-lg border border-accent/40 bg-accent/10 px-2.5 py-1 text-[11px] font-medium text-accent transition hover:bg-accent/20"
+                            >
+                              {info.state === 'delegated' ? t('cliCheckAndUpdate') : t('cliUpdate')}
+                            </button>
+                          </Tip>
+                        ) : badge ? (
+                          <Tip content={t(badge.key)} onlyOverflow side="top">
+                            <span className={`inline-block min-w-0 max-w-full truncate rounded-md px-1.5 py-0.5 text-[10px] ${badge.cls}`}>
+                              {t(badge.key)}
+                            </span>
+                          </Tip>
+                        ) : (
+                          <span className="text-[10.5px] text-ink-faint/70">
+                            {info.state === 'unmanaged' ? t('cliManual') : ''}
+                          </span>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>
@@ -904,10 +1027,11 @@ export function EngineCliVersionSection({
                           直接不给入口（主进程也会拒绝）。 */}
                       {live.phase !== 'verifying' && live.phase !== 'installing' && (
                         <button
-                          onClick={() => void cancelRunning(info.engine)}
+                          type="button"
+                          onClick={() => void cancelRunning(info.engine, isRollingBack ? 'rollback' : 'upgrade')}
                           className="ml-auto shrink-0 rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover"
                         >
-                          {t('cliCancelUpdate')}
+                          {isRollingBack ? t('cliCancelRollback') : t('cliCancelUpdate')}
                         </button>
                       )}
                     </div>
@@ -918,9 +1042,21 @@ export function EngineCliVersionSection({
                     必须给取消入口 —— 用户点完可能改主意，或不想在某个时刻被停引擎。 */}
                 {isQueued && (
                   <div className="flex items-center gap-2 px-4 pb-2.5 pl-[48px] text-[10.5px] leading-4 text-ink-faint" onClick={(e) => e.stopPropagation()}>
-                    <span className="min-w-0 flex-1">{t('cliQueuedHint')}</span>
+                    <span className="min-w-0 flex-1">
+                      {queuedRollingBack.has(info.engine) || queuedAction[info.engine] === 'rollback'
+                        ? t('cliQueuedRollbackHint')
+                        : t('cliQueuedHint')}
+                    </span>
                     <button
-                      onClick={() => void cancelQueued(info.engine)}
+                      type="button"
+                      onClick={() =>
+                        void cancelQueued(
+                          info.engine,
+                          queuedRollingBack.has(info.engine) || queuedAction[info.engine] === 'rollback'
+                            ? 'rollback'
+                            : 'upgrade',
+                        )
+                      }
                       className="shrink-0 rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover"
                     >
                       {t('cliQueueCancel')}
@@ -967,12 +1103,17 @@ export function EngineCliVersionSection({
                             : 'text-[11px] font-medium text-err'
                         }
                       >
-                        {failure.cancelled ? t('cliUpdateCancelled') : t('cliUpdateFailed')}
+                        {failure.cancelled
+                          ? t('cliUpdateCancelled')
+                          : failure.action === 'rollback'
+                            ? t('cliRollbackFailed')
+                            : t('cliUpdateFailed')}
                       </span>
                       <span className="min-w-0 flex-1" />
                       {failure.code === 'version-unchanged' ? (
                         // 新文件已就位、只是被别处遮蔽：再下一次 214MB 也没用。
                         <button
+                          type="button"
                           onClick={() => {
                             setFailures((f) => ({ ...f, [info.engine]: undefined }));
                             void afterUpdate(info.engine);
@@ -982,9 +1123,30 @@ export function EngineCliVersionSection({
                         >
                           {t('cliRecheck')}
                         </button>
+                      ) : failure.action === 'rollback' ? (
+                        primaryRollback && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPending({
+                                mode: 'rollback',
+                                info,
+                                from: info.current,
+                                initialRollbackVersion: failure.targetVersion,
+                              })
+                            }
+                            disabled={isSettling || isChecking}
+                            className="rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
+                          >
+                            {t('cliRetry')}
+                          </button>
+                        )
                       ) : (
                         <button
-                          onClick={() => setPending({ info, from: info.current, resume: failure.resumable })}
+                          type="button"
+                          onClick={() =>
+                            setPending({ mode: 'upgrade', info, from: info.current, resume: failure.resumable })
+                          }
                           disabled={isSettling || isChecking}
                           className="rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
                         >
@@ -1018,44 +1180,32 @@ export function EngineCliVersionSection({
                   </div>
                 )}
 
-                {/* 未认证拦截：给用户显式两条路 —— 仍要升级（本次一次性放行）或暂不升级。
-                    「暂不升级」只收起提示，不写任何持久状态：下次点升级仍走同一道闸。 */}
-                {uncertified[info.engine] && !isUpdating && (
+                {/* 行下轻量回执：更新器无新版，或刚升级至高于实测基线版本后的就地微条。
+                    above-baseline 需等 isSettling 结束后按真实 rollbackTargets 决定措辞，绝不空口承诺「可随时回退」。 */}
+                {note && !isUpdating && !(note.kind === 'above-baseline' && isSettling) && (
                   <div
                     onClick={(e) => e.stopPropagation()}
-                    className="mx-4 mb-2.5 flex items-start gap-2 rounded-lg border border-warn/40 bg-warn/5 px-2.5 py-2"
+                    className="mx-4 mb-2.5 flex items-center gap-2 rounded-lg border border-line bg-bg-hover/40 px-2.5 py-2"
                   >
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[11px] font-medium text-warn">{t('cliUncertifiedNotice')}</div>
-                      {uncertified[info.engine]?.version && (
-                        <div className="mt-0.5 font-mono text-[10px] text-ink-faint">
-                          {uncertified[info.engine]?.version}
-                        </div>
-                      )}
-                    </div>
-                    <button
-                      onClick={() => setUncertified((u) => ({ ...u, [info.engine]: undefined }))}
-                      className="whitespace-nowrap rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover"
-                    >
-                      {t('cliSkipUpgrade')}
-                    </button>
-                    <button
-                      onClick={() => void runUpdate(info.engine, { allowUncertified: true })}
-                      className="whitespace-nowrap rounded-md border border-warn/50 bg-warn/10 px-1.5 py-0.5 text-[10px] font-medium text-warn transition hover:bg-warn/20"
-                    >
-                      {t('cliStillUpgrade')}
-                    </button>
-                  </div>
-                )}
-
-                {/* 更新器回执：只给「没有目标版本、更新器自己说已最新」的形态。
-                    中性样式不标红 —— 它不是失败，但没有它界面会毫无变化。 */}
-                {note && !isUpdating && (
-                  <div
-                    onClick={(e) => e.stopPropagation()}
-                    className="mx-4 mb-2.5 flex items-start gap-2 rounded-lg border border-line bg-bg-hover/40 px-2.5 py-2"
-                  >
-                    <span className="min-w-0 flex-1 text-[10.5px] leading-4 text-ink-soft">{note}</span>
+                    <span className="min-w-0 flex-1 text-[10.5px] leading-4 text-ink-soft">
+                      {note.kind === 'unchanged'
+                        ? t('cliUpdaterNoNewVersion', { version: note.version })
+                        : canRollback && primaryRollback
+                          ? t('cliUpgradedAboveBaseline', { version: note.version, tested: note.tested ?? '' })
+                          : t('cliUpgradedAboveBaselineNoRollback', {
+                              version: note.version,
+                              tested: note.tested ?? '',
+                            })}
+                    </span>
+                    {note.kind === 'above-baseline' && canRollback && primaryRollback && (
+                      <button
+                        type="button"
+                        onClick={() => setPending({ mode: 'rollback', info, from: info.current })}
+                        className="shrink-0 whitespace-nowrap rounded-md border border-line px-1.5 py-0.5 text-[10px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                      >
+                        {t('cliRollbackBtn', { version: primaryRollback.version })}
+                      </button>
+                    )}
                     <IconButton
                       bare
                       label={t('cliDismiss')}
@@ -1091,11 +1241,14 @@ export function EngineCliVersionSection({
 
       <EngineCliUpdateDialog
         open={pending !== null}
+        mode={pending?.mode ?? 'upgrade'}
         info={pending?.info}
         from={pending?.from}
         confirmLabel={pending?.resume ? t('cliResumeAction') : undefined}
+        initialRollbackVersion={pending?.initialRollbackVersion}
         onCancel={() => setPending(null)}
         onConfirm={(engine) => void runUpdate(engine)}
+        onConfirmRollback={(engine, targetVersion) => void runRollback(engine, targetVersion)}
       />
     </section>
   );

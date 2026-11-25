@@ -170,3 +170,13 @@ dsh 0.2.2-rc.1 / kimi 2.5.2 / omp 18.18.6 各六场景重录（本机 kimi 由 2
 **关键文件**：`scripts/engine-scenario-coverage.mjs`、`scripts/engine-doctor.mjs`、`src/shared/engineCapabilities.ts`、`test/engineParity.matrix.ts`、`scripts/engine-scenario-gaps.json`、`.agents/skills/engine-upgrade/{SKILL.md,references/promotion-internals.md,references/engine-quirks.md}`、`.agents/skills/engine-onboard/{SKILL.md,references/01-registries.md,references/02-contract.md,references/04-pitfalls.md,references/05-ui-parity.md}`。
 
 **行为口诀**：**「升级不只回归已支持面 —— 旧的不支持理由也得重新见一次证据；开源查 tag diff，闭源查官方 changelog 与握手，缺证据就不能写下结论」**。
+
+## 八、2026-11-26 追加：认证清单降级为开发者回归基线（用户侧改为默认放行 + 一键回退兜底，契约 528/544 改写 / 691 新增）
+
+本节只说明**认证体系的位置变了**，完整落地见 [04-12 引擎层](04-12-engine-layer.md) 末节「引擎升级「方案 A」」。
+
+- **语义变更**：`ENGINE_CERTIFIED_VERSIONS` / `ENGINE_PROBATION_VERSIONS` 与 `engine:doctor` / `engine-evidence` / 台账三件套 sha 校验**全部保留**，但它们只回答「这个版本我们真机验证过吗」，不再回答「用户能不能升级」。用户侧 `IPC.engineCliUpdate` 缺省 `allowUncertified: true`，弹窗按 `assessUpgradeCompatibility` 六档（tested / below-tested / untested-compatible / major-jump / unknown-target / no-baseline）做**非阻塞**提示。
+- **为什么不每版都适配**：认证是精确版本白名单，上游 patch 频率远高于本程序的录制与发版频率；把认证当用户闸门必然制造「点确认 → 被拦 → 再点仍要升级」的告警疲劳。回归基线仍在升级前后按需重录，只是不再阻塞日常升级。
+- **兜底链路**：高于实测基线运行自动开 `FlightRecorder` 内存环形缓冲；真出现协议漂移由 `compatAudit`（侧栏黄点 / 诊断卡 / 去重 Toast）暴露；用户可一键回退到「上次升级前版本」或「最近实测基线」（npm 精确装旧版，原生走同目录 `.bak` 独立副本恢复），目标一律由主进程重算，不接受渲染层传入的命令或路径。
+- **仍生效的硬约束**：晋级唯一写口仍是 `engine-evidence` 的 `promote`（先归档旧 live 再写新 live、重算 sha、追加台账）；装后闸 `uncertified-after-install` / `version-unreadable` 仍保留给显式 enforce 调用方；`engineCertification.snapshots` 与 `engineMinSupported.guard` 不动。
+

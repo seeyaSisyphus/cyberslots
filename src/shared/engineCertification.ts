@@ -37,7 +37,7 @@ import type { EngineId } from './types';
  */
 export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
   dsh: ['0.2.2-rc.5'],
-  kimi: ['2.7.2'],
+  kimi: [],
   omp: ['19.1.1'],
   claude: ['2.1.331'],
   codex: [],
@@ -60,6 +60,7 @@ export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string
   opencode: ['2.4.1'],
   pi: ['1.6.0'],
   codex: ['0.172.0'],
+  kimi: ['2.7.3'],
 };
 
 let probationEnabledOverride: boolean | undefined;
@@ -244,22 +245,162 @@ export interface EngineTestedRange {
   readonly versions: readonly string[];
 }
 
-/** 数字段比较（只用于排序端点；不处理预发布优先级，集合里同核多版本极罕见）。 */
-function compareCore(a: string, b: string): number {
-  const pa = parseVersion(a)?.core.split('.').map(Number) ?? [0, 0, 0];
-  const pb = parseVersion(b)?.core.split('.').map(Number) ?? [0, 0, 0];
-  for (let i = 0; i < 3; i += 1) {
-    const d = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (d !== 0) return d;
-  }
-  return a.localeCompare(b);
-}
-
 export function testedRange(engine: EngineId): EngineTestedRange | undefined {
   const certified = ENGINE_CERTIFIED_VERSIONS[engine];
   const probation = ENGINE_PROBATION_VERSIONS[engine];
   if (certified === undefined && probation === undefined) return undefined;
-  const versions = [...new Set([...(certified ?? []), ...(probation ?? [])])].sort(compareCore);
+  const versions = [...new Set([...(certified ?? []), ...(probation ?? [])])].sort(compareSemverStrings);
   if (versions.length === 0) return undefined;
   return { min: versions[0]!, max: versions[versions.length - 1]!, versions };
+}
+
+interface ParsedSemverParts {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease?: string;
+}
+
+function parseSemverParts(raw: string): ParsedSemverParts | undefined {
+  const m = /^(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(
+    raw.trim().replace(/^v/i, ''),
+  );
+  if (!m) return undefined;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3] ?? 0),
+    prerelease: m[4],
+  };
+}
+
+function comparePrerelease(a: string | undefined, b: string | undefined): number {
+  if (a === b) return 0;
+  // 稳定版 > 预发布版（SemVer 2.0.0 §11.3）
+  if (a === undefined) return 1;
+  if (b === undefined) return -1;
+  const pa = a.split('.');
+  const pb = b.split('.');
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const sa = pa[i];
+    const sb = pb[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    const na = /^\d+$/.test(sa) ? Number(sa) : undefined;
+    const nb = /^\d+$/.test(sb) ? Number(sb) : undefined;
+    if (na !== undefined && nb !== undefined) {
+      if (na !== nb) return na - nb;
+    } else if (na !== undefined) {
+      return -1;
+    } else if (nb !== undefined) {
+      return 1;
+    } else if (sa !== sb) {
+      // SemVer 2.0.0 §11.4.2：ASCII 字典序，不受本机 locale 影响
+      return sa < sb ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+/** 比较两个 semver 字符串（含预发布尾巴）；任一方无法解析时回退 ASCII 序。 */
+function compareSemverStrings(a: string, b: string): number {
+  const pa = parseSemverParts(a);
+  const pb = parseSemverParts(b);
+  if (!pa || !pb) return a === b ? 0 : a < b ? -1 : 1;
+  if (pa.major !== pb.major) return pa.major - pb.major;
+  if (pa.minor !== pb.minor) return pa.minor - pb.minor;
+  if (pa.patch !== pb.patch) return pa.patch - pb.patch;
+  return comparePrerelease(pa.prerelease, pb.prerelease);
+}
+
+/** 该引擎的最近实测基线版本（certified ∪ probation 中的最高版本；仅用于展示参考与护航判据）。 */
+export function latestTestedVersion(engine: EngineId): string | undefined {
+  return testedRange(engine)?.max;
+}
+
+/** 目标版本是否命中实测基线集合（certified ∪ probation；容忍前导 v 与首尾空白）。 */
+export function isVersionTested(engine: EngineId, version: string | undefined): boolean {
+  if (!version) return false;
+  const range = testedRange(engine);
+  if (!range) return false;
+  const trimmed = version.trim();
+  if (range.versions.includes(trimmed)) return true;
+  const parsed = parseSemverParts(trimmed);
+  if (!parsed) return false;
+  return range.versions
+    .map(parseSemverParts)
+    .some(
+      (p): p is ParsedSemverParts =>
+        p !== undefined &&
+        p.major === parsed.major &&
+        p.minor === parsed.minor &&
+        p.patch === parsed.patch &&
+        p.prerelease === parsed.prerelease,
+    );
+}
+
+/** 已安装版本是否严格高于最近实测基线（用于运行期自动开启 FlightRecorder 零写盘护航）。 */
+export function isVersionAboveTestedBaseline(engine: EngineId, version: string | undefined): boolean {
+  if (!version) return false;
+  const latest = latestTestedVersion(engine);
+  if (!latest) return false;
+  if (isVersionTested(engine, version)) return false;
+  if (!parseSemverParts(version) || !parseSemverParts(latest)) return false;
+  return compareSemverStrings(version, latest) > 0;
+}
+
+/** 方案 A 升级弹窗的非阻塞兼容评估档位：只作信息提示，不阻止用户升级。 */
+export type EngineUpgradeCompatTier =
+  | 'tested'
+  | 'below-tested'
+  | 'untested-compatible'
+  | 'major-jump'
+  | 'unknown-target'
+  | 'no-baseline';
+
+export interface EngineUpgradeCompatAssessment {
+  tier: EngineUpgradeCompatTier;
+  latestTested?: string;
+}
+
+/** 评估升级目标相对实测基线的风险档位（纯函数，仅服务 UI 弹窗内轻提示）。 */
+export function assessUpgradeCompatibility(
+  engine: EngineId,
+  current: string | undefined,
+  target: string | undefined,
+): EngineUpgradeCompatAssessment {
+  const latestTested = latestTestedVersion(engine);
+  if (!latestTested) return { tier: 'no-baseline' };
+  const cleanTarget = target?.trim();
+  if (!cleanTarget) return { tier: 'unknown-target', latestTested };
+  if (isVersionTested(engine, cleanTarget)) return { tier: 'tested', latestTested };
+
+  const targetParts = parseSemverParts(cleanTarget);
+  const baselineParts = parseSemverParts(latestTested);
+  const currentParts = current ? parseSemverParts(current) : undefined;
+  if (!targetParts || !baselineParts) {
+    return { tier: 'unknown-target', latestTested };
+  }
+
+  // 目标不高于最近实测基线（例如滞后镜像）：不得谎称「高于最近实测版本」。
+  if (compareSemverStrings(cleanTarget, latestTested) <= 0) {
+    return { tier: 'below-tested', latestTested };
+  }
+
+  const isMajorBump = (base: ParsedSemverParts, next: ParsedSemverParts): boolean => {
+    if (next.major > base.major) return true;
+    // semver 0.y.z 下次版本跃迁常含协议变更
+    if (base.major === 0 && next.major === 0 && next.minor > base.minor) return true;
+    return false;
+  };
+
+  if (
+    isMajorBump(baselineParts, targetParts) ||
+    (currentParts !== undefined && isMajorBump(currentParts, targetParts))
+  ) {
+    return { tier: 'major-jump', latestTested };
+  }
+
+  return { tier: 'untested-compatible', latestTested };
 }

@@ -3349,6 +3349,23 @@
         "mobile/src/components/RaceLaneSheet.tsx",
         "mobile/src/components/RaceAuditCard.tsx"
       ]
+    },
+    "691": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/cliUpdateRollback.test.ts",
+        "src/main/engine/cliUpdateHistory.test.ts",
+        "src/main/engine/runtimeWire/flightRecorder.test.ts",
+        "src/renderer/src/components/EngineCliVersionSection.test.tsx"
+      ],
+      "owner": [
+        "src/main/ipc/engine.ipc.ts",
+        "src/main/engine/cliUpdateRollback.ts",
+        "src/main/engine/cliUpdateHistory.ts",
+        "src/main/engine/cliUpdateExecutors.ts",
+        "src/main/engine/runtimeWire/flightRecorder.ts",
+        "src/shared/engineCertification.ts"
+      ]
     }
   }
 }

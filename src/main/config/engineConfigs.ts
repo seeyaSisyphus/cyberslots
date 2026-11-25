@@ -19,10 +19,12 @@ import type {
   CodexConfigProvider,
   CodexConfigSnapshot,
   EngineConfigsSnapshot,
+  EngineId,
   KimiConfigModel,
   KimiConfigProvider,
   KimiConfigSnapshot,
 } from '@shared/types';
+import { clearObservedEngineVersion, recordObservedEngineVersion } from '../engine/cliUpdateState';
 import { normalizeCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { readOpencodeSnapshotAsync } from '../engine/opencode/resolveOpencode';
 import { L } from '../i18n';
@@ -364,19 +366,34 @@ function readCodexCatalog(home: string, ref: string): CodexCatalogModel[] | unde
   }
 }
 
+function observeEngineSnapshot<T extends object>(engine: EngineId, promise: Promise<T>): Promise<T> {
+  return promise.then((snap) => {
+    const rec = snap as { cliVersion?: unknown; version?: unknown };
+    const ver =
+      typeof rec.cliVersion === 'string' && rec.cliVersion.trim()
+        ? rec.cliVersion
+        : typeof rec.version === 'string' && rec.version.trim()
+          ? rec.version
+          : undefined;
+    if (ver) recordObservedEngineVersion(engine, ver);
+    else clearObservedEngineVersion(engine);
+    return snap;
+  });
+}
+
 /** 读全部引擎的只读快照。所有 CLI 版本/auth 探测均走异步 spawn，绝不
  *  在 Electron 主进程事件循环里 spawnSync；设置页打开/选择器展开走此路径。 */
 export async function readEngineConfigs(opts?: { claudeCliPath?: string; dshCliPath?: string; dshSourceDir?: string; piCliPath?: string; antigravityCliPath?: string }): Promise<EngineConfigsSnapshot> {
   const [kimi, codex, opencode, omp, antigravity, claude, dsh, pi] = await Promise.all([
-    readKimiConfigAsync(),
-    readCodexConfigAsync(),
-    readOpencodeSnapshotAsync(),
-    readOmpSnapshotAsync(),
-    readAntigravityCliSnapshotAsync(opts?.antigravityCliPath),
-    readClaudeSnapshotAsync(opts?.claudeCliPath),
-    readDshSnapshotAsync({ cliPath: opts?.dshCliPath, sourceDir: opts?.dshSourceDir }),
+    observeEngineSnapshot('kimi', readKimiConfigAsync()),
+    observeEngineSnapshot('codex', readCodexConfigAsync()),
+    observeEngineSnapshot('opencode', readOpencodeSnapshotAsync()),
+    observeEngineSnapshot('omp', readOmpSnapshotAsync()),
+    observeEngineSnapshot('antigravity', readAntigravityCliSnapshotAsync(opts?.antigravityCliPath)),
+    observeEngineSnapshot('claude', readClaudeSnapshotAsync(opts?.claudeCliPath)),
+    observeEngineSnapshot('dsh', readDshSnapshotAsync({ cliPath: opts?.dshCliPath, sourceDir: opts?.dshSourceDir })),
     // Pi：只读版本/可执行路径（模型目录与凭据由 Pi 自身管理，本程序不读 `~/.pi`）。
-    readPiSnapshotAsync(opts?.piCliPath),
+    observeEngineSnapshot('pi', readPiSnapshotAsync(opts?.piCliPath)),
   ]);
   return {
     kimi,

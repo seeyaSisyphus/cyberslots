@@ -10,7 +10,7 @@
 import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { hasEngineProbation } from '@shared/engineCertification';
+import { hasEngineProbation, isVersionAboveTestedBaseline } from '@shared/engineCertification';
 import type { AppSettings, EngineId } from '@shared/types';
 import { log } from '../../log/logger';
 import type { ProtocolIssue } from '../ir/protocolIssue';
@@ -28,6 +28,8 @@ export type IncidentTriggerKind =
 export interface FlightRecorderEnableInput {
   engine: EngineId;
   settings: Pick<AppSettings, 'engineWireRuntime' | 'flightRecorder'>;
+  /** 本机当前运行的 CLI 版本（可选；高于实测基线时自动开启零写盘内存缓冲护航）。 */
+  engineVersion?: string;
   isDevBuild?: boolean;
   isProbation?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -40,14 +42,16 @@ export function isFlightRecorderDevBuild(env: NodeJS.ProcessEnv = process.env, i
   return false;
 }
 
-/** 判定某会话是否开启运行期 FlightRecorder（观察期 / 开发构建默认开，设置项可关）。 */
+/** 判定某会话是否开启运行期 FlightRecorder（观察期 / 高于实测基线 / 开发构建默认开，设置项可关）。 */
 export function shouldEnableFlightRecorder(input: FlightRecorderEnableInput): boolean {
   if (input.settings.flightRecorder === false) return false;
   if (input.settings.flightRecorder === true) return true;
   if (isRuntimeWireRecorderEnabled(input.env) || input.settings.engineWireRuntime === true) return true;
   const dev = input.isDevBuild ?? isFlightRecorderDevBuild(input.env);
   const probation = input.isProbation ?? hasEngineProbation(input.engine);
-  return dev || probation;
+  const aboveBaseline =
+    input.engineVersion !== undefined && isVersionAboveTestedBaseline(input.engine, input.engineVersion);
+  return dev || probation || aboveBaseline;
 }
 
 export interface IncidentBundleInput {

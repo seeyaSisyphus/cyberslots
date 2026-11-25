@@ -3,10 +3,14 @@ import { describe, expect, it } from 'vitest';
 import type { EngineId } from './types';
 import {
   ENGINE_PROBATION_VERSIONS,
+  assessUpgradeCompatibility,
   certifiedState,
   certifiedVersionList,
   certificationStatusFor,
+  isVersionAboveTestedBaseline,
   isVersionCertified,
+  isVersionTested,
+  latestTestedVersion,
   setProbationEnabledForTest,
   testedRange,
 } from './engineCertification';
@@ -134,5 +138,58 @@ describe('testedRange：已测区间由证据集合派生（G5）', () => {
   it('区间不是「字符串范围」：未录过的版本不在 versions 里', () => {
     expect(testedRange('kimi')!.versions).not.toContain('2.5.3');
     expect(testedRange('codex')!.versions).not.toContain('0.168.0');
+  });
+});
+
+describe('方案 A：实测基线比较与升级兼容评估', () => {
+  it('latestTestedVersion / isVersionTested / isVersionAboveTestedBaseline 正确处理 certified 与 probation', () => {
+    const claudeLatest = latestTestedVersion('claude')!;
+    const codexLatest = latestTestedVersion('codex')!;
+    expect(claudeLatest).toBeTruthy();
+    expect(codexLatest).toBeTruthy();
+    expect(isVersionTested('claude', claudeLatest)).toBe(true);
+    expect(isVersionTested('claude', `v${claudeLatest}`)).toBe(true);
+    expect(isVersionTested('codex', codexLatest)).toBe(true);
+
+    expect(isVersionAboveTestedBaseline('claude', claudeLatest)).toBe(false);
+    expect(isVersionAboveTestedBaseline('claude', '9.9.9')).toBe(true);
+    expect(isVersionAboveTestedBaseline('claude', '1.0.0')).toBe(false);
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2-rc.9')).toBe(true);
+    expect(isVersionAboveTestedBaseline('dsh', '0.2.2')).toBe(true);
+  });
+
+  it('assessUpgradeCompatibility 准确区分 tested / below-tested / untested-compatible / major-jump / unknown-target / no-baseline', () => {
+    const claudeLatest = latestTestedVersion('claude')!;
+    expect(assessUpgradeCompatibility('claude', '2.1.0', claudeLatest).tier).toBe('tested');
+    // 滞后镜像目标低于最近实测基线：绝不谎称「高于最近实测版本」。
+    expect(assessUpgradeCompatibility('claude', '2.1.0', '2.1.100')).toEqual({
+      tier: 'below-tested',
+      latestTested: claudeLatest,
+    });
+    expect(assessUpgradeCompatibility('claude', claudeLatest, '2.1.999')).toEqual({
+      tier: 'untested-compatible',
+      latestTested: claudeLatest,
+    });
+    expect(assessUpgradeCompatibility('claude', claudeLatest, '3.0.0')).toEqual({
+      tier: 'major-jump',
+      latestTested: claudeLatest,
+    });
+    expect(assessUpgradeCompatibility('claude', claudeLatest, undefined)).toEqual({
+      tier: 'unknown-target',
+      latestTested: claudeLatest,
+    });
+    // 不可解析的非 semver 目标同样归入 unknown-target
+    expect(assessUpgradeCompatibility('claude', claudeLatest, 'nightly')).toEqual({
+      tier: 'unknown-target',
+      latestTested: claudeLatest,
+    });
+    expect(assessUpgradeCompatibility('unregistered-engine' as EngineId, '1.0.0', '1.0.1')).toEqual({
+      tier: 'no-baseline',
+    });
+    // 两段版本号（x.y）兼容比较
+    expect(isVersionAboveTestedBaseline('claude', '3.0')).toBe(true);
+    // 0.x 版本下 minor 跃迁按 major-jump 提醒
+    const codexLatest = latestTestedVersion('codex')!;
+    expect(assessUpgradeCompatibility('codex', codexLatest, '0.999.0').tier).toBe('major-jump');
   });
 });

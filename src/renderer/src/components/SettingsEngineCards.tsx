@@ -1,9 +1,10 @@
 /**
  * SettingsEngineCards — 设置页各引擎配置快照、模型可见性与审计/日志卡片。
  */
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronRight, Eye, EyeOff, Search } from 'lucide-react';
-import type { ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, DshConfigSnapshot, EngineId, KimiConfigSnapshot, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot } from '@shared/types';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronRight, Eye, EyeOff, RotateCcw, Search } from 'lucide-react';
+import type { ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, DshConfigSnapshot, EngineCliVersionInfo, EngineId, KimiConfigSnapshot, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, PartialEngineMap } from '@shared/types';
+import { isVersionAboveTestedBaseline, latestTestedVersion } from '@shared/engineCertification';
 import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
 import type { ClaudeSkillProposalsProbeResult } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
@@ -15,6 +16,7 @@ import { filterModelOptions, groupModelOptions } from '@shared/modelCatalog';
 import { IconButton } from './IconButton';
 import { SettingInfoTip } from './SettingRow';
 import { type PaneProps, Toggle } from './SettingsPrimitives';
+import { EngineCliUpdateDialog } from './EngineCliUpdateDialog';
 
 export function CardShell({
   title,
@@ -552,10 +554,98 @@ export const AUDIT_KIND_KEYS: Record<CompatAuditKind, MsgKey> = {
 export function CompatAuditCard({ engine }: { engine?: EngineId }): JSX.Element {
   const t = useT();
   const audit = useChatStore((s) => s.compatAudit);
+  const cliVersions = useChatStore((s) => s.cliVersions);
+  const [rollbackPending, setRollbackPending] = useState<{
+    info: EngineCliVersionInfo;
+    initialVersion?: string;
+  } | null>(null);
+  const [rollingLocal, setRollingLocal] = useState<PartialEngineMap<boolean>>({});
+  const [queuedLocal, setQueuedLocal] = useState<PartialEngineMap<boolean>>({});
+  const [rollbackFailures, setRollbackFailures] = useState<
+    PartialEngineMap<{ message: string; targetVersion?: string }>
+  >({});
+
   const engines = (Object.entries(audit?.engines ?? {}) as Array<[EngineId, CompatAuditSnapshot['engines'][EngineId]]>).filter(
     ([id]) => !engine || id === engine,
   );
   const hasIssues = engines.some(([, list]) => (list?.length ?? 0) > 0);
+
+  // 单引擎子页直接打开且全局尚无 cliVersions 时补拉一次，避免急救回退入口静默缺席。
+  useEffect(() => {
+    if (!hasIssues || cliVersions !== null) return;
+    let active = true;
+    void window.cyberslots
+      .engineCliVersionsGet?.(false)
+      .then((snap) => {
+        if (active && snap && useChatStore.getState().cliVersions === null) {
+          useChatStore.setState({ cliVersions: snap });
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, [hasIssues, cliVersions]);
+
+  const handleConfirmRollback = useCallback(
+    async (eng: EngineId, targetVersion: string): Promise<void> => {
+      setRollbackPending(null);
+      setRollbackFailures((cur) => ({ ...cur, [eng]: undefined }));
+      setQueuedLocal((cur) => ({ ...cur, [eng]: undefined }));
+      setRollingLocal((cur) => ({ ...cur, [eng]: true }));
+      // 乐观标记全局 store：离开子页再返回或同页版本列表均可感知在途态。
+      const snapBefore = useChatStore.getState().cliVersions;
+      if (snapBefore) {
+        useChatStore.setState({
+          cliVersions: {
+            ...snapBefore,
+            updating: [...new Set([...snapBefore.updating, eng])],
+            rollingBack: [...new Set([...(snapBefore.rollingBack ?? []), eng])],
+          },
+        });
+      }
+      try {
+        const res = await window.cyberslots.engineCliRollback?.(eng, targetVersion);
+        if (res?.queued) {
+          setQueuedLocal((cur) => ({ ...cur, [eng]: true }));
+        } else if (res && !res.ok && res.code !== 'cancelled') {
+          setRollbackFailures((cur) => ({
+            ...cur,
+            [eng]: { message: res.message || t('cliRollbackFailed'), targetVersion },
+          }));
+        }
+        const next = await window.cyberslots.engineCliVersionsGet?.(true);
+        if (next) useChatStore.setState({ cliVersions: next });
+        await useChatStore.getState().refreshEngineConfigs(true).catch(() => undefined);
+      } catch (err) {
+        setRollbackFailures((cur) => ({
+          ...cur,
+          [eng]: {
+            message: err instanceof Error ? err.message : String(err),
+            targetVersion,
+          },
+        }));
+      } finally {
+        setRollingLocal((cur) => ({ ...cur, [eng]: undefined }));
+      }
+    },
+    [t],
+  );
+
+  const handleCancelQueued = useCallback(async (eng: EngineId): Promise<void> => {
+    try {
+      await window.cyberslots.engineCliUpdateCancel?.(eng);
+      setQueuedLocal((cur) => ({ ...cur, [eng]: undefined }));
+      const next = await window.cyberslots.engineCliVersionsGet?.(true);
+      if (next) useChatStore.setState({ cliVersions: next });
+    } catch (err) {
+      setRollbackFailures((cur) => ({
+        ...cur,
+        [eng]: { message: err instanceof Error ? err.message : String(err) },
+      }));
+    }
+  }, []);
+
   return (
     <div data-settings-row data-settings-hint={t('auditHint')} className="group/row rounded-xl border border-line bg-bg-panel px-4 py-3.5">
       <div className="mb-1 flex items-center gap-1.5">
@@ -567,12 +657,116 @@ export function CompatAuditCard({ engine }: { engine?: EngineId }): JSX.Element 
         </span>
       </div>
       {hasIssues && (
-        <div className="mb-2 space-y-2">
-          {engines.map(([id, list]) =>
-            !list?.length ? null : (
+        <div className="mb-2 space-y-2.5">
+          {engines.map(([id, list]) => {
+            if (!list?.length) return null;
+            const vInfo = cliVersions?.versions?.find((v) => v.engine === id);
+            const primaryRollback = vInfo?.rollbackTargets?.[0];
+            const tested = vInfo?.testedVersion ?? latestTestedVersion(id);
+            const showVersionSummary = Boolean(vInfo?.current && tested && vInfo.current !== tested);
+            const aboveBaseline = Boolean(vInfo?.current && isVersionAboveTestedBaseline(id, vInfo.current));
+            const isRollingBack = Boolean(rollingLocal[id] || cliVersions?.rollingBack?.includes(id));
+            const isUpdatingOnly = Boolean(!isRollingBack && cliVersions?.updating?.includes(id));
+            const isQueued = Boolean(
+              !isRollingBack && !isUpdatingOnly && (queuedLocal[id] || cliVersions?.queued?.includes(id)),
+            );
+            const isQueuedRollback = Boolean(queuedLocal[id] || cliVersions?.queuedRollingBack?.includes(id));
+            const failure = rollbackFailures[id];
+            const showManualHint = !primaryRollback && aboveBaseline && Boolean(tested);
+            const showHeader =
+              !engine ||
+              showVersionSummary ||
+              Boolean(primaryRollback) ||
+              showManualHint ||
+              isRollingBack ||
+              isUpdatingOnly ||
+              isQueued;
+            return (
               <div key={id}>
-                {/* 引擎子页内嵌时页面语境已明确 — 不重复引擎名小标题 */}
-                {!engine && <div className="mb-0.5 text-[11px] font-medium text-ink-soft">{ENGINE_LABELS[id] ?? id}</div>}
+                {showHeader && (
+                  <div className="mb-1 flex flex-wrap items-center gap-2">
+                    {!engine && <span className="text-[11px] font-medium text-ink-soft">{ENGINE_LABELS[id] ?? id}</span>}
+                    {showVersionSummary && vInfo?.current && tested && (
+                      <span className="font-mono text-[10.5px] text-ink-faint">
+                        {t('auditVersionSummary', { current: vInfo.current, tested })}
+                      </span>
+                    )}
+                    <span className="min-w-0 flex-1" />
+                    {isRollingBack ? (
+                      <span className="inline-flex shrink-0 items-center gap-1.5 text-[10.5px] text-ink-soft">
+                        <BrandSpinner size={11} color="var(--warn)" />
+                        {t('cliRollingBack')}
+                      </span>
+                    ) : isUpdatingOnly ? (
+                      <span className="inline-flex shrink-0 items-center gap-1.5 text-[10.5px] text-ink-soft">
+                        <BrandSpinner size={11} color="var(--accent)" />
+                        {t('cliUpdating')}
+                      </span>
+                    ) : isQueued ? (
+                      <div className="inline-flex shrink-0 items-center gap-1.5">
+                        <span className="inline-flex items-center gap-1 text-[10.5px] text-ink-soft">
+                          <BrandSpinner size={11} color="var(--accent)" />
+                          {t('cliQueued')}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelQueued(id)}
+                          className="rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover"
+                        >
+                          {t('cliQueueCancel')}
+                        </button>
+                      </div>
+                    ) : primaryRollback && vInfo ? (
+                      <button
+                        type="button"
+                        onClick={() => setRollbackPending({ info: vInfo })}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-warn/40 bg-warn/10 px-2 py-0.5 text-[10.5px] font-medium text-warn transition hover:bg-warn/20"
+                      >
+                        <RotateCcw size={11} />
+                        {t('cliRollbackToShort', { version: primaryRollback.version })}
+                      </button>
+                    ) : showManualHint && tested ? (
+                      <span className="text-[10.5px] text-ink-faint">
+                        {t('auditManualDowngradeHint', { tested })}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
+                {isQueued && (
+                  <p className="mb-1 text-[10.5px] leading-4 text-ink-faint">
+                    {isQueuedRollback ? t('cliQueuedRollbackHint') : t('cliQueuedHint')}
+                  </p>
+                )}
+                {failure && !isRollingBack && (
+                  <div className="mb-1.5 rounded-lg border border-err/30 bg-err/5 px-2.5 py-1.5">
+                    <div className="mb-1 flex items-center gap-2">
+                      <span className="text-[11px] font-medium text-err">{t('cliRollbackFailed')}</span>
+                      <span className="min-w-0 flex-1" />
+                      {primaryRollback && vInfo && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRollbackPending({ info: vInfo, initialVersion: failure.targetVersion })
+                          }
+                          className="rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover"
+                        >
+                          {t('cliRetry')}
+                        </button>
+                      )}
+                      <IconButton
+                        bare
+                        label={t('cliDismiss')}
+                        onClick={() => setRollbackFailures((cur) => ({ ...cur, [id]: undefined }))}
+                        className="rounded-md p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                      >
+                        <span className="text-[13px] leading-none">×</span>
+                      </IconButton>
+                    </div>
+                    <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all font-mono text-[10px] leading-4 text-ink-soft">
+                      {failure.message}
+                    </pre>
+                  </div>
+                )}
                 <div className="space-y-0.5">
                   {list.map((e) => (
                     <div key={`${e.kind}:${e.detail}`} className="flex items-center gap-2 text-[11.5px]">
@@ -584,8 +778,8 @@ export function CompatAuditCard({ engine }: { engine?: EngineId }): JSX.Element 
                   ))}
                 </div>
               </div>
-            ),
-          )}
+            );
+          })}
         </div>
       )}
       {/* 日志文件只在首条记账后才存在 — 无条目时不给定位按钮。 */}
@@ -599,6 +793,16 @@ export function CompatAuditCard({ engine }: { engine?: EngineId }): JSX.Element 
           {t('auditOpenLog')}
         </IconButton>
       )}
+      <EngineCliUpdateDialog
+        open={rollbackPending !== null}
+        mode="rollback"
+        info={rollbackPending?.info}
+        from={rollbackPending?.info.current}
+        initialRollbackVersion={rollbackPending?.initialVersion}
+        onCancel={() => setRollbackPending(null)}
+        onConfirm={() => undefined}
+        onConfirmRollback={(eng, ver) => void handleConfirmRollback(eng, ver)}
+      />
     </div>
   );
 }

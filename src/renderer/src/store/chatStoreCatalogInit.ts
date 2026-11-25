@@ -385,15 +385,19 @@ export function createChatCatalogInitActions(
         );
       });
       if (typeof window.cyberslots.engineCliVersionsGet === 'function') {
-        const refreshVersions = (): void => {
-          void window.cyberslots.engineCliVersionsGet(false)
-            .then((snap) => set({ cliVersions: snap }))
+        let cliVersionsGen = 0;
+        const refreshVersions = (force = false): void => {
+          const gen = ++cliVersionsGen;
+          void window.cyberslots.engineCliVersionsGet(force)
+            .then((snap) => {
+              if (gen === cliVersionsGen) set({ cliVersions: snap });
+            })
             .catch(() => undefined);
         };
-        refreshVersions();
+        refreshVersions(false);
         unsubscribeCliUpdateDoneCompat?.();
         if (typeof window.cyberslots.onEngineCliUpdateDone === 'function') {
-          unsubscribeCliUpdateDoneCompat = window.cyberslots.onEngineCliUpdateDone(() => refreshVersions());
+          unsubscribeCliUpdateDoneCompat = window.cyberslots.onEngineCliUpdateDone(() => refreshVersions(true));
         }
       }
       // 受管浏览器：订阅主进程全量推送；开关开着时补拉一次初始快照。

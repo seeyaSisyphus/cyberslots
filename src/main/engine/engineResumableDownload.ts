@@ -687,8 +687,9 @@ export async function moveFileWithRetry(from: string, to: string, attempts = 12)
 /**
  * 用已校验的分片替换目标二进制：旧文件先改名备份 → 分片改名就位 → 自检。
  * 任一步失败都回滚到旧文件，绝不留下「装了一半」的 exe。
+ * 返回实际落盘的备份路径（含时间戳防碰撞后缀），供调用方持久化回退记录。
  */
-export async function installDownloadedBinary(opts: InstallBinaryOptions): Promise<void> {
+export async function installDownloadedBinary(opts: InstallBinaryOptions): Promise<{ backupPath?: string }> {
   const { targetPath, partPath } = opts;
   const hadTarget = existsSync(targetPath);
   // 备份名已被占用（例如用户手动留的 `omp.exe.18.2.8.bak`）时换一个带时间戳的名字，
@@ -732,6 +733,7 @@ export async function installDownloadedBinary(opts: InstallBinaryOptions): Promi
     }
     log.info('engine.update', 'binary replaced from verified download', { targetPath, backupPath });
     pruneTimestampedBackups(targetPath, 2);
+    return { ...(hadTarget ? { backupPath } : {}) };
   } catch (err) {
     if (!replaced) {
       // 替换根本没发生：target 还是旧 exe、part 还是**已校验的新文件**。
@@ -778,7 +780,7 @@ export async function installDownloadedBinary(opts: InstallBinaryOptions): Promi
 
 /** 只清理**本模块创建的**带时间戳备份（`<target>.<ver>.bak.<ts>`），保留最新 N 个。
  *  用户手工保留的 `<target>.<ver>.bak`（无时间戳）一律不动。 */
-function pruneTimestampedBackups(targetPath: string, keep: number): void {
+export function pruneTimestampedBackups(targetPath: string, keep: number): void {
   const dir = dirname(targetPath);
   const name = basename(targetPath);
   let entries: string[];

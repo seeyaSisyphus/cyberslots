@@ -39,6 +39,7 @@ const base = (over: Partial<EngineCliVersionInfo>): EngineCliVersionInfo => ({
 });
 
 let updateMock: ReturnType<typeof vi.fn>;
+let rollbackMock: ReturnType<typeof vi.fn>;
 let cancelMock: ReturnType<typeof vi.fn>;
 /** 组件注册的进度监听器（主进程推送的模拟入口）。 */
 let progressListeners: Array<(p: EngineCliUpdateProgress) => void> = [];
@@ -49,6 +50,7 @@ function installApi(snap: EngineCliVersionsSnapshot): void {
   (window as unknown as { cyberslots: unknown }).cyberslots = {
     engineCliVersionsGet: vi.fn(async () => snap),
     engineCliUpdate: updateMock,
+    engineCliRollback: rollbackMock,
     engineCliUpdateCancel: cancelMock,
     onEngineCliUpdateDone: vi.fn((listener: (r: EngineCliUpdateResult) => void) => {
       doneListeners.push(listener);
@@ -129,12 +131,14 @@ beforeEach(() => {
   document.body.appendChild(container);
   root = createRoot(container);
   updateMock = vi.fn(async () => ({ ok: true, engine: 'kimi' }));
+  rollbackMock = vi.fn(async () => ({ ok: true, engine: 'kimi', action: 'rollback' }));
   cancelMock = vi.fn(async () => true);
   progressListeners = [];
   doneListeners = [];
   const state = useChatStore.getState();
   useChatStore.setState({
     ...state,
+    compatAudit: null,
     settings: { ...(state.settings ?? {}), language: 'zh' },
     refreshEngineConfigs: (async () => ({})) as never,
   } as never);
@@ -161,14 +165,29 @@ describe('EngineCliVersionSection：状态呈现', () => {
     expect(text).toContain('1 个可更新');
   });
 
-  it('ahead（本机领先 latest）不给升级按钮 —— 否则点了必然「版本未变」', async () => {
+  it('ahead（本机领先 latest）不给升级按钮、使用警示态，并展示原因与「切换更新源」入口', async () => {
     installApi({
-      versions: [base({ engine: 'claude', state: 'ahead', current: '2.2.0', latest: '2.1.286' })],
+      versions: [
+        base({
+          engine: 'kimi',
+          state: 'ahead',
+          current: '2.7.2',
+          latest: '0.38.0',
+          registry: 'https://nexus.corp.local/repository/npm-group',
+          reason: '更新源（nexus.corp.local）报告的 latest 低于本机版本：通常是该源尚未同步新版本，不是本机装错。可更换更新源复核。',
+        }),
+      ],
       updating: [],
       queued: [],
     });
     const text = await renderSection();
     expect(text).toContain('领先 latest');
+    expect(text).toContain('nexus.corp.local');
+    expect(text).toContain('尚未同步新版本');
+    expect(text).toContain('切换更新源');
+    const badge = [...container.querySelectorAll('span')].find((el) => el.textContent === '领先 latest');
+    expect(badge?.className).toContain('bg-warn');
+    expect(badge?.className).not.toContain('bg-ok');
     expect(hasUpdateButton()).toBe(false);
   });
 
@@ -717,10 +736,14 @@ describe('EngineCliVersionSection：状态呈现', () => {
     const titleDiv = container.querySelector('[data-settings-section-title]');
     expect(titleDiv).not.toBeNull();
     await clickText('检查更新');
-    const svgsInTitle = titleDiv?.querySelectorAll('svg') ?? [];
-    expect(svgsInTitle.length).toBe(1);
-    const btn = titleDiv?.querySelector('button');
-    expect(btn?.contains(svgsInTitle[0]!)).toBe(true);
+    const spinnersInTitle = [...(titleDiv?.querySelectorAll('svg') ?? [])].filter((svg) =>
+      svg.querySelector('.brand-sparkle'),
+    );
+    expect(spinnersInTitle.length).toBe(1);
+    const checkBtn = [...(titleDiv?.querySelectorAll('button') ?? [])].find((b) =>
+      (b.textContent ?? '').includes('检查更新'),
+    );
+    expect(checkBtn?.contains(spinnersInTitle[0]!)).toBe(true);
     await act(async () => {
       resolveGet({ versions: [base({ engine: 'kimi', state: 'current', current: '1.0.0', latest: '1.0.0' })], updating: [], queued: [] });
     });
@@ -1164,23 +1187,81 @@ describe('EngineCliVersionSection：检查更新进行中', () => {
     expect(text).not.toContain('1.0.0');
     expect(text).toContain('2.0.0');
   });
-  it('未认证拦截给出两条路：「仍要升级」带 allowUncertified 重发一次，「暂不升级」只收起提示', async () => {
-    updateMock.mockResolvedValue({
-      ok: false,
-      engine: 'kimi',
-      from: '2.5.0',
-      to: '2.5.2',
-      code: 'uncertified',
-      message: 'target not certified',
-    } satisfies EngineCliUpdateResult);
+  it('方案 A：不再渲染「当前版本未认证」灰标，升级弹窗一步内联温和提示并直接升级', async () => {
+    const beforeSnap: EngineCliVersionsSnapshot = {
+      versions: [
+        base({
+          engine: 'claude',
+          state: 'outdated',
+          current: '2.1.331',
+          latest: '2.1.335',
+          package: '@anthropic-ai/claude-code',
+          anchorRoot: 'C:/npm-global',
+        }),
+      ],
+      updating: [],
+      queued: [],
+    };
+    const afterSnap: EngineCliVersionsSnapshot = {
+      versions: [
+        base({
+          engine: 'claude',
+          state: 'current',
+          current: '2.1.335',
+          latest: '2.1.335',
+          package: '@anthropic-ai/claude-code',
+          anchorRoot: 'C:/npm-global',
+          rollbackTargets: [
+            {
+              version: '2.1.331',
+              source: 'previous',
+              method: 'npm',
+              command: 'npm install -g --prefix "C:/npm-global" @anthropic-ai/claude-code@2.1.331',
+            },
+          ],
+        }),
+      ],
+      updating: [],
+      queued: [],
+    };
+    installApi(beforeSnap);
+    (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet = vi
+      .fn()
+      .mockResolvedValueOnce(beforeSnap)
+      .mockResolvedValue(afterSnap);
+
+    const listText = await renderSection();
+    expect(listText).not.toContain('当前版本未认证');
+
+    await clickText('升级');
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]:not(.modal-scale-out)')!;
+    const dialogText = dialog.textContent ?? '';
+    expect(dialogText).toContain('2.1.335 高于最近实测版本');
+    expect(dialogText).toContain('通常向下兼容');
+    // 取消按钮带 data-autofocus（焦点绝不默认落在破坏性确认键上）。
+    const cancelBtn = [...dialog.querySelectorAll('button')].find((b) => b.textContent?.trim() === '取消');
+    expect(cancelBtn?.hasAttribute('data-autofocus')).toBe(true);
+
+    updateMock.mockResolvedValue({ ok: true, engine: 'claude', from: '2.1.331', to: '2.1.335' });
+    await clickText('确认升级');
+    expect(updateMock).toHaveBeenCalledTimes(1);
+    expect(updateMock).toHaveBeenCalledWith('claude');
+    expect(document.body.textContent ?? '').not.toContain('该版本未通过兼容认证');
+    // 升级至高于实测基线且具备 rollbackTargets 时给出反悔微条 + 快捷回退按钮。
+    const afterText = document.body.textContent ?? '';
+    expect(afterText).toContain('已升级至 v2.1.335');
+    expect(afterText).toContain('回退到 v2.1.331');
+  });
+
+  it('方案 A：低于实测基线的目标版本（滞后镜像）不谎称「高于最近实测版本」', async () => {
     installApi({
       versions: [
         base({
-          engine: 'kimi',
+          engine: 'claude',
           state: 'outdated',
-          current: '2.5.0',
-          latest: '2.5.2',
-          package: '@moonshot-ai/kimi-code',
+          current: '2.1.100',
+          latest: '2.1.200',
+          package: '@anthropic-ai/claude-code',
           anchorRoot: 'C:/npm-global',
         }),
       ],
@@ -1189,129 +1270,486 @@ describe('EngineCliVersionSection：检查更新进行中', () => {
     });
     await renderSection();
     await clickText('升级');
-    await clickText('确认升级');
-
-    // 认证拦截不进「升级失败」卡，而是给出显式分叉：仍要升级 / 暂不升级。
-    const afterBlock = document.body.textContent ?? '';
-    expect(afterBlock).toContain('该版本未通过兼容认证');
-    expect(afterBlock).toContain('仍要升级');
-    expect(afterBlock).toContain('暂不升级');
-    expect(updateMock).toHaveBeenCalledTimes(1);
-
-    // 「暂不升级」= 选不做：只收提示，不写任何持久状态、不重发请求。
-    await clickText('暂不升级');
-    expect(document.body.textContent ?? '').not.toContain('该版本未通过兼容认证');
-    expect(updateMock).toHaveBeenCalledTimes(1);
-
-    // 再次点升级仍走同一道闸；确认后才能用显式放行位重发一次。
-    updateMock.mockResolvedValue({ ok: false, engine: 'kimi', from: '2.5.0', to: '2.5.2', code: 'uncertified', message: 'x' } satisfies EngineCliUpdateResult);
-    await clickText('升级');
-    await clickText('确认升级');
-    await clickText('仍要升级');
-    expect(updateMock).toHaveBeenLastCalledWith('kimi', { allowUncertified: true });
-  });
-});
-
-describe('EngineCliVersionSection：当前安装版本未认证徽标', () => {
-  const BADGE = '当前版本未认证';
-  /** 「目标版本被认证闸拦下」的拦截卡文案：新徽标绝不能复用（语义不同）。 */
-  const BLOCKED_NOTICE = '该版本未通过兼容认证';
-
-  it('当前版本已认证 → 不显示徽标', async () => {
-    installApi({
-      versions: [base({ engine: 'kimi', state: 'current', current: '2.6.2', latest: '2.6.2' })],
-      updating: [],
-      queued: [],
-    });
-    const text = await renderSection();
-    expect(text).not.toContain(BADGE);
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]:not(.modal-scale-out)')!;
+    expect(dialog.textContent ?? '').not.toContain('高于最近实测版本');
+    expect(dialog.textContent ?? '').not.toContain('跨越了大版本');
   });
 
-  it('当前版本不在清单 → 显示中性的「当前版本未认证」徽标，且不与拦截卡文案混用', async () => {
-    installApi({
-      versions: [base({ engine: 'kimi', state: 'current', current: '2.5.0', latest: '2.5.0' })],
-      updating: [],
-      queued: [],
-    });
-    const text = await renderSection();
-    expect(text).toContain(BADGE);
-    // 拦截卡说的是「目标版本被拦」，徽标说的是「已安装版本未认证」：词面必须分开。
-    expect(text).not.toContain(BLOCKED_NOTICE);
-    expect(BADGE).not.toContain(BLOCKED_NOTICE);
-  });
-
-  it('无认证体系的引擎 → 不显示徽标（全部真实引擎已建体系，用未登记 id 守分支）', async () => {
-    // 8 个真实引擎全部有认证体系 —— 「无体系」这条分支
-    // 只能用未登记 id 走同一张查表路径（不是造数据：判据本来就是「清单未命中」）。
+  it('方案 A：跨越主版本或曾从该版本回退时，在弹窗内给出琥珀风险提醒（仍一步到位）', async () => {
     installApi({
       versions: [
         base({
-          engine: 'unregistered-engine' as EngineCliVersionInfo['engine'],
-          state: 'current',
-          current: '1.0.0',
-          latest: '1.0.0',
+          engine: 'claude',
+          state: 'outdated',
+          current: '2.1.331',
+          latest: '3.0.0',
+          package: '@anthropic-ai/claude-code',
+          anchorRoot: 'C:/npm-global',
         }),
       ],
       updating: [],
       queued: [],
     });
-    const text = await renderSection();
-    expect(text).not.toContain(BADGE);
-  });
+    await renderSection();
+    await clickText('升级');
+    const majorDialog = document.body.querySelector<HTMLElement>('[role="dialog"]:not(.modal-scale-out)')!;
+    expect(majorDialog.textContent ?? '').toContain('跨越了大版本');
+    await clickText('取消');
 
-  it('已建体系但当前版本未认证（dsh 0.1.0）→ 显示徽标', async () => {
-    // 反向锚点：证明上一条的「不显示」不是因为「组件从不显示徽标」。
     installApi({
-      versions: [base({ engine: 'dsh', state: 'current', current: '0.1.0', latest: '0.1.0' })],
+      versions: [
+        base({
+          engine: 'claude',
+          state: 'outdated',
+          current: '2.1.331',
+          latest: '2.1.335',
+          rolledBackFrom: '2.1.335',
+          package: '@anthropic-ai/claude-code',
+          anchorRoot: 'C:/npm-global',
+        }),
+      ],
       updating: [],
       queued: [],
     });
-    const text = await renderSection();
-    expect(text).toContain(BADGE);
+    await clickText('检查更新');
+    await clickText('升级');
+    const retryDialog = document.body.querySelector<HTMLElement>('[role="dialog"]:not(.modal-scale-out)')!;
+    expect(retryDialog.textContent ?? '').toContain('你曾从 2.1.335 回退');
   });
+});
 
-  it('未安装 / current 缺失 → 不显示徽标（读不到 ≠ 未认证）', async () => {
+describe('EngineCliVersionSection：一键回退交互与样式', () => {
+  it('常态无异常时回退按钮为 hover 显形（opacity-0 + group-hover/row:opacity-100），兼容异常时常驻警示高亮', async () => {
+    const onOpenEngine = vi.fn();
     installApi({
-      versions: [base({ engine: 'kimi', state: 'not-installed', channel: 'unknown', current: undefined })],
+      versions: [
+        base({
+          engine: 'claude',
+          state: 'current',
+          current: '2.1.335',
+          latest: '2.1.335',
+          package: '@anthropic-ai/claude-code',
+          anchorRoot: 'C:/npm-global',
+          rollbackTargets: [
+            {
+              version: '2.1.331',
+              source: 'previous',
+              method: 'npm',
+              command: 'npm install -g --prefix "C:/npm-global" @anthropic-ai/claude-code@2.1.331',
+            },
+          ],
+        }),
+      ],
       updating: [],
       queued: [],
     });
-    const text = await renderSection();
-    expect(text).not.toContain(BADGE);
+    await act(async () => {
+      root.render(<EngineCliVersionSection onOpenEngine={onOpenEngine} />);
+    });
+    const btnNormal = document.body.querySelector<HTMLButtonElement>('[data-rollback-btn="claude"]');
+    expect(btnNormal).not.toBeNull();
+    expect(btnNormal!.className).toContain('opacity-0');
+    expect(btnNormal!.className).toContain('group-hover/row:opacity-100');
+
+    // 点击回退按钮不得冒泡触发行点击 onOpenEngine
+    await act(async () => {
+      btnNormal!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onOpenEngine).not.toHaveBeenCalled();
+    await clickText('取消');
+
+    // 触发兼容异常后：回退图标切换为常驻警示高亮（opacity-100 + text-warn）。
+    await act(async () => {
+      useChatStore.setState({
+        compatAudit: {
+          engines: {
+            claude: [{ kind: 'unknown-event', detail: 'new.frame', count: 2, firstTs: 1, lastTs: 2 }],
+          },
+          logFile: '/tmp/compat.jsonl',
+        },
+      });
+    });
+    const btnWarn = document.body.querySelector<HTMLButtonElement>('[data-rollback-btn="claude"]');
+    expect(btnWarn!.className).toContain('opacity-100');
+    expect(btnWarn!.className).toContain('text-warn');
   });
 
-  it('dsh v0.2.2-rc.5（前导 v 规范化，认证清单为 0.2.2-rc.5）→ 不显示未认证徽标', async () => {
+  it('双回退目标（升级前版本 + 最近实测版本）在复用弹窗内支持 radiogroup 与键盘方向键切换并调用 engineCliRollback', async () => {
     installApi({
-      versions: [base({ engine: 'dsh', state: 'current', current: 'v0.2.2-rc.5', latest: '0.2.2-rc.5' })],
+      versions: [
+        base({
+          engine: 'claude',
+          state: 'current',
+          current: '2.1.335',
+          latest: '2.1.335',
+          package: '@anthropic-ai/claude-code',
+          anchorRoot: 'C:/npm-global',
+          rollbackTargets: [
+            {
+              version: '2.1.334',
+              source: 'previous',
+              method: 'npm',
+              command: 'npm install -g --prefix "C:/npm-global" @anthropic-ai/claude-code@2.1.334',
+            },
+            {
+              version: '2.1.331',
+              source: 'tested',
+              method: 'npm',
+              command: 'npm install -g --prefix "C:/npm-global" @anthropic-ai/claude-code@2.1.331',
+            },
+          ],
+        }),
+      ],
       updating: [],
       queued: [],
     });
-    expect(await renderSection()).not.toContain(BADGE);
+    rollbackMock.mockResolvedValue({ ok: true, engine: 'claude', action: 'rollback', from: '2.1.335', to: '2.1.331' });
+    await renderSection();
+
+    const btn = document.body.querySelector<HTMLButtonElement>('[data-rollback-btn="claude"]')!;
+    await act(async () => {
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]:not(.modal-scale-out)')!;
+    expect(dialog.querySelector('[role="radiogroup"]')).not.toBeNull();
+    expect(dialog.textContent ?? '').toContain('回退引擎 CLI');
+    expect(dialog.textContent ?? '').toContain('确认回退到 v2.1.334');
+
+    // 通过 ArrowDown 键盘切换到第 2 项「最近实测版本」2.1.331
+    const firstRadio = dialog.querySelector<HTMLButtonElement>('[role="radio"]')!;
+    await act(async () => {
+      firstRadio.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    });
+    expect(dialog.textContent ?? '').toContain('确认回退到 v2.1.331');
+
+    await clickText('确认回退到 v2.1.331');
+    expect(rollbackMock).toHaveBeenCalledWith('claude', '2.1.331');
   });
 
-  it('dsh 0.2.2 缺预发布尾巴（与 0.2.2-rc.5 属不同构建）→ 显示未认证徽标', async () => {
-    installApi({
-      versions: [base({ engine: 'dsh', state: 'current', current: '0.2.2', latest: '0.2.2' })],
+  it('排队回退：快照 queuedRollingBack 呈现「自动回退」，且 5 秒内快速收口的终态事件不被误吞', async () => {
+    const initial: EngineCliVersionsSnapshot = {
+      versions: [
+        base({
+          engine: 'claude',
+          state: 'current',
+          current: '2.1.335',
+          latest: '2.1.335',
+          package: '@anthropic-ai/claude-code',
+          anchorRoot: 'C:/npm-global',
+          rollbackTargets: [
+            {
+              version: '2.1.331',
+              source: 'previous',
+              method: 'npm',
+              command: 'npm install -g @anthropic-ai/claude-code@2.1.331',
+            },
+          ],
+        }),
+      ],
       updating: [],
       queued: [],
+    };
+    const queuedSnap: EngineCliVersionsSnapshot = {
+      ...initial,
+      queued: ['claude'],
+      queuedRollingBack: ['claude'],
+    };
+    const doneSnap: EngineCliVersionsSnapshot = {
+      versions: [base({ engine: 'claude', state: 'outdated', current: '2.1.331', latest: '2.1.335' })],
+      updating: [],
+      queued: [],
+      queuedRollingBack: [],
+    };
+    installApi(initial);
+    (window as unknown as { cyberslots: { engineCliVersionsGet: unknown } }).cyberslots.engineCliVersionsGet = vi
+      .fn()
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(queuedSnap)
+      .mockResolvedValue(doneSnap);
+    rollbackMock.mockResolvedValue({ ok: false, queued: true, action: 'rollback', engine: 'claude', blockers: 1 });
+
+    await renderSection();
+    const btn = document.body.querySelector<HTMLButtonElement>('[data-rollback-btn="claude"]')!;
+    await act(async () => {
+      btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    expect(await renderSection()).toContain(BADGE);
+    await clickText('确认回退到 v2.1.331');
+    expect(document.body.textContent ?? '').toContain('回合结束后自动回退');
+
+    // 1 秒后（< 5s）主进程推回真实终态事件：必须被正常消费，退出排队态。
+    await emitDone({ ok: true, engine: 'claude', action: 'rollback', from: '2.1.335', to: '2.1.331' });
+    const afterDone = document.body.textContent ?? '';
+    expect(afterDone).not.toContain('回合结束后自动回退');
+    expect(afterDone).toContain('2.1.331');
   });
 
-  it('检查在途徽标常驻：它描述已安装版本，不是本轮待查结论', async () => {
+  it('本地备份回退弹窗展示「本地备份瞬时恢复」且隐藏 npm 包名/更新源；无 rollbackTargets 不渲染回退按钮', async () => {
     installApi({
-      versions: [base({ engine: 'kimi', state: 'current', current: '2.5.0', latest: '2.5.0' })],
+      versions: [
+        base({
+          engine: 'omp',
+          state: 'current',
+          current: '19.2.0',
+          latest: '19.2.0',
+          channel: 'native',
+          anchorEntry: '/opt/omp/omp.exe',
+          rollbackTargets: [
+            {
+              version: '19.1.1',
+              source: 'previous',
+              method: 'backup',
+              backupPath: '/opt/omp/omp.exe.19.1.1.bak',
+              command: '从本地备份恢复（/opt/omp/omp.exe.19.1.1.bak）',
+            },
+          ],
+        }),
+        base({ engine: 'kimi', state: 'current', current: '2.7.2', latest: '2.7.2' }),
+      ],
       updating: [],
       queued: [],
     });
     await renderSection();
-    expect(document.body.textContent ?? '').toContain(BADGE);
+    expect(document.body.querySelector('[data-rollback-btn="kimi"]')).toBeNull();
 
-    holdNextGet();
-    await clickText('检查更新');
-    const text = document.body.textContent ?? '';
-    // 检查期间状态徽标变「检查中」，但已安装版本的事实没变，徽标不得跟着收起。
-    expect(text).toContain('检查中');
-    expect(text).toContain(BADGE);
+    const ompBtn = document.body.querySelector<HTMLButtonElement>('[data-rollback-btn="omp"]')!;
+    await act(async () => {
+      ompBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]:not(.modal-scale-out)')!;
+    expect(dialog.textContent ?? '').toContain('本地备份瞬时恢复');
+    expect(dialog.textContent ?? '').not.toContain('安装包');
+    expect(dialog.textContent ?? '').not.toContain('更新源');
+  });
+
+  it('英文界面（契约 623）：列 5 状态徽标用 inline-block truncate + overflow-hidden 容器不碰撞相邻列', async () => {
+    useChatStore.setState({
+      ...useChatStore.getState(),
+      settings: { ...(useChatStore.getState().settings ?? {}), language: 'en' },
+    } as never);
+    installApi({
+      versions: [
+        base({
+          engine: 'claude',
+          state: 'check-failed',
+          current: '2.1.335',
+          rollbackTargets: [
+            {
+              version: '2.1.331',
+              source: 'previous',
+              method: 'npm',
+              command: 'npm install -g @anthropic-ai/claude-code@2.1.331',
+            },
+          ],
+        }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    const badge = [...container.querySelectorAll('span')].find((s) => s.textContent === 'Update check failed');
+    expect(badge).toBeDefined();
+    expect(badge!.className).toContain('inline-block');
+    expect(badge!.className).toContain('truncate');
+    expect(badge!.parentElement?.className).toContain('overflow-hidden');
+  });
+});
+
+describe('EngineCliVersionSection：独立更新源（npm registry）按需弹窗配置', () => {
+  const activeDialog = (): HTMLElement | null =>
+    document.body.querySelector<HTMLElement>('[role="dialog"]:not(.modal-scale-out)');
+
+  const inputOf = (): HTMLInputElement => {
+    const el = document.body.querySelector('#engine-cli-registry-input');
+    if (!(el instanceof HTMLInputElement)) throw new Error('registry input not found');
+    return el;
+  };
+
+  /** React 受控 input 在 jsdom 里改值需走原生 value setter + input 事件。 */
+  const setInputValue = async (input: HTMLInputElement, value: string): Promise<void> => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+
+  it('常态不显示逐行 npm 源 tag 与底部输入框；点标题栏「更新源」弹窗设置、剥尾斜杠落盘并强制重查', async () => {
+    installApi({
+      versions: [
+        base({ engine: 'kimi', state: 'current', current: '2.7.2', latest: '2.7.2', registry: 'https://nexus.corp.local' }),
+        base({ engine: 'codex', state: 'outdated', current: '0.171.0', latest: '0.172.0', registry: 'https://nexus.corp.local' }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    const curState = useChatStore.getState();
+    useChatStore.setState({
+      ...curState,
+      settings: { ...(curState.settings ?? {}), language: 'zh', browserUse: { enabled: false } },
+    } as never);
+    const settingsSet = vi.fn(async (patch: { engineUpdateRegistry?: string }) => ({
+      ...(useChatStore.getState().settings ?? {}),
+      browserUse: { enabled: false },
+      ...patch,
+    }));
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots.settingsSet = settingsSet;
+
+    const text = await renderSection();
+    const getMock = (window as unknown as { cyberslots: { engineCliVersionsGet: ReturnType<typeof vi.fn> } }).cyberslots.engineCliVersionsGet;
+    expect(getMock).toHaveBeenCalledTimes(1);
+
+    // 常态行内不重复展示 nexus.corp.local tag，页面也无常驻输入框
+    expect(text).not.toContain('nexus.corp.local');
+    expect(container.querySelector('input[type="text"]')).toBeNull();
+    expect(activeDialog()).toBeNull();
+
+    // 点标题栏「更新源」打开设置弹窗
+    await clickText('更新源');
+    const dialog = activeDialog();
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain('设置 npm 更新源');
+    expect(dialog!.textContent).toContain('跟随本机 npm 配置（https://nexus.corp.local）');
+
+    const input = inputOf();
+    expect(input.placeholder).toContain('留空以跟随本机 npm 配置');
+
+    // 打字中途不触发落盘
+    await setInputValue(input, 'ht');
+    await setInputValue(input, 'https://registry.npmjs.org/');
+    expect(settingsSet).not.toHaveBeenCalled();
+    expect(input.value).toBe('https://registry.npmjs.org/');
+
+    // 点「保存并重新检查」：剥尾斜杠落盘、关闭弹窗并强制重查一轮（force=true）
+    await clickText('保存并重新检查');
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(settingsSet).toHaveBeenCalledTimes(1);
+    expect(settingsSet).toHaveBeenCalledWith({ engineUpdateRegistry: 'https://registry.npmjs.org' });
+    expect(activeDialog()).toBeNull();
+    expect(getMock).toHaveBeenCalledTimes(2);
+    expect(getMock).toHaveBeenLastCalledWith(true);
+
+    // 已覆盖自定义源时，标题栏按钮透出简短 host 提醒
+    expect(container.textContent).toContain('更新源：registry.npmjs.org');
+
+    // 再次打开弹窗：点快捷预设「跟随 npm 配置（留空）」并回车提交 → 保存空串并强制重查
+    await clickText('更新源：registry.npmjs.org');
+    expect(activeDialog()).not.toBeNull();
+    expect(activeDialog()!.textContent).toContain('自定义覆盖（https://registry.npmjs.org）');
+    await clickText('跟随 npm 配置（留空）');
+    const input2 = inputOf();
+    expect(input2.value).toBe('');
+    await act(async () => {
+      input2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(settingsSet).toHaveBeenCalledTimes(2);
+    expect(settingsSet).toHaveBeenLastCalledWith({ engineUpdateRegistry: '' });
+    expect(getMock).toHaveBeenCalledTimes(3);
+    expect(getMock).toHaveBeenLastCalledWith(true);
+    expect(activeDialog()).toBeNull();
+  });
+
+  it('非法 URL 拦截、点遮罩不误关、点取消放弃未提交编辑', async () => {
+    installApi({
+      versions: [base({ engine: 'kimi', state: 'current', current: '2.7.2', latest: '2.7.2' })],
+      updating: [],
+      queued: [],
+    });
+    const settingsSet = vi.fn(async () => ({ ...(useChatStore.getState().settings ?? {}), browserUse: { enabled: false } }));
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots.settingsSet = settingsSet;
+
+    await renderSection();
+    const getMock = (window as unknown as { cyberslots: { engineCliVersionsGet: ReturnType<typeof vi.fn> } }).cyberslots.engineCliVersionsGet;
+
+    await clickText('更新源');
+    const input = inputOf();
+    await setInputValue(input, 'ftp://invalid-registry');
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(settingsSet).not.toHaveBeenCalled();
+    expect(getMock).toHaveBeenCalledTimes(1);
+    expect(activeDialog()?.textContent).toContain('http:// 或 https://');
+
+    // 编辑类弹窗禁止 click-outside 误关闭
+    const backdrop = document.body.querySelector<HTMLElement>('[data-layer-source="dialog.frame"]');
+    expect(backdrop).not.toBeNull();
+    await act(async () => {
+      backdrop!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(activeDialog()).not.toBeNull();
+
+    // 点取消关闭，不保存
+    await clickText('取消');
+    expect(activeDialog()).toBeNull();
+    expect(settingsSet).not.toHaveBeenCalled();
+  });
+
+  it('ahead / check-failed 的 npm 行提供「切换更新源」快捷入口且不误触发整行跳转；native 行不出现', async () => {
+    const onOpenEngine = vi.fn();
+    installApi({
+      versions: [
+        base({
+          engine: 'kimi',
+          state: 'ahead',
+          channel: 'npm',
+          current: '2.7.2',
+          latest: '0.38.0',
+          registry: 'https://nexus.corp.local',
+          reason: '更新源（nexus.corp.local）报告的 latest 低于本机版本：通常是该源尚未同步新版本，不是本机装错。可更换更新源复核。',
+        }),
+        base({
+          engine: 'antigravity',
+          state: 'check-failed',
+          channel: 'native',
+          current: '1.5.17',
+          reason: '原生检查失败',
+        }),
+      ],
+      updating: [],
+      queued: [],
+    });
+
+    await act(async () => {
+      root.render(<EngineCliVersionSection onOpenEngine={onOpenEngine} />);
+    });
+
+    const switchBtns = [...container.querySelectorAll('button')].filter(
+      (b) => (b.textContent ?? '').trim() === '切换更新源',
+    );
+    expect(switchBtns).toHaveLength(1);
+
+    await act(async () => {
+      switchBtns[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(onOpenEngine).not.toHaveBeenCalled();
+    expect(activeDialog()?.textContent).toContain('设置 npm 更新源');
+  });
+
+  it('升级确认弹窗展示本次使用的更新源 URL', async () => {
+    installApi({
+      versions: [
+        base({
+          engine: 'kimi',
+          state: 'outdated',
+          current: '2.7.2',
+          latest: '2.7.3',
+          package: '@moonshot-ai/kimi-code',
+          anchorRoot: 'C:/npm-global',
+          registry: 'https://registry.npmjs.org',
+          updateCommand: 'npm install -g --prefix "C:/npm-global" --allow-scripts=@moonshot-ai/kimi-code --registry=https://registry.npmjs.org @moonshot-ai/kimi-code@2.7.3',
+        }),
+      ],
+      updating: [],
+      queued: [],
+    });
+    await renderSection();
+    await clickText('升级');
+    const dialog = document.querySelector('[role="dialog"]')?.textContent ?? '';
+    expect(dialog).toContain('更新源');
+    expect(dialog).toContain('https://registry.npmjs.org');
   });
 });

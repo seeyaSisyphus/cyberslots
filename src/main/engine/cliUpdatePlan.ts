@@ -5,7 +5,7 @@
 import { basename } from 'node:path';
 
 import type { EngineCliVersionInfo } from '@shared/types';
-import { certifiedVersionList } from '@shared/engineCertification';
+import { certifiedVersionList, latestTestedVersion } from '@shared/engineCertification';
 import { registryHost, sanitizeEngineUpdateRegistry } from '@shared/engineDefaults';
 import { L } from '../i18n';
 import { isSamePath } from '../util/pathFlavor';
@@ -19,8 +19,10 @@ import {
   npmGlobalPrefix,
   npmRegistry,
 } from './cliUpdateDiscovery';
+import { computeRollbackTargets, readEngineCliHistoryEntry } from './cliUpdateHistory';
 import {
   DEFAULT_SELF_UPDATE_TIMEOUT_MS,
+  recordObservedEngineVersion,
   SELF_UPDATE_STALL_TIMEOUT_MS,
   type EngineCliPlanInternal,
   type PlanInput,
@@ -28,6 +30,14 @@ import {
 import { resolveUpdateTarget } from './engineCliUpdatePolicy';
 import { compareVersions, newestNpmPackage } from './npmGlobal';
 import { enginePlugin, type EngineCliSpec, type ResolvedCliSpec as ResolvedSpec } from './plugins';
+import { compareSemver, parseSemver } from './semver';
+
+function isDifferentVersion(a: string | undefined, b: string | undefined): boolean {
+  if (!a) return false;
+  if (!b) return true;
+  if (parseSemver(a) && parseSemver(b)) return compareSemver(a, b) !== 0;
+  return a.trim() !== b.trim();
+}
 
 function installTypeOf(resolved: ResolvedSpec): CliInstallType {
   const explicit = normalizeInstallType(resolved.installType);
@@ -89,9 +99,9 @@ async function computeSelfPlan(
   installType: CliInstallType,
   base: EngineCliVersionInfo,
 ): Promise<EngineCliPlanInternal> {
-  const { engine, currentVersion, force } = input;
+  const { engine, currentVersion, force, skipLatestCheck } = input;
   const updater = spec.selfUpdater!;
-  const check = await checkSelfUpdate(engine, spec, resolved, force);
+  const check = skipLatestCheck ? undefined : await checkSelfUpdate(engine, spec, resolved, force);
   const checkCurrent = check?.current;
   const current =
     checkCurrent && currentVersion
@@ -99,6 +109,7 @@ async function computeSelfPlan(
         ? currentVersion
         : checkCurrent
       : (checkCurrent ?? currentVersion);
+  recordObservedEngineVersion(engine, current);
   const latest = check?.latest;
   const certifiedList = certifiedVersionList(engine);
   const target = resolveUpdateTarget({
@@ -137,6 +148,28 @@ async function computeSelfPlan(
     state = 'delegated';
   }
 
+  const anchorEntry =
+    resolved.command === process.execPath
+      ? resolved.args.find((a) => /[\\/]/.test(a))
+      : /[\\/]/.test(resolved.command)
+        ? resolved.command
+        : undefined;
+  const historyEntry = readEngineCliHistoryEntry(input.historyDir, engine);
+  const rollbackTargets =
+    installType === 'native' && anchorEntry
+      ? computeRollbackTargets({
+          engine,
+          currentVersion: current,
+          method: 'self',
+          nativeTargetPath: anchorEntry,
+          historyEntry,
+        })
+      : [];
+  const rolledBackFrom =
+    historyEntry?.rolledBackFrom && isDifferentVersion(historyEntry.rolledBackFrom, current)
+      ? historyEntry.rolledBackFrom
+      : undefined;
+
   const info: EngineCliVersionInfo = {
     ...base,
     current,
@@ -144,15 +177,12 @@ async function computeSelfPlan(
     state,
     channel,
     certified: target.certified,
-    anchorEntry:
-      resolved.command === process.execPath
-        ? resolved.args.find((a) => /[\\/]/.test(a))
-        : /[\\/]/.test(resolved.command)
-          ? resolved.command
-          : undefined,
+    anchorEntry,
     updateMethod: 'self',
     updateCommand,
     resumable: !!updater.resumable && installType === 'native' && !!latest,
+    ...(rollbackTargets.length > 0 ? { rollbackTargets } : {}),
+    ...(rolledBackFrom ? { rolledBackFrom } : {}),
   };
   if (state !== 'outdated' && state !== 'delegated') return { info };
 
@@ -182,13 +212,16 @@ async function computeSelfPlan(
 
 export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliPlanInternal> {
   const { engine, settings, currentVersion, installed, force } = input;
+  recordObservedEngineVersion(engine, currentVersion);
   const spec = enginePlugin(engine)?.cliSpec;
   const currentError = !currentVersion ? spec?.versionError?.() : undefined;
+  const testedVersion = latestTestedVersion(engine);
   const base: EngineCliVersionInfo = {
     engine,
     current: currentVersion,
     state: 'unknown',
     channel: 'unknown',
+    ...(testedVersion ? { testedVersion } : {}),
     ...(currentError ? { reason: currentError } : {}),
   };
 
@@ -267,7 +300,9 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
   }
 
   const overrideRegistry = sanitizeEngineUpdateRegistry(settings.engineUpdateRegistry);
-  const latestLookup = await latestFor(packageName, force, spec.distTag, overrideRegistry);
+  const latestLookup = input.skipLatestCheck
+    ? { value: undefined, error: undefined }
+    : await latestFor(packageName, force, spec.distTag, overrideRegistry);
   const activeRegistry = overrideRegistry || npmRegistry();
   const latest = latestLookup.value;
   const latestError = latestLookup.error;
@@ -342,7 +377,21 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
   }
 
   const registryArg = overrideRegistry ? ` --registry=${overrideRegistry}` : '';
-  const updateCommand = `npm install -g --prefix "${anchor.prefix}" --allow-scripts=${npmAllowScripts(packageName, spec)}${registryArg} ${packageName}@${npmInstallTarget(spec, target.to)}`;
+  const formatNpmCommand = (ver: string | undefined): string =>
+    `npm install -g --prefix "${anchor.prefix}" --allow-scripts=${npmAllowScripts(packageName, spec)}${registryArg} ${packageName}@${npmInstallTarget(spec, ver)}`;
+  const updateCommand = formatNpmCommand(target.to);
+  const historyEntry = readEngineCliHistoryEntry(input.historyDir, engine);
+  const rollbackTargets = computeRollbackTargets({
+    engine,
+    currentVersion,
+    method: 'npm',
+    formatNpmCommand,
+    historyEntry,
+  });
+  const rolledBackFrom =
+    historyEntry?.rolledBackFrom && isDifferentVersion(historyEntry.rolledBackFrom, currentVersion)
+      ? historyEntry.rolledBackFrom
+      : undefined;
   const reason =
     state === 'check-failed'
       ? L(
@@ -364,6 +413,8 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
     updateMethod: 'npm',
     updateCommand,
     certified: target.certified,
+    ...(rollbackTargets.length > 0 ? { rollbackTargets } : {}),
+    ...(rolledBackFrom ? { rolledBackFrom } : {}),
     ...(reason ? { reason } : {}),
   };
 
