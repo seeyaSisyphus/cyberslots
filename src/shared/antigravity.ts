@@ -315,6 +315,153 @@ export function antigravityLoginInProgress(
   return account?.status !== 'ready' && loginStatus !== undefined && loginStatus !== 'ready' && loginStatus !== 'error';
 }
 
+/** 比对添加槽位前后快照，返回新增的槽位编号（用于自动滚入视口与高亮提示）。 */
+export function antigravityAddedSlot(
+  prevPool: AntigravityAccountPoolSnapshot | undefined,
+  nextPool: AntigravityAccountPoolSnapshot,
+): AntigravityAccountSlotId | undefined {
+  if (!prevPool) return undefined;
+  const prevSlots = new Set(prevPool.accounts.map((account) => account.slot));
+  return nextPool.accounts.find((account) => !prevSlots.has(account.slot))?.slot;
+}
+
+export type AntigravityLoginModalPhase = 'preparing' | 'code' | 'finishing' | 'error' | 'completed';
+
+export interface AntigravityLoginModalOptions {
+  starting?: boolean;
+  rpcError?: string;
+  sawActiveLogin?: boolean;
+}
+
+export interface AntigravityLoginModalState {
+  phase: AntigravityLoginModalPhase;
+  authorizationUrl?: string;
+  error?: string;
+  preparing: boolean;
+  canEnterCode: boolean;
+  hasActiveLogin: boolean;
+}
+
+/** 归一化登录弹层（桌面 DialogFrame / 手机 Sheet）所处阶段与输入可用态（双端共用真源）。 */
+export function antigravityLoginModalState(
+  account: Pick<AntigravityAccountView, 'status' | 'login'> | undefined,
+  options: AntigravityLoginModalOptions = {},
+): AntigravityLoginModalState {
+  const starting = options.starting === true;
+  const rpcError = options.rpcError?.trim() || undefined;
+  const sawActiveLogin = options.sawActiveLogin === true;
+  const login = account?.login;
+  const authorizationUrl = login?.status === 'error' ? undefined : login?.authorizationUrl;
+
+  if (starting) {
+    if (login?.status === 'waiting-for-code') {
+      return {
+        phase: 'code',
+        authorizationUrl,
+        error: rpcError,
+        preparing: false,
+        canEnterCode: true,
+        hasActiveLogin: true,
+      };
+    }
+    if (login?.status === 'finishing') {
+      return {
+        phase: 'finishing',
+        authorizationUrl,
+        error: rpcError,
+        preparing: false,
+        canEnterCode: false,
+        hasActiveLogin: true,
+      };
+    }
+    return {
+      phase: 'preparing',
+      authorizationUrl,
+      preparing: true,
+      canEnterCode: false,
+      hasActiveLogin: true,
+    };
+  }
+
+  if (!account || login?.status === 'ready') {
+    return {
+      phase: 'completed',
+      preparing: false,
+      canEnterCode: false,
+      hasActiveLogin: false,
+    };
+  }
+
+  if (login?.status === 'error') {
+    return {
+      phase: 'error',
+      error: rpcError ?? login.error,
+      preparing: false,
+      canEnterCode: false,
+      hasActiveLogin: false,
+    };
+  }
+
+  if (login?.status === 'finishing') {
+    return {
+      phase: 'finishing',
+      authorizationUrl,
+      error: rpcError,
+      preparing: false,
+      canEnterCode: false,
+      hasActiveLogin: true,
+    };
+  }
+
+  if (login?.status === 'waiting-for-code') {
+    return {
+      phase: 'code',
+      authorizationUrl,
+      error: rpcError,
+      preparing: false,
+      canEnterCode: true,
+      hasActiveLogin: true,
+    };
+  }
+
+  if (login?.status === 'starting') {
+    return {
+      phase: 'code',
+      authorizationUrl,
+      error: rpcError,
+      preparing: !authorizationUrl,
+      canEnterCode: true,
+      hasActiveLogin: true,
+    };
+  }
+
+  if (rpcError) {
+    return {
+      phase: 'error',
+      error: rpcError,
+      preparing: false,
+      canEnterCode: false,
+      hasActiveLogin: false,
+    };
+  }
+
+  if (account.status === 'ready' || sawActiveLogin || !login) {
+    return {
+      phase: 'completed',
+      preparing: false,
+      canEnterCode: false,
+      hasActiveLogin: false,
+    };
+  }
+
+  return {
+    phase: 'preparing',
+    preparing: true,
+    canEnterCode: false,
+    hasActiveLogin: true,
+  };
+}
+
 /** 统一计算账号行在不同平台能力下的「激活/切换/登录/退出/移除」按钮显隐口径（双端共用）。 */
 export function antigravityAccountRowActions(
   account: AntigravityAccountView,

@@ -78,7 +78,7 @@ async function flush(): Promise<void> {
 }
 
 async function click(container: HTMLElement, label: string, index = 0): Promise<void> {
-  const buttons = [...container.querySelectorAll('button')].filter((button) => button.textContent === label);
+  const buttons = [...container.querySelectorAll('button')].filter((button) => button.textContent?.trim() === label);
   expect(buttons[index]?.disabled).toBe(false);
   await act(async () => {
     buttons[index]?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -103,24 +103,34 @@ async function pasteCallback(container: HTMLElement, value: string, index = 0): 
 }
 
 describe('AntigravityAccountsCard · 登录与账号操作', () => {
-  it('复制授权 URL，提交完整回调，且提交只发生一次', async () => {
+  it('登录在独立弹窗中打开，支持复制授权 URL、提交回调与显式取消登录', async () => {
     const api = mockApi();
     const copy = vi.spyOn(clipboard, 'copyText').mockResolvedValue(true);
     const container = await mount();
-    await click(container, '复制登录 URL');
+
+    // 列表行内不直接平铺表单；进行中槽位显示「继续登录」入口，点击后在视口居中弹窗打开。
+    expect(container.querySelector('input[placeholder*="localhost"]')).toBeNull();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    await click(container, '继续登录', 0);
+
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    expect(dialog).toBeTruthy();
+    await click(dialog as HTMLElement, '复制登录 URL');
     expect(copy).toHaveBeenCalledWith(url);
     // 当前账号改为无边框 Check +「当前使用」标识（非按钮），且不再出现旧文案。
     expect(api.antigravityAccountSelect).not.toHaveBeenCalled();
-    await pasteCallback(container, 'http://127.0.0.1:8123/callback?code=FAKE_CODE');
-    await click(container, '提交登录');
+    await pasteCallback(dialog as HTMLElement, 'http://127.0.0.1:8123/callback?code=FAKE_CODE');
+    await click(dialog as HTMLElement, '提交登录');
     expect(api.antigravityAccountAuthSubmit).toHaveBeenCalledTimes(1);
     expect(api.antigravityAccountAuthSubmit).toHaveBeenCalledWith(2, 'http://127.0.0.1:8123/callback?code=FAKE_CODE');
-    await click(container, '取消');
+    await click(dialog as HTMLElement, '取消登录');
     expect(api.antigravityAccountLoginCancel).toHaveBeenCalledWith(2);
-    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '切换');
-    const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '登录');
+    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent?.trim() === '切换');
+    const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent?.trim() === '登录');
     expect(selectButtons).toHaveLength(0);
-    expect(loginButtons[1]?.disabled).toBe(true);
+    // 槽 2 处于继续登录态（取消 mock 仍保留原 pool），因此「登录」按钮依次对应槽 3（unverified 禁用）与槽 4（restricted 可点）
+    expect(loginButtons[0]?.disabled).toBe(true);
+    expect(loginButtons[1]?.disabled).toBe(false);
     expect([...container.querySelectorAll('button')].filter((button) => button.textContent?.includes('当前使用'))).toHaveLength(0);
     const currentBadge = [...container.querySelectorAll('span')].find((el) => el.textContent === '当前使用');
     expect(currentBadge).toBeTruthy();
@@ -136,59 +146,101 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(container.textContent).toContain('Gemini50%');
   });
 
-  it('登录 ready 后面板关闭并清空登录槽，旧授权 URL 与粘贴提示不再出现', async () => {
+  it('点击「登录」首帧立即弹窗显示准备中 loading；支持错误留驻与 ready 自动关闭', async () => {
+    let resolveLogin!: (snap: AntigravityAccountPoolSnapshot) => void;
+    const unstartedPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'account1@example.com' },
+        { slot: 2, isolated: true, configured: false, status: 'auth-required' },
+      ],
+    };
+    const waitingPool: AntigravityAccountPoolSnapshot = {
+      ...unstartedPool,
+      accounts: [
+        unstartedPool.accounts[0]!,
+        { slot: 2, isolated: true, status: 'auth-required', login: { status: 'waiting-for-code', authorizationUrl: url } },
+      ],
+    };
     const readyPool: AntigravityAccountPoolSnapshot = {
-      ...pool,
-      accounts: pool.accounts.map((account) => account.slot === 2
-        ? { ...account, status: 'ready', login: { status: 'ready', authorizationUrl: url } }
-        : account),
+      ...unstartedPool,
+      accounts: [
+        unstartedPool.accounts[0]!,
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 'slot2@example.com', login: { status: 'ready', authorizationUrl: url } },
+      ],
     };
     const refreshedPool: AntigravityAccountPoolSnapshot = {
-      ...pool,
-      accounts: pool.accounts.map((account) => account.slot === 2
-        ? { slot: 2, isolated: true, status: 'auth-required' }
-        : account),
+      ...unstartedPool,
+      accounts: [
+        unstartedPool.accounts[0]!,
+        { slot: 2, isolated: true, status: 'auth-required' },
+      ],
     };
-    const api = mockApi({ antigravityAccountAuthSubmit: vi.fn(async () => readyPool) });
+    const api = mockApi({
+      antigravityAccountsGet: vi.fn(async () => unstartedPool),
+      antigravityAccountLogin: vi.fn(() => new Promise<AntigravityAccountPoolSnapshot>((resolve) => { resolveLogin = resolve; })),
+      antigravityAccountAuthSubmit: vi.fn()
+        .mockRejectedValueOnce(new Error('回调地址格式不正确'))
+        .mockResolvedValueOnce(readyPool),
+    });
     const container = await mount();
-    expect(container.querySelector('textarea')).toBeNull();
-    const urlInput = container.querySelector<HTMLInputElement>('input[readonly]');
-    expect(urlInput?.value).toBe(url);
-    const copyBtn = [...container.querySelectorAll('button')].find((button) => button.textContent === '复制登录 URL');
-    expect(copyBtn).toBeTruthy();
-    expect(urlInput?.parentElement).toBe(copyBtn?.parentElement);
 
-    const codeInput = container.querySelector<HTMLInputElement>('input[placeholder*="localhost"]');
-    const cancelBtn = [...container.querySelectorAll('button')].find((button) => button.textContent === '取消');
-    const submitBtn = [...container.querySelectorAll('button')].find((button) => button.textContent === '提交登录');
-    expect(codeInput?.parentElement).toBe(cancelBtn?.parentElement);
-    expect(codeInput?.parentElement).toBe(submitBtn?.parentElement);
-    const codeRowChildren = [...(codeInput?.parentElement?.children ?? [])];
-    expect(codeRowChildren.indexOf(codeInput!)).toBeLessThan(codeRowChildren.indexOf(cancelBtn!));
-    expect(codeRowChildren.indexOf(cancelBtn!)).toBeLessThan(codeRowChildren.indexOf(submitBtn!));
+    // 点击「登录」在 RPC 尚未返回时就立刻弹出居中弹窗并展示准备提示
+    await click(container, '登录', 0);
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain('正在启动 agy 并获取登录链接');
+    expect(dialog.querySelector('.brand-sparkle')).toBeTruthy();
 
-    await pasteCallback(container, 'http://127.0.0.1:8123/callback?code=FAKE_CODE');
-    await click(container, '提交登录');
+    // 点遮罩不能关闭带输入框/交互态的登录弹窗
+    const backdrop = dialog.parentElement!;
+    await act(async () => {
+      backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(document.body.querySelector('[role="dialog"]')).toBeTruthy();
+
+    // RPC 返回 URL 后切入输入回调码界面
+    await act(async () => {
+      resolveLogin(waitingPool);
+      await Promise.resolve();
+    });
     await flush();
 
-    expect(container.querySelector('textarea')).toBeNull();
-    expect(container.querySelector('input[readonly]')).toBeNull();
-    expect(container.querySelector('input[placeholder*="localhost"]')).toBeNull();
-    expect(container.textContent).not.toContain('复制登录 URL');
-    expect(container.textContent).not.toContain('提交登录');
-    expect(container.textContent).not.toContain('粘贴完整 localhost 回调地址或授权码');
+    const urlInput = dialog.querySelector<HTMLInputElement>('input[readonly]');
+    expect(urlInput?.value).toBe(url);
+    const codeInput = dialog.querySelector<HTMLInputElement>('input[placeholder*="localhost"]')!;
+    const cancelBtn = [...dialog.querySelectorAll('button')].find((button) => button.textContent === '取消登录')!;
+    const submitBtn = [...dialog.querySelectorAll('button')].find((button) => button.textContent === '提交登录')!;
+    expect(cancelBtn).toBeTruthy();
+    expect(submitBtn).toBeTruthy();
 
-    // 登录槽已清空：后续快照不再带 login 时，不会因残留 loginSlot 重开登录面板
-    api.antigravityAccountsGet.mockResolvedValue(refreshedPool);
-    const refresh = container.querySelector<HTMLButtonElement>('button[aria-label="刷新账号状态"]')!;
+    // 提交校验报错时保留弹窗与草稿，直接在弹窗内报错
+    await pasteCallback(dialog, 'https://bad.example.com');
+    await click(dialog, '提交登录');
+    await flush();
+    expect(document.body.querySelector('[role="dialog"]')).toBeTruthy();
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toContain('回调地址格式不正确');
+    expect(codeInput.value).toBe('https://bad.example.com');
+
+    // 提交正确回调后达到 ready，弹窗关闭（动画退场后卸载）并清空草稿
+    await pasteCallback(dialog, 'http://127.0.0.1:8123/callback?code=FAKE_CODE');
+    await click(dialog, '提交登录');
     await act(async () => {
-      refresh.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      await new Promise<void>((resolve) => setTimeout(resolve, 260));
     });
-    expect(container.querySelector('textarea')).toBeNull();
-    expect(container.querySelector('input[readonly]')).toBeNull();
-    expect(container.querySelector('input[placeholder*="localhost"]')).toBeNull();
-    expect(container.textContent).not.toContain('粘贴完整 localhost 回调地址或授权码');
+
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    expect(document.body.querySelector('input[readonly]')).toBeNull();
+    expect(document.body.querySelector('input[placeholder*="localhost"]')).toBeNull();
+    expect(container.querySelector('[data-antigravity-slot="2"]')?.className).toContain('search-flash');
+
+    // 登录槽已清空：后续快照不再带 login 时，不会重开登录弹窗
+    api.antigravityAccountsGet.mockResolvedValue(refreshedPool);
+    await clickRefresh(container);
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it('首次加载失败只显示错误，不再同时保留永久 spinner', async () => {
@@ -198,7 +250,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(container.querySelector('.brand-sparkle')).toBeNull();
   });
 
-  it('多个登录面板各自保存草稿，输入不会互相镜像', async () => {
+  it('多个登录槽各自的弹窗草稿互相隔离，关闭弹窗仅挂起不中断后台登录', async () => {
     const multiLoginPool: AntigravityAccountPoolSnapshot = {
       ...pool,
       accounts: pool.accounts.map((account) => account.slot === 4
@@ -207,11 +259,34 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     };
     const api = mockApi({ antigravityAccountsGet: vi.fn(async () => multiLoginPool) });
     const container = await mount();
-    const inputs = container.querySelectorAll<HTMLInputElement>('input[placeholder*="localhost"]');
-    expect(inputs).toHaveLength(2);
-    await pasteCallback(container, 'http://127.0.0.1:8123/callback?code=SLOT_TWO', 0);
-    expect(inputs[0]?.value).toBe('http://127.0.0.1:8123/callback?code=SLOT_TWO');
-    expect(inputs[1]?.value).toBe('');
+
+    await click(container, '继续登录', 0);
+    const dialog1 = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog1.querySelector<HTMLInputElement>('input[readonly]')?.value).toBe(url);
+    await pasteCallback(dialog1, 'http://127.0.0.1:8123/callback?code=SLOT_TWO');
+
+    // 点右上角关闭按钮只收起弹窗，不调用 cancelLogin
+    const closeBtn = dialog1.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')!;
+    await act(async () => {
+      closeBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 260));
+    });
+    expect(api.antigravityAccountLoginCancel).not.toHaveBeenCalled();
+
+    // 打开槽 4 弹窗：草稿为空、URL 为 secondUrl
+    await click(container, '继续登录', 1);
+    const dialog2 = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog2.querySelector<HTMLInputElement>('input[readonly]')?.value).toBe(secondUrl);
+    expect(dialog2.querySelector<HTMLInputElement>('input[placeholder*="localhost"]')?.value).toBe('');
+
+    // 切回槽 2 弹窗：之前草稿仍保留
+    await act(async () => {
+      dialog2.querySelector<HTMLButtonElement>('button[aria-label="关闭"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await new Promise<void>((resolve) => setTimeout(resolve, 260));
+    });
+    await click(container, '继续登录', 0);
+    const dialogReopen = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialogReopen.querySelector<HTMLInputElement>('input[placeholder*="localhost"]')?.value).toBe('http://127.0.0.1:8123/callback?code=SLOT_TWO');
     expect(api.antigravityAccountAuthSubmit).not.toHaveBeenCalled();
   });
 
@@ -412,9 +487,32 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
 
     expect(container.querySelector('.max-h-\\[420px\\].overflow-y-auto')).toBeTruthy();
 
+    const scrollGroup = container.querySelector('[data-settings-group]') as HTMLElement;
+    const scrollToSpy = vi.fn();
+    scrollGroup.scrollTo = scrollToSpy;
+    Object.defineProperty(scrollGroup, 'scrollHeight', { value: 900, configurable: true });
+    Object.defineProperty(scrollGroup, 'clientHeight', { value: 420, configurable: true });
+    vi.spyOn(scrollGroup, 'getBoundingClientRect').mockReturnValue({
+      top: 100, bottom: 520, left: 0, right: 500, width: 500, height: 420, x: 0, y: 100, toJSON: () => ({}),
+    });
+    const origGetComputedStyle = window.getComputedStyle;
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+      if (el === scrollGroup) return { overflowY: 'auto' } as CSSStyleDeclaration;
+      return origGetComputedStyle(el, pseudo);
+    });
+
     await click(container, '添加槽位');
     expect(api.antigravityAccountAdd).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain('账号 8');
+    const newRow = container.querySelector<HTMLElement>('[data-antigravity-slot="8"]')!;
+    expect(newRow.className).toContain('search-flash');
+    vi.spyOn(newRow, 'getBoundingClientRect').mockReturnValue({
+      top: 640, bottom: 700, left: 0, right: 500, width: 500, height: 60, x: 0, y: 640, toJSON: () => ({}),
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 30));
+    });
+    expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth' }));
 
     // 未登录槽 3 直接点击移除按钮（无需二次确认）
     const directRemoveBtns = [...container.querySelectorAll<HTMLButtonElement>('button[aria-label="移除槽位"]')];
@@ -493,20 +591,27 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(container.textContent).not.toContain('已登录，额度查询中');
 
     await click(container, '登录', 0);
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).toBeTruthy();
     expect(container.textContent).toContain('等待完成登录');
     expect(container.textContent).not.toContain('已登录，额度查询中');
     expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '切换')).toHaveLength(0);
     expect(container.querySelectorAll('button[aria-label="账号更多操作"]')).toHaveLength(0);
 
-    await pasteCallback(container, 'http://localhost:1456/callback?code=FAKE_CODE');
-    await click(container, '提交登录');
+    await pasteCallback(dialog, 'http://localhost:1456/callback?code=FAKE_CODE');
+    await click(dialog, '提交登录');
     expect(container.textContent).toContain('正在完成登录');
+    expect(dialog.textContent).toContain('正在等待 agy 完成登录');
     expect(container.textContent).not.toContain('已登录，额度查询中');
     expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '切换')).toHaveLength(0);
 
-    // 真正完成 OAuth 登录并开始查询额度时，才显示「已登录，额度查询中…」
+    // 真正完成 OAuth 登录并开始查询额度时，弹窗关闭且列表显示「已登录，额度查询中…」
     api.antigravityAccountsGet.mockResolvedValueOnce(postLoginVerifyingPool);
     await clickRefresh(container);
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 260));
+    });
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     expect(container.textContent).toContain('已登录，额度查询中');
   });
 

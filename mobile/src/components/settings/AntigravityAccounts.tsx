@@ -1,12 +1,14 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertTriangle, Check, Copy, LogOut, MoreHorizontal, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { AlertTriangle, Check, Copy, LogOut, MoreHorizontal, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 
 import {
   antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
+  antigravityAddedSlot,
   antigravityDisplayQuota,
   antigravityLoginInProgress,
+  antigravityLoginModalState,
   antigravityMultiAccountSupported,
   antigravityVisibleAccounts,
   type AntigravityAccountPoolSnapshot,
@@ -30,8 +32,35 @@ import { copyText } from '../../services/clipboard';
 import { client } from '../../store/remoteStore';
 import { BrandSpinner } from '../BrandSpinner';
 import { SettingGroup } from '../SettingRow';
+import { Sheet } from '../Sheet';
 
 type AuthDrafts = Partial<Record<AntigravityAccountSlotId, string>>;
+type LoginSheetErrors = Partial<Record<AntigravityAccountSlotId, string>>;
+
+function scrollMobileRowIntoView(el: HTMLElement): void {
+  const elRect = el.getBoundingClientRect();
+  let parent = el.parentElement;
+  while (parent && parent !== document.documentElement) {
+    const style = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(parent) : undefined;
+    const overflowY = style?.overflowY;
+    if ((overflowY === 'auto' || overflowY === 'scroll') && parent.scrollHeight > parent.clientHeight) {
+      const parentRect = parent.getBoundingClientRect();
+      const margin = Math.min(32, Math.floor(parent.clientHeight / 4));
+      if (elRect.top < parentRect.top + margin || elRect.bottom > parentRect.bottom - margin) {
+        const delta = (elRect.top + elRect.height / 2) - (parentRect.top + parentRect.height / 2);
+        const maxTop = Math.max(0, parent.scrollHeight - parent.clientHeight);
+        const nextTop = Math.max(0, Math.min(maxTop, parent.scrollTop + delta));
+        if (typeof parent.scrollTo === 'function') {
+          parent.scrollTo({ top: nextTop, behavior: 'smooth' });
+        } else {
+          parent.scrollTop = nextTop;
+        }
+      }
+      return;
+    }
+    parent = parent.parentElement;
+  }
+}
 
 const CHANNEL_DOT_CLASS: Record<AntigravityQuotaChannel, string> = {
   thirdParty: 'bg-amber-500',
@@ -168,6 +197,231 @@ function MobileAccountOverflowMenu({
   );
 }
 
+function MobileAntigravityLoginSheet({
+  open,
+  slot,
+  account,
+  multiAccount,
+  starting,
+  busy,
+  rpcError,
+  sawActiveLogin,
+  authInput,
+  copied,
+  onDraftChange,
+  onCopyUrl,
+  onSubmit,
+  onRetry,
+  onCancelLogin,
+  onClose,
+}: {
+  open: boolean;
+  slot: AntigravityAccountSlotId | undefined;
+  account: AntigravityAccountView | undefined;
+  multiAccount: boolean;
+  starting: boolean;
+  busy: string | undefined;
+  rpcError: string | undefined;
+  sawActiveLogin: boolean;
+  authInput: string;
+  copied: boolean;
+  onDraftChange: (value: string) => void;
+  onCopyUrl: (url: string) => void;
+  onSubmit: () => void;
+  onRetry: () => void;
+  onCancelLogin: () => void;
+  onClose: () => void;
+}): JSX.Element {
+  const t = useT();
+  const haptic = useHaptic();
+  useBackIntercept(open, onClose, { modal: 'antigravity-login-sheet' });
+
+  const liveModalState =
+    slot !== undefined
+      ? antigravityLoginModalState(account, { starting, rpcError, sawActiveLogin })
+      : undefined;
+  const liveAccountLabel =
+    slot !== undefined
+      ? account?.email ??
+        t(multiAccount ? 'antigravityAccountN' : 'antigravityDefaultAccount', { n: slot })
+      : '';
+  const liveDialogTitle =
+    slot !== undefined ? t('antigravityLoginDialogTitle', { account: liveAccountLabel }) : '';
+
+  const snapshotRef = useRef<{
+    slot: AntigravityAccountSlotId | undefined;
+    account: AntigravityAccountView | undefined;
+    modalState: ReturnType<typeof antigravityLoginModalState> | undefined;
+    dialogTitle: string;
+  }>({
+    slot: undefined,
+    account: undefined,
+    modalState: undefined,
+    dialogTitle: '',
+  });
+  if (open && liveModalState && liveModalState.phase !== 'completed') {
+    snapshotRef.current = {
+      slot,
+      account,
+      modalState: liveModalState,
+      dialogTitle: liveDialogTitle,
+    };
+  }
+  const view =
+    open && liveModalState && liveModalState.phase !== 'completed'
+      ? { slot, account, modalState: liveModalState, dialogTitle: liveDialogTitle }
+      : snapshotRef.current;
+
+  const modalState = view.modalState;
+  const viewSlot = view.slot;
+  const authorizationUrl = modalState?.authorizationUrl;
+  const submitting = viewSlot !== undefined && busy === `submit-${viewSlot}`;
+  const cancelling = viewSlot !== undefined && busy === `cancel-${viewSlot}`;
+  const canSubmit = Boolean(modalState?.canEnterCode && authInput.trim() && busy === undefined && !starting);
+
+  return (
+    <Sheet open={open} onClose={onClose} dock portal dismissable={false}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={view.dialogTitle || t('antigravityLogin')}
+        className="px-5 pt-4 pb-6"
+      >
+        <div className="flex items-start justify-between gap-3 pb-3">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-[15px] font-semibold text-ink">{view.dialogTitle}</h2>
+            <p className="mt-0.5 text-[11.5px] leading-relaxed text-ink-faint">
+              {modalState?.hasActiveLogin
+                ? t('antigravityLoginDialogBgHint')
+                : t(multiAccount ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              haptic.impact('light');
+              onClose();
+            }}
+            aria-label={t('close')}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-bg-panel/80 text-ink-soft transition active:scale-90"
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        <div className="max-h-[64vh] space-y-3 overflow-y-auto scroll-quiet">
+          {modalState?.error && (
+            <div role="alert" className="rounded-2xl bg-err/10 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-err">
+              {modalState.error}
+            </div>
+          )}
+
+          {modalState?.preparing && (
+            <div className="flex items-center gap-2.5 rounded-2xl bg-bg-panel/75 px-3.5 py-3 text-[12px] leading-relaxed text-ink-soft">
+              <BrandSpinner size={14} color="var(--accent)" />
+              <span>{t('antigravityLoginPreparing')}</span>
+            </div>
+          )}
+
+          {authorizationUrl && modalState?.phase !== 'error' && (
+            <div className="rounded-2xl bg-bg-panel/75 p-3.5">
+              <div className="text-[11.5px] leading-relaxed text-ink-soft">{t('antigravityLoginUrlHint')}</div>
+              <textarea
+                readOnly
+                rows={3}
+                aria-label={t('antigravityLoginUrlHint')}
+                value={authorizationUrl}
+                onFocus={(event) => event.currentTarget.select()}
+                className="mt-2 w-full resize-none rounded-xl bg-bg px-3 py-2 font-mono text-[11px] text-ink outline-none focus:ring-1 focus:ring-accent/40"
+              />
+              <button
+                type="button"
+                onClick={() => onCopyUrl(authorizationUrl)}
+                className="mt-2 flex h-8 items-center gap-1.5 rounded-xl bg-bg px-3 text-[11px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
+              >
+                {copied ? <Check size={12} className="text-ok" /> : <Copy size={12} className="text-ink-faint" />}
+                <span>{t('antigravityLoginCopy')}</span>
+              </button>
+            </div>
+          )}
+
+          {modalState?.canEnterCode && (
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (canSubmit) onSubmit();
+              }}
+              className="space-y-2.5"
+            >
+              <div className="text-[11.5px] leading-relaxed text-ink-soft">{t('antigravityLoginCodeHint')}</div>
+              <input
+                value={authInput}
+                onChange={(event) => onDraftChange(event.target.value)}
+                placeholder={t('antigravityLoginCodePlaceholder')}
+                className="w-full rounded-xl bg-bg-panel px-3 py-2.5 font-mono text-[11.5px] text-ink outline-none placeholder:text-ink-faint focus:ring-1 focus:ring-accent/50"
+              />
+              <button
+                type="submit"
+                disabled={!canSubmit}
+                className="flex h-8 w-full items-center justify-center gap-1.5 rounded-xl bg-accent px-3 text-[11.5px] font-semibold text-white shadow-xs transition active:scale-[0.98] active:bg-accent/90 disabled:opacity-40"
+              >
+                {submitting ? <BrandSpinner size={12} color="#ffffff" /> : t('antigravityLoginSubmit')}
+              </button>
+            </form>
+          )}
+
+          {modalState?.phase === 'finishing' && (
+            <div className="flex items-center gap-2.5 rounded-2xl bg-bg-panel/75 px-3.5 py-3 text-[12px] leading-relaxed text-ink-soft">
+              <BrandSpinner size={14} color="var(--accent)" />
+              <span>{t('antigravityLoginWaiting')}</span>
+            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            {modalState?.hasActiveLogin ? (
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={() => {
+                  haptic.impact('light');
+                  onCancelLogin();
+                }}
+                className="flex h-8 items-center justify-center rounded-xl bg-bg-panel px-3 text-[11px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40"
+              >
+                {cancelling ? <BrandSpinner size={11} color="var(--accent)" /> : t('antigravityLoginCancelAction')}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    haptic.impact('light');
+                    onClose();
+                  }}
+                  className="flex h-8 items-center justify-center rounded-xl bg-bg-panel px-3 text-[11px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
+                >
+                  {t('antigravityLoginCancel')}
+                </button>
+                <button
+                  type="button"
+                  disabled={starting}
+                  onClick={() => {
+                    haptic.impact('light');
+                    onRetry();
+                  }}
+                  className="flex h-8 items-center justify-center rounded-xl bg-accent px-3.5 text-[11px] font-semibold text-white shadow-xs transition active:scale-[0.98] active:bg-accent/90 disabled:opacity-40"
+                >
+                  {t('antigravityLoginRetry')}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </Sheet>
+  );
+}
+
 export function AntigravityAccounts({
   onPoolChange,
 }: {
@@ -183,12 +437,27 @@ export function AntigravityAccounts({
   const [refreshingSlot, setRefreshingSlot] = useState<AntigravityAccountSlotId>();
   const [error, setError] = useState<string>();
   const [loginSlot, setLoginSlot] = useState<AntigravityAccountSlotId>();
+  const [loginSheetOpen, setLoginSheetOpen] = useState(false);
+  const [loginStartingSlot, setLoginStartingSlot] = useState<AntigravityAccountSlotId>();
+  const [loginSheetErrors, setLoginSheetErrors] = useState<LoginSheetErrors>({});
+  const [copiedSlot, setCopiedSlot] = useState<AntigravityAccountSlotId>();
+  const [highlightedSlot, setHighlightedSlot] = useState<AntigravityAccountSlotId>();
+  const [revealReq, setRevealReq] = useState<{ slot: AntigravityAccountSlotId; seq: number }>();
   const [logoutSlot, setLogoutSlot] = useState<AntigravityAccountSlotId>();
   const [removeSlot, setRemoveSlot] = useState<AntigravityAccountSlotId>();
   const [authDrafts, setAuthDrafts] = useState<AuthDrafts>({});
-  const [copiedUrl, setCopiedUrl] = useState(false);
   const onPoolChangeRef = useRef(onPoolChange);
   onPoolChangeRef.current = onPoolChange;
+  const rowRefs = useRef<Map<AntigravityAccountSlotId, HTMLDivElement>>(new Map());
+  const revealSeqRef = useRef(0);
+  const handledRevealSeqRef = useRef(0);
+  const sawActiveLoginSlotsRef = useRef<Set<AntigravityAccountSlotId>>(new Set());
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  const requestReveal = useCallback((slot: AntigravityAccountSlotId): void => {
+    setHighlightedSlot(slot);
+    setRevealReq({ slot, seq: ++revealSeqRef.current });
+  }, []);
 
   useEffect(() => {
     const cached = readAntigravityPoolCache(client.call);
@@ -202,6 +471,7 @@ export function AntigravityAccounts({
 
   useEffect(() => () => {
     onPoolChangeRef.current?.(undefined);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
   }, []);
 
   const call = useCallback(async (key: string, request: () => Promise<AntigravityAccountPoolSnapshot>): Promise<void> => {
@@ -274,24 +544,162 @@ export function AntigravityAccounts({
     };
   }, [pool]);
 
+  const activeLoginAccount = loginSlot !== undefined
+    ? pool?.accounts.find((account) => account.slot === loginSlot)
+    : undefined;
+
   useEffect(() => {
-    if (loginSlot === undefined || !pool) return;
-    const login = pool.accounts.find((account) => account.slot === loginSlot)?.login;
-    // 成功后主进程删除 login 视图，不能只认 ready，否则表单会一直挂着。
-    if (!login || login.status === 'ready' || login.status === 'error') setLoginSlot(undefined);
-  }, [loginSlot, pool]);
+    if (loginSlot === undefined || !activeLoginAccount?.login) return;
+    const status = activeLoginAccount.login.status;
+    if (status === 'starting' || status === 'waiting-for-code' || status === 'finishing') {
+      sawActiveLoginSlotsRef.current.add(loginSlot);
+    }
+  }, [loginSlot, activeLoginAccount]);
+
+  const activeModalState = loginSheetOpen && loginSlot !== undefined
+    ? antigravityLoginModalState(activeLoginAccount, {
+        starting: loginStartingSlot === loginSlot,
+        rpcError: loginSheetErrors[loginSlot],
+        sawActiveLogin: sawActiveLoginSlotsRef.current.has(loginSlot),
+      })
+    : undefined;
+
+  useEffect(() => {
+    if (!loginSheetOpen || loginSlot === undefined || !activeModalState) return;
+    if (activeModalState.phase === 'completed') {
+      sawActiveLoginSlotsRef.current.delete(loginSlot);
+      setAuthDrafts((drafts) => {
+        if (!(loginSlot in drafts)) return drafts;
+        const next = { ...drafts };
+        delete next[loginSlot];
+        return next;
+      });
+      setLoginSheetOpen(false);
+      requestReveal(loginSlot);
+    }
+  }, [loginSheetOpen, loginSlot, activeModalState, requestReveal]);
+
+  useEffect(() => {
+    if (!revealReq || revealReq.seq === handledRevealSeqRef.current) return;
+    const rowEl = rowRefs.current.get(revealReq.slot);
+    if (!rowEl) return;
+    handledRevealSeqRef.current = revealReq.seq;
+    if (typeof window.requestAnimationFrame === 'function') {
+      const frame = window.requestAnimationFrame(() => scrollMobileRowIntoView(rowEl));
+      return () => window.cancelAnimationFrame(frame);
+    }
+    scrollMobileRowIntoView(rowEl);
+    return undefined;
+  }, [pool, revealReq]);
+
+  useEffect(() => {
+    if (highlightedSlot === undefined) return;
+    const timer = setTimeout(() => setHighlightedSlot(undefined), 2000);
+    return () => clearTimeout(timer);
+  }, [highlightedSlot]);
 
   const setDraft = (slot: AntigravityAccountSlotId, value: string): void => {
     setAuthDrafts((drafts) => ({ ...drafts, [slot]: value }));
   };
 
+  const clearLoginSheetError = (slot: AntigravityAccountSlotId): void => {
+    setLoginSheetErrors((errors) => {
+      if (!(slot in errors)) return errors;
+      const next = { ...errors };
+      delete next[slot];
+      return next;
+    });
+  };
+
+  const clearDraft = (slot: AntigravityAccountSlotId): void => {
+    setAuthDrafts((drafts) => {
+      if (!(slot in drafts)) return drafts;
+      const next = { ...drafts };
+      delete next[slot];
+      return next;
+    });
+  };
+
   const startLogin = (slot: AntigravityAccountSlotId): void => {
     haptic.impact('light');
     setLoginSlot(slot);
+    setLoginSheetOpen(true);
     setLogoutSlot(undefined);
     setRemoveSlot(undefined);
-    setDraft(slot, '');
-    void call(`login-${slot}`, () => client.call('antigravity.accountLogin', { slot }, 60_000));
+    clearDraft(slot);
+    clearLoginSheetError(slot);
+    sawActiveLoginSlotsRef.current.delete(slot);
+    setLoginStartingSlot(slot);
+    void client
+      .call<AntigravityAccountPoolSnapshot>('antigravity.accountLogin', { slot }, 60_000)
+      .then((next) => {
+        const synced = writeAntigravityPoolCache(client.call, next);
+        setPool(synced);
+        const nextAcc = synced.accounts.find((account) => account.slot === slot);
+        const status = nextAcc?.login?.status;
+        if (status === 'starting' || status === 'waiting-for-code' || status === 'finishing') {
+          sawActiveLoginSlotsRef.current.add(slot);
+        }
+        setLoginStartingSlot((cur) => (cur === slot ? undefined : cur));
+      })
+      .catch((cause) => {
+        const msg = cause instanceof Error ? cause.message : String(cause);
+        setLoginSheetErrors((prev) => ({ ...prev, [slot]: msg }));
+        setLoginStartingSlot((cur) => (cur === slot ? undefined : cur));
+      });
+  };
+
+  const resumeLogin = (slot: AntigravityAccountSlotId): void => {
+    haptic.impact('light');
+    setLoginSlot(slot);
+    setLoginSheetOpen(true);
+    setLogoutSlot(undefined);
+    setRemoveSlot(undefined);
+    clearLoginSheetError(slot);
+    sawActiveLoginSlotsRef.current.add(slot);
+  };
+
+  const submitLogin = (slot: AntigravityAccountSlotId): void => {
+    const input = authDrafts[slot] ?? '';
+    setBusy(`submit-${slot}`);
+    clearLoginSheetError(slot);
+    void client
+      .call<AntigravityAccountPoolSnapshot>('antigravity.accountAuthSubmit', { slot, input }, 60_000)
+      .then((next) => {
+        const synced = writeAntigravityPoolCache(client.call, next);
+        setPool(synced);
+      })
+      .catch((cause) => {
+        const msg = cause instanceof Error ? cause.message : String(cause);
+        setLoginSheetErrors((prev) => ({ ...prev, [slot]: msg }));
+      })
+      .finally(() => {
+        setBusy((cur) => (cur === `submit-${slot}` ? undefined : cur));
+      });
+  };
+
+  const cancelLogin = (slot: AntigravityAccountSlotId): void => {
+    setLoginSheetOpen(false);
+    clearLoginSheetError(slot);
+    clearDraft(slot);
+    sawActiveLoginSlotsRef.current.delete(slot);
+    void call(`cancel-${slot}`, () => client.call('antigravity.accountLoginCancel', { slot }, 60_000));
+  };
+
+  const closeLoginSheet = (): void => {
+    if (loginSlot !== undefined) clearLoginSheetError(loginSlot);
+    setLoginSheetOpen(false);
+  };
+
+  const handleAddSlot = (): void => {
+    haptic.impact('light');
+    const prevPool = pool;
+    void call('add-slot', async () => {
+      const next = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accountAdd', {}, 60_000);
+      const added = antigravityAddedSlot(prevPool, next);
+      if (added !== undefined) requestReveal(added);
+      return next;
+    });
   };
 
   const multiAccount = antigravityMultiAccountSupported(pool);
@@ -328,10 +736,7 @@ export function AntigravityAccounts({
             <button
               type="button"
               disabled={busy !== undefined}
-              onClick={() => {
-                haptic.impact('light');
-                void call('add-slot', () => client.call('antigravity.accountAdd', {}, 60_000));
-              }}
+              onClick={handleAddSlot}
               className="flex h-8 items-center gap-1 whitespace-nowrap rounded-xl border border-line/50 bg-bg-panel/75 px-2.5 text-[11px] font-medium text-ink-soft transition active:scale-[0.95] active:bg-bg-hover active:text-ink disabled:opacity-40"
             >
               <Plus size={13} />
@@ -358,11 +763,7 @@ export function AntigravityAccounts({
           {visibleAccounts.map((account) => {
             const { active, configured, needsLogin, showSelect, showAuthAction, showRemove } = antigravityAccountRowActions(account, pool?.activeSlot, multiAccount);
             const loggingIn = antigravityLoginInProgress(account);
-            const login = account.login;
-            const loginReady = login?.status === 'ready';
-            const showLogin = !loginReady && (loginSlot === account.slot || login !== undefined);
-            const authorizationUrl = login?.authorizationUrl;
-            const authInput = authDrafts[account.slot] ?? '';
+            const startingHere = loginStartingSlot === account.slot;
             const quotaSummary = antigravityAccountQuotaSummary(account);
             const displayQuota = antigravityDisplayQuota(account);
             const slotRefreshing =
@@ -376,9 +777,14 @@ export function AntigravityAccounts({
             return (
               <div
                 key={account.slot}
+                ref={(el) => {
+                  if (el) rowRefs.current.set(account.slot, el);
+                  else rowRefs.current.delete(account.slot);
+                }}
+                data-antigravity-slot={account.slot}
                 className={`relative px-4 py-3.5 transition-colors ${
                   active ? 'bg-accent/[0.035]' : ''
-                }`}
+                } ${highlightedSlot === account.slot ? 'search-flash' : ''}`}
               >
                 <div className="flex items-center justify-between gap-2.5">
                   <div className="min-w-0 flex-1">
@@ -439,10 +845,11 @@ export function AntigravityAccounts({
                           <button
                             type="button"
                             disabled={busy !== undefined || account.status === 'unverified'}
-                            onClick={() => startLogin(account.slot)}
+                            onClick={() => (loggingIn ? resumeLogin(account.slot) : startLogin(account.slot))}
                             className="flex h-7 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-accent/30 bg-accent/15 px-2.5 text-[11px] font-semibold text-accent transition active:scale-[0.98] active:bg-accent/25 disabled:opacity-40"
                           >
-                            {busy === `login-${account.slot}` ? <BrandSpinner size={12} color="var(--accent)" /> : t('antigravityLogin')}
+                            {(startingHere || loggingIn) && <BrandSpinner size={12} color="var(--accent)" />}
+                            <span>{t(loggingIn || startingHere ? 'antigravityLoginResume' : 'antigravityLogin')}</span>
                           </button>
                           {showRemove && (
                             <button
@@ -576,78 +983,54 @@ export function AntigravityAccounts({
                   </div>
                 </div>
               )}
-              {showLogin && (
-                <div className="mt-3 space-y-3 rounded-2xl border border-accent/25 bg-accent/[0.035] p-3.5">
-                  {authorizationUrl && (
-                    <div>
-                      <div className="text-[11.5px] leading-relaxed text-ink-soft">{t('antigravityLoginUrlHint')}</div>
-                      <textarea
-                        readOnly
-                        rows={3}
-                        value={authorizationUrl}
-                        onFocus={(event) => event.currentTarget.select()}
-                        className="mt-2 w-full resize-none rounded-xl border border-line bg-bg-panel p-2.5 font-mono text-[11px] text-ink outline-none focus:border-accent/40"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void copyText(authorizationUrl).then((ok) => {
-                          haptics.notification(ok ? 'success' : 'error');
-                          setCopiedUrl(true);
-                          setTimeout(() => setCopiedUrl(false), 2000);
-                        })}
-                        className="mt-2 flex h-8 items-center gap-1.5 rounded-xl border border-line bg-bg-panel px-3 text-[11px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
-                      >
-                        {copiedUrl ? <Check size={12} className="text-ok" /> : <Copy size={12} className="text-ink-faint" />}
-                        <span>{t('antigravityLoginCopy')}</span>
-                      </button>
-                    </div>
-                  )}
-                  <div className="text-[11.5px] leading-relaxed text-ink-soft">
-                    {t(login?.status === 'finishing' ? 'antigravityLoginWaiting' : 'antigravityLoginCodeHint')}
-                  </div>
-                  {login?.error && (
-                    <div className="rounded-xl border border-err/20 bg-err/10 px-3 py-2 text-[11px] leading-relaxed text-err">
-                      {login.error}
-                    </div>
-                  )}
-                  {(!login || login.status === 'starting' || login.status === 'waiting-for-code') && (
-                    <div className="space-y-2">
-                      <input
-                        value={authInput}
-                        onChange={(event) => setDraft(account.slot, event.target.value)}
-                        placeholder={t('antigravityLoginCodePlaceholder')}
-                        className="w-full rounded-xl border border-line bg-bg-panel px-3 py-2 font-mono text-[11px] text-ink outline-none focus:border-accent/50 placeholder:text-ink-faint"
-                      />
-                      <button
-                        type="button"
-                        disabled={busy !== undefined || !authInput.trim()}
-                        onClick={() => void call(`submit-${account.slot}`, () => client.call('antigravity.accountAuthSubmit', { slot: account.slot, input: authInput }, 60_000))}
-                        className="flex h-8 w-full items-center justify-center gap-1.5 rounded-xl bg-accent px-3 text-[11px] font-semibold text-white shadow-xs transition active:scale-[0.98] active:bg-accent/90 disabled:opacity-40"
-                      >
-                        {busy === `submit-${account.slot}` ? <BrandSpinner size={12} color="#ffffff" /> : t('antigravityLoginSubmit')}
-                      </button>
-                    </div>
-                  )}
-                  <div className="flex justify-end pt-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setLoginSlot(undefined);
-                        void call(`cancel-${account.slot}`, () => client.call('antigravity.accountLoginCancel', { slot: account.slot }, 60_000));
-                      }}
-                      className="flex h-8 items-center justify-center rounded-xl border border-line bg-bg-panel px-3 text-[11px] font-medium text-ink transition active:scale-[0.98] active:bg-bg-hover"
-                    >
-                      {t('antigravityLoginCancel')}
-                    </button>
-                  </div>
-                </div>
-              )}
             </div>
           );
         })}
         </SettingGroup>
       )}
       {!pool && !error && <div className="flex justify-center py-4"><BrandSpinner size={14} color="var(--accent)" /></div>}
+
+      <MobileAntigravityLoginSheet
+        open={loginSheetOpen && loginSlot !== undefined && activeModalState?.phase !== 'completed'}
+        slot={loginSlot}
+        account={activeLoginAccount}
+        multiAccount={multiAccount}
+        starting={loginSlot !== undefined && loginStartingSlot === loginSlot}
+        busy={busy}
+        rpcError={loginSlot !== undefined ? loginSheetErrors[loginSlot] : undefined}
+        sawActiveLogin={loginSlot !== undefined && sawActiveLoginSlotsRef.current.has(loginSlot)}
+        authInput={loginSlot !== undefined ? (authDrafts[loginSlot] ?? '') : ''}
+        copied={loginSlot !== undefined && copiedSlot === loginSlot}
+        onDraftChange={(value) => {
+          if (loginSlot === undefined) return;
+          clearLoginSheetError(loginSlot);
+          setDraft(loginSlot, value);
+        }}
+        onCopyUrl={(authorizationUrl) => {
+          if (loginSlot === undefined) return;
+          const targetSlot = loginSlot;
+          void copyText(authorizationUrl).then((ok) => {
+            haptics.notification(ok ? 'success' : 'error');
+            if (ok) {
+              setCopiedSlot(targetSlot);
+              if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+              copyTimerRef.current = setTimeout(() => {
+                setCopiedSlot((cur) => (cur === targetSlot ? undefined : cur));
+              }, 2000);
+            }
+          });
+        }}
+        onSubmit={() => {
+          if (loginSlot !== undefined) submitLogin(loginSlot);
+        }}
+        onRetry={() => {
+          if (loginSlot !== undefined) startLogin(loginSlot);
+        }}
+        onCancelLogin={() => {
+          if (loginSlot !== undefined) cancelLogin(loginSlot);
+        }}
+        onClose={closeLoginSheet}
+      />
     </div>
   );
 }

@@ -8,11 +8,13 @@ import {
   antigravityAccountPoolToOmpQuota,
   antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
+  antigravityAddedSlot,
   antigravityCanonicalModelId,
   antigravityChannelForModel,
   antigravityDisplayQuota,
   antigravityEffortFromModelId,
   antigravityLoginInProgress,
+  antigravityLoginModalState,
   antigravityModelKey,
   antigravityModelRequiresPro,
   antigravityMultiAccountSupported,
@@ -1533,5 +1535,90 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
     expect(antigravityPoolQuotaSummary(installedPool, 1_700_000_000_000).channels).toHaveLength(1);
     expect(antigravityUsageModuleVisible({ pool: undefined, quota: undefined, error: undefined })).toBe(false);
     expect(antigravityUsageModuleVisible({ pool: undefined, quota: undefined, error: 'rpc failed' })).toBe(true);
+  });
+
+  it('antigravityAddedSlot 与 antigravityLoginModalState：识别新增槽位并正确映射弹层各阶段状态', () => {
+    const basePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: 1,
+      multiAccountSupported: true,
+      accounts: [{ slot: 1, isolated: false, configured: true, status: 'ready' }],
+    };
+    const nextPool: AntigravityAccountPoolSnapshot = {
+      ...basePool,
+      accounts: [
+        ...basePool.accounts,
+        { slot: 2, isolated: true, configured: false, status: 'auth-required' },
+      ],
+    };
+    expect(antigravityAddedSlot(undefined, nextPool)).toBeUndefined();
+    expect(antigravityAddedSlot(basePool, basePool)).toBeUndefined();
+    expect(antigravityAddedSlot(basePool, nextPool)).toBe(2);
+
+    // 启动 RPC 在途：即便旧态残留 error，也不得闪现错误或提前判完成
+    expect(
+      antigravityLoginModalState(
+        { status: 'auth-required', login: { status: 'error', error: 'old error' } },
+        { starting: true },
+      ),
+    ).toEqual({
+      phase: 'preparing',
+      authorizationUrl: undefined,
+      preparing: true,
+      canEnterCode: false,
+      hasActiveLogin: true,
+    });
+
+    // waiting-for-code 下提交格式校验报错：停留在 code 阶段保留 URL 与输入框
+    expect(
+      antigravityLoginModalState(
+        {
+          status: 'auth-required',
+          login: { status: 'waiting-for-code', authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?x=1' },
+        },
+        { rpcError: '回调地址格式不正确' },
+      ),
+    ).toEqual({
+      phase: 'code',
+      authorizationUrl: 'https://accounts.google.com/o/oauth2/auth?x=1',
+      error: '回调地址格式不正确',
+      preparing: false,
+      canEnterCode: true,
+      hasActiveLogin: true,
+    });
+
+    // starting（5s ready 超时后）：既显示 preparing loading 又放开输入框
+    expect(
+      antigravityLoginModalState({ status: 'auth-required', login: { status: 'starting' } }),
+    ).toEqual({
+      phase: 'code',
+      authorizationUrl: undefined,
+      error: undefined,
+      preparing: true,
+      canEnterCode: true,
+      hasActiveLogin: true,
+    });
+
+    // finishing -> 成功后主进程删掉 login 视图（或显式 ready）-> completed
+    expect(
+      antigravityLoginModalState({ status: 'auth-required', login: { status: 'finishing' } }),
+    ).toMatchObject({ phase: 'finishing', canEnterCode: false, hasActiveLogin: true });
+    expect(
+      antigravityLoginModalState({ status: 'unknown' }, { sawActiveLogin: true }),
+    ).toMatchObject({ phase: 'completed', hasActiveLogin: false });
+    expect(
+      antigravityLoginModalState({ status: 'ready', login: { status: 'ready' } }),
+    ).toMatchObject({ phase: 'completed', hasActiveLogin: false });
+
+    // CLI 启动抛错且无 login 视图：停在 error 阶段供重试
+    expect(
+      antigravityLoginModalState({ status: 'auth-required' }, { rpcError: '未找到 agy' }),
+    ).toEqual({
+      phase: 'error',
+      error: '未找到 agy',
+      preparing: false,
+      canEnterCode: false,
+      hasActiveLogin: false,
+    });
   });
 });

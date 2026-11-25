@@ -76,7 +76,7 @@
 - **三模块平级（`src/renderer/src/components/SettingsAntigravity.tsx`）** —— `AntigravityConfigCard` 改为 `space-y-5`：基础配置卡 + `<AntigravityAccountsCard>` + `<AntigravityWarmupSection>` 三个独立块。基础卡仅保留引擎状态、说明、`CLI 路径`，以及底部用 `border-t border-line/60` 细线分隔的「额度耗尽自动切号（风险自担）」行（保留 `ⓘ` 说明与 `data-settings-row` 搜索属性），不再套内层边框。
 - **移除「模型目录」区块** —— 设置页不再渲染「N 个模型（来自 ACP 只读探针）」与「刷新模型目录」按钮；目录仍在组件挂载时后台按需加载（`loadAntigravityCatalog(false)`），仅供预热桶模型选择与默认模型使用。
 - **账号池独立（`src/renderer/src/components/AntigravityAccountsCard.tsx`）** —— 改为 `<section data-settings-section>`：标题 / 说明 /「添加槽位 / 刷新」在框外，内容只保留一层 `<SettingGroup>`；`>6` 槽位仍启用 `max-h-[420px] overflow-y-auto`。
-- **登录面板单行化（同上）** —— 授权 URL 从 `textarea` 改为 `input[readonly]`（`h-7 min-w-0 flex-1`），「复制登录 URL」按钮移至同一行右侧（`shrink-0 whitespace-nowrap`）；授权码输入框占满剩余宽度，右侧按「取消 → 提交登录」顺序排列；`finishing` 状态隐藏输入后仍保留右对齐的「取消」。
+- **登录面板单行化（同上，2026-11-26 起迁入弹窗，保留交互细节）** —— 授权 URL 从 `textarea` 改为 `input[readonly]`（`h-7 min-w-0 flex-1`），「复制登录 URL」按钮移至同一行右侧（`shrink-0 whitespace-nowrap`）；授权码输入框占满剩余宽度，右侧按「取消 → 提交登录」顺序排列；`finishing` 状态隐藏输入后仍保留右对齐的「取消」。**状态更新（2026-11-26）**：本节的行内登录面板已被弹窗 / 抽屉取代（见文末 2026-11-26 小节），单行 URL、复制按钮右置与 Copy/Check 反馈等交互细节随之迁入 `DialogFrame` / `Sheet` 层。
 - **确认区右对齐（同上）** —— `logoutSlot` / `removeSlot` 的原地二次确认容器统一 `justify-end`，「取消」在左、「确认退出 / 确认移除」在右。
 - **Linux 登录副作用拦截（`src/main/providers/antigravity/accountLogin.ts`）** —— 新增 `prepareLoginEnvironment`：仅在 `process.platform === 'linux'` 时为 `--login` 子进程在临时目录写入空操作 `xdg-open`（`#!/bin/sh` + `exit 0`，0755），并把该目录放到 `PATH` 首位；授权 URL 仍照常从 stdout/stderr 解析给 UI。`finish()`、spawn 同步异常与临时目录创建失败均走清理 / 回退，进程结束后删除临时目录。
 - **关键文件**：`src/renderer/src/components/SettingsAntigravity.tsx`、`src/renderer/src/components/AntigravityAccountsCard.tsx`、`src/main/providers/antigravity/accountLogin.ts`。
@@ -105,3 +105,25 @@
 **判据与改法**：上游已把 Argon 额度并入 Gemini 主池（详见 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §17），共享真源 `antigravityAccountQuotaSummary` 的通道序固定为 `thirdParty → gemini`、短名 / 全名只剩 `Claude` / `Claude / GPT` 与 `Gemini`；双端账号卡（桌面 `AntigravityAccountsCard.tsx`、手机 `mobile/src/components/settings/AntigravityAccounts.tsx`）与桌面 `+` 切号菜单（`composer/AntigravityAccountMenu.tsx`）去掉紫色 Argon 指示点与 `Gemini Argon` / `Gemini + Argon` 分支。**不变面**：窗口序 `5h → weekly`、`antigravityQuotaTone` 三档色阶、`✓ 当前使用 / 切换 / 登录` 状态与动作拆分、`⋯` 更多菜单与原地二次确认。
 
 **验证** —— `src/shared/antigravity.test.ts`（摘要黄金表：两通道顺序、窗口序、色阶、无数据返回空数组）、`src/renderer/src/components/AntigravityAccountsCard.test.tsx`、`mobile/src/components/settings/AntigravityAccounts.test.tsx`、`src/renderer/src/components/Composer.addMenuAccount.test.tsx` 全绿；`npm run typecheck` 四段通过；按契约 417 **未跑全量**。**待用户实测**：账号卡与切号菜单每账号只列 `Claude` 与 `Gemini` 两行百分比。
+
+## 2026-11-26：账号登录弹窗化（桌面 `DialogFrame` / 手机 `Sheet`）与新增槽位自动定位
+
+**判据：功能设计遗漏补齐（三处，非纯代码 bug）**。用户报「agy 设置里新增 slot 后点 sign in，弹出的登录内容在视窗外，不知道的人还以为点击没反应」。
+
+- **① 多步授权表单被规划在列表行内向下展开** —— 账号卡位于设置页深处，槽位 > 6 个时账号组还有 `max-h-[420px] overflow-y-auto` 内层滚动，而新槽位恒追加在列表末尾：展开的登录面板必然长进裁剪区之外，行头位置纹丝不动，用户看不到任何变化。
+- **② 行尾「登录」按钮的在途态没有独立真源** —— `agy --login` 吐出 URL 后起登录 RPC 即 resolve，`busy` 归零，按钮瞬间变回静态「登录」，只剩一行 `10.5px` 浅色小字在说明「等待完成登录」，看起来像点击没生效。
+- **③ 「添加槽位」只改数据** —— 既不把新行滚进可视区也不提示，用户不知道新行加在哪。
+
+**改法**：
+
+- **共享阶段归约（`src/shared/antigravity.ts`）** —— `antigravityLoginModalState(account, { starting, rpcError, sawActiveLogin })` 把「账号 `login` 视图 + 起登录 RPC 在途 + 层内提交/启动错误 + 本端是否见过活跃登录」归约为 `preparing` / `code` / `finishing` / `error` / `completed` 五阶段与 `preparing` / `canEnterCode` / `hasActiveLogin` 三开关；`antigravityAddedSlot(prevPool, nextPool)` 按槽位集合差集给出新增槽位。双端只消费这两个函数，不各写一份判定（与本领域「口径只认共享真源」一致）。
+- **桌面端（`src/renderer/src/components/AntigravityAccountsCard.tsx` + `DialogFrame`）** —— 新增 `DesktopAntigravityLoginDialog`：点击「登录」**首帧即开窗**（不再等 RPC 回来），`closeOnBackdrop={false}` 防从系统浏览器切回来点偏误关，`w-[460px] max-w-[calc(100vw-2rem)] rounded-modal`、右上角 `h-7 w-7` 正圆 `✕`（契约 234）、顶栏无硬线（契约 591）。内容按阶段就地更换而不是二次撑高：`preparing` → `BrandSpinner` +「正在启动 agy 并获取登录链接…」+「取消登录」；URL 到达 → 只读 URL 框 +「复制登录 URL」（复制成功按钮内 2s 勾号 + Toast）；可输入码 → `Enter` 可提交表单（主按钮 spinner 防重、旁挂「取消登录」）；`finishing` → 锁输入 +「正在等待 agy 完成登录…」；`error` → 红框留驻层内 + 「重新获取链接」就地重试 + 取消。**关窗语义分两档**：`✕` / `Esc` / 关闭只卸载界面（后台 `agy --login` 继续跑，最长 10 分钟），只有层内「取消登录」才调 `antigravityAccountLoginCancel` 并清草稿与错误；行尾按钮在 `antigravityLoginInProgress(account) || 起登录在途` 时换成 spinner +「继续登录」（i18n `antigravityLoginResume`），点击恢复该槽层与草稿。
+- **新增槽位自动定位（双端）** —— `handleAddSlot` 用 `antigravityAddedSlot` 比对前后快照拿到新槽，`requestAnimationFrame` 后逐层滚入：桌面 `scrollElementIntoScrollableAncestors` 对每个 `overflow-y: auto|scroll` 祖先把行放到**中间舒适区**（留 `min(28, 容器高/4)` 呼吸量，并按已发生位移逐层抵扣，避免贴底或被下一行盖住），手机 `scrollMobileRowIntoView` 只滚最近一个可滚祖先（跳过 `overflow: hidden` 的页面壳）；随后挂 `search-flash` 高亮 2s（行加 `data-antigravity-slot` 锚点）。登录成功后同样把该槽滚回视野。桌面账号组补 `overscroll-contain scroll-quiet`（契约 357）。
+- **手机端（`mobile/src/components/settings/AntigravityAccounts.tsx` + `Sheet`）** —— `MobileAntigravityLoginSheet` 用 `Sheet dock portal dismissable={false}` + `useBackIntercept(open, onClose, { modal: 'antigravity-login-sheet' })`，内容区 `max-h-[64vh] overflow-y-auto scroll-quiet`，返回键逐级回退（契约 59），软键盘顶起时不遮提交钮；阶段与文案与桌面同源。
+- **i18n 双端同源新增六键** —— `antigravityLoginDialogTitle`（登录 · {account}）/ `antigravityLoginPreparing` / `antigravityLoginResume` / `antigravityLoginCancelAction` / `antigravityLoginRetry` / `antigravityLoginDialogBgHint`：桌面 `src/renderer/src/i18n/domains/antigravity.ts`，手机 `types` / `zh` / `en`。
+
+**验证** —— 定向 `npx vitest run src/shared/antigravity.test.ts src/renderer/src/components/AntigravityAccountsCard.test.tsx mobile/src/components/settings/AntigravityAccounts.test.tsx` **3 文件 58 例全绿**（锚点：五阶段归约黄金表、首帧即出准备态、层内报错留驻且点遮罩不误关、关窗挂起不中断后台登录、「继续登录」行尾态、多槽草稿互不串号、新增槽位滚入与 `search-flash` 类名）；关联回归 `SettingsView.*` 9 文件 39 例、`UsageQuota.antigravity` 8 例、`Composer.addMenuAccount` 7 例、`AntigravityWarmupSection` 3 例、手机 `AntigravityWarmup` 4 例、`i18nParity` 17 例、`i18nEnglishPurity` 11 例全绿；`npm run typecheck` 四段 exit 0（含 `hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `contract-verify` 全链静态守卫），改动文件 `oxlint` 0 警告 0 错误。按契约 417 **未跑全量**。手机 `SettingsPage.parity.test.tsx` 第 7 条（切引擎回切时旧账号池快照仍被缓存保留 ⇒ 自动切号开关仍可见）在改动前即失败（账号池缓存跨卸载保留的既有行为），与本改动无导入交集，未在本对话范围内修。
+
+**待用户实测** —— ① 桌面「设置 → 引擎 → Antigravity」连续「添加槽位」使列表出现内层滚动条后点新槽「登录」：应立即在视口中央弹窗并显示准备态，同时列表自动滚到新槽并高亮 2s；② 按 `Esc` / `✕` 关窗后行尾变「继续登录」，重开草稿与 URL 仍在；③「取消登录」才真正中止，再点「登录」是全新一轮；④ 提交无效码应在窗内红字留驻，点「重新获取链接」就地重试；⑤ 手机端同流程走贴底抽屉，返回键先收抽屉、软键盘不遮提交钮；⑥ 登录成功后弹窗自动收起并把该槽滚回视野。
+
+**行为口诀**：**「多步授权表单不进列表行 —— 弹窗承载、行内只留在途态；关窗是挂起、取消才断链；新槽位必须自己滚进视野并亮一下」**。

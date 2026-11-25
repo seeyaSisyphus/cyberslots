@@ -1594,6 +1594,12 @@ export interface MobileOnlyTranslations {
   antigravityAccountUnverified: string;
   antigravityRefreshQuotas: string;
   antigravityLogin: string;
+  antigravityLoginDialogTitle: string;
+  antigravityLoginPreparing: string;
+  antigravityLoginResume: string;
+  antigravityLoginCancelAction: string;
+  antigravityLoginRetry: string;
+  antigravityLoginDialogBgHint: string;
   antigravityLoginUrlHint: string;
   antigravityLoginCopy: string;
   antigravityLoginCodeHint: string;

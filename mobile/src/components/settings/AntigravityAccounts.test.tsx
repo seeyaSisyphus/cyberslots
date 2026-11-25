@@ -52,7 +52,7 @@ afterEach(async () => {
 });
 
 async function click(container: HTMLElement, label: string, index = 0): Promise<void> {
-  const buttons = [...container.querySelectorAll('button')].filter((button) => button.textContent === label);
+  const buttons = [...container.querySelectorAll('button')].filter((button) => button.textContent?.trim() === label);
   expect(buttons[index]?.disabled).toBe(false);
   await act(async () => {
     buttons[index]?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -94,14 +94,11 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     expect(container.textContent).not.toContain('新会话当前使用');
     expect(container.textContent).not.toContain('用于新会话');
 
-    // 首行操作按钮为 h-7 + active:scale-[0.98]，登录辅助按钮保持 32px（h-8）。
+    // 登录表单不平铺在列表行内；首行操作按钮为 h-7 + active:scale-[0.98]，抽屉辅助按钮保持 32px（h-8）。
+    expect(container.querySelector('textarea')).toBeNull();
     const loginBtnsBefore = [...container.querySelectorAll('button')].filter((item) => item.textContent === '登录');
     expect(loginBtnsBefore.length).toBeGreaterThan(0);
     expect(loginBtnsBefore.every((button) => button.className.includes('h-7') && button.className.includes('active:scale-[0.98]'))).toBe(true);
-    for (const label of ['复制登录 URL', '提交登录', '取消']) {
-      const button = [...container.querySelectorAll('button')].find((item) => item.textContent === label);
-      expect(button?.className).toContain('h-8');
-    }
 
     // restricted/error 与桌面同样使用 text-err；ready 保持弱化色与简洁「已登录」。
     const restrictedStatus = [...container.querySelectorAll('div')].find((element) => element.textContent === '独立配置目录 · 账号受限，自动切号链已熔断');
@@ -110,24 +107,101 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     expect(readyStatus).toBeTruthy();
     expect(readyStatus?.className).not.toContain('text-err');
 
-    expect(container.querySelector('textarea')?.value).toBe(url);
-
     expect(client.call).not.toHaveBeenCalledWith('antigravity.accountSelect', { slot: 2 }, 60_000);
-    await click(container, '登录', 0);
+    await click(container, '继续登录', 0);
     expect(hapticSpy).toHaveBeenCalledWith('light');
-    expect(client.call).toHaveBeenCalledWith('antigravity.accountLogin', { slot: 2 }, 60_000);
+    expect(client.call).not.toHaveBeenCalledWith('antigravity.accountLogin', { slot: 2 }, 60_000);
 
-    const input = container.querySelector<HTMLInputElement>('input[placeholder*="localhost"]')!;
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).toBeTruthy();
+    expect(dialog.querySelector('textarea')?.value).toBe(url);
+    for (const label of ['复制登录 URL', '提交登录', '取消登录']) {
+      const button = [...dialog.querySelectorAll('button')].find((item) => item.textContent?.trim() === label);
+      expect(button?.className).toContain('h-8');
+    }
+
+    const input = dialog.querySelector<HTMLInputElement>('input[placeholder*="localhost"]')!;
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'http://localhost:8123/callback?code=FAKE_CODE&state=fake');
     await act(async () => input.dispatchEvent(new Event('input', { bubbles: true })));
-    await click(container, '提交登录');
+    await click(dialog, '提交登录');
     expect(client.call).toHaveBeenCalledWith('antigravity.accountAuthSubmit', { slot: 2, input: 'http://localhost:8123/callback?code=FAKE_CODE&state=fake' }, 60_000);
-    await click(container, '取消');
+    await click(dialog, '取消登录');
     expect(client.call).toHaveBeenCalledWith('antigravity.accountLoginCancel', { slot: 2 }, 60_000);
-    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '切换');
-    const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent === '登录');
+    const selectButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent?.trim() === '切换');
+    const loginButtons = [...container.querySelectorAll('button')].filter((button) => button.textContent?.trim() === '登录');
     expect(selectButtons).toHaveLength(0);
-    expect(loginButtons[1]?.disabled).toBe(true);
+    // 槽 2 为「继续登录」，「登录」按钮依次对应槽 3（unverified 禁用）与槽 4（restricted 可点）
+    expect(loginButtons[0]?.disabled).toBe(true);
+    expect(loginButtons[1]?.disabled).toBe(false);
+  });
+
+  it('点击「登录」立即展开抽屉并显示准备态，校验报错留驻抽屉且点遮罩不误关', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    let resolveLogin!: (snap: AntigravityAccountPoolSnapshot) => void;
+    const unstartedPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'm1@example.com' },
+        { slot: 2, isolated: true, configured: false, status: 'auth-required' },
+      ],
+    };
+    const waitingPool: AntigravityAccountPoolSnapshot = {
+      ...unstartedPool,
+      accounts: [
+        unstartedPool.accounts[0]!,
+        { slot: 2, isolated: true, status: 'auth-required', login: { status: 'waiting-for-code', authorizationUrl: url } },
+      ],
+    };
+    callMock.mockImplementation(async (method) => {
+      if (method === 'antigravity.accountLogin') {
+        return await new Promise<AntigravityAccountPoolSnapshot>((resolve) => { resolveLogin = resolve; });
+      }
+      if (method === 'antigravity.accountAuthSubmit') {
+        throw new Error('回调地址格式不正确');
+      }
+      return unstartedPool;
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    await click(container, '登录', 0);
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).toBeTruthy();
+    expect(dialog.textContent).toContain('正在启动 agy 并获取登录链接');
+
+    // dismissable=false：点外层遮罩不会关掉登录抽屉
+    const sheetOverlay = dialog.closest('.fixed');
+    await act(async () => {
+      sheetOverlay?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    expect(document.body.querySelector('[role="dialog"]')).toBeTruthy();
+
+    await act(async () => {
+      resolveLogin(waitingPool);
+      await Promise.resolve();
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    expect(dialog.querySelector('textarea')?.value).toBe(url);
+
+    const input = dialog.querySelector<HTMLInputElement>('input[placeholder*="localhost"]')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'bad-url');
+    await act(async () => input.dispatchEvent(new Event('input', { bubbles: true })));
+    await click(dialog, '提交登录');
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+    expect(dialog.querySelector('[role="alert"]')?.textContent).toContain('回调地址格式不正确');
   });
 
   it('已登录槽显示切换按钮并将退出登录收进更多菜单，未登录槽不显示切换', async () => {
@@ -380,9 +454,39 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     });
 
-    await click(container, '添加槽位');
-    expect(callMock).toHaveBeenCalledWith('antigravity.accountAdd', {}, 60_000);
-    expect(container.textContent).toContain('账号 4');
+    // 模拟外层页面滚动容器：新增槽位后应滚动至可视区并脉冲高亮
+    const outerScroller = document.createElement('div');
+    const scrollToSpy = vi.fn();
+    outerScroller.scrollTo = scrollToSpy;
+    Object.defineProperty(outerScroller, 'scrollHeight', { value: 1200, configurable: true });
+    Object.defineProperty(outerScroller, 'clientHeight', { value: 600, configurable: true });
+    vi.spyOn(outerScroller, 'getBoundingClientRect').mockReturnValue({
+      top: 0, bottom: 600, left: 0, right: 400, width: 400, height: 600, x: 0, y: 0, toJSON: () => ({}),
+    });
+    const origGetComputedStyle = window.getComputedStyle;
+    const computedStyleSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+      if (el === outerScroller) return { overflowY: 'auto' } as CSSStyleDeclaration;
+      return origGetComputedStyle(el, pseudo);
+    });
+    container.parentElement?.insertBefore(outerScroller, container);
+    outerScroller.appendChild(container);
+
+    try {
+      await click(container, '添加槽位');
+      expect(callMock).toHaveBeenCalledWith('antigravity.accountAdd', {}, 60_000);
+      expect(container.textContent).toContain('账号 4');
+      const newRow = container.querySelector<HTMLElement>('[data-antigravity-slot="4"]')!;
+      expect(newRow.className).toContain('search-flash');
+      vi.spyOn(newRow, 'getBoundingClientRect').mockReturnValue({
+        top: 720, bottom: 790, left: 0, right: 400, width: 400, height: 70, x: 0, y: 720, toJSON: () => ({}),
+      });
+      await act(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 40));
+      });
+      expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth' }));
+    } finally {
+      computedStyleSpy.mockRestore();
+    }
 
     const directRemove = container.querySelector<HTMLButtonElement>('button[aria-label="移除槽位"]');
     expect(directRemove).toBeTruthy();
@@ -460,16 +564,19 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     });
 
     await click(container, '登录', 0);
+    const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog).toBeTruthy();
     expect(container.textContent).toContain('等待完成登录');
     expect(container.textContent).not.toContain('已登录，额度查询中');
     expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '切换')).toHaveLength(0);
     expect(container.querySelectorAll('button[aria-label="账号更多操作"]')).toHaveLength(0);
 
-    const input = container.querySelector<HTMLInputElement>('input[placeholder*="localhost"]')!;
+    const input = dialog.querySelector<HTMLInputElement>('input[placeholder*="localhost"]')!;
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'http://localhost:1456/callback?code=FAKE_CODE');
     await act(async () => input.dispatchEvent(new Event('input', { bubbles: true })));
-    await click(container, '提交登录');
+    await click(dialog, '提交登录');
     expect(container.textContent).toContain('正在完成登录');
+    expect(dialog.textContent).toContain('正在等待 agy 完成登录');
     expect(container.textContent).not.toContain('已登录，额度查询中');
     expect([...container.querySelectorAll('button')].filter((b) => b.textContent === '切换')).toHaveLength(0);
   });
