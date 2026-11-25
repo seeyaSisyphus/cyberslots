@@ -14,7 +14,7 @@ import { LEGACY_ENGINE_ID_OMP_RPC, LEGACY_OMP_RPC_HIDDEN_MODELS_KEY, coerceEngin
 import { defaultSTTSettings } from '@shared/stt';
 import { DEFAULT_DEVICE_MONITOR_CONFIG, sanitizeDeviceThresholds } from '@shared/deviceMetrics';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
-import { mergeEngineDefaultsPatch, sanitizeCliSettings } from '@shared/engineDefaults';
+import { mergeEngineDefaultsPatch, sanitizeCliSettings, sanitizeEngineUpdateRegistry } from '@shared/engineDefaults';
 import { defaultAntigravityWarmupSettings, mergeAntigravityWarmupPatch, sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
 import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
 import { mergeSubagentRolesPatch } from '@shared/subagentPresets';
@@ -90,6 +90,7 @@ const DEFAULTS: AppSettings = {
   claudeSkillProposals: false,
   dshCliPath: '',
   dshSourceDir: '',
+  engineUpdateRegistry: '',
   piCliPath: '',
   antigravityCliPath: '',
   antigravityAutoSwitch: false,
@@ -690,6 +691,9 @@ export class SettingsStore {
     if (patch.claudeSkillProposals !== undefined) {
       // IPC 载荷是信任边界：非布尔一律回退 false（与 migrate 同口径）。
       clean.claudeSkillProposals = typeof patch.claudeSkillProposals === 'boolean' ? patch.claudeSkillProposals : false;
+    }
+    if (patch.engineUpdateRegistry !== undefined) {
+      clean.engineUpdateRegistry = sanitizeEngineUpdateRegistry(patch.engineUpdateRegistry);
     }
     if (patch.engineWireRuntime !== undefined) {
       // IPC 载荷是信任边界：非布尔一律回退 false（与 migrate 同口径）。

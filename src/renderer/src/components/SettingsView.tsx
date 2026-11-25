@@ -177,7 +177,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'aboutInfoTitle', 'aboutVersion', 'aboutBuildTime', 'aboutRuntime',
     'aboutPlatform', 'aboutLicense', 'aboutAuthor', 'aboutRepository', 'aboutCopyInfo',
   ],
-  engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag', 'cliSectionTitle', 'cliCheckUpdates', 'cliUpdate', 'cliCheckAndUpdate', 'cliStateOutdated', 'cliStateDelegated', 'cliDialogUpdater', 'cliDialogSelfUpdater', 'cliDialogLatestByUpdater', 'cliSectionHint'],
+  engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag', 'cliSectionTitle', 'cliCheckUpdates', 'cliUpdate', 'cliCheckAndUpdate', 'cliStateOutdated', 'cliStateDelegated', 'cliDialogUpdater', 'cliDialogSelfUpdater', 'cliDialogLatestByUpdater', 'cliDialogRegistry', 'cliRegistryBtn', 'cliRegistryDialogTitle', 'cliUpdateRegistryLabel', 'cliUpdateRegistryHint', 'cliUpdateRegistryPlaceholder', 'cliRegistryPresetOfficial', 'cliSwitchRegistryLink', 'cliSectionHint'],
   tools: ['settingsTools', 'toolSections', 'toolOverviewHint'],
   'tool-browser': [
     'browserUseSection', 'browserUseLabel', 'browserUseModeLabel', 'browserUseWarmStartLabel',

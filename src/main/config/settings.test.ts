@@ -729,3 +729,30 @@ describe('SettingsStore.onChanged 可观测变更事件', () => {
     expect(events).toEqual([{ before: 'zh', next: 'en' }]);
   });
 });
+
+describe('engineUpdateRegistry 消毒与持久化', () => {
+  it('新装默认空串，老配置合法值剥尾斜杠保留，非法值收敛为空串', () => {
+    expect(storeWith(undefined).get().engineUpdateRegistry).toBe('');
+    expect(storeWith({ engineUpdateRegistry: 'https://registry.npmjs.org/' }).get().engineUpdateRegistry).toBe(
+      'https://registry.npmjs.org',
+    );
+    expect(storeWith({ engineUpdateRegistry: 'http://nexus.local:8081/repository/npm-all/' }).get().engineUpdateRegistry).toBe(
+      'http://nexus.local:8081/repository/npm-all',
+    );
+    for (const bad of ['ftp://bad', 'https://a.com --flag', 'https://a.com"b', 42]) {
+      expect(storeWith({ engineUpdateRegistry: bad }).get().engineUpdateRegistry).toBe('');
+    }
+  });
+
+  it('set() 与 migrate() 走同一消毒并持久落盘', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    const store = new SettingsStore(dir);
+    expect(store.set({ engineUpdateRegistry: 'https://registry.npmjs.org/' }).engineUpdateRegistry).toBe(
+      'https://registry.npmjs.org',
+    );
+    expect(new SettingsStore(dir).get().engineUpdateRegistry).toBe('https://registry.npmjs.org');
+    expect(store.set({ engineUpdateRegistry: 'https://evil.example --arg' }).engineUpdateRegistry).toBe('');
+    expect(new SettingsStore(dir).get().engineUpdateRegistry).toBe('');
+  });
+});

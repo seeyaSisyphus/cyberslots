@@ -7,6 +7,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { delimiter, dirname } from 'node:path';
 
 import type { EngineId } from '@shared/types';
+import { sanitizeEngineUpdateRegistry } from '@shared/engineDefaults';
 import { log } from '../log/logger';
 import { npmShimSuffixes, resolveNpmCliJs, resolveNpmCommand } from '../platform/npmExecutable';
 import { isAbsolutePath, isPathWithin, relativePath } from '../util/pathFlavor';
@@ -248,8 +249,10 @@ function npmViewFailure(res: { status: number | null; stdout: string; stderr: st
   return `npm view exited with code ${res.status ?? 'unknown'}`;
 }
 
-async function queryLatest(packageName: string, tag: string): Promise<string> {
-  const launch = npmLaunch(['view', `${packageName}@${tag}`, 'version', '--json']);
+async function queryLatest(packageName: string, tag: string, registry?: string): Promise<string> {
+  const args = ['view', `${packageName}@${tag}`, 'version', '--json'];
+  if (registry) args.push(`--registry=${registry}`);
+  const launch = npmLaunch(args);
   const res = await spawnProbe(
     {
       command: launch.command,
@@ -271,8 +274,14 @@ async function queryLatest(packageName: string, tag: string): Promise<string> {
   return data.trim();
 }
 
-export function latestFor(packageName: string, force: boolean, tag = 'latest'): Promise<LatestVersionLookup> {
-  const key = `${packageName}@${tag}`;
+export function latestFor(
+  packageName: string,
+  force: boolean,
+  tag = 'latest',
+  registry?: string,
+): Promise<LatestVersionLookup> {
+  const cleanRegistry = sanitizeEngineUpdateRegistry(registry);
+  const key = `${packageName}@${tag}|${cleanRegistry}`;
   const cached = latestCache.get(key);
   if (!force && cached) {
     if (cached.value) return Promise.resolve({ value: cached.value });
@@ -282,7 +291,7 @@ export function latestFor(packageName: string, force: boolean, tag = 'latest'): 
   }
   const running = latestInFlight.get(key);
   if (running) return running;
-  const p = queryLatest(packageName, tag)
+  const p = queryLatest(packageName, tag, cleanRegistry || undefined)
     .then((value) => {
       latestCache.set(key, { value });
       return { value };
@@ -290,7 +299,12 @@ export function latestFor(packageName: string, force: boolean, tag = 'latest'): 
     .catch((err) => {
       const error = err instanceof Error && err.message.trim() ? err.message.trim() : String(err);
       latestCache.set(key, { failedAt: Date.now(), error });
-      log.warn('engine.update', 'latest version lookup failed', { packageName, tag, registry: npmRegistry() }, err);
+      log.warn(
+        'engine.update',
+        'latest version lookup failed',
+        { packageName, tag, registry: cleanRegistry || npmRegistry() },
+        err,
+      );
       return { error };
     })
     .finally(() => {

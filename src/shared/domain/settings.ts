@@ -282,6 +282,9 @@ export interface AppSettings {
    *  经 `node --import tsx/esm <dir>/apps/cli/src/bin.ts --profile web` 启动。
    *  空 = 不使用源码树。 */
   dshSourceDir?: string;
+  /** 引擎 CLI 检查更新与升级使用的独立 npm registry（空串 = 跟随 npm 自身配置 / npmrc）。
+   *  只接受 `http(s)://...`（剥尾斜杠）；非法输入收敛为 `''`。 */
+  engineUpdateRegistry?: string;
   /** 回合活性看门狗（分钟，全引擎）：回合内连续 N 分钟零协议事件判僵死，
    *  先 interrupt/abort 唤回、唤不回杀进程（下次提问自动重开/续接，上下文不丢）。
    *  活跃长回合不触发（任何协议事件都重置计时）；0 = 关闭。默认 30。 */

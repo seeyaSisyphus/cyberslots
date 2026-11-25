@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { mergeEngineDefaultsPatch } from './engineDefaults';
+import {
+  mergeEngineDefaultsPatch,
+  registryHost,
+  sanitizeCliSettings,
+  sanitizeEngineUpdateRegistry,
+} from './engineDefaults';
 
 /**
  * 「手机端改引擎默认模型/思考深度设置失败」的根因回归：
@@ -55,5 +60,64 @@ describe('mergeEngineDefaultsPatch — 引擎默认配置的显式清空语义',
     expect(mergeEngineDefaultsPatch(cur, [])).toEqual(cur);
     expect(mergeEngineDefaultsPatch(cur, 'nope')).toEqual(cur);
     expect(mergeEngineDefaultsPatch(undefined, null)).toBeUndefined();
+  });
+});
+
+describe('sanitizeEngineUpdateRegistry & registryHost — 更新源消毒', () => {
+  it('只接受 http(s)://...，剥尾斜杠并保留子路径与端口', () => {
+    expect(sanitizeEngineUpdateRegistry('https://registry.npmjs.org/')).toBe('https://registry.npmjs.org');
+    expect(sanitizeEngineUpdateRegistry('  HTTPS://nexus.corp.local:8081/repository/npm-group///  ')).toBe(
+      'https://nexus.corp.local:8081/repository/npm-group',
+    );
+    expect(sanitizeEngineUpdateRegistry('http://127.0.0.1:4873')).toBe('http://127.0.0.1:4873');
+  });
+
+  it('空白、非字符串与其他 scheme 一律收敛为空串', () => {
+    for (const bad of ['', '   ', null, undefined, 123, 'registry.npmjs.org', 'ftp://example.com', 'file:///etc/passwd', 'javascript:alert(1)', 'https://']) {
+      expect(sanitizeEngineUpdateRegistry(bad)).toBe('');
+    }
+  });
+
+  it('拒绝含空格、引号、shell 元字符、控制字符、userinfo、query 或 hash 的参数注入载荷', () => {
+    for (const bad of [
+      'https://registry.npmjs.org --allow-scripts=evil',
+      'https://registry.npmjs.org"evil',
+      "https://registry.npmjs.org'evil",
+      'https://registry.npmjs.org`id`',
+      'https://registry.npmjs.org\\foo',
+      'https://registry.npmjs.org&calc',
+      'https://registry.npmjs.org|cat',
+      'https://registry.npmjs.org;id',
+      'https://registry.npmjs.org\nfoo',
+      'https://user:pass@registry.npmjs.org',
+      'https://registry.npmjs.org?foo=bar',
+      'https://registry.npmjs.org#frag',
+    ]) {
+      expect(sanitizeEngineUpdateRegistry(bad)).toBe('');
+    }
+  });
+
+  it('registryHost 提取 host（含非默认端口），非法输入返回 undefined', () => {
+    expect(registryHost('https://registry.npmjs.org/')).toBe('registry.npmjs.org');
+    expect(registryHost('http://nexus.corp.local:8081/repository/npm-group')).toBe('nexus.corp.local:8081');
+    expect(registryHost('')).toBeUndefined();
+    expect(registryHost('ftp://bad.local')).toBeUndefined();
+  });
+
+  it('sanitizeCliSettings 对 engineUpdateRegistry 走同一消毒', () => {
+    const defaults = {
+      claudeCliPath: '',
+      dshCliPath: '',
+      dshSourceDir: '',
+      piCliPath: '',
+      antigravityCliPath: '',
+      antigravityAutoSwitch: false,
+      engineUpdateRegistry: '',
+    };
+    expect(sanitizeCliSettings({ engineUpdateRegistry: 'https://registry.npmjs.org/' }, defaults).engineUpdateRegistry).toBe(
+      'https://registry.npmjs.org',
+    );
+    expect(sanitizeCliSettings({ engineUpdateRegistry: 'https://a.com --bad' }, defaults).engineUpdateRegistry).toBe('');
+    expect(sanitizeCliSettings({}, defaults).engineUpdateRegistry).toBe('');
   });
 });

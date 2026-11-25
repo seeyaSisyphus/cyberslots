@@ -12,14 +12,53 @@
 
 import { ENGINE_LABELS, type AppSettings, type EngineDefaults, type EngineId, type PartialEngineMap } from './types';
 
+const UNSAFE_REGISTRY_CHARS_RE = /[\s"'`\\<>|;&$^!\u0000-\u001f\u007f]/;
+
+/**
+ * 引擎更新独立 npm registry 消毒（SettingsStore.migrate 与 set 共用单一真源）：
+ * - 只接受 `http://` 或 `https://` URL，剥除尾斜杠；
+ * - 拒绝空白/引号/shell 元字符/控制字符/userinfo/query/hash 与其他 scheme；
+ * - 非法或空白一律收敛为 `''`（跟随 npm 自身配置）。
+ */
+export function sanitizeEngineUpdateRegistry(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || UNSAFE_REGISTRY_CHARS_RE.test(trimmed)) return '';
+  if (!/^https?:\/\//i.test(trimmed)) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return '';
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) return '';
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return '';
+  return trimmed.replace(/^https?:/i, (scheme) => scheme.toLowerCase()).replace(/\/+$/, '');
+}
+
+/** 从 registry URL 提取用于界面行内/提示展示的 host（含非默认端口）。 */
+export function registryHost(registry: string | undefined): string | undefined {
+  const clean = sanitizeEngineUpdateRegistry(registry);
+  if (!clean) return undefined;
+  try {
+    return new URL(clean).host || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 type CliPathKey = 'claudeCliPath' | 'dshCliPath' | 'dshSourceDir' | 'piCliPath' | 'antigravityCliPath';
-type CliSettings = Pick<AppSettings, CliPathKey | 'antigravityAutoSwitch'>;
+type CliSettings = Pick<AppSettings, CliPathKey | 'antigravityAutoSwitch' | 'engineUpdateRegistry'>;
 
 export function sanitizeCliSettings(source: Record<string, unknown>, defaults: CliSettings): CliSettings {
   const keys: CliPathKey[] = ['claudeCliPath', 'dshCliPath', 'dshSourceDir', 'piCliPath', 'antigravityCliPath'];
   return {
     ...Object.fromEntries(keys.map((key) => [key, typeof source[key] === 'string' ? source[key] : defaults[key]])) as CliSettings,
     antigravityAutoSwitch: typeof source.antigravityAutoSwitch === 'boolean' ? source.antigravityAutoSwitch : defaults.antigravityAutoSwitch,
+    engineUpdateRegistry:
+      source.engineUpdateRegistry !== undefined
+        ? sanitizeEngineUpdateRegistry(source.engineUpdateRegistry)
+        : sanitizeEngineUpdateRegistry(defaults.engineUpdateRegistry),
   };
 }
 

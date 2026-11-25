@@ -6,6 +6,7 @@ import { basename } from 'node:path';
 
 import type { EngineCliVersionInfo } from '@shared/types';
 import { certifiedVersionList } from '@shared/engineCertification';
+import { registryHost, sanitizeEngineUpdateRegistry } from '@shared/engineDefaults';
 import { L } from '../i18n';
 import { isSamePath } from '../util/pathFlavor';
 import { classifyEntry, normalizeInstallType, type CliInstallType } from './cliInstallType';
@@ -16,6 +17,7 @@ import {
   locateAnchorViaShim,
   locateNpmAnchor,
   npmGlobalPrefix,
+  npmRegistry,
 } from './cliUpdateDiscovery';
 import {
   DEFAULT_SELF_UPDATE_TIMEOUT_MS,
@@ -63,6 +65,21 @@ function versionState(
   if (!latest || !current) return latest && !current ? 'not-installed' : 'unknown';
   const cmp = compareVersions(latest, current);
   return cmp > 0 ? 'outdated' : cmp < 0 ? 'ahead' : 'current';
+}
+
+function aheadReason(registry: string, distTag?: string): string {
+  const host = registryHost(registry) ?? registry;
+  const tag = distTag ?? 'latest';
+  if (registry === 'https://registry.npmjs.org') {
+    return L(
+      `更新源（${host}）报告的 ${tag} 低于本机版本：当前本机可能安装了预发布或更高版本。`,
+      `The registry (${host}) reports a lower ${tag} version than installed: a pre-release or newer build may be installed locally.`,
+    );
+  }
+  return L(
+    `更新源（${host}）报告的 ${tag} 低于本机版本：通常是该源尚未同步新版本，不是本机装错。可更换更新源复核。`,
+    `The registry (${host}) reports a lower ${tag} version than installed: this mirror is usually behind upstream, not a local install error. Switch the update registry to re-check.`,
+  );
 }
 
 async function computeSelfPlan(
@@ -249,7 +266,9 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
     return { info: { ...base, state: 'unmanaged', channel: 'native' } };
   }
 
-  const latestLookup = await latestFor(packageName, force, spec.distTag);
+  const overrideRegistry = sanitizeEngineUpdateRegistry(settings.engineUpdateRegistry);
+  const latestLookup = await latestFor(packageName, force, spec.distTag, overrideRegistry);
+  const activeRegistry = overrideRegistry || npmRegistry();
   const latest = latestLookup.value;
   const latestError = latestLookup.error;
   const certifiedList = certifiedVersionList(engine);
@@ -266,6 +285,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
       info: {
         ...base,
         latest,
+        registry: activeRegistry,
         state: 'unmanaged',
         channel: 'path',
         package: packageName,
@@ -288,6 +308,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
       info: {
         ...base,
         latest,
+        registry: activeRegistry,
         state: 'unmanaged',
         channel: 'unknown',
         package: packageName,
@@ -306,6 +327,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
       info: {
         ...base,
         latest,
+        registry: activeRegistry,
         state: 'unmanaged',
         channel: 'npm-external',
         package: packageName,
@@ -319,26 +341,30 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
     };
   }
 
-  const updateCommand = `npm install -g --prefix "${anchor.prefix}" --allow-scripts=${npmAllowScripts(packageName, spec)} ${packageName}@${npmInstallTarget(spec, target.to)}`;
+  const registryArg = overrideRegistry ? ` --registry=${overrideRegistry}` : '';
+  const updateCommand = `npm install -g --prefix "${anchor.prefix}" --allow-scripts=${npmAllowScripts(packageName, spec)}${registryArg} ${packageName}@${npmInstallTarget(spec, target.to)}`;
+  const reason =
+    state === 'check-failed'
+      ? L(
+          `已安装，更新检查失败（${latestError}）`,
+          `Installed, but the update check failed (${latestError})`,
+        )
+      : state === 'ahead'
+        ? aheadReason(activeRegistry, spec.distTag)
+        : undefined;
   const info: EngineCliVersionInfo = {
     ...base,
     latest,
     state,
     channel: packageName === '@oh-my-pi/pi-coding-agent' ? 'npm-bun' : 'npm',
     package: packageName,
+    registry: activeRegistry,
     anchorRoot: anchor.prefix,
     anchorEntry: anchor.entry,
     updateMethod: 'npm',
     updateCommand,
     certified: target.certified,
-    ...(state === 'check-failed'
-      ? {
-          reason: L(
-            `已安装，更新检查失败（${latestError}）`,
-            `Installed, but the update check failed (${latestError})`,
-          ),
-        }
-      : {}),
+    ...(reason ? { reason } : {}),
   };
 
   if (state !== 'outdated' || target.to === undefined) return { info };
@@ -353,6 +379,7 @@ export async function computeEngineCliPlan(input: PlanInput): Promise<EngineCliP
       to: target.to,
       prefix: anchor.prefix,
       packageRoot: anchor.packageRoot,
+      ...(overrideRegistry ? { registry: overrideRegistry } : {}),
       command: updateCommand,
       certified: target.certified,
     },

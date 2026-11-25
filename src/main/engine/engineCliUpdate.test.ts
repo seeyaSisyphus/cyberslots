@@ -884,6 +884,87 @@ describe('computeEngineCliPlan — 状态判定', () => {
     expect(args).not.toContain('--registry');
   });
 
+  it('配置独立 engineUpdateRegistry → npm view 传 --registry=<url>，空串保持不传且 info.registry 透出真实源', async () => {
+    primeNpm(PREFIX, 'https://nexus.internal/repository/npm-group');
+    primeLatest('2.7.3');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+
+    const customSettings = makeTestAppSettings({
+      dshCliPath: '',
+      dshSourceDir: '',
+      engineUpdateRegistry: 'https://registry.npmjs.org/',
+    });
+    const custom = await computeEngineCliPlan({ engine: 'kimi', settings: customSettings, currentVersion: '2.7.2', force: true });
+    const customViewArgs = (latestProbeStub.fn.mock.calls[0]![0] as { args: string[] }).args;
+    expect(customViewArgs).toContain('--registry=https://registry.npmjs.org');
+    expect(custom.info.registry).toBe('https://registry.npmjs.org');
+    expect(custom.plan?.registry).toBe('https://registry.npmjs.org');
+    expect(custom.plan?.command).toContain('--registry=https://registry.npmjs.org');
+
+    // 空串 = 完全跟随 npmrc，argv 不得出现 --registry
+    const defaultRes = await computeEngineCliPlan({ engine: 'kimi', settings, currentVersion: '2.7.2', force: false });
+    const defaultViewArgs = (latestProbeStub.fn.mock.calls[1]![0] as { args: string[] }).args;
+    expect(defaultViewArgs.some((a) => a.startsWith('--registry'))).toBe(false);
+    expect(defaultRes.info.registry).toBe('https://nexus.internal/repository/npm-group');
+    expect(defaultRes.plan?.registry).toBeUndefined();
+    expect(defaultRes.plan?.command).not.toContain('--registry');
+  });
+
+  it('latest 缓存按 registry 隔离：切源后即使 force=false 也不读旧源成功/失败缓存', async () => {
+    resolveStub.codex = { command: `${NODE_MODULES}/@openai/codex/bin/codex.js`, args: [] };
+    // 源 A（npmrc 默认）查失败 → 写入 10 分钟负缓存
+    primeNpm(PREFIX, 'https://nexus.internal/repository/npm-group');
+    primeLatest(undefined, false);
+    const fromDefault = await computeEngineCliPlan({ engine: 'codex', settings, currentVersion: '0.171.0', force: false });
+    expect(fromDefault.info.state).toBe('check-failed');
+    expect(latestProbeStub.fn).toHaveBeenCalledTimes(1);
+
+    // 切到源 B（官方源）：即使 force=false 也必须重查，不能被源 A 的负缓存短路
+    primeLatest('0.172.0', true);
+    const officialSettings = makeTestAppSettings({ dshCliPath: '', dshSourceDir: '', engineUpdateRegistry: 'https://registry.npmjs.org' });
+    const fromOfficial = await computeEngineCliPlan({ engine: 'codex', settings: officialSettings, currentVersion: '0.171.0', force: false });
+    expect(latestProbeStub.fn).toHaveBeenCalledTimes(2);
+    expect(fromOfficial.info.state).toBe('outdated');
+    expect(fromOfficial.info.latest).toBe('0.172.0');
+
+    // 再读同一源 B（force=false）：命中 B 的正缓存
+    const cachedOfficial = await computeEngineCliPlan({ engine: 'codex', settings: officialSettings, currentVersion: '0.171.0', force: false });
+    expect(latestProbeStub.fn).toHaveBeenCalledTimes(2);
+    expect(cachedOfficial.info.latest).toBe('0.172.0');
+  });
+
+  it('陈旧镜像导致 ahead → 透出 registry 与解释原因（区分镜像滞后 vs 官方源）', async () => {
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    primeNpm(PREFIX, 'https://nexus.internal/repository/npm-group');
+    primeLatest('0.38.0');
+    const mirrorAhead = await computeEngineCliPlan({ engine: 'kimi', settings, currentVersion: '2.7.2', force: true });
+    expect(mirrorAhead.info.state).toBe('ahead');
+    expect(mirrorAhead.info.registry).toBe('https://nexus.internal/repository/npm-group');
+    expect(mirrorAhead.info.reason).toContain('nexus.internal');
+    expect(mirrorAhead.info.reason).toMatch(/尚未同步|behind upstream/);
+    expect(mirrorAhead.plan).toBeUndefined();
+
+    // 官方源上本机更高（如预发布）：点明源 host，不误说成镜像未同步
+    primeLatest('2.7.1');
+    const officialSettings = makeTestAppSettings({ dshCliPath: '', dshSourceDir: '', engineUpdateRegistry: 'https://registry.npmjs.org' });
+    const officialAhead = await computeEngineCliPlan({ engine: 'kimi', settings: officialSettings, currentVersion: '2.7.2', force: true });
+    expect(officialAhead.info.state).toBe('ahead');
+    expect(officialAhead.info.registry).toBe('https://registry.npmjs.org');
+    expect(officialAhead.info.reason).toContain('registry.npmjs.org');
+    expect(officialAhead.info.reason).not.toMatch(/尚未同步|behind upstream/);
+  });
+
+  it('手编非法 engineUpdateRegistry 在执行前仍收敛为空串（防参数注入直达 argv）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const tampered = { ...settings, engineUpdateRegistry: 'https://evil.example --allow-scripts=bad' };
+    const { info, plan } = await computeEngineCliPlan({ engine: 'kimi', settings: tampered, currentVersion: '1.0.0', force: true });
+    const viewArgs = (latestProbeStub.fn.mock.calls[0]![0] as { args: string[] }).args;
+    expect(viewArgs.some((a) => a.startsWith('--registry'))).toBe(false);
+    expect(info.registry).toBe('https://registry.example');
+    expect(plan?.registry).toBeUndefined();
+  });
+
   it('scoped 包名与 dist-tag 作为同一个 argv 直传（不拼 shell / 不改造成 URL）', async () => {
     primeLatest('2.0.0');
     resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
@@ -1654,6 +1735,41 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     // 必须是单个 `=` 形式参数：拆成两个会被当成 flag 的值吞掉包名。
     expect(spec.args).toContain('--allow-scripts=@moonshot-ai/kimi-code');
     expect(spec.args.at(-1)).toBe('@moonshot-ai/kimi-code@2.0.0');
+    expect(spec.args.some((a) => a.startsWith('--registry'))).toBe(false);
+  });
+
+  it('配置独立 engineUpdateRegistry → npm install 与失败回滚均带同一 --registry=<url>，explainNpmFailure 按生效源判断', async () => {
+    primeNpm(PREFIX, 'https://nexus.internal/repository/npm-group');
+    primeLatest('2.4.1');
+    resolveStub.opencode = { command: `${NODE_MODULES}/@opencode/cli/bin/opencode.exe`, args: [] };
+    const officialSettings = makeTestAppSettings({
+      dshCliPath: '',
+      dshSourceDir: '',
+      engineUpdateRegistry: 'https://registry.npmjs.org',
+    });
+    const calls: Array<{ args: string[] }> = [];
+    spawnProbeStub.fn.mockImplementation(async (spec: { args: string[] }) => {
+      calls.push(spec);
+      if (calls.length === 1) {
+        return {
+          status: 1,
+          stdout: '',
+          stderr: 'npm error code ETARGET\nnpm error notarget No matching version found for @opencode/cli-linux-x64@2.4.1.',
+          timedOut: false,
+        };
+      }
+      return { status: 0, stdout: '', stderr: '', timedOut: false };
+    });
+    const res = await runEngineCliUpdate('opencode', officialSettings, deps({ readCurrent: async () => '2.3.2' }));
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('npm-failed');
+    // 正向安装与自动回滚都必须携带同一个 --registry，且不误报镜像未同步（生效源就是官方源）
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.args).toContain('--registry=https://registry.npmjs.org');
+    expect(calls[0]!.args.at(-1)).toBe('@opencode/cli@2.4.1');
+    expect(calls[1]!.args).toContain('--registry=https://registry.npmjs.org');
+    expect(calls[1]!.args.at(-1)).toBe('@opencode/cli@2.3.2');
+    expect(res.message).not.toContain('nexus.internal');
   });
 
   it('npm 执行走 `node <npm-cli.js>` 形态（含空格 prefix 不被 shell 拆分）', async () => {

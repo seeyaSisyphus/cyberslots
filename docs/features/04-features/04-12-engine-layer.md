@@ -1,5 +1,31 @@
 # 4.12 引擎层
 
+## 引擎 CLI 更新检查 / 升级的可配置独立 npm 源：单一消毒入口 · 缓存键按源隔离 · 检查与安装同源 · `ahead` 说清「镜像未同步」· 标题栏按需弹窗（2026-11-26，功能设计遗漏补齐）
+
+**背景与现场**：设置 → 引擎的版本表里 kimi-code / codex / opencode 三行显示绿色「领先 latest」，实际是本机版本高于**镜像**里的 `latest` —— 当时所用内网源上 `npm view <pkg>@latest version` 返回 `0.38.0` / `0.166.0` / `2.2.7`，官方源分别是 `2.7.3` / `0.172.0` / `2.4.1`；`npm view @moonshot-ai/kimi-code time.modified` 与版本列表本身证明该源**根本没同步**（不是 dist-tag 写错）。原生安装（omp / claude）走各自更新器，不查 registry，不受影响。
+
+**判据：功能设计遗漏（两条，非纯代码 bug）** ——
+
+- **① 「用哪个源」被规划成不可配置的常量**：认证与 registry 都复用 npm 自己的 npmrc，方向是对的；但「对引擎更新生效的源」没有规划任何入口 —— 用户要么改全局 registry（影响装依赖与所有 npm 操作），要么无解。旧实现把 `--registry` 钉死在 npmrc 上，界面也无处可填，于是**内网源滞后 = 永远查不到新版、也永远不会去升**。
+- **② 「源落后」被压进同一根状态轴，且不透明出实际用到的源**：`versionState()` 把 `current > latest` 一律判 `ahead` 并配绿色徽标，而 `ahead` 在现实中几乎只由陈旧镜像产生 —— 绿色「领先 latest」被读成「我比上游还新」，把「有新版」藏了起来；行内只显示渠道 `npm`，用户无法分辨官方源与内网镜像。这与 2026-11-25「更新检查失败显示成未检测到」是同一类误读（两轴分开之前先把两件事合并成一根状态轴）。
+
+**落地（配置 + 发现 + 执行 + 呈现四段同源）** ——
+
+- **① 配置项与唯一消毒入口**：`AppSettings.engineUpdateRegistry?: string`（默认 `''` = 完全跟随 npm 自身配置 / npmrc，现有行为逐字不变）；`src/shared/engineDefaults.ts` 新增 `sanitizeEngineUpdateRegistry`（只接受 `http(s)://`，剥尾斜杠，拒绝空白 / 引号 / shell 元字符 / 控制字符 / userinfo / query / hash 与其他 scheme，非法与空白一律收敛 `''`）与 `registryHost`（取 host 含非默认端口，供界面只显示域名）。`SettingsStore.migrate`（经 `sanitizeCliSettings`）与 `SettingsStore.set` 共用同一函数 —— 手编 `settings.json` 的非法串不可能直达 argv（参数注入面）。
+- **② 发现层按源隔离（`src/main/engine/cliUpdateDiscovery.ts`）**：`queryLatest(packageName, tag, registry?)` 在非空时追加 `--registry=<url>`（数组参数直传，契约 408）；`latestFor()` 把缓存键从 `${packageName}@${tag}` 改为 `${packageName}@${tag}|${cleanRegistry}`，`latestCache` 与 `latestInFlight` 同步换键 —— 否则切源后仍会读到上一个源的 10 分钟正 / **负**缓存，界面看起来「改了没用」。
+- **③ 计划层同源与可读化（`src/main/engine/cliUpdatePlan.ts`）**：`activeRegistry = overrideRegistry || npmRegistry()`，把 `registry` 同时透出到 `EngineCliVersionInfo.registry`（行内 / 弹窗展示真源）与 `EngineCliUpdatePlan.registry`（执行用），`updateCommand` 预览串在覆盖源时带 `--registry=<url>`；`state === 'ahead'` 时由 `aheadReason(activeRegistry, spec.distTag)` 生成原因：官方源 → 「可能是本机装了预发布或更高版本」，其余源 → 「通常是该源尚未同步新版本，不是本机装错，可更换更新源复核」。`computeAllEngineCliPlans(force)` 显式「检查更新」时顺带 `resetNpmRegistryCache()`（npmrc 改过也不必重启）。
+- **④ 执行层与检查同源（`src/main/engine/cliUpdateExecutors.ts` / `engineCliUpdate.ts`）**：`spawnNpmInstall` 执行前再次经 `sanitizeEngineUpdateRegistry(plan.registry)` 消毒，并在 argv 里追加同一条 `--registry=<url>`（空串不加，argv 与旧版逐字一致）；`explainNpmFailure` 的镜像滞后诊断改按**生效源**（覆盖源优先，否则 npmrc）判断，不再对官方源误报「镜像未同步」；日志 `registry` 字段记生效源。
+- **⑤ 呈现层收为「按需一处」（`EngineCliVersionSection.tsx` + 新增 `EngineCliRegistryDialog.tsx`）**：第一版把入口做成「每行一个源 tag + 区块底部常驻输入卡」，被用户判为低频功能占视线且输入框把 URL 截断；改为**标题栏「更新源」按钮 + 点击弹窗**：按钮未覆盖时只显示短标签（`<Tip>` 悬浮给默认源 host），已覆盖时显示 `更新源：<host>` 并以 accent 底提示「当前不是默认源」；弹窗复用 `DialogFrame`（禁止点遮罩误关，Esc / 取消 / 右上角正圆 `×` 关闭），顶部回显当前生效源，提供「跟随 npm 配置（留空）」「npm 官方源（registry.npmjs.org）」两个快捷预设与完整 URL 输入框，`Enter` 或「保存并重新检查」才落盘（打字中途不写，非法 URL 红框拦下且不落盘不重查），保存后立即 `load(true)` 强制重查；`ahead` / `check-failed` 的 npm 行在原因小字末尾给「切换更新源」直达入口（`stopPropagation`，不误触发整行跳子设置页；原生安装行不出现）；升级确认弹窗保留「更新源」明细行。逐行 npm 源 tag 与底部常驻输入卡**已移除**。
+- **⑥ i18n 与设置搜索**：`settings.ts` 新增 `cliDialogRegistry` / `cliUpdateRegistryLabel·Hint·Placeholder·Invalid` / `cliRegistryBtn·BtnCustom·BtnTip*·DialogTitle·CurrentLabel·CurrentDefault(Plain)·CurrentCustom·PresetsLabel·PresetDefault·PresetOfficial·Save·Saving·SaveFailed` / `cliSwitchRegistryLink` 中英双语；`SettingsView` 的 `engines` 分类搜索词收录这批键，搜「更新源 / registry」仍能定位。
+
+**关键文件**：`src/shared/engineDefaults.ts`（`sanitizeEngineUpdateRegistry` / `registryHost`）、`src/shared/domain/settings.ts`、`src/shared/domain/engine.ts`（`EngineCliVersionInfo.registry` / `EngineCliUpdatePlan.registry`）、`src/main/config/settings.ts`、`src/main/engine/cliUpdateDiscovery.ts`、`src/main/engine/cliUpdatePlan.ts`、`src/main/engine/cliUpdateExecutors.ts`、`src/main/engine/engineCliUpdate.ts`、`src/renderer/src/components/EngineCliRegistryDialog.tsx`、`src/renderer/src/components/EngineCliVersionSection.tsx`、`src/renderer/src/components/EngineCliUpdateDialog.tsx`、`src/renderer/src/i18n/domains/settings.ts`、`src/renderer/src/components/SettingsView.tsx`。
+
+**验证**：`npm run typecheck` 四段 exit 0（含 `hooks-guard` / `check-reuse` / `ui-guard` / `arch-budget` / `contract-verify` 等全链静态门禁）、`npm run lint` 违规 124 ≤ 基线 131；定向 5 文件 **219 例中 217 通过**，2 条红灯均为并行会话把 kimi 认证版本从 `2.6.2` 抬到 `2.7.2` 后遗留的旧夹具断言（`res.to` 期望 `2.6.2`、`current 2.6.2 应已认证`），与本改动无导入交集；本功能新增用例全绿 —— 覆盖「配置独立源 → `npm view` 带 `--registry`、空串不传且 `info.registry` 透出真实源」「手编非法串在执行前仍收敛为空串」「缓存键按源隔离、切源不吃上一源负缓存」「`npm install` 与失败回滚带同一条 `--registry`」「`ahead` 原因按官方源 / 镜像分流」「弹窗剥尾斜杠落盘 + 强制重查、非法 URL 拦截、点遮罩不关闭、行内快捷入口不误触发行跳转」「升级确认弹窗展示更新源」。按契约 417 **未跑全量**。
+
+**待用户实测**：① 设置 → 引擎：各引擎行不再出现 npm 源 tag、区块底部无常驻输入卡，标题栏「检查更新」左侧只有一枚「更新源」按钮；② 内网滞后源环境下刷新版本，kimi / codex / opencode 的 `ahead` 行变警示色并给出「该源尚未同步新版本」与「切换更新源」入口；③ 点「更新源」→ 选「npm 官方源」→「保存并重新检查」：按钮文案变成 `更新源：registry.npmjs.org`，三行能查到上游新版（`2.7.3` / `0.172.0` / `2.4.1` 量级）；④ 点升级：确认弹窗显示本次更新源与 `--registry=`，实际安装从该源拉取；清空输入框保存后回到跟随本机 npmrc（argv 不带 `--registry`）。
+
+**行为口诀**：**「源不是常量 —— 检查、安装、回滚必须用同一个源；换源就得换缓存键，源落后要翻成人话而不是给个绿标」**。
+
 ## codex `0.171.0` → `0.172.0` 对接与观察期认证晋级：`ServerRequest` 方法集零变化（Class B）· 费用/预算终态码补齐 · 流式 `outputDelta` 方言登记 · 13 正式场景 + 4 探针 probe 取证（2026-11-25，引擎版本跃迁与工具链功能设计遗漏补齐）
 
 **背景与判据**：用户提出「codex 引擎升级了完成对接」。`engine:doctor --status --engine codex` 报清单 `0.171.0`（`CERTIFIED`、台账来源 `probe`），`engine-wire-recorder --preflight` 零消耗探到本机 CLI **`0.172.0`**。codex 有生成式协议产物，版本因果先由 `codex app-server generate-json-schema` / `generate-ts` 现生成的 0.172.0 schema 与上游 `rust-v0.171.0`（本机 codex 仓库 tag）逐文件比对给出，再由真机 wire + 真实适配器回放复验。

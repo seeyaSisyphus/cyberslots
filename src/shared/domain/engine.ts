@@ -770,6 +770,8 @@ export interface EngineCliVersionInfo {
   channel: EngineCliChannel;
   /** 锚定到的 npm 包名（@scope/name）。 */
   package?: string;
+  /** 本次版本查询 / 升级实际使用的 npm registry URL（已剥尾斜杠；仅 npm 形态填充）。 */
+  registry?: string;
   /** 锚定到的 npm prefix（node_modules 的父目录）—— 升级只动这一处。 */
   anchorRoot?: string;
   /** 触发锚定的那个绝对路径（展示用，让用户看清「升的是哪一份」）。 */
@@ -806,6 +808,8 @@ export interface EngineCliUpdatePlan {
   command: string;
   /** 目标版本是否已认证（false 时一键升级默认拒绝，需 `allowUncertified`）。 */
   certified?: boolean;
+  /** 非空时显式传给 `npm install` 的 `--registry=<url>`（仅覆盖源；缺省 = 跟随 npmrc）。 */
+  registry?: string;
 }
 
 /** 引擎 CLI 升级的阶段（主 → 渲染的进度推送用）。 */

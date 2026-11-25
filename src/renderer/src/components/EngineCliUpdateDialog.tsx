@@ -59,6 +59,15 @@ export function EngineCliUpdateDialog({
           value: isSelf ? t('cliDialogSelfUpdater') : (target.package ?? '—'),
           mono: true,
         },
+        ...(!isSelf && target.registry
+          ? [
+              {
+                label: t('cliDialogRegistry'),
+                value: target.registry,
+                mono: true,
+              },
+            ]
+          : []),
         {
           label: t('cliDialogTarget'),
           value:

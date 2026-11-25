@@ -316,6 +316,7 @@ async function runEngineCliUpdateCore(
       to: plan.to,
       package: plan.package,
       prefix: plan.prefix,
+      ...(plan.registry ? { registry: plan.registry } : {}),
       updater: method === 'self' ? exec?.command : undefined,
     });
 
@@ -496,7 +497,7 @@ async function runEngineCliUpdateCore(
         method === 'npm'
           ? explainNpmFailure({
               stderr: combined,
-              registry: npmRegistry(),
+              registry: plan.registry || npmRegistry(),
               packageName: plan.package,
               target: plan.to,
               prefix: plan.prefix,
@@ -746,7 +747,10 @@ export async function computeAllEngineCliPlans(
   force: boolean,
 ): Promise<EngineCliVersionInfo[]> {
   const engines = ENGINE_IDS.filter((id) => ENGINE_PLUGINS[id].cliSpec !== undefined);
-  if (force) resetNpmGlobalPrefixCache();
+  if (force) {
+    resetNpmGlobalPrefixCache();
+    resetNpmRegistryCache();
+  }
   const plans = await Promise.all(
     engines.map(async (engine) => {
       if (running.has(engine)) {

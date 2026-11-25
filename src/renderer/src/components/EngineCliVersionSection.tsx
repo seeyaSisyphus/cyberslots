@@ -36,7 +36,7 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { GripVertical, RefreshCw } from 'lucide-react';
+import { Globe, GripVertical, RefreshCw } from 'lucide-react';
 
 import type {
   EngineCliUpdatePhase,
@@ -48,6 +48,7 @@ import type {
   PartialEngineMap,
 } from '@shared/types';
 import { engineManifest } from '@shared/engines';
+import { registryHost } from '@shared/engineDefaults';
 import { fmtBytes } from '@shared/format';
 import { certifiedState } from '@shared/engineCertification';
 import { engineHintKey, useT } from '../i18n';
@@ -57,6 +58,7 @@ import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { IconButton } from './IconButton';
 import { EngineCliUpdateDialog } from './EngineCliUpdateDialog';
+import { EngineCliRegistryDialog } from './EngineCliRegistryDialog';
 /** 状态 → 徽标样式与文案 key。SSOT：不要在 JSX 里再散写判据。 */
 const STATE_BADGE: Record<
   EngineCliVersionInfo['state'],
@@ -75,7 +77,8 @@ const STATE_BADGE: Record<
 > = {
   outdated: { cls: 'bg-warn/10 text-warn', key: 'cliStateOutdated' },
   current: { cls: 'bg-ok/10 text-ok', key: 'cliStateCurrent' },
-  ahead: { cls: 'bg-ok/10 text-ok', key: 'cliStateAhead' },
+  // 现实中 ahead 多由陈旧镜像产生：用警示色而非绿色，避免把「源滞后」伪装成正常。
+  ahead: { cls: 'bg-warn/10 text-warn', key: 'cliStateAhead' },
   // 原生/PATH 安装且更新器没有 check-only 能力：不知道是否有新版，但可以委托。
   delegated: { cls: 'bg-accent/10 text-accent', key: 'cliStateDelegated' },
   unknown: { cls: 'bg-bg-hover text-ink-faint', key: 'cliStateUnknown' },
@@ -160,6 +163,9 @@ export function EngineCliVersionSection({
   const engineOrder = useEngineOrder();
   const availability = useChatStore((s) => s.engineAvailability);
   const compatByEngine = useChatStore((s) => s.compatAudit?.engines);
+  const savedRegistry = useChatStore((s) => s.settings?.engineUpdateRegistry ?? '');
+  const saveSettings = useChatStore((s) => s.saveSettings);
+  const [registryDialogOpen, setRegistryDialogOpen] = useState(false);
 
   const [snap, setSnap] = useState<EngineCliVersionsSnapshot | null>(null);
   const snapRef = useRef<EngineCliVersionsSnapshot | null>(null);
@@ -326,6 +332,14 @@ export function EngineCliVersionSection({
     void load(false);
   }, [load]);
 
+  const handleSaveRegistry = useCallback(
+    async (clean: string): Promise<void> => {
+      await saveSettings({ engineUpdateRegistry: clean });
+      void load(true);
+    },
+    [saveSettings, load],
+  );
+
   // 升级进度订阅：只覆盖「正在升级」的那一行，不触发整表重拉。
   useEffect(() => {
     const off = window.cyberslots.onEngineCliUpdateProgress?.((p) => {
@@ -380,6 +394,13 @@ export function EngineCliVersionSection({
   const updating = useMemo(() => new Set(snap?.updating ?? []), [snap?.updating]);
   const queued = useMemo(() => new Set(snap?.queued ?? []), [snap?.queued]);
   const updatable = useMemo(() => displayList.filter((v) => v.state === 'outdated'), [displayList]);
+  const isAnyUpdating = updating.size > 0 || Object.keys(progress).length > 0;
+  const savedHost = registryHost(savedRegistry);
+  const detectedRegistry = useMemo(
+    () => (savedRegistry ? undefined : snap?.versions.find((v) => v.registry)?.registry),
+    [savedRegistry, snap?.versions],
+  );
+  const detectedHost = registryHost(detectedRegistry);
 
   /** 升级完成后的统一收尾：重拉本区块 + 让引擎快照（可用性/配置卡片）跟手。
    *  `engine` 给出时检查态只作用到该行：升一个引擎不该让别的行也变成「检查中」。 */
@@ -587,11 +608,39 @@ export function EngineCliVersionSection({
       <div data-settings-section-title className="mb-2 flex items-center gap-2 text-[12px] font-semibold text-ink-soft">
         <span>{title ?? t('cliSectionTitle')}</span>
         <span className="min-w-0 flex-1" />
+        <Tip
+          content={
+            savedRegistry
+              ? t('cliRegistryBtnTipCustom', { url: savedRegistry })
+              : detectedHost
+                ? t('cliRegistryBtnTipDefaultWithHost', { host: detectedHost })
+                : t('cliRegistryBtnTipDefault')
+          }
+          side="top"
+          disabled={isAnyUpdating}
+        >
+          <button
+            type="button"
+            data-settings-hint={t('cliUpdateRegistryHint')}
+            onClick={() => setRegistryDialogOpen(true)}
+            disabled={isAnyUpdating}
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-normal transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              savedHost
+                ? 'border-accent/40 bg-accent/10 text-accent hover:bg-accent/15'
+                : 'border-line text-ink-soft hover:bg-bg-hover'
+            }`}
+          >
+            <Globe size={11} className="shrink-0" />
+            <span className="max-w-[180px] truncate">
+              {savedHost ? t('cliRegistryBtnCustom', { host: savedHost }) : t('cliRegistryBtn')}
+            </span>
+          </button>
+        </Tip>
         <button
           onClick={() => void load(true)}
           // 升级期间禁止手动刷新：engineCliVersionsGet(true) 会再 spawn 一次 omp
           // `--version` / `update --check`，Windows 上会和替换 exe 的 rename 抢句柄。
-          disabled={busy || updating.size > 0 || Object.keys(progress).length > 0}
+          disabled={busy || isAnyUpdating}
           className="inline-flex items-center gap-1 rounded-md border border-line px-2 py-0.5 text-[10.5px] font-normal text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:hover:bg-transparent"
         >
           {busy ? <BrandSpinner size={11} color="var(--accent)" /> : <RefreshCw size={11} />}
@@ -645,6 +694,12 @@ export function EngineCliVersionSection({
             // 常驻）；无认证体系 / 版本未探到都不展示。中性色，与名称列的 warn 圆点
             //（compatAudit 兼容问题）区分开。
             const currentCert = certifiedState(info.engine, info.current);
+            const showSwitchRegistry =
+              (info.state === 'ahead' || info.state === 'check-failed') &&
+              (info.channel === 'npm' ||
+                info.channel === 'npm-bun' ||
+                info.channel === 'npm-external' ||
+                Boolean(info.package));
 
             return (
               <div
@@ -876,7 +931,22 @@ export function EngineCliVersionSection({
                 {/* 不可升级原因（原生安装 / 非 npm 全局根）——如实说明而非藏按钮。
                     检查在途时藏起来：上一轮的原因与「检查中」自相矛盾（用户报障场景）。 */}
                 {info.reason && !isUpdating && !isChecking && (
-                  <div className="px-4 pb-2 pl-[48px] text-[10.5px] leading-4 text-ink-faint">{info.reason}</div>
+                  <div className="px-4 pb-2 pl-[48px] text-[10.5px] leading-4 text-ink-faint">
+                    <span>{info.reason}</span>
+                    {showSwitchRegistry && (
+                      <button
+                        type="button"
+                        disabled={isAnyUpdating}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setRegistryDialogOpen(true);
+                        }}
+                        className="ml-1.5 inline font-medium text-accent transition hover:underline disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        {t('cliSwitchRegistryLink')}
+                      </button>
+                    )}
+                  </div>
                 )}
 
                 {/* 就地失败详情：不自动消失，配重试（分片已保留时是「继续下载」）。 */}
@@ -1009,6 +1079,15 @@ export function EngineCliVersionSection({
           <span className="text-warn"> {t('cliUpdatableCount', { n: updatable.length })}</span>
         )}
       </p>
+
+      <EngineCliRegistryDialog
+        open={registryDialogOpen}
+        savedRegistry={savedRegistry}
+        detectedRegistry={detectedRegistry}
+        disabled={isAnyUpdating}
+        onSave={handleSaveRegistry}
+        onClose={() => setRegistryDialogOpen(false)}
+      />
 
       <EngineCliUpdateDialog
         open={pending !== null}

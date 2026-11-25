@@ -5,6 +5,7 @@
 import { closeSync, existsSync, lstatSync, openSync, readSync, statSync } from 'node:fs';
 
 import type { EngineCliUpdatePhase, EngineCliUpdatePlan, EngineId } from '@shared/types';
+import { sanitizeEngineUpdateRegistry } from '@shared/engineDefaults';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { npmLaunch, npmRegistry, selfSpawnEnv } from './cliUpdateDiscovery';
@@ -382,7 +383,8 @@ export function spawnNpmInstall(
   plan: NpmUpdatePlan,
   target = npmInstallTarget(enginePlugin(plan.engine)?.cliSpec, plan.to),
 ): Promise<NpmInstallRun> {
-  const registry = npmRegistry();
+  const overrideRegistry = sanitizeEngineUpdateRegistry(plan.registry);
+  const registry = overrideRegistry || npmRegistry();
   const isOfficialRegistry = registry === 'https://registry.npmjs.org';
   const spec = enginePlugin(plan.engine)?.cliSpec;
   const args = [
@@ -391,6 +393,7 @@ export function spawnNpmInstall(
     '--prefix',
     plan.prefix,
     `--allow-scripts=${npmAllowScripts(plan.package, spec)}`,
+    ...(overrideRegistry ? [`--registry=${overrideRegistry}`] : []),
     `${plan.package}@${target}`,
   ];
   const launch = npmLaunch(args, plan.prefix);
