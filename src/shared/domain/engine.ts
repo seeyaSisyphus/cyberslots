@@ -702,6 +702,8 @@ export interface OmpQuotaWindow {
 export interface OmpAccountQuota {
   /** Antigravity 账号槽位号（供用法卡片显示刷新态或单槽重查）。 */
   slot?: number;
+  /** 多账号池且主标题已被邮箱占用时下发（如「账号 1」/「Account 1」）；无邮箱或单账号平台省略。 */
+  slotLabel?: string;
   label?: string;
   /** 账号 email；undefined = 接口未返回 */
   email?: string;

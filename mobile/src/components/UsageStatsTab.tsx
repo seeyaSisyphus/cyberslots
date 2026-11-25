@@ -708,7 +708,7 @@ export default function UsageStatsTab(): JSX.Element {
                 >
                   {antigravityQuota.accounts.map((account, i) => (
                     <OmpAccountRow
-                      key={account.label ?? account.email ?? i}
+                      key={account.slot ?? account.label ?? account.email ?? i}
                       account={account}
                       lang={lang}
                       refreshingSlot={antigravityRefreshingSlot}
@@ -833,6 +833,33 @@ function mobileWindowLabel(w: OmpQuotaWindow, lang: string): string {
   return w.windowLabel || w.windowId;
 }
 
+/** 移动端账号额度行头：多账号且有邮箱时在左侧前置 `shrink-0` 槽位微角标。 */
+function MobileOmpAccountTitle({
+  slotLabel,
+  title,
+}: {
+  slotLabel?: string;
+  title?: string;
+}): JSX.Element {
+  const titleNode = (
+    <span className="min-w-0 truncate text-[12.5px] font-semibold leading-snug" style={{ color: 'var(--ink)' }}>
+      {title ?? '—'}
+    </span>
+  );
+  if (!slotLabel) return titleNode;
+  return (
+    <div className="flex min-w-0 items-center gap-1.5">
+      <span
+        data-account-slot
+        className="shrink-0 rounded-md border border-line/60 bg-bg-panel px-1.5 py-0.5 text-[10.5px] font-medium leading-[14px] text-ink-soft tabular-nums"
+      >
+        {slotLabel}
+      </span>
+      {titleNode}
+    </div>
+  );
+}
+
 export function OmpAccountRow({
   account,
   lang,
@@ -853,9 +880,9 @@ export function OmpAccountRow({
   if (account.pending) {
     return (
       <div className="px-3 py-3 text-[11.5px]" style={{ background: 'var(--bg-input)' }}>
-        {title && (
+        {(title || account.slotLabel) && (
           <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="truncate text-[12.5px] font-semibold" style={{ color: 'var(--ink)' }}>{title}</span>
+            <MobileOmpAccountTitle slotLabel={account.slotLabel} title={title} />
           </div>
         )}
         <div className="flex items-center gap-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
@@ -884,11 +911,9 @@ export function OmpAccountRow({
 
   return (
     <div className="px-3 py-3 text-[11.5px]" style={{ background: 'var(--bg-input)' }}>
-      {(title || account.stale || canRefreshSlot || statusColor) && (
+      {(title || account.slotLabel || account.stale || canRefreshSlot || statusColor) && (
         <div className="mb-2.5 flex items-center justify-between gap-2">
-          <span className="min-w-0 truncate text-[12.5px] font-semibold leading-snug" style={{ color: 'var(--ink)' }}>
-            {title ?? '—'}
-          </span>
+          <MobileOmpAccountTitle slotLabel={account.slotLabel} title={title} />
           <div className="flex shrink-0 items-center gap-1.5">
             {account.stale && account.queriedAt ? (
               <span data-account-stale className="text-[10px]" style={{ color: 'var(--ink-faint)' }}>

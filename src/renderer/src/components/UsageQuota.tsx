@@ -332,8 +332,37 @@ export function OmpQuotaRow({ data, roomy }: { data: OmpQuota; roomy?: boolean }
   );
 }
 
+/** 桌面端账号额度卡头：多账号且有邮箱时在左侧前置 `shrink-0` 槽位微角标，防长邮箱截断槽位号。 */
+function OmpAccountTitle({
+  slotLabel,
+  title,
+}: {
+  slotLabel?: string;
+  title?: string;
+}): JSX.Element {
+  const titleNode = (
+    <Tip content={title} side="bottom" align="start" onlyOverflow disabled={!title}>
+      <div className="min-w-0 truncate text-[12px] font-semibold text-ink">
+        {title ?? '—'}
+      </div>
+    </Tip>
+  );
+  if (!slotLabel) return titleNode;
+  return (
+    <div className="flex min-w-0 items-center gap-1.5">
+      <span
+        data-account-slot
+        className="shrink-0 rounded-md border border-line/60 bg-bg-panel px-1.5 py-0.5 text-[10.5px] font-medium leading-[14px] text-ink-soft tabular-nums"
+      >
+        {slotLabel}
+      </span>
+      {titleNode}
+    </div>
+  );
+}
+
 /** omp / Antigravity 账号卡片网格（大窗专用）：方案 A 3 列卡片 + 卡内水位胶囊与右对齐网格。
- *  标题优先 `label`（如邮箱或槽位名），缺省回落 email；
+ *  标题优先 `label`（如邮箱或槽位名），缺省回落 email；多账号且有邮箱时前置 `slotLabel` 微角标；
  *  右侧三列贴卡右边缘对齐（时间窗 / 百分比 / 恢复倒计时），去进度条与外框徽标；
  *  左侧水位胶囊统一按通道 `min(5h, 7d)` 绘制，跨双窗口时垂直居中，悬停展示完整通道名。 */
 export function OmpAccountsGrid({
@@ -364,9 +393,9 @@ export function OmpAccountsGrid({
         const isRefreshingSlot = account.refreshing === true || (account.slot !== undefined && refreshingSlot === account.slot);
         if (account.pending) {
           return (
-            <div key={title ?? i} className="flex flex-col rounded-xl border border-line bg-bg p-3">
+            <div key={account.slot ?? title ?? i} className="flex flex-col rounded-xl border border-line bg-bg p-3">
               <div className="mb-2 flex items-center justify-between gap-2">
-                <div className="min-w-0 truncate text-[12px] font-semibold text-ink">{title ?? '—'}</div>
+                <OmpAccountTitle slotLabel={account.slotLabel} title={title} />
               </div>
               <div className="flex flex-1 items-center gap-2 rounded-lg bg-bg-panel/80 px-3 py-2.5 text-[11px] text-ink-faint">
                 <BrandSpinner size={12} color="var(--accent)" />
@@ -391,7 +420,7 @@ export function OmpAccountsGrid({
 
         return (
           <div
-            key={title ?? i}
+            key={account.slot ?? title ?? i}
             className={`flex flex-col rounded-xl border p-3 transition-colors ${
               account.stale
                 ? 'border-line/80 bg-bg/90'
@@ -401,11 +430,7 @@ export function OmpAccountsGrid({
             }`}
           >
             <div className="mb-2.5 flex items-center justify-between gap-2">
-              <Tip content={title} side="bottom" align="start" onlyOverflow>
-                <div className="min-w-0 truncate text-[12px] font-semibold text-ink">
-                  {title ?? '—'}
-                </div>
-              </Tip>
+              <OmpAccountTitle slotLabel={account.slotLabel} title={title} />
               <div className="flex shrink-0 items-center gap-1.5">
                 {account.stale && account.queriedAt ? (
                   <Tip content={t('antigravityQuotaStaleHint')} side="top">

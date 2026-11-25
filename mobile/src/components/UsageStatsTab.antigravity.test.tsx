@@ -124,9 +124,10 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     await renderTab();
 
     const text = host.textContent ?? '';
-    // 账号标题来自投影的 label（「账号 N」），且没有 quota 的账号 2 不出卡。
+    // 账号标题来自投影的 label（「账号 N」），无邮箱时不重复渲染槽位角标，没有 quota 的账号 2 不出卡。
     expect(text).toContain('账号 1');
     expect(text).not.toContain('账号 2');
+    expect(host.querySelectorAll('[data-account-slot]')).toHaveLength(0);
     expect(text).toContain('Antigravity');
 
     // 双通道短名称：Claude / Gemini（不再堆叠冗余后缀），且每通道带 min(5h, 7d) 水位图。
@@ -226,10 +227,15 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
 
     await renderTab();
 
-    // 首屏瞬间 3 个账号全部在位：1 号先显旧读数，2/3 号先出「额度查询中…」
+    // 首屏瞬间 3 个账号全部在位：均前置槽位微角标，1 号先显旧读数，2/3 号先出「额度查询中…」
     expect(host.textContent).toContain('a1@example.com');
     expect(host.textContent).toContain('a2@example.com');
     expect(host.textContent).toContain('a3@example.com');
+    expect([...host.querySelectorAll('[data-account-slot]')].map((el) => el.textContent)).toEqual([
+      '账号 1',
+      '账号 2',
+      '账号 3',
+    ]);
     expect(host.textContent).toContain('72%');
     expect(host.textContent).toContain('额度查询中');
 
@@ -427,6 +433,30 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(host.textContent).toContain('默认账号');
     expect(host.textContent).not.toContain('账号 1');
     expect(host.textContent).not.toContain('hidden slot error');
+    expect(host.querySelectorAll('[data-account-slot]')).toHaveLength(0);
+  });
+
+  it('单账号平台有邮箱时只显示邮箱，不显示「账号 1」或「默认账号」槽位角标', async () => {
+    const pool = accountPool();
+    const singleWithEmail: AntigravityAccountPoolSnapshot = {
+      ...pool,
+      multiAccountSupported: false,
+      accounts: [{ ...pool.accounts[0]!, email: 'win@example.com' }],
+    };
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return EMPTY_STATS;
+      if (method === 'usage.providerQuota') return [];
+      if (method === 'usage.ompQuota') return { ok: false, accounts: [], queriedAt: Date.now() };
+      if (method === 'antigravity.accounts') return singleWithEmail;
+      return null;
+    });
+
+    await renderTab();
+
+    expect(host.textContent).toContain('win@example.com');
+    expect(host.textContent).not.toContain('账号 1');
+    expect(host.textContent).not.toContain('默认账号');
+    expect(host.querySelectorAll('[data-account-slot]')).toHaveLength(0);
   });
 
   it('去进度条与去胶囊框：右对齐共享网格（1fr 左栏 + 右侧数据列）+ 按通道 min 水位图与状态圆点语义', async () => {
@@ -541,7 +571,9 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     });
 
     const text = host.textContent ?? '';
+    expect(text).toContain('Account 8');
     expect(text).toContain('merged@example.com');
+    expect(host.querySelector('[data-account-slot]')?.textContent).toBe('Account 8');
     expect(text).toContain('Claude');
     expect(text).toContain('Gemini');
     expect(text).not.toContain('Argon');

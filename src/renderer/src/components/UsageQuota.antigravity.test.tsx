@@ -168,7 +168,9 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
     await flush();
 
     const text = container.textContent ?? '';
+    expect(text).toContain('Account 8');
     expect(text).toContain('merged@example.com');
+    expect(container.querySelector('[data-account-slot]')?.textContent).toBe('Account 8');
     expect(text).toContain('Claude');
     expect(text).toContain('Gemini');
     expect(text).not.toContain('Argon');
@@ -182,6 +184,77 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
       { level: '100', tone: 'ok' },
       { level: '28', tone: 'warn' },
     ]);
+  });
+
+  it('多账号有邮箱时在卡头左侧前置 shrink-0 槽位徽标（含 pending 态）；无邮箱与单账号平台不重复显示', async () => {
+    const now = Date.now();
+    const multiPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: now,
+      multiAccountSupported: true,
+      refreshing: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 'alice.long@example.com',
+          quota: { queriedAt: now, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.8 }] },
+        },
+        {
+          slot: 2,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          quota: { queriedAt: now, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.6 }] },
+        },
+        {
+          slot: 3,
+          isolated: true,
+          configured: true,
+          status: 'unknown',
+          email: 'pending3@example.com',
+        },
+      ],
+    };
+    const multiQuota = antigravityAccountPoolToOmpQuota(multiPool, { slotLabel: (s) => `账号 ${s}`, now });
+    const m1 = mount();
+    await act(async () => m1.root.render(<OmpAccountsGrid data={multiQuota} />));
+    await flush();
+
+    const slotBadges = [...m1.container.querySelectorAll('[data-account-slot]')];
+    expect(slotBadges.map((el) => el.textContent)).toEqual(['账号 1', '账号 3']);
+    expect(slotBadges.every((el) => el.className.includes('shrink-0') && el.className.includes('rounded-md'))).toBe(true);
+    expect(m1.container.textContent).toContain('alice.long@example.com');
+    expect(m1.container.textContent).toContain('账号 2');
+    expect(m1.container.textContent).toContain('pending3@example.com');
+    // 无邮箱的账号 2 只出现一次标题文本，不额外叠加徽标
+    expect(m1.container.textContent?.match(/账号 2/g)).toHaveLength(1);
+
+    const singlePool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: now,
+      multiAccountSupported: false,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 'single@example.com',
+          quota: { queriedAt: now, windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }] },
+        },
+      ],
+    };
+    const singleQuota = antigravityAccountPoolToOmpQuota(singlePool, { slotLabel: () => '默认账号', now });
+    const m2 = mount();
+    await act(async () => m2.root.render(<OmpAccountsGrid data={singleQuota} />));
+    await flush();
+    expect(m2.container.textContent).toContain('single@example.com');
+    expect(m2.container.textContent).not.toContain('账号 1');
+    expect(m2.container.textContent).not.toContain('默认账号');
+    expect(m2.container.querySelectorAll('[data-account-slot]')).toHaveLength(0);
   });
 });
 

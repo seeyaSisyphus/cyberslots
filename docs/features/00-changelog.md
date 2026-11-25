@@ -1,5 +1,14 @@
 # 更新记录
 
+> 🆕 **2026-11-26 追加（用量统计 Antigravity 多账号额度卡并列显示槽位号 —— 共享投影 `slotLabel` 单点裁决 · 双端卡头前置微角标 + 邮箱独立截断 · 无邮箱与单账号平台不重复，详见 [index.md](index.md) 同日条目与 [04-features/04-16-usage-stats.md](04-features/04-16-usage-stats.md) 的同名小节）**：用户提问「用量统计里 antigravity 各个账号也想要显示槽位号，怎么设计」，并选定卡头同行方案（左侧槽位微角标 + 右侧截断邮箱）。
+> - **① 判据：功能设计遗漏补齐** —— 账号额度卡的标题只用一个 `label` 字段承载两种身份（`email ?? 槽位名`），已登录账号在卡上只剩邮箱，看余额时无法把卡对回切号菜单／设置页的「账号 N」；槽位号与邮箱是两条正交信息，压进同一字段必有一头丢失。
+> - **② 投影侧** —— `OmpAccountQuota` 新增 `slotLabel?: string`；`antigravityAccountPoolToOmpQuota` 仅当「多账号池 + 非空邮箱（`trim()`）」时给 `pending` 与正常条目同时注入 `slotLabel`（取双端已有本地化回调，零新增 i18n 键）；`label` 语义不变，无邮箱不入（避免「账号 2 · 账号 2」）、单账号平台不入（不凭空造「账号 1」）。
+> - **③ 双端渲染** —— 桌面 `OmpAccountsGrid` 与手机 `OmpAccountRow` 各自抽出一个卡头 helper：`slotLabel` 存在时左侧 `shrink-0 rounded-md … tabular-nums` 微角标（`data-account-slot`，循契约 43 的微角标尺度），邮箱在右侧独立 `truncate`（桌面包 `Tip(onlyOverflow)`），长邮箱只截邮箱、角标不被挤没；`pending` 占位卡与正常卡同构，刷出额度时卡头不跳变；列表 `key` 优先取 `account.slot`。
+> - **④ 验证与待实测** —— `npm run typecheck` 四段 exit 0、`npm run lint` 124 ≤ 131、`scope-guard` 改动面通过；定向 7 文件 **184 例全绿**（含两端 `[data-account-slot]` 文案与 `shrink-0` 类名锚点、空白邮箱与单账号平台不下发、`pending` 同出、无邮箱时「账号 N」全卡只出现一次）；按契约 417 **未跑全量**。**待用户实测**：多账号环境双端用量页已登录账号卡头显示 `[账号 N]` + 邮箱，长邮箱只截邮箱；单账号平台只显示邮箱或「默认账号」。
+> - **行为口诀**：**「槽位号是身份、不是标题 —— 有邮箱也要并列前置，没邮箱绝不重复；单账号平台不编假槽位」**。
+>
+> 最后更新：2026-11-26（**用量统计 Antigravity 多账号额度卡并列显示槽位号** —— `slotLabel` 由共享投影单点裁决，桌面 `OmpAccountsGrid` 与手机 `OmpAccountRow` 同构前置 `shrink-0` 微角标 + 邮箱独立截断，`pending` 与正常态同构；typecheck 四段 exit 0、lint 124 ≤ 131、定向 7 文件 184 例全绿，按契约 417 未跑全量，双端真机展示待用户实测）
+
 > 🆕 **2026-11-26 追加（引擎 CLI 更新源可配置 —— 独立 npm registry 设置 · 单一消毒入口 · 缓存键按源隔离 · 检查/安装/回滚同源 · `ahead` 说清「镜像未同步」· 标题栏按需弹窗，详见 [index.md](index.md) 同日条目与 [04-features/04-12-engine-layer.md](04-features/04-12-engine-layer.md) 的同名小节）**：用户报设置 → 引擎里三个 npm 形态引擎绿色「领先 latest」，实际是本机版本高于内网镜像的 `latest`（镜像未同步：`0.38.0` / `0.166.0` / `2.2.7` vs 官方 `2.7.3` / `0.172.0` / `2.4.1`），有用新版却既看不到也不会去升，而用户没有任何可行的手动改法。
 > - **① 判据：功能设计遗漏（两条）** —— ⓐ 「对引擎更新生效的源」被规划成不可配置的常量：认证与 registry 都复用 npmrc 是对的，但 `--registry` 只能由命令行给，界面无入口（改全局 registry 会连带影响装依赖与其他工具）；ⓑ 「源落后」被压进同一根状态轴：`current > latest` 一律判 `ahead` 并配绿标，而 `ahead` 现实中几乎只由陈旧镜像产生 —— 「有新版」被绿标藏起来，行内又不透出实际用到的源，分不清官方源与内网镜像（与 2026-11-25「更新检查失败显成未检测到」同类误读）。
 > - **② 配置与消毒** —— `AppSettings.engineUpdateRegistry?`（默认 `''` = 逐字跟随 npm / npmrc，argv 不出现 `--registry`）；`@shared/engineDefaults` 新增 `sanitizeEngineUpdateRegistry`（只收 `http(s)://`、剥尾斜杠、拒空白 / 引号 / shell 元字符 / 控制字符 / userinfo / query / hash，非法收敛 `''`）与 `registryHost`；`SettingsStore.migrate`（经 `sanitizeCliSettings`）与 `set` 共用同一函数 —— 手编 `settings.json` 的串不可能直达 argv（参数注入面）。

@@ -138,6 +138,7 @@ describe('antigravityAccountPoolToOmpQuota', () => {
     expect(quota.accounts).toHaveLength(1);
     const account = quota.accounts[0]!;
     expect(account.label).toBe('账号 1');
+    expect(account.slotLabel).toBeUndefined();
     expect(account.email).toBeUndefined();
     expect(account.windows.map((w) => [w.channel, w.family, w.windowId])).toEqual([
       ['claude', 'claude', '5h'],
@@ -166,8 +167,8 @@ describe('antigravityAccountPoolToOmpQuota', () => {
     expect(empty).toEqual({ ok: true, accounts: [], queriedAt: 5 });
   });
 
-  it('已登录账号优先用邮箱作为额度卡标题', () => {
-    const quota = antigravityAccountPoolToOmpQuota({
+  it('已登录账号优先用邮箱作为额度卡标题，仅多账号池且有邮箱时附带 slotLabel', () => {
+    const singleImplicit = antigravityAccountPoolToOmpQuota({
       activeSlot: 1,
       queriedAt: 5,
       accounts: [{
@@ -178,7 +179,34 @@ describe('antigravityAccountPoolToOmpQuota', () => {
         quota: { queriedAt: 5, windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.5 }] },
       }],
     }, { now: 5 });
-    expect(quota.accounts[0]?.label).toBe('account1@example.com');
+    expect(singleImplicit.accounts[0]?.label).toBe('account1@example.com');
+    expect(singleImplicit.accounts[0]?.slotLabel).toBeUndefined();
+
+    const multi = antigravityAccountPoolToOmpQuota({
+      activeSlot: 1,
+      queriedAt: 5,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          status: 'ready',
+          email: 'account1@example.com',
+          quota: { queriedAt: 5, windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.5 }] },
+        },
+        {
+          slot: 2,
+          isolated: true,
+          status: 'ready',
+          email: '   ',
+          quota: { queriedAt: 5, windows: [{ channel: 'gemini', window: 'weekly', remainingFraction: 0.8 }] },
+        },
+      ],
+    }, { slotLabel: (slot) => `账号 ${slot}`, now: 5 });
+    expect(multi.accounts[0]).toMatchObject({ slot: 1, slotLabel: '账号 1', label: 'account1@example.com' });
+    // 空白邮箱按缺失处理，标题回落槽位名且不重复下发 slotLabel
+    expect(multi.accounts[1]?.label).toBe('账号 2');
+    expect(multi.accounts[1]?.slotLabel).toBeUndefined();
   });
 
   it('已配置但额度未返回的槽（含旧读数超期但后台正在重刷的 ready 槽）统一投影为 pending 卡；非刷新结束或已失败的槽不伪装查询中', () => {
@@ -198,7 +226,7 @@ describe('antigravityAccountPoolToOmpQuota', () => {
     }, { slotLabel: (slot) => `账号 ${slot}`, now: 5 });
     expect(quota.accounts).toEqual([
       { slot: 1, label: '账号 1', windows: [], pending: true },
-      { slot: 2, label: 'slot2@example.com', windows: [], pending: true },
+      { slot: 2, slotLabel: '账号 2', label: 'slot2@example.com', windows: [], pending: true },
     ]);
 
     // refreshing 明确收尾后不再挂出无止境的「查询中」占位卡
@@ -238,6 +266,7 @@ describe('antigravityAccountPoolToOmpQuota', () => {
       ],
     }, { now: 5 });
     expect(quota.accounts.map((a) => a.label)).toEqual(['win@example.com']);
+    expect(quota.accounts[0]?.slotLabel).toBeUndefined();
   });
 });
 
@@ -1194,6 +1223,7 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
     expect(projected.accounts).toEqual([
       {
         slot: 1,
+        slotLabel: '账号 1',
         label: 'fresh@example.com',
         queriedAt: NOW - 60_000,
         windows: [
@@ -1210,6 +1240,7 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
       },
       {
         slot: 2,
+        slotLabel: '账号 2',
         label: 'stale@example.com',
         refreshing: true,
         queriedAt: STALE_AT,

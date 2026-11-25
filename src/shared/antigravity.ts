@@ -410,7 +410,7 @@ export function antigravityDisplayQuota(
  *
  * 通道映射：thirdParty → claude（展示名「Claude / GPT」）、gemini → gemini。
  * 仅保留有真实 `/usage` 数据的账号；不读取凭据，
- * 也不把槽位名塞进 email（由 `label` 承载）。
+ * 也不把槽位名塞进 email（主标题优先邮箱并在多账号池附带 `slotLabel`）。
  */
 export function antigravityAccountPoolToOmpQuota(
   snapshot: AntigravityAccountPoolSnapshot,
@@ -420,11 +420,16 @@ export function antigravityAccountPoolToOmpQuota(
   const accounts: OmpAccountQuota[] = [];
   const now = options.now ?? Date.now();
   const hasExplicitSlots = Array.isArray(snapshot.refreshingSlots);
+  const multiAccount = antigravityMultiAccountSupported(snapshot);
   for (const account of antigravityVisibleAccounts(snapshot)) {
     // 明确未配置的槽不投影（防止删号后残留的额度缓存继续出现在用量页）。
     if (account.configured === false) continue;
     const slotRefreshing =
       snapshot.refreshing === true && (!hasExplicitSlots || snapshot.refreshingSlots!.includes(account.slot));
+    const email = account.email?.trim() || undefined;
+    const resolvedSlotLabel = options.slotLabel?.(account.slot) ?? `Account ${account.slot}`;
+    const slotLabel = multiAccount && email ? resolvedSlotLabel : undefined;
+    const label = email ?? resolvedSlotLabel;
     const display = antigravityDisplayQuota(account, now);
     const windows = display?.quota.windows;
     if (!windows || windows.length === 0) {
@@ -440,7 +445,8 @@ export function antigravityAccountPoolToOmpQuota(
       if (account.configured === true && !account.login && pendingStatus) {
         accounts.push({
           slot: account.slot,
-          label: account.email ?? options.slotLabel?.(account.slot) ?? `Account ${account.slot}`,
+          ...(slotLabel ? { slotLabel } : {}),
+          label,
           windows: [],
           pending: true,
           ...(hasExplicitSlots && slotRefreshing ? { refreshing: true } : {}),
@@ -470,7 +476,8 @@ export function antigravityAccountPoolToOmpQuota(
       .map((entry) => entry.window);
     accounts.push({
       slot: account.slot,
-      label: account.email ?? options.slotLabel?.(account.slot) ?? `Account ${account.slot}`,
+      ...(slotLabel ? { slotLabel } : {}),
+      label,
       windows: projected,
       ...(hasExplicitSlots && slotRefreshing ? { refreshing: true } : {}),
       ...(display!.quota.queriedAt > 0 ? { queriedAt: display!.quota.queriedAt } : {}),
