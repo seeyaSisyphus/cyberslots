@@ -151,6 +151,28 @@ describe('turnRetry 结构化错误码语义（契约 496）', () => {
     ).toMatchObject({ retryable: false, reason: 'not-retryable' });
   });
 
+  it('Codex 0.172.0+ 费用/预算/超窗/拒绝结构化 CodexErrorInfo 走终态码不重试（即使提示词泛化且不含限额词）', () => {
+    for (const code of [
+      'apiKeySpendLimitExceeded',
+      'projectSpendLimitExceeded',
+      'organizationSpendLimitExceeded',
+      'sessionBudgetExceeded',
+      'usageLimitExceeded',
+      'contextWindowExceeded',
+      'tooManyDenials',
+      'inferenceHookDenied',
+    ]) {
+      expect(classifyTurnError('provider', 'Upstream request failed.', { code }), code).toMatchObject({
+        retryable: false,
+        reason: 'not-retryable',
+      });
+    }
+    // 对照：Codex 瞬时容量/限流错误仍保持可重试，不因白名单误伤。
+    for (const code of ['rateLimitExceeded', 'serverOverloaded', 'flexUnavailable', 'policyCapacityUnavailable']) {
+      expect(classifyTurnError('provider', 'Upstream temporary failure.', { code }).retryable, code).toBe(true);
+    }
+  });
+
   it('显式 transient:false 与 quotaExhausted 仍压过码白名单', () => {
     expect(
       classifyTurnError('provider', '', { code: 'policyCapacityUnavailable', transient: false }).retryable,

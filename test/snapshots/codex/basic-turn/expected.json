@@ -44,7 +44,7 @@
       "type": "system.notice"
     },
     {
-      "text": "<text:length=2><text:length=5><text:length=7><text:length=8><text:length=2><text:length=3><text:length=3><text:length=3><text:length=6><text:length=1>",
+      "text": "<text:length=2><text:length=5><text:length=7><text:length=8><text:length=2><text:length=3><text:length=3><text:length=1><text:length=3><text:length=6><text:length=1>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -56,7 +56,7 @@
     {
       "size": 950000,
       "type": "usage.update",
-      "used": 13762
+      "used": 13679
     },
     {
       "backgroundPending": false,
@@ -65,12 +65,11 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 3200,
         "contextMax": 950000,
-        "contextUsed": 13762,
-        "inputTokens": 13748,
-        "outputTokens": 14,
-        "totalTokens": 13762
+        "contextUsed": 13679,
+        "inputTokens": 13664,
+        "outputTokens": 15,
+        "totalTokens": 13679
       }
     },
     {
@@ -86,7 +85,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=2><text:length=5><text:length=7><text:length=8><text:length=2><text:length=3><text:length=3><text:length=3><text:length=6><text:length=1>",
+      "text": "<text:length=2><text:length=5><text:length=7><text:length=8><text:length=2><text:length=3><text:length=3><text:length=1><text:length=3><text:length=6><text:length=1>",
       "turnId": 1
     },
     {
@@ -103,12 +102,11 @@
       "turnId": 1,
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 3200,
         "contextMax": 950000,
-        "contextUsed": 13762,
-        "inputTokens": 13748,
-        "outputTokens": 14,
-        "totalTokens": 13762
+        "contextUsed": 13679,
+        "inputTokens": 13664,
+        "outputTokens": 15,
+        "totalTokens": 13679
       }
     }
   ],
@@ -120,7 +118,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=2><text:length=5><text:length=7><text:length=8><text:length=2><text:length=3><text:length=3><text:length=3><text:length=6><text:length=1>",
+      "text": "<text:length=2><text:length=5><text:length=7><text:length=8><text:length=2><text:length=3><text:length=3><text:length=1><text:length=3><text:length=6><text:length=1>",
       "turnId": 1
     },
     {
@@ -191,7 +189,7 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 34,
+        "proc:in": 35,
         "proc:out": 4
       },
       "in": {
@@ -199,7 +197,7 @@
         "item/agentMessage/delta": 3,
         "item/completed": 3,
         "item/reasoning/summaryPartAdded": 1,
-        "item/reasoning/summaryTextDelta": 10,
+        "item/reasoning/summaryTextDelta": 11,
         "item/started": 3,
         "remoteControl/status/changed": 1,
         "result": 3,
@@ -218,10 +216,10 @@
         "thread/start": 1,
         "turn/start": 1
       },
-      "total": 38
+      "total": 39
     },
     "replayed": {
-      "frames": 34,
+      "frames": 35,
       "unmatched": []
     }
   }

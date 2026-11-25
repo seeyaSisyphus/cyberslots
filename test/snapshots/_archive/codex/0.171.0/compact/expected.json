@@ -2,10 +2,10 @@
   "eventTypes": [
     "session.status",
     "background.status",
+    "system.notice",
     "models.update",
     "modes.update",
     "turn.started",
-    "system.notice",
     "thinking.delta",
     "text.delta",
     "usage.update",
@@ -19,6 +19,9 @@
     },
     {
       "type": "background.status"
+    },
+    {
+      "type": "system.notice"
     },
     {
       "current": "wb/g:deepseek-flash",
@@ -42,10 +45,7 @@
       "type": "session.status"
     },
     {
-      "type": "system.notice"
-    },
-    {
-      "text": "<text:length=2><text:length=5><text:length=5><text:length=8><text:length=8><text:length=2><text:length=3><text:length=5><text:length=3><text:length=2><text:length=1><text:length=3><text:length=6><text:length=1>",
+      "text": "<text:length=2><text:length=5><text:length=7><text:length=8><text:length=2><text:length=3><text:length=5><text:length=3><text:length=2><text:length=3><text:length=6><text:length=1>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -57,7 +57,7 @@
     {
       "size": 950000,
       "type": "usage.update",
-      "used": 13770
+      "used": 13759
     },
     {
       "backgroundPending": false,
@@ -68,10 +68,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 3200,
         "contextMax": 950000,
-        "contextUsed": 13770,
-        "inputTokens": 13750,
-        "outputTokens": 20,
-        "totalTokens": 13770
+        "contextUsed": 13759,
+        "inputTokens": 13741,
+        "outputTokens": 18,
+        "totalTokens": 13759
       }
     },
     {
@@ -95,17 +95,17 @@
     {
       "size": 950000,
       "type": "usage.update",
-      "used": 13770
+      "used": 13759
     },
     {
       "size": 950000,
       "type": "usage.update",
-      "used": 9268
+      "used": 9234
     },
     {
       "size": 950000,
       "type": "usage.update",
-      "used": 8732
+      "used": 8721
     },
     {
       "status": "completed",
@@ -122,10 +122,10 @@
         "apiCalls": 3,
         "cachedInputTokens": 3968,
         "contextMax": 950000,
-        "contextUsed": 13770,
-        "inputTokens": 8771,
-        "outputTokens": 497,
-        "totalTokens": 9268
+        "contextUsed": 13759,
+        "inputTokens": 8762,
+        "outputTokens": 472,
+        "totalTokens": 9234
       }
     },
     {
@@ -141,7 +141,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=2><text:length=5><text:length=5><text:length=8><text:length=8><text:length=2><text:length=3><text:length=5><text:length=3><text:length=2><text:length=1><text:length=3><text:length=6><text:length=1>",
+      "text": "<text:length=2><text:length=5><text:length=7><text:length=8><text:length=2><text:length=3><text:length=5><text:length=3><text:length=2><text:length=3><text:length=6><text:length=1>",
       "turnId": 1
     },
     {
@@ -160,10 +160,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 3200,
         "contextMax": 950000,
-        "contextUsed": 13770,
-        "inputTokens": 13750,
-        "outputTokens": 20,
-        "totalTokens": 13770
+        "contextUsed": 13759,
+        "inputTokens": 13741,
+        "outputTokens": 18,
+        "totalTokens": 13759
       }
     },
     {
@@ -181,7 +181,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=2><text:length=5><text:length=5><text:length=8><text:length=8><text:length=2><text:length=3><text:length=5><text:length=3><text:length=2><text:length=1><text:length=3><text:length=6><text:length=1>",
+      "text": "<text:length=2><text:length=5><text:length=7><text:length=8><text:length=2><text:length=3><text:length=5><text:length=3><text:length=2><text:length=3><text:length=6><text:length=1>",
       "turnId": 1
     },
     {
@@ -265,7 +265,7 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 53,
+        "proc:in": 51,
         "proc:out": 5
       },
       "in": {
@@ -273,7 +273,7 @@
         "item/agentMessage/delta": 5,
         "item/completed": 4,
         "item/reasoning/summaryPartAdded": 1,
-        "item/reasoning/summaryTextDelta": 14,
+        "item/reasoning/summaryTextDelta": 12,
         "item/started": 4,
         "remoteControl/status/changed": 1,
         "result": 4,
@@ -293,10 +293,10 @@
         "thread/start": 1,
         "turn/start": 1
       },
-      "total": 58
+      "total": 56
     },
     "replayed": {
-      "frames": 53,
+      "frames": 51,
       "unmatched": []
     }
   }

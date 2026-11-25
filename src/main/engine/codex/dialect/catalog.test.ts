@@ -12,6 +12,8 @@ import {
 describe('codex dialect catalog and unified inbound decoder', () => {
   it('owns ignored/handled catalogs and decodes server requests cleanly', () => {
     expect(CODEX_NOTIFICATION_CATALOG.isIgnored('thread/status/changed')).toBe(true);
+    expect(CODEX_NOTIFICATION_CATALOG.isIgnored('item/commandExecution/outputDelta')).toBe(true);
+    expect(CODEX_NOTIFICATION_CATALOG.isIgnored('item/fileChange/outputDelta')).toBe(true);
     expect(CODEX_ITEM_CATALOG.isIgnored('reasoning')).toBe(true);
     expect(CODEX_SERVER_REQUEST_CATALOG.isHandled('item/tool/requestUserInput')).toBe(true);
     expect(CODEX_SUBAGENT_EXTRA_HANDLED.has('thread/started')).toBe(true);

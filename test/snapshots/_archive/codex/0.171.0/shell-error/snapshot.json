@@ -4,7 +4,7 @@
   "protocolGen": "codex.appserver.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-20T02:47:22.798Z",
+  "recordedAt": "2026-11-20T03:29:50.429Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "codex.appServer",
   "driverType": "adapter",

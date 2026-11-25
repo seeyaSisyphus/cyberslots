@@ -50,6 +50,16 @@ const TERMINAL_ERROR_CODES = new Set([
   'antigravity-model-unavailable',
   // 内容安全审核拒绝（如 dsh v0.2.2-rc.3+ 上游停止码 CONTENT_REFUSED），同一请求重试只会重复拒答。
   'content_refused',
+  // Codex 0.172.0+ CodexErrorInfo 费用/预算/额度上限、上下文超窗与策略拒绝均属不可靠「继续」自愈的终态码；
+  // 这些驼峰枚举值不含空格/下划线，纯文本正则无法命中 quota / usage limit / context_length_exceeded。
+  'apikeyspendlimitexceeded',
+  'projectspendlimitexceeded',
+  'organizationspendlimitexceeded',
+  'sessionbudgetexceeded',
+  'usagelimitexceeded',
+  'contextwindowexceeded',
+  'toomanydenials',
+  'inferencehookdenied',
 ]);
 
 export interface TurnErrorHints {

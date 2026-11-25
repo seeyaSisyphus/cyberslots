@@ -739,7 +739,7 @@
         "filesSha256": "87dfa7cfa7d4971ca0153b272765f6a73abe0eac37d466b2868f9e1e48af113d"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -1196,6 +1196,42 @@
         "gitHead": "66060f9048edf49b0bfb081289755a7d16c8e405",
         "dirty": true,
         "filesSha256": "8c714669ca785195cdaff1d8a8280e28414feef4557e764142fd3ddc9c6d1441"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "codex",
+      "version": "0.172.0",
+      "scenarios": [
+        "approval",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "d66aecd7d29ec583d4e72b723d9b098bc2ce5403d9833d83f69a8459612efccf",
+      "recordedAt": "2026-11-25T14:27:11.601Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: 已逐条核对 codex 0.171.0→0.172.0 上游 TS/JSON Schema 与 13 个正式场景真机 wire diff（unclassifiedFrames=[]）：(1) basic-turn / edit / question / question-multi / cancel / approval / shell / shell-error / subagent / plan / resume / compact / steer 在 in:proc:? 与 in:proc:thread/started 均仅新增 $.result.thread.daybreakProgramPropagationEnrolled / $.params.thread.daybreakProgramPropagationEnrolled（boolean，本端不消费）；(2) plan / resume / compact 偶发新增既有 ignored 目录通知 in:proc:skills/changed；(3) subagent 在 thread/list 响应（in:proc:?）返回已落盘子线程 $.result.data[] 与 $.result.backwardsCursor，且同时覆盖 subAgentActivity 与 collabAgentToolCall；(4) dialect/catalog.ts 已登记 item/commandExecution/outputDelta，turnRetry.ts 已补齐 CodexErrorInfo 费用/预算终态码。 (basic-turn:2, edit:2, question:2, question-multi:2, cancel:2, approval:2, shell:2, shell-error:2, subagent:54, plan:6, resume:6, compact:6, steer:2)",
+        "accepted-review: 已核对 13 场景 staging expected diff 与真实 CodexAdapter 回放（13/13 drive=ok）：cancel 为 CLEAN；approval / basic-turn / compact / edit / plan / question / question-multi / resume / shell / shell-error / steer / subagent 的变更均源自本轮模型产出差异（脱敏正文占位长度、usage.used 计数、question 动态键值、steer 的 clientUserMessageId、subagent 的 thread/list 结果）、models.update/modes.update/system.notice 或 thinking.delta/tool.upsert/usage.update 到达顺序重排及 skills/changed 已知通知，全部回合/工具/审批/提问/计划/续接/压缩/注入/子代理语义不变量正常。"
+      ],
+      "revision": {
+        "gitHead": "5765a47ef20e103f62f3dfeb61e644140c7baaef",
+        "dirty": true,
+        "filesSha256": "f8cbba0950db4a5f7a37262c8abc18e8537f723ad89d990e74de1cd9868ae070"
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
