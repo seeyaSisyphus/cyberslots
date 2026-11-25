@@ -17,7 +17,7 @@ import type { MainEnginePlugin } from './types';
  * `plugins`/`CodexAdapter` 的 K6 行为分叉（契约 521）。
  */
 export const DEFAULT_CODEX_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
+  kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative', steer: 'authoritative' },
   background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 0, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent'], scenarioLifecycle: 'subagent-intra-turn' },
   turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.codex, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true },
   usage: { accountingSource: 'delta', rawInputIncludesCache: true, foldSubagentIntoParent: true, allowApproxFallback: false, supportsNegativeResetDetection: true },
@@ -28,6 +28,7 @@ export const DEFAULT_CODEX_FALLBACK_PROFILE: ProtocolProfile = defineProtocolPro
   // 故必须为 true；否则 K6 忽略 step-back，旧卡仍是 pending，重开拿不到 reopened=true。
   question: { authority: 'tool-lifecycle', flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: true, clearFlowsOnSettleOpen: true },
   subagentCard: { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: false, defaultBackground: true },
+  steer: { ackMode: 'confirmable', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'protocol-ack', handoffTimeoutMs: 4_000 },
 });
 
 export const CODEX_PLUGIN: MainEnginePlugin<'codex'> = {

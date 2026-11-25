@@ -65,6 +65,16 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(keep[0]).toBe(tail);
   });
 
+  it('turn.started：dispatchOwnerIds 一次认领多条边界气泡，不碰其它 turnId', () => {
+    const messages = [user('u1', 0, '一'), user('u2', 0, '二'), user('u3', -1, '三'), user('u4', 4, '旧')];
+    const out = fold(messages, { type: 'turn.started', turnId: 2 }, {
+      ...ctx,
+      dispatchOwnerIds: ['u1', 'u2', 'u3', 'missing'],
+    });
+    expect(out.map((message) => message.turnId)).toEqual([2, 2, 2, 4]);
+    expect(messages.map((message) => message.turnId)).toEqual([0, 0, -1, 4]);
+  });
+
   it('user.echo：追加用户气泡，messageId 优先于生成 id', () => {
     const out = fold([], { type: 'user.echo', turnId: 1, text: 'hi', messageId: 'mid-1' }, ctx);
     expect(out[0]).toMatchObject({ kind: 'user', id: 'mid-1', turnId: 1, text: 'hi' });

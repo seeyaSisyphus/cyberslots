@@ -80,6 +80,23 @@ export class EngineInvariantMonitor {
     this.ledger.notePermissionAnswer(TEST_SESSION_ID, requestId, optionId, note);
   }
 
+  /** 登记已被引擎受理的 steer；生产与测试驱动共用同一 ledger。 */
+  noteSteerAccepted(
+    _sessionId: string,
+    messageId: string,
+    input: Parameters<TurnInvariantLedger['noteSteerAccepted']>[2] = {},
+  ): void {
+    this.ledger.noteSteerAccepted(TEST_SESSION_ID, messageId, input);
+  }
+
+  rollbackSteerAccepted(_sessionId: string, messageId: string): void {
+    this.ledger.rollbackSteerAccepted(TEST_SESSION_ID, messageId);
+  }
+
+  noteSteerEpoch(_sessionId: string, epoch: number): void {
+    this.ledger.noteSteerEpoch(TEST_SESSION_ID, epoch);
+  }
+
   /** 逐帧观测。seal/dispose 之后只报 `event.after-seal`，不再改台账。 */
   observe(event: EngineEvent): void {
     this.ledger.observe(TEST_SESSION_ID, event, this.engine);

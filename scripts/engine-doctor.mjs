@@ -52,8 +52,10 @@ import {
 } from './engine-evidence.mjs';
 import { buildReport, buildWireCensusDiff, formatMarkdown, readWireFrames } from './engine-wire-diff.mjs';
 import {
+  assessUnsupportedCapabilityRecheck,
   buildCoverage,
   buildNativeCapabilityGaps,
+  buildUnsupportedCapabilityAudit,
   checkCapabilityGapRatchet,
   coverageSummary,
 } from './engine-scenario-coverage.mjs';
@@ -353,6 +355,7 @@ export function parseArgs(argv) {
     promote: false,
     write: false,
     status: false,
+    capabilityAudit: false,
     acceptStructuralChange: undefined,
     acceptReview: undefined,
     incident: undefined,
@@ -417,6 +420,7 @@ export function parseArgs(argv) {
         .filter(Boolean);
     }
     else if (flag === '--status') args.status = true;
+    else if (flag === '--capability-audit') args.capabilityAudit = true;
     else if (flag === '--accept-structural-change') {
       const value = argv[++i];
       if (value === undefined || value.trim() === '' || value.startsWith('--')) {
@@ -1804,6 +1808,39 @@ export function runDoctor(args, io = {}) {
   if (negotiationNote !== null) {
     report.negotiationNotes = [negotiationNote];
   }
+  const baselineVersionFromSnapshots = (() => {
+    for (const item of scenarios) {
+      if (!item.baseline) continue;
+      const meta = readJson(join(item.baseline, 'snapshot.json'));
+      if (typeof meta?.engineVersion === 'string' && meta.engineVersion.trim() !== '') {
+        return meta.engineVersion.trim();
+      }
+    }
+    if (snapshotsRoot === SNAPSHOTS || io.ledgerPath !== undefined) {
+      const activeLedger = io.ledgerPath ? readJson(io.ledgerPath) : ledger;
+      const liveEntry = (activeLedger?.entries ?? []).find(
+        (entry) => entry?.engine === engine && (entry.evidenceStatus ?? 'live') === 'live',
+      );
+      if (typeof liveEntry?.version === 'string' && liveEntry.version.trim() !== '') {
+        return liveEntry.version.trim();
+      }
+    }
+    return undefined;
+  })();
+  const candidateVersionForAudit =
+    probedVersions.find((v) => v !== baselineVersionFromSnapshots) ?? probedVersions[0];
+  try {
+    report.unsupportedCapabilityRecheck = assessUnsupportedCapabilityRecheck({
+      engine,
+      fromVersion: baselineVersionFromSnapshots,
+      toVersion: candidateVersionForAudit,
+      censusDiff: report.censusDiff,
+      ...(io.protocolDiffAdded ? { protocolDiffAdded: io.protocolDiffAdded } : {}),
+      ...(io.unsupportedCapabilityAudit ? { audit: io.unsupportedCapabilityAudit } : {}),
+    });
+  } catch {
+    /* 合成测试引擎若不在真实 ENGINE_CAPABILITIES 表内则跳过只读能力复查 */
+  }
   if (snapshotsRoot === SNAPSHOTS || io.capabilityBaseline !== undefined) {
     const capGaps = buildNativeCapabilityGaps({ snapshotsRoot });
     report.nativeCapabilityGaps = capGaps;
@@ -2270,6 +2307,9 @@ export function formatDoctorMarkdown(report) {
       ...((ng.gaps ?? []).filter((g) => g.engine === report.engine).map((g) => `  - 缺口：\`${g.face}\`（mapped=${String(g.mappedScenario ?? 'none')}, reason=${g.reason}）`)),
     );
   }
+  if (report.unsupportedCapabilityRecheck !== undefined) {
+    lines.push(...formatUnsupportedCapabilityRecheckMarkdown(report.unsupportedCapabilityRecheck));
+  }
   lines.push(
     '',
     '## 下一步',
@@ -2279,6 +2319,113 @@ export function formatDoctorMarkdown(report) {
     '3. 再点一键升级（未认证版本会被 `uncertified` 闸拒绝）。',
   );
   return lines.join('\n');
+}
+
+/** 渲染四张单一真源「未支持/降级/豁免/不可录」只读复查清单（供 `--capability-audit` 与 `report.md` 共用）。 */
+export function formatCapabilityAuditMarkdown(audit, options = {}) {
+  const lines = [];
+  if (options.standalone === true) {
+    lines.push(`# 未支持/降级能力复查清单（S1b）— ${audit.engine}`, '');
+    if (options.baselineVersion) {
+      lines.push(`- 当前认证/live 基线版本：\`${options.baselineVersion}\``);
+    }
+  }
+  const c = audit.counts;
+  lines.push(
+    `- 汇总：\`ENGINE_CAPABILITIES\` unsupported=${c.unsupportedFaces} / emulated=${c.emulatedFaces} · ` +
+      `\`SUBAGENT_CARD_FIELDS\` unsupported=${c.unsupportedSubagentFields} · ` +
+      `\`ENGINE_PARITY\` waived=${c.waivedParityFaces} · ` +
+      `\`unrecordable\` 场景=${c.unrecordableScenarios}（共 ${c.total} 项）`,
+  );
+  if (audit.upstreamSource) {
+    const src = audit.upstreamSource;
+    lines.push('', '### 0. 上游变更核查来源');
+    if (src.kind === 'open-source') {
+      const rel = src.detectedRelPath ?? src.defaultRelPaths[0];
+      const statusText = src.detectedRelPath
+        ? `本机已检出：\`${src.detectedRelPath}\``
+        : `默认相对路径 \`${src.defaultRelPaths.join('` / `')}\` 未发现（可用 \`find .. -maxdepth 2 -name .git\` 定位本机 clone 仓库，或改看上游 Releases）`;
+      lines.push(
+        `- 类型：开源仓库 \`${src.repo}\`（${statusText}）`,
+        `- Tag 规范：\`${src.tagPattern}\`；重点核查目录：${src.focusPaths.map((p) => `\`${p}\``).join('、')}`,
+        `- 建议拉取与比对（先 \`git status\` 确认干净，禁改动上游仓）：\`git -C ${rel} fetch --tags --prune\`（干净时可 \`git -C ${rel} pull --ff-only\`）→ \`git -C ${rel} log --oneline <oldTag>..<newTag>\` 与 \`git -C ${rel} diff --stat <oldTag>..<newTag> -- ${src.focusPaths.join(' ')}\``,
+        ...(src.supportsProtocolDiff
+          ? [`- 结构化协议产物对比：\`npm run engine:protocol:diff -- --engine ${audit.engine} --from <oldTag> --to <newTag>\``]
+          : []),
+      );
+    } else {
+      lines.push(
+        `- 类型：非开源引擎 — 官方 Changelog：${src.changelogUrl}`,
+        `- 核查说明：${src.changelogNote}`,
+        `- 本机 CLI / 握手交叉核对：${src.cliProbes.join('；')}`,
+      );
+    }
+  }
+  if (audit.unsupportedFaces.length > 0) {
+    lines.push('', '### 1. `ENGINE_CAPABILITIES` — `unsupported`');
+    for (const item of audit.unsupportedFaces) {
+      lines.push(`- \`${item.face}\`：${item.reason}`);
+    }
+  }
+  if (audit.emulatedFaces.length > 0) {
+    lines.push('', '### 2. `ENGINE_CAPABILITIES` — `emulated`（降级实现，复查是否已原生化）');
+    for (const item of audit.emulatedFaces) {
+      lines.push(`- \`${item.face}\`：via ${item.via}`);
+    }
+  }
+  if (audit.unsupportedSubagentFields.length > 0) {
+    lines.push('', '### 3. `SUBAGENT_CARD_FIELDS` — `unsupported`');
+    for (const item of audit.unsupportedSubagentFields) {
+      lines.push(`- \`${item.field}\`：${item.reason}`);
+    }
+  }
+  if (audit.waivedParityFaces.length > 0) {
+    lines.push('', '### 4. `ENGINE_PARITY` — `waived`（注册/兜底面豁免）');
+    for (const item of audit.waivedParityFaces) {
+      lines.push(`- \`${item.face}\`：${item.reason}`);
+    }
+  }
+  if (audit.unrecordableScenarios.length > 0) {
+    lines.push('', '### 5. `engine-scenario-gaps.json` — `unrecordable`（此前机制不可录场景）');
+    for (const item of audit.unrecordableScenarios) {
+      lines.push(`- \`${item.scenario}\`：${item.reason}`);
+    }
+  }
+  lines.push(
+    '',
+    '- 复查处置：仍不支持 → 留证保现状；疑似解锁 → 升级 `Class-B`/`Class-C` 做最小原始帧探针；确认已原生支持 → 移交 `Class-C` 转 `engine-onboard`（若本期暂缓接入，须更新 `unsupported` 理由，禁止保留已失实的「上游无此能力」）。',
+  );
+  return lines;
+}
+
+/** 渲染 `report.md` 中的 S1b 未支持/降级能力复查提示块（`level === 'none'` 时静默省略）。 */
+export function formatUnsupportedCapabilityRecheckMarkdown(recheck) {
+  if (!recheck || recheck.level === 'none') return [];
+  const label =
+    recheck.level === 'required'
+      ? '**required（必须复查）**'
+      : '**recommended（提示按需复查）**';
+  const versionSpan =
+    recheck.versionJump?.from && recheck.versionJump?.to
+      ? `\`${recheck.versionJump.from}\` → \`${recheck.versionJump.to}\`（${recheck.versionJump.kind}）`
+      : '未知版本跨度';
+  const lines = [
+    '',
+    '## 未支持/降级能力复查清单（S1b）',
+    `- 触发级别：${label}`,
+    `- 版本变化：${versionSpan}`,
+    ...(recheck.reasons ?? []).map((r) => `- 触发依据：${r}`),
+  ];
+  if (recheck.level === 'required' && recheck.audit) {
+    lines.push(...formatCapabilityAuditMarkdown(recheck.audit, { standalone: false }));
+  } else if (recheck.audit) {
+    const c = recheck.audit.counts;
+    lines.push(
+      `- 待按需核对项：unsupported=${c.unsupportedFaces} / emulated=${c.emulatedFaces} / subagent=${c.unsupportedSubagentFields} / waived=${c.waivedParityFaces} / unrecordable=${c.unrecordableScenarios}`,
+      `- 查看完整清单：\`npm run engine:doctor -- --capability-audit --engine ${recheck.engine}\``,
+    );
+  }
+  return lines;
 }
 
 /**
@@ -4969,6 +5116,116 @@ function selftest() {
     rmSync(strictRoot, { recursive: true, force: true });
   }
 
+  // ---- S1b 未支持/降级能力复查清单与触发分级自检 ----
+  assert(
+    parseArgs(['--capability-audit', '--engine', 'kimi']).capabilityAudit === true,
+    'parseArgs 必须支持 --capability-audit',
+  );
+  const capAuditRoot = mkdtempSync(join(tmpdir(), 'doctor-cap-audit-selftest-'));
+  try {
+    const capSnaps = join(capAuditRoot, 'snapshots');
+    mkdirSync(join(capSnaps, 'omp', 'basic-turn'), { recursive: true });
+    writeFileSync(
+      join(capSnaps, 'omp', 'basic-turn', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '18.22.0', protocolGen: 'omp.rpc.v2', source: 'recorded', normalizer: 'omp.rpc.frame', driverType: 'adapter' }),
+    );
+    writeFileSync(
+      join(capSnaps, 'omp', 'basic-turn', 'wire.jsonl'),
+      `${JSON.stringify({ channel: 'rpc', direction: 'in', payload: { type: 'turn_end' } })}\n`,
+    );
+    const makeFakeSpawn = (candidateVer, extraFrame) => (_cmd, argv) => {
+      const outIdx = argv.indexOf('--output');
+      const dir = argv[outIdx + 1];
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, 'snapshot.json'),
+        JSON.stringify({ engineVersion: candidateVer, engineVersionSource: 'probe', protocolGen: 'omp.rpc.v2', source: 'recorded' }),
+      );
+      const frames = [{ channel: 'rpc', direction: 'in', payload: { type: 'turn_end' } }];
+      if (extraFrame) frames.push(extraFrame);
+      writeFileSync(join(dir, 'wire.jsonl'), `${frames.map((f) => JSON.stringify(f)).join('\n')}\n`);
+      return { status: 0, stdout: 'ok', stderr: '' };
+    };
+
+    const majorOut = join(capAuditRoot, 'out-major');
+    const majorReport = runDoctor(
+      parseArgs(['--engine', 'omp', '--scenarios', 'basic-turn', '--out', majorOut]),
+      { snapshotsRoot: capSnaps, spawnSync: makeFakeSpawn('19.0.0'), log: () => {} },
+    );
+    assert(
+      majorReport.unsupportedCapabilityRecheck?.level === 'required',
+      `主版本跃迁 18.22.0 → 19.0.0 必须触发 required（实际 ${majorReport.unsupportedCapabilityRecheck?.level}）`,
+    );
+    const majorMd = readFileSync(join(majorOut, 'report.md'), 'utf8');
+    assert(
+      majorMd.includes('## 未支持/降级能力复查清单（S1b）') &&
+        majorMd.includes('### 0. 上游变更核查来源') &&
+        majorMd.includes('can1357/oh-my-pi') &&
+        majorMd.includes('### 1. `ENGINE_CAPABILITIES` — `unsupported`'),
+      '主版本跃迁 report.md 必须展开 S1b 上游来源与未支持能力清单',
+    );
+    const agyAuditMd = formatCapabilityAuditMarkdown(buildUnsupportedCapabilityAudit('antigravity'), {
+      standalone: true,
+    }).join('\n');
+    assert(
+      agyAuditMd.includes('https://antigravity.google/docs/changelog'),
+      'antigravity --capability-audit 必须包含官方 changelog 链接',
+    );
+    const claudeAuditMd = formatCapabilityAuditMarkdown(buildUnsupportedCapabilityAudit('claude'), {
+      standalone: true,
+    }).join('\n');
+    assert(
+      claudeAuditMd.includes('https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md'),
+      'claude --capability-audit 必须包含官方 CHANGELOG 链接',
+    );
+
+    const minorOut = join(capAuditRoot, 'out-minor');
+    const minorReport = runDoctor(
+      parseArgs(['--engine', 'omp', '--scenarios', 'basic-turn', '--out', minorOut]),
+      { snapshotsRoot: capSnaps, spawnSync: makeFakeSpawn('18.23.0'), log: () => {} },
+    );
+    assert(
+      minorReport.unsupportedCapabilityRecheck?.level === 'recommended',
+      `普通次版本跃迁 18.22.0 → 18.23.0 应触发 recommended（实际 ${minorReport.unsupportedCapabilityRecheck?.level}）`,
+    );
+    const minorMd = readFileSync(join(minorOut, 'report.md'), 'utf8');
+    assert(
+      minorMd.includes('## 未支持/降级能力复查清单（S1b）') && minorMd.includes('--capability-audit --engine omp'),
+      '普通 minor report.md 应渲染按需复查提示与 --capability-audit 命令',
+    );
+
+    const patchOut = join(capAuditRoot, 'out-patch');
+    const patchReport = runDoctor(
+      parseArgs(['--engine', 'omp', '--scenarios', 'basic-turn', '--out', patchOut]),
+      { snapshotsRoot: capSnaps, spawnSync: makeFakeSpawn('18.22.1'), log: () => {} },
+    );
+    assert(
+      patchReport.unsupportedCapabilityRecheck?.level === 'none',
+      `普通 patch 且无新增面应为 none（实际 ${patchReport.unsupportedCapabilityRecheck?.level}）`,
+    );
+    const patchMd = readFileSync(join(patchOut, 'report.md'), 'utf8');
+    assert(
+      !patchMd.includes('## 未支持/降级能力复查清单（S1b）'),
+      '普通 patch 且无新增面时 report.md 不得渲染 S1b 复查块',
+    );
+
+    const surfacePatchOut = join(capAuditRoot, 'out-patch-surface');
+    const surfacePatchReport = runDoctor(
+      parseArgs(['--engine', 'omp', '--scenarios', 'basic-turn', '--out', surfacePatchOut]),
+      {
+        snapshotsRoot: capSnaps,
+        spawnSync: makeFakeSpawn('18.22.1', { channel: 'rpc', direction: 'in', payload: { type: 'plan_mode_ready' } }),
+        log: () => {},
+      },
+    );
+    assert(
+      surfacePatchReport.unsupportedCapabilityRecheck?.level === 'required',
+      `patch 出现新增帧类型必须触发 required（实际 ${surfacePatchReport.unsupportedCapabilityRecheck?.level}）`,
+    );
+  } finally {
+    rmSync(capAuditRoot, { recursive: true, force: true });
+  }
+
   console.log('engine-doctor selftest：全部通过');
 }
 
@@ -5019,6 +5276,33 @@ function main() {
     console.log(args.json ? JSON.stringify(status, null, 2) : formatStatusMarkdown(status));
     return;
   }
+  if (args.capabilityAudit) {
+    if (args.engine === undefined) {
+      console.error('engine-doctor: --capability-audit 需要指定 --engine <id>');
+      process.exit(2);
+    }
+    try {
+      const audit = buildUnsupportedCapabilityAudit(args.engine);
+      const ledger = existsSync(LEDGER_PATH) ? readLedger(LEDGER_PATH) : { entries: [] };
+      const liveEntry = ledger.entries.find(
+        (entry) => entry.engine === args.engine && (entry.evidenceStatus ?? 'live') === 'live',
+      );
+      if (args.json) {
+        console.log(JSON.stringify({ ...audit, baselineVersion: liveEntry?.version ?? null }, null, 2));
+      } else {
+        console.log(
+          formatCapabilityAuditMarkdown(audit, {
+            standalone: true,
+            baselineVersion: liveEntry?.version,
+          }).join('\n'),
+        );
+      }
+      return;
+    } catch (err) {
+      console.error(`engine-doctor: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(2);
+    }
+  }
   if (args.help || args.engine === undefined) {
     console.log(
       `用法：node scripts/engine-doctor.mjs --engine ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')}） [--candidate <bin目录> | --from <已录制目录>] ` +
@@ -5026,6 +5310,7 @@ function main() {
         `[--timeout 600] [--repeat 1-${MAX_REPEAT}] [--retry 0-${MAX_RETRY}] [--evaluate] [--stage-expected-diff] [--strict-auto] [--promote [--write]] ` +
         `[--formal-scenarios <a,b>] [--accept-structural-change <理由>] [--accept-review <理由>] [--json] [--fail-on-verdict]\n` +
         `      node scripts/engine-doctor.mjs --status [--engine <engine>] [--out <dir>] [--json]\n` +
+        `      node scripts/engine-doctor.mjs --capability-audit --engine <engine> [--json]\n` +
         `      node scripts/engine-doctor.mjs --selftest\n` +
         `  --from <目录> 复用既有录制目录（支持 <dir>/<scenario> 或 <dir>/<engine>/<scenario>）重跑评估/晋级，不重新 spawn CLI\n` +
         `  --repeat <n>  每个场景重复录制 n 次（1-${MAX_REPEAT}），用 run1 vs runN 算方差地板\n` +

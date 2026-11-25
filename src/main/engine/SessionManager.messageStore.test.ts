@@ -433,6 +433,32 @@ describe('无逐条确认引擎的 steer 消费边界', () => {
     expect(adapter.prompt).not.toHaveBeenCalled();
   });
 
+  it('turn.ended 与边界 user.echo 共用落盘提交单元：digest、磁盘快照与重启重水合一致', async () => {
+    const sm = makeSM();
+    const batches = attachTarget(sm);
+    const adapter = orderingAdapter(sm, 's1');
+    injectOrderingSession(sm, 's1', 'pi', adapter);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'in_progress' });
+    await expect(sm.steer('s1', '收尾后调整', undefined, 'guide-2')).resolves.toBe(true);
+    fire(sm, 's1', { type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'completed' });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    await sm.flushMessageWrites('s1');
+    flushBatch(sm);
+
+    const live = sm.getMessages('s1');
+    expect(messageKinds(live)).toEqual(['tool_call', 'turn_end', 'user']);
+    const endEnvelope = batches.flat().find((envelope) => envelope.event.type === 'turn.ended');
+    const echoEnvelope = batches.flat().find((envelope) => envelope.event.type === 'user.echo');
+    expect(endEnvelope?.digest).toBeUndefined();
+    expect(echoEnvelope?.digest).toBe(sessionManagerSeam(sm).messageStore.digestOf('s1'));
+    expect(JSON.parse(readFileSync(snapFile('s1'), 'utf8'))).toEqual(live);
+
+    const restarted = makeSM();
+    expect(restarted.getMessages('s1')).toEqual(live);
+    expect(sessionManagerSeam(restarted).messageStore.digestOf('s1')).toBe(echoEnvelope?.digest);
+  });
+
   it('steer 回显取显示文本：排队项引导进回合后气泡无信封', async () => {
     const codeSel: CodeSelection = {
       id: 'sel-1',

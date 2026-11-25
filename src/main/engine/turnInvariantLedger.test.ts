@@ -10,6 +10,8 @@
  * 每条规则都配正例、反例、幂等断言；状态有界与 fail-open 单独成组。刻意不用
  * `as any` / `as unknown as` 读私有字段：所有断言只依赖公开方法/统计。
  */
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -29,8 +31,10 @@ import {
   createInvariantLedger,
   INVARIANT_CODE_DISPOSITION,
   INVARIANT_MAX_OPEN_INTERACTIONS,
+  INVARIANT_MAX_STEER_ENTRIES,
   INVARIANT_RETIRED_TTL_MS,
   RUNTIME_CODES,
+  type SteerInvariantProfile,
 } from './turnInvariantLedger';
 
 const SESSION = 'g1-ledger-session';
@@ -794,5 +798,465 @@ describe('G1 真实生产者顺序（cancelAll / dispose / dismiss / back）', (
     expect(flowCtrl.handleBack('f1#1')).toBeDefined();
     for (const event of events) ledger.observe(SESSION, event);
     expect(codes(ledger)).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// G1 steer 生命周期五规则 + 全量历史快照零误报预检
+// ---------------------------------------------------------------------------
+
+const CONFIRMABLE_IN_TURN: SteerInvariantProfile = {
+  ackMode: 'confirmable',
+  turnTopology: 'in-turn',
+};
+const CONFIRMABLE_HYBRID: SteerInvariantProfile = {
+  ackMode: 'confirmable',
+  turnTopology: 'hybrid',
+};
+const BOUNDARY_EMULATED: SteerInvariantProfile = {
+  ackMode: 'boundary-emulated',
+  turnTopology: 'in-turn',
+};
+const UNSUPPORTED_STEER: SteerInvariantProfile = {
+  ackMode: 'unsupported',
+  turnTopology: 'in-turn',
+};
+
+function confirmed(turnId: number, messageId: string): EngineEvent {
+  return { type: 'steer.confirmed', turnId, messageId };
+}
+
+function cancelled(messageId: string, reason: 'user' | 'engine' = 'engine'): EngineEvent {
+  return { type: 'steer.cancelled', messageId, reason };
+}
+
+function echo(turnId: number, messageId: string, text = 'steer'): EngineEvent {
+  return { type: 'user.echo', turnId, text, messageId };
+}
+
+function steerLedger(profile: SteerInvariantProfile = CONFIRMABLE_IN_TURN) {
+  return createInvariantLedger({ steerProfile: profile });
+}
+
+describe('G1 steer 规则登记', () => {
+  it('五条新码处置正确：四条 runtime + 一条 ci-only，且全量分区闭合', () => {
+    expect(INVARIANT_CODE_DISPOSITION['steer.echo-duplicate']).toBe('runtime');
+    expect(INVARIANT_CODE_DISPOSITION['steer.confirmed-unknown-or-stale-epoch']).toBe('runtime');
+    expect(INVARIANT_CODE_DISPOSITION['steer.echo-after-own-turn-end']).toBe('runtime');
+    expect(INVARIANT_CODE_DISPOSITION['turn.ended-order-inversion']).toBe('runtime');
+    expect(INVARIANT_CODE_DISPOSITION['steer.unsettled-at-turn-end']).toBe('ci-only');
+    expect(RUNTIME_CODES.has('steer.echo-duplicate')).toBe(true);
+    expect(RUNTIME_CODES.has('steer.unsettled-at-turn-end')).toBe(false);
+    expect(CI_ONLY_CODES.has('steer.unsettled-at-turn-end')).toBe(true);
+    const union = new Set([...RUNTIME_CODES, ...CI_ONLY_CODES]);
+    expect(union).toEqual(new Set(ALL_INVARIANT_CODES));
+    expect([...RUNTIME_CODES].filter((code) => CI_ONLY_CODES.has(code))).toEqual([]);
+  });
+});
+
+describe('steer.echo-duplicate', () => {
+  it('反例：已登记 steer 的同一 messageId 回显两次', () => {
+    const ledger = steerLedger();
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1, epoch: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, echo(1, 'steer-1'));
+    ledger.observe(SESSION, echo(1, 'steer-1'));
+
+    expect(codes(ledger)).toEqual(['steer.echo-duplicate']);
+    expect(ledger.violations(SESSION)[0]?.detail).toMatchObject({
+      messageId: 'steer-1',
+      echoCount: 2,
+    });
+  });
+
+  it('正例：普通 prompt 的同 id 双通道回显（announceUser + prompt 落库）不误报', () => {
+    const ledger = steerLedger();
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, echo(1, 'prompt-1'));
+    ledger.observe(SESSION, echo(1, 'prompt-1'));
+    expect(codes(ledger)).toEqual([]);
+  });
+
+  it('正例：同一 messageId 重新登记为新一次 steer 后回显计数重置', () => {
+    const ledger = steerLedger();
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, echo(1, 'steer-1'));
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 2 });
+    ledger.observe(SESSION, started(2));
+    ledger.observe(SESSION, echo(2, 'steer-1'));
+    expect(codes(ledger)).toEqual([]);
+  });
+});
+
+describe('steer.confirmed-unknown-or-stale-epoch', () => {
+  it('反例：未登记的确认（含宿主漏接线）', () => {
+    const ledger = steerLedger();
+    // 宿主已接线（登记过代次）后，未知 id 才可判定；未接线时台账 fail-open。
+    ledger.noteSteerEpoch(SESSION, 1);
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, confirmed(1, 'ghost'));
+    expect(codes(ledger)).toEqual(['steer.confirmed-unknown-or-stale-epoch']);
+    expect(ledger.violations(SESSION)[0]?.detail).toMatchObject({
+      messageId: 'ghost',
+      reason: 'unregistered',
+    });
+  });
+
+  it('正例：宿主未接入受理登记时未知确认 fail-open（回放/旧接线不误报）', () => {
+    const ledger = steerLedger();
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, confirmed(1, 'ghost'));
+    expect(codes(ledger)).toEqual([]);
+  });
+
+  it('反例：跨代确认（登记代次 < 当前代次）', () => {
+    const ledger = steerLedger();
+    ledger.noteSteerEpoch(SESSION, 1);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.noteSteerEpoch(SESSION, 2);
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, confirmed(1, 'steer-1'));
+    expect(codes(ledger)).toEqual(['steer.confirmed-unknown-or-stale-epoch']);
+    expect(ledger.violations(SESSION)[0]?.detail).toMatchObject({ reason: 'stale-epoch' });
+  });
+
+  it('正例：同代引擎取消后的合法迟到确认（契约 504）且可回显', () => {
+    const ledger = steerLedger();
+    ledger.noteSteerEpoch(SESSION, 3);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, cancelled('steer-1', 'engine'));
+    ledger.observe(SESSION, ended(1));
+    ledger.observe(SESSION, confirmed(1, 'steer-1'));
+    ledger.observe(SESSION, echo(1, 'steer-1'));
+    expect(codes(ledger)).toEqual([]);
+  });
+
+  it('反例：用户撤回后的确认（withdrawn）', () => {
+    const ledger = steerLedger();
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, cancelled('steer-1', 'user'));
+    ledger.observe(SESSION, confirmed(1, 'steer-1'));
+    expect(codes(ledger)).toEqual(['steer.confirmed-unknown-or-stale-epoch']);
+    expect(ledger.violations(SESSION)[0]?.detail).toMatchObject({ reason: 'withdrawn' });
+  });
+
+  it('反例：重复确认只记一次 duplicate', () => {
+    const ledger = steerLedger();
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, confirmed(1, 'steer-1'));
+    ledger.observe(SESSION, confirmed(1, 'steer-1'));
+    ledger.observe(SESSION, confirmed(1, 'steer-1'));
+    expect(codes(ledger)).toEqual(['steer.confirmed-unknown-or-stale-epoch']);
+    expect(ledger.violations(SESSION)[0]?.detail).toMatchObject({ reason: 'duplicate' });
+  });
+
+  it('反例：确认携带已收尾回合号且无引擎取消墓碑（不能凭空复活旧回合）', () => {
+    const ledger = steerLedger(CONFIRMABLE_HYBRID);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    ledger.observe(SESSION, confirmed(1, 'steer-1'));
+    expect(codes(ledger)).toEqual(['steer.confirmed-unknown-or-stale-epoch']);
+    expect(ledger.violations(SESSION)[0]?.detail).toMatchObject({ reason: 'turn-ended' });
+  });
+
+  it('fail-open：畸形确认帧（historical codex 只有 type）不抛错也不误报', () => {
+    const ledger = steerLedger();
+    expect(() => ledger.observe(SESSION, malformedEvent({ type: 'steer.confirmed' }))).not.toThrow();
+    expect(() =>
+      ledger.observe(SESSION, malformedEvent({ type: 'steer.confirmed', turnId: 'x' })),
+    ).not.toThrow();
+    expect(codes(ledger)).toEqual([]);
+    expect(ledger.stats().monitorErrors).toBe(0);
+  });
+});
+
+describe('steer.echo-after-own-turn-end', () => {
+  it('反例：回显落进已收尾的自有回合', () => {
+    const ledger = steerLedger(CONFIRMABLE_HYBRID);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    ledger.observe(SESSION, echo(1, 'steer-1'));
+    expect(codes(ledger)).toEqual(['steer.echo-after-own-turn-end']);
+    expect(ledger.violations(SESSION)[0]?.detail).toMatchObject({
+      messageId: 'steer-1',
+      turnId: 1,
+    });
+  });
+
+  it('正例：契约 504 的边界兜底回显 turnId:0 合法', () => {
+    const ledger = steerLedger(CONFIRMABLE_HYBRID);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    ledger.observe(SESSION, echo(0, 'steer-1'));
+    expect(codes(ledger)).toEqual([]);
+  });
+
+  it('正例：回显落在新开的回合里合法', () => {
+    const ledger = steerLedger(CONFIRMABLE_HYBRID);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    ledger.observe(SESSION, started(2));
+    ledger.observe(SESSION, echo(2, 'steer-1'));
+    expect(codes(ledger)).toEqual([]);
+  });
+
+  it('正例：引擎取消后的迟到真实确认回显（契约 504 豁免）', () => {
+    const ledger = steerLedger();
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, cancelled('steer-1', 'engine'));
+    ledger.observe(SESSION, ended(1));
+    ledger.observe(SESSION, confirmed(1, 'steer-1'));
+    ledger.observe(SESSION, echo(1, 'steer-1'));
+    expect(codes(ledger)).toEqual([]);
+  });
+});
+
+describe('turn.ended-order-inversion', () => {
+  it('正例：真并发（2 收尾时 1 仍打开）不误报', () => {
+    const ledger = steerLedger();
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, started(2));
+    ledger.observe(SESSION, ended(2));
+    ledger.observe(SESSION, ended(1));
+    expect(codes(ledger)).toEqual([]);
+  });
+
+  it('反例：低回合在更高回合收尾后才开始（非并发）', () => {
+    const ledger = steerLedger();
+    ledger.observe(SESSION, started(2));
+    ledger.observe(SESSION, ended(2));
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    expect(codes(ledger)).toEqual(['turn.ended-order-inversion']);
+    expect(ledger.violations(SESSION)[0]?.detail).toMatchObject({
+      turnId: 1,
+      endedHighWater: 2,
+    });
+  });
+
+  it('正例：更低回合以 background 收尾（真并发后台）不误报', () => {
+    const ledger = steerLedger();
+    ledger.observe(SESSION, started(2));
+    ledger.observe(SESSION, ended(2));
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1, 'background'));
+    expect(codes(ledger)).toEqual([]);
+  });
+
+  it('正例：更高回合本身是 background 收尾不误报', () => {
+    const ledger = steerLedger();
+    ledger.observe(SESSION, started(2));
+    ledger.observe(SESSION, ended(2, 'background'));
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    expect(codes(ledger)).toEqual([]);
+  });
+});
+
+describe('steer.unsettled-at-turn-end（ci-only，按 ProtocolProfile.steer）', () => {
+  it('反例：confirmable + in-turn 未消费项在 turn.ended 前未取消', () => {
+    const ledger = steerLedger();
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    expect(codes(ledger)).toEqual(['steer.unsettled-at-turn-end']);
+    expect(ledger.violations(SESSION)[0]?.detail).toMatchObject({
+      reason: 'in-turn-unsettled',
+      ackMode: 'confirmable',
+      topology: 'in-turn',
+    });
+  });
+
+  it('正例：取消 / 确认 / 回显任一到达即结算', () => {
+    for (const settle of [
+      cancelled('steer-1', 'engine'),
+      confirmed(1, 'steer-1'),
+      echo(1, 'steer-1'),
+    ]) {
+      const ledger = steerLedger();
+      ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+      ledger.observe(SESSION, started(1));
+      ledger.observe(SESSION, settle);
+      ledger.observe(SESSION, ended(1));
+      expect(codes(ledger)).toEqual([]);
+    }
+  });
+
+  it('hybrid 交接闭环：回合末允许挂起，下一回合确认即闭环', () => {
+    const ledger = steerLedger(CONFIRMABLE_HYBRID);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    expect(codes(ledger)).toEqual([]);
+    ledger.observe(SESSION, started(2));
+    ledger.observe(SESSION, confirmed(2, 'steer-1'));
+    ledger.observe(SESSION, ended(2));
+    expect(codes(ledger)).toEqual([]);
+  });
+
+  it('反例：hybrid 交接跨过一个完整回合仍未结算', () => {
+    const ledger = steerLedger(CONFIRMABLE_HYBRID);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    ledger.observe(SESSION, started(2));
+    ledger.observe(SESSION, ended(2));
+    expect(codes(ledger)).toEqual(['steer.unsettled-at-turn-end']);
+    expect(ledger.violations(SESSION)[0]?.detail).toMatchObject({
+      reason: 'handoff-unsettled',
+      turnId: 2,
+      acceptedTurnId: 1,
+    });
+  });
+
+  it('反例：中止回合必须取消未消费项（hybrid 也不例外）', () => {
+    const ledger = steerLedger(CONFIRMABLE_HYBRID);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1, 'cancelled'));
+    expect(codes(ledger)).toEqual(['steer.unsettled-at-turn-end']);
+    expect(ledger.violations(SESSION)[0]?.detail).toMatchObject({ reason: 'aborted' });
+  });
+
+  it('boundary-emulated：回合末挂起合法，finalize 仍未结算才报（ci-only）', () => {
+    const ledger = steerLedger(BOUNDARY_EMULATED);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    expect(codes(ledger)).toEqual([]);
+    const report = ledger.finalize(SESSION);
+    expect(report.unsettledSteers).toEqual([{ messageId: 'steer-1', turnId: 1 }]);
+    expect(report.violations.map((violation) => violation.code)).toEqual([
+      'steer.unsettled-at-turn-end',
+    ]);
+    expect(report.violations[0]?.detail).toMatchObject({ reason: 'finalize' });
+  });
+
+  it('unsupported profile：不登记 steer 规则（能力面没有 steer）', () => {
+    const ledger = steerLedger(UNSUPPORTED_STEER);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    expect(ledger.finalize(SESSION).violations).toEqual([]);
+  });
+
+  it('未注入 ProtocolProfile.steer：ci-only 拓扑规则 fail-open（回放/旧接线不误报）', () => {
+    const ledger = createInvariantLedger();
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1), 'kimi');
+    ledger.observe(SESSION, ended(1), 'kimi');
+    expect(codes(ledger)).toEqual([]);
+    expect(ledger.finalize(SESSION).violations.filter((v) => v.code === 'steer.unsettled-at-turn-end')).toEqual([]);
+  });
+
+  it('同一未结算项只报一次（不会每帧刷屏）', () => {
+    const ledger = steerLedger(CONFIRMABLE_HYBRID);
+    ledger.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    ledger.observe(SESSION, started(1));
+    ledger.observe(SESSION, ended(1));
+    ledger.observe(SESSION, started(2));
+    ledger.observe(SESSION, ended(2));
+    ledger.observe(SESSION, started(3));
+    ledger.observe(SESSION, ended(3));
+    expect(codes(ledger).filter((code) => code === 'steer.unsettled-at-turn-end')).toHaveLength(1);
+  });
+});
+
+describe('steer 台账有界', () => {
+  it(`登记 ${INVARIANT_MAX_STEER_ENTRIES + 36} 条后仍有界`, () => {
+    const ledger = steerLedger();
+    for (let index = 0; index < INVARIANT_MAX_STEER_ENTRIES + 36; index += 1) {
+      ledger.noteSteerAccepted(SESSION, `steer-${index}`, { turnId: 1 });
+    }
+    expect(ledger.stats(SESSION).steerEntries).toBeLessThanOrEqual(INVARIANT_MAX_STEER_ENTRIES);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 全量历史快照预检：四条 runtime steer/顺序码在 test/snapshots/**（含 _archive）
+// 必须零误报。任何误报都要求修规则（或确认上游格式变化后另案处理），不得豁免。
+// ---------------------------------------------------------------------------
+
+function snapshotEventArrays(): Array<{ file: string; events: EngineEvent[] }> {
+  const out: Array<{ file: string; events: EngineEvent[] }> = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(path);
+        continue;
+      }
+      if (entry.name !== 'expected.json') continue;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(readFileSync(path, 'utf8'));
+      } catch {
+        continue;
+      }
+      const events =
+        Array.isArray(raw)
+          ? raw
+          : raw !== null && typeof raw === 'object' && Array.isArray((raw as { events?: unknown }).events)
+            ? (raw as { events: unknown[] }).events
+            : undefined;
+      if (events === undefined) continue;
+      if (!events.every((event) => event !== null && typeof event === 'object' && typeof (event as { type?: unknown }).type === 'string')) {
+        continue;
+      }
+      out.push({ file: path, events: events as EngineEvent[] });
+    }
+  };
+  walk(join(process.cwd(), 'test', 'snapshots'));
+  return out;
+}
+
+describe('历史快照零误报预检（steer 四条 runtime 码）', () => {
+  it('test/snapshots/**（含 _archive）逐场景观测后无 steer/顺序误报', () => {
+    const snapshots = snapshotEventArrays();
+    expect(snapshots.length).toBeGreaterThan(100);
+    const runtimeSteerCodes = new Set([
+      'steer.echo-duplicate',
+      'steer.confirmed-unknown-or-stale-epoch',
+      'steer.echo-after-own-turn-end',
+      'turn.ended-order-inversion',
+    ]);
+    const failures: string[] = [];
+    for (const snapshot of snapshots) {
+      const ledger = createInvariantLedger({
+        steerProfile: CONFIRMABLE_IN_TURN,
+        retainViolations: true,
+      });
+      // 宿主「已受理 steer」不是 EngineEvent：历史快照里的结构完整确认帧在
+      // 生产上必然先经 SessionManager.noteSteerAccepted。预检先补齐这层宿主输入，
+      // 再观测事件流；这不是规则豁免（未知 id 的负例仍在单测里覆盖）。
+      for (const event of snapshot.events) {
+        if (event.type !== 'steer.confirmed') continue;
+        if (typeof event.messageId !== 'string' || event.messageId === '') continue;
+        ledger.noteSteerAccepted(SESSION, event.messageId, {
+          ...(typeof event.turnId === 'number' ? { turnId: event.turnId } : {}),
+        });
+      }
+      for (const event of snapshot.events) ledger.observe(SESSION, event);
+      // 回放 driver 不调用宿主登记：未接线时必须 fail-open，确认帧本身不得误报。
+      const unwired = createInvariantLedger({ steerProfile: CONFIRMABLE_IN_TURN });
+      for (const event of snapshot.events) unwired.observe(SESSION, event);
+      for (const ledgerToCheck of [ledger, unwired]) {
+        for (const violation of ledgerToCheck.finalize(SESSION).violations) {
+          // finalize 产生的 ci-only 码（turn.open 等）不在本预检范围；只看四条 runtime。
+          if (!runtimeSteerCodes.has(violation.code)) continue;
+          failures.push(`${snapshot.file}: ${violation.code} ${JSON.stringify(violation.detail)}`);
+        }
+      }
+    }
+    expect(failures).toEqual([]);
   });
 });

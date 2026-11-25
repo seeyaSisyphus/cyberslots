@@ -54,7 +54,7 @@ export interface EventRouterHost {
   readonly turnOrdering: Pick<
     TurnOrdering,
     'dropRetiredEvent' | 'beforeEngineEvent' | 'retireTurn' | 'dispatchOwnerFor' | 'completeTurnStart'
-  > & Partial<Pick<TurnOrdering, 'afterEngineEvent'>>;
+  > & Partial<Pick<TurnOrdering, 'afterEngineEvent' | 'dispatchOwnersFor'>>;
   readonly turnError: Map<string, TurnErrorEntry>;
   readonly retryChains: Map<string, RetryChain>;
   readonly userStopPending: Set<string>;
@@ -121,7 +121,7 @@ export interface EventRouterHost {
   cancelBgNotice?: (sessionId: string) => void;
   announceGoalDone: (sessionId: string, objective: string, timeUsedSeconds: number) => void;
   flushPendingSteerEcho: (sessionId: string, messageId: string, turnId?: number) => void;
-  cancelPendingSteerEcho: (sessionId: string, messageId: string) => void;
+  cancelPendingSteerEcho: (sessionId: string, messageId: string, preserveLateConfirmation?: boolean) => void;
   notifyBuiltinMcpTurnEnded: (sessionId: string) => void;
   replaySeedBudgetForSync: (sessionId: string) => number;
   queueSeedDocumentUpgrade: (sessionId: string, seed: string) => void;
@@ -132,7 +132,7 @@ export interface EventRouterHost {
   onIncidentTrigger?: (sessionId: string, trigger: 'watchdog-kill' | 'adapter-exit', detail: string) => void;
   emitLiveSnippet: (sessionId: string, snippet: string) => void;
   emitLocal: (sessionId: string, event: EngineEvent) => void;
-  forward: (sessionId: string, event: EngineEvent) => void;
+  forward: (sessionId: string, event: EngineEvent) => EngineEventEnvelope | void;
   onEngineEvent: (sessionId: string, event: EngineEvent, adapterEpoch?: number) => void;
   prompt: (
     sessionId: string,

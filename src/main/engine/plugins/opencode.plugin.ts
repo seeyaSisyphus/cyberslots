@@ -28,6 +28,7 @@ export const DEFAULT_OPENCODE_FALLBACK_PROFILE: ProtocolProfile = defineProtocol
   // 回合终态（含取消/错误）由 pipeline/K6 统一结清，故 settleOpenOnTurnEnd=true。
   question: { authority: 'tool-lifecycle', flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: true, clearFlowsOnSettleOpen: true },
   subagentCard: { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: false, emitCancelOnInterrupt: true },
+  steer: { ackMode: 'confirmable', turnTopology: 'turn-splitting', cancelSupported: true, boundarySignalKind: 'protocol-ack', handoffTimeoutMs: 4_000 },
 });
 
 export const OPENCODE_PLUGIN: MainEnginePlugin<'opencode'> = {

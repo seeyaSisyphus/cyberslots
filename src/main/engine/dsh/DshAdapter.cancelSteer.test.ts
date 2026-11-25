@@ -260,14 +260,16 @@ describe('dsh steer 撤回（引导中可撤回）', () => {
     expect(endAt).toBeGreaterThan(cancelAt);
   });
 
-  it('对照：正常回合收尾不把未确认 steer 误报为已撤销', async () => {
+  it('契约 504：正常回合收尾在 turn.ended 前取消未确认 steer（reason engine）', async () => {
     const h = makeHarness('ok');
     await h.adapter.steer('看看日志', undefined, 'msg-normal');
 
     h.feed(wire('turn/end', 11, { turn: 1, reason: { kind: 'completed' } }));
 
-    expect(cancelledOf(h.events)).toHaveLength(0);
-    expect(h.events.some((e) => e.type === 'turn.ended')).toBe(true);
+    expect(cancelledOf(h.events)).toEqual([{ type: 'steer.cancelled', messageId: 'msg-normal', reason: 'engine' }]);
+    const cancelAt = h.events.findIndex((e) => e.type === 'steer.cancelled');
+    const endAt = h.events.findIndex((e) => e.type === 'turn.ended');
+    expect(endAt).toBeGreaterThan(cancelAt);
   });
 
   it('next-turn 的 spliced 不参与撤回（只认已进入当前回合的 next-step）', async () => {

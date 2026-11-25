@@ -1,3 +1,9 @@
+import {
+  DEFAULT_STEER_HANDOFF_TIMEOUT_MS,
+  type SteerPolicy,
+} from '@shared/steerPolicy';
+
+export type { SteerAckMode, SteerTurnTopology } from '@shared/steerPolicy';
 import { satisfiesVersionRange } from '../semver';
 
 /**
@@ -14,7 +20,8 @@ export type KernelId =
   | 'compaction'
   | 'retry'
   | 'question'
-  | 'subagentCard';
+  | 'subagentCard'
+  | 'steer';
 
 export type KernelMode = 'legacy' | 'shadow' | 'authoritative';
 
@@ -166,6 +173,29 @@ export interface SubagentCardKernelProfile {
   readonly emitCancelOnInterrupt?: boolean;
 }
 
+/** 无逐条确认引擎可用的干净切段信号（宿主据此放行边界回显）。 */
+export type SteerBoundarySignalKind = 'protocol-ack' | 'step-boundary' | 'none';
+
+/**
+ * K8 steer 画像 —— 只描述协议事实，不含任何引擎 id 分支。
+ *
+ * `handoffTimeoutMs` 用于 turn-splitting 交接/撤回裁决；K8 自身不产出
+ * `user.echo`，回显位置由 SessionManager 的共享策略决定。
+ */
+export interface SteerKernelProfile extends SteerPolicy {
+  readonly cancelSupported: boolean;
+  readonly boundarySignalKind: SteerBoundarySignalKind;
+  readonly handoffTimeoutMs: number;
+}
+
+export const DEFAULT_STEER_KERNEL_PROFILE: SteerKernelProfile = {
+  ackMode: 'unsupported',
+  turnTopology: 'in-turn',
+  cancelSupported: false,
+  boundarySignalKind: 'none',
+  handoffTimeoutMs: DEFAULT_STEER_HANDOFF_TIMEOUT_MS,
+};
+
 export interface ProtocolProfileBase {
   readonly kernels: Readonly<Record<KernelId, KernelMode>>;
   readonly background: BackgroundKernelProfile;
@@ -175,6 +205,7 @@ export interface ProtocolProfileBase {
   readonly retry: RetryKernelProfile;
   readonly question: QuestionKernelProfile;
   readonly subagentCard: SubagentCardKernelProfile;
+  readonly steer: SteerKernelProfile;
   readonly versionGates?: Readonly<Record<string, boolean | number | string>>;
 }
 
@@ -187,6 +218,7 @@ export interface ProtocolProfilePatch {
   readonly retry?: Partial<RetryKernelProfile>;
   readonly question?: Partial<QuestionKernelProfile>;
   readonly subagentCard?: Partial<SubagentCardKernelProfile>;
+  readonly steer?: Partial<SteerKernelProfile>;
   readonly versionGates?: Readonly<Record<string, boolean | number | string>>;
 }
 
@@ -216,6 +248,7 @@ export function createLegacyKernelModes(overrides: Partial<Record<KernelId, Kern
     retry: 'legacy',
     question: 'legacy',
     subagentCard: 'legacy',
+    steer: 'legacy',
     ...overrides,
   };
 }
@@ -231,6 +264,7 @@ export function createAuthoritativeKernelModes(
     retry: 'authoritative',
     question: 'authoritative',
     subagentCard: 'authoritative',
+    steer: 'authoritative',
     ...overrides,
   };
 }
@@ -248,6 +282,7 @@ export function resolveProtocolProfile(
     retry: { ...profile.retry },
     question: { ...profile.question },
     subagentCard: { ...profile.subagentCard },
+    steer: { ...profile.steer },
     ...(profile.versionGates ? { versionGates: { ...profile.versionGates } } : {}),
   };
   const matchedOverrides: string[] = [];
@@ -266,6 +301,7 @@ export function resolveProtocolProfile(
         retry: p.retry ? { ...merged.retry, ...p.retry } : merged.retry,
         question: p.question ? { ...merged.question, ...p.question } : merged.question,
         subagentCard: p.subagentCard ? { ...merged.subagentCard, ...p.subagentCard } : merged.subagentCard,
+        steer: p.steer ? { ...merged.steer, ...p.steer } : merged.steer,
         ...(merged.versionGates || p.versionGates
           ? { versionGates: { ...(merged.versionGates ?? {}), ...(p.versionGates ?? {}) } }
           : {}),
@@ -332,6 +368,7 @@ const DEFAULT_PROTOCOL_PROFILE_BASE: ProtocolProfileBase = {
     closeDebounceMs: 0,
     splitCardsSupported: false,
   },
+  steer: DEFAULT_STEER_KERNEL_PROFILE,
 };
 
 export function defineProtocolProfile(
@@ -347,6 +384,7 @@ export function defineProtocolProfile(
     retry: spec.retry ? { ...base.retry, ...spec.retry } : base.retry,
     question: spec.question ? { ...base.question, ...spec.question } : base.question,
     subagentCard: spec.subagentCard ? { ...base.subagentCard, ...spec.subagentCard } : base.subagentCard,
+    steer: spec.steer ? { ...base.steer, ...spec.steer } : base.steer,
     ...(spec.versionGates ? { versionGates: spec.versionGates } : {}),
     ...(spec.versionOverrides ? { versionOverrides: spec.versionOverrides } : {}),
   };

@@ -43,6 +43,7 @@ const PROFILE_SECTIONS = [
   'retry',
   'question',
   'subagentCard',
+  'steer',
 ] as const;
 const ENGINE_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -183,6 +184,25 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
     }
   });
 
+  it('declares K8 steer kernel mode and protocol facts on all 8 plugins', () => {
+    const expected = {
+      antigravity: { ackMode: 'unsupported', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'none' },
+      claude: { ackMode: 'confirmable', turnTopology: 'hybrid', cancelSupported: true, boundarySignalKind: 'protocol-ack' },
+      codex: { ackMode: 'confirmable', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'protocol-ack' },
+      dsh: { ackMode: 'confirmable', turnTopology: 'in-turn', cancelSupported: true, boundarySignalKind: 'protocol-ack' },
+      kimi: { ackMode: 'confirmable', turnTopology: 'hybrid', cancelSupported: false, boundarySignalKind: 'protocol-ack' },
+      omp: { ackMode: 'boundary-emulated', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'step-boundary' },
+      opencode: { ackMode: 'confirmable', turnTopology: 'turn-splitting', cancelSupported: true, boundarySignalKind: 'protocol-ack' },
+      pi: { ackMode: 'boundary-emulated', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'step-boundary' },
+    } as const;
+    for (const id of Object.keys(ENGINE_PLUGINS) as EngineId[]) {
+      const resolved = resolvePluginProtocolProfile(id);
+      expect(resolved?.kernels.steer, `${id}.kernels.steer`).toBe('authoritative');
+      expect(resolved?.steer, `${id}.steer`).toMatchObject(expected[id]);
+      expect(resolved?.steer.handoffTimeoutMs, `${id}.steer.handoffTimeoutMs`).toBe(4_000);
+    }
+  });
+
   it('keeps every adapter fallback profile identical to its plugin profile', () => {
     for (const id of Object.keys(ENGINE_PLUGINS) as EngineId[]) {
       const plugin = resolvePluginProtocolProfile(id);
@@ -205,6 +225,7 @@ describe('P2 ProtocolProfile, Evidence IR, and ShadowDualRunComparator', () => {
       ['RetryKernelProfile', 11],
       ['QuestionKernelProfile', 7],
       ['SubagentCardKernelProfile', 7],
+      ['SteerKernelProfile', 5],
     ]);
     const seen = new Set<string>();
     const engineName = /(?:^|[A-Z_])(kimi|codex|opencode|omp|antigravity|claude|dsh|pi)(?=[A-Z_]|$)/;

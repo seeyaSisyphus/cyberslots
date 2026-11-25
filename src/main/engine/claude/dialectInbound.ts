@@ -134,6 +134,7 @@ export type ClaudeDecodedSystemEvent =
       readonly mcpInvalidErrors: readonly string[];
       readonly slashCommands: readonly string[];
       readonly skills: readonly string[];
+      readonly userMessageUuids?: readonly string[];
     }
   | {
       readonly subtype: 'compact_boundary' | 'compact_result';
@@ -474,6 +475,9 @@ function decodeSystemEvent(
       const mcpInvalidErrors = (Array.isArray(ev.mcp_server_errors) ? ev.mcp_server_errors : [])
         .filter((e): e is Json => !!e && typeof e === 'object')
         .map((e) => String(e.name ?? '?'));
+      const userMessageUuids = (Array.isArray(ev.user_message_uuids) ? ev.user_message_uuids : [])
+        .map((u) => str(u))
+        .filter((u): u is string => Boolean(u));
       return {
         subtype: 'init',
         capabilities: caps,
@@ -485,6 +489,7 @@ function decodeSystemEvent(
         mcpInvalidErrors,
         slashCommands: (Array.isArray(ev.slash_commands) ? ev.slash_commands : []).map((c) => String(c)),
         skills: (Array.isArray(ev.skills) ? ev.skills : []).map((c) => String(c)),
+        ...(userMessageUuids.length > 0 ? { userMessageUuids } : {}),
       };
     }
     case 'status':

@@ -934,3 +934,86 @@ describe('EngineInvariantMonitor / G1 交互生命周期四规则（公开门面
     ).toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// G1 steer 生命周期五规则（公开门面 / 生产 Monitor）与候选阻断提取
+// ---------------------------------------------------------------------------
+
+const STEER_PROFILE = {
+  ackMode: 'confirmable',
+  turnTopology: 'hybrid',
+} as const;
+
+describe('EngineInvariantMonitor / G1 steer 生命周期', () => {
+  it('turn.ended-order-inversion：公开门面可失败（真并发双开豁免）', () => {
+    const inverted = observeAll(makeMonitor(), [started(2), ended(2), started(1), ended(1)]).finalize();
+    expect(codes(inverted)).toEqual(['turn.ended-order-inversion']);
+
+    const concurrent = observeAll(makeMonitor(), [started(1), started(2), ended(2), ended(1)]).finalize();
+    expect(concurrent.violations).toEqual([]);
+  });
+
+  it('steer 三码 + ci-only：生产 Monitor 登记后按 runtime/静默分流', () => {
+    const runtime: string[] = [];
+    const silent: string[] = [];
+    const monitor = new TurnInvariantMonitor({
+      steerProfile: STEER_PROFILE,
+      onRuntimeViolation: (_sid, _engine, violation) => runtime.push(violation.code),
+      onSilentInvariant: (_sid, _engine, violation) => silent.push(violation.code),
+    });
+    try {
+      monitor.noteSteerAccepted('conf-steer', 'steer-dup', { turnId: 1 });
+      monitor.noteSteerAccepted('conf-steer', 'steer-pending', { turnId: 1 });
+      monitor.observe('conf-steer', 'kimi', started(1));
+      monitor.observe('conf-steer', 'kimi', { type: 'user.echo', turnId: 1, text: 's', messageId: 'steer-dup' });
+      monitor.observe('conf-steer', 'kimi', { type: 'user.echo', turnId: 1, text: 's', messageId: 'steer-dup' });
+      monitor.observe('conf-steer', 'kimi', { type: 'steer.confirmed', turnId: 1, messageId: 'ghost' });
+      monitor.observe('conf-steer', 'kimi', ended(1));
+      monitor.observe('conf-steer', 'kimi', { type: 'user.echo', turnId: 1, text: 's', messageId: 'steer-dup' });
+
+      expect(runtime).toEqual([
+        'steer.echo-duplicate',
+        'steer.confirmed-unknown-or-stale-epoch',
+        'steer.echo-after-own-turn-end',
+      ]);
+      const report = monitor.evaluateSilentFinalize('conf-steer', 'kimi');
+      expect(report.map((violation) => violation.code)).toEqual(['steer.unsettled-at-turn-end']);
+      expect(silent).toEqual(['steer.unsettled-at-turn-end']);
+    } finally {
+      monitor.dispose();
+    }
+  });
+
+  it('候选评估：G1 七条 runtime 码提取即 BLOCKED，ci-only 码不阻断', () => {
+    const clean = {
+      drive: 'ok',
+      structural: { verdict: 'PASS', skipped: false, summary: { structural: 0 } },
+      runtimeInvariantViolations: [],
+      runtimeBlocking: false,
+    };
+    for (const code of [
+      'permission.tombstone-replay-conflict',
+      'permission.blocking-mismatch',
+      'permission.premature-cancel-on-turn-end',
+      'steer.echo-duplicate',
+      'steer.confirmed-unknown-or-stale-epoch',
+      'steer.echo-after-own-turn-end',
+      'turn.ended-order-inversion',
+    ]) {
+      expect(extractRuntimeInvariantCodes(`[engine-invariant] ${code}`)).toEqual([code]);
+      expect(
+        aggregateVerdict([
+          { ...clean, runtimeInvariantViolations: [code], runtimeBlocking: true },
+        ]),
+      ).toBe('BLOCKED');
+    }
+    for (const code of [
+      'permission.foreground-unsettled-at-turn-end',
+      'steer.unsettled-at-turn-end',
+      'interaction-resolve-unknown',
+    ]) {
+      expect(extractRuntimeInvariantCodes(`[engine-invariant] ${code}`)).toEqual([]);
+      expect(aggregateVerdict([{ ...clean, runtimeInvariantViolations: [code] }])).toBe('PASS');
+    }
+  });
+});

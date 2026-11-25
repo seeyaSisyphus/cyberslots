@@ -26,11 +26,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import ts from 'typescript';
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(HERE, '..');
 const DEFAULT_PATHS = Object.freeze({
   snapshots: join(ROOT, 'test', 'snapshots'),
   matrixTest: join(ROOT, 'test', 'engineScenarioMatrix.test.ts'),
+  parityMatrixFile: join(ROOT, 'test', 'engineParity.matrix.ts'),
   extraFile: join(ROOT, 'scripts', 'engine-scenario-extras.json'),
   gapsFile: join(ROOT, 'scripts', 'engine-scenario-gaps.json'),
   tiersFile: join(ROOT, 'src', 'shared', 'engineTiers.ts'),
@@ -357,6 +360,7 @@ export const CAPABILITY_FACE_SCENARIO_MAP = Object.freeze({
  */
 export const CAPABILITY_FACE_SCENARIO_OVERRIDES = Object.freeze({
   codex: Object.freeze({ backgroundLedger: 'subagent' }),
+  kimi: Object.freeze({ steerAck: 'steer' }),
   omp: Object.freeze({ planStream: 'todowrite', askUserFreeText: 'question-choice-free-text' }),
 });
 
@@ -494,6 +498,457 @@ export function checkCapabilityGapRatchet(current, baseline) {
   return errors;
 }
 
+// ---------------------------------------------------------------------------
+// S1b 未支持/降级能力复查清单（只读 AST 解析，供 engine-doctor 与人工升级审阅复用）
+// ---------------------------------------------------------------------------
+
+function unwrapAstExpr(node) {
+  let cur = node;
+  while (cur) {
+    if (ts.isParenthesizedExpression(cur)) {
+      cur = cur.expression;
+    } else if (ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isTypeAssertionExpression(cur)) {
+      cur = cur.expression;
+    } else if (
+      ts.isCallExpression(cur) &&
+      ts.isPropertyAccessExpression(cur.expression) &&
+      ts.isIdentifier(cur.expression.expression) &&
+      cur.expression.expression.text === 'Object' &&
+      cur.expression.name.text === 'freeze' &&
+      cur.arguments.length === 1
+    ) {
+      cur = cur.arguments[0];
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
+function astPropName(prop) {
+  const name = prop?.name;
+  if (!name) return undefined;
+  if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return name.text;
+  return undefined;
+}
+
+function evalAstString(node) {
+  const expr = unwrapAstExpr(node);
+  if (!expr) return undefined;
+  if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) return expr.text;
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = evalAstString(expr.left);
+    const right = evalAstString(expr.right);
+    if (left !== undefined && right !== undefined) return left + right;
+  }
+  return undefined;
+}
+
+function findExportedObjectLiteral(sourceText, exportName) {
+  const sf = ts.createSourceFile(`${exportName}.ts`, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  for (const stmt of sf.statements) {
+    if (!ts.isVariableStatement(stmt)) continue;
+    for (const decl of stmt.declarationList.declarations) {
+      if (!ts.isIdentifier(decl.name) || decl.name.text !== exportName || !decl.initializer) continue;
+      const init = unwrapAstExpr(decl.initializer);
+      if (init && ts.isObjectLiteralExpression(init)) return init;
+    }
+  }
+  return undefined;
+}
+
+function parseCapabilityDeclNode(node) {
+  const expr = unwrapAstExpr(node);
+  if (!expr) return undefined;
+  if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression)) {
+    const fn = expr.expression.text;
+    if (fn === 'U') {
+      return {
+        state: 'unsupported',
+        reason: evalAstString(expr.arguments[0]) ?? '',
+        ui: evalAstString(expr.arguments[1]) ?? '',
+      };
+    }
+    if (fn === 'E') {
+      return {
+        state: 'emulated',
+        via: evalAstString(expr.arguments[0]) ?? '',
+      };
+    }
+    if (fn === 'N') {
+      return { state: 'native' };
+    }
+  }
+  if (ts.isObjectLiteralExpression(expr)) {
+    const fields = {};
+    for (const prop of expr.properties) {
+      if (!ts.isPropertyAssignment(prop)) continue;
+      const key = astPropName(prop);
+      if (key) fields[key] = evalAstString(prop.initializer) ?? '';
+    }
+    if (fields.state === 'unsupported') {
+      return { state: 'unsupported', reason: fields.reason ?? '', ui: fields.ui ?? '' };
+    }
+    if (fields.state === 'emulated') {
+      return { state: 'emulated', via: fields.via ?? '' };
+    }
+    if (fields.state === 'native') {
+      return { state: 'native' };
+    }
+  }
+  return undefined;
+}
+
+function parseEngineDeclMapFromObject(objLiteral, itemKeyName) {
+  const byEngine = {};
+  for (const engProp of objLiteral.properties) {
+    if (!ts.isPropertyAssignment(engProp)) continue;
+    const eng = astPropName(engProp);
+    const engObj = unwrapAstExpr(engProp.initializer);
+    if (!eng || !engObj || !ts.isObjectLiteralExpression(engObj)) continue;
+    const unsupported = [];
+    const emulated = [];
+    const native = [];
+    for (const faceProp of engObj.properties) {
+      if (!ts.isPropertyAssignment(faceProp)) continue;
+      const key = astPropName(faceProp);
+      if (!key) continue;
+      const parsed = parseCapabilityDeclNode(faceProp.initializer);
+      if (!parsed) continue;
+      if (parsed.state === 'unsupported') {
+        unsupported.push({ [itemKeyName]: key, reason: parsed.reason, ui: parsed.ui });
+      } else if (parsed.state === 'emulated') {
+        emulated.push({ [itemKeyName]: key, via: parsed.via });
+      } else if (parsed.state === 'native') {
+        native.push(key);
+      }
+    }
+    byEngine[eng] = { unsupported, emulated, native };
+  }
+  return byEngine;
+}
+
+/** 从 `src/shared/engineCapabilities.ts` 精确解析 `ENGINE_CAPABILITIES` 与 `SUBAGENT_CARD_FIELDS` 三态明细。 */
+export function parseCapabilityDeclarationsByEngine(capSource) {
+  const capObj = findExportedObjectLiteral(capSource, 'ENGINE_CAPABILITIES');
+  const subObj = findExportedObjectLiteral(capSource, 'SUBAGENT_CARD_FIELDS');
+  return {
+    capabilities: capObj ? parseEngineDeclMapFromObject(capObj, 'face') : {},
+    subagentFields: subObj ? parseEngineDeclMapFromObject(subObj, 'field') : {},
+  };
+}
+
+/** 从 `test/engineParity.matrix.ts` 提取每个引擎的 `waived` 注册/兜底面及理由。 */
+export function parseParityWaivedByEngine(matrixSource) {
+  const parityObj = findExportedObjectLiteral(matrixSource, 'ENGINE_PARITY');
+  const byEngine = {};
+  if (!parityObj) return byEngine;
+  for (const faceProp of parityObj.properties) {
+    if (!ts.isPropertyAssignment(faceProp)) continue;
+    const face = astPropName(faceProp);
+    const rowObj = unwrapAstExpr(faceProp.initializer);
+    if (!face || !rowObj || !ts.isObjectLiteralExpression(rowObj)) continue;
+    for (const engProp of rowObj.properties) {
+      if (!ts.isPropertyAssignment(engProp)) continue;
+      const eng = astPropName(engProp);
+      if (!eng) continue;
+      const expr = unwrapAstExpr(engProp.initializer);
+      let reason;
+      if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === 'W') {
+        reason = evalAstString(expr.arguments[0]) ?? '';
+      } else if (ts.isObjectLiteralExpression(expr)) {
+        let kind;
+        let cellReason = '';
+        for (const p of expr.properties) {
+          if (!ts.isPropertyAssignment(p)) continue;
+          const k = astPropName(p);
+          if (k === 'kind') kind = evalAstString(p.initializer);
+          else if (k === 'reason') cellReason = evalAstString(p.initializer) ?? '';
+        }
+        if (kind === 'waived') reason = cellReason;
+      }
+      if (reason !== undefined) {
+        (byEngine[eng] ??= []).push({ face, reason });
+      }
+    }
+  }
+  return byEngine;
+}
+
+/**
+ * 各引擎在 S1b「大版本未支持/降级能力复查」时的上游变更核查来源（单一真源，8 引擎全覆盖）。
+ *
+ * 隐私红线：只写相对仓库路径（如 `../engines/kimi-code`）与公开官方 URL，
+ * 严禁写入任何本机绝对路径或私有镜像地址。
+ */
+export const UPSTREAM_AUDIT_SOURCES = Object.freeze({
+  kimi: Object.freeze({
+    kind: 'open-source',
+    repo: 'MoonshotAI/kimi-code',
+    defaultRelPaths: Object.freeze(['../engines/kimi-code']),
+    tagPattern: '@moonshot-ai/kimi-code@<ver>',
+    focusPaths: Object.freeze(['packages/kap-server/src/protocol', 'packages/agent-core-v2/src/agent/tools']),
+    supportsProtocolDiff: true,
+  }),
+  codex: Object.freeze({
+    kind: 'open-source',
+    repo: 'openai/codex',
+    defaultRelPaths: Object.freeze(['../engines/codex']),
+    tagPattern: 'rust-v<ver>',
+    focusPaths: Object.freeze([
+      'codex-rs/app-server-protocol/schema/json',
+      'codex-rs/app-server-protocol/schema/typescript',
+      'codex-rs/app-server',
+      'CHANGELOG.md',
+    ]),
+    supportsProtocolDiff: true,
+  }),
+  omp: Object.freeze({
+    kind: 'open-source',
+    repo: 'can1357/oh-my-pi',
+    defaultRelPaths: Object.freeze(['../engines/oh-my-pi']),
+    tagPattern: 'v<ver>',
+    focusPaths: Object.freeze(['packages/coding-agent/src/modes/rpc', 'packages/coding-agent/src/tools']),
+    supportsProtocolDiff: true,
+  }),
+  opencode: Object.freeze({
+    kind: 'open-source',
+    repo: 'anomalyco/opencode',
+    defaultRelPaths: Object.freeze(['../engines/opencode-v2', '../engines/opencode']),
+    tagPattern: 'v<ver>',
+    focusPaths: Object.freeze([
+      'packages/protocol',
+      'packages/server',
+      'packages/sdk',
+      'packages/schema',
+      'CHANGELOG.md',
+    ]),
+    supportsProtocolDiff: false,
+  }),
+  pi: Object.freeze({
+    kind: 'open-source',
+    repo: 'earendil-works/pi',
+    defaultRelPaths: Object.freeze(['../engines/pi']),
+    tagPattern: 'v<ver>',
+    focusPaths: Object.freeze([
+      'packages/coding-agent/src/modes',
+      'packages/coding-agent/src/extensions',
+      'packages/coding-agent/schemas',
+      'packages/agent',
+    ]),
+    supportsProtocolDiff: false,
+  }),
+  dsh: Object.freeze({
+    kind: 'open-source',
+    repo: 'deepseek-ai/deepseek-harness',
+    defaultRelPaths: Object.freeze(['../deepseek-harness', '../engines/deepseek-harness']),
+    tagPattern: 'dsh-v<ver>',
+    focusPaths: Object.freeze([
+      'packages/web',
+      'packages/api',
+      'packages/acp',
+      'packages/session',
+      'packages/interaction',
+      'packages/subagent',
+      'packages/plan',
+      'packages/mcp',
+    ]),
+    supportsProtocolDiff: false,
+  }),
+  antigravity: Object.freeze({
+    kind: 'closed-source',
+    changelogUrl: 'https://antigravity.google/docs/changelog',
+    changelogNote: '重点查阅 Antigravity CLI / ACP 相关版本更新条目',
+    cliProbes: Object.freeze([
+      'agy --help / agy acp --help',
+      'ACP initialize 握手（agentCapabilities / promptCapabilities / configOptions / availableModels）',
+    ]),
+  }),
+  claude: Object.freeze({
+    kind: 'closed-source',
+    changelogUrl: 'https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md',
+    changelogNote: '以 Anthropic 官方 CHANGELOG 为准（若本机存在第三方非官方镜像仓，严禁当作官方源码真值）',
+    cliProbes: Object.freeze([
+      'claude --help',
+      'stream-json system/init 握手（capabilities / tools / slash_commands / skills / permissionMode）',
+    ]),
+  }),
+});
+
+/** 解析指定引擎的上游核查来源（只返回相对路径与是否检出，不泄露本机绝对路径）。 */
+export function resolveUpstreamAuditSource(engine, { repoRoot = ROOT } = {}) {
+  const spec = UPSTREAM_AUDIT_SOURCES[engine];
+  if (!spec) return undefined;
+  if (spec.kind === 'open-source') {
+    const detectedRelPath = spec.defaultRelPaths.find((rel) => existsSync(join(repoRoot, rel, '.git'))) ?? null;
+    return {
+      ...spec,
+      detectedRelPath,
+    };
+  }
+  return { ...spec };
+}
+
+/**
+ * 汇总指定引擎的四张单一真源「未支持/降级/豁免/不可录」复查清单（纯只读）。
+ * fail-closed：未知引擎或未能从 `ENGINE_CAPABILITIES` 解析到该引擎时抛错，绝不静默返回空清单。
+ */
+export function buildUnsupportedCapabilityAudit(engine, options = {}) {
+  const capSource =
+    options.capabilitiesSource ??
+    readFileSync(options.capabilitiesFile ?? PATHS.capabilitiesFile, 'utf8');
+  const matrixPath = options.parityMatrixFile ?? PATHS.parityMatrixFile;
+  const matrixSource =
+    options.parityMatrixSource ??
+    (existsSync(matrixPath) ? readFileSync(matrixPath, 'utf8') : '');
+  const gapsData =
+    options.gaps ??
+    (existsSync(options.gapsFile ?? PATHS.gapsFile)
+      ? JSON.parse(readFileSync(options.gapsFile ?? PATHS.gapsFile, 'utf8'))
+      : {});
+
+  const { capabilities, subagentFields } = parseCapabilityDeclarationsByEngine(capSource);
+  if (!Object.prototype.hasOwnProperty.call(capabilities, engine)) {
+    const known = Object.keys(capabilities).join(' / ') || '(无)';
+    throw new Error(`未在 ENGINE_CAPABILITIES 中找到引擎 ${String(engine)}（已知：${known}）`);
+  }
+  const waivedByEngine = matrixSource ? parseParityWaivedByEngine(matrixSource) : {};
+  const unsupportedFaces = capabilities[engine].unsupported;
+  const emulatedFaces = capabilities[engine].emulated;
+  const unsupportedSubagentFields = subagentFields[engine]?.unsupported ?? [];
+  const waivedParityFaces = waivedByEngine[engine] ?? [];
+  const unrecordableScenarios = (gapsData.unrecordable ?? [])
+    .filter((item) => item?.engine === engine)
+    .map((item) => ({ scenario: String(item.scenario ?? ''), reason: String(item.reason ?? '') }));
+  const upstreamSource = resolveUpstreamAuditSource(engine, { repoRoot: options.repoRoot ?? ROOT });
+
+  return {
+    engine,
+    ...(upstreamSource === undefined ? {} : { upstreamSource }),
+    unsupportedFaces,
+    emulatedFaces,
+    unsupportedSubagentFields,
+    waivedParityFaces,
+    unrecordableScenarios,
+    counts: {
+      unsupportedFaces: unsupportedFaces.length,
+      emulatedFaces: emulatedFaces.length,
+      unsupportedSubagentFields: unsupportedSubagentFields.length,
+      waivedParityFaces: waivedParityFaces.length,
+      unrecordableScenarios: unrecordableScenarios.length,
+      total:
+        unsupportedFaces.length +
+        emulatedFaces.length +
+        unsupportedSubagentFields.length +
+        waivedParityFaces.length +
+        unrecordableScenarios.length,
+    },
+  };
+}
+
+/** 解析 semver 核心三段（容忍前导 `v` 与 prerelease/build 后缀）。 */
+export function parseSemverCore(version) {
+  if (typeof version !== 'string') return undefined;
+  const m = /^\s*v?(\d+)\.(\d+)(?:\.(\d+))?/i.exec(version.trim());
+  if (!m) return undefined;
+  return { major: Number(m[1]), minor: Number(m[2]), patch: m[3] === undefined ? 0 : Number(m[3]) };
+}
+
+/** 判定版本跃迁等级：major / zero-minor（0.x 次版本）/ minor / patch / same / unknown。 */
+export function classifyVersionJump(fromVersion, toVersion) {
+  const from = typeof fromVersion === 'string' && fromVersion.trim() !== '' ? fromVersion.trim() : null;
+  const to = typeof toVersion === 'string' && toVersion.trim() !== '' ? toVersion.trim() : null;
+  if (from === null || to === null) return { kind: 'unknown', from, to };
+  if (from === to) return { kind: 'same', from, to };
+  const a = parseSemverCore(from);
+  const b = parseSemverCore(to);
+  if (!a || !b) return { kind: 'unknown', from, to };
+  if (a.major !== b.major) return { kind: 'major', from, to };
+  if (a.major === 0 && a.minor !== b.minor) return { kind: 'zero-minor', from, to };
+  if (a.minor !== b.minor) return { kind: 'minor', from, to };
+  return { kind: 'patch', from, to };
+}
+
+const CAPABILITY_SURFACE_FIELD_RE =
+  /(?:^|[._$/-])(?:capabilit|promptCapabilit|tools|commands|slash_commands|skills|methods|configOptions|agent_config|steer|plan|compact|fork|goal|swarm|tower|subagent|thinking|effort|modes|permissionMode|mcp)/i;
+
+/** 从帧普查差异与显式协议新增面中提取「可能解锁旧能力」的新增协议/能力位信号。 */
+export function detectCapabilitySurfaceSignals({ censusDiff, protocolDiffAdded = [] } = {}) {
+  const signals = [];
+  if (censusDiff && typeof censusDiff === 'object') {
+    const addedFrames = Array.isArray(censusDiff.frameTypesAdded) ? censusDiff.frameTypesAdded : [];
+    if (addedFrames.length > 0) {
+      signals.push(`新增帧类型：${addedFrames.slice(0, 8).join(', ')}`);
+    }
+    const unclassified = Array.isArray(censusDiff.unclassifiedFrames) ? censusDiff.unclassifiedFrames : [];
+    if (unclassified.length > 0) {
+      signals.push(`未分类帧：${unclassified.slice(0, 8).join(', ')}`);
+    }
+    const fieldDiffs = censusDiff.fieldDiffs && typeof censusDiff.fieldDiffs === 'object' ? censusDiff.fieldDiffs : {};
+    const capabilityFieldHits = [];
+    for (const [frameKey, diff] of Object.entries(fieldDiffs)) {
+      const addedFields = Array.isArray(diff?.addedFields) ? diff.addedFields : [];
+      for (const field of addedFields) {
+        if (CAPABILITY_SURFACE_FIELD_RE.test(field)) {
+          capabilityFieldHits.push(`${frameKey}.${field}`);
+        }
+      }
+    }
+    if (capabilityFieldHits.length > 0) {
+      signals.push(`新增能力/协议字段：${capabilityFieldHits.slice(0, 8).join(', ')}`);
+    }
+  }
+  if (Array.isArray(protocolDiffAdded) && protocolDiffAdded.length > 0) {
+    signals.push(`protocol:diff 新增面：${protocolDiffAdded.slice(0, 8).join(', ')}`);
+  }
+  return signals;
+}
+
+/**
+ * 评估升级体检是否应触发 S1b「未支持/降级能力复查」：
+ *   · required（强制复查）：主版本跃迁 / 0.x 次版本跃迁 / 协议或能力位出现新增面；
+ *   · recommended（提示按需复查）：普通 minor 跃迁且无上述强信号；
+ *   · none：同版本、patch 小版本或未知版本且无新增协议/能力面信号。
+ */
+export function assessUnsupportedCapabilityRecheck({
+  engine,
+  fromVersion,
+  toVersion,
+  censusDiff,
+  protocolDiffAdded,
+  audit,
+  ...auditOptions
+}) {
+  const versionJump = classifyVersionJump(fromVersion, toVersion);
+  const surfaceSignals = detectCapabilitySurfaceSignals({ censusDiff, protocolDiffAdded });
+  const reasons = [];
+  if (versionJump.kind === 'major') {
+    reasons.push(`主版本跃迁（${versionJump.from} → ${versionJump.to}）`);
+  } else if (versionJump.kind === 'zero-minor') {
+    reasons.push(`0.x 次版本跃迁（${versionJump.from} → ${versionJump.to}）`);
+  }
+  if (surfaceSignals.length > 0) {
+    reasons.push(`协议/能力位出现新增面（${surfaceSignals.join('；')}）`);
+  }
+  let level = 'none';
+  if (reasons.length > 0) {
+    level = 'required';
+  } else if (versionJump.kind === 'minor') {
+    level = 'recommended';
+    reasons.push(`普通次版本跃迁（${versionJump.from} → ${versionJump.to}），建议按需复查`);
+  }
+  const resolvedAudit =
+    level === 'none' ? undefined : (audit ?? buildUnsupportedCapabilityAudit(engine, auditOptions));
+  return {
+    engine,
+    level,
+    versionJump,
+    surfaceSignals,
+    reasons,
+    ...(resolvedAudit === undefined ? {} : { audit: resolvedAudit }),
+  };
+}
+
 function stable(value) {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
@@ -508,6 +963,7 @@ function selftest() {
     const dirs = {
       snapshots: join(root, 'test', 'snapshots'),
       matrixTest: join(root, 'test', 'engineScenarioMatrix.test.ts'),
+      parityMatrixFile: join(root, 'test', 'engineParity.matrix.ts'),
       extraFile: join(root, 'scripts', 'engine-scenario-extras.json'),
       gapsFile: join(root, 'scripts', 'engine-scenario-gaps.json'),
       tiersFile: join(root, 'src', 'shared', 'engineTiers.ts'),
@@ -587,15 +1043,119 @@ function selftest() {
       );
       writeFileSync(
         dirs.capabilitiesFile,
-        "export type CapabilityFaceId = | 'turnEnvelope' | 'fork';\nexport const ENGINE_CAPABILITIES = {\n  engone: {\n    turnEnvelope: N('f', 't'),\n    fork: N('f', 't2'),\n  },\n};\n",
+        "export type CapabilityFaceId = | 'turnEnvelope' | 'fork' | 'steerCancel' | 'subagentRoles';\n" +
+          "export const ENGINE_CAPABILITIES = {\n" +
+          "  engone: {\n" +
+          "    turnEnvelope: N('f', 't'),\n" +
+          "    fork: N('f', 't2'),\n" +
+          "    steerCancel: U('无撤回端点且受理后不可撤销', '隐藏撤回按钮'),\n" +
+          "    subagentRoles: E('via host config', { file: 'f', title: 'neg' }, { file: 'f', title: 'path' }),\n" +
+          "  },\n" +
+          "} satisfies Record<string, unknown>;\n" +
+          "export const SUBAGENT_CARD_FIELDS = {\n" +
+          "  engone: {\n" +
+          "    stats: U('协议不提供子代理用量统计字段', '展示用量不可得'),\n" +
+          "  },\n" +
+          "};\n",
+      );
+      writeFileSync(
+        dirs.parityMatrixFile,
+        "export const ENGINE_PARITY = {\n" +
+          "  'registry.mcpEngineId': { engone: W('引擎共享 server 无逐会话 MCP 注入通道') },\n" +
+          "};\n",
       );
       // map basic-turn? engone only has fixture 'a', while turnEnvelope maps to 'basic-turn' -> 2 gaps
       const capGaps = buildNativeCapabilityGaps();
       assertEq(capGaps.totalGaps, 2, '未覆盖 native 面应计入缺口');
       const ratchetErr = checkCapabilityGapRatchet(capGaps, { totalGaps: 1, byEngine: { engone: 1 } });
       assertEq(ratchetErr.length > 0, true, '缺口回升时棘轮必须报警');
+
+      // S1b 未支持/降级能力复查清单正/反例
+      const audit = buildUnsupportedCapabilityAudit('engone');
+      assertEq(audit.counts.unsupportedFaces, 1, 'S1b 解析 unsupported 能力面');
+      assertEq(audit.counts.emulatedFaces, 1, 'S1b 解析 emulated 能力面');
+      assertEq(audit.counts.unsupportedSubagentFields, 1, 'S1b 解析 unsupported 子代理字段');
+      assertEq(audit.counts.waivedParityFaces, 1, 'S1b 解析 waived 矩阵面');
+      assertEq(audit.counts.unrecordableScenarios, 1, 'S1b 解析 unrecordable 场景');
+      let unknownEngineRejected = false;
+      try {
+        buildUnsupportedCapabilityAudit('nonexistent-engine');
+      } catch {
+        unknownEngineRejected = true;
+      }
+      assertEq(unknownEngineRejected, true, 'S1b 未知引擎必须 fail-closed 抛错');
+
+      // 版本跃迁与协议新增面触发分级正/反例
+      assertEq(
+        assessUnsupportedCapabilityRecheck({ engine: 'engone', fromVersion: '18.22.0', toVersion: '19.0.0' }).level,
+        'required',
+        '主版本跃迁必须触发 required',
+      );
+      assertEq(
+        assessUnsupportedCapabilityRecheck({ engine: 'engone', fromVersion: '0.2.2', toVersion: '0.3.0' }).level,
+        'required',
+        '0.x 次版本跃迁必须触发 required',
+      );
+      assertEq(
+        assessUnsupportedCapabilityRecheck({
+          engine: 'engone',
+          fromVersion: '2.1.322',
+          toVersion: '2.1.331',
+          censusDiff: { frameTypesAdded: [], unclassifiedFrames: [], fieldDiffs: { 'in:proc:system': { addedFields: ['capabilities'] } } },
+        }).level,
+        'required',
+        'patch 但出现新增能力位字段必须触发 required',
+      );
+      assertEq(
+        assessUnsupportedCapabilityRecheck({
+          engine: 'engone',
+          fromVersion: '2.1.322',
+          toVersion: '2.1.331',
+          censusDiff: { frameTypesAdded: ['session.new_feature'], unclassifiedFrames: [], fieldDiffs: {} },
+        }).level,
+        'required',
+        '新增帧类型必须触发 required',
+      );
+      assertEq(
+        assessUnsupportedCapabilityRecheck({ engine: 'engone', fromVersion: '2.3.2', toVersion: '2.4.1' }).level,
+        'recommended',
+        '普通 minor 且无新增协议面应触发 recommended',
+      );
+      assertEq(
+        assessUnsupportedCapabilityRecheck({
+          engine: 'engone',
+          fromVersion: '2.1.322',
+          toVersion: '2.1.323',
+          censusDiff: { frameTypesAdded: [], unclassifiedFrames: [], fieldDiffs: { 'in:proc:result': { addedFields: ['served_by_host'] } } },
+        }).level,
+        'none',
+        '普通 patch 且无能力位/新帧信号不应误触发',
+      );
+      assertEq(
+        assessUnsupportedCapabilityRecheck({ engine: 'engone', fromVersion: '2.7.2', toVersion: '2.7.2' }).level,
+        'none',
+        '同版本且无新帧信号不应触发',
+      );
     } finally {
       PATHS = previous;
+    }
+    // 真实仓库烟测：确保真实 TS 源码（含 satisfies / 换行字符串）解析不为空，且 8 引擎上游核查来源全覆盖
+    const realKimiAudit = buildUnsupportedCapabilityAudit('kimi');
+    assertEq(realKimiAudit.counts.unsupportedFaces > 0, true, '真实仓库 kimi 应解析出 unsupported 能力面');
+    assertEq(realKimiAudit.counts.unsupportedSubagentFields > 0, true, '真实仓库 kimi 应解析出 unsupported 子代理字段');
+    assertEq(realKimiAudit.counts.waivedParityFaces > 0, true, '真实仓库 kimi 应解析出 waived 矩阵面');
+    const realEngines = Object.keys(
+      parseCapabilityDeclarationsByEngine(readFileSync(DEFAULT_PATHS.capabilitiesFile, 'utf8')).capabilities,
+    );
+    for (const eng of realEngines) {
+      const src = UPSTREAM_AUDIT_SOURCES[eng];
+      assertEq(src !== undefined, true, `UPSTREAM_AUDIT_SOURCES 缺少引擎 ${eng}`);
+      if (src.kind === 'open-source') {
+        assertEq(src.defaultRelPaths.length > 0 && src.focusPaths.length > 0, true, `${eng} 开源配置需含相对路径与重点目录`);
+        assertEq(src.defaultRelPaths.every((p) => !p.startsWith('/')), true, `${eng} 不得写入本机绝对路径`);
+      } else {
+        assertEq(src.changelogUrl.startsWith('https://'), true, `${eng} 闭源配置需含官方 HTTPS changelog URL`);
+      }
     }
     console.log('engine-scenario-coverage selftest：全部通过');
   } finally {

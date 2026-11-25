@@ -21,6 +21,7 @@ import { reconcileEngineExited } from './backgroundLivenessReconciler';
 import { formatLiveTextSnippet, formatToolUpsert, materializeTurnText } from './sessionPersistenceHelpers';
 import type { EventRouterHost } from './sessionRouterTypes';
 import type { LiveSession } from './sessionTypes';
+import { canClaimDispatchOwnerOnTurnStart } from './steerLifecycleCoordinator';
 
 export interface SessionEventHandlerDeps {
   readonly host: EventRouterHost;
@@ -88,13 +89,13 @@ export function handleEngineStreamEvent(
     return { stop: false, event };
   }
   if (event.type === 'steer.confirmed') {
+    host.queueCoordinator?.onSteerConfirmed(sessionId, event.messageId, event.turnId);
     host.flushPendingSteerEcho(sessionId, event.messageId, event.turnId);
-    host.queueCoordinator?.onSteerConfirmed(sessionId, event.messageId);
     return { stop: true };
   }
   if (event.type === 'steer.cancelled') {
-    host.cancelPendingSteerEcho(sessionId, event.messageId);
-    host.queueCoordinator?.onSteerCancelled(sessionId, event.messageId);
+    host.cancelPendingSteerEcho(sessionId, event.messageId, event.reason === 'engine');
+    host.queueCoordinator?.onSteerCancelled(sessionId, event.messageId, event.reason);
     return { stop: false, event };
   }
   if (event.type === 'tool.upsert') {
@@ -475,8 +476,13 @@ function applyTurnStartedEvent(
   event: Extract<EngineStreamEvent, { type: 'turn.started' }>,
   eventEpoch: number = s.adapterEpoch ?? 0,
 ): void {
-  const owner = host.turnOrdering.dispatchOwnerFor?.(sessionId, eventEpoch);
-  host.commandCausality?.bindTurnStarted(sessionId, eventEpoch, event.turnId, owner?.commandId);
+  if (canClaimDispatchOwnerOnTurnStart(event)) {
+    const owners = host.turnOrdering.dispatchOwnersFor?.(sessionId, eventEpoch);
+    const ownerCommandId =
+      owners?.find((entry) => entry.commandId)?.commandId ??
+      host.turnOrdering.dispatchOwnerFor?.(sessionId, eventEpoch)?.commandId;
+    host.commandCausality?.bindTurnStarted(sessionId, eventEpoch, event.turnId, ownerCommandId);
+  }
   host.turnError.delete(sessionId);
   if (s.meta.status !== 'running' && s.meta.status !== 'awaiting') {
     s.meta.status = 'running';

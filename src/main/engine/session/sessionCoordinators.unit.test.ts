@@ -616,6 +616,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
         setDispatchOwner: () => undefined,
         waitCancelQuiescence: async () => undefined,
         armCancelQuiescence: () => undefined,
+        flushAcceptedBoundaryAfterTurnClose: () => undefined,
         queueBoundarySteer: () => undefined,
       },
       dispatchingCount,

@@ -15,6 +15,8 @@ import {
   createAuthoritativeKernelModes,
   decodeResult,
   defineProtocolProfile,
+  SteerKernelController,
+  type CanonicalFrame,
   type ProtocolProfile,
   type TurnSettlementClock,
   type UsageInFlightSnapshot,
@@ -765,6 +767,148 @@ describe('engine state-machine property invariants', () => {
         }
       }),
       { numRuns: 300, seed: 20_261_121 },
+    );
+  });
+
+  it('K8 steer kernel keeps confirmation/cancel/epoch invariants across random races (300 runs)', () => {
+    type SteerOp =
+      | 'register'
+      | 'confirm'
+      | 'cancel-cycle'
+      | 'consumed'
+      | 'unknown'
+      | 'engine-cancel'
+      | 'turn-normal'
+      | 'turn-abort'
+      | 'epoch'
+      | 'forget';
+    const operation = fc.constantFrom<SteerOp>(
+      'register',
+      'confirm',
+      'cancel-cycle',
+      'consumed',
+      'unknown',
+      'engine-cancel',
+      'turn-normal',
+      'turn-abort',
+      'epoch',
+      'forget',
+    );
+    const topology = fc.constantFrom<'in-turn' | 'hybrid' | 'turn-splitting'>(
+      'in-turn',
+      'hybrid',
+      'turn-splitting',
+    );
+    const command = fc.record({
+      op: operation,
+      messageId: fc.constantFrom('a', 'b', 'c', 'd'),
+      turnId: fc.constantFrom(1, 2),
+    });
+
+    fc.assert(
+      fc.property(
+        topology,
+        fc.array(command, { minLength: 1, maxLength: 40 }),
+        (turnTopology, commands) => {
+          const frames: CanonicalFrame[] = [];
+          const registered = new Set<string>();
+          const withdrawn = new Set<string>();
+          const confirmedByEpoch = new Map<string, number>();
+          let epochRef = 1;
+          const kernel: SteerKernelController = new SteerKernelController(
+            {
+              ackMode: 'confirmable',
+              turnTopology,
+              cancelSupported: true,
+              boundarySignalKind: 'none',
+              handoffTimeoutMs: 4_000,
+            },
+            (frame) => {
+              frames.push(frame);
+              if (frame.kind === 'steer.confirmed') {
+                // 确认只可能落在本代已登记且未被用户撤回的项上，且严格一次。
+                expect(registered.has(frame.messageId)).toBe(true);
+                expect(withdrawn.has(frame.messageId)).toBe(false);
+                const key = `${epochRef}:${frame.messageId}`;
+                confirmedByEpoch.set(key, (confirmedByEpoch.get(key) ?? 0) + 1);
+                expect(confirmedByEpoch.get(key)!).toBeLessThanOrEqual(1);
+                return;
+              }
+              if (frame.kind !== 'steer.cancelled') return;
+              expect(registered.has(frame.messageId)).toBe(true);
+              expect(withdrawn.has(frame.messageId)).toBe(false);
+              if (frame.reason === 'user') withdrawn.add(frame.messageId);
+            },
+          );
+
+          for (const command of commands) {
+            const { op, messageId, turnId } = command;
+            const pendingBefore = kernel.pendingCount();
+            const epoch = kernel.currentEpoch();
+
+            if (op === 'register') {
+              expect(kernel.registerPending({ messageId, turnId, externalKey: `ext-${messageId}` })).toBe(true);
+              registered.add(messageId);
+              withdrawn.delete(messageId);
+              continue;
+            }
+            if (op === 'confirm') {
+              kernel.confirm(frames.length % 2 === 0 ? messageId : `ext-${messageId}`);
+              continue;
+            }
+            if (op === 'cancel-cycle') {
+              const begun = kernel.beginCancel(messageId);
+              if (begun.status === 'pending') kernel.settleCancel(messageId, 'cancelled');
+              else kernel.settleCancel(messageId, 'cancelled', { origin: 'user' });
+              continue;
+            }
+            if (op === 'consumed' || op === 'unknown') {
+              kernel.beginCancel(messageId);
+              kernel.settleCancel(messageId, op === 'consumed' ? 'consumed' : 'unknown');
+              continue;
+            }
+            if (op === 'engine-cancel') {
+              kernel.cancelByEngine(frames.length % 2 === 0 ? messageId : `ext-${messageId}`);
+              continue;
+            }
+            if (op === 'turn-normal') {
+              const result = kernel.onTurnEnded({ turnId, stopReason: 'end_turn' });
+              expect(result.cancelled.length + result.retained.length + result.dropped.length).toBe(
+                pendingBefore,
+              );
+              if (turnTopology === 'in-turn') {
+                expect(
+                  result.retained.every((entry) => entry.turnId !== undefined && entry.turnId !== turnId),
+                ).toBe(true);
+              }
+              if (turnTopology === 'hybrid' || turnTopology === 'turn-splitting') {
+                expect(result.cancelled).toEqual([]);
+              }
+              continue;
+            }
+            if (op === 'turn-abort') {
+              const result = kernel.onTurnEnded({ turnId, stopReason: 'cancelled' });
+              expect(result.cancelled.length + result.dropped.length).toBe(pendingBefore);
+              expect(kernel.pendingCount()).toBe(0);
+              continue;
+            }
+            if (op === 'epoch') {
+              kernel.reset('epoch');
+              expect(kernel.pendingCount()).toBe(0);
+              expect(kernel.currentEpoch()).toBe(epoch + 1);
+              epochRef = kernel.currentEpoch();
+              withdrawn.clear();
+              continue;
+            }
+            kernel.forget(messageId);
+          }
+
+          expect(kernel.currentEpoch()).toBe(epochRef);
+          expect(kernel.pendingCount()).toBeLessThanOrEqual(64);
+          for (const count of confirmedByEpoch.values()) expect(count).toBeLessThanOrEqual(1);
+        },
+      ),
+      { numRuns: 300, seed: 20_261_125 },
     );
   });
 });

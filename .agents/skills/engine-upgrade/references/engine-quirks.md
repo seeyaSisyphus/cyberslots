@@ -32,6 +32,11 @@
   - Prompt 必须点名真实工具：`claude` / `dsh` 用 Bash `run_in_background: true`；`kimi` 须点名 `task` + `run_in_background: true`；`opencode` 用 `task` + `background: true`。
 - **`plan` 场景**：
   - 须在 `prompt` 前调用 `adapter.setPlanMode(true)`，并断言协议确认与计划产出（`omp` 无 plan 轴；`dsh` / `pi` 机制不支持）。
+- **`steer` 场景与拓扑差异（K8 `SteerKernelProfile` + `@shared/steerPolicy`）**：
+  - `steer` 已退出共享基础矩阵并由 `engine-scenario-extras.json` 按支持引擎要求（`antigravity` 为 `unsupported`）；各引擎画像为：`confirmable` + `in-turn`（`codex`/`dsh`）、`confirmable` + `turn-splitting`（`opencode`）、`confirmable` + `hybrid`（`claude`/`kimi`）、`boundary-emulated` + `in-turn`（`omp`/`pi`，严禁伪造 `steer.confirmed`，回合末无新输出落 `turn_end` 后）。
+  - 录制器额外提供双轨探针 `steer-during-tool`（要求前台工具在跑证据）与 `steer-with-background`（要求后台任务在跑证据），登记在 `engine-scenario-extras.json#probes`。
+- **后台非阻塞提问（`question-background`）**：
+  - 遵循 `@shared/interactionPolicy` 二维存活模型（`background`/`blocking`/`persistence: 'turn' | 'session'`）；跨 `turn.ended` 存活的会话卡不得被正常收尾裸取消，取消哨兵统一用 `CANCELLED_INTERACTION_OPTION_ID`。
 - **脱敏结构键保真**：
   - 结构枚举键按引擎登记于 `ENGINE_DEFAULTS[engine].preserveKeys`；`jsonrpc`、`sessionUpdate` 等协议常量若误脱敏会导致 ACP SDK 拒收整条流；审批枚举按帧类型（如 `isOmpApprovalSelectFrame`）显式保真。
 - **回放断言只钉语义不变量（契约 598）**：
@@ -39,12 +44,12 @@
 
 ## 3. 各引擎专用排障点
 
-- **`kimi`**：`detectKap()` + `KapServerHost({ adoptExternal: false })` 确保录制不接管用户正在运行的外部实例；协议以 `kimi-code >= 2.5.0` 为最低基准（契约 505/525），2.5 任务态只走顶层 `task` / `task.list` 扁平帧并以 `detached` 判后台（不得以 `kind === 'subagent'` 替代），版本区间差异走 `<id>.plugin.ts` 的 `protocolProfile.versionOverrides`。
+- **`kimi`**：`detectKap()` + `KapServerHost({ adoptExternal: false })` 确保录制不接管用户正在运行的外部实例；协议以 `kimi-code >= 2.5.0` 为最低基准（契约 505/525），2.5 任务态只走顶层 `task` / `task.list` 扁平帧并以 `detached` 判后台（不得以 `kind === 'subagent'` 替代）；原生 `steerAck` 走主 agent transcript `item.ended(user_message)` 的 `prompt_ids` + `placement`（`hybrid` 拓扑：`steer` 同回合 / `opener` 切回合）；后台提问（`background: true`）跨 `turn.ended` 存活；版本区间差异走 `<id>.plugin.ts` 的 `protocolProfile.versionOverrides`。
 - **`opencode`**：本机配置通常在 provider 下（未传可用 `--model-id <provider>/<model>` 时默认档可能 401）；`approval` 场景须用 `--config-profile permission-ask` 在隔离环境注入 agent 级权限询问；结束/超时须通过 `killPortListeners`（限定 `lsof -ti tcp:<port> -sTCP:LISTEN`）清理 double-fork 守护进程；`idle-timeout` 看门狗对持续发 SSE 心跳的挂起无效。
 - **`omp`**：异步后台子代理呈两回合自发续跑（`spontaneous-two-turn`），录制须等到 Turn 2 续跑收口；`compact` 阈值依赖多轮累计上下文，单轮短文本返回 noop。
 - **`pi`**：要求高版本 Node，可用 `PI_NODE` 指向当前兼容运行时；`input`/`editor` 类 `extension_ui_request` 不可合成提交按钮；无 `plan`/`subagent` 通道；升级对齐须同步覆盖 `pi.manifest.ts` 与扩展录制场景。
 - **`claude` / `codex`**：
-  - `claude` 的 `steer` 会另起一回合（`waitForEndTurns(2)`），`result.modelUsage` 为会话累计，多回合/压缩场景按差分核算。
+  - `claude` 的 `steer` 属 `confirmable` + `hybrid`（常规注入会另起一回合 `waitForEndTurns(2)`，回合间连续多条按 `user_message_uuids` 集合精确扣减），`result.modelUsage` 为会话累计，多回合/压缩场景按差分核算。
   - `codex` 在 `thread/resume` 后可能补发上一回合累计 `thread/tokenUsage/updated`，须按 `turnId` 过滤归属；`subagent` 先开 `toolName:'subagent'` 壳，任务书来自异步 `thread/list`。
   - `codex`（Linux 沙箱硬依赖）：`workspace-write` 档的文件写入（含模型把 `apply_patch` 写进 shell、被引擎拦成 `item/fileChange` 的那条路径）**一律经 bubblewrap + 非特权 user namespace 执行**。宿主禁 userns 时（如 Ubuntu 默认 `kernel.apparmor_restrict_unprivileged_userns=1`，症状 `bwrap: setting up uid map: Permission denied`）`edit` 场景必然录不出来，且**与 codex 版本无关**（同机换任何版本都失败，`--keep-wire` 可观到「Failed to write file」）；先跑 `unshare -Ur true` 判定「宿主限制 vs 适配器问题」，修复属宿主/运维动作（放行 userns，或给 bwrap 的 AppArmor profile 加 `userns,`），**严禁**改 yolo/无沙箱档或换 prompt 造弱证据来伪造 `edit` 覆盖（会让基线永久丢掉文件变更审批帧）。同机 `shell` / 审批类场景仍可录（命令走审批升级在沙箱外执行），故「其余场景全绿、只有 `edit` 红」是宿主沙箱故障的典型指纹。
-- **`antigravity`**：合并计费池（Gemini + Argon）与模型配额隔离（`restrictedAt` 永久粘性熔断，仅手动重登/退出/删槽清除），默认模型无额度时 `agy acp` 可能将配额提示当文本返回；目录探针直接由 `availableModels` variant 矩阵提取 efforts（零切模/零 `loadSession`、按 `cliVersion` 缓存），且目录/探针等非方言辅助文件同样受 `raw-wire-outside-dialect` 守卫约束；已开启会话二次恢复优先走 `session/resume` 避开历史重放；`spontaneousShowStats: false` 基线下仅当自起接续/错误回合有用户可见输出时通过 `prepareAntigravityTurnEndMeta` 显式置 `showStats: true`（契约 575），且转录旁路与 ACP 静默收尾共用 `SelfResumedQuietMonitor` + `skipTranscriptSync`；`PromptResponse.usage` 按单回合整份取用不做累计差分。
+- **`antigravity`**：账号额度池已收敛为 Gemini 双通道（不再单列 Argon）并按模型配额隔离（`restrictedAt` 永久粘性熔断，仅手动重登/退出/删槽清除），默认模型无额度时 `agy acp` 可能将配额提示当文本返回；目录探针直接由 `availableModels` variant 矩阵提取 efforts（零切模/零 `loadSession`、按 `cliVersion` 缓存），且目录/探针等非方言辅助文件同样受 `raw-wire-outside-dialect` 守卫约束；已开启会话二次恢复优先走 `session/resume` 避开历史重放；`spontaneousShowStats: false` 基线下仅当自起接续/错误回合有用户可见输出时通过 `prepareAntigravityTurnEndMeta` 显式置 `showStats: true`（契约 575），且转录旁路与 ACP 静默收尾共用 `SelfResumedQuietMonitor` + `skipTranscriptSync`；`PromptResponse.usage` 按单回合整份取用不做累计差分；`steer` 保持 `unsupported`。

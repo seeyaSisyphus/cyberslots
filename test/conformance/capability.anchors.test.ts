@@ -109,6 +109,64 @@ describe('锚点 · kimi', () => {
     await session.dispose();
   });
 
+  it('kimi.goalLiveEdit：supportsLiveGoalEdit 为真，busy 时走 goal_control:edit 原地改写不打断在跑回合', async () => {
+    const session = await kimi();
+    const { adapter, calls } = session;
+    expect(adapter.supportsLiveGoalEdit).toBe(true);
+    await session.pushGoalFeed({
+      id: 'g-live',
+      objective: '旧目标',
+      status: 'active',
+      tokens_used: 12,
+      wall_clock_ms: 1000,
+    });
+    const turnTask = adapter.prompt('hi');
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.path.includes('/prompts'))).toBe(true);
+    });
+    const callsBefore = calls.length;
+    await adapter.setGoal('新目标');
+    const editPosts = calls
+      .slice(callsBefore)
+      .filter((c) => c.method === 'POST' && c.path.endsWith('/profile'))
+      .map((c) => c.body);
+    expect(editPosts).toEqual([
+      {
+        agent_config: {
+          goal_control: 'edit',
+          goal_objective: '新目标',
+        },
+      },
+    ]);
+    expect(calls.slice(callsBefore).some((c) => c.path.endsWith('/prompts'))).toBe(false);
+    expect(
+      calls
+        .slice(callsBefore)
+        .some((c) => (c.body?.agent_config as { goal_control?: string } | undefined)?.goal_control === 'cancel'),
+    ).toBe(false);
+    const now = new Date().toISOString();
+    await session.pushTurnStarted({
+      turn_id: 't-live',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'running',
+      started_at: now,
+      steps: [],
+    });
+    await session.pushTurnEnded({
+      turn_id: 't-live',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'ended',
+      outcome: 'completed',
+      started_at: now,
+      ended_at: now,
+      steps: [],
+    });
+    await turnTask;
+    await session.dispose();
+  });
+
   it('kimi.steer：活跃回合内注入 prompts:steer（返回 true）', async () => {
     const session = await kimi();
     const { adapter, calls } = session;
@@ -1282,35 +1340,56 @@ describe('锚点 · emulated 负锚点（证明不产原生面）', () => {
     await dispose();
   });
 
-  it('kimi 负锚点：不产 steer.confirmed（引擎无该事件）', async () => {
-    const session = await kimi();
+  it('kimi.steerAck：transcript user_message 命中 prompt_id 时发 steer.confirmed', async () => {
+    let promptCount = 0;
+    const session = await kimi({
+      onRest: (method, path) => {
+        if (method !== 'POST' || path !== '/sessions/sess-1/prompts') return undefined;
+        promptCount += 1;
+        return { prompt_id: `prompt-${promptCount}`, status: promptCount === 1 ? 'running' : 'queued' };
+      },
+    });
     const turnTask = session.adapter.prompt('hi');
     await vi.waitFor(() => {
       expect(session.calls.some((c) => c.path.includes('/prompts'))).toBe(true);
     });
-    await session.adapter.steer('补一句');
-    expect(of(session.events, 'steer.confirmed')).toHaveLength(0);
+    await session.adapter.steer('补一句', undefined, 'm-kimi-steer');
     const now = new Date().toISOString();
     await session.pushTurnStarted({
-      turn_id: 't-neg',
+      turn_id: 't-native-steer',
       ordinal: 1,
       kind: 'agent',
       status: 'running',
       started_at: now,
       steps: [],
     });
-    await session.pushItemStarted('t-neg', {
+    await session.pushItemEnded('t-native-steer', {
       type: 'user_message',
-      item_id: 'um-neg',
+      item_id: 'um-native-open',
       status: 'ended',
+      outcome: 'completed',
       created_at: now,
       prompt_ids: ['prompt-1'],
       placement: 'opener',
       origin: { kind: 'user' },
       text: 'hi',
     });
+    await session.pushItemEnded('t-native-steer', {
+      type: 'user_message',
+      item_id: 'um-native-steer',
+      status: 'ended',
+      outcome: 'completed',
+      created_at: now,
+      prompt_ids: ['prompt-2'],
+      placement: 'steer',
+      origin: { kind: 'user' },
+      text: '补一句',
+    });
+    expect(of(session.events, 'steer.confirmed')).toEqual([
+      { type: 'steer.confirmed', turnId: 1, messageId: 'm-kimi-steer' },
+    ]);
     await session.pushTurnEnded({
-      turn_id: 't-neg',
+      turn_id: 't-native-steer',
       ordinal: 1,
       kind: 'agent',
       status: 'ended',

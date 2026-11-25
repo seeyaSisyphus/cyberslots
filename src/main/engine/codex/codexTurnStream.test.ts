@@ -3,6 +3,7 @@ import type { EngineEvent } from '@shared/types';
 import {
   DEFAULT_QUESTION_KERNEL_PROFILE,
   QuestionKernelController,
+  SteerKernelController,
   TurnLifecycleKernel,
   TurnSettlementController,
 } from '../ir';
@@ -54,6 +55,10 @@ function createFixture() {
       throw new Error('rpc not expected');
     },
   });
+  const steerKernel = new SteerKernelController(
+    { ackMode: 'confirmable', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'none', handoffTimeoutMs: 4_000 },
+    kernel,
+  );
   const questionKernel = new QuestionKernelController(DEFAULT_QUESTION_KERNEL_PROFILE, kernel);
   const interactions: CodexInteractions = new CodexInteractions({
     kernel,
@@ -85,7 +90,7 @@ function createFixture() {
     emitPlanDocument: (id, text) => kernel.applyIntent({ kind: 'plan.document', turnId: id, text }),
     emitUsageUpdate: (used, size) => kernel.applyIntent({ kind: 'usage.update', used, size }),
     emitGoalUpdate: (goal) => kernel.applyIntent({ kind: 'goal.update', goal }),
-    emitSteerConfirmed: (id, messageId) => kernel.applyIntent({ kind: 'steer.confirmed', turnId: id, messageId }),
+    steerKernel,
     emitModels: vi.fn(),
     getCwd: () => '/repo',
     getThreadId: () => 'main-thread',
@@ -105,13 +110,13 @@ function createFixture() {
     releaseTool,
   };
   const stream = new CodexTurnStream(host, toolCards, subagents, interactions);
-  return { events, stream, holdTool, releaseTool };
+  return { events, stream, holdTool, releaseTool, steerKernel };
 }
 
 describe('CodexTurnStream', () => {
   it('routes main-thread text, plan, usage, and steer confirmations', () => {
-    const { events, stream } = createFixture();
-    stream.pendingSteerIds.add('steer-1');
+    const { events, stream, steerKernel } = createFixture();
+    steerKernel.registerPending({ messageId: 'steer-1', turnId: 1 });
 
     stream.onNotification('item/agentMessage/delta', { delta: 'Hello ', itemId: 'm1' });
     stream.onNotification('turn/plan/updated', { plan: [{ step: 'Check tests', status: 'inProgress' }] });

@@ -47,6 +47,8 @@ export interface FoldCtx {
   uuid?: () => string;
   /** 当前显式 prompt 的唯一认领者；自起/回放回合不得按消息位置猜测。 */
   dispatchOwner?: { messageId: string; origin: string };
+  /** 同一 turn.started 可认领的全部边界消息；缺省保持单 owner 兼容。 */
+  dispatchOwnerIds?: readonly string[];
 }
 
 // ------------------------------------------------------------------ 计划文档
@@ -466,15 +468,16 @@ export function foldPermissionResolvedEvent(
   });
 }
 
-/** Kimi 首回合拆号留下的空 active 统计：真实后台回合与空壳在百毫秒级连续收尾，
- *  时长一致；空壳没有自身产出或用量。判据刻意保持窄口径，正常空回合不误删。 */
+/** 历史落盘的 Kimi 首回合拆号空 active 统计：真实后台回合与空壳在百毫秒级连续收尾，
+ *  时长一致；空壳没有自身产出或用量。仅保留倒置旧消息的只读兼容，正常单调新产流不得命中；
+ *  主回合同步结清后若再出现该形态，应修适配器而非扩大本兜底。 */
 export function isKimiDuplicateEmptyTurnEnd(messages: readonly UnifiedMessage[], index: number): boolean {
   const current = messages[index];
   const previous = messages[index - 1];
   if (current?.kind !== 'turn_end' || previous?.kind !== 'turn_end') return false;
   if (engineManifest(current.engine)?.documentChannel !== 'kimiKap' || engineManifest(previous.engine)?.documentChannel !== 'kimiKap') return false;
   if (current.stopReason !== 'end_turn' || previous.stopReason !== 'background') return false;
-  if (current.turnId === previous.turnId || current.usage !== undefined || previous.usage === undefined) return false;
+  if (current.turnId >= previous.turnId || current.usage !== undefined || previous.usage === undefined) return false;
   if (current.durationMs === undefined || previous.durationMs === undefined) return false;
   if (Math.abs(current.durationMs - previous.durationMs) > 1_000) return false;
   if (Math.abs(current.createdAt - previous.createdAt) > 1_000) return false;

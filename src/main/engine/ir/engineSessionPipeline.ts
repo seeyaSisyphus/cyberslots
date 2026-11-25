@@ -27,6 +27,7 @@ import {
 } from './questionKernel';
 import { RetryKernelController, type RetryKernelControllerOptions } from './retryKernel';
 import type { ShadowDualRunComparator } from './shadowComparator';
+import { SteerKernelController, type SteerKernelControllerOptions } from './steerKernel';
 import {
   SubagentCardKernelController,
   type SubagentCardKernelControllerOptions,
@@ -91,6 +92,7 @@ export interface EngineSessionPipelineOptions {
   readonly retryOptions?: Omit<RetryKernelControllerOptions, 'clock' | 'shadow'>;
   readonly questionOptions?: Omit<QuestionKernelControllerOptions, 'clock' | 'shadow'>;
   readonly subagentCardOptions?: Omit<SubagentCardKernelControllerOptions, 'clock' | 'shadow'>;
+  readonly steerOptions?: Omit<SteerKernelControllerOptions, 'clock' | 'initialEpoch'>;
 }
 
 const DEFAULT_PIPELINE_CLOCK: TurnSettlementClock = {
@@ -122,6 +124,8 @@ export class EngineSessionPipeline {
   readonly retry: RetryKernelController;
   readonly question: QuestionKernelController;
   readonly subagentCard: SubagentCardKernelController;
+  /** K8 steer 唯一权威账：确认幂等、撤回竞态与回合末取消归口。 */
+  readonly steer: SteerKernelController;
 
   private readonly clock: TurnSettlementClock;
   private bgState: BackgroundKernelState = createInitialBackgroundState();
@@ -134,9 +138,26 @@ export class EngineSessionPipeline {
     this.clock = options.clock ?? DEFAULT_PIPELINE_CLOCK;
     this.profile = resolveProtocolProfile(options.profile, options.engineVersion);
 
+    // K8 的回合末取消必须发生在 `turn.ended` 送达宿主之前（契约 504：逐条
+    // `steer.cancelled` 先于唯一 turn.ended）。TurnLifecycleKernel 的所有回合
+    // 收尾（含 settlement / dispose）都汇到 emit 出口，故在此包装，而不是在
+    // 每个适配器的收尾分支重复调用。
+    const steerRef: { current?: SteerKernelController } = {};
     this.turnKernel = new TurnLifecycleKernel({
       sessionId: options.sessionId,
-      emit: options.emit,
+      emit: (event) => {
+        if (event.type === 'turn.started') {
+          steerRef.current?.onTurnStarted(event.turnId);
+        }
+        if (event.type === 'turn.ended') {
+          steerRef.current?.onTurnEnded({
+            turnId: event.turnId,
+            stopReason: event.stopReason,
+            userStopped: event.userStopped === true,
+          });
+        }
+        options.emit(event);
+      },
       engine: options.engine,
       initialEpoch: options.initialEpoch,
       initialState: options.initialState,
@@ -147,6 +168,7 @@ export class EngineSessionPipeline {
       onValidationError: options.onValidationError,
       onLifecycleAnomaly: options.onLifecycleAnomaly,
       shadowComparator: options.shadowComparator,
+      onEpochAdvanced: () => this.steer.reset('epoch'),
     });
 
     const shadow = options.shadowComparator;
@@ -178,6 +200,16 @@ export class EngineSessionPipeline {
       clock: this.clock,
       shadow,
     });
+    this.steer = new SteerKernelController(this.profile.steer, this.turnKernel, {
+      ...options.steerOptions,
+      initialEpoch: options.initialEpoch,
+      clock: {
+        now: () => this.clock.now(),
+        setTimeout: (fn, ms) => this.clock.setTimeout(fn, ms),
+        clearTimeout: (handle) => this.clock.clearTimeout(handle),
+      },
+    });
+    steerRef.current = this.steer;
   }
 
   backgroundState(): BackgroundKernelState {
@@ -283,6 +315,9 @@ export class EngineSessionPipeline {
     if (this.disposed) return;
     this.disposed = true;
     this.clearBgTimer();
+    // steer 账先清（含等待器），再让 settlement / turnKernel 收尾：dispose 后
+    // 不再有确认通道，也不补发 steer.cancelled。
+    this.steer.reset('dispose');
     // dispose 无条件全清开放交互（与 profile 无关）：销毁后不再有任何作答通道。
     this.settleQuestionsOnTurnEnd({ reason: 'dispose', emitResolved: true });
     this.settlement.submit({

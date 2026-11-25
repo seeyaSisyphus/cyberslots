@@ -40,7 +40,7 @@ capabilities = { goal, steer, steerCancel, fork, compact, swarm, goalLiveEdit, t
 | `Compactable.compact()` | 上下文压缩 | UI 隐藏压缩入口 |
 | `CommandCatalogAware.command()` / `commandsReady` | 原生斜杠命令回合与冷启动目录就绪信号 | 路由层回退「文本展开」或原样透传 |
 | `SkillPromptable.promptSkill()` | 原生技能注入 | 回退「读技能文件」文本展开 |
-| `Steerable.steer()` / `steerConfirmable` | 注入在途回合；`steerConfirmable` 为 true 时消费后才回显 | 渲染层退回 FIFO 排队；缺省 `steerConfirmable` 按工具/段边界回显 |
+| `Steerable.steer()` / `steerConfirmable` / `steerTurnTopology` / `steerHandoffTimeoutMs` | 注入在途回合；`steerConfirmable` 为 true 时经 K8 `pipeline.steer.*` 发 `steer.confirmed` 后回显，并由 `steerTurnTopology`（`'in-turn' | 'turn-splitting' | 'hybrid'`）决定 `turn.ended` 时取消还是进入有界交接窗口；缺省 `steerConfirmable` 走 `boundary-emulated`（有新输出时工具/段边界回显，无新输出时落 `turn_end` 之后并按非中止绑定下一回合 owner） | 渲染层退回 FIFO 排队；未声明 `steerTurnTopology` 时按策略表默认 `in-turn` 处理 |
 | `SteerCancellable.cancelSteer()` | 撤回已受理但未消费的 steer（契约 446） | `steerCancel` 位为 false，不提供引导中撤回 |
 | `SubagentConfigurable` | `setSubagentModels` / `setBuiltinAgentSwitches` / `setBuiltinAgentTakeovers` | 该引擎无「子代理模型 / 内置代理」配置入口 |
 | `Goalable`（`setGoal` / `controlGoal` / `supportsLiveGoalEdit`） | 引擎原生 goal；`supportsLiveGoalEdit` 为 busy 时即时改目标 | goal 入口**整体隐藏**（严禁置灰误导）；无 liveEdit 时 busy 退队列 |
@@ -67,7 +67,7 @@ capabilities = { goal, steer, steerCancel, fork, compact, swarm, goalLiveEdit, t
 ## 4. EngineEvent 三层所有权（51 种，契约 487）
 
 `EngineEvent` 已按所有权拆为三组互不相交的子联合（真源：`src/shared/engineEventOwnership.ts`）：
-- **`EngineStreamEvent`（30 种）**：协议帧投影，由适配器经 `TurnLifecycleKernel` + K1–K7 内核产出；
+- **`EngineStreamEvent`（30 种）**：协议帧投影，由适配器经 `EngineSessionPipeline` + `TurnLifecycleKernel` + K1–K8 内核产出；
 - **`HostSessionEvent`（15 种）**：`cron.*` / `remote.*` / `session.dispatching` 等宿主事件，仅由宿主（`SessionManager`）产出，适配器严禁发；
 - **`ProductFeatureEvent`（6 种）**：`tower.*` / `swarm.update` / `thinking.promote` / `usage.subagent-duration` / `subagents.conflict`（按产品特性与能力归属按需发）。
 
@@ -78,11 +78,11 @@ capabilities = { goal, steer, steerCancel, fork, compact, swarm, goalLiveEdit, t
 | 文本 | `text.delta` / `thinking.delta` | 文本必须；思考看引擎有无原生通道 |
 | 工具 | `tool.upsert` | **必须**（用 `src/main/engine/toolCard.ts` + K7 构造，别手写） |
 | 计划 | `plan.update` / `plan.document` | 有真源才发；`plan.update` **只承载引擎原生原子任务清单**（严禁按行正则拆计划文本） |
-| 审批 | `permission.request` / `permission.resolved` | 有审批面必须（否则引擎永久停在等授权；成功收卡须回带作答载荷，契约 521） |
+| 审批 | `permission.request` / `permission.resolved` | 有审批面必须（否则引擎永久停在等授权；成功收卡须回带作答载荷，契约 521）；支持后台非阻塞提问的引擎按 `@shared/interactionPolicy` 二维模型填 `background` / `blocking` / `persistence: 'turn' | 'session'` / `reopen`，跨回合存活项不得在 `turn.ended` 裸取消，取消哨兵唯一引用 `CANCELLED_INTERACTION_OPTION_ID` |
 | 命令/模型/模式 | `commands.update` / `models.update` / `modes.update` / `thinking.update` / `subagents.update` | 模型与模式必须；其余看能力 |
 | 用量 | `usage.update`（+ `ProductFeatureEvent` 的 `usage.subagent-duration`） | **必须**（ContextRing / 满窗降切 / 自动压缩全靠它） |
 | 重试/后台/目标 | `turn.retry.*` / `background.status` / `background.task.{upsert,settled,lost,reset}` / `goal.update` | 有精确后台任务帧的引擎须发 `background.task.*` 与计数同源同灭（契约 419/502/506）；有原生重试/目标面才发 |
-| 引导与宿主通知 | `steer.confirmed` / `steer.cancelled`；`system.notice` / `user.echo` / `cron.*` / `remote.*` | 可确认 steer 引擎发 `steer.*`（契约 504）；`HostSessionEvent`（`user.echo` / `cron.*` / `remote.*`）由宿主处理 |
+| 引导与宿主通知 | `steer.confirmed` / `steer.cancelled` / `user.echo` / `system.notice`；`HostSessionEvent`（`cron.*` / `remote.*` 等） | `ackMode === 'confirmable'` 引擎须经 K8 `pipeline.steer.*` 发 `steer.*`（契约 504，禁裸拼字面量）；`user.echo` 属 `EngineStreamEvent` 但引导回显落位由宿主 `@shared/steerPolicy` 统一裁决，`cron.*` / `remote.*` 属 `HostSessionEvent` 仅宿主发 |
 
 ## 5. 契约细则（会咬人的）
 

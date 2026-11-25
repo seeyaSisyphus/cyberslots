@@ -57,6 +57,7 @@ import {
   stableStringify,
   type ScenarioRef,
 } from './replay';
+import { assertNoOrphanEcho, assertTurnStatsOwnership } from './streamShape';
 
 const ENGINE = 'kimi';
 const SCENARIOS = [
@@ -894,7 +895,7 @@ async function runScenario(
   // steer 场景：回合已 active，按录制的第二次 POST /prompts 注入补充指令。
   if (scenario === 'steer') {
     if (data.steerText === undefined) throw new Error('steer: 录制缺少第二次 POST /prompts');
-    const accepted = await rig.driver.steer(data.steerText);
+    const accepted = await rig.driver.steer(data.steerText, undefined, 'kimi-steer-replay');
     expect(accepted).toBe(true);
   }
 
@@ -1272,6 +1273,17 @@ async function runScenario(
   await rig.driver.settleChanges();
   await waitForSecondStatus(server, data.sessionId, data.httpResponses);
   await rig.driver.dispose();
+  if (scenario === 'steer') {
+    const ends = rig.driver.events.filter(
+      (event): event is Extract<EngineEvent, { type: 'turn.ended' }> => event.type === 'turn.ended',
+    );
+    expect(ends.map((event) => [event.turnId, event.stopReason])).toEqual([
+      [1, 'end_turn'],
+      [2, 'end_turn'],
+    ]);
+    assertNoOrphanEcho(rig.driver.messages);
+    assertTurnStatsOwnership(rig.driver.messages);
+  }
   const report = rig.driver.finalize();
 
   return {
@@ -1354,6 +1366,12 @@ function summarizeEvents(events: readonly EngineEvent[], cwd: string): unknown[]
         break;
       case 'permission.resolved':
         out.push({ type: event.type, optionId: event.optionId });
+        break;
+      case 'steer.confirmed':
+        out.push({ type: event.type, turnId: event.turnId, messageId: event.messageId });
+        break;
+      case 'steer.cancelled':
+        out.push({ type: event.type, messageId: event.messageId, reason: event.reason });
         break;
       case 'turn.ended':
         out.push({

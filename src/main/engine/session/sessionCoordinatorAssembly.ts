@@ -32,7 +32,6 @@ import type { PromptOrigin } from '../automatedPromptGuard';
 import type { BuiltinMcpProvider } from '../builtinMcp';
 import { notifyBuiltinMcpTurnEnded, releaseBuiltinMcpSession } from '../builtinMcp';
 import type { ChangeTracker } from '../changeTracker';
-import { compatAudit } from '../compatAudit';
 import type { FacetedEngineAdapter, SteerCancelResult } from '../EngineAdapter';
 import type { MessageStartupFacts, MessageStore } from '../messageStore';
 import type { RetryCancelReason, RetryRecord } from '../lifecycle/retryChain';
@@ -58,7 +57,8 @@ import { clearDeferredRealizeTimers } from './sessionLifecycleReset';
 import { SessionQueueCoordinator, type QueueCoordinatorHost } from './sessionQueueCoordinator';
 import { SessionSwarmCoordinator } from './sessionSwarmCoordinator';
 import { TurnClock } from './turnClock';
-import { SteerEchoTracker } from './steerEchoTracker';
+import type { SteerEchoTracker } from './steerEchoTracker';
+import type { SteerLifecycleCoordinator } from './steerLifecycleCoordinator';
 import { sessionCatalogReadyFromFile, ShadowGitGuard, type ShadowGitGuardHost } from './shadowGitGuard';
 import type { SessionStateBags } from './sessionManagerState';
 import { BackgroundTaskRegistry } from '../backgroundTaskRegistry';
@@ -106,6 +106,7 @@ export interface SessionCoordinatorAssemblyDeps {
   turnInvariants: TurnInvariantMonitor;
   flightRecorder: FlightRecorder;
   turnOrdering: TurnOrdering;
+  steerLifecycle: SteerLifecycleCoordinator;
   commandCausality: CommandCausalityTracker;
   builtinMcpProviders: Map<string, BuiltinMcpProvider>;
   worktree: typeof worktreeService;
@@ -177,7 +178,7 @@ export interface SessionCoordinatorAssemblyDeps {
   steer: QueueCoordinatorHost['steer'];
   cancelSteer: (sessionId: string, messageId: string) => Promise<SteerCancelResult>;
   setGoal: (sessionId: string, objective: string, attachments?: string[]) => Promise<void>;
-  forward: (sessionId: string, event: EngineEvent) => void;
+  forward: (sessionId: string, event: EngineEvent) => EngineEventEnvelope | void;
   emitLocal: (sessionId: string, event: EngineEvent) => void;
   derivedFamilyTimestamps: (metas: readonly SessionMeta[]) => Map<string, number>;
   derivedSessionSources: (sessionId: string) => Array<{ id: string; isRace: boolean }>;
@@ -260,7 +261,7 @@ export interface SessionCoordinatorAssemblyDeps {
   cancelBgNotice?: (sessionId: string) => void;
   announceGoalDone: (sessionId: string, objective: string, timeUsedSeconds: number) => void;
   flushPendingSteerEcho: (sessionId: string, messageId: string, turnId?: number) => void;
-  cancelPendingSteerEcho: (sessionId: string, messageId: string) => void;
+  cancelPendingSteerEcho: (sessionId: string, messageId: string, preserveLateConfirmation?: boolean) => void;
   replaySeedBudgetForSync: (sessionId: string) => number;
   replaySeedBudgetFor: (sessionId: string) => Promise<number>;
   queueSeedDocumentUpgrade: (sessionId: string, expectedSeed: string) => void;
@@ -333,6 +334,7 @@ export interface AssembledSessionCoordinators {
   turnClock: TurnClock;
   outbox: OutboxStore;
   queueCoordinator: SessionQueueCoordinator;
+  steerLifecycle: SteerLifecycleCoordinator;
   steerEcho: SteerEchoTracker;
   usageLedger: UsageLedger;
   usageRollbackLedger: UsageLedger;
@@ -428,6 +430,8 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     worktreeOpBlocking: deps.worktreeOpBlocking,
     hasActiveTurnRetry: (sessionId) => deps.turnRetryOf(sessionId) !== undefined,
     isShuttingDown: deps.isShuttingDown,
+    isAwaitingSplitTurnHandoff: (sessionId) => steerLifecycle.isAwaitingSplitTurnHandoff(sessionId),
+    steerPolicyOf: (sessionId) => steerLifecycle.policyOf(sessionId),
     prompt: deps.prompt,
     steer: deps.steer,
     cancelSteer: deps.cancelSteer,
@@ -442,18 +446,18 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     },
     newId: () => nextId(),
   });
-  const offSettingsChanged = deps.settings.onChanged((next, before) => {
-    if (before?.xagent?.enabled === false && next.xagent?.enabled !== false) {
-      queueCoordinator.onDispatchCapabilityRestored();
-    }
-  });
+  // 单测常以 `{ get: () => ... } as never` 最小替身构造 SessionManager（未实现 onChanged），按能力探测后订阅。
+  const offSettingsChanged =
+    typeof deps.settings?.onChanged === 'function'
+      ? deps.settings.onChanged((next, before) => {
+          if (before?.xagent?.enabled === false && next.xagent?.enabled !== false) {
+            queueCoordinator.onDispatchCapabilityRestored();
+          }
+        })
+      : undefined;
 
-  const steerEcho = new SteerEchoTracker({
-    hasSession: (sessionId) => state.sessions.has(sessionId),
-    engineOf: (sessionId) => state.sessions.get(sessionId)?.meta.engine,
-    forward: deps.forward,
-    recordAudit: (engine, kind, detail, raw) => compatAudit.record(engine, kind, detail, raw),
-  });
+  const steerLifecycle = deps.steerLifecycle;
+  const steerEcho = steerLifecycle.echo;
 
   const usageLedger = new UsageLedger(join(deps.userDataDir, 'usage-ledger.json'));
   const usageRollbackLedger = new UsageLedger(join(deps.userDataDir, 'usage-rollback-ledger.json'));
@@ -700,7 +704,21 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     get changes() { return deps.getChanges(); },
     agyRecovery: deps.agyRecovery,
     turnClock,
-    steerEcho,
+    steerEcho: steerLifecycle,
+    steerPolicyOf: (sessionId) => steerLifecycle.policyOf(sessionId),
+    onSteerDispatching: (sessionId, messageId, epoch, turnId) => {
+      deps.turnInvariants.noteSteerEpoch(sessionId, epoch);
+      deps.turnInvariants.noteSteerAccepted(sessionId, messageId, {
+        epoch,
+        ...(turnId !== undefined && turnId > 0 ? { turnId } : {}),
+      });
+    },
+    onSteerRejected: (sessionId, messageId) => {
+      deps.turnInvariants.rollbackSteerAccepted(sessionId, messageId);
+    },
+    onFallbackSteerCancelled: (sessionId, messageId, reason) => {
+      steerLifecycle.emitFallbackSteerCancelled(sessionId, messageId, reason);
+    },
     dispatchingCount: state.dispatchingCount,
     worktreeOpsBusy: state.worktreeOpsBusy,
     pendingDispatchAborts: state.pendingDispatchAborts,
@@ -1039,11 +1057,12 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
   return {
     offProtocolIssue: () => {
       offProtocolIssue();
-      offSettingsChanged();
+      offSettingsChanged?.();
     },
     turnClock,
     outbox,
     queueCoordinator,
+    steerLifecycle,
     steerEcho,
     usageLedger,
     usageRollbackLedger,

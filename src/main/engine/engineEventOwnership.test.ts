@@ -349,7 +349,9 @@ describe('契约 487 · EngineEvent 三层归属登记', () => {
       dropTowerSnapshot,
       emitLiveSnippet: () => undefined,
       emitLocal: (_id: string, ev: EngineEvent) => emitted.push(ev),
-      forward: (_id: string, ev: EngineEvent) => forwarded.push(ev),
+      forward: (_id: string, ev: EngineEvent) => {
+        forwarded.push(ev);
+      },
       onEngineEvent: () => undefined,
       prompt: async () => ({ delivered: true }),
     };

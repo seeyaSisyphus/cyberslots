@@ -1037,4 +1037,17 @@
 
 **行为口诀**：**「工具派发结束 ≠ 交互结束；交互只认权威通道，后台提问跨回合可答」**。
 
+## 引擎层 · K8 `SteerKernel` 与 steer 二维协议画像（2026-11-25，与 §4.5 同名小节同批）
+
+承接 [4.5 发送队列与 steer](04-05-send-queue-steer.md) 的四阶段重构：把引导（steer）从「一维 `steerConfirmable` 开关 + 各适配器自写待确认表」收编为**管线内 K8 内核 + 声明式画像**，与 K1–K7 同构。
+
+- **① `ProtocolProfile.steer: SteerKernelProfile`（`src/main/engine/ir/protocolProfile.ts`）** —— `ackMode`（`confirmable` / `boundary-emulated` / `unsupported`）× `turnTopology`（`in-turn` / `turn-splitting` / `hybrid`）+ `cancelSupported` / `boundarySignalKind`（`protocol-ack` / `step-boundary` / `none`）/ `handoffTimeoutMs`；缺省导出 `DEFAULT_STEER_KERNEL_PROFILE`。8 个 `plugins/*.plugin.ts` 逐家声明：`kimi` / `claude` `confirmable+hybrid`、`opencode` `confirmable+turn-splitting`、`codex` / `dsh` `confirmable+in-turn`、`omp` / `pi` `boundary-emulated`、`antigravity` `unsupported`。宿主、不变量台账与门禁统一从此画像读取行为，**零引擎名硬编码**。
+- **② `SteerKernelController`（`src/main/engine/ir/steerKernel.ts`，经 `EngineSessionPipeline.steer` 暴露）** —— 只负责单适配器的协议层：`engineKey (promptId / uuid / inboxId / itemId) ↔ messageId` 映射、`registerPending` / `bindExternalKey` / `confirm`（严格幂等，至多一次 `steer.confirmed`）/ `beginCancel` + `settleCancel` / `cancelByEngine` / `forget` / `onTurnStarted`（回填跨回合 `turnId: 0` 哨兵）/ `onTurnEnded` / `reset`；`advanceEpoch()` 与 `dispose()` 联动清账，`dispose` 静默不补发 `steer.cancelled`。**K8 绝不发 `user.echo`**（回显唯一写口在宿主 `SteerLifecycleCoordinator`）。
+- **③ 与 K6 对称的门禁** —— `engine-lifecycle-bypass-guard` 现有 **14 项**：新增 `steer-local-kernel`（禁在管线外自建 `SteerKernelController`）/ `steer-raw-event`（禁裸拼 `steer.confirmed` / `steer.cancelled`）/ `steer-direct-emit` / `steer-unwired`（声明 `ackMode === 'confirmable'` 的引擎必须真接到 `pipeline.steer.*`），与 K6 的 `k6-local-kernel` / `k6-flow-without-kernel` 同构。
+- **④ 不变量与门禁联动** —— G1 `turnInvariantLedger` 新增 `steer.echo-duplicate` / `steer.confirmed-unknown-or-stale-epoch` / `steer.echo-after-own-turn-end` / `steer.unsettled-at-turn-end`（`ci-only`）/ `turn.ended-order-inversion`（前 4 条进 `engine-candidate-eval` 高确定性阻断集）；`engine-wire-diff` 增 `steerTrace` 相对顺序与关联字段比对；录制器新增 `steer-during-tool` / `steer-with-background` 探针；P1.6 新增 `test/snapshot/streamShape.ts` 形态断言（宿主合成 `user.echo` 也在断言面内）。
+- **关键文件**：`src/main/engine/ir/{steerKernel,protocolProfile,engineSessionPipeline,shadowComparator,index}.ts`、`src/main/engine/plugins/*.plugin.ts`、`src/main/engine/session/steerLifecycleCoordinator.ts`、`src/shared/steerPolicy.ts`、`scripts/{engine-lifecycle-bypass-guard,engine-wire-diff,engine-candidate-eval}.mjs`、`test/snapshot/streamShape.ts`、`test/conformance/engineCompatibilitySteer.test.ts`。
+- **验证**：`steerKernel.test.ts` / `steerPolicy.test.ts` / `engineStateMachine.property.test.ts`（乱序交织 PBT）/ `engineCompatibilitySteer.test.ts` 与 8 引擎 steer 快照全绿；`engine:lifecycle:guard` 14 项零新增旁路（`K6 authoritative=8 引擎`）；`npm run typecheck` 四段 exit 0。按契约 417 **未跑全量**。
+
+> 行为口诀：**「协议键归 K8，回显归宿主；画像只裁空窗，归属只认证据」**。
+
 > [← 返回总览](../index.md)

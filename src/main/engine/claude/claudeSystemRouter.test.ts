@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PlanEntry } from '@shared/types';
-import { QuestionKernelController, TurnLifecycleKernel, questionSettleReasonOfStop } from '../ir';
+import { QuestionKernelController, SteerKernelController, TurnLifecycleKernel, questionSettleReasonOfStop } from '../ir';
 import { CLAUDE_PROTOCOL_PROFILE } from '../plugins/claude.plugin';
 import { TurnUsageAccumulator } from '../turnUsage';
 import { ClaudeAgentInit } from './claudeAgentInit';
@@ -79,7 +79,7 @@ function setup() {
   const questionKernel = new QuestionKernelController(CLAUDE_PROTOCOL_PROFILE.question, kernel);
   const controlPlane = new ClaudeControlPlane({
     kernel,
-    emitSteerConfirmed: vi.fn(),
+    steerKernel: new SteerKernelController(CLAUDE_PROTOCOL_PROFILE.steer, kernel),
     emitQuestionCard: vi.fn(),
     hasChild: () => false,
     send: () => true,

@@ -70,6 +70,8 @@ export function isKernelConclusionEvent(kernel: KernelId, event: EngineEvent): b
           event.content?.subagent !== undefined ||
           event.content?.taskPrompt !== undefined)
       );
+    case 'steer':
+      return event.type === 'steer.confirmed' || event.type === 'steer.cancelled';
   }
 }
 

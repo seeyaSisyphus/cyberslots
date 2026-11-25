@@ -164,4 +164,28 @@ describe('CommandCausalityTracker', () => {
       expect.objectContaining({ commandId: 'steer-2', ok: false, reason: 'error', error: 'quota exhausted' }),
     );
   });
+
+  it('defers unbound steered commands with pending next-turn claim even across concurrent turn settlement', () => {
+    const claimed = new Set<string>(['steer-next']);
+    const tracker = new CommandCausalityTracker(
+      () => 1000,
+      () => 'id',
+      () => false,
+      () => ({ ackMode: 'boundary-emulated', turnTopology: 'in-turn' }),
+      (_sessionId, _turnId, commandId) => claimed.has(commandId),
+    );
+    tracker.registerDispatch('bg-1', 's1', 'auto');
+    tracker.bindTurnStarted('s1', 0, 1, 'bg-1');
+    tracker.registerQueued('steer-next', 's1', 'steer');
+    tracker.attachSteeredCommand('steer-next', 's1', 0);
+
+    const settled = tracker.settleByTurn('s1', 0, 1, { ok: true, reason: 'completed' });
+    expect(settled.settledCommandIds).toEqual(['bg-1']);
+    expect(tracker.entryOf('steer-next')?.status).toBe('steered');
+
+    claimed.delete('steer-next');
+    expect(tracker.bindTurnStarted('s1', 0, 2, 'steer-next')).toBe('steer-next');
+    expect(tracker.commandIdForTurn('s1', 0, 2)).toBe('steer-next');
+    expect(tracker.settleByTurn('s1', 0, 2, { ok: true, reason: 'completed' }).settledCommandIds).toEqual(['steer-next']);
+  });
 });

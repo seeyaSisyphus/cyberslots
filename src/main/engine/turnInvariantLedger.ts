@@ -17,6 +17,9 @@
  *   · tool：活跃卡最多 `INVARIANT_MAX_ACTIVE_TOOLS`（LRU），终态进 LRU
  *     （`previous` 保留给结构检查）；`turn.ended` 会清掉该回合非后台的 in_progress 卡；
  *   · `offeredOptions` / `reported` / 权限应答 / 后台任务集合 / 会话状态均为有界 Map/Set；
+ *   · steer：每会话有界在途台账（受理登记 + confirmed/cancelled + user.echo），
+ *     只存 id/回合号/状态；迟到确认豁免只对「同代引擎取消墓碑」开放；
+ *   · 回合顺序：保留有界「更高回合收尾时仍打开的低回合」证据，真并发后台不误报；
  *   · 会话 LRU 驱逐时保留紧凑 tombstone（open turns + started/ended 高水位 + 活跃
  *     工具 id），迟到 `turn.ended` 归类为 stale/duplicate，不误判 `before-start`；
  *   · `forget` 后留短 TTL tombstone，迟到帧仍能记 `event.after-close`。
@@ -30,6 +33,7 @@
  */
 import { isActiveBackgroundTask } from '@shared/backgroundTask';
 import {
+  ENGINE_CAPABILITIES,
   toolTerminalCarriesStructure,
   type ToolTerminalSemantics,
 } from '@shared/engineCapabilities';
@@ -42,6 +46,7 @@ import {
 } from '@shared/interactionPolicy';
 import { readInteractionResolution } from '@shared/interactionResolution';
 import { ASK_BACK_OPTION_ID, type EngineEvent, type EngineId, type SessionStatus } from '@shared/types';
+import { isAbortingTurnStopReason } from '@shared/steerPolicy';
 import { isTerminalToolStatus } from '@shared/workflowSettle';
 
 export const INVARIANT_TURN_WINDOW = 64;
@@ -62,6 +67,28 @@ export const INVARIANT_MAX_BACKGROUND_TASKS = 512;
 export const INVARIANT_MAX_OPEN_INTERACTIONS = 128;
 export const INVARIANT_MAX_RETAINED_VIOLATIONS = 2_000;
 export const INVARIANT_RETIRED_TTL_MS = 5 * 60_000;
+/** 每会话 steer 台账上限（只存 id/状态/回合号，不存正文）。 */
+export const INVARIANT_MAX_STEER_ENTRIES = 64;
+/** 顺序倒置判定保留的「更高回合收尾时仍打开的低回合」上限。 */
+export const INVARIANT_MAX_CONCURRENT_TURNS = 64;
+
+/** `ProtocolProfile.steer` 的结构子集：台账只读这两个语义位（不出现引擎 id 分支）。 */
+export interface SteerInvariantProfile {
+  readonly ackMode: 'confirmable' | 'boundary-emulated' | 'unsupported';
+  readonly turnTopology: 'in-turn' | 'turn-splitting' | 'hybrid';
+  readonly handoffTimeoutMs?: number;
+}
+
+/** 登记一条已被引擎受理的 steer（messageId 与宿主队列项同 id）。 */
+export interface SteerAcceptInput {
+  readonly messageId: string;
+  /** 受理时的活跃回合号；缺省用最近一次 turn.started。 */
+  readonly turnId?: number;
+  /** 适配器代次；用于区分同代迟到确认与跨代陈旧确认。 */
+  readonly epoch?: number;
+  /** 适配器直连回放没有宿主编排，缺省 true 表示可评估宿主未结清。 */
+  readonly hostManaged?: boolean;
+}
 
 export type TurnInvariantCode =
   | 'turn.started.duplicate'
@@ -85,6 +112,11 @@ export type TurnInvariantCode =
   | 'background.task.settled-duplicate'
   | 'background.status.active-at-finalize'
   | 'background.task.open-at-finalize'
+  | 'steer.echo-duplicate'
+  | 'steer.confirmed-unknown-or-stale-epoch'
+  | 'steer.echo-after-own-turn-end'
+  | 'steer.unsettled-at-turn-end'
+  | 'turn.ended-order-inversion'
   | 'session.status.activity-after-idle'
   | 'event.after-close'
   | 'event.after-seal';
@@ -118,6 +150,13 @@ export const INVARIANT_CODE_DISPOSITION: Readonly<
   'background.task.settled-duplicate': 'ci-only',
   'background.status.active-at-finalize': 'ci-only',
   'background.task.open-at-finalize': 'ci-only',
+  // steer 四条事件时规则只读宿主已合成的结构化状态（受理登记 / confirmed /
+  // cancelled / user.echo），跨引擎语义一致，可在生产 surface。
+  'steer.echo-duplicate': 'runtime',
+  'steer.confirmed-unknown-or-stale-epoch': 'runtime',
+  'steer.echo-after-own-turn-end': 'runtime',
+  'steer.unsettled-at-turn-end': 'ci-only',
+  'turn.ended-order-inversion': 'runtime',
   'session.status.activity-after-idle': 'runtime',
   'event.after-close': 'ci-only',
   'event.after-seal': 'ci-only',
@@ -187,6 +226,8 @@ export interface TurnInvariantReport {
     pending: number;
     openTaskIds: readonly string[];
   };
+  /** 尚未结算的 steer（confirmed / cancelled / echo 任一到达即结算）。 */
+  unsettledSteers: readonly { messageId: string; turnId?: number }[];
 }
 
 export interface TurnInvariantLedgerStats {
@@ -207,6 +248,9 @@ export interface TurnInvariantLedgerStats {
   reportedOccurrences: number;
   settledTaskIds: number;
   openTaskIds: number;
+  steerEntries: number;
+  endedTurnStops: number;
+  concurrentLowerTurns: number;
   retainedViolations: number;
   droppedViolations: number;
   /** `monitor.error` 内部计数：observe 内部处理异常次数（不 surface 运行时）。 */
@@ -233,6 +277,12 @@ export interface TurnInvariantLedgerOptions {
   dedupeByCode?: boolean;
   /** 引擎未知时是否仍做结构检查（测试门面默认 true，生产默认 false）。 */
   checkUnknownEngineStructure?: boolean;
+  /** 静态 steer 画像（测试/单引擎监控用）；优先于 `steerProfileOf`。 */
+  steerProfile?: SteerInvariantProfile;
+  /** 按会话解析 `ProtocolProfile.steer`（生产由 SessionManager 从插件档注入）。
+   *  缺省按引擎能力面推断 `ackMode`；拓扑无法从能力面推断，只有注入了真实
+   *  profile 才启用 hybrid/turn-splitting 的交接窗口语义。 */
+  steerProfileOf?: (sessionId: string, engine?: EngineId) => SteerInvariantProfile | undefined;
   onViolation?: (violation: TurnInvariantViolation, context: InvariantViolationContext) => void;
   now?: () => number;
 }
@@ -260,6 +310,35 @@ interface OpenInteractionState {
   survivedStopReason?: string;
 }
 
+/** steer 在途台账条目：只存判据，不存 steer 正文。 */
+interface SteerEntryState {
+  messageId: string;
+  turnId?: number;
+  epoch?: number;
+  hostManaged?: boolean;
+  status: 'pending' | 'confirmed' | 'cancelled-engine' | 'cancelled-user';
+  /** 最近一次确认携带的真实消费回合号（显式证据优先，其次为下一命令回合）。 */
+  confirmedTurnId?: number;
+  /** 引擎协议层取消后的同代迟到确认透传位（契约 504）。 */
+  lateConfirmAllowed: boolean;
+  /** 本次确认确实走了「引擎取消后的迟到确认」通道。 */
+  lateConfirmed: boolean;
+  echoCount: number;
+  duplicateConfirmReported: boolean;
+  echoDuplicateReported: boolean;
+  unsettledReported: boolean;
+}
+
+interface SteerSessionState {
+  entries: Map<string, SteerEntryState>;
+  /** 当前适配器代次（宿主通过 noteSteerEpoch 同步；缺省 = 未声明）。 */
+  epoch?: number;
+  /** 宿主是否已启用受理登记（未启用前 confirmed 的「未知 id」不可判定，fail-open）。 */
+  wired: boolean;
+  /** 最近一次 turn.started 的回合号（受理登记的缺省归属）。 */
+  lastStartedTurnId?: number;
+}
+
 interface SessionState {
   openTurns: Map<number, true>;
   recentStarted: Set<number>;
@@ -272,8 +351,15 @@ interface SessionState {
   offeredOptions: Map<string, ReadonlySet<string>>;
   permissionAnswers: Map<string, PermissionAnswerRef>;
   openInteractions: Map<string, OpenInteractionState>;
+  steer: SteerSessionState;
+  /** 已收尾回合的 stopReason（有界；用于豁免真并发后台的倒置）。 */
+  endedTurnStops: Map<number, string>;
+  /** 更高回合收尾时仍打开的低回合（真并发后台的合法倒置证据）。 */
+  concurrentLowerTurns: Set<number>;
   /** 最近一次 session.status（缺省 = 尚未观测）。 */
   sessionStatus?: SessionStatus;
+  /** 最近一次观测携带的引擎 id（finalize 的 steer 画像解析用）。 */
+  lastEngine?: EngineId;
   /** 当前生效的 blocking-mismatch 原因；同一原因重复事件不重复报（幂等）。 */
   blockingMismatch?: 'awaiting-with-non-blocking' | 'idle-with-blocking';
   settledTaskIds: Set<string>;
@@ -355,6 +441,9 @@ function emptySessionState(): SessionState {
     settledTaskIds: new Set(),
     openTaskIds: new Set(),
     hostTaskIds: new Set(),
+    steer: { entries: new Map(), wired: false },
+    endedTurnStops: new Map(),
+    concurrentLowerTurns: new Set(),
     backgroundAlive: 0,
     backgroundPending: 0,
     idle: false,
@@ -399,6 +488,8 @@ export class TurnInvariantLedger {
   private readonly retainViolations: boolean;
   private readonly dedupeByCode: boolean;
   private readonly checkUnknownEngineStructure: boolean;
+  private readonly steerProfile?: SteerInvariantProfile;
+  private readonly steerProfileOf?: TurnInvariantLedgerOptions['steerProfileOf'];
   private readonly onViolation?: TurnInvariantLedgerOptions['onViolation'];
   private readonly now: () => number;
   private eventCount = 0;
@@ -413,6 +504,8 @@ export class TurnInvariantLedger {
     this.retainViolations = options.retainViolations ?? true;
     this.dedupeByCode = options.dedupeByCode ?? false;
     this.checkUnknownEngineStructure = options.checkUnknownEngineStructure ?? true;
+    this.steerProfile = options.steerProfile;
+    this.steerProfileOf = options.steerProfileOf;
     this.onViolation = options.onViolation;
     this.now = options.now ?? Date.now;
   }
@@ -460,6 +553,7 @@ export class TurnInvariantLedger {
     }
 
     const state = this.ensureState(sessionId);
+    if (engine !== undefined) state.lastEngine = engine;
     if (state.sealed !== undefined) {
       this.record(sessionId, engine, 'event.after-seal', eventIndex, event.type, {
         reason: state.sealed.reason,
@@ -499,6 +593,7 @@ export class TurnInvariantLedger {
 
       case 'turn.started': {
         state.idle = false;
+        state.steer.lastStartedTurnId = event.turnId;
         if (state.openTurns.has(event.turnId) || state.recentStarted.has(event.turnId)) {
           this.record(sessionId, engine, 'turn.started.duplicate', eventIndex, event.type, {
             turnId: event.turnId,
@@ -543,6 +638,41 @@ export class TurnInvariantLedger {
             turnId: event.turnId,
           });
         }
+        // 顺序倒置：更高回合已收尾，本回合现在才收尾。真并发后台（更高回合收尾时
+        // 本回合仍打开）合法：收尾高回合时把仍打开的低回合记入并发证据，随后豁免一次。
+        const higherEnded =
+          knownStarted &&
+          state.endedHighWater !== null &&
+          event.turnId < state.endedHighWater;
+        if (higherEnded && !state.concurrentLowerTurns.has(event.turnId)) {
+          const higherStop = state.endedTurnStops.get(state.endedHighWater as number);
+          if (event.stopReason !== 'background' && higherStop !== 'background') {
+            this.record(sessionId, engine, 'turn.ended-order-inversion', eventIndex, event.type, {
+              turnId: event.turnId,
+              endedHighWater: state.endedHighWater,
+              stopReason: event.stopReason,
+            });
+          }
+        }
+        state.concurrentLowerTurns.delete(event.turnId);
+        // 记录「本次收尾时仍打开的低回合」，供它们随后收尾时豁免真并发倒置。
+        // 必须在删除 event.turnId 之前取快照。
+        for (const openTurnId of state.openTurns.keys()) {
+          if (openTurnId >= event.turnId) continue;
+          addBounded(
+            state.concurrentLowerTurns,
+            openTurnId,
+            INVARIANT_MAX_CONCURRENT_TURNS,
+          );
+        }
+        if (state.endedHighWater === null || event.turnId >= state.endedHighWater) {
+          touchBounded(
+            state.endedTurnStops,
+            event.turnId,
+            event.stopReason ?? 'unknown',
+            INVARIANT_TURN_WINDOW,
+          );
+        }
         state.endedHighWater =
           state.endedHighWater === null
             ? event.turnId
@@ -552,6 +682,9 @@ export class TurnInvariantLedger {
         // 回合收尾先结清交互卡的存活判定：正常 end_turn/background 下会话级卡可跨回合
         // 等待作答；显式中止则把存活位清掉（随后被裸 resolved 取消属合法收口）。
         this.applyTurnEndToInteractions(sessionId, engine, state, event, eventIndex);
+        // steer 结算按 ProtocolProfile.steer：in-turn 必须收尾前取消；split/hybrid
+        // 允许交接窗口，但下一回合收尾仍未结算即缺口；中止一律要求取消。
+        this.evaluateSteerAtTurnEnd(sessionId, engine, state, event, eventIndex);
         // 收尾后仍开着的卡也参与 status 一致性重评（存活会话卡 + awaiting 可能已错配）。
         this.evaluateBlockingMismatch(sessionId, engine, state, eventIndex, event.type);
         for (const retry of state.activeRetries.values()) {
@@ -581,6 +714,21 @@ export class TurnInvariantLedger {
         // 回合已结束：非后台 in_progress 卡不会再有合法终态，移出活跃表，
         // 避免跨回合积累把真正在跑的工具挤出 LRU。
         for (const toolCallId of endedTools) state.activeTools.delete(toolCallId);
+        return;
+      }
+
+      case 'steer.confirmed': {
+        this.observeSteerConfirmed(sessionId, engine, state, event, eventIndex);
+        return;
+      }
+
+      case 'steer.cancelled': {
+        this.observeSteerCancelled(state, event);
+        return;
+      }
+
+      case 'user.echo': {
+        this.observeSteerEcho(sessionId, engine, state, event, eventIndex);
         return;
       }
 
@@ -971,6 +1119,84 @@ export class TurnInvariantLedger {
     );
   }
 
+  /**
+   * 登记一条已被引擎受理的 steer。生产由 `SessionManager.steerInner` 在
+   * `adapter.steer(...) === true` 后调用（与 `steer.confirmed` 同一 messageId）。
+   *
+   * 没有登记时，`steer.confirmed` 仍按「未知 id」记违例；登记是「可区分 steer 回显
+   * 与普通 prompt 双通道回显（同 id 幂等）」的唯一依据，故边界/混合引擎必须登记。
+   */
+  noteSteerAccepted(
+    sessionId: string,
+    messageId: string,
+    input: Omit<SteerAcceptInput, 'messageId'> = {},
+  ): void {
+    try {
+      if (!messageId || this.isSealed(sessionId)) return;
+      const state = this.ensureState(sessionId);
+      state.steer.wired = true;
+      const existing = state.steer.entries.get(messageId);
+      const entry: SteerEntryState = existing ?? {
+        messageId,
+        ...(input.hostManaged === undefined ? {} : { hostManaged: input.hostManaged }),
+        status: 'pending',
+        lateConfirmAllowed: false,
+        lateConfirmed: false,
+        echoCount: 0,
+        duplicateConfirmReported: false,
+        echoDuplicateReported: false,
+        unsettledReported: false,
+      };
+      if (existing !== undefined) {
+        existing.status = 'pending';
+        existing.lateConfirmed = false;
+        existing.echoCount = 0;
+        existing.duplicateConfirmReported = false;
+        existing.echoDuplicateReported = false;
+        existing.unsettledReported = false;
+      }
+      if (input.hostManaged !== undefined) entry.hostManaged = input.hostManaged;
+      const turnId = input.turnId ?? state.steer.lastStartedTurnId;
+      const epoch = input.epoch ?? state.steer.epoch;
+      if (turnId !== undefined) entry.turnId = turnId;
+      if (epoch !== undefined) entry.epoch = epoch;
+      touchBounded(
+        state.steer.entries,
+        messageId,
+        entry,
+        INVARIANT_MAX_STEER_ENTRIES,
+      );
+    } catch {
+      /* fail-open：登记失败不得影响 steer 投递。 */
+    }
+  }
+
+  /** steer 派发被拒或抛错时回滚预登记条目（仅清理尚未确认/未回显的 pending 条目）。 */
+  rollbackSteerAccepted(sessionId: string, messageId: string): void {
+    try {
+      if (!messageId || this.isSealed(sessionId)) return;
+      const state = this.states.get(sessionId);
+      const entry = state?.steer.entries.get(messageId);
+      if (entry !== undefined && entry.status === 'pending' && entry.echoCount === 0) {
+        state!.steer.entries.delete(messageId);
+      }
+    } catch {
+      /* fail-open */
+    }
+  }
+
+  /** 同步适配器代次（换代/重启后旧代确认与回显按 stale 处理）。 */
+  noteSteerEpoch(sessionId: string, epoch: number): void {
+    try {
+      if (!Number.isFinite(epoch) || this.isSealed(sessionId)) return;
+      const state = this.ensureState(sessionId);
+      state.steer.epoch = epoch;
+      state.steer.wired = true;
+    } catch {
+      /* fail-open */
+    }
+  }
+
   /** driver 调 adapter.answerPermission 前先登记；resolved 必须回带同一 optionId/note。 */
   notePermissionAnswer(
     sessionId: string,
@@ -1024,6 +1250,329 @@ export class TurnInvariantLedger {
     } catch {
       this.monitorErrors += 1;
     }
+  }
+
+  private steerProfileContextFor(
+    sessionId: string,
+    engine: EngineId | undefined,
+  ): { profile?: SteerInvariantProfile; explicit: boolean } {
+    if (this.steerProfile !== undefined) return { profile: this.steerProfile, explicit: true };
+    if (this.steerProfileOf !== undefined) {
+      try {
+        const resolved = this.steerProfileOf(sessionId, engine);
+        if (resolved !== undefined) return { profile: resolved, explicit: true };
+      } catch {
+        /* fail-open：画像解析失败按未知处理，不误报。 */
+      }
+    }
+    return { profile: this.inferSteerProfile(engine), explicit: false };
+  }
+
+  private steerProfileFor(
+    sessionId: string,
+    engine: EngineId | undefined,
+  ): SteerInvariantProfile | undefined {
+    return this.steerProfileContextFor(sessionId, engine).profile;
+  }
+
+  /** 能力面只能可靠推断 ackMode；拓扑缺省 in-turn（生产须注入 ProtocolProfile.steer）。 */
+  private inferSteerProfile(engine: EngineId | undefined): SteerInvariantProfile | undefined {
+    if (engine === undefined) return undefined;
+    const capabilities = ENGINE_CAPABILITIES[engine];
+    if (capabilities === undefined) return undefined;
+    if (capabilities.steer.state === 'unsupported') return undefined;
+    const ack = capabilities.steerAck.state;
+    return {
+      ackMode:
+        ack === 'native' ? 'confirmable' : ack === 'emulated' ? 'boundary-emulated' : 'unsupported',
+      turnTopology: 'in-turn',
+    };
+  }
+
+  /** 该回合在台账看来是否已经收尾（含窗口外高水位）。 */
+  private turnAlreadyEnded(state: SessionState, turnId: number): boolean {
+    if (turnId <= 0) return false;
+    return (
+      state.recentEnded.has(turnId) ||
+      (state.endedHighWater !== null && turnId <= state.endedHighWater)
+    );
+  }
+
+  private steerEntryOf(
+    state: SessionState,
+    messageId: string,
+  ): SteerEntryState | undefined {
+    return state.steer.entries.get(messageId);
+  }
+
+  private createSteerTombstone(
+    state: SessionState,
+    messageId: string,
+    status: 'cancelled-engine' | 'cancelled-user',
+    turnId: number | undefined,
+    lateConfirmAllowed: boolean,
+  ): SteerEntryState {
+    const entry: SteerEntryState = {
+      messageId,
+      ...(turnId === undefined ? {} : { turnId }),
+      ...(state.steer.epoch === undefined ? {} : { epoch: state.steer.epoch }),
+      status,
+      lateConfirmAllowed,
+      lateConfirmed: false,
+      echoCount: 0,
+      duplicateConfirmReported: false,
+      echoDuplicateReported: false,
+      unsettledReported: false,
+    };
+    touchBounded(state.steer.entries, messageId, entry, INVARIANT_MAX_STEER_ENTRIES);
+    return entry;
+  }
+
+  private sameSteerEpoch(state: SessionState, entry: SteerEntryState | undefined): boolean {
+    if (entry?.epoch === undefined || state.steer.epoch === undefined) return true;
+    return entry.epoch === state.steer.epoch;
+  }
+
+  /** `steer.confirmed` 的唯一归口：确认幂等、未知/陈旧与「同代引擎取消后迟到确认」豁免。 */
+  private observeSteerConfirmed(
+    sessionId: string,
+    engine: EngineId | undefined,
+    state: SessionState,
+    event: Extract<EngineEvent, { type: 'steer.confirmed' }>,
+    eventIndex: number,
+  ): void {
+    const messageId = typeof event.messageId === 'string' ? event.messageId : '';
+    const turnId = typeof event.turnId === 'number' && Number.isFinite(event.turnId) ? event.turnId : 0;
+    // 畸形/缺 id 的帧无法归户（历史录制里存在只有 type 的确认帧）：fail-open 跳过。
+    if (!messageId) return;
+    const entry = this.steerEntryOf(state, messageId);
+    if (entry === undefined) {
+      // 宿主尚未接入受理登记（wired=false）时，「未知 id」不可判定：合法确认与
+      // 适配器 bug 在事件流上同形。fail-open，等宿主 noteSteerAccepted/noteSteerEpoch
+      // 标记接线后才启用这条运行时规则。
+      if (!state.steer.wired) return;
+      this.record(
+        sessionId,
+        engine,
+        'steer.confirmed-unknown-or-stale-epoch',
+        eventIndex,
+        event.type,
+        { messageId, turnId, reason: 'unregistered' },
+      );
+      return;
+    }
+    if (entry.status === 'cancelled-user') {
+      this.record(
+        sessionId,
+        engine,
+        'steer.confirmed-unknown-or-stale-epoch',
+        eventIndex,
+        event.type,
+        { messageId, turnId, reason: 'withdrawn' },
+      );
+      return;
+    }
+    if (entry.status === 'cancelled-engine') {
+      if (entry.lateConfirmAllowed && this.sameSteerEpoch(state, entry)) {
+        entry.status = 'confirmed';
+        entry.confirmedTurnId = turnId;
+        entry.lateConfirmed = true;
+        return;
+      }
+      this.record(
+        sessionId,
+        engine,
+        'steer.confirmed-unknown-or-stale-epoch',
+        eventIndex,
+        event.type,
+        {
+          messageId,
+          turnId,
+          reason: this.sameSteerEpoch(state, entry) ? 'cancelled' : 'stale-epoch',
+        },
+      );
+      return;
+    }
+    if (entry.status === 'confirmed') {
+      if (!entry.duplicateConfirmReported) {
+        entry.duplicateConfirmReported = true;
+        this.record(
+          sessionId,
+          engine,
+          'steer.confirmed-unknown-or-stale-epoch',
+          eventIndex,
+          event.type,
+          { messageId, turnId, reason: 'duplicate' },
+        );
+      }
+      return;
+    }
+    if (entry.epoch !== undefined && state.steer.epoch !== undefined && entry.epoch !== state.steer.epoch) {
+      this.record(
+        sessionId,
+        engine,
+        'steer.confirmed-unknown-or-stale-epoch',
+        eventIndex,
+        event.type,
+        { messageId, turnId, reason: 'stale-epoch' },
+      );
+      return;
+    }
+    // 确认携带的回合已收尾、且此前没有引擎取消墓碑：迟到的「凭空确认」不能复活旧回合
+    // （契约 504 只豁免引擎取消后的真实迟到确认，即上面的 cancelled-engine 分支）。
+    if (turnId > 0 && this.turnAlreadyEnded(state, turnId)) {
+      this.record(
+        sessionId,
+        engine,
+        'steer.confirmed-unknown-or-stale-epoch',
+        eventIndex,
+        event.type,
+        { messageId, turnId, reason: 'turn-ended' },
+      );
+      return;
+    }
+    entry.status = 'confirmed';
+    entry.confirmedTurnId = turnId;
+    if (entry.turnId === undefined && turnId > 0) entry.turnId = turnId;
+  }
+
+  /** `steer.cancelled`：只登记墓碑（同代引擎取消允许一次迟到确认透传）。 */
+  private observeSteerCancelled(
+    state: SessionState,
+    event: Extract<EngineEvent, { type: 'steer.cancelled' }>,
+  ): void {
+    const messageId = typeof event.messageId === 'string' ? event.messageId : '';
+    if (!messageId) return;
+    const reason = event.reason === 'user' ? 'user' : 'engine';
+    const entry = this.steerEntryOf(state, messageId);
+    const lateConfirmAllowed = reason === 'engine' && this.sameSteerEpoch(state, entry);
+    if (entry !== undefined) {
+      entry.status = reason === 'user' ? 'cancelled-user' : 'cancelled-engine';
+      entry.lateConfirmAllowed = lateConfirmAllowed;
+      entry.lateConfirmed = false;
+      return;
+    }
+    this.createSteerTombstone(
+      state,
+      messageId,
+      reason === 'user' ? 'cancelled-user' : 'cancelled-engine',
+      state.steer.lastStartedTurnId,
+      lateConfirmAllowed,
+    );
+  }
+
+  /** `user.echo` 的 steer 侧判据：重复回显 / 回显进已收尾的自有回合。 */
+  private observeSteerEcho(
+    sessionId: string,
+    engine: EngineId | undefined,
+    state: SessionState,
+    event: Extract<EngineEvent, { type: 'user.echo' }>,
+    eventIndex: number,
+  ): void {
+    const messageId = typeof event.messageId === 'string' ? event.messageId : '';
+    if (!messageId) return;
+    const entry = this.steerEntryOf(state, messageId);
+    if (entry === undefined) return;
+    entry.echoCount += 1;
+    if (entry.echoCount > 1 && !entry.echoDuplicateReported) {
+      entry.echoDuplicateReported = true;
+      this.record(sessionId, engine, 'steer.echo-duplicate', eventIndex, event.type, {
+        messageId,
+        echoCount: entry.echoCount,
+        turnId: event.turnId,
+      });
+    }
+    const echoTurnId = typeof event.turnId === 'number' ? event.turnId : 0;
+    // 契约 504 的边界兜底回显固定 turnId:0（并登记下一回合 owner）；
+    // 引擎取消后的真实迟到确认（lateConfirmed）允许保留确认回合号回显。
+    if (echoTurnId <= 0) return;
+    if (!this.turnAlreadyEnded(state, echoTurnId)) return;
+    if (entry.lateConfirmed && entry.lateConfirmAllowed) return;
+    this.record(sessionId, engine, 'steer.echo-after-own-turn-end', eventIndex, event.type, {
+      messageId,
+      turnId: echoTurnId,
+      confirmedTurnId: entry.confirmedTurnId ?? null,
+    });
+  }
+
+  /**
+   * 回合收尾时的 steer 结算（ci-only）。
+   *
+   * 口径来自 `ProtocolProfile.steer`：
+   *   · 中止（aborting）→ 所有拓扑都必须先取消未消费项；
+   *   · confirmable + in-turn → 未消费项必须在 turn.ended 前取消；
+   *   · confirmable + turn-splitting/hybrid → 正常收尾允许进入交接窗口，但下一回合
+   *     收尾仍未结算即视为交接未闭环；
+   *   · boundary-emulated → 回显由宿主在回合后合成，finalize 前仍未结算才算缺口。
+   */
+  private evaluateSteerAtTurnEnd(
+    sessionId: string,
+    engine: EngineId | undefined,
+    state: SessionState,
+    event: Extract<EngineEvent, { type: 'turn.ended' }>,
+    eventIndex: number,
+  ): void {
+    const steerContext = this.steerProfileContextFor(sessionId, engine);
+    // 拓扑相关规则只信宿主显式注入的 ProtocolProfile.steer：能力面只能推 ackMode，
+    // 推不出 in-turn / turn-splitting / hybrid。未注入时 ci-only 规则 fail-open。
+    if (!steerContext.explicit) return;
+    const profile = steerContext.profile;
+    if (profile === undefined || profile.ackMode === 'unsupported') return;
+    const aborting = isAbortingTurnStopReason(event.stopReason, event.userStopped === true);
+    for (const entry of state.steer.entries.values()) {
+      if (entry.hostManaged === false) continue;
+      if (entry.status !== 'pending' || entry.echoCount > 0) continue;
+      if (entry.turnId !== undefined && entry.turnId > event.turnId) continue;
+      if (entry.turnId !== undefined && entry.turnId < event.turnId) {
+        // 交接窗口早已越过（后一回合都收尾了）仍未确认/取消/回显 → 闭环缺口。
+        this.reportUnsettledSteer(sessionId, engine, state, entry, eventIndex, event.type, {
+          reason: 'handoff-unsettled',
+          turnId: event.turnId,
+          acceptedTurnId: entry.turnId,
+          ackMode: profile.ackMode,
+          topology: profile.turnTopology,
+        });
+        continue;
+      }
+      if (aborting) {
+        this.reportUnsettledSteer(sessionId, engine, state, entry, eventIndex, event.type, {
+          reason: 'aborted',
+          turnId: event.turnId,
+          ackMode: profile.ackMode,
+          topology: profile.turnTopology,
+        });
+        continue;
+      }
+      if (profile.ackMode === 'boundary-emulated') continue;
+      if (profile.turnTopology !== 'in-turn') continue;
+      this.reportUnsettledSteer(sessionId, engine, state, entry, eventIndex, event.type, {
+        reason: 'in-turn-unsettled',
+        turnId: event.turnId,
+        ackMode: profile.ackMode,
+        topology: profile.turnTopology,
+      });
+    }
+  }
+
+  private reportUnsettledSteer(
+    sessionId: string,
+    engine: EngineId | undefined,
+    state: SessionState,
+    entry: SteerEntryState,
+    eventIndex: number | null,
+    eventType: EngineEvent['type'] | null,
+    detail: InvariantDetail,
+  ): void {
+    if (entry.unsettledReported) return;
+    entry.unsettledReported = true;
+    this.record(
+      sessionId,
+      engine,
+      'steer.unsettled-at-turn-end',
+      eventIndex,
+      eventType,
+      detail,
+    );
   }
 
   /**
@@ -1167,6 +1716,24 @@ export class TurnInvariantLedger {
         note: answer.note,
       }))
       .sort((a, b) => a.requestId.localeCompare(b.requestId));
+    const steerProfileContext = this.steerProfileContextFor(
+      sessionId,
+      state.lastEngine ?? this.staticEngine,
+    );
+    const unsettledSteers = [...state.steer.entries.values()]
+      .filter((entry) => entry.hostManaged !== false)
+      .filter((entry) => entry.status === 'pending' && entry.echoCount === 0)
+      .filter(
+        () =>
+          steerProfileContext.explicit &&
+          steerProfileContext.profile !== undefined &&
+          steerProfileContext.profile.ackMode !== 'unsupported',
+      )
+      .map((entry) => ({
+        messageId: entry.messageId,
+        ...(entry.turnId === undefined ? {} : { turnId: entry.turnId }),
+      }))
+      .sort((a, b) => a.messageId.localeCompare(b.messageId));
 
     const finalizeViolations: TurnInvariantViolation[] = [];
     const blockingMismatch = this.blockingMismatchOf(state);
@@ -1201,6 +1768,15 @@ export class TurnInvariantLedger {
         }),
       );
     }
+    for (const steer of unsettledSteers) {
+      finalizeViolations.push(
+        this.finalizeViolation('steer.unsettled-at-turn-end', {
+          messageId: steer.messageId,
+          turnId: steer.turnId ?? null,
+          reason: 'finalize',
+        }),
+      );
+    }
     if (this.requireBackgroundQuiescence) {
       if (state.backgroundAlive > 0 || state.backgroundPending > 0) {
         finalizeViolations.push(
@@ -1229,6 +1805,7 @@ export class TurnInvariantLedger {
         pending: state.backgroundPending,
         openTaskIds: [...state.openTaskIds].sort(),
       },
+      unsettledSteers,
     };
   }
 
@@ -1256,6 +1833,9 @@ export class TurnInvariantLedger {
       reportedOccurrences: 0,
       settledTaskIds: 0,
       openTaskIds: 0,
+      steerEntries: 0,
+      endedTurnStops: 0,
+      concurrentLowerTurns: 0,
       retainedViolations:
         sessionId === undefined
           ? this.retainedCount
@@ -1277,6 +1857,9 @@ export class TurnInvariantLedger {
       for (const count of state.reported.values()) total.reportedOccurrences += count;
       total.settledTaskIds += state.settledTaskIds.size;
       total.openTaskIds += state.openTaskIds.size;
+      total.steerEntries += state.steer.entries.size;
+      total.endedTurnStops += state.endedTurnStops.size;
+      total.concurrentLowerTurns += state.concurrentLowerTurns.size;
     }
     if (sessionId === undefined) {
       for (const compact of this.evicted.values()) {
@@ -1350,7 +1933,8 @@ export class TurnInvariantLedger {
     return (
       state.openTurns.size === 0 &&
       state.activeTools.size === 0 &&
-      state.activeRetries.size === 0
+      state.activeRetries.size === 0 &&
+      state.steer.entries.size === 0
     );
   }
 

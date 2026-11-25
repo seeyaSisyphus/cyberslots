@@ -42,6 +42,7 @@ const DEFAULT_KIMI_COMPACTION_PROFILE: CompactionKernelProfile = {
 import { syntheticCardId } from '../toolCard';
 import {
   mapGoalInfo,
+  mapStopReason,
   resolveKapContextUpdate,
   type KapContextUpdateInput,
 } from './kapCommon';
@@ -70,6 +71,7 @@ export interface ActivePrompt {
   turnFloor?: number;
   submitDone?: boolean;
   settled?: boolean;
+  endedEmitted?: boolean;
   startedAt?: number;
   resolve: (reason: string) => void;
 }
@@ -87,6 +89,7 @@ export const SUBAGENT_LIFECYCLE_TYPES = new Set([
 export interface KapBackgroundTurn {
   engineTurnId?: number;
   localTurn: number;
+  steerContinuation?: boolean;
 }
 export interface KapEventStreamHost {
   /** 由会话管线消费解码结果（turn.ended 时统一收口开放提问）；生产必须注入。 */
@@ -109,6 +112,8 @@ export interface KapEventStreamHost {
   incrementTurnId(): number;
   setTurnIdIfGreater(n: number): void;
   getActive(): ActivePrompt | undefined;
+  clearActive(active: ActivePrompt): void;
+  cancelPendingSteersOnTurnEnd(localTurn: number, stopReason: string): void;
   getBgTurns(): readonly KapBackgroundTurn[];
   setBgTurn(turn: KapBackgroundTurn): void;
   clearBgTurn(localTurn: number): void;
@@ -490,6 +495,33 @@ export class KapEventStream {
         return;
       }
     }
+    if (active && !active.promptId.startsWith('skill:') && active.endedEmitted !== true) {
+      const matched =
+        e.localTurn === active.localTurn ||
+        (active.engineTurnId !== undefined && active.engineTurnId === engineTid);
+      if (matched) {
+        const local = active.localTurn;
+        const stopReason = mapStopReason(e.reason);
+        active.endedEmitted = true;
+        this.host.clearActive(active);
+        this.host.cancelPendingSteersOnTurnEnd(local, stopReason);
+        this.subagentEvents.cancelSubagentCoalescers();
+        this.turnSettlement.submit({
+          kind: 'turn.settlement',
+          op: 'turn-finished',
+          turnId: local,
+          stopReason,
+          showStats: true,
+          usage: this.finishTurnUsage(local),
+          ...(e.durationMs === undefined ? {} : { durationMs: e.durationMs }),
+          backgroundPending: this.subagentEvents.hasPendingBackground(),
+          emitIdle: false,
+        });
+        this.host.settleQuestionsOnTurnEnd({ stopReason, turnId: local });
+        active.resolve(e.reason);
+        return;
+      }
+    }
     const bgTurns = this.host.getBgTurns();
     const localTurn = e.localTurn;
     const bgTurn = bgTurns.find((turn) => turn.engineTurnId === engineTid) ??
@@ -498,11 +530,15 @@ export class KapEventStream {
     if (bgTurn) {
       const local = bgTurn.localTurn;
       this.host.clearBgTurn(local);
+      const stopReason = bgTurn.steerContinuation === true ? mapStopReason(e.reason) : 'background';
+      this.host.cancelPendingSteersOnTurnEnd(local, stopReason);
       this.subagentEvents.cancelSubagentCoalescers();
       this.kernel.emitTurnEnded({
         turnId: local,
-        stopReason: 'background',
-        ...(this.host.getLastGoalStatus() === 'active' ? {} : { backgroundKind: 'goal-idle' }),
+        stopReason,
+        ...(bgTurn.steerContinuation === true || this.host.getLastGoalStatus() === 'active'
+          ? {}
+          : { backgroundKind: 'goal-idle' }),
         showStats: true,
         usage: this.finishTurnUsage(local),
         ...(e.durationMs === undefined ? {} : { durationMs: e.durationMs }),
@@ -510,7 +546,7 @@ export class KapEventStream {
       });
       // handled 的 turn.ended 不一定在 decoded.result 里：自发回合必须显式走 pipeline 收口，
       // 否则后台会话级提问永远等不到 turn-end 结算。
-      this.host.settleQuestionsOnTurnEnd({ stopReason: 'background', turnId: local });
+      this.host.settleQuestionsOnTurnEnd({ stopReason, turnId: local });
       const active = this.host.getActive();
       if ((!active || active.settled === true) && this.host.getBgTurns().length === 0 &&
         this.host.getCompactTurn() === undefined && !this.host.isTerminated()) {

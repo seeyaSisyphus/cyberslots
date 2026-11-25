@@ -43,7 +43,32 @@
   },
   "probes": {
     "kimi": [
-      "question-background"
+      "question-background",
+      "steer-during-tool",
+      "steer-with-background"
+    ],
+    "codex": [
+      "steer-during-tool",
+      "steer-with-background"
+    ],
+    "claude": [
+      "steer-during-tool",
+      "steer-with-background"
+    ],
+    "opencode": [
+      "steer-during-tool",
+      "steer-with-background"
+    ],
+    "omp": [
+      "steer-during-tool",
+      "steer-with-background"
+    ],
+    "dsh": [
+      "steer-during-tool",
+      "steer-with-background"
+    ],
+    "pi": [
+      "steer-during-tool"
     ]
   }
 }

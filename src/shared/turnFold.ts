@@ -38,6 +38,7 @@
 
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
 import { isToolCallActive, type ToolCallActivityView } from './toolCallActivity';
+import { isAbortingTurnStopReason } from './steerPolicy';
 import { isResidentPresentation, joinsActivityGroup, toolPresentationOf, type ToolPresentationView } from './toolPresentation';
 
 export {
@@ -550,7 +551,7 @@ export function foldFinishedTurns<T extends StreamMsg>(
         return segment;
       }
       const meta = turnEnds.get(key)!;
-      if (meta.stopReason === 'error' || isUserStoppedTurn(meta.stopReason) || meta.userStopped === true) return segment;
+      if (isAbortingTurnStopReason(meta.stopReason, meta.userStopped)) return segment;
       if (it.type === 'msg') {
         const m = it.msg;
         if (m.kind === 'error' || m.kind === 'permission' || m.kind === 'ask_user') return segment;
@@ -597,9 +598,7 @@ export function foldFinishedTurns<T extends StreamMsg>(
             legacySettled ||
             settledByContext) &&
           finalMeta.backgroundPending !== true
-        : finalMeta.stopReason !== 'error' &&
-          !isUserStoppedTurn(finalMeta.stopReason) &&
-          finalMeta.userStopped !== true &&
+        : !isAbortingTurnStopReason(finalMeta.stopReason, finalMeta.userStopped) &&
           finalMeta.backgroundPending !== true;
     if (!finalSettled) return segment;
 

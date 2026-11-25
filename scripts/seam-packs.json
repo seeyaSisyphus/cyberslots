@@ -23,7 +23,11 @@
         "test/conformance/p3.elicitationShapes.conformance.test.ts",
         "test/conformance/p3.planDocumentHandover.conformance.test.ts",
         "test/conformance/p4.virtualEngineExtensibility.conformance.test.ts",
-        "src/main/engine/ir/dialectInboundAllEngines.test.ts"
+        "src/main/engine/ir/dialectInboundAllEngines.test.ts",
+        "src/main/engine/ir/steerKernel.test.ts",
+        "src/main/engine/turnInvariantLedger.test.ts",
+        "test/conformance/invariantMonitor.test.ts",
+        "test/snapshot/projectionParity.test.ts"
       ],
       "scripts": [
         "scripts/engine-lifecycle-bypass-guard.mjs",
@@ -100,6 +104,10 @@
         "src/main/engine/SessionManager.phase1Facade.test.ts",
         "src/main/engine/SessionManager.adapterEpoch.test.ts",
         "src/main/engine/SessionManager.checkpoint.test.ts",
+        "src/main/engine/SessionManager.cancelSteer.test.ts",
+        "src/main/engine/SessionManager.steerEcho.test.ts",
+        "src/main/engine/session/steerEchoTracker.test.ts",
+        "src/main/engine/session/steerLifecycleCoordinator.test.ts",
         "src/main/engine/session/sessionCoordinators.unit.test.ts",
         "src/main/engine/session/sessionQueueCoordinator.auditFixes.test.ts",
         "src/main/engine/session/commandCausality.test.ts",

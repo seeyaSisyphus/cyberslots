@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
-import { QuestionKernelController, TurnLifecycleKernel, questionSettleReasonOfStop } from '../ir';
+import { QuestionKernelController, SteerKernelController, TurnLifecycleKernel, questionSettleReasonOfStop } from '../ir';
 import { CLAUDE_PROTOCOL_PROFILE } from '../plugins/claude.plugin';
 import { ClaudeControlPlane } from './claudeControlPlane';
 import { decodeClaudeInboundObject } from './claudeWireDecoder';
@@ -16,6 +16,7 @@ function setup(overrides?: { mode?: PermissionMode; unattended?: boolean; prompt
   });
   // 生产同构：提问账本唯一真源 = pipeline.question（K6），控制平面只做映射。
   const questionKernel = new QuestionKernelController(CLAUDE_PROTOCOL_PROFILE.question, kernel);
+  const steerKernel = new SteerKernelController(CLAUDE_PROTOCOL_PROFILE.steer, kernel);
   const settleCalls: Array<{ stopReason: string; turnId?: number; userStopped?: boolean }> = [];
   const sent: Array<Record<string, unknown>> = [];
   let promptActive = overrides?.promptActive ?? true;
@@ -24,7 +25,7 @@ function setup(overrides?: { mode?: PermissionMode; unattended?: boolean; prompt
   let goalApproved = 0;
   const control = new ClaudeControlPlane({
     kernel,
-    emitSteerConfirmed: (turnId, messageId) => events.push({ type: 'steer.confirmed', turnId, messageId }),
+    steerKernel,
     emitQuestionCard: (payload) =>
       events.push({
         type: 'permission.request',

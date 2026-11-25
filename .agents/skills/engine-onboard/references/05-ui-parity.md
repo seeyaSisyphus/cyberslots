@@ -28,7 +28,7 @@
 | 子代理卡 | `tool.upsert` | 见 `03-subagent.md` |
 | 计划正文卡 | `plan.document` + `permission.request.planReview` | 无真实挂起提问时**不得带 `questionRequestId`**（否则手机端合成一张永不可答的幽灵审批卡） |
 | 待办卡 | `plan.update` | `turnId` 必须与本回合一致（渲染层按 `turnId` 就地刷新）；会话级回填必须带 `sessionLevel:true` |
-| 审批/提问卡 | `permission.request` | `options[].kind` 必须落进 `allow_once`/`allow_always`/`reject_*` 口径（手机的「跳过」按钮靠它识别）；`multiSelect`/`canBack`/`planReview` 按能力给 |
+| 审批/提问卡 | `permission.request` | `options[].kind` 必须落进 `allow_once`/`allow_always`/`reject_*` 口径（手机的「跳过」按钮靠它识别）；`multiSelect`/`canBack`/`planReview`/`allowFreeText` 按能力给；后台非阻塞提问带 `background`/`blocking`/`persistence`/`reopen`，取消态哨兵唯一走 `CANCELLED_INTERACTION_OPTION_ID`（`@shared/interactionPolicy`） |
 | goal 控件 | `goal.update` | `GoalInfo` 全字段；`complete` 快照重放不得重复公告 |
 | 模型/思考档 | `models.update` / `thinking.update` | `available` 为空**不得覆盖已知列表**（手机下拉塌缩）；值域随模型变化的必须带 `model` 归属 |
 | 用量环 | `usage.update` | `used`/`size`；手机端只投影 6 个 token 字段（费用不外发） |

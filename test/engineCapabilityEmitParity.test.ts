@@ -149,7 +149,6 @@ const SNAPSHOT_UNRECORDED_NATIVE_CELLS: PartialEngineMap<Readonly<Partial<Record
     turnEnvelope: 'dsh wire corpus has no spontaneous background continuation turn; covered by executable anchor',
     subagentCards: 'dsh wire sanitizer masks subagent toolName token; covered by executable anchor & subagent/catalog protocol test',
     subagentCardFields: 'dsh wire sanitizer masks subagent toolName token; covered by subagentCard anchor',
-    steerAck: 'dsh steer wire snapshot lacks steer.confirmed ack; covered by executable anchor',
   },
   pi: {
     // 1.6.0 的 11 场景语料已真实产出 askUserForm（question / question-free-text 的

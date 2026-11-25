@@ -248,6 +248,7 @@ export class ClaudeResultRouter {
       log.info('engine.claude', 'turn ended after rapid-followup preemption', { turnId, terminalReason });
     }
     const aborted = terminalReason === 'aborted_streaming' || terminalReason === 'aborted_tools';
+    const steerContinuation = this.host.controlPlane.hasConfirmedTurn(this.host.getTurnId());
     const stopReason = preempted
       ? 'end_turn'
       : aborted
@@ -256,7 +257,7 @@ export class ClaudeResultRouter {
           ? subtype === 'error_during_execution'
             ? 'interrupted'
             : 'error'
-          : this.host.systemRouter.compactPromptActive || this.host.goalRuntime.injectedTurnActive
+          : this.host.systemRouter.compactPromptActive || (this.host.goalRuntime.injectedTurnActive && !steerContinuation)
             ? 'background'
             : 'end_turn';
     const merged = this.host.subagents.mergeHeldUsage(usage, durationMs);
@@ -323,7 +324,7 @@ export class ClaudeResultRouter {
     const goal = this.host.goalRuntime.goal;
     const backgroundKind = compacting
       ? ('compact' as const)
-      : injected
+      : injected && stopReason === 'background'
         ? goal?.status === 'active'
           ? undefined
           : goal != null

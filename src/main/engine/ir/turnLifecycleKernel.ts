@@ -77,6 +77,7 @@ export interface TurnLifecycleKernelOptions {
   readonly onLifecycleAnomaly?: (detail: string, frame?: CanonicalFrame) => void;
   /** 可选：挂接影子双跑器接收每一次 kernel 输出，用于渐进收敛验证。 */
   readonly shadowComparator?: ShadowDualRunComparator;
+  readonly onEpochAdvanced?: () => void;
 }
 
 interface PendingTurnSettlement {
@@ -103,6 +104,7 @@ export class TurnLifecycleKernel {
 
   private readonly shadow: ShadowDualRunComparator | undefined;
   private readonly onLifecycleAnomaly: ((detail: string, frame?: CanonicalFrame) => void) | undefined;
+  private readonly onEpochAdvanced: (() => void) | undefined;
   private lifecycleState: TurnLifecycleState;
   private nextTurnId = 0;
   private activeSettlement: PendingTurnSettlement | undefined;
@@ -115,6 +117,7 @@ export class TurnLifecycleKernel {
     this.engine = options.engine;
     this.shadow = options.shadowComparator;
     this.onLifecycleAnomaly = options.onLifecycleAnomaly;
+    this.onEpochAdvanced = options.onEpochAdvanced;
     this.lifecycleState = options.initialState ?? 'idle';
 
     this.canonical = new CanonicalLifecycleKernel({
@@ -249,7 +252,9 @@ export class TurnLifecycleKernel {
     }
     this.settlementsByTurn.clear();
     this.activeSettlement = undefined;
-    return this.canonical.advanceEpoch();
+    const epoch = this.canonical.advanceEpoch();
+    this.onEpochAdvanced?.();
+    return epoch;
   }
 
   /** 启动一次托管回合：仅在非 closed / 非 staleEpoch 时受理；多槽并发互不挤兑，前台重发按旧语义替换前一个前台未决合同。 */

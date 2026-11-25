@@ -124,7 +124,23 @@ export function createScenarioObserver(scenario, engine, options = {}) {
     commandsUpdates: 0,
     thinkingUpdates: 0,
     steerConfirmed: 0,
+    steerCancelled: 0,
     steerCancelResult: undefined,
+    /** steer 场景的协议画像（由 recorder 从适配器 facet 注入；selftest 可缺省）。 */
+    steerProfile: undefined,
+    /** 本次注入的 steer messageId（G1「未知 id」判据）。 */
+    steerMessageId: undefined,
+    /** steer 关键事件 + 回合收尾的相对顺序轨迹（有界）。 */
+    steerTurnTrace: [],
+    /** 非并发回合倒置（G1 `turn.ended-order-inversion` 的录制侧证据）。 */
+    steerTurnOrderProblems: [],
+    steerCancelReasons: [],
+    steerUnknownIds: [],
+    /** 双轨场景证据：注入 steer 时确有前台工具/后台任务在跑。 */
+    steerToolSeen: false,
+    steerBackgroundSeen: false,
+    /** 最近一次 session.status（steer 场景收尾必须 idle）。 */
+    lastStatus: undefined,
     controlPlane: undefined,
     forked: undefined,
     freeTextNotes: [],
@@ -147,6 +163,44 @@ export function createScenarioObserver(scenario, engine, options = {}) {
       if (oldest === undefined) break;
       set.delete(oldest);
     }
+  };
+  const pushSteerTrace = (entry) => {
+    report.steerTurnTrace.push(entry);
+    while (report.steerTurnTrace.length > 256) report.steerTurnTrace.shift();
+  };
+  const openTurnIds = new Set();
+  const endedTurnIdsForOrder = new Set();
+  let endedHighWater;
+  const noteTurnOrder = (event) => {
+    if (event.type === 'turn.started') {
+      openTurnIds.add(event.turnId);
+      pushSteerTrace({ type: event.type, turnId: event.turnId, origin: event.origin });
+      return;
+    }
+    if (event.type !== 'turn.ended') return;
+    if (endedTurnIdsForOrder.has(event.turnId)) return;
+    const higherEnded = endedHighWater !== undefined && event.turnId < endedHighWater;
+    if (higherEnded) {
+      const higherEntry = [...report.steerTurnTrace]
+        .reverse()
+        .find((item) => item.type === 'turn.ended' && item.turnId === endedHighWater);
+      const concurrent = higherEntry?.openAtEnd?.includes(event.turnId) === true;
+      const background =
+        event.stopReason === 'background' || higherEntry?.stopReason === 'background';
+      if (!concurrent && !background) {
+        report.steerTurnOrderProblems.push({
+          turnId: event.turnId,
+          endedHighWater,
+          stopReason: event.stopReason,
+        });
+      }
+    }
+    // 在删除本回合前，把仍打开的低回合记入该收尾快照（真并发后台证据）。
+    const openLower = [...openTurnIds].filter((turnId) => turnId < event.turnId);
+    openTurnIds.delete(event.turnId);
+    endedTurnIdsForOrder.add(event.turnId);
+    endedHighWater = endedHighWater === undefined ? event.turnId : Math.max(endedHighWater, event.turnId);
+    pushSteerTrace({ type: event.type, turnId: event.turnId, stopReason: event.stopReason, openAtEnd: openLower });
   };
   const activeBgTaskIds = new Set();
   let answerer;
@@ -209,10 +263,14 @@ export function createScenarioObserver(scenario, engine, options = {}) {
     // `background.task.upsert/settled`。三者任一都算「后台通道被点亮」。
     if (event?.type === 'background.status') {
       report.backgroundTasks += 1;
-      if ((event.alive ?? 0) > 0 || (event.pending ?? 0) > 0) report.backgroundActive += 1;
+      if ((event.alive ?? 0) > 0 || (event.pending ?? 0) > 0) {
+        report.backgroundActive += 1;
+        report.steerBackgroundSeen = true;
+      }
     } else if (event?.type === 'background.task.upsert') {
       report.backgroundTasks += 1;
       report.backgroundActive += 1;
+      report.steerBackgroundSeen = true;
       const taskId = event.task?.id;
       if (typeof taskId === 'string' && taskId) {
         if (TERMINAL_BG_STATUSES.has(event.task?.status)) activeBgTaskIds.delete(taskId);
@@ -237,8 +295,13 @@ export function createScenarioObserver(scenario, engine, options = {}) {
       report.engineSessionId = event.patch.engineSessionId;
     }
     switch (event?.type) {
+      case 'session.status': {
+        report.lastStatus = event.status;
+        break;
+      }
       case 'turn.started': {
         report.started += 1;
+        noteTurnOrder(event);
         break;
       }
       case 'permission.request': {
@@ -273,8 +336,7 @@ export function createScenarioObserver(scenario, engine, options = {}) {
         break;
       }
       case 'tool.upsert': {
-        report.toolCards.push({
-          // 终态帧可能是**补丁**（只带 status/content，无 toolName/toolKind，如 claude）：
+        report.toolCards.push({          // 终态帧可能是**补丁**（只带 status/content，无 toolName/toolKind，如 claude）：
           // 必须同时记 toolCallId，判定才能把「开卡帧认出的壳」与「终态补丁」归到一组。
           toolCallId: event.toolCallId,
           toolName: event.toolName,
@@ -288,6 +350,7 @@ export function createScenarioObserver(scenario, engine, options = {}) {
         if (event.toolKind === 'edit' || event.content?.diff !== undefined || event.content?.planText !== undefined) {
           report.planOutput = true;
         }
+        if (event.status === 'in_progress') report.steerToolSeen = true;
         markActivity();
         if (typeof event.toolCallId === 'string' && TERMINAL_TOOL_STATUSES.has(event.status)) {
           rememberBounded(terminalToolCallIds, event.toolCallId);
@@ -323,6 +386,27 @@ export function createScenarioObserver(scenario, engine, options = {}) {
       }
       case 'steer.confirmed': {
         report.steerConfirmed += 1;
+        if (report.steerMessageId !== undefined && event.messageId !== report.steerMessageId) {
+          report.steerUnknownIds.push(event.messageId);
+        }
+        pushSteerTrace({
+          type: event.type,
+          turnId: event.turnId,
+          messageId: event.messageId,
+        });
+        break;
+      }
+      case 'steer.cancelled': {
+        report.steerCancelled += 1;
+        report.steerCancelReasons.push(event.reason);
+        if (report.steerMessageId !== undefined && event.messageId !== report.steerMessageId) {
+          report.steerUnknownIds.push(event.messageId);
+        }
+        pushSteerTrace({
+          type: event.type,
+          messageId: event.messageId,
+          reason: event.reason,
+        });
         break;
       }
       case 'permission.resolved': {
@@ -342,6 +426,7 @@ export function createScenarioObserver(scenario, engine, options = {}) {
         break;
       case 'turn.ended':
         report.ended += 1;
+        noteTurnOrder(event);
         report.lastStop = event.stopReason;
         if (event.stopReason === 'end_turn') report.endTurn += 1;
         if (event.stopReason === 'cancelled') report.cancelled += 1;
@@ -396,6 +481,21 @@ export function createScenarioObserver(scenario, engine, options = {}) {
     setAnswerer(fn) {
       answerer = fn;
     },
+    /** recorder 从适配器 facet 注入协议画像（K8 ProtocolProfile.steer 的实例视图）。 */
+    setSteerProfile(profile) {
+      report.steerProfile = profile;
+    },
+    noteSteerMessageId(messageId) {
+      report.steerMessageId = messageId;
+    },
+    /** 双轨场景：等前台工具真正开卡（不是只看首个活动帧）。 */
+    waitForToolInProgress(timeoutMs) {
+      return waitUntil(() => report.steerToolSeen === true, timeoutMs);
+    },
+    /** 双轨场景：等后台账本真正点亮。 */
+    waitForBackgroundActive(timeoutMs) {
+      return waitUntil(() => report.steerBackgroundSeen === true, timeoutMs);
+    },
     beginPrompt() {
       report.activity = false;
       if (scenario === 'journey') return;
@@ -414,6 +514,18 @@ export function createScenarioObserver(scenario, engine, options = {}) {
       report.planOutput = false;
       report.toolCards.length = 0;
       report.lifecycleEvents.length = 0;
+      report.steerConfirmed = 0;
+      report.steerCancelled = 0;
+      report.steerCancelReasons.length = 0;
+      report.steerUnknownIds.length = 0;
+      report.steerTurnTrace.length = 0;
+      report.steerTurnOrderProblems.length = 0;
+      report.steerToolSeen = false;
+      report.steerBackgroundSeen = false;
+      report.lastStatus = undefined;
+      openTurnIds.clear();
+      endedTurnIdsForOrder.clear();
+      endedHighWater = undefined;
       activeBgTaskIds.clear();
     },
     getActiveBackgroundCount() {
@@ -767,7 +879,14 @@ export async function runScenario(adapter, args, observer, options = {}) {
       }
     })();
   }
-  if (args.scenario === 'steer' || args.scenario === 'steer-ack' || args.scenario === 'steer-cancel') {
+  const steerScenario = new Set([
+    'steer',
+    'steer-ack',
+    'steer-cancel',
+    'steer-during-tool',
+    'steer-with-background',
+  ]);
+  if (steerScenario.has(args.scenario)) {
     const first = await Promise.race([
       observer.waitForActivity(activityTimeoutMs).then(() => 'activity'),
       settled.then(() => 'settled'),
@@ -775,20 +894,56 @@ export async function runScenario(adapter, args, observer, options = {}) {
     if (first === 'settled') {
       throw new EngineWireRecorderError(
         RecorderErrorCode.RECORD_FAILED,
-        'steer: 回合在首个活动帧前就结束了，没有注入窗口',
+        `${args.scenario}: 回合在首个活动帧前就结束了，没有注入窗口`,
       );
     }
     if (typeof adapter.steer !== 'function') {
       throw new EngineWireRecorderError(
         RecorderErrorCode.RECORD_FAILED,
-        'steer: 该适配器没有 steer 通道',
+        `${args.scenario}: 该适配器没有 steer 通道`,
       );
     }
-    const steerText = getScenarioDefinitions()[args.scenario]?.steerPrompt;
+    // K8 ProtocolProfile.steer 的实例视图：ackMode / 拓扑 / 撤回面只读适配器声明，
+    // 不在这里写引擎 id 分支。
+    observer.setSteerProfile({
+      ackMode:
+        adapter.steerConfirmable === true
+          ? 'confirmable'
+          : typeof adapter.steer === 'function'
+            ? 'boundary-emulated'
+            : 'unsupported',
+      turnTopology: adapter.steerTurnTopology ?? 'in-turn',
+      cancelSupported: typeof adapter.cancelSteer === 'function',
+    });
+    if (args.scenario === 'steer-during-tool') {
+      const seen = await observer.waitForToolInProgress(Math.min(activityTimeoutMs, 120_000));
+      if (!seen) {
+        throw new EngineWireRecorderError(
+          RecorderErrorCode.RECORD_FAILED,
+          'steer-during-tool: 未等到前台工具开卡，无法证明 steer 发生在工具执行期间',
+        );
+      }
+    }
+    if (args.scenario === 'steer-with-background') {
+      const seen = await observer.waitForBackgroundActive(Math.min(activityTimeoutMs, 120_000));
+      if (!seen) {
+        throw new EngineWireRecorderError(
+          RecorderErrorCode.RECORD_FAILED,
+          'steer-with-background: 未等到后台账本点亮，无法证明 steer 与后台任务并存',
+        );
+      }
+    }
+    const steerText =
+      getScenarioDefinitions()[args.scenario]?.steerPrompt ??
+      getScenarioDefinitions().steer?.steerPrompt;
     if (!steerText) {
-      throw new EngineWireRecorderError(RecorderErrorCode.BAD_ARGS, 'steer: 场景缺少 steerPrompt');
+      throw new EngineWireRecorderError(
+        RecorderErrorCode.BAD_ARGS,
+        `${args.scenario}: 场景缺少 steerPrompt`,
+      );
     }
     const steerMessageId = `wire-steer-${Date.now().toString(36)}`;
+    observer.noteSteerMessageId(steerMessageId);
     observer.report.steerAccepted =
       (await adapter.steer(steerText, undefined, steerMessageId)) === true;
     if (args.scenario === 'steer-cancel' && observer.report.steerAccepted) {
@@ -802,9 +957,14 @@ export async function runScenario(adapter, args, observer, options = {}) {
     }
     // 有的引擎把 steer 当「另起一回合」（claude 实测 turn.started ×2）：必须等注入回合
     // 也收尾再退出，否则录制会被截断成「turn 2 永远开着」（回放里表现为
-    // turn.open-at-finalize，看起来像适配器 bug，其实是录制截断）。
+    // turn.open-at-finalize，看起来像适配器 bug，其实是录制截断）。双轨场景用
+    // 「所有已开回合关闭」收口，避免把后台自发回合误当注入回合。
     if (observer.report.steerAccepted) {
-      await observer.waitForEndTurns(2, Math.min(activityTimeoutMs, 180_000));
+      if (args.scenario === 'steer-during-tool' || args.scenario === 'steer-with-background') {
+        await observer.waitForOpenTurnsClosed(Math.min(activityTimeoutMs, 240_000));
+      } else {
+        await observer.waitForEndTurns(2, Math.min(activityTimeoutMs, 180_000));
+      }
     }
   }
   if (args.scenario === 'cancel') {
@@ -1238,6 +1398,69 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
   if (scenario === 'skill-prompt') {
     if (report.endTurn < 1) failed('skill-prompt: 技能回合未成功收尾');
     return;
+  }
+  // steer / steer-ack / steer-cancel / steer-during-tool / steer-with-background：
+  // 统一按 ProtocolProfile.steer 断言 confirmed/cancelled 收敛、回合单调、idle 与零 G1。
+  // selftest 的合成 report 不带 steerProfile 时只走各分支的既有最小断言。
+  const steerLike = new Set(['steer', 'steer-ack', 'steer-cancel', 'steer-during-tool', 'steer-with-background']);
+  if (steerLike.has(scenario) && report.steerProfile !== undefined) {
+    if (report.steerAccepted !== true) failed(`${scenario}: 在途注入未被受理`);
+    if (report.lastStatus !== undefined && report.lastStatus !== 'idle') {
+      failed(`${scenario}: 收尾未回落 session.status=idle（实际 ${String(report.lastStatus)}）`);
+    }
+    const orderProblems = Array.isArray(report.steerTurnOrderProblems) ? report.steerTurnOrderProblems : [];
+    if (orderProblems.length > 0) {
+      failed(
+        `${scenario}: turn.ended 相对顺序倒置（${orderProblems
+          .map((item) => `turn ${item.turnId} < highWater ${item.endedHighWater}`)
+          .join('; ')}）`,
+      );
+    }
+    const unknownIds = Array.isArray(report.steerUnknownIds) ? report.steerUnknownIds : [];
+    if (unknownIds.length > 0) {
+      failed(`${scenario}: 收到非本次注入 id 的 steer 事件（${unknownIds.join(',')}）`);
+    }
+    const profile = report.steerProfile;
+    if (profile.ackMode === 'unsupported') {
+      failed(`${scenario}: 适配器声明 steer ackMode=unsupported，不应运行 steer 场景`);
+    }
+    if (profile.ackMode === 'confirmable') {
+      if (report.steerConfirmed > 1) {
+        failed(`${scenario}: steer.confirmed 出现 ${report.steerConfirmed} 次（同一条 steer 只允许一次确认）`);
+      }
+      if (report.steerConfirmed < 1 && report.steerCancelled < 1) {
+        failed(`${scenario}: 可确认 steer 未收敛（既无 steer.confirmed 也无 steer.cancelled）`);
+      }
+    } else if (profile.ackMode === 'boundary-emulated') {
+      if (report.steerConfirmed > 0) {
+        failed(`${scenario}: 边界回显引擎不得伪造 steer.confirmed（契约 446）`);
+      }
+      if (report.steerCancelled > 0) {
+        failed(`${scenario}: 边界回显引擎没有逐条取消通道，不得收到 steer.cancelled`);
+      }
+    }
+    if (scenario === 'steer-ack') {
+      if (profile.ackMode !== 'confirmable') {
+        failed('steer-ack: 只适用于可确认引擎（当前画像为 boundary-emulated）');
+      }
+      if (report.steerConfirmed < 1) failed('steer-ack: 未观察到 steer.confirmed');
+    }
+    if (scenario === 'steer-cancel') {
+      if (profile.cancelSupported !== true) failed('steer-cancel: 适配器没有 cancelSteer 通道');
+      const result = report.steerCancelResult;
+      if (result !== 'cancelled' && result !== 'consumed') {
+        failed(`steer-cancel: cancelSteer 未给出确定结果（实际 ${String(result)}）`);
+      }
+      if (result === 'cancelled' && !(report.steerCancelReasons ?? []).includes('user')) {
+        failed('steer-cancel: 撤回成功但未观察到 steer.cancelled(reason=user)');
+      }
+    }
+    if (scenario === 'steer-during-tool' && report.steerToolSeen !== true) {
+      failed('steer-during-tool: 注入时没有前台工具在跑（双轨证据缺失）');
+    }
+    if (scenario === 'steer-with-background' && report.steerBackgroundSeen !== true) {
+      failed('steer-with-background: 注入时后台账本未点亮（双轨证据缺失）');
+    }
   }
   if (scenario === 'steer-ack') {
     if (report.steerAccepted !== true) failed('steer-ack: 在途注入未被受理');

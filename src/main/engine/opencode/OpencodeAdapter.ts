@@ -209,6 +209,10 @@ export class OpencodeAdapter
     NativeInjectable,
     DialectCensusAware
 {
+  readonly steerConfirmable = true;
+  readonly steerTurnTopology = 'turn-splitting' as const;
+  readonly steerHandoffTimeoutMs = 4_000;
+
   /** v2 的 `capabilities.input` 是模态数组，PDF 以文档块进模型；
    *  Word/Excel 仍退化成路径附注，由客户端本地抽文本兜底。 */
   readonly nativeDocumentExtensions: ReadonlySet<string> = new Set(['.pdf']);
@@ -473,15 +477,13 @@ export class OpencodeAdapter
       },
     });
     this.steers = new OpencodeSteerController({
+      steerKernel: this.pipeline.steer,
       getSessionId: () => this.sessionID,
       getTurnId: () => this.turnId,
       hasActiveTurn: () => this.turnActive,
       ensureLive: () => this.ensureLive(),
       buildAttachments: (attachments) => this.buildAttachments(attachments),
       emitFrame: (frame) => this.kernel.applyIntent(frame),
-      emitSteerConfirmed: (turnId, messageId) => {
-        this.kernel.applyIntent({ kind: 'steer.confirmed', turnId, messageId });
-      },
       api: (path, init, timeoutMs) => this.api(path, init, timeoutMs),
     });
     this.turnWatchdog = new TurnWatchdog(

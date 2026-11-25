@@ -29,6 +29,7 @@ import { isBackgroundTaskEvent } from '../backgroundTaskRegistry';
 import type { RetryChain, RetryCancelReason, RetryRecord } from '../lifecycle/retryChain';
 import { markEventProducerEpoch } from './commandCausality';
 import { createDomainEventPort, type SessionDomainEventPort } from './domainEventPort';
+import { canClaimDispatchOwnerOnTurnStart } from './steerLifecycleCoordinator';
 import {
   handleEngineStreamEvent as dispatchEngineStreamEvent,
   resetTurnTextState,
@@ -228,9 +229,21 @@ export class SessionEventRouter {
     this.trackTurnText(sessionId, event);
     markEventProducerEpoch(event, eventEpoch);
     this.host.emitLocal(sessionId, event);
-    this.host.forward(sessionId, event);
+    const envelope = this.host.forward(sessionId, event);
     if (event.type === 'turn.ended') {
       this.host.turnOrdering.afterEngineEvent?.(sessionId, event);
+      this.host.messageStore.flush(sessionId);
+      void this.host.messageStore.snapshot(sessionId);
+      if (envelope && envelope.resync !== true) {
+        const digest = this.host.messageStore.digestOf(sessionId);
+        const last = this.host.getBatchQueue().at(-1);
+        if (last && last !== envelope && last.event.type === 'user.echo') {
+          envelope.digest = undefined;
+          last.digest = digest;
+        } else {
+          envelope.digest = digest;
+        }
+      }
       this.host.turnOrdering.retireTurn(sessionId, event.turnId);
     }
   }
@@ -319,7 +332,11 @@ export class SessionEventRouter {
     const meta = live?.meta;
     const planModeBefore = event.type === 'modes.update' ? this.host.foldPrevPlanMode.get(sessionId) : undefined;
     if (event.type === 'modes.update') this.host.foldPrevPlanMode.delete(sessionId);
-    const owner = event.type === 'turn.started' ? this.host.turnOrdering.dispatchOwnerFor(sessionId, live?.adapterEpoch ?? 0) : undefined;
+    const canClaimOwner = event.type === 'turn.started' && canClaimDispatchOwnerOnTurnStart(event);
+    const owner = canClaimOwner ? this.host.turnOrdering.dispatchOwnerFor(sessionId, live?.adapterEpoch ?? 0) : undefined;
+    const ownerIds = canClaimOwner
+      ? (this.host.turnOrdering.dispatchOwnersFor?.(sessionId, live?.adapterEpoch ?? 0) ?? []).map((entry) => entry.messageId)
+      : [];
     return {
       ...buildFoldCtx({
         event,
@@ -331,6 +348,7 @@ export class SessionEventRouter {
         lang: this.host.settings.get().language === 'en' ? 'en' : 'zh',
       }),
       ...(owner ? { dispatchOwner: owner } : {}),
+      ...(ownerIds.length > 0 ? { dispatchOwnerIds: ownerIds } : {}),
     };
   }
 
@@ -338,7 +356,7 @@ export class SessionEventRouter {
     return `${sessionId}\u0000${messageId}`;
   }
 
-  forward(sessionId: string, event: EngineEvent): void {
+  forward(sessionId: string, event: EngineEvent): EngineEventEnvelope {
     if (event.type === 'steer.cancelled') {
       const marker = this.host.steerCancelInFlight.get(this.steerCancelKey(sessionId, event.messageId));
       if (marker) marker.forwarded = true;
@@ -362,7 +380,9 @@ export class SessionEventRouter {
     if (event.type === 'turn.started') {
       const ownership = this.host.turnOrdering.completeTurnStart(sessionId, event, ops, !!this.host.sessions.get(sessionId)?.starting);
       const epoch = this.host.sessions.get(sessionId)?.adapterEpoch ?? 0;
-      const commandId = this.host.commandCausality?.bindTurnStarted(sessionId, epoch, event.turnId, ownership.commandId);
+      const commandId = canClaimDispatchOwnerOnTurnStart(event)
+        ? this.host.commandCausality?.bindTurnStarted(sessionId, epoch, event.turnId, ownership.commandId)
+        : undefined;
       log.info('session', 'turn started ownership resolved', {
         sessionId,
         turnId: event.turnId,
@@ -371,7 +391,7 @@ export class SessionEventRouter {
       });
     }
     if (event.type === 'user.echo' && event.messageId) {
-      this.host.queueCoordinator?.onUserEcho(sessionId, event.messageId);
+      this.host.queueCoordinator?.onUserEcho(sessionId, event.messageId, event.turnId);
     }
     const stamp = this.sequencer.next(sessionId, 'session');
     let runtimePatch: RuntimeFoldWirePatch | undefined;
@@ -408,13 +428,11 @@ export class SessionEventRouter {
           ...this.sequencer.next(sessionId, 'session'),
         });
       }
-      this.host.messageStore.flush(sessionId);
-      void this.host.messageStore.snapshot(sessionId);
-      if (!foldFailed) envelope.digest = this.host.messageStore.digestOf(sessionId);
     }
     if (!this.host.getBatchTimer()) {
       this.host.setBatchTimer(setTimeout(() => this.flushBatch(), this.host.batchWindowMs));
     }
+    return envelope;
   }
 
   forwardPatchedMessage(sessionId: string, message: UnifiedMessage, afterId: string | null): void {

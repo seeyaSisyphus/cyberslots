@@ -52,7 +52,8 @@ import { requestNativeContinue } from '../nativeContinue';
 import { withWorkspaceFacts, workspaceFactsText } from '../workspaceFacts';
 import type { RuntimeSnap } from './sessionEventRouter';
 import { assertTowerBaseSafe } from './sessionPersistenceHelpers';
-import type { SteerEchoTracker } from './steerEchoTracker';
+import type { SteerLifecycleCoordinator } from './steerLifecycleCoordinator';
+import type { SteerPolicy } from '@shared/steerPolicy';
 import type { TurnClock } from './turnClock';
 import type { TurnOrdering } from './turnOrdering';
 import type { CommandCausalityTracker } from './commandCausality';
@@ -70,7 +71,11 @@ export interface PromptHost {
   readonly agyRecovery: Pick<SessionAccountRecovery, 'pending' | 'notePrompt' | 'cancel' | 'noteSteer' | 'noteGoal'> &
     Partial<Pick<SessionAccountRecovery, 'recoverModelUnavailableBeforeTurn' | 'recoverCooledSlotBeforeTurn'>>;
   readonly turnClock: Pick<TurnClock, 'elapsed' | 'stamp' | 'clear'>;
-  readonly steerEcho: Pick<SteerEchoTracker, 'hasPending' | 'track' | 'cancel' | 'flush' | 'clear'>;
+  readonly steerEcho: Pick<SteerLifecycleCoordinator, 'hasPending' | 'track' | 'cancel' | 'flush' | 'clear'>;
+  readonly steerPolicyOf?: (sessionId: string) => SteerPolicy;
+  readonly onSteerDispatching?: (sessionId: string, messageId: string, epoch: number, turnId?: number) => void;
+  readonly onSteerRejected?: (sessionId: string, messageId: string) => void;
+  readonly onFallbackSteerCancelled?: (sessionId: string, messageId: string, reason: 'user' | 'engine') => void;
   readonly turnOrdering: Pick<
     TurnOrdering,
     | 'hasPendingSteer'
@@ -79,9 +84,10 @@ export interface PromptHost {
     | 'setDispatchOwner'
     | 'waitCancelQuiescence'
     | 'armCancelQuiescence'
+    | 'flushAcceptedBoundaryAfterTurnClose'
     | 'queueBoundarySteer'
   > &
-    Partial<Pick<TurnOrdering, 'beginCancel'>>;
+    Partial<Pick<TurnOrdering, 'beginCancel' | 'beginBoundaryDispatch' | 'endBoundaryDispatch'>>;
   readonly dispatchingCount: Map<string, number>;
   readonly worktreeOpsBusy: Set<string>;
   readonly pendingDispatchAborts: Map<string, Set<AbortController>>;
@@ -1056,6 +1062,7 @@ export class SessionPromptCoordinator {
     displayText?: string,
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
+    commandId?: string,
   ): Promise<boolean> {
     if (this.host.undoingSessions.has(sessionId)) return false;
     if (this.host.compactingSessions?.has(sessionId)) return false;
@@ -1085,7 +1092,7 @@ export class SessionPromptCoordinator {
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
     try {
-      return await this.steerInner(sessionId, text, attachments, effectiveMessageId, ctrl.signal, markDispatched, displayText, selections, xagentDispatch);
+      return await this.steerInner(sessionId, text, attachments, effectiveMessageId, ctrl.signal, markDispatched, displayText, selections, xagentDispatch, commandId);
     } catch (err) {
       if (ctrl.signal.aborted && !dispatched) return false;
       throw err;
@@ -1116,7 +1123,13 @@ export class SessionPromptCoordinator {
     }
     if (result === 'cancelled') {
       this.cancelPendingSteerEcho(sessionId, messageId);
-      if (!marker.forwarded) this.host.forward(sessionId, { type: 'steer.cancelled', messageId, reason: 'user' });
+      if (!marker.forwarded) {
+        if (this.host.onFallbackSteerCancelled) {
+          this.host.onFallbackSteerCancelled(sessionId, messageId, 'user');
+        } else {
+          this.host.forward(sessionId, { type: 'steer.cancelled', messageId, reason: 'user' });
+        }
+      }
     }
     return result;
   }
@@ -1131,6 +1144,7 @@ export class SessionPromptCoordinator {
     displayText?: string,
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
+    commandId?: string,
   ): Promise<boolean> {
     throwIfAborted(signal);
     const s = this.host.require(sessionId);
@@ -1138,7 +1152,9 @@ export class SessionPromptCoordinator {
     throwIfAborted(signal);
     const steerable = asSteerable(s.adapter);
     if (!steerable) return false;
-    const confirmable = !!steerable.steerConfirmable;
+    const confirmable = this.host.steerPolicyOf
+      ? this.host.steerPolicyOf(sessionId).ackMode === 'confirmable'
+      : !!steerable.steerConfirmable;
     const echoText = displayText ?? text;
     let sendText = text;
     let sendAttachments = attachments;
@@ -1155,76 +1171,93 @@ export class SessionPromptCoordinator {
     throwIfAborted(signal);
     const preTurnOpen = this.host.turnOpen.has(sessionId);
     if (confirmable) {
-      this.trackPendingSteerEcho(sessionId, messageId, echoText, sendAttachments, selections, xagentDispatch);
+      this.trackPendingSteerEcho(sessionId, messageId, echoText, sendAttachments, selections, xagentDispatch, commandId);
+    }
+    if (!confirmable && commandId) {
+      this.host.turnOrdering.beginBoundaryDispatch?.(sessionId, messageId, commandId);
     }
     try {
-      if (s.meta.cwd) {
-        await this.abortable(signal, this.markPromptBestEffort(sessionId, s.meta.cwd, messageId, signal, true));
-      }
-      throwIfAborted(signal);
-      markDispatched();
-      ok = await steerable.steer(sendText, sendAttachments, messageId);
-    } finally {
-      if (!ok) {
-        await this.host.changes.dropMark(sessionId, messageId).catch(() => undefined);
-        if (confirmable) this.cancelPendingSteerEcho(sessionId, messageId);
-      }
-    }
-    if (!ok) return false;
-    this.host.agyRecovery.noteSteer(sessionId, text, attachments, s.meta.effort);
-    const selExtra = {
-      ...(selections?.length ? { selections } : {}),
-      ...(xagentDispatch !== undefined ? { xagentDispatch } : {}),
-    };
-    if (!confirmable) {
-      const postTurnOpen = this.host.turnOpen.has(sessionId);
-      if (preTurnOpen && !postTurnOpen) {
-        this.host.forward(sessionId, {
-          type: 'user.echo',
-          turnId: 0,
-          text: echoText,
-          attachments: sendAttachments,
-          ...selExtra,
-          messageId,
-        });
-        const epoch = s.adapterEpoch ?? 0;
-        if (messageId && !this.host.turnOrdering.dispatchOwnerFor(sessionId, epoch)) {
-          this.host.turnOrdering.setDispatchOwner(sessionId, {
-            messageId,
-            origin: 'steer',
-            epoch,
-          });
+      try {
+        if (s.meta.cwd) {
+          await this.abortable(signal, this.markPromptBestEffort(sessionId, s.meta.cwd, messageId, signal, true));
         }
-        log.info('session', 'steer accepted as turn ended; echoed immediately after turn_end', {
+        throwIfAborted(signal);
+        markDispatched();
+        const acceptTurnId = this.host.activeTurnIdForCancel(sessionId);
+        this.host.onSteerDispatching?.(
           sessionId,
           messageId,
-        });
-      } else if (!postTurnOpen) {
-        this.host.turnOrdering.queueBoundarySteer(sessionId, {
-          messageId,
-          text: echoText,
-          attachments: sendAttachments,
-          ...selExtra,
-          boundaryReady: true,
-        });
-      } else {
-        const activeTurnId = this.host.activeTurnIdForCancel(sessionId);
-        this.host.turnOrdering.queueBoundarySteer(sessionId, { messageId, text: echoText, attachments: sendAttachments, ...selExtra, activeTurnId });
+          s.adapterEpoch ?? 0,
+          acceptTurnId > 0 ? acceptTurnId : undefined,
+        );
+        ok = await steerable.steer(sendText, sendAttachments, messageId);
+      } finally {
+        if (!ok) {
+          this.host.onSteerRejected?.(sessionId, messageId);
+          await this.host.changes.dropMark(sessionId, messageId).catch(() => undefined);
+          if (confirmable) this.cancelPendingSteerEcho(sessionId, messageId);
+        }
+      }
+      if (!ok) return false;
+      this.host.agyRecovery.noteSteer(sessionId, text, attachments, s.meta.effort);
+      const selExtra = {
+        ...(selections?.length ? { selections } : {}),
+        ...(xagentDispatch !== undefined ? { xagentDispatch } : {}),
+        ...(commandId ? { commandId } : {}),
+      };
+      if (!confirmable) {
+        const postTurnOpen = this.host.turnOpen.has(sessionId);
+        if (preTurnOpen && !postTurnOpen) {
+          this.host.turnOrdering.flushAcceptedBoundaryAfterTurnClose(sessionId, {
+            messageId,
+            text: echoText,
+            attachments: sendAttachments,
+            ...selExtra,
+            boundaryReady: true,
+          });
+          log.info('session', 'steer accepted as turn ended; echoed immediately after turn_end', {
+            sessionId,
+            messageId,
+          });
+        } else if (!postTurnOpen) {
+          this.host.turnOrdering.queueBoundarySteer(sessionId, {
+            messageId,
+            text: echoText,
+            attachments: sendAttachments,
+            ...selExtra,
+            boundaryReady: true,
+          });
+        } else {
+          const activeTurnId = this.host.activeTurnIdForCancel(sessionId);
+          this.host.turnOrdering.queueBoundarySteer(sessionId, { messageId, text: echoText, attachments: sendAttachments, ...selExtra, activeTurnId });
+        }
+      }
+      return true;
+    } finally {
+      if (!confirmable && commandId) {
+        this.host.turnOrdering.endBoundaryDispatch?.(sessionId, messageId);
       }
     }
-    return true;
   }
 
   steerCancelKey(sessionId: string, messageId: string): string {
     return `${sessionId}\u0000${messageId}`;
   }
 
-  trackPendingSteerEcho(sessionId: string, messageId: string, text: string, attachments?: string[], selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec): void {
-    this.host.steerEcho.track(sessionId, messageId, text, attachments, selections, xagentDispatch);
+  trackPendingSteerEcho(
+    sessionId: string,
+    messageId: string,
+    text: string,
+    attachments?: string[],
+    selections?: ChatSelection[],
+    xagentDispatch?: XAgentDispatchSpec,
+    commandId?: string,
+  ): void {
+    this.host.steerEcho.track(sessionId, messageId, text, attachments, selections, xagentDispatch, commandId);
   }
 
-  cancelPendingSteerEcho(sessionId: string, messageId: string): void {
-    this.host.steerEcho.cancel(sessionId, messageId);
+  cancelPendingSteerEcho(sessionId: string, messageId: string, preserveLateConfirmation = false): void {
+    this.host.steerEcho.cancel(sessionId, messageId, preserveLateConfirmation);
   }
 
   flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0): void {

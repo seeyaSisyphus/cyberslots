@@ -102,3 +102,71 @@ dsh 0.2.2-rc.1 / kimi 2.5.2 / omp 18.18.6 各六场景重录（本机 kimi 由 2
 **行为口诀**：**「能不能跑看版本底线，能不能读看 wire 回放；一条证据只回答一个问题，缺证据就写 unknown」**。
 
 **关键文件**：`scripts/engine-evidence.mjs`、`scripts/engine-min-supported.json`、`test/engineMinSupported.guard.test.ts`、`test/piSnapshot.replay.test.ts`、`scripts/engine-evidence.test.ts`、`test/engineCertification.snapshots.test.ts`。
+
+## 七、2026-11-25 追加：`S1b` 未支持 / 降级能力复查与上游变更核查双通道（与 §4.5 / §4.12 的 steer 重构同批）
+
+**用户诉求**：「engine upgrade、engine onboard 两个 skill 需要更新吗？upgrade 的 skill 里希望增加引擎大版本更新时检查之前未支持的功能有无变化」，并进一步给定核查渠道口径：「开源引擎可以搜索本机已经 clone 的仓库源码，pull 源码看变更；非开源的可以去找官方 changelog（agy 是 `antigravity.google/docs/changelog`，claude code 是 `anthropics/claude-code` 的 `CHANGELOG.md`）」。
+
+**判据：功能设计遗漏（工序缺了一整个环节）**。升级闭环此前只对**已支持面**做回归 —— `engine-doctor` 只重录既有场景、`engine-scenario-coverage` 只追踪 `native` 面缺口；而此前标成 `unsupported` / `emulated` / `waived` / `unrecordable` 的能力在上游解锁后**没有任何回头检查入口**。于是「上游早就给了、理由却还写着『上游协议无此能力』」这类失真会永久残留（Kimi 2.7.2 的 `background` 提问、Kimi 2.7.3 的 Goal 原地改写都是这么被漏掉的）。两个 skill 也同步滞后于代码：仍写 `K1–K7` / 「九项旁路守卫」、共享件表缺 `@shared/interactionPolicy` 与 `@shared/steerPolicy`。
+
+### ① 四张单一真源清单（AST 直读，不手抄）
+
+`buildUnsupportedCapabilityAudit(engine)`（`scripts/engine-scenario-coverage.mjs`）一次拉齐：
+
+| 清单 | 真源 | 口径 |
+| --- | --- | --- |
+| 能力面降级 | `src/shared/engineCapabilities.ts` 的 `ENGINE_CAPABILITIES` | `state === 'unsupported'` / `'emulated'`，带原机制理由与 `via` |
+| 子代理卡字段 | 同文件 `SUBAGENT_CARD_FIELDS` | 该引擎缺席字段（`unsupported`） |
+| 注册/兜底面豁免 | `test/engineParity.matrix.ts` | 该引擎 `waived` 项与理由 |
+| 录制不可得场景 | `scripts/engine-scenario-gaps.json` | 该引擎 `unrecordable` 场景 |
+
+未知引擎 **fail-closed 抛错**（不允许「查不到就当没有缺口」）。
+
+### ② 触发口径三档（与用户确认）
+
+`classifyVersionJump` + `detectCapabilitySurfaceSignals` + `assessUnsupportedCapabilityRecheck` 纯函数裁决：
+
+- **`required`（强制复查）**：主版本跃迁、`0.x` 次版本跃迁、或协议/能力位出现新增面（新增帧类型、`unclassifiedFrames` 非空、`capabilities` / `tools` / `commands` / `configOptions` / `steer` / `plan` 等能力字段新增）。
+- **`recommended`（提示按需复查）**：普通 `minor` 跃迁且无新增协议面。
+- **`none`**：同版本或普通 `patch` 且无新增协议面（静默不打扰）。
+
+### ③ 三态处置闭环
+
+1. **仍不支持 / 机制未变** → 留证保现状（附证据，如协议无端点、无对应帧字段）。
+2. **疑似解锁**（上游出现对应端点 / 帧 / 字段 / 参数）→ 升 `Class-B` 做**最小原始帧探针实证**（`engine-upgrade` 红线：禁凭文档与代码猜测）。
+3. **确认已支持** → 移交 `Class-C` 转走 `engine-onboard`（改三态声明、补锚点与适配、清 `unrecordable` 并补录夹具）；本期暂缓接入必须把 `unsupported` 理由改写为「上游新版本已提供但暂缓接入」，**禁止保留已失实的「上游协议无此能力」**。
+
+### ④ 上游变更核查双通道（`UPSTREAM_AUDIT_SOURCES`）
+
+| 类型 | 引擎 | 来源 | 核查方式 |
+| --- | --- | --- | --- |
+| 开源（本机已检出） | `kimi` | `../engines/kimi-code`，tag `@moonshot-ai/kimi-code@<ver>` | `kap-server/src/protocol` + `agent-core-v2/src/agent/tools` |
+| 开源 | `codex` | `../engines/codex`，tag `rust-v<ver>` | `app-server-protocol/schema/*` |
+| 开源 | `omp` | `../engines/oh-my-pi`，tag `v<ver>` | `coding-agent/src/tools` 等 |
+| 开源 | `opencode` | `../engines/opencode-v2`，tag `v<ver>` | `packages/{protocol,session,schema}` |
+| 开源 | `pi` | `../engines/pi`，tag `v<ver>` | `packages/coding-agent/{src,schemas}` |
+| 开源 | `dsh` | `../deepseek-harness`，tag `dsh-v<ver>` | `packages/{web,api,acp,session,interaction,subagent,plan,mcp}` |
+| 闭源 | `antigravity` | 官方 changelog：`antigravity.google/docs/changelog` | Antigravity CLI / ACP 条目 + `agy --help` 与 `initialize` 握手（`agentCapabilities` / `promptCapabilities` / `configOptions`） |
+| 闭源 | `claude` | 官方 `CHANGELOG.md`（`anthropics/claude-code`） | `claude --help` 与 `system/init` 握手（`capabilities` / `tools` / `slash_commands` / `skills`）；**严禁**把第三方非官方镜像仓当官方真值 |
+
+**开源安全拉取纪律**：先 `git status` 确认干净 → `git -C <repo> fetch --tags --prune`（干净时才 `pull --ff-only`）→ `git log --oneline <oldTag>..<newTag>` + `git diff --stat <oldTag>..<newTag> -- <focusPaths>` → 按 S1b 缺口关键词在 diff 里检索。**只读**，绝不在上游仓改写 / reset / commit。
+
+**隐私**：清单只输出**相对路径与公开 URL**，不泄露本机绝对路径（`--selftest` 逐条校验 8 引擎全覆盖且无绝对路径）。
+
+### ⑤ 自动提示与 Skill 同步
+
+- `npm run engine:doctor -- --capability-audit --engine <id> [--json]`：一键输出四源清单 + 上游核查渠道。
+- `runDoctor` 计算 `report.unsupportedCapabilityRecheck` 并渲染进 `report.md` 的 `## 未支持/降级能力复查清单（S1b）`（`required` 展开全表、`recommended` 只给摘要与命令、`none` 静默省略）。
+- `.agents/skills/engine-upgrade/SKILL.md`（141 行 ≤ 200 行门禁）：S1 内嵌 `S1b`，并在 S6–S7 要求触发者收尾附复查结论；`references/promotion-internals.md` 新增「S1b 上游变更核查来源与检索 SOP」。
+- `.agents/skills/engine-onboard/SKILL.md` 与分册：`K1–K7 → K1–K8`、「九项 → 14 项」旁路守卫、`Steerable` 补 `steerTurnTopology` / `steerHandoffTimeoutMs`、共享件表补 `@shared/steerPolicy` 与 `@shared/interactionPolicy`，`references/04-pitfalls.md` 补元坑 #14（后台非阻塞提问跨回合存活）与 #15（steer 跨回合交接 / 并发后台误结算 / 无确认落位）。
+
+### ⑥ 验证与待实测
+
+- `node scripts/engine-scenario-coverage.mjs --selftest`（四源解析、未知引擎 fail-closed、三档分级、8 引擎上游来源覆盖与路径隐私）与 `node scripts/engine-doctor.mjs --selftest`（`required` 展开 / `recommended` 提示 / `patch` 静默 / `patch`+新增帧升 `required` 端到端）全绿；`test-policy-guard`（含 `--selftest`）通过。
+- 真跑 `--capability-audit`：`kimi`（基线 `2.7.2`）21 项、`dsh`（`0.2.2-rc.5`）24 项、`antigravity`（`1.5.17`）35 项、`claude`（`2.1.331`）23 项；开源两家的 tag 与目录 diff 命令、闭源两家的 changelog URL 与握手点均正确，零绝对路径泄露。
+- 定向单测 `skillDocCounts` / `engineDoctorStatus` / `engineScenarioCoverage` / `engineScenarioCoverageTable` / `engineScenarioUnrecordable` **5 文件 38 例全绿**；`npm run lint` 124 ≤ 131、`npm run typecheck` 四段 exit 0。按契约 417 **未跑全量**。
+- **待用户实测**：下一次真实跨大版本（或 `0.x` 次版本 / 新增协议面）升级时，`--capability-audit` 应输出完整四源清单与上游渠道，`report.md` 应自动带 S1b 章节；按输出的 `fetch/log/diff`（开源）或 changelog + 握手（闭源）能实际定位到对应能力变动。
+
+**关键文件**：`scripts/engine-scenario-coverage.mjs`、`scripts/engine-doctor.mjs`、`src/shared/engineCapabilities.ts`、`test/engineParity.matrix.ts`、`scripts/engine-scenario-gaps.json`、`.agents/skills/engine-upgrade/{SKILL.md,references/promotion-internals.md,references/engine-quirks.md}`、`.agents/skills/engine-onboard/{SKILL.md,references/01-registries.md,references/02-contract.md,references/04-pitfalls.md,references/05-ui-parity.md}`。
+
+**行为口诀**：**「升级不只回归已支持面 —— 旧的不支持理由也得重新见一次证据；开源查 tag diff，闭源查官方 changelog 与握手，缺证据就不能写下结论」**。

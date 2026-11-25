@@ -79,6 +79,7 @@ export const DEFAULT_KIMI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProf
     splitCardsSupported: false,
     emitCancelOnInterrupt: true,
   },
+  steer: { ackMode: 'confirmable', turnTopology: 'hybrid', cancelSupported: false, boundarySignalKind: 'protocol-ack', handoffTimeoutMs: 4_000 },
 });
 
 export const KIMI_PLUGIN: MainEnginePlugin<'kimi'> = {

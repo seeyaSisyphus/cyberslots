@@ -66,7 +66,7 @@ export interface ClaudeSystemRouterHost {
   setEngineCapabilities: (caps: Set<string>) => void;
   clearOwnSessionId: () => void;
   setResolvedModel: (model: string) => void;
-  beginInjectedTurn: () => void;
+  beginInjectedTurn: (userMessageUuids?: readonly string[]) => void;
   getTurnId: () => number;
   isPromptActive: () => boolean;
   isTurnHeld: () => boolean;
@@ -299,7 +299,7 @@ export class ClaudeSystemRouter {
       if (this.host.goalRuntime.goal && this.host.subagents.bg.pending === 0) {
         this.host.goalRuntime.handleGoalContinuationInit();
       }
-      this.host.beginInjectedTurn();
+      this.host.beginInjectedTurn(ev.userMessageUuids);
     } else if (this.host.isTurnHeld()) {
       this.host.subagents.settleBackgroundOnContinuation();
     }

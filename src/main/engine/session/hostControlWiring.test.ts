@@ -302,6 +302,7 @@ function promptHost(session: LiveSession): PromptHost {
       setDispatchOwner: () => undefined,
       waitCancelQuiescence: async () => undefined,
       armCancelQuiescence: () => undefined,
+      flushAcceptedBoundaryAfterTurnClose: () => undefined,
       queueBoundarySteer: () => undefined,
     },
     dispatchingCount: new Map(),

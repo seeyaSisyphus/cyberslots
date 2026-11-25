@@ -61,7 +61,7 @@ vi.mock('../../src/main/log/logger', () => ({
 }));
 
 import { BASELINE_SNAPSHOTS_ROOT, listScenarios } from './replay';
-import { assertThreeEndProjectionParity } from './projectionParity';
+import { assertSteerProjectionParity, assertThreeEndProjectionParity } from './projectionParity';
 import { useChatStore } from '../../src/renderer/src/store/chatStore';
 import PermissionSheet from '../../src/renderer/src/components/PermissionSheet';
 import { CANCELLED_INTERACTION_OPTION_ID } from '../../src/shared/interactionPolicy';
@@ -675,5 +675,333 @@ describe('P1.6 restart / handover：无活适配器 / 无权威 pending 时历�
       const host = makeCanSuspendHost(() => recovered);
       expect(host.lifecycle.canSuspendAdapter(host.session), `${mode}: 取消后必须可挂起`).toBe(true);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// steer 全链路投影一致性：主 ≈ 桌面 ≈ 移动 ≈ 重启重水合，且 outbox / digest /
+// CommandCausality 可观测状态一致；形态判据复用 @shared/steerPolicy。
+// ---------------------------------------------------------------------------
+
+const STEER_MESSAGE_ID = 'steer-parity-1';
+
+function steerInTurnEvents(): EngineEvent[] {
+  return [
+    { type: 'session.status', status: 'running' },
+    { type: 'turn.started', turnId: 1 },
+    {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tool-1',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'in_progress',
+      title: 'sleep 5',
+    },
+    {
+      type: 'user.echo',
+      turnId: 1,
+      messageId: STEER_MESSAGE_ID,
+      text: 'Also mention branch prediction.',
+    },
+    {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tool-1',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'completed',
+      title: 'sleep 5',
+      content: { text: 'ok' },
+    },
+    { type: 'text.delta', turnId: 1, text: 'branch prediction is...' },
+    { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+    { type: 'session.status', status: 'idle' },
+  ];
+}
+
+function steerCancelledDuringToolEvents(): EngineEvent[] {
+  return [
+    { type: 'session.status', status: 'running' },
+    { type: 'turn.started', turnId: 1 },
+    {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tool-1',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'in_progress',
+      title: 'sleep 20',
+    },
+    {
+      type: 'steer.cancelled',
+      messageId: STEER_MESSAGE_ID,
+      reason: 'engine',
+    },
+    {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tool-1',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'completed',
+      title: 'sleep 20',
+      content: { text: 'done' },
+    },
+    { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+    { type: 'session.status', status: 'idle' },
+  ];
+}
+
+function steerAfterTurnEndEvents(): EngineEvent[] {
+  return [
+    { type: 'session.status', status: 'running' },
+    { type: 'turn.started', turnId: 1 },
+    { type: 'text.delta', turnId: 1, text: 'done' },
+    { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+    {
+      type: 'user.echo',
+      turnId: 0,
+      messageId: STEER_MESSAGE_ID,
+      text: 'Also mention branch prediction.',
+    },
+    { type: 'session.status', status: 'idle' },
+  ];
+}
+
+function steerWithBackgroundEvents(): EngineEvent[] {
+  return [
+    { type: 'session.status', status: 'running' },
+    { type: 'turn.started', turnId: 1, origin: 'background' },
+    { type: 'background.status', change: 'started', alive: 1, pending: 0 },
+    { type: 'turn.started', turnId: 2 },
+    { type: 'steer.confirmed', turnId: 2, messageId: STEER_MESSAGE_ID },
+    {
+      type: 'user.echo',
+      turnId: 2,
+      messageId: STEER_MESSAGE_ID,
+      text: 'Also mention branch prediction.',
+    },
+    { type: 'turn.ended', turnId: 1, stopReason: 'background' },
+    { type: 'text.delta', turnId: 2, text: 'branch prediction is...' },
+    { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' },
+    { type: 'background.status', change: 'terminated', alive: 0, pending: 0 },
+    { type: 'session.status', status: 'idle' },
+  ];
+}
+
+describe('P1.6 steer 全链路投影一致性（主 ≡ 桌面 ≡ 移动 ≡ 重启重水合）', () => {
+  it('in-turn 消费：消息/渲染项/在途位/形态四方一致，outbox 消费、digest 与因果一致', () => {
+    const result = assertSteerProjectionParity({
+      engine: 'codex',
+      scenario: 'steer-in-turn',
+      events: steerInTurnEvents(),
+      messageId: STEER_MESSAGE_ID,
+      acceptedTurnId: 1,
+    });
+
+    expect(result.messagesEqual).toBe(true);
+    expect(result.renderItemsEqual).toBe(true);
+    expect(result.status).toEqual({ main: 'idle', desktop: 'idle', mobile: 'idle' });
+    expect(result.hasInFlightTurn).toEqual({
+      main: false,
+      desktop: false,
+      mobile: false,
+      restarted: false,
+    });
+    expect(result.morphology).toEqual({ main: [], desktop: [], mobile: [], restarted: [] });
+    expect(result.digestEqual).toBe(true);
+    expect(result.outbox.expected).toEqual({ kept: false, steering: false });
+    expect(result.outbox.equal).toBe(true);
+    expect(result.outbox.main).toEqual([]);
+    expect(result.outbox.restarted).toEqual([]);
+    expect(result.outbox.desktop).toEqual([]);
+    expect(result.outbox.mobile).toEqual([]);
+    expect(result.causality.equal).toBe(true);
+    expect(result.causality.settlements).toEqual([
+      expect.objectContaining({ commandId: STEER_MESSAGE_ID, reason: 'completed', turnId: 1 }),
+    ]);
+  });
+
+  it('during-tool 取消：只清 steering、队列项原位保留，三端与重启装载一致', () => {
+    const result = assertSteerProjectionParity({
+      engine: 'claude',
+      scenario: 'steer-during-tool-cancel',
+      events: steerCancelledDuringToolEvents(),
+      messageId: STEER_MESSAGE_ID,
+      acceptedTurnId: 1,
+    });
+
+    expect(result.messagesEqual).toBe(true);
+    expect(result.renderItemsEqual).toBe(true);
+    expect(result.morphology).toEqual({ main: [], desktop: [], mobile: [], restarted: [] });
+    expect(result.outbox.expected).toEqual({ kept: true, steering: false });
+    expect(result.outbox.equal).toBe(true);
+    expect(result.outbox.main).toEqual([
+      expect.objectContaining({ id: STEER_MESSAGE_ID, text: 'steer text' }),
+    ]);
+    expect(result.outbox.main[0]?.steering).toBeUndefined();
+    expect(result.outbox.restarted).toEqual(result.outbox.main);
+    expect(result.outbox.desktop).toEqual(result.outbox.main);
+    expect(result.causality.equal).toBe(true);
+    expect(result.causality.settlements).toEqual([
+      expect.objectContaining({ commandId: STEER_MESSAGE_ID, reason: 'completed', turnId: 1 }),
+    ]);
+    expect(result.digestEqual).toBe(true);
+  });
+
+  it('契约 504 回合后兜底回显（turnId:0）：形态零误报，outbox 正常消费', () => {
+    const result = assertSteerProjectionParity({
+      engine: 'omp',
+      scenario: 'steer-after-turn-end',
+      events: steerAfterTurnEndEvents(),
+      messageId: STEER_MESSAGE_ID,
+      acceptedTurnId: 1,
+    });
+
+    expect(result.messagesEqual).toBe(true);
+    expect(result.renderItemsEqual).toBe(true);
+    expect(result.morphology).toEqual({ main: [], desktop: [], mobile: [], restarted: [] });
+    // 契约 504 的 turnId:0 回显落在 turn_end 之后：`hasInFlightTurn` 的倒扫约定
+    // 只看「未封口回合」，四方必须同等判定（此处共享函数判为 true，属既有口径）；
+    // 关键是四方一致，不得单端不同步。
+    const inFlight = result.hasInFlightTurn.main;
+    expect(result.hasInFlightTurn).toEqual({
+      main: inFlight,
+      desktop: inFlight,
+      mobile: inFlight,
+      restarted: inFlight,
+    });
+    expect(result.outbox.equal).toBe(true);
+    expect(result.digestEqual).toBe(true);
+    expect(result.causality.equal).toBe(true);
+  });
+
+  it('steer-with-background：后台回合与前台回合交错收尾仍四方一致', () => {
+    const result = assertSteerProjectionParity({
+      engine: 'kimi',
+      scenario: 'steer-with-background',
+      events: steerWithBackgroundEvents(),
+      messageId: STEER_MESSAGE_ID,
+      acceptedTurnId: 2,
+    });
+
+    expect(result.messagesEqual).toBe(true);
+    expect(result.renderItemsEqual).toBe(true);
+    expect(result.morphology).toEqual({ main: [], desktop: [], mobile: [], restarted: [] });
+    expect(result.hasInFlightTurn).toEqual({
+      main: false,
+      desktop: false,
+      mobile: false,
+      restarted: false,
+    });
+    expect(result.outbox.equal).toBe(true);
+    expect(result.digestEqual).toBe(true);
+    expect(result.causality.equal).toBe(true);
+    // 因果链把 steer 绑定到实际消费它的前台回合，而不是后台回合。
+    expect(result.causality.commandIdForTurn).toBe(STEER_MESSAGE_ID);
+    expect(result.causality.settlements).toEqual([
+      expect.objectContaining({ commandId: STEER_MESSAGE_ID, turnId: 2, reason: 'completed' }),
+    ]);
+  });
+
+  it('反例：回显落进已收尾自有回合时，形态异常在四方**同等**暴露（不得单端静默吞掉）', () => {
+    const events: EngineEvent[] = [
+      { type: 'session.status', status: 'running' },
+      { type: 'turn.started', turnId: 1 },
+      { type: 'text.delta', turnId: 1, text: 'done' },
+      { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+      {
+        type: 'user.echo',
+        turnId: 1,
+        messageId: STEER_MESSAGE_ID,
+        text: 'too late',
+      },
+      { type: 'session.status', status: 'idle' },
+    ];
+    const result = assertSteerProjectionParity({
+      engine: 'codex',
+      scenario: 'steer-late-echo-anomaly',
+      events,
+      messageId: STEER_MESSAGE_ID,
+      acceptedTurnId: 1,
+    });
+
+    expect(result.messagesEqual).toBe(true);
+    expect(result.renderItemsEqual).toBe(true);
+    for (const anomalies of Object.values(result.morphology)) {
+      expect(anomalies).toEqual(
+        expect.arrayContaining([expect.objectContaining({ code: 'user-before-substantive-turn-end' })]),
+      );
+    }
+    expect(result.morphology.main).toEqual(result.morphology.desktop);
+    expect(result.morphology.main).toEqual(result.morphology.mobile);
+    expect(result.morphology.main).toEqual(result.morphology.restarted);
+  });
+
+  it('跨回合确认（turnId=0 哨兵 + user.echo(0) + turn.started(2)）：四方晋级为 turnId=2 且因果绑上回合 2', () => {
+    const events: EngineEvent[] = [
+      { type: 'session.status', status: 'running' },
+      { type: 'turn.started', turnId: 1 },
+      { type: 'text.delta', turnId: 1, text: 'first' },
+      { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' },
+      { type: 'steer.confirmed', turnId: 0, messageId: STEER_MESSAGE_ID },
+      {
+        type: 'user.echo',
+        turnId: 0,
+        messageId: STEER_MESSAGE_ID,
+        text: 'follow-up steer',
+      },
+      { type: 'turn.started', turnId: 2, origin: 'user' },
+      { type: 'text.delta', turnId: 2, text: 'second' },
+      { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' },
+      { type: 'session.status', status: 'idle' },
+    ];
+    const result = assertSteerProjectionParity({
+      engine: 'claude',
+      scenario: 'steer-between-turns-sentinel',
+      events,
+      messageId: STEER_MESSAGE_ID,
+    });
+
+    expect(result.messagesEqual).toBe(true);
+    expect(result.renderItemsEqual).toBe(true);
+    expect(result.morphology).toEqual({ main: [], desktop: [], mobile: [], restarted: [] });
+    expect(
+      result.parity.mainMessages.find((m) => m.kind === 'user' && m.id === STEER_MESSAGE_ID)?.turnId,
+    ).toBe(2);
+    expect(result.causality.commandIdForTurn).toBe(STEER_MESSAGE_ID);
+    expect(result.causality.settlements).toEqual([
+      expect.objectContaining({ commandId: STEER_MESSAGE_ID, turnId: 2, reason: 'completed' }),
+    ]);
+  });
+
+  it('契约504 中止后同代迟到确认（cancelled turn_end 后 user(1)）：四方形态零误报且完全一致', () => {
+    const events: EngineEvent[] = [
+      { type: 'session.status', status: 'running' },
+      { type: 'turn.started', turnId: 1 },
+      { type: 'text.delta', turnId: 1, text: 'partial' },
+      { type: 'steer.cancelled', messageId: STEER_MESSAGE_ID, reason: 'engine' },
+      { type: 'turn.ended', turnId: 1, stopReason: 'cancelled', userStopped: true },
+      { type: 'steer.confirmed', turnId: 1, messageId: STEER_MESSAGE_ID },
+      {
+        type: 'user.echo',
+        turnId: 1,
+        messageId: STEER_MESSAGE_ID,
+        text: 'late confirmed steer',
+      },
+      { type: 'session.status', status: 'idle' },
+    ];
+    const result = assertSteerProjectionParity({
+      engine: 'codex',
+      scenario: 'steer-contract504-aborted-late-confirm',
+      events,
+      messageId: STEER_MESSAGE_ID,
+      acceptedTurnId: 1,
+    });
+
+    expect(result.messagesEqual).toBe(true);
+    expect(result.renderItemsEqual).toBe(true);
+    expect(result.morphology).toEqual({ main: [], desktop: [], mobile: [], restarted: [] });
   });
 });

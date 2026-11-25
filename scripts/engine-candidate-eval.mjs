@@ -158,25 +158,38 @@ export const CANDIDATE_ENGINES = Object.freeze(Object.keys(ENGINE_REPLAY_TESTS))
 /**
  * 高确定性运行期不变量：证据一旦出现在回放输出里，候选判定直接 BLOCKED。
  *
- * 只收「事件时、跨引擎普适」且语义无歧义的三条 G1 规则（与
+ * 只收「事件时、跨引擎普适」且语义无歧义、且已对 `test/snapshots/**`（含
+ * `_archive`）全量预检零误报的 G1 runtime 码（与
  * `turnInvariantLedger.INVARIANT_CODE_DISPOSITION` 的 runtime 分区对齐）：
  *   · tombstone 重放冲突 = 服务端仍等、本端已按缺席/终态收掉；
  *   · blocking 错配 = awaiting 只有非阻塞卡 / idle 仍有阻塞卡；
- *   · 正常回合收尾后裸取消跨回合存活的会话卡 = 引擎静默丢问题。
+ *   · 正常回合收尾后裸取消跨回合存活的会话卡 = 引擎静默丢问题；
+ *   · steer 回显重复 = 宿主/适配器把同一条 steer 交付两次；
+ *   · 未知/跨代 steer 确认 = 没有受理登记的凭空确认（同代引擎取消后的合法
+ *     迟到确认已由台账豁免）；
+ *   · steer 回显落进已收尾的自有回合 = 气泡挂进旧回合统计行之下（契约 504
+ *     的 turnId:0 兜底与迟到真实确认已豁免）；
+ *   · 回合收尾顺序倒置 = 非并发后台的迟到旧回合收尾（真并发双开已豁免）。
  *
- * **绝不阻断**的近似码：`permission.foreground-unsettled-at-turn-end` 是 ci-only
- * 取证（回合收尾瞬间的观测缺口，不代表候选坏），`interaction-resolve-unknown`
- * 是 KAP 叶子审计 kind（卡片已不在本地，收卡请求幂等落空），都不得因子串误伤。
+ * **绝不阻断**的近似码：`permission.foreground-unsettled-at-turn-end` 与
+ * `steer.unsettled-at-turn-end` 是 ci-only 取证（收尾瞬间的观测缺口，不代表候选坏），
+ * `interaction-resolve-unknown` 是 KAP 叶子审计 kind（卡片已不在本地，收卡请求幂等
+ * 落空），都不得因子串误伤。
  */
 export const HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES = Object.freeze([
   'permission.tombstone-replay-conflict',
   'permission.blocking-mismatch',
   'permission.premature-cancel-on-turn-end',
+  'steer.echo-duplicate',
+  'steer.confirmed-unknown-or-stale-epoch',
+  'steer.echo-after-own-turn-end',
+  'turn.ended-order-inversion',
 ]);
 
 /** 绝不阻断的近似码 / ci-only 码（显式登记用于自检与报告区分）。 */
 export const NON_BLOCKING_INVARIANT_CODES = Object.freeze([
   'permission.foreground-unsettled-at-turn-end',
+  'steer.unsettled-at-turn-end',
   'interaction-resolve-unknown',
 ]);
 
@@ -2048,9 +2061,9 @@ export function runSelftest() {
       'report.md 应渲染 Staging Expected Diff',
     );
 
-    // 10) 高确定性运行期不变量（G1 三码）：
+    // 10) 高确定性运行期不变量（G1 七码：交互四码 + steer 三码 + 回合顺序）：
     //   · 每条码单独出现都必须 BLOCKED（数组/布尔/runtimeBlocking 三种携带方式）；
-    //   · foreground（ci-only）与 interaction-resolve-unknown 绝不阻断；
+    //   · foreground / steer-unsettled（ci-only）与 interaction-resolve-unknown 绝不阻断；
     //   · 普通输出 / 通过用例标题不得误报；
     //   · 走**真实** runReplayScenario（假子进程产出 vitest JSON）证明「从输出提取」，
     //     不是只测纯函数；
@@ -2073,14 +2086,15 @@ export function runSelftest() {
     });
     assert(cleanRow() && aggregateVerdict([cleanRow()]) === 'PASS', '无运行期码应 PASS');
     assert(
-      HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES.length === 3 &&
+      HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES.length === 7 &&
         HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES.every((code) => BLOCKING_INVARIANT_SET.has(code)),
-      '高确定性阻断集合必须恰好是 G1 三条 runtime 码',
+      '高确定性阻断集合必须恰好是 G1 七条 runtime 码',
     );
     assert(
       NON_BLOCKING_INVARIANT_CODES.includes('permission.foreground-unsettled-at-turn-end') &&
+        NON_BLOCKING_INVARIANT_CODES.includes('steer.unsettled-at-turn-end') &&
         NON_BLOCKING_INVARIANT_CODES.includes('interaction-resolve-unknown'),
-      '非阻断集合必须显式登记 foreground(ci-only) 与 interaction-resolve-unknown',
+      '非阻断集合必须显式登记 foreground / steer-unsettled（ci-only）与 interaction-resolve-unknown',
     );
     for (const code of HIGH_CERTAINTY_RUNTIME_INVARIANT_CODES) {
       assert(
@@ -2179,18 +2193,18 @@ export function runSelftest() {
     const foregroundRun = runInvariantReplay(
       fakeReplaySpawn({
         stdout:
-          '[engine-invariant] permission.foreground-unsettled-at-turn-end / interaction-resolve-unknown',
+          '[engine-invariant] permission.foreground-unsettled-at-turn-end / steer.unsettled-at-turn-end / interaction-resolve-unknown',
       }),
     );
-    assert(foregroundRun.status === 'ok', 'foreground / resolve-unknown 不应改变驱动状态');
-    assert(foregroundRun.runtimeBlocking === false, 'foreground / resolve-unknown 不得阻断');
+    assert(foregroundRun.status === 'ok', 'foreground / steer-unsettled / resolve-unknown 不应改变驱动状态');
+    assert(foregroundRun.runtimeBlocking === false, 'foreground / steer-unsettled / resolve-unknown 不得阻断');
     assert(
       foregroundRun.runtimeInvariantViolations.length === 0,
-      'foreground / resolve-unknown 不得进入 runtimeInvariantViolations',
+      'foreground / steer-unsettled / resolve-unknown 不得进入 runtimeInvariantViolations',
     );
     assert(
       aggregateVerdict([cleanRow({ ...foregroundRun, drive: foregroundRun.status })]) === 'PASS',
-      'foreground / resolve-unknown 的 row 必须 PASS',
+      'foreground / steer-unsettled / resolve-unknown 的 row 必须 PASS',
     );
     const ordinaryRun = runInvariantReplay(
       fakeReplaySpawn({ stdout: 'PASS: adapter replay completed; no invariant output' }),

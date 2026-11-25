@@ -1,7 +1,7 @@
 {
   "version": 1,
-  "updatedAt": "2026-11-18",
-  "reason": "P3.2 tighten baseline after antigravity EngineSessionPipeline migration",
+  "updatedAt": "2026-11-25",
+  "reason": "Kimi/OpenCode/DSH/Claude/Codex steer 均已收口至 K8 SteerKernel，移除 OpenCodeAdapter steerDirectEmit 豁免",
   "files": {
     "src/main/engine/omp/rpcTransport.ts": {
       "raw": 0,

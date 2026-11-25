@@ -566,10 +566,7 @@ export const ENGINE_CAPABILITIES = {
   // ---------------------------------------------------------------- kimi（KAP）
   kimi: {
     goal: N('test/conformance/capability.anchors.test.ts', 'kimi.goal：setGoal 写 profile agent_config.goal_objective 并归一为 goal.update'),
-    goalLiveEdit: U(
-      'kimi replace 需先 cancel，会连坐杀掉在跑回合，故无「busy 时立即替换」语义（supportsLiveGoalEdit 缺省）',
-      '桌面/移动端 busy 时隐藏 goal 编辑入口；goal 提交退回 FIFO 队列',
-    ),
+    goalLiveEdit: N('test/conformance/capability.anchors.test.ts', 'kimi.goalLiveEdit：supportsLiveGoalEdit 为真，busy 时走 goal_control:edit 原地改写不打断在跑回合'),
     steer: N('test/conformance/capability.anchors.test.ts', 'kimi.steer：活跃回合内注入 prompts:steer（返回 true）'),
     steerCancel: U(
       'KAP 的 steer 只有注入面，协议没有按消息 id 撤销已受理输入的端点或事件，受理后即无法撤回',
@@ -647,10 +644,10 @@ export const ENGINE_CAPABILITIES = {
       'KAP 无 thinking 配置选项事件面（档位经 profile agent_config.thinking 下发、值域由 providers 快照静态给出），源码无 thinking.update 发射点',
       '档位选择器用静态/快照值域，不等待事件回声',
     ),
-    steerAck: E(
-      'SessionManager.steerInner：无 steer.confirmed；受理后挂起，在工具终态与下段新输出之间（无输出则 turn_end 后）回显',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'kimi 负锚点：不产 steer.confirmed（引擎无该事件）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '主进程权威队列：steer 未命中队列项 → reject' },
+    steerAck: N(
+      'test/conformance/capability.anchors.test.ts',
+      'kimi.steerAck：transcript user_message 命中 prompt_id 时发 steer.confirmed',
+      '主 agent transcript 的 item.ended(user_message) 以 prompt_ids 精确确认；placement=steer 与 opener 分别覆盖同回合与切回合消费',
     ),
     contextLostSignal: U(
       'KAP 无上下文丢失专用事件；会话丢失走通用 error 通道（reason 无结构）',

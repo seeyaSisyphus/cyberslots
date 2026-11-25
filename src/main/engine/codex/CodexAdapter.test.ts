@@ -1656,7 +1656,7 @@ describe('CodexAdapter steer 回合中止收尾', () => {
     await session.dispose();
   });
 
-  it('对照：正常 completed 不把跨回合待确认 steer 误报为已撤销', async () => {
+  it('契约 504：正常 completed 在 turn.ended 前取消未消费 steer（reason engine）', async () => {
     const { session, events } = await makeAdapter();
     const { done } = await session.startTurn();
     await expect(session.adapter.steer('continue', undefined, 'q-normal')).resolves.toBe(true);
@@ -1664,8 +1664,13 @@ describe('CodexAdapter steer 回合中止收尾', () => {
     await session.pushNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'completed' } });
     await done;
 
-    expect(events.some((e) => e.type === 'steer.cancelled')).toBe(false);
-    expect(events.some((e) => e.type === 'turn.ended')).toBe(true);
+    expect(events.filter((e) => e.type === 'steer.cancelled')).toEqual([
+      { type: 'steer.cancelled', messageId: 'q-normal', reason: 'engine' },
+    ]);
+    const cancelAt = events.findIndex((e) => e.type === 'steer.cancelled');
+    const endAt = events.findIndex((e) => e.type === 'turn.ended');
+    expect(cancelAt).toBeGreaterThanOrEqual(0);
+    expect(endAt).toBeGreaterThan(cancelAt);
     await session.dispose();
   });
 });

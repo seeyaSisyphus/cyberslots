@@ -22,7 +22,7 @@ import type { MainEnginePlugin } from './types';
  * 演进时悄悄分叉（适配器直跑测试与真实插件路径拿到不同内核参数）。
  */
 export const DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
+  kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative', steer: 'authoritative' },
   background: { keyed: true, pendingChannel: true, pendingTtlMs: ANTIGRAVITY_BG_PENDING_TIMEOUT_MS, retiredMax: 64, underflowPolicy: 'ignore', survivableAcrossTurnKinds: ['subagent', 'command'], scenarioLifecycle: 'dispatch-pending' },
   turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.antigravity, selfResumedQuietMs: 30_000, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: true, spontaneousShowStats: false, keepDurationKey: true, errorCodeFallbackToMessage: true },
   usage: { accountingSource: 'result-only', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: false },
@@ -33,6 +33,7 @@ export const DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE: ProtocolProfile = defineProto
   // 故必须为 true；否则 K6 忽略 step-back，旧卡仍是 pending，重开拿不到 reopened=true。
   question: { authority: 'tool-lifecycle', flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: true, clearFlowsOnSettleOpen: true },
   subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, emitCancelOnInterrupt: true },
+  steer: { ackMode: 'unsupported', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'none', handoffTimeoutMs: 4_000 },
 });
 
 export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {

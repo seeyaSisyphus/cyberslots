@@ -21,7 +21,6 @@ function makeHarness(opts: {
     ensureLive: async () => undefined,
     buildAttachments: () => ({ files: [], pathNotes: [] }),
     emitFrame: (frame) => kernel.applyIntent(frame),
-    emitSteerConfirmed: (turnId, messageId) => kernel.applyIntent({ kind: 'steer.confirmed', turnId, messageId }),
     api: async (path, init) => {
       apiCalls.push({ path, init });
       if (opts.api) return opts.api(path, init);
@@ -93,5 +92,26 @@ describe('OpencodeSteerController', () => {
     h.steer.disposeAll();
     expect(await disposeVerdict).toBe('unknown');
     expect(h.steer.pendingSteerAck.size).toBe(0);
+  });
+
+  it('POST channel failure clears pending K8 ledger so late delivered does not tear against host, while 409 retry remains admitted', async () => {
+    let attempt = 0;
+    const h = makeHarness({
+      api: async () => {
+        attempt += 1;
+        if (attempt === 1) throw new Error('ETIMEDOUT');
+        return { ok: false, status: 409, json: {} };
+      },
+    });
+    expect(await h.steer.steer('retryable', undefined, 'q-net')).toBe(false);
+    expect(h.steer.pendingSteerAck.has('msg_q-net')).toBe(false);
+
+    h.steer.ackSteer('msg_q-net');
+    expect(h.events).toEqual([]);
+
+    // 重试遇 409 仍按服务端已受理放行（未记入 retiredExternal）
+    expect(await h.steer.steer('retryable', undefined, 'q-net')).toBe(true);
+    h.steer.ackSteer('msg_q-net');
+    expect(h.events).toEqual([{ type: 'steer.confirmed', turnId: 4, messageId: 'q-net' }]);
   });
 });

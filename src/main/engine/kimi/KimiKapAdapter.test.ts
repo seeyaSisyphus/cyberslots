@@ -19,7 +19,13 @@ import {
   type ToolCallContent,
 } from '@shared/types';
 import { compatAudit } from '../compatAudit';
-import { KapApiError, KimiKapAdapter, mapKapPerm, mapModeToKap } from './KimiKapAdapter';
+import {
+  KapApiError,
+  KimiKapAdapter,
+  mapKapPerm,
+  mapModeToKap,
+  type KapServerHostLike,
+} from './KimiKapAdapter';
 import { KapServerHost, type KapServerMeta } from './KapServerHost';
 import { KapTranscriptStore } from './kapTranscriptStore';
 import { KapSubagentHistory } from './kapSubagentHistory';
@@ -958,7 +964,8 @@ describe('KimiKapAdapter 扁平 task 帧（2.5 子代理模型 / 过程流 / 终
     );
     expect(spawned?.status).toBe('in_progress');
     expect(spawned?.content?.subagent?.model).toBe('deepseek/deepseek-flash');
-    // child_agent_id 是过程流的唯一寻址键（⤢ / 手机成员历史都按它取）。
+    // child_agent_id 既是过程流寻址键也是单停寻址键（⤢ / 手机按 ids 显示停止，按 transcriptIds 拉历史）。
+    expect(spawned?.content?.subagent?.ids).toEqual(['agent-0']);
     expect(spawned?.content?.subagent?.transcriptIds).toEqual(['agent-0']);
     // 补模型帧不得自带 taskPrompt/text（浅合并下会顶掉开卡写入的任务书/正文）。
     expect(spawned?.content?.taskPrompt).toBeUndefined();
@@ -978,6 +985,8 @@ describe('KimiKapAdapter 扁平 task 帧（2.5 子代理模型 / 过程流 / 终
     );
     expect(completed).toHaveLength(1);
     expect(completed[0]?.content?.text).toBe('研究完成');
+    expect(completed[0]?.content?.subagent?.ids).toBeUndefined();
+    expect(completed[0]?.content?.subagent?.transcriptIds).toEqual(['agent-0']);
     expect(upserts(events).at(-1)?.status).toBe('completed');
 
     // 过程流非空：思考与正文都在（close 强制冲刷尾条，不依赖 300ms 节流）。
@@ -6040,8 +6049,8 @@ describe('KimiKapAdapter KAP 1.0 (2.7.0) 协议演进与双代兼容', () => {
     await adapter.dispose();
   });
 
-  it('setGoal()：2.7.0 跳过 GET /goal，改目标时基于缓存 lastGoal 先 cancel 再创建', async () => {
-    const { adapter, as, calls } = makeWireAdapter('2.7.0');
+  it('setGoal()：2.7.3+ 改目标走 goal_control:edit（idle 续跑 / busy 原地改写不打断），complete 态才 cancel+重建', async () => {
+    const { adapter, as, calls } = makeWireAdapter('2.7.3');
     as.api = async (method, path, body) => {
       calls.push({ method, path, body });
       if (method === 'POST' && path === '/sessions/sess-1/prompts') {
@@ -6049,7 +6058,6 @@ describe('KimiKapAdapter KAP 1.0 (2.7.0) 协议演进与双代兼容', () => {
       }
       return {};
     };
-    // 无缓存 goal → 直接建 goal（不发 cancel，不打 GET /goal），随后发 starter prompt
     as.onWsMessage({
       type: 'goal',
       session_id: 'sess-1',
@@ -6073,10 +6081,223 @@ describe('KimiKapAdapter KAP 1.0 (2.7.0) 协议演进与双代兼容', () => {
       .filter((c) => c.method === 'POST' && c.path.endsWith('/profile'))
       .map((c) => c.body);
     expect(profilePosts).toEqual([
-      { agent_config: { goal_control: 'cancel' } },
-      { agent_config: { goal_objective: 'new objective' } },
+      { agent_config: { goal_control: 'edit', goal_objective: 'new objective' } },
     ]);
-    await adapter.dispose();
+    (as.active as { resolve(reason: string): void } | undefined)?.resolve('end_turn');
     await p1;
+
+    // busy 态支持实时改目标且不取消在跑回合、不补发 starter prompt
+    expect(adapter.supportsLiveGoalEdit).toBe(true);
+    calls.length = 0;
+    as.bgTurn = { localTurn: 2, startedAt: Date.now() };
+    await adapter.setGoal('live edited objective');
+    expect(calls).toEqual([
+      {
+        method: 'POST',
+        path: '/sessions/sess-1/profile',
+        body: { agent_config: { goal_control: 'edit', goal_objective: 'live edited objective' } },
+      },
+    ]);
+    as.bgTurn = undefined;
+
+    // paused 态改目标 → edit 后走 goal_control:resume 拉起续跑，而不另起 starter prompt
+    calls.length = 0;
+    as.onWsMessage({
+      type: 'goal',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-20T00:00:01.000Z',
+      goal: {
+        id: 'g-1',
+        objective: 'live edited objective',
+        status: 'paused',
+        turns_used: 1,
+        tokens_used: 10,
+        wall_clock_ms: 100,
+      },
+    });
+    await adapter.setGoal('resumed objective');
+    expect(calls).toEqual([
+      {
+        method: 'POST',
+        path: '/sessions/sess-1/profile',
+        body: { agent_config: { goal_control: 'edit', goal_objective: 'resumed objective' } },
+      },
+      {
+        method: 'POST',
+        path: '/sessions/sess-1/profile',
+        body: { agent_config: { goal_control: 'resume' } },
+      },
+    ]);
+
+    // complete 态不可 edit → idle 下走 cancel + recreate；busy 下报错拒绝
+    calls.length = 0;
+    as.onWsMessage({
+      type: 'goal',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: '2026-11-20T00:00:02.000Z',
+      goal: {
+        id: 'g-1',
+        objective: 'done objective',
+        status: 'complete',
+        turns_used: 2,
+        tokens_used: 20,
+        wall_clock_ms: 200,
+      },
+    });
+    as.bgTurn = { localTurn: 3, startedAt: Date.now() };
+    await expect(adapter.setGoal('after complete')).rejects.toThrow(/完成|complete/i);
+    as.bgTurn = undefined;
+    const p2 = adapter.setGoal('fresh objective');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      calls.filter((c) => c.method === 'POST' && c.path.endsWith('/profile')).map((c) => c.body),
+    ).toEqual([
+      { agent_config: { goal_control: 'cancel' } },
+      { agent_config: { goal_objective: 'fresh objective' } },
+    ]);
+    (as.active as { resolve(reason: string): void } | undefined)?.resolve('end_turn');
+    await p2;
+
+    await adapter.dispose();
+  });
+
+  it('cancelSubagent()：通过 WS task.stop 停止运行中子代理，已终态或 404 返回 false', async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    const wss = new WebSocketServer({ port: 0 });
+    await new Promise<void>((resolve) => wss.once('listening', () => resolve()));
+    const port = (wss.address() as AddressInfo).port;
+    let clientSock: { send(data: string): void } | undefined;
+    wss.on('connection', (sock) => {
+      clientSock = sock;
+      sock.on('message', (raw) => {
+        const frame = JSON.parse(String(raw)) as Record<string, unknown>;
+        sent.push(frame);
+        if (frame.type === 'subscribe') {
+          sock.send(JSON.stringify({ type: 'response', request_id: frame.request_id, code: 0, msg: 'ok' }));
+        } else if (frame.type === 'task.stop') {
+          sock.send(
+            JSON.stringify({
+              type: 'response',
+              request_id: frame.request_id,
+              code: frame.task_id === 'task-missing' ? 40406 : 0,
+              task:
+                frame.task_id === 'task-ended-race'
+                  ? { task_id: frame.task_id, kind: 'subagent', status: 'ended', outcome: 'completed' }
+                  : { task_id: frame.task_id, kind: 'subagent', status: 'ended', outcome: 'killed' },
+            }),
+          );
+        }
+      });
+    });
+
+    try {
+      const host: KapServerHostLike = {
+        ensure: async () => ({ origin: `http://127.0.0.1:${port}`, token: 't', gen: 1 }),
+        fetchServerMeta: async () => ({ serverVersion: '2.7.3', capabilities: {}, fetchedAt: Date.now() }),
+        fetchModelCatalog: async () => [{ model: 'kimi-k2', provider: 'kimi', maxContextSize: 200_000 }],
+        stop: () => undefined,
+      };
+      const fetchImpl: typeof fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname.replace(/^\/api\/v1/, '');
+        const method = (init?.method ?? 'GET').toUpperCase();
+        let data: unknown = {};
+        if (method === 'POST' && path === '/sessions') data = { id: 'sess-ws-1' };
+        else if (method === 'GET' && path === '/sessions/sess-ws-1') {
+          data = { id: 'sess-ws-1', agent_config: { model: 'kimi-k2', permission_mode: 'manual', plan_mode: false } };
+        } else if (method === 'GET' && path === '/sessions/sess-ws-1/skills') data = { skills: [] };
+        else if (method === 'GET' && path.endsWith('/turns')) data = { turns: [], has_more: false };
+        return new Response(JSON.stringify({ code: 0, msg: 'ok', data }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      };
+      const events: EngineEvent[] = [];
+      const adapter = new KimiKapAdapter({ host, cwd: '.', turnTimeoutMin: 0, fetchImpl }, (e) => events.push(e));
+      await adapter.start();
+      const pushTaskFrame = (msg: Json): void => {
+        clientSock!.send(JSON.stringify(msg));
+      };
+      pushTaskFrame({
+        type: 'task',
+        session_id: 'sess-ws-1',
+        agent_id: 'main',
+        task_id: 'task-sub-1',
+        kind: 'subagent',
+        child_agent_id: 'ag-sub-1',
+        status: 'running',
+        detached: true,
+        description: 'Research child',
+      });
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'background.task.upsert' && e.task.id === 'kimi:task-sub-1')).toBe(true);
+      });
+
+      expect(await adapter.cancelSubagent('ag-unknown')).toBe(false);
+      await expect(adapter.cancelSubagent('ag-sub-1')).resolves.toBe(true);
+      const stopReq = sent.find((f) => f.type === 'task.stop');
+      expect(stopReq).toMatchObject({
+        type: 'task.stop',
+        session_id: 'sess-ws-1',
+        agent_id: 'main',
+        task_id: 'task-sub-1',
+      });
+
+      // 已终态子代理不再发 WS 请求，直接返回 false
+      const countBefore = sent.length;
+      pushTaskFrame({
+        type: 'task',
+        session_id: 'sess-ws-1',
+        agent_id: 'main',
+        task_id: 'task-sub-1',
+        kind: 'subagent',
+        child_agent_id: 'ag-sub-1',
+        status: 'ended',
+        outcome: 'killed',
+        detached: true,
+      });
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'background.task.settled' && e.taskId === 'kimi:task-sub-1')).toBe(true);
+      });
+      expect(await adapter.cancelSubagent('ag-sub-1')).toBe(false);
+      expect(sent.length).toBe(countBefore);
+
+      // 服务端回报已自然 completed → false
+      pushTaskFrame({
+        type: 'task',
+        session_id: 'sess-ws-1',
+        agent_id: 'main',
+        task_id: 'task-ended-race',
+        kind: 'subagent',
+        child_agent_id: 'ag-sub-race',
+        status: 'running',
+        detached: true,
+      });
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'background.task.upsert' && e.task.id === 'kimi:task-ended-race')).toBe(true);
+      });
+      await expect(adapter.cancelSubagent('ag-sub-race')).resolves.toBe(false);
+
+      // 40406 task_not_found → false
+      pushTaskFrame({
+        type: 'task',
+        session_id: 'sess-ws-1',
+        agent_id: 'main',
+        task_id: 'task-missing',
+        kind: 'subagent',
+        child_agent_id: 'ag-sub-missing',
+        status: 'running',
+        detached: true,
+      });
+      await vi.waitFor(() => {
+        expect(events.some((e) => e.type === 'background.task.upsert' && e.task.id === 'kimi:task-missing')).toBe(true);
+      });
+      await expect(adapter.cancelSubagent('ag-sub-missing')).resolves.toBe(false);
+
+      await adapter.dispose();
+    } finally {
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+    }
   });
 });

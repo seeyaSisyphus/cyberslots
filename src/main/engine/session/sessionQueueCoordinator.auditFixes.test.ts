@@ -217,6 +217,7 @@ function makeCoordinatorHarness(opts: {
   dispatchDelayMs?: number;
   promptImpl?: QueueCoordinatorHost['prompt'];
   setGoalImpl?: QueueCoordinatorHost['setGoal'];
+  hostPatch?: Partial<QueueCoordinatorHost>;
 } = {}) {
   const dir = makeTmpDir('qcoord-audit-');
   const outboxPath = join(dir, 'outbox.json');
@@ -263,6 +264,7 @@ function makeCoordinatorHarness(opts: {
     onQueueConsumed: (_sid, item) => consumedEvents.push(item.id),
     newId: () => `id-${++idSeq}`,
     dispatchDelayMs: opts.dispatchDelayMs ?? 100,
+    ...opts.hostPatch,
   };
 
   const coordinator = new SessionQueueCoordinator(host);
@@ -680,6 +682,102 @@ describe('SessionQueueCoordinator / Router / Causality 对抗审计修复回归'
     expect(steerRes.outcome).toBe('rejected');
     expect(h2.outbox.get('s1').map((x) => x.id)).toEqual([enq2.enqueued!.id]);
     expect(h2.commandCausality.entryOf('cmd-b8-steer')?.status).toBe('queued');
+  });
+
+  it('engine 取消冻结自动派发，同代迟到确认消费原 outbox 并重绑真实回合', async () => {
+    vi.useFakeTimers();
+    const h = makeCoordinatorHarness({ dispatchDelayMs: 0 });
+    const enq = h.coordinator.enqueue({ sessionId: 's1', text: 'late-confirm', commandId: 'cmd-late' });
+    const id = enq.enqueued!.id;
+    h.outbox.setSteering('s1', id, true);
+    h.commandCausality.attachSteeredCommand('cmd-late', 's1', 0);
+
+    h.coordinator.onSteerCancelled('s1', id, 'engine');
+    h.coordinator.tryDispatchNext('s1');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(h.promptCalls).toEqual([]);
+    expect(h.outbox.get('s1').map((item) => item.id)).toEqual([id]);
+    expect(h.commandCausality.entryOf('cmd-late')?.status).toBe('steered');
+
+    h.coordinator.onSteerConfirmed('s1', id, 2);
+    expect(h.outbox.get('s1')).toEqual([]);
+    expect(h.commandCausality.entryOf('cmd-late')).toMatchObject({ status: 'steered', turnId: 2 });
+  });
+
+  it('engine 取消 hold 到期自动释放，无需手工补调 tryDispatchNext 即可自动派发', async () => {
+    vi.useFakeTimers();
+    const h = makeCoordinatorHarness({ dispatchDelayMs: 0 });
+    const enq = h.coordinator.enqueue({ sessionId: 's1', text: 'release-after-hold', commandId: 'cmd-hold' });
+    const id = enq.enqueued!.id;
+    h.outbox.setSteering('s1', id, true);
+    h.coordinator.onSteerCancelled('s1', id, 'engine');
+    h.coordinator.tryDispatchNext('s1');
+    expect(h.promptCalls).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(4_001);
+    expect(h.promptCalls).toHaveLength(1);
+    expect(h.promptCalls[0]?.text).toBe('release-after-hold');
+  });
+
+  it('split-handoff 窗口内 session.status(idle) 与 onDispatchingEnded 不抢跑出队，超时后自动到期续发', async () => {
+    vi.useFakeTimers();
+    let awaitingHandoff = true;
+    const h = makeCoordinatorHarness({
+      dispatchDelayMs: 0,
+      hostPatch: {
+        isAwaitingSplitTurnHandoff: () => awaitingHandoff,
+        steerPolicyOf: () => ({ ackMode: 'confirmable', turnTopology: 'hybrid', handoffTimeoutMs: 50 }),
+      },
+    });
+    const steered = h.coordinator.enqueue({ sessionId: 's1', text: 'in-handoff', commandId: 'cmd-steer' });
+    const queued = h.coordinator.enqueue({ sessionId: 's1', text: 'waiting-next', commandId: 'cmd-next' });
+    h.outbox.setSteering('s1', steered.enqueued!.id, true);
+
+    // 交接期先收到 idle / dispatchingEnded，blockReason 必须拦截
+    h.coordinator.onSessionStatus('s1', 'idle');
+    h.coordinator.onDispatchingEnded('s1');
+    await vi.advanceTimersByTimeAsync(600);
+    expect(h.promptCalls).toEqual([]);
+    expect(h.outbox.get('s1').map((x) => x.id)).toEqual([steered.enqueued!.id, queued.enqueued!.id]);
+
+    // 交接超时触发 engine cancel + 退出 handoff：先持 hold 不抢发，4s 到期后自动续发
+    awaitingHandoff = false;
+    h.coordinator.onSteerCancelled('s1', steered.enqueued!.id, 'engine');
+    h.coordinator.onSplitHandoffChanged('s1', false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.promptCalls).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(3_010);
+    expect(h.promptCalls.map((c) => c.text)).toEqual(['in-handoff']);
+  });
+
+  it('user cancel m2 不误清 m1 的 engine-cancel hold 定时器，到期仍自动派发 m1', async () => {
+    vi.useFakeTimers();
+    const h = makeCoordinatorHarness({ dispatchDelayMs: 0 });
+    const e1 = h.coordinator.enqueue({ sessionId: 's1', text: 'first-m1', commandId: 'cmd-m1' });
+    const e2 = h.coordinator.enqueue({ sessionId: 's1', text: 'second-m2', commandId: 'cmd-m2' });
+    const id1 = e1.enqueued!.id;
+    const id2 = e2.enqueued!.id;
+    h.outbox.setSteering('s1', id1, true);
+    h.outbox.setSteering('s1', id2, true);
+    h.commandCausality.attachSteeredCommand('cmd-m1', 's1', 0);
+    h.commandCausality.attachSteeredCommand('cmd-m2', 's1', 0);
+
+    // m1 收到 engine cancel 进入 4s 冻结保护期（同时避免触发立即出队）
+    h.coordinator.onSteerCancelled('s1', id1, 'engine');
+    expect(h.promptCalls).toEqual([]);
+
+    // m2 在保护期内由用户撤回，但会话仍运行（未 idle/turn.ended），m1 保护定时器不得被清掉
+    await vi.advanceTimersByTimeAsync(1_000);
+    h.sessions.get('s1')!.meta.status = 'running';
+    h.coordinator.onSteerCancelled('s1', id2, 'user');
+    expect(h.commandCausality.entryOf('cmd-m2')?.status).toBe('queued');
+    expect(h.promptCalls).toEqual([]);
+
+    // 将状态恢复空闲但仍处于 4s 窗内 -> 到期自动派发，不得依赖人工补调 tryDispatchNext
+    h.sessions.get('s1')!.meta.status = 'idle';
+    await vi.advanceTimersByTimeAsync(3_100);
+    expect(h.promptCalls.map((c) => c.text)).toEqual(['first-m1']);
   });
 
   it('onTurnEnded treats stopReason cancelled/interrupted as userStopped even without opts.userStopped', async () => {

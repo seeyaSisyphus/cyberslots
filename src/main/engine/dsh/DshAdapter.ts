@@ -109,8 +109,6 @@ import {
   decodeDshRetryNoticeText,
   decodeDshSessionMetaFrame,
   decodeDshSessionStatusFrame,
-  decodeDshSteerCancelledFrame,
-  decodeDshSteerConfirmedFrame,
   decodeDshStreamDeltaFrame,
   decodeDshSubagentHydrateFrame,
   decodeDshSubagentOpenFrame,
@@ -206,23 +204,19 @@ export interface DshAdapterOptions {
   protocolProfile?: ResolvedProtocolProfile;
 }
 
-/** 一条已受理、尚未被引擎消费的 steer（撤回台账）。
+/** 一条已受理、尚未被引擎消费的 steer 的**协议私有索引**。
  *
- *  `engineItemId` 是 `agent/inbox/spliced.inserted[].id`（引擎收件箱项 id），也是
- *  `session/updateQueue` 的 itemId —— **不是** prompt 的 requestId。spliced 帧可能
- *  晚于 prompt 回执到达，故 `cancelSteer` 允许短暂等待（见 waitForSteerItem）。 */
+ *  K8（`pipeline.steer`）持有 messageId / 回合号 / 确认幂等；这里只保留
+ *  `agent/inbox/spliced.inserted[].id`（`session/updateQueue` 的 itemId）与等待
+ *  唤醒口 —— 两者都是 dsh 协议内部坐标，宿主不接触。 */
 interface DshPendingSteer {
   messageId: string;
-  turnId: number;
   /** 引擎收件箱项 id（spliced 回填）；缺省 = 还没看到插入帧。 */
   engineItemId?: string;
-  /** 等待 spliced 的唤醒口（由共享的 cancelPromise 单次挂载）。 */
+  /** 等待 spliced 的唤醒口（并发撤回共享 K8 ticket，不覆盖 wake）。 */
   wake?: () => void;
   /** 唤醒原因：spliced 回填了 id / 已被消费 / 已撤销 / 回合收尾等不可判定。 */
   wakeReason?: 'spliced' | 'consumed' | 'cancelled' | 'unknown';
-  /** 在途撤回的共享 Promise：同一 messageId 并发撤回复用同一条裁决，
-   *  不覆盖 wake、也不让先到的调用方假报 unknown。 */
-  cancelPromise?: Promise<SteerCancelResult>;
 }
 
 /** 无 phase 的 workflow 与 subagent 匹配常驻模块已在独立运行时模块内声明。 */
@@ -720,10 +714,14 @@ export class DshAdapter
     // steer 确认靠 user/message 事件回显的 requestId 对上预登记；撤回靠后续
     // agent/inbox/spliced 把 requestId 映射到引擎收件箱项 id。
     const requestId = randomUUID();
-    if (messageId) this.pendingSteer.set(requestId, { messageId, turnId: this.turnId });
+    if (messageId) this.pendingSteer.set(requestId, { messageId });
+    if (messageId) {
+      this.pipeline.steer.registerPending({ messageId, turnId: this.turnId, externalKey: requestId });
+    }
     const call = await dshRpc(conn, 'session/prompt', sessionPromptArgs(requestId, this.sessionID, 'steer', content), DSH_CONTROL_TIMEOUT_MS);
     if (!call.ok) {
       this.pendingSteer.delete(requestId);
+      if (messageId) this.pipeline.steer.forget(messageId);
       const message = 'transport' in call ? call.transport : call.error.message;
       log.warn('dsh', 'steer rejected', { sessionId: this.sessionID, message });
       return false;
@@ -747,52 +745,43 @@ export class DshAdapter
    *                    绝不谎报成功，也绝不本地删项。
    */
   async cancelSteer(messageId: string): Promise<SteerCancelResult> {
-    let requestId: string | undefined;
-    let pending: DshPendingSteer | undefined;
-    for (const [rid, entry] of this.pendingSteer) {
-      if (entry.messageId === messageId) {
-        requestId = rid;
-        pending = entry;
-        break;
-      }
-    }
-    // 登记不存在 = 本端已无法定位该 steer（多半是 user/message 已确认消费并
-    // 清账，或从未登记）：两种情形都不可再撤回。与 claude/opencode 同口径返回
-    // 'consumed' —— 渲染层提示「已进入当前回合，无法撤回」，而不是「撤回失败，
-    // 请稍后重试」诱导用户做无用重试。
-    if (!pending || requestId === undefined) {
+    const begun = this.pipeline.steer.beginCancel(messageId);
+    if (begun.status !== 'pending') {
+      if (begun.status === 'unsupported') return 'unsupported';
+      if (begun.status === 'unknown') return 'unknown';
       log.info('dsh', 'cancelSteer: no pending steer registered', { sessionId: this.sessionID, messageId });
       return 'consumed';
     }
-
-    // 双击/双端并发撤回同一条：复用同一在途裁决。否则第二次调用会在
-    // waitForSteerItem 覆盖 pending.wake，先发起的调用只能等满超时假报 unknown。
-    if (pending.cancelPromise) return pending.cancelPromise;
-    const run = this.runCancelSteer(requestId, pending);
-    pending.cancelPromise = run;
-    try {
-      return await run;
-    } finally {
-      if (pending.cancelPromise === run) pending.cancelPromise = undefined;
+    // 双击/双端并发撤回同一条：K8 共享同一 ticket，只有首个调用方下发协议撤回。
+    if (begun.ticket.joined) return begun.ticket.promise;
+    const requestId = begun.ticket.externalKey;
+    const pending = requestId ? this.pendingSteer.get(requestId) : undefined;
+    if (!requestId || !pending) {
+      this.pipeline.steer.settleCancel(messageId, 'unknown');
+      return begun.ticket.promise;
     }
+    return this.runCancelSteer(requestId, messageId, pending);
   }
 
-  /** cancelSteer 的实际流程（并发调用共享同一条 Promise）。 */
-  private async runCancelSteer(requestId: string, pending: DshPendingSteer): Promise<SteerCancelResult> {
-    const messageId = pending.messageId;
+  /** cancelSteer 的实际流程（并发调用共享 K8 ticket）。 */
+  private async runCancelSteer(
+    requestId: string,
+    messageId: string,
+    pending: DshPendingSteer,
+  ): Promise<SteerCancelResult> {
     // spliced 帧可能晚于 prompt 回执：短暂等待它回填 engineItemId。等待期内的
     // user/message（消费确认）或 canceled spliced（引擎撤销）会提前唤醒并给出结论。
     if (!pending.engineItemId) {
       const outcome = await this.waitForSteerItem(pending, DSH_STEER_SPLICE_WAIT_MS);
-      if (outcome === 'consumed') return 'consumed';
-      if (outcome === 'cancelled') return 'cancelled';
-      if (outcome !== 'spliced') return 'unknown';
+      if (outcome === 'consumed') return this.pipeline.steer.settleCancel(messageId, 'consumed');
+      if (outcome === 'cancelled') return this.pipeline.steer.settleCancel(messageId, 'cancelled');
+      if (outcome !== 'spliced') return this.pipeline.steer.settleCancel(messageId, 'unknown');
     }
     const itemId = pending.engineItemId;
-    if (!itemId) return 'unknown';
+    if (!itemId) return this.pipeline.steer.settleCancel(messageId, 'unknown');
 
     const conn = this.host.conn();
-    if (!conn) return 'unknown';
+    if (!conn) return this.pipeline.steer.settleCancel(messageId, 'unknown');
     let call: DshRpcCall;
     try {
       call = await dshRpc(
@@ -803,19 +792,20 @@ export class DshAdapter
       );
     } catch (err) {
       log.warn('dsh', 'cancelSteer failed', { sessionId: this.sessionID, messageId, err: errMsg(err) });
-      return 'unknown';
+      return this.pipeline.steer.settleCancel(messageId, 'unknown');
     }
     if (call.ok) {
       this.pendingSteer.delete(requestId);
-      this.kernel.applyIntent(decodeDshSteerCancelledFrame(messageId, 'user'));
-      return 'cancelled';
+      return this.pipeline.steer.settleCancel(messageId, 'cancelled');
     }
     // 项已不在待处理队列 = 已被当前回合取走（或已被引擎丢弃）：撤回失败，如实报
     // consumed。登记保留给 user/message / 回合收尾收口（不在这里假装成功）。
-    if (!('transport' in call) && call.error.code === 'session/queue-item-not-found') return 'consumed';
+    if (!('transport' in call) && call.error.code === 'session/queue-item-not-found') {
+      return this.pipeline.steer.settleCancel(messageId, 'consumed');
+    }
     const detail = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
     log.warn('dsh', 'cancelSteer failed', { sessionId: this.sessionID, messageId, detail });
-    return 'unknown';
+    return this.pipeline.steer.settleCancel(messageId, 'unknown');
   }
 
   /** 等 spliced 回填 engineItemId（或提前得到消费/撤销结论）；超时返回 unknown。 */
@@ -867,12 +857,14 @@ export class DshAdapter
     }
   }
 
-  private cancelPendingSteers(): void {
+  private cancelPendingSteers(allowLateConfirm = false): void {
     for (const [requestId, pending] of [...this.pendingSteer]) {
       this.pendingSteer.delete(requestId);
       pending.wakeReason = 'cancelled';
       pending.wake?.();
-      this.kernel.applyIntent(decodeDshSteerCancelledFrame(pending.messageId, 'engine'));
+      // K8 归一到唯一的 steer.cancelled(engine) 帧（本端不再手写 emit）。
+      // 回合中止竞态下允许同代真实迟到确认透传一次；引擎 spliced 明确丢弃则终态。
+      this.pipeline.steer.cancelByEngine(requestId, { allowLateConfirm });
     }
   }
 
@@ -1062,7 +1054,7 @@ export class DshAdapter
         this.pendingSteer.delete(rpcId);
         pending.wakeReason = 'consumed';
         pending.wake?.();
-        this.kernel.applyIntent(decodeDshSteerConfirmedFrame(pending.turnId, pending.messageId));
+        this.pipeline.steer.confirm(rpcId);
       },
       advanceGoalRound: (round) => {
         if (!this.goalSnapshot) return;
@@ -1368,9 +1360,10 @@ export class DshAdapter
     } finally {
       this.turnWatchdog.disarm();
       this.turnSettlement.resolvePromptWaiter();
-      for (const pending of this.pendingSteer.values()) {
+      for (const [requestId, pending] of this.pendingSteer) {
         pending.wakeReason = 'unknown';
         pending.wake?.();
+        this.pipeline.steer.forget(requestId);
       }
       this.pendingSteer.clear();
       if (this.kernel.shouldEmitIdleOnFinally(this.disposed, this.turnSettlement.isTurnActive())) {
@@ -1550,7 +1543,7 @@ export class DshAdapter
       turnId: this.turnId,
       turnStatus: stopReason === 'cancelled' ? 'cancelled' : stopReason === 'error' ? 'failed' : 'completed',
     });
-    if (stopReason === 'cancelled') this.cancelPendingSteers();
+    if (stopReason === 'cancelled') this.cancelPendingSteers(true);
     this.syncUsageContext();
     const usage = this.turnUsage.finish();
     this.turnSettlement.submit({

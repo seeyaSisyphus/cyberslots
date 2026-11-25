@@ -48,7 +48,7 @@
  *   引擎原生 id（tool_use_id / callId / item.id）不在此列。
  */
 
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, posix, relative } from 'node:path';
 import ts from 'typescript';
 
@@ -97,6 +97,15 @@ const REPEAT_DENYLIST = [
   'keepsAdapterResident',
   'isDuplicateInteractionSurface',
   'isOpenInteraction',
+  // steer 生命周期共享判据（@shared/steerPolicy）：回合末取消/交接、回显落位、
+  // 边界 owner 认领与消息形态只允许一份实现；适配器/SessionManager/双端不得再写。
+  'isAbortingTurnStopReason',
+  'decideSteerOnTurnEnd',
+  'shouldHoldAutoDispatchOnTurnEnd',
+  'shouldSettleSteeredCommandOnTurnEnd',
+  'decideSteerEchoPlacement',
+  'claimBoundarySteerOwners',
+  'findSteerMorphologyAnomalies',
   // 子代理卡判据（双端渲染层共用同一份口径，端内不许再写一遍比较）
   // Plan 轴闸口的单一真源（契约 338：能力随 dsh agent preset 分档，其余引擎回落矩阵；
   // 端内/适配器里再写一份 `engine === 'dsh' && preset !== 'minimal'` 式的判定即第二份实现）。
@@ -4993,6 +5002,8 @@ function selftest() {
     { path: 'src/renderer/src/components/Fake.tsx', text: 'function fmtDuration(ms: number) { return `${ms}ms`; }\n' },
     { path: 'mobile/src/pages/Fake.ts', text: 'export const baseName = (p: string): string => p;\n' },
     { path: 'src/shared/fake.ts', text: "import react from 'react';\nexport const a = 1;\n" },
+    // steer 纯函数层同样受 R2 约束：shared 里不得引 electron。
+    { path: 'src/shared/steerPolicy.ts', text: "import { app } from 'electron';\nexport const a = app;\n" },
     { path: 'src/shared/fake2.ts', text: "import { readFileSync } from 'node:fs';\nexport const b = 2;\n" },
     { path: 'src/shared/fake3.ts', text: 'export function dom(): unknown { return document.body; }\n' },
     // R1 主进程侧：非真源目录里重复定义名单符号（函数 / class 两种形态）
@@ -5042,6 +5053,8 @@ function selftest() {
 
   const good = [
     { path: 'src/shared/format.ts', text: "import type { X } from './types';\nexport function timeAgo(): string { return ''; }\n" },
+    // steerPolicy 的唯一真源路径：纯函数定义合法（R1/R2 都不得误伤）。
+    { path: 'src/shared/steerPolicy.ts', text: 'export function isAbortingTurnStopReason(): boolean { return false; }\n' },
     { path: 'src/renderer/src/components/Good.tsx', text: "import { timeAgo } from '@shared/format';\nexport const x = timeAgo();\n" },
     { path: 'mobile/src/components/Good.tsx', text: "import { timeAgo } from '@shared/format';\nexport const y = timeAgo;\n" },
     { path: 'src/shared/allow.ts', text: 'export const effortLabel = (x: string): string => x;\n' },
@@ -5083,6 +5096,16 @@ function selftest() {
     }
   }
   if (goodViolations.length) failures.push(`合成正例不应报错：\n${goodViolations.join('\n')}`);
+
+  // R2 真实纯净性：steerPolicy 是跨端共享的零依赖纯函数层，不得 import 任何模块
+  //（含 node 内置 / electron / DOM），否则 shared 的纯净性在 steer 面破口。
+  const steerPolicyPath = join(PKG_ROOT, 'src', 'shared', 'steerPolicy.ts');
+  if (existsSync(steerPolicyPath)) {
+    const steerPolicySource = readFileSync(steerPolicyPath, 'utf8');
+    if (/^\s*import\b/mu.test(steerPolicySource) || /\brequire\s*\(/u.test(steerPolicySource)) {
+      failures.push('src/shared/steerPolicy.ts 必须是零 import 的纯函数层（R2 纯净性）');
+    }
+  }
 
   const rootDuplicateViolations = checkSources([
     { path: 'src/shared/a.ts', text: 'export function deriveWorktreeMergeRail() { return null; }\n' },

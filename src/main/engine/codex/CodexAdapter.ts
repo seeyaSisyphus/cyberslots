@@ -202,10 +202,6 @@ export class CodexAdapter
   private set watchdogFiredTurnId(v: number | undefined) {
     this.turnStream.watchdogFiredTurnId = v;
   }
-  private get pendingSteerIds(): Set<string> {
-    return this.turnStream.pendingSteerIds;
-  }
-
   /** 统一会话管线 + 生命周期内核 + 主工具卡/压缩卡控制器（开卡 `'snapshot'`、终态 `'patch'`）。 */
   private readonly pipeline: EngineSessionPipeline;
   private readonly kernel: TurnLifecycleKernel;
@@ -300,7 +296,7 @@ export class CodexAdapter
         emitPlanDocument: (turnId, text) => this.kernel.applyIntent({ kind: 'plan.document', turnId, text }),
         emitUsageUpdate: (used, size) => this.kernel.applyIntent({ kind: 'usage.update', used, size }),
         emitGoalUpdate: (goal) => this.kernel.applyIntent({ kind: 'goal.update', goal }),
-        emitSteerConfirmed: (turnId, messageId) => this.kernel.applyIntent({ kind: 'steer.confirmed', turnId, messageId }),
+        steerKernel: this.pipeline.steer,
         emitModels: () => this.emitModels(),
         getCwd: () => this.opts.cwd,
         getThreadId: () => this.threadId,
@@ -547,7 +543,6 @@ export class CodexAdapter
   async dispose(): Promise<void> {
     this.disposed = true;
     this.turnWatchdog.disarm();
-    this.pendingSteerIds.clear();
     this.subagents.dispose();
     // 开放提问由 pipeline.dispose 统一按 dispose 结清（K6 发裸 resolved）；本地
     // flow/step 视图清理由 interactions.dispose 跟随其后 —— 顺序反了会先 reset
@@ -817,7 +812,9 @@ export class CodexAdapter
     if (!this.activeCodexTurnId) return false;
     try {
       const input = buildPromptInput(text, attachments);
-      if (messageId) this.pendingSteerIds.add(messageId);
+      if (messageId) {
+        this.pipeline.steer.registerPending({ messageId, turnId: this.turnId });
+      }
       await this.requireRpc().request('turn/steer', {
         threadId: this.threadId,
         expectedTurnId: this.activeCodexTurnId,
@@ -826,7 +823,7 @@ export class CodexAdapter
       });
       return true;
     } catch (err) {
-      if (messageId) this.pendingSteerIds.delete(messageId);
+      if (messageId) this.pipeline.steer.forget(messageId);
       if (!(err instanceof RpcError && err.code === -32601) && !/not[ _-]?steerable/i.test(errorMessage(err))) {
         compatAudit.record('codex', 'rejected-method', 'turn/steer', errorMessage(err));
       }

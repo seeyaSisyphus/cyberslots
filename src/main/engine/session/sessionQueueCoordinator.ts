@@ -3,6 +3,7 @@ import { projectBackgroundActivity } from '@shared/backgroundTask';
 import type { OutboxMutationResult, QueueSteerOutcome } from '@shared/ipc';
 import { serializeSelections } from '@shared/selectionChips';
 import type { ChatSelection, PromptDeliveryResult, QueuedMessage, SessionStatus } from '@shared/types';
+import { shouldHoldAutoDispatchOnTurnEnd, type SteerPolicy } from '@shared/steerPolicy';
 import { isXAgentDispatchUnavailableError, XAGENT_DISPATCH_UNAVAILABLE, XAgentDispatchUnavailableError, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 
 import type { SteerCancelResult } from '../EngineAdapter';
@@ -49,6 +50,8 @@ export interface QueueCoordinatorHost {
   worktreeOpBlocking(sessionId: string): boolean;
   hasActiveTurnRetry(sessionId: string): boolean;
   isShuttingDown(): boolean;
+  isAwaitingSplitTurnHandoff?(sessionId: string): boolean;
+  steerPolicyOf?(sessionId: string): SteerPolicy;
   prompt(
     sessionId: string,
     text: string,
@@ -74,6 +77,7 @@ export interface QueueCoordinatorHost {
     displayText?: string,
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
+    commandId?: string,
   ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   setGoal(
@@ -93,6 +97,7 @@ export interface QueueCoordinatorHost {
 }
 
 const DEFAULT_DISPATCH_DELAY_MS = 500;
+const ENGINE_CANCEL_HOLD_MS = 4_000;
 
 /**
  * SessionQueueCoordinator — 主进程唯一权威的排队出队 / 引导 / 撤回与用户中止闩锁协调器。
@@ -110,6 +115,8 @@ export class SessionQueueCoordinator {
   private readonly queueDispatchArmed = new Set<string>();
   private readonly inFlightPreAccept = new Map<string, { itemId: string; commandId?: string }>();
   private readonly blockedHeadBySession = new Map<string, string>();
+  private readonly engineCancelledSteers = new Map<string, Map<string, number>>();
+  private readonly engineCancelledHoldTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly dispatchDelayMs: number;
 
   constructor(private readonly host: QueueCoordinatorHost) {
@@ -372,7 +379,7 @@ export class SessionQueueCoordinator {
     let ok = false;
     try {
       const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
-      ok = await this.host.steer(sessionId, engineText, item.attachments, item.id, item.text, item.selections, item.xagentDispatch);
+      ok = await this.host.steer(sessionId, engineText, item.attachments, item.id, item.text, item.selections, item.xagentDispatch, item.commandId);
     } catch (err) {
       if (isXAgentDispatchUnavailableError(err)) {
         if (item.commandId) this.host.commandCausality.detachSteeredCommand(item.commandId);
@@ -506,13 +513,19 @@ export class SessionQueueCoordinator {
       return;
     }
     if (opts.stopReason === 'error' || opts.retrying) return;
+    if (this.hasEngineCancelledHold(sessionId)) return;
     if (opts.stopReason === 'background') {
       if (!opts.backgroundKind || opts.backgroundPending === true) return;
       this.tryDispatchNext(sessionId);
       return;
     }
     if (opts.backgroundPending) return;
+    if (this.isAwaitingSplitTurnHandoff(sessionId)) return;
     this.tryDispatchNext(sessionId);
+  }
+
+  onSplitHandoffChanged(sessionId: string, active: boolean): void {
+    if (!active) this.tryDispatchNext(sessionId, { noRetry: true });
   }
 
   onSessionStatus(sessionId: string, status: SessionStatus): void {
@@ -553,27 +566,102 @@ export class SessionQueueCoordinator {
     this.tryDispatchNext(sessionId, { noRetry: true });
   }
 
-  onSteerConfirmed(sessionId: string, messageId: string): void {
-    const item = this.host.outbox.get(sessionId).find((m) => m.id === messageId && m.steering);
+  private isAwaitingSplitTurnHandoff(sessionId: string): boolean {
+    const awaiting = this.host.isAwaitingSplitTurnHandoff?.(sessionId) === true;
+    if (!awaiting) return false;
+    const policy = this.host.steerPolicyOf?.(sessionId);
+    return policy ? shouldHoldAutoDispatchOnTurnEnd(policy, { active: true }) : true;
+  }
+
+  private pruneEngineCancelledHolds(sessionId: string, now = Date.now()): Map<string, number> | undefined {
+    const ids = this.engineCancelledSteers.get(sessionId);
+    if (!ids) return undefined;
+    for (const [id, expiresAt] of ids) {
+      if (expiresAt <= now) ids.delete(id);
+    }
+    if (ids.size === 0) {
+      this.engineCancelledSteers.delete(sessionId);
+      return undefined;
+    }
+    return ids;
+  }
+
+  private hasEngineCancelledHold(sessionId: string): boolean {
+    return (this.pruneEngineCancelledHolds(sessionId)?.size ?? 0) > 0;
+  }
+
+  private clearEngineCancelledHoldTimer(sessionId: string): void {
+    const existing = this.engineCancelledHoldTimers.get(sessionId);
+    if (!existing) return;
+    clearTimeout(existing);
+    this.engineCancelledHoldTimers.delete(sessionId);
+  }
+
+  private scheduleEngineCancelledHoldTimer(sessionId: string): void {
+    this.clearEngineCancelledHoldTimer(sessionId);
+    const now = Date.now();
+    const ids = this.pruneEngineCancelledHolds(sessionId, now);
+    if (!ids) return;
+    let maxExpiresAt = now;
+    for (const expiresAt of ids.values()) {
+      if (expiresAt > maxExpiresAt) maxExpiresAt = expiresAt;
+    }
+    const timer = setTimeout(() => {
+      if (this.engineCancelledHoldTimers.get(sessionId) !== timer) return;
+      this.engineCancelledHoldTimers.delete(sessionId);
+      if (this.hasEngineCancelledHold(sessionId)) {
+        this.scheduleEngineCancelledHoldTimer(sessionId);
+        return;
+      }
+      this.tryDispatchNext(sessionId);
+    }, Math.max(0, maxExpiresAt - now));
+    timer.unref?.();
+    this.engineCancelledHoldTimers.set(sessionId, timer);
+  }
+
+  onSteerConfirmed(sessionId: string, messageId: string, turnId?: number): void {
+    const lateAfterEngineCancel = this.engineCancelledSteers.get(sessionId)?.has(messageId) === true;
+    const item = this.host.outbox.get(sessionId).find((m) => m.id === messageId && (m.steering || lateAfterEngineCancel));
     if (!item) return;
+    this.engineCancelledSteers.get(sessionId)?.delete(messageId);
+    this.scheduleEngineCancelledHoldTimer(sessionId);
+    if (item.commandId && turnId !== undefined && turnId > 0) {
+      this.host.commandCausality.attachSteeredCommand(
+        item.commandId,
+        sessionId,
+        this.host.sessions.get(sessionId)?.adapterEpoch ?? 0,
+        turnId,
+      );
+    }
     this.clearBlockedHead(sessionId, messageId);
     this.host.outbox.consumeById(sessionId, messageId);
   }
 
-  onUserEcho(sessionId: string, messageId: string | undefined): void {
+  onUserEcho(sessionId: string, messageId: string | undefined, turnId?: number): void {
     if (!messageId) return;
-    this.onSteerConfirmed(sessionId, messageId);
+    this.onSteerConfirmed(sessionId, messageId, turnId);
   }
 
-  onSteerCancelled(sessionId: string, messageId: string): void {
+  onSteerCancelled(sessionId: string, messageId: string, reason: 'user' | 'engine' = 'user'): void {
     const item = this.host.outbox.get(sessionId).find((m) => m.id === messageId && m.steering);
     if (!item) return;
     this.host.outbox.setSteering(sessionId, messageId, false);
+    if (reason === 'engine') {
+      const ids = this.engineCancelledSteers.get(sessionId) ?? new Map<string, number>();
+      ids.set(messageId, Date.now() + ENGINE_CANCEL_HOLD_MS);
+      this.engineCancelledSteers.set(sessionId, ids);
+      this.scheduleEngineCancelledHoldTimer(sessionId);
+      return;
+    }
+    this.engineCancelledSteers.get(sessionId)?.delete(messageId);
+    this.scheduleEngineCancelledHoldTimer(sessionId);
     if (item.commandId) this.host.commandCausality.detachSteeredCommand(item.commandId);
     this.tryDispatchNext(sessionId);
   }
 
   onSessionClosed(sessionId: string): void {
+    this.clearEngineCancelledHoldTimer(sessionId);
+    this.engineCancelledSteers.delete(sessionId);
     this.clearDispatchTimer(sessionId);
     const inflight = this.inFlightPreAccept.get(sessionId);
     this.inFlightPreAccept.delete(sessionId);
@@ -587,6 +675,8 @@ export class SessionQueueCoordinator {
   }
 
   onSessionDeleted(sessionId: string): void {
+    this.clearEngineCancelledHoldTimer(sessionId);
+    this.engineCancelledSteers.delete(sessionId);
     this.clearDispatchTimer(sessionId);
     this.inFlightPreAccept.delete(sessionId);
     this.queueDispatchArmed.delete(sessionId);
@@ -599,10 +689,13 @@ export class SessionQueueCoordinator {
     for (const sessionId of [...this.queueDispatchTimers.keys()]) this.clearDispatchTimer(sessionId);
     for (const timer of this.queueDispatchTimers.values()) clearTimeout(timer);
     this.queueDispatchTimers.clear();
+    for (const timer of this.engineCancelledHoldTimers.values()) clearTimeout(timer);
+    this.engineCancelledHoldTimers.clear();
     for (const sessionId of this.queueDispatchArmed) {
       this.dispatchEpoch.set(sessionId, (this.dispatchEpoch.get(sessionId) ?? 0) + 1);
     }
     this.queueDispatchArmed.clear();
+    this.engineCancelledSteers.clear();
     for (const inflight of this.inFlightPreAccept.values()) {
       if (inflight.commandId) this.host.commandCausality.onDispatchRequeued(inflight.commandId);
     }
@@ -618,6 +711,7 @@ export class SessionQueueCoordinator {
   tryDispatchNext(sessionId: string, opts?: { noRetry?: boolean }): void {
     this.clearDispatchTimer(sessionId);
     if (this.host.isShuttingDown()) return;
+    if (this.hasEngineCancelledHold(sessionId)) return;
 
     const queue = this.host.outbox.get(sessionId);
     const nextItem = queue.find((m) => !m.steering);
@@ -665,6 +759,7 @@ export class SessionQueueCoordinator {
         return;
       }
       if (this.host.isClosing(sessionId)) return;
+      if (this.hasEngineCancelledHold(sessionId)) return;
       if (this.userStopLatch.has(sessionId)) return;
       const head = this.host.outbox.get(sessionId).find((m) => !m.steering);
       if (!head) return;
@@ -795,6 +890,7 @@ export class SessionQueueCoordinator {
     );
     if (!decision.allowed) return decision.reason;
     if (this.host.hasActiveTurnRetry(sessionId)) return 'turn-retry';
+    if (this.isAwaitingSplitTurnHandoff(sessionId)) return 'split-handoff';
     if (
       projectBackgroundActivity({
         bgAlive: s.bgAlive,

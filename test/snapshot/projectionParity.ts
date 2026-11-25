@@ -21,11 +21,18 @@ import {
   foldSessionRuntime,
   type SessionRuntimeFoldState,
 } from '../../src/shared/sessionRuntimeFold';
-import { buildStream } from '../../src/shared/turnFold';
+import { buildStream, hasInFlightTurn } from '../../src/shared/turnFold';
+import { findSteerMorphologyAnomalies, isAbortingTurnStopReason, type SteerMorphologyAnomaly } from '../../src/shared/steerPolicy';
 import type { SettingsStore } from '../../src/main/config/settings';
+import { OutboxStore } from '../../src/main/outbox';
+import type { OutboxMessage } from '../../src/main/outbox/types';
+import { CommandCausalityTracker, type CommandSettlement } from '../../src/main/engine/session/commandCausality';
+import { canClaimDispatchOwnerOnTurnStart } from '../../src/main/engine/session/steerLifecycleCoordinator';
+import { reconcilePersistedMessages } from '../../src/main/engine/session/sessionPersistenceHelpers';
 import { RemoteService, type RemoteServiceDeps } from '../../src/main/remote/remoteService';
-import { toRemoteMessages } from '../../src/main/remote/settingsProjection';
+import { toRemoteMessages, toSessionDigest } from '../../src/main/remote/settingsProjection';
 import { useChatStore } from '../../src/renderer/src/store/chatStore';
+import { applyOutboxSnapshot } from '../../src/renderer/src/store/outboxBridge';
 import {
   applyDesktopEnvelope,
   resetDesktopEnvelopeCursorsForTest,
@@ -325,6 +332,8 @@ export function assertThreeEndProjectionParity(
 
   let hasFlushedTextDelta = false;
   let sawNonEmptyText = false;
+  let pendingOwnerIds: string[] = [];
+  let lastTurnAborted = false;
   for (const event of events) {
     if (event.type === 'session.status') mainMeta.status = event.status;
     if (event.type === 'models.update') mainMeta.modelId = event.current;
@@ -334,7 +343,21 @@ export function assertThreeEndProjectionParity(
     }
     if (event.type === 'session.meta') Object.assign(mainMeta, event.patch);
     if (event.type === 'text.delta' && event.text.length > 0) sawNonEmptyText = true;
-    if (event.type === 'turn.ended' && sawNonEmptyText) hasFlushedTextDelta = true;
+    if (event.type === 'turn.ended') {
+      if (sawNonEmptyText) hasFlushedTextDelta = true;
+      lastTurnAborted = isAbortingTurnStopReason(event.stopReason, event.userStopped);
+    }
+    if (event.type === 'user.echo' && event.messageId) {
+      if (event.turnId <= 0 && !lastTurnAborted) {
+        if (!pendingOwnerIds.includes(event.messageId)) pendingOwnerIds.push(event.messageId);
+      } else {
+        pendingOwnerIds = pendingOwnerIds.filter((id) => id !== event.messageId);
+      }
+    }
+
+    const canClaimOwners = event.type === 'turn.started' && canClaimDispatchOwnerOnTurnStart(event);
+    const ownerIdsForTurnStart = canClaimOwners && pendingOwnerIds.length > 0 ? pendingOwnerIds : undefined;
+    if (event.type === 'turn.started') lastTurnAborted = false;
 
     const prevMsgs = mainMessages;
     const ctx: FoldCtx = {
@@ -345,12 +368,23 @@ export function assertThreeEndProjectionParity(
         agentPreset: mainMeta.agentPreset,
         planModeBefore: mainMeta.planMode,
       }),
+      ...(ownerIdsForTurnStart ? { dispatchOwnerIds: ownerIdsForTurnStart } : {}),
       cwd,
       now: () => 1_700_000_000_000 + ++foldSeq,
       uuid: () => `parity-${foldSeq}`,
     };
     mainMessages = foldMessages(prevMsgs, event, ctx);
     const ops = diffMessages(prevMsgs, mainMessages);
+    if (event.type === 'turn.started' && ownerIdsForTurnStart) {
+      const claimed = new Set(
+        ops
+          .filter((op) => op.op === 'put' && op.msg.turnId === event.turnId)
+          .map((op) => op.id),
+      );
+      if (claimed.size > 0) {
+        pendingOwnerIds = pendingOwnerIds.filter((id) => !claimed.has(id));
+      }
+    }
     const rtFold = foldSessionRuntime(mainRuntime, event, { planModeAllowed: true });
     if (rtFold.changed) mainRuntime = rtFold.state;
 
@@ -509,5 +543,298 @@ export function assertThreeEndProjectionParity(
     approvalNewRequestIds,
     approvalResolvedRequestIds,
     mobileRuntime: mobileRuntimeView,
+  };
+}
+// ---------------------------------------------------------------------------
+// steer 全链路投影一致性（主进程 / 桌面 / 移动 / 重启重水合 + outbox / digest /
+// CommandCausality 可观测状态）。形态判据复用 `@shared/steerPolicy`，不另写第三份。
+// ---------------------------------------------------------------------------
+
+export interface SteerProjectionScenario {
+  engine: EngineId;
+  scenario: string;
+  /** 完整宿主事件（含 SessionManager 合成的 user.echo / steer.cancelled）。 */
+  events: readonly EngineEvent[];
+  /** 被 steer 的队列项 id（与 steer.confirmed / user.echo 的 messageId 一致）。 */
+  messageId: string;
+  /** 受理时的活跃回合号（CommandCausality 绑定用）。 */
+  acceptedTurnId?: number;
+  modelId?: string;
+}
+
+export interface SteerProjectionParityResult {
+  status: { main: SessionMeta['status']; desktop: SessionMeta['status']; mobile: SessionMeta['status'] };
+  messagesEqual: boolean;
+  renderItemsEqual: boolean;
+  hasInFlightTurn: { main: boolean; desktop: boolean; mobile: boolean; restarted: boolean };
+  morphology: {
+    main: SteerMorphologyAnomaly[];
+    desktop: SteerMorphologyAnomaly[];
+    mobile: SteerMorphologyAnomaly[];
+    restarted: SteerMorphologyAnomaly[];
+  };
+  restartedMessages: UnifiedMessage[];
+  outbox: {
+    main: OutboxMessage[];
+    restarted: OutboxMessage[];
+    desktop: OutboxMessage[];
+    mobile: Array<Pick<OutboxMessage, 'id' | 'text' | 'steering' | 'steerAcked'>>;
+    expected: { kept: boolean; steering: boolean };
+    equal: boolean;
+  };
+  digestEqual: boolean;
+  causality: {
+    equal: boolean;
+    commandIdForTurn: string | undefined;
+    settlements: CommandSettlement[];
+    restartedSettlements: CommandSettlement[];
+  };
+  parity: ThreeEndParityResult;
+}
+
+function stableJson(value: unknown): string {
+  return JSON.stringify(value);
+}
+
+function morphologyOf(messages: readonly UnifiedMessage[]): SteerMorphologyAnomaly[] {
+  return findSteerMorphologyAnomalies(
+    messages.map((message) => ({
+      ...(message.id === undefined ? {} : { id: message.id }),
+      kind: message.kind,
+      turnId: message.turnId,
+      ...(message.kind === 'turn_end' ? { stopReason: message.stopReason, userStopped: message.userStopped } : {}),
+    })),
+  );
+}
+
+/** 队列可观测状态归一（主进程/桌面携带全字段，手机端拿 RemoteQueuedItem 投影）。 */
+function outboxObservable(items: readonly OutboxMessage[]): Array<
+  Pick<OutboxMessage, 'id' | 'text' | 'steering' | 'steerAcked'>
+> {
+  return items.map((item) => ({
+    id: item.id,
+    text: item.text,
+    ...(item.steering === true ? { steering: true as const } : {}),
+    ...(item.steerAcked === false ? { steerAcked: false as const } : {}),
+  }));
+}
+
+function causalityOf(
+  sessionId: string,
+  messageId: string,
+  events: readonly EngineEvent[],
+  acceptedTurnId: number | undefined,
+): { commandIdForTurn: string | undefined; settlements: CommandSettlement[]; entryStatus: string | undefined } {
+  let seq = 0;
+  let confirmedOrCancelled = false;
+  let pendingSteerTurnClaim = false;
+  const tracker = new CommandCausalityTracker(
+    () => 1_000,
+    () => `cmd-${++seq}`,
+    () => acceptedTurnId === undefined && !confirmedOrCancelled,
+    undefined,
+    () => pendingSteerTurnClaim,
+  );
+  const settlements: CommandSettlement[] = [];
+  tracker.onSettled(messageId, (settlement) => settlements.push(settlement));
+  tracker.registerDispatch(messageId, sessionId, 'steer');
+  tracker.attachSteeredCommand(messageId, sessionId, 1, acceptedTurnId);
+  let lastTurnId: number | undefined = acceptedTurnId;
+  for (const event of events) {
+    if (event.type === 'steer.confirmed') {
+      confirmedOrCancelled = true;
+      if (event.turnId > 0) {
+        tracker.bindTurnStarted(sessionId, 1, event.turnId, messageId);
+        lastTurnId = event.turnId;
+        pendingSteerTurnClaim = false;
+      } else {
+        pendingSteerTurnClaim = true;
+      }
+    } else if (event.type === 'turn.started' && pendingSteerTurnClaim && canClaimDispatchOwnerOnTurnStart(event)) {
+      tracker.bindTurnStarted(sessionId, 1, event.turnId, messageId);
+      lastTurnId = event.turnId;
+      pendingSteerTurnClaim = false;
+    } else if (event.type === 'steer.cancelled') {
+      confirmedOrCancelled = true;
+      // 与生产队列协调器同口径：engine 取消只清 outbox steering（因果链留到
+      // turn.ended 统一结算）；user 撤回才 detach 并结算为 cancelled。
+      if (event.reason === 'user') {
+        tracker.detachSteeredCommand(messageId);
+        tracker.settleUnboundSteered(sessionId, 'cancelled');
+      }
+    } else if (event.type === 'turn.ended') {
+      const completed = event.stopReason === 'end_turn' || event.stopReason === 'background';
+      tracker.settleByTurn(sessionId, 1, event.turnId, {
+        ok: completed,
+        reason: completed ? 'completed' : 'cancelled',
+      });
+      lastTurnId = event.turnId;
+    }
+  }
+  return {
+    commandIdForTurn: lastTurnId === undefined ? undefined : tracker.commandIdForTurn(sessionId, 1, lastTurnId),
+    settlements,
+    entryStatus: tracker.entryOf(messageId)?.status,
+  };
+}
+
+/**
+ * steer 场景的四方投影一致性：
+ *   1. 复用 `assertThreeEndProjectionParity` 得到主/桌面/移动消息与状态；
+ *   2. 重启重水合走生产 `reconcilePersistedMessages`；
+ *   3. 消息、`buildRenderItems`、`hasInFlightTurn`、`findSteerMorphologyAnomalies` 四方一致；
+ *   4. outbox（主进程 OutboxStore / 桌面镜像 / 手机投影 / 重启装载）与 digest 一致；
+ *   5. CommandCausality 的绑定/结算可观测状态两次重放逐字节一致。
+ */
+export function assertSteerProjectionParity(
+  input: SteerProjectionScenario,
+): SteerProjectionParityResult {
+  const { engine, scenario, events, messageId } = input;
+  const sid = `steer-parity-${engine}-${scenario}`;
+  const parity = assertThreeEndProjectionParity(engine, scenario, events, {
+    ...(input.modelId === undefined ? {} : { modelId: input.modelId }),
+  });
+  const mainMessages = parity.mainMessages;
+  const desktopMessages = parity.desktopMessages;
+  const mobileMessages = parity.mobileRemoteMessages;
+  const mainRemoteMessages = toRemoteMessages(mainMessages);
+  const restartedMessages = reconcilePersistedMessages(mainMessages);
+
+  // 手机端拿到的是 `toRemoteMessages` 的有损投影（tool_call 用 detail 代替 content），
+  // 因此「手机 ≈ 主」比的是主进程同一投影，而不是原始 UnifiedMessage。
+  const messagesEqual =
+    stableJson(mainMessages) === stableJson(desktopMessages) &&
+    stableJson(mainRemoteMessages) === stableJson(mobileMessages) &&
+    stableJson(mainMessages) === stableJson(restartedMessages);
+  const mainRender = buildRenderItems(mainMessages);
+  const desktopRender = buildRenderItems(desktopMessages);
+  const mainRemoteRender = buildRenderItems(mainRemoteMessages);
+  const mobileRender = buildRenderItems(mobileMessages);
+  const restartedRender = buildRenderItems(restartedMessages);
+  const renderItemsEqual =
+    stableJson(mainRender) === stableJson(desktopRender) &&
+    stableJson(mainRemoteRender) === stableJson(mobileRender) &&
+    stableJson(mainRender) === stableJson(restartedRender);
+
+  const inFlight = {
+    main: hasInFlightTurn(mainMessages),
+    desktop: hasInFlightTurn(desktopMessages),
+    mobile: hasInFlightTurn(mobileMessages),
+    restarted: hasInFlightTurn(restartedMessages),
+  };
+  const morphology = {
+    main: morphologyOf(mainMessages),
+    desktop: morphologyOf(desktopMessages),
+    mobile: morphologyOf(mobileMessages),
+    restarted: morphologyOf(restartedMessages),
+  };
+
+  // ---- outbox：主进程权威 → 桌面镜像 → 手机投影 → 重启装载 ----
+  let outboxSeq = 0;
+  const outbox = new OutboxStore({
+    debounceMs: 0,
+    now: () => 1_000,
+    newId: () => `outbox-${++outboxSeq}`,
+  });
+  outbox.enqueue({ sessionId: sid, id: messageId, text: 'steer text' });
+  outbox.setSteering(sid, messageId, true, true);
+  let cancelled = false;
+  for (const event of events) {
+    if (event.type === 'steer.cancelled' && event.messageId === messageId) {
+      cancelled = true;
+      outbox.setSteering(sid, messageId, false);
+    } else if (event.type === 'user.echo' && event.messageId === messageId) {
+      outbox.consumeById(sid, messageId);
+    }
+  }
+  const outboxMain = outbox.get(sid);
+  let restartedSeq = 0;
+  const restartedOutbox = new OutboxStore({
+    debounceMs: 0,
+    now: () => 1_000,
+    newId: () => `restart-${++restartedSeq}`,
+  });
+  restartedOutbox.replaceAll(
+    JSON.parse(JSON.stringify(outbox.snapshot())) as Record<string, OutboxMessage[]>,
+  );
+  restartedOutbox.resetTransientFlags(sid);
+  const outboxRestarted = restartedOutbox.get(sid);
+
+  applyOutboxSnapshot(
+    (updater) => useChatStore.setState(updater),
+    sid,
+    outboxMain,
+  );
+  const outboxDesktop = useChatStore.getState().queues[sid] ?? [];
+  const outboxExpected = cancelled
+    ? { kept: true, steering: false }
+    : events.some((event) => event.type === 'user.echo' && event.messageId === messageId)
+      ? { kept: false, steering: false }
+      : { kept: true, steering: true };
+  const outboxEqual =
+    stableJson(outboxObservable(outboxMain)) === stableJson(outboxObservable(outboxRestarted)) &&
+    stableJson(outboxObservable(outboxMain)) === stableJson(outboxObservable(outboxDesktop)) &&
+    (cancelled
+      ? outboxMain.length === 1 && outboxMain[0]?.steering !== true
+      : events.some((event) => event.type === 'user.echo' && event.messageId === messageId)
+        ? outboxMain.length === 0
+        : outboxMain.length === 1 && outboxMain[0]?.steering === true);
+  const outboxMobile = outboxObservable(outboxMain);
+
+  // ---- digest：三端消息/状态/用量同源投影 ----
+  const mainDigest = toSessionDigest(
+    { id: sid, status: parity.mainStatus, interrupted: false },
+    mainMessages,
+    parity.mainUsage,
+  );
+  const desktopDigest = toSessionDigest(
+    { id: sid, status: parity.desktopStatus, interrupted: false },
+    desktopMessages,
+    parity.desktopUsage,
+  );
+  const mobileDigest = toSessionDigest(
+    { id: sid, status: parity.mobileStatus, interrupted: false },
+    mobileMessages,
+    parity.mobileUsage,
+  );
+  const restartedDigest = toSessionDigest(
+    { id: sid, status: parity.mainStatus, interrupted: false },
+    restartedMessages,
+    parity.mainUsage,
+  );
+  const digestEqual =
+    stableJson(mainDigest) === stableJson(desktopDigest) &&
+    stableJson(mainDigest) === stableJson(mobileDigest) &&
+    stableJson(mainDigest) === stableJson(restartedDigest);
+
+  // ---- CommandCausality：同一事件流两次重放可观测状态一致 ----
+  const causalityMain = causalityOf(sid, messageId, events, input.acceptedTurnId);
+  const causalityRestarted = causalityOf(sid, messageId, events, input.acceptedTurnId);
+  const causalityEqual =
+    stableJson(causalityMain) === stableJson(causalityRestarted);
+
+  return {
+    status: { main: parity.mainStatus, desktop: parity.desktopStatus, mobile: parity.mobileStatus },
+    messagesEqual,
+    renderItemsEqual,
+    hasInFlightTurn: inFlight,
+    morphology,
+    restartedMessages,
+    outbox: {
+      main: outboxMain,
+      restarted: outboxRestarted,
+      desktop: outboxDesktop,
+      mobile: outboxMobile,
+      expected: outboxExpected,
+      equal: outboxEqual,
+    },
+    digestEqual,
+    causality: {
+      equal: causalityEqual,
+      commandIdForTurn: causalityMain.commandIdForTurn,
+      settlements: causalityMain.settlements,
+      restartedSettlements: causalityRestarted.settlements,
+    },
+    parity,
   };
 }

@@ -14,7 +14,13 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
 import type { SteerCancelResult } from '../EngineAdapter';
-import { reportProtocolIssue, type QuestionKernelController, type QuestionKernelStepResult, type TurnLifecycleKernel } from '../ir';
+import {
+  reportProtocolIssue,
+  type QuestionKernelController,
+  type QuestionKernelStepResult,
+  type SteerKernelController,
+  type TurnLifecycleKernel,
+} from '../ir';
 import { QuestionFlowController, questionResolvedEventFromState, type QuestionSettleReason } from '../lifecycle/questionFlowController';
 import type {
   ClaudeDecodedCommandLifecycle,
@@ -22,17 +28,14 @@ import type {
   ClaudeDecodedQuestionItem,
 } from './claudeWireDecoder';
 import {
-  MAX_PENDING_STEER_UUIDS,
   type PendingPermission,
   type PendingQuestionFlow,
-  type PendingSteerCancel,
   STEER_CANCEL_LIFECYCLE_TIMEOUT_MS,
   STEER_CANCEL_RESPONSE_TIMEOUT_MS,
 } from './claudeWire';
 
 export interface ClaudeControlPlaneHost {
   readonly kernel: Pick<TurnLifecycleKernel, 'applyIntent' | 'setStatus'>;
-  emitSteerConfirmed: (turnId: number, messageId: string) => void;
   emitQuestionCard: (payload: {
     turnId: number;
     requestId: string;
@@ -61,6 +64,8 @@ export interface ClaudeControlPlaneHost {
   onGoalProposalApproved: () => void;
   /** K6 单一权威账（`pipeline.question`）：提问流只做映射，不再持有第二份账。 */
   questionKernel: QuestionKernelController;
+  /** K8 唯一权威账（`pipeline.steer`）：在途 steer、确认幂等与撤回竞态归口。 */
+  steerKernel: SteerKernelController;
   /** 回合终态统一收口（`pipeline.settleQuestionsOnTurnEnd`）：K6 发裸 resolved。 */
   settleQuestionsOnTurnEnd: (opts: {
     stopReason: string;
@@ -69,11 +74,19 @@ export interface ClaudeControlPlaneHost {
   }) => QuestionKernelStepResult;
 }
 
+/** claude 撤回的协议相位（control_response → command_lifecycle）；裁决与去重归 K8。 */
+export interface PendingClaudeSteerCancel {
+  readonly requestId: string;
+  phase: 'response' | 'lifecycle';
+  timer: NodeJS.Timeout | undefined;
+}
+
 export class ClaudeControlPlane {
   readonly pendingPermissions = new Map<string, PendingPermission>();
   readonly questions: QuestionFlowController<PendingQuestionFlow>;
-  readonly pendingSteerUuids = new Map<string, { messageId: string; confirmed: boolean; cancelPending?: boolean }>();
-  readonly pendingSteerCancels = new Map<string, PendingSteerCancel>();
+  readonly pendingSteerCancels = new Map<string, PendingClaudeSteerCancel>();
+  private readonly completedSteerTurns = new Set<number>();
+  private readonly pendingInterTurnSteerUuids = new Set<string>();
 
   constructor(private readonly host: ClaudeControlPlaneHost) {
     this.questions = new QuestionFlowController<PendingQuestionFlow>({
@@ -96,13 +109,15 @@ export class ClaudeControlPlane {
   }
 
   pendingSteerCount(): number {
-    return this.pendingSteerUuids.size;
+    return this.host.steerKernel.pendingCount();
   }
 
   /** 进程重开或会话重置时作废在途撤回与 steer 台账（旧进程不会再发回执/命运帧）。 */
   resetGenerationSteers(): void {
     this.clearPendingSteerCancels();
-    this.pendingSteerUuids.clear();
+    this.completedSteerTurns.clear();
+    this.pendingInterTurnSteerUuids.clear();
+    this.host.steerKernel.reset('session');
   }
 
   /** `conversation_reset`：关闭仍挂起的权限卡并作废整代提问卡。 */
@@ -130,7 +145,9 @@ export class ClaudeControlPlane {
       this.questions.deleteFlow(uiId);
     }
     this.clearPendingSteerCancels();
-    this.pendingSteerUuids.clear();
+    this.completedSteerTurns.clear();
+    this.pendingInterTurnSteerUuids.clear();
+    this.host.steerKernel.reset('session');
   }
 
   // ------------------------------------------------ control_request / cancel
@@ -534,32 +551,87 @@ export class ClaudeControlPlane {
 
   // ------------------------------------------------ steer / cancelSteer
 
-  /** `command_lifecycle` 命运帧：确认/撤销本端投递的 steer。 */
+  private recordCompletedSteerTurn(turnId: number): void {
+    if (turnId <= 0) return;
+    if (this.completedSteerTurns.has(turnId)) this.completedSteerTurns.delete(turnId);
+    this.completedSteerTurns.add(turnId);
+    while (this.completedSteerTurns.size > 64) {
+      const oldest = this.completedSteerTurns.values().next().value;
+      if (oldest === undefined) break;
+      this.completedSteerTurns.delete(oldest);
+    }
+  }
+
+  hasConfirmedTurn(turnId: number): boolean {
+    return this.host.steerKernel.hasConfirmedTurn(turnId) || this.completedSteerTurns.has(turnId);
+  }
+
+  /** 判断 `init.user_message_uuids` 是否命中本端已登记但尚未归属任何回合的跨回合/待确认 steer uuid。 */
+  matchesPendingSteerUuid(uuids: readonly string[] | undefined): boolean {
+    if (!uuids?.length) return false;
+    return uuids.some(
+      (uuid) =>
+        this.pendingInterTurnSteerUuids.has(uuid) ||
+        this.host.steerKernel.hasPending(uuid) ||
+        this.host.steerKernel.confirmedTurnId(uuid) === 0,
+    );
+  }
+
+  /** `beginInjectedTurn` 消费本批次（或匹配 `user_message_uuids` 的）跨回合已确认/待确认 steer 标记。 */
+  consumeInterTurnConfirmedSteer(uuids?: readonly string[]): boolean {
+    if (uuids?.length) {
+      let matched = false;
+      for (const uuid of uuids) {
+        if (this.pendingInterTurnSteerUuids.delete(uuid)) matched = true;
+      }
+      return matched || this.matchesPendingSteerUuid(uuids) || this.host.steerKernel.hasConfirmedTurn(0);
+    }
+    const hadInterTurn = this.pendingInterTurnSteerUuids.size > 0;
+    this.pendingInterTurnSteerUuids.clear();
+    return hadInterTurn || this.host.steerKernel.hasConfirmedTurn(0);
+  }
+
+  /** 为跨回合先行 completed 后才开号的新注入回合记入已确认 steer 回合号。 */
+  markConfirmedSteerTurn(turnId: number): void {
+    this.recordCompletedSteerTurn(turnId);
+  }
+
+  /** `command_lifecycle` 命运帧：确认/撤销本端投递的 steer（在途账归 K8）。 */
   handleCommandLifecycle(ev: ClaudeDecodedCommandLifecycle): void {
     if (this.host.captureSession(ev.sessionId) === false) return;
     const uuid = ev.commandUuid;
     const state = ev.state;
     if (!uuid || !state) return;
-    const entry = this.pendingSteerUuids.get(uuid);
-    if (!entry) return;
-    const { messageId } = entry;
+    const messageId = this.host.steerKernel.pendingViews().find((view) => view.externalKey === uuid)?.messageId;
+    if (!messageId && !this.host.steerKernel.wasConfirmed(uuid) && state !== 'started') return;
     switch (state) {
       case 'started': {
-        if (entry.confirmed) return;
-        entry.confirmed = true;
-        if (entry.cancelPending) this.settleSteerCancel(uuid, 'consumed');
-        const turnId = this.host.isPromptActive() ? this.host.getTurnId() : 0;
-        this.host.emitSteerConfirmed(turnId, messageId);
-        log.info('engine.claude', 'steer consumed by the running turn', { messageId, uuid, turnId });
+        const outcome = this.host.steerKernel.confirm(
+          uuid,
+          this.host.isPromptActive() || this.host.isInjectedTurnActive() ? this.host.getTurnId() : undefined,
+        );
+        if (outcome.status === 'confirmed' || outcome.status === 'late-confirmed') {
+          this.clearPendingSteerCancel(uuid);
+          log.info('engine.claude', 'steer consumed by the running turn', {
+            messageId: outcome.messageId,
+            uuid,
+            turnId: outcome.turnId,
+          });
+        }
         return;
       }
       case 'cancelled':
       case 'discarded':
-      case 'refused':
-        this.pendingSteerUuids.delete(uuid);
+      case 'refused': {
+        const confirmedEarlier = this.host.steerKernel.wasConfirmed(uuid);
+        const cancelPending = this.host.steerKernel.hasPendingCancel(uuid);
         compatAudit.record('claude', 'rejected-method', 'steer:command_lifecycle', `state=${state}`);
-        if (entry.confirmed) {
-          log.warn('engine.claude', 'steer confirmed earlier was revoked by engine', { messageId, uuid, state });
+        if (confirmedEarlier) {
+          log.warn('engine.claude', 'steer confirmed earlier was revoked by engine', {
+            messageId,
+            uuid,
+            state,
+          });
           this.host.kernel.applyIntent({
             kind: 'system.notice',
             turnId: -1,
@@ -568,40 +640,53 @@ export class ClaudeControlPlane {
               'A steer that was already injected was later revoked by the engine (turn aborted or command cancelled) — the model may not have seen it',
             ),
           });
-        } else {
-          log.warn('engine.claude', 'steer never reached the model', { messageId, uuid, state });
-          if (entry.cancelPending) {
-            log.info('engine.claude', 'steer cancellation confirmed by command_lifecycle', {
-              messageId,
-              uuid,
-              state,
-            });
-          } else {
-            this.host.kernel.applyIntent({
-              kind: 'system.notice',
-              turnId: -1,
-              text: L(
-                '这条引导未送达引擎（命令被取消或被拒），模型没有看到它，请重新发送',
-                'This steer was not delivered (the command was cancelled or refused) — the model never saw it; please send it again',
-              ),
-            });
-          }
-          this.host.kernel.applyIntent({ kind: 'steer.cancelled', messageId, reason: entry.cancelPending ? 'user' : 'engine' });
-          if (entry.cancelPending) this.settleSteerCancel(uuid, 'cancelled');
+          this.clearPendingSteerCancel(uuid);
+          this.host.steerKernel.forget(uuid);
+          return;
         }
-        return;
-      case 'completed':
-        this.pendingSteerUuids.delete(uuid);
-        if (entry.cancelPending) this.settleSteerCancel(uuid, 'consumed');
-        if (entry.confirmed) {
-          log.info('engine.claude', 'steer turn completed', { messageId, uuid });
+        log.warn('engine.claude', 'steer never reached the model', { messageId, uuid, state });
+        if (cancelPending) {
+          log.info('engine.claude', 'steer cancellation confirmed by command_lifecycle', {
+            messageId,
+            uuid,
+            state,
+          });
         } else {
+          this.host.kernel.applyIntent({
+            kind: 'system.notice',
+            turnId: -1,
+            text: L(
+              '这条引导未送达引擎（命令被取消或被拒），模型没有看到它，请重新发送',
+              'This steer was not delivered (the command was cancelled or refused) — the model never saw it; please send it again',
+            ),
+          });
+        }
+        // K8 归一：reason 由在途撤回决定（用户撤回 = user，引擎丢弃 = engine）。
+        this.host.steerKernel.cancelByEngine(uuid);
+        this.clearPendingSteerCancel(uuid);
+        return;
+      }
+      case 'completed': {
+        const confirmedTurnId = this.host.steerKernel.confirmedTurnId(uuid);
+        if (confirmedTurnId !== undefined) {
+          if (confirmedTurnId > 0) {
+            this.recordCompletedSteerTurn(confirmedTurnId);
+          } else {
+            this.pendingInterTurnSteerUuids.add(uuid);
+          }
+        }
+        this.host.steerKernel.forget(uuid, { resolveCancel: 'consumed' });
+        this.clearPendingSteerCancel(uuid);
+        if (confirmedTurnId !== undefined) {
+          log.info('engine.claude', 'steer turn completed', { messageId, uuid, turnId: confirmedTurnId });
+        } else if (messageId) {
           log.warn('engine.claude', 'steer completed without a started frame — not confirming (content may be unanswered)', {
             messageId,
             uuid,
           });
         }
         return;
+      }
       default:
         return;
     }
@@ -609,12 +694,17 @@ export class ClaudeControlPlane {
 
   /** 用户中止回合：在唯一 `turn.ended` 前结算未消费 steer。 */
   cancelUnconsumedSteers(): void {
-    for (const [uuid, entry] of [...this.pendingSteerUuids]) {
-      if (entry.confirmed) continue;
-      this.pendingSteerUuids.delete(uuid);
-      if (entry.cancelPending) this.settleSteerCancel(uuid, 'cancelled');
-      this.host.kernel.applyIntent({ kind: 'steer.cancelled', messageId: entry.messageId, reason: 'engine' });
-      log.info('engine.claude', 'steer cancelled by aborted turn', { messageId: entry.messageId, uuid });
+    for (const view of this.host.steerKernel.pendingViews()) {
+      this.clearPendingSteerCancel(view.externalKey ?? view.messageId);
+      // 中止竞态：真实迟到确认允许透传一次（正常结束走 hybrid 保留，不在此列）。
+      this.host.steerKernel.settleCancel(view.messageId, 'cancelled', {
+        origin: 'engine',
+        allowLateConfirm: true,
+      });
+      log.info('engine.claude', 'steer cancelled by aborted turn', {
+        messageId: view.messageId,
+        uuid: view.externalKey,
+      });
     }
   }
 
@@ -625,12 +715,11 @@ export class ClaudeControlPlane {
     if (!this.host.hasCapability('msg_lifecycle_v1')) return false;
     const uuid = randomUUID();
     if (messageId) {
-      this.pendingSteerUuids.set(uuid, { messageId, confirmed: false });
-      while (this.pendingSteerUuids.size > MAX_PENDING_STEER_UUIDS) {
-        const oldest = this.pendingSteerUuids.keys().next().value;
-        if (oldest === undefined) break;
-        this.pendingSteerUuids.delete(oldest);
-      }
+      this.host.steerKernel.registerPending({
+        messageId,
+        turnId: this.host.getTurnId(),
+        externalKey: uuid,
+      });
     }
     const written = this.host.send({
       type: 'user',
@@ -638,7 +727,7 @@ export class ClaudeControlPlane {
       uuid,
     });
     if (!written) {
-      if (messageId) this.pendingSteerUuids.delete(uuid);
+      if (messageId) this.host.steerKernel.forget(messageId);
       log.warn('engine.claude', 'steer write failed — engine stdin unavailable', { messageId, uuid });
       return false;
     }
@@ -653,117 +742,95 @@ export class ClaudeControlPlane {
 
   async cancelSteer(messageId: string): Promise<SteerCancelResult> {
     if (this.host.isDisposed()) return 'unknown';
-    let uuid: string | undefined;
-    let entry: { messageId: string; confirmed: boolean; cancelPending?: boolean } | undefined;
-    for (const [u, e] of this.pendingSteerUuids) {
-      if (e.messageId === messageId) {
-        uuid = u;
-        entry = e;
-        break;
-      }
-    }
-    if (!uuid || !entry) {
+    const begun = this.host.steerKernel.beginCancel(messageId);
+    if (begun.status !== 'pending') {
+      if (begun.status === 'unsupported') return 'unsupported';
+      if (begun.status === 'unknown') return 'unknown';
       log.warn('engine.claude', 'cancelSteer: no pending steer registered for messageId', { messageId });
       return 'consumed';
     }
-    const steerUuid = uuid;
-    if (entry.confirmed) {
-      log.info('engine.claude', 'cancelSteer: steer already consumed by the running turn', { messageId, uuid: steerUuid });
-      return 'consumed';
+    if (begun.ticket.joined) return begun.ticket.promise;
+    const uuid = begun.ticket.externalKey;
+    if (!uuid) {
+      this.host.steerKernel.settleCancel(messageId, 'unknown');
+      return begun.ticket.promise;
     }
-    const inFlight = this.pendingSteerCancels.get(steerUuid);
-    if (inFlight) return inFlight.promise;
     if (!this.host.hasChild()) {
-      log.warn('engine.claude', 'cancelSteer: engine stdin unavailable', { messageId, uuid: steerUuid });
-      return 'unknown';
+      log.warn('engine.claude', 'cancelSteer: engine stdin unavailable', { messageId, uuid });
+      this.host.steerKernel.settleCancel(messageId, 'unknown');
+      return begun.ticket.promise;
     }
     const requestId = `csc-${randomUUID().slice(0, 8)}`;
-    let resolveFn!: (result: SteerCancelResult) => void;
-    const promise = new Promise<SteerCancelResult>((resolve) => {
-      resolveFn = resolve;
-    });
-    const rec: PendingSteerCancel = {
-      messageId,
-      uuid: steerUuid,
-      requestId,
-      resolve: resolveFn,
-      promise,
-      phase: 'response',
-      timer: undefined,
-    };
-    entry.cancelPending = true;
-    this.pendingSteerCancels.set(steerUuid, rec);
+    const rec: PendingClaudeSteerCancel = { requestId, phase: 'response', timer: undefined };
+    this.pendingSteerCancels.set(uuid, rec);
     rec.timer = setTimeout(() => {
       log.warn('engine.claude', 'cancelSteer: no control_response — result unknown', {
         messageId,
-        uuid: steerUuid,
+        uuid,
         requestId,
       });
-      this.settleSteerCancel(steerUuid, 'unknown');
+      this.host.steerKernel.settleCancel(messageId, 'unknown');
+      this.clearPendingSteerCancel(uuid);
     }, STEER_CANCEL_RESPONSE_TIMEOUT_MS);
     const written = this.host.send({
       type: 'control_request',
       request_id: requestId,
-      request: { subtype: 'cancel_async_message', message_uuid: steerUuid },
+      request: { subtype: 'cancel_async_message', message_uuid: uuid },
     });
     if (!written) {
-      log.warn('engine.claude', 'cancelSteer: write failed — engine stdin unavailable', { messageId, uuid: steerUuid });
-      this.settleSteerCancel(steerUuid, 'unknown');
+      log.warn('engine.claude', 'cancelSteer: write failed — engine stdin unavailable', { messageId, uuid });
+      this.host.steerKernel.settleCancel(messageId, 'unknown');
+      this.clearPendingSteerCancel(uuid);
     }
-    return promise;
-  }
-
-  private settleSteerCancel(uuid: string, result: SteerCancelResult): void {
-    const rec = this.pendingSteerCancels.get(uuid);
-    if (!rec) return;
-    this.pendingSteerCancels.delete(uuid);
-    if (rec.timer) clearTimeout(rec.timer);
-    rec.timer = undefined;
-    const entry = this.pendingSteerUuids.get(uuid);
-    if (entry) entry.cancelPending = false;
-    rec.resolve(result);
+    return begun.ticket.promise;
   }
 
   /** `control_response`（csc-*）：`{cancelled:boolean}` 判定撤回结果。 */
   handleSteerCancelResponse(requestId: string, cancelled?: boolean, auditRaw?: unknown): void {
     const rec = [...this.pendingSteerCancels.values()].find((r) => r.requestId === requestId);
     if (!rec) return;
-    const uuid = rec.uuid;
+    const uuid = [...this.pendingSteerCancels.entries()].find(([, r]) => r === rec)?.[0];
+    if (!uuid) return;
     if (cancelled === undefined) {
       compatAudit.record('claude', 'protocol-mismatch', 'cancel_async_message', auditRaw ?? {});
-      log.warn('engine.claude', 'cancelSteer: response carries no cancelled flag', { messageId: rec.messageId, requestId });
-      this.settleSteerCancel(uuid, 'unknown');
+      log.warn('engine.claude', 'cancelSteer: response carries no cancelled flag', { uuid, requestId });
+      this.host.steerKernel.settleCancel(uuid, 'unknown');
+      this.clearPendingSteerCancel(uuid);
       return;
     }
     if (cancelled) {
-      this.pendingSteerUuids.delete(uuid);
-      this.host.kernel.applyIntent({ kind: 'steer.cancelled', messageId: rec.messageId, reason: 'user' });
-      log.info('engine.claude', 'steer cancelled by user', { messageId: rec.messageId, uuid });
-      this.settleSteerCancel(uuid, 'cancelled');
+      this.host.steerKernel.settleCancel(uuid, 'cancelled');
+      this.clearPendingSteerCancel(uuid);
+      log.info('engine.claude', 'steer cancelled by user', { uuid });
       return;
     }
-    const entry = this.pendingSteerUuids.get(uuid);
-    if (!entry || entry.confirmed) {
-      log.info('engine.claude', 'cancelSteer: command already left the queue', {
-        messageId: rec.messageId,
-        uuid,
-        confirmed: !!entry?.confirmed,
-      });
-      this.settleSteerCancel(uuid, 'consumed');
+    if (!this.host.steerKernel.hasPending(uuid) || this.host.steerKernel.wasConfirmed(uuid)) {
+      log.info('engine.claude', 'cancelSteer: command already left the queue', { uuid });
+      this.host.steerKernel.settleCancel(uuid, 'consumed');
+      this.clearPendingSteerCancel(uuid);
       return;
     }
     rec.phase = 'lifecycle';
     if (rec.timer) clearTimeout(rec.timer);
     rec.timer = setTimeout(() => {
-      log.warn('engine.claude', 'cancelSteer: no command_lifecycle verdict — result unknown', {
-        messageId: rec.messageId,
-        uuid,
-      });
-      this.settleSteerCancel(uuid, 'unknown');
+      log.warn('engine.claude', 'cancelSteer: no command_lifecycle verdict — result unknown', { uuid });
+      this.host.steerKernel.settleCancel(uuid, 'unknown');
+      this.clearPendingSteerCancel(uuid);
     }, STEER_CANCEL_LIFECYCLE_TIMEOUT_MS);
   }
 
+  private clearPendingSteerCancel(uuid: string): void {
+    const rec = this.pendingSteerCancels.get(uuid);
+    if (!rec) return;
+    this.pendingSteerCancels.delete(uuid);
+    if (rec.timer) clearTimeout(rec.timer);
+    rec.timer = undefined;
+  }
+
   private clearPendingSteerCancels(): void {
-    for (const uuid of [...this.pendingSteerCancels.keys()]) this.settleSteerCancel(uuid, 'unknown');
+    for (const uuid of [...this.pendingSteerCancels.keys()]) {
+      this.host.steerKernel.settleCancel(uuid, 'unknown');
+      this.clearPendingSteerCancel(uuid);
+    }
   }
 }

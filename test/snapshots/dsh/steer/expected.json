@@ -11,6 +11,7 @@
     "thinking.delta",
     "text.delta",
     "usage.update",
+    "steer.confirmed",
     "turn.ended"
   ],
   "events": [
@@ -10907,6 +10908,11 @@
       "size": 1000000,
       "type": "usage.update",
       "used": 17354
+    },
+    {
+      "messageId": "replay-steer-1",
+      "turnId": 1,
+      "type": "steer.confirmed"
     },
     {
       "text": "<text:length=3>",

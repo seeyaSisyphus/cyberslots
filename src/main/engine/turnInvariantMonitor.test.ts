@@ -296,8 +296,13 @@ describe('TurnInvariantMonitor（runtime / ci-only 分流）', () => {
         'permission.resolved.answer-mismatch',
         'permission.tombstone-replay-conflict',
         'session.status.activity-after-idle',
+        'steer.confirmed-unknown-or-stale-epoch',
+        'steer.echo-after-own-turn-end',
+        'steer.echo-duplicate',
+        'steer.unsettled-at-turn-end',
         'tool.in-progress-at-turn-end',
         'tool.structure-lost',
+        'turn.ended-order-inversion',
         'turn.ended.before-start',
         'turn.ended.duplicate',
         'turn.ended.stale',
@@ -1039,5 +1044,112 @@ describe('TurnInvariantMonitor（compatAudit 冲突审计订阅）', () => {
 
     expect(codes()).toEqual([]);
     m.dispose();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// G1 steer 生命周期：生产 Monitor 只 surface 四条 runtime；ci-only 走静默收尾。
+// ---------------------------------------------------------------------------
+
+function steerProfile(
+  ackMode: 'confirmable' | 'boundary-emulated' | 'unsupported',
+  turnTopology: 'in-turn' | 'turn-splitting' | 'hybrid',
+): { ackMode: typeof ackMode; turnTopology: typeof turnTopology } {
+  return { ackMode, turnTopology };
+}
+
+describe('TurnInvariantMonitor / G1 steer 生命周期', () => {
+  it('echo-duplicate：登记后的重复回显 surface 到审计；普通 prompt 双通道不报', () => {
+    const m = new TurnInvariantMonitor({
+      steerProfile: steerProfile('confirmable', 'in-turn'),
+    });
+    m.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, { type: 'user.echo', turnId: 1, text: 'steer', messageId: 'steer-1' });
+    m.observe(SESSION, ENGINE, { type: 'user.echo', turnId: 1, text: 'steer', messageId: 'steer-1' });
+    expect(codes()).toEqual(['steer.echo-duplicate']);
+    expect(logState.warn).toHaveBeenCalled();
+
+    const ordinary = new TurnInvariantMonitor();
+    ordinary.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    ordinary.observe(SESSION, ENGINE, { type: 'user.echo', turnId: 1, text: 'hi', messageId: 'p1' });
+    ordinary.observe(SESSION, ENGINE, { type: 'user.echo', turnId: 1, text: 'hi', messageId: 'p1' });
+    expect(codes()).toEqual(['steer.echo-duplicate']);
+    // 只有第一条是登记后的 steer；普通端不会新增审计。
+    expect(auditState.record).toHaveBeenCalledTimes(1);
+  });
+
+  it('confirmed-unknown-or-stale-epoch：未登记 / 跨代确认 surface', () => {
+    const m = new TurnInvariantMonitor({
+      steerProfile: steerProfile('confirmable', 'in-turn'),
+    });
+    // 宿主已接线（同步过代次）后，未知 id 才可判定。
+    m.noteSteerEpoch(SESSION, 1);
+    m.observe(SESSION, ENGINE, { type: 'steer.confirmed', turnId: 1, messageId: 'ghost' });
+    expect(codes()).toEqual(['steer.confirmed-unknown-or-stale-epoch']);
+
+    const epoch = new TurnInvariantMonitor({
+      steerProfile: steerProfile('confirmable', 'in-turn'),
+    });
+    epoch.noteSteerEpoch(SESSION, 1);
+    epoch.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    epoch.noteSteerEpoch(SESSION, 2);
+    epoch.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    epoch.observe(SESSION, ENGINE, { type: 'steer.confirmed', turnId: 1, messageId: 'steer-1' });
+    expect(codes().at(-1)).toBe('steer.confirmed-unknown-or-stale-epoch');
+  });
+
+  it('echo-after-own-turn-end：已收尾回合的回显 surface；turnId:0 兜底不报', () => {
+    const m = new TurnInvariantMonitor({
+      steerProfile: steerProfile('confirmable', 'hybrid'),
+    });
+    m.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, ended(1));
+    m.observe(SESSION, ENGINE, { type: 'user.echo', turnId: 1, text: 'steer', messageId: 'steer-1' });
+    expect(codes()).toEqual(['steer.echo-after-own-turn-end']);
+
+    auditState.record.mockClear();
+    const boundary = new TurnInvariantMonitor({
+      steerProfile: steerProfile('boundary-emulated', 'in-turn'),
+    });
+    boundary.noteSteerAccepted(SESSION, 'steer-2', { turnId: 1 });
+    boundary.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    boundary.observe(SESSION, ENGINE, ended(1));
+    boundary.observe(SESSION, ENGINE, { type: 'user.echo', turnId: 0, text: 'steer', messageId: 'steer-2' });
+    // turnId:0 是契约 504 的边界兜底，不得误报。
+    expect(codes()).toEqual([]);
+  });
+
+  it('turn.ended-order-inversion：非并发倒置 surface；同刻双开不报', () => {
+    const m = new TurnInvariantMonitor();
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 2 });
+    m.observe(SESSION, ENGINE, ended(2));
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, ended(1));
+    expect(codes()).toEqual(['turn.ended-order-inversion']);
+
+    auditState.record.mockClear();
+    const concurrent = new TurnInvariantMonitor();
+    concurrent.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    concurrent.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 2 });
+    concurrent.observe(SESSION, ENGINE, ended(2));
+    concurrent.observe(SESSION, ENGINE, ended(1));
+    // 同刻双开 = 真并发后台，倒置合法。
+    expect(codes()).toEqual([]);
+  });
+
+  it('steer.unsettled-at-turn-end 是 ci-only：不写 compatAudit，只在静默收尾取证', () => {
+    const m = new TurnInvariantMonitor({
+      steerProfile: steerProfile('confirmable', 'in-turn'),
+    });
+    m.noteSteerAccepted(SESSION, 'steer-1', { turnId: 1 });
+    m.observe(SESSION, ENGINE, { type: 'turn.started', turnId: 1 });
+    m.observe(SESSION, ENGINE, ended(1));
+    expect(codes()).toEqual([]);
+    const silent = m.evaluateSilentFinalize(SESSION, ENGINE);
+    expect(silent.map((violation) => violation.code)).toContain('steer.unsettled-at-turn-end');
+    // 去重：重复收尾不重复取证。
+    expect(m.evaluateSilentFinalize(SESSION, ENGINE)).toEqual(silent);
   });
 });

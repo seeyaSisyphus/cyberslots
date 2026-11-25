@@ -94,6 +94,7 @@ interface ParsedDshWire {
   wsInFrames: Array<{ streamId: string; value: unknown }>;
   firstPromptIdx: number;
   turn1EndIndex: number;
+  recordedSteerRpcId?: string;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -161,6 +162,7 @@ function parseDshWire(frames: unknown[]): ParsedDshWire {
   const wsInFrames: Array<{ streamId: string; value: unknown }> = [];
   let firstPromptIdx = -1;
   let turn1EndIndex = -1;
+  let recordedSteerRpcId: string | undefined;
 
   for (const frame of frames) {
     if (!isRecord(frame)) continue;
@@ -170,6 +172,15 @@ function parseDshWire(frames: unknown[]): ParsedDshWire {
         try {
           const parsedUrl = new URL(urlStr);
           origin = parsedUrl.origin;
+          if (frame.direction === 'out' && parsedUrl.pathname === '/api/session/prompt') {
+            const outBody = frame.payload.body;
+            const outPayload = isRecord(outBody) && isRecord(outBody.payload) ? outBody.payload : undefined;
+            const outArgs = outPayload && isRecord(outPayload.args) ? outPayload.args : undefined;
+            const outReq = outArgs && isRecord(outArgs.request) ? outArgs.request : undefined;
+            if (outReq && outReq.mode === 'steer' && !recordedSteerRpcId) {
+              recordedSteerRpcId = asString(outReq.requestId);
+            }
+          }
           if (frame.direction === 'in' && parsedUrl.pathname.startsWith('/api/')) {
             const endpoint = parsedUrl.pathname.slice('/api/'.length);
             const body = frame.payload.body;
@@ -209,7 +220,15 @@ function parseDshWire(frames: unknown[]): ParsedDshWire {
   }
 
   if (!sessionId) sessionId = 'wire-dsh-replay';
-  return { origin, sessionId, rpcValues, wsInFrames, firstPromptIdx, turn1EndIndex };
+  return {
+    origin,
+    sessionId,
+    rpcValues,
+    wsInFrames,
+    firstPromptIdx,
+    turn1EndIndex,
+    ...(recordedSteerRpcId ? { recordedSteerRpcId } : {}),
+  };
 }
 
 class FakeDshServerHost implements DshServerHostLike {
@@ -366,7 +385,39 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
 }
 
-function installFetchStub(parsed: ParsedDshWire, httpCalls: HttpCall[], onPromptCall?: () => void): void {
+function remapSteerRpcId(value: unknown, fromRpcId: string | undefined, toRpcId: string | undefined): unknown {
+  if (!fromRpcId || !toRpcId || fromRpcId === toRpcId) return value;
+  if (!isRecord(value) || value.type !== 'event' || !isRecord(value.event)) return value;
+  const evType = asString(value.event.type);
+  const data = value.event.data;
+  if (!isRecord(data)) return value;
+  if (evType === 'user/message' && isRecord(data.source) && data.source.rpcId === fromRpcId) {
+    const copy = cloneJson(value);
+    ((copy.event as Record<string, unknown>).data as Record<string, unknown> & { source: Record<string, unknown> }).source.rpcId = toRpcId;
+    return copy;
+  }
+  if (evType === 'agent/inbox/spliced' && Array.isArray(data.inserted)) {
+    const hasMatch = data.inserted.some(
+      (entry) => isRecord(entry) && isRecord(entry.source) && entry.source.rpcId === fromRpcId,
+    );
+    if (!hasMatch) return value;
+    const copy = cloneJson(value);
+    const copiedInserted = ((copy.event as Record<string, unknown>).data as { inserted: unknown[] }).inserted;
+    for (const entry of copiedInserted) {
+      if (isRecord(entry) && isRecord(entry.source) && entry.source.rpcId === fromRpcId) {
+        entry.source.rpcId = toRpcId;
+      }
+    }
+    return copy;
+  }
+  return value;
+}
+
+function installFetchStub(
+  parsed: ParsedDshWire,
+  httpCalls: HttpCall[],
+  onPromptCall?: (steerRequestId?: string) => void,
+): void {
   const rpcCounters = new Map<string, number>();
 
   const nextRecordedValue = (endpoint: string): unknown => {
@@ -377,7 +428,7 @@ function installFetchStub(parsed: ParsedDshWire, httpCalls: HttpCall[], onPrompt
     return cloneJson(list[Math.min(idx, list.length - 1)]);
   };
 
-  vi.stubGlobal('fetch', async (input: string | URL | Request): Promise<Response> => {
+  vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const pathname = new URL(urlStr).pathname;
     const endpoint = pathname.startsWith('/api/') ? pathname.slice('/api/'.length) : pathname;
@@ -417,7 +468,20 @@ function installFetchStub(parsed: ParsedDshWire, httpCalls: HttpCall[], onPrompt
       return rpcResponse(recorded ?? { commandId: 'cmd-replay', result: { kind: 'success', text: 'ok' } });
     }
     if (endpoint === 'session/prompt') {
-      onPromptCall?.();
+      let steerRequestId: string | undefined;
+      if (typeof init?.body === 'string') {
+        try {
+          const bodyJson = JSON.parse(init.body) as unknown;
+          const req =
+            isRecord(bodyJson) && isRecord(bodyJson.payload) && isRecord(bodyJson.payload.args) && isRecord(bodyJson.payload.args.request)
+              ? bodyJson.payload.args.request
+              : undefined;
+          if (req?.mode === 'steer') steerRequestId = asString(req.requestId);
+        } catch {
+          // 忽略非 JSON body
+        }
+      }
+      onPromptCall?.(steerRequestId);
       return rpcResponse({ accepted: true });
     }
     if (endpoint === 'session/cancel' || endpoint === 'session/selectModel') {
@@ -446,13 +510,15 @@ async function runDshAdapterScenario(scenario: string, cwd: string): Promise<Dsh
   const parsed = parseDshWire(frames);
   const httpCalls: HttpCall[] = [];
   let promptResolveIdx = 0;
+  let liveSteerRequestId: string | undefined;
   const promptWaiters: Array<() => void> = [];
   const nextPromptPromise = (): Promise<void> =>
     new Promise<void>((resolve) => {
       promptWaiters.push(resolve);
     });
 
-  installFetchStub(parsed, httpCalls, () => {
+  installFetchStub(parsed, httpCalls, (steerRequestId) => {
+    if (steerRequestId) liveSteerRequestId = steerRequestId;
     const waiter = promptWaiters[promptResolveIdx];
     promptResolveIdx += 1;
     waiter?.();
@@ -519,7 +585,11 @@ async function runDshAdapterScenario(scenario: string, cwd: string): Promise<Dsh
   for (let i = 0; i <= turn1End; i += 1) {
     const item = parsed.wsInFrames[i];
     const beforeLen = captured.length;
-    host.dispatchWsItem(item.streamId, item.value, parsed.sessionId);
+    host.dispatchWsItem(
+      item.streamId,
+      remapSteerRpcId(item.value, parsed.recordedSteerRpcId, liveSteerRequestId),
+      parsed.sessionId,
+    );
     await flushMicrotasks();
 
     if (scenario === 'approval' || scenario === 'question' || scenario === 'question-multi') {
@@ -1116,6 +1186,13 @@ describe(`dsh 适配器会话回放（protocol expected + 真实 DshAdapter / En
         }
         if (scenario === 'cancel') {
           expect(res.httpCalls.some((c) => c.endpoint === 'session/cancel')).toBe(true);
+        }
+        if (scenario === 'steer') {
+          expect(
+            res.preDisposeEvents.some((e) => e.type === 'steer.confirmed' && e.messageId === 'replay-steer-1' && e.turnId === 1),
+            'steer 场景应由 recorded user/message(rpcId) 真实触发 steer.confirmed',
+          ).toBe(true);
+          expect(res.preDisposeEvents.some((e) => e.type === 'steer.cancelled')).toBe(false);
         }
         if (scenario === 'subagent') {
           const catalog = protocolEvents.find((event) => event.kind === 'subagentCatalog');

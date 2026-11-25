@@ -75,6 +75,13 @@ export interface KapTranscriptIngressDeps {
     triggerPromptId?: string,
     turnOrdinal?: number,
   ): number;
+  /** transcript `item.ended(user_message)` 是真实消费锚点；`prompt.steered` 仅表示受理。 */
+  consumeSteerPrompt?(
+    agentId: string,
+    localTurn: number,
+    promptIds: readonly string[],
+    placement: 'opener' | 'steer',
+  ): void;
   attachedAt(): number;
   requestResync(agentId: string, reason: 'turns-failed' | 'resync'): void;
   store: KapTranscriptStoreLike;

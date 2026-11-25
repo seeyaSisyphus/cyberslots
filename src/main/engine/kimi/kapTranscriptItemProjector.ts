@@ -203,19 +203,26 @@ function projectUserItem(
   stored: KapStoredTurn,
   item: Extract<ConversationItem, { type: 'user_message' }>,
 ): void {
+  const promptIds = Array.isArray(item.prompt_ids) ? item.prompt_ids : [];
   if (item.placement === 'opener') {
     const started = proj.startedTurns.get(stored.header.turn_id);
     const originKind = strOf(kapRecord(item.origin)?.kind);
     if (started && originKind) started.originKind = originKind;
-    if (Array.isArray(item.prompt_ids) && item.prompt_ids[0] && started && !started.promptId) {
-      started.promptId = item.prompt_ids[0];
-      ctx.deps.bindTranscriptTurn(agentId, stored.header.turn_id, item.prompt_ids[0], stored.header.ordinal);
+    if (promptIds[0] && started && !started.promptId) {
+      started.promptId = promptIds[0];
+      ctx.deps.bindTranscriptTurn(agentId, stored.header.turn_id, promptIds[0], stored.header.ordinal);
+    }
+    if (agentId === MAIN_AGENT_ID && promptIds.length > 0) {
+      const localTurn = started?.localTurn ?? ctx.ensureStarted(agentId, stored.header.turn_id);
+      ctx.deps.consumeSteerPrompt?.(agentId, localTurn, promptIds, 'opener');
     }
     return;
   }
   if (item.placement === 'steer' && agentId === MAIN_AGENT_ID && !proj.steerSeen.has(item.item_id)) {
     proj.steerSeen.add(item.item_id);
-    ctx.ensureStarted(agentId, stored.header.turn_id);
+    const localTurn = ctx.ensureStarted(agentId, stored.header.turn_id);
+    ctx.deps.consumeSteerPrompt?.(agentId, localTurn, promptIds, 'steer');
+    // `prompt.steered` 只说明引擎已受理并脱离旧回合，绝不作为模型消费确认。
     ctx.emit('prompt.steered', {
       agentId,
       itemId: item.item_id,

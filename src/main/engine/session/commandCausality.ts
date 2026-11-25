@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { shouldSettleSteeredCommandOnTurnEnd, type SteerPolicy } from '@shared/steerPolicy';
 
 export type CommandSourceOrigin = 'user' | 'auto' | 'cron' | 'remote' | 'queue' | 'steer' | 'race' | 'goal';
 
@@ -91,6 +92,14 @@ export class CommandCausalityTracker {
   constructor(
     private readonly now: () => number = () => Date.now(),
     private readonly newId: () => string = () => randomUUID(),
+    private readonly shouldDeferUnboundSteered: (sessionId: string, turnId: number) => boolean = () => false,
+    private readonly steerPolicyOf?: (sessionId: string) => SteerPolicy,
+    private readonly shouldDeferPendingTurnClaim?: (
+      sessionId: string,
+      turnId: number,
+      commandId: string,
+      reason: CommandSettlementReason,
+    ) => boolean,
   ) {}
 
   registerQueued(commandId: string | undefined, sessionId: string, origin: CommandSourceOrigin = 'queue'): string {
@@ -339,10 +348,22 @@ export class CommandCausalityTracker {
     }
 
     // Also settle any steered command on this session whose turnId wasn't bound at attach time.
+    const handoffActive = this.shouldDeferUnboundSteered(sessionId, turnId);
+    const policy = this.steerPolicyOf?.(sessionId);
     for (const entry of this.entries.values()) {
-      if (entry.sessionId === sessionId && entry.status === 'steered' && (!entry.turnKey || entry.turnKey === key)) {
-        targets.add(entry.commandId);
-      }
+      if (entry.sessionId !== sessionId || entry.status !== 'steered') continue;
+      const nextTurnClaimPending =
+        !entry.turnKey &&
+        this.shouldDeferPendingTurnClaim?.(sessionId, turnId, entry.commandId, outcome.reason) === true;
+      const defer = policy
+        ? !shouldSettleSteeredCommandOnTurnEnd(policy, entry, {
+            stopReason: outcome.reason,
+            handoffActive,
+            nextTurnClaimPending,
+          })
+        : handoffActive || nextTurnClaimPending;
+      if (!entry.turnKey && defer) continue;
+      if (!entry.turnKey || entry.turnKey === key) targets.add(entry.commandId);
     }
 
     const settledCommandIds: string[] = [];

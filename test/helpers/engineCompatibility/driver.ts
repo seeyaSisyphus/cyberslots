@@ -166,7 +166,22 @@ export class EngineTestDriver {
     if (typeof adapter.steer !== 'function') {
       throw new Error('EngineTestDriver: adapter does not implement steer');
     }
-    return adapter.steer(text, attachments, messageId);
+    if (messageId) {
+      const activeTurnId = [...this.eventLog].reverse().find((event) => event.type === 'turn.started')?.turnId;
+      this.monitor.noteSteerAccepted(this.opts.sessionId, messageId, {
+        hostManaged: false,
+        ...(activeTurnId !== undefined && activeTurnId > 0 ? { turnId: activeTurnId } : {}),
+      });
+    }
+    let accepted = false;
+    try {
+      accepted = await adapter.steer(text, attachments, messageId);
+    } finally {
+      if (!accepted && messageId) {
+        this.monitor.rollbackSteerAccepted(this.opts.sessionId, messageId);
+      }
+    }
+    return accepted;
   }
 
   /** 公开 `cancelSteer` 透传；无撤回通道的引擎返回 `'unsupported'`（同生产口径）。 */

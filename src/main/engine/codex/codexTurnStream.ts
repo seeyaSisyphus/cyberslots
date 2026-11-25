@@ -13,6 +13,7 @@ import {
   RetryKernelController,
   type CompactionKernelProfile,
   type RetryKernelProfile,
+  type SteerKernelController,
   type TurnLifecycleKernel,
   type TurnSettlementController,
   type UsageKernelProfile,
@@ -76,7 +77,8 @@ export interface CodexTurnStreamHost {
   emitPlanDocument(turnId: number, text: string): void;
   emitUsageUpdate(used: number, size: number): void;
   emitGoalUpdate(goal: GoalInfo | null): void;
-  emitSteerConfirmed(turnId: number, messageId: string): void;
+  /** K8 唯一权威账（`pipeline.steer`）：确认/取消归口，宿主不再维护 pending Set。 */
+  readonly steerKernel: SteerKernelController;
   emitModels(): void;
   getCwd(): string;
   getThreadId(): string;
@@ -101,7 +103,6 @@ export class CodexTurnStream {
   lastGoal: GoalInfo | null = null;
   replacingGoal = false;
   watchdogFiredTurnId: number | undefined;
-  readonly pendingSteerIds = new Set<string>();
   readonly census = new DialectCensusTracker('codex');
   readonly compaction: CompactionKernelController;
   readonly retry: RetryKernelController;
@@ -461,12 +462,9 @@ export class CodexTurnStream {
 
   private onTurnCompleted(n: Extract<CodexDecodedNotification, { kind: 'turn.completed' }>): void {
     const { turnId, codexTurnId, status, durationMs, error } = n;
-    if (status === 'interrupted') {
-      for (const messageId of this.pendingSteerIds) {
-        this.host.kernel.applyIntent({ kind: 'steer.cancelled', messageId, reason: 'engine' });
-      }
-    }
-    this.pendingSteerIds.clear();
+    // 未消费 steer 的取消由 K8 在 turn.ended 出口统一处理（in-turn：先逐条
+    // steer.cancelled，再 turn.ended）。这里只负责协议侧的迟到确认闸门：
+    // turn.completed 后 activeCodexTurnId 被清空，迟到的 item/started 不再确认。
     const promptPending = this.host.turnSettlement.isPromptPending();
     const matchedBgKey =
       codexTurnId && this.bgTurns.has(codexTurnId)
@@ -633,9 +631,10 @@ export class CodexTurnStream {
         return;
       }
       case 'userMessage': {
-        if (item.clientId && this.pendingSteerIds.delete(item.clientId)) {
-          this.host.emitSteerConfirmed(turnId, item.clientId);
-        }
+        // 只认当前活跃 codex turn 内的 userMessage 回显；turn.completed 之后
+        // 迟到的 pending input 不是本回合 steer 的确认（旧 Set 清账的等价闸门）。
+        if (!item.clientId || !this.host.getActiveCodexTurnId()) return;
+        this.host.steerKernel.confirm(item.clientId);
         return;
       }
       case 'collabToolCall': {

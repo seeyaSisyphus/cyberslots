@@ -595,4 +595,207 @@ describe('cancelSteer：cancel_async_message 按 uuid 撤回', () => {
     await session.dispose();
     await expect(pending).resolves.toBe('unknown');
   });
+
+  it('started -> completed -> result：completed 先清 K8 账本后 result 仍保留 steerContinuation（stopReason=end_turn）', async () => {
+    const { session, adapter, as, events, frames } = makeAdapter();
+    const t1 = await armTurn(session);
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+
+    // 注入回合启动并收到 steer，随后先到 command_lifecycle(completed) 再到 result
+    as.handleLine(initWithCaps(['msg_lifecycle_v1']));
+    await expect(adapter.steer('跟进', undefined, 'q-injected')).resolves.toBe(true);
+    const uuid = String(steerFrames(frames)[0]!.uuid);
+    as.handleLine(lifecycle(uuid, 'started'));
+    as.handleLine(lifecycle(uuid, 'completed'));
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+
+    const ended = [...events].reverse().find((e) => e.type === 'turn.ended');
+    expect(ended?.type === 'turn.ended' ? ended.stopReason : undefined).toBe('end_turn');
+  });
+
+  it('契约504：回合中止取消排队 steer 后，同代迟到 started 仍放行一次 steer.confirmed', async () => {
+    const { session, adapter, as, events, frames } = makeAdapter();
+    const t1 = await armTurn(session);
+    await adapter.steer('迟到命中', undefined, 'q-504');
+    const uuid = String(steerFrames(frames)[0]!.uuid);
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', terminal_reason: 'aborted_streaming', is_error: true, usage: {} }));
+    await t1.promise;
+
+    expect(steerCancelled(events)).toContainEqual({ type: 'steer.cancelled', messageId: 'q-504', reason: 'engine' });
+    as.handleLine(lifecycle(uuid, 'started'));
+    expect(confirmed(events).map((e) => e.messageId)).toEqual(['q-504']);
+  });
+
+  it('跨回合 completed 先于新 init 到达（turnId:0 哨兵态清账）：新 init 仍判 origin=user 且 result 不误落 background', async () => {
+    const { session, adapter, as, events, frames } = makeAdapter();
+    const t1 = await armTurn(session);
+    await adapter.steer('跨回合先 completed', undefined, 'q-cross-completed');
+    const uuid = String(steerFrames(frames)[0]!.uuid);
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+
+    // 回合 1 已结束、回合 2 init 未到前先后收到 started(->turnId:0) 与 completed
+    as.handleLine(lifecycle(uuid, 'started'));
+    as.handleLine(lifecycle(uuid, 'completed'));
+    expect(confirmed(events)[0]!.turnId).toBe(0);
+
+    as.handleLine(initWithCaps(['msg_lifecycle_v1']));
+    const started2 = events.find((e) => e.type === 'turn.started' && e.turnId === 2);
+    expect(started2?.type === 'turn.started' ? started2.origin : undefined).toBe('user');
+
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    const ended2 = [...events].reverse().find((e) => e.type === 'turn.ended' && e.turnId === 2);
+    expect(ended2?.type === 'turn.ended' ? ended2.stopReason : undefined).toBe('end_turn');
+  });
+
+  it('新 init（携带匹配 user_message_uuids）先于 started 到达：回合 2 标 origin=user 且 started 后正常 end_turn', async () => {
+    const { session, adapter, as, events, frames } = makeAdapter();
+    const t1 = await armTurn(session);
+    await adapter.steer('init 先于 started', undefined, 'q-init-first');
+    const uuid = String(steerFrames(frames)[0]!.uuid);
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+
+    as.handleLine(
+      JSON.stringify({
+        type: 'system',
+        subtype: 'init',
+        session_id: 'sess-1',
+        capabilities: ['msg_lifecycle_v1'],
+        user_message_uuids: [uuid],
+      }),
+    );
+    const started2 = events.find((e) => e.type === 'turn.started' && e.turnId === 2);
+    expect(started2?.type === 'turn.started' ? started2.origin : undefined).toBe('user');
+
+    as.handleLine(lifecycle(uuid, 'started'));
+    expect(confirmed(events)[0]).toMatchObject({ messageId: 'q-init-first', turnId: 2 });
+
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    const ended2 = [...events].reverse().find((e) => e.type === 'turn.ended' && e.turnId === 2);
+    expect(ended2?.type === 'turn.ended' ? ended2.stopReason : undefined).toBe('end_turn');
+  });
+
+  it('两条跨回合 steer 合批进同一 init 后清零计数，后续自发 continuation 不误标 origin=user', async () => {
+    const { session, adapter, as, events, frames } = makeAdapter();
+    const t1 = await armTurn(session);
+    await adapter.steer('跨回合 1', undefined, 'q-batch-1');
+    await adapter.steer('跨回合 2', undefined, 'q-batch-2');
+    const u1 = String(steerFrames(frames)[0]!.uuid);
+    const u2 = String(steerFrames(frames)[1]!.uuid);
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+
+    // 两条均于新 init 前完成 started(0)->completed(0)
+    as.handleLine(lifecycle(u1, 'started'));
+    as.handleLine(lifecycle(u1, 'completed'));
+    as.handleLine(lifecycle(u2, 'started'));
+    as.handleLine(lifecycle(u2, 'completed'));
+
+    // 合批消费在一个 init（含或不含 user_message_uuids）
+    as.handleLine(
+      JSON.stringify({
+        type: 'system',
+        subtype: 'init',
+        session_id: 'sess-1',
+        capabilities: ['msg_lifecycle_v1'],
+        user_message_uuids: [u1, u2],
+      }),
+    );
+    const started2 = events.find((e) => e.type === 'turn.started' && e.turnId === 2);
+    expect(started2?.type === 'turn.started' ? started2.origin : undefined).toBe('user');
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    const ended2 = [...events].reverse().find((e) => e.type === 'turn.ended' && e.turnId === 2);
+    expect(ended2?.type === 'turn.ended' ? ended2.stopReason : undefined).toBe('end_turn');
+
+    // 后续自发 continuation init（无新 steer）：不得被残留计数误标 user/end_turn
+    as.handleLine(initWithCaps(['msg_lifecycle_v1']));
+    const started3 = events.find((e) => e.type === 'turn.started' && e.turnId === 3);
+    expect(started3?.type === 'turn.started' ? started3.origin : undefined).toBe('continuation');
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    const ended3 = [...events].reverse().find((e) => e.type === 'turn.ended' && e.turnId === 3);
+    expect(ended3?.type === 'turn.ended' ? ended3.stopReason : undefined).toBe('background');
+  });
+
+  it('两条跨回合 steer 在无 user_message_uuids 的单次 init 消费后同样清零；分批 init 按 uuid 精准扣减', async () => {
+    const { session, adapter, as, events, frames } = makeAdapter();
+    const t1 = await armTurn(session);
+    await adapter.steer('无 uuid 批 1', undefined, 'q-nouuid-1');
+    await adapter.steer('无 uuid 批 2', undefined, 'q-nouuid-2');
+    const u1 = String(steerFrames(frames)[0]!.uuid);
+    const u2 = String(steerFrames(frames)[1]!.uuid);
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+
+    as.handleLine(lifecycle(u1, 'started'));
+    as.handleLine(lifecycle(u1, 'completed'));
+    as.handleLine(lifecycle(u2, 'started'));
+    as.handleLine(lifecycle(u2, 'completed'));
+
+    // 不带 user_message_uuids 的 init 整批消费，随后自发 init 回归 continuation
+    as.handleLine(initWithCaps(['msg_lifecycle_v1']));
+    expect(events.find((e) => e.type === 'turn.started' && e.turnId === 2)).toMatchObject({ origin: 'user' });
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+
+    as.handleLine(initWithCaps(['msg_lifecycle_v1']));
+    expect(events.find((e) => e.type === 'turn.started' && e.turnId === 3)).toMatchObject({ origin: 'continuation' });
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect([...events].reverse().find((e) => e.type === 'turn.ended' && e.turnId === 3)).toMatchObject({
+      stopReason: 'background',
+    });
+
+    // 分批按 uuid 依次消费两条：第一条 init 只消费 u1，第二条 init 消费 u2，第三条自发 init 回归 continuation
+    const aSplit = makeAdapter();
+    const tSplit = await armTurn(aSplit.session);
+    await aSplit.adapter.steer('分批 1', undefined, 'q-split-1');
+    await aSplit.adapter.steer('分批 2', undefined, 'q-split-2');
+    const su1 = String(steerFrames(aSplit.frames)[0]!.uuid);
+    const su2 = String(steerFrames(aSplit.frames)[1]!.uuid);
+    aSplit.as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await tSplit.promise;
+    aSplit.as.handleLine(lifecycle(su1, 'started'));
+    aSplit.as.handleLine(lifecycle(su1, 'completed'));
+    aSplit.as.handleLine(lifecycle(su2, 'started'));
+    aSplit.as.handleLine(lifecycle(su2, 'completed'));
+
+    aSplit.as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-1', capabilities: ['msg_lifecycle_v1'], user_message_uuids: [su1] }));
+    expect(aSplit.events.find((e) => e.type === 'turn.started' && e.turnId === 2)).toMatchObject({ origin: 'user' });
+    aSplit.as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect([...aSplit.events].reverse().find((e) => e.type === 'turn.ended' && e.turnId === 2)).toMatchObject({ stopReason: 'end_turn' });
+
+    aSplit.as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-1', capabilities: ['msg_lifecycle_v1'], user_message_uuids: [su2] }));
+    expect(aSplit.events.find((e) => e.type === 'turn.started' && e.turnId === 3)).toMatchObject({ origin: 'user' });
+    aSplit.as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect([...aSplit.events].reverse().find((e) => e.type === 'turn.ended' && e.turnId === 3)).toMatchObject({ stopReason: 'end_turn' });
+
+    aSplit.as.handleLine(initWithCaps(['msg_lifecycle_v1']));
+    expect(aSplit.events.find((e) => e.type === 'turn.started' && e.turnId === 4)).toMatchObject({ origin: 'continuation' });
+    aSplit.as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect([...aSplit.events].reverse().find((e) => e.type === 'turn.ended' && e.turnId === 4)).toMatchObject({ stopReason: 'background' });
+
+    // 复用旧 Turn1 已确认 uuid 不误匹配
+    const a2 = makeAdapter();
+    const t2 = await armTurn(a2.session);
+    await a2.adapter.steer('旧回合内已消费', undefined, 'q-old-t1');
+    const uOld = String(steerFrames(a2.frames)[0]!.uuid);
+    a2.as.handleLine(lifecycle(uOld, 'started')); // 无 completed 墓碑保留，turnId=1
+    a2.as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t2.promise;
+
+    a2.as.handleLine(
+      JSON.stringify({
+        type: 'system',
+        subtype: 'init',
+        session_id: 'sess-1',
+        capabilities: ['msg_lifecycle_v1'],
+        user_message_uuids: [uOld],
+      }),
+    );
+    expect(a2.events.find((e) => e.type === 'turn.started' && e.turnId === 2)).toMatchObject({ origin: 'continuation' });
+    a2.as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    expect([...a2.events].reverse().find((e) => e.type === 'turn.ended' && e.turnId === 2)).toMatchObject({
+      stopReason: 'background',
+    });
+  });
 });

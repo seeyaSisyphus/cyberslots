@@ -108,6 +108,7 @@ export {
   runJourneyPhases,
   runScenario,
   runSelftest,
+  runSteerGateSelftest,
   sanitizeBody,
   sanitizeForWire,
   wireJsonl,
@@ -357,6 +358,31 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
       'Write a long, detailed explanation of how a CPU pipeline works, in at least 15 sentences. ' +
       'Do not call any tools.',
     steerPrompt: 'Also mention branch prediction briefly, then finish.',
+  }),
+  /**
+   * steer 双轨探针（coverage:extra，不进正式认证集）：
+   *   · during-tool：前台工具正在执行时注入，验证「工具边界消费」与回合单调；
+   *   · with-background：后台任务存活时注入，验证 steer 不会被误判为后台续跑。
+   * 两者都只做真机探针；确定性回放由 `test/snapshot/projectionParity.test.ts` 承担，
+   * 不冒充已录制夹具。
+   */
+  'steer-during-tool': Object.freeze({
+    prompt:
+      'Use your shell/Bash tool to run exactly `sleep 25; echo WIRE_STEER_DURING_TOOL_DONE` and wait for it ' +
+      'to finish. While it runs I will inject a short guidance message. After the command finishes, ' +
+      'reply with exactly WIRE_STEER_TOOL_OK and finish. Do not use any other tool.',
+    steerPrompt: 'While the command is still running, also mention branch prediction in one sentence.',
+    coverage: 'extra',
+  }),
+  'steer-with-background': Object.freeze({
+    prompt:
+      'Start one background task with your shell/Bash tool using run_in_background (or your engine\'s native ' +
+      'background task mechanism): `sleep 20; echo WIRE_STEER_BG_DONE`. Do not wait for it to finish. ' +
+      'Then keep working in this same turn: write a short explanation of CPU caches. While the background ' +
+      'task is still alive I will inject a short guidance message. After that, reply with exactly ' +
+      'WIRE_STEER_BG_OK and finish. Do not call any other tool.',
+    steerPrompt: 'Also mention cache associativity briefly, then finish.',
+    coverage: 'extra',
   }),
   journey: Object.freeze({
     prompt:
@@ -662,6 +688,122 @@ export async function recordBatchWithResume(args, { recordFn = recordScenario, l
   return { recorded, skipped, failed, results };
 }
 
+/**
+ * steer 录制侧门禁的可失败性自检（G2）：用合成 report 直接喂 `assertScenarioOutcome`，
+ * 证明 confirmed/cancelled 收敛、回合单调、idle、双轨证据与边界引擎禁伪确认都会红。
+ * 不启动真实 CLI/模型，不写盘。
+ */
+function runSteerGateSelftest() {
+  const base = {
+    scenario: 'steer',
+    errors: 0,
+    answerErrors: [],
+    started: 1,
+    ended: 1,
+    endTurn: 1,
+    lastStop: 'end_turn',
+    steerAccepted: true,
+    steerConfirmed: 1,
+    steerCancelled: 0,
+    steerCancelReasons: [],
+    steerProfile: { ackMode: 'confirmable', turnTopology: 'in-turn', cancelSupported: false },
+    steerMessageId: 'steer-m1',
+    steerTurnTrace: [],
+    steerTurnOrderProblems: [],
+    steerUnknownIds: [],
+    steerToolSeen: true,
+    steerBackgroundSeen: true,
+    lastStatus: 'idle',
+  };
+  const pass = (label, report) => {
+    assertScenarioOutcome(report.scenario ?? 'steer', report, process.cwd(), 'codex');
+    console.log(`  [PASS] ${label}`);
+  };
+  const reject = (label, report, pattern) => {
+    let message = '';
+    try {
+      assertScenarioOutcome(report.scenario ?? 'steer', report, process.cwd(), 'codex');
+    } catch (err) {
+      message = err instanceof Error ? err.message : String(err);
+    }
+    if (!pattern.test(message)) {
+      throw new Error(`[steer-gate-selftest] ${label} 未按预期拒绝：${message || '(未抛错)'}`);
+    }
+    console.log(`  [PASS] ${label}`);
+  };
+
+  pass('可确认 steer 正常确认 + idle 通过', base);
+  reject(
+    '可确认 steer 未收敛（无 confirmed / cancelled）',
+    { ...base, steerConfirmed: 0, steerCancelled: 0 },
+    /未收敛/,
+  );
+  reject('重复 steer.confirmed', { ...base, steerConfirmed: 2 }, /只允许一次确认/);
+  pass('引擎取消收敛（无 confirmed，有 cancelled）', {
+    ...base,
+    steerConfirmed: 0,
+    steerCancelled: 1,
+    steerCancelReasons: ['engine'],
+  });
+  reject(
+    '边界回显引擎伪造 steer.confirmed',
+    {
+      ...base,
+      steerProfile: { ackMode: 'boundary-emulated', turnTopology: 'in-turn', cancelSupported: false },
+    },
+    /不得伪造 steer\.confirmed/,
+  );
+  reject('收尾未回落 idle', { ...base, lastStatus: 'running' }, /未回落 session\.status=idle/);
+  reject(
+    '回合收尾顺序倒置',
+    { ...base, steerTurnOrderProblems: [{ turnId: 1, endedHighWater: 2 }] },
+    /相对顺序倒置/,
+  );
+  reject('收到未知 steer id', { ...base, steerUnknownIds: ['other'] }, /非本次注入 id/);
+  reject(
+    'steer-during-tool 缺少工具在跑证据',
+    { ...base, scenario: 'steer-during-tool', steerToolSeen: false },
+    /双轨证据缺失/,
+  );
+  reject(
+    'steer-with-background 缺少后台证据',
+    { ...base, scenario: 'steer-with-background', steerBackgroundSeen: false },
+    /双轨证据缺失/,
+  );
+  reject(
+    'steer-ack 用在边界回显引擎',
+    {
+      ...base,
+      scenario: 'steer-ack',
+      steerProfile: { ackMode: 'boundary-emulated', turnTopology: 'in-turn', cancelSupported: false },
+    },
+    /不得伪造 steer\.confirmed|只适用于可确认引擎/,
+  );
+  reject(
+    'steer-cancel 撤回成功但缺 reason=user 事件',
+    {
+      ...base,
+      scenario: 'steer-cancel',
+      steerProfile: { ackMode: 'confirmable', turnTopology: 'in-turn', cancelSupported: true },
+      steerCancelResult: 'cancelled',
+      steerConfirmed: 0,
+      steerCancelled: 1,
+      steerCancelReasons: ['engine'],
+    },
+    /未观察到 steer\.cancelled\(reason=user\)/,
+  );
+  pass('steer-cancel 撤回成功 + reason=user 通过', {
+    ...base,
+    scenario: 'steer-cancel',
+    steerProfile: { ackMode: 'confirmable', turnTopology: 'in-turn', cancelSupported: true },
+    steerCancelResult: 'cancelled',
+    steerConfirmed: 0,
+    steerCancelled: 1,
+    steerCancelReasons: ['user'],
+  });
+  console.log('engine-wire-recorder steer 门禁 selftest：全部正/反例通过');
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
@@ -672,6 +814,7 @@ async function main() {
     // 保留字面 --selftest 标记供 run-gates selftest 验证入口声明
     console.log('engine-wire-recorder selftest（仅合成帧，不触发真实 CLI）');
     const result = await runSelftest();
+    runSteerGateSelftest();
     console.log(`\n结果：${result.passed} passed, ${result.failed} failed`);
     return result.failed === 0 ? 0 : 1;
   }

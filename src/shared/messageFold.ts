@@ -67,15 +67,16 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
   const uuid = ctx?.uuid ?? (() => crypto.randomUUID());
   switch (event.type) {
     case 'turn.started': {
-      const owner = ctx?.dispatchOwner;
-      if (!owner) return messages;
-      const idx = messages.findIndex((m) => m.id === owner.messageId);
-      if (idx < 0) return messages;
-      const target = messages[idx]!;
-      if (target.kind !== 'user' || (target.turnId !== -1 && target.turnId !== 0)) return messages;
-      const next = messages.slice();
-      next[idx] = { ...target, turnId: event.turnId };
-      return next;
+      const ownerIds = ctx?.dispatchOwnerIds ?? (ctx?.dispatchOwner ? [ctx.dispatchOwner.messageId] : []);
+      if (ownerIds.length === 0) return messages;
+      const ids = new Set(ownerIds);
+      let changed = false;
+      const next = messages.map((message) => {
+        if (!ids.has(message.id) || message.kind !== 'user' || (message.turnId !== -1 && message.turnId !== 0)) return message;
+        changed = true;
+        return { ...message, turnId: event.turnId };
+      });
+      return changed ? next : messages;
     }
 
     case 'user.echo': {

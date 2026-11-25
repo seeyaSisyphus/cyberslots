@@ -77,6 +77,7 @@ import type {
 } from '@shared/ipc';
 import { type OutboxMutationResult, type SessionCreateRequest, type SessionRaceResultPatchRequest } from '@shared/ipc';
 import {
+  asSteerable,
   asSteerBoundaryNotifying,
   type FacetedEngineAdapter,
   type SteerCancelResult,
@@ -85,10 +86,12 @@ import { ChangeTracker } from './changeTracker';
 import { type MarkReadOptions } from './session/markReadPatch';
 import type { OutboxEnqueueInput, OutboxMoveDirection, OutboxStore } from '../outbox';
 import { CommandCausalityTracker, type CommandSettlement } from './session/commandCausality';
+import { compatAudit } from './compatAudit';
 import type { SessionQueueCoordinator } from './session/sessionQueueCoordinator';
 import type { TurnClock } from './session/turnClock';
 import type { SteerEchoTracker } from './session/steerEchoTracker';
 import { hasOpenToolCards as messagesHaveOpenToolCards, TurnOrdering } from './session/turnOrdering';
+import { SteerLifecycleCoordinator } from './session/steerLifecycleCoordinator';
 import type { ShadowGitGuard } from './session/shadowGitGuard';
 import type { BackgroundTaskRegistry } from './backgroundTaskRegistry';
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
@@ -306,7 +309,9 @@ export class SessionManager implements SessionPort {
   private readonly turnClock: TurnClock;
   private target: WebContents | undefined;
   private readonly changes = new ChangeTracker();
-  private readonly turnInvariants = new TurnInvariantMonitor();
+  private readonly turnInvariants = new TurnInvariantMonitor({
+    steerProfileOf: (_sessionId, engine) => resolvePluginProtocolProfile(engine)?.steer,
+  });
   private readonly flightRecorder = new FlightRecorder({
     userDataDir: () => this.userDataDir,
     getRecorder: (sessionId) => this.runtimeWireRecorders.get(sessionId),
@@ -316,6 +321,45 @@ export class SessionManager implements SessionPort {
     },
   });
   private readonly offProtocolIssue: () => void;
+  private readonly steerLifecycle = new SteerLifecycleCoordinator({
+    hasSession: (sessionId) => this.sessions.has(sessionId),
+    engineOf: (sessionId) => this.sessions.get(sessionId)?.meta.engine,
+    forward: (sessionId, event) => this.forward(sessionId, event),
+    recordAudit: (engine, kind, detail, raw) => compatAudit.record(engine, kind, detail, raw),
+    policyOf: (sessionId) => {
+      const session = this.sessions.get(sessionId);
+      const declared = session ? ENGINE_REGISTRY[session.meta.engine]?.protocolProfile?.steer : undefined;
+      const adapter = asSteerable(session?.adapter);
+      return {
+        ackMode: adapter
+          ? (adapter.steerConfirmable === true ? 'confirmable' : 'boundary-emulated')
+          : (declared?.ackMode ?? 'boundary-emulated'),
+        turnTopology: adapter?.steerTurnTopology ?? declared?.turnTopology ?? 'in-turn',
+        handoffTimeoutMs: adapter?.steerHandoffTimeoutMs ?? declared?.handoffTimeoutMs ?? 4_000,
+      };
+    },
+    adapterEpoch: (sessionId) => this.sessions.get(sessionId)?.adapterEpoch ?? 0,
+    observeHostEvent: (sessionId, event) =>
+      this.turnInvariants.observe(sessionId, this.sessions.get(sessionId)?.meta.engine, event),
+    onHandoffChanged: (sessionId, active) => this.queueCoordinator?.onSplitHandoffChanged(sessionId, active),
+    onSteerCancelled: (sessionId, messageId, reason) =>
+      this.queueCoordinator?.onSteerCancelled(sessionId, messageId, reason),
+    toolCallExists: (sessionId, toolCallId) =>
+      this.getMessages(sessionId).some((m) => m.kind === 'tool_call' && m.toolCallId === toolCallId),
+    hasOpenToolCards: (sessionId, turnId) => messagesHaveOpenToolCards(this.getMessages(sessionId), turnId),
+    hasStreamingTail: (sessionId, turnId, incomingType, incomingMessageId) => {
+      const last = this.getMessages(sessionId).at(-1);
+      if (!last || last.turnId !== turnId || (last.kind !== 'text' && last.kind !== 'thinking') || last.streaming !== true) return false;
+      if (
+        incomingMessageId !== undefined &&
+        last.messageId !== undefined &&
+        last.messageId !== incomingMessageId &&
+        ((incomingType === 'text.delta' && last.kind === 'text') || (incomingType === 'thinking.delta' && last.kind === 'thinking'))
+      ) return false;
+      return true;
+    },
+    log: (level, message, data) => log[level]('session', message, data),
+  });
   private readonly turnOrdering = new TurnOrdering({
     turnOpen: (sessionId) => this.turnOpen.has(sessionId),
     activeTurnId: (sessionId) => this.activeTurnIdForCancel(sessionId),
@@ -339,15 +383,9 @@ export class SessionManager implements SessionPort {
       }
       return true;
     },
-    forward: (sessionId, event) => this.forward(sessionId, event),
-    pendingConfirmableSteerIds: (sessionId) => this.steerEcho.pendingIds(sessionId),
-    cancelConfirmableSteer: (sessionId, messageId) => {
-      this.forward(sessionId, { type: 'steer.cancelled', messageId, reason: 'engine' });
-      this.cancelPendingSteerEcho(sessionId, messageId);
-    },
     onCancelQuiescenceTimeout: (sessionId, turnId, epoch) => this.retireCancelQuiescenceAdapter(sessionId, turnId, epoch),
     log: (level, message, data) => log[level]('session', message, data),
-  });
+  }, this.steerLifecycle);
   private shuttingDown = false;
   private static readonly DEFERRED_REALIZE_QUIET_MS = 1_500;
   private readonly steerEcho: SteerEchoTracker;
@@ -593,6 +631,7 @@ export class SessionManager implements SessionPort {
       turnInvariants: this.turnInvariants,
       flightRecorder: this.flightRecorder,
       turnOrdering: this.turnOrdering,
+      steerLifecycle: this.steerLifecycle,
       commandCausality: this.commandCausality,
       builtinMcpProviders: this.builtinMcpProviders,
       worktree: worktreeService,
@@ -633,7 +672,7 @@ export class SessionManager implements SessionPort {
       setBatchQueue: (q) => { this.batchQueue = q; },
       getBatchTimer: () => this.batchTimer,
       setBatchTimer: (t) => { this.batchTimer = t; },
-      hasSteerPending: (sessionId) => this.steerEcho.hasPending(sessionId),
+      hasSteerPending: (sessionId) => this.steerLifecycle.hasPending(sessionId),
       getOnEngineIdleForCliUpdate: () => this.onEngineIdleForCliUpdate,
       getPermissionInterceptor: () => this.permissionInterceptor,
       dispatchPermissionRoute: (requestId, optionId, note) => this.permissionRouter.dispatch(requestId, optionId, note),
@@ -705,7 +744,8 @@ export class SessionManager implements SessionPort {
       cancelBgNotice: (sessionId) => this.clearBgNoticeTimers(sessionId),
       announceGoalDone: (sessionId, objective, timeUsedSeconds) => this.announceGoalDone(sessionId, objective, timeUsedSeconds),
       flushPendingSteerEcho: (sessionId, messageId, turnId) => this.flushPendingSteerEcho(sessionId, messageId, turnId),
-      cancelPendingSteerEcho: (sessionId, messageId) => this.cancelPendingSteerEcho(sessionId, messageId),
+      cancelPendingSteerEcho: (sessionId, messageId, preserveLateConfirmation) =>
+        this.cancelPendingSteerEcho(sessionId, messageId, preserveLateConfirmation),
       replaySeedBudgetForSync: (sessionId) => this.replaySeedBudgetForSync(sessionId),
       replaySeedBudgetFor: (sessionId) => this.replaySeedBudgetFor(sessionId),
       queueSeedDocumentUpgrade: (sessionId, expectedSeed) => this.queueSeedDocumentUpgrade(sessionId, expectedSeed),
@@ -1205,7 +1245,9 @@ export class SessionManager implements SessionPort {
   /** 推进事件世代（与 `retireAdapter` 配对；摘引用与 bump 分开是为了让 rehome
    *  的 dispose 窗口内旧终态仍可见）。 */
   private bumpAdapterEpoch(s: LiveSession): number {
-    return this.runtimeLifecycle.bumpAdapterEpoch(s);
+    const epoch = this.runtimeLifecycle.bumpAdapterEpoch(s);
+    this.turnInvariants.noteSteerEpoch(s.meta.id, epoch);
+    return epoch;
   }
 
   /** 当前活跃或最近回合的 turnId（宿主注入 `tool.upsert` 归属用）。 */
@@ -1631,8 +1673,19 @@ export class SessionManager implements SessionPort {
     displayText?: string,
     selections?: ChatSelection[],
     dispatchSpec?: Parameters<SessionPromptCoordinator['steer']>[6],
+    commandId?: string,
   ): Promise<boolean> {
-    return this.promptCoordinator.steer(sessionId, text, attachments, messageId, displayText, selections, dispatchSpec);
+    const effectiveMessageId = messageId?.trim() ? messageId : this.nextId();
+    return this.promptCoordinator.steer(
+      sessionId,
+      text,
+      attachments,
+      effectiveMessageId,
+      displayText,
+      selections,
+      dispatchSpec,
+      commandId,
+    );
   }
 
   /** 撤回一条已被引擎受理、尚未消费的 steer（「引导中」撤回）。 */
@@ -1647,13 +1700,16 @@ export class SessionManager implements SessionPort {
     messageId: string,
     text: string,
     attachments?: string[],
+    selections?: ChatSelection[],
+    dispatchSpec?: Parameters<SessionPromptCoordinator['trackPendingSteerEcho']>[5],
+    commandId?: string,
   ): void {
-    this.promptCoordinator.trackPendingSteerEcho(sessionId, messageId, text, attachments);
+    this.promptCoordinator.trackPendingSteerEcho(sessionId, messageId, text, attachments, selections, dispatchSpec, commandId);
   }
 
   /** 取消登记（注入被拒/会话关闭）：不回显、只清定时器。 */
-  private cancelPendingSteerEcho(sessionId: string, messageId: string): void {
-    this.promptCoordinator.cancelPendingSteerEcho(sessionId, messageId);
+  private cancelPendingSteerEcho(sessionId: string, messageId: string, preserveLateConfirmation = false): void {
+    this.promptCoordinator.cancelPendingSteerEcho(sessionId, messageId, preserveLateConfirmation);
   }
 
   /** 真实 steer.confirmed 的回显出口。 */
@@ -1984,7 +2040,14 @@ export class SessionManager implements SessionPort {
   }
 
   readonly outbox: OutboxStore;
-  readonly commandCausality = new CommandCausalityTracker(() => this.nowMs(), () => this.nextId());
+  readonly commandCausality = new CommandCausalityTracker(
+    () => this.nowMs(),
+    () => this.nextId(),
+    (sessionId) => this.steerLifecycle.isAwaitingSplitTurnHandoff(sessionId),
+    (sessionId) => this.steerLifecycle.policyOf(sessionId),
+    (sessionId, turnId, commandId, reason) =>
+      this.steerLifecycle.hasPendingNextTurnClaim(sessionId, turnId, commandId, reason),
+  );
   private readonly queueCoordinator: SessionQueueCoordinator;
 
   /** 手机端在会话忙碌时排队（session.enqueue RPC）：折进渲染层同一 outbox FIFO */
@@ -2694,12 +2757,12 @@ export class SessionManager implements SessionPort {
     return this.promptCoordinator.steerCancelKey(sessionId, messageId);
   }
 
-  private forward(sessionId: string, event: EngineEvent): void {
-    this.eventRouter.forward(sessionId, event);
+  private forward(sessionId: string, event: EngineEvent): EngineEventEnvelope | undefined {
+    return this.eventRouter.forward(sessionId, event);
   }
 
-  /** 立即冲刷在途合批（不等 16ms 窗口到点）：用于「必须排在某个 IPC 之前」的 信封序场景。 */
-  private flushBatchNow(): void {
+  /** 立即冲刷在途合批（不等 16ms 窗口到点）：用于「必须排在某个 IPC / 远程订阅边界之前」的信封序场景。 */
+  flushBatchNow(): void {
     this.eventRouter.flushBatchNow();
   }
 

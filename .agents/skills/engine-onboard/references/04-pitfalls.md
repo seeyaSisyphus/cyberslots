@@ -2,7 +2,7 @@
 
 这些坑的共同点：**不报错、只是行为不对**。每接一个引擎都要主动问一遍，别等用户发现。
 
-## 一、13 类元坑（跨引擎反复出现，按危害排序）
+## 一、15 类元坑（跨引擎反复出现，按危害排序）
 
 ### 1. 静默吞错把「协议写错」伪装成「引擎不支持」★最贵
 `.catch(() => undefined)` / 空 catch 吞掉的是**降级路径本身**时，调用方会把失败读成
@@ -97,13 +97,26 @@ CLI 的版本）—— 这个是我自己写完复查时才堵上的（`settleBy
 修法：提取状态机先把**输入键**显式化（`cacheKey`），确认**缓存写入 / in-flight 去重 /
 作废判断三处同一个键**；配一条变异验证（去掉守卫那条测试必须红）。
 
+### 14. 后台非阻塞提问在 `turn.ended` 被裸取消，或与重放/重启混淆
+只按单一布尔或「回合一结束就清空全部挂起提问」处理审批/提问卡，会把后台非阻塞提问（如 Kimi `AskUserQuestion{background:true}`）在正常 `turn.ended` 时误杀，或在服务端重放旧 pending 时复活已答卡（tombstone 冲突）。
+
+修法：交互生命周期统一走 `@shared/interactionPolicy` 二维模型（`blocking` / `persistence: 'turn' | 'session'` / `reopen`）与 K6 `pipeline.question`；跨回合存活的会话卡仅在作答、中止、上下文丢失或进程重建时收口；取消哨兵唯一引用 `CANCELLED_INTERACTION_OPTION_ID`（受 `engine:lifecycle:guard` 规则 10/11 强制）。
+
+### 15. Steer 跨回合交接丢因果、无确认回显插在旧统计行前、或被并发后台回合提前误结算
+引导输入横跨「协议确认（K8）↔ 宿主回显与队列因果（`SteerLifecycleCoordinator` / `commandCausality`）↔ 双端折叠」三层：
+- 无 `steer.confirmed` 的 `boundary-emulated` 引擎（omp/pi）在回合末无新输出时若仍按旧 `turnId` 回显，气泡会插进旧回合 `turn_end` 统计行上方；
+- `turn-splitting` / `hybrid` 引擎（kimi/claude/opencode）若按 `in-turn` 在 `turn.ended` 直接取消在途 steer，或跨回合 `turnId <= 0` 未把 `commandId` 透传给下一回合 `DispatchOwner`，都会导致引导丢失或并发后台回合收尾提前把待认领的 `steered` 命令误结算；
+- 非用户自发回合（`background` / `compaction` / `goal` / `subagent` / `continuation`）若在 `turn.started` 抢先绑定 `commandCausality`，会劫持用户排队指令的因果归属。
+
+修法：在插件 `protocolProfile.steer` 声明 `ackMode` / `turnTopology` / `cancelSupported`；`confirmable` 引擎唯一经 `pipeline.steer.*` 维护台账与撤回竞态（规则 13/14）；宿主与双端统一消费 `@shared/steerPolicy`（R1/R2 守卫），非用户自发回合以 `canClaimDispatchOwnerOnTurnStart` 守卫，严禁各适配器/端内再手写第二套 steer 判定。
+
 ## 二、逐引擎坑索引（接入同类引擎时先读对应行）
 
 | 引擎 | 该引擎最该先读的坑 |
 |---|---|
-| **claude** | stdin 交错污染（并发 `setGoal` 两条 user 消息都落进 stdin → 用「预留写权」互斥）；旧版 CLI 对未知 `--effort` 档**抛错导致进程起不来**（启动旗标恒钳保守档 + 运行期热切）；v2 task 系统给**任何跑得够久的工具调用**都发后台任务通知（实测 144 条假公告）；`--forward-subagent-text` 下 delta 与完整块双通道（见过 delta 就跳过完整块） |
+| **claude** | stdin 交错污染（并发 `setGoal` 两条 user 消息都落进 stdin → 用「预留写权」互斥）；旧版 CLI 对未知 `--effort` 档**抛错导致进程起不来**（启动旗标恒钳保守档 + 运行期热切）；v2 task 系统给**任何跑得够久的工具调用**都发后台任务通知（实测 144 条假公告）；`--forward-subagent-text` 下 delta 与完整块双通道（见过 delta 就跳过完整块）；回合间连续多条 steer 需按 `user_message_uuids` 集合精确扣减（防盲计数器残留把后续自发续跑误标为 `user`） |
 | **codex** | 协议里三套命名法并存（`thread/start` 用 kebab-case、`settings/update` 用 camelCase、`collaborationMode.settings` 用 snake_case）—— 混用**不报错只是没同步**；`thread/start` 不落 rollout → 零轮次会话 `resume` 必失败（应无条件静默）；`turn/steer` 的请求字段名与回程 item 字段名**不同名**且零测试覆盖 |
-| **kimi**（KAP） | 引擎回声恒为初始档 → **客户端权威档必须与回声分离**（顺从回声会被持久化覆盖，重启后永远 manual —— 出过 25 分钟「Waiting for approval」事故）;`task.*` 与 `background.task.*` 是同一生命周期的**双拼写广播**（只许计一种，否则计数翻倍）;HTTP body 有 1MiB 硬上限（需配额制 + 转上传 + 正文 spill 落盘） |
+| **kimi**（KAP） | 引擎回声恒为初始档 → **客户端权威档必须与回声分离**（顺从回声会被持久化覆盖，重启后永远 manual —— 出过 25 分钟「Waiting for approval」事故）;`task.*` 与 `background.task.*` 是同一生命周期的**双拼写广播**（只许计一种，否则计数翻倍）;HTTP body 有 1MiB 硬上限（需配额制 + 转上传 + 正文 spill 落盘）;原生 `steerAck` 走主 agent transcript `item.ended(user_message)` 的 `prompt_ids` + `placement`（`hybrid` 拓扑：`steer` 同回合 / `opener` 切回合），后台提问（`background:true`）须跨 `turn.ended` 存活 |
 | **opencode** | **回合成败唯一由 SSE `session.idle` 决定**，HTTP 响应只是错误通道（长回合末尾的静默收尾期曾被误判断连 → 78/78 假报错）;`--port 0` 的语义是「优先抢 4096」，会与用户自跑实例抢端口;hub 严格按 `sessionID` 分发 → 子会话事件**父 listener 收不到**（转录恒空的直接根因）;part 是**全量快照**不是增量 |
 | **omp** | `--add-dir` 决定 shell 工作目录（不传则命令落到 CLI scratch）;`rawInput.name` **不是工具名**而是子代理实例名;`<task-result>` 的匹配键是 `id`（agentId）不是角色名（同批同角色会撞同一槽位，结果丢一半）;空闲期**事件黑洞**（无开放 promptTurn 时引擎不发射任何事件，唯一信号是 `session_busy`）;异步后台子代理呈两回合自发续跑（`spontaneous-two-turn`） |
 | **dsh** | 语义 id ↔ cwd 焊死且无释放端点（换目录必报 conflict）;实时正文在**持久事件移除后**改走进程内帧（无 seq、不落盘）;重连快照必须**首次不回放、重连才补档**;卡面标题退化成解释器名（需专用解包器）;受保护 `system/message` 头缺失会致日志永久 corrupt（契约 461） |

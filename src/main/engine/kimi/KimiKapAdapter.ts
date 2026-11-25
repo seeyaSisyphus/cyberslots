@@ -40,6 +40,7 @@ import type {
   SessionLifecycleFacet,
   Steerable,
   SteerBoundaryNotifying,
+  SubagentInspectable,
   Swarmable,
   TelemetryReadable,
   Towerable,
@@ -97,10 +98,8 @@ import {
 import { decideModeSync } from './kapCommon';
 import { mapTaskTerminal } from './kapSubagentPolicy';
 import { displaySummary, displayViewCore, type KapToolView } from './kapToolView';
-import {
-  engineTurnOrdinal,
-  KapTranscriptIngress,
-} from './kapTranscriptIngress';
+import { TERMINAL_TASK_STATES } from './kapTranscriptHelpers';
+import { engineTurnOrdinal, KapTranscriptIngress } from './kapTranscriptIngress';
 import { KapTranscriptStore } from './kapTranscriptStore';
 import type { KapServerMeta, KapWireProfile } from './kapWireProtocol';
 import {
@@ -118,7 +117,6 @@ import { KapEventStream, type ActivePrompt, type KapBackgroundTurn } from './kap
 import { KapWsClient } from './kapWsClient';
 
 type Json = Record<string, unknown>;
-
 
 const OCCUPIED_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
 
@@ -208,11 +206,17 @@ export class KimiKapAdapter
     SteerBoundaryNotifying,
     DocumentCapable,
     Goalable,
+    SubagentInspectable,
     Swarmable,
     Towerable,
     TelemetryReadable,
     DialectCensusAware
 {
+  readonly steerConfirmable = true;
+  readonly steerTurnTopology = 'hybrid' as const;
+  readonly steerHandoffTimeoutMs = 4_000;
+  readonly supportsLiveGoalEdit = true;
+
   /** KAP 协议层：非图片附件统一走 POST /files 上传 + {type:'file'} 原生
    *  附件块，PDF/Word/Excel 由服务端/模型决定如何消费，客户端不再重复抽文本。 */
   readonly nativeDocumentExtensions: ReadonlySet<string> = new Set(['.pdf', '.doc', '.docx', '.xls', '.xlsx']);
@@ -226,6 +230,7 @@ export class KimiKapAdapter
   private readonly eventStream: KapEventStream;
   private readonly wsClient: KapWsClient;
   private steerBoundaryListener: (() => void) | undefined;
+  private readonly userSteerPromptIds = new Set<string>();
   private sessionId = '';
   private readonly turnSettlement: TurnSettlementController;
   private disposed = false;
@@ -452,6 +457,8 @@ export class KimiKapAdapter
       log: leafLog,
       bindTranscriptTurn: (agentId, wireTurnId, promptId, turnOrdinal) =>
         this.bindTranscriptTurn(agentId, wireTurnId, promptId, turnOrdinal),
+      consumeSteerPrompt: (agentId, localTurn, promptIds, placement) =>
+        this.consumeSteerPrompt(agentId, localTurn, promptIds, placement),
       attachedAt: () => this.attachedAt,
       requestResync: (agentId, reason) => {
         void this.transcriptCatchup.run(agentId, reason);
@@ -540,6 +547,11 @@ export class KimiKapAdapter
           if (Number.isFinite(n)) this.turnSettlement.syncNextTurnId(n);
         },
         getActive: () => this.active,
+        clearActive: (active) => {
+          if (this.active === active) this.active = undefined;
+        },
+        cancelPendingSteersOnTurnEnd: (localTurn, stopReason) =>
+          this.cancelPendingSteersOnTurnEnd(localTurn, stopReason),
         getBgTurns: () => [...this.bgTurns.values()],
         setBgTurn: (turn) => {
           this.bgTurns.set(turn.localTurn, { ...turn });
@@ -596,6 +608,7 @@ export class KimiKapAdapter
         onContextFrame: (frame) => this.syncUsageContext({ source: 'context-frame', frame }),
         onSessionTerminated: (archived) => this.onSessionTerminatedByEngine(archived),
         onGenerationChanged: () => {
+          this.cancelAllPendingSteers();
           this.transcriptIngress.resetAll();
           this.interactionIngress.resetAll();
           this.questions.clear();
@@ -608,7 +621,7 @@ export class KimiKapAdapter
           this.subagentEvents.cancelOpenSubagentCards();
           this.subagentEvents.pendingTaskFrames.clear();
           this.subagentEvents.agentCallNames.clear();
-          this.kernel.advanceEpoch();
+          this.pipeline.advanceEpoch();
         },
         onWsClosed: () => {
           this.subagentEvents.bg.suspendPendingTtl();
@@ -789,6 +802,7 @@ export class KimiKapAdapter
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.userSteerPromptIds.clear();
     this.answeredInteractions.clear();
     this.reconcileTriggered.clear();
     this.reconcileNeeded.clear();
@@ -804,7 +818,9 @@ export class KimiKapAdapter
     // 契约 202「禁止半迁移」：先结算活跃 prompt 回合再 dispose kernel（否则 dispose
     // 会先置 disposed=true，导致 prompt continuation 的 turn.ended 被吞）。
     if (this.active) {
-      const { localTurn, promptId: rawPromptId, enginePromptId, startedAt, resolve } = this.active;
+      const active = this.active;
+      const { localTurn, promptId: rawPromptId, enginePromptId, startedAt, resolve } = active;
+      active.endedEmitted = true;
       this.active = undefined;
       this.emitActivePromptEnded(localTurn, 'cancelled', startedAt);
       resolve('cancelled');
@@ -904,6 +920,7 @@ export class KimiKapAdapter
       origin: 'user',
     });
     const started = Date.now();
+    let promptActive: ActivePrompt | undefined;
     // 先占 active 槽再提交 — WS 的 turn.started 可能跑赢 HTTP 响应，
     // 不先占位会被误认为引擎自发回合（bgTurn）导致双回合错乱。
     const done = new Promise<string>((resolve) => {
@@ -915,6 +932,7 @@ export class KimiKapAdapter
           resolve(reason);
         },
       };
+      promptActive = active;
       this.active = active;
       this.turnWatchdog.arm();
     });
@@ -938,7 +956,10 @@ export class KimiKapAdapter
 
       const reason = await done;
       promptStopReason = mapStopReason(reason);
-      this.emitActivePromptEnded(localTurn, reason, started);
+      if (promptActive && promptActive.endedEmitted !== true) {
+        promptActive.endedEmitted = true;
+        this.emitActivePromptEnded(localTurn, reason, started);
+      }
     } catch (err) {
       promptStopReason = 'error';
       this.emitApiError(err, localTurn);
@@ -956,13 +977,13 @@ export class KimiKapAdapter
     } finally {
       clearInterval(watchdog);
       this.turnWatchdog.disarm();
-      this.active = undefined;
+      if (this.active === promptActive) this.active = undefined;
       // 回合终态出口统一走 pipeline：正常 end_turn/background 只收口回合级前台卡，
       // 后台会话级提问跨回合存活；取消/错误全清。宿主只补 tombstone。
       this.finalizeQuestionsOnTurnEnd(promptStopReason, localTurn);
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
-      if (!this.disposed && !this.bgTurn && this.compactTurn === undefined && !this.terminatedByEngine) {
+      if (!this.disposed && !this.active && !this.bgTurn && this.compactTurn === undefined && !this.terminatedByEngine) {
         this.kernel.setStatus('idle');
       }
     }
@@ -1162,7 +1183,8 @@ export class KimiKapAdapter
   }
 
   /** Native mid-turn steer：排队 prompt + prompts:steer 并入活跃回合。 */
-  async steer(text: string, attachments?: string[]): Promise<boolean> {
+  async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
+    const acceptedTurnId = this.active?.localTurn ?? this.bgTurn?.localTurn ?? 0;
     if (!this.active && !this.bgTurn) return false;
     const submitted = await this.api<Json>('POST', `/sessions/${this.sessionId}/prompts`, {
       // 与 prompt 共用附件装配：图片 base64 内联、文件上传拿 file_id，
@@ -1170,6 +1192,7 @@ export class KimiKapAdapter
       content: await this.buildContent(text, attachments),
     });
     const promptId = String(submitted.prompt_id ?? '');
+    if (promptId) this.registerPendingSteer(promptId, messageId, acceptedTurnId);
     // promptId 缺失属于异常响应：prompt 已入队、会自成一回合，消息不丢，
     // 不能再拼 [''] 调 steer（服务端必 400）。
     if (String(submitted.status ?? '') === 'queued') {
@@ -1183,6 +1206,58 @@ export class KimiKapAdapter
       }
     }
     return true;
+  }
+
+  private registerPendingSteer(promptId: string, messageId: string | undefined, acceptedTurnId: number): void {
+    if (this.userSteerPromptIds.size >= 64) {
+      const oldest = this.userSteerPromptIds.values().next().value as string | undefined;
+      if (oldest) this.userSteerPromptIds.delete(oldest);
+    }
+    this.userSteerPromptIds.add(promptId);
+    if (messageId) this.pipeline.steer.registerPending({ messageId, turnId: acceptedTurnId, externalKey: promptId });
+  }
+
+  private cancelPendingSteer(promptId: string): void {
+    this.userSteerPromptIds.delete(promptId);
+    this.pipeline.steer.cancelByEngine(promptId, { allowLateConfirm: true });
+  }
+
+  private cancelAllPendingSteers(): void {
+    this.userSteerPromptIds.clear();
+    this.pipeline.steer.cancelAllByEngine({ allowLateConfirm: true });
+  }
+
+  private cancelPendingSteersOnTurnEnd(localTurn: number, stopReason: string): void {
+    if (stopReason === 'end_turn' || stopReason === 'background') return;
+    for (const pending of this.pipeline.steer.pendingViews()) {
+      if (pending.turnId === localTurn) this.cancelPendingSteer(pending.externalKey ?? pending.messageId);
+    }
+  }
+
+  private consumeSteerPrompt(
+    agentId: string,
+    localTurn: number,
+    promptIds: readonly string[],
+    placement: 'opener' | 'steer',
+  ): void {
+    if (agentId !== KAP_MAIN_AGENT_ID) return;
+    for (const promptId of promptIds) {
+      const userDriven = this.userSteerPromptIds.delete(promptId);
+      if (placement === 'opener' && userDriven) {
+        const continuation = this.bgTurns.get(localTurn) ??
+          [...this.bgTurns.values()].find((turn) => turn.localTurn === localTurn);
+        if (continuation) continuation.steerContinuation = true;
+      }
+      const outcome = this.pipeline.steer.confirm(promptId, localTurn);
+      if (outcome.status === 'confirmed' || outcome.status === 'late-confirmed') {
+        log.info('engine.kimi', 'steer consumption confirmed', {
+          sessionId: this.sessionId,
+          messageId: outcome.messageId,
+          turnId: outcome.turnId,
+          placement,
+        });
+      }
+    }
   }
 
   setSteerBoundaryListener(listener?: () => void): void {
@@ -1336,29 +1411,116 @@ export class KimiKapAdapter
   // goal driver 自动续跑），写路径 = profile agent_config 的 goal_objective /
   // goal_control，状态只走 WS `goal` 帧（KAP 1.0 已下线 REST `GET /sessions/{id}/goal`）。
 
+  /** WS `task.stop` 单独取消一个运行中子代理，不打断主回合（契约 343）。 */
+  async cancelSubagent(subagentId: string): Promise<boolean> {
+    const id = subagentId.trim();
+    if (!id || this.disposed || this.terminatedByEngine || !this.sessionId) return false;
+    const target = this.transcriptIngress.findTaskBySubagentId(id);
+    if (!target || TERMINAL_TASK_STATES.has(target.state)) return false;
+    const res = await this.wsClient.sendControlRequest({
+      type: 'task.stop',
+      session_id: this.sessionId,
+      agent_id: target.ownerAgentId,
+      task_id: target.taskId,
+    });
+    if (res.code === 40401 || res.code === 40406) return false;
+    if (res.code !== 0) {
+      throw new KapApiError(
+        res.code,
+        typeof res.msg === 'string' && res.msg ? res.msg : 'task.stop failed',
+        'WS',
+        'task.stop',
+        400,
+        res.request_id,
+      );
+    }
+    const task = kapRecord(res.task);
+    const outcome = typeof task?.outcome === 'string' ? task.outcome : '';
+    if (
+      task?.status === 'ended' &&
+      (outcome === 'completed' || outcome === 'failed' || outcome === 'timed_out' || outcome === 'lost')
+    ) {
+      return false;
+    }
+    return true;
+  }
+
   async setGoal(objective: string): Promise<void> {
     // 同一次 profile 更新里带上 model — applyAgentConfig 先 setModel 再
-    // createGoal，保证 goal driver 启动初始续跑回合时 profile 已绑模型
-    // （否则引擎自发回合「Model not set」，goal 建了却不跑）。
+    // createGoal/editGoalObjective，保证 goal driver 启动续跑回合时已绑模型。
     const busy = !!(this.active || this.bgTurn || this.compactTurn);
-    // 已有 goal 时 profile 面无 replace（40913 GOAL_ALREADY_EXISTS，实测）
-    // —— 先 cancel 再建（对齐 codex clear+set）。但 busy 时 cancel 会连坐
-    // 取消在跑回合（kimi cancelGoal 停 live turn），编辑先拦下。
     const hasExistingGoal = this.lastGoal !== null;
+    const existingStatus = this.lastGoalStatus;
     const existingObjective = this.lastGoal ? this.lastGoal.objective : '';
-    if (hasExistingGoal) {
-      if (busy) {
-        throw new Error(L('已有进行中的 Goal，请先停止当前回合再改目标', 'A goal is already running — stop the current turn before changing it'));
+    const modelCfg: Json = this.curModel ? { model: this.curModel } : {};
+
+    if (hasExistingGoal && existingStatus !== 'complete') {
+      try {
+        await this.api('POST', `/sessions/${this.sessionId}/profile`, {
+          agent_config: { goal_control: 'edit', goal_objective: objective, ...modelCfg },
+        });
+        if (!busy) {
+          if (existingStatus === 'paused' || existingStatus === 'blocked') {
+            await this.controlGoal('resume');
+          } else {
+            await this.prompt(objective);
+          }
+        }
+        return;
+      } catch (err) {
+        if (isKapApiError(err) && err.code === 40914) {
+          this.lastGoal = null;
+          this.lastGoalStatus = undefined;
+        } else if (isKapApiError(err) && err.code === 40915) {
+          if (busy) {
+            throw new Error(
+              L(
+                '当前 Goal 已完成，请先等待当前回合结束后再设新目标',
+                'The current goal is complete — wait for the current turn to finish before setting a new goal',
+              ),
+            );
+          }
+          await this.replaceCompletedGoal(objective, existingObjective, modelCfg);
+          await this.prompt(objective);
+          return;
+        } else {
+          throw err;
+        }
       }
-      await this.api('POST', `/sessions/${this.sessionId}/profile`, { agent_config: { goal_control: 'cancel' } });
+    } else if (hasExistingGoal) {
+      if (busy) {
+        throw new Error(
+          L(
+            '当前 Goal 已完成，请先等待当前回合结束后再设新目标',
+            'The current goal is complete — wait for the current turn to finish before setting a new goal',
+          ),
+        );
+      }
+      await this.replaceCompletedGoal(objective, existingObjective, modelCfg);
+      await this.prompt(objective);
+      return;
     }
-    const cfg: Json = { goal_objective: objective };
-    if (this.curModel) cfg.model = this.curModel;
+
+    await this.api('POST', `/sessions/${this.sessionId}/profile`, {
+      agent_config: { goal_objective: objective, ...modelCfg },
+    });
+    // GoalBar 靠 WS `goal` 帧点亮（KAP 1.0 不再有 REST 快照可拉），不在此伪造事件。
+    // kimi 的 createGoal 自身不起回合——建 goal 后把 objective 当普通 prompt 发出做 starter turn。
+    if (!busy) await this.prompt(objective);
+  }
+
+  private async replaceCompletedGoal(
+    objective: string,
+    existingObjective: string,
+    modelCfg: Json,
+  ): Promise<void> {
+    await this.api('POST', `/sessions/${this.sessionId}/profile`, { agent_config: { goal_control: 'cancel' } });
     try {
-      await this.api('POST', `/sessions/${this.sessionId}/profile`, { agent_config: cfg });
+      await this.api('POST', `/sessions/${this.sessionId}/profile`, {
+        agent_config: { goal_objective: objective, ...modelCfg },
+      });
     } catch (err) {
-      // create 失败但旧 goal 已被 cancel —— 尽力恢复原目标（计数归零也好过
-      // 「UI 回滚显示旧 goal、引擎实际已没有」的脱钩），恢复不成只能认。
+      // create 失败但旧 goal 已被 cancel —— 尽力恢复原目标，防 UI 与引擎脱钩。
       if (existingObjective) {
         await this.api('POST', `/sessions/${this.sessionId}/profile`, {
           agent_config: { goal_objective: existingObjective },
@@ -1366,12 +1528,6 @@ export class KimiKapAdapter
       }
       throw err;
     }
-    // GoalBar 靠 WS `goal` 帧点亮（KAP 1.0 不再有 REST 快照可拉），不在此伪造事件。
-    // kimi 的 createGoal 自身不起回合（实测：设完会话一直 idle）——官方
-    // kimi-web 建 goal 后把 objective 当普通 prompt 发出做 starter turn
-    // （handleTurnLaunched 认领为 goal 驱动回合，之后 driver 自动续跑）。
-    // busy 时不发：在跑回合已被认领，结束自会续跑。
-    if (!busy) await this.prompt(objective);
   }
 
   async controlGoal(action: GoalControlAction): Promise<void> {
@@ -2048,6 +2204,10 @@ export class KimiKapAdapter
   }
 
   private onEvent(type: string, p: Json): void {
+    if (type === 'prompt.aborted') {
+      const promptId = String(p.promptId ?? '');
+      if (promptId) this.cancelPendingSteer(promptId);
+    }
     this.eventStream.onEvent(type, p);
   }
 

@@ -21,7 +21,6 @@ import { shellCommandTitle } from '@shared/shellCommand';
 import { normalizeSkillProposals } from '@shared/skillProposal';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 
-import type { SteerCancelResult } from '../EngineAdapter';
 import type { ResolvedProtocolProfile } from '../ir';
 import type { SubagentStream } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
@@ -56,9 +55,6 @@ export const MAX_TOOL_SUMMARIES = 64;
 
 /** 待接续结果的兜底保鲜期：后台任务终态（task_notification）后 CLI 应自起注入回合认领。 */
 export const BG_PENDING_TIMEOUT_MS = 30_000;
-
-/** 待确认 steer 台账的上界（防引擎既不消费也不发终态时无界增长）。 */
-export const MAX_PENDING_STEER_UUIDS = 64;
 
 /** `cancel_async_message` 的 control_response 等待上限：超时按 `unknown` 收口。 */
 export const STEER_CANCEL_RESPONSE_TIMEOUT_MS = 3_000;
@@ -217,17 +213,6 @@ export interface PendingQuestionFlow {
   answers: Record<string, string>;
   uiId: string;
   turnId: number;
-}
-
-/** 一条在途的「撤回引导」请求（`cancel_async_message`）。 */
-export interface PendingSteerCancel {
-  messageId: string;
-  uuid: string;
-  requestId: string;
-  resolve: (result: SteerCancelResult) => void;
-  promise: Promise<SteerCancelResult>;
-  timer: NodeJS.Timeout | undefined;
-  phase: 'response' | 'lifecycle';
 }
 
 /** 子代理（Task 工具）卡状态。 */

@@ -37,8 +37,17 @@
  *      与读取比较（===/!==/switch/includes/has）；异地同名定义与其余写口一律红。测试文件不算生产。
  *  12. **零容忍（G6 解码入口单点）**：引擎目录内禁止 `kernel / turnKernel.applyDecodeResult(...)`；
  *      解码结果只经 `pipeline.applyDecodeResult(...)` 或注入的 `host.applyDecodeResult(...)` 消费。
+ *  13. **零容忍（G6 K8 装配点）**：`src/main/engine/**` 全域禁止 `new SteerKernelController(...)`；
+ *      唯一装配点 `ir/engineSessionPipeline.ts`；`host.steerKernel ?? new …`（生产注入 + 单测兜底）
+ *      不算孤立台账。Adapter 不得裸拼 `{ type: 'steer.confirmed' }`（零容忍），canonical
+ *      `kind:` 直投 / `applyIntent` 在 K8 迁移期按基线棘轮，只减不增。
+ *  14. **confirmable 接线（G6）**：插件 `steer.ackMode === 'confirmable'` 的引擎目录必须出现
+ *      `pipeline.steer.*`（registerPending/confirm/beginCancel/settleCancel/cancelByEngine/forget/
+ *      onTurnEnded）；存量未接线按 `<engine>/` 基线键盘冻结，只减不增，新 confirmable 引擎未接线即红。
+ *      `steer.ackMode` 只从插件顶层显式对象字面量静态求值；含未知 spread 或非字面量即 fail-closed。
  * 明示局限（避免「结构上做不到」的过度宣称）：变量/简写/spread 传入终态、别名
  * import 包装不在静态判据内；它们由 G6 的后续棘轮或 code review 兜底。
+ * steer 的 `versionOverrides[].patch.steer` 目前不参与静态求值（现存插件均在顶层声明）。
  *
  * 扫描面：`src/main/engine/<engine>/`（含 *Adapter.ts 的目录）下所有 `.ts`，
  * 排除 `*.test.ts` / `*.spec.ts` / `fixtures/`。必须包含引擎内 helper
@@ -153,6 +162,9 @@ function listEngineDirs(root) {
 }
 
 const KERNEL_MODES = new Set(['legacy', 'shadow', 'authoritative']);
+/** confirmable 引擎必须把确认/撤回接到 K8（pipeline.steer）；只认公开台账方法。 */
+const STEER_WIRING_RE =
+  /\.steer(?:Kernel)?\.(?:registerPending|confirm|beginCancel|settleCancel|cancelByEngine|forget|onTurnEnded)\b|pipeline\.steer\b/;
 
 function pluginShapeError(file, reason) {
   return new Error(
@@ -201,6 +213,62 @@ function loadQuestionAuthoritativeEngines(root) {
     }
     const mode = questionModeOfKernels(kernelsProp.initializer, `plugins/${file}`);
     result.set(engineId, mode === 'authoritative');
+  }
+  return result;
+}
+
+/** 从各插件源码解析 `steer.ackMode`（G6 confirmable 引擎接线的静态真值）。 */
+function loadSteerAckModes(root) {
+  const pluginsDir = join(root, 'src', 'main', 'engine', 'plugins');
+  const result = new Map();
+  let files;
+  try {
+    files = readdirSync(pluginsDir).filter((file) => file.endsWith('.plugin.ts'));
+  } catch {
+    throw new Error(
+      `[engine-lifecycle-guard] 无法读取 ${toPosix(relative(root, pluginsDir)) || pluginsDir}：steer 画像不可判定（fail-closed）`,
+    );
+  }
+  const allowed = new Set(['confirmable', 'boundary-emulated', 'unsupported']);
+  for (const file of files) {
+    const engineId = file.slice(0, -'.plugin.ts'.length);
+    const text = readFileSync(join(pluginsDir, file), 'utf8');
+    const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+    const profileObject = findProtocolProfileObject(source);
+    if (profileObject === undefined) {
+      throw pluginShapeError(`plugins/${file}`, '未找到 defineProtocolProfile({...}) 或含 kernels 的顶层对象字面量');
+    }
+    const steerProp = findProperty(profileObject, 'steer');
+    if (steerProp === undefined) {
+      if (profileObject.properties.some((prop) => ts.isSpreadAssignment(prop))) {
+        throw pluginShapeError(
+          `plugins/${file}`,
+          'profile 含未知 spread 且没有显式 steer，无法静态判定 steer.ackMode',
+        );
+      }
+      result.set(engineId, 'unsupported');
+      continue;
+    }
+    const steerObject = unwrap(steerProp.initializer);
+    if (!ts.isObjectLiteralExpression(steerObject)) {
+      throw pluginShapeError(`plugins/${file}`, 'steer 不是可静态求值的对象字面量');
+    }
+    const ackProp = findProperty(steerObject, 'ackMode');
+    if (ackProp === undefined) {
+      if (steerObject.properties.some((prop) => ts.isSpreadAssignment(prop))) {
+        throw pluginShapeError(
+          `plugins/${file}`,
+          'steer 对象含 spread 且没有显式 ackMode，无法静态判定',
+        );
+      }
+      result.set(engineId, 'unsupported');
+      continue;
+    }
+    const ack = stringValue(ackProp.initializer);
+    if (ack === undefined || !allowed.has(ack)) {
+      throw pluginShapeError(`plugins/${file}`, `steer.ackMode 不是合法的静态字面量（${String(ack)}）`);
+    }
+    result.set(engineId, ack);
   }
   return result;
 }
@@ -452,6 +520,16 @@ function isPipelineFile(relPath) {
   return toPosix(relPath) === 'src/main/engine/ir/engineSessionPipeline.ts';
 }
 
+/** `host.steerKernel ?? new SteerKernelController(...)`：生产注入 + 单测兜底，不是孤立台账。 */
+function isInjectedSteerFallback(node) {
+  const parent = node.parent;
+  if (parent === undefined || !ts.isBinaryExpression(parent)) return false;
+  if (parent.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken) return false;
+  if (parent.right !== node) return false;
+  const left = unwrap(parent.left);
+  return ts.isPropertyAccessExpression(left) && left.name.text === 'steerKernel';
+}
+
 function collectCtorAliases(source) {
   const aliases = new Map();
   for (const statement of source.statements) {
@@ -460,7 +538,11 @@ function collectCtorAliases(source) {
     if (bindings === undefined || !ts.isNamedImports(bindings)) continue;
     for (const element of bindings.elements) {
       const imported = (element.propertyName ?? element.name).text;
-      if (imported === 'QuestionKernelController' || imported === 'QuestionFlowController') {
+      if (
+        imported === 'QuestionKernelController' ||
+        imported === 'QuestionFlowController' ||
+        imported === 'SteerKernelController'
+      ) {
         aliases.set(element.name.text, imported);
       }
     }
@@ -599,6 +681,16 @@ export function scanK6Source(filePath, text, relPath = toPosix(filePath)) {
             text: normalizeSource(node.getText(source)),
           });
         }
+      } else if (ctor === 'SteerKernelController') {
+        // K8 唯一装配点同样是 ir/engineSessionPipeline.ts；`host.steerKernel ?? new …`
+        // 是「生产注入 + 单测兜底」形态，不算孤立台账。
+        if (!isPipelineFile(relPath) && !isInjectedSteerFallback(node)) {
+          violations.push({
+            kind: 'steer-local-kernel',
+            line: lineOf(source, node.getStart(source)),
+            text: normalizeSource(node.getText(source)),
+          });
+        }
       } else if (ctor === 'QuestionFlowController') {
         const first = node.arguments?.[0];
         const state =
@@ -623,6 +715,64 @@ export function scanK6Source(filePath, text, relPath = toPosix(filePath)) {
 function propName(node) {
   if (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node)) return node.text;
   return undefined;
+}
+
+/**
+ * G6 steer 单点写口：adapters 不得自己拼 `steer.confirmed` / `steer.cancelled`。
+ *
+ *   · `steer-raw-event`（零容忍）：EngineEvent 形状的 `type:` 字面量；
+ *   · `steer-direct-emit`（棘轮）：canonical frame 的 `kind:` 字面量或
+ *     `applyIntent/emitFrame/ingest` 直投 —— 存量适配器在 K8 迁移前先冻结，只减不增。
+ *
+ * 方言/解码文件按设计把 wire 映射成 canonical frame（`kind:`），不算旁路；宿主
+ * 合成事件（session/steerLifecycleCoordinator）不在引擎目录扫描面内。
+ */
+export function scanSteerEmitSource(filePath, text) {
+  if (isDialectFile(filePath)) return [];
+  const source = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, true);
+  const violations = [];
+  const steerKind = (node) => {
+    const cur = unwrap(node);
+    if (!ts.isObjectLiteralExpression(cur)) return undefined;
+    for (const name of ['type', 'kind']) {
+      const prop = findProperty(cur, name);
+      if (prop === undefined) continue;
+      const value = stringValue(prop.initializer);
+      if (value === 'steer.confirmed' || value === 'steer.cancelled') {
+        return { name, value };
+      }
+    }
+    return undefined;
+  };
+  const visit = (node) => {
+    if (ts.isObjectLiteralExpression(node)) {
+      const hit = steerKind(node);
+      if (hit !== undefined) {
+        violations.push({
+          kind: hit.name === 'type' ? 'steer-raw-event' : 'steer-direct-emit',
+          line: lineOf(source, node.getStart(source)),
+          text: normalizeSource(node.getText(source)),
+        });
+      }
+    }
+    if (ts.isCallExpression(node)) {
+      const fn = calleeName(node.expression);
+      if (fn === 'applyIntent' || fn === 'emitFrame' || fn === 'ingest') {
+        const first = node.arguments[0];
+        const hit = steerKind(first);
+        if (hit !== undefined) {
+          violations.push({
+            kind: 'steer-direct-emit',
+            line: lineOf(source, node.getStart(source)),
+            text: normalizeSource(node.getText(source)),
+          });
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return violations.sort((a, b) => a.line - b.line);
 }
 
 function findProperty(objectLiteral, name) {
@@ -802,7 +952,11 @@ export function scanSource(filePath, text, extraIrKinds = DEFAULT_EXTRA_IR_FRAME
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return [...violations, ...scanK6Source(filePath, text, relPath)].sort((a, b) => a.line - b.line);
+  return [
+    ...violations,
+    ...scanK6Source(filePath, text, relPath),
+    ...scanSteerEmitSource(filePath, text),
+  ].sort((a, b) => a.line - b.line);
 }
 
 /**
@@ -853,6 +1007,7 @@ export function evaluate(root, baseline = readBaseline(root)) {
   const engines = listEngineDirs(root);
   const extraIrKinds = loadExtraIrFrameKinds(root);
   const authoritative = loadQuestionAuthoritativeEngines(root);
+  const steerAckModes = loadSteerAckModes(root);
   const counts = new Map();
   const violations = [];
   const engineDirFiles = new Set();
@@ -865,11 +1020,15 @@ export function evaluate(root, baseline = readBaseline(root)) {
       );
     }
     const k6Authoritative = authoritative.get(engineId) === true;
+    const steerAckMode = steerAckModes.get(engineId) ?? 'unsupported';
+    let steerWired = false;
     for (const file of collectFiles(engineDir)) {
       scanned += 1;
       engineDirFiles.add(file);
       const rel = toPosix(relative(root, file));
-      const findings = scanSource(file, readFileSync(file, 'utf8'), extraIrKinds, rel);
+      const text = readFileSync(file, 'utf8');
+      if (STEER_WIRING_RE.test(text)) steerWired = true;
+      const findings = scanSource(file, text, extraIrKinds, rel);
       const raw = findings.filter((item) => item.kind === 'raw-tool-upsert').length;
       const terminal = findings.filter((item) => item.kind === 'terminal-build').length;
       const rawBuild = findings.filter((item) => item.kind === 'raw-build-tool-card').length;
@@ -881,6 +1040,9 @@ export function evaluate(root, baseline = readBaseline(root)) {
       const rawWireRead = findings.filter((item) => item.kind === 'raw-wire-outside-dialect').length;
       const k6LocalKernel = findings.filter((item) => item.kind === 'k6-local-kernel').length;
       const k6FlowWithoutKernel = findings.filter((item) => item.kind === 'k6-flow-without-kernel').length;
+      const steerLocalKernel = findings.filter((item) => item.kind === 'steer-local-kernel').length;
+      const steerRawEvent = findings.filter((item) => item.kind === 'steer-raw-event').length;
+      const steerDirectEmit = findings.filter((item) => item.kind === 'steer-direct-emit').length;
       const fingerprint = findings.length
         ? createHash('sha256')
             .update(findings.map((item) => item.text).sort().join('\n'))
@@ -898,7 +1060,10 @@ export function evaluate(root, baseline = readBaseline(root)) {
         directIngest +
         rawWireRead +
         k6LocalKernel +
-        k6FlowWithoutKernel;
+        k6FlowWithoutKernel +
+        steerLocalKernel +
+        steerRawEvent +
+        steerDirectEmit;
       if (currentTotal > 0) {
         counts.set(rel, {
           raw,
@@ -912,6 +1077,9 @@ export function evaluate(root, baseline = readBaseline(root)) {
           rawWireRead,
           k6LocalKernel,
           k6FlowWithoutKernel,
+          steerLocalKernel,
+          steerRawEvent,
+          steerDirectEmit,
           fingerprint,
         });
       }
@@ -932,6 +1100,9 @@ export function evaluate(root, baseline = readBaseline(root)) {
         rawWireRead: 0,
         k6LocalKernel: 0,
         k6FlowWithoutKernel: 0,
+        steerLocalKernel: 0,
+        steerRawEvent: 0,
+        steerDirectEmit: 0,
       };
       if (terminal > (allowed.terminal ?? 0)) {
         for (const finding of findings.filter((item) => item.kind === 'terminal-build')) {
@@ -991,6 +1162,19 @@ export function evaluate(root, baseline = readBaseline(root)) {
           violations.push({ file: rel, ...finding, rule: 'k6-flow-without-kernel' });
         }
       }
+      // G6 steer：孤立 K8 台账 / 裸 EngineEvent 字面量零容忍；canonical kind
+      // 直投（applyIntent/emitFrame）在迁移前按基线棘轮，只减不增。
+      for (const finding of findings.filter((item) => item.kind === 'steer-local-kernel')) {
+        violations.push({ file: rel, ...finding, rule: 'steer-local-kernel', zeroTolerance: true });
+      }
+      for (const finding of findings.filter((item) => item.kind === 'steer-raw-event')) {
+        violations.push({ file: rel, ...finding, rule: 'steer-raw-event', zeroTolerance: true });
+      }
+      if (steerDirectEmit > (allowed.steerDirectEmit ?? 0)) {
+        for (const finding of findings.filter((item) => item.kind === 'steer-direct-emit')) {
+          violations.push({ file: rel, ...finding, rule: 'steer-direct-emit' });
+        }
+      }
       // 等量替换：计数相同但构造点指纹不同，说明用一处新旁路抵掉了一处旧旁路。
       const allowedTotal =
         (allowed.raw ?? 0) +
@@ -1003,7 +1187,10 @@ export function evaluate(root, baseline = readBaseline(root)) {
         (allowed.directIngest ?? 0) +
         (allowed.rawWireRead ?? 0) +
         (allowed.k6LocalKernel ?? 0) +
-        (allowed.k6FlowWithoutKernel ?? 0);
+        (allowed.k6FlowWithoutKernel ?? 0) +
+        (allowed.steerLocalKernel ?? 0) +
+        (allowed.steerRawEvent ?? 0) +
+        (allowed.steerDirectEmit ?? 0);
       if (
         allowedTotal === currentTotal &&
         allowed.fingerprint !== undefined &&
@@ -1011,6 +1198,33 @@ export function evaluate(root, baseline = readBaseline(root)) {
         currentTotal > 0
       ) {
         violations.push({ file: rel, line: 0, rule: 'site-drift' });
+      }
+    }
+    // confirmable 引擎必须把确认/撤回接到 K8；迁移期允许用基线冻结「尚未接线」的
+    // 存量引擎（只减不增），新增 confirmable 引擎未接线仍立即红。
+    if (steerAckMode === 'confirmable' && !steerWired) {
+      const relDir = `${toPosix(relative(root, engineDir))}/`;
+      counts.set(relDir, {
+        raw: 0,
+        terminal: 0,
+        rawBuild: 0,
+        rawTurnEnded: 0,
+        rawSessionStatus: 0,
+        rawIrEvent: 0,
+        rawUnknownEventAudit: 0,
+        directIngest: 0,
+        rawWireRead: 0,
+        k6LocalKernel: 0,
+        k6FlowWithoutKernel: 0,
+        steerLocalKernel: 0,
+        steerRawEvent: 0,
+        steerDirectEmit: 0,
+        steerUnwired: 1,
+        fingerprint: '',
+      });
+      const allowedUnwired = baseline.files[relDir]?.steerUnwired ?? 0;
+      if (allowedUnwired < 1) {
+        violations.push({ file: relDir, line: 0, rule: 'steer-unwired' });
       }
     }
   }
@@ -1051,6 +1265,9 @@ export function evaluate(root, baseline = readBaseline(root)) {
       rawWireRead: 0,
       k6LocalKernel: 0,
       k6FlowWithoutKernel: 0,
+      steerLocalKernel: 0,
+      steerRawEvent: 0,
+      steerDirectEmit: 0,
     };
     if (
       (count.raw ?? 0) > current.raw ||
@@ -1063,7 +1280,10 @@ export function evaluate(root, baseline = readBaseline(root)) {
       (count.directIngest ?? 0) > current.directIngest ||
       (count.rawWireRead ?? 0) > current.rawWireRead ||
       (count.k6LocalKernel ?? 0) > current.k6LocalKernel ||
-      (count.k6FlowWithoutKernel ?? 0) > current.k6FlowWithoutKernel
+      (count.k6FlowWithoutKernel ?? 0) > current.k6FlowWithoutKernel ||
+      (count.steerLocalKernel ?? 0) > current.steerLocalKernel ||
+      (count.steerRawEvent ?? 0) > current.steerRawEvent ||
+      (count.steerDirectEmit ?? 0) > current.steerDirectEmit
     ) {
       tighten.push({ file, baseline: count, current });
     }
@@ -1091,6 +1311,7 @@ export function formatReport(result) {
     '补救：',
     '  · 引擎内请走 ToolCardController / CanonicalLifecycleKernel / reportProtocolIssue，不得直调 buildToolCard(...)、裸拼 IR 事件或直调 unknown-event 审计；',
     '  · K6 只由 EngineSessionPipeline 装配：src/main/engine 全域不得 new QuestionKernelController（唯一装配点 ir/engineSessionPipeline.ts），QuestionFlowController 必须静态证明注入了 pipeline 的 questionKernel；',
+    '  · K8 steer 台账同理：src/main/engine 全域不得 new SteerKernelController（唯一装配点 ir/engineSessionPipeline.ts）；confirmable 引擎必须接 pipeline.steer.*，不得自己 emit steer.confirmed / steer.cancelled；',
     '  · 解码结果只经 pipeline.applyDecodeResult / host.applyDecodeResult 消费，引擎目录不得直调 kernel / turnKernel.applyDecodeResult；',
     '  · 取消哨兵只许引用 @shared/interactionPolicy 的 CANCELLED_INTERACTION_OPTION_ID，不得手写 \'__cancelled__\' 字面量或异地定义同名常量；',
     '  · 确属无法归 registry 的合成卡，才用 --update-baseline --accept-increase 并写机制级理由。',
@@ -1103,6 +1324,8 @@ export function writeBaseline(root, result, reason, options = {}) {
       item.rule === 'cancelled-sentinel-write' ||
       item.rule === 'k6-local-kernel' ||
       item.rule === 'kernel-apply-decode-result' ||
+      item.rule === 'steer-local-kernel' ||
+      item.rule === 'steer-raw-event' ||
       (item.rule === 'k6-flow-without-kernel' && item.zeroTolerance === true),
   );
   if (zeroTolerance.length > 0) {
@@ -1125,6 +1348,10 @@ export function writeBaseline(root, result, reason, options = {}) {
       ...(count.rawWireRead ? { rawWireRead: count.rawWireRead } : {}),
       ...(count.k6LocalKernel ? { k6LocalKernel: count.k6LocalKernel } : {}),
       ...(count.k6FlowWithoutKernel ? { k6FlowWithoutKernel: count.k6FlowWithoutKernel } : {}),
+      ...(count.steerLocalKernel ? { steerLocalKernel: count.steerLocalKernel } : {}),
+      ...(count.steerRawEvent ? { steerRawEvent: count.steerRawEvent } : {}),
+      ...(count.steerDirectEmit ? { steerDirectEmit: count.steerDirectEmit } : {}),
+      ...(count.steerUnwired ? { steerUnwired: count.steerUnwired } : {}),
       fingerprint: count.fingerprint,
     };
   }
@@ -1144,6 +1371,10 @@ export function writeBaseline(root, result, reason, options = {}) {
         rawWireRead: 0,
         k6LocalKernel: 0,
         k6FlowWithoutKernel: 0,
+        steerLocalKernel: 0,
+        steerRawEvent: 0,
+        steerDirectEmit: 0,
+        steerUnwired: 0,
       };
       const grew =
         next.raw > (before.raw ?? 0) ||
@@ -1156,7 +1387,11 @@ export function writeBaseline(root, result, reason, options = {}) {
         (next.directIngest ?? 0) > (before.directIngest ?? 0) ||
         (next.rawWireRead ?? 0) > (before.rawWireRead ?? 0) ||
         (next.k6LocalKernel ?? 0) > (before.k6LocalKernel ?? 0) ||
-        (next.k6FlowWithoutKernel ?? 0) > (before.k6FlowWithoutKernel ?? 0);
+        (next.k6FlowWithoutKernel ?? 0) > (before.k6FlowWithoutKernel ?? 0) ||
+        (next.steerLocalKernel ?? 0) > (before.steerLocalKernel ?? 0) ||
+        (next.steerRawEvent ?? 0) > (before.steerRawEvent ?? 0) ||
+        (next.steerDirectEmit ?? 0) > (before.steerDirectEmit ?? 0) ||
+        (next.steerUnwired ?? 0) > (before.steerUnwired ?? 0);
       const nextTotal =
         next.raw +
         next.terminal +
@@ -1168,7 +1403,11 @@ export function writeBaseline(root, result, reason, options = {}) {
         (next.directIngest ?? 0) +
         (next.rawWireRead ?? 0) +
         (next.k6LocalKernel ?? 0) +
-        (next.k6FlowWithoutKernel ?? 0);
+        (next.k6FlowWithoutKernel ?? 0) +
+        (next.steerLocalKernel ?? 0) +
+        (next.steerRawEvent ?? 0) +
+        (next.steerDirectEmit ?? 0) +
+        (next.steerUnwired ?? 0);
       const replaced =
         !grew &&
         nextTotal > 0 &&
@@ -1183,6 +1422,10 @@ export function writeBaseline(root, result, reason, options = {}) {
         (next.rawWireRead ?? 0) === (before.rawWireRead ?? 0) &&
         (next.k6LocalKernel ?? 0) === (before.k6LocalKernel ?? 0) &&
         (next.k6FlowWithoutKernel ?? 0) === (before.k6FlowWithoutKernel ?? 0) &&
+        (next.steerLocalKernel ?? 0) === (before.steerLocalKernel ?? 0) &&
+        (next.steerRawEvent ?? 0) === (before.steerRawEvent ?? 0) &&
+        (next.steerDirectEmit ?? 0) === (before.steerDirectEmit ?? 0) &&
+        (next.steerUnwired ?? 0) === (before.steerUnwired ?? 0) &&
         before.fingerprint !== undefined &&
         before.fingerprint !== next.fingerprint;
       if (grew || replaced) {
@@ -1492,7 +1735,79 @@ export function runSelftest() {
     write('src/main/engine/plugins/fake.plugin.ts', "export const profile = { kernels: { question: 'authoritative' } };\n");
     rmSync(join(dir, BASELINE_FILE), { force: true });
 
-    // ㉑ authoritative kernels 形状无法静态识别 → fail-closed 抛错，不静默降档。
+    // ㉑ G6 steer：K8 唯一装配点 / confirmable 接线 / 裸事件单点写口。
+    const pluginFile = 'src/main/engine/plugins/fake.plugin.ts';
+    write(adapter, 'export const a = 1;\n');
+    write(pluginFile, "export const profile = { kernels: { question: 'authoritative' }, steer: { ackMode: 'confirmable' } };\n");
+    // 声明 confirmable 却没有 pipeline.steer 接线 → 红（零容忍，不得进基线）。
+    let out21 = evaluateNow();
+    assert(out21.violations.some((v) => v.rule === 'steer-unwired'), 'confirmable 引擎绕过 pipeline.steer 必须红');
+    writeBaseline(dir, out21, 'steer G6 迁移基线（存量未接线冻结）', { allowIncrease: true });
+    assert(evaluateNow().violations.length === 0, '冻结存量未接线基线后必须绿（只减不增）');
+    write(adapter, 'this.pipeline.steer.confirm(messageId);\n');
+    assert(evaluateNow().violations.length === 0, '接 pipeline.steer 后必须绿');
+    // 新增 confirmable 引擎未接线：基线不得掩盖。
+    write('src/main/engine/fake2/Fake2Adapter.ts', 'export const a = 1;\n');
+    write('src/main/engine/plugins/fake2.plugin.ts', "export const profile = { kernels: { question: 'authoritative' }, steer: { ackMode: 'confirmable' } };\n");
+    assert(
+      evaluateNow().violations.some((v) => v.rule === 'steer-unwired' && v.file.includes('fake2')),
+      '新增 confirmable 引擎未接线必须红（基线只覆盖存量）',
+    );
+    rmSync(join(dir, 'src', 'main', 'engine', 'fake2'), { recursive: true, force: true });
+    rmSync(join(dir, 'src', 'main', 'engine', 'plugins', 'fake2.plugin.ts'), { force: true });
+
+    // 孤立 SteerKernelController：引擎目录 / helper 都红，唯一装配点 pipeline 绿。
+    write(adapter, 'const s = new SteerKernelController(profile.steer, turnKernel);\n');
+    assert(evaluateNow().violations.some((v) => v.rule === 'steer-local-kernel'), '孤立 new SteerKernelController 必须红');
+    write(adapter, "import { SteerKernelController as K8 } from '../ir';\nconst s = new K8(profile.steer, turnKernel);\n");
+    assert(evaluateNow().violations.some((v) => v.rule === 'steer-local-kernel'), 'import 别名的 K8 造核必须红');
+    write(adapter, 'const s = host.steerKernel ?? new SteerKernelController(profile.steer, turnKernel);\nthis.pipeline.steer.confirm(messageId);\n');
+    assert(evaluateNow().violations.length === 0, 'host.steerKernel ?? new K8（生产注入 + 单测兜底）不得误报');
+    write(adapter, 'export const a = 1;\nthis.pipeline.steer.confirm(messageId);\n');
+    write('src/main/engine/lifecycle/steerHelper.ts', 'const s = new SteerKernelController(profile.steer, turnKernel);\n');
+    assert(evaluateNow().violations.some((v) => v.rule === 'steer-local-kernel'), 'lifecycle helper 造 K8 必须红');
+    write('src/main/engine/lifecycle/steerHelper.ts', "this.forward(sessionId, { type: 'steer.cancelled', messageId, reason: 'engine' });\n");
+    assert(evaluateNow().violations.length === 0, '宿主合成 steer.cancelled（helper）不得误报');
+    write('src/main/engine/ir/engineSessionPipeline.ts', 'this.steer = new SteerKernelController(this.profile.steer, this.turnKernel);\n');
+    assert(evaluateNow().violations.length === 0, 'ir/engineSessionPipeline.ts 是唯一允许的 K8 装配点');
+    write('src/main/engine/ir/engineSessionPipeline.ts', 'export {};\n');
+
+    // 裸 EngineEvent 字面量：零容忍，不得进基线。
+    write(adapter, "emit({ type: 'steer.confirmed', turnId: 1, messageId: 'm' });\n");
+    out21 = evaluateNow();
+    assert(out21.violations.some((v) => v.rule === 'steer-raw-event'), '裸 steer.confirmed EngineEvent 必须红');
+    let refusedSteerRaw = false;
+    try {
+      writeBaseline(dir, out21, '试图豁免裸 steer 事件');
+    } catch {
+      refusedSteerRaw = true;
+    }
+    assert(refusedSteerRaw, 'steer-raw-event 零容忍不得写入基线');
+
+    // canonical kind 直投：迁移前按基线棘轮；新增第 2 处必须红。
+    write(adapter, "this.kernel.applyIntent({ kind: 'steer.confirmed', turnId: 1, messageId: 'm' });\nthis.pipeline.steer.confirm('m');\n");
+    out21 = evaluateNow();
+    assert(out21.violations.some((v) => v.rule === 'steer-direct-emit'), 'applyIntent 直投 steer.confirmed 必须红');
+    writeBaseline(dir, out21, 'steer 直投迁移前冻结', { allowIncrease: true });
+    assert(evaluateNow().violations.length === 0, 'steer 直投冻结基线后必须绿');
+    write(
+      adapter,
+      "this.kernel.applyIntent({ kind: 'steer.confirmed', turnId: 1, messageId: 'm' });\nthis.kernel.applyIntent({ kind: 'steer.cancelled', messageId: 'm', reason: 'engine' });\nthis.pipeline.steer.confirm('m');\n",
+    );
+    assert(evaluateNow().violations.some((v) => v.rule === 'steer-direct-emit'), '基线外新增 steer 直投必须红');
+    // 方言/解码文件把 wire 映射成 canonical frame 是合法路径，不得误报。
+    write(adapter, 'export const a = 1;\nthis.pipeline.steer.confirm(messageId);\n');
+    write('src/main/engine/fake/fakeWireDecoder.ts', "export function decode() { return { kind: 'steer.confirmed', turnId: 1, messageId: 'm' }; }\n");
+    assert(evaluateNow().violations.length === 0, 'wire 解码器返回 canonical steer frame 不得误报');
+    rmSync(join(dir, 'src', 'main', 'engine', 'fake', 'fakeWireDecoder.ts'), { force: true });
+    // boundary-emulated / unsupported 不要求 pipeline.steer 接线。
+    write(pluginFile, "export const profile = { kernels: { question: 'authoritative' }, steer: { ackMode: 'boundary-emulated' } };\n");
+    write(adapter, 'export const a = 1;\n');
+    assert(evaluateNow().violations.length === 0, 'boundary-emulated 引擎不要求 pipeline.steer 接线');
+    write(pluginFile, "export const profile = { kernels: { question: 'authoritative' } };\n");
+    rmSync(join(dir, BASELINE_FILE), { force: true });
+
+    // ㉒ authoritative kernels 形状无法静态识别 → fail-closed 抛错，不静默降档。
     const plugin = 'src/main/engine/plugins/fake.plugin.ts';
     const expectThrow = (label) => {
       let threw = false;

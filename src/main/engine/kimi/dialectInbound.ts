@@ -84,7 +84,13 @@ export type KapDecodedEvent =
       readonly usage?: KapDecodedUsageBuckets;
       readonly rawUsage?: Json;
     }
-  | { readonly kind: 'prompt.steered' | 'turn.steer'; readonly agentId?: string }
+  | {
+      readonly kind: 'prompt.steered' | 'turn.steer';
+      readonly agentId?: string;
+      readonly promptIds?: readonly string[];
+      readonly messageId?: string;
+      readonly turnId?: number;
+    }
   | {
       readonly kind: 'agent.status.updated';
       readonly agentId?: string;
@@ -230,9 +236,22 @@ export function decodeKapInboundEvent(
         break;
       }
       case 'prompt.steered':
-      case 'turn.steer':
-        event = { kind: type, agentId };
+      case 'turn.steer': {
+        const rawPromptIds = p.promptIds ?? p.prompt_ids;
+        const promptIds = Array.isArray(rawPromptIds)
+          ? rawPromptIds.filter((id): id is string => typeof id === 'string' && id.length > 0)
+          : undefined;
+        const rawTurnId = Number(p.turnId ?? p.turn_id);
+        const messageId = p.messageId ?? p.message_id;
+        event = {
+          kind: type,
+          agentId,
+          ...(promptIds === undefined ? {} : { promptIds }),
+          ...(typeof messageId === 'string' && messageId.length > 0 ? { messageId } : {}),
+          ...(Number.isFinite(rawTurnId) ? { turnId: rawTurnId } : {}),
+        };
         break;
+      }
       case 'agent.status.updated': {
         const phase = asRecord(p.phase);
         event = {

@@ -75,7 +75,6 @@ import {
   type ClaudeMonitorCard,
   type PendingPermission,
   type PendingQuestionFlow,
-  type PendingSteerCancel,
   MAX_STDOUT_BUFFER_CHARS,
   TURN_WATCHDOG_DEFAULT_MIN,
   USER_STOP_KILL_GRACE_MS,
@@ -198,6 +197,8 @@ export class ClaudeAdapter
 
   /** steer 返回 true 后引擎会异步 emit `steer.confirmed`（见 handleCommandLifecycle）。 */
   readonly steerConfirmable = true;
+  /** 协议证据：异步命令可在下一回合边界被消费（`command_lifecycle started` 晚到）。 */
+  readonly steerTurnTopology = 'hybrid' as const;
 
   /** 版本门（2.1.0+）：旧版 CLI 不支持 `/goal`，构造期不挂载这两个属性，使能力快照如实收紧。 */
   setGoal?: (objective: string) => Promise<void>;
@@ -294,7 +295,7 @@ export class ClaudeAdapter
 
     this.controlPlane = new ClaudeControlPlane({
       kernel: this.kernel,
-      emitSteerConfirmed: (turnId, messageId) => this.kernel.applyIntent({ kind: 'steer.confirmed', turnId, messageId }),
+      steerKernel: this.pipeline.steer,
       emitQuestionCard: (payload) => this.kernel.applyIntent({ kind: 'permission.request', ...payload, isQuestion: true }),
       questionKernel: this.pipeline.question,
       settleQuestionsOnTurnEnd: (opts) => this.pipeline.settleQuestionsOnTurnEnd(opts),
@@ -378,7 +379,7 @@ export class ClaudeAdapter
       setResolvedModel: (m) => {
         this.resolvedModel = m;
       },
-      beginInjectedTurn: () => this.beginInjectedTurn(),
+      beginInjectedTurn: (userMessageUuids?: readonly string[]) => this.beginInjectedTurn(userMessageUuids),
       getTurnId: () => this.turnId,
       isPromptActive: () => this.promptActive,
       isTurnHeld: () => this.subagents.turnHeld,
@@ -1120,16 +1121,20 @@ export class ClaudeAdapter
     log.info('engine.claude', 'conversation reset', { oldId, newConversationId, respawnSessionId: this.sessionId, trigger, at });
   }
 
-  private beginInjectedTurn(): void {
+  private beginInjectedTurn(userMessageUuids?: readonly string[]): void {
     this.goalRuntime.injectedTurnActive = true;
     this.systemRouter.resetOnInjectedTurnStart();
     this.subagents.settleBackgroundOnContinuation();
     const pendingCancel = this.cancelRequested;
+    const steerContinuation = this.controlPlane.consumeInterTurnConfirmedSteer(userMessageUuids);
     this.turnSettlement.submit({
       kind: 'turn.settlement',
       op: 'spontaneous-started',
-      origin: 'continuation',
+      origin: steerContinuation ? 'user' : 'continuation',
     });
+    if (steerContinuation) {
+      this.controlPlane.markConfirmedSteerTurn(this.turnId);
+    }
     if (pendingCancel) {
       this.sendInterrupt();
     }
@@ -1357,8 +1362,6 @@ export class ClaudeAdapter
   private get taskEntries(): Map<string, PlanEntry> { return this.messageRouter.taskEntries; }
   private get pendingPermissions(): Map<string, PendingPermission> { return this.controlPlane.pendingPermissions; }
   private get questions(): QuestionFlowController<PendingQuestionFlow> { return this.controlPlane.questions; }
-  private get pendingSteerUuids() { return this.controlPlane.pendingSteerUuids; }
-  private get pendingSteerCancels(): Map<string, PendingSteerCancel> { return this.controlPlane.pendingSteerCancels; }
   private get agentInitAckFor(): string | undefined { return this.agentInit.agentInitAckFor; }
   private get agentInitAckTimer(): NodeJS.Timeout | undefined { return this.agentInit.agentInitAckTimer; }
   private get effort(): string | undefined { return this.goalRuntime.effort; }

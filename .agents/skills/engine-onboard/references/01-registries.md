@@ -17,7 +17,7 @@
 ## 声明式收敛主入口（优先进 Manifest / Plugin，禁止散落硬编码）
 
 - `src/shared/engines/<id>.manifest.ts`（`ENGINE_MANIFESTS`，仅允许 `import type`，受 R2 纯净性守卫）—— 引擎显示名、层级、权限/切档生效时机/模型/思考深度策略、斜杠策略、子代理语法、能力文案键的**单一声明契约**。
-- `src/main/engine/plugins/<id>.plugin.ts`（`ENGINE_PLUGINS`）—— 主进程适配器构造、必填 `protocolProfile: ProtocolProfile`（K1–K7 内核策略与 `background.scenarioLifecycle`，支持 `versionOverrides`）、CLI 更新规格、effort provider、trust 驱动、原生压缩/文件级 fork 处理器；`protocolProfile.background.scenarioLifecycle` 须同步在 `scripts/engine-recorders/constants.mjs`（`ENGINE_DEFAULTS`）1:1 登记。
+- `src/main/engine/plugins/<id>.plugin.ts`（`ENGINE_PLUGINS`）—— 主进程适配器构造、必填 `protocolProfile: ProtocolProfile`（K1–K8 内核策略含 `steer: SteerKernelProfile` 与 `background.scenarioLifecycle`，支持 `versionOverrides`）、CLI 更新规格、effort provider、trust 驱动、原生压缩/文件级 fork 处理器；`protocolProfile.background.scenarioLifecycle` 须同步在 `scripts/engine-recorders/constants.mjs`（`ENGINE_DEFAULTS`）1:1 登记；`steer.ackMode === 'confirmable'` 引擎须在源码接入 `pipeline.steer.*`（受 `engine:lifecycle:guard` 规则 14 静态强制）。
 - UI 与共享路由消费 `ENGINE_MANIFESTS` 及 `@shared` 具名谓词（契约 450/489：`check-engine-literals` 守卫 UI 字面量归零，`npm run engine:onboard:inventory` 守卫 `Record<EngineId>` 注册面不扩张）；矩阵多项探针已升级为 `manifest-field` / `plugin-field`。
 
 ## 编译期已强制的面

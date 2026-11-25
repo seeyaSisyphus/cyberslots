@@ -36,6 +36,7 @@ export const DEFAULT_PI_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfil
   retry: { ownership: 'engine-frames', maxEngineAttempts: 3, supportsCancelRetry: true, retryableStopReasons: ['error'], emitsRetryFrames: true, noticeMode: 'none', settleOpenOnTurnEnd: false, defaultMaxAttempts: 3, requireActiveOnEnd: false, emitsCancelOnAbort: false },
   question: { authority: 'tool-lifecycle', flow: 'single-request', settleOpenOnTurnEnd: true, supportsBackNavigation: false, defaultSkipOptionId: null, emitResolvedOnSettleOpen: true, clearFlowsOnSettleOpen: true },
   subagentCard: { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, supportsCards: false },
+  steer: { ackMode: 'boundary-emulated', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'step-boundary', handoffTimeoutMs: 4_000 },
 });
 
 export const PI_PLUGIN: MainEnginePlugin<'pi'> = {

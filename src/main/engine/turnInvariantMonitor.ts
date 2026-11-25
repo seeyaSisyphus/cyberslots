@@ -25,11 +25,14 @@ import { compatAudit, type CompatAuditNotification } from './compatAudit';
 import {
   createInvariantLedger,
   isRuntimeInvariantCode,
+  type SteerAcceptInput,
+  type SteerInvariantProfile,
   type TurnInvariantLedger,
   type TurnInvariantViolation as LedgerViolation,
 } from './turnInvariantLedger';
 
 export type { TurnInvariantCode } from './turnInvariantLedger';
+export type { SteerAcceptInput, SteerInvariantProfile } from './turnInvariantLedger';
 export type TurnInvariantViolation = LedgerViolation;
 
 export type TurnInvariantViolationHandler = (
@@ -41,6 +44,10 @@ export type TurnInvariantViolationHandler = (
 export interface TurnInvariantMonitorOptions {
   /** dev 构建的控制台高亮；缺省按 NODE_ENV==='development'（测试/生产默认关）。 */
   consoleHighlight?: boolean;
+  /** 静态 steer 画像（单引擎/测试）；优先于 `steerProfileOf`。 */
+  steerProfile?: SteerInvariantProfile;
+  /** 按会话解析 `ProtocolProfile.steer`（生产由 SessionManager 接线）。 */
+  steerProfileOf?: (sessionId: string, engine: EngineId | undefined) => SteerInvariantProfile | undefined;
   onRuntimeViolation?: TurnInvariantViolationHandler;
   onSilentInvariant?: TurnInvariantViolationHandler;
 }
@@ -62,6 +69,8 @@ export class TurnInvariantMonitor {
       retainViolations: false,
       dedupeByCode: true,
       checkUnknownEngineStructure: false,
+      ...(options.steerProfile === undefined ? {} : { steerProfile: options.steerProfile }),
+      ...(options.steerProfileOf === undefined ? {} : { steerProfileOf: options.steerProfileOf }),
       onViolation: (violation, context) => {
         if (isRuntimeInvariantCode(violation.code)) {
           this.surface(context.sessionId, context.engine, violation);
@@ -119,6 +128,21 @@ export class TurnInvariantMonitor {
 
   observe(sessionId: string, engine: EngineId | undefined, event: EngineEvent): void {
     this.ledger.observe(sessionId, event, engine);
+  }
+
+  /** 登记已被引擎受理的 steer（与 `steer.confirmed` 同一 messageId）。 */
+  noteSteerAccepted(sessionId: string, messageId: string, input: Omit<SteerAcceptInput, 'messageId'> = {}): void {
+    this.ledger.noteSteerAccepted(sessionId, messageId, input);
+  }
+
+  /** 派发被拒/异常时回滚未确认的预登记条目。 */
+  rollbackSteerAccepted(sessionId: string, messageId: string): void {
+    this.ledger.rollbackSteerAccepted(sessionId, messageId);
+  }
+
+  /** 同步适配器代次：换代后旧代确认/回显按 stale 处理。 */
+  noteSteerEpoch(sessionId: string, epoch: number): void {
+    this.ledger.noteSteerEpoch(sessionId, epoch);
   }
 
   /**

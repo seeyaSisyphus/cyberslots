@@ -79,6 +79,10 @@ function createEventStreamHarness() {
       if (n > turnId) turnId = n;
     },
     getActive: () => active,
+    clearActive: (target) => {
+      if (active === target) active = undefined;
+    },
+    cancelPendingSteersOnTurnEnd: () => undefined,
     getBgTurns: () => bgTurns,
     setBgTurn: (turn) => {
       bgTurns = [...bgTurns.filter((item) => item.localTurn !== turn.localTurn), turn];

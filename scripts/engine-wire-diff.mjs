@@ -840,13 +840,33 @@ export function formatMarkdown(report) {
       : []),
     '',
   ];
-  if (report.frames.length === 0) {
+  const steerTrace = report.steerTrace;
+  const steerStructural = Number(steerTrace?.structural ?? 0);
+  if (report.frames.length === 0 && steerStructural === 0) {
     lines.push('结构一致：未发现字段新增、删除或类型变化。');
     if (report.summary['value-only'] > 0) {
       lines.push(`另有 ${report.summary['value-only']} 处仅值差异（脱敏占位符/计数变化，不构成结构破坏）。`);
     }
-    return lines.join('\n');
   }
+  if (steerTrace !== undefined) {
+    lines.push(
+      '## steer 关键事件（相对顺序 / 关联字段）',
+      '',
+      `- 旧 ${steerTrace.oldCount} 条 / 新 ${steerTrace.newCount} 条；顺序变化：${steerTrace.orderChanged ? '是' : '否'}；结构差异 ${steerStructural}`,
+    );
+    if (steerStructural === 0) {
+      lines.push('- 关键事件顺序与 prompt_ids / placement / turn_id 关联一致。');
+    } else {
+      lines.push('| # | 变化 | 旧 | 新 |', '| --- | --- | --- | --- |');
+      for (const detail of steerTrace.details) {
+        lines.push(
+          `| ${detail.index} | ${detail.change}${detail.field ? `:${detail.field}` : ''} | ${detail.before} | ${detail.after} |`,
+        );
+      }
+    }
+    lines.push('');
+  }
+  if (report.frames.length === 0) return lines.join('\n');
   for (const frame of report.frames) {
     const from = frame.labelFrom === undefined ? '' : `（原 ${frame.labelFrom}）`;
     lines.push(`## ${frame.label}${from}`, '', '| 变化 | 路径 | 旧 | 新 |', '| --- | --- | --- | --- |');
@@ -884,6 +904,318 @@ export function classify(report) {
   if (report?.byteIdentical === true) return 'CLEAN';
   if (Number(summary['value-only'] ?? 0) > 0 || moved > 0) return 'REVIEW';
   return report?.byteIdentical === false ? 'REVIEW' : 'CLEAN';
+}
+
+// ---------------------------------------------------------------------------
+// steer 关键事件相对顺序 + 关联字段（prompt_ids / placement / turn_id）
+//
+// 协议结构 diff 只能看「字段在不在」，看不出「确认早于请求 / turn_end 早于确认 /
+// 确认锚错了另一条 prompt_ids」。这里把各引擎的 steer 关键帧抽成一条有序轨迹，
+// 动态 id 归一为 #n 标签后逐项比对：
+//   · kind 序列变化 = 相对顺序破坏（BLOCKING）；
+//   · prompt_ids / placement / turn_id / state / delivery 关联字段变化 = BLOCKING；
+//   · 两边都出现但只是真实 id 不同（归一后同标签）不算差异。
+// ---------------------------------------------------------------------------
+
+function firstString(value, names, depth = 4) {
+  const seen = new Set();
+  const visit = (current, remaining) => {
+    if (current === null || typeof current !== 'object' || remaining < 0 || seen.has(current)) return undefined;
+    seen.add(current);
+    for (const name of names) {
+      const candidate = current[name];
+      if (typeof candidate === 'string' && candidate !== '') return candidate;
+      if (typeof candidate === 'number' && Number.isFinite(candidate)) return candidate;
+    }
+    for (const child of Object.values(current)) {
+      const found = visit(child, remaining - 1);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  return visit(value, depth);
+}
+
+function firstArray(value, names, depth = 4) {
+  const seen = new Set();
+  const visit = (current, remaining) => {
+    if (current === null || typeof current !== 'object' || remaining < 0 || seen.has(current)) return undefined;
+    seen.add(current);
+    for (const name of names) {
+      if (Array.isArray(current[name])) return current[name];
+    }
+    for (const child of Object.values(current)) {
+      const found = visit(child, remaining - 1);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  };
+  return visit(value, depth);
+}
+
+/** 抽取一段 wire 的 steer 关键事件有序轨迹（不依赖引擎 id，按帧结构识别）。 */
+export function extractSteerTrace(frames) {
+  const trace = [];
+  for (const frame of frames) {
+    const value = frame.value;
+    if (value === null || typeof value !== 'object') continue;
+    const direction = frame.direction;
+    const url = typeof value.url === 'string' ? value.url : '';
+    const method =
+      (typeof value.method === 'string' && value.method) ||
+      (typeof value.type === 'string' && value.type) ||
+      (typeof value.event === 'string' && value.event) ||
+      '';
+    const body = value.body && typeof value.body === 'object' ? value.body : undefined;
+    const data = value.data && typeof value.data === 'object' ? value.data : undefined;
+    const params = value.params && typeof value.params === 'object' ? value.params : undefined;
+    const entry = (kind, fields = {}) => {
+      trace.push({ kind, ...fields });
+      return true;
+    };
+
+    // ---- 出站：steer 请求 ----
+    if (direction === 'out') {
+      if (method === 'turn/steer' || method === 'steer') {
+        entry('steer-request', {
+          messageId: firstString(value, ['clientUserMessageId', 'client_user_message_id']),
+          turnId: firstString(value, ['expectedTurnId', 'turnId']),
+        });
+        continue;
+      }
+      if (/\/prompts:steer(?:$|[?#])/.test(url)) {
+        entry('steer-request', {
+          promptIds: firstArray(body ?? value, ['prompt_ids']),
+        });
+        continue;
+      }
+      const delivery =
+        (body && typeof body.delivery === 'string' && body.delivery) ||
+        (body && body.request && typeof body.request.mode === 'string' && body.request.mode) ||
+        (body && typeof body.mode === 'string' && body.mode);
+      const nestedMode = firstString(body ?? value, ['mode', 'delivery'], 6);
+      // opencode 的 `delivery` 值被脱敏成占位串：有该键即视为 steer 投递
+      //（初始 prompt 不带 delivery，只有 steer/queue 语义才带）。DSH 的 `mode`
+      // 嵌在 body.payload.args.request 里，用深层查找读同一语义位。
+      const hasDeliveryKey = body !== undefined && Object.prototype.hasOwnProperty.call(body, 'delivery');
+      if (
+        /\/prompt(?:$|[?#])/.test(url) &&
+        (delivery === 'steer' || nestedMode === 'steer' || hasDeliveryKey)
+      ) {
+        entry('steer-request', {
+          messageId:
+            firstString(body ?? value, ['id']) ??
+            firstString(body ?? value, ['requestId']),
+          ...(nestedMode === undefined ? {} : { delivery: nestedMode }),
+        });
+        continue;
+      }
+      continue;
+    }
+
+    // ---- 入站：确认 / 取消 / 队列 / 回合边界 ----
+    // DSH 把业务事件包在 `{type:'item', value:{type:'event', event:{...}}}` 里。
+    const nestedValue =
+      value.value !== null && typeof value.value === 'object' ? value.value : undefined;
+    const nestedEvent =
+      nestedValue?.event !== null && typeof nestedValue?.event === 'object'
+        ? nestedValue.event
+        : undefined;
+    if (nestedEvent !== undefined) {
+      if (nestedEvent.type === 'turn/start' || nestedEvent.type === 'turn/end') {
+        entry(nestedEvent.type === 'turn/start' ? 'turn-started' : 'turn-end', {
+          turnId: firstString(nestedEvent, ['turn', 'turnId', 'turn_id']),
+        });
+        continue;
+      }
+      if (nestedEvent.type === 'agent/inbox/spliced') {
+        const inserted = Array.isArray(nestedEvent.data?.inserted) ? nestedEvent.data.inserted : [];
+        if (inserted.length > 0) {
+          entry('steer-queued', {
+            externalKey: firstString(inserted[0], ['rpcId', 'requestId']),
+            messageId: firstString(inserted[0], ['id']),
+          });
+        } else if (Number(nestedEvent.data?.removedCount ?? 0) > 0) {
+          entry('steer-dequeued', {
+            steeringCount: 0,
+            removedCount: Number(nestedEvent.data.removedCount),
+          });
+        }
+        continue;
+      }
+      if (nestedEvent.type === 'user/message' && nestedEvent.data?.source?.kind === 'user') {
+        entry('steer-user-message', {
+          externalKey: nestedEvent.data.source.rpcId,
+          messageId: nestedEvent.data.id,
+        });
+        continue;
+      }
+    }
+    if (method === 'session.inbox.enqueued') {
+      const item = data?.item;
+      if (item?.delivery === 'steer') {
+        entry('steer-queued', { externalKey: data?.inboxID, delivery: item.delivery });
+      }
+      continue;
+    }
+    if (method === 'session.inbox.delivered') {
+      entry('steer-confirmed', { externalKey: data?.inboxID });
+      continue;
+    }
+    if (method === 'session.inbox.cancelled') {
+      entry('steer-cancelled', { externalKey: data?.inboxID, reason: data?.reason });
+      continue;
+    }
+    if (method === 'queue_update' && Array.isArray(value.steering)) {
+      entry('steer-queue-update', {
+        steeringCount: value.steering.length,
+        ...(typeof value.liveSteered === 'number' ? { liveSteered: value.liveSteered } : {}),
+      });
+      continue;
+    }
+    if (method === 'command_lifecycle') {
+      const state = typeof value.state === 'string' ? value.state : undefined;
+      const kind =
+        state === 'queued'
+          ? 'steer-queued'
+          : state === 'started'
+            ? 'steer-confirmed'
+            : state === 'completed'
+              ? 'steer-completed'
+              : state === 'cancelled' || state === 'discarded' || state === 'refused'
+                ? 'steer-cancelled'
+                : undefined;
+      if (kind !== undefined) {
+        entry(kind, {
+          externalKey: firstString(value, ['command_uuid', 'uuid']),
+          ...(state === undefined ? {} : { state }),
+        });
+      }
+      continue;
+    }
+    if (method === 'item.ended' && value.item?.type === 'user_message') {
+      const promptIds = Array.isArray(value.item.prompt_ids) ? value.item.prompt_ids : undefined;
+      entry('steer-user-message', {
+        ...(promptIds === undefined ? {} : { promptIds }),
+        placement: value.item.placement,
+        turnId: value.turn_id,
+        externalKey: value.item.item_id,
+      });
+      continue;
+    }
+    if (method === 'user/message' && value.data?.source?.kind === 'user') {
+      entry('steer-user-message', {
+        externalKey: value.data.source.rpcId,
+        messageId: value.data.id,
+      });
+      continue;
+    }
+    if ((method === 'item/started' || method === 'item/completed') && params?.item?.type === 'userMessage') {
+      entry('steer-user-message', {
+        messageId: params.item.clientId,
+        turnId: params.turnId,
+      });
+      continue;
+    }
+    if (method === 'turn.started' || method === 'turn/started') {
+      entry('turn-started', {
+        turnId:
+          firstString(value, ['turn_id', 'turnId']) ??
+          (params?.turn && (params.turn.id ?? params.turn.turn_id)),
+      });
+      continue;
+    }
+    if (method === 'turn.ended' || method === 'turn/completed' || (method === 'result' && frame.channel === 'proc')) {
+      entry('turn-end', {
+        turnId:
+          firstString(value, ['turn_id', 'turnId']) ??
+          (params?.turn && (params.turn.id ?? params.turn.turn_id)),
+      });
+      continue;
+    }
+  }
+  return trace;
+}
+
+/** 动态 id 归一为 #n 标签（同一轨迹内首次出现的顺序）；语义枚举保持原值。 */
+function normalizeSteerTrace(trace) {
+  const labels = new Map();
+  const label = (value) => {
+    if (value === undefined || value === null || value === '') return value;
+    if (!labels.has(value)) labels.set(value, `#${labels.size + 1}`);
+    return labels.get(value);
+  };
+  return trace.map((entry) => ({
+    kind: entry.kind,
+    ...(entry.messageId === undefined ? {} : { messageId: label(entry.messageId) }),
+    ...(entry.externalKey === undefined ? {} : { externalKey: label(entry.externalKey) }),
+    ...(entry.turnId === undefined ? {} : { turnId: label(entry.turnId) }),
+    ...(entry.promptIds === undefined ? {} : { promptIds: entry.promptIds.map(label) }),
+    ...(entry.placement === undefined ? {} : { placement: entry.placement }),
+    ...(entry.state === undefined ? {} : { state: entry.state }),
+    ...(entry.delivery === undefined ? {} : { delivery: entry.delivery }),
+    ...(entry.reason === undefined ? {} : { reason: entry.reason }),
+    ...(entry.steeringCount === undefined ? {} : { steeringCount: entry.steeringCount }),
+    ...(entry.liveSteered === undefined ? {} : { liveSteered: entry.liveSteered }),
+  }));
+}
+
+/** 比对两条 steer 轨迹：顺序/关联字段差异一律计入结构阻断。 */
+export function diffSteerTraces(oldTrace, newTrace) {
+  const before = normalizeSteerTrace(oldTrace);
+  const after = normalizeSteerTrace(newTrace);
+  const details = [];
+  const length = Math.max(before.length, after.length);
+  for (let index = 0; index < length; index += 1) {
+    const a = before[index];
+    const b = after[index];
+    if (a === undefined || b === undefined) {
+      details.push({
+        change: 'length',
+        index,
+        before: a === undefined ? '-' : `${a.kind}`,
+        after: b === undefined ? '-' : `${b.kind}`,
+      });
+      continue;
+    }
+    if (a.kind !== b.kind) {
+      details.push({ change: 'order', index, before: a.kind, after: b.kind });
+      continue;
+    }
+    for (const field of [
+      'messageId',
+      'externalKey',
+      'turnId',
+      'promptIds',
+      'placement',
+      'state',
+      'delivery',
+      'reason',
+      'steeringCount',
+      'liveSteered',
+    ]) {
+      const left = JSON.stringify(a[field] ?? null);
+      const right = JSON.stringify(b[field] ?? null);
+      if (left === right) continue;
+      details.push({
+        change: 'field',
+        index,
+        kind: a.kind,
+        field,
+        before: a[field] ?? '-',
+        after: b[field] ?? '-',
+      });
+    }
+  }
+  return {
+    oldCount: before.length,
+    newCount: after.length,
+    orderChanged: details.some((detail) => detail.change === 'order' || detail.change === 'length'),
+    structural: details.length,
+    details,
+    old: before,
+    new: after,
+  };
 }
 
 /** 结构路径噪声过滤：只作用于结构（不是整帧），空表原样返回。 */
@@ -982,6 +1314,13 @@ export function buildReport(oldInput, newInput, options = {}) {
     buildValueIndex(oldWire.frames),
     buildValueIndex(newWire.frames),
   );
+  const steerTrace = diffSteerTraces(
+    extractSteerTrace(oldWire.frames),
+    extractSteerTrace(newWire.frames),
+  );
+  const summary = summarize(frames, valueOnly);
+  // steer 轨迹的顺序/关联字段差异与结构删除同属适配器要改的破坏性变化。
+  summary.structural += steerTrace.structural;
   const report = {
     oldPath,
     newPath,
@@ -989,8 +1328,9 @@ export function buildReport(oldInput, newInput, options = {}) {
     newFrames: newWire.frames.length,
     skipped: oldWire.skipped + newWire.skipped,
     byteIdentical: oldBytes.equals(newBytes),
-    summary: summarize(frames, valueOnly),
+    summary,
     frames,
+    steerTrace,
   };
   // verdict 必须在字面量里出现，消费方/类型检查才看得到（动态挂属性会丢类型）。
   return { ...report, verdict: classify(report) };
@@ -1273,6 +1613,91 @@ export function runSelftest() {
     assertSelftest(
       missingMethod.unclassifiedFrames.includes('extension_ui_request:<missing-method>'),
       '包装帧缺 method 必须由哨兵键拦下（外层类型已知不等于帧合法）',
+    );
+
+    // ---- steer 关键事件相对顺序 / prompt_ids·placement·turn_id 关联 ----
+    const steerReq = (promptIds) => ({
+      channel: 'http',
+      direction: 'out',
+      payload: { method: 'POST', url: 'http://127.0.0.1:1/api/v1/sessions/s/prompts:steer', body: { prompt_ids: promptIds } },
+    });
+    const steerAck = (promptIds, placement = 'steer', turnId = 't2') => ({
+      channel: 'ws',
+      direction: 'in',
+      payload: {
+        type: 'item.ended',
+        turn_id: turnId,
+        item: { type: 'user_message', item_id: promptIds[0], prompt_ids: promptIds, placement },
+      },
+    });
+    const turnEnd = (turnId = 't2') => ({
+      channel: 'ws',
+      direction: 'in',
+      payload: { type: 'turn.ended', turn: { turn_id: turnId } },
+    });
+    const steerSame = buildReport(
+      make([steerReq(['p1']), steerAck(['p1']), turnEnd('t2')]),
+      make([steerReq(['p1']), steerAck(['p1']), turnEnd('t2')]),
+    );
+    assertSelftest(steerSame.steerTrace.structural === 0, '同形 steer 轨迹不得有结构差异');
+    assertSelftest(steerSame.steerTrace.oldCount === 3, 'steer 轨迹应抽出 request/ack/turn-end 三条关键事件');
+    assertSelftest(steerSame.verdict === 'CLEAN', `同形 steer 轨迹应 CLEAN，实际 ${steerSame.verdict}`);
+
+    const steerDynamicIds = buildReport(
+      make([steerReq(['p1']), steerAck(['p1']), turnEnd('t2')]),
+      make([steerReq(['p9']), steerAck(['p9'], 'steer', 't9'), turnEnd('t9')]),
+    );
+    assertSelftest(
+      steerDynamicIds.steerTrace.structural === 0,
+      '仅真实 id 变化（同一关联关系）必须归一后归零',
+    );
+
+    const steerReordered = buildReport(
+      make([steerReq(['p1']), steerAck(['p1']), turnEnd('t2')]),
+      make([steerAck(['p1']), steerReq(['p1']), turnEnd('t2')]),
+    );
+    assertSelftest(steerReordered.steerTrace.orderChanged, '确认早于请求必须判定顺序变化');
+    assertSelftest(steerReordered.verdict === 'BLOCKING', `顺序变化应 BLOCKING，实际 ${steerReordered.verdict}`);
+
+    const steerMissingPromptIds = buildReport(
+      make([steerReq(['p1']), steerAck(['p1'])]),
+      make([steerReq(['p1']), { ...steerAck(['p1']), payload: { type: 'item.ended', turn_id: 't2', item: { type: 'user_message', item_id: 'p1', placement: 'steer' } } }]),
+    );
+    assertSelftest(
+      steerMissingPromptIds.steerTrace.details.some((detail) => detail.field === 'promptIds'),
+      '确认帧缺 prompt_ids 必须判定关联字段变化',
+    );
+    assertSelftest(steerMissingPromptIds.verdict === 'BLOCKING', '缺 prompt_ids 应 BLOCKING');
+
+    const steerPlacement = buildReport(
+      make([steerReq(['p1']), steerAck(['p1'], 'opener')]),
+      make([steerReq(['p1']), steerAck(['p1'], 'steer')]),
+    );
+    assertSelftest(
+      steerPlacement.steerTrace.details.some((detail) => detail.field === 'placement'),
+      'placement 语义变化必须判定关联字段变化',
+    );
+
+    const steerTurnMismatch = buildReport(
+      make([steerReq(['p1']), steerAck(['p1'], 'steer', 't2'), turnEnd('t2')]),
+      make([steerReq(['p1']), steerAck(['p1'], 'steer', 't2'), turnEnd('t3')]),
+    );
+    assertSelftest(
+      steerTurnMismatch.steerTrace.details.some((detail) => detail.field === 'turnId'),
+      'turn_id 关联错位（确认与 turn_end 不再指向同一回合）必须判定变化',
+    );
+
+    const opencodeSteer = buildReport(
+      make([
+        { channel: 'http', direction: 'out', payload: { method: 'POST', url: 'http://x/api/session/s1/prompt', body: { text: 'x', delivery: '<text:length=5>', id: 'msg_1' } } },
+      ]),
+      make([
+        { channel: 'http', direction: 'out', payload: { method: 'POST', url: 'http://x/api/session/s1/prompt', body: { text: 'x', delivery: '<text:length=5>', id: 'msg_2' } } },
+      ]),
+    );
+    assertSelftest(
+      opencodeSteer.steerTrace.oldCount === 1 && opencodeSteer.steerTrace.structural === 0,
+      'opencode 脱敏 delivery 占位串仍须识别为 steer 请求且动态 id 归一',
     );
     return true;
   } finally {

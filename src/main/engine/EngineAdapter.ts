@@ -12,6 +12,7 @@
 
 import type { GoalControlAction, PermissionMode, ResolvedSubagentDef, SteerCancelResult, UsageInfo, UsageModelSegment, WorkflowAgentTranscript } from '@shared/types';
 import type { DialectCensusSnapshot } from './ir/dialectCatalog';
+import type { SteerTurnTopology } from '@shared/steerPolicy';
 
 /** `cancelSteer` 的结果（定义在 `@shared/types`，此处再导出以保持适配器层的公共面）。
  *  · `cancelled`   —— 引擎已撤销，该输入不会再进入当前回合；
@@ -199,10 +200,13 @@ export interface Steerable {
   /**
    * steer 返回 true 后引擎会异步 emit `steer.confirmed`（真正消费该输入时）。
    * 无逐条确认回声的引擎由 SessionManager 在工具终态与下段新输出之间（无新输出则
-   * turn_end 后）回显；可确认引擎未消费项必须在 turn.ended 前以 steer.cancelled 结清。
+   * turn_end 后）回显；可确认引擎按协议拓扑在 turn.ended 前取消或进入有界交接窗口。
    * 任何引擎都不得在该 turn.ended 后投送新正文/思考/新工具帧；既有工具终态除外。
    */
   readonly steerConfirmable?: boolean;
+  /** 协议证据优先；该声明只用于 turn.ended 空窗的取消/交接裁决。 */
+  readonly steerTurnTopology?: SteerTurnTopology;
+  readonly steerHandoffTimeoutMs?: number;
 }
 
 /**
@@ -248,8 +252,8 @@ export interface Goalable {
   /**
    * 中途替换 goal（live edit）：busy 时 setGoal 立即生效 —— 不打断在跑回合、
    * 回合结束后引擎按新目标续跑。codex 的 thread/goal/* 是线程级元数据 RPC、
-   * 与回合正交故支持；kimi replace 需先 cancel 会连坐杀在跑回合、claude
-   * setGoal 等引擎静默、重启式 —— 均缺省（= 不支持，UI 在 busy 时隐藏
+   * kimi 的 profile goal_control:'edit' 为原地改写目标（均与活跃回合正交），
+   * claude setGoal 等引擎静默、重启式 —— 缺省不支持（UI 在 busy 时隐藏
    * 编辑入口，goal 提交退回 FIFO 队列）。
    */
   readonly supportsLiveGoalEdit?: boolean;

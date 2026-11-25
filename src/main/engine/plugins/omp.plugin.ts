@@ -19,7 +19,7 @@ import type { MainEnginePlugin } from './types';
  * 演进时悄悄分叉（适配器直跑测试与真实插件路径拿到不同内核参数）。
  */
 export const DEFAULT_OMP_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfile({
-  kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative' },
+  kernels: { background: 'authoritative', turnSettlement: 'authoritative', usage: 'authoritative', compaction: 'authoritative', retry: 'authoritative', question: 'authoritative', subagentCard: 'authoritative', steer: 'authoritative' },
   background: { keyed: true, pendingChannel: false, pendingTtlMs: 0, retiredMax: 64, underflowPolicy: 'ignore', exemptTaskKinds: ['task'], perJobCeilingMs: 30 * 60_000, survivableAcrossTurnKinds: ['subagent', 'bash', 'eval'], scenarioLifecycle: 'spontaneous-two-turn' },
   turnSettlement: { quietWindowMs: ENGINE_TURN_SETTLE_QUIET_MS.omp, supportsSpontaneousTurns: true, spontaneousStopReason: 'background', continuationFlagMode: 'spontaneous', supportsNoOpReplayGuard: false },
   usage: { accountingSource: 'delta', rawInputIncludesCache: false, foldSubagentIntoParent: true, allowApproxFallback: true, contextResetOnCompaction: true },
@@ -31,6 +31,7 @@ export const DEFAULT_OMP_FALLBACK_PROFILE: ProtocolProfile = defineProtocolProfi
   // flow 同理：一次 ask/form 可含多问（q0/q1…），真实形态是 multi-step-form。
   question: { authority: 'tool-lifecycle', flow: 'multi-step-form', settleOpenOnTurnEnd: true, supportsBackNavigation: true, defaultSkipOptionId: 'skip', emitResolvedOnSettleOpen: true, clearFlowsOnSettleOpen: false },
   subagentCard: { cardMode: 'patch', closeDebounceMs: 0, splitCardsSupported: true },
+  steer: { ackMode: 'boundary-emulated', turnTopology: 'in-turn', cancelSupported: false, boundarySignalKind: 'step-boundary', handoffTimeoutMs: 4_000 },
 });
 
 export const OMP_PLUGIN: MainEnginePlugin<'omp'> = {
