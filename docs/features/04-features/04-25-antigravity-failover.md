@@ -134,3 +134,41 @@
 - 旧 `accounts.json` 的 `cooldowns.argon` 在加载时取 `max` 并入 `cooldowns.gemini`，升级后不会把「argon 已耗尽」误判成「Gemini 满额」而切回该号。
 - **Pro 门槛不变**：`antigravityModelRequiresPro` 仍把 `argon` / `hydrogen` / `orchestrator` 系列判为 Pro 模型；`antigravityQuotaHasProChannels` 现在等价于「有 `thirdParty` 桶」（免费号只有 `Gemini Models` 组，不能承接 Pro 模型）。
 - **切号门槛不变**：仍是「硬错误 + `/usage` 坐实」双证据，`antigravityAutoSwitch` 默认关闭、风险自担的口径与文案一字不动。
+
+## 2026-11-26：第三方模型 `Third-party quota reached` 模板纳入硬额度识别（XAgent 不再断线）
+
+**背景**：用户附会话截图与主日志问「派 agy xagent，没额度后没自动切号呢，而是 xagent 断开了」。现场实证：派发 `antigravity` / `claude-opus-5-5` / `high` 的只读审核 XAgent（槽 3，`thirdParty` 通道）跑到第 35 轮命中真实 429，`agy` 在同一回合把
+`⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s.`
+当普通 assistant 文本吐出并以 `stopReason: 'end_turn'` 收尾；本端却按正常完成结算（`child.settled` 的 `status: completed` / `closeReason: normal`），报错文案被当成 `resultSummary` 回传父会话。同一账号池里 `thirdParty` 有余量的备用槽当时就在，`antigravityAutoSwitch` 也是开的。
+
+**判据：功能设计遗漏（非纯代码 bug）** —— 硬额度通知识别当初只按 Gemini 家族的单一模板规划，漏了第三方模型通道的官方模板：
+
+- 模板差异两处：主语 `Individual quota reached` vs `Third-party quota reached`；第三方模板多一句 `Please switch to Gemini models or upgrade …`。
+- `QUOTA_NOTICE_CORE_SOURCE` 写死 `Individual … Please upgrade your subscription …`，于是 `antigravityQuotaNotice` / `isAntigravityQuotaNoticeText` / `parseAntigravityQuotaResetMs` 对第三方模板全返回 `undefined`。
+- 连锁：`decidePromptStop` 落 `{ kind: 'end' }`（`unrecognizedQuota` 兜底也只认 `Individual quota reached`）→ 适配器不发 `quotaExhausted` → `ChildRunner` 按 `completed / normal` 释放子会话 → 恢复器从未收到 quota 失败，自动切号链根本没启动。
+- 更根本的问题：五个消费点各自内联只认 `Individual` 的半条正则（`antigravityStopPolicy` / `antigravityTurnError` / `antigravityContinuation` / `antigravityWarmupExecutor` / `antigravityFailure`），任何一处漏配都会让整条恢复链静默失效。
+
+**落地**：
+
+1. **单一真源（`src/main/providers/antigravity/antigravityQuota.ts`）**：`QUOTA_NOTICE_HEAD_SOURCE` 改为 `(?:Individual|Third-party)\s+quota\s+reached`；`QUOTA_NOTICE_CORE_SOURCE` 补可选 `switch\s+to\s+Gemini\s+models\s+or\s+`；`QUOTA_NOTICE_PATTERN` 补 `i` 标志与可选末尾句号（与 `QUOTA_NOTICE_HEAD_PATTERN` / `QUOTA_RESET_DETAIL_PATTERN` 同口径，容忍上游大小写与标点微调）。导出 `hasAntigravityQuotaReachedHeader(text)` 作为「是否官方硬额度通知」的唯一谓词；`parseAntigravityQuotaResetMs` 同源解析 `4h56m47s` → `17 807 000ms`。正文引用（前缀分析语、「接下来我继续执行」等非末尾片段）仍不误判。
+2. **五个消费点改走共享谓词**：
+   - `antigravityStopPolicy.ts`：`end_turn` 的 `unrecognizedQuota` 审计兜底；
+   - `antigravityTurnError.ts`：`isAntigravityGenericResourceExhausted` 的排除项 —— 硬额度不再被降级成 `antigravity-transient` 通用 429、也不再跳过切号；
+   - `antigravityContinuation.ts`：`isAntigravitySubagentHardQuotaDetail` —— 原生子代理 / Swarm Worker 命中第三方额度也能上浮父会话；
+   - `antigravityWarmupExecutor.ts`：预热失败分类（`quotaExhausted: true` 回填）；
+   - `antigravityFailure.ts`：抽出 `parseAntigravityExecutorError`（`parseAntigravityTerminalNotice` 与 `parseAntigravityFailureLog` 共用），无 `RESOURCE_EXHAUSTED (code 429)` 前缀的裸 `agent executor error: … Quota reached …` 行也归 `kind: 'quota'`。
+3. **切号链效果**：回合以 `antigravity-quota-exhausted` + `quotaExhausted: true` 收尾 → `antigravityRecovery.observe` 用 `parseAntigravityQuotaResetMs` 得 `quotaResetMs` 传 `findFailover` → `accountFailover.verifyFailoverSource` 给源槽 `thirdParty` 通道写冷却（**`/usage` 仍回报 100% 可用也以官方 `Resets in` 为准**，显式证据压过滞后读数），`cooldowns.gemini` 不被误写（通道隔离）→ 交接备用槽并 `resume` 续跑。`turnSettle` 把旧槽的 `error` 挂起到新槽发起 `turn.started`，新槽首帧清空旧槽流式残留，XAgent `resultSummary` 与父会话提示只含备用槽结果。
+
+**回归锚点**：
+
+- `src/main/providers/antigravity/antigravityQuota.test.ts`：Third-party 模板正例（含 `⚠` 前缀、分块换行、`0s`、混合大小写、省略末尾句号）、反例（正文引用、非末尾片段、`disk quota reached`）、`parseAntigravityQuotaResetMs('… Resets in 4h56m47s.')` → `17 807 000`。
+- `src/main/engine/antigravity/antigravityStopPolicy.test.ts` / `antigravityTurnError.test.ts` / `antigravityContinuation.test.ts` / `antigravityWarmup.test.ts`：五个消费点各自的第三方模板断言。
+- `src/main/engine/antigravity/antigravityFailure.test.ts`：无 gRPC code 前缀的 `agent executor error … Quota reached` 行归 `kind: 'quota'`。
+- `src/main/engine/antigravity/AntigravityAdapter.test.ts`：「第三方模型 `Third-party quota reached` 即使以 `end_turn` 返回，也转为 quota error 触发恢复链」。
+- `test/xagentAntigravityFailover.test.ts`：两例基于真实 `AntigravityAdapter` + fake `agy` + `SessionManager` + `XAgentService` 的切号闭环 —— ①`/usage` 报 `thirdParty` 为 0 时按 `/usage` 重置时间钉冷却；②`/usage` 仍报 100% 可用时凭 `Resets in 4h56m47s` 钉冷却。两例都断言：源槽只发一条 `antigravity-quota-exhausted` / `quotaExhausted: true` 错误、`cooldowns.gemini` 未写、子会话切到 2 号槽、`task.error` 为空、`resultSummary` 与父会话提示含备用槽结果且不含额度文案。
+
+**验证**：提交态定向 `npx vitest run` 上述 8 文件 **174 例全绿**（`antigravityQuota` 28 / `antigravityStopPolicy` 8 / `antigravityTurnError` 10 / `antigravityContinuation` 10 / `antigravityFailure` 21 / `antigravityWarmup` 22 / `AntigravityAdapter` 68 / `xagentAntigravityFailover` 7）；改动文件 `oxlint` 0 warning / 0 error，`tsc -p test/tsconfig.json --noEmit` exit 0，`hooks-guard` / `check-reuse` / `check-deps` 通过。按契约 417 **未跑全量**；`AntigravityAdapter.continuation.test.ts`（52 例）在九文件并发重负载下曾有一条 15ms 定时器用例抖动，单独复跑 52/52 全绿（与本改动无交集）。
+
+**待用户实测**：准备两槽 —— 其中一个 `thirdParty`（Claude / GPT）5h 或周额度已耗尽且未到重置点，另一个有余量，`antigravityAutoSwitch` 开启；派 `antigravity` / `claude-opus-5-5` 的 XAgent 跑到命中 `Third-party quota reached`。期望：界面出现 quota 错误而非「完成」，源槽 `thirdParty` 进入冷却，自动切到备用槽继续跑，最终由备用槽把结果回传父会话。
+
+**行为口诀**：**「额度文案认模板不认家族：一处真源管全量，消费点只准复用一个谓词；`Resets in` 是官方重置证据，`/usage` 滞后也得让路」**。
