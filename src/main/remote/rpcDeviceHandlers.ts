@@ -209,7 +209,9 @@ export function deviceSetVisibility(
   params: Record<string, unknown>,
   ctx: RpcCtx,
 ): RemoteVisibilityResult {
-  return host.deps.service.resume.setConnHidden(ctx.connId, params.hidden === true);
+  const hidden = params.hidden === true;
+  host.deps.hub?.setConnHidden(ctx.connId, hidden);
+  return host.deps.service.resume.setConnHidden(ctx.connId, hidden);
 }
 
 /** 手机端日志回传（device.logs）：运行期 warn/error 批量 + 上次异常启动的面包屑。
@@ -487,7 +489,7 @@ export function screencastSubscribe(host: RpcDeviceHost, params: Record<string, 
   const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
   const kindRaw = params.kind;
   const kind = kindRaw === 'browser' || kindRaw === 'computer' || kindRaw === 'auto' ? kindRaw : 'auto';
-  return requireHub(host).subscribe(ctx.connId, ctx.deviceId, meta.id, kind, params.binary === true);
+  return requireHub(host).subscribe(ctx.connId, ctx.deviceId, meta.id, kind, params.binary === true, params.ack === true);
 }
 
 export function screencastUnsubscribe(host: RpcDeviceHost, params: Record<string, unknown>, ctx: RpcCtx): { ok: true } {
@@ -524,9 +526,12 @@ export function screencastUnlockInput(host: RpcDeviceHost, params: Record<string
   return { ok: true, expiresAt };
 }
 
-/** screencast.stat — 手机端渲染滞后反馈（自适应降级数据源；低频：≥5s/次）。 */
-export function screencastStat(host: RpcDeviceHost, params: Record<string, unknown>): { ok: true } {
+/** screencast.stat — 手机端渲染滞后反馈与解码确认（自适应降级 + 端到端信用窗口数据源）。 */
+export function screencastStat(host: RpcDeviceHost, params: Record<string, unknown>, ctx?: RpcCtx): { ok: true } {
   const meta = requireRemoteSession(host.deps.sessions, params.sessionId);
-  requireHub(host).stat(meta.id, params.behindMs);
+  requireHub(host).stat(meta.id, params.behindMs, {
+    connId: ctx?.connId,
+    ackFrameId: params.ackFrameId,
+  });
   return { ok: true };
 }

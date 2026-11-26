@@ -903,6 +903,22 @@ body {
     transform: translateY(0) scale(1);
   }
 }
+
+@keyframes live-tap-ripple {
+  0% {
+    opacity: 0.9;
+    transform: translate(-50%, -50%) scale(0.35);
+  }
+
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(1.45);
+  }
+}
+
+.live-tap-ripple {
+  animation: live-tap-ripple 320ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
 /* ============ 发送钮长按翻面（中止彩蛋，与桌面同构）============
    执行中带草稿时长按 500ms：时钟 ⇄ 中止 原地翻面。
    ⚠ 核心抗闪烁设计（2026-10-02 实测踩坑，同桌面 index.css）：

@@ -65,7 +65,7 @@ import { ALLOW_SESSION_ALL_OPTION_ID, ApprovalBroker, ApprovalEnvelopeRouter } f
 import { MCP_CALL_BODY_MAX, McpLoopback } from '../infra/mcpLoopback';
 import { COMPUTER_MCP as MCP_SERVER } from '../infra/mcpServerScript';
 import { ComputerHost } from './ComputerHost';
-import { diffPercent, sampleBitmap } from './screenDiff';
+import { diffPercent, hasVisualChange, isBlankSample, sampleBitmap } from './screenDiff';
 import {
   BUDGET,
   COMPUTER_TOOLS,
@@ -140,9 +140,11 @@ export interface ComputerStreamProfile {
   maxDim: number;
 }
 
-/** 桌面推流帧：data = base64 JPEG；screenWidth/Height = 桌面物理尺寸（触控坐标反算用）。 */
+/** 桌面推流帧：优先携带 jpeg Buffer 供二进制通道零拷贝直发，data 留给老 JSON 订阅惰性回退；
+ *  screenWidth/Height = 侧车坐标空间尺寸（Windows 96-DPI 逻辑坐标 / Linux X11 物理像素）。 */
 export interface ComputerStreamFrame {
   data: string;
+  jpeg?: Buffer;
   width: number;
   height: number;
   screenWidth: number;
@@ -458,10 +460,16 @@ export class ComputerService {
   /** 桌面推流订阅者（全局单流多路扇出：屏幕只有一块，所有观测会话共享同一抓帧循环）。 */
   private readonly streamSubs = new Set<{ onFrame: (f: ComputerStreamFrame) => void; onState: (s: ComputerStreamState) => void }>();
   private streamTimer: NodeJS.Timeout | undefined;
+  private streamNudgeTimer: NodeJS.Timeout | undefined;
   private streamInFlight = false;
   private streamSample: Uint8Array | undefined;
   private streamLastSentAt = 0;
   private streamPaused = false;
+  private streamFailCount = 0;
+  private streamBlankStreak = 0;
+  private streamForceNext = false;
+  /** 启停代次：防止停止/重启前已发出的异步抓帧完成后写串到新流。 */
+  private streamGen = 0;
   /** 推流失败日志节流：true = 连续失败期已记首条 warn，恢复成功前不再重复刷。 */
   private streamFailing = false;
   private streamProfile: ComputerStreamProfile = { intervalMs: 700, quality: 60, maxDim: 1280 };
@@ -477,8 +485,19 @@ export class ComputerService {
     this.pushState();
   }
 
+  /** 触控输入或前台恢复后即时补帧（90ms 防抖，绕过帧差跳帧阈值）。 */
+  nudgeScreenStream(): void {
+    if (this.streamSubs.size === 0 || !this.streamTimer) return;
+    this.streamForceNext = true;
+    if (this.streamNudgeTimer) clearTimeout(this.streamNudgeTimer);
+    this.streamNudgeTimer = setTimeout(() => {
+      this.streamNudgeTimer = undefined;
+      void this.streamTick();
+    }, 90);
+  }
+
   /**
-   * 订阅桌面主屏推流（desktopCapturer 现抓 + 帧差跳帧，不经侧车）。锁屏期间
+   * 订阅桌面主屏推流（desktopCapturer 现抓 + 局部帧差跳帧，不经侧车）。锁屏期间
    * 停止抓帧并报 paused/locked（隐私底线：锁屏画面不出主机）。多订阅共享同一
    * 循环，全部退订即停。首帧立即发（不等首个间隔）。
    */
@@ -489,7 +508,11 @@ export class ComputerService {
     this.streamProfile = profile;
     this.streamSubs.add(cbs);
     if (!this.streamTimer) {
+      this.streamGen += 1;
       this.streamPaused = false;
+      this.streamFailCount = 0;
+      this.streamBlankStreak = 0;
+      this.streamForceNext = true;
       this.streamTimer = setInterval(() => void this.streamTick(), profile.intervalMs);
       void this.streamTick();
       log.info('computer', 'screen stream started', { intervalMs: profile.intervalMs, maxDim: profile.maxDim });
@@ -500,10 +523,21 @@ export class ComputerService {
         if (stopped) return;
         stopped = true;
         this.streamSubs.delete(cbs);
-        if (this.streamSubs.size === 0 && this.streamTimer) {
-          clearInterval(this.streamTimer);
-          this.streamTimer = undefined;
+        if (this.streamSubs.size === 0) {
+          this.streamGen += 1;
+          if (this.streamTimer) {
+            clearInterval(this.streamTimer);
+            this.streamTimer = undefined;
+          }
+          if (this.streamNudgeTimer) {
+            clearTimeout(this.streamNudgeTimer);
+            this.streamNudgeTimer = undefined;
+          }
           this.streamSample = undefined;
+          this.streamPaused = false;
+          this.streamFailCount = 0;
+          this.streamBlankStreak = 0;
+          this.streamForceNext = false;
           this.streamFailing = false;
           log.info('computer', 'screen stream stopped', {});
         }
@@ -514,6 +548,7 @@ export class ComputerService {
   private async streamTick(): Promise<void> {
     if (this.streamInFlight || this.streamSubs.size === 0) return;
     this.streamInFlight = true;
+    const myGen = this.streamGen;
     try {
       if (this.isLocked()) {
         if (!this.streamPaused) {
@@ -523,43 +558,70 @@ export class ComputerService {
         return;
       }
       const thumbnail = await this.capturePrimaryThumbnail(this.streamProfile.maxDim);
+      if (myGen !== this.streamGen || this.streamSubs.size === 0) return;
+      this.streamFailCount = 0;
       if (this.streamFailing) {
         this.streamFailing = false;
         log.info('computer', 'screen stream capture recovered', {});
       }
-      const size = thumbnail.getSize();
-      if (size.width <= 0 || size.height <= 0) return;
-      // 帧差跳帧：画面没变不重复发（心跳带宽浪费）；至多 4s 强制一帧保活。
-      const bmp = thumbnail.toBitmap();
-      const channels = bmp.length / (size.width * size.height);
-      const now = Date.now();
-      if (Number.isInteger(channels) && channels >= 3) {
-        const sample = sampleBitmap(bmp, size.width, size.height, channels);
-        const prev = this.streamSample;
-        this.streamSample = sample;
-        if (prev && prev.length === sample.length && diffPercent(prev, sample) < 1.2 && now - this.streamLastSentAt < 4000) return;
-      }
-      this.streamLastSentAt = now;
-      const primary = screen.getPrimaryDisplay();
-      const frame: ComputerStreamFrame = {
-        data: thumbnail.toJPEG(this.streamProfile.quality).toString('base64'),
-        width: size.width,
-        height: size.height,
-        screenWidth: primary.size.width,
-        screenHeight: primary.size.height,
-      };
+      // 先清除暂停态再做帧差判等：避免捕获恢复后画面恰好未变时被早退挡住，卡死在全屏模糊错误遮罩上。
       if (this.streamPaused) {
         this.streamPaused = false;
         for (const s of this.streamSubs) s.onState({ paused: false });
       }
+      const size = thumbnail.getSize();
+      if (size.width <= 0 || size.height <= 0) return;
+      // 缩到 64×64 后再 toBitmap（~16KB 替代 1080p 8.3MB 原始位图拷贝），局部+全局帧差跳帧。
+      const small = typeof thumbnail.resize === 'function' ? thumbnail.resize({ width: 64, height: 64, quality: 'good' }) : thumbnail;
+      const smallSize = small.getSize();
+      const bmp = small.toBitmap();
+      const channels = smallSize.width > 0 && smallSize.height > 0 ? bmp.length / (smallSize.width * smallSize.height) : 0;
+      const now = Date.now();
+      let nextSample: Uint8Array | undefined;
+      const force = this.streamForceNext;
+      this.streamForceNext = false;
+      if (Number.isInteger(channels) && channels >= 3) {
+        const sample = sampleBitmap(bmp, smallSize.width, smallSize.height, channels);
+        // 瞬态全黑帧毛刺过滤（DXGI/WGC 桌面切换偶发全 0 帧）：跳过单拍黑帧，连续 2 拍真黑屏照常送出。
+        if (this.streamSample && isBlankSample(sample)) {
+          this.streamBlankStreak += 1;
+          if (this.streamBlankStreak < 2) return;
+        } else {
+          this.streamBlankStreak = 0;
+        }
+        const prev = this.streamSample;
+        if (!force && prev && !hasVisualChange(prev, sample) && now - this.streamLastSentAt < 15_000) {
+          return;
+        }
+        nextSample = sample;
+      }
+      // 仅在真正发出帧时刷新基线（防缓慢打字期间每拍覆写基线导致误差永不累积）。
+      if (nextSample) this.streamSample = nextSample;
+      this.streamLastSentAt = now;
+      const primary = screen.getPrimaryDisplay();
+      // 坐标空间按平台与侧车严格对齐：Windows 侧车未声明 dpiAware（使用 96-DPI 逻辑坐标 primary.size），
+      // Linux X11 xdotool 使用物理像素（primary.size * scaleFactor）。
+      const coordScale = process.platform === 'linux' ? (primary.scaleFactor || 1) : 1;
+      const jpeg = thumbnail.toJPEG(this.streamProfile.quality);
+      const frame: ComputerStreamFrame = {
+        data: '',
+        jpeg,
+        width: size.width,
+        height: size.height,
+        screenWidth: Math.round(primary.size.width * coordScale),
+        screenHeight: Math.round(primary.size.height * coordScale),
+      };
       for (const s of this.streamSubs) s.onFrame(frame);
     } catch (err) {
+      if (myGen !== this.streamGen || this.streamSubs.size === 0) return;
+      this.streamFailCount += 1;
       // 连续失败期只记首条（锁屏/显卡瞬断会按 intervalMs 逐帧刷屏），恢复记一条 info。
       if (!this.streamFailing) {
         this.streamFailing = true;
         log.warn('computer', 'screen stream capture failed', { error: err instanceof Error ? err.message : String(err) });
       }
-      if (!this.streamPaused) {
+      // 连续 2 次失败才置 paused（防单次瞬态抓取抖动让手机端闪出全屏毛玻璃遮罩）。
+      if (this.streamFailCount >= 2 && !this.streamPaused) {
         this.streamPaused = true;
         for (const s of this.streamSubs) s.onState({ paused: true, reason: 'error', message: err instanceof Error ? err.message : String(err) });
       }
@@ -568,8 +630,9 @@ export class ComputerService {
     }
   }
 
-  /** 手动高质量单帧（手机端下拉刷新兜底）：复用审批截图同一取帧路径。 */
+  /** 手动高质量单帧（手机端下拉刷新兜底）：保留锁屏隐私红线，复用审批截图同一取帧路径。 */
   async captureNow(): Promise<{ data: string; width: number; height: number } | undefined> {
+    if (this.isLocked()) return undefined;
     const data = await this.captureScreenJpeg();
     if (!data) return undefined;
     const sc = this.lastShotScale;
@@ -611,6 +674,7 @@ export class ComputerService {
           break;
       }
       this.invalidateTreeCache();
+      this.nudgeScreenStream();
       log.info('computer', 'remote input injected', {
         kind: action.kind,
         sessionId,
@@ -1259,10 +1323,14 @@ export class ComputerService {
   private async capturePrimaryThumbnail(maxDim: number = BUDGET.screenshotMaxDim): Promise<NativeImage> {
     const primary = screen.getPrimaryDisplay();
     const { width, height } = primary.size;
-    const scale = Math.min(1, maxDim / Math.max(width, height));
+    // HiDPI 屏按物理像素请求缩略图并按 maxDim 等比封顶（不改坐标空间，仅提升画面文字清晰度）。
+    const sf = primary.scaleFactor && primary.scaleFactor > 1 ? primary.scaleFactor : 1;
+    const physW = Math.round(width * sf);
+    const physH = Math.round(height * sf);
+    const scale = Math.min(1, maxDim / Math.max(physW, physH));
     const thumbnailSize = {
-      width: Math.max(1, Math.round(width * scale)),
-      height: Math.max(1, Math.round(height * scale)),
+      width: Math.max(1, Math.round(physW * scale)),
+      height: Math.max(1, Math.round(physH * scale)),
     };
     let lastSourceCount = 0;
     let lastEmptyCount = 0;

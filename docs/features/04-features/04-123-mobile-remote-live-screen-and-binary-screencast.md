@@ -28,7 +28,7 @@
 │ │  - 安全接管 (inputUnlock) │ │     │  - 零拷贝目标客户端单播   │     │                │ 点击展开         │
 │ └─────────────┬─────────────┘ │     │  - 非 host 发二进制 4002   │     │ ┌──────────────▼────────────────┐ │
 │               │ 扇出          │     │  - 未知 conn 丢弃防广播    │     │ │ LiveScreenOverlay (全屏观测)  │ │
-│       ┌───────┴───────┐       │     └──────────────▲─────────────┘     │ │  - 双缓冲 Blob URL 上屏       │ │
+│       ┌───────┴───────┐       │     └──────────────▲─────────────┘     │ │  - canvas 单面原子上屏        │ │
 │       ▼               ▼       │                    │                   │ │  - 零权限 CSS 90° 旋转横屏    │ │
 │   [Browser]      [Computer]   │WSS (Binary 直发)   │ WSS (Binary 直发) │ │  - 触控坐标/滚轮逆旋转映射    │ │
 │   CDP Screencast  桌面截屏    ├────────────────────┴───────────────────┤ │  - 最快帧基线归零 (钟差自适应)│ │
@@ -118,9 +118,8 @@
   不碰 JPEG payload，仅读元信息，零拷贝极速单播转发。
 
 ### 3.3 移动端全屏观测层（`mobile/src/components/LiveScreenOverlay.tsx`）
-- **双缓冲图片上屏与句柄销毁**：
-  - 维护 `activeBuffer`（0 或 1）；新帧到达后生成新的 Blob URL 挂载到备用缓冲层，图片加载完成（`onLoad`）后翻转当前可见层并触发轻微淡入，随后主动调用 `URL.revokeObjectURL(prevUrl)` 释放旧句柄；
-- **手势交互全链路**：
+- **单面原子上屏（2026-11-27 由「双缓冲 `<img>` + Blob URL 交叉淡入」改造，见 §7.1）**：解码与绘制下沉到叶子 `liveFramePipeline.ts` —— `createImageBitmap` 离主线程解码 → `rAF` 单同步 turn 内改尺寸并 `ctx.drawImage` 覆写同一张 `<canvas>` → `bmp.close()` 归还显存；单槽 latest-wins，慢帧不积压；卸载清空 `canvas.width/height` 归还 WebKit 显存配额。旧方案的两层 `opacity` 交叉淡变（每帧透出约 25% 底色）与「<120ms 连帧覆写仍在淡出的层」已在改造中删除；
+- **手势交互全链路**（纯几何抽到叶子 `liveScreenGeometry.ts`）：
   - 单指平移（Pan）：计算偏移量并限定边界（`Math.min/max` 防画面滑出视口）；
   - 双指捏合缩放（Pinch）：计算双指欧氏距离与中心点，支持 1.0x ~ 4.0x 平滑连续缩放；双指中心点对齐缩放锚点；
   - 双指上下滑动：映射为桌面垂直滚轮（`wheel`），反向发送滚轮增量 RPC；
@@ -226,6 +225,53 @@ export interface RemoteScreencastInputParams {
   - 生产服务器（HK VPS）执行系统探针：使用真实公网 Token 与 Bearer 握手，跨公网发送 2195 字节二进制帧，校验接收方收到的 Buffer 与发送方逐字节完全等同（`PROD BINARY OK — byte-identical through production relay, 2195 bytes`）；
   - BBR 拥塞控制配置确认：VPS 执行 `sysctl net.ipv4.tcp_congestion_control` 确认输出 `bbr`，`lsmod | grep bbr` 确认内核模块加载成功；
   - 移动端 PWA 静态资源重新打包构建并部署上线，哈希与版本校验一致。
+
+---
+
+## 7. 2026-11-27 补强：画面闪烁根治与观测链路端到端收口
+
+用户反馈「手机端执行浏览器控制和电脑控制时有实时观看和操作，效果还行，就是偶尔画面会闪烁一下」，并要求从架构、性能、体验三面找可优化之处。经三路独立评审（原生审核子代理、原生独立架构子代理、Kimi XAgent 各出一份独立方案）汇成权威方案后一次性落地。
+
+- **判据：跨端画面观测只按「能出帧」规划，未按「稳定观感 + 弱网自愈 + 跨端语义一致」规划（功能设计遗漏）**，同批另收口若干纯代码缺陷。设计遗漏侧：① 渲染层规划的是「双 `<img>` + 120ms `opacity` 交叉淡变」，交叉期中点合成不透明度仅约 0.75（每帧透出约 25% 岸色底），且间隔 <120ms 的连帧会覆写仍在淡出的上一层；② 传输侧只规划「事后丢帧」，没有发送侧高水位与端到端信用窗口，画面帧与点击/审批/心跳共用一条 WS 时会队头阻塞，甚至撞中继 2MiB 慢消费强杀；③ 后台/锁屏省流只规划到会话推送（`device.setVisibility`），没覆盖画面推流与采集；④ 浏览器源只规划「启动时绑一次页」，AI 切页/新建 tab 后画面停在旧页、触控落点却在新页（画面与操控分脑）；⑤ 滚轮方向只按单源实现，browser 与 computer 方向相反且缺横向滚动；⑥ 手动快照被当实时帧走同一通道，污染帧序号与钟差基线；⑦ 浏览器源「静态页 4s 无帧 = 被遮挡」的单一判据会永久降级到低频轮询且无回切路径。纯代码缺陷侧（按黄金判据不入功能点，登记避坑模式）：多设备状态去重串与档位取值写回流级共享字段、推流暂停态清理晚于帧差早退、`captureNow` 漏锁屏校验、`blob:` URL 在丢弃分支未回收、桌面缓存帧重放时伪造当前时间戳。
+
+### 7.1 手机端渲染：单面原子上屏（零闪烁 · 零泄漏）
+
+- 新增叶子 `mobile/src/components/liveFramePipeline.ts`：L1 = `createImageBitmap(blob)` 离主线程解码 → `requestAnimationFrame` 内**单同步 turn** 改 `<canvas>` 尺寸并 `ctx.drawImage` 原子覆写 → 立即 `bmp.close()`；L2 = 无 `createImageBitmap` 时离屏 `new Image()` + `img.decode()`（瞬态 `blob:` URL 在 `finally` 立即回收）；L3 = 无 2D 上下文（jsdom / 极端 WebView）回落**无 `opacity` 过渡**的单 `<img>` 直切。单槽 latest-wins（解码在途只保留最新待解码帧），`reset()` / `dispose()` 递增代次、取消在途 rAF、清空 `canvas.width/height` 归还 WebKit 显存配额。
+- 新增叶子 `mobile/src/components/liveScreenGeometry.ts`：契约 44 的 $R(-90^\circ)$ 手势逆变换、`contain` 几何点击映射、缩放平移钳位与滚轮载荷（`wheelDom` 自然方向 + 横向 `deltaX`）抽成纯函数可单测。
+- `mobile/src/rpc/client.ts`：二进制帧入口不再预建 `blob:` URL，直接透传 `jpeg: Uint8Array`（`data` 留空），未挂载 / 后台 / 乱序 / 滞后丢弃的帧随 GC 回收。
+- `LiveScreenOverlay.tsx`：舞台改单 `<canvas className="block h-full w-full select-none object-contain">`（与 `mapPoint` 的 `contain` 几何像素级同源，修掉旧 `<img>` 只写 `max-*` 时降档帧不放大导致的点偏）；`refreshSnapshot` 走独立快照旁路（不写 `skewRef`、不占 `lastFrameIdRef`，优先用桌面返回的 `timestamp`）。
+
+### 7.2 端到端流控（零 VPS 升级即可生效）
+
+- `src/main/remote/relayLeg.ts`：新增 `bufferedAmount` 读口与 `SCREENCAST_WS_HIGH_WATER_BYTES = 256 KiB` 高水位 —— 超限直接丢画面帧并返回 `false`，保护控制面 RPC。
+- `src/main/remote/screencastHub.ts`：协商式 `ack` 滑动窗口（`MAX_IN_FLIGHT_FRAMES = 2`，满窗 latest-wins 暂存，`ACK_STALL_TIMEOUT_MS = 2500` 超时自动放行防死锁）；`pushBinaryTo` 返回布尔并据此丢帧；`jpeg: Buffer` 直传消除 Buffer→base64→Buffer 往返（仅老 JSON 订阅者惰性编码）。
+- `remoteService.ts` / `rpcSystemRoutes.ts` / `rpcDeviceHandlers.ts`：`screencast.stat` 带 `ctx` 传入 `connId` 与 `ackFrameId`，且**免扣主业务令牌桶**（2–5 fps 的上行确认不会撞 `RATE_REFILL_PER_SEC = 3` 被踢）；`screencast.subscribe` 透传 `ack` 协商并回 `ack` / `caps.wheelDom`。
+- `resources/relay-server/relay.js`：下行 `bufferedAmount > 512 KiB` 直接丢弃 `0xCB` 画面帧（纵深防御；内置局域网中继立即生效，外网 VPS 无需同步升级）。协议仍为 binary v1，扩展字段全部可选。
+
+### 7.3 后台/锁屏省流与状态账本
+
+- `device.setVisibility` 联动 `ScreencastHub.setConnHidden`：该 conn 立即停推帧；某流**全部**订阅者隐藏满 `HIDDEN_SUSPEND_MS = 3000` 后暂停底层采集，任一订阅者回前台立即恢复并补发最新帧（老版本手机 PWA 也直接受益）。
+- 每订阅独立 `lastStateJson`（不再由第一台设备吃掉去重串）；拆分 `lastSourceFrameAt` 与 `lastClientHealthyAt`（后者只由客户端健康回执刷新），触底档仍刷新降级时间戳，升档在「升后 30s 内又降」时按 `45s → 90s → 180s` 指数退避；多流 computer 档位取最保守 `Math.max`；停流清零历史档位与缓存帧。`ComputerService.captureNow()` 补 `isLocked()` 拦截（锁屏画面不出主机）。
+
+### 7.4 采集侧：切页跟随、静态页不误降级、跟手补帧
+
+- `browserScreencast.ts`：冷启动保留 2.5s watchdog 兜底 0×0 隐藏 WCV；出过帧后不再因 4s 静止永久杀 cast，改由 `notifyActivity()` 后 1.5s 无帧发**单帧探针**，画面字节未变即继续留在 cast，确变了才切 poll；`retarget(nextPage, nextOrigin)` 热切页跟随（迁 CDP 会话与 `ActionOverlay`、优先恢复 cast、不发 `reason:'error'`）；poll 同帧字节去重 + 缓存页面真实 CSS 视口防 HiDPI 点偏；单次 base64 解码同时供 SOF 尺寸与 `jpeg: Buffer` 透传；`nudge()` 触控后补帧。
+- `screencastRegistry.ts` 增 `retarget` / `nudge` / `notifyActivity`（走既有 `transition` 串行锁）；`BrowserService` 在 `beginActing` / `setBuiltinActionPage` / `repointAppPage` / `bindRefPage` 四处接线；`remoteInput.ts` 支持 `deltaX` 并在注入后 `nudgeScreencast`。
+- `ComputerService.ts`：`streamGen` 代次防异步旧抓帧写串；连续 2 拍失败才报 `error` 暂停（`locked` 立即），清暂停**先于**帧差早退；`64×64` 缩图采样（~16KB 替代 1080p 8.3MB 位图拷贝）+ 局部变化判定 `hasVisualChange`（全局 ≥0.8% **或** ≥2 个网格变动 ≥14）+ 瞬态全黑帧 `isBlankSample` 单拍过滤；基线只在真正发帧时刷新（缓慢打字的误差得以累积）；静态保活从 4s 放宽到 15s；`jpeg: Buffer` 直出；HiDPI 抓图按物理像素封顶 `maxDim`，坐标空间按平台精确分流（Windows 侧车未声明 `dpiAware` → DIP；Linux X11 → 物理像素）；`remoteInput` 成功后 90ms 防抖 `nudgeScreenStream()` 强制补帧。
+
+### 7.5 体验层
+
+- 舞台内浮动按钮与暂停/错误遮罩统一挂 `data-stage-control`（触控态不穿透成远程点击，杜绝误点桌面右上角关闭 `×`），`onTouchCancel` 拆为独立回调、绝不触发点击；点击/长按右键在落点绘制 0ms 本地涟漪（`mobile/src/styles/index.css` 的 `.live-tap-ripple`）。
+- 有画面时瞬态 `error` / `occluded` 先给 1s 轻量胶囊宽限再升全屏遮罩（`locked` 仍 0ms 立即）；手动 CSS 横屏的退出钮升级为紧凑浮控胶囊（退出横屏 / 触控开关 / 缩放复位），快捷键条随旋转容器贴底。
+- `LiveTicker.tsx` 去掉盖在动态画面上的 `backdrop-filter: blur(16px)`（每帧回读模糊会引起闪烁与高 GPU 耗电），并改为内部订阅 `streamBySession`（`stream` prop 保留兼容单测），不再让每 150ms 吐字触发整棵观测层重渲染。
+
+### 7.6 验证
+
+- `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）**exit 0**；改动文件 `oxlint` **0 error**（3 条警告均为存量无关 import）。
+- 定向 `npx vitest run` **18 文件 / 198 例全绿**：`liveFramePipeline` / `liveScreenGeometry` / `LiveScreenOverlay.reconnect` / `LiveTicker` / `client.imageFrame` / `screencastBinary` / `test/screencastBinary.wire-format` / `screencastHub` / `relayLoopback` / `browserScreencast` / `screencastRegistry` / `screencastTool` / `BrowserServiceActionOverlay` / `screenDiff` / `ComputerService` / `webAgentBridgeHost` / `captureSurfacePolicy` / `packGate.smoke`。按契约 417 **未跑全量**。
+- **待用户实测**（真机 iOS Safari / Android Chrome PWA，需重新打包桌面端与手机 PWA）：① 浅色网页与桌面应用静置 60s 不再有换帧暗闪 / 4s 周期暗闪 / 45s 重启闪断；② 连续点「刷新」后实时流不冻屏；③ browser 与 computer 两源单指上滑均为自然向下滚动、点击处有涟漪、小控件改动 100–200ms 内可见；④ AI `new_page` / `select_page` 后画面无缝跟随；⑤ 锁屏期点刷新不透出锁屏画面，手机切后台 10s 再回前台 1s 内秒出最新帧。
+
+> **行为口诀**：**「一块画布原子覆写 —— 旧帧留到新帧解码完；流控在发端掐 —— 高水位丢画面、ack 满窗留最新；看不见就别抓 —— 全部隐藏才停源，回来先补一帧」**。
 
 ---
 

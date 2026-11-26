@@ -1,16 +1,21 @@
 /**
  * browserScreencast — 会话活动页的 CDP 画面推流（手机远程观测的 browser 源）。
  *
- * 设计（按本库基建重写，按本库基建重写）：
+ * 设计：
  * - cast 模式：`Page.startScreencast`（jpeg，maxWidth/maxHeight 等比缩放）；
  *   pacer 时间节流 latest-wins 合并，**ack 跟着发送/丢弃走**（CDP 不 ack 不发
  *   下一帧 = 天然产帧背压，节流窗口内的旧帧立即 ack 释放 Chromium）。
- * - poll 兜底：cast 挂起（最小化遮挡停帧 / 内置 WCV 静止页不出帧）时切
- *   `Page.captureScreenshot` 低频轮询 —— 策略由 `pollScreenshotParams` 统一决定
- *   （`origin === 'builtin'` 用 `fromSurface:true`，防 Windows 下误抓宿主聊天窗口；
- *   受管 Chrome/桌面应用保持 `fromSurface:false`）；连续失败才报 paused/occluded。
- * - 帧几何：JPEG SOF 头零依赖解析真实像素尺寸 + CDP metadata 的 CSS 视口尺寸
- *   一并外发，手机端据此把触控落点反算回 CSS 视口坐标。
+ * - 防误降级（静态页不踢进 poll）：冷启动保留 2.5s watchdog（兜底 0×0 隐藏内置 WCV）；
+ *   一旦 cast 出过帧，不再因为页面静止 4s 就永久杀掉 cast —— 改为在活动通知
+ *   （`notifyActivity()`）后 1.5s 无新帧时发起单次截图探针，仅当画面确有变化（证明
+ *   窗口被遮挡/停帧）才切入 poll，静态页永不误降级。
+ * - poll 兜底：切 `Page.captureScreenshot` 低频轮询 —— 策略由 `pollScreenshotParams`
+ *   统一决定（契约 605：`origin === 'builtin'` 恒 `fromSurface:true`）；同帧字节去重，
+ *   并在 `viewportSize()` 为空时缓存页面真实 CSS 视口防 HiDPI 点击坐标偏移。
+ * - 热切页跟随：`retarget(nextPage, nextOrigin)` 在 AI 切换/新建标签页时无缝迁移
+ *   CDP 会话与 `ActionOverlay`，恢复 cast 模式且不发 `reason:'error'` 闪屏。
+ * - 帧几何：单次 base64 解码同时用于 JPEG SOF 尺寸解析与 `jpeg: Buffer` 透传，
+ *   消除 `ScreencastHub` 二次 base64 解码。
  */
 
 import type { CDPSession, Page } from "playwright-core";
@@ -51,6 +56,8 @@ export interface ScreencastProfile {
 export interface ScreencastFrameOut {
   /** base64 JPEG（无前缀）。 */
   data: string;
+  /** 已解码的 JPEG 原始字节（供二进制推送直接复用，避免 hub 二次 base64 解码）。 */
+  jpeg?: Buffer;
   /** 帧真实像素尺寸（SOF 解析；poll 模式同）。 */
   width: number;
   height: number;
@@ -86,14 +93,16 @@ export interface BrowserScreencastDeps {
 const CDP_OP_TIMEOUT_MS = 3_000;
 /** cast 启动后迟迟无帧的看门狗窗口（超时切 poll 兜底）。 */
 const CAST_WATCHDOG_MS = 2500;
-/** cast 曾有帧后停流的判停窗口（最小化/遮挡 → 切 poll 继续出图）。 */
-const CAST_STALL_MS = 4000;
+/** 活动发生后等待 cast 产帧的探针窗口（超时单帧比对，画面确有变化才切 poll）。 */
+const CAST_ACTIVITY_PROBE_MS = 1500;
 /** poll 连续失败转入 paused 的阈值。 */
 const POLL_FAIL_THRESHOLD = 2;
 /** poll 模式发帧间隔下限（截图是主动抓取，比 cast 被动收帧贵）。 */
 const POLL_MIN_INTERVAL_MS = 800;
 /** paused 后的慢速重试间隔。 */
 const PAUSED_RETRY_MS = 3000;
+/** 远程触控后的即时补帧防抖延时。 */
+const NUDGE_DELAY_MS = 80;
 
 /** JPEG SOF 零依赖尺寸解析（不解码；扫描 SOF0–SOF15 标记，跳过 C4/C8/CC）。 */
 export function jpegSize(buf: Buffer): { width: number; height: number } | undefined {
@@ -115,6 +124,7 @@ export function jpegSize(buf: Buffer): { width: number; height: number } | undef
 export class BrowserScreencast {
   private cdp: CDPSession | undefined;
   private page: Page | undefined;
+  private origin: CaptureOrigin;
   private stopped = false;
   private mode: "cast" | "poll" = "cast";
   /** pacer：最近一次发帧时刻与节流窗口内保留的最新帧。 */
@@ -122,11 +132,19 @@ export class BrowserScreencast {
   private pendingFrame: { data: string; sessionId?: number; deviceWidth?: number; deviceHeight?: number } | undefined;
   private pendingTimer: NodeJS.Timeout | undefined;
   private watchdog: NodeJS.Timeout | undefined;
-  private stallTimer: NodeJS.Timeout | undefined;
+  private activityProbeTimer: NodeJS.Timeout | undefined;
+  private activityProbeInFlight = false;
   private pollTimer: NodeJS.Timeout | undefined;
+  private nudgeTimer: NodeJS.Timeout | undefined;
   private pollInFlight = false;
   private pollFails = 0;
   private pausedEmitted = false;
+  /** 最近一次发出帧的字节缓存（供活动探针与 poll 同帧去重用）。 */
+  private lastFrameBuf: Buffer | undefined;
+  /** 最近已知 CSS 视口（当 page.viewportSize() 为 null 时防 HiDPI 点击偏移）。 */
+  private lastDeviceSize: { width: number; height: number } | undefined;
+  /** 每次 attach/retarget 自增，防旧异步探针/poll 写串。 */
+  private pageGen = 0;
   /** 动作标注句柄（per-cast；start 末尾 attach，stop 首部 detach）。 */
   private overlay: ActionOverlay | undefined;
   private readonly onPageGone = (): void => {
@@ -140,6 +158,7 @@ export class BrowserScreencast {
     private readonly onFrame: (f: ScreencastFrameOut) => void,
     private readonly onState: (s: ScreencastStateOut) => void,
   ) {
+    this.origin = deps.origin;
     // 只建对象、不绑页：attach 在 start() 末尾（stop-during-start 不会 attach-after-stop）。
     if (this.deps.overlay) this.overlay = new ActionOverlay(this.deps.overlay);
   }
@@ -147,47 +166,61 @@ export class BrowserScreencast {
   async start(): Promise<void> {
     const page = await this.deps.resolvePage();
     if (this.stopped) return;
-    this.page = page;
-    const cdp = await withTimeout(
-      Promise.resolve(page.context().newCDPSession(page)),
-      CDP_OP_TIMEOUT_MS,
-      "newCDPSession timed out",
-    );
-    if (this.stopped) {
-      await cdp.detach().catch(() => undefined);
+    await this.attachPage(page, false);
+  }
+
+  /** 热切目标页（AI 新建/切换 tab 时无感跟随，不报 error、优先恢复 cast）。 */
+  async retarget(nextPage: Page, nextOrigin?: CaptureOrigin): Promise<void> {
+    if (this.stopped || !nextPage || nextPage === this.page) return;
+    try {
+      if (nextPage.isClosed()) return;
+    } catch {
       return;
     }
-    this.cdp = cdp;
-    cdp.on("Page.screencastFrame", (ev: { data?: string; sessionId?: number; metadata?: { deviceWidth?: number; deviceHeight?: number } }) => {
-      this.onCastFrame(ev);
-    });
-    page.once("close", this.onPageGone);
-    page.once("crash", this.onPageGone);
-    try {
-      await withTimeout(
-        cdp.send("Page.startScreencast", {
-          format: "jpeg",
-          quality: this.profile.quality,
-          maxWidth: this.profile.maxWidth,
-          maxHeight: this.profile.maxHeight,
-          everyNthFrame: 1,
-        }),
-        CDP_OP_TIMEOUT_MS,
-        "Page.startScreencast timed out",
-      );
-      // send 等待期间可能已 stop：不得再 armWatchdog/attach（审计 minor）。
-      if (this.stopped) return;
-      this.armWatchdog();
-      log.info(SCOPE, "screencast started", { quality: this.profile.quality, maxWidth: this.profile.maxWidth });
-    } catch (err) {
-      // 命令本身被拒（极端：桥/内核版本差异）→ 直接 poll 兜底，不判死刑。
-      log.warn(SCOPE, "startScreencast rejected; entering poll mode", { error: err instanceof Error ? err.message : String(err) });
-      if (this.stopped) return;
-      this.enterPoll();
-    }
-    // 所有 await 之后、且 stop-during-start 已早退时才绑页：避免 attach-after-stop。
+    const wasDegradedOrPaused = this.mode === "poll" || this.pausedEmitted;
+    await this.detachCurrentPage();
     if (this.stopped) return;
-    this.overlay?.attach(page);
+    if (nextOrigin !== undefined) this.origin = nextOrigin;
+    if (this.deps.overlay) {
+      this.overlay = new ActionOverlay({ ...this.deps.overlay, origin: this.origin });
+    }
+    await this.attachPage(nextPage, wasDegradedOrPaused);
+  }
+
+  /** 工具/输入活动通知：cast 已活时排一次单帧探针，确认是否被系统遮挡停帧。 */
+  notifyActivity(): void {
+    if (this.stopped || this.mode !== "cast" || this.lastSentAt === 0 || !this.cdp) return;
+    if (this.activityProbeTimer || this.activityProbeInFlight) return;
+    const gen = this.pageGen;
+    this.activityProbeTimer = setTimeout(() => {
+      this.activityProbeTimer = undefined;
+      void this.runActivityProbe(gen);
+    }, CAST_ACTIVITY_PROBE_MS);
+  }
+
+  /** 触控输入后即时补帧：poll 模式 ~80ms 内强制抓一帧，cast 模式立即放行 pending 或排探针。 */
+  nudge(): void {
+    if (this.stopped || !this.cdp) return;
+    if (this.mode === "poll") {
+      this.lastFrameBuf = undefined;
+      if (this.nudgeTimer) clearTimeout(this.nudgeTimer);
+      this.nudgeTimer = setTimeout(() => {
+        this.nudgeTimer = undefined;
+        void this.pollTick();
+      }, NUDGE_DELAY_MS);
+      return;
+    }
+    if (this.pendingFrame) {
+      if (this.pendingTimer) {
+        clearTimeout(this.pendingTimer);
+        this.pendingTimer = undefined;
+      }
+      const f = this.pendingFrame;
+      this.pendingFrame = undefined;
+      this.flushCastFrame(f);
+      return;
+    }
+    this.notifyActivity();
   }
 
   /** 动作前标注：page 必须是本 cast 的页；stopped/closed 直接返回；绝不 reject。 */
@@ -222,9 +255,108 @@ export class BrowserScreencast {
       : this.profile.intervalMs;
   }
 
+  private async attachPage(page: Page, clearDegraded: boolean): Promise<void> {
+    this.page = page;
+    this.pageGen += 1;
+    this.mode = "cast";
+    this.lastSentAt = 0;
+    this.pollFails = 0;
+    this.pausedEmitted = false;
+    this.lastFrameBuf = undefined;
+    this.lastDeviceSize = undefined;
+    const cdp = await withTimeout(
+      Promise.resolve(page.context().newCDPSession(page)),
+      CDP_OP_TIMEOUT_MS,
+      "newCDPSession timed out",
+    );
+    if (this.stopped) {
+      await cdp.detach().catch(() => undefined);
+      return;
+    }
+    this.cdp = cdp;
+    const gen = this.pageGen;
+    cdp.on("Page.screencastFrame", (ev: { data?: string; sessionId?: number; metadata?: { deviceWidth?: number; deviceHeight?: number } }) => {
+      if (gen !== this.pageGen) return;
+      this.onCastFrame(ev);
+    });
+    page.once("close", this.onPageGone);
+    page.once("crash", this.onPageGone);
+    if (clearDegraded) {
+      this.onState({ paused: false, degraded: false });
+    }
+    try {
+      await withTimeout(
+        cdp.send("Page.startScreencast", {
+          format: "jpeg",
+          quality: this.profile.quality,
+          maxWidth: this.profile.maxWidth,
+          maxHeight: this.profile.maxHeight,
+          everyNthFrame: 1,
+        }),
+        CDP_OP_TIMEOUT_MS,
+        "Page.startScreencast timed out",
+      );
+      // send 等待期间可能已 stop：不得再 armWatchdog/attach（审计 minor）。
+      if (this.stopped || gen !== this.pageGen) return;
+      this.armWatchdog();
+      log.info(SCOPE, "screencast started", { quality: this.profile.quality, maxWidth: this.profile.maxWidth });
+    } catch (err) {
+      // 命令本身被拒（极端：桥/内核版本差异）→ 直接 poll 兜底，不判死刑。
+      log.warn(SCOPE, "startScreencast rejected; entering poll mode", { error: err instanceof Error ? err.message : String(err) });
+      if (this.stopped || gen !== this.pageGen) return;
+      this.enterPoll();
+    }
+    // 所有 await 之后、且 stop-during-start 已早退时才绑页：避免 attach-after-stop。
+    if (this.stopped || gen !== this.pageGen) return;
+    this.overlay?.attach(page);
+  }
+
+  private async detachCurrentPage(): Promise<void> {
+    this.pageGen += 1;
+    this.overlay?.detach();
+    this.overlay = undefined;
+    this.clearTimers();
+    if (this.pendingFrame?.sessionId !== undefined) {
+      void this.cdp?.send("Page.screencastFrameAck", { sessionId: this.pendingFrame.sessionId }).catch(() => undefined);
+    }
+    this.pendingFrame = undefined;
+    const page = this.page;
+    this.page = undefined;
+    if (page) {
+      page.off("close", this.onPageGone);
+      page.off("crash", this.onPageGone);
+    }
+    const cdp = this.cdp;
+    this.cdp = undefined;
+    if (cdp) {
+      if (this.mode === "cast") {
+        await withTimeout(
+          cdp.send("Page.stopScreencast"),
+          CDP_OP_TIMEOUT_MS,
+          "Page.stopScreencast timed out",
+        ).catch(() => undefined);
+      }
+      await withTimeout(cdp.detach(), CDP_OP_TIMEOUT_MS, "CDP detach timed out").catch(() => undefined);
+    }
+  }
+
+  private clearTimers(): void {
+    if (this.watchdog) clearTimeout(this.watchdog);
+    if (this.activityProbeTimer) clearTimeout(this.activityProbeTimer);
+    if (this.pendingTimer) clearTimeout(this.pendingTimer);
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    if (this.nudgeTimer) clearTimeout(this.nudgeTimer);
+    this.watchdog = undefined;
+    this.activityProbeTimer = undefined;
+    this.pendingTimer = undefined;
+    this.pollTimer = undefined;
+    this.nudgeTimer = undefined;
+  }
+
   private armWatchdog(): void {
     if (this.watchdog) clearTimeout(this.watchdog);
     this.watchdog = setTimeout(() => {
+      this.watchdog = undefined;
       if (this.stopped || this.mode !== "cast" || this.lastSentAt !== 0) return;
       // cast 不产帧（内置 WCV 未验证支持等）→ 切 poll 兜底。
       log.info(SCOPE, "screencast produced no frame; falling back to polling", {});
@@ -232,13 +364,28 @@ export class BrowserScreencast {
     }, CAST_WATCHDOG_MS);
   }
 
-  private armStall(): void {
-    if (this.stallTimer) clearTimeout(this.stallTimer);
-    this.stallTimer = setTimeout(() => {
-      if (this.stopped || this.mode !== "cast") return;
-      // 曾出帧后停流（窗口最小化/遮挡 → Chromium occlusion 停帧）→ poll 离屏续命。
-      this.enterPoll();
-    }, CAST_STALL_MS);
+  private async runActivityProbe(gen: number): Promise<void> {
+    if (this.stopped || this.mode !== "cast" || !this.cdp || gen !== this.pageGen || this.activityProbeInFlight) return;
+    this.activityProbeInFlight = true;
+    try {
+      const res = (await withTimeout(
+        this.cdp.send("Page.captureScreenshot", pollScreenshotParams(this.origin, this.profile.quality)),
+        4_000,
+        "activity probe screenshot timed out",
+      )) as { data?: string };
+      if (this.stopped || this.mode !== "cast" || !this.cdp || gen !== this.pageGen || !res?.data) return;
+      const buf = Buffer.from(res.data, "base64");
+      // 画面字节未变 = 页面本来就没视觉变化，继续留在 cast 绝不误降级！
+      if (this.lastFrameBuf && buf.equals(this.lastFrameBuf)) return;
+      // 画面确已变化但 cast 未出帧 = 窗口被遮挡/最小化，切入 poll 并立刻发出探针帧。
+      log.info(SCOPE, "cast stalled after activity; entering poll mode", {});
+      this.emitPollFrame(res.data, buf);
+      this.enterPoll(false);
+    } catch {
+      /* 探针失败不贸然切档，等下次活动或正常 cast */
+    } finally {
+      this.activityProbeInFlight = false;
+    }
   }
 
   private onCastFrame(ev: { data?: string; sessionId?: number; metadata?: { deviceWidth?: number; deviceHeight?: number } }): void {
@@ -280,16 +427,29 @@ export class BrowserScreencast {
   private flushCastFrame(f: { data: string; sessionId?: number; deviceWidth?: number; deviceHeight?: number }): void {
     if (this.stopped) return;
     this.lastSentAt = Date.now();
-    this.armWatchdog();
-    this.armStall();
+    // cast 正常产帧：清掉冷启动 watchdog 与活动探针，静态页绝不再 4s 误退化。
+    if (this.watchdog) {
+      clearTimeout(this.watchdog);
+      this.watchdog = undefined;
+    }
+    if (this.activityProbeTimer) {
+      clearTimeout(this.activityProbeTimer);
+      this.activityProbeTimer = undefined;
+    }
     if (f.sessionId !== undefined) {
       void this.cdp?.send("Page.screencastFrameAck", { sessionId: f.sessionId }).catch(() => undefined);
     }
-    const size = jpegSize(Buffer.from(f.data, "base64"));
+    const buf = Buffer.from(f.data, "base64");
+    this.lastFrameBuf = buf;
+    const size = jpegSize(buf);
+    if (f.deviceWidth && f.deviceHeight) {
+      this.lastDeviceSize = { width: f.deviceWidth, height: f.deviceHeight };
+    }
     const meta = this.deps.getMeta();
     this.emitResumed();
     this.onFrame({
       data: f.data,
+      jpeg: buf,
       width: size?.width ?? f.deviceWidth ?? 0,
       height: size?.height ?? f.deviceHeight ?? 0,
       ...(f.deviceWidth ? { deviceWidth: f.deviceWidth } : {}),
@@ -300,12 +460,21 @@ export class BrowserScreencast {
     });
   }
 
-  private enterPoll(): void {
+  private enterPoll(immediate = true): void {
     if (this.mode === "poll" || this.stopped) return;
     this.mode = "poll";
-    if (this.watchdog) clearTimeout(this.watchdog);
-    if (this.stallTimer) clearTimeout(this.stallTimer);
-    if (this.pendingTimer) clearTimeout(this.pendingTimer);
+    if (this.watchdog) {
+      clearTimeout(this.watchdog);
+      this.watchdog = undefined;
+    }
+    if (this.activityProbeTimer) {
+      clearTimeout(this.activityProbeTimer);
+      this.activityProbeTimer = undefined;
+    }
+    if (this.pendingTimer) {
+      clearTimeout(this.pendingTimer);
+      this.pendingTimer = undefined;
+    }
     // pending 帧 ack 释放后丢弃（内容已旧）。
     if (this.pendingFrame?.sessionId !== undefined) {
       void this.cdp?.send("Page.screencastFrameAck", { sessionId: this.pendingFrame.sessionId }).catch(() => undefined);
@@ -314,22 +483,55 @@ export class BrowserScreencast {
     void this.cdp?.send("Page.stopScreencast").catch(() => undefined);
     this.onState({ paused: false, degraded: true });
     this.pollTimer = setInterval(() => void this.pollTick(), Math.max(this.profile.intervalMs, POLL_MIN_INTERVAL_MS));
-    void this.pollTick();
+    if (immediate) void this.pollTick();
+  }
+
+  private resolvePollViewport(): { width: number; height: number } | null {
+    const vp =
+      this.page && !this.page.isClosed() && typeof this.page.viewportSize === "function"
+        ? this.page.viewportSize()
+        : null;
+    if (vp && vp.width > 0 && vp.height > 0) {
+      this.lastDeviceSize = vp;
+      return vp;
+    }
+    return this.lastDeviceSize ?? null;
+  }
+
+  private emitPollFrame(data: string, buf: Buffer): void {
+    this.lastFrameBuf = buf;
+    const size = jpegSize(buf);
+    const vp = this.resolvePollViewport();
+    const meta = this.deps.getMeta();
+    this.lastSentAt = Date.now();
+    this.emitResumed();
+    this.onFrame({
+      data,
+      jpeg: buf,
+      width: size?.width ?? vp?.width ?? 0,
+      height: size?.height ?? vp?.height ?? 0,
+      ...(vp?.width ? { deviceWidth: vp.width } : {}),
+      ...(vp?.height ? { deviceHeight: vp.height } : {}),
+      ...(meta.title ? { title: meta.title } : {}),
+      ...(meta.url ? { url: meta.url } : {}),
+      captureSource: "poll",
+    });
   }
 
   private async pollTick(): Promise<void> {
     if (this.stopped || this.pollInFlight || !this.cdp) return;
     this.pollInFlight = true;
+    const gen = this.pageGen;
     let timer: NodeJS.Timeout | undefined;
     try {
       const res = await Promise.race([
-        this.cdp.send("Page.captureScreenshot", pollScreenshotParams(this.deps.origin, this.profile.quality)),
+        this.cdp.send("Page.captureScreenshot", pollScreenshotParams(this.origin, this.profile.quality)),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("poll screenshot timed out")), 6000);
         }),
       ]);
-      // 截图 await 期间可能已 stop：迟到的 poll 帧不得再写入（审计 major）。
-      if (this.stopped || !this.cdp) return;
+      // 截图 await 期间可能已 stop 或 retarget：迟到的 poll 帧不得再写入（审计 major）。
+      if (this.stopped || !this.cdp || gen !== this.pageGen) return;
       const recovering = this.pollFails > 0;
       this.pollFails = 0;
       if (recovering && this.pollTimer) {
@@ -339,27 +541,35 @@ export class BrowserScreencast {
           Math.max(this.profile.intervalMs, POLL_MIN_INTERVAL_MS),
         );
       }
+      // 日常浏览器 / 可见内置页 viewportSize() 为 null 时，首次补读一次 CSS 视口防 HiDPI 点偏。
+      if (!this.lastDeviceSize && this.page && !this.page.isClosed()) {
+        const directVp = typeof this.page.viewportSize === "function" ? this.page.viewportSize() : null;
+        if (directVp && directVp.width > 0 && directVp.height > 0) {
+          this.lastDeviceSize = directVp;
+        } else if (typeof this.page.evaluate === "function") {
+          const cssVp = (await withTimeout(
+            Promise.resolve(
+              this.page.evaluate("({width:window.innerWidth,height:window.innerHeight})"),
+            ),
+            400,
+            "viewport read timed out",
+          ).catch(() => null)) as { width?: number; height?: number } | null;
+          if (cssVp && typeof cssVp.width === "number" && typeof cssVp.height === "number" && cssVp.width > 0 && cssVp.height > 0) {
+            this.lastDeviceSize = { width: cssVp.width, height: cssVp.height };
+          }
+        }
+      }
+      if (this.stopped || !this.cdp || gen !== this.pageGen) return;
       const buf = Buffer.from(res.data, "base64");
-      const size = jpegSize(buf);
-      const vp =
-        this.page && !this.page.isClosed() && typeof this.page.viewportSize === "function"
-          ? this.page.viewportSize()
-          : null;
-      const meta = this.deps.getMeta();
-      this.lastSentAt = Date.now();
-      this.emitResumed();
-      this.onFrame({
-        data: res.data,
-        width: size?.width ?? vp?.width ?? 0,
-        height: size?.height ?? vp?.height ?? 0,
-        ...(vp?.width ? { deviceWidth: vp.width } : {}),
-        ...(vp?.height ? { deviceHeight: vp.height } : {}),
-        ...(meta.title ? { title: meta.title } : {}),
-        ...(meta.url ? { url: meta.url } : {}),
-        captureSource: "poll",
-      });
+      // 静止页字节去重：画面完全未变时仍清除 paused 恢复态，但不重复推送冗余大图。
+      if (this.lastFrameBuf && buf.equals(this.lastFrameBuf)) {
+        this.lastSentAt = Date.now();
+        this.emitResumed();
+        return;
+      }
+      this.emitPollFrame(res.data, buf);
     } catch (err) {
-      if (this.stopped) return;
+      if (this.stopped || gen !== this.pageGen) return;
       this.pollFails++;
       if (this.pollFails >= POLL_FAIL_THRESHOLD && !this.pausedEmitted) {
         this.pausedEmitted = true;
@@ -386,31 +596,6 @@ export class BrowserScreencast {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    // 先置 stopped 再 detach：detach 是同步 fire-and-forget，不阻塞 CDP stop；
-    // 期间迟到的 annotate 因 stopped=true 直接返回，不会在停流后注入。
-    this.overlay?.detach();
-    this.overlay = undefined;
-    if (this.watchdog) clearTimeout(this.watchdog);
-    if (this.stallTimer) clearTimeout(this.stallTimer);
-    if (this.pendingTimer) clearTimeout(this.pendingTimer);
-    if (this.pollTimer) clearInterval(this.pollTimer);
-    const page = this.page;
-    if (page) {
-      page.off("close", this.onPageGone);
-      page.off("crash", this.onPageGone);
-    }
-    const cdp = this.cdp;
-    this.cdp = undefined;
-    if (cdp) {
-      if (this.mode === "cast")
-        await withTimeout(
-          cdp.send("Page.stopScreencast"),
-          CDP_OP_TIMEOUT_MS,
-          "Page.stopScreencast timed out",
-        ).catch(() => undefined);
-      await withTimeout(cdp.detach(), CDP_OP_TIMEOUT_MS, "CDP detach timed out").catch(
-        () => undefined,
-      );
-    }
+    await this.detachCurrentPage();
   }
 }

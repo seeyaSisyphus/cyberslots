@@ -59,3 +59,44 @@ export function diffPercent(prev: Uint8Array, next: Uint8Array): number {
   for (let i = 0; i < n; i++) sum += Math.abs(prev[i]! - next[i]!);
   return (sum / n / 255) * 100;
 }
+
+/**
+ * 视觉变化判定（桌面推流用）：兼顾全局均值与局部小改动（点击小按钮、勾选框、打字、聚焦框）。
+ * 仅用全局平均差（<1.2%）会吞掉局部交互；改为「全局 ≥ meanThreshold% 或 至少 minChangedCells
+ * 个网格单元亮度变动 ≥ cellDelta」。长度不一致视作有变化。
+ */
+export function hasVisualChange(
+  prev: Uint8Array,
+  next: Uint8Array,
+  opts: { meanThreshold?: number; cellDelta?: number; minChangedCells?: number } = {},
+): boolean {
+  if (prev.length !== next.length || prev.length === 0) return true;
+  const meanThreshold = opts.meanThreshold ?? 0.8;
+  const cellDelta = opts.cellDelta ?? 14;
+  const minChangedCells = opts.minChangedCells ?? 2;
+  let sum = 0;
+  let changedCells = 0;
+  for (let i = 0; i < prev.length; i++) {
+    const d = Math.abs(prev[i]! - next[i]!);
+    sum += d;
+    if (d >= cellDelta) changedCells++;
+  }
+  if (changedCells >= minChangedCells) return true;
+  return (sum / prev.length / 255) * 100 >= meanThreshold;
+}
+
+/**
+ * 瞬态全黑帧判定（DXGI/WGC 桌面切换或显卡瞬断偶发非空但全 0 位图）：
+ * 全部采样点均近纯黑（max ≤ 4 且极差 ≤ 2）返回 true。
+ */
+export function isBlankSample(sample: Uint8Array): boolean {
+  if (sample.length === 0) return true;
+  let min = 255;
+  let max = 0;
+  for (let i = 0; i < sample.length; i++) {
+    const v = sample[i]!;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  return max <= 4 && max - min <= 2;
+}

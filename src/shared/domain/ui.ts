@@ -208,7 +208,7 @@ export type ComputerServiceStatus = 'off' | 'starting' | 'running' | 'error';
  *  不产生审批，审计只记摘要（文本只记长度）。 */
 export type RemoteInputAction =
   | { kind: 'click' | 'rightClick'; x: number; y: number }
-  | { kind: 'wheel'; x: number; y: number; deltaY: number }
+  | { kind: 'wheel'; x: number; y: number; deltaY: number; deltaX?: number }
   | { kind: 'key'; key: string }
   | { kind: 'text'; text: string };
 

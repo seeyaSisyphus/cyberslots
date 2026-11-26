@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { diffPercent, sampleBitmap } from './screenDiff';
+import { diffPercent, hasVisualChange, isBlankSample, sampleBitmap } from './screenDiff';
 
 /** 造一幅 channels 通道的纯色位图（bgr 按 BGR(A) 字节序，alpha 通道留 0）。 */
 function solidBitmap(width: number, height: number, channels: number, bgr: [number, number, number]): Buffer {
@@ -91,5 +91,31 @@ describe('diffPercent 平均绝对差百分比', () => {
     expect(diffPercent(new Uint8Array([0, 0, 0]), new Uint8Array([255]))).toBe(100);
     expect(diffPercent(new Uint8Array([]), new Uint8Array([255]))).toBe(0);
     expect(diffPercent(new Uint8Array([]), new Uint8Array([]))).toBe(0);
+  });
+});
+
+describe('hasVisualChange 与 isBlankSample（局部交互灵敏度与瞬态全黑过滤）', () => {
+  it('局部 2 个网格变动 ≥14（全局平均远低于 0.8%）仍判定为有变化', () => {
+    const prev = new Uint8Array(1024).fill(120);
+    const next = new Uint8Array(1024).fill(120);
+    next[10] = 160;
+    next[11] = 160;
+    expect(diffPercent(prev, next)).toBeLessThan(0.1);
+    expect(hasVisualChange(prev, next)).toBe(true);
+  });
+
+  it('单点微小噪声判定为无变化', () => {
+    const prev = new Uint8Array(1024).fill(120);
+    const next = new Uint8Array(1024).fill(120);
+    next[10] = 123;
+    expect(hasVisualChange(prev, next)).toBe(false);
+  });
+
+  it('isBlankSample 识别全黑瞬态毛刺帧而不误伤正常暗色界面', () => {
+    expect(isBlankSample(new Uint8Array(64).fill(0))).toBe(true);
+    expect(isBlankSample(new Uint8Array(64).fill(2))).toBe(true);
+    const darkUi = new Uint8Array(64).fill(20);
+    darkUi[0] = 180;
+    expect(isBlankSample(darkUi)).toBe(false);
   });
 });

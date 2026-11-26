@@ -557,7 +557,7 @@ export async function runScreencastStart(
     (frame) => {
       if (ref.recording !== session || session.stopping || session.disposed) return;
       appendFrameBounded(session, {
-        data: Buffer.from(frame.data, "base64"),
+        data: frame.jpeg ?? Buffer.from(frame.data, "base64"),
         ts: Date.now(),
         width: frame.width,
         height: frame.height,

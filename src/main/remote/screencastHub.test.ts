@@ -126,7 +126,9 @@ function makeHarness(opts?: { pin?: string; settings?: SettingsStore; noComputer
     ...(opts?.noComputer ? {} : { computer: computer as unknown as ComputerService }),
     pushTo: (connId, method, params) => pushed.push({ connId, method, params }),
     pushAll: (method, params) => pushedAll.push({ method, params }),
-    pushBinaryTo: (connId, frame, jpeg) => pushedBin.push({ connId, frame, jpeg }),
+    pushBinaryTo: (connId, frame, jpeg) => {
+      pushedBin.push({ connId, frame, jpeg });
+    },
     isSessionVisible: () => true,
   });
   return { hub, browser, computer, pushed, pushedAll, pushedBin, unlock, settings };
@@ -371,5 +373,108 @@ describe('ScreencastHub', () => {
     h.computer.stateListener!({ actions: [] } as never, new Map());
     expect(h.hub.activityFor('s1')).toEqual({ browser: 0, computer: 0 });
     expect(h.hub.toolActivitiesFor('s1')).toEqual([]);
+  });
+
+  it('回归：多设备订阅时 pushState 每连接独立去重，全部设备均收到后续状态更新', async () => {
+    const h = makeHarness();
+    h.hub.subscribe('c1', 'dev1', 's1', 'browser');
+    h.hub.subscribe('c2', 'dev2', 's1', 'browser');
+    await vi.advanceTimersByTimeAsync(0);
+    h.pushed.length = 0;
+
+    h.browser.lastCbs!.onState({ paused: true, reason: 'occluded', degraded: true });
+    const c1States = h.pushed.filter((m) => m.method === 'screencast.state' && m.connId === 'c1');
+    const c2States = h.pushed.filter((m) => m.method === 'screencast.state' && m.connId === 'c2');
+    expect(c1States).toHaveLength(1);
+    expect(c2States).toHaveLength(1);
+    expect(c2States[0]!.params).toMatchObject({ paused: true, reason: 'occluded', degraded: true });
+  });
+
+  it('端到端 ack 滑动窗口：满窗按 latest-wins 暂存，收到 ackFrameId 立即补发最新帧', async () => {
+    const h = makeHarness();
+    const res = h.hub.subscribe('c1', 'dev1', 's1', 'browser', true, true);
+    expect(res).toMatchObject({ ok: true, ack: true, caps: { wheelDom: true } });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // MAX_IN_FLIGHT_FRAMES = 2：前 2 帧直发，第 3/4 帧满窗合并只留第 4 帧
+    const mk = (b: number): ScreencastFrameOut => ({ ...FRAME, data: '', jpeg: Buffer.from([0xff, 0xd8, b, 0xff, 0xd9]) });
+    h.browser.lastCbs!.onFrame(mk(1));
+    h.browser.lastCbs!.onFrame(mk(2));
+    h.browser.lastCbs!.onFrame(mk(3));
+    h.browser.lastCbs!.onFrame(mk(4));
+    expect(h.pushedBin).toHaveLength(2);
+    expect((h.pushedBin[1]!.frame as { frameId: number }).frameId).toBe(2);
+
+    // 客户端确认第 2 帧 → 立刻补发最新帧（frameId=4，跳过陈旧的 frameId=3）
+    h.hub.stat('s1', 80, { connId: 'c1', ackFrameId: 2 });
+    expect(h.pushedBin).toHaveLength(3);
+    expect((h.pushedBin[2]!.frame as { frameId: number }).frameId).toBe(4);
+    expect(h.pushedBin[2]!.jpeg[2]).toBe(4);
+  });
+
+  it('后台省流：setConnHidden(true) 立即停推帧，全隐藏 3s 后暂停采集，回前台立即恢复', async () => {
+    const h = makeHarness();
+    h.hub.subscribe('c1', 'dev1', 's1', 'computer', true, true);
+    const stopSpy = h.computer.startScreenStream.mock.results[0]!.value.stop as ReturnType<typeof vi.fn>;
+
+    h.hub.setConnHidden('c1', true);
+    h.computer.lastCbs!.onFrame({ data: '', jpeg: Buffer.from([1, 2, 3]), width: 800, height: 600, screenWidth: 1920, screenHeight: 1080 });
+    expect(h.pushedBin).toHaveLength(0);
+
+    // 3s 宽限到期 → 暂停共享采集源
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+
+    // 回前台 → 重新拉起采集源
+    h.hub.setConnHidden('c1', false);
+    expect(h.computer.startScreenStream).toHaveBeenCalledTimes(2);
+  });
+
+  it('自适应防振荡：触底档持续高滞后 45s 绝不误升档；多流 computer 取最保守档（Math.max）', async () => {
+    const h = makeHarness();
+    h.hub.subscribe('c1', 'dev1', 's1', 'browser', true, true);
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 连续两轮滞后打到触底档（profileIdx = 2）
+    h.hub.stat('s1', 3000, { connId: 'c1' });
+    await vi.advanceTimersByTimeAsync(6000);
+    h.hub.stat('s1', 3000, { connId: 'c1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.browser.startScreencast).toHaveBeenCalledTimes(3);
+
+    // 持续弱网期间即使桌面持续出帧，每 20s 报一次触底高滞后，满 60s 也不得误升档重启
+    for (let i = 0; i < 3; i++) {
+      h.browser.lastCbs!.onFrame(FRAME);
+      await vi.advanceTimersByTimeAsync(20_000);
+      h.hub.stat('s1', 2800, { connId: 'c1' });
+    }
+    expect(h.browser.startScreencast).toHaveBeenCalledTimes(3);
+
+    // 多流 computer：sA 降档到 1，sB 保持 0 → 全局 computer 必须保持最保守档（不因 Math.min 拉回 0）
+    const h2 = makeHarness();
+    h2.hub.subscribe('ca', 'da', 'sA', 'computer', true, true);
+    h2.hub.subscribe('cb', 'db', 'sB', 'computer', true, true);
+    h2.hub.stat('sA', 2500, { connId: 'ca' });
+    expect(h2.computer.startScreenStream).toHaveBeenCalledTimes(2);
+    // 15s 扫描时 sA 仍在降级冷却内 → 不得被 sB(profileIdx=0) 强行拉回重开
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h2.computer.startScreenStream).toHaveBeenCalledTimes(2);
+  });
+
+  it('滚轮方向统一（wheelMode=dom）+ 钳位防阻塞侧车', async () => {
+    const h = makeHarness({ pin: '135790' });
+    h.unlock.unlock('dev1', '135790');
+    h.hub.subscribe('c1', 'dev1', 's1', 'browser');
+    await vi.advanceTimersByTimeAsync(0);
+    h.browser.lastCbs!.onFrame(FRAME);
+    // DOM 正值向下滚：browser 保持正值并透传 deltaX
+    await h.hub.input('dev1', { sessionId: 's1', kind: 'wheel', x: 100, y: 100, deltaX: 40, deltaY: 120, wheelMode: 'dom' });
+    expect(h.browser.remoteInput).toHaveBeenLastCalledWith('s1', expect.objectContaining({ kind: 'wheel', deltaY: 125, deltaX: 50 }));
+
+    // computer：DOM 正值（向下滚）必须取反为负值（Win32/X11 120/格）且大值钳位在 -600
+    h.hub.subscribe('c2', 'dev1', 's2', 'computer');
+    h.computer.lastCbs!.onFrame({ data: '', jpeg: Buffer.from([1, 2]), width: 800, height: 600, screenWidth: 1920, screenHeight: 1080 });
+    await h.hub.input('dev1', { sessionId: 's2', kind: 'wheel', x: 100, y: 100, deltaY: 5000, wheelMode: 'dom' });
+    expect(h.computer.remoteInput).toHaveBeenLastCalledWith('s2', expect.objectContaining({ kind: 'wheel', deltaY: -600 }));
   });
 });

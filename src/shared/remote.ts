@@ -604,6 +604,8 @@ export interface RemoteScreencastFrame {
   kind: RemoteScreencastKind;
   data: string;
   blob?: boolean;
+  /** 客户端内存专用的二进制 JPEG 原始字节（不上线；按需解码，避免未消费帧提前创建 blob: URL 泄漏）。 */
+  jpeg?: Uint8Array<ArrayBuffer>;
   width: number;
   height: number;
   metadata?: RemoteScreencastFrameMeta;
@@ -655,11 +657,18 @@ export interface RemoteToolActivitySnapshot {
 export interface RemoteScreencastSubscribeResult {
   ok: true;
   activeKind: RemoteScreencastKind | null;
+  /** 桌面确认启用端到端解码确认流控（老桌面缺省 → 新手机自动回落旧统计上报）。 */
+  ack?: boolean;
+  /** 桌面可选能力协商（老桌面缺省 → 新手机保持向后兼容口径）。 */
+  caps?: {
+    /** 支持标准 DOM WheelEvent 滚轮方向与横向 deltaX（browser/computer 方向统一）。 */
+    wheelDom?: boolean;
+  };
 }
 
 /** screencast.snapshot 返回：手动高质量单帧（无可用帧时 frame=null）。 */
 export interface RemoteScreencastSnapshotResult {
-  frame: { kind: RemoteScreencastKind; data: string; width: number; height: number } | null;
+  frame: { kind: RemoteScreencastKind; data: string; width: number; height: number; timestamp?: number } | null;
 }
 
 /** screencast.unlockInput 返回：固定有效期窗口（不滑动）的到期时刻。 */
@@ -2416,7 +2425,10 @@ export interface RemoteScreencastInputRequest {
   kind: 'click' | 'rightClick' | 'wheel' | 'key' | 'text';
   x?: number;
   y?: number;
+  deltaX?: number;
   deltaY?: number;
+  /** 滚轮方向口径：'dom' = 标准 DOM WheelEvent（正值向下/向右）；缺省兼容老手机口径。 */
+  wheelMode?: 'dom';
   key?: string;
   text?: string;
 }

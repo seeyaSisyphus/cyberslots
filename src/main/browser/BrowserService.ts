@@ -384,6 +384,7 @@ export class BrowserService {
 
   /** 标记一次工具执行开始；返回 generation 供结束/回合作废配对。 */
   private beginActing(sessionId: string): number {
+    this.castRegistry.notifyActivity(sessionId);
     return this.acting.begin(sessionId);
   }
 
@@ -514,6 +515,11 @@ export class BrowserService {
   /** 远程用户触控注入：实现在 remoteInput.ts 叶子，公共签名不变。 */
   async remoteInput(sessionId: string, action: RemoteInputAction): Promise<void> {
     return runRemoteInput(this as unknown as RemoteInputHost, sessionId, action);
+  }
+
+  /** 触控输入或前台恢复时提示观测流立即补帧。 */
+  nudgeScreencast(sessionId: string): void {
+    this.castRegistry.nudge(sessionId);
   }
 
   // ------------------------------------------------------------ 生命周期
@@ -1292,16 +1298,19 @@ export class BrowserService {
 
   /** 切换 builtin 动作目标页：实现在 browserBuiltinPages.ts。 */
   private setBuiltinActionPage(
-    _sessionId: string,
+    sessionId: string,
     ref: PageRef,
     page: Page,
   ): void {
     setBuiltinActionPageImpl(this.builtinPagesHost(), ref, page);
+    void this.castRegistry.retarget(sessionId, page, ref.origin);
   }
 
   /** app 活动页落位：清已关页并换页清 UID/快照；桶空返回 undefined。 */
   private repointAppPage(sessionId: string, ref: PageRef): Page | undefined {
-    return repointAppPageImpl(this.cdpAppHost(), sessionId, ref);
+    const next = repointAppPageImpl(this.cdpAppHost(), sessionId, ref);
+    if (next) void this.castRegistry.retarget(sessionId, next, ref.origin);
+    return next;
   }
 
   /** 标签页关闭/崩溃事件：受管桶整桶重置（不影响其他会话）；app 多页桶只把
@@ -2113,6 +2122,7 @@ export class BrowserService {
     ref.domInfo = undefined;
     ref.domInfoLoaders = undefined;
     ref.sensitiveUids.clear();
+    void this.castRegistry.retarget(sessionId, page, ref.origin);
     return rec;
   }
 

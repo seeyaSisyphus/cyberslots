@@ -77,6 +77,8 @@
 | BP-RACE-004 | 状态守卫只判单一维度（会话存在 / 阶段），未区分「活跃角色 + 编排器托管在飞」，健康阶段被误打断或死锁无法停止 | 3 | race | 守卫三方对齐 `raceRoleActive` + `isRoleTurnSettling` + `isRaceResumingActive`；被阻断的角色 UI 必须恒 `canStop` | ✅ 单测锚点（`RaceOrchestrator.{roleTune,preJudge}`、`RaceManager.settlingStatus`） | 2026-11-26 |
 | BP-PROC-010 | 脚本把本机路径直拼进生成的 JS 字面量，Windows 上反斜杠被当转义、门禁恒红 | 1 | process | 路径先 `\`→`/` 再 `JSON.stringify` 生成字面量，禁 `replaceAll` 直拼；selftest 必备带盘符与 `$` 的反例 | ✅ 单测锚点（`pricingCheck.script.test.ts` + `pricing-check --selftest`） | 2026-11-27 |
 | BP-PROC-011 | git 索引里仅大小写不同的两条目争同一物理文件，Windows 检出恒脏、diff 假变化 | 1 | process | 仓库卫生门禁按 `git ls-files` 小写归一套红且不进基线；修法 `git mv` 改名而非 `rm --cached` | ✅ selftest（`verify-tracked-artifacts --selftest` 注索引反例） | 2026-11-27 |
+| BP-REMOTE-004 | 多设备推流的状态去重串/健康戳/档位写回流级共享字段，第 2 台设备状态被吞、慢设备被拉回高码率 | 2 | remote | 一切按订阅粒度分账（每 sub 独立去重串/健康戳/ack 窗口）；流级档位取最保守 `Math.max`，停流清零 | ✅ 单测锚点（`screencastHub.test.ts`） | 2026-11-27 |
+| BP-REMOTE-005 | 推流暂停态清理晚于帧差早退 + 单拍失败即翻公共状态，恢复后卡遮罩/周期闪烁 | 2 | remote | 状态清理/恢复先于任何早退判等；失败连续 2 拍才翻 paused（锁屏立即）；基线样本只在真发帧时刷新 | ✅ 单测锚点（`ComputerService.test.ts` / `screenDiff.test.ts`） | 2026-11-27 |
 
 ## 归档
 

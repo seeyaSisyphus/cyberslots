@@ -3592,6 +3592,31 @@
       "owner": [
         "src/main/engine/session/sessionUsageRuntimeCoordinator.ts"
       ]
+    },
+    "709": {
+      "kind": "invariant",
+      "verify": [
+        "mobile/src/components/liveFramePipeline.test.ts",
+        "mobile/src/components/liveScreenGeometry.test.ts",
+        "mobile/src/components/LiveScreenOverlay.reconnect.test.tsx"
+      ],
+      "owner": [
+        "mobile/src/components/liveFramePipeline.ts",
+        "mobile/src/components/liveScreenGeometry.ts",
+        "mobile/src/components/LiveScreenOverlay.tsx",
+        "mobile/src/rpc/client.ts"
+      ]
+    },
+    "710": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/remote/screencastHub.test.ts"
+      ],
+      "owner": [
+        "src/main/remote/screencastHub.ts",
+        "src/main/remote/relayLeg.ts",
+        "src/main/remote/rpcDeviceHandlers.ts"
+      ]
     }
   }
 }

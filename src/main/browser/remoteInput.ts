@@ -35,6 +35,7 @@ export interface RemoteInputHost {
   ): Promise<T>;
   beginActing(sessionId: string): number;
   endActing(sessionId: string, generation: number): void;
+  nudgeScreencast?(sessionId: string): void;
 }
 
 /** 用户亲自操作通道：坐标为 CSS 视口像素；审计只记摘要与文本长度。 */
@@ -91,7 +92,7 @@ export async function runRemoteInput(
                 break;
               case "wheel":
                 await page.mouse.move(action.x, action.y);
-                await page.mouse.wheel(0, action.deltaY);
+                await page.mouse.wheel(action.deltaX ?? 0, action.deltaY);
                 break;
               case "key":
                 await page.keyboard.press(action.key);
@@ -103,6 +104,7 @@ export async function runRemoteInput(
           },
           { skipWait: () => true },
         );
+        host.nudgeScreencast?.(sessionId);
         log.info("browser", "remote input injected", {
           kind: action.kind,
           sessionId,

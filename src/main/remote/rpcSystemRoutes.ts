@@ -78,6 +78,6 @@ export function createSystemRoutes(host: RpcSystemRouteHost): RpcRouteTable {
     'screencast.activity': (params, ctx) => deviceHandlers.screencastActivity(host.deviceHost(), params, ctx),
     'screencast.input': (params, ctx) => deviceHandlers.screencastInput(host.deviceHost(), params, ctx),
     'screencast.unlockInput': (params, ctx) => deviceHandlers.screencastUnlockInput(host.deviceHost(), params, ctx),
-    'screencast.stat': (params) => deviceHandlers.screencastStat(host.deviceHost(), params),
+    'screencast.stat': (params, ctx) => deviceHandlers.screencastStat(host.deviceHost(), params, ctx),
   });
 }

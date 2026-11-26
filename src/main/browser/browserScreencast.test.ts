@@ -506,4 +506,59 @@ describe("BrowserScreencast × ActionOverlay 生命周期", () => {
     await rejected;
     await h.cast.stop();
   });
+
+  it("静态页防误降级：首帧 cast 之后静止超过 10s 仍保持 cast；仅活动后画面变化才切 poll", async () => {
+    vi.useFakeTimers();
+    const h = makeCast();
+    await h.cast.start();
+    // 首帧由 cast 到达，同时透传已解码 jpeg Buffer
+    h.cdp.emit("Page.screencastFrame", {
+      data: "aGVsbG8=",
+      sessionId: 1,
+      metadata: { deviceWidth: 1280, deviceHeight: 800 },
+    });
+    expect(h.frames).toHaveLength(1);
+    expect(h.frames[0]!.jpeg?.equals(Buffer.from("aGVsbG8=", "base64"))).toBe(true);
+
+    // 静止 10 秒：不应切入 poll 也不应发 degraded 状态
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.sent).not.toContain("Page.captureScreenshot");
+    expect(h.states.some((s) => s.degraded)).toBe(false);
+
+    // 发生工具活动后 1.5s 无 cast 帧 → 触发探针截图，因画面内容变化切入 poll
+    h.cast.notifyActivity();
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(h.sent).toContain("Page.captureScreenshot");
+    expect(h.states.some((s) => s.degraded === true)).toBe(true);
+    await h.cast.stop();
+  });
+
+  it("poll 同帧字节去重：静态页连续返回相同 JPEG 只发首帧，减少冗余带宽", async () => {
+    vi.useFakeTimers();
+    const h = makeCast({ rejectStart: true, intervalMs: 400 });
+    await h.cast.start();
+    await vi.waitFor(() => expect(h.frames).toHaveLength(1));
+    // 推进多个 poll 周期（fakeCdpSession 每次返回相同截图），不应重复推送相同字节帧
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(h.frames).toHaveLength(1);
+    await h.cast.stop();
+  });
+
+  it("retarget 热切页：无缝迁移 CDP 与 ActionOverlay 到新页，不发 error 暂停", async () => {
+    vi.useFakeTimers();
+    const h = makeCast();
+    await h.cast.start();
+    const nextPage = new FakePage("next-tab", { url: "https://next.example/", evaluate: async () => true });
+    const nextHarness = cdpHarness(nextPage);
+    nextPage.ctx = { newCDPSession: () => nextHarness.cdp };
+
+    await h.cast.retarget(asPage(nextPage), "browser");
+    expect(h.states.some((s) => s.reason === "error")).toBe(false);
+    expect(nextHarness.sent).toContain("Page.startScreencast");
+    // 标注应落在切后的新页上
+    await h.cast.annotate(asPage(nextPage), "click", { uid: 1 });
+    expect(nextPage.evaluateCalls.length).toBe(1);
+    expect(payloadOf(nextPage.evaluateCalls[0]!.pageFunction).op).toBe("show");
+    await h.cast.stop();
+  });
 });

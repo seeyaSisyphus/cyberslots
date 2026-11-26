@@ -921,13 +921,12 @@ export class RpcClient {
 
   // -------------------------------------------------------------- messages
 
-  /** 二进制帧入口：解析后复用事件通道下发 screencast.frame——JPEG 不进 base64，
-   *  直接 Blob URL 上屏（overlay 双缓冲翻层时负责 revoke 旧 URL）。 */
+  /** 二进制帧入口：解析后直接传递原始 JPEG 字节给事件消费者（零预创建 blob: URL，
+   *  未挂载/后台/滞后丢弃的帧随 GC 自动回收，根除 Blob URL 内存泄漏）。 */
   private handleBinary(buf: ArrayBuffer): void {
     const parsed = parseScreencastBinary(buf);
     if (!parsed) return;
-    const blobUrl = URL.createObjectURL(new Blob([parsed.jpeg], { type: 'image/jpeg' }));
-    const frame: RemoteScreencastFrame = { ...parsed.frame, data: blobUrl, blob: true };
+    const frame: RemoteScreencastFrame = { ...parsed.frame, data: '', jpeg: parsed.jpeg };
     for (const cb of this.listeners.event) cb('screencast.frame', frame);
   }
 

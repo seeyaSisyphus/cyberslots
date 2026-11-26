@@ -35,6 +35,8 @@ const HEALTHY_SESSION_MS = 60_000;
 const KEEPALIVE_INTERVAL_MS = 20_000;
 const KEEPALIVE_DEAD_MS = 90_000;
 const KEEPALIVE_STALL_TOLERANCE_MS = KEEPALIVE_INTERVAL_MS * 2;
+/** 二进制画面帧出站高水位：超过此积压即丢弃画面帧，保护控制面 RPC（点击/审批/心跳）免受队头阻塞。 */
+const SCREENCAST_WS_HIGH_WATER_BYTES = 256 * 1024;
 
 /** 单次重连延时（不含 jitter）：正常走指数曲线，「被顶替 / 密钥错」走固定慢档 ——
  *  后者是 relay 明确拒绝，快重试只会更吵（双实例抢位还会互相踢）。
@@ -155,13 +157,22 @@ export class RelayLeg {
     }
   }
 
-  /** 发送二进制帧（screencast 画面）：不压缩（JPEG 不可压，省 e2-micro CPU）。 */
-  sendBinary(buf: Buffer): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+  /** 当前出站发送队列字节数（背压观测）。 */
+  get bufferedAmount(): number {
+    return this.ws?.bufferedAmount ?? 0;
+  }
+
+  /** 发送二进制帧（screencast 画面）：不压缩（JPEG 不可压，省 e2-micro CPU）；
+   *  发前检查出站积压，高水位直接丢弃返回 false，避免画面帧堵死控制面 RPC。 */
+  sendBinary(buf: Buffer): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    if (this.ws.bufferedAmount > SCREENCAST_WS_HIGH_WATER_BYTES) return false;
     try {
       this.ws.send(buf, { binary: true, compress: false });
+      return true;
     } catch (err) {
       log.warn(SCOPE, 'binary send failed', { leg: this.tag }, err instanceof Error ? err : undefined);
+      return false;
     }
   }
 

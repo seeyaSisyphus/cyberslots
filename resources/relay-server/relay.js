@@ -440,7 +440,10 @@ wss.on('connection', (ws, req) => {
         return;
       }
       const sendBin = (w) => {
-        if (w && w.readyState === 1) w.send(data, { binary: true, compress: false });
+        // 纵深背压：下行拥塞超过 512KiB 时直接丢弃最新 JPEG 画面帧，保护控制面 RPC 与避免撞上 2MiB 慢消费强杀。
+        if (w && w.readyState === 1 && (w.bufferedAmount || 0) <= 512 * 1024) {
+          w.send(data, { binary: true, compress: false });
+        }
       };
       if (typeof head.conn === 'string') {
         // 与 JSON 同口径：conn 不认识时丢弃，绝不降级广播。

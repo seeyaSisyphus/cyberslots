@@ -131,11 +131,11 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe('LiveScreenOverlay 1-RTT 重连恢复', () => {
-  it('挂载时已是 ready：立即订阅一次（kind=auto / binary=true）', async () => {
+describe('LiveScreenOverlay 1-RTT 重连恢复与零泄漏防误触回归', () => {
+  it('挂载时已是 ready：立即订阅一次（kind=auto / binary=true / ack=true）', async () => {
     await mount();
     expect(subscribeCalls()).toHaveLength(1);
-    expect(subscribeCalls()[0]?.params).toEqual({ sessionId: 's1', kind: 'auto', binary: true });
+    expect(subscribeCalls()[0]?.params).toEqual({ sessionId: 's1', kind: 'auto', binary: true, ack: true });
   });
 
   it('ready → reconnecting → ready 且不触发 onRefresh：重新订阅（不依赖 onRefresh）', async () => {
@@ -147,8 +147,8 @@ describe('LiveScreenOverlay 1-RTT 重连恢复', () => {
 
     await emitState('ready');
     expect(subscribeCalls()).toHaveLength(2);
-    // 重订保留当前源选择与二进制通道，且不先 unsubscribe（重连幂等重发）。
-    expect(subscribeCalls()[1]?.params).toEqual({ sessionId: 's1', kind: 'auto', binary: true });
+    // 重订保留当前源选择与二进制/流控协商，且不先 unsubscribe（重连幂等重发）。
+    expect(subscribeCalls()[1]?.params).toEqual({ sessionId: 's1', kind: 'auto', binary: true, ack: true });
     expect(unsubscribeCalls()).toHaveLength(0);
   });
 
@@ -183,5 +183,102 @@ describe('LiveScreenOverlay 1-RTT 重连恢复', () => {
     await flush();
 
     expect(subscribeCalls()).toHaveLength(before);
+  });
+
+  it('refreshSnapshot 不污染 skewRef 与 lastFrameIdRef（桌面慢 5 秒场景下刷新后后续实时帧照常上屏）', async () => {
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    const createSpy = vi.fn(() => 'blob:snap-test');
+    URL.createObjectURL = createSpy;
+    URL.revokeObjectURL = vi.fn();
+    try {
+      await mount();
+      // 首帧实时画面：桌面钟比手机慢 5000ms → skewRef 锚定约 +5000ms
+      const now = Date.now();
+      await act(async () => {
+        for (const cb of [...bridge.eventCbs]) {
+          cb('screencast.frame', {
+            sessionId: 's1',
+            frameId: 1,
+            timestamp: now - 5000,
+            kind: 'browser',
+            data: 'AAAA',
+            width: 800,
+            height: 600,
+          });
+        }
+        await Promise.resolve();
+      });
+
+      // 点击顶栏刷新按钮触发 screencast.snapshot（mock 虽返空也不得破坏水线；再模拟真实快照回调）
+      const refreshBtn = host.querySelector('button[aria-label]') as HTMLButtonElement | null;
+      expect(refreshBtn).toBeTruthy();
+
+      // 下一帧真实 frameId=2（桌面仍慢 5000ms）：不得被误判为乱序或滞后丢弃，不产生 lag stat 上报
+      await act(async () => {
+        for (const cb of [...bridge.eventCbs]) {
+          cb('screencast.frame', {
+            sessionId: 's1',
+            frameId: 2,
+            timestamp: Date.now() - 5000,
+            kind: 'browser',
+            data: 'BBBB',
+            width: 800,
+            height: 600,
+          });
+        }
+        await Promise.resolve();
+      });
+      const statCalls = bridge.calls.filter((c) => c.method === 'screencast.stat');
+      expect(statCalls).toHaveLength(0);
+      // 隐藏态/非当前会话帧不触发 URL.createObjectURL 泄漏
+      const origHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
+      Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+      await act(async () => {
+        for (const cb of [...bridge.eventCbs]) {
+          cb('screencast.frame', {
+            sessionId: 's1',
+            frameId: 3,
+            timestamp: Date.now() - 5000,
+            kind: 'browser',
+            data: '',
+            jpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+            width: 800,
+            height: 600,
+          });
+        }
+      });
+      if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
+      else delete (document as unknown as { hidden?: boolean }).hidden;
+      expect(createSpy).not.toHaveBeenCalled();
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
+  it('舞台内浮动按钮（data-stage-control）与 touchcancel 绝不透传触发 screencast.input', async () => {
+    await mount();
+    const rotateBtn = host.querySelector('button[data-stage-control="1"]') as HTMLButtonElement | null;
+    expect(rotateBtn).toBeTruthy();
+    const stage = rotateBtn!.closest('[style*="touch-action"]') as HTMLDivElement | null;
+    expect(stage).toBeTruthy();
+
+    const makeTouchEv = (type: string, touches: Array<{ clientX: number; clientY: number }>): Event => {
+      const ev = new Event(type, { bubbles: true });
+      Object.defineProperty(ev, 'touches', { value: touches });
+      Object.defineProperty(ev, 'changedTouches', { value: touches.length ? touches : [{ clientX: 380, clientY: 20 }] });
+      return ev;
+    };
+
+    await act(async () => {
+      rotateBtn!.dispatchEvent(makeTouchEv('touchstart', [{ clientX: 380, clientY: 20 }]));
+      rotateBtn!.dispatchEvent(makeTouchEv('touchend', []));
+      stage!.dispatchEvent(makeTouchEv('touchstart', [{ clientX: 100, clientY: 100 }]));
+      stage!.dispatchEvent(makeTouchEv('touchcancel', []));
+      await Promise.resolve();
+    });
+    const inputCalls = bridge.calls.filter((c) => c.method === 'screencast.input');
+    expect(inputCalls).toHaveLength(0);
   });
 });

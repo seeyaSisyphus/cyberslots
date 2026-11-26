@@ -811,7 +811,7 @@ export class RemoteService {
       }
       return;
     }
-    if (!this.consumeRate(conn)) {
+    if (method !== 'screencast.stat' && !this.consumeRate(conn)) {
       // 观测：累计被限流的次数与方法分布（见 ConnState.rate 的注释）。
       // 每 RATE_LIMIT_WARN_MS 落一条 warn —— 既不让日志被刷屏，也不留盲区。
       const r = conn.rate;
@@ -1021,11 +1021,12 @@ export class RemoteService {
   }
 
   /** 画面帧二进制单播（去 base64 税）：仅声明 binary 能力的订阅 conn 走此路
-   *  （hub 按订阅协商分流）；header.conn 填 relay 视角原始 connId 供 relay 路由。 */
-  private pushScreencastBinary(connId: string, frame: RemoteScreencastFrame, jpeg: Buffer): void {
+   *  （hub 按订阅协商分流）；header.conn 填 relay 视角原始 connId 供 relay 路由。
+   *  返回 false 表示连接未就绪或出站队列过载被背压丢弃。 */
+  private pushScreencastBinary(connId: string, frame: RemoteScreencastFrame, jpeg: Buffer): boolean {
     const conn = this.conns.get(connId);
-    if (!conn?.authed || !conn.leg || conn.rawConnId === undefined) return;
-    conn.leg.sendBinary(encodeScreencastBinary(screencastHeaderFromFrame(frame, conn.rawConnId), jpeg));
+    if (!conn?.authed || !conn.leg || conn.rawConnId === undefined) return false;
+    return conn.leg.sendBinary(encodeScreencastBinary(screencastHeaderFromFrame(frame, conn.rawConnId), jpeg));
   }
 
   // -------------------------------------------------------- terminal tap

@@ -20,6 +20,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useMediaQuery } from '../hooks/useMediaQuery';
+import { useRemoteStore } from '../store/remoteStore';
 
 /** 滚动区收集的行数上限（可视约 3 行，溢出静默滚动贴底）。 */
 const MAX_LINES = 6;
@@ -103,16 +104,21 @@ function collectFinalReply(items: RemoteMessage[]): TickLine[] {
 }
 
 export function LiveTicker({
+  sessionId,
   messages,
   stream,
 }: {
+  /** 会话 ID（传入时内部订阅 streamBySession，避免每 150ms 吐字触发外层 LiveScreenOverlay 重渲染）。 */
+  sessionId?: string;
   /** 会话页消息窗口（msgWindow.items 透传； oldest → newest）。 */
   messages: RemoteMessage[];
-  /** stream 通道活正文（store.streamBySession 透传）。 */
+  /** stream 通道活正文（显式透传优先，兼容单测；缺省按 sessionId 从 store 订阅）。 */
   stream?: { turnId: number; text: string; ended?: boolean } | null;
 }): JSX.Element | null {
   const t = useT();
   const isLandscape = useMediaQuery('(orientation: landscape)');
+  const storeStream = useRemoteStore((s) => (sessionId ? s.streamBySession[sessionId] : undefined));
+  const activeStream = stream !== undefined ? stream : storeStream;
   // 横屏垂直空间寸土寸金：默认收起为单行胶囊（用户可再展开；翻转不强改用户选择）。
   const [collapsed, setCollapsed] = useState(isLandscape);
   const listRef = useRef<HTMLDivElement>(null);
@@ -123,19 +129,19 @@ export function LiveTicker({
     // 「思考中…」——思考卡的 streaming 只能来自节流 refetch，正文却有实时通道。
     const view = mergeStreamEcho(
       messages,
-      stream ? { turnId: stream.turnId, text: stream.text } : null,
+      activeStream ? { turnId: activeStream.turnId, text: activeStream.text } : null,
       0,
     ).base;
     const collected = collectLines(view, t('liveTickThinking'));
     // stream 通道的活正文：落盘流式段缺席时补一条（滚动区只要「正在进行」语义）。
-    if (stream && !stream.ended && stream.text.trim()) {
-      const hasLiveText = view.some((m) => m.kind === 'text' && m.streaming && m.turnId === stream.turnId);
-      if (!hasLiveText) collected.unshift({ id: `stream-${stream.turnId}`, text: plain(snippetOf(stream.text)), running: true });
+    if (activeStream && !activeStream.ended && activeStream.text.trim()) {
+      const hasLiveText = view.some((m) => m.kind === 'text' && m.streaming && m.turnId === activeStream.turnId);
+      if (!hasLiveText) collected.unshift({ id: `stream-${activeStream.turnId}`, text: plain(snippetOf(activeStream.text)), running: true });
     }
     if (collected.length > 0) return collected.reverse();
     // 无进行中回合：结论驻留（上一回合最终回复结尾，静态展示）。
     return collectFinalReply(messages);
-  }, [messages, stream, t]);
+  }, [messages, activeStream, t]);
 
   const busy = lines.some((l) => l.running);
 
@@ -156,9 +162,9 @@ export function LiveTicker({
     <div
       className="absolute inset-x-3 bottom-3 z-10 rounded-2xl px-3 py-2 shadow-lg"
       style={{
-        background: 'color-mix(in srgb, var(--bg) 82%, transparent)',
-        backdropFilter: 'blur(16px)',
-        WebkitBackdropFilter: 'blur(16px)',
+        /* 直播画布上方去 backdrop-filter：移动端 Safari/WebView 对动态视频/canvas 背后的模糊每帧回读易引起闪烁与高 GPU 耗电。 */
+        background: 'color-mix(in srgb, var(--bg) 92%, transparent)',
+        border: '1px solid color-mix(in srgb, var(--line) 45%, transparent)',
       }}
       onTouchStart={(e) => e.stopPropagation()}
       onTouchMove={(e) => e.stopPropagation()}
