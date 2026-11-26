@@ -105,12 +105,16 @@ const { fakeWins, fakeViews, fakeDisplays, FakeWindow, FakeView } = vi.hoisted((
     visible: boolean;
     hidden: boolean;
     minimized = false;
+    maximized = false;
+    fullScreen = false;
     asyncRestore = false;
     focused = false;
     alwaysOnTop = false;
     titleText = '';
     calls: string[] = [];
     bounds = { x: 100, y: 100, width: 1120, height: 800 };
+    normalBounds = { x: 100, y: 100, width: 1120, height: 800 };
+    contentBoundsOverride: Electron.Rectangle | null = null;
 
     constructor(opts?: { show?: boolean; title?: string; width?: number; height?: number; x?: number; y?: number }) {
       super();
@@ -124,6 +128,7 @@ const { fakeWins, fakeViews, fakeDisplays, FakeWindow, FakeView } = vi.hoisted((
           width: opts.width,
           height: opts.height,
         };
+        this.normalBounds = { ...this.bounds };
       }
       wins.push(this);
     }
@@ -131,7 +136,8 @@ const { fakeWins, fakeViews, fakeDisplays, FakeWindow, FakeView } = vi.hoisted((
     isDestroyed(): boolean { return this.destroyed; }
     isVisible(): boolean { return this.visible; }
     isMinimized(): boolean { return this.minimized; }
-    isMaximized(): boolean { return false; }
+    isMaximized(): boolean { return this.maximized; }
+    isFullScreen(): boolean { return this.fullScreen; }
     isFocused(): boolean { return this.focused; }
     isAlwaysOnTop(): boolean { return this.alwaysOnTop; }
     setAlwaysOnTop(v: boolean): void { this.alwaysOnTop = v; }
@@ -140,8 +146,13 @@ const { fakeWins, fakeViews, fakeDisplays, FakeWindow, FakeView } = vi.hoisted((
     setIcon(): void {}
     setBackgroundColor(): void {}
     setTitleBarOverlay(): void {}
-    getContentBounds(): Electron.Rectangle { return { x: 0, y: 0, width: this.bounds.width, height: this.bounds.height }; }
-    getNormalBounds(): Electron.Rectangle { return { ...this.bounds }; }
+    getBounds(): Electron.Rectangle { return { ...this.bounds }; }
+    getContentBounds(): Electron.Rectangle {
+      return this.contentBoundsOverride
+        ? { ...this.contentBoundsOverride }
+        : { x: 0, y: 0, width: this.bounds.width, height: this.bounds.height };
+    }
+    getNormalBounds(): Electron.Rectangle { return { ...this.normalBounds }; }
     loadURL = vi.fn(async (url: string) => { await this.webContents.loadURL(url); });
     loadFile = vi.fn(async () => undefined);
 
@@ -161,6 +172,23 @@ const { fakeWins, fakeViews, fakeDisplays, FakeWindow, FakeView } = vi.hoisted((
       this.calls.push('minimize');
       this.minimized = true;
       this.focused = false;
+      this.emit('minimize');
+    }
+    maximize(): void {
+      this.calls.push('maximize');
+      if (this.maximized) return;
+      this.maximized = true;
+      this.bounds = { ...fakeDisplays[0]!.workArea };
+      this.emit('maximize');
+      this.emit('resize');
+    }
+    unmaximize(): void {
+      this.calls.push('unmaximize');
+      if (!this.maximized) return;
+      this.maximized = false;
+      this.bounds = { ...this.normalBounds };
+      this.emit('resize');
+      this.emit('unmaximize');
     }
     restore(): void {
       this.calls.push('restore');
@@ -261,7 +289,10 @@ import { WebBrowserService } from './WebBrowserService';
 type TestWin = InstanceType<typeof FakeWindow>;
 type TestView = InstanceType<typeof FakeView>;
 
-function createService(): { service: WebBrowserService; mainWin: TestWin } {
+function createService(
+  popupBounds: { x: number; y: number; width: number; height: number } | null = null,
+): { service: WebBrowserService; mainWin: TestWin; settingsSet: ReturnType<typeof vi.fn> } {
+  const settingsSet = vi.fn();
   const settings = {
     get: () => ({
       language: 'zh',
@@ -287,15 +318,15 @@ function createService(): { service: WebBrowserService; mainWin: TestWin } {
           fullscreen: 'allow',
           openExternal: 'ask',
         },
-        popupBounds: null,
+        popupBounds,
       },
     }),
-    set: vi.fn(),
+    set: settingsSet,
   };
   const service = new WebBrowserService(settings as never);
   const mainWin = new FakeWindow({ show: true });
   service.attach(mainWin as unknown as Electron.BrowserWindow);
-  return { service, mainWin };
+  return { service, mainWin, settingsSet };
 }
 
 async function openAndPopOut(service: WebBrowserService, sessionId = 's1'): Promise<{ popup: TestWin; view: TestView }> {
@@ -453,5 +484,110 @@ describe('WebBrowserService · 弹出窗最小化/遮挡后打开链接唤回最
 
     expect(service.getState('s1').popped).toBe(false);
     expect(mainWin.calls).toContain('focus');
+  });
+});
+
+describe('WebBrowserService · 弹出独立窗口自动最大化与还原', () => {
+  beforeEach(() => {
+    fakeWins.length = 0;
+    fakeViews.length = 0;
+  });
+
+  it('弹出后自动最大化并铺满工作区 chrome 以下区域；手动还原回到正常尺寸；再弹出仍自动最大化', async () => {
+    const saved = { x: 120, y: 80, width: 960, height: 680 };
+    const { service } = createService(saved);
+    await service.open('s1', 'https://example.com/', '/proj');
+    service.popToggle('s1', '我的会话');
+    const popup = fakeWins.at(-1)!;
+    const view = fakeViews.at(-1)!;
+
+    popup.webContents.emit('did-finish-load');
+
+    expect(popup.isMaximized()).toBe(true);
+    expect(popup.calls).toEqual(['show', 'maximize']);
+    expect(view.currentBounds).toEqual({ x: 0, y: 74, width: 1920, height: 1080 - 74 });
+
+    // 用户点击还原按钮：窗口回到记忆正常尺寸，页面 view 同步缩回
+    popup.unmaximize();
+    expect(popup.isMaximized()).toBe(false);
+    expect(popup.getBounds()).toEqual(saved);
+    expect(view.currentBounds).toEqual({ x: 0, y: 74, width: 960, height: 680 - 74 });
+
+    // 回嵌后再次弹出：固定每次弹出自动最大化（不继承上次还原态）
+    service.popToggle('s1');
+    expect(service.getState('s1').popped).toBe(false);
+    service.popToggle('s1', '我的会话');
+    const popup2 = fakeWins.at(-1)!;
+    popup2.webContents.emit('did-finish-load');
+    expect(popup2.isMaximized()).toBe(true);
+    expect(popup2.calls).toEqual(['show', 'maximize']);
+  });
+
+  it('异步最大化瞬间 getContentBounds() 滞后时，延时收口仍能把页面 view 撑满最大化尺寸', async () => {
+    vi.useFakeTimers();
+    try {
+      const { service } = createService({ x: 100, y: 100, width: 1120, height: 800 });
+      await service.open('s1', 'https://example.com/', '/proj');
+      service.popToggle('s1', '我的会话');
+      const popup = fakeWins.at(-1)!;
+      const view = fakeViews.at(-1)!;
+
+      // 模拟 X11 WM：maximize/resize 触发瞬间 getContentBounds() 仍滞后在 1120×800
+      popup.maximize = function () {
+        this.calls.push('maximize');
+        this.maximized = true;
+        this.bounds = { ...fakeDisplays[0]!.workArea };
+        this.contentBoundsOverride = { x: 0, y: 0, width: 1120, height: 800 };
+        this.emit('maximize');
+        this.emit('resize');
+      };
+      popup.webContents.emit('did-finish-load');
+      expect(view.currentBounds).toEqual({ x: 0, y: 74, width: 1120, height: 800 - 74 });
+
+      // 10ms 后 WM 更新了真实 contentBounds 且不再补发 resize
+      vi.advanceTimersByTime(10);
+      popup.contentBoundsOverride = null;
+      vi.advanceTimersByTime(50);
+
+      expect(view.currentBounds).toEqual({ x: 0, y: 74, width: 1920, height: 1080 - 74 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('最大化与全屏态下的 resize 不覆盖 popupBounds 正常尺寸记忆；手动还原后调整尺寸才落盘', async () => {
+    vi.useFakeTimers();
+    try {
+      const saved = { x: 120, y: 80, width: 960, height: 680 };
+      const { service, settingsSet } = createService(saved);
+      await service.open('s1', 'https://example.com/', '/proj');
+      service.popToggle('s1', '我的会话');
+      const popup = fakeWins.at(-1)!;
+      popup.webContents.emit('did-finish-load');
+
+      // 自动最大化引发的 resize 经 600ms 防抖后不得覆盖 popupBounds
+      vi.advanceTimersByTime(700);
+      expect(settingsSet).not.toHaveBeenCalled();
+
+      // 手动还原并调整正常尺寸后 600ms 才落盘新 normalBounds
+      popup.unmaximize();
+      popup.normalBounds = { x: 160, y: 90, width: 1000, height: 700 };
+      popup.bounds = { ...popup.normalBounds };
+      popup.emit('resize');
+      vi.advanceTimersByTime(650);
+      expect(settingsSet).toHaveBeenCalledTimes(1);
+      expect(settingsSet).toHaveBeenCalledWith({
+        browser: expect.objectContaining({ popupBounds: { x: 160, y: 90, width: 1000, height: 700 } }),
+      });
+
+      // 全屏态下的 resize 同样不得覆盖 popupBounds
+      settingsSet.mockClear();
+      popup.fullScreen = true;
+      popup.emit('resize');
+      vi.advanceTimersByTime(650);
+      expect(settingsSet).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

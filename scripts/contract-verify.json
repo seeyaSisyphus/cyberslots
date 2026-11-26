@@ -3617,6 +3617,16 @@
         "src/main/remote/relayLeg.ts",
         "src/main/remote/rpcDeviceHandlers.ts"
       ]
+    },
+    "711": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/webPopupBringToFront.test.ts"
+      ],
+      "owner": [
+        "src/main/webbrowser/WebBrowserService.ts",
+        "src/main/webbrowser/popupPlacement.ts"
+      ]
     }
   }
 }

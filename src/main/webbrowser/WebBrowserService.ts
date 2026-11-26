@@ -1229,7 +1229,22 @@ export class WebBrowserService {
     // P19/P20 实证：view 挂进「自身页面未提交」的 popup，chrome 页提交重建合成器表面时
     // 有概率连带 view 不再出新帧（弹窗全黑）。故先摘出待命，等 chrome 页 did-finish-load
     // 后再挂入 + show；800ms 兜底直接挂（宁可冒黑屏险也不永隐）。
+    let fitTimer: ReturnType<typeof setTimeout> | null = null;
+    const clearFitTimer = (): void => {
+      if (fitTimer) { clearTimeout(fitTimer); fitTimer = null; }
+    };
     const fit = (): void => this.fitPopup(g);
+    // X11 WM 异步最大化/还原时，resize 事件瞬间 getContentBounds() 可能仍滞后在旧尺寸，
+    // 约 10ms 后才落定且不再补发 resize，故补一拍短延时收口。
+    const scheduleFit = (): void => {
+      fit();
+      clearFitTimer();
+      fitTimer = setTimeout(() => {
+        fitTimer = null;
+        if (g.popped && g.popup === popup && !popup.isDestroyed() && !popup.isMinimized()) fit();
+      }, 50);
+      fitTimer.unref?.();
+    };
     g.popped = true;
     g.popup = popup;
     g.visible = false;
@@ -1254,16 +1269,20 @@ export class WebBrowserService {
         fit(); // P3 实证①：迁移后 bounds 冻结在旧值，必须立即 setBounds 填满新宿主
       }
       popup.show();
+      // 固定每次弹出自动最大化（铺满工作区并保留顶栏与任务栏；用户可手动还原回正常尺寸）。
+      if (!popup.isMaximized()) popup.maximize();
     };
     popup.webContents.once('did-finish-load', attachAndShow);
     setTimeout(attachAndShow, 800);
-    popup.on('resize', () => { fit(); this.savePopupBounds(popup); });
-    popup.on('minimize', () => { this.applyViewport(g); this.agentTargetsNotify?.(); });
-    popup.on('restore', () => { fit(); this.agentTargetsNotify?.(); });
+    popup.on('resize', () => { scheduleFit(); this.savePopupBounds(popup); });
+    popup.on('maximize', scheduleFit);
+    popup.on('unmaximize', scheduleFit);
+    popup.on('minimize', () => { clearFitTimer(); this.applyViewport(g); this.agentTargetsNotify?.(); });
+    popup.on('restore', () => { scheduleFit(); this.agentTargetsNotify?.(); });
     popup.on('move', () => this.savePopupBounds(popup));
     // 用户点 X 关 popup = 回嵌 dock（不销毁页面）；destroy() 不触发 close（destroyGroup 路径）
-    popup.on('close', () => this.popIn(g, true));
-    popup.on('closed', () => { if (g.popup === popup) g.popup = null; });
+    popup.on('close', () => { clearFitTimer(); this.popIn(g, true); });
+    popup.on('closed', () => { clearFitTimer(); if (g.popup === popup) g.popup = null; });
     this.pushState(g);
     log.info('web.pop', 'popped out', { sessionId: g.sessionId });
   }
@@ -1294,14 +1313,15 @@ export class WebBrowserService {
     log.info('web.pop', 'docked back', { sessionId: g.sessionId });
   }
 
-  /** 位置记忆：拖拽/缩放后 600ms 防抖落盘（§3.3 settings.browser.popupBounds）。 */
+  /** 位置记忆：拖拽/缩放后 600ms 防抖落盘（§3.3 settings.browser.popupBounds；最大化/全屏/最小化不覆盖正常态）。 */
   private savePopupBounds(popup: BrowserWindow): void {
     if (this.popupSaveTimer) clearTimeout(this.popupSaveTimer);
     this.popupSaveTimer = setTimeout(() => {
       this.popupSaveTimer = null;
-      if (popup.isDestroyed() || popup.isMinimized()) return;
+      if (popup.isDestroyed() || popup.isMinimized() || popup.isMaximized() || popup.isFullScreen()) return;
       this.settings.set({ browser: { ...this.cfg(), popupBounds: popup.getNormalBounds() } });
     }, 600);
+    this.popupSaveTimer.unref?.();
   }
 
   // ---------- 视口档位（§8.3；组级设置，作用于活动 tab 的 view） ----------
