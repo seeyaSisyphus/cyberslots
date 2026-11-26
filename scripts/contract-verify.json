@@ -3550,6 +3550,48 @@
         "src/renderer/src/components/SideChatPanel.tsx",
         "mobile/src/components/MobilePermissionTrigger.tsx"
       ]
+    },
+    "706": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/streamingPerf.test.tsx",
+        "src/renderer/src/components/MdMermaid.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/MdRender.tsx",
+        "src/renderer/src/components/MessageItem.tsx",
+        "src/renderer/src/components/MdMermaid.tsx",
+        "src/renderer/src/components/QuestionPin.tsx",
+        "src/renderer/src/components/TurnRail.tsx",
+        "src/renderer/src/components/SessionUsageChip.tsx",
+        "src/renderer/src/components/PermissionSheet.tsx",
+        "src/renderer/src/components/WorkflowRail.tsx",
+        "src/renderer/src/components/BackgroundRail.tsx",
+        "src/renderer/src/components/MessageList.tsx",
+        "src/renderer/src/hooks/useSessionActivity.ts"
+      ]
+    },
+    "707": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/store/chatStoreRuntime.evict.test.ts",
+        "src/renderer/src/store/desktopEventProjector.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/store/chatStoreRuntime.ts",
+        "src/renderer/src/store/desktopEventProjector.ts",
+        "src/renderer/src/store/chatStoreCatalogInit.ts"
+      ]
+    },
+    "708": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/sessionUsageRuntimeCoordinator.cache.test.ts",
+        "src/main/race/raceViewModel.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionUsageRuntimeCoordinator.ts"
+      ]
     }
   }
 }
