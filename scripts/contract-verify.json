@@ -3474,6 +3474,22 @@
         "src/renderer/src/components/workspace/FilePreviewPanels.tsx",
         "src/renderer/src/components/workspace/FilePreview.tsx"
       ]
+    },
+    "700": {
+      "kind": "visual",
+      "verify": [
+        "src/shared/antigravity.test.ts",
+        "src/renderer/src/components/Composer.addMenuAccount.test.tsx",
+        "mobile/src/components/SelectSheet.test.tsx",
+        "mobile/src/pages/session/SessionComposerFooter.antigravitySwitch.test.tsx"
+      ],
+      "owner": [
+        "src/shared/antigravity.ts",
+        "src/shared/scrollReveal.ts",
+        "src/renderer/src/components/composer/AntigravityAccountMenu.tsx",
+        "mobile/src/components/MobileAntigravitySessionSwitch.tsx",
+        "mobile/src/components/SelectSheet.tsx"
+      ]
     }
   }
 }

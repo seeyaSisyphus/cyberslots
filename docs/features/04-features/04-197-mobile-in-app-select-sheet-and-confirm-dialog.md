@@ -41,7 +41,8 @@
    - **选项数据模型**：支持 `value`、`label`、`sublabel`（辅助解释小字）、`group`（分组展示）与 `disabled` 状态；
    - **自适应搜索过滤**：当选项总数 $\ge 7$ 时，默认自动激活即时搜索输入框（也可通过 `searchable` 显式声明），支持按 label、sublabel 与 value 进行不区分大小写的即时过滤；
    - **触觉与视觉反馈**：已选项目以金色品牌色高亮并展示 `<Check size={14} />`，点击选项触发 `haptics.impact('light')` 轻微马达触感并自动关闭抽屉；
-   - **返回键闭环**：挂载 `useBackIntercept(open, handleClose, { modal: 'select-sheet' })`，用户按系统返回键优先关闭单选抽屉。
+   - **返回键闭环**：挂载 `useBackIntercept(open, handleClose, { modal: 'select-sheet' })`，用户按系统返回键优先关闭单选抽屉；
+   - **打开即定位 + 富副标题（2026-11-27 追加）**：新增 `banner`（列表顶部状态条）、`sublabelContent`（富副标题，`sublabel` 仍保留供搜索与流光兜底）、`selectedTag`（把「当前使用」与 ✓ 同排不另起一行）三个通用 prop；打开时按 `[data-select-selected="true"] / [data-current]` **仅首次**居中定位当前项（搜索词非空或用户已滑动则不抢滚，只改容器 `scrollTop`、禁 `scrollIntoView`，几何计算走 `@shared/scrollReveal.computeCenteredScrollTop`）。主体必须拆到挂在 `<Sheet>` 内部的子组件（`SelectSheetBody`）：否则 `open: false → true` 经 `useEnterLeave` 延迟挂载，`useLayoutEffect` 首帧拿不到列表 DOM，定位会静默失效。首个消费方与回归锚点见 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §20 与 `mobile/src/components/SelectSheet.test.tsx`。
 2. **`MobileSelect` 内嵌触发器封装**：
    - 将行内触发器按钮与底层的 `SelectSheet` 打包闭环，提供开箱即用的受控组件体验；
    - 提供 `default`（带边框的输入框卡片风格，`border-line bg-bg-input`）与 `ghost`（纯净幽灵按钮风格，`text-ink-soft hover:bg-bg-hover`）两档外观变体；

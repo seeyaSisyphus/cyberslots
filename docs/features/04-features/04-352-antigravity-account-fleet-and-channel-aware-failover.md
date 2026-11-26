@@ -588,3 +588,31 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 **待用户实测** —— ① 用 `gemini-4-hydrogen` 跑到额度耗尽或并发开局分槽：期望先落 Trial Pro 槽（后台 5 个试用槽之间按负载摊开），Paid Pro / Ultra 不被消耗；② 切到 `gemini-4-neon` / `gemini-4-carbon` / `claude-opus-5-5` 再触发切号：期望自动跳过 Trial Pro 与 Free，Ultra（有则先 Ultra）→ Paid Pro；③ 切到 Trial 专属模型（如 `claude-opus-4-6-thinking`）：期望只落 Trial Pro；④ 只有非 Free 槽全部冷却 / 耗尽后才允许兜底到 Free 槽；⑤ 手动切号与双端账号卡行为与改动前一致。
 
 **行为口诀**：**「档位看官方 tier，能力看真实目录 —— 谁能跑由目录一票否决，先烧谁看同池模型面最窄的那个；Free 永远最后，Ultra 与 Pro 同面时先烧额度大的」**。
+
+## 20. 2026-11-27 追加：对话进行中查看账号余额（看/刷额度与切号解耦 · 打开自动居中当前账号 · 列表按槽位升序）
+
+**用户诉求**：①「如果在对话进行时想看这个 agy 账号还剩多少余额，我没法点进切换账号的菜单里看，怎么设计」（附运行中会话 `+` 菜单截图）；②「当前账号不需要置顶，会改变账号排序，自动定位到当前账号位置即可，能出现在视窗里即可」；③「这文字太密集了，怎么精简」→「用设置页的斜杠写法」→「额度少时才显示倒计时，注意对齐，别因为有倒计时，就对不齐错乱」；④「菜单里查看的应该按 5h 和 7d 取并集（木桶），我记得有一个地方是这么做的」；⑤「这里账号 7 这么排后面了，不是按槽位顺序呢」→ 选定「全部按槽位升序」。
+
+**判据：功能设计遗漏补齐与收口（非纯代码 bug）** ——
+1. 手机端把「打开账号菜单看额度」与「执行切号」绑在同一个 `busy` 闸门上（触发按钮 `disabled={busy}` + `onClick` 里只 `Toast` 后 `return`），回合进行中连抽屉都打不开；而同一交互在桌面端早已是「可看不可切」，端间设计不一致。后端本来只对**切号**互斥（运行中禁改会话绑定槽），额度查询走隔离环境的 `agy -p /usage` 子进程，不干扰在飞回合 —— 属「只按『切换账号』规划这个菜单、没把『查余额』当独立诉求」的遗漏。
+2. 切号列表自落地起就按「可选 Pro → 未知 → 免费 → 当前槽 → 禁选」5 组重排（`sessionSwitchOptionGroupRank`）：超 30 分钟变成 `参考` 读数的槽 `hasPro` 退化为未知、当场被甩到列表末尾，当前槽也被挪位，与设置页账号池的槽位顺序两套口径。
+3. 单账号平台（macOS / Windows 共享系统凭据）整行 `return null`，单号用户对话中完全无处看余额。
+4. 恢复倒计时对**每个** 5h/7d 窗口无条件输出（哪怕 `100%` 满额也缀一段「恢复 6d23h」），信息密度高、并让有/无倒计时的行宽度错位。
+
+**改法（共享层 → 双端表现 → 通用抽屉）**
+
+- **额度共享派生（`src/shared/antigravity.ts`）** —— 新增 `antigravityAccountChannelBadge(pool, currentSlot, modelId, now)`：按当前模型所属通道（`antigravityChannelForModel`）取木桶瓶颈 `min(5h, 7d)`，通道命中 429 冷却时记 `0%`（红），超 30m 实时窗的读数标 `stale`（>24h、`restricted` / `auth-required` / `unverified` / `cliMissing` 一律不出百分比，不给假数）；新增 `antigravitySessionInspectOptions(pool, currentSlot, modelId)` —— 多账号平台直接委托 `antigravitySessionSwitchOptions`（排序不变），单账号平台且 `agy` 已装时返回 1 条只读默认账号项，让「当前账号」入口在单号平台也能查到余额与刷新。同批抽出双端共用真源 `ANTIGRAVITY_CHANNEL_DOT_CLASS` / `ANTIGRAVITY_TONE_TEXT_CLASS` / `ANTIGRAVITY_DISABLED_REASON_I18N` / `formatAntigravityAccountEmail` / `antigravityRefreshableAccount` / `antigravityResolvedSessionSlot` / `antigravityQuotaSummaryChannels`，并给 `antigravityMultiAccountSupported` / `antigravityVisibleAccounts` 补 `Array.isArray(pool.accounts)` 兜底（残缺 RPC 快照不再抛异常）。
+- **排序与倒计时口径（`src/shared/antigravity.ts`）** —— 删除 `sessionSwitchOptionGroupRank`，`antigravitySessionSwitchOptions` 改为**纯槽位升序** `a.slot - b.slot`：参考读数、禁选项与当前槽都不再重排。新增 `ANTIGRAVITY_QUOTA_COUNTDOWN_MAX_PERCENT = 30`（与 `antigravityQuotaTone` 的黄/红预警同口径）、`antigravityChannelBottleneckPercent`（通道木桶单值，供入口胶囊与旧调用点）与 `pickLowQuotaResetsAt`（只从 `≤ 30%` 的窗口里挑最该等的那个重置时刻：双 `0%` 优先 `weekly`，否则取最低剩余）—— 健康窗口不再输出倒计时。
+- **纯几何居中（新建 `src/shared/scrollReveal.ts`）** —— `computeCenteredScrollTop(metrics)` 只算容器自身 `scrollTop`（`[0, scrollHeight - clientHeight]` 钳位、`clientHeight <= 0` 与非法入参安全返回），**绝不调用 `scrollIntoView()`**（带进场动画的 `Sheet` / `Dropdown` 会连锁滚偏祖先视口）。
+- **跨端表现件（新建 `src/shared-ui/components/QuotaChannelSummaryView.tsx` + 双端包装器 + `scripts/shared-ui-registry.json` 登记）** —— 账号行额度明细收口为跨端唯一实现（通道圆点+名 / 窗口 / 右对齐百分比 / 尾列倒计时，无倒计时也留占位格保对齐；`data-account-stale` 参考时间行保留），端内只注入 i18n 文案（`usageQuota5h` / `usageQuota7d` / `usageQuotaResets` / `antigravityQuotaStale`），`check-reuse` R7 白名单在册。
+- **桌面（`src/renderer/src/components/composer/AntigravityAccountMenu.tsx`）** —— `+` 菜单入口行胶囊由裸「账号 N」升级为 `账号 N · XX%`（`data-account-pill-quota` 承载百分比，按 `ok/warn/err` 着色），单账号平台显示「当前账号 / 默认账号 · XX%」；子菜单打开瞬间用 `useLayoutEffect` + `computeCenteredScrollTop` 把 `data-account-current-row` 居中入视窗（按 `.pop-in` 的 `scale(0.96)` 初帧反算未缩放几何、`clientHeight <= 0` 不锁定定位、异步推回完整池时补一次定位，用户滑动后推送刷新不再抢回 `scrollTop`）；`busy` 只禁用其他槽的切号按钮，顶部提示条 + 全量刷新 + 单槽刷新照常可用。
+- **手机（`mobile/src/components/MobileAntigravitySessionSwitch.tsx` / `SelectSheet.tsx` / `pages/session/SessionComposerFooter.tsx`）** —— 去掉触发按钮的 `busy` 拦截与 `disabled={busy}`，整行可点随时开抽屉；抽屉内 `busy` 时以 `banner` 出柔和只读提示、仅禁其他槽切号目标，当前槽高亮行与全量/单槽刷新全程可用，`switchOptions` 传 `prioritySlot` 让当前槽优先出额度。`SelectSheet` 增三档通用能力：`banner`（列表顶部状态条）、`sublabelContent`（富副标题，`sublabel` 仍保留供搜索与流光兜底）、`selectedTag`（把「当前使用」与 ✓ 同排右对齐，不再独占一行）；打开时按 `[data-select-selected="true"] / [data-current]` 仅首次居中定位（搜索词非空或用户滑动后不抢），**主体拆到挂在 `<Sheet>` 内部的 `SelectSheetBody`** —— 否则 `open: false → true` 经 `useEnterLeave` 延迟挂载，`useLayoutEffect` 首帧拿不到列表 DOM 会让定位静默失效。`+` 弹层宽度 `w-[min(284px,calc(100vw-59px))]` + `rounded-sheet` + `border-line/60` + `popup-ambient-shadow`，窄屏不再右缘越界。
+- **i18n（`mobile/src/i18n/{types,zh,en}.ts`）** —— 新增 `antigravityAccountSearchPlaceholder`（`搜索账号或邮箱…` / `Search accounts or email…`）：账号抽屉 ≥7 项自动开搜索时不再复读「搜索模型…」。
+
+**演进说明（以最新代码为准）** —— 本对话一度把二级账号行也收敛成「通道瓶颈单值」，随后 §18「`+` 菜单两级额度」把二级行改回逐窗口 `5小时 / 7天` 明细 + 四列对齐网格，并复用本对话引入的 `≤ 30%` 阈值与 `pickLowQuotaResetsAt`；**最新态 = 入口胶囊只给单值瓶颈、二级行展开逐窗口明细**。排序、居中定位与「看/刷解耦」三件事不受该演进影响。
+
+**验证** —— 定向 `npx vitest run` **14 文件 / 160 例全绿**：`src/shared/antigravity.test.ts`（39，含槽位升序黄金表、`antigravitySessionInspectOptions`、胶囊按通道/冷却/30m 参考/24h 上限/受限隐藏、`≤30%` 才出倒计时）、`src/shared/scrollReveal.test.ts`（2）、`src/renderer/src/components/Composer.addMenuAccount.test.tsx`（9，含「不改排序 + 容器 `scrollTop` 居中且 `scrollIntoView` 未被调用」）、`mobile/src/components/SelectSheet.test.tsx`（6，含 `open: false → true` 进入后仍定位、用户滑动不被抢回）、`mobile/src/pages/session/SessionComposerFooter.antigravitySwitch.test.tsx`（8，含运行中开抽屉看额度/刷新、单账号只读入口）、`Composer.layout`、`AntigravityAccountsCard`（13）、`UsageQuota.antigravity`（9）、`UsageStatsTab.antigravity`（16）、`AntigravityAccounts`（10）、`SessionComposerFooter.layout`（9）、`i18nEnglishPurity`（11）、`i18nParity`（17）、`packGate.smoke`（3）；`npm run typecheck` 四段 exit 0（含全链静态守卫），`npm run lint` 基线外零新增；契约 700 已登记绑定（`scripts/contract-verify.json`）。按契约 417 **未跑全量**。
+
+**待用户实测** —— ① 运行中会话点 `+`：菜单行胶囊显示 `账号 N · XX%`，整行点击能开抽屉（不再被 Toast 挡回），顶部出现只读提示、其他账号禁切、当前账号与各行刷新按钮可用；② 账号超过 10 个且当前槽靠后时打开展开态：列表仍按 `1, 2, 3 …` 槽位顺序排列（槽位 7 不会被 `参考` 读数甩到末尾），视窗自动落在当前账号处，手动滑动后再等额度推送不会被抢回；③ 只有 `≤ 30%` 的窗口右侧出现「恢复 …」，满额窗口不起倒计时且列不错位；④ 单账号平台 `+` 菜单出「当前账号 / 默认账号」入口并能查看明细与刷新；⑤ 手机端需先重新构建部署 PWA 再看效果。
+
+**行为口诀**：**「回合在跑也要能看余额 —— 只锁切号不锁查看；列表永远按槽位排队、当前账号靠一次性居中送进视窗；倒计时只在额度见黄时才出现」**。
