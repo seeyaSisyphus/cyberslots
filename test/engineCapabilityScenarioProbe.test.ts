@@ -17,7 +17,7 @@ const EXPECTED: Record<string, string[]> = {
   'capability-probe': ['kimi', 'codex', 'omp', 'claude', 'opencode', 'pi', 'antigravity'],
   'question-free-text': ['kimi', 'codex', 'opencode', 'omp', 'claude', 'pi'],
   'question-choice-free-text': ['omp'],
-  'steer-ack': ['codex', 'opencode', 'claude'],
+  'steer-ack': ['codex', 'opencode', 'claude', 'kimi'],
   'steer-cancel': ['opencode', 'claude'],
   'skill-prompt': ['codex', 'pi'],
 };
@@ -76,27 +76,41 @@ describe('能力探针场景夹具', () => {
             .map((line) => line.trim())
             .filter((line) => line.length > 0 && !line.startsWith('#') && !line.startsWith('//'))
             .map((line) => JSON.parse(line) as { direction?: string; payload?: Record<string, unknown> });
-          const selectIn = frames.find(
+          const formIn = frames.find(
             (f) =>
               f.direction === 'in' &&
               f.payload?.type === 'extension_ui_request' &&
-              f.payload?.method === 'select' &&
-              Array.isArray(f.payload?.options) &&
-              (f.payload?.options as unknown[]).includes('Other (type your own)'),
-          );
-          const followupIn = frames.find(
-            (f) =>
-              f.direction === 'in' &&
-              f.payload?.type === 'extension_ui_request' &&
-              (f.payload?.method === 'input' || f.payload?.method === 'editor'),
+              f.payload?.method === 'form' &&
+              typeof f.payload?.html === 'string' &&
+              f.payload.html.includes('<form>'),
           );
           const uiOut = frames.filter(
             (f) => f.direction === 'out' && f.payload?.type === 'extension_ui_response',
           );
-          expect(selectIn, 'omp/question-choice-free-text 缺少含 Other (type your own) 的入站 select 帧').toBeDefined();
-          expect(followupIn, 'omp/question-choice-free-text 缺少后续入站 input/editor 帧').toBeDefined();
-          expect(uiOut.length, 'omp/question-choice-free-text 应包含 2 条出站 extension_ui_response').toBe(2);
-          expect(uiOut[0]?.payload?.value).toBe('Other (type your own)');
+          if (formIn) {
+            expect(uiOut.length, 'omp/question-choice-free-text(form) 应包含 1 条出站 extension_ui_response').toBe(1);
+            const data = uiOut[0]?.payload?.data as { choice?: unknown } | undefined;
+            expect(typeof data?.choice === 'string' && data.choice.length > 0, 'omp/question-choice-free-text(form) 出站应带 choice 自由文本').toBe(true);
+          } else {
+            const selectIn = frames.find(
+              (f) =>
+                f.direction === 'in' &&
+                f.payload?.type === 'extension_ui_request' &&
+                f.payload?.method === 'select' &&
+                Array.isArray(f.payload?.options) &&
+                (f.payload?.options as unknown[]).includes('Other (type your own)'),
+            );
+            const followupIn = frames.find(
+              (f) =>
+                f.direction === 'in' &&
+                f.payload?.type === 'extension_ui_request' &&
+                (f.payload?.method === 'input' || f.payload?.method === 'editor'),
+            );
+            expect(selectIn, 'omp/question-choice-free-text 缺少含 Other (type your own) 的入站 select 帧').toBeDefined();
+            expect(followupIn, 'omp/question-choice-free-text 缺少后续入站 input/editor 帧').toBeDefined();
+            expect(uiOut.length, 'omp/question-choice-free-text 应包含 2 条出站 extension_ui_response').toBe(2);
+            expect(uiOut[0]?.payload?.value).toBe('Other (type your own)');
+          }
         }
       });
     }

@@ -128,6 +128,7 @@ export const CAPABILITY_CONSUMER_FILES: readonly string[] = [
   'mobile/src/pages/SessionPage.tsx',
   'mobile/src/components/SessionToolbar.tsx',
   'mobile/src/components/GoalStatusPill.tsx',
+  'src/shared/composerLayout.ts',
 ];
 
 /** 已知的**已登记**无消费点能力位（只警告；还清后从名单删除 —— 可进可出）。 */

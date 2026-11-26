@@ -103,6 +103,7 @@ export type OutboxDoubleApiSurface = Pick<
   | 'outboxSteer'
   | 'outboxCancelSteer'
   | 'onOutboxSnapshot'
+  | 'onOutboxDispatchNotice'
   | 'remoteQueueSync'
   | 'remoteQueueConsumed'
 >;
@@ -227,6 +228,7 @@ export class OutboxIpcTestDouble {
           this.listeners.delete(listener);
         };
       }),
+      onOutboxDispatchNotice: vi.fn(() => () => undefined),
       remoteQueueSync: vi.fn(),
       remoteQueueConsumed: vi.fn(),
     };

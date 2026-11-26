@@ -1093,7 +1093,8 @@ export function unregisteredMobileRailImporters(root = ROOT): string[] {
   for (const e of readdirSync(path.join(root, relDir), { withFileTypes: true })) {
     if (!e.isFile() || !e.name.endsWith('.tsx') || e.name.includes('.test.')) continue;
     const rel = `${relDir}/${e.name}`;
-    if (rel === ROW_SHELL || rel.endsWith('/SwipeRail.tsx')) continue;
+    // SwipeRail 与 RaceInterventionDock 是借用按压反馈类（RAIL_PRESS）的交互底座/滑块，非行条。
+    if (rel === ROW_SHELL || rel.endsWith('/SwipeRail.tsx') || rel.endsWith('/RaceInterventionDock.tsx')) continue;
     if (registered.has(rel)) continue;
     const src = stripComments(readFileSync(path.join(root, rel), 'utf8'));
     if (RAIL_ROW_IMPORT.test(src)) bad.push(rel);

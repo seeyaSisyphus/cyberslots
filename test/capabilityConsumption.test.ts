@@ -66,18 +66,18 @@ describe('Phase 5 · chatStore 不再发必败 IPC', () => {
 
 describe('Phase 5 · 主进程类型化拒绝（不为 unsupported 冷启动引擎）', () => {
   const sm = read('src/main/engine/SessionManager.ts');
-  const runtimeFacade = read('src/main/engine/session/sessionRuntimeFacadeHelpers.ts');
+  const lifecycleOps = read('src/main/engine/session/sessionLifecycleOpsCoordinator.ts');
 
-  it('★ SessionManager.compact 委托给 compactSessionRuntime，且声明拒绝发生在 ensureRuntime 之前', () => {
+  it('★ SessionManager.compact 委托给 lifecycleOpsCoordinator.compact，且声明拒绝发生在 ensureRuntime 之前', () => {
     const shell = /async compact\(sessionId: string\): Promise<void> \{[\s\S]{0,600}?\n  \}/.exec(sm);
     expect(shell, '未匹配到 SessionManager.compact 委托壳').toBeTruthy();
-    expect(shell![0]).toContain('compactSessionRuntime(');
+    expect(shell![0]).toContain('this.lifecycleOpsCoordinator.compact(sessionId)');
 
-    const m = /export async function compactSessionRuntime\([\s\S]{0,400}?\): Promise<void> \{[\s\S]{0,3000}?\n\}/.exec(runtimeFacade);
-    expect(m, '未匹配到 compactSessionRuntime 实现').toBeTruthy();
+    const m = /async compact\(sessionId: string\): Promise<void> \{[\s\S]{0,3000}?\n  \}/.exec(lifecycleOps);
+    expect(m, '未匹配到 SessionLifecycleOpsCoordinator.compact 实现').toBeTruthy();
     const body = m![0];
     const declCheck = body.indexOf("capabilityOf(s.meta.engine, 'compact')");
-    const ensure = body.indexOf('await deps.ensureRuntime(s)');
+    const ensure = body.indexOf('this.host.ensureRuntime');
     expect(declCheck).toBeGreaterThan(0);
     expect(ensure).toBeGreaterThan(declCheck);
     // 仍保留实例兜底检查（版本门引擎可能构造期摘方法；facet 迁移后经 asCompactable 判定）。
@@ -86,8 +86,8 @@ describe('Phase 5 · 主进程类型化拒绝（不为 unsupported 冷启动引�
   });
 
   it('★ 拒绝是类型化错误（含引擎名与「不支持上下文压缩」），不是静默返回', () => {
-    const m = /export async function compactSessionRuntime\([\s\S]{0,400}?\): Promise<void> \{[\s\S]{0,3000}?\n\}/.exec(runtimeFacade);
-    expect(m, '未匹配到 compactSessionRuntime 实现').toBeTruthy();
+    const m = /async compact\(sessionId: string\): Promise<void> \{[\s\S]{0,3000}?\n  \}/.exec(lifecycleOps);
+    expect(m, '未匹配到 SessionLifecycleOpsCoordinator.compact 实现').toBeTruthy();
     expect(m![0]).toMatch(/throw new Error\(L\(`引擎 \$\{s\.meta\.engine\} 不支持上下文压缩`/);
   });
 });

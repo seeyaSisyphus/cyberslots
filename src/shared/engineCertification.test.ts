@@ -18,13 +18,14 @@ import {
 describe('引擎版本认证清单', () => {
   it('只有 probe 证据版本可认证：未登记版本/未知版本一律 false，认证体系始终生效', () => {
     // 清单只收有 recorded + engineVersionSource=probe 台账条目的版本（见台账）。
-    expect(isVersionCertified('kimi', '2.6.2')).toBe(true);
+    expect(isVersionCertified('claude', '2.1.331')).toBe(true);
+    expect(isVersionCertified('claude', '2.1.0')).toBe(false);
     expect(isVersionCertified('kimi', '2.5.0')).toBe(false);
-    expect(isVersionCertified('kimi', '2.6.0')).toBe(false);
     // 有清单但目标版本未知 = 无法证明已认证，必须 false（不能与「未建立清单」混同）。
-    expect(isVersionCertified('kimi', undefined)).toBe(false);
+    expect(isVersionCertified('claude', undefined)).toBe(false);
     // 有清单（即使为空）≠ 未建立体系：闸门必须仍然生效。
-    expect(certifiedVersionList('kimi')).toEqual(['2.6.2']);
+    expect(certifiedVersionList('claude')).toEqual(['2.1.331']);
+    expect(certifiedVersionList('kimi')).toEqual([]);
     expect(certifiedVersionList('kimi')).not.toBeUndefined();
     // 「未建立认证体系」的对照：**8 个引擎现在全部已建体系**（opencode / pi 已建体系），
     // 所以只能用未登记的 id 走同一张查表路径 —— 这不是造数据，而是守住「查表未命中原样返回
@@ -34,13 +35,13 @@ describe('引擎版本认证清单', () => {
     expect(certifiedVersionList(unregistered)).toBeUndefined();
     expect(isVersionCertified(unregistered, undefined)).toBeUndefined();
     expect(isVersionCertified(unregistered, '9.9.9')).toBeUndefined();
-    // opencode 已建体系：2.3.2 晋级后进入观察期（certified 为空数组、probation 持有该版本），
+    // opencode 已建体系：晋级后进入观察期（certified 为空数组、probation 持有当前观察期版本），
     // 空数组 ≠ 无体系；未登记版本一律 false（与「无体系」的 undefined 区分）。
     expect(certifiedVersionList('opencode')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.opencode).toEqual(['2.3.2']);
+    expect(ENGINE_PROBATION_VERSIONS.opencode).toEqual(['2.4.1']);
     // 观察期版本仍有两个「有证据但未转正」的语义，必须与 certified 分开断言。
-    expect(isVersionCertified('opencode', '2.3.2')).toBe(false);
-    expect(certificationStatusFor('opencode', '2.3.2')).toBe('probation');
+    expect(isVersionCertified('opencode', '2.4.1')).toBe(false);
+    expect(certificationStatusFor('opencode', '2.4.1')).toBe('probation');
     expect(isVersionCertified('opencode', '9.9.9')).toBe(false);
   });
 });
@@ -49,17 +50,17 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
   it('命中清单 → certified，不含清单的版本 → uncertified', () => {
     // 三条现有认证版本都必须落 certified（否则设置页会给已认证版本挂徽标）。
     expect(certifiedState('dsh', '0.2.2-rc.5')).toBe('certified');
-    expect(certifiedState('kimi', '2.6.2')).toBe('certified');
-    expect(certifiedState('omp', '18.22.0')).toBe('certified');
+    expect(certifiedState('claude', '2.1.331')).toBe('certified');
+    expect(certifiedState('omp', '19.1.1')).toBe('certified');
     expect(certifiedState('kimi', '2.5.0')).toBe('uncertified');
     expect(certifiedState('kimi', '9.9.9')).toBe('uncertified');
   });
 
   it('当前版本未探到 / 空串 → unknown（读不到 ≠ 未认证，与升级闸刻意相反）', () => {
-    expect(certifiedState('kimi', undefined)).toBe('unknown');
-    expect(certifiedState('kimi', null)).toBe('unknown');
-    expect(certifiedState('kimi', '')).toBe('unknown');
-    expect(certifiedState('kimi', '   ')).toBe('unknown');
+    expect(certifiedState('claude', undefined)).toBe('unknown');
+    expect(certifiedState('claude', null)).toBe('unknown');
+    expect(certifiedState('claude', '')).toBe('unknown');
+    expect(certifiedState('claude', '   ')).toBe('unknown');
   });
 
   it('无认证体系 → no-system（先判体系，current 未知也不落 unknown）', () => {
@@ -79,16 +80,16 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
     expect(certifiedState('dsh', '0.2.2-rc.4')).toBe('uncertified');
     expect(certifiedState('dsh', '0.2.3')).toBe('uncertified');
     // 稳定版清单条目不被预发布串冒认。
-    expect(certifiedState('kimi', '2.6.2-rc.1')).toBe('uncertified');
+    expect(certifiedState('claude', '2.1.331-rc.1')).toBe('uncertified');
     // 四段版本不能被截成三段后与清单假匹配（解析必须整串锚定）。
-    expect(certifiedState('kimi', '2.6.2.1')).toBe('uncertified');
+    expect(certifiedState('claude', '2.1.331.1')).toBe('uncertified');
     // checkCurrent 会剥掉 v 前缀；两种形态都按同版处理。
-    expect(certifiedState('kimi', 'v2.6.2')).toBe('certified');
+    expect(certifiedState('claude', 'v2.1.331')).toBe('certified');
   });
 
   it('前后空格 trim 后比较', () => {
-    expect(certifiedState('kimi', ' 2.6.2 ')).toBe('certified');
-    expect(certifiedState('kimi', '  2.5.0  ')).toBe('uncertified');
+    expect(certifiedState('claude', ' 2.1.331 ')).toBe('certified');
+    expect(certifiedState('claude', '  2.1.0  ')).toBe('uncertified');
   });
 });
 
@@ -110,21 +111,21 @@ describe('testedRange：已测区间由证据集合派生（G5）', () => {
     }
   });
 
-  it('antigravity：certified=[]、probation=[1.5.13] 时 range 含 1.5.13；升级闸不放行 probation', () => {
+  it('antigravity：certified=[]、probation=[1.5.17] 时 range 含 1.5.17；升级闸不放行 probation', () => {
     expect(certifiedVersionList('antigravity')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.antigravity).toEqual(['1.5.13']);
+    expect(ENGINE_PROBATION_VERSIONS.antigravity).toEqual(['1.5.17']);
     const range = testedRange('antigravity');
     expect(range).toBeDefined();
-    expect(range!.versions).toEqual(['1.5.13']);
-    expect(range!.min).toBe('1.5.13');
-    expect(range!.max).toBe('1.5.13');
+    expect(range!.versions).toEqual(['1.5.17']);
+    expect(range!.min).toBe('1.5.17');
+    expect(range!.max).toBe('1.5.17');
     // 「已测」不等于「已认证」：默认观察期开启时，probation 版本仍不得过一键升级闸。
-    expect(certificationStatusFor('antigravity', '1.5.13')).toBe('probation');
-    expect(isVersionCertified('antigravity', '1.5.13')).toBe(false);
+    expect(certificationStatusFor('antigravity', '1.5.17')).toBe('probation');
+    expect(isVersionCertified('antigravity', '1.5.17')).toBe(false);
     // 关闭观察期是老语义（视为 certified），本改动不触碰。
     setProbationEnabledForTest(false);
     try {
-      expect(isVersionCertified('antigravity', '1.5.13')).toBe(true);
+      expect(isVersionCertified('antigravity', '1.5.17')).toBe(true);
     } finally {
       setProbationEnabledForTest(undefined);
     }

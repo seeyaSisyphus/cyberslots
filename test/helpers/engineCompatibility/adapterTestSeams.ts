@@ -718,6 +718,7 @@ export interface SessionManagerTestSeam {
   } | null;
   attachFakeWebContents(send?: (channel: string, ...args: unknown[]) => void, isDestroyed?: () => boolean): void;
   clearPersistTimers(): void;
+  pendingAgyRecovery(sessionId: string): Promise<void> | undefined;
   readonly runtimeLifecycle: {
     reconcileInvalidatedAntigravitySlot(slot: number, reason: 'removed' | 'logged-out'): Promise<void>;
   };
@@ -960,6 +961,8 @@ export function sessionManagerSeam(sm: SessionManager): SessionManagerTestSeam {
         }
       }
     },
+    pendingAgyRecovery: (sessionId) =>
+      (Reflect.get(sm, 'agyRecovery') as { pending(id: string): Promise<void> | undefined }).pending(sessionId),
     get runtimeLifecycle() {
       return Reflect.get(sm, 'runtimeLifecycle') as SessionManagerTestSeam['runtimeLifecycle'];
     },
@@ -968,6 +971,7 @@ export function sessionManagerSeam(sm: SessionManager): SessionManagerTestSeam {
 
 export interface AntigravityAdapterTestSeam {
   setNeedsTranscriptCursorSync(value: boolean): void;
+  finishTurn(stopReason: string, opts?: { emitIdle?: boolean; skipTranscriptSync?: boolean }): void;
   readonly background: BackgroundLedger;
 }
 
@@ -975,6 +979,13 @@ export function antigravityAdapterSeam(adapter: AntigravityAdapter): Antigravity
   return {
     setNeedsTranscriptCursorSync: (value) => {
       Reflect.set(adapter, 'needsTranscriptCursorSync', value);
+    },
+    finishTurn: (stopReason, opts) => {
+      const fn = Reflect.get(adapter, 'finishTurn') as (
+        reason: string,
+        options?: { emitIdle?: boolean; skipTranscriptSync?: boolean },
+      ) => void;
+      Reflect.apply(fn, adapter, [stopReason, opts]);
     },
     get background() {
       return Reflect.get(adapter, 'background') as BackgroundLedger;

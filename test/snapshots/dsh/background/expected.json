@@ -701,6 +701,7 @@
       "alive": 0,
       "change": "terminated",
       "pending": 0,
+      "title": "<text:length=13>",
       "type": "background.status"
     },
     {

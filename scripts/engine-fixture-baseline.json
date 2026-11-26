@@ -1,5 +1,5 @@
 {
-  "base": "eaab78b92a0ec644b14117cb96cc1dc950946b1e",
-  "updatedAt": "2026-11-19",
-  "reason": "G3 逐提交校验上线后起点前移到本轮收尾：bdb21da9 的 8 引擎单源收口由共享内核测试（protocolProfile 零漂移 / 状态机属性测试 / hostControlWiring）覆盖，无逐引擎夹具；375357bc 与 4b26ad12 属已合入的宿主与配置类提交，按存量不回退追溯；此后逐提交校验照旧"
+  "base": "29c3537fa890e690c7d02c8d4aeb5be7306d9135",
+  "updatedAt": "2026-11-25",
+  "reason": "2c9edb97/f60a80c0/408c0fd6/59b1f7ff 已附测试（跨目录路径未命中逐提交正则），基准前移至 HEAD"
 }

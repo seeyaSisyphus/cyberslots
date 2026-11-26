@@ -10,9 +10,10 @@
     "turn.started",
     "plan.update",
     "usage.update",
+    "turn.ended",
+    "steer.confirmed",
     "thinking.delta",
-    "text.delta",
-    "turn.ended"
+    "text.delta"
   ],
   "events": [
     {
@@ -32,6 +33,12 @@
       "type": "session.status"
     },
     {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended"
+    },
+    {
       "turnId": 2,
       "type": "turn.started"
     },
@@ -40,39 +47,34 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=1040>",
+      "messageId": "kimi-steer-replay",
+      "turnId": 2,
+      "type": "steer.confirmed"
+    },
+    {
+      "text": "<text:length=3581>",
       "turnId": 2,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=4966>",
+      "text": "<text:length=5582>",
       "turnId": 2,
       "type": "text.delta"
     },
     {
       "backgroundPending": false,
-      "stopReason": "background",
+      "stopReason": "end_turn",
       "turnId": 2,
       "type": "turn.ended",
       "usage": {
         "apiCalls": 1,
         "cachedInputTokens": 20864,
         "contextMax": 1048576,
-        "contextUsed": 22204,
+        "contextUsed": 22877,
         "inputTokens": 21052,
-        "outputTokens": 1152,
-        "totalTokens": 22204
+        "outputTokens": 1825,
+        "totalTokens": 22877
       }
-    },
-    {
-      "status": "idle",
-      "type": "session.status"
-    },
-    {
-      "backgroundPending": false,
-      "stopReason": "end_turn",
-      "turnId": 1,
-      "type": "turn.ended"
     },
     {
       "status": "idle",
@@ -81,46 +83,46 @@
   ],
   "messages": [
     {
-      "kind": "text",
-      "streaming": false,
-      "text": "<text:length=4966>",
-      "turnId": 2
-    },
-    {
       "engine": "kimi",
       "kind": "turn_end",
-      "stopReason": "background",
+      "stopReason": "end_turn",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=5582>",
       "turnId": 2
     },
     {
       "engine": "kimi",
       "kind": "turn_end",
       "stopReason": "end_turn",
-      "turnId": 1
+      "turnId": 2
     }
   ],
   "remoteMessages": [
     {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    },
+    {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=1040>",
+      "text": "<text:length=3581>",
       "turnId": 2
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=4966>",
-      "turnId": 2
-    },
-    {
-      "kind": "turn_end",
-      "stopReason": "background",
+      "text": "<text:length=5582>",
       "turnId": 2
     },
     {
       "kind": "turn_end",
       "stopReason": "end_turn",
-      "turnId": 1
+      "turnId": 2
     }
   ],
   "wire": {
@@ -142,7 +144,7 @@
         "agent": 5,
         "context": 4,
         "goal": 1,
-        "item.delta": 1149,
+        "item.delta": 1822,
         "item.ended": 4,
         "item.removed": 1,
         "item.started": 3,

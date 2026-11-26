@@ -11,7 +11,7 @@ const mkVersions = (
 ): EngineCliVersionsSnapshot => ({
   versions: [
     {
-      engine: 'pi',
+      engine: 'omp',
       current,
       state: 'current',
       channel: 'npm',
@@ -25,15 +25,15 @@ describe('engineCompatBanner', () => {
   it('returns null when engine has no audit issues and version is certified or unknown', () => {
     expect(
       selectEngineCompatWarning({
-        engine: 'pi',
+        engine: 'omp',
         compatAudit: { engines: {}, logFile: '/tmp/compat.jsonl' },
-        cliVersions: mkVersions('1.5.2'),
+        cliVersions: mkVersions('19.1.1'),
       }),
     ).toBeNull();
 
     expect(
       selectEngineCompatWarning({
-        engine: 'pi',
+        engine: 'omp',
         compatAudit: null,
         cliVersions: mkVersions(undefined),
       }),
@@ -42,16 +42,16 @@ describe('engineCompatBanner', () => {
 
   it('flags uncertified CLI version without blocking execution', () => {
     const warning = selectEngineCompatWarning({
-      engine: 'pi',
+      engine: 'omp',
       compatAudit: { engines: {}, logFile: '/tmp/compat.jsonl' },
       cliVersions: mkVersions('9.9.9-untested'),
     });
     expect(warning).toEqual({
-      engine: 'pi',
+      engine: 'omp',
       reasons: ['uncertified-version'],
       auditCount: 0,
       installedVersion: '9.9.9-untested',
-      certifiedList: ['1.5.2'],
+      certifiedList: ['19.1.1'],
     });
   });
 
@@ -59,16 +59,16 @@ describe('engineCompatBanner', () => {
     const audit: CompatAuditSnapshot = {
       logFile: '/tmp/compat.jsonl',
       engines: {
-        pi: [
+        omp: [
           { kind: 'unknown-event', detail: 'event:older_frame', count: 1, firstTs: 10, lastTs: 20 },
           { kind: 'protocol-mismatch', detail: 'text-end-not-prefix', count: 3, firstTs: 30, lastTs: 50 },
         ],
       },
     };
     const warning = selectEngineCompatWarning({
-      engine: 'pi',
+      engine: 'omp',
       compatAudit: audit,
-      cliVersions: mkVersions('1.5.2'),
+      cliVersions: mkVersions('19.1.1'),
     });
     expect(warning?.reasons).toEqual(['compat-audit']);
     expect(warning?.auditCount).toBe(4);

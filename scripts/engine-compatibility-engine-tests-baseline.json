@@ -67,10 +67,6 @@
     },
     {
       "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
-      "hash": "40bf96a6dbc4a89977d6a41c964049b99cc762d8dc57b69e354be46dee125978"
-    },
-    {
-      "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
       "hash": "453bf28c121ac4a4f8a283e7e97b02960cdaee8622025ee19216ad57ba8acf21"
     },
     {
@@ -88,10 +84,6 @@
     {
       "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
       "hash": "453bf28c121ac4a4f8a283e7e97b02960cdaee8622025ee19216ad57ba8acf21"
-    },
-    {
-      "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
-      "hash": "60b3e4afc5b20c35216a3c4ad02b2ad6233ce2b3fd88c261e6cb2583e7f438e0"
     },
     {
       "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
@@ -175,27 +167,7 @@
     },
     {
       "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
-      "hash": "e221cd94bc4b0335d3a76529f1633342bc07a16f5f6317df2a5175bf320f1355"
-    },
-    {
-      "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
-      "hash": "e221cd94bc4b0335d3a76529f1633342bc07a16f5f6317df2a5175bf320f1355"
-    },
-    {
-      "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
-      "hash": "e221cd94bc4b0335d3a76529f1633342bc07a16f5f6317df2a5175bf320f1355"
-    },
-    {
-      "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
-      "hash": "e221cd94bc4b0335d3a76529f1633342bc07a16f5f6317df2a5175bf320f1355"
-    },
-    {
-      "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
       "hash": "e652a56b19bf41293c144f40c91627b60549cae74d4dfd4172e6173de2ffa154"
-    },
-    {
-      "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
-      "hash": "e89ab9b15e3b6c21d520ce0d634243f80db62565749282b0af5a1f7fb605837a"
     },
     {
       "file": "src/main/engine/kimi/KimiKapAdapter.test.ts",
@@ -395,10 +367,6 @@
     },
     {
       "file": "src/main/engine/SessionManager.messageStore.test.ts",
-      "hash": "2868fe9dbf894bb9bb87aa95c7dfdf3d163d0e1718940176cbdffa1a479745b8"
-    },
-    {
-      "file": "src/main/engine/SessionManager.messageStore.test.ts",
       "hash": "294b25a19781684622bf8dbbd659da69dbaa08786b95e63604549f1be391ee16"
     },
     {
@@ -412,10 +380,6 @@
     {
       "file": "src/main/engine/SessionManager.messageStore.test.ts",
       "hash": "45c47f0bb6020afe5b3311b2bb0f3357c791381a8b043c3d5bd7627b586ba635"
-    },
-    {
-      "file": "src/main/engine/SessionManager.messageStore.test.ts",
-      "hash": "508d41c7d0e42e665519f9f019ec30ae46c0a698052ead6471b6e5e1b50aa677"
     },
     {
       "file": "src/main/engine/SessionManager.messageStore.test.ts",
@@ -464,26 +428,6 @@
     {
       "file": "src/main/engine/SessionManager.messageStore.test.ts",
       "hash": "f00edafa8530c9952e7798c0d40a1a52f17539bb27278e3953f0787bc9e57153"
-    },
-    {
-      "file": "src/main/engine/SessionManager.messageStore.test.ts",
-      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
-    },
-    {
-      "file": "src/main/engine/SessionManager.messageStore.test.ts",
-      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
-    },
-    {
-      "file": "src/main/engine/SessionManager.messageStore.test.ts",
-      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
-    },
-    {
-      "file": "src/main/engine/SessionManager.messageStore.test.ts",
-      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
-    },
-    {
-      "file": "src/main/engine/SessionManager.messageStore.test.ts",
-      "hash": "f6237fcab9eb747d81273f61f18411aed2bfd1ef235af80097093f53742b68a8"
     }
   ]
 }

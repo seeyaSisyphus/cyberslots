@@ -483,7 +483,7 @@
         "subagent",
         "tool-result-v4"
       ],
-      "evidenceSha256": "d6d8d25ad7103d31bedb486838afa12f8bfe285f211814e52abf33d8039d663a",
+      "evidenceSha256": "5e81a9669c80c1ac837c60ee7e769d4de9373ad44a22a8bdb8e19afc21b28048",
       "recordedAt": "2026-11-19T05:35:30.488Z",
       "engineVersionSource": "probe",
       "sanitizerPolicy": "wire-sanitize-v2",
@@ -1048,7 +1048,7 @@
         "filesSha256": "af3b3d5d13d2428c4fbe2f87c9cf67b4fecd9f640aa3a52f2555b7ffb1db77d4"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -1268,6 +1268,42 @@
         "filesSha256": "f8cbba0950db4a5f7a37262c8abc18e8537f723ad89d990e74de1cd9868ae070"
       },
       "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.7.3",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "06db1f7a19f771ff58517aa37f954f74dcef625500d5a20b0abbc9c5d63e5893",
+      "recordedAt": "2026-11-25T14:08:47.100Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: 已逐条核对 2.7.3 staging expectedDiff（14 场景 drive=ok、wire 结构差异 0）：CLEAN(basic-turn/cancel)；VALUE_ONLY(background/compact/plan/question/resume/steer/subagent，仅 usage/contextUsed/_mergedLength/<text:length> 与 subagent.ids 字段)；SEMANTIC_CHANGED(approval/edit/question-multi/shell/shell-error，均为模型 thinking.delta 有无及 permission.request 与 session.status:awaiting 相对顺序差异，无协议退化)。"
+      ],
+      "revision": {
+        "gitHead": "5765a47ef20e103f62f3dfeb61e644140c7baaef",
+        "dirty": true,
+        "filesSha256": "01b8230abc6c2ac74394adcdaa0214176329a4d7ee619e0834e2214750d01bb3"
+      },
+      "rollbackCompatible": false,
       "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "probation"

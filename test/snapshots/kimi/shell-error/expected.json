@@ -41,6 +41,10 @@
       "type": "tool.upsert"
     },
     {
+      "status": "awaiting",
+      "type": "session.status"
+    },
+    {
       "isQuestion": false,
       "multiSelect": false,
       "optionIds": [
@@ -49,10 +53,6 @@
         "reject"
       ],
       "type": "permission.request"
-    },
-    {
-      "status": "awaiting",
-      "type": "session.status"
     },
     {
       "optionId": "approve",
@@ -78,12 +78,12 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=302>",
+      "text": "<text:length=310>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=236>",
+      "text": "<text:length=397>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -96,10 +96,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22400,
         "contextMax": 1048576,
-        "contextUsed": 21319,
+        "contextUsed": 21352,
         "inputTokens": 42256,
-        "outputTokens": 190,
-        "totalTokens": 42446
+        "outputTokens": 223,
+        "totalTokens": 42479
       }
     },
     {
@@ -130,7 +130,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=236>",
+      "text": "<text:length=397>",
       "turnId": 1
     },
     {
@@ -152,13 +152,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=302>",
+      "text": "<text:length=310>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=236>",
+      "text": "<text:length=397>",
       "turnId": 1
     },
     {
@@ -198,7 +198,7 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 157,
+        "item.delta": 190,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 6,

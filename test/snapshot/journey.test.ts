@@ -156,6 +156,11 @@ if (process.argv.includes('--version')) { process.stdout.write('2.1.322 (Claude 
 const path = require('node:path');
 const readline = require('node:readline');
 const CWD = ${JSON.stringify(cwd)};
+const argValue = (flag) => {
+  const idx = process.argv.indexOf(flag);
+  return idx >= 0 && idx + 1 < process.argv.length ? process.argv[idx + 1] : undefined;
+};
+const SESSION_ID = argValue('--resume') || argValue('--session-id') || 'claude-j-sess';
 const out = (f) => process.stdout.write(JSON.stringify(f) + '\\n');
 let turn = 0;
 let pendingQuestion = false;
@@ -184,7 +189,7 @@ rl.on('line', (line) => {
   const text = Array.isArray(rawContent) ? rawContent.map((b) => b?.text ?? '').join(' ') : String(rawContent ?? '');
   turn += 1;
   if (turn === 1) {
-    out({ type: 'system', subtype: 'init', session_id: 'claude-j-sess', capabilities: ['msg_lifecycle_v1'] });
+    out({ type: 'system', subtype: 'init', session_id: SESSION_ID, capabilities: ['msg_lifecycle_v1'] });
   }
   if (text.includes('WIRE_EDIT.txt')) {
     fs.writeFileSync(path.join(CWD, 'WIRE_EDIT.txt'), 'WIRE_EDIT_OK');

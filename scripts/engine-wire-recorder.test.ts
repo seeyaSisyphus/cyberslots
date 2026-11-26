@@ -667,9 +667,9 @@ describe('场景机与自动作答', () => {
     expect(() => assertScenarioOutcome('question', { ...base, questions: 0 }, dir)).toThrow(
       /isQuestion/,
     );
-    expect(() => assertScenarioOutcome('basic-turn', base, dir)).not.toThrow();
+    expect(() => assertScenarioOutcome('basic-turn', { ...base, usageUpdates: 1 }, dir)).not.toThrow();
     expect(() =>
-      assertScenarioOutcome('basic-turn', { ...base, lastStop: 'error', endTurn: 0 }, dir),
+      assertScenarioOutcome('basic-turn', { ...base, usageUpdates: 1, lastStop: 'error', endTurn: 0 }, dir),
     ).toThrow(/未成功收尾/);
   });
 });

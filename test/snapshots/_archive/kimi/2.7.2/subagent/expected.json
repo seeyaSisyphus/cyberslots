@@ -178,7 +178,6 @@
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
       "GET /api/v1/sessions/<sessionId>/agents/agent-0/turns": 1,
-      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,

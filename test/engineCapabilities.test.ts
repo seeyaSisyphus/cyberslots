@@ -424,8 +424,8 @@ describe('engineCapabilities · native 集钉板（表改动即红，强制复�
     expect(nativesOf('goal')).toEqual(['claude', 'codex', 'dsh', 'kimi', 'omp']);
   });
 
-  it('★ goalLiveEdit native = 仅 codex', () => {
-    expect(nativesOf('goalLiveEdit')).toEqual(['codex']);
+  it('★ goalLiveEdit native = codex 与 kimi', () => {
+    expect(nativesOf('goalLiveEdit')).toEqual(['codex', 'kimi']);
   });
 
   it('★ turnEnvelope native = 全部 8 家（antigravity 由适配器接管自起内容帧合成回合）', () => {
@@ -445,9 +445,9 @@ describe('engineCapabilities · native 集钉板（表改动即红，强制复�
     expect(nativesOf('nativeSkillPrompt')).toEqual(['codex', 'pi']);
   });
 
-  it('★ engineSupportsGoalLiveEdit 谓词钉板：仅 codex true；undefined / 未知引擎 false', () => {
+  it('★ engineSupportsGoalLiveEdit 谓词钉板：codex 与 kimi 为 true；undefined / 未知引擎 false', () => {
     for (const engine of ENGINES) {
-      expect(engineSupportsGoalLiveEdit(engine), engine).toBe(engine === 'codex');
+      expect(engineSupportsGoalLiveEdit(engine), engine).toBe(engine === 'codex' || engine === 'kimi');
     }
     expect(engineSupportsGoalLiveEdit(undefined)).toBe(false);
     expect(engineSupportsGoalLiveEdit('newbie')).toBe(false);

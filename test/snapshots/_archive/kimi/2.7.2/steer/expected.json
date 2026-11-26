@@ -11,6 +11,7 @@
     "plan.update",
     "usage.update",
     "turn.ended",
+    "steer.confirmed",
     "thinking.delta",
     "text.delta"
   ],
@@ -38,16 +39,17 @@
       "type": "turn.ended"
     },
     {
-      "status": "idle",
-      "type": "session.status"
-    },
-    {
       "turnId": 2,
       "type": "turn.started"
     },
     {
       "status": "running",
       "type": "session.status"
+    },
+    {
+      "messageId": "kimi-steer-replay",
+      "turnId": 2,
+      "type": "steer.confirmed"
     },
     {
       "text": "<text:length=1040>",
@@ -61,7 +63,7 @@
     },
     {
       "backgroundPending": false,
-      "stopReason": "background",
+      "stopReason": "end_turn",
       "turnId": 2,
       "type": "turn.ended",
       "usage": {
@@ -95,7 +97,7 @@
     {
       "engine": "kimi",
       "kind": "turn_end",
-      "stopReason": "background",
+      "stopReason": "end_turn",
       "turnId": 2
     }
   ],
@@ -119,14 +121,13 @@
     },
     {
       "kind": "turn_end",
-      "stopReason": "background",
+      "stopReason": "end_turn",
       "turnId": 2
     }
   ],
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
-      "GET /api/v1/sessions/<sessionId>/goal": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,

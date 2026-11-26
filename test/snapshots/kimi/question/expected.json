@@ -41,7 +41,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=368>",
+      "text": "<text:length=223>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -75,7 +75,7 @@
     },
     {
       "status": "completed",
-      "text": "<text:length=98>",
+      "text": "<text:length=97>",
       "toolName": "AskUserQuestion",
       "turnId": 1,
       "type": "tool.upsert"
@@ -94,10 +94,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22528,
         "contextMax": 1048576,
-        "contextUsed": 21312,
-        "inputTokens": 42366,
-        "outputTokens": 218,
-        "totalTokens": 42584
+        "contextUsed": 21276,
+        "inputTokens": 42331,
+        "outputTokens": 180,
+        "totalTokens": 42511
       }
     },
     {
@@ -109,7 +109,7 @@
     {
       "kind": "tool_call",
       "status": "completed",
-      "text": "<text:length=98>",
+      "text": "<text:length=97>",
       "toolKind": "other",
       "toolName": "AskUserQuestion",
       "turnId": 1
@@ -140,7 +140,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=98>",
+      "detail": "<text:length=97>",
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "other",
@@ -150,7 +150,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=368>",
+      "text": "<text:length=223>",
       "turnId": 1
     },
     {
@@ -213,7 +213,7 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 183,
+        "item.delta": 145,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 3,

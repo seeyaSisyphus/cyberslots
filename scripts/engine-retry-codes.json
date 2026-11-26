@@ -1,6 +1,6 @@
 {
   "note": "引擎错误码 → 重试判定冻结表（由 turnRetry.engineCodes.test.ts 生成）。改语义需显式 refresh 并评审 diff。",
-  "generatedAt": "2026-11-23T07:54:09.964Z",
+  "generatedAt": "2026-11-25T23:51:28.758Z",
   "rows": [
     {
       "code": "antigravity-account-restricted",
@@ -182,6 +182,7 @@
       "retryable": true,
       "reason": "engine-transient",
       "files": [
+        "src/main/engine/antigravity/antigravityFailure.ts",
         "src/main/engine/antigravity/antigravityTurnError.ts"
       ]
     },
@@ -237,6 +238,7 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
+        "src/main/engine/cliUpdateRollback.ts",
         "src/main/engine/engineCliUpdate.ts"
       ]
     },
@@ -248,6 +250,7 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
+        "src/main/engine/cliUpdateRollback.ts",
         "src/main/engine/dsh/protocol.ts",
         "src/main/engine/engineCliUpdate.ts"
       ]
@@ -295,6 +298,28 @@
       "reason": "not-retryable",
       "files": [
         "src/main/engine/dsh/dshCommandsPlugins.ts"
+      ]
+    },
+    {
+      "code": "not-upgradable",
+      "hints": [
+        "none"
+      ],
+      "retryable": false,
+      "reason": "not-retryable",
+      "files": [
+        "src/main/engine/cliUpdateRollback.ts"
+      ]
+    },
+    {
+      "code": "npm-failed",
+      "hints": [
+        "none"
+      ],
+      "retryable": false,
+      "reason": "not-retryable",
+      "files": [
+        "src/main/engine/cliUpdateRollback.ts"
       ]
     },
     {
@@ -549,6 +574,7 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
+        "src/main/engine/cliUpdateRollback.ts",
         "src/main/engine/engineCliUpdate.ts"
       ]
     },
@@ -571,6 +597,7 @@
       "retryable": false,
       "reason": "not-retryable",
       "files": [
+        "src/main/engine/cliUpdateRollback.ts",
         "src/main/engine/engineCliUpdate.ts",
         "src/main/engine/engineCliUpdatePolicy.ts"
       ]

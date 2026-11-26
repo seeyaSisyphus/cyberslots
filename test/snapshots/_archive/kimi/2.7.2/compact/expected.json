@@ -11,8 +11,8 @@
     "plan.update",
     "usage.update",
     "text.delta",
-    "tool.upsert",
-    "turn.ended"
+    "turn.ended",
+    "tool.upsert"
   ],
   "events": [
     {
@@ -37,12 +37,6 @@
       "type": "text.delta"
     },
     {
-      "status": "completed",
-      "toolKind": "compact",
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
       "backgroundPending": false,
       "stopReason": "end_turn",
       "turnId": 1,
@@ -51,11 +45,41 @@
         "apiCalls": 1,
         "cachedInputTokens": 1408,
         "contextMax": 1048576,
-        "contextUsed": 22770,
+        "contextUsed": 21038,
         "inputTokens": 21032,
         "outputTokens": 6,
         "totalTokens": 21038
       }
+    },
+    {
+      "turnId": 2,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolKind": "compact",
+      "turnId": 2,
+      "type": "tool.upsert"
+    },
+    {
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 2,
+      "type": "tool.upsert"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "background",
+      "turnId": 2,
+      "type": "turn.ended"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
     },
     {
       "status": "idle",
@@ -70,16 +94,16 @@
       "turnId": 1
     },
     {
-      "kind": "tool_call",
-      "status": "completed",
-      "toolKind": "compact",
-      "turnId": 1
-    },
-    {
       "engine": "kimi",
       "kind": "turn_end",
       "stopReason": "end_turn",
       "turnId": 1
+    },
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 2
     }
   ],
   "remoteMessages": [
@@ -90,21 +114,20 @@
       "turnId": 1
     },
     {
-      "kind": "tool_call",
-      "status": "completed",
-      "toolKind": "compact",
-      "turnId": 1
-    },
-    {
       "kind": "turn_end",
       "stopReason": "end_turn",
       "turnId": 1
+    },
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 2
     }
   ],
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 2,
-      "GET /api/v1/sessions/<sessionId>/goal": 2,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,

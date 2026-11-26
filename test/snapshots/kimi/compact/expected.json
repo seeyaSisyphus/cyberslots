@@ -11,8 +11,8 @@
     "plan.update",
     "usage.update",
     "text.delta",
-    "tool.upsert",
-    "turn.ended"
+    "turn.ended",
+    "tool.upsert"
   ],
   "events": [
     {
@@ -37,12 +37,6 @@
       "type": "text.delta"
     },
     {
-      "status": "completed",
-      "toolKind": "compact",
-      "turnId": 1,
-      "type": "tool.upsert"
-    },
-    {
       "backgroundPending": false,
       "stopReason": "end_turn",
       "turnId": 1,
@@ -51,11 +45,41 @@
         "apiCalls": 1,
         "cachedInputTokens": 1408,
         "contextMax": 1048576,
-        "contextUsed": 22770,
-        "inputTokens": 21032,
+        "contextUsed": 21037,
+        "inputTokens": 21031,
         "outputTokens": 6,
-        "totalTokens": 21038
+        "totalTokens": 21037
       }
+    },
+    {
+      "turnId": 2,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolKind": "compact",
+      "turnId": 2,
+      "type": "tool.upsert"
+    },
+    {
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 2,
+      "type": "tool.upsert"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "background",
+      "turnId": 2,
+      "type": "turn.ended"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
     },
     {
       "status": "idle",
@@ -70,16 +94,16 @@
       "turnId": 1
     },
     {
-      "kind": "tool_call",
-      "status": "completed",
-      "toolKind": "compact",
-      "turnId": 1
-    },
-    {
       "engine": "kimi",
       "kind": "turn_end",
       "stopReason": "end_turn",
       "turnId": 1
+    },
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 2
     }
   ],
   "remoteMessages": [
@@ -90,15 +114,15 @@
       "turnId": 1
     },
     {
-      "kind": "tool_call",
-      "status": "completed",
-      "toolKind": "compact",
-      "turnId": 1
-    },
-    {
       "kind": "turn_end",
       "stopReason": "end_turn",
       "turnId": 1
+    },
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "compact",
+      "turnId": 2
     }
   ],
   "wire": {

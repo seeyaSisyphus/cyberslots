@@ -11,9 +11,10 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "text.delta",
+    "thinking.delta",
     "permission.request",
     "permission.resolved",
+    "text.delta",
     "turn.ended"
   ],
   "events": [
@@ -40,9 +41,13 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=73>",
+      "text": "<text:length=90>",
       "turnId": 1,
-      "type": "text.delta"
+      "type": "thinking.delta"
+    },
+    {
+      "status": "awaiting",
+      "type": "session.status"
     },
     {
       "isQuestion": false,
@@ -53,10 +58,6 @@
         "reject"
       ],
       "type": "permission.request"
-    },
-    {
-      "status": "awaiting",
-      "type": "session.status"
     },
     {
       "optionId": "approve",
@@ -82,7 +83,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=55>",
+      "text": "<text:length=59>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -95,10 +96,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 22400,
         "contextMax": 1048576,
-        "contextUsed": 21172,
-        "inputTokens": 42211,
-        "outputTokens": 96,
-        "totalTokens": 42307
+        "contextUsed": 21186,
+        "inputTokens": 42226,
+        "outputTokens": 109,
+        "totalTokens": 42335
       }
     },
     {
@@ -116,12 +117,6 @@
       "turnId": 1
     },
     {
-      "kind": "text",
-      "streaming": false,
-      "text": "<text:length=73>",
-      "turnId": 1
-    },
-    {
       "answeredOptionId": "approve",
       "isQuestion": false,
       "kind": "permission",
@@ -135,7 +130,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=55>",
+      "text": "<text:length=59>",
       "turnId": 1
     },
     {
@@ -155,15 +150,15 @@
       "turnId": 1
     },
     {
-      "kind": "text",
+      "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=73>",
+      "text": "<text:length=90>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=55>",
+      "text": "<text:length=59>",
       "turnId": 1
     },
     {
@@ -193,8 +188,8 @@
     },
     "recorded": {
       "items": {
-        "assistant_message": 4,
-        "reasoning": 2,
+        "assistant_message": 2,
+        "reasoning": 3,
         "tool_call": 2,
         "user_message": 1
       },
@@ -203,8 +198,8 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 54,
-        "item.ended": 6,
+        "item.delta": 66,
+        "item.ended": 5,
         "item.started": 3,
         "item.updated": 6,
         "session": 5,
@@ -219,8 +214,8 @@
     },
     "replayed": {
       "items": {
-        "assistant_message": 4,
-        "reasoning": 2,
+        "assistant_message": 2,
+        "reasoning": 3,
         "tool_call": 2,
         "user_message": 1
       },
@@ -229,7 +224,7 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.ended": 6,
+        "item.ended": 5,
         "item.started": 3,
         "item.updated": 6,
         "session": 5,

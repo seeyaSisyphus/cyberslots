@@ -371,7 +371,7 @@ function checkCommit2RpcDelegations(sources: {
     ...checkServiceCallDelegation({
       label: 'RPC sessionSend',
       handler: sessionRouteFns.get('remoteSessionSend'),
-      expectedChain: 'host.apps.sessionDispatch.dispatchAsync',
+      expectedChain: 'host.apps.sessionDispatch.prompt',
       forbidden: COMMIT2_FORBIDDEN_BYPASS,
     }),
     ...checkServiceCallDelegation({
