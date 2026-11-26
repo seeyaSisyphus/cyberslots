@@ -12,7 +12,7 @@
 
 import type { AnnotationSelection, ChatSelection, CodeSelection, RaceArtifactSelection, TerminalSelection } from './types';
 import type { RemoteRaceArtifactKind, RemoteSelectionRef } from './remote';
-import type { WebRecordingEvidence, WebRecordingStep } from './webBrowser';
+import type { WebRecordingEvidence, WebRecordingStep, WebUrlOwnership } from './webBrowser';
 import { cutText } from './text';
 import {
   STEP_TEXT_MAX,
@@ -427,19 +427,50 @@ export function buildRecordingSelectionText(
 }
 
 /** 浏览器批注序列化：请求/定位/组件上下文结构化注入，截图附件走 attachments 通道。
- *  桌面发送序列化与快照查看复制、手机端批注查看共用同一格式。 */
+ *  桌面发送序列化与快照查看复制、手机端批注查看共用同一格式；对旧持久化极简形态保持逐字节兼容。 */
 export function serializeAnnotationSelection(sel: AnnotationSelection): string {
   // 录制引用：整份步骤序列（含动作/定位/最终值）才是载荷本体，
   // 复用批注格式会只剩一句标题、步骤全丢。
   if (sel.recording?.length) return buildRecordingSelectionText(sel.recording, false, sel.evidence);
   const lines = ['<browser-annotation>', `Request: ${sel.instruction}`];
-  if (sel.selector) lines.push(`Target: ${sel.selector}`);
-  if (sel.componentPath) lines.push(`Component: ${sel.componentPath}`);
-  if (sel.componentSource) lines.push(`Source: ${sel.componentSource}`);
-  lines.push(`Page: ${sel.url}`);
-  if (sel.box) {
-    lines.push(`Box: ${Math.round(sel.box.x)},${Math.round(sel.box.y)} ${Math.round(sel.box.width)}×${Math.round(sel.box.height)} (CSS px)`);
+  if (sel.ownership === 'external' && !sel.windowTitle) {
+    lines.push('Ownership: external (reference only — do NOT modify this site)');
+  } else if (sel.ownership === 'env') {
+    lines.push('Ownership: project environment (issue observed there)');
   }
+  if (sel.selector) {
+    lines.push(`Target: ${sel.selector}${sel.stale ? '  ⚠ STALE (element not found on current page)' : ''}`);
+  }
+  if (sel.componentPath) lines.push(`Component: ${sel.componentPath}`);
+  if (sel.framePath?.length) lines.push(`Frame: ${sel.framePath.join(' > ')}`);
+  if (sel.shadowPath?.length) lines.push(`Shadow: ${sel.shadowPath.join(' > ')}`);
+  if (sel.componentSource) lines.push(`Source: ${sel.componentSource}`);
+  if (sel.microApp?.name || sel.microApp?.url) lines.push(`MicroApp: ${sel.microApp.name} (${sel.microApp.url})`);
+  if (sel.windowTitle) {
+    lines.push(`Window: ${sel.windowTitle}`);
+    if (sel.screenshotSize) {
+      lines.push(`Note: external window screenshot annotation (no CDP, pixels of ${sel.screenshotSize.width}×${sel.screenshotSize.height})`);
+    }
+  } else {
+    lines.push(sel.title ? `Page: ${sel.title} — ${sel.url}` : `Page: ${sel.url}`);
+  }
+  if (sel.viewport) {
+    const scroll = sel.scroll ?? { x: 0, y: 0 };
+    lines.push(`Viewport: ${sel.viewport.width}×${sel.viewport.height} @${sel.viewport.dpr}x; Scroll: ${scroll.x},${scroll.y}`);
+  }
+  if (sel.box) {
+    if (sel.screenshotSize && sel.screenshotSize.width > 0 && sel.screenshotSize.height > 0) {
+      const cx = Math.round(((sel.box.x + sel.box.width / 2) / sel.screenshotSize.width) * 100);
+      const cy = Math.round(((sel.box.y + sel.box.height / 2) / sel.screenshotSize.height) * 100);
+      lines.push(`Region: ${Math.round(sel.box.x)},${Math.round(sel.box.y)} ${Math.round(sel.box.width)}×${Math.round(sel.box.height)} px (≈${cx}% across, ${cy}% down)`);
+    } else {
+      lines.push(`Box: ${Math.round(sel.box.x)},${Math.round(sel.box.y)} ${Math.round(sel.box.width)}×${Math.round(sel.box.height)} (CSS px)`);
+    }
+  }
+  if (sel.elementText) lines.push(`Text: ${sel.elementText}`);
+  if (sel.styleSummary) lines.push(`Style: ${sel.styleSummary}`);
+  if (sel.frameStale) lines.push('Warning: Page hot-reloaded while annotating; element info may not match the current page.');
+  if (sel.consoleErrors?.length) lines.push(`Console errors:\n${sel.consoleErrors.map((e) => `  - ${e}`).join('\n')}`);
   lines.push('</browser-annotation>');
   return lines.join('\n');
 }
@@ -566,6 +597,7 @@ const SELECTION_ARTIFACT_KINDS: ReadonlySet<RaceArtifactSelection['artifactKind'
   'rebuttalC',
   'preJudge',
   'audit',
+  'contextSeed',
 ]);
 
 export function toSelectionArtifactKind(kind: RemoteRaceArtifactKind): RaceArtifactSelection['artifactKind'] {
@@ -621,6 +653,43 @@ export function isSameChatSelection(a: ChatSelection, b: ChatSelection): boolean
   return false;
 }
 
+const ANNOTATION_OWNERSHIPS: ReadonlySet<WebUrlOwnership> = new Set(['local', 'env', 'external']);
+
+function isStringArray(v: unknown): boolean {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string');
+}
+
+function isFinitePoint(v: unknown): boolean {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const p = v as Record<string, unknown>;
+  return typeof p.x === 'number' && Number.isFinite(p.x) && typeof p.y === 'number' && Number.isFinite(p.y);
+}
+
+function isFiniteViewport(v: unknown): boolean {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const p = v as Record<string, unknown>;
+  return (
+    typeof p.width === 'number' &&
+    Number.isFinite(p.width) &&
+    typeof p.height === 'number' &&
+    Number.isFinite(p.height) &&
+    typeof p.dpr === 'number' &&
+    Number.isFinite(p.dpr)
+  );
+}
+
+function isFiniteSize(v: unknown): boolean {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const p = v as Record<string, unknown>;
+  return typeof p.width === 'number' && Number.isFinite(p.width) && typeof p.height === 'number' && Number.isFinite(p.height);
+}
+
+function isMicroAppInfo(v: unknown): boolean {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+  const m = v as Record<string, unknown>;
+  return typeof m.name === 'string' && typeof m.url === 'string';
+}
+
 function isFiniteBox(v: unknown): boolean {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
   const b = v as Record<string, unknown>;
@@ -660,9 +729,23 @@ export function isChatSelection(v: unknown): v is ChatSelection {
       (o.componentPath === undefined || typeof o.componentPath === 'string') &&
       (o.componentSource === undefined || typeof o.componentSource === 'string') &&
       (o.box === undefined || isFiniteBox(o.box)) &&
+      (o.title === undefined || typeof o.title === 'string') &&
+      (o.ownership === undefined || (typeof o.ownership === 'string' && ANNOTATION_OWNERSHIPS.has(o.ownership as WebUrlOwnership))) &&
+      (o.framePath === undefined || isStringArray(o.framePath)) &&
+      (o.shadowPath === undefined || isStringArray(o.shadowPath)) &&
+      (o.microApp === undefined || isMicroAppInfo(o.microApp)) &&
+      (o.elementText === undefined || typeof o.elementText === 'string') &&
+      (o.styleSummary === undefined || typeof o.styleSummary === 'string') &&
+      (o.viewport === undefined || isFiniteViewport(o.viewport)) &&
+      (o.scroll === undefined || isFinitePoint(o.scroll)) &&
+      (o.consoleErrors === undefined || isStringArray(o.consoleErrors)) &&
+      (o.region === undefined || typeof o.region === 'boolean') &&
+      (o.frameStale === undefined || typeof o.frameStale === 'boolean') &&
+      (o.stale === undefined || typeof o.stale === 'boolean') &&
+      (o.windowTitle === undefined || typeof o.windowTitle === 'string') &&
+      (o.screenshotSize === undefined || isFiniteSize(o.screenshotSize)) &&
       (o.attachmentPath === undefined || typeof o.attachmentPath === 'string') &&
-      (o.attachmentPaths === undefined ||
-        (Array.isArray(o.attachmentPaths) && o.attachmentPaths.every((p) => typeof p === 'string'))) &&
+      (o.attachmentPaths === undefined || isStringArray(o.attachmentPaths)) &&
       (o.recording === undefined || Array.isArray(o.recording)) &&
       (o.evidence === undefined || (!!o.evidence && typeof o.evidence === 'object' && !Array.isArray(o.evidence)))
     );
@@ -735,16 +818,33 @@ export function extractSelections<T extends ChatSelection>(
   return { text: out.replace(/\n{3,}/g, '\n\n').replace(/ {2,}/g, ' ').trim(), selections: extracted };
 }
 
-/** 队列行展示预览：把机器出处标记替换为可读胶囊标签（去掉 `(race:id:kind)` 尾巴）。 */
+/** 队列行展示预览：把机器出处标记替换为可读胶囊标签（去掉 `(race:id:kind)` 尾巴）；
+ *  纯批注/纯选区空正文项回退为可读摘要（避免桌面排队批注在手机端显示空白行）。 */
 export function formatSelectionQueuePreview(text: string, refs?: readonly RemoteSelectionRef[]): string {
-  if (!refs?.length || !text) return text;
-  let out = text;
-  for (const r of refs) {
-    if (!r.marker) continue;
-    const label = `${r.name}${r.rangeLabel ?? ''}`;
-    out = out.split(r.marker).join(label);
+  if (!refs?.length) return text;
+  if (!text.trim()) {
+    const anns = refs.filter((r) => r.kind === 'annotation');
+    if (anns.length > 0) {
+      const first = anns[0]!.name.trim();
+      return anns.length > 1 ? `🔖 ${first} (+${anns.length - 1})` : `🔖 ${first}`;
+    }
+    return refs.map((r) => `${r.name}${r.rangeLabel ?? ''}`).join(' ').trim();
   }
-  return out.replace(/ {2,}/g, ' ').trim();
+  let out = text;
+  const unembeddedAnns: RemoteSelectionRef[] = [];
+  for (const r of refs) {
+    if (r.marker && out.includes(r.marker)) {
+      const label = `${r.name}${r.rangeLabel ?? ''}`;
+      out = out.split(r.marker).join(label);
+    } else if (r.kind === 'annotation') {
+      unembeddedAnns.push(r);
+    }
+  }
+  const cleaned = out.replace(/ {2,}/g, ' ').trim();
+  if (!unembeddedAnns.length) return cleaned;
+  const first = unembeddedAnns[0]!.name.trim();
+  const prefix = unembeddedAnns.length > 1 ? `🔖 ${first} (+${unembeddedAnns.length - 1})` : `🔖 ${first}`;
+  return cleaned ? `${prefix} · ${cleaned}` : prefix;
 }
 
 /**

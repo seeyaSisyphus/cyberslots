@@ -19,6 +19,8 @@ export interface PinnableQuestionShape {
   imageCount?: number;
   /** 桌面端：随提问发送的附件（图片）路径 / 数据。 */
   attachments?: readonly unknown[];
+  /** 双端：随提问发送的结构化选区/批注（如纯浏览器批注，`text === ''`）。 */
+  selections?: readonly unknown[];
   /** 赛马结果汇报是系统投递的 user 形态消息，不是用户提问。 */
   raceResult?: unknown;
 }
@@ -29,6 +31,34 @@ export function isPinnableQuestion(m: PinnableQuestionShape): boolean {
   if (m.raceResult) return false;
   const text = typeof m.text === 'string' ? m.text : '';
   if (text.trim().length > 0) return true;
-  // 纯图片（无文字）提问也算一问：否则气泡会越过它钉住上一条文字提问。
-  return (m.imageCount ?? 0) > 0 || (m.attachments?.length ?? 0) > 0;
+  // 纯图片 / 纯批注（无文字）提问也算一问：否则气泡会越过它钉住上一条文字提问。
+  return (m.imageCount ?? 0) > 0 || (m.attachments?.length ?? 0) > 0 || (m.selections?.length ?? 0) > 0;
+}
+
+/** 从空正文提问的 selections 中提炼单行展示摘要（桌面 QuestionPin / TurnOutline 共用）。 */
+export function formatPinnedQuestionSelections(selections?: readonly unknown[]): string {
+  if (!selections?.length) return '';
+  const items = selections.filter((s): s is Record<string, unknown> => !!s && typeof s === 'object');
+  if (!items.length) return '';
+  const anns = items.filter((s) => s.kind === 'annotation');
+  if (anns.length > 0) {
+    const first = anns[0]!;
+    const raw =
+      typeof first.instruction === 'string' && first.instruction.trim()
+        ? first.instruction
+        : typeof first.name === 'string'
+          ? first.name
+          : '';
+    const text = raw.replace(/\s+/g, ' ').trim();
+    if (text) return anns.length > 1 ? `🔖 ${text} (+${anns.length - 1})` : `🔖 ${text}`;
+  }
+  const labels = items
+    .map((s) => {
+      if (typeof s.title === 'string' && s.title.trim()) return s.title.trim();
+      if (typeof s.name === 'string' && s.name.trim()) return s.name.trim();
+      if (typeof s.fileName === 'string' && s.fileName.trim()) return s.fileName.trim();
+      return '';
+    })
+    .filter(Boolean);
+  return labels.join(' ').replace(/\s+/g, ' ').trim();
 }

@@ -10,8 +10,19 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ImagePlus, Mic, Paperclip, Square, X } from 'lucide-react';
+import { AlertTriangle, CopyPlus, ImagePlus, Mic, Paperclip, Square, X } from 'lucide-react';
 
+import {
+  DEFAULT_MAX_REPAIR_ROUNDS,
+  RACE_MAX_REPAIR_OPTIONS,
+  availableDesignateStrategies,
+  normalizeDesignateStrategy,
+  sameCwdActiveRaces,
+  sanitizeRaceMaxRepairRounds,
+  type RaceCwdConflictTarget,
+  type RaceMaxRepairRounds,
+} from '@shared/race';
+import { isRaceHostConflictError } from '@shared/raceM3Ui';
 import {
   seedReceiverRoles,
   serializeContextSeed,
@@ -41,6 +52,7 @@ import MobileContextSeedEditor from './MobileContextSeedEditor';
 import { RaceRoleConfigList } from './race/RaceRoleConfigList';
 import { materializeRoleCatalogDefaults } from './race/raceRoleModel';
 import { SelectSheet, type SelectOption } from './SelectSheet';
+import { Segmented } from './Segmented';
 import { Sheet } from './Sheet';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
 import { useVoiceInput } from '../hooks/useVoiceInput';
@@ -61,6 +73,7 @@ import { buildRaceContextRecipe } from '@shared/raceContext';
 const FALLBACK_DEFAULTS: RemoteRaceDefaults = {
   enableRacerC: false,
   defaultPreJudgeMode: 'off',
+  defaultMaxRepairRounds: DEFAULT_MAX_REPAIR_ROUNDS,
   roles: {
     racerA: { engine: 'codex', modelId: '', effort: '' },
     racerB: { engine: 'kimi', modelId: '', effort: '' },
@@ -101,10 +114,31 @@ export default function RaceFireSheet({
   const t = useT();
   const [locale] = useLocale();
   const raceDefaults = useRemoteStore((s) => s.raceDefaults);
+  const cloneSource = useRemoteStore((s) => s.raceFireClone);
+  const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);
+  const races = useRemoteStore((s) => s.races);
+  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
+  const sessions = useRemoteStore((s) => s.sessions);
   const refreshRaceDefaults = useRemoteStore((s) => s.refreshRaceDefaults);
   const fireRace = useRemoteStore((s) => s.fireRace);
   const showToast = useRemoteStore((s) => s.showToast);
   const settings = useRemoteStore((s) => s.settings);
+  const hostCwd = sessions?.find((s) => s.id === sessionId)?.cwd ?? cloneSource?.cwd ?? '';
+  const cwdTarget = hostCwd || (cloneSource?.cwdGroupId ? { cwdGroupId: cloneSource.cwdGroupId } : '');
+  const raceCandidates: readonly RaceCwdConflictTarget[] =
+    Array.isArray(races) && races.length > 0 ? races : Object.values(raceViewModels ?? {});
+  const sameCwdRaces = sameCwdActiveRaces(raceCandidates, cwdTarget);
+
+  const wasOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    // 只在打开后关闭时清零：SessionPage 首帧挂载 open=false 会早于父级自动打开效应执行，
+    // 直接判断 !open 会在 RacePage -> #session/<host> 跳转时把刚写入的 raceFireClone 抹掉。
+    if (wasOpen && !open && cloneSource) {
+      setRaceFireClone(null);
+    }
+  }, [open, cloneSource, setRaceFireClone]);
 
   const [prompt, setPrompt] = useState('');
   const [roles, setRoles] = useState<Record<RemoteRaceRole, RemoteRaceRoleConfig>>(
@@ -114,6 +148,7 @@ export default function RaceFireSheet({
   const [preJudgeMode, setPreJudgeMode] = useState<RemoteRacePreJudgeMode>('off');
   const [designateStrategy, setDesignateStrategy] = useState<RemoteRaceAdoptStrategy | ''>('');
   const [designateComment, setDesignateComment] = useState('');
+  const [maxRepairRounds, setMaxRepairRounds] = useState<RaceMaxRepairRounds>(DEFAULT_MAX_REPAIR_ROUNDS);
   const [images, setImages] = useState<LocalImage[]>([]);
   /** 非图片任务附件（PDF / Office / 文本 / 代码）：与图片同生命周期，发令后丢弃。 */
   const [docs, setDocs] = useState<DraftDocument[]>([]);
@@ -198,17 +233,54 @@ export default function RaceFireSheet({
     }
     const defaults = raceDefaults ?? FALLBACK_DEFAULTS;
     setPrompt('');
-    setRoles(Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(defaults, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>);
-    setRacerC(defaults.enableRacerC);
-    setPreJudgeMode(defaults.defaultPreJudgeMode);
-    setDesignateStrategy(defaults.defaultDesignateStrategy ?? 'adoptA');
-    setDesignateComment('');
+    if (cloneSource) {
+      const cr = cloneSource.roles;
+      const clonedRoles = Object.fromEntries(
+        ALL_ROLES.map((r) => {
+          if (!cr[r]) return [r, roleDefaults(defaults, r)];
+          const cfg = cr[r]!;
+          const preset = sanitizeRaceRoleAgentPreset(r, cfg.engine, cfg.agentPreset);
+          return [
+            r,
+            {
+              engine: cfg.engine,
+              modelId: cfg.modelId ?? '',
+              effort: cfg.effort ?? '',
+              ...(r === 'builder' && engineSupportsAgentPreset(cfg.engine) ? { agentPreset: preset ?? 'standard' } : {}),
+            },
+          ];
+        }),
+      ) as Record<RemoteRaceRole, RemoteRaceRoleConfig>;
+      setRoles(clonedRoles);
+      setRacerC(cloneSource.includeC);
+      setPreJudgeMode(cloneSource.preJudgeMode);
+      setDesignateStrategy(
+        normalizeDesignateStrategy(cloneSource.designateStrategy, {
+          hasRacerC: cloneSource.includeC,
+          fallback: 'adoptA',
+        }) ?? 'adoptA',
+      );
+      setDesignateComment(cloneSource.designateComment ?? '');
+      setMaxRepairRounds(sanitizeRaceMaxRepairRounds(cloneSource.maxRepairRounds));
+    } else {
+      setRoles(Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(defaults, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>);
+      setRacerC(defaults.enableRacerC);
+      setPreJudgeMode(defaults.defaultPreJudgeMode);
+      setDesignateStrategy(
+        normalizeDesignateStrategy(defaults.defaultDesignateStrategy, {
+          hasRacerC: defaults.enableRacerC,
+          fallback: 'adoptA',
+        }) ?? 'adoptA',
+      );
+      setDesignateComment('');
+      setMaxRepairRounds(sanitizeRaceMaxRepairRounds(defaults.defaultMaxRepairRounds));
+    }
     setImages([]);
     setDocs([]);
     setSending(false);
     setRolePickerOpen(false);
     setStrategyOpen(false);
-    setDefaultsApplied(!!raceDefaults);
+    setDefaultsApplied(Boolean(cloneSource || raceDefaults));
     setLoading(true);
     // 等 defaults / 引擎列表 / 模型目录全部收口后再展示表单，避免选项闪动。
     void Promise.allSettled([
@@ -219,7 +291,7 @@ export default function RaceFireSheet({
         .then((cat) => setCatalog(cat ?? {}))
         .catch(() => undefined),
     ]).finally(() => setLoading(false));
-  }, [open, sessionId]);
+  }, [open, sessionId, cloneSource]);
 
   // race.defaults 异步到达后的补种：面板已打开且尚未应用过真实默认时才回填，
   // 不会覆盖用户随后做的选择。
@@ -228,7 +300,13 @@ export default function RaceFireSheet({
     setRoles(Object.fromEntries(ALL_ROLES.map((r) => [r, roleDefaults(raceDefaults, r)])) as Record<RemoteRaceRole, RemoteRaceRoleConfig>);
     setRacerC(raceDefaults.enableRacerC);
     setPreJudgeMode(raceDefaults.defaultPreJudgeMode);
-    setDesignateStrategy(raceDefaults.defaultDesignateStrategy ?? 'adoptA');
+    setDesignateStrategy(
+      normalizeDesignateStrategy(raceDefaults.defaultDesignateStrategy, {
+        hasRacerC: raceDefaults.enableRacerC,
+        fallback: 'adoptA',
+      }) ?? 'adoptA',
+    );
+    setMaxRepairRounds(sanitizeRaceMaxRepairRounds(raceDefaults.defaultMaxRepairRounds));
     setDefaultsApplied(true);
   }, [open, raceDefaults, defaultsApplied]);
 
@@ -242,17 +320,19 @@ export default function RaceFireSheet({
   useBackIntercept(open, onClose, { modal: 'race-fire-sheet' });
   useBackIntercept(open && sttActive, stopVoiceInput, { modal: 'race-fire-voice' });
 
-  const adoptOptions = useMemo<SelectOption<RemoteRaceAdoptStrategy>[]>(
-    () => [
-      { value: 'adoptA', label: t('raceAdoptAdoptA') },
-      { value: 'adoptB', label: t('raceAdoptAdoptB') },
-      { value: 'adoptC', label: t('raceAdoptAdoptC') },
-      { value: 'preferA', label: t('raceAdoptPreferA') },
-      { value: 'preferB', label: t('raceAdoptPreferB') },
-      { value: 'preferC', label: t('raceAdoptPreferC') },
-    ],
-    [t],
-  );
+  const adoptOptions = useMemo<SelectOption<RemoteRaceAdoptStrategy>[]>(() => {
+    const allowed = new Set(availableDesignateStrategies(racerC));
+    return (
+      [
+        { value: 'adoptA', label: t('raceAdoptAdoptA') },
+        { value: 'adoptB', label: t('raceAdoptAdoptB') },
+        { value: 'adoptC', label: t('raceAdoptAdoptC') },
+        { value: 'preferA', label: t('raceAdoptPreferA') },
+        { value: 'preferB', label: t('raceAdoptPreferB') },
+        { value: 'preferC', label: t('raceAdoptPreferC') },
+      ] as SelectOption<RemoteRaceAdoptStrategy>[]
+    ).filter((o) => allowed.has(o.value));
+  }, [t, racerC]);
 
   const imagesReady = images.every((im) => im.dataBase64.length > 0);
   // 赛马图片只随规划回合下发给**选手**（RaceOrchestrator 的 runPreJudge/runTurn 均不带
@@ -313,13 +393,18 @@ export default function RaceFireSheet({
           payloadRoles.preJudge = roles.preJudge;
         }
       const hasSeedHistory = raceSeedHistory(historyWindow).messages.length > 0;
+      const effectiveDesignateStrategy =
+        preJudgeMode === 'designate'
+          ? normalizeDesignateStrategy(designateStrategy, { hasRacerC: racerC, fallback: 'adoptA' })
+          : undefined;
       const result = await fireRace({
         parentSessionId: sessionId,
         prompt: promptText,
         roles: payloadRoles,
         racerC,
+        maxRepairRounds,
         preJudgeMode,
-        designateStrategy: preJudgeMode === 'designate' && designateStrategy ? designateStrategy : undefined,
+        designateStrategy: effectiveDesignateStrategy,
         designateComment: preJudgeMode === 'designate' && designateComment.trim() ? designateComment.trim() : undefined,
         images: images.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })),
         // 文档走独立字段（服务端与旧 images 合并后统一校验落盘；空数组不下发）。
@@ -335,8 +420,12 @@ export default function RaceFireSheet({
       // 发起成功直达赛马页（投影已就地入 store，页面立即可渲染）。
       if (result) location.hash = `race/${result.raceId}`;
     } catch (err) {
-      const reason = err instanceof Error ? err.message : '';
-      showToast(reason.includes('attachment') ? attachmentSendErrorMessage(reason) : (err instanceof Error ? err.message : t('raceFireError')));
+      if (isRaceHostConflictError(err)) {
+        showToast(t('raceHostActiveConflictToast'));
+      } else {
+        const reason = err instanceof Error ? err.message : '';
+        showToast(reason.includes('attachment') ? attachmentSendErrorMessage(reason) : (err instanceof Error ? err.message : t('raceFireError')));
+      }
     } finally {
       setSending(false);
     }
@@ -345,7 +434,7 @@ export default function RaceFireSheet({
   /** 本场实际收件人（选手 C / AI 初审按当场配置出现），摘录编辑器据此渲染说明。 */
   const seedRecipients = seedReceiverRoles({ racerC, preJudge: preJudgeMode === 'suggest' || preJudgeMode === 'auto' });
 
-  const visibleRoles = [...ROLE_ORDER.filter((r) => r !== 'racerC' || racerC), ...(preJudgeMode === 'suggest' || preJudgeMode === 'auto' ? (['preJudge'] as RemoteRaceRole[]) : [])];
+  const visibleRoles = ROLE_ORDER.filter((r) => r !== 'racerC' || racerC);
 
   return (
     <>
@@ -390,6 +479,20 @@ export default function RaceFireSheet({
             </div>
           ) : (
             <>
+          {sameCwdRaces.length > 0 && (
+            <div
+              data-testid="mobile-race-fire-cwd-notice"
+              className="mb-3 flex items-start gap-2 rounded-xl px-3 py-2 text-[11.5px]"
+              style={{
+                border: '1px solid color-mix(in srgb, var(--warn) 40%, transparent)',
+                background: 'color-mix(in srgb, var(--warn) 10%, var(--bg-panel))',
+                color: 'var(--ink-soft)',
+              }}
+            >
+              <AlertTriangle size={13} className="mt-0.5 shrink-0" style={{ color: 'var(--warn)' }} />
+              <span>{t('raceCwdActiveNotice', { n: sameCwdRaces.length })}</span>
+            </div>
+          )}
           {/* 提示词输入区域 + 语音转写 */}
           <div className="relative">
             <VoiceInputOverlay
@@ -432,6 +535,22 @@ export default function RaceFireSheet({
               </button>
             )}
           </div>
+          {cloneSource && (
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+              <span>{t('raceClonePrefillHint')}</span>
+              {cloneSource.prompt.trim() && prompt !== cloneSource.prompt && (
+                <button
+                  type="button"
+                  onClick={() => setPrompt(cloneSource.prompt)}
+                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition active:scale-95"
+                  style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
+                >
+                  <CopyPlus size={11} />
+                  <span>{t('raceCloneFillLastPrompt')}</span>
+                </button>
+              )}
+            </div>
+          )}
 
           {/* 任务附件：图片（压缩 + 收图选手额度）与非图片文档（不压缩，共享策略白名单） */}
           <div className="mt-3">
@@ -537,7 +656,15 @@ export default function RaceFireSheet({
                 <input
                   type="checkbox"
                   checked={racerC}
-                  onChange={(e) => setRacerC(e.target.checked)}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setRacerC(checked);
+                    if (!checked) {
+                      setDesignateStrategy((cur) =>
+                        normalizeDesignateStrategy(cur, { hasRacerC: false, fallback: 'adoptA' }) ?? 'adoptA',
+                      );
+                    }
+                  }}
                 />
                 {t('raceFireRacerC')}
               </label>
@@ -557,26 +684,59 @@ export default function RaceFireSheet({
             />
           </div>
 
+          {/* 最大修复轮次 */}
+          <div className="mt-3">
+            <span className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>{t('raceRepairBudgetLabel')}</span>
+            <Segmented
+              fullWidth
+              className="mt-1.5 w-full"
+              value={String(maxRepairRounds)}
+              options={RACE_MAX_REPAIR_OPTIONS.map((rounds) => ({
+                id: String(rounds),
+                label: t('raceRepairRoundOption', { n: rounds }),
+              }))}
+              onChange={(id) => setMaxRepairRounds(Number(id) as RaceMaxRepairRounds)}
+            />
+          </div>
+
           {/* AI 初审 */}
           <div className="mt-3">
             <span className="text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>{t('raceFirePreJudgeLabel')}</span>
-            <div className="mt-1.5 grid grid-cols-4 gap-1">
-              {(['off', 'suggest', 'auto', 'designate'] as RemoteRacePreJudgeMode[]).map((mode) => (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => setPreJudgeMode(mode)}
-                  className={`rounded-lg px-1 py-1.5 text-[11px] transition ${preJudgeMode === mode ? 'font-semibold' : ''}`}
-                  style={{
-                    background: preJudgeMode === mode ? 'var(--accent-soft)' : 'var(--bg-panel)',
-                    color: preJudgeMode === mode ? 'var(--accent)' : 'var(--ink-soft)',
-                    border: '1px solid var(--line)',
-                  }}
-                >
-                  {t(`raceFirePreJudge${mode[0].toUpperCase()}${mode.slice(1)}` as never)}
-                </button>
-              ))}
-            </div>
+            <Segmented
+              fullWidth
+              className="mt-1.5 w-full"
+              value={preJudgeMode}
+              options={(['off', 'suggest', 'designate', 'auto'] as RemoteRacePreJudgeMode[]).map((mode) => ({
+                id: mode,
+                label: t(`raceFirePreJudge${mode[0].toUpperCase()}${mode.slice(1)}` as never),
+              }))}
+              onChange={(mode) => {
+                const nextMode = mode as RemoteRacePreJudgeMode;
+                setPreJudgeMode(nextMode);
+                if (nextMode === 'designate') {
+                  setDesignateStrategy((cur) =>
+                    normalizeDesignateStrategy(cur, { hasRacerC: racerC, fallback: 'adoptA' }) ?? 'adoptA',
+                  );
+                }
+              }}
+            />
+            {(preJudgeMode === 'suggest' || preJudgeMode === 'auto') && (
+              <div className="mt-2">
+                <RaceRoleConfigList
+                  roles={['preJudge']}
+                  values={roles}
+                  engines={engines}
+                  catalog={catalog}
+                  allowEmptyDefault={false}
+                  showAgentPreset
+                  active={open}
+                  onPickerOpenChange={setRolePickerOpen}
+                  onChangeRole={(role, patch) =>
+                    setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...(patch as Partial<RemoteRaceRoleConfig>) } }))
+                  }
+                />
+              </div>
+            )}
             {preJudgeMode === 'designate' && (
               <div className="mt-2 space-y-1.5">
                 <button

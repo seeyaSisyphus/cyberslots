@@ -543,6 +543,7 @@ export class SessionPersistenceCoordinator {
       version: delivery.version,
       delivered: delivery.delivered,
       overridden: delivery.overridden,
+      reopened: delivery.reopened,
       auditPassed: delivery.auditPassed,
       repairRound: delivery.repairRound,
     };
@@ -559,10 +560,13 @@ export class SessionPersistenceCoordinator {
       if (this.host.messageStore.remove(sessionId, c.m.id)) removedIds.push(c.m.id);
     }
     const prev = keep.m as Extract<UnifiedMessage, { kind: 'user' }>;
+    const mergedRaceResult = { ...prev.raceResult!, ...delivery };
+    if (delivery.reopened) mergedRaceResult.reopened = true;
+    else delete mergedRaceResult.reopened;
     const next: Extract<UnifiedMessage, { kind: 'user' }> = {
       ...prev,
       text: rewriteRaceResultReportDelivery(prev.text, report, req.lang ?? 'zh'),
-      raceResult: { ...prev.raceResult!, ...delivery },
+      raceResult: mergedRaceResult,
     };
     this.host.messageStore.patch(sessionId, prev.id, () => next);
     this.host.messageStore.flush(sessionId);
@@ -897,13 +901,14 @@ export function reconcileLoadedMessages(
 /** 卡片现有交付字段是否已与目标一致（去重与改写判定共用）。 */
 export function sameDelivery(
   m: UnifiedMessage,
-  d: { delivered: boolean; overridden?: boolean; auditPassed: boolean; repairRound: number; version: number },
+  d: { delivered: boolean; overridden?: boolean; reopened?: boolean; auditPassed: boolean; repairRound: number; version: number },
 ): boolean {
   const r = m.kind === 'user' ? m.raceResult : undefined;
   if (!r) return false;
   return (
     !!r.delivered === d.delivered &&
     !!r.overridden === !!d.overridden &&
+    !!r.reopened === !!d.reopened &&
     !!r.auditPassed === d.auditPassed &&
     r.repairRound === d.repairRound &&
     r.version === d.version
@@ -961,7 +966,9 @@ export function healRaceResultCards(
     const card = messages[keep]! as Extract<UnifiedMessage, { kind: 'user' }>;
     const text = rewriteRaceResultReportDelivery(card.text, { prompt: '', ...target });
     if (!sameDelivery(card, target) || text !== card.text) {
-      replace.set(keep, { ...card, raceResult: { ...card.raceResult!, ...target }, text });
+      const nextRaceResult = { ...card.raceResult!, ...target };
+      delete nextRaceResult.reopened;
+      replace.set(keep, { ...card, raceResult: nextRaceResult, text });
     }
   }
   if (drop.size === 0 && replace.size === 0) return messages;

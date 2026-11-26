@@ -73,4 +73,19 @@ describe('turnOutline — 跨端回合目录单一真源', () => {
       { id: 'u-doc', turnIndex: 1, msgIndex: 2, question: '', imageOnly: true },
     ]);
   });
+
+  it('纯批注空正文消息进入回合目录并显示批注指令（不退化为 imageOnly，不同乐观批注不误去重）', () => {
+    const ann1 = { id: 'a1', kind: 'annotation', instruction: '把标题改大', url: 'http://localhost:5173' };
+    const ann2 = { id: 'a2', kind: 'annotation', instruction: '调整底部间距', url: 'http://localhost:5173' };
+    const msgs: TurnOutlineSourceMessage[] = [
+      { id: 'u-ann-1', kind: 'user', turnId: 1, text: '', selections: [ann1] },
+      { id: 't1', kind: 'text', turnId: 1, text: '已调整标题字号。' },
+      { id: 'u-ann-2', kind: 'user', turnId: -1, text: '', selections: [ann2] },
+    ];
+    const out = collectTurnOutline(msgs);
+    expect(out).toEqual([
+      { id: 'u-ann-1', turnIndex: 0, msgIndex: 0, question: '🔖 把标题改大', snippet: '已调整标题字号。' },
+      { id: 'u-ann-2', turnIndex: 1, msgIndex: 2, question: '🔖 调整底部间距' },
+    ]);
+  });
 });

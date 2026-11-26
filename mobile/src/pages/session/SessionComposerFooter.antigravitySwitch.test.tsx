@@ -250,9 +250,12 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     expect(callMock).toHaveBeenCalledWith('antigravity.accounts', { refresh: false, prioritySlot: 1 }, 60_000);
     expect(container.textContent ?? '').toContain('切换账号');
     const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('账号 1'),
+      (b.textContent ?? '').includes('#1'),
     );
     expect(triggerBtn).toBeTruthy();
+    expect(triggerBtn?.querySelector('[data-account-pill-quota]')?.textContent).toBe('100%');
+    expect(triggerBtn?.textContent).not.toContain('5小时');
+    expect(triggerBtn?.textContent).not.toContain('7天');
 
     await act(async () => {
       triggerBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -266,6 +269,9 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     expect(free4?.disabled).toBe(true);
     expect(free4?.textContent).toContain('当前模型需要 Pro 会员');
     expect(pro3?.disabled).toBe(false);
+    expect(pro3?.textContent).not.toContain('Pro');
+    expect(pro3?.textContent).toContain('5小时');
+    expect(pro3?.textContent).toContain('90%');
 
     await act(async () => {
       pro3?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -275,25 +281,121 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
 
     expect(callMock).toHaveBeenCalledWith('session.switchAntigravityAccount', { sessionId: SID, slot: 3 }, 60_000);
     expect(useRemoteStore.getState().sessions.find((s) => s.id === SID)?.antigravityAccountSlot).toBe(3);
-    expect(showToast).toHaveBeenCalledWith('已将本对话切换到账号 3');
+    expect(showToast).toHaveBeenCalledWith('已将本对话切换到 #3');
     expect(setShowMore).toHaveBeenCalledWith(false);
   });
 
-  it('会话运行中点击触发钮只弹提示，不打开选号抽屉', async () => {
+  it('会话运行中仍可打开抽屉查看余量与刷新，同时显示只读提示并禁用切号目标行', async () => {
+    callMock.mockImplementation(async (method, params) => {
+      if (method === 'antigravity.accounts') return multiPool;
+      if (method === 'antigravity.accountRefresh') {
+        const slot = (params as { slot: number }).slot;
+        return { ...multiPool, refreshing: true, refreshingSlots: [slot] };
+      }
+      return {};
+    });
     const showToast = vi.fn();
     const container = renderFooter(makeSession({ status: 'running' }), { busy: true, showToast });
     await flushMicrotasks();
 
     const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('账号 1'),
+      (b.textContent ?? '').includes('#1'),
     );
+    expect(triggerBtn?.querySelector('[data-account-pill-quota]')?.textContent).toBe('100%');
     await act(async () => {
       triggerBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     await flushMicrotasks();
 
-    expect(showToast).toHaveBeenCalledWith('当前回合进行中，请等待结束或停止后再切换账号');
-    expect(document.body.textContent ?? '').not.toContain('pro3@example.com');
+    expect(document.body.textContent ?? '').toContain('当前回合进行中，请等待结束或停止后再切换账号');
+    expect(document.body.textContent ?? '').toContain('pro3@example.com');
+    const bodyButtons = Array.from(document.body.querySelectorAll('button'));
+    const pro3 = bodyButtons.find((b) => (b.textContent ?? '').includes('pro3@example.com'));
+    const current1 = bodyButtons.find((b) => (b.textContent ?? '').includes('slot1@example.com'));
+    expect(pro3?.disabled).toBe(true);
+    expect(current1?.disabled).toBe(false);
+    // 「当前使用」与标题同行展示，不额外撑开副标题区高度；且使用等宽固定列网格对齐 5h/7d 窗口明细
+    expect(current1?.querySelector('[data-account-selected-tag]')?.textContent).toBe('当前使用');
+    expect(current1?.querySelector('.grid')?.className).toContain('grid-cols-[4rem_auto_2.5rem_minmax(0,1fr)]');
+
+    // 保持槽位升序（1 → 3 → 4），不因当前绑定或状态重排
+    const orderedAccounts = bodyButtons
+      .map((b) => b.textContent ?? '')
+      .filter((txt) => txt.includes('@example.com'));
+    expect(orderedAccounts[0]).toContain('slot1@example.com');
+    expect(orderedAccounts[1]).toContain('pro3@example.com');
+    expect(orderedAccounts[2]).toContain('free4@example.com');
+
+    // 运行中点击单槽刷新按钮依然可用（槽 1 在前、槽 3 居次）
+    const refreshBtns = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[aria-label="刷新此账号额度"]'));
+    expect(refreshBtns).toHaveLength(3);
+    await act(async () => {
+      refreshBtns[1]?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    await flushMicrotasks();
+    expect(callMock).toHaveBeenCalledWith('antigravity.accountRefresh', { slot: 3 }, 60_000);
+  });
+
+  it('单账号模式隐藏切号文案但提供只读「当前账号」入口与单值木桶/低额度倒计时展示', async () => {
+    const now = Date.now();
+    callMock.mockImplementation(async (method) => {
+      if (method === 'antigravity.accounts') {
+        return {
+          activeSlot: 1,
+          queriedAt: now,
+          multiAccountSupported: false,
+          accounts: [
+            {
+              slot: 1,
+              isolated: false,
+              configured: true,
+              status: 'ready',
+              email: 'solo@example.com',
+              quota: {
+                queriedAt: now,
+                windows: [
+                  { channel: 'gemini', window: '5h', remainingFraction: 1 },
+                  {
+                    channel: 'gemini',
+                    window: 'weekly',
+                    remainingFraction: 0.25,
+                    resetsAt: now + 2 * 86_400_000 + 3 * 3_600_000 + 60_000,
+                  },
+                ],
+              },
+            },
+          ],
+        } satisfies AntigravityAccountPoolSnapshot;
+      }
+      return {};
+    });
+
+    const container = renderFooter(makeSession({ status: 'running' }), { busy: true });
+    await flushMicrotasks();
+
+    expect(container.textContent ?? '').not.toContain('切换账号');
+    expect(container.textContent ?? '').toContain('当前账号');
+    const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('默认账号'),
+    )!;
+    expect(triggerBtn.querySelector('[data-account-pill-quota]')?.textContent).toBe('25%');
+    expect(triggerBtn.textContent).not.toContain('5小时');
+    expect(triggerBtn.textContent).not.toContain('7天');
+
+    await act(async () => {
+      triggerBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    expect(document.body.textContent ?? '').toContain('solo@example.com');
+    expect(document.body.textContent ?? '').toContain('5小时');
+    expect(document.body.textContent ?? '').toContain('100%');
+    expect(document.body.textContent ?? '').toContain('7天');
+    expect(document.body.textContent ?? '').toContain('25%');
+    expect(document.body.textContent ?? '').not.toContain('100%/25%');
+    expect(document.body.textContent ?? '').toContain('恢复 2d3h');
+    expect(document.body.textContent ?? '').not.toContain('当前回合进行中');
   });
 
   it('切号抽屉支持全量刷新、单槽刷新、staleQuota 标记与 antigravity.accountsUpdated 推送实时同步', async () => {
@@ -335,7 +437,7 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     await flushMicrotasks();
 
     const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('账号 1'),
+      (b.textContent ?? '').includes('#1'),
     );
     act(() => { triggerBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
     await flushMicrotasks();
@@ -356,11 +458,18 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     });
     expect(callMock).toHaveBeenCalledWith('antigravity.accounts', { refresh: true, prioritySlot: 1 }, 60_000);
 
-    // 单槽刷新钮（槽 3 排序在可切组最前）
+    // 保持槽位升序：当前槽 1 在前、参考过期槽 3 在后
+    const orderedEmails = Array.from(document.body.querySelectorAll('button'))
+      .map((b) => b.textContent ?? '')
+      .filter((txt) => txt.includes('@example.com'));
+    expect(orderedEmails[0]).toContain('slot1@example.com');
+    expect(orderedEmails[1]).toContain('stale3@example.com');
+
+    // 单槽刷新钮（槽 1 在前、槽 3 在后）
     const slotRefreshBtns = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[aria-label="刷新此账号额度"]'));
     expect(slotRefreshBtns).toHaveLength(2);
     await act(async () => {
-      slotRefreshBtns[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      slotRefreshBtns[1]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       await Promise.resolve();
     });
     expect(callMock).toHaveBeenCalledWith('antigravity.accountRefresh', { slot: 3 }, 60_000);
@@ -414,7 +523,7 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     await flushMicrotasks();
 
     const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('账号 1'),
+      (b.textContent ?? '').includes('#1'),
     )!;
     await act(async () => {
       triggerBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -439,11 +548,13 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     expect(pendingPro3.textContent).toContain('切换中…');
 
     // Toast、+ 钮与 + 菜单胶囊均已切为 loading 态
-    expect(showToast).toHaveBeenCalledWith('正在切换账号 3…', { loading: true, duration: 0 });
-    const moreBtn = container.querySelector('button[aria-label="正在切换账号 3…"]');
+    expect(showToast).toHaveBeenCalledWith('正在切换到 #3…', { loading: true, duration: 0 });
+    const moreBtn = container.querySelector('button[aria-label="正在切换到 #3…"]');
     expect(moreBtn?.querySelector('svg[aria-label="loading"]')).not.toBeNull();
     expect(triggerBtn.textContent).toContain('切换中…');
     expect(triggerBtn.querySelector('svg[aria-label="loading"]')).not.toBeNull();
+    // 切换中流光态独立于 .bg-bg-panel 胶囊之外（遵循 ui 规范）
+    expect(triggerBtn.querySelector('.bg-bg-panel')).toBeNull();
 
     // 2. 允许用户手动关掉抽屉（方案 B）：+ 钮与 + 菜单行仍保持 loading 提示
     const closeSheetBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="关闭"]');
@@ -453,7 +564,7 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     });
     await flushMicrotasks();
     expect(setShowMore).not.toHaveBeenCalledWith(false);
-    expect(container.querySelector('button[aria-label="正在切换账号 3…"]')).toBeTruthy();
+    expect(container.querySelector('button[aria-label="正在切换到 #3…"]')).toBeTruthy();
 
     // 3. 后台完成：清锁、更新会话槽位、切完成 Toast；因抽屉已被用户主动关闭，不再强关菜单
     await act(async () => {
@@ -465,7 +576,7 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
 
     expect(useRemoteStore.getState().antigravityAccountSwitching[SID]).toBeUndefined();
     expect(useRemoteStore.getState().sessions.find((s) => s.id === SID)?.antigravityAccountSlot).toBe(3);
-    expect(showToast).toHaveBeenCalledWith('已将本对话切换到账号 3');
+    expect(showToast).toHaveBeenCalledWith('已将本对话切换到 #3');
     expect(setShowMore).not.toHaveBeenCalledWith(false);
   });
 
@@ -484,7 +595,7 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     await flushMicrotasks();
 
     const triggerBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('账号 1'),
+      (b.textContent ?? '').includes('#1'),
     )!;
     await act(async () => {
       triggerBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -505,5 +616,114 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     expect(showToast).toHaveBeenCalledWith('切换账号失败：远端异常');
     expect(setShowMore).not.toHaveBeenCalledWith(false);
     expect(document.body.textContent ?? '').toContain('pro3@example.com');
+  });
+
+  it('>=7 个账号启用搜索、去除 @gmail.com、隐藏禁用行余量并不在推送更新时抢回 scrollTop', async () => {
+    const now = Date.now();
+    const bigPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: now,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 1,
+          isolated: false,
+          configured: true,
+          status: 'ready',
+          email: 'alice@gmail.com',
+          quota: {
+            queriedAt: now,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.9 }],
+          },
+        },
+        {
+          slot: 2,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'bob@corp.com',
+          quota: {
+            queriedAt: now,
+            windows: [
+              { channel: 'thirdParty', window: '5h', remainingFraction: 0.85 },
+              { channel: 'gemini', window: '5h', remainingFraction: 0.95 },
+            ],
+          },
+        },
+        {
+          slot: 3,
+          isolated: true,
+          configured: true,
+          status: 'restricted',
+          email: 'locked@example.com',
+          quota: {
+            queriedAt: now,
+            windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.77 }],
+          },
+        },
+        ...Array.from({ length: 5 }, (_, i) => ({
+          slot: i + 4,
+          isolated: true,
+          configured: true,
+          status: 'ready' as const,
+          email: `extra${i + 4}@example.com`,
+          quota: {
+            queriedAt: now,
+            windows: [{ channel: 'gemini' as const, window: '5h' as const, remainingFraction: 0.6 }],
+          },
+        })),
+      ],
+    };
+
+    callMock.mockImplementation(async (method) => {
+      if (method === 'antigravity.accounts') return bigPool;
+      return {};
+    });
+
+    const container = renderFooter(makeSession({ antigravityAccountSlot: 2 }));
+    await flushMicrotasks();
+
+    const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('#2'),
+    )!;
+    await act(async () => {
+      triggerBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    const searchInput = document.body.querySelector<HTMLInputElement>('input[placeholder="搜索账号或邮箱…"]');
+    expect(searchInput).toBeTruthy();
+
+    // 去除 @gmail.com，保留其他域名
+    expect(document.body.textContent).toContain('alice');
+    expect(document.body.textContent).not.toContain('alice@gmail.com');
+    expect(document.body.textContent).toContain('bob@corp.com');
+
+    // restricted 禁用行不泄漏 77% 额度，也不会被「77%」搜到
+    const lockedBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('locked@example.com'),
+    )!;
+    expect(lockedBtn.disabled).toBe(true);
+    expect(lockedBtn.textContent).toContain('账号受限');
+    expect(lockedBtn.textContent).not.toContain('77%');
+
+    const scroller = document.body.querySelector<HTMLDivElement>('.overflow-y-auto')!;
+    scroller.scrollTop = 64;
+    await act(async () => {
+      useRemoteStore.getState().handleEvent('antigravity.accountsUpdated', {
+        ...bigPool,
+        queriedAt: now + 1000,
+      });
+      await Promise.resolve();
+    });
+    expect(scroller.scrollTop).toBe(64);
+
+    // 搜索「77%」不应命中被禁用隐藏额度的槽 3
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(searchInput, '77%');
+      searchInput!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(document.body.textContent).not.toContain('locked@example.com');
   });
 });

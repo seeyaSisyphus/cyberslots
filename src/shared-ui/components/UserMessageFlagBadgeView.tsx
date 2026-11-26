@@ -1,24 +1,33 @@
 import { Bot, Target } from 'lucide-react';
+import type { ReactElement, ReactNode } from 'react';
 
 export interface UserMessageFlagBadgeViewProps {
   goalLabel?: string;
   xagentLabel?: string;
+  wrapXAgentLabel?: (node: ReactElement, label: string) => ReactNode;
 }
 
-export function UserMessageFlagBadgeView({ goalLabel, xagentLabel }: UserMessageFlagBadgeViewProps): JSX.Element | null {
+export function UserMessageFlagBadgeView({
+  goalLabel,
+  xagentLabel,
+  wrapXAgentLabel,
+}: UserMessageFlagBadgeViewProps): JSX.Element | null {
   if (!goalLabel && !xagentLabel) return null;
+  const xagentTextNode = xagentLabel ? (
+    <span className="min-w-0 truncate whitespace-nowrap">{xagentLabel}</span>
+  ) : null;
   return (
-    <div className="mt-1 flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5 pr-1 text-[11px] leading-4 text-ink-faint">
+    <div className="mt-1 flex max-w-full min-w-0 flex-nowrap items-center justify-end gap-2 pr-1 text-[11px] leading-4 text-ink-faint">
       {goalLabel ? (
-        <span className="inline-flex items-center gap-1">
+        <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap">
           <Target size={10} className="shrink-0" />
           <span>{goalLabel}</span>
         </span>
       ) : null}
-      {xagentLabel ? (
-        <span className="inline-flex items-center gap-1">
+      {xagentTextNode ? (
+        <span className="inline-flex min-w-0 max-w-full items-center gap-1">
           <Bot size={10} className="shrink-0" />
-          <span>{xagentLabel}</span>
+          {wrapXAgentLabel ? wrapXAgentLabel(xagentTextNode, xagentLabel!) : xagentTextNode}
         </span>
       ) : null}
     </div>

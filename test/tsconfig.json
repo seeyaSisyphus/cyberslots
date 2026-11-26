@@ -31,6 +31,7 @@
     // 不含这三条时它们只经 esbuild 转译，类型漂移（如 .mjs 导出改名）不会在 typecheck 里红。
     "devLauncher.test.ts",
     "packTarget.test.ts",
+    "pricingCheck.script.test.ts",
     "lockGuard.test.ts",
     "engineCertification.snapshots.test.ts",
     "engineMinSupported.guard.test.ts",

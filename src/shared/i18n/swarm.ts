@@ -4,13 +4,12 @@
  * 唯一真源（契约 206 · 纯数据、遵守 check-reuse R2）。
  */
 export const swarmZh = {
-  swarmRailTitle: "Swarm 协作",
+  swarmRailTitle: "Swarm",
   swarmRailRunning: "{n} 在跑",
   swarmRailStopped: "{n} 已停止",
   swarmRailAllDone: "已完成 {n}",
   swarmRailProgress: "{done}/{total} 完成",
   swarmRailReady: "待命",
-  swarmRailPosts: "{n} 条消息",
   swarmRailDismissHint: "隐藏 Swarm 行条（状态或消息更新后自动恢复）",
   swarmDismissToast: "Swarm 行条已暂时隐藏，有新进展时会自动出现",
   swarmDegrade_malformed: "Swarm 状态文件格式损坏，等待下次写入恢复",
@@ -45,7 +44,6 @@ export const swarmEn: Record<SwarmI18nKey, string> = {
   swarmRailAllDone: "{n} done",
   swarmRailProgress: "{done}/{total} done",
   swarmRailReady: "Idle",
-  swarmRailPosts: "{n} posts",
   swarmRailDismissHint: "Hide Swarm bar (reappears on updates)",
   swarmDismissToast: "Swarm bar hidden — reappears on new activity",
   swarmDegrade_malformed: "Swarm state file is malformed — waiting for next write",

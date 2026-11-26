@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 import type { SessionChangeEntry, SessionRevertResult, UndoPreview, UndoSkipReason } from '@shared/ipc';
+import type { RaceBuilderChangeSummary, RaceBuilderRevertResult } from '@shared/race';
 
 import { log } from '../log/logger';
 import { isBinaryish, normRel, safeRead, sameBlobHash, semanticCounts } from './changeTrackerSemantic';
@@ -9,6 +10,7 @@ import {
   lastTurnStat,
   markAfter,
   turnAfterMark,
+  type AcceptedChange,
   type DetailedDiffEntry,
   type DiffEntry,
   type IndexedTurn,
@@ -466,4 +468,230 @@ export async function runUndoLastRevert(host: UndoHost, sessionId: string, root:
   log.info('changes', 'undo-last-revert applied', { sessionId, restored: restored.length });
   host.persist(sessionId);
   return restored;
+}
+
+/** 同步汇总多任执行者会话的未接受变更摘要（零 git spawn；用于换执行者 UI 判定回退可用性）。 */
+export function computeSessionsTouchedSummary(
+  host: UndoHost,
+  sessionIds: readonly string[],
+  root: string,
+  refusedReason?: string,
+): RaceBuilderChangeSummary | undefined {
+  const uniqueIds = [...new Set(sessionIds.filter(Boolean))];
+  if (uniqueIds.length === 0 || !root) return undefined;
+  const relFiles = new Set<string>();
+  let touchedMissingBaseline = false;
+  for (const sid of uniqueIds) {
+    host.ensureLoaded(sid);
+    host.ensureCanonicalPaths(sid, root);
+    const s = host.state(sid);
+    if (s.touched.size === 0) continue;
+    if (!s.baselineHash) touchedMissingBaseline = true;
+    for (const abs of s.touched.keys()) {
+      relFiles.add(host.relOf(root, abs));
+    }
+  }
+  const files = [...relFiles].sort();
+  if (files.length === 0) {
+    return { fileCount: 0, canRollback: !refusedReason };
+  }
+  const unavailableReason = refusedReason ?? (touchedMissingBaseline ? 'no-baseline' : undefined);
+  return {
+    fileCount: files.length,
+    canRollback: !unavailableReason,
+    ...(unavailableReason ? { unavailableReason } : {}),
+    files: files.slice(0, 6),
+  };
+}
+
+type SessionRevertSnapshot = {
+  touched: Map<string, number>;
+  accepted: Map<string, AcceptedChange>;
+  turnFiles: string[][];
+  lastUndoSafety: SessionState['lastUndoSafety'];
+  revertedBySid: Set<string>;
+};
+
+function cloneUndoSafety(safety: SessionState['lastUndoSafety']): SessionState['lastUndoSafety'] {
+  if (!safety) return undefined;
+  return { ...safety, ...(safety.files ? { files: [...safety.files] } : {}) };
+}
+
+function snapshotSessionRevertState(s: SessionState): SessionRevertSnapshot {
+  return {
+    touched: new Map(s.touched),
+    accepted: new Map(s.accepted),
+    turnFiles: s.turns.map((t) => [...t.files]),
+    lastUndoSafety: cloneUndoSafety(s.lastUndoSafety),
+    revertedBySid: new Set(),
+  };
+}
+
+function restoreSessionRevertState(
+  s: SessionState,
+  snap: SessionRevertSnapshot,
+  unrestoredAbs: ReadonlySet<string>,
+  unrestoredRels: ReadonlySet<string>,
+): void {
+  s.touched = new Map();
+  for (const [abs, ts] of snap.touched) {
+    if (!unrestoredAbs.has(abs)) s.touched.set(abs, ts);
+  }
+  s.accepted = new Map();
+  for (const [abs, acc] of snap.accepted) {
+    if (!unrestoredAbs.has(abs)) s.accepted.set(abs, acc);
+  }
+  for (let idx = 0; idx < s.turns.length; idx++) {
+    const prevFiles = snap.turnFiles[idx];
+    if (!prevFiles) continue;
+    s.turns[idx]!.files =
+      unrestoredRels.size === 0 ? [...prevFiles] : prevFiles.filter((rel) => !unrestoredRels.has(rel));
+  }
+  const hasUnrestoredForSession = [...snap.touched.keys()].some((abs) => unrestoredAbs.has(abs));
+  s.lastUndoSafety = hasUnrestoredForSession ? undefined : cloneUndoSafety(snap.lastUndoSafety);
+}
+
+async function rollbackRevertedFiles(
+  host: UndoHost,
+  root: string,
+  safetyHash: string,
+  revertedSet: ReadonlySet<string>,
+  ctx: ShadowOpContext,
+): Promise<Set<string>> {
+  const unrestoredAbs = new Set<string>();
+  for (const abs of revertedSet) {
+    if (host.isGitInvisible(root, abs)) continue;
+    let restored = false;
+    try {
+      restored = await host.shadow.revertFile(root, safetyHash, abs, ctx);
+    } catch {
+      restored = false;
+    }
+    if (!restored) {
+      // 文件在磁盘与 safetyHash 中都不存在时，磁盘已与安全快照一致，不算未恢复。
+      const inSafety = !existsSync(abs)
+        ? await host.shadow.showChecked(root, safetyHash, abs, ctx).catch(() => null)
+        : null;
+      if (inSafety?.status !== 'missing') {
+        unrestoredAbs.add(abs);
+        log.warn('changes', 'baseline rollback restore failed for file after conflict', {
+          root,
+          path: abs,
+          safetyHash: safetyHash.slice(0, 8),
+        });
+      }
+    }
+  }
+  return unrestoredAbs;
+}
+
+/** 倒序把历任执行者改动干净回退到各自赛前基线（逐回合 3-way merge，保留用户未交集手动改动），并把反悔快照托管给宿主会话。 */
+export async function runRevertSessionsToBaseline(
+  host: UndoHost,
+  sessionIds: readonly string[],
+  root: string,
+  hostSessionId?: string,
+): Promise<RaceBuilderRevertResult> {
+  const uniqueIds = [...new Set(sessionIds.filter(Boolean))];
+  if (uniqueIds.length === 0 || !root) return { reverted: true, revertedFiles: [] };
+  const touchedSids: string[] = [];
+  for (const sid of uniqueIds) {
+    await host.awaitRebind(sid);
+    host.ensureLoaded(sid);
+    host.ensureCanonicalPaths(sid, root);
+    if (host.state(sid).touched.size > 0) touchedSids.push(sid);
+  }
+  if (touchedSids.length === 0) return { reverted: true, revertedFiles: [] };
+
+  if (touchedSids.some((sid) => !host.state(sid).baselineHash)) {
+    return { reverted: false, reason: 'no-baseline' };
+  }
+
+  const safetyHash = await host.shadow.snapshot(root, {
+    sessionId: hostSessionId ?? touchedSids[touchedSids.length - 1],
+    caller: 'runRevertSessionsToBaseline',
+  });
+  const safetyTs = Date.now();
+  if (!safetyHash) {
+    return { reverted: false, reason: 'snapshot-failed' };
+  }
+
+  const revertedSet = new Set<string>();
+  const conflicts: string[] = [];
+  const snapshots = new Map<string, SessionRevertSnapshot>();
+  let loopError: unknown;
+  try {
+    for (let i = touchedSids.length - 1; i >= 0; i--) {
+      const sid = touchedSids[i]!;
+      host.ensureLoaded(sid);
+      host.ensureCanonicalPaths(sid, root);
+      snapshots.set(sid, snapshotSessionRevertState(host.state(sid)));
+      const res = await runRevert(host, sid, root, undefined, false);
+      const snap = snapshots.get(sid)!;
+      for (const f of res.reverted) {
+        revertedSet.add(f);
+        snap.revertedBySid.add(f);
+      }
+      for (const c of res.conflicts) conflicts.push(c);
+      if (conflicts.length > 0) break;
+      const st = host.state(sid);
+      if (st.lastUndoSafety) {
+        st.lastUndoSafety = undefined;
+        host.persist(sid);
+      }
+    }
+  } catch (err) {
+    loopError = err;
+    for (const [sid, snap] of snapshots) {
+      const st = host.state(sid);
+      for (const abs of snap.touched.keys()) {
+        if (!st.touched.has(abs)) {
+          revertedSet.add(abs);
+          snap.revertedBySid.add(abs);
+        }
+      }
+    }
+  }
+
+  if (conflicts.length > 0 || loopError !== undefined) {
+    const unrestoredAbs =
+      revertedSet.size > 0
+        ? await rollbackRevertedFiles(host, root, safetyHash, revertedSet, {
+            sessionId: hostSessionId ?? touchedSids[touchedSids.length - 1],
+            caller: 'runRevertSessionsToBaseline:rollback',
+          })
+        : new Set<string>();
+    if (revertedSet.size > 0) host.clearDiffCaches();
+    for (const [sid, snap] of snapshots) {
+      const unrestoredForSid = new Set([...unrestoredAbs].filter((abs) => snap.revertedBySid.has(abs)));
+      const unrestoredRelsForSid = new Set([...unrestoredForSid].map((abs) => host.relOf(root, abs)));
+      restoreSessionRevertState(host.state(sid), snap, unrestoredForSid, unrestoredRelsForSid);
+      host.persist(sid);
+    }
+    const remainingReverted = [...unrestoredAbs];
+    if (remainingReverted.length > 0 && hostSessionId) {
+      host.ensureLoaded(hostSessionId);
+      const hostState = host.state(hostSessionId);
+      hostState.lastUndoSafety = { hash: safetyHash, ts: safetyTs, files: remainingReverted };
+      host.persist(hostSessionId);
+    }
+    log.warn('changes', 'baseline revert rolled back on conflict', {
+      root,
+      conflicts: conflicts.length,
+      attemptedReverts: revertedSet.size,
+      unrestored: remainingReverted.length,
+      hasError: loopError !== undefined,
+    });
+    if (loopError !== undefined) throw loopError;
+    return { reverted: false, reason: 'conflict', revertedFiles: remainingReverted };
+  }
+
+  const revertedFiles = [...revertedSet];
+  if (revertedFiles.length > 0 && hostSessionId) {
+    host.ensureLoaded(hostSessionId);
+    const hostState = host.state(hostSessionId);
+    hostState.lastUndoSafety = { hash: safetyHash, ts: safetyTs, files: revertedFiles };
+    host.persist(hostSessionId);
+  }
+  return { reverted: true, revertedFiles };
 }

@@ -1,49 +1,64 @@
 /**
- * SettingsComposer — 桌面「通用 → 输入框功能区设置」：按设备（desktop / mobile）
- * 统一配置输入框功能栏的排列顺序与显示位置，不再按引擎拆开配置。
+ * SettingsComposer — 桌面「通用 → 输入框功能区设置」：所见即所得（WYSIWYG）配置。
+ *
+ * 视觉结构直接对齐真实输入区：
+ * - 上方为常驻展开的「+ 菜单」预览面板（含可拖拽条目与固定项「浏览器控制 / 电脑控制」）；
+ * - 下方为紧贴锚定的模拟输入框与底栏工具条；
+ * - 电脑端支持区内上下/左右排序及跨区拖放（+ 菜单 ↔ 输入框底栏）；
+ * - 手机端按 Option B 收敛：常规动作全部留在 + 菜单内排序，仅「放大输入框」可切「自动 / 仅加号」。
  */
 
-import { useState, type JSX } from 'react';
+import { useState, type DragEvent, type JSX } from 'react';
 import {
   ArrowUp,
   Bot,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
   ClipboardList,
+  Globe,
   GripVertical,
   Hand,
   Image as ImageIcon,
   Maximize2,
   Mic,
+  Monitor,
   Paperclip,
+  Pin,
   Plus,
   Target,
+  X,
   Zap,
 } from 'lucide-react';
 
 import {
+  COMPOSER_FIXED_MENU_ITEMS,
   DESKTOP_PREVIEW_CARD_WIDTH,
+  MOBILE_ACTIVE_SHORTCUT_ACTIONS,
   MOBILE_PREVIEW_CARD_WIDTH,
-  buildComposerDeviceCopyPatch,
-  composerPlacementOptions,
+  buildComposerWysiwygDropPatch,
+  buildComposerZoneTogglePatch,
+  composerPreviewCardWidth,
   formatComposerActionEngineNote,
-  moveComposerActionInOrder,
   resolveComposerActionEngineSupport,
   resolveComposerBarLayout,
-  resolveComposerMenuActions,
   resolveComposerMobileActiveShortcuts,
-  resolveComposerOrderedActions,
   resolveComposerPlacement,
+  resolveComposerWysiwygDropIndex,
+  resolveComposerWysiwygZones,
   type ComposerActionId,
+  type ComposerFixedMenuItemId,
   type ComposerLayout,
   type ComposerLayoutPatch,
-  type ComposerPlacement,
   type ComposerPlatform,
+  type ComposerWysiwygZone,
 } from '@shared/composerLayout';
 import { useT, type MsgKey } from '../i18n';
 import { RaceHorse } from './RaceHorse';
 import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 import { Segmented, SETTINGS_BTN_GHOST_CLS, type PaneProps } from './SettingsPrimitives';
+import { Tip } from './Tip';
 import TowerGlyph from './TowerGlyph';
 
 const ACTION_LABEL_KEYS: Record<ComposerActionId, MsgKey> = {
@@ -56,173 +71,203 @@ const ACTION_LABEL_KEYS: Record<ComposerActionId, MsgKey> = {
   goal: 'goal',
   files: 'composerSettingsActionFiles',
   photos: 'composerSettingsActionPhotos',
-  voice: 'settingsToolVoice',
   expand: 'composerSettingsActionExpand',
 };
 
-function ActionGlyph({ action }: { action: ComposerActionId }): JSX.Element {
+function ActionGlyph({
+  action,
+  size = 13,
+  className = 'shrink-0 text-ink-soft',
+}: {
+  action: ComposerActionId;
+  size?: number;
+  className?: string;
+}): JSX.Element {
   switch (action) {
     case 'plan':
-      return <ClipboardList size={13} className="shrink-0 text-ink-soft" />;
+      return <ClipboardList size={size} className={className} />;
     case 'permission':
-      return <Hand size={13} className="shrink-0 text-ink-soft" />;
+      return <Hand size={size} className={className} />;
     case 'swarm':
-      return <Zap size={13} className="shrink-0 text-ink-soft" />;
+      return <Zap size={size} className={className} />;
     case 'tower':
-      return <TowerGlyph size={13} />;
+      return (
+        <span className={`inline-flex shrink-0 items-center ${className}`}>
+          <TowerGlyph size={size} />
+        </span>
+      );
     case 'race':
-      return <RaceHorse size={13} className="shrink-0 text-ink-soft" />;
+      return <RaceHorse size={size} className={className} />;
     case 'xagent':
-      return <Bot size={13} className="shrink-0 text-ink-soft" />;
+      return <Bot size={size} className={className} />;
     case 'goal':
-      return <Target size={13} className="shrink-0 text-ink-soft" />;
+      return <Target size={size} className={className} />;
     case 'files':
-      return <Paperclip size={13} className="shrink-0 text-ink-soft" />;
+      return <Paperclip size={size} className={className} />;
     case 'photos':
-      return <ImageIcon size={13} className="shrink-0 text-ink-soft" />;
-    case 'voice':
-      return <Mic size={13} className="shrink-0 text-ink-soft" />;
+      return <ImageIcon size={size} className={className} />;
     case 'expand':
-      return <Maximize2 size={13} className="shrink-0 text-ink-soft" />;
+      return <Maximize2 size={size} className={className} />;
   }
 }
 
-function ComposerLayoutPreview({
-  platform,
-  layout,
-}: {
-  platform: ComposerPlatform;
-  layout: ComposerLayout | undefined;
-}): JSX.Element {
-  const t = useT();
-  const cardWidth = platform === 'desktop' ? DESKTOP_PREVIEW_CARD_WIDTH : MOBILE_PREVIEW_CARD_WIDTH;
-  const bar = resolveComposerBarLayout({
-    platform,
-    cardWidth,
-    layout,
-    showCornerToggle: false,
-    hasContextRing: true,
-  });
-  const menuActions = resolveComposerMenuActions({
-    platform,
-    layout,
-    hide: bar.hide,
-  });
-  const inlineLeft = bar.orderedActions.filter(
-    (action) => !bar.hide[action] && !(platform === 'mobile' && action === 'voice'),
-  );
-  const inlineVoice = platform === 'mobile' && !bar.hide.voice;
-  const inlineConfigured = bar.orderedActions.filter(
-    (action) => resolveComposerPlacement(layout, platform, action) === 'inline',
-  );
-  const collapsedInline = inlineConfigured.filter((action) => bar.hide[action]).length;
+const FIXED_MENU_ITEM_META: Record<ComposerFixedMenuItemId, { icon: typeof Globe; labelKey: MsgKey }> = {
+  browser: { icon: Globe, labelKey: 'composerSettingsBrowserControl' },
+  computer: { icon: Monitor, labelKey: 'composerSettingsComputerControl' },
+};
 
-  return (
-    <div data-composer-preview className="px-4 py-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
-        <span className="font-medium text-ink-soft">
-          {t('composerSettingsPreview')} ·{' '}
-          {platform === 'desktop'
-            ? t('composerSettingsPreviewDesktopLabel', { width: DESKTOP_PREVIEW_CARD_WIDTH })
-            : t('composerSettingsPreviewMobileLabel', { width: MOBILE_PREVIEW_CARD_WIDTH })}
-        </span>
-        <span className="rounded-full border border-line/70 bg-bg px-2 py-0.5 text-[10.5px] text-ink-soft">
-          {t('composerSettingsPreviewPlus', { n: menuActions.length })}
-        </span>
-      </div>
+interface DropTargetState {
+  zone: ComposerWysiwygZone;
+  index: number;
+  hoverAction?: ComposerActionId;
+  edge?: 'before' | 'after';
+}
 
-      <div
-        className={`mt-2 flex items-center justify-between gap-2 rounded-xl border border-line bg-bg px-2.5 py-1.5 ${
-          platform === 'mobile' ? 'max-w-[347px]' : ''
-        }`}
-      >
-        <div className="flex min-w-0 items-center gap-1">
-          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-bg-panel text-ink-soft">
-            <Plus size={12} />
-          </span>
-          {inlineLeft.map((action) => (
-            <span
-              key={action}
-              title={t(ACTION_LABEL_KEYS[action])}
-              data-preview-inline-action={action}
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-bg-panel/80 text-ink-soft"
-            >
-              <ActionGlyph action={action} />
-            </span>
-          ))}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          <span className="rounded-full bg-bg-panel px-2 py-0.5 text-[10.5px] text-ink-faint">
-            Model
-          </span>
-          <span className="h-3.5 w-3.5 rounded-full border border-ink-faint/40" />
-          {inlineVoice && (
-            <span
-              title={t('settingsToolVoice')}
-              data-preview-inline-action="voice"
-              className="flex h-6 w-6 items-center justify-center rounded-full bg-bg-panel/80 text-ink-soft"
-            >
-              <Mic size={12} />
-            </span>
-          )}
-          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-accent text-white">
-            <ArrowUp size={12} />
-          </span>
-        </div>
-      </div>
-
-      <p className={`mt-1.5 text-[11px] leading-relaxed ${collapsedInline > 0 ? 'text-warn' : 'text-ink-faint'}`}>
-        {collapsedInline > 0
-          ? t('composerSettingsPreviewTight', {
-              total: inlineConfigured.length,
-              collapsed: collapsedInline,
-            })
-          : t('composerSettingsPreviewFits')}
-      </p>
-    </div>
-  );
+function resolvePointerEdge(
+  e: DragEvent<HTMLElement>,
+  axis: 'vertical' | 'horizontal',
+): 'before' | 'after' {
+  const rect = e.currentTarget.getBoundingClientRect();
+  if (axis === 'vertical') {
+    if (rect.height <= 0 || !Number.isFinite(e.clientY) || e.clientY <= 0) return 'before';
+    return e.clientY >= rect.top + rect.height / 2 ? 'after' : 'before';
+  }
+  if (rect.width <= 0 || !Number.isFinite(e.clientX) || e.clientX <= 0) return 'before';
+  return e.clientX >= rect.left + rect.width / 2 ? 'after' : 'before';
 }
 
 export function SettingsComposer({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
   const [platform, setPlatform] = useState<ComposerPlatform>('desktop');
-  const [armedAction, setArmedAction] = useState<ComposerActionId | null>(null);
-  const [draggingAction, setDraggingAction] = useState<ComposerActionId | null>(null);
-  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [dragging, setDragging] = useState<ComposerActionId | null>(null);
+  const [dropTarget, setDropTarget] = useState<DropTargetState | null>(null);
 
-  const writeLayout = (layout: ComposerLayoutPatch): void => {
-    commit({ composerLayout: layout });
+  const layout: ComposerLayout | undefined = settings.composerLayout;
+  const writeLayout = (patch: ComposerLayoutPatch): void => {
+    commit({ composerLayout: patch });
   };
 
-  const orderedActions = resolveComposerOrderedActions(settings.composerLayout, platform);
+  const zones = resolveComposerWysiwygZones(layout, platform);
+  const cardWidth = composerPreviewCardWidth(platform);
+  const voiceEnabled = !!settings.stt?.enabled;
+  const bar = resolveComposerBarLayout({
+    platform,
+    cardWidth,
+    layout,
+    hasVoice: platform === 'mobile' && voiceEnabled,
+    showCornerToggle: false,
+    modelLabel: 'Sonnet',
+    effortLabel: platform === 'desktop' ? 'Max' : '',
+    hasContextRing: true,
+  });
 
-  const setPlacement = (action: ComposerActionId, placement: ComposerPlacement): void => {
-    writeLayout({ [platform]: { placements: { [action]: placement } } });
+  const inlineOverflowCount =
+    platform === 'desktop' ? zones.inline.filter((id) => bar.hide[id]).length : 0;
+  const mobileShortcuts = resolveComposerMobileActiveShortcuts(layout);
+
+  const applyDrop = (action: ComposerActionId, targetZone: ComposerWysiwygZone, targetIndex?: number): void => {
+    const patch = buildComposerWysiwygDropPatch({
+      layout,
+      platform,
+      action,
+      targetZone,
+      targetIndex,
+    });
+    if (patch) writeLayout(patch);
   };
 
-  const commitOrder = (nextOrder: ComposerActionId[]): void => {
-    writeLayout({ [platform]: { order: nextOrder } });
+  const toggleZonePlacement = (action: ComposerActionId, targetZone: ComposerWysiwygZone): void => {
+    if (platform !== 'desktop') return;
+    const patch = buildComposerZoneTogglePatch(layout, platform, action, targetZone);
+    if (patch) writeLayout(patch);
   };
 
-  const moveAction = (fromIndex: number, toIndex: number): void => {
-    if (fromIndex === toIndex || toIndex < 0 || toIndex >= orderedActions.length) return;
-    commitOrder(moveComposerActionInOrder(orderedActions, fromIndex, toIndex));
+  const handleDragStart = (e: DragEvent, action: ComposerActionId): void => {
+    setDragging(action);
+    e.dataTransfer?.setData('text/plain', action);
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
   };
 
-  const copyFromOtherDevice = (): void => {
-    const source: ComposerPlatform = platform === 'desktop' ? 'mobile' : 'desktop';
-    writeLayout(buildComposerDeviceCopyPatch(settings.composerLayout, source, platform));
+  const handleDropOnTarget = (
+    e: DragEvent,
+    targetZone: ComposerWysiwygZone,
+    targetIndex?: number,
+  ): void => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (platform === 'mobile' && targetZone !== 'menu') {
+      setDragging(null);
+      setDropTarget(null);
+      return;
+    }
+    const rawId = e.dataTransfer?.getData('text/plain') || dragging;
+    if (rawId && (zones.menu.includes(rawId as ComposerActionId) || zones.inline.includes(rawId as ComposerActionId))) {
+      applyDrop(rawId as ComposerActionId, targetZone, targetIndex);
+    }
+    setDragging(null);
+    setDropTarget(null);
   };
 
-  const resetDevice = (): void => {
-    writeLayout({ [platform]: null });
+  const handleDragOverItem = (
+    e: DragEvent<HTMLElement>,
+    targetZone: ComposerWysiwygZone,
+    hoverAction: ComposerActionId,
+    fallbackIndex: number,
+  ): void => {
+    if (!dragging || dragging === hoverAction) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const edge = resolvePointerEdge(e, targetZone === 'menu' ? 'vertical' : 'horizontal');
+    const resolved = resolveComposerWysiwygDropIndex({
+      zoneItems: zones[targetZone],
+      dragging,
+      hoverAction,
+      edge,
+    });
+    setDropTarget({
+      zone: targetZone,
+      index: resolved ?? fallbackIndex,
+      hoverAction,
+      edge,
+    });
   };
 
-  const mobileShortcuts = resolveComposerMobileActiveShortcuts(settings.composerLayout);
-  const sourceDeviceLabel = t(
-    platform === 'desktop' ? 'composerSettingsMobile' : 'composerSettingsDesktop',
-  );
+  const handleDropOnItem = (
+    e: DragEvent<HTMLElement>,
+    targetZone: ComposerWysiwygZone,
+    hoverAction: ComposerActionId,
+    fallbackIndex: number,
+  ): void => {
+    const rawId = (e.dataTransfer?.getData('text/plain') || dragging) as ComposerActionId | null;
+    if (rawId && rawId === hoverAction) {
+      e.preventDefault();
+      e.stopPropagation();
+      resetDrag();
+      return;
+    }
+    const edge = resolvePointerEdge(e, targetZone === 'menu' ? 'vertical' : 'horizontal');
+    const resolved = rawId
+      ? resolveComposerWysiwygDropIndex({
+          zoneItems: zones[targetZone],
+          dragging: rawId,
+          hoverAction,
+          edge,
+        })
+      : null;
+    handleDropOnTarget(e, targetZone, resolved ?? fallbackIndex);
+  };
+
+  const resetDrag = (): void => {
+    setDragging(null);
+    setDropTarget(null);
+  };
+
+  const engineNoteOf = (action: ComposerActionId): string | undefined =>
+    formatComposerActionEngineNote(resolveComposerActionEngineSupport(action), {
+      only: (engines) => t('composerSettingsEngineOnly', { engines }),
+      unsupported: (engines) => t('composerSettingsEngineUnsupported', { engines }),
+      dshMode: t('composerSettingsEngineDshMode'),
+    });
 
   return (
     <div className="space-y-4">
@@ -235,143 +280,386 @@ export function SettingsComposer({ settings, commit }: PaneProps): JSX.Element {
               { id: 'mobile', label: t('composerSettingsMobile') },
             ]}
             onChange={(next) => {
-              if (next === 'desktop' || next === 'mobile') setPlatform(next);
+              if (next === 'desktop' || next === 'mobile') {
+                resetDrag();
+                setPlatform(next);
+              }
             }}
           />
-        </SettingRow>
-
-        <ComposerLayoutPreview platform={platform} layout={settings.composerLayout} />
-
-        <SettingRow label={t('composerSettingsActions')}>
-          <button type="button" className={SETTINGS_BTN_GHOST_CLS} onClick={copyFromOtherDevice}>
-            {t('composerSettingsCopyFrom', { device: sourceDeviceLabel })}
-          </button>
-          <button type="button" className={SETTINGS_BTN_GHOST_CLS} onClick={resetDevice}>
+          <button
+            type="button"
+            className={SETTINGS_BTN_GHOST_CLS}
+            onClick={() => writeLayout({ [platform]: null })}
+          >
             {t('composerSettingsResetDevice')}
           </button>
         </SettingRow>
-      </SettingGroup>
 
-      <SettingGroup>
-        <div className="px-4 py-2 text-[11.5px] text-ink-faint">
-          {t('composerSettingsReorderHint')}
-        </div>
-        {orderedActions.map((action, index) => {
-          const label = t(ACTION_LABEL_KEYS[action]);
-          const current = resolveComposerPlacement(settings.composerLayout, platform, action) ?? 'menu';
-          const options = composerPlacementOptions(action).map((placement) => ({
-            id: placement,
-            label: t(
-              placement === 'auto'
-                ? 'composerSettingsPositionAuto'
-                : placement === 'inline'
-                  ? 'composerSettingsPositionInline'
-                  : 'composerSettingsPositionMenu',
-            ),
-          }));
-          const support = resolveComposerActionEngineSupport(action);
-          const engineNote = formatComposerActionEngineNote(support, {
-            only: (engines) => t('composerSettingsEngineOnly', { engines }),
-            unsupported: (engines) => t('composerSettingsEngineUnsupported', { engines }),
-            dshMode: t('composerSettingsEngineDshMode'),
-          });
-          const isDropTarget = dragOverIndex === index && draggingAction !== action;
+        <div className="space-y-3 px-4 py-3.5" data-composer-preview={platform}>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-ink-faint">
+            <span>
+              {t('composerSettingsPreview')} ·{' '}
+              {platform === 'desktop'
+                ? t('composerSettingsPreviewDesktopLabel', { width: DESKTOP_PREVIEW_CARD_WIDTH })
+                : t('composerSettingsPreviewMobileLabel', { width: MOBILE_PREVIEW_CARD_WIDTH })}
+            </span>
+            <span className="flex items-center gap-2">
+              {platform === 'mobile' && (
+                <span>
+                  {voiceEnabled ? t('composerSettingsVoiceStatusOn') : t('composerSettingsVoiceStatusOff')}
+                </span>
+              )}
+              <span>{t('composerSettingsPreviewPlus', { n: zones.menu.length })}</span>
+            </span>
+          </div>
 
-          return (
+          <p className="text-[11.5px] leading-relaxed text-ink-soft">
+            {platform === 'mobile' ? t('composerSettingsMobileOptionBNote') : t('composerSettingsReorderHint')}
+          </p>
+
+          {/* 所见即所得主舞台：上方展开的「+ 菜单」+ 下方锚定的模拟输入框 */}
+          <div
+            style={{ maxWidth: cardWidth }}
+            className={`flex w-full flex-col gap-2.5 ${platform === 'mobile' ? 'mx-auto' : ''}`}
+          >
+            {/* 1) 常驻展开的 + 菜单面板（Zone: menu） */}
             <div
-              key={action}
-              data-settings-row
-              data-composer-action-row={action}
-              draggable={armedAction === action}
-              onDragStart={(e) => {
-                setDraggingAction(action);
-                e.dataTransfer?.setData('text/plain', action);
-              }}
+              data-composer-zone="menu"
               onDragOver={(e) => {
-                if (!draggingAction) return;
+                if (!dragging) return;
                 e.preventDefault();
-                if (dragOverIndex !== index) setDragOverIndex(index);
+                setDropTarget({ zone: 'menu', index: zones.menu.length });
               }}
-              onDrop={(e) => {
-                e.preventDefault();
-                const droppedId = (e.dataTransfer?.getData('text/plain') || draggingAction) as ComposerActionId;
-                const fromIndex = orderedActions.indexOf(droppedId);
-                if (fromIndex >= 0 && fromIndex !== index) {
-                  moveAction(fromIndex, index);
+              onDragLeave={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                  setDropTarget((cur) => (cur?.zone === 'menu' ? null : cur));
                 }
-                setDraggingAction(null);
-                setDragOverIndex(null);
-                setArmedAction(null);
               }}
-              onDragEnd={() => {
-                setDraggingAction(null);
-                setDragOverIndex(null);
-                setArmedAction(null);
-              }}
-              className={`group/row flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-4 py-2.5 transition-colors ${
-                isDropTarget ? 'bg-accent-soft/45' : ''
-              } ${draggingAction === action ? 'opacity-60' : ''}`}
+              onDrop={(e) => handleDropOnTarget(e, 'menu', zones.menu.length)}
+              className={`w-full max-w-[332px] rounded-xl border bg-bg p-1.5 shadow-sm transition-colors ${
+                dropTarget?.zone === 'menu' && dropTarget.hoverAction === undefined && dropTarget.index === zones.menu.length
+                  ? 'border-accent/60 bg-accent-soft/15'
+                  : 'border-line'
+              }`}
             >
-              <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                <button
-                  type="button"
-                  aria-label={`${t('composerSettingsDragReorder')} ${label}`}
-                  onPointerDown={() => setArmedAction(action)}
-                  onMouseDown={() => setArmedAction(action)}
-                  onMouseUp={() => setArmedAction(null)}
-                  className="flex h-6 w-5 shrink-0 cursor-grab items-center justify-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink active:cursor-grabbing"
-                >
-                  <GripVertical size={13} />
-                </button>
-                <ActionGlyph action={action} />
-                <div className="min-w-0">
-                  <div className="text-ui font-medium text-ink">{label}</div>
-                  {engineNote && (
-                    <div className="mt-0.5 text-[11px] leading-snug text-ink-faint">{engineNote}</div>
-                  )}
-                </div>
+              <div className="flex items-center justify-between px-2 py-1 text-[10.5px] font-semibold uppercase tracking-wide text-ink-faint">
+                <span>{t('composerSettingsPlusMenuZone')}</span>
+                <span>{zones.menu.length}</span>
               </div>
 
-              <div className="flex shrink-0 items-center gap-2">
-                <div className="flex items-center gap-0.5">
-                  <button
-                    type="button"
-                    aria-label={`${t('composerSettingsMoveUp')} ${label}`}
-                    disabled={index === 0}
-                    onClick={() => moveAction(index, index - 1)}
-                    className="flex h-6 w-6 items-center justify-center rounded-md border border-line/70 bg-bg text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
-                  >
-                    <ChevronUp size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={`${t('composerSettingsMoveDown')} ${label}`}
-                    disabled={index === orderedActions.length - 1}
-                    onClick={() => moveAction(index, index + 1)}
-                    className="flex h-6 w-6 items-center justify-center rounded-md border border-line/70 bg-bg text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
-                  >
-                    <ChevronDown size={12} />
-                  </button>
+              {zones.menu.length === 0 ? (
+                <div className="my-1 rounded-lg border border-dashed border-line px-3 py-2.5 text-center text-[11px] text-ink-faint">
+                  {t('composerSettingsPlusMenuEmpty')}
                 </div>
+              ) : (
+                <div className="divide-y divide-line/40">
+                  {zones.menu.map((action, index) => {
+                    const label = t(ACTION_LABEL_KEYS[action]);
+                    const engineNote = engineNoteOf(action);
+                    const expandPlacement = resolveComposerPlacement(layout, platform, 'expand') ?? 'auto';
+                    const isHoverTarget =
+                      dropTarget?.zone === 'menu' && dropTarget.hoverAction === action && dragging !== action;
+                    const edgeCls = isHoverTarget
+                      ? dropTarget.edge === 'after'
+                        ? 'bg-accent-soft/35 border-b-2 border-b-accent'
+                        : 'bg-accent-soft/35 border-t-2 border-t-accent'
+                      : 'hover:bg-bg-hover/65';
 
-                <Segmented
-                  small
-                  value={current}
-                  options={options}
-                  onChange={(next) => {
-                    if (action === 'expand') {
-                      if (next === 'auto' || next === 'inline' || next === 'menu') {
-                        setPlacement(action, next);
+                    return (
+                      <div
+                        key={action}
+                        data-settings-row
+                        data-composer-action-row={action}
+                        data-composer-zone-item={action}
+                        draggable
+                        onDragStart={(e) => handleDragStart(e, action)}
+                        onDragOver={(e) => handleDragOverItem(e, 'menu', action, index)}
+                        onDrop={(e) => handleDropOnItem(e, 'menu', action, index)}
+                        onDragEnd={resetDrag}
+                        className={`flex items-center gap-1.5 rounded-lg px-2 py-1.5 transition-colors ${edgeCls} ${
+                          dragging === action ? 'opacity-50' : ''
+                        }`}
+                      >
+                        <span
+                          aria-label={`${t('composerSettingsDragReorder')} ${label}`}
+                          className="flex h-5 w-4 shrink-0 cursor-grab items-center justify-center text-ink-faint active:cursor-grabbing"
+                        >
+                          <GripVertical size={12} />
+                        </span>
+                        <ActionGlyph action={action} />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[12px] font-medium text-ink">{label}</div>
+                          {engineNote && (
+                            <div className="truncate text-[10.5px] leading-tight text-ink-faint">{engineNote}</div>
+                          )}
+                        </div>
+
+                        {action === 'expand' && (
+                          <Tip content={t('composerSettingsExpandModeTip')}>
+                            <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+                              <Segmented
+                                small
+                                value={expandPlacement === 'menu' ? 'menu' : 'auto'}
+                                options={[
+                                  { id: 'auto', label: t('composerSettingsExpandAuto') },
+                                  { id: 'menu', label: t('composerSettingsExpandMenuOnly') },
+                                ]}
+                                onChange={(next) => {
+                                  if (next === 'auto' || next === 'menu') {
+                                    writeLayout({ [platform]: { placements: { expand: next } } });
+                                  }
+                                }}
+                              />
+                            </div>
+                          </Tip>
+                        )}
+
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <Tip content={t('composerSettingsMoveUp')}>
+                            <button
+                              type="button"
+                              aria-label={`${t('composerSettingsMoveUp')} ${label}`}
+                              disabled={index === 0}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                applyDrop(action, 'menu', index - 1);
+                              }}
+                              className="flex h-5 w-5 items-center justify-center rounded border border-line/60 bg-bg-panel text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
+                            >
+                              <ChevronUp size={11} />
+                            </button>
+                          </Tip>
+                          <Tip content={t('composerSettingsMoveDown')}>
+                            <button
+                              type="button"
+                              aria-label={`${t('composerSettingsMoveDown')} ${label}`}
+                              disabled={index === zones.menu.length - 1}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                applyDrop(action, 'menu', index + 1);
+                              }}
+                              className="flex h-5 w-5 items-center justify-center rounded border border-line/60 bg-bg-panel text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-35"
+                            >
+                              <ChevronDown size={11} />
+                            </button>
+                          </Tip>
+                          {platform === 'desktop' && (
+                            <Tip content={t('composerSettingsMoveToBar')}>
+                              <button
+                                type="button"
+                                aria-label={`${t('composerSettingsMoveToBar')} ${label}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleZonePlacement(action, 'inline');
+                                }}
+                                className="flex h-5 w-5 items-center justify-center rounded border border-line/60 bg-bg-panel text-ink-soft transition hover:border-accent/50 hover:bg-accent-soft/40 hover:text-accent"
+                              >
+                                <Pin size={10.5} />
+                              </button>
+                            </Tip>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* 固定展示参考项：浏览器控制 / 电脑控制（不可拖拽排序） */}
+              <div className="my-1 border-t border-line/60" />
+              {COMPOSER_FIXED_MENU_ITEMS.map((fixedId) => {
+                const { icon: FixedIcon, labelKey } = FIXED_MENU_ITEM_META[fixedId];
+                return (
+                  <div
+                    key={fixedId}
+                    data-composer-fixed-item={fixedId}
+                    className="flex items-center gap-2 rounded-lg px-2 py-1 text-[11.5px] text-ink-faint"
+                  >
+                    <span className="w-4 shrink-0" />
+                    <FixedIcon size={12.5} className="shrink-0" />
+                    <span className="min-w-0 flex-1 truncate">{t(labelKey)}</span>
+                    <span className="rounded bg-bg-panel px-1.5 py-0.5 text-[10px] text-ink-faint">
+                      {t('composerSettingsFixedItem')}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* 2) 模拟输入框卡片（下方底栏包含 + 与内联拖放区 / 手机只读态） */}
+            <div className="rounded-xl border border-line bg-bg px-3 py-2.5 shadow-xs">
+              <div className="pb-2 text-[12px] text-ink-faint/80">
+                {t('composerSettingsPlaceholderSample')}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 border-t border-line/50 pt-2">
+                <span className="inline-flex h-6 items-center gap-1 rounded-full bg-bg-panel px-2 text-[11px] font-medium text-ink-soft">
+                  Codex
+                </span>
+                <span className="inline-flex h-6 items-center gap-0.5 rounded-full bg-accent-soft px-2 text-[11px] font-medium text-accent ring-1 ring-accent/35">
+                  <Plus size={12} />
+                  {zones.menu.length > 0 && <span className="text-[10px]">{zones.menu.length}</span>}
+                </span>
+
+                {platform === 'desktop' ? (
+                  <div
+                    data-composer-zone="inline"
+                    onDragOver={(e) => {
+                      if (!dragging) return;
+                      e.preventDefault();
+                      setDropTarget({ zone: 'inline', index: zones.inline.length });
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setDropTarget((cur) => (cur?.zone === 'inline' ? null : cur));
                       }
-                      return;
-                    }
-                    if (next === 'inline' || next === 'menu') setPlacement(action, next);
-                  }}
-                />
+                    }}
+                    onDrop={(e) => handleDropOnTarget(e, 'inline', zones.inline.length)}
+                    className={`flex min-h-[28px] min-w-[120px] flex-1 flex-wrap items-center gap-1 rounded-lg px-1 py-0.5 transition-colors ${
+                      dropTarget?.zone === 'inline'
+                        ? 'bg-accent-soft/25 ring-1 ring-dashed ring-accent/60'
+                        : ''
+                    }`}
+                  >
+                    {zones.inline.length === 0 ? (
+                      <span className="px-1.5 text-[11px] text-ink-faint">
+                        {t('composerSettingsInlineBarEmpty')}
+                      </span>
+                    ) : (
+                      zones.inline.map((action, index) => {
+                        const label = t(ACTION_LABEL_KEYS[action]);
+                        const note = engineNoteOf(action);
+                        const willCollapse = bar.hide[action];
+                        const isHoverTarget =
+                          dropTarget?.zone === 'inline' && dropTarget.hoverAction === action && dragging !== action;
+                        const tipParts = [label, note, willCollapse ? t('composerSettingsWillCollapseHint') : undefined].filter(Boolean);
+                        const edgeShadow = isHoverTarget
+                          ? dropTarget.edge === 'after'
+                            ? 'shadow-[inset_-2px_0_0_var(--accent)]'
+                            : 'shadow-[inset_2px_0_0_var(--accent)]'
+                          : '';
+
+                        return (
+                          <Tip
+                            key={action}
+                            content={tipParts.join(' · ')}
+                          >
+                            <div
+                              data-settings-row
+                              data-composer-action-row={action}
+                              data-composer-zone-item={action}
+                              draggable
+                              onDragStart={(e) => handleDragStart(e, action)}
+                              onDragOver={(e) => handleDragOverItem(e, 'inline', action, index)}
+                              onDrop={(e) => handleDropOnItem(e, 'inline', action, index)}
+                              onDragEnd={resetDrag}
+                              className={`inline-flex cursor-grab items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition active:cursor-grabbing ${edgeShadow} ${
+                                isHoverTarget
+                                  ? 'border-accent bg-accent-soft/50 text-accent'
+                                  : willCollapse
+                                    ? 'border-warn/50 bg-warn/10 text-warn'
+                                    : 'border-line bg-bg-panel text-ink'
+                              } ${dragging === action ? 'opacity-50' : ''}`}
+                            >
+                              <GripVertical size={10} className="shrink-0 text-ink-faint" />
+                              <ActionGlyph action={action} size={11.5} />
+                              <span className="whitespace-nowrap">{label}</span>
+                              {index > 0 && (
+                                <Tip content={t('composerSettingsMoveLeft')}>
+                                  <button
+                                    type="button"
+                                    aria-label={`${t('composerSettingsMoveLeft')} ${label}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      applyDrop(action, 'inline', index - 1);
+                                    }}
+                                    className="ml-0.5 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                                  >
+                                    <ChevronLeft size={10} />
+                                  </button>
+                                </Tip>
+                              )}
+                              {index < zones.inline.length - 1 && (
+                                <Tip content={t('composerSettingsMoveRight')}>
+                                  <button
+                                    type="button"
+                                    aria-label={`${t('composerSettingsMoveRight')} ${label}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      applyDrop(action, 'inline', index + 1);
+                                    }}
+                                    className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                                  >
+                                    <ChevronRight size={10} />
+                                  </button>
+                                </Tip>
+                              )}
+                              <Tip content={t('composerSettingsMoveToMenu')}>
+                                <button
+                                  type="button"
+                                  aria-label={`${t('composerSettingsMoveToMenu')} ${label}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    toggleZonePlacement(action, 'menu');
+                                  }}
+                                  className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-accent"
+                                >
+                                  <X size={10} />
+                                </button>
+                              </Tip>
+                            </div>
+                          </Tip>
+                        );
+                      })
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex flex-1 items-center gap-1 px-1">
+                    {mobileShortcuts && (
+                      <span
+                        data-composer-preview-shortcuts="on"
+                        className="inline-flex items-center gap-1 rounded-full bg-accent-soft/55 px-1.5 py-0.5 text-[10px] font-medium text-accent"
+                      >
+                        {MOBILE_ACTIVE_SHORTCUT_ACTIONS.map((action) => (
+                          <ActionGlyph key={action} action={action} size={10} className="shrink-0 text-accent" />
+                        ))}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                <div className="ml-auto flex shrink-0 items-center gap-1.5">
+                  <span className="rounded-full bg-bg-panel px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
+                    {platform === 'desktop' ? 'Sonnet | Max' : 'Sonnet'}
+                  </span>
+                  <span className="h-3.5 w-3.5 rounded-full border-2 border-ink-faint/40" />
+                  {platform === 'mobile' && voiceEnabled && (
+                    <span
+                      data-composer-preview-voice="on"
+                      className="inline-flex h-5 w-5 items-center justify-center rounded-full text-ink-soft"
+                    >
+                      <Mic size={11.5} />
+                    </span>
+                  )}
+                  <span className="flex h-6 w-6 items-center justify-center rounded-full bg-accent text-white">
+                    <ArrowUp size={12} />
+                  </span>
+                </div>
               </div>
             </div>
-          );
-        })}
+          </div>
+
+          {platform === 'desktop' && (
+            <p className="text-[11px] leading-relaxed text-ink-faint">
+              {inlineOverflowCount > 0
+                ? t('composerSettingsPreviewTight', {
+                    total: zones.inline.length,
+                    collapsed: inlineOverflowCount,
+                  })
+                : t('composerSettingsPreviewFits')}
+            </p>
+          )}
+        </div>
       </SettingGroup>
 
       {platform === 'mobile' && (

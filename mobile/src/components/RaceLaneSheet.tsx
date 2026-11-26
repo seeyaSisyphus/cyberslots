@@ -40,10 +40,11 @@ import RaceInterventionDock from './RaceInterventionDock';
 import { RaceRoleElapsed } from './RaceRoleElapsed';
 import RaceSteerRail, { type MobileSendingSteerItem } from './RaceSteerRail';
 import { StopRoleButton } from './RaceStageReview';
-import { MOBILE_ROLE_KEYS, MOBILE_ROLE_SHORT_KEYS, mobileMemberDotStyle, mobileRoleDisplayText } from './RaceStatusPill';
+import { MOBILE_ROLE_KEYS, MOBILE_ROLE_SHORT_KEYS, mobileMemberDotStyle, mobileRoleDisplayText, mobileTerminalRoleDisplayText } from './RaceStatusPill';
 import { PlanetOrbit } from './PlanetOrbit';
 import { fmtTokens } from '@shared/format';
 import {
+  clampRaceInterventionMode,
   raceRoleSupportsNativeSteer,
   type RaceInterventionMode,
   type RacePendingSteer,
@@ -52,6 +53,7 @@ import {
   type RaceSteerableRole,
   type RaceSteeringDelivery,
 } from '@shared/race';
+import { useRaceInterventionController } from '@shared-ui/hooks/useRaceInterventionController';
 import type { EngineId, SteerCancelResult, UnifiedMessage } from '@shared/types';
 import type { RaceMemberStatus } from '@shared/raceMemberStatus';
 import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
@@ -94,6 +96,7 @@ export default function RaceLaneSheet({
   readOnly = false,
   reviewStage,
   anchorMessageId,
+  autoOpenIntervention = false,
   onClose,
   onTune,
 }: {
@@ -107,6 +110,8 @@ export default function RaceLaneSheet({
   reviewStage?: RaceStage;
   /** 修复回环轮次锚点消息 id：仅展示从该锚点到下一轮前的消息片段。 */
   anchorMessageId?: string;
+  /** §4.3A 从宿主锁定条跳转时自动展开底部补充指令输入框。 */
+  autoOpenIntervention?: boolean;
   onClose: () => void;
   /** 调整当前角色（引擎/模型/思考档）：打开 RaceTuneSheet 并预聚焦该角色。 */
   onTune?: (role: RaceRole) => void;
@@ -530,20 +535,10 @@ export default function RaceLaneSheet({
   const steerNative =
     (steerRole ? race?.roleViews?.[steerRole]?.steerNative : undefined) ??
     raceRoleSupportsNativeSteer(cfg?.engine as EngineId | undefined);
-  const [steerOpen, setSteerOpen] = useState(false);
-  const [steerMode, setSteerMode] = useState<RaceInterventionMode>(steerNative ? 'steer' : 'after_turn');
-  const [prevSteerNative, setPrevSteerNative] = useState(steerNative);
-  if (prevSteerNative !== steerNative) {
-    setPrevSteerNative(steerNative);
-    setSteerMode(steerNative ? 'steer' : 'after_turn');
-  }
-  const [steerText, setSteerText] = useState('');
   const [steerImages, setSteerImages] = useState<LocalImage[]>([]);
   /** 非图片文档草稿（PDF / Office / 文本 / 代码）：与图片同生命周期（换道/成功清空）。 */
   const [steerDocs, setSteerDocs] = useState<DraftDocument[]>([]);
-  const [steerSending, setSteerSending] = useState(false);
   const [sendingSteers, setSendingSteers] = useState<MobileSendingSteerItem[]>([]);
-  const [editingSteer, setEditingSteer] = useState<{ id: string; attachmentCount: number } | null>(null);
   const steerFileRef = useRef<HTMLInputElement>(null);
   /** 文档选择器（与图片选择器分离：accept 白名单不同，共用会互相污染）。 */
   const steerDocRef = useRef<HTMLInputElement>(null);
@@ -562,31 +557,16 @@ export default function RaceLaneSheet({
   const steerGenRef = useRef(0);
   useEffect(() => {
     steerGenRef.current += 1;
-    setSteerOpen(false);
-    setSteerText('');
     setSteerImages([]);
     setSteerDocs([]);
-    setSteerSending(false);
     setSendingSteers([]);
-    setEditingSteer(null);
-    setSteerMode(steerNative ? 'steer' : 'after_turn');
-  }, [raceId, role]); // eslint-disable-line react-hooks/exhaustive-deps
-  // 角色转停（冲线/失败/等待）立即收起输入器：不给已停的泳道留可发送的假入口。
-  useEffect(() => {
-    if (!canSteer) setSteerOpen(false);
-  }, [canSteer]);
+  }, [raceId, role]);
 
   const makeSteerId = (): string =>
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? `steer-${crypto.randomUUID()}`
       : `steer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 
-  const hasEditableSource = Boolean(
-    editingSteer && rolePendingSteers?.some((s) => s.id === editingSteer.id && s.status === 'returned'),
-  );
-  const hasKeptAttachments = Boolean(
-    hasEditableSource && (editingSteer?.attachmentCount ?? 0) > 0 && steerImages.length === 0 && steerDocs.length === 0,
-  );
   const persistedIds = new Set((rolePendingSteers ?? []).map((s) => s.id));
   const inFlightSendingCount = sendingSteers.filter((s) => !persistedIds.has(s.id)).length;
   const railSteerCount = (rolePendingSteers?.length ?? 0) + inFlightSendingCount;
@@ -667,69 +647,91 @@ export default function RaceLaneSheet({
     }
   };
 
-  /** 发送补充指令（文本/图片/文档至少其一）。支持实时 steer / 本轮后追加 / 打断并发送。 */
-  const submitSteer = async (): Promise<void> => {
-    const text = steerText.trim();
-    const roleAtSend = steerRole;
-    if (!roleAtSend || !canSteer || steerSending) return;
-    if (!text && steerImages.length === 0 && steerDocs.length === 0 && !hasKeptAttachments) return;
-    // 图片配额判据走共享 imageDraftIssue（张数/体积/未编码完成），额度按本角色引擎 —— 超限保留草稿。
-    const issue = imageDraftIssue(steerImages, undefined, { limit: steerImageLimit, byteLimit: MOBILE_IMAGE_BASE64_MAX });
-    if (issue) {
-      showToast(
-        issue === 'processing'
-          ? t('raceFireImageProcessing')
-          : issue === 'count'
-            ? locale === 'zh'
-              ? `图片最多 ${steerImageLimit} 张`
-              : `Max ${steerImageLimit} images`
-            : locale === 'zh'
-              ? '图片总体积过大，请移除部分图片'
-              : 'Images are too large — remove some',
-      );
-      return;
-    }
-    // 文档判据走共享 documentDraftIssue（张数 → 处理中 → 类型 → 体积），与 race.steer
-    // 服务端口径同源（10 张 / 10MiB）—— 超限保留草稿、不发送；文案映射只走共享
-    // documentIssueText（契约 202：不留第二份四出口映射）。
-    const docIssue = documentDraftIssue(steerDocs);
-    if (docIssue) {
-      showToast(documentIssueText(docIssue));
-      return;
-    }
-    // 图片 + 文档合计整帧预算（分桶各自通过仍可能合计超限）。
-    if (attachmentTotalIssue(steerImages, steerDocs)) {
-      showToast(t('attachmentTooLarge'));
-      return;
-    }
-    const replaceId = hasEditableSource ? editingSteer!.id : undefined;
-    const attachmentCount =
-      steerImages.length + steerDocs.length || (hasKeptAttachments ? editingSteer!.attachmentCount : 0);
-    setSteerSending(true);
-    try {
+  const [replacingIdForSummary, setReplacingIdForSummary] = useState<string | null>(null);
+  const editableSource = useMemo(
+    () =>
+      replacingIdForSummary
+        ? rolePendingSteers?.find((s) => s.id === replacingIdForSummary && s.status === 'returned')
+        : undefined,
+    [replacingIdForSummary, rolePendingSteers],
+  );
+  const attachmentSummary = useMemo(
+    () => ({
+      imageCount: steerImages.length,
+      docCount: steerDocs.length,
+      keptCount:
+        editableSource && steerImages.length === 0 && steerDocs.length === 0
+          ? editableSource.attachmentCount
+          : 0,
+    }),
+    [steerImages.length, steerDocs.length, editableSource],
+  );
+
+  const intervention = useRaceInterventionController({
+    steerNative,
+    steerable: canSteer,
+    resetKey: `${raceId}:${role ?? ''}`,
+    attachments: attachmentSummary,
+    onSubmit: async (payload) => {
+      const roleAtSend = steerRole;
+      if (!roleAtSend || !canSteer) return false;
+      // 图片配额判据走共享 imageDraftIssue（张数/体积/未编码完成），额度按本角色引擎 —— 超限保留草稿。
+      const issue = imageDraftIssue(steerImages, undefined, { limit: steerImageLimit, byteLimit: MOBILE_IMAGE_BASE64_MAX });
+      if (issue) {
+        showToast(
+          issue === 'processing'
+            ? t('raceFireImageProcessing')
+            : issue === 'count'
+              ? locale === 'zh'
+                ? `图片最多 ${steerImageLimit} 张`
+                : `Max ${steerImageLimit} images`
+              : locale === 'zh'
+                ? '图片总体积过大，请移除部分图片'
+                : 'Images are too large — remove some',
+        );
+        return false;
+      }
+      // 文档判据走共享 documentDraftIssue（张数 → 处理中 → 类型 → 体积），与 race.steer
+      // 服务端口径同源（10 张 / 10MiB）—— 超限保留草稿、不发送；文案映射只走共享
+      // documentIssueText（契约 202：不留第二份四出口映射）。
+      const docIssue = documentDraftIssue(steerDocs);
+      if (docIssue) {
+        showToast(documentIssueText(docIssue));
+        return false;
+      }
+      // 图片 + 文档合计整帧预算（分桶各自通过仍可能合计超限）。
+      if (attachmentTotalIssue(steerImages, steerDocs)) {
+        showToast(t('attachmentTooLarge'));
+        return false;
+      }
+      const replaceId =
+        payload.replaceSteerId &&
+        rolePendingSteers?.some((s) => s.id === payload.replaceSteerId && s.status === 'returned')
+          ? payload.replaceSteerId
+          : undefined;
       const ok = await dispatchSteerRpc({
-        text,
+        text: payload.text,
         roleAtSend,
-        mode: steerMode,
+        mode: payload.mode,
         imagesPayload: steerImages.length
           ? steerImages.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 }))
           : undefined,
         attachmentsPayload: steerDocs.length ? draftDocumentsToPayload(steerDocs) : undefined,
         timeoutItems: [...steerImages, ...steerDocs],
         fromSteerId: replaceId,
-        attachmentCount,
+        attachmentCount: payload.attachmentCount,
       });
       if (ok) {
-        setSteerText('');
         setSteerImages([]);
         setSteerDocs([]);
-        setEditingSteer(null);
-        setSteerOpen(false);
+        setReplacingIdForSummary(null);
       }
-    } finally {
-      setSteerSending(false);
-    }
-  };
+      return ok;
+    },
+  });
+  useEffect(() => {
+    setReplacingIdForSummary(intervention.replacingSteerId);
+  }, [intervention.replacingSteerId]);
 
   const handleCancelSteer = async (steerId: string): Promise<SteerCancelResult> => {
     if (!steerRole) return 'unknown';
@@ -773,14 +775,7 @@ export default function RaceLaneSheet({
 
   const handleResendSteer = async (item: RacePendingSteer): Promise<void> => {
     if (!steerRole || !canSteer) return;
-    const mode: RaceInterventionMode =
-      item.mode === 'after_turn'
-        ? 'after_turn'
-        : item.mode === 'interrupt' && !steerNative
-          ? 'interrupt'
-          : steerNative
-            ? 'steer'
-            : 'after_turn';
+    const mode = clampRaceInterventionMode(item.mode, steerNative);
     await dispatchSteerRpc({
       text: item.text,
       roleAtSend: steerRole,
@@ -793,19 +788,21 @@ export default function RaceLaneSheet({
 
   const handleEditSteer = (item: RacePendingSteer): void => {
     if (!canSteer) return;
-    setSteerText(item.text);
     setSteerImages([]);
     setSteerDocs([]);
-    setEditingSteer({ id: item.id, attachmentCount: item.attachmentCount });
-    if (item.mode === 'after_turn') setSteerMode('after_turn');
-    else if (item.mode === 'interrupt' && !steerNative) setSteerMode('interrupt');
-    else setSteerMode(steerNative ? 'steer' : 'after_turn');
-    setSteerOpen(true);
+    setReplacingIdForSummary(item.id);
+    intervention.beginEdit(item);
   };
 
   useBackIntercept(!!role, onClose, { modal: 'race-lane' });
   useBackIntercept(approvalOpen, () => setApprovalOpen(false), { modal: 'race-lane-approval' });
-  useBackIntercept(steerOpen, () => setSteerOpen(false), { modal: 'race-lane-steer' });
+  useBackIntercept(intervention.open, () => intervention.setOpen(false), { modal: 'race-lane-steer' });
+  useEffect(() => {
+    if (role && autoOpenIntervention && canSteer) {
+      intervention.setOpen(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [role, autoOpenIntervention, canSteer]);
 
   const awaiting = laneApprovals.length > 0;
   // 身份必须稳定：每次渲染新建 ctx 会让 RenderItemNode 的 memo 全部失效（契约 315）。
@@ -831,6 +828,7 @@ export default function RaceLaneSheet({
     [cfg?.engine, cfg?.modelId, showToast, state, awaiting, t],
   );
 
+  const terminalState = !reviewStage && race?.stage === 'done' ? view?.terminalRoleState : undefined;
   const displayStage = reviewStage ? (state === 'finished' ? 'done' : reviewStage) : (race?.stage ?? 'config');
   const displayStatus =
     shownRole && race
@@ -841,8 +839,15 @@ export default function RaceLaneSheet({
           status: state,
         })
       : state;
-  const stateText = mobileRoleDisplayText(t, displayStatus);
-  const stateColor = state === 'running' ? 'var(--accent)' : state === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)';
+  const stateText = terminalState
+    ? mobileTerminalRoleDisplayText(t, terminalState)
+    : mobileRoleDisplayText(t, displayStatus);
+  const stateColor =
+    state === 'running'
+      ? 'var(--accent)'
+      : terminalState === 'stopped' || (!terminalState && state === 'stopped')
+        ? 'var(--warn)'
+        : 'var(--ink-faint)';
   // 模型位走 engineRoleModelLabel：claude 别名槽位被网关转接时显示真实模型名
   // （裸 sonnet 会被误读成「跑的就是 Sonnet」）。
   const modelText = cfg ? engineRoleModelLabel(cfg.engine, cfg.modelId, race?.modelLabels, locale, { short: true }) : '';
@@ -895,12 +900,12 @@ export default function RaceLaneSheet({
               {canSteer && (
                 <button
                   type="button"
-                  onClick={() => setSteerOpen((v) => !v)}
+                  onClick={() => intervention.toggleOpen()}
                   className={`relative flex h-7 w-7 items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover ${
-                    steerOpen ? 'text-accent' : 'text-ink-faint active:text-ink'
+                    intervention.open ? 'text-accent' : 'text-ink-faint active:text-ink'
                   }`}
                   aria-label={t('raceLaneSteer')}
-                  aria-expanded={steerOpen}
+                  aria-expanded={intervention.open}
                 >
                   <MessageCircle size={15} />
                   {railSteerCount > 0 && (
@@ -1090,18 +1095,20 @@ export default function RaceLaneSheet({
         )}
         {canSteer && (
           <RaceInterventionDock
-            open={steerOpen}
-            onOpenChange={setSteerOpen}
+            open={intervention.open}
+            onOpenChange={intervention.setOpen}
             steerNative={steerNative}
-            mode={steerMode}
-            onModeChange={setSteerMode}
-            text={steerText}
-            onTextChange={setSteerText}
+            options={intervention.options}
+            mode={intervention.mode}
+            onModeChange={intervention.setMode}
+            text={intervention.text}
+            onTextChange={intervention.setText}
             images={steerImages}
             docs={steerDocs}
-            hasKeptAttachments={hasKeptAttachments}
-            keptAttachmentCount={editingSteer?.attachmentCount ?? 0}
-            sending={steerSending}
+            hasKeptAttachments={intervention.attachmentSummary.hasKeptAttachments}
+            keptAttachmentCount={intervention.attachmentSummary.keptCount}
+            sending={intervention.sending}
+            canSubmit={intervention.canSubmit}
             touch={TOUCH}
             fileInputRef={steerFileRef}
             docInputRef={steerDocRef}
@@ -1123,7 +1130,7 @@ export default function RaceLaneSheet({
               })
             }
             onRemoveDoc={(key) => setSteerDocs((prev) => prev.filter((item) => item.key !== key))}
-            onSubmit={() => void submitSteer()}
+            onSubmit={() => void intervention.submit()}
           />
         )}
       </Sheet>

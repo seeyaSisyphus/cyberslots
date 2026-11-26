@@ -12,6 +12,7 @@
  * 注意：`quotaNotice` / `terminalFailure` 由调用方用 `antigravityQuotaNotice` /
  * `antigravityTerminalFailure` 先算好；本模块不读实例状态、不读文件、不发事件。
  */
+import { hasAntigravityQuotaReachedHeader } from '../../providers/antigravity/antigravityQuota';
 import { L } from '../../i18n';
 
 export interface PromptStopInput {
@@ -48,7 +49,7 @@ export function decidePromptStop(input: PromptStopInput): PromptStopDecision {
         return { kind: 'quota', notice: input.quotaNotice };
       }
       if (Boolean(input.terminalFailure)) return { kind: 'terminal' };
-      return /Individual quota reached/i.test(input.tail)
+      return hasAntigravityQuotaReachedHeader(input.tail)
         ? { kind: 'end', unrecognizedQuota: true }
         : { kind: 'end' };
     }

@@ -43,6 +43,12 @@ describe('classifyAntigravityTurnError', () => {
       DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
     );
     expect(official).toMatchObject({ code: 'antigravity-quota-exhausted', quotaExhausted: true });
+
+    const thirdParty = classifyAntigravityTurnError(
+      'RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s.',
+      DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+    );
+    expect(thirdParty).toMatchObject({ code: 'antigravity-quota-exhausted', quotaExhausted: true });
   });
 
   it('限流 429 归 transient', () => {

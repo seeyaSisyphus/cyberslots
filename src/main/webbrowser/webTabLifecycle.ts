@@ -38,6 +38,7 @@ export interface WebTabLifecycleHost {
   ensureDebugger: (g: WebGroup, tab: WebTab) => Promise<Electron.Debugger>;
   captureFlags: (tab: WebTab) => CaptureFlags;
   applyRecordState: (g: WebGroup, tab: WebTab) => Promise<void>;
+  syncAnnotationListToTab?: (g: WebGroup, tab: WebTab) => Promise<void> | void;
   evalInLayer: (g: WebGroup, tab: WebTab, expr: string) => Promise<unknown>;
   resolveDomPick: (tab: WebTab, result: null) => void;
   sweepRecordCrops: (tab: WebTab | undefined) => void;
@@ -145,6 +146,9 @@ export function activateTabImpl(h: WebTabLifecycleHost, sessionId: string, tabId
   tab.debugWatch = g.debugWatchWanted;
   enforceTabLruImpl(h, g);
   if (tab.recording && tab.id === g.activeTabId) void h.applyRecordState(g, tab);
+  if (tab.id === g.activeTabId && !tab.dead && (g.annotations?.length || tab.isoContextId)) {
+    void h.syncAnnotationListToTab?.(g, tab);
+  }
   h.pushState(g);
   log.info('web.tab', 'tab activated', { sessionId, tabId: tab.id });
 }

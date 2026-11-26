@@ -137,11 +137,20 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(currentBadge?.parentElement?.querySelector('svg')).toBeTruthy();
     expect(container.textContent).not.toContain('新会话当前使用');
     expect(container.textContent).not.toContain('用于新会话');
-    // 账号池内直接展示双通道紧凑 5h/7d 剩余百分比（无进度条），文案精简为「已登录」与「重置倒计时见「用量」页」。
+    // 账号池内直接展示双通道紧凑 5h/7d 剩余百分比（无进度条）；槽位角标与完整邮箱合并首行，去掉「默认配置 / 独立配置目录 / 已登录」。
     expect(container.textContent).toContain('账号池管理');
     expect(container.textContent).toContain('重置倒计时见「用量」页');
-    expect(container.textContent).toContain('account1@example.com');
-    expect(container.textContent).toContain('账号 1 · 已登录');
+    const slot1Row = container.querySelector<HTMLElement>('[data-antigravity-slot="1"]')!;
+    const slot1Badge = slot1Row.querySelector('[data-antigravity-slot-badge="1"]');
+    expect(slot1Badge?.textContent).toBe('#1');
+    expect(slot1Badge?.parentElement?.textContent).toContain('account1@example.com');
+    const group = container.querySelector<HTMLElement>('[data-settings-group]')!;
+    expect(group.textContent).not.toContain('默认配置');
+    expect(group.textContent).not.toContain('独立配置目录');
+    expect(group.textContent).not.toContain('已登录');
+    const slot4Row = container.querySelector<HTMLElement>('[data-antigravity-slot="4"]')!;
+    expect(slot4Row.querySelector('[data-antigravity-slot-badge]')).toBeNull();
+    expect(slot4Row.textContent).toContain('账号受限，自动切号链已熔断');
     expect(container.querySelectorAll('[role="progressbar"]')).toHaveLength(0);
     expect(container.textContent).toContain('Gemini50%');
   });
@@ -192,6 +201,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     const dialog = document.body.querySelector('[role="dialog"]') as HTMLElement;
     expect(dialog).toBeTruthy();
     expect(dialog.textContent).toContain('正在启动 agy 并获取登录链接');
+    expect(dialog.textContent).not.toContain('独立配置目录');
     expect(dialog.querySelector('.brand-sparkle')).toBeTruthy();
 
     // 点遮罩不能关闭带输入框/交互态的登录弹窗
@@ -418,10 +428,13 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(container.textContent).toContain('当前系统下 agy 共用系统凭据');
     expect(container.textContent).toContain('win@example.com');
     expect(container.textContent).not.toContain('账号池管理');
-    expect(container.textContent).not.toContain('账号 1');
-    expect(container.textContent).not.toContain('账号 2');
-    expect(container.textContent).not.toContain('账号 3');
-    expect(container.textContent).not.toContain('账号 4');
+    expect(container.textContent).not.toContain('默认配置');
+    expect(container.textContent).not.toContain('已登录');
+    expect(container.querySelectorAll('[data-antigravity-slot-badge]')).toHaveLength(0);
+    expect(container.textContent).not.toContain('#1');
+    expect(container.textContent).not.toContain('#2');
+    expect(container.textContent).not.toContain('#3');
+    expect(container.textContent).not.toContain('#4');
     expect(container.textContent).not.toContain('未验证的独立账号');
     expect(container.textContent).not.toContain('切换');
     expect(container.textContent).not.toContain('当前使用');
@@ -503,7 +516,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
 
     await click(container, '添加槽位');
     expect(api.antigravityAccountAdd).toHaveBeenCalledTimes(1);
-    expect(container.textContent).toContain('账号 8');
+    expect(container.textContent).toContain('#8');
     const newRow = container.querySelector<HTMLElement>('[data-antigravity-slot="8"]')!;
     expect(newRow.className).toContain('search-flash');
     vi.spyOn(newRow, 'getBoundingClientRect').mockReturnValue({
@@ -661,7 +674,8 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     await flush();
 
     expect(container.textContent).toContain('65%');
-    expect(container.textContent).toContain('参考 · 3h');
+    expect(container.querySelector('[data-antigravity-slot="1"] [data-account-stale]')?.textContent).toBe('参考 · 3h');
+    expect(container.querySelector('[data-antigravity-slot="1"]')?.textContent).not.toContain('已登录');
 
     const slotRefreshBtns = [...container.querySelectorAll<HTMLButtonElement>('button[aria-label="刷新此账号额度"]')];
     expect(slotRefreshBtns).toHaveLength(2);
@@ -713,6 +727,40 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
       await Promise.resolve();
     });
     expect(topBtn?.disabled).toBe(true);
+  });
+
+  it('error 态若仍保有 24h staleQuota，同时保留错误状态行与额度行参考时间', async () => {
+    const now = Date.now();
+    const staleAt = now - 4 * 3_600_000;
+    mockApi({
+      antigravityAccountsGet: vi.fn(async () => ({
+        activeSlot: 1,
+        queriedAt: staleAt,
+        multiAccountSupported: true,
+        accounts: [
+          {
+            slot: 6,
+            isolated: true,
+            configured: true,
+            status: 'error',
+            email: 'alice@example.com',
+            error: '额度接口超时',
+            staleQuota: {
+              queriedAt: staleAt,
+              windows: [{ channel: 'gemini', window: '5h', remainingFraction: 0.7 }],
+            },
+          },
+        ],
+      })),
+    });
+    const container = await mount();
+    await flush();
+
+    const row = container.querySelector<HTMLElement>('[data-antigravity-slot="6"]')!;
+    expect(row.querySelector('[data-antigravity-slot-badge="6"]')?.textContent).toBe('#6');
+    expect(row.textContent).toContain('alice@example.com');
+    expect(row.textContent).toContain('额度接口超时');
+    expect(row.querySelector('[data-account-stale]')?.textContent).toBe('参考 · 4h');
   });
 });
 

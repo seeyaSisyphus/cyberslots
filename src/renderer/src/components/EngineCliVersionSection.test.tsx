@@ -1609,6 +1609,10 @@ describe('EngineCliVersionSection：独立更新源（npm registry）按需弹�
     expect(dialog).not.toBeNull();
     expect(dialog!.textContent).toContain('设置 npm 更新源');
     expect(dialog!.textContent).toContain('跟随本机 npm 配置（https://nexus.corp.local）');
+    const currentLabel = [...dialog!.querySelectorAll('span')].find((el) => el.textContent === '当前生效');
+    expect(currentLabel?.parentElement?.className).toContain('items-baseline');
+    expect(currentLabel?.nextElementSibling?.className).not.toContain('font-mono');
+    expect(currentLabel?.nextElementSibling?.querySelector('.font-mono')?.textContent).toBe('https://nexus.corp.local');
 
     const input = inputOf();
     expect(input.placeholder).toContain('留空以跟随本机 npm 配置');

@@ -1,6 +1,6 @@
 /** 应用全局设置、MCP/Skill 注册扩展、桌面与远程配对设置类型。 */
 
-import type { RaceAdoptStrategy, RacePreJudgeMode } from '../race';
+import type { RaceAdoptStrategy, RaceMaxRepairRounds, RacePreJudgeMode } from '../race';
 import type { STTSettings } from '../stt';
 import type { WebBrowserSettings } from '../webBrowser';
 import type { XAgentSettings } from '../xagent';
@@ -184,6 +184,7 @@ export interface RaceSettings {
   enableRacerC: boolean;
   defaultPreJudgeMode: RacePreJudgeMode;
   defaultDesignateStrategy?: RaceAdoptStrategy;
+  defaultMaxRepairRounds?: RaceMaxRepairRounds;
   roles: Record<string, RaceRoleDefaultSetting>;
   worktreeIsolation: boolean;
   diffReview: boolean;

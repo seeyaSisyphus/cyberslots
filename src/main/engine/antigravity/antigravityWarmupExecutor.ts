@@ -21,7 +21,10 @@ import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { detectTransientAuthNetworkError } from '../../providers/antigravity/accountCliLog';
 import type { AntigravityAccountEnvironment } from '../../providers/antigravity/accountEnvironment';
-import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from '../../providers/antigravity/antigravityQuota';
+import {
+  DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+  hasAntigravityQuotaReachedHeader,
+} from '../../providers/antigravity/antigravityQuota';
 import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
 import {
   createAntigravityAcpProcess,
@@ -29,8 +32,8 @@ import {
   type AntigravityAcpProcessOptions,
 } from './AntigravityAcpProcess';
 import {
-  getAntigravityCatalog,
   rememberAntigravityCatalog,
+  rememberAntigravityCatalogTier,
   setAntigravityCatalogAuthority,
 } from './antigravityCatalog';
 import {
@@ -232,7 +235,8 @@ function classifyWarmupError(
     !restricted &&
     Boolean(
       classifier.quotaNotice(rawMessage) ||
-      /resource_exhausted|resource has been exhausted|individual quota reached|quota exceeded|usage limit|\b429\b/i.test(
+      hasAntigravityQuotaReachedHeader(rawMessage) ||
+      /resource_exhausted|resource has been exhausted|quota exceeded|usage limit|\b429\b/i.test(
         rawMessage,
       ),
     );
@@ -438,14 +442,15 @@ export async function runAntigravityWarmupBatch(
     );
 
     const extracted = extractAntigravityCatalogFromSession(session);
-    if (
-      !(aborted || options.signal?.aborted || timedOut) &&
-      extracted.hasVariantMatrix &&
-      extracted.models.length > 0 &&
-      !getAntigravityCatalog(options.account.catalogKey, initVersion)
-    ) {
-      if (options.account.slot === 1) setAntigravityCatalogAuthority(options.account.catalogKey);
-      rememberAntigravityCatalog(extracted.models, options.account.catalogKey, initVersion);
+    if (!(aborted || options.signal?.aborted || timedOut)) {
+      if (extracted.hasVariantMatrix && extracted.models.length > 0) {
+        if (options.account.slot === 1) setAntigravityCatalogAuthority(options.account.catalogKey);
+        rememberAntigravityCatalog(extracted.models, options.account.catalogKey, initVersion, extracted.tier, {
+          skipIfUnchanged: true,
+        });
+      } else if (extracted.tier) {
+        rememberAntigravityCatalogTier(options.account.catalogKey, extracted.tier);
+      }
     }
 
     let currentConfigs = Array.isArray(session.configOptions) ? session.configOptions : [];

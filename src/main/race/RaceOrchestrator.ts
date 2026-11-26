@@ -21,44 +21,54 @@ import type {
   RaceAdoptStrategy,
   RaceArtifacts,
   RaceAuditResult,
+  RaceBuilderRevertResult,
   RaceCreateRequest,
   RaceEvent,
+  RaceFinalizeOptions,
   RaceGroup,
   RaceOutcome,
   RacePendingSteer,
   RacePendingSteerReturnReason,
+  RaceReopenOptions,
   RaceRepairDecision,
   RaceRepairRound,
   RaceRole,
   RaceRoleConfig,
   RaceSendSteeringOptions,
+  RaceSetPreJudgeModeOptions,
   RaceStage,
   RaceSteerableRole,
   RaceSteeringDelivery,
+  RaceUpdateRoleOptions,
   RaceWorkStage,
   RacerRole,
 } from '@shared/race';
-import { RACE_ROLES, RACER_ROLES, raceOutcome, readOnlyMode, resolveRoleMode } from '@shared/race';
+import { DEFAULT_MAX_REPAIR_ROUNDS, RACE_ROLES, RACER_ROLES, raceHasPendingRevision, raceOutcome, readOnlyMode, resolveRoleMode } from '@shared/race';
 import {
   applyRaceTransition,
   createInitialRaceRuntimeState,
+  isRaceResumingActive,
   raceCommandAllowed,
   type RaceRuntimeState,
   type RaceTransition,
   type RaceTransitionResult,
 } from '@shared/raceReducer';
 import { log } from '../log/logger';
-import { isNotDeliveredError, RaceControlError } from './raceChainError';
+import { isNotDeliveredError, isSupersededError, RaceControlError } from './raceChainError';
 import { RoleTurnRunner, type RoleTurnLiveState } from './RoleTurnRunner';
 import {
+  activeStageRolesOf,
   applyRaceCancelSteering,
   applyRaceDismissSteering,
   applyRaceRetryRacer,
   applyRaceSendSteering,
+  applyRaceStopRole,
   applyRaceUpdateRole,
-  clipTailText,
+  currentRacerRetryToken,
   handleRaceChainFailure,
+  isCurrentRacerRetryToken,
   normalizeRaceCreateRoles,
+  roleSessionLostError,
   type RaceRoleSupportHost,
 } from './raceRoleSupport';
 import {
@@ -68,23 +78,35 @@ import {
   continueBuildPrompt,
   finalPlanProblems,
   followUpTurnPrompt,
-  judgeFusePrompt,
-  judgePlanFixPrompt,
-  judgeRevisePrompt,
   parseAuditVerdict,
-  parsePreJudgeRecommendation,
   parseRepairDecision,
   planPrompt,
-  preJudgePrompt,
   rebuttalPrompt,
-  repairPrompt,
   roleSessionTitle,
   taskWithRaceContext,
   withGuard,
-  type BuilderHandoffContext,
 } from './racePrompts';
 import { RaceStatsTracker } from './raceStatsTracker';
 import { L } from '../i18n';
+import {
+  ensureRacePreJudgeSession,
+  runRaceFuse,
+  runRaceJudging,
+  runRacePreJudge,
+  runRaceRevise,
+  type RaceJudgingSupportHost,
+} from './raceJudgingSupport';
+import {
+  applyRaceReopen,
+  applyRaceSetPreJudgeMode,
+  builderChangesDigest,
+  collectBuilderHandoffContext,
+  hasSameCwdWriteConflict,
+  openRepairRoundForResume,
+  prepareRepairTurnPrompt,
+  type RaceReopenSupportHost,
+  validateRaceCreatePreconditions,
+} from './raceReopenSupport';
 
 /** Session spawn spec handed to the host. */
 export interface RaceSpawnSpec {
@@ -149,6 +171,8 @@ export interface RaceSessionHost {
   changesDigest(sessionId: string): Promise<string>;
   /** Aggregated textual digest across multiple builder sessions (when builder was swapped mid-race). */
   changesDigestMany?(sessionIds: readonly string[]): Promise<string>;
+  /** Revert changes across prior builder sessions when swapping builder with clean rollback (§4.2). */
+  revertBuilderSessions?(hostSessionId: string | undefined, sessionIds: readonly string[], root: string): Promise<RaceBuilderRevertResult>;
   /** Subscribe to one turn completion on a session; returns unsubscribe.
    *  usage 为本次交卷所含全部内部回合的 token 用量累计（可缺省，cachedInputTokens
    *  为其中命中 provider 缓存的上行子集）；quotaExhausted 标记本次失败是否
@@ -164,7 +188,7 @@ export interface RaceSessionHost {
 /** Transient per-race artifacts — superseded: 产物现在直接落在
  *  RaceGroup.artifacts（持久化 + race.artifacts 事件推送裁判预览）。 */
 
-const DEFAULT_MAX_REPAIR = 5;
+const DEFAULT_MAX_REPAIR = DEFAULT_MAX_REPAIR_ROUNDS;
 
 export interface RaceClock {
   now(): number;
@@ -213,8 +237,12 @@ export class RaceOrchestrator {
   /** 角色回合生命周期统一持有者：收编在途等待、重试退避、后台挂起与计时窗关闭。 */
   readonly roleRunner: RoleTurnRunner;
   private readonly roleHost: RaceRoleSupportHost;
+  private readonly reopenHost: RaceReopenSupportHost;
+  private readonly judgingHost: RaceJudgingSupportHost;
   /** 正在等待「打断并原地带着新指令续跑」的角色槽位（`${raceId}:${role}` → sessionId）。 */
   private readonly interruptTakeovers = new Map<string, string>();
+  /** 在途建会话 single-flight 去重表（`${raceId}:${role}:${engine}:${modelId}:${preset}` → Promise<sessionId>），防并发双 spawn 泄漏孤儿会话。 */
+  private readonly inflightSpawns = new Map<string, Promise<string>>();
   private readonly clock?: RaceClock;
   private readonly nextId: () => string;
   private readonly emptyTextRetryDelayMs: number;
@@ -236,6 +264,7 @@ export class RaceOrchestrator {
     this.retryBackoffBaseMs = retryBackoffBaseMs;
     for (const g of persisted ?? []) {
       delete g.preparingRoles;
+      delete g.revertingBuilder;
       this.groups.set(g.id, g);
       this.runtimes.set(g.id, createInitialRaceRuntimeState(g));
     }
@@ -291,11 +320,12 @@ export class RaceOrchestrator {
       commitTransition: (g, t, opts) => this.commitTransition(g, t, opts),
       runtimeOf: (id) => this.runtimeOf(id),
       isRoleSessionBusy: (sid) => this.isRoleSessionBusy(sid),
+      isRoleSpawning: (raceId, role) => this.isRoleSpawning(raceId, role),
       setRolePreparing: (g, r, active) => this.setRolePreparing(g, r, active),
       ensureRole: (g, role) => this.ensureRole(g, role),
       racerStagePrompt: (g, r) => this.racerStagePrompt(g, r),
-      runRacerTurn: (g, role, sessionId, key, prompt, attachments) =>
-        this.runRacerTurn(g, role, sessionId, key, prompt, attachments),
+      runRacerTurn: (g, role, sessionId, key, prompt, attachments, expectedGen) =>
+        this.runRacerTurn(g, role, sessionId, key, prompt, attachments, expectedGen),
       advanceIfChainDead: (g) => this.advanceIfChainDead(g),
       safe: (raceId, fn, lane) => this.safe(raceId, fn, lane),
       runFuse: (g) => this.runFuse(g),
@@ -304,6 +334,9 @@ export class RaceOrchestrator {
       resume: (raceId, opts) => this.resume(raceId, opts),
       requestInterruptTakeover: (raceId, role, sessionId) => {
         this.interruptTakeovers.set(`${raceId}:${role}`, sessionId);
+      },
+      clearInterruptTakeover: (raceId, role) => {
+        this.interruptTakeovers.delete(`${raceId}:${role}`);
       },
       hasQueuedAfterTurn: (raceId, role, sessionId, steerId) => {
         const list = this.runtimeOf(raceId).pendingSteers[role];
@@ -315,6 +348,42 @@ export class RaceOrchestrator {
             (!steerId || it.id === steerId),
         );
       },
+    };
+    this.reopenHost = {
+      groups: this.groups,
+      host: this.host,
+      roleRunner: this.roleRunner,
+      runtimeOf: (id) => this.runtimeOf(id),
+      isRoleSessionBusy: (sid) => this.isRoleSessionBusy(sid),
+      clearInterrupted: (g, emitStage, persist) => this.clearInterrupted(g, emitStage, persist),
+      commitTransition: (g, t, opts) => this.commitTransition(g, t, opts),
+      adoptStrategy: (raceId, strategy, comment) => this.adoptStrategy(raceId, strategy, comment),
+      resume: (raceId, opts) => this.resume(raceId, opts),
+      safe: (raceId, fn) => this.safe(raceId, fn),
+      runPreJudge: (g) => this.runPreJudge(g),
+      runRepair: (g, trigger) => this.runRepair(g, trigger),
+      runAuditing: (g) => this.runAuditing(g),
+    };
+    this.judgingHost = {
+      host: this.host,
+      generationOf: (id) => this.generationOf(id),
+      stale: (g, gen) => this.stale(g, gen),
+      setStage: (g, stage) => this.setStage(g, stage),
+      setRolePreparing: (g, role, active) => this.setRolePreparing(g, role, active),
+      isRoleSessionBusy: (sid) => this.isRoleSessionBusy(sid),
+      ensureRole: (g, role) => this.ensureRole(g, role),
+      spawnSingleFlight: (spawnKey, spec) => this.spawnRoleSingleFlight(spawnKey, spec),
+      adoptStrategy: (raceId, strategy, comment) => this.adoptStrategy(raceId, strategy, comment),
+      finalize: (raceId) => this.finalize(raceId),
+      hasSameCwdWriteConflict: (g) => hasSameCwdWriteConflict(this.groups, g.id, g.cwd),
+      racersOf: (g) => this.racersOf(g),
+      racerLetter: (r) => this.racerLetter(r),
+      planKeyOf: (r) => this.planKeyOf(r),
+      rebutKeyOf: (r) => this.rebutKeyOf(r),
+      needsGuard: (role, cfg) => this.needsGuard(role, cfg),
+      commitTransition: (g, t, opts) => this.commitTransition(g, t, opts),
+      runTurnWithRetry: (g, role, sessionId, text, cfg, retryText) =>
+        this.runTurnWithRetry(g, role, sessionId, text, cfg, retryText),
     };
     // 持久化的 stageAt 属于上一进程的计时窗，重启后本进程没有在飞回合 → 一律清空
     // （口径：只算 AI 跑的时间，停机与人工处理时段都不计）。理由详见 tracker.resetAll。
@@ -417,6 +486,7 @@ export class RaceOrchestrator {
 
   /** Start a new race: create the record and kick off planning. */
   create(req: RaceCreateRequest): RaceGroup {
+    validateRaceCreatePreconditions(this.groups, req);
     const now = this.nowMs();
     const g: RaceGroup = {
       id: req.id ?? this.nextId(),
@@ -461,79 +531,22 @@ export class RaceOrchestrator {
   /** 用户选定采纳策略（4 选 1 + 可选评语）→ 裁判据此产出最终方案 v1。 */
   adoptStrategy(raceId: string, strategy: RaceAdoptStrategy, comment?: string): void {
     const g = this.groups.get(raceId);
-    const hadBanner = Boolean(g?.interrupted || g?.error);
-    if (!g || !this.commitTransition(g, { type: 'adopt.set', strategy, comment }).changed) return;
-    if (hadBanner) this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
+    if (!g || !raceCommandAllowed(g, { type: 'adopt' }).ok) return;
+    const hadBanner = Boolean(g.interrupted || g.error);
+    const preJudgeId = g.sessions.preJudge;
+    if (!g.preJudgeRecommendation && preJudgeId && this.isRoleSessionBusy(preJudgeId)) {
+      this.roleRunner.abortRoleTurn(raceId, 'preJudge', 'retire-session');
+    } else if (preJudgeId || g.preparingRoles?.includes('preJudge')) {
+      this.roleRunner.abortRoleTurn(raceId, 'preJudge', 'supersede', { cancelIfIdle: false });
+    }
+    if (!this.commitTransition(g, { type: 'adopt.set', strategy, comment }).changed) return;
     void this.safe(raceId, () => this.runFuse(g));
+    if (hadBanner && g.stage === 'judging') this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
   }
 
   /** 裁判按已定策略出方案（adoptStrategy 与重启恢复共用）。 */
-  private async runFuse(g: RaceGroup): Promise<void> {
-    const adopt = g.adopt;
-    if (!adopt) return;
-    const myGen = this.generationOf(g.id);
-    const judgeId = await this.ensureRole(g, 'judge');
-    const cfg = g.roles.judge;
-    const art = g.artifacts ?? {};
-    let plan = await this.runTurnWithRetry(
-      g,
-      'judge',
-      judgeId,
-      withGuard(
-        judgeFusePrompt(
-          taskWithRaceContext(g),
-          this.racersOf(g).map((r) => ({
-            label: this.racerLetter(r),
-            plan: art[this.planKeyOf(r)] ?? '',
-            rebuttal: art[this.rebutKeyOf(r)] ?? '',
-          })),
-          adopt.strategy,
-          adopt.comment,
-          (g.eliminated ?? []).map((r) => this.racerLetter(r)),
-        ),
-        this.needsGuard('judge', cfg),
-      ),
-      cfg,
-      continuePrompt(),
-    );
-    // 完整性门槛：裁判把方案写成「状态声明/占位符」（如只写"已完成"或
-    // 指向外部审批）时，自动重出一次；仍不合格则停等人工，不进 building。
-    const problems = finalPlanProblems(plan);
-    if (problems.length) {
-      const retried = await this.runTurnWithRetry(
-        g,
-        'judge',
-        judgeId,
-        withGuard(judgePlanFixPrompt(plan, problems), this.needsGuard('judge', cfg)),
-        cfg,
-        continuePrompt(),
-      );
-      const stillProblems = finalPlanProblems(retried);
-      if (stillProblems.length) {
-        log.warn('race', 'judge produced non-auditable final plan', { raceId: g.id, problems: stillProblems });
-        this.commitTransition(
-          g,
-          {
-            type: 'error.set',
-            role: 'judge',
-            message: L(
-              `裁判产出的最终方案不可审计：${stillProblems.join('；')}。已停在裁判环节，请重跑裁判或提供方案原文。`,
-              `Judge final plan is not auditable: ${stillProblems.join('; ')}. Stopped at judging; rerun the judge or provide the plan text.`,
-            ),
-          },
-          { generation: myGen },
-        );
-        return;
-      }
-      plan = retried;
-    }
-    const res = this.commitTransition(g, { type: 'finalPlan.set', plan }, { generation: myGen });
-    if (!res.changed) return;
-    // 全自动 / 指定选手模式：跳过批注定稿，直接进 builder（审计兜底）。
-    if (g.preJudgeMode === 'auto' || g.preJudgeMode === 'designate') {
-      this.host.emit(g.id, { type: 'race.autoFinalized', version: g.finalPlanVersion });
-      this.finalize(g.id);
-    }
+  private runFuse(g: RaceGroup): Promise<void> {
+    return runRaceFuse(this.judgingHost, g);
   }
 
   /** 让裁判按既定采纳策略重新出方案（换裁判引擎后手动重跑）：叫停
@@ -549,51 +562,29 @@ export class RaceOrchestrator {
     }
     const hadBanner = Boolean(g.interrupted || g.error);
     this.commitTransition(g, { type: 'finalPlan.invalidateForRerun' }, { forceTouch: true });
-    if (hadBanner) this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
     void this.safe(g.id, () => this.runFuse(g));
+    if (hadBanner && g.stage === 'judging') this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
   }
 
   /** Judge revision loop: apply a user annotation and re-fuse. */
   reviseJudge(raceId: string, annotation: string): void {
     const g = this.groups.get(raceId);
-    const hadBanner = Boolean(g?.interrupted || g?.error);
-    if (!g || !this.commitTransition(g, { type: 'annotation.push', annotation }).changed) return;
-    if (hadBanner) this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
+    if (!g || !raceCommandAllowed(g, { type: 'revise' }).ok) return;
+    const hadBanner = Boolean(g.interrupted || g.error);
+    const judgeId = g.sessions.judge;
+    if (judgeId && this.isRoleSessionBusy(judgeId)) {
+      this.roleRunner.abortRoleTurn(raceId, 'judge', 'retire-session');
+    } else if (judgeId || g.preparingRoles?.includes('judge')) {
+      this.roleRunner.abortRoleTurn(raceId, 'judge', 'supersede', { cancelIfIdle: false });
+    }
+    if (!this.commitTransition(g, { type: 'annotation.push', annotation }).changed) return;
     void this.safe(raceId, () => this.runRevise(g, annotation));
+    if (hadBanner && g.stage === 'judging') this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
   }
 
   /** 按批注修订方案（reviseJudge 与重启恢复共用）。 */
-  private async runRevise(g: RaceGroup, annotation: string): Promise<void> {
-    const myGen = this.generationOf(g.id);
-    const judgeId = await this.ensureRole(g, 'judge');
-    const cfg = g.roles.judge;
-    const plan = await this.runTurnWithRetry(
-      g,
-      'judge',
-      judgeId,
-      withGuard(judgeRevisePrompt(g.finalPlan ?? '', annotation), this.needsGuard('judge', cfg)),
-      cfg,
-      continuePrompt(),
-    );
-    // 修订后仍须可审计；不合格时保留上一版，不让坏方案覆盖好方案。
-    const problems = finalPlanProblems(plan);
-    if (problems.length) {
-      log.warn('race', 'judge revision not auditable, keeping previous plan', { raceId: g.id, problems });
-      this.commitTransition(
-        g,
-        {
-          type: 'error.set',
-          role: 'judge',
-          message: L(
-            `裁判修订后的最终方案不可审计：${problems.join('；')}。已保留上一版，请重跑裁判或再次批注。`,
-            `Revised final plan is not auditable: ${problems.join('; ')}. Previous version kept; rerun the judge or annotate again.`,
-          ),
-        },
-        { generation: myGen },
-      );
-      return;
-    }
-    this.commitTransition(g, { type: 'finalPlan.set', plan }, { generation: myGen });
+  private runRevise(g: RaceGroup, annotation: string): Promise<void> {
+    return runRaceRevise(this.judgingHost, g, annotation);
   }
 
   /** ④a 反悔：撤回采纳决策（仅裁判尚未出方案时）—— 叫停裁判进行中
@@ -602,15 +593,17 @@ export class RaceOrchestrator {
   revokeAdopt(raceId: string): void {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'revokeAdopt' }).ok) return;
-    if (g.sessions.judge) {
-      // 先同步唤醒（superseded 静默路径），后到的 cancelled 事件无人监听 → 不会误弹错误横幅。
-      this.roleRunner.abortRoleTurn(raceId, 'judge', 'supersede');
+    const judgeId = g.sessions.judge;
+    if (judgeId) {
+      // 在飞裁判会话改用 retire-session 解绑，避免立即重选策略时复用尚未取消完的旧会话撞 AUTOMATED_PROMPT_BLOCKED。
+      const busy = this.isRoleSessionBusy(judgeId);
+      this.roleRunner.abortRoleTurn(raceId, 'judge', busy ? 'retire-session' : 'supersede', busy ? undefined : { cancelIfIdle: false });
     }
     this.commitTransition(g, { type: 'adopt.revoke' });
   }
 
   /** User approved the final plan → hand off to the Builder. */
-  finalize(raceId: string): void {
+  finalize(raceId: string, opts: RaceFinalizeOptions = {}): void {
     const g = this.groups.get(raceId);
     if (!g || !raceCommandAllowed(g, { type: 'finalize' }).ok) return;
     // 入口再拦一次：防旧数据/被篡改的 race 携带占位方案直接进实施。
@@ -626,15 +619,32 @@ export class RaceOrchestrator {
       });
       return;
     }
+    if (!opts?.forceConcurrentWrite && hasSameCwdWriteConflict(this.groups, g.id, g.cwd)) {
+      throw new Error('race_cwd_write_conflict');
+    }
+    if (g.sessions.judge || g.preparingRoles?.includes('judge')) {
+      this.roleRunner.abortRoleTurn(raceId, 'judge', 'supersede', { cancelIfIdle: false });
+    }
+    this.commitTransition(g, { type: 'runtime.bumpGeneration' }, { persist: false, emit: false });
     // 同步先切阶段：堵住双击/重复 IPC 导致的 Builder 双发 prompt。
     this.setStage(g, 'building');
     void this.safe(raceId, () => this.runBuilding(g));
   }
 
+  /** §4.1b：从「修复预算耗尽未交付 (undelivered)」显式追加轮数重进 repairing。 */
+  reopen(raceId: string, opts?: RaceReopenOptions): void {
+    applyRaceReopen(this.reopenHost, raceId, opts);
+  }
+
+  /** §4.3C：赛中切换 AI 初审模式。 */
+  setPreJudgeMode(raceId: string, opts: RaceSetPreJudgeModeOptions): void {
+    applyRaceSetPreJudgeMode(this.reopenHost, raceId, opts);
+  }
+
   /** 重试前调整角色配置（选手 A/B/C、初审、裁判、执行者、审计）；引擎/模型变更时
    *  弃用旧会话（保留为普通会话），重跑阶段时以新配置重建。 */
-  updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
-    applyRaceUpdateRole(this.roleHost, raceId, role, cfg);
+  updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig, opts: RaceUpdateRoleOptions = {}): void {
+    applyRaceUpdateRole(this.roleHost, raceId, role, cfg, opts);
   }
 
   /** 单选手重试：只补跑该选手当前阶段回合（另一侧产物/进行中回合不受
@@ -656,9 +666,9 @@ export class RaceOrchestrator {
   private advanceIfChainDead(g: RaceGroup): void {
     if (this.runtimeOf(g.id).chainActive) return;
     if (g.stage === 'planning' && this.stageComplete(g, 'plan')) {
-      void this.runRebuttal(g);
+      void this.safe(g.id, () => this.runRebuttal(g));
     } else if (g.stage === 'rebuttal' && this.stageComplete(g, 'rebuttal')) {
-      void this.runJudging(g);
+      void this.safe(g.id, () => this.runJudging(g));
     }
   }
 
@@ -675,6 +685,9 @@ export class RaceOrchestrator {
       // 严格按 retire-session 顺序清理：叫停在飞/清等待 → 关计时窗 → 解绑旧会话引用。
       this.roleRunner.abortRoleTurn(g.id, r, 'retire-session');
     }
+    if (g.sessions.preJudge) {
+      this.roleRunner.abortRoleTurn(g.id, 'preJudge', 'retire-session');
+    }
     this.settleStageTimer(g);
     this.tracker.beginStage(g);
     if (!this.commitTransition(g, { type: 'planning.restart' }).changed) return;
@@ -686,28 +699,18 @@ export class RaceOrchestrator {
     return this.roleRunner.isSessionBusy(sessionId);
   }
 
-  /** 单角色停止：只中止该角色当前回合，**不终止整场赛马**（与 {@link cancel} 严格区分）。
-   *
-   *  委托 {@link RoleTurnRunner.abortRoleTurn}（`'user-stop'` 模式）：空闲 `bg-drain` 时
-   *  仅摘挂起并结算 cancelled，绝不误发 `adapter.cancel`；若无 runner 在飞尝试但宿主仍忙，
-   *  保底落手动停止横幅。 */
+  /** 指定角色当前是否存在在途 spawn（用于仅调 effort 时避免误拉起并行 retryRacer 双发 prompt）。 */
+  private isRoleSpawning(raceId: string, role: RaceRole): boolean {
+    const prefix = `${raceId}:${role}:`;
+    for (const key of this.inflightSpawns.keys()) {
+      if (key.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  /** 单角色停止：只中止该角色当前回合，**不终止整场赛马**（与 {@link cancel} 严格区分）。 */
   stopRole(raceId: string, role: RaceRole): boolean {
-    const g = this.groups.get(raceId);
-    if (!g || !raceCommandAllowed(g, { type: 'stopRole', role }).ok) return false;
-    if (role === 'builder' || role === 'auditor') {
-      this.interruptTakeovers.delete(`${raceId}:${role}`);
-    }
-    const res = this.roleRunner.abortRoleTurn(raceId, role, 'user-stop');
-    if (!res.stopped) return false;
-    if (!res.hadActiveAttempt && !g.interrupted && !this.runtimeOf(g.id).chainActive && g.stage !== 'done') {
-      const text = L(
-        '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）',
-        'Role turn stopped manually — retry the current stage (optionally adjust the role config first)',
-      );
-      this.commitTransition(g, { type: 'halt.markInterrupted', message: text });
-    }
-    log.info('race', 'role turn stop requested', { raceId, role });
-    return true;
+    return applyRaceStopRole(this.roleHost, raceId, role);
   }
 
   /** Abort a race (best-effort): mark done; role sessions are left intact. */
@@ -755,18 +758,6 @@ export class RaceOrchestrator {
     return g.stage === 'done' || this.generationOf(g.id) !== myGen;
   }
 
-  private busyStageSession(g: RaceGroup): boolean {
-    const map: Partial<Record<RaceStage, readonly (string | undefined)[]>> = {
-      planning: this.racersOf(g).map((r) => g.sessions[r]),
-      rebuttal: this.racersOf(g).map((r) => g.sessions[r]),
-      judging: [g.sessions.judge, g.sessions.preJudge],
-      building: [g.sessions.builder],
-      auditing: [g.sessions.auditor],
-      repairing: [g.sessions.builder, g.sessions.auditor],
-    };
-    return (map[g.stage] ?? []).some((sid) => Boolean(sid && this.isRoleSessionBusy(sid)));
-  }
-
   /**
    * 重启后继续被打断的赛马：重跑当前阶段（复用已有角色会话，
    * ensureRuntime 会自动复活引擎进程）。judging 纯等待态无需重跑，
@@ -774,8 +765,8 @@ export class RaceOrchestrator {
    */
   resume(raceId: string, opts?: { forceTakeover?: boolean }): void {
     const g = this.groups.get(raceId);
-    if (!g || !raceCommandAllowed(g, { type: 'resume' }).ok) return;
     const forceTakeover = Boolean(opts?.forceTakeover);
+    if (!g || !raceCommandAllowed(g, { type: 'resume', forceTakeover }).ok) return;
     const hadBanner = Boolean(g.interrupted || g.error);
     // 选手阶段链还活着（回合在跑）时重入会对同一会话双发 prompt ——
     // 此时无需恢复，只消横幅（防误点/重启横幅残留的重复触发）。
@@ -786,13 +777,19 @@ export class RaceOrchestrator {
     }
     // 恢复链在途守卫（普通 resume 防止双端重复点击并发起跑；换角色显式 forceTakeover
     // 已按新 generation 接管，不受历史 resume 链锁死限制）。
-    if (!forceTakeover && (this.runtimeOf(raceId).resuming || g.preparingRoles?.length)) {
+    const rt = this.runtimeOf(raceId);
+    const activeRoles = activeStageRolesOf(g);
+    const hasManagedTurn = activeRoles.some((role) => this.roleRunner.isRoleTurnSettling(g.id, role, g.sessions[role]));
+    if (
+      !forceTakeover &&
+      (isRaceResumingActive(rt) || rt.revertingBuilder || g.revertingBuilder || g.preparingRoles?.length || hasManagedTurn)
+    ) {
       this.commitTransition(g, { type: 'resume.clearInterrupted', clearError: false });
       return;
     }
-    // 链已脱离但当前阶段角色会话仍在引擎侧真实运行/等 drain：
+    // 链已脱离但当前阶段活跃角色会话仍在引擎侧真实运行/等 drain（UI 上必定 canStop=true）：
     // 绝不清实时计时窗再撞 AUTOMATED_PROMPT_BLOCKED，而是保留 interrupted 并提示先停止该角色。
-    if (!forceTakeover && this.busyStageSession(g)) {
+    if (!forceTakeover && activeRoles.some((role) => this.isRoleSessionBusy(g.sessions[role]))) {
       const msg = L(
         '当前阶段仍有角色回合在运行或等待后台任务收尾，请先停止该角色回合后再继续',
         'A role turn in the current stage is still active or awaiting background tasks — stop it first before resuming',
@@ -811,10 +808,7 @@ export class RaceOrchestrator {
     // 的细节（在飞窗归窗口自己所有）见 tracker.clearStageClock。
     this.tracker.clearStageClock(g);
     this.host.persist(this.list());
-    if (clearedBanner && (g.stage === 'planning' || g.stage === 'judging' || g.stage === 'repairing')) {
-      // 不经 setStage() 进入的阶段恢复需复播 stage，确保桌面端清本地 errors 并触发远端同步。
-      this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
-    }
+    const startStage = g.stage;
     void this.safe(raceId, async () => {
       switch (g.stage) {
         case 'planning':
@@ -844,7 +838,7 @@ export class RaceOrchestrator {
           }
           // 裁判出方案/修订中被打断 → 重跑那一步；纯等待态 → 重发事件即可。
           if (g.adopt && !g.finalPlan) return this.runFuse(g);
-          if (g.finalPlan && g.annotations.length >= g.finalPlanVersion) {
+          if (raceHasPendingRevision(g) && g.annotations.length > 0) {
             return this.runRevise(g, g.annotations[g.annotations.length - 1]!);
           }
           this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
@@ -861,12 +855,20 @@ export class RaceOrchestrator {
           // 修复中断 → 先续/重跑当前修复回合，不跳过执行者；执行者若拒绝
           // 全部审计意见则停下交人工，不再自动进入审计。
           // 台账里已有表态 = 修复回合其实已收笔（中断发生在「修完 → 重审」之间），
-          // 此时重跑执行者会白烧一轮：直接进重审。
+          // 此时重跑执行者会白烧一轮：直接进重审；但若未交付 reopen 在开轮前
+          // 回滚失败停摆（repairRound < maxRepairRounds 且审计仍 FAIL），须正式开新轮。
           const entry = this.openRepairRound(g);
           if (entry) {
-            const decision = await this.runRepairTurn(g, entry);
-            if (this.stale(g, resumeGen)) return;
+            const decision = await this.runRepairTurn(g, entry, resumeGen);
+            if (decision.skipped || this.stale(g, resumeGen)) return;
             if (decision.rejectedAll) this.stopForHuman(g);
+            if (this.stale(g, resumeGen)) return;
+            return this.runAuditing(g);
+          }
+          const lastRound = g.repairHistory?.[g.repairHistory.length - 1];
+          const needsNewRound = !lastRound || Boolean(lastRound.outcome);
+          if (needsNewRound && g.audit && !g.audit.passed && g.repairRound < g.maxRepairRounds) {
+            return this.runRepair(g, g.audit);
           }
           if (this.stale(g, resumeGen)) return;
           return this.runAuditing(g);
@@ -878,22 +880,58 @@ export class RaceOrchestrator {
       const cur = this.groups.get(raceId);
       if (cur) this.commitTransition(cur, { type: 'resume.end', generation: resumeGen }, { persist: false, emit: false });
     });
+    if (clearedBanner && g.stage === startStage && (startStage === 'planning' || startStage === 'judging' || startStage === 'repairing')) {
+      // 在 safe() 同步前缀完成 attempts / preparingRoles 登记后再复播 stage，避免投影闪出 stopped。
+      this.host.emit(g.id, { type: 'race.stage', stage: g.stage, stageAt: g.stageAt });
+    }
   }
 
   // ------------------------------------------------------------- stages
 
+  /** 单选手阶段泳道（规划/反驳共用）：将 `ensureRole` 下沉进单泳道，确保过期换模/剔除/异常 spawn 不波及健康选手，并与 `retryRacer` 共享令牌防双发。 */
+  private async runRacerLane(
+    g: RaceGroup,
+    role: RacerRole,
+    expectedStage: 'planning' | 'rebuttal',
+    key: keyof RaceArtifacts,
+    attachments: string[] | undefined,
+    myGen: number,
+  ): Promise<void> {
+    const initToken = currentRacerRetryToken(this.groups, g.id, role);
+    const initCfg = g.roles[role];
+    if (!initCfg) return;
+    const laneAbandoned = (): boolean =>
+      this.stale(g, myGen) ||
+      g.stage !== expectedStage ||
+      Boolean(g.eliminated?.includes(role)) ||
+      !isCurrentRacerRetryToken(this.groups, g.id, role, initToken) ||
+      this.runtimeOf(g.id).retryingRoles.includes(role);
+    let id: string;
+    try {
+      id = await this.ensureRole(g, role);
+    } catch (err) {
+      const curCfg = g.roles[role];
+      const cfgDrifted =
+        !curCfg || curCfg.engine !== initCfg.engine || (curCfg.modelId ?? '') !== (initCfg.modelId ?? '');
+      if (laneAbandoned() || cfgDrifted) return;
+      throw err;
+    }
+    if (laneAbandoned() || g.sessions[role] !== id || this.roleRunner.hasPendingTurnForSession(g.id, role, id)) return;
+    await this.runRacerTurn(g, role, id, key, this.racerStagePrompt(g, role), attachments, myGen);
+  }
+
   private async runPlanning(g: RaceGroup): Promise<void> {
+    if (g.stage !== 'planning') return;
     this.commitTransition(g, { type: 'runtime.setChainActive', active: true }, { persist: false, emit: false });
     // 开局统一预检（首个 prompt 发出前）：cache-only，失败/无锁直接起跑。
     const myGen = this.generationOf(g.id);
     const racers = this.racersOf(g);
-    const ids = await Promise.all(racers.map((r) => this.ensureRole(g, r)));
     // 逐选手落盘：一方失败/被中止不影响其余产物，重试只补跑缺失方。
     const failures = await this.settleRacers(
-      racers.map((r, i) => this.runRacerTurn(g, r, ids[i]!, this.planKeyOf(r), this.racerStagePrompt(g, r), g.attachments)),
+      racers.map((r) => this.runRacerLane(g, r, 'planning', this.planKeyOf(r), g.attachments, myGen)),
     );
     // 重跑规划已开新代 → 本链是旧代尸变，静默退出（新链自行推进）。
-    if (this.generationOf(g.id) !== myGen) return;
+    if (this.stale(g, myGen) || g.stage !== 'planning') return;
     // 泳道级重试可能已并行补齐产物 —— 产物齐就静默推进，不报旧错。
     if (!this.stageComplete(g, 'plan')) {
       // 缺产物的选手正被泳道级重试补跑 → 链让位退出（删存活标记，
@@ -919,14 +957,14 @@ export class RaceOrchestrator {
 
   private async runRebuttal(g: RaceGroup): Promise<void> {
     this.setStage(g, 'rebuttal');
+    if (g.stage !== 'rebuttal') return;
     this.commitTransition(g, { type: 'runtime.setChainActive', active: true }, { persist: false, emit: false });
     const myGen = this.generationOf(g.id);
     const racers = this.racersOf(g);
-    const ids = await Promise.all(racers.map((r) => this.ensureRole(g, r)));
     const failures = await this.settleRacers(
-      racers.map((r, i) => this.runRacerTurn(g, r, ids[i]!, this.rebutKeyOf(r), this.racerStagePrompt(g, r))),
+      racers.map((r) => this.runRacerLane(g, r, 'rebuttal', this.rebutKeyOf(r), undefined, myGen)),
     );
-    if (this.generationOf(g.id) !== myGen) return; // 旧代链静默退出
+    if (this.stale(g, myGen) || g.stage !== 'rebuttal') return; // 旧代链静默退出
     if (!this.stageComplete(g, 'rebuttal')) {
       const retryingRoles = this.runtimeOf(g.id).retryingRoles;
       const pendingRetry = this.racersOf(g).some(
@@ -998,11 +1036,12 @@ export class RaceOrchestrator {
     key: keyof RaceArtifacts,
     text: string,
     attachments?: string[],
+    expectedGen?: number,
   ): Promise<void> {
-    if (g.artifacts?.[key]) return;
+    const myGen = expectedGen ?? this.generationOf(g.id);
+    if (this.stale(g, myGen) || g.eliminated?.includes(role) || g.sessions[role] !== sessionId || g.artifacts?.[key]) return;
     const cfg = g.roles[role];
     if (!cfg) return;
-    const myGen = this.generationOf(g.id);
     let out: string;
     try {
       // 自动重试发「继续」断点续跑而非重发整段指令：选手阶段提示词还在
@@ -1012,19 +1051,20 @@ export class RaceOrchestrator {
       // 回合进行中被剔除，或被主动打断（剔除唤醒/重跑规划叫停）
       // → 都是预期内，静默退场不上浮（新代链/推进者会接管）。
       const msg = err instanceof Error ? err.message : String(err);
-      if (g.eliminated?.includes(role) || msg.includes('superseded')) return;
+      if (this.stale(g, myGen) || g.eliminated?.includes(role) || msg.includes('superseded')) return;
       throw err;
     }
+    if (this.stale(g, myGen) || g.sessions[role] !== sessionId) return;
     if (!out.trim()) {
       // 慢热引擎的收尾 flush 可能晚于交卷判定（turn.ended + 静默窗）——
       // 空产物先宽限复读再判异常，避免「只是慢」被误报成「未产出内容」。
       for (let recheck = 0; recheck < 2 && !out.trim(); recheck++) {
         await this.sleepMs(this.emptyTextRetryDelayMs);
-        if (g.eliminated?.includes(role)) return; // 宽限期间被剔除 → 静默退场
+        if (this.stale(g, myGen) || g.eliminated?.includes(role) || g.sessions[role] !== sessionId) return; // 宽限期间被剔除或换代 → 静默退场
         out = this.host.transcript(sessionId);
       }
       if (!out.trim()) {
-        if (g.eliminated?.includes(role)) return;
+        if (this.stale(g, myGen) || g.eliminated?.includes(role) || g.sessions[role] !== sessionId) return;
         throw new Error(L(
           `${this.racerLabel(role)} 未产出内容（回合异常），可重试当前阶段（可先调整其引擎/模型）`,
           `${this.racerLabel(role)} produced no output (abnormal turn) — retry the current stage (optionally adjust its engine/model first)`,
@@ -1073,140 +1113,16 @@ export class RaceOrchestrator {
     return this.racersOf(g).every((r) => !!art[kind === 'plan' ? this.planKeyOf(r) : this.rebutKeyOf(r)]);
   }
 
-  private async runJudging(g: RaceGroup): Promise<void> {
-    this.commitTransition(g, { type: 'runtime.setChainActive', active: false }, { persist: false, emit: false });
-    this.setStage(g, 'judging');
-    // 只预热裁判会话，不出方案 —— 等用户先选定采纳策略（adoptStrategy），
-    // 再按策略 + 评语产出最终方案；之后进入批注/修订循环直到定稿。
-    await this.ensureRole(g, 'judge');
-
-    // designate 模式：赛前已预置采纳策略，跳过 AI 初审和人工选择，直接走裁判出方案。
-    if (g.preJudgeMode === 'designate' && g.designateStrategy && !g.adopt) {
-      log.info('race', 'designate mode: auto-adopting preset strategy', {
-        raceId: g.id, strategy: g.designateStrategy,
-      });
-      // 必须 emit：渲染层据此乐观设置 adopt 切出 4 选 1 界面（adoptStrategy 本身不广播）。
-      this.host.emit(g.id, { type: 'race.preJudgeAutoAdopted', strategy: g.designateStrategy });
-      this.adoptStrategy(g.id, g.designateStrategy, g.designateComment);
-      return;
-    }
-
-    // AI 初审：在用户选策略前由 AI 评审并给出推荐（suggest/auto 模式）。
-    // 失败/降级不阻塞 —— 纯人工 4 选 1 始终可用。
-    if ((g.preJudgeMode === 'suggest' || g.preJudgeMode === 'auto') && !g.preJudgeRecommendation && !g.adopt) {
-      await this.runPreJudge(g);
-    }
+  private runJudging(g: RaceGroup): Promise<void> {
+    return runRaceJudging(this.judgingHost, g);
   }
 
-  /**
-   * ★ AI 初审 —— 在裁判选策略前，由 AI 评审各方方案并给出推荐策略 + 理由。
-   *  独立于裁判会话（避免污染裁判上下文），优先用初审专属配置，旧数据回落裁判配置。
-   *  - suggest 模式：产出推荐后 emit 事件，等用户一键采纳或自己改
-   *  - auto 模式：产出推荐后自动采纳 → runFuse → autoFinalize
-   *  失败/超时/解析失败 → emit preJudgeUnavailable 降级为纯人工，不阻塞。
-   */
-  private async runPreJudge(g: RaceGroup): Promise<void> {
-    if (g.preJudgeRecommendation || g.adopt) return; // 已有推荐或已采纳 → 跳过
-    const myGen = this.generationOf(g.id);
-    if (!this.commitTransition(g, { type: 'preJudge.reviewing' }).changed) return;
-    const { configRole, cfg } = this.preJudgeConfig(g);
-    const sessionId = await this.ensurePreJudgeSession(g);
-    log.info('race', 'pre-judge config resolved', {
-      raceId: g.id,
-      role: 'preJudge',
-      configRole,
-      sessionId,
-      engine: cfg.engine,
-      modelId: cfg.modelId || 'engine-default',
-      effort: cfg.effort || 'engine-current',
-    });
-    const art = g.artifacts ?? {};
-    const racers = this.racersOf(g).map((r) => ({
-      label: this.racerLetter(r),
-      plan: art[this.planKeyOf(r)] ?? '',
-      rebuttal: art[this.rebutKeyOf(r)] ?? '',
-    }));
-    let out: string;
-    try {
-      out = await this.runTurnWithRetry(
-        g,
-        'preJudge',
-        sessionId,
-        withGuard(
-          preJudgePrompt(taskWithRaceContext(g), racers, (g.eliminated ?? []).map((r) => this.racerLetter(r))),
-          this.needsGuard('preJudge', cfg),
-        ),
-        cfg,
-        continuePrompt(),
-      );
-    } catch (err) {
-      this.fallBackFromPreJudge(g, err instanceof Error ? err.message : String(err), myGen);
-      return;
-    }
-    const parsed = parsePreJudgeRecommendation(out);
-    if (!parsed) {
-      this.fallBackFromPreJudge(g, L('AI 初审输出无法解析', 'AI pre-judge output unparseable'), myGen);
-      return;
-    }
-    const recRes = this.commitTransition(g, { type: 'preJudge.recommend', recommendation: parsed }, { generation: myGen });
-    if (!recRes.changed) return;
-    // auto 模式：自动采纳 → runFuse → autoFinalize（链式推进）。
-    if (g.preJudgeMode === 'auto') {
-      this.host.emit(g.id, { type: 'race.preJudgeAutoAdopted', strategy: parsed.strategy });
-      this.adoptStrategy(g.id, parsed.strategy);
-    }
-    // suggest 模式：等用户在 UI 上点"采纳"或自己改。
+  private runPreJudge(g: RaceGroup): Promise<void> {
+    return runRacePreJudge(this.judgingHost, g);
   }
 
-  /** AI 初审失败/降级：记日志、emit 事件、不阻塞（回到纯人工 4 选 1）。 */
-  private fallBackFromPreJudge(g: RaceGroup, reason: string, myGen?: number): void {
-    this.commitTransition(
-      g,
-      { type: 'preJudge.fallback', reason },
-      myGen !== undefined ? { generation: myGen } : {},
-    );
-    log.warn('race', 'pre-judge unavailable, falling back to manual', {
-      raceId: g.id,
-      role: 'preJudge',
-      sessionId: g.sessions.preJudge,
-      reason,
-    });
-  }
-
-  private preJudgeConfig(g: RaceGroup): { configRole: 'preJudge' | 'judge'; cfg: RaceRoleConfig } {
-    const configRole = g.roles.preJudge ? 'preJudge' : 'judge';
-    const cfg = g.roles[configRole];
-    if (!cfg) throw new Error(L('裁判角色未配置', 'Judge role not configured'));
-    return { configRole, cfg };
-  }
-
-  /** 确保 AI 初审会话存在（独立于裁判会话，避免上下文污染）。
-   *  优先使用 preJudge 专属配置；旧数据无 preJudge 配置时 fallback 到 judge。 */
-  private async ensurePreJudgeSession(g: RaceGroup): Promise<string> {
-    const existing = g.sessions.preJudge;
-    // 存活校验（同 ensureRole）：缓存的 id 可能已被外部删除，复用会抛
-    // `unknown session` 并让初审链永久报错。
-    if (existing && (this.host.isSessionAlive?.(existing) ?? true)) return existing;
-    if (existing) {
-      log.warn('race', 'preJudge session gone; respawning', { raceId: g.id, sessionId: existing });
-      this.commitTransition(g, { type: 'role.sessionUnlinked', role: 'preJudge', expectedSessionId: existing });
-    }
-    const { cfg } = this.preJudgeConfig(g);
-    const myGen = this.generationOf(g.id);
-    const id = await this.host.spawn({
-      role: 'preJudge',
-      engine: cfg.engine,
-      cwd: g.cwd,
-      modelId: cfg.modelId,
-      ...resolveRoleMode('preJudge', cfg),
-      title: roleSessionTitle('preJudge', g.prompt),
-      raceId: g.id,
-      // 家族挂接：角色会话是宿主对话的后代 —— 家族时间戳冒泡据此把
-      // 赛马进行中的宿主行顶到「最近更新」前列。
-      parentSessionId: g.parentSessionId,
-    });
-    this.commitTransition(g, { type: 'role.sessionAssigned', role: 'preJudge', sessionId: id }, { generation: myGen });
-    return id;
+  private ensurePreJudgeSession(g: RaceGroup, myGen?: number): Promise<string> {
+    return ensureRacePreJudgeSession(this.judgingHost, g, myGen);
   }
 
   /** 用户在 UI 上点"采纳 AI 初审建议"：等同于用推荐策略调 adoptStrategy。 */
@@ -1357,6 +1273,9 @@ export class RaceOrchestrator {
           interruptedForTakeover = true;
         } else {
           this.consumeInterruptTakeover(g.id, role, sessionId);
+          if (isSupersededError(err) && !this.stale(g, myGen) && g.stage === stage && g.sessions[role] !== sessionId) {
+            throw roleSessionLostError(role);
+          }
           throw err;
         }
       }
@@ -1386,95 +1305,58 @@ export class RaceOrchestrator {
     }
   }
 
-  private async collectBuilderHandoff(
-    g: RaceGroup,
-    builderId: string,
-    stage: 'building' | 'repairing',
-    myGen: number,
-  ): Promise<BuilderHandoffContext | undefined> {
-    const priorIds = this.builderSessionIdsOf(g).filter((sid) => sid !== builderId);
-    const note = g.builderHandoff?.stage === stage ? g.builderHandoff : undefined;
-    const userNotes = g.stageNotes?.builder?.map((n) => n.text).filter(Boolean);
-    if (!priorIds.length && !note && !userNotes?.length) return undefined;
-    let changesDigest: string | undefined;
-    if (priorIds.length) {
-      try {
-        const digest = await this.builderChangesDigest(g, builderId);
-        if (digest.trim()) changesDigest = digest;
-      } catch (err) {
-        log.warn('race', 'failed to collect prior builder changes digest for handoff', { raceId: g.id, builderId, stage }, err);
-      }
-      if (this.stale(g, myGen)) return undefined;
-    }
-    let lastProgress = note?.lastProgress;
-    if (!lastProgress && priorIds.length) {
-      try {
-        lastProgress = clipTailText(this.host.transcript(priorIds[priorIds.length - 1]!), 1500);
-      } catch {
-        lastProgress = undefined;
-      }
-    }
-    return {
-      reason: note?.reason,
-      changesDigest,
-      errorSummary: note?.errorSummary,
-      lastProgress,
-      userNotes,
+  private beginRolePreparing(g: RaceGroup, role: RaceRole, myGen: number): () => void {
+    let active = true;
+    this.setRolePreparing(g, role, true);
+    return () => {
+      if (!active) return;
+      active = false;
+      if (!this.stale(g, myGen)) this.setRolePreparing(g, role, false);
     };
   }
 
   private async runBuilding(g: RaceGroup): Promise<void> {
     const myGen = this.generationOf(g.id);
     this.setStage(g, 'building');
-    const builderId = await this.ensureRole(g, 'builder');
-    if (this.stale(g, myGen)) return;
-    const cfg = g.roles.builder;
-    const resuming = g.buildingStartedFor === builderId;
-    const handoff = resuming ? undefined : await this.collectBuilderHandoff(g, builderId, 'building', myGen);
-    if (this.stale(g, myGen)) return;
-    this.commitTransition(g, { type: 'building.markStarted', sessionId: builderId }, { generation: myGen });
-    await this.runSteerableTurn({
-      g,
-      role: 'builder',
-      stage: 'building',
-      sessionId: builderId,
-      cfg,
-      initialPrompt: resuming ? continueBuildPrompt() : builderPrompt(g.finalPlan ?? '', handoff),
-      retryPrompt: continueBuildPrompt(),
-      myGen,
-      onFirstDispatchBlocked: () => {
-        if (!resuming) {
-          this.commitTransition(g, { type: 'building.rollbackStarted', sessionId: builderId }, { persist: false, emit: false });
-        }
-      },
-    });
-    if (this.stale(g, myGen)) return;
+    if (g.stage !== 'building') return;
+    let builderId = '';
+    const clearPreparing = this.beginRolePreparing(g, 'builder', myGen);
+    try {
+      builderId = await this.ensureRole(g, 'builder');
+      if (this.stale(g, myGen) || g.stage !== 'building') return;
+      if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
+      const resuming = g.buildingStartedFor === builderId;
+      const handoff = resuming
+        ? undefined
+        : await collectBuilderHandoffContext(this.host, g, builderId, 'building', myGen, (grp, gen) => this.stale(grp, gen));
+      if (this.stale(g, myGen) || g.stage !== 'building') return;
+      if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
+      const cfg = g.roles.builder;
+      this.commitTransition(g, { type: 'building.markStarted', sessionId: builderId }, { generation: myGen });
+      const turnPromise = this.runSteerableTurn({
+        g,
+        role: 'builder',
+        stage: 'building',
+        sessionId: builderId,
+        cfg,
+        initialPrompt: resuming ? continueBuildPrompt() : builderPrompt(g.finalPlan ?? '', handoff),
+        retryPrompt: continueBuildPrompt(),
+        myGen,
+        onFirstDispatchBlocked: () => {
+          if (!resuming) {
+            this.commitTransition(g, { type: 'building.rollbackStarted', sessionId: builderId }, { persist: false, emit: false });
+          }
+        },
+      });
+      clearPreparing();
+      await turnPromise;
+    } finally {
+      clearPreparing();
+    }
+    if (this.stale(g, myGen) || g.stage !== 'building') return;
+    if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
     this.commitTransition(g, { type: 'role.consumeHandoff' }, { generation: myGen });
     await this.runAuditing(g);
-  }
-
-  /** 本场赛马历任 builder 会话 id（按上场先后去重，含修复/审计期换配置退役的前任）。 */
-  private builderSessionIdsOf(g: RaceGroup): string[] {
-    const ids: string[] = [];
-    for (const sid of g.builderSessions ?? []) {
-      if (sid && !ids.includes(sid)) ids.push(sid);
-    }
-    if (g.sessions.builder && !ids.includes(g.sessions.builder)) {
-      ids.push(g.sessions.builder);
-    }
-    return ids;
-  }
-
-  /** 汇总历任 builder 的改动摘要（单会话直走 changesDigest 保持测试与性能同口径；多会话优先走 changesDigestMany）。 */
-  private async builderChangesDigest(g: RaceGroup, excludeSessionId?: string): Promise<string> {
-    const ids = this.builderSessionIdsOf(g).filter((sid) => sid !== excludeSessionId);
-    if (ids.length === 0) return '';
-    if (ids.length === 1) return this.host.changesDigest(ids[0]!);
-    if (this.host.changesDigestMany) return this.host.changesDigestMany(ids);
-    const parts = (await Promise.all(ids.map((sid) => this.host.changesDigest(sid))))
-      .map((s) => s.trim())
-      .filter(Boolean);
-    return parts.join('\n');
   }
 
   /** 跑一轮审计。`auditAttempt` 是本轮审计的尝试序号（含首次）：审计员未产出
@@ -1486,11 +1368,13 @@ export class RaceOrchestrator {
   private async runAuditing(g: RaceGroup, auditAttempt = 1): Promise<void> {
     const myGen = this.generationOf(g.id);
     this.setStage(g, 'auditing');
+    if (g.stage !== 'auditing') return;
     let digest = '';
     let auditorId = '';
-    this.setRolePreparing(g, 'auditor', true);
+    let out = '';
+    const clearPreparing = this.beginRolePreparing(g, 'auditor', myGen);
     try {
-      digest = await this.builderChangesDigest(g);
+      digest = await builderChangesDigest(this.host, g);
       if (this.stale(g, myGen)) return;
       if (!digest.trim()) {
         // 执行者用 shell 写文件没有 fileChange 事件，归属靠回合末影子快照扫描
@@ -1498,30 +1382,34 @@ export class RaceOrchestrator {
         log.info('race', 'empty changes digest before audit; rechecking after a settle window', { raceId: g.id });
         await this.sleepMs(this.auditEmptyDiffRecheckMs);
         if (this.stale(g, myGen)) return;
-        digest = await this.builderChangesDigest(g);
+        digest = await builderChangesDigest(this.host, g);
         if (this.stale(g, myGen)) return;
       }
       auditorId = await this.ensureRole(g, 'auditor');
-      if (this.stale(g, myGen)) return;
+      if (this.stale(g, myGen) || g.stage !== 'auditing') return;
+      if (g.sessions.auditor !== auditorId) throw roleSessionLostError('auditor');
+      const cfg = g.roles.auditor;
+      const auditorNotes = g.stageNotes?.auditor?.map((n) => n.text).filter(Boolean);
+      const turnPromise = this.runSteerableTurn({
+        g,
+        role: 'auditor',
+        stage: 'auditing',
+        sessionId: auditorId,
+        cfg,
+        initialPrompt: withGuard(
+          auditPrompt(g.finalPlan ?? '', digest, auditorNotes?.length ? { userNotes: auditorNotes } : undefined),
+          this.needsGuard('auditor', cfg),
+        ),
+        retryPrompt: continuePrompt(),
+        myGen,
+      });
+      clearPreparing();
+      out = await turnPromise;
     } finally {
-      if (!this.stale(g, myGen)) this.setRolePreparing(g, 'auditor', false);
+      clearPreparing();
     }
-    const cfg = g.roles.auditor;
-    const auditorNotes = g.stageNotes?.auditor?.map((n) => n.text).filter(Boolean);
-    const out = await this.runSteerableTurn({
-      g,
-      role: 'auditor',
-      stage: 'auditing',
-      sessionId: auditorId,
-      cfg,
-      initialPrompt: withGuard(
-        auditPrompt(g.finalPlan ?? '', digest, auditorNotes?.length ? { userNotes: auditorNotes } : undefined),
-        this.needsGuard('auditor', cfg),
-      ),
-      retryPrompt: continuePrompt(),
-      myGen,
-    });
-    if (this.stale(g, myGen)) return;
+    if (this.stale(g, myGen) || g.stage !== 'auditing') return;
+    if (g.sessions.auditor !== auditorId) throw roleSessionLostError('auditor');
     const parsedVerdict = parseAuditVerdict(out);
     const emptyDeliveryPass = parsedVerdict.passed && !digest.trim();
     if (emptyDeliveryPass) {
@@ -1597,7 +1485,7 @@ export class RaceOrchestrator {
     const entry = g.repairHistory?.[g.repairHistory.length - 1];
     if (!entry) return;
     const decision = await this.runRepairTurn(g, entry, myGen);
-    if (this.stale(g, myGen)) return;
+    if (decision.skipped || this.stale(g, myGen)) return;
     if (decision.rejectedAll) this.stopForHuman(g);
     await this.runAuditing(g);
   }
@@ -1609,68 +1497,82 @@ export class RaceOrchestrator {
     g: RaceGroup,
     entry: RaceRepairRound,
     myGen = this.generationOf(g.id),
-  ): Promise<{ rejectedAll: boolean; decision?: RaceRepairDecision }> {
-    const builderId = await this.ensureRole(g, 'builder');
-    if (this.stale(g, myGen)) return { rejectedAll: false };
-    const cfg = g.roles.builder;
-    // 回显气泡 id 预生成并交给 host：回看据此把本轮修复切出来（只传首试，
-    // 重试改发「↻ 已按相同指令重试」标记，不该复用同一 id —— 消息 id 在
-    // 主进程按 put 折叠，同 id 二次到达会落成两条同 id 消息）。
-    const echoId = this.nextId();
-    // 与 building 同口径：本轮修复指令已发给**这个**会话（中断恢复）→ 发
-    // 「从中断点继续」，而不是把整份问题清单再发一遍让执行者从头再修一遍。
+  ): Promise<{ rejectedAll: boolean; decision?: RaceRepairDecision; skipped?: boolean }> {
+    let builderId = '';
+    let out = '';
     const round = entry.round;
-    const triggerIssues = entry.trigger.issues;
-    const resuming = entry.builderStartedFor === builderId && entry.decision !== 'reject_all';
-    const finalPlan = g.finalPlan?.trim() ? g.finalPlan : undefined;
-    // 修复期换了新执行者（或空白会话）时，该会话从未见过【最终方案】，必须附带方案、
-    // 前任改动摘要、退场简报与用户补充约束；沿用原会话则跳过方案正文避免重复灌上下文。
-    const needsPlanHandoff = !resuming && !g.builderPlanSessions?.includes(builderId) && Boolean(finalPlan);
-    const handoff = needsPlanHandoff ? await this.collectBuilderHandoff(g, builderId, 'repairing', myGen) : undefined;
-    if (this.stale(g, myGen)) return { rejectedAll: false };
-    this.commitTransition(
-      g,
-      {
-        type: 'repair.startTurn',
-        round,
-        builderMessageId: echoId,
-        builderSessionId: builderId,
-        ...(needsPlanHandoff ? { deliveredPlan: true } : {}),
-      },
-      { generation: myGen },
-    );
-    const promptText = resuming
-      ? continueBuildPrompt()
-      : repairPrompt(triggerIssues, {
-          ...(needsPlanHandoff ? { finalPlan, changesDigest: handoff?.changesDigest, handoff } : {}),
-          ...(entry.trigger.body?.trim() ? { auditBody: entry.trigger.body } : {}),
-        });
-    const out = await this.runSteerableTurn({
-      g,
-      role: 'builder',
-      stage: 'repairing',
-      sessionId: builderId,
-      cfg,
-      initialPrompt: promptText,
-      retryPrompt: continueBuildPrompt(),
-      myGen,
-      echoMessageId: echoId,
-      onFirstDispatchBlocked: () => {
-        if (!resuming) {
-          this.commitTransition(
-            g,
-            {
-              type: 'repair.rollbackStart',
-              round,
-              builderSessionId: builderId,
-              ...(needsPlanHandoff ? { rollbackPlan: true } : {}),
-            },
-            { persist: false, emit: false },
-          );
-        }
-      },
-    });
-    if (this.stale(g, myGen)) return { rejectedAll: false };
+    const clearPreparing = this.beginRolePreparing(g, 'builder', myGen);
+    try {
+      builderId = await this.ensureRole(g, 'builder');
+      if (this.stale(g, myGen) || g.stage !== 'repairing') {
+        return { rejectedAll: false, skipped: true };
+      }
+      if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
+      // 回显气泡 id 预生成并交给 host：回看据此把本轮修复切出来（只传首试，
+      // 重试改发「↻ 已按相同指令重试」标记，不该复用同一 id —— 消息 id 在
+      // 主进程按 put 折叠，同 id 二次到达会落成两条同 id 消息）。
+      const echoId = this.nextId();
+      // 与 building 同口径：本轮修复指令已发给**这个**会话（中断恢复）→ 发
+      // 「从中断点继续」，而不是把整份问题清单再发一遍让执行者从头再修一遍。
+      const resuming = entry.builderStartedFor === builderId && entry.decision !== 'reject_all';
+      const { stale, needsPlanHandoff, promptText } = await prepareRepairTurnPrompt(
+        { host: this.host, stale: (grp, gen) => this.stale(grp, gen) },
+        g,
+        entry,
+        builderId,
+        resuming,
+        myGen,
+      );
+      if (stale || g.stage !== 'repairing') {
+        return { rejectedAll: false, skipped: true };
+      }
+      if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
+      const cfg = g.roles.builder;
+      this.commitTransition(
+        g,
+        {
+          type: 'repair.startTurn',
+          round,
+          builderMessageId: echoId,
+          builderSessionId: builderId,
+          ...(needsPlanHandoff ? { deliveredPlan: true } : {}),
+        },
+        { generation: myGen },
+      );
+      const turnPromise = this.runSteerableTurn({
+        g,
+        role: 'builder',
+        stage: 'repairing',
+        sessionId: builderId,
+        cfg,
+        initialPrompt: promptText,
+        retryPrompt: continueBuildPrompt(),
+        myGen,
+        echoMessageId: echoId,
+        onFirstDispatchBlocked: () => {
+          if (!resuming) {
+            this.commitTransition(
+              g,
+              {
+                type: 'repair.rollbackStart',
+                round,
+                builderSessionId: builderId,
+                ...(needsPlanHandoff ? { rollbackPlan: true } : {}),
+              },
+              { persist: false, emit: false },
+            );
+          }
+        },
+      });
+      clearPreparing();
+      out = await turnPromise;
+    } finally {
+      clearPreparing();
+    }
+    if (this.stale(g, myGen) || g.stage !== 'repairing') {
+      return { rejectedAll: false, skipped: true };
+    }
+    if (g.sessions.builder !== builderId) throw roleSessionLostError('builder');
     this.commitTransition(g, { type: 'role.consumeHandoff' }, { generation: myGen });
     const parsed = parseRepairDecision(out);
     this.commitTransition(
@@ -1681,17 +1583,8 @@ export class RaceOrchestrator {
     return parsed;
   }
 
-  /** 当前尚未收笔的修复轮次（恢复用）：有台账取末项，无台账按旧持久化数据
-   *  现场补一条。返回 undefined = 修复回合已收笔（accept_all / accept_partial），只差重审，
-   *  不该重跑执行者；若末项为 `reject_all`（前任拒绝改文件而停等人工），换执行者或重试时
-   *  必须重跑本轮修复，不能跳过执行者直接重审。 */
   private openRepairRound(g: RaceGroup): RaceRepairRound | undefined {
-    const hist = g.repairHistory;
-    const last = hist?.[hist.length - 1];
-    if (last) return last.decision && last.decision !== 'reject_all' ? undefined : last;
-    const res = this.commitTransition(g, { type: 'repair.ensureRoundFromAudit', startedAt: this.nowMs() });
-    if (!res.changed) return undefined;
-    return g.repairHistory?.[0];
+    return openRepairRoundForResume(this.reopenHost, g, this.nowMs());
   }
 
   /** 执行者拒绝全部审计意见：作为"待人工介入"停下，不自动进入下一轮。 */
@@ -1747,12 +1640,29 @@ export class RaceOrchestrator {
     return this.spawnRole(g, role);
   }
 
+  /** 同一配置键下并发建会话走 single-flight 去重，防止孤儿会话泄漏（`spawnRole` 与 `ensureRacePreJudgeSession` 共用）。 */
+  private spawnRoleSingleFlight(spawnKey: string, spec: Parameters<RaceSessionHost['spawn']>[0]): Promise<string> {
+    let pending = this.inflightSpawns.get(spawnKey);
+    if (!pending) {
+      pending = this.host.spawn(spec);
+      this.inflightSpawns.set(spawnKey, pending);
+      const cleanup = (): void => {
+        if (this.inflightSpawns.get(spawnKey) === pending) {
+          this.inflightSpawns.delete(spawnKey);
+        }
+      };
+      pending.then(cleanup, cleanup);
+    }
+    return pending;
+  }
+
   /** Spawn a role's session, record it, and announce to the renderer. */
   private async spawnRole(g: RaceGroup, role: Exclude<RaceRole, 'preJudge'>): Promise<string> {
     const cfg = g.roles[role];
     if (!cfg) throw new Error(L(`角色未配置：${role}`, `Role not configured: ${role}`));
     const myGen = this.generationOf(g.id);
-    const id = await this.host.spawn({
+    const spawnKey = `${g.id}:${role}:${cfg.engine}:${cfg.modelId ?? ''}:${role === 'builder' ? (cfg.agentPreset ?? '') : ''}`;
+    const id = await this.spawnRoleSingleFlight(spawnKey, {
       role,
       engine: cfg.engine,
       cwd: g.cwd,
@@ -1763,6 +1673,25 @@ export class RaceOrchestrator {
       // 家族挂接（同 preJudge）：角色会话是宿主对话的后代。
       parentSessionId: g.parentSessionId,
     });
+    if (this.stale(g, myGen)) return id;
+    const curCfg = g.roles[role];
+    if (
+      !curCfg ||
+      curCfg.engine !== cfg.engine ||
+      (curCfg.modelId ?? '') !== (cfg.modelId ?? '') ||
+      (role === 'builder' && (curCfg.agentPreset ?? undefined) !== (cfg.agentPreset ?? undefined))
+    ) {
+      log.info('race', 'role config changed during spawn; skipping session assignment', {
+        raceId: g.id,
+        role,
+        sessionId: id,
+      });
+      return id;
+    }
+    const existingAfterSpawn = g.sessions[role];
+    if (existingAfterSpawn && (this.host.isSessionAlive?.(existingAfterSpawn) ?? true)) {
+      return existingAfterSpawn;
+    }
     this.commitTransition(g, { type: 'role.sessionAssigned', role, sessionId: id }, { generation: myGen });
     return id;
   }
@@ -1904,10 +1833,11 @@ export class RaceOrchestrator {
    *  仍缺产物会按原口径抛错；被剔除则照常推进。2026-10-04 用户报障：选手 C
    *  补跑失败 → 剔除后仍挂「赛马失败」，点继续又对 A/B 双发被拦。 */
   private async safe(raceId: string, fn: () => Promise<void>, lane?: RacerRole): Promise<void> {
+    const myGen = this.generationOf(raceId);
     try {
       await fn();
     } catch (err) {
-      handleRaceChainFailure(this.roleHost, raceId, err, lane);
+      handleRaceChainFailure(this.roleHost, raceId, err, lane, myGen);
     }
   }
 }

@@ -15,6 +15,21 @@ import { createJSONStorage, persist } from 'zustand/middleware';
 import type { AntigravityAccountSlotId } from '@shared/antigravity';
 import { resetAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
+import type {
+  RaceFinalizeOptions,
+  RaceSteerableRole,
+  RaceUpdateRoleOptions,
+} from '@shared/race';
+import type { RaceCloneSource } from '@shared/raceM3Ui';
+import {
+  callRaceFinalizeAction,
+  callRaceReopenAction,
+  callRaceSetPreJudgeModeAction,
+  callRaceUpdateRoleAction,
+  type MobileRaceReopenOptions,
+  type MobileRaceSetPreJudgeModeOptions,
+  type RaceCwdConflictState,
+} from './remoteStoreRaceM3';
 import {
   acceptRuntimeSnapshot,
   foldMobileRuntimePush,
@@ -208,6 +223,7 @@ export interface RaceFireInput {
   prompt: string;
   roles: Partial<Record<RemoteRaceRole, RemoteRaceRoleConfig>>;
   racerC?: boolean;
+  maxRepairRounds?: number;
   preJudgeMode?: RemoteRacePreJudgeMode;
   designateStrategy?: string;
   designateComment?: string;
@@ -302,6 +318,14 @@ export interface RemoteStore extends PersistedState {
   raceMessageWindows: Record<string, MessageWindow>;
   /** 赛马产物正文缓存（key = raceId:kind；race.artifact 按需拉取，冻结产物不变、finalPlan 随版本重拉）。 */
   raceArtifacts: Record<string, string>;
+  /** §4.3A 宿主 Composer 临时解锁（`${raceId}:${stage}` -> true，纯内存）。 */
+  raceHostUnlockedKeys: Record<string, true>;
+  /** §4.4 克隆复用配置的源草稿（由 RacePage / + 菜单写入，RaceFireSheet 关闭清零）。 */
+  raceFireClone: RaceCloneSource | null;
+  /** §4.3A 从宿主锁定条跳转赛马时要求自动打开对应角色介入输入。 */
+  pendingRaceIntervention: { raceId: string; role: RaceSteerableRole; nonce: number } | null;
+  /** §4.3B 最近一次同工作区并发写盘拒绝（finalize/reopen 返回 false 后由调用方弹出轻量确认）。 */
+  raceLastCwdConflict: RaceCwdConflictState | null;
   /** 工具卡**大正文**缓存（key = sessionId:messageId；session.messageBody 按需拉取）。
    *  投影对终态超阈值的 detail/command/子代理过程流只带 `*Deferred` 标记，展开时取回。
    *  只缓存**终态**消息的正文（终态不可变）⇒ 永不失效、无需 LRU；内存上界 = 用户实际
@@ -393,8 +417,20 @@ export interface RemoteStore extends PersistedState {
   adoptRace: (raceId: string, strategy: RemoteRaceAdoptStrategy, comment?: string) => Promise<boolean>;
   /** 提交批注 → 裁判修订出 v+1（须已有最终方案）。 */
   reviseRace: (raceId: string, annotation: string) => Promise<boolean>;
-  /** 定稿当前最终方案 → 进入 Builder 执行。 */
-  finalizeRace: (raceId: string) => Promise<boolean>;
+  /** 定稿当前最终方案 → 进入 Builder 执行（支持同工作区并发确认 forceConcurrentWrite）。 */
+  finalizeRace: (raceId: string, opts?: RaceFinalizeOptions) => Promise<boolean>;
+  /** §4.1b 从未交付显式追加轮数重进 repairing。 */
+  reopenRace: (raceId: string, opts?: MobileRaceReopenOptions) => Promise<boolean>;
+  /** §4.3C 赛中切换 AI 初审策略。 */
+  setRacePreJudgeMode: (raceId: string, opts: MobileRaceSetPreJudgeModeOptions) => Promise<boolean>;
+  /** §4.3A 宿主 Composer 临时解锁。 */
+  unlockRaceHostOnce: (lockKey: string) => void;
+  /** §4.4 设置或清空克隆配置源。 */
+  setRaceFireClone: (clone: RaceCloneSource | null) => void;
+  /** §4.3A 请求跳转赛马并展开角色介入区。 */
+  requestRaceIntervention: (raceId: string, role: RaceSteerableRole) => void;
+  clearPendingRaceIntervention: () => void;
+  clearRaceCwdConflict: () => void;
   /** 按需拉取产物正文（race.artifact），结果缓存进 raceArtifacts；失败返回 false。 */
   loadRaceArtifact: (raceId: string, kind: RemoteRaceArtifactKind) => Promise<boolean>;
   /** 按需拉取工具卡大正文（session.messageBody），结果缓存进 messageBodies；失败返回 false
@@ -414,7 +450,7 @@ export interface RemoteStore extends PersistedState {
   /** 忽略 AI 初审推荐（race.dismissPreJudge）。 */
   dismissPreJudge: (raceId: string) => Promise<boolean>;
   /** 改选手/裁判的引擎/模型/思考档（race.updateRole；引擎/模型变更由编排器弃用旧会话并按需自动重跑）。 */
-  updateRaceRole: (raceId: string, role: RemoteRaceRole, cfg: RemoteRaceRoleConfig) => Promise<boolean>;
+  updateRaceRole: (raceId: string, role: RemoteRaceRole, cfg: RemoteRaceRoleConfig, opts?: RaceUpdateRoleOptions) => Promise<boolean>;
   /** 对方案不满意，清空方案与反驳重跑规划（race.restartPlanning）。 */
   restartRacePlanning: (raceId: string) => Promise<boolean>;
   /** 按既定策略让裁判重新出方案（race.rerunJudge；新版本 v+1 覆盖）。 */
@@ -741,6 +777,10 @@ export const useRemoteStore = create<RemoteStore>()(
       raceMessages: {},
       raceMessageWindows: {},
       raceArtifacts: {},
+      raceHostUnlockedKeys: {},
+      raceFireClone: null,
+      pendingRaceIntervention: null,
+      raceLastCwdConflict: null,
       messageBodies: {},
       settings: null,
       engines: [],
@@ -1133,6 +1173,7 @@ export const useRemoteStore = create<RemoteStore>()(
             prompt: input.prompt,
             roles: input.roles,
             racerC: input.racerC,
+            ...(input.maxRepairRounds !== undefined ? { maxRepairRounds: input.maxRepairRounds } : {}),
             preJudgeMode: input.preJudgeMode,
             designateStrategy: input.designateStrategy,
             designateComment: input.designateComment,
@@ -1215,14 +1256,63 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
-      finalizeRace: async (raceId) => {
-        try {
-          const race = await client.call<RemoteRaceGroup>('race.finalize', { raceId }, 15_000);
-          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
+      unlockRaceHostOnce: (lockKey) => {
+        set((s) => ({ raceHostUnlockedKeys: { ...s.raceHostUnlockedKeys, [lockKey]: true } }));
+      },
+
+      setRaceFireClone: (clone) => {
+        set({ raceFireClone: clone });
+      },
+
+      requestRaceIntervention: (raceId, role) => {
+        set((s) => ({
+          pendingRaceIntervention: {
+            raceId,
+            role,
+            nonce: (s.pendingRaceIntervention?.nonce ?? 0) + 1,
+          },
+        }));
+      },
+
+      clearPendingRaceIntervention: () => {
+        set({ pendingRaceIntervention: null });
+      },
+
+      clearRaceCwdConflict: () => {
+        set({ raceLastCwdConflict: null });
+      },
+
+      finalizeRace: async (raceId, opts) => {
+        const res = await callRaceFinalizeAction(client, raceId, opts);
+        if (res.race) {
+          set((s) => ({
+            ...applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, res.race!),
+            raceLastCwdConflict: null,
+          }));
           return true;
-        } catch {
-          return false;
         }
+        set({ raceLastCwdConflict: res.cwdConflict ? { raceId, action: 'finalize', seq: ++seq } : null });
+        return false;
+      },
+
+      reopenRace: async (raceId, opts) => {
+        const res = await callRaceReopenAction(client, raceId, opts);
+        if (res.race) {
+          set((s) => ({
+            ...applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, res.race!),
+            raceLastCwdConflict: null,
+          }));
+          return true;
+        }
+        set({ raceLastCwdConflict: res.cwdConflict ? { raceId, action: 'reopen', seq: ++seq } : null });
+        return false;
+      },
+
+      setRacePreJudgeMode: async (raceId, opts) => {
+        const race = await callRaceSetPreJudgeModeAction(client, raceId, opts);
+        if (!race) return false;
+        set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
+        return true;
       },
 
       loadRaceArtifact: async (raceId, kind) => {
@@ -1329,14 +1419,11 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
-      updateRaceRole: async (raceId, role, cfg) => {
-        try {
-          const race = await client.call<RemoteRaceGroup>('race.updateRole', { raceId, role, cfg }, 15_000);
-          set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
-          return true;
-        } catch {
-          return false;
-        }
+      updateRaceRole: async (raceId, role, cfg, opts) => {
+        const race = await callRaceUpdateRoleAction(client, raceId, role, cfg, opts);
+        if (!race) return false;
+        set((s) => applyRacePullSingle({ races: s.races ?? [], raceViewModels: s.raceViewModels ?? {}, raceCursors: s.raceCursors ?? {} }, race));
+        return true;
       },
 
       restartRacePlanning: async (raceId) => {

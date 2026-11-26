@@ -198,7 +198,7 @@ describe('UsageView 折线图图例点击显隐', () => {
     });
 
     expect(container.textContent).toContain('Antigravity');
-    expect(container.textContent).toContain('账号 1');
+    expect(container.textContent).toContain('#1');
     expect(container.textContent).toContain('Claude');
     expect(container.textContent).toContain('Gemini');
     expect(container.textContent).not.toContain('Argon');
@@ -261,7 +261,7 @@ describe('UsageView 折线图图例点击显隐', () => {
       await promise;
     });
     expect(container.textContent).toContain('默认账号');
-    expect(container.textContent).not.toContain('账号 1');
+    expect(container.textContent).not.toContain('#1');
     expect(container.textContent).not.toContain('hidden slot error');
   });
 
@@ -294,8 +294,8 @@ describe('UsageView 折线图图例点击显隐', () => {
       setTimeout(resolve, 650);
       await promise;
     });
-    expect(container.textContent).toContain('账号 1');
-    expect(container.textContent).not.toContain('账号 5');
+    expect(container.textContent).toContain('#1');
+    expect(container.textContent).not.toContain('#5');
     expect(container.textContent).not.toContain('authentication failed or timed out');
     expect(container.querySelector('[role="alert"]')).toBeNull();
     // 桌面端打开用量面板不得再自动请求 ompQuota（切断 omp google-antigravity 旁路）

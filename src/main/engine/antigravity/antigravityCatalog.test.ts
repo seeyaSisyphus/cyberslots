@@ -8,7 +8,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   antigravityCatalogKeyForSlot,
@@ -235,6 +235,89 @@ describe('antigravityCatalog', () => {
       };
       expect(persisted.entries[k1]).toBeUndefined();
       expect(persisted.entries[k8]).toBeUndefined();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('catalog-cache.json 持久化官方 tier、兼容旧无 tier 文件，并支持 rememberAntigravityCatalogTier 被动更新', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agy-cat-tier-'));
+    try {
+      const cliPath = `/tmp/fake-agy-tier-${process.pid}`;
+      const k1 = antigravityCatalogKeyForSlot(cliPath, 1);
+      configureAntigravityCatalogCache(root);
+      rememberAntigravityCatalog([model('gemini-4-hydrogen', ['high'])], k1, '1.5.18', {
+        id: 'g1-pro-tier',
+        name: 'Google AI Pro',
+      });
+      expect(getAntigravityCatalog(k1)?.tier).toEqual({ id: 'g1-pro-tier', name: 'Google AI Pro' });
+
+      // 相同模型集不传 tier 时保留既有 tier；模型集变化且不传 tier 时清掉旧 tier 防过期残留
+      rememberAntigravityCatalog([model('gemini-4-hydrogen', ['low', 'high'])], k1, '1.5.18');
+      expect(getAntigravityCatalog(k1)?.tier).toEqual({ id: 'g1-pro-tier', name: 'Google AI Pro' });
+      rememberAntigravityCatalog([model('gemini-4-hydrogen', ['high']), model('gemini-4-neon', ['high'])], k1, '1.5.18');
+      expect(getAntigravityCatalog(k1)?.tier).toBeUndefined();
+
+      // 被动回填 tier 并落盘（含无目录冷槽独立保活且不伪造 0 模型目录）
+      const { rememberAntigravityCatalogTier, getAntigravityCatalogTier } = await import('./antigravityCatalog');
+      const coldKey = antigravityCatalogKeyForSlot(cliPath, 9);
+      rememberAntigravityCatalogTier(coldKey, { id: 'free-tier', name: 'Google AI Free' });
+      expect(getAntigravityCatalog(coldKey)).toBeUndefined();
+      expect(getAntigravityCatalogTier(coldKey)).toEqual({ id: 'free-tier', name: 'Google AI Free' });
+
+      // 混合矩阵被动同步不抹空既有非 variant 模型的 efforts/defaultEffort/contextWindow，且无变化时不涨 revision
+      const beforeRev = getAntigravityCatalog(k1)!.revision;
+      rememberAntigravityCatalog(
+        [
+          { slug: 'gemini-4-hydrogen', efforts: ['high'], defaultEffort: 'high', contextWindow: 1_000_000 },
+          { slug: 'gpt-oss-120b-medium', efforts: ['low', 'medium'], defaultEffort: 'medium' },
+        ],
+        k1,
+        '1.5.18',
+        { id: 'g1-pro-tier', name: 'Google AI Pro' },
+      );
+      const mergedRev = getAntigravityCatalog(k1)!.revision;
+      expect(mergedRev).toBeGreaterThan(beforeRev);
+      rememberAntigravityCatalog(
+        [
+          { slug: 'gemini-4-hydrogen', efforts: ['high'] },
+          { slug: 'gpt-oss-120b-medium', efforts: [] },
+        ],
+        k1,
+        '1.5.18',
+        { id: 'g1-pro-tier', name: 'Google AI Pro' },
+        { skipIfUnchanged: true },
+      );
+      expect(getAntigravityCatalog(k1)!.revision).toBe(mergedRev);
+      expect(getAntigravityCatalog(k1)?.models).toEqual([
+        expect.objectContaining({ slug: 'gemini-4-hydrogen', efforts: ['high'], defaultEffort: 'high', contextWindow: 1_000_000 }),
+        expect.objectContaining({ slug: 'gpt-oss-120b-medium', efforts: ['low', 'medium'], defaultEffort: 'medium' }),
+      ]);
+
+      // 快照防御性隔离：外部改写返回对象不污染缓存
+      const snap = getAntigravityCatalog(k1)!;
+      snap.models[0]!.efforts.push('mutated');
+      if (snap.tier) snap.tier.id = 'mutated';
+      expect(getAntigravityCatalog(k1)?.models[0]?.efforts).toEqual(['high']);
+      expect(getAntigravityCatalogTier(k1)?.id).toBe('g1-pro-tier');
+
+      rememberAntigravityCatalogTier(k1, { id: 'g1-ultra-tier', name: 'Google AI Ultra' });
+      expect(getAntigravityCatalogTier(k1)).toEqual({ id: 'g1-ultra-tier', name: 'Google AI Ultra' });
+
+      const persisted = JSON.parse(readFileSync(join(root, 'catalog-cache.json'), 'utf8')) as {
+        entries: Record<string, { tier?: { id?: string; name?: string } }>;
+        tiers?: Record<string, { id?: string; name?: string }>;
+      };
+      expect(persisted.entries[k1]?.tier).toEqual({ id: 'g1-ultra-tier', name: 'Google AI Ultra' });
+      expect(persisted.tiers?.[coldKey]).toEqual({ id: 'free-tier', name: 'Google AI Free' });
+
+      // 重新加载隔离模块实例：验证完整目录与冷槽独立 tier 均可从磁盘恢复
+      vi.resetModules();
+      const reloaded = await import('./antigravityCatalog');
+      reloaded.configureAntigravityCatalogCache(root);
+      expect(reloaded.getAntigravityCatalogTier(k1)).toEqual({ id: 'g1-ultra-tier', name: 'Google AI Ultra' });
+      expect(reloaded.getAntigravityCatalog(coldKey)).toBeUndefined();
+      expect(reloaded.getAntigravityCatalogTier(coldKey)).toEqual({ id: 'free-tier', name: 'Google AI Free' });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

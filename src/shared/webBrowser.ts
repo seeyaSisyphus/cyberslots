@@ -174,6 +174,8 @@ export interface WebViewState {
   certError?: WebTrustedCert;
   /** 批注模式激活中。 */
   annotating: boolean;
+  /** 待发送批注计数（SSOT 在主进程；内嵌与弹出态工具条同源展示）。 */
+  annotationCount?: number;
   /** 页面录制状态（明细经 webRecordingEvent 增量推送 + webRecordSnapshot 拉取）。 */
   recording: WebRecordingState;
   /** error 级 console 输出计数（明细留主进程内存，批注勾选时附带）。 */
@@ -216,6 +218,7 @@ export const WEB_VIEW_OFF: Omit<WebViewState, 'sessionId'> = {
   canBack: false,
   canForward: false,
   annotating: false,
+  annotationCount: 0,
   recording: { active: false, paused: false, stepCount: 0 },
   consoleErrorCount: 0,
   netErrorCount: 0,
@@ -583,7 +586,7 @@ export interface WebDomPickResult {
 export interface WebShortcutEvent {
   sessionId: string;
 
-  key: 'addressbar' | 'settings' | 'debugdrawer' | 'downloaddrawer' | 'weberrorreport' | 'find' | 'record-review';
+  key: 'addressbar' | 'settings' | 'debugdrawer' | 'downloaddrawer' | 'weberrorreport' | 'find' | 'record-review' | 'annotate-send-all' | 'annotate-list';
 }
 
 /** URL 池条目（按工程 root 分组持久化；query/hash 已剥离）。 */

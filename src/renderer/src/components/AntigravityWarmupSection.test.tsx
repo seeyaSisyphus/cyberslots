@@ -121,6 +121,8 @@ describe('AntigravityWarmupSection (Desktop)', () => {
     await flush();
 
     // 账号列表采用契约 149 中性复选行，含检测桶摘要；且扁平化去内层边框（整块仅一层 SettingGroup 外框）
+    expect(container.querySelector('[data-warmup-slot-badge="1"]')?.textContent).toBe('#1');
+    expect(container.querySelector('[data-warmup-slot-badge="2"]')?.textContent).toBe('#2');
     expect(container.textContent).toContain('paid@example.com');
     expect(container.textContent).toContain('free@example.com');
     expect(container.textContent).toContain('已检测桶：Claude / GPT · Gemini');
@@ -194,6 +196,7 @@ describe('AntigravityWarmupSection (Desktop)', () => {
     expect(accHeader).toBeTruthy();
     expect(channelRow).toBeTruthy();
     expect(accHeader?.contains(channelRow!)).toBe(false);
+    expect(accHeader?.querySelector('[data-warmup-slot-badge="1"]')?.textContent).toBe('#1');
     expect(accHeader?.textContent).toContain('paid@example.com');
     expect(accHeader?.textContent).not.toContain('Claude / GPT');
     expect(channelRow?.textContent).toContain('Claude / GPT');

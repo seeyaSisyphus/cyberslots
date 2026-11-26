@@ -28,6 +28,8 @@ import { dshPresetLabel } from '@shared/dshPresets';
 import { fmtTokens } from '@shared/format';
 import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useRaceStore } from '../store/raceStore';
+import { resolveEffectiveHostRaceLock, partitionHostRaces } from '@shared/raceM3Ui';
+import { ComposerRaceHistoryMenu, HostRaceLockBanner } from './race/RaceM3Controls';
 import { useT, useLang, raceStageKey } from '../i18n';
 import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useXAgentComposerPresence } from '../hooks/useXAgentComposerPresence';
@@ -330,10 +332,20 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
     t,
   });
 
+  const races = useRaceStore((s) => s.races);
+  const hostLockUnlockedKeys = useRaceStore((s) => s.hostLockUnlockedKeys);
+  const unlockHostLockOnce = useRaceStore((s) => s.unlockHostLockOnce);
+  const effectiveHostLock = resolveEffectiveHostRaceLock(Object.values(races), sessionId, hostLockUnlockedKeys);
+  const hostRaceLocked = !archived && Boolean(effectiveHostLock?.locked);
+  const hostLockStageLabel = effectiveHostLock
+    ? t(raceStageKey(effectiveHostLock.lock.stage, Boolean(races[effectiveHostLock.lock.raceId]?.roles?.racerC)))
+    : '';
+
   const send = (opts?: { force?: boolean }): void =>
     executeComposerSend({
       sessionId,
       archived,
+      hostLocked: hostRaceLocked,
       chipRef,
       text,
       attachments,
@@ -376,6 +388,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
     xagentCapable: canXAgent,
     xagentActive: xagentController.active,
     showCornerToggle: showCornerToggle && !archived,
+    expanded,
   });
   // 压缩能力（与移动端 SessionToolbar 同解：`!== false`）—— undefined（会话未启动过）
   // 按支持处理，启动后快照纠正。用于 CtxFullDialog 的前置入口收敛。
@@ -441,6 +454,8 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const images = attachments.filter((a) => a.isImage);
   const composerPlaceholder = composerPlaceholderText(t, {
     archived,
+    hostLocked: hostRaceLocked,
+    hostLockStageLabel,
     goalMode,
     swarmMode,
     isPlan,
@@ -555,13 +570,22 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
           )}
 
           {/* 代码选区引用改为行内胶囊（见 insertSelectionChip），不再占卡片行 */}
+          {effectiveHostLock?.locked && !archived && (
+            <HostRaceLockBanner
+              raceId={effectiveHostLock.lock.raceId}
+              stage={effectiveHostLock.lock.stage}
+              targetRole={effectiveHostLock.lock.targetRole}
+              hasRacerC={Boolean(races[effectiveHostLock.lock.raceId]?.roles?.racerC)}
+              onUnlockOnce={() => unlockHostLockOnce(effectiveHostLock.lockKey)}
+            />
+          )}
 
           <ChipInput
             ref={chipRef}
           onDraftSnapshot={(snapshot) => { if (restoredDraft.current) draftSnapshotRef.current = snapshot; }}
             value={text}
             onChange={setText}
-            disabled={archived}
+            disabled={archived || hostRaceLocked}
             onKeyDown={menus.onKeyDown}
             onImagePaste={media.handleImagePaste}
             onSelChipsChange={media.syncSelChips}
@@ -749,6 +773,7 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
               busy={busy}
               canFlipStop={canFlipStop}
               archived={archived}
+              raceLocked={hostRaceLocked}
               goalMode={goalMode}
               emptyInput={!text.trim() && attachments.length === 0 && selections.length === 0}
               onSend={() => send()}
@@ -995,12 +1020,20 @@ export function EngineBadge({
 
 /** 导出供单测：权限档位菜单的 portal 契约回归（菜单必须 portal 出底栏收放容器，
  *  否则被 overflow 裁剪链吃掉 → 「点了没反应、菜单弹不出来」）。 */
-export function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
+export function PermissionPicker({
+  sessionId,
+  align = 'left',
+  buttonClassName,
+}: {
+  sessionId: string;
+  align?: 'left' | 'right';
+  buttonClassName?: string;
+}): JSX.Element | null {
   const t = useT();
   const { options, current: shownCurrent, visible, select } = usePermissionModes(sessionId);
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
-  // 触发钮锚点：本组件在底栏 AnimatedBarItem 内，菜单必须走 Dropdown 的 anchor 通道
+  // 触发钮锚点：本组件在底栏 AnimatedBarItem / SideChatPanel 内，菜单必须走 Dropdown 的 anchor 通道
   // portal 到 body，就地 absolute 会被收放容器的 overflow 裁剪链裁没（点击无反应）。
   const btnRef = useRef<HTMLButtonElement>(null);
   const label = (m: PermissionMode): string => t(PERM_LABEL_KEYS[m]);
@@ -1015,14 +1048,18 @@ export function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Elem
         <button
           ref={btnRef}
           onClick={() => setOpen(!open)}
-          className="flex items-center whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
+          aria-label={label(shownCurrent)}
+          className={
+            buttonClassName ??
+            'flex items-center whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover'
+          }
         >
           {/* 选中态只显示档位图标，完整文案进 Tip */}
           <CurrentIcon size={13} />
         </button>
       </Tip>
       {menuOpen && (
-        <Dropdown onClose={() => setOpen(false)} leaving={leaving} anchor={btnRef.current}>
+        <Dropdown onClose={() => setOpen(false)} leaving={leaving} align={align} anchor={btnRef.current}>
           {options.map((m) => {
             const Icon = PERM_ICONS[m];
             return (
@@ -1280,8 +1317,9 @@ export function TowerToggle({
   );
 }
 
-/** 🏇 赛马入口 —— 赛马寄生于宿主对话，严格按当前会话过滤： *  · 本对话有未完成赛马 → 高亮（进行中=accent，待继续=警示色），点击直入赛马视图；
- *  · 只有已完成的 → 下拉（回顾 + 发起新赛马）；
+/** 🏇 赛马入口 —— 赛马寄生于宿主对话，严格按当前会话过滤：
+ *  · 本对话有历史赛马（doneOnes.length > 0）→ 下拉（未完成/历史回看 + 复用配置 + 无活跃时可发起新赛马）；
+ *  · 只有未完成赛马（无已完成历史）→ 高亮（进行中=accent，待继续=警示色），点击直入赛马视图；
  *  · 什么都没有 → 直接打开发起配置。其它对话的赛马一律不可见。 */
 function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
@@ -1295,12 +1333,15 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
   // 归属判定：宿主对话本身，或身处该赛马的某个角色会话内。
   // 与 RaceStatusPill 共用 racesForComposer，保证入口与浮层永远同口径。
   const mine = racesForComposer(Object.values(races), sessionId);
-  const unfinished = mine.filter((r) => r.stage !== 'done');
-  const doneOnes = mine.filter((r) => r.stage === 'done');
-  const running = unfinished.some((r) => !r.interrupted);
+  const { unfinished, finished: doneOnes } = partitionHostRaces(mine, sessionId);
+  // 身处角色会话（非宿主）时 mine 仍有归属赛马，但 partitionHostRaces 只收宿主会话，点击须直达该场次。
+  const roleRace = unfinished.length === 0 && doneOnes.length === 0 ? mine[0] : undefined;
+  const activeRoleRace = roleRace && roleRace.stage !== 'done' ? roleRace : undefined;
+  const displayUnfinished = unfinished.length > 0 ? unfinished : activeRoleRace ? [activeRoleRace] : [];
+  const running = displayUnfinished.some((r) => !r.interrupted);
   // 最近一场未完成赛马：tooltip 带上真实阶段，宿主对话里无需进赛马页
   // 就能知道「跑到哪了」；无未完成赛马时该值为 undefined。
-  const activeUnfinished = unfinished.find((r) => !r.interrupted) ?? unfinished[0];
+  const activeUnfinished = displayUnfinished.find((r) => !r.interrupted) ?? displayUnfinished[0];
   const unfinishedTip = activeUnfinished
     ? activeUnfinished.interrupted
       ? t('composerRaceResume')
@@ -1309,7 +1350,7 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
   // 图标与 text 着色（currentColor）：进行中=accent 色字、待继续=warn 色字。
   const tint = running
     ? 'bg-accent-soft font-medium text-accent'
-    : unfinished.length
+    : displayUnfinished.length
       ? 'bg-warn/15 font-medium text-warn hover:bg-bg-hover'
       : 'text-ink-faint hover:bg-bg-hover hover:text-ink';
   // 对齐 SwarmToggle 的灰/彩语义：本对话没配置过赛马时图标压淡（hover 恢复提示可点）。
@@ -1317,12 +1358,22 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
   return (
     <div className="relative">
       <Tip content={
-          unfinished.length ? unfinishedTip : doneOnes.length ? t('composerRaceReview') : t('composerRaceStart')
+          doneOnes.length || roleRace?.stage === 'done'
+            ? t('composerRaceReview')
+            : displayUnfinished.length
+              ? unfinishedTip
+              : t('composerRaceStart')
         }>
         <button
           ref={btnRef}
           onClick={() =>
-            unfinished.length ? openRace(unfinished[0]!.id) : doneOnes.length ? setOpen(!open) : openSetup()
+            doneOnes.length
+              ? setOpen(!open)
+              : roleRace
+                ? openRace(roleRace.id)
+                : unfinished.length
+                  ? openRace(unfinished[0]!.id)
+                  : openSetup()
           }
         className={`group flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${tint}`}
         >
@@ -1331,32 +1382,13 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
       </Tip>
       {menuOpen && (
         <Dropdown onClose={() => setOpen(false)} leaving={leaving} anchor={btnRef.current}>
-          <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('composerRaceMenu')}</div>
-          {doneOnes.map((r) => (
-            <DropdownItem
-              key={r.id}
-              active={false}
-              onClick={() => {
-                setOpen(false);
-                openRace(r.id);
-              }}
-            >
-              <span className="flex min-w-0 max-w-60 items-center gap-2">
-                <RaceHorse size={12} className="shrink-0" />
-                <span className="min-w-0 flex-1 truncate">{r.prompt}</span>
-                <span className="shrink-0 text-[10px] text-ink-faint">{t('statusDone')}</span>
-              </span>
-            </DropdownItem>
-          ))}
-          <DropdownItem
-            active={false}
-            onClick={() => {
-              setOpen(false);
-              openSetup();
-            }}
-          >
-            {t('composerNewRace')}
-          </DropdownItem>
+          <ComposerRaceHistoryMenu
+            unfinished={unfinished}
+            doneOnes={doneOnes}
+            onOpenRace={openRace}
+            onOpenSetup={openSetup}
+            onClose={() => setOpen(false)}
+          />
         </Dropdown>
       )}
     </div>

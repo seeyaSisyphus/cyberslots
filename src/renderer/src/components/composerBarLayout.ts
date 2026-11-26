@@ -54,8 +54,8 @@ export interface ComposerBarLayoutInput {
   cardWidth: number;
   /** 各左侧模式开关是否由当前引擎/会话支持（false = 不渲染，不占槽位也不进 + 菜单）。 */
   present: Readonly<Partial<Record<ComposerBarItemId, boolean>>>;
-  /** 各左侧模式开关当前是否处于激活态（激活项优先保留在底栏）。 */
-  active?: Partial<Record<ComposerBarItemId, boolean>>;
+  /** 各动作当前是否处于激活态（激活项优先保留在底栏）。 */
+  active?: Partial<Record<ComposerActionId, boolean>>;
   /** 长文收放按钮当前是否在底栏内联显示（仅 expand=auto 时作为触发信号）。 */
   showCornerToggle?: boolean;
   /** 右侧模型短显示名（如 "DeepSeek V4.1 Flash"）。 */
@@ -139,7 +139,6 @@ function toSharedPrev(prev: ComposerBarLayoutResult | null | undefined): SharedC
       goal: prev.hideGoal,
       files: true,
       photos: true,
-      voice: true,
       expand: prev.hideExpand ?? true,
     },
     hideEffort: prev.hideEffort,
@@ -321,6 +320,7 @@ export function useComposerBarLayout(
     xagentActive?: boolean;
     swarmMode?: boolean;
     showCornerToggle: boolean;
+    expanded?: boolean;
   },
 ): ComposerBarLayoutResult {
   const t = useT();
@@ -446,6 +446,7 @@ export function useComposerBarLayout(
       race: raceActive,
       xagent: opts.xagentActive,
       goal: opts.goalMode || opts.goalActive,
+      expand: opts.expanded,
     },
     showCornerToggle: opts.showCornerToggle,
     modelLabel,

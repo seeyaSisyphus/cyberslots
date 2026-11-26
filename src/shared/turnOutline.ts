@@ -12,7 +12,7 @@
  *    「本条提问之后、下一条提问之前的首条 text」位置配对，兼容全量历史形态。
  */
 
-import { isPinnableQuestion } from './questionPin';
+import { formatPinnedQuestionSelections, isPinnableQuestion } from './questionPin';
 
 /** 2 轮及以上问答才显示回合导航（桌面刻度条与手机标题菜单「回合目录」共用）。 */
 export const MIN_TURNS = 2;
@@ -31,6 +31,7 @@ export interface TurnOutlineSourceMessage {
   documentCount?: number;
   documentNames?: readonly string[];
   attachments?: readonly unknown[];
+  selections?: readonly unknown[];
   raceResult?: unknown;
 }
 
@@ -82,9 +83,17 @@ export function collectTurnOutline(messages: readonly TurnOutlineSourceMessage[]
   for (let e = 0; e < entries.length; e++) {
     const { msg, pos } = entries[e]!;
     const rawText = typeof msg.text === 'string' ? msg.text : '';
+    const question = rawText.replace(/\s+/g, ' ').trim() || formatPinnedQuestionSelections(msg.selections);
     if (
       msg.turnId === -1 &&
-      allUser.some((x) => x.turnId >= 0 && (typeof x.text === 'string' ? x.text : '') === rawText)
+      allUser.some((x) => {
+        if (x.turnId < 0) return false;
+        if (x.id === msg.id) return true;
+        const xRaw = typeof x.text === 'string' ? x.text : '';
+        if (rawText) return xRaw === rawText;
+        const xQ = xRaw.replace(/\s+/g, ' ').trim() || formatPinnedQuestionSelections(x.selections);
+        return question.length > 0 && xQ === question;
+      })
     ) {
       continue;
     }
@@ -101,7 +110,6 @@ export function collectTurnOutline(messages: readonly TurnOutlineSourceMessage[]
       }
     }
 
-    const question = rawText.replace(/\s+/g, ' ').trim();
     const heading = answer ? firstHeading(answer) : undefined;
     let snippet = answer ? plainText(answer) : '';
     if (heading && snippet.startsWith(heading)) {

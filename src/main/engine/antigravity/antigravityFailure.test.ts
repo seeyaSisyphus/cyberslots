@@ -233,5 +233,25 @@ describe('pollAntigravityFailureLog', () => {
       transient: true,
     });
   });
+
+  it('识别无 gRPC code 前缀的 agent executor error Quota reached 文案为 quota', () => {
+    const bareThirdPartyLog = parseAntigravityFailureLog(
+      'E1126 17:17:30.000000 101 errorreport.go:307] agent executor error: Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s.',
+    );
+    expect(bareThirdPartyLog).toMatchObject({ kind: 'quota' });
+    expect(antigravityFailureError(bareThirdPartyLog)).toMatchObject({
+      code: 'antigravity-quota-exhausted',
+      quotaExhausted: true,
+    });
+
+    const bareIndividualNotice = parseAntigravityTerminalNotice(
+      '⚠ failed to construct executor: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h10m.',
+    );
+    expect(bareIndividualNotice).toMatchObject({ kind: 'quota' });
+    expect(antigravityFailureError(bareIndividualNotice)).toMatchObject({
+      code: 'antigravity-quota-exhausted',
+      quotaExhausted: true,
+    });
+  });
 });
 

@@ -88,6 +88,7 @@ describe('remoteStore 赛马发令数据流', () => {
       prompt: 'task with racer C',
       roles: {},
       racerC: true,
+      maxRepairRounds: 8,
     });
     expect(callMock).toHaveBeenCalledWith(
       'race.create',
@@ -95,6 +96,7 @@ describe('remoteStore 赛马发令数据流', () => {
         parentSessionId: 'host',
         prompt: 'task with racer C',
         racerC: true,
+        maxRepairRounds: 8,
       }),
       expect.any(Number),
     );
@@ -149,6 +151,47 @@ describe('remoteStore 赛马发令数据流', () => {
     await useRemoteStore.getState().fireRace({ parentSessionId: 'host', prompt: 'p', roles: {} });
     const payload = callMock.mock.calls[0]![1] as Record<string, unknown>;
     expect('attachments' in payload).toBe(false);
+  });
+
+  it('P0-1 & P2-4：setRacePreJudgeMode 原子透传 preJudgeConfig 与 designateComment', async () => {
+    const updated: RemoteRaceGroup = {
+      ...group,
+      preJudgeMode: 'auto',
+      roles: { ...group.roles, preJudge: { engine: 'kimi', modelId: 'k3', effort: 'high' } },
+    };
+    callMock.mockResolvedValueOnce(updated);
+    const ok = await useRemoteStore.getState().setRacePreJudgeMode('r-new', {
+      mode: 'auto',
+      preJudgeConfig: { engine: 'kimi', modelId: 'k3', effort: 'high' },
+    });
+    expect(ok).toBe(true);
+    expect(callMock).toHaveBeenCalledWith(
+      'race.setPreJudgeMode',
+      {
+        raceId: 'r-new',
+        mode: 'auto',
+        preJudgeConfig: { engine: 'kimi', modelId: 'k3', effort: 'high' },
+      },
+      15_000,
+    );
+
+    callMock.mockResolvedValueOnce({ ...group, preJudgeMode: 'designate', designateStrategy: 'adoptB' });
+    const okDesignate = await useRemoteStore.getState().setRacePreJudgeMode('r-new', {
+      mode: 'designate',
+      designateStrategy: 'adoptB',
+      designateComment: '按 B 实施并保留测试',
+    });
+    expect(okDesignate).toBe(true);
+    expect(callMock).toHaveBeenCalledWith(
+      'race.setPreJudgeMode',
+      {
+        raceId: 'r-new',
+        mode: 'designate',
+        designateStrategy: 'adoptB',
+        designateComment: '按 B 实施并保留测试',
+      },
+      15_000,
+    );
   });
 
   it('race.list 返回非数组时 refreshRaces 安全降级为空', async () => {

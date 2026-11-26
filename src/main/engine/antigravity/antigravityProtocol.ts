@@ -1,4 +1,5 @@
 import type { InitializeResponse } from '@agentclientprotocol/sdk';
+import type { AntigravityAccountTierInfo } from '@shared/antigravity';
 import { cutText } from '@shared/text';
 
 export interface AntigravityAuthMethod {
@@ -28,6 +29,7 @@ export interface AntigravityInitializeInfo {
       fork: boolean;
       delete: boolean;
     };
+    tier: boolean;
     systemPromptAppend: boolean;
   };
 }
@@ -144,11 +146,31 @@ export function parseAntigravityInitialize(raw: InitializeResponse | unknown): A
         fork: capabilityMarker(sessions, 'fork', 'initialize.agentCapabilities.sessionCapabilities'),
         delete: capabilityMarker(sessions, 'delete', 'initialize.agentCapabilities.sessionCapabilities'),
       },
+      tier: agyRecord(antigravity.tier)
+        ? true
+        : booleanValue(
+            antigravity.tier,
+            'initialize.agentCapabilities._meta.antigravity.tier',
+          ),
       systemPromptAppend: booleanValue(
         systemPrompt.append,
         'initialize.agentCapabilities._meta.antigravity.systemPrompt.append',
       ),
     },
+  };
+}
+
+/** 从 ACP `session/new` / `session/load` / `session/resume` 响应提取官方 `_meta.antigravity.tier`。 */
+export function extractAntigravitySessionTier(session: unknown): AntigravityAccountTierInfo | undefined {
+  if (!agyRecord(session) || !agyRecord(session._meta)) return undefined;
+  const agy = session._meta.antigravity;
+  if (!agyRecord(agy) || !agyRecord(agy.tier)) return undefined;
+  const id = str(agy.tier.id)?.trim();
+  const name = str(agy.tier.name)?.trim();
+  if (!id && !name) return undefined;
+  return {
+    ...(id ? { id } : {}),
+    ...(name ? { name } : {}),
   };
 }
 

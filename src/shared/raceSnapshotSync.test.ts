@@ -4,7 +4,9 @@ import {
   classifyRaceSnapshotPull,
   classifyRaceSnapshotPush,
   fallbackRemoteGroupToViewModel,
+  viewModelToRemoteRaceGroup,
 } from './raceSnapshotSync';
+import { computeRaceViewStaticMeta, type RaceViewModel } from './raceViewModel';
 import type { RemoteRaceGroup } from './remote';
 
 describe('raceSnapshotSync · 单调序列判定', () => {
@@ -113,5 +115,52 @@ describe('raceSnapshotSync · 单调序列判定', () => {
     const haltedVm = fallbackRemoteGroupToViewModel({ ...auditing, interrupted: true });
     expect(haltedVm.banner.haltedAvailable).toBe(true);
     expect(haltedVm.roleViews.auditor?.canTune).toBe(false);
+  });
+
+  it('fallbackRemoteGroupToViewModel 与 viewModelToRemoteRaceGroup 透传 designateStrategy / designateFallbackReason / isDesignatedTarget', () => {
+    const legacyDesignate: RemoteRaceGroup = {
+      id: 'r-designate',
+      prompt: 'designate race',
+      stage: 'planning',
+      repairRound: 0,
+      designateStrategy: 'preferC',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+        racerC: { engine: 'claude', modelId: 'sonnet' },
+      },
+      sessions: { racerA: 'sa', racerB: 'sb', racerC: 'sc' },
+      roleViews: {},
+      finalPlanVersion: 0,
+      hasFinalPlan: false,
+      awaitingDecision: false,
+      awaitingFinalize: false,
+      preJudgeReviewing: false,
+      maxRepairRounds: 3,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const vm = fallbackRemoteGroupToViewModel(legacyDesignate);
+    expect(vm.preJudgeMode).toBe('designate');
+    expect(vm.designateStrategy).toBe('preferC');
+    expect(vm.roleViews.racerC?.isDesignatedTarget).toBe(true);
+    expect(vm.roleViews.racerA?.isDesignatedTarget).toBeUndefined();
+    expect(vm.pitRoles).not.toContain('preJudge');
+
+    const roundTrip = viewModelToRemoteRaceGroup(vm as RaceViewModel);
+    expect(roundTrip.designateStrategy).toBe('preferC');
+
+    // 剔除目标选手后清除 designateStrategy 并保留 designateFallbackReason
+    const fallbackVm = fallbackRemoteGroupToViewModel({
+      ...legacyDesignate,
+      designateStrategy: undefined,
+      designateFallbackReason: 'eliminated',
+      eliminated: ['racerC'],
+    });
+    expect(fallbackVm.designateStrategy).toBeUndefined();
+    expect(fallbackVm.designateFallbackReason).toBe('eliminated');
+    expect(fallbackVm.roleViews.racerC?.isDesignatedTarget).toBeUndefined();
+    expect(viewModelToRemoteRaceGroup(fallbackVm as RaceViewModel).designateFallbackReason).toBe('eliminated');
+    expect(computeRaceViewStaticMeta).toBeDefined();
   });
 });

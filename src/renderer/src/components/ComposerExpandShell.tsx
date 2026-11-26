@@ -127,9 +127,14 @@ export function ComposerCornerExpandButton({
       <button
         type="button"
         aria-label={label}
+        aria-pressed={expanded}
         onMouseDown={(e) => e.preventDefault()}
         onClick={onToggle}
-        className="flex shrink-0 items-center rounded-full px-2.5 py-1 text-ui text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-[0.98]"
+        className={`flex shrink-0 items-center rounded-full px-2.5 py-1 text-ui transition active:scale-[0.98] ${
+          expanded
+            ? 'bg-accent-soft font-medium text-accent hover:opacity-90'
+            : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+        }`}
       >
         {expanded ? (
           <Minimize2 size={13} className="shrink-0" />
@@ -154,7 +159,7 @@ export function AddMenuExpandItem({
   return (
     <button onClick={onClick} className={className}>
       {expanded ? (
-        <Minimize2 size={13} className="shrink-0 text-ink-faint" />
+        <Minimize2 size={13} className="shrink-0 text-accent" />
       ) : (
         <Maximize2 size={13} className="shrink-0 text-ink-faint" />
       )}

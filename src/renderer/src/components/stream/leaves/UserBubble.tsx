@@ -16,6 +16,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 're
 import { Braces, Check, ChevronDown, ChevronUp, Copy, Database, Globe, RotateCcw, TerminalSquare } from 'lucide-react';
 
 import type { UndoPreview } from '@shared/ipc';
+import { selectionChipMarker } from '@shared/selectionChips';
 import { escapeHtml } from '@shared/text';
 import type { ChatSelection, UnifiedMessage, WebDebugCard } from '@shared/types';
 import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
@@ -25,7 +26,7 @@ import { useT, type MsgKey } from '../../../i18n';
 import { useChatStore } from '../../../store/chatStore';
 import { useRaceStore } from '../../../store/raceStore';
 import { ATTACHMENT_IMAGE_RE, escapeAttr, splitChipMarkers } from '../../../chipMarkers';
-import { isAnnotationSelection, isCodeSelection, isTerminalSelection, selectionLineCount } from '../../../selections';
+import { isAnnotationSelection, isCodeSelection, isTerminalSelection, selectionLineCount, serializeSelections } from '../../../selections';
 import SelectionViewerModal from '../../SelectionViewerModal';
 import { Tip } from '../../Tip';
 import UndoConfirmDialog from '../../UndoConfirmDialog';
@@ -159,7 +160,16 @@ export async function buildQuestionCopyHtml(
   selections: ChatSelection[] | undefined,
   t: (key: MsgKey, params?: Record<string, string | number>) => string,
 ): Promise<string> {
-  const images = (attachments ?? []).filter((p) => ATTACHMENT_IMAGE_RE.test(p));
+  // 批注自带截图已由 data-sels 快照携带并在重发时经 annotationAttachmentPaths 自动带出，
+  // 排除出 data-copy-img 避免粘回输入框重发时另存为新临时路径导致重复上送两份图。
+  const annImgPaths = new Set(
+    (selections ?? []).flatMap((s) =>
+      isAnnotationSelection(s)
+        ? (s.attachmentPaths?.length ? s.attachmentPaths : s.attachmentPath ? [s.attachmentPath] : [])
+        : [],
+    ),
+  );
+  const images = (attachments ?? []).filter((p) => ATTACHMENT_IMAGE_RE.test(p) && !annImgPaths.has(p));
   const imgTags: string[] = [];
   for (const p of images) {
     // 取位图失败（附件在 attach 后被删、IPC 抖动）不该让整条复制流产：
@@ -168,23 +178,30 @@ export async function buildQuestionCopyHtml(
     if (dataUrl) imgTags.push(`<img data-copy-img="1" src="${dataUrl}" alt="">`);
   }
   const parts = splitChipMarkers(text, attachments, selections, t);
-  let body: string;
+  const presentSelIds = new Set(
+    (parts ?? []).flatMap((seg) => (seg.type === 'sel' || seg.type === 'ann' ? [seg.id] : [])),
+  );
+  const standaloneChips = (selections ?? [])
+    .filter((s) => !presentSelIds.has(s.id))
+    .map((s) => {
+      const ref = selectionChipMarker(s, t);
+      return ref.kind === 'annotation'
+        ? `<span data-chip="1" data-name="${escapeAttr(ref.name)}" data-path="${escapeAttr(ref.path)}" data-annid="${escapeAttr(ref.id)}">🔖 ${escapeHtml(ref.name)}</span>`
+        : `<span data-chip="1" data-name="${escapeAttr(ref.name + (ref.rangeLabel ?? ''))}" data-path="${escapeAttr(ref.path)}" data-selid="${escapeAttr(ref.id)}"><span>${escapeHtml(ref.name)}</span><span class="oc-sel-range">${escapeHtml(ref.rangeLabel ?? '')}</span></span>`;
+    })
+    .join(' ');
+  let body = '';
   if (parts) {
-    body = '';
     for (const seg of parts) {
-      if (seg.type === 'text') {
-        body += escapeHtml(seg.text);
-      } else if (seg.type === 'file') {
-        body += `<span data-chip="1" data-name="${escapeAttr(seg.name)}" data-path="${escapeAttr(seg.path)}">${escapeHtml(seg.name)}</span>`;
-      } else if (seg.type === 'sel') {
-        body += `<span data-chip="1" data-name="${escapeAttr(seg.name + seg.rangeLabel)}" data-path="${escapeAttr(seg.path)}" data-selid="${escapeAttr(seg.id)}"><span>${escapeHtml(seg.name)}</span><span class="oc-sel-range">${escapeHtml(seg.rangeLabel)}</span></span>`;
-      } else {
-        body += `<span data-chip="1" data-name="${escapeAttr(seg.name)}" data-path="${escapeAttr(seg.path)}" data-annid="${escapeAttr(seg.id)}">🔖 ${escapeHtml(seg.name)}</span>`;
-      }
+      if (seg.type === 'text') body += escapeHtml(seg.text);
+      else if (seg.type === 'file') body += `<span data-chip="1" data-name="${escapeAttr(seg.name)}" data-path="${escapeAttr(seg.path)}">${escapeHtml(seg.name)}</span>`;
+      else if (seg.type === 'sel') body += `<span data-chip="1" data-name="${escapeAttr(seg.name + seg.rangeLabel)}" data-path="${escapeAttr(seg.path)}" data-selid="${escapeAttr(seg.id)}"><span>${escapeHtml(seg.name)}</span><span class="oc-sel-range">${escapeHtml(seg.rangeLabel)}</span></span>`;
+      else body += `<span data-chip="1" data-name="${escapeAttr(seg.name)}" data-path="${escapeAttr(seg.path)}" data-annid="${escapeAttr(seg.id)}">🔖 ${escapeHtml(seg.name)}</span>`;
     }
   } else {
     body = escapeHtml(text);
   }
+  if (standaloneChips) body = body ? `${standaloneChips} ${body}` : standaloneChips;
   const selsAttr = selections?.length ? ` data-sels="${escapeAttr(JSON.stringify(selections))}"` : '';
   return `<div data-cyberslots-copy="1"${selsAttr}>${imgTags.join('')}${body}</div>`;
 }
@@ -237,7 +254,17 @@ function WebDebugMagicCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'user
 
 /** 浏览器批注魔法贴：从「发送到对话」进入输入框的批注引用，在对话区显示为摘要卡。
  *  整卡可点 → 打开 SelectionViewerModal 查看指令全文、元素截图与定位信息。 */
-function AnnotationSelectionCard({ sel, hasBottomMargin = false, onOpen }: { sel: Extract<ChatSelection, { kind: 'annotation' }>; hasBottomMargin?: boolean; onOpen?: (sel: ChatSelection) => void }): JSX.Element {
+function AnnotationSelectionCard({
+  sel,
+  index,
+  hasBottomMargin = false,
+  onOpen,
+}: {
+  sel: Extract<ChatSelection, { kind: 'annotation' }>;
+  index?: number;
+  hasBottomMargin?: boolean;
+  onOpen?: (sel: ChatSelection) => void;
+}): JSX.Element {
   const t = useT();
   return (
     <div
@@ -249,11 +276,32 @@ function AnnotationSelectionCard({ sel, hasBottomMargin = false, onOpen }: { sel
     >
       <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-line bg-bg-input text-[13px] leading-none">🔖</span>
       <div className="min-w-0 flex-1">
-        <div className="flex items-baseline gap-1 text-[12.5px] font-semibold leading-5 text-ink">
+        <div className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold leading-5 text-ink">
           <span className="shrink-0">{t('dbgAnnotation')}</span>
+          {index !== undefined && (
+            <span className="rounded bg-accent/15 px-1 font-mono text-[10.5px] font-semibold text-accent">#{index}</span>
+          )}
+          {sel.ownership === 'external' && !sel.windowTitle && (
+            <span className="rounded bg-bg-hover px-1.5 py-0.5 text-[10px] font-medium text-ink-soft">{t('webAnnExternal')}</span>
+          )}
+          {sel.ownership === 'env' && (
+            <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">{t('webKindEnv')}</span>
+          )}
+          {sel.stale && (
+            <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">{t('webAnnStaleDom')}</span>
+          )}
+          {sel.frameStale && (
+            <span className="rounded bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">{t('webAnnStale')}</span>
+          )}
         </div>
         <div className="mt-0.5 text-[12px] leading-5 text-ink-soft">{sel.instruction}</div>
-        {sel.selector && <Tip content={sel.selector} side="bottom"><div className="mt-0.5 truncate font-mono text-[11px] leading-4 text-ink-faint">{sel.selector}</div></Tip>}
+        {(sel.selector || sel.componentPath) && (
+          <Tip content={sel.selector || sel.componentPath!} side="bottom">
+            <div className="mt-0.5 truncate font-mono text-[11px] leading-4 text-ink-faint">
+              {sel.selector || sel.componentPath}
+            </div>
+          </Tip>
+        )}
         <Tip content={sel.url} side="bottom"><div className="mt-0.5 truncate font-mono text-[11px] leading-4 text-ink-faint">{sel.url}</div></Tip>
       </div>
     </div>
@@ -335,7 +383,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
   // 限高态：若先按全文撑开、等 effect 再收口，这条长提问被前插进 DOM 的那一帧会先
   // 排成全文高度（动辄上千 px），下一帧才回缩 —— 离底时这一缩会把 scrollTop 顶过
   // 新的 maxScroll，被钳到会话末尾（手机端实拍复现，见探针 probes/_mobile-scroll）。
-  const [viewingSel, setViewingSel] = useState<ChatSelection | null>(null);
+  const [viewing, setViewing] = useState<{ list: ChatSelection[]; index: number } | null>(null);
   const [textExpanded, setTextExpanded] = useState(false);
   const [textFit, setTextFit] = useState<'unknown' | 'overflow' | 'fit'>('unknown');
   const textRef = useRef<HTMLDivElement>(null);
@@ -402,7 +450,8 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
 
   const copyQuestion = (): void => {
     const images = (msg.attachments ?? []).filter((p) => ATTACHMENT_IMAGE_RE.test(p));
-    if (!msg.text && !images.length) return;
+    const plainFallback = msg.text || (msg.selections?.length ? serializeSelections(msg.selections).trim() : '');
+    if (!plainFallback && !images.length) return;
     void (async () => {
       // 剪贴板一次写入多表示：text/plain = 序列化正文（外部应用兼容）；
       // text/html = 应用内可还原容器（图片内嵌 + 胶囊 + 选区快照）；
@@ -415,11 +464,11 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
         images.length === 1
           ? ((await window.cyberslots.attachmentDataUrl(images[0]!).catch(() => null)) ?? undefined)
           : undefined;
-      await copyRich({ text: msg.text, html, imageDataUrl: imageDataUrl || undefined });
+      await copyRich({ text: plainFallback, html, imageDataUrl: imageDataUrl || undefined });
     })().catch(() => {
       // 最后一道网：前置步骤（如上一步的 buildQuestionCopyHtml）抛了也不能静默 ——
       // 退回纯文本复制并照常给反馈（旧实现的 .catch 覆盖到这里）。
-      void copyRich({ text: msg.text });
+      void copyRich({ text: plainFallback });
     });
   };
   // readOnly（子代理任务书合成气泡 `st-prompt`）：不走 copyQuestion —— 合成消息无附件，
@@ -442,7 +491,8 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
 
   return (
     <div className="group/user flex flex-col items-end">
-      <div className="max-w-[80%]">
+      <div className="flex w-full min-w-0 flex-col items-end">
+        <div className="min-w-0 max-w-[80%]">
         {/* bg-hover 而非 bg-active：气泡文字与底色对比高一档；探针证实二者同为
             LCD 渲染路径，用户实拍「气泡提问不清晰」是对比度问题而非文字栅格化模糊。 */}
         <div className={`whitespace-pre-wrap rounded-sheet bg-bg-hover ${bubblePaddingClass} text-body [overflow-wrap:anywhere]`}>
@@ -452,19 +502,20 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
           )}
           {/* 手机上传文档 — 只读胶囊行；与移动端气泡同构，文档名不再缺席 */}
           <UserDocumentChips attachments={msg.attachments} bottomMarginClass={layout.documentMarginBottomClass} />
-          {/* 浏览器批注魔法贴：从批注卡「发送到对话」进入输入框的引用 */}
+          {/* 浏览器批注魔法贴：直接发送或多条批注汇总同样以魔法贴卡展示，点击看全文+截图+定位 */}
           {annSelections.map((sel, idx) => (
             <AnnotationSelectionCard
               key={sel.id}
               sel={sel as Extract<ChatSelection, { kind: 'annotation' }>}
+              index={annSelections.length > 1 ? idx + 1 : undefined}
               hasBottomMargin={idx < annSelections.length - 1 || hasFollowingContent}
-              onOpen={setViewingSel}
+              onOpen={() => setViewing({ list: annSelections, index: idx })}
             />
           ))}
           {/* 调试数据魔法贴：摘要卡 + 折叠原文；普通提问仍走原正文渲染 */}
           {msg.webDebugCard && <WebDebugMagicCard msg={msg} />}
-          {/* 正文：未展开时限高 + 底部渐隐遮罩（风格对齐 PlanDocCard 预览） */}
-          {!msg.webDebugCard && (
+          {/* 正文：未展开时限高 + 底部渐隐遮罩（风格对齐 PlanDocCard 预览）；纯卡片提问不占空行 */}
+          {!msg.webDebugCard && !!msg.text && (
             <>
           <div className="relative">
             <div
@@ -472,7 +523,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
               className="overflow-hidden"
               style={textExpanded || !clamped ? undefined : { maxHeight: clampPx }}
             >
-              {renderUserTextWithChips(msg.text, msg.attachments, msg.selections, sessionId, t, setViewingSel)}
+              {renderUserTextWithChips(msg.text, msg.attachments, msg.selections, sessionId, t, (sel) => setViewing({ list: [sel], index: 0 }))}
             </div>
             {overflowing && !textExpanded && (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-bg-hover to-transparent" />
@@ -489,6 +540,7 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
           )}
             </>
           )}
+        </div>
         </div>
         <UserMessageFlagBadge sentAsGoal={msg.sentAsGoal} xagentDispatch={msg.xagentDispatch} />
       </div>
@@ -522,9 +574,10 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
         />
       )}
       <SelectionViewerModal
-        open={!!viewingSel}
-        onClose={() => setViewingSel(null)}
-        selections={viewingSel ? [viewingSel] : null}
+        open={!!viewing}
+        onClose={() => setViewing(null)}
+        selections={viewing?.list ?? null}
+        initialIndex={viewing?.index}
       />
     </div>
   );

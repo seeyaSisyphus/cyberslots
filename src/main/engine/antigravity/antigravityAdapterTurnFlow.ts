@@ -80,8 +80,8 @@ export function classifyAntigravityStartFailure(input: {
   const authHint =
     input.accountSlot && input.accountSlot > 1
       ? L(
-          `请在设置 → Antigravity → 账号 ${input.accountSlot} 完成隔离账号登录`,
-          `Sign in to isolated account ${input.accountSlot} under Settings → Antigravity`,
+          `请在设置 → Antigravity → #${input.accountSlot} 完成隔离账号登录`,
+          `Sign in to isolated account #${input.accountSlot} under Settings → Antigravity`,
         )
       : L('请先运行 agy acp --login 完成官方登录', 'Run agy acp --login to sign in');
   const startCode = auth

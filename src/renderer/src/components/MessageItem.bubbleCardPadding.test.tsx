@@ -282,4 +282,43 @@ describe('提问气泡内卡片/附件边距对称契约', () => {
     const bubble = host.querySelector('.rounded-sheet');
     expect(bubble?.classList.contains('px-3')).toBe(true);
   });
+
+  it('纯批注魔法贴气泡：多卡渲染 #1/#2 序号与元信息标签，不渲染空文本行且点击打开对应序号详情', async () => {
+    const sel1: AnnotationSelection = {
+      kind: 'annotation',
+      id: 'ann-m1',
+      instruction: '修按钮对齐',
+      selector: '#btn-1',
+      ownership: 'external',
+      url: 'https://example.com',
+    };
+    const sel2: AnnotationSelection = {
+      kind: 'annotation',
+      id: 'ann-m2',
+      instruction: '改文字颜色',
+      selector: '#btn-2',
+      stale: true,
+      url: 'https://example.com',
+    };
+    const msg = userMsg({
+      text: '',
+      selections: [sel1, sel2],
+    });
+    const host = await render(msg);
+    const bubble = host.querySelector('.rounded-sheet')!;
+    expect(bubble.textContent).toContain('#1');
+    expect(bubble.textContent).toContain('#2');
+    expect(bubble.textContent).toContain('修按钮对齐');
+    expect(bubble.textContent).toContain('改文字颜色');
+    expect(bubble.querySelector('.overflow-hidden')).toBeNull();
+
+    // 点击第二张批注卡：打开模态窗默认落到 2/2 而不是回 1
+    const cards = bubble.querySelectorAll<HTMLElement>('.bg-bg-panel[role="button"]');
+    expect(cards).toHaveLength(2);
+    await act(async () => {
+      cards[1]!.click();
+    });
+    expect(document.body.textContent).toContain('2/2');
+    expect(document.body.textContent).toContain('改文字颜色');
+  });
 });

@@ -2,7 +2,7 @@
  * EngineReadyPanel — 引擎就绪检查面板（04-48）：
  *  - 接入 `useEngineConfigsSnapshot()` + `@shared/onboarding` 区分三态：
  *    `ready`（CLI + 凭据就绪）/ `needs-auth`（已装 CLI 待登录或配置）/ `missing`（未检测到）
- *  - `mode="adaptive"`（默认）：至少有 1 个就绪引擎时突出已就绪徽章与待配置引擎，
+ *  - `mode="adaptive"`（默认）：至少有 1 个就绪引擎时居中展示就绪引擎徽章与待配置引擎，
  *    把未检测到引擎折叠进可展开抽屉以控制首屏高度；0 个就绪时展开可交互手风琴指引
  *  - 任意未就绪/已安装引擎行可点击展开：展示对应安装命令、登录/初始化命令（可一键复制）、
  *    本地配置路径提示，以及直达「设置 → 对应引擎页」的深链按钮
@@ -227,28 +227,30 @@ export default function EngineReadyPanel({
   const readyEntries = summary.entries.filter((e) => e.status === 'ready');
 
   return (
-    <div className="w-full space-y-2">
+    <div className="w-full space-y-2.5">
       {isFastPath && (
         <div
           data-testid="onboarding-ready-strip"
-          className="flex flex-wrap items-center gap-1.5 rounded-xl border border-line bg-bg-panel px-3 py-2.5"
+          className="flex flex-col items-center gap-2 rounded-xl border border-line bg-bg-panel px-4 py-3 text-center"
         >
-          <span className="mr-1 text-[11px] font-medium text-ink-soft">
+          <span className="text-[11px] font-medium text-ink-soft">
             {t('onboardingEngineReadySummary', { n: readyEntries.length })}
           </span>
-          {readyEntries.map((entry) => (
-            <button
-              key={entry.id}
-              type="button"
-              onClick={() => goEngineSettings(entry.id)}
-              className="inline-flex items-center gap-1.5 rounded-full border border-accent/30 bg-accent/10 px-2.5 py-1 text-[11.5px] font-medium text-ink transition hover:border-accent/60 hover:bg-accent/15"
-            >
-              <EngineIcon engine={entry.id} size={13} />
-              <span>{ENGINE_LABELS[entry.id]}</span>
-              {entry.version && <span className="font-mono text-[10px] text-ink-faint">v{entry.version}</span>}
-              <Check size={11} className="text-accent" />
-            </button>
-          ))}
+          <div className="flex flex-wrap items-center justify-center gap-1.5">
+            {readyEntries.map((entry) => (
+              <button
+                key={entry.id}
+                type="button"
+                onClick={() => goEngineSettings(entry.id)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-accent/30 bg-accent/10 px-2.5 py-1 text-[11.5px] font-medium text-ink transition hover:border-accent/60 hover:bg-accent/15"
+              >
+                <EngineIcon engine={entry.id} size={13} />
+                <span>{ENGINE_LABELS[entry.id]}</span>
+                {entry.version && <span className="font-mono text-[10px] text-ink-faint">v{entry.version}</span>}
+                <Check size={11} className="text-accent" />
+              </button>
+            ))}
+          </div>
         </div>
       )}
 
@@ -258,37 +260,38 @@ export default function EngineReadyPanel({
         </div>
       )}
 
-      {isFastPath && summary.missing.length > 0 && (
-        <button
-          type="button"
-          data-testid="onboarding-toggle-missing"
-          onClick={() => setShowMissing((v) => !v)}
-          className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-ink-faint transition hover:text-ink"
-        >
-          <ChevronDown
-            size={13}
-            className={`transition-transform duration-150 ${showMissing ? 'rotate-180' : ''}`}
-          />
-          <span>
-            {showMissing
-              ? t('onboardingHideOtherEngines')
-              : t('onboardingShowOtherEngines', { n: summary.missing.length })}
-          </span>
-        </button>
-      )}
+      <div className="flex flex-wrap items-center justify-center gap-3">
+        {isFastPath && summary.missing.length > 0 && (
+          <button
+            type="button"
+            data-testid="onboarding-toggle-missing"
+            onClick={() => setShowMissing((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <ChevronDown
+              size={13}
+              className={`transition-transform duration-150 ${showMissing ? 'rotate-180' : ''}`}
+            />
+            <span>
+              {showMissing
+                ? t('onboardingHideOtherEngines')
+                : t('onboardingShowOtherEngines', { n: summary.missing.length })}
+            </span>
+          </button>
+        )}
 
-      <div className="flex items-start justify-between gap-3">
-        <p className="min-w-0 flex-1 text-[11px] leading-4 text-ink-faint">{t('onboardingEngineMissingHelp')}</p>
         <button
           type="button"
           onClick={() => void reprobe()}
           disabled={probing}
-          className="flex shrink-0 items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
         >
           {probing ? <BrandSpinner size={12} color="var(--accent)" /> : <RotateCcw size={12} />}
           {t('onboardingReprobe')}
         </button>
       </div>
+
+      <p className="text-center text-[11px] leading-4 text-ink-faint">{t('onboardingEngineMissingHelp')}</p>
     </div>
   );
 }

@@ -64,7 +64,7 @@ export function MobileComposerExpandShell({
         className={
           floating
             ? 'absolute inset-x-0 bottom-0 z-20 flex max-h-full flex-col px-3.5 pt-1'
-            : ''
+            : 'flex flex-col'
         }
         style={{
           paddingBottom: 'max(6px, env(safe-area-inset-bottom, 0px))',
@@ -74,8 +74,8 @@ export function MobileComposerExpandShell({
         <div
           ref={cardRef}
           data-composer-card=""
-          className={`relative rounded-modal shadow-[0_2px_12px_rgba(0,0,0,0.04)] ${
-            floating ? 'flex min-h-0 flex-1 flex-col' : ''
+          className={`relative flex flex-col rounded-modal shadow-[0_2px_12px_rgba(0,0,0,0.04)] ${
+            floating ? 'min-h-0 flex-1' : ''
           }`}
           style={{
             border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)',
@@ -174,7 +174,11 @@ export function MobileComposerBarExpandButton({
         onToggle();
       }}
       aria-label={expanded ? t('collapse') : t('expandInput')}
-      className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:text-ink active:scale-90"
+      aria-pressed={expanded}
+      className={`relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90 ${
+        expanded ? 'text-accent' : 'text-ink-soft active:text-ink'
+      }`}
+      style={{ color: expanded ? 'var(--accent)' : 'var(--ink-soft)' }}
     >
       {expanded ? <Minimize2 size={13.5} /> : <Maximize2 size={13.5} />}
     </button>
@@ -199,12 +203,14 @@ export function MobileMoreMenuExpandItem({
     >
       <span className="flex h-5 w-5 shrink-0 items-center justify-center">
         {expanded ? (
-          <Minimize2 size={14} className="text-ink-soft" />
+          <Minimize2 size={14} className="text-accent" />
         ) : (
           <Maximize2 size={14} className="text-ink-soft" />
         )}
       </span>
-      <span className="min-w-0 flex-1 text-ink">{expanded ? t('collapse') : t('expandInput')}</span>
+      <span className="min-w-0 flex-1 truncate whitespace-nowrap text-ink">
+        {expanded ? t('collapse') : t('expandInput')}
+      </span>
     </button>
   );
 }

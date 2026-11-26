@@ -1,10 +1,18 @@
 import { engineSupportsAgentPreset } from './engineCapabilities';
-import { RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode, type RaceRole } from './race';
+import {
+  RACE_ADOPT_STRATEGIES,
+  RACE_MAX_REPAIR_OPTIONS,
+  RACE_ROLES,
+  type RaceAdoptStrategy,
+  type RaceMaxRepairRounds,
+  type RacePreJudgeMode,
+  type RaceRole,
+} from './race';
 import { LEGACY_ENGINE_ID_OMP_RPC, normalizeEngineId, type RaceRoleDefaultSetting, type RaceSettings } from './types';
 
 export const RACE_DEFAULT_ROLES: readonly RaceRole[] = [...RACE_ROLES, 'preJudge'];
 export const RACE_PRE_JUDGE_MODES: readonly RacePreJudgeMode[] = ['off', 'suggest', 'auto', 'designate'];
-export const RACE_ADOPT_STRATEGIES: readonly RaceAdoptStrategy[] = ['adoptA', 'adoptB', 'adoptC', 'preferA', 'preferB', 'preferC'];
+export { RACE_ADOPT_STRATEGIES };
 export const RACE_BUILDER_AGENT_PRESETS = ['standard', 'minimal'] as const;
 export type RaceBuilderAgentPreset = (typeof RACE_BUILDER_AGENT_PRESETS)[number];
 
@@ -76,6 +84,7 @@ export interface RaceSettingsPatch {
   enableRacerC?: boolean;
   defaultPreJudgeMode?: RacePreJudgeMode;
   defaultDesignateStrategy?: RaceAdoptStrategy | null;
+  defaultMaxRepairRounds?: RaceMaxRepairRounds;
   roles?: Partial<Record<RaceRole, RaceRoleDefaultPatch>>;
 }
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -113,6 +122,15 @@ export function mergeRaceSettingsPatch(current: RaceSettings, raw: unknown): Rac
       if (!RACE_ADOPT_STRATEGIES.includes(raw.defaultDesignateStrategy as RaceAdoptStrategy)) return null;
       next.defaultDesignateStrategy = raw.defaultDesignateStrategy as RaceAdoptStrategy;
     }
+  }
+  if (raw.defaultMaxRepairRounds !== undefined) {
+    if (
+      typeof raw.defaultMaxRepairRounds !== 'number' ||
+      !(RACE_MAX_REPAIR_OPTIONS as readonly number[]).includes(raw.defaultMaxRepairRounds)
+    ) {
+      return null;
+    }
+    next.defaultMaxRepairRounds = raw.defaultMaxRepairRounds as RaceMaxRepairRounds;
   }
   if (raw.roles === undefined) return next;
   if (!isRecord(raw.roles)) return null;

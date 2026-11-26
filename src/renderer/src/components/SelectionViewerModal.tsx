@@ -14,8 +14,10 @@ import OverlaySurface from './OverlaySurface';
 export interface SelectionViewerModalProps {
   open: boolean;
   onClose: () => void;
-  /** 一次展示一个选区；传入多个（如排队消息携带多枚选区）时头部提供左右切换。 */
+  /** 一次展示一个选区；传入多个（如排队消息 / 多条批注）时头部提供左右切换。 */
   selections?: ChatSelection[] | null;
+  /** 多选区打开时的起始定位索引（默认 0）。 */
+  initialIndex?: number;
 }
 
 /**
@@ -30,6 +32,7 @@ export default function SelectionViewerModal({
   open,
   onClose,
   selections,
+  initialIndex = 0,
 }: SelectionViewerModalProps): JSX.Element | null {
   const t = useT();
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
@@ -40,11 +43,14 @@ export default function SelectionViewerModal({
   if (selections?.length) lastListRef.current = selections;
   const list = selections?.length ? selections : lastListRef.current;
 
-  // 多选区列表的当前位次：每次打开回到首个；列表缩短时钳位防越界。
+  // 多选区列表的当前位次：每次打开按 initialIndex 定位；列表缩短时钳位防越界。
   const [idx, setIdx] = useState(0);
   useEffect(() => {
-    if (open) setIdx(0);
-  }, [open]);
+    if (open) {
+      const max = Math.max(0, (selections?.length ?? 1) - 1);
+      setIdx(Math.max(0, Math.min(initialIndex, max)));
+    }
+  }, [open, initialIndex, selections?.length]);
   const cur = Math.min(idx, Math.max(0, list.length - 1));
   const sel = list[cur] ?? null;
 
@@ -76,23 +82,32 @@ export default function SelectionViewerModal({
         : ann
           ? ann.url
           : '';
-  // 批注元素裁剪图（附件路径 → data URL；附件已被清理时静默不渲染该区块）。
-  const [shotUrl, setShotUrl] = useState<string | null>(null);
+  // 批注元素裁剪图 + 粘贴图（全部附件路径 → data URL；已清理附件静默跳过）。
+  const annImagePathsKey = useMemo(() => {
+    const paths = ann?.attachmentPaths?.length
+      ? ann.attachmentPaths
+      : ann?.attachmentPath
+        ? [ann.attachmentPath]
+        : [];
+    return paths.join('\0');
+  }, [ann?.attachmentPath, ann?.attachmentPaths]);
+  const [shotUrls, setShotUrls] = useState<string[]>([]);
   useEffect(() => {
-    setShotUrl(null);
-    const p = ann?.attachmentPath;
-    if (!p) return;
+    setShotUrls([]);
+    if (!annImagePathsKey) return;
+    const paths = annImagePathsKey.split('\0').filter(Boolean);
+    if (!paths.length) return;
     let alive = true;
-    void window.cyberslots
-      .attachmentDataUrl(p)
-      .then((d) => {
-        if (alive && d) setShotUrl(d);
-      })
-      .catch(() => undefined);
+    void Promise.all(
+      paths.map((p) => window.cyberslots.attachmentDataUrl(p).catch(() => null)),
+    ).then((urls) => {
+      if (!alive) return;
+      setShotUrls(urls.filter((u): u is string => !!u));
+    });
     return () => {
       alive = false;
     };
-  }, [ann?.attachmentPath]);
+  }, [annImagePathsKey]);
 
   const lines: string[] = useMemo(() => {
     if (!selText) return [];
@@ -176,6 +191,7 @@ export default function SelectionViewerModal({
                 <div className="flex items-center gap-1.5 pt-0.5">
                   <Tip content={sourcePath} onlyOverflow>
                     <span className="block max-w-[360px] truncate font-mono text-[11px] text-ink-faint/80">
+                      {sourcePath}
                     </span>
                   </Tip>
                   {!isAnn && !isRace && typeof window.cyberslots?.openIn === 'function' && (
@@ -276,7 +292,7 @@ export default function SelectionViewerModal({
         {/* 内容主体查看区 */}
         <div className="min-h-0 flex-1 overflow-auto bg-bg-input p-2 scroll-quiet">
           {ann ? (
-            <AnnotationBody ann={ann} shotUrl={shotUrl} />
+            <AnnotationBody ann={ann} shotUrls={shotUrls} />
           ) : lines.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-3 py-16 text-center text-ink-faint">
               <BrandHero size={48} />
@@ -334,8 +350,8 @@ export default function SelectionViewerModal({
   );
 }
 
-/** 批注详情主体：指令全文 + 元素截图 + 结构化定位信息（目标/组件/源码/页面/区域）。 */
-function AnnotationBody({ ann, shotUrl }: { ann: AnnotationSelection; shotUrl: string | null }): JSX.Element {
+/** 批注详情主体：指令全文 + 元素截图/粘贴图 + 结构化定位信息（目标/组件/源码/页面/区域）。 */
+function AnnotationBody({ ann, shotUrls }: { ann: AnnotationSelection; shotUrls: string[] }): JSX.Element {
   const t = useT();
   return (
     <div className="space-y-3 p-2">
@@ -346,11 +362,13 @@ function AnnotationBody({ ann, shotUrl }: { ann: AnnotationSelection; shotUrl: s
         </div>
       </section>
 
-      {shotUrl && (
+      {shotUrls.length > 0 && (
         <section>
           <div className="mb-1 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('annScreenshot')}</div>
-          <div className="flex justify-center rounded-xl border border-line bg-bg-panel p-2">
-            <img src={shotUrl} alt="" draggable={false} className="max-h-[300px] max-w-full select-none rounded-lg" />
+          <div className="flex flex-wrap justify-center gap-2 rounded-xl border border-line bg-bg-panel p-2">
+            {shotUrls.map((url, idx) => (
+              <img key={idx} src={url} alt="" draggable={false} className="max-h-[300px] max-w-full select-none rounded-lg" />
+            ))}
           </div>
         </section>
       )}
@@ -358,16 +376,32 @@ function AnnotationBody({ ann, shotUrl }: { ann: AnnotationSelection; shotUrl: s
       <section>
         <div className="mb-1 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('annMetaTitle')}</div>
         <div className="space-y-1.5 rounded-xl border border-line bg-bg-panel px-3 py-2.5">
+          {ann.stale && <MetaRow label="DOM" value={t('webAnnStaleDom')} />}
+          {ann.frameStale && <MetaRow label="HMR" value={t('webAnnStale')} />}
           {ann.selector && <MetaRow label={t('annMetaTarget')} value={ann.selector} />}
           {ann.componentPath && <MetaRow label={t('annMetaComponent')} value={ann.componentPath} />}
+          {ann.framePath?.length ? <MetaRow label={t('annMetaFrame')} value={ann.framePath.join(' > ')} /> : null}
+          {ann.shadowPath?.length ? <MetaRow label={t('annMetaShadow')} value={ann.shadowPath.join(' > ')} /> : null}
           {ann.componentSource && <MetaRow label={t('annMetaSource')} value={ann.componentSource} />}
-          <MetaRow label={t('annMetaPage')} value={ann.url} />
+          {ann.microApp && (ann.microApp.name || ann.microApp.url) && (
+            <MetaRow label={t('annMetaMicroApp')} value={`${ann.microApp.name} (${ann.microApp.url})`} />
+          )}
+          <MetaRow label={t('annMetaPage')} value={ann.title ? `${ann.title} — ${ann.url}` : ann.url} />
           {ann.box && (
             <MetaRow
               label={t('annMetaBox')}
               value={`${Math.round(ann.box.x)},${Math.round(ann.box.y)} ${Math.round(ann.box.width)}×${Math.round(ann.box.height)}`}
             />
           )}
+          {ann.viewport && (
+            <MetaRow
+              label={t('annMetaViewport')}
+              value={`${ann.viewport.width}×${ann.viewport.height} @${ann.viewport.dpr}x`}
+            />
+          )}
+          {ann.elementText && <MetaRow label={t('annMetaText')} value={ann.elementText} />}
+          {ann.styleSummary && <MetaRow label={t('annMetaStyle')} value={ann.styleSummary} />}
+          {ann.consoleErrors?.length ? <MetaRow label={t('annMetaConsole')} value={ann.consoleErrors.join('\n')} /> : null}
         </div>
       </section>
     </div>

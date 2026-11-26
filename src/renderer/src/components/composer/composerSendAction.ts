@@ -11,6 +11,7 @@ import { annotationAttachmentPaths, type Attachment } from './composerHelpers';
 export interface ComposerSendContext {
   sessionId: string;
   archived: boolean;
+  hostLocked?: boolean;
   chipRef: MutableRefObject<ChipInputHandle | null>;
   text: string;
   attachments: Attachment[];
@@ -36,7 +37,7 @@ export interface ComposerSendContext {
 }
 
 export function executeComposerSend(ctx: ComposerSendContext): void {
-  if (ctx.archived) return;
+  if (ctx.archived || ctx.hostLocked) return;
   // text state 不含胶囊文本（chip 走 attachments 独立通道）；发送时取
   // DOM 的完整序列化（含 `name(path)`），供 UserBubble 解析回行内 chip。
   const rawText = ctx.chipRef.current?.getSerializedText()?.trim() ?? ctx.text.trim();
@@ -48,7 +49,7 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
     const annPaths = annotationAttachmentPaths(ctx.selections);
     const paths =
       ctx.attachments.length || annPaths.length
-        ? [...ctx.attachments.map((a) => a.path), ...annPaths]
+        ? Array.from(new Set([...ctx.attachments.map((a) => a.path), ...annPaths]))
         : undefined;
     ctx.setText('');
     for (const a of ctx.attachments) if (a.preview) URL.revokeObjectURL(a.preview);
@@ -75,7 +76,7 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
   const annPaths = annotationAttachmentPaths(ctx.selections);
   const paths =
     ctx.attachments.length || annPaths.length
-      ? [...ctx.attachments.map((a) => a.path), ...annPaths]
+      ? Array.from(new Set([...ctx.attachments.map((a) => a.path), ...annPaths]))
       : undefined;
   const sels = ctx.selections.length ? ctx.selections : undefined;
   ctx.setText('');

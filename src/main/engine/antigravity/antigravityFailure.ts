@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { L } from '../../i18n';
+import { hasAntigravityQuotaReachedHeader } from '../../providers/antigravity/antigravityQuota';
 import { antigravityDiagnostic } from './antigravityProtocol';
 import {
   isAntigravityGenericResourceExhausted,
@@ -149,6 +150,15 @@ function classifyAntigravityGrpcDetail(
 }
 
 /** 当日志尚未落盘或为空时，直接解析末尾官方状态行（例如 `⚠ UNAUTHENTICATED (code 401): ...`）。 */
+function parseAntigravityExecutorError(text: string): AntigravityFailureDetail | undefined {
+  const executorMatch = /((?:failed to construct executor|agent executor error):\s*.+)$/i.exec(text);
+  if (!executorMatch?.[1]) return undefined;
+  const detail = antigravityDiagnostic(executorMatch[1]);
+  if (hasAntigravityQuotaReachedHeader(detail)) return { kind: 'quota', detail };
+  if (isAntigravityModelUnavailableDetail(detail)) return { kind: 'model-unavailable', detail };
+  return { kind: 'upstream', detail };
+}
+
 export function parseAntigravityTerminalNotice(notice: string | undefined): AntigravityFailureDetail | undefined {
   if (!notice) return undefined;
   const detected = extractDetectedLocation(notice);
@@ -156,11 +166,7 @@ export function parseAntigravityTerminalNotice(notice: string | undefined): Anti
   if (locationPhrase) return buildLocationFailure(locationPhrase[0], detected);
   const match = GRPC_STATUS_RE.exec(notice);
   if (match?.[1]) return classifyAntigravityGrpcDetail(match[1], notice, detected);
-  const executorMatch = /((?:failed to construct executor|agent executor error):\s*.+)$/i.exec(notice);
-  if (!executorMatch?.[1]) return undefined;
-  const detail = antigravityDiagnostic(executorMatch[1]);
-  if (isAntigravityModelUnavailableDetail(detail)) return { kind: 'model-unavailable', detail };
-  return { kind: 'upstream', detail };
+  return parseAntigravityExecutorError(notice);
 }
 
 function antigravityTokenExpiredError(detail: AntigravityFailureDetail): AntigravityFailureError {
@@ -186,11 +192,9 @@ export function parseAntigravityFailureLog(text: string): AntigravityFailureDeta
     if (locationPhrase) return buildLocationFailure(locationPhrase[0], detected);
     const match = GRPC_STATUS_RE.exec(line);
     if (!match?.[1]) {
-      const executorMatch = /((?:failed to construct executor|agent executor error):\s*.+)$/i.exec(line);
-      if (!executorMatch?.[1]) continue;
-      const detail = antigravityDiagnostic(executorMatch[1]);
-      if (isAntigravityModelUnavailableDetail(detail)) return { kind: 'model-unavailable', detail };
-      return { kind: 'upstream', detail };
+      const executorFailure = parseAntigravityExecutorError(line);
+      if (executorFailure) return executorFailure;
+      continue;
     }
     return classifyAntigravityGrpcDetail(match[1], text, detected);
   }

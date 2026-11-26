@@ -365,6 +365,7 @@ export function ComposerSendButton({
   busy,
   canFlipStop,
   archived,
+  raceLocked = false,
   goalMode,
   emptyInput,
   onSend,
@@ -381,6 +382,7 @@ export function ComposerSendButton({
   busy: boolean;
   canFlipStop: boolean;
   archived: boolean;
+  raceLocked?: boolean;
   goalMode: boolean;
   emptyInput: boolean;
   onSend: () => void;
@@ -394,7 +396,7 @@ export function ComposerSendButton({
       <Tip content={goalMode ? t('goalSet') : undefined} disabled={!goalMode}>
         <button
           onClick={onSend}
-          disabled={archived || emptyInput}
+          disabled={archived || raceLocked || emptyInput}
           aria-label={goalMode ? t('goalSet') : t('send')}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
         >
@@ -434,6 +436,7 @@ export function ComposerSendButton({
       <Tip content={injectable ? t('injectIntoRun') : t('enqueue')}>
         <button
           onClick={onSend}
+          disabled={raceLocked}
           onContextMenu={(e) => {
             if (!canFlipStop) return;
             e.preventDefault();
@@ -685,7 +688,7 @@ export function AddMenuItems({
   const blockedCls = toolSupport !== 'supported' ? ' opacity-45 cursor-not-allowed' : '';
   const CurrentPermIcon = PERM_ICONS[permCurrent];
   const orderSource = menuActions ?? COMPOSER_ACTION_PRIORITY;
-  const utilityNodes: Partial<Record<ComposerActionId, JSX.Element | null>> = {
+  const itemNodes: Partial<Record<ComposerActionId, JSX.Element | null>> = {
     files: collapsed.filesMenuVisible ? (
       <button
         key="files"
@@ -710,8 +713,6 @@ export function AddMenuItems({
         }}
       />
     ) : null,
-  };
-  const modeNodes: Partial<Record<ComposerActionId, JSX.Element | null>> = {
     plan: collapsed.planVisible ? (
       <Tip key="plan" content={!planSupported ? t('planUnsupportedDsh') : undefined} disabled={planSupported}>
         <button
@@ -837,10 +838,13 @@ export function AddMenuItems({
       </button>
     ) : null,
   };
+  const hasAnyMenuItem =
+    collapsed.filesMenuVisible || collapsed.expandMenuVisible || collapsed.hasAnyCollapsed;
 
   return (
     <>
-      {orderSource.map((id) => utilityNodes[id] ?? null)}
+      {orderSource.map((id) => itemNodes[id] ?? null)}
+      {hasAnyMenuItem && <div className="my-1 border-t border-line" />}
       <Tip content={blockedHint} disabled={!blockedHint}>
         <button onClick={() => onOpenControl('browser')} className={item + blockedCls}>
           <Globe size={13} className="shrink-0 text-ink-faint" />
@@ -855,13 +859,6 @@ export function AddMenuItems({
       </Tip>
 
       {antigravitySwitch}
-
-      {collapsed.hasAnyCollapsed && (
-        <>
-          <div className="my-1 border-t border-line" />
-          {orderSource.map((id) => modeNodes[id] ?? null)}
-        </>
-      )}
     </>
   );
 }

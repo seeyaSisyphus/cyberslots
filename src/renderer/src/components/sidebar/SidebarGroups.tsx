@@ -19,7 +19,9 @@ import { Archive, Check, ChevronRight, ChevronsDownUp, ChevronsUpDown, CircleAle
 import type { EngineId, SessionMeta, WorkspaceInfo } from '@shared/types';
 
 import { useChatStore } from '../../store/chatStore';
+import { useRaceStore } from '../../store/raceStore';
 import { useSidebarLayoutStore } from '../../store/sidebarLayoutStore';
+import { summarizeDesktopSessionDeleteWarning } from '../hostRaceDeleteWarn';
 import { rlog } from '../../log/logger';
 import { useT } from '../../i18n';
 import { GROUP_VISIBLE_DEFAULT, GROUP_VISIBLE_STEPS, groupShowMoreCopyKind, groupStepIncrement, nextGroupVisibleLimit } from '@shared/groupExpand';
@@ -552,6 +554,15 @@ export function ProjectGroup({
   const t = useT();
   const createSession = useChatStore((s) => s.createSession);
   const deleteSession = useChatStore((s) => s.deleteSession);
+  const races = useRaceStore((s) => s.races);
+  const workspacesSetting = useChatStore((s) => s.settings?.workspaces);
+  const removeFromSidebarWarn = useMemo(() => {
+    const wsIds = new Set((workspacesSetting ?? []).map((w) => w.id));
+    const ids = allSessions
+      .filter((x) => x.archived && inProject(x, cwd) && (!x.workspaceId || !wsIds.has(x.workspaceId)))
+      .map((x) => x.id);
+    return summarizeDesktopSessionDeleteWarning(races, ids, t);
+  }, [races, allSessions, workspacesSetting, cwd, t]);
   // 组内是否还有未归档会话（取全量列表，不受侧栏筛选器影响）。谓词与
   // groupSessions 的项目分组规则一致（inProject：worktree 会话归源仓库组）：
   // 无 workspaceId 或其 workspaceId 不在现有工作区集内（孤儿）才算本项目成员
@@ -652,9 +663,9 @@ export function ProjectGroup({
               icon: <Trash2 size={13} />,
               label: t('removeWorkspace'),
               danger: true,
-              confirmLabel: t('confirmDelete'),
+              confirmLabel: removeFromSidebarWarn.confirmLabel ?? t('confirmDelete'),
               disabled: hasLiveSessions,
-              title: hasLiveSessions ? t('removeWorkspaceBlocked') : undefined,
+              title: hasLiveSessions ? t('removeWorkspaceBlocked') : (removeFromSidebarWarn.warningText ?? undefined),
               onClick: () => void removeFromSidebar(),
             },
           ]}

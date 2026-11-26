@@ -1,6 +1,6 @@
 import { type RefObject, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { CornerDownRight, ImagePlus, MessageCircle, Paperclip, X, Zap } from 'lucide-react';
-import type { RaceInterventionMode } from '@shared/race';
+import { raceInterventionModes, type RaceInterventionMode } from '@shared/race';
 import { useT } from '../i18n';
 import type { DraftDocument, LocalImage } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
@@ -15,6 +15,7 @@ export interface MobileRaceInterventionDockProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   steerNative: boolean;
+  options?: readonly RaceInterventionMode[];
   mode: RaceInterventionMode;
   onModeChange: (mode: RaceInterventionMode) => void;
   text: string;
@@ -24,6 +25,7 @@ export interface MobileRaceInterventionDockProps {
   hasKeptAttachments: boolean;
   keptAttachmentCount: number;
   sending: boolean;
+  canSubmit?: boolean;
   touch: boolean;
   fileInputRef: RefObject<HTMLInputElement>;
   docInputRef: RefObject<HTMLInputElement>;
@@ -37,6 +39,7 @@ export interface MobileRaceInterventionDockProps {
 interface ModeOption {
   id: RaceInterventionMode;
   label: string;
+  shortLabel: string;
   icon: 'zap' | 'queue';
   warn?: boolean;
 }
@@ -51,6 +54,7 @@ export default function RaceInterventionDock({
   open,
   onOpenChange,
   steerNative,
+  options: modeOptionsProp,
   mode,
   onModeChange,
   text,
@@ -60,6 +64,7 @@ export default function RaceInterventionDock({
   hasKeptAttachments,
   keptAttachmentCount,
   sending,
+  canSubmit: canSubmitProp,
   touch,
   fileInputRef,
   docInputRef,
@@ -74,18 +79,28 @@ export default function RaceInterventionDock({
   const segBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
 
+  const allowedModes = modeOptionsProp ?? raceInterventionModes(steerNative);
   const options = useMemo<ModeOption[]>(
     () =>
-      steerNative
-        ? [
-            { id: 'steer', label: t('raceSteerModeNow'), icon: 'zap' },
-            { id: 'after_turn', label: t('raceSteerModeAfterTurn'), icon: 'queue' },
-          ]
-        : [
-            { id: 'after_turn', label: t('raceSteerModeAfterTurn'), icon: 'queue' },
-            { id: 'interrupt', label: t('raceSteerModeInterrupt'), icon: 'zap', warn: true },
-          ],
-    [steerNative, t],
+      allowedModes.map((id) =>
+        id === 'steer'
+          ? { id: 'steer', label: t('raceSteerModeNow'), shortLabel: t('raceSteerModeNowShort'), icon: 'zap' }
+          : id === 'after_turn'
+            ? {
+                id: 'after_turn',
+                label: t('raceSteerModeAfterTurn'),
+                shortLabel: t('raceSteerModeAfterTurnShort'),
+                icon: 'queue',
+              }
+            : {
+                id: 'interrupt',
+                label: t('raceSteerModeInterrupt'),
+                shortLabel: t('raceSteerModeInterruptShort'),
+                icon: 'zap',
+                warn: true,
+              },
+      ),
+    [allowedModes, t],
   );
 
   useLayoutEffect(() => {
@@ -116,7 +131,7 @@ export default function RaceInterventionDock({
 
   const isInterrupt = mode === 'interrupt';
   const canSubmit =
-    !sending && (Boolean(text.trim()) || images.length > 0 || docs.length > 0 || hasKeptAttachments);
+    canSubmitProp ?? (!sending && (Boolean(text.trim()) || images.length > 0 || docs.length > 0 || hasKeptAttachments));
   const placeholder =
     mode === 'after_turn'
       ? t('raceSteerPlaceholderAfterTurn')
@@ -333,6 +348,7 @@ export default function RaceInterventionDock({
                   type="button"
                   role="radio"
                   aria-checked={active}
+                  aria-label={opt.label}
                   data-steer-mode={opt.id}
                   ref={(el) => {
                     segBtnRefs.current[opt.id] = el;
@@ -363,7 +379,7 @@ export default function RaceInterventionDock({
                       style={{ color: active ? 'var(--accent)' : undefined }}
                     />
                   )}
-                  <span className="whitespace-nowrap">{opt.label}</span>
+                  <span className="whitespace-nowrap">{opt.shortLabel}</span>
                 </button>
               );
             })}

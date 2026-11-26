@@ -93,6 +93,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       const prev = existingIdx >= 0 ? messages[existingIdx]! : undefined;
       const raceResult = event.raceResult ?? (prev?.kind === 'user' ? prev.raceResult : undefined);
       const xagentDispatch = event.xagentDispatch ?? (prev?.kind === 'user' ? prev.xagentDispatch : undefined);
+      const webDebugCard = event.webDebugCard ?? (prev?.kind === 'user' ? prev.webDebugCard : undefined);
       const echo: UnifiedMessage = prev?.kind === 'user'
         ? {
             ...prev,
@@ -100,6 +101,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             text: event.text,
             attachments: event.attachments,
             ...(event.selections?.length ? { selections: event.selections } : {}),
+            ...(webDebugCard ? { webDebugCard } : {}),
             ...(raceResult ? { raceResult } : {}),
             ...(xagentDispatch ? { xagentDispatch } : {}),
             sentAsGoal: event.sentAsGoal || prev.sentAsGoal,
@@ -111,6 +113,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
             text: event.text,
             attachments: event.attachments,
             ...(event.selections?.length ? { selections: event.selections } : {}),
+            ...(webDebugCard ? { webDebugCard } : {}),
             ...(raceResult ? { raceResult } : {}),
             ...(xagentDispatch ? { xagentDispatch } : {}),
             sentAsGoal: event.sentAsGoal || undefined,
@@ -122,6 +125,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
         prev.text === echo.text &&
         prev.sentAsGoal === echo.sentAsGoal &&
         prev.selections === echo.selections &&
+        prev.webDebugCard === echo.webDebugCard &&
         prev.raceResult === echo.raceResult &&
         xagentDispatchSignature(prev.xagentDispatch) === xagentDispatchSignature(echo.xagentDispatch)
       ) {

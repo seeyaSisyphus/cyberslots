@@ -1,27 +1,32 @@
 import { type ChangeEvent, type KeyboardEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { CornerDownRight, ImagePlus, MessageCircle, X, Zap } from 'lucide-react';
-import type { RaceInterventionMode } from '@shared/race';
+import { CornerDownRight, ImagePlus, MessageCircle, Paperclip, X, Zap } from 'lucide-react';
+import { raceInterventionModes, type RaceInterventionMode } from '@shared/race';
+import { MOBILE_DOCUMENT_EXTENSIONS } from '@shared/mobileAttachmentPolicy';
 import { useT } from '../../i18n';
-import type { PastedImage } from '../../hooks/usePasteImages';
+import type { DraftAttachment } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { IconButton } from '../IconButton';
+import { FileTypeIcon } from '../MessageItem';
 import { PastedImageTray } from '../PastedImageTray';
 import { Tip } from '../Tip';
+
+const DESKTOP_DOC_ACCEPT = MOBILE_DOCUMENT_EXTENSIONS.map((ext) => `.${ext}`).join(',');
 
 export interface RaceInterventionDockProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   steerNative: boolean;
+  options?: readonly RaceInterventionMode[];
   mode: RaceInterventionMode;
   onModeChange: (mode: RaceInterventionMode) => void;
   text: string;
   onTextChange: (text: string) => void;
-  images: PastedImage[];
-  imagePaths: readonly string[];
-  imagesSaving: boolean;
+  attachments: readonly DraftAttachment[];
+  attachmentsSaving: boolean;
+  canSubmit?: boolean;
   onPaste: (e: React.ClipboardEvent) => void;
   onAddFiles: (files: File[]) => void;
-  onRemoveImage: (id: string) => void;
+  onRemoveAttachment: (path: string) => void;
   sending: boolean;
   borderless?: boolean;
   onKeyDown: (e: KeyboardEvent<HTMLTextAreaElement>) => void;
@@ -44,16 +49,17 @@ export default function RaceInterventionDock({
   open,
   onOpenChange,
   steerNative,
+  options: optionsProp,
   mode,
   onModeChange,
   text,
   onTextChange,
-  images,
-  imagePaths,
-  imagesSaving,
+  attachments,
+  attachmentsSaving,
+  canSubmit: canSubmitProp,
   onPaste,
   onAddFiles,
-  onRemoveImage,
+  onRemoveAttachment,
   sending,
   borderless = false,
   onKeyDown,
@@ -61,22 +67,22 @@ export default function RaceInterventionDock({
 }: RaceInterventionDockProps): JSX.Element {
   const t = useT();
   const fileRef = useRef<HTMLInputElement>(null);
+  const docFileRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const segBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
 
+  const allowedModes = optionsProp ?? raceInterventionModes(steerNative);
   const options = useMemo<ModeOption[]>(
     () =>
-      steerNative
-        ? [
-            { id: 'steer', label: t('raceSteerModeNow'), icon: 'zap' },
-            { id: 'after_turn', label: t('raceSteerModeAfterTurn'), icon: 'queue' },
-          ]
-        : [
-            { id: 'after_turn', label: t('raceSteerModeAfterTurn'), icon: 'queue' },
-            { id: 'interrupt', label: t('raceSteerModeInterrupt'), icon: 'zap', warn: true },
-          ],
-    [steerNative, t],
+      allowedModes.map((id) =>
+        id === 'steer'
+          ? { id: 'steer', label: t('raceSteerModeNow'), icon: 'zap' }
+          : id === 'after_turn'
+            ? { id: 'after_turn', label: t('raceSteerModeAfterTurn'), icon: 'queue' }
+            : { id: 'interrupt', label: t('raceSteerModeInterrupt'), icon: 'zap', warn: true },
+      ),
+    [allowedModes, t],
   );
 
   // 滑动分段胶囊实测几何定位（遵循 ui.md 滑动高亮胶囊几何与宽度同构规范）
@@ -113,8 +119,14 @@ export default function RaceInterventionDock({
     if (files.length) onAddFiles(files);
   };
 
+  const imageAtts = useMemo(
+    () => attachments.filter((a) => a.isImage).map((a) => ({ id: a.path, path: a.path, preview: a.preview })),
+    [attachments],
+  );
+  const docAtts = useMemo(() => attachments.filter((a) => !a.isImage), [attachments]);
+
   const isInterrupt = mode === 'interrupt';
-  const canSubmit = (Boolean(text.trim()) || imagePaths.length > 0) && !sending && !imagesSaving;
+  const canSubmit = canSubmitProp ?? ((Boolean(text.trim()) || attachments.length > 0) && !sending && !attachmentsSaving);
   const placeholder =
     mode === 'after_turn'
       ? t('raceSteerPlaceholderAfterTurn')
@@ -199,13 +211,33 @@ export default function RaceInterventionDock({
           onKeyDown={onKeyDown}
           className="block max-h-[112px] min-h-[40px] w-full resize-none bg-transparent px-3 pb-1 pt-2.5 text-[12.5px] leading-relaxed text-ink outline-none placeholder:text-ink-faint"
         />
-        {images.length > 0 && (
+        {imageAtts.length > 0 && (
           <PastedImageTray
-            images={images}
-            onRemove={onRemoveImage}
+            images={imageAtts}
+            onRemove={onRemoveAttachment}
             removeLabel={t('raceSteerRemoveImage')}
             className="px-2.5 pb-1"
           />
+        )}
+        {docAtts.length > 0 && (
+          <div className="flex flex-wrap gap-1.5 px-2.5 pb-1">
+            {docAtts.map((doc) => (
+              <Tip key={doc.path} content={doc.path}>
+                <span className="inline-flex max-w-52 items-center gap-1 rounded-lg border border-line bg-bg-panel px-2 py-0.5 text-[11px] text-ink-soft">
+                  <FileTypeIcon name={doc.name} size={11} />
+                  <span className="truncate">{doc.name}</span>
+                  <IconButton
+                    bare
+                    label={t('removeAttachment')}
+                    onClick={() => onRemoveAttachment(doc.path)}
+                    className="flex shrink-0 items-center justify-center rounded-full p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                  >
+                    <X size={10} />
+                  </IconButton>
+                </span>
+              </Tip>
+            ))}
+          </div>
         )}
         <div className="flex flex-wrap items-center gap-1.5 px-2 pb-1.5 pt-1">
           <input
@@ -216,12 +248,27 @@ export default function RaceInterventionDock({
             className="hidden"
             onChange={pickFiles}
           />
+          <input
+            ref={docFileRef}
+            type="file"
+            accept={DESKTOP_DOC_ACCEPT}
+            multiple
+            className="hidden"
+            onChange={pickFiles}
+          />
           <IconButton
             label={t('addImage')}
             onClick={() => fileRef.current?.click()}
             disabled={sending}
           >
             <ImagePlus size={14} />
+          </IconButton>
+          <IconButton
+            label={t('addFiles')}
+            onClick={() => docFileRef.current?.click()}
+            disabled={sending}
+          >
+            <Paperclip size={14} />
           </IconButton>
 
           {/* 两档滑动分段胶囊：外层 rounded-lg p-0.5 + 内层 rounded-[6px] 严格同心 */}
@@ -275,7 +322,7 @@ export default function RaceInterventionDock({
             })}
           </div>
 
-          {imagesSaving && (
+          {attachmentsSaving && (
             <span className="flex items-center gap-1 text-[11px] text-ink-faint">
               <BrandSpinner size={10} color="var(--accent)" />
               <span>{t('raceSteeringUploading')}</span>

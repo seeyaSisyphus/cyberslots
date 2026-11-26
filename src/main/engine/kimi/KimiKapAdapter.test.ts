@@ -1573,6 +1573,23 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
     await adapter.dispose();
   });
 
+  it('★ 回归：续跑回合在旧 prompt finally 恢复前已收尾切 idle → finally 不再重复发第二个 idle', async () => {
+    const { adapter, as, events } = makeRetryAdapter();
+    vi.stubGlobal('fetch', vi.fn(async () => okEnvelope({ prompt_id: 'msg-steer-race' })));
+    const first = adapter.prompt('hello');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    as.onEvent('turn.started', { agentId: 'main', turnId: 0, localTurn: 1, promptId: 'msg-steer-race' });
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 0, localTurn: 1, reason: 'interrupted' });
+    as.onEvent('turn.started', { agentId: 'main', turnId: 1, localTurn: 2, promptId: 'steer-cont' });
+    as.onEvent('turn.ended', { agentId: 'main', turnId: 1, localTurn: 2, reason: 'completed' });
+    await first;
+
+    const idles = events.filter((event) => event.type === 'session.status' && event.status === 'idle');
+    expect(idles).toHaveLength(1);
+    await adapter.dispose();
+  });
+
   it('★ 回归：重叠 prompt 与续跑的 step usage 按 localTurn 独立结算', async () => {
     const { adapter, as, events } = makeRetryAdapter();
     vi.stubGlobal('fetch', vi.fn(async () => okEnvelope({ prompt_id: 'msg-usage' })));

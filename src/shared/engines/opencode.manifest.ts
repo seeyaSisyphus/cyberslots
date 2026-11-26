@@ -35,7 +35,7 @@ export const OPENCODE_MANIFEST = {
     { slug: 'general', displayName: 'general', description: 'opencode 内置通用子代理。', prompt: '', model: 'inherit' },
     { slug: 'explore', displayName: 'explore', icon: '🔍', description: 'opencode 内置代码库探索者。', prompt: '', model: 'inherit' },
   ],
-  sidechatIsolation: 'guard',
+  sidechatIsolation: 'none',
   raceReadOnlyMode: { permissionMode: 'default', planMode: true },
   fiveImageLimit: false,
   toolTerminalSemantics: 'fold-merged',

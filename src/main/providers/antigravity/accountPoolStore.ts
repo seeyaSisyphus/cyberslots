@@ -18,11 +18,11 @@ import { join } from 'node:path';
 
 import {
   ANTIGRAVITY_DEFAULT_SLOTS,
-  antigravityModelRequiresPro,
   antigravityQuotaHasProChannels,
   antigravityQuotaLacksProChannels,
   antigravityRequiredQuotaWindows,
   isAntigravityAccountSlot,
+  isAntigravityWeeklyOnlyFreeQuota,
   type AntigravityAccountQuotaView,
   type AntigravityAccountSlotId,
   type AntigravityAccountView,
@@ -588,24 +588,20 @@ export function reconcileProDowngrade(input: {
   proDowngraded: Set<AntigravityAccountSlotId>;
   unavailableModels: Map<AntigravityAccountSlotId, Set<string>>;
 }): void {
-  const completeGeminiFree = antigravityRequiredQuotaWindows('gemini').every((win) =>
-    input.quota.windows.some((item) => item.channel === 'gemini' && item.window === win),
-  );
+  const completeGeminiFree =
+    antigravityRequiredQuotaWindows('gemini').every((win) =>
+      input.quota.windows.some((item) => item.channel === 'gemini' && item.window === win),
+    ) || isAntigravityWeeklyOnlyFreeQuota(input.quota);
   if (
     antigravityQuotaHasProChannels(input.previousQuota) &&
     antigravityQuotaLacksProChannels(input.quota) &&
     completeGeminiFree
   ) {
     input.proDowngraded.add(input.slot);
-    log.warn('engine.antigravity', 'account Pro channels disappeared; Pro models unavailable', { slot: input.slot });
+    log.warn('engine.antigravity', 'account Pro channels disappeared; thirdParty channel unavailable', { slot: input.slot });
   } else if (antigravityQuotaHasProChannels(input.quota)) {
     input.proDowngraded.delete(input.slot);
-    const blocked = input.unavailableModels.get(input.slot);
-    if (blocked) {
-      for (const key of blocked) {
-        if (antigravityModelRequiresPro(key)) blocked.delete(key);
-      }
-      if (blocked.size === 0) input.unavailableModels.delete(input.slot);
-    }
+    // 恢复 Pro 通道后整体解除该槽历史不可用模型记录（不再局限于旧硬编码清单，涵盖 neon/carbon/未来新模型）。
+    input.unavailableModels.delete(input.slot);
   }
 }

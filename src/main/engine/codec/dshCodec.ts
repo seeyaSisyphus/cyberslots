@@ -151,7 +151,7 @@ import { isAbsolutePath, isSamePath } from '../../util/pathFlavor';
 import { dshHome, dshNativeHandoverAvailable, dshNativeHandoverRefusal, peekDshVersion, MIN_DSH_VERSION_FOR_NATIVE_HANDOVER } from '../dsh/resolveDsh';
 import { collectNativeImages, parseRasterImage, publishContentAddressedFile, type NativeImagePayload } from './imagePayload';
 import { DEFAULT_MAX_IMAGES } from './inlineImages';
-import { answeredLabel, toolResultBody } from './nativeShared';
+import { answeredLabel, toolResultBody, userMessageTextWithSelections } from './nativeShared';
 // 子代理卡的**判据与随行文案**（跨引擎单一真源，见该文件头）。dsh 的落位是**降级
 // 形态**（无子代理工具 → 注记 + 命令文本 + 配对回执），见 dshSubagentCommand 与
 // dshSubagentNoteText 的注释；判据与目标/结果的标注口径仍与其余四个引擎共用一份。
@@ -1003,8 +1003,9 @@ export function encodeDshSessionLog(
     });
     stats.images += images.length;
     stats.imagesSkipped += skippedImages;
+    const baseText = userMessageTextWithSelections(m);
     return {
-      text: plain.length ? `${m.text}\n（附件: ${plain.join(', ')}）` : m.text,
+      text: plain.length ? `${baseText}\n（附件: ${plain.join(', ')}）` : baseText,
       images: images.map(imageAttachment),
     };
   };

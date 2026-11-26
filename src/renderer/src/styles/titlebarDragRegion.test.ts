@@ -69,9 +69,11 @@ describe('无边框窗口标题条拖拽区与 Portal 浮层契约', () => {
     expect(INDEX_HTML).toMatch(/<div\s+id="root">/);
   });
 
-  it('DotMenu 仍 portal 到 document.body（浮层豁免规则的适用前提）', () => {
+  it('DotMenu 经 PopoverSurface portal 到 document.body（浮层豁免规则的适用前提）', () => {
     const dotMenu = readFileSync(resolve(__dirname, '../components/DotMenu.tsx'), 'utf8');
-    expect(dotMenu).toContain('document.body');
+    const popoverSurface = readFileSync(resolve(__dirname, '../components/PopoverSurface.tsx'), 'utf8');
+    expect(dotMenu).toContain('<PopoverSurface');
+    expect(popoverSurface).toContain('document.body');
   });
 });
 

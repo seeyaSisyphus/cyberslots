@@ -79,6 +79,28 @@ export function raceRoleSupportsNativeSteer(
   return capabilityOf(engine, 'steer')?.state !== 'unsupported';
 }
 
+const NATIVE_STEER_INTERVENTION_MODES: readonly RaceInterventionMode[] = ['steer', 'after_turn', 'interrupt'];
+const QUEUED_ONLY_INTERVENTION_MODES: readonly RaceInterventionMode[] = ['after_turn', 'interrupt'];
+
+/** 赛马介入坞可用模式列表（契约 422）：支持原生 steer 开放三档，否则开放两档；首项为默认档位。 */
+export function raceInterventionModes(steerNative: boolean): readonly RaceInterventionMode[] {
+  return steerNative ? NATIVE_STEER_INTERVENTION_MODES : QUEUED_ONLY_INTERVENTION_MODES;
+}
+
+/** 赛马介入坞默认投递模式（支持原生 steer 时默认 `'steer'`，否则 `'after_turn'`）。 */
+export function defaultRaceInterventionMode(steerNative: boolean): RaceInterventionMode {
+  return steerNative ? 'steer' : 'after_turn';
+}
+
+/** 将介入模式裁剪到当前引擎支持的可用集合内（不合法时回落默认档位）。 */
+export function clampRaceInterventionMode(
+  mode: RaceInterventionMode | undefined,
+  steerNative: boolean,
+): RaceInterventionMode {
+  const allowed = raceInterventionModes(steerNative);
+  return mode && allowed.includes(mode) ? mode : defaultRaceInterventionMode(steerNative);
+}
+
 /** 角色中途/失败/中止换人时的轻量结构化交接事实（不转发前任全量聊天，避免噪声与跑偏锚定）。 */
 export interface RaceRoleHandoffNote {
   reason: 'mid-turn' | 'failed' | 'stopped';
@@ -95,6 +117,73 @@ export interface RaceStageNote {
 }
 
 export const RACE_ROLES: readonly RaceRole[] = ['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor'] as const;
+
+export const RACE_MAX_REPAIR_OPTIONS = [2, 3, 5, 8] as const;
+export type RaceMaxRepairRounds = (typeof RACE_MAX_REPAIR_OPTIONS)[number];
+export const DEFAULT_MAX_REPAIR_ROUNDS: RaceMaxRepairRounds = 5;
+
+export function sanitizeRaceMaxRepairRounds(
+  raw: unknown,
+  fallback: RaceMaxRepairRounds = DEFAULT_MAX_REPAIR_ROUNDS,
+): RaceMaxRepairRounds {
+  return typeof raw === 'number' && (RACE_MAX_REPAIR_OPTIONS as readonly number[]).includes(raw)
+    ? (raw as RaceMaxRepairRounds)
+    : fallback;
+}
+
+export const REOPEN_MIN_ROUNDS = 1;
+export const REOPEN_MAX_ROUNDS = 10;
+export const DEFAULT_REOPEN_ADD_ROUNDS = 2;
+
+export function clampReopenRounds(raw: number | undefined, fallback = DEFAULT_REOPEN_ADD_ROUNDS): number {
+  const n = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : fallback;
+  return Math.max(REOPEN_MIN_ROUNDS, Math.min(REOPEN_MAX_ROUNDS, n));
+}
+
+/** 当前/历任执行者相对于本场工作区基线的文件改动摘要（用于换执行者 UI 判定，契约 §4.2）。 */
+export interface RaceBuilderChangeSummary {
+  fileCount: number;
+  canRollback: boolean;
+  unavailableReason?: string;
+  files?: string[];
+}
+
+export interface RaceBuilderRevertResult {
+  reverted: boolean;
+  reason?: string;
+  revertedFiles?: string[];
+}
+
+export interface RaceUpdateRoleOptions {
+  /** 仅 building/repairing/reopen 换 builder 时有意义：true = 清空前任改动（保留用户未交集手动改动）；缺省 false = 保留改动并结构化交接。 */
+  revertBuilderChanges?: boolean;
+  /** 同批多角色保存时的前置调用：仅落盘配置并按需退役空闲会话，暂不抢先拉起阶段链（由同批最后一个角色更新统一接管重跑）。 */
+  deferResume?: boolean;
+}
+
+export interface RaceReopenOptions {
+  /** 本次追加修复轮数（1..10），缺省 2。 */
+  addRounds?: number;
+  /** 可选同步更换执行者配置。 */
+  builderConfig?: RaceRoleConfig;
+  /** 更换执行者时是否回退前任改动。 */
+  revertBuilderChanges?: boolean;
+  /** 同工作区已有另一场赛马正在执行写盘/审计时强制并发执行。 */
+  forceConcurrentWrite?: boolean;
+}
+
+export interface RaceFinalizeOptions {
+  /** 同工作区已有另一场赛马正在执行写盘/审计时强制并发定稿。 */
+  forceConcurrentWrite?: boolean;
+}
+
+export interface RaceSetPreJudgeModeOptions {
+  mode: RacePreJudgeMode;
+  designateStrategy?: RaceAdoptStrategy;
+  designateComment?: string;
+  /** 切入 `suggest` / `auto` 时可选原子更新 `roles.preJudge`，避免先调 `updateRole('preJudge')` 被旧状态 `off`/`designate` 拦截（P0-1）。 */
+  preJudgeConfig?: RaceRoleConfig;
+}
 
 /** 选手角色子集（A/B 必选，C 可选）。 */
 export const RACER_ROLES = ['racerA', 'racerB', 'racerC'] as const;
@@ -364,9 +453,19 @@ export interface RaceUserWaitFacts {
   finalPlan?: string;
   annotations: readonly unknown[];
   finalPlanVersion: number;
+  revisionPending?: boolean;
   preJudgeMode?: string;
   preJudgeRecommendation?: unknown;
   preJudgeSettled?: boolean;
+}
+
+/** 裁判是否存在尚未产出新版方案的待修订批注（显式 `revisionPending` 优先，缺省兼容旧落盘数据按长度推导）。 */
+export function raceHasPendingRevision(
+  g: Pick<RaceUserWaitFacts, 'finalPlan' | 'annotations' | 'finalPlanVersion' | 'revisionPending'>,
+): boolean {
+  if (!g.finalPlan || g.annotations.length === 0) return false;
+  if (g.revisionPending !== undefined) return g.revisionPending;
+  return g.annotations.length >= g.finalPlanVersion;
 }
 
 /** judging 的纯人工等待态：重启可以原样恢复，不属于退出会打断的 AI 工作。 */
@@ -379,7 +478,7 @@ export function raceWaitingForUser(g: RaceUserWaitFacts): boolean {
     !g.adopt &&
     !g.preJudgeRecommendation &&
     !g.preJudgeSettled;
-  return g.stage === 'judging' && !preJudgeInflight && (!g.adopt || (!!g.finalPlan && g.annotations.length < g.finalPlanVersion));
+  return g.stage === 'judging' && !preJudgeInflight && (!g.adopt || (!!g.finalPlan && !raceHasPendingRevision(g)));
 }
 
 /**
@@ -398,8 +497,9 @@ export function raceWaitingForUser(g: RaceUserWaitFacts): boolean {
  * 桌面 `RaceStatusPill` 与手机 `MobileRaceStatusPill` **都**消费本函数 —— 各自
  * 手写 `interrupted === true` 之类的判据必然分裂（契约 250 的教训）。
  */
-export function raceResumeDirectly(g: RaceOutcomeLike & { interrupted?: boolean; error?: string }): boolean {
+export function raceResumeDirectly(g: RaceOutcomeLike & { interrupted?: boolean; error?: string; revertingBuilder?: boolean }): boolean {
   if (g.stage === 'done' || g.stage === 'config') return false;
+  if (g.revertingBuilder) return false;
   if (raceTerminalNeedsAttention(g)) return false;
   return g.interrupted === true;
 }
@@ -420,6 +520,146 @@ export function raceHostArchived(g: RaceGroup, archivedSessionIds: ReadonlySet<s
  */
 export function isRaceActive(g: RaceGroup): boolean {
   return g.stage !== 'done' && g.stage !== 'config' && !g.interrupted;
+}
+
+export const RACE_WRITE_LOCK_STAGES: readonly RaceStage[] = ['building', 'repairing', 'auditing'] as const;
+export type RaceWriteLockStage = 'building' | 'repairing' | 'auditing';
+
+export function isWriteLockStage(stage: RaceStage): stage is RaceWriteLockStage {
+  return stage === 'building' || stage === 'repairing' || stage === 'auditing';
+}
+
+export function canChangePreJudgeMode(g: Pick<RaceGroup, 'stage' | 'adopt'>): boolean {
+  return g.stage === 'planning' || g.stage === 'rebuttal' || (g.stage === 'judging' && !g.adopt);
+}
+
+function stripExtendedRaceCwdPrefix(raw: string): string {
+  const prefix = raw.startsWith('\\\\?\\') ? '\\\\?\\' : raw.startsWith('//?/') ? '//?/' : undefined;
+  if (!prefix) return raw;
+  const rest = raw.slice(prefix.length);
+  if (/^UNC[\\/]/i.test(rest)) return `//${rest.slice(4)}`;
+  if (/^[A-Za-z]:[\\/]/.test(rest)) return rest;
+  return raw;
+}
+
+/** 跨进程纯字符串工作区路径归一化，用于同工作区赛马并发检测（不依赖 Node path，与 pathKeyOf Windows 全路径大小写口径对齐）。 */
+export function normalizeRaceCwd(cwd: string): string {
+  const raw = stripExtendedRaceCwdPrefix(cwd.trim());
+  if (!raw) return '';
+  const isDrive = /^[A-Za-z]:[\\/]/.test(raw);
+  const isUnc = /^(?:\\\\|\/\/[^/])/.test(raw);
+  if (isDrive || isUnc) {
+    const forward = raw.replace(/\\/g, '/');
+    const unified = isUnc ? `//${forward.slice(2).replace(/\/+/g, '/')}` : forward.replace(/\/+/g, '/');
+    if (isDrive && /^[A-Za-z]:\/$/.test(unified)) {
+      return unified.toLowerCase();
+    }
+    const trimmed = unified.length > 2 && unified.endsWith('/') ? unified.slice(0, -1) : unified;
+    return trimmed.toLowerCase();
+  }
+  const unified = raw.replace(/\/+/g, '/');
+  if (unified === '/') return '/';
+  return unified.endsWith('/') ? unified.slice(0, -1) : unified;
+}
+
+/**
+ * 确定性无路径同工作区分组键（64-bit 双哈希，不泄露任何本地目录路径片段）。
+ * 远程投影（`includeBodies: false`）剥离 `cwd` 后仅下发本键，供移动端检测同目录运行中赛马（P0-3）。
+ */
+export function raceCwdGroupId(cwd: string | undefined): string | undefined {
+  const norm = normalizeRaceCwd(cwd ?? '');
+  if (!norm) return undefined;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193);
+    h2 = Math.imul(h2 ^ ch, 0x85ebca6b);
+  }
+  h1 ^= h1 >>> 16;
+  h2 ^= h2 >>> 16;
+  return `cwd_${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+export interface RaceCwdConflictTarget {
+  id: string;
+  stage: RaceStage;
+  cwd?: string;
+  cwdGroupId?: string;
+  interrupted?: boolean;
+  prompt?: string;
+  updatedAt?: number;
+  createdAt?: number;
+}
+
+function resolveCwdTarget(
+  cwdOrTarget: string | { cwd?: string; cwdGroupId?: string },
+): { cwdNorm: string; groupId?: string } {
+  if (typeof cwdOrTarget === 'string') {
+    const cwdNorm = normalizeRaceCwd(cwdOrTarget);
+    return { cwdNorm, groupId: raceCwdGroupId(cwdNorm) };
+  }
+  const cwdNorm = normalizeRaceCwd(cwdOrTarget.cwd ?? '');
+  const groupId = cwdOrTarget.cwdGroupId ?? raceCwdGroupId(cwdNorm);
+  return { cwdNorm, groupId };
+}
+
+function matchesRaceCwdTarget(
+  race: Pick<RaceCwdConflictTarget, 'cwd' | 'cwdGroupId'>,
+  target: { cwdNorm: string; groupId?: string },
+): boolean {
+  const raceGroupId = race.cwdGroupId ?? raceCwdGroupId(race.cwd);
+  if (target.groupId && raceGroupId) return raceGroupId === target.groupId;
+  if (target.cwdNorm && race.cwd) return normalizeRaceCwd(race.cwd) === target.cwdNorm;
+  return false;
+}
+
+/** 同工作区内任何未完结的赛马（用于赛前发令非阻断软提示；支持无 `cwd` 的远程 `cwdGroupId` 匹配）。 */
+export function sameCwdActiveRaces<T extends RaceCwdConflictTarget>(
+  races: readonly T[],
+  cwdOrTarget: string | { cwd?: string; cwdGroupId?: string },
+  excludeRaceId?: string,
+): T[] {
+  const target = resolveCwdTarget(cwdOrTarget);
+  if (!target.cwdNorm && !target.groupId) return [];
+  return races.filter((r) => r.id !== excludeRaceId && r.stage !== 'done' && matchesRaceCwdTarget(r, target));
+}
+
+/** 同工作区内当前正在执行写盘/审计（且未停摆）的赛马（用于定稿/续修强写冲突阻断）。 */
+export function sameCwdWriteConflicts<T extends RaceCwdConflictTarget>(
+  races: readonly T[],
+  cwdOrTarget: string | { cwd?: string; cwdGroupId?: string },
+  excludeRaceId?: string,
+): T[] {
+  const target = resolveCwdTarget(cwdOrTarget);
+  if (!target.cwdNorm && !target.groupId) return [];
+  return races.filter(
+    (r) =>
+      r.id !== excludeRaceId &&
+      isWriteLockStage(r.stage) &&
+      !r.interrupted &&
+      matchesRaceCwdTarget(r, target),
+  );
+}
+
+export interface RaceHostLockInfo {
+  locked: true;
+  raceId: string;
+  stage: RaceWriteLockStage;
+  targetRole: RaceSteerableRole;
+}
+
+/** Plan A 宿主对话写锁判定：宿主旗下赛马在 building/repairing/auditing 且未打断时锁住普通聊天发送。 */
+export function resolveHostRaceLock(
+  race: { id: string; stage: RaceStage; interrupted?: boolean } | undefined,
+): RaceHostLockInfo | null {
+  if (!race || race.interrupted || !isWriteLockStage(race.stage)) return null;
+  return {
+    locked: true,
+    raceId: race.id,
+    stage: race.stage,
+    targetRole: race.stage === 'auditing' ? 'auditor' : 'builder',
+  };
 }
 
 /**
@@ -535,6 +775,15 @@ function resolveRoleBaseMode(role: RaceRole, cfg: RaceRoleConfig): Omit<RaceRole
  *  adoptX = 采纳单方；preferX = 以某选手为准、融合其余选手优点。 */
 export type RaceAdoptStrategy = 'adoptA' | 'adoptB' | 'adoptC' | 'preferA' | 'preferB' | 'preferC';
 
+export const RACE_ADOPT_STRATEGIES: readonly RaceAdoptStrategy[] = [
+  'adoptA',
+  'adoptB',
+  'adoptC',
+  'preferA',
+  'preferB',
+  'preferC',
+] as const;
+
 export const RACE_ADOPT_LABELS: Record<RaceAdoptStrategy, string> = {
   adoptA: '采纳 A',
   adoptB: '采纳 B',
@@ -549,6 +798,103 @@ export function adoptLabel(strategy: string): string {
   if (strategy === 'aOverB') return RACE_ADOPT_LABELS.preferA;
   if (strategy === 'bOverA') return RACE_ADOPT_LABELS.preferB;
   return (RACE_ADOPT_LABELS as Record<string, string>)[strategy] ?? strategy;
+}
+
+/** 从采纳策略反查目标选手角色（`adoptA`/`preferA` → `'racerA'`，兼容旧 `aOverB`/`bOverA`；无效返回 null）。 */
+export function strategyTargetRacer(strategy: string | undefined): RacerRole | null {
+  switch (strategy) {
+    case 'adoptA':
+    case 'preferA':
+    case 'aOverB':
+      return 'racerA';
+    case 'adoptB':
+    case 'preferB':
+    case 'bOverA':
+      return 'racerB';
+    case 'adoptC':
+    case 'preferC':
+      return 'racerC';
+    default:
+      return null;
+  }
+}
+
+export interface DesignateStrategyValidationContext {
+  hasRacerC?: boolean;
+  roles?: Partial<Record<RaceRole, unknown>>;
+  eliminated?: readonly RaceRole[];
+}
+
+/** 赛中/赛前 `designate` 模式下可用的采纳策略列表：剔除未启用 C 与已淘汰选手（双端与编排器同源）。 */
+export function availableDesignateStrategies(
+  hasRacerC: boolean,
+  eliminated?: readonly RaceRole[],
+): RaceAdoptStrategy[] {
+  return RACE_ADOPT_STRATEGIES.filter((st) => {
+    if (!hasRacerC && st.endsWith('C')) return false;
+    const target = strategyTargetRacer(st);
+    if (target && eliminated?.includes(target)) return false;
+    return true;
+  });
+}
+
+function validStrategiesForContext(opts: DesignateStrategyValidationContext): RaceAdoptStrategy[] {
+  const hasRacerC = opts.roles ? Boolean(opts.roles.racerC) : Boolean(opts.hasRacerC);
+  const candidates = availableDesignateStrategies(hasRacerC, opts.eliminated);
+  if (!opts.roles) return candidates;
+  return candidates.filter((st) => {
+    const target = strategyTargetRacer(st);
+    return target !== null && Boolean(opts.roles![target]);
+  });
+}
+
+/** 判断指定策略对当前在场未剔除选手是否有效（P1-3）。 */
+export function isDesignateStrategyValid(
+  strategy: string | undefined,
+  opts: DesignateStrategyValidationContext,
+): strategy is RaceAdoptStrategy {
+  if (!strategy) return false;
+  return (validStrategiesForContext(opts) as readonly string[]).includes(strategy);
+}
+
+/** 将 `designateStrategy` 收敛到在场未剔除选手的合法策略（无效时回落到 fallback 或首个可用策略）。 */
+export function normalizeDesignateStrategy(
+  strategy: string | undefined,
+  opts: DesignateStrategyValidationContext & { fallback?: RaceAdoptStrategy },
+): RaceAdoptStrategy | undefined {
+  const valid = validStrategiesForContext(opts);
+  if (strategy && (valid as readonly string[]).includes(strategy)) {
+    return strategy as RaceAdoptStrategy;
+  }
+  if (opts.fallback && valid.includes(opts.fallback)) {
+    return opts.fallback;
+  }
+  return valid[0];
+}
+
+export type DesignateStrategyValidationResult =
+  | { ok: true; strategy: RaceAdoptStrategy | undefined }
+  | { ok: false; reason: 'missing_strategy' | 'invalid_strategy' | 'racer_inactive' };
+
+/** 严格校验 `preJudgeMode === 'designate'` 下的策略与目标选手在场状态（供创建/RPC/编排器统一调用）。 */
+export function validateDesignateStrategy(
+  mode: RacePreJudgeMode | undefined,
+  strategy: string | undefined,
+  opts: DesignateStrategyValidationContext,
+): DesignateStrategyValidationResult {
+  if (mode !== 'designate') {
+    return { ok: true, strategy: undefined };
+  }
+  if (!strategy) {
+    return { ok: false, reason: 'missing_strategy' };
+  }
+  if (!(RACE_ADOPT_STRATEGIES as readonly string[]).includes(strategy)) {
+    return { ok: false, reason: 'invalid_strategy' };
+  }
+  if (!isDesignateStrategyValid(strategy, opts)) {
+    return { ok: false, reason: 'racer_inactive' };
+  }
+  return { ok: true, strategy: strategy as RaceAdoptStrategy };
 }
 
 /** 用户的采纳决策：策略 + 可选评语（作为裁判出方案的指导意见）。 */
@@ -851,6 +1197,8 @@ export interface RaceGroup {
   finalPlanVersion: number;
   /** User annotations fed back to the judge, in submission order. */
   annotations: string[];
+  /** 是否有已提交但裁判尚未产出新版方案的待修订批注（true = 待修订/修订中；false = 当前版本已收敛；undefined = 历史数据回落长度推导）。 */
+  revisionPending?: boolean;
   /** Latest audit outcome (set during auditing). */
   audit?: RaceAuditResult;
   /** 是否已作为成果交付（审计通过，或审计未通过但用户人工放行）。 */
@@ -904,6 +1252,9 @@ export interface RaceGroup {
   builderSessions?: string[];
   /** 执行者中途/失败/中止换人时捕获的轻量结构化交接笔记（下任消费或离场即清）。 */
   builderHandoff?: RaceRoleHandoffNote;
+  /** 干净回滚重做标记（P1-2）：换执行者或 `reopen` 成功回退前任改动后置 true，
+   *  直到新一任执行者完成本回合/离场或发生新的脏交接时清除；供提示词渲染干净重做指令。 */
+  cleanRedo?: boolean;
   /** 当前阶段用户已投递/生效的补充约束（按角色分桶、有界），换人重跑时自动延续。 */
   stageNotes?: Partial<Record<RaceSteerableRole, RaceStageNote[]>>;
   /** 阶段执行失败/异常终止时记录的错误摘要；重试/恢复时清除。 */
@@ -930,6 +1281,8 @@ export interface RaceGroup {
   designateStrategy?: RaceAdoptStrategy;
   /** designate 模式下的评语（指导裁判出方案）。 */
   designateComment?: string;
+  /** designate 预设因目标选手被剔除而自动回退为人工裁决（off）的事实标记。 */
+  designateFallbackReason?: 'eliminated';
   /** 运行时（不落盘）：主进程 `RaceManager.awaitingBgDrain` 正在等后台任务 drain 收尾的角色会话 id。 */
   bgDrainSessions?: string[];
   /** 运行时（不落盘）：当前阶段在飞角色回合的起点时间戳（ms epoch），由 `RaceStatsTracker` 唯一维护，
@@ -941,6 +1294,9 @@ export interface RaceGroup {
   /** 进程内瞬态：当前阶段已切入但尚未向引擎发出 prompt 的角色（如二审前置 changesDigest 窗口），
    *  用于避免复用上轮空闲会话时在派发前被误判为「已停止」或被并发 resume 双发。落盘时剔除。 */
   preparingRoles?: RaceRole[];
+  /** 进程内瞬态（不落盘）：正在异步执行 `revertBuilderSessions` 回退前任执行者改动，
+   *  阻断并发非 `forceTakeover` 的 `resume` 与重入（P0-4）。 */
+  revertingBuilder?: boolean;
   /** 进程内瞬态（不落盘）：各可引导角色已受理但尚未被引擎读取（或未读取已退回）的补充指令。 */
   pendingSteers?: Partial<Record<RaceSteerableRole, RacePendingSteer[]>>;
   createdAt: number;

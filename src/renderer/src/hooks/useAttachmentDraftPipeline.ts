@@ -143,10 +143,12 @@ export interface UseAttachmentDraftPipelineOptions {
 export interface AttachmentDraftPipeline {
   attachments: DraftAttachment[];
   setAttachments: Dispatch<SetStateAction<DraftAttachment[]>>;
+  saving: boolean;
   addFiles: (files: File[]) => void;
   onDrop: (e: DragEvent) => void;
   handleImagePaste: (items: DataTransferItemList | DataTransferItem[]) => boolean;
   onPaste: (e: Pick<ClipboardEvent, 'clipboardData' | 'preventDefault'>) => void;
+  restorePaths: (paths: readonly string[]) => void;
   removeAttachment: (path: string) => void;
   clear: () => void;
 }
@@ -188,6 +190,7 @@ export function useAttachmentDraftPipeline({
 
   const attachmentsRef = useRef<DraftAttachment[]>(attachments);
   attachmentsRef.current = attachments;
+  const [savingCount, setSavingCount] = useState(0);
   const inFlightPreviews = useRef<Set<string>>(new Set());
   const aliveRef = useRef(true);
   const scopeTokenRef = useRef(0);
@@ -361,6 +364,8 @@ export function useAttachmentDraftPipeline({
       const token = scopeTokenRef.current;
       saveClipboardImageFiles(files, {
         isAlive: () => aliveRef.current && token === scopeTokenRef.current,
+        onStart: (count) => setSavingCount((n) => n + count),
+        onSettled: () => setSavingCount((n) => Math.max(0, n - 1)),
         onTrackInFlight: (preview, active) => {
           if (active) inFlightPreviews.current.add(preview);
           else inFlightPreviews.current.delete(preview);
@@ -406,13 +411,37 @@ export function useAttachmentDraftPipeline({
     commitAttachments((prev) => (prev.length ? [] : prev));
   }, [commitAttachments]);
 
+  const restorePaths = useCallback(
+    (paths: readonly string[]): void => {
+      for (const a of attachmentsRef.current) revokeObjectPreview(a.preview);
+      const next = buildInitialAttachments(paths);
+      commitAttachments(() => next);
+      const token = scopeTokenRef.current;
+      for (const a of next) {
+        if (!a.isImage) continue;
+        void window.cyberslots
+          .attachmentDataUrl?.(a.path)
+          .then((dataUrl) => {
+            if (!dataUrl || !aliveRef.current || token !== scopeTokenRef.current) return;
+            setAttachments((prev) =>
+              prev.map((x) => (x.path === a.path && !x.preview ? { ...x, preview: dataUrl } : x)),
+            );
+          })
+          .catch(() => undefined);
+      }
+    },
+    [commitAttachments, setAttachments],
+  );
+
   return {
     attachments,
     setAttachments,
+    saving: savingCount > 0,
     addFiles,
     onDrop,
     handleImagePaste,
     onPaste,
+    restorePaths,
     removeAttachment,
     clear,
   };

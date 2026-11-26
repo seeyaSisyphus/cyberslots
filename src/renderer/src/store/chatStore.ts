@@ -177,7 +177,6 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   settingsOpen: false,
   settingsFocusEngine: null,
   settingsFocusCategory: null,
-  newSessionPickFolderNonce: 0,
   onboardingOpen: false,
   cronOpen: false,
   cronAttachSessionId: null,
@@ -765,15 +764,11 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 「右键打开目录/托盘新建会话后什么都没发生」，用户得手动退出设置页
     // （2026-09-15 用户实测反馈）。
     get().closeNavigationOverlays();
-    set((s) => ({
+    set({
       activeSessionId: null,
       dashboardOpen: false,
       ...(options?.project !== undefined ? { externalProjectTarget: options.project } : null),
-      ...(options?.pickFolder ? { newSessionPickFolderNonce: (s.newSessionPickFolderNonce ?? 0) + 1 } : null),
-    }));
-  },
-  clearNewSessionPickFolder() {
-    set({ newSessionPickFolderNonce: 0 });
+    });
   },
   openExternalFolder(folderPath) {
     get().openNewSession({ project: { cwd: folderPath, name: pathBaseName(folderPath) } });

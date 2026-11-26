@@ -31,7 +31,9 @@ export type RaceCommand =
   | { type: 'updateRole'; role: RaceRole }
   | { type: 'stopRole'; role: RaceRole }
   | { type: 'overrideAudit' }
-  | { type: 'resume' }
+  | { type: 'reopen' }
+  | { type: 'setPreJudgeMode' }
+  | { type: 'resume'; forceTakeover?: boolean }
   | { type: 'cancel' };
 
 export type RaceCommandType = RaceCommand['type'];
@@ -44,7 +46,20 @@ export type RaceCommandVerdict = { ok: true } | { ok: false; code: typeof RACE_I
 /** 准入判定读取的 RaceGroup 最小结构子集（不把任何端的协议类型带进来）。 */
 export type RaceMachineState = Pick<
   RaceGroup,
-  'stage' | 'adopt' | 'finalPlan' | 'preJudgeMode' | 'preJudgeRecommendation' | 'roles' | 'eliminated' | 'audit' | 'delivered' | 'auditOverridden' | 'outcome' | 'repairRound' | 'maxRepairRounds'
+  | 'stage'
+  | 'adopt'
+  | 'finalPlan'
+  | 'preJudgeMode'
+  | 'preJudgeRecommendation'
+  | 'roles'
+  | 'eliminated'
+  | 'audit'
+  | 'delivered'
+  | 'auditOverridden'
+  | 'outcome'
+  | 'repairRound'
+  | 'maxRepairRounds'
+  | 'revertingBuilder'
 >;
 
 const ALL_STAGES: readonly RaceStage[] = ['planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing', 'done'];
@@ -71,6 +86,8 @@ export const COMMAND_STAGES: Readonly<Record<RaceCommandType, readonly RaceStage
   stopRole: NOT_DONE,
   // 放行是按「终局性质」判的，不是按 stage：done 之后「预算耗尽未交付」仍可事后放行，见 EXTRA_RULES。
   overrideAudit: ALL_STAGES,
+  reopen: ['done'],
+  setPreJudgeMode: PICK_WINDOW,
   resume: NOT_DONE,
   cancel: NOT_DONE,
 };
@@ -102,6 +119,7 @@ const EXTRA_RULES: Partial<Record<RaceCommandType, ExtraRule>> = {
   // 初审在 AI 初审模式或已配初审配置时可调（off / designate 不调）。
   updateRole: (g, cmd) => {
     if (cmd.type !== 'updateRole') return false;
+    if (g.revertingBuilder) return false;
     if (cmd.role === 'judge') return true;
     if (cmd.role === 'preJudge') {
       if (g.preJudgeMode === 'off' || g.preJudgeMode === 'designate') return false;
@@ -114,17 +132,25 @@ const EXTRA_RULES: Partial<Record<RaceCommandType, ExtraRule>> = {
   // `preJudge` 是编排器内部临时角色（不在 roles 里），由编排器按在飞回合兜底。
   stopRole: (g, cmd) => {
     if (cmd.type !== 'stopRole') return false;
+    if (g.revertingBuilder) return false;
     if (cmd.role === 'preJudge') return true;
     if (!g.roles[cmd.role]) return false;
     return !g.eliminated?.includes(cmd.role as RacerRole);
   },
   // 按终局性质判：有审计结论且未通过、未交付；未终结（审计 FAIL 后的回环窗口）或「预算耗尽未交付」可放行，
-  // 「用户中止」(aborted) 不得被标成人工放行。
+  // 「用户中止」(aborted) 不得被标成人工放行；异步回退前任改动期间同样禁止交付。
   overrideAudit: (g) => {
+    if (g.revertingBuilder) return false;
     if (!g.audit || g.audit.passed || g.delivered) return false;
     const outcome = raceOutcome(g);
     return outcome === undefined || outcome === 'undelivered';
   },
+  // 预算耗尽未交付（且未放行/未交付/未中止）允许显式追加轮数重进 repairing；aborted / delivered / overridden 保持死墙。
+  reopen: (g) => raceOutcome(g) === 'undelivered',
+  // 赛中允许在规划/反驳/未采纳裁判窗切换初审模式；已采纳后锁定。
+  setPreJudgeMode: (g) => g.stage !== 'judging' || !g.adopt,
+  // 异步回退前任 builder 改动期间阻塞普通 resume，只放行显式 forceTakeover 接管（P0-4）。
+  resume: (g, cmd) => (cmd.type === 'resume' && cmd.forceTakeover === true) || !g.revertingBuilder,
 };
 
 /** 命令在当前状态下是否允许。纯函数：编排器 / RPC / UI 的唯一准入口径。 */
@@ -146,6 +172,8 @@ export const RACE_PARAMLESS_COMMANDS = [
   'dismissPreJudge',
   'restartPlanning',
   'overrideAudit',
+  'reopen',
+  'setPreJudgeMode',
   'resume',
   'cancel',
 ] as const satisfies readonly RaceCommandType[];

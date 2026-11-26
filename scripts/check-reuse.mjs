@@ -111,12 +111,33 @@ const REPEAT_DENYLIST = [
   // 端内/适配器里再写一份 `engine === 'dsh' && preset !== 'minimal'` 式的判定即第二份实现）。
   'planModeSupported',
   'planModeEngineSupported',
-  // Composer 位置偏好、菜单归属与跨端增量合并（端内只许做渲染适配）。
+  // Composer 位置偏好、菜单归属、排序与跨端增量合并（端内只许做渲染适配）。
+  'composerPlacementOptions',
+  'isComposerPlacementAllowed',
+  'isComposerActionSupportedOnPlatform',
+  'getComposerDefaultPlacement',
+  'normalizeComposerActionOrder',
+  'resolveComposerOrderedActions',
+  'moveComposerActionInOrder',
+  'composerSwarmKind',
+  'applySwarmSlashPrefix',
+  'resolveComposerActionEngineSupport',
+  'formatComposerActionEngineNote',
+  'resolveComposerActionAvailability',
+  'sanitizeComposerLayout',
+  'sanitizeComposerLayoutPatch',
+  'migrateLegacyComposerLayout',
   'mergeComposerLayout',
+  'resolveComposerMobileActiveShortcuts',
+  'isComposerPermissionActive',
   'resolveComposerPlacement',
+  'resolveComposerWysiwygZones',
+  'resolveComposerWysiwygDropIndex',
+  'buildComposerZoneTogglePatch',
+  'buildComposerWysiwygDropPatch',
+  'estimateBarTextWidthPx',
+  'composerPreviewCardWidth',
   'resolveComposerMenuActions',
-  'resolveComposerSettingsActionState',
-  'buildComposerDeviceCopyPatch',
   'isSummaryRedundantByTranscript',
   // 结果摘要段三处（卡内 / 大窗 / 宿主）同源谓词（副本已清零，契约 202）
   'shouldRenderSubagentResult',
@@ -792,12 +813,18 @@ const SHARED_UI_DESKTOP_PREFIX = 'src/renderer/';
 const SHARED_UI_MOBILE_PREFIX = 'mobile/src/';
 
 /**
- * R8（赛马读写边界，P2.3）：
+ * R8（赛马读写边界，P2.3 + G-RACE-2）：
  *  1. 桌面/手机 UI 层不得直接 import `RaceGroup` / `RemoteRaceGroup`（含 `import type`，仅 store/投影/rpc 协议除外）；
  *  2. UI 层不得值导入或调用 `isRaceRoleLiveBusy` / `raceCommandAllowed` / `raceAvailableCommands` / `deriveRacePill` / `raceMemberStatus`
  *     （type-only `import type { RaceMemberStatus }` 允许）；
  *  3. 赛马 UI 及两端 store 不得调用宿主交付副作用 `sendRaceResult` / `patchRaceResult`，赛马 UI 不得调用 `announceSystem`，
- *     桌面 `raceStore.ts` 不得保留 `raceAnnounceDone*` / `raceAnnounceEliminated` 等完赛/剔除本地公告。
+ *     桌面 `raceStore.ts` 不得保留 `raceAnnounceDone*` / `raceAnnounceEliminated` 等完赛/剔除本地公告；
+ *  4. (G-RACE-2a) `src/main/remote/**`（非测试且除 `raceProjection.ts` 唯一包装外）不得直接导入或调用 `buildRaceViewModel`
+ *     （必须经 `RaceManager.remoteViewModel()` 或 `raceProjection.toRemoteRaceGroup()`）；
+ *  5. (G-RACE-2b) 赛马 UI（`src/renderer/src/components/race/**`、`mobile/src/components/Race*.tsx`、`mobile/src/components/race/**`、
+ *     `mobile/src/pages/RacePage.tsx`）不得直接调用 `cancelSession()` 停角色（统一走 `stopRole`）；
+ *  6. (G-RACE-2c) 赛马运行/评审/结果 UI 不得散写原始 `preJudgeMode === 'off'|'designate'|'auto'|'suggest'` 等字面量判断
+ *     （须走 `@shared/raceSpec` / `@shared/race` / `@shared/raceViewModel`；显式发令/设置/调参配置控件白名单除外）。
  */
 const RACE_RAW_GROUP_ALLOWLIST = new Set([
   'src/renderer/src/store/raceStore.ts',
@@ -822,13 +849,30 @@ const RACE_FORBIDDEN_DONE_ANNOUNCE_KEYS = new Set([
   'raceAnnounceDoneAborted',
   'raceAnnounceEliminated',
 ]);
+const RACE_PRE_JUDGE_MODE_LITERALS = new Set(['off', 'designate', 'auto', 'suggest']);
+const RACE_PRE_JUDGE_CONFIG_UI_ALLOWLIST = new Set([
+  'src/renderer/src/components/race/RaceSetup.tsx',
+  'src/renderer/src/components/race/RoleTuneDialog.tsx',
+  'src/renderer/src/components/SettingsRace.tsx',
+  'mobile/src/components/RaceFireSheet.tsx',
+  'mobile/src/components/RaceTuneSheet.tsx',
+  'mobile/src/components/RaceSettingsPanel.tsx',
+]);
 const isDesktopRaceUiFile = (p) =>
   p.startsWith('src/renderer/src/components/race/') ||
   p.startsWith('src/renderer/src/components/mission/') ||
   p.startsWith('src/renderer/src/components/sidebar/');
 const isMobileRaceUiFile = (p) =>
-  /^mobile\/src\/components\/(?:HomeRaceResumeChip|Race[^/]*)\.[cm]?[jt]sx?$/u.test(p) ||
+  /^mobile\/src\/components\/(?:HomeRaceResumeChip|HomeRaceNoticeCard|Race[^/]*)\.[cm]?[jt]sx?$/u.test(p) ||
+  p.startsWith('mobile/src/components/race/') ||
   p === 'mobile/src/pages/RacePage.tsx';
+const isRaceStopBoundaryUiFile = (p) =>
+  p.startsWith('src/renderer/src/components/race/') ||
+  /^mobile\/src\/components\/Race[^/]*\.[cm]?[jt]sx?$/u.test(p) ||
+  p.startsWith('mobile/src/components/race/') ||
+  p === 'mobile/src/pages/RacePage.tsx';
+const isRemoteNonProjectionFile = (p) =>
+  p.startsWith('src/main/remote/') && p !== 'src/main/remote/raceProjection.ts';
 const isRaceUiSurfaceFile = (p) =>
   ((p.startsWith('src/renderer/src/') && !p.startsWith('src/renderer/src/store/')) ||
     (p.startsWith('mobile/src/') && !p.startsWith('mobile/src/store/') && !p.startsWith('mobile/src/rpc/'))) &&
@@ -840,6 +884,37 @@ const isRaceBoundaryHostCheckFile = (p) =>
   p === 'mobile/src/store/remoteStore.ts' ||
   p === 'mobile/src/store/raceSnapshotReducer.ts' ||
   p === 'mobile/src/store/raceMessageWindow.ts';
+
+function unwrapTsExpr(expr) {
+  let cur = expr;
+  while (
+    cur &&
+    (ts.isParenthesizedExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isTypeAssertionExpression(cur))
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function isPreJudgeModeExpr(expr) {
+  const e = unwrapTsExpr(expr);
+  if (!e) return false;
+  if (ts.isIdentifier(e)) return e.text === 'preJudgeMode';
+  if (ts.isPropertyAccessExpression(e)) return e.name.text === 'preJudgeMode';
+  return false;
+}
+
+function preJudgeModeLiteralValue(expr) {
+  const e = unwrapTsExpr(expr);
+  if (!e) return null;
+  if ((ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) && RACE_PRE_JUDGE_MODE_LITERALS.has(e.text)) {
+    return e.text;
+  }
+  return null;
+}
 
 /**
  * R7-P：shared-ui 里禁止的 Node 全局。共享表现层同时进移动端打包，
@@ -1357,25 +1432,40 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
       r6visit(sf);
     }
 
-    // ---- R8 赛马读写边界（P2.3）
-    if (!isTest && (isRaceUiSurfaceFile(relPath) || isRaceBoundaryHostCheckFile(relPath))) {
+    // ---- R8 赛马读写边界（P2.3 + G-RACE-2）
+    if (
+      !isTest &&
+      (isRaceUiSurfaceFile(relPath) ||
+        isRaceBoundaryHostCheckFile(relPath) ||
+        isRemoteNonProjectionFile(relPath) ||
+        isRaceStopBoundaryUiFile(relPath) ||
+        relPath.startsWith(`${SHARED_UI_DIR}/`))
+    ) {
       const checkUiBoundary = isRaceUiSurfaceFile(relPath);
       const checkRaceHostSide = isRaceBoundaryHostCheckFile(relPath);
       const isStrictRaceUi = isDesktopRaceUiFile(relPath) || isMobileRaceUiFile(relPath);
       const isRaceStore = relPath === 'src/renderer/src/store/raceStore.ts';
+      const isRemoteBuildGuard = isRemoteNonProjectionFile(relPath);
+      const checkCancelSession = isRaceStopBoundaryUiFile(relPath);
+      const checkPreJudgeModeScatter =
+        (checkUiBoundary || relPath.startsWith(`${SHARED_UI_DIR}/`)) && !RACE_PRE_JUDGE_CONFIG_UI_ALLOWLIST.has(relPath);
       const r8visit = (node) => {
-        if (checkUiBoundary && ts.isImportDeclaration(node)) {
+        if ((checkUiBoundary || isRemoteBuildGuard) && ts.isImportDeclaration(node)) {
           const cl = node.importClause;
           if (cl?.namedBindings && ts.isNamedImports(cl.namedBindings)) {
             for (const el of cl.namedBindings.elements) {
               const orig = (el.propertyName ?? el.name).text;
-              if (RACE_FORBIDDEN_RAW_TYPES.has(orig)) {
+              if (checkUiBoundary && RACE_FORBIDDEN_RAW_TYPES.has(orig)) {
                 violations.push(
                   `${relPath}:${at(el)}: R8 赛马 UI 层禁止直接导入 \`${orig}\` — 请只消费权威只读投影 \`RaceViewModel\``,
                 );
-              } else if (!cl.isTypeOnly && !el.isTypeOnly && RACE_FORBIDDEN_DERIVE_CALLS.has(orig)) {
+              } else if (checkUiBoundary && !cl.isTypeOnly && !el.isTypeOnly && RACE_FORBIDDEN_DERIVE_CALLS.has(orig)) {
                 violations.push(
                   `${relPath}:${at(el)}: R8 赛马 UI 层禁止值导入端外状态派生函数 \`${orig}\` — 请直接读 \`RaceViewModel\` 与 \`resolveRaceSurfaceActions\``,
+                );
+              } else if (isRemoteBuildGuard && !cl.isTypeOnly && !el.isTypeOnly && orig === 'buildRaceViewModel') {
+                violations.push(
+                  `${relPath}:${at(el)}: R8 远程层禁止直接导入 \`buildRaceViewModel\` — 请经 \`RaceManager.remoteViewModel()\` 或 \`raceProjection.toRemoteRaceGroup()\` 获取投影`,
                 );
               }
             }
@@ -1403,6 +1493,58 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
                 `${relPath}:${at(node)}: R8 赛马 UI 组件禁止调用 \`announceSystem()\` — 赛马完赛/剔除宿主公告由主进程发射`,
               );
             }
+            if (isRemoteBuildGuard && fnName === 'buildRaceViewModel') {
+              violations.push(
+                `${relPath}:${at(node)}: R8 远程层禁止直接调用 \`buildRaceViewModel()\` — 请经 \`RaceManager.remoteViewModel()\` 或 \`raceProjection.toRemoteRaceGroup()\` 获取投影`,
+              );
+            }
+            if (checkCancelSession && fnName === 'cancelSession') {
+              violations.push(
+                `${relPath}:${at(node)}: R8 赛马 UI 组件禁止调用 \`cancelSession()\` — 请统一调用 \`stopRole(role)\`（IPC.raceStopRole / race.stopRole）`,
+              );
+            }
+          }
+          if (
+            checkPreJudgeModeScatter &&
+            ts.isPropertyAccessExpression(node.expression) &&
+            node.expression.name.text === 'includes' &&
+            node.arguments.length >= 1 &&
+            isPreJudgeModeExpr(node.arguments[0])
+          ) {
+            const arr = unwrapTsExpr(node.expression.expression);
+            if (arr && ts.isArrayLiteralExpression(arr) && arr.elements.some((el) => preJudgeModeLiteralValue(el))) {
+              violations.push(
+                `${relPath}:${at(node)}: R8 赛马 UI 层禁止散写原始 \`preJudgeMode\` 模式判断 — 请统一使用 \`@shared/raceSpec\` 或 \`RaceViewModel\``,
+              );
+            }
+          }
+        }
+        if (checkPreJudgeModeScatter && ts.isBinaryExpression(node)) {
+          const op = node.operatorToken.kind;
+          if (
+            op === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+            op === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
+            op === ts.SyntaxKind.EqualsEqualsToken ||
+            op === ts.SyntaxKind.ExclamationEqualsToken
+          ) {
+            if (
+              (isPreJudgeModeExpr(node.left) && preJudgeModeLiteralValue(node.right)) ||
+              (preJudgeModeLiteralValue(node.left) && isPreJudgeModeExpr(node.right))
+            ) {
+              violations.push(
+                `${relPath}:${at(node)}: R8 赛马 UI 层禁止散写原始 \`preJudgeMode\` 模式判断 — 请统一使用 \`@shared/raceSpec\` 或 \`RaceViewModel\``,
+              );
+            }
+          }
+        }
+        if (checkPreJudgeModeScatter && ts.isSwitchStatement(node) && isPreJudgeModeExpr(node.expression)) {
+          const hasModeCase = node.caseBlock.clauses.some(
+            (cl) => ts.isCaseClause(cl) && Boolean(preJudgeModeLiteralValue(cl.expression)),
+          );
+          if (hasModeCase) {
+            violations.push(
+              `${relPath}:${at(node)}: R8 赛马 UI 层禁止散写原始 \`preJudgeMode\` 模式判断 — 请统一使用 \`@shared/raceSpec\` 或 \`RaceViewModel\``,
+            );
           }
         }
         if (isRaceStore && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node))) {
@@ -5247,7 +5389,7 @@ function selftest() {
   }
   if (r5GoodViolations.length) failures.push(`R5 合成正例不应报错：\n${r5GoodViolations.join('\n')}`);
 
-  // ---- R8 赛马读写边界（P2.3）
+  // ---- R8 赛马读写边界（P2.3 + G-RACE-2）
   const r8Bad = [
     { path: 'src/renderer/src/components/race/FakeRace.tsx', text: "import type { RaceGroup } from '@shared/race';\nexport type X = RaceGroup;\n" },
     { path: 'mobile/src/components/RaceFake.tsx', text: "import type { RemoteRaceGroup } from '../rpc/protocol';\nexport type Y = RemoteRaceGroup;\n" },
@@ -5255,6 +5397,16 @@ function selftest() {
     { path: 'mobile/src/pages/RacePage.tsx', text: "export const f = (s: { sendRaceResult: () => void }) => s.sendRaceResult();\n" },
     { path: 'src/renderer/src/components/race/FakeAnnounce.tsx', text: "export const g = (b: { announceSystem: (id: string, m: string) => void }) => b.announceSystem('1', 'hi');\n" },
     { path: 'src/renderer/src/store/raceStore.ts', text: "export const k = 'raceAnnounceDoneDelivered';\nexport const s = (b: { patchRaceResult: () => void }) => b.patchRaceResult();\n" },
+    // G-RACE-2a: src/main/remote/** (除 raceProjection.ts 外) 禁止直接导入或调用 buildRaceViewModel
+    { path: 'src/main/remote/FakeRemoteRpc.ts', text: "import { buildRaceViewModel } from '../race/raceViewModel';\nexport const p = (g: never, s: never) => buildRaceViewModel(g, s);\n" },
+    // G-RACE-2b: 桌面/手机赛马 UI 禁止直调 cancelSession
+    { path: 'src/renderer/src/components/race/FakeStop.tsx', text: "export const stop = (c: { cancelSession: (id: string) => void }) => c.cancelSession('s1');\n" },
+    { path: 'mobile/src/components/race/FakeMobileStop.tsx', text: "export const stop = (c: { cancelSession: (id: string) => void }) => c.cancelSession('s1');\n" },
+    // 确认 isMobileRaceUiFile 覆盖 mobile/src/components/race/** 的 announceSystem 拦截
+    { path: 'mobile/src/components/race/FakeMobileAnnounce.tsx', text: "export const g = (b: { announceSystem: (id: string, m: string) => void }) => b.announceSystem('1', 'hi');\n" },
+    // G-RACE-2c: 赛马运行/裁决 UI 禁止散写原始 preJudgeMode === 'off'|'designate'|'auto'|'suggest' 判断
+    { path: 'src/renderer/src/components/race/JudgePanel.tsx', text: "export const bad = (r: { preJudgeMode?: string }) => r.preJudgeMode === 'auto';\n" },
+    { path: 'mobile/src/pages/RacePage.tsx', text: "export const bad = (r: { preJudgeMode?: string }) => r?.preJudgeMode === 'designate';\n" },
   ];
   const r8Good = [
     { path: 'src/renderer/src/components/race/GoodView.tsx', text: "import type { RaceViewModel } from '@shared/raceViewModel';\nexport type Good = RaceViewModel;\n" },
@@ -5262,11 +5414,22 @@ function selftest() {
     { path: 'src/renderer/src/store/raceStore.ts', text: "import type { RaceViewModel } from '@shared/raceViewModel';\nexport const x = (b: { announceSystem: (id: string, t: string) => void }) => b.announceSystem('s', 'raceAnnounceStarted');\nexport type V = RaceViewModel;\n" },
     { path: 'mobile/src/store/remoteStore.ts', text: "import type { RemoteRaceGroup } from '../rpc/protocol';\nexport type R = RemoteRaceGroup;\n" },
     { path: 'src/renderer/src/components/race/FakeRace.test.tsx', text: "import type { RaceGroup } from '@shared/race';\nexport type T = RaceGroup;\n" },
+    // G-RACE-2a 正例：raceProjection.ts 是唯一合法包装，其余远程文件走 remoteViewModel()，且 *.test.ts 不受限制
+    { path: 'src/main/remote/raceProjection.ts', text: "import { buildRaceViewModel } from '../race/raceViewModel';\nexport const p = (g: never, s: never) => buildRaceViewModel(g, s);\n" },
+    { path: 'src/main/remote/GoodRemoteRpc.ts', text: "import type { RaceViewModel } from '@shared/raceViewModel';\nexport const p = (r: { remoteViewModel: (id: string) => RaceViewModel }) => r.remoteViewModel('r1');\n" },
+    // G-RACE-2b 正例：非赛马 UI（如 mission/SessionCard）合法调用 cancelSession
+    { path: 'src/renderer/src/components/mission/SessionCard.tsx', text: "export const stop = (c: { cancelSession: (id: string) => void }) => c.cancelSession('s1');\n" },
+    // G-RACE-2c 正例：显式发令/设置/调参配置控件允许渲染 preJudgeMode 选项，评审 UI 走 @shared/raceSpec
+    { path: 'src/renderer/src/components/race/RaceSetup.tsx', text: "export const ok = (preJudgeMode: string) => preJudgeMode === 'designate';\n" },
+    { path: 'mobile/src/components/RaceFireSheet.tsx', text: "export const ok = (preJudgeMode: string) => preJudgeMode === 'suggest' || preJudgeMode === 'auto';\n" },
+    { path: 'src/renderer/src/components/race/RoleTuneDialog.tsx', text: "export const ok = (preJudgeMode: string) => preJudgeMode === 'off';\n" },
+    { path: 'mobile/src/components/RaceTuneSheet.tsx', text: "export const ok = (preJudgeMode: string) => preJudgeMode === 'auto';\n" },
+    { path: 'src/renderer/src/components/race/JudgePanel.tsx', text: "import { preJudgeModeAutoFinalizes } from '@shared/raceSpec';\nexport const ok = (r: { preJudgeMode?: 'off' | 'suggest' | 'designate' | 'auto' }) => preJudgeModeAutoFinalizes(r.preJudgeMode);\n" },
   ];
   const r8BadViolations = checkSources(r8Bad);
   const r8GoodViolations = checkSources(r8Good);
-  // r8Bad[2] triggers both import & call = 2 violations; r8Bad[5] has key + call = 2 violations => total 8
-  const expectedR8Bad = 8;
+  // r8Bad[2] (derive import+call = 2), r8Bad[5] (key+call = 2), r8Bad[6] (buildRaceViewModel import+call = 2), rest 1 each => total 15
+  const expectedR8Bad = 15;
   const r8Checked = r8Bad.length;
   const r8GoodChecked = r8Good.length;
   if (r8BadViolations.length !== expectedR8Bad) {
@@ -7372,8 +7535,8 @@ function selftest() {
     ['R7-C', r7cChecked, 72],
     ['R7-C 正例', r7cGoodChecked, 4],
     ['R7 真实仓库', r7realChecked, 8],
-    ['R8', r8Checked, 6],
-    ['R8 正例', r8GoodChecked, 5],
+    ['R8', r8Checked, 12],
+    ['R8 正例', r8GoodChecked, 13],
   ]) {
     if (actual < minimum) {
       failures.push(`${label} 自检用例数量 ${actual} < 基线 ${minimum}（反例被删减，门禁可能已失去敏感度）`);

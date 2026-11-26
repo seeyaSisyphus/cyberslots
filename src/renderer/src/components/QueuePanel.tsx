@@ -12,7 +12,7 @@ import { ArrowUp, Clock, GripVertical, Paperclip, Pencil, Trash2, X } from 'luci
 import type { ChatSelection } from '@shared/types';
 import { formatXAgentDelegationLabel, sanitizeXAgentDispatch } from '@shared/xagentDispatch';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
-import { useT } from '../i18n';
+import { useT, type MsgKey } from '../i18n';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { engineLabel } from './EngineIcon';
@@ -22,6 +22,30 @@ import { Tip } from './Tip';
 import { QueueFlagBadge } from './QueueFlagBadge';
 
 const EMPTY_QUEUE: QueuedMessage[] = [];
+
+/** 队列行展示标题：正文为空时按选区/批注摘要或附件计数兜底，避免批注排队显示为空白。 */
+function queueItemLabel(
+  item: QueuedMessage,
+  t: (key: MsgKey, params?: Record<string, string | number>) => string,
+): string {
+  if (item.text.trim()) return item.text;
+  const sels = item.selections ?? [];
+  const anns = sels.filter(isAnnotationSelection);
+  if (anns.length > 1) {
+    return `🔖 ${t('webAnnSummaryMulti', { n: anns.length, first: anns[0]!.instruction })}`;
+  }
+  if (anns.length === 1) {
+    return `🔖 ${t('annChipLabel', { text: anns[0]!.instruction })}`;
+  }
+  const first = sels[0];
+  if (first) {
+    return isRaceArtifactSelection(first) ? first.title : isAnnotationSelection(first) ? first.instruction : first.fileName;
+  }
+  if (item.attachments?.length) {
+    return `${item.attachments.length} ${t('attachments')}`;
+  }
+  return '';
+}
 
 /** Pending-send outbox above the input (qoder-style "等待发送 N" 行条)。
  *  首次收到消息后默认展开，展开后可拖拽排序、编辑回填、删除、steer。 */
@@ -87,14 +111,16 @@ export function QueuePanel({
             {t('queueWaiting')} {queue.length}
           </span>
         }
-        summary={!open && queue[0] ? queue[0].text : undefined}
+        summary={!open && queue[0] ? queueItemLabel(queue[0], t) : undefined}
         onClick={() => setOpen(!open)}
         expanded={open}
       />
       {/* 折叠容器与其余行条同源（CollapsibleGroup）：不再裸条件渲染硬切高度。 */}
       <CollapsibleGroup expanded={open}>
         <div className="no-scrollbar pb-1">
-          {queue.map((item, i) => (
+          {queue.map((item, i) => {
+            const label = queueItemLabel(item, t);
+            return (
             <div
               key={item.id}
               draggable
@@ -109,9 +135,9 @@ export function QueuePanel({
               <RailLeadIcon>
                 <GripVertical size={13} className="cursor-grab text-ink-faint/60 group-hover:text-ink-faint" />
               </RailLeadIcon>
-              <Tip content={item.text} side="bottom">
+              <Tip content={label} side="bottom">
                 <span className="min-w-0 flex-1 truncate text-[12px] leading-[20px] text-ink">
-                  {item.text}
+                  {label}
                 </span>
               </Tip>
               {((sanitizeXAgentDispatch(item.xagentDispatch)?.targets.length ?? 0) > 0 || item.goal) && (
@@ -260,7 +286,8 @@ export function QueuePanel({
                 </>
               )}
             </div>
-          ))}
+          );
+          })}
           {steerNotice && (
             // 提示条走 <RailHint>（pl-9 pr-8 = 36/32）：左缘与队列行正文列严格同列，
             // 右缘让出隐藏槽，不再手写 pl-[19px] 之类的第二套缩进（契约 256 / 542）。

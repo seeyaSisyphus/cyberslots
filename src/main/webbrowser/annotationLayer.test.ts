@@ -572,3 +572,176 @@ describe('隐私与注入回归', () => {
     expect(text.split('</browser-recording>').length - 1).toBe(1);
   });
 });
+
+/* ------------------------------------------- 批注清单浮层 / Esc 分层 / 按钮反转 / 无闪烁提交 */
+
+type DomEl = {
+  style: Record<string, string>;
+  dataset: Record<string, string>;
+  value: string;
+  textContent: string | null;
+  click(): void;
+  querySelector(s: string): DomEl | null;
+  dispatchEvent(e: unknown): boolean;
+};
+
+type DomRoot = {
+  querySelector(s: string): DomEl | null;
+};
+
+function setupAnnotateDom(html = '<!doctype html><html><body><button id="btn">保存</button><input id="inp" /></body></html>') {
+  const dom = new JSDOM(html, { runScripts: 'outside-only', pretendToBeVisual: true });
+  const w = dom.window as unknown as Record<string, any>;
+  let capturedShadow: DomRoot | null = null;
+  const origAttachShadow = w.Element.prototype.attachShadow;
+  w.Element.prototype.attachShadow = function (init: Record<string, unknown>) {
+    const root = origAttachShadow.call(this, { ...init, mode: 'open' });
+    capturedShadow = root as DomRoot;
+    return root;
+  };
+  const sent: Array<Record<string, any>> = [];
+  w.__cyberAnnotateSend = (json: string): void => { sent.push(JSON.parse(json)); };
+  w.requestAnimationFrame = (cb: (ts: number) => void) => setTimeout(() => cb(0), 0) as unknown as number;
+  w.eval(ANNOTATION_LAYER_SRC);
+  return { dom, w, sent, getShadow: () => capturedShadow };
+}
+
+describe('批注层修复：默认动作按钮 / 悬浮清单 / Layered Esc / 提交无残影', () => {
+  it('primary=collect 时主钮触发 collect、次钮触发 send、Ctrl+Enter 跟随主钮 collect', async () => {
+    const { dom, w, sent, getShadow } = setupAnnotateDom();
+    expect(w.__cyberAnnotate.setActive(true, { lang: 'zh', primary: 'collect' })).toBe(true);
+    const btn = dom.window.document.querySelector('#btn')!;
+    btn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, composed: true }));
+
+    const shadow = getShadow()!;
+    const card = shadow.querySelector('.card')!;
+    expect(card.style.display).toBe('block');
+    const primaryBtn = card.querySelector('.primary')!;
+    const ghostBtn = card.querySelector('.ghost')!;
+    expect(primaryBtn.dataset.action).toBe('collect');
+    expect(ghostBtn.dataset.action).toBe('send');
+
+    const ta = card.querySelector('textarea')!;
+    ta.value = '改成品牌金';
+    primaryBtn.click();
+    expect(card.style.display).toBe('none');
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sent.find((p) => p.type === 'submit')?.action).toBe('collect');
+
+    // Ctrl+Enter 同样按 primaryAction (collect) 提交
+    sent.length = 0;
+    btn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, composed: true }));
+    ta.value = '再测一次';
+    card.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sent.find((p) => p.type === 'submit')?.action).toBe('collect');
+
+    // 次钮触发 send
+    sent.length = 0;
+    btn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, composed: true }));
+    ta.value = '立即发送';
+    ghostBtn.click();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sent.find((p) => p.type === 'submit')?.action).toBe('send');
+  });
+
+  it('Shadow DOM 悬浮胶囊与抽屉渲染清单、支持行内编辑/删除/发送，Esc 分层收起不丢清单', () => {
+    const { dom, w, sent, getShadow } = setupAnnotateDom();
+    w.__cyberAnnotate.setActive(true, { lang: 'zh', theme: 'light' });
+    w.__cyberAnnotate.setList([
+      { id: 'a1', instruction: '调大字号', selector: '#btn' },
+      { id: 'a2', instruction: '加粗边框', selector: '#inp', frameStale: true },
+    ]);
+    const shadow = getShadow()!;
+    const pill = shadow.querySelector('.ann-pill')!;
+    const drawer = shadow.querySelector('.ann-drawer')!;
+    expect(pill.style.display).toBe('flex');
+    expect(pill.textContent).toContain('2');
+    expect(drawer.style.display).toBe('none');
+
+    // 展开抽屉并进入第 1 条行内编辑
+    expect(w.__cyberAnnotate.toggleList(true)).toBe(true);
+    expect(drawer.style.display).toBe('flex');
+    const instBtn = drawer.querySelector('.ann-item-inst')!;
+    instBtn.click();
+    const editArea = drawer.querySelector('.ann-item-edit');
+    expect(editArea).toBeTruthy();
+
+    // 第 1 次 Esc：仅取消行内编辑（抽屉仍在、批注态仍在）
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(drawer.querySelector('.ann-item-edit')).toBeNull();
+    expect(drawer.style.display).toBe('flex');
+    expect(sent.some((p) => p.type === 'exit')).toBe(false);
+
+    // 修改并 Enter 保存 → 发 ann-update
+    drawer.querySelector('.ann-item-inst')!.click();
+    const edit2 = drawer.querySelector('.ann-item-edit')!;
+    edit2.value = '改为 16px';
+    edit2.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(sent.find((p) => p.type === 'ann-update')).toMatchObject({ id: 'a1', instruction: '改为 16px' });
+
+    // 下一层 Esc：收起抽屉回胶囊，批注态仍在、清单仍在
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(drawer.style.display).toBe('none');
+    expect(pill.style.display).toBe('flex');
+    expect(sent.some((p) => p.type === 'exit')).toBe(false);
+
+    // 再按 Esc：退出批注态（发 exit），但悬浮胶囊常驻保留，继续支持打开抽屉与点击「+ 继续批注」
+    dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(sent.some((p) => p.type === 'exit')).toBe(true);
+    expect(pill.style.display).toBe('flex');
+
+    // 未处于批注态时展开抽屉仍捕获 Esc 收起，不透传；收起后再按 Esc 则不再拦截页面事件
+    expect(w.__cyberAnnotate.toggleList(true)).toBe(true);
+    expect(drawer.style.display).toBe('flex');
+    expect(drawer.textContent).toContain('+ 继续批注');
+    const escWhenOpen = new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    dom.window.dispatchEvent(escWhenOpen);
+    expect(escWhenOpen.defaultPrevented).toBe(true);
+    expect(drawer.style.display).toBe('none');
+
+    const escWhenIdle = new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+    dom.window.dispatchEvent(escWhenIdle);
+    expect(escWhenIdle.defaultPrevented).toBe(false);
+
+    // 点胶囊发送触发 ann-send-all
+    pill.querySelector('.ann-pill-btn.primary')!.click();
+    expect(sent.some((p) => p.type === 'ann-send-all')).toBe(true);
+  });
+
+  it('IME 组合态（isComposing/229）不误触发提交或退出；抽屉切条编辑自动提交前条草稿；支持主进程 restoreOverlay 与 setTheme', () => {
+    const { dom, w, sent, getShadow } = setupAnnotateDom();
+    w.__cyberAnnotate.setActive(true, { lang: 'zh', theme: 'light' });
+    w.__cyberAnnotate.setList([
+      { id: 'a1', instruction: '第1条', selector: '#btn' },
+      { id: 'a2', instruction: '第2条', selector: '#inp' },
+    ]);
+    w.__cyberAnnotate.toggleList(true);
+    const shadow = getShadow()!;
+    const drawer = shadow.querySelector('.ann-drawer')!;
+
+    // IME 组合态按 Esc 不收起抽屉
+    const composingEsc = new dom.window.KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true });
+    dom.window.dispatchEvent(composingEsc);
+    expect(drawer.style.display).toBe('flex');
+
+    // 编辑第 1 条期间输入法选词按 Enter 不提交，随后直接点第 2 条自动保存第 1 条修改
+    const instBtns = (drawer as unknown as { querySelectorAll(s: string): DomEl[] }).querySelectorAll('.ann-item-inst');
+    instBtns[0]!.click();
+    const edit1 = drawer.querySelector('.ann-item-edit')!;
+    edit1.value = '第1条已改';
+    edit1.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+    expect(sent.some((p) => p.type === 'ann-update')).toBe(false);
+
+    // 直接点第 2 条：应先提交第 1 条草稿再切换编辑态到第 2 条
+    drawer.querySelector('.ann-item-inst')!.click();
+    expect(sent.find((p) => p.type === 'ann-update')).toMatchObject({ id: 'a1', instruction: '第1条已改' });
+
+    // restoreOverlay / setTheme 可直接由主进程调用
+    expect(typeof w.__cyberAnnotate.restoreOverlay).toBe('function');
+    expect(typeof w.__cyberAnnotate.setTheme).toBe('function');
+    w.__cyberAnnotate.setTheme('dark');
+    const host = dom.window.document.getElementById('__cyber-annotate-host')!;
+    expect(host.style.getPropertyValue('--cs-panel')).toBe('#242220');
+  });
+});

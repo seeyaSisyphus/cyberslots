@@ -45,10 +45,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 1408,
         "contextMax": 1048576,
-        "contextUsed": 21037,
-        "inputTokens": 21031,
+        "contextUsed": 19705,
+        "inputTokens": 19699,
         "outputTokens": 6,
-        "totalTokens": 21037
+        "totalTokens": 19705
       }
     },
     {
@@ -76,10 +76,6 @@
       "stopReason": "background",
       "turnId": 2,
       "type": "turn.ended"
-    },
-    {
-      "status": "idle",
-      "type": "session.status"
     },
     {
       "status": "idle",

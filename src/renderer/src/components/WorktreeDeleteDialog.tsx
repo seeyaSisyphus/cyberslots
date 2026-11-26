@@ -11,15 +11,19 @@ import { useState } from 'react';
 import { GitBranch } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
+import { useRaceStore } from '../store/raceStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import DialogFrame from './DialogFrame';
+import { summarizeDesktopSessionDeleteWarning } from './hostRaceDeleteWarn';
 
 export default function WorktreeDeleteDialog(): JSX.Element | null {
   const t = useT();
   const data = useChatStore((s) => s.worktreeDeleteConfirm);
+  const races = useRaceStore((s) => s.races);
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const [busy, setBusy] = useState(false);
+  const raceWarn = data ? summarizeDesktopSessionDeleteWarning(races, data.sessionId, t) : null;
 
   const close = (): void => {
     if (busy) return;
@@ -95,6 +99,9 @@ export default function WorktreeDeleteDialog(): JSX.Element | null {
               {t('worktreeDeleteMergeFirst')}
             </button>
           )}
+          {raceWarn?.warningText && (
+            <p className="mt-2 text-[11.5px] leading-4 text-warn">{raceWarn.warningText}</p>
+          )}
           <div className="mt-5 flex justify-end gap-2">
             <button
               onClick={close}
@@ -110,7 +117,7 @@ export default function WorktreeDeleteDialog(): JSX.Element | null {
               className="flex items-center gap-1.5 rounded-full bg-err px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-70"
             >
               {busy && <BrandSpinner size={13} color="#fff" />}
-              {busy ? t('deleting') : t('archivedCleanupConfirmRun')}
+              {busy ? t('deleting') : (raceWarn?.confirmLabel ?? t('archivedCleanupConfirmRun'))}
             </button>
           </div>
         </>

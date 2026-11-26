@@ -1,12 +1,11 @@
 // @vitest-environment jsdom
 /**
- * SettingsComposer 契约（通用 → 输入框功能区设置）：
- * 1. 每行动作按设备写 placements / order 稀疏 patch，不再按引擎拆开；
- * 2. 展示全量动作并配共享能力派生的引擎短标注（通用动作无角标）；
- * 3. 支持上移/下移与拖拽排序写回 order，实时更新典型宽度预览条与软提醒；
- * 4. expand 三态（自动 / 输入框 / 加号）与默认 auto；
- * 5. 从另一端复制走 buildComposerDeviceCopyPatch，重置写 { [platform]: null }；
- * 6. 手机端才显示 mobileActiveShortcuts，默认开启。
+ * SettingsComposer WYSIWYG 契约（通用 → 输入框功能区设置）：
+ * 1. 上方常驻展开「+ 菜单」（含可排序项与固定参考项 浏览器控制 / 电脑控制），下方紧贴模拟输入框；
+ * 2. 电脑端支持区内上下/左右排序及 + 菜单 ↔ 输入框底栏跨区拖放与快捷移位；
+ * 3. `expand` 标签统一为「放大输入框」（自动 / 仅加号）；移除语音配置与跨端复制；
+ * 4. 手机端切为 Option B：常规动作全留 + 菜单，语音麦克风仅随 settings.stt.enabled 只读显隐；
+ * 5. 恢复默认写 `{ [platform]: null }`；手机端展示 `mobileActiveShortcuts` 开关。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -14,12 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppSettings } from '@shared/types';
 import type { SettingsWritePatch } from '@shared/remote';
-import {
-  COMPOSER_PLATFORM_ACTIONS,
-  buildComposerDeviceCopyPatch,
-  moveComposerActionInOrder,
-  type ComposerLayout,
-} from '@shared/composerLayout';
+import { type ComposerLayout } from '@shared/composerLayout';
 import { useChatStore } from '../store/chatStore';
 import { SettingsComposer } from './SettingsComposer';
 
@@ -45,6 +39,14 @@ function mount(settings: AppSettings, commit: (patch: SettingsWritePatch) => voi
   return container;
 }
 
+function zoneItems(container: HTMLElement, zone: 'menu' | 'inline'): string[] {
+  const zoneEl = container.querySelector<HTMLElement>(`[data-composer-zone="${zone}"]`);
+  if (!zoneEl) return [];
+  return Array.from(zoneEl.querySelectorAll<HTMLElement>('[data-composer-zone-item]')).map(
+    (el) => el.getAttribute('data-composer-zone-item') ?? '',
+  );
+}
+
 function rowByText(container: HTMLElement, text: string): HTMLElement {
   const row = Array.from(container.querySelectorAll<HTMLElement>('[data-settings-row]')).find((el) =>
     (el.textContent ?? '').includes(text),
@@ -53,12 +55,66 @@ function rowByText(container: HTMLElement, text: string): HTMLElement {
   return row;
 }
 
-function clickSegment(row: HTMLElement, label: string): void {
-  const button = Array.from(row.querySelectorAll('button')).find((b) =>
-    (b.textContent ?? '').includes(label),
+function clickButton(container: ParentNode, ariaLabel: string): void {
+  const btn = container.querySelector<HTMLButtonElement>(`button[aria-label="${ariaLabel}"]`);
+  if (!btn) throw new Error(`button not found: ${ariaLabel}`);
+  act(() => btn.click());
+}
+
+function clickTextButton(container: ParentNode, text: string): void {
+  const btn = Array.from(container.querySelectorAll('button')).find((b) =>
+    (b.textContent ?? '').includes(text),
   );
-  if (!button) throw new Error(`segment not found: ${label}`);
-  act(() => button.click());
+  if (!btn) throw new Error(`text button not found: ${text}`);
+  act(() => btn.click());
+}
+
+function dispatchDragDrop(
+  source: HTMLElement,
+  target: HTMLElement,
+  actionId: string,
+  opts?: { edge?: 'before' | 'after'; axis?: 'vertical' | 'horizontal' },
+): void {
+  const store: Record<string, string> = {};
+  const dataTransfer = {
+    effectAllowed: 'move',
+    setData: (type: string, value: string) => {
+      store[type] = value;
+    },
+    getData: (type: string) => store[type] ?? actionId,
+  };
+  const origRect = target.getBoundingClientRect;
+  const coords =
+    opts?.edge === 'after'
+      ? { clientX: opts.axis === 'horizontal' ? 85 : 20, clientY: opts.axis === 'horizontal' ? 20 : 35 }
+      : opts?.edge === 'before'
+        ? { clientX: opts.axis === 'horizontal' ? 15 : 20, clientY: opts.axis === 'horizontal' ? 20 : 5 }
+        : {};
+  if (opts?.edge) {
+    target.getBoundingClientRect = () =>
+      ({ top: 0, left: 0, width: 100, height: 40, right: 100, bottom: 40, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+  }
+  try {
+    act(() => {
+      const startEv = new Event('dragstart', { bubbles: true, cancelable: true });
+      Reflect.set(startEv, 'dataTransfer', dataTransfer);
+      source.dispatchEvent(startEv);
+    });
+    act(() => {
+      const overEv = new Event('dragover', { bubbles: true, cancelable: true });
+      Reflect.set(overEv, 'dataTransfer', dataTransfer);
+      for (const [k, v] of Object.entries(coords)) Reflect.set(overEv, k, v);
+      target.dispatchEvent(overEv);
+    });
+    act(() => {
+      const dropEv = new Event('drop', { bubbles: true, cancelable: true });
+      Reflect.set(dropEv, 'dataTransfer', dataTransfer);
+      for (const [k, v] of Object.entries(coords)) Reflect.set(dropEv, k, v);
+      target.dispatchEvent(dropEv);
+    });
+  } finally {
+    target.getBoundingClientRect = origRect;
+  }
 }
 
 afterEach(() => {
@@ -69,157 +125,168 @@ afterEach(() => {
   useChatStore.setState({ settings: null, sessions: [], activeSessionId: null });
 });
 
-describe('SettingsComposer · 设备统一配置、排序与短标注', () => {
-  it('不再出现按引擎选择框，按设备 × action 写稀疏 placements patch', () => {
+describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
+  it('呈现常驻展开的 + 菜单与下方模拟输入栏，按新默认序分栏并展示固定项；无复制按钮', () => {
+    const settings = makeSettings();
+    const container = mount(settings, vi.fn());
+
+    expect(container.querySelector('button[aria-label="引擎"]')).toBeNull();
+    expect(zoneItems(container, 'menu')).toEqual(['files', 'expand']);
+    expect(zoneItems(container, 'inline')).toEqual(['permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent']);
+
+    const menuText = container.querySelector('[data-composer-zone="menu"]')?.textContent ?? '';
+    expect(menuText).toContain('放大输入框');
+    expect(menuText).not.toContain('长文展开');
+    expect(menuText).toContain('浏览器控制');
+    expect(menuText).toContain('电脑控制');
+    expect(menuText).toContain('固定');
+
+    expect(container.textContent).not.toContain('从手机端复制');
+    expect(container.textContent).not.toContain('语音输入');
+  });
+
+  it('跨区移位与拖放（+ 菜单 ↔ 输入框底栏）写出最小稀疏 placements + order patch', () => {
     const settings = makeSettings();
     const commit = vi.fn();
     const container = mount(settings, commit);
 
-    expect(container.querySelector('button[aria-label="引擎"]')).toBeNull();
-    clickSegment(rowByText(container, 'Goal'), '加号');
-    expect(commit).toHaveBeenCalledWith({
-      composerLayout: { desktop: { placements: { goal: 'menu' } } },
-    });
-
-    clickSegment(rowByText(container, '文件'), '输入框');
+    // 1) 点击移入输入框 / 收进加号
+    clickButton(container, '移入输入框 文件');
     expect(commit).toHaveBeenLastCalledWith({
       composerLayout: { desktop: { placements: { files: 'inline' } } },
     });
-  });
 
-  it('通用动作在前且无多余角标，受限引擎动作显示紧凑短标注', () => {
-    const settings = makeSettings();
-    const container = mount(settings, vi.fn());
-
-    const actionRows = Array.from(
-      container.querySelectorAll<HTMLElement>('[data-composer-action-row]'),
-    ).map((el) => el.getAttribute('data-composer-action-row'));
-    expect(actionRows).toEqual([...COMPOSER_PLATFORM_ACTIONS.desktop]);
-
-    // 通用动作无标注；受限动作派生短标注。
-    expect(rowByText(container, '赛马').textContent).not.toContain('不支持');
-    expect(rowByText(container, '权限').textContent).toContain('Pi 不支持');
-    expect(rowByText(container, '计划模式').textContent).toContain('Oh My Pi / Pi 不支持 · DSH 随会话模式');
-    expect(rowByText(container, 'Swarm').textContent).toContain('仅 Kimi Code / Antigravity');
-    expect(rowByText(container, 'Tower').textContent).toContain('仅 Kimi Code');
-  });
-
-  it('点击上移/下移写出 order patch；expand 三态可切并写 placements', () => {
-    const settings = makeSettings();
-    const commit = vi.fn();
-    const container = mount(settings, commit);
-
-    const swarmRow = rowByText(container, 'Swarm');
-    const moveUp = swarmRow.querySelector<HTMLButtonElement>('button[aria-label="上移 Swarm"]');
-    expect(moveUp).toBeTruthy();
-    act(() => moveUp!.click());
-
-    const idx = COMPOSER_PLATFORM_ACTIONS.desktop.indexOf('swarm');
+    clickButton(container, '收进加号 Goal');
     expect(commit).toHaveBeenLastCalledWith({
       composerLayout: {
         desktop: {
-          order: moveComposerActionInOrder(COMPOSER_PLATFORM_ACTIONS.desktop, idx, idx - 1),
+          placements: { goal: 'menu' },
         },
       },
     });
 
-    const expandRow = rowByText(container, '长文展开');
-    const autoBtn = Array.from(expandRow.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('自动'),
-    );
-    expect(autoBtn?.getAttribute('data-active')).toBe('true');
-
-    clickSegment(expandRow, '输入框');
+    // 2) 直接拖拽：把 files 从 + 菜单拖到输入框底栏的 permission 上，插入 permission 之前
+    const filesRow = container.querySelector<HTMLElement>('[data-composer-zone="menu"] [data-composer-zone-item="files"]')!;
+    const permChip = container.querySelector<HTMLElement>('[data-composer-zone="inline"] [data-composer-zone-item="permission"]')!;
+    dispatchDragDrop(filesRow, permChip, 'files');
     expect(commit).toHaveBeenLastCalledWith({
-      composerLayout: { desktop: { placements: { expand: 'inline' } } },
+      composerLayout: {
+        desktop: {
+          placements: { files: 'inline' },
+          order: ['expand', 'files', 'permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent'],
+        },
+      },
     });
   });
 
-  it('宽度预览与手机端软提醒：窄屏手机内联过多时提示将收进加号', () => {
-    const tightLayout: ComposerLayout = {
-      mobile: {
-        placements: {
-          race: 'inline',
-          xagent: 'inline',
-          files: 'inline',
-          photos: 'inline',
-          permission: 'inline',
-          plan: 'inline',
-          goal: 'inline',
-          swarm: 'inline',
-          tower: 'inline',
-        },
-      },
-    };
-    const settings = makeSettings({ composerLayout: tightLayout });
-    const container = mount(settings, vi.fn());
-
-    expect(container.querySelector('[data-composer-preview]')?.textContent).toContain('电脑端典型宽度（640px）');
-    clickSegment(rowByText(container, '设备'), '手机端');
-    const previewText = container.querySelector('[data-composer-preview]')?.textContent ?? '';
-    expect(previewText).toContain('手机端典型宽度（347px）');
-    expect(previewText).toContain('窄屏手机约容纳 2–3 个内联按钮');
-  });
-});
-
-describe('SettingsComposer · 复制、重置与手机端开关', () => {
-  it('从另一端复制使用 buildComposerDeviceCopyPatch，恢复默认写 device null', () => {
+  it('放大输入框在 + 菜单内可切自动 / 仅加号；菜单上下与内联左右可排序', () => {
     const layout: ComposerLayout = {
-      mobile: {
-        placements: { goal: 'inline', voice: 'menu' },
-        order: ['goal', 'race', 'xagent', 'files', 'photos', 'voice', 'expand', 'permission', 'plan', 'swarm', 'tower'],
-      },
+      desktop: { placements: { swarm: 'menu', tower: 'menu' } },
     };
     const settings = makeSettings({ composerLayout: layout });
     const commit = vi.fn();
     const container = mount(settings, commit);
 
-    act(() => {
-      const btn = Array.from(container.querySelectorAll('button')).find((b) =>
-        (b.textContent ?? '').includes('从手机端复制'),
-      );
-      if (!btn) throw new Error('copy button not found');
-      btn.click();
-    });
-    expect(commit).toHaveBeenCalledWith({
-      composerLayout: buildComposerDeviceCopyPatch(layout, 'mobile', 'desktop'),
+    expect(rowByText(container, 'Swarm').textContent).toContain('仅 Kimi Code / Antigravity');
+    expect(rowByText(container, 'Tower').textContent).toContain('仅 Kimi Code');
+
+    // 下移文件（跳过 expand 后到 swarm 之后，或把 swarm 上移到 files/expand 之前）
+    clickButton(container, '上移 Swarm');
+    expect(commit).toHaveBeenLastCalledWith({
+      composerLayout: {
+        desktop: {
+          order: ['files', 'swarm', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent'],
+        },
+      },
     });
 
-    act(() => {
-      const btn = Array.from(container.querySelectorAll('button')).find((b) =>
-        (b.textContent ?? '').includes('恢复默认'),
-      );
-      if (!btn) throw new Error('reset button not found');
-      btn.click();
-    });
+    // 切换放大输入框：仅加号
+    clickTextButton(rowByText(container, '放大输入框'), '仅加号');
     expect(commit).toHaveBeenLastCalledWith({
-      composerLayout: { desktop: null },
+      composerLayout: { desktop: { placements: { expand: 'menu' } } },
     });
+
+    // 恢复默认
+    clickTextButton(container, '恢复默认');
+    expect(commit).toHaveBeenLastCalledWith({ composerLayout: { desktop: null } });
   });
 
-  it('桌面不显示 mobileActiveShortcuts；切到手机端后显示照片/语音/Swarm 与快捷开关', () => {
-    const settings = makeSettings();
+  it('手机端 Option B：取消输入栏投放区，全项进 + 菜单，语音麦克风仅随 stt.enabled 只读显隐', () => {
+    const offContainer = mount(makeSettings({ stt: { enabled: false } as never }), vi.fn());
+    clickTextButton(rowByText(offContainer, '设备'), '手机端');
+
+    expect(offContainer.querySelector('[data-composer-zone="inline"]')).toBeNull();
+    expect(zoneItems(offContainer, 'menu')).toEqual([
+      'photos',
+      'files',
+      'expand',
+      'permission',
+      'plan',
+      'goal',
+      'swarm',
+      'tower',
+      'race',
+      'xagent',
+    ]);
+    expect(offContainer.querySelector('[data-composer-preview-voice="on"]')).toBeNull();
+    expect(offContainer.textContent).toContain('手机端典型宽度（347px）');
+    expect(offContainer.textContent).toContain('激活模式显示快捷图标');
+
     const commit = vi.fn();
-    const container = mount(settings, commit);
+    const onContainer = mount(makeSettings({ stt: { enabled: true } as never }), commit);
+    clickTextButton(rowByText(onContainer, '设备'), '手机端');
+    expect(onContainer.querySelector('[data-composer-preview-voice="on"]')).toBeTruthy();
+    expect(onContainer.querySelectorAll('[data-composer-preview-shortcuts="on"] svg')).toHaveLength(6);
+    expect(onContainer.textContent).not.toContain('常用尺寸可完整放下当前输入框内联按钮');
 
-    expect(container.textContent).not.toContain('激活模式显示快捷图标');
-    expect(container.textContent).not.toContain('照片');
-    expect(container.textContent).toContain('Swarm');
-
-    clickSegment(rowByText(container, '设备'), '手机端');
-
-    expect(container.textContent).toContain('照片');
-    expect(container.textContent).toContain('语音输入');
-    expect(container.textContent).toContain('Swarm');
-    expect(container.textContent).toContain('激活模式显示快捷图标');
-
-    const toggle = rowByText(container, '激活模式显示快捷图标').querySelector<HTMLButtonElement>(
+    const toggle = rowByText(onContainer, '激活模式显示快捷图标').querySelector<HTMLButtonElement>(
       'button[aria-label="激活模式显示快捷图标"]',
-    );
-    expect(toggle).toBeTruthy();
-    act(() => toggle!.click());
-    expect(commit).toHaveBeenCalledWith({
-      composerLayout: { mobileActiveShortcuts: false },
-    });
+    )!;
+    act(() => toggle.click());
+    expect(commit).toHaveBeenCalledWith({ composerLayout: { mobileActiveShortcuts: false } });
+  });
+
+  it('同区前后拖拽落点（before/after）正确重排，自落不产生补丁', () => {
+    const commit = vi.fn();
+    const container = mount(makeSettings(), commit);
+    const filesRow = container.querySelector<HTMLElement>('[data-composer-zone="menu"] [data-composer-zone-item="files"]')!;
+    dispatchDragDrop(filesRow, filesRow, 'files', { edge: 'before', axis: 'vertical' });
+    expect(commit).not.toHaveBeenCalled();
+
+    const permChip = container.querySelector<HTMLElement>('[data-composer-zone="inline"] [data-composer-zone-item="permission"]')!;
+    const goalChip = container.querySelector<HTMLElement>('[data-composer-zone="inline"] [data-composer-zone-item="goal"]')!;
+    dispatchDragDrop(permChip, goalChip, 'permission', { edge: 'after', axis: 'horizontal' });
+    const afterPatch = commit.mock.calls[0]?.[0] as { composerLayout?: ComposerLayout };
+    const afterOrder = afterPatch.composerLayout?.desktop?.order ?? [];
+    expect(afterOrder.indexOf('permission')).toBe(afterOrder.indexOf('goal') + 1);
+
+    commit.mockClear();
+    const planChip = container.querySelector<HTMLElement>('[data-composer-zone="inline"] [data-composer-zone-item="plan"]')!;
+    const swarmChip = container.querySelector<HTMLElement>('[data-composer-zone="inline"] [data-composer-zone-item="swarm"]')!;
+    dispatchDragDrop(swarmChip, planChip, 'swarm', { edge: 'before', axis: 'horizontal' });
+    const beforePatch = commit.mock.calls[0]?.[0] as { composerLayout?: ComposerLayout };
+    const beforeOrder = beforePatch.composerLayout?.desktop?.order ?? [];
+    expect(beforeOrder.indexOf('swarm')).toBe(beforeOrder.indexOf('plan') - 1);
+  });
+
+  it('全项固定底栏超出典型桌面宽度时渲染溢出折叠提示', () => {
+    const allInline: ComposerLayout = {
+      desktop: {
+        placements: {
+          files: 'inline',
+          expand: 'inline',
+          permission: 'inline',
+          plan: 'inline',
+          goal: 'inline',
+          swarm: 'inline',
+          tower: 'inline',
+          race: 'inline',
+          xagent: 'inline',
+        },
+      },
+    };
+    const container = mount(makeSettings({ composerLayout: allInline }), vi.fn());
+    expect(container.textContent).toContain('窄宽下当前共有 9 个内联项');
+    expect(container.textContent).not.toContain('常用尺寸可完整放下当前输入框内联按钮');
   });
 });

@@ -24,14 +24,18 @@ import {
   isWorkStage,
   preJudgeFailed,
   raceAwaitingDecision,
+  raceCwdGroupId,
+  raceHasPendingRevision,
   raceOutcome,
   raceResumeDirectly,
   raceTerminalNeedsAttention,
   stageAccumulatedMs,
+  strategyTargetRacer,
   tuneRolePhase,
   tuneableRolesForStage,
   type RaceAdoptStrategy,
   type RaceArtifacts,
+  type RaceBuilderChangeSummary,
   type RaceGroup,
   type RaceOutcome,
   type RacePendingSteer,
@@ -44,8 +48,23 @@ import {
   type TuneRolePhase,
 } from './race';
 import { raceNoticeSignature } from './raceNotice';
-import { raceCircuitRank, racePitRolesForStage, raceStageRank } from './raceRoleState';
+import {
+  raceCircuitRank,
+  racePitRolesForStage,
+  raceStageRank,
+  resolveTerminalRoleState,
+  type RaceTerminalRoleState,
+} from './raceRoleState';
+import {
+  preJudgeModeAutoFinalizes,
+  preJudgeModeHasRole,
+  preJudgeModeSpec,
+  raceCommandConfirmMode,
+} from './raceSpec';
 import { racesForSession } from './raceSelect';
+import { countSeedEntries } from './raceSeed';
+
+export type { RaceTerminalRoleState };
 import { repairReviewRound } from './raceTranscript';
 import { deriveRacePill, type RacePillActionKind, type RacePillKind } from './raceView';
 import type { EngineId, SessionStatus } from './types';
@@ -100,12 +119,16 @@ export interface RaceRoleViewModel {
   activity?: string;
   /** 当前实际阶段产物已落盘或整场已入终态（done）。 */
   finished: boolean;
+  /** `stage === 'done'` 下的三态细分：正常交付/已产生产物 vs 建过会话停摆 vs 未上场跳过。 */
+  terminalRoleState?: RaceTerminalRoleState;
   /** 当前实际阶段是否属于工作角色。 */
   active: boolean;
   /** 以失败降级收场（目前仅 AI 初审失败），UI 显示停止而非冲线/等待。 */
   failed?: boolean;
   /** 该选手是否已被剔除。 */
   eliminated?: boolean;
+  /** 该选手是否为当前 `designate` 模式下赛前指定的采纳目标选手。 */
+  isDesignatedTarget?: boolean;
   /** 该角色是否已创建底层会话。 */
   hasSession: boolean;
   /** preset 是否因会话已创建而锁定。 */
@@ -133,6 +156,8 @@ export interface RaceRoleViewModel {
   pendingSteers?: RacePendingSteer[];
   /** 当前角色引擎/会话是否支持原生回合内 steer（用于双端介入坞默认模式与按钮文案映射）。 */
   steerNative?: boolean;
+  /** 仅 `builder` 在执行/修复/审计/未交付终态附带的前任文件改动摘要（用于换执行者交接 vs 回退控件）。 */
+  builderChangeSummary?: RaceBuilderChangeSummary;
   /** 权威角色级动作许可（客户端不再自写判断）。 */
   canStop: boolean;
   canRetry: boolean;
@@ -167,6 +192,8 @@ export interface RaceViewBodies {
   auditBody?: string;
   preJudgeDetail?: string;
   contextSeed?: string;
+  /** designate 模式下赛前评语正文（仅桌面本机克隆配置用，远程投影不随列表外发）。 */
+  designateComment?: string;
 }
 
 /** 赛马主只读视图模型（桌面与手机共用唯一结构源）。 */
@@ -176,6 +203,8 @@ export interface RaceViewModel<TEngine extends string = EngineId> {
   prompt: string;
   /** 仅桌面本机投影附带工作目录；远程投影省略。 */
   cwd?: string;
+  /** 无路径同工作区分组键（由 `raceCwdGroupId(cwd)` 派生，跨端同源用于发令/冲突检测）。 */
+  cwdGroupId?: string;
   /** 仅桌面侧栏过滤所需工作区名；远程投影省略。 */
   workspace?: string;
   parentSessionId?: string;
@@ -188,6 +217,8 @@ export interface RaceViewModel<TEngine extends string = EngineId> {
   stageElapsedMs?: number;
   stageClockId?: string;
   interrupted?: boolean;
+  /** 是否正在异步回退前任执行者改动（期间封禁调参/停角色/放行/续跑，防并发写盘冲突）。 */
+  revertingBuilder?: boolean;
   error?: string;
   outcomeKind?: RaceOutcome;
   delivered?: boolean;
@@ -204,6 +235,8 @@ export interface RaceViewModel<TEngine extends string = EngineId> {
   /** AI 初审是否正在运行中。 */
   preJudgeReviewing: boolean;
   preJudgeMode?: RacePreJudgeMode;
+  designateStrategy?: RaceAdoptStrategy;
+  designateFallbackReason?: 'eliminated';
   preJudgeRecommendation?: {
     strategy: RaceAdoptStrategy;
     summary: string;
@@ -214,6 +247,8 @@ export interface RaceViewModel<TEngine extends string = EngineId> {
   lastAnnotation?: string;
   annotationsCount: number;
   artifacts: Partial<Record<'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC', boolean>>;
+  hasContextSeed?: boolean;
+  contextSeedCount?: number;
   finalPlanVersion: number;
   hasFinalPlan: boolean;
   audit?: {
@@ -292,11 +327,13 @@ export interface RaceStageBodySurfaceActions {
   canRestartPlanning: boolean;
   canRerunJudge: boolean;
   canOverrideAudit: boolean;
+  canReopen: boolean;
+  canSetPreJudgeMode: boolean;
   canAcceptPreJudge: boolean;
   canDismissPreJudge: boolean;
-  /** 契约 74/516：手机双步 3s 武装确认，桌面即时取消。 */
-  abortConfirmMode: 'direct' | 'modal' | 'two-step-3s';
-  /** 契约 74/516：手机人工放行/剔除保持双步 3s 武装确认。 */
+  /** 破坏性操作确认模式（由 RACE_COMMAND_SPECS 统一收敛：双端均为 3s 武装确认）。 */
+  restartPlanningConfirmMode: 'direct' | 'two-step-3s';
+  abortConfirmMode: 'direct' | 'two-step-3s';
   overrideConfirmMode: 'direct' | 'two-step-3s';
   eliminateConfirmMode: 'direct' | 'two-step-3s';
 }
@@ -383,7 +420,7 @@ export function resolveRaceSurfaceActions<TEngine extends string>(
   return {
     topbar: {
       canStopRace: cmds.has('cancel'),
-      canTuneOverall: !done,
+      canTuneOverall: !done && !vm.revertingBuilder,
       showResume: vm.canResumeDirectly,
       canRestartPlanning: cmds.has('restartPlanning'),
     },
@@ -407,11 +444,14 @@ export function resolveRaceSurfaceActions<TEngine extends string>(
       canRestartPlanning: cmds.has('restartPlanning'),
       canRerunJudge: cmds.has('rerunJudge'),
       canOverrideAudit: cmds.has('overrideAudit'),
+      canReopen: cmds.has('reopen'),
+      canSetPreJudgeMode: cmds.has('setPreJudgeMode'),
       canAcceptPreJudge: cmds.has('acceptPreJudge'),
       canDismissPreJudge: cmds.has('dismissPreJudge'),
-      abortConfirmMode: platform === 'mobile' ? 'two-step-3s' : 'direct',
-      overrideConfirmMode: platform === 'mobile' ? 'two-step-3s' : 'direct',
-      eliminateConfirmMode: 'two-step-3s',
+      restartPlanningConfirmMode: raceCommandConfirmMode('restartPlanning', platform),
+      abortConfirmMode: raceCommandConfirmMode('cancel', platform),
+      overrideConfirmMode: raceCommandConfirmMode('overrideAudit', platform),
+      eliminateConfirmMode: raceCommandConfirmMode('eliminateRacer', platform),
     },
     pill: {
       visible: pillVisible,
@@ -473,19 +513,7 @@ export function findSessionRaceRole(
 export function resolveRaceAdoptRacer(
   vm: Pick<RaceViewModel<string>, 'adoptStrategy'> | undefined,
 ): RacerRole | null {
-  switch (vm?.adoptStrategy) {
-    case 'adoptA':
-    case 'preferA':
-      return 'racerA';
-    case 'adoptB':
-    case 'preferB':
-      return 'racerB';
-    case 'adoptC':
-    case 'preferC':
-      return 'racerC';
-    default:
-      return null;
-  }
+  return strategyTargetRacer(vm?.adoptStrategy);
 }
 
 /** 手机/桌面首页排序优先级（待决策 3 > 异常/待处理/打断 2 > 运行中 1）。 */
@@ -567,13 +595,24 @@ export function resolveRaceStageElapsedMs(
 
 /** 角色调校弹窗/抽屉的可调角色列表（环节快捷 vs 顶栏全角色总控，可选预聚焦单角色）。 */
 export function resolveTuneDialogRoles(
-  vm: Pick<RaceViewModel<string>, 'stage' | 'eliminated' | 'roles' | 'banner' | 'preJudgeMode'>,
+  vm: Pick<RaceViewModel<string>, 'stage' | 'eliminated' | 'roles' | 'banner' | 'preJudgeMode' | 'revertingBuilder'> & {
+    canReopen?: boolean;
+  },
   overall: boolean,
   focusRole?: RaceRole,
 ): RaceRole[] {
+  if (vm.revertingBuilder) return [];
+  if (vm.stage === 'done' && vm.canReopen && !overall && (!focusRole || focusRole === 'builder')) {
+    return vm.roles.builder ? ['builder'] : [];
+  }
   const preJudgeOff = vm.preJudgeMode === 'off' || vm.preJudgeMode === 'designate';
   const candidates = overall ? allTuneableRoles(vm.stage, vm.eliminated) : vm.banner.tuneableRoles;
-  const allowed = candidates.filter((r) => Boolean(vm.roles[r]) && !(r === 'preJudge' && preJudgeOff));
+  const allowed = candidates.filter((r) => {
+    if (r === 'preJudge') {
+      return !preJudgeOff && Boolean(vm.roles.preJudge ?? vm.roles.judge);
+    }
+    return Boolean(vm.roles[r]);
+  });
   return focusRole && allowed.includes(focusRole) ? [focusRole] : allowed;
 }
 
@@ -632,6 +671,7 @@ export function resolveRoleLaneElapsedMs(
 
 /** 根据 `RaceGroup` 与静态字段计算 `RaceViewModel` 共享不变骨架（供主进程与纯函数单测复用）。 */
 export function computeRaceViewStaticMeta(g: RaceGroup): {
+  cwdGroupId?: string;
   circuitRank: number;
   fillRank: number;
   outcomeKind: RaceOutcome | undefined;
@@ -640,6 +680,8 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
   awaitingDecision: boolean;
   awaitingFinalize: boolean;
   preJudgeReviewing: boolean;
+  designateStrategy?: RaceAdoptStrategy;
+  designateFallbackReason?: 'eliminated';
   hasFinalPlan: boolean;
   repairReviewRound: number | undefined;
   noticeSignature: string;
@@ -648,6 +690,8 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
   pitRoles: RaceRole[];
   availableRoles: RaceRole[];
   artifacts: RaceViewModel['artifacts'];
+  hasContextSeed?: boolean;
+  contextSeedCount?: number;
 } {
   const art = g.artifacts ?? {};
   const availableCommands = raceAvailableCommands(g);
@@ -655,12 +699,11 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
     g.stage === 'judging' &&
     Boolean(g.adopt) &&
     !g.finalPlan &&
-    g.preJudgeMode !== 'auto' &&
-    g.preJudgeMode !== 'designate' &&
+    !preJudgeModeAutoFinalizes(g.preJudgeMode) &&
     availableCommands.includes('revokeAdopt');
   const canResumeDirectly = raceResumeDirectly(g);
   const tuneableRoles = (isTerminalStage(g.stage) ? [] : tuneableRolesForStage(g.stage, g.eliminated)).filter((role) =>
-    role === 'preJudge' ? raceCommandAllowed(g, { type: 'updateRole', role: 'preJudge' }).ok : true,
+    raceCommandAllowed(g, { type: 'updateRole', role }).ok,
   );
   const haltedAvailable = Boolean(g.interrupted && !isTerminalStage(g.stage));
   let bannerKind: RaceBannerViewModel['kind'] = 'none';
@@ -676,29 +719,45 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
   for (const role of RACE_ROLES) {
     if (g.roles[role]) availableRoles.push(role);
   }
-  if (g.roles.preJudge || g.sessions.preJudge || g.preJudgeMode === 'suggest' || g.preJudgeMode === 'auto') {
+  if (g.roles.preJudge || g.sessions.preJudge || preJudgeModeHasRole(g.preJudgeMode)) {
     if (!availableRoles.includes('preJudge')) availableRoles.push('preJudge');
   }
 
   const rawPitRoles = racePitRolesForStage(g, g.stage);
   const pitRoles = g.preJudgeMode === 'designate' ? rawPitRoles.filter((r) => r !== 'preJudge') : rawPitRoles;
+  const rawDesignatedTarget = g.preJudgeMode === 'designate' ? strategyTargetRacer(g.designateStrategy) : null;
+  const designateClearedByElimination = Boolean(
+    rawDesignatedTarget && g.eliminated?.includes(rawDesignatedTarget),
+  );
+  const designateStrategy =
+    g.preJudgeMode === 'designate' && g.designateStrategy && !designateClearedByElimination
+      ? g.designateStrategy
+      : undefined;
+
+  const designateFallbackReason =
+    g.designateFallbackReason ?? (designateClearedByElimination ? 'eliminated' : undefined);
+  const trimmedContextSeed = g.contextSeed?.trim();
+  const hasContextSeed = Boolean(trimmedContextSeed);
+  const contextSeedCount = trimmedContextSeed ? countSeedEntries(trimmedContextSeed) : undefined;
+  const cwdGroupId = raceCwdGroupId(g.cwd);
 
   return {
+    ...(cwdGroupId ? { cwdGroupId } : {}),
     circuitRank: raceCircuitRank(g.stage),
     fillRank: raceStageRank(g.stage),
     outcomeKind: raceOutcome(g),
     needsAttention: raceTerminalNeedsAttention(g),
     canResumeDirectly,
     awaitingDecision: raceAwaitingDecision(g),
-    awaitingFinalize: g.stage === 'judging' && Boolean(g.finalPlan) && !g.delivered,
+    awaitingFinalize: g.stage === 'judging' && Boolean(g.finalPlan) && !g.delivered && !raceHasPendingRevision(g),
     preJudgeReviewing:
       g.stage === 'judging' &&
-      Boolean(g.preJudgeMode) &&
-      g.preJudgeMode !== 'off' &&
-      g.preJudgeMode !== 'designate' &&
+      preJudgeModeSpec(g.preJudgeMode).showsInPreJudgeReviewing &&
       !g.preJudgeSettled &&
       !g.preJudgeRecommendation &&
       !g.adopt,
+    ...(designateStrategy ? { designateStrategy } : {}),
+    ...(designateFallbackReason ? { designateFallbackReason } : {}),
     hasFinalPlan: Boolean(g.finalPlan),
     repairReviewRound: repairReviewRound(g),
     noticeSignature: raceNoticeSignature(g),
@@ -721,6 +780,8 @@ export function computeRaceViewStaticMeta(g: RaceGroup): {
       rebuttalB: Boolean(art.rebuttalB),
       rebuttalC: Boolean(art.rebuttalC),
     },
+    ...(hasContextSeed ? { hasContextSeed: true } : {}),
+    ...(contextSeedCount !== undefined ? { contextSeedCount } : {}),
   };
 }
 
@@ -748,11 +809,17 @@ export function buildRaceRoleViewModelFields(params: {
   stageRoleDurationMs?: number;
   pendingSteers?: RacePendingSteer[];
   steerNative?: boolean;
+  builderChangeSummary?: RaceBuilderChangeSummary;
 }): RaceRoleViewModel {
   const { group: g, role, sessionId, status, backgroundPending } = params;
   const failed = role === 'preJudge' && preJudgeFailed(g);
   const isRacer = (RACER_ROLES as readonly string[]).includes(role);
   const eliminated = isRacer && Boolean(g.eliminated?.includes(role as RacerRole));
+  const isDesignatedTarget =
+    isRacer &&
+    !eliminated &&
+    g.preJudgeMode === 'designate' &&
+    strategyTargetRacer(g.designateStrategy) === role;
   const hasSession = Boolean(sessionId);
   const settlingBusy = Boolean(params.settling) && !g.interrupted && status !== 'error' && status !== 'closed';
   const liveBusy = hasSession && (isRaceRoleLiveBusy(status, backgroundPending, g.interrupted) || settlingBusy);
@@ -771,6 +838,7 @@ export function buildRaceRoleViewModelFields(params: {
   const canStop =
     !isTerminalStage(g.stage) &&
     !eliminated &&
+    params.active &&
     hasSession &&
     liveBusy &&
     raceCommandAllowed(g, { type: 'stopRole', role }).ok;
@@ -794,6 +862,8 @@ export function buildRaceRoleViewModelFields(params: {
     !eliminated &&
     raceCommandAllowed(g, { type: 'eliminateRacer', role: role as RacerRole }).ok;
 
+  const terminalRoleState = resolveTerminalRoleState(g, role, hasSession);
+
   return {
     role,
     memberStatus,
@@ -802,9 +872,11 @@ export function buildRaceRoleViewModelFields(params: {
     ...(params.preparing ? { preparing: true } : {}),
     ...(params.activity !== undefined ? { activity: params.activity } : {}),
     finished: params.finished,
+    ...(terminalRoleState !== undefined ? { terminalRoleState } : {}),
     active: params.active,
     ...(failed ? { failed: true } : {}),
     ...(eliminated ? { eliminated: true } : {}),
+    ...(isDesignatedTarget ? { isDesignatedTarget: true } : {}),
     hasSession,
     presetLocked: role === 'builder' && Boolean(g.sessions.builder),
     ...(params.displayModelLabel !== undefined ? { displayModelLabel: params.displayModelLabel } : {}),
@@ -819,6 +891,7 @@ export function buildRaceRoleViewModelFields(params: {
     ...(params.stageRoleDurationMs !== undefined ? { stageRoleDurationMs: params.stageRoleDurationMs } : {}),
     ...(params.pendingSteers?.length ? { pendingSteers: params.pendingSteers } : {}),
     ...(params.steerNative !== undefined ? { steerNative: params.steerNative } : {}),
+    ...(params.builderChangeSummary !== undefined ? { builderChangeSummary: params.builderChangeSummary } : {}),
     canStop,
     canRetry,
     canTune,

@@ -1573,6 +1573,48 @@ rl.on('line', (line) => {
     expect(res1.thirdParty).toMatchObject({ outcome: 'error', quotaExhausted: true });
     expect(res1.gemini).toMatchObject({ outcome: 'error' });
 
+    // 1b) 第三方模型通道返回 Third-party quota reached（无 Individual 字样）也必须判定为 quotaExhausted
+    let tpSessSeq = 0;
+    let tpActiveHandlers: WarmupCreateOpts['handlers'] | undefined;
+    const tpProc = createFakeAntigravityAcpProcess({
+      pid: 79,
+      initialize: async () => ({ protocolVersion: 1, authMethods: [] }),
+      newSession: async () => {
+        tpSessSeq += 1;
+        return makeCatalogSession(`tp-s-${tpSessSeq}`);
+      },
+      unstable_setSessionModel: async () => ({}),
+      setSessionConfigOption: async () => ({ configOptions: [] }),
+      prompt: async (params) => {
+        const sid = (params as { sessionId: string }).sessionId;
+        await tpActiveHandlers?.sessionUpdate({
+          sessionId: sid,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s.',
+            },
+          },
+        });
+        return { stopReason: 'end_turn' };
+      },
+      closeSession: async () => ({}),
+    });
+    const resThirdParty = await runAntigravityWarmupBatch({
+      account: fakeAccount(2, root),
+      cwd: root,
+      prompt: 'hi',
+      channels: [{ channel: 'thirdParty' }],
+      quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+      resolveSpawn: () => ({ command: 'agy', args: ['acp'], label: 'agy', installType: 'native' }),
+      createProcess: (opts) => {
+        tpActiveHandlers = opts.handlers;
+        return tpProc;
+      },
+    });
+    expect(resThirdParty.thirdParty).toMatchObject({ outcome: 'error', quotaExhausted: true });
+
     // 2) 第 1 通道在中途执行失败后，第 2 通道必须关闭污染会话并重开新 newSession，绝不复用已污染的 clean-1
     let newSessCount = 0;
     let promptAttempt = 0;

@@ -12,15 +12,33 @@
 
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import type { RaceAdoptStrategy, RaceGroup, RaceOutcome, RaceRole, RaceRoleConfig, RaceStage, RacerRole } from '@shared/race';
+import { ENGINE_IDS } from '@shared/engines';
+import {
+  RACE_ROLES,
+  RACER_ROLES,
+  readOnlyMode,
+  resolveRoleMode,
+  strategyTargetRacer,
+  type RaceAdoptStrategy,
+  type RaceGroup,
+  type RaceOutcome,
+  type RacePreJudgeMode,
+  type RaceRole,
+  type RaceRoleConfig,
+  type RaceStage,
+  type RacerRole,
+} from '@shared/race';
 import {
   applyRaceTransition,
   createInitialRaceRuntimeState,
+  raceAvailableCommands,
   raceCommandAllowed,
   toPersistedRaceGroup,
   type RaceRuntimeState,
   type RaceTransition,
 } from '@shared/raceReducer';
+import { preJudgeModeHasRole } from '@shared/raceSpec';
+import { READONLY_GUARD, finalPlanProblems, withGuard } from './racePrompts';
 
 function makeInitialRace(withRacerC = true): RaceGroup {
   const cfg: RaceRoleConfig = { engine: 'codex', modelId: 'gpt-5' };
@@ -201,9 +219,24 @@ describe('raceReducer 并发与乱序属性不变量', () => {
             expect(Object.keys(runtime.activeAttempts)).toHaveLength(0);
             expect(runtime.chainActive).toBe(false);
             expect(raceCommandAllowed(record, { type: 'resume' }).ok).toBe(false);
+            if (record.outcome === 'undelivered') {
+              const expected =
+                record.audit && !record.audit.passed && !record.delivered
+                  ? ['overrideAudit', 'reopen']
+                  : ['reopen'];
+              expect(raceAvailableCommands(record)).toEqual(expected);
+            } else {
+              expect(raceAvailableCommands(record)).toEqual([]);
+            }
           } else {
-            // 非终态允许 resume；halt.markInterrupted 必 paired error
+            // 非终态允许 resume；No-Dead-End：至少存在 >=1 条推进/恢复/取消命令；halt.markInterrupted 必 paired error
             expect(raceCommandAllowed(record, { type: 'resume' }).ok).toBe(true);
+            expect(raceCommandAllowed(record, { type: 'cancel' }).ok).toBe(true);
+            expect(raceAvailableCommands(record).length).toBeGreaterThanOrEqual(1);
+            if (record.eliminated?.length && record.designateStrategy) {
+              const target = strategyTargetRacer(record.designateStrategy);
+              expect(record.eliminated.includes(target!)).toBe(false);
+            }
             if (step.transition.type === 'halt.markInterrupted' && res.changed) {
               expect(record.interrupted).toBe(true);
               expect(record.error).toBe(step.transition.message);
@@ -223,6 +256,171 @@ describe('raceReducer 并发与乱序属性不变量', () => {
       }),
       { numRuns: 500 },
     );
+  });
+
+  it('G-RACE-3 · No-Dead-End / Mode-Role / Eliminated-Strategy 互斥（500 组随机可达状态属性校验）', () => {
+    const ARB_ACTIVE_STAGE = fc.constantFrom<RaceStage>(
+      'planning',
+      'rebuttal',
+      'judging',
+      'building',
+      'auditing',
+      'repairing',
+    );
+    const ARB_MODE = fc.constantFrom<RacePreJudgeMode>('off', 'suggest', 'designate', 'auto');
+    fc.assert(
+      fc.property(
+        ARB_ACTIVE_STAGE,
+        ARB_MODE,
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        ARB_RACER,
+        (stage, preJudgeMode, withRacerC, interrupted, hasAdopt, hasFinalPlan, elimRole) => {
+          const base = makeInitialRace(withRacerC);
+          const designateStrategy: RaceAdoptStrategy | undefined =
+            preJudgeMode === 'designate'
+              ? withRacerC
+                ? 'preferC'
+                : 'adoptA'
+              : undefined;
+          let record: RaceGroup = {
+            ...base,
+            stage,
+            preJudgeMode,
+            designateStrategy,
+            interrupted,
+            ...(interrupted ? { error: 'halted' } : {}),
+            adopt:
+              stage === 'building' || stage === 'auditing' || stage === 'repairing' || (stage === 'judging' && hasAdopt)
+                ? { strategy: 'adoptA' }
+                : undefined,
+            finalPlan:
+              stage === 'building' || stage === 'auditing' || stage === 'repairing' || (stage === 'judging' && hasAdopt && hasFinalPlan)
+                ? '# Final Plan'
+                : undefined,
+            audit: stage === 'repairing' ? { passed: false, issues: ['bug'], body: 'FAIL' } : undefined,
+          };
+          let runtime = createInitialRaceRuntimeState(record);
+
+          // 随机在合法窗口触发一次剔除（仅 3 人时允许）
+          if ((stage === 'planning' || stage === 'rebuttal' || (stage === 'judging' && !record.adopt)) && withRacerC) {
+            const elimRes = applyRaceTransition(record, runtime, { type: 'racer.eliminate', role: elimRole }, { now: 200 });
+            expect(elimRes.changed).toBe(true);
+            record = elimRes.record;
+            runtime = elimRes.runtime;
+            // 剔除后活跃选手严格 >= 2，且策略与被剔除者互斥
+            const activeRacers = RACER_ROLES.filter((r) => Boolean(record.roles[r]) && !record.eliminated?.includes(r));
+            expect(activeRacers.length).toBeGreaterThanOrEqual(2);
+            if (record.designateStrategy) {
+              expect(record.eliminated).not.toContain(strategyTargetRacer(record.designateStrategy));
+            }
+          }
+
+          // No-Dead-End：任何可达非终态均有推进/恢复/取消出口，judging 必有决策或定稿或重跑出口
+          const cmds = raceAvailableCommands(record);
+          expect(cmds.length).toBeGreaterThanOrEqual(1);
+          expect(cmds).toContain('resume');
+          expect(cmds).toContain('cancel');
+          if (record.stage === 'judging') {
+            if (!record.adopt) {
+              expect(cmds).toContain('adopt');
+              expect(cmds).toContain('restartPlanning');
+            } else if (!record.finalPlan) {
+              expect(cmds).toContain('rerunJudge');
+              expect(cmds).toContain('revokeAdopt');
+            } else {
+              expect(cmds).toContain('revise');
+              expect(cmds).toContain('finalize');
+              expect(cmds).toContain('rerunJudge');
+            }
+          }
+
+          // Mode-Role 隔离：off / designate 时状态机绝不放行 updateRole('preJudge')
+          const canUpdatePreJudge = raceCommandAllowed(
+            { ...record, roles: { ...record.roles, preJudge: { engine: 'kimi', modelId: 'k3' } } },
+            { type: 'updateRole', role: 'preJudge' },
+          ).ok;
+          expect(canUpdatePreJudge).toBe(preJudgeModeHasRole(record.preJudgeMode));
+        },
+      ),
+      { numRuns: 500 },
+    );
+  });
+
+  it('G-RACE-3 · Review 只读与零写不变量（全引擎只读沙箱/护栏 + finalPlanProblems 拦截 + 终态零写锁）', () => {
+    // 1. 全引擎下非 builder 角色必须走只读沙箱（planMode=true）或明确触发 READONLY_GUARD 护栏；dsh 非 builder 恒锁定 standard
+    for (const engine of ENGINE_IDS) {
+      const ro = readOnlyMode(engine);
+      for (const role of [...RACE_ROLES, 'preJudge'] as RaceRole[]) {
+        const mode = resolveRoleMode(role, { engine, modelId: 'm', agentPreset: 'minimal' });
+        if (role === 'builder') {
+          expect(mode.permissionMode).toBe('auto');
+          expect(mode.planMode).toBe(false);
+        } else {
+          expect(mode.planMode).toBe(ro.planMode);
+          expect(mode.permissionMode).toBe(ro.permissionMode);
+          expect(mode.planMode === true || ro.planMode === false).toBe(true);
+          if (engine === 'dsh') {
+            expect(mode.agentPreset).toBe('standard');
+          } else {
+            expect(mode.agentPreset).toBeUndefined();
+          }
+          if (ro.planMode === false) {
+            expect(withGuard('PROMPT', true)).toContain(READONLY_GUARD);
+          }
+        }
+      }
+    }
+
+    // 2. finalPlanProblems 严禁规划内部只读约束、状态声明与引擎私有虚拟引用漏入实施阶段
+    expect(finalPlanProblems(undefined).length).toBeGreaterThan(0);
+    expect(finalPlanProblems('已完成，待办清零').length).toBeGreaterThan(0);
+    expect(
+      finalPlanProblems(
+        `# 方案\n## 目标\n完成改造\n## 步骤\n1. 修改模块 A\n2. 运行验证\n## 验收\n测试全部通过\n${READONLY_GUARD}\n${'补充说明 '.repeat(40)}`,
+      ).some((p) => p.includes('只读')),
+    ).toBe(true);
+    expect(
+      finalPlanProblems(
+        `# 方案\n## 目标\n完成改造\n## 步骤\n1. 见 local://plan-1.md\n2. 验证\n## 验收\n通过\n${'详细说明 '.repeat(45)}`,
+      ).some((p) => p.includes('虚拟路径')),
+    ).toBe(true);
+
+    // 3. delivered / overridden / aborted 终态拒绝所有写变更（含 stage.set / adopt.set / role.updateConfig / racer.eliminate / planning.restart / audit.record / finish）
+    const writeTransitions: RaceTransition[] = [
+      { type: 'stage.set', stage: 'repairing' },
+      { type: 'adopt.set', strategy: 'adoptA' },
+      { type: 'adopt.revoke' },
+      { type: 'finalPlan.set', plan: 'mutated' },
+      { type: 'annotation.push', annotation: 'mutated' },
+      { type: 'role.updateConfig', role: 'builder', config: { engine: 'kimi', modelId: 'k3' } },
+      { type: 'racer.eliminate', role: 'racerA' },
+      { type: 'planning.restart' },
+      { type: 'halt.markInterrupted', message: 'boom' },
+      { type: 'building.markStarted', sessionId: 's-b' },
+      { type: 'repair.openRound', trigger: { passed: false, issues: ['x'], body: 'FAIL' } },
+      { type: 'audit.record', audit: { passed: true, issues: [], body: 'PASS' } },
+      { type: 'audit.override' },
+      { type: 'finish', outcome: 'delivered' },
+    ];
+    for (const outcome of ['delivered', 'overridden', 'aborted'] as const) {
+      const doneRecord: RaceGroup = {
+        ...makeInitialRace(true),
+        stage: 'done',
+        outcome,
+        delivered: outcome !== 'aborted',
+        auditOverridden: outcome === 'overridden',
+        revision: 10,
+      };
+      const doneRuntime = createInitialRaceRuntimeState(doneRecord);
+      for (const tr of writeTransitions) {
+        const res = applyRaceTransition(doneRecord, doneRuntime, tr, { now: 999 });
+        expect(res.changed, `${outcome} should reject ${tr.type}`).toBe(false);
+        expect(res.record).toBe(doneRecord);
+      }
+    }
   });
 
   it('显式校验旧代际写入被拒与 undelivered → overridden 唯一翻案规则', () => {
@@ -264,5 +462,52 @@ describe('raceReducer 并发与乱序属性不变量', () => {
     const retryFinish = applyRaceTransition(overridden.record, overridden.runtime, { type: 'finish', outcome: 'aborted' }, { now: 50 });
     expect(retryFinish.changed).toBe(false);
     expect(retryFinish.rejectionReason).toBe('terminal_stage_locked');
+  });
+
+  it('剔除 designate 目标选手时自动回退 off + 记录 designateFallbackReason，采纳或重赛后清除标记', () => {
+    const initial = {
+      ...makeInitialRace(true),
+      preJudgeMode: 'designate' as const,
+      designateStrategy: 'preferC' as const,
+      designateComment: 'prefer C plan',
+    };
+    const rt = createInitialRaceRuntimeState(initial);
+
+    // 剔除非目标选手（racerA）保留 designate 配置与模式
+    const elimOther = applyRaceTransition(initial, rt, { type: 'racer.eliminate', role: 'racerA' }, { now: 10 });
+    expect(elimOther.changed).toBe(true);
+    expect(elimOther.record.preJudgeMode).toBe('designate');
+    expect(elimOther.record.designateStrategy).toBe('preferC');
+    expect(elimOther.record.designateFallbackReason).toBeUndefined();
+
+    // 剔除目标选手（racerC）触发自动回退 off 与原因记录
+    const withThree = { ...initial };
+    const elimTarget = applyRaceTransition(withThree, rt, { type: 'racer.eliminate', role: 'racerC' }, { now: 20 });
+    expect(elimTarget.changed).toBe(true);
+    expect(elimTarget.record.preJudgeMode).toBe('off');
+    expect(elimTarget.record.designateStrategy).toBeUndefined();
+    expect(elimTarget.record.designateComment).toBeUndefined();
+    expect(elimTarget.record.designateFallbackReason).toBe('eliminated');
+
+    // planning.restart 清除回退原因
+    const restarted = applyRaceTransition(elimTarget.record, elimTarget.runtime, { type: 'planning.restart' }, { now: 30 });
+    expect(restarted.changed).toBe(true);
+    expect(restarted.record.designateFallbackReason).toBeUndefined();
+
+    // judging 阶段人工 adopt.set 同样清除回退原因
+    const inJudging = applyRaceTransition(
+      elimTarget.record,
+      elimTarget.runtime,
+      { type: 'stage.set', stage: 'judging' },
+      { now: 40 },
+    );
+    const adopted = applyRaceTransition(
+      inJudging.record,
+      inJudging.runtime,
+      { type: 'adopt.set', strategy: 'adoptA' },
+      { now: 50 },
+    );
+    expect(adopted.changed).toBe(true);
+    expect(adopted.record.designateFallbackReason).toBeUndefined();
   });
 });

@@ -417,4 +417,297 @@ describe('RaceTuneSheet 按环节可调角色', () => {
     expect((update![1] as { role: string; cfg: { engine: string } }).role).toBe('preJudge');
     expect((update![1] as { role: string; cfg: { engine: string } }).cfg.engine).toBe('kimi');
   });
+
+  it('总控从 off 切入 auto 时动态显露 preJudge 行（按 judge 预填），保存原子携带 preJudgeConfig 调 race.setPreJudgeMode 且不先发 updateRole', async () => {
+    (client.call as unknown as { mockClear?: () => void }).mockClear?.();
+    const planOff = race('planning', { preJudgeMode: 'off' });
+    await mount(planOff, undefined, true);
+    expect(host.querySelector('[data-tune-role="preJudge"]')).toBeNull();
+
+    const midBar = host.querySelector('[data-testid="mobile-race-mid-prejudge"]')!;
+    const autoBtn = Array.from(midBar.querySelectorAll('button')).find((b) => b.textContent?.includes('全自动'))!;
+    await act(async () => {
+      autoBtn.click();
+    });
+
+    const preRow = host.querySelector('[data-tune-role="preJudge"]');
+    expect(preRow).not.toBeNull();
+    const engineBtn = preRow!.querySelector('button[data-role-field="engine"]') as HTMLButtonElement;
+    await act(async () => {
+      engineBtn.click();
+    });
+    const kimiBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim() === 'Kimi Code',
+    );
+    expect(kimiBtn).toBeDefined();
+    await act(async () => {
+      kimiBtn!.click();
+    });
+
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('保存配置'))!;
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const calls = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls.filter(
+      (c) => c[0] === 'race.updateRole' || c[0] === 'race.setPreJudgeMode',
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![0]).toBe('race.setPreJudgeMode');
+    expect(calls[0]![1]).toEqual({
+      raceId: 'r-tune',
+      mode: 'auto',
+      preJudgeConfig: { engine: 'kimi', modelId: 'k3' },
+    });
+  });
+
+  it('P1-6：前次换执行者回退失败（sessions.builder 已清但仍有前任改动）时，同模型选清空回退允许保存并透传 revertBuilderChanges', async () => {
+    (client.call as unknown as { mockClear?: () => void }).mockClear?.();
+    const retryRace = race('building', {
+      interrupted: true,
+      sessions: {},
+    });
+    retryRace.roleViews.builder = {
+      ...retryRace.roleViews.builder!,
+      hasSession: false,
+      builderChangeSummary: { fileCount: 2, canRollback: true, files: ['a.ts', 'b.ts'] },
+    };
+    await mount(retryRace, 'builder');
+
+    // 未切第 3 模型也必须展示交接/回退栏
+    const handover = host.querySelector('[data-testid="mobile-race-builder-handover"]');
+    expect(handover).not.toBeNull();
+
+    const saveBtn = (): HTMLButtonElement =>
+      Array.from(host.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('保存配置')) as HTMLButtonElement;
+    // 默认选 keep 且未改配置时禁用保存
+    expect(saveBtn().disabled).toBe(true);
+
+    // 点选「清空前任改动重做」后立即解锁保存
+    const revertBtn = Array.from(handover!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('清空前任改动重做'),
+    )!;
+    await act(async () => {
+      revertBtn.click();
+    });
+    expect(saveBtn().disabled).toBe(false);
+
+    await act(async () => {
+      saveBtn().click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const updateCalls = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls.filter(
+      (c) => c[0] === 'race.updateRole',
+    );
+    expect(updateCalls).toHaveLength(1);
+    expect(updateCalls[0]![1]).toEqual({
+      raceId: 'r-tune',
+      role: 'builder',
+      cfg: { engine: 'codex', modelId: 'm' },
+      revertBuilderChanges: true,
+    });
+  });
+
+  it('P0-1：off 切 auto 且同时改其他角色时先调 race.setPreJudgeMode；若其失败则中止，不提前改其他角色', async () => {
+    const planOff = race('planning', { preJudgeMode: 'off' });
+    await mount(planOff, undefined, true);
+
+    const midBar = host.querySelector('[data-testid="mobile-race-mid-prejudge"]')!;
+    const autoBtn = Array.from(midBar.querySelectorAll('button')).find((b) => b.textContent?.includes('全自动'))!;
+    await act(async () => {
+      autoBtn.click();
+    });
+
+    // 同时修改 builder 引擎为 kimi
+    const builderEngineBtn = host.querySelector('[data-tune-role="builder"] button[data-role-field="engine"]') as HTMLButtonElement;
+    await act(async () => {
+      builderEngineBtn.click();
+    });
+    const kimiBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim() === 'Kimi Code',
+    )!;
+    await act(async () => {
+      kimiBtn.click();
+    });
+
+    // 1. 先验证 setPreJudgeMode 失败时不发 updateRole
+    const baseImpl = (client.call as unknown as { getMockImplementation: () => ((m: string, p?: unknown) => Promise<unknown>) | undefined }).getMockImplementation()!;
+    vi.spyOn(client, 'call').mockImplementation(async (method: string, params?: unknown) => {
+      if (method === 'race.setPreJudgeMode') {
+        throw new Error('race_invalid_state');
+      }
+      return baseImpl(method, params);
+    });
+    (client.call as unknown as { mockClear: () => void }).mockClear();
+
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('保存配置'))!;
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const failedCalls = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls.filter(
+      (c) => c[0] === 'race.updateRole' || c[0] === 'race.setPreJudgeMode',
+    );
+    expect(failedCalls.map((c) => c[0])).toEqual(['race.setPreJudgeMode']);
+
+    // 2. 恢复成功响应后再保存：顺序必须是先 race.setPreJudgeMode 再 race.updateRole('builder')
+    vi.spyOn(client, 'call').mockImplementation(baseImpl);
+    (client.call as unknown as { mockClear: () => void }).mockClear();
+
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const okCalls = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls.filter(
+      (c) => c[0] === 'race.updateRole' || c[0] === 'race.setPreJudgeMode',
+    );
+    expect(okCalls.map((c) => [c[0], (c[1] as { role?: string } | undefined)?.role])).toEqual([
+      ['race.setPreJudgeMode', undefined],
+      ['race.updateRole', 'builder'],
+    ]);
+  });
+
+  it('builder 初始 modelId 为空被目录默认值物化后，不应误现 MobileBuilderHandoverBar', async () => {
+    const blankBuilder = race('building', {
+      roles: { ...ROLES, builder: { engine: 'codex', modelId: '' } },
+      sessions: { builder: 's-b-blank' },
+    });
+    blankBuilder.roleViews.builder = {
+      ...blankBuilder.roleViews.builder!,
+      builderChangeSummary: { fileCount: 2, canRollback: true, files: ['a.ts', 'b.ts'] },
+    };
+    await mount(blankBuilder, 'builder');
+    expect(host.querySelector('[data-testid="mobile-race-builder-handover"]')).toBeNull();
+  });
+
+  it('未交付（stage=done）换执行者续修：正确显露 builder 行与交接条并透传 builderConfig', async () => {
+    (client.call as unknown as { mockClear?: () => void }).mockClear?.();
+    const undeliv = race('done', {
+      outcome: 'undelivered',
+      repairRound: 3,
+      maxRepairRounds: 3,
+      delivered: false,
+      audit: { passed: false, issues: ['lint'] },
+      sessions: { builder: 's-b-undeliv' },
+    });
+    undeliv.roleViews.builder = {
+      ...undeliv.roleViews.builder!,
+      builderChangeSummary: { fileCount: 2, canRollback: true, files: ['a.ts', 'b.ts'] },
+    };
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<RaceTuneSheet race={undeliv} open onClose={() => undefined} focusRole="builder" reopenRounds={3} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(host.querySelector('[data-tune-role="builder"]')).not.toBeNull();
+
+    const engineBtn = host.querySelector('[data-tune-role="builder"] button[data-role-field="engine"]') as HTMLButtonElement;
+    await act(async () => {
+      engineBtn.click();
+    });
+    const kimiBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim() === 'Kimi Code',
+    );
+    await act(async () => {
+      kimiBtn!.click();
+    });
+    expect(host.querySelector('[data-testid="mobile-race-builder-handover"]')).not.toBeNull();
+
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('续修'))!;
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const reopenCall = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls.find(
+      (c) => c[0] === 'race.reopen',
+    );
+    expect(reopenCall?.[1]).toEqual(
+      expect.objectContaining({
+        raceId: 'r-tune',
+        addRounds: 3,
+        builderConfig: expect.objectContaining({ engine: 'kimi' }),
+      }),
+    );
+  });
+
+  it('P1-2：repairing 同批修改 builder(清空前任改动重做) 与 auditor 时先以 deferResume 保存 auditor，最后发 builder 回退', async () => {
+    (client.call as unknown as { mockClear?: () => void }).mockClear?.();
+    const repairingRace = race('repairing', {
+      sessions: { builder: 's-b-1', auditor: 's-a-1' },
+      audit: { passed: false, issues: ['err'] },
+    });
+    repairingRace.roleViews.builder = {
+      ...repairingRace.roleViews.builder!,
+      builderChangeSummary: { fileCount: 2, canRollback: true, files: ['a.ts', 'b.ts'] },
+    };
+    await mount(repairingRace);
+
+    // 1. 改 builder 为 Kimi Code，并选「清空前任改动重做」
+    const builderEngineBtn = host.querySelector(
+      '[data-tune-role="builder"] button[data-role-field="engine"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      builderEngineBtn.click();
+    });
+    const kimiBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim() === 'Kimi Code',
+    )!;
+    await act(async () => {
+      kimiBtn.click();
+    });
+    const handover = host.querySelector('[data-testid="mobile-race-builder-handover"]')!;
+    const revertBtn = Array.from(handover.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('清空前任改动重做'),
+    )!;
+    await act(async () => {
+      revertBtn.click();
+    });
+
+    // 2. 改 auditor 为 Codex
+    const auditorEngineBtn = host.querySelector(
+      '[data-tune-role="auditor"] button[data-role-field="engine"]',
+    ) as HTMLButtonElement;
+    await act(async () => {
+      auditorEngineBtn.click();
+    });
+    const codexBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && (b.textContent ?? '').trim() === 'Codex',
+    )!;
+    await act(async () => {
+      codexBtn.click();
+    });
+
+    // 3. 保存：必须先发 auditor(deferResume: true)，再发 builder(revertBuilderChanges: true)
+    const saveBtn = Array.from(host.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('保存配置'))!;
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    const updateCalls = (client.call as unknown as { mock: { calls: unknown[][] } }).mock.calls.filter(
+      (c) => c[0] === 'race.updateRole',
+    );
+    expect(updateCalls).toHaveLength(2);
+    expect(updateCalls[0]![1]).toEqual(
+      expect.objectContaining({
+        raceId: 'r-tune',
+        role: 'auditor',
+        deferResume: true,
+      }),
+    );
+    expect(updateCalls[1]![1]).toEqual(
+      expect.objectContaining({
+        raceId: 'r-tune',
+        role: 'builder',
+        revertBuilderChanges: true,
+      }),
+    );
+  });
 });

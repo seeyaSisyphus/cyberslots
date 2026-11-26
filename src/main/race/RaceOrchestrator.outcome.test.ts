@@ -262,4 +262,64 @@ describe('赛马终局性质（outcome 盖章与硬终态）', () => {
     expect(g.auditOverridden).toBeUndefined();
     expect(g.delivered).toBe(false);
   }, 60000);
+
+  it('P1-2 building 仅存在 stageNotes.builder 且无前任脏改动时不注入「保留前任改动」；cleanRedo 启用干净基线导语并在回合完成后清除', async () => {
+    const capturedPrompts: string[] = [];
+    const h = makeHarness({
+      [BUILDER_SID]: [{ transcript: BUILD_DONE }],
+      [AUDITOR_SID]: [{ transcript: PASS }],
+    });
+    const origPrompt = h.host.prompt;
+    h.host = {
+      ...h.host,
+      prompt: async (sessionId, text, effort, attachments, echoId, cmdId) => {
+        if (sessionId === BUILDER_SID) capturedPrompts.push(text);
+        return origPrompt(sessionId, text, effort, attachments, echoId, cmdId);
+      },
+    };
+    const gNotesOnly = makeGroup({
+      id: 'race-notes-only',
+      stageNotes: { builder: [{ id: 'n1', text: '注意校验空输入' }] },
+      builderSessions: undefined,
+      builderHandoff: undefined,
+    });
+    const orch1 = new RaceOrchestrator(h.host, [gNotesOnly]);
+    orch1.resume(gNotesOnly.id);
+    await flush();
+
+    expect(capturedPrompts[0]).toContain('注意校验空输入');
+    expect(capturedPrompts[0]).not.toContain('接手纪律');
+    expect(capturedPrompts[0]).not.toContain('保留前任已正确落实的改动');
+    expect(gNotesOnly.stage).toBe('done');
+
+    const capturedCleanPrompts: string[] = [];
+    const h2 = makeHarness({
+      [BUILDER_SID]: [{ transcript: BUILD_DONE }],
+      [AUDITOR_SID]: [{ transcript: PASS }],
+    });
+    const origPrompt2 = h2.host.prompt;
+    h2.host = {
+      ...h2.host,
+      prompt: async (sessionId, text, effort, attachments, echoId, cmdId) => {
+        if (sessionId === BUILDER_SID) capturedCleanPrompts.push(text);
+        return origPrompt2(sessionId, text, effort, attachments, echoId, cmdId);
+      },
+    };
+    const gClean = makeGroup({
+      id: 'race-clean-redo',
+      cleanRedo: true,
+      stageNotes: { builder: [{ id: 'n2', text: '重做时补单测' }] },
+      builderSessions: undefined,
+      builderHandoff: undefined,
+    });
+    const orch2 = new RaceOrchestrator(h2.host, [gClean]);
+    orch2.resume(gClean.id);
+    await flush();
+
+    expect(capturedCleanPrompts[0]).toContain('干净回退至基线');
+    expect(capturedCleanPrompts[0]).toContain('重做时补单测');
+    expect(capturedCleanPrompts[0]).not.toContain('保留前任已正确落实的改动');
+    expect(gClean.cleanRedo).toBeUndefined();
+    expect(gClean.stage).toBe('done');
+  }, 60000);
 });

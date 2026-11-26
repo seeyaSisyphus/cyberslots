@@ -44,10 +44,10 @@
         "apiCalls": 1,
         "cachedInputTokens": 1408,
         "contextMax": 1048576,
-        "contextUsed": 21034,
-        "inputTokens": 21030,
+        "contextUsed": 19701,
+        "inputTokens": 19697,
         "outputTokens": 4,
-        "totalTokens": 21034
+        "totalTokens": 19701
       }
     },
     {

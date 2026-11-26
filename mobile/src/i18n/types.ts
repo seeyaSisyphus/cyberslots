@@ -164,6 +164,10 @@ export interface MobileOnlyTranslations {
   archivedDelete: string;
   archivedDeleteConfirmTitle: string;
   archivedDeleteConfirmMessage: string;
+  sessionDeleteAbortConfirm: string;
+  sessionDeleteRaceActiveWarn: string;
+  sessionDeleteRaceInterruptedWarn: string;
+  sessionDeleteRaceMixedWarn: string;
   archivedRestoreToast: string;
   archivedRestoreFailed: string;
   archivedDeleteToast: string;
@@ -239,6 +243,8 @@ export interface MobileOnlyTranslations {
   swarmSwitchFailed: string;
   swarmModeTipTitle: string;
   swarmModeTipDesc: string;
+  swarmModeToastOn: string;
+  swarmModeToastOff: string;
   goalMode: string;
   goalNeedsText: string;
   inputPlaceholderGoal: string;
@@ -305,6 +311,8 @@ export interface MobileOnlyTranslations {
   attachmentQueueDocsLost: string;
   /** 队列项来自桌面、文档载荷不在本机内存时，编辑只能回填正文。 */
   documentsQueuedOnDesktop: string;
+  /** 队列项含桌面端批注/代码/终端选区，手机端禁止编辑以免误删主机上下文。 */
+  desktopSelectionEditBlocked: string;
   addedToDraft: string;
   removeFileRef: string;
   removeSelectionRef: string;
@@ -546,20 +554,6 @@ export interface MobileOnlyTranslations {
   catNotifications: string;
   catTools: string;
   catDevice: string;
-  catComposer: string;
-  composerSettingsHint: string;
-  composerSettingsEngine: string;
-  composerSettingsMobileOnly: string;
-  composerSettingsCopyFromComputer: string;
-  composerSettingsResetEngine: string;
-  composerSettingsActions: string;
-  composerSettingsSectionActions: string;
-  composerSettingsBehavior: string;
-  composerSettingsMobileShortcuts: string;
-  composerSettingsMobileShortcutsHint: string;
-  composerSettingsPositionInline: string;
-  composerSettingsPositionMenu: string;
-  composerSettingsPositionAuto: string;
   composerSettingsLegacyReadOnly: string;
   composerPhotosLimit: string;
   composerSwitchOn: string;
@@ -1183,6 +1177,8 @@ export interface MobileOnlyTranslations {
     /** 当前阶段无 AI 在跑（等你决策/审核、或故障待处理）—— 计时已停表。 */
     raceStatsPaused: string;
     racePillStopped: string;
+    raceRoleTerminalStopped: string;
+    raceRoleTerminalSkipped: string;
     raceRoleRepairing: string;
     raceRoleReauditing: string;
     raceRolePendingReview: string;
@@ -1214,6 +1210,10 @@ export interface MobileOnlyTranslations {
     racePaneHint: string;
     racePreJudgeDefaultMode: string;
     racePreJudgeDefaultModeHint: string;
+    raceRepairBudgetDefaultLabel: string;
+    raceRepairBudgetDefaultHint: string;
+    raceRepairBudgetLabel: string;
+    raceRepairRoundOption: string;
     raceRoleRacerA: string;
     raceRoleRacerB: string;
     raceRoleRacerC: string;
@@ -1313,8 +1313,11 @@ export interface MobileOnlyTranslations {
     raceSteerDockOpen: string;
     raceSteerDockClose: string;
     raceSteerModeNow: string;
+    raceSteerModeNowShort: string;
     raceSteerModeAfterTurn: string;
+    raceSteerModeAfterTurnShort: string;
     raceSteerModeInterrupt: string;
+    raceSteerModeInterruptShort: string;
     raceSteerPlaceholderAfterTurn: string;
     raceSteerPlaceholderInterrupt: string;
     raceSteerQueueSendAction: string;
@@ -1376,6 +1379,8 @@ export interface MobileOnlyTranslations {
     raceJudgeWorkingMobile: string;
     racePreJudgeReviewing: string;
     raceArtifacts: string;
+    raceContextSeedTab: string;
+    raceSeedReadback: string;
     raceArtifactPlan: string;
     raceArtifactRebuttal: string;
     raceArtifactEmpty: string;
@@ -1396,6 +1401,9 @@ export interface MobileOnlyTranslations {
     raceAuditOverriddenRow: string;
     raceEliminate: string;
     raceEliminateArmed: string;
+    raceEliminateDesignatedArmed: string;
+    raceEliminateDesignatedWarn: string;
+    raceDesignateFallbackEliminated: string;
     raceRetry: string;
     racePreJudgeRec: string;
     racePreJudgeAccept: string;
@@ -1420,6 +1428,8 @@ export interface MobileOnlyTranslations {
     raceResultDelivered: string;
     raceResultDeliveredOverride: string;
     raceResultNotDelivered: string;
+    raceResultAborted: string;
+    raceResultReopened: string;
     raceResultRepairRound: string;
     raceResultViewFull: string;
     raceResultAskHint: string;
@@ -1442,6 +1452,7 @@ export interface MobileOnlyTranslations {
     raceTuneHintAutoRerun: string;
     raceNotInstalled: string;
     raceRestartPlanning: string;
+    raceRestartPlanningArmed: string;
     raceRestartPlanningConfirmTitle: string;
     raceRestartPlanningConfirmMsg: string;
     raceRerunJudge: string;
@@ -1468,6 +1479,35 @@ export interface MobileOnlyTranslations {
     raceRepairDecisionRejectAll: string;
     raceRepairDecisionNone: string;
     raceRepairNoHistory: string;
+    raceReopenStepperLabel: string;
+    raceReopenResumeBtn: string;
+    raceReopenSwapBuilderBtn: string;
+    raceReopenTitle: string;
+    raceReopenError: string;
+    raceSwapHandoverTitle: string;
+    raceSwapKeepChanges: string;
+    raceSwapRevertChanges: string;
+    raceSwapRevertHint: string;
+    raceSwapFilesToggle: string;
+    raceSwapMoreFiles: string;
+    raceHostLockBanner: string;
+    raceHostLockGoBuilder: string;
+    raceHostLockGoAuditor: string;
+    raceHostLockUnlockOnce: string;
+    raceHostLockPlaceholder: string;
+    raceHostLockSendToast: string;
+    raceHostActiveNoNewTip: string;
+    raceHostActiveConflictToast: string;
+    raceCwdActiveNotice: string;
+    raceCwdConflictTitle: string;
+    raceCwdConflictDesc: string;
+    raceCwdConflictWait: string;
+    raceCwdConflictProceed: string;
+    raceMidPreJudgeLabel: string;
+    raceCloneReuseAction: string;
+    raceCloneConfigTip: string;
+    raceCloneFillLastPrompt: string;
+    raceClonePrefillHint: string;
   // Export
   exportChat: string;
   exportLocation: string;
@@ -1699,6 +1739,7 @@ export interface MobileOnlyTranslations {
   antigravityQuotaStaleHint: string;
   antigravityRefreshAccount: string;
   antigravityAccountRefreshing: string;
+  antigravityAccountSearchPlaceholder: string;
   settingsToolXAgent: string;
   settingsToolXAgentHint: string;
   xagentSectionTitle: string;

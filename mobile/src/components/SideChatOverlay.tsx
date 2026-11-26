@@ -31,6 +31,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
 import { ContextRing, ModelEffortPicker } from './SessionToolbar';
+import { MobilePermissionTrigger } from './MobilePermissionTrigger';
 import { Ic, renderToolStandalone, useTurnTexts } from './TurnParts';
 import { RenderItemNode, buildRenderItems, renderItemKey, type StreamRenderContext } from './StreamItems';
 import { OverlayScrollThumb } from './OverlayScrollThumb';
@@ -1304,6 +1305,13 @@ export default function SideChatOverlay({
               >
                 <Paperclip size={16} />
               </button>
+              <MobilePermissionTrigger
+                sessionId={sessionId}
+                engine={branch.engine}
+                runtime={runtime}
+                fallbackMode={branch.permissionMode}
+                busy={running}
+              />
             </div>
             {/* 弹性空位：把模型/思考深度/上下文/语音/发送推到右侧 */}
             <div className="min-w-0 flex-1" />
@@ -1372,7 +1380,7 @@ export default function SideChatOverlay({
           </div>
         </div>
       </div>
-      {/* 审批/提问应答卡：与 SessionPage 同源；分支对 none 隔离组引擎仍可能触发审批 */}
+      {/* 审批/提问应答卡：与 SessionPage 同源 */}
       <Sheet open={showApproval && !!currentApproval} onClose={() => setShowApproval(false)}>
         {currentApproval && (
           <ApprovalCard

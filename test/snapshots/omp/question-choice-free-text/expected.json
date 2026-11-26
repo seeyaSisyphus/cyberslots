@@ -6,7 +6,7 @@
       "permission.request": 1,
       "permission.resolved": 1,
       "text.delta": 24,
-      "thinking.delta": 60,
+      "thinking.delta": 57,
       "tool.upsert": 2,
       "turn.ended": 1,
       "turn.started": 1
@@ -17,12 +17,12 @@
         "turnId": 1,
         "usage": {
           "apiCalls": 2,
-          "cachedInputTokens": 16000,
+          "cachedInputTokens": 14976,
           "contextMax": 1000000,
-          "contextUsed": 13674,
-          "inputTokens": 27544,
-          "outputTokens": 191,
-          "totalTokens": 27735
+          "contextUsed": 14509,
+          "inputTokens": 29220,
+          "outputTokens": 197,
+          "totalTokens": 29417
         }
       }
     ]
@@ -59,7 +59,7 @@
           5,
           5,
           4,
-          6,
+          4,
           7,
           1,
           5,
@@ -81,9 +81,6 @@
           7,
           1,
           3,
-          4,
-          4,
-          4,
           6,
           6,
           3,
@@ -94,7 +91,7 @@
           5,
           1
         ],
-        "placeholders": 60,
+        "placeholders": 57,
         "residualChars": 0
       },
       "turnId": 1
@@ -177,12 +174,12 @@
       "turnId": 1,
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 16000,
+        "cachedInputTokens": 14976,
         "contextMax": 1000000,
-        "contextUsed": 13674,
-        "inputTokens": 27544,
-        "outputTokens": 191,
-        "totalTokens": 27735
+        "contextUsed": 14509,
+        "inputTokens": 29220,
+        "outputTokens": 197,
+        "totalTokens": 29417
       }
     }
   ],
@@ -218,7 +215,7 @@
           5,
           5,
           4,
-          6,
+          4,
           7,
           1,
           5,
@@ -240,9 +237,6 @@
           7,
           1,
           3,
-          4,
-          4,
-          4,
           6,
           6,
           3,
@@ -253,7 +247,7 @@
           5,
           1
         ],
-        "placeholders": 60,
+        "placeholders": 57,
         "residualChars": 0
       },
       "turnId": 1

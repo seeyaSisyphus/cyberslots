@@ -97,6 +97,7 @@ describe('AntigravityRecovery · 受控切号与同会话续跑', () => {
     const message = String(vi.mocked(host.announce).mock.calls[0]?.[1] ?? '');
     expect(message).toContain('默认账号返回账号限制');
     expect(message).not.toContain('账号 1');
+    expect(message).not.toContain('#1');
     expect(message).not.toContain('自动切号链已熔断');
   });
 
@@ -890,5 +891,90 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     supported = true;
     await recovery.dispose();
     expect(recovery.pickBalancedSlot({ sessionId: 'r4', modelId: 'gemini-4-hydrogen' })).toBeUndefined();
+  });
+
+  it('自动切号与限流熔断公告统一以 #N (email) 展示账号 ID，缺邮箱时仅展示 #N', async () => {
+    const emails: Record<number, string> = {
+      9: 'nine@gmail.com',
+      3: 'three@gmail.com',
+    };
+    const slotEmail = vi.fn((slot: number) => emails[slot]);
+
+    // 1) 回合内配额耗尽自动切号
+    const quotaCase = harness(
+      { kind: 'switch', slot: 3 },
+      { session: vi.fn(() => ({ slot: 9, modelId: 'gemini-4-hydrogen' })), slotEmail },
+    );
+    quotaCase.recovery.notePrompt('s-q', { text: 'task' });
+    quotaCase.recovery.observe('s-q', quotaError);
+    quotaCase.recovery.observe('s-q', quotaEnded);
+    await quotaCase.recovery.pending('s-q');
+    const quotaMsg = String(vi.mocked(quotaCase.host.announce).mock.calls[0]?.[1] ?? '');
+    expect(quotaMsg).toContain('#9 (nine@gmail.com)');
+    expect(quotaMsg).toContain('#3 (three@gmail.com)');
+    expect(quotaMsg).not.toContain('账号 9');
+
+    // 2) 回合内模型不可用自动切号
+    const modelCase = harness(
+      { kind: 'switch', slot: 3 },
+      { session: vi.fn(() => ({ slot: 9, modelId: 'claude-sonnet-4-6' })), slotEmail },
+    );
+    modelCase.recovery.notePrompt('s-m', { text: 'task' });
+    modelCase.recovery.observe('s-m', {
+      type: 'error',
+      turnId: 1,
+      source: 'provider',
+      message: 'model unavailable',
+      code: 'antigravity-model-unavailable',
+    });
+    modelCase.recovery.observe('s-m', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    await modelCase.recovery.pending('s-m');
+    const modelMsg = String(vi.mocked(modelCase.host.announce).mock.calls[0]?.[1] ?? '');
+    expect(modelMsg).toContain('#9 (nine@gmail.com)');
+    expect(modelMsg).toContain('#3 (three@gmail.com)');
+
+    // 3) 首包前模型不可用预检切号 & Pre-Turn 冷却预切
+    const preModel = harness(
+      { kind: 'switch', slot: 3 },
+      { session: vi.fn(() => ({ slot: 9, modelId: 'gemini-4-hydrogen' })), slotEmail },
+    );
+    await expect(preModel.recovery.recoverModelUnavailableBeforeTurn('s-pm')).resolves.toBe(true);
+    const preModelMsg = String(vi.mocked(preModel.host.announce).mock.calls[0]?.[1] ?? '');
+    expect(preModelMsg).toContain('#9 (nine@gmail.com)');
+    expect(preModelMsg).toContain('#3 (three@gmail.com)');
+
+    const preCool = harness(undefined, {
+      session: vi.fn(() => ({ slot: 9, modelId: 'gemini-3-flash' })),
+      pickPreTurnFailover: vi.fn(() => ({ kind: 'switch' as const, fromSlot: 9, toSlot: 3, reason: 'cached-quota' as const })),
+      slotEmail,
+    });
+    await expect(preCool.recovery.recoverCooledSlotBeforeTurn('s-pc', { replayOriginal: false, skipSeed: false })).resolves.toBe(true);
+    const preCoolMsg = String(vi.mocked(preCool.host.announce).mock.calls[0]?.[1] ?? '');
+    expect(preCoolMsg).toContain('#9 (nine@gmail.com)');
+    expect(preCoolMsg).toContain('#3 (three@gmail.com)');
+
+    // 4) 账号受限熔断与无邮箱回落
+    const restricted = harness(undefined, {
+      session: vi.fn(() => ({ slot: 9, modelId: 'gemini-4-hydrogen' })),
+      slotEmail,
+    });
+    restricted.recovery.notePrompt('s-r', { text: 'task' });
+    restricted.recovery.observe('s-r', { ...quotaError, code: 'antigravity-account-restricted', quotaExhausted: false });
+    restricted.recovery.observe('s-r', quotaEnded);
+    await restricted.recovery.pending('s-r');
+    expect(String(vi.mocked(restricted.host.announce).mock.calls[0]?.[1] ?? '')).toContain('#9 (nine@gmail.com)');
+
+    const noEmail = harness(
+      { kind: 'switch', slot: 4 },
+      { session: vi.fn(() => ({ slot: 2, modelId: 'gemini-4-hydrogen' })), slotEmail },
+    );
+    noEmail.recovery.notePrompt('s-ne', { text: 'task' });
+    noEmail.recovery.observe('s-ne', quotaError);
+    noEmail.recovery.observe('s-ne', quotaEnded);
+    await noEmail.recovery.pending('s-ne');
+    const noEmailMsg = String(vi.mocked(noEmail.host.announce).mock.calls[0]?.[1] ?? '');
+    expect(noEmailMsg).toContain('#2');
+    expect(noEmailMsg).toContain('#4');
+    expect(noEmailMsg).not.toContain('()');
   });
 });

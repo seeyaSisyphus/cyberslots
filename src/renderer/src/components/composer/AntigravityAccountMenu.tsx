@@ -1,23 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, RefreshCw, Users } from 'lucide-react';
 
 import {
+  ANTIGRAVITY_DISABLED_REASON_I18N,
+  ANTIGRAVITY_TONE_TEXT_CLASS,
+  antigravityAccountChannelBadge,
   antigravityAccountPoolSupported,
+  antigravityChannelForModel,
   antigravityMultiAccountSupported,
-  antigravityQuotaTone,
-  antigravitySessionSwitchOptions,
+  antigravityRefreshableAccount,
+  antigravityResolvedSessionSlot,
+  antigravitySessionInspectOptions,
+  antigravityVisibleAccounts,
+  formatAntigravityAccountEmail,
   type AntigravityAccountPoolSnapshot,
   type AntigravityAccountSlotId,
-  type AntigravityQuotaChannel,
-  type AntigravityQuotaTone,
   type AntigravitySessionSwitchOption,
 } from '@shared/antigravity';
-import { timeAgo } from '@shared/format';
+import { computeCenteredScrollTop } from '@shared/scrollReveal';
 import type { SessionMeta } from '@shared/types';
 
 import { useT, type MsgKey } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
+import { QuotaChannelSummary } from '../QuotaChannelSummary';
 import { Tip } from '../Tip';
 import {
   readDesktopAntigravityPool,
@@ -34,31 +40,8 @@ const STATUS_DOT_CLASS: Record<AntigravitySessionSwitchOption['status'], string>
   unknown: 'bg-warn',
 };
 
-const DISABLED_REASON_KEY: Partial<Record<NonNullable<AntigravitySessionSwitchOption['disabledReason']>, MsgKey>> = {
-  'pro-missing': 'antigravitySessionSwitchProMissing',
-  'channel-missing': 'antigravitySessionSwitchChannelMissing',
-  restricted: 'antigravityAccountRestricted',
-  'auth-required': 'antigravityAccountAuthRequired',
-  unverified: 'antigravityAccountUnverified',
-};
-
-const CHANNEL_DOT_CLASS: Record<AntigravityQuotaChannel, string> = {
-  thirdParty: 'bg-amber-500',
-  gemini: 'bg-blue-500',
-};
-
-const TONE_TEXT_CLASS: Record<AntigravityQuotaTone, string> = {
-  ok: 'text-ok',
-  warn: 'text-warn',
-  err: 'text-err',
-};
-
-function formatAccountId(email: string | undefined): string | undefined {
-  const trimmed = email?.trim();
-  if (!trimmed) return undefined;
-  const stripped = trimmed.replace(/@gmail\.com$/i, '');
-  return stripped || trimmed;
-}
+const DISABLED_REASON_KEY: Partial<Record<NonNullable<AntigravitySessionSwitchOption['disabledReason']>, MsgKey>> =
+  ANTIGRAVITY_DISABLED_REASON_I18N;
 
 export function useAntigravityMenuPool(
   enabled: boolean,
@@ -95,7 +78,9 @@ export function useAntigravityMenuPool(
       setFetching(true);
       try {
         const next = await (prioritySlot !== undefined ? fn(force, prioritySlot) : fn(force));
-        setPool(writeDesktopAntigravityPool(next));
+        if (next && Array.isArray(next.accounts)) {
+          setPool(writeDesktopAntigravityPool(next));
+        }
       } catch {
         /* 静默失败，不阻断 + 菜单其他入口 */
       } finally {
@@ -119,7 +104,9 @@ export function useAntigravityMenuPool(
       const call = prioritySlot !== undefined ? fn(false, prioritySlot) : fn(false);
       void call
         .then((next) => {
-          if (!cancelled) setPool(writeDesktopAntigravityPool(next));
+          if (!cancelled && next && Array.isArray(next.accounts)) {
+            setPool(writeDesktopAntigravityPool(next));
+          }
         })
         .catch(() => undefined);
     }, 1500);
@@ -150,10 +137,15 @@ export function AntigravityAddMenuRow({
 }): JSX.Element | null {
   const t = useT();
   const switchingSlot = useChatStore((s) => (meta?.id ? s.antigravityAccountSwitching?.[meta.id] : undefined));
-  if (!meta || !antigravityAccountPoolSupported(meta.engine) || !antigravityMultiAccountSupported(pool)) {
+  const currentModelId = useChatStore((s) => (meta ? s.ui[meta.id]?.models.current : undefined)) || meta?.modelId;
+  if (!meta || !antigravityAccountPoolSupported(meta.engine) || !pool || pool.cliMissing) {
     return null;
   }
-  const activeSlot = meta.antigravityAccountSlot ?? pool?.activeSlot ?? 1;
+  const visibleAccounts = antigravityVisibleAccounts(pool);
+  if (visibleAccounts.length === 0) return null;
+  const multiAccount = antigravityMultiAccountSupported(pool);
+  const activeSlot = antigravityResolvedSessionSlot(pool, meta.antigravityAccountSlot);
+  const badge = antigravityAccountChannelBadge(pool, activeSlot, currentModelId);
   return (
     <button
       type="button"
@@ -162,7 +154,9 @@ export function AntigravityAddMenuRow({
     >
       <span className="flex min-w-0 items-center gap-2">
         <Users size={13} className="shrink-0 text-ink-faint" />
-        <span className="truncate">{t('antigravitySessionSwitchMenu')}</span>
+        <span className="truncate">
+          {t(multiAccount ? 'antigravitySessionSwitchMenu' : 'antigravitySingleAccountTitle')}
+        </span>
       </span>
       <span className="flex shrink-0 items-center gap-1 text-[11px] text-ink-faint">
         {switchingSlot !== undefined ? (
@@ -173,7 +167,19 @@ export function AntigravityAddMenuRow({
             </span>
           </>
         ) : (
-          <span>{t('antigravityAccountN', { n: activeSlot })}</span>
+          <span className="inline-flex items-center gap-1 rounded-full border border-line/60 bg-bg-panel px-2 py-0.5 text-[10.5px] font-medium tabular-nums text-ink-soft">
+            <span>
+              {multiAccount ? t('antigravityAccountN', { n: activeSlot }) : t('antigravityDefaultAccount')}
+            </span>
+            {badge && (
+              <>
+                <span className="text-ink-faint/60">·</span>
+                <span data-account-pill-quota className={ANTIGRAVITY_TONE_TEXT_CLASS[badge.tone]}>
+                  {badge.percent}%
+                </span>
+              </>
+            )}
+          </span>
         )}
         <ChevronRight size={12} />
       </span>
@@ -217,6 +223,14 @@ export function AntigravityAccountSubmenu({
   const wasSwitchingRef = useRef<AntigravityAccountSlotId | undefined>(switchingSlot);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const listRef = useRef<HTMLDivElement>(null);
+  const currentRowRef = useRef<HTMLDivElement>(null);
+  const locatedRef = useRef(false);
+  const prevSlotRef = useRef(meta?.antigravityAccountSlot);
+  if (prevSlotRef.current !== meta?.antigravityAccountSlot) {
+    prevSlotRef.current = meta?.antigravityAccountSlot;
+    locatedRef.current = false;
+  }
 
   useEffect(() => {
     const prev = wasSwitchingRef.current;
@@ -226,8 +240,36 @@ export function AntigravityAccountSubmenu({
     }
   }, [switchingSlot, meta?.antigravityAccountSlot]);
 
-  if (!meta || !antigravityAccountPoolSupported(meta.engine)) return null;
-  const options = antigravitySessionSwitchOptions(pool, meta.antigravityAccountSlot, currentModelId);
+  const supported = Boolean(meta && antigravityAccountPoolSupported(meta.engine));
+  const options = useMemo(
+    () => (supported && meta ? antigravitySessionInspectOptions(pool, meta.antigravityAccountSlot, currentModelId) : []),
+    [supported, pool, meta, currentModelId],
+  );
+
+  // 打开子菜单后仅首次定位：只改列表容器 scrollTop 把当前账号移入视窗中央（不用 scrollIntoView）。
+  // 需按容器实际缩放比例反算 .pop-in 动画初帧 scale(.96) 下的未缩放几何坐标。
+  useLayoutEffect(() => {
+    if (!supported || locatedRef.current) return;
+    const scroller = listRef.current;
+    const target = currentRowRef.current;
+    if (!scroller || !target || scroller.clientHeight <= 0) return;
+    const sRect = scroller.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const scale = sRect.height > 0 ? sRect.height / scroller.clientHeight : 1;
+    scroller.scrollTop = computeCenteredScrollTop({
+      scrollTop: scroller.scrollTop,
+      containerTop: sRect.top / scale,
+      containerHeight: scroller.clientHeight,
+      scrollHeight: scroller.scrollHeight,
+      targetTop: tRect.top / scale,
+      targetHeight: tRect.height / scale,
+    });
+    locatedRef.current = true;
+  }, [supported, options, meta?.antigravityAccountSlot]);
+
+  if (!supported || !meta) return null;
+  const multiAccount = antigravityMultiAccountSupported(pool);
+  const activeChannel = currentModelId ? antigravityChannelForModel(currentModelId) : 'unknown';
   const refreshingSlots = new Set(pool?.refreshingSlots ?? []);
   const canRefreshSlot = typeof window.cyberslots?.antigravityAccountRefresh === 'function';
 
@@ -237,7 +279,9 @@ export function AntigravityAccountSubmenu({
     setPendingSlotRefresh(slot);
     try {
       const next = await fn(slot);
-      writeDesktopAntigravityPool(next);
+      if (next && Array.isArray(next.accounts)) {
+        writeDesktopAntigravityPool(next);
+      }
     } catch {
       /* 静默保留现有快照 */
     } finally {
@@ -246,12 +290,12 @@ export function AntigravityAccountSubmenu({
   };
 
   const pickSlot = async (slot: AntigravityAccountSlotId): Promise<void> => {
-    if (busy || switchingSlot !== undefined) return;
+    if (!multiAccount || busy || switchingSlot !== undefined) return;
     await switchSessionAccount?.(sessionId, slot);
   };
 
   return (
-    <div className="w-[340px] max-w-[calc(100vw-32px)] py-0.5">
+    <div className="w-[360px] max-w-[calc(100vw-32px)] py-0.5">
       {/* 头行：对称三列（左右 1fr 等宽槽位）→ 标题真正落在浮层水平中线上，返回/刷新两侧镜像。
           行内所有项锁 24px 行盒（h-6 + leading-6），返回图标再补 1px 光学下移，
           使「‹」与「返回/Back」墨迹中线、标题、刷新图标共用同一条水平中线。 */}
@@ -265,7 +309,7 @@ export function AntigravityAccountSubmenu({
           <span className="truncate">{t('antigravitySessionSwitchBack')}</span>
         </button>
         <span className="min-w-0 truncate text-center text-[12px] font-semibold leading-6 text-ink">
-          {t('antigravitySessionSwitchTitle')}
+          {t(multiAccount ? 'antigravitySessionSwitchTitle' : 'antigravitySingleAccountTitle')}
         </span>
         <Tip content={t('antigravityRefreshQuotas')} side="bottom">
           <button
@@ -279,27 +323,25 @@ export function AntigravityAccountSubmenu({
           </button>
         </Tip>
       </div>
-      <div className="px-3 pb-1.5 text-[10.5px] leading-snug text-ink-faint">{t('antigravitySessionSwitchHint')}</div>
-      {busy && (
+      {multiAccount && (
+        <div className="px-3 pb-1.5 text-[10.5px] leading-snug text-ink-faint">{t('antigravitySessionSwitchHint')}</div>
+      )}
+      {multiAccount && busy && (
         <div role="status" className="mx-2 mb-1.5 rounded-lg bg-warn/10 px-2.5 py-1.5 text-[11px] text-warn">
           {t('antigravitySessionSwitchBusy')}
         </div>
       )}
-      <div className="max-h-64 space-y-0.5 overflow-y-auto overscroll-contain scroll-quiet px-1">
+      <div ref={listRef} className="max-h-64 space-y-0.5 overflow-y-auto overscroll-contain scroll-quiet px-1">
         {options.length === 0 ? (
           <div className="px-2 py-3 text-center text-[11.5px] text-ink-faint">{t('antigravitySessionSwitchNoAccounts')}</div>
         ) : (
           options.map((opt) => {
-            const accountId = formatAccountId(opt.email);
+            const accountId = formatAntigravityAccountEmail(opt.email);
             const reasonKey = !opt.current && opt.disabledReason ? DISABLED_REASON_KEY[opt.disabledReason] : undefined;
             const isSwitchingTarget = switchingSlot === opt.slot;
             const disabled = !opt.current && (!opt.selectable || busy || switchingSlot !== undefined);
             const slotRefreshing = (pool?.refreshing === true && refreshingSlots.has(opt.slot)) || pendingSlotRefresh === opt.slot;
-            const showSlotRefresh =
-              canRefreshSlot &&
-              opt.status !== 'unverified' &&
-              opt.status !== 'restricted' &&
-              opt.status !== 'auth-required';
+            const showSlotRefresh = canRefreshSlot && antigravityRefreshableAccount(opt);
             const row = (
               <button
                 type="button"
@@ -323,7 +365,9 @@ export function AntigravityAccountSubmenu({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-2 leading-[18px]">
                     <span className="flex min-w-0 items-baseline gap-1.5">
-                      <span className="shrink-0 text-[12px] font-medium">{t('antigravityAccountN', { n: opt.slot })}</span>
+                      <span className="shrink-0 text-[12px] font-medium">
+                        {multiAccount ? t('antigravityAccountN', { n: opt.slot }) : t('antigravityDefaultAccount')}
+                      </span>
                       {accountId && (
                         <span className="truncate text-[11px] font-normal text-ink-faint">{accountId}</span>
                       )}
@@ -345,27 +389,14 @@ export function AntigravityAccountSubmenu({
                   {reasonKey ? (
                     <div className="mt-0.5 truncate text-[10.5px] leading-4 text-ink-faint">{t(reasonKey)}</div>
                   ) : opt.quotaSummary.length > 0 ? (
-                    <div className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-[11px] leading-4 tabular-nums">
-                      {opt.quotaSummary.map((q) => {
-                        const minPct = Math.min(...q.windows.map((w) => w.percent));
-                        const tone = antigravityQuotaTone(minPct);
-                        return (
-                          <span key={q.channel} className="inline-flex items-baseline gap-1 whitespace-nowrap">
-                            <span
-                              aria-hidden="true"
-                              className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${CHANNEL_DOT_CLASS[q.channel]}`}
-                            />
-                            <span className="text-ink-faint">{q.label}</span>
-                            <span className={`font-medium ${TONE_TEXT_CLASS[tone]}`}>{minPct}%</span>
-                          </span>
-                        );
-                      })}
-                      {opt.quotaStale && opt.quotaQueriedAt ? (
-                        <span data-account-stale className="text-[10px] text-ink-faint">
-                          {t('antigravityQuotaStale', { time: timeAgo(opt.quotaQueriedAt, lang) })}
-                        </span>
-                      ) : null}
-                    </div>
+                    <QuotaChannelSummary
+                      summary={opt.quotaSummary}
+                      activeChannel={activeChannel}
+                      stale={opt.quotaStale}
+                      queriedAt={opt.quotaQueriedAt}
+                      lang={lang}
+                      className="mt-1"
+                    />
                   ) : null}
                 </div>
               </button>
@@ -378,7 +409,12 @@ export function AntigravityAccountSubmenu({
               <div className="min-w-0 flex-1">{row}</div>
             );
             return (
-              <div key={opt.slot} className="flex items-start gap-0.5">
+              <div
+                key={opt.slot}
+                ref={opt.current ? currentRowRef : undefined}
+                data-account-current-row={opt.current ? 'true' : undefined}
+                className="flex items-start gap-0.5"
+              >
                 {wrappedRow}
                 {showSlotRefresh && (
                   <Tip content={slotRefreshing ? t('antigravityAccountRefreshing') : t('antigravityRefreshAccount')} side="right">

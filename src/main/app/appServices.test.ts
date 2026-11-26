@@ -48,7 +48,7 @@ function makeSettings(partial: Partial<AppSettings> = {}): AppSettings {
 }
 
 describe('SessionDispatchAppService', () => {
-  it('sidechat kimi/opencode 统一在主进程前置 SIDECHAT_GUARD 并保留 displayText，codex 不拼且不重复拼', async () => {
+  it('sidechat 取消只读护栏后，kimi/opencode/codex 均直接原样下发提问，不再拼接 SIDECHAT_GUARD', async () => {
     const prompt = vi.fn(
       async (
         _id: string,
@@ -63,6 +63,7 @@ describe('SessionDispatchAppService', () => {
     const onParentUserTurn = vi.fn();
     const metas = [
       makeMeta({ id: 'side-kimi', engine: 'kimi', sidechat: true }),
+      makeMeta({ id: 'side-opencode', engine: 'opencode', sidechat: true }),
       makeMeta({ id: 'side-codex', engine: 'codex', sidechat: true }),
     ];
     const svc = new SessionDispatchAppService({
@@ -86,11 +87,11 @@ describe('SessionDispatchAppService', () => {
     await svc.prompt({ sessionId: 'side-kimi', text: '解释这个函数' });
     expect(onParentUserTurn).toHaveBeenCalledWith('side-kimi');
     expect(prompt).toHaveBeenCalledTimes(1);
-    expect(prompt.mock.calls[0]![1]).toBe(`${SIDECHAT_GUARD}\n\n解释这个函数`);
-    expect(prompt.mock.calls[0]![6]).toEqual({ displayText: '解释这个函数' });
+    expect(prompt.mock.calls[0]![1]).toBe('解释这个函数');
+    expect(prompt.mock.calls[0]![1]).not.toContain(SIDECHAT_GUARD);
 
-    await svc.prompt({ sessionId: 'side-kimi', text: `${SIDECHAT_GUARD}\n\n已带前缀` });
-    expect(prompt.mock.calls[1]![1]).toBe(`${SIDECHAT_GUARD}\n\n已带前缀`);
+    await svc.prompt({ sessionId: 'side-opencode', text: '修改配置文件' });
+    expect(prompt.mock.calls[1]![1]).toBe('修改配置文件');
 
     await svc.prompt({ sessionId: 'side-codex', text: '解释这个函数' });
     expect(prompt.mock.calls[2]![1]).toBe('解释这个函数');
@@ -391,6 +392,8 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
         adopt: vi.fn(),
         revise: vi.fn(),
         finalize: vi.fn(),
+        reopen: vi.fn(),
+        setPreJudgeMode: vi.fn(),
         resume: vi.fn(),
         overrideAudit: vi.fn(),
         updateRole: vi.fn(),
@@ -436,6 +439,8 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
         adopt: vi.fn(),
         revise: vi.fn(),
         finalize: vi.fn(),
+        reopen: vi.fn(),
+        setPreJudgeMode: vi.fn(),
         resume: vi.fn(),
         overrideAudit: vi.fn(),
         updateRole: vi.fn(),
@@ -506,5 +511,74 @@ describe('CronAppService, SubagentRoleAppService & RaceControlAppService', () =>
     svc.answerPermission({ sessionId: 's1', requestId: 'req-1', optionId: 'allow', note: 'ok' });
     expect(answerPermission).toHaveBeenCalledWith('s1', 'req-1', 'allow', 'ok');
     expect(markReadForRequest).toHaveBeenCalledWith('s1', 'req-1');
+  });
+
+  it('P0-1 RaceControlAppService.setPreJudgeMode 校验、归一并透传 preJudgeConfig', () => {
+    const setPreJudgeMode = vi.fn();
+    const group = {
+      id: 'r-pj-1',
+      prompt: 'test',
+      cwd: '/proj',
+      stage: 'judging',
+      preJudgeMode: 'off',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'm-a' },
+        racerB: { engine: 'codex', modelId: 'm-b' },
+        judge: { engine: 'codex', modelId: 'm-j' },
+        builder: { engine: 'codex', modelId: 'm-b' },
+        auditor: { engine: 'codex', modelId: 'm-au' },
+      },
+      sessions: {},
+      annotations: [],
+      finalPlanVersion: 1,
+      repairRound: 0,
+      maxRepairRounds: 2,
+    } as unknown as RaceGroup;
+    const svc = new RaceControlAppService({
+      race: {
+        list: () => [group],
+        get: (id) => (id === 'r-pj-1' ? group : null),
+        create: vi.fn(),
+        adopt: vi.fn(),
+        revise: vi.fn(),
+        finalize: vi.fn(),
+        reopen: vi.fn(),
+        setPreJudgeMode,
+        resume: vi.fn(),
+        overrideAudit: vi.fn(),
+        updateRole: vi.fn(),
+        retryRacer: vi.fn(),
+        stopRole: vi.fn(),
+        eliminateRacer: vi.fn(),
+        restartPlanning: vi.fn(),
+        cancel: vi.fn(),
+        acceptPreJudge: vi.fn(),
+        dismissPreJudge: vi.fn(),
+        sendSteering: vi.fn(),
+        cancelSteering: vi.fn(),
+        dismissSteering: vi.fn(),
+        getPendingSteerAttachments: vi.fn(),
+        rerunJudge: vi.fn(),
+        revokeAdopt: vi.fn(),
+      },
+    });
+
+    svc.setPreJudgeMode('r-pj-1', {
+      checkAllowed: true,
+      mode: 'suggest',
+      preJudgeConfig: { engine: 'omp-rpc' as never, modelId: '  glm-5  ', effort: ' high ' },
+    });
+    expect(setPreJudgeMode).toHaveBeenCalledWith('r-pj-1', {
+      mode: 'suggest',
+      preJudgeConfig: { engine: 'omp', modelId: 'glm-5', effort: 'high' },
+    });
+
+    expect(() =>
+      svc.setPreJudgeMode('r-pj-1', {
+        checkAllowed: true,
+        mode: 'suggest',
+        preJudgeConfig: { engine: 'bogus-engine' as never, modelId: 'x' },
+      }),
+    ).toThrow(/invalid_params: preJudgeConfig\.engine/);
   });
 });

@@ -316,12 +316,23 @@ function useNow(active: boolean): number {
 function PillStatusIcon({
   status,
   displayStatus,
+  terminalState,
   mode,
 }: {
   status: RaceChipStatus;
   displayStatus?: RaceRoleDisplayStatus;
+  terminalState?: import('@shared/raceViewModel').RaceTerminalRoleState;
   mode: 'mini' | 'row';
-}): JSX.Element {
+}): JSX.Element | null {
+  if (terminalState === 'skipped') {
+    return null;
+  }
+  if (terminalState === 'stopped') {
+    return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />;
+  }
+  if (terminalState === 'finished') {
+    return <FinishFlag size={mode === 'mini' ? 10 : 12} className="text-accent" />;
+  }
   if (status === 'running') {
     return <span className={`shrink-0 rounded-full bg-accent ${mode === 'mini' ? 'h-1.5 w-1.5' : 'h-2 w-2'}`} />;
   }
@@ -359,7 +370,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   // 原地整行展开仅保留给「正常完赛且已交付最终方案」；未完赛与需人工处理的终态一律整行直达赛马页。
   const canExpandInline = Boolean(race && isDonePlan && !race.needsAttention && !error);
   const roles = race?.pitRoles ?? [];
-  const canExpand = canExpandInline || Boolean(race && !isDone && roles.length > 0);
+  const canExpand = canExpandInline || Boolean(race && (!isDone || !canExpandInline) && roles.length > 0);
   const artifacts = useMemo(
     () => (race && canExpandInline ? getRaceArtifactEntries(race, t) : []),
     [race, canExpandInline, t],
@@ -392,6 +403,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
 
   const memberRows = race.pitRoles.map((role) => {
     const rv = race.roleViews[role];
+    const terminalState = isDone ? rv?.terminalRoleState : undefined;
     const status = (rv?.memberStatus ?? (race.sessions[role] ? 'stopped' : 'waiting')) as RaceChipStatus;
     const displayStatus = resolveRaceRoleDisplayStatus({
       role,
@@ -403,7 +415,8 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
       role,
       status,
       displayStatus,
-      activity: rv?.activity ?? null,
+      terminalState,
+      activity: terminalState === 'skipped' ? null : (rv?.activity ?? null),
     };
   });
   const goRace = (): void => {
@@ -441,7 +454,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
     goRace();
   };
 
-  const hasMemberToggle = !isDone && memberRows.length > 0;
+  const hasMemberToggle = (!isDone || !canExpandInline) && memberRows.length > 0;
   const hasActions = hasMemberToggle || Boolean(shortActionKey);
 
   return (
@@ -487,14 +500,21 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                       <span
                         key={m.role}
                         className={`flex h-4 shrink-0 items-center gap-1 rounded border border-line bg-bg-input px-1 text-[9.5px] leading-none ${
-                          m.status === 'done' || m.displayStatus === 'finished'
-                            ? 'text-accent'
-                            : m.status === 'stopped'
+                          m.terminalState === 'skipped'
+                            ? 'text-ink-faint opacity-55'
+                            : m.terminalState === 'stopped' || (!m.terminalState && m.status === 'stopped')
                               ? 'text-warn'
-                              : 'text-ink-soft'
+                              : m.terminalState === 'finished' || m.status === 'done' || m.displayStatus === 'finished'
+                                ? 'text-accent'
+                                : 'text-ink-soft'
                         }`}
                       >
-                        <PillStatusIcon status={m.status} displayStatus={m.displayStatus} mode="mini" />
+                        <PillStatusIcon
+                          status={m.status}
+                          displayStatus={m.displayStatus}
+                          terminalState={m.terminalState}
+                          mode="mini"
+                        />
                         {t(raceRoleShortKey(m.role))}
                       </span>
                     ))}
@@ -596,33 +616,54 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
             <div className="space-y-1">
               {memberRows.map((m) => {
                 const cfg = race.roles[m.role];
+                const isSkipped = m.terminalState === 'skipped';
+                const rowStatusText =
+                  m.terminalState === 'finished'
+                    ? t('raceTerminalFinished')
+                    : m.terminalState === 'stopped'
+                      ? t('raceTerminalStopped')
+                      : m.terminalState === 'skipped'
+                        ? t('raceTerminalSkipped')
+                        : m.status === 'done'
+                          ? t('raceLaneFinished')
+                          : t(raceDisplayStatusKey(m.displayStatus));
+                const rowToneCls = isSkipped
+                  ? 'text-ink-faint'
+                  : m.terminalState === 'stopped' || (!m.terminalState && m.status === 'stopped')
+                    ? 'text-warn'
+                    : m.terminalState === 'finished'
+                      ? 'text-accent'
+                      : m.status === 'running'
+                        ? 'text-accent font-medium'
+                        : 'text-ink-faint';
                 return (
-                  <RailRow key={m.role} as="button" onClick={goRace} className="rounded-md text-ui">
+                  <RailRow
+                    key={m.role}
+                    as={isSkipped ? 'div' : 'button'}
+                    aria-disabled={isSkipped || undefined}
+                    onClick={isSkipped ? undefined : goRace}
+                    className={`rounded-md text-ui ${isSkipped ? 'cursor-default opacity-55' : ''}`}
+                  >
                     <RailLeadIcon>
-                      <PillStatusIcon status={m.status} displayStatus={m.displayStatus} mode="row" />
+                      <PillStatusIcon
+                        status={m.status}
+                        displayStatus={m.displayStatus}
+                        terminalState={m.terminalState}
+                        mode="row"
+                      />
                     </RailLeadIcon>
                     {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
-                    <span className="shrink-0 text-[12px] font-semibold text-ink">
+                    <span className={`shrink-0 text-[12px] font-semibold ${isSkipped ? 'text-ink-faint' : 'text-ink'}`}>
                       {t(raceRoleKey(m.role))}
                     </span>
-                    <span
-                      className={`shrink-0 text-[10px] ${
-                        m.status === 'running'
-                          ? 'text-accent font-medium'
-                          : m.status === 'stopped'
-                            ? 'text-warn'
-                            : 'text-ink-faint'
-                      }`}
-                    >
-                      {m.status === 'done' ? t('raceLaneFinished') : t(raceDisplayStatusKey(m.displayStatus))}
-                    </span>
+                    <span className={`shrink-0 text-[10px] ${rowToneCls}`}>{rowStatusText}</span>
                     <span className="min-w-0 flex-1" />
                     {m.activity && (
                       <span className="hidden md:block max-w-[200px] truncate text-[10.5px] text-ink-faint">
                         {m.activity}
                       </span>
                     )}
-                    <RailTrail />
+                    {!isSkipped && <RailTrail />}
                   </RailRow>
                 );
               })}

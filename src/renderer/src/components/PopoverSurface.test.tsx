@@ -42,6 +42,7 @@ function Harness({
   leaving,
   animated,
   align,
+  fitViewport,
   onDismiss,
   withAnchor = true,
 }: {
@@ -49,6 +50,7 @@ function Harness({
   leaving?: boolean;
   animated?: boolean;
   align?: PopoverAlign;
+  fitViewport?: boolean;
   onDismiss?: () => void;
   withAnchor?: boolean;
 }): JSX.Element {
@@ -65,6 +67,7 @@ function Harness({
         leaving={leaving}
         animated={animated}
         align={align}
+        fitViewport={fitViewport}
         onDismiss={onDismiss}
         anchorRef={anchorRef}
         source="test.popover"
@@ -185,6 +188,18 @@ describe('PopoverSurface 定位', () => {
     setAnchorRect(container, { left: 100, top: 120, width: 50, height: 20 });
     advance(250);
     expect(panel().style.top).toBe('144px');
+  });
+
+  it('fitViewport：bottom-end 面板超宽出左缘时夹紧 right 并写入 --popover-avail-h', async () => {
+    const { container } = await mount(<Harness open align="bottom-end" fitViewport />);
+    setAnchorRect(container, { left: 100, top: 50, width: 50, height: 20 });
+    Object.defineProperty(panel(), 'offsetWidth', { configurable: true, value: 260 });
+    Object.defineProperty(panel(), 'offsetHeight', { configurable: true, value: 120 });
+    resize();
+    // anchor.right = 150，面板宽 260 若按 right = vw - 150 会向左伸出 -110px；
+    // 必须夹紧 right <= vw - 8 - 260，使左缘保在 8px。
+    expect(panel().style.right).toBe(`${window.innerWidth - 8 - 260}px`);
+    expect(panel().style.getPropertyValue('--popover-avail-h')).toBe(`${window.innerHeight - 8 - 74}px`);
   });
 });
 

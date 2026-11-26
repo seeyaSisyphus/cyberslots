@@ -233,7 +233,7 @@
     },
     {
       "engine": "omp",
-      "reason": "14 个核心场景（含 question-choice-free-text）已在 omp 19.1.1 真机录制；早期能力探针场景（capability-probe / question-free-text / todowrite）保留 18.22.0 录制，回放按各夹具 engineVersion 切片。"
+      "reason": "14 个核心场景（含 question-choice-free-text）已在 omp 19.2.1 真机录制（观察期晋级）；早期能力探针场景（capability-probe / question-free-text / todowrite）保留 18.22.0 录制，回放按各夹具 engineVersion 切片。"
     }
   ],
   "notRecordable": [

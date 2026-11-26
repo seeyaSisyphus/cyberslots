@@ -134,13 +134,28 @@ describe('raceMachine · 终局相关命令', () => {
     expect(ok(st('done', { ...failedAudit, repairRound: 1, maxRepairRounds: 3 }), { type: 'overrideAudit' })).toBe(false);
   });
 
-  it('resume / cancel：done 之后都不可用', () => {
+  it('resume / cancel：done 之后都不可用；revertingBuilder 期间仅允许 forceTakeover resume 与 cancel', () => {
     for (const s of ['planning', 'judging', 'building', 'repairing'] as const) {
       expect(ok(st(s), { type: 'resume' })).toBe(true);
       expect(ok(st(s), { type: 'cancel' })).toBe(true);
     }
     expect(ok(st('done'), { type: 'resume' })).toBe(false);
     expect(ok(st('done'), { type: 'cancel' })).toBe(false);
+
+    const reverting = st('repairing', {
+      revertingBuilder: true,
+      audit: { passed: false, issues: ['x'] },
+      roles: ROLES3,
+      preJudgeMode: 'suggest',
+    });
+    expect(ok(reverting, { type: 'resume' })).toBe(false);
+    expect(ok(reverting, { type: 'resume', forceTakeover: true })).toBe(true);
+    expect(ok(reverting, { type: 'updateRole', role: 'builder' })).toBe(false);
+    expect(ok(reverting, { type: 'updateRole', role: 'auditor' })).toBe(false);
+    expect(ok(reverting, { type: 'updateRole', role: 'judge' })).toBe(false);
+    expect(ok(reverting, { type: 'stopRole', role: 'builder' })).toBe(false);
+    expect(ok(reverting, { type: 'overrideAudit' })).toBe(false);
+    expect(ok(reverting, { type: 'cancel' })).toBe(true);
   });
 });
 

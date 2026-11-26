@@ -175,6 +175,50 @@ describe('CompactionKernel (K4) model property tests', () => {
     );
   });
 
+  it('superseding active manual card with a new compactionId allocates a fresh cardId instead of reopening the canceled card', () => {
+    const profile: CompactionKernelProfile = {
+      mode: 'prompt-command',
+      autoTriggersSpontaneousTurn: false,
+      noopMeansCancel: true,
+      requiresProjectionRefreshAfter: false,
+      openCardMode: 'snapshot',
+      settleCardMode: 'patch',
+      reuseCardWithinTurn: true,
+    };
+    let state = createInitialCompactionState();
+    state = reduceCompactionKernel(
+      state,
+      { kind: 'compaction.signal', phase: 'requested', turnId: 1, silentOpen: false },
+      profile,
+      1_000,
+    ).state;
+    const first = reduceCompactionKernel(
+      state,
+      { kind: 'compaction.signal', phase: 'started', turnId: 1, compactionId: 'c-1', hasActivePrompt: false },
+      profile,
+      1_250,
+    );
+    state = first.state;
+    const second = reduceCompactionKernel(
+      state,
+      { kind: 'compaction.signal', phase: 'started', turnId: 1, compactionId: 'c-2', hasActivePrompt: false },
+      profile,
+      1_500,
+    );
+    expect(second.frames.map((f) => [f.toolCallId, f.status])).toEqual([
+      [first.cardId, 'canceled'],
+      [second.cardId, 'in_progress'],
+    ]);
+    expect(second.cardId).not.toBe(first.cardId);
+    const ended = reduceCompactionKernel(
+      second.state,
+      { kind: 'compaction.control', op: 'turn-ended', turnId: 1, turnStatus: 'completed' },
+      profile,
+      1_750,
+    );
+    expect(ended.frames.map((f) => [f.toolCallId, f.status])).toEqual([[second.cardId, 'canceled']]);
+  });
+
   it('allocates distinct synthetic cardIds across sequential cycles and settles open cards on turn-ended', () => {
     fc.assert(
       fc.property(

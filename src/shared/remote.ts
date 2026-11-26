@@ -88,7 +88,15 @@ export type {
   WebDebugCard,
 };
 import type { AntigravityAccountSlotId } from './antigravity';
-import type { RaceAdoptStrategy, RaceOutcome, RacePreJudgeMode, RaceRole, RaceStage, RaceStats } from './race';
+import type {
+  RaceAdoptStrategy,
+  RaceMaxRepairRounds,
+  RaceOutcome,
+  RacePreJudgeMode,
+  RaceRole,
+  RaceStage,
+  RaceStats,
+} from './race';
 import type { ErrorDetail } from './errorDetail';
 import type { RemoteSubagentActivity } from './subagentLiveness';
 import type { BackgroundTaskKind, BackgroundTaskStatus } from './backgroundTask';
@@ -1195,6 +1203,8 @@ export interface RemoteRaceResult {
   finalPlan: string;
   version: number;
   delivered: boolean;
+  /** §4.1b 从未交付状态续修重新打开，尚未二次完结前为 true。 */
+  reopened?: boolean;
   /** 审计未通过但用户人工放行交付（显示「人工放行」而非普通已交付）。 */
   overridden?: boolean;
   auditPassed: boolean;
@@ -1636,6 +1646,16 @@ export interface RemoteRaceRoleView {
   pendingSteers?: import('./race').RacePendingSteer[];
   /** 当前角色引擎/会话是否支持原生回合内 steer。 */
   steerNative?: boolean;
+  /** 仅 `builder` 在执行/修复/审计/未交付终态附带的文件改动摘要。 */
+  builderChangeSummary?: import('./race').RaceBuilderChangeSummary;
+}
+
+/** 手机端 race.setPreJudgeMode 请求载荷（P0-1：切入 suggest/auto 时可选原子更新 preJudge 配置）。 */
+export interface RemoteRaceSetPreJudgeModeOptions {
+  mode: RacePreJudgeMode;
+  designateStrategy?: RaceAdoptStrategy;
+  designateComment?: string;
+  preJudgeConfig?: RemoteRaceRoleConfig;
 }
 
 /** 手机可渲染的赛马组投影（race.list 响应）。普通 session.list 仍排除角色会话。 */
@@ -1652,15 +1672,22 @@ export interface RemoteRaceGroup {
   /** 当前阶段时钟身份键（`raceId:stage`）；切阶段时换键重锚。 */
   stageClockId?: string;
   interrupted?: boolean;
+  revertingBuilder?: boolean;
   error?: string;
   repairRound: number;
   parentSessionId?: string;
+  /** 归一化工作目录的不透明分组哈希（P0-3）：供同目录并发赛马提示匹配，不泄露宿主机真实路径。 */
+  cwdGroupId?: string;
   eliminated?: RaceRole[];
   roles: Partial<Record<RaceRole, RemoteRaceRoleConfig>>;
   sessions: Partial<Record<RaceRole, string>>;
   roleViews: Partial<Record<RaceRole, RemoteRaceRoleView>>;
   /** 阶段产物是否存在的位图（只外发存在性，不外发方案全文）。 */
   artifacts?: Partial<Record<'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC', boolean>>;
+  /** 是否存在发令上下文摘录（contextSeed）；正文按需经 race.artifact 拉取。 */
+  hasContextSeed?: boolean;
+  /** 发令上下文摘录条目数（纯数字元信息）。 */
+  contextSeedCount?: number;
   finalPlanVersion: number;
   hasFinalPlan: boolean;
   /** judging 且等待用户选采纳策略（桌面 raceAwaitingDecision 同口径）。 */
@@ -1669,6 +1696,12 @@ export interface RemoteRaceGroup {
   awaitingFinalize: boolean;
   /** AI 初审正在评审中（不是等待用户决策）。 */
   preJudgeReviewing: boolean;
+  /** 当前 AI 初审模式（含赛中切换后保持权威一致）。 */
+  preJudgeMode?: RacePreJudgeMode;
+  /** designate 模式下用户赛前指定的采纳策略（目标选手被剔除时清除）。 */
+  designateStrategy?: RaceAdoptStrategy;
+  /** designate 目标选手被剔除后回退人工选策略的标记。 */
+  designateFallbackReason?: 'eliminated';
   /** 用户已选定的采纳策略（judging 决策后；未采纳时缺省）。 */
   adoptStrategy?: RaceAdoptStrategy;
   /** 最近一条批注（judging 修订循环展示用；无批注时缺省）。 */
@@ -1733,6 +1766,7 @@ export interface RemoteRaceDefaults {
   enableRacerC: boolean;
   defaultPreJudgeMode: RacePreJudgeMode;
   defaultDesignateStrategy?: RaceAdoptStrategy;
+  defaultMaxRepairRounds?: RaceMaxRepairRounds;
   roles: Partial<Record<RaceRole, RemoteRaceRoleDefault>>;
 }
 
@@ -1754,7 +1788,8 @@ export type RemoteRaceArtifactKind =
   | 'rebuttalC'
   | 'finalPlan'
   | 'audit'
-  | 'preJudgeDetail';
+  | 'preJudgeDetail'
+  | 'contextSeed';
 
 /** race.artifact 响应：kind 回显 + 正文（尚未产出时 text 为空串）。 */
 export interface RemoteRaceArtifact {
@@ -2553,6 +2588,7 @@ export interface PublicRaceSettingsPatch {
   enableRacerC?: boolean;
   defaultPreJudgeMode?: RemoteRaceDefaults['defaultPreJudgeMode'];
   defaultDesignateStrategy?: RemoteRaceDefaults['defaultDesignateStrategy'] | null;
+  defaultMaxRepairRounds?: RaceMaxRepairRounds;
   roles?: Partial<Record<keyof RemoteRaceDefaults['roles'], Partial<RemoteRaceRoleDefault>>>;
 }
 

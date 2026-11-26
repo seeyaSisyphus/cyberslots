@@ -1,5 +1,5 @@
-import { lazy, Suspense, type CSSProperties, type RefObject } from 'react';
-import { ClipboardList, Target } from 'lucide-react';
+import { lazy, Suspense, type CSSProperties, type ReactNode, type RefObject } from 'react';
+import { ClipboardList, Target, Zap } from 'lucide-react';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { collectTurnOutline, MIN_TURNS } from '@shared/turnOutline';
 import { useT } from '../../i18n';
@@ -19,6 +19,7 @@ import { hasOlderMessages, type MessageWindow } from '../messageWindow';
 import { ApprovalCard } from '../../components/ApprovalCard';
 import { BrandSpinner } from '../../components/BrandSpinner';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
+import { HostSessionDeleteConfirm } from '../../components/HostSessionDeleteConfirm';
 import CronSheet from '../../components/CronSheet';
 import { EngineSwitchPicker } from '../../components/EnginePicker';
 import { ExportSheet } from '../../components/ExportSheet';
@@ -62,6 +63,11 @@ export interface SessionOverlaysProps {
   goalPopupRef: (el: HTMLElement | null) => void;
   setShowGoalTip: (open: boolean) => void;
   setGoalMode: (active: boolean) => void;
+  swarmTipMenu?: EnterLeaveState;
+  swarmPopupRef?: (el: HTMLElement | null) => void;
+  setShowSwarmTip?: (open: boolean) => void;
+  onToggleSwarmMode?: () => void;
+  swarmIsNative?: boolean;
   showTitleMenu: boolean;
   setShowTitleMenu: (open: boolean) => void;
   titleMenuStyle: () => CSSProperties;
@@ -182,6 +188,11 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
     goalPopupRef,
     setShowGoalTip,
     setGoalMode,
+    swarmTipMenu,
+    swarmPopupRef,
+    setShowSwarmTip,
+    onToggleSwarmMode,
+    swarmIsNative,
     showTitleMenu,
     setShowTitleMenu,
     titleMenuStyle,
@@ -281,96 +292,46 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
 
   return (
     <>
-      {planTipMenu.mounted && (
-        <div
-          className={`fixed inset-0 z-30 ${planTipMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
-          style={planTipMenu.leaving ? { pointerEvents: 'none' } : undefined}
-          onClick={() => setShowPlanTip(false)}
-        >
-          <div
-            ref={planPopupRef}
-            style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: planTipMenu.leaving ? 'none' : undefined }}
-            className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${planTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2.5">
-              <div className="flex min-w-0 items-center gap-2">
-                <div
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full"
-                  style={{ background: 'var(--accent)', color: '#fff' }}
-                >
-                  <ClipboardList size={13} />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="text-[12.5px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
-                    {t('planModeTipTitle')}
-                  </div>
-                  <div className="truncate text-[11px] leading-tight mt-0.5" style={{ color: 'var(--ink-soft)' }}>
-                    {t('planModeTipDesc')}
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  haptics.impact('light');
-                  setShowPlanTip(false);
-                  togglePlanMode(false);
-                }}
-                className="flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 shadow-xs"
-                style={{ background: 'var(--bg-active)', color: 'var(--ink)' }}
-              >
-                {t('exitPlanModeShort')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {goalTipMenu.mounted && (
-        <div
-          className={`fixed inset-0 z-30 ${goalTipMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
-          style={goalTipMenu.leaving ? { pointerEvents: 'none' } : undefined}
-          onClick={() => setShowGoalTip(false)}
-        >
-          <div
-            ref={goalPopupRef}
-            style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: goalTipMenu.leaving ? 'none' : undefined }}
-            className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${goalTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between gap-2.5">
-              <div className="flex min-w-0 items-center gap-2">
-                <div
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full"
-                  style={{ background: 'var(--accent)', color: '#fff' }}
-                >
-                  <Target size={13} />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="text-[12.5px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
-                    {t('goalModeTipTitle')}
-                  </div>
-                  <div className="truncate text-[11px] leading-tight mt-0.5" style={{ color: 'var(--ink-soft)' }}>
-                    {t('goalModeTipDesc')}
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  haptics.impact('light');
-                  setShowGoalTip(false);
-                  setGoalMode(false);
-                }}
-                className="flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 shadow-xs"
-                style={{ background: 'var(--bg-active)', color: 'var(--ink)' }}
-              >
-                {t('exitPlanModeShort')}
-              </button>
-            </div>
-          </div>
-        </div>
+      <ComposerModeTip
+        menu={planTipMenu}
+        popupRef={planPopupRef}
+        icon={<ClipboardList size={13} />}
+        title={t('planModeTipTitle')}
+        desc={t('planModeTipDesc')}
+        exitLabel={t('exitPlanModeShort')}
+        onClose={() => setShowPlanTip(false)}
+        onExit={() => {
+          setShowPlanTip(false);
+          togglePlanMode(false);
+        }}
+      />
+      <ComposerModeTip
+        menu={goalTipMenu}
+        popupRef={goalPopupRef}
+        icon={<Target size={13} />}
+        title={t('goalModeTipTitle')}
+        desc={t('goalModeTipDesc')}
+        exitLabel={t('exitPlanModeShort')}
+        onClose={() => setShowGoalTip(false)}
+        onExit={() => {
+          setShowGoalTip(false);
+          setGoalMode(false);
+        }}
+      />
+      {swarmTipMenu && swarmPopupRef && setShowSwarmTip && onToggleSwarmMode && (
+        <ComposerModeTip
+          menu={swarmTipMenu}
+          popupRef={swarmPopupRef}
+          icon={<Zap size={13} fill="currentColor" />}
+          title={swarmIsNative ? t('swarmOn') : t('swarmModeTipTitle')}
+          desc={swarmIsNative ? t('swarmNativeTag').replace(/^[（(]|[）)]$/g, '') : t('swarmModeTipDesc')}
+          exitLabel={t('exitPlanModeShort')}
+          onClose={() => setShowSwarmTip(false)}
+          onExit={() => {
+            setShowSwarmTip(false);
+            onToggleSwarmMode();
+          }}
+        />
       )}
 
       <SessionTitleMenu
@@ -661,7 +622,8 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
         onFinalized={onMergeFinalized}
       />
 
-      <ConfirmDialog
+      <HostSessionDeleteConfirm
+        sessionIds={sessionId}
         open={confirmArchivedDelete}
         title={t('archivedDeleteConfirmTitle')}
         message={t('archivedDeleteConfirmMessage')}
@@ -705,5 +667,71 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
         onClose={() => setEngineSwitchOverOpen(false)}
       />
     </>
+  );
+}
+
+function ComposerModeTip({
+  menu,
+  popupRef,
+  icon,
+  title,
+  desc,
+  exitLabel,
+  onClose,
+  onExit,
+}: {
+  menu: EnterLeaveState;
+  popupRef: (el: HTMLElement | null) => void;
+  icon: ReactNode;
+  title: string;
+  desc: string;
+  exitLabel: string;
+  onClose: () => void;
+  onExit: () => void;
+}): JSX.Element | null {
+  if (!menu.mounted) return null;
+  return (
+    <div
+      className={`fixed inset-0 z-30 ${menu.leaving ? 'overlay-out' : 'overlay-in'}`}
+      style={menu.leaving ? { pointerEvents: 'none' } : undefined}
+      onClick={onClose}
+    >
+      <div
+        ref={popupRef}
+        style={{ background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: menu.leaving ? 'none' : undefined }}
+        className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${menu.leaving ? 'pop-out' : 'pop-in'}`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <div
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full"
+              style={{ background: 'var(--accent)', color: '#fff' }}
+            >
+              {icon}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="text-[12.5px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
+                {title}
+              </div>
+              <div className="truncate text-[11px] leading-tight mt-0.5" style={{ color: 'var(--ink-soft)' }}>
+                {desc}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              haptics.impact('light');
+              onExit();
+            }}
+            className="flex shrink-0 items-center rounded-full px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 shadow-xs"
+            style={{ background: 'var(--bg-active)', color: 'var(--ink)' }}
+          >
+            {exitLabel}
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }

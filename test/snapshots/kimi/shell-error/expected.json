@@ -11,8 +11,6 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "permission.request",
-    "permission.resolved",
     "thinking.delta",
     "text.delta",
     "turn.ended"
@@ -41,26 +39,9 @@
       "type": "tool.upsert"
     },
     {
-      "status": "awaiting",
-      "type": "session.status"
-    },
-    {
-      "isQuestion": false,
-      "multiSelect": false,
-      "optionIds": [
-        "approve",
-        "approve_session",
-        "reject"
-      ],
-      "type": "permission.request"
-    },
-    {
-      "optionId": "approve",
-      "type": "permission.resolved"
-    },
-    {
-      "status": "running",
-      "type": "session.status"
+      "text": "<text:length=557>",
+      "turnId": 1,
+      "type": "thinking.delta"
     },
     {
       "status": "in_progress",
@@ -78,12 +59,12 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=310>",
+      "text": "<text:length=163>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=397>",
+      "text": "<text:length=314>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -94,12 +75,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 22400,
+        "cachedInputTokens": 21248,
         "contextMax": 1048576,
-        "contextUsed": 21352,
-        "inputTokens": 42256,
-        "outputTokens": 223,
-        "totalTokens": 42479
+        "contextUsed": 20142,
+        "inputTokens": 39750,
+        "outputTokens": 337,
+        "totalTokens": 40087
       }
     },
     {
@@ -117,20 +98,9 @@
       "turnId": 1
     },
     {
-      "answeredOptionId": "approve",
-      "isQuestion": false,
-      "kind": "permission",
-      "optionIds": [
-        "approve",
-        "approve_session",
-        "reject"
-      ],
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=397>",
+      "text": "<text:length=314>",
       "turnId": 1
     },
     {
@@ -152,13 +122,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=310>",
+      "text": "<text:length=557><text:length=163>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=397>",
+      "text": "<text:length=314>",
       "turnId": 1
     },
     {
@@ -167,29 +137,18 @@
       "turnId": 1
     }
   ],
-  "rest": [
-    {
-      "body": {
-        "decision": "approved",
-        "kind": "approval"
-      },
-      "method": "POST",
-      "path": "/api/v1/sessions/<sessionId>/interactions/<interactionId>"
-    }
-  ],
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
-      "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
       "POST /api/v1/sessions/<sessionId>/prompts": 1
     },
     "recorded": {
       "items": {
         "assistant_message": 2,
-        "reasoning": 3,
+        "reasoning": 4,
         "tool_call": 2,
         "user_message": 1
       },
@@ -197,12 +156,11 @@
         "agent": 3,
         "context": 4,
         "goal": 1,
-        "interaction": 3,
-        "item.delta": 190,
+        "item.delta": 293,
         "item.ended": 5,
-        "item.started": 3,
-        "item.updated": 6,
-        "session": 5,
+        "item.started": 4,
+        "item.updated": 3,
+        "session": 3,
         "task": 4,
         "task.list": 1,
         "todo": 1,
@@ -215,7 +173,7 @@
     "replayed": {
       "items": {
         "assistant_message": 2,
-        "reasoning": 3,
+        "reasoning": 4,
         "tool_call": 2,
         "user_message": 1
       },
@@ -223,11 +181,10 @@
         "agent": 3,
         "context": 4,
         "goal": 1,
-        "interaction": 3,
         "item.ended": 5,
-        "item.started": 3,
-        "item.updated": 6,
-        "session": 5,
+        "item.started": 4,
+        "item.updated": 3,
+        "session": 3,
         "task": 4,
         "task.list": 1,
         "todo": 1,

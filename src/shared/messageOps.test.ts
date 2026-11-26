@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { applyOps, applyOpsTolerant, diffMessages, type MessageOp } from './messageOps';
+import { applyOps, applyOpsTolerant, diffMessages, messagesDigest, type MessageOp } from './messageOps';
 import type { UnifiedMessage } from './types';
 
 /** 最简消息构造（kind='text' 变体的必填字段全集）。 */
@@ -265,5 +265,20 @@ describe('applyOpsTolerant（渲染层视图口径：永不抛错）', () => {
     expect(out).toEqual([a]);
     expect(reports).toBe(1);
     expect(applyOpsTolerant([], [{ op: 'put', id: 'b', afterId: null, msg: b }])).toEqual([b]);
+  });
+});
+
+describe('messagesDigest（对账摘要覆盖 selections / webDebugCard）', () => {
+  it('空正文批注消息带与不带 selections 时摘要必分叉，触发渲染层重水合', () => {
+    const bare: UnifiedMessage = { kind: 'user', id: 'u1', turnId: 1, text: '', createdAt: 1 };
+    const withAnn: UnifiedMessage = {
+      kind: 'user',
+      id: 'u1',
+      turnId: 1,
+      text: '',
+      selections: [{ id: 'a1', kind: 'annotation', instruction: '改颜色', url: 'http://localhost:5173' }],
+      createdAt: 1,
+    };
+    expect(messagesDigest([bare])).not.toBe(messagesDigest([withAnn]));
   });
 });

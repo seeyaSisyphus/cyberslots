@@ -28,7 +28,6 @@ import { worktreeService } from './worktree/WorktreeService';
 import { RaceManager } from './race/RaceManager';
 import { RaceViewPushCoalescer } from './race/raceViewModel';
 import { readClaudeAliasModelMap } from './engine/claude/resolveClaude';
-import { toRemoteRaceGroup } from './remote/raceProjection';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
 import { KapServerHost } from './engine/kimi/KapServerHost';
@@ -1063,18 +1062,16 @@ function startApp(): void {
     remoteRacePushCoalescer = new RaceViewPushCoalescer({
       onFlush: (raceId, event) => {
         const group = race?.get(raceId);
-        if (!group || !sessions) {
+        if (!group || !sessions || !race) {
           domainBus.emit({ type: 'race.updated', raceId, event });
           return;
         }
-        const head = race?.nextRemoteViewHead(raceId, group.revision ?? 0);
-        const projected = toRemoteRaceGroup(
-          group,
-          sessions,
-          (sid) => race?.isAwaitingBgDrain(sid) ?? false,
-          readClaudeAliasModelMap,
-          head,
-        );
+        const head = race.nextRemoteViewHead(raceId, group.revision ?? 0);
+        const projected = race.remoteViewModel(raceId, { head });
+        if (!projected) {
+          domainBus.emit({ type: 'race.updated', raceId, event });
+          return;
+        }
         domainBus.emit({
           type: 'race.updated',
           raceId,

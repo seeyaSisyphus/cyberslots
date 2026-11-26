@@ -20,10 +20,13 @@ export function RaceResultDivider({ msg }: { msg: Extract<UnifiedMessage, { kind
     <span className="rounded-md bg-warn/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">{t('raceResultAuditFailed')}</span>
   );
   const overridden = !!r.overridden || (r.delivered && !r.auditPassed);
+  const reopened = Boolean(r.reopened && !r.delivered);
   const deliveryBadge = overridden ? (
     <span className="rounded-md bg-warn/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">{t('raceResultDeliveredOverride')}</span>
   ) : r.delivered ? (
     <span className="rounded-md bg-ok/10 px-1.5 py-0.5 text-[10.5px] font-medium text-ok">{t('raceResultDelivered')}</span>
+  ) : reopened ? (
+    <span className="rounded-md bg-warn/10 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">{t('raceResultReopened')}</span>
   ) : (
     <span className="rounded-md bg-err/10 px-1.5 py-0.5 text-[10.5px] font-medium text-err">{t('raceResultNotDelivered')}</span>
   );

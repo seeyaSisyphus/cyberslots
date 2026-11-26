@@ -132,6 +132,15 @@
       "type": "modes.update"
     },
     {
+      "count": 24,
+      "type": "commands.update"
+    },
+    {
+      "size": 1048576,
+      "type": "usage.update",
+      "used": 0
+    },
+    {
       "available": [
         "gemini-4-hydrogen",
         "gemini-3.8-flash",
@@ -167,38 +176,29 @@
       "type": "commands.update"
     },
     {
-      "size": 1048576,
-      "type": "usage.update",
-      "used": 0
-    },
-    {
-      "count": 24,
-      "type": "commands.update"
-    },
-    {
       "count": 24,
       "type": "commands.update"
     },
     {
       "patch": {
-        "title": "<text:length=50>"
+        "title": "<text:length=24>"
       },
       "type": "session.meta"
     },
     {
-      "text": "<text:length=298><text:length=242>",
+      "text": "<text:length=256><text:length=219>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 16329
+      "used": 16459
     },
     {
       "status": "in_progress",
       "subagent": {
-        "agentType": "<text:length=11>",
+        "agentType": "<text:length=14>",
         "idCount": 0,
         "model": "gemini-3.8-flash",
         "modelSource": "inherited"
@@ -214,7 +214,7 @@
       "bgTracking": "live",
       "status": "in_progress",
       "subagent": {
-        "agentType": "<text:length=11>",
+        "agentType": "<text:length=14>",
         "idCount": 0,
         "model": "gemini-3.8-flash",
         "modelSource": "inherited"
@@ -229,34 +229,34 @@
       "type": "background.status"
     },
     {
-      "text": "<text:length=186>",
+      "text": "<text:length=106>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=43><text:length=26>",
+      "text": "<text:length=71>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 16842
+      "used": 17025
     },
     {
-      "text": "<text:length=71><text:length=16>",
+      "text": "<text:length=62><text:length=15>",
       "turnId": 1,
       "type": "text.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 17078
+      "used": 17240
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 17078
+      "used": 17240
     },
     {
       "backgroundPending": true,
@@ -269,18 +269,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 14607,
+            "cachedInputTokens": 14712,
             "calls": 2,
-            "inputTokens": 49267,
-            "outputTokens": 982
+            "inputTokens": 49555,
+            "outputTokens": 1169
           }
         ],
-        "cachedInputTokens": 14607,
+        "cachedInputTokens": 14712,
         "contextMax": 1048576,
-        "contextUsed": 17078,
-        "inputTokens": 49267,
-        "outputTokens": 982,
-        "totalTokens": 50249
+        "contextUsed": 17240,
+        "inputTokens": 49555,
+        "outputTokens": 1169,
+        "totalTokens": 50724
       }
     },
     {
@@ -295,7 +295,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=298><text:length=242>",
+      "text": "<text:length=256><text:length=219>",
       "turnId": 1
     },
     {
@@ -304,7 +304,7 @@
       "kind": "tool_call",
       "status": "in_progress",
       "subagent": {
-        "agentType": "<text:length=11>",
+        "agentType": "<text:length=14>",
         "idCount": 0,
         "model": "gemini-3.8-flash",
         "modelSource": "inherited"
@@ -317,13 +317,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=186>",
+      "text": "<text:length=106>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=43><text:length=26><text:length=71><text:length=16>",
+      "text": "<text:length=71><text:length=62><text:length=15>",
       "turnId": 1
     },
     {
@@ -339,18 +339,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 14607,
+            "cachedInputTokens": 14712,
             "calls": 2,
-            "inputTokens": 49267,
-            "outputTokens": 982
+            "inputTokens": 49555,
+            "outputTokens": 1169
           }
         ],
-        "cachedInputTokens": 14607,
+        "cachedInputTokens": 14712,
         "contextMax": 1048576,
-        "contextUsed": 17078,
-        "inputTokens": 49267,
-        "outputTokens": 982,
-        "totalTokens": 50249
+        "contextUsed": 17240,
+        "inputTokens": 49555,
+        "outputTokens": 1169,
+        "totalTokens": 50724
       }
     }
   ],
@@ -358,7 +358,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=298><text:length=242>",
+      "text": "<text:length=256><text:length=219>",
       "turnId": 1
     },
     {
@@ -366,7 +366,7 @@
       "status": "in_progress",
       "task": {
         "subagent": {
-          "agentType": "<text:length=11>",
+          "agentType": "<text:length=14>",
           "model": "gemini-3.8-flash"
         },
         "taskPrompt": "<text:length=31>"
@@ -378,13 +378,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=186>",
+      "text": "<text:length=106>",
       "turnId": 1
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=43><text:length=26><text:length=71><text:length=16>",
+      "text": "<text:length=71><text:length=62><text:length=15>",
       "turnId": 1
     },
     {
@@ -471,12 +471,12 @@
     ],
     "recorded": {
       "channels": {
-        "proc:in": 25,
+        "proc:in": 24,
         "proc:out": 6
       },
       "in": {
         "result": 6,
-        "session/update": 19
+        "session/update": 18
       },
       "out": {
         "initialize": 1,
@@ -486,10 +486,10 @@
         "session/set_config_option": 1,
         "session/set_model": 1
       },
-      "total": 31
+      "total": 30
     },
     "replayed": {
-      "frames": 25,
+      "frames": 24,
       "inbound": 6,
       "unmatched": []
     }

@@ -1,11 +1,10 @@
 /**
- * sidechat 共享件单测：隔离形态三态钉板 + 双端消费点源码断言。
+ * sidechat 共享件单测：隔离形态钉板 + 双端消费点源码断言。
  *
- * 两个谓词分工（guard 态刻意重叠，不得互并）：
- *  - `sidechatIsolation` 判**路由**（plan / guard / none）；
- *  - `sidechatNeedsGuard` 判**拼文**（发送侧是否前置 `SIDECHAT_GUARD`）。
- * `none` 组（claude / dsh / omp）是已登记的隔离缺口（既不进
- * plan 也不挂 guard），收紧属行为变更、需产品裁决 —— 本测试只把现状逐字钉死。
+ * 全引擎已取消 sidechat 只读限制（全部落 `none`，继承父会话权限并可在输入框内切换）：
+ *  - `sidechatIsolation` 判**路由**（当前全引擎 `none`）；
+ *  - `sidechatNeedsGuard` 判**拼文**（当前全引擎 `false`）；
+ *  - `SIDECHAT_GUARD` 保留供历史落盘消息加载期剥离（契约 309）。
  */
 import { describe, expect, it } from 'vitest';
 
@@ -28,31 +27,20 @@ const SIDECHAT_CONSUMERS = import.meta.glob(
   { query: '?raw', import: 'default', eager: true },
 ) as Record<string, string>;
 
-describe('sidechatIsolation（引擎级三态，判路由）', () => {
-  it('★ codex = plan（分支以 plan 模式硬隔离）', () => {
-    expect(sidechatIsolation('codex')).toBe('plan');
-  });
-
-  it('★ kimi / opencode = guard（无只读沙箱，靠逐条消息前置护栏）', () => {
-    expect(sidechatIsolation('kimi')).toBe('guard');
-    expect(sidechatIsolation('opencode')).toBe('guard');
-  });
-
-  it('★ 负样本：dsh / omp / undefined = none（已登记缺口，不得静默改判）', () => {
-    for (const engine of ['dsh', 'omp'] as const) {
+describe('sidechatIsolation（引擎级隔离态，当前全引擎 none）', () => {
+  it('★ 全部内置引擎统一无只读隔离（none），不再强切 plan 或注入护栏', () => {
+    for (const engine of ['codex', 'kimi', 'opencode', 'claude', 'antigravity', 'dsh', 'omp', 'pi'] as const) {
       expect(sidechatIsolation(engine), engine).toBe('none');
+      expect(sidechatNeedsGuard(engine), engine).toBe(false);
     }
     expect(sidechatIsolation(undefined)).toBe('none');
     expect(sidechatIsolation('newbie')).toBe('none');
+    expect(sidechatNeedsGuard('newbie')).toBe(false);
   });
 
-  it('★ 两谓词口径对账：guard 态必须同时判需要拼文；plan/none 态不拼', () => {
-    expect(sidechatNeedsGuard('kimi')).toBe(true);
-    expect(sidechatNeedsGuard('opencode')).toBe(true);
-    for (const engine of ['codex', 'dsh', 'omp', 'newbie'] as const) {
-      expect(sidechatNeedsGuard(engine), engine).toBe(false);
-    }
+  it('★ SIDECHAT_GUARD 常量仍非空保留，供历史落盘消息加载期剥离', () => {
     expect(SIDECHAT_GUARD.length).toBeGreaterThan(0);
+    expect(SIDECHAT_GUARD).toContain('只读');
   });
 });
 

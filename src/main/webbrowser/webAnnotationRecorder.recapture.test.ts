@@ -12,10 +12,12 @@ const curBitmap = Buffer.from([
   10, 10, 10, 255, 10, 10, 10, 255,
 ]);
 
-function mockImage(bitmap: Buffer, url: string) {
+function mockImage(bitmap: Buffer, url: string, size = { width: 2, height: 2 }) {
   return {
     isEmpty: () => false,
-    getSize: () => ({ width: 2, height: 2 }),
+    getSize: () => size,
+    crop: () => mockImage(bitmap, url, { width: 2, height: 2 }),
+    resize: () => mockImage(bitmap, url, { width: 2, height: 2 }),
     toBitmap: () => bitmap,
     toPNG: () => Buffer.from(`png:${url}`),
     toDataURL: () => url,
@@ -25,7 +27,7 @@ function mockImage(bitmap: Buffer, url: string) {
 vi.mock('electron', () => ({
   nativeImage: {
     createFromDataURL: (url: string) => mockImage(url.includes('BASE') ? baseBitmap : curBitmap, url),
-    createFromBuffer: () => mockImage(curBitmap, 'data:image/png;base64,CUR'),
+    createFromBuffer: () => mockImage(curBitmap, 'data:image/png;base64,CUR', { width: 800, height: 600 }),
     createFromBitmap: (buf: Buffer) => ({
       toDataURL: () => `data:image/png;base64,DIFF_${buf.length}`,
     }),
@@ -126,5 +128,68 @@ describe('WebAnnotationRecorder.recapture 像素比对', () => {
     expect(res.totalPixels).toBe(4);
     expect(res.diffRatio).toBe(0.25);
     expect(res.diffDataUrl).toBe('data:image/png;base64,DIFF_16');
+  });
+
+  it('Shadow DOM / iframe 定位：recapture 启用离屏 scrollIntoView，annotateProbe 保持无副作用', async () => {
+    const evals: string[] = [];
+    const dbg = {
+      isAttached: () => true,
+      sendCommand: vi.fn(async (method: string, params: Record<string, unknown> = {}) => {
+        if (method === 'Runtime.evaluate') {
+          evals.push(String(params.expression ?? ''));
+          return { result: { value: { x: 10, y: 10, width: 40, height: 20 } } };
+        }
+        if (method === 'Page.captureScreenshot') {
+          return { data: Buffer.from('CUR').toString('base64') };
+        }
+        return {};
+      }),
+    };
+    const tab = {
+      id: 't1',
+      owner: 'user',
+      sessionId: 's1',
+      dead: false,
+      ownership: 'local',
+      url: 'http://localhost:3000',
+      title: 'App',
+      mainFrameId: 'f1',
+      isoContextId: 7,
+      layerContexts: new Map([['f1', 7]]),
+      dbg,
+      view: {
+        getBounds: () => ({ x: 0, y: 0, width: 800, height: 600 }),
+        webContents: { debugger: dbg },
+      },
+    };
+    const group = { sessionId: 's1', root: '/tmp', activeTabId: 't1' };
+    const recorder = new WebAnnotationRecorder({
+      groups: new Map([['s1', group as never]]),
+      activeTab: () => tab as never,
+      annotateSupported: () => true,
+      lang: () => 'zh',
+      theme: () => 'dark',
+      cfg: () => ({}) as never,
+      ensureDebugger: async () => dbg as never,
+      ensureCapture: async () => undefined,
+      focusMainWindow: () => undefined,
+      pushState: () => undefined,
+      send: () => undefined,
+    });
+
+    const probed = await recorder.annotateProbe('s1', '.inner-btn', undefined, ['custom-card']);
+    expect(probed).toBe(true);
+    expect(evals[0]).not.toContain('scrollIntoView');
+
+    evals.length = 0;
+    const res = await recorder.recapture('s1', {
+      sessionId: 's1',
+      selector: '.inner-btn',
+      shadowPath: ['custom-card'],
+      box: { x: 10, y: 10, width: 40, height: 20 },
+    });
+    if (res.attachmentPath) dirsToClean.push(dirname(res.attachmentPath));
+    expect(res.ok).toBe(true);
+    expect(evals[0]).toContain('scrollIntoView');
   });
 });

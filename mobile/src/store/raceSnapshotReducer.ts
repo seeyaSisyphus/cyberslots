@@ -9,6 +9,7 @@ import {
   classifyRaceSnapshotPull,
   classifyRaceSnapshotPush,
   fallbackRemoteGroupToViewModel,
+  viewModelToRemoteRaceGroup,
   type RaceSnapshotCursor,
 } from '@shared/raceSnapshotSync';
 import type { RaceViewModel, RemoteRaceGroup, RemoteRaceUpdatedEvent } from '../rpc/protocol';
@@ -76,6 +77,9 @@ export function applyRacePullSingle(
   state: MobileRaceStateSlice,
   incoming: RemoteRaceGroup,
 ): MobileRaceStateSlice {
+  if (!incoming || !incoming.id || (!incoming.viewModel && (!incoming.roles || !incoming.sessions))) {
+    return state;
+  }
   const head = incomingHead(incoming);
   const cur = normalizeCursor(state, incoming.id);
   const verdict = classifyRaceSnapshotPull(cur, head);
@@ -224,28 +228,7 @@ export function reduceRaceUpdatedPush(
 
   const resolvedVm = (vm ?? fallbackRemoteGroupToViewModel(race!)) as RaceViewModel<string>;
   const resolvedRace: RemoteRaceGroup =
-    race ?? {
-      id: resolvedVm.id,
-      prompt: resolvedVm.prompt,
-      stage: resolvedVm.stage,
-      repairRound: resolvedVm.repairRound,
-      parentSessionId: resolvedVm.parentSessionId,
-      roles: resolvedVm.roles as RemoteRaceGroup['roles'],
-      sessions: { ...resolvedVm.sessions },
-      roleViews: resolvedVm.roleViews as RemoteRaceGroup['roleViews'],
-      finalPlanVersion: resolvedVm.finalPlanVersion,
-      hasFinalPlan: resolvedVm.hasFinalPlan,
-      awaitingDecision: resolvedVm.awaitingDecision,
-      awaitingFinalize: resolvedVm.awaitingFinalize,
-      preJudgeReviewing: resolvedVm.preJudgeReviewing,
-      maxRepairRounds: resolvedVm.maxRepairRounds,
-      createdAt: resolvedVm.createdAt,
-      updatedAt: resolvedVm.updatedAt,
-      producerEpoch: resolvedVm.head.producerEpoch,
-      seq: resolvedVm.head.seq,
-      revision: resolvedVm.head.revision,
-      viewModel: resolvedVm as RemoteRaceGroup['viewModel'],
-    };
+    race ?? viewModelToRemoteRaceGroup(resolvedVm as Parameters<typeof viewModelToRemoteRaceGroup>[0]);
   const nextCursors = { ...state.raceCursors };
   if (decision.nextCursor) {
     nextCursors[raceId] = decision.nextCursor;

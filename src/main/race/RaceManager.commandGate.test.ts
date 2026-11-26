@@ -53,16 +53,20 @@ function raceGroup(over: Partial<RaceGroup>): RaceGroup {
   };
 }
 
-function makeManager(): { manager: RaceManager; send: ReturnType<typeof vi.fn> } {
+function makeManager(
+  groups: RaceGroup[] = [raceGroup({})],
+  sessionOverrides: Record<string, unknown> = {},
+): { manager: RaceManager; send: ReturnType<typeof vi.fn> } {
   writeFileSync(
     join(state.dir, 'races.json'),
-    JSON.stringify({ schemaVersion: 1, races: [raceGroup({})] }),
+    JSON.stringify({ schemaVersion: 1, races: groups }),
     'utf8',
   );
   const sessions = {
     list: () => [{ id: 'host', raceId: undefined }],
     linkRaceRoleFamilies: vi.fn(),
     setRaceLookup: vi.fn(),
+    ...sessionOverrides,
   };
   const settings = { get: () => ({ race: { roles: {} } }) };
   const manager = new RaceManager(sessions as never, settings as never);
@@ -100,5 +104,28 @@ describe('RaceManager 命令准入反馈', () => {
     const { manager, send } = makeManager();
     manager.resume('r-done');
     expect(errorEvents(send)).toEqual([]);
+  });
+
+  it('stopRole 在 done 场次被拒并发 race.error；规划期非活跃回合静默返回 false；活跃回合命中 sessions.cancel 返回 true', () => {
+    const done = makeManager();
+    expect(done.manager.stopRole('r-done', 'racerA')).toBe(false);
+    expect(errorEvents(done.send).length).toBe(1);
+
+    const cancel = vi.fn();
+    let busy = false;
+    const live = makeManager(
+      [raceGroup({ id: 'r-plan', parentSessionId: 'host', stage: 'planning', sessions: { racerA: 's-a', racerB: 's-b' } })],
+      {
+        isSessionBusy: (sid: string) => busy && sid === 's-a',
+        cancel,
+      },
+    );
+    expect(live.manager.stopRole('r-plan', 'racerA')).toBe(false);
+    expect(errorEvents(live.send)).toEqual([]);
+    expect(cancel).not.toHaveBeenCalled();
+
+    busy = true;
+    expect(live.manager.stopRole('r-plan', 'racerA')).toBe(true);
+    expect(cancel).toHaveBeenCalledWith('s-a');
   });
 });

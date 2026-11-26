@@ -77,16 +77,20 @@ import type {
   RaceAdoptStrategy,
   RaceCreateRequest,
   RaceEventEnvelope,
+  RaceFinalizeOptions,
+  RaceReopenOptions,
   RaceRole,
   RaceRoleConfig,
   RaceSendSteeringOptions,
+  RaceSetPreJudgeModeOptions,
   RaceSteerableRole,
   RaceSteeringDelivery,
+  RaceUpdateRoleOptions,
 } from './race';
 import type { RaceViewModel } from './raceViewModel';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
-import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
+import type { WebAnnotation, WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
 export const IPC = {
   // renderer → main (invoke/handle)
   sessionCreate: 'session:create',
@@ -364,7 +368,10 @@ export const IPC = {
   raceFinalize: 'race:finalize',
   raceResume: 'race:resume',
   raceOverrideAudit: 'race:override-audit',
+  raceReopen: 'race:reopen',
+  raceSetPreJudgeMode: 'race:set-pre-judge-mode',
   raceUpdateRole: 'race:update-role',
+  raceStopRole: 'race:stop-role',
   raceRetryRacer: 'race:retry-racer',
   raceEliminate: 'race:eliminate',
   raceRestartPlanning: 'race:restart-planning',
@@ -396,6 +403,11 @@ export const IPC = {
   webSetDevtoolsMode: 'web:set-devtools-mode',
   webDevtoolsModeMenu: 'web:devtools-mode-menu',
   webAnnotate: 'web:annotate',
+  webAnnotationsSnapshot: 'web:annotations-snapshot',
+  webAnnotationUpdate: 'web:annotation-update',
+  webAnnotationRemove: 'web:annotation-remove',
+  webAnnotationClear: 'web:annotation-clear',
+  webAnnotateListToggle: 'web:annotate-list-toggle',
   webRecord: 'web:record',
   webRecordSnapshot: 'web:record-snapshot',
   webRecordClear: 'web:record-clear',
@@ -467,6 +479,7 @@ export const IPC = {
   webEvent: 'web:event',
   webTheme: 'web:theme',
   webAnnotation: 'web:annotation',
+  webAnnotationsSync: 'web:annotations-sync',
   webRecordingEvent: 'web:recording-event',
   webDownloadEvent: 'web:download-event',
   webShortcut: 'web:shortcut',
@@ -1572,6 +1585,7 @@ export interface SessionRaceResultPatchRequest {
   delivery: {
     delivered: boolean;
     overridden?: boolean;
+    reopened?: boolean;
     auditPassed: boolean;
     repairRound: number;
     version: number;
@@ -2260,6 +2274,16 @@ export interface CyberSlotsApi {
   webDevtoolsModeMenu(sessionId: string): Promise<void>;
   /** 批注模式开关（CDP 注入层激活/退出）。 */
   webAnnotate(sessionId: string, active: boolean): Promise<void>;
+  /** 批注清单权威快照（SSOT 在主进程；挂载/切会话时拉齐）。 */
+  webAnnotationsSnapshot(sessionId: string): Promise<WebAnnotation[]>;
+  /** 编辑清单中一条批注指令（同步主进程 + Shadow DOM + 主窗）。 */
+  webAnnotationUpdate(sessionId: string, annotationId: string, instruction: string): Promise<void>;
+  /** 删除清单中一条批注。 */
+  webAnnotationRemove(sessionId: string, annotationId: string): Promise<void>;
+  /** 清空当前会话待发送批注清单（传 ids 时仅精确移除指定条目，保留期间新收集的批注）。 */
+  webAnnotationClear(sessionId: string, ids?: string[]): Promise<void>;
+  /** 展开/收起当前页 Shadow DOM 批注清单浮层（非 HTTP/注入不可用页回退聚焦主窗网页面板）。 */
+  webAnnotateListToggle(sessionId: string): Promise<void>;
   /** 操作录制开关（`pause` 三态：undefined = 起/停，true/false = 暂停/继续）。 */
   webRecord(sessionId: string, active: boolean, pause?: boolean): Promise<void>;
   /** 录制权威快照（切会话/面板重挂时恢复清单）。 */
@@ -2380,6 +2404,8 @@ export interface CyberSlotsApi {
   onWebTheme(listener: (mode: ResolvedMode) => void): () => void;
   /** 订阅批注提交（注入层点选 + 指令输入完成，含裁剪图附件路径）。 */
   onWebAnnotation(listener: (e: WebAnnotationEvent) => void): () => void;
+  /** 订阅批注清单权威全量同步（主进程 SSOT → 渲染层）。 */
+  onWebAnnotationsSync(listener: (e: { sessionId: string; items: WebAnnotation[] }) => void): () => void;
   /** 订阅操作录制单步增量（注入层页面侧聚合后上报，主进程补全）。 */
   onWebRecordingEvent(listener: (e: WebRecordingEvent) => void): () => void;
   /** 订阅 view 内白名单快捷键（地址栏聚焦/查找条/Esc 让位）。 */
@@ -2421,13 +2447,19 @@ export interface CyberSlotsApi {
   /** 裁判融合方案的批注修订循环。 */
   raceRevise(raceId: string, annotation: string): Promise<void>;
   /** 定稿裁判方案 → 交给 Builder 执行。 */
-  raceFinalize(raceId: string): Promise<void>;
+  raceFinalize(raceId: string, opts?: RaceFinalizeOptions): Promise<void>;
   /** 重启后继续被打断的赛马（重跑当前阶段）。 */
   raceResume(raceId: string): Promise<void>;
   /** 审计未通过时由用户人工放行：接受当前实现并交付，停止审计-修复循环。 */
   raceOverrideAudit(raceId: string): Promise<void>;
+  /** 修复预算耗尽未交付时显式追加修复轮数继续（可同步换执行者并可选回退前任改动）。 */
+  raceReopen(raceId: string, opts?: RaceReopenOptions): Promise<void>;
+  /** 赛中切换 AI 初审模式（planning / rebuttal / 未采纳 judging 允许）。 */
+  raceSetPreJudgeMode(raceId: string, opts: RaceSetPreJudgeModeOptions): Promise<void>;
   /** 重试前调整选手配置（仅 racerA/racerB；引擎/模型变更后重跑时重建会话）。 */
-  raceUpdateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig): Promise<void>;
+  raceUpdateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig, opts?: RaceUpdateRoleOptions): Promise<void>;
+  /** 单角色停止：仅中止指定角色当前在飞回合，不影响其余并行泳道。 */
+  raceStopRole(raceId: string, role: RaceRole): Promise<boolean>;
   /** 单选手重试：只补跑该选手当前阶段回合（另一侧不受影响）。 */
   raceRetryRacer(raceId: string, role: RaceRole): Promise<void>;
   /** 额度耗尽切号后的精确补跑：仅当该选手当前阶段产物缺失时才重跑。 */

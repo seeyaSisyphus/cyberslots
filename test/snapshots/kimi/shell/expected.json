@@ -11,8 +11,6 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "permission.request",
-    "permission.resolved",
     "text.delta",
     "turn.ended"
   ],
@@ -40,28 +38,6 @@
       "type": "tool.upsert"
     },
     {
-      "status": "awaiting",
-      "type": "session.status"
-    },
-    {
-      "isQuestion": false,
-      "multiSelect": false,
-      "optionIds": [
-        "approve",
-        "approve_session",
-        "reject"
-      ],
-      "type": "permission.request"
-    },
-    {
-      "optionId": "approve",
-      "type": "permission.resolved"
-    },
-    {
-      "status": "running",
-      "type": "session.status"
-    },
-    {
       "status": "in_progress",
       "toolKind": "execute",
       "toolName": "Bash",
@@ -77,7 +53,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=46>",
+      "text": "<text:length=38>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -88,12 +64,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 22272,
+        "cachedInputTokens": 20992,
         "contextMax": 1048576,
-        "contextUsed": 21127,
-        "inputTokens": 42161,
-        "outputTokens": 59,
-        "totalTokens": 42220
+        "contextUsed": 19800,
+        "inputTokens": 39502,
+        "outputTokens": 57,
+        "totalTokens": 39559
       }
     },
     {
@@ -111,20 +87,9 @@
       "turnId": 1
     },
     {
-      "answeredOptionId": "approve",
-      "isQuestion": false,
-      "kind": "permission",
-      "optionIds": [
-        "approve",
-        "approve_session",
-        "reject"
-      ],
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=46>",
+      "text": "<text:length=38>",
       "turnId": 1
     },
     {
@@ -146,7 +111,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=46>",
+      "text": "<text:length=38>",
       "turnId": 1
     },
     {
@@ -155,22 +120,11 @@
       "turnId": 1
     }
   ],
-  "rest": [
-    {
-      "body": {
-        "decision": "approved",
-        "kind": "approval"
-      },
-      "method": "POST",
-      "path": "/api/v1/sessions/<sessionId>/interactions/<interactionId>"
-    }
-  ],
   "wire": {
     "http": {
       "GET /api/v1/sessions/<sessionId>": 1,
       "GET /api/v1/sessions/<sessionId>/skills": 1,
       "POST /api/v1/sessions": 1,
-      "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
       "POST /api/v1/sessions/<sessionId>/profile": 1,
       "POST /api/v1/sessions/<sessionId>/prompts": 1
     },
@@ -185,12 +139,11 @@
         "agent": 3,
         "context": 4,
         "goal": 1,
-        "interaction": 3,
-        "item.delta": 27,
+        "item.delta": 25,
         "item.ended": 5,
         "item.started": 2,
-        "item.updated": 6,
-        "session": 5,
+        "item.updated": 3,
+        "session": 3,
         "task": 4,
         "task.list": 1,
         "todo": 1,
@@ -211,11 +164,10 @@
         "agent": 3,
         "context": 4,
         "goal": 1,
-        "interaction": 3,
         "item.ended": 5,
         "item.started": 2,
-        "item.updated": 6,
-        "session": 5,
+        "item.updated": 3,
+        "session": 3,
         "task": 4,
         "task.list": 1,
         "todo": 1,

@@ -213,4 +213,40 @@ describe('SettingsRace · Pi 目录懒加载', () => {
     );
     expect(follows(enableCRow2, designateHeader)).toBe(true);
   });
+
+  it('默认最大修复轮次默认高亮 5 轮，切换 2/3/5/8 轮立即 commit', async () => {
+    const commit = vi.fn();
+    const settings = {
+      language: 'zh',
+      engineOrder: ['codex', 'pi'],
+      race: {
+        enableRacerC: false,
+        defaultPreJudgeMode: 'off',
+        roles: {
+          racerA: { engine: 'codex', modelId: '', effort: '' },
+          racerB: { engine: 'codex', modelId: '', effort: '' },
+          judge: { engine: 'codex', modelId: '', effort: '' },
+          builder: { engine: 'codex', modelId: '', effort: '' },
+          auditor: { engine: 'codex', modelId: '', effort: '' },
+        },
+      },
+    } as unknown as AppSettings;
+
+    await act(async () => {
+      root.render(<RacePane settings={settings} commit={commit} />);
+    });
+    await flush();
+
+    const btn5 = container.querySelector('[data-race-repair-default="5"]') as HTMLButtonElement | null;
+    const btn8 = container.querySelector('[data-race-repair-default="8"]') as HTMLButtonElement | null;
+    expect(btn5?.getAttribute('aria-checked')).toBe('true');
+    expect(btn8?.getAttribute('aria-checked')).toBe('false');
+
+    await act(async () => {
+      btn8?.click();
+    });
+    expect(commit).toHaveBeenCalledWith({
+      race: expect.objectContaining({ defaultMaxRepairRounds: 8 }),
+    });
+  });
 });

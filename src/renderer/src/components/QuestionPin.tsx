@@ -9,7 +9,7 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { isPinnableQuestion } from '@shared/questionPin';
+import { formatPinnedQuestionSelections, isPinnableQuestion } from '@shared/questionPin';
 import type { UnifiedMessage } from '@shared/types';
 
 import { useChatStore } from '../store/chatStore';
@@ -49,7 +49,7 @@ function QuestionPin({
     const prev = prevUserMsgsRef.current;
     if (
       prev.length === next.length &&
-      prev.every((p, idx) => p.id === next[idx]!.id && p.text === next[idx]!.text)
+      prev.every((p, idx) => p.id === next[idx]!.id && p.text === next[idx]!.text && p.selections === next[idx]!.selections)
     ) {
       return prev;
     }
@@ -70,7 +70,7 @@ function QuestionPin({
       if (!(node instanceof HTMLElement)) continue;
       if (node.offsetTop + node.offsetHeight < line) {
         const label = m.text.replace(/\s+/g, ' ').trim();
-        cur = { id: m.id, text: label || t('pinnedQuestionImage') };
+        cur = { id: m.id, text: label || formatPinnedQuestionSelections(m.selections) || t('pinnedQuestionImage') };
       } else {
         nextTop = node.offsetTop - scroller.scrollTop;
         break;

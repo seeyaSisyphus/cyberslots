@@ -611,11 +611,16 @@ describe('accountPool · findFailover 选号', () => {
     seedState(root, { version: 1, activeSlot: 1, accounts: { 2: { cooldownUntil: 5000 }, 3: { cooldownUntil: 500 } } });
     const clock = { now: 1000 };
     const queried: number[] = [];
+    const proReady: WindowInput[] = [
+      ...GEMINI_READY,
+      ['thirdParty', '5h', 1, 9000],
+      ['thirdParty', 'weekly', 1, 9000],
+    ];
     const pool = makePool(
       root,
       async (account) => {
         queried.push(account.slot);
-        return account.slot === 1 ? quota(GEMINI_EMPTY) : quota(GEMINI_READY, clock.now);
+        return account.slot === 1 ? quota(GEMINI_EMPTY) : quota(proReady, clock.now);
       },
       () => clock.now,
     );
@@ -628,7 +633,7 @@ describe('accountPool · findFailover 选号', () => {
     await expect(pool.findFailover(1, 'gemini-3.1-pro-high')).resolves.toEqual({ kind: 'switch', slot: 3 });
     expect(queried).toEqual([1]);
 
-    clock.now = 1000 + 6 * 60_000;
+    clock.now = 1000 + 31 * 60_000;
     queried.length = 0;
     await expect(pool.findFailover(1, 'gemini-3.1-pro-high')).resolves.toEqual({ kind: 'switch', slot: 2 });
     expect(queried).toEqual([1, 2]);
@@ -1534,22 +1539,23 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     expect(queried).toEqual([1, 5]);
   });
 
-  it('Gemini 切换优先消耗纯 Gemini 号、保留含 Claude 的 Pro 号；纯 Gemini 耗尽后再兜底 Pro 号', async () => {
+  it('Free 严格垫底：Pro 与纯 Gemini 免费号均可用时先用 Pro，Pro 耗尽后才兜底免费号', async () => {
     const root = makeRoot();
     seedCredentials(root, 2);
     seedCredentials(root, 5);
     const clock = { now: 1000 };
+    let proExhausted = false;
     const pool = makePool(root, async (account) => {
       if (account.slot === 1) return quota(GEMINI_EMPTY, clock.now);
       if (account.slot === 2) {
         return quota([
-          ...GEMINI_READY,
+          ...(proExhausted ? GEMINI_EMPTY : GEMINI_READY),
           ['thirdParty', '5h', 1, 9000],
           ['thirdParty', 'weekly', 1, 9000],
         ], clock.now);
       }
       if (account.slot === 5) {
-        return quota(clock.now >= 40_000 ? GEMINI_EMPTY : GEMINI_READY, clock.now);
+        return quota(GEMINI_READY, clock.now);
       }
       return quota(GEMINI_EMPTY, clock.now);
     }, () => clock.now);
@@ -1557,13 +1563,14 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     await pool.queryAccount(2, true);
     await pool.queryAccount(5, true);
 
-    // 1) 槽 2（全通道 Pro）与槽 5（纯 Gemini）均可用时，Gemini 模型优先切槽 5
-    await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 5 });
-
-    // 2) 稍后纯 Gemini 槽 5 也耗尽（推进时钟避开缓存并刷新槽 5），兜底切回 Pro 槽 2
-    clock.now = 50_000;
-    await pool.queryAccount(5, true);
+    // 1) 槽 2（Pro）与槽 5（Free 纯 Gemini）均可用时，Free 严格垫底 → 优先切 Pro 槽 2
     await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
+
+    // 2) 稍后 Pro 槽 2 也耗尽，才兜底切到 Free 槽 5
+    proExhausted = true;
+    clock.now = 50_000;
+    await pool.queryAccount(2, true);
+    await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 5 });
   });
 
   it('近期内存就绪缓存（<30s 且余量 >=5%）与刚确认耗尽的源槽（<15s）免去重复 /usage 实现 0ms 秒切', async () => {
@@ -1865,9 +1872,11 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     clock.now += 61_000;
     nextWindows = [];
     await pool.queryAccount(2, true);
+    expect(pool.isSlotModelUnavailable(2, 'claude-opus-4-6')).toBe(false);
     expect(pool.isSlotModelUnavailable(2, 'gemini-4-hydrogen')).toBe(false);
 
-    // 3. 重新确认 Pro 后再返回完整 Free Gemini（5h + weekly）：应锁入 proDowngraded
+    // 3. 重新确认 Pro 后再返回完整 Free Gemini（5h + weekly）：应锁入 proDowngraded，
+    //    仅拦 thirdParty 通道（零模型名硬编码），绝不封死 Free 可跑的 gemini-4-hydrogen
     clock.now += 61_000;
     nextWindows = [
       ...GEMINI_READY,
@@ -1875,15 +1884,17 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
       ['thirdParty', 'weekly', 1, 9000],
     ];
     await pool.queryAccount(2, true);
+    pool.noteModelUnavailable(2, 'gemini-4-neon');
     clock.now += 61_000;
     nextWindows = GEMINI_READY;
     await pool.queryAccount(2, true);
     clock.now += 61_000;
     nextWindows = [];
     await pool.queryAccount(2, true);
-    expect(pool.isSlotModelUnavailable(2, 'gemini-4-hydrogen')).toBe(true);
+    expect(pool.isSlotModelUnavailable(2, 'claude-opus-4-6')).toBe(true);
+    expect(pool.isSlotModelUnavailable(2, 'gemini-4-hydrogen')).toBe(false);
 
-    // 4. 随后恢复完整 Pro 通道：proDowngraded 应自动解除
+    // 4. 随后恢复完整 Pro 通道：proDowngraded 与所有历史不可用模型（含 gemini-4-neon）应自动解除
     clock.now += 61_000;
     nextWindows = [
       ...GEMINI_READY,
@@ -1893,6 +1904,7 @@ describe('accountPool · 通道过滤、分层优先级与极速切号', () => {
     await pool.queryAccount(2, true);
     expect(pool.isSlotModelUnavailable(2, 'claude-opus-4-6')).toBe(false);
     expect(pool.isSlotModelUnavailable(2, 'gemini-4-hydrogen')).toBe(false);
+    expect(pool.isSlotModelUnavailable(2, 'gemini-4-neon')).toBe(false);
   });
 
   it('无凭据旧槽目录首次报 authentication failed or timed out 时归类为已退出并收敛错误，重落凭据可自动恢复', async () => {
@@ -2871,27 +2883,55 @@ describe('accountPool · 三层统一切号、双快切信号、策略 C 与 Pre
     await expect(pool2.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
     expect(queried2).toEqual([2]); // 1 仍在冷却免查，2 标脏超 30s 必须重查
 
-    // 3) failoverByKey 隔离同通道 gemini-3-flash (std) 与 gemini-4-hydrogen (pro)
+    // 3) failoverByKey 隔离同通道不同模型（槽 2 目录仅含基础模型，槽 3 含高阶模型；并发 failover 各自命中对应资格槽）
     const root3 = makeRoot();
     seedCredentials(root3, 2);
     seedCredentials(root3, 3);
+    const cli3 = join(root3, 'fake-agy-3.cjs');
+    rememberAntigravityCatalog(
+      [
+        { slug: 'gemini-3-flash', efforts: ['high'] },
+        { slug: 'gemini-4-hydrogen', efforts: ['high'] },
+      ],
+      antigravityCatalogKeyForSlot(cli3, 2),
+      '1.5.18',
+      { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    );
+    rememberAntigravityCatalog(
+      [
+        { slug: 'gemini-3-flash', efforts: ['high'] },
+        { slug: 'gemini-4-hydrogen', efforts: ['high'] },
+        { slug: 'gemini-4-neon', efforts: ['high'] },
+        { slug: 'gemini-4-carbon', efforts: ['high'] },
+      ],
+      antigravityCatalogKeyForSlot(cli3, 3),
+      '1.5.18',
+      { id: 'g1-pro-tier', name: 'Google AI Pro' },
+    );
     const clock3 = { now: 1_000_000 };
     let releaseSlow!: () => void;
     const gate = new Promise<void>((r) => { releaseSlow = r; });
-    const pool3 = makePool(root3, async (acc) => {
-      if (acc.slot === 1) {
-        await gate;
-        return quota(GEMINI_EMPTY, clock3.now);
-      }
-      if (acc.slot === 2) return quota(GEMINI_READY, clock3.now); // 仅免费 Gemini
-      return quota([
-        ...GEMINI_READY,
-        ['thirdParty', '5h', 1, clock3.now + 60_000],
-        ['thirdParty', 'weekly', 1, clock3.now + 90_000],
-      ], clock3.now); // Pro 槽
-    }, () => clock3.now);
-    const stdP = pool3.findFailover(1, 'gemini-3-flash');
-    const proP = pool3.findFailover(1, 'gemini-4-hydrogen');
+    const proReady3: WindowInput[] = [
+      ...GEMINI_READY,
+      ['thirdParty', '5h', 1, clock3.now + 60_000],
+      ['thirdParty', 'weekly', 1, clock3.now + 90_000],
+    ];
+    const pool3 = new AntigravityAccountPool({
+      rootDir: root3,
+      cliPath: cli3,
+      isolatedCredentialsSupported: true,
+      now: () => clock3.now,
+      queryUsage: async (acc) => {
+        if (acc.slot === 1) {
+          await gate;
+          return quota(GEMINI_EMPTY, clock3.now);
+        }
+        return quota(proReady3, clock3.now);
+      },
+    });
+    pools.push(pool3);
+    const stdP = pool3.findFailover(1, 'gemini-4-hydrogen');
+    const proP = pool3.findFailover(1, 'gemini-4-neon');
     await Promise.resolve();
     releaseSlow();
     await expect(stdP).resolves.toEqual({ kind: 'switch', slot: 2 });
@@ -2991,23 +3031,52 @@ describe('accountPool · 三层统一切号、双快切信号、策略 C 与 Pre
     await expect(pool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 3 });
     expect(queried).toEqual([2, 3]); // 槽 2 必须实查确认，不可被 Signal (b) 盲切 Pro
 
-    // 3) noteQuotaSuspect 立即清除 Signal (b) 并 60s 压制 Signal (a)
+    // 3) noteQuotaSuspect 立即清除 Signal (b) 并 60s 压制 Signal (a)：
+    //    因槽 3 属非 Free Pro 而槽 2 是 Free（严格垫底），槽 3 被疑似窗压制不能 0ms 快切，必须实查 /usage 核验后再选槽 3
     await pool.queryAccount(3, true); // ready 5m 缓存
     pool.markSlotChannelHealthy(3, 'gemini-3-flash');
     pool.noteQuotaSuspect(3, 'gemini-3-flash');
     queried.length = 0;
-    await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 2 });
-    expect(queried).toEqual([]); // 槽 2 仍命中 Signal (b) 0ms 秒切，槽 3 被疑似窗压制未直接快切
+    await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 3 });
+    expect(queried).toEqual([3]); // 槽 3 被疑似窗压制，必须实查确认而非 0ms 盲切
 
-    // 4) <5% 余量刷新后 Signal (b) 被清除；不盲切低余量槽 2，重查确认槽 2 已耗尽后改切槽 3
+    // 4) <5% 余量刷新后 Signal (b) 被清除：当唯一非 Free 槽 3 耗尽在冷却中时，绝不盲切低余量 Free 槽 2，重查确认槽 2 耗尽后返回 exhausted
+    let slot3Quota: WindowInput[] = [
+      ['gemini', '5h', 0, clock.now + 600_000],
+      ['gemini', 'weekly', 0, clock.now + 900_000],
+      ['thirdParty', '5h', 1, clock.now + 600_000],
+      ['thirdParty', 'weekly', 1, clock.now + 900_000],
+    ];
+    const poolLowFree = makePool(root, async (acc) => {
+      queried.push(acc.slot);
+      if (acc.slot === 1) {
+        return quota([
+          ['gemini', '5h', 0, clock.now + 3_600_000],
+          ['gemini', 'weekly', 0, clock.now + 7 * 86_400_000],
+        ], clock.now);
+      }
+      if (acc.slot === 2) return quota(slot2Quota, clock.now);
+      return quota(slot3Quota, clock.now);
+    }, () => clock.now);
     slot2Quota = [['gemini', '5h', 0.02, clock.now + 600_000], ['gemini', 'weekly', 0.8, clock.now + 900_000]];
-    await pool.queryAccount(2, true);
-    pool.markSlotChannelHealthy(2, 'gemini-3-flash'); // 即使随后刚标过一次，knownQuota<5% 且未跨重置仍拦截快切
+    await poolLowFree.queryAccount(2, true);
+    await poolLowFree.queryAccount(3, true); // 槽 3 耗尽进入冷却，仅剩低余量 Free 槽 2
+    poolLowFree.markSlotChannelHealthy(2, 'gemini-3-flash'); // 即使刚标过一次，knownQuota<5% 且未跨重置仍拦截快切
     slot2Quota = GEMINI_EMPTY;
-    clock.now += 61_000; // 过槽 3 suspect 窗（仍在 600_000 复位前，且仍在 5m ready 缓存内）
+    queried.length = 0;
+    await expect(poolLowFree.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'exhausted' });
+    expect(queried).toEqual([2]); // 槽 2 未走 0ms 快切，而是实查确认耗尽
+
+    // 槽 3 过疑似窗且有 5m ready 缓存时仍直接 0ms 切槽 3（且非 Free 优先于 Free 槽 2）
+    slot3Quota = [
+      ...GEMINI_READY,
+      ['thirdParty', '5h', 1, clock.now + 600_000],
+      ['thirdParty', 'weekly', 1, clock.now + 900_000],
+    ];
+    clock.now += 61_000;
     queried.length = 0;
     await expect(pool.findFailover(1, 'gemini-3-flash')).resolves.toEqual({ kind: 'switch', slot: 3 });
-    expect(queried).toEqual([2]); // 槽 2 不可快切（余量<5%），重查槽 2 后因槽 3 命中缓存 0ms 切槽 3
+    expect(queried).toEqual([]);
 
     // 5) 耗尽刷新、logout、removeSlot 同步清掉 Signal (b)
     await pool.queryAccount(2, true);
@@ -3504,5 +3573,432 @@ describe('accountPool · 三层统一切号、双快切信号、策略 C 与 Pre
       activeSessions: [{ sessionId: 'parent-default', slot: 1, modelId: '' }],
     });
     expect(picked).toBe(2);
+  });
+
+  it('能力机会成本 + 官方 tier 自动调度（零模型名硬编码）：Hydrogen 先 Trial Pro → Ultra → Paid Pro → Free 严格垫底，高阶模型优先 Ultra 再 Paid Pro', async () => {
+    const root = makeRoot();
+    const cliPath = join(root, 'fake-agy-fleet.cjs');
+    // 槽 1 = 源槽(耗尽), 槽 2 = Paid Pro(11 模型), 槽 3 = Ultra(11 模型), 槽 4 = Trial Pro(5 模型), 槽 5 = Trial Pro(5 模型), 槽 6 = Free(2 模型)
+    for (const s of [2, 3, 4, 5, 6]) seedCredentials(root, s);
+    seedState(root, { version: 1, activeSlot: 1, slots: [1, 2, 3, 4, 5, 6], accounts: {} });
+
+    const fullCatalog = [
+      'gemini-4-neon',
+      'gemini-4-carbon',
+      'gemini-4-argon',
+      'gemini-4-hydrogen',
+      'gemini-pro-orchestrator-neon',
+      'gemini-pro-orchestrator',
+      'gemini-pro-orchestrator-argon',
+      'gemini-3.8-flash',
+      'claude-opus-5-5',
+      'claude-sonnet-5-5',
+      'gpt-oss-120b-medium',
+    ].map((slug) => ({ slug, efforts: ['high'] }));
+    const trialCatalog = [
+      'gemini-4-hydrogen',
+      'gemini-3.8-flash',
+      'claude-sonnet-4-6',
+      'claude-opus-4-6-thinking',
+      'gpt-oss-120b-medium',
+    ].map((slug) => ({ slug, efforts: ['high'] }));
+    const freeCatalog = ['gemini-4-hydrogen', 'gemini-3.8-flash'].map((slug) => ({ slug, efforts: ['high'] }));
+
+    rememberAntigravityCatalog(fullCatalog, antigravityCatalogKeyForSlot(cliPath, 2), '1.5.18', { id: 'g1-pro-tier', name: 'Google AI Pro' });
+    rememberAntigravityCatalog(fullCatalog, antigravityCatalogKeyForSlot(cliPath, 3), '1.5.18', { id: 'g1-ultra-tier', name: 'Google AI Ultra' });
+    rememberAntigravityCatalog(trialCatalog, antigravityCatalogKeyForSlot(cliPath, 4), '1.5.18', { id: 'g1-pro-tier', name: 'Google AI Pro' });
+    rememberAntigravityCatalog(trialCatalog, antigravityCatalogKeyForSlot(cliPath, 5), '1.5.18', { id: 'g1-pro-tier', name: 'Google AI Pro' });
+    rememberAntigravityCatalog(freeCatalog, antigravityCatalogKeyForSlot(cliPath, 6), '1.5.18', { id: 'free-tier', name: 'Google AI Free' });
+
+    const clock = { now: 100_000 };
+    const exhaustedSlots = new Set<number>([1]);
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      cliPath,
+      isolatedCredentialsSupported: true,
+      now: () => clock.now,
+      queryUsage: async (acc) => {
+        if (exhaustedSlots.has(acc.slot)) {
+          return quota([
+            ['gemini', '5h', 0, clock.now + 600_000],
+            ['gemini', 'weekly', 0, clock.now + 900_000],
+            ['thirdParty', '5h', 0, clock.now + 600_000],
+            ['thirdParty', 'weekly', 0, clock.now + 900_000],
+          ], clock.now);
+        }
+        if (acc.slot === 6) {
+          return quota([['gemini', '5h', 0.9, clock.now + 600_000], ['gemini', 'weekly', 0.9, clock.now + 900_000]], clock.now);
+        }
+        return quota([
+          ['gemini', '5h', 0.9, clock.now + 600_000],
+          ['gemini', 'weekly', 0.9, clock.now + 900_000],
+          ['thirdParty', '5h', 0.9, clock.now + 600_000],
+          ['thirdParty', 'weekly', 0.9, clock.now + 900_000],
+        ], clock.now);
+      },
+    });
+    pools.push(pool);
+    await pool.queryAll(true);
+
+    // 1) 跑 gemini-4-hydrogen：优先消耗 Trial Pro（槽 4 / 槽 5），保护 Paid Pro（槽 2）与 Ultra（槽 3）
+    await expect(pool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 4 });
+    // 并发分槽同样先在 Trial Pro 4/5 之间摊开，不惊动 Pro/Ultra/Free
+    const b1 = pool.pickBalancedSlot({ sessionId: 'b1', modelId: 'gemini-4-hydrogen' });
+    const b2 = pool.pickBalancedSlot({ sessionId: 'b2', modelId: 'gemini-4-hydrogen' });
+    expect(new Set([b1, b2])).toEqual(new Set([4, 5]));
+
+    // 2) 跑 gemini-4-neon 与 claude-opus-5-5：目录自动排除 Trial Pro(4/5) 与 Free(6)，Ultra(3) 优先于 Paid Pro(2)
+    await expect(pool.findFailover(1, 'gemini-4-neon')).resolves.toEqual({ kind: 'switch', slot: 3 });
+    await expect(pool.findFailover(1, 'claude-opus-5-5')).resolves.toEqual({ kind: 'switch', slot: 3 });
+
+    // 3) 跑 claude-opus-4-6-thinking：目录自动排除 Paid Pro(2)/Ultra(3)/Free(6)，只选 Trial Pro(4)
+    await expect(pool.findFailover(1, 'claude-opus-4-6-thinking')).resolves.toEqual({ kind: 'switch', slot: 4 });
+
+    // 4) Trial Pro(4/5) 全耗尽后，跑 gemini-4-hydrogen：Ultra(3) 优先于 Paid Pro(2)
+    exhaustedSlots.add(4);
+    exhaustedSlots.add(5);
+    clock.now += 60_000;
+    await pool.queryAccount(4, true);
+    await pool.queryAccount(5, true);
+    await expect(pool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 3 });
+
+    // 5) 过 30s 租约窗后：即使 Ultra(3) 与 Paid Pro(2) 都已并发过载（各 2 路），仍优先 Ultra 且绝不溢出到空闲 Free(6)
+    clock.now += 35_000;
+    const overloadedRes = await pool.findFailover(1, 'gemini-4-hydrogen', {
+      sessionId: 's-over',
+      activeSessions: [
+        { sessionId: 'u1', slot: 3, modelId: 'gemini-4-hydrogen' },
+        { sessionId: 'u2', slot: 3, modelId: 'gemini-4-hydrogen' },
+        { sessionId: 'p1', slot: 2, modelId: 'gemini-4-hydrogen' },
+        { sessionId: 'p2', slot: 2, modelId: 'gemini-4-hydrogen' },
+      ],
+    });
+    expect(overloadedRes).toEqual({ kind: 'switch', slot: 3 });
+
+    // 6) Ultra(3) 耗尽 → 切 Paid Pro(2)；Paid Pro(2) 也耗尽 → 最后才兜底 Free(6)
+    exhaustedSlots.add(3);
+    clock.now += 60_000;
+    await pool.queryAccount(3, true);
+    await expect(pool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 2 });
+
+    exhaustedSlots.add(2);
+    clock.now += 60_000;
+    await pool.queryAccount(2, true);
+    await expect(pool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 6 });
+
+    // 7) 虚构未来模型名（零硬编码）：仅槽 2/3 目录含 gemini-5-nova 时，照样精准淘汰 Trial/Free 并优先 Ultra(3)
+    const futureFull = [...fullCatalog, { slug: 'gemini-5-nova', efforts: ['high'] }];
+    rememberAntigravityCatalog(futureFull, antigravityCatalogKeyForSlot(cliPath, 2), '1.5.18', { id: 'g1-pro-tier' });
+    rememberAntigravityCatalog(futureFull, antigravityCatalogKeyForSlot(cliPath, 3), '1.5.18', { id: 'g1-ultra-tier' });
+    exhaustedSlots.delete(2);
+    exhaustedSlots.delete(3);
+    clock.now += 700_000;
+    await pool.queryAll(true);
+    await expect(pool.findFailover(1, 'gemini-5-nova')).resolves.toEqual({ kind: 'switch', slot: 3 });
+  });
+
+  it('冷启动无目录缓存时利用 /usage 分组模型数先用 Trial Pro，且 /usage 模型清单变更自动作废旧目录缓存', async () => {
+    const root = makeRoot();
+    seedCredentials(root, 2);
+    seedCredentials(root, 3);
+    seedState(root, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+
+    const modeFile = join(root, 'slot2-mode.txt');
+    writeFileSync(modeFile, 'paid');
+    const cliPath = join(root, 'fake-usage-agy.cjs');
+    const script = `#!/usr/bin/env node
+const fs = require('node:fs');
+const home = process.env.GEMINI_HOME || '';
+const isSlot2 = home.includes('slot-2');
+const isSlot3 = home.includes('slot-3');
+const slot2Mode = fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim();
+const paidGemini = 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon), Gemini 3.8 Flash';
+const trialGemini = 'Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash';
+const paid3p = 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B';
+const trial3p = 'Models within this group: Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B';
+let groups;
+if (!isSlot2 && !isSlot3) {
+  groups = [
+    { name: 'Gemini Models', description: paidGemini, buckets: [{ window: '5h', remaining_fraction: 0 }, { window: 'weekly', remaining_fraction: 0 }] },
+    { name: 'Claude and GPT models', description: paid3p, buckets: [{ window: '5h', remaining_fraction: 0 }, { window: 'weekly', remaining_fraction: 0 }] },
+  ];
+} else if (isSlot2) {
+  const gemDesc = slot2Mode === 'paid' ? paidGemini : trialGemini;
+  const tpDesc = slot2Mode === 'paid' ? paid3p : trial3p;
+  groups = [
+    { name: 'Gemini Models', description: gemDesc, buckets: [{ window: '5h', remaining_fraction: 0.9 }, { window: 'weekly', remaining_fraction: 0.9 }] },
+    { name: 'Claude and GPT models', description: tpDesc, buckets: [{ window: '5h', remaining_fraction: 0.9 }, { window: 'weekly', remaining_fraction: 0.9 }] },
+  ];
+} else {
+  groups = [
+    { name: 'Gemini Models', description: trialGemini, buckets: [{ window: '5h', remaining_fraction: 0.9 }, { window: 'weekly', remaining_fraction: 0.9 }] },
+    { name: 'Claude and GPT models', description: trial3p, buckets: [{ window: '5h', remaining_fraction: 0.9 }, { window: 'weekly', remaining_fraction: 0.9 }] },
+  ];
+}
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`;
+    writeFileSync(cliPath, script);
+    chmodSync(cliPath, 0o755);
+
+    const clock = { now: 200_000 };
+    const pool = new AntigravityAccountPool({
+      rootDir: root,
+      cliPath,
+      isolatedCredentialsSupported: true,
+      now: () => clock.now,
+    });
+    pools.push(pool);
+
+    // 1) 未经过任何 ACP 目录探测：仅凭真实 /usage 的 groups[].description 模型计数（槽 3 = 2 模型 vs 槽 2 = 8 模型）优先选槽 3
+    await pool.queryAll(true);
+    await expect(pool.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 3 });
+
+    // 2) 为槽 2 写入旧目录缓存；只要 /usage 模型签名未变，缓存保留；一旦 /usage 清单变更，旧目录自动作废
+    const slot2Key = antigravityCatalogKeyForSlot(cliPath, 2);
+    rememberAntigravityCatalog([{ slug: 'gemini-4-neon', efforts: ['high'] }], slot2Key, '1.5.18', { id: 'g1-pro-tier' });
+    clock.now += 60_000;
+    await pool.queryAccount(2, true);
+    expect(getAntigravityCatalog(slot2Key)?.models.map((m) => m.slug)).toEqual(['gemini-4-neon']);
+
+    writeFileSync(modeFile, 'trial');
+    clock.now += 60_000;
+    await pool.queryAccount(2, true);
+    expect(getAntigravityCatalog(slot2Key)).toBeUndefined();
+
+    // 3) 冷重启后从 quota-cache.json 恢复 usageMeta：
+    //    - 30m 缓存窗内无需再探即可继续优先 Trial Pro（槽 3）
+    //    - 离线期间权限变更后首次 /usage 即可识别签名变动并失效旧目录缓存
+    const poolRestarted = new AntigravityAccountPool({
+      rootDir: root,
+      cliPath,
+      isolatedCredentialsSupported: true,
+      now: () => clock.now,
+    });
+    pools.push(poolRestarted);
+    rememberAntigravityCatalog([{ slug: 'gemini-4-hydrogen', efforts: ['high'] }], slot2Key, '1.5.18');
+    writeFileSync(modeFile, 'paid'); // 离线恢复 Paid Pro
+    clock.now += 60_000;
+    await poolRestarted.queryAccount(2, true);
+    expect(getAntigravityCatalog(slot2Key)).toBeUndefined();
+  });
+
+  it('审核回归：周窗 Free 兜底与切出、降级 Free 槽不封死 hydrogen、Pre-turn/合流/均衡严守 Free 垫底、冷 Trial Pro 不压过已确认 Ultra、全过载均衡分流', async () => {
+    // 1) 周窗 Free（无 5h 桶、仅 gemini:weekly）：非 Free 全耗尽时可正常兜底切入；该 Free 槽周窗归零时可正常切出；
+    //    且从 Pro 降级为周窗 Free 后仍可跑 gemini-4-hydrogen，真耗尽时设冷却而非污染黑名单
+    const root1 = makeRoot();
+    seedCredentials(root1, 2);
+    seedCredentials(root1, 3);
+    seedState(root1, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+    const clock1 = { now: 500_000 };
+    let slot2Mode: 'pro' | 'weekly-free' | 'weekly-free-empty' = 'pro';
+    let slot3Exhausted = true;
+    const pool1 = makePool(
+      root1,
+      async (acc) => {
+        if (acc.slot === 1) {
+          return quota([
+            ['gemini', '5h', 0, clock1.now + 600_000],
+            ['gemini', 'weekly', 0, clock1.now + 900_000],
+          ], clock1.now);
+        }
+        if (acc.slot === 2) {
+          if (slot2Mode === 'pro') {
+            return quota([
+              ['gemini', '5h', 0.9, clock1.now + 600_000],
+              ['gemini', 'weekly', 0.9, clock1.now + 900_000],
+              ['thirdParty', '5h', 0.9, clock1.now + 600_000],
+              ['thirdParty', 'weekly', 0.9, clock1.now + 900_000],
+            ], clock1.now);
+          }
+          return quota(
+            [['gemini', 'weekly', slot2Mode === 'weekly-free' ? 0.8 : 0, clock1.now + 3_600_000]],
+            clock1.now,
+          );
+        }
+        return quota(
+          slot3Exhausted
+            ? [
+                ['gemini', '5h', 0, clock1.now + 600_000],
+                ['gemini', 'weekly', 0, clock1.now + 900_000],
+                ['thirdParty', '5h', 0.9, clock1.now + 600_000],
+                ['thirdParty', 'weekly', 0.9, clock1.now + 900_000],
+              ]
+            : [
+                ['gemini', '5h', 0.9, clock1.now + 600_000],
+                ['gemini', 'weekly', 0.9, clock1.now + 900_000],
+                ['thirdParty', '5h', 0.9, clock1.now + 600_000],
+                ['thirdParty', 'weekly', 0.9, clock1.now + 900_000],
+              ],
+          clock1.now,
+        );
+      },
+      () => clock1.now,
+    );
+    await pool1.queryAccount(2, true); // 确认曾为 Pro
+    slot2Mode = 'weekly-free';
+    clock1.now += 61_000;
+    await pool1.queryAccount(2, true); // Pro 降级为周窗 Free
+    await pool1.queryAccount(3, true); // 槽 3 耗尽
+
+    // 非 Free 槽 3 已耗尽，降级后的周窗 Free 槽 2 仍能作为 gemini-4-hydrogen 兜底被选中（不返回 candidates-unconfirmed，也不被旧硬编码封死）
+    await expect(pool1.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 2 });
+
+    // 槽 2 周窗 Free 真耗尽，且槽 3 冷却过期并恢复可用：可正常从周窗 Free 槽 2 切出到槽 3，并给槽 2 设冷却而非拉黑 gemini-4-hydrogen
+    slot2Mode = 'weekly-free-empty';
+    slot3Exhausted = false;
+    clock1.now += 950_000;
+    await expect(pool1.findFailover(2, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 3 });
+    // 槽 2 仅记冷却而不写入 unavailableModels；为其写入含 hydrogen 的真实目录后，isSlotModelUnavailable 为 false
+    rememberAntigravityCatalog(
+      [{ slug: 'gemini-4-hydrogen', efforts: ['high'] }],
+      antigravityCatalogKeyForSlot(join(root1, 'fake-agy.cjs'), 2),
+    );
+    expect(pool1.isSlotModelUnavailable(2, 'gemini-4-hydrogen')).toBe(false);
+
+    // 2) Pre-turn 与 pickBalancedSlot 严守 Free 垫底：
+    //    - 槽 2（Paid Pro）未命中 5m 快切但正在跑 2 路并发（overloaded）或处于 60s 疑似窗或 `/usage` 瞬时 error
+    //    - 槽 3（Free）有 5m 新鲜可用缓存
+    //    → Pre-turn 必须返回 stay（交由实时探测唤醒非 Free 槽 2），pickBalancedSlot 必须选非 Free 槽 2 而非 Free 槽 3
+    const root2 = makeRoot();
+    seedCredentials(root2, 2);
+    seedCredentials(root2, 3);
+    const clock2 = { now: 800_000 };
+    seedState(root2, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2, 3],
+      accounts: { 1: { cooldownUntil: clock2.now + 1_800_000, cooldowns: { gemini: clock2.now + 1_800_000 } } },
+    });
+    let failSlot2 = false;
+    const pool2 = makePool(
+      root2,
+      async (acc) => {
+        if (acc.slot === 2) {
+          if (failSlot2) throw new Error('transient network timeout');
+          return quota([
+            ['gemini', '5h', 0.9, clock2.now + 600_000],
+            ['gemini', 'weekly', 0.9, clock2.now + 900_000],
+            ['thirdParty', '5h', 0.9, clock2.now + 600_000],
+            ['thirdParty', 'weekly', 0.9, clock2.now + 900_000],
+          ], clock2.now);
+        }
+        return quota([['gemini', 'weekly', 0.9, clock2.now + 900_000]], clock2.now);
+      },
+      () => clock2.now,
+    );
+    await pool2.queryAccount(2, true);
+    clock2.now += 6 * 60_000; // 槽 2 超 5m 快切窗，但仍在 30m 已知 Pro 内
+    await pool2.queryAccount(3, true); // Free 槽 3 命中 5m 新鲜缓存
+    // 槽 2 满并发过载 + 疑似窗时，Pre-turn 绝不抢先切入 Free 槽 3
+    pool2.noteQuotaSuspect(2, 'gemini-4-hydrogen');
+    expect(
+      pool2.pickPreTurnFailover(1, 'gemini-4-hydrogen', {
+        sessionId: 's-pre-nofree',
+        activeSessions: [
+          { sessionId: 'a1', slot: 2, modelId: 'gemini-4-hydrogen' },
+          { sessionId: 'a2', slot: 2, modelId: 'gemini-4-hydrogen' },
+        ],
+      }),
+    ).toEqual({ kind: 'stay' });
+
+    // 槽 2 发生一次瞬时 /usage 报错（status === 'error'）：pickBalancedSlot 仍优先非 Free 槽 2 而非 Free 槽 3
+    clock2.now += 65_000; // 过疑似窗
+    failSlot2 = true;
+    await pool2.queryAccount(2, true);
+    expect(pool2.pickBalancedSlot({ sessionId: 'bal-err', modelId: 'gemini-4-hydrogen' })).toBe(2);
+
+    // 3) 冷 Trial Pro（仅 /usage 描述）vs 已确认目录 Ultra（槽 2）：
+    //    跑 gemini-4-neon 直接命中已确认 Ultra（绝不先撞未探 Trial Pro），跑 gemini-4-hydrogen 命中 Trial Pro（2 < 8）
+    const root3 = makeRoot();
+    seedCredentials(root3, 2);
+    seedCredentials(root3, 3);
+    seedState(root3, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+    const cli3 = join(root3, 'fake-cold-trial.cjs');
+    const script3 = `#!/usr/bin/env node
+const home = process.env.GEMINI_HOME || '';
+const isSlot2 = home.includes('slot-2');
+const isSlot3 = home.includes('slot-3');
+const paidGem = 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Gemini 3.8 Flash';
+const trialGem = 'Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash';
+const paid3p = 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5';
+const trial3p = 'Models within this group: Claude Sonnet 4.6, Claude Opus 4.6';
+const groups = (!isSlot2 && !isSlot3)
+  ? [
+      { name: 'Gemini Models', description: paidGem, buckets: [{ window: '5h', remaining_fraction: 0 }, { window: 'weekly', remaining_fraction: 0 }] },
+      { name: 'Claude and GPT models', description: paid3p, buckets: [{ window: '5h', remaining_fraction: 0 }, { window: 'weekly', remaining_fraction: 0 }] },
+    ]
+  : isSlot2
+    ? [
+        { name: 'Gemini Models', description: paidGem, buckets: [{ window: '5h', remaining_fraction: 0.9 }, { window: 'weekly', remaining_fraction: 0.9 }] },
+        { name: 'Claude and GPT models', description: paid3p, buckets: [{ window: '5h', remaining_fraction: 0.9 }, { window: 'weekly', remaining_fraction: 0.9 }] },
+      ]
+    : [
+        { name: 'Gemini Models', description: trialGem, buckets: [{ window: '5h', remaining_fraction: 0.9 }, { window: 'weekly', remaining_fraction: 0.9 }] },
+        { name: 'Claude and GPT models', description: trial3p, buckets: [{ window: '5h', remaining_fraction: 0.9 }, { window: 'weekly', remaining_fraction: 0.9 }] },
+      ];
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`;
+    writeFileSync(cli3, script3);
+    chmodSync(cli3, 0o755);
+    const clock3 = { now: 900_000 };
+    rememberAntigravityCatalog(
+      ['gemini-4-neon', 'gemini-4-carbon', 'gemini-4-hydrogen', 'gemini-3.8-flash', 'claude-opus-5-5', 'claude-sonnet-5-5'].map(
+        (slug) => ({ slug, efforts: ['high'] }),
+      ),
+      antigravityCatalogKeyForSlot(cli3, 2),
+      '1.5.18',
+      { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+    );
+    const pool3 = new AntigravityAccountPool({
+      rootDir: root3,
+      cliPath: cli3,
+      isolatedCredentialsSupported: true,
+      now: () => clock3.now,
+    });
+    pools.push(pool3);
+    await pool3.queryAll(true);
+    await expect(pool3.findFailover(1, 'gemini-4-neon')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    await expect(pool3.findFailover(1, 'claude-opus-5-5')).resolves.toEqual({ kind: 'switch', slot: 2 });
+    await expect(pool3.findFailover(1, 'gemini-4-hydrogen')).resolves.toEqual({ kind: 'switch', slot: 3 });
+
+    // 4) 全非 Free 槽过载时按 activeLoad 均衡（Ultra 3 路 vs Paid Pro 2 路 → 新请求分流到 Paid Pro，不无限堆爆 Ultra）
+    const root4 = makeRoot();
+    seedCredentials(root4, 2);
+    seedCredentials(root4, 3);
+    seedState(root4, { version: 1, activeSlot: 1, slots: [1, 2, 3], accounts: {} });
+    const cli4 = join(root4, 'fake-overload-balance.cjs');
+    const full = ['gemini-4-neon', 'gemini-4-hydrogen'].map((slug) => ({ slug, efforts: ['high'] }));
+    rememberAntigravityCatalog(full, antigravityCatalogKeyForSlot(cli4, 2), '1.5.18', { id: 'g1-pro-tier' });
+    rememberAntigravityCatalog(full, antigravityCatalogKeyForSlot(cli4, 3), '1.5.18', { id: 'g1-ultra-tier' });
+    const clock4 = { now: 950_000 };
+    const pool4 = new AntigravityAccountPool({
+      rootDir: root4,
+      cliPath: cli4,
+      isolatedCredentialsSupported: true,
+      now: () => clock4.now,
+      queryUsage: async (acc) =>
+        acc.slot === 1
+          ? quota([['gemini', '5h', 0, clock4.now + 600_000], ['gemini', 'weekly', 0, clock4.now + 900_000]], clock4.now)
+          : quota([
+              ['gemini', '5h', 0.9, clock4.now + 600_000],
+              ['gemini', 'weekly', 0.9, clock4.now + 900_000],
+              ['thirdParty', '5h', 0.9, clock4.now + 600_000],
+              ['thirdParty', 'weekly', 0.9, clock4.now + 900_000],
+            ], clock4.now),
+    });
+    pools.push(pool4);
+    await pool4.queryAll(true);
+    const overPicked = pool4.pickBalancedSlot({
+      sessionId: 's-over-balance',
+      modelId: 'gemini-4-neon',
+      activeSessions: [
+        { sessionId: 'u1', slot: 3, modelId: 'gemini-4-neon' },
+        { sessionId: 'u2', slot: 3, modelId: 'gemini-4-neon' },
+        { sessionId: 'u3', slot: 3, modelId: 'gemini-4-neon' },
+        { sessionId: 'p1', slot: 2, modelId: 'gemini-4-neon' },
+        { sessionId: 'p2', slot: 2, modelId: 'gemini-4-neon' },
+      ],
+    });
+    expect(overPicked).toBe(2);
   });
 });

@@ -129,6 +129,7 @@ export class WebBrowserService {
     cfg: () => this.cfg(),
     ensureDebugger: (g, tab) => this.ensureDebugger(g, tab),
     ensureCapture: (g, tab) => this.ensureCapture(g, tab),
+    effectiveViewportSize: (g, tab) => this.effectiveViewportSize(g, tab),
     focusMainWindow: () => this.focusMainWindow(),
     pushState: (g) => this.pushState(g),
     send: (channel, payload) => this.send(channel, payload),
@@ -334,6 +335,7 @@ export class WebBrowserService {
       errorText: tab.errorText,
       certError: tab.certError,
       annotating: tab.annotating,
+      annotationCount: g.annotations?.length ?? 0,
       recording: { active: tab.recording, paused: tab.recordPaused, stepCount: tab.recordSteps.length },
       consoleErrorCount: currentDocumentErrorTexts(tab.consoleErrorEntries, tab.consoleErrors, tab.debugDocumentSeq).length,
       netErrorCount: currentDocumentErrorTexts(tab.netErrorEntries, tab.netErrors, tab.debugDocumentSeq).length,
@@ -405,6 +407,7 @@ export class WebBrowserService {
 
   private pushOff(sessionId: string): void {
     this.send(IPC.webEvent, { ...WEB_VIEW_OFF, sessionId });
+    this.send(IPC.webAnnotationsSync, { sessionId, items: [] });
     this.agentTargetsNotify?.(); // 组销毁 → 桥侧摘目标
   }
 
@@ -421,6 +424,7 @@ export class WebBrowserService {
       popupOverlayOpen: false,
       popupGuests: new Set(),
       permDecisions: new Map(),
+      annotations: [],
     };
     this.groups.set(sessionId, g);
     this.newTab(g, url, manualInput);
@@ -507,6 +511,7 @@ export class WebBrowserService {
       ensureDebugger: (g, tab) => this.ensureDebugger(g, tab),
       captureFlags: (tab) => this.captureFlags(tab),
       applyRecordState: (g, tab) => this.annotator.applyRecordState(g, tab, {}),
+      syncAnnotationListToTab: (g, tab) => this.annotator.syncAnnotationListToTab(g, tab),
       evalInLayer: (g, tab, expr) => this.annotator.evalInLayer(g, tab, expr),
       resolveDomPick: (tab, result) => this.resolveDomPick(tab, result),
       sweepRecordCrops: (tab) => this.sweepRecordCrops(tab),
@@ -684,6 +689,7 @@ export class WebBrowserService {
       if (tab.id === g.activeTabId) this.applyViewport(g);
       this.bridge.reapplyTabAgentViewport(g, tab);
       if (tab.annotating) void this.annotator.rearmAnnotation(g, tab);
+      if (tab.id === g.activeTabId && g.annotations?.length) void this.annotator.syncAnnotationListToTab(g, tab);
       if (tab.recording && tab.id === g.activeTabId) void this.annotator.applyRecordState(g, tab, {});
     });
     wc.on('did-start-navigation', (details, _url, isInPlace, isMainFrame) => {
@@ -1091,6 +1097,7 @@ export class WebBrowserService {
       applyWindowTheme(popup, { mode }, POPUP_TABSTRIP_H);
       popup.webContents.send(IPC.webTheme, mode);
     }
+    this.annotator.syncThemeToAll(mode);
   }
 
   /**
@@ -1337,6 +1344,20 @@ export class WebBrowserService {
       viewPosition: { x: 0, y: 0 },
       scale: 1,
     });
+  }
+
+  /** 当前生效的视口 DIP 尺寸（Agent 钉死视口与固定预设模拟均按对应模拟尺寸返回，避免裁图错位）。 */
+  private effectiveViewportSize(g: WebGroup, tab: WebTab): { width: number; height: number } | null {
+    const view = tab.view;
+    if (!view) return null;
+    const b = view.getBounds();
+    if (b.width <= 0 || b.height <= 0) return null;
+    if (this.bridge.hasPinnedViewport(tab) && tab.agentViewport) {
+      return { width: tab.agentViewport.width, height: tab.agentViewport.height };
+    }
+    const spec = WEB_VIEWPORT_PRESETS.find((p) => p.id === g.viewportPreset);
+    if (!spec) return { width: b.width, height: b.height };
+    return { width: Math.min(b.width, spec.width), height: Math.min(b.height, spec.height) };
   }
 
   // ---------- DevTools / 查找 ----------
@@ -1734,6 +1755,11 @@ export class WebBrowserService {
   localStorageEntries(sessionId: string): ReturnType<WebAnnotationRecorder['localStorageEntries']> { return this.annotator.localStorageEntries(sessionId); }
   domPick(sessionId: string): ReturnType<WebAnnotationRecorder['domPick']> { return this.annotator.domPick(sessionId); }
   annotate(sessionId: string, active: boolean): Promise<void> { return this.annotator.annotate(sessionId, active); }
+  annotationsSnapshot(sessionId: string): ReturnType<WebAnnotationRecorder['annotationsSnapshot']> { return this.annotator.annotationsSnapshot(sessionId); }
+  annotationUpdate(sessionId: string, annotationId: string, instruction: string): void { this.annotator.annotationUpdate(sessionId, annotationId, instruction); }
+  annotationRemove(sessionId: string, annotationId: string): void { this.annotator.annotationRemove(sessionId, annotationId); }
+  annotationClear(sessionId: string, ids?: string[]): void { this.annotator.annotationClear(sessionId, ids); }
+  annotateListToggle(sessionId: string): Promise<void> { return this.annotator.annotateListToggle(sessionId); }
   setRecord(sessionId: string, active: boolean, pause?: boolean): Promise<void> { return this.annotator.setRecord(sessionId, active, pause); }
   recordSnapshot(sessionId: string): WebRecordingSnapshot { return this.annotator.recordSnapshot(sessionId); }
   recordClear(sessionId: string, keepCrops = false): Promise<void> { return this.annotator.recordClear(sessionId, keepCrops); }

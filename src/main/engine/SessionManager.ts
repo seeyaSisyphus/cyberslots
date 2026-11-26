@@ -49,7 +49,7 @@ import type {
 import type { AntigravityAccountSlotId } from '@shared/antigravity';
 import type { SessionFamilyNode } from '@shared/sessionFamily';
 import { sessionPolicyFor, type SessionPolicy } from '@shared/sessionPolicy';
-import { type RaceGroup } from '@shared/race';
+import { type RaceBuilderChangeSummary, type RaceBuilderRevertResult, type RaceGroup } from '@shared/race';
 import type {
   CancelSessionResult,
   SearchHit,
@@ -1622,6 +1622,21 @@ export class SessionManager implements SessionPort {
   /** 把赛马 Builder 会话挂到主对话的变更台账（同 cwd 才挂接；幂等）。 */
   linkChanges(hostSessionId: string, builderSessionId: string): void {
     this.lifecycleOpsCoordinator.linkChanges(hostSessionId, builderSessionId);
+  }
+
+  /** 同步汇总多任赛马执行者会话的待处理改动摘要（供换执行者 UI 判定，零 git spawn）。 */
+  sessionTouchedSummary(sessionIds: readonly string[], cwd: string): RaceBuilderChangeSummary | undefined {
+    const refusedReason = cwd ? this.shadowGuard.refusalForCwd(cwd)?.reason : undefined;
+    return this.lifecycleOpsCoordinator.sessionTouchedSummary(sessionIds, cwd, refusedReason);
+  }
+
+  /** 倒序干净回退多任赛马执行者改动，并将反悔快照托管给宿主会话。 */
+  revertBuilderSessions(
+    hostSessionId: string | undefined,
+    sessionIds: readonly string[],
+    root: string,
+  ): Promise<RaceBuilderRevertResult> {
+    return this.lifecycleOpsCoordinator.revertBuilderSessions(hostSessionId, sessionIds, root);
   }
 
   /** XAgent shared 子会话删除前吸纳台账。 */

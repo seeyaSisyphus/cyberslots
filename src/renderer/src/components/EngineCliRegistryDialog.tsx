@@ -12,7 +12,7 @@
  * - 校验逻辑复用 `@shared/engineDefaults` 单一真源 `sanitizeEngineUpdateRegistry`。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { Globe, X } from 'lucide-react';
 
 import { sanitizeEngineUpdateRegistry } from '@shared/engineDefaults';
@@ -99,11 +99,27 @@ export function EngineCliRegistryDialog({
 
   const draftClean = sanitizeEngineUpdateRegistry(draft);
   const draftIsEmpty = draft.trim() === '';
+  const activeUrl = savedRegistry || detectedRegistry || '';
   const activeSummary = savedRegistry
     ? t('cliRegistryCurrentCustom', { url: savedRegistry })
     : detectedRegistry
       ? t('cliRegistryCurrentDefault', { url: detectedRegistry })
       : t('cliRegistryCurrentDefaultPlain');
+
+  // 仅对 URL 片段施加 font-mono，中文/英文说明与左侧标签同用 font-sans 并按基线对齐，
+  // 避免 monospace 的 CJK 回退字体基线偏移导致「当前生效」与右侧文字错位。
+  const renderActiveSummary = (): ReactNode => {
+    if (!activeUrl) return activeSummary;
+    const idx = activeSummary.indexOf(activeUrl);
+    if (idx === -1) return activeSummary;
+    return (
+      <>
+        {activeSummary.slice(0, idx)}
+        <span className="font-mono">{activeUrl}</span>
+        {activeSummary.slice(idx + activeUrl.length)}
+      </>
+    );
+  };
 
   return (
     <DialogFrame
@@ -133,9 +149,9 @@ export function EngineCliRegistryDialog({
 
       <p className="mb-3 text-[11.5px] leading-5 text-ink-soft">{t('cliUpdateRegistryHint')}</p>
 
-      <div className="mb-3 flex items-start gap-2 rounded-xl border border-line bg-bg-panel px-3 py-2 text-[11px] leading-4">
+      <div className="mb-3 flex items-baseline gap-2 rounded-xl border border-line bg-bg-panel px-3 py-2 text-[11px] leading-4">
         <span className="shrink-0 text-ink-faint">{t('cliRegistryCurrentLabel')}</span>
-        <span className="min-w-0 flex-1 break-all font-mono text-ink">{activeSummary}</span>
+        <span className="min-w-0 flex-1 break-all text-ink">{renderActiveSummary()}</span>
       </div>
 
       <label className="mb-1.5 block text-[11.5px] font-medium text-ink" htmlFor="engine-cli-registry-input">

@@ -69,8 +69,10 @@ function harness(opts: {
     // 这些是 fallback 路径（或旧实现）会直接调用的方法：注入生效时不得被触碰。
     setArchived: vi.fn(),
     delete: vi.fn(async () => undefined),
+    setMode: vi.fn(async (_id: string, mode: string) => mode),
   };
   const viewModels = vi.fn(() => opts.raceModels ?? []);
+  const pushRuntimeFor = vi.fn();
   const rpc = new RpcHandler({
     settings: { get: () => ({ language: 'zh' }) },
     sessions,
@@ -78,7 +80,7 @@ function harness(opts: {
     cron: {},
     registry: {},
     tracker: {},
-    service: { push: vi.fn() },
+    service: { push: vi.fn(), pushRuntimeFor },
     webPush: {},
     race: opts.raceModels ? { viewModels } : undefined,
     application,
@@ -86,7 +88,7 @@ function harness(opts: {
   if (opts.remoteCompacting) {
     (rpc as unknown as { compactingSessions: Set<string> }).compactingSessions.add('s1');
   }
-  return { rpc, lifecycle, sessions, viewModels };
+  return { rpc, lifecycle, sessions, viewModels, pushRuntimeFor };
 }
 
 const raceOf = (
@@ -209,5 +211,24 @@ describe('sidechat.close — 级联共用应用服务', () => {
   it('级联异常如实上抛，不冒报成功', async () => {
     const { rpc } = harness({ sessions: [meta({ sidechat: true })], deleteError: new Error('sidechat delete failed') });
     await expect(rpc.handle('sidechat.close', { sessionId: 's1' }, ctx)).rejects.toThrow('sidechat delete failed');
+  });
+});
+
+describe('session.setMode — 放行 sidechat 分支、拒绝归档与赛马', () => {
+  it('sidechat 分支允许切换权限并推送 runtime', async () => {
+    const { rpc, sessions, pushRuntimeFor } = harness({ sessions: [meta({ sidechat: true })] });
+    await expect(rpc.handle('session.setMode', { sessionId: 's1', mode: 'auto' }, ctx)).resolves.toEqual({ mode: 'auto' });
+    expect(sessions.setMode).toHaveBeenCalledWith('s1', 'auto');
+    expect(pushRuntimeFor).toHaveBeenCalledWith('s1');
+  });
+
+  it('归档或赛马角色会话仍被 4004 拦截', async () => {
+    const archived = harness({ sessions: [meta({ archived: true })] });
+    await expect(archived.rpc.handle('session.setMode', { sessionId: 's1', mode: 'auto' }, ctx)).rejects.toMatchObject({ code: 4004 });
+    expect(archived.sessions.setMode).not.toHaveBeenCalled();
+
+    const race = harness({ sessions: [meta({ raceId: 'r1' })] });
+    await expect(race.rpc.handle('session.setMode', { sessionId: 's1', mode: 'auto' }, ctx)).rejects.toMatchObject({ code: 4004 });
+    expect(race.sessions.setMode).not.toHaveBeenCalled();
   });
 });

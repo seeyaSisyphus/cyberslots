@@ -11,9 +11,10 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "text.delta",
     "permission.request",
     "permission.resolved",
+    "thinking.delta",
+    "text.delta",
     "turn.ended"
   ],
   "events": [
@@ -38,11 +39,6 @@
       "toolName": "AskUserQuestion",
       "turnId": 1,
       "type": "tool.upsert"
-    },
-    {
-      "text": "<text:length=41>",
-      "turnId": 1,
-      "type": "text.delta"
     },
     {
       "status": "in_progress",
@@ -98,6 +94,11 @@
       "type": "tool.upsert"
     },
     {
+      "text": "<text:length=53>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
       "text": "<text:length=14>",
       "turnId": 1,
       "type": "text.delta"
@@ -109,12 +110,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 22528,
+        "cachedInputTokens": 21120,
         "contextMax": 1048576,
-        "contextUsed": 21295,
-        "inputTokens": 42401,
-        "outputTokens": 149,
-        "totalTokens": 42550
+        "contextUsed": 19967,
+        "inputTokens": 39724,
+        "outputTokens": 154,
+        "totalTokens": 39878
       }
     },
     {
@@ -129,12 +130,6 @@
       "text": "<text:length=84>",
       "toolKind": "other",
       "toolName": "AskUserQuestion",
-      "turnId": 1
-    },
-    {
-      "kind": "text",
-      "streaming": false,
-      "text": "<text:length=41>",
       "turnId": 1
     },
     {
@@ -182,12 +177,6 @@
       "turnId": 1
     },
     {
-      "kind": "text",
-      "streaming": false,
-      "text": "<text:length=41>",
-      "turnId": 1
-    },
-    {
       "answeredOptionId": "opt_0_0",
       "kind": "ask_user",
       "multiSelect": false,
@@ -207,6 +196,12 @@
         "opt_1_1",
         "skip"
       ],
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=53>",
       "turnId": 1
     },
     {
@@ -252,8 +247,8 @@
     },
     "recorded": {
       "items": {
-        "assistant_message": 4,
-        "reasoning": 2,
+        "assistant_message": 2,
+        "reasoning": 3,
         "tool_call": 2,
         "user_message": 1
       },
@@ -262,8 +257,8 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 115,
-        "item.ended": 6,
+        "item.delta": 119,
+        "item.ended": 5,
         "item.started": 3,
         "item.updated": 3,
         "session": 5,
@@ -278,8 +273,8 @@
     },
     "replayed": {
       "items": {
-        "assistant_message": 4,
-        "reasoning": 2,
+        "assistant_message": 2,
+        "reasoning": 3,
         "tool_call": 2,
         "user_message": 1
       },
@@ -288,7 +283,7 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.ended": 6,
+        "item.ended": 5,
         "item.started": 3,
         "item.updated": 3,
         "session": 5,

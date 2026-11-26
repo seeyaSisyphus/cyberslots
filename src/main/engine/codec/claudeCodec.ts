@@ -50,7 +50,7 @@ import { join } from 'node:path';
 import type { UnifiedMessage } from '@shared/types';
 
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages } from './inlineImages';
-import { answeredLabel, toolResultBody } from './nativeShared';
+import { answeredLabel, toolResultBody, userMessageTextWithSelections } from './nativeShared';
 // 子代理卡判据：**唯一实现在 `./subagentCard`**（原先 claude / codex 各持一份逐字相同的
 // 副本，注释里写着「两处必须逐字同源」—— 本轮把子代理接进 omp/opencode/dsh 后复用点
 // 变五处，故抽成共享件，五处一律从那里导入）。判据本身的论证（三条各命中什么、第三条
@@ -334,7 +334,8 @@ export function encodeClaudeTranscript(
     stats.imagesSkipped += skippedImages;
     const extras: string[] = [];
     if (plain.length) extras.push(`附件: ${plain.join(', ')}`);
-    const text = extras.length ? `${m.text}\n（${extras.join('；')}）` : m.text;
+    const baseText = userMessageTextWithSelections(m);
+    const text = extras.length ? `${baseText}\n（${extras.join('；')}）` : baseText;
     return { text, images };
   };
 

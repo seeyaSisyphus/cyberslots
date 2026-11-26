@@ -152,7 +152,10 @@ describe('Mobile XAgent UI & Offline Queue', () => {
       turnId: 1,
       text: 'Check this',
       createdAt: 1,
-      xagentDispatch: { version: 1, targets: [{ engine: 'codex' }] },
+      xagentDispatch: {
+        version: 1,
+        targets: [{ engine: 'antigravity', modelId: 'gemini-4-hydrogen', effort: 'xhigh' }],
+      },
     };
 
     await act(async () => {
@@ -167,7 +170,23 @@ describe('Mobile XAgent UI & Offline Queue', () => {
 
     expect(host.textContent).toContain('跨引擎子代理');
     expect(host.textContent).toContain('Codex');
-    expect(host.textContent).toContain('已请求跨引擎委派');
+    expect(host.textContent).toContain('已请求跨引擎委派 · Antigravity (gemini-4-hydrogen · xhigh)');
+
+    const flagRow = [...host.querySelectorAll('div')].find(
+      (d) => d.textContent?.includes('已请求跨引擎委派') && d.className.includes('justify-end'),
+    );
+    expect(flagRow).toBeTruthy();
+    expect(flagRow!.className).toContain('flex-nowrap');
+    expect(flagRow!.className).toContain('max-w-full');
+    expect(flagRow!.className).not.toContain('flex-wrap');
+    // 跨引擎委派徽标挂在气泡 max-w-[85%] 之外，不被气泡 85% 宽度挤压换行，也不撑宽短气泡
+    expect(flagRow!.closest('.max-w-\\[85\\%\\]')).toBeNull();
+    const flagText = [...flagRow!.querySelectorAll('span')].find((s) =>
+      s.textContent === '已请求跨引擎委派 · Antigravity (gemini-4-hydrogen · xhigh)' && !s.querySelector('svg'),
+    );
+    expect(flagText?.className).toContain('truncate');
+    expect(flagText?.className).toContain('whitespace-nowrap');
+
     const quickBtn = host.querySelector<HTMLButtonElement>('button[aria-label="跨引擎子代理"]');
     expect(quickBtn).toBeTruthy();
     await act(async () => {

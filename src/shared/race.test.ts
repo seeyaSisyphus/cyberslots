@@ -7,7 +7,36 @@ import { describe, expect, it } from 'vitest';
 
 import type { EngineId } from './types';
 import type { RaceRoleConfig } from './race';
-import { allTuneableRoles, formatRaceStatsCost, isWorkStage, raceAwaitingDecision, raceOutcome, raceResumeDirectly, raceTerminalNeedsAttention, readOnlyMode, resolveRaceStats, resolveRoleMode, roleStageAccumulatedMs, stageAccumulatedMs, tuneableRolesForStage, tuneRolePhase } from './race';
+import {
+  allTuneableRoles,
+  availableDesignateStrategies,
+  clampRaceInterventionMode,
+  defaultRaceInterventionMode,
+  formatRaceStatsCost,
+  isDesignateStrategyValid,
+  isWorkStage,
+  normalizeDesignateStrategy,
+  normalizeRaceCwd,
+  raceAwaitingDecision,
+  raceCwdGroupId,
+  raceHasPendingRevision,
+  raceInterventionModes,
+  raceOutcome,
+  raceResumeDirectly,
+  raceTerminalNeedsAttention,
+  raceWaitingForUser,
+  readOnlyMode,
+  resolveRaceStats,
+  resolveRoleMode,
+  roleStageAccumulatedMs,
+  sameCwdActiveRaces,
+  sameCwdWriteConflicts,
+  stageAccumulatedMs,
+  strategyTargetRacer,
+  tuneableRolesForStage,
+  tuneRolePhase,
+  validateDesignateStrategy,
+} from './race';
 
 function cfg(engine: RaceRoleConfig['engine'], extra?: Partial<RaceRoleConfig>): RaceRoleConfig {
   return { engine, modelId: 'm', ...extra };
@@ -451,5 +480,147 @@ describe('roleStageAccumulatedMs & resolveRaceStats', () => {
     expect(mixed!.costPartial).toBe(true);
     expect(formatRaceStatsCost(mixed!.total.costUsd, mixed!.costPartial, 'usd', 7.2)).toBe('≥$1.00');
     expect(formatRaceStatsCost(0.0001, true, 'usd', 7.2)).toBe('≥<$0.01');
+  });
+
+  it('strategyTargetRacer：映射 adoptX / preferX 与旧字段，未知或空值返回 null', () => {
+    expect(strategyTargetRacer('adoptA')).toBe('racerA');
+    expect(strategyTargetRacer('preferA')).toBe('racerA');
+    expect(strategyTargetRacer('aOverB')).toBe('racerA');
+    expect(strategyTargetRacer('adoptB')).toBe('racerB');
+    expect(strategyTargetRacer('preferB')).toBe('racerB');
+    expect(strategyTargetRacer('bOverA')).toBe('racerB');
+    expect(strategyTargetRacer('adoptC')).toBe('racerC');
+    expect(strategyTargetRacer('preferC')).toBe('racerC');
+    expect(strategyTargetRacer(undefined)).toBeNull();
+    expect(strategyTargetRacer('unknown')).toBeNull();
+  });
+
+  it('raceInterventionModes / defaultRaceInterventionMode / clampRaceInterventionMode：全引擎开放 interrupt 档', () => {
+    expect(raceInterventionModes(true)).toEqual(['steer', 'after_turn', 'interrupt']);
+    expect(raceInterventionModes(false)).toEqual(['after_turn', 'interrupt']);
+    expect(defaultRaceInterventionMode(true)).toBe('steer');
+    expect(defaultRaceInterventionMode(false)).toBe('after_turn');
+
+    expect(clampRaceInterventionMode('steer', true)).toBe('steer');
+    expect(clampRaceInterventionMode('interrupt', true)).toBe('interrupt');
+    expect(clampRaceInterventionMode(undefined, true)).toBe('steer');
+
+    expect(clampRaceInterventionMode('steer', false)).toBe('after_turn');
+    expect(clampRaceInterventionMode('after_turn', false)).toBe('after_turn');
+    expect(clampRaceInterventionMode('interrupt', false)).toBe('interrupt');
+    expect(clampRaceInterventionMode(undefined, false)).toBe('after_turn');
+  });
+
+  it('P0-3：raceCwdGroupId 无路径哈希与 sameCwdActiveRaces / sameCwdWriteConflicts 跨端匹配', () => {
+    const idPosix = raceCwdGroupId('/repo/my-project/');
+    const idPosixPlain = raceCwdGroupId('/repo/my-project');
+    expect(idPosix).toBeDefined();
+    expect(idPosix).toBe(idPosixPlain);
+    expect(idPosix).not.toContain('my-project');
+
+    const idWin1 = raceCwdGroupId('C:\\Repo\\Demo\\');
+    const idWin2 = raceCwdGroupId('c:/Repo/Demo');
+    const idWin3 = raceCwdGroupId('\\\\?\\C:\\repo\\demo\\');
+    expect(idWin1).toBe(idWin2);
+    expect(idWin1).toBe(idWin3);
+    expect(normalizeRaceCwd('\\\\Server\\Share\\Proj\\')).toBe('//server/share/proj');
+    expect(normalizeRaceCwd('//server/share/proj')).toBe('//server/share/proj');
+    expect(normalizeRaceCwd('/Repo/Demo')).not.toBe(normalizeRaceCwd('/repo/demo'));
+
+    const races = [
+      { id: 'r-remote', stage: 'planning' as const, cwdGroupId: idPosix, interrupted: false },
+      { id: 'r-local', stage: 'building' as const, cwd: '/repo/my-project', interrupted: false },
+      { id: 'r-done', stage: 'done' as const, cwdGroupId: idPosix },
+      { id: 'r-other', stage: 'building' as const, cwdGroupId: raceCwdGroupId('/repo/other') },
+    ];
+    expect(sameCwdActiveRaces(races, '/repo/my-project').map((r) => r.id)).toEqual(['r-remote', 'r-local']);
+    expect(sameCwdActiveRaces(races, { cwdGroupId: idPosix }, 'r-remote').map((r) => r.id)).toEqual(['r-local']);
+    expect(sameCwdWriteConflicts(races, { cwdGroupId: idPosix }).map((r) => r.id)).toEqual(['r-local']);
+  });
+
+  it('P0-4：raceResumeDirectly 在 revertingBuilder 期间返回 false', () => {
+    expect(raceResumeDirectly({ stage: 'repairing', interrupted: true })).toBe(true);
+    expect(raceResumeDirectly({ stage: 'repairing', interrupted: true, revertingBuilder: true })).toBe(false);
+  });
+
+  it('P1-3：availableDesignateStrategies / normalizeDesignateStrategy / validateDesignateStrategy 校验与收敛', () => {
+    expect(availableDesignateStrategies(false)).toEqual(['adoptA', 'adoptB', 'preferA', 'preferB']);
+    expect(isDesignateStrategyValid('adoptC', { hasRacerC: false })).toBe(false);
+    expect(isDesignateStrategyValid('adoptA', { hasRacerC: true, eliminated: ['racerA'] })).toBe(false);
+    expect(isDesignateStrategyValid('preferC', { hasRacerC: true, eliminated: ['racerA'] })).toBe(true);
+    expect(
+      isDesignateStrategyValid('preferC', {
+        roles: { racerA: {}, racerB: {}, racerC: {} },
+        eliminated: ['racerA'],
+      }),
+    ).toBe(true);
+
+    expect(normalizeDesignateStrategy('adoptC', { hasRacerC: false })).toBe('adoptA');
+    expect(normalizeDesignateStrategy('adoptA', { hasRacerC: true, eliminated: ['racerA'], fallback: 'preferC' })).toBe(
+      'preferC',
+    );
+
+    expect(validateDesignateStrategy('designate', undefined, { hasRacerC: true })).toEqual({
+      ok: false,
+      reason: 'missing_strategy',
+    });
+    expect(validateDesignateStrategy('designate', 'bogus', { hasRacerC: true })).toEqual({
+      ok: false,
+      reason: 'invalid_strategy',
+    });
+    expect(validateDesignateStrategy('designate', 'adoptC', { hasRacerC: false })).toEqual({
+      ok: false,
+      reason: 'racer_inactive',
+    });
+    expect(validateDesignateStrategy('designate', 'adoptB', { hasRacerC: true, eliminated: ['racerB'] })).toEqual({
+      ok: false,
+      reason: 'racer_inactive',
+    });
+    expect(validateDesignateStrategy('designate', 'preferB', { hasRacerC: true, eliminated: ['racerA'] })).toEqual({
+      ok: true,
+      strategy: 'preferB',
+    });
+    expect(validateDesignateStrategy('suggest', 'bogus', { hasRacerC: false })).toEqual({
+      ok: true,
+      strategy: undefined,
+    });
+  });
+
+  it('R8 P1-2 & P2-4：raceHasPendingRevision 优先读显式 revisionPending，兼容旧数据推导且对 finalPlanVersion=0 空批注不误判', () => {
+    expect(raceHasPendingRevision({ finalPlan: '# p', annotations: [], finalPlanVersion: 0 })).toBe(false);
+    expect(raceHasPendingRevision({ finalPlan: '# p', annotations: ['a'], finalPlanVersion: 1 })).toBe(true);
+    expect(raceHasPendingRevision({ finalPlan: '# p', annotations: ['a'], finalPlanVersion: 2 })).toBe(false);
+    expect(raceHasPendingRevision({ finalPlan: '# p', annotations: ['a', 'b'], finalPlanVersion: 2, revisionPending: false })).toBe(false);
+    expect(raceHasPendingRevision({ finalPlan: '# p', annotations: ['a'], finalPlanVersion: 2, revisionPending: true })).toBe(true);
+    expect(raceHasPendingRevision({ finalPlan: undefined, annotations: ['a'], finalPlanVersion: 1, revisionPending: true })).toBe(false);
+    expect(
+      raceWaitingForUser({
+        stage: 'judging',
+        adopt: { strategy: 'adoptA' },
+        finalPlan: '# p',
+        annotations: [],
+        finalPlanVersion: 0,
+      }),
+    ).toBe(true);
+    expect(
+      raceWaitingForUser({
+        stage: 'judging',
+        adopt: { strategy: 'adoptA' },
+        finalPlan: '# p',
+        annotations: ['a', 'b'],
+        finalPlanVersion: 2,
+        revisionPending: false,
+      }),
+    ).toBe(true);
+    expect(
+      raceWaitingForUser({
+        stage: 'judging',
+        adopt: { strategy: 'adoptA' },
+        finalPlan: '# p',
+        annotations: ['a'],
+        finalPlanVersion: 2,
+        revisionPending: true,
+      }),
+    ).toBe(false);
   });
 });

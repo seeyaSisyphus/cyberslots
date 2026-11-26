@@ -189,32 +189,36 @@ describe('readMobileComposerLayout / 旧宿主', () => {
 });
 
 describe('默认档案与菜单归属', () => {
-  it('默认 width 下 voice 内联，其余 menu；模型/思考/上下文不被退避', async () => {
+  it('默认 Option B 下全动作进 menu、voiceCapable 随 sttEnabled 显隐；模型/思考/上下文不被退避', async () => {
     const h = await mount();
     const r = h.result();
     expect(r.cardWidth).toBe(MOBILE_DEFAULT_CARD_WIDTH);
     expect(r.mobileActiveShortcuts).toBe(true);
-    for (const id of ['plan', 'permission', 'tower', 'race', 'xagent', 'goal', 'files', 'photos', 'swarm'] as const) {
+    expect(r.voiceCapable).toBe(true);
+    for (const id of ['photos', 'files', 'plan', 'permission', 'tower', 'race', 'xagent', 'goal', 'swarm'] as const) {
       expect(r.hide[id]).toBe(true);
     }
-    expect(r.hide.voice).toBe(false);
     expect(r.hide.expand).toBe(true);
     expect(r.hideEffort).toBe(false);
     expect(r.hideContextRing).toBe(false);
     expect(r.menuActions).toEqual([
-      'race',
-      'xagent',
-      'files',
       'photos',
+      'files',
       'expand',
       'permission',
       'plan',
       'goal',
       'tower',
+      'race',
+      'xagent',
     ]);
     expect(r.menuActive).toBe(false);
     expect(r.expandVisible).toBe(false);
     await h.unmount();
+
+    const voiceOff = await mount({ sttEnabled: false });
+    expect(voiceOff.result().voiceCapable).toBe(false);
+    await voiceOff.unmount();
   });
 
   it('Kimi KAP（capabilities.swarm）与 Antigravity 都支持 Swarm 且默认进菜单', async () => {
@@ -241,22 +245,47 @@ describe('默认档案与菜单归属', () => {
     await agy.unmount();
   });
 
-  it('激活 plan/goal/xagent 时走 activeShortcut 内联，菜单双入口保留；关闭开关后回到 menu', async () => {
-    const h = await mount({ isPlan: true, goalMode: true, xagentActive: true });
+  it('激活 6 种模式（plan/goal/swarm/tower/race/xagent）均走 activeShortcut 内联并保留菜单；关闭开关后回到 menu', async () => {
+    const h = await mount(
+      {
+        isPlan: true,
+        goalMode: true,
+        swarmMode: true,
+        towerActive: true,
+        raceActive: true,
+        xagentActive: true,
+        runtime: runtime({
+          capabilities: { goal: true, steer: true, fork: true, compact: true, tower: true, swarm: true },
+          swarm: true,
+        }),
+      },
+      { width: 600 },
+    );
     let r = h.result();
-    expect(r.hide.plan).toBe(false);
-    expect(r.hide.goal).toBe(false);
-    expect(r.hide.xagent).toBe(false);
-    for (const id of ['plan', 'goal', 'xagent'] as const) expect(r.menuActions).toContain(id);
+    for (const id of ['plan', 'goal', 'swarm', 'tower', 'race', 'xagent'] as const) {
+      expect(r.hide[id]).toBe(false);
+      expect(r.menuActions).toContain(id);
+    }
     expect(r.menuActive).toBe(true);
     await h.unmount();
 
     const off = await mount(
-      { isPlan: true, goalMode: true, xagentActive: true },
-      { layout: { mobileActiveShortcuts: false } },
+      {
+        isPlan: true,
+        goalMode: true,
+        swarmMode: true,
+        towerActive: true,
+        raceActive: true,
+        xagentActive: true,
+        runtime: runtime({
+          capabilities: { goal: true, steer: true, fork: true, compact: true, tower: true, swarm: true },
+          swarm: true,
+        }),
+      },
+      { layout: { mobileActiveShortcuts: false }, width: 600 },
     );
     r = off.result();
-    for (const id of ['plan', 'goal', 'xagent'] as const) {
+    for (const id of ['plan', 'goal', 'swarm', 'tower', 'race', 'xagent'] as const) {
       expect(r.hide[id]).toBe(true);
       expect(r.menuActions).toContain(id);
     }
@@ -300,21 +329,21 @@ describe('默认档案与菜单归属', () => {
   });
 });
 
-describe('placement 直显与能力过滤', () => {
-  it('inline 偏好不依赖 active 直显，菜单不重复', async () => {
+describe('Option B placement 约束与能力过滤', () => {
+  it('移动端忽略伪造 inline 偏好（非激活态一律归回 menu）', async () => {
     const layout: ComposerLayout = { mobile: { placements: { goal: 'inline', files: 'inline', photos: 'inline' } } };
     const h = await mount({}, { layout });
     const r = h.result();
-    expect(r.hide.goal).toBe(false);
-    expect(r.hide.files).toBe(false);
-    expect(r.hide.photos).toBe(false);
-    expect(r.menuActions).not.toContain('goal');
-    expect(r.menuActions).not.toContain('files');
-    expect(r.menuActions).not.toContain('photos');
+    expect(r.hide.goal).toBe(true);
+    expect(r.hide.files).toBe(true);
+    expect(r.hide.photos).toBe(true);
+    expect(r.menuActions).toContain('goal');
+    expect(r.menuActions).toContain('files');
+    expect(r.menuActions).toContain('photos');
     await h.unmount();
   });
 
-  it('能力不支持的动作不占内联也不进菜单', async () => {
+  it('能力不支持的动作不占内联也不进菜单；sttEnabled=false 时 voiceCapable=false', async () => {
     const h = await mount({
       planCapable: false,
       goalCapable: false,
@@ -324,29 +353,39 @@ describe('placement 直显与能力过滤', () => {
       runtime: runtime({ modes: { current: 'default', available: ['default'], planMode: false } }),
     });
     const r = h.result();
-    for (const id of ['plan', 'goal', 'xagent', 'tower', 'permission', 'voice'] as const) {
+    expect(r.voiceCapable).toBe(false);
+    for (const id of ['plan', 'goal', 'xagent', 'tower', 'permission'] as const) {
       expect(r.hide[id]).toBe(true);
       expect(r.menuActions).not.toContain(id);
     }
     await h.unmount();
   });
 
-  it('runtime.goal 存在时即使 goalCapable=false 也保留 Goal 菜单入口', async () => {
-    const h = await mount({
-      goalCapable: false,
-      runtime: runtime({
-        goal: { objective: 'ship', status: 'active', tokensUsed: 10, timeUsedSeconds: 5 },
-      }),
+  it('runtime.goal 存在时即使 goalCapable=false 也保留 Goal 菜单入口并点亮激活态', async () => {
+    const rtGoal = runtime({
+      goal: { objective: 'ship', status: 'active', tokensUsed: 10, timeUsedSeconds: 5 },
     });
+    const h = await mount({ goalCapable: false, runtime: rtGoal });
     const r = h.result();
-    expect(r.hide.goal).toBe(true);
+    expect(r.active.goal).toBe(true);
+    expect(r.hide.goal).toBe(false);
     expect(r.menuActions).toContain('goal');
     await h.unmount();
+
+    const hidden = await mount(
+      { goalCapable: false, runtime: rtGoal },
+      { layout: { mobileActiveShortcuts: false } },
+    );
+    expect(hidden.result().active.goal).toBe(true);
+    expect(hidden.result().hide.goal).toBe(true);
+    expect(hidden.result().menuActions).toContain('goal');
+    expect(hidden.result().menuActive).toBe(true);
+    await hidden.unmount();
   });
 });
 
-describe('expand 三态', () => {
-  it('auto：无长文只进菜单；长文内联且菜单仍保留', async () => {
+describe('expand Option B（auto / menu）', () => {
+  it('auto：无长文只进菜单；长文内联且菜单仍保留；展开后不误点亮加号；伪造 inline 退回 auto', async () => {
     const short = await mount();
     expect(short.result().expandVisible).toBe(false);
     expect(short.result().menuActions).toContain('expand');
@@ -357,26 +396,25 @@ describe('expand 三态', () => {
     expect(long.result().hide.expand).toBe(false);
     expect(long.result().menuActions).toContain('expand');
     await long.unmount();
+
+    const expandedAuto = await mount({ showExpandedInput: true });
+    expect(expandedAuto.result().expandVisible).toBe(true);
+    expect(expandedAuto.result().hide.expand).toBe(false);
+    expect(expandedAuto.result().active.expand).toBe(true);
+    expect(expandedAuto.result().menuActive).toBe(false);
+    await expandedAuto.unmount();
+
+    const legacyInline = await mount({}, { layout: { mobile: { placements: { expand: 'inline' } } } });
+    expect(legacyInline.result().expandVisible).toBe(false);
+    expect(legacyInline.result().menuActions).toContain('expand');
+    await legacyInline.unmount();
   });
 
-  it('inline：空间足够直显且菜单不重复；空间不足退回菜单', async () => {
-    const inline = await mount({}, { layout: { mobile: { placements: { expand: 'inline' } } } });
-    expect(inline.result().expandVisible).toBe(true);
-    expect(inline.result().menuActions).not.toContain('expand');
-    await inline.unmount();
-
-    const narrow = await mount(
-      {},
-      { layout: { mobile: { placements: { expand: 'inline' } } }, width: 200 },
-    );
-    expect(narrow.result().expandVisible).toBe(false);
-    expect(narrow.result().hide.expand).toBe(true);
-    expect(narrow.result().menuActions).toContain('expand');
-    await narrow.unmount();
-
+  it('menu：展开后仍只走菜单并点亮加号', async () => {
     const menu = await mount({}, { layout: { mobile: { placements: { expand: 'menu' } } } });
     expect(menu.result().expandVisible).toBe(false);
     expect(menu.result().menuActions).toContain('expand');
+    expect(menu.result().menuActive).toBe(false);
     await menu.unmount();
 
     const expanded = await mount(
@@ -384,12 +422,15 @@ describe('expand 三态', () => {
       { layout: { mobile: { placements: { expand: 'menu' } } } },
     );
     expect(expanded.result().expandVisible).toBe(false);
+    expect(expanded.result().hide.expand).toBe(true);
+    expect(expanded.result().active.expand).toBe(true);
     expect(expanded.result().menuActions).toContain('expand');
+    expect(expanded.result().menuActive).toBe(true);
     await expanded.unmount();
   });
 });
 
-describe('宽度回写与迟滞', () => {
+describe('宽度回写、语音占位与迟滞', () => {
   it('ResizeObserver 回写宽度：窄屏先收思考深度与上下文环', async () => {
     const h = await mount();
     expect(h.result().hideEffort).toBe(false);
@@ -401,18 +442,23 @@ describe('宽度回写与迟滞', () => {
     await h.unmount();
   });
 
-  it('inline 项被宽度收纳后进菜单；扩宽恢复需要越过 ±6px 迟滞', async () => {
-    const h = await mount({}, { layout: { mobile: { placements: { files: 'inline' } } }, width: 286 });
-    expect(h.result().hide.files).toBe(false);
-    await h.setWidth(271);
-    expect(h.result().hide.files).toBe(true);
-    expect(h.result().menuActions).toContain('files');
+  it('激活快捷入口与 voiceSlotPx 共享宽度预算；扩宽恢复需要越过 ±6px 迟滞', async () => {
+    const h = await mount({ isPlan: true, goalMode: true }, { width: 294 });
+    expect(h.result().hide.goal).toBe(false);
+    await h.setWidth(285);
+    expect(h.result().hide.goal).toBe(true);
+    expect(h.result().menuActions).toContain('goal');
 
-    // 回到刚好达到无迟滞阈值的宽度：仍保持隐藏（要求 274 + 6）。
-    await h.setWidth(278);
-    expect(h.result().hide.files).toBe(true);
-    await h.setWidth(282);
-    expect(h.result().hide.files).toBe(false);
+    // 未越过 292 + 6 迟滞阈值：保持收纳
+    await h.setWidth(295);
+    expect(h.result().hide.goal).toBe(true);
+    await h.setWidth(300);
+    expect(h.result().hide.goal).toBe(false);
     await h.unmount();
+
+    // 关闭语音输入后省出 voiceSlotPx(30px)，285px 下也能放得下 goal
+    const voiceOff = await mount({ isPlan: true, goalMode: true, sttEnabled: false }, { width: 285 });
+    expect(voiceOff.result().hide.goal).toBe(false);
+    await voiceOff.unmount();
   });
 });

@@ -40,6 +40,16 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   handle(IPC.webDevtoolsModeMenu, (_e, a: { sessionId: string }) => service.devtoolsModeMenu(a.sessionId));
   handle(IPC.webAnnotate, (_e, a: { sessionId: string; active: boolean }) =>
     service.annotate(a.sessionId, a.active));
+  handle(IPC.webAnnotationsSnapshot, (_e, a: { sessionId: string }) =>
+    service.annotationsSnapshot(a.sessionId));
+  handle(IPC.webAnnotationUpdate, (_e, a: { sessionId: string; annotationId: string; instruction: string }) =>
+    service.annotationUpdate(a.sessionId, a.annotationId, a.instruction));
+  handle(IPC.webAnnotationRemove, (_e, a: { sessionId: string; annotationId: string }) =>
+    service.annotationRemove(a.sessionId, a.annotationId));
+  handle(IPC.webAnnotationClear, (_e, a: { sessionId: string; ids?: string[] }) =>
+    service.annotationClear(a.sessionId, a.ids));
+  handle(IPC.webAnnotateListToggle, (_e, a: { sessionId: string }) =>
+    service.annotateListToggle(a.sessionId));
   handle(IPC.webRecord, (_e, a: { sessionId: string; active: boolean; pause?: boolean }) =>
     service.setRecord(a.sessionId, a.active, a.pause));
   handle(IPC.webRecordSnapshot, (_e, a: { sessionId: string }) => service.recordSnapshot(a.sessionId));

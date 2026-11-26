@@ -7,7 +7,7 @@
  * 工作目录取当前激活会话的 cwd（work 模式）；纯聊天会话则各角色走草稿目录。
  */
 
-import { Flag, Paperclip, X } from 'lucide-react';
+import { AlertTriangle, CopyPlus, Flag, Paperclip, X } from 'lucide-react';
 
 import { BrandSpinner } from '../brand';
 import { ImageThumb, Lightbox, draftLightboxSlots } from '../attachments';
@@ -16,8 +16,19 @@ import { RaceHorse } from '../RaceHorse';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import type { EngineId } from '@shared/types';
-import type { RaceAdoptStrategy, RacePreJudgeMode, RaceRole, RaceRoleConfigs } from '@shared/race';
-import { RACER_ROLES, RACE_ROLES } from '@shared/race';
+import type { RaceAdoptStrategy, RaceMaxRepairRounds, RacePreJudgeMode, RaceRole, RaceRoleConfigs } from '@shared/race';
+import {
+  DEFAULT_MAX_REPAIR_ROUNDS,
+  RACE_MAX_REPAIR_OPTIONS,
+  RACE_ROLES,
+  sameCwdActiveRaces,
+  sanitizeRaceMaxRepairRounds,
+} from '@shared/race';
+import {
+  availableDesignateStrategies,
+  isRaceHostConflictError,
+  normalizeDesignateStrategy,
+} from '@shared/raceM3Ui';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import {
@@ -68,6 +79,8 @@ const EMPTY_SEED_MESSAGES: readonly SeedSourceMessage[] = [];
 export default function RaceSetup(): JSX.Element | null {
   const t = useT();
   const open = useRaceStore((s) => s.setupOpen);
+  const cloneSource = useRaceStore((s) => s.setupCloneSource);
+  const races = useRaceStore((s) => s.races);
   const closeSetup = useRaceStore((s) => s.closeSetup);
   const startRace = useRaceStore((s) => s.startRace);
   const activeMeta = useChatStore((s) => s.sessions.find((m) => m.id === s.activeSessionId));
@@ -109,6 +122,7 @@ export default function RaceSetup(): JSX.Element | null {
   const [preJudgeMode, setPreJudgeMode] = useState<RacePreJudgeMode>('off');
   const [designateStrategy, setDesignateStrategy] = useState<RaceAdoptStrategy | undefined>(undefined);
   const [designateComment, setDesignateComment] = useState('');
+  const [maxRepairRounds, setMaxRepairRounds] = useState<RaceMaxRepairRounds>(DEFAULT_MAX_REPAIR_ROUNDS);
   const [starting, setStarting] = useState(false);
   // 任务附件（图片缩略图 + 文件胶囊）：粘贴/拖放/系统选文件三条链路，
   // 与 Composer 同款；发令时随双选手规划回合发给引擎。
@@ -140,13 +154,29 @@ export default function RaceSetup(): JSX.Element | null {
   // 补默认 effect 接管 → 引擎默认模型 + 最大思考档），C 开关也跟设置。
   useEffect(() => {
     if (!open) return;
-    setIncludeC(raceDefaults?.enableRacerC ?? false);
-    setPreJudgeMode(raceDefaults?.defaultPreJudgeMode ?? 'off');
-    setDesignateStrategy(raceDefaults?.defaultDesignateStrategy);
-    setDesignateComment('');
+    const nextIncludeC = cloneSource ? cloneSource.includeC : (raceDefaults?.enableRacerC ?? false);
+    const nextPreJudgeMode = cloneSource ? cloneSource.preJudgeMode : (raceDefaults?.defaultPreJudgeMode ?? 'off');
+    const rawStrategy = cloneSource ? cloneSource.designateStrategy : raceDefaults?.defaultDesignateStrategy;
+    const validStrategies = availableDesignateStrategies(nextIncludeC);
+    const nextStrategy =
+      rawStrategy && validStrategies.includes(rawStrategy)
+        ? rawStrategy
+        : rawStrategy || nextPreJudgeMode === 'designate'
+          ? normalizeDesignateStrategy(rawStrategy, { hasRacerC: nextIncludeC })
+          : undefined;
+    setIncludeC(nextIncludeC);
+    setPreJudgeMode(nextPreJudgeMode);
+    setDesignateStrategy(nextStrategy);
+    setDesignateComment(cloneSource?.designateComment ?? '');
+    setMaxRepairRounds(
+      cloneSource
+        ? sanitizeRaceMaxRepairRounds(cloneSource.maxRepairRounds)
+        : sanitizeRaceMaxRepairRounds(raceDefaults?.defaultMaxRepairRounds),
+    );
+    if (cloneSource) setPrompt('');
     // 每场赛马任务不同 —— 重开面板时清空上一场的附件草稿。
     clearAttachments();
-    const rs = raceDefaults?.roles ?? {};
+    const rs = cloneSource ? cloneSource.roles : (raceDefaults?.roles ?? {});
     setRoles(() => {
       const next = { ...DEFAULT_ROLES };
       for (const r of [...RACE_ROLES, 'preJudge'] as RaceRole[]) {
@@ -164,7 +194,7 @@ export default function RaceSetup(): JSX.Element | null {
       return next;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
+  }, [open, cloneSource]);
 
   // 目录到达后补默认：只填「尚未选择」的模型；思考档无效/为空时取最大档。
   useEffect(() => {
@@ -177,11 +207,15 @@ export default function RaceSetup(): JSX.Element | null {
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
 
   if (!mounted) return null;
-  const cwd = activeMeta?.chatMode === 'work' ? activeMeta.cwd : '';
+  const cwd = activeMeta?.chatMode === 'work' ? activeMeta.cwd : (cloneSource?.cwd ?? '');
+  const sameCwdRaces = sameCwdActiveRaces(Object.values(races), cwd);
   // 用户此前没有提问 → 不展示摘录选项（没有可带的东西）。
   const hasUserMessages = !!parentMessages?.some((m) => m.kind === 'user');
   // A/B 必选；C 可选（行内开关控制是否参赛）。
   const visibleRoles = RACE_ROLES.filter((r) => r !== 'racerC' || includeC);
+  const validDesignateStrategies = availableDesignateStrategies(includeC);
+  const convergedDesignateStrategy =
+    designateStrategy && validDesignateStrategies.includes(designateStrategy) ? designateStrategy : undefined;
 
   /** 共用行组件的字段变更入口：引擎/模型要连带重算默认模型与思考档。 */
   const onRowChange = (role: RaceRole, p: Partial<RaceRoleRowValue>): void =>
@@ -223,12 +257,18 @@ export default function RaceSetup(): JSX.Element | null {
         ? buildRaceContextRecipe(seedItems, withContext, seedMode)
         : undefined;
       const paths = attachments.map((a) => a.path);
-      await startRace(text, cwd, cfg, activeMeta?.id, seed || undefined, preJudgeMode, preJudgeMode === 'designate' ? designateStrategy : undefined, preJudgeMode === 'designate' ? designateComment || undefined : undefined, paths.length ? paths : undefined, contextRecipe);
+      await startRace(text, cwd, cfg, activeMeta?.id, seed || undefined, preJudgeMode, preJudgeMode === 'designate' ? convergedDesignateStrategy : undefined, preJudgeMode === 'designate' ? designateComment.trim() || undefined : undefined, paths.length ? paths : undefined, contextRecipe, maxRepairRounds);
       setPrompt('');
       clearAttachments();
     } catch (err) {
-      // 主进程拒绝（选择失效/快照不可用等）必须可见，不能只剩一次按钮闪烁。
-      showToast(err instanceof Error ? err.message : String(err));
+      // 主进程拒绝（选择失效/快照不可用/单宿主并发冲突等）必须可见，不能只剩一次按钮闪烁。
+      showToast(
+        isRaceHostConflictError(err)
+          ? t('raceHostActiveConflictToast')
+          : err instanceof Error
+            ? err.message
+            : String(err),
+      );
     } finally {
       setStarting(false);
     }
@@ -246,13 +286,14 @@ export default function RaceSetup(): JSX.Element | null {
         onClick={(e) => e.stopPropagation()}
         className={`flex max-h-[86vh] w-[720px] flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex shrink-0 items-center justify-between">
           <span className="flex items-center gap-2 text-sm font-semibold"><RaceHorse size={16} className="shrink-0" />{t('raceSetupTitle')}</span>
           <button onClick={closeSetup} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink">
             <X size={16} />
           </button>
         </div>
 
+        <div className="min-h-0 flex-1 overflow-y-auto pr-1">
         <OnboardingTipBanner
           storageKey="cyberslots:race-tip-dismissed"
           text={t('onboardingTipRace')}
@@ -299,11 +340,26 @@ export default function RaceSetup(): JSX.Element | null {
             onChange={(e) => setPrompt(e.target.value)}
             onPaste={onPaste}
             placeholder={t('raceSetupPromptPlaceholder')}
-            className="no-scrollbar mb-3 min-h-24 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
+            className="no-scrollbar mb-2 min-h-24 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2.5 text-[13px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
           />
+          {cloneSource && (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 px-0.5 text-[11px] text-ink-faint">
+              <span>{t('raceClonePrefillHint')}</span>
+              {cloneSource.prompt.trim() && prompt !== cloneSource.prompt && (
+                <button
+                  type="button"
+                  onClick={() => setPrompt(cloneSource.prompt)}
+                  className="inline-flex items-center gap-1 rounded-full border border-line bg-bg-panel px-2.5 py-0.5 text-[11px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  <CopyPlus size={11} />
+                  <span>{t('raceCloneFillLastPrompt')}</span>
+                </button>
+              )}
+            </div>
+          )}
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto">
+        <div>
           <RaceRoleColumns />
           <RaceRoleRows
             roles={visibleRoles}
@@ -318,7 +374,19 @@ export default function RaceSetup(): JSX.Element | null {
         </div>
 
         <label className="mt-2 flex cursor-pointer select-none items-center gap-2 text-[12px] text-ink-soft">
-          <input type="checkbox" checked={includeC} onChange={(e) => setIncludeC(e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={includeC}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              setIncludeC(checked);
+              if (!checked) {
+                setDesignateStrategy((prev) =>
+                  prev ? normalizeDesignateStrategy(prev, { hasRacerC: false }) : prev,
+                );
+              }
+            }}
+          />
           {t('raceEnableRacerC')}
         </label>
 
@@ -341,12 +409,49 @@ export default function RaceSetup(): JSX.Element | null {
           />
         )}
 
-        {/* 工作目录 */}
-        <div className="mt-3 flex items-center gap-3">
+        {/* 工作目录 + 最大修复轮次 */}
+        <div className="mt-3 flex flex-wrap items-center gap-3">
           <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint" title={cwd || t('raceDraftDir')}>
             {t('raceCwdLabel')}{cwd || t('raceCwdNone')}
           </span>
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="text-[11.5px] font-medium text-ink-soft">{t('raceRepairBudgetLabel')}</span>
+            <div
+              role="radiogroup"
+              aria-label={t('raceRepairBudgetLabel')}
+              className="inline-flex items-center gap-0.5 rounded-lg border border-line bg-bg-panel p-0.5"
+            >
+              {RACE_MAX_REPAIR_OPTIONS.map((rounds) => {
+                const active = maxRepairRounds === rounds;
+                return (
+                  <button
+                    key={rounds}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-race-repair-option={rounds}
+                    onClick={() => setMaxRepairRounds(rounds)}
+                    className={`rounded-md px-2 py-0.5 text-[11px] transition ${
+                      active ? 'bg-bg font-semibold text-ink shadow-sm' : 'text-ink-soft hover:text-ink'
+                    }`}
+                  >
+                    {t('raceRepairRoundOption', { n: rounds })}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
+
+        {sameCwdRaces.length > 0 && (
+          <div
+            data-testid="race-setup-cwd-notice"
+            className="mt-2 flex items-start gap-2 rounded-xl border border-warn/35 bg-warn/10 px-3 py-1.5 text-[11.5px] text-ink-soft"
+          >
+            <AlertTriangle size={13} className="mt-0.5 shrink-0 text-warn" />
+            <span>{t('raceCwdActiveNotice', { n: sameCwdRaces.length })}</span>
+          </div>
+        )}
 
         {/* AI 初审 —— 引擎选项卡风格（同新会话页引擎切换动效）+ preJudge 配置行（开启时显示）。
             放最底部紧贴发令按钮，主从关系由分段自然表达。 */}
@@ -365,7 +470,16 @@ export default function RaceSetup(): JSX.Element | null {
                 ref={(el) => { preJudgeTabRefs.current[mode] = el; }}
                 data-active={preJudgeMode === mode}
                 title={t(`racePreJudgeTooltip_${mode}`)}
-                onClick={() => setPreJudgeMode(mode)}
+                onClick={() => {
+                  setPreJudgeMode(mode);
+                  if (mode === 'designate') {
+                    setDesignateStrategy((prev) =>
+                      prev && !availableDesignateStrategies(includeC).includes(prev)
+                        ? normalizeDesignateStrategy(prev, { hasRacerC: includeC })
+                        : prev,
+                    );
+                  }
+                }}
                 className={`relative flex-1 rounded-lg px-4 py-1.5 text-[12px] transition ${preJudgeMode === mode
                   ? 'font-semibold text-ink'
                   : 'text-ink-soft hover:text-ink'
@@ -398,22 +512,19 @@ export default function RaceSetup(): JSX.Element | null {
             <div className="mt-2">
               <div className="mb-1.5 text-[12px] font-medium text-ink-soft">{t('raceDesignateStrategyLabel')}</div>
               <div className={`mb-2 grid gap-2 ${includeC ? 'grid-cols-3' : 'grid-cols-2'}`}>
-                {(() => {
-                  const letters = RACER_ROLES.filter(r => r !== 'racerC' || includeC)
-                    .map(r => ({ racerA: 'A', racerB: 'B', racerC: 'C' })[r]);
-                  const strategies: RaceAdoptStrategy[] = [
-                    ...letters.map(l => `adopt${l}` as RaceAdoptStrategy),
-                    ...letters.map(l => `prefer${l}` as RaceAdoptStrategy),
-                  ];
-                  return strategies.map(st => (
-                    <button key={st} onClick={() => setDesignateStrategy(st)}
-                      className={`rounded-xl border px-3 py-2 text-[12px] transition ${designateStrategy === st
+                {validDesignateStrategies.map((st) => (
+                  <button
+                    key={st}
+                    onClick={() => setDesignateStrategy(st)}
+                    className={`rounded-xl border px-3 py-2 text-[12px] transition ${
+                      convergedDesignateStrategy === st
                         ? 'border-accent bg-accent-soft font-semibold text-accent'
-                        : 'border-line bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'}`}>
-                      {adoptStrategyLabel(t, st)}
-                    </button>
-                  ));
-                })()}
+                        : 'border-line bg-bg-input text-ink-soft hover:bg-bg-hover hover:text-ink'
+                    }`}
+                  >
+                    {adoptStrategyLabel(t, st)}
+                  </button>
+                ))}
               </div>
               <textarea
                 value={designateComment}
@@ -424,8 +535,9 @@ export default function RaceSetup(): JSX.Element | null {
             </div>
           )}
         </div>
+        </div>
 
-        <div className="mt-3 flex items-center justify-between">
+        <div className="mt-3 flex shrink-0 items-center justify-between">
           {/* 附件入口：系统选文件（粘贴/拖放进输入区同链路） */}
           <div className="flex items-center gap-1.5">
             <IconButton
@@ -449,7 +561,7 @@ export default function RaceSetup(): JSX.Element | null {
             />
           </div>
           <button
-            disabled={!prompt.trim() || starting || (preJudgeMode === 'designate' && !designateStrategy)}
+            disabled={!prompt.trim() || starting || (preJudgeMode === 'designate' && !convergedDesignateStrategy)}
             onClick={() => void fire()}
             className="flex items-center gap-1.5 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-30"
           >

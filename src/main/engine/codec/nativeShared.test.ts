@@ -13,7 +13,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { UnifiedMessage } from '@shared/types';
 
-import { answeredLabel, toolResultBody } from './nativeShared';
+import { answeredLabel, toolResultBody, userMessageTextWithSelections } from './nativeShared';
 import { subagentResultBody } from './subagentCard';
 
 type ToolCallMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
@@ -92,5 +92,34 @@ describe('subagentResultBody 委托单一真源（契约 202）', () => {
     ['空', {}],
   ] as const)('与 toolResultBody 逐字一致：%s', (_label, content) => {
     expect(subagentResultBody(toolCall(content))).toBe(toolResultBody(toolCall(content)));
+  });
+});
+
+describe('userMessageTextWithSelections（原生 codec 选区/纯批注合流）', () => {
+  const ann = {
+    id: 'a1',
+    kind: 'annotation' as const,
+    instruction: '把提交按钮改成品牌金',
+    selector: '#submit',
+    url: 'http://localhost:5173',
+  };
+
+  it('无 selections 时原样返回 text', () => {
+    expect(userMessageTextWithSelections({ text: '普通提问' })).toBe('普通提问');
+  });
+
+  it('纯批注空正文（text === ""）→ 还原完整序列化信封（切引擎不丢指令）', () => {
+    const out = userMessageTextWithSelections({ text: '', selections: [ann] });
+    expect(out).toContain('<browser-annotation>');
+    expect(out).toContain('Request: 把提交按钮改成品牌金');
+    expect(out).toContain('Target: #submit');
+  });
+
+  it('非空正文 + selections → 信封前置且对历史已前置正文幂等不重复', () => {
+    const first = userMessageTextWithSelections({ text: '请按批注改', selections: [ann] });
+    expect(first).toContain('Request: 把提交按钮改成品牌金');
+    expect(first.endsWith('请按批注改')).toBe(true);
+    // 已前置过信封的历史消息再次经 codec 处理不得翻倍
+    expect(userMessageTextWithSelections({ text: first, selections: [ann] })).toBe(first);
   });
 });

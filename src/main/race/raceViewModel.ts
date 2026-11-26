@@ -16,6 +16,7 @@ import {
   RACE_ROLES,
   isTerminalStage,
   isWorkStage,
+  raceOutcome,
   raceRoleSupportsNativeSteer,
   roleStageAccumulatedMs,
   stageAccumulatedMs,
@@ -264,6 +265,23 @@ function projectRoleView(
     role === 'builder' || role === 'auditor'
       ? raceRoleSupportsNativeSteer(cfg?.engine, meta?.capabilities?.steer)
       : undefined;
+  let builderChangeSummary: ReturnType<NonNullable<SessionQueryPort['sessionTouchedSummary']>>;
+  if (
+    role === 'builder' &&
+    (g.stage === 'building' ||
+      g.stage === 'repairing' ||
+      g.stage === 'auditing' ||
+      (g.stage === 'done' && raceOutcome(g) === 'undelivered'))
+  ) {
+    const builderIds: string[] = [];
+    for (const id of g.builderSessions ?? []) {
+      if (id && !builderIds.includes(id)) builderIds.push(id);
+    }
+    if (sessionId && !builderIds.includes(sessionId)) builderIds.push(sessionId);
+    if (builderIds.length > 0) {
+      builderChangeSummary = sessions.sessionTouchedSummary?.(builderIds, g.cwd);
+    }
+  }
 
   return buildRaceRoleViewModelFields({
     group: g,
@@ -288,6 +306,7 @@ function projectRoleView(
     stageRoleDurationMs,
     pendingSteers,
     steerNative,
+    builderChangeSummary,
   });
 }
 
@@ -413,6 +432,7 @@ export function buildRaceViewModel(
     head,
     id: g.id,
     prompt: g.prompt,
+    ...(staticMeta.cwdGroupId ? { cwdGroupId: staticMeta.cwdGroupId } : {}),
     ...(includeBodies ? { cwd: g.cwd, ...(options.workspace ? { workspace: options.workspace } : {}) } : {}),
     parentSessionId: g.parentSessionId,
     stage: g.stage,
@@ -427,6 +447,7 @@ export function buildRaceViewModel(
     stageAt: g.stageAt,
     ...(workStage ? { stageElapsedMs, stageClockId } : {}),
     interrupted: g.interrupted,
+    ...(g.revertingBuilder ? { revertingBuilder: true } : {}),
     error: g.error,
     outcomeKind: staticMeta.outcomeKind,
     delivered: g.delivered,
@@ -437,6 +458,8 @@ export function buildRaceViewModel(
     awaitingFinalize: staticMeta.awaitingFinalize,
     preJudgeReviewing: staticMeta.preJudgeReviewing,
     ...(g.preJudgeMode ? { preJudgeMode: g.preJudgeMode } : {}),
+    ...(staticMeta.designateStrategy ? { designateStrategy: staticMeta.designateStrategy } : {}),
+    ...(staticMeta.designateFallbackReason ? { designateFallbackReason: staticMeta.designateFallbackReason } : {}),
     ...(g.preJudgeRecommendation
       ? {
           preJudgeRecommendation: {
@@ -450,6 +473,8 @@ export function buildRaceViewModel(
     ...(g.annotations.length > 0 ? { lastAnnotation: g.annotations[g.annotations.length - 1] } : {}),
     annotationsCount: g.annotations.length,
     artifacts: staticMeta.artifacts,
+    ...(staticMeta.hasContextSeed ? { hasContextSeed: true } : {}),
+    ...(staticMeta.contextSeedCount !== undefined ? { contextSeedCount: staticMeta.contextSeedCount } : {}),
     finalPlanVersion: g.finalPlanVersion,
     hasFinalPlan: staticMeta.hasFinalPlan,
     ...(g.audit
@@ -504,6 +529,7 @@ export function buildRaceViewModel(
             ...(g.audit?.body !== undefined ? { auditBody: g.audit.body } : {}),
             ...(g.preJudgeRecommendation?.detail !== undefined ? { preJudgeDetail: g.preJudgeRecommendation.detail } : {}),
             ...(g.contextSeed !== undefined ? { contextSeed: g.contextSeed } : {}),
+            ...(g.designateComment ? { designateComment: g.designateComment } : {}),
           },
         }
       : {}),
@@ -581,9 +607,12 @@ export class RaceViewModelProjector {
     });
   }
 
-  /** 为只读查询构建当前序号的 `RaceViewModel`（不自增 `seq`）。 */
-  projectCurrent(g: RaceGroup, opts: { includeBodies?: boolean } = {}): RaceViewModel {
-    const head = this.currentHead(g.id, g.revision ?? 0);
+  /** 为只读查询构建指定或当前序号的 `RaceViewModel`（不自增 `seq`）。 */
+  projectCurrent(
+    g: RaceGroup,
+    opts: { includeBodies?: boolean; head?: RaceViewEnvelopeHead } = {},
+  ): RaceViewModel {
+    const head = opts.head ?? this.currentHead(g.id, g.revision ?? 0);
     return buildRaceViewModel(g, this.sessions, {
       isAwaitingBgDrain: this.options.isAwaitingBgDrain,
       isRoleTurnSettling: this.options.isRoleTurnSettling,

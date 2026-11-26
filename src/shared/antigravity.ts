@@ -244,7 +244,7 @@ export interface AntigravityAccountPoolSnapshot {
 export function antigravityMultiAccountSupported(
   pool: AntigravityAccountPoolSnapshot | undefined,
 ): boolean {
-  if (!pool) return false;
+  if (!pool || !Array.isArray(pool.accounts)) return false;
   if (typeof pool.multiAccountSupported === 'boolean') return pool.multiAccountSupported;
   return pool.accounts.some((account) => account.slot !== 1 && account.status !== 'unverified');
 }
@@ -256,7 +256,7 @@ export function antigravityMultiAccountSupported(
 export function antigravityVisibleAccounts(
   pool: AntigravityAccountPoolSnapshot | undefined,
 ): AntigravityAccountView[] {
-  if (!pool) return [];
+  if (!pool || !Array.isArray(pool.accounts)) return [];
   if (antigravityMultiAccountSupported(pool)) return pool.accounts;
   const primary = pool.accounts.find((account) => account.slot === 1);
   return primary ? [primary] : pool.accounts.slice(0, 1);
@@ -491,6 +491,59 @@ export interface AntigravityCatalogModelView {
   contextWindow?: number;
 }
 
+export type AntigravityTierKind = 'ultra' | 'pro' | 'free' | 'enterprise' | 'unknown';
+
+export interface AntigravityAccountTierInfo {
+  /** 官方 ACP `_meta.antigravity.tier.id` 原文（如 `g1-pro-tier` / `g1-ultra-tier` / `free-tier`）。 */
+  id?: string;
+  /** 官方 ACP `_meta.antigravity.tier.name` 原文（如 `Google AI Pro` / `Google AI Ultra`）。 */
+  name?: string;
+}
+
+function classifyTierText(raw: string | undefined): AntigravityTierKind {
+  const norm = raw?.trim().toLowerCase().replace(/[_-]+/g, ' ') ?? '';
+  if (!norm) return 'unknown';
+  if (/\bultra\b/.test(norm)) return 'ultra';
+  if (/\b(?:enterprise|business|workspace)\b/.test(norm)) return 'enterprise';
+  if (/\bpro\s+free\s+trial\b/.test(norm)) return 'pro';
+  if (/\b(?:free|starter|plus|legacy)\b/.test(norm)) return 'free';
+  if (/\b(?:pro|standard)\b/.test(norm)) return 'pro';
+  return 'unknown';
+}
+
+/** 将官方 ACP `_meta.antigravity.tier` 归一为大档位；优先按机器标识 `id` 归类，再回落展示名 `name`，避免展示文案反客为主。 */
+export function classifyAntigravityTier(tier: AntigravityAccountTierInfo | undefined): AntigravityTierKind {
+  if (!tier) return 'unknown';
+  const fromId = classifyTierText(tier.id);
+  if (fromId !== 'unknown') return fromId;
+  return classifyTierText(tier.name);
+}
+
+/** 纯 Gemini 周窗 Free 账号（无 `thirdParty` 桶且全账号无 `5h` 滚动窗，仅含 `gemini:weekly`）。
+ *  仅含 `gemini:5h` 而缺 `weekly` 的瞬时残缺响应仍返回 `false`（保持 `unknown`）。 */
+export function isAntigravityWeeklyOnlyFreeQuota(
+  quota: AntigravityAccountQuotaView | undefined,
+): boolean {
+  if (!quota || quota.windows.length === 0) return false;
+  if (!antigravityQuotaLacksProChannels(quota)) return false;
+  const hasAnyFiveHour = quota.windows.some((item) => item.window === '5h');
+  const hasGeminiWeekly = quota.windows.some(
+    (item) => item.channel === 'gemini' && item.window === 'weekly',
+  );
+  return !hasAnyFiveHour && hasGeminiWeekly;
+}
+
+/** 按具体额度快照返回目标通道实际检查窗口（Pro/Trial 双窗 `5h+weekly`，周窗 Free 仅检查 `weekly`）。 */
+export function antigravityEffectiveQuotaWindows(
+  quota: AntigravityAccountQuotaView | undefined,
+  channel: AntigravityQuotaChannel,
+): readonly AntigravityQuotaWindowId[] {
+  if (channel === 'gemini' && isAntigravityWeeklyOnlyFreeQuota(quota)) {
+    return ['weekly'];
+  }
+  return antigravityRequiredQuotaWindows(channel);
+}
+
 export interface AntigravityConfigSnapshot {
   installed: boolean;
   version?: string;
@@ -516,7 +569,7 @@ const ANTIGRAVITY_WINDOW_ORDER: Record<AntigravityQuotaWindowId, number> = {
 };
 
 export interface AntigravityOmpQuotaOptions {
-  /** 账号卡片标题（槽位名，如「账号 1」）。不传回落到 `Account N`；
+  /** 账号卡片标题（槽位名，如「#1」）。不传回落到 `#N`；
    *  绝不从邮箱或凭据推导 —— 本投影只读快照里的槽位/状态/额度字段。 */
   slotLabel?: (slot: AntigravityAccountSlotId) => string;
   /** 可选当前时间戳（供判定 SWR 占位读数是否已超 30m 实时新鲜窗）。 */
@@ -574,7 +627,7 @@ export function antigravityAccountPoolToOmpQuota(
     const slotRefreshing =
       snapshot.refreshing === true && (!hasExplicitSlots || snapshot.refreshingSlots!.includes(account.slot));
     const email = account.email?.trim() || undefined;
-    const resolvedSlotLabel = options.slotLabel?.(account.slot) ?? `Account ${account.slot}`;
+    const resolvedSlotLabel = options.slotLabel?.(account.slot) ?? `#${account.slot}`;
     const slotLabel = multiAccount && email ? resolvedSlotLabel : undefined;
     const label = email ?? resolvedSlotLabel;
     const display = antigravityDisplayQuota(account, now);
@@ -649,6 +702,7 @@ export interface AntigravityChannelQuotaWindowSummary {
   window: AntigravityQuotaWindowId;
   percent: number;
   tone: AntigravityQuotaTone;
+  resetsAt?: number;
 }
 
 export interface AntigravityChannelQuotaSummary {
@@ -686,7 +740,7 @@ export function antigravityAccountQuotaSummary(
   const windows = display?.quota.windows;
   if (!windows || windows.length === 0) return [];
 
-  const byChannel = new Map<AntigravityQuotaChannel, Map<AntigravityQuotaWindowId, number>>();
+  const byChannel = new Map<AntigravityQuotaChannel, Map<AntigravityQuotaWindowId, { percent: number; resetsAt?: number }>>();
   for (const bucket of windows) {
     if (!Number.isFinite(bucket.remainingFraction)) continue;
     const percent = Math.max(0, Math.min(100, Math.round(bucket.remainingFraction * 100)));
@@ -695,7 +749,10 @@ export function antigravityAccountQuotaSummary(
       channelMap = new Map();
       byChannel.set(bucket.channel, channelMap);
     }
-    channelMap.set(bucket.window, percent);
+    channelMap.set(bucket.window, {
+      percent,
+      ...(bucket.resetsAt !== undefined && Number.isFinite(bucket.resetsAt) ? { resetsAt: bucket.resetsAt } : {}),
+    });
   }
 
   const out: AntigravityChannelQuotaSummary[] = [];
@@ -705,7 +762,12 @@ export function antigravityAccountQuotaSummary(
     const meta = ANTIGRAVITY_CHANNEL_META[channel];
     const items = [...channelMap.entries()]
       .sort((a, b) => ANTIGRAVITY_WINDOW_ORDER[a[0]] - ANTIGRAVITY_WINDOW_ORDER[b[0]])
-      .map(([windowId, percent]) => ({ window: windowId, percent, tone: antigravityQuotaTone(percent) }));
+      .map(([windowId, entry]) => ({
+        window: windowId,
+        percent: entry.percent,
+        tone: antigravityQuotaTone(entry.percent),
+        ...(entry.resetsAt !== undefined ? { resetsAt: entry.resetsAt } : {}),
+      }));
     out.push({
       channel,
       label: meta.label,
@@ -714,6 +776,69 @@ export function antigravityAccountQuotaSummary(
     });
   }
   return out;
+}
+
+export interface AntigravityChannelBadge {
+  channel?: AntigravityQuotaChannel;
+  percent: number;
+  tone: AntigravityQuotaTone;
+  stale?: boolean;
+}
+
+/**
+ * 提取当前会话账号在 `+` 菜单胶囊上展示的当前模型通道瓶颈余量（双端共用真源）：
+ * - 已知模型所属通道时，只取该通道（不拿另一通道的满额误导当前模型）；缺通道则返回 undefined；
+ * - 未知模型时取该号全部可用通道的最小木桶值；
+ * - 若该通道处于 429 冷却期（cooldown），剩余百分比记为 0（红）；
+ * - 受限 / 未登录 / 未验证或无有效读数时不展示百分比。
+ */
+export function antigravityAccountChannelBadge(
+  pool: AntigravityAccountPoolSnapshot | undefined,
+  currentSlot: AntigravityAccountSlotId | undefined,
+  modelId: string | undefined,
+  now = Date.now(),
+): AntigravityChannelBadge | undefined {
+  if (!pool || pool.cliMissing) return undefined;
+  const multiAccount = antigravityMultiAccountSupported(pool);
+  const visible = antigravityVisibleAccounts(pool);
+  const targetSlot = multiAccount ? (currentSlot ?? pool.activeSlot ?? 1) : (visible[0]?.slot ?? 1);
+  const account = visible.find((a) => a.slot === targetSlot);
+  if (!account || account.configured === false) return undefined;
+  if (account.status === 'restricted' || account.status === 'auth-required' || account.status === 'unverified') {
+    return undefined;
+  }
+  const display = antigravityDisplayQuota(account, now);
+  const summary = antigravityAccountQuotaSummary(account, now);
+  if (summary.length === 0) return undefined;
+
+  const effectiveChannelPercent = (
+    channel: AntigravityQuotaChannel,
+    windows: readonly AntigravityChannelQuotaWindowSummary[],
+  ): number => {
+    const cdUntil = account.cooldowns?.[channel] ?? account.cooldownUntil;
+    if (typeof cdUntil === 'number' && cdUntil > now) return 0;
+    return antigravityChannelBottleneckPercent(windows);
+  };
+
+  const modelChannel = modelId ? antigravityChannelForModel(modelId) : 'unknown';
+  if (modelChannel !== 'unknown') {
+    const matched = summary.find((c) => c.channel === modelChannel);
+    if (!matched) return undefined;
+    const percent = effectiveChannelPercent(matched.channel, matched.windows);
+    return {
+      channel: matched.channel,
+      percent,
+      tone: antigravityQuotaTone(percent),
+      ...(display?.stale ? { stale: true } : {}),
+    };
+  }
+
+  const percent = Math.min(...summary.map((c) => effectiveChannelPercent(c.channel, c.windows)));
+  return {
+    percent,
+    tone: antigravityQuotaTone(percent),
+    ...(display?.stale ? { stale: true } : {}),
+  };
 }
 
 export interface AntigravityPoolChannelItem {
@@ -1002,16 +1127,55 @@ export interface AntigravitySessionSwitchOption {
   quotaStale?: boolean;
 }
 
-function sessionSwitchOptionGroupRank(opt: AntigravitySessionSwitchOption): number {
-  if (opt.selectable) return opt.hasPro === true ? 0 : opt.hasPro === undefined ? 1 : 2;
-  if (opt.current) return 3;
-  return 4;
+function buildSessionAccountOption(
+  account: AntigravityAccountView,
+  resolvedCurrent: AntigravityAccountSlotId,
+  modelId: string | undefined,
+  requiresPro: boolean,
+  now: number,
+): AntigravitySessionSwitchOption {
+  const current = account.slot === resolvedCurrent;
+  const display = antigravityDisplayQuota(account, now);
+  const quota = display && !display.stale ? display.quota : undefined;
+  const hasPro = quota && quota.windows.length > 0 ? antigravityQuotaHasProChannels(quota) : undefined;
+  const proMissingForModel = requiresPro && hasPro === false;
+  const lacksAccess = antigravityQuotaLacksModelAccess(quota, modelId);
+  const channelMissingForModel = lacksAccess && !proMissingForModel;
+  let disabledReason: AntigravitySessionSwitchDisabledReason | undefined;
+  if (current) disabledReason = 'current';
+  else if (account.status === 'unverified') disabledReason = 'unverified';
+  else if (account.status === 'restricted') disabledReason = 'restricted';
+  else if (
+    antigravityLoginInProgress(account) ||
+    account.status === 'auth-required' ||
+    (account.slot > 1 && account.configured === false)
+  ) {
+    disabledReason = 'auth-required';
+  } else if (proMissingForModel) {
+    disabledReason = 'pro-missing';
+  } else if (channelMissingForModel) {
+    disabledReason = 'channel-missing';
+  }
+  return {
+    slot: account.slot,
+    ...(account.email ? { email: account.email } : {}),
+    status: account.status,
+    current,
+    selectable: disabledReason === undefined,
+    hasPro,
+    proMissingForModel,
+    ...(channelMissingForModel ? { channelMissingForModel: true } : {}),
+    ...(disabledReason ? { disabledReason } : {}),
+    quotaSummary: antigravityAccountQuotaSummary(account, now),
+    ...(display?.quota.queriedAt ? { quotaQueriedAt: display.quota.queriedAt } : {}),
+    ...(display?.stale ? { quotaStale: true } : {}),
+  };
 }
 
 /**
  * 派生单会话手动切号候选项（双端 `+` 菜单共用真源）。
  * - 非多账号平台只返回空列表（调用方据此隐藏切号入口）；
- * - 排序：可选兼容账号（Pro 优先 → 未知）→ 当前绑定槽 → 不可用/缺 Pro 或缺通道槽，同组按槽位升序；
+ * - 排序：始终按槽位号升序排列（与设置页一致，不因 30m 参考缓存、当前绑定或禁用状态重排导致列表跳位）；
  * - 若当前模型要求 Pro（`argon`/`thirdParty`/`hydrogen`/`orchestrator`）或具体通道，依据实时 `/usage` 禁选不兼容账号（过期参考读数不锁死切号）。
  */
 export function antigravitySessionSwitchOptions(
@@ -1023,46 +1187,174 @@ export function antigravitySessionSwitchOptions(
   if (!antigravityMultiAccountSupported(pool) || !pool) return [];
   const resolvedCurrent = currentSlot ?? pool.activeSlot;
   const requiresPro = Boolean(modelId && antigravityModelRequiresPro(modelId));
-  const options = antigravityVisibleAccounts(pool).map((account): AntigravitySessionSwitchOption => {
-    const current = account.slot === resolvedCurrent;
-    const display = antigravityDisplayQuota(account, now);
-    const quota = display && !display.stale ? display.quota : undefined;
-    const hasPro = quota && quota.windows.length > 0 ? antigravityQuotaHasProChannels(quota) : undefined;
-    const proMissingForModel = requiresPro && hasPro === false;
-    const lacksAccess = antigravityQuotaLacksModelAccess(quota, modelId);
-    const channelMissingForModel = lacksAccess && !proMissingForModel;
-    let disabledReason: AntigravitySessionSwitchDisabledReason | undefined;
-    if (current) disabledReason = 'current';
-    else if (account.status === 'unverified') disabledReason = 'unverified';
-    else if (account.status === 'restricted') disabledReason = 'restricted';
-    else if (
-      antigravityLoginInProgress(account) ||
-      account.status === 'auth-required' ||
-      (account.slot > 1 && account.configured === false)
-    ) {
-      disabledReason = 'auth-required';
-    } else if (proMissingForModel) {
-      disabledReason = 'pro-missing';
-    } else if (channelMissingForModel) {
-      disabledReason = 'channel-missing';
-    }
+  const options = antigravityVisibleAccounts(pool).map((account) =>
+    buildSessionAccountOption(account, resolvedCurrent, modelId, requiresPro, now),
+  );
+  return options.sort((a, b) => a.slot - b.slot);
+}
+
+export const ANTIGRAVITY_CHANNEL_DOT_CLASS: Record<AntigravityQuotaChannel, string> = {
+  thirdParty: 'bg-amber-500',
+  gemini: 'bg-blue-500',
+};
+
+export const ANTIGRAVITY_TONE_TEXT_CLASS: Record<AntigravityQuotaTone, string> = {
+  ok: 'text-ok',
+  warn: 'text-warn',
+  err: 'text-err',
+};
+
+export const ANTIGRAVITY_DISABLED_REASON_I18N: Record<
+  Exclude<AntigravitySessionSwitchDisabledReason, 'current'>,
+  | 'antigravitySessionSwitchProMissing'
+  | 'antigravitySessionSwitchChannelMissing'
+  | 'antigravityAccountRestricted'
+  | 'antigravityAccountAuthRequired'
+  | 'antigravityAccountUnverified'
+> = {
+  'pro-missing': 'antigravitySessionSwitchProMissing',
+  'channel-missing': 'antigravitySessionSwitchChannelMissing',
+  restricted: 'antigravityAccountRestricted',
+  'auth-required': 'antigravityAccountAuthRequired',
+  unverified: 'antigravityAccountUnverified',
+};
+
+/** 账号邮箱展示归一化（去掉常见 `@gmail.com` 后缀，保留其余域名）。 */
+export function formatAntigravityAccountEmail(email: string | undefined): string | undefined {
+  const trimmed = email?.trim();
+  if (!trimmed) return undefined;
+  const stripped = trimmed.replace(/@gmail\.com$/i, '');
+  return stripped || trimmed;
+}
+
+/** 格式化 Antigravity 账号展示标识（如 `#3 (user@gmail.com)`，无邮箱时为 `#3`）。 */
+export function formatAntigravityAccountLabel(
+  slot: AntigravityAccountSlotId,
+  email?: string,
+): string {
+  const trimmed = email?.trim();
+  return trimmed ? `#${slot} (${trimmed})` : `#${slot}`;
+}
+
+/** 该账号槽位是否允许在对话界面点击「刷新此账号额度」。 */
+export function antigravityRefreshableAccount(
+  opt: Pick<AntigravitySessionSwitchOption, 'status' | 'disabledReason'>,
+): boolean {
+  const blocked = (v: string | undefined): boolean =>
+    v === 'unverified' || v === 'restricted' || v === 'auth-required';
+  return !blocked(opt.status) && !blocked(opt.disabledReason);
+}
+
+/** 解析当前对话实际归属的账号槽位（多账号取会话槽→激活槽→1，单账号取唯一可见槽）。 */
+export function antigravityResolvedSessionSlot(
+  pool: AntigravityAccountPoolSnapshot | undefined,
+  sessionSlot: AntigravityAccountSlotId | undefined,
+): AntigravityAccountSlotId {
+  if (antigravityMultiAccountSupported(pool)) {
+    return sessionSlot ?? pool?.activeSlot ?? 1;
+  }
+  return antigravityVisibleAccounts(pool)[0]?.slot ?? 1;
+}
+
+export const ANTIGRAVITY_QUOTA_COUNTDOWN_MAX_PERCENT = 30;
+
+/** 计算单条通道木桶瓶颈余量（5h 与 7d 必须同时够用，取 `min(5h, 7d)`）。 */
+export function antigravityChannelBottleneckPercent(
+  windows: readonly Pick<AntigravityChannelQuotaWindowSummary, 'percent'>[],
+): number {
+  return windows.length > 0 ? Math.min(...windows.map((w) => w.percent)) : 0;
+}
+
+export interface AntigravityQuotaWindowViewLine {
+  window: AntigravityQuotaWindowId;
+  label: string;
+  percent: number;
+  tone: AntigravityQuotaTone;
+  resetsText?: string;
+}
+
+export interface AntigravityQuotaChannelViewLine {
+  key: string;
+  dotClass: string;
+  label: string;
+  highlight: boolean;
+  percent: number;
+  tone: AntigravityQuotaTone;
+  resetsText?: string;
+  windows: AntigravityQuotaWindowViewLine[];
+}
+
+function pickLowQuotaResetsAt(windows: readonly AntigravityChannelQuotaWindowSummary[]): number | undefined {
+  const candidates = windows.filter(
+    (w) => w.percent <= ANTIGRAVITY_QUOTA_COUNTDOWN_MAX_PERCENT && w.resetsAt !== undefined,
+  );
+  if (candidates.length === 0) return undefined;
+  const zeroWeekly = candidates.find((w) => w.window === 'weekly' && w.percent === 0);
+  if (zeroWeekly) return zeroWeekly.resetsAt;
+  const zeroAny = candidates.find((w) => w.percent === 0);
+  if (zeroAny) return zeroAny.resetsAt;
+  let lowest = candidates[0]!;
+  for (const w of candidates) {
+    if (w.percent < lowest.percent) lowest = w;
+  }
+  return lowest.resetsAt;
+}
+
+/**
+ * 将账号通道额度摘要转换为跨端菜单通道与 5h/7d 窗口明细视图模型：
+ * - 通道级 `percent` 取木桶瓶颈 `min(5h, 7d)`（供搜索摘要/兼容回退与单值对比）；
+ * - `windows` 保留每个窗口（`5h` / `weekly`）各自的剩余百分比、色阶及低额度（`<= 30%`）恢复倒计时。
+ */
+export function antigravityQuotaSummaryChannels(
+  summary: readonly AntigravityChannelQuotaSummary[],
+  activeChannel: AntigravityQuotaModelChannel,
+  formatResets: (resetsAt?: number) => string | undefined,
+  formatWindowLabel: (win: AntigravityQuotaWindowId) => string = (w) => (w === 'weekly' ? '7d' : '5h'),
+): AntigravityQuotaChannelViewLine[] {
+  return summary.map((q) => {
+    const percent = antigravityChannelBottleneckPercent(q.windows);
+    const resetsText = formatResets(pickLowQuotaResetsAt(q.windows));
+    const windows: AntigravityQuotaWindowViewLine[] = q.windows.map((w) => {
+      const winResetsText =
+        w.percent <= ANTIGRAVITY_QUOTA_COUNTDOWN_MAX_PERCENT ? formatResets(w.resetsAt) : undefined;
+      return {
+        window: w.window,
+        label: formatWindowLabel(w.window),
+        percent: w.percent,
+        tone: w.tone,
+        ...(winResetsText ? { resetsText: winResetsText } : {}),
+      };
+    });
     return {
-      slot: account.slot,
-      ...(account.email ? { email: account.email } : {}),
-      status: account.status,
-      current,
-      selectable: disabledReason === undefined,
-      hasPro,
-      proMissingForModel,
-      ...(channelMissingForModel ? { channelMissingForModel: true } : {}),
-      ...(disabledReason ? { disabledReason } : {}),
-      quotaSummary: antigravityAccountQuotaSummary(account, now),
-      ...(display?.quota.queriedAt ? { quotaQueriedAt: display.quota.queriedAt } : {}),
-      ...(display?.stale ? { quotaStale: true } : {}),
+      key: q.channel,
+      dotClass: ANTIGRAVITY_CHANNEL_DOT_CLASS[q.channel],
+      label: q.label,
+      highlight: activeChannel !== 'unknown' && q.channel === activeChannel,
+      percent,
+      tone: antigravityQuotaTone(percent),
+      ...(resetsText ? { resetsText } : {}),
+      windows,
     };
   });
-  return options.sort((a, b) => {
-    const rankDiff = sessionSwitchOptionGroupRank(a) - sessionSwitchOptionGroupRank(b);
-    return rankDiff !== 0 ? rankDiff : a.slot - b.slot;
-  });
+}
+
+/**
+ * 派生对话内账号查看/切号列表（覆盖单账号只读检查与多账号切换，双端共用真源）：
+ * - 多账号平台直接复用 `antigravitySessionSwitchOptions`（始终按槽位升序排列）；
+ * - 单账号平台（且本机已装 agy）返回默认账号只读项供对话中查看 5h/7d 余额与刷新。
+ */
+export function antigravitySessionInspectOptions(
+  pool: AntigravityAccountPoolSnapshot | undefined,
+  currentSlot: AntigravityAccountSlotId | undefined,
+  modelId: string | undefined,
+  now = Date.now(),
+): AntigravitySessionSwitchOption[] {
+  if (!pool || pool.cliMissing) return [];
+  if (antigravityMultiAccountSupported(pool)) {
+    return antigravitySessionSwitchOptions(pool, currentSlot, modelId, now);
+  }
+  const primary = antigravityVisibleAccounts(pool)[0];
+  if (!primary) return [];
+  const requiresPro = Boolean(modelId && antigravityModelRequiresPro(modelId));
+  return [buildSessionAccountOption(primary, primary.slot, modelId, requiresPro, now)];
 }

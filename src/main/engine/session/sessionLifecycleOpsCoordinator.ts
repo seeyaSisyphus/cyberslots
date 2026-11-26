@@ -25,6 +25,7 @@ import type {
 } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import { normalizePermissionMode } from '@shared/permissionModes';
+import type { RaceBuilderChangeSummary, RaceBuilderRevertResult } from '@shared/race';
 import type { RaceContextSnapshot } from '@shared/raceContext';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { SessionPolicy } from '@shared/sessionPolicy';
@@ -80,7 +81,8 @@ export interface LifecycleOpsHost {
     | 'baselineChangedPaths'
     | 'noteEdit'
     | 'noteShellEvidence'
-  >;
+  > &
+    Partial<Pick<ChangeTracker, 'touchedSummary' | 'revertSessionsToBaseline'>>;
   readonly usageRollbackLedger: Pick<UsageLedger, 'append'>;
   readonly usageCheckpointLedger: Pick<UsageLedger, 'removeTurns'>;
   readonly usageLedger: Pick<UsageLedger, 'append'>;
@@ -491,6 +493,25 @@ export class SessionLifecycleOpsCoordinator {
       return;
     }
     this.host.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
+  }
+
+  sessionTouchedSummary(
+    sessionIds: readonly string[],
+    cwd: string,
+    refusedReason?: string,
+  ): RaceBuilderChangeSummary | undefined {
+    return this.host.changes.touchedSummary?.(sessionIds, cwd, refusedReason);
+  }
+
+  revertBuilderSessions(
+    hostSessionId: string | undefined,
+    sessionIds: readonly string[],
+    root: string,
+  ): Promise<RaceBuilderRevertResult> {
+    if (!this.host.changes.revertSessionsToBaseline) {
+      return Promise.resolve({ reverted: false, reason: 'unavailable' });
+    }
+    return this.host.changes.revertSessionsToBaseline(sessionIds, root, hostSessionId);
   }
 
   async absorbChanges(hostSessionId: string, sourceSessionId: string): Promise<void> {

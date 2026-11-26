@@ -1,10 +1,10 @@
 /**
  * @vitest-environment jsdom
  *
- * SessionComposerFooter 布局接线：
- * - inline/menu 归属来自共享求解器：inline 项不重复进菜单，menu 项常驻；
- * - 语音菜单入口可达、激活样式与停止语义；
- * - 长文展开三态（auto/inline/menu）；
+ * SessionComposerFooter 布局接线（Option B + 高亮语义）：
+ * - Option B：常规动作恒进菜单；激活模式（计划/目标/Swarm/Tower/赛马/XAgent）内联出现黄色高亮图标且保留菜单入口；
+ * - 语音按钮非可配置，仅受 sttEnabled 开关控制；
+ * - 放大输入框二态（auto / menu）及展开后折叠按钮黄色高亮（var(--accent)）；
  * - 账号切换等固定项不受 menuActions 影响。
  */
 
@@ -240,20 +240,16 @@ describe('inline / menu 归属', () => {
     expect(onTogglePlanMode).not.toHaveBeenCalled();
   });
 
-  it('plan 偏好 inline 时空闲也直显，点击切换模式且菜单不重复；点击菜单内行文案同样生效', async () => {
+  it('Option B：过滤伪造 inline，全部 6 种激活模式在底栏渲染黄色高亮快捷图标且菜单保留入口', async () => {
     const onTogglePlanMode = vi.fn();
-    const container = renderFooter(
+    // 即使旧数据含 mobile: { placements: { plan: 'inline', files: 'inline' } }，空闲态仍仅留菜单
+    const idleContainer = renderFooter(
       { onTogglePlanMode },
       { mobile: { placements: { plan: 'inline', files: 'inline' } } },
     );
-    const planBtn = label(container, '计划模式');
-    expect(planBtn?.getAttribute('aria-pressed')).toBe('false');
-    expect(container.textContent).not.toContain('计划模式');
-    await click(planBtn);
-    expect(onTogglePlanMode).toHaveBeenCalledWith(true);
-
-    expect(label(container, '添加文件')).toBeTruthy();
-    expect(container.textContent).not.toContain('添加文件');
+    expect(label(idleContainer, '添加文件')).toBeNull();
+    expect(idleContainer.textContent).toContain('计划模式');
+    expect(idleContainer.textContent).toContain('添加文件');
 
     const menuTogglePlan = vi.fn();
     const setShowMore = vi.fn();
@@ -262,9 +258,86 @@ describe('inline / menu 归属', () => {
     await click(planLabel);
     expect(menuTogglePlan).toHaveBeenCalledWith(true);
     expect(setShowMore).toHaveBeenCalledWith(false);
+
+    // 激活 6 种模式：宽卡片（800px）下同屏全部显示为带 var(--accent) 高亮的底栏快捷按钮
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 800 });
+    let wideSix: HTMLDivElement;
+    try {
+      wideSix = renderFooter({
+        isPlan: true,
+        goalMode: true,
+        swarmMode: true,
+        towerCapable: true,
+        towerActive: true,
+        unfinishedRaceId: 'race-1',
+        xagentActive: true,
+        moreMenu: { mounted: false, leaving: false },
+        runtime: {
+          ...runtime(),
+          swarm: true,
+          capabilities: { goal: true, steer: true, fork: true, compact: true, tower: true, swarm: true },
+        },
+      });
+    } finally {
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth);
+      else delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth;
+    }
+    for (const ariaLabel of ['计划模式', '目标模式', 'Swarm', '塔', '进入赛场', '跨引擎子代理']) {
+      const btn = label(wideSix, ariaLabel);
+      expect(btn, `800px 宽卡片下应同屏渲染高亮图标：${ariaLabel}`).toBeTruthy();
+      expect(btn!.style.color).toContain('var(--accent)');
+    }
   });
 
-  it('菜单按 menuActions 渲染固定动作（含 Swarm）；不支持项不出现', async () => {
+  it('Swarm 与 runtime.goal 快捷按钮点击触发 Tip，窄宽折叠时自动关闭已打开的 Tip', async () => {
+    const setShowSwarmTip = vi.fn();
+    const setShowGoalTip = vi.fn();
+    const setShowPlanTip = vi.fn();
+    const rtWithGoalAndSwarm: SessionRuntimeView = {
+      ...runtime(),
+      swarm: true,
+      goal: { objective: 'ship', status: 'active', tokensUsed: 12, timeUsedSeconds: 3 },
+      capabilities: { goal: true, steer: true, fork: true, compact: true, tower: true, swarm: true },
+    };
+    const wide = renderFooter({
+      goalMode: false,
+      runtime: rtWithGoalAndSwarm,
+      moreMenu: { mounted: false, leaving: false },
+      setShowSwarmTip,
+      setShowGoalTip,
+    });
+    const swarmBtn = label(wide, 'Swarm');
+    const goalBtn = label(wide, '目标模式');
+    expect(swarmBtn?.style.color).toContain('var(--accent)');
+    expect(goalBtn?.style.color).toContain('var(--accent)');
+    await click(swarmBtn);
+    await click(goalBtn);
+    expect(setShowSwarmTip).toHaveBeenCalledTimes(1);
+    expect(setShowGoalTip).toHaveBeenCalledTimes(1);
+
+    // 窄卡片宽度将 plan / goal / swarm 折叠进加号菜单时，自动复位关闭三个 Tip
+    const origClientWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, get: () => 220 });
+    try {
+      renderFooter({
+        isPlan: true,
+        goalMode: true,
+        runtime: rtWithGoalAndSwarm,
+        setShowPlanTip,
+        setShowGoalTip,
+        setShowSwarmTip,
+      });
+    } finally {
+      if (origClientWidth) Object.defineProperty(HTMLElement.prototype, 'clientWidth', origClientWidth);
+      else delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth;
+    }
+    expect(setShowPlanTip).toHaveBeenCalledWith(false);
+    expect(setShowGoalTip).toHaveBeenCalledWith(false);
+    expect(setShowSwarmTip).toHaveBeenCalledWith(false);
+  });
+
+  it('菜单按 menuActions 渲染固定动作（含 Swarm）且文字保持不换行；不支持项不出现', async () => {
     const onToggleSwarmMode = vi.fn();
     const container = renderFooter({
       runtime: { ...runtime(), capabilities: { goal: true, steer: true, fork: true, compact: true, tower: true, swarm: true } },
@@ -274,6 +347,7 @@ describe('inline / menu 归属', () => {
       expect(container.textContent).toContain(text);
     }
     const swarmLabel = Array.from(container.querySelectorAll('span')).find((s) => s.textContent === 'Swarm')!;
+    expect(swarmLabel.className).toContain('whitespace-nowrap');
     await click(swarmLabel);
     expect(onToggleSwarmMode).toHaveBeenCalledTimes(1);
     // 账号切换固定项不受 menuActions 影响。
@@ -287,47 +361,20 @@ describe('inline / menu 归属', () => {
   });
 });
 
-describe('语音菜单入口', () => {
-  it('voice=menu 时菜单可达；点击启动录音并关闭菜单', async () => {
-    const onToggleVoiceInput = vi.fn();
-    const setShowMore = vi.fn();
-    const container = renderFooter(
-      { onToggleVoiceInput, setShowMore },
-      { mobile: { placements: { voice: 'menu' } } },
-    );
-    expect(label(container, '语音输入')).toBeNull();
-    expect(container.textContent).toContain('语音输入');
-    const row = Array.from(container.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').trim() === '语音输入',
-    );
-    expect(row?.getAttribute('aria-pressed')).toBe('false');
-    await click(row ?? null);
-    expect(onToggleVoiceInput).toHaveBeenCalledTimes(1);
-    expect(setShowMore).toHaveBeenCalledWith(false);
+describe('语音按钮非可配置且严格受 sttEnabled 开关控制', () => {
+  it('sttEnabled=true 时语音按钮紧邻发送显示且不进入加号菜单；sttEnabled=false 时隐藏', () => {
+    const enabled = renderFooter({ sttEnabled: true });
+    expect(label(enabled, '语音输入')).toBeTruthy();
+    expect(enabled.textContent).not.toContain('语音输入');
 
-    const stopToggle = vi.fn();
-    const active = renderFooter(
-      { onToggleVoiceInput: stopToggle, sttActive: true },
-      { mobile: { placements: { voice: 'menu' } } },
-    );
-    expect(active.textContent).toContain('点击停止录音');
-    const stopRow = Array.from(active.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').trim() === '点击停止录音',
-    );
-    expect(stopRow?.getAttribute('aria-pressed')).toBe('true');
-    await click(stopRow ?? null);
-    expect(stopToggle).toHaveBeenCalledTimes(1);
-  });
-
-  it('voice 默认 inline 时菜单不重复出现', () => {
-    const container = renderFooter();
-    expect(label(container, '语音输入')).toBeTruthy();
-    expect(container.textContent).not.toContain('语音输入');
+    const disabled = renderFooter({ sttEnabled: false, sttActive: false });
+    expect(label(disabled, '语音输入')).toBeNull();
+    expect(disabled.textContent).not.toContain('语音输入');
   });
 });
 
-describe('长文展开三态', () => {
-  it('auto：无长文仅菜单；长文内联且菜单仍保留', () => {
+describe('放大输入框 Option B（auto / menu）与折叠黄色高亮', () => {
+  it('auto：无长文仅菜单；长文或已展开内联且展开后折叠按钮呈现 var(--accent) 黄色高亮', () => {
     const short = renderFooter();
     expect(label(short, '放大输入框')).toBeNull();
     expect(short.textContent).toContain('放大输入框');
@@ -335,13 +382,15 @@ describe('长文展开三态', () => {
     const long = renderFooter({ isOverThreeLines: true });
     expect(label(long, '放大输入框')).toBeTruthy();
     expect(long.textContent).toContain('放大输入框');
+
+    const expanded = renderFooter({ showExpandedInput: true });
+    const collapseBtn = label(expanded, '收起');
+    expect(collapseBtn).toBeTruthy();
+    expect(collapseBtn!.style.color).toContain('var(--accent)');
+    expect(collapseBtn!.getAttribute('aria-pressed')).toBe('true');
   });
 
-  it('inline：直显且菜单不重复；menu：展开后仍只走菜单', () => {
-    const inline = renderFooter({}, { mobile: { placements: { expand: 'inline' } } });
-    expect(label(inline, '放大输入框')).toBeTruthy();
-    expect(inline.textContent).not.toContain('放大输入框');
-
+  it('menu：展开后仍只走菜单，且菜单内折叠图标高亮 accent', () => {
     const menu = renderFooter({}, { mobile: { placements: { expand: 'menu' } } });
     expect(label(menu, '放大输入框')).toBeNull();
     expect(menu.textContent).toContain('放大输入框');
@@ -349,6 +398,7 @@ describe('长文展开三态', () => {
     const expanded = renderFooter({ showExpandedInput: true }, { mobile: { placements: { expand: 'menu' } } });
     expect(label(expanded, '收起')).toBeNull();
     expect(expanded.textContent).toContain('收起');
+    expect(expanded.querySelector('svg.text-accent')).toBeTruthy();
   });
 });
 

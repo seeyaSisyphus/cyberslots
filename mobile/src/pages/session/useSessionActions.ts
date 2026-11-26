@@ -60,6 +60,7 @@ export interface UseSessionActionsParams {
   isPlan: boolean;
   goalCapable: boolean;
   goalMode: boolean;
+  swarmMode?: boolean;
   setGoalMode: Dispatch<SetStateAction<boolean>>;
   setSwarmMode?: Dispatch<SetStateAction<boolean>>;
   setXagentOpen: Dispatch<SetStateAction<boolean>>;
@@ -68,6 +69,7 @@ export interface UseSessionActionsParams {
   headerDshPresetId: string;
   setShowPlanTip: Dispatch<SetStateAction<boolean>>;
   setShowGoalTip: Dispatch<SetStateAction<boolean>>;
+  setShowSwarmTip?: Dispatch<SetStateAction<boolean>>;
   busy: boolean;
   sending: boolean;
   canFlipStop: boolean;
@@ -188,6 +190,7 @@ export function useSessionActions({
   isPlan,
   goalCapable,
   goalMode,
+  swarmMode = false,
   setGoalMode,
   setSwarmMode,
   setXagentOpen,
@@ -196,6 +199,7 @@ export function useSessionActions({
   headerDshPresetId,
   setShowPlanTip,
   setShowGoalTip,
+  setShowSwarmTip,
   busy,
   sending,
   canFlipStop,
@@ -321,6 +325,10 @@ export function useSessionActions({
     if (ok) onOk();
   };
 
+  const swarmKind = composerSwarmKind(engine, runtime?.capabilities);
+  const nativeSwarmOn = !!runtime?.swarm;
+  const swarmActive = swarmKind === 'session-toggle' ? nativeSwarmOn : swarmKind === 'slash-prefix' ? swarmMode : false;
+
   useEffect(() => {
     setGoalMode(false);
     setSwarmMode?.(false);
@@ -331,6 +339,9 @@ export function useSessionActions({
   useEffect(() => {
     if (!isPlan) setShowPlanTip(false);
   }, [isPlan, sessionId, setShowPlanTip]);
+  useEffect(() => {
+    if (!swarmActive) setShowSwarmTip?.(false);
+  }, [swarmActive, sessionId, setShowSwarmTip]);
 
   const fetchRuntimeGuarded = useCallback(async () => {
     const expectedPushGen = getRuntimePushGen(sessionId);
@@ -369,29 +380,29 @@ export function useSessionActions({
     setGoalMode(active);
   };
 
-  const swarmKind = composerSwarmKind(engine, runtime?.capabilities);
-  const nativeSwarmOn = !!runtime?.swarm;
   const toggleSwarmMode = useCallback((): void => {
     if (swarmKind === 'session-toggle') {
       const next = !nativeSwarmOn;
       void client
         .call('session.setSwarm', { sessionId, active: next }, 60_000)
-        .then(() => fetchRuntimeGuarded())
+        .then(() => {
+          showToast(next ? t('swarmModeToastOn') : t('swarmModeToastOff'));
+          return fetchRuntimeGuarded();
+        })
         .catch(() => showToast(t('swarmSwitchFailed')));
       return;
     }
     if (swarmKind === 'slash-prefix') {
-      setSwarmMode?.((prev) => {
-        const next = !prev;
-        if (next) {
-          setGoalMode(false);
-          useRemoteStore.getState().setDraftXAgent(sessionId, undefined);
-          setXagentOpen(false);
-        }
-        return next;
-      });
+      const next = !swarmMode;
+      setSwarmMode?.(next);
+      if (next) {
+        setGoalMode(false);
+        useRemoteStore.getState().setDraftXAgent(sessionId, undefined);
+        setXagentOpen(false);
+      }
+      showToast(next ? t('swarmModeToastOn') : t('swarmModeToastOff'));
     }
-  }, [fetchRuntimeGuarded, nativeSwarmOn, sessionId, setGoalMode, setSwarmMode, setXagentOpen, showToast, swarmKind, t]);
+  }, [fetchRuntimeGuarded, nativeSwarmOn, sessionId, setGoalMode, setSwarmMode, setXagentOpen, showToast, swarmKind, swarmMode, t]);
 
   const setTowerMode = (active: boolean): void => {
     void client

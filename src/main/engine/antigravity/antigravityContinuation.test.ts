@@ -61,6 +61,12 @@ describe('parseAntigravitySubagentQuotaFailure', () => {
       workerName: 'Codebase Researcher',
       detail: hardQuota,
     });
+    const thirdPartyQuota = 'Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s.';
+    expect(parseAntigravitySubagentQuotaFailure(text.replace(hardQuota, thirdPartyQuota))).toEqual({
+      childId: CHILD,
+      workerName: 'Codebase Researcher',
+      detail: thirdPartyQuota,
+    });
 
     // 通用 429 瞬时限流不得误归类为硬额度
     const generic429 = 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';

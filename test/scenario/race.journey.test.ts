@@ -492,4 +492,611 @@ describe('赛马全链旅程（场景）', () => {
     const resolved = resolveRaceStats(g);
     expect(resolved?.total.costUsd ?? 0).toBeGreaterThan(0);
   }, 60_000);
+
+  it('J12 §4.1b 未交付 reopen 追加续修并过审交付：宿主卡原位「继续修复中→已交付」且绝不误报人工放行', async () => {
+    let auditShouldPass = false;
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('你是独立审计员')) {
+          return auditShouldPass
+            ? '## 审计结论\n问题已全部修复。\nVERDICT: PASS'
+            : '## 审计结论\n1. 边界条件缺失。\nVERDICT: FAIL';
+        }
+        if (ctx.prompt.includes('审计未通过')) {
+          return {
+            text: '已修复审计问题。\nREPAIR_DECISION: ACCEPT_ALL',
+            writes: [{ path: 'a.ts', content: `export const X = '${auditShouldPass ? 'FIXED' : 'WIP'}';\n` }],
+          };
+        }
+        return raceScript(() => '已按方案完成改动。')(ctx);
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+
+    const host = await world.sessions.create({ engine: 'omp', cwd: workDir, title: 'J12宿主' });
+    const g = world.races.create({
+      prompt: '把 X 改成 FIXED',
+      cwd: workDir,
+      roles: ROLES,
+      maxRepairRounds: 1,
+      parentSessionId: host.id,
+    });
+    await until(world, 'judging', () => g.stage === 'judging');
+    world.races.adopt(g.id, 'adoptA');
+    await until(world, 'finalPlan', () => !!g.finalPlan);
+    world.races.finalize(g.id);
+    await until(world, 'done undelivered', () => g.stage === 'done');
+    await world.races.flushHostDeliveries();
+    expect(raceOutcome(g)).toBe('undelivered');
+
+    const beforeCards = world.sessions.getMessages(host.id).filter((m) => m.kind === 'user' && m.raceResult?.raceId === g.id);
+    expect(beforeCards).toHaveLength(1);
+
+    // 触发 reopen(+2) 后宿主卡原位变更为「继续修复中」
+    auditShouldPass = true;
+    world.races.reopen(g.id, { addRounds: 2 });
+    expect(g.maxRepairRounds).toBe(3);
+    expect(g.outcome).toBeUndefined();
+    await until(world, 'reopen 完赛 delivered', () => g.stage === 'done' && raceOutcome(g) === 'delivered');
+    await world.races.flushHostDeliveries();
+
+    const afterCards = world.sessions.getMessages(host.id).filter((m) => m.kind === 'user' && m.raceResult?.raceId === g.id);
+    expect(afterCards).toHaveLength(1);
+    const card = afterCards[0];
+    expect(card?.kind === 'user' ? card.raceResult?.delivered : undefined).toBe(true);
+    expect(card?.kind === 'user' ? card.raceResult?.reopened : undefined).toBeUndefined();
+    expect(card?.kind === 'user' ? card.text : '').toContain('已交付');
+    const sysTexts = world.sessions
+      .getMessages(host.id)
+      .filter((m) => m.kind === 'system')
+      .map((m) => m.text);
+    expect(sysTexts.some((t) => t.includes('人工放行'))).toBe(false);
+    expect(sysTexts.some((t) => t.includes('续修已完成并通过审计'))).toBe(true);
+  }, 90_000);
+
+  it('J13 §4.2 换执行者干净回退：回退拒收保留改动台账停摆；回退成功后清进度并由新执行者重跑过审', async () => {
+    let builderTurns = 0;
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('请严格按照下面这份') || ctx.prompt.includes('刚才的回合中断了')) {
+          builderTurns += 1;
+          if (builderTurns === 1) {
+            return {
+              text: '首任写一半停住。',
+              writes: [{ path: 'a.ts', content: "export const A = 'first-builder';\n" }],
+            };
+          }
+          return {
+            text: '新执行者从干净基线重新完成。\nREPAIR_DECISION: ACCEPT_ALL',
+            writes: [{ path: 'b.ts', content: "export const B = 'second-builder';\n" }],
+          };
+        }
+        if (ctx.prompt.includes('你是独立审计员')) {
+          return builderTurns < 2
+            ? '## 审计结论\n1. a.ts 不完整。\nVERDICT: FAIL'
+            : '## 审计结论\n实现完整且干净。\nVERDICT: PASS';
+        }
+        if (ctx.prompt.includes('审计未通过')) {
+          builderTurns += 1;
+          return {
+            text: '新执行者干净重做完毕。\nREPAIR_DECISION: ACCEPT_ALL',
+            writes: [{ path: 'b.ts', content: "export const B = 'second-builder';\n" }],
+          };
+        }
+        return raceScript(() => 'ok')(ctx);
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+
+    const host = await world.sessions.create({ engine: 'omp', cwd: workDir, title: 'J13宿主' });
+    const g = world.races.create({ prompt: '重构模块', cwd: workDir, roles: ROLES, maxRepairRounds: 2, parentSessionId: host.id });
+    await until(world, 'judging', () => g.stage === 'judging');
+    world.races.adopt(g.id, 'adoptA');
+    await until(world, 'finalPlan', () => !!g.finalPlan);
+    world.races.finalize(g.id);
+    await until(world, '首轮审 fail 进 repairing', () => g.stage === 'repairing');
+
+    const origRevert = world.sessions.revertBuilderSessions.bind(world.sessions);
+    // 1. 回退拒收：保留 builderSessions 供 UI 切回「保留改动续修」
+    const revertSpy = vi.spyOn(world.sessions, 'revertBuilderSessions').mockResolvedValueOnce({
+      reverted: false,
+      revertedFiles: [],
+      reason: 'conflict',
+    });
+    world.races.updateRole(g.id, 'builder', { engine: 'kimi', modelId: 'k3' }, { revertBuilderChanges: true });
+    await until(world, '回退失败停摆', () => g.interrupted === true);
+    expect(g.error).toMatch(/无法干净回退|Could not cleanly revert/);
+    expect((g.builderSessions?.length ?? 0) + (g.sessions.builder ? 1 : 0)).toBeGreaterThan(0);
+
+    // 2. 再次换用回退并成功回退（真恢复磁盘基线）
+    revertSpy.mockImplementationOnce(origRevert);
+    world.races.updateRole(g.id, 'builder', { engine: 'codex', modelId: 'gpt-5' }, { revertBuilderChanges: true });
+    await until(world, '新执行者从干净基线过审完赛', () => g.stage === 'done');
+    expect(raceOutcome(g)).toBe('delivered');
+    expect(readFileSync(join(workDir, 'b.ts'), 'utf8')).toContain('second-builder');
+  }, 90_000);
+
+  it('J13b §4.1b+4.2 未交付 reopen 换执行者干净回退失败不提前清零台账，重试回退后过审交付', async () => {
+    let auditShouldPass = false;
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('以下是刚完成的方案赛马结果')) {
+          return '已收到赛马结果。';
+        }
+        if (ctx.prompt.includes('你是独立审计员')) {
+          return auditShouldPass
+            ? '## 审计结论\n问题已全部修复。\nVERDICT: PASS'
+            : '## 审计结论\n1. 边界条件缺失。\nVERDICT: FAIL';
+        }
+        if (ctx.prompt.includes('审计未通过')) {
+          return {
+            text: '执行修改完成。\nREPAIR_DECISION: ACCEPT_ALL',
+            writes: [{ path: 'c.ts', content: `export const tag = '${auditShouldPass ? 'clean-reopened' : 'bad-prior'}';\n` }],
+          };
+        }
+        return raceScript(() => '按选定方案执行。')(ctx);
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+
+    const host = await world.sessions.create({ engine: 'omp', cwd: workDir, title: 'J13b宿主' });
+    const g = world.races.create({ prompt: '重构 c.ts', cwd: workDir, roles: ROLES, maxRepairRounds: 1, parentSessionId: host.id });
+    await until(world, 'judging', () => g.stage === 'judging');
+    world.races.adopt(g.id, 'adoptA');
+    await until(world, 'finalPlan', () => !!g.finalPlan);
+    world.races.finalize(g.id);
+    await until(world, 'done undelivered', () => g.stage === 'done');
+    expect(raceOutcome(g)).toBe('undelivered');
+
+    const origRevert = world.sessions.revertBuilderSessions.bind(world.sessions);
+    // 1. reopen(+2, revertBuilderChanges=true) 时若回退拒收：停摆并保留 builderSessions 供保留续修或重试回退
+    const revertSpy = vi.spyOn(world.sessions, 'revertBuilderSessions').mockResolvedValueOnce({
+      reverted: false,
+      revertedFiles: [],
+      reason: 'conflict',
+    });
+    world.races.reopen(g.id, {
+      addRounds: 2,
+      builderConfig: { engine: 'kimi', modelId: 'k3' },
+      revertBuilderChanges: true,
+    });
+    await until(world, 'reopen 回退失败停摆', () => g.interrupted === true);
+    expect(g.stage).toBe('repairing');
+    expect(g.error).toMatch(/无法干净回退|Could not cleanly revert/);
+    expect((g.builderSessions?.length ?? 0) + (g.sessions.builder ? 1 : 0)).toBeGreaterThan(0);
+
+    // 2. 重试回退并由新执行者过审交付（原 bad-prior 文件被清零重建）
+    revertSpy.mockImplementationOnce(origRevert);
+    auditShouldPass = true;
+    world.races.updateRole(g.id, 'builder', { engine: 'codex', modelId: 'gpt-5' }, { revertBuilderChanges: true });
+    await until(world, 'reopen 重试回退后完赛', () => g.stage === 'done');
+    expect(raceOutcome(g)).toBe('delivered');
+    expect(readFileSync(join(workDir, 'c.ts'), 'utf8')).toContain('clean-reopened');
+  }, 90_000);
+
+  it('J14~J16 §4.3 单宿主活跃锁 + 同工作区并发刹车 + 赛中设初审模式', async () => {
+    let releaseRace1Builder: (() => void) | undefined;
+    const releaseRace2Plans: Array<() => void> = [];
+    let r1BuilderBlocked = false;
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('请针对下面的任务，独立产出') && ctx.prompt.includes('R2')) {
+          return {
+            text: PLAN,
+            custom: async () => {
+              await new Promise<void>((r) => {
+                releaseRace2Plans.push(r);
+              });
+            },
+          };
+        }
+        if (!r1BuilderBlocked && ctx.prompt.includes('请严格按照下面这份')) {
+          r1BuilderBlocked = true;
+          return {
+            text: 'R1 built',
+            writes: [{ path: 'a.ts', content: "export const R1 = 1;\n" }],
+            custom: async () => {
+              await new Promise<void>((r) => {
+                releaseRace1Builder = r;
+              });
+            },
+          };
+        }
+        return raceScript(() => 'ok')(ctx);
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+
+    const host1 = await world.sessions.create({ engine: 'omp', cwd: workDir, title: '宿主1' });
+    const host2 = await world.sessions.create({ engine: 'omp', cwd: workDir, title: '宿主2' });
+
+    const r1 = world.races.create({ prompt: 'R1 任务', cwd: workDir, roles: ROLES, parentSessionId: host1.id });
+    // J14 §4.3A：同一宿主对话仍有未完结赛马 → 硬拒
+    expect(() =>
+      world.races.create({ prompt: '并发第二场', cwd: workDir, roles: ROLES, parentSessionId: host1.id }),
+    ).toThrow('race_host_active_conflict');
+
+    await until(world, 'r1 judging', () => r1.stage === 'judging');
+    world.races.adopt(r1.id, 'adoptA');
+    await until(world, 'r1 finalPlan', () => !!r1.finalPlan);
+    world.races.finalize(r1.id);
+    await until(world, 'r1 building blocked', () => r1.stage === 'building' && releaseRace1Builder !== undefined);
+
+    // J15 + J16：宿主 2 在同工作区建 r2（起初 off），planning 中动态切 designate(adoptA)
+    const r2 = world.races.create({ prompt: 'R2 任务', cwd: workDir, roles: ROLES, preJudgeMode: 'off', parentSessionId: host2.id });
+    await until(world, 'r2 planning 等放行', () => r2.stage === 'planning' && releaseRace2Plans.length >= 2);
+    world.races.setPreJudgeMode(r2.id, { mode: 'designate', designateStrategy: 'adoptA', designateComment: 'fast path' });
+    expect(r2.preJudgeMode).toBe('designate');
+    expect(r2.designateStrategy).toBe('adoptA');
+    for (const release of releaseRace2Plans) release();
+
+    // r2 过 judging 自动采纳 A 并出完 finalPlan，但因 r1 在同 cwd building → 自动刹车停在 judging
+    await until(world, 'r2 自动刹车停在 judging', () => r2.stage === 'judging' && !!r2.finalPlan && Boolean(r2.error));
+    expect(() => world.races.finalize(r2.id)).toThrow('race_cwd_write_conflict');
+
+    // 放行 r1 收官 → 同宿主 host1 再次允许建新场，且 r2 可正常 finalize
+    releaseRace1Builder!();
+    await until(world, 'r1 done', () => r1.stage === 'done');
+    const r3 = world.races.create({ prompt: 'R3 续开', cwd: workDir, roles: ROLES, parentSessionId: host1.id });
+    expect(r3.stage).toBe('planning');
+    world.races.cancel(r3.id);
+
+    world.races.finalize(r2.id);
+    await until(world, 'r2 done', () => r2.stage === 'done');
+    expect(raceOutcome(r2)).toBe('delivered');
+  }, 90_000);
+
+  it('J17 P0-2 repairing 写入 REPAIR_DECISION 后尚未进 auditing 即中断，resume() 直接进重审不白烧一轮修复', async () => {
+    let auditCount = 0;
+    let repairCount = 0;
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('以下是刚完成的方案赛马结果')) return '已收到赛马结果。';
+        if (ctx.prompt.includes('你是独立审计员')) {
+          auditCount += 1;
+          // 第 1 次审计判 FAIL；第 2 次挂起（模拟修复收笔后进审计前/中重启恢复窗口）
+          return auditCount === 1 ? '## 审计结论\n1. 缺 fix.ts。\nVERDICT: FAIL' : HANG;
+        }
+        if (ctx.prompt.includes('审计未通过')) {
+          repairCount += 1;
+          return {
+            text: '已按审计修复。\nREPAIR_DECISION: ACCEPT_ALL',
+            writes: [{ path: 'fix.ts', content: 'export const FIXED = true;\n' }],
+          };
+        }
+        return raceScript(() => '初版完成。')(ctx);
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+
+    const host = await world.sessions.create({ engine: 'omp', cwd: workDir, title: 'J17宿主' });
+    const g = world.races.create({ prompt: '修复 fix.ts', cwd: workDir, roles: ROLES, maxRepairRounds: 3, parentSessionId: host.id });
+    await until(world, 'judging', () => g.stage === 'judging');
+    world.races.adopt(g.id, 'adoptA');
+    await until(world, 'finalPlan', () => !!g.finalPlan);
+    world.races.finalize(g.id);
+    // 等到第 1 轮修复收笔且已发出第 2 次审计（HANG）
+    await until(world, 'repair round 1 decision written', () => g.repairRound === 1 && g.repairHistory?.[0]?.decision === 'accept_all' && auditCount === 2);
+    expect(repairCount).toBe(1);
+
+    // 关闭 world 并把落盘舞台停在「刚写完 REPAIR_DECISION、尚未切 auditing」的中断重启点
+    await world.shutdown();
+    const racesFile = join(state.dir, 'races.json');
+    const saved = JSON.parse(readFileSync(racesFile, 'utf8')) as { races: Array<Record<string, unknown>> };
+    const rec = saved.races.find((r) => r.id === g.id)!;
+    rec.stage = 'repairing';
+    rec.interrupted = true;
+    rec.audit = { passed: false, issues: ['1. 缺 fix.ts。'], body: '## 审计结论\n1. 缺 fix.ts。\nVERDICT: FAIL' };
+    writeFileSync(racesFile, JSON.stringify(saved));
+
+    // 重建 world（audit PASS）并调用 resume()：必须直接送 auditor 复审交付，不得再烧第 2 轮 repair
+    let resumeRepairCount = 0;
+    let resumeAuditCount = 0;
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('以下是刚完成的方案赛马结果')) return '已收到赛马结果。';
+        if (ctx.prompt.includes('你是独立审计员')) {
+          resumeAuditCount += 1;
+          return '## 审计结论\n已修复 fix.ts。\nVERDICT: PASS';
+        }
+        if (ctx.prompt.includes('审计未通过')) {
+          resumeRepairCount += 1;
+          return 'REPAIR_DECISION: ACCEPT_ALL';
+        }
+        return raceScript(() => 'ok')(ctx);
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+
+    const gReloaded = world.races.get(g.id)!;
+    expect(gReloaded.stage).toBe('repairing');
+    expect(gReloaded.interrupted).toBe(true);
+    world.races.resume(g.id);
+
+    await until(world, 'P0-2 resume 直接复审完赛', () => gReloaded.stage === 'done');
+    expect(resumeAuditCount).toBe(1);
+    expect(resumeRepairCount).toBe(0);
+    expect(gReloaded.repairRound).toBe(1);
+    expect(raceOutcome(gReloaded)).toBe('delivered');
+  }, 90_000);
+
+  it('J18 P0-4 + P1-6 异步回退期间阻塞普通 resume，失败释放锁后允许用同一 B2 模型重试回退成功交付', async () => {
+    let auditShouldPass = false;
+    let b2CleanRedoPrompt = '';
+    let hangRepair = true;
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('以下是刚完成的方案赛马结果')) return '已收到赛马结果。';
+        if (ctx.prompt.includes('你是独立审计员')) {
+          return auditShouldPass
+            ? '## 审计结论\n验证通过。\nVERDICT: PASS'
+            : '## 审计结论\n1. 需按基线重做。\nVERDICT: FAIL';
+        }
+        if (ctx.prompt.includes('前任执行者产生的代码改动已被干净回退至基线')) {
+          b2CleanRedoPrompt = ctx.prompt;
+          return {
+            text: '已按干净基线完成修复。\nREPAIR_DECISION: ACCEPT_ALL',
+            writes: [{ path: 'd.ts', content: "export const B2 = 'clean';\n" }],
+          };
+        }
+        if (ctx.prompt.includes('审计未通过')) {
+          if (hangRepair) return HANG;
+          return {
+            text: 'REPAIR_DECISION: ACCEPT_ALL',
+            writes: [{ path: 'd.ts', content: "export const B1 = 'dirty';\n" }],
+          };
+        }
+        return {
+          text: '初版改动完成。',
+          writes: [{ path: 'd.ts', content: "export const B1 = 'initial';\n" }],
+          ...(ctx.prompt.includes('请针对下面的任务，独立产出')
+            ? { text: PLAN, writes: [] }
+            : ctx.prompt.includes('这是其余') && ctx.prompt.includes('反驳')
+              ? { text: REBUTTAL, writes: [] }
+              : ctx.prompt.includes('你是这场方案赛马的裁判')
+                ? { text: FINAL_PLAN, writes: [] }
+                : {}),
+        };
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+
+    const host = await world.sessions.create({ engine: 'omp', cwd: workDir, title: 'J18宿主' });
+    const g = world.races.create({ prompt: '重构 d.ts', cwd: workDir, roles: ROLES, maxRepairRounds: 3, parentSessionId: host.id });
+    await until(world, 'judging', () => g.stage === 'judging');
+    world.races.adopt(g.id, 'adoptA');
+    await until(world, 'finalPlan', () => !!g.finalPlan);
+    world.races.finalize(g.id);
+    await until(world, '进入 repairing 且 builder 挂起', () => g.stage === 'repairing' && g.repairRound === 1);
+
+    const origRevert = world.sessions.revertBuilderSessions.bind(world.sessions);
+    let resolveDeferredRevert: ((res: { reverted: boolean; revertedFiles: string[]; reason?: string }) => void) | undefined;
+    const revertSpy = vi.spyOn(world.sessions, 'revertBuilderSessions').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDeferredRevert = resolve;
+        }),
+    );
+
+    const b2Cfg = { engine: 'kimi' as const, modelId: 'k3' };
+    world.races.updateRole(g.id, 'builder', b2Cfg, { revertBuilderChanges: true });
+    await until(world, '进入异步回退锁', () => g.revertingBuilder === true && resolveDeferredRevert !== undefined);
+
+    // P0-4 + NEW-P0-2：回退期间普通 resume、并发 updateRole 与 overrideAudit 必须全被拒，既不解锁也不起跑新回合
+    const spawnsBeforeResume = world.prompts.size;
+    world.races.resume(g.id);
+    world.races.updateRole(g.id, 'builder', { engine: 'codex', modelId: 'gpt-5' }, { revertBuilderChanges: false });
+    world.races.updateRole(g.id, 'auditor', { engine: 'claude', modelId: 'opus' });
+    world.races.overrideAudit(g.id);
+    await sleep(30);
+    expect(g.revertingBuilder).toBe(true);
+    expect(g.stage).toBe('repairing');
+    expect(g.sessions.builder).toBeUndefined();
+    expect(revertSpy).toHaveBeenCalledTimes(1);
+    expect(world.prompts.size).toBe(spawnsBeforeResume);
+
+    // 首次回退失败 → 锁自动释放并保留 builderSessions，roles.builder 已更新为 B2
+    resolveDeferredRevert!({ reverted: false, revertedFiles: [], reason: 'conflict' });
+    await until(world, '回退失败停摆且锁已释放', () => g.interrupted === true && !g.revertingBuilder);
+    expect(g.roles.builder).toEqual(b2Cfg);
+    expect(g.sessions.builder).toBeUndefined();
+    expect((g.builderSessions?.length ?? 0)).toBeGreaterThan(0);
+
+    // P1-6：冲突解除后用完全相同的 B2 配置重试 updateRole(..., { revertBuilderChanges: true }) 必须真正执行回退并完赛
+    hangRepair = false;
+    auditShouldPass = true;
+    revertSpy.mockImplementationOnce(origRevert);
+    world.races.updateRole(g.id, 'builder', b2Cfg, { revertBuilderChanges: true });
+
+    await until(world, '同模型 B2 重试回退后完赛', () => g.stage === 'done');
+    expect(revertSpy).toHaveBeenCalledTimes(2);
+    expect(raceOutcome(g)).toBe('delivered');
+    expect(b2CleanRedoPrompt).toContain('干净回退至基线');
+    expect(b2CleanRedoPrompt).not.toContain('保留前任已正确落实的改动');
+    expect(readFileSync(join(workDir, 'd.ts'), 'utf8')).toContain("B2 = 'clean'");
+  }, 90_000);
+
+  it('J19 NEW-P1-1 + NEW-P2-3 + NEW-P2-4 修完未审前中断换新执行者回退必跑 B2，且旧空台账 reopen 重启不额外送轮', async () => {
+    let auditCalls = 0;
+    let b2Ran = false;
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('以下是刚完成的方案赛马结果')) return '已收到赛马结果。';
+        if (ctx.prompt.includes('你是独立审计员')) {
+          auditCalls += 1;
+          if (auditCalls === 1) return '## 审计结论\n1. 缺 fix.ts。\nVERDICT: FAIL';
+          if (auditCalls === 2) return HANG; // 挂住第 2 次审计，制造修完已写 decision 的重启点
+          return b2Ran
+            ? '## 审计结论\nB2 干净重做已通过。\nVERDICT: PASS'
+            : '## 审计结论\n1. B2 尚未执行。\nVERDICT: FAIL';
+        }
+        if (ctx.prompt.includes('前任执行者产生的代码改动已被干净回退至基线')) {
+          b2Ran = true;
+          return {
+            text: 'B2 已按干净基线完成。\nREPAIR_DECISION: ACCEPT_ALL',
+            writes: [{ path: 'e.ts', content: "export const E = 'b2-rebuilt';\n" }],
+          };
+        }
+        if (ctx.prompt.includes('审计未通过')) {
+          return {
+            text: 'B1 初次修复。\nREPAIR_DECISION: ACCEPT_ALL',
+            writes: [{ path: 'e.ts', content: "export const E = 'b1-dirty';\n" }],
+          };
+        }
+        return {
+          text: '初版改动完成。',
+          writes: [{ path: 'e.ts', content: "export const E = 'b1-init';\n" }],
+          ...(ctx.prompt.includes('请针对下面的任务，独立产出')
+            ? { text: PLAN, writes: [] }
+            : ctx.prompt.includes('这是其余') && ctx.prompt.includes('反驳')
+              ? { text: REBUTTAL, writes: [] }
+              : ctx.prompt.includes('你是这场方案赛马的裁判')
+                ? { text: FINAL_PLAN, writes: [] }
+                : {}),
+        };
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+
+    const host = await world.sessions.create({ engine: 'omp', cwd: workDir, title: 'J19宿主' });
+    const g = world.races.create({ prompt: '重构 e.ts', cwd: workDir, roles: ROLES, maxRepairRounds: 2, parentSessionId: host.id });
+    await until(world, 'judging', () => g.stage === 'judging');
+    world.races.adopt(g.id, 'adoptA');
+    await until(world, 'finalPlan', () => !!g.finalPlan);
+    world.races.finalize(g.id);
+    await until(world, 'round 1 decision written', () => g.repairRound === 1 && g.repairHistory?.[0]?.decision === 'accept_all' && auditCalls === 2);
+
+    // 把现场停在「round 1 刚写完 decision、尚未进入 auditing」的中断重启点
+    await world.shutdown();
+    const racesFile = join(state.dir, 'races.json');
+    const saved = JSON.parse(readFileSync(racesFile, 'utf8')) as { races: Array<Record<string, unknown>> };
+    const rec = saved.races.find((r) => r.id === g.id)!;
+    rec.stage = 'repairing';
+    rec.interrupted = true;
+    rec.revertingBuilder = true; // NEW-P2-4：验证载入清理掉残留瞬态锁
+    rec.audit = { passed: false, issues: ['1. 缺 fix.ts。'], body: '## 审计结论\n1. 缺 fix.ts。\nVERDICT: FAIL' };
+    writeFileSync(racesFile, JSON.stringify(saved));
+
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('以下是刚完成的方案赛马结果')) return '已收到赛马结果。';
+        if (ctx.prompt.includes('你是独立审计员')) {
+          return b2Ran
+            ? '## 审计结论\nB2 干净重做已通过。\nVERDICT: PASS'
+            : '## 审计结论\n1. B2 尚未执行。\nVERDICT: FAIL';
+        }
+        if (ctx.prompt.includes('前任执行者产生的代码改动已被干净回退至基线')) {
+          b2Ran = true;
+          return {
+            text: 'B2 已按干净基线完成。\nREPAIR_DECISION: ACCEPT_ALL',
+            writes: [{ path: 'e.ts', content: "export const E = 'b2-rebuilt';\n" }],
+          };
+        }
+        return raceScript(() => 'ok')(ctx);
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+
+    const gReloaded = world.races.get(g.id)!;
+    expect(gReloaded.revertingBuilder).toBeUndefined();
+
+    // NEW-P1-1：用户换 B2 并勾选回退前任改动，必须先跑 B2 再审计交付，不能跳过 B2 直审空工作区
+    world.races.updateRole(g.id, 'builder', { engine: 'kimi', modelId: 'k3-b2' }, { revertBuilderChanges: true });
+    await until(world, 'NEW-P1-1 B2 干净重做并过审交付', () => gReloaded.stage === 'done');
+    expect(b2Ran).toBe(true);
+    expect(gReloaded.repairRound).toBe(1);
+    expect(raceOutcome(gReloaded)).toBe('delivered');
+    expect(readFileSync(join(workDir, 'e.ts'), 'utf8')).toContain('b2-rebuilt');
+
+    // NEW-P2-3：空台账旧数据 reopen(+1) 后中断重启，resume 只开 1 轮（repairRound 2 -> 3），不多送轮
+    await world.shutdown();
+    const legacySaved = JSON.parse(readFileSync(racesFile, 'utf8')) as { races: Array<Record<string, unknown>> };
+    const legacyRec: Record<string, unknown> = {
+      ...legacySaved.races.find((r) => r.id === g.id)!,
+      id: 'race-legacy-reopen',
+      stage: 'done',
+      outcome: 'undelivered',
+      delivered: false,
+      repairRound: 2,
+      maxRepairRounds: 2,
+      audit: { passed: false, issues: ['1. legacy issue'] },
+    };
+    delete legacyRec.repairHistory;
+    legacySaved.races.push(legacyRec);
+    writeFileSync(racesFile, JSON.stringify(legacySaved));
+
+    let legacyAuditCount = 0;
+    let legacyRepairCount = 0;
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('以下是刚完成的方案赛马结果')) return '已收到赛马结果。';
+        if (ctx.prompt.includes('你是独立审计员')) {
+          legacyAuditCount += 1;
+          return '## 审计结论\n1. 仍未通过。\nVERDICT: FAIL';
+        }
+        if (ctx.prompt.includes('REPAIR_DECISION')) {
+          legacyRepairCount += 1;
+          return { text: '修复。\nREPAIR_DECISION: ACCEPT_ALL', writes: [{ path: 'e.ts', content: "export const E = 'legacy-r3';\n" }] };
+        }
+        return raceScript(() => 'ok')(ctx);
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+
+    const gLegacy = world.races.get('race-legacy-reopen')!;
+    let resolveDeferredLegacyRevert: ((res: { reverted: boolean; revertedFiles: string[]; reason?: string }) => void) | undefined;
+    vi.spyOn(world.sessions, 'revertBuilderSessions').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveDeferredLegacyRevert = resolve;
+        }),
+    );
+    world.races.reopen(gLegacy.id, { addRounds: 1, revertBuilderChanges: true });
+    await until(world, 'legacy reopen 停在异步回退窗口', () => gLegacy.revertingBuilder === true && resolveDeferredLegacyRevert !== undefined);
+    expect(gLegacy.repairRound).toBe(2);
+    expect(gLegacy.maxRepairRounds).toBe(3);
+    expect(gLegacy.repairHistory).toHaveLength(1);
+    // 模拟 reopen 后、异步回退完成且首轮尚未开启即应用重启再 resume
+    await world.shutdown();
+    const legacyAfterReopen = JSON.parse(readFileSync(racesFile, 'utf8')) as { races: Array<Record<string, unknown>> };
+    const reopenedRec = legacyAfterReopen.races.find((r) => r.id === 'race-legacy-reopen')!;
+    reopenedRec.interrupted = true;
+    writeFileSync(racesFile, JSON.stringify(legacyAfterReopen));
+
+    legacyAuditCount = 0;
+    legacyRepairCount = 0;
+    world = createWorld(
+      state.dir,
+      (ctx) => {
+        if (ctx.prompt.includes('以下是刚完成的方案赛马结果')) return '已收到赛马结果。';
+        if (ctx.prompt.includes('你是独立审计员')) {
+          legacyAuditCount += 1;
+          return '## 审计结论\n1. 仍未通过。\nVERDICT: FAIL';
+        }
+        if (ctx.prompt.includes('REPAIR_DECISION')) {
+          legacyRepairCount += 1;
+          return { text: '修复。\nREPAIR_DECISION: ACCEPT_ALL', writes: [{ path: 'e.ts', content: "export const E = 'legacy-r3';\n" }] };
+        }
+        return raceScript(() => 'ok')(ctx);
+      },
+      { settleMsOverride: 5, emptyTextRetryDelayMs: 5 },
+    );
+    const gLegacyResume = world.races.get('race-legacy-reopen')!;
+    world.races.resume(gLegacyResume.id);
+    await until(world, 'legacy reopen 恰好只跑 1 轮后收敛 undelivered', () => gLegacyResume.stage === 'done');
+    expect(gLegacyResume.repairRound).toBe(3);
+    expect(legacyRepairCount).toBe(1);
+    expect(legacyAuditCount).toBe(1);
+    expect(raceOutcome(gLegacyResume)).toBe('undelivered');
+  }, 90_000);
 });

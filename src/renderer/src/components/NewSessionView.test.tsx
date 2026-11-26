@@ -603,30 +603,4 @@ describe('NewSessionView 新手软着陆与引导直达', () => {
     expect(localStorage.getItem('cyberslots:onboarding-starter-dismissed')).toBe('true');
     expect(container.querySelector('[data-testid="new-session-starter-card"]')).toBeNull();
   });
-
-  it('收到 newSessionPickFolderNonce 信号时自动拉起目录选择器并消费信号', async () => {
-    const dialogPickFolder = vi.fn().mockResolvedValue(null);
-    (window as unknown as { cyberslots: unknown }).cyberslots = {
-      worktreeInspect: vi.fn().mockResolvedValue({ available: true, nonGitFolders: [] }),
-      dialogPickFolder,
-    };
-    const clearNewSessionPickFolder = vi.fn(() => {
-      useChatStore.setState({ newSessionPickFolderNonce: 0 });
-    });
-    useChatStore.setState({
-      sessions: [],
-      settings: {
-        workspaces: [],
-        engineOrder: ['codex', 'kimi'],
-        language: 'zh',
-        folderPickerMode: 'native',
-      } as unknown as AppSettings,
-      newSessionPickFolderNonce: 1,
-      clearNewSessionPickFolder,
-    });
-
-    await mount();
-    expect(clearNewSessionPickFolder).toHaveBeenCalledTimes(1);
-    expect(dialogPickFolder).toHaveBeenCalledTimes(1);
-  });
 });

@@ -9,10 +9,27 @@
  */
 
 import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
+import { serializeSelections } from '@shared/selectionChips';
 import type { UnifiedMessage } from '@shared/types';
 
 /** 工具调用消息（IR）。 */
 type ToolCallMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
+type UserMsg = Extract<UnifiedMessage, { kind: 'user' }>;
+
+/**
+ * 用户消息文本 + 选区信封合流（五个原生 codec 共用单一真源）：
+ * 现代持久化在 `m.text` 仅存用户可见短文（纯浏览器批注为空串），选区本体存于
+ * `m.selections`；历史上旧消息可能已将信封内联在 `m.text` 开头。此处先判重再前置，
+ * 避免切引擎后纯批注整轮丢指令，也不对历史消息重复序列化。
+ */
+export function userMessageTextWithSelections(m: Pick<UserMsg, 'text' | 'selections'>): string {
+  const raw = m.text ?? '';
+  if (!m.selections?.length) return raw;
+  const envelope = serializeSelections(m.selections);
+  if (!envelope) return raw;
+  if (raw.startsWith(envelope)) return raw;
+  return raw.trim() ? `${envelope}${raw}` : envelope.trimEnd();
+}
 
 /** 工具结果正文：IR 的 `content.text` / `content.patch` **全文，不截断** —— 这正是
  *  原生 transcript 档相对文本种子（工具输出 700 字符预览）的核心增益。两者都在时并列

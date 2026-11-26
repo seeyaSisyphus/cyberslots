@@ -1,15 +1,102 @@
 import { buildRecordingSelectionText } from '@shared/selectionChips';
 import type { AnnotationSelection } from '@shared/types';
-import type { WebErrorReport, WebRecordingEvidence } from '@shared/webBrowser';
+import type { WebAnnotation, WebErrorReport, WebExternalAnnotationPayload, WebRecordingEvidence } from '@shared/webBrowser';
 
+import { translate } from '../i18n';
 import {
-  buildExternalAnnotationMessage,
-  buildWebAnnotationMessage,
   buildWebErrorReportMessage,
 } from './chatStoreHelpers';
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
+import { showToast } from './toastStore';
 import { useWebAcceptStore } from './webAcceptStore';
 import { gateWebSend, scanTextSensitive } from './webSendGateStore';
+
+/** 将内置浏览器批注转为会话选区结构（不带 thumbDataUrl 大串，完整保留定位/源码/组件元数据）。 */
+export function webAnnotationToSelection(a: WebAnnotation, stale = false): AnnotationSelection {
+  const attachmentPaths = [a.attachmentPath, ...(a.pastedPaths ?? [])].filter((p): p is string => !!p);
+  return {
+    id: a.id,
+    kind: 'annotation',
+    instruction: a.instruction,
+    selector: a.selector || undefined,
+    componentPath: a.componentPath,
+    componentSource: a.componentSource,
+    url: a.url,
+    box: a.box,
+    title: a.title || undefined,
+    ownership: a.ownership,
+    framePath: a.framePath?.length ? a.framePath : undefined,
+    shadowPath: a.shadowPath?.length ? a.shadowPath : undefined,
+    microApp: a.microApp,
+    elementText: a.elementText || undefined,
+    styleSummary: a.styleSummary || undefined,
+    viewport: a.viewport?.width ? a.viewport : undefined,
+    scroll: a.viewport?.width ? a.scroll : undefined,
+    consoleErrors: a.consoleErrors?.length ? a.consoleErrors : undefined,
+    region: a.region,
+    frameStale: a.frameStale || undefined,
+    stale: stale && !!a.selector ? true : undefined,
+    attachmentPath: a.attachmentPath ?? attachmentPaths[0],
+    attachmentPaths: attachmentPaths.length > 1 ? attachmentPaths : undefined,
+  };
+}
+
+/** 将外部窗口批注（来源 2 无 CDP 降级形态）转为可渲染为魔法贴卡的 AnnotationSelection 列表。 */
+export function externalAnnotationToSelections(payload: WebExternalAnnotationPayload): AnnotationSelection[] {
+  const stamp = Date.now().toString(36);
+  return payload.items.map((item, idx) => ({
+    id: `ext-${stamp}-${idx}`,
+    kind: 'annotation',
+    instruction: item.instruction,
+    url: payload.windowTitle,
+    ownership: 'external',
+    region: true,
+    box: item.box,
+    windowTitle: payload.windowTitle,
+    screenshotSize: { width: payload.width, height: payload.height },
+    attachmentPath: item.attachmentPath,
+  }));
+}
+
+/** 统一批注投递/排队守卫：归档阻止；回合进行中/等待/在途/已有排队 → 入队并 toast；空闲 → 直接发送。 */
+function deliverOrQueuePrompt(
+  get: ChatGetFn,
+  sessionId: string,
+  opts: {
+    text: string;
+    attachments?: string[];
+    selections?: AnnotationSelection[];
+    queuedMessage?: string;
+    archivedMessage?: string;
+  },
+): 'sent' | 'queued' | 'blocked' {
+  const meta = get().sessions.find((m) => m.id === sessionId);
+  if (meta?.archived) {
+    showToast({ message: opts.archivedMessage ?? translate('webAnnArchivedBlocked'), kind: 'error' });
+    return 'blocked';
+  }
+  const status = meta?.status;
+  const busy =
+    status === 'running' ||
+    status === 'awaiting' ||
+    !!get().sending[sessionId] ||
+    !!get().dispatching[sessionId] ||
+    (get().queues[sessionId]?.length ?? 0) > 0;
+  const attachments = opts.attachments?.length ? opts.attachments : undefined;
+  const selections = opts.selections?.length ? opts.selections : undefined;
+  if (busy) {
+    get().enqueueTo(sessionId, opts.text, attachments, selections);
+    if (opts.queuedMessage) showToast(opts.queuedMessage);
+    return 'queued';
+  }
+  void get()
+    .sendPromptTo(sessionId, opts.text, attachments, undefined, selections)
+    .catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      if (msg) showToast({ message: msg, kind: 'error' });
+    });
+  return 'sent';
+}
 
 export type ChatWebActions = Pick<
   ChatState,
@@ -19,6 +106,7 @@ export type ChatWebActions = Pick<
   | 'consumeWebErrorReportRequest'
   | 'setWebDownloads'
   | 'upsertWebDownload'
+  | 'syncWebAnnotations'
   | 'removeWebAnnotation'
   | 'updateWebAnnotation'
   | 'onWebAnnotationEvent'
@@ -35,6 +123,8 @@ export type ChatWebActions = Pick<
 >;
 
 export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebActions {
+  // 防止用户连点「发送」/「合并发送」在异步确认闸或探活窗口期内重入双发。
+  const sendingAnnotations = new Set<string>();
   return {
     async webOpenInPanel(sessionId, url, expand) {
       // 已弹出为独立窗口时不再展开主窗「已弹出」占位面板或折叠侧栏；若主进程
@@ -98,6 +188,12 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
       });
     },
 
+    syncWebAnnotations(sessionId, items) {
+      set((s) => ({
+        webAnnotations: { ...s.webAnnotations, [sessionId]: items },
+      }));
+    },
+
     removeWebAnnotation(sessionId, annotationId) {
       set((s) => ({
         webAnnotations: {
@@ -105,6 +201,9 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
           [sessionId]: (s.webAnnotations[sessionId] ?? []).filter((a) => a.id !== annotationId),
         },
       }));
+      if (typeof window.cyberslots?.webAnnotationRemove === 'function') {
+        void window.cyberslots.webAnnotationRemove(sessionId, annotationId).catch(() => undefined);
+      }
     },
 
     updateWebAnnotation(sessionId, annotationId, instruction) {
@@ -115,84 +214,131 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
             a.id === annotationId ? { ...a, instruction } : a),
         },
       }));
+      if (typeof window.cyberslots?.webAnnotationUpdate === 'function') {
+        void window.cyberslots.webAnnotationUpdate(sessionId, annotationId, instruction).catch(() => undefined);
+      }
     },
 
     onWebAnnotationEvent(evt) {
       const { sessionId, action, annotation } = evt;
-      if (action === 'collect') {
-        set((s) => ({
-          webAnnotations: {
-            ...s.webAnnotations,
-            [sessionId]: [...(s.webAnnotations[sessionId] ?? []), annotation],
-          },
-        }));
+      // 收集清单以主进程 IPC.webAnnotationsSync 为唯一写通道，防止与清空/发送并发竞态复活幽灵项。
+      if (action === 'collect') return;
+      const meta = get().sessions.find((m) => m.id === sessionId);
+      if (meta?.archived) {
+        showToast({ message: translate('webAnnArchivedBlocked'), kind: 'error' });
         return;
       }
-      // send：单条立即走现有发送管线（元素裁剪图作为附件）。工程环境/外部站点
-      // 先过脱敏确认闸（V1.5：envAnnotateConfirm 开启时；批注为截图+文字，
-      // 无 key 可扫，确认框走「截图可能含敏感信息」文案）。
+      const confirmEnabled = get().settings?.browser.envAnnotateConfirm !== false;
+      if (
+        annotation.ownership !== 'local' &&
+        confirmEnabled &&
+        get().webViews[sessionId]?.popped &&
+        typeof window.cyberslots?.webFocusSession === 'function'
+      ) {
+        void window.cyberslots.webFocusSession(sessionId).catch(() => undefined);
+      }
+      // send：单条立即走现有发送管线（元素裁剪图作为附件，结构化 selection 渲染为魔法贴卡）。
       void gateWebSend({
         kind: 'annotations',
         n: 1,
         n2: annotation.attachmentPath ? 1 : 0,
         url: annotation.url,
         ownership: annotation.ownership,
-        confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+        confirmEnabled,
       }).then((ok) => {
         if (!ok) return;
-        // 验收闭环（§5.6）：批次快照登记（待锚定），回合结束台账有改动才转待验收。
-        useWebAcceptStore.getState().recordAnnotations(sessionId, [annotation]);
-        const text = buildWebAnnotationMessage([annotation], get().settings?.language !== 'en');
+        const sel = webAnnotationToSelection(annotation);
         // 元素裁剪图 + 用户粘贴图（批注卡片里 Ctrl+V 的图主进程已落盘）
         const attachments = [annotation.attachmentPath, ...(annotation.pastedPaths ?? [])]
           .filter((p): p is string => !!p);
-        void get()
-          .sendPromptTo(sessionId, text, attachments.length ? attachments : undefined)
-          .catch(() => undefined);
+        const outcome = deliverOrQueuePrompt(get, sessionId, {
+          text: '',
+          attachments,
+          selections: [sel],
+          queuedMessage: translate('webAnnQueued'),
+        });
+        if (outcome !== 'blocked') {
+          // 验收闭环（§5.6）：批次快照登记（待锚定），回合结束台账有改动才转待验收。
+          useWebAcceptStore.getState().recordAnnotations(sessionId, [annotation]);
+        }
       });
     },
 
     async sendWebAnnotations(sessionId) {
-      const items = get().webAnnotations[sessionId] ?? [];
-      if (!items.length) return;
-      // 清单里混入工程环境/外部站点批注时先过脱敏确认闸（取消则清单原样保留）。
-      const envItem = items.find((a) => a.ownership !== 'local');
-      if (envItem) {
-        const ok = await gateWebSend({
-          kind: 'annotations',
-          n: items.length,
-          n2: items.filter((a) => a.attachmentPath || a.pastedPaths?.length).length,
-          url: envItem.url,
-          ownership: envItem.ownership,
-          confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
-        });
-        if (!ok) return;
-      }
-      // 逐条探活：selector 在 live DOM 不再命中 → 该条降级（文本标注失效，裁剪图仍附上）。
-      const probed = await Promise.all(
-        items.map(async (a) => {
-          if (!a.selector) return { a, alive: false };
-          try {
-            return { a, alive: await window.cyberslots.webAnnotateProbe(sessionId, a.selector, a.framePath, a.shadowPath) };
-          } catch {
-            return { a, alive: false };
+      if (sendingAnnotations.has(sessionId)) return;
+      sendingAnnotations.add(sessionId);
+      try {
+        let items = get().webAnnotations[sessionId] ?? [];
+        // 主窗重载/面板未挂载而弹出窗仍存活时，兜底从主进程 SSOT 拉一次快照避免静默落空。
+        if (!items.length && typeof window.cyberslots?.webAnnotationsSnapshot === 'function') {
+          const snap = await window.cyberslots.webAnnotationsSnapshot(sessionId).catch(() => []);
+          if (Array.isArray(snap) && snap.length > 0) {
+            items = snap;
+            get().syncWebAnnotations(sessionId, snap);
           }
-        }),
-      );
-      // STALE 降级只对有 selector 的条目标记（未附带定位信息的条目无 selector，谈不上探活）
-      const lines = probed.map(({ a, alive }) => (alive || !a.selector ? a : { ...a, selector: `${a.selector}  ⚠ STALE (element not found on current page)` }));
-      const text = buildWebAnnotationMessage(lines, get().settings?.language !== 'en');
-      const attachments = items
-        .flatMap((a) => [a.attachmentPath, ...(a.pastedPaths ?? [])])
-        .filter((p): p is string => !!p);
-      // 立即清空清单：sendPromptTo 的 Promise 要等回合结束才 resolve，await 它再清
-      // 会让清单在引擎输出期间一直挂着（实测：直到中止输出才消失）。
-      set((s) => ({ webAnnotations: { ...s.webAnnotations, [sessionId]: [] } }));
-      // 验收闭环（§5.6）：批次快照取原始条目（不带 STALE 降级标注，复验仍按原 selector 重定位）。
-      useWebAcceptStore.getState().recordAnnotations(sessionId, items);
-      void get()
-        .sendPromptTo(sessionId, text, attachments.length ? attachments : undefined)
-        .catch(() => undefined);
+        }
+        if (!items.length) return;
+        const meta = get().sessions.find((m) => m.id === sessionId);
+        if (meta?.archived) {
+          showToast({ message: translate('webAnnArchivedBlocked'), kind: 'error' });
+          return;
+        }
+        // 清单里混入工程环境/外部站点批注时先过脱敏确认闸（取消则清单原样保留）。
+        const envItem = items.find((a) => a.ownership !== 'local');
+        if (envItem) {
+          const confirmEnabled = get().settings?.browser.envAnnotateConfirm !== false;
+          if (confirmEnabled && get().webViews[sessionId]?.popped && typeof window.cyberslots?.webFocusSession === 'function') {
+            void window.cyberslots.webFocusSession(sessionId).catch(() => undefined);
+          }
+          const ok = await gateWebSend({
+            kind: 'annotations',
+            n: items.length,
+            n2: items.filter((a) => a.attachmentPath || a.pastedPaths?.length).length,
+            url: envItem.url,
+            ownership: envItem.ownership,
+            confirmEnabled,
+          });
+          if (!ok) return;
+        }
+        // 逐条探活：selector 在 live DOM 不再命中 → 该条降级（标注 stale，裁剪图仍附上）。
+        const probed = await Promise.all(
+          items.map(async (a) => {
+            if (!a.selector || typeof window.cyberslots?.webAnnotateProbe !== 'function') return { a, alive: false };
+            try {
+              return { a, alive: await window.cyberslots.webAnnotateProbe(sessionId, a.selector, a.framePath, a.shadowPath) };
+            } catch {
+              return { a, alive: false };
+            }
+          }),
+        );
+        const selections = probed.map(({ a, alive }) => webAnnotationToSelection(a, !!a.selector && !alive));
+        const attachments = items
+          .flatMap((a) => [a.attachmentPath, ...(a.pastedPaths ?? [])])
+          .filter((p): p is string => !!p);
+        // 先确认投递/入队成功（如异步等待期间会话被归档则返回 blocked，保留清单且不记台账）。
+        const outcome = deliverOrQueuePrompt(get, sessionId, {
+          text: '',
+          attachments,
+          selections,
+          queuedMessage: translate('webAnnQueued'),
+        });
+        if (outcome === 'blocked') return;
+        // 仅按本次已发 ids 精确摘除，保留异步确认/探活窗口内用户新收集的批注。
+        const sentIds = new Set(items.map((a) => a.id));
+        set((s) => ({
+          webAnnotations: {
+            ...s.webAnnotations,
+            [sessionId]: (s.webAnnotations[sessionId] ?? []).filter((a) => !sentIds.has(a.id)),
+          },
+        }));
+        if (typeof window.cyberslots?.webAnnotationClear === 'function') {
+          void window.cyberslots.webAnnotationClear(sessionId, [...sentIds]).catch(() => undefined);
+        }
+        // 验收闭环（§5.6）：批次快照取原始条目（不带 STALE 降级标注，复验仍按原 selector 重定位）。
+        useWebAcceptStore.getState().recordAnnotations(sessionId, items);
+      } finally {
+        sendingAnnotations.delete(sessionId);
+      }
     },
 
     appendWebRecordingStep(sessionId, step, index) {
@@ -363,6 +509,11 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
 
     async sendExternalAnnotation(sessionId, payload) {
       if (!payload.items.length) return false;
+      const meta = get().sessions.find((m) => m.id === sessionId);
+      if (meta?.archived) {
+        showToast({ message: translate('webAnnArchivedBlocked'), kind: 'error' });
+        return false;
+      }
       // 外部窗口截图一律按 external 过脱敏闸（V1.5 降级形态；截图无 key 可扫，走截图文案）。
       const ok = await gateWebSend({
         kind: 'extShots',
@@ -374,19 +525,22 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
       });
       // 闸上取消：返回 false 让编辑浮层保留框与指令（对齐清单合并发送「取消则保留」语义）
       if (!ok) return false;
-      const text = buildExternalAnnotationMessage(payload, get().settings?.language !== 'en');
+      const selections = externalAnnotationToSelections(payload);
       // 附件序：各框裁剪图在前，整窗截图殿后（agent 先看局部再看全局），用户粘贴图收尾。
       const attachments = [
         ...payload.items.map((i) => i.attachmentPath),
         payload.fullShotPath,
         ...(payload.extraAttachmentPaths ?? []),
-      ];
+      ].filter((p): p is string => !!p);
       // 不进验收闭环：§5.6 复验依赖内置浏览器视图按 selector/box 重裁，
       // 任意外部窗口无法重截，登记了只会得到无法复验的待验收卡（刻意跳过 record）。
-      void get()
-        .sendPromptTo(sessionId, text, attachments)
-        .catch(() => undefined);
-      return true;
+      const outcome = deliverOrQueuePrompt(get, sessionId, {
+        text: '',
+        attachments,
+        selections,
+        queuedMessage: translate('webAnnQueued'),
+      });
+      return outcome !== 'blocked';
     },
 
     async sendWebErrorReport(sessionId, opts) {

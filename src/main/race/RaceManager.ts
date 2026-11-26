@@ -17,9 +17,28 @@ import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineEventEnvelope, EngineId, SteerCancelResult, UsageInfo } from '@shared/types';
 import { capabilityOf } from '@shared/engineCapabilities';
 import { engineManifest } from '@shared/engines';
-import type { RaceAdoptStrategy, RaceCreateRequest, RaceEvent, RaceEventEnvelope, RaceGroup, RaceOutcome, RaceRole, RaceRoleConfig, RaceSendSteeringOptions, RaceSteerableRole, RaceSteeringDelivery } from '@shared/race';
-import { isTerminalStage, raceOutcome } from '@shared/race';
+import type {
+  RaceAdoptStrategy,
+  RaceBuilderRevertResult,
+  RaceCreateRequest,
+  RaceEvent,
+  RaceEventEnvelope,
+  RaceFinalizeOptions,
+  RaceGroup,
+  RaceOutcome,
+  RaceReopenOptions,
+  RaceRole,
+  RaceRoleConfig,
+  RaceSendSteeringOptions,
+  RaceSetPreJudgeModeOptions,
+  RaceSteerableRole,
+  RaceSteeringDelivery,
+  RaceUpdateRoleOptions,
+} from '@shared/race';
+import { isTerminalStage, raceOutcome, sanitizeRaceMaxRepairRounds, validateDesignateStrategy } from '@shared/race';
+import { viewModelToRemoteRaceGroup } from '@shared/raceSnapshotSync';
 import type { RaceViewEnvelopeHead, RaceViewModel } from '@shared/raceViewModel';
+import type { RemoteRaceGroup } from '@shared/remote';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
 import { buildRaceResultReport } from '@shared/raceResultReport';
 import { RaceNotDeliveredError } from './raceChainError';
@@ -141,6 +160,7 @@ export class RaceManager implements RaceSessionHost {
   private readonly nextId: () => string;
   private readonly deliveryChains = new Map<string, Promise<void>>();
   private readonly lastRevisionSent = new Map<string, number>();
+  private readonly deletingHosts = new Set<string>();
 
   constructor(
     private readonly sessions: SessionPort,
@@ -219,6 +239,21 @@ export class RaceManager implements RaceSessionHost {
   }
 
   create(req: RaceCreateRequest): RaceGroup {
+    if (req.parentSessionId) {
+      for (const existing of this.orchestrator.list()) {
+        if (existing.parentSessionId === req.parentSessionId && existing.stage !== 'done') {
+          throw new Error('race_host_active_conflict');
+        }
+      }
+    }
+    const designateCheck = validateDesignateStrategy(
+      req.preJudgeMode ?? 'off',
+      req.designateStrategy,
+      { hasRacerC: Boolean(req.roles?.racerC) },
+    );
+    if (!designateCheck.ok) {
+      throw new Error('invalid_params: designateStrategy');
+    }
     const id = this.nextId();
     const recipe = req.contextRecipe ? parseRaceContextRecipe(req.contextRecipe) : undefined;
     if (req.contextRecipe && !recipe) throw new Error(L('上下文选择格式无效。', 'Invalid race context recipe.'));
@@ -257,6 +292,7 @@ export class RaceManager implements RaceSessionHost {
     return this.orchestrator.create({
       ...req,
       id,
+      maxRepairRounds: req.maxRepairRounds ?? sanitizeRaceMaxRepairRounds(this.settings.get()?.race?.defaultMaxRepairRounds),
       attachments: attachments?.length ? attachments : undefined,
       contextRecipe: recipe,
       // conversation 仅在快照真实生成时保留赛事级回看摘录；空选择/无效选择不得
@@ -304,6 +340,14 @@ export class RaceManager implements RaceSessionHost {
     return this.remoteProjector.nextHead(raceId, rev);
   }
 
+  /** 构建远程投影 `RemoteRaceGroup`（无正文，同源携带 `isRoleTurnSettling` / `isAwaitingBgDrain`）。 */
+  remoteViewModel(raceId: string, opts: { head?: RaceViewEnvelopeHead } = {}): RemoteRaceGroup | null {
+    const g = this.orchestrator.get(raceId);
+    if (!g) return null;
+    const vm = this.remoteProjector.projectCurrent(g, { includeBodies: false, head: opts.head });
+    return viewModelToRemoteRaceGroup(vm);
+  }
+
   /** 该角色会话是否正处于后台挂起等 drain 窗口（供测试/投影查询）。 */
   isAwaitingBgDrain(sessionId: string): boolean {
     return this.orchestrator.roleRunner.isAwaitingBgDrain(sessionId);
@@ -326,10 +370,34 @@ export class RaceManager implements RaceSessionHost {
     this.runSynchronizedCommand(raceId, () => this.orchestrator.reviseJudge(raceId, annotation));
   }
 
-  finalize(raceId: string): void {
+  finalize(raceId: string, opts?: RaceFinalizeOptions): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'finalize' })) return;
-    log.info('race', 'finalize plan → building', { raceId });
-    this.runSynchronizedCommand(raceId, () => this.orchestrator.finalize(raceId));
+    log.info('race', 'finalize plan → building', { raceId, forceConcurrentWrite: Boolean(opts?.forceConcurrentWrite) });
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.finalize(raceId, opts));
+  }
+
+  /** §4.1b：从未交付（undelivered）显式追加轮数重进 repairing。 */
+  reopen(raceId: string, opts?: RaceReopenOptions): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'reopen' })) return;
+    log.info('race', 'reopen race requested', {
+      raceId,
+      addRounds: opts?.addRounds,
+      swapBuilder: Boolean(opts?.builderConfig),
+      revertBuilderChanges: Boolean(opts?.revertBuilderChanges),
+    });
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.reopen(raceId, opts));
+    this.patchHostCardReopened(raceId);
+  }
+
+  /** §4.3C：赛中切换 AI 初审模式。 */
+  setPreJudgeMode(raceId: string, opts: RaceSetPreJudgeModeOptions): void {
+    if (!this.rejectIfNotAllowed(raceId, { type: 'setPreJudgeMode' })) return;
+    log.info('race', 'set preJudge mode requested', {
+      raceId,
+      mode: opts.mode,
+      hasPreJudgeConfig: Boolean(opts.preJudgeConfig),
+    });
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.setPreJudgeMode(raceId, opts));
   }
 
   /** 重启后继续被打断的赛马（重跑当前阶段）。 */
@@ -346,9 +414,9 @@ export class RaceManager implements RaceSessionHost {
   }
 
   /** 重试前调整角色配置（选手 A/B/C、裁判、执行者、审计）。 */
-  updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig): void {
+  updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig, opts?: RaceUpdateRoleOptions): void {
     if (!this.rejectIfNotAllowed(raceId, { type: 'updateRole', role })) return;
-    this.runSynchronizedCommand(raceId, () => this.orchestrator.updateRole(raceId, role, cfg));
+    this.runSynchronizedCommand(raceId, () => this.orchestrator.updateRole(raceId, role, cfg, opts));
   }
 
   /** 单选手重试：只补跑该选手当前阶段回合。 */
@@ -580,6 +648,18 @@ export class RaceManager implements RaceSessionHost {
       : this.sessions.changesDigest(sessionIds[sessionIds.length - 1] ?? '');
   }
 
+  revertBuilderSessions(
+    hostSessionId: string | undefined,
+    sessionIds: readonly string[],
+    root: string,
+  ): Promise<RaceBuilderRevertResult> {
+    const port = this.sessions as Partial<SessionPort>;
+    if (typeof port.revertBuilderSessions === 'function') {
+      return port.revertBuilderSessions(hostSessionId, sessionIds, root);
+    }
+    return Promise.resolve({ reverted: false, revertedFiles: [], reason: 'unavailable' });
+  }
+
   /** 回合完成判定 —— codex 对大 prompt 会拆多个内部回合（探索回合
    *  正常收束后自发续跑出真正产物），故不能拿第一个 turn.ended 当
    *  交卷：收束后等一段静默期，期间引擎又开新回合就继续等；真安静
@@ -800,7 +880,19 @@ export class RaceManager implements RaceSessionHost {
    *      （现另有存活校验兜底，两处互为防线）。 */
   onSessionDeleted(sessionId: string): void {
     this.unmarkBgDrain(sessionId);
-    this.orchestrator.dropSession(sessionId);
+    this.deletingHosts.add(sessionId);
+    try {
+      // 宿主删除级联：先停止并终止其名下所有未终态赛马，避免子角色继续烧 token 或向已删宿主交付成果。
+      for (const g of this.orchestrator.list()) {
+        if (g.parentSessionId !== sessionId || g.stage === 'done') continue;
+        this.syncCoalescer.cancel(g.id);
+        this.orchestrator.cancel(g.id);
+        this.clearAwaitingBgDrain(g.id);
+      }
+      this.orchestrator.dropSession(sessionId);
+    } finally {
+      this.deletingHosts.delete(sessionId);
+    }
   }
 
   /** 会话是否仍存活（未被删除）—— RaceSessionHost 契约，供 ensureRole 判活。
@@ -918,7 +1010,7 @@ export class RaceManager implements RaceSessionHost {
   private deliverEliminatedAnnouncement(raceId: string, role: RaceRole): void {
     const g = this.orchestrator.get(raceId);
     const parentSessionId = g?.parentSessionId;
-    if (!parentSessionId) return;
+    if (!parentSessionId || !this.isHostDeliveryAllowed(parentSessionId)) return;
     const lang = mainLang();
     const label = raceRoleLabel(role, lang);
     const text =
@@ -926,6 +1018,7 @@ export class RaceManager implements RaceSessionHost {
         ? `✂ Eliminated ${label} mid-race; remaining racers continue`
         : `✂ 赛马中已剔除${label}，剩余选手继续比赛`;
     this.enqueueHostDelivery(raceId, async () => {
+      if (!this.isHostDeliveryAllowed(parentSessionId)) return;
       await (this.sessions as Partial<SessionPort>).appendSystemText?.(parentSessionId, text).catch((err) => {
         log.warn('race', 'announce eliminated failed', { raceId, role }, err);
       });
@@ -935,7 +1028,7 @@ export class RaceManager implements RaceSessionHost {
   private deliverRaceDoneToHost(raceId: string, event: Extract<RaceEvent, { type: 'race.done' }>): void {
     const g = this.orchestrator.get(raceId);
     const parentSessionId = g?.parentSessionId;
-    if (!g || !parentSessionId) return;
+    if (!g || !parentSessionId || !this.isHostDeliveryAllowed(parentSessionId)) return;
     const outcome: RaceOutcome = raceOutcome(g) ?? (event.overridden ? 'overridden' : event.delivered ? 'delivered' : 'aborted');
     const receiptKey = `${g.id}:${g.finalPlanVersion}:${outcome}`;
     if (!this.orchestrator.recordDeliveryReceipt(raceId, receiptKey)) return;
@@ -950,6 +1043,7 @@ export class RaceManager implements RaceSessionHost {
     const overridden = event.overridden;
 
     this.enqueueHostDelivery(raceId, async () => {
+      if (!this.isHostDeliveryAllowed(parentSessionId)) return;
       const port = this.sessions as Partial<SessionPort>;
       const fallbackText = raceDoneAnnouncementText(prompt, version, outcome, lang);
       if (finalPlan) {
@@ -968,12 +1062,22 @@ export class RaceManager implements RaceSessionHost {
           log.warn('race', 'patchRaceResultCard failed on done delivery', { raceId, parentSessionId }, err);
         }
         if (patched) {
-          const overrideText =
-            lang === 'en'
-              ? `Race results delivered via manual override (final plan v${version}).`
-              : `赛马成果已人工放行交付（最终方案 v${version}）。`;
-          await port.appendSystemText?.(parentSessionId, overrideText).catch((err) => {
-            log.warn('race', 'append override announcement failed', { raceId, parentSessionId }, err);
+          const followUpText =
+            outcome === 'aborted'
+              ? fallbackText
+              : overridden
+                ? lang === 'en'
+                  ? `Race results delivered via manual override (final plan v${version}).`
+                  : `赛马成果已人工放行交付（最终方案 v${version}）。`
+                : delivered
+                  ? lang === 'en'
+                    ? `Reopened repair completed and passed audit; results delivered (final plan v${version}).`
+                    : `赛马续修已完成并通过审计，已交付（最终方案 v${version}）。`
+                  : lang === 'en'
+                    ? `Reopened repair finished without passing audit (final plan v${version}).`
+                    : `赛马续修结束，仍未通过审计（最终方案 v${version}）。`;
+          await port.appendSystemText?.(parentSessionId, followUpText).catch((err) => {
+            log.warn('race', 'append delivery follow-up announcement failed', { raceId, parentSessionId }, err);
           });
           return;
         }
@@ -1009,6 +1113,30 @@ export class RaceManager implements RaceSessionHost {
     });
   }
 
+  /** §4.1b：reopen 启动后同步把宿主结果卡交付态标回「继续修复中」。 */
+  private patchHostCardReopened(raceId: string): void {
+    const g = this.orchestrator.get(raceId);
+    const parentSessionId = g?.parentSessionId;
+    if (!g || !parentSessionId || g.stage === 'done' || !g.finalPlan) return;
+    const lang = mainLang();
+    const delivery = {
+      delivered: false,
+      overridden: false,
+      reopened: true,
+      auditPassed: !!g.audit?.passed,
+      repairRound: g.repairRound,
+      version: g.finalPlanVersion,
+      finalPlan: g.finalPlan,
+    };
+    this.enqueueHostDelivery(raceId, async () => {
+      if (!this.isHostDeliveryAllowed(parentSessionId)) return;
+      const port = this.sessions as Partial<SessionPort>;
+      await port.patchRaceResultCard?.({ sessionId: parentSessionId, raceId, delivery, lang }).catch((err) => {
+        log.warn('race', 'patchRaceResultCard failed on reopen', { raceId, parentSessionId }, err);
+      });
+    });
+  }
+
   persist(groups: RaceGroup[]): void {
     this.repo.save(groups);
   }
@@ -1040,11 +1168,17 @@ export class RaceManager implements RaceSessionHost {
     return true;
   }
 
+  private isHostDeliveryAllowed(parentSessionId: string): boolean {
+    if (this.deletingHosts.has(parentSessionId)) return false;
+    const hasSession = (this.sessions as Partial<SessionPort>).hasSession;
+    return typeof hasSession === 'function' ? hasSession.call(this.sessions, parentSessionId) : true;
+  }
+
   /** 把指定赛马历任 Builder 会话挂到其宿主对话变更台账。 */
   private linkBuilderToHost(raceId: string): void {
     const g = this.orchestrator.get(raceId);
     const parentSessionId = g?.parentSessionId;
-    if (!g || !parentSessionId) return;
+    if (!g || !parentSessionId || !this.isHostDeliveryAllowed(parentSessionId)) return;
     const ids = new Set<string>(g.builderSessions ?? []);
     if (g.sessions.builder) ids.add(g.sessions.builder);
     for (const sid of ids) {

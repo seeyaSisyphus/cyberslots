@@ -1200,10 +1200,11 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       };
     });
     const manifestLine = `  ${engine}: ['${version}'],`;
-    // 辅助探针保留名单：live 里存在、但**不在本次候选**、且既不是 coverage 的正式覆盖格
-    // （status=extra）又没有被**live** 台账条目正式声明的场景 —— capability-probe 这类
-    // native 能力面证据。它们必须在晋级时留在 live：归档掉等于工具自己弄丢证据，
-    // 下一次 doctor 的 native 缺口棘轮立即转红（agy 1.5.13→1.5.14 实测踩到）。
+    // 辅助探针与已接收合成夹具保留名单：live 里存在、但**不在本次候选**、既不是本次
+    // live 台账声明的正式场景、且覆盖表状态为 `extra`（capability-probe 等能力面证据）
+    // 或 `legacy`（gaps.legacyAccepted 登记的 kimi/question-background 等确定性合成回归
+    // 夹具）。它们必须在晋级时留在 live：归档掉等于工具自己弄丢能力面证据或打断合成夹
+    // 具测试/覆盖守恒（agy 1.5.13→1.5.14 实测：capability-probe 被归档后引擎少了 1 格证据）。
     //
     // `evidenceStatus` 必须过滤：superseded 条目是**历史证据记录**，它声明过的辅助探针
     // 早已不是「正式场景」，却会在下一次晋级时把同名场景从保留名单里排除，于是工具
@@ -1219,7 +1220,10 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
           liveScenarios: listEvidenceScenarios(snapshotsRoot, engine),
           auxiliary: new Set(
             (buildCoverage().rows ?? [])
-              .filter((row) => row.engine === engine && row.status === 'extra')
+              .filter(
+                (row) =>
+                  row.engine === engine && (row.status === 'extra' || row.status === 'legacy'),
+              )
               .map((row) => row.scenario),
           ),
         });

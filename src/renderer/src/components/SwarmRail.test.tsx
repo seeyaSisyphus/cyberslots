@@ -150,11 +150,14 @@ describe('SwarmRail (Desktop)', () => {
 
   it('渲染行条态势汇总、展开计划/成员/最近消息，并支持点击 ⤢ 打开成员执行过程', async () => {
     const { container } = mount();
-    expect(container.textContent).toContain('Swarm 协作');
+    const titleEl = container.querySelector('[data-rail-title]');
+    expect(titleEl?.textContent).toBe('Swarm');
+    expect(container.querySelector('[data-rail-header]')?.textContent).not.toContain('协作');
     expect(container.textContent).toContain('移动端魔法贴效果统一');
-    expect(container.textContent).toContain('1 在跑');
-    expect(container.textContent).toContain('1/2 完成');
-    expect(container.textContent).toContain('4 条消息');
+    const summaryEl = container.querySelector('[data-swarm-rail-summary="1"]');
+    expect(summaryEl?.textContent).toContain('1 在跑');
+    expect(summaryEl?.textContent).toContain('1/2 完成');
+    expect(summaryEl?.textContent).not.toContain('条消息');
 
     const headerBtn = container.querySelector('[data-rail-title]')?.closest('button') as HTMLButtonElement | null;
     expect(headerBtn).not.toBeNull();
@@ -222,14 +225,29 @@ describe('SwarmRail (Desktop)', () => {
     });
     expect(container.textContent).toBe('');
 
-    // 新消息上板（headSeq 4 → 5）立即自动恢复显示
+    // 新消息上板（headSeq 4 → 5）立即自动恢复显示，且标题栏继续隐藏消息计数
     act(() => {
       useChatStore.setState({
         ui: { [SID]: { swarmSnapshot: makeSnapshot({ headSeq: 5, postCount: 5 }) } } as never,
       });
     });
-    expect(container.textContent).toContain('Swarm 协作');
-    expect(container.textContent).toContain('5 条消息');
+    expect(container.querySelector('[data-rail-title]')?.textContent).toBe('Swarm');
+    expect(container.querySelector('[data-swarm-rail-summary="1"]')?.textContent).toContain('1 在跑');
+    expect(container.querySelector('[data-swarm-rail-summary="1"]')?.textContent).not.toContain('条消息');
+  });
+
+  it('0 个业务成员但已有消息板消息时，标题栏回落展示「待命」', () => {
+    useChatStore.setState({
+      ui: {
+        [SID]: {
+          swarmSnapshot: makeSnapshot({ members: [], headSeq: 3, postCount: 3 }),
+        },
+      } as never,
+    });
+    const { container } = mount();
+    expect(container.querySelector('[data-rail-title]')?.textContent).toBe('Swarm');
+    const summaryEl = container.querySelector('[data-swarm-rail-summary="1"]');
+    expect(summaryEl?.textContent).toBe('待命');
   });
 
   it('点击「打开消息板」按需读取完整消息板并渲染 Markdown 与省略提示，且随 headSeq 推进自动刷新、托管弹窗不因行条收起而硬切卸载', async () => {

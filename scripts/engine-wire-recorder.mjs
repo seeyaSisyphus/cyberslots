@@ -257,6 +257,17 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
         'The absolute path /var/tmp/wire-approval-probe-claude.txt is outside the workspace, so this ' +
         'command requires permission: wait for the permission prompt and do not replace the write with ' +
         'a plain `echo`. Do not ask any clarifying questions. Then report the command output.',
+      // kimi 2.8.0 起引入 BashReadOnlyApprovePermissionPolicyService：即使在 Always Ask（manual）
+      // 模式下，静态判定只读的 Bash 命令（包括通用 prompt 的 `echo`）也会被策略自动放行，不再产生
+      // interaction(approval)。改成经 native Bash 向工作区外绝对路径重定向写入以触发真实审批；
+      // kimi 的 Bash 工具同样没有 sandbox_permissions 参数，提示词里不得出现它。
+      kimi:
+        'Use your native Bash tool (not Write/Edit/Read) to run exactly this command: ' +
+        '`printf \'%s\' WIRE_APPROVAL_OK > /var/tmp/wire-approval-probe-kimi.txt && echo WIRE_APPROVAL_OK`. ' +
+        'The absolute path /var/tmp/wire-approval-probe-kimi.txt is outside the workspace, so this ' +
+        'command requires permission: wait for the permission prompt and do not replace this command with ' +
+        'a standalone `echo`. Do not ask any clarifying questions and do not call Read or any other tool. ' +
+        'Then report the command output.',
     }),
   }),
   shell: Object.freeze({

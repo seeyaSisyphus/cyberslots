@@ -26,6 +26,7 @@ vi.mock('../log/logger', () => ({
 }));
 
 import type { RaceGroup, RaceRoleConfig, RaceRoleConfigs } from '@shared/race';
+import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 
 const dirs: string[] = [];
@@ -1044,5 +1045,963 @@ describe('赛马手动停止单角色（2026-10-27 用户报障）', () => {
     expect(newAuditPrompt).toContain('【用户补充审计关注点（请一并重点核查）】');
     expect(newAuditPrompt).toContain('重点核查竞态取消路径');
     expect(g.delivered).toBe(true);
+  }, 60000);
+
+  it('T21 P1-2：repairing 同批先 deferResume 换 auditor 再 revertBuilderChanges 换 builder，不抢先审计且干净回退后按新双角跑完', async () => {
+    const newAuditorCfg: RaceRoleConfig = { engine: 'codex', modelId: 'gpt-auditor-new', effort: 'high' };
+    const { host, spawns, prompts } = makeHarness({
+      'role-spawned-1': ['REPAIR_DECISION: fixed\n已按审计清单完成干净重做。'],
+      'role-spawned-2': [PASS_AUDIT],
+    });
+    const revertCalls: Array<{ parentSessionId?: string; builderIds: readonly string[]; cwd: string }> = [];
+    host.revertBuilderSessions = async (parentSessionId, builderIds, cwd) => {
+      revertCalls.push({ parentSessionId, builderIds, cwd });
+      return { reverted: true, revertedFiles: ['src/foo.ts'] };
+    };
+    const g = makeGroup({
+      stage: 'repairing',
+      interrupted: true,
+      repairRound: 1,
+      maxRepairRounds: 3,
+      audit: { passed: false, issues: ['修复逻辑缺边界校验'], body: 'FAIL' },
+      repairHistory: [
+        {
+          round: 1,
+          trigger: { passed: false, issues: ['修复逻辑缺边界校验'] },
+          startedAt: 100,
+          decision: 'accept_all',
+          endedAt: 200,
+          builderStartedFor: 'role-builder-old',
+        },
+      ],
+      sessions: { builder: 'role-builder-old', auditor: 'role-auditor-old' },
+      builderSessions: ['role-builder-old'],
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+
+    // Step 1: 先落盘新 auditor 并退役空闲旧会话，但不抢先 resume 拉起 auditing
+    orch.updateRole(g.id, 'auditor', newAuditorCfg, { deferResume: true });
+    expect(g.roles.auditor).toEqual(newAuditorCfg);
+    expect(g.sessions.auditor).toBeUndefined();
+    expect(g.stage).toBe('repairing');
+    expect(spawns).toHaveLength(0);
+
+    // Step 2: 紧接换 builder 并勾选清空回退 → 正常进入异步回退并统一由新 builder + 新 auditor 收尾
+    orch.updateRole(g.id, 'builder', NEW_CFG, { revertBuilderChanges: true });
+    await flush();
+
+    expect(revertCalls).toHaveLength(1);
+    expect(revertCalls[0]!.builderIds).toEqual(['role-builder-old']);
+    expect(spawns).toHaveLength(2);
+    expect(spawns[0]).toMatchObject({ role: 'builder', engine: NEW_CFG.engine, modelId: NEW_CFG.modelId });
+    expect(spawns[1]).toMatchObject({ role: 'auditor', engine: newAuditorCfg.engine, modelId: newAuditorCfg.modelId });
+    expect(prompts.some((p) => p.sessionId === 'role-spawned-1')).toBe(true);
+    expect(prompts.some((p) => p.sessionId === 'role-spawned-2' && p.text.includes('VERDICT'))).toBe(true);
+    expect(g.stage).toBe('done');
+    expect(g.delivered).toBe(true);
+  }, 60000);
+
+  it('T22 R4 P1-4：repairing 刚推进到 auditing 后到达的 updateRole(auditor, { deferResume: true }) 必须忽略 deferResume 并热切审计员', async () => {
+    const newAuditorCfg: RaceRoleConfig = { engine: 'codex', modelId: 'gpt-auditor-hot', effort: 'high' };
+    const { host, spawns, prompts, cancels } = makeHarness({
+      'role-auditor-old': ['__HANG__'],
+      'role-spawned-1': [PASS_AUDIT],
+    });
+    const g = makeGroup({
+      stage: 'auditing',
+      sessions: { builder: 'role-builder-old', auditor: 'role-auditor-old' },
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+    orch.resume(g.id);
+    await flush();
+
+    // 模拟前端在 repairing 发出的 deferResume 请求到达时，主进程已推进至 auditing 且旧审计员在跑
+    orch.updateRole(g.id, 'auditor', newAuditorCfg, { deferResume: true });
+    await flush();
+
+    expect(cancels).toContain('role-auditor-old');
+    expect(spawns).toHaveLength(1);
+    expect(spawns[0]).toMatchObject({ role: 'auditor', engine: 'codex', modelId: 'gpt-auditor-hot' });
+    expect(prompts.some((p) => p.sessionId === 'role-spawned-1' && p.text.includes('VERDICT'))).toBe(true);
+    expect(g.stage).toBe('done');
+    expect(g.delivered).toBe(true);
+  }, 60000);
+
+  it('T23 R5 P1-4：retryRacer 补齐 planning 经 advanceIfChainDead 推进 rebuttal 失败时必须被 safe() 捕获，不产生 unhandledRejection 且可继续 resume()', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      let rebuttalShouldFail = true;
+      let seq = 0;
+      const host: RaceSessionHost = {
+        spawn: async (spec) => {
+          seq += 1;
+          return `s-${spec.role}-${seq}`;
+        },
+        prompt: async (sessionId, text) => {
+          if (rebuttalShouldFail && (text.includes('反驳') || text.includes('继续'))) {
+            throw new Error('rebuttal_network_down');
+          }
+          transcripts.set(sessionId, text.includes('反驳') ? '## ⚔ 反驳\nOK' : '## 方案\nOK');
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: () => undefined,
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => 'M a.ts (+1/-1)',
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const g = makeGroup({
+        stage: 'planning',
+        interrupted: true,
+        error: 'racerA failed earlier',
+        sessions: { racerB: 's-racerB-init' },
+        artifacts: { planB: '## 方案 B\nOK' },
+      });
+      const orch = new RaceOrchestrator(host, [g], { retryBackoffBaseMs: 1 });
+
+      // retryRacer 补齐 planA → advanceIfChainDead 启动 runRebuttal → 首轮反驳全量重试仍失败
+      orch.retryRacer(g.id, 'racerA');
+      await new Promise<void>((r) => setTimeout(r, 50));
+      await flush();
+
+      expect(unhandled).toHaveLength(0);
+      expect(g.stage).toBe('rebuttal');
+      expect(g.interrupted).toBe(true);
+      expect(g.error).toBeTruthy();
+
+      // chainActive 已清零，resume() 能正常接续跑完反驳并进入 judging
+      rebuttalShouldFail = false;
+      orch.resume(g.id);
+      await flush();
+
+      expect(unhandled).toHaveLength(0);
+      expect(g.stage).toBe('judging');
+      expect(g.interrupted).toBe(false);
+      expect(g.error).toBeUndefined();
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }, 60000);
+
+  it('T24 R5 P1-1 路径 C：retryRacer 正在 spawn M1 时 updateRole(racerA, M2) 必须跳过未绑定 M1 并以 M2 跑完推进', async () => {
+    let releaseM1Spawn: (() => void) | undefined;
+    const listeners = new Map<string, (stopReason: string) => void>();
+    const transcripts = new Map<string, string>();
+    const spawns: RaceSpawnSpec[] = [];
+    const prompts: Array<{ sessionId: string; text: string }> = [];
+    const host: RaceSessionHost = {
+      spawn: async (spec) => {
+        spawns.push(spec);
+        const sid = `s-${spec.role}-${spec.modelId}-${spawns.length}`;
+        if (spec.role === 'racerA' && spec.modelId === 'm') {
+          await new Promise<void>((r) => {
+            releaseM1Spawn = r;
+          });
+        }
+        return sid;
+      },
+      prompt: async (sessionId, text) => {
+        prompts.push({ sessionId, text });
+        transcripts.set(sessionId, text.includes('反驳') ? '## ⚔ 反驳\nOK' : '## 方案\nOK');
+        listeners.get(sessionId)?.('end_turn');
+      },
+      cancelTurn: () => undefined,
+      transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+      changesDigest: async () => 'M a.ts (+1/-1)',
+      onTurnEnded: (sessionId, cb) => {
+        listeners.set(sessionId, cb as never);
+        return () => listeners.delete(sessionId);
+      },
+      emit: () => undefined,
+      persist: () => undefined,
+    };
+    const g = makeGroup({
+      stage: 'planning',
+      interrupted: true,
+      error: 'racerA failed',
+      sessions: { racerB: 's-racerB-init' },
+      artifacts: { planB: '## 方案 B\nOK' },
+    });
+    const orch = new RaceOrchestrator(host, [g]);
+
+    orch.retryRacer(g.id, 'racerA');
+    await new Promise<void>((r) => setTimeout(r, 10));
+    expect(releaseM1Spawn).toBeDefined();
+
+    // M1 尚在 spawn 时换配 M2，再释放 M1
+    orch.updateRole(g.id, 'racerA', { engine: 'kimi', modelId: 'k3-m2', effort: 'high' });
+    releaseM1Spawn!();
+    await flush();
+
+    // 旧 M1 会话绝不能被发题或绑定
+    expect(prompts.some((p) => p.sessionId.includes('-m-'))).toBe(false);
+    expect(g.sessions.racerA).toContain('k3-m2');
+    expect(g.stage).toBe('judging');
+    expect(g.artifacts?.planA).toBeTruthy();
+    expect(g.artifacts?.rebuttalA).toBeTruthy();
+  }, 60000);
+
+  it('T25 R6 P1-1：runPlanning spawn 期仅改 effort / 直调 retryRacer / 快切 M1→M2→M1 均只发单次 prompt，绝不撞 AUTOMATED_PROMPT_BLOCKED', async () => {
+    // 1) spawn 期仅改 effort：不拉起重复 retryRacer，单次 prompt 生效新 effort
+    {
+      let releaseA: (() => void) | undefined;
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      const busy = new Set<string>();
+      const prompts: Array<{ sessionId: string; text: string; effort?: string }> = [];
+      let seq = 0;
+      const host: RaceSessionHost = {
+        spawn: async (spec) => {
+          seq += 1;
+          const sid = `e-${spec.role}-${seq}`;
+          if (spec.role === 'racerA') {
+            await new Promise<void>((r) => {
+              releaseA = r;
+            });
+          }
+          return sid;
+        },
+        prompt: async (sessionId, text, effort) => {
+          if (busy.has(sessionId)) throw new Error(AUTOMATED_PROMPT_BLOCKED);
+          busy.add(sessionId);
+          prompts.push({ sessionId, text, effort });
+          await new Promise<void>((r) => setTimeout(r, 5));
+          transcripts.set(sessionId, text.includes('反驳') ? '## ⚔ 反驳\nOK' : '## 方案\nOK');
+          busy.delete(sessionId);
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: () => undefined,
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => 'M a.ts (+1/-1)',
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const orch = new RaceOrchestrator(host, []);
+      const g = orch.create({ prompt: 'spawn改effort', cwd: '/tmp/repo', roles: ROLES, preJudgeMode: 'off' });
+      await new Promise<void>((r) => setTimeout(r, 10));
+      expect(releaseA).toBeDefined();
+
+      orch.updateRole(g.id, 'racerA', { engine: 'codex', modelId: 'm', effort: 'max' });
+      releaseA!();
+      await new Promise<void>((r) => setTimeout(r, 40));
+      await flush();
+
+      const planPromptsA = prompts.filter((p) => p.sessionId === g.sessions.racerA && p.text.includes('独立产出'));
+      expect(planPromptsA).toHaveLength(1);
+      expect(planPromptsA[0]?.effort).toBe('max');
+      expect(g.stage).toBe('judging');
+      expect(g.interrupted).toBeFalsy();
+    }
+
+    // 2) spawn 期直调 retryRacer 与快切 M1→M2→M1：由令牌接管，绝不与主链双发 prompt
+    {
+      let releaseA: (() => void) | undefined;
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      const busy = new Set<string>();
+      const prompts: Array<{ sessionId: string; text: string }> = [];
+      let seq = 0;
+      const host: RaceSessionHost = {
+        spawn: async (spec) => {
+          seq += 1;
+          const sid = `m-${spec.role}-${spec.modelId}-${seq}`;
+          if (spec.role === 'racerA' && spec.modelId === 'm') {
+            await new Promise<void>((r) => {
+              releaseA = r;
+            });
+          }
+          return sid;
+        },
+        prompt: async (sessionId, text) => {
+          if (busy.has(sessionId)) throw new Error(AUTOMATED_PROMPT_BLOCKED);
+          busy.add(sessionId);
+          prompts.push({ sessionId, text });
+          await new Promise<void>((r) => setTimeout(r, 5));
+          transcripts.set(sessionId, text.includes('反驳') ? '## ⚔ 反驳\nOK' : '## 方案\nOK');
+          busy.delete(sessionId);
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: () => undefined,
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => 'M a.ts (+1/-1)',
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const orch = new RaceOrchestrator(host, []);
+      const g = orch.create({ prompt: 'spawn快切M1M2M1', cwd: '/tmp/repo', roles: ROLES, preJudgeMode: 'off' });
+      await new Promise<void>((r) => setTimeout(r, 10));
+      expect(releaseA).toBeDefined();
+
+      // 直调 retryRacer 后再快切 M2 → 切回 M1（复用原 M1 inflightSpawns）
+      orch.retryRacer(g.id, 'racerA');
+      orch.updateRole(g.id, 'racerA', { engine: 'kimi', modelId: 'm2' });
+      orch.updateRole(g.id, 'racerA', { engine: 'codex', modelId: 'm' });
+      releaseA!();
+      await new Promise<void>((r) => setTimeout(r, 50));
+      await flush();
+
+      const planPromptsA = prompts.filter((p) => p.sessionId === g.sessions.racerA && p.text.includes('独立产出'));
+      expect(planPromptsA).toHaveLength(1);
+      expect(g.stage).toBe('judging');
+      expect(g.interrupted).toBeFalsy();
+      expect(g.error).toBeUndefined();
+    }
+  }, 60000);
+
+  it('T26 R6 P1-2：runPlanning 中过期换模选手或已剔除选手的 spawn 失败绝不拉垮其余健康选手', async () => {
+    let rejectOldB: ((err: Error) => void) | undefined;
+    let rejectElimC: ((err: Error) => void) | undefined;
+    const listeners = new Map<string, (stopReason: string) => void>();
+    const transcripts = new Map<string, string>();
+    let seq = 0;
+    const host: RaceSessionHost = {
+      spawn: async (spec) => {
+        seq += 1;
+        if (spec.role === 'racerB' && spec.modelId === 'm') {
+          return await new Promise<string>((_res, rej) => {
+            rejectOldB = rej;
+          });
+        }
+        if (spec.role === 'racerC') {
+          return await new Promise<string>((_res, rej) => {
+            rejectElimC = rej;
+          });
+        }
+        return `ok-${spec.role}-${spec.modelId}-${seq}`;
+      },
+      prompt: async (sessionId, text) => {
+        transcripts.set(sessionId, text.includes('反驳') ? '## ⚔ 反驳\nOK' : '## 方案\nOK');
+        listeners.get(sessionId)?.('end_turn');
+      },
+      cancelTurn: () => undefined,
+      transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+      changesDigest: async () => 'M a.ts (+1/-1)',
+      onTurnEnded: (sessionId, cb) => {
+        listeners.set(sessionId, cb as never);
+        return () => listeners.delete(sessionId);
+      },
+      emit: () => undefined,
+      persist: () => undefined,
+    };
+    const roles3: RaceRoleConfigs = { ...ROLES, racerC: { engine: 'codex', modelId: 'm-c' } };
+    const orch = new RaceOrchestrator(host, []);
+    const g = orch.create({ prompt: '单泳道spawn隔离', cwd: '/tmp/repo', roles: roles3, preJudgeMode: 'off' });
+    await new Promise<void>((r) => setTimeout(r, 10));
+    expect(rejectOldB).toBeDefined();
+    expect(rejectElimC).toBeDefined();
+    // 健康选手 A 无需等待 B/C 的挂起 spawn，已经先产出 planA
+    expect(g.artifacts?.planA).toBeTruthy();
+
+    // 换配 B 到健康模型 M2、剔除 C，再让旧 B(M1) 与已剔除 C 的 spawn 报错
+    orch.updateRole(g.id, 'racerB', { engine: 'kimi', modelId: 'k3-healthy' });
+    orch.eliminateRacer(g.id, 'racerC');
+    rejectOldB!(new Error('old_b_cli_missing'));
+    rejectElimC!(new Error('eliminated_c_timeout'));
+    await flush();
+
+    expect(g.stage).toBe('judging');
+    expect(g.interrupted).toBeFalsy();
+    expect(g.error).toBeUndefined();
+    expect(g.artifacts?.planA).toBeTruthy();
+    expect(g.artifacts?.planB).toBeTruthy();
+  }, 60000);
+
+  it('T27 R6 P1-4 & P2-1：auditing/building/repairing 同代会话被外部删除或配对角色忙切模不僵尸停摆；changesDigest 准备期 builder 忙时切 auditor 退役旧空闲会话', async () => {
+    // 1) building 回合进行中被外部 dropSession 删除 → 收敛为 interrupted + error，resume() 可重建并交付
+    {
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      let firstBuild = true;
+      let seq = 0;
+      const host: RaceSessionHost = {
+        spawn: async (spec) => {
+          seq += 1;
+          return `b-${spec.role}-${seq}`;
+        },
+        prompt: async (sessionId, text) => {
+          if (firstBuild && !text.includes('VERDICT')) {
+            firstBuild = false;
+            return; // 挂起等待 dropSession
+          }
+          transcripts.set(sessionId, text.includes('VERDICT') ? PASS_AUDIT : '已按方案实施完毕。');
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: () => undefined,
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => 'M a.ts (+1/-1)',
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const g = makeGroup({ stage: 'building', sessions: { builder: 'b-init-1' } });
+      const orch = new RaceOrchestrator(host, [g]);
+      orch.resume(g.id);
+      await flush();
+
+      orch.dropSession('b-init-1');
+      await flush();
+
+      expect(g.stage).toBe('building');
+      expect(g.sessions.builder).toBeUndefined();
+      expect(g.interrupted).toBe(true);
+      expect(g.error).toBeTruthy();
+
+      orch.resume(g.id);
+      await flush();
+      expect(g.stage).toBe('done');
+      expect(g.delivered).toBe(true);
+    }
+
+    // 2) R6 P2-1：auditing 的 changesDigest 准备期（g.sessions.auditor 为上一轮空闲旧会话）且 builder 仍忙时切换 auditor 引擎 → 退役旧空闲会话并按新配置重建
+    {
+      let releaseDigest: (() => void) | undefined;
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      const spawns: RaceSpawnSpec[] = [];
+      let seq = 0;
+      const host: RaceSessionHost = {
+        isSessionBusy: (sid) => sid === 'b-busy-tail',
+        spawn: async (spec) => {
+          spawns.push(spec);
+          seq += 1;
+          return `aud-new-${spec.modelId}-${seq}`;
+        },
+        prompt: async (sessionId) => {
+          transcripts.set(sessionId, PASS_AUDIT);
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: () => undefined,
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => {
+          await new Promise<void>((r) => {
+            releaseDigest = r;
+          });
+          return 'M a.ts (+2/-1)';
+        },
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const g = makeGroup({
+        stage: 'auditing',
+        sessions: { builder: 'b-busy-tail', auditor: 'aud-old-idle' },
+      });
+      const orch = new RaceOrchestrator(host, [g]);
+      orch.resume(g.id);
+      await new Promise<void>((r) => setTimeout(r, 10));
+      expect(releaseDigest).toBeDefined();
+      expect(g.preparingRoles).toContain('auditor');
+
+      // builder 仍解耦在忙时切换 auditor 模型：旧空闲会话必须被退役，随后 changesDigest 返回时用新配置重建
+      orch.updateRole(g.id, 'auditor', { engine: 'kimi', modelId: 'k3-auditor', effort: 'high' });
+      expect(g.sessions.auditor).toBeUndefined();
+
+      releaseDigest!();
+      await flush();
+
+      expect(spawns).toHaveLength(1);
+      expect(spawns[0]).toMatchObject({ role: 'auditor', engine: 'kimi', modelId: 'k3-auditor' });
+      expect(g.stage).toBe('done');
+      expect(g.delivered).toBe(true);
+    }
+
+    // 3) R6 P1-4 通路 A：repairing 正在 spawn builder(M1) 且 auditor 解耦在忙时 updateRole('builder', M2) → 不僵尸停摆，收敛为 interrupted + error
+    {
+      let releaseOldBuilderSpawn: (() => void) | undefined;
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      let auditorBusy = true;
+      let seq = 0;
+      const host: RaceSessionHost = {
+        isSessionBusy: (sid) => auditorBusy && sid === 'aud-busy-tail',
+        spawn: async (spec) => {
+          seq += 1;
+          const sid = `rep-${spec.role}-${spec.modelId}-${seq}`;
+          if (spec.role === 'builder' && spec.modelId === 'm') {
+            await new Promise<void>((r) => {
+              releaseOldBuilderSpawn = r;
+            });
+          }
+          return sid;
+        },
+        prompt: async (sessionId, text) => {
+          transcripts.set(sessionId, text.includes('VERDICT') ? PASS_AUDIT : 'REPAIR_DECISION: fixed\n已修复。');
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: () => undefined,
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => 'M a.ts (+1/-1)',
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const g = makeGroup({
+        stage: 'repairing',
+        repairRound: 1,
+        maxRepairRounds: 3,
+        audit: { passed: false, issues: ['修边界'] },
+        repairHistory: [{ round: 1, trigger: { passed: false, issues: ['修边界'] }, startedAt: 100 }],
+        sessions: { auditor: 'aud-busy-tail' },
+      });
+      const orch = new RaceOrchestrator(host, [g]);
+      orch.resume(g.id, { forceTakeover: true });
+      await new Promise<void>((r) => setTimeout(r, 10));
+      expect(releaseOldBuilderSpawn).toBeDefined();
+
+      // auditor 解耦忙碌期间切换 builder 模型 → 不递增 generation 也不调 resume
+      orch.updateRole(g.id, 'builder', { engine: 'kimi', modelId: 'k3-b2', effort: 'high' });
+      releaseOldBuilderSpawn!();
+      await flush();
+
+      // 绝不僵尸死锁：收敛为 interrupted + error
+      expect(g.stage).toBe('repairing');
+      expect(g.interrupted).toBe(true);
+      expect(g.error).toBeTruthy();
+
+      // auditor 尾流结束后用户点继续 → 以新配置 k3-b2 跑完修复并通过审计交付
+      auditorBusy = false;
+      orch.resume(g.id);
+      await flush();
+      expect(g.sessions.builder).toContain('k3-b2');
+      expect(g.stage).toBe('done');
+      expect(g.delivered).toBe(true);
+    }
+  }, 60000);
+
+  it('T28 R7 P1-2 / P1-3 / P2-2：retryRacer 退避窗改 effort 不僵尸停摆；runBuilding/runRepairTurn 预检期挂 preparingRoles 拦并发 resume；retryRacer 中途 dropSession 不僵尸', async () => {
+    // 1) R7 P1-2：applyRaceRetryRacer 进入 waitRetry 退避窗期间仅调 effort → 唤醒退避并以新令牌接管跑完推进（绝不僵尸死锁）
+    {
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      const prompts: Array<{ sessionId: string; text: string; effort?: string }> = [];
+      let failFirstA = true;
+      let seq = 0;
+      const host: RaceSessionHost = {
+        spawn: async (spec) => {
+          seq += 1;
+          return `wr-${spec.role}-${seq}`;
+        },
+        prompt: async (sessionId, text, effort) => {
+          prompts.push({ sessionId, text, effort });
+          if (failFirstA && sessionId.includes('racerA') && text.includes('独立产出')) {
+            failFirstA = false;
+            throw new Error('transient_network_503');
+          }
+          transcripts.set(sessionId, text.includes('反驳') ? '## ⚔ 反驳\nOK' : '## 方案\nOK');
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: () => undefined,
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => 'M a.ts (+1/-1)',
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const g = makeGroup({
+        stage: 'planning',
+        interrupted: true,
+        error: 'racerA failed earlier',
+        sessions: { racerB: 'wr-racerB-init' },
+        artifacts: { planB: '## 方案 B\nOK' },
+      });
+      // 长退避窗（5s），确保 updateRole 稳定命中 waitRetry 窗口
+      const orch = new RaceOrchestrator(host, [g], { retryBackoffBaseMs: 5_000 });
+      orch.retryRacer(g.id, 'racerA');
+      await new Promise<void>((r) => setTimeout(r, 15));
+      expect(prompts).toHaveLength(1);
+      expect(g.artifacts?.planA).toBeUndefined();
+
+      // 退避窗内仅修改 effort → 必须接管重跑并推进到 judging
+      orch.updateRole(g.id, 'racerA', { engine: 'codex', modelId: 'm', effort: 'max' });
+      await new Promise<void>((r) => setTimeout(r, 30));
+      await flush();
+
+      expect(g.stage).toBe('judging');
+      expect(g.artifacts?.planA).toBeTruthy();
+      expect(g.interrupted).toBeFalsy();
+      expect(prompts.some((p) => p.effort === 'max' && p.text.includes('独立产出'))).toBe(true);
+    }
+
+    // 2) R7 P1-3：finalize → runBuilding 建会话/handoff 预检期挂 preparingRoles('builder')，并发普通 resume() 被拦且不双发 prompt
+    {
+      let releaseBuilderSpawn: (() => void) | undefined;
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      const busy = new Set<string>();
+      const prompts: Array<{ sessionId: string; text: string; effort?: string }> = [];
+      let seq = 0;
+      const host: RaceSessionHost = {
+        spawn: async (spec) => {
+          seq += 1;
+          const sid = `bld-prep-${spec.role}-${seq}`;
+          if (spec.role === 'builder') {
+            await new Promise<void>((r) => {
+              releaseBuilderSpawn = r;
+            });
+          }
+          return sid;
+        },
+        prompt: async (sessionId, text, effort) => {
+          if (busy.has(sessionId)) throw new Error(AUTOMATED_PROMPT_BLOCKED);
+          busy.add(sessionId);
+          prompts.push({ sessionId, text, effort });
+          await new Promise<void>((r) => setTimeout(r, 5));
+          transcripts.set(sessionId, text.includes('VERDICT') ? PASS_AUDIT : '已按方案实施完毕。');
+          busy.delete(sessionId);
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: () => undefined,
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => 'M a.ts (+2/-1)',
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const validFinalPlan = [
+        '## 目标',
+        '完整可审计的最终实施方案，明确列出受影响文件、关键修改步骤与回归验证方法，避免占位符被拦截。',
+        '## 修改步骤',
+        '1. 修改 src/main/race/RaceOrchestrator.ts，在 runBuilding 与 runRepairTurn 预检期维护 preparingRoles 锁。',
+        '2. 修改 src/main/race/raceRoleSupport.ts，同步拆分 builder 的 sessionBusy 与 running 判据。',
+        '## 验收标准',
+        '全部赛马定向单测与静态门禁通过，构建成功。',
+      ].join('\n');
+      const g = makeGroup({
+        stage: 'judging',
+        adopt: { strategy: 'adoptA' },
+        finalPlan: validFinalPlan,
+        finalPlanVersion: 1,
+        sessions: { racerA: 's-a', racerB: 's-b', judge: 's-j' },
+      });
+      const orch = new RaceOrchestrator(host, [g]);
+      orch.finalize(g.id);
+      await new Promise<void>((r) => setTimeout(r, 10));
+      expect(releaseBuilderSpawn).toBeDefined();
+      expect(g.preparingRoles).toContain('builder');
+
+      // 预检期并发到达普通 resume() 且仅调 builder effort → 必须拦截 resume 不双发，且新 effort 在本回合生效
+      orch.resume(g.id);
+      orch.updateRole(g.id, 'builder', { engine: 'codex', modelId: 'm', effort: 'high' });
+      releaseBuilderSpawn!();
+      await new Promise<void>((r) => setTimeout(r, 40));
+      await flush();
+
+      const buildPrompts = prompts.filter((p) => !p.text.includes('VERDICT'));
+      expect(buildPrompts).toHaveLength(1);
+      expect(buildPrompts[0]?.effort).toBe('high');
+      expect(g.stage).toBe('done');
+      expect(g.delivered).toBe(true);
+      expect(g.interrupted).toBeFalsy();
+    }
+
+    // 3) R7 P2-2：单泳道 retryRacer（chainActive === false）进行中被外部 dropSession 删除 → 收敛为 interrupted + error，绝不僵尸
+    {
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      let hangFirst = true;
+      let seq = 0;
+      const host: RaceSessionHost = {
+        spawn: async (spec) => {
+          seq += 1;
+          return `dr-${spec.role}-${seq}`;
+        },
+        prompt: async (sessionId, text) => {
+          if (hangFirst && sessionId.includes('racerA')) {
+            hangFirst = false;
+            return;
+          }
+          transcripts.set(sessionId, text.includes('反驳') ? '## ⚔ 反驳\nOK' : '## 方案\nOK');
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: () => undefined,
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => 'M a.ts (+1/-1)',
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const g = makeGroup({
+        stage: 'planning',
+        interrupted: true,
+        error: 'racerA failed',
+        sessions: { racerB: 'dr-racerB-init' },
+        artifacts: { planB: '## 方案 B\nOK' },
+      });
+      const orch = new RaceOrchestrator(host, [g]);
+      orch.retryRacer(g.id, 'racerA');
+      await flush();
+      const activeSid = g.sessions.racerA!;
+      expect(activeSid).toBeTruthy();
+
+      orch.dropSession(activeSid);
+      await flush();
+
+      expect(g.sessions.racerA).toBeUndefined();
+      expect(g.interrupted).toBe(true);
+      expect(g.error).toBeTruthy();
+
+      // 用户点继续或重试可恢复跑完
+      orch.retryRacer(g.id, 'racerA');
+      await flush();
+      expect(g.stage).toBe('judging');
+      expect(g.interrupted).toBeFalsy();
+    }
+  }, 60000);
+
+  it('T29 R8 P1-4 / P2-2 / P2-3：repairing builder 预检期改 auditor 不击穿锁误发 forceTakeover；dsh builder 预检期改 preset 正常换新 preset；同步 cancelTurn 不误把 supersede 洗成 user-abort', async () => {
+    // 1) R8 P1-4：repairing 处于 runRepairTurn 的 preparingRoles('builder') 窗口时，单改 auditor（effort 或模型）必须避让，不得 forceTakeover 击穿预检锁
+    {
+      let releaseBuilderSpawn: (() => void) | undefined;
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      const spawns: RaceSpawnSpec[] = [];
+      let seq = 0;
+      const host: RaceSessionHost = {
+        spawn: async (spec) => {
+          spawns.push(spec);
+          seq += 1;
+          const sid = `p14-${spec.role}-${spec.modelId}-${seq}`;
+          if (spec.role === 'builder') {
+            await new Promise<void>((r) => {
+              releaseBuilderSpawn = r;
+            });
+          }
+          return sid;
+        },
+        prompt: async (sessionId, text) => {
+          transcripts.set(sessionId, text.includes('VERDICT') ? PASS_AUDIT : 'REPAIR_DECISION: fixed\n已修复。');
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: () => undefined,
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => 'M a.ts (+2/-1)',
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const g = makeGroup({
+        stage: 'repairing',
+        repairRound: 1,
+        maxRepairRounds: 3,
+        audit: { passed: false, issues: ['修边界'] },
+        repairHistory: [{ round: 1, trigger: { passed: false, issues: ['修边界'] }, startedAt: 100 }],
+        sessions: { auditor: 'aud-old-1' },
+      });
+      const orch = new RaceOrchestrator(host, [g]);
+      orch.resume(g.id, { forceTakeover: true });
+      await new Promise<void>((r) => setTimeout(r, 10));
+      expect(releaseBuilderSpawn).toBeDefined();
+      expect(g.preparingRoles).toContain('builder');
+
+      // builder 预检期间仅单改 auditor 模型：必须避让 builder 预检锁，只退役旧空闲 auditor，不触发 forceTakeover
+      orch.updateRole(g.id, 'auditor', { engine: 'kimi', modelId: 'k3-aud-new', effort: 'high' });
+      expect(g.preparingRoles).toContain('builder');
+      expect(g.sessions.auditor).toBeUndefined();
+      expect(spawns.filter((s) => s.role === 'builder')).toHaveLength(1);
+
+      releaseBuilderSpawn!();
+      await flush();
+
+      expect(spawns.filter((s) => s.role === 'builder')).toHaveLength(1);
+      expect(spawns.find((s) => s.role === 'auditor')?.modelId).toBe('k3-aud-new');
+      expect(g.stage).toBe('done');
+      expect(g.delivered).toBe(true);
+    }
+
+    // 2) R8 P2-2：dsh builder 在 spawn 预检期仅改 agentPreset（minimal → standard）→ 正常重建新 preset 并跑通，不触发 roleSessionLostError
+    {
+      let releaseMinimalSpawn: (() => void) | undefined;
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      const spawns: RaceSpawnSpec[] = [];
+      let seq = 0;
+      const host: RaceSessionHost = {
+        spawn: async (spec) => {
+          spawns.push(spec);
+          seq += 1;
+          const sid = `dsh-${spec.role}-${spec.agentPreset ?? 'none'}-${seq}`;
+          if (spec.role === 'builder' && spec.agentPreset === 'minimal') {
+            await new Promise<void>((r) => {
+              releaseMinimalSpawn = r;
+            });
+          }
+          return sid;
+        },
+        prompt: async (sessionId, text) => {
+          transcripts.set(sessionId, text.includes('VERDICT') ? PASS_AUDIT : '已按方案完成实施。');
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: () => undefined,
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => 'M a.ts (+2/-1)',
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const g = makeGroup({
+        stage: 'building',
+        roles: { ...ROLES, builder: { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'minimal' } },
+        sessions: {},
+      });
+      const orch = new RaceOrchestrator(host, [g]);
+      orch.resume(g.id);
+      await new Promise<void>((r) => setTimeout(r, 10));
+      expect(releaseMinimalSpawn).toBeDefined();
+
+      // spawn 期间改 dsh preset 为 standard
+      orch.updateRole(g.id, 'builder', { engine: 'dsh', modelId: 'deepseek-r1', agentPreset: 'standard' });
+      releaseMinimalSpawn!();
+      await flush();
+
+      expect(g.sessions.builder).toContain('standard');
+      expect(g.stage).toBe('done');
+      expect(g.delivered).toBe(true);
+      expect(g.interrupted).toBeFalsy();
+    }
+
+    // 3) R8 P2-3：适配器在 cancelTurn 中同步触发 onTurnEnded('cancelled') 时，retire-session 必须以 superseded 退场而不被洗成 user-abort
+    {
+      const listeners = new Map<string, (stopReason: string) => void>();
+      const transcripts = new Map<string, string>();
+      let seq = 0;
+      const host: RaceSessionHost = {
+        spawn: async (spec) => {
+          seq += 1;
+          return `sync-c-${spec.role}-${spec.modelId}-${seq}`;
+        },
+        prompt: async (sessionId, text) => {
+          if (sessionId.includes('-m-')) return; // 挂起等待 updateRole 取消
+          transcripts.set(sessionId, text.includes('反驳') ? '## ⚔ 反驳\nOK' : '## 方案\nOK');
+          listeners.get(sessionId)?.('end_turn');
+        },
+        cancelTurn: (sid) => {
+          // 同步触发 cancelled 回调
+          listeners.get(sid)?.('cancelled');
+        },
+        transcript: (sessionId) => transcripts.get(sessionId) ?? '',
+        changesDigest: async () => 'M a.ts (+1/-1)',
+        onTurnEnded: (sessionId, cb) => {
+          listeners.set(sessionId, cb as never);
+          return () => listeners.delete(sessionId);
+        },
+        emit: () => undefined,
+        persist: () => undefined,
+      };
+      const orch = new RaceOrchestrator(host, []);
+      const g = orch.create({ prompt: '同步cancel测试', cwd: '/tmp/repo', roles: ROLES, preJudgeMode: 'off' });
+      await new Promise<void>((r) => setTimeout(r, 10));
+
+      // 两位选手均在飞时换模 → cancelTurn 同步回 cancelled，绝不得被误报为「手动停止」打停赛马
+      orch.updateRole(g.id, 'racerA', { engine: 'kimi', modelId: 'k3-a' });
+      orch.updateRole(g.id, 'racerB', { engine: 'kimi', modelId: 'k3-b' });
+      await flush();
+
+      expect(g.stage).toBe('judging');
+      expect(g.interrupted).toBeFalsy();
+      expect(g.error).toBeUndefined();
+    }
+  }, 60000);
+
+  it('T30 R9 P2-1：reopen 复用契约 518 agentPreset 保护（有会话同引擎锁定旧值、无会话同引擎改 effort 保留旧值、换非 dsh 引擎清空脏值）', async () => {
+    const baseUndelivered = (opts: { sessions?: RaceGroup['sessions']; builder?: RaceRoleConfig }): RaceGroup =>
+      makeGroup({
+        stage: 'done',
+        outcome: 'undelivered',
+        delivered: false,
+        repairRound: 1,
+        maxRepairRounds: 1,
+        audit: { passed: false, issues: ['未修完'], body: 'VERDICT: FAIL' },
+        roles: {
+          ...ROLES,
+          builder: opts.builder ?? { engine: 'dsh', modelId: 'deepseek-r1', effort: 'high', agentPreset: 'minimal' },
+        },
+        sessions: opts.sessions ?? { builder: 'role-builder-1', auditor: 'role-auditor-1' },
+      });
+
+    // 1) 会话已锁定 + 同引擎同模型传入不同 agentPreset → 保持旧值 minimal，不退役复用活会话
+    {
+      const { host, spawns } = makeHarness({});
+      const g = baseUndelivered({});
+      const orch = new RaceOrchestrator(host, [g]);
+      orch.reopen(g.id, {
+        addRounds: 1,
+        builderConfig: { engine: 'dsh', modelId: 'deepseek-r1', effort: 'max', agentPreset: 'standard' },
+      });
+      await flush();
+      expect(g.roles.builder.agentPreset).toBe('minimal');
+      expect(g.roles.builder.effort).toBe('max');
+      expect(g.sessions.builder).toBe('role-builder-1');
+      expect(spawns.filter((s) => s.role === 'builder')).toHaveLength(0);
+    }
+
+    // 2) 无会话 + 同引擎仅改 effort 未传 agentPreset → 保留旧值 minimal，不抹掉模式
+    {
+      const { host } = makeHarness({});
+      const g = baseUndelivered({ sessions: { auditor: 'role-auditor-1' } });
+      const orch = new RaceOrchestrator(host, [g]);
+      orch.reopen(g.id, {
+        addRounds: 1,
+        builderConfig: { engine: 'dsh', modelId: 'deepseek-r1', effort: 'max' },
+      });
+      await flush();
+      expect(g.roles.builder.agentPreset).toBe('minimal');
+      expect(g.roles.builder.effort).toBe('max');
+    }
+
+    // 3) 换到不支持 preset 的引擎（codex）即使带入脏 agentPreset → 强制清空
+    {
+      const { host } = makeHarness({});
+      const g = baseUndelivered({});
+      const orch = new RaceOrchestrator(host, [g]);
+      orch.reopen(g.id, {
+        addRounds: 1,
+        builderConfig: { engine: 'codex', modelId: 'gpt-5', agentPreset: 'minimal' },
+      });
+      await flush();
+      expect(g.roles.builder.engine).toBe('codex');
+      expect(g.roles.builder.agentPreset).toBeUndefined();
+    }
   }, 60000);
 });

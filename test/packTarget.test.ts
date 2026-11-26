@@ -1,3 +1,4 @@
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -6,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
+import { DistUsageError, formatDoneLine, parseDistArgs } from '../scripts/dist.mjs';
 import {
   DEFAULT_PACK_TARGET,
   PACK_TARGETS,
@@ -308,5 +310,82 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
     expect(linux.afterPack).toBeUndefined();
     expect(linux.win).toBeUndefined();
     expect(extraTargets(linux)).not.toContain('icon.ico');
+  });
+});
+
+describe('dist.mjs：未知参数 fail-closed、--check 探测模式与告警 done 摘要', () => {
+  it('★ 已知合法组合解析正确；--check 切换为只探测模式', () => {
+    const winDir = parseDistArgs(['--dir'], {});
+    expect(winDir.check).toBe(false);
+    expect(winDir.releaseEntry).toBe(false);
+    expect(winDir.target).toBe(PACK_TARGETS.win32);
+
+    const checkDir = parseDistArgs(['--dir', '--check'], {});
+    expect(checkDir.check).toBe(true);
+    expect(checkDir.target).toBe(PACK_TARGETS.win32);
+
+    const checkLinux = parseDistArgs(['--linux', '--dir', '--check'], {});
+    expect(checkLinux.check).toBe(true);
+    expect(checkLinux.target).toBe(PACK_TARGETS.linux);
+
+    const desktop = parseDistArgs(['--dir', '--profile=desktop-only'], {});
+    expect(desktop.profile).toBe('desktop-only');
+
+    const desktopSpaced = parseDistArgs(['--dir', '--profile', 'desktop-only'], {});
+    expect(desktopSpaced.profile).toBe('desktop-only');
+  });
+
+  it('★ 未知参数 / 多余位置参数 / 非法 profile / 冲突组合一律抛 DistUsageError（绝不静默进打包）', () => {
+    for (const bad of [
+      ['--unknown'],
+      ['--dir', '--bogus'],
+      ['--target=dmg'],
+      ['--target'],
+      ['-x'],
+      ['build'],
+      ['desktop-only'], // 缺 --profile 的裸位置参数
+      ['--profile'],
+      ['--profile', '--dir'],
+      ['--profile='],
+      ['--profile=mobile-only'],
+      ['--profile', 'mobile-only'],
+      ['--dir', '--installer'],
+      ['--dir', '--portable'],
+      ['--check', '--skip-lock-gate'],
+      ['--mac', '--dir'],
+      ['--linux', '--installer'],
+    ]) {
+      expect(() => parseDistArgs(bad, {}), bad.join(' ')).toThrow(DistUsageError);
+    }
+  });
+
+  it('★ 真实 CLI 对未知参数与矛盾开关以非零退出（不触发打包）', () => {
+    const unknown = spawnSync(process.execPath, ['scripts/dist.mjs', '--dir', '--unknown-flag'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+    expect(unknown.status).toBe(2);
+    expect(unknown.stderr).toContain('未知参数：--unknown-flag');
+
+    const conflict = spawnSync(process.execPath, ['scripts/dist.mjs', '--check', '--skip-lock-gate'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+    expect(conflict.status).toBe(2);
+    expect(conflict.stderr).toContain('--check 与 --skip-lock-gate 冲突');
+
+    const help = execFileSync(process.execPath, ['scripts/dist.mjs', '--help'], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+    expect(help).toContain('--check');
+  });
+
+  it('★ 告警档有失败时把失败条数写进 done 行，干净时保持原样', () => {
+    expect(formatDoneLine([])).toBe('\n[dist] done');
+    expect(formatDoneLine(['node scripts/pricing-check.mjs --selftest'])).toBe(
+      '\n[dist] done（注意：1 项告警档未通过）',
+    );
+    expect(formatDoneLine(['a', 'b'])).toBe('\n[dist] done（注意：2 项告警档未通过）');
   });
 });

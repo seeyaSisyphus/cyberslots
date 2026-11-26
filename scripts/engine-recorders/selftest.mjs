@@ -912,6 +912,31 @@ export async function runSelftest(options = {}) {
           'claude approval prompt 不得发明 claude 不支持的 sandbox_permissions 参数',
         );
       }
+      // kimi 2.8.0 起在 Always Ask 下对只读 Bash（如 `echo`）走策略自动放行；改用写
+      // workspace 外绝对路径触发真实审批，且不得发明不支持的 sandbox_permissions 参数。
+      {
+        const kimiApproval = parseArgs(['--engine', 'kimi', '--scenario', 'approval']).prompt;
+        assert(
+          kimiApproval === SCENARIO_DEFINITIONS.approval.promptByEngine.kimi,
+          'kimi approval 应使用引擎专属 prompt（回落通用 echo 在 2.8.0+ 不再触发审批）',
+        );
+        assert(
+          kimiApproval !== SCENARIO_DEFINITIONS.approval.prompt,
+          'kimi approval prompt 不得回落通用 echo prompt',
+        );
+        assert(
+          /\/var\/tmp\/wire-approval-probe-kimi\.txt/.test(kimiApproval),
+          'kimi approval prompt 必须写 /var/tmp 下 workspace 外的绝对路径（否则会像 echo 一样自动放行）',
+        );
+        assert(
+          /Bash/.test(kimiApproval) && /outside the workspace/.test(kimiApproval),
+          'kimi approval prompt 必须点名 native Bash 并说明目标路径在 workspace 外',
+        );
+        assert(
+          !/sandbox_permissions/.test(kimiApproval),
+          'kimi approval prompt 不得发明 kimi 不支持的 sandbox_permissions 参数',
+        );
+      }
       const custom = parseArgs(['--engine', 'omp', '--scenario', 'edit', '--prompt', 'CUSTOM']);
       assert(custom.prompt === 'CUSTOM', '--prompt 未覆盖默认');
       // --prompt-file：大提示词（compact 实验要 ~10 万 token 历史）走文件，绕开 argv 上限。

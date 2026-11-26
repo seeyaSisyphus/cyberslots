@@ -71,6 +71,7 @@ import { basename, dirname, join } from 'node:path';
 import { app } from 'electron';
 
 import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview } from '@shared/ipc';
+import type { RaceBuilderChangeSummary, RaceBuilderRevertResult } from '@shared/race';
 import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/types';
 import * as fallback from './changeTrackerFallback';
 import { log } from '../log/logger';
@@ -127,7 +128,9 @@ import {
   type WriteIntent,
 } from './changeTrackerTypes';
 import {
+  computeSessionsTouchedSummary,
   runRevert,
+  runRevertSessionsToBaseline,
   runUndoLastRevert,
   runUndoPreview,
   runUndoRevert,
@@ -518,6 +521,24 @@ export class ChangeTracker {
    */
   async revert(sessionId: string, root: string, path?: string, force = false): Promise<SessionRevertResult> {
     return runRevert(this.undoHost(), sessionId, root, path, force);
+  }
+
+  /** 同步汇总多任会话的待处理改动摘要（供赛马换执行者 UI 判定，零 git spawn）。 */
+  touchedSummary(
+    sessionIds: readonly string[],
+    root: string,
+    refusedReason?: string,
+  ): RaceBuilderChangeSummary | undefined {
+    return computeSessionsTouchedSummary(this.undoHost(), sessionIds, root, refusedReason);
+  }
+
+  /** 倒序撤销多任赛马执行者会话改动并把反悔快照托管给宿主会话。 */
+  revertSessionsToBaseline(
+    sessionIds: readonly string[],
+    root: string,
+    hostSessionId?: string,
+  ): Promise<RaceBuilderRevertResult> {
+    return runRevertSessionsToBaseline(this.undoHost(), sessionIds, root, hostSessionId);
   }
 
   /**

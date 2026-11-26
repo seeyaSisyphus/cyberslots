@@ -290,11 +290,11 @@ function MobileAntigravityLoginSheet({
         <div className="flex items-start justify-between gap-3 pb-3">
           <div className="min-w-0 flex-1">
             <h2 className="text-[15px] font-semibold text-ink">{view.dialogTitle}</h2>
-            <p className="mt-0.5 text-[11.5px] leading-relaxed text-ink-faint">
-              {modalState?.hasActiveLogin
-                ? t('antigravityLoginDialogBgHint')
-                : t(multiAccount ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')}
-            </p>
+            {modalState?.hasActiveLogin && (
+              <p className="mt-0.5 text-[11.5px] leading-relaxed text-ink-faint">
+                {t('antigravityLoginDialogBgHint')}
+              </p>
+            )}
           </div>
           <button
             type="button"
@@ -774,6 +774,14 @@ export function AntigravityAccounts({
               account.status !== 'unverified' &&
               account.status !== 'restricted' &&
               !loggingIn;
+            const showStatusLine = loggingIn || account.status !== 'ready';
+            const showSlotBadge = multiAccount && Boolean(account.email);
+            const titleText =
+              account.email ?? t(multiAccount ? 'antigravityAccountN' : 'antigravityDefaultAccount', { n: account.slot });
+            const staleTimeText =
+              displayQuota?.stale && displayQuota.quota.queriedAt
+                ? t('antigravityQuotaStale', { time: timeAgo(displayQuota.quota.queriedAt, lang) })
+                : undefined;
             return (
               <div
                 key={account.slot}
@@ -782,18 +790,27 @@ export function AntigravityAccounts({
                   else rowRefs.current.delete(account.slot);
                 }}
                 data-antigravity-slot={account.slot}
-                className={`relative px-4 py-3.5 transition-colors ${
+                className={`relative px-4 py-3 transition-colors ${
                   active ? 'bg-accent/[0.035]' : ''
                 } ${highlightedSlot === account.slot ? 'search-flash' : ''}`}
               >
-                <div className="flex items-center justify-between gap-2.5">
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13.5px] font-semibold leading-snug text-ink">
-                      {account.email ?? t(multiAccount ? 'antigravityAccountN' : 'antigravityDefaultAccount', { n: account.slot })}
-                    </div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    {showSlotBadge && (
+                      <span
+                        data-antigravity-slot-badge={account.slot}
+                        aria-label={t('antigravityAccountN', { n: account.slot })}
+                        className="shrink-0 rounded-md bg-bg-hover/80 px-1.5 py-0.5 text-[10.5px] font-medium leading-[14px] text-ink-soft tabular-nums"
+                      >
+                        {t('antigravityAccountN', { n: account.slot })}
+                      </span>
+                    )}
+                    <span className="min-w-0 truncate text-[13px] font-semibold leading-snug text-ink">
+                      {titleText}
+                    </span>
                   </div>
                   {(canRefreshSlot || showSelect || showAuthAction || showRemove) && (
-                    <div className="flex shrink-0 items-center justify-end gap-1.5">
+                    <div className="flex shrink-0 items-center justify-end gap-1">
                       {canRefreshSlot && (
                         <button
                           type="button"
@@ -806,7 +823,7 @@ export function AntigravityAccounts({
                         </button>
                       )}
                       {showSelect && (active ? (
-                        <span className="inline-flex h-7 items-center gap-1 whitespace-nowrap px-1.5 text-[11px] font-medium text-accent">
+                        <span className="inline-flex h-7 items-center gap-1 whitespace-nowrap px-1 text-[11px] font-medium text-accent">
                           <Check size={12} strokeWidth={2.5} className="shrink-0" />
                           <span>{t('antigravityAccountCurrent')}</span>
                         </span>
@@ -818,7 +835,7 @@ export function AntigravityAccounts({
                             haptic.impact('light');
                             void call(`select-${account.slot}`, () => client.call('antigravity.accountSelect', { slot: account.slot }, 60_000));
                           }}
-                          className="flex h-7 items-center justify-center whitespace-nowrap rounded-lg border border-line/70 bg-bg-panel px-2.5 text-[11px] font-medium text-ink-soft transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40"
+                          className="flex h-7 items-center justify-center whitespace-nowrap rounded-lg border border-line/70 bg-bg-panel px-2 text-[11px] font-medium text-ink-soft transition active:scale-[0.98] active:bg-bg-hover disabled:opacity-40"
                         >
                           {t('antigravityUseAccount')}
                         </button>
@@ -875,42 +892,49 @@ export function AntigravityAccounts({
                     </div>
                   )}
                 </div>
-                <div
-                  className={`mt-1 flex items-center gap-1.5 text-[11.5px] leading-normal ${
-                    !loggingIn && (account.status === 'restricted' || account.status === 'error') ? 'text-err' : 'text-ink-faint'
-                  }`}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${statusDotClass(account)}`}
-                  />
-                  <span className="truncate">
-                    {multiAccount && account.email ? `${t('antigravityAccountN', { n: account.slot })} · ` : ''}
-                    {t(account.isolated ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')} · {statusLabel(account)}
-                    {displayQuota?.stale && displayQuota.quota.queriedAt
-                      ? ` · ${t('antigravityQuotaStale', { time: timeAgo(displayQuota.quota.queriedAt, lang) })}`
-                      : ''}
-                  </span>
-                </div>
-                {quotaSummary.length > 0 && (
-                  <div className="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[11px] leading-4 tabular-nums">
-                    {quotaSummary.map((item) => (
-                      <span key={item.channel} className="inline-flex items-baseline gap-1 whitespace-nowrap">
-                        <span
-                          aria-hidden="true"
-                          className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${CHANNEL_DOT_CLASS[item.channel]}`}
-                        />
-                        <span className="text-ink-faint">{item.label}</span>
-                        <span className="font-medium">
-                          {item.windows.map((win, idx) => (
-                            <Fragment key={win.window}>
-                              {idx > 0 && <span className="text-ink-faint/60">/</span>}
-                              <span className={TONE_TEXT_CLASS[win.tone]}>{win.percent}%</span>
-                            </Fragment>
-                          ))}
+                {showStatusLine && (
+                  <div
+                    className={`mt-1 flex items-center gap-1.5 text-[11.5px] leading-normal ${
+                      !loggingIn && (account.status === 'restricted' || account.status === 'error') ? 'text-err' : 'text-ink-faint'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${statusDotClass(account)}`}
+                    />
+                    <span className="truncate">{statusLabel(account)}</span>
+                  </div>
+                )}
+                {(quotaSummary.length > 0 || staleTimeText) && (
+                  <div
+                    className={`${
+                      showStatusLine ? 'mt-1' : 'mt-1.5'
+                    } flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[11px] leading-4 tabular-nums`}
+                  >
+                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                      {quotaSummary.map((item) => (
+                        <span key={item.channel} className="inline-flex items-baseline gap-1 whitespace-nowrap">
+                          <span
+                            aria-hidden="true"
+                            className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${CHANNEL_DOT_CLASS[item.channel]}`}
+                          />
+                          <span className="text-ink-faint">{item.label}</span>
+                          <span className="font-medium">
+                            {item.windows.map((win, idx) => (
+                              <Fragment key={win.window}>
+                                {idx > 0 && <span className="text-ink-faint/60">/</span>}
+                                <span className={TONE_TEXT_CLASS[win.tone]}>{win.percent}%</span>
+                              </Fragment>
+                            ))}
+                          </span>
                         </span>
+                      ))}
+                    </div>
+                    {staleTimeText && (
+                      <span data-account-stale className="shrink-0 text-[10.5px] text-ink-faint">
+                        {staleTimeText}
                       </span>
-                    ))}
+                    )}
                   </div>
                 )}
                 {multiAccount && logoutSlot === account.slot && (

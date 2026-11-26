@@ -1,11 +1,12 @@
 /**
  * @vitest-environment jsdom
  *
- * SettingsPage「输入框」分类：
- * - 单项写入只补 mobile[kimi][action]，不覆盖其他引擎/设备档案；
- * - 从电脑复制、恢复此引擎默认、激活快捷图标开关都发对应补丁；
- * - 旧宿主 composerLayout=undefined 只读升级提示，不拿默认覆盖；
- * - applyPublicSettingsPatch 对 composerLayout 走共享 merge。
+ * SettingsPage「输入框功能区设置」（Mobile Option B WYSIWYG）：
+ * - 不再单独存在「输入框」一级分类；无「从电脑复制」按钮、无常规动作 inline 投放选项；
+ * - 全项在「+ 菜单」内按新默认序呈现，支持 ↑/↓ 与拖拽重排、写 mobile.order；
+ * - 只有「放大输入框」支持「自动 / 仅加号」，固定展示浏览器控制/电脑控制参考项；
+ * - 语音麦克风仅随 settings.stt.enabled 只读镜像显隐；
+ * - 旧宿主 composerLayout=undefined 只读升级提示，不拿默认覆盖。
  */
 
 import React, { act } from 'react';
@@ -21,7 +22,7 @@ vi.mock('../hooks/useAutoUpdate', () => ({ useAutoUpdate: () => ({ checking: fal
 vi.mock('../components/PushSettings', () => ({ PushSettings: () => null }));
 vi.mock('../components/PushDeviceManager', () => ({ PushDeviceManager: () => null }));
 
-import { buildComposerDeviceCopyPatch, type ComposerLayout } from '@shared/composerLayout';
+import { type ComposerLayout } from '@shared/composerLayout';
 
 import SettingsPage, { applyPublicSettingsPatch, resetSettingsBrowseStateForTest } from './SettingsPage';
 import { useI18nStore } from '../i18n';
@@ -29,7 +30,7 @@ import type { PublicSettings } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
 import { readMobileComposerLayout } from './session/useSessionComposerLayout';
 
-function baseSettings(composerLayout?: ComposerLayout): PublicSettings {
+function baseSettings(composerLayout?: ComposerLayout, sttEnabled = false): PublicSettings {
   return {
     themeMode: 'dark',
     language: 'zh',
@@ -56,25 +57,23 @@ function baseSettings(composerLayout?: ComposerLayout): PublicSettings {
     errorRetry: { enabled: false, maxAttempts: 3 },
     workspaceAutoTrust: false,
     screencast: { browserEnabled: false, computerEnabled: false, inputEnabled: true, pinSet: false },
+    stt: { enabled: sttEnabled, provider: 'tencent-asr', languageCodes: [], customVocabulary: [] },
     ...(composerLayout !== undefined ? { composerLayout } : {}),
   } as unknown as PublicSettings;
 }
 
-describe('applyPublicSettingsPatch · composerLayout 增量合并', () => {
-  it('单项补丁只改移动设备档案，桌面端保持原样', () => {
+describe('applyPublicSettingsPatch · composerLayout Option B 增量合并', () => {
+  it('单项补丁只改移动设备档案，桌面端保持原样且忽略非法 mobile inline', () => {
     const layout: ComposerLayout = {
       desktop: { placements: { goal: 'menu' } },
-      mobile: { placements: { plan: 'inline', goal: 'inline' } },
+      mobile: { placements: { expand: 'menu' } },
       mobileActiveShortcuts: false,
     };
     const next = applyPublicSettingsPatch(baseSettings(layout), {
-      composerLayout: { mobile: { placements: { files: 'inline' } } },
+      composerLayout: { mobile: { placements: { files: 'inline', expand: 'auto' } } },
     });
     expect(readMobileComposerLayout(next)).toEqual({
       desktop: { placements: { goal: 'menu' } },
-      mobile: {
-        placements: { plan: 'inline', goal: 'inline', files: 'inline' },
-      },
       mobileActiveShortcuts: false,
     });
   });
@@ -82,15 +81,15 @@ describe('applyPublicSettingsPatch · composerLayout 增量合并', () => {
   it('null 清除指定动作或整端覆盖，不影响 mobileActiveShortcuts 与桌面端', () => {
     const layout: ComposerLayout = {
       desktop: { placements: { goal: 'menu' } },
-      mobile: { placements: { plan: 'inline', files: 'inline' } },
+      mobile: { placements: { expand: 'menu' }, order: ['swarm', 'photos', 'files', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent'] },
       mobileActiveShortcuts: false,
     };
     const clearedAction = applyPublicSettingsPatch(baseSettings(layout), {
-      composerLayout: { mobile: { placements: { files: null } } },
+      composerLayout: { mobile: { placements: { expand: null } } },
     });
     expect(readMobileComposerLayout(clearedAction)).toEqual({
       desktop: { placements: { goal: 'menu' } },
-      mobile: { placements: { plan: 'inline' } },
+      mobile: { order: ['swarm', 'photos', 'files', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent'] },
       mobileActiveShortcuts: false,
     });
 
@@ -117,22 +116,8 @@ function buttonsIn(host: ParentNode, text: string): HTMLButtonElement[] {
   return Array.from(host.querySelectorAll('button')).filter((b) => (b.textContent ?? '').trim() === text);
 }
 
-function rowFor(host: HTMLElement, label: string): HTMLElement | null {
-  const labelNode = Array.from(host.querySelectorAll('div')).find(
-    (d) => d.children.length === 0 && (d.textContent ?? '').trim() === label,
-  );
-  return labelNode?.closest<HTMLElement>('div.flex.flex-wrap') ?? null;
-}
-
-async function toggleInRow(host: HTMLElement, label: string, option: string): Promise<void> {
-  const row = rowFor(host, label);
-  expect(row, `未找到「${label}」行`).toBeTruthy();
-  const btn = buttonsIn(row!, option)[0];
-  expect(btn, `「${label}」行缺少「${option}」选项`).toBeTruthy();
-  await act(async () => {
-    btn!.click();
-  });
-  await flush();
+function rowFor(host: HTMLElement, actionId: string): HTMLElement | null {
+  return host.querySelector<HTMLElement>(`[data-composer-action-row="${actionId}"]`);
 }
 
 beforeEach(() => {
@@ -141,7 +126,7 @@ beforeEach(() => {
   resetSettingsBrowseStateForTest();
   useRemoteStore.setState({
     connState: 'ready',
-    settings: baseSettings({ mobile: { placements: { goal: 'inline' } } }),
+    settings: baseSettings({ mobile: { placements: { expand: 'menu' } } }),
     updateSettings: vi.fn().mockResolvedValue(undefined) as never,
     deviceName: 'phone',
     deviceId: 'dev-1',
@@ -173,68 +158,61 @@ async function renderPage(settings: PublicSettings): Promise<HTMLDivElement> {
   return host;
 }
 
-describe('SettingsPage · 通用内联输入框功能区设置', () => {
-  it('不再单独出现「输入框」分类，通用页直接呈现「输入框功能区设置」且无引擎下拉框', async () => {
-    const host = await renderPage(baseSettings({}));
+describe('SettingsPage · 通用内联 Option B WYSIWYG 功能区设置', () => {
+  it('不再单独出现「输入框」分类，通用页呈现展开 + 菜单、固定参考项且无从电脑复制', async () => {
+    const host = await renderPage(baseSettings({}, true));
     const catTabs = Array.from(host.querySelectorAll('.no-scrollbar button')).map((b) =>
       (b.textContent ?? '').trim(),
     );
     expect(catTabs).not.toContain('输入框');
     expect(host.textContent).toContain('输入框功能区设置');
     expect(host.textContent).not.toContain('选择引擎');
-    expect(rowFor(host, 'Swarm')?.textContent).toContain('仅 Kimi Code / Antigravity');
+    expect(host.textContent).not.toContain('从电脑复制');
+    expect(host.querySelector('[data-composer-zone="inline"]')).toBeNull();
+    expect(rowFor(host, 'swarm')?.textContent).toContain('仅 Kimi Code / Antigravity');
+    expect(rowFor(host, 'expand')?.textContent).toContain('放大输入框');
+    expect(rowFor(host, 'expand')?.textContent).toContain('自动：平时在加号菜单');
+    expect(host.querySelector('[data-composer-fixed-item="browser"]')?.textContent).toContain('浏览器控制');
+    expect(host.querySelector('[data-composer-fixed-item="computer"]')?.textContent).toContain('电脑控制');
+    expect(host.querySelector('[data-composer-preview-voice="on"]')).toBeTruthy();
   });
 
-  it('单项 Segmented 写入发 mobile.placements 补丁，上移按钮发 mobile.order 补丁', async () => {
-    const host = await renderPage(baseSettings({ mobile: { placements: { goal: 'inline' } } }));
-    await toggleInRow(host, '文件', '输入框');
+  it('放大输入框可切自动/仅加号，上移发 mobile.order 补丁，恢复默认发 mobile null', async () => {
+    const host = await renderPage(baseSettings({}));
+    const expandRow = rowFor(host, 'expand')!;
+    const menuOnlyBtn = buttonsIn(expandRow, '仅加号')[0]!;
+    await act(async () => {
+      menuOnlyBtn.click();
+    });
+    await flush();
 
     const updateSettings = useRemoteStore.getState().updateSettings as unknown as ReturnType<typeof vi.fn>;
     expect(updateSettings).toHaveBeenLastCalledWith({
-      composerLayout: { mobile: { placements: { files: 'inline' } } },
-    });
-    expect(readMobileComposerLayout(useRemoteStore.getState().settings)).toEqual({
-      mobile: { placements: { goal: 'inline', files: 'inline' } },
+      composerLayout: { mobile: { placements: { expand: 'menu' } } },
     });
 
-    const moveUp = host.querySelector<HTMLButtonElement>('button[aria-label="上移 Swarm"]');
-    expect(moveUp).toBeTruthy();
+    const moveUp = host.querySelector<HTMLButtonElement>('button[aria-label="上移 Swarm"]')!;
     await act(async () => {
-      moveUp!.click();
+      moveUp.click();
     });
     await flush();
     expect(updateSettings).toHaveBeenLastCalledWith({
       composerLayout: {
         mobile: {
           order: [
-            'race',
-            'xagent',
-            'files',
             'photos',
-            'voice',
+            'files',
             'expand',
             'permission',
             'plan',
             'swarm',
             'goal',
             'tower',
+            'race',
+            'xagent',
           ],
         },
       },
-    });
-  });
-
-  it('从电脑复制与恢复默认都发结构化补丁', async () => {
-    const layout: ComposerLayout = { mobile: { placements: { files: 'inline' } } };
-    const host = await renderPage(baseSettings(layout));
-
-    await act(async () => {
-      buttonsIn(host, '从电脑复制')[0]?.click();
-    });
-    await flush();
-    const updateSettings = useRemoteStore.getState().updateSettings as unknown as ReturnType<typeof vi.fn>;
-    expect(updateSettings).toHaveBeenLastCalledWith({
-      composerLayout: buildComposerDeviceCopyPatch(layout, 'desktop', 'mobile'),
     });
 
     await act(async () => {
@@ -246,23 +224,25 @@ describe('SettingsPage · 通用内联输入框功能区设置', () => {
     });
   });
 
-  it('激活快捷图标开关写入 mobileActiveShortcuts，不覆盖设备档案', async () => {
-    const layout: ComposerLayout = { mobile: { placements: { goal: 'inline' } }, mobileActiveShortcuts: false };
-    const host = await renderPage(baseSettings(layout));
+  it('激活快捷图标开关写入 mobileActiveShortcuts，语音关闭时预览隐藏麦克风', async () => {
+    const layout: ComposerLayout = { mobile: { placements: { expand: 'menu' } }, mobileActiveShortcuts: false };
+    const host = await renderPage(baseSettings(layout, false));
 
-    const row = rowFor(host, '激活模式显示快捷图标');
-    expect(row).toBeTruthy();
-    const toggle = row!.querySelector<HTMLButtonElement>('button[aria-pressed]');
-    expect(toggle?.getAttribute('aria-pressed')).toBe('false');
+    expect(host.querySelector('[data-composer-preview-voice="on"]')).toBeNull();
+    const labelEl = Array.from(host.querySelectorAll('div')).find(
+      (d) => d.children.length === 0 && (d.textContent ?? '').trim() === '激活模式显示快捷图标',
+    )!;
+    const toggle = labelEl.closest<HTMLElement>('div.flex.flex-wrap')!.querySelector<HTMLButtonElement>('button[aria-pressed]')!;
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
     await act(async () => {
-      toggle!.click();
+      toggle.click();
     });
     await flush();
 
     const updateSettings = useRemoteStore.getState().updateSettings as unknown as ReturnType<typeof vi.fn>;
     expect(updateSettings).toHaveBeenLastCalledWith({ composerLayout: { mobileActiveShortcuts: true } });
     expect(readMobileComposerLayout(useRemoteStore.getState().settings)).toEqual({
-      mobile: { placements: { goal: 'inline' } },
+      mobile: { placements: { expand: 'menu' } },
       mobileActiveShortcuts: true,
     });
   });
@@ -270,17 +250,55 @@ describe('SettingsPage · 通用内联输入框功能区设置', () => {
   it('旧宿主 undefined 只读升级提示，不渲染编辑控件', async () => {
     const host = await renderPage(baseSettings());
     expect(host.textContent).toContain('桌面端版本过旧');
-    expect(buttonsIn(host, '从电脑复制')).toHaveLength(0);
     expect(buttonsIn(host, '恢复默认')).toHaveLength(0);
-    expect(rowFor(host, '文件')).toBeNull();
+    expect(rowFor(host, 'files')).toBeNull();
   });
 
-  it('新宿主空档案 {} 可编辑且显示含 Swarm 在内的动作与 347px 预览', async () => {
+  it('拖拽把手支持 pointer 重排写回 mobile.order，卸载后自动清理 window 监听', async () => {
     const host = await renderPage(baseSettings({}));
-    for (const label of ['文件', '照片', '语音输入', '长文展开', 'Swarm']) {
-      expect(rowFor(host, label), `缺少「${label}」行`).toBeTruthy();
-    }
-    expect(host.querySelector('[data-composer-preview]')?.textContent).toContain('手机端典型宽度（347px）');
-    expect(buttonsIn(host, '从电脑复制')).toHaveLength(1);
+    const menuZone = host.querySelector<HTMLElement>('[data-composer-zone="menu"]')!;
+    const rows = Array.from(menuZone.querySelectorAll<HTMLElement>('[data-composer-zone-item]'));
+    rows.forEach((row, i) => {
+      row.getBoundingClientRect = () =>
+        ({ top: i * 40, left: 0, width: 320, height: 40, bottom: (i + 1) * 40, right: 320, x: 0, y: i * 40, toJSON: () => ({}) }) as DOMRect;
+    });
+
+    const grip = host.querySelector<HTMLButtonElement>('button[aria-label="拖拽排序 文件"]')!;
+    const makePointer = (type: string, clientY: number): Event => {
+      const Ctor = typeof PointerEvent !== 'undefined' ? PointerEvent : MouseEvent;
+      const ev = new Ctor(type, { bubbles: true, cancelable: true, clientX: 20, clientY });
+      Reflect.set(ev, 'pointerId', 7);
+      Reflect.set(ev, 'pointerType', 'touch');
+      Reflect.set(ev, 'button', 0);
+      return ev;
+    };
+
+    await act(async () => {
+      grip.dispatchEvent(makePointer('pointerdown', 60));
+    });
+    await act(async () => {
+      window.dispatchEvent(makePointer('pointermove', 140));
+    });
+    await act(async () => {
+      window.dispatchEvent(makePointer('pointerup', 140));
+    });
+    await flush();
+
+    const updateSettings = useRemoteStore.getState().updateSettings as unknown as ReturnType<typeof vi.fn>;
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    const patch = updateSettings.mock.calls[0]?.[0] as { composerLayout?: ComposerLayout };
+    expect(patch.composerLayout?.mobile?.order?.indexOf('files')).toBe(3);
+
+    // 未放手前卸载组件 → 清理 window 监听，后续 move/up 不应再提交任何更新
+    updateSettings.mockClear();
+    await act(async () => {
+      grip.dispatchEvent(makePointer('pointerdown', 60));
+    });
+    for (const root of roots.splice(0)) act(() => root.unmount());
+    await act(async () => {
+      window.dispatchEvent(makePointer('pointermove', 180));
+      window.dispatchEvent(makePointer('pointerup', 180));
+    });
+    expect(updateSettings).not.toHaveBeenCalled();
   });
 });

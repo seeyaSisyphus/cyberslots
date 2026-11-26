@@ -2,14 +2,24 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Users } from 'lucide-react';
 
 import {
+  ANTIGRAVITY_DISABLED_REASON_I18N,
+  ANTIGRAVITY_TONE_TEXT_CLASS,
+  antigravityAccountChannelBadge,
   antigravityAccountPoolSupported,
+  antigravityChannelForModel,
   antigravityMultiAccountSupported,
-  antigravitySessionSwitchOptions,
+  antigravityQuotaSummaryChannels,
+  antigravityRefreshableAccount,
+  antigravityResolvedSessionSlot,
+  antigravitySessionInspectOptions,
+  antigravityVisibleAccounts,
+  formatAntigravityAccountEmail,
   type AntigravityAccountPoolSnapshot,
   type AntigravityAccountSlotId,
+  type AntigravityQuotaModelChannel,
   type AntigravitySessionSwitchOption,
 } from '@shared/antigravity';
-import { timeAgo } from '@shared/format';
+import { countdown, timeAgo } from '@shared/format';
 import {
   readAntigravityPoolCache,
   subscribeAntigravityPoolCache,
@@ -21,15 +31,22 @@ import type { SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
+import { QuotaChannelSummary } from './QuotaChannelSummary';
 import { MobileSelect, type SelectOption } from './SelectSheet';
 
-const DISABLED_REASON_KEY: Partial<Record<NonNullable<AntigravitySessionSwitchOption['disabledReason']>, MobileMsgKey>> = {
-  'pro-missing': 'antigravitySessionSwitchProMissing',
-  'channel-missing': 'antigravitySessionSwitchChannelMissing',
-  restricted: 'antigravityAccountRestricted',
-  'auth-required': 'antigravityAccountAuthRequired',
-  unverified: 'antigravityAccountUnverified',
-};
+const DISABLED_REASON_KEY: Partial<Record<NonNullable<AntigravitySessionSwitchOption['disabledReason']>, MobileMsgKey>> =
+  ANTIGRAVITY_DISABLED_REASON_I18N;
+
+function statusLabelForOption(
+  opt: AntigravitySessionSwitchOption,
+  t: (key: MobileMsgKey, vars?: Record<string, string | number>) => string,
+): string | undefined {
+  if (opt.current) return t('antigravityAccountCurrent');
+  if (opt.disabledReason && DISABLED_REASON_KEY[opt.disabledReason]) {
+    return t(DISABLED_REASON_KEY[opt.disabledReason]!);
+  }
+  return undefined;
+}
 
 function formatOptionSublabel(
   opt: AntigravitySessionSwitchOption,
@@ -37,25 +54,62 @@ function formatOptionSublabel(
   lang: string,
 ): string | undefined {
   const parts: string[] = [];
-  if (opt.current) parts.push(t('antigravityAccountCurrent'));
-  else if (opt.disabledReason && DISABLED_REASON_KEY[opt.disabledReason]) {
-    parts.push(t(DISABLED_REASON_KEY[opt.disabledReason]!));
-  } else if (opt.hasPro === true) {
-    parts.push(t('antigravitySessionSwitchTierPro'));
-  } else if (opt.hasPro === false) {
-    parts.push(t('antigravitySessionSwitchTierFree'));
-  }
-  const quotaText = opt.quotaSummary
-    .map((q) => {
-      const minPct = Math.min(...q.windows.map((w) => w.percent));
-      return `${q.label} ${minPct}%`;
-    })
-    .join(' · ');
-  if (quotaText) parts.push(quotaText);
-  if (opt.quotaStale && opt.quotaQueriedAt) {
-    parts.push(t('antigravityQuotaStale', { time: timeAgo(opt.quotaQueriedAt, lang) }));
+  const statusLabel = statusLabelForOption(opt, t);
+  if (statusLabel) parts.push(statusLabel);
+  const reasonKey = !opt.current && opt.disabledReason ? DISABLED_REASON_KEY[opt.disabledReason] : undefined;
+  if (!reasonKey) {
+    const channels = antigravityQuotaSummaryChannels(
+      opt.quotaSummary,
+      'unknown',
+      (resetsAt) => {
+        const cd = countdown(resetsAt);
+        return cd ? t('usageQuotaResets', { cd }) : undefined;
+      },
+      (w) => t(w === 'weekly' ? 'usageQuota7d' : 'usageQuota5h'),
+    );
+    const quotaText = channels
+      .map((ch) => {
+        if (ch.windows.length > 0) {
+          const winText = ch.windows
+            .map((w) => (w.resetsText ? `${w.label} ${w.percent}% ${w.resetsText}` : `${w.label} ${w.percent}%`))
+            .join(' / ');
+          return `${ch.label} ${winText}`;
+        }
+        return ch.resetsText ? `${ch.label} ${ch.percent}% ${ch.resetsText}` : `${ch.label} ${ch.percent}%`;
+      })
+      .join(' · ');
+    if (quotaText) parts.push(quotaText);
+    if (opt.quotaStale && opt.quotaQueriedAt) {
+      parts.push(t('antigravityQuotaStale', { time: timeAgo(opt.quotaQueriedAt, lang) }));
+    }
   }
   return parts.length > 0 ? parts.join(' · ') : undefined;
+}
+
+function MobileAccountOptionDetail({
+  opt,
+  activeChannel,
+  lang,
+}: {
+  opt: AntigravitySessionSwitchOption;
+  activeChannel: AntigravityQuotaModelChannel;
+  lang: string;
+}): JSX.Element | null {
+  const t = useT();
+  const reasonKey = !opt.current && opt.disabledReason ? DISABLED_REASON_KEY[opt.disabledReason] : undefined;
+  if (reasonKey) {
+    return <div className="truncate text-[11px] leading-4 text-ink-faint">{t(reasonKey)}</div>;
+  }
+  if (opt.quotaSummary.length === 0) return null;
+  return (
+    <QuotaChannelSummary
+      summary={opt.quotaSummary}
+      activeChannel={activeChannel}
+      stale={opt.quotaStale}
+      queriedAt={opt.quotaQueriedAt}
+      lang={lang}
+    />
+  );
 }
 
 export function MobileAntigravitySessionSwitch({
@@ -131,7 +185,9 @@ export function MobileAntigravitySessionSwitch({
             ? { refresh, prioritySlot: session.antigravityAccountSlot }
             : { refresh };
         const snap = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accounts', params, 60_000);
-        setPool(writeAntigravityPoolCache(client.call, snap));
+        if (snap && Array.isArray(snap.accounts)) {
+          setPool(writeAntigravityPoolCache(client.call, snap));
+        }
       } catch {
         /* 静默降级：不阻塞 + 菜单其余操作 */
       } finally {
@@ -146,7 +202,9 @@ export function MobileAntigravitySessionSwitch({
     setRefreshingSlot(slot);
     try {
       const snap = await client.call<AntigravityAccountPoolSnapshot>('antigravity.accountRefresh', { slot }, 60_000);
-      setPool(writeAntigravityPoolCache(client.call, snap));
+      if (snap && Array.isArray(snap.accounts)) {
+        setPool(writeAntigravityPoolCache(client.call, snap));
+      }
     } catch {
       /* 静默保留现有快照 */
     } finally {
@@ -167,10 +225,18 @@ export function MobileAntigravitySessionSwitch({
     return () => clearTimeout(timer);
   }, [supported, menuOpen, sheetOpen, pool, loadPool]);
 
-  const currentSlot = session.antigravityAccountSlot ?? pool?.activeSlot ?? 1;
+  const visibleAccounts = useMemo(() => antigravityVisibleAccounts(pool), [pool]);
+  const multiAccount = antigravityMultiAccountSupported(pool);
+  const activeModelId = currentModelId ?? session.modelId;
+  const activeChannel = activeModelId ? antigravityChannelForModel(activeModelId) : 'unknown';
+  const currentSlot = antigravityResolvedSessionSlot(pool, session.antigravityAccountSlot);
   const switchOptions = useMemo(
-    () => antigravitySessionSwitchOptions(pool, session.antigravityAccountSlot, currentModelId ?? session.modelId),
-    [pool, session.antigravityAccountSlot, currentModelId, session.modelId],
+    () => antigravitySessionInspectOptions(pool, session.antigravityAccountSlot, activeModelId),
+    [pool, session.antigravityAccountSlot, activeModelId],
+  );
+  const badge = useMemo(
+    () => antigravityAccountChannelBadge(pool, currentSlot, activeModelId),
+    [pool, currentSlot, activeModelId],
   );
 
   const selectOptions: SelectOption<string>[] = useMemo(() => {
@@ -178,17 +244,25 @@ export function MobileAntigravitySessionSwitch({
     return switchOptions.map((opt) => {
       const slotRefreshing = (pool?.refreshing === true && activeSlots.has(opt.slot)) || refreshingSlot === opt.slot;
       const isSwitchingTarget = switchingSlot === opt.slot;
-      const canRefreshSlot =
-        opt.status !== 'unverified' && opt.status !== 'restricted' && opt.status !== 'auth-required';
+      const canRefreshSlot = antigravityRefreshableAccount(opt);
+      const displayEmail = formatAntigravityAccountEmail(opt.email);
+      const prefix = multiAccount ? t('antigravityAccountN', { n: opt.slot }) : t('antigravityDefaultAccount');
+      const label = displayEmail ? `${prefix} · ${displayEmail}` : prefix;
+      const hasReason = Boolean(!opt.current && opt.disabledReason && DISABLED_REASON_KEY[opt.disabledReason]);
+      const hasDetail = hasReason || opt.quotaSummary.length > 0;
+      const detail =
+        !isSwitchingTarget && hasDetail ? (
+          <MobileAccountOptionDetail opt={opt} activeChannel={activeChannel} lang={lang} />
+        ) : null;
       return {
         value: String(opt.slot),
-        label: opt.email
-          ? `${t('antigravityAccountN', { n: opt.slot })} · ${opt.email}`
-          : t('antigravityAccountN', { n: opt.slot }),
+        label,
         sublabel: isSwitchingTarget ? t('antigravitySessionSwitchSwitching') : formatOptionSublabel(opt, t, lang),
+        ...(detail ? { sublabelContent: detail } : {}),
+        selectedTag: opt.current ? t('antigravityAccountCurrent') : undefined,
         pending: isSwitchingTarget,
-        // 当前绑定槽保持可高亮（点选即无副作用关闭），切号在途时仅保留目标槽高亮且禁选其余槽位
-        disabled: (!opt.current && !opt.selectable) || (switching && !isSwitchingTarget),
+        // 当前绑定槽保持满透明度高亮，运行中或切号在途时仅禁选其他切号目标，仍可查看与刷新额度
+        disabled: !opt.current && (!opt.selectable || busy || switching),
         ...(canRefreshSlot
           ? {
               trailing: (
@@ -209,9 +283,22 @@ export function MobileAntigravitySessionSwitch({
           : {}),
       };
     });
-  }, [switchOptions, t, lang, pool?.refreshing, pool?.refreshingSlots, refreshingSlot, switching, switchingSlot, handleRefreshSlot]);
+  }, [
+    switchOptions,
+    multiAccount,
+    activeChannel,
+    t,
+    lang,
+    busy,
+    pool?.refreshing,
+    pool?.refreshingSlots,
+    refreshingSlot,
+    switching,
+    switchingSlot,
+    handleRefreshSlot,
+  ]);
 
-  if (!supported || !antigravityMultiAccountSupported(pool)) return null;
+  if (!supported || !pool || pool.cliMissing || visibleAccounts.length === 0) return null;
 
   const batchRefreshing = pool?.refreshing === true && pool.refreshingScope !== 'single';
 
@@ -224,6 +311,7 @@ export function MobileAntigravitySessionSwitch({
       closeMenu();
       return;
     }
+    if (!multiAccount) return;
     if (busy) {
       onToast(t('antigravitySessionSwitchBusy'));
       return;
@@ -238,64 +326,74 @@ export function MobileAntigravitySessionSwitch({
   };
 
   return (
-    <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-        <Users size={14} className="text-ink-soft" />
-      </span>
-      <span className="min-w-0 flex-1 text-ink">{t('antigravitySessionSwitchMenu')}</span>
-      <MobileSelect<string>
-        title={t('antigravitySessionSwitchTitle')}
-        headerExtra={(
-          <button
-            type="button"
-            aria-label={t('antigravityRefreshQuotas')}
-            disabled={refreshing || batchRefreshing || switching}
-            onClick={() => {
-              haptics.impact('light');
-              void loadPool(true);
-            }}
-            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-40"
-          >
-            {refreshing || batchRefreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={14} />}
-          </button>
-        )}
-        value={String(currentSlot)}
-        options={selectOptions}
-        onChange={(v) => void handleSelect(v)}
-        open={sheetOpen}
-        onOpenChange={setSheetOpen}
-        closeOnSelect={false}
-        disabled={busy}
-        searchable={selectOptions.length >= 7}
-        emptyText={t('antigravitySessionSwitchNoAccounts')}
-        renderTrigger={(_selected, handleOpen) => (
-          <button
-            type="button"
-            onClick={() => {
-              if (busy) {
-                haptics.impact('light');
-                onToast(t('antigravitySessionSwitchBusy'));
-                return;
-              }
-              handleOpen();
-            }}
-            className={`inline-flex items-center gap-1.5 rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95 ${
-              busy ? 'opacity-50' : ''
-            }`}
-          >
-            {switching ? (
-              <>
-                <BrandSpinner size={11} color="var(--accent)" />
-                <span className="activity-text" data-text={t('antigravitySessionSwitchSwitching')}>
-                  {t('antigravitySessionSwitchSwitching')}
-                </span>
-              </>
-            ) : (
-              <span className="font-mono">{t('antigravityAccountN', { n: currentSlot })}</span>
-            )}
-          </button>
-        )}
-      />
-    </div>
+    <MobileSelect<string>
+      title={t(multiAccount ? 'antigravitySessionSwitchTitle' : 'antigravitySingleAccountTitle')}
+      headerExtra={(
+        <button
+          type="button"
+          aria-label={t('antigravityRefreshQuotas')}
+          disabled={refreshing || batchRefreshing || switching}
+          onClick={() => {
+            haptics.impact('light');
+            void loadPool(true);
+          }}
+          className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-40"
+        >
+          {refreshing || batchRefreshing ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={14} />}
+        </button>
+      )}
+      banner={
+        multiAccount && busy ? (
+          <div role="status" className="mx-4 mb-2 rounded-xl bg-warn/10 px-3 py-1.5 text-[11.5px] leading-snug text-warn">
+            {t('antigravitySessionSwitchBusy')}
+          </div>
+        ) : undefined
+      }
+      value={String(currentSlot)}
+      options={selectOptions}
+      onChange={(v) => void handleSelect(v)}
+      open={sheetOpen}
+      onOpenChange={setSheetOpen}
+      closeOnSelect={false}
+      searchable={selectOptions.length >= 7}
+      searchPlaceholder={t('antigravityAccountSearchPlaceholder')}
+      emptyText={t('antigravitySessionSwitchNoAccounts')}
+      renderTrigger={(_selected, handleOpen) => (
+        <button
+          type="button"
+          onClick={handleOpen}
+          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+        >
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+            <Users size={14} className="text-ink-soft" />
+          </span>
+          <span className="min-w-0 flex-1 truncate whitespace-nowrap text-ink">
+            {t(multiAccount ? 'antigravitySessionSwitchMenu' : 'antigravitySingleAccountTitle')}
+          </span>
+          {switching ? (
+            <span className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium text-ink-faint">
+              <BrandSpinner size={11} color="var(--accent)" />
+              <span className="activity-text" data-text={t('antigravitySessionSwitchSwitching')}>
+                {t('antigravitySessionSwitchSwitching')}
+              </span>
+            </span>
+          ) : (
+            <span className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium tabular-nums text-ink-soft">
+              <span className="font-mono">
+                {multiAccount ? t('antigravityAccountN', { n: currentSlot }) : t('antigravityDefaultAccount')}
+              </span>
+              {badge && (
+                <>
+                  <span className="text-ink-faint/60">·</span>
+                  <span data-account-pill-quota className={ANTIGRAVITY_TONE_TEXT_CLASS[badge.tone]}>
+                    {badge.percent}%
+                  </span>
+                </>
+              )}
+            </span>
+          )}
+        </button>
+      )}
+    />
   );
 }

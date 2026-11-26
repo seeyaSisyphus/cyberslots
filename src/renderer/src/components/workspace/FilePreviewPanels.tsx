@@ -791,28 +791,45 @@ export function DiffOverview({ lineDiff, total, onJump }: { lineDiff: LineDiff; 
   // 否则 1~2 行的小文件里一行修改会被等比放大成半屏/全屏长的条。
   const step = height > 0 && total > 0 ? Math.min(height / total, 20) : 0;
   const KIND_LABEL = { add: t('fpDiffAdd'), mod: t('fpDiffMod'), del: t('fpDiffDel') } as const;
+  // 扩大横向（16px，右缘让开 4px 纵向滚动条）与纵向（≥16px，底缘让开横向滚动条命中区）点击热区；
+  // 视觉色条保持 3px 居中置于内部 z-10 层（按钮自身不建 stacking context），邻近条热区不抢可见色条点击。
+  const HIT_MIN_H = 16;
+  const HIT_TOP_CUSHION = 6;
 
   return (
     // 下缘让开加宽后的横向滚动条命中区（否则最后几像素的竖条被条带盖住、
     // 既看不全也点不到）。高度取「真正可见的代码区」，比例映射也更准。
     <div
       ref={ref}
+      data-diff-overview=""
       className="pointer-events-none absolute right-2 top-2 z-10 w-[3px]"
       style={{ bottom: 'calc(var(--code-scrollbar-hit, 12px) + 2px)' }}
     >
       {step > 0 &&
         marks.map((m, i) => {
-          const h = Math.max(m.kind === 'del' ? 2 : 3, (m.to - m.from + 1) * step);
-          const top = Math.min((m.from - 1) * step, Math.max(0, height - h));
+          const barH = Math.max(m.kind === 'del' ? 2 : 3, (m.to - m.from + 1) * step);
+          const barTop = Math.min((m.from - 1) * step, Math.max(0, height - barH));
+          const hitH = Math.max(barH, HIT_MIN_H);
+          const hitTop = Math.max(-HIT_TOP_CUSHION, Math.min(barTop - (hitH - barH) / 2, Math.max(0, height - hitH)));
+          const innerTop = barTop - hitTop;
+          const label = `${KIND_LABEL[m.kind]} · L${m.from}${m.to > m.from ? `-${m.to}` : ''}`;
           return (
-            <Tip key={i} content={`${KIND_LABEL[m.kind]} · L${m.from}${m.to > m.from ? `-${m.to}` : ''}`}>
+            <Tip key={i} content={label}>
               <button
+                type="button"
+                aria-label={label}
                 onClick={() => onJump(m.from)}
-                className={`pointer-events-auto absolute right-0 w-full cursor-pointer rounded-sm opacity-60 transition-opacity hover:opacity-100 ${
-                  m.kind === 'add' ? 'bg-ok' : m.kind === 'mod' ? 'bg-warn' : 'bg-err'
-                }`}
-                style={{ top, height: h }}
-              />
+                className="group pointer-events-auto absolute -right-1 w-4 cursor-pointer"
+                style={{ top: hitTop, height: hitH }}
+              >
+                <span
+                  aria-hidden
+                  className={`absolute right-1 z-10 w-[3px] rounded-sm opacity-60 transition-opacity group-hover:opacity-100 ${
+                    m.kind === 'add' ? 'bg-ok' : m.kind === 'mod' ? 'bg-warn' : 'bg-err'
+                  }`}
+                  style={{ top: innerTop, height: barH }}
+                />
+              </button>
             </Tip>
           );
         })}

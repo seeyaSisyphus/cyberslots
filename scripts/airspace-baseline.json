@@ -38,24 +38,6 @@
       "reviewBy": "2026-11-20"
     },
     {
-      "signature": "src/renderer/src/components/DotMenu.tsx|A|fixed inset-0 z-10 overlay-out overlay-in",
-      "file": "src/renderer/src/components/DotMenu.tsx",
-      "rule": "A",
-      "count": 1,
-      "snippet": "<div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} />",
-      "reason": "侧栏点菜单（透明遮罩 + body portal）；位于左栏，够不到右侧 dock。",
-      "reviewBy": "2026-11-20"
-    },
-    {
-      "signature": "src/renderer/src/components/DotMenu.tsx|B|<> <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} /> {/* 宽度自适应最长项（min-w#2a1723c7d7",
-      "file": "src/renderer/src/components/DotMenu.tsx",
-      "rule": "B",
-      "count": 1,
-      "snippet": "createPortal( <> <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} /> {/* 宽度自适应最长项（min-w 保 44 下限，max-w 兜底防超长项）： 项文字 nowrap，避免「添加文件夹转为工…",
-      "reason": "侧栏点菜单（透明遮罩 + body portal）；位于左栏，够不到右侧 dock。",
-      "reviewBy": "2026-11-20"
-    },
-    {
       "signature": "src/renderer/src/components/SelectionChip.tsx|A|fixed inset-0 z-30 cursor-default",
       "file": "src/renderer/src/components/SelectionChip.tsx",
       "rule": "A",
@@ -204,6 +186,15 @@
       "action": "prune",
       "signatures": [
         "src/renderer/src/components/Composer.tsx|A|fixed inset-0 z-30 overlay-out overlay-in"
+      ],
+      "reason": "prune stale baseline entries"
+    },
+    {
+      "date": "2026-11-26",
+      "action": "prune",
+      "signatures": [
+        "src/renderer/src/components/DotMenu.tsx|A|fixed inset-0 z-10 overlay-out overlay-in",
+        "src/renderer/src/components/DotMenu.tsx|B|<> <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} /> {/* 宽度自适应最长项（min-w#2a1723c7d7"
       ],
       "reason": "prune stale baseline entries"
     }

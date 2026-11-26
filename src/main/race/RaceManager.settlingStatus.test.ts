@@ -361,6 +361,10 @@ describe('RaceManager · settling status prevents stopped flash during turn sett
     for (const env of preSyncs) {
       expect(env.viewModel?.roleViews.preJudge?.memberStatus).toBe('running');
     }
+    const remotePre = raceManager.remoteViewModel(race.id);
+    expect(remotePre?.roleViews.preJudge?.status).toBe('idle');
+    expect(remotePre?.roleViews.preJudge?.active).toBe(true);
+    expect(remotePre?.viewModel?.roleViews.preJudge?.memberStatus).toBe('running');
 
     // Settle preJudge -> auto-adopts -> judge starts
     await vi.advanceTimersByTimeAsync(400);
@@ -380,6 +384,15 @@ describe('RaceManager · settling status prevents stopped flash during turn sett
     for (const env of judgeSyncs) {
       expect(env.viewModel?.roleViews.judge?.memberStatus).toBe('running');
     }
+    const remoteJudge = raceManager.remoteViewModel(race.id);
+    expect(remoteJudge?.roleViews.judge?.status).toBe('idle');
+    expect(remoteJudge?.roleViews.judge?.active).toBe(true);
+    expect(remoteJudge?.viewModel?.roleViews.judge?.memberStatus).toBe('running');
+    const explicitHead = raceManager.nextRemoteViewHead(race.id);
+    const remoteJudgeWithHead = raceManager.remoteViewModel(race.id, { head: explicitHead });
+    expect(remoteJudgeWithHead?.seq).toBe(explicitHead.seq);
+    expect(remoteJudgeWithHead?.roleViews.judge?.active).toBe(true);
+    expect(remoteJudgeWithHead?.viewModel?.roleViews.judge?.memberStatus).toBe('running');
 
     // Settle judge -> building
     await vi.advanceTimersByTimeAsync(400);
@@ -388,6 +401,174 @@ describe('RaceManager · settling status prevents stopped flash during turn sett
 
     for (const env of ipcEnvelopes.slice(judgeWatchIdx)) {
       expect(env.viewModel?.roleViews.judge?.memberStatus).not.toBe('stopped');
+    }
+  });
+});
+
+describe('RaceManager · host deletion cascade', () => {
+  it('onSessionDeleted terminates active and interrupted races of the deleted host without touching other hosts or writing to deleted host', async () => {
+    vi.useFakeTimers();
+    const { sm, raceManager, ipcEnvelopes, remoteEnvelopes, waitForRoleTurn, finishSessionTurn } = createHarness(600);
+
+    const host = await sm.create({ engine: 'codex', cwd: state.dir, title: 'Host 1' });
+    const hostInterrupted = await sm.create({ engine: 'codex', cwd: state.dir, title: 'Host Int' });
+    const otherHost = await sm.create({ engine: 'codex', cwd: state.dir, title: 'Host 2' });
+
+    const promptSpy = vi.spyOn(sm, 'prompt');
+    const appendSystemSpy = vi.spyOn(sm, 'appendSystemText');
+    const linkChangesSpy = vi.spyOn(sm, 'linkChanges');
+
+    const roles = {
+      racerA: { engine: 'codex' as const, modelId: 'gpt-5' },
+      racerB: { engine: 'codex' as const, modelId: 'gpt-5' },
+      judge: { engine: 'codex' as const, modelId: 'gpt-5' },
+      builder: { engine: 'codex' as const, modelId: 'gpt-5' },
+      auditor: { engine: 'codex' as const, modelId: 'gpt-5' },
+    };
+
+    // §4.3A：同一宿主同时最多 1 场未完结赛马；先建并取消 raceAlreadyDone，随后再建 raceActive
+    const raceAlreadyDone = raceManager.create({
+      parentSessionId: host.id,
+      prompt: 'Already finished race on deleted host',
+      cwd: state.dir,
+      roles,
+    });
+    raceManager.cancel(raceAlreadyDone.id);
+    await raceManager.flushHostDeliveries();
+
+    const raceActive = raceManager.create({
+      parentSessionId: host.id,
+      prompt: 'Active race on deleted host',
+      cwd: state.dir,
+      roles,
+    });
+    const raceInterrupted = raceManager.create({
+      parentSessionId: hostInterrupted.id,
+      prompt: 'Interrupted race on deleted host',
+      cwd: state.dir,
+      roles,
+    });
+    const raceOtherHost = raceManager.create({
+      parentSessionId: otherHost.id,
+      prompt: 'Race on surviving host',
+      cwd: state.dir,
+      roles,
+    });
+
+    await waitForRoleTurn(raceActive.id, 'racerA', 1);
+    const intA = await waitForRoleTurn(raceInterrupted.id, 'racerA', 1);
+    await waitForRoleTurn(raceOtherHost.id, 'racerA', 1);
+
+    // Put raceInterrupted into halted state (`interrupted = true` before deletion)
+    raceManager.stopRole(raceInterrupted.id, 'racerA');
+    finishSessionTurn(intA, 'partial');
+    await vi.advanceTimersByTimeAsync(100);
+
+    promptSpy.mockClear();
+    appendSystemSpy.mockClear();
+    linkChangesSpy.mockClear();
+    const beforeDeleteIpcCount = ipcEnvelopes.length;
+    const beforeDeleteRemoteCount = remoteEnvelopes.length;
+
+    // Simulate host deletion while `hasSession(host.id)` is deleted before/after
+    await sm.delete(host.id);
+    raceManager.onSessionDeleted(host.id);
+    await sm.delete(hostInterrupted.id);
+    raceManager.onSessionDeleted(hostInterrupted.id);
+    await raceManager.flushHostDeliveries();
+
+    expect(raceManager.get(raceActive.id)?.stage).toBe('done');
+    expect(raceManager.get(raceInterrupted.id)?.stage).toBe('done');
+    expect(raceManager.get(raceOtherHost.id)?.stage).toBe('planning');
+
+    const newIpcDone = ipcEnvelopes.slice(beforeDeleteIpcCount).filter((e) => e.event.type === 'race.done');
+    const newRemoteDone = remoteEnvelopes.slice(beforeDeleteRemoteCount).filter((e) => e.event.type === 'race.done');
+    expect(newIpcDone.map((e) => e.raceId).sort()).toEqual([raceActive.id, raceInterrupted.id].sort());
+    expect(newRemoteDone.map((e) => e.raceId).sort()).toEqual([raceActive.id, raceInterrupted.id].sort());
+    expect(newIpcDone.every((e) => e.event.type === 'race.done' && e.event.delivered === false && !e.event.overridden)).toBe(true);
+
+    expect(promptSpy).not.toHaveBeenCalledWith(host.id, expect.anything(), expect.anything(), expect.anything(), expect.anything(), expect.anything(), expect.anything());
+    expect(appendSystemSpy).not.toHaveBeenCalledWith(host.id, expect.anything());
+    expect(linkChangesSpy).not.toHaveBeenCalledWith(host.id, expect.anything());
+    expect(appendSystemSpy).not.toHaveBeenCalledWith(hostInterrupted.id, expect.anything());
+
+    // Even if onSessionDeleted is called BEFORE `sm.delete` flips `hasSession(otherHost.id)` to false,
+    // `deletingHosts` synchronously suppresses delivery against `otherHost.id`.
+    raceManager.onSessionDeleted(otherHost.id);
+    await raceManager.flushHostDeliveries();
+    expect(raceManager.get(raceOtherHost.id)?.stage).toBe('done');
+    expect(appendSystemSpy).not.toHaveBeenCalledWith(otherHost.id, expect.anything());
+    expect(promptSpy).not.toHaveBeenCalledWith(otherHost.id, expect.anything(), expect.anything(), expect.anything(), expect.anything(), expect.anything(), expect.anything());
+  });
+
+  it('R11 P1-1：存活空闲裁判触发 revise（含 hadBanner 报错后二次修订）时，同步发出的每一条 IPC/Remote 信封均不得出现 judge.memberStatus=stopped', async () => {
+    vi.useFakeTimers();
+    const { sm, raceManager, ipcEnvelopes, remoteEnvelopes, waitForRoleTurn, finishSessionTurn } = createHarness(600);
+
+    const race = raceManager.create({
+      prompt: 'Revise envelope settling order test',
+      cwd: state.dir,
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'codex', modelId: 'gpt-5' },
+        judge: { engine: 'codex', modelId: 'gpt-5' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'codex', modelId: 'gpt-5' },
+      },
+      preJudgeMode: 'off',
+    });
+
+    // 1. planning & rebuttal
+    const sA1 = await waitForRoleTurn(race.id, 'racerA', 1);
+    const sB1 = await waitForRoleTurn(race.id, 'racerB', 1);
+    finishSessionTurn(sA1, 'Plan A');
+    finishSessionTurn(sB1, 'Plan B');
+    await vi.advanceTimersByTimeAsync(700);
+
+    const sA2 = await waitForRoleTurn(race.id, 'racerA', 2);
+    const sB2 = await waitForRoleTurn(race.id, 'racerB', 2);
+    finishSessionTurn(sA2, 'Rebuttal A');
+    finishSessionTurn(sB2, 'Rebuttal B');
+    await vi.advanceTimersByTimeAsync(700);
+    expect(raceManager.get(race.id)?.stage).toBe('judging');
+
+    // 2. adopt → judge produces v1 and settles to idle
+    raceManager.adopt(race.id, 'adoptA');
+    const sJ = await waitForRoleTurn(race.id, 'judge', 1);
+    finishSessionTurn(sJ, VALID_FINAL_PLAN);
+    await vi.advanceTimersByTimeAsync(700);
+    expect(raceManager.get(race.id)?.finalPlanVersion).toBe(1);
+    expect(sm.metaOf(sJ)?.status).toBe('idle');
+
+    // 3. 首次正常 revise：截获同步期间发出的全部 IPC 与 Remote 信封（含 race.timer / race.roleTimer）
+    const start1 = ipcEnvelopes.length;
+    const remoteStart1 = remoteEnvelopes.length;
+    raceManager.revise(race.id, '补充边界回退校验');
+    const syncIpc1 = ipcEnvelopes.slice(start1);
+    const syncRemote1 = remoteEnvelopes.slice(remoteStart1);
+    expect(syncIpc1.length).toBeGreaterThanOrEqual(1);
+    expect(syncRemote1.length).toBeGreaterThanOrEqual(1);
+    for (const env of [...syncIpc1, ...syncRemote1]) {
+      expect(env.viewModel?.roleViews.judge?.memberStatus).toBe('running');
+      expect(env.viewModel?.roleViews.judge?.canStop).toBe(true);
+    }
+
+    // 4. 裁判输出不可审计方案 → 落 race.error 保留 v1（hadBanner=true），再发二次 revise → 含 race.stage 在内全部信封零帧 stopped
+    await waitForRoleTurn(race.id, 'judge', 2);
+    finishSessionTurn(sJ, '已完成');
+    await vi.advanceTimersByTimeAsync(700);
+    expect(raceManager.get(race.id)?.error).toBeTruthy();
+    expect(sm.metaOf(sJ)?.status).toBe('idle');
+
+    const start2 = ipcEnvelopes.length;
+    const remoteStart2 = remoteEnvelopes.length;
+    raceManager.revise(race.id, '请输出完整可审计方案');
+    const syncIpc2 = ipcEnvelopes.slice(start2);
+    const syncRemote2 = remoteEnvelopes.slice(remoteStart2);
+    expect(syncIpc2.some((e) => e.event.type === 'race.stage')).toBe(true);
+    for (const env of [...syncIpc2, ...syncRemote2]) {
+      expect(env.viewModel?.roleViews.judge?.memberStatus).toBe('running');
+      expect(env.viewModel?.roleViews.judge?.canStop).toBe(true);
     }
   });
 });

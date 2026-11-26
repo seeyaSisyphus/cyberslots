@@ -682,7 +682,7 @@ export function reduceCompactionKernel(
       );
       const cardId =
         signal.cardId ??
-        (!isAuto && state.manualPromptActive && state.manualPromptCardId
+        (!isAuto && state.manualPromptActive && state.manualPromptCardId && state.manualPromptCardId !== existing?.cardId
           ? state.manualPromptCardId
           : allocId(isAuto, signal.cardPrefix));
       const nextTurnManual =

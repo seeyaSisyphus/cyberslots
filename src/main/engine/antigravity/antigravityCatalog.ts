@@ -5,6 +5,7 @@ import {
   antigravityCanonicalModelId,
   antigravityModelKey,
   type AntigravityAccountSlotId,
+  type AntigravityAccountTierInfo,
   type AntigravityCatalogModelView,
 } from '@shared/antigravity';
 
@@ -19,14 +20,80 @@ export interface AntigravityCatalogSnapshot {
   revision: number;
   cliIdentity: string;
   cliVersion?: string;
+  /** 官方 ACP `session/new` 返回的 `_meta.antigravity.tier`（如 `g1-pro-tier` / `g1-ultra-tier` / `free-tier`）。 */
+  tier?: AntigravityAccountTierInfo;
 }
 
 const catalogs = new Map<string, AntigravityCatalogSnapshot>();
+/** 独立轻量的官方 `tier` 缓存：支持在尚无完整目录（如 `session/load` 缺矩阵或刚失效目录）时仍保留官方档位，且不伪造 0 模型目录。 */
+const standaloneTiers = new Map<string, AntigravityAccountTierInfo>();
 let authority: string | undefined;
 let persistRootDir: string | undefined;
 
 function catalogCacheFile(rootDir: string): string {
   return join(rootDir, 'catalog-cache.json');
+}
+
+function sanitizeDiskTier(raw: unknown): AntigravityAccountTierInfo | undefined {
+  const rec = agyRecord(raw);
+  if (!rec) return undefined;
+  const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : undefined;
+  const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : undefined;
+  if (!id && !name) return undefined;
+  return {
+    ...(id ? { id } : {}),
+    ...(name ? { name } : {}),
+  };
+}
+
+function sameTier(a: AntigravityAccountTierInfo | undefined, b: AntigravityAccountTierInfo | undefined): boolean {
+  return a?.id === b?.id && a?.name === b?.name;
+}
+
+function sameModelKeySet(
+  a: readonly Pick<AntigravityCatalogModelView, 'slug'>[],
+  b: readonly Pick<AntigravityCatalogModelView, 'slug'>[],
+): boolean {
+  const setA = new Set(a.map((m) => antigravityModelKey(m.slug)).filter(Boolean));
+  const setB = new Set(b.map((m) => antigravityModelKey(m.slug)).filter(Boolean));
+  if (setA.size !== setB.size) return false;
+  for (const key of setA) {
+    if (!setB.has(key)) return false;
+  }
+  return true;
+}
+
+function sameCatalogModels(
+  a: readonly AntigravityCatalogModelView[],
+  b: readonly AntigravityCatalogModelView[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.slug !== right.slug ||
+      left.displayName !== right.displayName ||
+      left.description !== right.description ||
+      left.defaultEffort !== right.defaultEffort ||
+      left.contextWindow !== right.contextWindow ||
+      left.efforts.length !== right.efforts.length
+    ) {
+      return false;
+    }
+    for (let j = 0; j < left.efforts.length; j += 1) {
+      if (left.efforts[j] !== right.efforts[j]) return false;
+    }
+  }
+  return true;
+}
+
+function cloneSnapshot(snap: AntigravityCatalogSnapshot): AntigravityCatalogSnapshot {
+  return {
+    ...snap,
+    models: snap.models.map((m) => ({ ...m, efforts: [...m.efforts] })),
+    ...(snap.tier ? { tier: { ...snap.tier } } : {}),
+  };
 }
 
 function sanitizeDiskModels(raw: unknown): AntigravityCatalogModelView[] {
@@ -69,12 +136,25 @@ export function configureAntigravityCatalogCache(rootDir: string | undefined): v
       if (!cliIdentity || catalogs.has(cliIdentity) || !entry) continue;
       const models = sanitizeDiskModels(entry.models);
       if (models.length === 0) continue;
+      const tier = sanitizeDiskTier(entry.tier);
       catalogs.set(cliIdentity, {
         models,
         revision: 1,
         cliIdentity,
         ...(typeof entry.cliVersion === 'string' && entry.cliVersion ? { cliVersion: entry.cliVersion } : {}),
+        ...(tier ? { tier } : {}),
       });
+      if (tier && !standaloneTiers.has(cliIdentity)) {
+        standaloneTiers.set(cliIdentity, { ...tier });
+      }
+    }
+    const rawTiers = agyRecord(parsed?.tiers);
+    if (rawTiers) {
+      for (const [cliIdentity, rawTier] of Object.entries(rawTiers)) {
+        if (!cliIdentity || standaloneTiers.has(cliIdentity)) continue;
+        const tier = sanitizeDiskTier(rawTier);
+        if (tier) standaloneTiers.set(cliIdentity, tier);
+      }
     }
   } catch (error) {
     retainCorruptCopy(file);
@@ -86,17 +166,29 @@ export function configureAntigravityCatalogCache(rootDir: string | undefined): v
 
 function flushAntigravityCatalogCache(): void {
   if (!persistRootDir) return;
-  const entries: Record<string, { cliVersion?: string; models: AntigravityCatalogModelView[] }> = {};
+  const entries: Record<
+    string,
+    { cliVersion?: string; tier?: AntigravityAccountTierInfo; models: AntigravityCatalogModelView[] }
+  > = {};
   for (const [key, snap] of catalogs) {
     if (snap.models.length === 0) continue;
     entries[key] = {
       ...(snap.cliVersion ? { cliVersion: snap.cliVersion } : {}),
+      ...(snap.tier ? { tier: { ...snap.tier } } : {}),
       models: snap.models.map((m) => ({ ...m, efforts: [...m.efforts] })),
     };
   }
+  const extraTiers: Record<string, AntigravityAccountTierInfo> = {};
+  for (const [key, tier] of standaloneTiers) {
+    if (!entries[key]) extraTiers[key] = { ...tier };
+  }
   try {
     mkdirSync(persistRootDir, { recursive: true, mode: 0o700 });
-    writeJsonAtomicSync(catalogCacheFile(persistRootDir), { version: 1, entries });
+    writeJsonAtomicSync(catalogCacheFile(persistRootDir), {
+      version: 1,
+      entries,
+      ...(Object.keys(extraTiers).length > 0 ? { tiers: extraTiers } : {}),
+    });
   } catch (error) {
     log.warn('engine.antigravity', 'catalog cache write failed', {
       error: error instanceof Error ? error.message : String(error),
@@ -112,15 +204,101 @@ export function rememberAntigravityCatalog(
   models: AntigravityCatalogModelView[],
   cliIdentity: string,
   cliVersion?: string,
+  tier?: AntigravityAccountTierInfo,
+  options?: { skipIfUnchanged?: boolean },
 ): void {
   const previous = catalogs.get(cliIdentity);
+  const prevByKey = new Map<string, AntigravityCatalogModelView>();
+  for (const prevModel of previous?.models ?? []) {
+    const key = antigravityModelKey(prevModel.slug);
+    if (key) prevByKey.set(key, prevModel);
+  }
+  // 混合矩阵下非初始非 variant 模型在普通 session/new 中可能返回 efforts: []；
+  // 合并既有同模型的 efforts / defaultEffort / contextWindow / displayName / description，避免被动同步把已有能力信息抹空。
+  const nextModels: AntigravityCatalogModelView[] = models.map((model) => {
+    const prev = prevByKey.get(antigravityModelKey(model.slug));
+    const efforts =
+      model.efforts.length > 0
+        ? [...model.efforts]
+        : prev && prev.efforts.length > 0
+          ? [...prev.efforts]
+          : [];
+    const defaultEffort =
+      model.defaultEffort ??
+      (prev?.defaultEffort && (efforts.length === 0 || efforts.includes(prev.defaultEffort))
+        ? prev.defaultEffort
+        : undefined);
+    const displayName = model.displayName ?? prev?.displayName;
+    const description = model.description ?? prev?.description;
+    const contextWindow = model.contextWindow ?? prev?.contextWindow;
+    return {
+      slug: model.slug,
+      ...(displayName ? { displayName } : {}),
+      ...(description ? { description } : {}),
+      efforts,
+      ...(defaultEffort ? { defaultEffort } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+    };
+  });
+  const nextCliVersion = cliVersion || previous?.cliVersion;
+  const fallbackTier = previous
+    ? previous.tier && sameModelKeySet(previous.models, nextModels)
+      ? { ...previous.tier }
+      : undefined
+    : standaloneTiers.get(cliIdentity)
+      ? { ...standaloneTiers.get(cliIdentity)! }
+      : undefined;
+  const nextTier = sanitizeDiskTier(tier) ?? fallbackTier;
+
+  if (
+    options?.skipIfUnchanged &&
+    previous &&
+    sameCatalogModels(previous.models, nextModels) &&
+    previous.cliVersion === nextCliVersion &&
+    sameTier(previous.tier, nextTier)
+  ) {
+    return;
+  }
+
+  if (nextTier) standaloneTiers.set(cliIdentity, { ...nextTier });
+  else standaloneTiers.delete(cliIdentity);
+
   catalogs.set(cliIdentity, {
-    models: models.map((model) => ({ ...model, efforts: [...model.efforts] })),
+    models: nextModels,
     revision: (previous?.revision ?? 0) + 1,
     cliIdentity,
-    ...(cliVersion ? { cliVersion } : previous?.cliVersion ? { cliVersion: previous.cliVersion } : {}),
+    ...(nextCliVersion ? { cliVersion: nextCliVersion } : {}),
+    ...(nextTier ? { tier: nextTier } : {}),
   });
   flushAntigravityCatalogCache();
+}
+
+/** 仅刷新官方 `tier` 元数据（供 `session/resume`/`session/load` 等未重拉完整矩阵的场景被动回填，无既有目录时也保活在独立表）。 */
+export function rememberAntigravityCatalogTier(
+  cliIdentity: string,
+  tier: AntigravityAccountTierInfo | undefined,
+): void {
+  const clean = sanitizeDiskTier(tier);
+  if (!clean) return;
+  const previous = catalogs.get(cliIdentity);
+  const prevTier = previous?.tier ?? standaloneTiers.get(cliIdentity);
+  if (sameTier(prevTier, clean)) return;
+  standaloneTiers.set(cliIdentity, { ...clean });
+  if (previous) {
+    catalogs.set(cliIdentity, {
+      ...previous,
+      revision: previous.revision + 1,
+      tier: { ...clean },
+    });
+  }
+  flushAntigravityCatalogCache();
+}
+
+export function getAntigravityCatalogTier(cliIdentity?: string): AntigravityAccountTierInfo | undefined {
+  const key = cliIdentity ?? authority;
+  if (!key) return undefined;
+  const tier = catalogs.get(key)?.tier ?? standaloneTiers.get(key);
+  return tier ? { ...tier } : undefined;
 }
 
 export function getAntigravityCatalog(cliIdentity?: string, expectedCliVersion?: string): AntigravityCatalogSnapshot | undefined {
@@ -129,7 +307,7 @@ export function getAntigravityCatalog(cliIdentity?: string, expectedCliVersion?:
   const hit = catalogs.get(key);
   if (!hit) return undefined;
   if (expectedCliVersion && hit.cliVersion && hit.cliVersion !== expectedCliVersion) return undefined;
-  return hit;
+  return cloneSnapshot(hit);
 }
 
 export function antigravityCatalogViews(cliIdentity?: string): AntigravityCatalogModelView[] {
@@ -166,13 +344,15 @@ export function antigravityCatalogKeyForSlot(
   return `${antigravityCliIdentity(cliPath)}#account-${slot}`;
 }
 
-/** 移除指定账号槽位的目录缓存并落盘（槽位被删除时调用，避免残留过期模型清单）。 */
+/** 移除指定账号槽位的目录与独立档位缓存并落盘（槽位被删除/重登/权益变更时调用）。 */
 export function forgetAntigravityCatalog(cliIdentity: string): void {
-  if (!catalogs.delete(cliIdentity)) return;
+  const removedCatalog = catalogs.delete(cliIdentity);
+  const removedTier = standaloneTiers.delete(cliIdentity);
+  if (!removedCatalog && !removedTier) return;
   flushAntigravityCatalogCache();
 }
 
-/** 清理已不在当前受管槽位清单里的账号目录缓存（历史删号遗留兜底）。 */
+/** 清理已不在当前受管槽位清单里的账号目录与独立档位缓存（历史删号遗留兜底）。 */
 export function pruneAntigravityCatalogSlots(
   cliPath: string | undefined,
   validSlots: readonly AntigravityAccountSlotId[],
@@ -180,11 +360,12 @@ export function pruneAntigravityCatalogSlots(
   const prefix = `${antigravityCliIdentity(cliPath)}#account-`;
   const valid = new Set<number>(validSlots);
   let removed = false;
-  for (const key of [...catalogs.keys()]) {
+  for (const key of new Set([...catalogs.keys(), ...standaloneTiers.keys()])) {
     if (!key.startsWith(prefix)) continue;
     const slot = Number(key.slice(prefix.length));
     if (Number.isInteger(slot) && !valid.has(slot)) {
       if (catalogs.delete(key)) removed = true;
+      if (standaloneTiers.delete(key)) removed = true;
     }
   }
   if (removed) flushAntigravityCatalogCache();

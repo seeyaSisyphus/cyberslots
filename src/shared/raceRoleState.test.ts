@@ -21,6 +21,7 @@ import {
   raceRoleFinished,
   raceStageRank,
   resolveRaceRoleDisplayStatus,
+  resolveTerminalRoleState,
   updatePreparingRoles,
   type RacePitRolesLike,
   type RaceRoleActiveLike,
@@ -186,9 +187,31 @@ describe('raceRoleState · raceRoleFinished', () => {
     expect(raceRoleFinished(makeRace({ stage: 'done' }), 'builder', 'building', 'done')).toBe(true);
   });
 
-  it('judge / auditor：judge 方案落盘即冲线；auditor 在 auditing / repairing 闭环中即便有历史审计也不算冲线，done 才冲线', () => {
+  it('judge / auditor：judge 方案落盘且非修订中才冲线；修订中保持 active=true / finished=false；auditor 在 auditing / repairing 闭环中即便有历史审计也不算冲线，done 才冲线', () => {
     expect(raceRoleFinished(makeRace({ finalPlan: '# p' }), 'judge', 'judging')).toBe(true);
     expect(raceRoleFinished(makeRace(), 'judge', 'judging')).toBe(false);
+    // R8 P1-2：修订进行中（revisionPending=true）裁判处于工作态而非已冲线；已切入 building 回看 judging 仍视作已冲线
+    const revising = makeRace({
+      stage: 'judging',
+      adopt: { strategy: 'adoptA' },
+      finalPlan: '# p',
+      finalPlanVersion: 1,
+      annotations: ['补充边界'],
+      revisionPending: true,
+    });
+    expect(raceRoleActive(revising, 'judge', 'judging')).toBe(true);
+    expect(raceRoleFinished(revising, 'judge', 'judging')).toBe(false);
+    expect(raceRoleFinished(revising, 'judge', 'judging', 'building')).toBe(true);
+    const settledRevise = makeRace({
+      stage: 'judging',
+      adopt: { strategy: 'adoptA' },
+      finalPlan: '# p2',
+      finalPlanVersion: 2,
+      annotations: ['批注1', '批注2'],
+      revisionPending: false,
+    });
+    expect(raceRoleActive(settledRevise, 'judge', 'judging')).toBe(false);
+    expect(raceRoleFinished(settledRevise, 'judge', 'judging')).toBe(true);
     // 二审（repairRound=1 首轮复审起）与修复回环期间 g.audit 保留上一轮历史快照，但本轮尚未收束，绝不算冲线。
     const withOldFail = makeRace({ stage: 'auditing', repairRound: 1, audit: { passed: false, issues: ['x'] } });
     expect(raceRoleFinished(withOldFail, 'auditor', 'auditing')).toBe(false);
@@ -361,5 +384,128 @@ describe('raceRoleState · updatePreparingRoles', () => {
     const two = updatePreparingRoles(added, 'builder', true);
     expect(two).toEqual(['auditor', 'builder']);
     expect(updatePreparingRoles(two, 'auditor', false)).toEqual(['builder']);
+  });
+});
+
+describe('raceRoleState · resolveTerminalRoleState（终局三态拆解）', () => {
+  it('非 done 阶段返回 undefined；正常交付与人工放行除初审降级外均归 finished', () => {
+    expect(resolveTerminalRoleState(makeRace({ stage: 'planning' }), 'racerA')).toBeUndefined();
+    expect(resolveTerminalRoleState(makeRace({ stage: 'auditing' }), 'auditor')).toBeUndefined();
+
+    const delivered = makeRace({
+      stage: 'done',
+      outcome: 'delivered',
+      delivered: true,
+      sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj', builder: 'sbld', auditor: 'saud' },
+    });
+    expect(resolveTerminalRoleState(delivered, 'racerA')).toBe('finished');
+    expect(resolveTerminalRoleState(delivered, 'builder')).toBe('finished');
+
+    const deliveredPreJudgeFailed = makeRace({
+      stage: 'done',
+      outcome: 'delivered',
+      delivered: true,
+      preJudgeMode: 'suggest',
+      preJudgeSettled: true,
+      sessions: { racerA: 'sa', preJudge: 'spj', judge: 'sj', builder: 'sbld', auditor: 'saud' },
+    });
+    expect(resolveTerminalRoleState(deliveredPreJudgeFailed, 'preJudge')).toBe('stopped');
+    expect(resolveTerminalRoleState(deliveredPreJudgeFailed, 'preJudge', false)).toBe('skipped');
+  });
+
+  it('aborted 在 planning / rebuttal / judging / repairing 下准确区分 finished / stopped / skipped', () => {
+    const abortPlanning = makeRace({
+      stage: 'done',
+      outcome: 'aborted',
+      sessions: { racerA: 'sa', racerB: 'sb' },
+      artifacts: { planA: 'Plan A ready' },
+    });
+    expect(resolveTerminalRoleState(abortPlanning, 'racerA')).toBe('finished');
+    expect(resolveTerminalRoleState(abortPlanning, 'racerB')).toBe('stopped');
+    expect(resolveTerminalRoleState(abortPlanning, 'racerC')).toBe('skipped');
+    expect(resolveTerminalRoleState(abortPlanning, 'judge')).toBe('skipped');
+    expect(resolveTerminalRoleState(abortPlanning, 'builder')).toBe('skipped');
+
+    const abortRebuttal = makeRace({
+      stage: 'done',
+      outcome: 'aborted',
+      sessions: { racerA: 'sa', racerB: 'sb' },
+      artifacts: { planA: 'pA', planB: 'pB', rebuttalA: 'rebA' },
+      stats: { planning: { durationMs: 10, inputTokens: 1, outputTokens: 1 } },
+    });
+    expect(resolveTerminalRoleState(abortRebuttal, 'racerA')).toBe('finished');
+    expect(resolveTerminalRoleState(abortRebuttal, 'racerB')).toBe('stopped');
+    expect(resolveTerminalRoleState(abortRebuttal, 'racerC')).toBe('skipped');
+
+    const abortRepairing = makeRace({
+      stage: 'done',
+      outcome: 'aborted',
+      sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj', builder: 'sbld', auditor: 'saud' },
+      artifacts: { planA: 'pA', planB: 'pB', rebuttalA: 'rA', rebuttalB: 'rB' },
+      finalPlan: 'Final',
+      audit: { passed: false, issues: ['i1'] },
+      repairRound: 1,
+      repairHistory: [
+        {
+          round: 1,
+          trigger: { passed: false, issues: ['i1'] },
+          startedAt: 100,
+        },
+      ],
+    });
+    expect(resolveTerminalRoleState(abortRepairing, 'judge')).toBe('finished');
+    expect(resolveTerminalRoleState(abortRepairing, 'builder')).toBe('stopped');
+    expect(resolveTerminalRoleState(abortRepairing, 'auditor')).toBe('stopped');
+  });
+
+  it('aborted 首次审计与 undelivered（修复预算耗尽）准确拆解三态', () => {
+    const abortAfterAudit = makeRace({
+      stage: 'done',
+      outcome: 'aborted',
+      sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj', builder: 'sbld', auditor: 'saud' },
+      finalPlan: 'Final',
+      audit: { passed: false, issues: ['i1'] },
+      stats: { auditing: { durationMs: 10, inputTokens: 1, outputTokens: 1 } },
+    });
+    expect(resolveTerminalRoleState(abortAfterAudit, 'builder')).toBe('finished');
+    expect(resolveTerminalRoleState(abortAfterAudit, 'auditor')).toBe('finished');
+
+    const undelivered = makeRace({
+      stage: 'done',
+      outcome: 'undelivered',
+      delivered: false,
+      sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj', builder: 'sbld', auditor: 'saud' },
+      artifacts: { planA: 'pA', planB: 'pB', rebuttalA: 'rA', rebuttalB: 'rB' },
+      finalPlan: 'Final',
+      audit: { passed: false, issues: ['remaining'] },
+      repairRound: 1,
+      maxRepairRounds: 1,
+      repairHistory: [
+        {
+          round: 1,
+          trigger: { passed: false, issues: ['i1'] },
+          outcome: { passed: false, issues: ['remaining'] },
+          startedAt: 100,
+          endedAt: 200,
+        },
+      ],
+    });
+    expect(resolveTerminalRoleState(undelivered, 'racerA')).toBe('finished');
+    expect(resolveTerminalRoleState(undelivered, 'racerC')).toBe('skipped');
+    expect(resolveTerminalRoleState(undelivered, 'builder')).toBe('finished');
+    expect(resolveTerminalRoleState(undelivered, 'auditor')).toBe('finished');
+  });
+
+  it('P1-4：planning 阶段已有 stats.planning 时被中止，已产出 plan 的选手仍判 finished', () => {
+    const abortedDuringPlanning = makeRace({
+      stage: 'done',
+      outcome: 'aborted',
+      sessions: { racerA: 'sa', racerB: 'sb' },
+      artifacts: { planA: 'Plan A ready' },
+      stats: { planning: { durationMs: 2500, inputTokens: 100, outputTokens: 50 } },
+    });
+    expect(resolveTerminalRoleState(abortedDuringPlanning, 'racerA')).toBe('finished');
+    expect(resolveTerminalRoleState(abortedDuringPlanning, 'racerB')).toBe('stopped');
+    expect(resolveTerminalRoleState(abortedDuringPlanning, 'judge')).toBe('skipped');
   });
 });

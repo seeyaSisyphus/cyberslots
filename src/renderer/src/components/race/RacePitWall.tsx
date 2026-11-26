@@ -20,6 +20,7 @@ import {
   pitRolesForStageView,
   resolveRaceStageElapsedMs,
   roleStatusForStageView,
+  type RaceTerminalRoleState,
   type RaceViewModel,
 } from '@shared/raceViewModel';
 
@@ -79,52 +80,78 @@ function RacePitChip({
           ? 'stopped'
           : 'waiting'
         : rawStatus;
-  const isDoneChip = stage === 'done' && !rv?.failed;
+  const terminalState: RaceTerminalRoleState | undefined =
+    stage === 'done' ? (rv?.terminalRoleState ?? (rv?.failed ? 'stopped' : 'finished')) : undefined;
+  const isSkipped = terminalState === 'skipped';
+  const isTerminalStopped = terminalState === 'stopped';
+  const isDoneChip = terminalState === 'finished';
   const displayStatus = resolveRaceRoleDisplayStatus({
     role,
     stage: isDoneChip ? 'done' : race.stage,
     repairRound: race.repairRound,
-    status: isDoneChip ? 'finished' : status === 'done' ? 'finished' : status,
+    status: isDoneChip ? 'finished' : isTerminalStopped ? 'stopped' : status === 'done' ? 'finished' : status,
   });
-  const showFinishFlag = isDoneChip || displayStatus === 'finished';
-  const dotClass = displayStatus === 'pending_review' ? STATUS_DOT_CLASS.waiting : STATUS_DOT_CLASS[status];
+  const showFinishFlag = isDoneChip || (!terminalState && displayStatus === 'finished');
+  const dotClass = isTerminalStopped
+    ? STATUS_DOT_CLASS.stopped
+    : displayStatus === 'pending_review'
+      ? STATUS_DOT_CLASS.waiting
+      : STATUS_DOT_CLASS[status];
 
-  const activity = rv?.activity ?? null;
-  const statusText = isDoneChip ? t('raceStageDone') : t(raceDisplayStatusKey(displayStatus));
+  const activity = isSkipped ? null : (rv?.activity ?? null);
+  const statusText = terminalState === 'finished'
+    ? t('raceTerminalFinished')
+    : terminalState === 'stopped'
+      ? t('raceTerminalStopped')
+      : terminalState === 'skipped'
+        ? t('raceTerminalSkipped')
+        : t(raceDisplayStatusKey(displayStatus));
   const roleLabel = t(raceRoleKey(role));
   const cfg = race.roles[role];
   const model = cfg ? modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel') : '';
   const title = `${roleLabel}${cfg ? ` · ${cfg.engine}/${model}` : ''} · ${statusText}${activity ? ` · ${activity}` : ''}`;
 
-  const focusable = !!onFocus;
+  const focusable = !!onFocus && !isSkipped;
+  const effectiveStatus = isTerminalStopped ? 'stopped' : status;
   return (
     <button
       type="button"
+      disabled={isSkipped}
       aria-disabled={!focusable}
       onClick={focusable ? onFocus : undefined}
       title={title}
-      className={`race-pit-chip ${focusable ? 'race-pit-chip--focusable' : 'cursor-default'}${status === 'running' ? ' race-pit-chip--running' : ''}`}
+      className={`race-pit-chip ${focusable ? 'race-pit-chip--focusable' : 'cursor-default'}${!terminalState && effectiveStatus === 'running' ? ' race-pit-chip--running' : ''}${isSkipped ? ' opacity-55' : ''}`}
     >
       <span className="flex min-w-0 items-center gap-1.5">
-        <span className="flex h-3 w-3 shrink-0 items-center justify-center">
-          {status === 'running' ? (
-            <BrandSpinner size={11} />
-          ) : showFinishFlag ? (
-            <FinishFlag size={11} className="text-accent" />
-          ) : (
-            <span className={`race-pit-dot ${dotClass}`} />
-          )}
-        </span>
-        <span className={`race-pit-badge ${showFinishFlag ? 'text-accent' : 'text-ink-soft'}`}>
+        {!isSkipped && (
+          <span className="flex h-3 w-3 shrink-0 items-center justify-center">
+            {!terminalState && effectiveStatus === 'running' ? (
+              <BrandSpinner size={11} />
+            ) : showFinishFlag ? (
+              <FinishFlag size={11} className="text-accent" />
+            ) : (
+              <span className={`race-pit-dot ${dotClass}`} />
+            )}
+          </span>
+        )}
+        <span className={`race-pit-badge ${showFinishFlag ? 'text-accent' : isSkipped ? 'text-ink-faint' : 'text-ink-soft'}`}>
           {t(raceRoleShortKey(role))}
         </span>
         {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
-        <span className="shrink-0 text-[11.5px] font-semibold text-ink">{roleLabel}</span>
-        <span className={`shrink-0 text-[10px] ${status === 'running' ? 'text-accent' : status === 'stopped' ? 'text-warn' : 'text-ink-faint'}`}>
+        <span className={`shrink-0 text-[11.5px] font-semibold ${isSkipped ? 'text-ink-faint' : 'text-ink'}`}>{roleLabel}</span>
+        <span
+          className={`shrink-0 text-[10px] ${
+            !terminalState && effectiveStatus === 'running'
+              ? 'text-accent'
+              : effectiveStatus === 'stopped' || isTerminalStopped
+                ? 'text-warn'
+                : 'text-ink-faint'
+          }`}
+        >
           {statusText}
         </span>
       </span>
-      <span className="race-pit-activity">{activity ?? (status === 'waiting' ? t('racePitNoActivity') : '')}</span>
+      <span className="race-pit-activity">{activity ?? (!terminalState && status === 'waiting' ? t('racePitNoActivity') : '')}</span>
     </button>
   );
 }

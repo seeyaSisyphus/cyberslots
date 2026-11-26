@@ -717,7 +717,7 @@ function processDesktopEnvelope(
   });
 
   const curUi = get().ui[sessionId];
-  if (curUi?.hydrated || (curUi?.messages.length ?? 0) > 0) host.touchHistory(sessionId);
+  if (curUi?.hydrated || (curUi?.messages?.length ?? 0) > 0) host.touchHistory(sessionId);
   if (isQueueOnly) return;
 
   switch (event.type) {

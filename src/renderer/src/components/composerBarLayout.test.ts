@@ -53,8 +53,8 @@ describe('resolveComposerBarLayout', () => {
     expect(res.barContextRing).toBe(true);
   });
 
-  it('progressively collapses inactive items in base priority order (tower → swarm → goal → plan → permission → xagent → race)', () => {
-    expect(COMPOSER_BAR_BASE_PRIORITY).toEqual(['race', 'xagent', 'permission', 'plan', 'goal', 'swarm', 'tower']);
+  it('progressively collapses inactive items in base priority order (xagent → race → tower → swarm → goal → plan → permission)', () => {
+    expect(COMPOSER_BAR_BASE_PRIORITY).toEqual(['permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent']);
 
     const collapsedAtWidth = (cardWidth: number): ComposerBarItemId[] => {
       const r = resolveComposerBarLayout({
@@ -76,7 +76,7 @@ describe('resolveComposerBarLayout', () => {
       return COMPOSER_BAR_BASE_PRIORITY.filter((id) => map[id]);
     };
 
-    // 从宽到窄扫描，每次新增收起的项必须严格遵循从低优先级（尾部 goal）向高优先级（头部 plan）递进
+    // 从宽到窄扫描，每次新增收起的项必须严格遵循从低优先级（尾部 xagent）向高优先级（头部 permission）递进
     let prevCount = 0;
     for (let w = 660; w >= 340; w -= 10) {
       const hidden = collapsedAtWidth(w);
@@ -89,7 +89,7 @@ describe('resolveComposerBarLayout', () => {
   });
 
   it('allocates budget only to engine-supported (present) items and zeroes out bar* flags for unsupported items', () => {
-    // 场景对照：截图中的 dsh 引擎仅支持 permission / race / goal（不支持 plan / swarm / tower）
+    // 场景对照：精简引擎仅支持 permission / race / goal（不支持 plan / swarm / tower / xagent）
     const dshPresent: Record<ComposerBarItemId, boolean> = {
       plan: false,
       permission: true,
@@ -100,33 +100,34 @@ describe('resolveComposerBarLayout', () => {
       goal: true,
     };
 
-    // 在 510px 宽度下：若 7 项全存在，goal 已被挤入 + 菜单；但仅 4 项存在时，空间充裕，goal 仍保留在底栏
-    const fullAt510 = resolveComposerBarLayout({
-      cardWidth: 510,
+    // 在 465px 宽度下：7 项全存在时仅留 2 项（permission / plan），goal 已被挤入 + 菜单；
+    // 仅 3 项存在时，goal 排第 2 仍保留在底栏
+    const fullAt465 = resolveComposerBarLayout({
+      cardWidth: 465,
       present: ALL_PRESENT,
       modelLabel: 'DeepSeek V4.1 Flash',
       effortLabel: 'Max',
       hasContextRing: true,
     });
-    const sparseAt510 = resolveComposerBarLayout({
-      cardWidth: 510,
+    const sparseAt465 = resolveComposerBarLayout({
+      cardWidth: 465,
       present: dshPresent,
       modelLabel: 'DeepSeek V4.1 Flash',
       effortLabel: 'Max',
       hasContextRing: true,
     });
 
-    expect(fullAt510.hideGoal).toBe(true);
-    expect(sparseAt510.hideGoal).toBe(false);
-    expect(sparseAt510.barGoal).toBe(true);
+    expect(fullAt465.hideGoal).toBe(true);
+    expect(sparseAt465.hideGoal).toBe(false);
+    expect(sparseAt465.barGoal).toBe(true);
     // 不支持的能力在底栏的 AnimatedBarItem 显隐必须为 false，杜绝空壳 div 占据 6px gap
-    expect(sparseAt510.barPlan).toBe(false);
-    expect(sparseAt510.barSwarm).toBe(false);
-    expect(sparseAt510.barTower).toBe(false);
+    expect(sparseAt465.barPlan).toBe(false);
+    expect(sparseAt465.barSwarm).toBe(false);
+    expect(sparseAt465.barTower).toBe(false);
   });
 
   it('pins active (ON / running / yolo) items on the bottom bar ahead of inactive higher-priority items', () => {
-    // 宽度受限时默认保留头部 race / xagent，收起尾部的 goal / swarm / tower
+    // 宽度受限时默认保留头部 permission / plan，收起尾部的 tower / race / xagent
     const defaultRes = resolveComposerBarLayout({
       cardWidth: 465,
       present: ALL_PRESENT,
@@ -135,20 +136,20 @@ describe('resolveComposerBarLayout', () => {
       effortLabel: 'Max',
       hasContextRing: true,
     });
-    expect(defaultRes.hideGoal).toBe(true);
     expect(defaultRes.hideTower).toBe(true);
-    expect(defaultRes.hideRace).toBe(false);
+    expect(defaultRes.hideXAgent).toBe(true);
+    expect(defaultRes.hidePermission).toBe(false);
 
-    // 反例对照：若用户开启了尾部的 Goal 与 Tower（活跃中），它们获得留存加成留在底栏，未开启的 Plan / Permission 反而先收进 + 菜单
+    // 反例对照：若用户开启了尾部的 XAgent 与 Tower（活跃中），它们获得留存加成留在底栏，未开启的 Plan / Permission 反而先收进 + 菜单
     const activeRes = resolveComposerBarLayout({
       cardWidth: 465,
       present: ALL_PRESENT,
-      active: { goal: true, tower: true },
+      active: { xagent: true, tower: true },
       modelLabel: 'DeepSeek V4.1 Flash',
       effortLabel: 'Max',
       hasContextRing: true,
     });
-    expect(activeRes.hideGoal).toBe(false);
+    expect(activeRes.hideXAgent).toBe(false);
     expect(activeRes.hideTower).toBe(false);
     expect(activeRes.hidePlan).toBe(true);
     expect(activeRes.hidePermission).toBe(true);
@@ -157,14 +158,14 @@ describe('resolveComposerBarLayout', () => {
   it('adapts to model label length and sheds effort label before crushing the model name, then ContextRing at extreme narrow width', () => {
     // 短模型名（"o3"）比长模型名（"DeepSeek V4.1 Flash"）在相同中等宽度下能多保留左侧开关
     const shortModel = resolveComposerBarLayout({
-      cardWidth: 600,
+      cardWidth: 530,
       present: ALL_PRESENT,
       modelLabel: 'o3',
       effortLabel: 'High',
       hasContextRing: true,
     });
     const longModel = resolveComposerBarLayout({
-      cardWidth: 600,
+      cardWidth: 530,
       present: ALL_PRESENT,
       modelLabel: 'DeepSeek V4.1 Flash',
       effortLabel: 'Max',
@@ -201,7 +202,7 @@ describe('resolveComposerBarLayout', () => {
   it('applies ±6px hysteresis when re-expanding a previously collapsed item to prevent split-pane resize flicker', () => {
     // 找到 goal 刚能显示的临界宽度 threshold
     let threshold = 500;
-    for (let w = 400; w <= 700; w++) {
+    for (let w = 320; w <= 700; w++) {
       const r = resolveComposerBarLayout({
         cardWidth: w,
         present: ALL_PRESENT,

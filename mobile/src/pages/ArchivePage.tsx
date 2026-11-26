@@ -23,7 +23,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { StatusBadge } from '../components/StatusBadge';
-import { ConfirmDialog } from '../components/ConfirmDialog';
+import { HostSessionDeleteConfirm } from '../components/HostSessionDeleteConfirm';
 import { MobileSelect } from '../components/SelectSheet';
 import { SearchSheet } from '../components/SearchSheet';
 import { canAdoptMobileSearch } from '@shared/searchReturn';
@@ -1694,7 +1694,8 @@ export default function ArchivePage(): JSX.Element {
           location.hash = `#session/${id}?archive=1`;
         }}
       />
-      <ConfirmDialog
+      <HostSessionDeleteConfirm
+        sessionIds={confirmTarget?.id}
         open={confirmTarget !== null}
         title={t('archivedDeleteConfirmTitle')}
         message={t('archivedDeleteConfirmMessage')}
@@ -1727,7 +1728,8 @@ export default function ArchivePage(): JSX.Element {
       />
 
       {/* 按天批量清理二次确认弹窗 */}
-      <ConfirmDialog
+      <HostSessionDeleteConfirm
+        sessionIds={confirmCleanupTargets ? confirmCleanupTargets.map((s) => s.id) : null}
         open={confirmCleanupTargets !== null}
         title={t('archivedCleanupConfirmTitle', { n: confirmCleanupTargets?.length ?? 0 })}
         message={t('archivedCleanupConfirmBody')}
@@ -1741,7 +1743,8 @@ export default function ArchivePage(): JSX.Element {
       />
 
       {/* 清空全部已归档会话二次确认弹窗 */}
-      <ConfirmDialog
+      <HostSessionDeleteConfirm
+        sessionIds={confirmClearAllOpen ? archivedSessions.map((s) => s.id) : null}
         open={confirmClearAllOpen}
         title={t('archivedClearAllConfirmTitle')}
         message={t('archivedClearAllConfirmBody', { n: archivedSessions.length })}
@@ -1837,7 +1840,8 @@ export default function ArchivePage(): JSX.Element {
       )}
 
       {/* 批量选择删除二次确认弹窗 */}
-      <ConfirmDialog
+      <HostSessionDeleteConfirm
+        sessionIds={confirmBatchTargets ? confirmBatchTargets.map((s) => s.id) : null}
         open={confirmBatchTargets !== null}
         title={t('archivedBatchDeleteConfirmTitle', { n: confirmBatchTargets?.length ?? 0 })}
         message={t('archivedBatchDeleteConfirmMessage')}

@@ -42,12 +42,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 20864,
+        "cachedInputTokens": 19584,
         "contextMax": 1048576,
-        "contextUsed": 21087,
-        "inputTokens": 21079,
+        "contextUsed": 19755,
+        "inputTokens": 19747,
         "outputTokens": 8,
-        "totalTokens": 21087
+        "totalTokens": 19755
       }
     },
     {

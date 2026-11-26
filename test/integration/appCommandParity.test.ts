@@ -377,8 +377,8 @@ describe('appCommandParity — Phase 0 跨端命令与 UI 等价性契约', () =
     expect(host!.textContent).toContain('根据批注重审方案 (2)');
   });
 
-  it('Sidechat 护栏与 Worktree 合流 AI 派发提示词双端同源', async () => {
-    expect(sidechatNeedsGuard('kimi')).toBe(true);
+  it('Sidechat 取消只读护栏与 Worktree 合流 AI 派发提示词双端同源', async () => {
+    expect(sidechatNeedsGuard('kimi')).toBe(false);
     expect(SIDECHAT_GUARD).toContain('只读');
 
     const sent: Array<{ id: string; text: string }> = [];
@@ -506,8 +506,8 @@ describe('Commit 2.1 应用服务层双端等价性契约', () => {
       await apps.sessionDispatch.prompt({ sessionId: 'sc-kimi', text: 'check' });
       await apps.worktree.mergeDispatch({ sessionId: 'wt-live', kind: 'commit', title: 'feat: shared' });
 
-      expect(prompts[0]?.text).toBe(`${SIDECHAT_GUARD}\n\ncheck`);
-      expect(prompts[0]?.displayText).toBe('check');
+      expect(prompts[0]?.text).toBe('check');
+      expect(prompts[0]?.displayText).toBeUndefined();
       expect(prompts[1]?.text).toBe(buildCommitPrompt({ path: '/wt/t1' }, store.get().language === 'en' ? 'en' : 'zh', undefined, 'feat: shared'));
 
       const saveMissing = await apps.skillProposal.save({ sessionId: 'live', messageId: 'm-none', index: 0, targets: [] });

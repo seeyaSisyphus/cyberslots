@@ -8,7 +8,7 @@
 
 import type { BackgroundTaskSnapshot } from '@shared/backgroundTask';
 import type { CancelSessionResult, SessionCreateRequest, SessionRaceResultPatchRequest } from '@shared/ipc';
-import type { RaceGroup } from '@shared/race';
+import type { RaceBuilderChangeSummary, RaceBuilderRevertResult, RaceGroup } from '@shared/race';
 import type { RaceContextSnapshot } from '@shared/raceContext';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type {
@@ -74,6 +74,7 @@ export interface SessionQueryPort {
   turnElapsedFor(sessionId: string): { id: string; ms: number } | undefined;
   messageStampForRemote(sessionId: string): string | undefined;
   sessionUsageCost(sessionId: string): SessionUsageCost;
+  sessionTouchedSummary?(sessionIds: readonly string[], cwd: string): RaceBuilderChangeSummary | undefined;
 }
 
 /** 会话命令与订阅端口（显式契约，解耦 `SessionManager` 实现）。 */
@@ -126,6 +127,11 @@ export interface SessionCommandPort {
   appendSystemText(sessionId: string, text: string): Promise<void>;
   patchRaceResultCard(req: SessionRaceResultPatchRequest): Promise<boolean>;
   linkChanges(hostSessionId: string, builderSessionId: string): void;
+  revertBuilderSessions?(
+    hostSessionId: string | undefined,
+    sessionIds: readonly string[],
+    root: string,
+  ): Promise<RaceBuilderRevertResult>;
   linkRaceRoleFamilies(hostOfRace: (raceId: string) => string | undefined): void;
   setRaceLookup(lookup: (raceId: string) => RaceGroup | undefined): void;
   subscribe(sessionId: string, cb: (event: EngineEvent) => void): () => void;

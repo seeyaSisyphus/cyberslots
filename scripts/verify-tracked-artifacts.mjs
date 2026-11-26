@@ -121,6 +121,21 @@ function collectViolations(root) {
   return out.sort((a, b) => a.path.localeCompare(b.path));
 }
 
+/** 检测 git 索引中仅大小写不同的路径冲突（Windows/macOS 大小写不敏感文件系统检出后会互踩）。 */
+function findCaseCollisions(trackedFiles) {
+  const groups = new Map();
+  for (const file of trackedFiles) {
+    const key = file.toLowerCase();
+    let list = groups.get(key);
+    if (!list) {
+      list = [];
+      groups.set(key, list);
+    }
+    list.push(file);
+  }
+  return [...groups.values()].filter((paths) => paths.length > 1).sort((a, b) => a[0].localeCompare(b[0]));
+}
+
 /** 棘轮比较：新增（红）与已消解（提示下调基线）。 */
 function evaluate(violations, baselinePaths) {
   const known = new Set(baselinePaths);
@@ -176,6 +191,17 @@ function cmdReport() {
 
 function cmdCheck() {
   const tracked = listTracked(ROOT);
+  const collisions = findCaseCollisions(tracked);
+  if (collisions.length) {
+    console.error(
+      `[tracked-artifacts] 失败（索引 ${tracked.length}）：发现 ${collisions.length} 组仅大小写不同的已跟踪路径（Windows/macOS 会互相覆盖导致工作区永久脏）`,
+    );
+    for (const group of collisions.slice(0, 20)) console.error(`  ✗ ${group.join('  ↔  ')}`);
+    if (collisions.length > 20) console.error(`  … 其余 ${collisions.length - 20} 组省略`);
+    console.error('  处理：将其中一方 `git mv` 为不冲突的文件名（不要仅 `git rm --cached`，以免 Linux/macOS 丢文件）。');
+    process.exit(1);
+  }
+
   const violations = collectViolations(ROOT);
   const baseline = readBaseline();
   const { added, resolved } = evaluate(violations, baseline);
@@ -285,10 +311,36 @@ function cmdSelftest() {
       problems.push('[selftest] 端到端：记入基线后仍判红（棘轮比较失效）');
     }
 
+    // 3) 大小写冲突检出：仅通过 git index 注入两条仅大小写不同的条目（Windows/Linux 通用，无需物理双文件）。
+    if (findCaseCollisions(listTracked(tmp)).length !== 0) {
+      problems.push('[selftest] 正常仓库不应报大小写冲突');
+    }
+    const blob = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd: tmp,
+      input: 'case collision check\n',
+      encoding: 'utf8',
+    }).trim();
+    execFileSync('git', ['update-index', '--add', '--cacheinfo', `100644,${blob},docs/CaseCollision.md`], {
+      cwd: tmp,
+      stdio: 'ignore',
+    });
+    execFileSync('git', ['update-index', '--add', '--cacheinfo', `100644,${blob},docs/casecollision.md`], {
+      cwd: tmp,
+      stdio: 'ignore',
+    });
+    const caseHits = findCaseCollisions(listTracked(tmp));
+    if (
+      caseHits.length !== 1 ||
+      !caseHits[0].includes('docs/CaseCollision.md') ||
+      !caseHits[0].includes('docs/casecollision.md')
+    ) {
+      problems.push(`[selftest] 大小写冲突未检出：${JSON.stringify(caseHits)}`);
+    }
+
     console.log(
       `[tracked-artifacts] selftest 判据面 ${cases.length} 条规则；` +
         `端到端合成反例 ${synthetic.length} 个 → 门禁判定 exit ${gateExitOnSynthetic}（预期 1）；` +
-        `记入基线后 exit ${gateExitWithBaseline}（预期 0）。`,
+        `记入基线后 exit ${gateExitWithBaseline}（预期 0）；大小写冲突 ${caseHits.length} 组（预期 1）。`,
     );
   } catch (err) {
     problems.push(`[selftest] 端到端自检无法完成：${err.message}`);

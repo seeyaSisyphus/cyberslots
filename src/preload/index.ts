@@ -8,7 +8,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView, WindowChromeState } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateProgress, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, QueuedMessage, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
-import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
+import type { WebAnnotation, WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
@@ -406,6 +406,11 @@ const api: CyberSlotsApi = {
   webSetDevtoolsMode: (sessionId, mode) => ipcRenderer.invoke(IPC.webSetDevtoolsMode, { sessionId, mode }),
   webDevtoolsModeMenu: (sessionId) => ipcRenderer.invoke(IPC.webDevtoolsModeMenu, { sessionId }),
   webAnnotate: (sessionId, active) => ipcRenderer.invoke(IPC.webAnnotate, { sessionId, active }),
+  webAnnotationsSnapshot: (sessionId) => ipcRenderer.invoke(IPC.webAnnotationsSnapshot, { sessionId }),
+  webAnnotationUpdate: (sessionId, annotationId, instruction) => ipcRenderer.invoke(IPC.webAnnotationUpdate, { sessionId, annotationId, instruction }),
+  webAnnotationRemove: (sessionId, annotationId) => ipcRenderer.invoke(IPC.webAnnotationRemove, { sessionId, annotationId }),
+  webAnnotationClear: (sessionId, ids) => ipcRenderer.invoke(IPC.webAnnotationClear, { sessionId, ids }),
+  webAnnotateListToggle: (sessionId) => ipcRenderer.invoke(IPC.webAnnotateListToggle, { sessionId }),
   webRecord: (sessionId, active, pause) => ipcRenderer.invoke(IPC.webRecord, { sessionId, active, pause }),
   webRecordSnapshot: (sessionId) => ipcRenderer.invoke(IPC.webRecordSnapshot, { sessionId }),
   webRecordClear: (sessionId, keepCrops) => ipcRenderer.invoke(IPC.webRecordClear, { sessionId, keepCrops }),
@@ -493,6 +498,11 @@ const api: CyberSlotsApi = {
     ipcRenderer.on(IPC.webAnnotation, wrapped);
     return () => ipcRenderer.removeListener(IPC.webAnnotation, wrapped);
   },
+  onWebAnnotationsSync: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, evt: { sessionId: string; items: WebAnnotation[] }): void => listener(evt);
+    ipcRenderer.on(IPC.webAnnotationsSync, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webAnnotationsSync, wrapped);
+  },
   onWebRecordingEvent: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, evt: WebRecordingEvent): void => listener(evt);
     ipcRenderer.on(IPC.webRecordingEvent, wrapped);
@@ -526,10 +536,13 @@ const api: CyberSlotsApi = {
   raceRevokeAdopt: (raceId) => ipcRenderer.invoke(IPC.raceRevokeAdopt, raceId),
   raceRerunJudge: (raceId) => ipcRenderer.invoke(IPC.raceRerunJudge, raceId),
   raceRevise: (raceId, annotation) => ipcRenderer.invoke(IPC.raceRevise, raceId, annotation),
-  raceFinalize: (raceId) => ipcRenderer.invoke(IPC.raceFinalize, raceId),
+  raceFinalize: (raceId, opts) => ipcRenderer.invoke(IPC.raceFinalize, raceId, opts),
+  raceReopen: (raceId, opts) => ipcRenderer.invoke(IPC.raceReopen, raceId, opts),
+  raceSetPreJudgeMode: (raceId, opts) => ipcRenderer.invoke(IPC.raceSetPreJudgeMode, raceId, opts),
   raceResume: (raceId) => ipcRenderer.invoke(IPC.raceResume, raceId),
   raceOverrideAudit: (raceId) => ipcRenderer.invoke(IPC.raceOverrideAudit, raceId),
-  raceUpdateRole: (raceId, role, cfg) => ipcRenderer.invoke(IPC.raceUpdateRole, raceId, role, cfg),
+  raceUpdateRole: (raceId, role, cfg, opts) => ipcRenderer.invoke(IPC.raceUpdateRole, raceId, role, cfg, opts),
+  raceStopRole: (raceId, role) => ipcRenderer.invoke(IPC.raceStopRole, raceId, role),
   raceRetryRacer: (raceId, role) => ipcRenderer.invoke(IPC.raceRetryRacer, raceId, role),
   raceEliminate: (raceId, role) => ipcRenderer.invoke(IPC.raceEliminate, raceId, role),
   raceRestartPlanning: (raceId) => ipcRenderer.invoke(IPC.raceRestartPlanning, raceId),

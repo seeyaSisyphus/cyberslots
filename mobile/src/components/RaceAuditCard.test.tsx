@@ -267,4 +267,53 @@ describe('RaceAuditCard · 审计中让位给审计角色卡', () => {
     expect(container.textContent).not.toContain('⚙ Read…');
     expect(container.textContent).toContain('查看报告');
   });
+
+  it('人工放行按钮走 3s 武装确认并在 race.id 切换时复位', async () => {
+    vi.useFakeTimers();
+    const overrideRaceAudit = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ overrideRaceAudit });
+    const race = makeRace({
+      stage: 'repairing',
+      audit: { passed: false, issues: ['需修复 A'], body: 'full' },
+    });
+
+    await act(async () => {
+      root.render(<RaceAuditCard race={race} onViewArtifact={vi.fn()} />);
+    });
+
+    const findOverrideBtn = () =>
+      Array.from(container.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('人工放行') || b.textContent?.includes('确认放行'),
+      )!;
+
+    await act(async () => {
+      findOverrideBtn().click();
+    });
+    expect(overrideRaceAudit).not.toHaveBeenCalled();
+    expect(findOverrideBtn().textContent).toContain('确认放行？');
+
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(findOverrideBtn().textContent).toContain('人工放行');
+
+    await act(async () => {
+      findOverrideBtn().click();
+    });
+    expect(findOverrideBtn().textContent).toContain('确认放行？');
+
+    await act(async () => {
+      root.render(<RaceAuditCard race={{ ...race, id: 'race-audit-2' }} onViewArtifact={vi.fn()} />);
+    });
+    expect(findOverrideBtn().textContent).toContain('人工放行');
+
+    await act(async () => {
+      findOverrideBtn().click();
+    });
+    await act(async () => {
+      findOverrideBtn().click();
+    });
+    expect(overrideRaceAudit).toHaveBeenCalledWith('race-audit-2');
+    vi.useRealTimers();
+  });
 });

@@ -180,9 +180,11 @@ describe('AntigravityWarmup (mobile)', () => {
     // 契约 127：移动端严禁原生 <select>
     expect(container.querySelectorAll('select')).toHaveLength(0);
     expect(callMock).toHaveBeenCalledWith('antigravity.warmupStatus', {}, 20_000);
+    expect(container.querySelector('[data-warmup-slot-badge="1"]')?.textContent).toBe('#1');
+    expect(container.querySelector('[data-warmup-slot-badge="2"]')?.textContent).toBe('#2');
     expect(container.textContent).toContain('paid@example.com');
     expect(container.textContent).toContain('free@example.com');
-    expect(container.textContent).not.toContain('账号 3');
+    expect(container.textContent).not.toContain('#3');
 
     // 勾选账号 2 → 增量提交 slots: [1, 2]，不丢其余配置
     const checkboxes = [...container.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')];
@@ -295,6 +297,7 @@ describe('AntigravityWarmup (mobile)', () => {
     expect(accHeader).toBeTruthy();
     expect(channelRow).toBeTruthy();
     expect(accHeader?.contains(channelRow!)).toBe(false);
+    expect(accHeader?.querySelector('[data-warmup-slot-badge="1"]')?.textContent).toBe('#1');
     expect(accHeader?.textContent).toContain('paid@example.com');
     expect(accHeader?.textContent).not.toContain('Claude / GPT');
     expect(channelRow?.textContent).toContain('Claude / GPT');

@@ -196,6 +196,7 @@ export interface ConversationTurnHeader {
   status: ConversationStatus;
   outcome?: ConversationOutcome;
   end_reason?: ConversationTurnEndReason;
+  continuation?: 'turn' | 'background' | 'none';
   error?: ConversationErrorInfo;
   retry?: ConversationRetryState;
   turn_number?: number;

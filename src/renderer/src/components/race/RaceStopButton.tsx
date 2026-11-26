@@ -4,8 +4,9 @@
  * 超时、切换目标或进入停止在途态自动复位，避免误触一次直接终止执行者/审计/选手/裁判。
  */
 
+import { RACE_CONFIRM_ARMED_TIMEOUT_MS, type RaceConfirmMode } from '@shared/raceSpec';
+import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
 import { Square } from 'lucide-react';
-import { useEffect, useState } from 'react';
 
 import { useT } from '../../i18n';
 import { BrandSpinner } from '../brand';
@@ -16,6 +17,7 @@ export default function RaceStopButton({
   idleLabel,
   busy = false,
   disabled = false,
+  confirmMode,
   resetKey,
   onConfirm,
 }: {
@@ -26,23 +28,21 @@ export default function RaceStopButton({
   /** 停止请求在途：显示 BrandSpinner 并自动禁用与复位武装态。 */
   busy?: boolean;
   disabled?: boolean;
+  confirmMode?: RaceConfirmMode;
   /** 目标标识变化（如切换角色会话）时自动复位武装态。 */
   resetKey?: string;
   onConfirm: () => void;
 }): JSX.Element {
   const t = useT();
-  const [armed, setArmed] = useState(false);
   const inert = busy || disabled;
-
-  useEffect(() => {
-    setArmed(false);
-  }, [resetKey, inert]);
-
-  useEffect(() => {
-    if (!armed) return;
-    const timer = setTimeout(() => setArmed(false), 3000);
-    return () => clearTimeout(timer);
-  }, [armed]);
+  const { armed, trigger } = useArmedConfirm({
+    timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS,
+    confirmMode,
+    resetKey,
+    disabled,
+    busy,
+    onConfirm,
+  });
 
   const tipLabel = busy ? t('stopping') : armed ? t('raceStopRoleArmedTitle') : title;
   const isPill = armed || Boolean(idleLabel);
@@ -59,13 +59,7 @@ export default function RaceStopButton({
       disabled={inert}
       onClick={(e) => {
         e.stopPropagation();
-        if (inert) return;
-        if (armed) {
-          setArmed(false);
-          onConfirm();
-        } else {
-          setArmed(true);
-        }
+        trigger();
       }}
       className={cls}
     >

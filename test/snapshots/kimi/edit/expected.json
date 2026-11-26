@@ -11,7 +11,6 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "thinking.delta",
     "text.delta",
     "turn.ended"
   ],
@@ -39,11 +38,6 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=191>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
       "locations": [
         "<cwd>/WIRE_EDIT.txt"
       ],
@@ -69,7 +63,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=140>",
+      "text": "<text:length=109>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -80,12 +74,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 22528,
+        "cachedInputTokens": 21120,
         "contextMax": 1048576,
-        "contextUsed": 21299,
-        "inputTokens": 42318,
-        "outputTokens": 173,
-        "totalTokens": 42491
+        "contextUsed": 19910,
+        "inputTokens": 39603,
+        "outputTokens": 117,
+        "totalTokens": 39720
       }
     },
     {
@@ -108,7 +102,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=140>",
+      "text": "<text:length=109>",
       "turnId": 1
     },
     {
@@ -131,15 +125,9 @@
       "turnId": 1
     },
     {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=191>",
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=140>",
+      "text": "<text:length=109>",
       "turnId": 1
     },
     {
@@ -159,7 +147,7 @@
     "recorded": {
       "items": {
         "assistant_message": 2,
-        "reasoning": 3,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
@@ -167,9 +155,9 @@
         "agent": 3,
         "context": 4,
         "goal": 1,
-        "item.delta": 130,
+        "item.delta": 75,
         "item.ended": 5,
-        "item.started": 3,
+        "item.started": 2,
         "item.updated": 2,
         "session": 3,
         "task.list": 1,
@@ -183,7 +171,7 @@
     "replayed": {
       "items": {
         "assistant_message": 2,
-        "reasoning": 3,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
@@ -192,7 +180,7 @@
         "context": 4,
         "goal": 1,
         "item.ended": 5,
-        "item.started": 3,
+        "item.started": 2,
         "item.updated": 2,
         "session": 3,
         "task.list": 1,

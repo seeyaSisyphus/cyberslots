@@ -8,7 +8,15 @@
 
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
-import { RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode, type RaceRole } from '@shared/race';
+import {
+  DEFAULT_MAX_REPAIR_ROUNDS,
+  RACE_MAX_REPAIR_OPTIONS,
+  RACE_ROLES,
+  sanitizeRaceMaxRepairRounds,
+  type RaceAdoptStrategy,
+  type RacePreJudgeMode,
+  type RaceRole,
+} from '@shared/race';
 import type { AppSettings, RaceRoleDefaultSetting } from '@shared/types';
 import { adoptStrategyLabel, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
@@ -98,6 +106,33 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
               ariaLabel={t('raceEnableCDefault')}
               onChange={(enableRacerC) => commit({ race: { ...race, enableRacerC } })}
             />
+          </SettingRow>
+          <SettingRow label={t('raceRepairBudgetDefaultLabel')} hint={t('raceRepairBudgetDefaultHint')}>
+            <div
+              role="radiogroup"
+              aria-label={t('raceRepairBudgetDefaultLabel')}
+              className="inline-flex items-center gap-0.5 rounded-xl border border-line bg-bg-panel p-0.5"
+            >
+              {RACE_MAX_REPAIR_OPTIONS.map((rounds) => {
+                const active =
+                  sanitizeRaceMaxRepairRounds(race.defaultMaxRepairRounds, DEFAULT_MAX_REPAIR_ROUNDS) === rounds;
+                return (
+                  <button
+                    key={rounds}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-race-repair-default={rounds}
+                    onClick={() => commit({ race: { ...race, defaultMaxRepairRounds: rounds } })}
+                    className={`rounded-lg px-2.5 py-1 text-[12px] transition ${
+                      active ? 'bg-bg font-semibold text-ink shadow-sm' : 'text-ink-soft hover:text-ink'
+                    }`}
+                  >
+                    {t('raceRepairRoundOption', { n: rounds })}
+                  </button>
+                );
+              })}
+            </div>
           </SettingRow>
         </SettingGroup>
       </RaceSection>

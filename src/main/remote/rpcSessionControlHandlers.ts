@@ -324,7 +324,7 @@ export function sessionSetEffort(host: RpcSessionControlHost, params: Record<str
 
 export async function sessionSetMode(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ mode: string }> {
   const sessions = host.deps.sessions;
-  const meta = requireRemoteSession(sessions, params.sessionId);
+  const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
   assertNotUndoing(sessions, meta);
   const mode = str(params.mode, 'mode', 32);
   if (mode !== 'default' && mode !== 'auto' && mode !== 'yolo') throw new RemoteError(-32602, 'invalid_params: mode');

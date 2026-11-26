@@ -4,6 +4,7 @@
  * 只读观看 —— 不传中止/重试/剔除，操作仍在原位泳道；Esc/点遮罩/✕ 关闭。
  */
 
+import type { RaceTerminalRoleState } from '@shared/raceViewModel';
 import { X } from 'lucide-react';
 
 import { useEscClose } from '../../hooks/useEscClose';
@@ -11,7 +12,7 @@ import { useT } from '../../i18n';
 import { IconButton } from '../IconButton';
 import RaceLane from './RaceLane';
 
-export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', running, finished, runningLabel, finishedLabel, onClose }: {
+export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', running, finished, terminalState, runningLabel, finishedLabel, onClose }: {
   title: string;
   subtitle: string;
   /** 角色徽标短名（缺省时 RaceLane 会退回取标题末字 —— 中文名会得到「者」这类残片，
@@ -22,6 +23,7 @@ export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', 
   running: boolean;
   /** 与外层泳道同口径的冲线标记：本角色已交卷但其余选手仍在跑时为 true，避免展开后误报「已停止」。 */
   finished?: boolean;
+  terminalState?: RaceTerminalRoleState;
   /** 覆盖运行中状态文案（如「修复中 / 复审中」）。 */
   runningLabel?: string;
   /** 覆盖已交卷状态文案（如未完赛闭环中的「待审阅」）。 */
@@ -45,6 +47,7 @@ export function LaneZoom({ title, subtitle, badge, sessionId, tone = 'neutral', 
             tone={tone}
             running={running}
             finished={finished}
+            terminalState={terminalState}
             runningLabel={runningLabel}
             finishedLabel={finishedLabel}
             headerExtra={

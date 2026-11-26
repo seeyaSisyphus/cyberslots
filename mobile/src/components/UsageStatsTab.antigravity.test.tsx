@@ -124,9 +124,9 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     await renderTab();
 
     const text = host.textContent ?? '';
-    // 账号标题来自投影的 label（「账号 N」），无邮箱时不重复渲染槽位角标，没有 quota 的账号 2 不出卡。
-    expect(text).toContain('账号 1');
-    expect(text).not.toContain('账号 2');
+    // 账号标题来自投影的 label（「#N」），无邮箱时不重复渲染槽位角标，没有 quota 的 #2 不出卡。
+    expect(text).toContain('#1');
+    expect(text).not.toContain('#2');
     expect(host.querySelectorAll('[data-account-slot]')).toHaveLength(0);
     expect(text).toContain('Antigravity');
 
@@ -185,7 +185,7 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     await renderTab();
 
     expect(host.textContent).toContain('Antigravity');
-    expect(host.textContent).toContain('账号 1');
+    expect(host.textContent).toContain('#1');
     expect(host.textContent).toContain('额度查询中');
   });
 
@@ -232,9 +232,9 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(host.textContent).toContain('a2@example.com');
     expect(host.textContent).toContain('a3@example.com');
     expect([...host.querySelectorAll('[data-account-slot]')].map((el) => el.textContent)).toEqual([
-      '账号 1',
-      '账号 2',
-      '账号 3',
+      '#1',
+      '#2',
+      '#3',
     ]);
     expect(host.textContent).toContain('72%');
     expect(host.textContent).toContain('额度查询中');
@@ -282,7 +282,7 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     expect(client.call).toHaveBeenCalledWith('antigravity.accounts', { refresh: true }, 60_000);
     expect(refreshButton().querySelector('svg[aria-label="loading"]')).toBeTruthy();
     // 刷新在途不清空旧快照。
-    expect(host.textContent).toContain('账号 1');
+    expect(host.textContent).toContain('#1');
     expect(host.textContent).toContain('50%');
 
     await act(async () => {
@@ -317,7 +317,7 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
       await Promise.resolve();
     });
 
-    expect(host.textContent).toContain('账号 1');
+    expect(host.textContent).toContain('#1');
     expect(host.textContent).toContain('50%');
     const alert = host.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain('额度查询失败');
@@ -369,8 +369,8 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
 
     await renderTab();
 
-    expect(host.textContent).toContain('账号 1');
-    expect(host.textContent).not.toContain('账号 5');
+    expect(host.textContent).toContain('#1');
+    expect(host.textContent).not.toContain('#5');
     expect(host.textContent).not.toContain('authentication failed or timed out');
     expect(host.querySelector('[role="alert"]')).toBeNull();
   });
@@ -431,12 +431,12 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     await renderTab();
 
     expect(host.textContent).toContain('默认账号');
-    expect(host.textContent).not.toContain('账号 1');
+    expect(host.textContent).not.toContain('#1');
     expect(host.textContent).not.toContain('hidden slot error');
     expect(host.querySelectorAll('[data-account-slot]')).toHaveLength(0);
   });
 
-  it('单账号平台有邮箱时只显示邮箱，不显示「账号 1」或「默认账号」槽位角标', async () => {
+  it('单账号平台有邮箱时只显示邮箱，不显示「#1」或「默认账号」槽位角标', async () => {
     const pool = accountPool();
     const singleWithEmail: AntigravityAccountPoolSnapshot = {
       ...pool,
@@ -454,7 +454,7 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     await renderTab();
 
     expect(host.textContent).toContain('win@example.com');
-    expect(host.textContent).not.toContain('账号 1');
+    expect(host.textContent).not.toContain('#1');
     expect(host.textContent).not.toContain('默认账号');
     expect(host.querySelectorAll('[data-account-slot]')).toHaveLength(0);
   });
@@ -571,9 +571,9 @@ describe('UsageStatsTab · Antigravity 账号池额度', () => {
     });
 
     const text = host.textContent ?? '';
-    expect(text).toContain('Account 8');
+    expect(text).toContain('#8');
     expect(text).toContain('merged@example.com');
-    expect(host.querySelector('[data-account-slot]')?.textContent).toBe('Account 8');
+    expect(host.querySelector('[data-account-slot]')?.textContent).toBe('#8');
     expect(text).toContain('Claude');
     expect(text).toContain('Gemini');
     expect(text).not.toContain('Argon');

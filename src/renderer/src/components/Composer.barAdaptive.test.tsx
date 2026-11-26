@@ -303,6 +303,30 @@ describe('AddMenu 按共享菜单归属渲染 files/expand/Tower', () => {
     expect(container.textContent).toContain('Tower');
     expect(container.querySelector('.border-t.border-line')).not.toBeNull();
   });
+
+  it('按自定义 menuActions 顺序渲染 + 菜单项并紧随分割线与固定参考项', () => {
+    useChatStore.setState({
+      settings: { language: 'zh', browserUse: { enabled: true }, computerUse: true } as never,
+    });
+    const { container } = mount(
+      <AddMenu
+        {...menuProps}
+        menuActions={['goal', 'files', 'expand']}
+      />,
+    );
+    const trigger = container.querySelector('button')!;
+    act(() => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const labels = Array.from(container.querySelectorAll('button')).map((b) => b.textContent ?? '');
+    const goalIdx = labels.findIndex((t) => t.includes('目标'));
+    const filesIdx = labels.findIndex((t) => t.includes('选择文件'));
+    const expandIdx = labels.findIndex((t) => t.includes('放大输入框'));
+    expect(goalIdx).toBeGreaterThan(-1);
+    expect(filesIdx).toBeGreaterThan(goalIdx);
+    expect(expandIdx).toBeGreaterThan(filesIdx);
+    expect(container.querySelector('.border-t.border-line')).not.toBeNull();
+  });
 });
 
 describe('useComposerBarLayout 响应式 ResizeObserver 联动', () => {
@@ -445,13 +469,13 @@ describe('useComposerBarLayout 响应式 ResizeObserver 联动', () => {
     expect(latest!.barContextRing).toBe(true);
     expect(latest!.hideEffort).toBe(false);
 
-    // 缩窄到 495px：尾部 goal 退入 + 菜单，通用在前的 race 与 permission / plan 仍在底栏
+    // 缩窄到 495px：排在靠后的 race 退入 + 菜单，在前的 permission / plan / goal 仍在底栏
     mockWidth = 495;
     act(() => {
       resizeCallback?.();
     });
-    expect(latest!.barGoal).toBe(false);
-    expect(latest!.barRace).toBe(true);
+    expect(latest!.barRace).toBe(false);
+    expect(latest!.barGoal).toBe(true);
     expect(latest!.barPermission).toBe(true);
     expect(latest!.barPlan).toBe(true);
 

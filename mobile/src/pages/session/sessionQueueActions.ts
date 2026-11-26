@@ -272,6 +272,11 @@ export function editQueuedItemAction(host: SessionQueueActionsHost, q: QueuedMes
     host.showToast(host.t('offlineEditSync'));
     return;
   }
+  // 主机侧非赛马选区（页面批注 / 代码 / 终端选区）无法在手机端无损编辑，阻止误删队列项。
+  if (q.selections?.some((s) => s.kind !== 'race_artifact')) {
+    host.showToast(host.t('desktopSelectionEditBlocked'));
+    return;
+  }
   const fileRefs = workspaceFileRefs(q.fileAttachments) ?? [];
   const restored = extractFileChips(q.text, fileRefs);
   const raceSels = resolveQueueRaceSelections(q);

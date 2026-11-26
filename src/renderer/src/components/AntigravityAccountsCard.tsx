@@ -253,11 +253,11 @@ function DesktopAntigravityLoginDialog({
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <h3 className="text-[13.5px] font-semibold text-ink">{view.dialogTitle}</h3>
-          <p className="mt-0.5 text-[11px] leading-4 text-ink-faint">
-            {modalState?.hasActiveLogin
-              ? t('antigravityLoginDialogBgHint')
-              : t(multiAccount ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')}
-          </p>
+          {modalState?.hasActiveLogin && (
+            <p className="mt-0.5 text-[11px] leading-4 text-ink-faint">
+              {t('antigravityLoginDialogBgHint')}
+            </p>
+          )}
         </div>
         <button
           type="button"
@@ -766,6 +766,14 @@ export function AntigravityAccountsCard({
               account.status !== 'unverified' &&
               account.status !== 'restricted' &&
               !loggingIn;
+            const showStatusLine = loggingIn || account.status !== 'ready';
+            const showSlotBadge = multiAccount && Boolean(account.email);
+            const titleText =
+              account.email ?? t(multiAccount ? 'antigravityAccountN' : 'antigravityDefaultAccount', { n: account.slot });
+            const staleTimeText =
+              displayQuota?.stale && displayQuota.quota.queriedAt
+                ? t('antigravityQuotaStale', { time: timeAgo(displayQuota.quota.queriedAt, lang) })
+                : undefined;
             return (
               <div
                 key={account.slot}
@@ -777,11 +785,21 @@ export function AntigravityAccountsCard({
                 className={`px-4 py-2.5 transition-colors ${active ? 'bg-accent/[0.035]' : ''} ${highlightedSlot === account.slot ? 'search-flash' : ''}`}
               >
                 <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[12px] font-medium text-ink">
-                      {account.email ?? t(multiAccount ? 'antigravityAccountN' : 'antigravityDefaultAccount', { n: account.slot })}
-                      <span className="ml-1.5 font-normal text-ink-faint">· {t(account.isolated ? 'antigravityIsolatedProfile' : 'antigravityDefaultProfile')}</span>
-                    </div>
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    {showSlotBadge && (
+                      <span
+                        data-antigravity-slot-badge={account.slot}
+                        aria-label={t('antigravityAccountN', { n: account.slot })}
+                        className="shrink-0 rounded-md bg-bg-hover/80 px-1.5 py-0.5 text-[10px] font-medium leading-[14px] text-ink-soft tabular-nums"
+                      >
+                        {t('antigravityAccountN', { n: account.slot })}
+                      </span>
+                    )}
+                    <Tip content={account.email} side="bottom" align="start" onlyOverflow disabled={!account.email}>
+                      <span className="min-w-0 truncate text-[12px] font-medium leading-4 text-ink">
+                        {titleText}
+                      </span>
+                    </Tip>
                   </div>
                   {(canRefreshSlot || showSelect || showAuthAction || showRemove) && (
                     <div className="flex shrink-0 items-center justify-end gap-1">
@@ -871,42 +889,47 @@ export function AntigravityAccountsCard({
                     </div>
                   )}
                 </div>
-                <div className={`mt-0.5 flex items-center gap-1.5 text-[10.5px] leading-4 ${!loggingIn && (account.status === 'restricted' || account.status === 'error') ? 'text-err' : 'text-ink-faint'}`}>
-                  <span aria-hidden="true" className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${statusDotClass(account)}`} />
-                  <span className="truncate">
-                    {multiAccount && account.email ? `${t('antigravityAccountN', { n: account.slot })} · ` : ''}
-                    {statusLabel(account)}
-                    {displayQuota?.stale && displayQuota.quota.queriedAt
-                      ? ` · ${t('antigravityQuotaStale', { time: timeAgo(displayQuota.quota.queriedAt, lang) })}`
-                      : ''}
-                  </span>
-                </div>
-                {quotaSummary.length > 0 && (
-                  <div className="mt-1.5 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[11px] leading-4 tabular-nums">
-                    {quotaSummary.map((item) => {
-                      const tipContent = `${item.fullLabel}: ${item.windows
-                        .map((win) => `${t(win.window === '5h' ? 'quota5h' : 'quota7d')} ${win.percent}%`)
-                        .join(' · ')}`;
-                      return (
-                        <Tip key={item.channel} content={tipContent} side="bottom">
-                          <span className="inline-flex items-baseline gap-1 whitespace-nowrap">
-                            <span
-                              aria-hidden="true"
-                              className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${CHANNEL_DOT_CLASS[item.channel]}`}
-                            />
-                            <span className="text-ink-faint">{item.label}</span>
-                            <span className="font-medium">
-                              {item.windows.map((win, idx) => (
-                                <Fragment key={win.window}>
-                                  {idx > 0 && <span className="text-ink-faint/60">/</span>}
-                                  <span className={TONE_TEXT_CLASS[win.tone]}>{win.percent}%</span>
-                                </Fragment>
-                              ))}
+                {showStatusLine && (
+                  <div className={`mt-1 flex items-center gap-1.5 text-[10.5px] leading-4 ${!loggingIn && (account.status === 'restricted' || account.status === 'error') ? 'text-err' : 'text-ink-faint'}`}>
+                    <span aria-hidden="true" className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${statusDotClass(account)}`} />
+                    <span className="truncate">{statusLabel(account)}</span>
+                  </div>
+                )}
+                {(quotaSummary.length > 0 || staleTimeText) && (
+                  <div className={`${showStatusLine ? 'mt-1' : 'mt-1.5'} flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-[11px] leading-4 tabular-nums`}>
+                    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                      {quotaSummary.map((item) => {
+                        const tipContent = `${item.fullLabel}: ${item.windows
+                          .map((win) => `${t(win.window === '5h' ? 'quota5h' : 'quota7d')} ${win.percent}%`)
+                          .join(' · ')}`;
+                        return (
+                          <Tip key={item.channel} content={tipContent} side="bottom">
+                            <span className="inline-flex items-baseline gap-1 whitespace-nowrap">
+                              <span
+                                aria-hidden="true"
+                                className={`inline-block h-1.5 w-1.5 shrink-0 self-center rounded-full ${CHANNEL_DOT_CLASS[item.channel]}`}
+                              />
+                              <span className="text-ink-faint">{item.label}</span>
+                              <span className="font-medium">
+                                {item.windows.map((win, idx) => (
+                                  <Fragment key={win.window}>
+                                    {idx > 0 && <span className="text-ink-faint/60">/</span>}
+                                    <span className={TONE_TEXT_CLASS[win.tone]}>{win.percent}%</span>
+                                  </Fragment>
+                                ))}
+                              </span>
                             </span>
-                          </span>
-                        </Tip>
-                      );
-                    })}
+                          </Tip>
+                        );
+                      })}
+                    </div>
+                    {staleTimeText && (
+                      <Tip content={t('antigravityQuotaStaleHint')} side="bottom">
+                        <span data-account-stale className="shrink-0 text-[10.5px] text-ink-faint">
+                          {staleTimeText}
+                        </span>
+                      </Tip>
+                    )}
                   </div>
                 )}
                 {multiAccount && logoutSlot === account.slot && (

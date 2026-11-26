@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 
-import { RACE_ROLES } from '@shared/race';
+import { DEFAULT_MAX_REPAIR_ROUNDS, RACE_MAX_REPAIR_OPTIONS, RACE_ROLES, sanitizeRaceMaxRepairRounds, type RaceMaxRepairRounds } from '@shared/race';
 import { RACE_ADOPT_STRATEGIES } from '@shared/raceSettings';
 import { BrandSpinner } from './BrandSpinner';
 import { RaceRoleConfigList } from './race/RaceRoleConfigList';
@@ -140,6 +140,20 @@ export function RaceSettingsPanel({
               onChange={(enableRacerC) => commit({ race: { enableRacerC } })}
             />
           </SettingRow>
+          <div className="px-4 py-3">
+            <div className="text-[13px] font-medium leading-snug text-ink">{t('raceRepairBudgetDefaultLabel')}</div>
+            <div className="mt-0.5 text-[11px] leading-snug text-ink-faint">{t('raceRepairBudgetDefaultHint')}</div>
+            <Segmented
+              fullWidth
+              className="mt-2.5 w-full"
+              value={String(sanitizeRaceMaxRepairRounds(race.defaultMaxRepairRounds, DEFAULT_MAX_REPAIR_ROUNDS))}
+              options={RACE_MAX_REPAIR_OPTIONS.map((rounds) => ({
+                id: String(rounds),
+                label: t('raceRepairRoundOption', { n: rounds }),
+              }))}
+              onChange={(id) => commit({ race: { defaultMaxRepairRounds: Number(id) as RaceMaxRepairRounds } })}
+            />
+          </div>
         </SettingGroup>
       </Section>
 

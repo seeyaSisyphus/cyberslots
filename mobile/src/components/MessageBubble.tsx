@@ -624,6 +624,7 @@ function RaceResultDivider({
   const auditPassed = result ? result.auditPassed : (parsed?.auditPassed ?? true);
   const overridden = result ? (!!result.overridden || (result.delivered && !result.auditPassed)) : (parsed?.overridden ?? false);
   const delivered = result ? result.delivered : true;
+  const reopened = Boolean(result?.reopened && !delivered);
   // legacy 文本解析拿不到 raceId（正文里没有可靠标记），回看按钮只在结构化
   // result 携带 raceId 时出现 —— parsed 永远提供不了，不再引用它的死字段。
   const effectiveRaceId = result?.raceId;
@@ -652,14 +653,18 @@ function RaceResultDivider({
             ? 'bg-warn/10 text-warn'
             : delivered
               ? 'bg-ok/10 text-ok'
-              : 'bg-err/10 text-err'
+              : reopened
+                ? 'bg-warn/10 text-warn'
+                : 'bg-err/10 text-err'
         }`}
       >
         {overridden
           ? t('raceResultDeliveredOverride')
           : delivered
             ? t('raceResultDelivered')
-            : t('raceResultNotDelivered')}
+            : reopened
+              ? t('raceResultReopened')
+              : t('raceResultNotDelivered')}
       </span>
       {repairRound > 0 && (
         <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
@@ -767,6 +772,11 @@ function UserMessageBubble({
     }
     return splitTextByMarkers(msg.text, markers);
   }, [msg.text, msg.fileAttachments, msg.selections]);
+  // 直接发送的浏览器批注在 msg.text 为空或正文未嵌入 marker 时，独立展示批注胶囊并启用实体块排版。
+  const standaloneAnnRefs = useMemo(
+    () => (msg.selections ?? []).filter((s) => s.kind === 'annotation' && (!msg.text || !msg.text.includes(s.marker))),
+    [msg.selections, msg.text],
+  );
   // 超长提问折叠（桌面端同款）：默认限高约 10 行，确实溢出才显展开/收起。
   // 三态：unknown = 尚未实测（按「会溢出」限高渲染，且不显展开钮）。
   // 初值必须就是限高态：若先按全文撑开、等 effect 再收口，这条长提问所在的窗口
@@ -812,11 +822,12 @@ function UserMessageBubble({
     // 只有张数时也必须走「实体块」排版（等宽环带 + 8px 下边缘），
     // 否则纯文档占位会落到纯文本内边距上（契约 239/165 单一真源）。
     hasDocuments: hasDocumentBlock,
+    hasAnnotationCards: standaloneAnnRefs.length > 0,
   });
 
   return (
-    <div className="flex justify-end pt-3 pb-1">
-      <div className="max-w-[85%]">
+    <div className="flex flex-col items-end pt-3 pb-1">
+      <div className="min-w-0 max-w-[85%]">
         <div
           {...longPress}
           className={`min-w-0 select-none rounded-[22px] ${layout.bubblePaddingClass} text-[13.5px] leading-relaxed shadow-sm`}
@@ -874,6 +885,19 @@ function UserMessageBubble({
             ))}
           </div>
         )}
+        {standaloneAnnRefs.length > 0 && (
+          <div className={`flex flex-wrap gap-1.5 ${msg.text.trim() ? 'mb-2' : ''}`}>
+            {standaloneAnnRefs.map((selRef) => (
+              <SelRefChip
+                key={selRef.id}
+                selRef={selRef}
+                onOpen={onOpenSelection ? (r) => onOpenSelection(msg.id, r) : undefined}
+              />
+            ))}
+          </div>
+        )}
+        {!!msg.text && (
+        <>
         <div className="relative">
           <div
             ref={textRef}
@@ -917,9 +941,11 @@ function UserMessageBubble({
             {textExpanded ? t('collapse') : t('expand')}
           </button>
         )}
+        </>
+        )}
         </div>
-        <UserMessageFlagBadge sentAsGoal={msg.sentAsGoal} xagentDispatch={msg.xagentDispatch} />
       </div>
+      <UserMessageFlagBadge sentAsGoal={msg.sentAsGoal} xagentDispatch={msg.xagentDispatch} />
       <Lightbox
         srcs={previews ?? []}
         index={zoomIndex}
@@ -930,7 +956,7 @@ function UserMessageBubble({
         open={menuOpen}
         targetRect={targetRect}
         onClose={() => setMenuOpen(false)}
-        onCopy={() => onCopy?.(msg.text)}
+        onCopy={() => onCopy?.(msg.text || standaloneAnnRefs.map((r) => r.name).join('\n'))}
         onUndo={() => onUndo?.(msg.id, msg.text)}
         canUndo={canUndo}
         hideUndo={hideUndo}

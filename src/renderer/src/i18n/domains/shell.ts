@@ -281,6 +281,12 @@ export const zh = {
   wtManageCleanupHint: "将删除以下 {n} 个检出目录（只清理干净且无未合流提交的孤儿；其分支无未合入内容时一并删除，否则保留在源仓库）：",
   wtManageCleanupResult: "已删除 {removed} 个，跳过 {skipped} 个",
   wtManageDeleteFailed: "删除失败：{msg}",
+  raceDeleteAbortConfirm: "中止并删除",
+  raceHostDeleteConfirmTitle: "永久删除该会话？",
+  raceHostDeleteConfirmBody: "聊天记录和本地文件将从磁盘删除，删除后无法恢复。",
+  raceHostDeleteWarnActive: "⚠ 包含 {active} 场进行中的赛马，删除将中止赛马。",
+  raceHostDeleteWarnInterrupted: "⚠ 包含 {interrupted} 场未完成的赛马，删除将一并清理。",
+  raceHostDeleteWarnBoth: "⚠ 包含 {active} 场进行中和 {interrupted} 场未完成的赛马，删除将中止进行中的赛马并一并清理。",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -560,4 +566,10 @@ export const en: Record<keyof typeof zh, string> = {
   wtManageCleanupHint: "The following {n} checkout folder(s) will be deleted (only clean orphans with no unmerged commits; their branches are deleted too when nothing is unmerged, otherwise kept in the source repo):",
   wtManageCleanupResult: "Removed {removed}, skipped {skipped}",
   wtManageDeleteFailed: "Delete failed: {msg}",
+  raceDeleteAbortConfirm: "Abort & Delete",
+  raceHostDeleteConfirmTitle: "Permanently delete this session?",
+  raceHostDeleteConfirmBody: "Chat history and local files will be permanently deleted from disk and cannot be undone.",
+  raceHostDeleteWarnActive: "⚠ Includes {active} active race(s); deleting will abort them.",
+  raceHostDeleteWarnInterrupted: "⚠ Includes {interrupted} unfinished interrupted race(s) that will be cleaned up.",
+  raceHostDeleteWarnBoth: "⚠ Includes {active} active and {interrupted} unfinished interrupted race(s); deleting will abort active races and clean up all of them.",
 };

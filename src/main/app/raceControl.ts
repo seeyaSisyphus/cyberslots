@@ -7,17 +7,22 @@
 import type {
   RaceAdoptStrategy,
   RaceCreateRequest,
+  RaceFinalizeOptions,
   RaceGroup,
   RaceInterventionMode,
+  RaceReopenOptions,
   RaceRole,
   RaceRoleConfig,
   RaceSendSteeringOptions,
+  RaceSetPreJudgeModeOptions,
   RaceSteerableRole,
   RaceSteeringDelivery,
+  RaceUpdateRoleOptions,
 } from '@shared/race';
+import { RACE_ADOPT_STRATEGIES, RACE_PRE_JUDGE_MODES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { raceCommandAllowed, type RaceCommand } from '@shared/raceMachine';
 import type { RemoteRaceArtifactKind } from '@shared/remote';
-import type { EngineId, SteerCancelResult } from '@shared/types';
+import { normalizeEngineId, type EngineId, type SteerCancelResult } from '@shared/types';
 import { log } from '../log/logger';
 import type { RaceManager } from '../race/RaceManager';
 import { trustService } from '../trust/trustService';
@@ -35,6 +40,7 @@ export const RACE_ARTIFACT_KINDS: readonly RemoteRaceArtifactKind[] = [
   'finalPlan',
   'audit',
   'preJudgeDetail',
+  'contextSeed',
 ];
 
 export type RaceControlPort = Pick<
@@ -45,6 +51,8 @@ export type RaceControlPort = Pick<
   | 'adopt'
   | 'revise'
   | 'finalize'
+  | 'reopen'
+  | 'setPreJudgeMode'
   | 'resume'
   | 'overrideAudit'
   | 'updateRole'
@@ -86,9 +94,10 @@ export interface SteerRoleInput {
 }
 
 export function readRaceArtifactBody(
-  group: Pick<RaceGroup, 'finalPlan' | 'audit' | 'preJudgeRecommendation' | 'artifacts'>,
+  group: Pick<RaceGroup, 'finalPlan' | 'audit' | 'preJudgeRecommendation' | 'artifacts' | 'contextSeed'>,
   kind: RemoteRaceArtifactKind,
 ): string {
+  if (kind === 'contextSeed') return group.contextSeed ?? '';
   if (kind === 'finalPlan') return group.finalPlan ?? '';
   if (kind === 'audit') {
     const body = group.audit?.body ?? '';
@@ -145,6 +154,9 @@ export class RaceControlAppService {
       return race.create(req);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith('invalid_params')) {
+        throw new AppCodedError('invalid-params', msg);
+      }
       throw new AppCodedError('conflict', msg);
     }
   }
@@ -193,13 +205,103 @@ export class RaceControlAppService {
     race.revise(raceId, annotation);
   }
 
-  finalize(raceId: string, opts?: { checkAllowed?: boolean }): void {
+  finalize(raceId: string, opts?: RaceFinalizeOptions & { checkAllowed?: boolean }): void {
     const race = this.requireRace();
     if (opts?.checkAllowed) {
       const group = this.requireGroup(raceId);
       this.assertCommandAllowed(group, { type: 'finalize' });
     }
-    race.finalize(raceId);
+    const forward: RaceFinalizeOptions | undefined = opts?.forceConcurrentWrite ? { forceConcurrentWrite: true } : undefined;
+    try {
+      race.finalize(raceId, forward);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === 'race_cwd_write_conflict') {
+        throw new AppCodedError('conflict', msg);
+      }
+      if (opts?.checkAllowed) throw new AppCodedError('race-invalid-state', msg);
+      throw err;
+    }
+  }
+
+  reopen(raceId: string, opts?: RaceReopenOptions & { checkAllowed?: boolean }): void {
+    const race = this.requireRace();
+    if (opts?.checkAllowed) {
+      const group = this.requireGroup(raceId);
+      this.assertCommandAllowed(group, { type: 'reopen' });
+    }
+    const forward: RaceReopenOptions | undefined = opts
+      ? {
+          ...(opts.addRounds !== undefined ? { addRounds: opts.addRounds } : {}),
+          ...(opts.builderConfig ? { builderConfig: opts.builderConfig } : {}),
+          ...(opts.revertBuilderChanges ? { revertBuilderChanges: true } : {}),
+          ...(opts.forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
+        }
+      : undefined;
+    try {
+      race.reopen(raceId, forward);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === 'race_cwd_write_conflict') {
+        throw new AppCodedError('conflict', msg);
+      }
+      if (opts?.checkAllowed) throw new AppCodedError('race-invalid-state', msg);
+      throw err;
+    }
+  }
+
+  setPreJudgeMode(raceId: string, opts: RaceSetPreJudgeModeOptions & { checkAllowed?: boolean }): void {
+    const race = this.requireRace();
+    if (opts?.checkAllowed) {
+      const group = this.requireGroup(raceId);
+      this.assertCommandAllowed(group, { type: 'setPreJudgeMode' });
+    }
+    if (!opts || typeof opts.mode !== 'string' || !(RACE_PRE_JUDGE_MODES as readonly string[]).includes(opts.mode)) {
+      throw new AppCodedError('invalid-params', 'invalid_params: mode');
+    }
+    if (
+      opts.mode === 'designate' &&
+      (!opts.designateStrategy || !(RACE_ADOPT_STRATEGIES as readonly string[]).includes(opts.designateStrategy))
+    ) {
+      throw new AppCodedError('invalid-params', 'invalid_params: designateStrategy');
+    }
+    let preJudgeConfig: RaceRoleConfig | undefined;
+    if ((opts.mode === 'suggest' || opts.mode === 'auto') && opts.preJudgeConfig !== undefined) {
+      const raw = opts.preJudgeConfig;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new AppCodedError('invalid-params', 'invalid_params: preJudgeConfig');
+      }
+      const rawEngine = (raw as { engine?: unknown }).engine;
+      const engine = normalizeEngineId(typeof rawEngine === 'string' ? rawEngine.trim() : rawEngine);
+      if (!engine) {
+        throw new AppCodedError('invalid-params', 'invalid_params: preJudgeConfig.engine');
+      }
+      const modelId = typeof raw.modelId === 'string' ? raw.modelId.trim().slice(0, 200) : '';
+      const effort = typeof raw.effort === 'string' && raw.effort.trim() ? raw.effort.trim().slice(0, 64) : undefined;
+      const agentPreset = sanitizeRaceRoleAgentPreset(
+        'preJudge',
+        engine,
+        typeof raw.agentPreset === 'string' ? raw.agentPreset : undefined,
+      );
+      preJudgeConfig = {
+        engine,
+        modelId,
+        ...(effort ? { effort } : {}),
+        ...(agentPreset ? { agentPreset } : {}),
+      };
+    }
+    try {
+      race.setPreJudgeMode(raceId, {
+        mode: opts.mode,
+        ...(opts.designateStrategy ? { designateStrategy: opts.designateStrategy } : {}),
+        ...(opts.designateComment !== undefined ? { designateComment: opts.designateComment } : {}),
+        ...(preJudgeConfig ? { preJudgeConfig } : {}),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (opts.checkAllowed) throw new AppCodedError('race-invalid-state', msg);
+      throw err;
+    }
   }
 
   overrideAudit(raceId: string, opts?: { checkAllowed?: boolean }): void {
@@ -242,20 +344,32 @@ export class RaceControlAppService {
     return race.stopRole(raceId, role);
   }
 
-  updateRole(raceId: string, role: RaceRole, cfg: RaceRoleConfig, opts?: { checkAllowed?: boolean }): void {
+  updateRole(
+    raceId: string,
+    role: RaceRole,
+    cfg: RaceRoleConfig,
+    opts?: RaceUpdateRoleOptions & { checkAllowed?: boolean },
+  ): void {
     const race = this.requireRace();
+    const forward: RaceUpdateRoleOptions | undefined =
+      opts?.revertBuilderChanges || opts?.deferResume
+        ? {
+            ...(opts?.revertBuilderChanges ? { revertBuilderChanges: true } : {}),
+            ...(opts?.deferResume ? { deferResume: true } : {}),
+          }
+        : undefined;
     if (opts?.checkAllowed) {
       const group = this.requireGroup(raceId);
       this.assertCommandAllowed(group, { type: 'updateRole', role });
       try {
-        race.updateRole(group.id, role, cfg);
+        race.updateRole(group.id, role, cfg, forward);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         throw new AppCodedError('race-invalid-state', msg);
       }
       return;
     }
-    race.updateRole(raceId, role, cfg);
+    race.updateRole(raceId, role, cfg, forward);
   }
 
   acceptPreJudge(raceId: string, opts?: { checkAllowed?: boolean }): void {

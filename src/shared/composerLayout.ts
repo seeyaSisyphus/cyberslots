@@ -30,7 +30,6 @@ export type ComposerActionId =
   | 'goal'
   | 'files'
   | 'photos'
-  | 'voice'
   | 'expand';
 
 export type ComposerPlacement = 'inline' | 'menu' | 'auto';
@@ -39,25 +38,24 @@ export type ComposerSwarmKind = 'session-toggle' | 'slash-prefix';
 
 export const COMPOSER_PLATFORMS: readonly ComposerPlatform[] = ['desktop', 'mobile'];
 
-/** 全动作规范清单（全引擎通用动作在前，受限引擎动作在后）。 */
+/** 全动作规范清单（即出厂默认顺序：照片/文件/放大在前，模式与协作动作在后）。 */
 export const COMPOSER_ACTION_IDS: readonly ComposerActionId[] = [
-  'race',
-  'xagent',
-  'files',
   'photos',
-  'voice',
+  'files',
   'expand',
   'permission',
   'plan',
   'goal',
   'swarm',
   'tower',
+  'race',
+  'xagent',
 ];
 
-/** 单设备可用的动作集合兼出厂默认顺序：通用动作在前，特定引擎动作在后；photos / voice 仅移动。 */
+/** 单设备可用的动作集合兼出厂默认顺序：photos 仅移动；其余双端共享。 */
 export const COMPOSER_PLATFORM_ACTIONS: Readonly<Record<ComposerPlatform, readonly ComposerActionId[]>> = {
-  desktop: ['race', 'xagent', 'files', 'expand', 'permission', 'plan', 'goal', 'swarm', 'tower'],
-  mobile: ['race', 'xagent', 'files', 'photos', 'voice', 'expand', 'permission', 'plan', 'goal', 'swarm', 'tower'],
+  desktop: ['files', 'expand', 'permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent'],
+  mobile: ['photos', 'files', 'expand', 'permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent'],
 };
 
 /** 默认退避优先级（越靠前越晚收起；用户重排 `order` 时按用户顺序覆写）。 */
@@ -65,7 +63,13 @@ export const COMPOSER_ACTION_PRIORITY: readonly ComposerActionId[] = COMPOSER_AC
 
 export const COMPOSER_AUTO_PLACEMENT_ACTIONS: readonly ComposerActionId[] = ['expand'];
 
-export function composerPlacementOptions(action: ComposerActionId): readonly ComposerPlacement[] {
+export function composerPlacementOptions(
+  action: ComposerActionId,
+  platform: ComposerPlatform = 'desktop',
+): readonly ComposerPlacement[] {
+  if (platform === 'mobile') {
+    return COMPOSER_AUTO_PLACEMENT_ACTIONS.includes(action) ? ['auto', 'menu'] : ['menu'];
+  }
   return COMPOSER_AUTO_PLACEMENT_ACTIONS.includes(action) ? ['auto', 'inline', 'menu'] : ['inline', 'menu'];
 }
 
@@ -73,8 +77,6 @@ export const COMPOSER_DEFAULT_PLACEMENTS: Readonly<
   Record<ComposerPlatform, Readonly<Partial<Record<ComposerActionId, ComposerPlacement>>>>
 > = {
   desktop: {
-    race: 'inline',
-    xagent: 'inline',
     files: 'menu',
     expand: 'auto',
     permission: 'inline',
@@ -82,19 +84,20 @@ export const COMPOSER_DEFAULT_PLACEMENTS: Readonly<
     goal: 'inline',
     swarm: 'inline',
     tower: 'inline',
+    race: 'inline',
+    xagent: 'inline',
   },
   mobile: {
-    race: 'menu',
-    xagent: 'menu',
-    files: 'menu',
     photos: 'menu',
-    voice: 'inline',
+    files: 'menu',
     expand: 'auto',
     permission: 'menu',
     plan: 'menu',
     goal: 'menu',
     swarm: 'menu',
     tower: 'menu',
+    race: 'menu',
+    xagent: 'menu',
   },
 };
 
@@ -106,6 +109,15 @@ export const COMPOSER_BAR_HYSTERESIS_PX = 6;
 /** 设置页宽度预览的典型卡片宽（桌面 / 主流紧凑手机 375px 视口扣除左右边距）。 */
 export const DESKTOP_PREVIEW_CARD_WIDTH = 640;
 export const MOBILE_PREVIEW_CARD_WIDTH = 347;
+
+export type ComposerFixedMenuItemId = 'browser' | 'computer';
+
+/** `+` 菜单底部固定参考项（不可排序/不可移入底栏，顺序固定）。 */
+export const COMPOSER_FIXED_MENU_ITEMS: readonly ComposerFixedMenuItemId[] = ['browser', 'computer'];
+
+export function composerPreviewCardWidth(platform: ComposerPlatform): number {
+  return platform === 'mobile' ? MOBILE_PREVIEW_CARD_WIDTH : DESKTOP_PREVIEW_CARD_WIDTH;
+}
 
 export type ComposerActionPlacements = Partial<Record<ComposerActionId, ComposerPlacement | null>>;
 
@@ -140,6 +152,7 @@ export interface ComposerActionAvailabilityInput {
 
 export interface ComposerBarMetrics {
   baseFixedPx: number;
+  voiceSlotPx?: number;
   itemSlotPx: number;
   expandSlotPx: number;
   contextRingSlotPx: number;
@@ -161,6 +174,7 @@ export interface ComposerBarMetrics {
 /** 桌面既有像素口径（默认值保留，确保窄宽退避一致）。 */
 export const DESKTOP_COMPOSER_BAR_METRICS: Readonly<ComposerBarMetrics> = {
   baseFixedPx: 140,
+  voiceSlotPx: 0,
   itemSlotPx: 39,
   expandSlotPx: 38,
   contextRingSlotPx: 34,
@@ -179,6 +193,28 @@ export const DESKTOP_COMPOSER_BAR_METRICS: Readonly<ComposerBarMetrics> = {
   effortMinCardWidthPx: 285,
 };
 
+/** 移动端像素口径：触控圆钮 30px、内边距更窄，且内联语音按钮也参与宽度收纳。 */
+export const MOBILE_COMPOSER_BAR_METRICS: Readonly<ComposerBarMetrics> = {
+  baseFixedPx: 114,
+  voiceSlotPx: 30,
+  itemSlotPx: 30,
+  expandSlotPx: 30,
+  contextRingSlotPx: 24,
+  modelFallbackPx: 72,
+  modelPillPaddingPx: 16,
+  modelMinPx: 64,
+  modelMaxPx: 170,
+  effortSuffixPaddingPx: 15,
+  fullPillMinPx: 96,
+  fullPillMaxPx: 200,
+  activeReservedMaxPx: 130,
+  inactiveReservedMaxPx: 170,
+  ringModelFloorPx: 72,
+  ringMinCardWidthPx: 280,
+  effortReservedMaxPx: 184,
+  effortMinCardWidthPx: 280,
+};
+
 export interface ComposerBarLayoutInput {
   platform: ComposerPlatform;
   engine?: EngineId;
@@ -188,8 +224,10 @@ export interface ComposerBarLayoutInput {
   supported?: Readonly<Partial<Record<ComposerActionId, boolean>>>;
   active?: Readonly<Partial<Record<ComposerActionId, boolean>>>;
   /** 移动端「激活模式显示快捷图标」：缺省取 `resolveComposerMobileActiveShortcuts(layout)`（默认开启）。
-   *  仅 plan/goal/xagent 在 placement=menu 且 active 时可作为额外内联候选；菜单条目始终保留。 */
+   *  plan/goal/swarm/tower/race/xagent 在 placement=menu 且 active 时可作为额外内联快捷图标；菜单条目始终保留。 */
   mobileActiveShortcuts?: boolean;
+  /** 移动端语音开关开启时在发送钮左侧预留非配置型麦克风槽位。 */
+  hasVoice?: boolean;
   /** 长文内容触发的展开按钮（仅 expand=auto 时生效）。 */
   showCornerToggle?: boolean;
   modelLabel?: string;
@@ -215,8 +253,15 @@ export interface ComposerMenuActionsInput {
   hide?: Readonly<Partial<Record<ComposerActionId, boolean>>>;
 }
 
-/** 激活后可临时提升为内联快捷入口的动作（仅移动端；placement=menu 时菜单仍保留）。 */
-export const MOBILE_ACTIVE_SHORTCUT_ACTIONS: readonly ComposerActionId[] = ['plan', 'goal', 'xagent'];
+/** 激活后可临时提升为内联快捷入口的动作（仅移动端 Option B；placement=menu 时菜单仍保留）。 */
+export const MOBILE_ACTIVE_SHORTCUT_ACTIONS: readonly ComposerActionId[] = [
+  'plan',
+  'goal',
+  'swarm',
+  'tower',
+  'race',
+  'xagent',
+];
 
 const MOBILE_ACTIVE_SHORTCUT_SET: ReadonlySet<ComposerActionId> = new Set(MOBILE_ACTIVE_SHORTCUT_ACTIONS);
 
@@ -240,7 +285,6 @@ function actionMap<T>(value: T): Record<ComposerActionId, T> {
     goal: value,
     files: value,
     photos: value,
-    voice: value,
     expand: value,
   };
 }
@@ -257,8 +301,13 @@ function isPlacement(value: unknown): value is ComposerPlacement {
   return value === 'inline' || value === 'menu' || value === 'auto';
 }
 
-function isPlacementAllowedForAction(action: ComposerActionId, placement: ComposerPlacement): boolean {
-  return placement !== 'auto' || action === 'expand';
+export function isComposerPlacementAllowed(
+  platform: ComposerPlatform,
+  action: ComposerActionId,
+  placement: ComposerPlacement,
+): boolean {
+  if (!isComposerActionSupportedOnPlatform(platform, action)) return false;
+  return composerPlacementOptions(action, platform).includes(placement);
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -482,7 +531,7 @@ function sanitizePlacementsObject(
       if (forPatch) out[rawAction] = null;
       continue;
     }
-    if (!isPlacement(rawPlacement) || !isPlacementAllowedForAction(rawAction, rawPlacement)) continue;
+    if (!isPlacement(rawPlacement) || !isComposerPlacementAllowed(platform, rawAction, rawPlacement)) continue;
     out[rawAction] = rawPlacement;
   }
   return out;
@@ -666,7 +715,7 @@ export function mergeComposerLayout(
           delete nextPlacements[rawAction];
           continue;
         }
-        if (!isPlacement(rawPlacement) || !isPlacementAllowedForAction(rawAction, rawPlacement)) continue;
+        if (!isPlacement(rawPlacement) || !isComposerPlacementAllowed(platform, rawAction, rawPlacement)) continue;
         if (rawPlacement === getComposerDefaultPlacement(platform, rawAction)) {
           delete nextPlacements[rawAction];
         } else {
@@ -731,56 +780,143 @@ export function resolveComposerPlacement(
 
   const stored = layout?.[platform]?.placements?.[action];
   if (stored === 'inline' || stored === 'menu' || stored === 'auto') {
-    if (isPlacementAllowedForAction(action, stored)) return stored;
+    if (isComposerPlacementAllowed(platform, action, stored)) return stored;
   }
   return getComposerDefaultPlacement(platform, action);
 }
 
-/**
- * 生成「把 from 设备档案复制到 to」的增量补丁：
- * 1) 共有动作的位置：不同则覆盖，等于目标默认则写 null 清除；目标独有动作不改；
- * 2) 共有动作的相对顺序映射进目标序列（独有动作停在原地），等于出厂序则写 order: null。
- */
-export function buildComposerDeviceCopyPatch(
+export type ComposerWysiwygZone = 'menu' | 'inline';
+
+export interface ComposerWysiwygZones {
+  menu: ComposerActionId[];
+  inline: ComposerActionId[];
+}
+
+/** 按当前设备有效落位拆分「+ 菜单」与「输入框底栏」两组有序条目。 */
+export function resolveComposerWysiwygZones(
   layout: ComposerLayout | undefined,
-  from: ComposerPlatform,
-  to: ComposerPlatform,
-): ComposerLayoutPatch {
-  const source = sanitizeComposerLayout(layout);
-  const placements: ComposerActionPlacements = {};
-
-  for (const action of COMPOSER_PLATFORM_ACTIONS[to]) {
-    if (!isComposerActionSupportedOnPlatform(from, action)) continue;
-    const targetDefault = getComposerDefaultPlacement(to, action);
-    if (targetDefault === null) continue;
-    const sourcePlacement = resolveComposerPlacement(source, from, action);
-    placements[action] = sourcePlacement === targetDefault ? null : sourcePlacement;
+  platform: ComposerPlatform,
+): ComposerWysiwygZones {
+  const ordered = resolveComposerOrderedActions(layout, platform);
+  const menu: ComposerActionId[] = [];
+  const inline: ComposerActionId[] = [];
+  for (const action of ordered) {
+    const placement = resolveComposerPlacement(layout, platform, action);
+    if (placement === 'inline') inline.push(action);
+    else if (placement !== null) menu.push(action);
   }
+  return { menu, inline };
+}
 
-  const fromOrder = resolveComposerOrderedActions(source, from);
-  const toOrder = resolveComposerOrderedActions(source, to);
-  const sharedPositions: number[] = [];
-  const sharedItems: ComposerActionId[] = [];
-  for (let i = 0; i < toOrder.length; i++) {
-    const action = toOrder[i]!;
-    if (isComposerActionSupportedOnPlatform(from, action)) {
-      sharedPositions.push(i);
-      sharedItems.push(action);
+/**
+ * 根据光标相对目标元素中线的先后方位（`before` / `after`）换算传给 `buildComposerWysiwygDropPatch` 的 `targetIndex`。
+ * 同区向前/向后拖放统一按「插在目标前 / 后」结算，避免索引偏移反转。
+ */
+export function resolveComposerWysiwygDropIndex(input: {
+  zoneItems: readonly ComposerActionId[];
+  dragging: ComposerActionId;
+  hoverAction: ComposerActionId;
+  edge: 'before' | 'after';
+}): number | null {
+  if (input.dragging === input.hoverAction) return null;
+  const hoverIdx = input.zoneItems.indexOf(input.hoverAction);
+  if (hoverIdx < 0) return null;
+  const rawInsert = input.edge === 'after' ? hoverIdx + 1 : hoverIdx;
+  const fromIdx = input.zoneItems.indexOf(input.dragging);
+  return fromIdx >= 0 && fromIdx < rawInsert ? rawInsert - 1 : rawInsert;
+}
+
+/**
+ * 快捷按钮在 `+ 菜单` 与 `输入框底栏` 间切换位置（保持既有 `order` 不变，只更新 `placements`）。
+ */
+export function buildComposerZoneTogglePatch(
+  layout: ComposerLayout | undefined,
+  platform: ComposerPlatform,
+  action: ComposerActionId,
+  targetZone: ComposerWysiwygZone,
+): ComposerLayoutPatch | null {
+  if (!isComposerActionSupportedOnPlatform(platform, action)) return null;
+  const options = composerPlacementOptions(action, platform);
+  const nextPlacement: ComposerPlacement =
+    targetZone === 'inline'
+      ? 'inline'
+      : options.includes('auto')
+        ? 'auto'
+        : 'menu';
+  if (!isComposerPlacementAllowed(platform, action, nextPlacement)) return null;
+
+  const currentPlacement = resolveComposerPlacement(layout, platform, action);
+  if (currentPlacement === nextPlacement) return null;
+
+  const def = getComposerDefaultPlacement(platform, action);
+  return { [platform]: { placements: { [action]: nextPlacement === def ? null : nextPlacement } } };
+}
+
+/**
+ * 计算 WYSIWYG 拖拽 / 跨区或区内移位后的最小稀疏补丁：
+ * - `desktop` 支持在 `menu` 与 `inline` 内排序及跨区拖放（`expand` 拖入底栏设为 `inline`，拖回 `+` 菜单恢复 `auto`）；
+ * - `mobile` 仅允许在 `menu` 内重排（Option B 禁止将动作常驻放到输入框底栏）。
+ */
+export function buildComposerWysiwygDropPatch(input: {
+  layout: ComposerLayout | undefined;
+  platform: ComposerPlatform;
+  action: ComposerActionId;
+  targetZone: ComposerWysiwygZone;
+  targetIndex?: number;
+}): ComposerLayoutPatch | null {
+  const { layout, platform, action, targetZone } = input;
+  if (!isComposerActionSupportedOnPlatform(platform, action)) return null;
+  if (platform === 'mobile' && targetZone !== 'menu') return null;
+
+  const currentPlacement = resolveComposerPlacement(layout, platform, action);
+  if (!currentPlacement) return null;
+
+  const zones = resolveComposerWysiwygZones(layout, platform);
+  const currentZone: ComposerWysiwygZone = currentPlacement === 'inline' ? 'inline' : 'menu';
+  const targetList = zones[targetZone].filter((id) => id !== action);
+  const insertAt = clamp(input.targetIndex ?? targetList.length, 0, targetList.length);
+  // 同区落回自身原位：不得因跨区元素穿插而静默改写全局 order。
+  if (currentZone === targetZone && zones[targetZone].indexOf(action) === insertAt) {
+    return null;
+  }
+  const anchorAction = targetList[insertAt];
+
+  const orderedWithout = resolveComposerOrderedActions(layout, platform).filter((id) => id !== action);
+  let globalIndex = orderedWithout.length;
+  if (anchorAction) {
+    const idx = orderedWithout.indexOf(anchorAction);
+    if (idx >= 0) globalIndex = idx;
+  } else if (targetList.length > 0) {
+    const prevInZone = targetList[targetList.length - 1]!;
+    const idx = orderedWithout.indexOf(prevInZone);
+    if (idx >= 0) globalIndex = idx + 1;
+  }
+  const nextOrder = [...orderedWithout];
+  nextOrder.splice(globalIndex, 0, action);
+
+  let nextPlacement: ComposerPlacement = currentPlacement;
+  if (platform === 'desktop') {
+    if (targetZone === 'inline') {
+      nextPlacement = 'inline';
+    } else if (currentPlacement === 'inline') {
+      nextPlacement = composerPlacementOptions(action, platform).includes('auto') ? 'auto' : 'menu';
     }
   }
-  const fromIdx = new Map(fromOrder.map((id, idx) => [id, idx]));
-  sharedItems.sort((a, b) => (fromIdx.get(a) ?? 0) - (fromIdx.get(b) ?? 0));
 
-  const nextOrder = [...toOrder];
-  for (let k = 0; k < sharedPositions.length; k++) {
-    nextOrder[sharedPositions[k]!] = sharedItems[k]!;
+  const prevOrder = resolveComposerOrderedActions(layout, platform);
+  const orderChanged = !arraysEqual(nextOrder, prevOrder);
+  const placementChanged = nextPlacement !== currentPlacement;
+  if (!orderChanged && !placementChanged) return null;
+
+  const devicePatch: ComposerDeviceLayoutPatch = {};
+  if (placementChanged) {
+    const def = getComposerDefaultPlacement(platform, action);
+    devicePatch.placements = { [action]: nextPlacement === def ? null : nextPlacement };
   }
-
-  const devicePatch: ComposerDeviceLayoutPatch = {
-    placements,
-    order: arraysEqual(nextOrder, COMPOSER_PLATFORM_ACTIONS[to]) ? null : nextOrder,
-  };
-  return { [to]: devicePatch };
+  if (orderChanged) {
+    devicePatch.order = arraysEqual(nextOrder, COMPOSER_PLATFORM_ACTIONS[platform]) ? null : nextOrder;
+  }
+  return { [platform]: devicePatch };
 }
 
 /** 估算 13px font-medium UI 文本的像素宽度（区分 CJK 全角、窄标点与常规拉丁字符）。 */
@@ -818,7 +954,9 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     prev = null,
   } = input;
 
-  const metrics: ComposerBarMetrics = { ...DESKTOP_COMPOSER_BAR_METRICS, ...metricOverrides };
+  const defaultMetrics =
+    platform === 'mobile' ? MOBILE_COMPOSER_BAR_METRICS : DESKTOP_COMPOSER_BAR_METRICS;
+  const metrics: ComposerBarMetrics = { ...defaultMetrics, ...metricOverrides };
   const availability = resolveComposerActionAvailability({ platform, supported });
   const orderedActions = resolveComposerOrderedActions(layout, platform);
   const orderIndex = new Map<ComposerActionId, number>(orderedActions.map((id, i) => [id, i]));
@@ -865,6 +1003,7 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     return (orderIndex.get(a) ?? 0) - (orderIndex.get(b) ?? 0);
   });
 
+  const voiceSlotPx = input.hasVoice ? (metrics.voiceSlotPx ?? 0) : 0;
   const fixedExpandSlotPx = expandAutoInline ? metrics.expandSlotPx : 0;
   const ringSlotPx = hasContextRing ? metrics.contextRingSlotPx : 0;
   let keptSlotPx = 0;
@@ -878,6 +1017,7 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     const hysteresis = prev?.hide[action] === true ? COMPOSER_BAR_HYSTERESIS_PX : 0;
     const requiredWidth =
       metrics.baseFixedPx +
+      voiceSlotPx +
       fixedExpandSlotPx +
       keptSlotPx +
       slotPx +
@@ -893,7 +1033,7 @@ export function resolveComposerBarLayout(input: ComposerBarLayoutInput): Compose
     }
   }
 
-  const rightAvailPx = cardWidth - metrics.baseFixedPx - fixedExpandSlotPx - keptSlotPx;
+  const rightAvailPx = cardWidth - metrics.baseFixedPx - voiceSlotPx - fixedExpandSlotPx - keptSlotPx;
 
   const ringWasHidden = prev?.hideContextRing ?? false;
   const ringHysteresis = ringWasHidden ? COMPOSER_BAR_HYSTERESIS_PX : 0;

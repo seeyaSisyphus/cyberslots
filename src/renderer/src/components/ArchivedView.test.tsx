@@ -14,6 +14,8 @@ import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vite
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { useRaceStore } from '../store/raceStore';
+import { makeTestRaceViewModel } from '../../../../test/raceViewModelFixture';
 import ArchivedView from './ArchivedView';
 
 const roots: Root[] = [];
@@ -110,6 +112,7 @@ afterEach(async () => {
   }
   document.body.innerHTML = '';
   useChatStore.setState({ sessions: [], archivedOpen: false, activeSessionId: null, searchHighlight: null });
+  useRaceStore.setState({ races: {}, activeRaceId: null });
   vi.useRealTimers();
 });
 
@@ -946,5 +949,53 @@ describe('ArchivedView', () => {
     });
     expect(document.body.textContent).toContain('已选 0 项');
     expect(useChatStore.getState().activeSessionId).toBeNull();
+  });
+
+  it('deletes host sessions with active/undelivered races: shows text-warn cascade notice and abort label', async () => {
+    const activeRace = makeTestRaceViewModel({
+      id: 'race-arch-active',
+      parentSessionId: 's-1',
+      stage: 'planning',
+      roles: { racerA: { engine: 'codex' }, racerB: { engine: 'kimi' } },
+      sessions: { racerA: 'sa', racerB: 'sb' },
+    });
+    const haltedRace = makeTestRaceViewModel({
+      id: 'race-arch-halted',
+      parentSessionId: 's-1',
+      stage: 'building',
+      interrupted: true,
+      roles: { racerA: { engine: 'codex' }, racerB: { engine: 'kimi' } },
+      sessions: { racerA: 'sa-h', racerB: 'sb-h', builder: 'sbld-h' },
+    });
+    const undeliveredRace = makeTestRaceViewModel(
+      {
+        id: 'race-arch-undeliv',
+        parentSessionId: 's-2',
+        stage: 'done',
+        outcome: 'undelivered',
+        delivered: false,
+        roles: { racerA: { engine: 'codex' }, racerB: { engine: 'kimi' } },
+        sessions: { racerA: 'sa2', racerB: 'sb2' },
+      },
+      { outcomeKind: 'undelivered', needsAttention: true },
+    );
+    useRaceStore.setState({
+      races: {
+        [activeRace.id]: activeRace,
+        [haltedRace.id]: haltedRace,
+        [undeliveredRace.id]: undeliveredRace,
+      },
+    });
+
+    await mount(<ArchivedView />);
+
+    const clearAllBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes('清空全部'),
+    )!;
+    await act(async () => {
+      clearAllBtn.click();
+    });
+    expect(document.body.textContent).toContain('包含 1 场进行中和 2 场未完成的赛马');
+    expect(document.body.textContent).toContain('中止并删除');
   });
 });

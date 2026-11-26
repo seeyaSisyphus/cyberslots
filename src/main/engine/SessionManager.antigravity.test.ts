@@ -110,6 +110,10 @@ function fakeMeta(id: string): SessionMeta {
 
 describe('SessionManager · Antigravity 账号交接', () => {
   it('真实失败 + 同 HOME /usage → 新 conversationId + 原会话续跑，且不碰后续账号', async () => {
+    writeFileSync(
+      join(state.dir, 'antigravity', 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      JSON.stringify({ id_token_email: 'slot2@example.com' }),
+    );
     manager = managerWithSettings();
     const pool = antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath: join(state.dir, 'usage.cjs'), isolatedCredentialsSupported: true });
     pool.setActiveSlot(1);
@@ -160,7 +164,11 @@ describe('SessionManager · Antigravity 账号交接', () => {
     expect(secondPrompt.mock.calls[0]?.[0]).toContain('继续完成这个任务');
     expect(manager.getMessages(id).filter((message) => message.kind === 'user' && message.text === '继续完成这个任务')).toHaveLength(1);
     await vi.waitFor(() => {
-      expect(manager!.getMessages(id).some((message) => message.kind === 'system' && message.text.includes('账号 2'))).toBe(true);
+      expect(
+        manager!
+          .getMessages(id)
+          .some((message) => message.kind === 'system' && message.text.includes('#2 (slot2@example.com)')),
+      ).toBe(true);
     });
     const delivered = secondPrompt.mock.calls[0]?.[0] ?? '';
     expect(delivered.match(/继续完成这个任务/g)).toHaveLength(1);
@@ -643,6 +651,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     });
     await expect(manager.switchAntigravityAccount(id, 4)).rejects.toThrow(/Pro/);
 
+    writeFileSync(
+      join(state.dir, 'antigravity', 'accounts', 'slot-3', 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      JSON.stringify({ id_token_email: 'slot3@example.com' }),
+    );
     // 4. 切到健康 Pro 槽 3：停掉旧 idle adapter、播入本地种子、推 session.meta 与系统通知，但不动全局 activeSlot
     const updated = await manager.switchAntigravityAccount(id, 3);
     expect(updated.antigravityAccountSlot).toBe(3);
@@ -654,7 +666,9 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     sessionManagerSeam(manager).flushBatch();
     expect(localEvents.some((e) => e.type === 'session.status' && e.status === 'closed')).toBe(false);
     expect(forwardedEvents.some((e) => e.type === 'session.meta' && e.patch.antigravityAccountSlot === 3)).toBe(true);
-    expect(manager.getMessages(id).some((m) => m.kind === 'system' && m.text.includes('3'))).toBe(true);
+    expect(
+      manager.getMessages(id).some((m) => m.kind === 'system' && m.text.includes('#3 (slot3@example.com)')),
+    ).toBe(true);
   }, 60_000);
 
   it('手动切号期间并发 prompt 与排队消息互斥等待；完成后唤醒队列且系统通知失败不回滚已提交槽位', async () => {
@@ -903,8 +917,8 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     const systemTexts = manager.getMessages(id)
       .filter((m): m is Extract<typeof m, { kind: 'system' }> => m.kind === 'system')
       .map((m) => m.text);
-    expect(systemTexts.some((t) => t.includes('账号 1 的模型 claude-opus-5-5 不可用'))).toBe(true);
-    expect(systemTexts.some((t) => t.includes('账号 2 的模型 claude-opus-5-5 不可用'))).toBe(true);
+    expect(systemTexts.some((t) => /#1(?: \([^)]+\))? 的模型 claude-opus-5-5 不可用/.test(t))).toBe(true);
+    expect(systemTexts.some((t) => /#2(?: \([^)]+\))? 的模型 claude-opus-5-5 不可用/.test(t))).toBe(true);
     expect(systemTexts.some((t) => t.includes('gemini-4-carbon 不可用') || t.includes('gemini-4-argon 不可用'))).toBe(false);
     expect(seenModelsUpdates).toEqual(['claude-opus-5-5']);
   }, 60_000);
@@ -1295,7 +1309,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     expect(pool.activeSlot).toBe(1);
     expect(readFileSync(join(state.dir, 'usage-home.jsonl'), 'utf8').trim()).toBe('');
     expect(
-      manager.getMessages(id).some((m) => m.kind === 'system' && m.text.includes('账号 1') && m.text.includes('账号 2') && m.text.includes('仍在额度冷却中')),
+      manager.getMessages(id).some((m) => m.kind === 'system' && m.text.includes('#1') && m.text.includes('#2') && m.text.includes('仍在额度冷却中')),
     ).toBe(true);
   }, 60_000);
 

@@ -131,9 +131,31 @@ describe('UserMessageFlagBadgeView & QueueFlagBadgeView', () => {
     const wrap = both.firstElementChild as HTMLElement;
     expect(wrap.className).toContain('justify-end');
     expect(wrap.className).toContain('mt-1');
+    expect(wrap.className).toContain('flex-nowrap');
+    expect(wrap.className).not.toContain('flex-wrap');
     expect(both.textContent).toContain('Sent as goal');
     expect(both.textContent).toContain('Cross-engine · Claude');
     expect(both.querySelectorAll('svg')).toHaveLength(2);
+
+    const xagentText = [...wrap.querySelectorAll('span')].find((el) => el.textContent === 'Cross-engine · Claude' && !el.querySelector('svg'));
+    expect(xagentText).toBeTruthy();
+    expect(xagentText!.className).toContain('truncate');
+    expect(xagentText!.className).toContain('whitespace-nowrap');
+    expect(xagentText!.className).toContain('min-w-0');
+
+    const goalItem = [...wrap.querySelectorAll('span')].find((el) => el.textContent === 'Sent as goal' && el.querySelector('svg'));
+    expect(goalItem?.className).toContain('whitespace-nowrap');
+    expect(goalItem?.className).toContain('shrink-0');
+
+    const wrapped = await mount(
+      <UserMessageFlagBadgeView
+        xagentLabel="Cross-engine · Antigravity (gemini-4-hydrogen · xhigh)"
+        wrapXAgentLabel={(node, label) => (
+          <span data-wrapped-label={label}>{node}</span>
+        )}
+      />,
+    );
+    expect(wrapped.querySelector('[data-wrapped-label="Cross-engine · Antigravity (gemini-4-hydrogen · xhigh)"]')).toBeTruthy();
   });
 
   it('renders QueueFlagBadgeView for Goal and multi-target XAgent counts', async () => {

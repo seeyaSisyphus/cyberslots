@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrowserWindow, WebContentsView } from 'electron';
 import type {
-  WebConsoleEntry, WebDomPickResult, WebNetworkEntry, WebRecordingEvidence, WebRecordingNetDetails,
+  WebAnnotation, WebConsoleEntry, WebDomPickResult, WebNetworkEntry, WebRecordingEvidence, WebRecordingNetDetails,
   WebRecordingSignal, WebRecordingStep, WebTabOwner, WebTrustedCert, WebUrlOwnership, WebViewState,
   WebViewportPreset,
 } from '../../shared/webBrowser';
@@ -230,6 +230,8 @@ export interface WebGroup {
   popupGuests: Set<BrowserWindow>;
   /** 网页权限记忆决策（键：`perm:<name>`；openExternal 为 `ext:<scheme>`）：纯内存，组销毁即失效 = 「本对话内」。 */
   permDecisions: Map<string, 'allow' | 'deny'>;
+  /** 会话级待发送批注清单（SSOT；切 tab / 导航 / 按 Esc 退出批注模式均保留）。 */
+  annotations?: WebAnnotation[];
 }
 
 /** Page.getFrameTree 平铺用 frame 节点。 */

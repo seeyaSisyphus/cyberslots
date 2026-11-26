@@ -1158,7 +1158,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "certified"
     },
     {
@@ -1233,7 +1233,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -1302,6 +1302,114 @@
         "gitHead": "5765a47ef20e103f62f3dfeb61e644140c7baaef",
         "dirty": true,
         "filesSha256": "01b8230abc6c2ac74394adcdaa0214176329a4d7ee619e0834e2214750d01bb3"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.5.18",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "6bebe631b6f76495457b92038d9796927185f76e056370e4db778e13f66595b7",
+      "recordedAt": "2026-11-26T10:02:43.665Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: 1.5.17→1.5.18 12场景(approval, background, basic-turn, cancel, edit, plan, question, question-multi, resume, shell, shell-error, subagent)wire结构差异为0且census无新增/未分类帧、candidate-eval全部drive=ok；staging expected差异仅源于：(1)会前config_option_update(models/thinking/modes.update)、available_commands_update(commands.update)、usage_update与session.meta到达异步顺序及question-multi尾帧usage_update与text.delta顺序波动；(2)question场景tool_call直接以pending开卡并直接completed收卡致events由37减为35，ask_user/tool_call/text/turn_end消息无变化；(3)各场景usage.used数值及resume/shell/shell-error/subagent文本分片<text:length>波动。12场景eventTypes、messages与remoteMessages卡片种类与终态完全一致，无用户可见退化"
+      ],
+      "revision": {
+        "gitHead": "5a39afead08aa40d6aaf516c33882ac2a7fb2274",
+        "dirty": true,
+        "filesSha256": "84d6f903f04a9455a81f2927ff63ae553e4bfb4f851c174581c34dbb2b632a64"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "omp",
+      "version": "19.2.1",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "42a2906f038efc77bd17ac4cd91dcca4d4829aafa5af7c21e36054246dffbe6c",
+      "recordedAt": "2026-11-26T10:03:26.243Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 终审 omp 19.1.1→19.2.1：protocol:diff 结构面仅 tools/details 内迁（7 处生命周期入参结构同源、$defs/required/properties 零删减），14 场景探针录制（deepseek/deepseek-flash，engineVersionSource=probe）真实适配器回放 14/14 drive=ok 且 unclassifiedFrames 为空。全量 14 场景（approval、background、basic-turn、cancel、compact、edit、question、question-choice-free-text、question-multi、resume、shell、shell-error、steer、subagent）的 in:rpc:response 系统性差异仅两点：(1) $.data.dumpTools[].parameters.properties.tasks.items.properties.tools（4 路径）移除，因上游 v19.2.1 eval/settings.ts 将 eval.tools.enabled 默认值由 true 改为 false，本端零消费 dumpTools；(2) $.data.models[].omitMaxOutputTokens（boolean）纯加性新增，本端零消费。场景局部差异：(3) question 的 out:rpc:extension_ui_response $.data.focus→$.data.fruit 来自模型自撰 HTML form 字段名，适配器原样透传；(4) subagent 的 in:rpc:subagent_progress 新增 $.payload.progress.streaming{,.kind}（进度快照瞬时流式状态）与 in:rpc:tool_execution_update 新增 $.partialResult.details.jobs[].startedAtMs（wait 计时起点元数据），extractOmpDetailsJobs 安全忽略未知键；(5) steer 的 steerTrace 3→4 源于 v19.2.1 队列状态保留至入转录，in:rpc:queue_update 在 turn_end 后保留 steeringCount=1/liveSteered=1 直至 user message_start 后清零，本端 OmpRuntimeSync 仅记计数日志且 OmpTurnLifecycle 锚定 message_start/turn_end 触发 notifySteerBoundary，steer 回放无语义回归。 (basic-turn:5, edit:5, question:7, question-multi:5, cancel:5, approval:5, shell:5, shell-error:5, subagent:8, background:5, compact:5, question-choice-free-text:5, resume:5, steer:8)",
+        "accepted-review: Class-C 语义终审 omp 19.1.1→19.2.1：14 场景真实 OmpAdapter 回放全部 drive=ok、运行期不变量 0 违例，Staging expected.json diff 显示 9 个 VALUE_ONLY（approval、basic-turn、cancel、compact、edit、question-choice-free-text、question-multi、resume、steer，仅 token/delta 计数、脱敏长度及 contextUsed 浮动）与 5 个 SEMANTIC_CHANGED（background、question、shell、shell-error、subagent）：background（messages 8→9）与 shell-error（5→6）因模型本回合多输出一段 thinking 块，shell（6→5）与 question（6→5）因模型省略 post-tool thinking 块（question 另由 fruit/apple 替换 focus/race 字段选项值），subagent（tool.upsert 29→32，transcript 1→2 含 think+text，transcriptIds EchoSubagentOk→ReplyFixedString，wait 位置移至 post-wait thinking 前）源于子代理步骤与思考块开关抖动；上述差异均属契约 598 非不变量时序/模型文本选择，ask/approval/tool_call/subagent/wait/turn_end 等核心卡片齐全无错位，S1b 核查上游 v19.1.1→v19.2.1 确认 24 项未支持/降级能力均无机制解锁，按观察期（probation）晋级开启 FlightRecorder 护航。"
+      ],
+      "revision": {
+        "gitHead": "5a39afead08aa40d6aaf516c33882ac2a7fb2274",
+        "dirty": true,
+        "filesSha256": "7631b1dbb19895bfb7d300e77dc567b4b34a69155c001b86ab60b13d2a302d3b"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "kimi",
+      "version": "2.8.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "8c97af06c8be85174aa32779281cfc4b49f413a9a74e9a21d7cab9b0144da39a",
+      "recordedAt": "2026-11-26T10:00:10.543Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: kimi 2.7.3 -> 2.8.0 wire 变更经 14 个正式场景逐条核对（census 无新增与未分类帧）：全 14 场景（approval/background/basic-turn/cancel/compact/edit/plan/question/question-multi/resume/shell/shell-error/steer/subagent）in:ws:session 新增 $.session.workspace_root 与 $.session.environment_id，in:ws:turn.ended 新增 $.turn.continuation，resume 另在 in:ws:turns 新增 $.turns[].continuation，均属纯增量元数据且与既有字段共存；approval（改用 Bash 重定向写 /var/tmp/wire-approval-probe-kimi.txt 触发审批）在 run1 省略可选 $.request.tool_input_display.description 与 $.item.input.description/$.item.display.description（$.set.* 同理），方差 5 < 结构 8 且 expected 为 VALUE_ONLY；shell 与 shell-error 因 2.8.0 新增 BashReadOnlyApprovePermissionPolicyService 在 Always Ask 下自动放行 echo/cat 等只读 Bash 命令而不再发 in:ws:interaction(approval) 及 $.item.interaction_id/$.set.interaction_id（shell-error 另含模型可选 input.description/display.description +4），adapter 与 kimi.replay.test.ts 已支持只读 Bash 免审批路径，全 14 场景回放 drive=ok。 (basic-turn:3, edit:3, question:3, question-multi:3, cancel:3, approval:8, shell:27, shell-error:31, subagent:3, plan:3, resume:4, compact:3, background:3, steer:3)",
+        "accepted-review: 已逐条核对 kimi 2.8.0 全 14 场景 staging expectedDiff（14/14 drive=ok、0 unclassifiedFrames、0 INCONCLUSIVE；并修复 KimiKapAdapter prompt/skill finally 在续跑已收尾时重复发射 idle 的竞态）：CLEAN（cancel）；VALUE_ONLY（approval/basic-turn/compact/plan/resume/steer，仅 _mergedLength/usage/contextUsed/turns 与会话 id 波动）；SEMANTIC_CHANGED 分两类——① shell/shell-error 因 2.8.0 BashReadOnlyApprovePermissionPolicyService 自动放行只读 echo/cat，不再产生 POST /interactions 与 permission.request/permission.resolved（kimi.replay.test.ts 已兼容 0 审批直放路径，非只读写命令如 approval 仍正常触发审批）；② background/edit/subagent/question/question-multi 仅模型 thinking.delta 出现次序波动或 question 选项数由 3 变为 4（opt_0_2 + skip），所有关键不变量（回合起收、stopReason、工具卡状态、后台任务账本、提问/子代理收口）完整保持。"
+      ],
+      "revision": {
+        "gitHead": "5a39afead08aa40d6aaf516c33882ac2a7fb2274",
+        "dirty": true,
+        "filesSha256": "c7a529cb5f3f3ab2f17d41ea371b2432e9a2b47553b6dfe57fb09b010342aa2f"
       },
       "rollbackCompatible": false,
       "wireCompatible": false,

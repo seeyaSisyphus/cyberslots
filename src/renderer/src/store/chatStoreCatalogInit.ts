@@ -41,6 +41,7 @@ let browserUnsubscribe: (() => void) | undefined;
 let computerUnsubscribe: (() => void) | undefined;
 let webEventUnsubscribe: (() => void) | undefined;
 let webAnnotationUnsubscribe: (() => void) | undefined;
+let webAnnotationsSyncUnsubscribe: (() => void) | undefined;
 let webRecordingUnsubscribe: (() => void) | undefined;
 let webShortcutUnsubscribe: (() => void) | undefined;
 let webDownloadUnsubscribe: (() => void) | undefined;
@@ -463,13 +464,24 @@ export function createChatCatalogInitActions(
               rightPanels = { ...rightPanels, [state.sessionId]: { ...panel, open: true } };
             }
           }
-          return { webViews: { ...s.webViews, [state.sessionId]: state }, rightPanels };
+          const clearAnns = state.status === 'off' && (s.webAnnotations[state.sessionId]?.length ?? 0) > 0;
+          return {
+            webViews: { ...s.webViews, [state.sessionId]: state },
+            rightPanels,
+            ...(clearAnns ? { webAnnotations: { ...s.webAnnotations, [state.sessionId]: [] } } : {}),
+          };
         });
       });
       webAnnotationUnsubscribe?.();
       webAnnotationUnsubscribe = window.cyberslots.onWebAnnotation((evt) => {
         get().onWebAnnotationEvent(evt);
       });
+      webAnnotationsSyncUnsubscribe?.();
+      webAnnotationsSyncUnsubscribe = typeof window.cyberslots.onWebAnnotationsSync === 'function'
+        ? window.cyberslots.onWebAnnotationsSync((evt) => {
+            get().syncWebAnnotations(evt.sessionId, evt.items);
+          })
+        : undefined;
       webRecordingUnsubscribe?.();
       webRecordingUnsubscribe = window.cyberslots.onWebRecordingEvent((evt) => {
         // 录制步骤**归属各自 tab**（主进程按活动 tab 持有清单）：切走瞬间的收口步
@@ -489,6 +501,27 @@ export function createChatCatalogInitActions(
       });
       webShortcutUnsubscribe?.();
       webShortcutUnsubscribe = window.cyberslots.onWebShortcut((e) => {
+        if (e.key === 'annotate-send-all') {
+          void get().sendWebAnnotations(e.sessionId);
+          return;
+        }
+        if (e.key === 'annotate-list') {
+          if (get().activeSessionId !== e.sessionId) {
+            get().closeNavigationOverlays();
+            get().selectSession(e.sessionId, { restoreRace: false });
+          }
+          set((s) => ({
+            rightPanels: {
+              ...s.rightPanels,
+              [e.sessionId]: {
+                ...(s.rightPanels[e.sessionId] ?? { open: false, activeTab: 'files' as const }),
+                open: true,
+                activeTab: 'web',
+              },
+            },
+          }));
+          return;
+        }
         // 「发送报错给 Agent」：与调试/下载同款分工——复核层只住主窗「网页」面板，
         // 弹出态面板可能未挂载，故登记请求并展开面板，由面板消费后弹出复核层。
         if (e.key === 'weberrorreport') {

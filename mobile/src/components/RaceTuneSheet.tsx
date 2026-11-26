@@ -14,17 +14,37 @@ import { useEffect, useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 
 import { useT } from '../i18n';
-import type { RaceRole } from '@shared/race';
 import {
+  DEFAULT_REOPEN_ADD_ROUNDS,
+  clampReopenRounds,
+  type RaceAdoptStrategy,
+  type RacePreJudgeMode,
+  type RaceRole,
+} from '@shared/race';
+import { preJudgeModeHasRole } from '@shared/raceSpec';
+import {
+  resolveRaceSurfaceActions,
   resolveTuneDialogRolePhase,
   resolveTuneDialogRoles,
   type RaceViewModel,
 } from '@shared/raceViewModel';
+import {
+  availableDesignateStrategies,
+  orderRolesForBatchSave,
+  resolveBuilderSwapRollbackState,
+  type BuilderHandoverMode,
+} from '@shared/raceM3Ui';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
 import { BrandHero } from './BrandHero';
 import { BrandSpinner } from './BrandSpinner';
+import {
+  MobileBuilderHandoverBar,
+  MobileCwdConflictNotice,
+  MobileMidRacePreJudgeBar,
+  MobileReopenRoundStepper,
+} from './RaceM3Controls';
 import {
   RACE_ROLE_LABEL_KEYS,
   RaceRoleConfigList,
@@ -62,6 +82,7 @@ export default function RaceTuneSheet({
   onClose,
   focusRole,
   overall = false,
+  reopenRounds: initialReopenRounds,
 }: {
   race: RaceViewModel<string>;
   open: boolean;
@@ -70,16 +91,14 @@ export default function RaceTuneSheet({
   focusRole?: RaceRole;
   /** 顶栏总控档：列全部角色（可提前配置后续环节），与桌面 RoleTuneDialog 同档。 */
   overall?: boolean;
+  /** §4.1b 从未交付点「换执行者续修」进入时预填追加轮数。 */
+  reopenRounds?: number | null;
 }): JSX.Element | null {
   const t = useT();
   const updateRaceRole = useRemoteStore((s) => s.updateRaceRole);
+  const reopenRace = useRemoteStore((s) => s.reopenRace);
+  const setRacePreJudgeMode = useRemoteStore((s) => s.setRacePreJudgeMode);
   const showToast = useRemoteStore((s) => s.showToast);
-
-  // 可调角色：走 @shared/raceViewModel#resolveTuneDialogRoles 单一真源（已含 preJudge 与配置/剔除筛选）。
-  const tuneRoles = useMemo<TuneRole[]>(
-    () => resolveTuneDialogRoles(race, overall, focusRole),
-    [race, overall, focusRole],
-  );
 
   const [drafts, setDrafts] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
   const [orig, setOrig] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
@@ -87,14 +106,46 @@ export default function RaceTuneSheet({
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
   const [loading, setLoading] = useState(true);
+  const [reopenRounds, setReopenRounds] = useState(DEFAULT_REOPEN_ADD_ROUNDS);
+  const [handoverMode, setHandoverMode] = useState<BuilderHandoverMode>('keep');
+  const [preJudgeMode, setPreJudgeMode] = useState<RacePreJudgeMode>('off');
+  const [designateStrategy, setDesignateStrategy] = useState<RaceAdoptStrategy>('adoptA');
+  const [designateComment, setDesignateComment] = useState('');
+  const [conflictOpen, setConflictOpen] = useState(false);
+
+  const surface = resolveRaceSurfaceActions(race, { platform: 'mobile' });
+  const canEditPreJudge = Boolean(overall && surface.stageBody.canSetPreJudgeMode);
+  const validStrategies = useMemo(
+    () => availableDesignateStrategies(Boolean(race.roles.racerC), race.eliminated),
+    [race.roles.racerC, race.eliminated],
+  );
+  // 可调角色：走 @shared/raceViewModel#resolveTuneDialogRoles 单一真源（overall 档随草稿 preJudgeMode 动态显隐 preJudge 行）。
+  const tuneRoles = useMemo<TuneRole[]>(
+    () =>
+      resolveTuneDialogRoles(
+        {
+          ...race,
+          ...(canEditPreJudge ? { preJudgeMode } : {}),
+          canReopen: surface.stageBody.canReopen,
+        },
+        overall,
+        focusRole,
+      ),
+    [race, overall, focusRole, canEditPreJudge, preJudgeMode, surface.stageBody.canReopen],
+  );
 
   // 每次打开：从当前赛马配置重新初始化（无草稿），并拉取引擎列表/模型目录。
   useEffect(() => {
     if (!open) return;
-    const roles = resolveTuneDialogRoles(race, overall, focusRole);
+    const initMode = race.preJudgeMode ?? 'off';
+    const roles = resolveTuneDialogRoles(
+      { ...race, preJudgeMode: initMode, canReopen: surface.stageBody.canReopen },
+      overall,
+      focusRole,
+    );
     const init: Partial<Record<TuneRole, RoleDraft>> = {};
     for (const r of roles) {
-      const cfg = race.roles[r];
+      const cfg = race.roles[r] ?? (r === 'preJudge' ? race.roles.judge : undefined);
       if (cfg) {
         init[r] = {
           engine: cfg.engine as EngineId,
@@ -104,8 +155,27 @@ export default function RaceTuneSheet({
         };
       }
     }
+    if (canEditPreJudge && !init.preJudge && (race.roles.preJudge ?? race.roles.judge)) {
+      const jc = (race.roles.preJudge ?? race.roles.judge)!;
+      init.preJudge = {
+        engine: jc.engine as EngineId,
+        modelId: jc.modelId ?? '',
+        effort: jc.effort ?? '',
+        agentPreset: jc.agentPreset,
+      };
+    }
     setDrafts(init);
     setOrig(init);
+    setReopenRounds(clampReopenRounds(initialReopenRounds ?? DEFAULT_REOPEN_ADD_ROUNDS));
+    setHandoverMode('keep');
+    setConflictOpen(false);
+    setPreJudgeMode(initMode);
+    setDesignateStrategy(
+      race.designateStrategy && validStrategies.includes(race.designateStrategy)
+        ? race.designateStrategy
+        : (validStrategies[0] ?? 'adoptA'),
+    );
+    setDesignateComment('');
     setSaving(false);
     setLoading(true);
     // 引擎列表/模型目录收口后再展示表单，避免选项闪动（同 RaceFireSheet）。
@@ -120,7 +190,7 @@ export default function RaceTuneSheet({
         .catch(() => undefined),
     ]).finally(() => setLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, race.id, race.stage, focusRole, overall]);
+  }, [open, race.id, race.stage, focusRole, overall, initialReopenRounds]);
 
   // 目录到达后把空模型/思考深度物化为实际值；orig 同步回填，避免「引擎默认」
   // 被误判成用户改动（幻影 dirty）。
@@ -145,30 +215,131 @@ export default function RaceTuneSheet({
     );
   });
   const dirty = changedRoles.length > 0;
+  const isReopenMode = Boolean(
+    initialReopenRounds != null || (surface.stageBody.canReopen && !overall && (!focusRole || focusRole === 'builder')),
+  );
+  const swapRollback = resolveBuilderSwapRollbackState(
+    {
+      stage: race.stage,
+      roles: race.roles,
+      roleViews: race.roleViews,
+      sessions: race.sessions,
+      surfaceCanReopen: surface.stageBody.canReopen,
+    },
+    tuneRoles,
+    drafts.builder,
+    orig.builder,
+  );
+  const revertBuilderChanges = Boolean(swapRollback.visible && swapRollback.canRollback && handoverMode === 'revert');
+  const preJudgeDirty =
+    canEditPreJudge &&
+    (preJudgeMode !== (race.preJudgeMode ?? 'off') ||
+      (preJudgeMode === 'designate' &&
+        (designateStrategy !== race.designateStrategy || designateComment.trim().length > 0)));
+  const canSave = dirty || isReopenMode || preJudgeDirty || revertBuilderChanges;
 
-  const save = async (): Promise<void> => {
+  const save = async (forceConcurrentWrite = false): Promise<void> => {
     if (saving || loading) return;
-    if (!dirty) {
+    if (!canSave) {
       onClose();
       return;
     }
     setSaving(true);
     let ok = true;
-    for (const role of changedRoles) {
-      const d = drafts[role]!;
-      const res = await updateRaceRole(race.id, role, {
-        engine: d.engine,
-        modelId: d.modelId,
-        effort: d.effort || undefined,
-        // 仅在当前引擎支持 preset 时外发；换到非 dsh 后旧值由主进程原样保留。
-        ...(role === 'builder' && d.agentPreset && engineSupportsAgentPreset(d.engine)
-          ? { agentPreset: d.agentPreset }
+    if (isReopenMode) {
+      const bd = drafts.builder;
+      const builderCfg = bd
+        ? {
+            engine: bd.engine,
+            modelId: bd.modelId,
+            effort: bd.effort || undefined,
+            ...(bd.agentPreset && engineSupportsAgentPreset(bd.engine) ? { agentPreset: bd.agentPreset } : {}),
+          }
+        : undefined;
+      ok = await reopenRace(race.id, {
+        addRounds: reopenRounds,
+        ...(changedRoles.includes('builder') && builderCfg ? { builderConfig: builderCfg } : {}),
+        ...(revertBuilderChanges ? { revertBuilderChanges: true } : {}),
+        ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
+      });
+      setSaving(false);
+      if (ok) {
+        setConflictOpen(false);
+        haptics.notification('success');
+        showToast(t('raceTuneSaved'));
+        onClose();
+      } else {
+        const conflict = useRemoteStore.getState().raceLastCwdConflict;
+        if (conflict?.raceId === race.id && conflict.action === 'reopen') {
+          setConflictOpen(true);
+        } else {
+          haptics.notification('error');
+          showToast(t('raceReopenError'));
+        }
+      }
+      return;
+    }
+    const atomicPreJudge = preJudgeDirty && preJudgeModeHasRole(preJudgeMode);
+    const rolesWithoutPreJudge = preJudgeDirty ? changedRoles.filter((r) => r !== 'preJudge') : changedRoles;
+    // P1-6：前次换执行者回退失败（sessions.builder 已清但仍有未回滚改动）时，同配置选择回退也必须外发 updateRaceRole('builder', ..., { revertBuilderChanges: true })。
+    const rolesToSave =
+      revertBuilderChanges && drafts.builder && !rolesWithoutPreJudge.includes('builder')
+        ? [...rolesWithoutPreJudge, 'builder' as TuneRole]
+        : rolesWithoutPreJudge;
+
+    const saveChangedRoles = async (): Promise<boolean> => {
+      const plan = orderRolesForBatchSave(rolesToSave, { stage: race.stage, revertBuilderChanges });
+      for (const step of plan) {
+        const d = drafts[step.role]!;
+        const res = await updateRaceRole(
+          race.id,
+          step.role,
+          {
+            engine: d.engine,
+            modelId: d.modelId,
+            effort: d.effort || undefined,
+            // 仅在当前引擎支持 preset 时外发；换到非 dsh 后旧值由主进程原样保留。
+            ...(step.role === 'builder' && d.agentPreset && engineSupportsAgentPreset(d.engine)
+              ? { agentPreset: d.agentPreset }
+              : {}),
+          },
+          step.opts,
+        );
+        if (!res) return false;
+      }
+      return true;
+    };
+    const preJudgeDraft = drafts.preJudge;
+    const toggledIntoPreJudge = !preJudgeModeHasRole(race.preJudgeMode);
+    const includePreJudgeConfig =
+      atomicPreJudge &&
+      Boolean(preJudgeDraft) &&
+      (changedRoles.includes('preJudge') ||
+        toggledIntoPreJudge ||
+        (!race.roles.preJudge && changedRoles.includes('judge')));
+    const preJudgeConfig =
+      includePreJudgeConfig && preJudgeDraft
+        ? {
+            engine: preJudgeDraft.engine,
+            modelId: preJudgeDraft.modelId,
+            ...(preJudgeDraft.effort ? { effort: preJudgeDraft.effort } : {}),
+          }
+        : undefined;
+
+    if (preJudgeDirty) {
+      ok = await setRacePreJudgeMode(race.id, {
+        mode: preJudgeMode,
+        ...(preJudgeConfig ? { preJudgeConfig } : {}),
+        ...(preJudgeMode === 'designate'
+          ? {
+              designateStrategy,
+              ...(designateComment.trim() ? { designateComment: designateComment.trim() } : {}),
+            }
           : {}),
       });
-      if (!res) {
-        ok = false;
-        break;
-      }
+    }
+    if (ok) {
+      ok = await saveChangedRoles();
     }
     setSaving(false);
     if (ok) {
@@ -255,6 +426,24 @@ export default function RaceTuneSheet({
             </div>
           ) : (
             <>
+              {canEditPreJudge && (
+                <MobileMidRacePreJudgeBar
+                  mode={preJudgeMode}
+                  designateStrategy={designateStrategy}
+                  designateComment={designateComment}
+                  hasRacerC={Boolean(race.roles.racerC)}
+                  eliminated={race.eliminated}
+                  onModeChange={(nextMode) => {
+                    setPreJudgeMode(nextMode);
+                    if (nextMode === 'designate' && !validStrategies.includes(designateStrategy)) {
+                      setDesignateStrategy(validStrategies[0] ?? 'adoptA');
+                    }
+                  }}
+                  onStrategyChange={setDesignateStrategy}
+                  onCommentChange={setDesignateComment}
+                />
+              )}
+
               <RaceRoleConfigList
                 roles={tuneRoles}
                 values={drafts}
@@ -274,8 +463,28 @@ export default function RaceTuneSheet({
                 }
               />
 
+              <MobileBuilderHandoverBar state={swapRollback} mode={handoverMode} onModeChange={setHandoverMode} />
+
+              {isReopenMode && (
+                <div
+                  className="mt-3 flex items-center justify-between rounded-xl px-3 py-2 text-[11.5px]"
+                  style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
+                >
+                  <span>{t('raceReopenStepperLabel')}</span>
+                  <MobileReopenRoundStepper rounds={reopenRounds} onChange={setReopenRounds} disabled={saving} />
+                </div>
+              )}
+
+              {conflictOpen && (
+                <MobileCwdConflictNotice
+                  busy={saving}
+                  onWait={() => setConflictOpen(false)}
+                  onProceed={() => void save(true)}
+                />
+              )}
+
               <p className="mt-2.5 px-1 text-[11px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
-                {t(overall ? 'raceTuneHintOverall' : 'raceTuneHintRespawn')}
+                {t(isReopenMode ? 'raceReopenTitle' : overall ? 'raceTuneHintOverall' : 'raceTuneHintRespawn')}
               </p>
             </>
           )}
@@ -285,19 +494,19 @@ export default function RaceTuneSheet({
         <div className="shrink-0 px-4 pb-4 pt-1.5">
           <button
             type="button"
-            disabled={saving || loading || !dirty}
-            onClick={() => void save()}
+            disabled={saving || loading || !canSave}
+            onClick={() => void save(false)}
             className={`flex h-10 w-full items-center justify-center gap-1.5 rounded-xl text-[13px] font-semibold transition active:scale-[0.99] ${
-              dirty && !loading ? 'text-white shadow-sm' : 'cursor-default'
+              canSave && !loading ? 'text-white shadow-sm' : 'cursor-default'
             }`}
             style={
-              dirty && !loading
+              canSave && !loading
                 ? { background: 'var(--accent)' }
                 : { background: 'var(--bg-panel)', color: 'var(--ink-faint)' }
             }
           >
             {saving && <BrandSpinner size={14} color="#fff" />}
-            {saving ? t('raceTuneSaving') : t('raceTuneSave')}
+            {saving ? t('raceTuneSaving') : isReopenMode ? t('raceReopenResumeBtn', { n: reopenRounds }) : t('raceTuneSave')}
           </button>
         </div>
       </Sheet>

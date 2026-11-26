@@ -6,7 +6,7 @@
  */
 import { GitFork, Maximize2, MessageCircle, RotateCcw } from 'lucide-react';
 import { Tip } from '../Tip';
-import { type ReactNode, useEffect, useMemo, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 
 import { BrandHero, BrandSpinner } from '../brand';
 
@@ -14,17 +14,20 @@ import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { showToast } from '../../store/toastStore';
 import { useT } from '../../i18n';
-import { usePasteImages } from '../../hooks/usePasteImages';
+import { useAttachmentDraftPipeline } from '../../hooks/useAttachmentDraftPipeline';
 import { useSendKeyHandler } from '../../hooks/useSendKeyHandler';
 import { useStickToBottom } from '../../hooks/useStickToBottom';
+import { useRaceInterventionController } from '@shared-ui/hooks/useRaceInterventionController';
 import EliminateButton from './EliminateButton';
 import RaceStopButton from './RaceStopButton';
 import TuneEntryButton from './TuneEntryButton';
 import MessageList from '../MessageList';
 import { sliceRepairRound } from '@shared/raceTranscript';
 import { sliceInheritedHistory, type RaceHandoverReceipt } from '@shared/raceContext';
-import { findRaceRoleViewBySession, resolveRoleLaneElapsedMs } from '@shared/raceViewModel';
+import { findRaceRoleViewBySession, resolveRoleLaneElapsedMs, type RaceTerminalRoleState } from '@shared/raceViewModel';
+import { type RaceConfirmMode } from '@shared/raceSpec';
 import {
+  clampRaceInterventionMode,
   raceRoleSupportsNativeSteer,
   type RaceInterventionMode,
   type RacePendingSteer,
@@ -62,11 +65,16 @@ export default function RaceLane({
   badge,
   onStop,
   stopTitle,
+  stopBusy,
   onRetry,
   onEliminate,
+  eliminateDesignatedTarget,
+  eliminateConfirmMode,
+  eliminateResetKey,
   /** 提供则在头部显示 ⚙ 调整角色（引擎/模型/思考档；保存即停当前回合并按新配置重跑）。 */
   onTune,
   finished,
+  terminalState,
   runningLabel,
   finishedLabel,
   onZoom,
@@ -99,14 +107,24 @@ export default function RaceLane({
   onStop?: () => void;
   /** 停止按钮的提示文案（缺省为选手口径 raceLaneStopTitle）。 */
   stopTitle?: string;
+  /** 显式停止请求在途态（来自 raceStore.stoppingRoles）。 */
+  stopBusy?: boolean;
   /** 提供则在「已停止」态显示 ↻ 单选手重试按钮（只重跑本选手）。 */
   onRetry?: () => void;
   /** 提供则显示 ✂ 剔除按钮（二段确认；仅三人以上在场时由父层传入）。 */
   onEliminate?: () => void;
+  /** 被剔除者是否为「指定选手」预置目标（二次确认文案提示会切回手动选策略）。 */
+  eliminateDesignatedTarget?: boolean;
+  /** 剔除确认模式（由表面策略裁决）。 */
+  eliminateConfirmMode?: RaceConfirmMode;
+  /** 剔除确认状态复位键。 */
+  eliminateResetKey?: string | number;
   /** 提供则显示 ⚙ 调整角色（父层按环节/打断态决定是否给）。 */
   onTune?: () => void;
   /** 本阶段产物已落盘 = 真冲线（缺省：!running 视为已冲线，兼容对照区/执行道）。 */
   finished?: boolean;
+  /** done 态三分解状态：finished / stopped / skipped（用于终态展示区分）。 */
+  terminalState?: RaceTerminalRoleState;
   /** 覆盖运行中状态文案（如「修复中 / 复审中」）。 */
   runningLabel?: string;
   /** 覆盖已交卷状态文案（如未完赛闭环中的「待审阅」）。 */
@@ -186,7 +204,10 @@ export default function RaceLane({
     [races, sessionId],
   );
   const roleView = roleEntry?.roleView;
-  const raceInterrupted = roleEntry?.vm.interrupted === true;
+  const raceStopping = useRaceStore((s) =>
+    roleEntry ? Boolean(s.stoppingRoles[`${roleEntry.vm.id}:${roleEntry.role}`]) : false,
+  );
+  const stopInFlight = Boolean(stopBusy || raceStopping || (!roleEntry && cancelling));
   const status = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId)?.status : undefined));
   const bgPending = useChatStore((s) => (sessionId ? s.ui[sessionId]?.bgPending : undefined));
   const bgTasks = useChatStore((s) => (sessionId ? s.ui[sessionId]?.backgroundTasks?.tasks : undefined));
@@ -198,36 +219,8 @@ export default function RaceLane({
         return status === undefined || status === 'starting' || status === 'running' || status === 'awaiting';
       })();
   const busy = running && !!sessionId && roleBusy;
-  const done = finished ?? !running;
-  // 另一侧空窗：回合正常收笔（status→idle）与产物落盘（race.artifacts）
-  // 是两条 IPC 链路，前者先到会闪一帧「已停止」再翻「已冲线」。正常
-  // 收笔给一小段宽限期继续算忙碌；宽限内产物仍未落盘（真异常）才落停。
-  // 用户 ■ 中止（stopReason=cancelled）或整场已打断（raceInterrupted）不进宽限，立即显示已停止。
-  const lastStopReason = useMemo(() => {
-    for (let i = scopedMessages.length - 1; i >= 0; i--) {
-      const m = scopedMessages[i];
-      if (m?.kind === 'turn_end') return m.stopReason;
-    }
-    return undefined;
-  }, [scopedMessages]);
-  const settling =
-    running &&
-    !raceInterrupted &&
-    !done &&
-    !busy &&
-    (roleView ? roleView.status === 'idle' : status === 'idle') &&
-    lastStopReason !== 'cancelled';
-  const [graceBusy, setGraceBusy] = useState(false);
-  useEffect(() => {
-    if (!settling) {
-      setGraceBusy(false);
-      return;
-    }
-    setGraceBusy(true);
-    const t = window.setTimeout(() => setGraceBusy(false), 2000);
-    return () => window.clearTimeout(t);
-  }, [settling]);
-  const showBusy = busy || graceBusy;
+  const done = Boolean(terminalState) || (finished ?? !running);
+  const showBusy = busy;
   // 当前角色实时用时：优先读取主进程投影的 stageRoleDurationMs + turnStartedAt；
   // 独立挂载无 raceStore 记录时回落 chatStore.turnStartedAt 或消息组起点。
   const messageTurnStart = useMemo(() => {
@@ -256,37 +249,28 @@ export default function RaceLane({
   const toneText = tone === 'neutral' ? 'text-ink-soft' : 'text-accent';
   const toneBorder = tone === 'neutral' ? 'border-line' : 'border-accent';
 
-  // 底部一体式介入坞展开态：父层没给 onSteeringOpenChange 时自管；给了则以父层为准。
-  const [steeringOpenInner, setSteeringOpenInner] = useState(false);
-  const [steeringText, setSteeringText] = useState('');
-  const [steeringSending, setSteeringSending] = useState(false);
+  // 底部一体式介入坞状态由共享无头控制器统一接管；图片与文档附件走 useAttachmentDraftPipeline。
   const [sendingSteers, setSendingSteers] = useState<SendingSteerItem[]>([]);
-  const [replacingSteerId, setReplacingSteerId] = useState<string | null>(null);
   const effectiveSteerNative =
     steerNativeProp ??
     roleView?.steerNative ??
     raceRoleSupportsNativeSteer(meta?.engine, meta?.capabilities?.steer);
-  const defaultMode: RaceInterventionMode = effectiveSteerNative ? 'steer' : 'after_turn';
-  const [interventionMode, setInterventionMode] = useState<RaceInterventionMode>(defaultMode);
-  const [prevSteerNative, setPrevSteerNative] = useState(effectiveSteerNative);
-  if (prevSteerNative !== effectiveSteerNative) {
-    setPrevSteerNative(effectiveSteerNative);
-    setInterventionMode(effectiveSteerNative ? 'steer' : 'after_turn');
-  }
-  const images = usePasteImages({
+  const steerable = showBusy && !!sessionId && !!sendSteering;
+  const draftAtts = useAttachmentDraftPipeline({
+    disabled: !steerable,
+    revokeOnUnmount: true,
+    scopeKey: sessionId ?? '',
+    pastedImageLabel: t('pastedImage'),
     onFileError: () => showToast({ message: t('raceSteeringImageFailed'), kind: 'error' }),
   });
-  const setSteeringOpen = (open: boolean): void => {
-    if (onSteeringOpenChange) onSteeringOpenChange(open);
-    else setSteeringOpenInner(open);
-  };
-  const steerable = showBusy && !!sessionId && !!sendSteering;
-  const [prevSteerable, setPrevSteerable] = useState(steerable);
-  if (prevSteerable !== steerable) {
-    setPrevSteerable(steerable);
-    if (!steerable) setSteeringOpenInner(false);
-  }
-  const steeringShown = steerable && (steeringOpen ?? steeringOpenInner);
+  const clearDraftAtts = draftAtts.clear;
+  const prevSessionIdRef = useRef(sessionId);
+  useEffect(() => {
+    if (prevSessionIdRef.current !== sessionId) {
+      prevSessionIdRef.current = sessionId;
+      clearDraftAtts();
+    }
+  }, [sessionId, clearDraftAtts]);
 
   const makeSteerId = (): string =>
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -300,7 +284,7 @@ export default function RaceLane({
   ): Promise<boolean> => {
     if (!sendSteering) return false;
     const clientId = makeSteerId();
-    const mode = opts.mode ?? interventionMode;
+    const mode = opts.mode ?? intervention.mode;
     setSendingSteers((prev) => [
       ...prev,
       { id: clientId, text, attachmentCount: attachmentPaths.length, createdAt: Date.now() },
@@ -332,6 +316,40 @@ export default function RaceLane({
     }
   };
 
+  const attachmentSummary = useMemo(() => {
+    let imageCount = 0;
+    let docCount = 0;
+    for (const a of draftAtts.attachments) {
+      if (a.isImage) imageCount += 1;
+      else docCount += 1;
+    }
+    return { imageCount, docCount, processing: draftAtts.saving };
+  }, [draftAtts.attachments, draftAtts.saving]);
+
+  const intervention = useRaceInterventionController({
+    steerNative: effectiveSteerNative,
+    steerable,
+    open: steeringOpen,
+    onOpenChange: onSteeringOpenChange,
+    resetKey: sessionId ?? '',
+    attachments: attachmentSummary,
+    onSubmit: async (payload) => {
+      const paths = draftAtts.attachments.map((a) => a.path);
+      const validReplaceId =
+        payload.replaceSteerId && pendingSteers?.some((s) => s.id === payload.replaceSteerId && s.status === 'returned')
+          ? payload.replaceSteerId
+          : undefined;
+      const ok = await dispatchSteering(payload.text, paths, {
+        replaceSteerId: validReplaceId,
+        mode: payload.mode,
+      });
+      if (ok) draftAtts.clear();
+      return ok;
+    },
+  });
+  const steeringShown = steerable && intervention.open;
+  const setSteeringOpen = intervention.setOpen;
+
   const promoteSteering = async (steerId: string): Promise<void> => {
     if (!steerable || !sendSteering) return;
     try {
@@ -344,39 +362,9 @@ export default function RaceLane({
     }
   };
 
-  const submitSteering = async (): Promise<void> => {
-    const text = steeringText.trim();
-    const paths = images.paths;
-    if (!sendSteering || steeringSending || images.saving) return;
-    if (!text && !paths.length) return;
-    const effectiveReplaceId =
-      replacingSteerId && pendingSteers?.some((s) => s.id === replacingSteerId && s.status === 'returned')
-        ? replacingSteerId
-        : undefined;
-    setSteeringSending(true);
-    try {
-      const ok = await dispatchSteering(text, paths, { replaceSteerId: effectiveReplaceId, mode: interventionMode });
-      if (ok) {
-        setSteeringText('');
-        images.clear();
-        setReplacingSteerId(null);
-        setSteeringOpen(false);
-      }
-    } finally {
-      setSteeringSending(false);
-    }
-  };
-
   const resendSteering = async (item: RacePendingSteer): Promise<void> => {
     if (!steerable || !sendSteering) return;
-    const mode: RaceInterventionMode =
-      item.mode === 'after_turn'
-        ? 'after_turn'
-        : item.mode === 'interrupt' && !effectiveSteerNative
-          ? 'interrupt'
-          : effectiveSteerNative
-            ? 'steer'
-            : 'after_turn';
+    const mode = clampRaceInterventionMode(item.mode, effectiveSteerNative);
     await dispatchSteering(item.text, item.attachments?.length ? item.attachments : [], {
       replaceSteerId: item.id,
       mode,
@@ -385,14 +373,9 @@ export default function RaceLane({
 
   const editSteering = (item: RacePendingSteer): void => {
     if (!steerable) return;
-    setSteeringText(item.text);
-    images.clear();
-    if (item.attachments?.length) images.restorePaths(item.attachments);
-    setReplacingSteerId(item.id);
-    if (item.mode === 'after_turn') setInterventionMode('after_turn');
-    else if (item.mode === 'interrupt' && !effectiveSteerNative) setInterventionMode('interrupt');
-    else setInterventionMode(effectiveSteerNative ? 'steer' : 'after_turn');
-    setSteeringOpen(true);
+    draftAtts.clear();
+    if (item.attachments?.length) draftAtts.restorePaths(item.attachments);
+    intervention.beginEdit(item);
   };
 
   const persistedIds = new Set((pendingSteers ?? []).map((s) => s.id));
@@ -406,14 +389,16 @@ export default function RaceLane({
   // `messages` 变化无条件钉底、跟随态只由 scroll 读数维护，用户上翻后一推流就被拽回。
   // resetKey 用会话 id：泳道实例跨赛马复用，换会话时复位跟随态。
   const onSteeringKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
-    onSend: () => void submitSteering(),
+    onSend: () => void intervention.submit(),
     onEscape: () => setSteeringOpen(false),
   });
   const stick = useStickToBottom(visible ?? EMPTY_MESSAGES, sessionId ?? '');
   const { scrollRef, contentRef } = stick;
 
+  const isSkipped = terminalState === 'skipped';
+
   return (
-    <div className={`flex min-w-0 flex-1 flex-col ${fill ? 'min-h-0' : ''}`}>
+    <div className={`flex min-w-0 flex-1 flex-col ${fill ? 'min-h-0' : ''} ${isSkipped ? 'opacity-60' : ''}`}>
       {!hideHeader && (
         <div className="flex shrink-0 flex-col gap-0.5 px-1 py-2">
           <div className="flex items-center gap-2">
@@ -433,7 +418,14 @@ export default function RaceLane({
             {/* 右侧状态区 shrink-0 + nowrap：长型号名下移至第二行占满整道宽度，
                 首行只留简短角色名与状态/控制按钮，永不互相挤压换行 */}
             <div className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] text-ink-faint">
-            {done ? (
+            {terminalState === 'stopped' ? (
+              <span className="inline-flex items-center gap-1 font-medium text-warn">
+                <span className="h-1.5 w-1.5 rounded-full bg-warn" aria-hidden="true" />
+                {t('raceTerminalStopped')}
+              </span>
+            ) : terminalState === 'skipped' ? (
+              <span className="text-ink-faint">{t('raceTerminalSkipped')}</span>
+            ) : done ? (
               finishedLabel ?? t('raceLaneFinished')
             ) : showBusy ? (
               <>
@@ -471,12 +463,20 @@ export default function RaceLane({
               </Tip>
             )}
             {headerExtra}
-            {onEliminate && <EliminateButton label={title} onConfirm={onEliminate} />}
+            {onEliminate && (
+              <EliminateButton
+                label={title}
+                isDesignatedTarget={eliminateDesignatedTarget}
+                confirmMode={eliminateConfirmMode}
+                resetKey={eliminateResetKey}
+                onConfirm={onEliminate}
+              />
+            )}
             {onTune && <TuneEntryButton onClick={onTune} variant="icon" />}
             {!done && showBusy && onStop && sessionId && (
               <RaceStopButton
                 title={stopTitle ?? t('raceLaneStopTitle')}
-                busy={cancelling}
+                busy={stopInFlight}
                 resetKey={sessionId}
                 onConfirm={onStop}
               />
@@ -491,7 +491,7 @@ export default function RaceLane({
                 </button>
               </Tip>
             )}
-            {onZoom && (
+            {!isSkipped && onZoom && (
               <Tip content={t('raceZoom')}>
                 <button
                   onClick={onZoom}
@@ -576,20 +576,21 @@ export default function RaceLane({
             open={steeringShown}
             onOpenChange={setSteeringOpen}
             steerNative={effectiveSteerNative}
-            mode={interventionMode}
-            onModeChange={setInterventionMode}
-            text={steeringText}
-            onTextChange={setSteeringText}
-            images={images.images}
-            imagePaths={images.paths}
-            imagesSaving={images.saving}
-            onPaste={images.paste}
-            onAddFiles={images.addFiles}
-            onRemoveImage={images.remove}
-            sending={steeringSending}
+            options={intervention.options}
+            mode={intervention.mode}
+            onModeChange={intervention.setMode}
+            text={intervention.text}
+            onTextChange={intervention.setText}
+            attachments={draftAtts.attachments}
+            attachmentsSaving={draftAtts.saving}
+            canSubmit={intervention.canSubmit}
+            onPaste={draftAtts.onPaste}
+            onAddFiles={draftAtts.addFiles}
+            onRemoveAttachment={draftAtts.removeAttachment}
+            sending={intervention.sending}
             borderless={borderless}
             onKeyDown={onSteeringKeyDown}
-            onSubmit={() => void submitSteering()}
+            onSubmit={() => void intervention.submit()}
           />
         ) : null;
         if (borderless) {

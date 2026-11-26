@@ -1,7 +1,6 @@
 import type { MutableRefObject, ReactNode, RefObject } from 'react';
 import { Fragment, useEffect, useRef } from 'react';
 import {
-  ArrowUpRight,
   ArchiveRestore,
   ClipboardList,
   Flame,
@@ -17,6 +16,8 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ComposerActionId } from '@shared/composerLayout';
+import type { RaceViewModel } from '@shared/raceViewModel';
+import type { EffectiveHostRaceLock, RaceCloneSource } from '@shared/raceM3Ui';
 import { normalizeEngineId } from '@shared/domain/engine';
 import { permissionModesFor } from '@shared/permissionModes';
 import { useT } from '../../i18n';
@@ -54,6 +55,11 @@ import { Lightbox } from '../../components/Lightbox';
 import { MobileAntigravitySessionSwitch } from '../../components/MobileAntigravitySessionSwitch';
 import { switchPermissionMode } from '../../components/permissionSwitch';
 import { RaceHorse } from '../../components/RaceHorse';
+import {
+  MobileHostRaceLockBanner,
+  MobileRaceMenuRows,
+  mobileRaceStageLabelKey,
+} from '../../components/RaceM3Controls';
 import { MobileSelect } from '../../components/SelectSheet';
 import { ContextRing, ModelEffortPicker, TowerSwitch } from '../../components/SessionToolbar';
 import { SlashSheet } from '../../components/SlashSheet';
@@ -108,6 +114,7 @@ export interface SessionComposerFooterProps {
   engineBtnRef: RefObject<HTMLButtonElement>;
   planBtnRef: RefObject<HTMLButtonElement>;
   goalBtnRef: RefObject<HTMLButtonElement>;
+  swarmBtnRef?: RefObject<HTMLButtonElement>;
   input: string;
   setInput: (value: string) => void;
   rememberInputCaret: (el: HTMLTextAreaElement) => void;
@@ -136,7 +143,13 @@ export interface SessionComposerFooterProps {
   setShowMore: (open: boolean) => void;
   pickDocuments: (beforePick?: () => void) => void;
   unfinishedRaceId: string | null;
+  doneRaces?: RaceViewModel<string>[];
   lastFinishedRaceId: string | null;
+  hostRaceLock?: EffectiveHostRaceLock | null;
+  hostRaceLocked?: boolean;
+  onUnlockRaceHost?: () => void;
+  onSteerLockedRace?: () => void;
+  onCloneRace?: (clone: RaceCloneSource) => void;
   onOpenRaceFire: () => void;
   runtime: SessionRuntimeView | undefined;
   sessionRunning: boolean;
@@ -150,6 +163,7 @@ export interface SessionComposerFooterProps {
   onSetTowerMode: (next: boolean) => void;
   setShowPlanTip: (update: boolean | ((v: boolean) => boolean)) => void;
   setShowGoalTip: (update: boolean | ((v: boolean) => boolean)) => void;
+  setShowSwarmTip?: (update: boolean | ((v: boolean) => boolean)) => void;
   turnBusy: boolean;
   sending: boolean;
   enqueuing: boolean;
@@ -229,14 +243,14 @@ function PermissionMenuRow({
           <span className="flex h-5 w-5 shrink-0 items-center justify-center">
             <PermIcon size={14} className={permTint} />
           </span>
-          <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
+          <span className="min-w-0 flex-1 truncate whitespace-nowrap text-ink">{t('permission')}</span>
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
               handleOpen();
             }}
-            className="rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95"
+            className="shrink-0 whitespace-nowrap rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95"
           >
             <span className="font-mono">{selected?.label ?? permissionModeLabel(mode, t)}</span>
           </button>
@@ -296,97 +310,6 @@ function PermissionInlineTrigger({
         </button>
       )}
     />
-  );
-}
-
-function RaceMenuRows({
-  unfinishedRaceId,
-  lastFinishedRaceId,
-  onOpenRaceFire,
-  onClose,
-}: {
-  unfinishedRaceId: string | null;
-  lastFinishedRaceId: string | null;
-  onOpenRaceFire: () => void;
-  onClose: () => void;
-}): JSX.Element {
-  const t = useT();
-  const open = (hash: string): void => {
-    haptics.impact('light');
-    onClose();
-    location.hash = hash;
-  };
-  if (unfinishedRaceId) {
-    return (
-      <button
-        onClick={() => open(`race/${unfinishedRaceId}`)}
-        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-      >
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-          <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
-        </span>
-        <span className="min-w-0 flex-1 text-ink font-medium">{t('raceHomeStripEnter')}</span>
-        <ArrowUpRight size={13} className="text-ink-faint shrink-0" />
-      </button>
-    );
-  }
-  return (
-    <>
-      <button
-        onClick={() => {
-          haptics.impact('light');
-          onClose();
-          onOpenRaceFire();
-        }}
-        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-      >
-        <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-          <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
-        </span>
-        <span className="min-w-0 flex-1 text-ink">{t('raceMenuFireNew')}</span>
-      </button>
-      {lastFinishedRaceId && (
-        <button
-          onClick={() => open(`race/${lastFinishedRaceId}`)}
-          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-        >
-          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-            <ArrowUpRight size={14} className="text-ink-soft" />
-          </span>
-          <span className="min-w-0 flex-1 text-ink-soft">{t('raceMenuReviewLast')}</span>
-        </button>
-      )}
-    </>
-  );
-}
-
-function VoiceMenuRow({
-  active,
-  onToggle,
-  onClose,
-}: {
-  active: boolean;
-  onToggle: () => void;
-  onClose: () => void;
-}): JSX.Element {
-  const t = useT();
-  return (
-    <button
-      type="button"
-      aria-pressed={active}
-      onClick={() => {
-        haptics.impact('light');
-        onToggle();
-        onClose();
-      }}
-      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-    >
-      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-        {active ? <Square size={12} fill="var(--err)" className="text-err" /> : <Mic size={14} className="text-ink-soft" />}
-      </span>
-      <span className="min-w-0 flex-1 text-ink">{active ? t('voiceTapToStop') : t('sttTitle')}</span>
-      {active && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-err" />}
-    </button>
   );
 }
 
@@ -494,6 +417,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     engineBtnRef,
     planBtnRef,
     goalBtnRef,
+    swarmBtnRef,
     input,
     setInput,
     rememberInputCaret,
@@ -522,7 +446,13 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     setShowMore,
     pickDocuments,
     unfinishedRaceId,
+    doneRaces,
     lastFinishedRaceId,
+    hostRaceLock,
+    hostRaceLocked = false,
+    onUnlockRaceHost,
+    onSteerLockedRace,
+    onCloneRace,
     onOpenRaceFire,
     runtime,
     sessionRunning,
@@ -536,6 +466,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     onSetTowerMode,
     setShowPlanTip,
     setShowGoalTip,
+    setShowSwarmTip,
     turnBusy,
     sending,
     enqueuing,
@@ -593,15 +524,26 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
     supported,
     orderedActions,
     active,
+    voiceCapable,
   } = composerLayout;
-  const voiceCapable = supported.voice === true;
   const permissionCapable = supported.permission === true;
   const goalActive = !!runtime?.goal;
 
   useEffect(() => {
-    if (placements.plan === 'inline') setShowPlanTip(false);
-    if (placements.goal === 'inline') setShowGoalTip(false);
-  }, [placements.plan, placements.goal, setShowPlanTip, setShowGoalTip]);
+    if (placements.plan === 'inline' || hide.plan) setShowPlanTip(false);
+    if (placements.goal === 'inline' || hide.goal) setShowGoalTip(false);
+    if (placements.swarm === 'inline' || hide.swarm) setShowSwarmTip?.(false);
+  }, [
+    placements.plan,
+    placements.goal,
+    placements.swarm,
+    hide.plan,
+    hide.goal,
+    hide.swarm,
+    setShowPlanTip,
+    setShowGoalTip,
+    setShowSwarmTip,
+  ]);
 
   const openRaceInline = (): void => {
     haptics.impact('light');
@@ -699,9 +641,18 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
               hasAttachmentsAbove={hasAttachmentRows}
             />
           )}
+          {hostRaceLock?.locked && hostRaceLocked && onSteerLockedRace && onUnlockRaceHost && (
+            <MobileHostRaceLockBanner
+              stage={hostRaceLock.lock.stage}
+              targetRole={hostRaceLock.lock.targetRole}
+              onSteerBuilder={onSteerLockedRace}
+              onUnlockOnce={onUnlockRaceHost}
+            />
+          )}
           <textarea
             ref={inputRef}
             value={input}
+            disabled={hostRaceLocked}
             onChange={(e) => {
               setInput(e.target.value);
               rememberInputCaret(e.currentTarget);
@@ -731,23 +682,25 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
             enterKeyHint={enterKeyHint}
             rows={1}
             placeholder={
-              goalMode
-                ? t('inputPlaceholderGoal')
-                : swarmMode
-                  ? t('swarmModePlaceholder')
-                  : queueBusy
-                  ? isZh
-                    ? '执行中…（发送即排队）'
-                    : 'Running… (send to queue)'
-                  : busy
-                    ? isZh
-                      ? '引擎启动中…（发送后自动投递）'
-                      : 'Starting… (auto deliver)'
-                    : bgRunning
-                      ? t('inputBgRunning')
-                      : isPlan
-                        ? t('inputPlaceholderPlan')
-                        : t('inputPlaceholder')
+              hostRaceLocked && hostRaceLock
+                ? t('raceHostLockPlaceholder', { stage: t(mobileRaceStageLabelKey(hostRaceLock.lock.stage)) })
+                : goalMode
+                  ? t('inputPlaceholderGoal')
+                  : swarmMode
+                    ? t('swarmModePlaceholder')
+                    : queueBusy
+                      ? isZh
+                        ? '执行中…（发送即排队）'
+                        : 'Running… (send to queue)'
+                      : busy
+                        ? isZh
+                          ? '引擎启动中…（发送后自动投递）'
+                          : 'Starting… (auto deliver)'
+                        : bgRunning
+                          ? t('inputBgRunning')
+                          : isPlan
+                            ? t('inputPlaceholderPlan')
+                            : t('inputPlaceholder')
             }
             className={textareaClass}
           />
@@ -797,7 +750,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                         pointerEvents: moreMenu.leaving ? 'none' : undefined,
                         transformOrigin: 'bottom left',
                       }}
-                      className={`absolute bottom-full left-0 z-40 mb-1 w-[min(270px,calc(100vw-59px))] rounded-sheet p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
+                      className={`absolute bottom-full left-0 z-40 mb-1 w-[min(284px,calc(100vw-59px))] rounded-sheet p-2.5 border border-line/60 popup-ambient-shadow ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
                       onClick={(e) => e.stopPropagation()}
                     >
                       <div className="pl-[13px] pr-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">{t('sessionOptions')}</div>
@@ -831,8 +784,8 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                                 <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                                   <ImageIcon size={14} className="text-info" />
                                 </span>
-                                <span className="min-w-0 flex-1 text-ink">{t('composerSettingsActionPhotos')}</span>
-                                <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                                <span className="min-w-0 flex-1 truncate whitespace-nowrap text-ink">{t('composerSettingsActionPhotos')}</span>
+                                <span className="shrink-0 whitespace-nowrap text-[11px]" style={{ color: 'var(--ink-faint)' }}>
                                   {t('composerPhotosLimit', { n: imageLimit })}
                                 </span>
                               </button>
@@ -848,10 +801,12 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                               />
                             ),
                             race: (
-                              <RaceMenuRows
+                              <MobileRaceMenuRows
                                 unfinishedRaceId={unfinishedRaceId}
+                                doneRaces={doneRaces}
                                 lastFinishedRaceId={lastFinishedRaceId}
                                 onOpenRaceFire={onOpenRaceFire}
+                                onCloneRace={onCloneRace}
                                 onClose={() => setShowMore(false)}
                               />
                             ),
@@ -872,14 +827,14 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                                 <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                                   <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
                                 </span>
-                                <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
+                                <span className="min-w-0 flex-1 truncate whitespace-nowrap text-ink">{t('planMode')}</span>
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     togglePlan();
                                   }}
-                                  className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                                  className="shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
                                   style={{
                                     borderColor: isPlan ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
                                     background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
@@ -898,14 +853,14 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                                 <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                                   <Zap size={14} className={active.swarm ? 'text-accent' : 'text-ink-soft'} fill={active.swarm ? 'currentColor' : 'none'} />
                                 </span>
-                                <span className="min-w-0 flex-1 text-ink">{t('composerSettingsActionSwarm')}</span>
+                                <span className="min-w-0 flex-1 truncate whitespace-nowrap text-ink">{t('composerSettingsActionSwarm')}</span>
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     toggleSwarm();
                                   }}
-                                  className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                                  className="shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
                                   style={{
                                     borderColor: active.swarm ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
                                     background: active.swarm ? 'var(--accent)' : 'var(--bg-panel)',
@@ -924,7 +879,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                                 <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                                   <Target size={14} className={goalMode || goalActive ? 'text-accent' : 'text-ink-soft'} />
                                 </span>
-                                <span className="min-w-0 flex-1 text-ink">{t('goalMode')}</span>
+                                <span className="min-w-0 flex-1 truncate whitespace-nowrap text-ink">{t('goalMode')}</span>
                                 {goalCapable ? (
                                   <button
                                     type="button"
@@ -932,7 +887,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                                       e.stopPropagation();
                                       toggleGoal();
                                     }}
-                                    className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                                    className="shrink-0 whitespace-nowrap rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
                                     style={{
                                       borderColor: goalMode ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
                                       background: goalMode ? 'var(--accent)' : 'var(--bg-panel)',
@@ -942,7 +897,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                                     {goalMode ? t('composerSwitchOn') : t('composerSwitchOff')}
                                   </button>
                                 ) : (
-                                  <span className="rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent">
+                                  <span className="shrink-0 whitespace-nowrap rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent">
                                     {t('composerSwitchOn')}
                                   </span>
                                 )}
@@ -957,13 +912,6 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                                   setShowMore(false);
                                   onOpenXAgent();
                                 }}
-                              />
-                            ),
-                            voice: (
-                              <VoiceMenuRow
-                                active={sttActive}
-                                onToggle={onToggleVoiceInput}
-                                onClose={() => setShowMore(false)}
                               />
                             ),
                           };
@@ -1007,34 +955,35 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                     />
                   ) : null,
                   swarm: !hide.swarm ? (
-                    <button
-                      type="button"
-                      onPointerDown={(e) => e.preventDefault()}
-                      onClick={() => {
-                        if (!onToggleSwarmMode) return;
-                        haptics.impact('light');
-                        onToggleSwarmMode();
-                      }}
-                      aria-label={t('composerSettingsActionSwarm')}
-                      aria-pressed={active.swarm === true}
-                      className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
-                      style={{ color: active.swarm ? 'var(--accent)' : 'var(--ink-soft)' }}
-                    >
-                      <Zap size={14.5} fill={active.swarm ? 'currentColor' : 'none'} />
-                    </button>
+                    <MobileInlineModeButton
+                      icon={<Zap size={14.5} fill={active.swarm ? 'currentColor' : 'none'} />}
+                      label={t('composerSettingsActionSwarm')}
+                      active={active.swarm === true}
+                      direct={placements.swarm === 'inline' || !setShowSwarmTip}
+                      onDirect={() => onToggleSwarmMode?.()}
+                      onTip={() => setShowSwarmTip?.((v) => !v)}
+                      buttonRef={placements.swarm === 'inline' ? undefined : swarmBtnRef}
+                    />
                   ) : null,
                   goal: !hide.goal ? (
                     <MobileInlineModeButton
                       icon={<Target size={14.5} />}
                       label={t('goalMode')}
-                      active={goalMode}
+                      active={goalMode || goalActive}
                       direct={placements.goal === 'inline'}
                       onDirect={() => onToggleGoalMode(!goalMode)}
                       onTip={() => setShowGoalTip((v) => !v)}
                       buttonRef={placements.goal === 'inline' ? undefined : goalBtnRef}
                     />
                   ) : null,
-                  xagent: !hide.xagent ? <XAgentQuickButton onOpen={onOpenXAgent} /> : null,
+                  xagent: !hide.xagent ? (
+                    <XAgentQuickButton
+                      onOpen={() => {
+                        haptics.impact('light');
+                        onOpenXAgent();
+                      }}
+                    />
+                  ) : null,
                   permission:
                     !hide.permission && permissionCapable ? (
                       <PermissionInlineTrigger
@@ -1107,7 +1056,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                   {!hideContextRing && <ContextRing sessionId={sessionId} runtime={runtime} busy={turnBusy} />}
                 </>
               )}
-              {voiceCapable && !hide.voice && (
+              {voiceCapable && (
                 <VoiceInlineButton active={sttActive} onToggle={onToggleVoiceInput} />
               )}
               {sending || enqueuing ? (
@@ -1130,7 +1079,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
                     onTouchCancel={onActionTouchEnd}
                     onContextMenu={onActionContextMenu}
                     onAnimationEnd={() => setFlipBack(false)}
-                    disabled={stopFlipped ? stopping : !tailLoaded}
+                    disabled={stopFlipped ? stopping : !tailLoaded || hostRaceLocked}
                     aria-label={stopFlipped ? (stopping ? t('stopping') : t('stopTurn')) : queueBusy ? t('queue') : t('send')}
                     className={`flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none ${
                       stopFlipped ? 'composer-flip-in' : flipBack ? 'composer-flip-back' : ''
@@ -1178,7 +1127,7 @@ export function SessionComposerFooter(props: SessionComposerFooterProps): JSX.El
               ) : (
                 <button
                   onClick={onSend}
-                  disabled={!tailLoaded || !hasDraft}
+                  disabled={!tailLoaded || !hasDraft || hostRaceLocked}
                   aria-label={goalMode ? t('goalMode') : t('send')}
                   className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full bg-accent text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
                 >

@@ -16,6 +16,7 @@ import { DEFAULT_DEVICE_MONITOR_CONFIG, sanitizeDeviceThresholds } from '@shared
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { mergeEngineDefaultsPatch, sanitizeCliSettings, sanitizeEngineUpdateRegistry } from '@shared/engineDefaults';
 import { defaultAntigravityWarmupSettings, mergeAntigravityWarmupPatch, sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
+import { DEFAULT_MAX_REPAIR_ROUNDS, sanitizeRaceMaxRepairRounds } from '@shared/race';
 import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
 import { mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { DEFAULT_XAGENT_SETTINGS, sanitizeXAgentSettings } from '@shared/xagent';
@@ -162,6 +163,7 @@ const DEFAULTS: AppSettings = {
   race: {
     enableRacerC: false,
     defaultPreJudgeMode: 'off',
+    defaultMaxRepairRounds: DEFAULT_MAX_REPAIR_ROUNDS,
     worktreeIsolation: false,
     diffReview: false,
     raceReport: false,
@@ -407,6 +409,10 @@ function migrate(stored: Record<string, unknown>): AppSettings {
       enableRacerC: s.race?.enableRacerC ?? DEFAULTS.race.enableRacerC,
       defaultPreJudgeMode: s.race?.defaultPreJudgeMode ?? DEFAULTS.race.defaultPreJudgeMode,
       defaultDesignateStrategy: s.race?.defaultDesignateStrategy,
+      defaultMaxRepairRounds: sanitizeRaceMaxRepairRounds(
+        s.race?.defaultMaxRepairRounds,
+        DEFAULTS.race.defaultMaxRepairRounds ?? DEFAULT_MAX_REPAIR_ROUNDS,
+      ),
       worktreeIsolation:
         typeof s.race?.worktreeIsolation === 'boolean' ? s.race.worktreeIsolation : DEFAULTS.race.worktreeIsolation,
       diffReview: typeof s.race?.diffReview === 'boolean' ? s.race.diffReview : DEFAULTS.race.diffReview,

@@ -12,6 +12,11 @@ import { EngineSessionPipeline } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { TurnWatchdog } from '../turnWatchdog';
 import type { AntigravityAdapterOptions } from './AntigravityAdapter';
+import {
+  forgetAntigravityCatalog,
+  getAntigravityCatalog,
+  getAntigravityCatalogTier,
+} from './antigravityCatalog';
 import { antigravityAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import {
   createAntigravityHarness,
@@ -734,6 +739,27 @@ describe('AntigravityAdapter（真实 ACP stdio fake agent）', () => {
     expect(of(h.events, 'error').at(-1)).toMatchObject({ code: 'antigravity-quota-exhausted', quotaExhausted: true });
     expect(of(h.events, 'error').at(-1)?.message).not.toContain('403 handler');
     expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error', quotaExhausted: true });
+  });
+
+  it('第三方模型 Third-party quota reached 即使以 end_turn 返回，也转为 quota error 触发恢复链', async () => {
+    const h = harness({
+      modelId: 'claude-opus-5-5',
+      promptHandler: `
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s.\\n' } });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    await h.adapter.start();
+    await h.adapter.prompt('review diff');
+    expect(of(h.events, 'error').at(-1)).toMatchObject({
+      code: 'antigravity-quota-exhausted',
+      quotaExhausted: true,
+    });
+    expect(of(h.events, 'error').at(-1)?.message).toContain('Third-party quota reached');
+    expect(of(h.events, 'turn.ended').at(-1)).toMatchObject({
+      stopReason: 'error',
+      quotaExhausted: true,
+    });
   });
 
   it('通用终止句从本会话 agy 日志提取真实地区限制并显示原始错误', async () => {
@@ -2002,5 +2028,71 @@ describe('AntigravityAdapter · run_workflow 聚合卡', () => {
     expect(of(h.events, 'tool.upsert').some((e) => e.toolCallId.startsWith(`${childId}:`))).toBe(false);
     // 父级 invoke_subagent 卡保留
     expect(of(h.events, 'tool.upsert').some((e) => e.toolCallId === 'parent-sub-1')).toBe(true);
+  });
+
+  it('提供 catalogKey 时从 session/new 被动同步模型目录与官方 tier；未提供时不写入目录缓存', async () => {
+    const catalogKey = `test-passive-tier-${Date.now()}`;
+    cleanups.push(async () => forgetAntigravityCatalog(catalogKey));
+    const tierResponseHandler = `
+      if (message.method === 'session/new') {
+        result(message.id, {
+          ...state,
+          _meta: {
+            antigravity: {
+              tier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
+            },
+          },
+        });
+        update({ sessionUpdate: 'available_commands_update', availableCommands: [] });
+        continue;
+      }
+    `;
+
+    // 未传 catalogKey：不写缓存
+    const hNoKey = harness({
+      responseHandler: tierResponseHandler,
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+    });
+    await hNoKey.adapter.start();
+    expect(getAntigravityCatalog(catalogKey)).toBeUndefined();
+
+    // 传入 catalogKey：自动同步模型列表、完整 thought_level efforts 与 tier（不截断为单个 variant）
+    const hWithKey = harness({
+      catalogKey,
+      responseHandler: tierResponseHandler,
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+    });
+    await hWithKey.adapter.start();
+    expect(getAntigravityCatalog(catalogKey)?.models).toEqual([
+      expect.objectContaining({ slug: 'gemini-4-argon', efforts: ['low', 'medium', 'high'] }),
+      expect.objectContaining({ slug: 'gemini-3.8-flash', efforts: ['low'] }),
+    ]);
+    expect(getAntigravityCatalogTier(catalogKey)).toEqual({
+      id: 'g1-ultra-tier',
+      name: 'Google AI Ultra',
+    });
+
+    // 无 variant 矩阵的冷槽（如仅返回 configOptions + _meta.antigravity.tier）也能独立保活 tier
+    const coldKey = `test-passive-cold-tier-${Date.now()}`;
+    cleanups.push(async () => forgetAntigravityCatalog(coldKey));
+    const hCold = harness({
+      catalogKey: coldKey,
+      responseHandler: `
+        if (message.method === 'session/new') {
+          result(message.id, {
+            sessionId: state.sessionId,
+            configOptions: state.configOptions,
+            modes: state.modes,
+            _meta: { antigravity: { tier: { id: 'free-tier', name: 'Google AI Free' } } },
+          });
+          update({ sessionUpdate: 'available_commands_update', availableCommands: [] });
+          continue;
+        }
+      `,
+      promptHandler: `result(message.id, { stopReason: 'end_turn' });`,
+    });
+    await hCold.adapter.start();
+    expect(getAntigravityCatalog(coldKey)).toBeUndefined();
+    expect(getAntigravityCatalogTier(coldKey)).toEqual({ id: 'free-tier', name: 'Google AI Free' });
   });
 });

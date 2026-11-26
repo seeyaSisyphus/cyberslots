@@ -3,7 +3,7 @@ import { rootAffinityOf, sessionRootsOf } from '@shared/sessionRoots';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import type { DiffComment, SessionMeta, TurnRetryViewState, UnifiedMessage } from '@shared/types';
-import type { WebAnnotation, WebErrorReport, WebExternalAnnotationPayload } from '@shared/webBrowser';
+import type { WebErrorReport } from '@shared/webBrowser';
 
 import { translate } from '../i18n';
 import { removePendingMessage as removePendingMessageFromState } from './pendingMessages';
@@ -314,46 +314,6 @@ export function resolvePanelPath(roots: readonly string[], cwd: string, rawPath:
   return `${cwd.replace(/[\\/]+$/, '')}${sep}${rel}`;
 }
 
-/**
- * 批注消息模板（方案 §5.5）：header 恒英文（agent 面向），归属标注跟随界面语言。
- * external 站点整体改为「见批注」语义 — 禁止 agent 修改该站（它也改不了）。
- */
-export function buildWebAnnotationMessage(items: WebAnnotation[], zh: boolean): string {
-  const ownershipTag = (a: WebAnnotation): string => {
-    if (a.ownership === 'local') return zh ? '（工程本地）' : ' (project-local)';
-    if (a.ownership === 'env') return zh ? '（工程环境 — 用户在该环境观察到问题）' : ' (project environment — issue observed there)';
-    return '';
-  };
-  const allExternal = items.every((a) => a.ownership === 'external');
-  const header = allExternal
-    ? items.length > 1
-      ? `Reference annotations (${items.length}) — do NOT modify these sites`
-      : 'Reference annotation — do NOT modify this site'
-    : items.length > 1
-      ? `Browser annotations (${items.length}) — apply these changes`
-      : 'Browser annotation — apply this change';
-  const blocks = items.map((a, i) => {
-    const L: string[] = [];
-    if (items.length > 1) L.push(`## ${i + 1}`);
-    L.push(`Request: ${a.instruction}`);
-    if (a.selector) L.push(`Target: ${a.selector}`);
-    if (a.componentPath) L.push(`Component: ${a.componentPath}`);
-    if (a.framePath?.length) L.push(`Frame: ${a.framePath.join(' > ')}`);
-    if (a.shadowPath?.length) L.push(`Shadow: ${a.shadowPath.join(' > ')}`);
-    if (a.componentSource) L.push(`Source: ${a.componentSource}`);
-    if (a.microApp?.name || a.microApp?.url) L.push(`MicroApp: ${a.microApp.name} (${a.microApp.url})`);
-    L.push(`Page: ${a.title || a.url} — ${a.url}${ownershipTag(a)}`);
-    L.push(`Viewport: ${a.viewport.width}×${a.viewport.height} @${a.viewport.dpr}x; Scroll: ${a.scroll.x},${a.scroll.y}`);
-    if (a.selector || a.region) L.push(`Box: ${Math.round(a.box.x)},${Math.round(a.box.y)} ${Math.round(a.box.width)}×${Math.round(a.box.height)} (CSS px)`);
-    if (a.elementText) L.push(`Text: ${a.elementText}`);
-    if (a.styleSummary) L.push(`Style: ${a.styleSummary}`);
-    if (a.frameStale) L.push(zh ? '⚠ 批注采集期间页面发生过热更新，元素信息可能与当前页面不符。' : '⚠ Page hot-reloaded while annotating; element info may not match the current page.');
-    if (a.consoleErrors?.length) L.push(`Console errors:\n${a.consoleErrors.map((e) => `  - ${e}`).join('\n')}`);
-    return L.join('\n');
-  });
-  return [header, '', ...blocks].join('\n\n');
-}
-
 /** 一键反馈报错消息模板：header 恒英文（agent 面向），归属标注跟随界面语言。 */
 export function buildWebErrorReportMessage(rep: WebErrorReport, zh: boolean): string {
   const tag = rep.ownership === 'local'
@@ -370,32 +330,6 @@ export function buildWebErrorReportMessage(rep: WebErrorReport, zh: boolean): st
   if (rep.netErrors.length) {
     L.push('', `Network errors (latest ${rep.netErrors.length}):`, ...rep.netErrors.map((e) => `  - ${e}`));
   }
-  return L.join('\n');
-}
-
-/**
- * 外部窗口批注消息模板（来源 2 无 CDP 降级形态，V1.5）：header 恒英文
- * （agent 面向），降级说明跟随界面语言。没有 DOM/selector —— 坐标为整窗
- * 截图像素，消息里明说；整窗截图作末位附件（全局上下文）。
- */
-export function buildExternalAnnotationMessage(payload: WebExternalAnnotationPayload, zh: boolean): string {
-  const n = payload.items.length;
-  const header = n > 1
-    ? `External window annotations (${n}) — apply these changes`
-    : 'External window annotation — apply this change';
-  const L: string[] = [header, ''];
-  L.push(`Window: ${payload.windowTitle}`);
-  L.push(zh
-    ? `说明: 外部浏览器截图批注（无 CDP 降级形态）—— 无 DOM/selector 信息，坐标为整窗截图像素（${payload.width}×${payload.height}）。`
-    : `Note: external window screenshot annotations (degraded capture, no CDP) — no DOM/selector info; coordinates are pixels of the ${payload.width}×${payload.height} full-window screenshot.`);
-  payload.items.forEach((it, i) => {
-    L.push('', `## ${i + 1}`);
-    L.push(`Request: ${it.instruction}`);
-    // 相对位置描述：框中心在整窗截图上的百分比（与缩放/分辨率无关的粗定位）
-    const cx = Math.round(((it.box.x + it.box.width / 2) / payload.width) * 100);
-    const cy = Math.round(((it.box.y + it.box.height / 2) / payload.height) * 100);
-    L.push(`Region: ${Math.round(it.box.x)},${Math.round(it.box.y)} ${Math.round(it.box.width)}×${Math.round(it.box.height)} px (≈${cx}% across, ${cy}% down)`);
-  });
   return L.join('\n');
 }
 

@@ -42,9 +42,46 @@ export interface WebAnnotationEnv {
   cfg: () => WebBrowserSettings;
   ensureDebugger: (g: WebGroup, tab: WebTab) => Promise<Electron.Debugger>;
   ensureCapture: (g: WebGroup, tab: WebTab) => Promise<void>;
+  effectiveViewportSize?: (g: WebGroup, tab: WebTab) => { width: number; height: number } | null;
   focusMainWindow: () => void;
   pushState: (g: WebGroup) => void;
   send: (channel: string, payload: unknown) => void;
+}
+
+export interface CropRectInput {
+  box: { x: number; y: number; width: number; height: number };
+  pad: number;
+  bounds: { width: number; height: number };
+  imageSize: { width: number; height: number };
+  zoomFactor?: number;
+}
+
+/** 计算本地裁剪矩形（CSS 视口坐标 + page zoom → 截图物理像素 + 回缩目标尺寸）。 */
+export function computeLocalCropRect(input: CropRectInput): {
+  crop: { x: number; y: number; width: number; height: number };
+  targetSize: { width: number; height: number };
+} | null {
+  const { box, pad, bounds, imageSize } = input;
+  if (bounds.width <= 0 || bounds.height <= 0 || imageSize.width <= 0 || imageSize.height <= 0) return null;
+  const zoom = input.zoomFactor && Number.isFinite(input.zoomFactor) && input.zoomFactor > 0 ? input.zoomFactor : 1;
+  const dipX = Math.max(0, Math.min(bounds.width, (box.x - pad) * zoom));
+  const dipY = Math.max(0, Math.min(bounds.height, (box.y - pad) * zoom));
+  const dipRight = Math.max(dipX, Math.min(bounds.width, (box.x + box.width + pad) * zoom));
+  const dipBottom = Math.max(dipY, Math.min(bounds.height, (box.y + box.height + pad) * zoom));
+  const dipW = dipRight - dipX;
+  const dipH = dipBottom - dipY;
+  if (dipW <= 0 || dipH <= 0) return null;
+  const scaleX = imageSize.width / bounds.width;
+  const scaleY = imageSize.height / bounds.height;
+  const x = Math.max(0, Math.min(imageSize.width - 1, Math.round(dipX * scaleX)));
+  const y = Math.max(0, Math.min(imageSize.height - 1, Math.round(dipY * scaleY)));
+  const width = Math.max(0, Math.min(imageSize.width - x, Math.round(dipW * scaleX)));
+  const height = Math.max(0, Math.min(imageSize.height - y, Math.round(dipH * scaleY)));
+  if (width <= 0 || height <= 0) return null;
+  return {
+    crop: { x, y, width, height },
+    targetSize: { width: Math.max(1, Math.round(dipW)), height: Math.max(1, Math.round(dipH)) },
+  };
 }
 
 export class WebAnnotationRecorder {
@@ -222,6 +259,121 @@ export class WebAnnotationRecorder {
       this.env.pushState(g);
     } catch (err) {
       log.warn('web.annotate', 'activate failed', { sessionId, active }, err);
+    }
+  }
+
+  private annotationsOf(g: WebGroup): WebAnnotation[] {
+    return (g.annotations ??= []);
+  }
+
+  annotationsSnapshot(sessionId: string): WebAnnotation[] {
+    const g = this.env.groups.get(sessionId);
+    return g ? [...this.annotationsOf(g)] : [];
+  }
+
+  annotationUpdate(sessionId: string, annotationId: string, instruction: string): void {
+    const g = this.env.groups.get(sessionId);
+    if (!g) return;
+    const trimmed = instruction.trim();
+    if (!trimmed) return;
+    const item = this.annotationsOf(g).find((a) => a.id === annotationId);
+    if (!item || item.instruction === trimmed) return;
+    item.instruction = trimmed;
+    void this.broadcastAnnotations(g, false);
+  }
+
+  annotationRemove(sessionId: string, annotationId: string): void {
+    const g = this.env.groups.get(sessionId);
+    if (!g) return;
+    const prev = this.annotationsOf(g);
+    const next = prev.filter((a) => a.id !== annotationId);
+    if (next.length === prev.length) return;
+    g.annotations = next;
+    void this.broadcastAnnotations(g, true);
+  }
+
+  annotationClear(sessionId: string, ids?: string[]): void {
+    const g = this.env.groups.get(sessionId);
+    if (!g || !g.annotations?.length) return;
+    if (ids && ids.length > 0) {
+      const drop = new Set(ids);
+      const next = g.annotations.filter((a) => !drop.has(a.id));
+      if (next.length === g.annotations.length) return;
+      g.annotations = next;
+    } else {
+      g.annotations = [];
+    }
+    void this.broadcastAnnotations(g, true);
+  }
+
+  /** 主题切换时同步刷新已挂载 Shadow DOM（含常驻批注胶囊）的色板。 */
+  syncThemeToAll(mode: ResolvedMode): void {
+    for (const g of this.env.groups.values()) {
+      const tab = this.env.activeTab(g);
+      if (!tab || tab.dead || tab.frozen || !tab.view || !tab.isoContextId) continue;
+      if (tab.view.webContents.isDestroyed()) continue;
+      void this.evalInLayer(
+        g,
+        tab,
+        `window.__cyberAnnotate && window.__cyberAnnotate.setTheme && window.__cyberAnnotate.setTheme(${JSON.stringify(mode)})`,
+      ).catch(() => undefined);
+    }
+  }
+
+  async annotateListToggle(sessionId: string): Promise<void> {
+    const g = this.env.groups.get(sessionId);
+    if (!g) return;
+    const tab = this.env.activeTab(g);
+    if (!tab.dead && !tab.frozen && this.env.annotateSupported(g)) {
+      try {
+        await this.ensureLayerWorld(g, tab);
+        await this.syncAnnotationListToTab(g, tab);
+        const ok = await this.evalInLayer(g, tab, 'window.__cyberAnnotate ? window.__cyberAnnotate.toggleList() : false');
+        if (ok === true) return;
+      } catch {
+        /* 注入不可用则回退主窗面板 */
+      }
+    }
+    this.env.focusMainWindow();
+    this.env.send(IPC.webShortcut, { sessionId, key: 'annotate-list' });
+  }
+
+  private async broadcastAnnotations(g: WebGroup, pushViewState: boolean): Promise<void> {
+    const items = [...this.annotationsOf(g)];
+    this.env.send(IPC.webAnnotationsSync, { sessionId: g.sessionId, items });
+    if (pushViewState) this.env.pushState(g);
+    const tab = this.env.activeTab(g);
+    if (tab && !tab.dead && !tab.frozen && tab.view) {
+      await this.syncAnnotationListToTab(g, tab).catch(() => undefined);
+    }
+  }
+
+  async syncAnnotationListToTab(g: WebGroup, tab: WebTab): Promise<void> {
+    if (tab.dead || tab.frozen || !tab.view || tab.view.webContents.isDestroyed()) return;
+    const items = this.annotationsOf(g);
+    if (!items.length && !tab.isoContextId) return;
+    if (!this.env.annotateSupported(g)) return;
+    try {
+      await this.ensureLayerWorld(g, tab);
+      const compact = items.map((a) => ({
+        id: a.id,
+        instruction: a.instruction,
+        selector: a.selector,
+        url: a.url,
+        title: a.title,
+        region: a.region,
+        frameStale: a.frameStale,
+        ownership: a.ownership,
+        thumbDataUrl: a.thumbDataUrl,
+      }));
+      const opts = { lang: this.env.lang(), theme: this.env.theme() };
+      await this.evalInLayer(
+        g,
+        tab,
+        `window.__cyberAnnotate && window.__cyberAnnotate.setList(${JSON.stringify(compact)}, ${JSON.stringify(opts)})`,
+      );
+    } catch {
+      /* 页面尚在跳转或未建好隔离世界时不阻塞；did-stop-loading 会补同步 */
     }
   }
 
@@ -626,6 +778,29 @@ export class WebAnnotationRecorder {
       else void this.applyRecordState(g, tab, { recording: false });
       return;
     }
+    if (data.type === 'ann-update') {
+      const id = String(data.id ?? '');
+      const instruction = String(data.instruction ?? '').trim();
+      if (id && instruction) this.annotationUpdate(g.sessionId, id, instruction);
+      return;
+    }
+    if (data.type === 'ann-remove') {
+      const id = String(data.id ?? '');
+      if (id) this.annotationRemove(g.sessionId, id);
+      return;
+    }
+    if (data.type === 'ann-clear') {
+      this.annotationClear(g.sessionId);
+      return;
+    }
+    if (data.type === 'ann-resume') {
+      void this.annotate(g.sessionId, true);
+      return;
+    }
+    if (data.type === 'ann-send-all') {
+      this.env.send(IPC.webShortcut, { sessionId: g.sessionId, key: 'annotate-send-all' });
+      return;
+    }
     if (data.type !== 'submit') return;
     const info = (data.info ?? {}) as Record<string, unknown>;
     const action = data.action === 'collect' ? 'collect' : data.action === 'tochat' ? 'tochat' : 'send';
@@ -692,12 +867,26 @@ export class WebAnnotationRecorder {
     try {
       const crop = await this.cropElement(tab, ann.box, ann.region === true ? 0 : 16);
       if (crop) { ann.attachmentPath = crop.path; ann.thumbDataUrl = crop.dataUrl; }
-    } catch { /* 截图失败不阻塞批注 */ }
-    const evt: WebAnnotationEvent = { sessionId: g.sessionId, action, annotation: ann };
-    this.env.send(IPC.webAnnotation, evt);
-    if (action === 'collect' && tab.annotating) {
-      void this.evalInLayer(g, tab, `window.__cyberAnnotate && window.__cyberAnnotate.flashBadge(1, ${JSON.stringify(ann.box)})`).catch(() => undefined);
+    } catch { /* 截图失败不阻塞批注 */ } finally {
+      // 截图完毕由主进程精确恢复被临时隐藏的页内胶囊/抽屉，避免固定短定时提前显影拍进截图。
+      void this.evalInLayer(
+        g,
+        tab,
+        'window.__cyberAnnotate && window.__cyberAnnotate.restoreOverlay && window.__cyberAnnotate.restoreOverlay()',
+      ).catch(() => undefined);
     }
+    const evt: WebAnnotationEvent = { sessionId: g.sessionId, action, annotation: ann };
+    if (action === 'collect') {
+      this.annotationsOf(g).push(ann);
+      // 确立 IPC.webAnnotationsSync 为收集清单唯一写通道（不再补发 IPC.webAnnotation，避免与清空/发送竞态复活）。
+      await this.broadcastAnnotations(g, true);
+      const count = this.annotationsOf(g).length;
+      if (tab.annotating && count > 0) {
+        void this.evalInLayer(g, tab, `window.__cyberAnnotate && window.__cyberAnnotate.flashBadge(${count}, ${JSON.stringify(ann.box)})`).catch(() => undefined);
+      }
+      return;
+    }
+    this.env.send(IPC.webAnnotation, evt);
     if (action === 'send') {
       tab.annotating = false;
       this.env.pushState(g);
@@ -707,30 +896,36 @@ export class WebAnnotationRecorder {
   private async captureElementCrop(tab: WebTab, box: WebAnnotation['box'], pad = 16): Promise<Electron.NativeImage | null> {
     const view = tab.view;
     if (!view) return null;
-    const b = view.getBounds();
-    if (b.width === 0 || b.height === 0) return null;
-    const clip = {
-      x: Math.max(0, Math.round(box.x - pad)),
-      y: Math.max(0, Math.round(box.y - pad)),
-      width: Math.min(b.width, Math.round(box.width + pad * 2)),
-      height: Math.min(b.height, Math.round(box.height + pad * 2)),
-    };
-    if (clip.width <= 0 || clip.height <= 0) return null;
+    const g = this.env.groups.get(tab.sessionId);
+    const b = (g && this.env.effectiveViewportSize?.(g, tab)) ?? view.getBounds();
+    if (!b || b.width === 0 || b.height === 0) return null;
     const dbg = view.webContents.debugger;
     if (!dbg.isAttached()) return null;
     try {
-      // 契约 605：WebContentsView 截图必须走 fromSurface:true（Windows 下 false 会捕获宿主窗口）
+      // 契约 605：WebContentsView 截图必须走 fromSurface:true（Windows 下 false 会捕获宿主窗口）；
+      // 刻意不传 captureBeyondViewport / clip，避免 Chromium 视口 override 引发页面闪烁，改为本地裁剪。
       const result = await dbg.sendCommand('Page.captureScreenshot', {
         format: 'png',
         fromSurface: true,
-        captureBeyondViewport: true,
-        clip: { ...clip, scale: 1 },
       }) as { data?: string };
       if (!result.data) return null;
       const img = nativeImage.createFromBuffer(Buffer.from(result.data, 'base64'));
       if (img.isEmpty()) return null;
-      const dsf = img.getSize().width / clip.width;
-      return dsf > 1.01 ? img.resize({ width: clip.width, height: clip.height, quality: 'good' }) : img;
+      const zoom = typeof view.webContents.getZoomFactor === 'function' ? view.webContents.getZoomFactor() : 1;
+      const rect = computeLocalCropRect({
+        box,
+        pad,
+        bounds: { width: b.width, height: b.height },
+        imageSize: img.getSize(),
+        zoomFactor: zoom,
+      });
+      if (!rect) return null;
+      const cropped = img.crop(rect.crop);
+      if (cropped.isEmpty()) return null;
+      const dsf = cropped.getSize().width / rect.targetSize.width;
+      return dsf > 1.01
+        ? cropped.resize({ width: rect.targetSize.width, height: rect.targetSize.height, quality: 'good' })
+        : cropped;
     } catch {
       return null;
     }
@@ -770,6 +965,7 @@ export class WebAnnotationRecorder {
     framePath: string[] | undefined,
     shadowPath: string[] | undefined,
     selector: string,
+    scrollIntoView = false,
   ): Promise<{ x: number; y: number; width: number; height: number } | null> {
     const dbg = tab.dbg;
     if (!dbg || !tab.mainFrameId) return null;
@@ -779,8 +975,11 @@ export class WebAnnotationRecorder {
       for (const frameSel of framePath ?? []) {
         const contextId = tab.layerContexts.get(frameId) ?? (frameId === tab.mainFrameId ? tab.isoContextId : undefined);
         if (!contextId) return null;
+        const frameExpr = scrollIntoView
+          ? `(function(){const f=document.querySelector(${JSON.stringify(frameSel)});if(!f)return null;const r=f.getBoundingClientRect();if((r.bottom<=0||r.right<=0||r.top>=window.innerHeight||r.left>=window.innerWidth)&&typeof f.scrollIntoView==="function"){f.scrollIntoView({block:"nearest",inline:"nearest"});}return f;})()`
+          : `document.querySelector(${JSON.stringify(frameSel)})`;
         const found = await dbg.sendCommand('Runtime.evaluate', {
-          expression: `document.querySelector(${JSON.stringify(frameSel)})`,
+          expression: frameExpr,
           contextId,
           returnByValue: false,
         }) as { result?: { objectId?: string } };
@@ -800,6 +999,9 @@ export class WebAnnotationRecorder {
       }
       const leafContext = tab.layerContexts.get(frameId) ?? (frameId === tab.mainFrameId ? tab.isoContextId : undefined);
       if (!leafContext) return null;
+      const scrollSnippet = scrollIntoView
+        ? `if((r.bottom<=0||r.right<=0||r.top>=window.innerHeight||r.left>=window.innerWidth)&&typeof el.scrollIntoView==="function"){el.scrollIntoView({block:"nearest",inline:"nearest"});r=el.getBoundingClientRect();}`
+        : '';
       const expression = `(function(){
         let root = document;
         for (const s of ${JSON.stringify(shadowPath ?? [])}) {
@@ -809,7 +1011,8 @@ export class WebAnnotationRecorder {
         }
         const el = root.querySelector(${JSON.stringify(selector)});
         if (!el) return null;
-        const r = el.getBoundingClientRect();
+        let r = el.getBoundingClientRect();
+        ${scrollSnippet}
         return { x: r.x, y: r.y, width: r.width, height: r.height };
       })()`;
       const res = await dbg.sendCommand('Runtime.evaluate', {
@@ -855,9 +1058,10 @@ export class WebAnnotationRecorder {
     };
     try {
       if (req.full) {
-        const b = tab.view.getBounds();
-        if (b.width === 0 || b.height === 0) return { ok: false, reason: 'no-view' };
-        return done(await this.cropElement(tab, { x: 0, y: 0, width: b.width, height: b.height }, 0));
+        const b = this.env.effectiveViewportSize?.(g, tab) ?? tab.view.getBounds();
+        if (!b || b.width === 0 || b.height === 0) return { ok: false, reason: 'no-view' };
+        const zoom = typeof tab.view.webContents.getZoomFactor === 'function' ? (tab.view.webContents.getZoomFactor() || 1) : 1;
+        return done(await this.cropElement(tab, { x: 0, y: 0, width: b.width / zoom, height: b.height / zoom }, 0));
       }
       if (!req.box) return { ok: false, reason: 'error' };
       const pad = req.region === true ? 0 : 16;
@@ -866,12 +1070,14 @@ export class WebAnnotationRecorder {
           let rect: { x: number; y: number; width: number; height: number } | null = null;
           try {
             if (req.framePath?.length || req.shadowPath?.length) {
-              rect = await this.evalDeepRect(tab, req.framePath, req.shadowPath, req.selector);
+              rect = await this.evalDeepRect(tab, req.framePath, req.shadowPath, req.selector, true);
             } else {
               rect = await this.evalInLayer(
                 g, tab,
                 `(function(){const el=document.querySelector(${JSON.stringify(req.selector)});if(!el)return null;`
-                + 'const r=el.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};})()',
+                + 'let r=el.getBoundingClientRect();'
+                + 'if((r.bottom<=0||r.right<=0||r.top>=window.innerHeight||r.left>=window.innerWidth)&&typeof el.scrollIntoView==="function"){el.scrollIntoView({block:"nearest",inline:"nearest"});r=el.getBoundingClientRect();}'
+                + 'return {x:r.x,y:r.y,width:r.width,height:r.height};})()',
               ) as { x: number; y: number; width: number; height: number } | null;
             }
           } catch { rect = null; }

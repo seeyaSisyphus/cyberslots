@@ -7,7 +7,10 @@ import {
   antigravityQuotaResetAt,
   antigravityQuotaStatus,
   antigravityRequiredQuotaWindows,
+  antigravityUsageModelsInclude,
   classifyAntigravityAccountError,
+  extractAntigravityUsageGroupMeta,
+  hasAntigravityQuotaReachedHeader,
   isAntigravityQuotaNoticeText,
   parseAntigravityQuotaResetMs,
   parseAntigravityUsage,
@@ -228,14 +231,24 @@ describe('antigravityQuota', () => {
     expect(antigravityQuotaResetAt(weeklyOnly, 'thirdParty')).toBe(RESET_3P_WEEKLY);
   });
 
-  it('普通文本形式的官方额度通知可识别，但正常讨论 quota 不误判', () => {
+  it('普通文本形式的官方额度通知可识别（含 Third-party 模板），但正常讨论 quota 不误判', () => {
     expect(isAntigravityQuotaNoticeText('\n⚠ Individual quota reached. Please upgrade your subscription\nto increase your limits. Resets in 12h9m10s.\n')).toBe(true);
     expect(isAntigravityQuotaNoticeText('我先检查文件。\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 59m12s.')).toBe(true);
     expect(isAntigravityQuotaNoticeText('Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 54.3s.')).toBe(true);
     expect(isAntigravityQuotaNoticeText('Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 0s.')).toBe(true);
+    expect(isAntigravityQuotaNoticeText('\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s.\n')).toBe(true);
+    expect(isAntigravityQuotaNoticeText('我先看文件。\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription\nto increase your limits. Resets in 59m12s.')).toBe(true);
+    expect(isAntigravityQuotaNoticeText('Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 0s.')).toBe(true);
+    expect(isAntigravityQuotaNoticeText('\n⚠ Third-Party Quota Reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s\n')).toBe(true);
+    expect(isAntigravityQuotaNoticeText('INDIVIDUAL QUOTA REACHED. Please upgrade your subscription to increase your limits. Resets in 2h30m')).toBe(true);
     expect(isAntigravityQuotaNoticeText('请分析 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 12h9m10s.')).toBe(false);
+    expect(isAntigravityQuotaNoticeText('请分析 Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s.')).toBe(false);
     expect(isAntigravityQuotaNoticeText('Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 12h9m10s.\n接下来我继续执行')).toBe(false);
+    expect(isAntigravityQuotaNoticeText('Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s.\n接下来我继续执行')).toBe(false);
     expect(isAntigravityQuotaNoticeText('quota exceeded')).toBe(false);
+    expect(hasAntigravityQuotaReachedHeader('Individual quota reached')).toBe(true);
+    expect(hasAntigravityQuotaReachedHeader('Third-party quota reached')).toBe(true);
+    expect(hasAntigravityQuotaReachedHeader('disk quota reached')).toBe(false);
   });
 
   it('非 SUCCESS 按 auth / restricted / unavailable 分类，且保留原始诊断', () => {
@@ -350,6 +363,11 @@ describe('antigravityQuota', () => {
         'Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h3m.',
       ),
     ).toBe(true);
+    expect(
+      parseAntigravityQuotaResetMs(
+        'Antigravity 当前账号或模型通道额度已耗尽：⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s.',
+      ),
+    ).toBe((4 * 3600 + 56 * 60 + 47) * 1000);
     expect(parseAntigravityQuotaResetMs('RESOURCE_EXHAUSTED: quota exceeded')).toBeUndefined();
     expect(parseAntigravityQuotaResetMs('Resets in 1h7m24s.')).toBeUndefined();
     expect(
@@ -419,5 +437,123 @@ describe('antigravityQuota', () => {
     const exhaustedQuota = parseAntigravityUsage(fiveHourExhausted, 1);
     expect(antigravityQuotaStatus(exhaustedQuota, 'gemini')).toBe('exhausted');
     expect(antigravityQuotaResetAt(exhaustedQuota, 'gemini')).toBe(RESET_5H);
+  });
+
+  it('extractAntigravityUsageGroupMeta 提取 /usage 各组模型数量与变更指纹（区分 Paid Pro 8 模型 vs Trial Pro 2 模型）', () => {
+    const paidMeta = extractAntigravityUsageGroupMeta(REAL_USAGE);
+    expect(paidMeta?.groupModelCounts).toEqual({ gemini: 8 });
+    expect(paidMeta?.signature).toContain('gemini:Models within this group:');
+
+    const trialUsage: AntigravityHeadlessResult = {
+      status: 'SUCCESS',
+      response: '',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              description: 'Models within this group: Gemini 4 Hydrogen, Gemini 3.8 Flash',
+              buckets: [
+                { window: 'weekly', remaining_fraction: 0.94 },
+                { window: '5h', remaining_fraction: 0.77 },
+              ],
+            },
+            {
+              name: 'Claude and GPT models',
+              description: 'Models within this group: Claude Sonnet 4.6, Claude Opus 4.6, GPT-OSS 120B',
+              buckets: [
+                { window: 'weekly', remaining_fraction: 1 },
+                { window: '5h', remaining_fraction: 1 },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const trialMeta = extractAntigravityUsageGroupMeta(trialUsage);
+    expect(trialMeta?.groupModelCounts).toEqual({ gemini: 2, thirdParty: 3 });
+    expect(trialMeta?.signature).not.toBe(paidMeta?.signature);
+    expect(antigravityUsageModelsInclude(trialMeta?.groupModels, 'gemini', 'gemini-4-hydrogen')).toBe(true);
+    expect(antigravityUsageModelsInclude(trialMeta?.groupModels, 'gemini', 'gemini-4-neon')).toBe(false);
+    expect(antigravityUsageModelsInclude(trialMeta?.groupModels, 'thirdParty', 'claude-opus-4-6-thinking')).toBe(true);
+    expect(antigravityUsageModelsInclude(trialMeta?.groupModels, 'thirdParty', 'claude-opus-5-5')).toBe(false);
+    expect(antigravityUsageModelsInclude(trialMeta?.groupModels, 'thirdParty', 'gpt-oss-120b-medium')).toBe(true);
+    expect(antigravityUsageModelsInclude(paidMeta?.groupModels, 'gemini', 'gemini-pro-orchestrator-neon')).toBe(true);
+
+    // 同通道拆分多组（Claude + GPT）累加不覆写，且括号内逗号与句末尾注不虚增计数
+    const splitGroups: AntigravityHeadlessResult = {
+      status: 'SUCCESS',
+      response: '',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              name: 'Gemini Models',
+              description: 'Models within this group: Gemini 4 (Fast, Pro), Gemini 5 Nova. Subject to fair use.',
+              buckets: [{ window: 'weekly', remaining_fraction: 0.7, reset_time: '2026-11-15T00:00:00.000Z' }],
+            },
+            {
+              name: 'Claude Models',
+              description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+              buckets: [],
+            },
+            {
+              name: 'GPT Models',
+              description: 'Models within this group: GPT-OSS 120B',
+              buckets: [],
+            },
+          ],
+        },
+      },
+    };
+    const splitMeta = extractAntigravityUsageGroupMeta(splitGroups);
+    expect(splitMeta?.groupModelCounts).toEqual({ gemini: 2, thirdParty: 3 });
+    expect(antigravityUsageModelsInclude(splitMeta?.groupModels, 'gemini', 'gemini-5-nova')).toBe(true);
+    expect(extractAntigravityUsageGroupMeta({ status: 'ERROR', response: '' })).toBeUndefined();
+
+    // 纯 Gemini 周窗 Free 账号（无 5h、无 thirdParty）：正常判 available/exhausted，绝不卡在 unknown
+    const weeklyOnlyAvailable = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        response: '',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [{ window: 'weekly', remaining_fraction: 0.6, reset_time: '2026-11-15T00:00:00.000Z' }],
+              },
+            ],
+          },
+        },
+      },
+      1,
+    );
+    expect(antigravityQuotaStatus(weeklyOnlyAvailable, 'gemini')).toBe('available');
+    expect(antigravityQuotaResetAt(weeklyOnlyAvailable, 'gemini')).toBe(RESET_GEMINI_WEEKLY);
+
+    const weeklyOnlyExhausted = parseAntigravityUsage(
+      {
+        status: 'SUCCESS',
+        response: '',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [{ window: 'weekly', remaining_fraction: 0, reset_time: '2026-11-15T00:00:00.000Z' }],
+              },
+            ],
+          },
+        },
+      },
+      1,
+    );
+    expect(antigravityQuotaStatus(weeklyOnlyExhausted, 'gemini')).toBe('exhausted');
+    expect(antigravityQuotaResetAt(weeklyOnlyExhausted, 'gemini')).toBe(RESET_GEMINI_WEEKLY);
   });
 });

@@ -543,4 +543,134 @@ describe('RaceSetup DSH 角色选择与模式独立呈现', () => {
     expect(suggestBtn.className).toContain('font-semibold');
     expect(offBtn.getAttribute('data-active')).toBe('false');
   });
+
+  it('从设置预填 defaultMaxRepairRounds 并在本场可覆盖（透传 maxRepairRounds 给 raceCreate）', async () => {
+    useChatStore.setState({
+      settings: {
+        ...(useChatStore.getState().settings as unknown as Record<string, unknown>),
+        race: {
+          ...((useChatStore.getState().settings as unknown as { race: Record<string, unknown> }).race),
+          defaultMaxRepairRounds: 3,
+        },
+      } as never,
+    });
+    renderSetup();
+    await flush();
+
+    const opt3 = document.querySelector('[data-race-repair-option="3"]') as HTMLButtonElement | null;
+    const opt8 = document.querySelector('[data-race-repair-option="8"]') as HTMLButtonElement | null;
+    expect(opt3?.getAttribute('aria-checked')).toBe('true');
+    expect(opt8?.getAttribute('aria-checked')).toBe('false');
+
+    click(opt8!);
+    expect(opt8?.getAttribute('aria-checked')).toBe('true');
+    typePrompt('修复轮次测试');
+    await act(async () => {
+      fireButton().click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(raceCreatePayload?.maxRepairRounds).toBe(8);
+  });
+
+  it('P1-3 & P2-4：禁用选手 C 时收敛 defaultDesignateStrategy / clone / checkbox 切换，并克隆恢复 designateComment', async () => {
+    const latestPayload = (): Record<string, unknown> | undefined => raceCreatePayload;
+    // 1. 默认设置禁用选手 C 但残留 adoptC：打开即收敛到 adoptA，发令不提交 adoptC
+    useChatStore.setState({
+      settings: {
+        ...(useChatStore.getState().settings as unknown as Record<string, unknown>),
+        race: {
+          ...((useChatStore.getState().settings as unknown as { race: Record<string, unknown> }).race),
+          enableRacerC: false,
+          defaultPreJudgeMode: 'designate',
+          defaultDesignateStrategy: 'adoptC',
+        },
+      } as never,
+    });
+    renderSetup();
+    await flush();
+
+    expect(document.body.textContent).not.toContain('采纳 C');
+    typePrompt('默认收敛测试');
+    await act(async () => {
+      fireButton().click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(latestPayload()?.preJudgeMode).toBe('designate');
+    expect(latestPayload()?.designateStrategy).toBe('adoptA');
+
+    // 2. 克隆启用 C + preferC + designateComment，随后关闭选手 C 立即收敛并保留评语
+    raceCreatePayload = undefined;
+    act(() => {
+      useRaceStore.getState().openSetup({
+        raceId: 'r-prev',
+        prompt: 'prev',
+        cwd: '/test',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'codex', modelId: 'gpt-5' },
+          racerC: { engine: 'kimi', modelId: 'k3' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'dsh', modelId: 'deepseek-r1', effort: 'max' },
+          auditor: { engine: 'codex', modelId: 'gpt-5' },
+        },
+        includeC: true,
+        preJudgeMode: 'designate',
+        designateStrategy: 'preferC',
+        designateComment: '保留边界校验',
+        maxRepairRounds: 5,
+      });
+    });
+    await flush();
+
+    const commentBox = [...document.querySelectorAll('textarea')].find(
+      (el) => el.getAttribute('placeholder')?.includes('评语') || el.value === '保留边界校验',
+    ) as HTMLTextAreaElement | undefined;
+    expect(commentBox?.value).toBe('保留边界校验');
+    expect(document.body.textContent).toContain('以 C 为准');
+
+    const racerCLabel = [...document.querySelectorAll('label')].find((l) => l.textContent?.includes('选手 C'));
+    const racerCCheckbox = racerCLabel?.querySelector('input[type="checkbox"]') as HTMLInputElement | undefined;
+    expect(racerCCheckbox?.checked).toBe(true);
+    act(() => racerCCheckbox!.click());
+    await flush();
+
+    expect(document.body.textContent).not.toContain('以 C 为准');
+    typePrompt('关闭 C 收敛测试');
+    await act(async () => {
+      fireButton().click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(latestPayload()?.designateStrategy).toBe('adoptA');
+    expect(latestPayload()?.designateComment).toBe('保留边界校验');
+
+    // 3. 克隆时若 includeC 已为 false 且携带 adoptC，打开即收敛
+    raceCreatePayload = undefined;
+    act(() => {
+      useRaceStore.getState().openSetup({
+        raceId: 'r-prev-2',
+        prompt: 'prev-2',
+        cwd: '/test',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'codex', modelId: 'gpt-5' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'dsh', modelId: 'deepseek-r1', effort: 'max' },
+          auditor: { engine: 'codex', modelId: 'gpt-5' },
+        },
+        includeC: false,
+        preJudgeMode: 'designate',
+        designateStrategy: 'preferC',
+        designateComment: '只保留注释',
+        maxRepairRounds: 3,
+      });
+    });
+    await flush();
+    typePrompt('克隆已禁用 C 收敛测试');
+    await act(async () => {
+      fireButton().click();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(latestPayload()?.designateStrategy).toBe('adoptA');
+    expect(latestPayload()?.designateComment).toBe('只保留注释');
+  });
 });

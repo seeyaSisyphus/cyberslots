@@ -56,10 +56,21 @@ describe('reconcileLoaded（载入期对账）', () => {
     }
   });
 
-  it('judging 纯等待用户：不是打断（等采纳 / 已出方案等批注定稿）', () => {
+  it('judging 纯等待用户：不是打断（等采纳 / 已出方案等批注定稿 / finalPlanVersion=0 空批注 / 双批注已收敛 revisionPending=false）', () => {
     expect(reconcileLoaded([race({ stage: 'judging' })], ALIVE)[0]?.interrupted).toBe(false);
     const planned = race({ stage: 'judging', adopt: { strategy: 'adoptA' }, finalPlan: '方案', finalPlanVersion: 1, annotations: [] });
     expect(reconcileLoaded([planned], ALIVE)[0]?.interrupted).toBe(false);
+    const versionZero = race({ stage: 'judging', adopt: { strategy: 'adoptA' }, finalPlan: '方案', finalPlanVersion: 0, annotations: [] });
+    expect(reconcileLoaded([versionZero], ALIVE)[0]?.interrupted).toBe(false);
+    const settledDouble = race({
+      stage: 'judging',
+      adopt: { strategy: 'adoptA' },
+      finalPlan: '方案 v2',
+      finalPlanVersion: 2,
+      annotations: ['批注1', '批注2'],
+      revisionPending: false,
+    });
+    expect(reconcileLoaded([settledDouble], ALIVE)[0]?.interrupted).toBe(false);
   });
 
   it('judging 但裁判在出方案（已采纳未出方案）/ 批注已提交待修订：按打断恢复', () => {
@@ -67,6 +78,15 @@ describe('reconcileLoaded（载入期对账）', () => {
     expect(reconcileLoaded([fusing], ALIVE)[0]?.interrupted).toBe(true);
     const revising = race({ stage: 'judging', adopt: { strategy: 'adoptA' }, finalPlan: '方案', finalPlanVersion: 1, annotations: ['改'] });
     expect(reconcileLoaded([revising], ALIVE)[0]?.interrupted).toBe(true);
+    const explicitPending = race({
+      stage: 'judging',
+      adopt: { strategy: 'adoptA' },
+      finalPlan: '方案 v2',
+      finalPlanVersion: 2,
+      annotations: ['改'],
+      revisionPending: true,
+    });
+    expect(reconcileLoaded([explicitPending], ALIVE)[0]?.interrupted).toBe(true);
   });
 
   it('AI 初审在飞（未收场无推荐未采纳）：评审链已随进程死，按打断恢复；designate / off / 已收场不算', () => {

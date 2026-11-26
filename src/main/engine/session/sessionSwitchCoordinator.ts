@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { antigravityAccountPoolSupported } from '@shared/antigravity';
+import { antigravityAccountPoolSupported, formatAntigravityAccountLabel } from '@shared/antigravity';
 import type {
   AppSettings,
   EngineEvent,
@@ -130,7 +130,7 @@ export interface SwitchHost {
   documentPlan: (s: LiveSession) => { nativeExtensions: Set<string>; forcedExtractExtensions: Set<string> };
   resetSwarmOnSwitch?: (sessionId: string) => void;
   readonly agyRecovery?: Partial<
-    Pick<SessionAccountRecovery, 'hasSlot' | 'isLoggedOut' | 'pickUsableSlot' | 'isSlotModelUnavailable'>
+    Pick<SessionAccountRecovery, 'hasSlot' | 'isLoggedOut' | 'pickUsableSlot' | 'isSlotModelUnavailable' | 'slotEmail'>
   >;
 }
 
@@ -308,7 +308,7 @@ export class SessionSwitchCoordinator {
       agentPreset: src.meta.agentPreset,
       subagentOverrides: src.meta.subagentOverrides,
       permissionMode: normalizePermissionMode(src.meta.engine, src.meta.permissionMode),
-      planMode: planModeSupported(src.meta.engine, src.meta.agentPreset) ? src.meta.planMode : false,
+      planMode: !opts?.sidechat && planModeSupported(src.meta.engine, src.meta.agentPreset) ? src.meta.planMode : false,
       engineSessionId: fileFork?.engineSessionId ?? native?.engineSessionId,
       forkPendingFromId: fileFork?.forkPendingFromId ?? lazyFork?.threadId,
       forkPendingLastTurnId: lazyFork?.lastTurnId,
@@ -342,14 +342,18 @@ export class SessionSwitchCoordinator {
     // sidechat 依附源会话且隐藏 forkSeedCount 之前历史，只以「快照点」继续问答；
     // 忙源切换公告仅用于普通 fork 对话与切引擎。
     if (sourceBusy && !opts?.sidechat) await this.appendBusyHandoverNote(id, !!forkedWorktree);
-    if (branchFallback && history.length > 0) {
+    if (branchFallback && history.length > 0 && inheritedSlot.slot !== undefined) {
+      const slotLabel = formatAntigravityAccountLabel(
+        inheritedSlot.slot,
+        this.host.agyRecovery?.slotEmail?.(inheritedSlot.slot),
+      );
       const note: UnifiedMessage = {
         kind: 'system',
         id: randomUUID(),
         turnId: -1,
         text: L(
-          `⚠ Antigravity 账号 ${inheritedSlot.slot} 不支持原模型 ${branchFallback.fromModelId}，分支已自动切换为 ${branchFallback.toModelId}。`,
-          `⚠ Antigravity account ${inheritedSlot.slot} does not support model ${branchFallback.fromModelId}; this branch switched to ${branchFallback.toModelId}.`,
+          `⚠ Antigravity ${slotLabel} 不支持原模型 ${branchFallback.fromModelId}，分支已自动切换为 ${branchFallback.toModelId}。`,
+          `⚠ Antigravity ${slotLabel} does not support model ${branchFallback.fromModelId}; this branch switched to ${branchFallback.toModelId}.`,
         ),
         createdAt: Date.now(),
       };

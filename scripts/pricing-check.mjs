@@ -179,16 +179,22 @@ export function disposeWorktreeService() {}
 export default {};
 `;
 
-const BUNDLE_ENTRY = `
-export * from ${JSON.stringify('@@ROOT@@/src/main/usage/pricingPages.ts')};
-export * from ${JSON.stringify('@@ROOT@@/src/main/usage/pricingAudit.ts')};
-export { BUILTIN_TABLE_FOR_TEST, findPricing, entryCurrency, pricingFingerprint } from ${JSON.stringify('@@ROOT@@/src/main/usage/pricing.ts')};
-export { writeJsonAtomic } from ${JSON.stringify('@@ROOT@@/src/main/util/atomicFile.ts')};
-export { parsePricingCheckReport, summarizePricingCheckReport, PRICING_CHECK_REPORT_VERSION, BASELINE_ROWS_UNKNOWN, VENDOR_IDS } from ${JSON.stringify('@@ROOT@@/src/shared/pricingCheck.ts')};
-export { stampLabel } from ${JSON.stringify('@@ROOT@@/src/shared/dates.ts')};
-export { cutText } from ${JSON.stringify('@@ROOT@@/src/shared/text.ts')};
-export { defaultDataDir, readPointerWithSource } from ${JSON.stringify('@@ROOT@@/src/main/config/dataDir.ts')};
+function buildBundleEntry(root = ROOT) {
+  // Windows 的反斜杠在 JS 字符串字面量里会变成转义序列（如 \d \c 被吞掉）；
+  // 统一转为 `/` 并走 JSON.stringify，同时避免 replaceAll 对 `$` 序列的特殊解释。
+  const posixRoot = root.replaceAll('\\', '/');
+  const spec = (rel) => JSON.stringify(`${posixRoot}/${rel}`);
+  return `
+export * from ${spec('src/main/usage/pricingPages.ts')};
+export * from ${spec('src/main/usage/pricingAudit.ts')};
+export { BUILTIN_TABLE_FOR_TEST, findPricing, entryCurrency, pricingFingerprint } from ${spec('src/main/usage/pricing.ts')};
+export { writeJsonAtomic } from ${spec('src/main/util/atomicFile.ts')};
+export { parsePricingCheckReport, summarizePricingCheckReport, PRICING_CHECK_REPORT_VERSION, BASELINE_ROWS_UNKNOWN, VENDOR_IDS } from ${spec('src/shared/pricingCheck.ts')};
+export { stampLabel } from ${spec('src/shared/dates.ts')};
+export { cutText } from ${spec('src/shared/text.ts')};
+export { defaultDataDir, readPointerWithSource } from ${spec('src/main/config/dataDir.ts')};
 `;
+}
 
 /** 用 esbuild 把真实 TS 真源打成一个临时 ESM bundle（不新增依赖、不入库）。 */
 async function buildBundle() {
@@ -215,7 +221,7 @@ async function buildBundleInto(dir, esbuild) {
   await writeFile(join(stubDir, 'logger.mjs'), LOGGER_STUB, 'utf8');
   await writeFile(join(stubDir, 'worktree.mjs'), WORKTREE_STUB, 'utf8');
   const entry = join(dir, 'entry.ts');
-  await writeFile(entry, BUNDLE_ENTRY.replaceAll('@@ROOT@@', ROOT), 'utf8');
+  await writeFile(entry, buildBundleEntry(ROOT), 'utf8');
   // #endregion bundle-writes
   const outfile = join(dir, 'bundle.mjs');
   const stubs = [
@@ -672,6 +678,18 @@ async function runSelftest(mod, opts) {
   check('cutText-surrogate-safe', mod.cutText('\u{1F600}\u{1F600}', 3) === '\u{1F600}');
   check('baseline-fingerprint', typeof mod.baselineFingerprint(mod.BUILTIN_TABLE_FOR_TEST) === 'string');
 
+  // 6) Windows 含反斜杠 / $ 符号的根路径不会在 entry.ts 字面量里变成转义序列
+  const winEntry = buildBundleEntry('D:\\demo\\cyberslots');
+  check(
+    'bundle-entry-win-slash',
+    winEntry.includes('"D:/demo/cyberslots/src/main/usage/pricing.ts"') && !winEntry.includes('\\d'),
+  );
+  const dollarEntry = buildBundleEntry('C:\\my$app\\repo');
+  check(
+    'bundle-entry-dollar',
+    dollarEntry.includes('"C:/my$app/repo/src/main/usage/pricing.ts"'),
+  );
+
   return failures;
 }
 
@@ -748,4 +766,4 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   void main().then((code) => process.exit(code));
 }
 
-export { buildBundle, fetchPage, parseArgs, resolveReportTarget, runCheck, runSelftest, USAGE };
+export { buildBundle, buildBundleEntry, fetchPage, parseArgs, resolveReportTarget, runCheck, runSelftest, USAGE };

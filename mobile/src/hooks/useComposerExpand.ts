@@ -284,6 +284,7 @@ export function useMobileComposerFloatMotion(
     const hostHeight = hostEl ? hostEl.clientHeight : 0;
     const currentRectH = slotEl.getBoundingClientRect().height;
     const naturalH = measureNaturalHeight();
+    const slotPadTop = Number.parseFloat(getComputedStyle(slotEl).paddingTop) || 0;
     const fromHeight = isExpanding
       ? prevPhase === 'collapsing'
         ? currentRectH
@@ -293,9 +294,9 @@ export function useMobileComposerFloatMotion(
         : currentRectH;
     const toHeight = isExpanding ? hostHeight : naturalH;
     if (placeholderRef.current && naturalH > 0) {
-      // 占位块高度必须 1:1 严格对齐卡片在静态文档流中的真实高度，
-      // 严禁扣减内边距，确保收起落定卸载占位块交接回文档流瞬间高度残差严格为 0px，底下的消息列表绝无任何跳变闪烁。
-      placeholderRef.current.style.height = `${naturalH}px`;
+      // outerRef 已自带 pt-1，floating 态下 slotEl 同样带有 pt-1；
+      // 占位块高度扣除 slotEl 自身顶部内边距，确保收起卸载占位块时 outerRef 高度残差严格为 0px。
+      placeholderRef.current.style.height = `${Math.max(0, naturalH - slotPadTop)}px`;
     }
     const fromOpacity = isExpanding
       ? prevPhase === 'collapsing' && backdropEl

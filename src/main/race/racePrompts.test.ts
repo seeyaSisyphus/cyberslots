@@ -15,6 +15,7 @@ import {
   judgeFusePrompt,
   judgePlanFixPrompt,
   parseAuditVerdict,
+  parsePreJudgeRecommendation,
   repairPrompt,
   taskWithRaceContext,
   taskWithSeed,
@@ -513,6 +514,51 @@ describe('builderPrompt / auditPrompt / followUpTurnPrompt · 换人结构化交
     expect(handoff).toContain('## 方案正文');
   });
 
+  it('P1-2 builderPrompt: cleanRedo=true 使用干净基线重做导语且不带「保留前任改动」；仅 userNotes 无脏交接时不注入交接纪律', () => {
+    const cleanPrompt = builderPrompt('## 方案正文', {
+      cleanRedo: true,
+      userNotes: ['保持导出签名'],
+    });
+    expect(cleanPrompt).toContain('干净回退至基线');
+    expect(cleanPrompt).toContain('【用户中途补充指令（必须一并遵守）】');
+    expect(cleanPrompt).toContain('1. 保持导出签名');
+    expect(cleanPrompt).not.toContain('保留前任已正确落实的改动');
+    expect(cleanPrompt).not.toContain('工作区可能留有部分改动');
+    expect(cleanPrompt).not.toContain('接手纪律');
+
+    const notesOnly = builderPrompt('## 方案正文', {
+      userNotes: ['增加空值保护'],
+    });
+    expect(notesOnly).toContain('请严格按照下面这份**最终方案**');
+    expect(notesOnly).toContain('1. 增加空值保护');
+    expect(notesOnly).not.toContain('接手纪律');
+    expect(notesOnly).not.toContain('保留前任已正确落实的改动');
+    expect(notesOnly).not.toContain('中途接手');
+  });
+
+  it('P1-2 repairPrompt: cleanRedo=true 说明基线已回退且不带「保留前任改动」及脏改动摘要', () => {
+    const cleanRepair = repairPrompt(['修复空指针'], {
+      cleanRedo: true,
+      finalPlan: '## 方案正文',
+      changesDigest: 'M dirty.ts (+1/-0)',
+      auditBody: '### Audit\n1. 修复空指针',
+      handoff: {
+        reason: 'failed',
+        errorSummary: 'old crash',
+        lastProgress: 'half done',
+        userNotes: ['顺便补单测'],
+      },
+    });
+    expect(cleanRepair).toContain('干净回退至基线');
+    expect(cleanRepair).toContain('【最终方案】');
+    expect(cleanRepair).toContain('1. 顺便补单测');
+    expect(cleanRepair).not.toContain('保留前任已正确落实的改动');
+    expect(cleanRepair).not.toContain('接手纪律');
+    expect(cleanRepair).not.toContain('M dirty.ts');
+    expect(cleanRepair).not.toContain('old crash');
+    expect(cleanRepair).not.toContain('half done');
+  });
+
   it('auditPrompt 传入用户补充审计关注点时自动附带核查列表', () => {
     const out = auditPrompt('## 方案', 'M a.ts (+1/-0)', { userNotes: ['重点核查并发锁顺序'] });
     expect(out).toContain('【用户补充审计关注点（请一并重点核查）】');
@@ -530,5 +576,32 @@ describe('builderPrompt / auditPrompt / followUpTurnPrompt · 换人结构化交
     expect(auditFollow).toContain('1. 检查回滚路径');
     expect(auditFollow).toContain('2. 核对类型');
     expect(auditFollow).toContain('VERDICT: PASS');
+  });
+});
+
+describe('parsePreJudgeRecommendation', () => {
+  it('解析合法 adoptX / preferX 并提取一句话结论', () => {
+    const text = '## 推荐策略\npreferB\n\n## 一句话结论\nB 方案边界更干净\n\n## 推荐理由\n1. 更简洁';
+    expect(parsePreJudgeRecommendation(text)).toEqual({
+      strategy: 'preferB',
+      summary: 'B 方案边界更干净',
+      detail: text,
+    });
+  });
+
+  it('传入 activeRacers 时仅允许活跃选手（兼容 A/B 与 racerA/racerB），幻觉/已剔除字母返回 null', () => {
+    const recommendC = '## 推荐策略\nadoptC\n\n## 一句话结论\n推荐 C';
+    expect(parsePreJudgeRecommendation(recommendC)).not.toBeNull();
+    expect(parsePreJudgeRecommendation(recommendC, ['A', 'B'])).toBeNull();
+    expect(parsePreJudgeRecommendation(recommendC, ['racerA', 'racerB'])).toBeNull();
+
+    const preferB = '## 推荐策略\npreferB\n\n## 一句话结论\n选 B';
+    expect(parsePreJudgeRecommendation(preferB, ['racerA', 'racerB'])?.strategy).toBe('preferB');
+    expect(parsePreJudgeRecommendation(preferB, ['A'])).toBeNull();
+  });
+
+  it('未出现任何策略关键词或空文本时返回 null', () => {
+    expect(parsePreJudgeRecommendation('')).toBeNull();
+    expect(parsePreJudgeRecommendation('## 推荐策略\nadoptD\n')).toBeNull();
   });
 });

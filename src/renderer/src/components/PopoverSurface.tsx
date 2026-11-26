@@ -35,8 +35,9 @@ const POSITION_POLL_MS = 250;
 const EDGE_GAP = 8;
 
 type AnchorRect = { left: number; top: number; right: number; bottom: number };
+type PopoverStyle = CSSProperties & { '--popover-avail-h'?: string };
 
-function computePosition(anchor: AnchorRect, align: PopoverAlign, gap: number): CSSProperties {
+function computePosition(anchor: AnchorRect, align: PopoverAlign, gap: number): PopoverStyle {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   switch (align) {
@@ -60,8 +61,14 @@ function computePosition(anchor: AnchorRect, align: PopoverAlign, gap: number): 
   }
 }
 
-function samePosition(a: CSSProperties, b: CSSProperties): boolean {
-  return a.top === b.top && a.left === b.left && a.right === b.right && a.bottom === b.bottom;
+function samePosition(a: PopoverStyle, b: PopoverStyle): boolean {
+  return (
+    a.top === b.top &&
+    a.left === b.left &&
+    a.right === b.right &&
+    a.bottom === b.bottom &&
+    a['--popover-avail-h'] === b['--popover-avail-h']
+  );
 }
 
 const noop = (): void => {};
@@ -118,7 +125,7 @@ export default function PopoverSurface({
 }): JSX.Element | null {
   const popRef = useRef<HTMLDivElement>(null);
   const wake = useLayoutWake();
-  const [position, setPosition] = useState<CSSProperties>({ top: EDGE_GAP, right: EDGE_GAP });
+  const [position, setPosition] = useState<PopoverStyle>({ top: EDGE_GAP, right: EDGE_GAP });
 
   const measure = useCallback((): void => {
     const anchor: AnchorRect | null = anchorRef.current ? anchorRef.current.getBoundingClientRect() : null;
@@ -147,6 +154,17 @@ export default function PopoverSurface({
       if (next.left !== undefined && w > 0) {
         const left = Number(next.left);
         next = { ...next, left: Math.max(EDGE_GAP, Math.min(left, vw - EDGE_GAP - w)) };
+      } else if (next.right !== undefined && w > 0) {
+        const right = Number(next.right);
+        next = { ...next, right: Math.max(EDGE_GAP, Math.min(right, vw - EDGE_GAP - w)) };
+      }
+      const availH = next.bottom !== undefined
+        ? Math.max(0, vh - EDGE_GAP - Number(next.bottom))
+        : next.top !== undefined
+          ? Math.max(0, vh - EDGE_GAP - Number(next.top))
+          : undefined;
+      if (availH !== undefined) {
+        next = { ...next, '--popover-avail-h': `${availH}px` };
       }
     }
     setPosition((prev) => (samePosition(prev, next) ? prev : next));

@@ -48,7 +48,7 @@ import {
   type NativeCodecStats,
 } from './types';
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages, type InlineImageData } from './inlineImages';
-import { answeredLabel, toolResultBody } from './nativeShared';
+import { answeredLabel, toolResultBody, userMessageTextWithSelections } from './nativeShared';
 
 /** 未完成/失败工具的 output 前置标记（与 claudeCodec / codexCodec / ompCodec **同口径**）。 */
 const UNFINISHED_MARK = '（未完成/被中断）';
@@ -339,7 +339,8 @@ export function encodeOpencodeImport(
         stats.images += images.length;
         stats.imagesSkipped += skippedImages;
         documentsInlined += nativeDocs.length;
-        const text = plain.length ? `${m.text}\n（附件: ${plain.join(', ')}）` : m.text;
+        const baseText = userMessageTextWithSelections(m);
+        const text = plain.length ? `${baseText}\n（附件: ${plain.join(', ')}）` : baseText;
         // 纯图/纯文档消息（无正文但附件在）**照样发**；全部为空才跳过（不产生幽灵消息）。
         if (!text.trim() && !images.length && !nativeDocs.length) break;
         emitUser(text, images, nativeDocs);

@@ -228,7 +228,7 @@ describe('SettingsPage 跨端设置补齐', () => {
     callSpy.mockImplementation(async (method) => (method === 'antigravity.accounts' ? linuxPool : {}));
     await click(host.querySelector<HTMLButtonElement>('button[aria-label="刷新账号状态"]') ?? undefined);
     expect(host.textContent).toContain('账号池管理');
-    expect(host.textContent).toContain('账号 2');
+    expect(host.textContent).toContain('#2');
     await click(toggleFor('额度耗尽自动切号'));
     expect(updateSettings).toHaveBeenLastCalledWith({ antigravityAutoSwitch: true });
   });

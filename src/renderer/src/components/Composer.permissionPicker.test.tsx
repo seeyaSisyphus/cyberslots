@@ -224,4 +224,24 @@ describe('PermissionPicker 权限菜单的 portal 契约', () => {
     });
     container.remove();
   });
+
+  it('align="right" 时 portal 菜单按右缘锚定（用于右侧窄 dock 的 Sidechat 面板防溢出）', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    mounted.push({ root, container });
+    await act(async () => {
+      root.render(<PermissionPicker sessionId={SID} align="right" />);
+    });
+    const trigger = container.querySelector('button')!;
+    trigger.getBoundingClientRect = () =>
+      ({ top: 600, bottom: 632, left: 1000, right: 1032, width: 32, height: 32, x: 1000, y: 600, toJSON: () => ({}) }) as DOMRect;
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const menu = document.querySelector(MENU_SEL) as HTMLElement | null;
+    expect(menu).not.toBeNull();
+    expect(menu!.style.right).not.toBe('');
+    expect(menu!.style.left).toBe('');
+  });
 });

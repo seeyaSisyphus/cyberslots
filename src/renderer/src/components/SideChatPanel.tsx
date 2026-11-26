@@ -1,9 +1,8 @@
 /**
- * SideChatPanel — a read-only fork of the main conversation, hosted as
- * a tab in RightDock (item 4). Model and reasoning-effort are
- * switchable; the branch stays in plan (read-only) mode so it can
- * answer questions but never writes files or runs commands. 只读提示
- * 不再常驻——悬浮 dock 里的 sidechat tab 时以 tooltip 展示。
+ * SideChatPanel — a temporary fork of the main conversation, hosted as
+ * a tab in RightDock (item 4). Model, permission mode, and reasoning-effort
+ * are switchable independently for the branch; it inherits parent permissions
+ * and shares the main context without affecting the main conversation stream.
  * 面板宽度由 RightDock 统一管理（dock 左缘把手拖拽），此处只受控渲染。
  */
 
@@ -21,7 +20,7 @@ import { useAttachmentDraftPipeline } from '../hooks/useAttachmentDraftPipeline'
 import { useComposerDraft } from '../hooks/useComposerDraft';
 import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { useStickToBottom } from '../hooks/useStickToBottom';
-import { ModelPicker } from './Composer';
+import { ModelPicker, PermissionPicker } from './Composer';
 
 export default function SideChatPanel({ sessionId, width }: { sessionId: string; width: number }): JSX.Element {
   const t = useT();
@@ -91,8 +90,6 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
     setText('');
     for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
     setAttachments([]);
-    // 只读护栏（kimi/opencode `SIDECHAT_GUARD`）统一在主进程 SessionDispatchAppService 前置，
-    // 桌面与手机端同源，渲染层不拼文。
     void useChatStore.getState().sendPromptTo(sessionId, value, paths);
   };
 
@@ -182,6 +179,11 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
                 if (list.length) addImageFiles(list);
                 e.target.value = '';
               }}
+            />
+            <PermissionPicker
+              sessionId={sessionId}
+              align="right"
+              buttonClassName="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-soft transition hover:bg-bg-hover hover:text-ink"
             />
             <div className="flex-1" />
             <ModelPicker sessionId={sessionId} portal />

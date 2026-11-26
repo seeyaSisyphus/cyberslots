@@ -3,6 +3,7 @@ import type { SessionConfigOption } from '@agentclientprotocol/sdk';
 import {
   antigravityCanonicalModelId,
   antigravityEffortFromModelId,
+  type AntigravityAccountTierInfo,
   type AntigravityCatalogModelView,
 } from '@shared/antigravity';
 
@@ -23,7 +24,7 @@ import {
   rememberAntigravityCatalog,
   setAntigravityCatalogAuthority,
 } from './antigravityCatalog';
-import { isAntigravityAuthRequired, str } from './antigravityProtocol';
+import { extractAntigravitySessionTier, isAntigravityAuthRequired, str } from './antigravityProtocol';
 import { agyRecord } from './dialect/wireParse';
 import {
   antigravityCliIdentity,
@@ -162,14 +163,16 @@ export function fallbackModelOptions(availableModels: ReadonlyArray<{ modelId: s
   return out;
 }
 
-/** 从 ACP `session/new` 响应中直接提取标准化模型目录（供目录探针与单进程预热共用）。 */
+/** 从 ACP `session/new` 响应中直接提取标准化模型目录与官方 `tier`（供目录探针、预热与适配器共用）。 */
 export function extractAntigravityCatalogFromSession(session: {
   configOptions?: SessionConfigOption[] | null;
   models?: { availableModels?: ReadonlyArray<{ modelId: string; name?: string }> | null; currentModelId?: string | null } | null;
+  _meta?: unknown;
 }): {
   models: AntigravityCatalogModelView[];
   hasVariantMatrix: boolean;
   initialModel: string;
+  tier?: AntigravityAccountTierInfo;
 } {
   const configOptions = Array.isArray(session?.configOptions) ? session.configOptions : [];
   const configModels = canonicalModelOptions(configOptions);
@@ -191,18 +194,17 @@ export function extractAntigravityCatalogFromSession(session: {
     const variant = hasVariantMatrix ? variantEffortsForModel(model.slug, advertised, sourceIds) : undefined;
     const hasVariantEfforts = Boolean(variant && variant.efforts.length > 0);
     const displayName = model.name ? modelNameWithoutEffort(model.name) : variant?.displayName;
+    const initialEfforts = model.slug === initialModel ? initialThinking.efforts : [];
     const efforts = hasVariantEfforts
-      ? variant!.efforts
-      : model.slug === initialModel
-        ? [...initialThinking.efforts]
-        : [];
+      ? initialEfforts.length > 0 && variant!.efforts.every((effort) => initialEfforts.includes(effort))
+        ? [...initialEfforts]
+        : [
+            ...variant!.efforts,
+            ...initialEfforts.filter((effort) => !variant!.efforts.includes(effort)),
+          ]
+      : [...initialEfforts];
     const defaultEffort = hasVariantEfforts
-      ? (variant!.firstEffort ??
-        (model.slug === initialModel &&
-        initialThinking.defaultEffort &&
-        variant!.efforts.includes(initialThinking.defaultEffort)
-          ? initialThinking.defaultEffort
-          : undefined))
+      ? variant!.firstEffort
       : model.slug === initialModel
         ? initialThinking.defaultEffort
         : undefined;
@@ -214,7 +216,8 @@ export function extractAntigravityCatalogFromSession(session: {
       ...(defaultEffort ? { defaultEffort } : {}),
     };
   });
-  return { models, hasVariantMatrix, initialModel };
+  const tier = extractAntigravitySessionTier(session);
+  return { models, hasVariantMatrix, initialModel, ...(tier ? { tier } : {}) };
 }
 
 export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions = {}): Promise<AntigravityCatalogProbeResult> {
@@ -279,7 +282,7 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
       // 模型身份取 configOptions.model 的 canonical 基名；availableModels 是
       // 「基名 × 深度」矩阵：一旦矩阵已带 variant 后缀（agy 1.5.x 常态），直接从中提取
       // 全部模型的 efforts 与默认档，免去逐模型 set_model + loadSession 的高频空转风暴。
-      const { models, hasVariantMatrix, initialModel } = extractAntigravityCatalogFromSession(session);
+      const { models, hasVariantMatrix, initialModel, tier } = extractAntigravityCatalogFromSession(session);
       if (!hasVariantMatrix) {
         for (const model of models) {
           try {
@@ -323,7 +326,7 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
       });
       if (generations.get(cliIdentity) === currentGeneration) {
         if (models.length > 0 || !getAntigravityCatalog(cliIdentity)) {
-          rememberAntigravityCatalog(models, cliIdentity, initVersion);
+          rememberAntigravityCatalog(models, cliIdentity, initVersion, tier);
         }
         failedAt.delete(cliIdentity);
       }

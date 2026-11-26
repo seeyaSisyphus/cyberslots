@@ -86,9 +86,11 @@ export function stripChipRefs(text: string, paths: string[]): string {
 }
 
 export function composerPlaceholderText(
-  t: (k: MsgKey) => string,
+  t: (k: MsgKey, params?: Record<string, string | number>) => string,
   state: {
     archived: boolean;
+    hostLocked?: boolean;
+    hostLockStageLabel?: string;
     goalMode: boolean;
     swarmMode?: boolean;
     isPlan: boolean;
@@ -99,6 +101,7 @@ export function composerPlaceholderText(
   },
 ): string {
   if (state.archived) return t('inputArchived');
+  if (state.hostLocked) return t('raceHostLockPlaceholder', { stage: state.hostLockStageLabel ?? '' });
   if (state.goalMode) return t('goalPlaceholder');
   if (state.swarmMode) return t('swarmModePlaceholder');
   if (state.isPlan && !state.inFlight && !state.starting && !state.bgRunning) return t('planPlaceholder');

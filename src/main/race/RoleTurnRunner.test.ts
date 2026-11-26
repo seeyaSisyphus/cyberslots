@@ -227,8 +227,132 @@ describe('RoleTurnRunner', () => {
     h.runner.dispose();
   });
 
+  it('R10 P1-2：idle settling 静默观察窗下 user-stop / supersede 绝不调 cancelTurn，直接清理监听并按对应口径结算', async () => {
+    // 1) user-stop
+    {
+      const h = makeRunnerHarness();
+      const pending = h.runner.executeRoleTurn({
+        group: h.group,
+        role: 'builder',
+        sessionId: 'sid-builder-1',
+        text: 'build',
+        cfg: h.group.roles.builder,
+        retryOnTransient: false,
+      });
+
+      h.emitDomain({ producerEpoch: 2, event: { type: 'turn.started', turnId: 1 } });
+      h.emitDomain({ producerEpoch: 2, event: { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' } });
+      h.emitDomain({ producerEpoch: 2, event: { type: 'session.status', status: 'idle' } });
+      h.setForegroundBusy(false);
+
+      const res = h.runner.abortRoleTurn(h.group.id, 'builder', 'user-stop');
+      expect(res).toEqual({ stopped: true, hadActiveAttempt: true });
+      expect(h.host.cancelTurn).not.toHaveBeenCalled();
+      await expect(pending).rejects.toMatchObject({ kind: 'user-abort' });
+      expect(h.order).toEqual(['closeRoleWindow', 'closeTurnWindow']);
+      // 迟到静默窗定时器若触发，不应重复结算或记账
+      h.emitTurnEnded('end_turn');
+      expect(h.host.recordUsage).not.toHaveBeenCalled();
+      h.runner.dispose();
+    }
+
+    // 2) supersede
+    {
+      const h = makeRunnerHarness();
+      const pending = h.runner.executeRoleTurn({
+        group: h.group,
+        role: 'builder',
+        sessionId: 'sid-builder-1',
+        text: 'build',
+        cfg: h.group.roles.builder,
+        retryOnTransient: false,
+      });
+
+      h.emitDomain({ producerEpoch: 2, event: { type: 'turn.started', turnId: 1 } });
+      h.emitDomain({ producerEpoch: 2, event: { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' } });
+      h.emitDomain({ producerEpoch: 2, event: { type: 'session.status', status: 'idle' } });
+      h.setForegroundBusy(false);
+
+      const res = h.runner.abortRoleTurn(h.group.id, 'builder', 'supersede');
+      expect(res).toEqual({ stopped: true, hadActiveAttempt: true });
+      expect(h.host.cancelTurn).not.toHaveBeenCalled();
+      await expect(pending).rejects.toMatchObject({ kind: 'superseded' });
+      expect(h.order).toEqual(['closeRoleWindow', 'closeTurnWindow']);
+      h.runner.dispose();
+    }
+
+    // 3) R11 P2-1：bg-drain 虽 foregroundIdle=true（50ms 批延迟尚未刷出 turn.started）但同步 isForegroundBusy=true → 必须调 cancelTurn
+    {
+      const h = makeRunnerHarness();
+      const pending = h.runner.executeRoleTurn({
+        group: h.group,
+        role: 'builder',
+        sessionId: 'sid-builder-1',
+        text: 'build',
+        cfg: h.group.roles.builder,
+        retryOnTransient: false,
+      });
+      h.emitDomain({ producerEpoch: 2, event: { type: 'turn.started', turnId: 1 } });
+      h.emitDomain({ producerEpoch: 2, event: { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', backgroundPending: true } });
+      h.emitDomain({ producerEpoch: 2, event: { type: 'session.status', status: 'idle' } });
+      // 模拟后台接续子回合已同步启动，但 domainEvents 50ms 批尚未刷出
+      h.setForegroundBusy(true);
+
+      const res = h.runner.abortRoleTurn(h.group.id, 'builder', 'user-stop');
+      expect(res).toEqual({ stopped: true, hadActiveAttempt: true });
+      expect(h.host.cancelTurn).toHaveBeenCalledWith('sid-builder-1');
+      h.emitTurnEnded('cancelled');
+      await expect(pending).rejects.toMatchObject({ kind: 'user-abort' });
+      h.runner.dispose();
+    }
+
+    // 4) R11 P2-1：settling 已收到 turn.ended 但 session.status('idle') 落在下一 50ms 批（foregroundIdle=false），而同步 isForegroundBusy=false → 仍走 idleSettling 不调 cancelTurn
+    {
+      const h = makeRunnerHarness();
+      const pending = h.runner.executeRoleTurn({
+        group: h.group,
+        role: 'builder',
+        sessionId: 'sid-builder-1',
+        text: 'build',
+        cfg: h.group.roles.builder,
+        retryOnTransient: false,
+      });
+      h.emitDomain({ producerEpoch: 2, event: { type: 'turn.started', turnId: 1 } });
+      h.emitDomain({ producerEpoch: 2, event: { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' } });
+      h.setForegroundBusy(false);
+
+      const res = h.runner.abortRoleTurn(h.group.id, 'builder', 'user-stop');
+      expect(res).toEqual({ stopped: true, hadActiveAttempt: true });
+      expect(h.host.cancelTurn).not.toHaveBeenCalled();
+      await expect(pending).rejects.toMatchObject({ kind: 'user-abort' });
+      h.runner.dispose();
+    }
+  });
+
   it('enforces Contract 350 strict order on retire-session: cancel -> close windows -> unbind session', async () => {
     const h = makeRunnerHarness();
+    const pending = h.runner.executeRoleTurn({
+      group: h.group,
+      role: 'builder',
+      sessionId: 'sid-builder-1',
+      text: 'build',
+      cfg: h.group.roles.builder,
+      retryOnTransient: false,
+    });
+
+    h.runner.abortRoleTurn(h.group.id, 'builder', 'retire-session');
+    await expect(pending).rejects.toMatchObject({ kind: 'superseded' });
+    expect(h.order).toEqual(['cancelTurn', 'closeRoleWindow', 'closeTurnWindow', 'retireSession']);
+    expect(h.group.sessions.builder).toBeUndefined();
+    h.runner.dispose();
+  });
+
+  it('preserves Contract 350 order AND superseded kind even if cancelTurn synchronously emits cancelled', async () => {
+    const h = makeRunnerHarness();
+    vi.mocked(h.host.cancelTurn).mockImplementation(() => {
+      h.order.push('cancelTurn');
+      h.emitTurnEnded('cancelled');
+    });
     const pending = h.runner.executeRoleTurn({
       group: h.group,
       role: 'builder',

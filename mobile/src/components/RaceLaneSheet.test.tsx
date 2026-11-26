@@ -2096,4 +2096,22 @@ describe("RaceLaneSheet 实时流式输出（打字机平滑与按需订阅）",
     expect(subCalls).toBe(2);
     expect(msgCalls).toBe(2);
   });
+
+  it("steerNative=true 时介入坞开放三档并展示窄屏紧凑文案（插话 / 本轮后 / 打断）", async () => {
+    const r = await renderSheet(RUNNING_MSGS, { race: BUILDER_RACE, role: "builder" });
+    root = r.root;
+
+    const trigger = r.host.querySelector("[data-race-steer-dock-trigger]") as HTMLButtonElement | null;
+    expect(trigger).not.toBeNull();
+    expect(trigger?.textContent).toContain("立即插话");
+
+    await clickEl(trigger);
+    const steerRadio = r.host.querySelector('[data-steer-mode="steer"]') as HTMLButtonElement | null;
+    const afterRadio = r.host.querySelector('[data-steer-mode="after_turn"]') as HTMLButtonElement | null;
+    const intRadio = r.host.querySelector('[data-steer-mode="interrupt"]') as HTMLButtonElement | null;
+    expect(steerRadio?.textContent?.trim()).toBe("插话");
+    expect(afterRadio?.textContent?.trim()).toBe("本轮后");
+    expect(intRadio?.textContent?.trim()).toBe("打断");
+    expect(steerRadio?.getAttribute("aria-checked")).toBe("true");
+  });
 });

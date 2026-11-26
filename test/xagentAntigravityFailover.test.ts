@@ -11,7 +11,12 @@ import type { XAgentEngineSnapshot } from '@shared/xagentResolve';
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
-import { disposeAntigravityAccountPool } from '../src/main/providers/antigravity/accountPool';
+import { resolveProtocolProfile } from '../src/main/engine/ir';
+import { ANTIGRAVITY_PLUGIN } from '../src/main/engine/plugins/antigravity.plugin';
+import { AntigravityAdapter } from '../src/main/engine/antigravity/AntigravityAdapter';
+import { fakeAgentSource } from '../src/main/engine/antigravity/fixtures/fakeAgent';
+import { DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER } from '../src/main/providers/antigravity/antigravityQuota';
+import { antigravityAccountPool, disposeAntigravityAccountPool } from '../src/main/providers/antigravity/accountPool';
 import type { EngineAdapter } from '../src/main/engine/EngineAdapter';
 import { SessionManager } from '../src/main/engine/SessionManager';
 import { readTaskSubagentTranscriptFile, resolveDerivedSubagentSessionFile } from '../src/main/engine/subagentTranscriptFile';
@@ -29,13 +34,14 @@ function deferred<T = void>() {
   return { promise, resolve, reject };
 }
 
-function writeUsageStub(dir: string): string {
-  const usageFile = join(dir, 'usage.cjs');
+function writeUsageStub(dir: string, options?: { alwaysAvailable?: boolean }): string {
+  const usageFile = join(dir, options?.alwaysAvailable ? 'usage-available.cjs' : 'usage.cjs');
   const homeLog = join(dir, 'usage-home.jsonl');
+  const fractionExpr = options?.alwaysAvailable ? '1' : '(process.env.GEMINI_HOME ? 1 : 0)';
   const source = `
 const fs = require('node:fs');
 const file = ${JSON.stringify(homeLog)};
-const fraction = process.env.GEMINI_HOME ? 1 : 0;
+const fraction = ${fractionExpr};
 const home = process.env.GEMINI_HOME ?? '';
 fs.appendFileSync(file, JSON.stringify({ home, args: process.argv.slice(2) }) + '\\n');
 const groups = [
@@ -85,7 +91,7 @@ describe('XAgent + Antigravity 真实接缝切号与结果回传集成测试', (
     rmSync(state.dir, { recursive: true, force: true });
   });
 
-  function setupHarness(opts?: { autoSwitch?: boolean }) {
+  function setupHarness(opts?: { autoSwitch?: boolean; cliPath?: string }) {
     const xagentSettings = { ...DEFAULT_XAGENT_SETTINGS };
     const settingsObj = {
       cnyRate: 7.2,
@@ -99,7 +105,7 @@ describe('XAgent + Antigravity 真实接缝切号与结果回传集成测试', (
       mcpServers: [],
       engineDefaults: {},
       antigravityAutoSwitch: opts?.autoSwitch ?? true,
-      antigravityCliPath: usageCliPath,
+      antigravityCliPath: opts?.cliPath ?? usageCliPath,
       xagent: xagentSettings,
     };
     const settingsReader = { get: () => settingsObj, onChanged: () => () => undefined };
@@ -540,5 +546,122 @@ describe('XAgent + Antigravity 真实接缝切号与结果回传集成测试', (
     const { taskId } = JSON.parse(res.content[0]!.text!) as { taskId: string };
     await vi.waitFor(() => expect(store.get(taskId)?.status).toBe('completed'), { timeout: 5_000 });
     expect(childSlots).toEqual([2]);
+  });
+
+  async function runRealAdapterThirdPartyFailover(cliPath: string) {
+    const { sm: manager, xagent: svc, store, emitToSession, watchParentTurnEnd } = setupHarness({ cliPath });
+    const parentId = 'p-agy-3p-real';
+    watchParentTurnEnd(parentId);
+
+    const parentMeta: SessionMeta = {
+      ...makeParentMeta(parentId),
+      antigravityAccountSlot: 1,
+    };
+    const parentPrompts: string[] = [];
+    const parentAdapter: EngineAdapter = {
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: 'parent-3p-conv' }; },
+      async prompt(text: string) {
+        parentPrompts.push(text);
+        emitToSession(parentId, { type: 'turn.started', turnId: 1 });
+        emitToSession(parentId, { type: 'text.delta', turnId: 1, text: 'parent ack' });
+        emitToSession(parentId, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+        emitToSession(parentId, { type: 'session.status', status: 'idle' });
+      },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    };
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(parentId, {
+      meta: parentMeta, adapter: parentAdapter, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0,
+    });
+
+    const beforeSpawnMs = Date.now();
+    const childSlotsSeen: number[] = [];
+    const slot1QuotaErrors: Array<{ code?: string; quotaExhausted?: boolean; message: string }> = [];
+    (manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> }).buildAdapter = vi.fn(
+      async (m: SessionMeta) => {
+        const assignedSlot = m.antigravityAccountSlot ?? 1;
+        childSlotsSeen.push(assignedSlot);
+        const agentDir = mkdtempSync(join(state.dir, `fake-3p-slot-${assignedSlot}-`));
+        const logPath = join(agentDir, 'requests.jsonl');
+        const script = join(agentDir, 'agent.cjs');
+        const promptHandler = assignedSlot === 1
+          ? `
+            update({ sessionUpdate: 'tool_call', toolCallId: 'read-1', kind: 'read', title: 'read diff', status: 'completed' });
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 4h56m47s.\\n' } });
+            result(message.id, { stopReason: 'end_turn' });
+          `
+          : `
+            update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'slot-2 thirdParty review complete' } });
+            result(message.id, { stopReason: 'end_turn' });
+          `;
+        writeFileSync(script, fakeAgentSource(logPath, { promptHandler }));
+        return new AntigravityAdapter(
+          {
+            cwd: m.cwd,
+            modelId: m.modelId,
+            effort: m.effort,
+            permissionMode: m.permissionMode,
+            accountSlot: assignedSlot,
+            probeVersion: () => '1.5.18',
+            resolveSpawn: () => ({ command: process.execPath, args: [script], label: 'fake agy', installType: 'native' }),
+            quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER,
+            protocolProfile: resolveProtocolProfile(ANTIGRAVITY_PLUGIN.protocolProfile),
+          },
+          (event) => {
+            if (assignedSlot === 1 && event.type === 'error' && event.quotaExhausted) {
+              slot1QuotaErrors.push({ code: event.code, quotaExhausted: event.quotaExhausted, message: event.message });
+            }
+            emitToSession(m.id, event);
+          },
+        );
+      },
+    );
+
+    const spawnRes = await svc.handleToolCall(parentId, 'agent_spawn', {
+      engine: 'antigravity',
+      model: 'claude-opus-5-5',
+      role: 'reviewer',
+      prompt: 'review changes on thirdParty model',
+    });
+    expect(spawnRes.isError).toBeFalsy();
+    const { taskId } = JSON.parse(spawnRes.content[0]!.text!) as { taskId: string };
+
+    await vi.waitFor(() => {
+      const task = store.get(taskId);
+      expect(task?.status).toBe('completed');
+      expect(task?.returnedToParent).toBe(true);
+    }, { timeout: 15_000 });
+
+    const task = store.get(taskId)!;
+    const slot1Snap = antigravityAccountPool({ rootDir: join(state.dir, 'antigravity'), cliPath })
+      .snapshot()
+      .accounts.find((a) => a.slot === 1);
+    expect(slot1QuotaErrors).toEqual([
+      expect.objectContaining({ code: 'antigravity-quota-exhausted', quotaExhausted: true }),
+    ]);
+    expect(slot1QuotaErrors[0]!.message).toContain('Third-party quota reached');
+    expect(slot1Snap?.cooldowns?.gemini).toBeUndefined();
+    expect(childSlotsSeen.length).toBeGreaterThanOrEqual(2);
+    expect(childSlotsSeen[0]).toBe(1);
+    expect(childSlotsSeen[1]).not.toBe(1);
+    expect(task.error).toBeUndefined();
+    expect(task.resultSummary).toContain('slot-2 thirdParty review complete');
+    expect(task.resultSummary).not.toContain('Third-party quota reached');
+    expect(parentPrompts.some((p) => p.includes('slot-2 thirdParty review complete'))).toBe(true);
+    expect(parentPrompts.some((p) => p.includes('Third-party quota reached'))).toBe(false);
+    return { beforeSpawnMs, slot1Snap };
+  }
+
+  it('真实 AntigravityAdapter 遇到 Third-party quota reached（end_turn 伪装）时触发 XAgent 自动切号并回传 2 号槽结果', async () => {
+    const { slot1Snap } = await runRealAdapterThirdPartyFailover(usageCliPath);
+    expect(slot1Snap?.cooldowns?.thirdParty).toBe(Date.parse('2030-01-01T00:00:00Z'));
+  });
+
+  it('agy /usage 仍返回 1 号槽 thirdParty 100% 可用时，凭 Third-party quota reached 的 Resets in 4h56m47s 钉住冷却并切换 2 号槽', async () => {
+    const staleAvailableCli = writeUsageStub(state.dir, { alwaysAvailable: true });
+    const { beforeSpawnMs, slot1Snap } = await runRealAdapterThirdPartyFailover(staleAvailableCli);
+    const expectedResetDeltaMs = ((4 * 60 + 56) * 60 + 47) * 1000;
+    expect(slot1Snap?.cooldowns?.thirdParty).toBeGreaterThanOrEqual(beforeSpawnMs + expectedResetDeltaMs - 5_000);
+    expect(slot1Snap?.cooldowns?.thirdParty).toBeLessThanOrEqual(Date.now() + expectedResetDeltaMs + 5_000);
   });
 });

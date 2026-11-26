@@ -62,7 +62,7 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
       queriedAt: 1,
       accounts: [
         {
-          label: '账号 1',
+          label: '#1',
           email: 'hidden@example.com',
           windows: [
             { channel: 'claude', channelLabel: 'Claude / GPT', windowId: '5h', windowLabel: '5h', remainingFraction: 1, resetsAt, status: 'ok' },
@@ -83,7 +83,7 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
     await flush();
 
     const text = container.textContent ?? '';
-    expect(text).toContain('账号 1');
+    expect(text).toContain('#1');
     expect(text).not.toContain('hidden@example.com');
     expect(text).toContain('Claude');
     expect(text).not.toContain('Claude / GPT');
@@ -127,13 +127,13 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
     const data: OmpQuota = {
       ok: true,
       queriedAt: 1,
-      accounts: [{ label: '账号 2', windows: [], pending: true }],
+      accounts: [{ label: '#2', windows: [], pending: true }],
     };
     const { container, root } = mount();
     await act(async () => root.render(<OmpAccountsGrid data={data} />));
     await flush();
     const text = container.textContent ?? '';
-    expect(text).toContain('账号 2');
+    expect(text).toContain('#2');
     expect(text).toContain('余量查询中');
   });
 
@@ -168,9 +168,9 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
     await flush();
 
     const text = container.textContent ?? '';
-    expect(text).toContain('Account 8');
+    expect(text).toContain('#8');
     expect(text).toContain('merged@example.com');
-    expect(container.querySelector('[data-account-slot]')?.textContent).toBe('Account 8');
+    expect(container.querySelector('[data-account-slot]')?.textContent).toBe('#8');
     expect(text).toContain('Claude');
     expect(text).toContain('Gemini');
     expect(text).not.toContain('Argon');
@@ -218,19 +218,19 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
         },
       ],
     };
-    const multiQuota = antigravityAccountPoolToOmpQuota(multiPool, { slotLabel: (s) => `账号 ${s}`, now });
+    const multiQuota = antigravityAccountPoolToOmpQuota(multiPool, { slotLabel: (s) => `#${s}`, now });
     const m1 = mount();
     await act(async () => m1.root.render(<OmpAccountsGrid data={multiQuota} />));
     await flush();
 
     const slotBadges = [...m1.container.querySelectorAll('[data-account-slot]')];
-    expect(slotBadges.map((el) => el.textContent)).toEqual(['账号 1', '账号 3']);
+    expect(slotBadges.map((el) => el.textContent)).toEqual(['#1', '#3']);
     expect(slotBadges.every((el) => el.className.includes('shrink-0') && el.className.includes('rounded-md'))).toBe(true);
     expect(m1.container.textContent).toContain('alice.long@example.com');
-    expect(m1.container.textContent).toContain('账号 2');
+    expect(m1.container.textContent).toContain('#2');
     expect(m1.container.textContent).toContain('pending3@example.com');
-    // 无邮箱的账号 2 只出现一次标题文本，不额外叠加徽标
-    expect(m1.container.textContent?.match(/账号 2/g)).toHaveLength(1);
+    // 无邮箱的 #2 只出现一次标题文本，不额外叠加徽标
+    expect(m1.container.textContent?.match(/#2/g)).toHaveLength(1);
 
     const singlePool: AntigravityAccountPoolSnapshot = {
       activeSlot: 1,
@@ -252,7 +252,7 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
     await act(async () => m2.root.render(<OmpAccountsGrid data={singleQuota} />));
     await flush();
     expect(m2.container.textContent).toContain('single@example.com');
-    expect(m2.container.textContent).not.toContain('账号 1');
+    expect(m2.container.textContent).not.toContain('#1');
     expect(m2.container.textContent).not.toContain('默认账号');
     expect(m2.container.querySelectorAll('[data-account-slot]')).toHaveLength(0);
   });
@@ -261,7 +261,7 @@ describe('OmpAccountsGrid · Antigravity 账号标签与方案 A 水位网格', 
 function Probe(): JSX.Element {
   const { pool, error, refresh } = useAntigravityAccountPool(true);
   const quota = pool
-    ? antigravityAccountPoolToOmpQuota(pool, { slotLabel: (slot) => `账号 ${slot}` })
+    ? antigravityAccountPoolToOmpQuota(pool, { slotLabel: (slot) => `#${slot}` })
     : undefined;
   return (
     <div>
@@ -289,7 +289,7 @@ describe('useAntigravityAccountPool', () => {
     await act(async () => root.render(<Probe />));
     await flush();
     expect(api.antigravityAccountsGet).toHaveBeenCalledWith(false);
-    expect(container.textContent).toContain('账号 1');
+    expect(container.textContent).toContain('#1');
     expect(container.textContent).toContain('75%');
 
     const refreshButton = [...container.querySelectorAll('button')].find((b) => b.textContent === '刷新')!;
@@ -300,14 +300,14 @@ describe('useAntigravityAccountPool', () => {
     expect(api.antigravityAccountsGet).toHaveBeenLastCalledWith(true);
     expect(container.querySelector('[role="alert"]')?.textContent).toBe('boom');
     // 旧快照不被清空，刷新失败不闪空
-    expect(container.textContent).toContain('账号 1');
+    expect(container.textContent).toContain('#1');
     expect(container.textContent).toContain('75%');
 
     await act(async () => {
       refreshButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     });
-    expect(container.textContent).toContain('账号 2');
+    expect(container.textContent).toContain('#2');
     expect(container.textContent).toContain('12%');
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
@@ -332,8 +332,8 @@ describe('useAntigravityAccountPool', () => {
     const { container, root } = mount();
     await act(async () => root.render(<Probe />));
     await flush();
-    expect(container.textContent).toContain('账号 1');
-    expect(container.textContent).toContain('账号 2');
+    expect(container.textContent).toContain('#1');
+    expect(container.textContent).toContain('#2');
     expect(container.textContent).toContain('余量查询中');
 
     await act(async () => {
@@ -643,7 +643,7 @@ describe('UsageQuickButton · 今日用量小窗接入 Antigravity 方案 B 三�
     function SingleSlotProbe(): JSX.Element {
       const { pool, refreshingSlot, refreshAccount } = useAntigravityAccountPool(true, 2);
       const quota = pool
-        ? antigravityAccountPoolToOmpQuota(pool, { slotLabel: (s) => `账号 ${s}`, now })
+        ? antigravityAccountPoolToOmpQuota(pool, { slotLabel: (s) => `#${s}`, now })
         : undefined;
       return quota ? (
         <OmpAccountsGrid data={quota} refreshingSlot={refreshingSlot} onRefreshSlot={refreshAccount} />

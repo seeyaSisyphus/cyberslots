@@ -51,19 +51,9 @@ function navButtons(container: HTMLElement): string[] {
   );
 }
 
-function rowByText(container: HTMLElement, text: string): HTMLElement {
-  const row = Array.from(container.querySelectorAll<HTMLElement>('[data-settings-row]')).find((el) =>
-    (el.textContent ?? '').includes(text),
-  );
-  if (!row) throw new Error(`settings row not found: ${text}`);
-  return row;
-}
-
-function clickSegment(row: HTMLElement, label: string): void {
-  const button = Array.from(row.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
-    (b.textContent ?? '').includes(label),
-  );
-  if (!button) throw new Error(`segment not found: ${label}`);
+function clickAriaButton(container: HTMLElement, ariaLabel: string): void {
+  const button = container.querySelector<HTMLButtonElement>(`button[aria-label="${ariaLabel}"]`);
+  if (!button) throw new Error(`aria button not found: ${ariaLabel}`);
   act(() => button.click());
 }
 
@@ -119,7 +109,7 @@ describe('SettingsView · 输入框功能区设置在通用内', () => {
     settingsSet.mockClear();
 
     await act(async () => {
-      clickSegment(rowByText(container, 'Goal'), '加号');
+      clickAriaButton(container, '收进加号 Goal');
       await Promise.resolve();
     });
 

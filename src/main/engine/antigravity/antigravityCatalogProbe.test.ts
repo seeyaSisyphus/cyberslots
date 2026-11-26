@@ -438,5 +438,14 @@ describe('warmAntigravityCatalog · 未安装 / spawn 同步抛错', () => {
 
     const emptyExtracted = extractAntigravityCatalogFromSession({});
     expect(emptyExtracted).toEqual({ models: [], hasVariantMatrix: false, initialModel: '' });
+
+    const withTier = extractAntigravityCatalogFromSession({
+      _meta: {
+        antigravity: {
+          tier: { id: 'g1-ultra-tier', name: 'Google AI Ultra', upgradeUri: 'https://antigravity.google/g1-upgrade' },
+        },
+      },
+    });
+    expect(withTier.tier).toEqual({ id: 'g1-ultra-tier', name: 'Google AI Ultra' });
   });
 });

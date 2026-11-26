@@ -121,10 +121,16 @@ describe('SwarmPill (Mobile)', () => {
       );
     });
 
-    expect(host.textContent).toContain('Swarm 协作');
-    expect(host.textContent).toContain('1 在跑');
-    expect(host.textContent).toContain('1/2 完成');
-    expect(host.textContent).toContain('4 条消息');
+    expect(host.textContent).toContain('Swarm');
+    expect(host.textContent).not.toContain('Swarm 协作');
+    const titleBadge = [...host.querySelectorAll('span')].find((el) => el.textContent === '移动端魔法贴效果统一');
+    expect(titleBadge?.className).toContain('min-w-0');
+    expect(titleBadge?.className).toContain('truncate');
+    expect(titleBadge?.className).not.toContain('max-w-[38%]');
+    const summaryEl = host.querySelector('[data-swarm-rail-summary="1"]');
+    expect(summaryEl?.textContent).toContain('1 在跑');
+    expect(summaryEl?.textContent).toContain('1/2 完成');
+    expect(summaryEl?.textContent).not.toContain('条消息');
 
     // 展开行条触发自动刷新并展示分组（SwipeRail 首按钮为左滑「隐藏」动作钮，主行为 aria-expanded 按钮）
     const rowBtn = host.querySelector('button[aria-expanded]') as HTMLButtonElement;
@@ -182,7 +188,8 @@ describe('SwarmPill (Mobile)', () => {
     await act(async () => {
       root.render(<SwarmPill sessionId={SID} snapshot={snap1} />);
     });
-    expect(host.textContent).toContain('Swarm 协作');
+    expect(host.textContent).toContain('Swarm');
+    expect(host.textContent).not.toContain('Swarm 协作');
 
     // 直接验证 store 级签名隐藏与推进重现
     const { buildSwarmRailView } = await import('@shared/swarmRail');
@@ -203,8 +210,28 @@ describe('SwarmPill (Mobile)', () => {
     await act(async () => {
       root.render(<SwarmPill sessionId={SID} snapshot={finishedSnap} />);
     });
-    expect(host.textContent).toContain('Swarm 协作');
+    expect(host.textContent).toContain('Swarm');
     expect(host.textContent).toContain('已完成 2');
+  });
+
+  it('0 个业务成员且已有消息板消息时，标题栏汇总回落展示「待命」', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(
+        <SwarmPill
+          sessionId={SID}
+          snapshot={makeSnapshot({ members: [], headSeq: 3, postCount: 3 })}
+        />,
+      );
+    });
+
+    expect(host.textContent).toContain('Swarm');
+    expect(host.textContent).not.toContain('Swarm 协作');
+    expect(host.querySelector('[data-swarm-rail-summary="1"]')?.textContent).toBe('待命');
   });
 
   it('支持 runningMembers 实时兜底可见性，以及 210ms 滑动离场签名复核与撤销恢复', async () => {
@@ -237,7 +264,8 @@ describe('SwarmPill (Mobile)', () => {
       vi.advanceTimersByTime(220);
     });
     expect(useRemoteStore.getState().swarmDismissed[SID]).toBeUndefined();
-    expect(host.textContent).toContain('5 条消息');
+    expect(host.textContent).toContain('Swarm');
+    expect(host.querySelector('[data-swarm-rail-summary="1"]')?.textContent).not.toContain('条消息');
 
     // 3. 态势未变满 210ms 正常隐藏，点 Toast 撤销立即恢复显示
     const hideBtnAgain = host.querySelector('button[aria-label="隐藏"]') as HTMLButtonElement;
@@ -253,7 +281,8 @@ describe('SwarmPill (Mobile)', () => {
     act(() => {
       toast?.onAction?.();
     });
-    expect(host.textContent).toContain('Swarm 协作');
+    expect(host.textContent).toContain('Swarm');
+    expect(host.textContent).not.toContain('Swarm 协作');
   });
 
   it('打开消息板 Sheet 互斥切换至成员转录（不叠两层 Sheet）、采用 dock 非 high 且点遮罩不关闭，并支持 plan.tasks / BrandSpinner / headSeq 自动重载', async () => {

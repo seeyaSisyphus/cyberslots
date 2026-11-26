@@ -53,10 +53,11 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
   catalogProvider: {
     mode: 'cli-probe',
     fetchSnapshot: async ({ settings, userDataDir, force, slot }) => {
-      const pool = antigravityAccountPool({ rootDir: join(userDataDir, 'antigravity'), cliPath: settings.antigravityCliPath });
+      const cliPath = settings.antigravityCliPath || undefined;
+      const pool = antigravityAccountPool({ rootDir: join(userDataDir, 'antigravity'), cliPath });
       const target = slot ?? pool.activeSlot;
       const result = await warmAntigravityCatalog({
-        cliPath: settings.antigravityCliPath,
+        cliPath,
         account: pool.account(target),
         force: Boolean(force),
       });
@@ -124,6 +125,7 @@ export const ANTIGRAVITY_PLUGIN: MainEnginePlugin<'antigravity'> = {
       cliPath,
       acpArgs: account.acpArgs,
       accountSlot: account.slot,
+      catalogKey: account.catalogKey,
       credentialIsolated: account.credentialIsolated,
       quota,
       protocolProfile: resolveProtocolProfile(ANTIGRAVITY_PLUGIN.protocolProfile),

@@ -108,16 +108,14 @@ export type SwarmRailSummaryItem =
   | { readonly kind: 'stopped'; readonly n: number; readonly tone: 'warn' }
   | { readonly kind: 'allDone'; readonly n: number; readonly tone: 'ok' }
   | { readonly kind: 'progress'; readonly done: number; readonly total: number; readonly tone: 'soft' }
-  | { readonly kind: 'ready'; readonly tone: 'faint' }
-  | { readonly kind: 'posts'; readonly n: number; readonly tone: 'faint' };
+  | { readonly kind: 'ready'; readonly tone: 'faint' };
 
 export type SwarmRailSummaryKey =
   | 'swarmRailRunning'
   | 'swarmRailStopped'
   | 'swarmRailAllDone'
   | 'swarmRailProgress'
-  | 'swarmRailReady'
-  | 'swarmRailPosts';
+  | 'swarmRailReady';
 
 export interface SwarmRailView {
   snapshot?: SwarmSnapshot;
@@ -231,10 +229,9 @@ export function swarmRailSignature(input: SwarmRailInput): string {
 export function swarmRailSummary(input: {
   counts: SwarmWorkerCounts;
   runningMembers: number;
-  postCount: number;
   swarmDone: boolean;
 }): SwarmRailSummaryItem[] {
-  const { counts, postCount, swarmDone } = input;
+  const { counts, swarmDone } = input;
   const running = Math.max(counts.working, Math.max(0, input.runningMembers));
   const items: SwarmRailSummaryItem[] = [];
 
@@ -257,12 +254,8 @@ export function swarmRailSummary(input: {
     } else {
       items.push({ kind: 'progress', done: counts.completed, total: counts.total, tone: 'soft' });
     }
-  } else if (running === 0 && postCount === 0) {
+  } else if (running === 0) {
     items.push({ kind: 'ready', tone: 'faint' });
-  }
-
-  if (postCount > 0) {
-    items.push({ kind: 'posts', n: postCount, tone: 'faint' });
   }
 
   return items;
@@ -283,7 +276,6 @@ export function buildSwarmRailView(input: SwarmRailInput): SwarmRailView | null 
     summary: swarmRailSummary({
       counts,
       runningMembers,
-      postCount: snapshot?.postCount ?? 0,
       swarmDone: snapshot?.swarmDone === true,
     }),
     signature: swarmRailSignature({ ...input, runningMembers }),
@@ -305,8 +297,6 @@ export function formatSwarmSummaryItem(
       return t('swarmRailProgress', { done: item.done, total: item.total });
     case 'ready':
       return t('swarmRailReady');
-    case 'posts':
-      return t('swarmRailPosts', { n: item.n });
   }
 }
 

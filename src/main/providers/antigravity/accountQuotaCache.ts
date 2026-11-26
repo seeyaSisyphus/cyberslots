@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import {
   ANTIGRAVITY_QUOTA_CHANNELS,
   ANTIGRAVITY_QUOTA_CLOCK_SKEW_MS,
-  antigravityRequiredQuotaWindows,
+  antigravityEffectiveQuotaWindows,
   isAntigravityAccountSlot,
   type AntigravityAccountQuotaView,
   type AntigravityAccountSlotId,
@@ -18,6 +18,7 @@ import {
   antigravityQuotaResetAt,
   antigravityQuotaStatus,
   type AntigravityQuotaChannel as CooldownQuotaChannel,
+  type AntigravityUsageGroupMeta,
 } from './antigravityQuota';
 
 /**
@@ -84,14 +85,40 @@ export function restoreQuota(value: unknown): AntigravityAccountQuotaView | unde
   return { queriedAt, windows };
 }
 
+function restoreUsageMeta(value: unknown): AntigravityUsageGroupMeta | undefined {
+  if (!isRecord(value) || typeof value.signature !== 'string' || !value.signature.trim()) return undefined;
+  const rawCounts = isRecord(value.groupModelCounts) ? value.groupModelCounts : {};
+  const groupModelCounts: Partial<Record<AntigravityQuotaChannel, number>> = {};
+  for (const ch of ANTIGRAVITY_QUOTA_CHANNELS) {
+    const count = num(rawCounts[ch]);
+    if (count !== undefined && Number.isInteger(count) && count > 0) groupModelCounts[ch] = count;
+  }
+  const rawModels = isRecord(value.groupModels) ? value.groupModels : undefined;
+  const groupModels: Partial<Record<AntigravityQuotaChannel, string[]>> = {};
+  if (rawModels) {
+    for (const ch of ANTIGRAVITY_QUOTA_CHANNELS) {
+      const list = rawModels[ch];
+      if (!Array.isArray(list)) continue;
+      const clean = list.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+      if (clean.length > 0) groupModels[ch] = clean;
+    }
+  }
+  return {
+    groupModelCounts,
+    ...(Object.keys(groupModels).length > 0 ? { groupModels } : {}),
+    signature: value.signature,
+  };
+}
+
 export interface LoadedQuotaCache {
   current: Map<AntigravityAccountSlotId, AntigravityAccountQuotaView>;
   stale: Map<AntigravityAccountSlotId, AntigravityAccountQuotaView>;
   pins: Map<string, DisagreedCooldownPin>;
+  usageMeta: Map<AntigravityAccountSlotId, AntigravityUsageGroupMeta>;
   pinsDirty: boolean;
 }
 
-/** 读取 `quota-cache.json` 并按新鲜度分流为 current（<=30m）、stale（<=24h 占位池）与冷却钉子。 */
+/** 读取 `quota-cache.json` 并按新鲜度分流为 current（<=30m）、stale（<=24h 占位池）、冷却钉子与 `/usage` 模型分组元数据。 */
 export function loadQuotaCacheFromFile(
   file: string,
   now: number,
@@ -101,6 +128,7 @@ export function loadQuotaCacheFromFile(
   const current = new Map<AntigravityAccountSlotId, AntigravityAccountQuotaView>();
   const stale = new Map<AntigravityAccountSlotId, AntigravityAccountQuotaView>();
   const pins = new Map<string, DisagreedCooldownPin>();
+  const usageMeta = new Map<AntigravityAccountSlotId, AntigravityUsageGroupMeta>();
   let pinsDirty = false;
   try {
     const raw: unknown = JSON.parse(readFileSync(file, 'utf8'));
@@ -127,6 +155,14 @@ export function loadQuotaCacheFromFile(
         });
       }
     }
+    if (isRecord(raw.usageMeta)) {
+      for (const [key, value] of Object.entries(raw.usageMeta)) {
+        const slot = Number(key);
+        if (!isAntigravityAccountSlot(slot)) continue;
+        const meta = restoreUsageMeta(value);
+        if (meta) usageMeta.set(slot, meta);
+      }
+    }
     for (const [key, value] of Object.entries(raw.accounts)) {
       const slot = Number(key);
       if (!isAntigravityAccountSlot(slot)) continue;
@@ -140,7 +176,7 @@ export function loadQuotaCacheFromFile(
         log.info('engine.antigravity', 'stale quota cache ignored', { slot, ageMs: now - quota.queriedAt });
       }
     }
-    return { current, stale, pins, pinsDirty };
+    return { current, stale, pins, usageMeta, pinsDirty };
   } catch (error) {
     retainCorruptCopy(file);
     log.warn('engine.antigravity', 'quota cache ignored', { error: diagnostic(error) });
@@ -153,17 +189,35 @@ export function writeQuotaCacheFile(
   rootDir: string,
   quotaCache: ReadonlyMap<AntigravityAccountSlotId, AntigravityAccountQuotaView>,
   disagreedCooldowns: ReadonlyMap<string, DisagreedCooldownPin>,
+  usageMetaMap?: ReadonlyMap<AntigravityAccountSlotId, AntigravityUsageGroupMeta>,
 ): void {
   const accounts: Record<string, AntigravityAccountQuotaView> = {};
   for (const [key, value] of quotaCache) accounts[String(key)] = value;
   const pins: Record<string, DisagreedCooldownPin> = {};
   for (const [key, value] of disagreedCooldowns) pins[key] = value;
+  const usageMeta: Record<string, AntigravityUsageGroupMeta> = {};
+  if (usageMetaMap) {
+    for (const [key, value] of usageMetaMap) {
+      usageMeta[String(key)] = {
+        groupModelCounts: { ...value.groupModelCounts },
+        ...(value.groupModels
+          ? {
+              groupModels: Object.fromEntries(
+                Object.entries(value.groupModels).map(([ch, list]) => [ch, [...(list ?? [])]]),
+              ),
+            }
+          : {}),
+        signature: value.signature,
+      };
+    }
+  }
   try {
     mkdirSync(rootDir, { recursive: true, mode: 0o700 });
     writeJsonAtomicSync(file, {
       version: 1,
       accounts,
       ...(Object.keys(pins).length > 0 ? { pins } : {}),
+      ...(Object.keys(usageMeta).length > 0 ? { usageMeta } : {}),
     });
   } catch (error) {
     log.warn('engine.antigravity', 'quota cache write failed', { error: diagnostic(error) });
@@ -240,7 +294,7 @@ export function channelWindowMetrics(
   quota: AntigravityAccountQuotaView,
   channel: AntigravityQuotaChannel,
 ): { minFraction: number; shortestResetAt?: number } | undefined {
-  const required = antigravityRequiredQuotaWindows(channel);
+  const required = antigravityEffectiveQuotaWindows(quota, channel);
   const matching = quota.windows.filter((item) => item.channel === channel && required.includes(item.window));
   if (matching.length < required.length) return undefined;
   const minFraction = Math.min(...matching.map((item) => item.remainingFraction));
@@ -355,7 +409,7 @@ export function channelLowWindowsAllReset(
   now: number,
 ): boolean {
   if (!quota || channel === 'unknown') return false;
-  const required = antigravityRequiredQuotaWindows(channel);
+  const required = antigravityEffectiveQuotaWindows(quota, channel);
   const matching = quota.windows.filter((w) => w.channel === channel && required.includes(w.window));
   if (matching.length < required.length) return false;
   const low = matching.filter((w) => w.remainingFraction < minFraction);

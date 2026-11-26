@@ -19,6 +19,9 @@ const I18N = {
     forward: '前进',
     reload: '刷新',
     annotate: '页面批注',
+    annotateWithCount: '页面批注 · {n} 条待发送',
+    annListBtn: '清单 {n}',
+    annListTitle: '查看/收起待发送批注清单（{n} 条）',
     record: '录制操作',
     recordStop: '停止录制',
     recordStopPaused: '停止录制（已暂停）',
@@ -79,6 +82,9 @@ const I18N = {
     forward: 'Forward',
     reload: 'Reload',
     annotate: 'Annotate page',
+    annotateWithCount: 'Annotate page · {n} pending',
+    annListBtn: 'List {n}',
+    annListTitle: 'Toggle pending annotations ({n})',
     record: 'Record actions',
     recordStop: 'Stop recording',
     recordStopPaused: 'Stop recording (paused)',
@@ -150,6 +156,7 @@ const btnBack = el<HTMLButtonElement>('btn-back');
 const btnForward = el<HTMLButtonElement>('btn-forward');
 const btnReload = el<HTMLButtonElement>('btn-reload');
 const btnAnnotate = el<HTMLButtonElement>('btn-annotate');
+const btnAnnList = el<HTMLButtonElement>('btn-ann-list');
 const btnRecord = el<HTMLButtonElement>('btn-record');
 const btnDevtools = el<HTMLButtonElement>('btn-devtools');
 const btnDevtoolsMode = el<HTMLButtonElement>('btn-devtools-mode');
@@ -331,9 +338,15 @@ const TAB_PLUS_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
 const SESSION_ICON_SVG = '<svg class="session-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>';
 
 /** 页签条渲染：全量重建（页签数受 tabLimit 约束，量级 ≤8，重建成本可忽略）。 */
+let lastTabSig = '';
+
 function applyTabs(s: WebViewState): void {
   const tabs = s.tabs ?? [];
   const limit = s.tabLimit || 8;
+  const sig = `${lang}|${sessionTitle}|${limit}|${s.activeTabId}|` +
+    tabs.map((tab) => `${tab.id}\0${tab.title}\0${tab.url}\0${tab.frozen ? 1 : 0}\0${tab.owner}`).join('\x01');
+  if (sig === lastTabSig) return;
+  lastTabSig = sig;
   const frag = document.createDocumentFragment();
   // 窗口控制三键最左（Linux 自绘；非 Linux 为 null，由原生 WCO 承担）
   const wctl = ensureWindowControls();
@@ -404,8 +417,15 @@ function applyState(s: WebViewState): void {
   btnBack.disabled = !s.canBack;
   btnForward.disabled = !s.canForward;
   annotating = s.annotating;
+  const annCount = s.annotationCount ?? 0;
   btnAnnotate.classList.toggle('active', s.annotating);
+  btnAnnotate.classList.toggle('has-count', annCount > 0);
+  btnAnnotate.dataset.count = annCount > 99 ? '99+' : String(annCount);
+  btnAnnotate.title = annCount > 0 ? t.annotateWithCount.replace('{n}', String(annCount)) : t.annotate;
   btnAnnotate.disabled = !s.annotateSupported;
+  btnAnnList.hidden = annCount === 0;
+  btnAnnList.textContent = t.annListBtn.replace('{n}', String(annCount));
+  btnAnnList.title = t.annListTitle.replace('{n}', String(annCount));
   btnDebug.classList.toggle('has-dot', s.netErrorCount > 0);
   // 无 console/network 错误时「发送报错给 Agent」无内容可发，与主窗面板按钮同口径禁用。
   btnError.disabled = s.consoleErrorCount === 0 && s.netErrorCount === 0;
@@ -438,6 +458,7 @@ btnBack.addEventListener('click', () => void window.cyberslots.webGoBack(session
 btnForward.addEventListener('click', () => void window.cyberslots.webGoForward(sessionId));
 btnReload.addEventListener('click', () => void window.cyberslots.webReload(sessionId, false));
 btnAnnotate.addEventListener('click', () => void window.cyberslots.webAnnotate(sessionId, !annotating));
+btnAnnList.addEventListener('click', () => void window.cyberslots.webAnnotateListToggle(sessionId));
 btnRecord.addEventListener('click', () => {
   if (recActive) {
     void window.cyberslots.webRecord(sessionId, false);

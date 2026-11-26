@@ -13,6 +13,7 @@ import {
   raceOutcome,
   raceResumeDirectly,
   raceTerminalNeedsAttention,
+  strategyTargetRacer,
   tuneableRolesForStage,
   type RaceGroup,
   type RaceRole,
@@ -21,10 +22,10 @@ import {
 import { raceAvailableCommands, raceCommandAllowed } from './raceMachine';
 import { isRaceRoleLiveBusy, raceMemberStatus } from './raceMemberStatus';
 import { raceNoticeSignature } from './raceNotice';
-import { raceCircuitRank, racePitRolesForStage, raceStageRank } from './raceRoleState';
+import { raceCircuitRank, racePitRolesForStage, raceStageRank, resolveTerminalRoleState } from './raceRoleState';
 import { deriveRacePill } from './raceView';
 import type { RaceRoleViewModel, RaceViewModel, RaceViewRoleConfig } from './raceViewModel';
-import type { RemoteRaceGroup } from './remote';
+import type { RemoteRaceGroup, RemoteRaceRoleView } from './remote';
 
 export interface RaceSnapshotCursor {
   producerEpoch: number;
@@ -104,14 +105,24 @@ export function classifyRaceSnapshotPull(
 export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewModel<string> {
   if (r.viewModel) return r.viewModel as RaceViewModel<string>;
 
+  const rawDesignatedTarget = strategyTargetRacer(r.designateStrategy);
+  const designateClearedByElimination = Boolean(
+    rawDesignatedTarget && r.eliminated?.includes(rawDesignatedTarget),
+  );
+  const activeDesignateStrategy = designateClearedByElimination ? undefined : r.designateStrategy;
+
+  const rawRoles = r.roles ?? ({} as RemoteRaceGroup['roles']);
+  const rawSessions = r.sessions ?? {};
+  const rawRoleViews = r.roleViews ?? {};
+
   const pseudoGroup: RaceGroup = {
     id: r.id,
     prompt: r.prompt,
     cwd: '',
-    roles: r.roles as unknown as RaceGroup['roles'],
+    roles: rawRoles as unknown as RaceGroup['roles'],
     stage: r.stage,
     stageAt: r.stageAt,
-    sessions: r.sessions,
+    sessions: rawSessions,
     adopt: r.adoptStrategy ? { strategy: r.adoptStrategy } : undefined,
     artifacts: r.artifacts
       ? {
@@ -132,13 +143,19 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
     outcome: r.outcome,
     eliminated: r.eliminated as RacerRole[] | undefined,
     interrupted: r.interrupted,
+    ...(r.revertingBuilder ? { revertingBuilder: true } : {}),
     error: r.error,
     repairRound: r.repairRound,
     maxRepairRounds: r.maxRepairRounds,
     preJudgeMode:
-      r.preJudgeRecommendation || r.preJudgeReviewing || r.roles.preJudge || r.roleViews.preJudge
+      r.preJudgeMode ??
+      (r.preJudgeRecommendation || r.preJudgeReviewing || rawRoles.preJudge || rawRoleViews.preJudge
         ? 'suggest'
-        : undefined,
+        : activeDesignateStrategy
+          ? 'designate'
+          : undefined),
+    designateStrategy: activeDesignateStrategy,
+    designateFallbackReason: r.designateFallbackReason,
     preJudgeRecommendation: r.preJudgeRecommendation ? { ...r.preJudgeRecommendation, detail: '' } : undefined,
     stats: r.stats,
     createdAt: r.createdAt,
@@ -149,7 +166,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
   const needsAttention = outcomeKind === 'undelivered' || (!r.outcome && raceTerminalNeedsAttention(pseudoGroup));
   const canResumeDirectly = raceResumeDirectly(pseudoGroup);
   const tuneableRoles = (isTerminalStage(r.stage) ? [] : tuneableRolesForStage(r.stage, pseudoGroup.eliminated)).filter(
-    (role) => (role === 'preJudge' ? raceCommandAllowed(pseudoGroup, { type: 'updateRole', role: 'preJudge' }).ok : true),
+    (role) => raceCommandAllowed(pseudoGroup, { type: 'updateRole', role }).ok,
   );
   const availableCommands = raceAvailableCommands(pseudoGroup);
   const canRevokeAdopt =
@@ -160,24 +177,29 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
   const roles: Partial<Record<RaceRole, RaceViewRoleConfig<string>>> = {};
   const roleViews: Partial<Record<RaceRole, RaceRoleViewModel>> = {};
   const allRoles: RaceRole[] = [...RACE_ROLES];
-  if (r.roles.preJudge || r.sessions.preJudge || r.roleViews.preJudge || r.preJudgeReviewing) {
+  if (rawRoles.preJudge || rawSessions.preJudge || rawRoleViews.preJudge || r.preJudgeReviewing) {
     allRoles.push('preJudge');
   }
 
   const availableRoles: RaceRole[] = [];
   for (const role of allRoles) {
-    const cfg = r.roles[role];
+    const cfg = rawRoles[role];
     if (cfg) {
-      roles[role] = { ...cfg, presetLocked: role === 'builder' && Boolean(r.sessions.builder) };
+      roles[role] = { ...cfg, presetLocked: role === 'builder' && Boolean(rawSessions.builder) };
       availableRoles.push(role);
-    } else if (role === 'preJudge' && (r.sessions.preJudge || r.roleViews.preJudge)) {
+    } else if (role === 'preJudge' && (rawSessions.preJudge || rawRoleViews.preJudge)) {
       availableRoles.push(role);
     }
-    const rv = r.roleViews[role];
+    const rv = rawRoleViews[role];
     if (!rv && !cfg) continue;
     const isRacer = (RACER_ROLES as readonly string[]).includes(role);
     const eliminated = isRacer && Boolean(r.eliminated?.includes(role));
-    const hasSession = Boolean(r.sessions[role]);
+    const isDesignatedTarget =
+      isRacer &&
+      !eliminated &&
+      pseudoGroup.preJudgeMode === 'designate' &&
+      strategyTargetRacer(pseudoGroup.designateStrategy) === role;
+    const hasSession = Boolean(rawSessions[role]);
     const backgroundPending = Boolean(rv?.backgroundPending);
     const preparing = Boolean(rv?.preparing && !r.interrupted && !isTerminalStage(r.stage));
     const failed = Boolean(rv?.failed);
@@ -194,6 +216,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
       preparing,
       interrupted: r.interrupted,
     });
+    const terminalRoleState = resolveTerminalRoleState(pseudoGroup, role, hasSession);
     roleViews[role] = {
       role,
       memberStatus,
@@ -202,11 +225,13 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
       ...(preparing ? { preparing: true } : {}),
       ...(rv?.activity !== undefined ? { activity: rv.activity } : {}),
       finished,
+      ...(terminalRoleState !== undefined ? { terminalRoleState } : {}),
       active,
       ...(failed ? { failed: true } : {}),
       ...(eliminated ? { eliminated: true } : {}),
+      ...(isDesignatedTarget ? { isDesignatedTarget: true } : {}),
       hasSession,
-      presetLocked: role === 'builder' && Boolean(r.sessions.builder),
+      presetLocked: role === 'builder' && Boolean(rawSessions.builder),
       ...(cfg?.modelId ? { displayModelLabel: r.modelLabels?.[cfg.modelId] ?? cfg.modelId } : {}),
       ...(rv?.inputTokens !== undefined ? { inputTokens: rv.inputTokens } : {}),
       ...(rv?.outputTokens !== undefined ? { outputTokens: rv.outputTokens } : {}),
@@ -216,9 +241,12 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
       ...(rv?.turnElapsedMs !== undefined ? { turnElapsedMs: rv.turnElapsedMs, turnClockId: rv.turnClockId } : {}),
       ...(rv?.stageRoleDurationMs !== undefined ? { stageRoleDurationMs: rv.stageRoleDurationMs } : {}),
       ...(rv?.pendingSteers?.length ? { pendingSteers: rv.pendingSteers } : {}),
+      ...(rv?.steerNative !== undefined ? { steerNative: rv.steerNative } : {}),
+      ...(rv?.builderChangeSummary !== undefined ? { builderChangeSummary: rv.builderChangeSummary } : {}),
       canStop:
         !isTerminalStage(r.stage) &&
         !eliminated &&
+        active &&
         hasSession &&
         liveBusy &&
         raceCommandAllowed(pseudoGroup, { type: 'stopRole', role }).ok,
@@ -264,6 +292,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
     },
     id: r.id,
     prompt: r.prompt,
+    ...(r.cwdGroupId ? { cwdGroupId: r.cwdGroupId } : {}),
     parentSessionId: r.parentSessionId,
     stage: r.stage,
     circuitRank: raceCircuitRank(r.stage),
@@ -277,6 +306,7 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
     stageAt: r.stageAt,
     ...(r.stageElapsedMs !== undefined ? { stageElapsedMs: r.stageElapsedMs, stageClockId: r.stageClockId } : {}),
     interrupted: r.interrupted,
+    ...(r.revertingBuilder ? { revertingBuilder: true } : {}),
     error: r.error,
     outcomeKind,
     delivered: r.delivered,
@@ -293,6 +323,9 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
     awaitingDecision: r.awaitingDecision,
     awaitingFinalize: r.awaitingFinalize,
     preJudgeReviewing: r.preJudgeReviewing,
+    ...(pseudoGroup.preJudgeMode ? { preJudgeMode: pseudoGroup.preJudgeMode } : {}),
+    ...(activeDesignateStrategy ? { designateStrategy: activeDesignateStrategy } : {}),
+    ...(r.designateFallbackReason ? { designateFallbackReason: r.designateFallbackReason } : {}),
     ...(r.preJudgeRecommendation
       ? {
           preJudgeRecommendation: {
@@ -306,6 +339,8 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
     ...(r.lastAnnotation !== undefined ? { lastAnnotation: r.lastAnnotation } : {}),
     annotationsCount: r.lastAnnotation ? 1 : 0,
     artifacts: { ...(r.artifacts ?? {}) },
+    ...(r.hasContextSeed ? { hasContextSeed: true } : {}),
+    ...(r.contextSeedCount !== undefined ? { contextSeedCount: r.contextSeedCount } : {}),
     finalPlanVersion: r.finalPlanVersion,
     hasFinalPlan: r.hasFinalPlan,
     ...(r.audit ? { audit: r.audit } : {}),
@@ -339,5 +374,113 @@ export function fallbackRemoteGroupToViewModel(r: RemoteRaceGroup): RaceViewMode
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
     ...(r.activeAt !== undefined ? { activeAt: r.activeAt } : {}),
+  };
+}
+
+function toLegacyRoleView(rv: RaceRoleViewModel): RemoteRaceRoleView {
+  return {
+    status: rv.status,
+    ...(rv.backgroundPending ? { backgroundPending: true } : {}),
+    ...(rv.preparing ? { preparing: true } : {}),
+    activity: rv.activity,
+    finished: rv.finished,
+    active: rv.active,
+    ...(rv.failed ? { failed: true } : {}),
+    contextHandover: rv.contextHandover,
+    ...(rv.turnElapsedMs !== undefined ? { turnElapsedMs: rv.turnElapsedMs, turnClockId: rv.turnClockId } : {}),
+    ...(rv.stageRoleDurationMs !== undefined ? { stageRoleDurationMs: rv.stageRoleDurationMs } : {}),
+    ...(rv.pendingSteers?.length ? { pendingSteers: rv.pendingSteers } : {}),
+    ...(rv.steerNative !== undefined ? { steerNative: rv.steerNative } : {}),
+    ...(rv.builderChangeSummary !== undefined ? { builderChangeSummary: rv.builderChangeSummary } : {}),
+    inputTokens: rv.inputTokens,
+    outputTokens: rv.outputTokens,
+    ...(rv.costUsd !== undefined
+      ? { costUsd: rv.costUsd, ...(rv.costPartial ? { costPartial: true } : {}) }
+      : {}),
+  };
+}
+
+/** 将权威 `RaceViewModel`（无正文远程模式）折叠为 `RemoteRaceGroup` 兼容线格式。 */
+export function viewModelToRemoteRaceGroup(vm: RaceViewModel): RemoteRaceGroup {
+  const roles: RemoteRaceGroup['roles'] = {};
+  const roleViews: RemoteRaceGroup['roleViews'] = {};
+
+  for (const role of RACE_ROLES) {
+    const cfg = vm.roles[role];
+    if (cfg) {
+      roles[role] = {
+        engine: cfg.engine,
+        modelId: cfg.modelId,
+        effort: cfg.effort,
+        agentPreset: cfg.agentPreset,
+      };
+    }
+    const rv = vm.roleViews[role];
+    if (rv) roleViews[role] = toLegacyRoleView(rv);
+  }
+  const preCfg = vm.roles.preJudge;
+  if (preCfg) {
+    roles.preJudge = {
+      engine: preCfg.engine,
+      modelId: preCfg.modelId,
+      effort: preCfg.effort,
+      agentPreset: preCfg.agentPreset,
+    };
+  }
+  const preRv = vm.roleViews.preJudge;
+  if (preRv) roleViews.preJudge = toLegacyRoleView(preRv);
+
+  let remoteVm = vm;
+  if (Object.hasOwn(vm, 'cwd') || Object.hasOwn(vm, 'workspace') || Object.hasOwn(vm, 'bodies')) {
+    const { cwd: _cwd, workspace: _ws, bodies: _bodies, ...stripped } = vm;
+    remoteVm = stripped;
+  }
+
+  return {
+    id: vm.id,
+    prompt: vm.prompt,
+    ...(vm.cwdGroupId ? { cwdGroupId: vm.cwdGroupId } : {}),
+    stage: vm.stage,
+    stageAt: vm.stageAt,
+    ...(vm.stageElapsedMs !== undefined ? { stageElapsedMs: vm.stageElapsedMs, stageClockId: vm.stageClockId } : {}),
+    interrupted: vm.interrupted,
+    ...(vm.revertingBuilder ? { revertingBuilder: true } : {}),
+    error: vm.error,
+    repairRound: vm.repairRound,
+    parentSessionId: vm.parentSessionId,
+    eliminated: vm.eliminated.length > 0 ? vm.eliminated : undefined,
+    roles,
+    sessions: { ...vm.sessions },
+    roleViews,
+    artifacts: { ...vm.artifacts },
+    ...(vm.hasContextSeed ? { hasContextSeed: true } : {}),
+    ...(vm.contextSeedCount !== undefined ? { contextSeedCount: vm.contextSeedCount } : {}),
+    finalPlanVersion: vm.finalPlanVersion,
+    hasFinalPlan: vm.hasFinalPlan,
+    awaitingDecision: vm.awaitingDecision,
+    awaitingFinalize: vm.awaitingFinalize,
+    preJudgeReviewing: vm.preJudgeReviewing,
+    ...(vm.preJudgeMode ? { preJudgeMode: vm.preJudgeMode } : {}),
+    ...(vm.designateStrategy ? { designateStrategy: vm.designateStrategy } : {}),
+    ...(vm.designateFallbackReason ? { designateFallbackReason: vm.designateFallbackReason } : {}),
+    adoptStrategy: vm.adoptStrategy,
+    lastAnnotation: vm.lastAnnotation,
+    audit: vm.audit,
+    auditOverridden: vm.auditOverridden,
+    ...(vm.modelLabels ? { modelLabels: vm.modelLabels } : {}),
+    stats: vm.stats,
+    preJudgeRecommendation: vm.preJudgeRecommendation
+      ? { strategy: vm.preJudgeRecommendation.strategy, summary: vm.preJudgeRecommendation.summary }
+      : undefined,
+    maxRepairRounds: vm.maxRepairRounds,
+    delivered: vm.delivered,
+    outcome: vm.outcomeKind,
+    createdAt: vm.createdAt,
+    updatedAt: vm.updatedAt,
+    activeAt: vm.activeAt,
+    viewModel: remoteVm,
+    producerEpoch: vm.head.producerEpoch,
+    seq: vm.head.seq,
+    revision: vm.head.revision,
   };
 }

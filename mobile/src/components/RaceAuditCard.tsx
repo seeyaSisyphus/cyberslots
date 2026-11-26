@@ -8,47 +8,41 @@
  *  审计正文经 race.artifact kind='audit' 全屏查看（onViewArtifact）。
  */
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 
+import { RACE_CONFIRM_ARMED_TIMEOUT_MS } from '@shared/raceSpec';
+import { DEFAULT_REOPEN_ADD_ROUNDS } from '@shared/race';
 import { resolveRaceSurfaceActions, type RaceViewModel } from '@shared/raceViewModel';
+import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { MdInline } from './MdBody';
+import { MobileCwdConflictNotice, MobileReopenRoundStepper } from './RaceM3Controls';
 import type { RemoteRaceArtifactKind } from '../rpc/protocol';
 
 export default function RaceAuditCard({
   race,
   review = false,
   onViewArtifact,
+  onSwapBuilder,
 }: {
   race: RaceViewModel<string>;
   review?: boolean;
   onViewArtifact: (kind: RemoteRaceArtifactKind, title: string) => void;
+  onSwapBuilder?: (rounds: number) => void;
 }): JSX.Element | null {
   const t = useT();
   const overrideRaceAudit = useRemoteStore((s) => s.overrideRaceAudit);
+  const reopenRace = useRemoteStore((s) => s.reopenRace);
   const showToast = useRemoteStore((s) => s.showToast);
-  const [armed, setArmed] = useState(false);
   const [sending, setSending] = useState(false);
-
-  // 二段确认武装态 3s 未确认自动复位（同桌面 EliminateButton 交互）。
-  useEffect(() => {
-    if (!armed) return;
-    const timer = window.setTimeout(() => setArmed(false), 3000);
-    return () => window.clearTimeout(timer);
-  }, [armed]);
+  const [reopenRounds, setReopenRounds] = useState(DEFAULT_REOPEN_ADD_ROUNDS);
+  const [reopenConflict, setReopenConflict] = useState(false);
 
   const audit = race.audit;
   const stage = race.stage;
   const surface = resolveRaceSurfaceActions(race, { platform: 'mobile' });
-  // 契约 271 平台不对称：手机 `auditing` 阶段 auditCardMode === 'hidden'（让位给审计角色卡）；
-  // 回看模式（review=true）不受现场让位门限制，只要存在历史结论/豁免/修复信息即呈现只读结论卡。
-  if (review) {
-    if (!audit && !race.auditOverridden && stage !== 'repairing') return null;
-  } else if (surface.stageBody.auditCardMode === 'hidden') {
-    return null;
-  }
 
   const submitOverride = async (): Promise<void> => {
     if (sending) return;
@@ -57,6 +51,23 @@ export default function RaceAuditCard({
     setSending(false);
     if (!ok) showToast(t('raceDecisionError'));
   };
+
+  const { armed, trigger: triggerOverride } = useArmedConfirm({
+    timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS,
+    confirmMode: surface.stageBody.overrideConfirmMode,
+    resetKey: `${race.id}:${stage}:${race.interrupted ? 1 : 0}`,
+    disabled: review || !surface.stageBody.canOverrideAudit,
+    busy: sending,
+    onConfirm: submitOverride,
+  });
+
+  // 契约 271 平台不对称：手机 `auditing` 阶段 auditCardMode === 'hidden'（让位给审计角色卡）；
+  // 回看模式（review=true）不受现场让位门限制，只要存在历史结论/豁免/修复信息即呈现只读结论卡。
+  if (review) {
+    if (!audit && !race.auditOverridden && stage !== 'repairing') return null;
+  } else if (surface.stageBody.auditCardMode === 'hidden') {
+    return null;
+  }
 
   return (
     <div className="mb-3 rounded-2xl px-3 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
@@ -104,30 +115,94 @@ export default function RaceAuditCard({
               ))}
             </div>
           )}
-          {/* 人工放行（条件与桌面同：未通过 && 未收官 && 未交付）；只读回看态隐藏，二段确认防误触（契约 74/516） */}
-          {!review && surface.stageBody.canOverrideAudit && (
-            <button
-              type="button"
-              disabled={sending}
-              onClick={() => {
-                if (armed) {
-                  setArmed(false);
-                  void submitOverride();
+          {/* 未交付显式追加续修 + 换执行者续修 + 人工放行（严格控制 ≤2 排按钮，契约 66） */}
+          {!review && (surface.stageBody.canReopen || surface.stageBody.canOverrideAudit) && (() => {
+            const submitReopen = async (forceConcurrentWrite = false): Promise<void> => {
+              if (sending) return;
+              setSending(true);
+              const ok = await reopenRace(race.id, {
+                addRounds: reopenRounds,
+                ...(forceConcurrentWrite ? { forceConcurrentWrite: true } : {}),
+              });
+              setSending(false);
+              if (ok) {
+                setReopenConflict(false);
+              } else {
+                const conflict = useRemoteStore.getState().raceLastCwdConflict;
+                if (conflict?.raceId === race.id && conflict.action === 'reopen') {
+                  setReopenConflict(true);
                 } else {
-                  setArmed(true);
+                  showToast(t('raceReopenError'));
                 }
-              }}
-              className="mt-2 flex h-8 items-center justify-center gap-1.5 rounded-xl px-3 text-[12px] font-semibold transition active:scale-[0.98] disabled:opacity-40"
-              style={
-                armed
-                  ? { background: 'var(--err)', color: '#fff' }
-                  : { border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }
               }
-            >
-              {sending && <BrandSpinner size={12} color={armed ? '#fff' : undefined} />}
-              {armed ? t('raceAuditOverrideArmed') : t('raceAuditOverride')}
-            </button>
-          )}
+            };
+            return (
+              <div className="mt-2.5 space-y-2 border-t pt-2.5" style={{ borderColor: 'var(--line)' }}>
+                {surface.stageBody.canReopen && (
+                  <div className="flex items-center gap-2">
+                    <MobileReopenRoundStepper rounds={reopenRounds} onChange={setReopenRounds} disabled={sending} />
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={() => void submitReopen(false)}
+                      className="flex h-8 flex-1 items-center justify-center gap-1.5 rounded-xl px-3 text-[12px] font-semibold text-white transition active:scale-[0.98] disabled:opacity-40"
+                      style={{ background: 'var(--accent)' }}
+                    >
+                      {sending && <BrandSpinner size={12} color="#fff" />}
+                      {t('raceReopenResumeBtn', { n: reopenRounds })}
+                    </button>
+                  </div>
+                )}
+                <div className={surface.stageBody.canReopen ? 'flex items-center justify-center gap-4 pt-0.5' : 'flex items-center gap-2'}>
+                  {surface.stageBody.canReopen && onSwapBuilder && (
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={() => onSwapBuilder(reopenRounds)}
+                      className="flex h-7 items-center justify-center rounded-lg px-2 text-[11.5px] font-medium transition active:scale-[0.98] disabled:opacity-40"
+                      style={{ color: 'var(--ink-soft)' }}
+                    >
+                      {t('raceReopenSwapBuilderBtn')}
+                    </button>
+                  )}
+                  {surface.stageBody.canReopen && onSwapBuilder && surface.stageBody.canOverrideAudit && (
+                    <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }} aria-hidden>
+                      ·
+                    </span>
+                  )}
+                  {surface.stageBody.canOverrideAudit && (
+                    <button
+                      type="button"
+                      disabled={sending}
+                      onClick={() => triggerOverride()}
+                      className={
+                        surface.stageBody.canReopen
+                          ? 'flex h-7 items-center justify-center gap-1 rounded-lg px-2 text-[11.5px] font-semibold transition active:scale-[0.98] disabled:opacity-40'
+                          : 'flex h-8 flex-1 items-center justify-center gap-1.5 rounded-xl px-3 text-[12px] font-semibold transition active:scale-[0.98] disabled:opacity-40'
+                      }
+                      style={
+                        armed
+                          ? { background: 'var(--err)', color: '#fff' }
+                          : surface.stageBody.canReopen
+                            ? { color: 'var(--ink-soft)' }
+                            : { border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }
+                      }
+                    >
+                      {sending && <BrandSpinner size={12} color={armed ? '#fff' : undefined} />}
+                      {armed ? t('raceAuditOverrideArmed') : t('raceAuditOverride')}
+                    </button>
+                  )}
+                </div>
+                {reopenConflict && (
+                  <MobileCwdConflictNotice
+                    busy={sending}
+                    onWait={() => setReopenConflict(false)}
+                    onProceed={() => void submitReopen(true)}
+                  />
+                )}
+              </div>
+            );
+          })()}
         </>
       ) : null}
       {race.auditOverridden && (

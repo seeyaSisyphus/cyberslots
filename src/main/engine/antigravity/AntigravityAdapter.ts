@@ -116,6 +116,12 @@ import {
   type AntigravityFailureLogMark,
 } from './antigravityFailure';
 import { antigravityDiagnostic, isAntigravityAuthRequired, parseAntigravityInitialize, str } from './antigravityProtocol';
+import {
+  rememberAntigravityCatalog,
+  rememberAntigravityCatalogTier,
+  setAntigravityCatalogAuthority,
+} from './antigravityCatalog';
+import { extractAntigravityCatalogFromSession } from './antigravityCatalogProbe';
 import type { AntigravityQuotaClassifier } from '../../providers/antigravity/ports';
 import {
   classifyAntigravityTurnError,
@@ -194,6 +200,8 @@ export interface AntigravityAdapterOptions {
   cliPath?: string;
   acpArgs?: string[];
   accountSlot?: AntigravityAccountSlotId;
+  /** 可选槽位目录缓存键（生产插件传入）；仅在显式提供时从会话握手被动回写目录与官方 tier。 */
+  catalogKey?: string;
   credentialIsolated?: boolean;
   env?: NodeJS.ProcessEnv;
   quota?: AntigravityQuotaClassifier;
@@ -228,6 +236,8 @@ export class AntigravityAdapter
   private started = false;
   private disposed = false;
   private initializeSystemPrompt = false;
+  private initializeAgentVersion: string | undefined;
+  private detectedCliVersion: string | undefined;
   private nativeResumeSessions = false;
   private nativeCloseSessions = false;
   private models: string[] = [];
@@ -806,6 +816,7 @@ export class AntigravityAdapter
       throw new Error(message);
     }
     const version = (this.opts.probeVersion ?? probeAntigravityVersion)(this.opts.cliPath);
+    this.detectedCliVersion = version;
     if (!antigravityVersionAtLeast(version, ANTIGRAVITY_ACP_VERIFIED_VERSION)) {
       const message = L(
         `Antigravity CLI 版本过低（${version ?? '未知'}），本适配器要求 >= ${ANTIGRAVITY_ACP_VERIFIED_VERSION}；请运行 agy update`,
@@ -894,7 +905,9 @@ export class AntigravityAdapter
   }
 
   private applyInitializeCapabilities(raw: unknown): void {
-    const capabilities = parseAntigravityInitialize(raw).capabilities;
+    const parsed = parseAntigravityInitialize(raw);
+    const capabilities = parsed.capabilities;
+    this.initializeAgentVersion = parsed.agentVersion;
     this.initializeSystemPrompt = capabilities.systemPromptAppend;
     this.nativeResumeSessions = capabilities.sessions.resume;
     this.nativeCloseSessions = capabilities.sessions.close;
@@ -964,6 +977,25 @@ export class AntigravityAdapter
     this.models = resolved.models;
     this.model = resolved.model;
     this.planActive = resolved.planActive;
+    if (this.opts.catalogKey) {
+      const extracted = extractAntigravityCatalogFromSession(
+        session as Parameters<typeof extractAntigravityCatalogFromSession>[0],
+      );
+      if (extracted.hasVariantMatrix && extracted.models.length > 0) {
+        if (this.opts.accountSlot === undefined || this.opts.accountSlot === 1) {
+          setAntigravityCatalogAuthority(this.opts.catalogKey);
+        }
+        rememberAntigravityCatalog(
+          extracted.models,
+          this.opts.catalogKey,
+          this.initializeAgentVersion ?? this.detectedCliVersion,
+          extracted.tier,
+          { skipIfUnchanged: true },
+        );
+      } else if (extracted.tier) {
+        rememberAntigravityCatalogTier(this.opts.catalogKey, extracted.tier);
+      }
+    }
     if (!deferModelAnnounce) {
       this.announceModels();
       this.announceThinking();

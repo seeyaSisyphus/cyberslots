@@ -278,13 +278,18 @@ export function AntigravityWarmupSection({
                           {selected && <Check size={11} strokeWidth={2.75} />}
                         </span>
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-[11.5px] font-medium text-ink">
-                            {acc.email ?? t('antigravityAccountN', { n: acc.slot })}
+                          <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] font-medium text-ink">
                             {acc.email && (
-                              <span className="ml-1.5 font-normal text-ink-faint">
-                                · {t('antigravityAccountN', { n: acc.slot })}
+                              <span
+                                data-warmup-slot-badge={acc.slot}
+                                className="shrink-0 rounded-md bg-bg-hover/80 px-1.5 py-0.5 text-[10px] font-medium leading-[14px] text-ink-soft tabular-nums"
+                              >
+                                {t('antigravityAccountN', { n: acc.slot })}
                               </span>
                             )}
+                            <span className="min-w-0 truncate">
+                              {acc.email ?? t('antigravityAccountN', { n: acc.slot })}
+                            </span>
                           </div>
                           <div className="mt-0.5 truncate text-[10px] text-ink-faint">
                             {tierSummary
@@ -443,16 +448,19 @@ export function AntigravityWarmupSection({
                 <SettingGroup key={acc.slot}>
                   <div
                     data-warmup-account-header={acc.slot}
-                    className="flex items-center justify-between gap-2 px-3.5 py-2"
+                    className="flex min-w-0 items-center gap-1.5 px-3.5 py-2"
                   >
-                    <span className="min-w-0 truncate text-[12px] font-medium text-ink">
-                      {accName}
-                    </span>
                     {multiAccount && accView?.email && (
-                      <span className="shrink-0 text-[10.5px] text-ink-faint">
+                      <span
+                        data-warmup-slot-badge={acc.slot}
+                        className="shrink-0 rounded-md bg-bg-hover/80 px-1.5 py-0.5 text-[10px] font-medium leading-[14px] text-ink-soft tabular-nums"
+                      >
                         {t('antigravityAccountN', { n: acc.slot })}
                       </span>
                     )}
+                    <span className="min-w-0 truncate text-[12px] font-medium text-ink">
+                      {accName}
+                    </span>
                   </div>
                   {results.map((res) => {
                     const view = outcomeDisplay(res);

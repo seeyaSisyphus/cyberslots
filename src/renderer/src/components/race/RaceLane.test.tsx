@@ -760,4 +760,34 @@ describe('RaceLane · 泳道内容区底部留白', () => {
     const ta = container.querySelector('textarea') as HTMLTextAreaElement | null;
     expect(ta?.getAttribute('placeholder')).toContain('中止当前步骤');
   });
+
+  it('steerNative=true 时介入坞开放全部三档（立即插话 / 本轮后追加 / 打断并发送）并支持文档附件与图片并存', async () => {
+    const sendMock = vi.fn(async () => ({ delivery: 'steered' as const }));
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(
+        <RaceLane
+          title="执行者"
+          subtitle="Codex · gpt-5"
+          sessionId="sess-builder"
+          running
+          steerNative
+          sendSteering={sendMock}
+          fill
+        />,
+      );
+    });
+
+    const trigger = container.querySelector('[data-race-steer-dock-trigger]') as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
+
+    expect(container.querySelector('[data-steer-mode="steer"]')).not.toBeNull();
+    expect(container.querySelector('[data-steer-mode="after_turn"]')).not.toBeNull();
+    expect(container.querySelector('[data-steer-mode="interrupt"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="选择文件…"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="添加图片"]')).not.toBeNull();
+  });
 });

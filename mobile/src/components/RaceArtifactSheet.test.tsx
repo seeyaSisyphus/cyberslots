@@ -436,4 +436,57 @@ describe('RaceArtifactSheet · 产物引擎与模型标识测试', () => {
     expect(onQuote).toHaveBeenCalledWith('# 审计正文', '独立审计', 'audit');
     expect(onClose).toHaveBeenCalled();
   });
+
+  it('hasContextSeed 为 true 时渲染上下文摘录 Tab 并按需拉取 race.artifact contextSeed', async () => {
+    const loadRaceArtifact = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({
+      raceArtifacts: {
+        'race-1:contextSeed': '1. 保留现有接口签名',
+        'race-1:finalPlan': '# 最终方案',
+      },
+      loadRaceArtifact,
+    });
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          race={{
+            id: 'race-1',
+            prompt: 'p',
+            stage: 'done',
+            hasFinalPlan: true,
+            finalPlanVersion: 1,
+            hasContextSeed: true,
+            contextSeedCount: 2,
+            roles: {
+              racerA: { engine: 'codex', modelId: 'gpt-5' },
+              racerB: { engine: 'kimi', modelId: 'k3' },
+            },
+            artifacts: {},
+            sessions: {},
+            repairRound: 0,
+            awaitingDecision: false,
+            awaitingFinalize: false,
+            interrupted: false,
+            createdAt: 1,
+            updatedAt: 1,
+          } as never}
+          raceId="race-1"
+          kind="finalPlan"
+          title="最终方案"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    const seedTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('带入 2 条上下文'),
+    );
+    expect(seedTab).toBeTruthy();
+    await act(async () => {
+      seedTab!.click();
+    });
+    expect(loadRaceArtifact).toHaveBeenCalledWith('race-1', 'contextSeed');
+    expect(container.textContent).toContain('保留现有接口签名');
+  });
 });

@@ -1,6 +1,6 @@
 /** 会话元数据、消息模型、工具调用内容、事件信封、审计与 Cron 定时任务类型。 */
 
-import type { WebRecordingEvidence, WebRecordingStep } from '../webBrowser';
+import type { WebRecordingEvidence, WebRecordingStep, WebUrlOwnership } from '../webBrowser';
 import type { ErrorDetail } from '../errorDetail';
 import type { SubagentActivity } from '../subagentLiveness';
 import type { SkillProposalsView } from '../skillProposal';
@@ -625,9 +625,39 @@ export interface AnnotationSelection {
   componentSource?: string;
   url: string;
   box?: { x: number; y: number; width: number; height: number };
+  /** 页面标题（用于详情卡与发给 AI 的上下文）。 */
+  title?: string;
+  /** 站点归属（local / env / external）。 */
+  ownership?: WebUrlOwnership;
+  /** 所属 iframe 选择器链（外→内）。 */
+  framePath?: string[];
+  /** 开放 Shadow DOM 宿主选择器链（外→内）。 */
+  shadowPath?: string[];
+  /** 所属微前端子应用信息。 */
+  microApp?: { name: string; url: string };
+  /** 元素可见文本摘要。 */
+  elementText?: string;
+  /** 关键计算样式摘要。 */
+  styleSummary?: string;
+  /** 采集时视口与 DPR。 */
+  viewport?: { width: number; height: number; dpr: number };
+  /** 采集时页面滚动偏移。 */
+  scroll?: { x: number; y: number };
+  /** 用户勾选附带的 console 错误。 */
+  consoleErrors?: string[];
+  /** 是否为自由矩形框选。 */
+  region?: boolean;
+  /** 采集期间页面发生过热更新。 */
+  frameStale?: boolean;
+  /** 发送前 live DOM 探活未命中（已降级，附原坐标与截图）。 */
+  stale?: boolean;
+  /** 外部窗口批注所属窗口标题（无 CDP 降级形态）。 */
+  windowTitle?: string;
+  /** 外部窗口整窗截图像素尺寸（用于相对坐标换算）。 */
+  screenshotSize?: { width: number; height: number };
   /** 元素裁剪图附件路径（有截图时随消息附件发送）。 */
   attachmentPath?: string;
-  /** 多图附件：操作录制交付的逐步裁图（首图与 attachmentPath 同源，随消息一起发送）。 */
+  /** 多图附件：单条含粘贴图或操作录制交付的逐步裁图（随消息一起发送）。 */
   attachmentPaths?: string[];
   /**
    * 操作录制引用：携带步骤全量结构化载荷。
@@ -650,7 +680,7 @@ export interface RaceArtifactSelection {
   id: string;
   kind: 'race_artifact';
   raceId: string;
-  artifactKind: 'finalPlan' | 'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC' | 'preJudge' | 'audit';
+  artifactKind: 'finalPlan' | 'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC' | 'preJudge' | 'audit' | 'contextSeed';
   title: string;
   roleLabel?: string;
   text: string;
@@ -749,6 +779,8 @@ export type UnifiedMessage =
         delivered: boolean;
         /** 审计未通过但用户人工放行交付（UI 显示「人工放行」而非普通已交付）。 */
         overridden?: boolean;
+        /** 未交付后显式追加修复轮数继续执行中。 */
+        reopened?: boolean;
         auditPassed: boolean;
         repairRound: number;
       };

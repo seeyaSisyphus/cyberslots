@@ -48,10 +48,14 @@ describe('引擎版本认证清单', () => {
 
 describe('certifiedState：当前安装版本的四态（设置页徽标唯一判据）', () => {
   it('命中清单 → certified，不含清单的版本 → uncertified', () => {
-    // 三条现有认证版本都必须落 certified（否则设置页会给已认证版本挂徽标）。
+    // 现有认证版本都必须落 certified（否则设置页会给已认证版本挂徽标）。
     expect(certifiedState('dsh', '0.2.2-rc.5')).toBe('certified');
     expect(certifiedState('claude', '2.1.331')).toBe('certified');
-    expect(certifiedState('omp', '19.1.1')).toBe('certified');
+    // omp 19.2.1 已晋级观察期（certified=[]、probation=['19.2.1']），与 opencode/antigravity 口径一致。
+    expect(certifiedVersionList('omp')).toEqual([]);
+    expect(ENGINE_PROBATION_VERSIONS.omp).toEqual(['19.2.1']);
+    expect(certificationStatusFor('omp', '19.2.1')).toBe('probation');
+    expect(certifiedState('omp', '19.2.1')).toBe('uncertified');
     expect(certifiedState('kimi', '2.5.0')).toBe('uncertified');
     expect(certifiedState('kimi', '9.9.9')).toBe('uncertified');
   });
@@ -111,21 +115,21 @@ describe('testedRange：已测区间由证据集合派生（G5）', () => {
     }
   });
 
-  it('antigravity：certified=[]、probation=[1.5.17] 时 range 含 1.5.17；升级闸不放行 probation', () => {
+  it('antigravity：certified=[]、probation=[1.5.18] 时 range 含 1.5.18；升级闸不放行 probation', () => {
     expect(certifiedVersionList('antigravity')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.antigravity).toEqual(['1.5.17']);
+    expect(ENGINE_PROBATION_VERSIONS.antigravity).toEqual(['1.5.18']);
     const range = testedRange('antigravity');
     expect(range).toBeDefined();
-    expect(range!.versions).toEqual(['1.5.17']);
-    expect(range!.min).toBe('1.5.17');
-    expect(range!.max).toBe('1.5.17');
+    expect(range!.versions).toEqual(['1.5.18']);
+    expect(range!.min).toBe('1.5.18');
+    expect(range!.max).toBe('1.5.18');
     // 「已测」不等于「已认证」：默认观察期开启时，probation 版本仍不得过一键升级闸。
-    expect(certificationStatusFor('antigravity', '1.5.17')).toBe('probation');
-    expect(isVersionCertified('antigravity', '1.5.17')).toBe(false);
+    expect(certificationStatusFor('antigravity', '1.5.18')).toBe('probation');
+    expect(isVersionCertified('antigravity', '1.5.18')).toBe(false);
     // 关闭观察期是老语义（视为 certified），本改动不触碰。
     setProbationEnabledForTest(false);
     try {
-      expect(isVersionCertified('antigravity', '1.5.17')).toBe(true);
+      expect(isVersionCertified('antigravity', '1.5.18')).toBe(true);
     } finally {
       setProbationEnabledForTest(undefined);
     }

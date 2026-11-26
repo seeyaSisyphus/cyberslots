@@ -696,4 +696,41 @@ describe('SessionPage 语音输入交互', () => {
       host.remove();
     }
   });
+
+  it('设置关闭语音输入（stt.enabled=false）时不展示麦克风按钮，开启后才展示', async () => {
+    seedSession('s-voice-disabled');
+    useRemoteStore.setState({
+      settings: { stt: { enabled: false, provider: 'tencent-asr', languageCodes: [], customVocabulary: [] } } as never,
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-voice-disabled" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+
+      const micOff = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '语音输入',
+      );
+      expect(micOff).toBeUndefined();
+
+      await act(async () => {
+        useRemoteStore.setState({
+          settings: { stt: { enabled: true, provider: 'tencent-asr', languageCodes: [], customVocabulary: [] } } as never,
+        });
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 30)); });
+
+      const micOn = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '语音输入',
+      );
+      expect(micOn).toBeTruthy();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });

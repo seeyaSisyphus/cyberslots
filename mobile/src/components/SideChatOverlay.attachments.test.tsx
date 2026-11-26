@@ -291,4 +291,46 @@ describe('SideChatOverlay 非图片附件', () => {
     expect(undoBtn).toBeUndefined();
     expect(copyBtn!.disabled).toBe(false);
   });
+
+  it('底栏权限按钮：展示分支权限并可调用 session.setMode 切换；单档引擎（Pi）隐藏', async () => {
+    const host = await renderOverlay();
+    const permBtn = host.querySelector('button[aria-label="权限模式"]') as HTMLButtonElement | null;
+    expect(permBtn).not.toBeNull();
+
+    await act(async () => {
+      permBtn!.click();
+    });
+    const autoOpt = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('全自动'),
+    );
+    expect(autoOpt).toBeTruthy();
+    await act(async () => {
+      autoOpt!.click();
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(callMock).toHaveBeenCalledWith('session.setMode', { sessionId: BRANCH, mode: 'auto' }, 60_000);
+
+    // 单档引擎（Pi）不渲染权限入口（契约 479）。
+    const piHost = document.createElement('div');
+    document.body.appendChild(piHost);
+    const piRoot = createRoot(piHost);
+    roots.push(piRoot);
+    await act(async () => {
+      piRoot.render(
+        <SideChatOverlay
+          branch={{ ...branch, id: 'br-pi-1', engine: 'pi', permissionMode: 'default' }}
+          opening={false}
+          onRetry={() => undefined}
+          onClose={() => undefined}
+          onToast={(msg) => toasts.push(msg)}
+        />,
+      );
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    expect(piHost.querySelector('button[aria-label="权限模式"]')).toBeNull();
+  });
 });

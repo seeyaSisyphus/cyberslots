@@ -39,6 +39,7 @@ function healthKey(slot: AntigravityAccountSlotId, channel: KnownQuotaChannel): 
  */
 export class AntigravityChannelHealth {
   private readonly healthyAt = new Map<string, number>();
+  private readonly healthyModels = new Map<string, Map<string, number>>();
   private readonly suspectUntil = new Map<string, number>();
   private readonly preferredByChannel = new Map<
     KnownQuotaChannel,
@@ -46,20 +47,35 @@ export class AntigravityChannelHealth {
   >();
   private leases: SwitchLease[] = [];
 
+  private recordHealthyModel(key: string, modelKey: string | undefined, now: number): void {
+    if (!modelKey) return;
+    let map = this.healthyModels.get(key);
+    if (!map) {
+      map = new Map();
+      this.healthyModels.set(key, map);
+    }
+    map.set(modelKey, now);
+  }
+
   markHealthy(
     slot: AntigravityAccountSlotId,
     channel: KnownQuotaChannel,
     effective: KnownQuotaChannel,
     now: number,
+    modelKey?: string,
   ): void {
-    this.healthyAt.set(healthKey(slot, channel), now);
-    this.suspectUntil.delete(healthKey(slot, channel));
+    const directKey = healthKey(slot, channel);
+    this.healthyAt.set(directKey, now);
+    this.recordHealthyModel(directKey, modelKey, now);
+    this.suspectUntil.delete(directKey);
     if (this.preferredByChannel.get(channel)?.slot === slot) {
       this.preferredByChannel.set(channel, { slot, updatedAt: now });
     }
     if (effective !== channel) {
-      this.healthyAt.set(healthKey(slot, effective), now);
-      this.suspectUntil.delete(healthKey(slot, effective));
+      const effKey = healthKey(slot, effective);
+      this.healthyAt.set(effKey, now);
+      this.recordHealthyModel(effKey, modelKey, now);
+      this.suspectUntil.delete(effKey);
       if (this.preferredByChannel.get(effective)?.slot === slot) {
         this.preferredByChannel.set(effective, { slot, updatedAt: now });
       }
@@ -73,7 +89,9 @@ export class AntigravityChannelHealth {
     now: number,
   ): void {
     this.healthyAt.delete(healthKey(slot, channel));
+    this.healthyModels.delete(healthKey(slot, channel));
     this.healthyAt.delete(healthKey(slot, effective));
+    this.healthyModels.delete(healthKey(slot, effective));
     const until = now + FAILOVER_SUSPECT_SUPPRESS_MS;
     this.suspectUntil.set(healthKey(slot, effective), until);
     if (channel !== effective) {
@@ -115,6 +133,26 @@ export class AntigravityChannelHealth {
       return direct;
     }
     return undefined;
+  }
+
+  hasRecentHealthyModel(
+    slot: AntigravityAccountSlotId,
+    channel: KnownQuotaChannel,
+    modelKey: string,
+    now: number,
+  ): boolean {
+    if (!modelKey) return false;
+    const key = healthKey(slot, channel);
+    const map = this.healthyModels.get(key);
+    if (!map) return false;
+    const ts = map.get(modelKey);
+    if (ts === undefined) return false;
+    if (!ageWithin(ts, now, FAILOVER_HEALTHY_TURN_WINDOW_MS, FAILOVER_HEALTH_SKEW_MS)) {
+      map.delete(modelKey);
+      if (map.size === 0) this.healthyModels.delete(key);
+      return false;
+    }
+    return true;
   }
 
   private pruneLeases(now: number): void {
@@ -266,8 +304,10 @@ export class AntigravityChannelHealth {
     effective: KnownQuotaChannel,
   ): void {
     this.healthyAt.delete(healthKey(slot, channel));
+    this.healthyModels.delete(healthKey(slot, channel));
     this.suspectUntil.delete(healthKey(slot, channel));
     this.healthyAt.delete(healthKey(slot, effective));
+    this.healthyModels.delete(healthKey(slot, effective));
     this.suspectUntil.delete(healthKey(slot, effective));
     if (this.preferredByChannel.get(channel)?.slot === slot) this.preferredByChannel.delete(channel);
     if (this.preferredByChannel.get(effective)?.slot === slot) this.preferredByChannel.delete(effective);
@@ -280,6 +320,7 @@ export class AntigravityChannelHealth {
     for (const ch of ALL_CHANNELS) {
       const key = healthKey(slot, ch);
       this.healthyAt.delete(key);
+      this.healthyModels.delete(key);
       this.suspectUntil.delete(key);
       if (this.preferredByChannel.get(ch)?.slot === slot) this.preferredByChannel.delete(ch);
     }
@@ -288,6 +329,7 @@ export class AntigravityChannelHealth {
 
   clearAll(): void {
     this.healthyAt.clear();
+    this.healthyModels.clear();
     this.suspectUntil.clear();
     this.preferredByChannel.clear();
     this.leases = [];

@@ -41,7 +41,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=223>",
+      "text": "<text:length=256>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -57,6 +57,7 @@
       "optionIds": [
         "opt_0_0",
         "opt_0_1",
+        "opt_0_2",
         "skip"
       ],
       "type": "permission.request"
@@ -75,7 +76,7 @@
     },
     {
       "status": "completed",
-      "text": "<text:length=97>",
+      "text": "<text:length=88>",
       "toolName": "AskUserQuestion",
       "turnId": 1,
       "type": "tool.upsert"
@@ -92,12 +93,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 22528,
+        "cachedInputTokens": 21120,
         "contextMax": 1048576,
-        "contextUsed": 21276,
-        "inputTokens": 42331,
-        "outputTokens": 180,
-        "totalTokens": 42511
+        "contextUsed": 19948,
+        "inputTokens": 39670,
+        "outputTokens": 189,
+        "totalTokens": 39859
       }
     },
     {
@@ -109,7 +110,7 @@
     {
       "kind": "tool_call",
       "status": "completed",
-      "text": "<text:length=97>",
+      "text": "<text:length=88>",
       "toolKind": "other",
       "toolName": "AskUserQuestion",
       "turnId": 1
@@ -121,6 +122,7 @@
       "optionIds": [
         "opt_0_0",
         "opt_0_1",
+        "opt_0_2",
         "skip"
       ],
       "turnId": 1
@@ -140,7 +142,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=97>",
+      "detail": "<text:length=88>",
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "other",
@@ -150,7 +152,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=223>",
+      "text": "<text:length=256>",
       "turnId": 1
     },
     {
@@ -160,6 +162,7 @@
       "optionIds": [
         "opt_0_0",
         "opt_0_1",
+        "opt_0_2",
         "skip"
       ],
       "turnId": 1
@@ -213,7 +216,7 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 145,
+        "item.delta": 154,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 3,

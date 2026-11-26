@@ -25,6 +25,7 @@ import { fmtElapsedClock } from '@shared/format';
 import { isTerminalStage, stageAccumulatedMs as stageElapsedMs, type RaceRole, type RaceStage } from '@shared/race';
 import type { RaceRoleDisplayStatus } from '@shared/raceRoleState';
 import { type RacePillKind } from '@shared/raceView';
+import type { RaceTerminalRoleState } from '@shared/raceViewModel';
 import {
   activeRaceViewModelForSession,
   findSessionRaceRole,
@@ -125,11 +126,18 @@ export function getMobileRaceArtifactEntries(
       icon: '⚖️',
     });
   }
+  if (race.hasContextSeed) {
+    entries.push({
+      kind: 'contextSeed',
+      title: race.contextSeedCount ? t('raceSeedReadback', { n: race.contextSeedCount }) : t('raceContextSeedTab'),
+      icon: '📋',
+    });
+  }
   return entries;
 }
 
-/** 产物类别 → 对应赛马角色映射（RaceStatusPill 与 RacePage 抽屉共用）。 */
-export function artifactRoleOf(kind: RemoteRaceArtifactKind): RaceRole {
+/** 产物类别 → 对应赛马角色映射（RaceStatusPill 与 RacePage 抽屉共用；上下文摘录不归属单一角色）。 */
+export function artifactRoleOf(kind: RemoteRaceArtifactKind): RaceRole | undefined {
   switch (kind) {
     case 'planA':
     case 'rebuttalA':
@@ -146,6 +154,8 @@ export function artifactRoleOf(kind: RemoteRaceArtifactKind): RaceRole {
       return 'auditor';
     case 'preJudgeDetail':
       return 'preJudge';
+    case 'contextSeed':
+      return undefined;
   }
 }
 
@@ -301,6 +311,21 @@ export function mobileRoleDisplayText(
 ): string {
   const text = t(MOBILE_DISPLAY_STATUS_KEYS[displayStatus]);
   return displayStatus === 'finished' ? `${text} 🏁` : text;
+}
+
+const MOBILE_TERMINAL_STATUS_KEYS: Record<RaceTerminalRoleState, MobileMsgKey> = {
+  finished: 'racePillFinished',
+  stopped: 'raceRoleTerminalStopped',
+  skipped: 'raceRoleTerminalSkipped',
+};
+
+/** 终态阶段（done）三态展示文案（已冲线 / 已中止 / 未执行），消费 RaceRoleViewModel.terminalRoleState。 */
+export function mobileTerminalRoleDisplayText(
+  t: (key: MobileMsgKey) => string,
+  terminalState: RaceTerminalRoleState,
+): string {
+  const text = t(MOBILE_TERMINAL_STATUS_KEYS[terminalState]);
+  return terminalState === 'finished' ? `${text} 🏁` : text;
 }
 /** 首页会话卡的赛马状态提示与宿主排序信号：唯一真源 `@shared/sessionActivity`
  *  （契约 202）。本模块只保留原名重导出，旧调用点零破坏。 */
@@ -704,7 +729,10 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile, separator 
                 ? race.preJudgeRecommendation?.summary
                 : undefined
           }
-          roleConfig={viewArtifactKind ? race.roles[artifactRoleOf(viewArtifactKind)] : undefined}
+          roleConfig={(() => {
+            const artRole = viewArtifactKind ? artifactRoleOf(viewArtifactKind) : undefined;
+            return artRole ? race.roles[artRole] : undefined;
+          })()}
           onQuote={handleQuote}
           onClose={() => setViewArtifactKind(null)}
           onOpenFile={onOpenFile}

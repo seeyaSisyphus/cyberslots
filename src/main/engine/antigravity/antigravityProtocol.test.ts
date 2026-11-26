@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   AntigravityProtocolError,
   antigravityDiagnostic,
+  extractAntigravitySessionTier,
   isAntigravityAuthRequired,
   parseAntigravityInitialize,
 } from './antigravityProtocol';
@@ -58,6 +59,7 @@ describe('antigravityProtocol', () => {
           fork: false,
           delete: false,
         },
+        tier: true,
         systemPromptAppend: true,
       },
     });
@@ -78,7 +80,15 @@ describe('antigravityProtocol', () => {
       },
     });
     expect(parsed.capabilities.loadSession).toBe(true);
+    expect(parsed.capabilities.tier).toBe(false);
     expect(parsed.capabilities.sessions).toMatchObject({ resume: true, close: true, load: false });
+
+    // 上游若将 _meta.antigravity.tier 从 boolean 演进为能力对象（如 {} / { version: 2 }），应平稳视作支持不抛错
+    const objectTier = parseAntigravityInitialize({
+      protocolVersion: 1,
+      agentCapabilities: { _meta: { antigravity: { tier: { version: 2 } } } },
+    });
+    expect(objectTier.capabilities.tier).toBe(true);
   });
 
   it('协议字段畸形时显式报错，不静默降级为不支持', () => {
@@ -103,5 +113,27 @@ describe('antigravityProtocol', () => {
     expect(isAntigravityAuthRequired({ code: -32000, message: 'Caller does not have permission' })).toBe(false);
     expect(isAntigravityAuthRequired({ code: -32601, message: 'Authentication required' })).toBe(false);
     expect(isAntigravityAuthRequired(new Error('Authentication required'))).toBe(false);
+  });
+
+  it('extractAntigravitySessionTier 提取官方 _meta.antigravity.tier 并忽略畸形/空白载荷', () => {
+    expect(
+      extractAntigravitySessionTier({
+        sessionId: 's1',
+        _meta: {
+          antigravity: {
+            tier: { name: 'Google AI Pro', id: 'g1-pro-tier', upgradeUri: 'https://antigravity.google/g1-upgrade' },
+          },
+        },
+      }),
+    ).toEqual({ id: 'g1-pro-tier', name: 'Google AI Pro' });
+    expect(
+      extractAntigravitySessionTier({ _meta: { antigravity: { tier: { id: 'g1-ultra-tier' } } } }),
+    ).toEqual({ id: 'g1-ultra-tier' });
+    expect(extractAntigravitySessionTier({ _meta: { antigravity: { tier: { id: '  ', name: '' } } } })).toBeUndefined();
+    expect(extractAntigravitySessionTier({ _meta: { antigravity: { tier: null } } })).toBeUndefined();
+    expect(extractAntigravitySessionTier({ _meta: { antigravity: { tier: true } } })).toBeUndefined();
+    expect(extractAntigravitySessionTier({ _meta: { antigravity: { tier: [] } } })).toBeUndefined();
+    expect(extractAntigravitySessionTier({ _meta: { antigravity: { tier: { id: 123 } } } })).toBeUndefined();
+    expect(extractAntigravitySessionTier({})).toBeUndefined();
   });
 });

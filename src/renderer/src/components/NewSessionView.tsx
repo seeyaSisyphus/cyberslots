@@ -59,8 +59,6 @@ export default function NewSessionView(): JSX.Element {
   const availability = useChatStore((s) => s.engineAvailability);
   const sessionsEmpty = useChatStore((s) => s.sessions.length === 0);
   const openSettings = useChatStore((s) => s.openSettings);
-  const newSessionPickFolderNonce = useChatStore((s) => s.newSessionPickFolderNonce ?? 0);
-  const clearNewSessionPickFolder = useChatStore((s) => s.clearNewSessionPickFolder);
   const [starterDismissed, dismissStarter] = useDismissibleFlag(STARTER_DISMISSED_KEY);
   // dsh 模式清单（仅 dsh 选中时用于渲染模式下拉；其余引擎不读）。
   const dshCatalog = useChatStore((s) => s.dshCatalog);
@@ -302,15 +300,6 @@ export default function NewSessionView(): JSX.Element {
       setFolderBrowserOpen(true);
     }
   };
-  const pickFolderRef = useRef(pickFolder);
-  pickFolderRef.current = pickFolder;
-  const consumedPickNonceRef = useRef(0);
-  useEffect(() => {
-    if (!newSessionPickFolderNonce || newSessionPickFolderNonce === consumedPickNonceRef.current) return;
-    consumedPickNonceRef.current = newSessionPickFolderNonce;
-    clearNewSessionPickFolder?.();
-    void pickFolderRef.current();
-  }, [newSessionPickFolderNonce, clearNewSessionPickFolder]);
 
   const projects = useProjects();
   // 全引擎未装（04-48）：跳过了首启引导的用户在落地页仍有常驻出口 ——

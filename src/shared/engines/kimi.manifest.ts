@@ -28,7 +28,7 @@ export const KIMI_MANIFEST = {
   canonicalizesModelId: false,
   subagentCapability: { level: 'unified', scope: 'global', restartScope: 'server' },
   subagentModelSyntax: 'kimi-alias',
-  sidechatIsolation: 'guard',
+  sidechatIsolation: 'none',
   raceReadOnlyMode: { permissionMode: 'auto', planMode: false },
   fiveImageLimit: false,
   toolTerminalSemantics: 'snapshot',

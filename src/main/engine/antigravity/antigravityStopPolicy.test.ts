@@ -75,11 +75,17 @@ describe('decidePromptStop', () => {
     expect(decidePromptStop({ stopReason: 'end_turn', tail: '', quotaNotice: '' })).toEqual({ kind: 'end' });
   });
 
-  it('★ 未识别的 Individual quota 后缀在 end 时标记 unrecognizedQuota，已识别/cancelled 不标', () => {
+  it('★ 未识别的 Individual / Third-party quota 后缀在 end 时标记 unrecognizedQuota，已识别/cancelled 不标', () => {
     expect(
       decidePromptStop({
         stopReason: 'end_turn',
         tail: '⚠ Individual quota reached. Custom unknown suffix.',
+      }),
+    ).toEqual({ kind: 'end', unrecognizedQuota: true });
+    expect(
+      decidePromptStop({
+        stopReason: 'end_turn',
+        tail: '⚠ Third-party quota reached. Custom unknown suffix.',
       }),
     ).toEqual({ kind: 'end', unrecognizedQuota: true });
     expect(
@@ -93,6 +99,12 @@ describe('decidePromptStop', () => {
       decidePromptStop({
         stopReason: 'cancelled',
         tail: '⚠ Individual quota reached. Custom unknown suffix.',
+      }),
+    ).toEqual({ kind: 'cancelled' });
+    expect(
+      decidePromptStop({
+        stopReason: 'cancelled',
+        tail: '⚠ Third-party quota reached. Custom unknown suffix.',
       }),
     ).toEqual({ kind: 'cancelled' });
   });

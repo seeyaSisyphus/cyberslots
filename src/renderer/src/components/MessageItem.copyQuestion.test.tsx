@@ -138,4 +138,33 @@ describe('桌面「复制提问」', () => {
     expect(Object.keys(FakeClipboardItem.last ?? {})).toEqual(['text/plain']);
     expect(await FakeClipboardItem.last!['text/plain']!.text()).toBe('看看这张图');
   });
+
+  it('纯批注空正文气泡复制：HTML 输出 [data-annid] 胶囊且不重复内嵌批注自带截图，额外用户图照常保留', async () => {
+    const extraImg = '/tmp/user-extra.png';
+    const annMsg = {
+      ...userMsg('', [IMG, extraImg]),
+      selections: [
+        {
+          id: 'ann-copy-1',
+          kind: 'annotation' as const,
+          instruction: '把导航栏背景改透明',
+          selector: 'header.nav',
+          url: 'http://localhost:5173',
+          attachmentPath: IMG,
+        },
+      ],
+    };
+    await renderAndClick(annMsg);
+    expect(write).toHaveBeenCalledTimes(1);
+    const html = await FakeClipboardItem.last!['text/html']!.text();
+    const plain = await FakeClipboardItem.last!['text/plain']!.text();
+    expect(html).toContain('data-annid="ann-copy-1"');
+    expect(html).toContain('data-sels=');
+    // 批注自带 IMG 走 data-sels，不再生成重复 data-copy-img；额外用户图保留 1 份
+    expect((html.match(/data-copy-img="1"/g) ?? []).length).toBe(1);
+    expect(attachmentDataUrl).toHaveBeenCalledWith(extraImg);
+    expect(attachmentDataUrl).not.toHaveBeenCalledWith(IMG);
+    expect(plain).toContain('<browser-annotation>');
+    expect(plain).toContain('Request: 把导航栏背景改透明');
+  });
 });

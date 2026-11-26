@@ -1,21 +1,27 @@
 /**
- * ComposerLayoutSettings — 移动端「通用 → 输入框功能区设置」：只编辑手机档案。
+ * ComposerLayoutSettings — 移动端「通用 → 输入框功能区设置」：所见即所得 Option B 编辑态。
  *
- * 按设备统一配置顺序与位置（不再按引擎拆开），内置典型宽度预览条与软提醒，
- * 并保留手机端独有的「激活模式显示快捷图标」开关。
+ * 手机端规则（Option B）：
+ * - 全部可配置动作默认留在「+ 菜单」内排序（支持拖拽手柄与 ↑/↓ 微调）；
+ * - 「放大输入框」保留「自动 / 仅加号」开关（自动 = 多行或展开时才出现在输入栏）；
+ * - 取消「从电脑复制」；浏览器控制 / 电脑控制固定展示为只读参考项；
+ * - 底部模拟手机输入卡镜像展示「语音麦克风随语音设置显隐」与「激活模式显示快捷图标」预览。
  */
 
-import type { ReactNode } from 'react';
+import { useEffect, useRef, useState, type JSX, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import {
   ArrowUp,
   Bot,
   ChevronDown,
   ChevronUp,
   ClipboardList,
+  Globe,
+  GripVertical,
   Hand,
   Image as ImageIcon,
   Maximize2,
   Mic,
+  Monitor,
   Paperclip,
   Plus,
   Target,
@@ -23,26 +29,25 @@ import {
 } from 'lucide-react';
 
 import {
+  COMPOSER_FIXED_MENU_ITEMS,
+  MOBILE_ACTIVE_SHORTCUT_ACTIONS,
   MOBILE_PREVIEW_CARD_WIDTH,
-  buildComposerDeviceCopyPatch,
-  composerPlacementOptions,
+  buildComposerWysiwygDropPatch,
   formatComposerActionEngineNote,
-  moveComposerActionInOrder,
   resolveComposerActionEngineSupport,
-  resolveComposerBarLayout,
-  resolveComposerMenuActions,
   resolveComposerMobileActiveShortcuts,
-  resolveComposerOrderedActions,
   resolveComposerPlacement,
+  resolveComposerWysiwygZones,
   type ComposerActionId,
+  type ComposerFixedMenuItemId,
   type ComposerLayout,
   type ComposerLayoutPatch,
-  type ComposerPlacement,
 } from '@shared/composerLayout';
 
 import { useT, type MobileMsgKey } from '../../i18n';
 import type { PublicSettings, PublicSettingsPatch } from '../../rpc/protocol';
-import { MOBILE_COMPOSER_BAR_METRICS, readMobileComposerLayout } from '../../pages/session/useSessionComposerLayout';
+import { readMobileComposerLayout } from '../../pages/session/useSessionComposerLayout';
+import { haptics } from '../../services/haptics';
 import { RaceHorse } from '../RaceHorse';
 import { Segmented } from '../Segmented';
 import { SettingGroup, SettingRow, Toggle } from '../SettingRow';
@@ -58,12 +63,11 @@ const ACTION_LABEL_KEYS: Partial<Record<ComposerActionId, MobileMsgKey>> = {
   goal: 'goalMode',
   files: 'composerSettingsActionFiles',
   photos: 'composerSettingsActionPhotos',
-  voice: 'sttTitle',
   expand: 'composerSettingsActionExpand',
 };
 
 const GHOST_BTN_CLS =
-  'rounded-full border border-line bg-bg-input px-3 py-1.5 text-[12px] font-medium text-ink-soft transition active:scale-95 active:bg-bg-hover';
+  'rounded-full bg-bg-input px-3 py-1.5 text-[12px] font-medium text-ink-soft transition active:scale-95 active:bg-bg-hover';
 
 function Section({ title, children }: { title: string; children: ReactNode }): JSX.Element {
   return (
@@ -74,112 +78,47 @@ function Section({ title, children }: { title: string; children: ReactNode }): J
   );
 }
 
-function ActionGlyph({ action }: { action: ComposerActionId }): JSX.Element {
+function ActionGlyph({
+  action,
+  size = 14,
+  className = 'shrink-0 text-ink-soft',
+}: {
+  action: ComposerActionId;
+  size?: number;
+  className?: string;
+}): JSX.Element {
   switch (action) {
     case 'plan':
-      return <ClipboardList size={12} className="shrink-0 text-ink-soft" />;
+      return <ClipboardList size={size} className={className} />;
     case 'permission':
-      return <Hand size={12} className="shrink-0 text-ink-soft" />;
+      return <Hand size={size} className={className} />;
     case 'swarm':
-      return <Zap size={12} className="shrink-0 text-ink-soft" />;
+      return <Zap size={size} className={className} />;
     case 'tower':
-      return <TowerGlyph size={12} />;
+      return (
+        <span className={`inline-flex shrink-0 items-center ${className}`}>
+          <TowerGlyph size={size} />
+        </span>
+      );
     case 'race':
-      return <RaceHorse size={12} className="shrink-0 text-ink-soft" />;
+      return <RaceHorse size={size} className={className} />;
     case 'xagent':
-      return <Bot size={12} className="shrink-0 text-ink-soft" />;
+      return <Bot size={size} className={className} />;
     case 'goal':
-      return <Target size={12} className="shrink-0 text-ink-soft" />;
+      return <Target size={size} className={className} />;
     case 'files':
-      return <Paperclip size={12} className="shrink-0 text-ink-soft" />;
+      return <Paperclip size={size} className={className} />;
     case 'photos':
-      return <ImageIcon size={12} className="shrink-0 text-ink-soft" />;
-    case 'voice':
-      return <Mic size={12} className="shrink-0 text-ink-soft" />;
+      return <ImageIcon size={size} className={className} />;
     case 'expand':
-      return <Maximize2 size={12} className="shrink-0 text-ink-soft" />;
+      return <Maximize2 size={size} className={className} />;
   }
 }
 
-function MobileLayoutPreview({ layout }: { layout: ComposerLayout }): JSX.Element {
-  const t = useT();
-  const bar = resolveComposerBarLayout({
-    platform: 'mobile',
-    cardWidth: MOBILE_PREVIEW_CARD_WIDTH,
-    layout,
-    showCornerToggle: false,
-    hasContextRing: true,
-    metrics: MOBILE_COMPOSER_BAR_METRICS,
-  });
-  const menuActions = resolveComposerMenuActions({
-    platform: 'mobile',
-    layout,
-    hide: bar.hide,
-  });
-  const inlineLeft = bar.orderedActions.filter((a) => !bar.hide[a] && a !== 'voice');
-  const inlineVoice = !bar.hide.voice;
-  const inlineConfigured = bar.orderedActions.filter(
-    (a) => resolveComposerPlacement(layout, 'mobile', a) === 'inline',
-  );
-  const collapsedInline = inlineConfigured.filter((a) => bar.hide[a]).length;
-
-  return (
-    <div data-composer-preview className="px-4 py-3">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
-        <span className="font-medium text-ink-soft">
-          {t('composerSettingsPreview')} · {t('composerSettingsPreviewMobileLabel', { width: MOBILE_PREVIEW_CARD_WIDTH })}
-        </span>
-        <span className="rounded-full border border-line/60 bg-bg px-2 py-0.5 text-[10.5px] text-ink-soft">
-          {t('composerSettingsPreviewPlus', { n: menuActions.length })}
-        </span>
-      </div>
-
-      <div className="mt-2 flex items-center justify-between gap-2 rounded-2xl border border-line/70 bg-bg px-2.5 py-1.5">
-        <div className="flex min-w-0 items-center gap-1">
-          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-bg-panel text-ink-soft">
-            <Plus size={12} />
-          </span>
-          {inlineLeft.map((action) => (
-            <span
-              key={action}
-              data-preview-inline-action={action}
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-bg-panel text-ink-soft"
-            >
-              <ActionGlyph action={action} />
-            </span>
-          ))}
-        </div>
-
-        <div className="flex shrink-0 items-center gap-1.5">
-          <span className="rounded-full bg-bg-panel px-2 py-0.5 text-[10.5px] text-ink-faint">
-            Model
-          </span>
-          <span className="h-3.5 w-3.5 rounded-full border border-ink-faint/40" />
-          {inlineVoice && (
-            <span
-              data-preview-inline-action="voice"
-              className="flex h-6 w-6 items-center justify-center rounded-full bg-bg-panel text-ink-soft"
-            >
-              <Mic size={12} />
-            </span>
-          )}
-          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-accent text-white">
-            <ArrowUp size={12} />
-          </span>
-        </div>
-      </div>
-
-      <p className={`mt-1.5 text-[11px] leading-relaxed ${collapsedInline > 0 ? 'text-warn' : 'text-ink-faint'}`}>
-        {collapsedInline > 0
-          ? t('composerSettingsPreviewTight', {
-              total: inlineConfigured.length,
-              collapsed: collapsedInline,
-            })
-          : t('composerSettingsPreviewFits')}
-      </p>
-    </div>
-  );
-}
+const FIXED_MENU_ITEM_META: Record<ComposerFixedMenuItemId, { icon: typeof Globe; labelKey: MobileMsgKey }> = {
+  browser: { icon: Globe, labelKey: 'composerSettingsBrowserControl' },
+  computer: { icon: Monitor, labelKey: 'composerSettingsComputerControl' },
+};
 
 export function ComposerLayoutSettings({
   settings,
@@ -187,13 +126,20 @@ export function ComposerLayoutSettings({
 }: {
   settings: PublicSettings;
   commit: (patch: PublicSettingsPatch) => void;
-  /** @deprecated 已取消按引擎配置，保留可选参数兼容旧调用面。 */
-  engines?: readonly string[];
 }): JSX.Element {
   const t = useT();
-  const layout = readMobileComposerLayout(settings);
+  const layout: ComposerLayout | undefined = readMobileComposerLayout(settings);
+  const menuZoneRef = useRef<HTMLDivElement>(null);
+  const [dragging, setDragging] = useState<ComposerActionId | null>(null);
+  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
+  const hoverIndexRef = useRef<number | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
 
-  if (!layout) {
+  useEffect(() => () => {
+    dragCleanupRef.current?.();
+  }, []);
+
+  if (layout === undefined) {
     return (
       <Section title={t('composerFeatureSettingsTitle')}>
         <SettingGroup>
@@ -209,141 +155,314 @@ export function ComposerLayoutSettings({
     commit({ composerLayout: patch });
   };
 
-  const orderedActions = resolveComposerOrderedActions(layout, 'mobile');
-
-  const setPlacement = (action: ComposerActionId, placement: ComposerPlacement): void => {
-    writeLayout({ mobile: { placements: { [action]: placement } } });
-  };
-
-  const moveAction = (fromIndex: number, toIndex: number): void => {
-    if (fromIndex === toIndex || toIndex < 0 || toIndex >= orderedActions.length) return;
-    writeLayout({ mobile: { order: moveComposerActionInOrder(orderedActions, fromIndex, toIndex) } });
-  };
-
-  const copyFromComputer = (): void => {
-    writeLayout(buildComposerDeviceCopyPatch(layout, 'desktop', 'mobile'));
-  };
-
-  const resetDevice = (): void => {
-    writeLayout({ mobile: null });
-  };
-
+  const zones = resolveComposerWysiwygZones(layout, 'mobile');
   const mobileShortcuts = resolveComposerMobileActiveShortcuts(layout);
+  const voiceEnabled = !!settings.stt?.enabled;
+  const expandPlacement = resolveComposerPlacement(layout, 'mobile', 'expand') ?? 'auto';
+
+  const moveInMenu = (action: ComposerActionId, toIndex: number): void => {
+    const patch = buildComposerWysiwygDropPatch({
+      layout,
+      platform: 'mobile',
+      action,
+      targetZone: 'menu',
+      targetIndex: toIndex,
+    });
+    if (patch) writeLayout(patch);
+  };
+
+  const startHandleDrag = (e: ReactPointerEvent<HTMLButtonElement>, action: ComposerActionId, startIndex: number): void => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    dragCleanupRef.current?.();
+
+    const activePointerId = e.pointerId;
+    const handleEl = e.currentTarget;
+    try {
+      handleEl.setPointerCapture?.(activePointerId);
+    } catch {
+      // ignore synthetic pointer events in tests
+    }
+
+    haptics.selection();
+    setDragging(action);
+    setHoverIndex(startIndex);
+    hoverIndexRef.current = startIndex;
+
+    const findRowIndexAtPoint = (x: number, y: number): number | null => {
+      const el = typeof document.elementFromPoint === 'function' ? document.elementFromPoint(x, y) : null;
+      const row = el?.closest<HTMLElement>('[data-composer-zone-item]');
+      const id = row?.getAttribute('data-composer-zone-item') as ComposerActionId | null;
+      if (id) {
+        const idx = zones.menu.indexOf(id);
+        if (idx >= 0) return idx;
+      }
+      const list = menuZoneRef.current;
+      if (!list) return null;
+      const children = Array.from(list.querySelectorAll<HTMLElement>('[data-composer-zone-item]'));
+      for (let i = 0; i < children.length; i++) {
+        const rect = children[i]!.getBoundingClientRect();
+        if (y <= rect.top + rect.height / 2) return i;
+      }
+      return children.length > 0 ? children.length - 1 : null;
+    };
+
+    const onMove = (ev: PointerEvent): void => {
+      if (ev.pointerId !== activePointerId) return;
+      const nextIdx = findRowIndexAtPoint(ev.clientX, ev.clientY);
+      if (nextIdx !== null && nextIdx !== hoverIndexRef.current) {
+        hoverIndexRef.current = nextIdx;
+        setHoverIndex(nextIdx);
+        haptics.selection();
+      }
+    };
+
+    const finish = (): void => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      try {
+        handleEl.releasePointerCapture?.(activePointerId);
+      } catch {
+        // ignore if pointer capture was not active
+      }
+      if (dragCleanupRef.current === cleanupOnly) dragCleanupRef.current = null;
+    };
+
+    const cleanupOnly = (): void => {
+      finish();
+      setDragging(null);
+      setHoverIndex(null);
+      hoverIndexRef.current = null;
+    };
+
+    const onUp = (ev: PointerEvent): void => {
+      if (ev.pointerId !== activePointerId) return;
+      finish();
+      const targetIdx = hoverIndexRef.current;
+      setDragging(null);
+      setHoverIndex(null);
+      hoverIndexRef.current = null;
+      if (targetIdx !== null && targetIdx !== startIndex) {
+        haptics.impact('light');
+        moveInMenu(action, targetIdx);
+      }
+    };
+
+    const onCancel = (ev: PointerEvent): void => {
+      if (ev.pointerId !== activePointerId) return;
+      cleanupOnly();
+    };
+
+    dragCleanupRef.current = cleanupOnly;
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+  };
 
   return (
-    <div>
-      <Section title={t('composerFeatureSettingsTitle')}>
-        <p className="mb-1 px-1 text-[11.5px] leading-relaxed text-ink-faint">
-          {t('composerFeatureSettingsHint')}
+    <Section title={t('composerFeatureSettingsTitle')}>
+      <div className="flex items-center justify-between gap-2 px-1">
+        <p className="min-w-0 flex-1 text-[11.5px] leading-relaxed text-ink-faint">
+          {t('composerSettingsMobileOptionBNote')}
         </p>
-        <p className="mb-2 px-1 text-[11.5px] leading-relaxed text-ink-faint">
-          {t('composerSettingsDeviceHintUnified')}
-        </p>
-        <SettingGroup>
-          <MobileLayoutPreview layout={layout} />
-          <SettingRow label={t('composerSettingsActions')}>
-            <span className="flex flex-wrap items-center justify-end gap-2">
-              <button type="button" className={GHOST_BTN_CLS} onClick={copyFromComputer}>
-                {t('composerSettingsCopyFromComputer')}
-              </button>
-              <button type="button" className={GHOST_BTN_CLS} onClick={resetDevice}>
-                {t('composerSettingsResetDevice')}
-              </button>
-            </span>
-          </SettingRow>
-        </SettingGroup>
-      </Section>
+        <button
+          type="button"
+          className={`shrink-0 ${GHOST_BTN_CLS}`}
+          onClick={() => {
+            haptics.impact('light');
+            writeLayout({ mobile: null });
+          }}
+        >
+          {t('composerSettingsResetDevice')}
+        </button>
+      </div>
 
-      <Section title={t('composerSettingsSectionActions')}>
-        <p className="mb-2 px-1 text-[11.5px] leading-relaxed text-ink-faint">
-          {t('composerSettingsReorderHint')}
-        </p>
-        <SettingGroup>
-          {orderedActions.map((action, index) => {
-            const current = resolveComposerPlacement(layout, 'mobile', action) ?? 'menu';
+      {/* 所见即所得舞台：展开的手机端 + 菜单 + 锚定在底部的模拟输入框 */}
+      <div
+        style={{ maxWidth: MOBILE_PREVIEW_CARD_WIDTH }}
+        className="mx-auto w-full space-y-2.5 pt-1"
+        data-composer-preview="mobile"
+      >
+        <div className="flex items-center justify-between px-1 text-[11px] text-ink-faint">
+          <span>{t('composerSettingsPreviewMobileLabel', { width: MOBILE_PREVIEW_CARD_WIDTH })}</span>
+          <span>{voiceEnabled ? t('composerSettingsVoiceStatusOn') : t('composerSettingsVoiceStatusOff')}</span>
+        </div>
+
+        {/* 1) 常驻展开的 + 菜单（无 Box-in-Box 双重边框） */}
+        <div
+          ref={menuZoneRef}
+          data-composer-zone="menu"
+          className={`divide-y divide-[color-mix(in_srgb,var(--line)_38%,transparent)] overflow-hidden rounded-2xl bg-bg-panel/85 shadow-sm ${
+            dragging ? 'select-none' : ''
+          }`}
+        >
+          <div className="flex items-center justify-between px-3.5 py-2 text-[11px] font-semibold text-ink-faint">
+            <span>{t('composerSettingsPlusMenuZone')}</span>
+            <span>{t('composerSettingsPreviewPlus', { n: zones.menu.length })}</span>
+          </div>
+
+          {zones.menu.map((action, index) => {
             const labelKey = ACTION_LABEL_KEYS[action];
             const label = labelKey ? t(labelKey) : action;
-            const support = resolveComposerActionEngineSupport(action);
-            const engineNote = formatComposerActionEngineNote(support, {
-              only: (engines) => t('composerSettingsEngineOnly', { engines }),
-              unsupported: (engines) => t('composerSettingsEngineUnsupported', { engines }),
-              dshMode: t('composerSettingsEngineDshMode'),
-            });
-            const options = composerPlacementOptions(action).map((placement) => ({
-              id: placement,
-              label: t(
-                placement === 'auto'
-                  ? 'composerSettingsPositionAuto'
-                  : placement === 'inline'
-                    ? 'composerSettingsPositionInline'
-                    : 'composerSettingsPositionMenu',
-              ),
-            }));
+            const engineNote =
+              action === 'expand'
+                ? t('composerSettingsExpandModeTip')
+                : formatComposerActionEngineNote(resolveComposerActionEngineSupport(action), {
+                    only: (engines) => t('composerSettingsEngineOnly', { engines }),
+                    unsupported: (engines) => t('composerSettingsEngineUnsupported', { engines }),
+                    dshMode: t('composerSettingsEngineDshMode'),
+                  });
+            const isTarget = hoverIndex === index && dragging !== null && dragging !== action;
+
             return (
-              <SettingRow
+              <div
                 key={action}
-                label={label}
-                subtitle={
-                  engineNote ? (
-                    <span className="text-[11px] text-ink-faint">{engineNote}</span>
-                  ) : undefined
-                }
+                data-composer-action-row={action}
+                data-composer-zone-item={action}
+                className={`flex items-center gap-2 px-3 py-2.5 transition-colors ${
+                  isTarget ? 'bg-accent-soft/45' : ''
+                } ${dragging === action ? 'opacity-55' : ''}`}
               >
-                <span className="flex flex-wrap items-center justify-end gap-1.5">
-                  <span className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      disabled={index === 0}
-                      aria-label={`${t('composerSettingsMoveUp')} ${label}`}
-                      onClick={() => moveAction(index, index - 1)}
-                      className="flex h-7 w-7 items-center justify-center rounded-lg border border-line/60 bg-bg text-ink-soft transition active:scale-95 disabled:opacity-35"
-                    >
-                      <ChevronUp size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={index === orderedActions.length - 1}
-                      aria-label={`${t('composerSettingsMoveDown')} ${label}`}
-                      onClick={() => moveAction(index, index + 1)}
-                      className="flex h-7 w-7 items-center justify-center rounded-lg border border-line/60 bg-bg text-ink-soft transition active:scale-95 disabled:opacity-35"
-                    >
-                      <ChevronDown size={13} />
-                    </button>
-                  </span>
+                <button
+                  type="button"
+                  aria-label={`${t('composerSettingsDragReorder')} ${label}`}
+                  onPointerDown={(e) => startHandleDrag(e, action, index)}
+                  style={{ touchAction: 'none' }}
+                  className="flex h-8 w-7 shrink-0 items-center justify-center rounded-lg text-ink-faint active:bg-bg-hover active:text-ink"
+                >
+                  <GripVertical size={13.5} />
+                </button>
+                <ActionGlyph action={action} />
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[13px] font-medium text-ink">{label}</div>
+                  {engineNote && (
+                    <div className="line-clamp-2 text-[11px] leading-normal text-ink-faint">{engineNote}</div>
+                  )}
+                </div>
+
+                {action === 'expand' && (
                   <Segmented
-                    value={current}
-                    options={options}
+                    size="sm"
+                    className="shrink-0"
+                    value={expandPlacement === 'menu' ? 'menu' : 'auto'}
+                    options={[
+                      { id: 'auto', label: t('composerSettingsExpandAuto') },
+                      { id: 'menu', label: t('composerSettingsExpandMenuOnly') },
+                    ]}
                     onChange={(next) => {
-                      if (action === 'expand') {
-                        if (next === 'auto' || next === 'inline' || next === 'menu') {
-                          setPlacement(action, next);
-                        }
-                        return;
+                      if (next === 'auto' || next === 'menu') {
+                        writeLayout({ mobile: { placements: { expand: next } } });
                       }
-                      if (next === 'inline' || next === 'menu') setPlacement(action, next);
                     }}
                   />
-                </span>
-              </SettingRow>
+                )}
+
+                <div className="flex shrink-0 items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label={`${t('composerSettingsMoveUp')} ${label}`}
+                    disabled={index === 0}
+                    onClick={() => {
+                      haptics.selection();
+                      moveInMenu(action, index - 1);
+                    }}
+                    className="flex h-7 w-7 items-center justify-center rounded-full bg-bg-input text-ink-soft transition active:scale-95 disabled:opacity-35"
+                  >
+                    <ChevronUp size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`${t('composerSettingsMoveDown')} ${label}`}
+                    disabled={index === zones.menu.length - 1}
+                    onClick={() => {
+                      haptics.selection();
+                      moveInMenu(action, index + 1);
+                    }}
+                    className="flex h-7 w-7 items-center justify-center rounded-full bg-bg-input text-ink-soft transition active:scale-95 disabled:opacity-35"
+                  >
+                    <ChevronDown size={13} />
+                  </button>
+                </div>
+              </div>
             );
           })}
-        </SettingGroup>
-      </Section>
 
-      <Section title={t('composerSettingsBehavior')}>
-        <SettingGroup>
-          <SettingRow
-            label={t('composerSettingsMobileShortcuts')}
-            hint={t('composerSettingsMobileShortcutsHint')}
-          >
-            <Toggle
-              checked={mobileShortcuts}
-              onChange={(next) => writeLayout({ mobileActiveShortcuts: next })}
-              ariaLabel={t('composerSettingsMobileShortcuts')}
-            />
-          </SettingRow>
-        </SettingGroup>
-      </Section>
-    </div>
+          {/* 固定项参考：浏览器控制 / 电脑控制 */}
+          {COMPOSER_FIXED_MENU_ITEMS.map((fixedId) => {
+            const { icon: FixedIcon, labelKey } = FIXED_MENU_ITEM_META[fixedId];
+            return (
+              <div
+                key={fixedId}
+                data-composer-fixed-item={fixedId}
+                className="flex items-center gap-2 px-3 py-2 text-[12px] text-ink-faint"
+              >
+                <span className="w-7 shrink-0" />
+                <FixedIcon size={13} className="shrink-0" />
+                <span className="min-w-0 flex-1 truncate">{t(labelKey)}</span>
+                <span className="rounded-full bg-bg-input px-2 py-0.5 text-[10px] text-ink-faint">
+                  {t('composerSettingsFixedItem')}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* 2) 底部锚定模拟手机输入框 */}
+        <div className="rounded-2xl bg-bg-panel/85 px-3 py-2.5 shadow-sm">
+          <div className="pb-2 text-[12px] text-ink-faint/80">
+            {t('composerSettingsPlaceholderSample')}
+          </div>
+          <div className="flex items-center gap-1.5 border-t border-[color-mix(in_srgb,var(--line)_35%,transparent)] pt-2">
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-bg-input text-[10.5px] font-semibold text-ink-soft">
+              K
+            </span>
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
+              <Plus size={14} />
+            </span>
+            {mobileShortcuts && (
+              <span
+                data-composer-preview-shortcuts="on"
+                className="inline-flex items-center gap-1 rounded-full bg-accent-soft/65 px-2 py-0.5 text-[10.5px] font-medium text-accent"
+              >
+                {MOBILE_ACTIVE_SHORTCUT_ACTIONS.map((action) => (
+                  <ActionGlyph key={action} action={action} size={11} className="shrink-0 text-accent" />
+                ))}
+              </span>
+            )}
+            <div className="min-w-0 flex-1" />
+            <span className="rounded-full bg-bg-input px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
+              Sonnet
+            </span>
+            <span className="h-3.5 w-3.5 shrink-0 rounded-full border-2 border-ink-faint/40" />
+            {voiceEnabled && (
+              <span
+                data-composer-preview-voice="on"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-soft"
+              >
+                <Mic size={13.5} />
+              </span>
+            )}
+            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-white">
+              <ArrowUp size={13} />
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* 手机端激活快捷入口开关 */}
+      <SettingGroup>
+        <SettingRow
+          label={t('composerSettingsMobileShortcuts')}
+          hint={t('composerSettingsMobileShortcutsHint')}
+        >
+          <Toggle
+            checked={mobileShortcuts}
+            onChange={(next) => writeLayout({ mobileActiveShortcuts: next })}
+            ariaLabel={t('composerSettingsMobileShortcuts')}
+          />
+        </SettingRow>
+      </SettingGroup>
+    </Section>
   );
 }

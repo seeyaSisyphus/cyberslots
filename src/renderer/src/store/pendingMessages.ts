@@ -170,7 +170,17 @@ export function applySessionDispatchAborted(
     }
   }
   if (!target || target.kind !== 'user') return;
-  if ((get().queues[sessionId] ?? []).some((q) => q.text === target.text && !q.steering)) return;
+  const targetSelSig = (target.selections ?? []).map((s) => s.id).join('\0');
+  if (
+    (get().queues[sessionId] ?? []).some(
+      (q) =>
+        !q.steering &&
+        q.text === target.text &&
+        (q.selections ?? []).map((s) => s.id).join('\0') === targetSelSig,
+    )
+  ) {
+    return;
+  }
   set((s) => ({
     composerDrafts: {
       ...s.composerDrafts,

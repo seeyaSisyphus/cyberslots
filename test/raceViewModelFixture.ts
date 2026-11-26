@@ -240,6 +240,7 @@ export function makeTestRaceViewModel(
     head: options.head ?? { producerEpoch: 1, seq: 1, revision: g.revision ?? 0 },
     id: g.id,
     prompt: g.prompt,
+    ...(staticMeta.cwdGroupId ? { cwdGroupId: staticMeta.cwdGroupId } : {}),
     ...(includeBodies ? { cwd: g.cwd, ...(options.workspace ? { workspace: options.workspace } : {}) } : {}),
     parentSessionId: g.parentSessionId,
     stage: g.stage,
@@ -254,6 +255,7 @@ export function makeTestRaceViewModel(
     stageAt: g.stageAt,
     ...(workStage ? { stageElapsedMs, stageClockId } : {}),
     interrupted: g.interrupted,
+    ...(g.revertingBuilder ? { revertingBuilder: true } : {}),
     error: g.error,
     outcomeKind: staticMeta.outcomeKind,
     delivered: g.delivered,
@@ -264,6 +266,8 @@ export function makeTestRaceViewModel(
     awaitingFinalize: staticMeta.awaitingFinalize,
     preJudgeReviewing: staticMeta.preJudgeReviewing,
     ...(g.preJudgeMode ? { preJudgeMode: g.preJudgeMode } : {}),
+    ...(staticMeta.designateStrategy ? { designateStrategy: staticMeta.designateStrategy } : {}),
+    ...(staticMeta.designateFallbackReason ? { designateFallbackReason: staticMeta.designateFallbackReason } : {}),
     ...(g.preJudgeRecommendation
       ? {
           preJudgeRecommendation: {
@@ -282,6 +286,8 @@ export function makeTestRaceViewModel(
     ...(g.annotations.length > 0 ? { lastAnnotation: g.annotations[g.annotations.length - 1] } : {}),
     annotationsCount: g.annotations.length,
     artifacts: staticMeta.artifacts,
+    ...(staticMeta.hasContextSeed ? { hasContextSeed: true } : {}),
+    ...(staticMeta.contextSeedCount !== undefined ? { contextSeedCount: staticMeta.contextSeedCount } : {}),
     finalPlanVersion: g.finalPlanVersion,
     hasFinalPlan: staticMeta.hasFinalPlan,
     ...(g.audit
@@ -337,6 +343,7 @@ export function makeTestRaceViewModel(
             ...(g.preJudgeRecommendation?.detail !== undefined
               ? { preJudgeDetail: g.preJudgeRecommendation.detail }
               : {}),
+            ...(g.designateComment !== undefined ? { designateComment: g.designateComment } : {}),
             ...(g.contextSeed !== undefined ? { contextSeed: g.contextSeed } : {}),
           },
         }
@@ -356,9 +363,11 @@ export function toTestRemoteRaceGroup(vm: RaceViewModel<string>): RemoteRaceGrou
     stageAt: vm.stageAt,
     ...(vm.stageElapsedMs !== undefined ? { stageElapsedMs: vm.stageElapsedMs, stageClockId: vm.stageClockId } : {}),
     interrupted: vm.interrupted,
+    ...(vm.revertingBuilder ? { revertingBuilder: true } : {}),
     error: vm.error,
     repairRound: vm.repairRound,
     parentSessionId: vm.parentSessionId,
+    ...(vm.cwdGroupId ? { cwdGroupId: vm.cwdGroupId } : {}),
     eliminated: vm.eliminated.length > 0 ? vm.eliminated : undefined,
     roles: vm.roles as RemoteRaceGroup['roles'],
     sessions: { ...vm.sessions },
@@ -369,6 +378,8 @@ export function toTestRemoteRaceGroup(vm: RaceViewModel<string>): RemoteRaceGrou
     awaitingDecision: vm.awaitingDecision,
     awaitingFinalize: vm.awaitingFinalize,
     preJudgeReviewing: vm.preJudgeReviewing,
+    ...(vm.designateStrategy ? { designateStrategy: vm.designateStrategy } : {}),
+    ...(vm.designateFallbackReason ? { designateFallbackReason: vm.designateFallbackReason } : {}),
     adoptStrategy: vm.adoptStrategy,
     lastAnnotation: vm.lastAnnotation,
     audit: vm.audit,

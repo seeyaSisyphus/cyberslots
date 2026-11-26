@@ -11,6 +11,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { makeTestRaceViewModel } from '@test/raceViewModelFixture';
 import ArchivePage, { resetArchiveListMemoryForTest } from './ArchivePage';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
@@ -505,5 +506,104 @@ describe('ArchivePage', () => {
     });
 
     expect(cardText()).toContain('9d');
+  });
+
+  it('删除关联进行中/未交付待处理赛马的宿主会话时追加 text-warn 警告并按 activeCount 切换为「中止并删除」', async () => {
+    const activeRaceVm = makeTestRaceViewModel({
+      id: 'race-host-act',
+      parentSessionId: 'a-1',
+      prompt: '宿主在跑赛马',
+      stage: 'planning',
+      roles: { racerA: { engine: 'codex' }, racerB: { engine: 'kimi' } },
+      sessions: { racerA: 'sa', racerB: 'sb' },
+      createdAt: 1000,
+      updatedAt: 2000,
+    });
+    const unresolvedRaceVm = makeTestRaceViewModel(
+      {
+        id: 'race-host-undeliv',
+        parentSessionId: 'a-2',
+        prompt: '宿主未交付赛马',
+        stage: 'done',
+        outcome: 'undelivered',
+        delivered: false,
+        roles: { racerA: { engine: 'codex' }, racerB: { engine: 'kimi' } },
+        sessions: { racerA: 'sa2', racerB: 'sb2' },
+        createdAt: 1000,
+        updatedAt: 2000,
+      },
+      { outcomeKind: 'undelivered', needsAttention: true },
+    );
+    useRemoteStore.setState({
+      raceViewModels: {
+        [activeRaceVm.id]: activeRaceVm,
+        [unresolvedRaceVm.id]: unresolvedRaceVm,
+      },
+    });
+
+    const container = await mount();
+    const row1 = container.querySelector('[data-session-id="a-1"]')!;
+    const delBtn1 = Array.from(row1.querySelectorAll('button')).find((b) => b.textContent?.includes('删除'))!;
+    await act(async () => {
+      delBtn1.click();
+    });
+
+    const warn1 = container.querySelector('.text-warn');
+    expect(warn1?.textContent).toContain('该对话有 1 场进行中的赛马，删除将同时中止所有在跑角色');
+    const abortConfirmBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '中止并删除',
+    );
+    expect(abortConfirmBtn).toBeTruthy();
+
+    const cancelBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === '取消')!;
+    await act(async () => {
+      cancelBtn.click();
+    });
+
+    const row2 = container.querySelector('[data-session-id="a-2"]')!;
+    const delBtn2 = Array.from(row2.querySelectorAll('button')).find((b) => b.textContent?.includes('删除'))!;
+    await act(async () => {
+      delBtn2.click();
+    });
+
+    const warn2 = container.querySelector('.text-warn');
+    expect(warn2?.textContent).toContain('该对话有 1 场未交付待处理赛马，删除将一并移除');
+    const normalConfirmBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '删除',
+    );
+    expect(normalConfirmBtn).toBeTruthy();
+    expect(
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === '中止并删除'),
+    ).toBeUndefined();
+  });
+
+  it('P2-3：非 done 阶段 interrupted=true 赛马在删除宿主确认框中按待处理（而非进行中）提示', async () => {
+    const interruptedBuildingVm = makeTestRaceViewModel({
+      id: 'race-host-interrupted',
+      parentSessionId: 'a-1',
+      prompt: '被打断的执行赛马',
+      stage: 'building',
+      interrupted: true,
+      roles: { racerA: { engine: 'codex' }, racerB: { engine: 'kimi' }, builder: { engine: 'codex' } },
+      sessions: { builder: 'sb-int' },
+      createdAt: 1000,
+      updatedAt: 2000,
+    });
+    useRemoteStore.setState({
+      raceViewModels: { [interruptedBuildingVm.id]: interruptedBuildingVm },
+    });
+
+    const container = await mount();
+    const row1 = container.querySelector('[data-session-id="a-1"]')!;
+    const delBtn1 = Array.from(row1.querySelectorAll('button')).find((b) => b.textContent?.includes('删除'))!;
+    await act(async () => {
+      delBtn1.click();
+    });
+
+    const warn = container.querySelector('.text-warn');
+    expect(warn?.textContent).toContain('该对话有 1 场未交付待处理赛马，删除将一并移除');
+    expect(
+      Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.trim() === '中止并删除'),
+    ).toBeUndefined();
   });
 });

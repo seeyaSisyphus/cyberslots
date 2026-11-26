@@ -9,7 +9,8 @@ import { Download, Maximize2 } from 'lucide-react';
 import { useState } from 'react';
 
 import type { RacerRole } from '@shared/race';
-import type { RaceViewModel } from '@shared/raceViewModel';
+import type { RaceConfirmMode } from '@shared/raceSpec';
+import { resolveRaceSurfaceActions, type RaceViewModel } from '@shared/raceViewModel';
 import { raceRoleKey, useT } from '../../i18n';
 import { downloadMarkdown } from '../../planDoc';
 import { useRaceStore } from '../../store/raceStore';
@@ -33,6 +34,7 @@ export default function ArtifactsPreview({
   const t = useT();
   const modelLabel = useEngineModelLabel();
   const eliminateRacer = useRaceStore((s) => s.eliminateRacer);
+  const surface = resolveRaceSurfaceActions(race, { platform: 'desktop' });
   const art = race.bodies?.artifacts ?? {};
   // 参赛选手（2–3 位，剔除者退场）动态排列；徽章统一品牌金、靠字母区分。
   const racers = [
@@ -51,7 +53,8 @@ export default function ArtifactsPreview({
     >
       {racers.map((r) => {
         const cfg = race.roles[r.role]!;
-        const canEliminate = !compact && Boolean(race.roleViews[r.role]?.canEliminate);
+        const roleView = race.roleViews[r.role];
+        const canEliminate = !compact && Boolean(roleView?.canEliminate);
         return (
           <div key={r.role} className={`flex min-w-0 flex-1 ${fill ? 'min-h-0' : ''}`}>
             <RacerArtifact
@@ -63,6 +66,9 @@ export default function ArtifactsPreview({
                 canEliminate ? () => void eliminateRacer(r.role as RacerRole) : undefined
               }
               eliminateLabel={t(raceRoleKey(r.role))}
+              eliminateDesignatedTarget={Boolean(roleView?.isDesignatedTarget)}
+              eliminateConfirmMode={surface.stageBody.eliminateConfirmMode}
+              eliminateResetKey={`${race.id}:${r.role}`}
               fill={fill}
             />
           </div>
@@ -79,6 +85,9 @@ function RacerArtifact({
   engineLabel,
   onEliminate,
   eliminateLabel,
+  eliminateDesignatedTarget,
+  eliminateConfirmMode,
+  eliminateResetKey,
   fill = false,
 }: {
   letter: string;
@@ -87,6 +96,9 @@ function RacerArtifact({
   engineLabel: string;
   onEliminate?: () => void;
   eliminateLabel?: string;
+  eliminateDesignatedTarget?: boolean;
+  eliminateConfirmMode?: RaceConfirmMode;
+  eliminateResetKey?: string | number;
   /** 锁滞布局：卡片正文区占满弹性高度内滚（替代固定 max-h）。 */
   fill?: boolean;
 }): JSX.Element {
@@ -105,7 +117,15 @@ function RacerArtifact({
             {letter}
           </span>
           <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">{t('raceRacerLetter', { letter })}</span>
-          {onEliminate && <EliminateButton label={eliminateLabel ?? t('raceRacerLetter', { letter })} onConfirm={onEliminate} />}
+          {onEliminate && (
+            <EliminateButton
+              label={eliminateLabel ?? t('raceRacerLetter', { letter })}
+              isDesignatedTarget={eliminateDesignatedTarget}
+              confirmMode={eliminateConfirmMode}
+              resetKey={eliminateResetKey}
+              onConfirm={onEliminate}
+            />
+          )}
         </div>
         {engineLabel && (
           <Tip content={engineLabel} side="bottom" align="start" onlyOverflow>

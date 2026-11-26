@@ -415,4 +415,176 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     expect(rolesPayload.builder?.engine).toBe('dsh');
     expect(rolesPayload.builder?.agentPreset).toBe('minimal');
   });
+
+  it('从设置预填 defaultMaxRepairRounds 并允许本场覆盖，AI 初审与桌面同序（含 preJudge 行）', async () => {
+    useRemoteStore.setState({
+      raceDefaults: {
+        enableRacerC: false,
+        defaultPreJudgeMode: 'off',
+        defaultMaxRepairRounds: 3,
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'codex', modelId: 'gpt-5' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'codex', modelId: 'gpt-5' },
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(<RaceFireSheet open onClose={() => undefined} sessionId="sess-1" />);
+    });
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 80);
+      await promise;
+    });
+
+    const round3Btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '3 轮');
+    const round8Btn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '8 轮');
+    expect(round3Btn?.getAttribute('aria-pressed')).toBe('true');
+    expect(round8Btn?.getAttribute('aria-pressed')).toBe('false');
+    click(round8Btn!);
+
+    // AI 初审分段顺序与桌面同源：关闭 / 仅建议 / 指定选手 / 全自动
+    const offBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.trim() === '关闭')!;
+    const segGroup = offBtn.parentElement!;
+    expect([...segGroup.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual([
+      '关闭',
+      '仅建议',
+      '指定选手',
+      '全自动',
+    ]);
+    const suggestBtn = [...segGroup.querySelectorAll('button')].find((b) => b.textContent?.trim() === '仅建议')!;
+    click(suggestBtn);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 20);
+      await promise;
+    });
+    expect(host.textContent).toContain('初审');
+
+    type(host.querySelector('textarea')!, '续轮设置发令测试');
+    const submitBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('发令'));
+    click(submitBtn!);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 50);
+      await promise;
+    });
+
+    expect(createPayload?.maxRepairRounds).toBe(8);
+    expect(createPayload?.preJudgeMode).toBe('suggest');
+    expect((createPayload?.roles as Record<string, unknown>)?.preJudge).toBeTruthy();
+  });
+
+  it('P1-3：defaults.defaultDesignateStrategy 在未启用选手 C 时自动收敛到可用策略，不落入 adoptC/preferC', async () => {
+    useRemoteStore.setState({
+      raceDefaults: {
+        enableRacerC: false,
+        defaultPreJudgeMode: 'designate',
+        defaultDesignateStrategy: 'adoptC',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'codex', modelId: 'gpt-5' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'codex', modelId: 'gpt-5' },
+        },
+      },
+    });
+    const prevImpl = defaultImpl;
+    const { client } = await import('../store/remoteStore');
+    const spy = vi.spyOn(client, 'call').mockImplementation((method, params) => {
+      if (method === 'race.defaults') {
+        return Promise.resolve({
+          enableRacerC: false,
+          defaultPreJudgeMode: 'designate',
+          defaultDesignateStrategy: 'adoptC',
+          roles: {
+            racerA: { engine: 'codex', modelId: 'gpt-5' },
+            racerB: { engine: 'codex', modelId: 'gpt-5' },
+            judge: { engine: 'codex', modelId: 'gpt-5' },
+            builder: { engine: 'codex', modelId: 'gpt-5' },
+            auditor: { engine: 'codex', modelId: 'gpt-5' },
+          },
+        });
+      }
+      return prevImpl(method, params);
+    });
+
+    await act(async () => {
+      root.render(<RaceFireSheet open onClose={() => undefined} sessionId="sess-1" />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    expect(host.textContent).toContain('采纳 A');
+    expect(host.textContent).not.toContain('采纳 C');
+    type(host.querySelector('textarea')!, '测试默认值策略收敛');
+    const submitBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('发令'))!;
+    click(submitBtn);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(createPayload?.designateStrategy).toBe('adoptA');
+    spy.mockRestore();
+  });
+
+  it('P1-3 & P2-4：克隆恢复 designateComment 且关闭选手 C 时自动收敛 preferC -> adoptA', async () => {
+    useRemoteStore.setState({
+      raceFireClone: {
+        raceId: 'r-prev',
+        prompt: '历史任务',
+        parentSessionId: 'sess-1',
+        includeC: true,
+        preJudgeMode: 'designate',
+        designateStrategy: 'preferC',
+        designateComment: '保留异常边界测试',
+        maxRepairRounds: 3,
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'codex', modelId: 'gpt-5' },
+          racerC: { engine: 'codex', modelId: 'gpt-5' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'codex', modelId: 'gpt-5' },
+          auditor: { engine: 'codex', modelId: 'gpt-5' },
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(<RaceFireSheet open onClose={() => undefined} sessionId="sess-1" />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    // designateComment 被完整恢复进指定策略评语输入框
+    const commentInput = Array.from(host.querySelectorAll('textarea'))[1] as HTMLTextAreaElement;
+    expect(commentInput).toBeDefined();
+    expect(commentInput.value).toBe('保留异常边界测试');
+    expect(host.textContent).toContain('以 C 为准，结合其余');
+
+    // 取消勾选选手 C -> 策略立即收敛为 adoptA
+    const racerCCheckbox = host.querySelector('input[type="checkbox"]') as HTMLInputElement;
+    expect(racerCCheckbox.checked).toBe(true);
+    click(racerCCheckbox);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(host.textContent).toContain('采纳 A');
+
+    type(host.querySelector('textarea')!, '测试克隆关闭 C 策略收敛');
+    const submitBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('发令'))!;
+    click(submitBtn);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+    expect(createPayload?.designateStrategy).toBe('adoptA');
+    expect(createPayload?.designateComment).toBe('保留异常边界测试');
+    useRemoteStore.setState({ raceFireClone: null });
+  });
 });

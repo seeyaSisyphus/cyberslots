@@ -711,4 +711,64 @@ describe('isSelectionTruncated / isSameChatSelection / isChatSelection 与 Selec
     expect(isChatSelection({ ...raceSel2, artifactKind: 'preJudgeDetail' })).toBe(false);
     expect(isChatSelection({ ...raceSel2, text: undefined })).toBe(false);
   });
+
+  it('serializeAnnotationSelection：旧极简结构逐字节兼容，新富元信息完整序列化且校验合法性', () => {
+    const legacy: ChatSelection = {
+      id: 'ann-legacy',
+      kind: 'annotation',
+      instruction: '把边框改为透明',
+      selector: '#save-btn',
+      componentPath: 'SaveButton',
+      componentSource: 'src/SaveButton.tsx:12',
+      url: 'http://localhost:5173/form',
+      box: { x: 10.4, y: 20.6, width: 100.2, height: 32.8 },
+    };
+    const serialized = serializeSelections([legacy]);
+    expect(serialized).toContain(
+      '<browser-annotation>\nRequest: 把边框改为透明\nTarget: #save-btn\nComponent: SaveButton\nSource: src/SaveButton.tsx:12\nPage: http://localhost:5173/form\nBox: 10,21 100×33 (CSS px)\n</browser-annotation>',
+    );
+    expect(stripSelectionEnvelope(`${serialized}补充说明`, [legacy])).toBe('补充说明');
+
+    const rich: ChatSelection = {
+      ...legacy,
+      id: 'ann-rich',
+      title: '表单页',
+      ownership: 'env',
+      framePath: ['iframe#inner'],
+      shadowPath: ['custom-card'],
+      microApp: { name: 'billing', url: 'https://env.example/billing' },
+      elementText: '保存更改',
+      styleSummary: 'color: rgb(0, 0, 0)',
+      viewport: { width: 1280, height: 800, dpr: 2 },
+      scroll: { x: 0, y: 120 },
+      consoleErrors: ['TypeError: x'],
+      frameStale: true,
+      stale: true,
+    };
+    expect(isChatSelection(rich)).toBe(true);
+    expect(isChatSelection({ ...rich, ownership: 'invalid' })).toBe(false);
+    expect(isChatSelection({ ...rich, consoleErrors: [123] })).toBe(false);
+
+    const richOut = serializeAnnotationSelection(rich);
+    expect(richOut).toContain('Ownership: project environment');
+    expect(richOut).toContain('Target: #save-btn  ⚠ STALE');
+    expect(richOut).toContain('Frame: iframe#inner');
+    expect(richOut).toContain('Shadow: custom-card');
+    expect(richOut).toContain('MicroApp: billing (https://env.example/billing)');
+    expect(richOut).toContain('Page: 表单页 — http://localhost:5173/form');
+    expect(richOut).toContain('Viewport: 1280×800 @2x; Scroll: 0,120');
+    expect(richOut).toContain('Text: 保存更改');
+    expect(richOut).toContain('Warning: Page hot-reloaded');
+    expect(richOut).toContain('Console errors:\n  - TypeError: x');
+  });
+
+  it('formatSelectionQueuePreview：空正文纯批注回退可读摘要（移动端队列行与吸顶胶囊不再空白）', () => {
+    const refs = [
+      { id: 'a1', kind: 'annotation' as const, name: '批注：改按钮颜色', path: 'http://localhost:5173', marker: '批注：改按钮颜色(http://localhost:5173)' },
+      { id: 'a2', kind: 'annotation' as const, name: '批注：加圆角', path: 'http://localhost:5173', marker: '批注：加圆角(http://localhost:5173)' },
+    ];
+    expect(formatSelectionQueuePreview('', [refs[0]!])).toBe('🔖 批注：改按钮颜色');
+    expect(formatSelectionQueuePreview('', refs)).toBe('🔖 批注：改按钮颜色 (+1)');
+    expect(formatSelectionQueuePreview('顺便看看边距', [refs[0]!])).toBe('🔖 批注：改按钮颜色 · 顺便看看边距');
+  });
 });

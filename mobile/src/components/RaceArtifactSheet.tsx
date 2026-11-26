@@ -93,6 +93,13 @@ export default function RaceArtifactSheet({
     if (race.preJudgeRecommendation) {
       list.push({ kind: 'preJudgeDetail', label: t('racePreJudgeDetail'), roleConfig: race.roles?.preJudge });
     }
+    if (race.hasContextSeed) {
+      list.push({
+        kind: 'contextSeed',
+        label: race.contextSeedCount ? t('raceSeedReadback', { n: race.contextSeedCount }) : t('raceContextSeedTab'),
+        roleConfig: null,
+      });
+    }
     return list;
   }, [race, t]);
 

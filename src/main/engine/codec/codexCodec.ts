@@ -42,7 +42,7 @@ import type { UnifiedMessage } from '@shared/types';
 import { codexHomeDir } from '../codex/codexHome';
 import { newestNpmPackage } from '../npmGlobal';
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages } from './inlineImages';
-import { answeredLabel, toolResultBody } from './nativeShared';
+import { answeredLabel, toolResultBody, userMessageTextWithSelections } from './nativeShared';
 // 子代理卡判据：**唯一实现在 `./subagentCard`**（原先 codex / claude 各持一份逐字相同的
 // 副本 ——「两处必须逐字同源」靠人工抄写，本轮复用点变五处后抽成共享件；判据的三条命中
 // 点与「第三条不可省」的论证随实现一起搬了过去）。本轮**只**换导入，其余逻辑未动。
@@ -401,7 +401,8 @@ export function encodeCodexRollout(
     stats.imagesSkipped += skippedImages;
     const extras: string[] = [];
     if (plain.length) extras.push(`附件: ${plain.join(', ')}`);
-    const text = extras.length ? `${m.text}\n（${extras.join('；')}）` : m.text;
+    const baseText = userMessageTextWithSelections(m);
+    const text = extras.length ? `${baseText}\n（${extras.join('；')}）` : baseText;
     const content: unknown[] = [];
     if (text.trim()) content.push({ type: 'input_text', text });
     // 图片块形状**实测**（132 次真实出现）：`{type:'input_image', image_url,

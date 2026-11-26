@@ -113,13 +113,15 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'settingsPanelWidthHint', 'settingsTreeMiniWidthHint', 'settingsZoomHint',
     'composerFeatureSettingsTitle', 'composerFeatureSettingsHint', 'composerSettingsDevice',
     'composerSettingsDeviceHintUnified', 'composerSettingsDesktop', 'composerSettingsMobile',
-    'composerSettingsActions', 'composerSettingsCopyFrom', 'composerSettingsResetDevice',
-    'composerSettingsReorderHint', 'composerSettingsPreview', 'composerSettingsPreviewFits',
-    'composerSettingsPositionInline', 'composerSettingsPositionMenu', 'composerSettingsPositionAuto',
+    'composerSettingsResetDevice', 'composerSettingsReorderHint', 'composerSettingsPreview',
+    'composerSettingsPreviewFits', 'composerSettingsPlusMenuZone', 'composerSettingsInlineBarZone',
+    'composerSettingsExpandAuto', 'composerSettingsExpandMenuOnly', 'composerSettingsExpandModeTip',
+    'composerSettingsVoiceStatusOn', 'composerSettingsVoiceStatusOff', 'composerSettingsMobileOptionBNote',
     'composerSettingsMobileShortcuts', 'composerSettingsMobileShortcutsHint',
     'composerSettingsActionSwarm', 'composerSettingsActionTower', 'composerSettingsActionFiles',
     'composerSettingsActionPhotos', 'composerSettingsActionExpand',
-    'modePlan', 'permission', 'goal', 'settingsRace', 'xagentTitle', 'settingsToolVoice',
+    'composerSettingsBrowserControl', 'composerSettingsComputerControl',
+    'modePlan', 'permission', 'goal', 'settingsRace', 'xagentTitle', 'browserControl', 'computerControl',
   ],
   permissions: [
     'defaultPlanMode', 'defaultPlanModeHint', 'defaultPermMode', 'defaultPermModeHint',
@@ -582,9 +584,8 @@ export default function SettingsView(): JSX.Element | null {
             const installed = availability?.[id] ?? true;
             const hasIssue = (compatByEngine?.[id]?.length ?? 0) > 0;
             return (
-              <Tip content={t('engineNotInstalledHint')} disabled={installed}>
+              <Tip key={id} content={t('engineNotInstalledHint')} disabled={installed}>
               <button
-                key={id}
                 ref={(el) => { navRefs.current[id] = el; }}
                 onClick={() => setCategory(id)}
                 // pl-[29px]：aside px-3(12) + 29 = 41px = 组标题「引擎」文字左缘

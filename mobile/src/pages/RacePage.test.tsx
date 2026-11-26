@@ -2464,3 +2464,206 @@ describe('RacePage · 顶栏与角色卡动作按钮顺序统一', () => {
     expect(isBefore(stoppedRetry, stoppedZoom)).toBe(true);
   });
 });
+
+describe('RacePage · M1c 武装确认 / 终态三态 / 预设剔除警告', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({
+      races: [],
+      raceViewModels: {},
+      raceArtifacts: {},
+      raceMessages: {},
+      showToast: vi.fn(),
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('顶栏中止钮走 3s 武装确认并在 3s 后自动复位，二次点击触发 stopRace', async () => {
+    vi.useFakeTimers();
+    const stopRace = vi.fn().mockResolvedValue(true);
+    const vm = makeRace({
+      id: 'race-stop-1',
+      stage: 'planning',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+      },
+      sessions: { racerA: 'sa', racerB: 'sb' },
+    });
+    useRemoteStore.setState({
+      racesLoaded: true,
+      raceViewModels: { [vm.id]: vm },
+      stopRace,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-stop-1" />);
+    });
+
+    const getStopBtn = () =>
+      container.querySelector<HTMLButtonElement>('button[aria-label="中止"], button[aria-label="确认中止？"]')!;
+
+    await act(async () => {
+      getStopBtn().click();
+    });
+    expect(stopRace).not.toHaveBeenCalled();
+    expect(getStopBtn().getAttribute('aria-label')).toBe('确认中止？');
+
+    await act(async () => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(getStopBtn().getAttribute('aria-label')).toBe('中止');
+
+    await act(async () => {
+      getStopBtn().click();
+    });
+    await act(async () => {
+      getStopBtn().click();
+    });
+    expect(stopRace).toHaveBeenCalledWith('race-stop-1');
+  });
+
+  it('stage=done 时区分已冲线 / 已中止 / 未执行三态，点击未执行卡不打开泳道抽屉', async () => {
+    const doneVm = makeRace(
+      {
+        id: 'race-done-1',
+        stage: 'done',
+        outcome: 'aborted',
+        delivered: false,
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'kimi', modelId: 'k3' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+        },
+        sessions: { racerA: 'sa', racerB: 'sb' },
+      },
+      {},
+      {
+        sessionStatuses: { racerA: 'idle', racerB: 'idle' },
+        roleViewPatches: {
+          racerA: { memberStatus: 'finished', terminalRoleState: 'finished', hasSession: true },
+          racerB: { memberStatus: 'stopped', terminalRoleState: 'stopped', hasSession: true },
+          judge: { memberStatus: 'waiting', terminalRoleState: 'skipped', hasSession: false },
+        },
+      },
+    );
+    useRemoteStore.setState({
+      racesLoaded: true,
+      raceViewModels: { [doneVm.id]: doneVm },
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-done-1" />);
+    });
+
+    const cardA = container.querySelector<HTMLElement>('[data-terminal-state="finished"]')!;
+    const cardB = container.querySelector<HTMLElement>('[data-terminal-state="stopped"]')!;
+    const cardJudge = container.querySelector<HTMLElement>('[data-terminal-state="skipped"]')!;
+
+    expect(cardA.textContent).toContain('已冲线');
+    expect(cardB.textContent).toContain('已中止');
+    expect(cardJudge.textContent).toContain('未执行');
+
+    await act(async () => {
+      cardJudge.click();
+    });
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+
+    await act(async () => {
+      cardB.click();
+    });
+    const sheetText = document.body.textContent ?? '';
+    expect(sheetText).toContain('已中止');
+  });
+
+  it('preJudgeMode=designate 时点击预设选手剔除钮提示将转为人工选策略', async () => {
+    const planningVm = makeRace({
+      id: 'race-des-1',
+      stage: 'planning',
+      preJudgeMode: 'designate',
+      designateStrategy: 'adoptA',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+        racerC: { engine: 'opencode', modelId: 'o3' },
+      },
+      sessions: { racerA: 'sa', racerB: 'sb', racerC: 'sc' },
+    });
+    useRemoteStore.setState({
+      racesLoaded: true,
+      raceViewModels: { [planningVm.id]: planningVm },
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-des-1" />);
+    });
+
+    const cardA = container.querySelectorAll('div.rounded-2xl.border.p-3')[0]!;
+    const elimA = Array.from(cardA.querySelectorAll('button')).find((b) => b.textContent?.includes('剔除'))!;
+    await act(async () => {
+      elimA.click();
+    });
+    expect(elimA.textContent).toContain('确认剔除？将转为人工选策略');
+  });
+
+  it('showHalted 横幅解耦 showTuneStage：即使无可调角色，中断态仍显示「继续」主按钮；展示 contextSeed chip', async () => {
+    const resumeRace = vi.fn().mockResolvedValue(true);
+    const haltedVm = makeRace({
+      id: 'race-halted-notune',
+      stage: 'planning',
+      interrupted: true,
+      contextSeed: '来自宿主对话摘录：\n1. 保持 API 兼容',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'kimi', modelId: 'k3' },
+      },
+      sessions: { racerA: 'sa', racerB: 'sb' },
+    });
+    // 清空 banner.tuneableRoles（模拟无可调角色）以验证横幅不依赖 showTuneStage
+    haltedVm.banner = { ...haltedVm.banner, tuneableRoles: [] };
+    useRemoteStore.setState({
+      racesLoaded: true,
+      raceViewModels: { [haltedVm.id]: haltedVm },
+      resumeRace,
+      loadRaceArtifact: vi.fn().mockResolvedValue(true),
+      raceArtifacts: { [`${haltedVm.id}:contextSeed`]: '1. 保持 API 兼容' },
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-halted-notune" />);
+    });
+
+    expect(container.textContent).toContain('此赛马被应用重启打断');
+    const tuneBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('调整角色'),
+    );
+    expect(tuneBtn).toBeUndefined();
+    const resumeBtn = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '继续',
+    );
+    expect(resumeBtn).toBeTruthy();
+    await act(async () => {
+      resumeBtn!.click();
+    });
+    expect(resumeRace).toHaveBeenCalledWith('race-halted-notune');
+
+    const seedChip = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('带入 1 条上下文'),
+    );
+    expect(seedChip).toBeTruthy();
+  });
+});

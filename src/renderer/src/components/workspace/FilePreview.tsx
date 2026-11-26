@@ -920,6 +920,17 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   /** 编辑态选区「添加到对话」浮动按钮位置与内容。 */
   const [editSelBtn, setEditSelBtn] = useState<{ top: number; left: number; startLine: number; endLine: number; text: string } | null>(null);
   const addSelection = useChatStore((s) => s.addSelection);
+  const archived = useChatStore((s) => !!s.sessions?.find((m) => m.id === sessionId)?.archived);
+  const addFileToChat = useCallback((): void => {
+    if (archived || deleted) return;
+    setEditSelBtn(null);
+    useChatStore.setState((s) => ({
+      pendingComposerFiles: {
+        ...s.pendingComposerFiles,
+        [sessionId]: [...(s.pendingComposerFiles[sessionId] ?? []), { name: fileName, path }],
+      },
+    }));
+  }, [archived, deleted, fileName, path, sessionId]);
   /** 当前文档行数（编辑中随草稿实时变），供 DiffOverview 比例映射。 */
   const totalLines = useMemo(() => countTextLines(draft), [draft]);
   /** 代码视图（源码/编辑态）：横向滚动条需要加宽命中区（见 .pv-code-scroll）。
@@ -1135,6 +1146,14 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
               </IconBtn>
             </>
           ))}
+        <IconBtn
+          data-action="add-to-chat"
+          title={archived ? t('archivedActionDisabled') : t('addToChat')}
+          disabled={archived || deleted}
+          onClick={addFileToChat}
+        >
+          <MessageSquarePlus size={13} />
+        </IconBtn>
         <OpenInMenu path={path} sessionId={sessionId} />
         <IconBtn
           title={t('close')}

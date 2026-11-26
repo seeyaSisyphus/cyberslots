@@ -118,6 +118,11 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(withSel[0]).toMatchObject({ id: 'm-sel', selections: [sel] });
     const partialEcho = fold(withSel, { type: 'user.echo', turnId: 2, text: '最终方案 v1 (裁判)(race:r1:finalPlan)', messageId: 'm-sel' }, ctx);
     expect(partialEcho[0]).toMatchObject({ id: 'm-sel', turnId: 2, selections: [sel] });
+    const dbg = { kind: 'console' as const, n: 2, url: 'http://localhost:5173' };
+    const withDbg = fold([], { type: 'user.echo', turnId: 1, text: '', webDebugCard: dbg, messageId: 'm-dbg' }, ctx);
+    expect(withDbg[0]).toMatchObject({ id: 'm-dbg', webDebugCard: dbg });
+    const partialDbg = fold(withDbg, { type: 'user.echo', turnId: 2, text: '', messageId: 'm-dbg' }, ctx);
+    expect(partialDbg[0]).toMatchObject({ id: 'm-dbg', turnId: 2, webDebugCard: dbg });
   });
 
   it('text.delta：同段续写（尾替换，前序引用不变）', () => {

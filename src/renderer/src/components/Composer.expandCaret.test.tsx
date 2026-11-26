@@ -32,10 +32,18 @@ interface Harness {
   root: Root;
 }
 
+const roots = new Set<Root>();
+
 function mountComposer(): Harness {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
+  roots.add(root);
+  const origUnmount = root.unmount.bind(root);
+  root.unmount = () => {
+    roots.delete(root);
+    origUnmount();
+  };
   act(() => {
     root.render(<Composer sessionId={SID} />);
   });
@@ -153,6 +161,9 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
   });
 
   afterEach(() => {
+    for (const root of Array.from(roots)) {
+      act(() => root.unmount());
+    }
     document.body.innerHTML = '';
     window.getSelection()?.removeAllRanges();
   });
@@ -257,6 +268,8 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
     expect(isExpanded(h2.container)).toBe(true);
     const collapseBtn = h2.container.querySelector<HTMLButtonElement>('button[aria-label="收起"]');
     expect(collapseBtn).not.toBeNull();
+    expect(collapseBtn!.className, '展开后底栏折叠按钮应呈现黄色强调态').toContain('text-accent');
+    expect(collapseBtn!.className).toContain('bg-accent-soft');
     expect(collapseBtn!.parentElement, '展开后收起按钮同样位于底栏工具区').toBe(sendBtn.parentElement);
     expect(h2.container.querySelector('.right-2.top-2'), '展开态右上角同样零浮动按钮遮挡文字').toBeNull();
 
@@ -454,5 +467,30 @@ describe('Composer · 原地上浮的光标保真、胶囊不拍平与收放闭�
       window.requestAnimationFrame = origRaf;
       window.cancelAnimationFrame = origCaf;
     }
+  });
+
+  it('expand=menu 原地上浮后再次打开 + 菜单：收起图标高亮 text-accent 并可点击收起', () => {
+    useChatStore.setState({
+      settings: {
+        ...useChatStore.getState().settings,
+        composerLayout: { desktop: { placements: { expand: 'menu' } } },
+      },
+    } as never);
+    const h = mountComposer();
+    openExpandFromMenu(h.container);
+
+    const plus = Array.from(h.container.querySelectorAll('button')).find((b) => b.querySelector('svg.lucide-plus'))!;
+    act(() => plus.click());
+    const menuCollapseBtn = Array.from(h.container.querySelectorAll('button')).find(
+      (b) => !b.hasAttribute('aria-label') && (b.textContent ?? '').includes('收起'),
+    );
+    expect(menuCollapseBtn, '展开后 + 菜单应展示收起条目').toBeTruthy();
+    const iconSvg = menuCollapseBtn!.querySelector('svg');
+    const iconClass = iconSvg?.getAttribute('class') ?? '';
+    expect(iconClass).toContain('text-accent');
+    expect(iconClass).toMatch(/lucide-minimize/);
+
+    act(() => menuCollapseBtn!.click());
+    expect(isExpanded(h.container)).toBe(false);
   });
 });

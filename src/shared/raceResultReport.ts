@@ -20,6 +20,8 @@ export interface RaceResultReportInput {
   delivered: boolean;
   /** 审计未通过但用户人工放行交付。 */
   overridden?: boolean;
+  /** 从未交付显式追加轮数重新进入修复回环中。 */
+  reopened?: boolean;
   auditPassed: boolean;
   repairRound: number;
 }
@@ -65,9 +67,13 @@ export function raceResultDeliveryLine(r: RaceResultReportInput, lang: RaceResul
       ? lang === 'zh'
         ? '已交付'
         : 'Delivered'
-      : lang === 'zh'
-        ? '未交付'
-        : 'Not delivered';
+      : r.reopened
+        ? lang === 'zh'
+          ? '继续修复中'
+          : 'Resumed repairing'
+        : lang === 'zh'
+          ? '未交付'
+          : 'Not delivered';
   const repairSummary =
     r.repairRound > 0 ? ` · ${lang === 'zh' ? `修复 ${r.repairRound} 轮` : `${r.repairRound} repair round(s)`}` : '';
   return `${auditSummary}${repairSummary} · ${deliverySummary}`;

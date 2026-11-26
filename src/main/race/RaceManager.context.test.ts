@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -126,9 +126,9 @@ describe('RaceManager · 冻结历史接线', () => {
 
   it('none 与空 conversation 选择不会被旧 contextSeed 复活', () => {
     const { manager } = setup();
-    const base = { prompt: 'task', cwd: '/work', roles, parentSessionId: 'host', contextSeed: 'STALE_DIGEST' };
-    const none = manager.create({ ...base, contextRecipe: { version: 1, mode: 'none', includedIds: [] } });
-    const empty = manager.create({ ...base, contextRecipe: { version: 1, mode: 'conversation', includedIds: [] } });
+    const base = { prompt: 'task', cwd: '/work', roles, contextSeed: 'STALE_DIGEST' };
+    const none = manager.create({ ...base, parentSessionId: 'host-none', contextRecipe: { version: 1, mode: 'none', includedIds: [] } });
+    const empty = manager.create({ ...base, parentSessionId: 'host-empty', contextRecipe: { version: 1, mode: 'conversation', includedIds: [] } });
     expect(none.contextSeed).toBeUndefined();
     expect(empty.contextSeed).toBeUndefined();
     expect(empty.contextSnapshotId).toBeUndefined();
@@ -218,5 +218,85 @@ describe('RaceManager · 冻结历史接线', () => {
       writeFileSync(join(dir, 'races.json'), '{broken');
     });
     expect(existsSync(join(state.dir, 'raceContext', 'keep.json'))).toBe(true);
+  });
+
+  it('P2-6 同宿主存在未完结赛马时拒绝创建，且不向磁盘/historyCache 落盘孤儿快照', () => {
+    const { manager } = setup();
+    const g1 = manager.create({
+      prompt: 'task1',
+      cwd: '/work',
+      roles,
+      parentSessionId: 'host',
+      contextRecipe: { version: 1, mode: 'conversation', includedIds: ['u1'] },
+    });
+    const ctxDir = join(state.dir, 'raceContext');
+    const filesBefore = readdirSync(ctxDir);
+    expect(filesBefore).toEqual([`${g1.id}.json`]);
+
+    expect(() =>
+      manager.create({
+        prompt: 'task2',
+        cwd: '/work',
+        roles,
+        parentSessionId: 'host',
+        contextRecipe: { version: 1, mode: 'conversation', includedIds: ['u1'] },
+      }),
+    ).toThrow('race_host_active_conflict');
+
+    expect(readdirSync(ctxDir)).toEqual(filesBefore);
+  });
+
+  it('P2-2 aborted 终态回写宿主卡片成功时不发「仍未通过审计」误报', async () => {
+    state.dir = mkdtempSync(join(tmpdir(), 'race-manager-aborted-'));
+    dirs.push(state.dir);
+    writeFileSync(
+      join(state.dir, 'races.json'),
+      JSON.stringify({
+        schemaVersion: 2,
+        races: [
+          {
+            id: 'race-abort-1',
+            prompt: 'fix bug',
+            cwd: '/work',
+            parentSessionId: 'host',
+            roles,
+            stage: 'repairing',
+            sessions: {},
+            finalPlan: '## 目标\n完成修复',
+            finalPlanVersion: 2,
+            annotations: [],
+            audit: { passed: false, issues: ['i1'], body: 'FAIL' },
+            repairRound: 1,
+            maxRepairRounds: 3,
+            createdAt: 1,
+            updatedAt: 2,
+          },
+        ],
+      }),
+    );
+    const patchRaceResultCard = vi.fn(async () => true);
+    const appendSystemText = vi.fn(async () => undefined);
+    const sessions = {
+      list: () => [{ id: 'host' }],
+      hasSession: (id: string) => id === 'host',
+      getMessages: () => [],
+      metaOf: () => undefined,
+      persistMetas: () => undefined,
+      linkRaceRoleFamilies: () => undefined,
+      setRaceLookup: () => undefined,
+      patchRaceResultCard,
+      appendSystemText,
+    };
+    const manager = new RaceManager(sessions as never, { get: () => ({ language: 'zh', race: { roles: {} } }) } as never);
+
+    manager.cancel('race-abort-1');
+    await new Promise<void>((resolve) => setTimeout(resolve, 25));
+
+    expect(patchRaceResultCard).toHaveBeenCalledTimes(1);
+    expect(appendSystemText).toHaveBeenCalledTimes(1);
+    const msg = (appendSystemText.mock.calls[0] as unknown[] | undefined)?.[1] as string;
+    expect(msg).not.toContain('仍未通过审计');
+    expect(msg).not.toContain('without passing audit');
+    expect(msg).toMatch(/赛马已停止|Race stopped/);
   });
 });

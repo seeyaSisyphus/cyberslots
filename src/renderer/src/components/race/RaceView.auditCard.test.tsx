@@ -118,52 +118,57 @@ describe('AuditCard · 审计中实时进展', () => {
 
   it('审计员的实时输出真的渲染出来（走 RaceLane 同一条管线）', async () => {
     // 审计员正在读文件 + 已输出一段结论 —— 这两条都必须可见
-    useChatStore.setState({
-      sessions: [auditorMeta('running')],
-      ui: {
-        [AUDITOR_SID]: {
-          hydrated: true,
-          messages: [
-            { id: 'm1', kind: 'tool_call', turnId: 1, toolCallId: 'c1', title: 'Read', toolName: 'Read', toolKind: 'read', status: 'in_progress', createdAt: 10 },
-            { id: 'm2', kind: 'text', turnId: 1, text: '正在对照最终方案复查第 3 处越权写入…', streaming: true, createdAt: 11 },
-          ],
+    const origStopRole = useRaceStore.getState().stopRole;
+    const stopSpy = vi.fn().mockResolvedValue(true);
+    useRaceStore.setState({ stopRole: stopSpy });
+    try {
+      useChatStore.setState({
+        sessions: [auditorMeta('running')],
+        ui: {
+          [AUDITOR_SID]: {
+            hydrated: true,
+            messages: [
+              { id: 'm1', kind: 'tool_call', turnId: 1, toolCallId: 'c1', title: 'Read', toolName: 'Read', toolKind: 'read', status: 'in_progress', createdAt: 10 },
+              { id: 'm2', kind: 'text', turnId: 1, text: '正在对照最终方案复查第 3 处越权写入…', streaming: true, createdAt: 11 },
+            ],
+          },
         },
-      },
-    } as never);
+      } as never);
 
-    const c = await mount(<AuditCard race={liveAuditRace()} layout="dock" />);
+      const c = await mount(<AuditCard race={liveAuditRace()} layout="dock" />);
 
-    // 实时输出可见
-    expect(c.textContent).toContain('正在对照最终方案复查第 3 处越权写入');
-    // 静态占位必须彻底消失（否则等于没接上实时流）
-    expect(c.textContent).not.toContain('对照最终方案复查执行改动');
+      // 实时输出可见
+      expect(c.textContent).toContain('正在对照最终方案复查第 3 处越权写入');
+      // 静态占位必须彻底消失（否则等于没接上实时流）
+      expect(c.textContent).not.toContain('对照最终方案复查执行改动');
 
-    // 单一标题行：外层「🛡 独立审计」，内层不重复展示「审计」小方框标题与副标题（契约 2）
-    const card = c.firstElementChild as HTMLElement;
-    expect(card.className).toContain('overflow-hidden');
-    // 泳道内部滚动容器消除嵌套小方盒边框（borderless）
-    const scrollArea = c.querySelector('.overflow-y-auto');
-    expect(scrollArea).not.toBeNull();
-    expect(scrollArea?.className).not.toContain('border-line');
-    expect(scrollArea?.className).not.toContain('bg-bg-panel');
+      // 单一标题行：外层「🛡 独立审计」，内层不重复展示「审计」小方框标题与副标题（契约 2）
+      const card = c.firstElementChild as HTMLElement;
+      expect(card.className).toContain('overflow-hidden');
+      // 泳道内部滚动容器消除嵌套小方盒边框（borderless）
+      const scrollArea = c.querySelector('.overflow-y-auto');
+      expect(scrollArea).not.toBeNull();
+      expect(scrollArea?.className).not.toContain('border-line');
+      expect(scrollArea?.className).not.toContain('bg-bg-panel');
 
-    // 顶部标题行挂载运行态指示与二段确认中止按钮
-    expect(c.textContent).toContain('进行中');
-    const stopBtn = c.querySelector('svg.lucide-square')?.closest('button');
-    expect(stopBtn).not.toBeNull();
-    const cancelSpy = vi.spyOn(useChatStore.getState(), 'cancelSession').mockImplementation(vi.fn());
-    // 首次点击进入原地确认态，不直接中止
-    await act(async () => {
-      stopBtn?.click();
-    });
-    expect(cancelSpy).not.toHaveBeenCalled();
-    expect(stopBtn?.textContent).toContain('确认停止？');
-    // 二次点击才调用 cancelSession
-    await act(async () => {
-      stopBtn?.click();
-    });
-    expect(cancelSpy).toHaveBeenCalledWith(AUDITOR_SID);
-    cancelSpy.mockRestore();
+      // 顶部标题行挂载运行态指示与二段确认中止按钮
+      expect(c.textContent).toContain('进行中');
+      const stopBtn = c.querySelector('svg.lucide-square')?.closest('button');
+      expect(stopBtn).not.toBeNull();
+      // 首次点击进入原地确认态，不直接中止
+      await act(async () => {
+        stopBtn?.click();
+      });
+      expect(stopSpy).not.toHaveBeenCalled();
+      expect(stopBtn?.textContent).toContain('确认停止？');
+      // 二次点击才调用 stopRole('auditor')
+      await act(async () => {
+        stopBtn?.click();
+      });
+      expect(stopSpy).toHaveBeenCalledWith('auditor');
+    } finally {
+      useRaceStore.setState({ stopRole: origStopRole });
+    }
   });
 
   it('审计进行中：顶部标题行提供 ⤢ 放大入口，打开 LaneZoom 实时流弹窗（无轨迹页签与顶部重复 header）', async () => {
@@ -319,34 +324,32 @@ describe('AuditCard · 审计中实时进展', () => {
     expect(document.querySelector('div.fixed.z-50')).toBeNull();
   });
 
-  it('回合正常收笔后的宽限窗内不闪「已停止」（与 RaceLane 同策略）', async () => {
-    // 回合正常收笔（status→idle）与阶段事件（race.audit / 自动重审 / stage 翻转）
-    // 是两条 IPC 链路，前者先到会闪一帧「已停止」再翻下一阶段。宽限 2s 内继续
-    // 按运行态展示；宽限外仍未推进才落「已停止」。
-    vi.useFakeTimers();
-    try {
-      useChatStore.setState({
-        sessions: [auditorMeta('idle')],
-        ui: {
-          [AUDITOR_SID]: {
-            hydrated: true,
-            messages: [{ kind: 'turn_end', id: 'e1', turnId: 1, stopReason: 'end_turn', createdAt: 5 }],
-          },
+  it('回合收笔结算窗（memberStatus=running）内不闪「已停止」，settled 后落「已停止」', async () => {
+    useChatStore.setState({
+      sessions: [auditorMeta('idle')],
+      ui: {
+        [AUDITOR_SID]: {
+          hydrated: true,
+          messages: [{ kind: 'turn_end', id: 'e1', turnId: 1, stopReason: 'end_turn', createdAt: 5 }],
         },
-      } as never);
-      const c = await mount(
-        <AuditCard race={liveAuditRace({}, { sessionStatuses: { auditor: 'idle' } })} layout="dock" />,
-      );
-      expect(c.textContent).toContain('进行中');
-      expect(c.textContent).not.toContain('已停止');
-      await act(async () => {
-        vi.advanceTimersByTime(2100);
-      });
-      expect(c.textContent).toContain('已停止');
-      expect(c.textContent).not.toContain('进行中');
-    } finally {
-      vi.useRealTimers();
-    }
+      },
+    } as never);
+    // 主进程 RoleTurnRunner 在 settling 期投影 memberStatus='running'（即使底层会话 status 已 idle）
+    const settlingVm = liveAuditRace({}, { sessionStatuses: { auditor: 'idle' } });
+    settlingVm.roleViews.auditor = {
+      ...settlingVm.roleViews.auditor!,
+      memberStatus: 'running',
+      canStop: true,
+    };
+    const c1 = await mount(<AuditCard race={settlingVm} layout="dock" />);
+    expect(c1.textContent).toContain('进行中');
+    expect(c1.textContent).not.toContain('已停止');
+
+    // settling 结束但阶段未推进 → memberStatus 收敛到 'stopped'
+    const settledVm = liveAuditRace({}, { sessionStatuses: { auditor: 'idle' } });
+    const c2 = await mount(<AuditCard race={settledVm} layout="dock" />);
+    expect(c2.textContent).toContain('已停止');
+    expect(c2.textContent).not.toContain('进行中');
   });
 
   it('二次审计进行中（repairRound=1 首轮复审起）：卡头与放大 LaneZoom 均显示「复审中」而非「进行中 / 已冲线」', async () => {
@@ -719,28 +722,30 @@ describe('AuditCard · 审计走针口径', () => {
       ui: { [BUILDER_SID]: { hydrated: true, messages: [] } },
     } as never);
 
-    const cancelSpy = vi.spyOn(useChatStore.getState(), 'cancelSession').mockImplementation(vi.fn());
+    const origStopRole = useRaceStore.getState().stopRole;
+    const stopSpy = vi.fn().mockResolvedValue(true);
+    useRaceStore.setState({ stopRole: stopSpy });
     try {
       const c = await mount(<BuilderSection race={vm} />);
       const stopBtn = c.querySelector('svg.lucide-square')?.closest('button') as HTMLButtonElement | null;
       expect(stopBtn).not.toBeNull();
       expect(stopBtn?.getAttribute('aria-label')).toContain('中止执行者');
 
-      // 首次点击进入武装态，不调用 cancelSession
+      // 首次点击进入武装态，不调用 stopRole
       await act(async () => {
         stopBtn?.click();
       });
-      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(stopSpy).not.toHaveBeenCalled();
       expect(stopBtn?.textContent).toContain('确认停止？');
 
       // 3 秒未确认自动复位
       await act(async () => {
         vi.advanceTimersByTime(3100);
       });
-      expect(cancelSpy).not.toHaveBeenCalled();
+      expect(stopSpy).not.toHaveBeenCalled();
       expect(stopBtn?.textContent).not.toContain('确认停止？');
 
-      // 再次点击武装并在 3 秒内二次点击才调用 cancelSession
+      // 再次点击武装并在 3 秒内二次点击才调用 stopRole('builder')
       await act(async () => {
         stopBtn?.click();
       });
@@ -748,10 +753,10 @@ describe('AuditCard · 审计走针口径', () => {
       await act(async () => {
         stopBtn?.click();
       });
-      expect(cancelSpy).toHaveBeenCalledTimes(1);
-      expect(cancelSpy).toHaveBeenCalledWith(BUILDER_SID);
+      expect(stopSpy).toHaveBeenCalledTimes(1);
+      expect(stopSpy).toHaveBeenCalledWith('builder');
     } finally {
-      cancelSpy.mockRestore();
+      useRaceStore.setState({ stopRole: origStopRole });
       vi.useRealTimers();
     }
   });

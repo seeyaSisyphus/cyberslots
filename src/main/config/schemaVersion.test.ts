@@ -352,7 +352,7 @@ describe('★ 数组文件：代次记在 sidecar，不再每次启动被重写'
             codex: { plan: 'menu' },
           },
           mobile: {
-            kimi: { voice: 'menu', photos: 'inline' },
+            kimi: { voice: 'menu', photos: 'inline', expand: 'menu' },
           },
           mobileActiveShortcuts: false,
         },
@@ -376,7 +376,7 @@ describe('★ 数组文件：代次记在 sidecar，不再每次启动被重写'
     expect(migrated.theme).toBe('dark');
     expect(migrated.composerLayout).toEqual({
       desktop: { placements: { files: 'inline', goal: 'menu', plan: 'menu' } },
-      mobile: { placements: { voice: 'menu', photos: 'inline' } },
+      mobile: { placements: { expand: 'menu' } },
       mobileActiveShortcuts: false,
     });
 

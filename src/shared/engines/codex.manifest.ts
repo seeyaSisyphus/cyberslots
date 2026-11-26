@@ -32,7 +32,7 @@ export const CODEX_MANIFEST = {
     { slug: 'explorer', displayName: 'Explorer', icon: '🔍', description: 'Codex 内置只读代码库探索者。', prompt: '', model: 'inherit' },
     { slug: 'worker', displayName: 'Worker', icon: '🔧', description: 'Codex 内置执行工作员。', prompt: '', model: 'inherit' },
   ],
-  sidechatIsolation: 'plan',
+  sidechatIsolation: 'none',
   raceReadOnlyMode: { permissionMode: 'default', planMode: true },
   fiveImageLimit: false,
   toolTerminalSemantics: 'fold-merged',

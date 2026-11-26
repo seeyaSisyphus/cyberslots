@@ -10,6 +10,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 're
 
 import {
   COMPOSER_PLATFORM_ACTIONS,
+  MOBILE_COMPOSER_BAR_METRICS,
   composerSwarmKind,
   isComposerPermissionActive,
   resolveComposerBarLayout,
@@ -18,7 +19,6 @@ import {
   resolveComposerPlacement,
   type ComposerActionId,
   type ComposerBarLayoutResult,
-  type ComposerBarMetrics,
   type ComposerLayout,
   type ComposerPlacement,
 } from '@shared/composerLayout';
@@ -33,35 +33,10 @@ import { useI18nStore, useT } from '../../i18n';
 import type { SessionRuntimeView } from '../../rpc/protocol';
 import { useRemoteStore } from '../../store/remoteStore';
 
+export { MOBILE_COMPOSER_BAR_METRICS } from '@shared/composerLayout';
+
 /** 首帧宽度兜底（与常见手机卡片宽度同量级）：避免求解器在 0 宽下先把右侧控件藏一帧。 */
 export const MOBILE_DEFAULT_CARD_WIDTH = 390;
-
-/**
- * 移动端像素口径（共享求解器的 device metrics 注入口）。
- *
- * 与桌面不同：触控圆钮 30px、卡片左右内边距更窄，且语音按钮也参与宽度收纳。
- * 口径目标是「常见 360–390pt 手机在默认档案下模型/思考/上下文/语音全部可见」，
- * 自定义项内联后先挤掉思考深度，再挤上下文环。
- */
-export const MOBILE_COMPOSER_BAR_METRICS: Readonly<ComposerBarMetrics> = {
-  baseFixedPx: 114,
-  itemSlotPx: 30,
-  expandSlotPx: 30,
-  contextRingSlotPx: 24,
-  modelFallbackPx: 72,
-  modelPillPaddingPx: 16,
-  modelMinPx: 64,
-  modelMaxPx: 170,
-  effortSuffixPaddingPx: 15,
-  fullPillMinPx: 96,
-  fullPillMaxPx: 200,
-  activeReservedMaxPx: 130,
-  inactiveReservedMaxPx: 170,
-  ringModelFloorPx: 72,
-  ringMinCardWidthPx: 280,
-  effortReservedMaxPx: 184,
-  effortMinCardWidthPx: 280,
-};
 
 export interface SessionComposerLayoutInput {
   /** Composer 卡片 DOM（`data-composer-card`）；宽度由 ResizeObserver 持续回写。 */
@@ -101,6 +76,8 @@ export interface SessionComposerLayoutView {
   orderedActions: ComposerActionId[];
   /** 当前会话是否支持 ⚡ Swarm（Kimi KAP 或 Antigravity /swarm 前缀）。 */
   swarmCapable: boolean;
+  /** 语音输入是否可用（由设置开启或在录音中决定，非可配置项）。 */
+  voiceCapable: boolean;
   /** 长文展开按钮是否内联显示（auto = 长文/已展开；inline = 直显；menu = 仅菜单）。 */
   expandVisible: boolean;
   cardWidth: number;
@@ -192,7 +169,6 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
     goal: goalCapable,
     files: true,
     photos: true,
-    voice: voiceCapable,
     expand: true,
   };
   const active: Partial<Record<ComposerActionId, boolean>> = {
@@ -203,10 +179,9 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
     tower: input.towerActive,
     race: input.raceActive,
     xagent: input.xagentActive,
-    goal: input.goalMode,
+    goal: input.goalMode || !!runtime?.goal,
     files: false,
     photos: false,
-    voice: input.sttActive,
     expand: input.showExpandedInput,
   };
   const hasContextRing = !!runtime?.usage && runtime.usage.size > 0;
@@ -221,6 +196,7 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
     supported,
     active,
     mobileActiveShortcuts,
+    hasVoice: voiceCapable,
     showCornerToggle: input.isOverThreeLines || input.showExpandedInput,
     modelLabel,
     effortLabel: effortName,
@@ -253,18 +229,23 @@ export function useSessionComposerLayout(input: SessionComposerLayoutInput): Ses
 
   const expandVisible = expandPlacement !== 'menu' && !hide.expand;
 
+  const menuActive = menuActions.some((action) =>
+    action === 'expand' ? hide.expand && active.expand === true : active[action] === true,
+  );
+
   return {
     hide,
     hideEffort: next.hideEffort,
     hideContextRing: next.hideContextRing,
     menuActions,
-    menuActive: menuActions.some((action) => active[action] === true),
+    menuActive,
     placements,
     supported,
     active,
     mobileActiveShortcuts,
     orderedActions: next.orderedActions,
     swarmCapable,
+    voiceCapable,
     expandVisible,
     cardWidth,
   };

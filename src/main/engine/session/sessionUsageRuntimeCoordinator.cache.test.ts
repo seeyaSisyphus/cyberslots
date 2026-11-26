@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
+import { sessionPolicyFor } from '@shared/sessionPolicy';
+import { createTestLiveSession } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { setUserPricing } from '../../usage/pricing';
 import type { UsageLedgerEntry, UsageRow } from '../../usage/usageLedger';
 import { SessionUsageRuntimeCoordinator, type UsageRuntimeHost } from './sessionUsageRuntimeCoordinator';
@@ -57,12 +59,12 @@ function makeHarness() {
   const usageRows = vi.fn(() => liveRows);
 
   const host: UsageRuntimeHost = {
-    sessions: new Map([[meta.id, { meta, runtime: null } as never]]),
+    sessions: new Map([[meta.id, createTestLiveSession(meta)]]),
     settings: {
       get: () => ({
         cnyRate,
         usageGrouping: { enabled: usageGroupingEnabled },
-        notifications: {} as never,
+        notifications: { taskComplete: false, question: false, error: false },
       }),
     },
     usageRollbackLedger: { entries: () => rollbackEntries },
@@ -82,7 +84,7 @@ function makeHarness() {
     lastUsageSnapshot: new Map(),
     usageSeedCache: new Map(),
     inFlightTurn: new Map(),
-    policyOf: () => ({ usageRollupExcluded: false }) as never,
+    policyOf: (m) => ({ ...sessionPolicyFor(m), usageRollupExcluded: false }),
     messageRevisionStamp: () => stamp,
     getMessages,
     knownContextWindowFor: () => undefined,
@@ -101,6 +103,7 @@ function makeHarness() {
   const coordinator = new SessionUsageRuntimeCoordinator(host);
   return {
     coordinator,
+    host,
     meta,
     getMessages,
     usageRows,
@@ -220,10 +223,7 @@ describe('SessionUsageRuntimeCoordinator ownUsageCost caching', () => {
         } as UnifiedMessage,
       ];
     });
-    const origStamp = h.setStamp;
-    void origStamp;
-    const dynHost = (h.coordinator as unknown as { host: UsageRuntimeHost }).host;
-    dynHost.messageRevisionStamp = () => (resident ? 'r0' : '1700000000:4096');
+    h.host.messageRevisionStamp = () => (resident ? 'r0' : '1700000000:4096');
 
     // Transient EBUSY must NOT poison cache with genMs=0.
     const errored = h.coordinator.ownUsageCost('race-role-1')!;

@@ -77,6 +77,16 @@ describe('mergeRaceSettingsPatch', () => {
     expect(next?.roles.racerA?.effort).toBe('e'.repeat(64));
   });
 
+  it('默认最大修复轮次支持 2/3/5/8 更新，非法值整包拒绝', () => {
+    const current = settings();
+    for (const rounds of [2, 3, 5, 8] as const) {
+      expect(mergeRaceSettingsPatch(current, { defaultMaxRepairRounds: rounds })?.defaultMaxRepairRounds).toBe(rounds);
+    }
+    for (const invalidRounds of [0, 1, 4, 10, '5', null]) {
+      expect(mergeRaceSettingsPatch(current, { defaultMaxRepairRounds: invalidRounds })).toBeNull();
+    }
+  });
+
   it('畸形形状、未知角色和非法枚举整包拒绝', () => {
     const current = settings();
     const invalid: unknown[] = [

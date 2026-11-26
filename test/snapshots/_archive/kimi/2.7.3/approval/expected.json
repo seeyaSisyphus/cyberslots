@@ -1,0 +1,241 @@
+{
+  "eventTypes": [
+    "session.status",
+    "models.update",
+    "modes.update",
+    "swarm.update",
+    "tower.update",
+    "tower.members",
+    "commands.update",
+    "turn.started",
+    "plan.update",
+    "usage.update",
+    "tool.upsert",
+    "thinking.delta",
+    "permission.request",
+    "permission.resolved",
+    "text.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolName": "Bash",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=90>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "status": "awaiting",
+      "type": "session.status"
+    },
+    {
+      "isQuestion": false,
+      "multiSelect": false,
+      "optionIds": [
+        "approve",
+        "approve_session",
+        "reject"
+      ],
+      "type": "permission.request"
+    },
+    {
+      "optionId": "approve",
+      "type": "permission.resolved"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolKind": "execute",
+      "toolName": "Bash",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "status": "completed",
+      "text": "<text:length=17>",
+      "toolKind": "execute",
+      "toolName": "Bash",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=59>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 22400,
+        "contextMax": 1048576,
+        "contextUsed": 21186,
+        "inputTokens": 42226,
+        "outputTokens": 109,
+        "totalTokens": 42335
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "text": "<text:length=17>",
+      "toolKind": "execute",
+      "toolName": "Bash",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "approve",
+      "isQuestion": false,
+      "kind": "permission",
+      "optionIds": [
+        "approve",
+        "approve_session",
+        "reject"
+      ],
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=59>",
+      "turnId": 1
+    },
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "detail": "<text:length=17>",
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "execute",
+      "toolName": "Bash",
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=90>",
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=59>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "rest": [
+    {
+      "body": {
+        "decision": "approved",
+        "kind": "approval"
+      },
+      "method": "POST",
+      "path": "/api/v1/sessions/<sessionId>/interactions/<interactionId>"
+    }
+  ],
+  "wire": {
+    "http": {
+      "GET /api/v1/sessions/<sessionId>": 1,
+      "GET /api/v1/sessions/<sessionId>/skills": 1,
+      "POST /api/v1/sessions": 1,
+      "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
+      "POST /api/v1/sessions/<sessionId>/profile": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts": 1
+    },
+    "recorded": {
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 3,
+        "tool_call": 2,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 3,
+        "context": 4,
+        "goal": 1,
+        "interaction": 3,
+        "item.delta": 66,
+        "item.ended": 5,
+        "item.started": 3,
+        "item.updated": 6,
+        "session": 5,
+        "task": 4,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 2,
+        "turns": 1
+      }
+    },
+    "replayed": {
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 3,
+        "tool_call": 2,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 3,
+        "context": 4,
+        "goal": 1,
+        "interaction": 3,
+        "item.ended": 5,
+        "item.started": 3,
+        "item.updated": 6,
+        "session": 5,
+        "task": 4,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 2,
+        "turns": 1
+      }
+    }
+  }
+}

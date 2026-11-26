@@ -10,6 +10,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from '../dialogDir';
+import { serializeSelections } from '@shared/selectionChips';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 
 export interface SessionExportResult {
@@ -91,7 +92,12 @@ export function buildSessionMarkdown(
         lines.push('## User');
         if (m.steer) lines.push('> _steered while the turn was running_');
         lines.push('');
-        lines.push(m.text || '(attachments only)');
+        const body = m.text.trim()
+          ? m.text
+          : m.selections?.length
+            ? serializeSelections(m.selections).trim()
+            : '(attachments only)';
+        lines.push(body);
         const att = attachmentsBlock(m.attachments);
         if (att) {
           lines.push('');
@@ -210,7 +216,12 @@ export function buildSessionPlainText(
       case 'user': {
         lines.push('[User]');
         if (m.steer) lines.push('(steered while the turn was running)');
-        if (m.text) lines.push(m.text);
+        const body = m.text.trim()
+          ? m.text
+          : m.selections?.length
+            ? serializeSelections(m.selections).trim()
+            : '';
+        if (body) lines.push(body);
         if (m.attachments?.length) lines.push(`Attachments: ${m.attachments.join(', ')}`);
         lines.push('');
         break;

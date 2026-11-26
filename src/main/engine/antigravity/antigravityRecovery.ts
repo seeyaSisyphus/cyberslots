@@ -1,4 +1,4 @@
-import type { AntigravityAccountSlotId } from '@shared/antigravity';
+import { formatAntigravityAccountLabel, type AntigravityAccountSlotId } from '@shared/antigravity';
 import type { EngineEvent } from '@shared/types';
 
 import { L } from '../../i18n';
@@ -344,6 +344,10 @@ export class AntigravityRecovery {
     return this.host.slotEmail?.(slot);
   }
 
+  private accountLabel(slot: AntigravityAccountSlotId): string {
+    return formatAntigravityAccountLabel(slot, this.host.slotEmail?.(slot));
+  }
+
   activateSlot(slot: AntigravityAccountSlotId): void {
     this.host.activateSlot?.(slot);
   }
@@ -488,11 +492,13 @@ export class AntigravityRecovery {
     }
     await this.runTrackedHandover(sessionId, () => this.host.handover(sessionId, res.toSlot, false));
     if (this.disposed || this.cancelled.has(sessionId)) return false;
+    const fromLabel = this.accountLabel(res.fromSlot);
+    const toLabel = this.accountLabel(res.toSlot);
     await this.host.announce(
       sessionId,
       L(
-        `⚠ Antigravity 账号 ${res.fromSlot} 的模型 ${res.modelId} 不可用（可能 Pro 会员已失效），已自动切换到账号 ${res.toSlot} 并交接上下文。`,
-        `⚠ Model ${res.modelId} is unavailable on Antigravity account ${res.fromSlot} (Pro membership may have expired). Automatically switched to account ${res.toSlot} and handed over context.`,
+        `⚠ Antigravity ${fromLabel} 的模型 ${res.modelId} 不可用（可能 Pro 会员已失效），已自动切换到 ${toLabel} 并交接上下文。`,
+        `⚠ Model ${res.modelId} is unavailable on Antigravity ${fromLabel} (Pro membership may have expired). Automatically switched to ${toLabel} and handed over context.`,
       ),
     );
     return true;
@@ -538,12 +544,14 @@ export class AntigravityRecovery {
       skipSeed: opts.skipSeed,
     });
     if (!opts.skipSeed && !this.disposed && !this.cancelled.has(sessionId)) {
+      const fromLabel = this.accountLabel(decision.fromSlot);
+      const toLabel = this.accountLabel(decision.toSlot);
       try {
         await this.host.announce(
           sessionId,
           L(
-            `⇄ Antigravity 账号 ${decision.fromSlot} 当前通道仍在额度冷却中，已自动切换到账号 ${decision.toSlot} 并交接上下文。`,
-            `⇄ Antigravity account ${decision.fromSlot} is cooling down on this channel. Automatically switched to account ${decision.toSlot} and handed over context.`,
+            `⇄ Antigravity ${fromLabel} 当前通道仍在额度冷却中，已自动切换到 ${toLabel} 并交接上下文。`,
+            `⇄ Antigravity ${fromLabel} is cooling down on this channel. Automatically switched to ${toLabel} and handed over context.`,
           ),
         );
       } catch (err) {
@@ -593,10 +601,11 @@ export class AntigravityRecovery {
       if (restrictedFailure) {
         this.host.markRestricted(slot);
         const multiAccount = this.host.multiAccountSupported?.() ?? true;
+        const restrictedLabel = this.accountLabel(slot);
         await this.host.announce(sessionId, multiAccount
           ? L(
-              `⚠ Antigravity 账号 ${slot} 返回账号限制（403 / ToS / suspended），自动切号链已熔断。请检查账号状态后再手动重试。`,
-              `⚠ Antigravity account ${slot} is restricted (403 / ToS / suspended). Automatic failover has stopped; check the account before retrying manually.`,
+              `⚠ Antigravity ${restrictedLabel} 返回账号限制（403 / ToS / suspended），自动切号链已熔断。请检查账号状态后再手动重试。`,
+              `⚠ Antigravity ${restrictedLabel} is restricted (403 / ToS / suspended). Automatic failover has stopped; check the account before retrying manually.`,
             )
           : L(
               '⚠ Antigravity 默认账号返回账号限制（403 / ToS / suspended），请检查账号状态后再手动重试。',
@@ -659,16 +668,18 @@ export class AntigravityRecovery {
         return;
       }
       outcome = 'resumed';
+      const fromLabel = this.accountLabel(slot);
+      const toLabel = this.accountLabel(decision.slot);
       await this.host.announce(
         sessionId,
         modelUnavailableFailure
           ? L(
-              `⚠ Antigravity 账号 ${slot} 的模型 ${modelId} 已不可用（可能 Pro 会员已失效），已切换到账号 ${decision.slot}，并在原会话内交接续跑。`,
-              `⚠ Antigravity confirmed model ${modelId} is unavailable on account ${slot} (Pro membership may have expired). Switched to account ${decision.slot} and resumed in the same chat.`,
+              `⚠ Antigravity ${fromLabel} 的模型 ${modelId} 已不可用（可能 Pro 会员已失效），已切换到 ${toLabel}，并在原会话内交接续跑。`,
+              `⚠ Antigravity confirmed model ${modelId} is unavailable on ${fromLabel} (Pro membership may have expired). Switched to ${toLabel} and resumed in the same chat.`,
             )
           : L(
-              `⚠ Antigravity 已坐实账号 ${slot} 的当前模型通道额度耗尽，切换到账号 ${decision.slot}，并在原会话内交接续跑。`,
-              `⚠ Antigravity confirmed quota exhaustion on account ${slot}. Switched to account ${decision.slot} and resumed in the same chat.`,
+              `⚠ Antigravity 已坐实 ${fromLabel} 的当前模型通道额度耗尽，切换到 ${toLabel}，并在原会话内交接续跑。`,
+              `⚠ Antigravity confirmed quota exhaustion on ${fromLabel}. Switched to ${toLabel} and resumed in the same chat.`,
             ),
       );
     })().catch((error: unknown) => {

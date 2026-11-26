@@ -56,8 +56,16 @@ import { fileURLToPath } from 'node:url';
 import { applyCiPolicyForProcess } from './ci-guard.mjs';
 import { appOutDirFrom, assertOutputDirFree } from './lock-guard.mjs';
 import { collectMobileStaleness } from './mobile-guard.mjs';
+import { isDirectExecution } from './module-main.mjs';
 import { classifyTypecheckFailure } from './packdir-typecheck-tier.mjs';
-import { DEFAULT_PACK_TARGET, hasUnpackedEntry, resolvePackTarget, resolveProfile } from './pack-target.mjs';
+import {
+  DEFAULT_PACK_TARGET,
+  PLATFORM_FLAG_LIST,
+  VALID_PROFILES,
+  hasUnpackedEntry,
+  resolvePackTarget,
+  resolveProfile,
+} from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ELECTRON_VITE_BIN = 'node_modules/electron-vite/bin/electron-vite.js';
@@ -148,45 +156,148 @@ function run(label, bin, args) {
  * Windows 版（electron.exe），就直接用本地目录打包，省去 115MB zip 下载。
  * Linux/macOS 上交叉打 Windows 包时没有 electron.exe，仍走镜像下载。
  */
+const TARGET_VALUE_FLAGS = new Set(['--target=nsis', '--target=zip']);
+const BUILD_MODE_FLAGS = new Set(['--dir', '--installer', '--portable', ...TARGET_VALUE_FLAGS]);
+const KNOWN_FLAGS = new Set([
+  ...PLATFORM_FLAG_LIST,
+  ...BUILD_MODE_FLAGS,
+  '--skip-checks',
+  '--skip-lock-gate',
+  '--full-test',
+  '--check',
+  '--help',
+  '-h',
+]);
+
+export class DistUsageError extends Error {}
+
+export const DIST_USAGE = [
+  '用法：',
+  '  node scripts/dist.mjs [选项]',
+  '',
+  '选项：',
+  '  --dir                         仅生成免安装目录（win-unpacked / linux-unpacked）',
+  '  --installer | --target=nsis   仅生成 Windows NSIS 安装包',
+  '  --portable  | --target=zip    仅生成 Windows 免安装 zip',
+  '  --win | --linux               指定目标平台（默认 Windows）',
+  '  --profile <full|desktop-only> 构建剖面（支持 --profile=<值>，默认 full）',
+  '  --check                       只执行输出目录占用探测，不触发检查与打包',
+  '  --full-test                   在 --dir 模式下也跑全量测试',
+  '  --skip-checks                 跳过打包前类型检查与测试（紧急用）',
+  '  --skip-lock-gate              跳过输出目录占用闸口（紧急用，不能与 --check 同用）',
+  '  --help | -h                   显示帮助',
+].join('\n');
+
 /**
- * 打包前检查闸口：覆盖 dist / dist:win / dist:installer / dist:portable / pack:dir
- * 全部入口。跳过开关只用于紧急场景，跳过时不具备任何类型/测试保证。
+ * 解析并严格校验 dist 命令行参数（fail closed：未知开关、多余位置参数、非法 profile、冲突组合一律拒绝）。
+ * 绝不静默忽略未知参数（否则「只想探测 --check」会误触发完整打包）。
  */
-const SKIP_CHECKS = process.argv.includes('--skip-checks') || process.env.DIST_SKIP_CHECKS === '1';
+export function parseDistArgs(argv = [], env = process.env) {
+  const targetArgs = [];
+  let help = false;
+  let check = false;
+  let dir = false;
+  let skipChecks = env.DIST_SKIP_CHECKS === '1';
+  let skipLockGateCli = false;
+  let skipLockGate = env.DIST_SKIP_LOCK_GATE === '1';
+  let fullTest = false;
+  const releaseTargets = [];
 
-/** 占用闸口跳过开关：只跳「目标目录占用探测」，不跳类型/测试档（自担产物被掏空的风险）。 */
-const SKIP_LOCK_GATE = process.argv.includes('--skip-lock-gate') || process.env.DIST_SKIP_LOCK_GATE === '1';
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      help = true;
+      continue;
+    }
+    if (arg === '--profile') {
+      const val = argv[i + 1];
+      if (val === undefined || val.startsWith('-')) {
+        throw new DistUsageError(`缺少 --profile 参数值（可选：${VALID_PROFILES.join(' / ')}）`);
+      }
+      if (!VALID_PROFILES.includes(val)) {
+        throw new DistUsageError(`未知 --profile 值：${val}（可选：${VALID_PROFILES.join(' / ')}）`);
+      }
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith('--profile=')) {
+      const val = arg.slice('--profile='.length);
+      if (!val) {
+        throw new DistUsageError(`缺少 --profile 参数值（可选：${VALID_PROFILES.join(' / ')}）`);
+      }
+      if (!VALID_PROFILES.includes(val)) {
+        throw new DistUsageError(`未知 --profile 值：${val}（可选：${VALID_PROFILES.join(' / ')}）`);
+      }
+      continue;
+    }
+    if (!KNOWN_FLAGS.has(arg)) {
+      throw new DistUsageError(`未知参数：${arg}\n\n${DIST_USAGE}`);
+    }
+    if (arg === '--check') {
+      check = true;
+      continue;
+    }
+    if (arg === '--skip-checks') {
+      skipChecks = true;
+      continue;
+    }
+    if (arg === '--skip-lock-gate') {
+      skipLockGateCli = true;
+      skipLockGate = true;
+      continue;
+    }
+    if (arg === '--full-test') {
+      fullTest = true;
+      continue;
+    }
+    if (arg === '--dir') dir = true;
+    if (arg === '--installer' || arg === '--portable' || TARGET_VALUE_FLAGS.has(arg)) {
+      releaseTargets.push(arg);
+    }
+    targetArgs.push(arg);
+  }
 
-/** Profile: desktop-only or full（解析真源在 `pack-target.mjs`，支持 `--profile=x` 与 `--profile x`）。 */
-const PROFILE = resolveProfile(process.argv.slice(2));
+  if (check && skipLockGateCli) {
+    throw new DistUsageError('--check 与 --skip-lock-gate 冲突：--check 的唯一用途就是执行输出目录占用探测');
+  }
+  if (dir && releaseTargets.length > 0) {
+    throw new DistUsageError(`--dir 与 ${releaseTargets.join(' / ')} 冲突：一次只能选目录打包或安装包/便携版`);
+  }
 
-/** 全量测试档：默认只随发布态入口跑；pack:dir 想跑需显式 --full-test。 */
-const FULL_TEST = process.argv.includes('--full-test');
-/** 目标参数（剔掉纯控制开关）：用来判定这是不是发布态入口。 */
-const TARGET_ARGS = process.argv.slice(2).filter(
-  (a) =>
-    a !== '--skip-checks' &&
-    a !== '--full-test' &&
-    a !== '--profile' &&
-    !a.startsWith('--profile=') &&
-    !['desktop-only', 'full'].includes(a),
-);
+  // 平台合法性（未登记平台 / 平台旗标冲突 / --linux 与 Windows 目标冲突）统一走 pack-target 单一真源。
+  let target;
+  try {
+    target = resolvePackTarget(targetArgs);
+  } catch (err) {
+    throw new DistUsageError(err instanceof Error ? err.message : String(err));
+  }
 
-/**
- * 目标平台（默认 Windows；`--linux` 切 Linux）。配置 / appOutDir / 探测面 / 完整性判据全部
- * 从它派生 —— 单一真源在 `scripts/pack-target.mjs`，绝不在这里另写一份平台判断。
- * 参数不合法（未登记平台 / 冲突旗标）在**任何闸口与构建之前**停下：打印干净的错误而不是
- * 让未捕获异常带着栈从后面冒出来（fail closed，绝不静默按 Windows 打）。
- */
-let TARGET;
-try {
-  TARGET = resolvePackTarget(TARGET_ARGS);
-} catch (err) {
-  console.error(`\n[dist] ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(1);
+  return {
+    help,
+    check,
+    dir,
+    skipChecks,
+    skipLockGate: check ? false : skipLockGate,
+    fullTest,
+    profile: resolveProfile(argv),
+    target,
+    targetArgs,
+    releaseEntry: !dir,
+  };
 }
-/** 发布态入口 = 除 --dir（开发自测）之外的一切。 */
-const RELEASE_ENTRY = !TARGET_ARGS.includes('--dir');
+
+export function formatDoneLine(advisoryFailures = []) {
+  return advisoryFailures.length > 0
+    ? `\n[dist] done（注意：${advisoryFailures.length} 项告警档未通过）`
+    : '\n[dist] done';
+}
+
+/** 运行时状态（仅在 main() 直接执行时按解析结果赋值；被测试 import 时不解析 process.argv）。 */
+let TARGET = DEFAULT_PACK_TARGET;
+let SKIP_CHECKS = false;
+let SKIP_LOCK_GATE = false;
+let FULL_TEST = false;
+let RELEASE_ENTRY = true;
 
 /** pack:dir 是否需要全量测试。 */
 function needsFullTest() {
@@ -547,24 +658,6 @@ const REQUIRED_RUNTIME_FILES = [
  * 嵌在 `@lydell/node-pty/node_modules/` 下由安装决定，产物只是照搬。**两处都缺**才判缺失 ——
  * 那才是「pty.node 真没进包」的致命形态；按单一路径卡会把合法产物误判成残骸并阻断发版。
  */
-const REQUIRED_UNPACKED_ENTRIES = TARGET.nativeUnpackedEntries;
-
-/**
- * 打包**前置**闸口：确认目标目录当前没有被占用。
- *
- * 判据实现在 `scripts/lock-guard.mjs`（可单独跑、可自检）：**主判据 = 有没有进程正从目标
- * 目录运行**，`renameSync` 探测只作补充信号 —— 2026-10-09 实测纠偏：Windows 上「运行中的
- * 映像（exe/dll）」与「被映射的数据文件」是**可改名、不可删除**的，而 emptyDir 做的是删除，
- * 所以改名探测对最致命的占用形态完全瞎（当时能拦住全靠 `resources/app.asar` 恰好被运行中的
- * 应用以「不含 FILE_SHARE_DELETE」的方式持有；残骸态没有它，闸口就会放行破坏性打包）。
- * 输出目录与**目标平台配置**的 `directories.output` 同源（Windows 读 electron-builder.yml、
- * Linux 读 electron-builder-linux.yml），配置改了不会静默探错目录。
- *
- * 失败即阻断：宁可让用户先关掉应用，也不要在占用状态下开一次破坏性打包。
- * Linux 上同样阻断（unlink 运行中的映像虽不报错，但产物会被整体换新、老实例变幽灵，且它仍占着
- * 单实例锁 —— 新构建的实例根本起不来，「构建成功却打不开新版」比直接报错更难排查）。
- */
-
 function verifyArtifact() {
   const outDir = appOutDirFrom(ROOT, TARGET);
   const rerun = TARGET.platform === DEFAULT_PACK_TARGET.platform ? 'npm run pack:dir' : 'npm run pack:dir:linux';
@@ -579,7 +672,8 @@ function verifyArtifact() {
     );
   }
   const missing = [TARGET.executableName, ...REQUIRED_RUNTIME_FILES].filter((f) => !existsSync(join(outDir, f)));
-  missing.push(...REQUIRED_UNPACKED_ENTRIES.filter((f) => !hasUnpackedEntry(outDir, f)));
+  // 必须动态读取 TARGET.nativeUnpackedEntries（不得在模块顶层缓存默认值，否则 --linux 会错验 Windows 二进制）。
+  missing.push(...TARGET.nativeUnpackedEntries.filter((f) => !hasUnpackedEntry(outDir, f)));
   // locales 非空：半拷贝时它常是空目录（好产物 55 个 .pak）。
   let localeCount = 0;
   try {
@@ -600,75 +694,108 @@ function verifyArtifact() {
   throw new Error(`产物不完整（${outDir}：${detail}）——多半是上一次打包被中断留下的半拷贝目录。请重跑 ${rerun}`);
 }
 
-/** pack:dir 告警档失败段：前置检查后打印一次，产物完成后再打印一次（防被构建日志冲掉）。 */
-let advisoryFailures = [];
-try {
-  console.log(`\n[dist] 目标平台：${TARGET.label}（配置 ${TARGET.configFile}，产物目录 ${TARGET.appOutDirName}）`);
-  // 占用闸口第一道：排在**所有耗时前置检查之前** —— 本仓常态就是「应用正从产物目录运行」，
-  // 而探测只要毫秒级；放最后等于让用户先等几分钟（typecheck + 构建 + 移动端构建）才被告知
-  // 「请先关掉程序」。
-  if (SKIP_LOCK_GATE) {
-    console.warn(
-      '\n[dist] !! 已跳过输出目录占用闸口（--skip-lock-gate / DIST_SKIP_LOCK_GATE=1）：' +
-        '占用状态下打包可能留下「被掏空但没重建」的残骸',
-    );
-  } else {
-    assertOutputDirFree(ROOT, TARGET);
+async function main() {
+  let parsed;
+  try {
+    parsed = parseDistArgs(process.argv.slice(2), process.env);
+  } catch (err) {
+    if (err instanceof DistUsageError) {
+      console.error(`\n[dist] ${err.message}`);
+      process.exitCode = 2;
+      return;
+    }
+    throw err;
   }
-  if (SKIP_CHECKS) {
-    console.warn('\n[dist] !! 已跳过打包前检查（--skip-checks / DIST_SKIP_CHECKS=1）：产物未经类型与测试验证');
-  } else {
-    if (RELEASE_ENTRY) {
-      await runNpmScript('打包前类型检查（含静态守卫，全部阻断）', 'typecheck');
-    } else {
-      advisoryFailures = await packDirTypecheck();
-      reportAdvisoryFailures(advisoryFailures);
-    }
-    // 通用档：测试基建自检（秒级）。历史事故：Composer.goalRounds 用例全绿但
-    // unhandled error 把退出码打成 1，让 pack:dir 每次必挂且极难定位。
-    await run('打包前测试基建自检', VITEST_BIN, ['run', 'test/packGate.smoke.test.ts']);
-    if (needsFullTest()) {
-      await runNpmScript('打包前全量测试', 'test');
-    } else {
-      console.log('\n[dist] 已跳过全量测试（pack:dir 是开发自测产物）；要跑请加 --full-test');
-    }
+  if (parsed.help) {
+    console.log(DIST_USAGE);
+    return;
   }
 
-  await run('electron-vite build', ELECTRON_VITE_BIN, ['build']);
-  // Electron 42+ 取消了 electron 包的 postinstall（改为首次运行 bin 时惰性下载），
-  // 故 `npm install` 后 dist/ 与 path.txt 都不存在：既让 electron-vite 报
-  // "Electron uninstall"，也会让 electronDistArgs() 静默退回 115MB 镜像下载。
-  // 打包前显式补齐（幂等；已就绪时零网络），保住「用本地 dist 打包」这条快路径。
-  await run('Electron 运行时补齐', 'scripts/ensure-electron.mjs', []);
-  // 移动端静态页面（产物 relay-server/mobile）必须与源码同步：mobile/dist 未跟踪、
-  // 本脚本原先也不构建它，改了 mobile/src 不重跑就会静默打出旧手机端。
-  if (PROFILE !== 'desktop-only') {
-    await ensureMobileDist();
-  } else {
-    console.log('\n[dist] Desktop-only profile: skipping mobile build');
+  const PROFILE = resolveProfile(process.argv.slice(2));
+  TARGET = parsed.target;
+  SKIP_CHECKS = parsed.skipChecks;
+  SKIP_LOCK_GATE = parsed.skipLockGate;
+  FULL_TEST = parsed.fullTest;
+  RELEASE_ENTRY = parsed.releaseEntry;
+
+  /** pack:dir 告警档失败段：前置检查后打印一次，产物完成后再打印一次（防被构建日志冲掉）。 */
+  let advisoryFailures = [];
+  try {
+    console.log(`\n[dist] 目标平台：${TARGET.label}（配置 ${TARGET.configFile}，产物目录 ${TARGET.appOutDirName}）`);
+    // 占用闸口第一道：排在**所有耗时前置检查之前** —— 本仓常态就是「应用正从产物目录运行」，
+    // 而探测只要毫秒级；放最后等于让用户先等几分钟（typecheck + 构建 + 移动端构建）才被告知
+    // 「请先关掉程序」。
+    if (SKIP_LOCK_GATE) {
+      console.warn(
+        '\n[dist] !! 已跳过输出目录占用闸口（--skip-lock-gate / DIST_SKIP_LOCK_GATE=1）：' +
+          '占用状态下打包可能留下「被掏空但没重建」的残骸',
+      );
+    } else {
+      assertOutputDirFree(ROOT, TARGET);
+    }
+    if (parsed.check) {
+      console.log(`[dist] 占用探测通过（${TARGET.label}，目录 ${appOutDirFrom(ROOT, TARGET)}）`);
+      return;
+    }
+    if (SKIP_CHECKS) {
+      console.warn('\n[dist] !! 已跳过打包前检查（--skip-checks / DIST_SKIP_CHECKS=1）：产物未经类型与测试验证');
+    } else {
+      if (RELEASE_ENTRY) {
+        await runNpmScript('打包前类型检查（含静态守卫，全部阻断）', 'typecheck');
+      } else {
+        advisoryFailures = await packDirTypecheck();
+        reportAdvisoryFailures(advisoryFailures);
+      }
+      // 通用档：测试基建自检（秒级）。历史事故：Composer.goalRounds 用例全绿但
+      // unhandled error 把退出码打成 1，让 pack:dir 每次必挂且极难定位。
+      await run('打包前测试基建自检', VITEST_BIN, ['run', 'test/packGate.smoke.test.ts']);
+      if (needsFullTest()) {
+        await runNpmScript('打包前全量测试', 'test');
+      } else {
+        console.log('\n[dist] 已跳过全量测试（pack:dir 是开发自测产物）；要跑请加 --full-test');
+      }
+    }
+
+    await run('electron-vite build', ELECTRON_VITE_BIN, ['build']);
+    // Electron 42+ 取消了 electron 包的 postinstall（改为首次运行 bin 时惰性下载），
+    // 故 `npm install` 后 dist/ 与 path.txt 都不存在：既让 electron-vite 报
+    // "Electron uninstall"，也会让 electronDistArgs() 静默退回 115MB 镜像下载。
+    // 打包前显式补齐（幂等；已就绪时零网络），保住「用本地 dist 打包」这条快路径。
+    await run('Electron 运行时补齐', 'scripts/ensure-electron.mjs', []);
+    // 移动端静态页面（产物 relay-server/mobile）必须与源码同步：mobile/dist 未跟踪、
+    // 本脚本原先也不构建它，改了 mobile/src 不重跑就会静默打出旧手机端。
+    if (PROFILE !== 'desktop-only') {
+      await ensureMobileDist();
+    } else {
+      console.log('\n[dist] Desktop-only profile: skipping mobile build');
+    }
+    // computer-sidecar 预编译（带元数据、全用户同哈希防杀软误报）。**编译失败即阻断**：
+    // 只有「系统找不到 csc.exe」（非 Windows 构建机）才是 exit 0 放行、留给用户机运行时编译。
+    await run('computer-sidecar prebuild', 'scripts/build-sidecar.mjs', []);
+    if (PROFILE !== 'desktop-only') {
+      await ensureRelayDeps();
+    } else {
+      console.log('[dist] Desktop-only profile: skipping relay deps');
+    }
+    // 破坏性步骤（electron-builder 会先 emptyDir 掏空 appOutDir）之前的**最后一道**前置闸口：
+    // 上面几步耗时几分钟，用户完全可能在这期间把应用启动起来 —— 故再探一次（探测毫秒级，重复
+    // 调用无副作用），绝不带着占用开一次会掏空产物的打包。
+    if (!SKIP_LOCK_GATE) assertOutputDirFree(ROOT, TARGET);
+    await run('electron-builder', ELECTRON_BUILDER_BIN, [...configArgs(), ...electronDistArgs(), ...builderArgs()]);
+    // electron-builder 已清空并重建 appOutDir：把 exe 旁数据目录权威指针补回来
+    // （产物 zip/安装包在上一步已生成，不会带上本机专属指针）。仅 Windows 有这枚指针。
+    restoreDataPathPointer();
+    // 最后一道：确认产物不是被中断留下的半拷贝目录（缺运行时文件时阻断，别让它
+    // 冒充成功产物流出去）。
+    verifyArtifact();
+    console.log(formatDoneLine(advisoryFailures));
+    reportAdvisoryFailures(advisoryFailures);
+  } catch (error) {
+    console.error(`\n[dist] ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
   }
-  // computer-sidecar 预编译（带元数据、全用户同哈希防杀软误报）。**编译失败即阻断**：
-  // 只有「系统找不到 csc.exe」（非 Windows 构建机）才是 exit 0 放行、留给用户机运行时编译。
-  await run('computer-sidecar prebuild', 'scripts/build-sidecar.mjs', []);
-  if (PROFILE !== 'desktop-only') {
-    await ensureRelayDeps();
-  } else {
-    console.log('[dist] Desktop-only profile: skipping relay deps');
-  }
-  // 破坏性步骤（electron-builder 会先 emptyDir 掏空 appOutDir）之前的**最后一道**前置闸口：
-  // 上面几步耗时几分钟，用户完全可能在这期间把应用启动起来 —— 故再探一次（探测毫秒级，重复
-  // 调用无副作用），绝不带着占用开一次会掏空产物的打包。
-  if (!SKIP_LOCK_GATE) assertOutputDirFree(ROOT, TARGET);
-  await run('electron-builder', ELECTRON_BUILDER_BIN, [...configArgs(), ...electronDistArgs(), ...builderArgs()]);
-  // electron-builder 已清空并重建 appOutDir：把 exe 旁数据目录权威指针补回来
-  // （产物 zip/安装包在上一步已生成，不会带上本机专属指针）。仅 Windows 有这枚指针。
-  restoreDataPathPointer();
-  // 最后一道：确认产物不是被中断留下的半拷贝目录（缺运行时文件时阻断，别让它
-  // 冒充成功产物流出去）。
-  verifyArtifact();
-  console.log('\n[dist] done');
-  reportAdvisoryFailures(advisoryFailures);
-} catch (error) {
-  console.error(`\n[dist] ${error instanceof Error ? error.message : String(error)}`);
-  process.exitCode = 1;
+}
+
+if (isDirectExecution(import.meta.url)) {
+  void main();
 }

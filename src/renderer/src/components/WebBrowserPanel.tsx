@@ -102,6 +102,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const webShortcut = useChatStore((s) => s.webShortcut);
   const removeWebAnnotation = useChatStore((s) => s.removeWebAnnotation);
   const updateWebAnnotation = useChatStore((s) => s.updateWebAnnotation);
+  const syncWebAnnotations = useChatStore((s) => s.syncWebAnnotations);
   const sendWebAnnotations = useChatStore((s) => s.sendWebAnnotations);
   const dockFocus = useChatStore((s) => s.dockFocus);
   const toggleDockFocus = useChatStore((s) => s.toggleDockFocus);
@@ -157,6 +158,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     });
   }, []);
   const [editingAnn, setEditingAnn] = useState<string | null>(null);
+  const [editingAnnDraft, setEditingAnnDraft] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
   /** 底部下载抽屉（插在占位 div 之下，页面可见性不中断）。 */
   const [downloadOpen, setDownloadOpen] = useState(false);
@@ -231,6 +233,18 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
       });
     return () => { alive = false; };
   }, [sessionId, hasView, activeTabId, view?.recording?.active, recSyncNonce]);
+  // 切会话 / 面板挂载时用主进程权威批注清单拉齐（弹出态收集的批注回嵌/重开即见）。
+  useEffect(() => {
+    if (!hasView || typeof window.cyberslots?.webAnnotationsSnapshot !== 'function') return;
+    let alive = true;
+    void window.cyberslots
+      .webAnnotationsSnapshot(sessionId)
+      .then((items) => {
+        if (alive && Array.isArray(items)) syncWebAnnotations(sessionId, items);
+      })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [sessionId, hasView, syncWebAnnotations]);
   // 崩溃/卡死/加载错误/证书错误 → HTML 占位顶替（此时 view 已归零隐藏）。
   const blocking = !!view && (
     view.status === 'crashed' || view.status === 'unresponsive' ||
@@ -688,9 +702,9 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           </div>
           {/* 右侧操作按钮组（幽灵图标按钮，圆角微交互） */}
           {canAnnotate && (
-            <Tip content={annotating ? t('webAnnotateOff') : t('webAnnotate')}>
+            <Tip content={anns.length > 0 ? `${annotating ? t('webAnnotateOff') : t('webAnnotate')} · ${t('webAnnCount', { n: anns.length })}` : annotating ? t('webAnnotateOff') : t('webAnnotate')}>
               <button
-                className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${annotating ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
+                className={`relative rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${annotating ? 'bg-accent/15 text-accent ring-1 ring-accent/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
                 disabled={!view?.annotateSupported}
                 onClick={() => {
                   // 录制中点批注 → 主进程先隐式停录：这是批注意图而非「录完交付」，
@@ -700,6 +714,11 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
                 }}
               >
                 <PenLine size={13} />
+                {anns.length > 0 && (
+                  <span className="absolute -right-1 -top-1 min-w-[14px] rounded-full bg-accent px-0.5 text-center text-[9px] leading-[14px] font-medium text-white">
+                    {anns.length > 99 ? '99+' : anns.length}
+                  </span>
+                )}
               </button>
             </Tip>
           )}
@@ -1249,24 +1268,42 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
                 {editingAnn === a.id ? (
                   <input
                     autoFocus
-                    value={a.instruction}
+                    value={editingAnnDraft}
                     className="w-full rounded border border-line bg-bg px-1.5 py-0.5 text-[12px] text-ink outline-none focus:border-accent"
-                    onChange={(e) => updateWebAnnotation(sessionId, a.id, e.target.value)}
-                    onBlur={() => setEditingAnn(null)}
-                    onKeyDown={(e) => { if (e.key === 'Enter' || e.key === 'Escape') setEditingAnn(null); }}
+                    onChange={(e) => setEditingAnnDraft(e.target.value)}
+                    onBlur={() => {
+                      const trimmed = editingAnnDraft.trim();
+                      setEditingAnn(null);
+                      if (trimmed && trimmed !== a.instruction) updateWebAnnotation(sessionId, a.id, trimmed);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        const trimmed = editingAnnDraft.trim();
+                        setEditingAnn(null);
+                        if (trimmed && trimmed !== a.instruction) updateWebAnnotation(sessionId, a.id, trimmed);
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setEditingAnn(null);
+                      }
+                    }}
                   />
                 ) : (
-                  <Tip content={a.selector} side="bottom">
+                  <Tip content={a.selector || t('webAnnRegion')} side="bottom">
                     <button
                       className="block w-full truncate text-left text-[12px] text-ink hover:text-accent"
-                      onClick={() => setEditingAnn(a.id)}
+                      onClick={() => {
+                        setEditingAnnDraft(a.instruction);
+                        setEditingAnn(a.id);
+                      }}
                     >
                       {a.instruction}
                     </button>
                   </Tip>
                 )}
                 <div className="truncate text-[10.5px] text-ink-faint">
-                  {a.selector}{a.frameStale ? ` · ${t('webAnnStale')}` : ''}
+                  {a.selector || t('webAnnRegion')}{a.frameStale ? ` · ${t('webAnnStale')}` : ''}
                 </div>
               </div>
               <Tip content={t('webAnnRemove')}>
@@ -1281,13 +1318,26 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           ))}
           <div className="sticky bottom-0 flex items-center justify-between gap-2 border-t border-line bg-bg-panel px-2.5 py-1.5">
             <span className="text-[11px] text-ink-faint">{t('webAnnCount', { n: anns.length })}</span>
-            <button
-              className="flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-white transition hover:opacity-90"
-              onClick={() => void sendWebAnnotations(sessionId)}
-            >
-              <Send size={11} />
-              {t('webAnnSend')}
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                className="rounded-md border border-line px-2 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                onClick={() => {
+                  syncWebAnnotations(sessionId, []);
+                  if (typeof window.cyberslots?.webAnnotationClear === 'function') {
+                    void window.cyberslots.webAnnotationClear(sessionId).catch(() => undefined);
+                  }
+                }}
+              >
+                {t('webAnnClear')}
+              </button>
+              <button
+                className="flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-white transition hover:opacity-90"
+                onClick={() => void sendWebAnnotations(sessionId)}
+              >
+                <Send size={11} />
+                {t('webAnnSend')}
+              </button>
+            </div>
           </div>
         </div>
       )}

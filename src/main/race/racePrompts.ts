@@ -197,6 +197,10 @@ export function judgePlanFixPrompt(plan: string, problems: string[]): string {
 export interface BuilderHandoffContext {
   /** 换人触发原因：运行中切换 / 前任异常失败 / 前任被手动停止。 */
   reason?: 'mid-turn' | 'failed' | 'stopped';
+  /** true = 前任改动已被干净回退到干净基线，禁止带入「保留前任半成品」交接措辞。 */
+  cleanRedo?: boolean;
+  /** 是否确实存在未回退的前任执行者会话（防止仅有 userNotes 时误注入脏交接措辞）。 */
+  hasPriorBuilder?: boolean;
   /** 前任执行者已在工作区产生的改动摘要。 */
   changesDigest?: string;
   /** 前任报错或停止摘要（若有）。 */
@@ -247,6 +251,34 @@ export function builderPrompt(finalPlan: string, handoff?: BuilderHandoffContext
       finalPlan,
     ].join('\n');
   }
+  if (handoff.cleanRedo) {
+    const lines = [
+      '你正在接手本场赛马的执行阶段（前任执行者产生的代码改动已被干净回退至基线；你没有前任执行者的对话上下文，请基于干净基线重新严格实施）。',
+      '请严格按照下面这份**最终方案**在当前工作区从基线完整实施改动。逐项完成，保持改动聚焦、可回滚。',
+      '你现在是实施阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工或只交方案；具体文件或目录的禁改要求仍须遵守。',
+      '完成后对照方案中的验收标准逐项自检：未满足的继续修复；确无法自动验证的（如需人工确认），在汇报中说明。',
+    ];
+    appendHandoffNotes(lines, { userNotes: handoff.userNotes });
+    lines.push('', '【最终方案】', finalPlan);
+    return lines.join('\n');
+  }
+  const hasDirtyHandoff = Boolean(
+    handoff.hasPriorBuilder ||
+      handoff.reason ||
+      handoff.changesDigest?.trim() ||
+      handoff.errorSummary?.trim() ||
+      handoff.lastProgress?.trim(),
+  );
+  if (!hasDirtyHandoff) {
+    const lines = [
+      '请严格按照下面这份**最终方案**在当前工作区实施改动。逐项完成，保持改动聚焦、可回滚。',
+      '你现在是实施阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工或只交方案；具体文件或目录的禁改要求仍须遵守。',
+      '完成后对照方案中的验收标准逐项自检：未满足的继续修复；确无法自动验证的（如需人工确认），在汇报中说明。',
+    ];
+    appendHandoffNotes(lines, { userNotes: handoff.userNotes });
+    lines.push('', '【最终方案】', finalPlan);
+    return lines.join('\n');
+  }
   const lines = [
     handoffReasonOpening('building', handoff.reason),
     '请先核对下方的【最终方案】、【当前工作区已有改动摘要】（如有）与实际代码现状，继续完成剩余实施并修正不完整或有偏差之处。',
@@ -296,6 +328,8 @@ export function auditPrompt(
 export interface RepairPromptContext {
   /** 新换上来的空白执行者尚未见过【最终方案】时传入，附带接手说明与完整方案。 */
   finalPlan?: string;
+  /** true = 前任改动已被干净回退到干净基线，禁止带入「保留前任半成品」交接措辞。 */
+  cleanRedo?: boolean;
   /** 新执行者接手时附带前任执行者已有改动摘要，帮助快速定位工作区现状。 */
   changesDigest?: string;
   /** 触发本轮修复的完整审计报告正文（供核对具体文件、代码片段与上下文）。 */
@@ -313,18 +347,27 @@ export interface RepairPromptContext {
  *  严禁只发审计问题条目让空白会话盲修。 */
 export function repairPrompt(issues: string[], context?: RepairPromptContext): string {
   const finalPlan = context?.finalPlan?.trim();
-  const changesDigest = context?.changesDigest?.trim();
+  const cleanRedo = Boolean(context?.cleanRedo);
+  const changesDigest = cleanRedo ? undefined : context?.changesDigest?.trim();
   const auditBody = context?.auditBody?.trim();
-  const lines: string[] = finalPlan
+  const lines: string[] = cleanRedo
     ? [
-        handoffReasonOpening('repairing', context?.handoff?.reason),
-        '请先对照下方的【最终方案】、【当前工作区已有改动摘要】（如有）和实际代码，对下列审计问题逐条表态：同意就修复，不同意就说明技术理由。',
-        '接手纪律：保留前任已正确落实的改动，不要无故推倒重做；只修复审计指出且你认同的问题（若前任遗漏了方案主体导致审计不通过，则按方案补齐）。',
+        '审计未通过；前任执行者产生的代码改动已被干净回退至基线（你没有前任执行者的对话上下文，当前工作区已回到干净基线）。',
+        finalPlan
+          ? '请先对照下方的【最终方案】、下列审计问题与基线代码，从干净基线重新严格实施并一并落实/表态所有审计问题：同意就落实修正，不同意就说明技术理由。'
+          : '请对照下列审计问题与当前基线代码逐条表态：同意就落实修正，不同意就说明技术理由。',
         '你现在是实施与修复阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工；具体文件或目录的禁改要求仍须遵守。',
       ]
-    : [
-        '审计未通过。请先对下列问题逐条表态：同意就修复，不同意就说明技术理由。',
-      ];
+    : finalPlan
+      ? [
+          handoffReasonOpening('repairing', context?.handoff?.reason),
+          '请先对照下方的【最终方案】、【当前工作区已有改动摘要】（如有）和实际代码，对下列审计问题逐条表态：同意就修复，不同意就说明技术理由。',
+          '接手纪律：保留前任已正确落实的改动，不要无故推倒重做；只修复审计指出且你认同的问题（若前任遗漏了方案主体导致审计不通过，则按方案补齐）。',
+          '你现在是实施与修复阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工；具体文件或目录的禁改要求仍须遵守。',
+        ]
+      : [
+          '审计未通过。请先对下列问题逐条表态：同意就修复，不同意就说明技术理由。',
+        ];
 
   lines.push(
     '',
@@ -337,7 +380,7 @@ export function repairPrompt(issues: string[], context?: RepairPromptContext): s
     ...issues.map((s, i) => `${i + 1}. ${s}`),
   );
 
-  appendHandoffNotes(lines, context?.handoff);
+  appendHandoffNotes(lines, cleanRedo ? { userNotes: context?.handoff?.userNotes } : context?.handoff);
   if (auditBody) {
     lines.push('', '【完整审计报告（供核对上下文与细节，仅针对上述待修复问题表态与修复）】', auditBody);
   }
@@ -726,16 +769,25 @@ export function preJudgePrompt(
 /**
  * 解析 AI 初审的 markdown 输出为结构化推荐结果。纯函数，可独立单测。
  *  - strategy：从全文查找 adoptX / preferX（不限于"## 推荐策略"节，容错）
+ *  - activeRacers：若提供，推荐字母必须在活跃未剔除选手集合内；否则视为幻觉/已剔除选手推荐并返回 null
  *  - summary：从"## 一句话结论"节提取首行
  *  - detail：原始 markdown 全文（弹窗展示用）
  *  解析失败（找不到合法策略）返回 null，由调用方降级为纯人工。
  */
-export function parsePreJudgeRecommendation(transcript: string): RacePreJudgeRecommendation | null {
+export function parsePreJudgeRecommendation(
+  transcript: string,
+  activeRacers?: readonly string[],
+): RacePreJudgeRecommendation | null {
   const text = transcript.trim();
   // 查找首个 adoptX / preferX（容错：不限制在标题节内）
   const m = /\b(adopt|prefer)([ABC])\b/i.exec(text);
   if (!m) return null;
-  const strategy = `${m[1]!.toLowerCase()}${m[2]!.toUpperCase()}` as RaceAdoptStrategy;
+  const letter = m[2]!.toUpperCase();
+  if (activeRacers) {
+    const allowed = new Set(activeRacers.map((r) => r.replace(/^racer/i, '').toUpperCase()));
+    if (!allowed.has(letter)) return null;
+  }
+  const strategy = `${m[1]!.toLowerCase()}${letter}` as RaceAdoptStrategy;
 
   // 提取"## 一句话结论"节的首行
   const summaryMatch = /##\s*一句话结论\s*\n+([^\n]+)/i.exec(text);

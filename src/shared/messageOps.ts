@@ -265,9 +265,14 @@ export function applyOpsTolerant(
  */
 export function messagesDigest(messages: UnifiedMessage[]): string {
   let chars = 0;
+  let metaCount = 0;
   for (const m of messages) {
     const t = (m as { text?: string }).text ?? (m as { message?: string }).message;
     if (typeof t === 'string') chars += t.length;
+    const sels = (m as { selections?: readonly unknown[] }).selections;
+    if (Array.isArray(sels)) metaCount += sels.length;
+    if ((m as { webDebugCard?: unknown }).webDebugCard) metaCount += 1;
   }
-  return `${messages.length}:${messages[messages.length - 1]?.id ?? ''}:${chars}`;
+  const base = `${messages.length}:${messages[messages.length - 1]?.id ?? ''}:${chars}`;
+  return metaCount > 0 ? `${base}:m${metaCount}` : base;
 }

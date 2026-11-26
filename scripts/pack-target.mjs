@@ -104,6 +104,12 @@ const PLATFORM_FLAGS = Object.freeze({
   '--darwin': 'darwin',
 });
 
+/** 所有可识别的平台旗标（含未登记扩展点，用于 dist.mjs 参数校验唯一真源）。 */
+export const PLATFORM_FLAG_LIST = Object.freeze(Object.keys(PLATFORM_FLAGS));
+
+/** 已支持的打包 profile 清单（单一真源）。 */
+export const VALID_PROFILES = Object.freeze(['full', 'desktop-only']);
+
 /**
  * Windows 专属产物目标旗标。Linux 配置（electron-builder-linux.yml）声明的是
  * AppImage / deb / tar.gz，`--linux --installer` 这类组合没有语义：builder 会按 Windows

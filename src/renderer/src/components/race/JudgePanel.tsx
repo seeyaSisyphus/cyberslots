@@ -12,11 +12,20 @@ import { BrandHero } from '../brand';
 
 import type { RaceAdoptStrategy, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
+import {
+  RACE_CONFIRM_ARMED_TIMEOUT_MS,
+  preJudgeModeAutoFinalizes,
+  preJudgeModeSpec,
+} from '@shared/raceSpec';
 import { resolveRaceSurfaceActions, type RaceViewModel } from '@shared/raceViewModel';
 import { sliceInheritedHistory } from '@shared/raceContext';
+import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
 import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
+import { showToast } from '../../store/toastStore';
+import { isRaceCwdConflictError } from '@shared/raceM3Ui';
+import { CwdWriteConflictStrip } from './RaceM3Controls';
 import { ENGINE_LABELS } from '../EngineIcon';
 import { useEngineModelLabel } from '../../hooks/useEngineCatalogs';
 import { CollapsibleGroup } from '../CollapsibleGroup';
@@ -36,10 +45,11 @@ const LETTER: Record<RacerRole, 'A' | 'B' | 'C'> = { racerA: 'A', racerB: 'B', r
 export default function JudgePanel({ race, readOnly = false }: { race: RaceViewModel; readOnly?: boolean }): JSX.Element {
   const t = useT();
   const revokeAdopt = useRaceStore((s) => s.revokeAdopt);
+  const stopRole = useRaceStore((s) => s.stopRole);
   const surface = resolveRaceSurfaceActions(race, { platform: 'desktop' });
   // 裁判回合可手动中止（中止后走错误横幅的「↻ 重试当前阶段」重跑）。
   const stopJudge = race.sessions.judge
-    ? (): void => void useChatStore.getState().cancelSession(race.sessions.judge!)
+    ? (): void => void stopRole('judge')
     : undefined;
   // 回看态（从电路回点裁判节点）：裁判环节已完成，最终方案只读展示，
   // 不提供采纳/批注/定稿等任何可变操作。
@@ -89,6 +99,15 @@ function AdoptStep({ race }: { race: RaceViewModel }): JSX.Element {
   const adopt = useRaceStore((s) => s.adopt);
   const openTune = useRaceStore((s) => s.openTune);
   const restartPlanning = useRaceStore((s) => s.restartPlanning);
+  const stopRole = useRaceStore((s) => s.stopRole);
+  const stoppingPreJudge = useRaceStore((s) => Boolean(s.stoppingRoles[`${race.id}:preJudge`]));
+  const surface = resolveRaceSurfaceActions(race, { platform: 'desktop' });
+  const restartConfirm = useArmedConfirm({
+    timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS,
+    confirmMode: surface.stageBody.restartPlanningConfirmMode,
+    resetKey: `${race.id}:${race.stage}:${race.finalPlanVersion}:${race.preJudgeReviewing}`,
+    onConfirm: () => restartPlanning(),
+  });
   const isPreJudging = race.preJudgeReviewing;
   const [strategy, setStrategy] = useState<RaceAdoptStrategy | null>(null);
   const [comment, setComment] = useState('');
@@ -151,7 +170,18 @@ function AdoptStep({ race }: { race: RaceViewModel }): JSX.Element {
         </div>
         {/* 初审评审中同样可调整角色（本环节可调集合 = 选手 + 裁判）：入口不能
             只活在决策/评审关口，否则这段分钟级等待期看起来「没有入口」。 */}
-        {!race.interrupted && <TuneEntryButton onClick={openTune} compact />}
+        <div className="flex flex-wrap items-center justify-center gap-2">
+          {!race.interrupted && <TuneEntryButton onClick={() => openTune()} compact />}
+          {surface.laneHeader.preJudge?.showStop && (
+            <RaceStopButton
+              title={t('raceStopPreJudgeTitle')}
+              idleLabel={t('raceCancel')}
+              busy={stoppingPreJudge}
+              resetKey={preJudgeSessionId ?? race.id}
+              onConfirm={() => void stopRole('preJudge')}
+            />
+          )}
+        </div>
       </div>
     );
   }
@@ -163,9 +193,14 @@ function AdoptStep({ race }: { race: RaceViewModel }): JSX.Element {
   ];
   const judge = race.roles.judge;
   // auto 模式下 banner 为只读（不可采纳/忽略，AI 已自动采纳）。
-  const isAutoMode = race.preJudgeMode === 'auto';
+  const isAutoMode = preJudgeModeAutoFinalizes(race.preJudgeMode);
   return (
     <div className="mx-auto min-h-0 w-full max-w-3xl overflow-y-auto rounded-2xl border border-line bg-bg-panel p-5">
+      {race.designateFallbackReason === 'eliminated' && (
+        <div className="mb-3 truncate rounded-xl bg-bg-input px-3 py-2 text-[12px] text-ink-soft">
+          {t('raceDesignateEliminatedFallback')}
+        </div>
+      )}
       <div className="mb-1 flex items-baseline gap-2 text-[14px] font-semibold">
         {t('raceAdoptTitle')}
         {judge && (
@@ -209,15 +244,19 @@ function AdoptStep({ race }: { race: RaceViewModel }): JSX.Element {
               手机端 RaceDecisionCard 打断即 null，双端须同构）。judging 等人工态
               interrupted=false，不影响健康态本入口。 */}
           {!race.interrupted && (
-            <TuneEntryButton onClick={openTune} variant="action" tipKey="raceTuneAllTitle" />
+            <TuneEntryButton onClick={() => openTune()} variant="action" tipKey="raceTuneAllTitle" />
           )}
-          <Tip content={t('raceRestartPlanningTitle')}>
-          <button
-            onClick={() => void restartPlanning()}
-            className="rounded-xl border border-line bg-bg-input px-3 py-2 text-[12px] text-ink-soft transition hover:border-warn hover:text-warn"
-          >
-            {t('raceRestartPlanning')}
-          </button>
+          <Tip content={restartConfirm.armed ? t('raceRestartPlanningArmedTitle') : t('raceRestartPlanningTitle')}>
+            <button
+              onClick={() => restartConfirm.trigger()}
+              className={`rounded-xl border px-3 py-2 text-[12px] transition ${
+                restartConfirm.armed
+                  ? 'border-err bg-err/10 font-medium text-err'
+                  : 'border-line bg-bg-input text-ink-soft hover:border-warn hover:text-warn'
+              }`}
+            >
+              {restartConfirm.armed ? t('raceRestartPlanningArmed') : t('raceRestartPlanning')}
+            </button>
           </Tip>
         </div>
         <button
@@ -418,6 +457,25 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceViewModel
   const openTune = useRaceStore((s) => s.openTune);
   const rerunJudge = useRaceStore((s) => s.rerunJudge);
   const [note, setNote] = useState('');
+  const [finalizeConflict, setFinalizeConflict] = useState(false);
+  const [finalizing, setFinalizing] = useState(false);
+
+  const submitFinalize = async (forceConcurrentWrite = false): Promise<void> => {
+    if (finalizing) return;
+    setFinalizing(true);
+    try {
+      await finalize(forceConcurrentWrite ? { forceConcurrentWrite: true } : undefined);
+      setFinalizeConflict(false);
+    } catch (err) {
+      if (isRaceCwdConflictError(err)) {
+        setFinalizeConflict(true);
+      } else {
+        showToast({ message: err instanceof Error ? err.message : String(err) });
+      }
+    } finally {
+      setFinalizing(false);
+    }
+  };
   // 提交批注（revise）后进入等待态，新版本号到达时解除；回合被中止/报错
   // （错误横幅出现）也要解除，否则永远卡在转圈态。重新出方案不走本地标记：
   // 旧方案在主进程即时作废（finalPlan 清空、版本进位），权威快照一到本组件
@@ -522,7 +580,15 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceViewModel
           <div className="mt-2 flex items-center gap-2">
             {/* 打断态让位给 RaceView 顶部打断横幅 ⚙（同 AdoptStep，避免双入口）。 */}
             {!race.interrupted && (
-              <TuneEntryButton onClick={openTune} variant="action" tipKey="raceTuneJudgeTitle" labelKey="raceTuneRoles" />
+              <TuneEntryButton onClick={() => openTune()} variant="action" tipKey="raceTuneJudgeTitle" labelKey="raceTuneRoles" />
+            )}
+            {stopJudge && race.roleViews.judge?.canStop && (
+              <RaceStopButton
+                title={t('raceStopJudgeTitle')}
+                idleLabel={t('raceCancel')}
+                resetKey={race.id}
+                onConfirm={stopJudge}
+              />
             )}
             <Tip content={t('raceRerunJudgeTitle')}>
             <button
@@ -545,12 +611,20 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceViewModel
               <PenLine size={13} /> {t('raceReviseBtn')}
             </button>
             <button
-              onClick={() => void finalize()}
-              className="flex items-center gap-1.5 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90"
+              disabled={finalizing}
+              onClick={() => void submitFinalize(false)}
+              className="flex items-center gap-1.5 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
             >
               <Check size={14} /> {t('raceFinalize')}
             </button>
           </div>
+          {finalizeConflict && (
+            <CwdWriteConflictStrip
+              busy={finalizing}
+              onWait={() => setFinalizeConflict(false)}
+              onProceed={() => void submitFinalize(true)}
+            />
+          )}
         </div>
       )}
     </div>
@@ -575,15 +649,16 @@ function Working({
   const openTune = useRaceStore((s) => s.openTune);
   const [zoomLane, setZoomLane] = useState(false);
   const sessionId = race.sessions.judge;
-  const cancelling = useChatStore((s) => (sessionId ? !!s.cancelling[sessionId] : false));
+  const cancelling = useRaceStore((s) => Boolean(s.stoppingRoles[`${race.id}:judge`]));
   const cfg = race.roles.judge;
   const subtitle = cfg
     ? `${ENGINE_LABELS[cfg.engine]} · ${modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel')}${cfg.effort ? ` · ${cfg.effort}` : ''}`
     : '';
   const strategyName = race.adoptStrategy ? adoptStrategyLabel(t, race.adoptStrategy) : '';
+  const pjSpec = preJudgeModeSpec(race.preJudgeMode);
   const badgeText = revising
     ? t('raceJudgeRevisingBadge')
-    : race.preJudgeMode === 'auto'
+    : pjSpec.hasPreJudgeRole && pjSpec.autoAdopts
       ? t('raceJudgeAutoAdoptedBadge', { strategy: strategyName })
       : t('raceStrategyLabel', { strategy: strategyName });
   const headerTag = (
@@ -612,7 +687,7 @@ function Working({
           {headerTag}
         </div>
         <div className="flex flex-wrap items-center justify-center gap-2">
-          {!race.interrupted && <TuneEntryButton onClick={openTune} compact />}
+          {!race.interrupted && <TuneEntryButton onClick={() => openTune()} compact />}
           {onRevoke && (
             <Tip content={t('raceRevokeWorkingTitle')}>
               <button
@@ -638,6 +713,7 @@ function Working({
     );
   }
 
+  const laneRunning = !race.interrupted || Boolean(race.roleViews.judge?.canStop);
   return (
     <>
       <RaceLane
@@ -646,14 +722,15 @@ function Working({
         subtitle={subtitle}
         sessionId={sessionId}
         tone="neutral"
-        running={!race.interrupted}
+        running={laneRunning}
         fill
         finished={false}
         headerTag={headerTag}
         headerExtra={headerExtra}
+        stopBusy={cancelling}
         onStop={onStop}
         stopTitle={t('raceStopJudgeTitle')}
-        onTune={race.interrupted ? undefined : openTune}
+        onTune={race.interrupted ? undefined : () => openTune()}
         onZoom={() => setZoomLane(true)}
       />
       {zoomLane && (
@@ -663,7 +740,7 @@ function Working({
           subtitle={subtitle}
           sessionId={sessionId}
           tone="neutral"
-          running={!race.interrupted}
+          running={laneRunning}
           finished={false}
           onClose={() => setZoomLane(false)}
         />

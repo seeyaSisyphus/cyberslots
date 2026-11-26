@@ -12,6 +12,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { makeTestRaceViewModel } from '@test/raceViewModelFixture';
+
 // jsdom 缺失 API stub
 
 
@@ -103,6 +105,47 @@ describe('SessionPage archived view', () => {
     });
 
     expect(callMock).toHaveBeenCalledWith('session.setArchived', { sessionId: 'a-1', archived: false });
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('归档会话存在未交付待处理宿主赛马时，删除确认框追加 1 行 text-warn 警告', async () => {
+    const unresolvedRaceVm = makeTestRaceViewModel(
+      {
+        id: 'race-arch-host-1',
+        parentSessionId: 'a-1',
+        prompt: '归档宿主的未交付赛马',
+        stage: 'done',
+        outcome: 'undelivered',
+        delivered: false,
+        roles: { racerA: { engine: 'codex' }, racerB: { engine: 'kimi' } },
+        sessions: { racerA: 'sa', racerB: 'sb' },
+        createdAt: 1000,
+        updatedAt: 2000,
+      },
+      { outcomeKind: 'undelivered', needsAttention: true },
+    );
+    useRemoteStore.setState({
+      raceViewModels: { [unresolvedRaceVm.id]: unresolvedRaceVm },
+    });
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<SessionPage sessionId="a-1" archivedView />);
+    });
+
+    const delButtons = Array.from(container.querySelectorAll('button')).filter((b) => b.textContent?.includes('删除'));
+    expect(delButtons.length).toBeGreaterThan(0);
+    await act(async () => {
+      delButtons[delButtons.length - 1]!.click();
+    });
+
+    const warn = container.querySelector('.text-warn');
+    expect(warn?.textContent).toContain('该对话有 1 场未交付待处理赛马，删除将一并移除');
+
     await act(async () => {
       root.unmount();
     });

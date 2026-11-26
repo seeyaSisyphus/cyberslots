@@ -983,9 +983,24 @@ export class KimiKapAdapter
       this.finalizeQuestionsOnTurnEnd(promptStopReason, localTurn);
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
-      if (!this.disposed && !this.active && !this.bgTurn && this.compactTurn === undefined && !this.terminatedByEngine) {
-        this.kernel.setStatus('idle');
-      }
+      this.emitIdleIfTurnOwnsSession(localTurn);
+    }
+  }
+
+  /**
+   * 仅当本回合仍是最新回合（没有 steer 续跑或自发回合接手收尾职责）时才兜底切 idle；
+   * 若续跑回合已在 kapEventStream 收尾并发出 idle，旧 prompt/skill 的 finally 不得重复补发。
+   */
+  private emitIdleIfTurnOwnsSession(localTurn: number): void {
+    if (
+      !this.disposed &&
+      !this.active &&
+      !this.bgTurn &&
+      this.turnId === localTurn &&
+      this.compactTurn === undefined &&
+      !this.terminatedByEngine
+    ) {
+      this.kernel.setStatus('idle');
     }
   }
 
@@ -1400,9 +1415,7 @@ export class KimiKapAdapter
       this.finalizeQuestionsOnTurnEnd(skillStopReason, localTurn);
       // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
       this.cancelSubagentCoalescers();
-      if (!this.disposed && !this.bgTurn && this.compactTurn === undefined && !this.terminatedByEngine) {
-        this.kernel.setStatus('idle');
-      }
+      this.emitIdleIfTurnOwnsSession(localTurn);
     }
   }
 

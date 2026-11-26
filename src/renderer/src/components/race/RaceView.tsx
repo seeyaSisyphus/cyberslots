@@ -4,7 +4,7 @@
  * 收敛后角色会话仍是普通 session，可在侧栏继续使用（毕业机制）。
  */
 
-import { ArrowLeft, ArrowUpRight, CircleAlert, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, CircleAlert, CopyPlus, ListChecks, Maximize2, MessageCircle, OctagonX, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useCallback, useEffect, useState } from 'react';
 
@@ -14,7 +14,9 @@ import { RaceHorse } from '../RaceHorse';
 import type { EngineId } from '@shared/types';
 import type { RaceStage, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
+import { RACE_CONFIRM_ARMED_TIMEOUT_MS } from '@shared/raceSpec';
 import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
+import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
 import {
   raceDisplayStatusKey,
   raceRoleKey,
@@ -36,7 +38,9 @@ import ArtifactsPreview from './ArtifactsPreview';
 import JudgePanel from './JudgePanel';
 import RaceCircuit from './RaceCircuit';
 import RaceLane from './RaceLane';
+import { ReopenActionBar } from './RaceM3Controls';
 import RaceSteerRail from './RaceSteerRail';
+import { buildRaceCloneSource, hasActiveHostRace } from '@shared/raceM3Ui';
 import {
   raceErrorDismissSignature,
   resolveRaceSurfaceActions,
@@ -106,9 +110,11 @@ function StageToast({ raceId }: { raceId: string }): JSX.Element | null {
 export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   const t = useT();
   const race = useRaceStore((s) => s.races[raceId]);
+  const allRaces = useRaceStore((s) => s.races);
   const hasRacerC = Boolean(race?.roles?.racerC);
   const dismissedSig = useRaceStore((s) => s.errorDismissed[raceId]);
   const closeRace = useRaceStore((s) => s.closeRace);
+  const openSetup = useRaceStore((s) => s.openSetup);
   const selectSession = useChatStore((s) => s.selectSession);
   const cancelRace = useRaceStore((s) => s.cancelRace);
   const cancellingRace = useRaceStore((s) => !!s.cancelling[raceId]);
@@ -116,6 +122,16 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   const openTune = useRaceStore((s) => s.openTune);
   const openTuneOverall = useRaceStore((s) => s.openTuneOverall);
   const dismissError = useRaceStore((s) => s.dismissError);
+  const errorDismissed = race ? Boolean(dismissedSig && dismissedSig === raceErrorDismissSignature(race)) : false;
+  const surface = race ? resolveRaceSurfaceActions(race, { platform: 'desktop', errorDismissed }) : undefined;
+  const abortConfirm = useArmedConfirm({
+    timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS,
+    confirmMode: surface?.stageBody.abortConfirmMode,
+    resetKey: race ? `${race.id}:${race.stage}` : raceId,
+    disabled: !surface?.topbar.canStopRace,
+    busy: cancellingRace,
+    onConfirm: () => cancelRace(),
+  });
   // 摘录回看（只读）：本场发令时确认过的用户要求，赛后仍可复现前提。
   const [seedOpen, setSeedOpen] = useState(false);
 
@@ -168,7 +184,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
     if (race && race.stage !== 'planning' && race.stage !== 'rebuttal') setZoomRacer(null);
   }, [race, race?.stage]);
 
-  if (!race) {
+  if (!race || !surface) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 text-[13px] text-ink-faint">
         <BrandHero size={56} />
@@ -179,8 +195,6 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
 
   const stage = race.stage;
   const contextSeed = race.bodies?.contextSeed;
-  const errorDismissed = Boolean(dismissedSig && dismissedSig === raceErrorDismissSignature(race));
-  const surface = resolveRaceSurfaceActions(race, { platform: 'desktop', errorDismissed });
   // 回看目标阶段与「是否在看回环支线」：回环无独立节点，故用单独一位表达，
   // 否则「看第 1 轮修复」会被电路当成「看执行节点」（两者 stage 同为 building）。
   const shown = view?.stage ?? stage;
@@ -238,6 +252,28 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
         {/* 整场总控（契约 350 全局档）：全角色一次可调，允许提前配置后续环节；
             与手机端顶栏同位置（中止左侧）。环节内快捷入口（角色卡 ⚙ / 泳道头 /
             停摆横幅）保留，二者不重复：总控是全集，快捷入口是聚焦单个角色。 */}
+        {stage === 'done' && (() => {
+          const hostBusy = hasActiveHostRace(Object.values(allRaces), race.parentSessionId, race.id);
+          return (
+            <Tip content={hostBusy ? t('raceHostActiveNoNewTip') : t('raceCloneConfigTip')} side="bottom">
+              <button
+                type="button"
+                disabled={hostBusy}
+                onClick={() => {
+                  if (hostBusy) return;
+                  if (race.parentSessionId && useChatStore.getState().sessions.some((s) => s.id === race.parentSessionId)) {
+                    selectSession(race.parentSessionId, { restoreRace: false });
+                  }
+                  openSetup(buildRaceCloneSource(race));
+                }}
+                className="flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-line bg-bg-input px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <CopyPlus size={12} />
+                <span>{t('raceCloneReuseAction')}</span>
+              </button>
+            </Tip>
+          );
+        })()}
         {surface.topbar.canTuneOverall && (
           <Tip content={t('raceTuneGlobalTitle')} side="bottom">
             <button
@@ -251,13 +287,27 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
           </Tip>
         )}
         {surface.topbar.canStopRace && (
-          <Tip content={cancellingRace ? t('stopping') : t('raceCancelTitle')} side="bottom">
+          <Tip
+            content={
+              cancellingRace
+                ? t('stopping')
+                : abortConfirm.armed
+                  ? t('raceCancelArmedTitle')
+                  : t('raceCancelTitle')
+            }
+            side="bottom"
+          >
             <button
               disabled={cancellingRace}
-              onClick={() => void cancelRace()}
-              className="flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+              onClick={() => abortConfirm.trigger()}
+              className={`flex items-center gap-1 rounded-lg border px-2 py-1 text-[12px] transition disabled:opacity-40 ${
+                abortConfirm.armed
+                  ? 'border-err bg-err/10 font-medium text-err'
+                  : 'border-transparent text-ink-faint hover:bg-bg-hover hover:text-err'
+              }`}
             >
-              {cancellingRace ? <BrandSpinner size={12} color="var(--accent)" /> : <OctagonX size={13} />} {t('raceCancel')}
+              {cancellingRace ? <BrandSpinner size={12} color="var(--accent)" /> : <OctagonX size={13} />}{' '}
+              {abortConfirm.armed ? t('raceCancelArmed') : t('raceCancel')}
             </button>
           </Tip>
         )}
@@ -315,7 +365,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
             })}
           </span>
           {surface.banner.showTuneStage && (
-            <TuneEntryButton onClick={openTune} variant="banner" tipKey="raceTuneRacersTitle" />
+            <TuneEntryButton onClick={() => openTune()} variant="banner" tipKey="raceTuneRacersTitle" />
           )}
           <button
             onClick={() => void resumeRace()}
@@ -344,7 +394,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
                 </Tip>
               )}
               {surface.banner.showTuneStage && (
-                <TuneEntryButton onClick={openTune} variant="banner" tipKey="raceTuneRacersTitle" />
+                <TuneEntryButton onClick={() => openTune()} variant="banner" tipKey="raceTuneRacersTitle" />
               )}
               <button
                 onClick={() => void resumeRace()}
@@ -436,6 +486,8 @@ function DualLanes({
   const modelLabel = useEngineModelLabel();
   const retryRacer = useRaceStore((s) => s.retryRacer);
   const eliminateRacer = useRaceStore((s) => s.eliminateRacer);
+  const stopRole = useRaceStore((s) => s.stopRole);
+  const stoppingRoles = useRaceStore((s) => s.stoppingRoles);
   const openTune = useRaceStore((s) => s.openTune);
   const surface = resolveRaceSurfaceActions(race, { platform: 'desktop' });
   const racers = RACER_ROLES.filter((r) => !!race.roles[r] && !race.eliminated.includes(r));
@@ -453,6 +505,8 @@ function DualLanes({
         {racers.map((r) => {
         const id = race.sessions[r];
         const actions = surface.laneHeader[r];
+        const roleView = race.roleViews[r];
+        const terminalState = race.stage === 'done' ? roleView?.terminalRoleState : undefined;
         return (
           <div key={r} className={`flex min-w-0 flex-1 ${fill ? 'min-h-0' : ''}`}>
             <RaceLane
@@ -464,11 +518,16 @@ function DualLanes({
               running={running}
               fill={fill}
               finished={finishedOf(r)}
-              onStop={id ? () => void useChatStore.getState().cancelSession(id) : undefined}
+              terminalState={terminalState}
+              stopBusy={Boolean(stoppingRoles[`${race.id}:${r}`])}
+              onStop={id ? () => void stopRole(r) : undefined}
               onRetry={() => void retryRacer(r)}
               onEliminate={actions?.showEliminate ? () => void eliminateRacer(r) : undefined}
-              onTune={actions?.showTune ? openTune : undefined}
-              onZoom={() => onZoomRole(r)}
+              eliminateDesignatedTarget={Boolean(roleView?.isDesignatedTarget)}
+              eliminateConfirmMode={surface.stageBody.eliminateConfirmMode}
+              eliminateResetKey={`${race.id}:${r}`}
+              onTune={actions?.showTune ? () => openTune(r) : undefined}
+              onZoom={terminalState === 'skipped' ? undefined : () => onZoomRole(r)}
             />
             {zoomRole === r && (
               <LaneZoom
@@ -479,6 +538,7 @@ function DualLanes({
                 tone={toneOf(r)}
                 running={running}
                 finished={finishedOf(r)}
+                terminalState={terminalState}
                 onClose={() => onZoomRole(null)}
               />
             )}
@@ -685,20 +745,38 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
   const t = useT();
   const modelLabel = useEngineModelLabel();
   const overrideAudit = useRaceStore((s) => s.overrideAudit);
+  const stopRole = useRaceStore((s) => s.stopRole);
   const openTune = useRaceStore((s) => s.openTune);
   const [zoomed, setZoomed] = useState(false);
   // 现场实时泳道的放大弹层（LaneZoom）。与报告 ArtifactZoom 分开
   // 两份状态：两者渲染分支互斥（现场泳道 vs 已出报告），但同一卡片内并存。
   const [zoomedLane, setZoomedLane] = useState(false);
+  const interventionFocus = useRaceStore((s) => s.interventionFocus);
   // 审计卡头 💬 追加指令按钮的展开态（泳道 hideHeader，按钮挂卡头；输入框仍在泳道内嵌）。
   const [auditorSteeringOpen, setAuditorSteeringOpen] = useState(false);
   const audit = race.audit;
   const auditBody = race.bodies?.auditBody;
   const surface = resolveRaceSurfaceActions(race, { platform: 'desktop' });
   const overrideAllowed = surface.stageBody.canOverrideAudit;
+  const reopenAllowed = surface.stageBody.canReopen;
+  const auditorFocusNonce =
+    interventionFocus?.raceId === race.id && interventionFocus.role === 'auditor' ? interventionFocus.nonce : 0;
+  useEffect(() => {
+    if (auditorFocusNonce > 0 && surface.laneHeader.auditor?.showSteer) {
+      setAuditorSteeringOpen(true);
+    }
+  }, [auditorFocusNonce, surface.laneHeader.auditor?.showSteer]);
+  const overrideConfirm = useArmedConfirm({
+    timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS,
+    confirmMode: surface.stageBody.overrideConfirmMode,
+    resetKey: `${race.id}:${race.stage}:${race.repairRound}:${Boolean(audit?.passed)}`,
+    disabled: !overrideAllowed || review || !audit || audit.passed || race.delivered,
+    onConfirm: () => overrideAudit(),
+  });
 
   const auditorSessionId = race.sessions.auditor;
   const auditorRoleView = race.roleViews.auditor;
+  const auditorTerminalState = !review && race.stage === 'done' ? auditorRoleView?.terminalRoleState : undefined;
   const auditorActions = surface.laneHeader.auditor;
   // 稳定身份：赛马流每拍重渲染，内联箭头会让 RaceLane 每次拿到新回调（钩子/记忆化
   // 依赖它的实现会跟着每拍失效）。依赖只取原子量，身份跨流式更新不变。
@@ -718,18 +796,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
   const auditorPendingSteers = review ? undefined : auditorRoleView?.pendingSteers;
   const auditorSteerCount = auditorPendingSteers?.length ?? 0;
   const auditorSteerReturned = Boolean(auditorPendingSteers?.some((s) => s.status === 'returned'));
-  const auditorCancelling = useChatStore((s) => (auditorSessionId ? !!s.cancelling[auditorSessionId] : false));
-  const auditorStatus = auditorRoleView?.status;
-  // 最近一次收笔原因（选择器只返回字符串：流式期间每拍同值，不触发重渲染）。
-  const auditorLastStop = useChatStore((s) => {
-    const msgs = auditorSessionId ? s.ui[auditorSessionId]?.messages : undefined;
-    if (!msgs) return undefined;
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i];
-      if (m?.kind === 'turn_end') return m.stopReason;
-    }
-    return undefined;
-  });
+  const auditorCancelling = useRaceStore((s) => Boolean(s.stoppingRoles[`${race.id}:auditor`]));
   const auditorPreparing =
     !review && !race.interrupted && race.stage === 'auditing' && Boolean(race.roleViews.auditor?.preparing);
   const auditorRunning =
@@ -737,29 +804,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
     race.stage === 'auditing' &&
     !!auditorSessionId &&
     (auditorRoleView?.memberStatus === 'running' || Boolean(auditorRoleView?.backgroundPending));
-  // 收笔宽限（与 RaceLane 同策略）：回合正常收笔（status→idle）与阶段事件
-  // （race.audit / 自动重审 / stage 翻转）是两条 IPC 链路，前者先到会闪一帧「已停止」。
-  // 用户 ■ 中止（stopReason=cancelled）不进宽限，立即如实显示已停止。
-  const auditorSettling =
-    !review &&
-    !auditorPreparing &&
-    !race.interrupted &&
-    race.stage === 'auditing' &&
-    !!auditorSessionId &&
-    !auditorRunning &&
-    auditorStatus === 'idle' &&
-    auditorLastStop !== 'cancelled';
-  const [auditorGraceBusy, setAuditorGraceBusy] = useState(false);
-  useEffect(() => {
-    if (!auditorSettling) {
-      setAuditorGraceBusy(false);
-      return;
-    }
-    setAuditorGraceBusy(true);
-    const timer = window.setTimeout(() => setAuditorGraceBusy(false), 2000);
-    return () => window.clearTimeout(timer);
-  }, [auditorSettling]);
-  const auditorBusy = auditorRunning || auditorGraceBusy;
+  const auditorBusy = auditorRunning;
   // 停摆/收笔即收起追加指令输入框：渲染期同步本地展开态（不放进 effect —— 反向调
   // 子层/父层回调都不合适，且 RaceLane 侧已按其自身 busy 收口）。不重置的话，卡头
   // 💬 在停摆前开到一半的输入框会在下次运行（如重试当前阶段）自动弹开。
@@ -863,6 +908,17 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
               )}
             </span>
           )}
+          {!review && race.stage === 'done' && !audit && auditorTerminalState && (
+            <span className={auditorTerminalState === 'stopped' ? 'font-medium text-warn' : 'text-ink-faint'}>
+              {t(
+                auditorTerminalState === 'stopped'
+                  ? 'raceTerminalStopped'
+                  : auditorTerminalState === 'skipped'
+                    ? 'raceTerminalSkipped'
+                    : 'raceTerminalFinished',
+              )}
+            </span>
+          )}
           {/* 按钮顺序统一：辅助/配置（追加指令、调整角色）在前，启停控制（停止/重试）居后，放大视图收口最右。
               审计进行中 💬 人工补充指令入口（打断态下严禁开放 steer 入口，契约 422）。 */}
           {!review && race.stage === 'auditing' && auditorBusy && auditorActions?.showSteer && (
@@ -892,14 +948,14 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
               按新配置重跑审计 —— 审计员卡住/跑偏时不必等报错横幅。打断态由页面级
               横幅独占入口（契约 352），此处让位。 */}
           {!review && auditorActions?.showTune && (
-            <TuneEntryButton onClick={openTune} variant="icon" />
+            <TuneEntryButton onClick={() => openTune('auditor')} variant="icon" />
           )}
           {!review && race.stage === 'auditing' && auditorBusy && auditorSessionId && (
             <RaceStopButton
               title={t('raceStopAuditorTitle')}
               busy={auditorCancelling}
               resetKey={auditorSessionId}
-              onConfirm={() => void useChatStore.getState().cancelSession(auditorSessionId)}
+              onConfirm={() => void stopRole('auditor')}
             />
           )}
           {!review && race.stage === 'auditing' && !auditorBusy && auditorStopped && (
@@ -995,19 +1051,36 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
           onDismiss={dismissAuditorSteering}
         />
       )}
-      {!review && audit && !audit.passed && !race.delivered && (
-        <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2 border-t border-line pt-3">
-          <Tip content={t('raceOverrideAuditTitle')}>
+      {!review && ((audit && !audit.passed && !race.delivered) || reopenAllowed) && (() => {
+        const overrideBtn = audit && !audit.passed && !race.delivered ? (
+          <Tip content={overrideConfirm.armed ? t('raceOverrideAuditArmedTitle') : t('raceOverrideAuditTitle')}>
             <button
               disabled={!overrideAllowed}
-              onClick={() => void overrideAudit()}
-              className="shrink-0 rounded-lg bg-accent px-3 py-1 text-[12px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
+              onClick={() => overrideConfirm.trigger()}
+              className={`shrink-0 rounded-lg px-3 py-1 text-[12px] font-semibold transition disabled:opacity-40 ${
+                overrideConfirm.armed
+                  ? 'border border-err bg-err/10 text-err'
+                  : 'bg-accent text-white hover:opacity-90'
+              }`}
             >
-              {t('raceOverrideAudit')}
+              {overrideConfirm.armed ? t('raceOverrideAuditArmed') : t('raceOverrideAudit')}
             </button>
           </Tip>
-        </div>
-      )}
+        ) : null;
+        return (
+          <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2 border-t border-line pt-3">
+            {reopenAllowed ? (
+              <ReopenActionBar
+                raceId={race.id}
+                onSwapBuilder={(rounds) => openTune('builder', { reopenRounds: rounds })}
+                trailing={overrideBtn}
+              />
+            ) : (
+              overrideBtn
+            )}
+          </div>
+        );
+      })()}
       {zoomed && audit && (
         <ArtifactZoom
           title={t('raceStageAuditing')}
@@ -1043,11 +1116,23 @@ export function AuditCard({ race, review = false, layout }: { race: RaceViewMode
 export function BuilderSection({ race, review = false, hideAudit = false }: { race: RaceViewModel; review?: boolean; hideAudit?: boolean }): JSX.Element {
   const t = useT();
   const modelLabel = useEngineModelLabel();
+  const stopRole = useRaceStore((s) => s.stopRole);
+  const builderStopping = useRaceStore((s) => Boolean(s.stoppingRoles[`${race.id}:builder`]));
   const openTune = useRaceStore((s) => s.openTune);
+  const interventionFocus = useRaceStore((s) => s.interventionFocus);
+  const [builderSteeringOpen, setBuilderSteeringOpen] = useState(false);
   const [zoomed, setZoomed] = useState(false);
   const surface = resolveRaceSurfaceActions(race, { platform: 'desktop' });
   const builderActions = surface.laneHeader.builder;
+  const builderFocusNonce =
+    interventionFocus?.raceId === race.id && interventionFocus.role === 'builder' ? interventionFocus.nonce : 0;
+  useEffect(() => {
+    if (builderFocusNonce > 0 && builderActions?.showSteer) {
+      setBuilderSteeringOpen(true);
+    }
+  }, [builderFocusNonce, builderActions?.showSteer]);
   const building = !review && (race.stage === 'building' || race.stage === 'repairing');
+  const builderTerminalState = race.stage === 'done' && !review ? race.roleViews.builder?.terminalRoleState : undefined;
   const builderSessionId = race.sessions.builder;
   // 稳定身份：赛马流每拍重渲染，内联箭头会让 RaceLane 每次拿到新回调（同 AuditCard）。
   const sendBuilderSteering = useCallback(
@@ -1109,17 +1194,19 @@ export function BuilderSection({ race, review = false, hideAudit = false }: { ra
       tone="neutral"
       running={building}
       finished={builderFinished}
+      terminalState={builderTerminalState}
       runningLabel={builderRunningLabel}
       finishedLabel={builderFinishedLabel}
       fill
       headerExtra={openBuilderHeaderBtn}
-      onStop={
-        race.sessions.builder ? () => void useChatStore.getState().cancelSession(race.sessions.builder!) : undefined
-      }
+      stopBusy={builderStopping}
+      onStop={race.sessions.builder ? () => void stopRole('builder') : undefined}
       stopTitle={t('raceStopBuilderTitle')}
-      onTune={showTune ? openTune : undefined}
-      onZoom={() => setZoomed(true)}
+      onTune={showTune ? () => openTune('builder') : undefined}
+      onZoom={builderTerminalState === 'skipped' ? undefined : () => setZoomed(true)}
       sendSteering={!review && builderActions?.showSteer ? sendBuilderSteering : undefined}
+      steeringOpen={builderSteeringOpen}
+      onSteeringOpenChange={setBuilderSteeringOpen}
       steerNative={race.roleViews.builder?.steerNative}
       pendingSteers={review ? undefined : race.roleViews.builder?.pendingSteers}
       onCancelSteering={cancelBuilderSteering}
@@ -1134,6 +1221,7 @@ export function BuilderSection({ race, review = false, hideAudit = false }: { ra
       sessionId={race.sessions.builder}
       running={building}
       finished={builderFinished}
+      terminalState={builderTerminalState}
       runningLabel={builderRunningLabel}
       finishedLabel={builderFinishedLabel}
       onClose={() => setZoomed(false)}

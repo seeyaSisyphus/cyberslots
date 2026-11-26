@@ -44,6 +44,17 @@ export const ANNOTATION_LAYER_SRC = `
       pasteTooLarge: '图片超过 6MB，已跳过',
     pasteBudget: '粘贴图总量过大，已跳过',
       pasteTooMany: '最多 4 张，多余的已忽略',
+      pillLabel: '批注清单',
+      pillView: '查看',
+      pillHide: '收起',
+      pillSend: '发送',
+      pillSendAll: '合并发送',
+      pillClear: '清空',
+      pillResume: '+ 继续批注',
+      pillEditHint: '点击编辑指令 · Enter 保存 · Esc 取消',
+      pillRemove: '删除该批注',
+      pillStale: '页面已热更新',
+      pillRegion: '框选区域',
     },
     en: {
       placeholder: 'What to change… (e.g. make this button brand gold)',
@@ -69,6 +80,17 @@ export const ANNOTATION_LAYER_SRC = `
       pasteTooLarge: 'Image over 6MB, skipped',
     pasteBudget: 'Total pasted size too large, skipped',
       pasteTooMany: 'Up to 4 images, extras ignored',
+      pillLabel: 'Annotations',
+      pillView: 'View',
+      pillHide: 'Hide',
+      pillSend: 'Send',
+      pillSendAll: 'Send all',
+      pillClear: 'Clear',
+      pillResume: '+ Annotate more',
+      pillEditHint: 'Click to edit · Enter save · Esc cancel',
+      pillRemove: 'Remove annotation',
+      pillStale: 'Page hot-reloaded',
+      pillRegion: 'Region',
     },
   };
   let lang = 'zh';
@@ -94,11 +116,16 @@ export const ANNOTATION_LAYER_SRC = `
   }
 
   let active = false;
-  let host = null;          // shadow host（highlight/badges/card 全在里面）
+  let host = null;          // shadow host（highlight/badges/card/pill/drawer 全在里面）
   let shadow = null;
   let hl = null;            // hover 高亮框
   let card = null;          // 输入卡
   let cardInfo = null;      // 当前点选元素信息
+  let pill = null;          // 页内右下角批注清单悬浮胶囊（常驻可见）
+  let drawer = null;        // 可展开批注清单浮层
+  let annList = [];         // 主进程同步下来的待发送批注清单
+  let listOpen = false;     // 清单浮层是否展开
+  let listEditingId = null; // 清单内正在行内编辑的批注 id
   let cursorStyle = null;   // 页面级 crosshair 样式节点
   let enableHash = '';      // 进入批注时的帧指纹
   let rafPending = false;
@@ -282,6 +309,30 @@ export const ANNOTATION_LAYER_SRC = `
     '.recbtn:hover{background:var(--cs-accentSoft);color:var(--cs-ink)}',
     '.recbtn.primary{background:var(--cs-accent);color:var(--cs-accentText);border-color:transparent;font-weight:500}',
     '.recbtn.primary:hover{filter:brightness(1.07);background:var(--cs-accent);color:var(--cs-accentText)}',
+    '.ann-pill{position:fixed;right:16px;bottom:16px;z-index:2147483646;display:none;align-items:center;gap:6px;background:var(--cs-panel);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:999px;padding:4px 7px 4px 11px;font:12px/1.5 ' + UI_FONT + ';pointer-events:auto;box-shadow:var(--cs-shadow);box-sizing:border-box;user-select:none;animation:cspop .12s ease-out;cursor:default}',
+    '.ann-pill-cnt{min-width:18px;height:18px;border-radius:999px;background:var(--cs-accentSoft);color:var(--cs-accent);font:600 11px/18px ' + UI_FONT + ';text-align:center;padding:0 5px}',
+    '.ann-pill-btn{background:transparent;color:var(--cs-soft);border:1px solid var(--cs-line);border-radius:999px;padding:2px 9px;font:11.5px ' + UI_FONT + ';cursor:pointer;transition:background .12s,color .12s}',
+    '.ann-pill-btn:hover{background:var(--cs-accentSoft);color:var(--cs-ink)}',
+    '.ann-pill-btn.primary{background:var(--cs-accent);color:var(--cs-accentText);border-color:transparent;font-weight:500}',
+    '.ann-pill-btn.primary:hover{filter:brightness(1.07);background:var(--cs-accent);color:var(--cs-accentText)}',
+    '.ann-drawer{position:fixed;right:16px;bottom:56px;z-index:2147483646;width:340px;max-width:calc(100vw - 32px);max-height:min(420px,60vh);display:none;flex-direction:column;background:var(--cs-panel);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:12px;box-shadow:var(--cs-shadow);font:12.5px/1.5 ' + UI_FONT + ';pointer-events:auto;box-sizing:border-box;overflow:hidden;animation:cspop .12s ease-out;cursor:default}',
+    '.ann-drawer-hd{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid var(--cs-line);font-weight:600;font-size:12.5px}',
+    '.ann-drawer-x{background:none;border:none;color:var(--cs-faint);font:13px/1 ' + UI_FONT + ';padding:3px 6px;border-radius:6px;cursor:pointer}',
+    '.ann-drawer-x:hover{color:var(--cs-ink);background:var(--cs-accentSoft)}',
+    '.ann-drawer-bd{overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:6px}',
+    '.ann-item{display:flex;align-items:flex-start;gap:8px;padding:7px 8px;border:1px solid var(--cs-line);border-radius:9px;background:var(--cs-input)}',
+    '.ann-item-idx{flex:0 0 auto;min-width:20px;height:18px;border-radius:5px;background:var(--cs-accentSoft);color:var(--cs-accent);font:600 10.5px/18px ' + UI_FONT + ';text-align:center;padding:0 4px;margin-top:1px}',
+    '.ann-item-th{width:44px;height:32px;object-fit:cover;border-radius:5px;border:1px solid var(--cs-line);flex:0 0 auto;margin-top:1px}',
+    '.ann-item-main{min-width:0;flex:1}',
+    '.ann-item-inst{display:block;width:100%;padding:0;border:none;background:none;color:var(--cs-ink);font:12px/1.45 ' + UI_FONT + ';text-align:left;cursor:text;word-break:break-word}',
+    '.ann-item-inst:hover{color:var(--cs-accent)}',
+    '.ann-item-edit{width:100%;min-height:40px;padding:4px 7px;border-radius:6px;font:12px/1.4 ' + UI_FONT + '}',
+    '.ann-item-meta{font:10.5px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cs-faint);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.ann-item-stale{color:var(--cs-err);margin-left:4px}',
+    '.ann-item-del{flex:0 0 auto;background:none;border:none;color:var(--cs-faint);font:12px/1 ' + UI_FONT + ';padding:3px 5px;border-radius:5px;cursor:pointer}',
+    '.ann-item-del:hover{color:var(--cs-err);background:var(--cs-accentSoft)}',
+    '.ann-drawer-ft{display:flex;align-items:center;gap:6px;padding:8px 10px;border-top:1px solid var(--cs-line);background:var(--cs-panel)}',
+    '.ann-drawer-ft .spacer{flex:1}',
   ].join('\\n');
 
   function ensureHost() {
@@ -323,13 +374,37 @@ export const ANNOTATION_LAYER_SRC = `
     card.querySelector('textarea').addEventListener('paste', onPasteImage);
     card.addEventListener('keydown', (e) => {
       e.stopPropagation();
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') { e.preventDefault(); closeCard(); }
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submitCard('send'); }
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        submitCard(card.querySelector('.primary').dataset.action || 'send');
+      }
     });
-    card.querySelector('.primary').addEventListener('click', () => submitCard('send'));
-    card.querySelector('.ghost').addEventListener('click', () => submitCard('collect'));
+    card.querySelector('.primary').addEventListener('click', (e) => submitCard(e.currentTarget.dataset.action || 'send'));
+    card.querySelector('.ghost').addEventListener('click', (e) => submitCard(e.currentTarget.dataset.action || 'collect'));
     // 「Esc 取消」同时也是可点按钮：与按键同义 = 关掉当前批注卡（批注模式保持激活）
     card.querySelector('.hint').addEventListener('click', () => closeCard());
+    pill = document.createElement('div');
+    pill.className = 'ann-pill';
+    shadow.appendChild(pill);
+    drawer = document.createElement('div');
+    drawer.className = 'ann-drawer';
+    shadow.appendChild(drawer);
+    for (const ui of [pill, drawer]) {
+      ui.addEventListener('click', (e) => e.stopPropagation());
+      ui.addEventListener('mousedown', (e) => {
+        e.stopPropagation();
+        const tgt = e.target;
+        if (listEditingId && tgt && tgt.closest && tgt.closest('button')) {
+          // 防止点操作按钮时先行触发 textarea blur 重建 DOM 把本次 click 吞掉
+          e.preventDefault();
+        }
+      });
+      ui.addEventListener('mouseup', (e) => e.stopPropagation());
+      ui.addEventListener('contextmenu', (e) => e.stopPropagation());
+      ui.addEventListener('keydown', (e) => e.stopPropagation());
+    }
     document.documentElement.appendChild(host);
     return true;
   }
@@ -500,6 +575,21 @@ export const ANNOTATION_LAYER_SRC = `
     if (hl) hl.style.display = 'none';
   }
 
+  function boxesOverlap(a, b) {
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  }
+
+  let captureHidden = [];
+  let captureRestoreTimer = null;
+
+  function restoreOverlay() {
+    if (captureRestoreTimer) { clearTimeout(captureRestoreTimer); captureRestoreTimer = null; }
+    if (captureHidden.length) {
+      for (const el of captureHidden) el.style.visibility = '';
+      captureHidden = [];
+    }
+  }
+
   function submitCard(action) {
     if (!cardInfo) return;
     const ta = card.querySelector('textarea');
@@ -508,20 +598,48 @@ export const ANNOTATION_LAYER_SRC = `
     const includeConsoleErrors = card.querySelector('.ce input').checked;
     const includeDomInfo = card.querySelector('.di input').checked;
     const realAction = action === 'primary' ? (card.querySelector('.primary').dataset.action || 'send') : action;
-    send({
-      type: 'submit',
-      action: realAction,
-      instruction,
-      includeConsoleErrors,
-      includeDomInfo,
-      info: cardInfo,
-      frameHash: frameHash(),
-      enableHash,
-      // 粘贴图随批注一起发；无图时不带 images 字段（旧载荷形状保持不变）
-      ...(pasted.length ? { images: pasted.map((x) => ({ dataUrl: x.dataUrl, name: x.name })) } : {}),
-    });
+    const info = cardInfo;
+    const fHash = frameHash();
+    const eHash = enableHash;
+    const imgs = pasted.length ? pasted.map((x) => ({ dataUrl: x.dataUrl, name: x.name })) : null;
     closeCard();
     if (realAction === 'send') setActive(false);
+    // 截图前隐藏卡片/高亮及与裁图框相交的胶囊/浮层，等合成器完成一帧绘制后再通知主进程截图（消除卡框残影与闪动）；
+    // 恢复优先由主进程 cropElement 完毕回调 restoreOverlay，1500ms 兜底防异常泄漏。
+    restoreOverlay();
+    const pad = info.region ? 0 : 16;
+    const cropRect = info.box
+      ? { left: info.box.x - pad, top: info.box.y - pad, right: info.box.x + info.box.width + pad, bottom: info.box.y + info.box.height + pad }
+      : null;
+    for (const ui of [pill, drawer]) {
+      if (!ui || ui.style.display === 'none') continue;
+      const hit = !cropRect || (ui.getBoundingClientRect ? boxesOverlap(cropRect, ui.getBoundingClientRect()) : false);
+      if (hit) {
+        ui.style.visibility = 'hidden';
+        captureHidden.push(ui);
+      }
+    }
+    const emit = () => {
+      send({
+        type: 'submit',
+        action: realAction,
+        instruction,
+        includeConsoleErrors,
+        includeDomInfo,
+        info,
+        frameHash: fHash,
+        enableHash: eHash,
+        ...(imgs ? { images: imgs } : {}),
+      });
+      if (captureHidden.length) {
+        captureRestoreTimer = setTimeout(restoreOverlay, 1500);
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => setTimeout(emit, 0));
+    } else {
+      emit();
+    }
   }
 
   function paintHl(box) {
@@ -656,14 +774,245 @@ export const ANNOTATION_LAYER_SRC = `
     showCard(info);
   }
 
+  function syncKeyListener() {
+    if (active || listOpen) {
+      window.addEventListener('keydown', onKeyDown, true);
+    } else {
+      window.removeEventListener('keydown', onKeyDown, true);
+    }
+  }
+
+  function commitInlineEdit(id, rawValue) {
+    if (listEditingId !== id) return;
+    const trimmed = String(rawValue || '').trim();
+    const prev = annList.find((x) => x.id === id);
+    listEditingId = null;
+    if (trimmed && prev && trimmed !== prev.instruction) {
+      prev.instruction = trimmed;
+      renderList();
+      send({ type: 'ann-update', id, instruction: trimmed });
+      return;
+    }
+    renderList();
+  }
+
+  function renderList() {
+    if (!annList.length && !host) return;
+    if (!ensureHost()) return;
+    if (!annList.length) {
+      listOpen = false;
+      listEditingId = null;
+      if (pill) pill.style.display = 'none';
+      if (drawer) drawer.style.display = 'none';
+      syncKeyListener();
+      return;
+    }
+    pill.style.display = 'flex';
+    pill.textContent = '';
+    const icon = document.createElement('span');
+    icon.textContent = '🔖';
+    const label = document.createElement('span');
+    label.textContent = t('pillLabel');
+    const cnt = document.createElement('span');
+    cnt.className = 'ann-pill-cnt';
+    cnt.textContent = String(annList.length);
+    const viewBtn = document.createElement('button');
+    viewBtn.type = 'button';
+    viewBtn.className = 'ann-pill-btn';
+    viewBtn.textContent = listOpen ? t('pillHide') : t('pillView');
+    viewBtn.addEventListener('click', () => toggleList(!listOpen));
+    const sendAll = () => {
+      if (listEditingId && drawer) {
+        const activeEdit = drawer.querySelector('.ann-item-edit');
+        if (activeEdit) commitInlineEdit(listEditingId, activeEdit.value);
+      }
+      send({ type: 'ann-send-all' });
+    };
+    const sendBtn = document.createElement('button');
+    sendBtn.type = 'button';
+    sendBtn.className = 'ann-pill-btn primary';
+    sendBtn.textContent = t('pillSend');
+    sendBtn.addEventListener('click', sendAll);
+    pill.append(icon, label, cnt, viewBtn, sendBtn);
+
+    if (!listOpen) {
+      drawer.style.display = 'none';
+      syncKeyListener();
+      return;
+    }
+    drawer.style.display = 'flex';
+    drawer.textContent = '';
+
+    const hd = document.createElement('div');
+    hd.className = 'ann-drawer-hd';
+    const hdTitle = document.createElement('span');
+    hdTitle.textContent = '🔖 ' + t('pillLabel') + ' (' + annList.length + ')';
+    const hdClose = document.createElement('button');
+    hdClose.type = 'button';
+    hdClose.className = 'ann-drawer-x';
+    hdClose.textContent = '✕';
+    hdClose.addEventListener('click', () => toggleList(false));
+    hd.append(hdTitle, hdClose);
+
+    const bd = document.createElement('div');
+    bd.className = 'ann-drawer-bd';
+    annList.forEach((item, idx) => {
+      const row = document.createElement('div');
+      row.className = 'ann-item';
+      const idxEl = document.createElement('span');
+      idxEl.className = 'ann-item-idx';
+      idxEl.textContent = '#' + (idx + 1);
+      row.appendChild(idxEl);
+      if (item.thumbDataUrl) {
+        const img = document.createElement('img');
+        img.className = 'ann-item-th';
+        img.src = item.thumbDataUrl;
+        img.alt = '';
+        row.appendChild(img);
+      }
+      const main = document.createElement('div');
+      main.className = 'ann-item-main';
+      if (listEditingId === item.id) {
+        const edit = document.createElement('textarea');
+        edit.className = 'ann-item-edit';
+        edit.value = item.instruction || '';
+        edit.addEventListener('keydown', (ev) => {
+          if (ev.isComposing || ev.keyCode === 229) return;
+          if (ev.key === 'Enter' && !ev.shiftKey) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            commitInlineEdit(item.id, edit.value);
+          } else if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            listEditingId = null;
+            renderList();
+          }
+        });
+        edit.addEventListener('blur', () => commitInlineEdit(item.id, edit.value));
+        main.appendChild(edit);
+        setTimeout(() => edit.focus(), 0);
+      } else {
+        const instBtn = document.createElement('button');
+        instBtn.type = 'button';
+        instBtn.className = 'ann-item-inst';
+        instBtn.textContent = item.instruction || '';
+        instBtn.title = t('pillEditHint');
+        instBtn.addEventListener('click', () => {
+          if (listEditingId && listEditingId !== item.id && drawer) {
+            const activeEdit = drawer.querySelector('.ann-item-edit');
+            if (activeEdit) commitInlineEdit(listEditingId, activeEdit.value);
+          }
+          listEditingId = item.id;
+          renderList();
+        });
+        main.appendChild(instBtn);
+      }
+      const meta = document.createElement('div');
+      meta.className = 'ann-item-meta';
+      meta.textContent = item.selector || t('pillRegion');
+      if (item.frameStale) {
+        const st = document.createElement('span');
+        st.className = 'ann-item-stale';
+        st.textContent = '⚠ ' + t('pillStale');
+        meta.appendChild(st);
+      }
+      main.appendChild(meta);
+      row.appendChild(main);
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'ann-item-del';
+      delBtn.textContent = '✕';
+      delBtn.title = t('pillRemove');
+      delBtn.addEventListener('click', () => send({ type: 'ann-remove', id: item.id }));
+      row.appendChild(delBtn);
+      bd.appendChild(row);
+    });
+
+    const ft = document.createElement('div');
+    ft.className = 'ann-drawer-ft';
+    if (!active) {
+      const resumeBtn = document.createElement('button');
+      resumeBtn.type = 'button';
+      resumeBtn.className = 'ann-pill-btn';
+      resumeBtn.textContent = t('pillResume');
+      resumeBtn.addEventListener('click', () => {
+        listOpen = false;
+        renderList();
+        send({ type: 'ann-resume' });
+      });
+      ft.appendChild(resumeBtn);
+    }
+    const spacer = document.createElement('span');
+    spacer.className = 'spacer';
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'ann-pill-btn';
+    clearBtn.textContent = t('pillClear');
+    clearBtn.addEventListener('click', () => send({ type: 'ann-clear' }));
+    const sendAllBtn = document.createElement('button');
+    sendAllBtn.type = 'button';
+    sendAllBtn.className = 'ann-pill-btn primary';
+    sendAllBtn.textContent = t('pillSendAll');
+    sendAllBtn.addEventListener('click', sendAll);
+    ft.append(spacer, clearBtn, sendAllBtn);
+
+    drawer.append(hd, bd, ft);
+    syncKeyListener();
+  }
+
+  function setList(items, opts) {
+    if (opts) {
+      if (opts.lang) lang = opts.lang;
+      if (opts.theme) setTheme(opts.theme);
+    }
+    annList = Array.isArray(items) ? items : [];
+    if (listEditingId && !annList.some((x) => x.id === listEditingId)) listEditingId = null;
+    renderList();
+    return true;
+  }
+
+  function toggleList(force) {
+    if (!annList.length) {
+      listOpen = false;
+      renderList();
+      return false;
+    }
+    listOpen = typeof force === 'boolean' ? force : !listOpen;
+    if (!listOpen) listEditingId = null;
+    renderList();
+    return true;
+  }
+
   function onKeyDown(e) {
-    if (!active) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      if (regionActive || dragStart) resetDrag(); // 框选进行中：只取消本次框选
-      else if (cardInfo) closeCard();
-      else { setActive(false); send({ type: 'exit' }); }
+    if (!active && !listOpen) return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key !== 'Escape') return;
+    if (active && (regionActive || dragStart)) {
+      e.preventDefault(); e.stopPropagation();
+      resetDrag(); // 框选进行中：只取消本次框选
+      return;
+    }
+    if (active && cardInfo) {
+      e.preventDefault(); e.stopPropagation();
+      closeCard();
+      return;
+    }
+    if (listEditingId) {
+      e.preventDefault(); e.stopPropagation();
+      listEditingId = null;
+      renderList();
+      return;
+    }
+    if (listOpen) {
+      e.preventDefault(); e.stopPropagation();
+      toggleList(false);
+      return;
+    }
+    if (active) {
+      e.preventDefault(); e.stopPropagation();
+      setActive(false);
+      send({ type: 'exit' });
     }
   }
 
@@ -685,9 +1034,10 @@ export const ANNOTATION_LAYER_SRC = `
     window.addEventListener('mousedown', onMouseDown, true);
     window.addEventListener('mouseup', onMouseUp, true);
     window.addEventListener('contextmenu', block, true);
-    window.addEventListener('keydown', onKeyDown, true);
+    syncKeyListener();
     window.addEventListener('scroll', onScroll, true);
     window.addEventListener('resize', onScroll, true);
+    renderList();
     return true;
   }
 
@@ -706,9 +1056,10 @@ export const ANNOTATION_LAYER_SRC = `
     window.removeEventListener('mousedown', onMouseDown, true);
     window.removeEventListener('mouseup', onMouseUp, true);
     window.removeEventListener('contextmenu', block, true);
-    window.removeEventListener('keydown', onKeyDown, true);
+    syncKeyListener();
     window.removeEventListener('scroll', onScroll, true);
     window.removeEventListener('resize', onScroll, true);
+    renderList();
   }
 
   /**
@@ -1774,7 +2125,7 @@ export const ANNOTATION_LAYER_SRC = `
     return a || b;
   }
 
-  window.__cyberAnnotate = { setActive, setRecord, flashBadge, startDomPick, flushPending, pageOutline };
+  window.__cyberAnnotate = { setActive, setRecord, setList, toggleList, setTheme, restoreOverlay, flashBadge, startDomPick, flushPending, pageOutline };
   return true;
 })();
 `;

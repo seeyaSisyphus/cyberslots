@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import type { RaceGroup } from '@shared/race';
+import { raceCwdGroupId, type RaceGroup } from '@shared/race';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import type { SessionQueryPort } from '../app/sessionPort';
 import {
@@ -332,5 +332,75 @@ describe('main raceViewModel · buildRaceViewModel', () => {
       isRoleTurnSettling: () => true,
     });
     expect(doneVm.roleViews.judge?.memberStatus).toBe('finished');
+  });
+
+  it('designateStrategy / designateFallbackReason / isDesignatedTarget 在主进程投影全链路透传且剔除目标后清零', () => {
+    const g = makeGroup({
+      stage: 'planning',
+      preJudgeMode: 'designate',
+      designateStrategy: 'adoptC',
+      sessions: { racerA: 'sa', racerB: 'sb', racerC: 'sc' },
+    });
+    const sessions: Partial<SessionQueryPort> = {
+      metaOf: (id) => meta(id, 'running'),
+      getMessages: () => [],
+    };
+    const vm = buildRaceViewModel(g, sessions, { includeBodies: false });
+    expect(vm.preJudgeMode).toBe('designate');
+    expect(vm.designateStrategy).toBe('adoptC');
+    expect(vm.designateFallbackReason).toBeUndefined();
+    expect(vm.roleViews.racerC?.isDesignatedTarget).toBe(true);
+    expect(vm.roleViews.racerA?.isDesignatedTarget).toBeUndefined();
+    expect(vm.roleViews.racerB?.isDesignatedTarget).toBeUndefined();
+
+    // 目标选手被剔除降级为人工：清空 designateStrategy 与 isDesignatedTarget，透传 designateFallbackReason='eliminated'
+    const degradedVm = buildRaceViewModel(
+      {
+        ...g,
+        stage: 'judging',
+        eliminated: ['racerC'],
+        preJudgeMode: 'off',
+        designateStrategy: undefined,
+        designateFallbackReason: 'eliminated',
+      },
+      sessions,
+      { includeBodies: true },
+    );
+    expect(degradedVm.preJudgeMode).toBe('off');
+    expect(degradedVm.designateStrategy).toBeUndefined();
+    expect(degradedVm.designateFallbackReason).toBe('eliminated');
+    expect(degradedVm.roleViews.racerC?.isDesignatedTarget).toBeUndefined();
+  });
+
+  it('P0-3 / P2-4：cwdGroupId 无关 includeBodies 均输出（轻量视图不漏 cwd），designateComment 仅 includeBodies=true 进 bodies', () => {
+    const g = makeGroup({
+      stage: 'planning',
+      preJudgeMode: 'designate',
+      designateStrategy: 'adoptA',
+      designateComment: 'Focus on error handling',
+    });
+    const sessions: Partial<SessionQueryPort> = {
+      metaOf: (id) => meta(id, 'running'),
+      getMessages: () => [],
+    };
+    const expectedGroupId = raceCwdGroupId(g.cwd);
+    expect(expectedGroupId).toBeTruthy();
+
+    const light = buildRaceViewModel(g, sessions, { includeBodies: false });
+    expect(light.cwdGroupId).toBe(expectedGroupId);
+    expect(light.cwd).toBeUndefined();
+    expect(light.bodies).toBeUndefined();
+
+    const full = buildRaceViewModel(g, sessions, { includeBodies: true });
+    expect(full.cwdGroupId).toBe(expectedGroupId);
+    expect(full.cwd).toBe(g.cwd);
+    expect(full.bodies?.designateComment).toBe('Focus on error handling');
+
+    const noComment = buildRaceViewModel(
+      makeGroup({ preJudgeMode: 'designate', designateStrategy: 'adoptA', designateComment: '' }),
+      sessions,
+      { includeBodies: true },
+    );
+    expect(noComment.bodies?.designateComment).toBeUndefined();
   });
 });

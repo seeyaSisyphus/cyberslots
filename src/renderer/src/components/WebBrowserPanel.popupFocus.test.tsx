@@ -230,3 +230,41 @@ describe('WebBrowserPanel 空状态推荐 URL 列表', () => {
     expect(container?.className).toContain('w-full');
   });
 });
+
+describe('WebBrowserPanel 批注清单与主进程快照同步', () => {
+  it('挂载拉取权威快照、批注按钮展示计数徽标、点清空同步清店与主进程', async () => {
+    const snapFn = vi.fn(async () => [
+      {
+        id: 'ann-s1',
+        url: 'http://127.0.0.1:5173/',
+        title: 'dev',
+        ownership: 'local' as const,
+        selector: '#btn',
+        box: { x: 1, y: 2, width: 10, height: 20 },
+        viewport: { width: 800, height: 600, dpr: 1 },
+        scroll: { x: 0, y: 0 },
+        instruction: '放大标题',
+        createdAt: 1,
+      },
+    ]);
+    const clearFn = vi.fn(async () => undefined);
+    window.cyberslots = {
+      ...window.cyberslots,
+      webAnnotationsSnapshot: snapFn,
+      webAnnotationClear: clearFn,
+    } as unknown as typeof window.cyberslots;
+
+    await mount(false);
+    await vi.waitFor(() => expect(snapFn).toHaveBeenCalledWith(SID));
+    expect(useChatStore.getState().webAnnotations[SID]).toHaveLength(1);
+    expect(document.body.textContent).toContain('放大标题');
+
+    const clearBtn = buttonByText(translate('webAnnClear'));
+    expect(clearBtn).toBeTruthy();
+    await act(async () => {
+      clearBtn!.click();
+    });
+    expect(clearFn).toHaveBeenCalledWith(SID);
+    expect(useChatStore.getState().webAnnotations[SID]).toEqual([]);
+  });
+});

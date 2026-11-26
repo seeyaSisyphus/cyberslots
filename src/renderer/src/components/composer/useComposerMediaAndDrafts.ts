@@ -1,7 +1,8 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
+import { selectionChipMarker } from '@shared/selectionChips';
 import type { ChatSelection } from '@shared/types';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
-import type { ChipDraftSnapshot } from '../../chipMarkers';
+import type { ChipDraftSnapshot, ChipSegment } from '../../chipMarkers';
 import { escapeAttr, splitChipMarkers } from '../../chipMarkers';
 import type { MsgKey, TParams } from '../../i18n';
 import { copyRich, copyText } from '../../lib/clipboard';
@@ -16,7 +17,7 @@ import { useChatStore } from '../../store/chatStore';
 import { useAttachmentDraftPipeline } from '../../hooks/useAttachmentDraftPipeline';
 import { IMAGE_RE } from '../attachments';
 import type { ChipInputHandle } from '../ChipInput';
-import { stripChipRefs, type Attachment } from './composerHelpers';
+import { annotationAttachmentPaths, stripChipRefs, type Attachment } from './composerHelpers';
 
 export interface UseComposerMediaAndDraftsInput {
   sessionId: string;
@@ -80,21 +81,56 @@ export function useComposerMediaAndDrafts(input: UseComposerMediaAndDraftsInput)
 
   /** 按消息全文原位回填输入框（回退/队列编辑共用）。 */
   const restoreMessage = (msgText: string, msgAttachments?: string[], msgSelections?: ChatSelection[]): void => {
+    // 批注自带的裁剪图/粘贴图会在重发时由 annotationAttachmentPaths 自动带出，
+    // 回填时从普通附件列表里剔除，避免重发附件翻倍或删胶囊后留孤儿图。
+    const annPathSet = new Set(annotationAttachmentPaths(msgSelections ?? []));
+    const extraAttachments = (msgAttachments ?? []).filter((p) => !annPathSet.has(p));
     const parts =
-      msgAttachments?.length || msgSelections?.length
-        ? splitChipMarkers(msgText, msgAttachments, msgSelections, t)
+      extraAttachments.length || msgSelections?.length
+        ? splitChipMarkers(msgText, extraAttachments, msgSelections, t)
         : null;
-    if (msgSelections?.length) {
-      skipSelInsert.current = true;
-      for (const sel of msgSelections) useChatStore.getState().addSelection(sessionId, sel);
+    const presentSelIds = new Set(
+      (parts ?? []).flatMap((seg) => (seg.type === 'sel' || seg.type === 'ann' ? [seg.id] : [])),
+    );
+    const missingSels = (msgSelections ?? []).filter((s) => !presentSelIds.has(s.id));
+    const missingSegs: ChipSegment[] = [];
+    for (let i = 0; i < missingSels.length; i += 1) {
+      if (i > 0) missingSegs.push({ type: 'text', text: ' ' });
+      const ref = selectionChipMarker(missingSels[i]!, t);
+      missingSegs.push(
+        ref.kind === 'annotation'
+          ? { type: 'ann', id: ref.id, name: ref.name, path: ref.path }
+          : { type: 'sel', id: ref.id, name: ref.name, rangeLabel: ref.rangeLabel ?? '', path: ref.path },
+      );
     }
-    if (parts && chipRef.current) {
-      restorePaths(msgAttachments ?? [], false);
-      chipRef.current.setSegments(parts);
+    const willSetSegments = !!(chipRef.current && (parts || missingSegs.length > 0));
+    if (msgSelections?.length) {
+      const beforeIds = new Set((useChatStore.getState().selections[sessionId] ?? []).map((s) => s.id));
+      for (const sel of msgSelections) useChatStore.getState().addSelection(sessionId, sel);
+      // 仅当 store 确实新增了未登记 id（将触发下方 selections effect）时才置 skipSelInsert，
+      // 防止全部 id 已存在导致 effect 不消耗标志而吞掉下一次新选区自动插入。
+      const afterSels = useChatStore.getState().selections[sessionId] ?? [];
+      const actuallyAdded = afterSels.some((s) => !knownSelIds.current.has(s.id) && !beforeIds.has(s.id));
+      if (willSetSegments && actuallyAdded) skipSelInsert.current = true;
+    }
+    if (willSetSegments && chipRef.current) {
+      let nextSegments: ChipSegment[];
+      if (parts) {
+        nextSegments = missingSegs.length ? [...missingSegs, { type: 'text', text: ' ' }, ...parts] : parts;
+        restorePaths(extraAttachments, false);
+        chipRef.current.setSegments(nextSegments);
+      } else {
+        const cleanText = extraAttachments.length ? stripChipRefs(msgText, extraAttachments) : msgText;
+        nextSegments = cleanText
+          ? [...missingSegs, { type: 'text', text: ` ${cleanText}` }]
+          : missingSegs;
+        chipRef.current.setSegments(nextSegments);
+        restorePaths(extraAttachments, true);
+      }
     } else {
-      const cleanText = msgAttachments?.length ? stripChipRefs(msgText, msgAttachments) : msgText;
+      const cleanText = extraAttachments.length ? stripChipRefs(msgText, extraAttachments) : msgText;
       setText(cleanText);
-      restorePaths(msgAttachments ?? []);
+      restorePaths(extraAttachments);
     }
   };
 

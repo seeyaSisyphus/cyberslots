@@ -20,12 +20,15 @@ import { fmtCost, fmtElapsed, fmtTokens } from '@shared/format';
 import type { RaceRole, RaceStage } from '@shared/race';
 import type { RaceMemberStatus } from '@shared/raceMemberStatus';
 import { resolveRaceRoleDisplayStatus } from '@shared/raceRoleState';
+import { RACE_CONFIRM_ARMED_TIMEOUT_MS, type RaceConfirmMode } from '@shared/raceSpec';
 import {
   pitRolesForStageView,
   resolveRaceAdoptRacer,
   roleStatusForStageView,
+  type RaceTerminalRoleState,
   type RaceViewModel,
 } from '@shared/raceViewModel';
+import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
 import { useI18nStore, useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import type { RemoteRaceArtifactKind } from '../rpc/protocol';
@@ -36,7 +39,7 @@ import { MdShell } from './MdBody';
 import { PlanetOrbit } from './PlanetOrbit';
 import RaceAuditCard from './RaceAuditCard';
 import { RaceRoleElapsed } from './RaceRoleElapsed';
-import { mobileRoleDisplayText } from './RaceStatusPill';
+import { mobileRoleDisplayText, mobileTerminalRoleDisplayText } from './RaceStatusPill';
 
 export const ROLE_KEYS: Record<RaceRole, MobileMsgKey> = {
   racerA: 'raceRoleRacerA',
@@ -79,30 +82,42 @@ function mobileStageLabel(
 
 /** ✂ 剔除选手：二段确认（武装 3s 自动复位，同桌面 EliminateButton 交互）。
  *  剔除不可逆，由父级保证仅在允许窗口内渲染。 */
-export function EliminateLaneButton({ onConfirm }: { onConfirm: () => void }): JSX.Element {
+export function EliminateLaneButton({
+  onConfirm,
+  isDesignatedTarget = false,
+  confirmMode = 'two-step-3s',
+  resetKey,
+}: {
+  onConfirm: () => void;
+  isDesignatedTarget?: boolean;
+  confirmMode?: RaceConfirmMode;
+  resetKey?: string;
+}): JSX.Element {
   const t = useT();
-  const [armed, setArmed] = useState(false);
-  useEffect(() => {
-    if (!armed) return;
-    const timer = window.setTimeout(() => setArmed(false), 3000);
-    return () => window.clearTimeout(timer);
-  }, [armed]);
+  const { armed, trigger } = useArmedConfirm({
+    timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS,
+    confirmMode,
+    resetKey,
+    onConfirm,
+  });
+  const label = armed
+    ? isDesignatedTarget
+      ? t('raceEliminateDesignatedArmed')
+      : t('raceEliminateArmed')
+    : t('raceEliminate');
   return (
     <button
       type="button"
       onClick={(e) => {
         e.stopPropagation();
-        if (armed) {
-          setArmed(false);
-          onConfirm();
-        } else {
-          setArmed(true);
-        }
+        trigger();
       }}
+      aria-label={label}
+      title={isDesignatedTarget ? t('raceEliminateDesignatedWarn') : label}
       className="flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px]"
       style={armed ? { background: 'var(--err)', color: '#fff' } : { border: '1px solid var(--line)', color: 'var(--ink-faint)' }}
     >
-      <Scissors size={10} /> {armed ? t('raceEliminateArmed') : t('raceEliminate')}
+      <Scissors size={10} /> {label}
     </button>
   );
 }
@@ -112,25 +127,25 @@ export function StopRoleButton({
   onConfirm,
   disabled = false,
   resetKey,
+  confirmMode = 'two-step-3s',
   shape = 'rounded-lg',
   iconSize = 11,
 }: {
   onConfirm: () => void;
   disabled?: boolean;
   resetKey?: string;
+  confirmMode?: RaceConfirmMode;
   shape?: 'rounded-lg' | 'rounded-full';
   iconSize?: number;
 }): JSX.Element {
   const t = useT();
-  const [armed, setArmed] = useState(false);
-  useEffect(() => {
-    setArmed(false);
-  }, [resetKey, disabled]);
-  useEffect(() => {
-    if (!armed) return;
-    const timer = window.setTimeout(() => setArmed(false), 3000);
-    return () => window.clearTimeout(timer);
-  }, [armed]);
+  const { armed, trigger } = useArmedConfirm({
+    timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS,
+    confirmMode,
+    resetKey,
+    disabled,
+    onConfirm,
+  });
   const label = armed ? t('raceStopRoleArmed') : t('raceStopRole');
   return (
     <button
@@ -140,13 +155,7 @@ export function StopRoleButton({
       title={label}
       onClick={(e) => {
         e.stopPropagation();
-        if (disabled) return;
-        if (armed) {
-          setArmed(false);
-          onConfirm();
-        } else {
-          setArmed(true);
-        }
+        trigger();
       }}
       className={`flex h-7 shrink-0 items-center justify-center ${shape} transition active:scale-90 disabled:opacity-40 ${
         armed
@@ -256,6 +265,8 @@ export interface MobileRaceRoleCardProps {
   viewStage?: RaceStage;
   statusOverride?: RaceMemberStatus;
   isWinner?: boolean;
+  isDesignatedTarget?: boolean;
+  eliminateConfirmMode?: RaceConfirmMode;
   canStop?: boolean;
   canRetry?: boolean;
   canTune?: boolean;
@@ -277,6 +288,8 @@ export function MobileRaceRoleCard({
   viewStage,
   statusOverride,
   isWinner = false,
+  isDesignatedTarget = false,
+  eliminateConfirmMode,
   canStop = false,
   canRetry = false,
   canTune = false,
@@ -305,6 +318,14 @@ export function MobileRaceRoleCard({
         })()
       : view?.memberStatus ?? (hasSession ? 'stopped' : 'waiting');
 
+  const terminalState: RaceTerminalRoleState | undefined =
+    !readOnly && !viewStage && !statusOverride && race.stage === 'done'
+      ? view?.terminalRoleState
+      : undefined;
+  const isSkipped = terminalState === 'skipped';
+  const isTerminalStopped = terminalState === 'stopped';
+  const badgeStatus: RaceMemberStatus = isTerminalStopped ? 'stopped' : isSkipped ? 'waiting' : status;
+
   const displayStage = readOnly || viewStage ? (status === 'finished' ? 'done' : targetStage) : race.stage;
   const displayStatus = resolveRaceRoleDisplayStatus({
     role,
@@ -312,23 +333,35 @@ export function MobileRaceRoleCard({
     repairRound: race.repairRound,
     status,
   });
-  const statusText = mobileRoleDisplayText(t, displayStatus);
+  const statusText = terminalState
+    ? mobileTerminalRoleDisplayText(t, terminalState)
+    : mobileRoleDisplayText(t, displayStatus);
+  const statusColor =
+    status === 'running'
+      ? 'var(--accent)'
+      : isTerminalStopped || (!terminalState && status === 'stopped')
+        ? 'var(--warn)'
+        : 'var(--ink-faint)';
   const steers = !readOnly ? view?.pendingSteers : undefined;
-  const waitN = steers?.filter((s) => s.status === 'accepted').length ?? 0;
+  const waitN = steers?.filter((s) => s.status === 'accepted' || s.status === 'queued_after_turn').length ?? 0;
   const retN = steers?.filter((s) => s.status === 'returned').length ?? 0;
-  const showElapsed = !readOnly || (targetStage === race.stage && statusOverride === undefined);
+  const showElapsed = !isSkipped && (!readOnly || (targetStage === race.stage && statusOverride === undefined));
 
   return (
     <div
-      onClick={onOpen}
-      className="w-full cursor-pointer rounded-2xl border p-3 text-left transition active:scale-[0.99]"
+      onClick={isSkipped ? undefined : onOpen}
+      aria-disabled={isSkipped || undefined}
+      data-terminal-state={terminalState}
+      className={`w-full rounded-2xl border p-3 text-left transition ${
+        isSkipped ? 'cursor-default opacity-60' : 'cursor-pointer active:scale-[0.99]'
+      }`}
       style={{
         borderColor: isWinner ? 'color-mix(in srgb, var(--accent) 30%, var(--line))' : 'var(--line)',
         background: 'var(--bg-panel)',
       }}
     >
       <div className="flex items-center gap-2">
-        <RacerEngineBadge engine={cfg?.engine} status={status} />
+        <RacerEngineBadge engine={cfg?.engine} status={badgeStatus} />
         <span className="shrink-0 text-[13px] font-semibold leading-none" style={{ color: 'var(--ink)' }}>
           {t(ROLE_KEYS[role])}
         </span>
@@ -347,17 +380,17 @@ export function MobileRaceRoleCard({
           </span>
         )}
         <div className="ml-auto flex shrink-0 items-center gap-1.5">
-          {!readOnly && canEliminate && onEliminate && <EliminateLaneButton onConfirm={onEliminate} />}
+          {!readOnly && canEliminate && onEliminate && (
+            <EliminateLaneButton
+              isDesignatedTarget={isDesignatedTarget}
+              confirmMode={eliminateConfirmMode}
+              resetKey={`${race.id}:${race.stage}:${role}`}
+              onConfirm={onEliminate}
+            />
+          )}
           <span
             className="whitespace-nowrap text-[10.5px] leading-none"
-            style={{
-              color:
-                status === 'running'
-                  ? 'var(--accent)'
-                  : status === 'stopped'
-                    ? 'var(--warn)'
-                    : 'var(--ink-faint)',
-            }}
+            style={{ color: statusColor }}
           >
             {statusText}
           </span>
@@ -428,29 +461,31 @@ export function MobileRaceRoleCard({
         </div>
       )}
 
-      <div
-        className="mt-2 flex items-center gap-0.5 border-t pt-1.5"
-        style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}
-      >
-        <span className="min-w-0 flex-1 truncate text-[10.5px] text-ink-faint">
-          {!readOnly && status === 'running' ? t('raceLaneRunningAction') : t('raceLaneViewAction')}
-        </span>
-        {/* 按钮顺序统一：调整配置在前，重试/暂停等启停控制居后，放大视图收口最右（与赛马顶栏一致）。 */}
-        {!readOnly && canTune && onTune && (
-          <RoleActionButton label={t('raceTuneAdjust')} onClick={onTune}>
-            <SlidersHorizontal size={14} />
-          </RoleActionButton>
-        )}
-        {!readOnly && canRetry && onRetry && (
-          <RoleActionButton label={t('raceRetry')} onClick={onRetry}>
-            <RotateCcw size={14} />
-          </RoleActionButton>
-        )}
-        {!readOnly && canStop && onStop && (
-          <StopRoleButton resetKey={`${race.id}:${role}`} onConfirm={onStop} />
-        )}
-        <Maximize2 size={13} className="text-ink-faint shrink-0" />
-      </div>
+      {!isSkipped && (
+        <div
+          className="mt-2 flex items-center gap-0.5 border-t pt-1.5"
+          style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}
+        >
+          <span className="min-w-0 flex-1 truncate text-[10.5px] text-ink-faint">
+            {!readOnly && status === 'running' ? t('raceLaneRunningAction') : t('raceLaneViewAction')}
+          </span>
+          {/* 按钮顺序统一：调整配置在前，重试/暂停等启停控制居后，放大视图收口最右（与赛马顶栏一致）。 */}
+          {!readOnly && canTune && onTune && (
+            <RoleActionButton label={t('raceTuneAdjust')} onClick={onTune}>
+              <SlidersHorizontal size={14} />
+            </RoleActionButton>
+          )}
+          {!readOnly && canRetry && onRetry && (
+            <RoleActionButton label={t('raceRetry')} onClick={onRetry}>
+              <RotateCcw size={14} />
+            </RoleActionButton>
+          )}
+          {!readOnly && canStop && onStop && (
+            <StopRoleButton resetKey={`${race.id}:${role}`} onConfirm={onStop} />
+          )}
+          <Maximize2 size={13} className="text-ink-faint shrink-0" />
+        </div>
+      )}
     </div>
   );
 }

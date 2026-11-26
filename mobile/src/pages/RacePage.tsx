@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, CircleAlert, Play, RotateCcw, SlidersHorizontal, Square, Undo2, X } from 'lucide-react';
+import { ArrowLeft, CircleAlert, CopyPlus, Play, RotateCcw, SlidersHorizontal, Square, Undo2, X } from 'lucide-react';
 
 import { useI18nStore, useT } from '../i18n';
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
@@ -29,13 +29,16 @@ import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
 import { artifactRoleOf, auditSummaryFallback, buildMobileRaceArtifactSelection } from '../components/RaceStatusPill';
 import { RACE_STAGE_ORDER, isTerminalStage, type RaceRole, type RaceStage } from '@shared/race';
+import { buildRaceCloneSource, hasActiveHostRace } from '@shared/raceM3Ui';
 import { raceCircuitRank } from '@shared/raceRoleState';
+import { preJudgeModeHasRole, RACE_CONFIRM_ARMED_TIMEOUT_MS } from '@shared/raceSpec';
 import {
   pitRolesForStageView,
   resolveRaceAdoptRacer,
   resolveRaceSurfaceActions,
   summarizeRaceSteerBadges,
 } from '@shared/raceViewModel';
+import { useArmedConfirm } from '@shared-ui/hooks/useArmedConfirm';
 import type { RemoteRaceArtifactKind } from '../rpc/protocol';
 
 /** 阶段轨道节点 = 共享阶段序去掉 `config`（未开跑的配置态不占赛道节点）。
@@ -121,21 +124,39 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   // 顶栏总控为全角色（可提前配置后续环节）。
   const [tuneRole, setTuneRole] = useState<RaceRole | null>(null);
   const [tuneOverall, setTuneOverall] = useState(false);
-  const openTuneFor = (role?: RaceRole): void => {
+  const [reopenTuneRounds, setReopenTuneRounds] = useState<number | null>(null);
+  const [laneAutoIntervention, setLaneAutoIntervention] = useState(false);
+  const openTuneFor = (role?: RaceRole, reopenRounds?: number): void => {
     setTuneRole(role ?? null);
     setTuneOverall(false);
+    setReopenTuneRounds(reopenRounds ?? null);
     setTuneOpen(true);
   };
   const openTuneOverall = (): void => {
     setTuneRole(null);
     setTuneOverall(true);
+    setReopenTuneRounds(null);
     setTuneOpen(true);
   };
   const closeTune = (): void => {
     setTuneOpen(false);
     setTuneRole(null);
     setTuneOverall(false);
+    setReopenTuneRounds(null);
   };
+  const allRaces = useRemoteStore((s) => s.races);
+  const pendingRaceIntervention = useRemoteStore((s) => s.pendingRaceIntervention);
+  const clearPendingRaceIntervention = useRemoteStore((s) => s.clearPendingRaceIntervention);
+  const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);
+  const raceViewModels = useRemoteStore((s) => s.raceViewModels);
+
+  useEffect(() => {
+    if (!pendingRaceIntervention || pendingRaceIntervention.raceId !== raceId) return;
+    setLaneAnchorId(undefined);
+    setLaneRole(pendingRaceIntervention.role);
+    setLaneAutoIntervention(true);
+    clearPendingRaceIntervention();
+  }, [pendingRaceIntervention, raceId, clearPendingRaceIntervention]);
   // 错误横幅手动关闭（仅隐藏提示；重试入口仍在横幅/泳道重试钮上），
   // 换一场赛马或错误内容变化时自动复位。
   const [errorDismissed, setErrorDismissed] = useState(false);
@@ -143,16 +164,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   useEffect(() => {
     setErrorDismissed(false);
   }, [raceId, race?.error, race?.updatedAt]);
-  // 顶栏中止二段确认：点击进入 3s 武装态，再次点击执行中止；3s 未确认自动复位。
-  const [stopArmed, setStopArmed] = useState(false);
-  useEffect(() => {
-    if (!stopArmed) return;
-    const timer = window.setTimeout(() => setStopArmed(false), 3000);
-    return () => window.clearTimeout(timer);
-  }, [stopArmed]);
-  useEffect(() => {
-    setStopArmed(false);
-  }, [raceId, race?.interrupted]);
   const parentSession = useMemo(
     () => (race?.parentSessionId ? sessions.find((s) => s.id === race.parentSessionId) : undefined),
     [sessions, race?.parentSessionId],
@@ -221,6 +232,12 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     if (race?.audit?.hasBody) {
       const cfg = race.roles.auditor;
       deliveryChips.push({ kind: 'audit', title: t('raceAuditReport'), engine: cfg?.engine, modelId: cfg?.modelId });
+    }
+    if (race?.hasContextSeed) {
+      deliveryChips.push({
+        kind: 'contextSeed',
+        title: race.contextSeedCount ? t('raceSeedReadback', { n: race.contextSeedCount }) : t('raceContextSeedTab'),
+      });
     }
 
     const totalCount = racerRows.reduce((sum, r) => sum + r.chips.length, 0) + deliveryChips.length;
@@ -325,7 +342,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         // 初审**失败**（无推荐、preJudgeSettled）必须保留，停止态要如实可见。
         .filter((r) => {
           if (r !== 'preJudge') return true;
-          if (race?.preJudgeMode === 'designate') return false;
+          if (!preJudgeModeHasRole(race?.preJudgeMode)) return false;
           return !(race?.stage === 'judging' && Boolean(race?.preJudgeRecommendation));
         }),
     [roles, race?.stage, race?.preJudgeRecommendation, race?.preJudgeMode],
@@ -333,6 +350,18 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const hasRacerC = Boolean(race?.roles.racerC);
   const surface = race ? resolveRaceSurfaceActions(race, { platform: 'mobile', errorDismissed }) : null;
   const steerBadges = useMemo(() => (race ? summarizeRaceSteerBadges(race) : {}), [race]);
+
+  const submitTopbarStop = (): void => {
+    if (!race) return;
+    void stopRace(race.id).then(() => showToast(t('racePageStop')));
+  };
+  const { armed: stopArmed, trigger: triggerStop, reset: resetStopArmed } = useArmedConfirm({
+    timeoutMs: RACE_CONFIRM_ARMED_TIMEOUT_MS,
+    confirmMode: surface?.stageBody.abortConfirmMode ?? 'two-step-3s',
+    resetKey: `${raceId}:${race?.interrupted ? 1 : 0}`,
+    disabled: !race || race.interrupted || !surface?.topbar.canStopRace,
+    onConfirm: submitTopbarStop,
+  });
 
   if (!race) {
     // 尚未成功同步过 race.list：优先显示加载态并继续轮询，而不是直接
@@ -506,17 +535,14 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             type="button"
             onClick={() => {
               if (race.interrupted) {
-                setStopArmed(false);
+                resetStopArmed();
                 setErrorDismissed(false);
                 void resumeRace(race.id).then(() => {
                   const latest = useRemoteStore.getState().raceViewModels?.[race.id];
                   if (!latest || !latest.interrupted) showToast(t('racePageResume'));
                 });
-              } else if (stopArmed) {
-                setStopArmed(false);
-                void stopRace(race.id).then(() => showToast(t('racePageStop')));
               } else {
-                setStopArmed(true);
+                triggerStop();
               }
             }}
             className={`flex h-8 shrink-0 items-center justify-center transition active:scale-90 ${
@@ -847,10 +873,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               </div>
             )}
 
-            {/* 打断横幅（错误横幅关闭或无错误时由 resolveRaceSurfaceActions 裁决展示）。 */}
-            {surface?.banner.showHalted && surface.banner.showTuneStage && (
+            {/* 打断横幅（错误横幅关闭或无错误时由 resolveRaceSurfaceActions 裁决展示）。
+                解耦 showHalted 与 showTuneStage：即使无可调角色，停摆时仍提供主恢复按钮。 */}
+            {surface?.banner.showHalted && (
               <div
-                className="mb-3 flex items-center gap-2 rounded-2xl px-3 py-2"
+                className="mb-3 flex flex-wrap items-center gap-2 rounded-2xl px-3 py-2"
                 style={{
                   border: '1px solid color-mix(in srgb, var(--warn) 40%, transparent)',
                   background: 'color-mix(in srgb, var(--warn) 6%, var(--bg-panel))',
@@ -861,14 +888,29 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                       用中性「已停下」文案（2026-10-27 用户报障：停选手却提示被重启打断）。 */}
                   {t(race.error ? 'raceTuneHaltedHint' : 'raceTuneInterruptedHint')}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => openTuneFor()}
-                  className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl px-3 text-[11.5px] font-medium transition active:scale-[0.98]"
-                  style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
-                >
-                  <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
-                </button>
+                {surface.banner.showTuneStage && (
+                  <button
+                    type="button"
+                    onClick={() => openTuneFor()}
+                    className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl px-3 text-[11.5px] font-medium transition active:scale-[0.98]"
+                    style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+                  >
+                    <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
+                  </button>
+                )}
+                {surface.banner.showResume && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setErrorDismissed(false);
+                      void resumeRace(race.id).then(() => showToast(t('racePageResume')));
+                    }}
+                    className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-xl px-3 text-[11.5px] font-semibold text-white transition active:scale-[0.98]"
+                    style={{ background: 'var(--accent)' }}
+                  >
+                    <Play size={12} /> {t('racePageResume')}
+                  </button>
+                )}
               </div>
             )}
 
@@ -876,7 +918,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             <RaceDecisionCard key={race.id} race={race} onViewArtifact={openArtifact} onTune={() => openTuneFor()} />
 
             {/* 审计卡（审计中/修复回环/未通过人工放行/通过；无审计相关态内部返回 null） */}
-            <RaceAuditCard race={race} onViewArtifact={openArtifact} />
+            <RaceAuditCard
+              race={race}
+              onViewArtifact={openArtifact}
+              onSwapBuilder={(rounds) => openTuneFor('builder', rounds)}
+            />
 
             {isTerminalStage(race.stage) ? (
               <div
@@ -921,12 +967,15 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 <div className="space-y-2">
                   {racerRoles.map((role) => {
                     const laneActions = surface?.laneHeader[role];
+                    const roleView = race.roleViews[role];
                     return (
                       <MobileRaceRoleCard
                         key={role}
                         race={race}
                         role={role}
                         isWinner={adoptedRacer === role}
+                        isDesignatedTarget={roleView?.isDesignatedTarget}
+                        eliminateConfirmMode={surface?.stageBody.eliminateConfirmMode}
                         canStop={laneActions?.showStop ?? false}
                         canRetry={laneActions?.showRetry ?? false}
                         canTune={laneActions?.showTune ?? false}
@@ -942,7 +991,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         currency={currency}
                         cnyRate={cnyRate}
                         onOpen={() => {
+                          if (roleView?.terminalRoleState === 'skipped') return;
                           setLaneAnchorId(undefined);
+                          setLaneAutoIntervention(false);
                           setLaneRole(role);
                         }}
                       />
@@ -963,6 +1014,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 <div className="space-y-2">
                   {executionRoles.map((role) => {
                     const laneActions = surface?.laneHeader[role];
+                    const roleView = race.roleViews[role];
                     return (
                       <MobileRaceRoleCard
                         key={role}
@@ -977,7 +1029,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         currency={currency}
                         cnyRate={cnyRate}
                         onOpen={() => {
+                          if (roleView?.terminalRoleState === 'skipped') return;
                           setLaneAnchorId(undefined);
+                          setLaneAutoIntervention(false);
                           setLaneRole(role);
                         }}
                       />
@@ -992,6 +1046,34 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
 
             {/* 赛马统计卡（有数据才渲染） */}
             <RaceStatsCard race={race} />
+            {isTerminalStage(race.stage) && race.parentSessionId && (() => {
+              const hostActive = hasActiveHostRace(
+                Object.values(raceViewModels ?? {}).length > 0
+                  ? Object.values(raceViewModels ?? {})
+                  : Array.isArray(allRaces)
+                    ? allRaces
+                    : [],
+                race.parentSessionId,
+                race.id,
+              );
+              return (
+                <button
+                  type="button"
+                  disabled={hostActive}
+                  title={hostActive ? t('raceHostActiveNoNewTip') : t('raceCloneConfigTip')}
+                  onClick={() => {
+                    if (hostActive || !race.parentSessionId) return;
+                    setRaceFireClone(buildRaceCloneSource(race));
+                    location.hash = `session/${race.parentSessionId}`;
+                  }}
+                  className="mt-2.5 flex h-9 w-full items-center justify-center gap-1.5 rounded-xl text-[12.5px] font-medium transition active:scale-[0.99] disabled:opacity-40"
+                  style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
+                >
+                  <CopyPlus size={13} />
+                  <span>{t('raceCloneReuseAction')}</span>
+                </button>
+              );
+            })()}
           </>
         )}
       </div>
@@ -1005,9 +1087,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         readOnly={reviewing}
         reviewStage={reviewing ? shown : undefined}
         anchorMessageId={laneAnchorId}
+        autoOpenIntervention={laneAutoIntervention}
         onClose={() => {
           setLaneRole(null);
           setLaneAnchorId(undefined);
+          setLaneAutoIntervention(false);
         }}
         onTune={(role) => openTuneFor(role)}
       />
@@ -1015,9 +1099,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
       {/* 产物正文查看器（方案/反驳/最终方案） */}
       <RaceArtifactSheet
         raceId={raceId}
+        race={race}
         kind={artifactKind}
         title={artifactTitle}
-        roleConfig={artifactKind && race ? race.roles[artifactRoleOf(artifactKind)] : undefined}
+        roleConfig={(() => {
+          const artRole = artifactKind && race ? artifactRoleOf(artifactKind) : undefined;
+          return artRole && race ? race.roles[artRole] : undefined;
+        })()}
         modelLabels={race?.modelLabels}
         fallbackText={artifactFallbackText}
         onQuote={parentSession ? handleQuoteArtifact : undefined}
@@ -1031,6 +1119,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         onClose={closeTune}
         focusRole={tuneRole ?? undefined}
         overall={tuneOverall}
+        reopenRounds={reopenTuneRounds}
       />
     </div>
   );

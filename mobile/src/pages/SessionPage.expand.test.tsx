@@ -536,6 +536,7 @@ describe('SessionPage 输入框原地上浮放大', () => {
       }
     };
 
+    let getComputedStyleSpy: ReturnType<typeof vi.spyOn> | undefined;
     try {
       await act(async () => {
         root.render(<SessionPage sessionId="s-expand-anim" />);
@@ -552,11 +553,28 @@ describe('SessionPage 输入框原地上浮放大', () => {
       });
 
       const slot = host.querySelector<HTMLElement>('[data-composer-phase]')!;
+      const card = host.querySelector<HTMLElement>('[data-composer-card]')!;
       const bodyCol = slot.parentElement!.parentElement!;
+      expect(slot.className, '收缩态 slot 必须保持 flex-col 避免收起落定重建布局树').toContain('flex-col');
+      expect(card.className, '收缩态卡片必须保持 flex-col 避免 textarea 退化为 inline-block 基线回弹').toContain('flex-col');
       let hostHeight = 560;
       Object.defineProperty(bodyCol, 'clientHeight', {
         get: () => hostHeight,
         configurable: true,
+      });
+      const origGetComputedStyle = window.getComputedStyle;
+      getComputedStyleSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+        const style = origGetComputedStyle(el, pseudo);
+        if (el === slot) {
+          return new Proxy(style, {
+            get(target, prop) {
+              if (prop === 'paddingTop') return '4px';
+              const v = Reflect.get(target, prop);
+              return typeof v === 'function' ? v.bind(target) : v;
+            },
+          });
+        }
+        return style;
       });
       slot.getBoundingClientRect = () =>
         ({
@@ -580,7 +598,7 @@ describe('SessionPage 输入框原地上浮放大', () => {
         });
       };
 
-      // 1. 点击放大 → 首帧锁定 118px，双 rAF 后向 560px 插值；rail 全程原位不卸载
+      // 1. 点击放大 → 首帧锁定 118px，双 rAF 后向 560px 插值；rail 全程原位不卸载；占位盒扣除 slot 自身 4px paddingTop
       const expandBtn = host.querySelector<HTMLButtonElement>('button[aria-label="放大输入框"]')!;
       await act(async () => { expandBtn.click(); });
       expect(slot.dataset.composerPhase).toBe('expanding');
@@ -588,6 +606,8 @@ describe('SessionPage 输入框原地上浮放大', () => {
       expect(slot.className).toContain('max-h-full');
       expect(slot.style.transition).toBe('none');
       expect(slot.style.height).toBe('118px');
+      const placeholder = slot.parentElement!.querySelector<HTMLElement>('[aria-hidden="true"]:not([data-composer-backdrop])')!;
+      expect(placeholder.style.height, '占位盒应扣除 floating slot 自身 pt-1，避免与 outerRef 叠算').toBe('114px');
       expect(host.querySelector('.rail-in'), '展开期间行条严禁从 DOM 卸载').toBe(railBefore);
 
       await flushDoubleRaf();
@@ -647,10 +667,13 @@ describe('SessionPage 输入框原地上浮放大', () => {
       expect(slot.dataset.composerPhase).toBe('collapsed');
       expect(slot.dataset.composerFloating).toBeUndefined();
       expect(slot.style.height).toBe('');
+      expect(slot.className).toContain('flex-col');
+      expect(card.className).toContain('flex-col');
       expect(host.querySelector('[data-composer-backdrop]')).toBeNull();
       expect(host.querySelector('.rail-in'), '收起完成后行条仍是同一 DOM 实例（不重播 rail-in）').toBe(railBefore);
       expect(host.querySelector('textarea')).toBe(textarea);
     } finally {
+      getComputedStyleSpy?.mockRestore();
       window.requestAnimationFrame = origRaf;
       window.cancelAnimationFrame = origCaf;
       globalThis.ResizeObserver = OrigRO;

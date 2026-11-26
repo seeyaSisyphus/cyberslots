@@ -9,6 +9,7 @@ import { keepsAdapterResident } from '@shared/interactionPolicy';
 import { sessionPolicyFor } from '@shared/sessionPolicy';
 import {
   antigravityAccountPoolSupported,
+  formatAntigravityAccountLabel,
   isAntigravityAccountSlot,
   type AntigravityAccountSlotId,
 } from '@shared/antigravity';
@@ -1093,6 +1094,10 @@ export class SessionRuntimeLifecycle {
     );
   }
 
+  private antigravityAccountLabel(slot: AntigravityAccountSlotId): string {
+    return formatAntigravityAccountLabel(slot, this.host.agyRecovery.slotEmail?.(slot));
+  }
+
   private assertManualSwitchPreconditions(s: LiveSession, sessionId: string, targetSlot: AntigravityAccountSlotId): void {
     const busy =
       this.host.hasPendingWork?.(sessionId, true, true) === true ||
@@ -1110,21 +1115,22 @@ export class SessionRuntimeLifecycle {
     }
     const recovery = this.host.agyRecovery;
     if (recovery.hasSlot && !recovery.hasSlot(targetSlot)) {
-      throw new Error(L(`Antigravity 账号槽 ${targetSlot} 不存在`, `Antigravity account slot ${targetSlot} does not exist`));
+      throw new Error(L(`Antigravity #${targetSlot} 不存在`, `Antigravity #${targetSlot} does not exist`));
     }
+    const targetLabel = this.antigravityAccountLabel(targetSlot);
     if (recovery.isSlotUsable && !recovery.isSlotUsable(targetSlot)) {
       throw new Error(
         L(
-          `Antigravity 账号 ${targetSlot} 当前不可用（未登录、受限或凭据未隔离）`,
-          `Antigravity account ${targetSlot} is currently unavailable (signed out, restricted, or not isolated)`,
+          `Antigravity ${targetLabel} 当前不可用（未登录、受限或凭据未隔离）`,
+          `Antigravity ${targetLabel} is currently unavailable (signed out, restricted, or not isolated)`,
         ),
       );
     }
     if (s.meta.modelId && recovery.isSlotModelUnavailable?.(targetSlot, s.meta.modelId)) {
       throw new Error(
         L(
-          `Antigravity 账号 ${targetSlot} 不支持当前模型 ${s.meta.modelId}（可能缺少 Pro 会员或对应模型通道），请先更换模型或选择其他账号`,
-          `Antigravity account ${targetSlot} does not support model ${s.meta.modelId} (Pro membership or required channel missing). Pick another model or account`,
+          `Antigravity ${targetLabel} 不支持当前模型 ${s.meta.modelId}（可能缺少 Pro 会员或对应模型通道），请先更换模型或选择其他账号`,
+          `Antigravity ${targetLabel} does not support model ${s.meta.modelId} (Pro membership or required channel missing). Pick another model or account`,
         ),
       );
     }
@@ -1176,14 +1182,13 @@ export class SessionRuntimeLifecycle {
       void this.host.refreshSwarmSnapshot?.(sessionId);
       this.host.notifyMetasChanged?.();
       if (hadMessages) {
-        const email = recovery.slotEmail?.(targetSlot);
-        const emailNote = email ? ` (${email})` : '';
+        const targetLabel = this.antigravityAccountLabel(targetSlot);
         try {
           await this.host.appendSystemText?.(
             sessionId,
             L(
-              `⇄ 已将本对话账号切换为 Antigravity 账号 ${targetSlot}${emailNote}，后续提问将携带本地上下文继续。`,
-              `⇄ Switched this conversation to Antigravity account ${targetSlot}${emailNote}. Future turns will continue with local context.`,
+              `⇄ 已将本对话账号切换为 Antigravity ${targetLabel}，后续提问将携带本地上下文继续。`,
+              `⇄ Switched this conversation to Antigravity ${targetLabel}. Future turns will continue with local context.`,
             ),
           );
         } catch (err) {
@@ -1299,11 +1304,12 @@ export class SessionRuntimeLifecycle {
     const recovery = this.host.agyRecovery;
     if (!recovery?.isSlotUsable || recovery.isSlotUsable(slot)) return;
     const nextSlot = recovery.pickUsableSlot?.({ excludeSlot: slot, modelId: s.meta.modelId });
+    const fromLabel = this.antigravityAccountLabel(slot);
     if (nextSlot === undefined) {
       throw new Error(
         L(
-          `Antigravity 账号槽 ${slot} 不可用或已被移除，且没有其他可用账号`,
-          `Antigravity account slot ${slot} is unavailable or removed, and no other usable account is available`,
+          `Antigravity ${fromLabel} 不可用或已被移除，且没有其他可用账号`,
+          `Antigravity ${fromLabel} is unavailable or removed, and no other usable account is available`,
         ),
       );
     }
@@ -1311,14 +1317,15 @@ export class SessionRuntimeLifecycle {
     await this.host.seedHistoryFor(s.meta.id, { replayOriginal: false });
     if (!this.runtimeStartStillCurrent(s, genAtStart, epochAtStart)) return;
     const fallback = this.maybeFallbackAntigravityModel(s, nextSlot);
+    const toLabel = this.antigravityAccountLabel(nextSlot);
     const notice = fallback
       ? L(
-          `⚠ Antigravity 账号 ${slot} 不可用或已被移除，已自动切换到账号 ${nextSlot}，并因原模型 ${fallback.fromModelId} 在新账号不可用自动回退为 ${fallback.toModelId}。`,
-          `⚠ Antigravity account ${slot} is unavailable or removed. Switched to account ${nextSlot} and fell back from unsupported model ${fallback.fromModelId} to ${fallback.toModelId}.`,
+          `⚠ Antigravity ${fromLabel} 不可用或已被移除，已自动切换到 ${toLabel}，并因原模型 ${fallback.fromModelId} 在新账号不可用自动回退为 ${fallback.toModelId}。`,
+          `⚠ Antigravity ${fromLabel} is unavailable or removed. Switched to ${toLabel} and fell back from unsupported model ${fallback.fromModelId} to ${fallback.toModelId}.`,
         )
       : L(
-          `⚠ Antigravity 账号 ${slot} 不可用或已被移除，已自动切换到账号 ${nextSlot} 并交接上下文。`,
-          `⚠ Antigravity account ${slot} is unavailable or removed. Automatically switched to account ${nextSlot} and handed over context.`,
+          `⚠ Antigravity ${fromLabel} 不可用或已被移除，已自动切换到 ${toLabel} 并交接上下文。`,
+          `⚠ Antigravity ${fromLabel} is unavailable or removed. Automatically switched to ${toLabel} and handed over context.`,
         );
     await this.commitAntigravitySlotMigration(s, slot, nextSlot, notice, fallback);
   }
@@ -1345,13 +1352,15 @@ export class SessionRuntimeLifecycle {
       await this.host.seedHistoryFor(s.meta.id, { replayOriginal: false });
       if (!this.runtimeStartAliveForHeal(s, genAtStart)) return 'none';
       if (s.desiredModel && s.desiredModel !== s.meta.modelId) return 'none';
+      const fromLabel = this.antigravityAccountLabel(res.fromSlot);
+      const toLabel = this.antigravityAccountLabel(res.toSlot);
       await this.commitAntigravitySlotMigration(
         s,
         res.fromSlot,
         res.toSlot,
         L(
-          `⚠ Antigravity 账号 ${res.fromSlot} 的模型 ${res.modelId} 不可用（可能 Pro 会员已失效），已自动切换到账号 ${res.toSlot} 并交接上下文。`,
-          `⚠ Model ${res.modelId} is unavailable on Antigravity account ${res.fromSlot} (Pro membership may have expired). Automatically switched to account ${res.toSlot} and handed over context.`,
+          `⚠ Antigravity ${fromLabel} 的模型 ${res.modelId} 不可用（可能 Pro 会员已失效），已自动切换到 ${toLabel} 并交接上下文。`,
+          `⚠ Model ${res.modelId} is unavailable on Antigravity ${fromLabel} (Pro membership may have expired). Automatically switched to ${toLabel} and handed over context.`,
         ),
       );
       return 'slot-switched';
@@ -1512,6 +1521,8 @@ export class SessionRuntimeLifecycle {
           );
         }
         if (this.host.getMessages(s.meta.id).length > 0) {
+          const fromLabel = this.antigravityAccountLabel(fromSlot);
+          const toLabel = this.antigravityAccountLabel(nextSlot);
           const reasonZh = reason === 'removed' ? '已移除' : reason === 'logged-out' ? '已退出登录' : '已不可用';
           const reasonEn = reason === 'removed' ? 'was removed' : reason === 'logged-out' ? 'was signed out' : 'became unavailable';
           try {
@@ -1519,12 +1530,12 @@ export class SessionRuntimeLifecycle {
               s.meta.id,
               fallback
                 ? L(
-                    `⚠ Antigravity 账号 ${fromSlot} ${reasonZh}，已自动将该会话迁移到账号 ${nextSlot}；因原模型 ${fallback.fromModelId} 不可用，已自动回退为 ${fallback.toModelId}，并携带本地上下文继续。`,
-                    `⚠ Antigravity account ${fromSlot} ${reasonEn}. Migrated this session to account ${nextSlot} and fell back from unsupported model ${fallback.fromModelId} to ${fallback.toModelId} with local context.`,
+                    `⚠ Antigravity ${fromLabel} ${reasonZh}，已自动将该会话迁移到 ${toLabel}；因原模型 ${fallback.fromModelId} 不可用，已自动回退为 ${fallback.toModelId}，并携带本地上下文继续。`,
+                    `⚠ Antigravity ${fromLabel} ${reasonEn}. Migrated this session to ${toLabel} and fell back from unsupported model ${fallback.fromModelId} to ${fallback.toModelId} with local context.`,
                   )
                 : L(
-                    `⚠ Antigravity 账号 ${fromSlot} ${reasonZh}，已自动将该会话迁移到账号 ${nextSlot}，并携带本地上下文继续。`,
-                    `⚠ Antigravity account ${fromSlot} ${reasonEn}. Automatically migrated this session to account ${nextSlot} with local context.`,
+                    `⚠ Antigravity ${fromLabel} ${reasonZh}，已自动将该会话迁移到 ${toLabel}，并携带本地上下文继续。`,
+                    `⚠ Antigravity ${fromLabel} ${reasonEn}. Automatically migrated this session to ${toLabel} with local context.`,
                   ),
             );
           } catch (err) {

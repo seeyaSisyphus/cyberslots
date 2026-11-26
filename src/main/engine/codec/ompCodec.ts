@@ -81,7 +81,7 @@ import { isAbsolutePath, relativePath } from '../../util/pathFlavor';
 import { ompSessionStorage } from '../ompShared/ompHome';
 import { collectNativeImages, publishContentAddressedFile, type NativeImagePayload } from './imagePayload';
 import { DEFAULT_MAX_IMAGE_BYTES } from './inlineImages';
-import { answeredLabel, toolResultBody } from './nativeShared';
+import { answeredLabel, toolResultBody, userMessageTextWithSelections } from './nativeShared';
 // 子代理卡的**判据与随行文案**（跨引擎单一真源）：判据五处共用一份（见该文件头），
 // 目标/结果的如实拼装（缺失/截断/回执标注）也走同一实现 —— 五个引擎对同一张卡
 // 必须说同一句话。
@@ -500,8 +500,9 @@ export function encodeOmpTranscript(
     stats.imagesSkipped += skippedImages;
     const extras: string[] = [];
     if (plain.length) extras.push(`附件: ${plain.join(', ')}`);
+    const baseText = userMessageTextWithSelections(m);
     return {
-      text: extras.length ? `${m.text}\n（${extras.join('；')}）` : m.text,
+      text: extras.length ? `${baseText}\n（${extras.join('；')}）` : baseText,
       images: images.map(imageBlock),
     };
   };

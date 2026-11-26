@@ -229,4 +229,215 @@ describe('SelectSheet 移动端选择器抽屉与系统返回键拦截', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('打开抽屉时仅通过容器 scrollTop 自动居中定位当前选中项，且不调用 scrollIntoView', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const scrollIntoViewSpy = vi.fn();
+    Element.prototype.scrollIntoView = scrollIntoViewSpy;
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const options = Array.from({ length: 13 }, (_, idx) => ({
+      value: String(idx + 1),
+      label: `账号 ${idx + 1}`,
+    }));
+
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.className.includes('overflow-y-auto')) {
+        return { top: 200, bottom: 440, left: 0, right: 360, width: 360, height: 240, x: 0, y: 200, toJSON: () => ({}) } as DOMRect;
+      }
+      if (this.getAttribute('data-select-selected') === 'true') {
+        return { top: 200 + 8 * 52, bottom: 200 + 9 * 52, left: 0, right: 360, width: 360, height: 52, x: 0, y: 200 + 8 * 52, toJSON: () => ({}) } as DOMRect;
+      }
+      return origRect.call(this);
+    });
+    const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    const origScrollH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get() {
+        return (this as HTMLElement).className?.includes('overflow-y-auto') ? 240 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+      configurable: true,
+      get() {
+        return (this as HTMLElement).className?.includes('overflow-y-auto') ? 13 * 52 : 0;
+      },
+    });
+
+    try {
+      // 模拟真实交互从 open=false 转为 open=true（覆盖 Sheet useEnterLeave 延后挂载期）
+      await act(async () => {
+        root.render(
+          <SelectSheet
+            open={false}
+            portal={false}
+            onClose={vi.fn()}
+            title="切换本对话账号"
+            value="9"
+            options={options}
+            onChange={vi.fn()}
+          />,
+        );
+      });
+      expect(host.querySelector('.overflow-y-auto')).toBeNull();
+
+      await act(async () => {
+        root.render(
+          <SelectSheet
+            open={true}
+            portal={false}
+            onClose={vi.fn()}
+            title="切换本对话账号"
+            value="9"
+            options={options}
+            onChange={vi.fn()}
+          />,
+        );
+      });
+
+      const scroller = host.querySelector<HTMLDivElement>('.overflow-y-auto')!;
+      // (8 * 52) - (240 - 52) / 2 = 416 - 94 = 322
+      expect(scroller.scrollTop).toBe(322);
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+
+      // 用户手滑到别的偏移后，选项数据因刷新重建（未关重开）不会抢回 scrollTop
+      scroller.scrollTop = 50;
+      await act(async () => {
+        root.render(
+          <SelectSheet
+            open={true}
+            portal={false}
+            onClose={vi.fn()}
+            title="切换本对话账号"
+            value="9"
+            options={[...options]}
+            onChange={vi.fn()}
+          />,
+        );
+      });
+      expect(scroller.scrollTop).toBe(50);
+    } finally {
+      rectSpy.mockRestore();
+      if (origClientH) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientH);
+      if (origScrollH) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', origScrollH);
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('trailing 行与 listStyle="model" 的 [data-current] 同样自动居中，且支持 searchable 过滤', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const options = Array.from({ length: 10 }, (_, idx) => ({
+      value: `v-${idx + 1}`,
+      label: `条目 ${idx + 1}`,
+      selectedTag: idx === 7 ? '当前使用' : undefined,
+      sublabelContent: <span data-rich-sub={idx + 1}>90%/100%</span>,
+      trailing: <span data-trailing={idx + 1}>R{idx + 1}</span>,
+    }));
+
+    const origRect = HTMLElement.prototype.getBoundingClientRect;
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.className.includes('overflow-y-auto')) {
+        return { top: 100, bottom: 340, left: 0, right: 360, width: 360, height: 240, x: 0, y: 100, toJSON: () => ({}) } as DOMRect;
+      }
+      if (this.getAttribute('data-select-selected') === 'true' || this.hasAttribute('data-current')) {
+        return { top: 100 + 7 * 52, bottom: 100 + 8 * 52, left: 0, right: 360, width: 360, height: 52, x: 0, y: 100 + 7 * 52, toJSON: () => ({}) } as DOMRect;
+      }
+      return origRect.call(this);
+    });
+    const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight');
+    const origScrollH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight');
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get() {
+        return (this as HTMLElement).className?.includes('overflow-y-auto') ? 240 : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+      configurable: true,
+      get() {
+        return (this as HTMLElement).className?.includes('overflow-y-auto') ? 10 * 52 : 0;
+      },
+    });
+
+    try {
+      // 1. trailing 外包容器上的 data-select-selected="true"
+      await act(async () => {
+        root.render(
+          <SelectSheet
+            open={true}
+            portal={false}
+            onClose={vi.fn()}
+            title="带后缀选项"
+            value="v-8"
+            searchable
+            searchPlaceholder="搜索条目…"
+            options={options}
+            onChange={vi.fn()}
+          />,
+        );
+      });
+      // (7 * 52) - (240 - 52) / 2 = 364 - 94 = 270
+      expect(host.querySelector<HTMLDivElement>('.overflow-y-auto')?.scrollTop).toBe(270);
+      // 富副标题下 selectedTag 与 ✓ 留在首行不挤占 sublabelContent 宽度
+      const tagEl = host.querySelector('[data-account-selected-tag]');
+      expect(tagEl?.textContent).toBe('当前使用');
+      expect(tagEl?.closest('.flex')?.textContent).toContain('条目 8');
+
+      // searchable 过滤
+      const input = host.querySelector<HTMLInputElement>('input[placeholder="搜索条目…"]')!;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(input, '条目 10');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(host.textContent).toContain('条目 10');
+      expect(host.textContent).not.toContain('条目 2');
+
+      // 2. listStyle="model" 的 [data-current]
+      await act(async () => {
+        root.render(
+          <SelectSheet
+            open={false}
+            portal={false}
+            onClose={vi.fn()}
+            title="模型列表"
+            listStyle="model"
+            value="v-8"
+            options={options.map((o) => ({ value: o.value, label: o.label }))}
+            onChange={vi.fn()}
+          />,
+        );
+      });
+      await act(async () => {
+        root.render(
+          <SelectSheet
+            open={true}
+            portal={false}
+            onClose={vi.fn()}
+            title="模型列表"
+            listStyle="model"
+            value="v-8"
+            options={options.map((o) => ({ value: o.value, label: o.label }))}
+            onChange={vi.fn()}
+          />,
+        );
+      });
+      expect(host.querySelector<HTMLDivElement>('.overflow-y-auto')?.scrollTop).toBe(270);
+    } finally {
+      rectSpy.mockRestore();
+      if (origClientH) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientH);
+      if (origScrollH) Object.defineProperty(HTMLElement.prototype, 'scrollHeight', origScrollH);
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });

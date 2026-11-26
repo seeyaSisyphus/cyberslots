@@ -5,8 +5,10 @@
  * 统一采用 CyberSlots 极简通透毛玻璃抽屉、触觉反馈、分组与即时搜索能力。
  */
 
-import { useCallback, useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, ChevronDown, Search, X } from 'lucide-react';
+
+import { computeCenteredScrollTop } from '@shared/scrollReveal';
 
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useT } from '../i18n';
@@ -18,6 +20,10 @@ export interface SelectOption<T extends string = string> {
   value: T;
   label: string;
   sublabel?: string;
+  /** 可选富文本副标题（非 pending 态覆盖纯文本 sublabel 渲染，仍保留 sublabel 供搜索与流光兜底）。 */
+  sublabelContent?: ReactNode;
+  /** 选中态展示在勾选图标左侧的简短状态标记（如「当前使用」），仅与勾选同行显示不另起一行。 */
+  selectedTag?: string;
   group?: string;
   /** 组头展示名（provider 友好名）；缺省回落 `group`。`listStyle="model"` 下透传给
    *  `ModelList`（与对话内模型列表同源同形）。 */
@@ -35,6 +41,8 @@ export interface SelectSheetProps<T extends string = string> {
   title?: string;
   /** 标题栏右侧、关闭按钮左侧的附加操作区（如刷新按钮）。 */
   headerExtra?: ReactNode;
+  /** 列表顶部状态横幅（如进行中只读提示）。 */
+  banner?: ReactNode;
   value: T;
   options: SelectOption<T>[];
   onChange: (value: T) => void;
@@ -54,6 +62,7 @@ export function SelectSheet<T extends string = string>({
   onClose,
   title,
   headerExtra,
+  banner,
   value,
   options,
   onChange,
@@ -65,7 +74,6 @@ export function SelectSheet<T extends string = string>({
   dismissable,
   listStyle = 'default',
 }: SelectSheetProps<T>): JSX.Element | null {
-  const t = useT();
   const [query, setQuery] = useState('');
 
   const handleClose = useCallback((): void => {
@@ -74,6 +82,83 @@ export function SelectSheet<T extends string = string>({
   }, [onClose]);
 
   useBackIntercept(open, handleClose, { modal: 'select-sheet' });
+
+  return (
+    <Sheet
+      open={open}
+      onClose={handleClose}
+      dock
+      portal={portal}
+      dismissable={dismissable}
+      cardClassName="bg-bg text-ink max-h-[82vh]"
+    >
+      <SelectSheetBody
+        open={open}
+        onClose={handleClose}
+        title={title}
+        headerExtra={headerExtra}
+        banner={banner}
+        value={value}
+        options={options}
+        onChange={onChange}
+        closeOnSelect={closeOnSelect}
+        searchable={searchable}
+        searchPlaceholder={searchPlaceholder}
+        emptyText={emptyText}
+        listStyle={listStyle}
+        query={query}
+        setQuery={setQuery}
+      />
+    </Sheet>
+  );
+}
+
+/**
+ * SelectSheet 内部主体：挂载在 `<Sheet>` 内部（而非外层），确保 `open: false -> true`
+ * 经 `Sheet` 的 `useEnterLeave` 延迟挂载时，`useLayoutEffect` 必在列表 DOM 真实入树后同步运行。
+ */
+function SelectSheetBody<T extends string = string>({
+  open,
+  onClose,
+  title,
+  headerExtra,
+  banner,
+  value,
+  options,
+  onChange,
+  closeOnSelect,
+  searchable,
+  searchPlaceholder,
+  emptyText,
+  listStyle,
+  query,
+  setQuery,
+}: {
+  open: boolean;
+  onClose: () => void;
+  title?: string;
+  headerExtra?: ReactNode;
+  banner?: ReactNode;
+  value: T;
+  options: SelectOption<T>[];
+  onChange: (value: T) => void;
+  closeOnSelect: boolean;
+  searchable?: boolean;
+  searchPlaceholder?: string;
+  emptyText?: string;
+  listStyle: 'default' | 'model';
+  query: string;
+  setQuery: (q: string) => void;
+}): JSX.Element {
+  const t = useT();
+  const listRef = useRef<HTMLDivElement>(null);
+  const locatedForOpenRef = useRef(false);
+  const prevValueRef = useRef(value);
+  if (prevValueRef.current !== value) {
+    prevValueRef.current = value;
+    locatedForOpenRef.current = false;
+  }
+
   // 选项较多（>= 7）且未显式指定 searchable 时，自动启用搜索
   const enableSearch = searchable ?? options.length >= 7;
 
@@ -108,22 +193,38 @@ export function SelectSheet<T extends string = string>({
     return Array.from(map.entries()).map(([group, items]) => ({ group, items }));
   }, [filtered]);
 
+  // 打开抽屉后仅首次定位：只改列表容器 scrollTop 把当前选中项居中带入视窗（不用 scrollIntoView）。
+  useLayoutEffect(() => {
+    if (!open) {
+      locatedForOpenRef.current = false;
+      return;
+    }
+    if (locatedForOpenRef.current || query.trim()) return;
+    const scroller = listRef.current;
+    const target = scroller?.querySelector<HTMLElement>('[data-select-selected="true"], [data-current]');
+    if (!scroller || !target || scroller.clientHeight <= 0) return;
+    const sRect = scroller.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    scroller.scrollTop = computeCenteredScrollTop({
+      scrollTop: scroller.scrollTop,
+      containerTop: sRect.top,
+      containerHeight: scroller.clientHeight,
+      scrollHeight: scroller.scrollHeight,
+      targetTop: tRect.top,
+      targetHeight: tRect.height,
+    });
+    locatedForOpenRef.current = true;
+  }, [open, query, listStyle, value, filtered]);
+
   const handlePick = (opt: SelectOption<T>): void => {
     if (opt.disabled || opt.pending) return;
     haptics.selection();
     onChange(opt.value);
-    if (closeOnSelect) handleClose();
+    if (closeOnSelect) onClose();
   };
 
   return (
-    <Sheet
-      open={open}
-      onClose={handleClose}
-      dock
-      portal={portal}
-      dismissable={dismissable}
-      cardClassName="bg-bg text-ink max-h-[82vh]"
-    >
+    <>
       {/* 标题栏 */}
       <div className="flex items-center justify-between gap-2 px-4 pb-2 pt-3">
         <h3 className="min-w-0 truncate text-[15px] font-semibold tracking-tight text-ink">{title || t('model')}</h3>
@@ -132,7 +233,7 @@ export function SelectSheet<T extends string = string>({
           <button
             onClick={() => {
               haptics.impact('light');
-              handleClose();
+              onClose();
             }}
             className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
             aria-label={t('close')}
@@ -165,8 +266,11 @@ export function SelectSheet<T extends string = string>({
         </div>
       )}
 
+      {/* 状态提示横幅 */}
+      {banner}
+
       {/* 选项列表 */}
-      <div className="no-scrollbar min-h-0 flex-1 overflow-y-auto px-3 pb-8 pt-1">
+      <div ref={listRef} className="no-scrollbar min-h-0 flex-1 overflow-y-auto px-3 pb-8 pt-1">
         {filtered.length === 0 ? (
           <div className="py-8 text-center text-[12.5px] text-ink-faint">
             {emptyText || t('noOptions')}
@@ -192,9 +296,19 @@ export function SelectSheet<T extends string = string>({
                 {items.map((opt) => {
                   const selected = opt.value === value;
                   const isPending = opt.pending === true;
+                  const hasRichSublabel = !isPending && Boolean(opt.sublabelContent);
+                  const statusAccessory = isPending ? (
+                    <BrandSpinner size={15} color="var(--accent)" />
+                  ) : selected ? (
+                    <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-accent">
+                      {opt.selectedTag ? <span data-account-selected-tag>{opt.selectedTag}</span> : null}
+                      <Check size={15} className="shrink-0 text-accent" strokeWidth={2.5} />
+                    </span>
+                  ) : null;
                   const pickBtn = (
                     <button
                       key={opt.trailing ? undefined : opt.value}
+                      data-select-selected={!opt.trailing && selected ? 'true' : undefined}
                       disabled={opt.disabled || isPending}
                       aria-busy={isPending || undefined}
                       onClick={() => handlePick(opt)}
@@ -207,25 +321,34 @@ export function SelectSheet<T extends string = string>({
                       } ${opt.disabled && !isPending ? 'opacity-40 cursor-not-allowed' : ''}`}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13px]">{opt.label}</div>
-                        {opt.sublabel && (
+                        {hasRichSublabel ? (
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0 flex-1 truncate text-[13px]">{opt.label}</div>
+                            {statusAccessory}
+                          </div>
+                        ) : (
+                          <div className="truncate text-[13px]">{opt.label}</div>
+                        )}
+                        {hasRichSublabel ? (
+                          <div className="mt-1 text-[11px]">{opt.sublabelContent}</div>
+                        ) : opt.sublabel ? (
                           <div
                             className={`truncate text-[11px] ${isPending ? 'activity-text' : 'text-ink-faint'}`}
                             data-text={isPending ? opt.sublabel : undefined}
                           >
                             {opt.sublabel}
                           </div>
-                        )}
+                        ) : null}
                       </div>
-                      {isPending ? (
-                        <BrandSpinner size={15} color="var(--accent)" />
-                      ) : selected ? (
-                        <Check size={16} className="shrink-0 text-accent" strokeWidth={2.5} />
-                      ) : null}
+                      {!hasRichSublabel ? statusAccessory : null}
                     </button>
                   );
                   return opt.trailing ? (
-                    <div key={opt.value} className="flex items-center gap-1">
+                    <div
+                      key={opt.value}
+                      data-select-selected={selected ? 'true' : undefined}
+                      className="flex items-center gap-1"
+                    >
                       {pickBtn}
                       {opt.trailing}
                     </div>
@@ -238,13 +361,14 @@ export function SelectSheet<T extends string = string>({
           </div>
         )}
       </div>
-    </Sheet>
+    </>
   );
 }
 
 export interface MobileSelectProps<T extends string = string> {
   title?: string;
   headerExtra?: ReactNode;
+  banner?: ReactNode;
   value: T;
   options: SelectOption<T>[];
   onChange: (value: T) => void;
@@ -268,6 +392,7 @@ export interface MobileSelectProps<T extends string = string> {
 export function MobileSelect<T extends string = string>({
   title,
   headerExtra,
+  banner,
   value,
   options,
   onChange,
@@ -332,6 +457,7 @@ export function MobileSelect<T extends string = string>({
         }}
         title={title}
         headerExtra={headerExtra}
+        banner={banner}
         value={value}
         options={options}
         onChange={onChange}

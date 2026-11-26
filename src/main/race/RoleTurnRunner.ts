@@ -420,19 +420,19 @@ export class RoleTurnRunner {
       adapterEpoch,
     };
     const ownerStage = isWorkStage(g.stage) ? g.stage : undefined;
-    const closeTurnWindow = this.host.openTurnWindow(g);
-    const closeRoleWindow = this.host.openRoleTurnWindow(g, sessionId);
-    let windowsClosed = false;
-    const closeWindow = (): void => {
-      if (windowsClosed) return;
-      windowsClosed = true;
-      closeRoleWindow();
-      closeTurnWindow();
-    };
 
     return new Promise<string>((resolve, reject) => {
       const now = this.nowMs();
       let off: () => void = () => undefined;
+      let closeTurnWindow: () => void = () => undefined;
+      let closeRoleWindow: () => void = () => undefined;
+      let windowsClosed = false;
+      const closeWindow = (): void => {
+        if (windowsClosed) return;
+        windowsClosed = true;
+        closeRoleWindow();
+        closeTurnWindow();
+      };
 
       const detachAttempt = (): void => {
         if (this.attempts.get(key) === active) {
@@ -495,6 +495,16 @@ export class RoleTurnRunner {
 
       this.attempts.set(key, active);
       this.sessionToKey.set(sessionId, key);
+
+      // R11 P1-1：必须先登记 attempts 再开计时窗，确保 openTurnWindow / openRoleTurnWindow
+      // 同步广播 race.timer / race.roleTimer 投影时 isRoleTurnSettling 恒为 true，绝不闪 stopped。
+      try {
+        closeTurnWindow = this.host.openTurnWindow(g);
+        closeRoleWindow = this.host.openRoleTurnWindow(g, sessionId);
+      } catch (err) {
+        finishFailed('failed', err);
+        return;
+      }
 
       off = this.host.onTurnEnded(
         sessionId,
@@ -626,10 +636,16 @@ export class RoleTurnRunner {
       completing?.sessionId ??
       this.host.resolveSessionId?.(raceId, role);
 
+    const foregroundBusy = Boolean(sessionId && this.isForegroundBusy(sessionId));
     const idleBgDrain =
       Boolean(sessionId) &&
-      ((active?.state === 'bg-drain' && active.foregroundIdle) ||
-        (this.isAwaitingBgDrain(sessionId!) && !this.isForegroundBusy(sessionId!)));
+      !foregroundBusy &&
+      ((active?.state === 'bg-drain' && active.foregroundIdle) || this.isAwaitingBgDrain(sessionId!));
+    const idleSettling =
+      Boolean(sessionId) &&
+      !foregroundBusy &&
+      active?.state === 'settling' &&
+      (Boolean(this.host.isForegroundBusy) || active.foregroundIdle);
 
     if (mode === 'user-stop') {
       const busy =
@@ -651,31 +667,44 @@ export class RoleTurnRunner {
         }
         return { stopped: true, hadActiveAttempt: true };
       }
+      if (idleSettling && active && !active.settled) {
+        active.cancelUserStop();
+        return { stopped: true, hadActiveAttempt: true };
+      }
       this.host.cancelTurn(sessionId);
       return { stopped: true, hadActiveAttempt: Boolean(active) };
     }
 
-    // 'supersede' | 'retire-session'：严格遵循 ① 叫停/清等待 → ② 关计时窗 → ③ 解绑会话
+    // 'supersede' | 'retire-session'：严格遵循 ① 叫停/清等待 → ② 关计时窗 → ③ 解绑会话（契约 350）
+    // 先摘除 onTurnEnded 监听再叫停：防同步 cancelTurn 在回调里抢先落成 user-abort，
+    // 同时保持 cancelTurn → closeRoleWindow / closeTurnWindow → onRetireSession 严格顺序。
     const cancelHost = opts?.cancelHost ?? true;
     const shouldCallCancel =
       Boolean(sessionId) &&
       cancelHost &&
       !idleBgDrain &&
+      !idleSettling &&
       (opts?.cancelIfIdle !== false || Boolean(active) || Boolean(this.host.isSessionBusy?.(sessionId!)));
 
-    if (shouldCallCancel && sessionId) {
-      this.host.cancelTurn(sessionId);
-    } else if (sessionId && idleBgDrain) {
-      this.unmarkBgDrain(sessionId);
+    if (active && !active.settled) {
+      active.offTurnEnded();
     }
 
-    if (retryWait) {
-      retryWait.abort(mode);
-    }
-    if (active && !active.settled) {
-      active.supersede();
-    } else if (active) {
-      active.closeWindow();
+    try {
+      if (shouldCallCancel && sessionId) {
+        this.host.cancelTurn(sessionId);
+      } else if (sessionId && idleBgDrain) {
+        this.unmarkBgDrain(sessionId);
+      }
+    } finally {
+      if (retryWait) {
+        retryWait.abort(mode);
+      }
+      if (active && !active.settled) {
+        active.supersede();
+      } else if (active) {
+        active.closeWindow();
+      }
     }
 
     if (sessionId && this.bgDrains.has(sessionId)) {

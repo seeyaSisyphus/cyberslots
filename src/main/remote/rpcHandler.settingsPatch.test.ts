@@ -147,47 +147,43 @@ describe('sanitizeRemotePublicPatch — Composer 布局增量写', () => {
           placements: { plan: 'menu', goal: 'inline', race: 'menu' },
         },
         mobile: {
-          placements: { goal: 'inline', tower: 'menu', voice: 'menu' },
+          placements: { expand: 'menu' },
         },
         mobileActiveShortcuts: false,
       },
     });
 
-  it('只改移动端与快捷开关：忽略桌面端修改，保留其它设备动作', () => {
+  it('只改移动端与快捷开关：忽略桌面端修改与移动端非法 inline，保留其它设备动作', () => {
     const patch = sanitizeRemotePublicPatch(
       {
         composerLayout: {
           desktop: { placements: { plan: 'inline' } },
-          mobile: { placements: { plan: 'inline' }, order: ['plan', 'goal'] },
+          mobile: { placements: { plan: 'inline', expand: 'auto' }, order: ['plan', 'goal'] },
         },
       },
       base(),
     );
     expect(patch?.composerLayout).toEqual({
       mobile: {
-        placements: { plan: 'inline' },
+        placements: { expand: 'auto' },
         order: [
           'plan',
           'goal',
-          'race',
-          'xagent',
-          'files',
           'photos',
-          'voice',
+          'files',
           'expand',
           'permission',
           'swarm',
           'tower',
+          'race',
+          'xagent',
         ],
       },
     });
 
     const layout = mergeComposerLayout(base().composerLayout, patch?.composerLayout);
     expect(layout.desktop).toEqual(base().composerLayout?.desktop);
-    expect(layout.mobile?.placements).toEqual({
-      ...base().composerLayout?.mobile?.placements,
-      plan: 'inline',
-    });
+    expect(layout.mobile?.placements).toBeUndefined();
     expect(layout.mobile?.order?.[0]).toBe('plan');
   });
 
@@ -196,23 +192,24 @@ describe('sanitizeRemotePublicPatch — Composer 布局增量写', () => {
       {
         composerLayout: {
           desktop: null,
-          mobile: { placements: { goal: null }, order: null },
+          mobile: { placements: { expand: null }, order: null },
         },
       },
       base(),
     );
-    expect(patch?.composerLayout).toEqual({ mobile: { placements: { goal: null }, order: null } });
+    expect(patch?.composerLayout).toEqual({ mobile: { placements: { expand: null }, order: null } });
 
     const layout = mergeComposerLayout(base().composerLayout, patch?.composerLayout);
     expect(layout.desktop?.placements).toEqual({ plan: 'menu', goal: 'inline', race: 'menu' });
-    expect(layout.mobile?.placements).toEqual({ tower: 'menu', voice: 'menu' });
+    expect(layout.mobile).toBeUndefined();
     expect(layout.mobileActiveShortcuts).toBe(false);
-    // 动作覆盖清掉后查询回落到移动端默认 menu。
-    expect(resolveComposerPlacement(layout, 'mobile', 'goal')).toBe('menu');
+    // 动作覆盖清掉后查询回落到移动端默认 auto。
+    expect(resolveComposerPlacement(layout, 'mobile', 'expand')).toBe('auto');
 
+    const withExpandMenu = mergeComposerLayout(layout, { mobile: { placements: { expand: 'menu' } } });
     const fullReset = sanitizeRemotePublicPatch({ composerLayout: { mobile: null } }, base());
     expect(fullReset?.composerLayout).toEqual({ mobile: null });
-    const resetMerged = mergeComposerLayout(layout, fullReset?.composerLayout);
+    const resetMerged = mergeComposerLayout(withExpandMenu, fullReset?.composerLayout);
     expect(resetMerged.mobile).toBeUndefined();
     expect(resetMerged.desktop).toEqual(layout.desktop);
   });
@@ -253,6 +250,27 @@ describe('sanitizeRemotePublicPatch — Composer 布局增量写', () => {
       expect(sanitizeRemotePublicPatch({ composerLayout: bad }, base())).toBeNull();
     }
   });
+
+  it('不含合法移动端字段的 composerLayout 补丁不附带空 composerLayout: {} 对象', () => {
+    const desktopOnly = sanitizeRemotePublicPatch(
+      {
+        composerLayout: { desktop: { placements: { files: 'menu' }, order: ['files', 'photos'] } },
+        htmlPreviewEnabled: false,
+      },
+      base(),
+    );
+    expect(desktopOnly).toEqual({ htmlPreviewEnabled: false });
+    expect('composerLayout' in desktopOnly!).toBe(false);
+
+    const invalidMobileInline = sanitizeRemotePublicPatch(
+      {
+        composerLayout: { mobile: { placements: { files: 'inline', unknown: 'menu' } } },
+      },
+      base(),
+    );
+    expect(invalidMobileInline).toEqual({});
+    expect('composerLayout' in invalidMobileInline!).toBe(false);
+  });
 });
 
 describe('SettingsStore — composerLayout 迁移与增量 set', () => {
@@ -264,7 +282,7 @@ describe('SettingsStore — composerLayout 迁移与增量 set', () => {
         JSON.stringify({
           composerLayout: {
             desktop: { placements: { plan: 'auto', goal: 'menu', photos: 'inline' } },
-            mobile: { placements: { voice: 'menu', swarm: 'menu' } },
+            mobile: { placements: { expand: 'menu', swarm: 'inline' } },
             mobileActiveShortcuts: false,
           },
         }),
@@ -274,7 +292,7 @@ describe('SettingsStore — composerLayout 迁移与增量 set', () => {
       const store = new SettingsStore(dir);
       expect(store.get().composerLayout).toEqual({
         desktop: { placements: { goal: 'menu' } },
-        mobile: { placements: { voice: 'menu', swarm: 'menu' } },
+        mobile: { placements: { expand: 'menu' } },
         mobileActiveShortcuts: false,
       });
 
@@ -283,12 +301,12 @@ describe('SettingsStore — composerLayout 迁移与增量 set', () => {
       });
       expect(merged.composerLayout).toEqual({
         desktop: { placements: { goal: 'menu', files: 'inline', race: 'menu' } },
-        mobile: { placements: { voice: 'menu', swarm: 'menu' } },
+        mobile: { placements: { expand: 'menu' } },
         mobileActiveShortcuts: false,
       });
 
       const cleared = store.set({
-        composerLayout: { desktop: null, mobile: { placements: { voice: null, swarm: null } } },
+        composerLayout: { desktop: null, mobile: { placements: { expand: null } } },
       });
       expect(cleared.composerLayout).toEqual({
         mobileActiveShortcuts: false,
@@ -311,7 +329,7 @@ describe('settings.update — Composer 布局真实 handler 接缝', () => {
     let current = settings({
       composerLayout: {
         desktop: { placements: { race: 'menu' } },
-        mobile: { placements: { goal: 'inline', swarm: 'inline' } },
+        mobile: { placements: { expand: 'menu' } },
         mobileActiveShortcuts: false,
       },
     });
@@ -340,18 +358,21 @@ describe('settings.update — Composer 布局真实 handler 接缝', () => {
     const res = await rpc.handle('settings.update', {
       composerLayout: {
         desktop: { placements: { race: 'inline' } },
-        mobile: { placements: { goal: 'menu' } },
+        mobile: { placements: { expand: 'menu' }, order: ['swarm', 'photos'] },
       },
     }, ctx);
     expect(current.composerLayout).toEqual({
       desktop: { placements: { race: 'menu' } },
-      mobile: { placements: { swarm: 'inline' } },
+      mobile: {
+        placements: { expand: 'menu' },
+        order: ['swarm', 'photos', 'files', 'expand', 'permission', 'plan', 'goal', 'tower', 'race', 'xagent'],
+      },
       mobileActiveShortcuts: false,
     });
     expect((res as PublicSettings).composerLayout).toEqual(current.composerLayout);
 
     const cleared = await rpc.handle('settings.update', {
-      composerLayout: { mobile: { placements: { swarm: null } } },
+      composerLayout: { mobile: null },
     }, ctx);
     expect(current.composerLayout?.mobile).toBeUndefined();
     expect((cleared as PublicSettings).composerLayout?.mobile).toBeUndefined();

@@ -137,3 +137,46 @@ describe('SideChatPanel · 回退提问回填分支输入框', () => {
     }
   });
 });
+
+describe('SideChatPanel · 权限设置入口', () => {
+  it('展示分支继承的权限档，切换时显式带分支 sessionId（绝不串主会话）', async () => {
+    const setMode = vi.fn(async () => undefined);
+    useChatStore.setState({
+      activeSessionId: 's-main-parent',
+      sessions: [
+        { ...session('s-main-parent'), sidechat: undefined, permissionMode: 'default' },
+        { ...session(SID), engine: 'codex', permissionMode: 'auto', planMode: false },
+      ],
+      settings: { language: 'zh' } as never,
+      setMode,
+    } as never);
+    act(() => root.render(<SideChatPanel sessionId={SID} width={360} />));
+
+    const trigger = container.querySelector('button[aria-label="全自动"]') as HTMLButtonElement | null;
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    const menu = document.querySelector('[class~="min-w-40"]') as HTMLElement | null;
+    expect(menu).not.toBeNull();
+    const options = Array.from(menu!.querySelectorAll('button'));
+    expect(options.length).toBe(3);
+    await act(async () => {
+      options[2]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(setMode).toHaveBeenCalledWith('yolo', SID);
+  });
+
+  it('单档引擎（Pi）在 Sidechat 输入框隐藏权限入口', () => {
+    useChatStore.setState({
+      sessions: [{ ...session(SID), engine: 'pi', permissionMode: 'default', planMode: false }],
+      settings: { language: 'zh' } as never,
+    } as never);
+    act(() => root.render(<SideChatPanel sessionId={SID} width={360} />));
+
+    expect(container.querySelector('button[aria-label="每次询问"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="全自动"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="YOLO"]')).toBeNull();
+  });
+});

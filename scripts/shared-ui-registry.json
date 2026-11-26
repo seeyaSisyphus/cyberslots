@@ -281,6 +281,20 @@
       },
       "wrapperBudget": { "lines": 40, "statements": 8, "tokens": 260 },
       "copyRunTokens": 40
+    },
+    {
+      "name": "QuotaChannelSummary",
+      "shared": "src/shared-ui/components/QuotaChannelSummaryView.tsx",
+      "desktop": "src/renderer/src/components/QuotaChannelSummary.tsx",
+      "mobile": "mobile/src/components/QuotaChannelSummary.tsx",
+      "exports": ["QuotaChannelSummaryView"],
+      "publicExports": { "QuotaChannelSummary": "QuotaChannelSummaryView" },
+      "adapter": {
+        "desktop": "memo 适配器：useT 注入 5h/7d/重置/参考文案并由 @shared/antigravity 映射通道明细",
+        "mobile": "memo 适配器：useT 注入 5h/7d/重置/参考文案并由 @shared/antigravity 映射通道明细"
+      },
+      "wrapperBudget": { "lines": 42, "statements": 8, "tokens": 260 },
+      "copyRunTokens": 40
     }
   ]
 }

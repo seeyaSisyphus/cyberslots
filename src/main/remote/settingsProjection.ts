@@ -23,6 +23,7 @@ import { sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
 import { mergeComposerLayout } from '@shared/composerLayout';
 import { sanitizeXAgentSettings } from '@shared/xagent';
 import { sanitizeXAgentDispatch, XAGENT_DISPATCH_SPEC_VERSION, type XAgentDispatchSpec } from '@shared/xagentDispatch';
+import { sanitizeRaceMaxRepairRounds } from '@shared/race';
 import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
@@ -842,6 +843,7 @@ export function toRemoteRaceDefaults(race: RaceSettings | undefined): RemoteRace
     enableRacerC: race?.enableRacerC === true,
     defaultPreJudgeMode: race?.defaultPreJudgeMode ?? 'off',
     defaultDesignateStrategy: race?.defaultDesignateStrategy,
+    defaultMaxRepairRounds: sanitizeRaceMaxRepairRounds(race?.defaultMaxRepairRounds),
     roles,
   };
 }

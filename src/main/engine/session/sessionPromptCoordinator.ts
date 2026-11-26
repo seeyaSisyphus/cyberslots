@@ -656,6 +656,8 @@ export class SessionPromptCoordinator {
           text: displayText,
           attachments,
           messageId: userMessageId,
+          ...(userMsgExtras?.selections?.length ? { selections: userMsgExtras.selections } : {}),
+          ...(userMsgExtras?.webDebugCard ? { webDebugCard: userMsgExtras.webDebugCard } : {}),
           ...(userMsgExtras?.xagentDispatch ? { xagentDispatch: userMsgExtras.xagentDispatch } : {}),
           ...(userMsgExtras?.raceResult ? { raceResult: userMsgExtras.raceResult } : {}),
         });

@@ -36,6 +36,7 @@ vi.mock('../../hooks/useEngineCatalogs', () => ({
 import RoleTuneDialog from './RoleTuneDialog';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
+import { useToastStore } from '../../store/toastStore';
 
 const roots: Root[] = [];
 
@@ -73,7 +74,14 @@ beforeEach(() => {
     settings: { language: 'zh', engineOrder: ['codex', 'kimi', 'claude'] } as never,
     engineAvailability: { codex: true, kimi: true, claude: true } as never,
   });
-  useRaceStore.setState({ tuneOpen: true, tuneOverall: false, activeRaceId: 'r-tune', races: {} });
+  useRaceStore.setState({
+    tuneOpen: true,
+    tuneOverall: false,
+    tuneFocusRole: null,
+    tuneReopenRounds: null,
+    activeRaceId: 'r-tune',
+    races: {},
+  });
 });
 
 afterEach(async () => {
@@ -349,5 +357,391 @@ describe('RoleTuneDialog 头行徽标与标题水平对齐', () => {
     expect(allBadge?.className).toContain('h-5');
     expect(allBadge?.className).toContain('items-center');
     expect(allBadge?.className).toContain('leading-4');
+  });
+
+  it('focusRole 指定单个角色时只渲染该角色行；未指定或 totalControl 时维持全集', async () => {
+    useRaceStore.setState({
+      tuneOpen: true,
+      tuneOverall: false,
+      tuneFocusRole: 'racerB',
+      activeRaceId: 'r-tune',
+      races: { 'r-tune': race('planning') },
+    });
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<RoleTuneDialog />);
+    });
+    const rows = Array.from(container.querySelectorAll('[data-tune-role]')).map((el) =>
+      el.getAttribute('data-tune-role'),
+    );
+    expect(rows).toEqual(['racerB']);
+
+    // repairing 环节聚焦 auditor → 只列 auditor
+    useRaceStore.setState({
+      tuneOpen: true,
+      tuneOverall: false,
+      tuneFocusRole: 'auditor',
+      races: { 'r-tune': race('repairing') },
+    });
+    await act(async () => {
+      root.render(<RoleTuneDialog />);
+    });
+    const repairRows = Array.from(container.querySelectorAll('[data-tune-role]')).map((el) =>
+      el.getAttribute('data-tune-role'),
+    );
+    expect(repairRows).toEqual(['auditor']);
+  });
+});
+
+describe('RoleTuneDialog P0-1 / P1-6 / P2-7 回归', () => {
+  it('P0-1：从 designate 切入 suggest 时单次原子调用 setPreJudgeMode 并带 preJudgeConfig；切回 off 省略 preJudgeConfig', async () => {
+    const updateIpc = vi.fn(async () => undefined);
+    const setPreJudgeIpc = vi.fn(async () => undefined);
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      raceUpdateRole: updateIpc,
+      raceSetPreJudgeMode: setPreJudgeIpc,
+      raceGet: async () => null,
+    };
+
+    await mount(
+      race('planning', {
+        preJudgeMode: 'designate',
+        designateStrategy: 'adoptA',
+      }),
+      true,
+    );
+
+    const midBar = document.querySelector('[data-testid="race-mid-prejudge-bar"]')!;
+    const suggestBtn = Array.from(midBar.querySelectorAll('button')).find((b) => b.textContent?.includes('仅建议'))!;
+    await act(async () => {
+      suggestBtn.click();
+    });
+    const preRow = document.querySelector('[data-tune-role="preJudge"]')!;
+    const engineCombo = preRow.querySelector('button[role="combobox"]') as HTMLButtonElement;
+    await act(async () => {
+      engineCombo.click();
+    });
+    const kimiOpt = document.querySelector('[role="option"][data-value="kimi"]') as HTMLElement;
+    await act(async () => {
+      kimiOpt.click();
+    });
+
+    const saveBtn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('保存配置'))!;
+    await act(async () => {
+      saveBtn.click();
+      await Promise.resolve();
+    });
+
+    expect(updateIpc).not.toHaveBeenCalled();
+    expect(setPreJudgeIpc).toHaveBeenCalledTimes(1);
+    expect(setPreJudgeIpc).toHaveBeenCalledWith('r-tune', {
+      mode: 'suggest',
+      preJudgeConfig: { engine: 'kimi', modelId: '' },
+    });
+
+    // 切回 off 时不发 preJudgeConfig 且不发 updateRole('preJudge')
+    setPreJudgeIpc.mockClear();
+    await mount(
+      race('planning', {
+        preJudgeMode: 'suggest',
+        roles: { ...ROLES, preJudge: { engine: 'kimi', modelId: 'k3' } },
+      }),
+      true,
+    );
+    const midBar2 = document.querySelector('[data-testid="race-mid-prejudge-bar"]')!;
+    const offBtn = Array.from(midBar2.querySelectorAll('button')).find((b) => b.textContent?.includes('关闭'))!;
+    await act(async () => {
+      offBtn.click();
+    });
+    const saveBtn2 = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('保存配置'))!;
+    await act(async () => {
+      saveBtn2.click();
+      await Promise.resolve();
+    });
+    expect(updateIpc).not.toHaveBeenCalled();
+    expect(setPreJudgeIpc).toHaveBeenCalledWith('r-tune', { mode: 'off' });
+
+    // raceStore.setPreJudgeMode 兜底：切入 designate 时即使传入 preJudgeConfig 也剥离
+    setPreJudgeIpc.mockClear();
+    await useRaceStore.getState().setPreJudgeMode('r-tune', {
+      mode: 'designate',
+      designateStrategy: 'adoptB',
+      preJudgeConfig: { engine: 'kimi', modelId: 'k3' },
+    });
+    expect(setPreJudgeIpc).toHaveBeenCalledWith('r-tune', {
+      mode: 'designate',
+      designateStrategy: 'adoptB',
+    });
+  });
+
+  it('P1-6：builder 会话已清且存在未回滚改动时，沿用同模型也允许选择回退并保存重试', async () => {
+    const updateIpc = vi.fn(async () => undefined);
+    const reopenIpc = vi.fn(async () => undefined);
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      raceUpdateRole: updateIpc,
+      raceReopen: reopenIpc,
+      raceGet: async () => null,
+    };
+
+    const repairingVm = race('repairing', {
+      roles: { ...ROLES, builder: { engine: 'kimi', modelId: 'k3' } },
+      sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj', auditor: 'saud' },
+    });
+    repairingVm.roleViews.builder = {
+      ...repairingVm.roleViews.builder!,
+      hasSession: false,
+      builderChangeSummary: { fileCount: 3, canRollback: true, files: ['a.ts', 'b.ts', 'c.ts'] },
+    };
+
+    useRaceStore.setState({ tuneFocusRole: 'builder' });
+    await mount(repairingVm);
+
+    const handover = document.querySelector('[data-testid="race-builder-handover-bar"]');
+    expect(handover).not.toBeNull();
+    const saveBtn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('保存配置')) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+
+    const revertBtn = Array.from(handover!.querySelectorAll('button')).find((b) => b.textContent?.includes('清空前任改动重做'))!;
+    await act(async () => {
+      revertBtn.click();
+    });
+    expect(saveBtn.disabled).toBe(false);
+
+    await act(async () => {
+      saveBtn.click();
+      await Promise.resolve();
+    });
+    expect(updateIpc).toHaveBeenCalledWith(
+      'r-tune',
+      'builder',
+      expect.objectContaining({ engine: 'kimi', modelId: 'k3' }),
+      { revertBuilderChanges: true },
+    );
+
+    // stage === 'done'（reopen 模式）且未改模型时同样可重试回退
+    const doneVm = race('done', {
+      outcome: 'undelivered',
+      delivered: false,
+      repairRound: 3,
+      maxRepairRounds: 3,
+      audit: { passed: false, issues: ['err'] },
+      roles: { ...ROLES, builder: { engine: 'kimi', modelId: 'k3' } },
+      sessions: { racerA: 'sa', racerB: 'sb', judge: 'sj', auditor: 'saud' },
+    });
+    doneVm.roleViews.builder = {
+      ...doneVm.roleViews.builder!,
+      hasSession: false,
+      builderChangeSummary: { fileCount: 2, canRollback: true, files: ['x.ts', 'y.ts'] },
+    };
+    useRaceStore.setState({ tuneFocusRole: 'builder', tuneReopenRounds: 2 });
+    await mount(doneVm);
+
+    const handoverDone = document.querySelector('[data-testid="race-builder-handover-bar"]')!;
+    const revertDoneBtn = Array.from(handoverDone.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('清空前任改动重做'),
+    )!;
+    await act(async () => {
+      revertDoneBtn.click();
+    });
+    const reopenBtn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('追加 2 轮续修'))!;
+    await act(async () => {
+      reopenBtn.click();
+      await Promise.resolve();
+    });
+    expect(reopenIpc).toHaveBeenCalledWith('r-tune', { addRounds: 2, revertBuilderChanges: true });
+  });
+
+  it('P2-7：弹窗容器限高 max-h-[86vh] flex-col，固定头尾、正文单区内滚不裁切按钮', async () => {
+    const vm = race('planning', {
+      preJudgeMode: 'designate',
+      designateStrategy: 'adoptA',
+    });
+    const c = await mount(vm, true);
+    const panel = c.querySelector('.rounded-modal') as HTMLElement;
+    expect(panel).not.toBeNull();
+    expect(panel.className).toContain('max-h-[86vh]');
+    expect(panel.className).toContain('flex-col');
+
+    const body = panel.querySelector('[data-testid="role-tune-dialog-body"]') as HTMLElement;
+    expect(body).not.toBeNull();
+    expect(body.className).toContain('overflow-y-auto');
+    expect(body.className).toContain('min-h-0');
+    expect(body.className).toContain('flex-1');
+    expect(body.querySelector('[data-testid="race-mid-prejudge-bar"]')).not.toBeNull();
+    expect(body.querySelector('[data-tune-role="racerA"]')).not.toBeNull();
+
+    const saveBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.includes('保存配置'))!;
+    const cancelBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.includes('取消'))!;
+    expect(body.contains(saveBtn)).toBe(false);
+    expect(body.contains(cancelBtn)).toBe(false);
+    expect(saveBtn.parentElement?.className).toContain('shrink-0');
+  });
+
+  it('NEW-P1-2 / P2-1：raceSetPreJudgeMode 拒绝抛出时保留弹窗、跳过后续 raceUpdateRole 并弹本地化错误 Toast', async () => {
+    useToastStore.getState().dismiss();
+    const updateIpc = vi.fn(async () => undefined);
+    const setPreJudgeIpc = vi.fn(async () => {
+      throw new Error("Error invoking remote method 'race:set-pre-judge-mode': Error: race_invalid_state");
+    });
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      raceUpdateRole: updateIpc,
+      raceSetPreJudgeMode: setPreJudgeIpc,
+      raceGet: async () => null,
+    };
+
+    await mount(
+      race('judging', {
+        preJudgeMode: 'off',
+      }),
+      true,
+    );
+
+    const midBar = document.querySelector('[data-testid="race-mid-prejudge-bar"]')!;
+    const suggestBtn = Array.from(midBar.querySelectorAll('button')).find((b) => b.textContent?.includes('仅建议'))!;
+    await act(async () => {
+      suggestBtn.click();
+    });
+    const judgeRow = document.querySelector('[data-tune-role="judge"]')!;
+    const judgeEngineCombo = judgeRow.querySelector('button[role="combobox"]') as HTMLButtonElement;
+    await act(async () => {
+      judgeEngineCombo.click();
+    });
+    const kimiOpt = document.querySelector('[role="option"][data-value="kimi"]') as HTMLElement;
+    await act(async () => {
+      kimiOpt.click();
+    });
+
+    const saveBtn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('保存配置'))!;
+    await act(async () => {
+      saveBtn.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(setPreJudgeIpc).toHaveBeenCalledTimes(1);
+    expect(updateIpc).not.toHaveBeenCalled();
+    expect(useRaceStore.getState().tuneOpen).toBe(true);
+    const toast = useToastStore.getState().active;
+    expect(toast?.kind).toBe('error');
+    expect(toast?.message).toBe('当前状态暂不允许调整角色配置，请稍后重试');
+    expect(toast?.message).not.toContain('Error invoking remote method');
+    expect(toast?.message).not.toContain('race_invalid_state');
+  });
+
+  it('P1-2：repairing 同批修改 builder(清空前任改动重做) 与 auditor 时先以 deferResume 保存 auditor，最后发 builder 回退', async () => {
+    const updateIpc = vi.fn(async () => undefined);
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      raceUpdateRole: updateIpc,
+      raceGet: async () => null,
+    };
+    const vm = race('repairing', {
+      sessions: { builder: 's-b-1', auditor: 's-a-1' },
+      audit: { passed: false, issues: ['err'] },
+    });
+    vm.roleViews.builder = {
+      ...vm.roleViews.builder!,
+      builderChangeSummary: { fileCount: 2, canRollback: true, files: ['a.ts', 'b.ts'] },
+    };
+
+    await mount(vm, false);
+
+    // 1. 改 builder 引擎为 kimi，并勾选「清空前任改动重做」
+    const builderRow = document.querySelector('[data-tune-role="builder"]')!;
+    const builderCombo = builderRow.querySelector('button[role="combobox"]') as HTMLButtonElement;
+    await act(async () => {
+      builderCombo.click();
+    });
+    await act(async () => {
+      (document.querySelector('[role="option"][data-value="kimi"]') as HTMLElement).click();
+    });
+    const handover = document.querySelector('[data-testid="race-builder-handover-bar"]')!;
+    const revertBtn = Array.from(handover.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('清空前任改动重做'),
+    )!;
+    await act(async () => {
+      revertBtn.click();
+    });
+
+    // 2. 同时改 auditor 引擎为 codex（取最新打开下拉层的选项，避免命中前一个下拉的离场动画节点）
+    const auditorRow = document.querySelector('[data-tune-role="auditor"]')!;
+    const auditorCombo = auditorRow.querySelector('button[role="combobox"]') as HTMLButtonElement;
+    await act(async () => {
+      auditorCombo.click();
+    });
+    const codexOpts = Array.from(document.querySelectorAll('[role="option"][data-value="codex"]')) as HTMLElement[];
+    await act(async () => {
+      codexOpts[codexOpts.length - 1]!.click();
+    });
+
+    // 3. 保存：必须先发 auditor(deferResume: true)，再发 builder(revertBuilderChanges: true)
+    const saveBtn = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('保存配置'))!;
+    await act(async () => {
+      saveBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    expect(updateIpc).toHaveBeenCalledTimes(2);
+    expect(updateIpc.mock.calls[0]).toEqual([
+      'r-tune',
+      'auditor',
+      expect.objectContaining({ engine: 'codex' }),
+      { deferResume: true },
+    ]);
+    expect(updateIpc.mock.calls[1]).toEqual([
+      'r-tune',
+      'builder',
+      expect.objectContaining({ engine: 'kimi' }),
+      { revertBuilderChanges: true },
+    ]);
+    expect(useRaceStore.getState().tuneOpen).toBe(false);
+  });
+
+  it('R4 P2-3：revertingBuilder=true 时总控弹窗角色列表为空且禁用保存；非 race_invalid_state 报错剥离 IPC 前缀展示', async () => {
+    // 1. revertingBuilder=true 时总控不列可编辑角色、保存按钮禁用
+    const revVm = race('repairing', {
+      revertingBuilder: true,
+      sessions: { builder: 's-b', auditor: 's-a' },
+    });
+    const c = await mount(revVm, true);
+    expect(c.querySelectorAll('[data-tune-role]').length).toBe(0);
+    const saveBtnDisabled = Array.from(c.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('保存配置'),
+    ) as HTMLButtonElement;
+    expect(saveBtnDisabled.disabled).toBe(true);
+
+    // 2. 非 race_invalid_state 的 Electron IPC 报错经 stripIpcError 剥离包装前缀后弹入 error Toast
+    useToastStore.getState().dismiss();
+    const updateFailIpc = vi.fn(async () => {
+      throw new Error("Error invoking remote method 'race:update-role': Error: custom_backend_reason");
+    });
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      raceUpdateRole: updateFailIpc,
+      raceGet: async () => null,
+    };
+    await mount(race('building', { sessions: { builder: 's-b' } }), false);
+    const builderRow = Array.from(document.querySelectorAll('[data-tune-role="builder"]')).pop()!;
+    const builderCombo = builderRow.querySelector('button[role="combobox"]') as HTMLButtonElement;
+    await act(async () => {
+      builderCombo.click();
+    });
+    const kimiOpts = Array.from(document.querySelectorAll('[role="option"][data-value="kimi"]')) as HTMLElement[];
+    await act(async () => {
+      kimiOpts[kimiOpts.length - 1]!.click();
+    });
+    const saveBtns = Array.from(document.querySelectorAll('button')).filter((b) =>
+      b.textContent?.includes('保存配置'),
+    ) as HTMLButtonElement[];
+    await act(async () => {
+      saveBtns[saveBtns.length - 1]!.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(updateFailIpc).toHaveBeenCalledTimes(1);
+    const toast = useToastStore.getState().active;
+    expect(toast?.kind).toBe('error');
+    expect(toast?.message).toBe('custom_backend_reason');
+    expect(toast?.message).not.toContain('Error invoking remote method');
   });
 });

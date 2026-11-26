@@ -15,8 +15,9 @@
  */
 
 import type { RaceGroup, RaceRole, RaceRoleConfig, RaceRoleConfigs, RaceStage, RacerRole } from './race';
-import { RACER_ROLES, preJudgeFailed } from './race';
+import { RACER_ROLES, preJudgeFailed, raceHasPendingRevision, raceOutcome } from './race';
 import type { RaceMemberStatus } from './raceMemberStatus';
+import { preJudgeModeHasRole } from './raceSpec';
 import { truncateOneLine } from './text';
 import type { UnifiedMessage } from './types';
 
@@ -28,14 +29,31 @@ import type { UnifiedMessage } from './types';
 export type RaceRoleActiveLike = Pick<
   RaceGroup,
   'eliminated' | 'preJudgeMode' | 'preJudgeSettled' | 'preJudgeRecommendation' | 'adopt' | 'finalPlan'
->;
+> &
+  Partial<Pick<RaceGroup, 'revisionPending' | 'annotations' | 'finalPlanVersion'>>;
 
 /** 冲线判定所需的最小结构子集（done 阶段恒 true，故不需要 sessions；
  *  初审降级例外只读 preJudgeSettled / preJudgeRecommendation）。 */
 export type RaceRoleFinishedLike = Pick<
   RaceGroup,
   'artifacts' | 'finalPlan' | 'preJudgeSettled' | 'preJudgeRecommendation' | 'adopt' | 'audit'
->;
+> &
+  Partial<Pick<RaceGroup, 'revisionPending' | 'annotations' | 'finalPlanVersion'>>;
+
+function judgeRevisionPending(
+  g: Partial<Pick<RaceGroup, 'finalPlan' | 'revisionPending' | 'annotations' | 'finalPlanVersion'>>,
+): boolean {
+  if (!g.finalPlan) return false;
+  if (g.annotations !== undefined && g.annotations.length === 0) return false;
+  if (g.revisionPending !== undefined) return g.revisionPending;
+  if (g.annotations === undefined || g.finalPlanVersion === undefined) return false;
+  return raceHasPendingRevision({
+    finalPlan: g.finalPlan,
+    annotations: g.annotations,
+    finalPlanVersion: g.finalPlanVersion,
+    revisionPending: g.revisionPending,
+  });
+}
 
 /** 本环节角色集合所需的最小结构子集。 */
 export type RacePitRolesLike = Pick<RaceGroup, 'roles' | 'eliminated' | 'preJudgeMode'>;
@@ -99,7 +117,7 @@ export function raceCircuitRank(stage: RaceStage): number {
  *  off 与 designate（预置采纳策略、跳过 AI 初审）均不上态势条。
  *  （`RacePitWall` 与远程投影曾各抄一份，现统一从这里取，禁止再端内重写。） */
 export function preJudgeVisible(g: Pick<RaceGroup, 'preJudgeMode'>): boolean {
-  return g.preJudgeMode === 'suggest' || g.preJudgeMode === 'auto';
+  return preJudgeModeHasRole(g.preJudgeMode);
 }
 
 /**
@@ -114,7 +132,7 @@ export function raceRoleActive(g: RaceRoleActiveLike, role: RaceRole, stage: Rac
     if (role === 'preJudge') {
       return preJudgeVisible(g) && !g.preJudgeSettled && !g.preJudgeRecommendation && !g.adopt;
     }
-    if (role === 'judge') return !!g.adopt && !g.finalPlan;
+    if (role === 'judge') return !!g.adopt && (!g.finalPlan || judgeRevisionPending(g));
     return false;
   }
   if (stage === 'building') return role === 'builder';
@@ -159,7 +177,7 @@ export function raceRoleFinished(
     case 'racerC':
       return stage === 'planning' ? !!art.planC : stage === 'rebuttal' ? !!art.rebuttalC : false;
     case 'judge':
-      return !!g.finalPlan;
+      return !!g.finalPlan && (actualStage !== 'judging' || !judgeRevisionPending(g));
     case 'preJudge':
       // 降级收场（失败）不算冲线，芯片走停止态（见 RacePitChip.status）。
       return !preJudgeFailed(g) && (g.preJudgeSettled === true || !!g.preJudgeRecommendation || !!g.adopt);
@@ -180,6 +198,137 @@ export function raceRoleFinished(
     default:
       return false;
   }
+}
+
+export type RaceTerminalRoleState = 'finished' | 'stopped' | 'skipped';
+
+export type RaceTerminalRoleStateLike = Pick<RaceGroup, 'stage' | 'sessions'> &
+  Partial<
+    Pick<
+      RaceGroup,
+      | 'outcome'
+      | 'delivered'
+      | 'auditOverridden'
+      | 'audit'
+      | 'repairRound'
+      | 'maxRepairRounds'
+      | 'artifacts'
+      | 'adopt'
+      | 'finalPlan'
+      | 'preJudgeMode'
+      | 'preJudgeRecommendation'
+      | 'preJudgeSettled'
+      | 'eliminated'
+      | 'stats'
+      | 'repairHistory'
+    >
+  >;
+
+function racerProducedTerminalArtifact(
+  g: RaceTerminalRoleStateLike,
+  role: RacerRole,
+  hasSession: boolean,
+): boolean {
+  const art = g.artifacts ?? {};
+  const suffix = role === 'racerA' ? 'A' : role === 'racerB' ? 'B' : 'C';
+  const plan = art[`plan${suffix}`];
+  const rebuttal = art[`rebuttal${suffix}`];
+  if (g.eliminated?.includes(role)) {
+    return Boolean(rebuttal || plan);
+  }
+  const pastRebuttal = Boolean(
+    g.adopt ||
+      g.finalPlan ||
+      g.preJudgeRecommendation ||
+      g.preJudgeSettled ||
+      g.sessions.judge ||
+      g.sessions.preJudge ||
+      g.sessions.builder ||
+      g.sessions.auditor ||
+      g.stats?.judging ||
+      g.stats?.building ||
+      g.stats?.auditing,
+  );
+  if (pastRebuttal) {
+    if (art.rebuttalA || art.rebuttalB || art.rebuttalC) {
+      return Boolean(rebuttal);
+    }
+    return hasSession || Boolean(rebuttal || plan);
+  }
+  const rebuttalStarted = Boolean(
+    art.rebuttalA || art.rebuttalB || art.rebuttalC || g.stats?.rebuttal,
+  );
+  return rebuttalStarted ? Boolean(rebuttal) : Boolean(plan);
+}
+
+/**
+ * 终局（`stage === 'done'`）角色三态拆解：
+ *  - `finished`：正常交付或角色已产出当前所在阶段合法产物；
+ *  - `stopped`：异常终止/未交付，且角色建过会话却未产出阶段产物；
+ *  - `skipped`：异常终止/未交付，且角色尚未创建会话也未产出阶段产物。
+ * 非 `done` 阶段返回 `undefined`。
+ */
+export function resolveTerminalRoleState(
+  g: RaceTerminalRoleStateLike,
+  role: RaceRole,
+  hasSession?: boolean,
+): RaceTerminalRoleState | undefined {
+  if (g.stage !== 'done') return undefined;
+  const sessionPresent = hasSession ?? Boolean(g.sessions[role]);
+  const outcome = raceOutcome({
+    stage: g.stage,
+    outcome: g.outcome,
+    delivered: g.delivered,
+    auditOverridden: g.auditOverridden,
+    audit: g.audit,
+    repairRound: g.repairRound ?? 0,
+    maxRepairRounds: g.maxRepairRounds ?? 0,
+  });
+
+  if (outcome === 'delivered' || outcome === 'overridden') {
+    if (role === 'preJudge' && preJudgeFailed(g)) {
+      return sessionPresent ? 'stopped' : 'skipped';
+    }
+    return 'finished';
+  }
+
+  const lastRepair = g.repairHistory?.length ? g.repairHistory[g.repairHistory.length - 1] : undefined;
+  let produced = false;
+  switch (role) {
+    case 'racerA':
+    case 'racerB':
+    case 'racerC':
+      produced = racerProducedTerminalArtifact(g, role, sessionPresent);
+      break;
+    case 'preJudge':
+      produced = !preJudgeFailed(g) && Boolean(g.preJudgeSettled || g.preJudgeRecommendation || g.adopt);
+      break;
+    case 'judge':
+      produced = Boolean(g.finalPlan);
+      break;
+    case 'builder': {
+      const midRepair = Boolean(lastRepair && lastRepair.endedAt === undefined && !lastRepair.outcome);
+      if (outcome === 'undelivered') {
+        produced = sessionPresent && !midRepair;
+      } else {
+        const auditingStarted = Boolean(
+          g.audit ||
+            g.sessions.auditor ||
+            g.stats?.auditing ||
+            (g.repairRound ?? 0) > 0 ||
+            (g.repairHistory?.length ?? 0) > 0,
+        );
+        produced = auditingStarted && !midRepair;
+      }
+      break;
+    }
+    case 'auditor':
+      produced = lastRepair ? Boolean(lastRepair.outcome) : Boolean(g.audit);
+      break;
+  }
+
+  if (produced) return 'finished';
+  return sessionPresent ? 'stopped' : 'skipped';
 }
 
 /**

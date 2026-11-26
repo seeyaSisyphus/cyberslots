@@ -142,7 +142,6 @@ describe('swarmRail 纯逻辑（双端共享真源）', () => {
     expect(v1!.summary).toEqual([
       { kind: 'running', n: 1, tone: 'accent' },
       { kind: 'progress', done: 1, total: 2, tone: 'soft' },
-      { kind: 'posts', n: 4, tone: 'faint' },
     ]);
 
     const formatted = v1!.summary.map((item) =>
@@ -151,7 +150,6 @@ describe('swarmRail 纯逻辑（双端共享真源）', () => {
     expect(formatted).toEqual([
       'swarmRailRunning:{"n":1}',
       'swarmRailProgress:{"done":1,"total":2}',
-      'swarmRailPosts:{"n":4}',
     ]);
 
     // 新消息上板 → 签名改变，触发已隐藏行条自动重现
@@ -250,36 +248,36 @@ describe('swarmRail 纯逻辑（双端共享真源）', () => {
     const readySummary = swarmRailSummary({
       counts: countSwarmWorkers(undefined),
       runningMembers: 0,
-      postCount: 0,
       swarmDone: false,
     });
     expect(readySummary).toEqual([{ kind: 'ready', tone: 'faint' }]);
+    // 0 个业务成员且已有消息板消息时仍回落为 ready（「待命」），标题栏不再附带消息计数
+    const emptyWorkersWithPostsView = buildSwarmRailView({
+      snapshot: makeSnapshot({ members: [], headSeq: 3, postCount: 3 }),
+    });
+    expect(emptyWorkersWithPostsView?.summary).toEqual([{ kind: 'ready', tone: 'faint' }]);
     const mixedRunningStopped = swarmRailSummary({
       counts: { total: 3, working: 1, completed: 0, waiting: 0, stopped: 2, killed: 0, auxiliary: 0 },
       runningMembers: 1,
-      postCount: 2,
       swarmDone: false,
     });
-    expect(mixedRunningStopped.map((s) => s.kind)).toEqual(['running', 'stopped', 'progress', 'posts']);
+    expect(mixedRunningStopped.map((s) => s.kind)).toEqual(['running', 'stopped', 'progress']);
     // 含 killed 或 stopped 成员即使 swarmDone=true 也不得报绿色「已完成」
     const killedNotAllDone = swarmRailSummary({
       counts: { total: 2, working: 0, completed: 0, waiting: 0, stopped: 0, killed: 2, auxiliary: 0 },
       runningMembers: 0,
-      postCount: 2,
       swarmDone: true,
     });
     expect(killedNotAllDone[0]).toEqual({ kind: 'progress', done: 0, total: 2, tone: 'soft' });
     const stoppedSurf = swarmRailSummary({
       counts: { total: 2, working: 0, completed: 1, waiting: 0, stopped: 1, killed: 0, auxiliary: 0 },
       runningMembers: 0,
-      postCount: 2,
       swarmDone: true,
     });
-    expect(stoppedSurf.map((s) => s.kind)).toEqual(['stopped', 'progress', 'posts']);
+    expect(stoppedSurf.map((s) => s.kind)).toEqual(['stopped', 'progress']);
     const cleanDone = swarmRailSummary({
       counts: { total: 3, working: 0, completed: 2, waiting: 1, stopped: 0, killed: 0, auxiliary: 0 },
       runningMembers: 0,
-      postCount: 5,
       swarmDone: true,
     });
     expect(cleanDone[0]).toEqual({ kind: 'allDone', n: 3, tone: 'ok' });

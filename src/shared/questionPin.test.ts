@@ -9,7 +9,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { isPinnableQuestion } from './questionPin';
+import { formatPinnedQuestionSelections, isPinnableQuestion } from './questionPin';
 
 describe('isPinnableQuestion — 提问判据（双端同源）', () => {
   it('非 user 消息一律不算：text / tool / system', () => {
@@ -48,5 +48,12 @@ describe('isPinnableQuestion — 提问判据（双端同源）', () => {
     ).toBe(false);
     // 即使同时带正文/带图也不改变结论：它不是用户提问。
     expect(isPinnableQuestion({ kind: 'user', text: '汇报', imageCount: 1, raceResult: { raceId: 'r1' } })).toBe(false);
+  });
+
+  it('空正文纯批注（selections）也算提问且可提炼可读摘要', () => {
+    const ann = { id: 'a1', kind: 'annotation', instruction: '把按钮改圆角', url: 'http://localhost:5173' };
+    expect(isPinnableQuestion({ kind: 'user', text: '', selections: [ann] })).toBe(true);
+    expect(formatPinnedQuestionSelections([ann])).toBe('🔖 把按钮改圆角');
+    expect(formatPinnedQuestionSelections([ann, { ...ann, id: 'a2', instruction: '第二条' }])).toBe('🔖 把按钮改圆角 (+1)');
   });
 });

@@ -58,8 +58,10 @@ import {
   type PositionSessionGroup,
 } from '@shared/sessionTree';
 import { useChatStore } from '../store/chatStore';
+import { useRaceStore } from '../store/raceStore';
 import { useAirspaceLayer } from '../store/airspaceStore';
 import { useT } from '../i18n';
+import { summarizeDesktopSessionDeleteWarning } from './hostRaceDeleteWarn';
 import { pathBaseName, sessionProjectKey } from '../workspaceContext';
 import { ENGINE_LABELS, ENGINE_SHORT_LABELS, EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './brand';
@@ -261,6 +263,20 @@ export default function ArchivedView(): JSX.Element | null {
   const toggleSelectAll = useCallback(() => {
     toggleScopeSelectAll(allFilteredIds);
   }, [toggleScopeSelectAll, allFilteredIds]);
+
+  const races = useRaceStore((s) => s.races);
+  const clearAllWarn = useMemo(
+    () => summarizeDesktopSessionDeleteWarning(races, archived.map((s) => s.id), t),
+    [races, archived, t],
+  );
+  const cleanupWarn = useMemo(
+    () => summarizeDesktopSessionDeleteWarning(races, cleanupMatches.map((s) => s.id), t),
+    [races, cleanupMatches, t],
+  );
+  const batchWarn = useMemo(
+    () => summarizeDesktopSessionDeleteWarning(races, [...selectedIds], t),
+    [races, selectedIds, t],
+  );
 
   /** 删除流程执行器（唯一入口）——单飞闸口 + 逐条实时对账 + 进度 + 可中止。
    *  · 每条之前重查 live store：目标已不在归档态（被还原 / 被别处删掉）即跳过，
@@ -978,6 +994,9 @@ export default function ArchivedView(): JSX.Element | null {
                     {t('archivedClearAllConfirmTitle', { n: clearAllCount })}
                   </div>
                   <div className="mt-1 text-[11.5px] leading-5 text-ink-soft">{t('archivedClearAllConfirmBody')}</div>
+                  {clearAllWarn.warningText && (
+                    <div className="mt-1.5 text-[11.5px] leading-5 text-warn">{clearAllWarn.warningText}</div>
+                  )}
                   <div className="mt-1 text-[11px] leading-4 text-ink-faint">{t('archivedDeleteAbortHint')}</div>
                 </div>
               </div>
@@ -996,7 +1015,7 @@ export default function ArchivedView(): JSX.Element | null {
                       onClick={() => void clearAll()}
                       className="rounded-xl bg-err px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
                     >
-                      {t('archivedCleanupConfirmRun')}
+                      {clearAllWarn.confirmLabel ?? t('archivedCleanupConfirmRun')}
                     </button>
                   </>
                 )}
@@ -1020,6 +1039,9 @@ export default function ArchivedView(): JSX.Element | null {
                     {t('archivedCleanupConfirmTitle', { n: confirmCount })}
                   </div>
                   <div className="mt-1 text-[11.5px] leading-5 text-ink-soft">{t('archivedCleanupConfirmBody')}</div>
+                  {cleanupWarn.warningText && (
+                    <div className="mt-1.5 text-[11.5px] leading-5 text-warn">{cleanupWarn.warningText}</div>
+                  )}
                   <div className="mt-1 text-[11px] leading-4 text-ink-faint">{t('archivedDeleteAbortHint')}</div>
                   {cleanupResult?.aborted ? (
                     <div className="mt-2 text-[11px] leading-4 text-warn">
@@ -1062,7 +1084,7 @@ export default function ArchivedView(): JSX.Element | null {
                       onClick={() => void runCleanup()}
                       className="rounded-xl bg-err px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
                     >
-                      {t('archivedCleanupConfirmRun')}
+                      {cleanupWarn.confirmLabel ?? t('archivedCleanupConfirmRun')}
                     </button>
                   </>
                 )}
@@ -1086,6 +1108,9 @@ export default function ArchivedView(): JSX.Element | null {
                     {t('archivedBatchDeleteConfirmTitle', { n: selectedIds.size })}
                   </div>
                   <div className="mt-1 text-[11.5px] leading-5 text-ink-soft">{t('archivedBatchDeleteConfirmBody')}</div>
+                  {batchWarn.warningText && (
+                    <div className="mt-1.5 text-[11.5px] leading-5 text-warn">{batchWarn.warningText}</div>
+                  )}
                   <div className="mt-1 text-[11px] leading-4 text-ink-faint">{t('archivedDeleteAbortHint')}</div>
                 </div>
               </div>
@@ -1104,7 +1129,7 @@ export default function ArchivedView(): JSX.Element | null {
                       onClick={() => void runBatchDelete()}
                       className="rounded-xl bg-err px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
                     >
-                      {t('archivedCleanupConfirmRun')}
+                      {batchWarn.confirmLabel ?? t('archivedCleanupConfirmRun')}
                     </button>
                   </>
                 )}
@@ -1322,6 +1347,11 @@ function GroupBlock({
   const isSearchActive = searchQuery.trim().length > 0;
 
   const groupSessionIds = useMemo(() => list.map((s) => s.id), [list]);
+  const races = useRaceStore((s) => s.races);
+  const groupWarn = useMemo(
+    () => summarizeDesktopSessionDeleteWarning(races, groupSessionIds, t),
+    [races, groupSessionIds, t],
+  );
   const groupState = selectedIds ? deriveTriSelectionState(groupSessionIds, selectedIds) : 'unchecked';
   const groupAllSelected = groupState === 'checked';
 
@@ -1363,7 +1393,7 @@ function GroupBlock({
           ) : (
             <ConfirmTrashButton
               title={t('archivedClearGroup')}
-              confirmTitle={t('confirmDelete')}
+              confirmTitle={groupWarn.warningText ? `${groupWarn.confirmLabel ?? t('confirmDelete')} — ${groupWarn.warningText}` : t('confirmDelete')}
               hoverReveal
               disabled={locked}
               onConfirm={() => onClearGroup(collect)}
@@ -1448,6 +1478,11 @@ function ArchivedRow({
   const t = useT();
   const selectSession = useChatStore((s) => s.selectSession);
   const archiveSession = useChatStore((s) => s.archiveSession);
+  const races = useRaceStore((s) => s.races);
+  const rowWarn = useMemo(
+    () => summarizeDesktopSessionDeleteWarning(races, meta.id, t),
+    [races, meta.id, t],
+  );
 
   const openSession = (): void => {
     // 查看不强制还原 —— 仍是归档态，只是临时打开阅读。
@@ -1495,7 +1530,7 @@ function ArchivedRow({
       </Tip>
       <ConfirmTrashButton
         title={t('remove')}
-        confirmTitle={t('confirmDelete')}
+        confirmTitle={rowWarn.warningText ? `${rowWarn.confirmLabel ?? t('confirmDelete')} — ${rowWarn.warningText}` : t('confirmDelete')}
         hoverReveal
         disabled={locked}
         busy={busy}

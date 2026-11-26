@@ -277,4 +277,65 @@ describe('赛马修复回环台账', () => {
     expect(last.repairHistory).toHaveLength(1);
     expect(last.repairHistory[0]!.outcome?.passed).toBe(true);
   }, 60000);
+
+  it('T7 P0-2 decision 缺省时（未写 REPAIR_DECISION）：已 endedAt 无 outcome 恢复直接重审；已有 outcome（reopen 后停摆恢复）正式开新轮', async () => {
+    // 场景 A：builder 未输出 REPAIR_DECISION（decision 缺省）但回合已结束（endedAt 已写）且尚未重审（outcome 缺省）
+    const endedNoDecision: RaceRepairRound = {
+      round: 1,
+      trigger: { passed: false, issues: ['缺少定位事务'], body: FAIL_1 },
+      builderMessageId: 'u-r1',
+      startedAt: 1,
+      endedAt: 2,
+    };
+    const { host: h1, prompts: p1 } = makeHarness({
+      [AUDITOR_SID]: [{ transcript: PASS }],
+      [BUILDER_SID]: [{ transcript: '不该再跑这轮。' }],
+    });
+    const g1 = makeGroup({
+      stage: 'repairing',
+      repairRound: 1,
+      maxRepairRounds: 3,
+      audit: { passed: false, issues: ['缺少定位事务'], body: FAIL_1 },
+      repairHistory: [endedNoDecision],
+    });
+    const orch1 = new RaceOrchestrator(h1, [g1]);
+    orch1.resume(g1.id);
+    await flush();
+
+    expect(p1.filter((p) => p.text.includes('REPAIR_DECISION'))).toHaveLength(0);
+    expect(g1.repairRound).toBe(1);
+    expect(g1.repairHistory![0]!.outcome?.passed).toBe(true);
+    expect(g1.delivered).toBe(true);
+
+    // 场景 B：reopen 后回退失败停摆恢复：末轮 decision 缺省但已有 FAIL outcome → 正式开第 2 轮修复，不重跑已结束的第 1 轮
+    const settledNoDecision: RaceRepairRound = {
+      round: 1,
+      trigger: { passed: false, issues: ['缺少定位事务'], body: FAIL_1 },
+      builderMessageId: 'u-r1',
+      startedAt: 1,
+      endedAt: 2,
+      outcome: { passed: false, issues: ['仍缺少定位事务'], body: FAIL_1 },
+    };
+    const { host: h2, prompts: p2 } = makeHarness({
+      [BUILDER_SID]: [{ transcript: '已修第 2 轮。\nREPAIR_DECISION: ACCEPT_ALL' }],
+      [AUDITOR_SID]: [{ transcript: PASS }],
+    });
+    const g2 = makeGroup({
+      stage: 'repairing',
+      interrupted: true,
+      repairRound: 1,
+      maxRepairRounds: 3,
+      audit: { passed: false, issues: ['仍缺少定位事务'], body: FAIL_1 },
+      repairHistory: [settledNoDecision],
+    });
+    const orch2 = new RaceOrchestrator(h2, [g2]);
+    orch2.resume(g2.id);
+    await flush();
+
+    expect(g2.repairRound).toBe(2);
+    expect(g2.repairHistory).toHaveLength(2);
+    expect(p2.filter((p) => p.text.includes('REPAIR_DECISION'))).toHaveLength(1);
+    expect(g2.repairHistory![1]!.outcome?.passed).toBe(true);
+    expect(g2.delivered).toBe(true);
+  }, 60000);
 });

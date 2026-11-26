@@ -69,6 +69,7 @@ beforeEach(() => {
   setEngineConfigsSnapshot(makeSnap());
   useChatStore.setState({
     onboardingOpen: true,
+    sessions: [],
     engineAvailability: makeAvailability(),
     settings: {
       workspaces: [],
@@ -85,9 +86,10 @@ beforeEach(() => {
 });
 
 describe('WelcomeOverlay 自适应首启引导', () => {
-  it('Branch B（0 就绪引擎）：展示三态区分、展开后支持复制命令与深链跳设置，点击继续幂等落完成标记', async () => {
+  it('Branch B（0 就绪引擎）：展示三态区分、展开后支持复制命令与深链跳设置，点击仍要继续在空会话时直达新建页', async () => {
     const saveSettings = vi.fn().mockResolvedValue(undefined);
     const openSettings = vi.fn();
+    const openNewSession = vi.fn();
     setEngineConfigsSnapshot(
       makeSnap({
         codex: {
@@ -106,7 +108,7 @@ describe('WelcomeOverlay 自适应首启引导', () => {
       value: { writeText },
     });
 
-    useChatStore.setState({ saveSettings, openSettings });
+    useChatStore.setState({ saveSettings, openSettings, openNewSession });
     const container = await mountWelcome();
 
     const codexRow = container.querySelector('[data-testid="engine-row-codex"]');
@@ -141,9 +143,21 @@ describe('WelcomeOverlay 自适应首启引导', () => {
     expect(openSettings).toHaveBeenCalledWith({ engine: 'codex' });
     expect(useChatStore.getState().onboardingOpen).toBe(false);
     expect(saveSettings).toHaveBeenCalledWith({ onboardingCompleted: true });
+
+    // 重新挂载测试「仍要继续」按钮
+    useChatStore.setState({ onboardingOpen: true });
+    const container2 = await mountWelcome();
+    const continueBtn = Array.from(container2.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('仍要继续'),
+    );
+    expect(continueBtn).toBeTruthy();
+    await act(async () => {
+      continueBtn!.click();
+    });
+    expect(openNewSession).toHaveBeenCalledWith();
   });
 
-  it('Branch A（≥1 就绪引擎）：紧凑徽章展示就绪引擎、默认折叠未装引擎，并直达选择项目目录', async () => {
+  it('Branch A（≥1 就绪引擎）：紧凑徽章居中展示、默认折叠未装引擎，主按钮「创建新对话」打开新建页', async () => {
     const saveSettings = vi.fn().mockResolvedValue(undefined);
     const openNewSession = vi.fn();
     setEngineConfigsSnapshot(
@@ -171,7 +185,9 @@ describe('WelcomeOverlay 自适应首启引导', () => {
     });
 
     const container = await mountWelcome();
-    expect(container.querySelector('[data-testid="onboarding-ready-strip"]')?.textContent).toContain('Codex');
+    const readyStrip = container.querySelector('[data-testid="onboarding-ready-strip"]');
+    expect(readyStrip?.textContent).toContain('Codex');
+    expect(readyStrip?.className).toContain('items-center');
     // 已装 CLI 但未登录的引擎仍保留为可见提示行，未装引擎默认折叠。
     expect(container.querySelector('[data-testid="engine-row-claude"]')).not.toBeNull();
     expect(container.querySelector('[data-testid="engine-row-kimi"]')).toBeNull();
@@ -183,24 +199,29 @@ describe('WelcomeOverlay 自适应首启引导', () => {
     });
     expect(container.querySelector('[data-testid="engine-row-kimi"]')).not.toBeNull();
 
-    const pickBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      (b.textContent ?? '').includes('选择项目目录开始'),
+    const createChatBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('创建新对话'),
     );
-    expect(pickBtn).toBeTruthy();
+    expect(createChatBtn).toBeTruthy();
     await act(async () => {
-      pickBtn!.click();
+      createChatBtn!.click();
     });
     expect(useChatStore.getState().onboardingOpen).toBe(false);
     expect(saveSettings).toHaveBeenCalledWith({ onboardingCompleted: true });
-    expect(openNewSession).toHaveBeenCalledWith({ pickFolder: true });
+    expect(openNewSession).toHaveBeenCalledWith();
   });
 
-  it('顶部快速偏好栏可直接切换语言与主题', async () => {
+  it('语言与主题快捷栏位于 Logo 与标题下方且居中对齐，可即时切换设置', async () => {
     const saveSettings = vi.fn().mockResolvedValue(undefined);
     useChatStore.setState({ saveSettings });
     const container = await mountWelcome();
 
+    const h1 = container.querySelector('h1')!;
     const bar = container.querySelector('[data-testid="onboarding-quick-prefs"]')!;
+    expect(bar.className).toContain('justify-center');
+    // 确保语言/主题条排在欢迎标题之后，而不是压在 Logo 上方。
+    expect(h1.compareDocumentPosition(bar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
     const enBtn = Array.from(bar.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('English'));
     const darkBtn = Array.from(bar.querySelectorAll('button')).find((b) => (b.textContent ?? '').includes('深色'));
     expect(enBtn).toBeTruthy();

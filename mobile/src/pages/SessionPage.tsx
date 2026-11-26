@@ -45,7 +45,11 @@ import { dshPresetLabel } from '@shared/dshPresets';
 import { engineDefaultsToGoalSupported, engineSupportsAgentPreset, engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { imageLimitForEngine } from '@shared/mobileImagePolicy';
 import { resolveVisiblePlan } from '@shared/planVisibility';
-import { raceViewModelsForSession } from '@shared/raceViewModel';
+import {
+  partitionHostRaces,
+  resolveEffectiveHostRaceLock,
+  type RaceCloneSource,
+} from '@shared/raceM3Ui';
 import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import { isSwarmSnapshot } from '@shared/swarmRail';
@@ -163,18 +167,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const livePillLinger = useLinger(liveActingNow, LIVE_PILL_LINGER_MS);
   const showLivePill = liveCapable && livePillLinger;
 
-  const sessionRaces = useMemo(
-    () => raceViewModelsForSession(Object.values(raceViewModels ?? {}), sessionId),
+  const raceFireClone = useRemoteStore((s) => s.raceFireClone);
+  const setRaceFireClone = useRemoteStore((s) => s.setRaceFireClone);
+  const raceHostUnlockedKeys = useRemoteStore((s) => s.raceHostUnlockedKeys);
+  const unlockRaceHostOnce = useRemoteStore((s) => s.unlockRaceHostOnce);
+  const requestRaceIntervention = useRemoteStore((s) => s.requestRaceIntervention);
+
+  const { unfinished: unfinishedHostRaces, finished: finishedHostRaces } = useMemo(
+    () => partitionHostRaces(Object.values(raceViewModels ?? {}), sessionId),
     [raceViewModels, sessionId],
   );
-  const unfinishedRace = useMemo(
-    () => sessionRaces.find((r) => r.stage !== 'done' && r.stage !== 'config'),
-    [sessionRaces],
+  const unfinishedRace = unfinishedHostRaces[0];
+  const lastFinishedRace = finishedHostRaces[0];
+  const hostRaceLock = useMemo(
+    () => resolveEffectiveHostRaceLock(Object.values(raceViewModels ?? {}), sessionId, raceHostUnlockedKeys),
+    [raceViewModels, sessionId, raceHostUnlockedKeys],
   );
-  const lastFinishedRace = useMemo(
-    () => sessionRaces.find((r) => r.stage === 'done'),
-    [sessionRaces],
-  );
+  const hostRaceLocked = !effectiveArchivedView && Boolean(hostRaceLock?.locked);
 
   // ── 草稿（文字 / 图片 / 非图片文档 / 文件引用魔法贴）──
   const draft = useRemoteStore((s) => s.drafts[sessionId] ?? '');
@@ -373,6 +382,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [showEnginePicker, setShowEnginePicker] = useState(false);
   const [showPlanTip, setShowPlanTip] = useState(false);
   const [showGoalTip, setShowGoalTip] = useState(false);
+  const [showSwarmTip, setShowSwarmTip] = useState(false);
   const cancelSkipRef = useRef(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -380,6 +390,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const engineBtnRef = useRef<HTMLButtonElement>(null);
   const planBtnRef = useRef<HTMLButtonElement>(null);
   const goalBtnRef = useRef<HTMLButtonElement>(null);
+  const swarmBtnRef = useRef<HTMLButtonElement>(null);
 
   const curHeaderMeta = sessions.find((s) => s.id === sessionId);
   const headerDshPresetId = engineSupportsAgentPreset(curHeaderMeta?.engine) ? (curHeaderMeta?.agentPreset ?? '') : '';
@@ -545,6 +556,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     queue,
   });
 
+  const guardedSend = useCallback(
+    (explicitText?: string): Promise<void> => {
+      if (hostRaceLocked) {
+        showToast(t('raceHostLockSendToast'));
+        return Promise.resolve();
+      }
+      return send(explicitText);
+    },
+    [hostRaceLocked, send, showToast, t],
+  );
+
   const bg = runtime?.bg;
   const bgRunning = !busy && !isStarting && hasActiveBackgroundWork(bg, runtime?.backgroundTasks);
   const taskRunSettled = !!session && !busy && !hasActiveBackgroundWork(bg, runtime?.backgroundTasks);
@@ -673,6 +695,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     isPlan,
     goalCapable,
     goalMode,
+    swarmMode,
     setGoalMode,
     setSwarmMode,
     setXagentOpen,
@@ -681,6 +704,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     headerDshPresetId,
     setShowPlanTip,
     setShowGoalTip,
+    setShowSwarmTip,
     busy,
     sending,
     canFlipStop,
@@ -694,8 +718,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     commitWindow,
     syncForeground,
     refreshQueuedSnapshot,
-    send,
+    send: guardedSend,
   });
+
+  useEffect(() => {
+    if (!effectiveArchivedView && raceFireClone?.parentSessionId === sessionId) {
+      setRaceFireOpen(true);
+    }
+  }, [effectiveArchivedView, raceFireClone, sessionId, setRaceFireOpen]);
 
   const dshModeLabel =
     engineSupportsAgentPreset(session?.engine) && session?.agentPreset
@@ -733,6 +763,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const moreMenu = useEnterLeave(showMore, 160);
   const planTipMenu = useEnterLeave(showPlanTip, 160);
   const goalTipMenu = useEnterLeave(showGoalTip, 160);
+  const swarmTipMenu = useEnterLeave(showSwarmTip, 160);
   const termOverlay = useEnterLeave(showTerm, 220);
   const liveOverlay = useEnterLeave(showLive, 220);
   const engineMenu = useEnterLeave(showEnginePicker, 160);
@@ -741,6 +772,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     popupAboveAnchor(planBtnRef.current, { gap: 6, leftOffset: 4, maxWidth: 270 }) ?? {};
   const goalPopupStyle = (): CSSProperties =>
     popupAboveAnchor(goalBtnRef.current, { gap: 6, leftOffset: 4, maxWidth: 270 }) ?? {};
+  const swarmPopupStyle = (): CSSProperties =>
+    popupAboveAnchor(swarmBtnRef.current, { gap: 6, leftOffset: 4, maxWidth: 270 }) ?? {};
   const enginePopupStyle = (): CSSProperties =>
     popupAboveAnchor(engineBtnRef.current, { gap: 4, leftOffset: 6, maxWidth: 420 }) ?? {
       position: 'fixed',
@@ -758,6 +791,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   };
   const planPopupRef = useAnchoredPopup(planTipMenu.mounted, planPopupStyle);
   const goalPopupRef = useAnchoredPopup(goalTipMenu.mounted, goalPopupStyle);
+  const swarmPopupRef = useAnchoredPopup(swarmTipMenu.mounted, swarmPopupStyle);
   const enginePopupRef = useAnchoredPopup(engineMenu.mounted, enginePopupStyle);
 
   // ── 审批/提问弹窗卡 ──
@@ -830,6 +864,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   useBackIntercept(showMore, () => setShowMore(false), { modal: 'more-menu' });
   useBackIntercept(showPlanTip, () => setShowPlanTip(false), { modal: 'plan-tip' });
   useBackIntercept(showGoalTip, () => setShowGoalTip(false), { modal: 'goal-tip' });
+  useBackIntercept(showSwarmTip, () => setShowSwarmTip(false), { modal: 'swarm-tip' });
   useBackIntercept(showTitleMenu, () => setShowTitleMenu(false), { modal: 'title-menu' });
   useBackIntercept(showTerm, () => setShowTerm(false), { modal: 'terminal' });
   useBackIntercept(showLive, () => setShowLive(false), { modal: 'live-screen' });
@@ -1744,6 +1779,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           engineBtnRef={engineBtnRef}
           planBtnRef={planBtnRef}
           goalBtnRef={goalBtnRef}
+          swarmBtnRef={swarmBtnRef}
           input={input}
           setInput={setInput}
           rememberInputCaret={rememberInputCaret}
@@ -1760,7 +1796,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           slashQuery={slashQuery}
           onAcceptSlash={acceptSlash}
           onDismissSlash={() => setSlashDismissed(input)}
-          sttEnabled={sttActive || typeof window !== 'undefined'}
+          sttEnabled={!!settings?.stt?.enabled}
           sttActive={sttActive}
           sttReady={sttReady}
           sttLiveText={sttLiveText}
@@ -1775,9 +1811,27 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           setShowMore={setShowMore}
           pickDocuments={pickDocuments}
           unfinishedRaceId={unfinishedRace?.id ?? null}
+          doneRaces={finishedHostRaces}
           lastFinishedRaceId={lastFinishedRace?.id ?? null}
+          hostRaceLock={hostRaceLock}
+          hostRaceLocked={hostRaceLocked}
+          onUnlockRaceHost={() => {
+            if (hostRaceLock) unlockRaceHostOnce(hostRaceLock.lockKey);
+          }}
+          onSteerLockedRace={() => {
+            if (!hostRaceLock) return;
+            requestRaceIntervention(hostRaceLock.lock.raceId, hostRaceLock.lock.targetRole);
+            location.hash = `race/${hostRaceLock.lock.raceId}`;
+          }}
+          onCloneRace={(clone: RaceCloneSource) => {
+            haptics.impact('light');
+            setRaceFireClone(clone);
+            setShowMore(false);
+            setRaceFireOpen(true);
+          }}
           onOpenRaceFire={() => {
             haptics.impact('light');
+            setRaceFireClone(null);
             setShowMore(false);
             setRaceFireOpen(true);
           }}
@@ -1796,6 +1850,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onSetTowerMode={setTowerMode}
           setShowPlanTip={setShowPlanTip}
           setShowGoalTip={setShowGoalTip}
+          setShowSwarmTip={setShowSwarmTip}
           turnBusy={turnBusy}
           sending={sending}
           enqueuing={enqueuing}
@@ -1813,7 +1868,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onActionTouchMove={onActionTouchMove}
           onActionTouchEnd={onActionTouchEnd}
           onActionContextMenu={onActionContextMenu}
-          onSend={() => void send()}
+          onSend={() => void guardedSend()}
           onStopTurn={() => void stopTurn()}
           showToast={showToast}
           archivedBusy={archivedBusy}
@@ -1854,6 +1909,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         goalPopupRef={goalPopupRef}
         setShowGoalTip={setShowGoalTip}
         setGoalMode={setGoalMode}
+        swarmTipMenu={swarmTipMenu}
+        swarmPopupRef={swarmPopupRef}
+        setShowSwarmTip={setShowSwarmTip}
+        onToggleSwarmMode={toggleSwarmMode}
+        swarmIsNative={runtime?.capabilities?.swarm === true}
         showTitleMenu={showTitleMenu}
         setShowTitleMenu={setShowTitleMenu}
         titleMenuStyle={titleMenuStyle}

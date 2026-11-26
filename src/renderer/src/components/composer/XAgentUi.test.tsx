@@ -172,7 +172,13 @@ describe('Desktop XAgent UI components & store guards', () => {
     const root = createRoot(el);
     roots.push(root);
 
-    const spec = { version: 1 as const, targets: [{ engine: 'codex' as const }, { engine: 'claude' as const }] };
+    const spec = {
+      version: 1 as const,
+      targets: [
+        { engine: 'antigravity' as const, modelId: 'gemini-4-hydrogen', effort: 'xhigh' },
+        { engine: 'claude' as const },
+      ],
+    };
     const msg: UnifiedMessage = {
       kind: 'user',
       id: 'u-xa-1',
@@ -204,6 +210,14 @@ describe('Desktop XAgent UI components & store guards', () => {
       (d) => d.textContent?.includes('已请求跨引擎委派') && d.className.includes('justify-end'),
     );
     expect(indicator).toBeTruthy();
+    expect(indicator!.className).toContain('flex-nowrap');
+    expect(indicator!.className).not.toContain('flex-wrap');
+    expect(indicator!.closest('.max-w-\\[80\\%\\]')).toBeNull();
+    const flagText = [...indicator!.querySelectorAll('span')].find((s) =>
+      s.textContent?.startsWith('已请求跨引擎委派 · Antigravity') && !s.querySelector('svg'),
+    );
+    expect(flagText?.className).toContain('truncate');
+    expect(flagText?.className).toContain('whitespace-nowrap');
     expect(canUndoMessage({ archived: false, busy: false, undoing: false, sentAsGoal: msg.sentAsGoal, isRaceRole: false, turnId: msg.turnId }).enabled).toBe(true);
   });
 
