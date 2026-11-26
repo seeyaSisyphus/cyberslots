@@ -1387,7 +1387,7 @@ export class RemoteService {
 
   private primeActiveVisibleSessions(): void {
     this.deps.sessions.flushBatchNow?.();
-    for (const meta of this.deps.sessions.list()) {
+    for (const meta of this.deps.sessions.list?.() ?? []) {
       if (isRemoteEventVisible(meta) && this.isActiveStreamSession(meta)) {
         this.primeActiveStreamBuffers(meta.id);
       }

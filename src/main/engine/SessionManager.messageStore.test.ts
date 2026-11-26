@@ -16,7 +16,7 @@ import { serializeSelections } from '@shared/selectionChips';
 
 import { SessionManager } from './SessionManager';
 import { hasUnsettledToolCards } from './historyRecovery';
-import { sessionManagerSeam } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
+import { createTestSessionManager, sessionManagerSeam } from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
@@ -42,18 +42,10 @@ beforeEach(() => {
 });
 
 function makeSM(): SessionManager {
-  const sm = new SessionManager(
-    {
-      get: () => ({ cnyRate: 7.2, errorRetry: { enabled: false }, notifications: {}, workspaces: [] }),
-      onChanged: () => () => undefined,
-    } as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    {} as never,
-    { entries: () => [], record: () => undefined } as never,
-  );
+  const { sm } = createTestSessionManager(state.dir, {
+    errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 },
+    workspaces: [],
+  });
   managers.push(sm);
   return sm;
 }
@@ -959,7 +951,7 @@ describe('SessionManager × messageStore 接线', () => {
 
       // 合法续跑公告入队后，若本轮在 1200ms 合并窗内以 error（非延迟完成）或 userStopped 收尾，应撤销定时器
       fire(sm, 's1', { type: 'turn.started', turnId: 1 });
-      (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'running';
+      sessionManagerSeam(sm).sessions.get('s1')!.meta.status = 'running';
       fire(sm, 's1', { type: 'background.status', change: 'terminated', alive: 0, pending: 1, title: '任务丙' });
       fire(sm, 's1', { type: 'error', turnId: 1, source: 'provider', message: 'boom', code: 'antigravity-upstream-terminated' });
       fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
@@ -967,7 +959,7 @@ describe('SessionManager × messageStore 接线', () => {
       expect(sm.getMessages('s1').filter((m) => m.kind === 'system' && (m as { notice?: { type?: string } }).notice?.type === 'bgDone')).toHaveLength(0);
 
       fire(sm, 's1', { type: 'turn.started', turnId: 2 });
-      (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'running';
+      sessionManagerSeam(sm).sessions.get('s1')!.meta.status = 'running';
       fire(sm, 's1', { type: 'background.status', change: 'terminated', alive: 0, pending: 1, title: '任务丁' });
       fire(sm, 's1', { type: 'turn.ended', turnId: 2, stopReason: 'cancelled', userStopped: true });
       await vi.advanceTimersByTimeAsync(1300);
@@ -1226,7 +1218,7 @@ describe('dsh goal 完成公告：暂停/中断不计入（与显示同口径）
       // ③ 暂停 8 秒后恢复
       vi.setSystemTime(T0 + 10_000);
       fire(sm, 's1', goal('active', T0 + 10_000));
-      (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'idle';
+      sessionManagerSeam(sm).sessions.get('s1')!.meta.status = 'idle';
       // ④ 立刻完成
       fire(sm, 's1', goal('complete', T0 + 10_000));
 

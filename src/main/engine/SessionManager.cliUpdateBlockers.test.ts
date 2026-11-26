@@ -75,7 +75,7 @@ interface Probe {
   pendingDispatchAborts: Map<string, Set<unknown>>;
   undoingSessions: Set<string>;
   goalStatus: Map<string, string>;
-  steerEcho: { hasPending: (id: string) => boolean };
+  steerLifecycle: { hasPending: (id: string) => boolean };
   messageStore: { isResident: (id: string) => boolean };
   engineBusySessions: (engine: EngineId) => number;
   onEngineEvent: (sessionId: string, event: EngineEvent) => void;
@@ -145,7 +145,7 @@ describe('升级忙闸：只数真在途（与挂起判据解耦）', () => {
     probe(sm).pendingDispatchAborts.set('s1', new Set());
     probe(sm).undoingSessions.add('s1');
     probe(sm).goalStatus.set('s1', 'active');
-    probe(sm).steerEcho = { hasPending: () => true };
+    probe(sm).steerLifecycle = { hasPending: () => true };
 
     expect(sm.engineCliUpdateBlockers('kimi')).toBe(1);
     expect(sm.engineCliUpdateBlockersDetail('kimi')).toEqual([

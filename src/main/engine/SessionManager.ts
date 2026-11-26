@@ -601,7 +601,7 @@ export class SessionManager implements SessionPort {
     private readonly options: SessionManagerOptions = {},
   ) {
     const smRef = this;
-    this.nowMs = options.clock ? () => options.clock!.now() : Date.now;
+    this.nowMs = options.clock ? () => options.clock!.now() : () => Date.now();
     this.nextId = options.idGenerator ?? randomUUID;
     this.userDataDir = app.getPath('userData');
     // dsh 宿主是**单连接多逻辑流**：采集必须按帧里的 sessionId 路由到会话采集器，

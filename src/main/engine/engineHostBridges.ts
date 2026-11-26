@@ -15,7 +15,7 @@ import type { KimiTrustBridgeLike } from './plugins/types';
 import type { ReconcileLoadedHooks } from './session/sessionPersistenceHelpers';
 
 export { baselineSnapshots, cumulativeRowView, diffLedgerRows } from './claude/cumulativeUsageRepair';
-export { resolveClaudeActualModelId } from './claude/resolveClaude';
+export { readClaudeAliasModelMap, resolveClaudeActualModelId } from './claude/resolveClaude';
 
 export interface SessionRegistryOps {
   readHostSubagentTranscript: (

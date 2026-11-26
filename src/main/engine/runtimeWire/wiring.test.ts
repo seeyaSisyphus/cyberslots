@@ -24,7 +24,7 @@ import { ENGINE_LABELS } from '@shared/types';
 
 const ROOT = process.cwd();
 const SESSION_MANAGER = readFileSync(join(ROOT, 'src', 'main', 'engine', 'SessionManager.ts'), 'utf8');
-const IPC = readFileSync(join(ROOT, 'src', 'main', 'ipc.ts'), 'utf8');
+const SESSION_IPC = readFileSync(join(ROOT, 'src', 'main', 'ipc', 'session.ipc.ts'), 'utf8');
 
 function pluginSource(engine: EngineId): string {
   return readFileSync(join(ROOT, 'src', 'main', 'engine', 'plugins', `${engine}.plugin.ts`), 'utf8');
@@ -103,9 +103,9 @@ describe('运行期 wire 采集 · 8 台引擎的接线守卫', () => {
   });
 
   it('★ 导出链仍在：IPC「导出对话日志」把运行期采集一并带走', () => {
-    expect(IPC).toMatch(/exportRuntimeWireCapture\(sessionId/);
+    expect(SESSION_IPC).toMatch(/exportRuntimeWireCapture\(sessionId/);
     // 且确实随 sessionExportLogs 那条 IPC 走（而不是被挂到别的按钮上却没接线）。
-    expect(IPC).toMatch(/sessionExportLogs[\s\S]{0,600}exportRuntimeWireCapture/);
+    expect(SESSION_IPC).toMatch(/sessionExportLogs[\s\S]{0,600}exportRuntimeWireCapture/);
   });
 
   it('★ 采集器按会话隔离且有上界（默认关也不许随会话数无限长）', () => {

@@ -83,7 +83,7 @@ describe('OutboxStore + SessionQueueCoordinator + SteerEchoTracker + foldMessage
         sessionId: 's1',
         id: 'q-bad',
         text: 'bad',
-        xagentDispatch: { targets: [{}], access: 'worktree' } as unknown as XAgentDispatchSpec,
+        xagentDispatch: JSON.parse(JSON.stringify({ targets: [{}], access: 'worktree' })),
       }),
     ).toThrow(XAgentDispatchUnavailableError);
     store2.dispose();

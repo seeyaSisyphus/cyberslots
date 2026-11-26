@@ -387,7 +387,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     });
   });
 
-  const nowMs = deps.nowMs ?? Date.now;
+  const nowMs = deps.nowMs ?? (() => Date.now());
   const nextId = deps.nextId ?? randomUUID;
   const isCancelling = (id: string) =>
     (state.steerCancelInFlight.get(id)?.refs ?? 0) > 0 || state.userStopPending.has(id);

@@ -13,6 +13,14 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DEFAULT_XAGENT_SETTINGS } from '@shared/xagent';
+import {
+  FakeDirectUsageRecorder,
+  FakeDshCatalogService,
+  FakeDshHost,
+  FakeKapHost,
+  FakeOpencodeHost,
+  FakeSettingsStore,
+} from '../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { SettingsStore } from '../config/settings';
 import { DirectUsageRecorder } from '../usage/directUsage';
 import { DshCatalogService } from './dsh/DshCatalog';
@@ -121,14 +129,18 @@ describe('契约 448 · session/*.ts 运行时解耦边界与生产清理路径'
   });
 
   it('缺少 onChanged 的最小 settings 替身可正常装配与销毁；真实 SettingsStore 在 xagent.enabled 恢复时唤醒队列并在 disposeAll 后退订', async () => {
+    const minimalSettings = new FakeSettingsStore(state.dir, { errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 5, maxDelayMs: 20, jitterRatio: 0 }, workspaces: [] });
+    Object.defineProperty(minimalSettings, 'onChanged', { value: undefined });
+    const minimalOpencodeHost = new FakeOpencodeHost();
+    const minimalDshHost = new FakeDshHost();
     const minimalSm = new SessionManager(
-      { get: () => ({ cnyRate: 7.2, errorRetry: { enabled: false }, notifications: {}, workspaces: [] }) } as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      { entries: () => [], record: () => undefined } as never,
+      minimalSettings,
+      minimalOpencodeHost,
+      new OpencodeEventHub(minimalOpencodeHost),
+      new FakeKapHost(),
+      minimalDshHost,
+      new FakeDshCatalogService(minimalDshHost),
+      new FakeDirectUsageRecorder(state.dir),
     );
     managers.push(minimalSm);
     await expect(minimalSm.disposeAll()).resolves.toBeUndefined();

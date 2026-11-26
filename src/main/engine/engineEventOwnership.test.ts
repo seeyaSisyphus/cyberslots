@@ -35,7 +35,7 @@ import type { LiveSession } from './session/sessionTypes';
 import { SessionEventRouter, type EventRouterHost } from './session/sessionEventRouter';
 
 const ROOT = process.cwd();
-const TYPES_SRC = readFileSync(join(ROOT, 'src', 'shared', 'types.ts'), 'utf8');
+const SESSION_DOMAIN_SRC = readFileSync(join(ROOT, 'src', 'shared', 'domain', 'session.ts'), 'utf8');
 const OWNERSHIP_SRC = readFileSync(join(ROOT, 'src', 'shared', 'engineEventOwnership.ts'), 'utf8');
 
 function extractAliasKinds(sf: ts.SourceFile, name: string): string[] {
@@ -193,8 +193,8 @@ describe('契约 487 · EngineEvent 三层归属登记', () => {
     for (const k of host) expect(OWNERSHIP[k], `${k} 应登记为 host`).toBe('host');
     for (const k of product) expect(OWNERSHIP[k], `${k} 应登记为 product`).toBe('product');
 
-    // types.ts 保留 EngineEvent = EngineStreamEvent | HostSessionEvent | ProductFeatureEvent 作为唯一传输联合
-    expect(TYPES_SRC).toMatch(/export type EngineEvent\s*=\s*EngineStreamEvent\s*\|\s*HostSessionEvent\s*\|\s*ProductFeatureEvent\s*;/);
+    // domain/session.ts 定义 EngineEvent = EngineStreamEvent | HostSessionEvent | ProductFeatureEvent 作为唯一传输联合
+    expect(SESSION_DOMAIN_SRC).toMatch(/export type EngineEvent\s*=\s*EngineStreamEvent\s*\|\s*HostSessionEvent\s*\|\s*ProductFeatureEvent\s*;/);
 
     // 运行时真源表与类型守卫与 OWNERSHIP 逐项一致
     expect(ENGINE_EVENT_OWNERSHIP).toEqual(OWNERSHIP);

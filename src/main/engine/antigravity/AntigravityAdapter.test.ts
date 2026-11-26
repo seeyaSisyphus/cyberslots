@@ -12,6 +12,7 @@ import { EngineSessionPipeline } from '../ir';
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import { TurnWatchdog } from '../turnWatchdog';
 import type { AntigravityAdapterOptions } from './AntigravityAdapter';
+import { antigravityAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import {
   createAntigravityHarness,
   waitFor,
@@ -1529,7 +1530,7 @@ describe('AntigravityAdapter · run_workflow 聚合卡', () => {
     await h.adapter.prompt('run workflow');
     expect(of(h.events, 'turn.ended').at(-1)?.usage).toMatchObject({ apiCalls: 2, apiCallsEstimated: true });
     await new Promise((resolve) => setTimeout(resolve, 50));
-    h.adapter['finishTurn']('background');
+    antigravityAdapterSeam(h.adapter).finishTurn('background');
     await waitFor(() => latestWorkflow(h.events)?.status === 'completed');
     expect(latestWorkflow(h.events)?.content?.workflow?.taskId).toBe(WF_TASK_ID);
     expect(latestWorkflow(h.events)?.content?.workflow?.phases[0]?.agents.map((agent) => agent.id)).toEqual([

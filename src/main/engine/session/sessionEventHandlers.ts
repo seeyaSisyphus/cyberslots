@@ -640,7 +640,21 @@ function applyErrorEvent(
 const LIVE_TAIL_WINDOW_CHARS = 4_096;
 const LIVE_SNIPPET_THROTTLE_MS = 150;
 
-function hasTurnTextContent(host: EventRouterHost, sessionId: string): boolean {
+export type TurnTextTrackerHost = Pick<
+  EventRouterHost,
+  | 'turnOpen'
+  | 'turnFresh'
+  | 'turnText'
+  | 'turnTextChunks'
+  | 'turnTextTail'
+  | 'turnFallback'
+  | 'turnPlanDoc'
+  | 'liveSnippets'
+  | 'liveSnippetAt'
+  | 'emitLiveSnippet'
+>;
+
+function hasTurnTextContent(host: TurnTextTrackerHost, sessionId: string): boolean {
   if (host.turnText.get(sessionId)?.trim()) return true;
   const chunks = host.turnTextChunks?.get(sessionId);
   if (!chunks || chunks.length === 0) return false;
@@ -651,7 +665,7 @@ function hasTurnTextContent(host: EventRouterHost, sessionId: string): boolean {
 }
 
 export function resetTurnTextState(
-  host: EventRouterHost,
+  host: TurnTextTrackerHost,
   sessionId: string,
   opts?: { keepPlanDoc?: boolean },
 ): void {
@@ -663,7 +677,7 @@ export function resetTurnTextState(
   if (!opts?.keepPlanDoc) host.turnPlanDoc.delete(sessionId);
 }
 
-export function trackTurnTextEvent(host: EventRouterHost, sessionId: string, event: EngineEvent): void {
+export function trackTurnTextEvent(host: TurnTextTrackerHost, sessionId: string, event: EngineEvent): void {
   if (event.type === 'turn.started') {
     host.turnFresh.add(sessionId);
     host.turnOpen.add(sessionId);

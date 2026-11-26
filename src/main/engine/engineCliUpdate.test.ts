@@ -1033,15 +1033,15 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     // 新语义：latest 未认证 ≠ 拒绝升级。能钉版本（npm）时应升到「不高于 latest 的最高已认证版本」，
     // 否则「只升已认证版本」会变成永久红灯 —— 这正是 registry latest 跑在认证前面的常态。
     primeLatest('9.9.9');
-    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    resolveStub.claude = { command: `${NODE_MODULES}/@anthropic-ai/claude-code/cli.js`, args: [] };
     const stopEngine = vi.fn(async () => undefined);
-    const readCurrent = vi.fn().mockResolvedValueOnce('2.5.0').mockResolvedValue('2.6.2');
+    const readCurrent = vi.fn().mockResolvedValueOnce('2.1.300').mockResolvedValue('2.1.331');
     const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent });
-    const res = await runEngineCliUpdate('kimi', settings, d, { enforceCertification: true });
+    const res = await runEngineCliUpdate('claude', settings, d, { enforceCertification: true });
     expect(res.code).not.toBe('uncertified');
-    expect(res.to).toBe('2.6.2');
+    expect(res.to).toBe('2.1.331');
     expect(spawnProbeStub.fn).toHaveBeenCalledWith(
-      expect.objectContaining({ args: expect.arrayContaining(['@moonshot-ai/kimi-code@2.6.2']) }),
+      expect.objectContaining({ args: expect.arrayContaining(['@anthropic-ai/claude-code@2.1.331']) }),
       expect.any(Number),
     );
 

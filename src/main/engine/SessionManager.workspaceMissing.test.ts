@@ -200,7 +200,7 @@ describe('工作目录缺失：spawn 前置预检', () => {
     const live = injectSession(sm, metaOf('u1', 'omp', { cwd }));
     sessionManagerSeam(sm).undoingSessions.add('u1');
 
-    await expect(sessionManagerSeam(sm).startRuntime(live)).rejects.toBeInstanceOf(WorkspaceMissingError);
+    await expect(sessionManagerSeam(sm).startRuntime(live)).rejects.toThrow(/正在回退|rolling back/);
     vi.advanceTimersByTime(20);
 
     expect(events).toHaveLength(0); // 无 error 卡、无 status 事件

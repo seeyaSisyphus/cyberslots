@@ -27,7 +27,7 @@ import { materializeTurnText, SessionPersistenceCoordinator, type PersistenceHos
 import { SessionUsageLedgerCoordinator, type UsageLedgerHost } from './sessionUsageLedgerCoordinator';
 import { SessionUsageRuntimeCoordinator, type UsageRuntimeHost } from './sessionUsageRuntimeCoordinator';
 import { SessionEventRouter, type EventRouterHost } from './sessionEventRouter';
-import { resetTurnTextState, trackTurnTextEvent } from './sessionEventHandlers';
+import { resetTurnTextState, trackTurnTextEvent, type TurnTextTrackerHost } from './sessionEventHandlers';
 import { SessionSwitchCoordinator, type SwitchHost } from './sessionSwitchCoordinator';
 import { SessionPromptCoordinator, type PromptHost } from './sessionPromptCoordinator';
 import { SessionRuntimeLifecycle, type RuntimeLifecycleHost } from './sessionRuntimeLifecycle';
@@ -1835,7 +1835,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
     const liveSnippets = new Map<string, string>();
     const liveSnippetAt = new Map<string, number>();
 
-    const host = {
+    const host: TurnTextTrackerHost = {
       turnOpen: new Set<string>(),
       turnFresh: new Set<string>(),
       turnText,
@@ -1846,7 +1846,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       liveSnippets,
       liveSnippetAt,
       emitLiveSnippet: (_sid: string, snippet: string) => snippets.push(snippet),
-    } as unknown as Parameters<typeof trackTurnTextEvent>[0];
+    };
 
     trackTurnTextEvent(host, 's-big', { type: 'turn.started', turnId: 1 });
     // 11,000 chunks * 100 chars ≈ 1.1 MiB（含 CRLF 与多字节字符），模拟高频流式 delta

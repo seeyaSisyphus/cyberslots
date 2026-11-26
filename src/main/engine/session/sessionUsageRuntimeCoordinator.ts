@@ -1,9 +1,11 @@
 import { isActiveBackgroundTask, projectBackgroundActivity, type BackgroundTaskSnapshot } from '@shared/backgroundTask';
+import { usesClaudeModelLabels } from '@shared/claudeModelLabels';
 import {
   type AppSettings,
   type EngineEvent,
   type EngineId,
   type PricingCurrency,
+  type PricingEntry,
   type SessionMeta,
   type SessionUsageCost,
   type TurnUsageCost,
@@ -26,11 +28,12 @@ import {
   collectEffectiveSessionRows,
   type EffectiveSessionRow,
 } from '../../usage/effectiveUsageCore';
-import type { CheckpointSource, LedgerEngineId, UsageLedger, UsageRow } from '../../usage/usageLedger';
+import type { CheckpointSource, LedgerEngineId, UsageLedger, UsageLedgerEntry, UsageRow } from '../../usage/usageLedger';
 import type { AuthoritativeRow } from '../../usage/phantomCheckpointRows';
 import { UsageGroupBuckets } from '../../usage/usageGrouping';
 import { rollupDerivedUsageCost, type DerivedUsageSnapshot } from '../../usage/derivedCostRollup';
 import { asContextWindowAware, asTelemetryReadable, type FacetedEngineAdapter } from '../EngineAdapter';
+import { readClaudeAliasModelMap } from '../engineHostBridges';
 import type { MessageStartupFacts } from '../messageStore';
 import { TurnOutputDurationTracker } from '../outputDuration';
 import { maxTurnIdWithFallback } from './usageSeedStart';
@@ -50,6 +53,135 @@ import {
 
 /** 路径 B 静默窗复核延迟（ms）。 */
 export const DEFERRED_REALIZE_QUIET_MS = 1_500;
+
+const USAGE_COST_CACHE_MAX = 512;
+
+type OwnUsageCostResult = {
+  cost: SessionUsageCost;
+  rows: { calls: number; input: number; output: number; cached: number };
+  genMs: number;
+  rateMs: number;
+  rateOutput: number;
+};
+
+interface MessageTimingSummaryCacheEntry {
+  stampA: string;
+  stampB: string;
+  createdAt: number | undefined;
+  summary: { genMs: number; rateMs: number; rateOutput: number };
+}
+
+interface OwnUsageCostCacheEntry {
+  stampA: string;
+  stampB: string;
+  createdAt: number | undefined;
+  modelId: string;
+  engine: EngineId;
+  cnyRate: number;
+  usageGroupingEnabled: boolean;
+  pricingTbl: readonly PricingEntry[];
+  claudeAliasSig: string;
+  liveRows: readonly UsageRow[];
+  sessionRollback: UsageLedgerEntry | undefined;
+  result: OwnUsageCostResult;
+}
+
+const CLAUDE_ALIAS_SET = new Set(['default', 'custom', 'sonnet', 'opus', 'haiku', 'fable']);
+
+function mayUseClaudeAlias(
+  engine: EngineId,
+  liveRows: readonly UsageRow[],
+  rollback: UsageLedgerEntry | undefined,
+): boolean {
+  if (usesClaudeModelLabels(engine)) return true;
+  const checkRows = (rows: readonly UsageRow[]): boolean =>
+    rows.some(
+      (r) =>
+        usesClaudeModelLabels(r.engine) ||
+        CLAUDE_ALIAS_SET.has(r.model) ||
+        (r.display !== undefined && CLAUDE_ALIAS_SET.has(r.display)) ||
+        (r.byModel?.some((s) => CLAUDE_ALIAS_SET.has(s.model)) ?? false),
+    );
+  return checkRows(liveRows) || (rollback ? usesClaudeModelLabels(rollback.engine) || checkRows(rollback.rows) : false);
+}
+
+function claudeAliasFingerprint(): string {
+  const map = readClaudeAliasModelMap();
+  return Object.keys(map)
+    .sort()
+    .map((k) => `${k}=${map[k]!.actualId}:${map[k]!.label ?? ''}`)
+    .join('\0');
+}
+
+function sameUsageRow(a: UsageRow, b: UsageRow): boolean {
+  if (a === b) return true;
+  return (
+    a.ts === b.ts &&
+    a.turnId === b.turnId &&
+    a.calls === b.calls &&
+    a.input === b.input &&
+    a.output === b.output &&
+    a.cached === b.cached &&
+    a.contextUsed === b.contextUsed &&
+    a.model === b.model &&
+    a.display === b.display &&
+    a.engine === b.engine &&
+    a.genMs === b.genMs &&
+    a.outputDurationMs === b.outputDurationMs &&
+    a.toolCalls === b.toolCalls &&
+    a.usageRepaired === b.usageRepaired &&
+    (a.byModel?.length ?? 0) === (b.byModel?.length ?? 0) &&
+    (a.byModel === b.byModel ||
+      (a.byModel !== undefined &&
+        b.byModel !== undefined &&
+        a.byModel.every(
+          (sa, i) =>
+            sa.model === b.byModel![i]!.model &&
+            sa.inputTokens === b.byModel![i]!.inputTokens &&
+            sa.outputTokens === b.byModel![i]!.outputTokens &&
+            sa.cachedInputTokens === b.byModel![i]!.cachedInputTokens &&
+            sa.calls === b.byModel![i]!.calls,
+        )))
+  );
+}
+
+function sameSessionLedgerEntry(
+  a: UsageLedgerEntry | undefined,
+  b: UsageLedgerEntry | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (a.engine !== b.engine || a.rows.length !== b.rows.length) return false;
+  for (let i = 0; i < a.rows.length; i += 1) {
+    if (!sameUsageRow(a.rows[i]!, b.rows[i]!)) return false;
+  }
+  return true;
+}
+
+function cloneOwnUsageCostResult(res: OwnUsageCostResult): OwnUsageCostResult {
+  return {
+    cost: {
+      costUsd: res.cost.costUsd,
+      costPartial: res.cost.costPartial,
+      byModel: res.cost.byModel.map((m) => ({ ...m })),
+      ledger: { ...res.cost.ledger },
+      race: { ...res.cost.race },
+    },
+    rows: { ...res.rows },
+    genMs: res.genMs,
+    rateMs: res.rateMs,
+    rateOutput: res.rateOutput,
+  };
+}
+
+function touchLru<K, V>(map: Map<K, V>, key: K, value: V, max: number): void {
+  if (map.has(key)) map.delete(key);
+  else if (map.size >= max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, value);
+}
 
 export type { InFlightCheckpointSig };
 export type InFlightTurnEntry = InFlightTurnSlot;
@@ -108,8 +240,45 @@ export class SessionUsageRuntimeCoordinator {
   private readonly lastBgTaskActiveCount = new Map<string, number>();
   private readonly lastBgNonMonitorActiveCount = new Map<string, number>();
   private readonly recentCheckpointQuintuples = new Map<string, Array<{ turnId: number; quintuple: string }>>();
+  private readonly messageSummaryCache = new Map<string, MessageTimingSummaryCacheEntry>();
+  private readonly ownUsageCostCache = new Map<string, OwnUsageCostCacheEntry>();
 
   constructor(private readonly host: UsageRuntimeHost) {}
+
+  private cachedMessageTimingSummary(
+    sessionId: string,
+    createdAt: number | undefined,
+    preStamp: string | undefined,
+  ): { summary: { genMs: number; rateMs: number; rateOutput: number }; ok: boolean; postStamp: string | undefined } {
+    if (preStamp) {
+      const hit = this.messageSummaryCache.get(sessionId);
+      if (hit && (hit.stampA === preStamp || hit.stampB === preStamp) && hit.createdAt === createdAt) {
+        touchLru(this.messageSummaryCache, sessionId, hit, USAGE_COST_CACHE_MAX);
+        return { summary: hit.summary, ok: true, postStamp: hit.stampB };
+      }
+    }
+    let summary = { genMs: 0, rateMs: 0, rateOutput: 0 };
+    let ok = true;
+    try {
+      const raw = summarizeMessages(
+        this.host.getMessages(sessionId).filter((m) => !isInheritedTurnEnd(m, createdAt)),
+      );
+      summary = { genMs: raw.genMs, rateMs: raw.rateMs, rateOutput: raw.rateOutput };
+    } catch {
+      ok = false;
+      summary = { genMs: 0, rateMs: 0, rateOutput: 0 };
+    }
+    const postStamp = preStamp ? (this.host.messageRevisionStamp(sessionId) ?? preStamp) : undefined;
+    if (ok && preStamp && postStamp) {
+      touchLru(
+        this.messageSummaryCache,
+        sessionId,
+        { stampA: preStamp, stampB: postStamp, createdAt, summary },
+        USAGE_COST_CACHE_MAX,
+      );
+    }
+    return { summary, ok, postStamp };
+  }
 
   usageSnapshotFor(sessionId: string): { used: number; size: number } | undefined {
     const live = this.host.lastUsageSnapshot.get(sessionId);
@@ -193,15 +362,20 @@ export class SessionUsageRuntimeCoordinator {
     sessionId: string,
     meta: SessionMeta,
     buildInFlightRows?: (liveTurnIds: ReadonlySet<number>) => UsageRow[],
+    prefetched?: {
+      liveRows: UsageRow[];
+      rollbackEntries: UsageLedgerEntry[];
+      checkpointEntries: UsageLedgerEntry[];
+    },
   ): { liveRows: UsageRow[]; ledgerRows: UsageRow[]; rows: EffectiveSessionRow[] } {
-    const liveRows = this.host.usageRows(sessionId, meta.modelId, meta.engine);
+    const liveRows = prefetched?.liveRows ?? this.host.usageRows(sessionId, meta.modelId, meta.engine);
     const liveTurnIds = new Set(liveRows.map((r) => r.turnId).filter((t): t is number => t !== undefined));
     const inFlightRows = buildInFlightRows ? buildInFlightRows(liveTurnIds) : undefined;
     const rows = collectEffectiveSessionRows({
       sessionId,
       liveRows,
-      rollbackEntries: this.host.usageRollbackLedger.entries(),
-      checkpointEntries: this.host.usageCheckpointLedger.entries(),
+      rollbackEntries: prefetched?.rollbackEntries ?? this.host.usageRollbackLedger.entries(),
+      checkpointEntries: prefetched?.checkpointEntries ?? this.host.usageCheckpointLedger.entries(),
       repairLedgerRows: (sid, engine, rs) => this.host.repairLedgerRows(sid, engine, rs),
       authoritativeRowsFor: (sid) => this.host.authoritativeRowsFor(sid),
       inFlightRows,
@@ -343,22 +517,11 @@ export class SessionUsageRuntimeCoordinator {
     }
     if (inputTokens + outputTokens + cachedInputTokens <= 0 && apiCalls <= 0) return undefined;
 
-    let msgGenMs = 0;
-    let msgRateMs = 0;
-    let msgRateOutput = 0;
-    try {
-      const msgSummary = summarizeMessages(
-        this.host.getMessages(sessionId).filter((m) => !isInheritedTurnEnd(m, s.meta.createdAt)),
-      );
-      msgGenMs = msgSummary.genMs;
-      msgRateMs = msgSummary.rateMs;
-      msgRateOutput = msgSummary.rateOutput;
-    } catch {
-      /* ignore */
-    }
-    const genMs = msgGenMs + ledgerGenMs;
-    const rateMs = msgRateMs + ledgerRateMs;
-    const rateOutput = msgRateOutput + ledgerRateOutput;
+    const stamp = this.host.messageRevisionStamp(sessionId);
+    const { summary: msgSummary } = this.cachedMessageTimingSummary(sessionId, s.meta.createdAt, stamp);
+    const genMs = msgSummary.genMs + ledgerGenMs;
+    const rateMs = msgSummary.rateMs + ledgerRateMs;
+    const rateOutput = msgSummary.rateOutput + ledgerRateOutput;
 
     const usage: UsageInfo = {
       inputTokens,
@@ -378,16 +541,41 @@ export class SessionUsageRuntimeCoordinator {
     };
   }
 
-  ownUsageCost(sessionId: string): {
-    cost: SessionUsageCost;
-    rows: { calls: number; input: number; output: number; cached: number };
-    genMs: number;
-    rateMs: number;
-    rateOutput: number;
-  } | null {
+  ownUsageCost(sessionId: string): OwnUsageCostResult | null {
     const meta = this.host.sessions.get(sessionId)?.meta;
     if (!meta) return null;
-    const cnyRate = this.host.settings.get().cnyRate;
+    const settings = this.host.settings.get();
+    const cnyRate = settings.cnyRate;
+    const usageGroupingEnabled = settings.usageGrouping?.enabled === true;
+    const pricingTbl = pricingTable();
+    const preStamp = this.host.messageRevisionStamp(sessionId);
+    const rawLiveRows = this.host.usageRows(sessionId, meta.modelId, meta.engine);
+    const rollbackEntries = this.host.usageRollbackLedger.entries();
+    const checkpointEntries = this.host.usageCheckpointLedger.entries();
+    const sessionRollback = rollbackEntries.find((e) => e.sessionId === sessionId);
+    const hasCheckpoint = checkpointEntries.some((e) => e.sessionId === sessionId);
+    const claudeAliasSig = mayUseClaudeAlias(meta.engine, rawLiveRows, sessionRollback)
+      ? claudeAliasFingerprint()
+      : '';
+    if (preStamp && !hasCheckpoint) {
+      const hit = this.ownUsageCostCache.get(sessionId);
+      if (
+        hit &&
+        (hit.stampA === preStamp || hit.stampB === preStamp) &&
+        hit.createdAt === meta.createdAt &&
+        hit.modelId === meta.modelId &&
+        hit.engine === meta.engine &&
+        hit.cnyRate === cnyRate &&
+        hit.usageGroupingEnabled === usageGroupingEnabled &&
+        hit.pricingTbl === pricingTbl &&
+        hit.claudeAliasSig === claudeAliasSig &&
+        hit.liveRows === rawLiveRows &&
+        sameSessionLedgerEntry(hit.sessionRollback, sessionRollback)
+      ) {
+        touchLru(this.ownUsageCostCache, sessionId, hit, USAGE_COST_CACHE_MAX);
+        return cloneOwnUsageCostResult(hit.result);
+      }
+    }
     const out: SessionUsageCost = {
       costUsd: 0,
       costPartial: false,
@@ -396,9 +584,12 @@ export class SessionUsageRuntimeCoordinator {
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false, genMs: 0 },
     };
     const rows = { calls: 0, input: 0, output: 0, cached: 0 };
-    const bucketsForModel = new UsageGroupBuckets(this.host.settings.get().usageGrouping?.enabled === true);
-    const { liveRows, ledgerRows } = this.collectEffectiveRows(sessionId, meta);
-    const pricingTbl = pricingTable();
+    const bucketsForModel = new UsageGroupBuckets(usageGroupingEnabled);
+    const { liveRows, ledgerRows } = this.collectEffectiveRows(sessionId, meta, undefined, {
+      liveRows: rawLiveRows,
+      rollbackEntries,
+      checkpointEntries,
+    });
     const accumRow = (r: UsageRow): void => {
       for (const s of priceRowSegments(r, cnyRate, pricingTbl)) {
         out.costUsd += s.costUsd;
@@ -443,19 +634,36 @@ export class SessionUsageRuntimeCoordinator {
       });
     }
     out.byModel.sort((a, b) => (b.costUsd - a.costUsd) || (b.input + b.output - (a.input + a.output)));
-    let summary = { genMs: 0, rateMs: 0, rateOutput: 0 };
-    try {
-      summary = summarizeMessages(this.host.getMessages(sessionId).filter((m) => !isInheritedTurnEnd(m, meta.createdAt)));
-    } catch {
-      summary = { genMs: 0, rateMs: 0, rateOutput: 0 };
-    }
-    return {
+    const timing = this.cachedMessageTimingSummary(sessionId, meta.createdAt, preStamp);
+    const result: OwnUsageCostResult = {
       cost: out,
       rows,
-      genMs: summary.genMs + out.ledger.genMs,
-      rateMs: summary.rateMs + out.ledger.rateMs!,
-      rateOutput: summary.rateOutput + out.ledger.rateOutput!,
+      genMs: timing.summary.genMs + out.ledger.genMs,
+      rateMs: timing.summary.rateMs + out.ledger.rateMs!,
+      rateOutput: timing.summary.rateOutput + out.ledger.rateOutput!,
     };
+    if (timing.ok && preStamp && timing.postStamp && !hasCheckpoint) {
+      touchLru(
+        this.ownUsageCostCache,
+        sessionId,
+        {
+          stampA: preStamp,
+          stampB: timing.postStamp,
+          createdAt: meta.createdAt,
+          modelId: meta.modelId,
+          engine: meta.engine,
+          cnyRate,
+          usageGroupingEnabled,
+          pricingTbl,
+          claudeAliasSig,
+          liveRows: rawLiveRows,
+          sessionRollback,
+          result: cloneOwnUsageCostResult(result),
+        },
+        USAGE_COST_CACHE_MAX,
+      );
+    }
+    return result;
   }
 
   turnUsageCosts(sessionId: string, turns: TurnUsageCostRequest[]): TurnUsageCost[] {

@@ -50,16 +50,6 @@ export interface AntigravityFailureError {
 /** 真实日志原因 → 双端统一错误条文案与恢复器认识的错误码。 */
 export function antigravityFailureError(detail?: AntigravityFailureDetail): AntigravityFailureError {
   if (detail?.kind === 'token-expired') return antigravityTokenExpiredError(detail);
-  if (detail?.kind === 'location') {
-    const region = detail.location ? `（${detail.location}）` : '';
-    return {
-      message: L(
-        `Antigravity 被 Google 拒绝：当前网络位置${region}不受支持。请切换到官方支持地区的网络出口；切换账号不会解决。原始错误：${detail.detail}`,
-        `Google rejected Antigravity: the current network location${region} is not supported. Use a supported-region network exit; switching accounts will not help. Upstream error: ${detail.detail}`,
-      ),
-      code: 'antigravity-location-unsupported',
-    };
-  }
   if (detail?.kind === 'transient') {
     return {
       message: L(
@@ -68,6 +58,16 @@ export function antigravityFailureError(detail?: AntigravityFailureDetail): Anti
       ),
       code: 'antigravity-transient',
       transient: true,
+    };
+  }
+  if (detail?.kind === 'location') {
+    const region = detail.location ? `（${detail.location}）` : '';
+    return {
+      message: L(
+        `Antigravity 被 Google 拒绝：当前网络位置${region}不受支持。请切换到官方支持地区的网络出口；切换账号不会解决。原始错误：${detail.detail}`,
+        `Google rejected Antigravity: the current network location${region} is not supported. Use a supported-region network exit; switching accounts will not help. Upstream error: ${detail.detail}`,
+      ),
+      code: 'antigravity-location-unsupported',
     };
   }
   if (detail?.kind === 'quota') {

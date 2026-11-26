@@ -23,6 +23,7 @@ import {
 import { DEFERRED_REALIZE_QUIET_MS } from './session/sessionUsageRuntimeCoordinator';
 import type { SessionManager } from './SessionManager';
 import { ReturnScheduler } from '../xagent/ReturnScheduler';
+import type { XAgentSessionPort } from '../xagent/ports';
 import { XAgentTaskStore } from '../xagent/XAgentTaskStore';
 import { DEFAULT_XAGENT_SETTINGS, type XAgentTaskRecord } from '@shared/xagent';
 
@@ -246,14 +247,39 @@ describe('主线程暂停等待后台任务时延迟未读与完成通知', () =
     let mode: 'always' | 'ask' | 'off' = 'always';
     let parentStatus: 'idle' | 'closed' = 'idle';
     const promptSpy = vi.fn(async () => ({ delivered: true }));
+    const sessionPort: XAgentSessionPort = {
+      metaOf: () => undefined,
+      hasSession: (id: string) => id === 'p1',
+      statusOf: () => parentStatus,
+      createDerivedSession: async () => makeTestSessionMeta('d1', 'claude'),
+      prompt: promptSpy,
+      steer: async () => false,
+      cancel: async () => undefined,
+      closeDerived: async () => undefined,
+      closeAndDeleteDerived: async () => undefined,
+      configureDerivedForReuse: async () => undefined,
+      subscribe: () => () => undefined,
+      transcript: () => '',
+      automatedPromptBlockingStatus: () => null,
+      pendingAccountRecovery: () => undefined,
+      answerPermission: () => undefined,
+      injectHostEvent: () => false,
+      announceUser: () => undefined,
+      linkChanges: () => undefined,
+      settleWindowMs: () => 0,
+      createSubagentStream: () => ({
+        transcript: [],
+        pushText: () => undefined,
+        pushThink: () => undefined,
+        pushToolCall: () => undefined,
+        pushToolResult: () => undefined,
+        setLine: () => undefined,
+        close: () => undefined,
+        cancel: () => undefined,
+      }),
+    };
     const scheduler = new ReturnScheduler(
-      {
-        hasSession: (id: string) => id === 'p1',
-        statusOf: () => parentStatus,
-        automatedPromptBlockingStatus: () => null,
-        pendingAccountRecovery: () => undefined,
-        prompt: promptSpy,
-      } as never,
+      sessionPort,
       store,
       { getSettings: () => ({ xagent: { ...DEFAULT_XAGENT_SETTINGS, defaultReturnMode: mode } }) },
       undefined,

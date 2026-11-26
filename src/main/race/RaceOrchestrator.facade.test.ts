@@ -81,7 +81,7 @@ const PUBLIC_FACADES: Array<[name: string, arity: number]> = [
   ['cancel', 1],
   ['dropSession', 1],
   ['overrideAudit', 1],
-  ['resume', 1],
+  ['resume', 2],
   ['eliminateRacer', 2],
   ['acceptPreJudge', 1],
   ['dismissPreJudge', 1],

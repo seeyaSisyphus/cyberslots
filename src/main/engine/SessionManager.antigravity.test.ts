@@ -916,6 +916,10 @@ const groups = [
     { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
     { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
   ] },
+  { name: 'Claude and GPT models', buckets: [
+    { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+  ] },
   { name: 'Gemini 4 Argon', buckets: [
     { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
   ] },
@@ -1435,7 +1439,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     });
 
     await manager.prompt(id, '执行关键操作', undefined, undefined, 'u-op');
-    await (manager as unknown as { agyRecovery: { pending: (sessionId: string) => Promise<void> | undefined } }).agyRecovery.pending(id);
+    await sessionManagerSeam(manager).pendingAgyRecovery(id);
 
     // Pre-Turn 直接跳过槽 1 切槽 2；槽 2 撞 429 后单跳切槽 3 完成，绝不碰槽 1
     expect(attemptedSlots).toEqual([2, 3]);
@@ -1577,18 +1581,19 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     }
 
     // 拦截 concA 的 seedHistoryFor，使 concA 选完槽 2 后挂在异步补种阶段，此时并发启动 concB
-    const origSeed = (manager as unknown as { seedHistoryFor: (sid: string, opts?: unknown) => Promise<unknown> }).seedHistoryFor.bind(manager);
     let releaseSeedA!: () => void;
     const seedAGate = new Promise<void>((r) => { releaseSeedA = r; });
     let seedAEntered!: () => void;
     const seedAEnteredPromise = new Promise<void>((r) => { seedAEntered = r; });
-    const seedSpy = vi.spyOn(manager as unknown as { seedHistoryFor: (sid: string, opts?: unknown) => Promise<unknown> }, 'seedHistoryFor').mockImplementation(
-      async (sid: string, opts?: unknown) => {
+    const seedSpy = hookMethod<[string, { branchSeed?: 'replace' | 'add'; replayOriginal?: boolean }?], Promise<unknown>>(
+      manager,
+      'seedHistoryFor',
+      (orig) => async (sid, opts) => {
         if (sid === concA) {
           seedAEntered();
           await seedAGate;
         }
-        return origSeed(sid, opts);
+        return orig(sid, opts);
       },
     );
 
@@ -1689,13 +1694,15 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     const sameSeedGate = new Promise<void>((r) => { releaseSameSeed = r; });
     let sameSeedEntered!: () => void;
     const sameSeedEnteredP = new Promise<void>((r) => { sameSeedEntered = r; });
-    const seedSpy2 = vi.spyOn(manager as unknown as { seedHistoryFor: (sid: string, opts?: unknown) => Promise<unknown> }, 'seedHistoryFor').mockImplementation(
-      async (sid: string, opts?: unknown) => {
+    const seedSpy2 = hookMethod<[string, { branchSeed?: 'replace' | 'add'; replayOriginal?: boolean }?], Promise<unknown>>(
+      manager,
+      'seedHistoryFor',
+      (orig) => async (sid, opts) => {
         if (sid === sameId) {
           sameSeedEntered();
           await sameSeedGate;
         }
-        return origSeed(sid, opts);
+        return orig(sid, opts);
       },
     );
 
@@ -1738,7 +1745,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     sessionManagerSeam(manager).sessions.set(atomicId, atomicLive);
 
     const persistSpy = vi
-      .spyOn(manager as unknown as { persistMetasNow: () => Promise<void> }, 'persistMetasNow')
+      .spyOn(manager, 'persistMetasNow')
       .mockRejectedValueOnce(new Error('disk full during pre-turn handover'));
     await manager.prompt(atomicId, '回滚测试消息', undefined, undefined, 'u-atomic');
     persistSpy.mockRestore();

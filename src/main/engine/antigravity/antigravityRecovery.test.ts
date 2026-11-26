@@ -697,11 +697,11 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     const activeHints = [{ sessionId: 'other', slot: 2 as const, modelId: 'gemini-3-flash' }];
     let releaseHandover!: () => void;
     const handoverGate = new Promise<void>((r) => { releaseHandover = r; });
-    const pickPreTurnFailover = vi.fn(() => ({
-      kind: 'switch' as const,
-      fromSlot: 1 as const,
-      toSlot: 2 as const,
-      reason: 'cached-quota' as const,
+    const pickPreTurnFailover = vi.fn<NonNullable<AntigravityRecoveryHost['pickPreTurnFailover']>>(() => ({
+      kind: 'switch',
+      fromSlot: 1,
+      toSlot: 2,
+      reason: 'cached-quota',
     }));
     const handover = vi.fn(async () => { await handoverGate; });
     const { host, recovery } = harness(undefined, {
@@ -745,7 +745,7 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     await expect(recovery.recoverCooledSlotBeforeTurn('s', { replayOriginal: false, skipSeed: true })).resolves.toBe(false);
 
     vi.mocked(host.autoSwitchEnabled).mockReturnValue(true);
-    pickPreTurnFailover.mockReturnValueOnce({ kind: 'stay' } as never);
+    pickPreTurnFailover.mockReturnValueOnce({ kind: 'stay' });
     await expect(recovery.recoverCooledSlotBeforeTurn('s', { replayOriginal: false, skipSeed: true })).resolves.toBe(false);
   });
 

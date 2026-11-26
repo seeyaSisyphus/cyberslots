@@ -12,7 +12,14 @@ import { randomUUID } from 'node:crypto';
 import type { CancelSessionResult, OutboxEnqueueRequest, OutboxMutationResult } from '@shared/ipc';
 import { engineSupportsGoalLiveEdit } from '@shared/engineCapabilities';
 import { extractFileChips } from '@shared/fileChips';
-import { extractSelections, selectionChipLabeler } from '@shared/selectionChips';
+import {
+  extractSelections,
+  isAnnotationSelection,
+  isCodeSelection,
+  isRaceArtifactSelection,
+  isTerminalSelection,
+  selectionChipLabeler,
+} from '@shared/selectionChips';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import type {
   AppSettings,
@@ -23,7 +30,6 @@ import type {
   PromptDeliveryResult,
   PromptOrigin,
   QueuedMessage,
-  RaceArtifactSelection,
   SessionMeta,
   SteerCancelResult,
   UnifiedMessage,
@@ -237,8 +243,21 @@ export class SessionDispatchAppService {
       titleText = extractSelections(titleText, stripSelections, selectionChipLabeler(lang)).text;
     }
     if (!titleText.trim()) {
-      const firstRace = stripSelections?.find((s): s is RaceArtifactSelection => 'kind' in s && s.kind === 'race_artifact');
-      titleText = firstRace?.title ?? text;
+      for (const s of stripSelections ?? []) {
+        if (isRaceArtifactSelection(s) && s.title.trim()) {
+          titleText = s.title;
+          break;
+        }
+        if (isAnnotationSelection(s) && s.instruction.trim()) {
+          titleText = s.instruction;
+          break;
+        }
+        if ((isCodeSelection(s) || isTerminalSelection(s)) && s.fileName.trim()) {
+          titleText = s.fileName;
+          break;
+        }
+      }
+      if (!titleText.trim()) titleText = text;
     }
     const fallback = titleText.trim().slice(0, 24) || startTitle;
     const applyFallback = (): void => {

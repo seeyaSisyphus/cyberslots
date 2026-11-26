@@ -44,6 +44,7 @@ function createSubagentHarness() {
   const sub = new KapSubagentEvents(host);
   return {
     sub,
+    host,
     events,
     appliedFrames,
     appliedLists,
@@ -141,8 +142,7 @@ describe('KapSubagentEvents', () => {
     });
     const view = h.sub.subagents.get('sub-enrich')!;
     // 复用真实 displayViewCore 逻辑：覆盖 display.kind=command/file_io → execute/read
-    const hostWithDisplay = (h.sub as unknown as { host: KapSubagentEventsHost }).host;
-    hostWithDisplay.displayView = (d) => displayViewCore(d);
+    h.host.displayView = (d) => displayViewCore(d);
 
     // 1. 裸 started（尚无 display / args）
     h.sub.onSubagentStream('tool.call.started', { toolCallId: 'tc-1', name: 'Bash' }, view);

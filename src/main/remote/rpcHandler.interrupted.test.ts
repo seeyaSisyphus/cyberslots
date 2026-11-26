@@ -115,6 +115,7 @@ describe('rpcHandler · 重启中断恢复与保留已读', () => {
         res.messageId,
         'user',
         { displayText: INTERRUPTED_RESUME_PROMPT[lang] },
+        'dispatch',
       );
     },
   );

@@ -131,7 +131,7 @@ describe('契约 486 · EngineAdapter 可选面冻结（新增能力必须走 fa
       { file: 'src/main/engine/omp/OmpAdapter.ts', cls: 'OmpAdapter', expectedFacets: ['CancelableEngineRetry', 'Compactable', 'CommandCatalogAware', 'Steerable', 'Goalable', 'TelemetryReadable', 'ContextWindowAware', 'SubagentInspectable'] },
       { file: 'src/main/engine/opencode/OpencodeAdapter.ts', cls: 'OpencodeAdapter', expectedFacets: ['Forkable', 'Compactable', 'CommandCatalogAware', 'Steerable', 'SteerCancellable', 'DocumentCapable', 'TelemetryReadable', 'NativeInjectable'] },
       { file: 'src/main/engine/dsh/DshAdapter.ts', cls: 'DshAdapter', expectedFacets: ['Forkable', 'Compactable', 'CommandCatalogAware', 'Steerable', 'SteerCancellable', 'Goalable', 'TelemetryReadable', 'ContextWindowAware', 'Continuable'] },
-      { file: 'src/main/engine/kimi/KimiKapAdapter.ts', cls: 'KimiKapAdapter', expectedFacets: ['Forkable', 'SessionLifecycleFacet', 'Compactable', 'Steerable', 'DocumentCapable', 'Goalable', 'Swarmable', 'Towerable', 'TelemetryReadable'] },
+      { file: 'src/main/engine/kimi/KimiKapAdapter.ts', cls: 'KimiKapAdapter', expectedFacets: ['Forkable', 'SessionLifecycleFacet', 'Compactable', 'Steerable', 'DocumentCapable', 'Goalable', 'SubagentInspectable', 'Swarmable', 'Towerable', 'TelemetryReadable'] },
     ];
     for (const { file, cls, expectedFacets } of adapters) {
       const src = readFileSync(join(ROOT, file), 'utf8');
