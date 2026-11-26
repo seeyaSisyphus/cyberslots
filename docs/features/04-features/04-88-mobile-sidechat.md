@@ -1,16 +1,19 @@
-# 4.88 手机端 sidechat（分支对话）支持 · 独立只读分支 · 跨端协议通道 · 全屏覆层与参数独立配置
+# 4.88 手机端 sidechat（分支对话）支持 · 独立临时分支 · 跨端协议通道 · 全屏覆层与参数独立配置
 
-> 2026-08-29 落地 · 手机端（PWA `mobile/`）完整支持 sidechat 分支对话功能：**① 跨端协议与只读护栏**（新建 `src/shared/sidechat.ts` 共享 `SIDECHAT_GUARD`；`rpcHandler.ts` 放宽 9 项基础会话 RPC 守卫放行 sidechat，新增 `sidechat.open` / `sidechat.close` RPC；`session.send` 自动为 Kimi / Opencode 分支前置只读指令，Codex 分支自动开启 Plan 模式硬隔离）；**② 事件推送放行与首页列表防污染**（`remoteService.ts` 引入 `isRemoteEventVisible` 放行 `stream`/`invalidate`/`turnEnded`/`runtime` 等实时事件，保持 `session.list` 与 `session.updated` 过滤防首页列表出现幻影条目）；**③ 移动端全屏覆盖层 SideChatOverlay**（`mobile/src/components/SideChatOverlay.tsx`，进出场动效 + 种子历史边界切片 + 迷你 Composer + 独立模型选择与思考深度切换 + 探活与优雅关闭）；**④ 会话页顶栏入口与国际化**（`SessionPage.tsx` 顶栏增加 `GitFork` 分支入口，补齐中英文多语言文案）。功能设计补齐与跨端能力同构（与 §4.08、§4.53 同源）。
+> 2026-08-29 落地 · 手机端（PWA `mobile/`）完整支持 sidechat 分支对话功能：**① 跨端协议与共享护栏**（新建 `src/shared/sidechat.ts` 共享 `SIDECHAT_GUARD`；`rpcHandler.ts` 放宽 9 项基础会话 RPC 守卫放行 sidechat，新增 `sidechat.open` / `sidechat.close` RPC）；**② 事件推送放行与首页列表防污染**（`remoteService.ts` 引入 `isRemoteEventVisible` 放行 `stream`/`invalidate`/`turnEnded`/`runtime` 等实时事件，保持 `session.list` 与 `session.updated` 过滤防首页列表出现幻影条目）；**③ 移动端全屏覆盖层 SideChatOverlay**（`mobile/src/components/SideChatOverlay.tsx`，进出场动效 + 种子历史边界切片 + 迷你 Composer + 独立模型选择与思考深度切换 + 探活与优雅关闭）；**④ 会话页顶栏入口与国际化**（`SessionPage.tsx` 顶栏增加 `GitFork` 分支入口，补齐中英文多语言文案）。功能设计补齐与跨端能力同构（与 §4.08、§4.53 同源）。
+>
+> **2026-11-27 演进（最新态）**：全引擎取消 sidechat 只读隔离（`sidechatIsolation` 统一 `'none'`），分支继承父会话 `permissionMode`、可在底栏手动切换权限档；`SIDECHAT_GUARD` 不再注入，仅保留供历史落盘消息的加载期剥离（详见 [§4.08 「取消只读隔离」](04-08-sidechat.md)、契约 705）。下文 2026-08-29 的「只读硬隔离」描述已失效，仅作演进记录。
+
 
 ## 背景与设计决策
 
-桌面端 sidechat 是挂载在 RightDock 标签栏的只读分支会话（底层为带 `sidechat: true` 标记的 fork 会话，具备独立模型/思考深度/上下文历史）。此前远程控制子系统出于「手机端只管理主会话」的初版假设，在共享层 `isRemoteVisible()` 和主进程 `requireRemoteSession()` 中对所有 `sidechat: true` 会话一律按「不存在」拦截，导致移动端完全无法查看或发起分支讨论。
+桌面端 sidechat 是挂载在 RightDock 标签栏的临时分支会话（底层为带 `sidechat: true` 标记的 fork 会话，具备独立模型/思考深度/上下文历史）。此前远程控制子系统出于「手机端只管理主会话」的初版假设，在共享层 `isRemoteVisible()` 和主进程 `requireRemoteSession()` 中对所有 `sidechat: true` 会话一律按「不存在」拦截，导致移动端完全无法查看或发起分支讨论。
 
 当用户在移动端长会话中需要针对局部代码或方案进行临时推演、不希望污染主会话上下文时，缺乏分支入口。
 
 经系统设计评审，确定落地原则：
 1. **服务端幂等同父单分支**：`sidechat.open { parentId }` 服务端自动检索已存在的活分支，有则直接复用、无则自动 fork，保证每主会话在移动端维持单一分支动线；
-2. **严格只读硬隔离**：Codex 分支自动激活 Plan 模式沙箱；Kimi / Opencode 分支在发送时主进程自动注入 `SIDECHAT_GUARD`（用户气泡与桌面端一致不显露护栏原文）；
+2. **继承权限、不自带只读（2026-11-27 起）**：分支继承父会话 `permissionMode`，`planMode` 恒 `false`；手机 `SideChatOverlay` 底栏提供 `MobilePermissionTrigger` 就地切档（主进程 `session.setMode` 经 `requireRemoteSessionOrSidechat` 放行）。早期「Codex 分支自动开 Plan 沙箱 / Kimi & Opencode 前置 `SIDECHAT_GUARD`」已下线，常量只留历史消息剥离；
 3. **首页列表防污染**：实时流式与执行事件对 sidechat 放行，但会话列表与摘要投影严格排除 sidechat，防止手机首页出现幻影会话；
 4. **全屏沉浸式覆盖层**：移动端采用 `SideChatOverlay` 全屏浮层（见 `TerminalOverlay` 模式），只展示 fork 种子边界之后的新增对话，且允许独立切换分支模型与思考深度。
 
@@ -18,16 +21,16 @@
 
 ## 落地细节
 
-### ① 共享只读护栏与协议扩展（`src/shared/sidechat.ts` / `src/shared/remote.ts` / `mobile/src/rpc/protocol.ts`）
+### ① 共享护栏与协议扩展（`src/shared/sidechat.ts` / `src/shared/remote.ts` / `mobile/src/rpc/protocol.ts`）
 
-- **抽离共享护栏**（`src/shared/sidechat.ts`）：
-  将只读指令常量 `SIDECHAT_GUARD` 从桌面 `SideChatPanel.tsx` 提升至共享层，并提供 `sidechatNeedsGuard(engine)` 判定函数：
+- **共享护栏（现为历史兼容常量）**（`src/shared/sidechat.ts`）：
+  将原只读指令常量 `SIDECHAT_GUARD` 从桌面 `SideChatPanel.tsx` 提升至共享层，并提供 `sidechatNeedsGuard(engine)` 判定函数。**2026-11-27 起全引擎 `sidechatIsolation = 'none'`，该常量不再注入任何新消息，只由 `sessionPersistenceHelpers` 在加载期剥离历史落盘的前缀**（契约 309）：
   ```ts
   export const SIDECHAT_GUARD =
-    '【只读分支指令】你当前处于临时只读分支（sidechat），你的任务是回答用户问题、分析代码或提供建议。请注意：严禁调用任何写入、修改、删除文件或执行命令的工具，只允许调用只读工具（如 read/grep/glob 等）或纯文本回答。';
+    '【只读分支约束】本消息来自只读 sidechat：只允许阅读文件与回答问题，禁止一切写入/编辑/执行命令/创建计划文件等有副作用操作，也不要进入任何 Plan 工作流，直接用文字作答。';
 
   export function sidechatNeedsGuard(engine: string): boolean {
-    return engine === 'kimi' || engine === 'opencode';
+    return sidechatIsolation(engine) === 'guard'; // 当前全引擎为 none → 恒 false
   }
   ```
 - **放宽事件可见性**（`src/shared/remote.ts`）：
@@ -41,13 +44,13 @@
   - `sidechat.open { parentId }`：
     1. 查活：`sessions.list().find(s => s.sidechat && s.parentId === parentId)` 命中直接返回；
     2. 新建：调用 `sessions.fork(parentId, { sidechat: true })` 生成分支；
-    3. 隔离：引擎为 Codex 时自动调用 `sessions.setPlanMode(branchId, true)`；
+    3. 隔离：**2026-11-27 起不再强切隔离** —— 全引擎 `sidechatIsolation = 'none'`，分支继承父会话 `permissionMode`，`planMode` 恒 `false`（旧版「Codex 自动 `setPlanMode(branchId, true)`」已下线）；
     4. 默认档：套用 `settings.engineDefaults[engine].effort`；
     5. 预热：执行 `warmUp` + `hydrateThinkingCatalog` 并主动向客户端推送 runtime；
     6. 返回：`{ ...toSafeMeta(meta), forkSeedCount, forkAnchorText }`。
   - `sidechat.close { sessionId }`：校验目标为 sidechat 后调用 `sessions.delete(branchId)` 彻底销毁分支会话。
-- **发送只读护栏注入**：
-  在 `sessionSend` 内部，若会话为 sidechat 且命中 `sidechatNeedsGuard`，实际投递给引擎的 prompt 前置 `SIDECHAT_GUARD + '\n\n'`，而 `announceUser` 仍记录用户真实输入，保证前端气泡干净。
+- **发送侧护栏注入（已下线）**：
+  2026-08-29 版曾在 `sessionSend` 内为命中 `sidechatNeedsGuard` 的分支前置 `SIDECHAT_GUARD + '\n\n'`；2026-11-27 起 `sidechatNeedsGuard` 全引擎 `false`，新消息不再拼护栏，历史落盘消息的护栏前缀改由主进程加载期剥离（契约 309）。
 - **事件通道放行**（`remoteService.ts`）：
   将 `text.delta`、`thinking.delta`、`tool.upsert`、`plan.update`、`session.turnEnded`、`pushRuntimeFor` 的门禁升级为 `isRemoteEventVisible`；`session.list`、`session.updated` 等广播仍保持 `isRemoteVisible` 拦截。
 
@@ -98,7 +101,7 @@
 | `src/renderer/src/components/SideChatPanel.tsx` | 依赖重构/功能扩展 | 从 `@shared/sidechat` 引用护栏常量；接入 Mini Composer 图片附件选图/粘贴/缩略图/灯箱/草稿 |
 | `src/renderer/src/i18n.ts` | 国际化 | 补充桌面端 `addImage` 多语言键 |
 | `src/shared/remote.ts` | 协议扩展 | 新增 `isRemoteEventVisible` 判定与 `SidechatOpenResult` 类型 |
-| `src/main/remote/rpcHandler.ts` | RPC 扩展 | 新增 `requireRemoteSessionOrSidechat` 守卫，注册 `sidechat.open`/`sidechat.close`，`sessionSend` 注入只读护栏，`sessionGetUserImages` 放行 sidechat |
+| `src/main/remote/rpcHandler.ts` | RPC 扩展 | 新增 `requireRemoteSessionOrSidechat` 守卫，注册 `sidechat.open`/`sidechat.close`，`sessionGetUserImages` 放行 sidechat（护栏注入已于 2026-11-27 下线，`session.setMode` 放行 sidechat 以支持分支内切权限） |
 | `src/main/remote/remoteService.ts` | 事件流放行 | 事件广播放行 sidechat 会话，保持列表广播过滤 |
 | `mobile/src/rpc/protocol.ts` | 协议同构 | 镜像 `SidechatOpenResult` 类型定义 |
 | `mobile/src/services/images.ts` | 新建服务 | 抽离移动端公共图片压缩、校验、动态超时与历史图缓存服务模块 |

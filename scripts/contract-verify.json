@@ -3532,6 +3532,24 @@
       "owner": [
         "scripts/verify-tracked-artifacts.mjs"
       ]
+    },
+    "705": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/sidechat.test.ts",
+        "src/main/engine/SessionManager.sidechatDefaults.test.ts",
+        "src/main/remote/rpcHandler.sessionLifecycle.test.ts",
+        "mobile/src/components/SideChatOverlay.attachments.test.tsx"
+      ],
+      "owner": [
+        "src/shared/sidechat.ts",
+        "src/shared/engines",
+        "src/main/engine/session/sessionSwitchCoordinator.ts",
+        "src/main/remote/rpcSessionControlHandlers.ts",
+        "src/renderer/src/components/Composer.tsx",
+        "src/renderer/src/components/SideChatPanel.tsx",
+        "mobile/src/components/MobilePermissionTrigger.tsx"
+      ]
     }
   }
 }
