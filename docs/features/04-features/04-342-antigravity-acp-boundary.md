@@ -623,6 +623,35 @@ Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/u
 
 **行为口诀**：**「回合没结束不等于没进展 —— 绑定要自己去找，收口前先读一次最终日志；失败也是终态」**。
 
+## 31. 2026-11-26：agy `1.5.17` → `1.5.18` 对接与观察期认证晋级（上游补丁零协议差异 · 12 场景真机取证 · 适配器与能力面零改动）
+
+**背景**：用户提出「`/engine-upgrade` agy更新了做好适配」。`engine:doctor --status` 报清单 `1.5.17`（`PROMOTED_PROBATION`、台账来源 `probe`），本机 `agy --version` 已是 `1.5.18`；`agy changelog` 本地仍止于 `1.5.17`、官网 Changelog 止于 `1.5.16`，`1.5.18` 为未见发布说明的补丁版本。判级：**Class A 零适配** —— 无功能设计遗漏、无纯代码 bug，`src/main/engine/antigravity/**` 与录制/晋级工具链本轮**零改动**，最低支持版本 `ANTIGRAVITY_ACP_VERIFIED_VERSION`（`1.5.3`）不动。
+
+**握手与能力面核对（0 token）**：
+
+- `initialize`：`agentInfo.version = 1.5.18`；`agentCapabilities`（`loadSession` / `promptCapabilities.image+embeddedContext` / `sessionCapabilities.resume|close|load|list|additionalDirectories` / `auth.logout` / `_meta.antigravity.tier` 与 `systemPrompt.append`）与 `1.5.17` 逐项相同；`authMethods` 四条（`oauth-personal` / `oauth-business` / `gemini-api-key` / `agent-platform`）不变。
+- `session/new`：`models.availableModels` 10 变体 / 5 基模型（`gemini-4-hydrogen-{high,xhigh,medium,low}`、`gemini-3.8-flash-{high,medium,low}`、`claude-sonnet-4-6`、`claude-opus-4-6-thinking`、`gpt-oss-120b-medium`）、`modes` 四档（`default` / `accept-edits` / `auto` / `plan`）、`configOptions`（`model` / `thought_level` 含 `xhigh` / `mode`）与 `_meta.antigravity.tier`（`g1-pro-tier`「Google AI Pro」）无变化；`available_commands_update` 仍为 24 条斜杠命令。
+- `agy --help` / `agy acp --help` / `agy models`：无新增开关或子命令（`--process-per-session` / `--agent` / `--app-data-dir` 等既有项照旧）。
+
+**S1b 复查**（`--capability-audit --engine antigravity`）：35 项盘点**无任何机制解锁** —— `ENGINE_CAPABILITIES` 21 `unsupported`（`goal` / `goalLiveEdit` / `steer` / `steerCancel` / `compact` / `swarm` / `tower` / `subagentRoles` / `builtinAgentSwitches` / `builtinAgentTakeovers` / `nativeSlashCommand` / `nativeSkillPrompt` / `nativeInject` / `nativeDocumentAttach` / `modelDocDetection` / `inFlightUsage` / `goalState` / `swarmState` / `towerState` / `steerAck` / `contextLostSignal`）+ 2 `emulated`（`fork` 走 `historySeed` 文本重放、`commandCatalog` 经 `available_commands_update` 投影）、`SUBAGENT_CARD_FIELDS` 2 `unsupported`（`stats` / `name`）、`ENGINE_PARITY` 9 `waived`、`engine-scenario-gaps` 1 `unrecordable`（`compact`）。`steer` 复核仍 `unsupported`：回合中并发第二个 `session/prompt` 会让第一个以 `end_turn` 提前返回，回合边界被打碎，不冒充 steer。
+
+**取证与晋级**：
+
+- 12 个正式场景（`approval` / `background` / `basic-turn` / `cancel` / `edit` / `plan` / `question` / `question-multi` / `resume` / `shell` / `shell-error` / `subagent`）真机录制（探针 `gemini-3.8-flash`，`engineVersionSource=probe`）：wire 结构差异 **0 个 label**、census 新增 / 消失 / 未分类帧 **全 0**、`candidate-eval` **12/12 `drive=ok`**、运行期不变量 0 违例；native 能力面维持 9/10（唯一缺口 `askUserFreeText` 仍缺 `question-free-text` 正式夹具，如实留在缺口里）。
+- staging `expected.json` 12/12 `SEMANTIC_CHANGED`，逐条核对后判定**非退化**，只有三类：① 会话前段 `config_option_update`（`models.update` / `thinking.update` / `modes.update`）、`available_commands_update`（`commands.update`）、`usage_update`、`session_info_update` 与会话前 `session.meta` 的到达先后顺序波动（`question-multi` 尾帧 `usage_update` 与 `text.delta` 顺序同理）；② `question` 场景 `tool_call` 直接以 `pending` 开卡、跳过 `in_progress` 直接 `completed` 收卡，`events` 37 → 35，`ask_user` / `tool_call` / `text` / `turn_end` 消息一个未减；③ 各场景 `usage.used` 数值与 `resume` / `shell` / `shell-error` / `subagent` 的 `<text:length>` 分片计数浮动。12 场景 `eventTypes`、折叠消息 `messages` 与移动端投影 `remoteMessages` 的卡片种类与终态**完全一致**（契约 598：非不变量时序与模型文本选择）。
+- 带 `--accept-review` 零重录 `--promote --write`：`ENGINE_PROBATION_VERSIONS.antigravity = ['1.5.18']`（观察期自动开 FlightRecorder，本轮不 `--graduate`）、旧 live 全量归档 `test/snapshots/_archive/antigravity/1.5.17/`、台账 `1.5.18 live(probation)`（`evidenceSha256=6bebe631b6f76495457b92038d9796927185f76e056370e4db778e13f66595b7` 与现场三件套重算一致；`rollbackCompatible: true` / `wireCompatible: false` 如实记账）、`engine-scenario-coverage.json` 的 antigravity 12 格统一 `1.5.18`（`1.5.12` 的 `capability-probe` 辅助探针留在 live，覆盖守恒）。归档回滚校验 `1.5.12` / `1.5.13` / `1.5.14` / `1.5.17` 均回放通过，`1.5.8` 因历史已撤 `steer` 场景按预期 `false`。
+
+**验证**：
+
+- `npm run typecheck` 四段（node / web 含全链静态门禁 / mobile / tests）exit 0；`verify:artifacts`、`engine:compat:guard`、`engine:lifecycle:guard`、`engine-scenario-coverage --check` 通过；改动文件 `oxlint` 0 warning / 0 error。
+- 定向终态 **46 文件 / 680 例**（`src/main/engine/antigravity/` 41 文件、`test/snapshot/antigravity.replay.test.ts` 12 场景 24 例、`publicPipeline.antigravity` / `engineCompatibility.antigravity`、生产装配冒烟、`projectionParity`、`journey`、`engineCertification`）+ 一致性/矩阵 **8 文件 / 209 例**全绿；`engineCertification.snapshots.test.ts` 的 `extra 辅助探针` 用例锁定 `1.5.18` 与 `capability-probe 1.5.12` 共存。按契约 417 **未跑全量**。
+- `run-gates engine-upgrade --engine antigravity` 首层 `engine-scenario-coverage:check` 红项来自并行会话 `kimi 2.8.0` 未落账的漂移（随后续提交收敛），非 antigravity 变更引入；同批跑全引擎 `engineCertification.snapshots.test.ts` 的 4 条失败也全指并行会话 `kimi@2.7.3 → 2.8.0` / `omp@19.1.1 → 19.2.1` 的在途夹具与台账（`antigravity@1.5.18` 三元 SHA 现场重算一致），已随其自身提交收敛。
+- **待用户实测**：① 设置 › 引擎显示 `antigravity 1.5.18` 且按观察期非阻断轻提示呈现、无异常告警；② 新建并续接一个 antigravity 会话，跑普通对话 + 工具审批 + 提问卡 + 子代理 / 后台任务各一次，卡片与终态正常；③ 工具回合中切模型 / 思考档不打断在途回合；④ 观察期稳定后若要转正，执行 `node scripts/engine-doctor.mjs --engine antigravity --promote --graduate --write`。
+
+**关键文件**：`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`test/snapshots/antigravity/**`、`test/snapshots/_archive/antigravity/1.5.17/**`、`src/shared/engineCertification.test.ts`、`test/engineCertification.snapshots.test.ts`。
+
+**行为口诀**：**「补丁版本也要走完真机取证：握手同形不等于零风险；顺序与分片变动按非不变量签字，卡片终态少一个都不行」**。
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；Worker 失败只收自己那张卡，通用 429 只是暂时不是没额度；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；回合挂着也要找绑定，收口前先读最终日志；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**
