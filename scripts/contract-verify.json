@@ -3503,6 +3503,35 @@
         "src/renderer/src/components/SwarmRail.tsx",
         "mobile/src/components/SwarmPill.tsx"
       ]
+    },
+    "702": {
+      "kind": "process",
+      "verify": [
+        "test/packTarget.test.ts"
+      ],
+      "owner": [
+        "scripts/dist.mjs",
+        "scripts/pack-target.mjs"
+      ]
+    },
+    "703": {
+      "kind": "invariant",
+      "verify": [
+        "test/pricingCheck.script.test.ts",
+        "scripts/pricing-check.mjs"
+      ],
+      "owner": [
+        "scripts/pricing-check.mjs"
+      ]
+    },
+    "704": {
+      "kind": "process",
+      "verify": [
+        "scripts/verify-tracked-artifacts.mjs"
+      ],
+      "owner": [
+        "scripts/verify-tracked-artifacts.mjs"
+      ]
     }
   }
 }

@@ -84,6 +84,7 @@ DAG 模型（移植 dsh 的 run-gates）：
 - **显式放行 `*.test.*`** —— 探针判据的回归测试是长期资产，不是散落物（`scripts/probe-relay-health.test.ts` 锁住滑动窗口算法口径）。
 - `.gitignore` 同步补了这批模式，防「未跟踪时误 add」；但 gitignore 不管已跟踪文件，**存量由基线接管**。
 - `--selftest`：8 条规则 + 端到端合成反例 7 个 → 门禁判定 exit 1（预期 1）；记入基线后 exit 0（预期 0）。
+- **另一条「不进基线」的硬判据（2026-11-27，契约 704）**：`findCaseCollisions` 把 `git ls-files` 归一化小写后查重，命中即 `exit 1` 并逐组点名 —— 仅大小写不同的已跟踪路径在 Windows/macOS 检出后会争同一物理文件，会让工作区永久显脏且 diff 出现假变化；详见 §十六。
 
 ### 4.2 最小规则集 lint `scripts/lint-guard.mjs` + `.oxlintrc.json`
 
@@ -291,3 +292,24 @@ DAG 模型（移植 dsh 的 run-gates）：
 **验证**：`install-hooks` / `commit-msg` / `health-report` / `land` / `precommit-guard` / `run-gates --selftest` 全绿；临时仓库真链路 —— 装新钩子后 `main` 上 `git commit` 成功，裸 `fix` 提交仍被 `commit-msg` 拒（另一道闸未被误伤）；`npm run typecheck` 0 错误、`oxlint` 干净、`scope:check` 全部改动在允许面内。
 
 **行为口诀**：**「worktree 由用户自选，合入回执退成证据；本地只剩秒级两道钩子」**。
+
+## 十六、仓库卫生门禁补「大小写冲突」硬判据 + 打包入口 CLI fail-closed（2026-11-27 追加，契约 702/703/704）
+
+**背景（用户三项问题报告，Windows 10 真机 / git 2.27.0 / HEAD `5a39afea`）**：
+
+1. `scripts/pricing-check.mjs` 在 Windows 上必然失败（`node scripts/pricing-check.mjs --selftest` 退出码 2，报 8 条 `Could not resolve "D:democyberslots/src/main/usage/pricingPages.ts"`），且挂在 `typecheck:web` 链上、`pack:dir` 只把它降为告警 —— 门禁红着而打包「全绿」，潜伏多日。
+2. `docs/adrs/` 有一对**仅大小写不同**的已跟踪条目，Windows 工作区因此永久显示「已修改」，`git diff --stat` 报 287 行假变化。
+3. `scripts/dist.mjs` 对未登记参数静默放行 —— 想只做占用探测（`--dir --check`）却启动了一次完整打包，与另一路 `pack:dir` 并发 `emptyDir` 同一产物目录。
+
+**判据**：①按纯代码 bug 处理（实现把本机路径直拼进 ESM 字符串字面量，与既定设计不符）→ 入避坑模式 BP-PROC-010，不进功能列表；②③按**功能设计遗漏**补：仓库卫生门禁的判据面只按「一次性散落物文件名」规划，从未规划「大小写不敏感文件系统上两条目争同一物理路径」；打包入口的 fail-closed 严格性只覆盖平台旗标（`pack-target.mjs`），普通开关仍按白名单「认得的才生效」，且没有「只探测不打包」的正式入口。
+
+**落地**：
+
+- **大小写冲突硬判据（`scripts/verify-tracked-artifacts.mjs`）** —— 新增 `findCaseCollisions`：`git ls-files` 结果按小写归一分组，`length > 1` 即命中；`cmdCheck` 在散落物判据**之前**先跑它，命中即 `exit 1` 并逐组点名（≤20 组，其余计数省略），附处理指引「`git mv` 改名，**别只 `git rm --cached`**（Linux/macOS 检出时会丢文件）」。这是本门禁**唯一不进基线**的判据（大小写冲突没有「存量豁免」的道理，`tracked-artifacts-baseline.json` 只管散落物）。`--selftest` 用 `git update-index --add --cacheinfo` 往临时仓库索引注入 `docs/CaseCollision.md` ↔ `docs/casecollision.md` 一对合成反例，**在大小写敏感的 Linux 上也能证明判据真会红**（不需要物理双文件）。
+- **存量修正** —— 两份内容不同的报告里，「Phase X … Final Status Report」那份 `git mv` 为 `docs/adrs/phase-x-execution-report-final-status.md`（避开既有 `phase-x-final-status-report.md`），`PHASE-X-COMPLETE-EXECUTION-REPORT.md` 原样保留 —— 两端检出都不丢文件，也不再用 `rm --cached` 那种只摘索引的坏修法。
+- **打包入口参数 fail-closed（`scripts/dist.mjs` / `scripts/pack-target.mjs`）** —— 详见 [04-13-packaging.md](04-13-packaging.md) 的 2026-11-27 小节：白名单与 profile 清单下沉 `pack-target.mjs` 单一真源，`parseDistArgs` 对未登记开关 / 多余位置参数 / `--profile` 缺值非法 / 冲突组合一律抛 `DistUsageError` 并以退出码 `2` + 用法结束；新增 `--check` 只探测开关（首道占用闸口后即返回）；告警档有失败时 done 行带 `（注意：N 项告警档未通过）`。
+- **路径字面量生成收口（`scripts/pricing-check.mjs`）** —— `buildBundleEntry(root)` 先把 `\` 统一转 `/` 再 `JSON.stringify` 生成每条导出路径（同时规避 `replaceAll` 对 `$` 替换序列的特殊解释）；`--selftest` 增 Windows 反斜杠与含 `$` 路径两条反例；新增 `test/pricingCheck.script.test.ts` 用真实 `esbuild.transformSync` 验证生成物能过 TS 解析，并登记进 `test/tsconfig.json` 显式列表。
+
+**验证**：`node scripts/pricing-check.mjs --selftest` → `selftest OK`；`node scripts/verify-tracked-artifacts.mjs` → 通过（索引 5985 / 违规 1 / 基线 1，大小写冲突 0 组）；`--selftest` → 通过（判据面 9 条规则、端到端合成反例 8 个、大小写冲突 1 组）；`node scripts/dist.mjs --dir --check` → `占用探测通过` 后 exit 0（零构建），`node scripts/dist.mjs --dir --bogus` → 未知参数 + 用法 exit 2；`npx vitest run test/packTarget.test.ts test/pricingCheck.script.test.ts` → 2 文件 / 23 例全绿；`npm run typecheck:node|web|tests` 通过（`typecheck:web` 内含 `pricing-check --selftest` 等全链静态守卫）。按契约 417 **未跑全量**；Windows 真机三项复现**待用户实测**。
+
+**行为口诀**：**「索引里不许有只差大小写的两条目；本机路径进代码字面量先转 POSIX 再 `JSON.stringify`；打包入口的每个开关都得登记 —— 打错参数直接退出码 2」**。

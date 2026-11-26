@@ -89,6 +89,22 @@
 
 **验证**：`npx vitest run test/packTarget.test.ts` 11/11 全绿（含新增 2 组）；`npm run typecheck:desktop` 双配置零报错；`resolveProfile` 手工定向 5/5。按契约 417 未跑全量。**待用户实测**：在已有 `mobile/dist` 的开发机上执行 `npm run pack:dir:desktop`，应看到两行 `Desktop-only profile: skipping ...` 日志并完成打包。
 
+## CLI 参数 fail-closed 与 `--check` 只探测（2026-11-27 · 契约 702/703）
+
+**背景与判据（CLI 契约设计遗漏）**：`scripts/dist.mjs` 此前只解析白名单开关 —— 认得的一一生效，**认得之外的参数一律静默忽略**并直接进入完整打包。于是「只想看看产物目录被谁占着」的维护者把参数写错一个（如 `node scripts/dist.mjs --dir --check`，而 `--check` 当时只存在于 `scripts/lock-guard.mjs`），就会启动一次完整打包，甚至与另一路 `npm run pack:dir` 并发 `emptyDir` 同一个 `dist/win-unpacked`。同目录的 `scripts/pack-target.mjs` 早已对**平台旗标** fail-closed（未登记平台 / 旗标冲突直接抛错，注释写明「不得静默按 Windows 打」），但这份严格性没有覆盖普通开关，也从未提供「只探测、不打包」的正式入口。
+
+**实现**：
+
+- **参数白名单单一真源（`scripts/pack-target.mjs`）** —— 导出 `PLATFORM_FLAG_LIST`（全部可识别平台旗标）与 `VALID_PROFILES`（`full` / `desktop-only`），供入口校验共用，不在 `dist.mjs` 写第二份清单。
+- **`parseDistArgs(argv, env)`（`scripts/dist.mjs`）** —— fail-closed：①未登记开关（含 `--publish` 这类只由脚本内部拼给 electron-builder 的参数）与**多余位置参数**（裸 `build` / `desktop-only`）→ `DistUsageError`；②`--profile` 缺值 / 空值 / 非法值（空格与等号两种写法同等校验）；③冲突组合：`--dir` × `--installer`/`--portable`/`--target=*`、`--check` × `--skip-lock-gate`；④平台合法性与旗标冲突仍委托 `resolvePackTarget`。`main()` 捕获 `DistUsageError` → 打印 `未知参数：<arg>` + `DIST_USAGE` 并以**退出码 2** 结束（区别于打包失败的 1），`--help` / `-h` 打印用法后 0 退出。
+- **`--check` 只探测模式** —— 跑完**首道**输出目录占用闸口（`assertOutputDirFree`）即打印 `[dist] 占用探测通过（<平台>，目录 …）` 并返回：不跑 typecheck、不构建移动端、不碰 `electron-builder`，也就不可能掏空产物目录。
+- **告警档可见性（`formatDoneLine`）** —— `pack:dir` 的告警档（`PACK_DIR_BLOCKING_WEB_SEGMENTS` 之外的静态守卫）失败时，done 行变成 `[dist] done（注意：N 项告警档未通过）`，不再让「有告警」与「全绿」在日志末尾看起来一样（这也是一道门禁能在失败态潜伏多日的原因之一）。
+- **可测试性** —— 入口改为 `isDirectExecution(import.meta.url)` 守卫，`parseDistArgs` / `formatDoneLine` / `DistUsageError` 可直接 import 断言，不需要真跑打包。
+
+**验证**：`node scripts/dist.mjs --dir --check` → `占用探测通过` 秒退 exit 0（未触发任何构建）；`node scripts/dist.mjs --dir --bogus` → `未知参数：--bogus` + 用法、exit 2；`npx vitest run test/packTarget.test.ts test/pricingCheck.script.test.ts` → 2 文件 / 23 例全绿（含真 CLI `spawnSync` 断言退出码 2、17 组非法 argv 全抛 `DistUsageError`）；`npm run typecheck:node|web|tests` 通过。按契约 417 **未跑全量**；Windows 真机上的探测与报错文案**待用户实测**。
+
+**行为口诀**：**「打包入口的每个开关都得登记 —— 只想探测就 `--check`，打错参数直接退出码 2，绝不闷头开打包」**。
+
 ## Vite 构建工具链演进路线与升级补丁
 
 有关 Vite 5 EOL 评估、Vite 7 升级全链路验证、Vitest 4 仿真时钟守卫与 A/B 性能基准，详见专篇 [4.318 Vite 工具链演进评估与升级路线](04-318-vite-toolchain-evolution-evaluation-and-upgrade-path.md)。
