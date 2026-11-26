@@ -313,3 +313,32 @@ DAG 模型（移植 dsh 的 run-gates）：
 **验证**：`node scripts/pricing-check.mjs --selftest` → `selftest OK`；`node scripts/verify-tracked-artifacts.mjs` → 通过（索引 5985 / 违规 1 / 基线 1，大小写冲突 0 组）；`--selftest` → 通过（判据面 9 条规则、端到端合成反例 8 个、大小写冲突 1 组）；`node scripts/dist.mjs --dir --check` → `占用探测通过` 后 exit 0（零构建），`node scripts/dist.mjs --dir --bogus` → 未知参数 + 用法 exit 2；`npx vitest run test/packTarget.test.ts test/pricingCheck.script.test.ts` → 2 文件 / 23 例全绿；`npm run typecheck:node|web|tests` 通过（`typecheck:web` 内含 `pricing-check --selftest` 等全链静态守卫）。按契约 417 **未跑全量**；Windows 真机三项复现**待用户实测**。
 
 **行为口诀**：**「索引里不许有只差大小写的两条目；本机路径进代码字面量先转 POSIX 再 `JSON.stringify`；打包入口的每个开关都得登记 —— 打错参数直接退出码 2」**。
+
+## 十七、全量门禁清扫：四 lane 一次跑齐 · 两处真缺陷修复 · 棘轮账本随最新代码对齐（2026-11-27 追加，非产品新功能）
+
+**背景**：用户要求「跑全量 typecjeck 和单测等门禁，有问题则解决」。当时工作区有多个对话并行推进（Antigravity 额度查看、SideChat 权限、屏幕投送等），本次只做门禁侧：把 `ci-static` / `platform` / `ci-behavior` / `ci-coverage` 四条 lane 全部跑穿，把每个红点先归到「真缺陷 / 账本滞后 / 他会话在途」三类，再分别处理。
+
+**判据（三类分账，均不进功能列表）**：
+
+- **纯代码缺陷两处** —— ① K4 压缩内核在「同回合内新一轮压缩取代在途卡」时，把**刚被取消的旧卡 id** 分配给了新卡，卡对生命周期、`turn-ended` 收尾与去重计数全部失真（`compactionKernel.model.test.ts` 的 fast-check 属性用例打出反例：`c-1` 先 `canceled` 又 `in_progress`）；② `desktopEventProjector` 的 stream 投影按 `ui[sessionId].messages` 必有取值写死，缺该字段的 ui 条目（队列态占位 / 最小替身）会让**整批信封派发**抛 `TypeError: Cannot read properties of undefined (reading 'length')`。
+- **测试基建一处** —— `SessionManager.steerEcho.test.ts` 的 `afterEach` 只 `rmSync` 不先 flush / dispose，满载下写盘微任务仍在飞，清理撞 `ENOTEMPTY` 连带整包红。
+- **账本 / 期望滞后一批** —— 并行会话已合入的代码没有同批收紧棘轮账本与回放期望：`engine-compatibility` 存量基线留着 14 条已不存在的旁路身份、`engine-retry-codes.json` 冻结表缺 `not-upgradable` / `npm-failed` 且 `antigravity-upstream-terminated` 的瞬时判定未翻边、认证台账 `dsh@0.2.2-rc.5` 的 `evidenceSha256` 与回放期望不同源、`dsh/background` 期望缺公告标题字段，另有认证清单 / 兼容横幅 / CLI 升级闸 / 赛马完赛角色数等**其他会话功能**的陈旧期望。这类只做对账，不写功能描述。
+
+**落地**：
+
+- `src/main/engine/ir/compactionKernel.ts`：`started` 分支分配 `cardId` 时排除 `existing?.cardId`（刚被取代的那张），取代语义固定为「旧卡 `canceled` + 新卡新 id」；`src/main/engine/ir/compactionKernel.model.test.ts` 增确定性回归用例 `superseding active manual card with a new compactionId allocates a fresh cardId instead of reopening the canceled card`（断言旧卡先 canceled、`second.cardId !== first.cardId`、`turn-ended` 只收新卡）。
+- `src/renderer/src/store/desktopEventProjector.ts`：改 `curUi?.messages?.length`（字段缺省按 0 计），`src/renderer/src/store/chatStore.bgTimeoutKick.test.ts` 四例恢复。
+- `src/main/engine/SessionManager.steerEcho.test.ts`：`afterEach` 先逐个 `flushMessageWrites()` + `disposeAll()` 再 `rmSync(..., { maxRetries: 10, retryDelay: 50 })`。
+- 账本对账：`scripts/engine-compatibility-engine-tests-baseline.json` 删 14 条僵尸身份（按三面扫描结果逐条保留仍存在的）；`CS_RETRY_CODES=refresh` 重生成 `scripts/engine-retry-codes.json`；`scripts/engine-certification-ledger.json` 的 dsh `evidenceSha256` 随 `test/snapshots/dsh/background/expected.json` 重算；`scripts/engine-fixture-baseline.json` / `scripts/engine-onboarding-baseline.json` 前移到含同批证据的提交；`lint` 面清掉两处新增未用变量（`src/main/app/sessionDispatch.ts` 的 `RaceArtifactSelection`、`src/main/engine/engineEventOwnership.test.ts` 的 `TYPES_SRC`）。
+- **逾界纪律**：只改本会话声明面内文件；其他对话在途的文件出现在越界清单里时只点名归属，不回退、不改写、不替对方提交（契约 359）。
+- **规范沉淀受限**：「压缩卡被取代后不得复用已终态 cardId」本是跨引擎卡生命周期的通用不变式，但 `docs/agents/engine.md` 的体积预算只剩 2 字节（162871 / 162873，只减不增），本次不动预算文件，故只在本节与回归用例里固定判据，契约编号待后续代码会话腾出预算后再补。
+
+**验证（终态，均在最后一次本会话编辑之后）**：
+
+- `node scripts/run-gates.mjs ci-static --no-fail-fast` → **69/69 exit 0**（四段 `typecheck`；`lint` 违规 124 ≤ 基线 131；`engine-compatibility` 报 `stock=107 baseline=107 added=0 removed=0 zeroBypass=0`；`engine-fixture` / `engine-onboarding` / `engine-parity` / `wfcard:probe` 等全套守卫与自检全绿）。
+- `node scripts/run-gates.mjs platform --no-fail-fast` → **45 文件 / 850 通过 / 1 跳过，exit 0**。
+- `node scripts/run-gates.mjs ci-behavior --no-fail-fast` → **1786 文件（1784 通过 / 2 跳过）· 20346 例通过 / 25 跳过 / 0 失败，exit 0**；跳过的两个文件是环境变量门控的 live 烟测（`src/main/engine/omp/OmpAdapter.smoke.live.test.ts`、`src/main/remote/_probeDeferBytes.test.ts`）。
+- `node scripts/run-gates.mjs ci-coverage` → 采集跑完（Statements 77.89% / Branches 72.30% / Functions 73.48% / Lines 81.07%），lane **未绿**：6 文件 16 例失败全部落在并行会话的在途改动（`src/shared/antigravity*`、手机 `SelectSheet` / `SessionComposerFooter.antigravitySwitch`、桌面 `Composer.addMenuAccount`、`src/shared/sidechat`），`coverage:guard` 另报 `src/shared-ui 99.44% < 基线 100%`（并行会话新增的 `src/shared-ui/components/QuotaChannelSummaryView.tsx`）；`test/snapshot/kimi.replay.test.ts` 在满载派发下 1 例 `idleStatusCount` 时序抖动，独立重跑 **50/50 全绿**。该 lane 的收尾需待并行会话合入后复跑。
+- 定向复核：`npx vitest run src/main/engine/ir/compactionKernel.model.test.ts src/renderer/src/store/chatStore.bgTimeoutKick.test.ts src/main/engine/SessionManager.steerEcho.test.ts` → **3 文件 / 20 例全绿**。
+
+**行为口诀**：**「门禁红了先分账：真缺陷改代码、账本滞后收账本、他会话在途只点名 —— 四条 lane 跑到终态，才算收尾」**。
