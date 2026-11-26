@@ -53,10 +53,13 @@ const MENU_SEL = '[class~="min-w-40"]';
 /** 裁剪源：底栏收放容器本体的类名特征。 */
 const CLIP_CLS = 'overflow-hidden';
 
+const mounted: Array<{ root: Root; container: HTMLDivElement }> = [];
+
 async function mountWithClipWrapper(): Promise<{ container: HTMLDivElement; wrapper: HTMLDivElement; root: Root }> {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
+  mounted.push({ root, container });
   // 与 Composer 底栏 AnimatedBarItem 同结构：overflow-hidden + scale 收放容器。
   // render 是并发异步的 —— 必须在 act 里等待落盘后再取 wrapper。
   await act(async () => {
@@ -79,7 +82,13 @@ describe('PermissionPicker 权限菜单的 portal 契约', () => {
     });
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    for (const entry of mounted.splice(0)) {
+      await act(async () => {
+        entry.root.unmount();
+      });
+      entry.container.remove();
+    }
     document.body.innerHTML = '';
     useChatStore.setState({ sessions: [], ui: {}, activeSessionId: null });
   });
@@ -127,7 +136,7 @@ describe('PermissionPicker 权限菜单的 portal 契约', () => {
     await act(async () => {
       options[1]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    expect(setMode).toHaveBeenCalledWith('auto');
+    expect(setMode).toHaveBeenCalledWith('auto', SID);
 
     await act(async () => {
       root.unmount();

@@ -341,7 +341,11 @@ export function useComposerBarLayout(
   }, [cardRef]);
 
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
-  const ui = useChatStore((s) => s.ui[sessionId]);
+  const uiModels = useChatStore((s) => s.ui[sessionId]?.models);
+  const uiThinking = useChatStore((s) => s.ui[sessionId]?.thinking);
+  const uiSwarm = useChatStore((s) => s.ui[sessionId]?.swarm);
+  const uiTower = useChatStore((s) => s.ui[sessionId]?.tower);
+  const uiUsage = useChatStore((s) => s.ui[sessionId]?.usage);
   const settings = useChatStore((s) => s.settings);
   const catalog = useChatStore((s) => s.codexCatalog);
   const ompCatalog = useChatStore((s) => s.ompCatalog);
@@ -360,8 +364,8 @@ export function useComposerBarLayout(
 
   const { current, available } = modelPickerFallback({
     engine: meta?.engine,
-    current: ui?.models?.current || meta?.modelId || '',
-    runtimeAvailable: ui?.models?.available ?? [],
+    current: uiModels?.current || meta?.modelId || '',
+    runtimeAvailable: uiModels?.available ?? [],
     codexSlugs: catalog.map((c) => c.slug),
     ompCatalog,
     opencodeCatalog: ocCatalog,
@@ -377,7 +381,7 @@ export function useComposerBarLayout(
         opencodeCatalog: ocCatalog,
         dshCatalog,
         piModels,
-        kimiCatalog: ui?.models?.catalog,
+        kimiCatalog: uiModels?.catalog,
         kimiModels,
         claudeLabels,
         lang,
@@ -390,7 +394,7 @@ export function useComposerBarLayout(
     override: overrideEffort,
     activeModel: activeModelId,
     kimiModels,
-    kimiCatalog: ui?.models?.catalog,
+    kimiCatalog: uiModels?.catalog,
     codexCatalog: catalog,
     codexDefaultEffort: cfgDefaultEffort,
     opencodeCatalog: ocCatalog,
@@ -398,7 +402,7 @@ export function useComposerBarLayout(
     dshCatalog,
     piModels,
     antigravityModels,
-    ompThinking: ui?.thinking,
+    ompThinking: uiThinking,
   });
   const effortLabel = resolvedEffort
     ? !resolvedEffort.explicit
@@ -413,12 +417,12 @@ export function useComposerBarLayout(
   const towerCapable = !!meta?.capabilities?.tower;
   const swarmOn =
     swarmKind === 'session-toggle'
-      ? !!ui?.swarm
+      ? !!uiSwarm
       : swarmKind === 'slash-prefix'
         ? !!opts.swarmMode
         : false;
-  const towerOn = ui?.tower === true;
-  const usage = ui?.usage;
+  const towerOn = uiTower === true;
+  const usage = uiUsage;
   const hasContextRing = !!usage && usage.size > 0;
 
   const next = resolveComposerBarLayout({

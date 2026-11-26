@@ -5,7 +5,7 @@
  * and a per-answer stats footer (上行/缓存/下行/tts/用时/费用).
  */
 
-import { memo } from 'react';
+import { memo, type ComponentProps } from 'react';
 
 import { isCompactionNotice } from '@shared/compaction';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
@@ -59,6 +59,34 @@ export { RowIconSlot };
  *  （契约 202「禁止半迁移」—— 单实现，无第二份定义）。 */
 export { WorkflowCard };
 
+type SessionMdOverrides = {
+  code: NonNullable<ComponentProps<typeof MdRender>['code']>;
+  a: NonNullable<ComponentProps<typeof MdRender>['a']>;
+};
+
+const SESSION_MD_OVERRIDES_MAX = 128;
+const sessionMdOverridesCache = new Map<string, SessionMdOverrides>();
+
+/** 按 sessionId 缓存稳定的 code/a 渲染器引用，杜绝流式 60Hz 更新时行内代码/代码块/链接整批卸载重建。 */
+function getSessionMdOverrides(sessionId: string): SessionMdOverrides {
+  const hit = sessionMdOverridesCache.get(sessionId);
+  if (hit) {
+    sessionMdOverridesCache.delete(sessionId);
+    sessionMdOverridesCache.set(sessionId, hit);
+    return hit;
+  }
+  const created: SessionMdOverrides = {
+    code: (props) => <MdCode {...props} sessionId={sessionId} />,
+    a: (props) => <MdLink {...props} sessionId={sessionId} />,
+  };
+  if (sessionMdOverridesCache.size >= SESSION_MD_OVERRIDES_MAX) {
+    const oldest = sessionMdOverridesCache.keys().next().value;
+    if (oldest !== undefined) sessionMdOverridesCache.delete(oldest);
+  }
+  sessionMdOverridesCache.set(sessionId, created);
+  return created;
+}
+
 function MessageItem({
   msg,
   sessionId,
@@ -88,6 +116,7 @@ function MessageItem({
       // 正文 markdown 一律走唯一渲染壳 MdRender：归一走 @shared/mdFence 真源
       // （模型漏写开栏 / 开栏粘正文导致「正文被误渲染成代码块」的根治），
       // 折叠闸门与 `pre` 覆写由壳固定。调用方**不要**再自行 repairStrayFence。
+      const mdOverrides = getSessionMdOverrides(sessionId);
       return (
         <MdRender
           text={msg.text}
@@ -95,8 +124,8 @@ function MessageItem({
           className="md-body max-w-none"
           sessionId={sessionId}
           messageId={msg.id}
-          code={(props) => <MdCode {...props} sessionId={sessionId} />}
-          a={(props) => <MdLink {...props} sessionId={sessionId} />}
+          code={mdOverrides.code}
+          a={mdOverrides.a}
         />
       );
     }

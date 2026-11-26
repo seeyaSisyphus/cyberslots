@@ -78,9 +78,46 @@ function useNow(active: boolean): number {
  * 每拍只推进一次 `now`、只做一次筛选/派生（旧实现每秒把 messages 全量扫两遍）。
  * 返回 null = 不渲染（无任务，或用户已按当前结构签名隐藏）。
  */
+const bgMsgStableCache = new Map<string, UnifiedMessage[]>();
+
+/** 有原生台账时直接返回 NO_MESSAGES；回落派生路径下忽略纯 text/thinking 增量，避免 TopRails 60Hz 重渲染。 */
+function selectBackgroundStableMessages(
+  messages: UnifiedMessage[] | undefined,
+  hasNativeLedger: boolean,
+  sessionId: string,
+): UnifiedMessage[] {
+  if (hasNativeLedger || !messages || messages.length === 0) {
+    bgMsgStableCache.delete(sessionId);
+    return NO_MESSAGES;
+  }
+  const prev = bgMsgStableCache.get(sessionId);
+  if (prev === messages) return prev;
+  if (prev && prev.length === messages.length) {
+    let same = true;
+    for (let i = 0; i < messages.length; i += 1) {
+      const a = prev[i]!;
+      const b = messages[i]!;
+      if (a === b) continue;
+      if ((a.kind === 'text' || a.kind === 'thinking') && a.kind === b.kind && a.id === b.id) continue;
+      same = false;
+      break;
+    }
+    if (same) return prev;
+  }
+  if (bgMsgStableCache.size >= 64 && !bgMsgStableCache.has(sessionId)) {
+    const oldest = bgMsgStableCache.keys().next().value;
+    if (oldest !== undefined) bgMsgStableCache.delete(oldest);
+  }
+  bgMsgStableCache.set(sessionId, messages);
+  return messages;
+}
+
 export function useBackgroundRailData(sessionId: string): BackgroundRailData | null {
-  const messages = useChatStore((s) => s.ui[sessionId]?.messages ?? NO_MESSAGES);
   const snapshot = useChatStore((s) => s.ui[sessionId]?.backgroundTasks);
+  const hasNativeLedger = snapshot !== undefined && snapshot.structuralRevision > 0;
+  const messages = useChatStore((s) =>
+    selectBackgroundStableMessages(s.ui[sessionId]?.messages, hasNativeLedger, sessionId),
+  );
   const bgPending = useChatStore((s) => s.ui[sessionId]?.bgPending);
   const dismissed = useChatStore((s) => s.ui[sessionId]?.backgroundRailDismissed);
   // 派生任务只为填 BackgroundTaskView 的结构字段，rail 不展示引擎。

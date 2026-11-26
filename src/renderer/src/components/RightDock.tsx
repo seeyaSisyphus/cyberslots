@@ -11,7 +11,7 @@
  * 宽度，切换 tab 不跳宽、拖拽后所有 tab 处处生效）。
  */
 
-import { useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { Bot, ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, Monitor, NotebookText, Plus, Search, SquareTerminal, X } from 'lucide-react';
 
 import type { SessionMeta } from '@shared/types';
@@ -89,7 +89,7 @@ const basename = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?
 /** tab 条两端渐隐宽度（px）— 与 FadeScroll x 轴遮罩 w-4 保持一致。 */
 const STRIP_FADE = 16;
 
-export default function RightDock({
+function RightDock({
   sessionId,
   meta,
   activeTab,
@@ -508,6 +508,8 @@ export default function RightDock({
     </div>
   );
 }
+
+export default memo(RightDock);
 
 function DockTab({
   active,

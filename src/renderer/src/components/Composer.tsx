@@ -6,7 +6,7 @@
  * status line, and click-to-compact context ring.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ColumnOverlay from './ColumnOverlay';
 import {
@@ -118,7 +118,7 @@ import { useModelPickerState } from './composer/useModelPicker';
 
 export { GoalBar, PlanToggle };
 
-export default function Composer({ sessionId }: { sessionId: string }): JSX.Element {
+function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const isFirstSessionOnboarding = useChatStore((s) => s.sessions.length <= 1);
@@ -180,7 +180,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 控件条响应式收缩：右侧面板挤压变窄时，核心认知资产（模型名/发送按钮）死守到底；
   // 左侧模式开关按「内容感知预算 + 活跃态优先留存」渐进收入 + 菜单（详见 composerBarLayout.ts）。
   const cardRef = useRef<HTMLDivElement>(null);
-  const ui = useChatStore((s) => s.ui[sessionId]);
+  const bg = useChatStore((s) => s.ui[sessionId]?.bgPending);
+  const towerOn = useChatStore((s) => s.ui[sessionId]?.tower === true);
+  const uiPlanMode = useChatStore((s) => s.ui[sessionId]?.modes.planMode === true);
+  const usage = useChatStore((s) => s.ui[sessionId]?.usage);
   // 权限面可见性：引擎声明了值域且只有一档（Pi 只有 default）→ 整条入口不渲染。
   // 未收到 modes.update 前保留既有全量兜底。
   const permissionVisible = usePermissionModes(sessionId).visible;
@@ -248,7 +251,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   //（ws-b 同款体验：输入永不禁用，首条消息后台补投）。
   const starting = meta?.status === 'starting';
   // 回合收尾但引擎后台任务仍存活/待接续：不拦输入，占位提示后台在跑。
-  const bg = ui?.bgPending;
   const bgRunning = !inFlight && !starting && !!bg && bg.alive + bg.pending > 0;
   // 本会话排队深度（响应式）：注入判据用 —— 已排队的消息必须先于新输入消费，
   // 否则 steer 会插队（后发的先到引擎，提交顺序倒置；上游 kimi-tui.ts
@@ -275,7 +277,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     !undoing &&
     !dispatching &&
     queuedHere === 0 &&
-    ((bg?.alive ?? 0) > 0 || ui?.tower === true);
+    ((bg?.alive ?? 0) > 0 || towerOn);
   // 右键翻面中止（彩蛋）：执行中且有草稿时，右下角显示的是「加入等待队列」时钟，
   // 老交互死角是「想中止须先把草稿剪切走、停完再贴回」。改为**右键就地翻面**成
   // 中止钮 —— 鼠标原地左键即停、草稿原样保留；指针移开 / 回合收尾 / 草稿清空 /
@@ -306,8 +308,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 这也是底栏 / + 菜单 / PlanToggle 的统一门禁：引擎无 Plan 轴或当前 preset
   // 不支持时整条入口不渲染、不占宽（present.plan 直接取此值）。
   const planSupported = meta ? planModeSupported(meta.engine, meta.agentPreset) : false;
-  const isPlan = planSupported && ui?.modes.planMode === true;
-  const usage = ui?.usage;
+  const isPlan = planSupported && uiPlanMode;
   const ctxFull = !!usage && usage.size > 0 && usage.used / usage.size >= 1;
 
   const media = useComposerMediaAndDrafts({
@@ -796,6 +797,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     </>
   );
 }
+
+export default memo(Composer);
 
 // ------------------------------------------------------------ top rails
 

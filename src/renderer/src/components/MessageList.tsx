@@ -38,7 +38,7 @@ import {
   type RenderItemOf,
   type StreamItemOf,
 } from '@shared/turnFold';
-import { buildRenderItems } from '@shared/streamItems';
+import { buildRenderItems, renderItemEqual } from '@shared/streamItems';
 import { isToolCallActive } from '@shared/toolCallActivity';
 import {
   activityCategoryOf,
@@ -72,6 +72,25 @@ function renderItemHeadId(item: RenderItem): string | undefined {
   return renderItemIds(item)[0];
 }
 
+function turnMetricsEqual(a: TurnMetrics, b: TurnMetrics): boolean {
+  return (
+    a.calls === b.calls &&
+    a.estimatedCalls === b.estimatedCalls &&
+    a.llmMs === b.llmMs &&
+    a.toolCalls === b.toolCalls &&
+    a.toolMs === b.toolMs &&
+    a.wallMs === b.wallMs
+  );
+}
+
+function collectTurnEndIds(items: readonly RenderItem[], out: string[] = []): string[] {
+  for (const it of items) {
+    if (it.type === 'msg' && it.msg.kind === 'turn_end') out.push(it.msg.id);
+    else if (it.type === 'worked') collectTurnEndIds(it.items, out);
+  }
+  return out;
+}
+
 function MessageList({
   sessionId,
   messages,
@@ -98,27 +117,39 @@ function MessageList({
   // 缺 turn_end 的会话会被误判成仍在跑。
   const turnActive = status === 'running' || status === 'awaiting';
   // 单条回答费用：收集当前消息流里的 turn_end 快照，交给主进程按当前
-  // 费率表批量计算。version 用请求快照序列化值 —— 仅回合统计行的
-  // usage/模型快照变化（含 kimi 迟到的 usage.update 回填）才重算，
-  // 普通流式 text.delta 不触发 IPC。
-  const turnCostRequests = useMemo<TurnUsageCostRequest[]>(
-    () =>
-      messages.flatMap((m) =>
-        m.kind === 'turn_end'
-          ? [
-              {
-                messageId: m.id,
-                createdAt: m.createdAt,
-                usage: m.usage,
-                modelId: m.modelId,
-                resolvedModel: m.resolvedModel,
-              },
-            ]
-          : [],
-      ),
-    [messages],
-  );
-  const turnCostVersion = useMemo(() => JSON.stringify(turnCostRequests), [turnCostRequests]);
+  // 费率表批量计算。仅当 turn_end 消息引用集合真变化时重建请求与序列化，
+  // 普通流式 text.delta 零数组分配、零 JSON.stringify、零 IPC。
+  const prevTurnCostRef = useRef<{
+    turnEnds: UnifiedMessage[];
+    requests: TurnUsageCostRequest[];
+    version: string;
+  }>({ turnEnds: [], requests: [], version: '[]' });
+  const { requests: turnCostRequests, version: turnCostVersion } = useMemo(() => {
+    const turnEnds: UnifiedMessage[] = [];
+    for (const m of messages) {
+      if (m.kind === 'turn_end') turnEnds.push(m);
+    }
+    const prev = prevTurnCostRef.current;
+    if (
+      prev.turnEnds.length === turnEnds.length &&
+      prev.turnEnds.every((m, idx) => m === turnEnds[idx])
+    ) {
+      return prev;
+    }
+    const requests: TurnUsageCostRequest[] = turnEnds.map((m) => {
+      const te = m as Extract<UnifiedMessage, { kind: 'turn_end' }>;
+      return {
+        messageId: te.id,
+        createdAt: te.createdAt,
+        usage: te.usage,
+        modelId: te.modelId,
+        resolvedModel: te.resolvedModel,
+      };
+    });
+    const next = { turnEnds, requests, version: JSON.stringify(requests) };
+    prevTurnCostRef.current = next;
+    return next;
+  }, [messages]);
   const userPricing = useChatStore((s) => s.settings?.userPricing);
   const pricingExcluded = useChatStore((s) => s.settings?.pricingExcluded);
   const [turnCosts, setTurnCosts] = useState<Record<string, TurnUsageCost>>({});
@@ -164,8 +195,27 @@ function MessageList({
   );
   const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
   // 单回合过程指标（API 调用 / LLM 时间 / 工具调用与耗时）：回答信息 tip 用，
-  // 与 summarizeMessages 同源（@shared/usageSummary），只在 messages 引用变化时重算。
-  const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
+  // 与 summarizeMessages 同源（@shared/usageSummary）；逐 id 值相等复用旧对象引用，
+  // 避免流式每帧产出新对象击穿历史 turn_end 的 MessageItemMemo。
+  const prevTurnMetricsRef = useRef<Map<string, TurnMetrics>>(new Map());
+  const turnMetrics = useMemo(() => {
+    const raw = summarizeTurnMetrics(messages);
+    const prev = prevTurnMetricsRef.current;
+    const stabilized = new Map<string, TurnMetrics>();
+    let allSame = raw.size === prev.size;
+    for (const [id, metrics] of raw) {
+      const old = prev.get(id);
+      if (old && turnMetricsEqual(old, metrics)) {
+        stabilized.set(id, old);
+      } else {
+        allSame = false;
+        stabilized.set(id, metrics);
+      }
+    }
+    if (allSame) return prev;
+    prevTurnMetricsRef.current = stabilized;
+    return stabilized;
+  }, [messages]);
   // Working… 准入判据（可见进行态 ⊕ 流尾未收尾回合）已收口到共享真源，随渲染现算。
   return (
     <>
@@ -182,7 +232,7 @@ function MessageList({
           </div>
         ) : it.type === 'tools' ? (
           <div key={it.id} data-msg-id={it.entries[0]!.id} data-message-ids={it.entries.map((e) => e.id).join(' ')}>
-            <ToolGroup entries={it.entries} holdOpen={it.holdOpen} awaiting={status === 'awaiting'} bgActive={bgActive} />
+            <ToolGroupMemo entries={it.entries} holdOpen={it.holdOpen} awaiting={status === 'awaiting'} bgActive={bgActive} />
           </div>
         ) : (
           <div
@@ -190,7 +240,7 @@ function MessageList({
             data-msg-id={renderItemHeadId(it)}
             data-message-ids={renderItemIds(it).join(' ')}
           >
-            <WorkedFor
+            <WorkedForMemo
               durationMs={it.durationMs}
               stageCount={it.stageCount}
               items={it.items}
@@ -261,7 +311,7 @@ function WorkedFor({
         it.type === 'worked' ? (
           // 终态任务链的外层 Worked for：展开后原样复现阶段内的内层
           // Worked for（每个阶段自己仍可独立展开），不新造阶段组件。
-          <WorkedFor
+          <WorkedForMemo
             key={it.key}
             durationMs={it.durationMs}
             stageCount={it.stageCount}
@@ -283,12 +333,34 @@ function WorkedFor({
             />
           </div>
         ) : (
-          <ToolGroup key={it.id} entries={it.entries} />
+          <ToolGroupMemo key={it.id} entries={it.entries} />
         ),
       )}
     </WorkedRow>
   );
 }
+
+const WorkedForMemo = memo(WorkedFor, (prev, next) => {
+  if (
+    prev.durationMs !== next.durationMs ||
+    prev.stageCount !== next.stageCount ||
+    prev.sessionId !== next.sessionId ||
+    prev.highlightId !== next.highlightId ||
+    prev.items.length !== next.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.items.length; i += 1) {
+    if (!renderItemEqual(prev.items[i]!, next.items[i]!)) return false;
+  }
+  const turnEndIds = collectTurnEndIds(next.items);
+  for (const id of turnEndIds) {
+    if (prev.turnConclusions?.get(id) !== next.turnConclusions?.get(id)) return false;
+    if (prev.turnCosts?.[id] !== next.turnCosts?.[id]) return false;
+    if (prev.turnMetrics?.get(id) !== next.turnMetrics?.get(id)) return false;
+  }
+  return true;
+});
 
 // -------------------------------------------------------------- tool group
 
@@ -451,6 +523,21 @@ function ToolGroup({
     />
   );
 }
+
+const ToolGroupMemo = memo(ToolGroup, (prev, next) => {
+  if (
+    Boolean(prev.holdOpen) !== Boolean(next.holdOpen) ||
+    Boolean(prev.awaiting) !== Boolean(next.awaiting) ||
+    Boolean(prev.bgActive) !== Boolean(next.bgActive) ||
+    prev.entries.length !== next.entries.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < prev.entries.length; i += 1) {
+    if (prev.entries[i] !== next.entries[i]) return false;
+  }
+  return true;
+});
 
 /** 完成态无组摘要时的逐行视图（纯快照单行组 / 单条 line 工具）：思考与明细原样落地。 */
 function CollapsedRows({

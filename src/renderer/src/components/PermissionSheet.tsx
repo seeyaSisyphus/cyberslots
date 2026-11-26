@@ -13,7 +13,7 @@
  * Skip）不进列表，映射为右下角 Skip 按钮。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   Check,
@@ -52,25 +52,49 @@ type Decision = Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }>;
 
 /** 模块级请求缓存，防止切卡或稍后决定收起恢复时重复调用模型分析。 */
 const explanationCache = new Map<string, ScriptExplanation>();
+const EMPTY_DECISIONS: Decision[] = [];
+const pendingDecisionsCache = new Map<string, Decision[]>();
 
-export default function PermissionSheet({ sessionId }: { sessionId: string }): JSX.Element | null {
+/** 稳定化待审批/提问列表引用：纯流式 text.delta/tool_call 不改变待答复集合，直接复用旧引用实现零重渲染。 */
+function selectPendingDecisions(
+  messages: readonly UnifiedMessage[] | undefined,
+  sessionId: string,
+): Decision[] {
+  if (!messages || messages.length === 0) {
+    pendingDecisionsCache.delete(sessionId);
+    return EMPTY_DECISIONS;
+  }
+  const next: Decision[] = [];
+  for (const m of messages) {
+    if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) {
+      next.push(m);
+    }
+  }
+  if (next.length === 0) {
+    pendingDecisionsCache.delete(sessionId);
+    return EMPTY_DECISIONS;
+  }
+  const prev = pendingDecisionsCache.get(sessionId);
+  if (prev && prev.length === next.length && prev.every((item, idx) => item === next[idx])) {
+    return prev;
+  }
+  if (pendingDecisionsCache.size >= 64 && !pendingDecisionsCache.has(sessionId)) {
+    const oldest = pendingDecisionsCache.keys().next().value;
+    if (oldest !== undefined) pendingDecisionsCache.delete(oldest);
+  }
+  pendingDecisionsCache.set(sessionId, next);
+  return next;
+}
+
+function PermissionSheet({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
-  // Select the stable messages reference; derive with useMemo. Returning a
-  // fresh array from the selector would loop useSyncExternalStore forever.
-  const messages = useChatStore((s) => s.ui[sessionId]?.messages);
+  const pendingAll = useChatStore((s) => selectPendingDecisions(s.ui[sessionId]?.messages, sessionId));
   // 必须用自己的 sessionId 应答 — store.answerPermission 只看
   // activeSessionId，在 sidechat 面板里会把答复发给主会话，导致分支
   // 授权永远无响应（e2e 实测死锁根因）。
   const answer = (requestId: string, optionId?: string | string[], note?: string): void => {
     void window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId, note });
   };
-  const pendingAll = useMemo(
-    () =>
-      (messages ?? []).filter(
-        (m): m is Decision => (m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined,
-      ),
-    [messages],
-  );
   // 「稍后决定」收起的卡不进弹层（不答复引擎，回合保持等待）；
   // 全部收起时留一条待批复条，点击恢复。
   const snoozed = useChatStore((s) => s.snoozedDecisions[sessionId]);
@@ -208,6 +232,8 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
     </div>
   );
 }
+
+export default memo(PermissionSheet);
 
 // ------------------------------------------------------------- ask_user
 

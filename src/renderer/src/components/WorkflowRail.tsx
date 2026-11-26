@@ -38,6 +38,38 @@ import { RailHeaderRow } from './railRow';
 
 /** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
 const NO_MESSAGES: UnifiedMessage[] = [];
+const workflowMsgStableCache = new Map<string, UnifiedMessage[]>();
+
+/** 纯 text.delta/thinking.delta 不影响 workflow 状态，复用上一数组引用避免 TopRails 60Hz 空转。 */
+function selectWorkflowStableMessages(
+  messages: UnifiedMessage[] | undefined,
+  sessionId: string,
+): UnifiedMessage[] {
+  if (!messages || messages.length === 0) {
+    workflowMsgStableCache.delete(sessionId);
+    return NO_MESSAGES;
+  }
+  const prev = workflowMsgStableCache.get(sessionId);
+  if (prev === messages) return prev;
+  if (prev && prev.length === messages.length) {
+    let same = true;
+    for (let i = 0; i < messages.length; i += 1) {
+      const a = prev[i]!;
+      const b = messages[i]!;
+      if (a === b) continue;
+      if ((a.kind === 'text' || a.kind === 'thinking') && a.kind === b.kind && a.id === b.id) continue;
+      same = false;
+      break;
+    }
+    if (same) return prev;
+  }
+  if (workflowMsgStableCache.size >= 64 && !workflowMsgStableCache.has(sessionId)) {
+    const oldest = workflowMsgStableCache.keys().next().value;
+    if (oldest !== undefined) workflowMsgStableCache.delete(oldest);
+  }
+  workflowMsgStableCache.set(sessionId, messages);
+  return messages;
+}
 
 /**
  * 行条 / 大窗 / 全量清单共用的 tone → className 表。
@@ -78,7 +110,7 @@ const TONE_BADGE_CLASS: Record<WorkflowStatusTone, string> = {
  *  `slot('workflow', …)` 直接读它），否则组件 return null、槽位仍 active，
  *  下一条行条会画出一条上方没有内容的顶线。 */
 export function useWorkflowRailState(sessionId: string): WorkflowRailState | null {
-  const messages = useChatStore((s) => s.ui[sessionId]?.messages ?? NO_MESSAGES);
+  const messages = useChatStore((s) => selectWorkflowStableMessages(s.ui[sessionId]?.messages, sessionId));
   const dismissed = useChatStore((s) => s.workflowDismissed[sessionId]);
   return useMemo(
     () => resolveVisibleWorkflowRail(computeWorkflowRailState(messages), dismissed),
@@ -89,7 +121,7 @@ export function useWorkflowRailState(sessionId: string): WorkflowRailState | nul
 export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element | null {
   // hooks 一律在 `if (!state …) return null` 之前无条件执行（契约 389）。
   const t = useT();
-  const messages = useChatStore((s) => s.ui[sessionId]?.messages ?? NO_MESSAGES);
+  const messages = useChatStore((s) => selectWorkflowStableMessages(s.ui[sessionId]?.messages, sessionId));
   const state = useWorkflowRailState(sessionId);
   const dismissWorkflowRail = useChatStore((s) => s.dismissWorkflowRail);
   const [modalOpen, setModalOpen] = useState(false);

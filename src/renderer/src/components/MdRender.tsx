@@ -19,7 +19,7 @@
  * `ReactMarkdown` 与 `pre:` 覆写（豁免只认显式注释 + 一句话理由）。
  */
 
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 
 import { normalizeMarkdownForRender, setMdFenceObserver, type MdFenceEvent } from '@shared/mdFence';
@@ -71,6 +71,10 @@ export interface MdRenderProps extends MdRenderComponents {
   messageId?: string;
 }
 
+/** 流式生成期 Markdown 全文重解析最小间隔（ms）：首帧与流式收尾零延迟直出，
+ *  高频 60Hz token 突波合批为 ~16fps，避免长消息 O(N²) 解析吃满单核。 */
+const STREAM_RENDER_INTERVAL_MS = 64;
+
 /**
  * 唯一渲染壳。**所有**渲染模型 markdown 正文的桌面站点都必须走这里。
  */
@@ -86,35 +90,95 @@ export function MdRender({
   sessionId,
   messageId,
 }: MdRenderProps): JSX.Element {
-  // 归一结果按 text 缓存：流式增量时 text 变 → 重算；refetch 用同值字符串替换消息
-  // 对象时 text 是原始字符串、Object.is 按值相等 → 命中缓存，ReactMarkdown 不重跑。
-  // ⚠️ 依赖里绝不能放每次新建的对象（sessionId/messageId 是原始值，安全）。
-  const source = useMemo(
-    () => normalizeMarkdownForRender(stripThinkTagResidue(text), { sessionId, messageId }),
-    [text, sessionId, messageId],
+  const [renderedText, setRenderedText] = useState(text);
+  const [prevStreaming, setPrevStreaming] = useState(streaming);
+  const latestTextRef = useRef(text);
+  latestTextRef.current = text;
+  const lastCommittedAtRef = useRef(streaming ? Date.now() : 0);
+  const throttleTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  // streaming 状态切换（尤其是 false → true 复用同组件实例）在渲染期同步对齐，消除陈旧帧闪烁。
+  if (streaming !== prevStreaming) {
+    setPrevStreaming(streaming);
+    if (streaming && renderedText !== text) {
+      setRenderedText(text);
+    }
+  }
+
+  useEffect(() => {
+    if (!streaming) {
+      if (throttleTimerRef.current !== undefined) {
+        clearTimeout(throttleTimerRef.current);
+        throttleTimerRef.current = undefined;
+      }
+      lastCommittedAtRef.current = 0;
+      return;
+    }
+    if (text === renderedText) {
+      if (throttleTimerRef.current !== undefined) {
+        clearTimeout(throttleTimerRef.current);
+        throttleTimerRef.current = undefined;
+      }
+      return;
+    }
+    if (throttleTimerRef.current !== undefined) return;
+    const remaining = Math.max(0, STREAM_RENDER_INTERVAL_MS - (Date.now() - lastCommittedAtRef.current));
+    if (remaining === 0) {
+      lastCommittedAtRef.current = Date.now();
+      setRenderedText(text);
+      return;
+    }
+    throttleTimerRef.current = setTimeout(() => {
+      throttleTimerRef.current = undefined;
+      lastCommittedAtRef.current = Date.now();
+      setRenderedText(latestTextRef.current);
+    }, remaining);
+  }, [text, streaming, renderedText]);
+
+  useEffect(
+    () => () => {
+      if (throttleTimerRef.current !== undefined) clearTimeout(throttleTimerRef.current);
+    },
+    [],
   );
 
-  // components 引用每次渲染新建会让 ReactMarkdown 重新解析 —— 但 memo 上游
-  // （MessageItem / Md 的 memo）已按 text 挡住绝大多数重渲染；各站点本就如此。
-  const components = {
-    pre: MdPre,
-    ...(a ? { a } : {}),
-    ...(code ? { code } : {}),
-    ...(img ? { img } : {}),
-    ...(p ? { p } : {}),
-  } satisfies Components;
+  const effectiveText = streaming ? (streaming !== prevStreaming ? text : renderedText) : text;
 
-  const body = (
-    <MdFenceScope text={source} streaming={streaming}>
-      <ReactMarkdown
-        remarkPlugins={defaultRemarkPlugins}
-        urlTransform={markdownUrlTransform}
-        rehypePlugins={defaultRehypePlugins}
-        components={components}
-      >
-        {source}
-      </ReactMarkdown>
-    </MdFenceScope>
+  // 归一结果按 effectiveText 缓存：流式节流帧变化 → 重算；refetch 用同值字符串替换消息
+  // 对象时按值相等 → 命中缓存。
+  // ⚠️ 依赖里绝不能放每次新建的对象（sessionId/messageId 是原始值，安全）。
+  const source = useMemo(
+    () => normalizeMarkdownForRender(stripThinkTagResidue(effectiveText), { sessionId, messageId }),
+    [effectiveText, sessionId, messageId],
+  );
+
+  const components = useMemo<Components>(
+    () => ({
+      pre: MdPre,
+      ...(a ? { a } : {}),
+      ...(code ? { code } : {}),
+      ...(img ? { img } : {}),
+      ...(p ? { p } : {}),
+    }),
+    [a, code, img, p],
+  );
+
+  // ReactMarkdown 本身非 React.memo 组件，必须把子树结果一并 memo，
+  // 才能在 64ms 节流窗口内真正跳过 remark/rehype/KaTeX 全文重解析。
+  const body = useMemo(
+    () => (
+      <MdFenceScope text={source} streaming={streaming}>
+        <ReactMarkdown
+          remarkPlugins={defaultRemarkPlugins}
+          urlTransform={markdownUrlTransform}
+          rehypePlugins={defaultRehypePlugins}
+          components={components}
+        >
+          {source}
+        </ReactMarkdown>
+      </MdFenceScope>
+    ),
+    [source, streaming, components],
   );
 
   if (as === null) return <>{body}</>;

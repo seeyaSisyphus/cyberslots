@@ -1955,7 +1955,8 @@ describe('RacePage · 终局摘要与同步态及执行⇄审计闭环细分状�
     });
 
     const text = container.textContent ?? '';
-    expect((text.match(/已冲线 🏁/g) ?? []).length).toBe(2);
+    // stage='done' 时 executionRoles 包含 judge / builder / auditor 三卡，统一收束为「已冲线 🏁」
+    expect((text.match(/已冲线 🏁/g) ?? []).length).toBe(3);
   });
 });
 

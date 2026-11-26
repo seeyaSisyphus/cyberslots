@@ -7,7 +7,7 @@
  * offsetTop 测量方式与 TurnRail 一致（scroller 为 relative 定位父）。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { isPinnableQuestion } from '@shared/questionPin';
 import type { UnifiedMessage } from '@shared/types';
@@ -16,7 +16,9 @@ import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { CHAT_CONTENT_COLUMN, CHAT_SCROLL_OVERLAY_GUTTER } from './chatColumnLayout';
 
-export default function QuestionPin({
+const RESIZE_THROTTLE_MS = 200;
+
+function QuestionPin({
   sessionId,
   scrollRef,
   onBeforeJump,
@@ -37,14 +39,23 @@ export default function QuestionPin({
   const pinRef = useRef<HTMLButtonElement>(null);
 
   // 判据（含「纯图片提问也算一问」「赛马结果不算提问」）唯一真源是 @shared/questionPin；
-  // 此前本端只按 kind 过滤，会钉住空文本提问（摘要空白）与赛马结果消息（跳错位置）。
-  const userMsgs = useMemo(
-    () =>
-      (messages ?? []).filter(
-        (m): m is Extract<UnifiedMessage, { kind: 'user' }> => isPinnableQuestion(m),
-      ),
-    [messages],
-  );
+  // 仅当可钉住用户提问的 (id, text) 列表真正变化时才换数组引用，避免流式 assistant delta
+  // 每 16ms 触发 useEffect 同步 querySelector + offsetTop 强制回流。
+  const prevUserMsgsRef = useRef<Array<Extract<UnifiedMessage, { kind: 'user' }>>>([]);
+  const userMsgs = useMemo(() => {
+    const next = (messages ?? []).filter(
+      (m): m is Extract<UnifiedMessage, { kind: 'user' }> => isPinnableQuestion(m),
+    );
+    const prev = prevUserMsgsRef.current;
+    if (
+      prev.length === next.length &&
+      prev.every((p, idx) => p.id === next[idx]!.id && p.text === next[idx]!.text)
+    ) {
+      return prev;
+    }
+    prevUserMsgsRef.current = next;
+    return next;
+  }, [messages]);
 
   // 当前钉住的提问 = 底缘已越过视口上缘的最后一条 user 消息；
   // 同时盯住下一条提问：它的顶缘进入胶囊区域时计算上推位移，避免重叠。
@@ -76,24 +87,33 @@ export default function QuestionPin({
   const updateRef = useRef(update);
   updateRef.current = update;
 
-  // 滚动（rAF 节流）+ 内容高度变化（流式/折叠）都重算钉住状态。
+  // 滚动（rAF 节流）+ 内容高度变化（200ms 节流，避免流式期每 16ms 撞 scrollTop 写入触发强制同步回流）。
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
     let raf = 0;
-    const run = (): void => {
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
+    const runRaf = (): void => {
       cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => updateRef.current());
     };
-    run();
-    scroller.addEventListener('scroll', run, { passive: true });
+    const runResize = (): void => {
+      if (resizeTimer !== undefined) return;
+      resizeTimer = setTimeout(() => {
+        resizeTimer = undefined;
+        runRaf();
+      }, RESIZE_THROTTLE_MS);
+    };
+    runRaf();
+    scroller.addEventListener('scroll', runRaf, { passive: true });
     const content = scroller.firstElementChild;
-    const ro = new ResizeObserver(run);
+    const ro = new ResizeObserver(runResize);
     if (content) ro.observe(content);
     return () => {
-      scroller.removeEventListener('scroll', run);
+      scroller.removeEventListener('scroll', runRaf);
       ro.disconnect();
       cancelAnimationFrame(raf);
+      if (resizeTimer !== undefined) clearTimeout(resizeTimer);
     };
   }, [scrollRef]);
 
@@ -141,3 +161,5 @@ export default function QuestionPin({
     </div>
   );
 }
+
+export default memo(QuestionPin);

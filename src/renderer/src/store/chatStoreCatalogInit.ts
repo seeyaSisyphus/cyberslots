@@ -14,7 +14,12 @@ import {
   seedEffortsFromMetas,
   sessionMetasEqual,
 } from './chatStoreHelpers';
-import { applyEnvelopeBatch, chatRuntimeFlags } from './chatStoreRuntime';
+import {
+  applyEnvelopeBatch,
+  chatRuntimeFlags,
+  cleanupSessionRuntime,
+  flushDeferredEvictSessionHistories,
+} from './chatStoreRuntime';
 import type { ChatGetFn, ChatSetFn, ChatState, ChatSubscribeFn } from './chatStoreTypes';
 import { notifyNewCompatAudit, seedCompatAuditBaseline } from './compatAlertBridge';
 import { refreshEngineConfigsTrackedAction } from './engineConfigsRefresh';
@@ -291,12 +296,42 @@ export function createChatCatalogInitActions(
       metasUnsubscribe?.();
       metasUnsubscribe = window.cyberslots.onSessionMetasChanged((list) => {
         if (!list) return;
-        const next = mergeSessionListTitles(get().sessions, list);
+        const prevSessions = get().sessions;
+        const next = mergeSessionListTitles(prevSessions, list);
         // 内容未变不触发订阅者重渲染（每回合状态落盘都会推一次）。判据必须逐字段：
         // 改名/归档/置顶等展示态变更不刷 updatedAt，只比时间戳会把标题广播整表丢掉
         //（手机端自动命名的标题在桌面永远不生效，直到下一次无关活动）。
-        if (sessionMetasEqual(get().sessions, next)) return;
-        set((s) => ({ sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) }));
+        if (sessionMetasEqual(prevSessions, next)) return;
+        // 远端删除或主进程自动回收（如临时 XAgent/赛马子会话）时同步回收模块级游标与孤儿 ui。
+        const nextIds = new Set(next.map((m) => m.id));
+        const removedIds: string[] = [];
+        for (const m of prevSessions) {
+          if (!nextIds.has(m.id)) {
+            removedIds.push(m.id);
+            cleanupSessionRuntime(m.id);
+          }
+        }
+        set((s) => {
+          let ui = s.ui;
+          if (removedIds.length > 0) {
+            let copied = false;
+            for (const id of removedIds) {
+              if (id in ui) {
+                if (!copied) {
+                  ui = { ...ui };
+                  copied = true;
+                }
+                delete ui[id];
+              }
+            }
+          }
+          return {
+            sessions: next,
+            efforts: seedEffortsFromMetas(s.efforts, next),
+            ...(ui !== s.ui ? { ui } : {}),
+          };
+        });
+        flushDeferredEvictSessionHistories(set, get);
       });
       // 定时任务列表变更推送（主进程侧触发消耗：一次性任务自动停用/删除、
       // lastRunAt/lastResult 回写；手机远程编辑等）→ 直接应用全量列表。

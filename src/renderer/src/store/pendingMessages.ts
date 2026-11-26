@@ -67,16 +67,23 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
     const sameLane = (prev?.lane ?? 'session') === (envelope.lane ?? 'session');
     const sameEpoch = prev?.producerEpoch === envelope.producerEpoch;
     const prevSeq = prev?.seq;
+    const prevSeqStart = prev?.seqStart ?? prevSeq;
     const nextSeq = envelope.seq;
     const nextSeqStart = envelope.seqStart ?? nextSeq;
     // 仅允许「双方均无序号」或「同代际且严格相邻 (nextSeqStart === prevSeq + 1)」合并：
-    // 禁止把跳号（真丢帧）或有序/无序帧混并，否则会掩盖真实缺口。
+    // 禁止把跳号（真丢帧）、畸形区间或有序/无序帧混并，否则会掩盖真实缺口。
     const contiguousSeqOk =
       sameEpoch &&
       ((prevSeq === undefined && nextSeq === undefined) ||
         (prevSeq !== undefined &&
+          prevSeqStart !== undefined &&
           nextSeq !== undefined &&
           nextSeqStart !== undefined &&
+          Number.isSafeInteger(prevSeq) &&
+          Number.isSafeInteger(prevSeqStart) &&
+          Number.isSafeInteger(nextSeq) &&
+          Number.isSafeInteger(nextSeqStart) &&
+          prevSeq >= prevSeqStart &&
           nextSeq >= nextSeqStart &&
           nextSeqStart === prevSeq + 1));
     if (

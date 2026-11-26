@@ -80,14 +80,15 @@ export function subscribeAntigravityPoolCache(
   bucket.listeners.add(listener);
   if (pushRegister && !bucket.pushUnsub) {
     bucket.pushSource = pushRegister;
-    bucket.pushUnsub = pushRegister((snapshot) => {
+    const unsub = pushRegister((snapshot) => {
       writeAntigravityPoolCache(key, snapshot);
     });
+    bucket.pushUnsub = typeof unsub === 'function' ? unsub : undefined;
   }
   return () => {
     bucket.listeners.delete(listener);
     if (bucket.listeners.size === 0 && bucket.pushUnsub) {
-      bucket.pushUnsub();
+      if (typeof bucket.pushUnsub === 'function') bucket.pushUnsub();
       bucket.pushUnsub = undefined;
       bucket.pushSource = undefined;
     }

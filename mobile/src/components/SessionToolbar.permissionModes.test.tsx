@@ -44,14 +44,14 @@ describe('ModeSwitch · 权限入口可见性', () => {
     render(['default']);
 
     expect(host.textContent).not.toContain('手动审批');
-    expect(host.textContent).toContain('Plan');
+    expect(host.textContent).toContain('计划');
   });
 
   it('三档权限保留下拉，并可展开全部三个选项', () => {
     render(['default', 'auto', 'yolo']);
 
     expect(host.textContent).toContain('手动审批');
-    expect(host.textContent).toContain('Plan');
+    expect(host.textContent).toContain('计划');
     const trigger = host.querySelector('button')!;
     act(() => {
       trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));

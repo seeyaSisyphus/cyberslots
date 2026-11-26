@@ -22,6 +22,7 @@ vi.mock('../hooks/useAutoUpdate', () => ({ useAutoUpdate: () => ({ checking: fal
 vi.mock('../components/PushSettings', () => ({ PushSettings: () => null }));
 vi.mock('../components/PushDeviceManager', () => ({ PushDeviceManager: () => null }));
 
+import { clearAntigravityPoolCache } from '@shared/antigravityPoolCache';
 import SettingsPage from './SettingsPage';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
@@ -262,8 +263,9 @@ describe('SettingsPage 跨端设置补齐', () => {
     await openCategory('引擎');
     expect(toggleFor('额度耗尽自动切号')?.getAttribute('aria-pressed')).toBe('true');
 
-    // 切到 codex 再切回 antigravity，加载未完成前应清零旧池状态且隐藏自动切号。
+    // 切到 codex 再模拟切换宿主后切回 antigravity，加载未完成前应清零旧池状态且隐藏自动切号。
     await click(buttonsIn('Codex')[0]);
+    clearAntigravityPoolCache(client.call);
     callSpy.mockImplementation((method) => {
       if (method === 'engine.settingsCatalog') return Promise.reject(new Error('catalog offline'));
       if (method === 'antigravity.accounts') return new Promise((resolve) => { resolvePendingPool = resolve; });

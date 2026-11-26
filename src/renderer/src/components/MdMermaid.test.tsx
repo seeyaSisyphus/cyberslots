@@ -117,4 +117,59 @@ describe('MdMermaid 桌面端放大查看', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('流式生成期（streaming=true）对高频更新做防抖，不每帧重绘图表', async () => {
+    vi.useFakeTimers();
+    try {
+      mermaidMock.parse.mockResolvedValue(undefined);
+      mermaidMock.render.mockResolvedValue({ svg: SVG });
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = createRoot(host);
+
+      await act(async () => {
+        root.render(<MdMermaid code={'flowchart LR\n  A -->'} streaming />);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(16);
+        root.render(<MdMermaid code={'flowchart LR\n  A --> B'} streaming />);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(16);
+        root.render(<MdMermaid code={'flowchart LR\n  A --> B\n  B --> C'} streaming />);
+      });
+
+      // 流式抖动窗口内不触发 mermaid.render。
+      expect(mermaidMock.render).not.toHaveBeenCalled();
+
+      await act(async () => {
+        vi.advanceTimersByTime(400);
+        await Promise.resolve();
+      });
+      expect(mermaidMock.render).toHaveBeenCalledTimes(1);
+
+      // 流式收尾（streaming true -> false）且源码/主题未变：不得清空 SVG 或重复调用 mermaid.render。
+      await act(async () => {
+        root.render(<MdMermaid code={'flowchart LR\n  A --> B\n  B --> C'} streaming={false} />);
+        await Promise.resolve();
+      });
+      expect(mermaidMock.render).toHaveBeenCalledTimes(1);
+      expect(host.querySelector('.md-mermaid svg')).not.toBeNull();
+      expect(host.querySelector(`button[aria-label="${translate('mermaidZoomOpen')}"]`)).not.toBeNull();
+
+      // 终态变为非法源码：必须同时隐藏放大按钮并显示错误态，不得残留旧图按钮。
+      mermaidMock.parse.mockRejectedValue(new Error('bad syntax'));
+      await act(async () => {
+        root.render(<MdMermaid code={'invalid %%%'} streaming={false} />);
+        await Promise.resolve();
+      });
+      expect(host.querySelector('.md-mermaid-failed')).not.toBeNull();
+      expect(host.querySelector(`button[aria-label="${translate('mermaidZoomOpen')}"]`)).toBeNull();
+
+      await act(async () => root.unmount());
+      host.remove();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

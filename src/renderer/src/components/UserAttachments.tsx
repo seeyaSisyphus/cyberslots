@@ -21,8 +21,50 @@ import { BrandSpinner } from './brand';
 import { FileTypeIcon } from './FileTypeIcon';
 import { Tip } from './Tip';
 
-/** data URL 按路径缓存：同一附件在历史/回滚预览间复用，避免重复读盘。 */
+/** data URL 按路径有界 LRU 缓存：复用已读缩略图，同时按条数与字符预算封顶防内存泄漏。 */
+const MAX_ATTACHMENT_CACHE_ENTRIES = 64;
+const MAX_ATTACHMENT_CACHE_CHARS = 32 * 1024 * 1024;
 const attachmentDataUrlCache = new Map<string, string>();
+let attachmentDataUrlCacheChars = 0;
+
+function getCachedAttachmentDataUrl(path: string): string | undefined {
+  const hit = attachmentDataUrlCache.get(path);
+  if (hit === undefined) return undefined;
+  attachmentDataUrlCache.delete(path);
+  attachmentDataUrlCache.set(path, hit);
+  return hit;
+}
+
+function setCachedAttachmentDataUrl(path: string, data: string): void {
+  const prev = attachmentDataUrlCache.get(path);
+  if (prev !== undefined) {
+    attachmentDataUrlCacheChars -= prev.length;
+    attachmentDataUrlCache.delete(path);
+  }
+  attachmentDataUrlCache.set(path, data);
+  attachmentDataUrlCacheChars += data.length;
+  while (
+    attachmentDataUrlCache.size > 1 &&
+    (attachmentDataUrlCache.size > MAX_ATTACHMENT_CACHE_ENTRIES ||
+      attachmentDataUrlCacheChars > MAX_ATTACHMENT_CACHE_CHARS)
+  ) {
+    const oldestKey = attachmentDataUrlCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldestVal = attachmentDataUrlCache.get(oldestKey);
+    attachmentDataUrlCache.delete(oldestKey);
+    if (oldestVal !== undefined) attachmentDataUrlCacheChars -= oldestVal.length;
+  }
+}
+
+/** 仅供单测观测/复位附件缓存状态。 */
+export function attachmentDataUrlCacheStatsForTest(): { entries: number; chars: number } {
+  return { entries: attachmentDataUrlCache.size, chars: attachmentDataUrlCacheChars };
+}
+
+export function clearAttachmentDataUrlCacheForTest(): void {
+  attachmentDataUrlCache.clear();
+  attachmentDataUrlCacheChars = 0;
+}
 
 /** 用户消息图片附件缩略图：点击灯箱放大；文件缺失时退化为文件 chip。 */
 function AttachmentThumb({ path, onOpen, onLoaded, onFailed }: { path: string; onOpen: () => void; onLoaded: (path: string, src: string) => void; onFailed: (path: string) => void }): JSX.Element {
@@ -31,7 +73,7 @@ function AttachmentThumb({ path, onOpen, onLoaded, onFailed }: { path: string; o
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let alive = true;
-    const cached = attachmentDataUrlCache.get(path);
+    const cached = getCachedAttachmentDataUrl(path);
     if (cached) {
       setSrc(cached);
       onLoaded(path, cached);
@@ -42,7 +84,7 @@ function AttachmentThumb({ path, onOpen, onLoaded, onFailed }: { path: string; o
       .then((data) => {
         if (!alive) return;
         if (data) {
-          attachmentDataUrlCache.set(path, data);
+          setCachedAttachmentDataUrl(path, data);
           setSrc(data);
           onLoaded(path, data);
         } else {

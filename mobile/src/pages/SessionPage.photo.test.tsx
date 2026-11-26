@@ -133,10 +133,10 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
       await waitDelay(50);
     });
 
-    // 找到「相册图片」按钮
-    const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('相册图片') || b.textContent?.includes('Photos'));
+    // 找到「照片」按钮
+    const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('照片') || b.textContent?.includes('Photos'));
     expect(photoBtn).not.toBeUndefined();
-    // 点击「相册图片」
+    // 点击「照片」
     await act(async () => {
       photoBtn!.click();
     });
@@ -207,7 +207,7 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
     await act(async () => {
       await waitDelay(50);
     });
-    const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('相册图片'));
+    const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('照片'));
     expect(photoBtn).not.toBeUndefined();
     await act(async () => {
       photoBtn!.click();
@@ -258,8 +258,8 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
       await waitDelay(50);
     });
 
-    // 找到并点击相册图片
-    const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('相册图片') || b.textContent?.includes('Photos'));
+    // 找到并点击照片
+    const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('照片') || b.textContent?.includes('Photos'));
     expect(photoBtn).not.toBeUndefined();
     callOrder.length = 0;
     hapticSpy.mockClear();
@@ -296,7 +296,7 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
     await act(async () => {
       await waitDelay(50);
     });
-    const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('相册图片') || b.textContent?.includes('Photos'));
+    const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('照片') || b.textContent?.includes('Photos'));
     await act(async () => {
       photoBtn!.click();
     });

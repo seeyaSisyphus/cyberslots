@@ -71,19 +71,56 @@ function isSessionStatus(value: unknown): value is SessionStatus {
   return typeof value === 'string' && (SESSION_STATUSES as readonly string[]).includes(value);
 }
 
-/** 单行事实签名：只编码活跃裁决用到的低频位，不含消息流/时间戳等高频字段。 */
+let lastFactCache:
+  | {
+      sessions: ChatState['sessions'];
+      sending: ChatState['sending'];
+      dispatching: ChatState['dispatching'];
+      undoing: ChatState['undoing'];
+      perId: Map<string, string>;
+      full?: string;
+    }
+  | undefined;
+
+function factCacheFor(s: ChatState): NonNullable<typeof lastFactCache> {
+  if (
+    lastFactCache &&
+    lastFactCache.sessions === s.sessions &&
+    lastFactCache.sending === s.sending &&
+    lastFactCache.dispatching === s.dispatching &&
+    lastFactCache.undoing === s.undoing
+  ) {
+    return lastFactCache;
+  }
+  lastFactCache = {
+    sessions: s.sessions,
+    sending: s.sending,
+    dispatching: s.dispatching,
+    undoing: s.undoing,
+    perId: new Map(),
+  };
+  return lastFactCache;
+}
+
+/** 单行事实签名：只编码活跃裁决用到的低频位，不含消息流/时间戳等高频字段；四张源表引用未变时 O(1) 复用。 */
 function sessionFactSignature(s: ChatState, id: string): string {
+  const cache = factCacheFor(s);
+  const hit = cache.perId.get(id);
+  if (hit !== undefined) return hit;
   const m = sessionIndex(s.sessions).get(id);
-  if (!m) return '';
-  return JSON.stringify([
-    m.id,
-    m.status,
-    s.sending[id] ? 1 : 0,
-    s.dispatching[id] ? 1 : 0,
-    s.undoing[id] ? 1 : 0,
-    m.locked ? 1 : 0,
-    m.interrupted ? 1 : 0,
-  ]);
+  const sig = m
+    ? JSON.stringify([
+        m.id,
+        m.status,
+        s.sending[id] ? 1 : 0,
+        s.dispatching[id] ? 1 : 0,
+        s.undoing[id] ? 1 : 0,
+        m.locked ? 1 : 0,
+        m.interrupted ? 1 : 0,
+      ])
+    : '';
+  cache.perId.set(id, sig);
+  return sig;
 }
 
 function parseSessionFact(signature: string): SessionActivityFact | undefined {
@@ -108,23 +145,16 @@ function parseSessionFact(signature: string): SessionActivityFact | undefined {
   };
 }
 
-/** 整表事实签名：逐行复用同一套低频位编码。 */
+/** 整表事实签名：逐行复用同一套低频位编码；四张源表引用未变时 O(1) 复用，流式期零 JSON.stringify。 */
 function selectSessionFactsSignature(s: ChatState): string {
+  const cache = factCacheFor(s);
+  if (cache.full !== undefined) return cache.full;
   const rows: string[] = [];
   for (const m of s.sessions) {
-    rows.push(
-      JSON.stringify([
-        m.id,
-        m.status,
-        s.sending[m.id] ? 1 : 0,
-        s.dispatching[m.id] ? 1 : 0,
-        s.undoing[m.id] ? 1 : 0,
-        m.locked ? 1 : 0,
-        m.interrupted ? 1 : 0,
-      ]),
-    );
+    rows.push(sessionFactSignature(s, m.id));
   }
-  return rows.join('\n');
+  cache.full = rows.join('\n');
+  return cache.full;
 }
 
 function parseSessionFacts(signature: string): SessionActivityFact[] {

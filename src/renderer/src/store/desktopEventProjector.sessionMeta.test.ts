@@ -13,6 +13,7 @@ vi.mock('./webAcceptStore', () => ({
 }));
 vi.mock('./pendingMessages', () => ({
   applySessionDispatchAborted: vi.fn(),
+  coalesceEngineEventEnvelopes: vi.fn((envelopes: unknown[]) => envelopes),
   scheduleMissingAnchorHydration: vi.fn(),
   triggerFoldResyncIfNeeded: vi.fn(),
 }));

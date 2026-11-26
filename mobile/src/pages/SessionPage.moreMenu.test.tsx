@@ -98,7 +98,7 @@ function typeIntoTextarea(el: HTMLTextAreaElement, value: string): void {
 function findMoreMenuCard(host: HTMLElement): HTMLElement | null {
   const title = Array.from(host.querySelectorAll<HTMLElement>('div')).find((el) => el.textContent === '会话选项');
   const card = title?.parentElement ?? null;
-  if (!card || !(card.textContent ?? '').includes('相册图片')) return null;
+  if (!card || !(card.textContent ?? '').includes('照片')) return null;
   return card;
 }
 

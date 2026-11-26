@@ -8,7 +8,7 @@
  * --bg-panel 底色后作 data URL 传入（@shared/mermaidSvg），透明底不瞎主题。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, FileCode2, ImageDown, Maximize2 } from 'lucide-react';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
@@ -23,6 +23,8 @@ type MermaidApi = (typeof import('mermaid'))['default'];
 type MermaidTheme = 'default' | 'neutral' | 'dark';
 
 let mermaidPromise: Promise<MermaidApi> | null = null;
+let lastMermaidTheme: MermaidTheme | null = null;
+const MERMAID_STREAM_DEBOUNCE_MS = 350;
 
 /** htmlLabels 关闭：标签走纯 SVG text —— foreignObject 无法经 <img> 光栅化，
  *  开着会导致 PNG 导出丢文字；SVG 文本导出后在其他工具里也更通用。 */
@@ -69,12 +71,14 @@ function download(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-export default function MdMermaid({ code }: { code: string }): JSX.Element {
+export default function MdMermaid({ code, streaming = false }: { code: string; streaming?: boolean }): JSX.Element {
   const t = useT();
   const [mode, setMode] = useState(() => document.documentElement.dataset.mode ?? 'light');
   const [svg, setSvg] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
+  const renderedKeyRef = useRef<string | null>(null);
+  const hasSvgRef = useRef(false);
   // 复制反馈统一走 useCopyFeedback（成功才变对勾、定时器随卸载清理）。
   const { isCopied, copy: copyText } = useCopyFeedback();
 
@@ -87,32 +91,70 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
   }, []);
 
   useEffect(() => {
+    const theme = themeForMode(mode);
+    const renderKey = `${theme}\0${code}`;
+    // 同源码同主题已成功出图（如闭合围栏在消息收尾 streaming true→false 时）：
+    // 直接复用现成 SVG，不清空闪白、不强关用户已打开的灯箱。
+    if (renderedKeyRef.current === renderKey && hasSvgRef.current) return;
+
     let cancelled = false;
-    setSvg(null);
-    setFailed(false);
-    void (async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (!streaming) {
+      renderedKeyRef.current = null;
+      hasSvgRef.current = false;
+      setSvg(null);
+      setFailed(false);
+    }
+    const run = async (): Promise<void> => {
       const id = `mmd-${Math.random().toString(36).slice(2, 10)}`;
       try {
         const mermaid = await loadMermaid();
-        // initialize 可重复调用：换肤时以新主题重初始化，render 按当前配置出图
-        mermaid.initialize({ ...MERMAID_BASE_CONFIG, theme: themeForMode(mode) });
+        if (lastMermaidTheme !== theme) {
+          mermaid.initialize({ ...MERMAID_BASE_CONFIG, theme });
+          lastMermaidTheme = theme;
+        }
         const parsed = await findParseableMermaidSource(mermaid, code);
         if (!parsed) {
-          if (!cancelled) setFailed(true);
+          if (!cancelled) {
+            if (streaming && hasSvgRef.current) return;
+            renderedKeyRef.current = null;
+            hasSvgRef.current = false;
+            setSvg(null);
+            setFailed(true);
+          }
           return;
         }
         const { svg: out } = await mermaid.render(id, parsed.source);
-        if (!cancelled) setSvg(out);
+        if (!cancelled) {
+          renderedKeyRef.current = renderKey;
+          hasSvgRef.current = true;
+          setFailed(false);
+          setSvg(out);
+        }
       } catch {
-        if (!cancelled) setFailed(true);
+        if (!cancelled) {
+          if (streaming && hasSvgRef.current) return;
+          renderedKeyRef.current = null;
+          hasSvgRef.current = false;
+          setSvg(null);
+          setFailed(true);
+        }
       } finally {
         sweepTempNodes(id);
       }
-    })();
+    };
+    if (streaming) {
+      timer = setTimeout(() => {
+        void run();
+      }, MERMAID_STREAM_DEBOUNCE_MS);
+    } else {
+      void run();
+    }
     return () => {
       cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
     };
-  }, [code, mode]);
+  }, [code, mode, streaming]);
 
   const exportName = useMemo(() => deriveExportName(code), [code]);
 
@@ -172,7 +214,7 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
     <div className="md-code-block">
       <div className="flex items-center gap-2 rounded-t-lg border border-b-0 border-line bg-bg-panel px-3 py-1">
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4 text-ink-faint">mermaid</span>
-        {svg && (
+        {!failed && svg && (
           <>
             <Tip content={t('mermaidZoomOpen')}>
               <button type="button" aria-label={t('mermaidZoomOpen')} onClick={() => setZoomOpen(true)} className={iconBtn}>

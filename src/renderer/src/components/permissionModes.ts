@@ -31,7 +31,8 @@ export interface PermissionModesView {
 }
 
 export function usePermissionModes(sessionId: string): PermissionModesView {
-  const ui = useChatStore((s) => s.ui[sessionId]);
+  const modesAvailable = useChatStore((s) => s.ui[sessionId]?.modes.available);
+  const modesCurrent = useChatStore((s) => s.ui[sessionId]?.modes.current);
   const engine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
   const metaMode = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.permissionMode);
   const effectBusy = useChatStore((s) => {
@@ -42,8 +43,8 @@ export function usePermissionModes(sessionId: string): PermissionModesView {
   // runtime 未声明时按引擎能力面兜底（单一真源）：Pi → ['default']，其余三档。
   // engine 缺失（无会话 meta）时给空值域 → 权限入口隐藏，不猜别家语义。
   const fallback = engine ? [...permissionModesFor(engine)] : [];
-  const options = ui?.modes.available?.length ? ui.modes.available : fallback;
-  const rawCurrent = ui?.modes.current ?? metaMode ?? 'default';
+  const options = modesAvailable?.length ? modesAvailable : fallback;
+  const rawCurrent = modesCurrent ?? metaMode ?? 'default';
   const current = options.includes(rawCurrent) ? rawCurrent : (options[0] ?? 'default');
   const visible = options.length > 1;
 

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ChevronDown, CornerDownRight, Paperclip, Pencil, RotateCw, X, Zap } from 'lucide-react';
+import { AlertTriangle, CornerDownRight, MessageCircle, Paperclip, Pencil, RotateCw, X, Zap } from 'lucide-react';
 import type { RacePendingSteer, RacePendingSteerReturnReason } from '@shared/race';
 import type { SteerCancelResult } from '@shared/types';
 import { fmtElapsed } from '@shared/format';
@@ -7,6 +7,7 @@ import { useT } from '../../i18n';
 import { showToast } from '../../store/toastStore';
 import { BrandSpinner } from '../brand';
 import { CollapsibleGroup } from '../CollapsibleGroup';
+import { RailHeaderRow } from '../railRow';
 import { Tip } from '../Tip';
 import type { MsgKey } from '../../i18n';
 
@@ -397,35 +398,33 @@ export default function RaceSteerRail({
     >
       {showHeader ? (
         <>
-          <button
-            type="button"
-            aria-label={expanded ? t('raceSteerCollapse') : t('raceSteerExpand')}
+          <RailHeaderRow
+            icon={returnedCount > 0 ? <AlertTriangle size={13} /> : <MessageCircle size={13} />}
+            iconTone={returnedCount > 0 ? 'text-warn' : 'text-accent'}
+            title={t('raceSteerRailTitle')}
+            badge={
+              <span className="flex items-center gap-1">
+                {acceptedCount > 0 && (
+                  <span className="rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                    {t('raceSteerWaitingCount', { n: acceptedCount })}
+                  </span>
+                )}
+                {queuedCount > 0 && (
+                  <span className="rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                    {t('raceSteerQueuedCount', { n: queuedCount })}
+                  </span>
+                )}
+                {returnedCount > 0 && (
+                  <span className="rounded-md bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">
+                    {t('raceSteerReturnedCount', { n: returnedCount })}
+                  </span>
+                )}
+              </span>
+            }
+            expanded={expanded}
+            ariaLabel={expanded ? t('raceSteerCollapse') : t('raceSteerExpand')}
             onClick={() => setExpanded((v) => !v)}
-            className="flex w-full items-center gap-1.5 px-3 py-1.5 text-left text-[11px] transition hover:bg-bg-hover/50"
-          >
-            <span className="font-medium text-ink-soft">{t('raceSteerRailTitle')}</span>
-            <span className="flex items-center gap-1">
-              {acceptedCount > 0 && (
-                <span className="rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                  {t('raceSteerWaitingCount', { n: acceptedCount })}
-                </span>
-              )}
-              {queuedCount > 0 && (
-                <span className="rounded-md bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                  {t('raceSteerQueuedCount', { n: queuedCount })}
-                </span>
-              )}
-              {returnedCount > 0 && (
-                <span className="rounded-md bg-warn/15 px-1.5 py-0.5 text-[10px] font-medium text-warn">
-                  {t('raceSteerReturnedCount', { n: returnedCount })}
-                </span>
-              )}
-            </span>
-            <ChevronDown
-              size={12}
-              className={`ml-auto shrink-0 text-ink-faint transition-transform duration-200 ${expanded ? 'rotate-180' : ''}`}
-            />
-          </button>
+          />
           <CollapsibleGroup expanded={expanded}>
             <div className="border-t border-line/50">{rows}</div>
           </CollapsibleGroup>

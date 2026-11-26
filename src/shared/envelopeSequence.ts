@@ -54,11 +54,13 @@ export function classifyEnvelopeSequence(
   seqStart?: number,
 ): EnvelopeSequenceKind {
   if (epoch === undefined || seq === undefined) return 'unsequenced';
+  if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(seq)) return 'unsequenced';
+  const start = seqStart ?? seq;
+  if (!Number.isSafeInteger(start) || start > seq) return 'unsequenced';
   if (!cursor) return 'contiguous';
   if (epoch < cursor.producerEpoch) return 'stale';
   if (epoch > cursor.producerEpoch) return 'contiguous';
   if (seq <= cursor.seq) return 'stale';
-  const start = seqStart ?? seq;
   return start === cursor.seq + 1 ? 'contiguous' : 'gap';
 }
 
@@ -73,6 +75,7 @@ export function advanceEnvelopeCursor(
   seq: number | undefined,
 ): boolean {
   if (epoch === undefined || seq === undefined) return true;
+  if (!Number.isSafeInteger(epoch) || !Number.isSafeInteger(seq)) return true;
   const prev = cursors.get(key);
   if (isSequenceStale(prev, epoch, seq)) return false;
   cursors.set(key, { producerEpoch: epoch, seq });

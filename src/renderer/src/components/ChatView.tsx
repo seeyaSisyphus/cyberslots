@@ -6,7 +6,7 @@
  * dock (item 3/4/8).
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -129,7 +129,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const archived = !!meta?.archived;
   const activity = useSessionActivity(sessionId);
-  const ui = useChatStore((s) => s.ui[sessionId]);
+  const persistedMessages = useChatStore((s) => s.ui[sessionId]?.messages) ?? EMPTY_MESSAGES;
+  const hydrated = useChatStore((s) => s.ui[sessionId]?.hydrated === true);
+  const hydrateError = useChatStore((s) => s.ui[sessionId]?.hydrateError);
   const pending = useChatStore((s) => s.pendingMessages[sessionId]) ?? EMPTY_MESSAGES;
   const creating = useChatStore((s) => s.creating);
   // 发送/主进程投递在途（用户刚发消息、引擎尚未回 starting/running 的窗口），
@@ -202,9 +204,6 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const [migrateOpen, setMigrateOpen] = useState(false);
   const [migrateInspect, setMigrateInspect] = useState<WorktreeInspectResult | null>(null);
 
-  const persistedMessages = ui?.messages ?? EMPTY_MESSAGES;
-  const hydrated = ui?.hydrated === true;
-  const hydrateError = ui?.hydrateError;
   const messages = useMemo(
     () => (pending.length > 0 ? [...persistedMessages, ...pending] : persistedMessages),
     [persistedMessages, pending],
@@ -402,6 +401,10 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const onScroll = stick.onScroll;
 
   const scrollToBottom = stick.scrollToBottom;
+  // 稳定化 onBeforeJump 回调引用：避免 stick.interrupt 每帧换闭包击穿 memo(TurnRail) / memo(QuestionPin)。
+  const stickInterruptRef = useRef(stick.interrupt);
+  stickInterruptRef.current = stick.interrupt;
+  const onBeforeJump = useCallback(() => stickInterruptRef.current(), []);
 
   const openTab = (tab: string): void => {
     setRightPanel(sessionId, { activeTab: tab, open: true });
@@ -491,6 +494,21 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       else setRightPanel(sessionId, { open: false });
     }
   };
+
+  // 稳定化 RightDock 回调引用：配合 memo(RightDock)，流式期 messages 变化不再拖拽右侧栏 60Hz 重渲染。
+  const closeTabRef = useRef(closeTab);
+  closeTabRef.current = closeTab;
+  const addTerminalTabRef = useRef(addTerminalTab);
+  addTerminalTabRef.current = addTerminalTab;
+  const onSelectRightTab = useCallback(
+    (tab: string) => setRightPanel(sessionId, { activeTab: tab }),
+    [sessionId, setRightPanel],
+  );
+  const onCloseRightTab = useCallback((tab: string) => closeTabRef.current(tab), []);
+  const onAddRightTerminal = useCallback((cwd: string) => addTerminalTabRef.current(cwd), []);
+  const onAddRightSidechat = useCallback(() => {
+    void addSidechatTabRef.current();
+  }, []);
 
   // 顶部按钮：折叠/展开右侧 dock（图标 rail 本身常驻不折叠）。
   const toggleRightPanel = async (): Promise<void> => {
@@ -910,9 +928,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                 {(hydrated || messages.length > 0) && <MessageList sessionId={sessionId} messages={messages} />}
               </div>
             </div>
-            <TurnRail sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={stick.interrupt} />
+            <TurnRail sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={onBeforeJump} />
             {/* 当前提问滚出上缘后钉在顶部的提问胶囊（点击回跳） */}
-            <QuestionPin sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={stick.interrupt} />
+            <QuestionPin sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={onBeforeJump} />
             {/* 离底时悬浮在滚动区底缘中央的「回到底部」（Composer 上方，与 QuestionPin 同款胶囊样式） */}
             <BackToBottom show={!atBottom} onClick={scrollToBottom} />
           </div>
@@ -938,10 +956,10 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             pendingSidechat={sidechatOpening}
             planText={planText}
             creating={creating || sidechatOpening}
-            onSelectTab={(tab) => setRightPanel(sessionId, { activeTab: tab })}
-            onCloseTab={closeTab}
-            onAddTerminal={addTerminalTab}
-            onAddSidechat={() => void addSidechatTab()}
+            onSelectTab={onSelectRightTab}
+            onCloseTab={onCloseRightTab}
+            onAddTerminal={onAddRightTerminal}
+            onAddSidechat={onAddRightSidechat}
           />
         )}
       </DockReveal>
@@ -1023,9 +1041,13 @@ function RaceCrumb({ raceId }: { raceId: string }): JSX.Element | null {  const 
  * rarely raise an error, they just go silent; this surfaces "seconds
  * since the last engine event" and escalates color when it stalls.
  */
-function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boolean; awaiting?: boolean }): JSX.Element | null {
+const Heartbeat = memo(function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boolean; awaiting?: boolean }): JSX.Element | null {
   const t = useT();
-  const lastActivityAt = useChatStore((s) => s.ui[sessionId]?.lastActivityAt);
+  // 秒级量化订阅：Heartbeat UI 仅按秒展示，避免每 16ms 毫秒时间戳把组件拖成 60Hz 重渲染。
+  const lastActivitySec = useChatStore((s) => {
+    const ts = s.ui[sessionId]?.lastActivityAt;
+    return ts ? Math.floor(ts / 1000) : 0;
+  });
   // 本轮计时起点：store 在 空闲→忙碌 跳变时盖章（sendPromptTo / goal / 赛马
   // 回投 / dispatching / 引擎自发回合的状态兜底），turn.ended 或状态回落清除。
   // 不按消息流推算 —— 被杀回合没有 turn_end，重启续聊会把旧消息误当本轮起点。
@@ -1038,8 +1060,8 @@ function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boo
     return () => clearInterval(timer);
   }, [busy]);
 
-  if (!busy || !lastActivityAt) return null;
-  const idleSec = Math.floor((Date.now() - lastActivityAt) / 1000);
+  if (!busy || !lastActivitySec) return null;
+  const idleSec = Math.max(0, Math.floor(Date.now() / 1000) - lastActivitySec);
 
   // 等待授权不是停滞 — 引擎在等用户点按钮，不走静默升级逻辑。
   if (awaiting) {
@@ -1076,7 +1098,7 @@ function Heartbeat({ sessionId, busy, awaiting }: { sessionId: string; busy: boo
       </span>
     </div>
   );
-}
+});
 
 /**
  * DockReveal — 右侧 dock 的开合宽度过渡容器。grid 列宽 0fr↔1fr 连续插值，

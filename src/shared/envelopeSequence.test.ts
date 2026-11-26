@@ -82,5 +82,10 @@ describe('envelopeSequence', () => {
     expect(classifyEnvelopeSequence(cur, 2, 5, 3)).toBe('stale');
     expect(classifyEnvelopeSequence(cur, 2, 7, 4)).toBe('gap');
     expect(classifyEnvelopeSequence(cur, 3, 4, 1)).toBe('contiguous');
+
+    // Malformed non-integer or reversed [seqStart, seq] treated as unsequenced without poisoning cursor:
+    expect(classifyEnvelopeSequence(cur, Number.NaN, 6)).toBe('unsequenced');
+    expect(classifyEnvelopeSequence(cur, 2, Number.POSITIVE_INFINITY)).toBe('unsequenced');
+    expect(classifyEnvelopeSequence(cur, 2, 6, 8)).toBe('unsequenced');
   });
 });

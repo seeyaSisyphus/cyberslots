@@ -208,7 +208,11 @@ export interface SessionCardProps {
 export default function SessionCard({ meta, column, selected, hydrate }: SessionCardProps): JSX.Element {
   const t = useT();
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
-  const ui = useChatStore((s) => s.ui[meta.id]);
+  const uiHydrated = useChatStore((s) => s.ui[meta.id]?.hydrated === true);
+  const messages = useChatStore((s) => s.ui[meta.id]?.messages);
+  const uiBgPending = useChatStore((s) => s.ui[meta.id]?.bgPending);
+  const uiBgTasks = useChatStore((s) => s.ui[meta.id]?.backgroundTasks?.tasks);
+  const uiUsage = useChatStore((s) => s.ui[meta.id]?.usage);
   const goal = useChatStore((s) => s.goals[meta.id]) as GoalInfo | undefined;
   const activity = useChatStore((s) => s.lastActivity[meta.id]);
   const queueLen = useChatStore((s) => s.queues[meta.id]?.length ?? 0);
@@ -237,8 +241,8 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
 
   // 懒水合：卡面直批/成果摘要都要读历史消息（只读拉取，不碰落盘）。
   useEffect(() => {
-    if (hydrate && !ui?.hydrated) useChatStore.getState().hydrateSession(meta.id);
-  }, [hydrate, ui?.hydrated, meta.id]);
+    if (hydrate && !uiHydrated) useChatStore.getState().hydrateSession(meta.id);
+  }, [hydrate, uiHydrated, meta.id]);
 
   // 键盘流选中 → 滚入视野。
   useEffect(() => {
@@ -256,7 +260,6 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   }, [meta.id]);
 
 
-  const messages = ui?.messages;
   const pending = useMemo(() => findPendingRequest(messages), [messages]);
   const plan = useMemo(() => planProgress(messages), [messages]);
   // 归属标识（workspace/project 名）：与侧栏 groupSessions 分组规则同源——
@@ -290,7 +293,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     sending,
     dispatching: mainDispatching,
     bgActive:
-      hasActiveBackgroundWork(ui?.bgPending, ui?.backgroundTasks?.tasks) || xagentActive,
+      hasActiveBackgroundWork(uiBgPending, uiBgTasks) || xagentActive,
     interrupted: Boolean(meta.interrupted),
     locked: meta.locked,
     hostRace: NO_HOST_RACE,
@@ -524,9 +527,9 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         );
       })()}
       {/* 指标行：上下文占用环 · 任务进度条（主角）· 排队数 · 费用 */}
-      {(plan || ui?.usage || queueLen > 0) && (
+      {(plan || uiUsage || queueLen > 0) && (
         <div className="mt-2 flex items-center gap-2">
-          {ui?.usage && ui.usage.size > 0 && <ContextRing used={ui.usage.used} size={ui.usage.size} />}
+          {uiUsage && uiUsage.size > 0 && <ContextRing used={uiUsage.used} size={uiUsage.size} />}
           {plan && <PlanBar done={plan.done} total={plan.total} />}
           {queueLen > 0 && (
             <Tip content={t('mcQueueBadge')}>

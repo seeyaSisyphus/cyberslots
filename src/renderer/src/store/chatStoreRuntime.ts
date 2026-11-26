@@ -1,12 +1,15 @@
 import type { EngineEvent, EngineEventEnvelope, UnifiedMessage } from '@shared/types';
+import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 
 import { rlog } from '../log/logger';
 import {
   applyDesktopEnvelope,
   applyDesktopEnvelopeBatch,
+  forgetDesktopSessionEnvelopeState,
   resetDesktopEnvelopeCursorsForTest,
   type DesktopProjectorHost,
 } from './desktopEventProjector';
+import { useRaceStore } from './raceStore';
 import { persistDismissMap } from './dismissMap';
 import { resetOutboxBridgeForTest } from './outboxBridge';
 import {
@@ -26,10 +29,15 @@ import type { ChatGetFn, ChatSetFn } from './chatStoreTypes';
  *  防止 notify 型 cancel 返回后用户连点，也防止引擎彻底卡死时按钮永久锁死。 */
 export const cancelWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
 
-/** 仅供单测：清理 Outbox 快照订阅与事件序列游标。 */
+/** 仅供单测：清理 Outbox 快照订阅、延迟淘汰定时器与事件序列游标。 */
 export function resetQueueDispatchForTest(): void {
   resetOutboxBridgeForTest();
   resetDesktopEnvelopeCursorsForTest();
+  if (evictDebounceTimer !== undefined) {
+    clearTimeout(evictDebounceTimer);
+    evictDebounceTimer = undefined;
+  }
+  deferredEvict = undefined;
 }
 
 /** 每会话最近一次 turn.started 的回合号：用于识别迟到的旧回合 turn.ended
@@ -53,11 +61,46 @@ export const activityTerminalSessions = new Set<string>();
 
 const ACTIVITY_THROTTLE_MS = 200;
 
-/** 渲染层常驻的完整历史条数上限。超出后把最久未触碰的闲置会话消息
- *  从内存卸下（保留 models/modes/bgPending 等轻量 UI 态），下次打开时
- *  再从 messages/<id>.json 水合 —— 功能不丢，内存不再随打开过的会话数
- *  线性增长。活跃/运行中/赛马/sidechat/有排队消息的会话不参与淘汰。 */
+/** 渲染层常驻的完整历史条数上限与近似字节预算（UTF-16 估算）。
+ *  超出任一阈值后按 LRU 卸下最久未触碰的闲置会话消息（保留轻量 UI 态），
+ *  防止长对话/已结束赛马/后台未水合流把渲染进程堆推向近 GB。 */
 const MAX_RESIDENT_HISTORIES = 8;
+const MAX_RESIDENT_HISTORY_BYTES = 24 * 1024 * 1024;
+const EVICT_DEBOUNCE_MS = 2_000;
+let evictDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+let deferredEvict: { set: ChatSetFn; get: ChatGetFn; blockedBySessionId: string } | undefined;
+
+export function estimateMessagesBytes(messages: readonly UnifiedMessage[]): number {
+  let bytes = 0;
+  for (const m of messages) {
+    bytes += 128;
+    if ('text' in m && typeof m.text === 'string') bytes += m.text.length * 2;
+    if (m.kind === 'tool_call') {
+      bytes += (m.title?.length ?? 0) * 2;
+      const c = m.content;
+      if (c) {
+        if (c.text) bytes += c.text.length * 2;
+        if (c.patch) bytes += c.patch.length * 2;
+        if (c.command) bytes += c.command.length * 2;
+        if (c.diff) {
+          bytes += (c.diff.oldText?.length ?? 0) * 2 + (c.diff.newText?.length ?? 0) * 2;
+        }
+        if (c.progress?.tail) {
+          for (const line of c.progress.tail) bytes += line.length * 2;
+        }
+        if (c.progress?.transcript) {
+          for (const entry of c.progress.transcript) {
+            bytes += 64;
+            if ('text' in entry && typeof entry.text === 'string') bytes += entry.text.length * 2;
+          }
+        }
+      }
+    } else if (m.kind === 'error') {
+      bytes += (m.message?.length ?? 0) * 2;
+    }
+  }
+  return bytes;
+}
 
 /** 会话历史最近一次被使用/更新的时间（用于 LRU；不入 store，避免额外渲染）。 */
 export const historyTouchedAt = new Map<string, number>();
@@ -114,45 +157,119 @@ export const WARM_UP_DELAY = 400;
 
 export function touchHistory(sessionId: string): void {
   historyTouchedAt.set(sessionId, Date.now());
+  // O(1) 指针比较：仅在活跃会话确实切离此前阻塞淘汰的 running 会话时补跑延迟淘汰，流式热路径零扫描。
+  if (deferredEvict && deferredEvict.get().activeSessionId !== deferredEvict.blockedBySessionId) {
+    flushDeferredEvictSessionHistories();
+  }
+}
+
+function isOpenSidechat(s: ReturnType<ChatGetFn>, sessionId: string): boolean {
+  const sidechats = s.sidechats;
+  if (!sidechats) return false;
+  for (const ids of Object.values(sidechats)) {
+    if (ids?.includes(sessionId)) return true;
+  }
+  return false;
 }
 
 function canEvictHistory(get: ChatGetFn, sessionId: string): boolean {
   const s = get();
-  if (s.activeSessionId === sessionId || pinnedHistories.has(sessionId)) return false;
+  if (s.activeSessionId === sessionId || pinnedHistories.has(sessionId) || inFlightHydrate.has(sessionId)) return false;
   if (s.sending[sessionId] || s.dispatching[sessionId] || s.cancelling[sessionId] || s.undoing[sessionId]) return false;
+  const retry = s.turnRetry?.[sessionId];
+  if (retry && retry.phase !== 'exhausted') return false;
+  const ui = s.ui[sessionId];
+  if (hasActiveBackgroundWork(ui?.bgPending, ui?.backgroundTasks?.tasks)) return false;
   const meta = s.sessions.find((m) => m.id === sessionId);
+  // 元数据尚未同步到前端的新建会话不误淘汰；真正已删除会话由 onSessionMetasChanged / deleteSession 显式清理。
   if (!meta) return false;
   if (meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting') return false;
-  // 赛马角色会话与打开的 sidechat 分支属于活跃视图/编排参与者，不淘汰。
-  if (meta.raceId || meta.sidechat) return false;
+  // 赛马角色会话：仅保护仍在进行中或当前正打开查看的赛马，已终态且未打开的允许按 LRU 卸下消息缓存。
+  if (meta.raceId) {
+    const raceState = useRaceStore.getState();
+    const race = raceState.races[meta.raceId];
+    if (raceState.activeRaceId === meta.raceId) return false;
+    if (race && race.stage !== 'done') return false;
+  }
+  // sidechat 仅在仍挂载于当前打开的右侧面板时免淘汰。
+  if (meta.sidechat && isOpenSidechat(s, sessionId)) return false;
   if ((s.queues[sessionId]?.length ?? 0) > 0) return false;
   return true;
 }
 
 /** 淘汰闲置历史（纯内存卸下视图缓存）：消息权威在主进程 messageStore，
- *  下次打开经 sessionMessagesGet 重新水合即可，淘汰前无需任何落盘。 */
+ *  下次打开经 sessionMessagesGet 重新水合即可，淘汰前无需任何落盘。
+ *  字节预算只统计可淘汰闲置集合，避免单个大活跃会话把全部轻型闲置标签清零。 */
 export function evictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
+  deferredEvict = undefined;
   const state = get();
-  const loaded = Object.keys(state.ui)
-    .filter((id) => {
-      const ui = state.ui[id];
-      return !!ui?.hydrated && ui.messages.length > 0 && canEvictHistory(get, id);
-    })
-    .sort((a, b) => (historyTouchedAt.get(a) ?? 0) - (historyTouchedAt.get(b) ?? 0));
-  if (loaded.length <= MAX_RESIDENT_HISTORIES) return;
-  const evictIds = loaded.slice(0, loaded.length - MAX_RESIDENT_HISTORIES);
-  for (const id of evictIds) {
-    historyTouchedAt.delete(id);
+  let evictableBytes = 0;
+  const candidates: Array<{ id: string; bytes: number; touchedAt: number }> = [];
+  for (const [id, ui] of Object.entries(state.ui)) {
+    if (!ui || ui.messages.length === 0) continue;
+    if (!canEvictHistory(get, id)) continue;
+    const bytes = estimateMessagesBytes(ui.messages);
+    evictableBytes += bytes;
+    candidates.push({ id, bytes, touchedAt: historyTouchedAt.get(id) ?? 0 });
   }
+  if (candidates.length === 0) return;
+  if (candidates.length <= MAX_RESIDENT_HISTORIES && evictableBytes <= MAX_RESIDENT_HISTORY_BYTES) return;
+  candidates.sort((a, b) => a.touchedAt - b.touchedAt);
+
+  const evictIds: string[] = [];
+  let remaining = candidates.length;
+  for (const item of candidates) {
+    if (remaining <= MAX_RESIDENT_HISTORIES && evictableBytes <= MAX_RESIDENT_HISTORY_BYTES) break;
+    evictIds.push(item.id);
+    remaining -= 1;
+    evictableBytes -= item.bytes;
+    historyTouchedAt.delete(item.id);
+  }
+  if (evictIds.length === 0) return;
   set((s) => {
     let ui = s.ui;
     for (const id of evictIds) {
       const cur = ui[id];
-      if (!cur?.hydrated) continue;
+      if (!cur || cur.messages.length === 0) continue;
       ui = { ...ui, [id]: { ...cur, messages: [], hydrated: false } };
     }
     return ui === s.ui ? s : { ui };
   });
+}
+
+/** 防抖触发闲置历史淘汰（供 turn.ended / 状态回落调用，避免后台/子代理流长驻内存；
+ *  仅当当前焦点会话处于 running 流式输出时避让延后并记录唤醒标记，awaiting 等非流式态照常淘汰）。 */
+export function scheduleEvictSessionHistories(set: ChatSetFn, get: ChatGetFn): void {
+  if (evictDebounceTimer !== undefined) return;
+  evictDebounceTimer = setTimeout(() => {
+    evictDebounceTimer = undefined;
+    const s = get();
+    const activeId = s.activeSessionId;
+    const activeMeta = activeId ? s.sessions.find((m) => m.id === activeId) : undefined;
+    if (activeId && activeMeta?.status === 'running') {
+      deferredEvict = { set, get, blockedBySessionId: activeId };
+      return;
+    }
+    deferredEvict = undefined;
+    evictSessionHistories(set, get);
+  }, EVICT_DEBOUNCE_MS);
+}
+
+/** 若此前因焦点会话 running 而延后了历史淘汰，在焦点会话离开 running / 切换 / 删除后补排一次。 */
+export function flushDeferredEvictSessionHistories(set?: ChatSetFn, get?: ChatGetFn): void {
+  const pending = deferredEvict;
+  if (!pending) return;
+  const nextSet = set ?? pending.set;
+  const nextGet = get ?? pending.get;
+  const s = nextGet();
+  const activeId = s.activeSessionId;
+  const activeMeta = activeId ? s.sessions.find((m) => m.id === activeId) : undefined;
+  if (activeId && activeMeta?.status === 'running') {
+    deferredEvict = { set: nextSet, get: nextGet, blockedBySessionId: activeId };
+    return;
+  }
+  deferredEvict = undefined;
+  scheduleEvictSessionHistories(nextSet, nextGet);
 }
 
 export function persistSessionEffort(sessionId: string, effort: string | undefined): void {
@@ -283,6 +400,8 @@ export const PROJECTOR_HOST: DesktopProjectorHost = {
   activityTerminalSessions,
   activityLatestTurn,
   turnErrorRetryInFlight,
+  scheduleEvictHistories: scheduleEvictSessionHistories,
+  flushDeferredEvictHistories: flushDeferredEvictSessionHistories,
 };
 
 /** 引擎事件单条归约入口（导出供测试直喂）。 */
@@ -297,6 +416,7 @@ export function applyEnvelopeBatch(set: ChatSetFn, get: ChatGetFn, envelopes: re
 
 /** 清理已删除会话在模块级 Map/Set/Timer 中持有的瞬态状态，防止句柄泄漏。 */
 export function cleanupSessionRuntime(sessionId: string): void {
+  forgetDesktopSessionEnvelopeState(sessionId);
   historyTouchedAt.delete(sessionId);
   pinnedHistories.delete(sessionId);
   const cancelTimer = cancelWatchdogs.get(sessionId);
@@ -308,4 +428,7 @@ export function cleanupSessionRuntime(sessionId: string): void {
   clearSwarmRefreshSeq(sessionId);
   hydrateSeq.delete(sessionId);
   inFlightHydrate.delete(sessionId);
+  if (deferredEvict?.blockedBySessionId === sessionId) {
+    flushDeferredEvictSessionHistories();
+  }
 }

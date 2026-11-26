@@ -12,6 +12,7 @@ import type { EngineEventEnvelope, SessionMeta } from '@shared/types';
 
 import { rlog } from '../log/logger';
 import { applyEnvelope, applyEnvelopeBatch, useChatStore } from './chatStore';
+import { cleanupSessionRuntime } from './chatStoreRuntime';
 import {
   applyDesktopEnvelope,
   applyDesktopEnvelopeBatch,
@@ -806,6 +807,204 @@ describe('desktopEventProjector batch coalescing & sequence continuity', () => {
     } finally {
       warnSpy.mockRestore();
       useChatStore.setState({ hydrateSession: origHydrate } as never);
+      vi.useRealTimers();
+    }
+  });
+
+  it('skips replaying overlapping prefix on gap recovery, prevents deleted-session zombie resurrection, cleans cursor on runtime cleanup, and coalesces mutateUi to 1 call per envelope', () => {
+    vi.useFakeTimers();
+    try {
+      const readText = (): string => {
+        const msg = useChatStore.getState().ui[SID]?.messages[0];
+        return msg?.kind === 'text' ? msg.text : '';
+      };
+
+      // 1) Partial overlap [4..7] when cursor is at 5 (unhydrated session): must NOT duplicate 4..5 text.
+      useChatStore.setState({
+        ui: {
+          [SID]: {
+            hydrated: false,
+            messages: [
+              { id: 'msg-ov', kind: 'text', role: 'assistant', turnId: 1, text: '', createdAt: 1000 },
+            ],
+            models: { current: 'm0', available: ['m0'] },
+            modes: { current: 'default', available: ['default'], planMode: false },
+            commands: [],
+            lastActivityAt: 0,
+          },
+        },
+      } as never);
+      applyEnvelopeBatch((fn) => useChatStore.setState(fn), useChatStore.getState, [
+        {
+          sessionId: SID,
+          ts: 1001,
+          lane: 'session',
+          producerEpoch: 1,
+          seqStart: 1,
+          seq: 5,
+          event: { type: 'text.delta', turnId: 1, text: '12345', messageId: 'msg-ov' },
+          ops: [{ op: 'appendText', id: 'msg-ov', text: '12345' }],
+        },
+        {
+          sessionId: SID,
+          ts: 1002,
+          lane: 'session',
+          producerEpoch: 1,
+          seqStart: 4,
+          seq: 7,
+          event: { type: 'text.delta', turnId: 1, text: '4567', messageId: 'msg-ov' },
+          ops: [{ op: 'appendText', id: 'msg-ov', text: '4567' }],
+        },
+      ]);
+      vi.advanceTimersByTime(60);
+      expect(readText()).toBe('12345');
+
+      // 2) Overlapping gap buffer intervals [9..9] superseded by [9..11]: late seq=8 drains cleanly without false resync.
+      const warnSpy = vi.spyOn(rlog, 'warn');
+      try {
+        applyEnvelopeBatch((fn) => useChatStore.setState(fn), useChatStore.getState, [
+          {
+            sessionId: SID,
+            ts: 1009,
+            lane: 'session',
+            producerEpoch: 1,
+            seq: 9,
+            event: { type: 'text.delta', turnId: 1, text: '9', messageId: 'msg-ov' },
+            ops: [{ op: 'appendText', id: 'msg-ov', text: '9' }],
+          },
+          {
+            sessionId: SID,
+            ts: 1011,
+            lane: 'session',
+            producerEpoch: 1,
+            seqStart: 9,
+            seq: 11,
+            event: { type: 'text.delta', turnId: 1, text: '9AB', messageId: 'msg-ov' },
+            ops: [{ op: 'appendText', id: 'msg-ov', text: '9AB' }],
+          },
+          {
+            sessionId: SID,
+            ts: 1008,
+            lane: 'session',
+            producerEpoch: 1,
+            seq: 8,
+            event: { type: 'text.delta', turnId: 1, text: '8', messageId: 'msg-ov' },
+            ops: [{ op: 'appendText', id: 'msg-ov', text: '8' }],
+          },
+        ]);
+        vi.advanceTimersByTime(60);
+        expect(readText()).toBe('1234589AB');
+        expect(
+          warnSpy.mock.calls.filter(([, message]) => message === 'desktop envelope seq gap; resyncing session'),
+        ).toHaveLength(0);
+      } finally {
+        warnSpy.mockRestore();
+      }
+
+      // 3) Deleting session before gap grace fires must NOT resurrect zombie ui[SID].
+      applyEnvelopeBatch((fn) => useChatStore.setState(fn), useChatStore.getState, [
+        {
+          sessionId: SID,
+          ts: 1015,
+          lane: 'session',
+          producerEpoch: 1,
+          seq: 15,
+          event: { type: 'text.delta', turnId: 1, text: 'ZOMBIE', messageId: 'msg-ov' },
+          ops: [{ op: 'appendText', id: 'msg-ov', text: 'ZOMBIE' }],
+        },
+      ]);
+      useChatStore.setState({ sessions: [], ui: {} } as never);
+      vi.advanceTimersByTime(60);
+      expect(useChatStore.getState().ui[SID]).toBeUndefined();
+
+      // 4) cleanupSessionRuntime forgets envelope cursor so recreated session accepts seq=1 cleanly,
+      //    and single envelope invokes mutateUi only once (atomic lastActivityAt + ops).
+      useChatStore.setState({ sessions: [baseSession()], ui: {} } as never);
+      cleanupSessionRuntime(SID);
+      const mutateSpy = vi.fn();
+      const fakeHost: DesktopProjectorHost = {
+        mutateUi: mutateSpy,
+        removePendingMessage: () => {},
+        clearCancelling: () => {},
+        isBusyStatus: () => false,
+        sessionTurnBusy: () => false,
+        stampTurnStart: () => {},
+        bumpSessionUpdatedAt: (sessions) => sessions,
+        clearActivity: () => {},
+        noteActivity: () => {},
+        touchHistory: () => {},
+        persistDismissMap: () => {},
+        towerDismissKey: 'test-dismiss',
+        activityTerminalSessions: new Set(),
+        activityLatestTurn: new Map(),
+        turnErrorRetryInFlight: () => false,
+      };
+      applyDesktopEnvelopeBatch((fn) => useChatStore.setState(fn), useChatStore.getState, fakeHost, [
+        {
+          sessionId: SID,
+          ts: 2001,
+          lane: 'session',
+          producerEpoch: 1,
+          seq: 1,
+          event: { type: 'text.delta', turnId: 1, text: 'fresh', messageId: 'msg-new' },
+          ops: [{ op: 'appendText', id: 'msg-new', text: 'fresh' }],
+        },
+      ]);
+      expect(mutateSpy).toHaveBeenCalledTimes(1);
+
+      // 5) Partially overlapping buffered gap intervals [4..6] and [5..8] (cursor at 2, seq 3 lost):
+      //    flushGapRecovery must advance runningMaxSeq so [5..8] does NOT duplicate '56'.
+      resetDesktopEnvelopeCursorsForTest();
+      useChatStore.setState({
+        sessions: [baseSession()],
+        ui: {
+          [SID]: {
+            hydrated: false,
+            messages: [
+              { id: 'msg-po', kind: 'text', role: 'assistant', turnId: 1, text: '', createdAt: 1000 },
+            ],
+            models: { current: 'm0', available: ['m0'] },
+            modes: { current: 'default', available: ['default'], planMode: false },
+            commands: [],
+            lastActivityAt: 0,
+          },
+        },
+      } as never);
+      applyEnvelopeBatch((fn) => useChatStore.setState(fn), useChatStore.getState, [
+        {
+          sessionId: SID,
+          ts: 3001,
+          lane: 'session',
+          producerEpoch: 1,
+          seqStart: 1,
+          seq: 2,
+          event: { type: 'text.delta', turnId: 1, text: '12', messageId: 'msg-po' },
+          ops: [{ op: 'appendText', id: 'msg-po', text: '12' }],
+        },
+        {
+          sessionId: SID,
+          ts: 3004,
+          lane: 'session',
+          producerEpoch: 1,
+          seqStart: 4,
+          seq: 6,
+          event: { type: 'text.delta', turnId: 1, text: '456', messageId: 'msg-po' },
+          ops: [{ op: 'appendText', id: 'msg-po', text: '456' }],
+        },
+        {
+          sessionId: SID,
+          ts: 3005,
+          lane: 'session',
+          producerEpoch: 1,
+          seqStart: 5,
+          seq: 8,
+          event: { type: 'text.delta', turnId: 1, text: '5678', messageId: 'msg-po' },
+          ops: [{ op: 'appendText', id: 'msg-po', text: '5678' }],
+        },
+      ]);
+      vi.advanceTimersByTime(60);
+      expect(readText()).toBe('12456');
+    } finally {
       vi.useRealTimers();
     }
   });

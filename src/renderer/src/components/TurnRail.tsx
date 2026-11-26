@@ -7,7 +7,7 @@
  * 悬停浮出该轮缩略卡（提问 + 回答标题/摘要），点击平滑滚动定位。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { collectTurnOutline, MIN_TURNS, type TurnOutlineItem } from '@shared/turnOutline';
 import { useChatStore } from '../store/chatStore';
@@ -17,8 +17,12 @@ import { useT } from '../i18n';
 const MAX_TICKS = 24;
 /** 每根刻度的垂直步进 px（按钮热区高，浮卡定位同步使用） */
 const TICK_STEP = 14;
+/** 流式输出内容增高时的 ResizeObserver 重测节流间隔（ms），避免 60Hz 强制同步回流。 */
+const RESIZE_THROTTLE_MS = 200;
+/** 非悬停且回合结构未变时，目录摘要正则提取节流间隔（ms），避免 60Hz 全文扫正则。 */
+const OUTLINE_THROTTLE_MS = 300;
 
-export default function TurnRail({
+function TurnRail({
   sessionId,
   scrollRef,
   onBeforeJump,
@@ -35,7 +39,49 @@ export default function TurnRail({
   const [hoverTick, setHoverTick] = useState<number>();
   const leaveTimer = useRef<ReturnType<typeof setTimeout>>();
 
-  const turns = useMemo(() => collectTurnOutline(messages ?? []), [messages]);
+  // 快速探测提问轮次列表（O(N) 只扫 user 消息 id，无正则）：
+  // 提问增删或用户悬停浮卡时立即刷新目录；纯助手流式正文增量走 300ms 节流。
+  const userTurnKey = useMemo(() => {
+    if (!messages?.length) return '';
+    let key = '';
+    for (const m of messages) {
+      if (m.kind === 'user') key += `${m.id}|`;
+    }
+    return key;
+  }, [messages]);
+  const [outlinedMessages, setOutlinedMessages] = useState(messages);
+  const latestMessagesRef = useRef(messages);
+  latestMessagesRef.current = messages;
+  const lastUserTurnKeyRef = useRef(userTurnKey);
+  const outlineTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    const structureChanged = lastUserTurnKeyRef.current !== userTurnKey;
+    lastUserTurnKeyRef.current = userTurnKey;
+    if (structureChanged || hoverTick !== undefined) {
+      if (outlineTimerRef.current !== undefined) {
+        clearTimeout(outlineTimerRef.current);
+        outlineTimerRef.current = undefined;
+      }
+      setOutlinedMessages(messages);
+      return;
+    }
+    if (messages === outlinedMessages || outlineTimerRef.current !== undefined) return;
+    outlineTimerRef.current = setTimeout(() => {
+      outlineTimerRef.current = undefined;
+      setOutlinedMessages(latestMessagesRef.current);
+    }, OUTLINE_THROTTLE_MS);
+  }, [messages, userTurnKey, hoverTick, outlinedMessages]);
+
+  useEffect(
+    () => () => {
+      if (outlineTimerRef.current !== undefined) clearTimeout(outlineTimerRef.current);
+    },
+    [],
+  );
+
+  const effectiveMessages = lastUserTurnKeyRef.current !== userTurnKey || hoverTick !== undefined ? messages : outlinedMessages;
+  const turns = useMemo(() => collectTurnOutline(effectiveMessages ?? []), [effectiveMessages]);
   const turnKey = turns.map((x) => x.id).join('|');
 
   // 轮数过多时均匀抽稀成 MAX_TICKS 根刻度，保证刻度簇紧凑居中
@@ -63,18 +109,26 @@ export default function TurnRail({
     });
   }, [turns, scrollRef]);
 
-  // 回合增删时重测（turnKey 驱动）；流式输出/折叠展开等高度变化由 ResizeObserver 兜底
+  // 回合增删时 rAF 立即重测（turnKey 驱动）；流式输出/折叠展开等高度变化由 200ms 节流 ResizeObserver 兜底
   const measureRef = useRef(measure);
   measureRef.current = measure;
   useEffect(() => {
-    const run = (): void => measureRef.current();
-    const raf = requestAnimationFrame(run);
+    let raf = requestAnimationFrame(() => measureRef.current());
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
     const content = scrollRef.current?.firstElementChild;
     if (!content) return () => cancelAnimationFrame(raf);
-    const ro = new ResizeObserver(run);
+    const ro = new ResizeObserver(() => {
+      if (resizeTimer !== undefined) return;
+      resizeTimer = setTimeout(() => {
+        resizeTimer = undefined;
+        cancelAnimationFrame(raf);
+        raf = requestAnimationFrame(() => measureRef.current());
+      }, RESIZE_THROTTLE_MS);
+    });
     ro.observe(content);
     return () => {
       cancelAnimationFrame(raf);
+      if (resizeTimer !== undefined) clearTimeout(resizeTimer);
       ro.disconnect();
     };
   }, [turnKey, scrollRef]);
@@ -223,3 +277,5 @@ export default function TurnRail({
     </div>
   );
 }
+
+export default memo(TurnRail);

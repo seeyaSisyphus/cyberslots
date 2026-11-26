@@ -67,6 +67,8 @@ export interface DesktopProjectorHost {
   activityTerminalSessions: Set<string>;
   activityLatestTurn: Map<string, number>;
   turnErrorRetryInFlight: (stopReason: string, retry: TurnRetryViewState | undefined) => boolean;
+  scheduleEvictHistories?: (set: DesktopSetFn, get: DesktopGetFn) => void;
+  flushDeferredEvictHistories?: (set: DesktopSetFn, get: DesktopGetFn) => void;
 }
 
 const envelopeCursors = new Map<string, EnvelopeCursor>();
@@ -95,11 +97,41 @@ function clearGapBuffer(cursorKey: string): void {
   gapBuffers.delete(cursorKey);
 }
 
+/** 清理指定会话在模块级持有的信封序号游标与乱序缓冲，防止删会话后残留/同 id 重建误判 stale。 */
+export function forgetDesktopSessionEnvelopeState(sessionId: string): void {
+  const prefix = `${sessionId}\0`;
+  for (const key of [...gapBuffers.keys()]) {
+    if (key.startsWith(prefix)) clearGapBuffer(key);
+  }
+  for (const key of [...envelopeCursors.keys()]) {
+    if (key.startsWith(prefix)) envelopeCursors.delete(key);
+  }
+}
+
 /** 仅供单测清理模块级信封排序游标与乱序缓冲，防止相邻用例串味。 */
 export function resetDesktopEnvelopeCursorsForTest(): void {
   for (const key of [...gapBuffers.keys()]) clearGapBuffer(key);
   envelopeCursors.clear();
 }
+
+const RUNTIME_PATCH_EVENTS = new Set<EngineEvent['type']>([
+  'session.meta',
+  'models.update',
+  'thinking.update',
+  'modes.update',
+  'commands.update',
+  'swarm.update',
+  'swarm.snapshot',
+  'tower.update',
+  'tower.snapshot',
+  'tower.members',
+  'background.status',
+  'background.tasks',
+  'session.shadowRefusal',
+  'usage.update',
+  'subagents.update',
+  'subagents.conflict',
+]);
 
 function uiFoldSlice(ui: SessionUiState): SessionRuntimeFoldState {
   return {
@@ -332,6 +364,7 @@ function handleTurnEnded(
       }
     }
   }
+  host.scheduleEvictHistories?.(set, get);
 }
 
 function handleDefaultEventSideEffects(
@@ -418,25 +451,53 @@ function flushGapRecovery(cursorKey: string): void {
   gapBuffers.delete(cursorKey);
   if (entry.queued.length === 0) return;
 
-  const expectedFromSeq = (envelopeCursors.get(cursorKey)?.seq ?? 0) + 1;
+  const last = entry.queued[entry.queued.length - 1]!;
+  const sessionId = last.envelope.sessionId;
+  const get = last.get;
+  const set = last.set;
+  const host = last.host;
+  // 会话已删除时立即退出：避免 flushReadyItems 内 mutateUi 复活僵尸 ui[sessionId]。
+  if (!get().sessions.some((m) => m.id === sessionId)) {
+    forgetDesktopSessionEnvelopeState(sessionId);
+    return;
+  }
+
+  const prevCursor = envelopeCursors.get(cursorKey);
+  const expectedFromSeq = (prevCursor?.seq ?? 0) + 1;
   const firstBufferedSeq = envelopeSeqStart(entry.queued[0]!.envelope);
+  let runningEpoch = prevCursor?.producerEpoch;
+  let runningMaxSeq = prevCursor?.seq;
+  const nonOverlapping: PendingGapItem[] = [];
   for (const item of entry.queued) {
     const envEpoch = item.envelope.producerEpoch;
     const envSeq = item.envelope.seq;
+    const envStart = envelopeSeqStart(item.envelope);
+    const overlapsRunning =
+      runningEpoch !== undefined &&
+      runningMaxSeq !== undefined &&
+      envEpoch === runningEpoch &&
+      envStart !== undefined &&
+      envStart <= runningMaxSeq;
+    if (!overlapsRunning) {
+      nonOverlapping.push(item);
+    }
     if (envEpoch !== undefined && envSeq !== undefined) {
+      if (runningEpoch === undefined || envEpoch > runningEpoch) {
+        runningEpoch = envEpoch;
+        runningMaxSeq = envSeq;
+      } else if (envEpoch === runningEpoch && (runningMaxSeq === undefined || envSeq > runningMaxSeq)) {
+        runningMaxSeq = envSeq;
+      }
       const cur = envelopeCursors.get(cursorKey);
       if (!cur || envEpoch > cur.producerEpoch || (envEpoch === cur.producerEpoch && envSeq > cur.seq)) {
         envelopeCursors.set(cursorKey, { producerEpoch: envEpoch, seq: envSeq });
       }
     }
   }
-  flushReadyItems(entry.queued);
+  if (nonOverlapping.length > 0) {
+    flushReadyItems(nonOverlapping);
+  }
 
-  const last = entry.queued[entry.queued.length - 1]!;
-  const sessionId = last.envelope.sessionId;
-  const get = last.get;
-  const set = last.set;
-  const host = last.host;
   const drainedCursor = envelopeCursors.get(cursorKey);
   rlog.warn('chat', 'desktop envelope seq gap; resyncing session', {
     sessionId,
@@ -445,7 +506,6 @@ function flushGapRecovery(cursorKey: string): void {
     firstBufferedSeq,
     resumedAtSeq: drainedCursor?.seq,
   });
-  if (!get().sessions.some((m) => m.id === sessionId)) return;
   if (get().ui[sessionId]?.hydrated && typeof get().hydrateSession === 'function') {
     get().hydrateSession(sessionId, { force: true });
   }
@@ -493,7 +553,19 @@ function enqueueGapFrame(cursorKey: string, item: PendingGapItem): void {
     buffer = { producerEpoch, queued: [], timer: undefined };
     gapBuffers.set(cursorKey, buffer);
   }
-  if (!buffer.queued.some((q) => envelopeSeqStart(q.envelope) === seqStart && q.envelope.seq === seq)) {
+  // 区间覆盖去重：已有等大或更宽区间覆盖时跳过；新区间完全覆盖旧子区间时替换，
+  // 防止 [3..3] 与 [3..5] 共存导致排空 3 后 [3..5] 卡死并误触发强制重水合。
+  const alreadyCovered = buffer.queued.some((q) => {
+    const qStart = envelopeSeqStart(q.envelope) ?? 0;
+    const qEnd = q.envelope.seq ?? 0;
+    return qStart <= seqStart && qEnd >= seq;
+  });
+  if (!alreadyCovered) {
+    buffer.queued = buffer.queued.filter((q) => {
+      const qStart = envelopeSeqStart(q.envelope) ?? 0;
+      const qEnd = q.envelope.seq ?? 0;
+      return !(seqStart <= qStart && seq >= qEnd);
+    });
     buffer.queued.push(item);
     buffer.queued.sort(
       (a, b) =>
@@ -606,53 +678,47 @@ function processDesktopEnvelope(
 ): void {
   const { sessionId, event, ops, digest, resync, runtimePatch } = envelope;
 
-  host.mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
   if (resync) {
+    host.mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
     triggerFoldResyncIfNeeded(get, sessionId, event.type, resync);
     return;
   }
   if (event.type === 'user.echo' && event.messageId) host.removePendingMessage(set, sessionId, event.messageId);
-  if (ops?.length) {
-    host.mutateUi(set, sessionId, (ui) => ({
-      ...ui,
-      messages: applyOpsTolerant(ui.messages, ops, (op) => {
-        scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
-      }),
-    }));
-  }
-  if (get().ui[sessionId]?.hydrated) host.touchHistory(sessionId);
-  if (isMainOwnedQueueEvent(event)) return;
 
-  const sessionMeta = get().sessions.find((m) => m.id === sessionId);
+  const isQueueOnly = isMainOwnedQueueEvent(event);
+  const needsRuntimePatch = !isQueueOnly && RUNTIME_PATCH_EVENTS.has(event.type);
+  const sessionMeta = needsRuntimePatch ? get().sessions.find((m) => m.id === sessionId) : undefined;
   const metaPatch = event.type === 'session.meta' ? event.patch : undefined;
   const effectiveEngine = metaPatch?.engine ?? sessionMeta?.engine;
   const effectivePreset = metaPatch?.agentPreset ?? sessionMeta?.agentPreset;
   const planModeAllowed = effectiveEngine ? planModeSupported(effectiveEngine, effectivePreset) : true;
   const fallbackPermissionMode: PermissionMode =
     metaPatch?.permissionMode ?? sessionMeta?.permissionMode ?? 'default';
-  if (
-    event.type === 'session.meta' ||
-    event.type === 'models.update' ||
-    event.type === 'thinking.update' ||
-    event.type === 'modes.update' ||
-    event.type === 'commands.update' ||
-    event.type === 'swarm.update' ||
-    event.type === 'swarm.snapshot' ||
-    event.type === 'tower.update' ||
-    event.type === 'tower.snapshot' ||
-    event.type === 'tower.members' ||
-    event.type === 'background.status' ||
-    event.type === 'background.tasks' ||
-    event.type === 'session.shadowRefusal' ||
-    event.type === 'usage.update' ||
-    event.type === 'subagents.update' ||
-    event.type === 'subagents.conflict'
-  ) {
-    host.mutateUi(set, sessionId, (ui) => {
-      const patch = resolveRuntimePatch(ui, event, runtimePatch, planModeAllowed);
-      return patch ? applyRuntimePatchToUi(ui, patch, planModeAllowed, fallbackPermissionMode) : ui;
-    });
-  }
+
+  // 单次 mutateUi 原子合并 lastActivityAt + ops + runtimePatch，消除每信封 2–3 次连续 set() 广播风暴。
+  const now = Date.now();
+  host.mutateUi(set, sessionId, (ui) => {
+    let next: SessionUiState = { ...ui, lastActivityAt: now };
+    if (ops?.length) {
+      next = {
+        ...next,
+        messages: applyOpsTolerant(next.messages, ops, (op) => {
+          scheduleMissingAnchorHydration(get, sessionId, op.afterId ?? '');
+        }),
+      };
+    }
+    if (needsRuntimePatch) {
+      const patch = resolveRuntimePatch(next, event, runtimePatch, planModeAllowed);
+      if (patch) {
+        next = applyRuntimePatchToUi(next, patch, planModeAllowed, fallbackPermissionMode);
+      }
+    }
+    return next;
+  });
+
+  const curUi = get().ui[sessionId];
+  if (curUi?.hydrated || (curUi?.messages.length ?? 0) > 0) host.touchHistory(sessionId);
+  if (isQueueOnly) return;
 
   switch (event.type) {
     case 'session.status': {
@@ -669,9 +735,11 @@ function processDesktopEnvelope(
         host.clearActivity(set, get, sessionId);
         host.mutateUi(set, sessionId, (ui) => (ui.turnStartedAt === undefined ? ui : { ...ui, turnStartedAt: undefined }));
         host.clearCancelling(set, sessionId);
+        host.scheduleEvictHistories?.(set, get);
         void get().refreshWorktreePending();
       } else {
         host.activityTerminalSessions.delete(sessionId);
+        if (event.status === 'awaiting') host.flushDeferredEvictHistories?.(set, get);
       }
       return;
     }

@@ -21,7 +21,7 @@
  * 与面板「↓ 下行」「LLM 耗时」同一集合，可逐位验算。
  */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import {
@@ -37,7 +37,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
 import { fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { RollingNumber } from './RollingNumber';
-import type { SessionUsageCost } from '@shared/types';
+import type { SessionUsageCost, UnifiedMessage } from '@shared/types';
 
 /** 回合完成后明细卡自动停留时长（ms）。 */
 const AUTO_POP_MS = 20_000;
@@ -78,12 +78,54 @@ function fmtSecondsCompact(ms: number): string {
   return `${Number.isInteger(v) ? String(v) : v.toFixed(1)}s`;
 }
 
-export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Element | null {
+/** 按 sessionId 缓存结构稳定的消息数组引用：纯 text.delta/thinking.delta（不改 id/kind/turnId/createdAt）
+ *  不换数组引用，避免 SessionUsageChip 在流式期以 60Hz 重扫 summarizeMessages。 */
+const usageMsgStableCache = new Map<string, readonly UnifiedMessage[]>();
+
+function selectUsageStableMessages(
+  messages: readonly UnifiedMessage[] | undefined,
+  sessionId: string,
+): readonly UnifiedMessage[] | undefined {
+  if (!messages) {
+    usageMsgStableCache.delete(sessionId);
+    return undefined;
+  }
+  const prev = usageMsgStableCache.get(sessionId);
+  if (prev === messages) return prev;
+  if (prev && prev.length === messages.length) {
+    let same = true;
+    for (let i = 0; i < messages.length; i += 1) {
+      const a = prev[i]!;
+      const b = messages[i]!;
+      if (a === b) continue;
+      if (
+        (a.kind === 'text' || a.kind === 'thinking') &&
+        a.kind === b.kind &&
+        a.id === b.id &&
+        a.turnId === b.turnId &&
+        a.createdAt === b.createdAt
+      ) {
+        continue;
+      }
+      same = false;
+      break;
+    }
+    if (same) return prev;
+  }
+  if (usageMsgStableCache.size >= 64 && !usageMsgStableCache.has(sessionId)) {
+    const oldest = usageMsgStableCache.keys().next().value;
+    if (oldest !== undefined) usageMsgStableCache.delete(oldest);
+  }
+  usageMsgStableCache.set(sessionId, messages);
+  return messages;
+}
+
+const SessionUsageChipInner = function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
   const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
-  const messages = useChatStore((s) => s.ui[sessionId]?.messages);
+  const messages = useChatStore((s) => selectUsageStableMessages(s.ui[sessionId]?.messages, sessionId));
   const hydrated = useChatStore((s) => s.ui[sessionId]?.hydrated);
   // 继承行（fork/换引擎复制来的历史 turn_end）不计入：它们的消耗归属原会话，
   // 本会话再计一次即重复（用户裁决 2026-09-24）。
@@ -474,4 +516,6 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
         )}
     </span>
   );
-}
+};
+
+export const SessionUsageChip = memo(SessionUsageChipInner);
