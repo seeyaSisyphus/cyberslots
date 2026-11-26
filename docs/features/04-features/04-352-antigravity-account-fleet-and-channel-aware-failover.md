@@ -545,3 +545,46 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 **待用户实测**：① 额度耗尽自动切号后系统公告形如 `#9 (<EMAIL>)` → `#3 (<EMAIL>)`（中英文一致）；② 手动切号与失效槽迁槽公告同样带账号 ID；③ `+` 菜单一级胶囊只有单值百分比，展开后每个账号按通道分行列出 `5小时` / `7天` 各自百分比，仅低额度窗口右侧出现恢复倒计时。
 
 **行为口诀**：**「公告里不带邮箱的槽位号等于没说；入口只给结论、明细只给需要决策的人」**。
+
+## 19. 2026-11-26 追加：账号分级的零硬编码自动调度（Free 严格垫底 · Trial Pro 优先消耗 · Ultra 先于 Paid Pro）
+
+**用户诉求**：「我用 hydrogen 时没额度要自动切号时，我肯定是希望优先消耗 trial 和 free 的 hydrogen 额度，对吧，pro 留着用 neon carbon 这些更高级的模型，怎么设计呢？写死模型名也不太好，以后模型更新就废了」；随后确认三条口径：「自动调度，free 优先级最低因为额度太少了可能都跑不完一个任务」「pro 和 ultra 都有时优先 ultra，额度大」「只改后台调度逻辑」（不动双端 UI）。
+
+**判据：功能设计遗漏（选号只规划了「谁能跑」，没规划「该先烧谁」）** —— §13 的三层收敛与策略 C 把「通道权限 + 并发软上限」做到了毫秒级切号，但**账号档位维度从未进入设计**：能力面只有「有 `thirdParty` 桶（Pro）/ 只有 Gemini」二分，而「这个模型算不算 Pro 门槛」靠 `antigravityModelRequiresPro` 按模型名字面写死。上游把 `hydrogen` 下放成全档位基础模型后，这条硬编码让跑基础模型时反而优先烧 Paid Pro 号；新上的 `neon` / `carbon` 又漏判。判定为「自动切号只规划了能否跑、没规划消耗顺序」的**功能设计遗漏补齐**（非纯代码 bug）。
+
+**真机实测（档位信号从哪里来）**
+
+- `agy acp` 的 `initialize` 在 `agentCapabilities._meta.antigravity.tier` 声明支持该扩展；`session/new` 直接下发 `_meta.antigravity.tier = { id: 'g1-pro-tier', name: 'Google AI Pro', upgradeUri }` —— 官方 ACP 自带，不碰内部接口、不读 token、不额外多起进程。
+- **关键否定结论**：Paid Pro 与 Trial Pro 的 `tier.id` / `tier.name` **完全相同**，`/usage` 桶结构也**完全相同**（`gemini` 与 `thirdParty` 各 `5h` + `weekly`）。唯一稳定可分的维度是各槽 `session/new` 返回的真实模型目录：Paid Pro 11 个模型（Gemini 池 8：`neon` / `carbon` / `argon` / `hydrogen` / 3× Orchestrator / `3.8-flash`；3P 池 3：`opus-5-5` / `sonnet-5-5` / `gpt-oss`），Trial Pro 5 个模型（Gemini 池 2：`hydrogen` / `3.8-flash`；3P 池 3：`sonnet-4-6` / `opus-4-6` / `gpt-oss`）。
+- 因此调度采用「官方 `tier` + 真实模型目录 + `/usage` 分组清单」三源交叉：`tier` 管同能力面下的档位序，目录管资格与能力面宽度，`/usage` 清单管「冷槽还没探过目录」时的能力面与「该槽是否真能跑目标模型」。
+
+**改法（共享层 → 引擎层 → 主进程调度）**
+
+- **档位真源（`src/main/engine/antigravity/antigravityProtocol.ts`、`src/shared/antigravity.ts`）** —— 新增 `extractAntigravitySessionTier`（`initialize` / `session/resume` / `session/load` 同帧解析，`tier: null / true / []`、数字 `id`、空白字符串等畸形载荷安全返回 `undefined`，多余字段剥离）；`classifyAntigravityTier` 归一为 `ultra` / `pro` / `enterprise` / `free` / `unknown` —— **优先按机器标识 `id` 归类，再回落展示名 `name`**（防 `Free (Upgrade to Pro)` 这类文案反客为主），分隔符先归一化（`snake_case` 不再被 `\b` 截断），`standard-tier` 归付费档，`Pro Free Trial` 归 `pro`（不被 `\btrial\b` 抢走）。
+- **档位持久化（`src/main/engine/antigravity/antigravityCatalog.ts`）** —— `catalog-cache.json` 的每条目录新增 `tier` 字段；另设独立 `standaloneTiers` 表，让「`session/load` 只回 `configOptions` + `_meta` 无模型矩阵」与「冷槽尚无目录」两种场景也能保住官方档位，**且不伪造 0 模型目录**（避契约 173 把空目录当缓存命中而短路后续探测）。`rememberAntigravityCatalog` 新增 `skipIfUnchanged`：模型 / `cliVersion` / `tier` 全量等价时直接短路、不涨 `revision`、不落盘（被动同步不再每次开会话都写一次盘）。
+- **被动即时同步（`AntigravityAdapter.ts` / `antigravityCatalogProbe.ts` / `antigravityWarmupExecutor.ts`）** —— 探针、预热执行器与普通会话三条路径都顺手把 `session/new` 的目录与 `tier` 回写（0 额外进程）；合并时**保留同 slug 已有的 `efforts` / `defaultEffort` / `contextWindow` / 展示名**（混合矩阵下非 variant 模型的思考档不会被整表覆盖抹空），初始模型的思考档改取 variant 与 `thought_level` 的并集（单 variant 不再截断）。
+- **能力面排序（新增 `src/main/providers/antigravity/accountCapabilityRank.ts`）** —— `computeAntigravitySlotRankKey` 产出 `AntigravitySlotRankKey`，`compareAntigravityCapabilityPreference` 的键序（越小越先消耗）：
+  1. `freeRank`：`0` = 非 Free，`1` = 已坐实 Free（官方 `tier=free`，或 `/usage` 为完整纯 Gemini、或周窗 Free）—— **硬垫底**；
+  2. `confirmedModelRank`：`0` = 已确认支持目标模型（目录命中 / `/usage` 清单命中），`1` = 尚未确认 —— 防冷 Trial Pro 抢在已确认 Ultra 前面撞墙；
+  3. `unknownScopeRank`：`0` = 已知该槽在目标通道的模型覆盖面，`1` = 未知冷槽；
+  4. `sameChannelModels`：目标计费池内可跑模型数 —— **最小足够能力优先**（跑基础 Gemini 模型时先烧只有 2 个 Gemini 模型的 Trial Pro，保护能跑 8 个的 Paid Pro / Ultra）；
+  5. `totalModels`：全账号总模型面；`/usage` 缺某通道 `description` 的**残缺求和记为 `MAX_SAFE_INTEGER`**，杜绝 8 反超完备 Ultra 的 11；
+  6. `tierRank`：`ultra(0) < pro|enterprise(1) < unknown(2) < free(3)` —— 模型集合一致时**先烧额度更大的 Ultra**；
+  7. `extraChannels`：未知冷槽的跨通道兜底破平局。
+- **`/usage` 分组元数据（`antigravityQuota.ts`、`accountQuotaCache.ts`、`accountPool.ts`）** —— `extractAntigravityUsageGroupMeta` 从 `groups[].description` 的 `Models within this group: …` 提取每通道模型数与去重模型名（同通道多组**累加不覆写**、括号内逗号安全拆分、句末句点截断但保留 `4.6` / `5.5` 版本号小数点）+ 变更指纹；`antigravityUsageModelsInclude` 做零硬编码词元比对（`Gemini 4 Hydrogen` ↔ `gemini-4-hydrogen`、`Claude Opus 4.6` ↔ `claude-opus-4-6-thinking`）。`usageMeta` 随 `quota-cache.json` **轻量持久化**（重启后 30m 缓存窗内仍能按模型面排序，不回落成「未知冷槽」）；指纹变化即作废该槽旧目录并同步清 `unavailableModels` 与 `channelHealth`（升级解锁高阶模型、降级收窄都能自愈）；`fetchUsage` 改为纯返回，竞态写入收口到 `fetchAccount` 的 `current()` 校验之后（登出 / 换号 / 切根目录期间旧子进程结果不再污染新状态）。
+- **调度接入与不变量（`accountFailover.ts`）** —— `findFailover`（撞额度切号）、`pickPreTurnFailover`（发问前零探测预切）、`pickSwitchSlotForCoalescedWaiter`（并发合流）、`pickBalancedSlot`（赛马 / XAgent 开局分槽）、`pickUsableSlot`（失效槽迁移）五条自动路径统一吃同一套 `rankKey`；`pickBalancedSlot` 的 `freeRank` 提到 `errorRank` 之前（非 Free 槽一次 `/usage` 超时不再被 Free 抢槽）；候选探测排序 `freeRank` 先于 `statusBucket`（不再先白跑 Free 槽的慢 `/usage`）。**Free 严格垫底**由两道闸门保证：排序键硬垫底 + 新增 `hasAnyOtherNonFreeCandidate` —— 唯一快切候选是 Free 而池里仍有可被实时探测唤醒的非 Free 槽时一律 `stay` / `reprobe`，不再因「过载 / 疑似 429 / 冷却已过但缓存仍显示耗尽 / 一次报错态」提前溢到 Free；全池过载时按 `activeLoad` 均摊，避免超载流量单槽堆爆 Ultra。
+- **周窗 Free 可兜底也可切出（`src/shared/antigravity.ts`、`antigravityQuota.ts`、`accountQuotaCache.ts`）** —— 真实 Free 号可能只回 `[{channel:'gemini', window:'weekly'}]`（无 `5h` 也无 `thirdParty`）：新增 `isAntigravityWeeklyOnlyFreeQuota` 判据与 `antigravityEffectiveQuotaWindows`（周窗 Free 只检查 `weekly`，仅含 `gemini:5h` 而缺 `weekly` 的瞬时残缺仍判 `unknown`），打通 `antigravityQuotaStatus` / `antigravityQuotaResetAt` / `channelWindowMetrics` / `channelLowWindowsAllReset` / `candidateCacheFreshAvailable` / `reconcileProDowngrade` 六处消费点 —— 这类号既能作最后兜底切入，也能在耗尽时正常切出。
+- **后台调度去掉模型名硬编码（`accountPool.ts`、`accountPoolStore.ts`）** —— `isModelKnownUnavailable` 只认「显式不可用记录」与「目录明确 `no`」（`proDowngraded` 只在无目录时拦 `thirdParty` 通道），降级成 Free 的槽不再被封死它明明能跑的基础模型；`reconcileProDowngrade` 在 Pro 通道恢复时**整体清空该槽不可用集合**（涵盖今后任何新解锁模型）。`isSlotModelUnavailable`（手动切号 / 迁槽前校验）保留既有通道级校验口径不变。
+- **健壮性收口** —— `getAntigravityCatalog` 返深拷贝（防调用方改缓存）；`catalogModelCounts` 对目标通道 0 模型的目录返回 `undefined`（不冒充「最窄槽」拿最高优先级）；`accountChannelHealth` 的 `healthyModels` 改**逐模型独立计时**（不再出现旧模型被同通道另一模型的成功回合「复活」）；外部换号重登（`onCredentialsRefreshed`）同步清旧目录、不可用集合与通道健康。
+
+**边界与非目标**
+
+- 只改**后台自动调度**：双端账号卡、`+` 切号菜单、手动指定槽位的语义与视觉一律不动；手动切号仍按既有「该槽是否支持该模型」校验拒绝，不因新的档位排序改判。
+- 不引入任何模型名白/黑名单：新模型上线、旧模型下线（如 Argon / 3.8 Flash 退场）都无需改代码，只随目录与 `/usage` 清单变化自动生效。
+- 不新增探测进程：档位与目录全部搭 `session/new` 与 `/usage` 的既有班车。
+
+**验证** —— 收尾定向 `npx vitest run` **12 文件 / 457 例全绿**：`src/shared/antigravity.test.ts`、`src/main/engine/antigravity/{antigravityProtocol,antigravityCatalog,antigravityCatalogProbe,antigravityWarmup,AntigravityAdapter}.test.ts`、`src/main/providers/antigravity/{antigravityQuota,accountCapabilityRank,accountPool}.test.ts`、`src/main/engine/SessionManager.antigravity.test.ts`、`src/main/race/RaceManager.antigravityFailover.test.ts`、`test/conformance/capability.anchors.test.ts`；`npm run typecheck:node` exit 0，改动文件 `oxlint` 0 warning / 0 error；按契约 417 **未跑全量**。两路只读子代理（调度容灾 / ACP 与目录持久化）交叉审核后逐条修复 3 P0 / 8 P1 / 9 P2 并补齐对应回归用例（周窗 Free 兜底与切出、降级 Free 槽不封死基础模型、Pre-turn / 合流 / 均衡不溢 Free、冷 Trial Pro 不压过已确认 Ultra、缺组描述的 Paid Pro 不反超 Ultra、`usageMeta` 跨重启持久化、Ultra + Paid Pro 全过载均衡等）。
+
+**待用户实测** —— ① 用 `gemini-4-hydrogen` 跑到额度耗尽或并发开局分槽：期望先落 Trial Pro 槽（后台 5 个试用槽之间按负载摊开），Paid Pro / Ultra 不被消耗；② 切到 `gemini-4-neon` / `gemini-4-carbon` / `claude-opus-5-5` 再触发切号：期望自动跳过 Trial Pro 与 Free，Ultra（有则先 Ultra）→ Paid Pro；③ 切到 Trial 专属模型（如 `claude-opus-4-6-thinking`）：期望只落 Trial Pro；④ 只有非 Free 槽全部冷却 / 耗尽后才允许兜底到 Free 槽；⑤ 手动切号与双端账号卡行为与改动前一致。
+
+**行为口诀**：**「档位看官方 tier，能力看真实目录 —— 谁能跑由目录一票否决，先烧谁看同池模型面最窄的那个；Free 永远最后，Ultra 与 Pro 同面时先烧额度大的」**。
