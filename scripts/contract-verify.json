@@ -3464,6 +3464,16 @@
         "src/renderer/src/components/DotMenu.tsx",
         "src/renderer/src/components/PopoverSurface.tsx"
       ]
+    },
+    "699": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/workspace/FilePreview.toolbarAndDiffOverview.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/workspace/FilePreviewPanels.tsx",
+        "src/renderer/src/components/workspace/FilePreview.tsx"
+      ]
     }
   }
 }
