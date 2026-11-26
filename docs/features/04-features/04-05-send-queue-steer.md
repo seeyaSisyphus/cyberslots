@@ -161,4 +161,6 @@
   - **待用户实测** —— ① Kimi 2.7.2 执行中发引导：气泡不落旧回合统计行之上；② 队列排 2 条并对首条 steer：交接未完成前不抢发，4s 超时后自动续发；③ 同一队列项「steer → 撤回 → 再 steer → 再撤回」两轮正常；④ Claude 连发 2 条回合间引导，后续自发续跑回合不被误标为用户提问；⑤ 双端同会话 steer / 撤回 / 重启重水合后气泡位置与队列态一致。
   - **行为口诀**：**「不清旧账不叫交接 —— 确认看证据，切回弧留给有界窗口；一条引导只有一个写口，一条回执只认一个回合」**。
 
+- **魔法贴（页面批注 / 选区）投递统一闸口与 `text: ''` 纯引用队列项（2026-11-26，功能设计遗漏收口 · 契约 696）**：内置浏览器批注的单条直发 / 合并发送 / 外部窗口批注三条入口此前都直调 `sendPromptTo`，绕过运行态排队判断 —— 回合进行中发送会被引擎抛「已在处理」错误（用户截图为 `omp-prompt-error`）。现统一走 `chatStoreWebActions.ts` 的 `deliverOrQueuePrompt`：已归档会话阻止并保留待发清单；`status === 'running' | 'awaiting'` 或 `sending` / `dispatching` / 队列非空 → `enqueueTo` 入队并 Toast（`webAnnQueued`），空闲才直发；`sendWebAnnotations` 另加 per-session 防重入锁、本地空表兜底 `webAnnotationsSnapshot`、先判投递非 `blocked` 再按 `sentIds` 精确移除。**队列项可能是 `text === ''` 的纯引用项**（`selections` 承载全部内容），因此：`QueuePanel` 清空摘要经 `formatSelectionQueuePreview` 回退为 `🔖 指令`（多条附 `(+N)`），手机端队列行同一真源；队列项「编辑」与气泡「回退」必须把 `selections` 重建为输入框胶囊（`ChipInput.setSegments`）并剔除批注自带的截图附件路径，发送时 `composerSendAction` 按路径去重，否则「打一个字就丢整批批注」或「直接重发附件翻倍」。详见 [04-40-builtin-browser-panel.md](04-40-builtin-browser-panel.md) 末节。
+
 > [← 返回总览](../index.md)

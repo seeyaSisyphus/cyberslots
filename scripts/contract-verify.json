@@ -3421,6 +3421,23 @@
         "src/main/engine/session/sessionSwitchCoordinator.ts",
         "src/main/engine/antigravity/antigravityAdapterTurnFlow.ts"
       ]
+    },
+    "696": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/webAnnotationRecorder.test.ts",
+        "src/renderer/src/store/chatStoreWebActions.test.ts",
+        "src/renderer/src/components/composer/useComposerMediaAndDrafts.test.tsx",
+        "src/main/engine/codec/nativeShared.test.ts"
+      ],
+      "owner": [
+        "src/main/webbrowser/webAnnotationRecorder.ts",
+        "src/main/webbrowser/WebBrowserService.ts",
+        "src/renderer/src/store/chatStoreWebActions.ts",
+        "src/renderer/src/components/composer/useComposerMediaAndDrafts.ts",
+        "src/main/engine/codec/nativeShared.ts",
+        "src/main/engine/sessionExport.ts"
+      ]
     }
   }
 }
