@@ -3438,6 +3438,21 @@
         "src/main/engine/codec/nativeShared.ts",
         "src/main/engine/sessionExport.ts"
       ]
+    },
+    "697": {
+      "kind": "visual",
+      "verify": [
+        "src/shared-ui/components/XAgentViews.test.tsx",
+        "src/renderer/src/components/composer/XAgentUi.test.tsx",
+        "mobile/src/components/XAgentMobileUi.test.tsx"
+      ],
+      "owner": [
+        "src/shared-ui/components/UserMessageFlagBadgeView.tsx",
+        "src/renderer/src/components/UserMessageFlagBadge.tsx",
+        "src/renderer/src/components/stream/leaves/UserBubble.tsx",
+        "mobile/src/components/UserMessageFlagBadge.tsx",
+        "mobile/src/components/MessageBubble.tsx"
+      ]
     }
   }
 }

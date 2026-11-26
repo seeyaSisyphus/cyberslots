@@ -409,6 +409,26 @@
 
 ---
 
+## 18. 2026-11-26 收口：提问气泡下的跨引擎委派标记单行不折行
+
+用户附手机端会话截图提「**提问气泡下的跨引擎委派不要换行**」—— 单目标（`Antigravity (gemini-4-hydrogen · xhigh)`）的委派标记在手机上折成两行、右对齐参差。判据：**功能设计遗漏**（非纯代码 bug）—— §16.6 / §16.7 把 `sentAsGoal` 与 XAgent 收编进同一枚共享徽标时，只按「两个标记并排成一行」规划，行容器直接沿用 `flex flex-wrap`，且徽标整体挂在气泡的 `max-w-[80%]`（桌面）/ `max-w-[85%]`（手机）宽度包裹层**之内**：`formatXAgentDelegationLabel` 会拼出「已请求跨引擎委派 · 引擎 (模型 · 思考档)」这类长文案，逼近窄屏整行宽度，多目标必折行；反过来短气泡（`hi`）又会被徽标撑宽。
+
+### 18.1 改法
+
+- `src/shared-ui/components/UserMessageFlagBadgeView.tsx`（双端唯一视觉实现）：行容器 `flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5` → `flex max-w-full min-w-0 flex-nowrap items-center justify-end gap-2`；Goal 项补 `shrink-0 whitespace-nowrap`，跨引擎委派文案包进 `min-w-0 truncate whitespace-nowrap`；新增可选 `wrapXAgentLabel(node, label)` 渲染插槽 —— 截断兜底按端内能力注入，`@shared-ui` 仍不依赖端内 `Tip`（R7-P 纯净性不变）。
+- `src/renderer/src/components/stream/leaves/UserBubble.tsx`：新增 `flex w-full min-w-0 flex-col items-end` 外壳，气泡本体保留 `min-w-0 max-w-[80%]`，徽标放在该包裹层之后独占一行可用宽度。
+- `mobile/src/components/MessageBubble.tsx`：`<UserMessageFlagBadge>` 提到 `max-w-[85%]` 容器之后、`flex flex-col items-end pt-3 pb-1` 之下，与桌面同构。
+- `src/renderer/src/components/UserMessageFlagBadge.tsx`：经 `wrapXAgentLabel` 给单行截断文案挂 `<Tip content={label} side="bottom" align="end" onlyOverflow>` —— 只有真被截断时悬停出全文，未截断零打扰；手机包装器保持单行省略（无 Tip，`mobile/src/components/UserMessageFlagBadge.tsx` 未改）。
+
+### 18.2 回归锚点与验证
+
+- `src/shared-ui/components/XAgentViews.test.tsx`：断言行容器含 `flex-nowrap`、不含 `flex-wrap`；委派文案含 `truncate` / `whitespace-nowrap` / `min-w-0`；Goal 项含 `shrink-0` / `whitespace-nowrap`；并断言 `wrapXAgentLabel` 插槽把 `label` 透传给包装器。
+- `src/renderer/src/components/composer/XAgentUi.test.tsx`、`mobile/src/components/XAgentMobileUi.test.tsx`：同构断言双端气泡里徽标行 `flex-nowrap` / `max-w-full`、文案 `truncate`，手机端另断言徽标行**不在** `.max-w-[85%]` 容器内。
+- 定向 `npx vitest run`（11 文件 / 72 例）全绿：`XAgentViews`、`XAgentUi`、`XAgentMobileUi`、`MessageItem.sentAsGoal`、`MessageBubble.{sentAsGoal,overflow,bubblePadding,fileChip}`、`MessageItem.{bubbleCardPadding,copyQuestion}`、`SessionPage.undo`。
+- `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0，改动文件 `oxlint` 0 warning / 0 error；离屏 Chromium 排版探针（390×844 与 360×800，样式取自 `build:mobile` 产物）实测标记行 `getClientRects().length === 1`、行高恒 16px、文档零横向溢出，短气泡宽度不受徽标影响。按契约 417 **未跑全量**；双端观感**待用户实测**。
+
+---
+
 ## 相关
 
 - §4.156 跨引擎子代理/后台派发回执正名与后台活跃生命周期契约（任务卡语义、后台活跃态）
@@ -417,5 +437,6 @@
 - §4.347 桌面 TopRails 五槽同轴网格与行壳插槽原语（rail 行原语）
 - `docs/agents/engine.md` 契约 570（XAgent 边界与日志收敛）
 - `docs/agents/engine.md` 契约 580（跨引擎子代理内联任务卡全生命周期与宿主独立取消）
+- `docs/agents/ui.md` 契约 697（用户提问气泡下标记行单行不折行）
 
 > [← 返回总览](../index.md)
