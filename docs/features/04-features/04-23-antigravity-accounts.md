@@ -127,3 +127,25 @@
 **待用户实测** —— ① 桌面「设置 → 引擎 → Antigravity」连续「添加槽位」使列表出现内层滚动条后点新槽「登录」：应立即在视口中央弹窗并显示准备态，同时列表自动滚到新槽并高亮 2s；② 按 `Esc` / `✕` 关窗后行尾变「继续登录」，重开草稿与 URL 仍在；③「取消登录」才真正中止，再点「登录」是全新一轮；④ 提交无效码应在窗内红字留驻，点「重新获取链接」就地重试；⑤ 手机端同流程走贴底抽屉，返回键先收抽屉、软键盘不遮提交钮；⑥ 登录成功后弹窗自动收起并把该槽滚回视野。
 
 **行为口诀**：**「多步授权表单不进列表行 —— 弹窗承载、行内只留在途态；关窗是挂起、取消才断链；新槽位必须自己滚进视野并亮一下」**。
+
+## 2026-11-26：账号行信息层级收口（去冗余 · `#N` 槽位号 · 参考时间归位额度行）
+
+**用户诉求**：「这里不需要显示独立配置目录，已登录吧？账号6和账号合并一行？你好好设计下」（附双端账号卡列表截图）；随后追加「所有的 "账号1" 槽位号都改成 #」与「自动切号的文案要显示出账号id」。
+
+**判据：功能设计遗漏收口（非纯代码 bug）** —— 账号行信息层级当初按「槽位名 · 配置类型 · 状态 · 额度」**逐行堆叠**规划，未区分「决策必需 / 实现细节 / 与状态重复」：`默认配置` / `独立配置目录` 是隔离实现细节（10 个号里 9 个都在重复「独立配置目录」），`已登录` 与已亮起的邮箱 + 通道额度 +「✓ 当前使用」三重重复，健康账号白占 3 行；槽位号与邮箱又分处两行，长邮箱被 `truncate` 时先吞掉的恰是身份。属「账号行信息层级只按字段堆叠规划、未按『一行身份 + 一行额度』设计」的遗漏补齐（自动切号公告带账号 ID 的改法归属 [04-352](04-352-antigravity-account-fleet-and-channel-aware-failover.md) §18）。
+
+**实现**（双端同构，`src/renderer/src/components/AntigravityAccountsCard.tsx` / `mobile/src/components/settings/AntigravityAccounts.tsx`）：
+
+- **去掉两个实现细节键** —— 行内不再渲染 `antigravityDefaultProfile` / `antigravityIsolatedProfile`（两键仅保留在 i18n 供「移除槽位」二次确认里的凭据警示语）；登录弹窗 / 抽屉副标题也不再见孤立的 `独立配置目录`，仅后台登录在途时显示提示语。
+- **`ready` 不占状态行** —— 新增 `showStatusLine` 判据：`auth-required` / `restricted` / `unverified` / `error` / 登录在途保留「语义圆点 + 状态文案」行（受限与报错仍 `text-err`），`ready` 不渲染状态行与绿点 —— 卡片上的彩色圆点只用于额度通道与需要关注的异常。
+- **`#N` 角标 + 完整邮箱合首行** —— 多账号且已有邮箱时，首行左侧前置 `shrink-0 rounded-md bg-bg-hover/80 px-1.5 py-0.5 text-[10px] tabular-nums` 的 `#N` 微角标（`data-antigravity-slot-badge`，`aria-label` 仍为本地化槽位名），紧接 `min-w-0 truncate` 的邮箱（**保留 `@gmail.com` 等后缀**，桌面套 `Tip onlyOverflow` 悬停看全文）；无邮箱空槽主标题回落槽位名且不重复角标，单账号平台（`multiAccountSupported === false`）不渲染角标、文案仍是「默认账号」。
+- **参考时间归位额度行** —— 24h 内缓存读数的 `参考 · Xh`（`[data-account-stale]`）从状态行尾移到额度行右侧（`justify-between` + `shrink-0`），直接修饰这组缓存读数；`error` 态若仍保有旧额度，则先出错误状态行、再顺延额度行。行锚点 `data-antigravity-slot`，健康账号由 3 行收敛为 2 行。
+- **槽位号 i18n 单一真源** —— 桌面 `src/renderer/src/i18n/domains/antigravity.ts` 与手机 `types` / `zh` / `en` 的 `antigravityAccountN` 统一改 `#{n}`（英文同为 `#{n}`），账号列表、切号菜单、手机抽屉、预热区角标（`data-warmup-slot-badge`）与用量页 `slotLabel` 全部跟随，不再出现 `账号 N` / `Account N` 字面量。
+
+**关键文件**：`src/renderer/src/components/AntigravityAccountsCard.tsx`、`mobile/src/components/settings/AntigravityAccounts.tsx`、双端 i18n 四文件。
+
+**验证** —— 定向 `npx vitest run src/renderer/src/components/AntigravityAccountsCard.test.tsx mobile/src/components/settings/AntigravityAccounts.test.tsx` **2 文件 / 25 例全绿**（锚点：`data-antigravity-slot-badge` 文本为 `#1` 且与邮箱同父级、行内与整表不出现 `默认配置` / `独立配置目录` / `已登录`、无邮箱槽不出角标、`error` 态同时保留错误状态行与 `[data-account-stale]` 参考时间）；`npm run typecheck` 四段 exit 0，改动文件 `oxlint` 0 警告 0 错误，按契约 417 **未跑全量**。
+
+**待用户实测**：设置 → 引擎 → Antigravity：健康账号行只剩两行（`#N` + 完整邮箱 / 通道额度），全表不出现 `默认配置`、`独立配置目录`、`已登录`；长邮箱侧叠加角标后仍先截邮箱；未登录 / 受限 / 报错行仍保留语义状态行；有过期缓存的账号在额度行尾看到 `参考 · Xh`。
+
+**行为口诀**：**「实现细节不进账号行，已登录不占额度行；`#N` 恒摆最前、邮箱自截在后」**。

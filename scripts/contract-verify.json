@@ -3406,6 +3406,21 @@
         "src/shared/raceSelect.ts",
         "src/main/race/RaceManager.ts"
       ]
+    },
+    "695": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/antigravity.test.ts",
+        "src/main/engine/antigravity/antigravityRecovery.test.ts",
+        "src/main/engine/SessionManager.antigravity.test.ts"
+      ],
+      "owner": [
+        "src/shared/antigravity.ts",
+        "src/main/engine/antigravity/antigravityRecovery.ts",
+        "src/main/engine/session/sessionRuntimeLifecycle.ts",
+        "src/main/engine/session/sessionSwitchCoordinator.ts",
+        "src/main/engine/antigravity/antigravityAdapterTurnFlow.ts"
+      ]
     }
   }
 }

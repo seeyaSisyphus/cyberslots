@@ -524,3 +524,24 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 **待用户实测**：旧版本升级后账号池 / 切号菜单 / 用量页不再出现 Argon 行；升级前已坐实 argon 耗尽的账号不会立刻被当成「Gemini 满额」切回去（继承的 `gemini` 冷却仍生效）。
 
 **行为口诀**：**「上游只剩两个池，本端就不许有第三个键 —— 旧的 argon 冷却并进 gemini，旧的 argon 窗口丢掉」**。
+
+## 18. 2026-11-26 追加：自动切号公告带账号 ID（`#N (email)`）与 `+` 菜单两级额度（一级合并单值 · 二级 5h/7d 明细）
+
+**用户诉求**：①「自动切号的文案要显示出账号id」（附自动切号系统公告截图，当时只写 `account 9` / `账号 3`）；②「加号菜单里账号选项只显示5h 7d合并的，菜单里面可以列出 5h 和 7d详情」（附 `+` 菜单截图）。
+
+**判据：功能设计遗漏收口（非纯代码 bug）** —— ① 切号公告当初按「能定位到哪个槽」规划，只带槽位号且中英文各写一份字面量：用户眼前只有 `account 9`，必须回设置页数列表才能对上号；而账号池早就暴露了 `slotEmail` 端口（手动切号路径已用它拼 `(email)`），自动恢复链没接。② 额度摘要投影（`antigravityQuotaSummaryChannels`）只给通道级**木桶瓶颈** `min(5h, 7d)`，作为「单值胶囊」的尺寸是对的，但**二级账号行直接复用了同一份视图**：用户看到 `Claude 90%` 无法判断是 5h 撑不住还是 7d 撑不住，也无法预判什么时候恢复。
+
+**改法**：
+
+- **共享身份格式化（`src/shared/antigravity.ts`）** —— 新增 `formatAntigravityAccountLabel(slot, email)` → `#N (email)`（无邮箱或 `trim` 后为空则只出 `#N`），作为主进程公告与提示的唯一拼接口径（契约 695）；双端 i18n `antigravityAccountN` 同步改 `#{n}`，让 UI 侧槽位号与公告侧同形。
+- **自动恢复链（`src/main/engine/antigravity/antigravityRecovery.ts`）** —— 新增私有 `accountLabel(slot)`（经 `host.slotEmail` 取邮箱），替换会话内四条自动路径公告：回合内额度耗尽 / 模型不可用切号续跑（`recover`）、首包前模型不可用预切（`recoverModelUnavailableBeforeTurn`）、Pre-Turn 额度冷却预切（`recoverCooledSlotBeforeTurn`）、多账号受限熔断（`restrictedFailure`，单账号平台仍只说「默认账号」不提槽位号）；中英文两侧均用 `fromLabel` / `toLabel` 变量，避免半句漏改。
+- **会话层（`sessionRuntimeLifecycle.ts` / `sessionSwitchCoordinator.ts` / `antigravityAdapterTurnFlow.ts`）** —— 手动切号的「已将本对话账号切换为…」、失效槽迁槽与 `healAntigravityUnavailableAccount` 的自动恢复公告、迁槽前置校验错误、`reconcileInvalidatedAntigravitySlot` 迁移公告、fork 分支模型回退提示（`SwitchHost['agyRecovery']` 补 `slotEmail` 透传）、隔离账号登录引导全部改走同一格式化函数；`slotEmail` 端口（`ports.ts`）在会话侧缺失时安全退化为 `#N`。
+- **共享额度视图模型（`antigravityQuotaSummaryChannels`）** —— `AntigravityQuotaChannelViewLine` 新增 `windows: AntigravityQuotaWindowViewLine[]`（`window` / 可注入 `label` / `percent` / `tone` / 仅 `<= 30%` 的 `resetsText`），新增可选入参 `formatWindowLabel`（缺省 `5h` / `7d`）；通道级 `percent` 仍为木桶瓶颈，供入口胶囊、搜索摘要与旧调用点兼容。
+- **跨端表现件（`src/shared-ui/components/QuotaChannelSummaryView.tsx`）** —— 改为 4 列对齐网格（通道圆点 + 名称 | 窗口标签 | 右对齐百分比 | 低额度恢复倒计时），通道间补 2px 间隔行，`windows` 缺失时回落为单行渲染旧通道级数值；`data-account-stale` 参考时间行保留。双端包装器（`src/renderer/src/components/QuotaChannelSummary.tsx` / `mobile/src/components/QuotaChannelSummary.tsx`）注入 `usageQuota5h` / `usageQuota7d`，手机切号列表的搜索摘要（`MobileAntigravitySessionSwitch.tsx`）同源按窗口展开。
+- **入口不拆窗** —— `+` 菜单一级胶囊（`antigravityAccountChannelBadge`）仍只给合并后的单值瓶颈，含冷却归零口径；拆窗只在展开后的账号行（二级）内发生。
+
+**验证** —— 定向 `npx vitest run src/shared/antigravity.test.ts src/renderer/src/components/Composer.addMenuAccount.test.tsx mobile/src/pages/session/SessionComposerFooter.antigravitySwitch.test.tsx test/i18nParity.test.ts test/i18nEnglishPurity.test.ts` **5 文件 / 86 例全绿**（锚点：`formatAntigravityAccountLabel` 黄金表（`#1` / 空白邮箱 `#9` / `#3 (user@example.com)`）、`windows` 逐窗口百分比与低额度倒计时、二级行同时含 `5小时` 与 `7天` 而一级胶囊只有单值）；公告链路 `antigravityRecovery.test.ts`（`#9 (nine@example.com)` / `#3 (three@example.com)` 四路自动路径 + 受限熔断）与 `SessionManager.antigravity.test.ts`（22 例）全绿；`npm run typecheck` 四段 exit 0，改动文件 `oxlint` 0 警告 0 错误，按契约 417 **未跑全量**。
+
+**待用户实测**：① 额度耗尽自动切号后系统公告形如 `#9 (<EMAIL>)` → `#3 (<EMAIL>)`（中英文一致）；② 手动切号与失效槽迁槽公告同样带账号 ID；③ `+` 菜单一级胶囊只有单值百分比，展开后每个账号按通道分行列出 `5小时` / `7天` 各自百分比，仅低额度窗口右侧出现恢复倒计时。
+
+**行为口诀**：**「公告里不带邮箱的槽位号等于没说；入口只给结论、明细只给需要决策的人」**。
