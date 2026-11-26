@@ -227,3 +227,38 @@ if (inPlace) {
 - 文件：`mobile/src/components/EnginePicker.tsx`、`mobile/src/components/Segmented.tsx`、`mobile/src/pages/SessionPage.tsx`、`mobile/src/styles/index.css`、`mobile/src/components/EnginePicker.test.tsx`、`mobile/src/components/Segmented.test.tsx`、`mobile/src/pages/HomePage.dshMode.test.tsx`、`mobile/src/components/CronSheet.dshPreset.test.tsx`、`mobile/src/pages/SessionPage.forkBack.test.tsx`、`docs/agents/mobile.md`。
 - 定向 5 文件 / **50 例全绿**；`npm run typecheck` 四配置 + 静态门全绿；`npm run build:mobile` 成功；真实 Chromium + 生产 CSS 探针实测弹层卡片宽 `374 / 344 / 337px` 下四档模式按钮 `top` 全部相等、轨道无换行、omp 按钮与滑块尺寸严格吻合。按契约 417 **未跑全量**。
 - **待用户实测**：手机端新建对话与切引擎弹层确认为同款组件（含鲸鱼图标与「模式」标签），无说明小字，四模式单行排齐，选中 omp 时白底边框内边距两端严格对称，浅色白底下弹层具有自适应细线边框与 360° 柔和环境羽化阴影。
+
+## 八、切换引擎弹层的引擎清单「网格 / 加载 / 重试」三态与四路自动补拉（2026-11-27）
+
+### 1. 背景与判据
+
+用户附截图报：
+> **「进入对话在引擎启动完成前打开切换引擎菜单就显示这样，等引擎切换完成后再打开就还是这样」**
+
+截图里弹层只有一个高约十像素的空白圆角边框盒 —— 既没有引擎按钮，也没有任何提示，且**等待引擎启动完成、关掉菜单重开都不会恢复**。
+
+判据：**功能设计遗漏**（不是纯代码 bug）。会话页的引擎清单只规划了「进会话时拉一次」这条路：
+
+- `useSessionMessages` 在 `[sessionId, effectiveArchivedView]` 变化时发一条 `engine.listAvailable`，用默认 20s 超时，并以 `.catch(() => undefined)` 静默吞错；
+- 既没有在途态，也没有失败态，更没有任何「失败后再拉」的通道 —— 冷启动抢跑（连接尚未 `ready`）、引擎启动期（`starting`）宿主繁忙、探测超时、连接级限流（4029）任一命中就得到空表，此后引擎启动完成 / 连接恢复 / 关掉菜单重开都不会再拉；
+- 弹层直接 `<EngineSwitchPicker engines={engines} />` 渲染三列网格，空数组照样画出容器骨架（`rounded-2xl` + 内边距），于是「拉不到」被画成「什么都没有的框」。
+
+### 2. 落地
+
+1. **会话页引擎清单提升为独立 hook（`mobile/src/pages/session/useSessionEngines.ts`，新增）**：
+   - 初值继承 `useRemoteStore.engines`（首页新建抽屉已拉过则首帧直出，不重付探测成本）；
+   - in-flight 单飞复用（`inFlightRef`）+ 卸载防竞态（`mountedRef`），预算 `30_000ms`；回包只收在册引擎 id；拉回**含可用项**的清单时回写 `useRemoteStore.engines`，供首页与下一次进会话直出；
+   - **四条自动补拉通道**：① 进 / 切会话；② `connState` 进入 `ready`（冷启动 / F5 / 断线恢复晚于挂载）；③ 会话从 `starting` 收尾（引擎启动完成）；④ 打开切换菜单时仍无可用引擎 —— 后两者在已有「全 `available: false`」快照时带 `{ force: true }` 强制绕过宿主 10s 缓存重探；
+   - `retryEngines` 显式重试：连接未 `ready` 时先 `ensureForegroundConnection()` 再以 `{ force: true }` 拉取。
+2. **弹层三态（`mobile/src/pages/session/SessionOverlays.tsx`）**：有可用在册引擎 → 原 `EngineSwitchPicker` 三列网格；在途或连接握手中（`connState` 为 `connecting` / `authenticating`）→ `BrandSpinner` + 「正在获取引擎…」；其余 → 「暂无可用选项 · 重试」可点按钮（点击即 `retryEngines`）。**空数组不再渲染网格容器**。
+3. **判据单一真源（`mobile/src/components/EnginePicker.tsx`）**：导出 `hasAvailableKnownEngines(engines)`（在册 id + `available` 同时成立），与网格自身过滤不可用引擎的 `hide` 口径同源，避免「判空说没有、网格说没有但画了框」两套标准。
+4. **首页可用清单入 store（`mobile/src/pages/HomePage.tsx`）**：`adoptEngines` 在存在可用引擎时把收敛后的清单写入 `useRemoteStore.engines`（`clearCreateCacheForTest` 同步复位），让进会话首帧不再是空的。
+5. **超时预算统一（`mobile/src/rpc/client.ts`）**：`engine.listAvailable` 覆写为 `30_000ms`（与设置页 / 赛马发令页同口径；冷启动要并行探测各 CLI，20s 默认值本就偏紧）。
+6. **摘除原单次拉取（`mobile/src/pages/session/useSessionMessages.ts` / `SessionPage.tsx`）**：`setEngines` 参数整段移除，引擎清单与加载态 / 重试回调统一由 hook 经 `SessionOverlays` 透传。
+
+### 3. 关键文件与验证
+
+- 文件：`mobile/src/pages/session/useSessionEngines.ts`、`mobile/src/pages/SessionPage.tsx`、`mobile/src/pages/session/SessionOverlays.tsx`、`mobile/src/pages/session/useSessionMessages.ts`、`mobile/src/components/EnginePicker.tsx`、`mobile/src/pages/HomePage.tsx`、`mobile/src/rpc/client.ts`、`mobile/src/pages/SessionPage.forkBack.test.tsx`、`docs/agents/mobile.md`。
+- 定向 `npx vitest run` **5 文件 / 57 例全绿**，其中本对话新增 5 例（`SessionPage.forkBack.test.tsx`）：请求在途时打开菜单显示加载态而非空网格、返回后就地填充；首轮因未 `ready` 失败后连接进入 `ready` 自动补拉；4029 失败后给重试按钮且点击带 `{ force: true }` + `30_000` 超时；`starting → idle` 自动补拉；主进程返回全 `available: false` 时开菜单即带 `{ force: true }` 且刷新后正常渲染。
+- `npm run typecheck:web`（含 hooks / ui / arch-budget / rpc-wire 等全链静态守卫）、`typecheck:mobile`、`typecheck:tests` 通过；`npm run lint` 违规 124 ≤ 基线 131。按契约 417 **未跑全量**（`typecheck:node` 当次红在并行会话在途的 `antigravitySubagentController.test.ts`，与本次改动无关）。
+- **待用户实测**：手机端重新部署 PWA 后，直接进一个 `starting` 状态的对话，点输入框左侧引擎图标打开切换菜单 —— 应看到「正在获取引擎…」转圈占位而非空白边框盒；等引擎启动完成或断线重连后再开，应直接列出可用引擎；若仍失败，点「暂无可用选项 · 重试」可恢复列表。

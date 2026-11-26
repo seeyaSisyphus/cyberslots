@@ -19,7 +19,6 @@ import { useEngineSettingsCatalog } from '../hooks/useEngineSettingsCatalog';
 import { useTurnCosts } from '../hooks/useTurnCosts';
 import { useLinger } from '../hooks/useLinger';
 import type {
-  EngineInfo,
   RemoteSessionChangeEntry,
   RemoteSwarmBoardView,
   RemoteTowerInboxView,
@@ -110,6 +109,7 @@ import { useSessionSharedRefs } from './session/sessionSharedRefs';
 import { useJumpLock } from './session/useJumpLock';
 import { useQueueTransitions } from './session/useQueueTransitions';
 import { useSessionActions } from './session/useSessionActions';
+import { useSessionEngines } from './session/useSessionEngines';
 import { useSessionMessages } from './session/useSessionMessages';
 import { useSessionScroll } from './session/useSessionScroll';
 import { useSessionSendAndQueue } from './session/useSessionSendAndQueue';
@@ -378,8 +378,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   }, [canXAgent, onXAgentSpecChange, session, settings, xagentSessionCapable]);
 
   const [previewIndex, setPreviewIndex] = useState<number | null>(null);
-  const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [showEnginePicker, setShowEnginePicker] = useState(false);
+  const { engines, enginesLoading, retryEngines } = useSessionEngines({
+    sessionId,
+    effectiveArchivedView,
+    connState,
+    sessionStatus: session?.status,
+    showEnginePicker,
+  });
   const [showPlanTip, setShowPlanTip] = useState(false);
   const [showGoalTip, setShowGoalTip] = useState(false);
   const [showSwarmTip, setShowSwarmTip] = useState(false);
@@ -428,7 +434,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     listLoaded,
     isZh,
     refs,
-    setEngines,
     onSessionSwitchUIReset,
   });
 
@@ -1977,6 +1982,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         setShowEnginePicker={setShowEnginePicker}
         showEnginePicker={showEnginePicker}
         engines={engines}
+        connState={connState}
+        enginesLoading={enginesLoading}
+        onRetryLoadEngines={retryEngines}
         xagentOpen={xagentOpen}
         onCloseXAgent={() => setXagentOpen(false)}
         xagentSpec={xagentSpec}

@@ -135,7 +135,7 @@
 | 4.139 移动端计划评审贴底大抽屉形态升级与主次操作收口 · 告别 240px 狭小浮窗 · 去除嵌套框一体化通铺 · 顶栏清洗底层工具名 · 主次按钮横向栅格重构 | [04-139-mobile-plan-review-dock-sheet-and-actions-parity.md](04-139-mobile-plan-review-dock-sheet-and-actions-parity.md) |
 | 4.140 手机端工作区文件预览与在线编辑 · CodeEditor 叠层高亮 · 防丢防冲突三层防护 · git gutter 行级色条 | [04-140-mobile-workspace-file-preview-edit.md](04-140-mobile-workspace-file-preview-edit.md) |
 | 4.141 跨端 Mermaid 语法自动修复容错管线与特殊符号自愈体系（原始源码优先 · 多规则逐级自愈 · 沙盒二次校验 · 嵌套方括号与特殊形状保护 · 回归语料固化 · 双端放大查看与透明底注入 · gantt 甘特图分行任务定义与中文标点归一） | [04-141-mermaid-repair-pipeline-and-llm-syntax-healing.md](04-141-mermaid-repair-pipeline-and-llm-syntax-healing.md) |
-| 4.142 手机端切换引擎与 Fork 分支系统返回键直达首页与草稿无损继承（replaceState 历史栈覆盖 · 根除回溯原主会话 · 抽屉虚拟历史前置出栈 · 切引擎正文与图片草稿迁移 · 契约 69） | [04-142-mobile-fork-and-engine-switch-back-to-home.md](04-142-mobile-fork-and-engine-switch-back-to-home.md) |
+| 4.142 手机端切换引擎与 Fork 分支系统返回键直达首页与草稿无损继承（replaceState 历史栈覆盖 · 根除回溯原主会话 · 抽屉虚拟历史前置出栈 · 切引擎正文与图片草稿迁移 · 契约 69 · 切引擎菜单引擎清单三态与四路自动补拉（契约 712）） | [04-142-mobile-fork-and-engine-switch-back-to-home.md](04-142-mobile-fork-and-engine-switch-back-to-home.md) |
 | 4.143 移动端 BrandSpinner 品牌星芒加载图标配色全链路收敛 · 消除浅色模式下继承 currentColor 导致的墨色发黑 · 全应用页面大占位与活动窗统一绑定品牌主体色 var(--accent) / var(--brand-star) | [04-143-mobile-brand-spinner-accent-color-unification.md](04-143-mobile-brand-spinner-accent-color-unification.md) |
 | 4.144 移动端赛马全链路 UI 视觉重构 · 天体引力公转星轨 Loading 动效 · 赛马详情页阶段状态机与进度面板 · 手机端首发赛马宿主会话自动命名 | [04-144-mobile-race-ui-and-host-auto-title.md](04-144-mobile-race-ui-and-host-auto-title.md) |
 | 4.145 移动端首屏加载窗口触控打断机制与构建自包含化（加载期触摸手势全量捕获 · 消除内容落地视口强拽回底部 · vitest/jsdom 独立依赖补齐） | [04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md](04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md) |

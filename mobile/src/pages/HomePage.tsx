@@ -84,6 +84,7 @@ export function clearCreateCacheForTest(): void {
   createCache.engines = undefined;
   createCache.projects = undefined;
   createCache.workspaces = undefined;
+  useRemoteStore.setState({ engines: [] });
 }
 
 export default function HomePage(): JSX.Element {
@@ -479,6 +480,7 @@ export default function HomePage(): JSX.Element {
   const adoptEngines = (list: EngineInfo[]): void => {
     const known = list.filter((e) => isKnownEngineId(e.id));
     setEngines(known);
+    if (known.some((e) => e.available)) useRemoteStore.setState({ engines: known });
     setEngineId((cur) => (cur && known.some((e) => e.id === cur && e.available) ? cur : (known.find((e) => e.available)?.id ?? '')));
   };
 

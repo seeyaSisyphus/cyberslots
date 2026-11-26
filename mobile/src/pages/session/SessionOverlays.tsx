@@ -1,8 +1,9 @@
 import { lazy, Suspense, type CSSProperties, type ReactNode, type RefObject } from 'react';
-import { ClipboardList, Target, Zap } from 'lucide-react';
+import { ClipboardList, RefreshCw, Target, Zap } from 'lucide-react';
 import { isPlanReviewSurface } from '@shared/planAnnotation';
 import { collectTurnOutline, MIN_TURNS } from '@shared/turnOutline';
 import { useT } from '../../i18n';
+import type { ClientState } from '../../rpc/client';
 import type {
   EngineInfo,
   PendingApproval,
@@ -21,7 +22,7 @@ import { BrandSpinner } from '../../components/BrandSpinner';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { HostSessionDeleteConfirm } from '../../components/HostSessionDeleteConfirm';
 import CronSheet from '../../components/CronSheet';
-import { EngineSwitchPicker } from '../../components/EnginePicker';
+import { EngineSwitchPicker, hasAvailableKnownEngines } from '../../components/EnginePicker';
 import { ExportSheet } from '../../components/ExportSheet';
 import { LiveScreenOverlay } from '../../components/LiveScreenOverlay';
 import RaceFireSheet from '../../components/RaceFireSheet';
@@ -98,6 +99,9 @@ export interface SessionOverlaysProps {
   setShowEnginePicker: (open: boolean) => void;
   showEnginePicker: boolean;
   engines: EngineInfo[];
+  connState?: ClientState;
+  enginesLoading?: boolean;
+  onRetryLoadEngines?: () => void;
   xagentOpen: boolean;
   onCloseXAgent: () => void;
   xagentSpec?: XAgentDispatchSpec;
@@ -223,6 +227,9 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
     setShowEnginePicker,
     showEnginePicker,
     engines,
+    connState,
+    enginesLoading = false,
+    onRetryLoadEngines,
     xagentOpen,
     onCloseXAgent,
     xagentSpec,
@@ -452,15 +459,31 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
               {isZh ? '当前对话上下文完整保留在新分支中；原会话不受影响。' : 'Current context is carried over to the new branch; original session remains unchanged.'}
             </p>
             <div className="mt-3">
-              <EngineSwitchPicker
-                open={showEnginePicker}
-                engines={engines}
-                currentEngine={session.engine}
-                currentPreset={session.agentPreset}
-                dshPresets={dshPresets}
-                disabled={forkingEngine !== null || engineSwitchPlanning !== null}
-                onSwitch={onRequestEngineSwitch}
-              />
+              {hasAvailableKnownEngines(engines) ? (
+                <EngineSwitchPicker
+                  open={showEnginePicker}
+                  engines={engines}
+                  currentEngine={session.engine}
+                  currentPreset={session.agentPreset}
+                  dshPresets={dshPresets}
+                  disabled={forkingEngine !== null || engineSwitchPlanning !== null}
+                  onSwitch={onRequestEngineSwitch}
+                />
+              ) : enginesLoading || connState === 'connecting' || connState === 'authenticating' ? (
+                <div className="flex items-center justify-center gap-2 rounded-2xl bg-bg-panel px-3 py-3 text-[12px] text-ink-faint">
+                  <BrandSpinner size={13} color="var(--accent)" />
+                  <span>{t('loadingEngines')}</span>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => onRetryLoadEngines?.()}
+                  className="flex w-full items-center justify-center gap-2 rounded-2xl bg-bg-panel px-3 py-3 text-[12px] text-ink-soft transition active:scale-[0.98] active:bg-bg-hover"
+                >
+                  <RefreshCw size={13} className="shrink-0 text-ink-faint" />
+                  <span>{t('noOptions')} · {t('retry')}</span>
+                </button>
+              )}
             </div>
             {(forkingEngine || engineSwitchPlanning) && (
               <p className="mt-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>

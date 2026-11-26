@@ -173,6 +173,7 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
   beforeEach(() => {
     window.location.hash = '#session/main-sess-1';
     useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ engines: [] });
     callMock = vi.spyOn(client, 'call');
     // vitest 4 起 vi.restoreAllMocks() 不再重置 automock 的状态，且对**已是 mock** 的
     // 方法再 spyOn 会返回同一个实例（实测 spy === client.call 为 true）。两者叠加
@@ -186,8 +187,8 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
   afterEach(() => {
     document.body.innerHTML = '';
     vi.restoreAllMocks();
-    // 草稿按会话残留会串到后续用例，测试结束清空。
-    useRemoteStore.setState({ drafts: {}, draftImages: {}, toast: null });
+    // 草稿及引擎清单缓存按会话残留会串到后续用例，测试结束清空。
+    useRemoteStore.setState({ drafts: {}, draftImages: {}, toast: null, engines: [], connState: 'disconnected' });
   });
 
   it('点击「创建分支」时，成功后调用 replaceState 原位覆盖主会话，不压栈', async () => {
@@ -1036,6 +1037,285 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
       { sessionId: 'dsh-sess-1', engineId: 'dsh', handover: { mode: 'full' }, agentPreset: 'ptc' },
       120_000,
     );
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  // ── 引擎清单冷启动 / 断连恢复 / 空白盒防回归 ───────────────────────────────
+
+  /** 在 DOM 中定位当前打开的「切换引擎」弹层节点。 */
+  function findSwitchPopup(host: HTMLElement): HTMLElement {
+    const titleEl = Array.from(host.querySelectorAll('div')).find((el) =>
+      el.textContent?.trim() === '切换引擎（将 fork 新会话）',
+    );
+    expect(titleEl).toBeDefined();
+    return titleEl!.parentElement!.parentElement as HTMLElement;
+  }
+
+  it('引擎清单请求在途时打开切换菜单，显示加载态而非空白边框盒，就绪后自动填充引擎按钮', async () => {
+    seedSession('main-sess-1');
+    useRemoteStore.setState({ connState: 'ready' });
+    const base = callMock.getMockImplementation()!;
+    let resolveEngines: ((v: unknown) => void) | null = null;
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      if (method === 'engine.listAvailable') {
+        return new Promise((resolve) => {
+          resolveEngines = resolve;
+        });
+      }
+      return base(method, params);
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+
+    await reopenPicker(host);
+
+    const popup = findSwitchPopup(host);
+    expect(popup.textContent).toContain('正在获取引擎…');
+    expect(popup.querySelector('.grid')).toBeNull();
+
+    // 在菜单打开期间完成引擎探测返回，应就地显示可用引擎按钮
+    await act(async () => {
+      resolveEngines?.([
+        { id: 'codex', label: 'Codex', available: true },
+        { id: 'kimi', label: 'Kimi', available: true },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(popup.textContent).not.toContain('正在获取引擎…');
+    expect(engineButton(host, 'Kimi')).toBeDefined();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('挂载时连接尚未 ready 导致首轮拉取失败，连接进入 ready 后自动补拉并填充菜单', async () => {
+    seedSession('main-sess-1');
+    useRemoteStore.setState({ connState: 'connecting' });
+    const base = callMock.getMockImplementation()!;
+    let listCalls = 0;
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      if (method === 'engine.listAvailable') {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return Promise.reject(new Error('not connected'));
+        }
+        return Promise.resolve([
+          { id: 'codex', label: 'Codex', available: true },
+          { id: 'kimi', label: 'Kimi', available: true },
+        ]);
+      }
+      return base(method, params);
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(listCalls).toBe(1);
+
+    await act(async () => {
+      useRemoteStore.setState({ connState: 'ready' });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(listCalls).toBe(2);
+
+    await reopenPicker(host);
+    expect(engineButton(host, 'Kimi')).toBeDefined();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('初始拉取遇 4029 失败后，打开菜单显示可点击重试按钮且绝不渲染空白框，点击重试携带 force: true 恢复', async () => {
+    seedSession('main-sess-1');
+    useRemoteStore.setState({ connState: 'ready' });
+    const base = callMock.getMockImplementation()!;
+    const calls: Array<{ params: unknown; timeout?: number }> = [];
+    callMock.mockImplementation((method: string, params?: unknown, timeout?: number) => {
+      if (method === 'engine.listAvailable') {
+        calls.push({ params, timeout });
+        if (calls.length <= 2) {
+          return Promise.reject(new Error('4029 rate limited'));
+        }
+        return Promise.resolve([
+          { id: 'codex', label: 'Codex', available: true },
+          { id: 'kimi', label: 'Kimi', available: true },
+        ]);
+      }
+      return base(method, params);
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 第 1 次挂载探测失败；打开菜单触发第 2 次补拉也失败，此时必须显示重试入口而非空白框
+    await reopenPicker(host);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(calls.length).toBe(2);
+    const popup = findSwitchPopup(host);
+    expect(popup.querySelector('.grid')).toBeNull();
+    const retryBtn = Array.from(popup.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重试'),
+    );
+    expect(retryBtn).toBeDefined();
+    expect(retryBtn!.textContent).toContain('暂无可用选项');
+
+    // 点击重试应强制刷新并带上 30_000 超时
+    await act(async () => {
+      retryBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(calls.length).toBe(3);
+    expect(calls[2]).toEqual({ params: { force: true }, timeout: 30_000 });
+    expect(engineButton(host, 'Kimi')).toBeDefined();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('会话从 starting 完成过渡到 idle 后，自动补拉引擎清单', async () => {
+    seedSession('main-sess-1');
+    useRemoteStore.setState((s) => ({
+      connState: 'ready',
+      sessions: s.sessions.map((item) => ({ ...item, status: 'starting' as const })),
+    }));
+    const base = callMock.getMockImplementation()!;
+    let listCalls = 0;
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      if (method === 'engine.listAvailable') {
+        listCalls += 1;
+        if (listCalls === 1) {
+          return Promise.reject(new Error('startup busy'));
+        }
+        return Promise.resolve([
+          { id: 'codex', label: 'Codex', available: true },
+          { id: 'kimi', label: 'Kimi', available: true },
+        ]);
+      }
+      return base(method, params);
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(listCalls).toBe(1);
+
+    await act(async () => {
+      useRemoteStore.setState((s) => ({
+        sessions: s.sessions.map((item) => ({ ...item, status: 'idle' as const })),
+      }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(listCalls).toBe(2);
+
+    await reopenPicker(host);
+    expect(engineButton(host, 'Kimi')).toBeDefined();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('主进程初始返回全部 available: false 时，打开菜单显示重试且触发 { force: true }，刷新可用后正常渲染', async () => {
+    seedSession('main-sess-1');
+    useRemoteStore.setState({ connState: 'ready' });
+    const base = callMock.getMockImplementation()!;
+    const calls: unknown[] = [];
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      if (method === 'engine.listAvailable') {
+        calls.push(params);
+        if (calls.length <= 2) {
+          return Promise.resolve([
+            { id: 'codex', label: 'Codex', available: false },
+            { id: 'kimi', label: 'Kimi', available: false },
+          ]);
+        }
+        return Promise.resolve([
+          { id: 'codex', label: 'Codex', available: true },
+          { id: 'kimi', label: 'Kimi', available: true },
+        ]);
+      }
+      return base(method, params);
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 打开菜单时因已有全不可用快照，应自动以 { force: true } 强制探测，且在仍全不可用时展示重试而非空网格
+    await reopenPicker(host);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(calls.length).toBe(2);
+    expect(calls[1]).toEqual({ force: true });
+    const popup = findSwitchPopup(host);
+    expect(popup.querySelector('.grid')).toBeNull();
+    const retryBtn = Array.from(popup.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('重试'),
+    );
+    expect(retryBtn).toBeDefined();
+
+    await act(async () => {
+      retryBtn!.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(calls.length).toBe(3);
+    expect(calls[2]).toEqual({ force: true });
+    expect(engineButton(host, 'Kimi')).toBeDefined();
 
     await act(async () => {
       root.unmount();

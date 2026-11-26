@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { translate } from '../../i18n';
 import { useForeground } from '../../hooks/useForeground';
-import type { EngineInfo, RemoteMessage, RemoteQueuedItem, RemoteToolActivitySnapshot } from '../../rpc/protocol';
+import type { RemoteMessage, RemoteQueuedItem, RemoteToolActivitySnapshot } from '../../rpc/protocol';
 import { buildSyncEntityKey } from '@shared/remoteEventContracts';
 import { readRpcSync } from '../../rpc/client';
 import { remoteSyncGate } from '../../store/syncRequestGate';
@@ -71,7 +71,6 @@ export interface UseSessionMessagesParams {
   listLoaded: boolean;
   isZh: boolean;
   refs: SessionSharedRefs;
-  setEngines: Dispatch<SetStateAction<EngineInfo[]>>;
   onSessionSwitchUIReset: () => void;
 }
 
@@ -108,7 +107,6 @@ export function useSessionMessages({
   listLoaded,
   isZh,
   refs,
-  setEngines,
   onSessionSwitchUIReset,
 }: UseSessionMessagesParams): UseSessionMessagesResult {
   const {
@@ -682,10 +680,6 @@ export function useSessionMessages({
         .then((v) => setRuntime(sessionId, v, { expectedPushGen }))
         .catch(() => undefined);
       visitSessionMarkRead(sessionId, refreshSessions);
-      void client
-        .call<EngineInfo[]>('engine.listAvailable', {})
-        .then(setEngines)
-        .catch(() => undefined);
     }
     // 切会话：清空上一会话的乐观气泡（防串台），复位贴底态等待恢复。
     setPending([]);

@@ -44,6 +44,11 @@ export interface EnginePickerProps {
   maxSelected?: number;
 }
 
+/** 是否存在至少一个在册且可用的引擎（与默认 hide 口径同源，防空列表画出空白容器）。 */
+export function hasAvailableKnownEngines(engines: readonly EngineInfo[]): boolean {
+  return engines.some((e) => isKnownEngineId(e.id) && e.available);
+}
+
 /**
  * 引擎分段选择器（含 DSH 模式一体化附翼）：
  * 复合卡片（rounded-2xl bg-bg-panel）+ 上半区引擎网格滑动高亮胶囊 + 下半区 DSH 模式微细线附翼（契约 265）。

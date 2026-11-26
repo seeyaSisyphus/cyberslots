@@ -152,6 +152,8 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   // 引擎目录：桌面侧要探 opencode/dsh 目录并 spawn `omp models --json`，
   // 冷启动实测可达 4–46s（20s 默认值会把设置页的模型/档位选择器砍成空表）。
   'engine.settingsCatalog': 60_000,
+  // 引擎安装/可用性列表冷启动并行探测各 CLI，与设置页/发令页同取 30s 预算。
+  'engine.listAvailable': 30_000,
   'xagent.dispatchReturn': 60_000,
   'xagent.cancel': 30_000,
 };
