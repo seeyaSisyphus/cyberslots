@@ -3490,6 +3490,19 @@
         "mobile/src/components/MobileAntigravitySessionSwitch.tsx",
         "mobile/src/components/SelectSheet.tsx"
       ]
+    },
+    "701": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/SwarmRail.test.tsx",
+        "mobile/src/components/SwarmPill.test.tsx"
+      ],
+      "owner": [
+        "src/shared/swarmRail.ts",
+        "src/shared/i18n/swarm.ts",
+        "src/renderer/src/components/SwarmRail.tsx",
+        "mobile/src/components/SwarmPill.tsx"
+      ]
     }
   }
 }

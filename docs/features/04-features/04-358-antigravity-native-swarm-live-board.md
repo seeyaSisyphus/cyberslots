@@ -72,7 +72,7 @@
 ## 5. 双端 UI（`src/shared/swarmRail.ts` 为唯一真源）
 
 - **共享纯逻辑**：`SwarmMemberView` / `SwarmSnapshot` / `SwarmBoardView` 类型、`swarmRailVisible`、`swarmRailSignature`（关闭签名）、`countSwarmWorkers`、`swarmRailSummary`（运行 / 已停止 / 已完成 / 进度）、`swarmMemberDisplayState` 与 i18n key、降级原因、`isSwarmSnapshot` / `isSwarmBoardView` 形态守卫；两端组件零重复判据。
-- **桌面 `SwarmRail.tsx`**（`Composer` 的 `swarm` 槽位，顺序见 `rails.conformance`）：折叠态一行「Swarm 协作 · N 在跑 / K 已停止 / done/total 完成 / N 条消息」；展开显示协作计划、成员（状态符号 + 角色徽标，守护成员标「守护」）、最近消息；成员 `⤢` 打开执行过程，底部「打开消息板」。
+- **桌面 `SwarmRail.tsx`**（`Composer` 的 `swarm` 槽位，顺序见 `rails.conformance`）：折叠态一行「Swarm · N 在跑 / K 已停止 / done/total 完成」（2026-11-27 起不携带「N 条消息」，无业务成员时落「待命」）；展开显示协作计划、成员（状态符号 + 角色徽标，守护成员标「守护」）、最近消息；成员 `⤢` 打开执行过程，底部「打开消息板」。
 - **消息板大窗**：`SwarmBoardModalHost` 常驻 `Composer` 根部（把弹窗从可收起行条提起，行条 snooze/卸载不会硬切关闭），`DialogFrame` 承载、Markdown 渲染、`#seq` 排序、`omitted` 提示、刷新按钮；打开期间按 3s（仅可见标签页）刷新，看板不在可见条件时自动收起。
 - **成员过程流**：复用 `ExecTranscriptModalHost`（`kind: 'swarm'`）——顶栏模型 / 状态徽标，顶部置顶该成员的任务书（`brief`），下方完整工具 / 思考 / 回复流，运行中轮询、`waiting → working` 复醒继续拉；`undo`、整组清空或成员移出时自动关闭。
 - **手机 `SwarmPill.tsx` + `SwarmPillSheets`**：胶囊显示同一摘要，左滑 snooze（Toast 提示「有新进展会自动出现」）；消息板走 `Sheet`、成员过程走 `SubagentTranscriptSheet`，两者互斥、支持系统返回键；`SwarmPillSheetHost` 随会话切换清理，抽屉打开期间同样 3s 刷新；推送换代（`expectedPushGen`）与 `readAt` 单调校验防止旧快照倒灌。
@@ -94,9 +94,18 @@
 - **回归锚点**：`src/renderer/src/components/SwarmRail.test.tsx` / `mobile/src/components/SwarmPill.test.tsx` 夹具补齐 `goalLine`，断言容器不含 `·`、子节点恰为两个 `DIV`（先加粗标题、后说明）；契约 668。
 - **验证**：定向 3 文件 / **34 例全绿**（`SwarmRail` 6 / `SwarmPill` 5 / `rails.conformance` 23）；4 个改动文件 `oxlint` 0 告警 0 错误；`npm run typecheck` 四段 + 全链静态守卫全过；`scope:check` 通过。按契约 417 **未跑全量**；双端观感**待用户实测**。
 
+### 5.3 标题栏去冗余：主体名收为 `Swarm` + 主行不再报消息数（2026-11-27）
+
+- **现场与判据**：用户附手机端 Swarm 行条截图问「swarm rail 标题栏，把「协作」和几条消息去掉？」。属**呈现层信息密度设计遗漏**（收口，非纯代码 bug）：① 主体名写成「Swarm 协作」，而 `swarmEn` 本来就只写 `Swarm`，同一控件双语不同构；② 主行又把展开区「最近消息」已单独计数的 `postCount` 拼成「N 条消息」，随刷新频繁跳动的量挤占主行；③ 手机端标题徽标还挂着 `max-w-[38%]` 死比例上限，长标题只剩 38% 宽、被压成 `Complete ...`，右侧态势旁反留空档。
+- **改法（双端同源）**：`src/shared/i18n/swarm.ts` —— `swarmRailTitle` 中英统一为 `Swarm`，删 `swarmRailPosts`（中英各一条）。`src/shared/swarmRail.ts` —— `SwarmRailSummaryItem` / `SwarmRailSummaryKey` 删 `posts` 分支，`swarmRailSummary()` 不再收 `postCount`，`running === 0` 时统一回落 `{ kind: 'ready' }`（「待命」/ `Idle`），即使消息板已有记录也不拿消息数充当态势。**`swarmRailVisible` / `swarmRailSignature` 的 `headSeq` / `postCount` 判据原样保留**：展示裁剪不影响 snooze 隐藏语义——新帖上板仍自动重现。`mobile/src/components/SwarmPill.tsx` —— 标题徽标 `min-w-0 max-w-[38%] truncate` → `min-w-0 truncate`（与同级 `TowerPill` 同口径，宽度只受行尾态势占宽约束）。桌面与手机组件本身零改动，跟随共享层自然收敛。
+- **回归锚点**：`src/renderer/src/components/SwarmRail.test.tsx` / `mobile/src/components/SwarmPill.test.tsx` 断言标题恰为 `Swarm`（且不含「协作」）、`[data-swarm-rail-summary="1"]` 不含「条消息」、零业务成员但消息板有记录时恰为「待命」、手机徽标类名含 `min-w-0` + `truncate` 且不含 `max-w-[38%]`；契约 701。
+- **验证**：定向 `npx vitest run` **8 文件 / 101 例全绿**（`swarmRail` 纯逻辑 / `SwarmRail` / `SwarmPill` / `i18nParity` / `i18nEnglishPurity` / `rails.conformance` / `RailAlignment` / `mobileGuard`）；契约 203 可失败性自检：临时回退标题文案、「待命」回落、徽标宽度上限三处实现 → 3 个测试文件共 **8 例精准转红**，恢复即绿；改动文件 `oxlint` 0 警告 0 错误；`npm run typecheck:node|web|tests` 通过（web 含全链静态守卫），`typecheck:mobile` 仅被并行会话在途的 Race 测试 `aborted` 类型报错阻断、本改动文件零错误。按契约 417 **未跑全量**；双端观感**待用户实测**。
+
 ## 6. 行为口诀
 
 **「磁盘只读投影、宿主发事件；一个真源两端口径，专属成员去重但仍保活；结项看板不看单帖，多波次必须复位」**。
+
+**「主行只报主体与态势 —— 展开区已经数过的量不再上主行；标题不吃死比例，富余宽度全给标题」**。
 
 ## 7. 验证
 
@@ -123,7 +132,7 @@
 ## 9. 待用户实测
 
 1. **复现截图会话（冷读）**：桌面端与手机端打开同一条跑过 `/swarm` 的会话。
-   - 期望：输入框上方自动出现「Swarm 协作 · <标题>」行条（无需再输入 `/swarm board`）；显示完成计数与消息条数；已退出的遗留 `working` 成员显示「已停止」而非「运行中」。
+   - 期望：输入框上方自动出现「Swarm · <标题>」行条（无需再输入 `/swarm board`）；右侧只报运行 / 已停止 / 完成进度（或「待命」），不再出现「N 条消息」；已退出的遗留 `working` 成员显示「已停止」而非「运行中」。
 2. **原地展开 + 消息板 + 成员过程下钻**：点行条展开 → 点成员 `⤢` → 点「打开消息板」。
    - 期望：展开区显示协作计划 / 成员（守护标注）/ 最近消息；`⤢` 弹出成员执行过程并以任务书置顶；消息板大窗按 `#seq` 渲染完整 Markdown，支持刷新，`undo` 或成员移出时自动关闭。
 3. **新发起 `/swarm` 实时协作与保活**：发送 `/swarm <多模块任务>`，让 Coordinator 进入 `swarm_wait` 等待超过 10 分钟。
