@@ -72,6 +72,8 @@
 | BP-UI-018 | 装饰弧线横向锚点按槽位中点/比例估，未取图标簇真实圆心，两端整体偏半格 | 2 | ui | 圆心 = `i×S + 图标簇偏移`（左缘 `w-16` ⇒ `i×S+32`）；1px 描边按 `borderWidth/2` 内缩，几何用例逐宽度断言描边中线 | ✅ 契约 665 + 单测锚点（`RaceCircuit.test.tsx`） | 2026-11-24 |
 | BP-ENG-032 | 同 `toolCallId` 的二次 `tool_call` 帧被推成两条，前条永久 `in_progress` 且步数翻倍 | 1 | engine | 按 `toolCallId` 原地 patch、未命中才 push；渲染层同 id 原地合并且不覆写 `toolAt` | ✅ 单测锚点 | 2026-11-24 |
 | BP-UI-019 | 菜单行点击只绑在内层小胶囊上，点行标题 / 图标无响应（Plan / 权限 / 目标 / 塔四行同病） | 1 | ui | 整行容器承载动作 + 内层胶囊 `stopPropagation` 后复用同一回调；行内按钮不得作为唯一入口 | ✅ 单测锚点（`Composer.layout.test.tsx` / `SessionComposerFooter.layout.test.tsx`） | 2026-11-26 |
+| BP-RACE-003 | 异步破坏性窗口（git 回退 / 重排）未代际化 + 未占锁，并发命令二次执行踩盘、旧回调回归覆盖新链 | 2 | race | 异步前同步升 `generation` + 占准备锁，窗口内改角色 / 放行 / 恢复一律拒收，`finally` 按代际释放 | ✅ 单测锚点（`race.journey` J17/J19、`RaceOrchestrator.roleTune`） | 2026-11-26 |
+| BP-RACE-004 | 状态守卫只判单一维度（会话存在 / 阶段），未区分「活跃角色 + 编排器托管在飞」，健康阶段被误打断或死锁无法停止 | 3 | race | 守卫三方对齐 `raceRoleActive` + `isRoleTurnSettling` + `isRaceResumingActive`；被阻断的角色 UI 必须恒 `canStop` | ✅ 单测锚点（`RaceOrchestrator.{roleTune,preJudge}`、`RaceManager.settlingStatus`） | 2026-11-26 |
 
 ## 归档
 

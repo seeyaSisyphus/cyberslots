@@ -3378,6 +3378,34 @@
         "src/main/remote/laneStreamTracker.ts",
         "src/main/remote/remoteProjectionHelpers.ts"
       ]
+    },
+    "693": {
+      "kind": "invariant",
+      "verify": [
+        "test/parity/raceSpecParity.test.ts",
+        "src/main/race/RaceManager.commandGate.test.ts"
+      ],
+      "owner": [
+        "src/shared/raceSpec.ts",
+        "src/main/app/raceControl.ts",
+        "src/main/ipc/race.ipc.ts",
+        "src/main/remote/rpcRaceHandlers.ts",
+        "src/shared/ipc.ts"
+      ]
+    },
+    "694": {
+      "kind": "invariant",
+      "verify": [
+        "test/scenario/race.journey.test.ts",
+        "src/shared/raceM3Ui.test.ts",
+        "src/main/race/RaceOrchestrator.roleTune.test.ts"
+      ],
+      "owner": [
+        "src/main/race/raceReopenSupport.ts",
+        "src/shared/raceM3Ui.ts",
+        "src/shared/raceSelect.ts",
+        "src/main/race/RaceManager.ts"
+      ]
     }
   }
 }

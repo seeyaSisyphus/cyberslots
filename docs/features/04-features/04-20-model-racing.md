@@ -1207,4 +1207,75 @@
 - **改法** —— 新增 `race.subscribeLane` / `race.unsubscribeLane`（`laneStreamTracker` 账本，单连接 8 条 LRU）按连接**单播**该角色的 `session.stream` / `session.thinking` / `session.taskProgress` / `session.invalidate` / `session.turnEnded`，**不放宽可见面、不进全局回放环**；订阅与 `session.getMessagesTail` / `race.messages` 均回带中途基线（16ms 合批先冲刷、`forkSeedCount` 切片、哨兵跳过）；手机端 `RaceLaneSheet` 接入共享 `useLiveStreamMessages`（`streamBuffer` offset 单调合并 + `useDripText` 打字机），订阅生效后兜底轮询降为 8s（老桌面 `-32601` 回 2s），非活跃泳道停订停轮询并在终态补拉一次。
 - **锚点与待实测** —— `src/main/remote/remoteService.raceLaneStream.test.ts`（未订阅零推送 · 仅单播订阅连接 · 基线 + 精确 offset · 断连重连 · 同 id 工具刷新不切思考段）、`src/main/remote/laneStreamTracker.test.ts`、`mobile/src/components/RaceLaneSheet.test.tsx`（订阅即打字机 · 思考增量平滑 · 老桌面降级 2s 且隐藏期暂停）；**待用户实测**：赛马进行中打开抽屉正文与思考应连续逐字流出、中途重开续流、思考收笔即收尾、已冲线 / 已停止泳道重开不闪旧流。
 
+## 赛马缺失功能补全 M1–M3：边界止血 · 双端对等 · 未交付续命 / 换人回滚 / 宿主写锁 / 历史重赛（2026-11-26 追加，契约 693 / 694）
+
+**用户诉求（同一回合内逐步拍板）**：先问「分析最近赛马模块的提交，一部分是修复 bug，感觉更大一部分是需求设计时没考虑好细节？该如何提升架构与门禁，如何把还没设计的部分先设计好」→ 逐条商量缺失功能细节 → 出交互与界面方案 → 三轮裁决（① 破坏性动作**二次原地确认**；② 介入坞三档 + 桌面文档附件可做；③ 未交付续命改用**轮内步进器**；**4 选 A**：同宿主并发走方案 A；**赛马先不做删除**，rail 已有隐藏能力）→ 「全部实施」。
+
+### ① 判据：功能设计遗漏 / 能力留白（非纯代码 bug）
+
+赛马主链（规划 → 交叉反驳 → 裁判融合 → 执行 → 独立审计 → 修复回环）早已跑通，但设计里的三段完全没落地：**M1 安全与边界**（`designate` 遇选手被剔除、运行中删宿主会话、破坏性动作确认节奏双端不一致、终态角色「未上场也冲线」）、**M2 双端剪刀差**（介入坞缺「打断重做」与桌面文档附件、手机看不到背景摘录与工作中反悔策略、桌面「调整角色」缺单角色聚焦、手机中断横幅没有「继续」）、**M3 四项产品能力**（未交付续命、换执行者双策略、宿主并发锁与同工作区写保护、本会话历史切换与一键复用重赛）。另外 `RaceCommandType` / 初审模式 / 产物种类 / 按钮顺序长期由 IPC、RPC、双端能力位各写一份 —— 属「同一份规格多处手抄」，是本模块反复出漂移 bug 的结构性根因。
+
+实施过程中另有 12 轮独立只读对抗复审，共修掉 2 项 P0（角色预配置误杀主链、异步回退锁可被绕过）与多轮 P1（`runJudging` 预热窗代际漏判、`repairing` 换执行者跳过新执行者、`error.set` 漏登代际守卫、`busyStageSession` 未按活跃角色收窄导致死锁 / 重复 `resume` 打停健康阶段、手机端修订转圈死锁等）—— 这些属**纯实现缺陷**，按规则进 [bug-patterns](../bug-patterns/index.md)（BP-RACE-003 / BP-RACE-004），不在此处重复叙述。
+
+### ② 规格单一真源与门禁（新建 `src/shared/raceSpec.ts`）
+
+一张表当唯一真源：`RACE_COMMAND_SPECS`（命令类别 / 破坏性级别 / 双端确认模式 / 能力位）、`RACE_DESTRUCTIVE_CONFIRM_SPECS`、`RACE_PRE_JUDGE_MODE_SPECS`（`preJudgeModeHasRole` / `preJudgeModeAutoFinalizes`）、`RACE_ARTIFACT_SPECS` + `RACE_ARTIFACT_KIND_ORDER`、`RACE_ACTION_ORDER`（契约 687 三段序的机器可读版）；`RACE_CONFIRM_ARMED_TIMEOUT_MS = 3000` 统一武装节奏。
+
+**G-RACE-1（新建 `test/parity/raceSpecParity.test.ts`）** 穷举对齐：AST 解析 `RaceCommandType` / `RacePreJudgeMode` / `RemoteRaceArtifactKind` ↔ 规格表 ↔ `IPC` + preload ↔ `RaceControlAppService` 方法（含 `assertCommandAllowed` 与 aborted 终态拒收）↔ `race.ipc.ts` 通道注册 ↔ `rpcRaceRoutes.ts` 路由与 `rpcRaceHandlers.ts` 实现 ↔ `resolveRaceSurfaceActions` 双端能力位与确认档；`RACE_ARTIFACT_SPECS` ↔ `RACE_ARTIFACT_KINDS` ↔ `readRaceArtifactBody`。
+
+**G-RACE-2（`scripts/check-reuse.mjs` R8 扩展）**：禁 `src/main/remote/**` 直调 `buildRaceViewModel`（必须走 `RaceManager.remoteViewModel()`）、禁 UI 直调 `chatStore.cancelSession` 停角色、禁 UI 散写 `preJudgeMode` 字面判断。
+
+**G-RACE-3/4**：`src/main/race/raceReducer.property.test.ts` 与 `src/shared/raceReducer.test.ts` 覆盖 No-Dead-End（任意非终态至少 1 个推进 / 恢复出口）、Mode-Role 隔离、Eliminated-Strategy 互斥、Review 全写禁令；`test/scenario/race.journey.test.ts` 扩到 J5–J19（`designate`+剔除、初审失败调参、`reopen` 续修、换人回滚、同宿主写期锁与并发写刹车、删宿主级联、远程逐帧零闪停、审前中断换执行者、并发 `resume` 互斥）。
+
+### ③ M1 边界与安全
+
+- **破坏性动作统一 3s 原地二段确认（新建 `src/shared-ui/hooks/useArmedConfirm.ts`）** —— 3s 武装、换目标复位、在途复位、键盘可达；桌面「中止整场 / 人工放行 / 重跑规划 / 单角色停止」与手机「重跑规划」由弹窗对齐为原地确认。确认策略档位来自 `raceCommandConfirmMode` 单一真源，双端不再各自判断。
+- **单角色停止收口 `IPC.raceStopRole`** —— 桌面泳道头 / 角色卡（选手 / 裁判 / 执行 / 审计 / 初审）全部改调 `raceStore.stopRole(role)`，废弃直调 `chatStore.cancelSession(sid)`；`RaceLane` / `RaceView` 的本地 2000ms `graceBusy` 遮罩删除（由主进程 `settling` 投影接管，契约 689）。
+- **`designate` 遇剔除闭环** —— 剔除的正是被指定选手时，原子清 `designateStrategy`、`preJudgeMode` 降为 `off`、记 `designateFallbackReason: 'eliminated'`；裁判选策略卡顶部出单行中性提示「赛前指定的选手 C 已被剔除，请手动选择采纳策略」；`parsePreJudgeRecommendation` 硬校验推荐策略必须在**在场未剔除**选手集合内（2 人赛却回 `adoptC` 一类幻觉一律判解析失败 → `preJudge.fallback` 走人工）；剔除按钮在被指定选手上时武装提示改为「确认剔除？将转为人工选策略」。
+- **运行中删宿主会话的级联闸门** —— `src/shared/raceSelect.ts` 的 `summarizeHostRacesForDelete` 按 `active`（进行中）/ `interrupted`（已停摆、含 `stage !== 'done'` 的打断态）分组；双端 `hostRaceDeleteWarn.ts`（桌面 / 手机各一份薄封装，同一判据）生成警示文案；手机新建 `mobile/src/components/HostSessionDeleteConfirm.tsx` 二次确认「中止并删除」；主进程 `RaceManager.onSessionDeleted` 兜底：名下未 `done` 的赛马立即 `cancel` 收敛 `aborted`（杜绝孤儿赛马后台烧 token 或继续改工作区）。
+- **终态角色三态** —— `done` 不再一律判「已冲线」：`finished`（本阶段有产物）/ `stopped`（建过会话但未交卷 = 已中止）/ `skipped`（从未建会话 = 未执行，卡片置灰且点击不开空抽屉）；判据单点落在 `src/shared/raceRoleState.ts` 的 `resolveTerminalRoleState`，经 `buildRaceRoleViewModelFields.terminalRoleState` 双端消费，文案桌面 `raceTerminalStopped` / `raceTerminalSkipped`、手机 `raceRoleTerminalStopped` / `raceRoleTerminalSkipped`（`RaceLane` 对 `skipped` 额外降透明度并禁用放大）。
+
+### ④ M2 双端对等
+
+- **介入坞三档（`src/shared-ui/hooks/useRaceInterventionController.ts`）** —— 原生 steer 引擎三档 `⚡ 立即插话 | ↳ 本轮后 | ⏹ 打断重做`，非 steer 引擎两档（默认 `after_turn`）；`steerNative` 变更自动裁剪到合法档；手机短词 `插话 / 本轮后 / 打断` 防 360px 折行，打断档描边切 `warn`、发送钮文案改「打断并发送」；`interrupt` 档覆盖全 8 引擎（下沉编排器，非引擎能力）。
+- **桌面介入坞文档附件** —— 补 `<Paperclip>` 文档按钮（复用 `useAttachmentDraftPipeline`），`race.ipc.ts` 改调 `apps.raceControl.steerRole` 并放开文档路径校验，与手机 `rpcRaceHandlers.raceSteer` 同一条主进程通道。
+- **背景摘录回看** —— `RACE_ARTIFACT_KINDS` 新增 `'contextSeed'`（按需 `race.artifact` 拉全文），轻投影只发 `hasContextSeed` + `contextSeedCount`；手机产物区首行胶囊「背景摘录（N 条）」点开用既有 `RaceArtifactSheet` 只读查看。
+- **手机工作中反悔策略** —— `canRevokeAdopt` 且裁判正在出方案时，`RaceDecisionCard` 出单行轻底工作条「已选策略：以 A 为准 · 重选策略」（绝不复播流式输出，严守契约 73）。
+- **桌面单角色聚焦** —— `raceStore.openTune(focusRole)` 透传到 `RoleTuneDialog`（复用 `resolveTuneDialogRoles(race, overall, focusRole)`）：泳道头 / 审计卡头 ⚙ 只出该角色行；横幅与裁判台底栏出本环节全部可调角色；顶栏总控出全角色 + 环节归属徽标。
+- **手机中断横幅补「继续」** —— `showHalted` 与 `showTuneStage` 解耦（只要停摆即展示），右侧并列「调整角色」（按 `showTuneStage` 显隐）与金色主按钮「继续」（`Play`，直调 `resumeRace`）。
+
+### ⑤ M3-1 未交付续命（`reopen`）+ 修复轮次上限
+
+- **状态机**：新增 `reopen` 命令，准入门 = `stage === 'done'` 且 `raceOutcome() === 'undelivered'`；`aborted` / `delivered` / `overridden` 仍是硬终态。
+- **协议**：`RaceReopenOptions{ addRounds ∈ 1..10, builderConfig?, revertBuilderChanges? }` → 原子 `maxRepairRounds += addRounds`、清 `outcome` / `delivered`、写 `repairHistory` 台账、宿主结果卡切进行态、回 `repairing` 续跑（`applyRaceReopen`，`src/main/race/raceReopenSupport.ts`）。
+- **界面**：桌面完成页审计卡操作栏「`[ − N + ]` 步进 + `↻ 追加 N 轮继续修复`（主）+ `⚙ 换执行者续修`（次）+ `人工放行`」，手机终态未交付区首行「紧凑步进器 + 金色主按钮」、次行无边框幽灵双按钮（`ReopenRoundStepper` / `ReopenActionBar` / `MobileReopenRoundStepper`）。步进默认 2 轮、范围 1–10、主按钮文案实时随动（零弹窗）。
+- **配置**：`AppSettings.race.defaultMaxRepairRounds`（4 档 `2 / 3 / 5 / 8`，默认 5，`sanitizeRaceMaxRepairRounds` 兜底）；桌面 `SettingsRace` 与手机 `RaceSettingsPanel` 新增「执行与审计」分组 1 行；发令面板给轻量幽灵触发器「修复上限：N 轮 ▾」就地切换，并补齐手机 `RaceFireSheet` 的初审四档顺序（`off → suggest → designate → auto`）与 `suggest`/`auto` 下的初审角色行。
+
+### ⑥ M3-2 换执行者「保留交接 vs 干净回滚重做」
+
+- **摘要与回退**：`RaceBuilderChangeSummary{ fileCount, canRollback, unavailableReason }` + `sessionTouchedSummary`（零 git spawn 的同步汇总）与 `revertBuilderSessions`（按 `builderSessions` 逆序 `revert`，自动拍 `lastUndoSafety` 反悔快照，只撤回前任执行者动过的文件、不碰用户手改）；冲突 / 影子 git 拒用时回滚选项置灰并如实说明原因；多任回退中途遇冲突按 `safetyHash` 复原已改写文件与台账，不留半回退脏盘。
+- **出现条件（平时 100% 隐藏）**：改的是 `builder` + 处于 `building` / `repairing`（或未交付续修）+ 真的换了引擎或模型（只改思考档不出现）+ 盘上有前任改动；判据 `resolveBuilderSwapRollbackState`（`src/shared/raceM3Ui.ts`），并允许「会话已摘除但改动仍在盘」时用**同一**新执行者直接重试回退（不逼换第三个模型）。
+- **干净重做的提示词语义**：回退成功后清 `builderHandoff` 并按干净 `builderPrompt(finalPlan)` 重做（`cleanRedo`），与「纯 `userNotes` 补充指令」解耦 —— 不再向空白基线注入「保留前任已正确落实的改动」；手机端 `(N 文件)` 轻标原地展开清单（≤6 条 + 「等共 N 个文件」）。
+
+### ⑦ M3-3 宿主并发锁（方案 A）+ 同工作区写保护 + 赛中切托管
+
+- **同宿主硬门禁**：`RaceManager.create` 拒绝同一 `parentSessionId` 下第二场未终结赛马（`race_host_active_conflict`），前端 `RaceToggle` / `+` 菜单在有未终结场次时首项直接变「进入当前赛马」。
+- **宿主输入框按阶段智能锁**：`planning` / `rebuttal` / `judging` 与停摆态放行；`building` / `repairing` / `auditing` 锁发送，顶条文案说明「赛马执行与审计中，已暂停主对话提问」，右侧给「→ 向执行者 / 审计员补充指令」直达与「临时解锁」（按 `raceHostLockKey(raceId, stage)` 记本阶段一次性放行，切阶段或完结自动复位）；判据 `resolveEffectiveHostRaceLock` + `raceM3Ui.partitionHostRaces`，双端同一份；误发时 Toast 提示「赛马写盘中，已暂停宿主发送」。
+- **跨对话同 `cwd` 两道闸**：发令面板目录行下柔和琥珀提示「同工作区另有 N 场未完成赛马：规划与裁判只读可并发，进入写盘执行或续修时会自动确认」（只比对**去路径化**的 `cwdGroupId` 指纹 —— `raceCwdGroupId` 64-bit 双哈希 + Windows 全路径小写归一，远程投影零明文路径）；进入写盘（`judging → building` / `reopen → repairing`）时同目录他场正在 `building`/`repairing`/`auditing`：人工点击走轻量确认条（推荐「等对方完成再定稿」），`auto` / `designate` 自动刹车停在待定稿并落横幅说明（错误码 `race_cwd_write_conflict`，显式放行走 `forceConcurrentWrite`）。
+- **赛中切决策托管模式**：收进顶栏「整场总控」角色列表下方折叠区（`MidRacePreJudgeBar` / `MobileMidRacePreJudgeBar`），仅在 `planning` / `rebuttal` / `judging && !adopt` 出现；切 `suggest` / `auto` 时把 `preJudgeConfig` **随 `setPreJudgeMode` 原子落库再起跑**（不再前置 `updateRole('preJudge')` 撞 `raceCommandAllowed` → 手机 4009 / 桌面静默丢配置），切 `designate` 校验目标选手在场，切 `off` 时先让在飞初审 superseded 再回人工。
+
+### ⑧ M3-4 历史切换与一键复用重赛
+
+- **宿主对话内历史入口**（桌面 `ComposerRaceHistoryMenu` / 手机 `MobileRaceMenuRows`）：有未终结场次时首项变「进入当前赛马」；历史行带四态结果标签（`已交付 / 人工放行 / 未交付 / 已中止`，`resolveRaceHistoryOutcomeKey` 单源）；`[↻]` 一键复用阵容重赛仅在本对话无未终结场次时出现。
+- **终态入口**：桌面 `RaceView` 顶栏在 `stage === 'done'` 且本对话无其他未终结赛马时给「复用配置重赛」；手机 `RacePage` 统计卡底部居中幽灵按钮。
+- **克隆预填（`buildRaceCloneSource`）**：角色引擎 / 模型 / 思考档 / `agentPreset`、启用选手 C、`preJudgeMode` / `designateStrategy`（含指定选手附言 `designateComment`）/ `maxRepairRounds` 全预填；**任务描述默认留空**，输入框下方给「填入上次任务文案」胶囊；按 `availableDesignateStrategies` 过滤已剔除选手的策略。
+
+### 验证与待用户实测
+
+- `npm run typecheck`（node / web 含全链静态门禁 / mobile / tests 四段）exit 0；`arch-budget-guard`（新增越界 0）、`check-deps`（0 环）、`lint`、`verify:artifacts` 与 20 项静态门禁全绿；`npx electron-vite build` 与 `npm run build:mobile` 通过。
+- 赛马定向集 **114 文件 / 1430 例全绿**（新增 `test/parity/raceSpecParity.test.ts`（G-RACE-1 六组穷举）、`src/shared/raceM3Ui.test.ts`、`src/shared/raceReducer.test.ts`、`src/main/race/raceJudgingSupport` 覆盖用例、`RaceOrchestrator.{preJudge,roleTune,repairLedger,rerunJudge,dropSession}`、`RoleTurnRunner`、`RaceManager.{settlingStatus,commandGate,context}`、`RaceRepository`、双端 `RaceM3Controls` / `RoleTuneDialog` / `RaceTuneSheet` / `RaceDecisionCard` / `RaceAuditCard` / `RaceLaneSheet` / `ComposerHostLock`、`test/raceStopRoleIpc.test.ts`、`src/main/engine/session/sessionChangeUndo.test.ts`、`race.journey` J5–J19）。按契约 417 **未跑全量**。
+- **待用户实测**：① 未交付终态「追加 N 轮 / 换执行者续修」全链（含干净回退、冲突恢复、同模型重试回退）；② 赛中把初审从「关闭」切「全自动」并同时改初审模型，双端无报错且按新配置起跑；③ 宿主写盘期输入框锁定与「补充指令 / 临时解锁」，同工作区他场在跑时的发令提示与定稿确认；④ 本会话历史切换与一键复用重赛（任务框留空 + 一键填上次文案）；⑤ 手机端整链（介入坞三档、背景摘录回看、工作中重选策略、中断横幅「继续」）。
+
+**行为口诀**：**「一份规格喂双端：命令、模式、产物、按钮序只许从 `raceSpec` 读；破坏性动作一律原地 3 秒武装；未交付才能续命 —— 续命要么干净重做、要么结构化交接，绝不带着半成品假装重来」**。
+
 > [← 返回总览](../index.md)
