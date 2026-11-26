@@ -660,10 +660,8 @@ export function SettingsComposer({ settings, commit }: PaneProps): JSX.Element {
             </p>
           )}
         </div>
-      </SettingGroup>
 
-      {platform === 'mobile' && (
-        <SettingGroup>
+        {platform === 'mobile' && (
           <SettingRow
             label={t('composerSettingsMobileShortcuts')}
             hint={t('composerSettingsMobileShortcutsHint')}
@@ -674,8 +672,8 @@ export function SettingsComposer({ settings, commit }: PaneProps): JSX.Element {
               ariaLabel={t('composerSettingsMobileShortcuts')}
             />
           </SettingRow>
-        </SettingGroup>
-      )}
+        )}
+      </SettingGroup>
     </div>
   );
 }

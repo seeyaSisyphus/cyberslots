@@ -278,13 +278,12 @@ export function ComposerLayoutSettings({
         </button>
       </div>
 
-      {/* 所见即所得舞台：展开的手机端 + 菜单 + 锚定在底部的模拟输入框 */}
+      {/* 所见即所得舞台：展开的手机端 + 菜单 + 与开关同卡的模拟输入框 */}
       <div
-        style={{ maxWidth: MOBILE_PREVIEW_CARD_WIDTH }}
-        className="mx-auto w-full space-y-2.5 pt-1"
+        className="w-full space-y-2.5 pt-1"
         data-composer-preview="mobile"
       >
-        <div className="flex items-center justify-between px-1 text-[11px] text-ink-faint">
+        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 px-1 text-[11px] text-ink-faint">
           <span>{t('composerSettingsPreviewMobileLabel', { width: MOBILE_PREVIEW_CARD_WIDTH })}</span>
           <span>{voiceEnabled ? t('composerSettingsVoiceStatusOn') : t('composerSettingsVoiceStatusOff')}</span>
         </div>
@@ -408,61 +407,63 @@ export function ComposerLayoutSettings({
           })}
         </div>
 
-        {/* 2) 底部锚定模拟手机输入框 */}
-        <div className="rounded-2xl bg-bg-panel/85 px-3 py-2.5 shadow-sm">
-          <div className="pb-2 text-[12px] text-ink-faint/80">
-            {t('composerSettingsPlaceholderSample')}
-          </div>
-          <div className="flex items-center gap-1.5 border-t border-[color-mix(in_srgb,var(--line)_35%,transparent)] pt-2">
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-bg-input text-[10.5px] font-semibold text-ink-soft">
-              K
-            </span>
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
-              <Plus size={14} />
-            </span>
-            {mobileShortcuts && (
-              <span
-                data-composer-preview-shortcuts="on"
-                className="inline-flex items-center gap-1 rounded-full bg-accent-soft/65 px-2 py-0.5 text-[10.5px] font-medium text-accent"
-              >
-                {MOBILE_ACTIVE_SHORTCUT_ACTIONS.map((action) => (
-                  <ActionGlyph key={action} action={action} size={11} className="shrink-0 text-accent" />
-                ))}
+        {/* 2) 底部锚定模拟手机输入框 + 激活快捷图标开关（一体化同卡） */}
+        <div
+          data-composer-preview-composer="1"
+          className="divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)] overflow-hidden rounded-2xl bg-bg-panel/85 shadow-sm"
+        >
+          <div className="px-4 py-3">
+            <div className="pb-2 text-[12px] text-ink-faint/80">
+              {t('composerSettingsPlaceholderSample')}
+            </div>
+            <div className="flex items-center gap-1.5 border-t border-[color-mix(in_srgb,var(--line)_35%,transparent)] pt-2">
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-bg-input text-[10.5px] font-semibold text-ink-soft">
+                K
               </span>
-            )}
-            <div className="min-w-0 flex-1" />
-            <span className="rounded-full bg-bg-input px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
-              Sonnet
-            </span>
-            <span className="h-3.5 w-3.5 shrink-0 rounded-full border-2 border-ink-faint/40" />
-            {voiceEnabled && (
-              <span
-                data-composer-preview-voice="on"
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-soft"
-              >
-                <Mic size={13.5} />
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent-soft text-accent">
+                <Plus size={14} />
               </span>
-            )}
-            <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-white">
-              <ArrowUp size={13} />
-            </span>
+              {mobileShortcuts && (
+                <span
+                  data-composer-preview-shortcuts="on"
+                  className="inline-flex items-center gap-1 rounded-full bg-accent-soft/65 px-2 py-0.5 text-[10.5px] font-medium text-accent"
+                >
+                  {MOBILE_ACTIVE_SHORTCUT_ACTIONS.map((action) => (
+                    <ActionGlyph key={action} action={action} size={11} className="shrink-0 text-accent" />
+                  ))}
+                </span>
+              )}
+              <div className="min-w-0 flex-1" />
+              <span className="rounded-full bg-bg-input px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
+                Sonnet
+              </span>
+              <span className="h-3.5 w-3.5 shrink-0 rounded-full border-2 border-ink-faint/40" />
+              {voiceEnabled && (
+                <span
+                  data-composer-preview-voice="on"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-soft"
+                >
+                  <Mic size={13.5} />
+                </span>
+              )}
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-white">
+                <ArrowUp size={13} />
+              </span>
+            </div>
           </div>
+
+          <SettingRow
+            label={t('composerSettingsMobileShortcuts')}
+            subtitle={t('composerSettingsMobileShortcutsHint')}
+          >
+            <Toggle
+              checked={mobileShortcuts}
+              onChange={(next) => writeLayout({ mobileActiveShortcuts: next })}
+              ariaLabel={t('composerSettingsMobileShortcuts')}
+            />
+          </SettingRow>
         </div>
       </div>
-
-      {/* 手机端激活快捷入口开关 */}
-      <SettingGroup>
-        <SettingRow
-          label={t('composerSettingsMobileShortcuts')}
-          hint={t('composerSettingsMobileShortcutsHint')}
-        >
-          <Toggle
-            checked={mobileShortcuts}
-            onChange={(next) => writeLayout({ mobileActiveShortcuts: next })}
-            ariaLabel={t('composerSettingsMobileShortcuts')}
-          />
-        </SettingRow>
-      </SettingGroup>
     </Section>
   );
 }

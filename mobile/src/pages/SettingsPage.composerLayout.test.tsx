@@ -224,15 +224,22 @@ describe('SettingsPage · 通用内联 Option B WYSIWYG 功能区设置', () => 
     });
   });
 
-  it('激活快捷图标开关写入 mobileActiveShortcuts，语音关闭时预览隐藏麦克风', async () => {
+  it('激活快捷图标开关与模拟输入框同卡并显式展示副标说明，语音关闭时预览隐藏麦克风', async () => {
     const layout: ComposerLayout = { mobile: { placements: { expand: 'menu' } }, mobileActiveShortcuts: false };
     const host = await renderPage(baseSettings(layout, false));
 
+    const previewStage = host.querySelector<HTMLElement>('[data-composer-preview="mobile"]')!;
+    const previewComposerCard = host.querySelector<HTMLElement>('[data-composer-preview-composer="1"]')!;
+    expect(previewStage.style.maxWidth).toBe('');
+    expect(previewStage.contains(previewComposerCard)).toBe(true);
     expect(host.querySelector('[data-composer-preview-voice="on"]')).toBeNull();
+
     const labelEl = Array.from(host.querySelectorAll('div')).find(
       (d) => d.children.length === 0 && (d.textContent ?? '').trim() === '激活模式显示快捷图标',
     )!;
     const toggle = labelEl.closest<HTMLElement>('div.flex.flex-wrap')!.querySelector<HTMLButtonElement>('button[aria-pressed]')!;
+    expect(previewComposerCard.contains(toggle)).toBe(true);
+    expect(previewComposerCard.textContent).toContain('开启后，计划、目标、Swarm、Tower、赛马与跨引擎子代理在激活时额外出现在输入框内');
     expect(toggle.getAttribute('aria-pressed')).toBe('false');
     await act(async () => {
       toggle.click();

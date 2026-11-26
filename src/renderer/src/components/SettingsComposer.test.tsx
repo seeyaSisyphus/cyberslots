@@ -239,9 +239,13 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
     expect(onContainer.querySelectorAll('[data-composer-preview-shortcuts="on"] svg')).toHaveLength(6);
     expect(onContainer.textContent).not.toContain('常用尺寸可完整放下当前输入框内联按钮');
 
+    const groups = onContainer.querySelectorAll('[data-settings-group]');
+    expect(groups).toHaveLength(1);
     const toggle = rowByText(onContainer, '激活模式显示快捷图标').querySelector<HTMLButtonElement>(
       'button[aria-label="激活模式显示快捷图标"]',
     )!;
+    expect(groups[0]!.contains(onContainer.querySelector('[data-composer-preview="mobile"]'))).toBe(true);
+    expect(groups[0]!.contains(toggle)).toBe(true);
     act(() => toggle.click());
     expect(commit).toHaveBeenCalledWith({ composerLayout: { mobileActiveShortcuts: false } });
   });
