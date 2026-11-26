@@ -3453,6 +3453,17 @@
         "mobile/src/components/UserMessageFlagBadge.tsx",
         "mobile/src/components/MessageBubble.tsx"
       ]
+    },
+    "698": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/DotMenu.test.tsx",
+        "src/renderer/src/components/PopoverSurface.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/DotMenu.tsx",
+        "src/renderer/src/components/PopoverSurface.tsx"
+      ]
     }
   }
 }

@@ -273,4 +273,24 @@ return (
 
 **验证**：定向 `npx vitest run src/renderer/src/components/WebBrowserPanel.airspace.test.tsx src/renderer/src/components/AirspaceMigration.test.tsx src/renderer/src/components/OverlaySurface.test.tsx src/renderer/src/components/PopoverSurface.test.tsx` → **4 文件 / 40 例全绿**；`typecheck:node` / `typecheck:web` / `typecheck:tests` 通过；当时完整 `npm run typecheck` 被共享工作树中任务外的 `src/shared/engineCapabilities.ts` `turnEnvelope` 缺项阻断，该缺项已于 2026-11-10 补齐；按契约 417 **未跑全量**。**待用户实测**：打开内置网页 → 触发覆盖网页的浮层或相交下拉 → 背景中央出现说明；关闭浮层后说明消失、网页恢复。
 
+## 后续补充：DotMenu 迁入 PopoverSurface 与菜单项图标防挤压（2026-11-26）
+
+**背景**：用户附桌面截图问「管理工作区的图标怎么没了」—— 会话标题右侧 `⋯` 菜单里「管理本会话工作区…」左侧的三层叠 `Layers` 图标只剩一颗灰白小点（切 English 后 `Manage conversation workspace…` / `Add project to this conversation…` 同样）。
+
+**判据：功能设计遗漏与收口**：
+
+- **菜单项只按中文短文案规划**：图标 13×13 直接放进 `flex items-center gap-2 whitespace-nowrap`，既没给图标 `shrink-0`、也没给文案留收缩位；无 `footer` 时外框上限沿用 `max-w-64`（256px），减边框与 `p-1.5` 后行内可用宽仅约 222px，英文长项单行宽必然超出 —— flex 里唯一可收缩的就是图标，实测 `<svg>` 宽度从 13px 被压到 3.92px，`preserveAspectRatio="xMidYMid meet"` 再把图形等比缩到 2~4px 见方。
+- **`DotMenu` 是最后一个没迁的锚定菜单**：契约 445 已要求锚定菜单统一走 `PopoverSurface`，而它仍自写 `createPortal` + `dropStyle`：只夹 `left` 不夹 `right`（右对齐长菜单在窄视口向左越出边界），也没有可用高输出（长菜单只能吃 `70vh` 死值）。
+
+**落地实现**：
+
+- **菜单项布局（`src/renderer/src/components/DotMenu.tsx`）**：图标槽包 `<span className="flex shrink-0 items-center justify-center">`（二次确认态的 `<Check>` 同槽），文案包 `<span className="min-w-0 flex-1 truncate">`；外框宽 `max-w-[min(18rem,calc(100vw-16px))]`、高 `max-h-[min(70vh,var(--popover-avail-h,70vh))]`，补 `overscroll-contain scroll-quiet`。
+- **定位底座迁移（`DotMenu.tsx` → `PopoverSurface.tsx`）**：`align` 映射 `bottom-start` / `bottom-end`，`fitViewport` 开启，`z-20` 与 `backdropZ z-10` 原位透传、`source="dotMenu"`，`useMenuAnimation().leaving` 继续驱 pop 动效，Esc 仍由 `DotMenu` 自己的 handler 负责。
+- **原语侧补齐（`PopoverSurface.tsx`）**：`fitViewport` 新增 `right` 的对称视口夹紧（与 `left` 同一公式），并下发 `--popover-avail-h`（`vh - 8 - bottom|top`）；`samePosition` 纳入该变量防抖。
+- **airspace 债务**：`scripts/airspace-baseline.json` 净移除 `DotMenu.tsx` 两条历史裸 portal 豁免（252 个 tsx 扫描面：基线 9 条 / 当前 10 处、签名新增 0、失效 0）；研发规则新增契约 698（`docs/agents/ui.md`）。
+
+**回归锚点**：`src/renderer/src/components/DotMenu.test.tsx`（新增 2 例：长英文项的 `shrink-0` 图标槽 / `min-w-0 flex-1 truncate` 文案 / 外框上限与 `scroll-quiet`、二次确认 + Esc + footer 回调）、`src/renderer/src/components/PopoverSurface.test.tsx`（「`bottom-end` 超宽出左缘时夹紧 `right` 并写 `--popover-avail-h`」）、`src/renderer/src/styles/titlebarDragRegion.test.ts`（由「DotMenu 含 `document.body`」改为「DotMenu 走 `PopoverSurface` + 原语 portal」）。
+
+**验证**：定向 `npx vitest run` **6 文件 / 34 例全绿**（另含 `ChatView.exportToast` / `Sidebar.workspaceMenu` / `Sidebar.narrow`）；`npm run typecheck` 四段（node / web 含全链静态门禁 / mobile / tests）exit 0，`airspace-guard --selftest` 15 项通过、`airspace-guard` 基线棘轮 OK；离屏 Chromium 按修复后类名实测菜单宽 265.08px，两处长英文项图标均 13×13、文案 `truncated: false`。按契约 417 **未跑全量**；**待用户实测**：重启客户端后点会话标题右侧 `⋯`，`管理本会话工作区…`（或 English 下 `Manage conversation workspace…`）左侧应完整显示三层叠图标且文案单行不截断；窄窗口 / 窄侧栏下侧栏分组 `⋯` 菜单不向左裁出视口。
+
 > [← 返回总览](../index.md)
