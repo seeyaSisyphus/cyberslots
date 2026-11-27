@@ -173,4 +173,38 @@ describe('AntigravitySubagentLifecycle', () => {
     expect(lifecycle.complete(child(3), '')).toMatchObject({ done: false, text: '' });
     expect(lifecycle.complete(child(4), '')).toMatchObject({ done: true, text: '' });
   });
+
+  it('已结算、detachChild 或 forget 的 childId 记入已认领集合，禁止被同任务书后续调用劫持', () => {
+    const lifecycle = new AntigravitySubagentLifecycle();
+    lifecycle.track(call(1), [child(1)]);
+    expect(lifecycle.complete(child(1), 'wave-1')).toMatchObject({ callId: 'call-1', done: true });
+    expect(lifecycle.hasChild(child(1))).toBe(false);
+    expect(lifecycle.wasChildClaimed(child(1))).toBe(true);
+
+    // 同任务书第 2 波次：历史已结算 child(1) 不可再绑给 call-2，只有真实新 child(2) 可绑
+    lifecycle.track({ ...call(1), callId: 'call-2' }, []);
+    expect(lifecycle.bind({ resultStepIndex: 10, rawInput: call(1).rawInput, childIds: [child(1)] })).toBeUndefined();
+    expect(lifecycle.bind({ resultStepIndex: 11, rawInput: call(1).rawInput, childIds: [child(2)] })).toMatchObject({
+      callId: 'call-2',
+      childIds: [child(2)],
+    });
+    expect(lifecycle.track({ ...call(1), callId: 'call-2' }, [child(2)])).toEqual([child(2)]);
+
+    // forget 后 child(2) 同样保持 wasChildClaimed=true
+    expect(lifecycle.forget('call-2')).toEqual([child(2)]);
+    expect(lifecycle.hasChild(child(2))).toBe(false);
+    expect(lifecycle.wasChildClaimed(child(2))).toBe(true);
+    lifecycle.track({ ...call(1), callId: 'call-3' }, []);
+    expect(lifecycle.bind({ resultStepIndex: 12, rawInput: call(1).rawInput, childIds: [child(2)] })).toBeUndefined();
+
+    // detachChild 后同样禁止被同任务书再次认领
+    lifecycle.track({ ...call(3), callId: 'call-d1' }, [child(3)]);
+    lifecycle.detachChild(child(3));
+    expect(lifecycle.wasChildClaimed(child(3))).toBe(true);
+    lifecycle.track({ ...call(3), callId: 'call-d2' }, []);
+    expect(lifecycle.bind({ resultStepIndex: 13, rawInput: call(3).rawInput, childIds: [child(3)] })).toBeUndefined();
+
+    lifecycle.clear();
+    expect(lifecycle.wasChildClaimed(child(1))).toBe(false);
+  });
 });

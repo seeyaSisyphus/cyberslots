@@ -1236,4 +1236,453 @@ describe('antigravityTranscriptWatch', () => {
     ]);
     expect(windowSteps).toEqual([10, 11, 12, 13]);
   });
+
+  it('peekSubagentDispatches 在活跃回合内增量探测 invoke_subagent/swarm(add) 且不推进消费游标', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-sub-peek');
+    const oldChild = '40000000-0000-4000-8000-000000000001';
+    const childA = '40000000-0000-4000-8000-000000000002';
+    const childB = '40000000-0000-4000-8000-000000000003';
+    const windowSteps: number[] = [];
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => true,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: () => {},
+      onSubagentMessage: () => {},
+      onOpenTurn: () => {},
+      onThinking: () => {},
+      onText: () => {},
+      onToolCall: () => {},
+      onTurnWindowSteps: (steps) => {
+        for (const s of steps) windowSteps.push(s.stepIndex);
+      },
+      onTurnComplete: () => {},
+      onInteractionStall: () => {},
+    });
+
+    // 上一回合遗留派发不得混入本回合 peek
+    appendFileSync(
+      file,
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'invoke_subagent', args: { Prompt: 'old', Role: 'Old', TypeName: 'research' } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: `{"conversationId":"${oldChild}"}`,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    watcher.markPromptTurnStart();
+    expect(watcher.peekSubagentDispatches()).toEqual([]);
+
+    appendFileSync(
+      file,
+      [
+        JSON.stringify({
+          step_index: 10,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            { name: 'invoke_subagent', args: { Prompt: 'audit-a', Role: 'Auditor A', TypeName: 'research' } },
+            { name: 'swarm', args: { action: 'add', name: 'worker-b', brief: 'build-b' } },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 11,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: `Created the following subagent:\n{\n  "conversationId": "${childA}"\n}`,
+        }),
+        JSON.stringify({
+          step_index: 12,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: `Started worker-b (conversation_id: "${childB}")`,
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    expect(watcher.peekSubagentDispatches()).toEqual([
+      {
+        resultStepIndex: 11,
+        rawInput: { name: 'invoke_subagent', Prompt: 'audit-a', Role: 'Auditor A', TypeName: 'research' },
+        childIds: [childA],
+      },
+      {
+        resultStepIndex: 12,
+        rawInput: { toolName: 'swarm', action: 'add', name: 'worker-b', brief: 'build-b' },
+        childIds: [childB],
+      },
+    ]);
+
+    // 关键不变式：peek 未推进游标，回合末扫描仍交付本轮全部步骤并抽取相同证据
+    watcher.collectTurnEndRunningTaskIds();
+    expect(windowSteps).toEqual([10, 11, 12]);
+    expect(watcher.turnEndSubagentDispatches().map((d) => d.childIds)).toEqual([[childA], [childB]]);
+  });
+
+  it('同回合中段未消费子代理通知后仍有 PLANNER_RESPONSE 时，回合末扫描跨越中段继续绑定后续派发并仅停在尾随通知前', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-midturn-sub-notify');
+    const child1 = '51000000-0000-4000-8000-000000000001';
+    const child2 = '51000000-0000-4000-8000-000000000002';
+    const windowSteps: number[] = [];
+    const pollEvents: string[] = [];
+    let busy = true;
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => busy,
+      hasBackgroundPending: () => true,
+      isSubagentMessageConsumed: () => false,
+      onTaskCompletion: () => {},
+      onSubagentMessage: (msg) => pollEvents.push(`sub:${msg.childId}`),
+      onOpenTurn: () => pollEvents.push('open'),
+      onThinking: () => {},
+      onText: (t) => pollEvents.push(`text:${t}`),
+      onToolCall: () => pollEvents.push('tool'),
+      onTurnWindowSteps: (steps) => {
+        for (const s of steps) windowSteps.push(s.stepIndex);
+      },
+      onTurnComplete: () => pollEvents.push('done'),
+      onInteractionStall: () => {},
+    });
+
+    watcher.markPromptTurnStart();
+    appendFileSync(
+      file,
+      [
+        {
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'invoke_subagent', args: { Prompt: 'r1', Role: 'R1', TypeName: 'research' } }],
+        },
+        { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `{"conversationId":"${child1}"}` },
+        {
+          step_index: 3,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child1} content=midterm-done\n</SYSTEM_MESSAGE>`,
+        },
+        {
+          step_index: 4,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'invoke_subagent', args: { Prompt: 'r2', Role: 'R2', TypeName: 'research' } }],
+        },
+        { step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `{"conversationId":"${child2}"}` },
+        { step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'WAIT_R2', tool_calls: [] },
+        {
+          step_index: 7,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child2} content=trailing-done\n</SYSTEM_MESSAGE>`,
+        },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    watcher.collectTurnEndRunningTaskIds();
+    expect(windowSteps).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(watcher.turnEndSubagentDispatches().map((d) => d.childIds)).toEqual([[child1], [child2]]);
+
+    busy = false;
+    watcher.pollOnce(1_000);
+    expect(pollEvents).toEqual([`sub:${child2}`]);
+  });
+
+  it('scanTurnWindow 遇到终结空工具 PLANNER_RESPONSE 后再出现的 SYSTEM_MESSAGE 立即截断，绝不跨过下一回合助手回复', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-terminal-boundary');
+    const child1 = '52000000-0000-4000-8000-000000000001';
+    const child2 = '52000000-0000-4000-8000-000000000002';
+    const windowSteps: number[] = [];
+    const pollEvents: string[] = [];
+    let busy = true;
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => busy,
+      hasBackgroundPending: () => true,
+      isSubagentMessageConsumed: () => false,
+      onTaskCompletion: () => {},
+      onSubagentMessage: (msg) => pollEvents.push(`sub:${msg.childId}`),
+      onOpenTurn: () => pollEvents.push('open'),
+      onThinking: () => {},
+      onText: (t) => pollEvents.push(`text:${t}`),
+      onToolCall: () => {},
+      onTurnWindowSteps: (steps) => {
+        for (const s of steps) windowSteps.push(s.stepIndex);
+      },
+      onTurnComplete: () => pollEvents.push('done'),
+      onInteractionStall: () => {},
+    });
+
+    // Turn 1 刚写完终结 PLANNER，尾随的 SYSTEM_MESSAGE(child1) 与下一回合最终回复已抢先落盘
+    watcher.markPromptTurnStart();
+    appendFileSync(
+      file,
+      [
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TURN1_END', tool_calls: [] },
+        {
+          step_index: 2,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child1} content=child1-done\n</SYSTEM_MESSAGE>`,
+        },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'NEXT_TURN_FINAL', tool_calls: [] },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    watcher.collectTurnEndRunningTaskIds();
+    expect(windowSteps).toEqual([1]);
+    busy = false;
+    watcher.pollOnce(1_000);
+    expect(pollEvents).toEqual([`sub:${child1}`, 'open', 'text:NEXT_TURN_FINAL', 'done']);
+
+    // ACP 自起接续回合收口 syncAfterAcpSpontaneousTurn：同样不能跨过终结 PLANNER 后的新通知与下一回合用量
+    windowSteps.length = 0;
+    pollEvents.length = 0;
+    busy = true;
+    watcher.markSpontaneousTurnStart();
+    appendFileSync(
+      file,
+      [
+        { step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 100, output_tokens: 20, content: 'SPONT_END', tool_calls: [] },
+        {
+          step_index: 5,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child2} content=child2-done\n</SYSTEM_MESSAGE>`,
+        },
+        { step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', input_tokens: 900, output_tokens: 50, content: 'TURN3_FINAL', tool_calls: [] },
+      ]
+        .map((s) => JSON.stringify(s))
+        .join('\n') + '\n',
+      'utf8',
+    );
+
+    const sync = watcher.syncAfterAcpSpontaneousTurn();
+    expect(windowSteps).toEqual([4]);
+    expect(sync.usage).toMatchObject({ inputTokens: 100, outputTokens: 20 });
+
+    busy = false;
+    watcher.pollOnce(2_000);
+    expect(pollEvents).toEqual([`sub:${child2}`, 'open', 'text:TURN3_FINAL', 'done']);
+  });
+
+  it('collectTurnWindowEvents 透传 msg 给 isSubagentMessageConsumed，且重绑扫描不回卷 watchOffset 也不重放旧步', () => {
+    const { geminiDir, file, sessionId } = makeTranscriptFile('sess-window-no-rewind');
+    const child1 = '53000000-0000-4000-8000-000000000001';
+    const consumedTexts = new Set(['[Swarm #1] from worker']);
+    const receivedMsgs: Array<string | undefined> = [];
+    const windowStepBatches: number[][] = [];
+    const pollEvents: string[] = [];
+    let busy = true;
+
+    const watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => busy,
+      hasBackgroundPending: () => true,
+      isSubagentMessageConsumed: (_id, msg) => {
+        receivedMsgs.push(msg?.text);
+        return msg?.text !== undefined && consumedTexts.has(msg.text);
+      },
+      onTaskCompletion: () => {},
+      onSubagentMessage: (msg) => pollEvents.push(`sub:${msg.text}`),
+      onOpenTurn: () => {},
+      onThinking: () => {},
+      onText: () => {},
+      onToolCall: () => {},
+      onTurnWindowSteps: (steps) => windowStepBatches.push(steps.map((s) => s.stepIndex)),
+      onTurnComplete: () => {},
+      onInteractionStall: () => {},
+    });
+
+    watcher.markPromptTurnStart();
+    appendFileSync(
+      file,
+      [
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [], content: 'w1' },
+      ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+    watcher.collectTurnEndRunningTaskIds();
+    expect(windowStepBatches.at(-1)).toEqual([1]);
+
+    // 转录末尾先消费第 1 波通知使 watchOffset 前进，再于自起回合开始时前进 turnStartOffset
+    appendFileSync(
+      file,
+      JSON.stringify({
+        step_index: 2,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${child1} content=[Swarm #1] from worker\n</SYSTEM_MESSAGE>`,
+      }) + '\n',
+      'utf8',
+    );
+    busy = false;
+    watcher.pollOnce(1_000);
+    expect(pollEvents).toEqual(['sub:[Swarm #1] from worker']);
+
+    busy = true;
+    watcher.markSpontaneousTurnStart();
+    appendFileSync(
+      file,
+      [
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [], content: 'w2' },
+        {
+          step_index: 4,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          content: `<SYSTEM_MESSAGE>\n[Message] sender=${child1} content=[Swarm #2] from worker\n</SYSTEM_MESSAGE>`,
+        },
+      ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+
+    watcher.collectTurnEndRunningTaskIds({ stopOnSubagentNotify: true });
+    expect(receivedMsgs).toContain('[Swarm #2] from worker');
+    expect(windowStepBatches.at(-1)).toEqual([3]);
+
+    // 同一回合再次迟到扫描（stopOnSubagentNotify）不得回放 step 3 也不得回卷 watchOffset
+    watcher.collectTurnEndRunningTaskIds({ stopOnSubagentNotify: true });
+    expect(windowStepBatches.at(-1)).toEqual([]);
+
+    busy = false;
+    watcher.pollOnce(2_000);
+    expect(pollEvents).toEqual(['sub:[Swarm #1] from worker', 'sub:[Swarm #2] from worker']);
+  });
+
+  it('peekSubagentDispatches 支持 GENERIC 先于 PLANNER 乱序落盘，并在切文件与转录开回合同步过滤历史步骤', () => {
+    const { geminiDir, sessionId } = makeTranscriptFile('sess-peek-migration');
+    const logsDir = join(geminiDir, 'antigravity-cli', 'brain', sessionId, '.system_generated', 'logs');
+    const shortFile = join(logsDir, 'transcript.jsonl');
+    const fullFile = join(logsDir, 'transcript_full.jsonl');
+    // 先删掉默认空 transcript_full.jsonl，模拟从 transcript.jsonl 起跑
+    rmSync(fullFile, { force: true });
+
+    const oldChild = '54000000-0000-4000-8000-000000000000';
+    const childA = '54000000-0000-4000-8000-000000000001';
+    const childB = '54000000-0000-4000-8000-000000000002';
+    const childTurn2 = '54000000-0000-4000-8000-000000000003';
+
+    const historyLines = [
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'invoke_subagent', args: { Prompt: 'old', Role: 'Old', TypeName: 'research' } }],
+      }),
+      JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `{"conversationId":"${oldChild}"}` }),
+    ];
+    writeFileSync(shortFile, historyLines.join('\n') + '\n', 'utf8');
+
+    let watcher!: AntigravityTranscriptWatcher;
+    const turn2PeekAtTool: string[][] = [];
+    let busy = true;
+    watcher = new AntigravityTranscriptWatcher({
+      sessionId: () => sessionId,
+      cwd: '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir],
+      skipPermissions: () => true,
+      isBusyOnAcp: () => busy,
+      hasBackgroundPending: () => true,
+      onTaskCompletion: () => {},
+      onSubagentMessage: () => {},
+      onOpenTurn: () => true,
+      onThinking: () => {},
+      onText: () => {},
+      onToolCall: () => {
+        turn2PeekAtTool.push(watcher.peekSubagentDispatches().flatMap((d) => d.childIds));
+      },
+      onTurnComplete: () => {},
+      onInteractionStall: () => {},
+    });
+
+    watcher.markPromptTurnStart();
+
+    // 回合中从 transcript.jsonl 切换到包含历史的 transcript_full.jsonl，且 GENERIC(12) 先于 PLANNER(10) 落盘
+    writeFileSync(
+      fullFile,
+      [
+        ...historyLines,
+        JSON.stringify({ step_index: 12, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `{"conversationId":"${childB}"}` }),
+        JSON.stringify({
+          step_index: 10,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            { name: 'invoke_subagent', args: { Prompt: 'a', Role: 'A', TypeName: 'research' } },
+            { name: 'invoke_subagent', args: { Prompt: 'b', Role: 'B', TypeName: 'research' } },
+          ],
+        }),
+        JSON.stringify({ step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `{"conversationId":"${childA}"}` }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    expect(watcher.peekSubagentDispatches().map((d) => [d.resultStepIndex, d.childIds])).toEqual([
+      [11, [childA]],
+      [12, [childB]],
+    ]);
+
+    watcher.collectTurnEndRunningTaskIds();
+    // 回合 2 通过 pollOnce 开起转录投影回合时，重锚 peek 游标：既保留开场步骤(20->21)也不回流 Turn 1 的 childA/childB
+    appendFileSync(
+      fullFile,
+      [
+        {
+          step_index: 20,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ name: 'invoke_subagent', args: { Prompt: 'turn2', Role: 'T2', TypeName: 'research' } }],
+        },
+        { step_index: 21, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `{"conversationId":"${childTurn2}"}` },
+      ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+    busy = false;
+    watcher.pollOnce(1_000);
+    expect(turn2PeekAtTool[0]).toEqual([childTurn2]);
+  });
 });

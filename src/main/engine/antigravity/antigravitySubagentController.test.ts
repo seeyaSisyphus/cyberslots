@@ -1214,4 +1214,357 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
     expect(ownedRes).toEqual({ accepted: true, owned: true, childModel: 'sonnet' });
     expect(h.aliveKeys()).toEqual([]);
   });
+
+  it('活跃回合（isTurnActive=true）空回执经 peekSubagentDispatches 实时绑定并延迟 timeout 到回合结束', async () => {
+    const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+
+    const tempHome = mkdtempSync(join(tmpdir(), 'agy-ctrl-active-peek-'));
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    process.env.HOME = tempHome;
+    process.env.USERPROFILE = tempHome;
+    vi.useFakeTimers();
+
+    try {
+      const child = '41111111-1111-4111-8111-111111111111';
+      const logsDir = join(tempHome, '.gemini', 'antigravity-cli', 'brain', child, '.system_generated', 'logs');
+      mkdirSync(logsDir, { recursive: true });
+      const txFile = join(logsDir, 'transcript_full.jsonl');
+      writeFileSync(
+        txFile,
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          thinking: 'inspecting active turn subagent',
+        }) + '\n',
+        'utf8',
+      );
+
+      let turnActive = true;
+      let collectCalls = 0;
+      const peekEvidence: AntigravitySubagentDispatchEvidence[] = [];
+      const cards: Array<{ update: Record<string, unknown>; extra: CardFrame['extra'] }> = [];
+      const alive = new Set<string>();
+      let controller!: AntigravitySubagentController;
+      const host: AntigravitySubagentControllerHost = {
+        background: {
+          register(key) {
+            if (key) alive.add(key);
+            return true;
+          },
+          revoke(key) {
+            return alive.delete(key);
+          },
+          settle(opts) {
+            return opts.key ? alive.delete(opts.key) : true;
+          },
+        },
+        transcript: {
+          turnEndSubagentDispatches: () => [],
+          peekSubagentDispatches: () => peekEvidence,
+          collectTurnEndRunningTaskIds: () => {
+            collectCalls += 1;
+            return [];
+          },
+          startWatching: () => {},
+        },
+        upsertTool(update, _isUpdate, extraContent) {
+          cards.push({ update, extra: extraContent });
+          const rawInput = typeof update.rawInput === 'object' && update.rawInput !== null
+            ? (update.rawInput as Record<string, unknown>)
+            : undefined;
+          const title = typeof update.title === 'string' ? update.title : '';
+          controller.dispatch(
+            update,
+            rawInput,
+            acpToolStatus(update.status),
+            title,
+            extraContent?.receipt === false,
+          );
+        },
+        canWatch: () => false,
+        isDisposed: () => false,
+        isTurnActive: () => turnActive,
+        acpArgs: () => ['acp', '--gemini-dir', join(tempHome, '.gemini'), '--app-data-dir', 'antigravity-cli'],
+        env: () => ({ HOME: tempHome, USERPROFILE: tempHome }),
+        getTurnId: () => 1,
+        pollMs: 10,
+        bindTimeoutMs: 30,
+      };
+      controller = new AntigravitySubagentController(() => host);
+      controllers.push(controller);
+
+      controller.dispatch({ toolCallId: 'task-active-1', status: 'completed' }, brief(1), 'in_progress', 'Auditor 1');
+      expect(controller.hasBindingPending).toBe(true);
+
+      // 回合仍在跑：推进超过 bindTimeoutMs (30ms) 的 100ms 也不得提前 detached 或扫 turnEnd 游标
+      vi.advanceTimersByTime(100);
+      expect(controller.hasBindingPending).toBe(true);
+      expect(collectCalls).toBe(0);
+      expect([...alive]).toEqual(['call:task-active-1']);
+
+      // 活跃回合内 transcript_full.jsonl 落盘 conversationId → 下个 pollMs 立即绑定并流式推 progress
+      peekEvidence.push({ resultStepIndex: 77, rawInput: brief(1), childIds: [child] });
+      vi.advanceTimersByTime(15);
+      expect(controller.hasBindingPending).toBe(false);
+      expect([...alive]).toEqual([child]);
+
+      // `thinking` 单步受 SubagentStream 300ms 尾沿节流窗口控制
+      vi.advanceTimersByTime(350);
+      const progressCard = cards.filter((c) => c.update.toolCallId === 'task-active-1' && c.extra?.progress?.transcript).at(-1);
+      expect(progressCard).toMatchObject({
+        update: { toolCallId: 'task-active-1', status: 'in_progress' },
+        extra: {
+          subagent: { transcriptIds: [child], sessionFile: txFile },
+          progress: { transcript: [{ kind: 'think', text: 'inspecting active turn subagent' }] },
+        },
+      });
+
+      // 未等到证据的第二个空回执：回合内不超时，回合结束才开始倒数 bindTimeoutMs 并在到点后 detached
+      controller.dispatch({ toolCallId: 'task-active-2', status: 'completed' }, brief(2), 'in_progress', 'Auditor 2');
+      vi.advanceTimersByTime(60);
+      expect(controller.isBindingPending('task-active-2')).toBe(true);
+
+      turnActive = false;
+      controller.onTurnFinished(false);
+      vi.advanceTimersByTime(35);
+      expect(controller.isBindingPending('task-active-2')).toBe(false);
+      expect(collectCalls).toBeGreaterThan(0);
+      expect(cards.filter((c) => c.update.toolCallId === 'task-active-2').at(-1)).toMatchObject({
+        update: { toolCallId: 'task-active-2', status: 'completed' },
+        extra: { background: false, receipt: true, bgTracking: 'detached' },
+      });
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('同任务书多波次派发（含 monitor 守护成员）即使 peek 仍包含历史证据也绝不劫持已结算旧子会话', () => {
+    vi.useFakeTimers();
+    const peekEvidence: AntigravitySubagentDispatchEvidence[] = [];
+    const alive = new Set<string>();
+    const cards: CardFrame[] = [];
+    let controller!: AntigravitySubagentController;
+    const host: AntigravitySubagentControllerHost = {
+      background: {
+        register(key) {
+          if (key) alive.add(key);
+          return true;
+        },
+        revoke(key) {
+          return alive.delete(key);
+        },
+        settle(opts) {
+          return opts.key ? alive.delete(opts.key) : true;
+        },
+      },
+      transcript: {
+        turnEndSubagentDispatches: () => peekEvidence,
+        peekSubagentDispatches: () => peekEvidence,
+        collectTurnEndRunningTaskIds: () => [],
+        startWatching: () => {},
+      },
+      upsertTool(update, isUpdate, extraContent, forcedStatus, turnId) {
+        cards.push({ update, isUpdate, extra: extraContent, forcedStatus, turnId });
+        const rawInput = isRecord(update.rawInput) ? update.rawInput : undefined;
+        const title = typeof update.title === 'string' ? update.title : '';
+        controller.dispatch(update, rawInput, forcedStatus ?? acpToolStatus(update.status), title, extraContent?.receipt === false);
+      },
+      canWatch: () => false,
+      isDisposed: () => false,
+      isTurnActive: () => true,
+      getTurnId: () => 1,
+      pollMs: 10,
+      bindTimeoutMs: 30,
+    };
+    controller = new AntigravitySubagentController(() => host);
+    controllers.push(controller);
+
+    const w1 = childId(51);
+    const w2 = childId(52);
+    const m1 = childId(53);
+    const m2 = childId(54);
+
+    // Wave 1 绑定并完成结算
+    peekEvidence.push({ resultStepIndex: 10, rawInput: brief(1), childIds: [w1] });
+    controller.dispatch({ toolCallId: 'wave-1', status: 'completed' }, brief(1), 'in_progress', 'Auditor 1');
+    expect(controller.hasChild(w1)).toBe(true);
+    expect(controller.complete({ childId: w1, text: 'wave-1 done' }, { expectContinuation: false })).toBe(true);
+    expect(controller.hasChild(w1)).toBe(false);
+
+    // Wave 2 同任务书派发时，peek 仍累积保留 step 10 (w1)：绝不能把 wave-2 绑到已死 w1
+    controller.dispatch({ toolCallId: 'wave-2', status: 'completed' }, brief(1), 'in_progress', 'Auditor 1');
+    expect(controller.isBindingPending('wave-2')).toBe(true);
+    expect([...alive]).toEqual(['call:wave-2']);
+
+    // Wave 2 真证据 step 20 (w2) 到来后正常绑定
+    peekEvidence.push({ resultStepIndex: 20, rawInput: brief(1), childIds: [w2] });
+    vi.advanceTimersByTime(15);
+    expect(controller.isBindingPending('wave-2')).toBe(false);
+    expect(controller.hasChild(w2)).toBe(true);
+    expect([...alive]).toEqual([w2]);
+
+    // 守护成员 monitor 同样防止重绑已消费的旧 mon1
+    const monInput = { toolName: 'swarm', action: 'add', agent_type: 'monitor', name: 'monitor-1', brief: 'watch' };
+    peekEvidence.push({ resultStepIndex: 30, rawInput: monInput, childIds: [m1] });
+    controller.dispatch({ toolCallId: 'mon-1', name: 'swarm', status: 'completed' }, monInput, 'completed', 'monitor-1');
+    controller.dispatch({ toolCallId: 'mon-2', name: 'swarm', status: 'completed' }, monInput, 'completed', 'monitor-1');
+    expect(controller.hasUnboundTranscriptBinding).toBe(true);
+
+    peekEvidence.push({ resultStepIndex: 35, rawInput: monInput, childIds: [m2] });
+    vi.advanceTimersByTime(15);
+    expect(controller.hasUnboundTranscriptBinding).toBe(false);
+    expect(cards.filter((c) => c.update.toolCallId === 'mon-2').at(-1)).toMatchObject({
+      extra: { subagent: { transcriptIds: [m2] } },
+    });
+  });
+
+  it('空闲重绑不读取 EOF peek；活跃回合清除过期 deadline；实测缺失时不把配置型号伪造成 engine', async () => {
+    const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+
+    const tempHome = mkdtempSync(join(tmpdir(), 'agy-ctrl-audit-'));
+    const prevHome = process.env.HOME;
+    const prevUserProfile = process.env.USERPROFILE;
+    process.env.HOME = tempHome;
+    process.env.USERPROFILE = tempHome;
+    vi.useFakeTimers();
+
+    try {
+      const c1 = childId(61);
+      const logsDir = join(tempHome, '.gemini', 'antigravity-cli', 'brain', c1, '.system_generated', 'logs');
+      mkdirSync(logsDir, { recursive: true });
+      writeFileSync(
+        join(logsDir, 'transcript_full.jsonl'),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', thinking: 'no model field' }) + '\n',
+        'utf8',
+      );
+
+      let turnActive = false;
+      const peekEvidence: AntigravitySubagentDispatchEvidence[] = [
+        { resultStepIndex: 88, rawInput: brief(1), childIds: [c1] },
+      ];
+      const h = createHost({
+        env: { HOME: tempHome, USERPROFILE: tempHome },
+      });
+      const baseHost = (h.controller as unknown as { host: AntigravitySubagentControllerHost }).host;
+      baseHost.isTurnActive = () => turnActive;
+      baseHost.acpArgs = () => ['acp', '--gemini-dir', join(tempHome, '.gemini'), '--app-data-dir', 'antigravity-cli'];
+      baseHost.transcript.peekSubagentDispatches = () => peekEvidence;
+
+      // P1-1 / P2-2: turnActive=false 时 tryBindDuringTurn 与 scheduleBinding 只认 turnEndEvidence，不读 peekEvidence
+      h.controller.dispatch({ toolCallId: 'idle-call', status: 'completed' }, brief(1), 'in_progress', 'Idle');
+      expect(h.controller.isBindingPending('idle-call')).toBe(true);
+      h.controller.onTurnFinished(false);
+
+      // P1-4: 临近 Turn 1 timeout (20ms/30ms) 时切入活跃 Turn 2：清除旧 deadline，延后至 Turn 2 结束再完整计时
+      vi.advanceTimersByTime(20);
+      expect(h.controller.isBindingPending('idle-call')).toBe(true);
+      peekEvidence.length = 0;
+      turnActive = true;
+      h.controller.dispatch({ toolCallId: 't2-call', status: 'completed' }, brief(2), 'in_progress', 'T2');
+      vi.advanceTimersByTime(100);
+      expect(h.controller.isBindingPending('idle-call')).toBe(true);
+      expect(h.controller.isBindingPending('t2-call')).toBe(true);
+
+      turnActive = false;
+      h.controller.onTurnFinished(false);
+      vi.advanceTimersByTime(20);
+      expect(h.controller.isBindingPending('idle-call')).toBe(true);
+      vi.advanceTimersByTime(15);
+      expect(h.controller.isBindingPending('idle-call')).toBe(false);
+      expect(h.controller.isBindingPending('t2-call')).toBe(false);
+
+      // P1-3: rawInput 带 configured Model 但转录无实测 model 时，cardKernel 不伪造 modelSource: 'engine'
+      h.controller.dispatch(
+        {
+          toolCallId: 'cfg-model-call',
+          status: 'completed',
+          rawOutput: [{ conversationId: c1 }],
+        },
+        { ...brief(9), Model: 'gemini-4-neon' },
+        'in_progress',
+        'Configured',
+      );
+      vi.advanceTimersByTime(350);
+      expect(h.controller.observedSubagentMeta('cfg-model-call')?.modelSource).not.toBe('engine');
+      expect(h.cards.filter((c) => c.update.toolCallId === 'cfg-model-call').at(-1)?.extra?.subagent).toMatchObject({
+        model: 'gemini-4-neon',
+        modelSource: 'configured',
+      });
+      h.controller.complete({ childId: c1, text: 'done' }, { expectContinuation: false });
+      expect(h.controller.observedSubagentMeta('cfg-model-call')?.modelSource).not.toBe('engine');
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = prevUserProfile;
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('reconcileTurnEnd=false 纯绑定保留本轮 Swarm 派发标记，避免外层终结对账时误判全员挂起并早退', () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'agy-ctrl-reconcile-flag-'));
+    try {
+      const sessId = '61000000-0000-4000-8000-000000000000';
+      const workerId = childId(71);
+      const swarmDir = join(tempHome, '.gemini', 'antigravity-cli', 'brain', sessId, '.system_generated', 'swarm');
+      mkdirSync(swarmDir, { recursive: true });
+      writeFileSync(join(swarmDir, 'swarm.json'), JSON.stringify({ version: 1, backend: 'local', swarm_id: sessId }));
+      writeFileSync(
+        join(swarmDir, 'members.json'),
+        JSON.stringify({
+          title: 'Swarm',
+          members: {
+            coordinator: { conversation_id: sessId, role: 'coordinator', wake_mode: 'mentions', last_read_seq: 1 },
+            'worker-a': { conversation_id: workerId, role: 'worker', wake_mode: 'working', state: 'waiting', last_read_seq: 1 },
+          },
+        }),
+      );
+      writeFileSync(
+        join(swarmDir, 'board.jsonl'),
+        JSON.stringify({ seq: 1, agent: 'coordinator', kind: 'brief', text: '@worker-a run' }) + '\n',
+      );
+
+      const h = createHost({ sessionId: sessId, env: { HOME: tempHome, USERPROFILE: tempHome } });
+      const baseHost = (h.controller as unknown as { host: AntigravitySubagentControllerHost }).host;
+      baseHost.acpArgs = () => ['acp', '--gemini-dir', join(tempHome, '.gemini'), '--app-data-dir', 'antigravity-cli'];
+
+      const workerInput = { action: 'add', name: 'worker-a', brief: 'run' };
+      h.controller.dispatch(
+        {
+          toolCallId: 'sw-add-1',
+          name: 'swarm',
+          status: 'completed',
+          rawInput: workerInput,
+          rawOutput: { conversationId: workerId },
+        },
+        workerInput,
+        'completed',
+        'worker-a',
+      );
+      expect(h.controller.hasChild(workerId)).toBe(true);
+
+      // 内层 window-steps 只跑 reconcileTurnEnd=false，不得提前 resetTurnFlags() 清掉 swarmDispatchedTurn
+      h.controller.bindFromTranscript({ reconcileTurnEnd: false });
+      expect(h.controller.hasChild(workerId)).toBe(true);
+      expect(h.aliveKeys()).toEqual([workerId]);
+
+      // 外层唯一一次回合末绑定仍能看到 swarmDispatchedTurn=true，不把尚在 waiting 的新 worker 当全员挂起收掉
+      h.controller.bindFromTranscript();
+      expect(h.controller.hasChild(workerId)).toBe(true);
+      expect(h.aliveKeys()).toEqual([workerId]);
+    } finally {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
 });

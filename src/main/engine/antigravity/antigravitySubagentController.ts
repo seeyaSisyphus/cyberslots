@@ -70,6 +70,17 @@ const SWARM_IDLE_RECONCILE_INTERVAL_MS = 2_000;
 
 const MAX_BUFFERED_COMPLETIONS = 32;
 const MAX_HANDLED_CHILD_IDS = 128;
+const MAX_TRACKED_EVIDENCE_KEYS = 512;
+
+function rememberBounded<T>(set: Set<T>, key: T, max = MAX_HANDLED_CHILD_IDS): void {
+  set.delete(key);
+  set.add(key);
+  while (set.size > max) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
 
 /** 空回执的账本占位键：真实 child 未到前先占一条可结算/可撤销的后台账。 */
 function placeholderKey(callId: string): string {
@@ -79,6 +90,7 @@ function placeholderKey(callId: string): string {
 interface BufferedCompletion {
   text: string;
   expiresAt: number;
+  expectContinuation?: boolean;
 }
 
 /**
@@ -90,7 +102,8 @@ export interface AntigravitySubagentControllerHost {
   transcript: Pick<
     AntigravityTranscriptWatcher,
     'turnEndSubagentDispatches' | 'collectTurnEndRunningTaskIds' | 'startWatching'
-  >;
+  > &
+    Partial<Pick<AntigravityTranscriptWatcher, 'peekSubagentDispatches'>>;
   upsertTool(
     update: Record<string, unknown>,
     isUpdate: boolean,
@@ -130,19 +143,22 @@ function splitTailSnapshot(
   model?: string;
   modelsUsed?: string[];
 } {
+  const line = snap?.line;
+  const transcript = snap?.transcript?.length ? snap.transcript : undefined;
   const progress =
-    snap && (snap.line !== undefined || (snap.transcript && snap.transcript.length > 0))
+    line !== undefined || transcript
       ? {
-          ...(snap.line !== undefined ? { line: snap.line } : {}),
-          ...(snap.transcript && snap.transcript.length > 0 ? { transcript: snap.transcript } : {}),
+          ...(line !== undefined ? { line } : {}),
+          ...(transcript ? { transcript } : {}),
         }
       : undefined;
-  const mergedModels: string[] = [];
-  const prevList = prevMeta?.modelsUsed ?? (prevMeta?.model ? [prevMeta.model] : []);
-  const nextList = snap?.modelsUsed ?? (snap?.model ? [snap.model] : []);
-  for (const m of [...prevList, ...nextList]) {
-    if (m && !mergedModels.includes(m)) mergedModels.push(m);
-  }
+  const mergedModels = [
+    ...new Set(
+      [prevMeta?.modelsUsed ?? prevMeta?.model ?? [], snap?.modelsUsed ?? snap?.model ?? []]
+        .flat()
+        .filter(Boolean),
+    ),
+  ];
   const model = mergedModels.at(-1);
   const modelsUsed = mergedModels.length > 1 ? mergedModels : undefined;
   return {
@@ -157,6 +173,7 @@ export class AntigravitySubagentController {
   private timer: NodeJS.Timeout | undefined;
   private deadline = 0;
   private disposed = false;
+  private bindingFromTranscript = false;
   private readonly handled = new Set<string>();
   private readonly buffered = new Map<string, BufferedCompletion>();
   /** 已登记占位的 callId；真实 child 到达/超时/失败/中断时据此无重复地释放账本。 */
@@ -166,6 +183,8 @@ export class AntigravitySubagentController {
   private readonly callToolNames = new Map<string, SwarmControlToolName>();
   /** 守护型 swarm 成员（`monitor`/`narrator`）：待从回合末转录补齐 `conversation_id`，不占后台活性账。 */
   private readonly unboundAuxiliary = new Map<string, { callId: string; title: string; rawInput: Record<string, unknown> }>();
+  private readonly claimedAuxChildren = new Set<string>();
+  private readonly consumedDispatchSteps = new Set<number>();
   /** 非本轮 `add` 新建、但在 Swarm 面板中处于 `working` 的成员活性键（按 wave 单调分配防 ledger tombstone）。 */
   private readonly swarmExtraWorking = new Map<string, { ledgerKey: string; title: string }>();
   private swarmExtraWaveSeq = 0;
@@ -253,11 +272,16 @@ export class AntigravitySubagentController {
       this.bindFromTranscript();
       return;
     }
-    if (!this.hasAnyUnbound) {
-      this.resetTurnFlags();
-      if (!this.host.isTurnActive?.() && this.hasIdleSwarmWorkToMonitor()) {
-        this.scheduleSwarmReconcile(SWARM_IDLE_RECONCILE_INTERVAL_MS);
+    if (this.hasAnyUnbound) {
+      if (!this.host.isTurnActive?.() && !this.deadline) {
+        this.deadline = Date.now() + this.host.bindTimeoutMs;
       }
+      this.scheduleBinding();
+      return;
+    }
+    this.resetTurnFlags();
+    if (!this.host.isTurnActive?.() && this.hasIdleSwarmWorkToMonitor()) {
+      this.scheduleSwarmReconcile(SWARM_IDLE_RECONCILE_INTERVAL_MS);
     }
   }
 
@@ -439,10 +463,12 @@ export class AntigravitySubagentController {
     if (acpSwarmAuxiliaryAction(update, rawInput)) {
       if (frameChildIds.length > 0) {
         this.unboundAuxiliary.delete(callId);
+        for (const id of frameChildIds) rememberBounded(this.claimedAuxChildren, id, MAX_TRACKED_EVIDENCE_KEYS);
       } else if (receiptStatus === 'completed') {
         this.unboundAuxiliary.set(callId, { callId, title, rawInput: rawInput ?? {} });
       }
       this.clearIfNoPending();
+      if (frameChildIds.length === 0) this.tryBindDuringTurn();
       return;
     }
     if (!acpSubagentIsDetached(update, rawInput, receiptStatus)) return;
@@ -490,33 +516,64 @@ export class AntigravitySubagentController {
     }
     this.clearIfNoPending();
     if (added.length > 0) this.scheduleFlush();
+    if (frameChildIds.length === 0) this.tryBindDuringTurn();
   }
 
-  /** 用回合末原生转录证据补齐空回执的子会话 id（原 `bindSubagentDispatchesFromTranscript`）。 */
-  bindFromTranscript(): void {
+  private tryBindDuringTurn(): void {
+    const turnActive = this.host.isTurnActive?.() ?? false;
+    if (turnActive) this.deadline = 0;
+    if (this.bindingFromTranscript || !this.hasAnyUnbound || !this.host.transcript.peekSubagentDispatches) return;
+    this.bindFromTranscript({ activeTurn: turnActive });
+    if (this.hasAnyUnbound) this.scheduleBinding();
+  }
+
+  /** 用原生转录证据补齐空回执的子会话 id（支持活跃回合只读探测与回合末全量绑定）。 */
+  bindFromTranscript(opts?: { activeTurn?: boolean; reconcileTurnEnd?: boolean }): void {
+    if (this.bindingFromTranscript) return;
     const host = this.host;
-    for (const evidence of host.transcript.turnEndSubagentDispatches()) {
-      if (this.bindAuxiliaryFromEvidence(evidence)) continue;
-      const bound = this.lifecycle.bind(evidence);
-      if (!bound) continue;
-      log.info('engine.antigravity', 'subagent dispatch bound', {
-        callId: bound.callId,
-        children: bound.childIds.length,
-        step: evidence.resultStepIndex,
-      });
-      const ownerTurnId = this.ownerTurn(bound.callId);
-      // 走父代理的 upsertTool（而不是直接 track）：rawOutput 里的 childIds 会在
-      // 同一条工具卡管道里回到 dispatch，撤销占位、登记 background 并保持卡片运行态。
-      host.upsertTool({
-        toolCallId: bound.callId,
-        title: bound.title,
-        status: 'in_progress',
-        rawInput: bound.rawInput,
-        rawOutput: bound.childIds.map((conversationId) => ({ conversationId })),
-      }, true, undefined, undefined, ownerTurnId);
+    const activeTurn = opts?.activeTurn ?? false;
+    const evidences = (
+      activeTurn
+        ? host.transcript.peekSubagentDispatches?.()
+        : host.transcript.turnEndSubagentDispatches()
+    ) ?? [];
+    this.bindingFromTranscript = true;
+    try {
+      for (const evidence of evidences) {
+        if (this.consumedDispatchSteps.has(evidence.resultStepIndex)) continue;
+        if (this.bindAuxiliaryFromEvidence(evidence)) {
+          rememberBounded(this.consumedDispatchSteps, evidence.resultStepIndex, MAX_TRACKED_EVIDENCE_KEYS);
+          continue;
+        }
+        const bound = this.lifecycle.bind(evidence);
+        if (!bound) continue;
+        rememberBounded(this.consumedDispatchSteps, evidence.resultStepIndex, MAX_TRACKED_EVIDENCE_KEYS);
+        log.info('engine.antigravity', 'subagent dispatch bound', {
+          callId: bound.callId,
+          children: bound.childIds.length,
+          step: evidence.resultStepIndex,
+        });
+        const ownerTurnId = this.ownerTurn(bound.callId);
+        // 走父代理的 upsertTool（而不是直接 track）：rawOutput 里的 childIds 会在
+        // 同一条工具卡管道里回到 dispatch，撤销占位、登记 background 并保持卡片运行态。
+        host.upsertTool({
+          toolCallId: bound.callId,
+          title: bound.title,
+          status: 'in_progress',
+          rawInput: bound.rawInput,
+          rawOutput: bound.childIds.map((conversationId) => ({ conversationId })),
+        }, true, undefined, undefined, ownerTurnId);
+      }
+    } finally {
+      this.bindingFromTranscript = false;
     }
     // 绑定完成后才冲刷：此刻 upsert 已返回，不会在它的栈内嵌套写完成帧。
     this.flushBuffered();
+    if (activeTurn || opts?.reconcileTurnEnd === false) {
+      if (!this.hasAnyUnbound) this.clearBinding();
+      if (!activeTurn) this.maybeStartWatching();
+      return;
+    }
     if (this.hasAnyUnbound) {
       this.reconcileSwarmFromDisk(false);
       return;
@@ -527,20 +584,31 @@ export class AntigravitySubagentController {
     this.maybeStartWatching();
   }
 
-  /** 有界重试绑定：到 `bindTimeoutMs` 仍无证据则降级 detached（原 `scheduleSubagentDispatchBinding`）。 */
+  /** 有界重试绑定：活跃回合只轮询探测、不计时超时；回合结束后在 `bindTimeoutMs` 内仍无证据才降级 detached。 */
   scheduleBinding(): void {
     const host = this.host;
     if (this.disposed || host.isDisposed()) return;
     if (this.timer || (this.lifecycle.bindingPendingCount === 0 && this.unboundAuxiliary.size === 0)) return;
-    if (!this.deadline) this.deadline = Date.now() + host.bindTimeoutMs;
-    const delay = Math.max(0, Math.min(host.pollMs, this.deadline - Date.now()));
+    const turnActive = host.isTurnActive?.() ?? false;
+    if (turnActive) this.deadline = 0;
+    else if (!this.deadline) this.deadline = Date.now() + host.bindTimeoutMs;
+    const delay = turnActive
+      ? host.pollMs
+      : Math.max(0, Math.min(host.pollMs, this.deadline - Date.now()));
     this.timer = setTimeout(() => {
       this.timer = undefined;
       if (this.disposed || this.host.isDisposed()) return;
-      this.host.transcript.collectTurnEndRunningTaskIds();
-      this.bindFromTranscript();
+      const activeNow = this.host.isTurnActive?.() ?? false;
+      if (activeNow) {
+        this.deadline = 0;
+        this.bindFromTranscript({ activeTurn: true });
+      } else {
+        if (!this.deadline) this.deadline = Date.now() + this.host.bindTimeoutMs;
+        this.host.transcript.collectTurnEndRunningTaskIds({ stopOnSubagentNotify: true });
+        this.bindFromTranscript();
+      }
       if (this.lifecycle.bindingPendingCount === 0 && this.unboundAuxiliary.size === 0) return;
-      if (Date.now() >= this.deadline) {
+      if (!activeNow && this.deadline > 0 && Date.now() >= this.deadline) {
         log.warn('engine.antigravity', 'subagent dispatch binding timed out', {
           pending: this.lifecycle.bindingPendingCount,
           auxiliary: this.unboundAuxiliary.size,
@@ -593,11 +661,12 @@ export class AntigravitySubagentController {
    * 重复通知返回 false；未知 child 先有界缓冲并返回 true，登记/绑定后冲刷。
    * 日志与是否接续由父代理决定。
    */
-  complete(message: AntigravitySubagentMessage): boolean {
+  complete(message: AntigravitySubagentMessage, opts?: { expectContinuation?: boolean }): boolean {
     const swarmWakeup = parseSwarmWakeupMessage(message.text);
     const handledKey = this.handledKeyOf(message.childId, message.text);
+    const allowContinuation = opts?.expectContinuation !== false;
     let targetChildId = message.childId;
-    let expectContinuation = true;
+    let expectContinuation = allowContinuation;
     if (swarmWakeup) {
       const resolved = this.lookupSwarmPost(swarmWakeup.seq, message.childId, swarmWakeup.endSeq);
       if (resolved.snapshot.status !== 'ok') {
@@ -609,7 +678,7 @@ export class AntigravitySubagentController {
       const coord = resolved.snapshot.members.find((m) => isSwarmCoordinator(m));
       const anyWorking = resolved.snapshot.members.some((m) => m.state === 'working');
       const hasUnread = resolved.snapshot.headSeq > (coord?.lastReadSeq ?? 0);
-      expectContinuation = !resolved.snapshot.swarmDone && (anyWorking || hasUnread);
+      expectContinuation = allowContinuation && !resolved.snapshot.swarmDone && (anyWorking || hasUnread);
 
       const authorMember = resolved.post?.agent
         ? resolved.snapshot.members.find((m) => m.name === resolved.post?.agent)
@@ -623,7 +692,7 @@ export class AntigravitySubagentController {
       if (targetMember?.auxiliary) {
         const seen = this.handled.has(handledKey);
         this.rememberHandled(handledKey);
-        return !seen && (!resolved.snapshot.swarmDone && (anyWorking || hasUnread));
+        return !seen && allowContinuation && (!resolved.snapshot.swarmDone && (anyWorking || hasUnread));
       }
       const finished = Boolean(
         (resolved.post && isSwarmDonePost(resolved.post.text)) ||
@@ -656,7 +725,7 @@ export class AntigravitySubagentController {
       if (alreadyHandled) return false;
       // 多波次复醒成员或成员自建 helper：不再向 buffered 挂孤立完成项，按是否仍需接续决定是否放行唤醒。
       if (swarmWakeup && !this.hasBindingPending) return expectContinuation;
-      this.bufferCompletion(message);
+      this.bufferCompletion(message, expectContinuation);
       return true;
     }
     this.buffered.delete(targetChildId);
@@ -727,9 +796,8 @@ export class AntigravitySubagentController {
     }
     for (const call of [...active, ...unbound]) {
       const tail = splitTailSnapshot(snapshots.get(call.callId), prevCallMeta.get(call.callId));
-      const primaryId = call.transcriptIds[0];
-      const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
       const ownerTurnId = prevCallMeta.get(call.callId)?.turnId ?? this.cardKernel.getTurnId(call.callId);
+      const subagent = this.buildSubagentMeta(call.transcriptIds, tail);
       this.host.upsertTool({
         toolCallId: call.callId,
         title: call.title,
@@ -742,21 +810,7 @@ export class AntigravitySubagentController {
         background: false,
         ...(errorMessage !== undefined ? { receipt: false, text: errorMessage } : {}),
         ...(tail.progress ? { progress: tail.progress } : {}),
-        ...(call.transcriptIds.length > 0 || tail.model
-          ? {
-              subagent: {
-                ...(call.transcriptIds.length > 0 ? { transcriptIds: [...call.transcriptIds] } : {}),
-                ...(sessionFile ? { sessionFile } : {}),
-                ...(tail.model
-                  ? {
-                      model: tail.model,
-                      modelSource: 'engine' as const,
-                      ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
-                    }
-                  : {}),
-              },
-            }
-          : {}),
+        ...(subagent ? { subagent } : {}),
       }, status, ownerTurnId);
     }
     if (!failed) this.cardKernel.submit({ kind: 'subagent.control', op: 'cancel-all', forceEmit: false });
@@ -777,6 +831,8 @@ export class AntigravitySubagentController {
     this.callMeta.clear();
     this.callToolNames.clear();
     this.unboundAuxiliary.clear();
+    this.claimedAuxChildren.clear();
+    this.consumedDispatchSteps.clear();
     this.swarmExtraWorking.clear();
     this.resetTurnFlags();
     this.lifecycle.clear();
@@ -822,52 +878,21 @@ export class AntigravitySubagentController {
       expectContinuation,
     });
     this.settleBgDetail(message.childId, 'completed');
-    const subagent = subagentViewOf(result.rawInput, {}, result.done ? 'completed' : 'in_progress');
-    const primaryId = result.transcriptIds[0];
-    const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
-    this.cardKernel.submit({
-      kind: 'subagent.signal',
-      phase: result.done ? 'settled' : 'progress',
-      toolCallId: result.callId,
-      ...(ownerTurnId !== undefined ? { turnId: ownerTurnId } : {}),
+    this.emitSubagentCardWithTail({
+      callId: result.callId,
       title: result.title,
-      ...(result.done ? { status: 'completed', immediate: true, summary: result.text } : {}),
-      isBackground: !result.done,
-      receipt: false,
-      bgTracking: 'live',
-      transcriptIds: [...result.transcriptIds],
-      ...(sessionFile ? { sessionFile } : {}),
-      ...(tail.model ? { model: tail.model, modelSource: 'engine' } : {}),
-      ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
-      ...(tail.progress?.line !== undefined ? { line: tail.progress.line } : {}),
-      ...(tail.progress?.transcript ? { transcript: tail.progress.transcript } : {}),
-      emitFrame: false,
-    });
-    this.host.upsertTool({
-      toolCallId: result.callId,
-      title: result.title,
-      status: result.done ? 'completed' : 'in_progress',
       rawInput: result.rawInput,
-      content: [{ type: 'content', content: { type: 'text', text: result.text } }],
-    }, true, {
-      background: !result.done,
-      receipt: false,
+      status: result.done ? 'completed' : 'in_progress',
+      phase: result.done ? 'settled' : 'progress',
+      transcriptIds: result.transcriptIds,
+      tail,
+      isBackground: !result.done,
       bgTracking: 'live',
+      receipt: false,
       text: result.text,
-      ...(tail.progress ? { progress: tail.progress } : {}),
-      subagent: {
-        ...(subagent ?? {}),
-        transcriptIds: [...result.transcriptIds],
-        ...(sessionFile ? { sessionFile } : {}),
-        ...(tail.model
-          ? {
-              model: tail.model,
-              modelSource: 'engine',
-              ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
-            }
-          : {}),
-      },
-    }, undefined, ownerTurnId);
+      ...(result.done ? { summary: result.text } : {}),
+      ...(ownerTurnId !== undefined ? { signalTurnId: ownerTurnId, upsertTurnId: ownerTurnId } : {}),
+    });
     return true;
   }
 
@@ -909,47 +934,106 @@ export class AntigravitySubagentController {
         ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
       });
     }
-    const primaryId = meta.transcriptIds[0];
-    const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
-    const subagent = subagentViewOf(meta.rawInput, {}, 'in_progress');
-    this.cardKernel.submit({
-      kind: 'subagent.signal',
-      phase: 'progress',
-      toolCallId: callId,
-      ...(ownerTurnId !== undefined ? { turnId: ownerTurnId } : {}),
+    this.emitSubagentCardWithTail({
+      callId,
       title: meta.title,
+      rawInput: meta.rawInput,
+      status: 'in_progress',
+      phase: 'progress',
+      transcriptIds: meta.transcriptIds,
+      tail,
       isBackground: true,
       bgTracking: 'live',
-      transcriptIds: [...meta.transcriptIds],
+      ...(ownerTurnId !== undefined ? { signalTurnId: ownerTurnId, upsertTurnId: ownerTurnId } : {}),
+    });
+  }
+
+  private buildSubagentMeta(
+    transcriptIds: readonly string[],
+    tail: { model?: string; modelsUsed?: string[] },
+    baseSubagent?: ToolCardContentInput['subagent'],
+  ): ToolCardContentInput['subagent'] | undefined {
+    const hasIds = transcriptIds.length > 0;
+    if (!baseSubagent && !hasIds && !tail.model) return undefined;
+    const primaryId = transcriptIds[0];
+    const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
+    return {
+      ...(baseSubagent ?? {}),
+      ...(hasIds ? { transcriptIds: [...transcriptIds] } : {}),
       ...(sessionFile ? { sessionFile } : {}),
-      ...(tail.model ? { model: tail.model, modelSource: 'engine' } : {}),
-      ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
-      ...(tail.progress?.line !== undefined ? { line: tail.progress.line } : {}),
-      ...(tail.progress?.transcript ? { transcript: tail.progress.transcript } : {}),
+      ...(tail.model
+        ? {
+            model: tail.model,
+            modelSource: 'engine' as const,
+            ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
+          }
+        : {}),
+    };
+  }
+
+  private emitSubagentCardWithTail(opts: {
+    callId: string;
+    title: string;
+    rawInput: Record<string, unknown>;
+    status: 'in_progress' | 'completed' | 'failed' | 'canceled';
+    phase: 'progress' | 'settled';
+    transcriptIds: readonly string[];
+    tail: ReturnType<typeof splitTailSnapshot>;
+    isBackground: boolean;
+    bgTracking: 'live' | 'detached';
+    receipt?: boolean;
+    text?: string;
+    summary?: string;
+    forcedStatus?: 'in_progress' | 'completed' | 'failed' | 'canceled';
+    signalTurnId?: number;
+    upsertTurnId?: number;
+  }): void {
+    const subagent = this.buildSubagentMeta(
+      opts.transcriptIds,
+      opts.tail,
+      subagentViewOf(opts.rawInput, {}, opts.status),
+    );
+    this.cardKernel.submit({
+      kind: 'subagent.signal',
+      phase: opts.phase,
+      toolCallId: opts.callId,
+      ...(opts.signalTurnId !== undefined ? { turnId: opts.signalTurnId } : {}),
+      title: opts.title,
+      ...(opts.phase === 'settled' ? { status: opts.status, immediate: true } : {}),
+      ...(opts.summary !== undefined ? { summary: opts.summary } : {}),
+      isBackground: opts.isBackground,
+      ...(opts.receipt !== undefined ? { receipt: opts.receipt } : {}),
+      bgTracking: opts.bgTracking,
+      ...(subagent?.transcriptIds ? { transcriptIds: subagent.transcriptIds } : {}),
+      ...(subagent?.sessionFile ? { sessionFile: subagent.sessionFile } : {}),
+      ...(opts.tail.model ? { model: opts.tail.model, modelSource: 'engine' } : {}),
+      ...(opts.tail.modelsUsed ? { modelsUsed: opts.tail.modelsUsed } : {}),
+      ...(opts.tail.progress?.line !== undefined ? { line: opts.tail.progress.line } : {}),
+      ...(opts.tail.progress?.transcript ? { transcript: opts.tail.progress.transcript } : {}),
       emitFrame: false,
     });
-    this.host.upsertTool({
-      toolCallId: callId,
-      title: meta.title,
-      status: 'in_progress',
-      rawInput: meta.rawInput,
-    }, true, {
-      background: true,
-      bgTracking: 'live',
-      ...(tail.progress ? { progress: tail.progress } : {}),
-      subagent: {
-        ...(subagent ?? {}),
-        transcriptIds: [...meta.transcriptIds],
-        ...(sessionFile ? { sessionFile } : {}),
-        ...(tail.model
-          ? {
-              model: tail.model,
-              modelSource: 'engine',
-              ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
-            }
+    this.host.upsertTool(
+      {
+        toolCallId: opts.callId,
+        title: opts.title,
+        status: opts.status,
+        rawInput: opts.rawInput,
+        ...(opts.text !== undefined
+          ? { content: [{ type: 'content', content: { type: 'text', text: opts.text } }] }
           : {}),
       },
-    }, undefined, ownerTurnId);
+      true,
+      {
+        background: opts.isBackground,
+        ...(opts.receipt !== undefined ? { receipt: opts.receipt } : {}),
+        bgTracking: opts.bgTracking,
+        ...(opts.text !== undefined ? { text: opts.text } : {}),
+        ...(opts.tail.progress ? { progress: opts.tail.progress } : {}),
+        ...(subagent ? { subagent } : {}),
+      },
+      opts.forcedStatus,
+      opts.upsertTurnId,
+    );
   }
 
   private resolveSessionFile(childId: string): string | undefined {
@@ -959,7 +1043,7 @@ export class AntigravitySubagentController {
       ?? antigravityTranscriptCandidates(childId, acpArgs, env)[0];
   }
 
-  private bufferCompletion(message: AntigravitySubagentMessage): void {
+  private bufferCompletion(message: AntigravitySubagentMessage, expectContinuation = true): void {
     // 先冲刷已归属结果并清掉真正未归属的过期条目，再为新通知腾位置。
     this.flushBuffered();
     this.buffered.delete(message.childId);
@@ -970,6 +1054,7 @@ export class AntigravitySubagentController {
     this.buffered.set(message.childId, {
       text: message.text,
       expiresAt: Date.now() + this.host.bindTimeoutMs,
+      ...(expectContinuation === false ? { expectContinuation: false } : {}),
     });
   }
 
@@ -982,7 +1067,7 @@ export class AntigravitySubagentController {
     for (const [childId, entry] of [...this.buffered]) {
       if (!this.lifecycle.hasChild(childId)) continue;
       this.buffered.delete(childId);
-      this.settleCompletion({ childId, text: entry.text });
+      this.settleCompletion({ childId, text: entry.text }, entry.expectContinuation ?? true);
     }
     if (this.lifecycle.bindingPendingCount > 0) return;
     for (const [childId, entry] of [...this.buffered]) {
@@ -1001,13 +1086,7 @@ export class AntigravitySubagentController {
   }
 
   private rememberHandled(childId: string): void {
-    this.handled.delete(childId);
-    this.handled.add(childId);
-    while (this.handled.size > MAX_HANDLED_CHILD_IDS) {
-      const oldest = this.handled.values().next().value;
-      if (oldest === undefined) break;
-      this.handled.delete(oldest);
-    }
+    rememberBounded(this.handled, childId);
   }
 
   private ensurePlaceholder(callId: string, title: string, agentType: string): void {
@@ -1053,13 +1132,20 @@ export class AntigravitySubagentController {
     rawInput: Record<string, unknown>;
     childIds: readonly string[];
   }): boolean {
-    if (acpSwarmAction(evidence.rawInput) !== 'add' || evidence.childIds.length === 0) return false;
+    if (
+      acpSwarmAction(evidence.rawInput) !== 'add' ||
+      evidence.childIds.length === 0 ||
+      evidence.childIds.some((id) => this.claimedAuxChildren.has(id) || this.lifecycle.wasChildClaimed(id))
+    ) {
+      return false;
+    }
     const matches = [...this.unboundAuxiliary.values()].filter((entry) =>
       sameSwarmAddInput(entry.rawInput, evidence.rawInput),
     );
     if (matches.length !== 1) return false;
     const target = matches[0]!;
     this.unboundAuxiliary.delete(target.callId);
+    for (const id of evidence.childIds) rememberBounded(this.claimedAuxChildren, id, MAX_TRACKED_EVIDENCE_KEYS);
     const primaryId = evidence.childIds[0];
     const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
     this.host.upsertTool(
@@ -1222,62 +1308,22 @@ export class AntigravitySubagentController {
       return resolvedChildModel;
     }
     this.callMeta.delete(detached.callId);
-    const primaryId = detached.transcriptIds[0];
-    const sessionFile = primaryId ? this.resolveSessionFile(primaryId) : undefined;
     const status = failure ? 'failed' : 'completed';
     const ownerTurnId = prevMeta?.turnId ?? this.cardKernel.getTurnId(detached.callId) ?? this.host.getTurnId?.();
-    const subagent = subagentViewOf(detached.rawInput, {}, status);
-    this.cardKernel.submit({
-      kind: 'subagent.signal',
-      phase: 'settled',
-      toolCallId: detached.callId,
-      ...(failure && ownerTurnId !== undefined ? { turnId: ownerTurnId } : {}),
+    this.emitSubagentCardWithTail({
+      callId: detached.callId,
       title: detached.title,
+      rawInput: detached.rawInput,
       status,
-      ...(failure ? { summary: failure.detail } : {}),
+      phase: 'settled',
+      transcriptIds: detached.transcriptIds,
+      tail,
       isBackground: false,
-      receipt: !failure,
       bgTracking: failure ? 'live' : 'detached',
-      immediate: true,
-      transcriptIds: [...detached.transcriptIds],
-      ...(sessionFile ? { sessionFile } : {}),
-      ...(tail.model ? { model: tail.model, modelSource: 'engine' } : {}),
-      ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
-      ...(tail.progress?.line !== undefined ? { line: tail.progress.line } : {}),
-      ...(tail.progress?.transcript ? { transcript: tail.progress.transcript } : {}),
-      emitFrame: false,
+      receipt: !failure,
+      ...(failure ? { text: failure.detail, summary: failure.detail, forcedStatus: status } : {}),
+      ...(failure && ownerTurnId !== undefined ? { signalTurnId: ownerTurnId, upsertTurnId: ownerTurnId } : {}),
     });
-    this.host.upsertTool(
-      {
-        toolCallId: detached.callId,
-        title: detached.title,
-        status,
-        rawInput: detached.rawInput,
-        ...(failure ? { content: [{ type: 'content', content: { type: 'text', text: failure.detail } }] } : {}),
-      },
-      true,
-      {
-        background: false,
-        receipt: !failure,
-        bgTracking: failure ? 'live' : 'detached',
-        ...(failure ? { text: failure.detail } : {}),
-        ...(tail.progress ? { progress: tail.progress } : {}),
-        subagent: {
-          ...(subagent ?? {}),
-          transcriptIds: [...detached.transcriptIds],
-          ...(sessionFile ? { sessionFile } : {}),
-          ...(tail.model
-            ? {
-                model: tail.model,
-                modelSource: 'engine',
-                ...(tail.modelsUsed ? { modelsUsed: tail.modelsUsed } : {}),
-              }
-            : {}),
-        },
-      },
-      failure ? status : undefined,
-      failure ? ownerTurnId : undefined,
-    );
     return resolvedChildModel;
   }
 

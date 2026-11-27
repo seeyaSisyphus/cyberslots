@@ -1721,8 +1721,12 @@ export class AntigravityAdapter
     });
   }
 
-  private settleSubagentCompletion(message: AntigravitySubagentMessage, adoptOverAcp: boolean): void {
-    if (!this.subagents.complete(message)) return;
+  private settleSubagentCompletion(
+    message: AntigravitySubagentMessage,
+    adoptOverAcp: boolean,
+    opts?: { expectContinuation?: boolean },
+  ): void {
+    if (!this.subagents.complete(message, opts)) return;
     this.backgroundFailureLatched = false;
     log.info('engine.antigravity', 'subagent completion received', {
       childId: message.childId,
@@ -1768,8 +1772,8 @@ export class AntigravityAdapter
         this.turnWatchdog.holdTool(id);
       }
       this.seenToolCallIds.add(id);
-      if (this.subagents.hasBindingPending) {
-        this.subagents.bindFromTranscript();
+      if (this.subagents.hasUnboundTranscriptBinding) {
+        this.subagents.bindFromTranscript(this.turnActive ? { activeTurn: true } : undefined);
       }
       return;
     }
@@ -1860,13 +1864,24 @@ export class AntigravityAdapter
   }
 
   private consumeTranscriptWindowSteps(steps: readonly AntigravityTranscriptStep[]): void {
-    // 若同窗内既有空回执派发又有 subagentFailure，先完成 bindFromTranscript 以便识别归属与跨通道模型。
-    if (steps.some((step) => step.kind === 'system' && step.subagentFailure)) {
-      this.subagents.bindFromTranscript();
+    // 若同窗内既有空回执派发又有 subagentFailure/subagentMessage，先做纯绑定（不触发回合末对账/标记复位，留给外层唯一一次终结）。
+    if (steps.some((step) => step.kind === 'system' && (step.subagentFailure || step.subagentMessage))) {
+      this.subagents.bindFromTranscript({ reconcileTurnEnd: false });
     }
     for (const step of steps) {
       if (step.kind === 'system' && step.subagentFailure) {
         this.settleSubagentFailure(step.subagentFailure);
+        continue;
+      }
+      if (step.kind === 'system' && step.subagentMessage) {
+        const hasLaterPlanner = steps.some(
+          (candidate) => candidate.kind === 'planner' && candidate.stepIndex > step.stepIndex,
+        );
+        this.settleSubagentCompletion(
+          step.subagentMessage,
+          false,
+          hasLaterPlanner ? { expectContinuation: false } : undefined,
+        );
         continue;
       }
       if (step.kind === 'planner') {

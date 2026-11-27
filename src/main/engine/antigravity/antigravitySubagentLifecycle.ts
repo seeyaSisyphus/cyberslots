@@ -94,6 +94,7 @@ function sameBrief(a: Record<string, unknown>, b: Record<string, unknown>): bool
 export class AntigravitySubagentLifecycle {
   private readonly active = new Map<string, ActiveCall>();
   private readonly childOwners = new Map<string, string>();
+  private readonly claimedChildren = new Set<string>();
   private readonly unbound = new Map<string, AntigravitySubagentCall>();
   private readonly settled = new Set<string>();
   private readonly detached = new Set<string>();
@@ -148,13 +149,14 @@ export class AntigravitySubagentLifecycle {
       target.remaining.add(childId);
       target.transcriptIds.push(childId);
       this.childOwners.set(childId, call.callId);
+      this.remember(this.claimedChildren, childId, 512);
     }
     return owned;
   }
 
   bind(evidence: AntigravitySubagentDispatchEvidence): (AntigravitySubagentCall & { childIds: string[] }) | undefined {
-    // 已归属的 child 不再作为候选：同任务书的 A 已绑定、B 未绑定时，证据不能被 B 抢走。
-    const childIds = [...new Set(evidence.childIds)].filter((childId) => !this.isClaimed(childId));
+    // 已归属或历史曾绑定/结算的 child 不得再作为候选：防止同任务书多波次/跨回合把新调用劫持到已死旧子会话。
+    const childIds = [...new Set(evidence.childIds)].filter((childId) => !this.wasChildClaimed(childId));
     if (childIds.length === 0) return undefined;
     const candidates = [...this.unbound.values()].filter((call) => sameBrief(call.rawInput, evidence.rawInput));
     if (candidates.length !== 1) return undefined;
@@ -211,6 +213,10 @@ export class AntigravitySubagentLifecycle {
     return this.isClaimed(childId);
   }
 
+  wasChildClaimed(childId: string): boolean {
+    return this.isClaimed(childId) || this.claimedChildren.has(childId);
+  }
+
   isBindingPending(callId: string): boolean {
     return this.unbound.has(callId);
   }
@@ -265,6 +271,7 @@ export class AntigravitySubagentLifecycle {
   clear(): void {
     this.active.clear();
     this.childOwners.clear();
+    this.claimedChildren.clear();
     this.unbound.clear();
     this.settled.clear();
     this.detached.clear();
@@ -287,9 +294,9 @@ export class AntigravitySubagentLifecycle {
     return false;
   }
 
-  private remember(set: Set<string>, callId: string): void {
-    set.add(callId);
-    if (set.size <= 128) return;
+  private remember(set: Set<string>, id: string, limit = 128): void {
+    set.add(id);
+    if (set.size <= limit) return;
     const oldest = set.values().next().value;
     if (oldest !== undefined) set.delete(oldest);
   }
