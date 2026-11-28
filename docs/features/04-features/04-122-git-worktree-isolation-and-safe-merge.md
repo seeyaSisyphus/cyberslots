@@ -56,6 +56,8 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 - **路径映射契约（`pathMap`）**：`forkFrom` 返回 `pathMap` 映射（父检出路径 → 新检出路径），用于重置新会话的 `cwd` 与 `workspaceRoots`；历史上下文种子（`contextSeed`）按 `pathMap` 映射重写历史文本中的工作区绝对路径并注入当前生效目录声明，严禁原样透传父检出绝对路径导致新引擎沿历史旧路径越界写回旧检出。
 
 ### ⑥ 中途无缝迁移（WT-43）
+> 2026-11-28 起另有推荐路径 §⑲「会话中途派生隔离 Worktree」：不原地换根、不改源会话 `cwd`，改为派生新的隔离子会话（原会话已打开的文件 / 终端 / cron / sidechat 全部不受影响）；本节保留为旧接口说明。
+
 普通未隔离会话在执行过程中若用户希望切换到隔离模式，支持一键中途迁移：
 - 从当前源仓库 HEAD 创建新任务分支与 worktree 检出；
 - 调用 `carryChanges`：通过 `git diff --binary` 打出已跟踪改动补丁并在新检出中 apply，同时复制 untracked 新建文件（自动过滤 `.git` 与 `.gitignore` 规则）；
@@ -160,6 +162,23 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 - **单测与回归**：`WorktreeService.test.ts` 补「自建软链不算脏（裸口径确为 `?? node_modules`）→ precheckDelete/pendingSummary 不报脏、真实改动照常报出且清单不混软链」；`WorktreeMerge.test.ts` 补 3 例：仅挂软链时 precheck→apply→finalize→cleanup 全链路直通（用户截图场景）、quickCommit 提交树无 `node_modules` 且软链保持未跟踪不卡 finalize、仅有软链时判 noop。**契约 203 能红自检**：4 条新用例在未修复代码上精准转红（软链被算脏 / quickCommit 把软链收编提交），修复后转绿；worktree 四文件 96/98 绿（2 例存量 Windows 路径断言在 Linux 基线同样红，已按契约 207 用 stash 归因）；消费方 5 文件（SessionManager 相关 + towerBranches）73/73 绿；`npm run typecheck` 双配置零错误、`scope:check` 通过。
 - **已知边界（如实）**：AI 在隔离区**自行**跑 `git add -A`（如「让 AI 提交」路径的引擎自由命令）仍可能把软链提交进任务分支——产品管不了 AI 自由命令；此情形合流 finalize 的**类型对撞闸会安全阻断**（不污染基线，需手动 `git rm --cached node_modules` 清账）。彻底封死需给用户仓库开 `extensions.worktreeConfig` 写 per-worktree `core.excludesFile`（实测可行但属持久修改用户仓库配置），侵入性大，未做。
 - **规范沉淀**：`docs/agents/worktree.md` 新增第 393 条契约「隔离区自建共享依赖软链不算未提交产出（强制）」。
+
+### ⑲ 会话中途派生隔离 Worktree（Fork-to-Worktree）与 Plan 零打断实施（2026-11-28 补齐）
+- **背景与判据（功能设计补齐，非纯 bug）**：用户先问「是否应该设计一个如果对话里没有文件变更，可以中途转成 worktree 形式的功能？」，随后逐条裁定「对话如果有变更就不可以转」「影子 git 不可用不给转」「plan 里零打断」「分支名可自定义（非非法名即可）」「双端同构」，最后追加「如果对话变更都已经 commit 了，则可以转到 worktree」。逐条核对确认 §⑥ WT-43 的「原地迁移」模型漏规划三件事：① **原地改当前会话 `cwd`** 会撕裂已打开的文件预览 / 内置终端 / 内置浏览器 / sidechat / cron 的目录归属，且必须强杀旧进程并走 `rebindRoot` 换台账（契约 614）；② `carryChanges` 把**整仓**未提交改动复制进新检出（源目录原样留脏），迁移后又清掉源目录台账，日后合流必撞 `baseDirtyFiles` / 行级冲突，且那批改动再也不能从本会话回退；③ Plan 审批挂起态（`awaiting`）完全没有入口 —— 而「方案聊完、准备动手」恰是最需要隔离的时刻。
+- **模型（Immutable Session Identity）**：转入隔离区 = **派生一个新的隔离会话**（`parentId` 指向源会话），源会话的 `cwd` / 台账 / 已打开视图 / 终端 / cron / sidechat 全不动；反悔只需删子会话，不必再造「放弃隔离回源」。归属锚点（契约 365）写**子会话 id**，源会话**不做** `rebindRoot`。
+- **门禁单一真源（`worktree:isolate-precheck` / 手机 `worktree.isolatePrecheck`）**：`policyOf().worktreeMigratable` + `chatMode === 'work'` + 非隔离 / 非 sidechat / 非 xagent 子会话 + 非归档 + 宿主控制面空闲（Plan 派生允许「本条计划审批卡」造成的 `awaiting`，其余未决交互卡仍判 `busy`）+ **单根**（多根 = `multi-root-unverifiable`）+ `ChangeTracker` fail-closed（影子判拒 / 台账损坏 / 有回合但缺基线 / 未核验被关闭回合 `unverifiedClosedTurn` / 待扫描队列 `closedScanPending` / 在途回合 `openTurnPending`）+ Git 仓可用且无直通非 git 目录 + **本会话改动已全部提交**。桌面与手机只消费该结果，禁止各自推导资格。
+- **「已 commit」按 git `HEAD` 精确核验**：`ChangeTracker.inspectForIsolate` 额外输出本会话 `changedAbsPaths`（`touched` / `accepted` / 在途 / 待扫 / 多层 `linked` 去重后的规范绝对路径）；`WorktreeService.inspectForIsolate(folders, { sessionChangedAbsPaths })` 先跑一次全仓 `git status --porcelain -z --no-renames`（覆盖修改 / 暂存 / 删除 / 未跟踪 / 冲突，并对 `core.ignorecase=true` 归一大小写），再只对磁盘现存路径补一次 `GIT_LITERAL_PATHSPECS=1` 作用域 `--ignored=traditional`（覆盖被 `.gitignore` 忽略但仍落盘者，兼容 `[id]` glob 与中文路径、分块防命令行超长）；符号链接按祖先目录 + 叶节点双向 `realpath` 核验，逃出仓库根 / 指向嵌套仓 / 未诞生 HEAD / git 异常一律 fail-closed。只统计「本会话碰过的路径仍未提交」的件数 `uncommittedSessionChangedCount`；**源目录其它未提交改动不阻断**，仅作 `sourceDirtyCount` 提示（不会带入隔离区）。
+- **派生实现（`src/main/engine/session/worktreeBranchOut.ts` 垂直切片）**：只经窄接口 `WorktreeBranchOutHost`，不 import `SessionManager`、不写引擎名字面量比较（守 D10 / `engine-literals`）。顺序：`create([sourceRoot], engine, branch?, { exactBranch, pathStyle })` → `markOwnership(子会话)` → 会话历史交接 → 建子会话（`cwd` / `workspaceRoots` 映射进检出、`planMode` 按需退出、`contextSeed` 追加路径边界声明）→ 保存消息 + 系统公告 → `notifyMetasChanged`；中途任一步失败一律 `cleanup` 检出 + 删子会话消息，源会话零改动。
+- **引擎交接只认能力位**：新增 `EngineManifest.worktreeForkNativeCwdSafe`（`claude` / `codex` / `omp` = true，`kimi` / `opencode` / `pi` / `dsh` / `antigravity` = false）。Plan 派生与不安全引擎一律走 **text-seed**（`serializeHandoverHistory` 预算窗口，超预算时预检即回报 `rehomeTrimsContext`）；安全引擎优先 file fork / `forkSource()`，**绝不调用 `forkable.fork()`**（部分引擎原生 `:fork` 不接受新 `cwd`），claude 的 `claudeForkKind === 'lazy'` 跨目录无效时丢弃并退回 seed。
+- **自定义分支名（`@shared/worktreeBranchName` + `create({ exactBranch })`）**：前端实时校验 15 类 Git ref 违规 + ≤120 字符，空串 / 纯空白归一为「自动命名」（`cs/MMDD-xxxx`）；主进程再跑 `git check-ref-format --branch` 与 `show-ref` 权威复核，用户显式命名**非法**抛 `WORKTREE_INVALID_BRANCH`、**撞名**抛 `WORKTREE_BRANCH_EXISTS`（**绝不自动 `-2`**），多仓任一撞名全量回滚。落盘目录用 `branchPathStyle: 'custom-slug'`（单段安全 slug + 6 位 `sha1(branch)`），`feat/a/b` 与 `feat/a-b` 不再撞目录；自动命名保持 `legacy` 路径零变化，契约 370 管理扫描仍按 `symbolic-ref` 读真分支、不反推目录名；中途加目录继承该会话既有 `branchPathStyle`。
+- **Plan 零打断（`worktree:implement-plan-in-worktree` / 手机 `worktree.implementPlanInWorktree`）**：单次 `runWorktreeOp(..., { allowPlanAwaiting: true })` 持锁贯穿「派生子会话 → `host.prompt(..., ack:'dispatch')` 等新引擎**真接单** → 源 / 子双侧 `markPlanImplemented` → 本地 `permission.resolved` 折叠源审批卡 → `close(源会话)`」。**严禁向源引擎 `answerPermission`**：reject 同样会被引擎当真实答案并恢复 `running`（Claude / Kimi / dsh / opencode 四条路径实证），等于把源引擎放回源目录继续写盘。首投失败返回 `stage:'prompt-failed'` 并**保留子会话**（已建检出与子会话不当失败回滚），源审批卡不动，重试不会重复建分支；未带 `messageId` 时按最新未实施 `planDoc` 兜底，`planExitRequestId` 一并纳入折叠。
+- **双端同构 UI**：桌面 `ChatView` `⋯` 菜单「在隔离 Worktree 中继续…」每次打开重拉预检、不可用**禁用 + Tip** 点名原因（`archived` / `busy` / `multi-root-unverifiable` / `not-git` / `shadow-unavailable` / `has-changes`），`WorktreeMigrateDialog` 无「携带源目录未提交改动」勾选项、有可选分支名输入；手机 `SessionTitleMenu` 同款条目（禁用态 + 一行截断原因副文案）、`WorktreeMigrateSheet`（Hug Content 抽屉 + 钉底操作区）。两端共用 `@shared-ui/hooks/useWorktreeIsolateController`（预检 nonce 防陈旧、提交防重、分支名行内校验 + 服务端 `INVALID_BRANCH` / `BRANCH_EXISTS` 归槽）与共享 i18n `@shared/i18n/worktreeIsolate`（双端同源键集）。
+- **Plan 实施入口（并排轻次钮）**：桌面 `PlanDocCard` 展开态 / `PlanDocPanel` / `PermissionSheet` 计划审批卡，手机 `MessageBubble` 的 PlanDocCard / `ApprovalCard` 计划抽屉，并排一枚描边次钮「在 Worktree 中实施」；`awaiting` 态照常可点（只 `running` / `starting` / `sending` / `dispatching` 与「在途派生」禁用），在途期间桌面 `1–9` 数字快捷键、`Ctrl+K`、`answerPermissionTo` 与面板批注重审一律锁死，手机 `StreamPane` 阻断主会话工作树上下文穿进子代理转录。
+- **提交后即时解锁**：`has-changes` / `busy` 不写入跨挂载长缓存；被拦期间桌面监听窗口 `focus` 与焦点离开内置 `.xterm` 终端、手机监听前台返回（`visibilitychange` + `focus` 合并去重 + 500ms 冷却）、内置终端抽屉关闭、Plan 审批抽屉重开自动重查，提交完回到界面即可点。
+- **移动端返回栈收口**：新增 `runAfterBackInterceptSettled(fn, { expectClose })` —— 抽屉关闭后等 `history.back()` 的 `popstate` 落定再 `replaceState` 覆盖当前会话帧（契约 69）；`history.back()` 在途时兜底不短于 500ms，`expectClose: true` 禁 pre-paint rAF 抢跑，切会话 / 卸载自动取消挂起回调。
+- **路径边界声明（`workspaceFacts.worktreeIsolateNote`）**：写入子会话 `contextSeed` —— 声明检出 `cwd`、源目录路径只作参考且**禁止修改**、`node_modules` 为共享软链需先摘链再 `npm install / ci / prune`（沿用 §⑭ 选项 A 共享依赖）。不改 `workspaceFactsText` 既有每轮事实块口径。
+- **验证与待实测**：定向 `npx vitest run` **20 文件 / 219 例全绿**（关键锚点：`exactBranch` 撞名抛 `BRANCH_EXISTS` 且多仓回滚、`custom-slug` 防 `a/b` 与 `a-b` 撞目录、`inspectForIsolate` 全提交放行 / 部分提交仍拒 / 软链豁免 / 未诞生 HEAD fail-closed、真实类实例「已提交放行 → 再改一个文件又拒」、Plan 挂起态派生时 `answerPermission` 未被调用、单锁持到首投、`prompt-failed` 保子、`awaiting` 态次钮可点且全局数字快捷键锁定、移动端抽屉关闭后不弹回源会话、`i18nParity` / `i18nEnglishPurity` 对齐）；`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0。按契约 417 **未跑全量**；桌面 Electron 与手机 PWA 真机端到端**待用户实测**。
+- **规范沉淀**：`docs/agents/worktree.md` 新增契约 715（派生新会话模型 / 门禁 fail-closed / 能力位分流）、716（Plan 零打断编排红线）。
 ---
 
 ## 3. 界面交互与双端功能闭环
@@ -177,7 +196,11 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - 合流成功后成功视图定格 600ms 即自动关闭并浮出全局 success Toast（详见下方第 4 条），仍支持合流时勾选「合并后删除隔离区并回到主目录」或保留隔离；
 3. **删除与迁移弹窗**：
    - `WorktreeDeleteDialog`：直观展示未提交文件列表与提交数，提供保留分支安全删除选项；
-   - `WorktreeMigrateDialog`：普通会话一键安全迁移至隔离工作区。
+   - `WorktreeMigrateDialog`：**（2026-11-28 收口）** 普通会话「在隔离 Worktree 中继续…」（入口在 `ChatView` 头部 `⋯` 菜单，不可用置灰 + Tip 点名原因）—— 基于当前对话**派生新的隔离子会话**、可选自定义任务分支名、无「携带源目录未提交改动」勾选项；Plan 三处实施面（`PlanDocCard` / `PlanDocPanel` / `PermissionSheet`）另带并排次钮「在 Worktree 中实施」（`awaiting` 态可点，在途锁全局数字快捷键）。
+
+5. **桌面端 Plan 零打断实施入口（2026-11-28 补齐，契约 715 / 716）**：
+   - `usePlanWorktreeIsolate` 为三处实施面共用预检与直达通道：按 `sessionId + planRequestId + 状态 + 变更刷新 tick + updatedAt + 消息数 + 工作区根签名` 去重单飞，跨入口共享在途忙态；`has-changes` / `busy` 不写长缓存，被拦期监听窗口 `focus` 与焦点离开内置终端后自动重查（提交完即刻解锁）；
+   - 点击后无弹窗、无确认框：主进程单次 `runWorktreeOp` 内派生新隔离子会话 → 等新引擎真接单 → 双端计划卡标已实施 → 本地折叠源审批卡 → 关闭源会话；成功后自动切到子会话并 Toast 分支名，首投失败给 `warn` Toast 并保留子会话。
 4. **桌面端合流成功自动收场（`src/renderer/src/components/WorktreeMergePanel.tsx`，2026-11-18 收口，契约 603）**：
    - **痛点与判据**：`worktreeMergeFinalize` 成功后桌面端停在成功视图、必须再点「完成」才关窗，而移动端同一终态早已按契约 83 定格 600ms 自动收起抽屉并弹全局 Toast——同一交互只规划了移动端，属**功能设计遗漏收口（双端交互不一致）**；
    - **改法**：成功视图（逐仓绿勾 + `→` 基线短哈希）保留 600ms 后自动 `closeWorktreeMerge()`；结果文案（`worktreeMergeSuccessReturned` / `worktreeMergeSuccessKept`）在关闭同时经全局 `showToast({ message, kind: 'success' })` 承接；自动离场定时器在手动关闭（X / Esc / 完成）、切会话、面板卸载时清理，触发时校验 `worktreeMergeSessionId` 仍指向原目标，避免旧定时器关掉定格期内重开的同会话面板；finalize 失败仍留在面板并上常驻失败卡；
@@ -244,12 +267,23 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
     - **改法（钉底操作区）**：把 dirty 态的标题输入框与两枚动作钮整体移出滚动区，改为卡片直接子节点的 `shrink-0 px-4 pb-4` 钉底操作区；卡片高度压缩只作用于文件清单滚动区，输入框与按钮始终留在键盘上方。与既有 `ExportSheet` / `RaceTuneSheet` / `SessionPickerSheet` 的「滚动区 `min-h-0 flex-1` + 底栏 `shrink-0`」范式同源，未给 `Sheet` 公共壳新增 API。
     - **回归锚点（`WorktreeMergeSheet.test.tsx`）**：为该用例铺设 `visualViewport` 键盘几何环境（jsdom 原生无该 API，不铺设时 `useKeyboardInset` 恒 0、键盘路径不可测），断言卡片被抬到键盘上方并扣掉键盘高度后：标题输入与两枚动作钮**不在**滚动容器内、其容器为卡片直接子节点且含 `shrink-0`（不参与 flex 压缩）。对旧结构实测转红（`scroll.contains(input) === true`），对修复后转绿。
     - **验证**：`WorktreeMergeSheet.test.tsx` 17/17 PASS；键盘避让 + 兄弟抽屉 6 文件 44/44 PASS；移动端全量 190/191 文件、1240/1241 用例 PASS（唯一失败 `ArchivePage.searchSwipe.test.tsx` 已在干净树复现为存量失败，与本次无关）；`typecheck:mobile` 0 错误；`scope:check` 通过。Chromium 真机视口（412×915 + 320px 键盘）像素级对账：修复前输入框底 657 / 键盘顶 595（被盖 62px）、「立即提交」底 710（被盖 115px）、「让 AI 提交」底 755（被盖 160px）；修复后三者分别为 481 / 534 / 579，全部落在键盘上方，文件清单仍可独立滚动。
+
+11. **移动端派生隔离 Worktree 与 Plan 零打断实施入口（2026-11-28 补齐，契约 715 / 716）**：
+    - **标题菜单同构入口**：`SessionTitleMenu` 组 1 新增「在隔离 Worktree 中继续…」—— 菜单打开时懒拉 `worktree.isolatePrecheck`（nonce 防陈旧；切会话 / 状态 / 工作区变化即失效），不可用时禁用并给一行截断原因副文案（`has-changes` 会点名剩余未提交件数）；点击开 `WorktreeMigrateSheet`（Hug Content 抽屉 + 钉底「取消 / 创建并切换」），无「携带改动」勾选项，分支名可选并实时校验；
+    - **Plan 1A 零打断**：`MessageBubble` 的 PlanDocCard 与 `ApprovalCard` 计划评审抽屉里并排「在 Worktree 中实施」（`awaiting` 态可点，只 `running` / `starting` / `sending` / `dispatching` / 应用内在途忙态禁用），点击无弹窗直接派生并切到新会话；`StreamPane` 把主会话工作树上下文截断，子代理转录 / 赛马泳道不会出现该入口；
+    - **返回栈与解锁**：抽屉关闭后经 `runAfterBackInterceptSettled` 等 `popstate` 落定再 `replaceState` 覆盖当前会话帧（契约 69），慢设备下不会被迟到回退弹回源会话；被 `has-changes` 拦截期间监听前台返回（`visibilitychange` + `focus` 合并去重）、内置终端抽屉关闭与 Plan 审批抽屉重开自动重查，提交后回到界面即自动解锁。
 ---
 ## 4. 关键改动文件
 
 | 模块 / 路径 | 核心作用 |
 |---|---|
-| `src/main/worktree/WorktreeService.ts` | Worktree 核心服务单例，实现创建、恢复、预检、合流预演、原子推进、中途迁移与迁移修复；实现 `gitExact` 保证迁移补丁逐字节保真无损输出。**（2026-10-05）** 合流重叠分类改三点 diff 口径（`merge-base..task`）根除基线超前假对撞；新增 `ffWithAutoStash` 自动临时收起通道（纯修改型未暂存重叠）+ `rollbackBaseFf` 行级冲突全回滚 + `stashResidues` 残留扫描；`GIT_LITERAL_PATHSPECS=1` 全程挂载；被忽略文件检测改逐候选 `lstatSync`（替代 >120s 全树扫描）；`quickCommit` 加 `--no-verify`（旧快照钩子脚本缺失不再挡提交） |
+| `src/main/engine/session/worktreeBranchOut.ts` | **（2026-11-28 新增）** 会话中途派生隔离 Worktree 垂直切片：门禁评估（`evaluateWorktreeIsolateEligibility`）、派生新隔离子会话（`branchSessionToWorktree`）、Plan 零打断实施（`implementPlanInWorktree`）；只经窄接口 host，不 import `SessionManager`、不写引擎名字面量，引擎交接按 `EngineManifest.worktreeForkNativeCwdSafe` 分流 |
+| `src/shared/worktreeIsolate.ts` / `src/shared/worktreeBranchName.ts` / `src/shared/i18n/worktreeIsolate.ts` | **（2026-11-28 新增）** 派生隔离区共享契约：不可用原因与文案键映射、提交错误解析（`INVALID_BRANCH` / `BRANCH_EXISTS` / 通用）、Git 分支名校验与单段安全 slug、双端同源词条 |
+| `src/shared-ui/hooks/useWorktreeIsolateController.ts` | **（2026-11-28 新增）** 「在隔离 Worktree 中继续」弹窗 / 抽屉的双端无头状态机（只依赖 `react` + `@shared/*`）：预检 nonce 防陈旧、提交防重、分支名实时校验与服务端错误归槽 |
+| `mobile/src/components/WorktreeMigrateSheet.tsx` | **（2026-11-28 新增）** 手机端派生隔离区抽屉：消费共享无头控制器，无「携带改动」勾选项、Hug Content 卡片 + 钉底「取消 / 创建并切换」，成功后 `upsertSession` + `replaceState` 切到子会话 |
+| `mobile/src/hooks/useBackIntercept.ts` | **（2026-11-28 新增）** `runAfterBackInterceptSettled`：等模态返回拦截的 `history.back()` 与 `popstate` 落定后再替换路由（契约 69 配套）；`history.back()` 在途时兜底不短于 500ms，`expectClose` 禁 pre-paint rAF 抢跑 |
+| `src/renderer/src/hooks/usePlanWorktreeIsolate.ts` | **（2026-11-28 新增）** 桌面 Plan 三处实施面共用的「在 Worktree 中实施」预检缓存与零打断直达 Hook（按会话 + 计划卡去重单飞、在途忙态跨入口共享、提交后焦点 / 终端离焦自动重查） |
+| `src/main/worktree/WorktreeService.ts` | Worktree 核心服务单例，实现创建、恢复、预检、合流预演、原子推进、中途迁移与迁移修复；**（2026-11-28）** 新增 `create({ exactBranch, pathStyle })` 严格分支名（非法 `INVALID_BRANCH` / 撞名 `BRANCH_EXISTS` 且不自动 `-2`、多仓撞名全量回滚）与 `custom-slug` 落盘目录，`inspectForIsolate` 按 git `HEAD` 精确核验本会话改动是否已提交；实现 `gitExact` 保证迁移补丁逐字节保真无损输出。**（2026-10-05）** 合流重叠分类改三点 diff 口径（`merge-base..task`）根除基线超前假对撞；新增 `ffWithAutoStash` 自动临时收起通道（纯修改型未暂存重叠）+ `rollbackBaseFf` 行级冲突全回滚 + `stashResidues` 残留扫描；`GIT_LITERAL_PATHSPECS=1` 全程挂载；被忽略文件检测改逐候选 `lstatSync`（替代 >120s 全树扫描）；`quickCommit` 加 `--no-verify`（旧快照钩子脚本缺失不再挡提交） |
 | `src/main/worktree/sharedDeps.ts` | 隔离检出共享依赖软链单点模块：浅扫 package 根（≤3 层），两侧 package-lock.json 逐字节一致时 junction 到源仓 node_modules，开箱即跑 typecheck/vitest |
 | `src/main/worktree/WorktreeService.test.ts` | 覆盖单目录、子目录、同仓多目录、非 git 混合、删除预检、恢复自愈、junction 摘链穿透回归以及共享依赖软链安全闸口等 18 项系统级单测 |
 | `src/main/worktree/WorktreeMerge.test.ts` | 覆盖纯 FF、update-ref CAS 防竞态、merge-tree 预演、冲突解决、abort、existing 附着、迁移携带、diff 尾部空上下文行不被 trim（corrupt patch 回归）、**自动临时收起通道成功/行级冲突全回滚/暂存态硬阻断/被忽略同名文件与空目录阻断/`-uall` 目录形展开/基线超前分叉假对撞/崩溃残留扫描/quickCommit 钩子脚本缺失** 等 37 项合流单测 |
@@ -272,7 +306,7 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 | `src/renderer/src/components/WorktreeMergePanel.test.tsx` | 桌面端合流面板单元测试（覆盖无冲突 finalize / dispatch 失败 / 非末引用禁用 / dirty 快速提交 / noop 提示 / blocked 展示 / 标题输入框 hover 与 focus 显隐 clear 按钮及点击清空并保留 focus / **合流成功定格 600ms 自动关闭并派发 success Toast**，**含常驻失败卡用例**，15/15 PASS） |
 | `src/renderer/src/components/WorktreeMergeBar.tsx` | 桌面端会话内合流行条，busy 时 BrandSpinner 与真实合流状态解耦展示（含单测） |
 | `src/renderer/src/components/WorktreeDeleteDialog.tsx` | 桌面端会话删除未合流数据安全阻断与确认弹窗 |
-| `src/renderer/src/components/WorktreeMigrateDialog.tsx` | 桌面端中途迁移至隔离工作区确认弹窗 |
+| `src/renderer/src/components/WorktreeMigrateDialog.tsx` | 桌面端派生隔离 Worktree 确认弹窗：接入共享无头控制器，无「携带源目录未提交改动」勾选项、可选自定义任务分支名（行内校验 + 服务端撞名 / 非法归槽）、预检失败可重试、成功切入新隔离子会话并弹 Toast |
 | `mobile/src/components/WorktreeToggle.tsx` | 移动端新建会话工作区隔离抽屉开关组件 |
 | `mobile/src/pages/HomePage.tsx` | 移动端首页：创建会话重构 catch 链，优先按 NOT_GIT 归因唤起非 Git 确认弹层并支持转普通模式，根除通用 -32602 截胡 |
 | `mobile/src/pages/HomePage.worktree.test.tsx` | 移动端 Worktree 开关预查与创建会话单元测试（对齐真实服务端 -32602 错误码，覆盖非 Git 目录降级确认） |
@@ -373,6 +407,9 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
     - 纯聊天父会话（`chatMode:'chat'`）不继承 scratch / workspace / worktree，子会话走独立 `makeScratchDir` 并保持 `chat` 模式；跨引擎信任只在检出建成后对非托管（直通）目录补写，托管检出由 `WorktreeService` 的 `inheritTrusted` 负责，建 worktree 失败不会提前污染源仓信任。
     - `forkFrom` / `create` 的降级 `warnings` 同时写入父会话消息流（`⚠ [<子任务名>] …`，契约 369），XAgent 子会话销毁后提示仍可见；`absorbChanges` 改为 async 并等待子会话扫描落定，父会话切到同工作区其他有效根也能吸纳。
     - 验证：`npx vitest run src/main/engine/session/sessionCoordinators.unit.test.ts` **17 例全绿**（shared 继承、嵌套 forkFrom、chat 隔离、信任边界、警告透传、删除清理）；按契约 417 **未跑全量**。
-
+18. **会话中途派生隔离 Worktree 与 Plan 零打断实施验证（2026-11-28 补齐，契约 715 / 716）**：
+    - 定向 `npx vitest run src/shared/worktreeBranchName.test.ts src/shared/worktreeIsolate.test.ts src/shared-ui/hooks/useWorktreeIsolateController.test.tsx src/main/worktree/WorktreeService.test.ts src/main/engine/changeTracker.isolate.test.ts src/main/engine/session/worktreeBranchOut.test.ts src/main/engine/session/sessionWorktreeCoordinator.worktreeIsolate.test.ts src/main/remote/remoteService.worktreeIsolate.test.ts src/renderer/src/hooks/usePlanWorktreeIsolate.test.tsx src/renderer/src/components/WorktreeMigrateDialog.test.tsx src/renderer/src/components/stream/leaves/PlanDocCard.test.tsx src/renderer/src/components/PermissionSheet.test.tsx mobile/src/hooks/useBackIntercept.test.tsx mobile/src/pages/session/useWorktreeIsolateAction.test.tsx mobile/src/components/WorktreeMigrateSheet.test.tsx mobile/src/components/SessionTitleMenu.test.tsx mobile/src/components/MessageBubble.worktreePlan.test.tsx mobile/src/components/ApprovalCard.test.tsx test/i18nParity.test.ts test/i18nEnglishPurity.test.ts` → **20 文件 / 219 例全绿**；
+    - 关键锚点：`exactBranch` 非法 / 撞名分流与多仓回滚、`custom-slug` 防 `a/b` 与 `a-b` 撞目录、`inspectForIsolate` 全提交放行 / 部分提交仍拒 / 共享软链豁免 / 未诞生 HEAD fail-closed、真实临时 Git 仓库 + 真实 `SessionWorktreeCoordinator`/`ChangeTracker` 实例的「提交后放行 → 再改一个文件又拒」、Plan 挂起态派生全程未调用 `answerPermission`、`runWorktreeOp` 单锁持到首投、`prompt-failed` 保留子会话、`awaiting` 态次钮可点而全局 `1–9` / `Ctrl+K` 被锁、移动端抽屉关闭后不弹回源会话；
+    - `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；按契约 417 **未跑全量**；桌面 Electron 与手机 PWA 真机端到端**待用户实测**：① 干净会话 `⋯` / 标题菜单「在隔离 Worktree 中继续…」→ 可填自定义分支名 → 创建后顶栏出现该分支、原会话与其终端 / 预览完好；② 改一个文件不提交 → 条目置灰并点名「N 个未提交的文件改动」，commit 后自动解锁；③ Plan 评审 `awaiting` 态点「在 Worktree 中实施」→ 无弹窗直接进入隔离会话并开始实施，源会话审批卡收口、源目录 0 改动。
 ---
 > [← 返回功能索引](../index.md)

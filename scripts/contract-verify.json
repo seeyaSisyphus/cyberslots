@@ -3664,6 +3664,36 @@
         "src/shared/xagent.ts",
         "src/main/engine/mcpToolHints.ts"
       ]
+    },
+    "715": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/worktreeBranchOut.test.ts",
+        "src/main/engine/session/sessionWorktreeCoordinator.worktreeIsolate.test.ts",
+        "src/main/engine/changeTracker.isolate.test.ts",
+        "src/main/worktree/WorktreeService.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/worktreeBranchOut.ts",
+        "src/main/worktree/WorktreeService.ts",
+        "src/main/engine/changeTracker.ts",
+        "src/shared/worktreeIsolate.ts",
+        "src/shared-ui/hooks/useWorktreeIsolateController.ts"
+      ]
+    },
+    "716": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/worktreeBranchOut.test.ts",
+        "src/renderer/src/hooks/usePlanWorktreeIsolate.test.tsx",
+        "mobile/src/pages/session/useWorktreeIsolateAction.test.tsx"
+      ],
+      "owner": [
+        "src/main/engine/session/worktreeBranchOut.ts",
+        "src/main/engine/session/sessionWorktreeCoordinator.ts",
+        "src/renderer/src/hooks/usePlanWorktreeIsolate.ts",
+        "mobile/src/pages/session/useWorktreeIsolateAction.ts"
+      ]
     }
   }
 }
