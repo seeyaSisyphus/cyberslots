@@ -136,6 +136,8 @@
 
 ### ⑦ 独立窗口 WebAPK 状态栏 manifest 烘焙深色对齐与高对比度图标收口（2026-09-13 追加，详见 [§4.196 独立文档](04-196-mobile-webapk-statusbar-theme-fallback-and-contrast.md)）
 
+> **2026-11-28 后续演进**：本节「`resolveStatusBarColor` 在独立窗口未进边到边时恒定降级写 `#1b1814`」**已不再是现行行为** —— 运行期 `<meta name="theme-color">` 现无条件跟随主题（浅色 `#ffffff` / 深色 `#1b1814`），`index.html` 首帧也不再分叉；回退基准与真机验证口径见 [04-196 §6](04-196-mobile-webapk-statusbar-theme-fallback-and-contrast.md#6-2026-11-28-追加放开独立窗口锁色兜底--运行期-theme-color-无条件跟随主题待真机复核)。
+
 - **演进背景与机制澄清**：
   Chromium WebAPK 在独立窗口模式下，系统状态栏底色会被锁死在安装期 `manifest.json` 的 `theme_color` 烘焙值（现与深色启动闪屏同源设为 `#1b1814`）。运行时无论通过 JavaScript 怎样修改 meta 标签，真实状态栏底色均不改变，meta 变动仅会反转系统图标文字对比度（亮色写深色图标、暗色写浅色图标）。若误写纯白 `#ffffff`，系统会误判为浅底而强行启用黑色图标，导致「深底配黑字」不可读；
 - **双底色同源对齐与分流**：
