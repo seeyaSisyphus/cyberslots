@@ -196,14 +196,15 @@ describe('源码形状锚点（迁移不得回退）', () => {
     expect(text).not.toContain('bg-black/');
   });
 
-  it('顶栏通知中心 / 设备负载浮层使用 PopoverSurface（不再裸 fixed / body portal）', () => {
+  it('顶栏通知中心 / 设备负载 / 控制状态浮层使用 PopoverSurface（不再裸 fixed / body portal）', () => {
     for (const [file, source] of [
-      ['NotificationCenterButton.tsx', 'header.notification'],
-      ['DeviceOverloadBadge.tsx', 'header.deviceOverload'],
+      ['NotificationCenterButton.tsx', 'source="header.notification"'],
+      ['DeviceOverloadBadge.tsx', 'source="header.deviceOverload"'],
+      ['ControlStatusBadges.tsx', 'source={`header.control.${desc.kind}`}'],
     ] as const) {
       const text = src(file);
       expect(text, file).toContain('<PopoverSurface');
-      expect(text, file).toContain(`source="${source}"`);
+      expect(text, file).toContain(source);
       expect(text, file).not.toContain('fixed inset-0');
     }
   });

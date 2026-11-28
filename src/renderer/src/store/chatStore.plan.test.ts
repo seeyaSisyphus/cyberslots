@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import type { EngineEvent, UnifiedMessage } from '@shared/types';
 
 import { foldMessages as foldMessage } from '@shared/messageFold';
+import { applyOps, diffMessages } from '@shared/messageOps';
 
 type PlanEvent = Extract<EngineEvent, { type: 'plan.update' }>;
 
@@ -54,6 +55,24 @@ describe('foldMessage plan.update：会话级回填卡不进对话流', () => {
     expect(backfill.map((m) => (m.kind === 'plan' ? m.turnId : -1))).toEqual([3, 0]);
     expect(backfill[0]!.id).toBe(live[0]!.id);
     expect(backfill[1]).toMatchObject({ sessionLevel: true });
+  });
+
+  it('非尾 sessionLevel 回填重挂尾部换新 id，不触发 diffMessages 重排错误', () => {
+    const first = foldMessage([], planEvent({ turnId: 0, sessionLevel: true }));
+    const withLater: UnifiedMessage[] = [
+      ...first,
+      { kind: 'text', id: 'later-1', turnId: 1, text: '后续回复', streaming: false, createdAt: 2 },
+    ];
+    const next = foldMessage(
+      withLater,
+      planEvent({ turnId: 0, sessionLevel: true, entries: [{ content: '任务C', status: 'in_progress' }] }),
+    );
+    expect(planMsgs(next)).toHaveLength(1);
+    expect(next[next.length - 1]).toMatchObject({ kind: 'plan', turnId: 0, sessionLevel: true });
+    expect(next[next.length - 1]!.id).not.toBe(first[0]!.id);
+    expect(next[next.length - 1]!.createdAt).toBe(first[0]!.createdAt);
+    const ops = diffMessages(withLater, next);
+    expect(applyOps(withLater, ops)).toEqual(next);
   });
 });
 

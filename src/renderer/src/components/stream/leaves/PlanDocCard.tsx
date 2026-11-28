@@ -4,10 +4,11 @@
  */
 
 import { useState } from 'react';
-import { Check, Copy, Download, Lightbulb, Maximize2, Minimize2, Play, X } from 'lucide-react';
+import { Check, Copy, Download, GitBranch, Lightbulb, Maximize2, Minimize2, Play, X } from 'lucide-react';
 
 import type { UnifiedMessage } from '@shared/types';
 import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
+import { isPlanWorktreeIsolateBusy, usePlanWorktreeIsolate } from '../../../hooks/usePlanWorktreeIsolate';
 import { useT } from '../../../i18n';
 import { downloadMarkdown, extractPlanTitle } from '../../../planDoc';
 import { useChatStore } from '../../../store/chatStore';
@@ -40,13 +41,26 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
     }
     return st === 'running' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
   });
+  // 「在 Worktree 中实施」专门用于替代源会话的 awaiting 计划审批，仅在运行/启动/投递或隔离在途时禁用。
+  const isolateActionBusy = useChatStore((s) => {
+    const st = s.sessions.find((m) => m.id === sessionId)?.status;
+    return st === 'running' || st === 'starting' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
+  });
   // 赛马角色会话：实施走赛马自己的「定稿→Builder」链路，隐藏旁路
   // 「按此计划实施」按钮；赛马视图无右侧预览面板，点卡改开弹窗预览。
   const isRaceRole = useRaceStore((s) =>
     Object.values(s.races).some((g) => Object.values(g.sessions).includes(sessionId)),
   );
+  const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
+  const hasWorktree = useChatStore((s) => Boolean(s.sessions.find((m) => m.id === sessionId)?.worktree));
   const [modalOpen, setModalOpen] = useState(false);
   const { isCopied, copy: copyText } = useCopyFeedback();
+  const planWt = usePlanWorktreeIsolate({
+    sessionId,
+    enabled: !msg.streaming && !isRaceRole && !archived && !hasWorktree && !msg.planImplemented && !previewing,
+    messageId: msg.id,
+    planRequestId: msg.planExitRequestId,
+  });
 
   const title = extractPlanTitle(msg.text) ?? t('planCardTitle');
   // 计划正文的游离围栏归一已收敛进唯一渲染壳 MdRender（见下方两个站点），
@@ -58,6 +72,7 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
   };
 
   const implement = (): void => {
+    if (isPlanWorktreeIsolateBusy(sessionId)) return;
     // 一次性按钮：先落标记（按钮随即隐藏并随消息持久化），再触发实施。
     useChatStore.getState().markPlanImplemented(sessionId, msg.id);
     if (msg.planExitRequestId) {
@@ -72,17 +87,30 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
 
   // 「按此计划实施」按钮本体：完整卡片态放进卡片内部底部；预览收起态（单行小条）放进小条内。
   // 描边胶囊低调样式（对齐 PermissionSheet 次级按钮），不用明黄 accent 实心；planImplemented 后永久隐藏。
+  const implementBusy = busy || planWt.busy;
+  const isolateBusy = isolateActionBusy || planWt.busy;
   const implementButton = !msg.streaming && !isRaceRole && !msg.planImplemented && (
-    <Tip content={t('running')} disabled={!busy}>
+    <Tip content={planWt.busy ? t('worktreeIsolatePlanBusy') : t('running')} disabled={!implementBusy}>
     <button
       onClick={implement}
-      disabled={busy}
-      className="inline-flex items-center gap-1.5 rounded-full border border-line px-3.5 py-1 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+      disabled={implementBusy}
+      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-line px-3.5 py-1 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
     >
-      <Play size={12} />
+      <Play size={12} className="shrink-0" />
       {t('planImplement')}
     </button>
     </Tip>
+  );
+  const isolateButton = !msg.streaming && !isRaceRole && !msg.planImplemented && planWt.eligible && (
+    <button
+      type="button"
+      onClick={() => void planWt.implementInWorktree()}
+      disabled={isolateBusy}
+      className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-line px-3.5 py-1 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+    >
+      {planWt.busy ? <BrandSpinner size={12} className="shrink-0" /> : <GitBranch size={12} className="shrink-0" />}
+      {planWt.busy ? t('worktreeIsolatePlanBusy') : t('worktreeIsolatePlanBtn')}
+    </button>
   );
 
   // 预览中 → 收起成单行小条（图二），右侧收缩图标关闭预览。
@@ -172,10 +200,13 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
           />
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-bg-panel to-transparent" />
         </div>
-        {/* 卡片内底部：按此计划实施（点击不触发卡片展开预览） */}
-        {implementButton && (
+        {/* 卡片内底部：在 Worktree 中实施（可选） + 按此计划实施（点击不触发卡片展开预览） */}
+        {(isolateButton || implementButton) && (
           <div className="border-t border-line px-4 py-2.5" onClick={(e) => e.stopPropagation()}>
-            <div className="flex justify-end">{implementButton}</div>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {isolateButton}
+              {implementButton}
+            </div>
           </div>
         )}
       </div>

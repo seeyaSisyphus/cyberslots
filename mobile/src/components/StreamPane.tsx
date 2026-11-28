@@ -20,7 +20,7 @@ import {
 import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
 import { BackToBottom } from './BackToBottom';
-import { renderItemKey, type buildRenderItems, type StreamRenderContext } from './streamContext';
+import { renderItemKey, StreamRenderCtxContext, type buildRenderItems, type StreamRenderContext } from './streamContext';
 import { RenderItemNode } from './StreamItems';
 
 /** 距底 < 48px 视为「贴底」——跟随态判定口径。 */
@@ -382,44 +382,46 @@ export function StreamPane({
           checkOlderFromScroll();
         }}
       >
-        {before}
-        {hasOlder && items.length > 0 && onLoadOlder && (
-          <div className="mb-2 flex justify-center py-0.5">
-            <button
-              type="button"
-              data-testid="stream-pane-load-older"
-              disabled={loadingOlder}
-              onClick={() => triggerOlder({ manual: true })}
-              className="flex min-h-[26px] items-center gap-1.5 rounded-full px-3 py-1 text-[11px] leading-[16px]"
-              style={{
-                color: loadingOlder ? 'var(--ink-soft)' : 'var(--ink-faint)',
-                background: 'var(--bg-panel)',
-                border: '1px solid var(--line)',
-              }}
-            >
-              {loadingOlder ? (
-                <>
-                  <BrandSpinner size={11} color="var(--accent)" /> {t('loadingOlder')}
-                </>
-              ) : (
-                <span>↑ {t('loadOlderMessages')}</span>
-              )}
-            </button>
-          </div>
-        )}
-        {items.length ? (
-          <div key={scrollKey} ref={contentRef} className="space-y-2 text-[13px]" style={{ overflowWrap: 'anywhere' }}>
-            {items.map((it) => {
-              const key = renderItemKey(it);
-              return (
-                <div key={key} data-msg-id={renderItemHeadId(it) ?? key} data-item-key={key}>
-                  <RenderItemNode it={it} ctx={ctx} />
-                </div>
-              );
-            })}
-          </div>
-        ) : empty}
-        {after}
+        <StreamRenderCtxContext.Provider value={null}>
+          {before}
+          {hasOlder && items.length > 0 && onLoadOlder && (
+            <div className="mb-2 flex justify-center py-0.5">
+              <button
+                type="button"
+                data-testid="stream-pane-load-older"
+                disabled={loadingOlder}
+                onClick={() => triggerOlder({ manual: true })}
+                className="flex min-h-[26px] items-center gap-1.5 rounded-full px-3 py-1 text-[11px] leading-[16px]"
+                style={{
+                  color: loadingOlder ? 'var(--ink-soft)' : 'var(--ink-faint)',
+                  background: 'var(--bg-panel)',
+                  border: '1px solid var(--line)',
+                }}
+              >
+                {loadingOlder ? (
+                  <>
+                    <BrandSpinner size={11} color="var(--accent)" /> {t('loadingOlder')}
+                  </>
+                ) : (
+                  <span>↑ {t('loadOlderMessages')}</span>
+                )}
+              </button>
+            </div>
+          )}
+          {items.length ? (
+            <div key={scrollKey} ref={contentRef} className="space-y-2 text-[13px]" style={{ overflowWrap: 'anywhere' }}>
+              {items.map((it) => {
+                const key = renderItemKey(it);
+                return (
+                  <div key={key} data-msg-id={renderItemHeadId(it) ?? key} data-item-key={key}>
+                    <RenderItemNode it={it} ctx={ctx} />
+                  </div>
+                );
+              })}
+            </div>
+          ) : empty}
+          {after}
+        </StreamRenderCtxContext.Provider>
       </div>
       {showBackToBottom && (
         <BackToBottom show={!atBottom && items.length > 0} onClick={() => {

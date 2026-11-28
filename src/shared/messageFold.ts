@@ -23,6 +23,7 @@ import { planModeSupported } from './types';
 import { isEngineProbeNotice } from './engineProbeNotice';
 import { xagentDispatchSignature } from './xagentDispatch';
 import { buildErrorDetail, normalizeErrorMessage } from './errorDetail';
+import { planEntriesEqual, stringArrayEqual } from './messageToolPatch';
 import { isTerminalToolStatus } from './workflowSettle';
 import {
   collapsePlanDocsPerTurn,
@@ -186,25 +187,60 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       // 既有工具卡的就地刷新（状态/进度更新）不插入新块 —— 不得动尾部文本段的
       // streaming：kimi 在正文流式输出途中会对仍在跑的工具高频推 tool_call_update，
       // 每次误收尾都会把一条回复切成几十条碎消息（实测正文中字、行内代码被劈开）。
-      const idx = messages.findIndex((m) => m.kind === 'tool_call' && m.toolCallId === event.toolCallId);
+      // 倒扫定位：活跃工具卡集中在消息尾，13k+ 长会话由 O(N) 降至 O(1)。
+      let idx = -1;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i]!;
+        if (m.kind === 'tool_call' && m.toolCallId === event.toolCallId) {
+          idx = i;
+          break;
+        }
+      }
       if (idx >= 0) {
         const prev = messages[idx]!;
         if (prev.kind !== 'tool_call') return messages;
-        // 首个终态 status 到达时定格工具执行耗时（会话用量「工具调用」栏）。
+        // 首个终态 status 到达时定格工具执行耗时（会话用量「工具调用」栏）；
+        // 原卡跨波次重开回进行中时清掉上一波次终态耗时，待本波结算再重新定格。
+        const waveChanged = (event.content?.subagent?.wave ?? 1) > (prev.content?.subagent?.wave ?? 1);
         const durationMs =
-          prev.durationMs ??
-          (isTerminalToolStatus(event.status) ? Math.max(0, now - prev.createdAt) : undefined);
+          waveChanged && !isTerminalToolStatus(event.status)
+            ? undefined
+            : (prev.durationMs ??
+                (isTerminalToolStatus(event.status) ? Math.max(0, now - prev.createdAt) : undefined));
+        const title = event.title ?? prev.title;
+        const toolKind = event.toolKind ?? prev.toolKind;
+        const toolName = event.toolName ?? prev.toolName;
+        const status = event.status ?? prev.status;
+        const content = mergeToolContent(prev.content, event.content, isTaskLikeToolCall(prev), isTerminalToolStatus(event.status));
+        const locations =
+          event.locations === undefined
+            ? prev.locations
+            : stringArrayEqual(prev.locations, event.locations)
+              ? prev.locations
+              : event.locations;
+        // 相同内容帧直接跳过（零数组拷贝、零 diff、零 journal/IPC 写放大）。
+        if (
+          title === prev.title &&
+          toolKind === prev.toolKind &&
+          toolName === prev.toolName &&
+          status === prev.status &&
+          content === prev.content &&
+          locations === prev.locations &&
+          durationMs === prev.durationMs
+        ) {
+          return messages;
+        }
         const merged: UnifiedMessage = {
           ...prev,
-          title: event.title ?? prev.title,
-          toolKind: event.toolKind ?? prev.toolKind,
-          toolName: event.toolName ?? prev.toolName,
-          status: event.status ?? prev.status,
-          content: mergeToolContent(prev.content, event.content, isTaskLikeToolCall(prev), isTerminalToolStatus(event.status)),
-          locations: event.locations ?? prev.locations,
+          title,
+          toolKind,
+          toolName,
+          status,
+          content,
+          locations,
           durationMs,
         };
-        const next = [...messages];
+        const next = messages.slice();
         next[idx] = merged;
         return next;
       }
@@ -230,29 +266,50 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
     }
 
     case 'plan.update': {
-      // 会话级待办回填（引擎持久待办的启动同步，如 opencode resume 拉账）：
+      // 会话级待办回填（引擎持久待办的启动同步，如 opencode resume 拉账 / omp get_state）：
       // 不属于任何对话回合，不落内联卡片，只作输入框上方 PlanWidget 的数据源。
-      // 每次回填把卡片重挂到尾部 —— PlanWidget 取「数组最后一条 plan」，
-      // 不重挂会拿到旧回合的陈旧卡。
+      // 每次回填把卡片放在尾部（PlanWidget 与手机端尾窗只取数组最后一条 plan）：
+      //  - 旧卡已在尾部：原位更新并保持 id/createdAt 稳定，内容未变则直接跳过；
+      //  - 旧卡不在尾部：摘除旧卡并在尾部以**新 id**追加，严禁把同一个旧 id 从中间移到尾部 ——
+      //    那会触发 diffMessages 防重排红线抛错，强制 56MB+ 全历史重水合。
       if (event.sessionLevel) {
         const hit = messages.findIndex((m) => m.kind === 'plan' && m.turnId === event.turnId);
         const prev = hit >= 0 ? (messages[hit] as Extract<UnifiedMessage, { kind: 'plan' }>) : undefined;
+        if (prev && hit === messages.length - 1) {
+          if (prev.sessionLevel === true && planEntriesEqual(prev.entries, event.entries)) return messages;
+          const next = messages.slice();
+          next[hit] = { ...prev, entries: event.entries, sessionLevel: true };
+          return next;
+        }
         const card: UnifiedMessage = {
           kind: 'plan',
-          id: prev?.id ?? uuid(),
+          id: uuid(),
           turnId: event.turnId,
           entries: event.entries,
           sessionLevel: true,
           createdAt: prev?.createdAt ?? now,
         };
-        return [...messages.filter((_, i) => i !== hit), card];
+        if (hit < 0) return [...messages, card];
+        const next = messages.slice();
+        next.splice(hit, 1);
+        next.push(card);
+        return next;
       }
       // 既有计划面板（同回合）的就地刷新不插入新块 —— 同 tool.upsert，不得
       // 误收尾尾部流式文本段。
-      const idx = messages.findIndex((m) => m.kind === 'plan' && m.turnId === event.turnId);
+      let idx = -1;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i]!;
+        if (m.kind === 'plan' && m.turnId === event.turnId) {
+          idx = i;
+          break;
+        }
+      }
       if (idx >= 0) {
-        const next = [...messages];
-        next[idx] = { ...(next[idx] as Extract<UnifiedMessage, { kind: 'plan' }>), entries: event.entries };
+        const prev = messages[idx] as Extract<UnifiedMessage, { kind: 'plan' }>;
+        if (planEntriesEqual(prev.entries, event.entries)) return messages;
+        const next = messages.slice();
+        next[idx] = { ...prev, entries: event.entries };
         return next;
       }
       const base = endStreaming(messages, now);

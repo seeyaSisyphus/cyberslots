@@ -208,7 +208,7 @@ export function FolderBrowserModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex h-[600px] max-h-[85vh] w-[540px] max-w-[92vw] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
+        className={`flex h-[740px] max-h-[88vh] w-[860px] max-w-[92vw] flex-col overflow-hidden rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
       >
         {/* 顶部标题栏 */}
         <div className="flex items-center justify-between px-5 pb-2 pt-4">
@@ -341,7 +341,7 @@ export function FolderBrowserModal({
               }`}
             >
               {viewMode === 'grid' ? (
-                <div className="grid grid-cols-4 gap-2.5 p-1">
+                <div className="grid grid-cols-3 gap-2.5 p-1 sm:grid-cols-4 md:grid-cols-5">
                   {sortedDirs.map((d) => {
                     const isSelected = multi ? cart.has(d.path) : selectedDir?.path === d.path;
                     return (

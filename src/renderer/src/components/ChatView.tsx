@@ -10,7 +10,6 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
-  Bot,
   Bug,
   CircleAlert,
   CalendarClock,
@@ -27,7 +26,6 @@ import {
   Lock,
   LockOpen,
   MessagesSquare,
-  Monitor,
   PanelRightClose,
   PanelRightOpen,
   Pencil,
@@ -45,7 +43,7 @@ import { useSessionActivity } from '../hooks/useSessionActivity';
 import { isSessionBoundToTask } from '@shared/cronTargets';
 import { fmtTurnElapsed } from '@shared/format';
 import type { UnifiedMessage } from '@shared/types';
-import type { WorktreeInspectResult } from '@shared/ipc';
+import { worktreeIsolateIneligibleMessageKey, type WorktreeIsolatePrecheck } from '@shared/worktreeIsolate';
 import type { WebViewState } from '@shared/webBrowser';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
@@ -137,7 +135,6 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 发送/主进程投递在途（用户刚发消息、引擎尚未回 starting/running 的窗口），
   // 心跳与忙碌提示统一按「启动中」处理，避免误显空闲或「执行中」。
   const dispatching = useChatStore((s) => !!(s.sending[sessionId] || s.dispatching[sessionId]));
-  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   // 无值用模块级常量回退：选择器若每次快照都返回新的 []，会让 ChatView
   // 在任意无关 store 更新时无谓重渲染（与 Sidebar 白屏教训同类）。
   const sidechatIds = useChatStore((s) => s.sidechats[sessionId]) ?? EMPTY_IDS;
@@ -150,11 +147,6 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const setRightPanel = useChatStore((s) => s.setRightPanel);
   // Open in 的文件夹候选：cwd 置首（primary）+ workspace 其他根去重（同 RightDock termFolders）。
   const workspace = useChatStore((s) => s.settings?.workspaces.find((w) => w.id === meta?.workspaceId));
-  // browser use 开关：关时浏览器 tab / rail 钮不显示；持久化的 activeTab='browser'
-  // 残留由下方 activeTab 合法性 effect 兜底回退到首个可用 tab。
-  const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
-  // computer use 开关：同 browser — 关时电脑 tab / rail 钮不显示。
-  const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const panelOpen = rightPanel?.open ?? false;
   const activeTab = rightPanel?.activeTab ?? 'files';
   // 内置浏览器状态：录制高敏报警 / 加载动态任务态 / 后台已载页面（rail 图标高亮源）
@@ -199,10 +191,14 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     void window.cyberslots.notificationMarkReadForSession(sessionId);
   }, [sessionId, unreadForSession]);
   const [workspaceDialog, setWorkspaceDialog] = useState<{ open: boolean; view: 'add' | 'manage' } | null>(null);
-  // 中途迁移（WT-43）：迁移确认框开关 + 打开 ⋯ 菜单时懒查的 git 可用性预查
-  // （非 git 目录禁用菜单项并 Tip 点名；null = 尚未查）。
+  // 普通空闲会话派生隔离 worktree：确认框开关 + 打开 ⋯ 菜单时懒查预检（null = 尚未查）。
   const [migrateOpen, setMigrateOpen] = useState(false);
-  const [migrateInspect, setMigrateInspect] = useState<WorktreeInspectResult | null>(null);
+  const [isolatePrecheck, setIsolatePrecheck] = useState<WorktreeIsolatePrecheck | null>(null);
+  const [isolateChecking, setIsolateChecking] = useState(false);
+  const isolateSessionRef = useRef(sessionId);
+  isolateSessionRef.current = sessionId;
+  const isolateNonceRef = useRef(0);
+  const changesRefreshTick = useChatStore((s) => s.changesRefreshTick[sessionId] ?? 0);
 
   const messages = useMemo(
     () => (pending.length > 0 ? [...persistedMessages, ...pending] : persistedMessages),
@@ -268,8 +264,19 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   useEffect(() => {
     setWorkspaceDialog(null);
     setMigrateOpen(false);
-    setMigrateInspect(null);
   }, [sessionId]);
+
+  // 切会话、会话状态/归档/worktree/目录集变化或变更清单刷新时清掉隔离预检缓存。
+  const workspaceRootsKey = workspaceRoots.join('|');
+  const hasWorktree = Boolean(meta?.worktree);
+  useEffect(() => {
+    isolateNonceRef.current += 1;
+    setIsolatePrecheck(null);
+    setIsolateChecking(false);
+    return () => {
+      isolateNonceRef.current += 1;
+    };
+  }, [sessionId, meta?.status, meta?.archived, hasWorktree, workspaceRootsKey, changesRefreshTick]);
 
   // ── 贴底跟随 + 切会话恢复 ──
   // 实现下沉到共享件 useStickToBottom（桌面唯一真源，含「输入层立即打断 + 位置归属
@@ -302,20 +309,31 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     const delays = [200, 300, 500, 800, 1200];
     let attempt = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(messageId) : messageId;
     const tryScroll = (): void => {
-      // 外层任务 Worked for 把阶段正文收进了折叠子树：先找精确 data-msg-id；
-      // 找不到时再找带 data-message-ids 的折叠容器，并点开它再重试一次，
-      // 让嵌套阶段正文的 data-msg-id 进入 DOM（与 BackgroundRail / 手机端
-      // findJumpNode 的 dual selector 同源口径）。
+      // 外层任务 Worked for 把阶段正文收进了折叠子树：先找精确非 worked 容器的 data-msg-id
+      //（防止第一项即目标时误命中外层 data-worked-group）；找不到时等 Worked for 由
+      // MessageList 自动打开后再落定到精确卡片，或对 ToolGroup 容器点击展开并重试。
       const root = scrollRef.current;
-      const exact = root?.querySelector(`[data-msg-id="${messageId}"]`) as HTMLElement | null;
-      let el = exact;
+      const exactMatches = root?.querySelectorAll(`[data-msg-id="${esc}"]:not([data-worked-group])`);
+      let el = (
+        exactMatches && exactMatches.length > 0 ? exactMatches[exactMatches.length - 1] : null
+      ) as HTMLElement | null;
       if (!el) {
-        const wrapper = root?.querySelector(`[data-message-ids~="${messageId}"]`) as HTMLElement | null;
+        const wrapperMatches = root?.querySelectorAll(`[data-message-ids~="${esc}"]`);
+        const wrapper = (
+          wrapperMatches && wrapperMatches.length > 0 ? wrapperMatches[wrapperMatches.length - 1] : null
+        ) as HTMLElement | null;
         if (wrapper) {
+          const isWorked = wrapper.hasAttribute('data-worked-group');
           const toggle = wrapper.querySelector('button');
-          if (toggle && !wrapper.dataset.msgId?.includes(messageId) && attempt < delays.length - 1) {
+          if (!isWorked && toggle && !wrapper.dataset.msgId?.includes(messageId) && attempt < delays.length - 1) {
             toggle.click();
+            attempt += 1;
+            timer = setTimeout(tryScroll, 80);
+            return;
+          }
+          if (isWorked && attempt < delays.length - 1) {
             attempt += 1;
             timer = setTimeout(tryScroll, 80);
             return;
@@ -359,9 +377,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     ...sidechatIds.map((id) => `${SIDE_PREFIX}${id}`),
     ...(sidechatOpening ? [SIDE_PENDING] : []), // fork 进行中的占位 tab
     ...(planText !== undefined ? ['plan'] : []),
-    'web', // 内置浏览器：所有会话可用，固定 tab 与 AI 工具组首位（与 RightDock 一致）
-    ...(browserUse ? ['browser'] : []),
-    ...(computerUse ? ['computer'] : []),
+    'web', // 内置浏览器：所有会话可用，固定 tab（与 RightDock 一致）
   ];
   const tabsKey = allTabs.join('|');
 
@@ -538,7 +554,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
 
   // 右侧图标 rail 快捷按钮（顺序 = 从上到下）：
   // ② 工作区（文件/变更）③ 开发环境（终端/外部打开）
-  // ④ 会话分支（sidechat）⑤ AI 工具（内置浏览器 → 受管浏览器 → 桌面控制）。
+  // ④ 会话分支（sidechat）⑤ AI 工具（内置浏览器）。
   // 分区之间用 RailSeparator 细线；条件组缺席时分隔线随组一起消失，不留悬挂线。
   const railButtons = (
     <>
@@ -603,7 +619,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       )}
       {meta && <RailSeparator />}
 
-      {/* ⑤ AI 工具：内置浏览器（网页）提到组首，随后按开关展示受管浏览器 / 桌面控制 */}
+      {/* ⑤ AI 工具：内置浏览器（网页） */}
       <RailButton
         title={webRailTip}
         active={panelOpen && activeTab === 'web'}
@@ -614,24 +630,6 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       >
         <Globe size={16} />
       </RailButton>
-      {browserUse && (
-        <RailButton
-          title={t('railBrowser')}
-          active={panelOpen && activeTab === 'browser'}
-          onClick={() => openTab('browser')}
-        >
-          <Bot size={16} />
-        </RailButton>
-      )}
-      {computerUse && (
-        <RailButton
-          title={t('railComputer')}
-          active={panelOpen && activeTab === 'computer'}
-          onClick={() => openTab('computer')}
-        >
-          <Monitor size={16} />
-        </RailButton>
-      )}
     </>
   );
 
@@ -696,15 +694,29 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                 hoverReveal={false}
                 align="left"
                 onOpenChange={(open) => {
-                  // 迁移到隔离 worktree 入口的 git 可用性懒查：仅普通 work 会话需要；
-                  // 查过一次即缓存（切会话时随上面的 reset effect 清掉）。
-                  if (!open || !meta || meta.chatMode !== 'work' || meta.worktree || migrateInspect) return;
-                  window.cyberslots
-                    .worktreeInspect({ cwd: meta.cwd || undefined, workspaceId: meta.workspaceId })
-                    .then(setMigrateInspect)
+                  // 在隔离 Worktree 中继续：仅非归档、空闲的普通 work 会话每次打开菜单重查预检，
+                  // 依赖自增 isolateNonceRef 丢弃迟到旧回包；失败置 null 以便重试或进弹窗处理。
+                  if (!open || !meta || meta.chatMode !== 'work' || meta.worktree || archived || workspaceBusy) {
+                    return;
+                  }
+                  const targetSessionId = sessionId;
+                  const nonce = ++isolateNonceRef.current;
+                  setIsolateChecking(true);
+                  Promise.resolve()
+                    .then(() => window.cyberslots.worktreeIsolatePrecheck({ sessionId: targetSessionId }))
+                    .then((res) => {
+                      if (isolateSessionRef.current !== targetSessionId || isolateNonceRef.current !== nonce) return;
+                      setIsolatePrecheck(res ?? null);
+                    })
                     .catch((err) => {
-                      rlog.error('chat', 'worktreeInspect ipc failed', { sessionId }, err);
-                      setMigrateInspect({ available: false, nonGitFolders: [] });
+                      if (isolateSessionRef.current !== targetSessionId || isolateNonceRef.current !== nonce) return;
+                      rlog.error('chat', 'worktreeIsolatePrecheck ipc failed', { sessionId: targetSessionId }, err);
+                      setIsolatePrecheck(null);
+                    })
+                    .finally(() => {
+                      if (isolateSessionRef.current === targetSessionId && isolateNonceRef.current === nonce) {
+                        setIsolateChecking(false);
+                      }
                     });
                 }}
               items={[
@@ -732,26 +744,28 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                       },
                     ]
                   : []),
-                // 中途迁移（WT-43）：普通 work 会话 → 隔离会话；非 git 目标禁用并 Tip 点名。
+                // 普通空闲会话派生隔离 worktree：禁用原因与诊断由主进程预检统一下发。
                 ...(isWork && !meta.worktree
                   ? [
                       {
                         icon: <GitBranch size={13} />,
-                        label: t('worktreeMigrateMenu'),
-                        disabled: archived || workspaceBusy || (migrateInspect !== null && !migrateInspect.available),
+                        label: t('worktreeIsolateMenu'),
+                        disabled:
+                          archived ||
+                          workspaceBusy ||
+                          isolateChecking ||
+                          (isolatePrecheck !== null && !isolatePrecheck.eligible),
                         title: archived
                           ? t('archivedActionDisabled')
                           : workspaceBusy
                             ? workspaceBusyTitle
-                            : migrateInspect !== null && !migrateInspect.available
-                              ? migrateInspect.nonGitFolders.length > 0
-                                ? t('worktreeMigrateNonGit', {
-                                    names: migrateInspect.nonGitFolders
-                                      .map((p) => p.split(/[\\/]/).filter(Boolean).pop() ?? p)
-                                      .join(lang === 'zh' ? '、' : ', '),
+                            : isolateChecking
+                              ? t('worktreeIsolateChecking')
+                              : isolatePrecheck && !isolatePrecheck.eligible
+                                ? t(worktreeIsolateIneligibleMessageKey(isolatePrecheck.reason), {
+                                    n: isolatePrecheck.changedCount,
                                   })
-                                : t('worktreeUnavailable')
-                              : undefined,
+                                : undefined,
                         onClick: () => setMigrateOpen(true),
                       },
                     ]
@@ -893,7 +907,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           <div className="relative min-h-0 flex-1">
             {/* tabIndex 使键盘可聚焦（Esc 焦点乒乓落点）：聚焦后原生方向键/PgUp/PgDn 滚动；
                 pl-6 pr-5 + [scrollbar-gutter:stable]：右侧恒留 4px 滚动条槽 + 20px = 24px，与左侧 pl-6 及下方 Composer 外层 px-6 完全对称同构。 */}
-            <div ref={scrollRef} onScroll={onScroll} tabIndex={0} data-chat-scroll="" className={`relative h-full overflow-x-hidden overflow-y-auto outline-none ${CHAT_SCROLLER_GUTTER}`}>
+            <div ref={scrollRef} onScroll={onScroll} tabIndex={0} data-chat-scroll={sessionId} className={`relative h-full overflow-x-hidden overflow-y-auto outline-none ${CHAT_SCROLLER_GUTTER}`}>
               <div ref={contentRef} className={`isolate ${CHAT_CONTENT_COLUMN} flex min-h-full min-w-0 flex-col gap-4 py-6`}>
                 {messages.length === 0 && (
                   <div className="flex flex-1 flex-col items-center justify-center gap-3 text-ink-faint">
@@ -976,8 +990,15 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         />
       )}
 
-      {/* 中途迁移确认框（WT-43）：普通 work 会话 → 隔离会话 */}
-      {meta && <WorktreeMigrateDialog sessionId={sessionId} open={migrateOpen} onClose={() => setMigrateOpen(false)} />}
+      {/* 普通空闲会话派生隔离 worktree 确认框 */}
+      {meta && (
+        <WorktreeMigrateDialog
+          sessionId={sessionId}
+          open={migrateOpen}
+          initialPrecheck={isolatePrecheck}
+          onClose={() => setMigrateOpen(false)}
+        />
+      )}
 
       {/* 右侧快捷图标 rail — 常驻不折叠；宽度统一为 w-12 (48px) 与顶部 h-12 形成 48×48 正方形槽位 */}
       <div className="flex w-12 shrink-0 flex-col items-center">

@@ -36,9 +36,8 @@ import {
   type CollapsedRow,
   type GroupEntryOf,
   type RenderItemOf,
-  type StreamItemOf,
 } from '@shared/turnFold';
-import { buildRenderItems, renderItemEqual } from '@shared/streamItems';
+import { buildRenderItems, renderItemEqual, renderItemIds } from '@shared/streamItems';
 import { isToolCallActive } from '@shared/toolCallActivity';
 import {
   activityCategoryOf,
@@ -56,18 +55,8 @@ type ThinkMsg = Extract<UnifiedMessage, { kind: 'thinking' }>;
 type GroupEntry = GroupEntryOf<UnifiedMessage>;
 /** 折叠后的一行（同签名快照合并；`entries` 保留全部条目供 ×N 逐条展开）。 */
 type ToolRowData = CollapsedRow<GroupEntry>;
-type StreamItem = StreamItemOf<UnifiedMessage>;
 
-/** 一个流项包含的全部消息 id（供 rail/搜索定位；工具组只挂首条 id 会漏点）。 */
-function streamItemIds(item: StreamItem): string[] {
-  return item.type === 'msg' ? [item.msg.id] : item.entries.map((e) => e.id);
-}
 type RenderItem = RenderItemOf<UnifiedMessage>;
-/** 渲染项包含的全部消息 id：外层任务 Worked for 是递归嵌套，必须逐层展开。 */
-function renderItemIds(item: RenderItem): string[] {
-  if (item.type === 'worked') return item.items.flatMap(renderItemIds);
-  return streamItemIds(item);
-}
 function renderItemHeadId(item: RenderItem): string | undefined {
   return renderItemIds(item)[0];
 }
@@ -239,6 +228,7 @@ function MessageList({
             key={`worked-${it.key}`}
             data-msg-id={renderItemHeadId(it)}
             data-message-ids={renderItemIds(it).join(' ')}
+            data-worked-group=""
           >
             <WorkedForMemo
               durationMs={it.durationMs}
@@ -311,17 +301,18 @@ function WorkedFor({
         it.type === 'worked' ? (
           // 终态任务链的外层 Worked for：展开后原样复现阶段内的内层
           // Worked for（每个阶段自己仍可独立展开），不新造阶段组件。
-          <WorkedForMemo
-            key={it.key}
-            durationMs={it.durationMs}
-            stageCount={it.stageCount}
-            items={it.items}
-            sessionId={sessionId}
-            turnConclusions={turnConclusions}
-            turnCosts={turnCosts}
-            turnMetrics={turnMetrics}
-            highlightId={highlightId}
-          />
+          <div key={it.key} data-worked-group="" data-message-ids={renderItemIds(it).join(' ')}>
+            <WorkedForMemo
+              durationMs={it.durationMs}
+              stageCount={it.stageCount}
+              items={it.items}
+              sessionId={sessionId}
+              turnConclusions={turnConclusions}
+              turnCosts={turnCosts}
+              turnMetrics={turnMetrics}
+              highlightId={highlightId}
+            />
+          </div>
         ) : it.type === 'msg' ? (
           <div key={it.msg.id} data-msg-id={it.msg.id}>
             <MessageItem
@@ -333,7 +324,9 @@ function WorkedFor({
             />
           </div>
         ) : (
-          <ToolGroupMemo key={it.id} entries={it.entries} />
+          <div key={it.id} data-msg-id={it.entries[0]!.id} data-message-ids={it.entries.map((e) => e.id).join(' ')}>
+            <ToolGroupMemo entries={it.entries} />
+          </div>
         ),
       )}
     </WorkedRow>

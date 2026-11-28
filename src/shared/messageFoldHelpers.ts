@@ -19,6 +19,7 @@ import {
   survivesTurnEnd,
 } from './interactionPolicy';
 import { pendingQuestionInsertIndex } from './messageOrder';
+import { shallowObjectEqual, valuesEqual } from './messageToolPatch';
 import { healWorkflowCardMessage, isTerminalToolStatus, workflowViewHasActiveMembers } from './workflowSettle';
 
 const USAGE_REPAIRED_ON_WRITE = mapEngineManifests((m) => m.usageRepairedOnWrite);
@@ -110,34 +111,75 @@ export function isTaskLikeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call
 
 const SUBAGENT_TRANSCRIPT_MAX = 2000;
 
+function findSeqFromTail(list: readonly SubagentTranscriptEntry[], seq: number): number {
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i]!.seq === seq) return i;
+  }
+  return -1;
+}
+
 /**
  * 子代理转录合并：适配层下发的条目按其 seq 定位（同 seq = 同一条目在更新），
  * 内容**整体替换** —— 适配层发的是该条目当前的完整正文（不是增量），因此丢帧
  * 不会损坏文本，且节流重发幂等。
+ *
+ * 写时复制：所有输入条目都已以同内容存在且不超上限时，直接复用 prev 引用，
+ * 避免无变化轮询帧在 2000 条转录上反复浅拷贝整数组与建 Map。
  */
 export function mergeSubagentTranscript(
   prev: SubagentTranscriptEntry[] | undefined,
   next: SubagentTranscriptEntry[] | undefined,
 ): SubagentTranscriptEntry[] | undefined {
   if (!next?.length) return prev;
-  const at = new Map<number, number>();
-  const out: SubagentTranscriptEntry[] = [...(prev ?? [])];
-  out.forEach((e, i) => at.set(e.seq, i));
+  const base = prev ?? [];
+  const useMap = next.length > 8 && base.length > 0;
+  let at: Map<number, number> | undefined;
+  if (useMap) {
+    at = new Map<number, number>();
+    for (let i = 0; i < base.length; i++) at.set(base[i]!.seq, i);
+  }
+  let out: SubagentTranscriptEntry[] | undefined;
   for (const e of next) {
-    const i = at.get(e.seq);
-    if (i === undefined) {
-      at.set(e.seq, out.length);
+    const cur = out ?? base;
+    const i = at ? at.get(e.seq) : findSeqFromTail(cur, e.seq);
+    if (i === undefined || i < 0) {
+      if (!out) out = [...base];
+      if (at) at.set(e.seq, out.length);
       out.push(e);
       continue;
     }
+    if (shallowObjectEqual(cur[i], e)) continue;
+    if (!out) out = [...base];
     out[i] = e;
+  }
+  if (!out) {
+    if (base.length <= SUBAGENT_TRANSCRIPT_MAX) return prev;
+    return base.slice(base.length - SUBAGENT_TRANSCRIPT_MAX);
   }
   if (out.length > SUBAGENT_TRANSCRIPT_MAX) out.splice(0, out.length - SUBAGENT_TRANSCRIPT_MAX);
   return out;
 }
 
+function sameToolContent(prev: ToolCallContent, merged: ToolCallContent): boolean {
+  const pRec = prev as Record<string, unknown>;
+  const mRec = merged as Record<string, unknown>;
+  for (const k of Object.keys(mRec)) {
+    const pv = pRec[k];
+    const mv = mRec[k];
+    if (pv === mv) continue;
+    // progress / subagent 已在合并阶段归一化引用；text / taskPrompt / patch 等大字符串严格按引用/值相等。
+    if (k === 'progress' || k === 'subagent') return false;
+    if (!valuesEqual(pv, mv)) return false;
+  }
+  for (const k of Object.keys(pRec)) {
+    if (!(k in mRec) && pRec[k] !== undefined) return false;
+  }
+  return true;
+}
+
 /** task 卡 content 合并：progress 是增量流，event 未带时保留旧 progress；
- *  其余键保持覆盖语义（text 终态摘要等）。tail 拼接去重上限 200。 */
+ *  其余键保持覆盖语义（text 终态摘要等）。tail 拼接去重上限 200。
+ *  无任何实质字段变更时直接返回 prev 引用，使上游 tool.upsert 可零成本跳过 diff/落盘。 */
 export function mergeToolContent(
   prev: ToolCallContent | undefined,
   next: ToolCallContent | undefined,
@@ -146,22 +188,26 @@ export function mergeToolContent(
 ): ToolCallContent | undefined {
   // 只有状态、没有 content 的终态帧同样是引擎证据：兜底收尾标必须作废。
   if (!next) return engineTerminal && prev?.bgFallbackSettled ? { ...prev, bgFallbackSettled: undefined } : prev;
-  if (prev?.bgFallbackSettled) next = { ...next, bgFallbackSettled: undefined };
-  if (next.taskPrompt === undefined && prev?.taskPrompt !== undefined) {
-    next = { ...next, taskPrompt: prev.taskPrompt, taskPromptTruncated: prev.taskPromptTruncated };
-  } else if (next.taskPrompt !== undefined) {
-    next = { ...next, taskPromptTruncated: next.taskPromptTruncated ?? false };
+  let incoming = next;
+  if (prev?.bgFallbackSettled) incoming = { ...incoming, bgFallbackSettled: undefined };
+  if (incoming.taskPrompt === undefined && prev?.taskPrompt !== undefined) {
+    incoming = { ...incoming, taskPrompt: prev.taskPrompt, taskPromptTruncated: prev.taskPromptTruncated };
+  } else if (incoming.taskPrompt !== undefined) {
+    incoming = { ...incoming, taskPromptTruncated: incoming.taskPromptTruncated ?? false };
   }
   const epochChanged =
     prev?.subagent?.runEpoch !== undefined &&
-    next.subagent?.runEpoch !== undefined &&
-    prev.subagent.runEpoch !== next.subagent.runEpoch;
-  if (next.subagent === undefined) {
-    if (prev?.subagent) next = { ...next, subagent: prev.subagent };
+    incoming.subagent?.runEpoch !== undefined &&
+    prev.subagent.runEpoch !== incoming.subagent.runEpoch;
+  const prevWave = prev?.subagent?.wave ?? 1;
+  const nextWave = incoming.subagent?.wave ?? 1;
+  const waveChanged = !epochChanged && nextWave > prevWave;
+  if (incoming.subagent === undefined) {
+    if (prev?.subagent) incoming = { ...incoming, subagent: prev.subagent };
   } else if (epochChanged) {
-    next = { ...next, subagent: { ...next.subagent } };
+    incoming = { ...incoming, subagent: { ...incoming.subagent } };
   } else {
-    const mergedSub = { ...next.subagent };
+    const mergedSub = { ...incoming.subagent };
     if (mergedSub.agentType === undefined && prev?.subagent?.agentType !== undefined) {
       mergedSub.agentType = prev.subagent.agentType;
     }
@@ -189,36 +235,102 @@ export function mergeToolContent(
     if (mergedSub.runEpoch === undefined && prev?.subagent?.runEpoch !== undefined) {
       mergedSub.runEpoch = prev.subagent.runEpoch;
     }
-    next = { ...next, subagent: mergedSub };
+    const maxWave = Math.max(prevWave, nextWave);
+    if (maxWave > 1) mergedSub.wave = maxWave;
+    else delete mergedSub.wave;
+    const stableSub = prev?.subagent && valuesEqual(prev.subagent, mergedSub) ? prev.subagent : mergedSub;
+    incoming = { ...incoming, subagent: stableSub };
   }
-  if (epochChanged && next.text === undefined) {
-    next = { ...next, text: undefined };
+  const clearPrevOutcome = (epochChanged || waveChanged) && incoming.text === undefined;
+  if (clearPrevOutcome) {
+    incoming = { ...incoming, text: undefined };
   }
-  if (epochChanged && next.progress === undefined) {
-    next = { ...next, progress: {} };
+  if (epochChanged && incoming.progress === undefined) {
+    incoming = { ...incoming, progress: {} };
   }
-  if (!taskLike || !next.progress) {
-    return taskLike && prev?.progress ? { ...prev, ...next, progress: prev.progress } : { ...prev, ...next };
+  const prevProgressBase: ToolCallContent['progress'] =
+    waveChanged && prev?.progress
+      ? prev.progress.line !== undefined || prev.progress.activity !== undefined
+        ? (({ line: _l, activity: _a, ...rest }: NonNullable<ToolCallContent['progress']>): ToolCallContent['progress'] =>
+            rest)(prev.progress)
+        : prev.progress
+      : prev?.progress;
+  if (!taskLike || !incoming.progress) {
+    const out =
+      taskLike && prevProgressBase
+        ? { ...prev, ...incoming, progress: prevProgressBase }
+        : { ...prev, ...incoming };
+    if (clearPrevOutcome) delete out.text;
+    return prev && sameToolContent(prev, out) ? prev : out;
   }
-  const tail = [...(prev?.progress?.tail ?? [])];
-  for (const line of next.progress.tail ?? []) {
-    if (tail[tail.length - 1] !== line) tail.push(line);
-  }
-  if (tail.length > 200) tail.splice(0, tail.length - 200);
-  const progress = epochChanged
-    ? {
-        ...next.progress,
-        tail: next.progress.tail ?? [],
-        transcript: next.progress.transcript ?? [],
+  const prevProgress = prevProgressBase;
+  const prevTail = prevProgress?.tail;
+  const nextTailIn = incoming.progress.tail;
+  let tail: string[];
+  if (!nextTailIn?.length && prevTail && prevTail.length <= 200) {
+    tail = prevTail;
+  } else {
+    let copied: string[] | undefined;
+    const baseTail = prevTail ?? [];
+    for (const line of nextTailIn ?? []) {
+      const cur = copied ?? baseTail;
+      if (cur[cur.length - 1] !== line) {
+        if (!copied) copied = [...baseTail];
+        copied.push(line);
       }
-    : {
-        ...(prev?.progress ?? {}),
-        ...next.progress,
-        tail,
-        events: next.progress.events ?? prev?.progress?.events,
-        transcript: mergeSubagentTranscript(prev?.progress?.transcript, next.progress.transcript),
-      };
-  return { ...prev, ...next, progress };
+    }
+    if (copied) {
+      if (copied.length > 200) copied.splice(0, copied.length - 200);
+      tail = copied;
+    } else if (baseTail.length > 200) {
+      tail = baseTail.slice(baseTail.length - 200);
+    } else {
+      tail = prevTail ?? [];
+    }
+  }
+  const nextEvents =
+    incoming.progress.events === undefined
+      ? prevProgress?.events
+      : prevProgress?.events && valuesEqual(prevProgress.events, incoming.progress.events)
+        ? prevProgress.events
+        : incoming.progress.events;
+  const nextActivity =
+    incoming.progress.activity === undefined
+      ? prevProgress?.activity
+      : prevProgress?.activity && shallowObjectEqual(prevProgress.activity, incoming.progress.activity)
+        ? prevProgress.activity
+        : incoming.progress.activity;
+  const nextTranscript = epochChanged
+    ? incoming.progress.transcript ?? []
+    : mergeSubagentTranscript(prevProgress?.transcript, incoming.progress.transcript);
+  let progress: NonNullable<ToolCallContent['progress']>;
+  if (epochChanged) {
+    progress = {
+      ...incoming.progress,
+      tail: incoming.progress.tail ?? [],
+      transcript: nextTranscript,
+    };
+  } else {
+    const candidate: NonNullable<ToolCallContent['progress']> = {
+      ...(prevProgress ?? {}),
+      ...incoming.progress,
+      tail,
+      events: nextEvents,
+      transcript: nextTranscript,
+      ...(nextActivity !== undefined ? { activity: nextActivity } : {}),
+    };
+    const progressSame =
+      prevProgress !== undefined &&
+      candidate.line === prevProgress.line &&
+      candidate.tail === prevProgress.tail &&
+      candidate.events === prevProgress.events &&
+      candidate.transcript === prevProgress.transcript &&
+      candidate.activity === prevProgress.activity;
+    progress = progressSame ? prevProgress : candidate;
+  }
+  const out: ToolCallContent = { ...prev, ...incoming, progress };
+  if (clearPrevOutcome) delete out.text;
+  return prev && sameToolContent(prev, out) ? prev : out;
 }
 
 /** BYOK 排队状态行：文本前缀是适配器与折叠层共用的唯一标记（两种语言都覆盖）。 */

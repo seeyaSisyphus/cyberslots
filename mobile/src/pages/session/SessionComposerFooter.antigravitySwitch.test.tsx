@@ -311,9 +311,15 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     expect(document.body.textContent ?? '').toContain('pro3@example.com');
     const bodyButtons = Array.from(document.body.querySelectorAll('button'));
     const pro3 = bodyButtons.find((b) => (b.textContent ?? '').includes('pro3@example.com'));
+    const free4 = bodyButtons.find((b) => (b.textContent ?? '').includes('free4@example.com'));
     const current1 = bodyButtons.find((b) => (b.textContent ?? '').includes('slot1@example.com'));
     expect(pro3?.disabled).toBe(true);
+    // 回合进行中可用槽保持清晰不置灰（无 opacity-40），真正不兼容槽（free4）才降透明度
+    expect(pro3?.className).not.toContain('opacity-40');
+    expect(free4?.disabled).toBe(true);
+    expect(free4?.className).toContain('opacity-40');
     expect(current1?.disabled).toBe(false);
+    expect(current1?.className).not.toContain('opacity-40');
     // 「当前使用」与标题同行展示，不额外撑开副标题区高度；且使用等宽固定列网格对齐 5h/7d 窗口明细
     expect(current1?.querySelector('[data-account-selected-tag]')?.textContent).toBe('当前使用');
     expect(current1?.querySelector('.grid')?.className).toContain('grid-cols-[4rem_auto_2.5rem_minmax(0,1fr)]');
@@ -355,7 +361,12 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
               quota: {
                 queriedAt: now,
                 windows: [
-                  { channel: 'gemini', window: '5h', remainingFraction: 1 },
+                  {
+                    channel: 'gemini',
+                    window: '5h',
+                    remainingFraction: 0.66,
+                    resetsAt: now + 3 * 3_600_000 + 20 * 60_000 + 30_000,
+                  },
                   {
                     channel: 'gemini',
                     window: 'weekly',
@@ -379,7 +390,10 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
       (b.textContent ?? '').includes('默认账号'),
     )!;
-    expect(triggerBtn.querySelector('[data-account-pill-quota]')?.textContent).toBe('25%');
+    const pillQuota = triggerBtn.querySelector('[data-account-pill-quota]');
+    expect(pillQuota?.textContent).toBe('66%/25%');
+    expect(pillQuota?.querySelector('.text-ok')?.textContent).toBe('66%');
+    expect(pillQuota?.querySelector('.text-warn')?.textContent).toBe('25%');
     expect(triggerBtn.textContent).not.toContain('5小时');
     expect(triggerBtn.textContent).not.toContain('7天');
 
@@ -388,13 +402,16 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     });
     await flushMicrotasks();
 
-    expect(document.body.textContent ?? '').toContain('solo@example.com');
-    expect(document.body.textContent ?? '').toContain('5小时');
-    expect(document.body.textContent ?? '').toContain('100%');
-    expect(document.body.textContent ?? '').toContain('7天');
-    expect(document.body.textContent ?? '').toContain('25%');
-    expect(document.body.textContent ?? '').not.toContain('100%/25%');
-    expect(document.body.textContent ?? '').toContain('恢复 2d3h');
+    const soloBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('solo@example.com'),
+    );
+    expect(soloBtn?.textContent).toContain('5小时');
+    expect(soloBtn?.textContent).toContain('66%');
+    expect(soloBtn?.textContent).toContain('恢复 3h20m');
+    expect(soloBtn?.textContent).toContain('7天');
+    expect(soloBtn?.textContent).toContain('25%');
+    expect(soloBtn?.textContent).not.toContain('66%/25%');
+    expect(soloBtn?.textContent).toContain('恢复 2d3h');
     expect(document.body.textContent ?? '').not.toContain('当前回合进行中');
   });
 

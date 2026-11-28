@@ -343,4 +343,27 @@ describe('deriveBackgroundTasks', () => {
     expect(task!.elapsedMs).toBeUndefined();
     expect(task!.updatedAt).toBe(9000);
   });
+
+  it('排除 xagent 宿主子代理卡（始终由 BackgroundTaskRegistry owner:host 投影，避免合并派生时双份展示）', () => {
+    const tasks = deriveBackgroundTasks([
+      {
+        kind: 'tool_call',
+        id: 'x1',
+        toolName: 'xagent',
+        toolKind: 'task',
+        title: 'cross-engine audit',
+        status: 'in_progress',
+        content: { background: true, subagent: { agentType: 'Claude' } },
+      },
+      {
+        kind: 'tool_call',
+        id: 'm1',
+        toolName: 'Monitor',
+        title: 'watch dev',
+        status: 'in_progress',
+        content: { monitor },
+      },
+    ]);
+    expect(tasks.map((t) => t.id)).toEqual(['m1']);
+  });
 });

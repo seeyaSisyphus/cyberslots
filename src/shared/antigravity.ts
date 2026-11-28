@@ -778,18 +778,36 @@ export function antigravityAccountQuotaSummary(
   return out;
 }
 
+export interface AntigravityChannelBadgeWindow {
+  window: AntigravityQuotaWindowId;
+  percent: number;
+  tone: AntigravityQuotaTone;
+}
+
 export interface AntigravityChannelBadge {
   channel?: AntigravityQuotaChannel;
   percent: number;
   tone: AntigravityQuotaTone;
+  /** 该通道实测各时间窗剩余百分比（按 `5h → weekly` 排序；429 冷却期时省略以仅显示 0%）。 */
+  windows?: AntigravityChannelBadgeWindow[];
   stale?: boolean;
 }
 
+/** 归一化菜单入口胶囊要展示的百分比片段（无细分窗口或冷却时回落单值）。 */
+export function antigravityChannelBadgeWindows(
+  badge: Pick<AntigravityChannelBadge, 'percent' | 'tone' | 'windows'>,
+): readonly AntigravityChannelBadgeWindow[] {
+  return badge.windows && badge.windows.length > 0
+    ? badge.windows
+    : [{ window: '5h', percent: badge.percent, tone: badge.tone }];
+}
+
 /**
- * 提取当前会话账号在 `+` 菜单胶囊上展示的当前模型通道瓶颈余量（双端共用真源）：
+ * 提取当前会话账号在 `+` 菜单胶囊上展示的当前模型通道余量（双端共用真源）：
  * - 已知模型所属通道时，只取该通道（不拿另一通道的满额误导当前模型）；缺通道则返回 undefined；
- * - 未知模型时取该号全部可用通道的最小木桶值；
- * - 若该通道处于 429 冷却期（cooldown），剩余百分比记为 0（红）；
+ * - 保留 5h / weekly 各自百分比与色阶供胶囊直显（`percent` 仍记木桶瓶颈 `min(5h, 7d)`）；
+ * - 未知模型时取该号全部可用通道的最小木桶值对应通道；
+ * - 若该通道处于 429 冷却期（cooldown），剩余百分比记为 0（红）且不输出窗口拆分；
  * - 受限 / 未登录 / 未验证或无有效读数时不展示百分比。
  */
 export function antigravityAccountChannelBadge(
@@ -811,32 +829,41 @@ export function antigravityAccountChannelBadge(
   const summary = antigravityAccountQuotaSummary(account, now);
   if (summary.length === 0) return undefined;
 
-  const effectiveChannelPercent = (
+  const channelBadgeState = (
     channel: AntigravityQuotaChannel,
     windows: readonly AntigravityChannelQuotaWindowSummary[],
-  ): number => {
+  ): { percent: number; tone: AntigravityQuotaTone; windows?: AntigravityChannelBadgeWindow[] } => {
     const cdUntil = account.cooldowns?.[channel] ?? account.cooldownUntil;
-    if (typeof cdUntil === 'number' && cdUntil > now) return 0;
-    return antigravityChannelBottleneckPercent(windows);
+    if (typeof cdUntil === 'number' && cdUntil > now) {
+      return { percent: 0, tone: 'err' };
+    }
+    const percent = antigravityChannelBottleneckPercent(windows);
+    return {
+      percent,
+      tone: antigravityQuotaTone(percent),
+      windows: windows.map((w) => ({ window: w.window, percent: w.percent, tone: w.tone })),
+    };
   };
 
   const modelChannel = modelId ? antigravityChannelForModel(modelId) : 'unknown';
   if (modelChannel !== 'unknown') {
     const matched = summary.find((c) => c.channel === modelChannel);
     if (!matched) return undefined;
-    const percent = effectiveChannelPercent(matched.channel, matched.windows);
+    const state = channelBadgeState(matched.channel, matched.windows);
     return {
       channel: matched.channel,
-      percent,
-      tone: antigravityQuotaTone(percent),
+      ...state,
       ...(display?.stale ? { stale: true } : {}),
     };
   }
 
-  const percent = Math.min(...summary.map((c) => effectiveChannelPercent(c.channel, c.windows)));
+  let weakest = channelBadgeState(summary[0]!.channel, summary[0]!.windows);
+  for (let i = 1; i < summary.length; i += 1) {
+    const candidate = channelBadgeState(summary[i]!.channel, summary[i]!.windows);
+    if (candidate.percent < weakest.percent) weakest = candidate;
+  }
   return {
-    percent,
-    tone: antigravityQuotaTone(percent),
+    ...weakest,
     ...(display?.stale ? { stale: true } : {}),
   };
 }
@@ -1303,7 +1330,7 @@ function pickLowQuotaResetsAt(windows: readonly AntigravityChannelQuotaWindowSum
 /**
  * 将账号通道额度摘要转换为跨端菜单通道与 5h/7d 窗口明细视图模型：
  * - 通道级 `percent` 取木桶瓶颈 `min(5h, 7d)`（供搜索摘要/兼容回退与单值对比）；
- * - `windows` 保留每个窗口（`5h` / `weekly`）各自的剩余百分比、色阶及低额度（`<= 30%`）恢复倒计时。
+ * - `windows` 保留每个窗口（`5h` / `weekly`）各自的剩余百分比、色阶及恢复倒计时（有未来 `resetsAt` 即展示）。
  */
 export function antigravityQuotaSummaryChannels(
   summary: readonly AntigravityChannelQuotaSummary[],
@@ -1315,8 +1342,7 @@ export function antigravityQuotaSummaryChannels(
     const percent = antigravityChannelBottleneckPercent(q.windows);
     const resetsText = formatResets(pickLowQuotaResetsAt(q.windows));
     const windows: AntigravityQuotaWindowViewLine[] = q.windows.map((w) => {
-      const winResetsText =
-        w.percent <= ANTIGRAVITY_QUOTA_COUNTDOWN_MAX_PERCENT ? formatResets(w.resetsAt) : undefined;
+      const winResetsText = formatResets(w.resetsAt);
       return {
         window: w.window,
         label: formatWindowLabel(w.window),

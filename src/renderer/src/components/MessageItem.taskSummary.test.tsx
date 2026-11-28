@@ -12,7 +12,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import MessageItem from './MessageItem';
 import { SubagentTranscriptModal } from './SubagentTranscript';
-import { SUBAGENT_LONG_BODY_CHARS } from '@shared/subagentTranscript';
 import type { UnifiedMessage } from '../../../shared/types';
 
 /** 终态子代理卡：既有转录（过程流）又有收卡摘要。 */
@@ -87,25 +86,16 @@ describe('桌面端子代理卡结果摘要段', () => {
     expect(box?.className).toContain('border-l-2');
   });
 
-  it('超大结果摘要默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
-    // 结果正文没有尺寸上限（数据层已整体去截断）：MB 级摘要必须默认收起 —— 旧的
-    // `max-h-60 overflow-auto` 只裁视觉，DOM 与 markdown 解析照样全量。
-    const big = `SUM_HEAD_${'x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_SUM_TAIL`;
+  it('长结果摘要直接全文渲染，不再出现「展开长正文」折叠钮', async () => {
+    const big = `SUM_HEAD_${'x'.repeat(10_000)}_SUM_TAIL`;
     const el = await render(taskMsg(big));
     await expand(el);
-    expect(el.textContent).toContain('结果摘要'); // 段标签仍在
-    expect(el.textContent).not.toContain('SUM_HEAD_'); // 收起：正文一个字都没进 DOM
-    expect(el.textContent).toContain(String(big.length)); // 按钮上给出体量
-
-    const btn = [...el.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('展开长正文'));
-    expect(btn, '找不到展开钮').toBeTruthy();
-    await act(async () => {
-      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
+    expect(el.textContent).toContain('结果摘要');
     const shown = el.textContent ?? '';
     expect(shown).toContain('SUM_HEAD_');
     expect(shown).toContain('_SUM_TAIL');
-    expect(shown).toContain('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)); // 全文逐字可见（无省略）
+    expect(shown).toContain('x'.repeat(10_000));
+    expect([...el.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('展开长正文'))).toBeUndefined();
   });
 
   it('卡内文本 == 派发任务书（KAP）：只呈现一次，末尾不出「结果摘要」段', async () => {
@@ -386,5 +376,58 @@ describe('桌面端子代理卡展开底部留白（消除紧挨底边）', () =
     });
     expect(host.textContent).toContain('阶段 1 已完成');
     expect(host.textContent).not.toContain('结果摘要');
+  });
+
+  it('终态折叠第二行原样显示指标且不带「用量」标签；展开后隐藏底行避免重复，兜底/detached 不渲染底行', async () => {
+    const full = taskMsg('总结');
+    const fullRec = full as unknown as { durationMs?: number; content: Record<string, unknown> };
+    fullRec.durationMs = 999_000;
+    fullRec.content.subagent = {
+      stats: { totalTokens: 5_030_000, totalDurationMs: 557_000, totalToolUseCount: 88 },
+    };
+    const el = await render(full);
+    const footer = el.querySelector('[data-subagent-footer="settled"]');
+    expect(footer, '终态折叠卡应渲染底行 stats').toBeTruthy();
+    expect(footer!.textContent).toContain('5.03M tok');
+    expect(footer!.textContent).toContain('9m 17s');
+    expect(footer!.textContent).toContain('88 tools');
+    expect(footer!.textContent).not.toContain('用量');
+    expect(footer!.textContent).not.toContain('⚡');
+
+    await expand(el);
+    expect(el.querySelector('[data-subagent-footer="settled"]')).toBeNull();
+    expect(el.textContent).toContain('用量');
+    // Toggle collapsed again (since root.render reuses the same TaskCard instance)
+    await expand(el);
+    expect(el.querySelector('[data-subagent-footer="settled"]')).toBeTruthy();
+
+    // OpenCode 部分 stats + durationMs 回落（用新 id 重建卡片状态，避免复用上面已展开实例的 open=true）
+    const partial = { ...taskMsg('部分结论'), id: 'm-sum-partial', toolCallId: 'tc-partial' } as unknown as UnifiedMessage;
+    (partial as unknown as { durationMs?: number; content: Record<string, unknown> }).durationMs = 2_300;
+    (partial as unknown as { content: Record<string, unknown> }).content.subagent = {
+      stats: { totalTokens: 500 },
+    };
+    const partialEl = await render(partial);
+    const partialFooter = partialEl.querySelector('[data-subagent-footer="settled"]');
+    expect(partialFooter?.textContent).toContain('500 tok');
+    expect(partialFooter?.textContent).toContain('2.3s');
+
+    // 展开后 2.3s 回落指标仍在，不因展开而消失
+    await expand(partialEl);
+    expect(partialEl.querySelector('[data-subagent-footer="settled"]')).toBeNull();
+    expect(partialEl.textContent).toContain('500 tok');
+    expect(partialEl.textContent).toContain('2.3s');
+    await expand(partialEl);
+
+    // bgFallbackSettled 不渲染伪时长
+    const fallback = {
+      ...taskMsg('未确认'),
+      id: 'm-sum-fallback',
+      toolCallId: 'tc-fallback',
+      durationMs: 2_300,
+      content: { bgFallbackSettled: true },
+    } as unknown as UnifiedMessage;
+    const fallbackEl = await render(fallback);
+    expect(fallbackEl.querySelector('[data-subagent-footer="settled"]')).toBeNull();
   });
 });

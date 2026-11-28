@@ -72,19 +72,17 @@ export function statusBarOverlayInset(): number {
   return inset;
 }
 
-/** 状态栏实际写入的 theme-color：独立窗口且状态栏未覆盖页面（未进边到边）时走纯白兜底，
- *  其余情况忠实跟随主题色（浏览器标签页、以及已进边到边的透明状态栏）。 */
-export function resolveStatusBarColor(color: string, standalone: boolean, overlaid: boolean): string {
-  return standalone && !overlaid ? FIXED_STATUS_BAR_COLOR : color;
+/** 状态栏实际写入的 theme-color：试验放开独立窗口（WebAPK standalone）跟随主题动态变色，
+ *  验证 Chrome 157+ 是否已修复 Chromium issue 554055703。 */
+export function resolveStatusBarColor(color: string, _standalone = false, _overlaid = false): string {
+  return color;
 }
 
 /** 更新全部 theme-color meta（Android Chromium 顶部 UI / 状态栏取色）。
  *  - 浏览器标签页模式：Chrome 顶部 UI 忠实跟随 meta 实时变色，按传入主题色取色
  *    （浅色 #ffffff / 深色 #1b1814），与页顶底色无缝衔接；
- *  - 独立窗口（WebAPK standalone）且状态栏不透明：降级为固定纯白，规避 Chromium
- *    锁色缺陷（issue 554055703）下深色 meta 令亮色图标压固定底色不可读；
- *  - 独立窗口但已进边到边（页面绘制到状态栏之下）：状态栏透明，跟随主题色，
- *    此时其底色即页面自身底色，不会出现锁死色断层。 */
+ *  - 独立窗口（WebAPK standalone）：当前试验放开动态跟色（浅色 #ffffff / 深色 #1b1814），
+ *    验证新版 Chrome 是否已支持非边到边 WebAPK 的状态栏随主题切换。 */
 export function setStatusBarThemeColor(color: string): void {
   if (typeof document === 'undefined') return;
   const applied = resolveStatusBarColor(color, isStandaloneDisplay(), statusBarOverlayInset() > 0);
@@ -111,7 +109,7 @@ export function applyThemeToDOM(effective: EffectiveTheme): void {
     document.body.style.backgroundColor = themeColor;
   }
 
-  // 顶部 UI / 状态栏取色跟随主题（独立窗口内由 setStatusBarThemeColor 降级为纯白兜底）
+  // 顶部 UI / 状态栏取色跟随主题
   setStatusBarThemeColor(themeColor);
 
   // Update Apple status bar style

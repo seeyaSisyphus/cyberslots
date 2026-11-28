@@ -9,10 +9,11 @@
  */
 
 import type { CSSProperties } from 'react';
-import { FileDown, GitFork, ListOrdered, Lock, LockOpen, MonitorSmartphone, Pin, PinOff } from 'lucide-react';
+import { FileDown, GitBranch, GitFork, ListOrdered, Lock, LockOpen, MonitorSmartphone, Pin, PinOff } from 'lucide-react';
 
 import { MIN_TURNS } from '@shared/turnOutline';
-import type { SessionSummary } from '../rpc/protocol';
+import { worktreeIsolateIneligibleMessageKey } from '@shared/worktreeIsolate';
+import type { SessionSummary, WorktreeIsolatePrecheck } from '../rpc/protocol';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
@@ -43,6 +44,9 @@ export interface SessionTitleMenuProps {
   onOpenTurnOutline: () => void;
   onOpenExport: () => void;
   onOpenUsage: () => void;
+  worktreeIsolatePrecheck?: WorktreeIsolatePrecheck | null;
+  worktreeIsolateChecking?: boolean;
+  onOpenWorktreeIsolate?: () => void;
 }
 
 const ITEM_CLS =
@@ -73,6 +77,9 @@ export function SessionTitleMenu({
   onOpenTurnOutline,
   onOpenExport,
   onOpenUsage,
+  worktreeIsolatePrecheck,
+  worktreeIsolateChecking = false,
+  onOpenWorktreeIsolate,
 }: SessionTitleMenuProps): JSX.Element | null {
   const t = useT();
   const menu = useEnterLeave(open, 160);
@@ -121,6 +128,40 @@ export function SessionTitleMenu({
                   <span>{t('menuWorkspaceAndDirs')}</span>
                 </button>
               )}
+              {session?.chatMode === 'work' && !session?.worktreeBranch && (() => {
+                const checking = Boolean(worktreeIsolateChecking);
+                const ineligible = Boolean(!checking && worktreeIsolatePrecheck && !worktreeIsolatePrecheck.eligible);
+                const disabled = checking || ineligible;
+                const reasonText = checking
+                  ? t('worktreeIsolateChecking')
+                  : ineligible && worktreeIsolatePrecheck
+                    ? t(worktreeIsolateIneligibleMessageKey(worktreeIsolatePrecheck.reason), {
+                        n: worktreeIsolatePrecheck.changedCount,
+                      })
+                    : null;
+                return (
+                  <button
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => {
+                      if (disabled) return;
+                      haptics.impact('light');
+                      onOpenWorktreeIsolate?.();
+                    }}
+                    className={`${ITEM_CLS}${disabled ? ' opacity-50 cursor-not-allowed disabled:active:scale-100 disabled:active:bg-transparent' : ''}`}
+                  >
+                    <span className="flex w-5 shrink-0 items-center justify-center">
+                      {checking ? <BrandSpinner size={14} /> : <GitBranch size={14} />}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate">{t('worktreeIsolateMenu')}</span>
+                      {reasonText && (
+                        <span className="line-clamp-2 pb-0.5 text-[11px] leading-snug text-ink-faint">{reasonText}</span>
+                      )}
+                    </span>
+                  </button>
+                );
+              })()}
               {session?.chatMode === 'work' && (
                 <button
                   onClick={() => {

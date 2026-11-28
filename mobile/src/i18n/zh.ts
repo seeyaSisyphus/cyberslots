@@ -348,8 +348,6 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   subagentBrief: '任务',
   subagentExpand: '放大查看执行过程',
   subagentShowEarlier: '显示更早的 {n} 条',
-  subagentLongBody: '展开长正文（{n} 字）',
-  subagentLongBodyCollapse: '折叠长正文',
   subagentAutoApproved: '已自动审批',
   workflowDismissToast: '工作流已隐藏，有新进展时会自动出现',
   subagentFullHistoryUnavailableLive: '完整历史暂不可用，显示最近过程。',

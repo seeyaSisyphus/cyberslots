@@ -4,7 +4,6 @@ import {
   COMPOSER_ACTION_IDS,
   COMPOSER_ACTION_PRIORITY,
   COMPOSER_AUTO_PLACEMENT_ACTIONS,
-  COMPOSER_FIXED_MENU_ITEMS,
   COMPOSER_PLATFORM_ACTIONS,
   DESKTOP_COMPOSER_BAR_METRICS,
   DESKTOP_PREVIEW_CARD_WIDTH,
@@ -594,8 +593,7 @@ describe('estimateBarTextWidthPx & isComposerPermissionActive', () => {
 });
 
 describe('WYSIWYG helpers & mobile metrics auto-selection', () => {
-  it('COMPOSER_FIXED_MENU_ITEMS 与 composerPreviewCardWidth 返回共享口径', () => {
-    expect(COMPOSER_FIXED_MENU_ITEMS).toEqual(['browser', 'computer']);
+  it('composerPreviewCardWidth 返回双端典型预览宽度', () => {
     expect(composerPreviewCardWidth('desktop')).toBe(DESKTOP_PREVIEW_CARD_WIDTH);
     expect(composerPreviewCardWidth('mobile')).toBe(MOBILE_PREVIEW_CARD_WIDTH);
   });

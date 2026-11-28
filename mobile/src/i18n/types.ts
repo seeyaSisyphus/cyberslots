@@ -366,8 +366,6 @@ export interface MobileOnlyTranslations {
   subagentBrief: string;
   subagentExpand: string;
   subagentShowEarlier: string;
-  subagentLongBody: string;
-  subagentLongBodyCollapse: string;
   subagentAutoApproved: string;
   workflowDismissToast: string;
   /** 子代理大窗 header 状态徽标（与桌面 workflowAgent* 同词汇，同一事实两端同说）。 */

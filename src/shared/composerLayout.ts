@@ -110,11 +110,6 @@ export const COMPOSER_BAR_HYSTERESIS_PX = 6;
 export const DESKTOP_PREVIEW_CARD_WIDTH = 640;
 export const MOBILE_PREVIEW_CARD_WIDTH = 347;
 
-export type ComposerFixedMenuItemId = 'browser' | 'computer';
-
-/** `+` 菜单底部固定参考项（不可排序/不可移入底栏，顺序固定）。 */
-export const COMPOSER_FIXED_MENU_ITEMS: readonly ComposerFixedMenuItemId[] = ['browser', 'computer'];
-
 export function composerPreviewCardWidth(platform: ComposerPlatform): number {
   return platform === 'mobile' ? MOBILE_PREVIEW_CARD_WIDTH : DESKTOP_PREVIEW_CARD_WIDTH;
 }

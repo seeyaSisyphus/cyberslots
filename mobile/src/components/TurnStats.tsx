@@ -1,7 +1,8 @@
-import { Fragment, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { fmtCostNative, fmtDurationShort, fmtInt, fmtWorkedStages } from '@shared/format';
 import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
+import { findWorkedTargetIndex, renderItemIds } from '@shared/streamItems';
 import type { RenderItemOf } from '@shared/turnFold';
 import { deriveTurnStatsViewModel } from '@shared/turnStatsViewModel';
 import type { TurnMetrics } from '@shared/usageSummary';
@@ -9,6 +10,7 @@ import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useT } from '../i18n';
 import type { RemoteMessage, RemoteTurnUsageCost } from '../rpc/protocol';
 import { haptics } from '../services/haptics';
+import { getJumpTarget, subscribeJumpTarget } from '../services/jumpLockSignal';
 import { BrandSpinner } from './BrandSpinner';
 import { RowIconSlot } from './RowIconSlot';
 import { ShowEarlierButton, useTailWindow } from './TailWindow';
@@ -142,9 +144,24 @@ function workedChildKey(it: RenderItem): string {
 
 /** 已结束回合的过程折叠行；items 可递归嵌套任务链阶段。 */
 export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { durationMs?: number; stageCount?: number; items: RenderItem[]; renderItem: (it: RenderItem) => JSX.Element }): JSX.Element {
-  const [open, setOpen] = useState(false);
+  const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getJumpTarget, () => null);
+  const targetIndex = findWorkedTargetIndex(items, jumpTarget?.messageId);
+  const [open, setOpen] = useState(() => targetIndex >= 0);
   // 内层窗口避免展开时一次挂载全部历史；状态必须留在 Collapsible 外。
-  const { start, showEarlier } = useTailWindow(items.length);
+  const { start, showEarlier, revealIndex } = useTailWindow(
+    items.length,
+    undefined,
+    targetIndex >= 0 ? targetIndex : null,
+  );
+  const lastJumpNonceRef = useRef<number | null>(jumpTarget && targetIndex >= 0 ? jumpTarget.nonce : null);
+  useLayoutEffect(() => {
+    if (!jumpTarget || targetIndex < 0) return;
+    if (lastJumpNonceRef.current !== jumpTarget.nonce) {
+      lastJumpNonceRef.current = jumpTarget.nonce;
+      setOpen(true);
+    }
+    if (targetIndex < start) revealIndex(targetIndex);
+  }, [jumpTarget, targetIndex, start, revealIndex]);
   return (
     <div>
       <button
@@ -168,9 +185,25 @@ export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { du
         <div className="border-t" style={{ borderColor: 'var(--line)', marginTop: '8px' }} />
         <div className="mt-2 flex flex-col gap-3">
           <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier-worked" />
-          {items.slice(start).map((it) => (
-            <Fragment key={workedChildKey(it)}>{renderItem(it)}</Fragment>
-          ))}
+          {items.slice(start).map((it) => {
+            if (it.type === 'worked') {
+              return (
+                <div key={workedChildKey(it)} data-message-ids={renderItemIds(it).join(' ')}>
+                  {renderItem(it)}
+                </div>
+              );
+            }
+            const childIds = renderItemIds(it);
+            return (
+              <div
+                key={workedChildKey(it)}
+                data-msg-id={childIds[0]}
+                data-message-ids={it.type === 'tools' ? childIds.join(' ') : undefined}
+              >
+                {renderItem(it)}
+              </div>
+            );
+          })}
         </div>
       </Collapsible>
     </div>

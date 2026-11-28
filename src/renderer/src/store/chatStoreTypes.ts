@@ -554,6 +554,8 @@ export interface ChatState {
   pinHistory(id: string): void;
   unpinHistory(id: string): void;
   forkSession(id: string): Promise<void>;
+  /** 采纳主进程已创建的派生隔离会话（置顶台账、初始化模式/思考档；默认选中并滚动定位侧栏，switchTo=false 时只入库不抢焦点）。 */
+  adoptBranchedSession(meta: SessionMeta, opts?: { switchTo?: boolean }): void;
   /** 新建一个 sidechat 分支（总是 fork 新会话），返回分支会话 id。 */
   openSidechat(parentId: string): Promise<string>;
   /** 关 sidechat tab = 彻底清理：删除分支会话（引擎/消息/侧栏一并移除）。 */

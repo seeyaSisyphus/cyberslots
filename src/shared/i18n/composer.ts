@@ -27,7 +27,6 @@ export const composerSettingsZh = {
   composerSettingsInlineBarEmpty: "可将上方加号菜单中的动作拖入此处固定显示",
   composerSettingsMobileOptionBNote:
     "手机端所有功能入口默认收在加号菜单，减少输入栏拥挤；激活模式后仍会在输入框内显示高亮快捷图标。",
-  composerSettingsFixedItem: "固定",
   composerSettingsMoveToBar: "移入输入框",
   composerSettingsMoveToMenu: "收进加号",
   composerSettingsExpandAuto: "自动",
@@ -39,8 +38,6 @@ export const composerSettingsZh = {
   composerSettingsMobileShortcuts: "激活模式显示快捷图标",
   composerSettingsMobileShortcutsHint:
     "开启后，计划、目标、Swarm、Tower、赛马与跨引擎子代理在激活时额外出现在输入框内；加号菜单仍保留入口。",
-  composerSettingsBrowserControl: "浏览器控制",
-  composerSettingsComputerControl: "电脑控制",
   composerSettingsPlaceholderSample: "输入消息…",
   composerSettingsEngineUnsupported: "{engines} 不支持",
   composerSettingsEngineOnly: "仅 {engines}",
@@ -85,7 +82,6 @@ export const composerSettingsEn: Record<ComposerSettingsI18nKey, string> = {
   composerSettingsInlineBarEmpty: "Drag actions from the plus menu above to pin them inline",
   composerSettingsMobileOptionBNote:
     "On mobile, actions stay in the plus menu to keep the bar clean; when enabled below, active modes show highlighted inline shortcuts.",
-  composerSettingsFixedItem: "Fixed",
   composerSettingsMoveToBar: "Pin to bar",
   composerSettingsMoveToMenu: "Move to plus",
   composerSettingsExpandAuto: "Auto",
@@ -97,8 +93,6 @@ export const composerSettingsEn: Record<ComposerSettingsI18nKey, string> = {
   composerSettingsMobileShortcuts: "Show active mode shortcuts",
   composerSettingsMobileShortcutsHint:
     "When on, Plan, Goal, Swarm, Tower, Race, and cross-engine subagents also appear inline while active; the plus menu keeps its entry.",
-  composerSettingsBrowserControl: "Browser control",
-  composerSettingsComputerControl: "Computer control",
   composerSettingsPlaceholderSample: "Message AI…",
   composerSettingsEngineUnsupported: "Not in {engines}",
   composerSettingsEngineOnly: "{engines} only",

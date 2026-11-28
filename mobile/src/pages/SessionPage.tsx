@@ -9,6 +9,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 
 import { useQueueDrag } from '../hooks/useQueueDrag';
+import { useForeground } from '../hooks/useForeground';
 import { useVoiceInput } from '../hooks/useVoiceInput';
 import { useComposerExpand } from '../hooks/useComposerExpand';
 import { useDocumentDrafts, useDraftInputActions } from '../hooks/useDocumentDrafts';
@@ -85,6 +86,7 @@ import { anyRailSlotActive, RailStack, type RailSlot } from '../components/RailS
 import { RowIconSlot } from '../components/RowIconSlot';
 import { SessionIdContext } from '../components/sessionScope';
 import { ShadowGitPill } from '../components/ShadowGitPill';
+import { StreamRenderCtxContext } from '../components/streamContext';
 import { RenderItemNode, buildRenderItems, type StreamRenderContext } from '../components/StreamItems';
 import { SwarmPill, SwarmPillSheets, useSwarmPillView } from '../components/SwarmPill';
 import { TowerPill, useTowerPillView } from '../components/TowerPill';
@@ -113,6 +115,7 @@ import { useSessionEngines } from './session/useSessionEngines';
 import { useSessionMessages } from './session/useSessionMessages';
 import { useSessionScroll } from './session/useSessionScroll';
 import { useSessionSendAndQueue } from './session/useSessionSendAndQueue';
+import { useWorktreeIsolateAction } from './session/useWorktreeIsolateAction';
 import { useSessionActivity } from '../hooks/useSessionActivity';
 
 export default function SessionPage({ sessionId, archivedView = false }: { sessionId: string; archivedView?: boolean }): JSX.Element {
@@ -880,8 +883,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   useBackIntercept(slashOpen, () => setSlashDismissed(input), { modal: 'slash' });
   useBackIntercept(showUsageSheet, () => setShowUsageSheet(false), { modal: 'session-usage' });
   useBackIntercept(showExport, () => setShowExport(false), { modal: 'export' });
+  const planBusyRef = useRef(false);
   useBackIntercept(sttActive, stopVoiceInput, { modal: 'voice-input' });
-  useBackIntercept(showApproval && !!currentApproval, () => setShowApproval(false), { modal: 'approval' });
+  useBackIntercept(showApproval && !!currentApproval, () => {
+    if (!planBusyRef.current) setShowApproval(false);
+  }, { modal: 'approval' });
 
   onSessionSwitchUIResetRef.current = () => {
     setSending(false);
@@ -948,39 +954,81 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   }, [isWorktreeSession, wtPendingSeed]);
 
   const workspaceRefreshKey = `${messagesInvalidated}|${session?.status ?? ''}`;
-  const [changes, setChanges] = useState<RemoteSessionChangeEntry[]>([]);
+  // 按 sessionId 绑定变更快照：实例跨会话复用时零帧隔离，绝不把会话 A 的文件清单漏到会话 B。
+  const [changesState, setChangesState] = useState<{
+    sessionId: string;
+    entries: RemoteSessionChangeEntry[];
+    loaded: boolean;
+  }>(() => ({ sessionId, entries: [], loaded: false }));
+  const sessionChangesReady = changesState.sessionId === sessionId && changesState.loaded;
+  const changes = useMemo(
+    () => (changesState.sessionId === sessionId ? changesState.entries : []),
+    [changesState, sessionId],
+  );
+  const [changesExternalTick, setChangesExternalTick] = useState(0);
+  const prevShowTermForChangesRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = prevShowTermForChangesRef.current;
+    prevShowTermForChangesRef.current = showTerm;
+    if (wasOpen && !showTerm && !effectiveArchivedView && changes.length > 0) {
+      setChangesExternalTick((n) => n + 1);
+    }
+  }, [showTerm, effectiveArchivedView, changes.length]);
+  useForeground(
+    () => {
+      if (!effectiveArchivedView && (changes.length > 0 || showFiles)) {
+        setChangesExternalTick((n) => n + 1);
+      }
+    },
+    { enabled: !effectiveArchivedView && (changes.length > 0 || showFiles) },
+  );
   const changesDismissed = useRemoteStore((s) => s.changesDismissed[sessionId]);
   const changesVisible = useMemo(
     () => resolveVisibleChanges(changes, changesDismissed, messages) !== null,
     [changes, changesDismissed, messages],
   );
   const showChangesPill = changesVisible && !effectiveArchivedView;
+  const changesReqSeqRef = useRef(0);
+  const fetchSessionChangesNow = useCallback(
+    async (throwOnError = false): Promise<RemoteSessionChangeEntry[]> => {
+      const req = ++changesReqSeqRef.current;
+      const sid = sessionId;
+      try {
+        const entries = await client.call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId: sid }, 30_000);
+        if (req === changesReqSeqRef.current && Array.isArray(entries)) {
+          setChangesState({ sessionId: sid, entries, loaded: true });
+        }
+        return Array.isArray(entries) ? entries : [];
+      } catch (err) {
+        if (throwOnError) throw err;
+        return [];
+      }
+    },
+    [sessionId],
+  );
+  const requestChangesRefresh = useCallback(() => fetchSessionChangesNow(true), [fetchSessionChangesNow]);
   useEffect(() => {
     if (effectiveArchivedView) {
-      setChanges([]);
+      changesReqSeqRef.current += 1;
+      setChangesState({ sessionId, entries: [], loaded: true });
       return;
     }
     const timers: ReturnType<typeof setTimeout>[] = [];
-    let alive = true;
-    let latestRequest = 0;
-    const fetchChanges = (): void => {
-      const request = ++latestRequest;
-      void client
-        .call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId }, 30_000)
-        .then((entries) => {
-          if (alive && request === latestRequest && Array.isArray(entries)) setChanges(entries);
-        })
-        .catch(() => {
-          /* silent retry on next tick */
-        });
-    };
-    fetchChanges();
-    CHANGES_SETTLE_DELAYS_MS.forEach((delay) => timers.push(setTimeout(fetchChanges, delay)));
+    void fetchSessionChangesNow(false);
+    CHANGES_SETTLE_DELAYS_MS.forEach((delay) => timers.push(setTimeout(() => void fetchSessionChangesNow(false), delay)));
     return () => {
-      alive = false;
+      changesReqSeqRef.current += 1;
       timers.forEach(clearTimeout);
     };
-  }, [sessionId, workspaceRefreshKey, effectiveArchivedView]);
+  }, [sessionId, workspaceRefreshKey, effectiveArchivedView, fetchSessionChangesNow]);
+  // 外部提交/重置信号（终端关闭、回前台、Worktree 快捷提交/合流）：单拍即查，不再叠 900/1800ms 补拉。
+  const prevChangesExtRef = useRef({ sessionId, tick: changesExternalTick });
+  useEffect(() => {
+    const prev = prevChangesExtRef.current;
+    prevChangesExtRef.current = { sessionId, tick: changesExternalTick };
+    if (effectiveArchivedView || prev.sessionId !== sessionId || prev.tick === changesExternalTick) return;
+    void fetchSessionChangesNow(false);
+  }, [sessionId, changesExternalTick, effectiveArchivedView, fetchSessionChangesNow]);
 
   const shadowRefusalDismissed = useRemoteStore((s) => s.shadowRefusalDismissed[sessionId]);
   const shadowRefusal =
@@ -1063,6 +1111,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const backgroundHasTasks = useBackgroundRailVisible({
     sessionId,
     tasks: runtime?.backgroundTasks,
+    hasEngineLedger: runtime?.hasEngineBackgroundLedger,
     messages: msgWindow.items,
     bg: runtime?.bg,
     dismissed: backgroundRailDismissed,
@@ -1098,6 +1147,41 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (liveTurnClosedInBase) return [...baseMessages, ...steerPending, ...liveTail, ...promptPending];
     return [...baseMessages, ...steerPending, ...promptPending, ...liveTail];
   }, [baseMessages, pending, liveThinking, liveText, echo.streamEnded]);
+
+  const closeTitleMenu = useCallback(() => setShowTitleMenu(false), [setShowTitleMenu]);
+  const closeApproval = useCallback(() => setShowApproval(false), []);
+  const hasUnimplementedPlanDoc = useMemo(
+    () => shown.some((m) => m.kind === 'text' && m.planDoc && !m.streaming && !m.planImplemented),
+    [shown],
+  );
+  const {
+    isolateSheetOpen,
+    setIsolateSheetOpen,
+    menuPrecheck,
+    menuPrecheckLoading,
+    planWorktreeEligible,
+    planIsolateBusy,
+    openIsolateSheet,
+    onBranchSuccess,
+    implementPlanDocInWorktree,
+    implementApprovalPlanInWorktree,
+  } = useWorktreeIsolateAction({
+    sessionId,
+    session,
+    connState,
+    messages: shown,
+    effectiveArchivedView,
+    showTitleMenu,
+    showApproval,
+    showTerm,
+    currentApproval,
+    hasUnimplementedPlanDoc,
+    workspaceRefreshKey,
+    showToast,
+    onCloseTitleMenu: closeTitleMenu,
+    onCloseApproval: closeApproval,
+  });
+  planBusyRef.current = planIsolateBusy;
 
   useLayoutEffect(() => {
     const el = listRef.current;
@@ -1217,6 +1301,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const userPreviews = useCallback((id: string) => previews[id] ?? userImages[id], [previews, userImages]);
   const canUndo = !effectiveArchivedView && !busy && !undoing;
   const bgActive = hasActiveBackgroundWork(runtime?.bg, runtime?.backgroundTasks);
+  const planActionBusy =
+    sending ||
+    Boolean(dispatching[sessionId]) ||
+    session?.status === 'running' ||
+    session?.status === 'starting' ||
+    planIsolateBusy;
 
   const streamCtx = useMemo<StreamRenderContext>(
     () => ({
@@ -1232,6 +1322,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       canUndo,
       onBusyUndoClick,
       onImplementPlan: effectiveArchivedView ? undefined : handleImplementPlan,
+      onImplementPlanInWorktree: planWorktreeEligible ? implementPlanDocInWorktree : undefined,
+      planWorktreeBusy: planIsolateBusy,
+      planActionBusy,
       canReviewPlan: !effectiveArchivedView,
       onOpenFileRef: canOpenFileRef,
       onOpenSelection: openSelectionView,
@@ -1255,6 +1348,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       onBusyUndoClick,
       effectiveArchivedView,
       handleImplementPlan,
+      planWorktreeEligible,
+      implementPlanDocInWorktree,
+      planIsolateBusy,
+      planActionBusy,
       canOpenFileRef,
       openSelectionView,
       busy,
@@ -1350,6 +1447,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           sessionId={sessionId}
           messages={msgWindow.items}
           tasks={runtime?.backgroundTasks}
+          hasEngineLedger={runtime?.hasEngineBackgroundLedger}
           bg={runtime?.bg}
           askReturnCount={xagentAskReturnCount}
           askReturnKey={effectiveArchivedView ? null : xagentBridge.askReturnKey}
@@ -1667,26 +1765,28 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   </div>
                 )
               ) : (
-                <div key={`${sessionId}-${tailLoaded}`} className="view-enter space-y-2">
-                  {items.map((it) => {
-                    const key = renderItemKey(it);
-                    const headId = renderItemHeadId(it);
-                    const fresh = headId != null && prependFreshIds.has(headId);
-                    return (
-                      <div
-                        key={key}
-                        data-item-key={key}
-                        data-msg-id={headId ?? key}
-                        data-message-ids={renderItemMessageIds(it).join(' ')}
-                        className={`min-w-0 max-w-full ${fresh ? 'history-row-in' : ''}`}
-                      >
-                        <SessionIdContext.Provider value={sessionId}>
-                          <RenderItemNode it={it} ctx={streamCtx} />
-                        </SessionIdContext.Provider>
-                      </div>
-                    );
-                  })}
-                </div>
+                <StreamRenderCtxContext.Provider value={streamCtx}>
+                  <div key={`${sessionId}-${tailLoaded}`} className="view-enter space-y-2">
+                    {items.map((it) => {
+                      const key = renderItemKey(it);
+                      const headId = renderItemHeadId(it);
+                      const fresh = headId != null && prependFreshIds.has(headId);
+                      return (
+                        <div
+                          key={key}
+                          data-item-key={key}
+                          data-msg-id={headId ?? key}
+                          data-message-ids={renderItemMessageIds(it).join(' ')}
+                          className={`min-w-0 max-w-full ${fresh ? 'history-row-in' : ''}`}
+                        >
+                          <SessionIdContext.Provider value={sessionId}>
+                            <RenderItemNode it={it} ctx={streamCtx} />
+                          </SessionIdContext.Provider>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </StreamRenderCtxContext.Provider>
               )}
               {tailVis.mounted && (
                 <div
@@ -2005,6 +2105,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         setShowFiles={setShowFiles}
         filesInitialTab={filesInitialTab}
         workspaceRefreshKey={workspaceRefreshKey}
+        sessionChanges={sessionChangesReady ? changesState.entries : undefined}
+        onRequestRefreshChanges={requestChangesRefresh}
         appendDraftSnippet={appendDraftSnippet}
         addDraftFileRef={addDraftFileRef}
         fileRefOpen={fileRefOpen}
@@ -2039,11 +2141,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         cronInitialCreate={cronInitialCreate}
         mergeOpen={mergeOpen}
         setMergeOpen={setMergeOpen}
-        onMergeChanged={() => refreshMergePrecheck(sessionId)}
+        onMergeChanged={() => {
+          refreshMergePrecheck(sessionId);
+          setChangesExternalTick((n) => n + 1);
+        }}
         onMergeFinalized={() => {
           useRemoteStore.getState().invalidateMessages(sessionId);
           refreshMergePrecheck(sessionId);
         }}
+        worktreeIsolatePrecheck={menuPrecheck}
+        worktreeIsolateChecking={menuPrecheckLoading}
+        onOpenWorktreeIsolate={openIsolateSheet}
+        isolateSheetOpen={isolateSheetOpen}
+        setIsolateSheetOpen={setIsolateSheetOpen}
+        onWorktreeBranchSuccess={onBranchSuccess}
+        planWorktreeEligible={planWorktreeEligible}
+        planWorktreeBusy={planIsolateBusy}
+        onImplementPlanInWorktree={implementApprovalPlanInWorktree}
         confirmArchivedDelete={confirmArchivedDelete}
         setConfirmArchivedDelete={setConfirmArchivedDelete}
         archivedBusy={archivedBusy}

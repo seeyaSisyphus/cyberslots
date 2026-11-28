@@ -440,4 +440,41 @@ describe('SelectSheet 移动端选择器抽屉与系统返回键拦截', () => {
       host.remove();
     }
   });
+
+  it('keepOpacityWhenDisabled 保留禁用点击但移除 opacity-40 置灰', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(
+          <SelectSheet
+            open={true}
+            portal={false}
+            onClose={vi.fn()}
+            title="选择"
+            value="a"
+            options={[
+              { value: 'a', label: '当前项' },
+              { value: 'b', label: '只读可用项', disabled: true, keepOpacityWhenDisabled: true },
+              { value: 'c', label: '不可用项', disabled: true },
+            ]}
+            onChange={vi.fn()}
+          />,
+        );
+      });
+      const buttons = Array.from(host.querySelectorAll('button'));
+      const readOnlyBtn = buttons.find((b) => (b.textContent ?? '').includes('只读可用项'))!;
+      const unavailableBtn = buttons.find((b) => (b.textContent ?? '').includes('不可用项'))!;
+      expect(readOnlyBtn.disabled).toBe(true);
+      expect(readOnlyBtn.className).toContain('cursor-not-allowed');
+      expect(readOnlyBtn.className).not.toContain('opacity-40');
+      expect(unavailableBtn.disabled).toBe(true);
+      expect(unavailableBtn.className).toContain('opacity-40');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });

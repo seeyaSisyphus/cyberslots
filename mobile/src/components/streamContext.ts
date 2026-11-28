@@ -1,4 +1,4 @@
-import type { JSX } from 'react';
+import { createContext, useContext, type JSX } from 'react';
 import type { RemoteMessage, RemoteSelectionRef, RemoteTurnUsageCost } from '../rpc/protocol';
 import type { TurnMetrics } from '@shared/usageSummary';
 import { streamItemKey } from '@shared/streamItems';
@@ -42,6 +42,10 @@ export interface StreamRenderContext {
   hideUndo?: boolean;
   onBusyUndoClick?: () => void;
   onImplementPlan?: (msgId: string) => void;
+  onImplementPlanInWorktree?: (msgId: string, planExitRequestId?: string) => void;
+  planWorktreeBusy?: boolean;
+  /** PlanDocCard 执行型操作忙碌态（显式排除 awaiting，避免待审批态误禁用「在 Worktree 中实施」）。 */
+  planActionBusy?: boolean;
   /** 计划正文卡是否允许批注重审（仅主会话置 true；泳道/转录缺省 false → 批注 UI 不渲染）。 */
   canReviewPlan?: boolean;
   busy?: boolean;
@@ -50,10 +54,6 @@ export interface StreamRenderContext {
   bgActive?: boolean;
   /** user 消息本机预览图/缓存图（同 MessageBubble.previews 口径）。 */
   userPreviews?: (msgId: string) => string[] | undefined;
-  /** AI 正文超阈值默认收起（子代理转录专用：那边单条正文无尺寸上限）。**主对话缺省
-   *  false** —— 提问/回答是用户要连读的正文，不能因为长就加一次点击；阈值与折叠件见
-   *  LongBodyMd（双端同阈值同口径）。 */
-  foldLongBody?: boolean;
   /** 仅允许流尾驻留的活动组（`holdOpen`）以活动窗展开；非流尾历史组强制折为摘要
    *  （子代理转录专用，与桌面 `TranscriptPane.liveToolsKey` 同口径：防止历史组内
    *  因单条未收口 tool_call 残留多个 Exploring 活动窗）。主对话缺省 false。 */
@@ -61,4 +61,11 @@ export interface StreamRenderContext {
   /** 完整 tool_call 渲染槽位（由 SessionPage / SideChatOverlay / RaceLaneSheet 传入 TurnParts.renderToolStandalone，
    *  避免 StreamItems → TurnParts → SubagentTranscript → StreamPane → StreamItems 依赖环）。 */
   renderToolCall?: (msg: ToolCallMsg) => JSX.Element;
+}
+
+/** 会话流上下文通道：使 MessageBubble / PlanDocCard 等叶子无需改动 StreamItems 中间层即可消费 Plan Worktree 等主会话回调。 */
+export const StreamRenderCtxContext = createContext<StreamRenderContext | null>(null);
+
+export function useStreamRenderCtx(): StreamRenderContext | null {
+  return useContext(StreamRenderCtxContext);
 }

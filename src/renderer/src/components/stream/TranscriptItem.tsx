@@ -8,30 +8,18 @@
  * `Collapsible`）一律经 `leaves` 插槽注入：内核按设计 §3.5 **不得** import
  * `MessageItem`（依赖方向由 `test/streamKernel.imports.test.ts` 守门），跨层依赖只走
  * props/插槽 —— 与 `stream/ToolRow`、`stream/ActivityGroupSummary` 同款边界。
- *
- * 长正文折叠行（`LongBodyToggle`）随本件下沉，服务转录正文；折叠状态机已收口到
- * `@shared-ui/hooks/useLongBodyFold`（双端唯一实现，本件 re-export 保持既有公开面）。
- * 卡内分段块 `SubagentResultSectionView` 也调用同一 hook，三处不再各持一份。
  */
 import { useMemo, useState, type ReactNode } from 'react';
-
-import { ChevronDown, ChevronRight } from 'lucide-react';
 
 import { type TranscriptMessage } from '@shared/subagentTranscript';
 import { collapseSnapshotRuns, type CollapsedRow, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
 import { formatActivitySummary, summarizeActivity, toolPresentationOf } from '@shared/toolPresentation';
 import type { UnifiedMessage } from '@shared/types';
-import { useLongBodyFold } from '@shared-ui/hooks/useLongBodyFold';
 
-import { useT } from '../../i18n';
 import { MdRender } from '../MdRender';
-import { RowIconSlot } from '../RowIconSlot';
 import { ActivityGroupSummary } from './ActivityGroupSummary';
 import { ActivityWindow } from './ActivityWindow';
 import { ToolRow } from './ToolRow';
-
-/** 折叠状态机已收口到 `@shared-ui/hooks/useLongBodyFold`；本件 re-export 保持既有公开面。 */
-export { useLongBodyFold };
 
 export type TxMessage = TranscriptMessage;
 export type TxStreamItem = StreamItemOf<TxMessage>;
@@ -75,52 +63,13 @@ export function asToolCall(m: TxMessage): ToolCallMsg {
   } as ToolCallMsg;
 }
 
-/** 折叠行：展开/收起长正文的唯一呈现（过程流正文与任务书/结果摘要段共用）。 */
-export function LongBodyToggle({ expanded, chars, onToggle }: { expanded: boolean; chars: number; onToggle: () => void }): JSX.Element {
-  const t = useT();
-  return (
-    <button onClick={onToggle} className="group flex items-center gap-2">
-      <RowIconSlot>
-        <span className="h-[12px] w-[3px] shrink-0 rounded-full bg-ink-faint/50" />
-      </RowIconSlot>
-      <span className="text-[12px] leading-[20px] text-ink-soft transition group-hover:text-ink">
-        {expanded ? t('subagentLongBodyCollapse') : t('subagentLongBody', { n: chars })}
-      </span>
-      {expanded ? (
-        <ChevronDown size={12} className="shrink-0 text-ink-faint" />
-      ) : (
-        <ChevronRight size={12} className="shrink-0 text-ink-faint opacity-0 transition group-hover:opacity-100" />
-      )}
-    </button>
-  );
-}
-
-/** 正文 markdown 块（子代理回复正文的唯一渲染入口）。
+/** 正文 markdown 块（子代理回复正文的唯一渲染入口，直接全文平铺，与主对话一致）。
  *  左缘口径（契约 305，2026-10-07 用户截图裁决）：正文、`Worked for` 折叠行、
  *  折叠行下方通宽分隔线三者左缘同轴 0 起排 —— 正文**不得**挂 `pl-[22px]` 一类
  *  外边距缩进；缩进层级由各自内部图标槽承担（工具行 `RowIconSlot` 14px + gap-2
  *  8px = 22px、思考行、分段块 `ml-[6px] border-l-2 pl-3.5` = 22px）。 */
 function MarkdownBody({ text }: { text: string }): JSX.Element {
   return <MdRender text={text} className="md-body max-w-none text-[13px]" />;
-}
-
-/** 正文段：超过 `TRANSCRIPT_LONG_BODY_CHARS` 的正文**默认收起** —— markdown 解析与
- *  DOM 都推迟到点开那一刻（去截断后单条正文可以到 MB 级，平铺进 DOM 就是一次
- *  卡顿）；阈值以内的正文与既有渲染逐字一致，不受影响。 */
-function LongBodyText({ text, leaves }: { text: string; leaves: TranscriptLeaves }): JSX.Element {
-  const { Collapsible } = leaves;
-  const { long, expanded, toggle } = useLongBodyFold(text);
-  if (!long) return <MarkdownBody text={text} />;
-  return (
-    <div className="text-ui">
-      <LongBodyToggle expanded={expanded} chars={text.length} onToggle={toggle} />
-      <Collapsible open={expanded}>
-        <div className="mt-1">
-          <MarkdownBody text={text} />
-        </div>
-      </Collapsible>
-    </div>
-  );
 }
 
 /** 子代理系统行（压缩/告警）：弱色小字，不伪装成模型正文。 */
@@ -221,7 +170,7 @@ export function TranscriptItem({ it, sessionId, leaves, live = false }: { it: Tx
   if (m.kind === 'tool_call') return <EntryLine entry={m} leaves={leaves} />;
   // turn_end 只是折叠边界（转录合成），不渲染为内容行。
   if (m.kind === 'turn_end') return <></>;
-  return <LongBodyText text={m.text ?? ''} leaves={leaves} />;
+  return <MarkdownBody text={m.text ?? ''} />;
 }
 
 /** 折叠后的一行：分派顺序在流内核 `stream/ToolRow`（与主对话同一份）；

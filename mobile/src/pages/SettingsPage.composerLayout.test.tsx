@@ -4,7 +4,7 @@
  * SettingsPage「输入框功能区设置」（Mobile Option B WYSIWYG）：
  * - 不再单独存在「输入框」一级分类；无「从电脑复制」按钮、无常规动作 inline 投放选项；
  * - 全项在「+ 菜单」内按新默认序呈现，支持 ↑/↓ 与拖拽重排、写 mobile.order；
- * - 只有「放大输入框」支持「自动 / 仅加号」，固定展示浏览器控制/电脑控制参考项；
+ * - 只有「放大输入框」支持「自动 / 仅加号」，不展示不可配置的浏览器/电脑控制项；
  * - 语音麦克风仅随 settings.stt.enabled 只读镜像显隐；
  * - 旧宿主 composerLayout=undefined 只读升级提示，不拿默认覆盖。
  */
@@ -159,7 +159,7 @@ async function renderPage(settings: PublicSettings): Promise<HTMLDivElement> {
 }
 
 describe('SettingsPage · 通用内联 Option B WYSIWYG 功能区设置', () => {
-  it('不再单独出现「输入框」分类，通用页呈现展开 + 菜单、固定参考项且无从电脑复制', async () => {
+  it('不再单独出现「输入框」分类，通用页呈现展开 + 菜单、不含固定控制项且无从电脑复制', async () => {
     const host = await renderPage(baseSettings({}, true));
     const catTabs = Array.from(host.querySelectorAll('.no-scrollbar button')).map((b) =>
       (b.textContent ?? '').trim(),
@@ -172,8 +172,9 @@ describe('SettingsPage · 通用内联 Option B WYSIWYG 功能区设置', () => 
     expect(rowFor(host, 'swarm')?.textContent).toContain('仅 Kimi Code / Antigravity');
     expect(rowFor(host, 'expand')?.textContent).toContain('放大输入框');
     expect(rowFor(host, 'expand')?.textContent).toContain('自动：平时在加号菜单');
-    expect(host.querySelector('[data-composer-fixed-item="browser"]')?.textContent).toContain('浏览器控制');
-    expect(host.querySelector('[data-composer-fixed-item="computer"]')?.textContent).toContain('电脑控制');
+    expect(host.querySelector('[data-composer-fixed-item]')).toBeNull();
+    expect(host.textContent).not.toContain('浏览器控制');
+    expect(host.textContent).not.toContain('电脑控制');
     expect(host.querySelector('[data-composer-preview-voice="on"]')).toBeTruthy();
   });
 

@@ -58,7 +58,7 @@ export function buildTranscriptItems(
     messages.unshift({ id: SUBAGENT_PROMPT_ID, turnId: 0, kind: 'user', text: taskPrompt, createdAt: entries[0]?.ts ?? 0 });
   }
   if (!messages.length) return [];
-  return foldFinishedTurns(buildStream(messages), messages);
+  return foldFinishedTurns(buildStream(messages), messages, { allowTaskRunFold: false });
 }
 
 /** 折叠行 `Worked for`：与主对话工作折叠同款，点开还原明细。

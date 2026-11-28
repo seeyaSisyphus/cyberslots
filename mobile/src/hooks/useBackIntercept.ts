@@ -23,12 +23,186 @@ interface BackEntry {
   closed: boolean;
 }
 
+interface SettledCallbackEntry {
+  armed: boolean;
+  run: () => void;
+  cancel: () => void;
+  extendFallback: (minMs: number) => void;
+}
+
+export interface BackInterceptSettledOptions {
+  fallbackMs?: number;
+  /** 调用方刚刚触发了当前弹层关闭（如 setOpen(false)），必须等待 reconcile 真正观察到关闭后再放行，禁止 pre-paint rAF 抢跑。 */
+  expectClose?: boolean;
+}
+
+const BACK_NAV_MIN_FALLBACK_MS = 500;
+
 let nextEntryId = 1;
 const entries: BackEntry[] = [];
 let prevEntries: BackEntry[] = [];
 let listenerAttached = false;
 let suppressPopCount = 0;
 let reconcileScheduled = false;
+let hadCloseSinceReconcile = false;
+const settledCallbacks: SettledCallbackEntry[] = [];
+
+function isSettledIdle(): boolean {
+  return suppressPopCount === 0 && !reconcileScheduled && !(entries.length > 0 && entries[entries.length - 1].closed);
+}
+
+function armSettledCallbacks(): void {
+  for (const item of settledCallbacks) {
+    item.armed = true;
+  }
+}
+
+function extendSettledFallbacks(minMs: number): void {
+  for (const item of settledCallbacks) {
+    item.extendFallback(minMs);
+  }
+}
+
+function flushSettledIfIdle(): void {
+  if (!isSettledIdle() || settledCallbacks.length === 0) return;
+  const ready: SettledCallbackEntry[] = [];
+  for (let i = settledCallbacks.length - 1; i >= 0; i--) {
+    const item = settledCallbacks[i];
+    if (item.armed) {
+      settledCallbacks.splice(i, 1);
+      ready.unshift(item);
+    }
+  }
+  for (const item of ready) {
+    item.run();
+  }
+}
+
+/**
+ * 等待模态返回拦截器完成当前关闭流程的 history.back() 与 popstate 落定后再执行回调；
+ * 若当前无任何虚拟历史帧或已完全空闲，则立即同步执行；
+ * 若在 fallbackMs（默认 180ms；调用 history.back()/go() 时延长至至少 500ms）内未收到 popstate，则兜底触发且最多执行一次。
+ * 返回取消函数，供组件卸载或切会话时撤销挂起回调。
+ */
+export function runAfterBackInterceptSettled(
+  fn: () => void,
+  options?: number | BackInterceptSettledOptions,
+): () => void {
+  const fallbackMs = Math.max(
+    0,
+    typeof options === 'number' ? options : (options?.fallbackMs ?? 180),
+  );
+  const expectClose = typeof options === 'object' && options !== null ? Boolean(options.expectClose) : false;
+
+  if (
+    entries.length === 0 &&
+    prevEntries.length === 0 &&
+    suppressPopCount === 0 &&
+    !reconcileScheduled &&
+    settledCallbacks.length === 0
+  ) {
+    fn();
+    return () => {};
+  }
+
+  let done = false;
+  let cancelled = false;
+  let frameKind: 'raf' | 'timeout' | null = null;
+  let frameId: ReturnType<typeof setTimeout> | number | null = null;
+  let fallbackId: ReturnType<typeof setTimeout> | null = null;
+
+  let entry!: SettledCallbackEntry;
+
+  const cleanup = (): void => {
+    if (fallbackId !== null) {
+      clearTimeout(fallbackId);
+      fallbackId = null;
+    }
+    if (frameId !== null) {
+      if (frameKind === 'raf' && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(frameId as number);
+      } else {
+        clearTimeout(frameId as ReturnType<typeof setTimeout>);
+      }
+      frameId = null;
+      frameKind = null;
+    }
+    const idx = settledCallbacks.indexOf(entry);
+    if (idx !== -1) settledCallbacks.splice(idx, 1);
+  };
+
+  const runOnce = (): void => {
+    if (done || cancelled) return;
+    done = true;
+    cleanup();
+    fn();
+  };
+
+  const extendFallback = (minMs: number): void => {
+    if (done || cancelled) return;
+    if (fallbackId !== null) {
+      clearTimeout(fallbackId);
+    }
+    fallbackId = setTimeout(runOnce, Math.max(fallbackMs, minMs));
+  };
+
+  entry = {
+    armed: suppressPopCount > 0 && (!expectClose || (entries.length === 0 && prevEntries.length === 0)),
+    run: runOnce,
+    cancel: () => {
+      if (done || cancelled) return;
+      cancelled = true;
+      cleanup();
+    },
+    extendFallback,
+  };
+
+  settledCallbacks.push(entry);
+  fallbackId = setTimeout(
+    runOnce,
+    suppressPopCount > 0 ? Math.max(fallbackMs, BACK_NAV_MIN_FALLBACK_MS) : fallbackMs,
+  );
+
+  if (!expectClose) {
+    if (typeof requestAnimationFrame === 'function') {
+      frameKind = 'raf';
+      frameId = requestAnimationFrame(() => {
+        if (done || cancelled) return;
+        frameKind = 'timeout';
+        frameId = setTimeout(() => {
+          if (done || cancelled) return;
+          frameId = null;
+          frameKind = null;
+          entry.armed = true;
+          flushSettledIfIdle();
+        }, 0);
+      });
+    } else {
+      frameKind = 'timeout';
+      frameId = setTimeout(() => {
+        if (done || cancelled) return;
+        frameId = null;
+        frameKind = null;
+        entry.armed = true;
+        flushSettledIfIdle();
+      }, 0);
+    }
+  }
+
+  return entry.cancel;
+}
+
+/** 仅供单元测试在用例间清空模块级返回栈与挂起回调，避免残留 suppressPopCount 污染后续测试。 */
+export function resetBackInterceptForTest(): void {
+  entries.length = 0;
+  prevEntries = [];
+  suppressPopCount = 0;
+  reconcileScheduled = false;
+  hadCloseSinceReconcile = false;
+  for (const item of settledCallbacks.splice(0)) {
+    item.cancel();
+  }
+}
 
 function snapshot(): BackEntry[] {
   return entries.map((e) => ({ ...e }));
@@ -49,8 +223,11 @@ function sameHistoryState(a: unknown, b: unknown): boolean {
 function reconcile(): void {
   // 栈顶若已是“已关闭”的幽灵记录，说明它不再对应任何可见弹层，直接trim掉，
   // 并在下面按差值回退 history，让用户不会为已关闭的弹层多按一次返回。
+  let poppedClosed = hadCloseSinceReconcile;
+  hadCloseSinceReconcile = false;
   while (entries.length > 0 && entries[entries.length - 1].closed) {
     entries.pop();
+    poppedClosed = true;
   }
 
   const cur = snapshot();
@@ -72,13 +249,19 @@ function reconcile(): void {
     const prevTop = prevEntries[prevLen - 1];
     if (prevTop && !sameHistoryState(history.state, prevTop.state ?? { modalBack: true })) {
       prevEntries = cur;
+      armSettledCallbacks();
+      if (suppressPopCount === 0) flushSettledIfIdle();
       return;
     }
     // 关掉了弹层：回退多余的虚拟历史。单个用 back()（既有测试/行为依赖），
     // 多个同帧关闭时用 go() 一次到位，避免连续 back() 被浏览器合并/竞态。
+    prevEntries = cur;
     suppressPopCount += 1;
+    armSettledCallbacks();
+    extendSettledFallbacks(BACK_NAV_MIN_FALLBACK_MS);
     if (delta === -1) history.back();
     else history.go(delta);
+    return;
   } else if (curLen > 0) {
     // 数量没变但栈顶换了（A→B 同帧切换）：原地替换当前虚拟历史。
     const prevTop = prevEntries[prevLen - 1];
@@ -89,6 +272,8 @@ function reconcile(): void {
   }
 
   prevEntries = cur;
+  if (poppedClosed) armSettledCallbacks();
+  if (suppressPopCount === 0) flushSettledIfIdle();
 }
 
 function scheduleReconcile(): void {
@@ -107,6 +292,7 @@ function handlePopState(): void {
     suppressPopCount -= 1;
     // 如果回退后栈顶是已关闭的幽灵记录，继续交给 reconcile 自动跳过。
     if (entries.length > 0 && entries[entries.length - 1].closed) scheduleReconcile();
+    else if (suppressPopCount === 0) flushSettledIfIdle();
     return;
   }
 
@@ -178,6 +364,7 @@ export function useBackIntercept(active: boolean, onClose: () => void, state?: u
       const found = entries.find((e) => e.id === id);
       if (!found) return; // 已被系统返回消费/被 reconcile 清理，无需再处理
       found.closed = true;
+      hadCloseSinceReconcile = true;
       // 如果它上面没有仍打开的弹层，可以直接从历史栈摘掉（同帧切换时下面新弹层
       // 会用 replaceState 接管当前位置；否则 reconcile 会 back 掉这个虚拟记录）。
       const idx = entries.indexOf(found);

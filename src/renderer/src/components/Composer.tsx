@@ -103,6 +103,7 @@ import {
   PlanToggle,
   SwarmToggle,
   TowerBasePickerBody,
+  triggerControlMenuAction,
 } from './composer/ComposerBars';
 import { executeComposerSend } from './composer/composerSendAction';
 import { XAgentTriggerSlot } from './composer/XAgentTriggerSlot';
@@ -2052,8 +2053,6 @@ export function AddMenu({
   const { menuOpen, leaving } = useMenuAnimation(open);
   const settingsLoaded = useChatStore((s) => s.settings !== null);
   const defaultPermissionMode = useChatStore((s) => s.settings?.defaultPermissionMode);
-  const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
-  const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const accountSlot = useComposerAccountSlot(meta, open && !disabled, sessionId);
   // browser/computer 的引擎支持矩阵（每会话 MCP 注入面，MCP_TOOL_SUPPORT）：
@@ -2065,9 +2064,7 @@ export function AddMenu({
     ? undefined
     : t('mcpToolUnsupportedHint', { engine: ENGINE_LABELS[meta!.engine] });
 
-  // 打开受管浏览器/桌面面板：引擎无注入面 → 瞬态提示（点击有说明，悬浮另有
-  // tooltip）；开关未开 → 跳设置页引导开启（项目无全局 toast，用设置跳转代替
-  // 提示）；已开 → ensure 懒启动（幂等）+ dock 切到对应 tab。
+  // 打开设置（未启用）或按当前状态启停受管浏览器/桌面控制。
   const openControl = (kind: 'browser' | 'computer'): void => {
     if (disabled) return;
     setOpen(false);
@@ -2075,13 +2072,7 @@ export function AddMenu({
       onToolBlocked(toolSupport);
       return;
     }
-    const enabled = kind === 'browser' ? browserUse : computerUse;
-    if (!enabled) {
-      useChatStore.getState().openSettings();
-      return;
-    }
-    useChatStore.getState().setRightPanel(sessionId, { activeTab: kind, open: true });
-    void (kind === 'browser' ? window.cyberslots.browserEnsure() : window.cyberslots.computerEnsure()).catch(() => undefined);
+    triggerControlMenuAction(kind, t);
   };
 
   // --- 折叠收纳项的状态与交互 ---

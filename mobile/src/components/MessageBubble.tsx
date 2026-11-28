@@ -1,11 +1,10 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Info, Lightbulb, Play, Copy, Check, Terminal, Trash2, X, RefreshCw } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, GitBranch, Image, Info, Lightbulb, Play, Copy, Check, Terminal, Trash2, X, RefreshCw } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceResult } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
 import { Lightbox } from './Lightbox';
 import { PromptActionMenu } from './PromptActionMenu';
-import { LongBodyMd } from './LongBodyMd';
 import { RowIconSlot } from './RowIconSlot';
 import { ThinkingBlock } from './activityLeaves';
 import { useLongPress } from '../hooks/useLongPress';
@@ -31,6 +30,7 @@ import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useSessionId } from './sessionScope';
 import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
+import { useStreamRenderCtx } from './streamContext';
 import { UserMessageFlagBadge } from './UserMessageFlagBadge';
 
 const STATUS_LABEL_KEY: Record<string, MobileMsgKey> = {
@@ -56,13 +56,15 @@ export function MessageBubble({
   hideUndo = false,
   onBusyUndoClick,
   onImplementPlan,
+  onImplementPlanInWorktree,
+  planWorktreeBusy,
+  planActionBusy,
   onOpenFileRef,
   onOpenSelection,
   /** 是否允许批注重审（仅主会话 true；赛马泳道/子代理转录 false
    *  —— 那些面 session.send 会被 4004 拒，批注只会进不可达草稿）。 */
   canReviewPlan = false,
   busy = false,
-  foldLongBody = false,
 }: {
   msg: RemoteMessage;
   previews?: string[];
@@ -73,14 +75,14 @@ export function MessageBubble({
   hideUndo?: boolean;
   onBusyUndoClick?: () => void;
   onImplementPlan?: (msgId: string) => void;
+  onImplementPlanInWorktree?: (msgId: string, planExitRequestId?: string) => void;
+  planWorktreeBusy?: boolean;
+  planActionBusy?: boolean;
   canReviewPlan?: boolean;
   /** 文件引用点击打开预览（用户气泡魔法贴 + AI 正文行内 FileChip 共用通道）。 */
   onOpenFileRef?: (path: string) => void;
   /** 选区/批注魔法贴点击打开快照查看。 */
   onOpenSelection?: (messageId: string, ref: RemoteSelectionRef) => void;
-  /** AI 正文超阈值默认收起（opt-in；只有子代理转录传 true —— 主对话正文是用户要连读
-   *  的回答，不因为长就加一次点击）。折叠件见 TurnParts.LongBodyMd。 */
-  foldLongBody?: boolean;
   busy?: boolean;
 }): JSX.Element | null {
   // 图片灯箱：本气泡内任意图（附件预览/markdown 图）共用一个全屏查看器。
@@ -88,6 +90,10 @@ export function MessageBubble({
   // 系统公告需要按本机 locale 渲染（见下方 system 分支）。
   const locale = useI18nStore((s) => s.locale);
   const t = useT();
+  const streamCtx = useStreamRenderCtx();
+  const effectiveImplementInWorktree = onImplementPlanInWorktree ?? streamCtx?.onImplementPlanInWorktree;
+  const effectiveWorktreeBusy = planWorktreeBusy ?? Boolean(streamCtx?.planWorktreeBusy);
+  const effectivePlanActionBusy = planActionBusy ?? streamCtx?.planActionBusy ?? busy;
   switch (msg.kind) {
     case 'user':
        if (msg.raceResult || isRaceResultText(msg.text)) {
@@ -110,7 +116,16 @@ export function MessageBubble({
       if (msg.planDoc) {
         return (
           <>
-            <PlanDocCard msg={msg} onImage={setZoom} onImplement={onImplementPlan} canReview={canReviewPlan} busy={busy} />
+            <PlanDocCard
+              msg={msg}
+              onImage={setZoom}
+              onImplement={onImplementPlan}
+              onImplementInWorktree={effectiveImplementInWorktree}
+              canReview={canReviewPlan}
+              busy={busy}
+              worktreeBusy={effectiveWorktreeBusy}
+              planActionBusy={effectivePlanActionBusy}
+            />
             <Lightbox srcs={zoom ? [zoom] : []} index={zoom ? 0 : null} onIndexChange={() => {}} onClose={() => setZoom(null)} />
           </>
         );
@@ -120,11 +135,7 @@ export function MessageBubble({
       }
       return (
         <>
-          {foldLongBody ? (
-            <LongBodyMd text={msg.text} onImage={setZoom} streaming={msg.streaming} onOpenFileRef={onOpenFileRef} />
-          ) : (
-            <Md text={msg.text} onImage={setZoom} streaming={msg.streaming} onOpenFileRef={onOpenFileRef} />
-          )}
+          <Md text={msg.text} onImage={setZoom} streaming={msg.streaming} onOpenFileRef={onOpenFileRef} />
           <Lightbox srcs={zoom ? [zoom] : []} index={zoom ? 0 : null} onIndexChange={() => {}} onClose={() => setZoom(null)} />
         </>
       );
@@ -347,15 +358,21 @@ function PlanDocCard({
   msg,
   onImage,
   onImplement,
+  onImplementInWorktree,
   canReview = false,
   busy = false,
+  worktreeBusy = false,
+  planActionBusy = busy,
 }: {
   msg: Extract<RemoteMessage, { kind: 'text' }>;
   onImage: (src: string) => void;
   onImplement?: (msgId: string) => void;
+  onImplementInWorktree?: (msgId: string, planExitRequestId?: string) => void;
   /** 是否允许批注重审；false（泳道/子代理转录）则整块批注 UI 不渲染。 */
   canReview?: boolean;
   busy?: boolean;
+  worktreeBusy?: boolean;
+  planActionBusy?: boolean;
 }): JSX.Element {
   const t = useT();
   // 复制反馈统一走 useCopyFeedback（成功/失败都有触觉反馈、定时器随卸载清理）。
@@ -382,7 +399,7 @@ function PlanDocCard({
    *  （与桌面 PlanDocPanel 对 codex 的既有语义一致：没有可结束的卡，就直发）。
    *  忙拒（4009）退避重投；失败把批注还回输入框并如实告知，绝不静默丢弃。 */
   const reviewWithAnnotations = useCallback(async (): Promise<void> => {
-    if (sending) return;
+    if (sending || worktreeBusy) return;
     const pendingText = footInput.trim();
     const all = pendingText
       ? [...annotations, { id: '__draft__', selectedText: '', comment: pendingText }]
@@ -406,7 +423,7 @@ function PlanDocCard({
     } finally {
       setSending(false);
     }
-  }, [sending, footInput, annotations, t, sessionId, setAnnotations, setFootInput, showToast]);
+  }, [sending, worktreeBusy, footInput, annotations, t, sessionId, setAnnotations, setFootInput, showToast]);
 
   return (
     <div className="overflow-hidden rounded-[22px] border border-line/70 bg-bg-panel shadow-sm">
@@ -508,7 +525,7 @@ function PlanDocCard({
       </div>
 
       {/* 卡片底部操作：批注重审（仅主会话）+ 按此计划实施 */}
-      {!msg.streaming && (canAnnotate || onImplement) && (
+      {!msg.streaming && (canAnnotate || onImplement || (onImplementInWorktree && !msg.planImplemented)) && (
         <div className="border-t border-line bg-bg/50 px-3.5 py-2.5">
           {canAnnotate && annotations.length > 0 && (
             <div className="mb-2 flex flex-wrap gap-1">
@@ -535,7 +552,7 @@ function PlanDocCard({
           {canAnnotate && (annotations.length > 0 || footInput.trim()) && (
             <button
               type="button"
-              disabled={sending}
+              disabled={sending || worktreeBusy}
               onClick={() => void reviewWithAnnotations()}
               className="mt-2 flex w-full items-center justify-center gap-1.5 rounded-full border border-accent bg-accent/10 py-1.5 text-[12px] font-medium text-accent transition active:scale-[0.99] disabled:opacity-40"
             >
@@ -543,26 +560,43 @@ function PlanDocCard({
               <span>{t('planReviewAnnotations')}{annotations.length > 0 ? ` (${annotations.length + (footInput.trim() ? 1 : 0)})` : ''}</span>
             </button>
           )}
-          {onImplement && (
-          <div className="mt-2 flex justify-end">
-            <button
-              disabled={busy || msg.planImplemented}
-              onClick={() => onImplement(msg.id)}
-              className={`inline-flex items-center gap-1.5 rounded-full border border-line bg-bg px-3.5 py-1.5 text-[12px] font-medium shadow-xs transition ${
-                msg.planImplemented
-                  ? 'cursor-not-allowed opacity-50 text-ink-faint'
-                  : busy
+          {(onImplement || (onImplementInWorktree && !msg.planImplemented)) && (
+          <div className="mt-2 flex flex-wrap justify-end gap-2">
+            {onImplementInWorktree && !msg.planImplemented && (
+              <button
+                type="button"
+                disabled={planActionBusy || worktreeBusy}
+                onClick={() => onImplementInWorktree(msg.id, msg.planExitRequestId)}
+                className={`inline-flex items-center gap-1.5 rounded-full border border-line bg-bg px-3.5 py-1.5 text-[12px] font-medium shadow-xs transition ${
+                  planActionBusy || worktreeBusy
                     ? 'cursor-not-allowed opacity-40 text-ink-soft'
                     : 'text-ink-soft hover:border-accent hover:text-ink active:scale-[0.98]'
-              }`}
-            >
-              {msg.planImplemented ? (
-                <Check size={12} className="text-ok" />
-              ) : (
-                <Play size={12} fill="currentColor" className="text-accent" />
-              )}
-              <span>{msg.planImplemented ? t('planImplementedState') : t('planImplement')}</span>
-            </button>
+                }`}
+              >
+                {worktreeBusy ? <BrandSpinner size={12} /> : <GitBranch size={12} className="text-accent" />}
+                <span>{worktreeBusy ? t('worktreeIsolatePlanBusy') : t('worktreeIsolatePlanBtn')}</span>
+              </button>
+            )}
+            {onImplement && (
+              <button
+                disabled={busy || worktreeBusy || msg.planImplemented}
+                onClick={() => onImplement(msg.id)}
+                className={`inline-flex items-center gap-1.5 rounded-full border border-line bg-bg px-3.5 py-1.5 text-[12px] font-medium shadow-xs transition ${
+                  msg.planImplemented
+                    ? 'cursor-not-allowed opacity-50 text-ink-faint'
+                    : busy || worktreeBusy
+                      ? 'cursor-not-allowed opacity-40 text-ink-soft'
+                      : 'text-ink-soft hover:border-accent hover:text-ink active:scale-[0.98]'
+                }`}
+              >
+                {msg.planImplemented ? (
+                  <Check size={12} className="text-ok" />
+                ) : (
+                  <Play size={12} fill="currentColor" className="text-accent" />
+                )}
+                <span>{msg.planImplemented ? t('planImplementedState') : t('planImplement')}</span>
+              </button>
+            )}
           </div>
           )}
         </div>

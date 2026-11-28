@@ -89,6 +89,9 @@ function extractTask(msg: BackgroundCandidateMessage): BackgroundRailTask | unde
   if (msg.kind !== 'tool_call' || !msg.id || !isToolCallActive(msg)) return undefined;
   // Workflow / Tower 有专属 rail；这里排除，避免同一任务出现两条横条。
   if (hasDedicatedMessageRail(msg)) return undefined;
+  // 跨引擎子代理（XAgent）始终由主进程以 owner:'host' 投影到 BackgroundTaskRegistry，
+  // 不走消息派生，避免与宿主原生条目合并时出现双份行项或终态后幽灵复活。
+  if ((msg.toolName ?? '').toLowerCase() === 'xagent') return undefined;
   // 等待卡（KAP bgWait / 移动端 task.wait）语义是「在等」不是「在跑」，
   // 正文已有等待卡，不再上后台 rail。
   if (msg.content?.bgWait === true || msg.task?.wait === true) return undefined;

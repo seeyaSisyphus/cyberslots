@@ -5,6 +5,7 @@
  */
 
 import type { DerivedSessionKind } from './sessionPolicy';
+import type { ChangeGitState } from './changesVisibility';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import type { AntigravityAccountPoolSnapshot, AntigravityAccountSlotId, AntigravityCatalogModelView } from './antigravity';
 import type { AntigravityWarmupStatus } from './antigravityWarmup';
@@ -72,6 +73,8 @@ import type { DevicePerformanceMetrics } from './deviceMetrics';
 import type { XAgentParentSignal, XAgentTaskPublicView } from './xagent';
 import type { PricingRefreshStatus } from './pricingRefresh';
 import type { RemoteFsListing } from './remote';
+import type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck } from './worktreeIsolate';
+export type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck };
 import type { BackgroundTaskSnapshot } from './backgroundTask';
 import type {
   RaceAdoptStrategy,
@@ -186,6 +189,10 @@ export const IPC = {
   worktreeQuickCommit: 'worktree:quick-commit',
   /** 中途迁移（WT-43）：普通会话 → 隔离会话（可携带未提交改动）。 */
   worktreeMigrate: 'worktree:migrate',
+  /** 普通空闲会话派生隔离 worktree（预检 / 派生 / Plan 一键实施）。 */
+  worktreeIsolatePrecheck: 'worktree:isolate-precheck',
+  worktreeBranchToWorktree: 'worktree:branch-to-worktree',
+  worktreeImplementPlanInWorktree: 'worktree:implement-plan-in-worktree',
   /** 隔离工作区管理界面（设置 → 工具 → Worktree 隔离）：全量检出 + 遗留任务分支总览。 */
   worktreeManageList: 'worktree:manage-list',
   /** 管理界面删除检出：忙会话引用拒绝；脏/有未合流提交须 force 重试。 */
@@ -848,6 +855,35 @@ export interface WorktreeMigrateResult {
   meta: SessionMeta;
   /** 迁移警告（子模块/嵌套仓库未随检出、携带失败文件清单等）。 */
   warnings: string[];
+}
+
+export interface WorktreeIsolatePrecheckRequest {
+  sessionId: string;
+  forPlan?: boolean;
+  planRequestId?: string;
+}
+
+export interface WorktreeBranchToWorktreeRequest {
+  sessionId: string;
+  branchName?: string;
+}
+
+export interface WorktreeBranchToWorktreeResult {
+  meta: SessionMeta;
+  warnings: string[];
+}
+
+export interface WorktreeImplementPlanRequest {
+  sessionId: string;
+  messageId?: string;
+  planRequestId?: string;
+}
+
+export interface WorktreeImplementPlanResult {
+  meta: SessionMeta;
+  warnings: string[];
+  stage: 'dispatched' | 'prompt-failed';
+  promptError?: string;
 }
 
 // ------------------------------------------------------------ 隔离工作区管理界面（契约 370）
@@ -1515,6 +1551,8 @@ export interface SessionChangeEntry {
    *  链都经「预测-实际」精确校验通过。false = 无回执/有其它写者/校验不可知
    *  （不冒认成功）。缺省 = 旧台账或 legacy 条目。 */
   verified?: boolean;
+  /** 相对真实 Git 仓库 HEAD 的提交态（与 status 正交；非 Git 仓 / 空仓 / 未知时省略）。 */
+  gitState?: ChangeGitState;
 }
 
 /** 单个变更文件的编辑前/后内容（null = 不存在），供 before/after diff 视图。 */
@@ -1854,6 +1892,10 @@ export interface CyberSlotsApi {
   worktreeQuickCommit(req: { sessionId: string; title: string }): Promise<WorktreeQuickCommitResult>;
   /** 中途迁移：普通会话 → 隔离会话。 */
   worktreeMigrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult>;
+  /** 普通空闲会话派生隔离 worktree 预检 / 派生 / Plan 一键实施。 */
+  worktreeIsolatePrecheck(req: WorktreeIsolatePrecheckRequest): Promise<WorktreeIsolatePrecheck>;
+  worktreeBranchToWorktree(req: WorktreeBranchToWorktreeRequest): Promise<WorktreeBranchToWorktreeResult>;
+  worktreeImplementPlanInWorktree(req: WorktreeImplementPlanRequest): Promise<WorktreeImplementPlanResult>;
   /** 隔离工作区管理列表（只读）：全量检出 + 遗留任务分支（设置页管理视图数据源）。 */
   worktreeManageList(): Promise<WorktreeManageList>;
   /** 管理界面删除检出（CONFIRM_REQUIRED = 脏/有未合流提交，前端确认后带 force 重试）。 */

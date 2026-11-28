@@ -101,14 +101,16 @@ describe('WCO 三键双侧安全区让位契约（契约 144）', () => {
   it('Linux 顶栏右簇与内容行同构对齐（rail 48px 槽位 + px-5 内距；几何跨文件同源）', () => {
     // ① App.tsx：Linux 下 header 右内边距清零（让位交给 48px 槽位，否则铃铛列心偏左 6px）
     expect(APP_TSX).toContain('style={isLinux ? { paddingRight: 0 } : undefined}');
-    // ② App.tsx 右簇：铃铛包 w-12 槽位、徽标 mr-3（12px + 按钮自身 px-2 8px = 20px，文字右缘同线）
+    // ② App.tsx 右簇：铃铛包 w-12 槽位、徽标外层 mr-3（12px + 按钮自身 px-2 8px = 20px，文字右缘同线）
     expect(APP_TSX).toContain('flex w-12 shrink-0 items-center justify-center');
-    expect(APP_TSX).toContain("isLinux ? 'mr-3' : ''");
+    expect(APP_TSX).toContain("isLinux ? 'mr-3 gap-1.5' : 'gap-2'");
     // ③ 对齐基准跨文件同源：rail 列宽 w-12、内容行内距 px-5、徽标自身 px-2 —— 改任一必须同步顶栏对齐
     const CHAT = readFileSync(resolve(__dirname, '../components/ChatView.tsx'), 'utf8');
     const BADGE = readFileSync(resolve(__dirname, '../components/DeviceOverloadBadge.tsx'), 'utf8');
+    const CONTROL_BADGES = readFileSync(resolve(__dirname, '../components/ControlStatusBadges.tsx'), 'utf8');
     expect(CHAT, 'rail 列宽基准（w-12）变了，顶栏 48px 槽位需同步').toContain('flex w-12 shrink-0 flex-col items-center');
     expect(CHAT, '内容行内距基准（px-5）变了，徽标 mr-3 需同步').toContain('flex h-12 shrink-0 items-center gap-3 px-5');
     expect(BADGE, '徽标按钮右内边距（px-2）变了，徽标外层 mr-3 需同步').toContain('px-2');
+    expect(CONTROL_BADGES, '控制状态胶囊右内边距（px-2）变了，徽标外层 mr-3 需同步').toContain('px-2');
   });
 });

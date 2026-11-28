@@ -259,4 +259,28 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
     renderPill({ sessionId: 's1', entries, onOpen: () => undefined });
     expect(host.innerHTML).toBe('');
   });
+
+  it('部分已提交与全部已提交态（1B）文案、统计与类别图标符合双端一致口径', () => {
+    const partial: RemoteSessionChangeEntry[] = [
+      { ...entry('D:/demo/a.ts', 5, 2), gitState: 'staged' },
+      { ...entry('D:/demo/b.ts', 40, 10), gitState: 'committed' },
+      { ...entry('D:/demo/c.ts', 10, 3), gitState: 'committed' },
+    ];
+    renderPill({ sessionId: 's1', entries: partial, onOpen: () => undefined });
+    expect(host.textContent).toContain('1 个待提交');
+    expect(host.textContent).toContain('2 已提交');
+    // 只统计未提交行
+    expect(host.textContent).toContain('+5');
+    expect(host.textContent).toContain('\u22122');
+    expect(host.textContent).not.toContain('+55');
+    expect(host.querySelector('.lucide-file-diff')).not.toBeNull();
+
+    const allCommitted: RemoteSessionChangeEntry[] = [
+      { ...entry('D:/demo/b.ts', 40, 10), gitState: 'committed' },
+      { ...entry('D:/demo/c.ts', 10, 3), gitState: 'committed' },
+    ];
+    renderPill({ sessionId: 's1', entries: allCommitted, onOpen: () => undefined });
+    expect(host.textContent).toContain('2 个变更已全部提交');
+    expect(host.querySelector('.lucide-file-diff')).not.toBeNull();
+  });
 });

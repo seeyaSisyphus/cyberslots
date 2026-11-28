@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronLeft, ChevronRight, RefreshCw, Users } from 'lucide-react';
 
 import {
@@ -6,6 +6,7 @@ import {
   ANTIGRAVITY_TONE_TEXT_CLASS,
   antigravityAccountChannelBadge,
   antigravityAccountPoolSupported,
+  antigravityChannelBadgeWindows,
   antigravityChannelForModel,
   antigravityMultiAccountSupported,
   antigravityRefreshableAccount,
@@ -146,6 +147,9 @@ export function AntigravityAddMenuRow({
   const multiAccount = antigravityMultiAccountSupported(pool);
   const activeSlot = antigravityResolvedSessionSlot(pool, meta.antigravityAccountSlot);
   const badge = antigravityAccountChannelBadge(pool, activeSlot, currentModelId);
+  const pillTip = badge?.windows?.length
+    ? badge.windows.map((w) => `${t(w.window === '5h' ? 'usageQuota5h' : 'usageQuota7d')} ${w.percent}%`).join(' · ')
+    : '';
   return (
     <button
       type="button"
@@ -167,19 +171,26 @@ export function AntigravityAddMenuRow({
             </span>
           </>
         ) : (
-          <span className="inline-flex items-center gap-1 rounded-full border border-line/60 bg-bg-panel px-2 py-0.5 text-[10.5px] font-medium tabular-nums text-ink-soft">
-            <span>
-              {multiAccount ? t('antigravityAccountN', { n: activeSlot }) : t('antigravityDefaultAccount')}
+          <Tip content={pillTip} side="top" disabled={!pillTip}>
+            <span className="inline-flex items-center gap-1 rounded-full border border-line/60 bg-bg-panel px-2 py-0.5 text-[10.5px] font-medium tabular-nums text-ink-soft">
+              <span>
+                {multiAccount ? t('antigravityAccountN', { n: activeSlot }) : t('antigravityDefaultAccount')}
+              </span>
+              {badge && (
+                <>
+                  <span className="text-ink-faint/60">·</span>
+                  <span data-account-pill-quota>
+                    {antigravityChannelBadgeWindows(badge).map((win, idx) => (
+                      <Fragment key={win.window}>
+                        {idx > 0 && <span className="text-ink-faint/60">/</span>}
+                        <span className={ANTIGRAVITY_TONE_TEXT_CLASS[win.tone]}>{win.percent}%</span>
+                      </Fragment>
+                    ))}
+                  </span>
+                </>
+              )}
             </span>
-            {badge && (
-              <>
-                <span className="text-ink-faint/60">·</span>
-                <span data-account-pill-quota className={ANTIGRAVITY_TONE_TEXT_CLASS[badge.tone]}>
-                  {badge.percent}%
-                </span>
-              </>
-            )}
-          </span>
+          </Tip>
         )}
         <ChevronRight size={12} />
       </span>
@@ -357,7 +368,7 @@ export function AntigravityAccountSubmenu({
                     : isSwitchingTarget
                       ? 'bg-accent/[0.06] text-ink cursor-wait'
                       : disabled
-                        ? 'opacity-45 cursor-not-allowed text-ink'
+                        ? `${opt.selectable ? '' : 'opacity-45 '}cursor-not-allowed text-ink`
                         : 'text-ink hover:bg-bg-hover'
                 }`}
               >

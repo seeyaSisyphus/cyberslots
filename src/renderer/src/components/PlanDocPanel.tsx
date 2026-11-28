@@ -9,14 +9,17 @@
  *  4. 积累批注后点「根据批注重审方案」发给 AI 重新规划
  */
 
-import { Check, Copy, Download, NotebookText, Play, RefreshCw, Trash2, X } from 'lucide-react';
+import { Check, Copy, Download, GitBranch, NotebookText, Play, RefreshCw, Trash2, X } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
+import { useRaceStore } from '../store/raceStore';
 import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useDesktopPlanAnnotation } from '../hooks/usePlanAnnotation';
+import { isPlanWorktreeIsolateBusy, usePlanWorktreeIsolate } from '../hooks/usePlanWorktreeIsolate';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
+import { BrandSpinner } from './brand';
 import MdLink from './MdLink';
 import { MdRender } from './MdRender';
 import { Tip } from './Tip';
@@ -50,6 +53,10 @@ export default function PlanDocPanel({
   // 归档只读会话：主进程 promptInner 的归档闸会拒（SessionManager 归档拦截），
   // 批注重审/实施都不该出现入口（与手机端 canReviewPlan: !effectiveArchivedView 同口径）。
   const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
+  const hasWorktree = useChatStore((s) => Boolean(s.sessions.find((m) => m.id === sessionId)?.worktree));
+  const isRaceRole = useRaceStore((s) =>
+    Object.values(s.races).some((g) => Object.values(g.sessions).includes(sessionId)),
+  );
   const busy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
     if (st === 'awaiting') {
@@ -58,6 +65,11 @@ export default function PlanDocPanel({
       );
     }
     return st === 'running' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
+  });
+  // 「在 Worktree 中实施」专门用于替代源会话的 awaiting 计划审批，仅在运行/启动/投递或隔离在途时禁用。
+  const isolateActionBusy = useChatStore((s) => {
+    const st = s.sessions.find((m) => m.id === sessionId)?.status;
+    return st === 'running' || st === 'starting' || !!s.sending[sessionId] || !!s.dispatching[sessionId];
   });
   // plan tab 预览的是 planPreview 指向的消息（SSOT）— 读出一次性实施标记。
   const previewMsgId = useChatStore((s) => s.planPreview[sessionId]);
@@ -72,6 +84,14 @@ export default function PlanDocPanel({
     const m = s.ui[sessionId]?.messages.find((mm) => mm.id === previewMsgId);
     return m?.kind === 'text' ? m.planExitRequestId : undefined;
   });
+  const planWt = usePlanWorktreeIsolate({
+    sessionId,
+    enabled: !archived && !implemented && !hasWorktree && !isRaceRole,
+    messageId: previewMsgId,
+    planRequestId: planExitRequestId,
+  });
+  const implementBusy = busy || planWt.busy;
+  const isolateBusy = isolateActionBusy || planWt.busy;
   // 复制反馈统一走 useCopyFeedback（成功才变对勾、定时器随卸载清理）。
   const { isCopied, copy: copyText } = useCopyFeedback();
   const title = extractPlanTitle(text) ?? t('planDocTitle');
@@ -109,6 +129,7 @@ export default function PlanDocPanel({
   };
 
   const implement = (): void => {
+    if (isPlanWorktreeIsolateBusy(sessionId)) return;
     // 一次性按钮：先落标记（面板与卡片按钮随即隐藏并随消息持久化）。
     if (previewMsgId) useChatStore.getState().markPlanImplemented(sessionId, previewMsgId);
     onClose();
@@ -123,6 +144,7 @@ export default function PlanDocPanel({
   };
 
   const reviewWithAnnotations = async (): Promise<void> => {
+    if (planWt.busy || isPlanWorktreeIsolateBusy(sessionId)) return;
     const pending = footInput.trim();
     const all = pending ? [...annotations, { id: '__draft__', selectedText: '', comment: pending }] : annotations;
     if (all.length === 0) return;
@@ -306,7 +328,7 @@ export default function PlanDocPanel({
           value={footInput}
           onChange={(e) => setFootInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && (annotations.length > 0 || footInput.trim())) {
+            if (e.key === 'Enter' && !e.shiftKey && !planWt.busy && (annotations.length > 0 || footInput.trim())) {
               e.preventDefault();
               void reviewWithAnnotations();
             }
@@ -317,23 +339,39 @@ export default function PlanDocPanel({
         />
         {!archived && (annotations.length > 0 || footInput.trim()) && (
           <button
+            disabled={planWt.busy}
             onClick={() => void reviewWithAnnotations()}
-            className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-2 text-ui font-medium text-accent transition hover:bg-accent/20"
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-2 text-ui font-medium text-accent transition hover:bg-accent/20 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            <RefreshCw size={13} /> {t('planReviewAnnotations')}
+            <RefreshCw size={13} className="shrink-0" /> {t('planReviewAnnotations')}
             {annotations.length > 0 ? ` (${annotations.length + (footInput.trim() ? 1 : 0)})` : ''}
           </button>
         )}
         {!archived && !implemented && (
-          <Tip content={busy ? t('running') : undefined}>
-          <button
-            onClick={implement}
-            disabled={busy}
-            className="flex w-full items-center justify-center gap-2 rounded-lg border border-line py-2 text-ui font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Play size={13} /> {t('planImplement')}
-          </button>
-          </Tip>
+          <div className={planWt.eligible ? 'flex flex-wrap gap-2' : undefined}>
+            {planWt.eligible && (
+              <button
+                type="button"
+                onClick={() => void planWt.implementInWorktree()}
+                disabled={isolateBusy}
+                className="flex min-w-[172px] flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg border border-line px-3 py-2 text-ui font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {planWt.busy ? <BrandSpinner size={13} className="shrink-0" /> : <GitBranch size={13} className="shrink-0" />}
+                {planWt.busy ? t('worktreeIsolatePlanBusy') : t('worktreeIsolatePlanBtn')}
+              </button>
+            )}
+            <Tip content={planWt.busy ? t('worktreeIsolatePlanBusy') : busy ? t('running') : undefined}>
+            <button
+              onClick={implement}
+              disabled={implementBusy}
+              className={`flex items-center justify-center gap-2 whitespace-nowrap rounded-lg border border-line px-3 py-2 text-ui font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40 ${
+                planWt.eligible ? 'min-w-[172px] flex-1' : 'w-full'
+              }`}
+            >
+              <Play size={13} className="shrink-0" /> {t('planImplement')}
+            </button>
+            </Tip>
+          </div>
         )}
       </div>
     </aside>

@@ -61,14 +61,13 @@ import { RowIconSlot } from './RowIconSlot';
 import { Collapsible, Ic, type ToolCallMsg } from './activityLeaves';
 import { WorkflowAgentRow } from './WorkflowAgentRow';
 
-import { LongBodyMd } from './LongBodyMd';
 import { ToolStandaloneView } from './ToolLeafCards';
 
-// 图标 / 折叠壳 / 工具行 / 工具卡 / shell 卡 / 思考行 / 长正文 / 统计行是独立呈现叶子，
+// 图标 / 折叠壳 / 工具行 / 工具卡 / shell 卡 / 思考行 / 统计行是独立呈现叶子，
 // 实现见各自模块（避免 ActivityGroup / SubagentTranscript 与 TurnParts 形成依赖环）；这里只做重导出。
 export { Collapsible, Ic, ShellCard, ThinkRow, ThinkingBlock, ToolLine, ToolRow } from './activityLeaves';
 export type { ToolCallMsg } from './activityLeaves';
-export { RowIconSlot, LongBodyMd };
+export { RowIconSlot };
 
 // ------------------------------------------------- 独立工具明细（展开瀑布流）
 
@@ -693,13 +692,12 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   };
   const wait = taskView?.wait === true;
   const retryBadge = active ? msg.retry : undefined;
-  const stats = sub?.stats;
   const progressLine = effective.progressLine;
   const activity = effective.activity;
   const events = taskView?.progress?.events ?? body?.progress?.events ?? [];
   const transcript = effective.transcript;
   const tail = taskView?.progress?.tail ?? body?.progress?.tail;
-  const summary = msg.detail ?? body?.detail;
+  const summary = effective.overlayAhead ? undefined : (msg.detail ?? body?.detail);
   const laneWfFetch = useWorkflowTranscriptFetcher();
   const [selectedMemberId, setSelectedMemberId] = useState<string | undefined>(undefined);
   const {
@@ -715,7 +713,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     modelInferred,
     modelDrift,
     roleBadge,
+    statsPresent,
     statsMissing,
+    settledStats,
+    expandedStats,
     hasDetail,
     showSweep,
     hasZoom,
@@ -731,12 +732,13 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     taskPrompt: taskView?.taskPrompt,
     taskPromptMissing: taskView?.taskPromptMissing,
     summary,
+    durationMs: effective.overlayAhead ? undefined : msg.durationMs,
     progressLine,
     activity,
     eventsCount: events.length,
     tailLength: tail?.length ?? 0,
     transcript,
-    subagent: sub,
+    subagent: effective.overlayAhead && sub ? { ...sub, stats: undefined } : sub,
     transcriptIds: effective.transcriptIds,
     eventsDeferred: taskView?.eventsDeferred,
     tailDeferred: taskView?.tailDeferred,
@@ -750,7 +752,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const taskActiveRef = useRef(false);
   taskActiveRef.current = active;
   const tailTx = transcript.at(-1);
-  const taskWakeSig = `${effective.status}|${sub?.runEpoch ?? ''}|${transcript.length}|${tailTx?.seq ?? ''}|${tailTx?.text?.length ?? ''}|${tailTx?.output?.length ?? ''}|${tailTx?.streaming ? '1' : '0'}|${progressLine ?? ''}`;
+  const taskWakeSig = `${effective.status}|${sub?.runEpoch ?? ''}|${sub?.wave ?? effective.wave ?? ''}|${transcript.length}|${tailTx?.seq ?? ''}|${tailTx?.text?.length ?? ''}|${tailTx?.output?.length ?? ''}|${tailTx?.streaming ? '1' : '0'}|${progressLine ?? ''}`;
   const taskExecView = useTranscriptSheetPoll({
     enabled: sheet && !!taskTranscriptId,
     targetId: taskTranscriptId,
@@ -773,13 +775,13 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   });
   // fetch-then-open：**未随帧的字段**还没到手时才先取回、再打开（避免展开区二次长高）。
   const deferredMissing =
-    (!!msg.detailDeferred && summary === undefined) ||
+    (!effective.overlayAhead && !!msg.detailDeferred && summary === undefined) ||
     (!!taskView?.eventsDeferred && events.length === 0) ||
     (!!taskView?.tailDeferred && !tail?.length) ||
     (!!taskView?.transcriptDeferred && effective.rawTranscriptLen === 0);
   const autoFetchKeyRef = useRef<string | null>(null);
   const deferredFetchKey = deferredMissing
-    ? `${msg.id}:${sub?.runEpoch ?? ''}:${!!msg.detailDeferred}:${!!taskView?.eventsDeferred}:${!!taskView?.tailDeferred}:${!!taskView?.transcriptDeferred}`
+    ? `${msg.id}:${sub?.runEpoch ?? ''}:${sub?.wave ?? effective.wave ?? ''}:${!!msg.detailDeferred}:${!!taskView?.eventsDeferred}:${!!taskView?.tailDeferred}:${!!taskView?.transcriptDeferred}`
     : null;
   useEffect(() => {
     if (!(open || sheet) || !deferredFetchKey) {
@@ -967,6 +969,14 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           {activity && <SubagentLivenessChip activity={activity} />}
         </div>
       )}
+      {!active && !open && settledStats && (
+        <div
+          data-subagent-footer="settled"
+          className="border-t border-line/60 bg-bg-canvas/30 px-3 py-1.5"
+        >
+          <SubagentStats stats={settledStats} compact />
+        </div>
+      )}
 
       {/* 展开的详情面板 */}
       <Collapsible open={open && hasDetail}>
@@ -991,18 +1001,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         ) : (
           <>
         {/* 「任务」栏（仅没有派发任务书气泡的旧卡需要）：排在最前 —— 它是这张卡的输入，
-            不是结果。有气泡时不出此栏（同一份文本重复渲染）。 */}
+            不是结果。有气泡时不出此栏（同一份文本重复渲染）。走 SubagentResultSummary
+            统一承载标签 + 左缘强调条 + max-h-60 限高滚动，直接全文渲染。 */}
         {briefOnly && !briefInBubble && (
-          /* 任务书段：任务书自身**没有尺寸上限**（数据层 2026-09-23 已整体去截断，一条可到
-             MB 级），就地平铺 = 全量 markdown 解析 + 挂载；超阈值默认收起（与桌面
-             SubagentSection 同阈值同交互），展开仍是全文。 */
-          <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
-            <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentBrief')}</div>
-            <LongBodyMd
-              text={summary!}
-              bodyClassName="max-h-60 overflow-auto scroll-quiet ml-[6px] border-l-2 border-accent/40 pl-3.5"
-            />
-          </div>
+          <SubagentResultSummary text={summary!} label={t('subagentBrief')} />
         )}
         {/* 子代理自己的对话流：与主对话同一条渲染管线。有转录时以它为主视图 ——
             只有真实 transcript 存在才让旧 events 摘要行让位（任务书不算）。 */}
@@ -1034,12 +1036,12 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               transcript.length > 0 && showResult && summary && !briefOnly ? '' : 'pb-2.5'
             }`}
           >
-            {stats && (
+            {expandedStats && (
               <div className="px-3 pt-2.5">
-                <SubagentStats stats={stats} />
+                <SubagentStats stats={expandedStats} />
               </div>
             )}
-            <SubagentTranscript entries={transcript} closed={!active} taskId={msg.id} taskPrompt={taskView?.taskPrompt} taskPromptTruncated={taskView?.taskPromptTruncated} statsPresent={Boolean(stats)} />
+            <SubagentTranscript entries={transcript} closed={!active} taskId={msg.id} taskPrompt={taskView?.taskPrompt} taskPromptTruncated={taskView?.taskPromptTruncated} statsPresent={statsPresent} />
             {/* 无转录时摘要由下方旧进度区展示，避免重复；任务书同文本的卡（isBriefOnly）
                 由流首的任务书气泡呈现，不再在末尾重复一遍。 */}
             {transcript.length > 0 && showResult && summary && !briefOnly && (
@@ -1056,11 +1058,11 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             仍然为真，于是本块照常渲染、里面却一行都没有。`briefOnly`（既有形态）同款，
             一并按「摘要真的会渲染」收紧。 */}
         {transcript.length === 0
-          && (events.length > 0 || !!tail?.length || !!stats || (!!showResult && summary && !briefOnly)) && (
+          && (events.length > 0 || !!tail?.length || !!expandedStats || (!!showResult && summary && !briefOnly)) && (
           <div className="space-y-2.5 border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5 text-[11.5px]">
             {/* 性能指标（旧卡）：与有转录分支同款呈现，排在面板首位（AGENTS.md 契约 29）。
                 条件里含 `stats` —— 只有 stats、没有 events/tail/summary 的卡也要出本面板。 */}
-            {stats && <SubagentStats stats={stats} />}
+            {expandedStats && <SubagentStats stats={expandedStats} />}
             {/* 过程事件流 */}
             {events.length > 0 && (
               <div className="border-b border-line/60 pb-2">
@@ -1130,7 +1132,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         taskId={msg.id}
         name={legacyBatch ? undefined : sub?.name}
         closed={!active}
-        statsPresent={Boolean(stats)}
+        statsPresent={statsPresent}
         canCancel={canCancel}
         cancelBusy={cancelBusy || cancelRequested}
         onCancel={() => void handleCancel()}

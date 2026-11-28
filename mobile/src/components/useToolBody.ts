@@ -18,6 +18,7 @@ import { useState } from 'react';
 
 import type { RemoteMessage, RemoteMessageBody } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
+import { taskProgressKey } from '../store/taskProgressOverlay';
 import { useMessageBodyFetcher, useSessionId } from './sessionScope';
 
 export type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
@@ -33,19 +34,30 @@ export function useMessageBody(msg: ToolCallMsg): {
   const [loading, setLoading] = useState(false);
   // 只订阅本条消息的缓存槽位：别的卡取回正文不会让本卡重渲染。
   const body = useRemoteStore((s) => (sessionId ? s.messageBodies[`${sessionId}:${msg.id}`] : undefined));
-  // 拆卡重试（runEpoch）：缓存里可能还是上一轮 run 的延迟正文 —— 旧 epoch 一律视为
-  // 未取回，ensure 时重拉当前正文（主进程投影会带新 epoch）。旧宿主 body 无 epoch 时
+  const overlayWave = useRemoteStore((s) =>
+    sessionId ? s.taskProgressByKey?.[taskProgressKey(sessionId, msg.id)]?.wave : undefined,
+  );
+  // 拆卡重试（runEpoch）与原卡续跑（wave）：缓存里可能还是上一轮/上一波次的延迟正文 ——
+  // 旧 epoch / 旧 wave 一律视为未取回，ensure 时重拉当前正文。旧宿主 body 缺省字段时
   // 只重拉一次，避免每次展开都反复打 session.messageBody。
   const [retriedEpoch, setRetriedEpoch] = useState<number | undefined>(undefined);
+  const [retriedWave, setRetriedWave] = useState<number | undefined>(undefined);
   const cardEpoch = msg.task?.subagent?.runEpoch;
+  const msgWave = msg.task?.subagent?.wave ?? 1;
+  const expectedWave = Math.max(msgWave, overlayWave ?? 1);
   const bodyEpoch = body?.subagent?.runEpoch;
-  const bodyStale =
+  const bodyWave = body?.subagent?.wave;
+  const epochStale =
     cardEpoch !== undefined &&
     (bodyEpoch === undefined ? retriedEpoch !== cardEpoch : bodyEpoch < cardEpoch);
-  const effectiveBody = bodyStale ? undefined : body;
+  const waveStale =
+    expectedWave > 1 &&
+    (bodyWave === undefined ? retriedWave !== expectedWave : bodyWave < expectedWave);
+  const effectiveBody = epochStale || waveStale ? undefined : body;
   const ensure = async (): Promise<boolean> => {
     if (effectiveBody) return true;
     if (cardEpoch !== undefined) setRetriedEpoch(cardEpoch);
+    if (expectedWave > 1 && msgWave === expectedWave) setRetriedWave(expectedWave);
     if (laneFetch) {
       setLoading(true);
       try {

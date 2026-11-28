@@ -10,10 +10,13 @@ import type {
   RemoteEngineSwitchHandover,
   RemoteEngineSwitchPlan,
   RemoteMessage,
+  RemoteSessionChangeEntry,
   RemoteUndoPreview,
+  RemoteWorktreeBranchResult,
   SafeSessionMeta,
   SessionSummary,
   SidechatOpenResult,
+  WorktreeIsolatePrecheck,
 } from '../../rpc/protocol';
 import type { DraftFileRef } from '../../store/remoteStore';
 import { hasOlderMessages, type MessageWindow } from '../messageWindow';
@@ -34,6 +37,7 @@ import SideChatOverlay from '../../components/SideChatOverlay';
 import { TurnOutlineSheet } from '../../components/TurnOutlineSheet';
 import { UndoSheet } from '../../components/UndoSheet';
 import WorktreeMergeSheet from '../../components/WorktreeMergeSheet';
+import WorktreeMigrateSheet from '../../components/WorktreeMigrateSheet';
 import { XAgentConfigSheet } from '../../components/XAgentConfigSheet';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 import type { EngineId } from '@shared/types';
@@ -122,6 +126,8 @@ export interface SessionOverlaysProps {
   setShowFiles: (open: boolean) => void;
   filesInitialTab: 'files' | 'changes';
   workspaceRefreshKey: string;
+  sessionChanges?: RemoteSessionChangeEntry[];
+  onRequestRefreshChanges?: () => Promise<RemoteSessionChangeEntry[]>;
   appendDraftSnippet: (snippet: string) => void;
   addDraftFileRef: (ref: DraftFileRef) => void;
   fileRefOpen: { path: string; nonce: number } | null;
@@ -156,6 +162,15 @@ export interface SessionOverlaysProps {
   setMergeOpen: (open: boolean) => void;
   onMergeChanged: () => void;
   onMergeFinalized: () => void;
+  worktreeIsolatePrecheck?: WorktreeIsolatePrecheck | null;
+  worktreeIsolateChecking?: boolean;
+  onOpenWorktreeIsolate?: () => void;
+  isolateSheetOpen?: boolean;
+  setIsolateSheetOpen?: (open: boolean) => void;
+  onWorktreeBranchSuccess?: (res: RemoteWorktreeBranchResult) => void;
+  planWorktreeEligible?: boolean;
+  planWorktreeBusy?: boolean;
+  onImplementPlanInWorktree?: (requestId: string) => void;
   confirmArchivedDelete: boolean;
   setConfirmArchivedDelete: (open: boolean) => void;
   archivedBusy: boolean;
@@ -250,6 +265,8 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
     setShowFiles,
     filesInitialTab,
     workspaceRefreshKey,
+    sessionChanges,
+    onRequestRefreshChanges,
     appendDraftSnippet,
     addDraftFileRef,
     fileRefOpen,
@@ -284,6 +301,15 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
     setMergeOpen,
     onMergeChanged,
     onMergeFinalized,
+    worktreeIsolatePrecheck,
+    worktreeIsolateChecking = false,
+    onOpenWorktreeIsolate,
+    isolateSheetOpen = false,
+    setIsolateSheetOpen,
+    onWorktreeBranchSuccess,
+    planWorktreeEligible = false,
+    planWorktreeBusy = false,
+    onImplementPlanInWorktree,
     confirmArchivedDelete,
     setConfirmArchivedDelete,
     archivedBusy,
@@ -394,6 +420,9 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
           setShowTitleMenu(false);
           setShowUsageSheet(true);
         }}
+        worktreeIsolatePrecheck={worktreeIsolatePrecheck}
+        worktreeIsolateChecking={worktreeIsolateChecking}
+        onOpenWorktreeIsolate={onOpenWorktreeIsolate}
       />
 
       <Sheet open={showRename} onClose={() => setShowRename(false)} dismissable={false}>
@@ -496,7 +525,10 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
 
       <Sheet
         open={showApproval && !!currentApproval}
-        onClose={() => setShowApproval(false)}
+        onClose={() => {
+          if (!planWorktreeBusy) setShowApproval(false);
+        }}
+        dismissable={!(planWorktreeBusy && currentApproval && isPlanReviewSurface(currentApproval))}
         dock={Boolean(currentApproval && isPlanReviewSurface(currentApproval))}
         cardClassName={currentApproval && isPlanReviewSurface(currentApproval) ? 'h-[85vh] max-h-[88vh] flex flex-col p-0' : ''}
       >
@@ -506,7 +538,11 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
             card={currentApproval}
             dock={isPlanReviewSurface(currentApproval)}
             onOpenFile={canOpenFileRef}
-            onSnooze={() => setShowApproval(false)}
+            onImplementInWorktree={planWorktreeEligible ? onImplementPlanInWorktree : undefined}
+            worktreeBusy={planWorktreeBusy}
+            onSnooze={() => {
+              if (!planWorktreeBusy) setShowApproval(false);
+            }}
             onClose={() => void onRespondApproval(null)}
             onDone={() => {
               /* 应答成功：等 resolved 推送移除本卡（自动收起或切下一张）。 */
@@ -522,6 +558,8 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
           meta={wsMeta}
           initialTab={filesInitialTab}
           refreshKey={workspaceRefreshKey}
+          externalChanges={sessionChanges}
+          onRequestRefreshChanges={onRequestRefreshChanges}
           onClose={() => setShowFiles(false)}
           onAddToDraft={appendDraftSnippet}
           onAddFileRef={addDraftFileRef}
@@ -643,6 +681,14 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
         onClose={() => setMergeOpen(false)}
         onChanged={onMergeChanged}
         onFinalized={onMergeFinalized}
+      />
+
+      <WorktreeMigrateSheet
+        open={isolateSheetOpen}
+        sessionId={sessionId}
+        initialPrecheck={worktreeIsolatePrecheck}
+        onClose={() => setIsolateSheetOpen?.(false)}
+        onSuccess={(res) => onWorktreeBranchSuccess?.(res)}
       />
 
       <HostSessionDeleteConfirm

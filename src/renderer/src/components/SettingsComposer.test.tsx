@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
  * SettingsComposer WYSIWYG 契约（通用 → 输入框功能区设置）：
- * 1. 上方常驻展开「+ 菜单」（含可排序项与固定参考项 浏览器控制 / 电脑控制），下方紧贴模拟输入框；
+ * 1. 上方常驻展开「+ 菜单」（可排序动作项），下方紧贴模拟输入框；
  * 2. 电脑端支持区内上下/左右排序及 + 菜单 ↔ 输入框底栏跨区拖放与快捷移位；
  * 3. `expand` 标签统一为「放大输入框」（自动 / 仅加号）；移除语音配置与跨端复制；
  * 4. 手机端切为 Option B：常规动作全留 + 菜单，语音麦克风仅随 settings.stt.enabled 只读显隐；
@@ -126,7 +126,7 @@ afterEach(() => {
 });
 
 describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
-  it('呈现常驻展开的 + 菜单与下方模拟输入栏，按新默认序分栏并展示固定项；无复制按钮', () => {
+  it('呈现常驻展开的 + 菜单与下方模拟输入栏，按新默认序分栏且无固定控制项与复制按钮', () => {
     const settings = makeSettings();
     const container = mount(settings, vi.fn());
 
@@ -134,12 +134,20 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
     expect(zoneItems(container, 'menu')).toEqual(['files', 'expand']);
     expect(zoneItems(container, 'inline')).toEqual(['permission', 'plan', 'goal', 'swarm', 'tower', 'race', 'xagent']);
 
-    const menuText = container.querySelector('[data-composer-zone="menu"]')?.textContent ?? '';
+    const inlineZone = container.querySelector<HTMLElement>('[data-composer-zone="inline"]')!;
+    expect(inlineZone.textContent?.trim()).toBe('');
+    for (const item of Array.from(inlineZone.querySelectorAll<HTMLElement>('[data-composer-zone-item]'))) {
+      expect(item.querySelector('svg')).not.toBeNull();
+      expect(item.textContent?.trim()).toBe('');
+    }
+
+    const menuZone = container.querySelector('[data-composer-zone="menu"]')!;
+    const menuText = menuZone.textContent ?? '';
     expect(menuText).toContain('放大输入框');
     expect(menuText).not.toContain('长文展开');
-    expect(menuText).toContain('浏览器控制');
-    expect(menuText).toContain('电脑控制');
-    expect(menuText).toContain('固定');
+    expect(menuText).not.toContain('浏览器控制');
+    expect(menuText).not.toContain('电脑控制');
+    expect(menuZone.querySelector('[data-composer-fixed-item]')).toBeNull();
 
     expect(container.textContent).not.toContain('从手机端复制');
     expect(container.textContent).not.toContain('语音输入');
@@ -271,6 +279,14 @@ describe('SettingsComposer · 所见即所得菜单与输入栏', () => {
     const beforePatch = commit.mock.calls[0]?.[0] as { composerLayout?: ComposerLayout };
     const beforeOrder = beforePatch.composerLayout?.desktop?.order ?? [];
     expect(beforeOrder.indexOf('swarm')).toBe(beforeOrder.indexOf('plan') - 1);
+
+    // 聚焦图标按钮按 ArrowRight / ArrowLeft 也可调整底栏顺序
+    commit.mockClear();
+    act(() => {
+      permChip.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+    });
+    const keyOrder = (commit.mock.calls[0]?.[0] as { composerLayout?: ComposerLayout }).composerLayout?.desktop?.order ?? [];
+    expect(keyOrder.indexOf('permission')).toBeGreaterThan(keyOrder.indexOf('plan'));
   });
 
   it('全项固定底栏超出典型桌面宽度时渲染溢出折叠提示', () => {

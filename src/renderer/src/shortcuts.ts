@@ -18,6 +18,7 @@ import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import { useRaceStore } from './store/raceStore';
 import { useWebSendGateStore } from './store/webSendGateStore';
 import { useXAgentStore } from './store/xagentStore';
+import { isPlanWorktreeIsolateBusy } from './hooks/usePlanWorktreeIsolate';
 import { getSessionActivityMap } from './hooks/useSessionActivity';
 import {
   applyFilter,
@@ -154,6 +155,8 @@ const answerDecision = (d: Decision, optionId?: string): void => {
 const answerByIndex = (n: number): boolean => {
   const d = pendingDecision();
   if (!d) return false;
+  const sid = useChatStore.getState().activeSessionId;
+  if (sid && isPlanWorktreeIsolateBusy(sid)) return true;
   const options =
     d.kind === 'ask_user' ? d.options.filter((o) => !o.kind.startsWith('reject')) : d.options;
   const opt = options[n - 1];
@@ -232,7 +235,7 @@ export function installGlobalShortcuts(): () => void {
       if (anyOverlayOpen() || useRaceStore.getState().activeRaceId) return;
       const s = useChatStore.getState();
       const id = s.activeSessionId;
-      if (!id || s.cancelling[id]) return;
+      if (!id || s.cancelling[id] || isPlanWorktreeIsolateBusy(id)) return;
       const meta = s.sessions.find((m) => m.id === id);
       const busy = meta?.status === 'running' || meta?.status === 'awaiting' || !!s.sending[id];
       if (!busy) return;

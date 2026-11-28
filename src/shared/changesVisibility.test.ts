@@ -6,15 +6,40 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { changesDismissKey, changesEditActivity, changesSignature, resolveVisibleChanges, type ChangeEntryLike, type ChangeToolMessageLike } from './changesVisibility';
+import {
+  changesDismissKey,
+  changesEditActivity,
+  changesSignature,
+  resolveVisibleChanges,
+  summarizeChanges,
+  type ChangeEntryLike,
+  type ChangeGitState,
+  type ChangeToolMessageLike,
+} from './changesVisibility';
 interface Entry extends ChangeEntryLike {
   name: string;
   status: 'modified' | 'added' | 'deleted' | 'accepted';
   sessions: number;
 }
 
-function entry(path: string, adds = 1, dels = 0, tracked?: boolean): Entry {
-  return { path, name: path.split('/').pop()!, adds, dels, status: 'modified', sessions: 1, ...(tracked === undefined ? {} : { tracked }) };
+function entry(
+  path: string,
+  adds = 1,
+  dels = 0,
+  tracked?: boolean,
+  gitState?: ChangeGitState,
+  status: Entry['status'] = 'modified',
+): Entry {
+  return {
+    path,
+    name: path.split('/').pop()!,
+    adds,
+    dels,
+    status,
+    sessions: 1,
+    ...(tracked === undefined ? {} : { tracked }),
+    ...(gitState === undefined ? {} : { gitState }),
+  };
 }
 
 const a = entry('D:/demo/a.ts', 3, 1);
@@ -212,5 +237,58 @@ describe('resolveVisibleChanges 边界（迁移补充）', () => {
     expect(changesEditActivity(beyond)).toBe('');
     const dismissed = changesDismissKey([a], [editCard]);
     expect(resolveVisibleChanges([a], dismissed, beyond)).toBeNull();
+  });
+});
+
+describe('gitState 签名与 summarizeChanges 分组聚合（双端共享真源）', () => {
+  it('gitState 变化使签名变化，唤醒被隐藏的行条；省略时严格保持四段向后兼容', () => {
+    const plain = entry('D:/demo/a.ts', 3, 1);
+    const uncomm = entry('D:/demo/a.ts', 3, 1, undefined, 'uncommitted');
+    const comm = entry('D:/demo/a.ts', 3, 1, undefined, 'committed');
+    expect(changesSignature([plain])).toBe('D:/demo/a.ts:3:1:1');
+    expect(changesSignature([uncomm])).toBe('D:/demo/a.ts:3:1:1:uncommitted');
+    expect(changesSignature([comm])).toBe('D:/demo/a.ts:3:1:1:committed');
+    const dismissed = changesSignature([uncomm]);
+    expect(resolveVisibleChanges([uncomm], dismissed)).toBeNull();
+    // 全部提交后签名变化（方案 1B：保留完成态行条，允许用户自行隐藏）
+    expect(resolveVisibleChanges([comm], dismissed)).toEqual([comm]);
+    // 隐藏完成态后，若用户 git reset 回退为 uncommitted，则自动重新出现
+    const dismissedCommitted = changesSignature([comm]);
+    expect(resolveVisibleChanges([comm], dismissedCommitted)).toBeNull();
+    expect(resolveVisibleChanges([uncomm], dismissedCommitted)).toEqual([uncomm]);
+  });
+
+  it('summarizeChanges：部分提交只计未提交行数，全部已提交清零待办角标，tracked:false 不计行数', () => {
+    const partial = summarizeChanges([
+      entry('a.ts', 10, 2, true, 'staged'),
+      entry('b.ts', 5, 1, true, 'partial'),
+      entry('c.ts', 3, 0, true, 'uncommitted', 'accepted'),
+      entry('d.ts', 99, 88, false, 'ignored'),
+      entry('e.ts', 50, 20, true, 'committed'),
+      entry('f.ts', 4, 1, true, 'committed', 'accepted'),
+    ]);
+    expect(partial.uncommittedCount).toBe(4);
+    expect(partial.committedCount).toBe(2);
+    expect(partial.partialCommitted).toBe(true);
+    expect(partial.allCommitted).toBe(false);
+    // 待办角标排除 accepted 与 committed：仅 a, b, d = 3
+    expect(partial.pendingCount).toBe(3);
+    // acceptedOnlyCount 只计未提交的 accepted：仅 c = 1
+    expect(partial.acceptedOnlyCount).toBe(1);
+    // 部分提交主汇总只计未提交 tracked（a+b+c = +18/−3，排除 d=tracked:false 与 e/f=committed）
+    expect(partial.activeAdds).toBe(18);
+    expect(partial.activeDels).toBe(3);
+    expect(partial.totalAdds).toBe(72);
+    expect(partial.totalDels).toBe(24);
+
+    const all = summarizeChanges([
+      entry('e.ts', 50, 20, true, 'committed'),
+      entry('f.ts', 4, 1, true, 'committed'),
+    ]);
+    expect(all.allCommitted).toBe(true);
+    expect(all.partialCommitted).toBe(false);
+    expect(all.pendingCount).toBe(0);
+    expect(all.activeAdds).toBe(54);
+    expect(all.activeDels).toBe(21);
   });
 });

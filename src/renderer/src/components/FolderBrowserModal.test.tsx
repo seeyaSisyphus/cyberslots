@@ -30,6 +30,7 @@ describe('FolderBrowserModal 起始位置（缺省起点 / 显式回根层）', 
 
   beforeEach(() => {
     vi.restoreAllMocks();
+    localStorage.clear();
     host = document.createElement('div');
     document.body.appendChild(host);
     fsBrowse = vi.fn().mockResolvedValue(HOME_LISTING);
@@ -47,6 +48,7 @@ describe('FolderBrowserModal 起始位置（缺省起点 / 显式回根层）', 
     }
     host.remove();
     document.body.innerHTML = '';
+    localStorage.clear();
   });
 
   async function mount(): Promise<void> {
@@ -83,5 +85,25 @@ describe('FolderBrowserModal 起始位置（缺省起点 / 显式回根层）', 
     expect(overlay).not.toBeNull();
     expect(overlay?.className).toContain('modal-backdrop');
     expect(overlay?.className).not.toContain('bg-black/');
+  });
+
+  it('弹窗采用放大后的桌面尺寸（860x740 + max-w-[92vw]/max-h-[88vh]）及响应式多列网格', async () => {
+    localStorage.setItem('cyberslots:folder-browser:view', 'grid');
+    await mount();
+
+    const dialog = document.body.querySelector<HTMLElement>('.rounded-2xl.border.border-line.bg-bg.shadow-2xl');
+    expect(dialog, '应渲染弹窗主容器').toBeTruthy();
+    const tokens = dialog!.className.split(/\s+/);
+    expect(tokens).toContain('w-[860px]');
+    expect(tokens).toContain('h-[740px]');
+    expect(tokens).toContain('max-w-[92vw]');
+    expect(tokens).toContain('max-h-[88vh]');
+
+    const grid = dialog!.querySelector<HTMLElement>('.grid');
+    expect(grid, '网格模式下应渲染网格容器').toBeTruthy();
+    const gridTokens = grid!.className.split(/\s+/);
+    expect(gridTokens).toContain('grid-cols-3');
+    expect(gridTokens).toContain('sm:grid-cols-4');
+    expect(gridTokens).toContain('md:grid-cols-5');
   });
 });

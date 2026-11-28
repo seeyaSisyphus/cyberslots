@@ -19,9 +19,57 @@ export function resetMobileRuntimeCursors(): void {
 }
 
 const runtimePushGen = new Map<string, number>();
+const usageOnlyViews = new WeakSet<SessionRuntimeView>();
 
-function bumpRuntimePushGen(sessionId: string): void {
-  runtimePushGen.set(sessionId, (runtimePushGen.get(sessionId) ?? 0) + 1);
+export type RuntimeSnapshotListener = (
+  sessionId: string,
+  view: SessionRuntimeView,
+  meta: {
+    source: 'push' | 'pull';
+    fullSnapshot: boolean;
+    observedPushGen: number;
+    expectedPushGen?: number;
+    cursorAdvanced?: boolean;
+  },
+) => void;
+
+const runtimeSnapshotListeners = new Set<RuntimeSnapshotListener>();
+
+/** 订阅运行时视图落地通知（微任务延后至调用方写完 runtimeBySession 后执行，防跨 store 撕裂读）。 */
+export function registerRuntimeSnapshotListener(listener: RuntimeSnapshotListener): () => void {
+  runtimeSnapshotListeners.add(listener);
+  return () => {
+    runtimeSnapshotListeners.delete(listener);
+  };
+}
+
+function notifyRuntimeSnapshotListeners(
+  sessionId: string,
+  view: SessionRuntimeView,
+  meta: {
+    source: 'push' | 'pull';
+    fullSnapshot: boolean;
+    observedPushGen: number;
+    expectedPushGen?: number;
+    cursorAdvanced?: boolean;
+  },
+): void {
+  if (runtimeSnapshotListeners.size === 0) return;
+  queueMicrotask(() => {
+    for (const listener of runtimeSnapshotListeners) {
+      try {
+        listener(sessionId, view, meta);
+      } catch {
+        // 观测监听器异常不得阻断 runtime 写入
+      }
+    }
+  });
+}
+
+export function bumpRuntimePushGen(sessionId: string): number {
+  const next = (runtimePushGen.get(sessionId) ?? 0) + 1;
+  runtimePushGen.set(sessionId, next);
+  return next;
 }
 
 export function getRuntimePushGen(sessionId: string): number {
@@ -37,7 +85,7 @@ export function foldMobileRuntimePush(
   const producerEpoch = typeof payload.producerEpoch === 'number' ? payload.producerEpoch : undefined;
   const runtimeSeq = typeof payload.runtimeSeq === 'number' ? payload.runtimeSeq : undefined;
   if (!advanceEnvelopeCursor(runtimeCursors, sid, producerEpoch, runtimeSeq)) return undefined;
-  bumpRuntimePushGen(sid);
+  const observedPushGen = bumpRuntimePushGen(sid);
   const view = payload.runtime as SessionRuntimeView;
   // `partial`（会话销毁时的 retry 清除帧）只是**半帧**：整帧替换会把该会话
   // 缓存的 models / usage 抹空，直到下次懒唤醒才有完整投影。半帧一律合并，
@@ -47,6 +95,11 @@ export function foldMobileRuntimePush(
     producerEpoch !== undefined && runtimeSeq !== undefined
       ? { ...normalized, producerEpoch, runtimeSeq }
       : normalized;
+  notifyRuntimeSnapshotListeners(sid, merged, {
+    source: 'push',
+    fullSnapshot: payload.partial !== true,
+    observedPushGen,
+  });
   return { sessionId: sid, merged, usage: view.usage };
 }
 
@@ -65,14 +118,31 @@ export function acceptRuntimeSnapshot(
       if (view.producerEpoch < cur.producerEpoch) return false;
       if (view.producerEpoch === cur.producerEpoch && view.runtimeSeq < cur.seq) return false;
     }
-    if (!cur || view.producerEpoch > cur.producerEpoch || (view.producerEpoch === cur.producerEpoch && view.runtimeSeq > cur.seq)) {
+    const cursorAdvanced =
+      !cur ||
+      view.producerEpoch > cur.producerEpoch ||
+      (view.producerEpoch === cur.producerEpoch && view.runtimeSeq > cur.seq);
+    if (cursorAdvanced) {
       runtimeCursors.set(sessionId, { producerEpoch: view.producerEpoch, seq: view.runtimeSeq });
     }
+    notifyRuntimeSnapshotListeners(sessionId, view, {
+      source: 'pull',
+      fullSnapshot: !usageOnlyViews.has(view),
+      observedPushGen: getRuntimePushGen(sessionId),
+      expectedPushGen: opts?.expectedPushGen,
+      cursorAdvanced,
+    });
     return true;
   }
   if (opts?.expectedPushGen !== undefined && getRuntimePushGen(sessionId) !== opts.expectedPushGen) {
     return false;
   }
+  notifyRuntimeSnapshotListeners(sessionId, view, {
+    source: 'pull',
+    fullSnapshot: !usageOnlyViews.has(view),
+    observedPushGen: getRuntimePushGen(sessionId),
+    expectedPushGen: opts?.expectedPushGen,
+  });
   return true;
 }
 
@@ -94,6 +164,7 @@ export function foldMobileUsagePush(
     usage: { used, size },
     ...(producerEpoch !== undefined && runtimeSeq !== undefined ? { producerEpoch, runtimeSeq } : {}),
   };
+  usageOnlyViews.add(merged);
   return { sessionId: sid, merged };
 }
 

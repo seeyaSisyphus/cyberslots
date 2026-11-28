@@ -205,15 +205,10 @@
           document.documentElement.setAttribute('data-mode', mode);
           var bg = mode === 'light' ? '#ffffff' : '#1b1814';
           document.documentElement.style.backgroundColor = bg;
-          // 顶部 UI 取色与 theme/index.ts 同口径：浏览器标签页/边到边（透明状态栏）跟随主题色；
-          // 独立窗口且未进边到边时状态栏被 Chromium 锁死在安装期烘焙色（manifest theme_color
-          // = #1b1814），meta 必须写同色，否则深色底配深色图标不可读。
-          var standalone = !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
-            || window.navigator.standalone === true;
-          var bar = standalone ? '#1b1814' : bg;
+          // 顶部 UI 取色与 theme/index.ts 同口径：首帧即按当前主题写 theme-color（验证 Chrome 157+ 独立窗口动态变色）。
           var metas = document.querySelectorAll('meta[name="theme-color"]');
           for (var i = 0; i < metas.length; i++) {
-            metas[i].setAttribute('content', bar);
+            metas[i].setAttribute('content', bg);
           }
         } catch (e) {}
       })();

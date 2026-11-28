@@ -31,6 +31,7 @@ import RaceSetup from './components/race/RaceSetup';
 import MissionControl from './components/mission/MissionControl';
 import NotificationCenterButton from './components/NotificationCenterButton';
 import { DeviceOverloadBadge } from './components/DeviceOverloadBadge';
+import { ControlStatusBadges } from './components/ControlStatusBadges';
 import NotificationBanner from './components/NotificationBanner';
 import SettingEffectToast from './components/SettingEffectToast';
 import WebNotifyStack from './components/WebNotifyStack';
@@ -354,7 +355,8 @@ export default function App(): JSX.Element {
             文字右缘绝对对齐（2026-10-31 用户实测文字墨迹右缘同线）。
             win32/darwin 保持 gap-2 + WCO 安全区让位不变。 */}
         <span className={`ml-auto flex items-center ${isLinux ? '' : 'gap-2'}`}>
-          <span className={isLinux ? 'mr-3' : ''}>
+          <span className={`flex items-center ${isLinux ? 'mr-3 gap-1.5' : 'gap-2'}`}>
+            <ControlStatusBadges />
             <DeviceOverloadBadge />
           </span>
           {isLinux ? (

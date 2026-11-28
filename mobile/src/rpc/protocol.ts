@@ -138,6 +138,10 @@ export type {
   WorktreeMergeDispatchResult,
   WorktreeMergeApplyResult,
   WorktreeMergeFinalizeResult,
+  WorktreeIsolateIneligibleReason,
+  WorktreeIsolatePrecheck,
+  RemoteWorktreeBranchResult,
+  RemoteWorktreeImplementPlanResult,
   SidechatOpenResult,
   RemoteSubagentEvent,
   RemoteTranscriptEntry,
@@ -278,6 +282,7 @@ export interface SessionRuntimeView {
   };
   bg?: { alive: number; pending: number };
   backgroundTasks?: RemoteBackgroundTask[];
+  hasEngineBackgroundLedger?: boolean;
   /** 本轮执行已流逝毫秒（主进程盖章起点；不裸减对方时钟，契约 44）。 */
   turnElapsedMs?: number;
   turnClockId?: string;

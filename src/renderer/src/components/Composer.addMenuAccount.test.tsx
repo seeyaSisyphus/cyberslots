@@ -253,6 +253,7 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     const slot4Btn = buttons.find((b) => (b.textContent ?? '').includes('#4'));
     const slot3Btn = buttons.find((b) => (b.textContent ?? '').includes('#3'));
     expect(slot4Btn?.disabled).toBe(true);
+    expect(slot4Btn?.className).toContain('opacity-45');
     expect(slot4Btn?.textContent).toContain('当前模型需要 Pro 会员');
     expect(slot3Btn?.disabled).toBe(false);
     // 二级账号子菜单去掉 @gmail.com 后缀与 Pro/免费版 标签，并列出 5小时 / 7天 窗口明细（本 mock 仅含 5h 窗口）
@@ -306,6 +307,8 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
       (b.textContent ?? '').includes('#3'),
     );
     expect(slot3Btn?.disabled).toBe(true);
+    // 回合进行中仅禁切号但保留满透明度以便查看各槽额度（不套 opacity-45 变虚）
+    expect(slot3Btn?.className).not.toContain('opacity-45');
   });
 
   it('缺少当前模型通道（channel-missing）禁用且保留 Tip span 包裹', async () => {
@@ -700,12 +703,15 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     });
     await flushMicrotasks();
 
-    // 运行中胶囊仍展示当前通道（gemini）瓶颈余量 min(100%, 25%) = 25%
+    // 运行中胶囊按当前通道（gemini）展示 5h / 7d 各自剩余（100%/25%）且分段着色
     const menuTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
       (b.textContent ?? '').includes('切换账号'),
     )!;
     expect(menuTrigger.textContent).toContain('#13');
-    expect(menuTrigger.querySelector('[data-account-pill-quota]')?.textContent).toBe('25%');
+    const pillQuota = menuTrigger.querySelector('[data-account-pill-quota]');
+    expect(pillQuota?.textContent).toBe('100%/25%');
+    expect(pillQuota?.querySelector('.text-ok')?.textContent).toBe('100%');
+    expect(pillQuota?.querySelector('.text-warn')?.textContent).toBe('25%');
 
     // 打开前挂好滚动容器几何信息桩（模拟 .pop-in scale(0.96) 动画帧：视口 256*0.96、每行 56*0.96、第 13 号排在最后）
     const scale = 0.96;
@@ -760,7 +766,7 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
       });
       expect(listEl.scrollTop).toBe(40);
 
-      // 二级子菜单按窗口列出 5小时 / 7天 详情，仅低额度（<=30%）窗口附带恢复倒计时，高额度窗口保持安静
+      // 二级子菜单按窗口列出 5小时 / 7天 详情，高/低额度窗口只要带有效 resetsAt 即附带恢复倒计时
       const slot1Row = Array.from(listEl.querySelectorAll('button')).find((b) =>
         (b.textContent ?? '').includes('user1@example.com'),
       )!;
@@ -769,7 +775,7 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
       expect(slot1Row.textContent).toContain('7天');
       expect(slot1Row.textContent).toContain('95%');
       expect(slot1Row.textContent).not.toContain('100%/95%');
-      expect(slot1Row.textContent).not.toContain('恢复');
+      expect(slot1Row.textContent).toContain('恢复 2d3h');
 
       const slot13Row = listEl.querySelector('button[aria-current="true"]')!;
       expect(slot13Row.textContent).toContain('5小时');

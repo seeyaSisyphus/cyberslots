@@ -12,6 +12,10 @@
  *  （桌面 useChangedFiles / 手机 SessionPage / 变更抽屉）唯一真源，勿单边改。 */
 export const CHANGES_SETTLE_DELAYS_MS: readonly number[] = [900, 1800];
 
+/** 单文件相对真实 Git 仓库 HEAD 的提交态（与 ChangeTracker 的 status 正交；
+ *  非 Git 仓库 / 0 commit 空仓 / 嵌套子仓 / 无法探测时省略 undefined）。 */
+export type ChangeGitState = 'uncommitted' | 'staged' | 'partial' | 'committed' | 'ignored';
+
 /** 变更条目最小结构（两端协议类型的共有字段子集）。 */
 export interface ChangeEntryLike {
   path: string;
@@ -19,15 +23,99 @@ export interface ChangeEntryLike {
   dels: number;
   /** 省略 = true；false = 引擎事件直报但影子 git 不可见（无行数、不提供 diff 与回退）。 */
   tracked?: boolean;
+  /** 相对真实 Git 仓库的提交态（省略 = 非 Git / 空仓 / 未知）。 */
+  gitState?: ChangeGitState;
 }
 
-/** 变更清单签名：排序后 `path:adds:dels:tracked` 行拼接 —— 清单真更新
- *  （增删文件、行数变化、tracked 翻转）才变，顺序抖动不算。 */
+/** 变更清单签名：排序后 `path:adds:dels:tracked[:gitState]` 行拼接 —— 清单真更新
+ *  （增删文件、行数变化、tracked 或提交态翻转）才变，顺序抖动不算。
+ *  `gitState` 缺省时严格保持旧四段格式（向后兼容旧关闭记忆与既有签名断言）。 */
 export function changesSignature(entries: readonly ChangeEntryLike[]): string {
   return entries
-    .map((e) => `${e.path}:${e.adds}:${e.dels}:${e.tracked === false ? 0 : 1}`)
+    .map((e) => {
+      const base = `${e.path}:${e.adds}:${e.dels}:${e.tracked === false ? 0 : 1}`;
+      return e.gitState !== undefined ? `${base}:${e.gitState}` : base;
+    })
     .sort()
     .join('\n');
+}
+
+export interface ChangesSummary<T extends ChangeEntryLike & { status?: string }> {
+  /** 尚未干净提交的文件（含 uncommitted / staged / partial / ignored 及无 git 态文件）。 */
+  uncommitted: T[];
+  /** 已干净提交到真实 Git HEAD 的文件。 */
+  committed: T[];
+  /** 未提交文件数。 */
+  uncommittedCount: number;
+  /** 已提交文件数。 */
+  committedCount: number;
+  /** 非空且全部文件均已提交。 */
+  allCommitted: boolean;
+  /** 同时存在未提交与已提交文件（部分已提交）。 */
+  partialCommitted: boolean;
+  /** 待办角标计数：既未接受也未提交的文件数（RightDock / 手机 Tab 统一真源）。 */
+  pendingCount: number;
+  /** 仅已接受但尚未提交的文件数。 */
+  acceptedOnlyCount: number;
+  /** 当前应展示在主汇总位的行数（部分提交时仅计未提交 tracked 文件；全未提交或全已提交计全部 tracked 文件）。 */
+  activeAdds: number;
+  activeDels: number;
+  /** 全部 tracked 文件累计行数。 */
+  totalAdds: number;
+  totalDels: number;
+}
+
+/**
+ * 双端共享的变更分组与统计摘要（唯一真源）：
+ * 桌面 ChangesBar / RightDock / WorkspacePanel 与手机 ChangesStatusPill / WorkspaceFilesSheet
+ * 一律消费本函数，保证计数、分组与统计口径 100% 一致。
+ */
+export function summarizeChanges<T extends ChangeEntryLike & { status?: string }>(
+  entries: readonly T[],
+): ChangesSummary<T> {
+  const uncommitted: T[] = [];
+  const committed: T[] = [];
+  let pendingCount = 0;
+  let acceptedOnlyCount = 0;
+  let uncommittedAdds = 0;
+  let uncommittedDels = 0;
+  let totalAdds = 0;
+  let totalDels = 0;
+
+  for (const e of entries) {
+    const isCommitted = e.gitState === 'committed';
+    const isTracked = e.tracked !== false;
+    const a = isTracked ? e.adds || 0 : 0;
+    const d = isTracked ? e.dels || 0 : 0;
+    totalAdds += a;
+    totalDels += d;
+    if (isCommitted) {
+      committed.push(e);
+    } else {
+      uncommitted.push(e);
+      uncommittedAdds += a;
+      uncommittedDels += d;
+      if (e.status === 'accepted') acceptedOnlyCount += 1;
+      else pendingCount += 1;
+    }
+  }
+
+  const allCommitted = entries.length > 0 && committed.length === entries.length;
+  const partialCommitted = uncommitted.length > 0 && committed.length > 0;
+  return {
+    uncommitted,
+    committed,
+    uncommittedCount: uncommitted.length,
+    committedCount: committed.length,
+    allCommitted,
+    partialCommitted,
+    pendingCount,
+    acceptedOnlyCount,
+    activeAdds: partialCommitted ? uncommittedAdds : totalAdds,
+    activeDels: partialCommitted ? uncommittedDels : totalDels,
+    totalAdds,
+    totalDels,
+  };
 }
 
 /** 只读双端消息投影所需的工具卡最小结构（正文/命令原文不进签名）。 */

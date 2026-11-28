@@ -1,16 +1,23 @@
 // @vitest-environment jsdom
 // 需要 jsdom：shortcuts 的依赖链（chatStore → logger.ts 等）模块级访问 window。
 
-import { describe, expect, it } from 'vitest';
+import { act, createElement, useEffect } from 'react';
+import { createRoot } from 'react-dom/client';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
 
+import {
+  resetPlanWorktreeIsolateCacheForTest,
+  usePlanWorktreeIsolate,
+  type UsePlanWorktreeIsolateResult,
+} from './hooks/usePlanWorktreeIsolate';
 import { DEFAULT_FILTER, useChatStore } from './store/chatStore';
 import { useRaceStore } from './store/raceStore';
 import { useSidebarLayoutStore } from './store/sidebarLayoutStore';
 import type { RaceGroup } from '@shared/race';
 import { makeTestRaceViewModel } from '../../../test/raceViewModelFixture';
-import { installGlobalShortcuts, orderedSessionIds } from './shortcuts';
+import { installGlobalShortcuts, orderedSessionIds, registerComposerHandler } from './shortcuts';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
   id,
@@ -366,6 +373,145 @@ describe('快捷键 Alt 导航 · 折叠/分页/分支折叠的会话不可达�
         collapsedWorkspaces: prev.collapsedWorkspaces,
         collapsedProjects: prev.collapsedProjects,
       });
+    }
+  });
+});
+
+describe('快捷键数字审批应答 · planWorktreeIsolate 在途锁定', () => {
+  it('planWt.busy 期间按 1 不调用 sessionAnswerPermission 也不路由进输入框（事件被 preventDefault）', async () => {
+    const prevChat = useChatStore.getState();
+    const prevRace = useRaceStore.getState();
+    const prevCyberslots = window.cyberslots;
+    resetPlanWorktreeIsolateCacheForTest();
+
+    let resolveImpl!: (v: unknown) => void;
+    const implPromise = new Promise((res) => {
+      resolveImpl = res;
+    });
+    const answerSpy = vi.fn(async () => undefined);
+    const precheckSpy = vi.fn(async () => ({
+      eligible: true,
+      changedCount: 0,
+      nonGitFolders: [],
+      baseBranches: ['main'],
+      sourceDirtyCount: 0,
+    }));
+    const implSpy = vi.fn(() => implPromise);
+    window.cyberslots = {
+      ...(window.cyberslots ?? {}),
+      sessionAnswerPermission: answerSpy,
+      worktreeIsolatePrecheck: precheckSpy,
+      worktreeImplementPlanInWorktree: implSpy,
+      sessionMarkRead: vi.fn(async () => undefined),
+      sessionMessagesGet: vi.fn(async () => []),
+      sessionWarmUp: vi.fn(async () => undefined),
+    } as typeof window.cyberslots;
+
+    const sid = 's-plan-busy-key';
+    useRaceStore.setState({ activeRaceId: null });
+    useChatStore.setState({
+      sessions: [meta(sid, { chatMode: 'work', cwd: '/repo', status: 'awaiting', planMode: true })],
+      ui: {
+        [sid]: {
+          messages: [
+            {
+              id: 'perm-1',
+              kind: 'permission',
+              createdAt: 1,
+              turnId: 1,
+              requestId: 'req-plan-1',
+              title: 'ExitPlanMode',
+              planReview: true,
+              options: [{ optionId: 'allow', name: '批准并实施', kind: 'allow_once' }],
+            },
+          ],
+          models: { current: 'gpt-5', available: [] },
+          modes: { current: 'default', available: ['default'], planMode: true },
+          commands: [],
+        },
+      },
+      activeSessionId: sid,
+      snoozedDecisions: {},
+      settingsOpen: false,
+      usageOpen: false,
+      cronOpen: false,
+      archivedOpen: false,
+      sidebarSearchOpen: false,
+    });
+
+    const insertSpy = vi.fn();
+    const focusSpy = vi.fn();
+    const unregisterComposer = registerComposerHandler({ focus: focusSpy, insertText: insertSpy });
+
+    let latest!: UsePlanWorktreeIsolateResult;
+    function PlanWtProbe(): null {
+      const res = usePlanWorktreeIsolate({ sessionId: sid, enabled: true, planRequestId: 'req-plan-1' });
+      useEffect(() => {
+        latest = res;
+      });
+      return null;
+    }
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const uninstall = installGlobalShortcuts();
+
+    try {
+      await act(async () => {
+        root.render(createElement(PlanWtProbe));
+      });
+      await act(async () => {
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+      });
+      expect(latest.eligible).toBe(true);
+
+      let runPromise!: Promise<void>;
+      await act(async () => {
+        runPromise = latest.implementInWorktree();
+      });
+      expect(latest.busy).toBe(true);
+
+      const ev = new KeyboardEvent('keydown', { key: '1', bubbles: true, cancelable: true });
+      window.dispatchEvent(ev);
+
+      expect(ev.defaultPrevented).toBe(true);
+      expect(answerSpy).not.toHaveBeenCalled();
+      expect(insertSpy).not.toHaveBeenCalled();
+
+      await act(async () => {
+        resolveImpl({
+          meta: meta('s-plan-wt-new', { chatMode: 'work', cwd: '/wt/plan' }),
+          warnings: [],
+          stage: 'dispatched',
+        });
+        await runPromise;
+      });
+      expect(latest.busy).toBe(false);
+
+      // 隔离完成后若切回存在待审批的原会话，数字键恢复正常应答
+      useChatStore.setState({ activeSessionId: sid });
+      const evAfter = new KeyboardEvent('keydown', { key: '1', bubbles: true, cancelable: true });
+      window.dispatchEvent(evAfter);
+      expect(evAfter.defaultPrevented).toBe(true);
+      expect(answerSpy).toHaveBeenCalledTimes(1);
+      expect(answerSpy).toHaveBeenCalledWith({
+        sessionId: sid,
+        requestId: 'req-plan-1',
+        optionId: 'allow',
+        note: undefined,
+      });
+    } finally {
+      uninstall();
+      unregisterComposer();
+      await act(async () => {
+        root.unmount();
+      });
+      host.remove();
+      resetPlanWorktreeIsolateCacheForTest();
+      window.cyberslots = prevCyberslots;
+      useChatStore.setState(prevChat);
+      useRaceStore.setState(prevRace);
     }
   });
 });

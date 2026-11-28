@@ -23,3 +23,34 @@ export function isJumpLockActive(): boolean {
 export function setJumpLockActive(active: boolean): void {
   jumpLockActive = active;
 }
+
+export interface JumpTarget {
+  messageId: string;
+  nonce: number;
+}
+
+let jumpTarget: JumpTarget | null = null;
+let jumpTargetNonce = 0;
+const targetListeners = new Set<() => void>();
+
+/** 当前定位事务的目标消息（含单调 nonce 以区分同目标重复点击）。 */
+export function getJumpTarget(): JumpTarget | null {
+  return jumpTarget;
+}
+
+/** 由定位事务在起步与收尾时更新，驱动 WorkedForRow 等折叠容器按需自动展开。 */
+export function setJumpTarget(messageId: string | null): void {
+  if (messageId === null) {
+    if (jumpTarget === null) return;
+    jumpTarget = null;
+  } else {
+    jumpTarget = { messageId, nonce: ++jumpTargetNonce };
+  }
+  for (const listener of targetListeners) listener();
+}
+
+/** 订阅定位目标变化（`useSyncExternalStore` 消费，常态 null 下零重渲染）。 */
+export function subscribeJumpTarget(listener: () => void): () => void {
+  targetListeners.add(listener);
+  return () => targetListeners.delete(listener);
+}

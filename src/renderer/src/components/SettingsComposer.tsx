@@ -2,7 +2,7 @@
  * SettingsComposer — 桌面「通用 → 输入框功能区设置」：所见即所得（WYSIWYG）配置。
  *
  * 视觉结构直接对齐真实输入区：
- * - 上方为常驻展开的「+ 菜单」预览面板（含可拖拽条目与固定项「浏览器控制 / 电脑控制」）；
+ * - 上方为常驻展开的「+ 菜单」预览面板（可拖拽条目）；
  * - 下方为紧贴锚定的模拟输入框与底栏工具条；
  * - 电脑端支持区内上下/左右排序及跨区拖放（+ 菜单 ↔ 输入框底栏）；
  * - 手机端按 Option B 收敛：常规动作全部留在 + 菜单内排序，仅「放大输入框」可切「自动 / 仅加号」。
@@ -13,27 +13,21 @@ import {
   ArrowUp,
   Bot,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   ChevronUp,
   ClipboardList,
-  Globe,
   GripVertical,
   Hand,
   Image as ImageIcon,
   Maximize2,
   Mic,
-  Monitor,
   Paperclip,
   Pin,
   Plus,
   Target,
-  X,
   Zap,
 } from 'lucide-react';
 
 import {
-  COMPOSER_FIXED_MENU_ITEMS,
   DESKTOP_PREVIEW_CARD_WIDTH,
   MOBILE_ACTIVE_SHORTCUT_ACTIONS,
   MOBILE_PREVIEW_CARD_WIDTH,
@@ -48,7 +42,6 @@ import {
   resolveComposerWysiwygDropIndex,
   resolveComposerWysiwygZones,
   type ComposerActionId,
-  type ComposerFixedMenuItemId,
   type ComposerLayout,
   type ComposerLayoutPatch,
   type ComposerPlatform,
@@ -110,11 +103,6 @@ function ActionGlyph({
       return <Maximize2 size={size} className={className} />;
   }
 }
-
-const FIXED_MENU_ITEM_META: Record<ComposerFixedMenuItemId, { icon: typeof Globe; labelKey: MsgKey }> = {
-  browser: { icon: Globe, labelKey: 'composerSettingsBrowserControl' },
-  computer: { icon: Monitor, labelKey: 'composerSettingsComputerControl' },
-};
 
 interface DropTargetState {
   zone: ComposerWysiwygZone;
@@ -464,26 +452,6 @@ export function SettingsComposer({ settings, commit }: PaneProps): JSX.Element {
                   })}
                 </div>
               )}
-
-              {/* 固定展示参考项：浏览器控制 / 电脑控制（不可拖拽排序） */}
-              <div className="my-1 border-t border-line/60" />
-              {COMPOSER_FIXED_MENU_ITEMS.map((fixedId) => {
-                const { icon: FixedIcon, labelKey } = FIXED_MENU_ITEM_META[fixedId];
-                return (
-                  <div
-                    key={fixedId}
-                    data-composer-fixed-item={fixedId}
-                    className="flex items-center gap-2 rounded-lg px-2 py-1 text-[11.5px] text-ink-faint"
-                  >
-                    <span className="w-4 shrink-0" />
-                    <FixedIcon size={12.5} className="shrink-0" />
-                    <span className="min-w-0 flex-1 truncate">{t(labelKey)}</span>
-                    <span className="rounded bg-bg-panel px-1.5 py-0.5 text-[10px] text-ink-faint">
-                      {t('composerSettingsFixedItem')}
-                    </span>
-                  </div>
-                );
-              })}
             </div>
 
             {/* 2) 模拟输入框卡片（下方底栏包含 + 与内联拖放区 / 手机只读态） */}
@@ -492,13 +460,12 @@ export function SettingsComposer({ settings, commit }: PaneProps): JSX.Element {
                 {t('composerSettingsPlaceholderSample')}
               </div>
 
-              <div className="flex flex-wrap items-center gap-1.5 border-t border-line/50 pt-2">
-                <span className="inline-flex h-6 items-center gap-1 rounded-full bg-bg-panel px-2 text-[11px] font-medium text-ink-soft">
+              <div className="flex items-center gap-1.5 border-t border-line/50 pt-2">
+                <span className="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-bg-panel px-2 text-[11px] font-medium text-ink-soft">
                   Codex
                 </span>
-                <span className="inline-flex h-6 items-center gap-0.5 rounded-full bg-accent-soft px-2 text-[11px] font-medium text-accent ring-1 ring-accent/35">
-                  <Plus size={12} />
-                  {zones.menu.length > 0 && <span className="text-[10px]">{zones.menu.length}</span>}
+                <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint">
+                  <Plus size={14} />
                 </span>
 
                 {platform === 'desktop' ? (
@@ -515,7 +482,7 @@ export function SettingsComposer({ settings, commit }: PaneProps): JSX.Element {
                       }
                     }}
                     onDrop={(e) => handleDropOnTarget(e, 'inline', zones.inline.length)}
-                    className={`flex min-h-[28px] min-w-[120px] flex-1 flex-wrap items-center gap-1 rounded-lg px-1 py-0.5 transition-colors ${
+                    className={`flex min-h-[28px] min-w-0 flex-1 flex-wrap items-center gap-0.5 rounded-full px-0.5 py-0.5 transition-colors ${
                       dropTarget?.zone === 'inline'
                         ? 'bg-accent-soft/25 ring-1 ring-dashed ring-accent/60'
                         : ''
@@ -532,7 +499,12 @@ export function SettingsComposer({ settings, commit }: PaneProps): JSX.Element {
                         const willCollapse = bar.hide[action];
                         const isHoverTarget =
                           dropTarget?.zone === 'inline' && dropTarget.hoverAction === action && dragging !== action;
-                        const tipParts = [label, note, willCollapse ? t('composerSettingsWillCollapseHint') : undefined].filter(Boolean);
+                        const tipParts = [
+                          label,
+                          note,
+                          willCollapse ? t('composerSettingsWillCollapseHint') : undefined,
+                          t('composerSettingsMoveToMenu'),
+                        ].filter(Boolean);
                         const edgeShadow = isHoverTarget
                           ? dropTarget.edge === 'after'
                             ? 'shadow-[inset_-2px_0_0_var(--accent)]'
@@ -544,70 +516,36 @@ export function SettingsComposer({ settings, commit }: PaneProps): JSX.Element {
                             key={action}
                             content={tipParts.join(' · ')}
                           >
-                            <div
-                              data-settings-row
+                            <button
+                              type="button"
                               data-composer-action-row={action}
                               data-composer-zone-item={action}
+                              aria-label={`${t('composerSettingsMoveToMenu')} ${label}`}
                               draggable
                               onDragStart={(e) => handleDragStart(e, action)}
                               onDragOver={(e) => handleDragOverItem(e, 'inline', action, index)}
                               onDrop={(e) => handleDropOnItem(e, 'inline', action, index)}
                               onDragEnd={resetDrag}
-                              className={`inline-flex cursor-grab items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-medium transition active:cursor-grabbing ${edgeShadow} ${
+                              onClick={() => toggleZonePlacement(action, 'menu')}
+                              onKeyDown={(e) => {
+                                if (e.key === 'ArrowLeft' && index > 0) {
+                                  e.preventDefault();
+                                  applyDrop(action, 'inline', index - 1);
+                                } else if (e.key === 'ArrowRight' && index < zones.inline.length - 1) {
+                                  e.preventDefault();
+                                  applyDrop(action, 'inline', index + 1);
+                                }
+                              }}
+                              className={`flex h-7 cursor-grab items-center justify-center rounded-full px-2.5 transition active:scale-[0.98] active:cursor-grabbing ${edgeShadow} ${
                                 isHoverTarget
-                                  ? 'border-accent bg-accent-soft/50 text-accent'
+                                  ? 'bg-accent-soft text-accent'
                                   : willCollapse
-                                    ? 'border-warn/50 bg-warn/10 text-warn'
-                                    : 'border-line bg-bg-panel text-ink'
+                                    ? 'bg-warn/12 text-warn hover:bg-warn/20'
+                                    : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
                               } ${dragging === action ? 'opacity-50' : ''}`}
                             >
-                              <GripVertical size={10} className="shrink-0 text-ink-faint" />
-                              <ActionGlyph action={action} size={11.5} />
-                              <span className="whitespace-nowrap">{label}</span>
-                              {index > 0 && (
-                                <Tip content={t('composerSettingsMoveLeft')}>
-                                  <button
-                                    type="button"
-                                    aria-label={`${t('composerSettingsMoveLeft')} ${label}`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      applyDrop(action, 'inline', index - 1);
-                                    }}
-                                    className="ml-0.5 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                                  >
-                                    <ChevronLeft size={10} />
-                                  </button>
-                                </Tip>
-                              )}
-                              {index < zones.inline.length - 1 && (
-                                <Tip content={t('composerSettingsMoveRight')}>
-                                  <button
-                                    type="button"
-                                    aria-label={`${t('composerSettingsMoveRight')} ${label}`}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      applyDrop(action, 'inline', index + 1);
-                                    }}
-                                    className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                                  >
-                                    <ChevronRight size={10} />
-                                  </button>
-                                </Tip>
-                              )}
-                              <Tip content={t('composerSettingsMoveToMenu')}>
-                                <button
-                                  type="button"
-                                  aria-label={`${t('composerSettingsMoveToMenu')} ${label}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    toggleZonePlacement(action, 'menu');
-                                  }}
-                                  className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-accent"
-                                >
-                                  <X size={10} />
-                                </button>
-                              </Tip>
-                            </div>
+                              <ActionGlyph action={action} size={13} className="shrink-0" />
+                            </button>
                           </Tip>
                         );
                       })

@@ -4,7 +4,7 @@
  * 手机端规则（Option B）：
  * - 全部可配置动作默认留在「+ 菜单」内排序（支持拖拽手柄与 ↑/↓ 微调）；
  * - 「放大输入框」保留「自动 / 仅加号」开关（自动 = 多行或展开时才出现在输入栏）；
- * - 取消「从电脑复制」；浏览器控制 / 电脑控制固定展示为只读参考项；
+ * - 取消「从电脑复制」；
  * - 底部模拟手机输入卡镜像展示「语音麦克风随语音设置显隐」与「激活模式显示快捷图标」预览。
  */
 
@@ -15,13 +15,11 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardList,
-  Globe,
   GripVertical,
   Hand,
   Image as ImageIcon,
   Maximize2,
   Mic,
-  Monitor,
   Paperclip,
   Plus,
   Target,
@@ -29,7 +27,6 @@ import {
 } from 'lucide-react';
 
 import {
-  COMPOSER_FIXED_MENU_ITEMS,
   MOBILE_ACTIVE_SHORTCUT_ACTIONS,
   MOBILE_PREVIEW_CARD_WIDTH,
   buildComposerWysiwygDropPatch,
@@ -39,7 +36,6 @@ import {
   resolveComposerPlacement,
   resolveComposerWysiwygZones,
   type ComposerActionId,
-  type ComposerFixedMenuItemId,
   type ComposerLayout,
   type ComposerLayoutPatch,
 } from '@shared/composerLayout';
@@ -114,11 +110,6 @@ function ActionGlyph({
       return <Maximize2 size={size} className={className} />;
   }
 }
-
-const FIXED_MENU_ITEM_META: Record<ComposerFixedMenuItemId, { icon: typeof Globe; labelKey: MobileMsgKey }> = {
-  browser: { icon: Globe, labelKey: 'composerSettingsBrowserControl' },
-  computer: { icon: Monitor, labelKey: 'composerSettingsComputerControl' },
-};
 
 export function ComposerLayoutSettings({
   settings,
@@ -383,25 +374,6 @@ export function ComposerLayoutSettings({
                     <ChevronDown size={13} />
                   </button>
                 </div>
-              </div>
-            );
-          })}
-
-          {/* 固定项参考：浏览器控制 / 电脑控制 */}
-          {COMPOSER_FIXED_MENU_ITEMS.map((fixedId) => {
-            const { icon: FixedIcon, labelKey } = FIXED_MENU_ITEM_META[fixedId];
-            return (
-              <div
-                key={fixedId}
-                data-composer-fixed-item={fixedId}
-                className="flex items-center gap-2 px-3 py-2 text-[12px] text-ink-faint"
-              >
-                <span className="w-7 shrink-0" />
-                <FixedIcon size={13} className="shrink-0" />
-                <span className="min-w-0 flex-1 truncate">{t(labelKey)}</span>
-                <span className="rounded-full bg-bg-input px-2 py-0.5 text-[10px] text-ink-faint">
-                  {t('composerSettingsFixedItem')}
-                </span>
               </div>
             );
           })}

@@ -2,11 +2,12 @@
  * @vitest-environment jsdom
  */
 import { act } from 'react';
-import { createRoot } from 'react-dom/client';
-import { describe, expect, it, vi } from 'vitest';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ApprovalCard } from './ApprovalCard';
 import { QuestionRecordCard } from './TurnParts';
+import { useI18nStore } from '../i18n';
 import { RpcError } from '../rpc/client';
 import type { PendingApproval } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -1056,5 +1057,293 @@ describe('OMP 原生审批结算与按钮顺序', () => {
     callSpy.mockRestore();
     r3.unmount();
     h3.remove();
+  });
+});
+
+describe('ApprovalCard · Plan 1A 在 Worktree 中实施', () => {
+  let host: HTMLDivElement;
+  let root: Root | null;
+
+  beforeEach(() => {
+    useI18nStore.getState().setLocale('zh');
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = null;
+  });
+
+  afterEach(async () => {
+    if (root) {
+      const r = root;
+      await act(async () => {
+        r.unmount();
+      });
+      root = null;
+    }
+    host.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('planReview 抽屉传入 onImplementInWorktree 时紧贴主按钮下方、次级操作行之上渲染，并响应点击', async () => {
+    const onImplementInWorktree = vi.fn();
+    const card: PendingApproval = {
+      sessionId: 'ses-plan-wt-1',
+      requestId: 'req-plan-wt-1',
+      isQuestion: false,
+      planReview: true,
+      dangerous: false,
+      title: 'ExitPlanMode',
+      body: '## 计划正文\n\n- 步骤 1',
+      createdAt: 1000,
+      options: [
+        { optionId: 'allow_once', name: '允许', kind: 'allow_once' },
+        { optionId: 'allow_always', name: '本会话总是允许', kind: 'allow_always' },
+        { optionId: 'reject_once', name: '拒绝', kind: 'reject_once' },
+      ],
+    };
+
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <ApprovalCard
+          card={card}
+          dock
+          onDone={() => undefined}
+          showSession={false}
+          onImplementInWorktree={onImplementInWorktree}
+        />,
+      );
+    });
+
+    const buttons = Array.from(host.querySelectorAll('button'));
+    const primaryIdx = buttons.findIndex((b) => b.textContent?.includes('批准并执行'));
+    const wtIdx = buttons.findIndex((b) => b.textContent?.includes('在 Worktree 中实施'));
+    const rejectIdx = buttons.findIndex((b) => b.textContent === '拒绝');
+    expect(primaryIdx).toBeGreaterThanOrEqual(0);
+    expect(wtIdx).toBe(primaryIdx + 1);
+    expect(rejectIdx).toBeGreaterThan(wtIdx);
+
+    const wtBtn = buttons[wtIdx]!;
+    expect(wtBtn.className).toContain('w-full');
+    expect(wtBtn.className).toContain('rounded-full');
+
+    await act(async () => {
+      wtBtn.click();
+    });
+    expect(onImplementInWorktree).toHaveBeenCalledWith('req-plan-wt-1');
+  });
+
+  it('planDocument 卡片支持 onImplementInWorktree，worktreeBusy 时展示 BrandSpinner 并禁用全部动作钮', async () => {
+    const onImplementInWorktree = vi.fn();
+    const card: PendingApproval = {
+      sessionId: 'ses-plan-wt-2',
+      requestId: 'req-plan-wt-2',
+      isQuestion: false,
+      planDocument: true,
+      dangerous: false,
+      title: 'plan_exit',
+      body: '测试方案',
+      createdAt: 1000,
+      options: [],
+    };
+
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <ApprovalCard
+          card={card}
+          dock
+          onDone={() => undefined}
+          onSnooze={() => undefined}
+          showSession={false}
+          onImplementInWorktree={onImplementInWorktree}
+          worktreeBusy
+        />,
+      );
+    });
+
+    const buttons = Array.from(host.querySelectorAll('button'));
+    const busyWtBtn = buttons.find((b) => b.textContent?.includes('正在准备隔离区'));
+    const primaryBtn = buttons.find((b) => b.textContent?.includes('按此计划实施'));
+    const snoozeBtn = host.querySelector<HTMLButtonElement>('button[aria-label*="收起"]');
+
+    expect(busyWtBtn).toBeDefined();
+    expect(busyWtBtn?.disabled).toBe(true);
+    expect(busyWtBtn?.querySelector('svg[aria-label="loading"]')).not.toBeNull();
+    expect(primaryBtn?.disabled).toBe(true);
+    expect(snoozeBtn).toBeTruthy();
+    expect(snoozeBtn?.disabled).toBe(true);
+  });
+
+  it('planReview 卡片在 worktreeBusy 时禁用主按钮、Worktree 钮、次级选项、关闭钮与收起钮，并锁定重审钮', async () => {
+    const onImplementInWorktree = vi.fn();
+    const card: PendingApproval = {
+      sessionId: 'ses-plan-wt-busy',
+      requestId: 'req-plan-wt-busy',
+      isQuestion: false,
+      planReview: true,
+      dangerous: false,
+      title: 'ExitPlanMode',
+      body: '步骤一',
+      createdAt: 1000,
+      options: [
+        { optionId: 'allow_once', name: '允许', kind: 'allow_once' },
+        { optionId: 'allow_always', name: '本会话总是允许', kind: 'allow_always' },
+        { optionId: 'reject_once', name: '拒绝', kind: 'reject_once' },
+      ],
+    };
+
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <ApprovalCard
+          card={card}
+          dock
+          onDone={() => undefined}
+          onSnooze={() => undefined}
+          onClose={() => undefined}
+          showSession={false}
+          onImplementInWorktree={onImplementInWorktree}
+          worktreeBusy
+        />,
+      );
+    });
+
+    // 输入自由批注以显示重审按钮
+    const ta = host.querySelector('textarea')!;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(ta, '再补充回滚方案');
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const buttons = Array.from(host.querySelectorAll('button'));
+    const primaryBtn = buttons.find((b) => b.textContent?.includes('批准并执行'));
+    const busyWtBtn = buttons.find((b) => b.textContent?.includes('正在准备隔离区'));
+    const rejectBtn = buttons.find((b) => b.textContent === '拒绝');
+    const alwaysBtn = buttons.find((b) => b.textContent === '本会话总是允许');
+    const reviewBtn = buttons.find((b) => b.textContent?.includes('根据批注重审方案'));
+    const snoozeBtn = host.querySelector<HTMLButtonElement>('button[aria-label*="收起"]');
+    const closeBtn = host.querySelector<HTMLButtonElement>('button[aria-label*="关闭"]');
+
+    expect(primaryBtn?.disabled).toBe(true);
+    expect(busyWtBtn?.disabled).toBe(true);
+    expect(busyWtBtn?.querySelector('svg[aria-label="loading"]')).not.toBeNull();
+    expect(rejectBtn?.disabled).toBe(true);
+    expect(alwaysBtn?.disabled).toBe(true);
+    expect(reviewBtn?.disabled).toBe(true);
+    expect(snoozeBtn?.disabled).toBe(true);
+    expect(closeBtn?.disabled).toBe(true);
+  });
+
+  it('planReviewIntent 卡片同样渲染在 Worktree 中实施按钮并回调 requestId', async () => {
+    const onImplementInWorktree = vi.fn();
+    const card: PendingApproval = {
+      sessionId: 'ses-dsh-plan',
+      requestId: 'req-dsh-plan-1',
+      isQuestion: true,
+      planReviewIntent: true,
+      dangerous: false,
+      title: 'Plan Review',
+      body: 'dsh plan content',
+      createdAt: 1000,
+      options: [
+        { optionId: 'approve', name: '允许', kind: 'allow_once' },
+        { optionId: 'reject', name: '拒绝', kind: 'reject_once' },
+      ],
+    };
+
+    root = createRoot(host);
+
+    await act(async () => {
+      root!.render(
+        <ApprovalCard
+          card={card}
+          dock
+          onDone={() => undefined}
+          showSession={false}
+          onImplementInWorktree={onImplementInWorktree}
+        />,
+      );
+    });
+
+    const wtBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('在 Worktree 中实施'));
+    expect(wtBtn).toBeDefined();
+
+    await act(async () => {
+      wtBtn!.click();
+    });
+    expect(onImplementInWorktree).toHaveBeenCalledWith('req-dsh-plan-1');
+  });
+
+  it('未传 onImplementInWorktree 时不渲染次钮；普通权限审批卡与提问卡绝不渲染该按钮', async () => {
+    const onImplementInWorktree = vi.fn();
+    root = createRoot(host);
+
+    const permCard: PendingApproval = {
+      sessionId: 'ses-perm',
+      requestId: 'req-perm-1',
+      isQuestion: false,
+      dangerous: true,
+      title: 'Allow bash?',
+      createdAt: 1000,
+      options: [
+        { optionId: 'allow', name: '允许', kind: 'allow_once' },
+        { optionId: 'deny', name: '拒绝', kind: 'reject_once' },
+      ],
+    };
+
+    await act(async () => {
+      root!.render(
+        <ApprovalCard
+          card={permCard}
+          onDone={() => undefined}
+          showSession={false}
+          onImplementInWorktree={onImplementInWorktree}
+        />,
+      );
+    });
+    expect(host.textContent).not.toContain('Worktree');
+
+    const askCard: PendingApproval = {
+      sessionId: 'ses-ask',
+      requestId: 'req-ask-1',
+      isQuestion: true,
+      dangerous: false,
+      title: 'Pick one',
+      createdAt: 1000,
+      options: [{ optionId: 'a', name: 'A', kind: 'allow_once' }],
+    };
+
+    await act(async () => {
+      root!.render(
+        <ApprovalCard
+          card={askCard}
+          onDone={() => undefined}
+          showSession={false}
+          onImplementInWorktree={onImplementInWorktree}
+        />,
+      );
+    });
+    expect(host.textContent).not.toContain('Worktree');
+
+    const planNoCallback: PendingApproval = {
+      sessionId: 'ses-plan-no',
+      requestId: 'req-plan-no',
+      isQuestion: false,
+      planReview: true,
+      dangerous: false,
+      title: 'ExitPlanMode',
+      body: 'Plan',
+      createdAt: 1000,
+      options: [{ optionId: 'allow', name: '允许', kind: 'allow_once' }],
+    };
+
+    await act(async () => {
+      root!.render(<ApprovalCard card={planNoCallback} dock onDone={() => undefined} showSession={false} />);
+    });
+    expect(host.textContent).not.toContain('Worktree');
   });
 });

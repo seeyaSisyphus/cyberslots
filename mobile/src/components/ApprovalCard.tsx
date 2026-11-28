@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, ChevronDown, SendHorizonal, RefreshCw, Trash2, X } from 'lucide-react';
+import { Copy, Check, GitBranch, Lightbulb, Play, ChevronRight, ChevronLeft, ChevronDown, SendHorizonal, RefreshCw, Trash2, X } from 'lucide-react';
 
 import type { PendingApproval } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
 import { Lightbox } from './Lightbox';
 import { useT, useI18nStore } from '../i18n';
@@ -32,6 +33,8 @@ export function ApprovalCard({
   showSession = true,
   dock = false,
   onOpenFile,
+  onImplementInWorktree,
+  worktreeBusy = false,
 }: {
   card: PendingApproval;
   onDone: () => void;
@@ -50,6 +53,9 @@ export function ApprovalCard({
   dock?: boolean;
   /** 计划正文里的本地文件链接出口（打开会话文件预览）；未传则链接不外跳、不动作。 */
   onOpenFile?: OpenLocalFile;
+  /** Plan 评审大抽屉「在 Worktree 中实施」动作（仅符合条件的普通 work 会话传入）。 */
+  onImplementInWorktree?: (requestId: string) => void;
+  worktreeBusy?: boolean;
 }): JSX.Element {
   const t = useT();
   const [busy, setBusy] = useState(false);
@@ -243,6 +249,7 @@ export function ApprovalCard({
   };
 
   if (isPlan) {
+    const planActionBusy = busy || worktreeBusy;
     const allowAlwaysOpt = card.options.find((o) => o.kind === 'allow_always' || o.optionId.includes('always'));
     const rejectOpt = card.options.find((o) => isRejectKind(o.kind));
     const primaryApproveOpt =
@@ -302,7 +309,7 @@ export function ApprovalCard({
             {onSnooze && (
               <button
                 type="button"
-                disabled={busy}
+                disabled={planActionBusy}
                 onClick={onSnooze}
                 aria-label={t('decideLaterHint')}
                 className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-90"
@@ -315,7 +322,7 @@ export function ApprovalCard({
             {!card.planDocument && onClose && (
               <button
                 type="button"
-                disabled={busy}
+                disabled={planActionBusy}
                 onClick={onClose}
                 aria-label={t('dismissQuestion')}
                 className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-90"
@@ -442,7 +449,7 @@ export function ApprovalCard({
           {(annotations.length > 0 || footInput.trim()) && (
             <button
               type="button"
-              disabled={busy}
+              disabled={planActionBusy}
               onClick={() => void reviewWithAnnotations()}
               className="flex w-full items-center justify-center gap-2 rounded-full border border-accent bg-accent/10 py-2 text-[12px] font-medium text-accent transition hover:bg-accent/20 active:scale-[0.99] disabled:opacity-40"
             >
@@ -465,39 +472,50 @@ export function ApprovalCard({
           )}
           {card.planDocument ? (
             <button
-              disabled={busy}
+              disabled={planActionBusy}
               onClick={() => void respond('Yes')}
               className="flex w-full items-center justify-center gap-2 rounded-full py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition active:scale-[0.99]"
-              style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
+              style={{ background: 'var(--accent)', opacity: planActionBusy ? 0.5 : 1 }}
             >
               <Play size={14} fill="currentColor" />
               <span>{t('planImplement')}</span>
             </button>
-          ) : (
+          ) : primaryApproveOpt ? (
+            <button
+              disabled={planActionBusy}
+              onClick={() => void respond(primaryApproveOpt.optionId)}
+              className={`flex w-full items-center justify-center gap-2 py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition active:scale-[0.99] ${card.planReview === true && primaryApproveOpt.optionId.startsWith('plan:') ? 'rounded-2xl px-4' : 'rounded-full'}`}
+              style={{ background: 'var(--accent)', opacity: planActionBusy ? 0.5 : 1 }}
+            >
+              <Play size={14} fill="currentColor" />
+              <span className="min-w-0 text-left">
+                <span className="block">{primaryBtnText}</span>
+                {primaryApproveOpt.description?.trim() && (
+                  <span className="mt-0.5 block text-[11px] font-normal leading-4 text-white/80">{primaryApproveOpt.description}</span>
+                )}
+              </span>
+            </button>
+          ) : null}
+          {onImplementInWorktree && (
+            <button
+              type="button"
+              disabled={planActionBusy}
+              onClick={() => onImplementInWorktree(card.requestId)}
+              className="flex w-full items-center justify-center gap-2 rounded-full border border-line bg-bg-panel py-2 text-[12.5px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99] disabled:opacity-40"
+            >
+              {worktreeBusy ? <BrandSpinner size={13} /> : <GitBranch size={13} className="text-accent" />}
+              <span>{worktreeBusy ? t('worktreeIsolatePlanBusy') : t('worktreeIsolatePlanBtn')}</span>
+            </button>
+          )}
+          {!card.planDocument && (
             <>
-              {primaryApproveOpt && (
-                <button
-                  disabled={busy}
-                  onClick={() => void respond(primaryApproveOpt.optionId)}
-                  className={`flex w-full items-center justify-center gap-2 py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition active:scale-[0.99] ${card.planReview === true && primaryApproveOpt.optionId.startsWith('plan:') ? 'rounded-2xl px-4' : 'rounded-full'}`}
-                  style={{ background: 'var(--accent)', opacity: busy ? 0.5 : 1 }}
-                >
-                  <Play size={14} fill="currentColor" />
-                  <span className="min-w-0 text-left">
-                    <span className="block">{primaryBtnText}</span>
-                    {primaryApproveOpt.description?.trim() && (
-                      <span className="mt-0.5 block text-[11px] font-normal leading-4 text-white/80">{primaryApproveOpt.description}</span>
-                    )}
-                  </span>
-                </button>
-              )}
               {alternatePlanOptions.map((o) => (
                 <button
                   key={o.optionId}
-                  disabled={busy}
+                  disabled={planActionBusy}
                   onClick={() => void respond(o.optionId)}
                   className="w-full rounded-xl border border-line bg-bg-panel px-3 py-2 text-left text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
-                  style={{ opacity: busy ? 0.5 : 1 }}
+                  style={{ opacity: planActionBusy ? 0.5 : 1 }}
                 >
                   <span className="block">{o.name}</span>
                   {o.description?.trim() && <span className="mt-0.5 block text-[11px] font-normal leading-4 text-ink-faint">{o.description}</span>}
@@ -507,20 +525,20 @@ export function ApprovalCard({
                 <div className="flex gap-2">
                   {rejectOpt && (
                     <button
-                      disabled={busy}
+                      disabled={planActionBusy}
                       onClick={() => void respond(rejectOpt.optionId)}
                       className="flex-1 rounded-full border border-line bg-bg-panel py-2 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
-                      style={{ opacity: busy ? 0.5 : 1 }}
+                      style={{ opacity: planActionBusy ? 0.5 : 1 }}
                     >
                       {rejectOpt.name}
                     </button>
                   )}
                   {allowAlwaysOpt && (
                     <button
-                      disabled={busy}
+                      disabled={planActionBusy}
                       onClick={() => void respond(allowAlwaysOpt.optionId)}
                       className="flex-1 rounded-full border border-line bg-bg-panel py-2 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
-                      style={{ opacity: busy ? 0.5 : 1 }}
+                      style={{ opacity: planActionBusy ? 0.5 : 1 }}
                     >
                       {allowAlwaysOpt.name}
                     </button>
@@ -528,10 +546,10 @@ export function ApprovalCard({
                   {secondaryOptions.map((o) => (
                     <button
                       key={o.optionId}
-                      disabled={busy}
+                      disabled={planActionBusy}
                       onClick={() => void respond(o.optionId)}
                       className="flex-1 rounded-full border border-line bg-bg-panel py-2 text-[12px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-[0.99]"
-                      style={{ opacity: busy ? 0.5 : 1 }}
+                      style={{ opacity: planActionBusy ? 0.5 : 1 }}
                     >
                       {o.name}
                     </button>

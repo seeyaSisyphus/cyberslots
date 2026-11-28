@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react';
 import {
+  AppWindow,
   ArrowUp,
   Bot,
   Check,
@@ -8,7 +9,6 @@ import {
   ClipboardList,
   Clock,
   CornerDownRight,
-  Globe,
   Monitor,
   Paperclip,
   Square,
@@ -21,8 +21,9 @@ import {
   type ComposerActionId,
 } from '@shared/composerLayout';
 import type { McpToolSupport, PermissionMode, TowerBranchList } from '@shared/types';
-import { useT } from '../../i18n';
+import { useT, type MsgKey } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
+import { showToast } from '../../store/toastStore';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition } from '../../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../../lib/motionTokens';
@@ -845,20 +846,117 @@ export function AddMenuItems({
     <>
       {orderSource.map((id) => itemNodes[id] ?? null)}
       {hasAnyMenuItem && <div className="my-1 border-t border-line" />}
-      <Tip content={blockedHint} disabled={!blockedHint}>
-        <button onClick={() => onOpenControl('browser')} className={item + blockedCls}>
-          <Globe size={13} className="shrink-0 text-ink-faint" />
-          {t('browserControl')}
-        </button>
-      </Tip>
-      <Tip content={blockedHint} disabled={!blockedHint}>
-        <button onClick={() => onOpenControl('computer')} className={item + blockedCls}>
-          <Monitor size={13} className="shrink-0 text-ink-faint" />
-          {t('computerControl')}
-        </button>
-      </Tip>
+      <AddMenuControlRows
+        itemClass={item}
+        blockedCls={blockedCls}
+        blockedHint={blockedHint}
+        supported={toolSupport === 'supported'}
+        onOpenControl={onOpenControl}
+      />
 
       {antigravitySwitch}
+    </>
+  );
+}
+
+function formatControlErr(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
+/** `+` 菜单底部的浏览器/电脑控制项：未启用跳对应设置页，已启用按运行态启停。 */
+export function triggerControlMenuAction(
+  kind: 'browser' | 'computer',
+  t: (key: MsgKey, params?: Record<string, string | number>) => string,
+): void {
+  const store = useChatStore.getState();
+  const enabled = kind === 'browser' ? store.settings?.browserUse?.enabled : store.settings?.computerUse;
+  if (!enabled) {
+    store.openSettings({ category: 'tool-browser' });
+    return;
+  }
+  const status = (kind === 'browser' ? store.browser?.status : store.computer?.status) ?? 'off';
+  const label = t(kind === 'browser' ? 'browserControl' : 'computerControl');
+  if (status === 'starting') {
+    showToast({ message: t(kind === 'browser' ? 'browserStatusStarting' : 'computerStatusStarting') });
+    return;
+  }
+  if (status === 'running') {
+    void (kind === 'browser' ? window.cyberslots.browserStop() : window.cyberslots.computerStop())
+      .then(() => showToast({ message: t('controlStoppedToast', { name: label }) }))
+      .catch((err) => showToast({ message: formatControlErr(err, t('controlStopFailedToast', { name: label })), kind: 'error' }));
+    return;
+  }
+  void (kind === 'browser' ? window.cyberslots.browserEnsure() : window.cyberslots.computerEnsure())
+    .then((res) => {
+      if (res?.status === 'running') showToast({ message: t('controlStartedToast', { name: label }) });
+      else if (res?.status === 'error') {
+        showToast({ message: res.error || t('controlStartFailedToast', { name: label }), kind: 'error' });
+      }
+    })
+    .catch((err) => showToast({ message: formatControlErr(err, t('controlStartFailedToast', { name: label })), kind: 'error' }));
+}
+
+const CONTROL_MENU_SPECS = [
+  { kind: 'browser', icon: AppWindow, labelKey: 'browserControl', runKey: 'browserStatusRunning', errKey: 'browserStatusError' },
+  { kind: 'computer', icon: Monitor, labelKey: 'computerControl', runKey: 'computerStatusRunning', errKey: 'computerStatusError' },
+] as const;
+
+function AddMenuControlRows({
+  itemClass,
+  blockedCls,
+  blockedHint,
+  supported,
+  onOpenControl,
+}: {
+  itemClass: string;
+  blockedCls: string;
+  blockedHint: string | undefined;
+  supported: boolean;
+  onOpenControl: (kind: 'browser' | 'computer') => void;
+}): JSX.Element {
+  const t = useT();
+  const browserEnabled = useChatStore((s) => s.settings?.browserUse?.enabled ?? false);
+  const computerEnabled = useChatStore((s) => s.settings?.computerUse ?? false);
+  const browserStatus = useChatStore((s) => s.browser?.status ?? 'off');
+  const computerStatus = useChatStore((s) => s.computer?.status ?? 'off');
+
+  return (
+    <>
+      {CONTROL_MENU_SPECS.map((spec) => {
+        const Icon = spec.icon;
+        const enabled = spec.kind === 'browser' ? browserEnabled : computerEnabled;
+        const status = spec.kind === 'browser' ? browserStatus : computerStatus;
+        const starting = supported && enabled && status === 'starting';
+        const badge = !supported
+          ? null
+          : !enabled
+            ? <span className="shrink-0 text-[10.5px] text-ink-faint">{t('controlPlusDisabled')}</span>
+            : status === 'starting'
+              ? <BrandSpinner size={11} className="shrink-0 self-center" />
+              : status === 'running'
+                ? <span className="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">{t(spec.runKey)}</span>
+                : status === 'error'
+                  ? <span className="shrink-0 rounded bg-err/10 px-1.5 py-0.5 text-[10px] font-medium text-err">{t(spec.errKey)}</span>
+                  : <span className="shrink-0 text-[10.5px] text-ink-faint">{t('controlPlusReady')}</span>;
+        return (
+          <Tip key={spec.kind} content={blockedHint} disabled={!blockedHint}>
+            <button
+              type="button"
+              disabled={starting}
+              aria-disabled={starting || undefined}
+              data-testid={`add-menu-control-${spec.kind}`}
+              onClick={() => onOpenControl(spec.kind)}
+              className={`${itemClass} justify-between${blockedCls}${starting ? ' opacity-70 cursor-default' : ''}`}
+            >
+              <span className="flex items-baseline gap-2">
+                <Icon size={13} className={`shrink-0 self-center ${enabled && status === 'running' ? 'text-accent' : 'text-ink-faint'}`} />
+                <span>{t(spec.labelKey)}</span>
+              </span>
+              {badge}
+            </button>
+          </Tip>
+        );
+      })}
     </>
   );
 }

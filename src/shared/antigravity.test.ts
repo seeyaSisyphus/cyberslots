@@ -6,6 +6,7 @@ import {
   ANTIGRAVITY_QUOTA_TTL_MS,
   antigravityAccountAvailableChannels,
   antigravityAccountChannelBadge,
+  antigravityChannelBadgeWindows,
   antigravityAccountPoolToOmpQuota,
   antigravityAccountQuotaSummary,
   antigravityAccountRowActions,
@@ -1747,19 +1748,27 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
       ],
     };
 
-    // 槽 1 在 Gemini 模型下取 min(5h=80, 7d=20) = 20% warn；切 Claude 模型却缺 thirdParty 通道时返回 undefined（不误导）
+    // 槽 1 在 Gemini 模型下取 min(5h=80, 7d=20) = 20% warn 并保留 5h/7d 细分窗口；切 Claude 模型缺 thirdParty 通道时返回 undefined
     expect(antigravityAccountChannelBadge(pool, 1, 'gemini-4-hydrogen', now)).toEqual({
       channel: 'gemini',
       percent: 20,
       tone: 'warn',
+      windows: [
+        { window: '5h', percent: 80, tone: 'ok' },
+        { window: 'weekly', percent: 20, tone: 'warn' },
+      ],
     });
     expect(antigravityAccountChannelBadge(pool, 1, 'claude-opus-4-6', now)).toBeUndefined();
-    // 未知模型回落全部通道最小值
+    // 未知模型回落最弱通道的瓶颈与窗口拆分
     expect(antigravityAccountChannelBadge(pool, 1, undefined, now)).toEqual({
       percent: 20,
       tone: 'warn',
+      windows: [
+        { window: '5h', percent: 80, tone: 'ok' },
+        { window: 'weekly', percent: 20, tone: 'warn' },
+      ],
     });
-    // 槽 3 在 thirdParty 冷却期返回 0% err，在 gemini 通道仍保留真实 70% ok
+    // 槽 3 在 thirdParty 冷却期返回单值 0% err（省略 windows），在 gemini 通道仍保留真实 70% ok
     expect(antigravityAccountChannelBadge(pool, 3, 'claude-opus-4-6', now)).toEqual({
       channel: 'thirdParty',
       percent: 0,
@@ -1769,9 +1778,27 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
       channel: 'gemini',
       percent: 70,
       tone: 'ok',
+      windows: [{ window: '5h', percent: 70, tone: 'ok' }],
     });
     // cliMissing 时隐藏
     expect(antigravityAccountChannelBadge({ ...pool, cliMissing: true }, 1, 'gemini-4-hydrogen', now)).toBeUndefined();
+    // antigravityChannelBadgeWindows 有 windows 返回拆分数组，缺省或冷却省略 windows 时回落单值片段
+    expect(
+      antigravityChannelBadgeWindows({
+        percent: 20,
+        tone: 'warn',
+        windows: [
+          { window: '5h', percent: 80, tone: 'ok' },
+          { window: 'weekly', percent: 20, tone: 'warn' },
+        ],
+      }),
+    ).toEqual([
+      { window: '5h', percent: 80, tone: 'ok' },
+      { window: 'weekly', percent: 20, tone: 'warn' },
+    ]);
+    expect(antigravityChannelBadgeWindows({ percent: 0, tone: 'err' })).toEqual([
+      { window: '5h', percent: 0, tone: 'err' },
+    ]);
   });
 
   it('antigravitySessionInspectOptions 对多账号按槽位升序排列，对单账号返回默认账号只读查看项', () => {
@@ -1812,6 +1839,7 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
       channel: 'gemini',
       percent: 65,
       tone: 'ok',
+      windows: [{ window: '5h', percent: 65, tone: 'ok' }],
     });
     // 残缺快照（如 RPC 回空对象 {}）不抛异常
     expect(antigravityMultiAccountSupported({} as AntigravityAccountPoolSnapshot)).toBe(false);
@@ -1852,6 +1880,7 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
       channel: 'gemini',
       percent: 72,
       tone: 'ok',
+      windows: [{ window: '5h', percent: 72, tone: 'ok' }],
     });
     // 部分 cooldowns[channel] 存在但已过期时，优先读通道值而不错误回落旧 cooldownUntil
     expect(
@@ -1865,6 +1894,7 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
       channel: 'gemini',
       percent: 72,
       tone: 'ok',
+      windows: [{ window: '5h', percent: 72, tone: 'ok' }],
     });
 
     // >30m 进入参考缓存（stale: true）；>24h 不再误导展示（undefined）
@@ -1882,6 +1912,7 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
       channel: 'gemini',
       percent: 72,
       tone: 'ok',
+      windows: [{ window: '5h', percent: 72, tone: 'ok' }],
       stale: true,
     });
     expect(
@@ -1941,7 +1972,7 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
     expect(antigravityChannelBottleneckPercent([])).toBe(0);
     expect(antigravityChannelBottleneckPercent([{ percent: 55 }, { percent: 42 }])).toBe(42);
 
-    // 高额度（> 30%）即使带 resetsAt 也不输出倒计时；同时保留 5h / 7d 窗口明细与通道瓶颈值
+    // 逐窗口（含高额度 >30% 窗口）有 resetsAt 即输出各自恢复倒计时；无 resetsAt 则省略；通道级 resetsText 维持低额度瓶颈回退口径
     const calmChannels = antigravityQuotaSummaryChannels(
       [
         {
@@ -1949,8 +1980,8 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
           label: 'Gemini',
           fullLabel: 'Gemini',
           windows: [
-            { window: '5h', percent: 100, tone: 'ok', resetsAt: now + 1_800_000 },
-            { window: 'weekly', percent: 35, tone: 'ok', resetsAt: now + 3_600_000 },
+            { window: '5h', percent: 100, tone: 'ok' },
+            { window: 'weekly', percent: 66, tone: 'ok', resetsAt: now + 3_600_000 },
           ],
         },
       ],
@@ -1963,16 +1994,16 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
         dotClass: 'bg-blue-500',
         label: 'Gemini',
         highlight: true,
-        percent: 35,
+        percent: 66,
         tone: 'ok',
         windows: [
           { window: '5h', label: '5h', percent: 100, tone: 'ok' },
-          { window: 'weekly', label: '7d', percent: 35, tone: 'ok' },
+          { window: 'weekly', label: '7d', percent: 66, tone: 'ok', resetsText: `resets:${now + 3_600_000}` },
         ],
       },
     ]);
 
-    // 额度偏低（<= 30%）时仅低额度窗口附带倒计时，支持注入本地化窗口名；通道层双 0% 优先周限额重置
+    // 高/低额度所有带 resetsAt 的窗口均输出倒计时并支持注入本地化窗口名；通道级双 0% 回退优先周限额重置
     const lowChannels = antigravityQuotaSummaryChannels(
       [
         {
@@ -2009,7 +2040,7 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
         resetsText: `resets:${now + 3_600_000}`,
         windows: [
           { window: '5h', label: '5小时', percent: 30, tone: 'warn', resetsText: `resets:${now + 3_600_000}` },
-          { window: 'weekly', label: '7天', percent: 57, tone: 'ok' },
+          { window: 'weekly', label: '7天', percent: 57, tone: 'ok', resetsText: `resets:${now + 86_400_000}` },
         ],
       },
       {

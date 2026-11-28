@@ -348,8 +348,6 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   subagentBrief: 'Task',
   subagentExpand: 'Enlarge execution process',
   subagentShowEarlier: 'Show {n} earlier',
-  subagentLongBody: 'Show full text ({n} chars)',
-  subagentLongBodyCollapse: 'Collapse full text',
   subagentAutoApproved: 'Auto Approved',
   workflowDismissToast: 'Workflow hidden, will reappear on new progress',
   subagentFullHistoryUnavailableLive: 'Full history is unavailable; showing recent activity.',

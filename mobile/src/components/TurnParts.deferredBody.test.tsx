@@ -14,6 +14,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 
 import { useRemoteStore } from '../store/remoteStore';
+import { taskProgressKey } from '../store/taskProgressOverlay';
 import { ToolStandalone } from './TurnParts';
 import { SessionIdContext } from './sessionScope';
 import type { RemoteMessage } from '../rpc/protocol';
@@ -53,7 +54,7 @@ async function render(m: ToolCallMsg): Promise<HTMLElement> {
 const cardButton = (el: HTMLElement): HTMLElement | null => el.querySelector('button');
 
 beforeEach(() => {
-  useRemoteStore.setState({ messageBodies: {} });
+  useRemoteStore.setState({ messageBodies: {}, taskProgressByKey: {} });
   loadMessageBody = vi
     .spyOn(useRemoteStore.getState(), 'loadMessageBody')
     .mockImplementation(async (sessionId: string, messageId: string) => {
@@ -199,10 +200,9 @@ describe('工具卡大正文按需拉取（defer）', () => {
       cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
     expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer');
-    // 取回成功后展开，且取回的转录正文已到达渲染层：过程流正文超阈值时以
-    // 「Show full text (N chars)」承载（正文不直接铺在 textContent 里），
-    // 故断言**取回正文的长度**（BODY = 9 + 8000 + 9 = 8018）而非字面量。
-    expect(el.textContent).toContain('8018');
+    // 取回成功后展开，取回的长正文直接全文渲染（不再经「展开长正文」二次折叠）。
+    expect(el.textContent).toContain('BODY-HEAD');
+    expect(el.textContent).toContain('BODY-TAIL');
   });
 
   it('task 卡终态 detail 超阈值（detailDeferred: true）→ 点按先拉取 body.detail 再展开渲染全文', async () => {
@@ -228,12 +228,6 @@ describe('工具卡大正文按需拉取（defer）', () => {
     });
     expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer');
     expect(el.textContent).toContain('Summary');
-    expect(el.textContent).toContain('8018');
-    await act(async () => {
-      Array.from(el.querySelectorAll('button'))
-        .find((b) => b.textContent?.includes('Show full text'))
-        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
     expect(el.textContent).toContain('BODY-HEAD');
     expect(el.textContent).toContain('BODY-TAIL');
   });
@@ -294,13 +288,94 @@ describe('工具卡大正文按需拉取（defer）', () => {
       } as Partial<ToolCallMsg>),
     );
     expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer');
-    expect(el.textContent).toContain('8018');
-    await act(async () => {
-      Array.from(el.querySelectorAll('button'))
-        .find((b) => b.textContent?.includes('Show full text'))
-        ?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
     expect(el.textContent).toContain('BODY-HEAD');
     expect(el.textContent).toContain('BODY-TAIL');
+  });
+
+  it('原卡多波次续跑：Wave 1 缓存的延迟正文在 Wave 2 进行中被屏蔽，Wave 2 完成后按 wave=2 重拉正文', async () => {
+    useRemoteStore.setState({
+      messageBodies: {
+        's-1:m-defer-wave': {
+          detail: 'STALE_WAVE1_REPORT',
+          progress: { transcript: [{ seq: 1, kind: 'text', text: 'STALE_WAVE1_REPORT', ts: 1 }] },
+        },
+      },
+      taskProgressByKey: {
+        [taskProgressKey('s-1', 'm-defer-wave')]: {
+          sessionId: 's-1',
+          messageId: 'm-defer-wave',
+          status: 'in_progress',
+          wave: 2,
+          transcript: [
+            { seq: 1, kind: 'text', text: 'STALE_WAVE1_REPORT', ts: 1 },
+            { seq: 2, kind: 'user', text: 'Wave 2 追问指令', ts: 2 },
+          ],
+          updatedAt: Date.now(),
+        },
+      },
+    });
+    const el = await render(
+      msg({
+        id: 'm-defer-wave',
+        toolKind: 'task',
+        toolName: 'task',
+        title: '审计代码',
+        status: 'completed',
+        detail: 'STALE_WAVE1_MSG_DETAIL',
+        detailDeferred: true,
+        task: {
+          subagent: { transcriptIds: ['c-wave'] },
+          progress: { transcript: [{ seq: 1, kind: 'text', text: 'STALE_WAVE1_REPORT', ts: 1 }] },
+        },
+      } as Partial<ToolCallMsg>),
+    );
+    await act(async () => {
+      cardButton(el)?.click();
+    });
+    expect(el.textContent).toContain('Wave 2 追问指令');
+    expect(el.textContent).not.toContain('STALE_WAVE1_MSG_DETAIL');
+    expect(el.textContent).not.toContain('结果摘要');
+
+    // Wave 2 完结并带 wave: 2 + detailDeferred：必须按 wave: 2 重拉新报告而非复用 Wave 1 缓存
+    loadMessageBody.mockImplementationOnce(async (sessionId: string, messageId: string) => {
+      useRemoteStore.setState({
+        messageBodies: {
+          [`${sessionId}:${messageId}`]: {
+            detail: 'FRESH_WAVE2_REPORT',
+            subagent: { wave: 2 },
+            progress: {
+              transcript: [
+                { seq: 1, kind: 'text', text: 'STALE_WAVE1_REPORT', ts: 1 },
+                { seq: 2, kind: 'user', text: 'Wave 2 追问指令', ts: 2 },
+              ],
+            },
+          },
+        },
+      });
+      return true;
+    });
+    useRemoteStore.setState({ taskProgressByKey: {} });
+    await render(
+      msg({
+        id: 'm-defer-wave',
+        toolKind: 'task',
+        toolName: 'task',
+        title: '审计代码',
+        status: 'completed',
+        detail: undefined,
+        detailDeferred: true,
+        task: {
+          subagent: { transcriptIds: ['c-wave'], wave: 2 },
+          progress: {
+            transcript: [
+              { seq: 1, kind: 'text', text: 'STALE_WAVE1_REPORT', ts: 1 },
+              { seq: 2, kind: 'user', text: 'Wave 2 追问指令', ts: 2 },
+            ],
+          },
+        },
+      } as Partial<ToolCallMsg>),
+    );
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer-wave');
+    expect(el.textContent).toContain('FRESH_WAVE2_REPORT');
   });
 });

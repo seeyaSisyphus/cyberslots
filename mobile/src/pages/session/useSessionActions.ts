@@ -228,6 +228,12 @@ export function useSessionActions({
   const [wsMeta, setWsMeta] = useState<SafeSessionMeta | null>(null);
   const [showFiles, setShowFiles] = useState(false);
   const [filesInitialTab, setFilesInitialTab] = useState<'files' | 'changes'>('files');
+  // 会话切换复用同一 SessionPage 实例时立刻清掉旧会话的 wsMeta 与抽屉态，防止 B 会话复用 A 的工作区根。
+  useEffect(() => {
+    setWsMeta(null);
+    setShowFiles(false);
+    setShowWs(false);
+  }, [sessionId]);
   const [forking, setForking] = useState(false);
   const [forkingEngine, setForkingEngine] = useState<string | null>(null);
   const engineSwitchPlanningRef = useRef<string | null>(null);
@@ -560,25 +566,27 @@ export function useSessionActions({
     setFilesInitialTab(initialTab);
     try {
       const m = await client.call<SafeSessionMeta>('session.getMeta', { sessionId }, 20_000);
+      if (activeSessionIdRef.current !== sessionId) return;
       setWsMeta(m);
       setShowFiles(true);
     } catch {
-      showToast(t('readSessionInfoFailed'));
+      if (activeSessionIdRef.current === sessionId) showToast(t('readSessionInfoFailed'));
     }
   };
 
   const openChangesSheet = async (): Promise<void> => {
     setFilesInitialTab('changes');
-    if (wsMeta) {
+    if (wsMeta && wsMeta.id === sessionId) {
       setShowFiles(true);
       return;
     }
     try {
       const m = await client.call<SafeSessionMeta>('session.getMeta', { sessionId }, 20_000);
+      if (activeSessionIdRef.current !== sessionId) return;
       setWsMeta(m);
       setShowFiles(true);
     } catch {
-      showToast(t('readSessionInfoFailed'));
+      if (activeSessionIdRef.current === sessionId) showToast(t('readSessionInfoFailed'));
     }
   };
 
@@ -587,16 +595,17 @@ export function useSessionActions({
     async (path: string): Promise<void> => {
       haptics.impact('light');
       setFileRefOpen({ path, nonce: Date.now() });
-      if (wsMeta) {
+      if (wsMeta && wsMeta.id === sessionId) {
         setShowFiles(true);
         return;
       }
       try {
         const m = await client.call<SafeSessionMeta>('session.getMeta', { sessionId }, 20_000);
+        if (activeSessionIdRef.current !== sessionId) return;
         setWsMeta(m);
         setShowFiles(true);
       } catch {
-        showToast(t('readSessionInfoFailed'));
+        if (activeSessionIdRef.current === sessionId) showToast(t('readSessionInfoFailed'));
       }
     },
     [wsMeta, sessionId, showToast],

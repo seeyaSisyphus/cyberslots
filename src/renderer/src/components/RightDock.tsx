@@ -12,9 +12,10 @@
  */
 
 import { memo, useEffect, useRef, useState } from 'react';
-import { Bot, ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, Monitor, NotebookText, Plus, Search, SquareTerminal, X } from 'lucide-react';
+import { ChevronDown, FileDiff, FolderTree, Globe, MessagesSquare, NotebookText, Plus, Search, SquareTerminal, X } from 'lucide-react';
 
 import type { SessionMeta } from '@shared/types';
+import { summarizeChanges } from '@shared/changesVisibility';
 import { useChatStore, type TerminalTab } from '../store/chatStore';
 import { useSidebarLayoutStore } from '../store/sidebarLayoutStore';
 import { useWebAcceptStore } from '../store/webAcceptStore';
@@ -29,8 +30,6 @@ import SearchPanel from './workspace/SearchPanel';
 import SideChatPanel from './SideChatPanel';
 import TerminalPanel from './TerminalPanel';
 import PlanDocPanel from './PlanDocPanel';
-import BrowserPanel from './BrowserPanel';
-import ComputerPanel from './ComputerPanel';
 import WebBrowserPanel from './WebBrowserPanel';
 import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
@@ -109,10 +108,6 @@ function RightDock({
   // （旧数据回退工作区实体定义）；active cwd 在终端候选里置首。
   const workspace = useChatStore((s) => s.settings?.workspaces.find((w) => w.id === meta.workspaceId));
   const sessionRoots = isWork ? sessionWorkspaceRoots(meta, workspace) : [];
-  // browser use 开关：关时浏览器 tab 不进入 tab 栏（UI 入口按开关显隐）。
-  const browserUse = useChatStore((s) => s.settings?.browserUse.enabled ?? false);
-  // computer use 开关：同 browser — 关时电脑 tab 不进入 tab 栏。
-  const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const termFolders = isWork ? activeFirstRoots(meta, workspace) : [];
   // 两个下拉（「+」新终端菜单 / 全部标签页）从 tab 条向下展开，可能伸进
   // 「网页」tab 的原生 WebContentsView 区域 —— PopoverSurface 只在自身矩形
@@ -162,8 +157,8 @@ function RightDock({
   // 透传给 DiffView/FilePreview 作磁盘重读信号。
   const changesNonce = useChatStore((s) => s.changesRefreshTick[sessionId] ?? 0);
   const { entries: changes, loading: changesLoading } = useChangedFiles(sessionId);
-  // tab 徽标只统计待接受文件；已接受文件保留在面板内展示，不再增加待办角标。
-  const pendingChanges = changes.filter((c) => c.status !== 'accepted').length;
+  // tab 徽标只统计待处理文件（既未接受也未提交）；已接受/已提交文件保留在面板内展示，不再增加待办角标。
+  const pendingChanges = summarizeChanges(changes).pendingCount;
   // 验收闭环引导标记（§5.6：批注批次转待验收时 changes tab 出计数，不强制自动切 tab）。
   const acceptPending = useWebAcceptStore((s) => (s.batches[sessionId] ?? []).filter((b) => b.pending).length);
 
@@ -251,15 +246,8 @@ function RightDock({
   if (planText !== undefined) {
     tabs.push({ id: 'plan', icon: <NotebookText size={13} />, label: t('planDocTitle'), closable: true });
   }
-  // AI 工具组：内置浏览器（网页）置首，受管浏览器 / 电脑按开关显隐。
-  // （与 ChatView 的 allTabs 顺序一致 — activeTab 回退/邻居选择共用这份顺序。）
+  // 内置浏览器（网页）固定入口；与 ChatView 的 allTabs 顺序一致。
   tabs.push({ id: 'web', icon: <Globe size={13} />, label: t('tabWeb') });
-  if (browserUse) {
-    tabs.push({ id: 'browser', icon: <Bot size={13} />, label: t('tabBrowser') });
-  }
-  if (computerUse) {
-    tabs.push({ id: 'computer', icon: <Monitor size={13} />, label: t('tabComputer') });
-  }
 
   // tab 溢出检测与两端渐隐统一走 useEdgeFade：装不下时露出「全部标签页」
   // 下拉兜底，哪侧还有被截断的 tab 就在哪侧淡出，消硬切残影。
@@ -501,9 +489,7 @@ function RightDock({
         {activeTab === 'plan' && planText !== undefined && (
           <PlanDocPanel sessionId={sessionId} text={planText} width={panelWidth} onClose={() => onCloseTab('plan')} />
         )}
-        {activeTab === 'browser' && browserUse && <BrowserPanel width={panelWidth} />}
         {activeTab === 'web' && <WebBrowserPanel sessionId={sessionId} meta={meta} width={panelWidth} />}
-        {activeTab === 'computer' && computerUse && <ComputerPanel width={panelWidth} />}
       </div>
     </div>
   );

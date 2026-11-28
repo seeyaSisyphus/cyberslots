@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import { setJumpLockActive } from '../../services/jumpLockSignal';
+import { setJumpLockActive, setJumpTarget } from '../../services/jumpLockSignal';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, fetchOlderPage, learnPageBytes, useRemoteStore } from '../../store/remoteStore';
 import { hasOlderMessages, runJumpOlderPaging, shouldAutoWarmOlder, type MessageWindow } from '../messageWindow';
 import { itemTopInContent as measureItemTopInContent } from '../prependAnchor';
@@ -98,13 +98,15 @@ export function useJumpLock({
     return el ? measureItemTopInContent(el, item) : null;
   };
 
-  /** 目标节点查询：先 data-msg-id（提问/正文头），回退 data-message-ids（折叠项内消息）。 */
+  /** 目标节点查询：优先精确 data-msg-id（多层同名取最内层子节点），回退 data-message-ids（折叠容器）。 */
   const findJumpNode = (messageId: string): HTMLElement | null => {
     const el = listRef.current;
     if (!el) return null;
-    return el.querySelector<HTMLElement>(
-      `[data-msg-id="${messageId}"], [data-message-ids~="${messageId}"]`,
-    );
+    const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(messageId) : messageId;
+    const exactMatches = el.querySelectorAll<HTMLElement>(`[data-msg-id="${esc}"]`);
+    if (exactMatches.length > 0) return exactMatches[exactMatches.length - 1]!;
+    const wrapperMatches = el.querySelectorAll<HTMLElement>(`[data-message-ids~="${esc}"]`);
+    return wrapperMatches.length > 0 ? wrapperMatches[wrapperMatches.length - 1]! : null;
   };
 
   /** 落点钳制：目标靠内容末尾时接受钳制值判成功，绝不进入校正循环。 */
@@ -151,9 +153,18 @@ export function useJumpLock({
     jumpLockRef.current.flashNode = null;
   };
 
-  /** 给目标节点挂 2s 闪烁高亮（与落定同源；节点缺失时等它上屏再挂）。 */
+  /** 给目标节点挂 2s 闪烁高亮（与落定同源；折叠展开后若由外层容器升级到精确子节点则平滑移交脉冲）。 */
   const flashJumpNode = (lock: JumpLock, node: HTMLElement): void => {
     if (lock.flashNode === node) return;
+    const prevNode = lock.flashNode;
+    if (prevNode && prevNode.contains(node)) {
+      const prevOwnedTimer = jumpFlashTimersRef.current.get(prevNode);
+      if (prevOwnedTimer) {
+        clearTimeout(prevOwnedTimer);
+        jumpFlashTimersRef.current.delete(prevNode);
+      }
+      prevNode.classList.remove('search-flash');
+    }
     lock.flashNode = node;
     node.classList.add('search-flash');
     const prev = jumpFlashTimersRef.current.get(node);
@@ -190,6 +201,7 @@ export function useJumpLock({
     const align = lock.align;
     lock.active = false;
     setJumpLockActive(false);
+    if (reason !== 'restart') setJumpTarget(null);
     setJumping(false);
     lock.phase = 'idle';
     lock.messageId = '';
@@ -473,6 +485,7 @@ export function useJumpLock({
     jumpEpochRef.current += 1;
     lock.active = true;
     setJumpLockActive(true);
+    setJumpTarget(messageId);
     setJumping(true);
     lock.messageId = messageId;
     lock.align = opts.align ?? 'start';

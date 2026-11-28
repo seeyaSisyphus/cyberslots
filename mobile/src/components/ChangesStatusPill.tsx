@@ -17,7 +17,7 @@ import type { RemoteMessage, RemoteSessionChangeEntry } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { useRailDismiss } from '../hooks/useRailDismiss';
-import { changesDismissKey, changesEditActivity, resolveVisibleChanges } from '@shared/changesVisibility';
+import { changesDismissKey, changesEditActivity, resolveVisibleChanges, summarizeChanges } from '@shared/changesVisibility';
 import { RailHeaderRow } from './RailRow';
 import { SwipeRail } from './SwipeRail';
 import { haptics } from '../services/haptics';
@@ -61,10 +61,13 @@ export function ChangesStatusPill({
 
   if (!visible) return null;
 
-  const count = visible.length;
-  const tracked = visible.filter((c) => c.tracked !== false);
-  const adds = tracked.reduce((sum, c) => sum + (c.adds || 0), 0);
-  const dels = tracked.reduce((sum, c) => sum + (c.dels || 0), 0);
+  const summary = summarizeChanges(visible);
+  const { activeAdds: adds, activeDels: dels, allCommitted, partialCommitted } = summary;
+  const title = allCommitted
+    ? t('wsChangesAllCommitted', { n: summary.committedCount })
+    : partialCommitted
+      ? t('wsChangesPendingCount', { n: summary.uncommittedCount })
+      : t('wsChangesCount', { n: visible.length });
 
   return (
     <SwipeRail
@@ -76,11 +79,20 @@ export function ChangesStatusPill({
       style={{ background: 'transparent' }}
     >
       <RailHeaderRow
-        icon={<FileDiff size={12} style={{ color: 'var(--ink-soft)' }} />}
-        title={t('wsChangesCount', { n: count })}
+        icon={<FileDiff size={12} style={{ color: allCommitted ? 'var(--ok)' : 'var(--ink-soft)' }} />}
+        title={title}
+        badge={
+          partialCommitted ? (
+            <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--ok)' }}>
+              · {t('wsChangesCommittedCount', { n: summary.committedCount })}
+            </span>
+          ) : undefined
+        }
         trailing={
           (adds > 0 || dels > 0) && (
-            <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
+            <div
+              className={`flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums ${allCommitted ? 'opacity-60' : ''}`}
+            >
               {adds > 0 && <span style={{ color: 'var(--ok)' }}>+{adds}</span>}
               {dels > 0 && <span style={{ color: 'var(--err)' }}>−{dels}</span>}
             </div>

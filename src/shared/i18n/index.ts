@@ -8,6 +8,7 @@ import { railsOnboardingEn, railsOnboardingZh, type RailsOnboardingI18nKey } fro
 import { railsScheduledEn, railsScheduledZh, type RailsScheduledI18nKey } from './railsScheduled';
 import { sharedUiEn, sharedUiZh, type SharedUiI18nKey } from './sharedUi';
 import { swarmEn, swarmZh, type SwarmI18nKey } from './swarm';
+import { worktreeIsolateEn, worktreeIsolateZh, type WorktreeIsolateI18nKey } from './worktreeIsolate';
 import { worktreeRailEn, worktreeRailZh, type WorktreeRailI18nKey } from './worktreeRail';
 import { xagentDispatchEn, xagentDispatchZh, type XAgentDispatchI18nKey } from './xagentDispatch';
 
@@ -26,6 +27,8 @@ export {
   sharedUiZh,
   swarmEn,
   swarmZh,
+  worktreeIsolateEn,
+  worktreeIsolateZh,
   worktreeRailEn,
   worktreeRailZh,
   xagentDispatchEn,
@@ -39,6 +42,7 @@ export type {
   RailsScheduledI18nKey,
   SharedUiI18nKey,
   SwarmI18nKey,
+  WorktreeIsolateI18nKey,
   WorktreeRailI18nKey,
   XAgentDispatchI18nKey,
 };
@@ -51,6 +55,7 @@ export const sharedI18nZh = {
   ...railsOnboardingZh,
   ...railsScheduledZh,
   ...sharedUiZh,
+  ...worktreeIsolateZh,
   ...worktreeRailZh,
   ...xagentDispatchZh,
 } as const;
@@ -65,6 +70,7 @@ export const sharedI18nEn: Record<SharedI18nKey, string> = {
   ...railsOnboardingEn,
   ...railsScheduledEn,
   ...sharedUiEn,
+  ...worktreeIsolateEn,
   ...worktreeRailEn,
   ...xagentDispatchEn,
 };

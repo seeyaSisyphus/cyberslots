@@ -119,6 +119,16 @@ import {
 
 export { applySessionDispatchAborted, coalesceEngineEventEnvelopes } from './pendingMessages';
 export { buildRecordingSelectionText as buildWebRecordingMessage } from '@shared/selectionChips';
+
+/** Plan-in-Worktree 后台派生在途会话集（由 usePlanWorktreeIsolate 同步，避免反向循环依赖，供跨视图 answerPermissionTo 防重入）。 */
+const planWorktreeBusyIds = new Set<string>();
+export function markPlanWorktreeBusy(sessionId: string, active: boolean): void {
+  if (active) planWorktreeBusyIds.add(sessionId);
+  else planWorktreeBusyIds.delete(sessionId);
+}
+export function clearPlanWorktreeBusyForTest(): void {
+  planWorktreeBusyIds.clear();
+}
 export {
   announceSystem,
   applyEnvelope,
@@ -560,6 +570,18 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       void get().loadCron();
     } finally {
       set({ creating: false, creatingEngine: null });
+    }
+  },
+
+  adoptBranchedSession(meta, opts) {
+    set((s) => ({
+      sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
+      ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
+      efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
+    }));
+    if (opts?.switchTo !== false) {
+      get().selectSession(meta.id);
+      get().requestSidebarReveal(meta.id);
     }
   },
 
@@ -1448,6 +1470,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   },
 
   async answerPermissionTo(sessionId, requestId, optionId, note) {
+    if (planWorktreeBusyIds.has(sessionId)) return;
     await window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId, note });
     // 乐观标记已应答 — permission.resolved 未必即时回推，卡面按钮需立即定格。
     // 原文回显：`cleanNote` 只做空值判定/哨兵，answeredNote 保原文（不裁首尾空白/

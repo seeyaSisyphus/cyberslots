@@ -135,4 +135,138 @@ describe('SessionPage search highlight & scroll positioning', () => {
       root.unmount();
     });
   });
+
+  it('点击后台任务行条中已折进 Worked for（含超窗口裁剪条目）的续跑子代理：自动展开并精确闪亮子卡本体', async () => {
+    const now = Date.now();
+    const earlyThinking: RemoteMessage[] = Array.from({ length: 125 }, (_, i) => ({
+      id: `th-pad-${i}`,
+      turnId: 1,
+      kind: 'thinking',
+      text: `过程思考 ${i}`,
+      streaming: false,
+      createdAt: 100 + i,
+    })) as RemoteMessage[];
+    const foldedMessages: RemoteMessage[] = [
+      { id: 'u-w', turnId: 1, kind: 'user', text: '派发并在结束后查看', createdAt: 1 },
+      {
+        id: 'm-sub-folded',
+        turnId: 1,
+        toolCallId: 'call-sub-w2',
+        toolName: 'invoke_subagent',
+        toolKind: 'task',
+        kind: 'tool_call',
+        title: 'Folded Auditor',
+        status: 'completed',
+        detail: 'Wave 2 审计报告',
+        task: { subagent: { transcriptIds: ['c-folded'], wave: 2 } },
+        createdAt: 10,
+      } as RemoteMessage,
+      ...earlyThinking,
+      { id: 't-final-1', turnId: 1, kind: 'text', text: '最终总结已交付。', streaming: false, createdAt: 1000 },
+      { id: 'te-w', turnId: 1, kind: 'turn_end', durationMs: 2500, createdAt: 1010 } as RemoteMessage,
+    ];
+    const runtimeWithTask = {
+      models: { current: 'gpt-5', available: ['gpt-5'] },
+      modes: { current: 'default', available: ['default'], planMode: false },
+      hasEngineBackgroundLedger: true,
+      backgroundTasks: [
+        {
+          id: 'subagent:call-sub-w2#wave:2',
+          engine: 'antigravity',
+          kind: 'subagent',
+          status: 'completed',
+          title: 'Folded Auditor',
+          toolCallId: 'call-sub-w2',
+          elapsedMs: 1200,
+          settledAgoMs: 500,
+          eventCount: 3,
+          cancellable: false,
+          source: 'engine',
+        },
+      ],
+    };
+
+    callMock.mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'session.getMessages' || method === 'session.getMessagesTail') {
+        return { total: foldedMessages.length, items: foldedMessages };
+      }
+      if (method === 'session.getRuntime') return runtimeWithTask;
+      if (method === 'session.getUserImages') return {};
+      if (method === 'session.getMeta') {
+        return {
+          id: 'sess-highlight-1',
+          engine: 'antigravity',
+          title: 'Worked 折叠定位测试',
+          cwd: '/test',
+          status: 'idle',
+        };
+      }
+      return {};
+    });
+
+    useRemoteStore.setState({
+      sessions: [
+        {
+          id: 'sess-highlight-1',
+          engine: 'antigravity',
+          title: 'Worked 折叠定位测试',
+          cwd: '/test',
+          status: 'idle',
+          chatMode: 'work',
+          modelId: 'default',
+          permissionMode: 'default',
+          planMode: false,
+          pinned: false,
+          updatedAt: now,
+        },
+      ],
+      runtimeBySession: {
+        'sess-highlight-1': runtimeWithTask as unknown as SessionRuntimeView,
+      },
+      searchHighlight: null,
+    });
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<SessionPage sessionId="sess-highlight-1" />);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    // 初始折叠态：只有一个外层 worked 容器带着 data-msg-id="m-sub-folded"（无独立内层子卡），且内含 125+ 条过程
+    expect(host.querySelectorAll('[data-msg-id="m-sub-folded"]')).toHaveLength(1);
+    const outerWrapper = host.querySelector('[data-msg-id="m-sub-folded"]') as HTMLElement;
+    expect(outerWrapper.textContent).toContain('Worked for');
+
+    // 展开后台任务行条并点击 Folded Auditor（即使它处于 Worked for 内层 TailWindow 120 条之外的下标 0）
+    const railToggle = host.querySelector('button[aria-label="展开后台任务"]') as HTMLButtonElement | null;
+    expect(railToggle).not.toBeNull();
+    await act(async () => {
+      railToggle!.click();
+    });
+    const taskBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Folded Auditor'),
+    ) as HTMLButtonElement | undefined;
+    expect(taskBtn).toBeTruthy();
+
+    await act(async () => {
+      taskBtn!.click();
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120);
+    });
+
+    // WorkedForRow 自动展开且 TailWindow 自动前放下标 0，精确内层子卡挂载并独占 search-flash
+    const matches = Array.from(host.querySelectorAll('[data-msg-id="m-sub-folded"]')) as HTMLElement[];
+    expect(matches.length).toBe(2);
+    const innerCard = matches[matches.length - 1]!;
+    expect(innerCard.textContent).toContain('Folded Auditor');
+    expect(innerCard.classList.contains('search-flash')).toBe(true);
+    expect(outerWrapper.classList.contains('search-flash')).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

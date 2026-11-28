@@ -8,6 +8,7 @@
  */
 
 import type { RemoteMessage } from '../rpc/protocol';
+import { renderItemIds } from '@shared/streamItems';
 import type { RenderItemOf } from '@shared/turnFold';
 
 export interface MessageWindow {
@@ -360,11 +361,9 @@ export function renderItemKey(it: RenderItemOf<RemoteMessage>): string {
   return it.msg.id;
 }
 
-/** 渲染项覆盖的消息 id（用于在折叠后的列表里定位「缺口右侧」锚点）。 */
+/** 渲染项覆盖的消息 id（与 @shared/streamItems 同源；用于在折叠后的列表里定位锚点）。 */
 export function renderItemMessageIds(it: RenderItemOf<RemoteMessage>): string[] {
-  if (it.type === 'msg') return [it.msg.id];
-  if (it.type === 'tools') return it.entries.map((e) => e.id);
-  return it.items.flatMap((x) => renderItemMessageIds(x));
+  return renderItemIds(it);
 }
 
 /** 渲染项头部消息 id（用于标记「新前插内容」的入场动画范围）。 */

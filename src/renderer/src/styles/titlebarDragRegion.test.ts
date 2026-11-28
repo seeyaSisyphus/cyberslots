@@ -135,12 +135,20 @@ describe('持久层栈 root 不得吃掉整窗拖拽区', () => {
 describe('Chromium 152 drag 继承性回归守卫', () => {
   const APP = readFileSync(resolve(__dirname, '../App.tsx'), 'utf8');
   const NOTIF = readFileSync(resolve(__dirname, '../components/NotificationCenterButton.tsx'), 'utf8');
+  const CONTROL = readFileSync(resolve(__dirname, '../components/ControlStatusBadges.tsx'), 'utf8');
 
   /** 从 className 字面量里抽出含指定定位 token 的类名串。 */
   function positionedClasses(src: string, kind: 'fixed' | 'absolute'): string[] {
     return [...src.matchAll(/className=(["`])([^"`]*)\1/g)]
       .map((m) => m[2] ?? '')
       .filter((cls) => new RegExp(`\\b${kind}\\b`).test(cls));
+  }
+
+  /** 从静态字面量与模板字符串 `className={\`...\`}` 中收集全部类名串。 */
+  function collectClassNames(src: string): string[] {
+    const quoted = [...src.matchAll(/className=(["`])([^"`]*)\1/g)].map((m) => m[2] ?? '');
+    const templated = [...src.matchAll(/className=\{`([^`]*)`\}/g)].map((m) => m[1] ?? '');
+    return [...quoted, ...templated];
   }
 
   it('标题条 .drag 子树内内联定位浮层必须显式 no-drag（清单非空，防空转）', () => {
@@ -187,6 +195,23 @@ describe('Chromium 152 drag 继承性回归守卫', () => {
     expect(
       noDragClasses.some((cls) => /\bw-80\b/.test(cls)),
       `定位到的元素不像通知中心面板（应含 w-80 面板宽度类）：${noDragClasses.join(' | ')}`,
+    ).toBe(true);
+  });
+
+  it('控制状态胶囊经 PopoverSurface portal 到 body + 触发按钮与面板均保留 no-drag', () => {
+    const inlinePos = [...positionedClasses(CONTROL, 'fixed'), ...positionedClasses(CONTROL, 'absolute')];
+    for (const cls of inlinePos) {
+      expect(/\bno-drag\b/.test(cls), `ControlStatusBadges 内联定位层缺 no-drag：${cls}`).toBe(true);
+    }
+    expect(/<PopoverSurface\b/.test(CONTROL), 'ControlStatusBadges 应使用 PopoverSurface portal 到 body').toBe(true);
+    const noDragClasses = collectClassNames(CONTROL).filter((cls) => /\bno-drag\b/.test(cls));
+    expect(
+      noDragClasses.some((cls) => /\bh-7\b/.test(cls)),
+      `ControlStatusBadges 触发按钮应带 no-drag：${noDragClasses.join(' | ')}`,
+    ).toBe(true);
+    expect(
+      noDragClasses.some((cls) => /\bw-72\b/.test(cls)),
+      `ControlStatusBadges 面板应带 no-drag + w-72：${noDragClasses.join(' | ')}`,
     ).toBe(true);
   });
 

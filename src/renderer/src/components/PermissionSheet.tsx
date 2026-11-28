@@ -20,6 +20,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  GitBranch,
   KeyRound,
   MessageCircleQuestion,
   Paperclip,
@@ -40,15 +41,45 @@ import {
   isPlanReviewSurface,
 } from '@shared/planAnnotation';
 import { useDesktopPlanAnnotation } from '../hooks/usePlanAnnotation';
+import { isPlanWorktreeIsolateBusy, usePlanWorktreeIsolate } from '../hooks/usePlanWorktreeIsolate';
 import { useSendKeyHandler } from '../hooks/useSendKeyHandler';
 import { engineSupportsAskUserFreeText } from '@shared/engineCapabilities';
 import { stripIpcError } from '@shared/ipcError';
 import { useChatStore } from '../store/chatStore';
+import { useRaceStore } from '../store/raceStore';
 import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
 import { IconButton } from './IconButton';
 
 type Decision = Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }>;
+
+/**
+ * 从会话消息中倒序查找未实施的关联 planDoc 文本消息 id：
+ * 1. m.planExitRequestId === requestId；
+ * 2. Boolean(body) && m.text === body（与 PlanDocPanel 同口径）；
+ * 3. 最新一条未实施的 planDoc 文本消息；找不到返回 undefined。
+ */
+export function resolvePlanDocMessageId(
+  messages: readonly UnifiedMessage[] | undefined,
+  requestId: string,
+  body?: string,
+): string | undefined {
+  if (!messages || messages.length === 0) return undefined;
+  let byBody: string | undefined;
+  let latest: string | undefined;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (!m || m.kind !== 'text' || !m.planDoc || m.planImplemented) continue;
+    if (requestId && m.planExitRequestId === requestId) return m.id;
+    if (byBody === undefined && Boolean(body) && m.text === body) {
+      byBody = m.id;
+    }
+    if (latest === undefined) {
+      latest = m.id;
+    }
+  }
+  return byBody ?? latest;
+}
 
 /** 模块级请求缓存，防止切卡或稍后决定收起恢复时重复调用模型分析。 */
 const explanationCache = new Map<string, ScriptExplanation>();
@@ -93,6 +124,7 @@ function PermissionSheet({ sessionId }: { sessionId: string }): JSX.Element | nu
   // activeSessionId，在 sidechat 面板里会把答复发给主会话，导致分支
   // 授权永远无响应（e2e 实测死锁根因）。
   const answer = (requestId: string, optionId?: string | string[], note?: string): void => {
+    if (isPlanWorktreeIsolateBusy(sessionId)) return;
     void window.cyberslots.sessionAnswerPermission({ sessionId, requestId, optionId, note });
   };
   // 「稍后决定」收起的卡不进弹层（不答复引擎，回合保持等待）；
@@ -184,6 +216,7 @@ function PermissionSheet({ sessionId }: { sessionId: string }): JSX.Element | nu
             onDismiss={() => answer(current.requestId)}
             onSnooze={() => useChatStore.getState().snoozeDecision(sessionId, current.requestId)}
             onNote={async (text) => {
+              if (isPlanWorktreeIsolateBusy(sessionId)) return false;
               if (current.allowFreeText === false) {
                 showToast({ message: t('askFreeTextUnsupported'), kind: 'warn' });
                 return false;
@@ -222,6 +255,7 @@ function PermissionSheet({ sessionId }: { sessionId: string }): JSX.Element | nu
           />
         ) : (
           <ApprovalCard
+            sessionId={sessionId}
             msg={current}
             pager={pager}
             onAnswer={(optionId) => answer(current.requestId, optionId)}
@@ -270,6 +304,20 @@ function QuestionCard({
   // 与手机端 ApprovalCard / 桌面 PlanDocPanel 同源（@shared/planAnnotation）。
   // 判据走结构位（isPlanReviewSurface），**不做标题匹配**（标题是本地化产物且 kimi 撞名）。
   const isPlanReview = isPlanReviewSurface(msg);
+  const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
+  const hasWorktree = useChatStore((s) => Boolean(s.sessions.find((m) => m.id === sessionId)?.worktree));
+  const isRaceRole = useRaceStore((s) =>
+    Object.values(s.races).some((g) => Object.values(g.sessions).includes(sessionId)),
+  );
+  const planDocMessageId = useChatStore((s) =>
+    isPlanReview ? resolvePlanDocMessageId(s.ui[sessionId]?.messages, msg.requestId, msg.body) : undefined,
+  );
+  const planWt = usePlanWorktreeIsolate({
+    sessionId,
+    enabled: isPlanReview && !archived && !hasWorktree && !isRaceRole,
+    planRequestId: msg.requestId,
+    messageId: planDocMessageId,
+  });
   const annCacheKey = `${sessionId}\0${msg.requestId}`;
   const {
     annotations,
@@ -292,7 +340,11 @@ function QuestionCard({
   });
   const choices = msg.options.filter((o) => !isRejectKind(o.kind));
   const skipOption = msg.options.find((o) => isRejectKind(o.kind));
-  const skip = (): void => (skipOption ? onAnswer(skipOption.optionId) : onDismiss());
+  const skip = (): void => {
+    if (planWt.busy) return;
+    if (skipOption) onAnswer(skipOption.optionId);
+    else onDismiss();
+  };
   // 多选题（模型声明）：选项变复选，确认后按数组作答；单选维持点选即答。
   const multi = msg.multiSelect === true;
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -304,6 +356,7 @@ function QuestionCard({
       return next;
     });
   const confirmMulti = (): void => {
+    if (planWt.busy) return;
     // 按选项原始顺序回 id 集（与模型给的选项顺序对齐）。
     const ids = choices.filter((o) => selected.has(o.optionId)).map((o) => o.optionId);
     if (ids.length === 0) return;
@@ -312,7 +365,7 @@ function QuestionCard({
   const submitNote = async (): Promise<void> => {
     // 必填校验用 trim 副本（纯空白不算回答）；**提交值用原文** —— 裁首尾空白会
     // 改写用户的自由文本（「原值提交」，Pi editor 的缩进/换行尤其明显）。
-    if (submitting || !allowFreeText || !note.trim()) return;
+    if (submitting || planWt.busy || !allowFreeText || !note.trim()) return;
     const text = note;
     setSubmitting(true);
     try {
@@ -339,9 +392,10 @@ function QuestionCard({
           {msg.canBack === true && (
             <IconButton
               onClick={() => onAnswer(ASK_BACK_OPTION_ID)}
+              disabled={planWt.busy}
               bare
               label={t('prevQuestion')}
-              className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
             >
               <ChevronLeft size={15} />
             </IconButton>
@@ -357,9 +411,10 @@ function QuestionCard({
           </IconButton>
           <IconButton
             onClick={onDismiss}
+            disabled={planWt.busy}
             bare
             label={t('dismissQuestion')}
-            className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
           >
             <X size={15} />
           </IconButton>
@@ -456,8 +511,9 @@ function QuestionCard({
             return (
               <button
                 key={o.optionId}
+                disabled={planWt.busy}
                 onClick={() => (multi ? toggle(o.optionId) : onAnswer(o.optionId))}
-                className={`group flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition hover:bg-bg-hover ${checked ? 'bg-bg-hover' : ''}`}
+                className={`group flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40 ${checked ? 'bg-bg-hover' : ''}`}
               >
                 <span
                   className={`flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border text-[11px] transition ${
@@ -472,6 +528,20 @@ function QuestionCard({
             );
           })}
         </div>
+
+        {isPlanReview && planWt.eligible && (
+          <div className="px-4 pt-2">
+            <button
+              type="button"
+              disabled={planWt.busy}
+              onClick={() => void planWt.implementInWorktree()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3.5 py-1.5 text-ui font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {planWt.busy ? <BrandSpinner size={12} className="shrink-0" /> : <GitBranch size={13} className="shrink-0" />}
+              {planWt.busy ? t('worktreeIsolatePlanBusy') : t('worktreeIsolatePlanBtn')}
+            </button>
+          </div>
+        )}
 
         {/* 计划评审：批注清单 + 「根据批注重审方案」（锚定批注优先于自由附言） */}
         {isPlanReview && annotations.length > 0 && (
@@ -491,8 +561,9 @@ function QuestionCard({
           <div className="mx-4 mb-1.5">
             <button
               type="button"
-              disabled={submitting}
+              disabled={submitting || planWt.busy}
               onClick={async () => {
+                if (submitting || planWt.busy) return;
                 const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(annotations) });
                 setSubmitting(true);
                 try {
@@ -502,7 +573,7 @@ function QuestionCard({
                   setSubmitting(false);
                 }
               }}
-              className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-1.5 text-[12px] font-medium text-accent transition hover:bg-accent/20"
+              className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-1.5 text-[12px] font-medium text-accent transition hover:bg-accent/20 disabled:cursor-not-allowed disabled:opacity-40"
             >
               {t('planReviewAnnotations')} ({annotations.length})
             </button>
@@ -519,9 +590,10 @@ function QuestionCard({
                     value={note}
                     onChange={(e) => setNote(e.target.value)}
                     onKeyDown={onNoteKeyDown}
+                    disabled={planWt.busy}
                     placeholder={msg.placeholder ?? t('askNotePlaceholder')}
                     rows={3}
-                    className="min-w-0 flex-1 resize-none bg-transparent text-ui outline-none placeholder:text-ink-faint"
+                    className="min-w-0 flex-1 resize-none bg-transparent text-ui outline-none placeholder:text-ink-faint disabled:opacity-50"
                   />
                 ) : (
                   <input
@@ -530,8 +602,9 @@ function QuestionCard({
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') void submitNote();
                     }}
+                    disabled={planWt.busy}
                     placeholder={msg.placeholder ?? t('askNotePlaceholder')}
-                    className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
+                    className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint disabled:opacity-50"
                   />
                 )}
               </>
@@ -540,9 +613,9 @@ function QuestionCard({
             )}
             {allowFreeText && note.trim() ? (
               <button
-                disabled={submitting}
+                disabled={submitting || planWt.busy}
                 onClick={() => void submitNote()}
-                className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:opacity-40"
+                className="flex shrink-0 items-center gap-1 rounded-full bg-accent px-3 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <SendHorizonal size={12} />
                 {t('send')}
@@ -554,8 +627,9 @@ function QuestionCard({
                     reject 项叫「Keep planning」，硬写 "Skip" 会把它误标成「跳过」。 */}
                 {skipOption && (
                   <button
+                    disabled={planWt.busy}
                     onClick={skip}
-                    className="shrink-0 rounded-full border border-line px-3.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    className="shrink-0 rounded-full border border-line px-3.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     {skipOption.name || t('skip')}
                   </button>
@@ -563,7 +637,7 @@ function QuestionCard({
                 {multi && (
                   <button
                     onClick={confirmMulti}
-                    disabled={selected.size === 0}
+                    disabled={selected.size === 0 || planWt.busy}
                     className="shrink-0 rounded-full bg-accent px-3.5 py-1 text-[12px] font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     {t('confirmSelection')}
@@ -582,11 +656,13 @@ function QuestionCard({
 
 /** 授权卡片保持原样式，仅在标题行右侧加分页器（替代原“N 项等待”徽章）。 */
 function ApprovalCard({
+  sessionId,
   msg,
   pager,
   onAnswer,
   onSnooze,
 }: {
+  sessionId: string;
   msg: Extract<UnifiedMessage, { kind: 'permission' }>;
   pager: ReactNode;
   onAnswer: (optionId: string) => void;
@@ -595,6 +671,21 @@ function ApprovalCard({
 }): JSX.Element {
   const t = useT();
   const isAiMode = useChatStore((s) => s.settings?.titleGen?.mode === 'ai');
+  const isPlanReview = isPlanReviewSurface(msg);
+  const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
+  const hasWorktree = useChatStore((s) => Boolean(s.sessions.find((m) => m.id === sessionId)?.worktree));
+  const isRaceRole = useRaceStore((s) =>
+    Object.values(s.races).some((g) => Object.values(g.sessions).includes(sessionId)),
+  );
+  const planDocMessageId = useChatStore((s) =>
+    isPlanReview ? resolvePlanDocMessageId(s.ui[sessionId]?.messages, msg.requestId, msg.body) : undefined,
+  );
+  const planWt = usePlanWorktreeIsolate({
+    sessionId,
+    enabled: isPlanReview && !archived && !hasWorktree && !isRaceRole,
+    planRequestId: msg.requestId,
+    messageId: planDocMessageId,
+  });
   const [loading, setLoading] = useState(false);
   const [explanation, setExplanation] = useState<ScriptExplanation | null>(() =>
     explanationCache.get(msg.requestId) ?? null,
@@ -609,7 +700,7 @@ function ApprovalCard({
     }
     const isScript =
       Boolean(msg.body?.trim()) &&
-      !msg.planReview &&
+      !isPlanReview &&
       msg.origin !== 'browser' &&
       msg.origin !== 'computer';
 
@@ -643,7 +734,7 @@ function ApprovalCard({
     return () => {
       active = false;
     };
-  }, [msg.requestId, msg.body, msg.title, msg.planReview, msg.origin, isAiMode]);
+  }, [msg.requestId, msg.body, msg.title, isPlanReview, msg.origin, isAiMode]);
 
   return (
     <div className="sheet-in rounded-2xl border border-line bg-bg-input shadow-lg">
@@ -805,8 +896,9 @@ function ApprovalCard({
           return (
             <button
               key={o.optionId}
+              disabled={planWt.busy}
               onClick={() => onAnswer(o.optionId)}
-              className={`flex gap-1.5 rounded-lg border px-3.5 py-1.5 text-ui font-medium transition ${described ? 'w-full items-start' : 'items-baseline'} ${rejecting
+              className={`flex gap-1.5 rounded-lg border px-3.5 py-1.5 text-ui font-medium transition disabled:cursor-not-allowed disabled:opacity-40 ${described ? 'w-full items-start' : 'items-baseline'} ${rejecting
                   ? 'border-line text-ink-soft hover:border-err/60 hover:text-err'
                   : 'border-accent/50 bg-accent text-white hover:opacity-90'
                 }`}
@@ -833,6 +925,17 @@ function ApprovalCard({
             </button>
           );
         })}
+        {isPlanReview && planWt.eligible && (
+          <button
+            type="button"
+            disabled={planWt.busy}
+            onClick={() => void planWt.implementInWorktree()}
+            className="flex items-center gap-1.5 rounded-lg border border-line px-3.5 py-1.5 text-ui font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {planWt.busy ? <BrandSpinner size={12} className="shrink-0" /> : <GitBranch size={13} className="shrink-0" />}
+            {planWt.busy ? t('worktreeIsolatePlanBusy') : t('worktreeIsolatePlanBtn')}
+          </button>
+        )}
         {/* 稍后决定：收起不答复（区别于拒绝 — 不通知引擎，回合保持等待） */}
           <Tip content={t('decideLaterHint')} side="top">
             <button

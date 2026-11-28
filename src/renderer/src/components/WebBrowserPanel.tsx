@@ -12,7 +12,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import {
-  ArrowLeft, ArrowRight, Bookmark, Bot, BringToFront, Check, ChevronDown, Circle, Download, Expand, ExternalLink, Globe, MoreHorizontal, PanelBottom,
+  ArrowLeft, ArrowRight, Bookmark, Bot, BringToFront, Check, Circle, Download, Expand, ExternalLink, Globe, MoreHorizontal, PanelBottom,
   PenLine, Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, Star, Trash2, TriangleAlert, X,
 } from 'lucide-react';
 import { Tip } from './Tip';
@@ -128,6 +128,13 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   // （附录 E/P1：WCV 恒在 HTML 之上）。判据由 airspaceStore 引用计数统一维护，
   // 本面板只消费 useAirspaceHidden()——新增浮层严禁再改这里的逐信号接线。
   const acceptBatches = useWebAcceptStore((s) => s.batches[sessionId]);
+  const builtinSettingEnabled = useChatStore(
+    (s) => Boolean(s.settings?.browserUse?.enabled) && s.settings?.browserUse?.mode === 'builtin',
+  );
+  const browserSvc = useChatStore((s) => s.browser);
+  const showBuiltinControlStrip =
+    Boolean(browserSvc && browserSvc.status !== 'off') &&
+    (browserSvc?.mode ? browserSvc.mode === 'builtin' : builtinSettingEnabled);
 
   const [address, setAddress] = useState('');
   const [addrFocused, setAddrFocused] = useState(false);
@@ -1091,6 +1098,51 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
               {t('webNarrowHint')}
             </div>
           )
+        )}
+        {/* builtin 模式控制态势条（替代原独立 browser 右侧面板；以运行时 browserSvc.mode 为准） */}
+        {showBuiltinControlStrip && browserSvc && !blocking && (
+          <div
+            data-builtin-control-strip
+            className="flex shrink-0 items-center justify-between gap-2 border-t border-line/40 bg-bg/50 px-3 py-1 text-[11px]"
+          >
+            <span className="flex min-w-0 items-baseline gap-1.5 text-ink-soft">
+              {browserSvc.status === 'starting' || browserSvc.acting ? (
+                <BrandSpinner size={11} className="shrink-0 self-center" />
+              ) : (
+                <span className={`h-1.5 w-1.5 shrink-0 self-center rounded-full ${browserSvc.status === 'error' ? 'bg-err' : 'bg-ok'}`} />
+              )}
+              {browserSvc.status === 'error' ? (
+                <Tip content={browserSvc.error || t('browserStatusError')} onlyOverflow maxWidth={320}>
+                  <span className="truncate">{browserSvc.error || t('browserStatusError')}</span>
+                </Tip>
+              ) : (
+                <span className="truncate">
+                  {browserSvc.status === 'starting'
+                    ? t('browserStatusStarting')
+                    : browserSvc.acting
+                      ? t('controlBuiltinActing')
+                      : t('controlBuiltinReady')}
+                </span>
+              )}
+            </span>
+            {browserSvc.status === 'running' ? (
+              <button
+                type="button"
+                onClick={() => void window.cyberslots.browserStop().catch(() => undefined)}
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-err transition hover:bg-err/10"
+              >
+                {t('controlStop')}
+              </button>
+            ) : browserSvc.status === 'error' ? (
+              <button
+                type="button"
+                onClick={() => void window.cyberslots.browserEnsure().catch(() => undefined)}
+                className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-accent transition hover:bg-accent-soft"
+              >
+                {t('retry')}
+              </button>
+            ) : null}
+          </div>
         )}
       </header>
       <OnboardingTipBanner

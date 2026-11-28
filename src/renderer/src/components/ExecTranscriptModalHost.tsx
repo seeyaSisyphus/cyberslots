@@ -25,6 +25,7 @@ import { agentStateOfToolStatus } from '@shared/agentState';
 import { swarmMemberWorkflowState } from '@shared/swarmRail';
 import { hasToolCallFallbackSettled, isToolCallActive } from '@shared/toolCallActivity';
 import { shouldRenderSubagentResult, TRANSCRIPT_STALL_LIMIT, transcriptPollDelayMs } from '@shared/subagentTranscript';
+import { normalizeSubagentStats } from '@shared/taskCardViewModel';
 import { useChatStore } from '../store/chatStore';
 import { useExecTranscriptStore } from '../store/execTranscriptStore';
 import { showToast } from '../store/toastStore';
@@ -268,7 +269,7 @@ export default function ExecTranscriptModalHost({
         taskPrompt: dataFor?.taskPrompt ?? (legacyBatch ? undefined : msg.content?.taskPrompt),
         summary: legacyBatch ? undefined : summary,
         receipt: legacyBatch ? false : msg.content?.receipt,
-        statsPresent: legacyBatch ? false : Boolean(msg.content?.subagent?.stats),
+        statsPresent: legacyBatch ? false : Boolean(normalizeSubagentStats(msg.content?.subagent?.stats)),
         notice,
       };
     }

@@ -120,7 +120,6 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'composerSettingsMobileShortcuts', 'composerSettingsMobileShortcutsHint',
     'composerSettingsActionSwarm', 'composerSettingsActionTower', 'composerSettingsActionFiles',
     'composerSettingsActionPhotos', 'composerSettingsActionExpand',
-    'composerSettingsBrowserControl', 'composerSettingsComputerControl',
     'modePlan', 'permission', 'goal', 'settingsRace', 'xagentTitle', 'browserControl', 'computerControl',
   ],
   permissions: [
@@ -257,6 +256,9 @@ export default function SettingsView(): JSX.Element | null {
   // scrollIntoView 到首个命中，既与回贴打架又肉眼可见地滑一下。
   const suppressSearchScrollRef = useRef(false);
 
+  const storeFocusEngine = useChatStore((s) => s.settingsFocusEngine);
+  const storeFocusCategory = useChatStore((s) => s.settingsFocusCategory);
+
   useEffect(() => {
     if (open) {
       // 打开设置即探测一次可用性 — 导航置灰不依赖用户先点进某个引擎页。
@@ -266,16 +268,16 @@ export default function SettingsView(): JSX.Element | null {
 
   useLayoutEffect(() => {
     // 打开设置**保留**上次停留的分类与搜索词（soft keep-alive）——关闭只是
-    // `return null` 卸载 DOM，二者在 state 里没丢，唯一例外是对话内
-    // 「去引擎设置修改」深链（一次性）。滚动位置由下面两个 effect 单独回贴。
+    // `return null` 卸载 DOM，二者在 state 里没丢，唯一例外是对话内/顶栏深链
+    // （首次打开或已打开状态触发深链都会跳转）。滚动位置由下面两个 effect 单独回贴。
     const justOpened = open && !prevOpenRef.current;
     prevOpenRef.current = open;
-    if (justOpened) {
+    if (open) {
       const state = useChatStore.getState();
-      const focus = state.settingsFocusEngine;
+      const focus = storeFocusEngine ?? state.settingsFocusEngine;
       if (focus && isEngine(focus)) {
         // 直达该引擎子页：清搜索、从头看（该页旧记忆位置作废，否则落在半截）。
-        // setCategory 触发重渲染 → 本拍不量胶囊也不回贴（下一拍按新分类走）。
+        // setCategory / clearSettingsFocusEngine 触发重渲染 → 下一拍按新分类量胶囊与回贴。
         setCategory(focus);
         state.clearSettingsFocusEngine();
         state.clearSettingsFocusCategory?.();
@@ -283,7 +285,7 @@ export default function SettingsView(): JSX.Element | null {
         scrollByCategoryRef.current.delete(focus);
         return;
       }
-      const focusCat = state.settingsFocusCategory;
+      const focusCat = storeFocusCategory ?? state.settingsFocusCategory;
       if (
         focusCat &&
         (focusCat === 'engines' ||
@@ -296,11 +298,17 @@ export default function SettingsView(): JSX.Element | null {
         state.clearSettingsFocusCategory?.();
         if (settingsQuery) setSettingsQuery('');
         scrollByCategoryRef.current.delete(nextCat);
+        if (scrollerRef.current && nextCat === category) {
+          scrollerRef.current.scrollTop = 0;
+          lastWrittenRef.current = 0;
+        }
         return;
       }
-      // 搜索词保留 → 搜索 effect 会因 DOM 节点身份全变而 scrollIntoView 抢滚动，
-      // 与回贴打架且肉眼可见地滑一下；本次只恢复高亮、不滚动（见搜索 effect）。
-      suppressSearchScrollRef.current = true;
+      if (justOpened) {
+        // 搜索词保留 → 搜索 effect 会因 DOM 节点身份全变而 scrollIntoView 抢滚动，
+        // 与回贴打架且肉眼可见地滑一下；本次只恢复高亮、不滚动（见搜索 effect）。
+        suppressSearchScrollRef.current = true;
+      }
     }
     const el = navRefs.current[category];
     if (!el) {
@@ -314,7 +322,7 @@ export default function SettingsView(): JSX.Element | null {
         ? prev
         : next;
     });
-  }, [open, category, engineOrder, settingsQuery, sidebarWidth]);
+  }, [open, category, engineOrder, settingsQuery, sidebarWidth, storeFocusEngine, storeFocusCategory]);
 
   // 滚动回贴（一）：按分类记忆把 scrollTop 写回去，必须与 DOM 重挂同拍完成
   // （layout effect），否则会先闪一帧顶部再跳。deps 刻意**不含 settingsQuery** ——

@@ -86,7 +86,6 @@ export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderC
       onOpenFileRef={ctx.onOpenFileRef}
       onOpenSelection={ctx.onOpenSelection}
       busy={ctx.busy}
-      foldLongBody={ctx.foldLongBody}
     />
   );
 }

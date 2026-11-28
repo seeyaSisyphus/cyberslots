@@ -11,6 +11,7 @@ import { PLAN_MODE_SUPPORT } from './types';
 import { ENGINE_CAPABILITIES } from './engineCapabilities';
 import { collapsePlanDocsPerTurn, foldMessages, looksLikePlanDoc, planStreamsAsText, type FoldCtx } from './messageFold';
 import { isKimiDuplicateEmptyTurnEnd } from './messageFoldHelpers';
+import { applyOps, diffMessages } from './messageOps';
 
 let seq = 0;
 const uuid = () => `id-${++seq}`;
@@ -284,15 +285,72 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(content.progress?.transcript?.map((e) => e.seq)).toEqual([1, 2]);
   });
 
-  it('plan.update：sessionLevel 重挂尾部；同回合就地刷新；否则追加', () => {
+  it('tool.upsert：相同内容帧零开销跳过（保持 messages 数组与条目同引用）', () => {
+    let msgs = fold([], {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'noop-1',
+      toolName: 'task',
+      toolKind: 'task',
+      title: 'Explore',
+      status: 'in_progress',
+      locations: ['a.ts'],
+      content: {
+        taskPrompt: 'prompt',
+        subagent: { agentType: 'explore', stats: { totalTokens: 10, totalDurationMs: 20, totalToolUseCount: 1 } },
+        progress: {
+          line: 'working',
+          tail: ['l1'],
+          activity: { at: 100 },
+          transcript: [{ seq: 1, kind: 'text', text: 'hello', ts: 100 }],
+        },
+      },
+    }, ctx);
+    const repeat = fold(msgs, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'noop-1',
+      toolName: 'task',
+      toolKind: 'task',
+      title: 'Explore',
+      status: 'in_progress',
+      locations: ['a.ts'],
+      content: {
+        subagent: { agentType: 'explore', stats: { totalTokens: 10, totalDurationMs: 20, totalToolUseCount: 1 } },
+        progress: {
+          line: 'working',
+          tail: ['l1'],
+          activity: { at: 100 },
+          transcript: [{ seq: 1, kind: 'text', text: 'hello', ts: 100 }],
+        },
+      },
+    }, ctx);
+    expect(repeat).toBe(msgs);
+  });
+
+  it('plan.update：sessionLevel 已在尾原位刷新、非尾挂尾换新 id 不触发重排；同回合就地刷新；否则追加', () => {
     const entries: PlanEntry[] = [{ content: 'x', status: 'pending' }];
     let msgs = fold([], { type: 'plan.update', turnId: 1, entries, sessionLevel: true }, ctx);
     expect(msgs[0]).toMatchObject({ kind: 'plan', sessionLevel: true });
-    // 再来一条 sessionLevel 同 turnId → 重挂尾部（id 保持）
+    // 旧卡已在尾部：原位刷新保持 id，内容一致时直接返回同引用
     const id0 = msgs[0]!.id;
     msgs = [text('x', 9, '间隔'), ...msgs];
-    msgs = fold(msgs, { type: 'plan.update', turnId: 1, entries, sessionLevel: true }, ctx);
-    expect(msgs[msgs.length - 1]).toMatchObject({ kind: 'plan', id: id0 });
+    const sameTail = fold(msgs, { type: 'plan.update', turnId: 1, entries, sessionLevel: true }, ctx);
+    expect(sameTail).toBe(msgs);
+    const updatedTail = fold(msgs, { type: 'plan.update', turnId: 1, entries: [{ content: 'x2', status: 'in_progress' }], sessionLevel: true }, ctx);
+    expect(updatedTail[updatedTail.length - 1]).toMatchObject({ kind: 'plan', id: id0 });
+    expect(() => diffMessages(msgs, updatedTail)).not.toThrow();
+
+    // 旧卡不在尾部（后面已有后续消息/回合）：摘旧挂尾并换新 id，严禁触发 diffMessages 重排抛错
+    const withAfter = [...updatedTail, text('after', 10, '后续回合回复')];
+    const moved = fold(withAfter, { type: 'plan.update', turnId: 1, entries: [{ content: 'x3', status: 'completed' }], sessionLevel: true }, ctx);
+    const tailPlan = moved[moved.length - 1]!;
+    expect(tailPlan).toMatchObject({ kind: 'plan', turnId: 1, sessionLevel: true, createdAt: updatedTail[updatedTail.length - 1]!.createdAt });
+    expect(tailPlan.id).not.toBe(id0);
+    const ops = diffMessages(withAfter, moved);
+    expect(ops.map((o) => o.op)).toEqual(['remove', 'put']);
+    expect(applyOps(withAfter, ops)).toEqual(moved);
+
     // 非 sessionLevel：同回合就地刷新
     let m2 = fold([], { type: 'plan.update', turnId: 2, entries }, ctx);
     m2 = fold(m2, { type: 'plan.update', turnId: 2, entries: [{ content: 'y', status: 'completed' }] }, ctx);
@@ -1332,5 +1390,102 @@ describe('★ thinking.promote —— 引擎把「写给用户的正文」当思
     const seg = think('th1', 1, '这是答复', { messageId: 'm1' });
     const once = fold([seg], promote(1, '这是答复', 'm1'), ctx);
     expect(fold(once, promote(1, '这是答复', 'm1'), ctx)).toBe(once);
+  });
+
+  it('原卡多波次续跑（wave >= 2）：清旧波次 content.text 与 durationMs、保留转录且 wave 单调不倒退', () => {
+    const settledWave1 = fold(
+      [],
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'sub-w1',
+        toolKind: 'task',
+        toolName: 'invoke_subagent',
+        status: 'completed',
+        content: {
+          text: 'Wave 1 完整报告',
+          progress: {
+            line: 'wave1 done line',
+            activity: { at: 4200 },
+            transcript: [{ seq: 1, kind: 'text', text: 'Wave 1 转录正文', ts: 10 }],
+          },
+          subagent: { transcriptIds: ['child-1'], model: 'gemini-4-neon', modelSource: 'engine' },
+        },
+      },
+      { now: () => 5000, uuid },
+    );
+
+    // 若 Wave 2 重开帧未附带新 line / activity（甚至不带 progress 对象），也必须清掉 Wave 1 旧进度行与活动标签，同时保留转录
+    const reopenedNoProgress = fold(
+      settledWave1,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'sub-w1',
+        toolKind: 'task',
+        toolName: 'invoke_subagent',
+        status: 'in_progress',
+        content: {
+          background: true,
+          receipt: false,
+          subagent: { transcriptIds: ['child-1'], wave: 2 },
+        },
+      },
+      { now: () => 5500, uuid },
+    );
+    const noProgCard = reopenedNoProgress[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(noProgCard.content?.progress?.line).toBeUndefined();
+    expect(noProgCard.content?.progress?.activity).toBeUndefined();
+    expect(noProgCard.content?.progress?.transcript?.map((e) => e.seq)).toEqual([1]);
+
+    // 再试直接从 completed Wave 1 跳转到 wave=2 且 progress 只含新 transcript（不传 line/activity）的分支
+    const reopenedWave2 = fold(
+      settledWave1,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'sub-w1',
+        toolKind: 'task',
+        toolName: 'invoke_subagent',
+        status: 'in_progress',
+        content: {
+          background: true,
+          receipt: false,
+          progress: {
+            transcript: [{ seq: 2, kind: 'user', text: 'Wave 2 追问', ts: 6000 }],
+          },
+          subagent: { transcriptIds: ['child-1'], wave: 2 },
+        },
+      },
+      { now: () => 6000, uuid },
+    );
+    const wave2Card = reopenedWave2[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(wave2Card.status).toBe('in_progress');
+    expect('text' in (wave2Card.content ?? {})).toBe(false);
+    expect(wave2Card.content?.progress?.line).toBeUndefined();
+    expect(wave2Card.content?.progress?.activity).toBeUndefined();
+    expect(wave2Card.durationMs).toBeUndefined();
+    expect(wave2Card.content?.subagent?.wave).toBe(2);
+    expect(wave2Card.content?.progress?.transcript?.map((e) => e.seq)).toEqual([1, 2]);
+
+    // 迟到/漏传 wave 的中间进度帧不得把 wave=2 倒退回 1
+    const liveStep = fold(
+      reopenedWave2,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'sub-w1',
+        status: 'completed',
+        content: {
+          text: 'Wave 2 新报告',
+          subagent: { transcriptIds: ['child-1'] },
+        },
+      },
+      { now: () => 9000, uuid },
+    );
+    const settledWave2 = liveStep[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(settledWave2.content?.subagent?.wave).toBe(2);
+    expect(settledWave2.content?.text).toBe('Wave 2 新报告');
+    expect(settledWave2.durationMs).toBe(4000);
   });
 });

@@ -29,6 +29,8 @@ export interface SelectOption<T extends string = string> {
    *  `ModelList`（与对话内模型列表同源同形）。 */
   groupLabel?: string;
   disabled?: boolean;
+  /** 禁用态下保持正常透明度（仅禁点击而不整行发虚，如回合进行中查看其他账号额度）；默认 false。 */
+  keepOpacityWhenDisabled?: boolean;
   /** 进行中态：保持高亮与不降透明度，右侧以 BrandSpinner 替代勾选。 */
   pending?: boolean;
   /** 选项行右侧附加交互控件（如单槽刷新按钮，不与整行点击嵌套）。 */
@@ -317,8 +319,10 @@ function SelectSheetBody<T extends string = string>({
                           ? 'bg-accent-soft text-accent font-medium cursor-wait'
                           : selected
                             ? 'bg-accent-soft text-accent font-medium'
-                            : 'text-ink hover:bg-bg-hover active:bg-bg-hover active:scale-[0.99]'
-                      } ${opt.disabled && !isPending ? 'opacity-40 cursor-not-allowed' : ''}`}
+                            : opt.disabled
+                              ? 'text-ink'
+                              : 'text-ink hover:bg-bg-hover active:bg-bg-hover active:scale-[0.99]'
+                      } ${opt.disabled && !isPending ? `${opt.keepOpacityWhenDisabled ? '' : 'opacity-40 '}cursor-not-allowed` : ''}`}
                     >
                       <div className="min-w-0 flex-1">
                         {hasRichSublabel ? (

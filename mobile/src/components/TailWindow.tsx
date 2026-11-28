@@ -17,7 +17,7 @@
  * 窗口，展开那一下仍是一次性挂载上千条过程行（桌面端 WorkedRow 内层已包一层，
  * 手机端此前漏了这一步）。
  */
-import { useState } from 'react';
+import { useCallback, useState } from 'react';
 
 import { SUBAGENT_TRANSCRIPT_WINDOW, tailWindowStart } from '@shared/subagentTranscript';
 import { useT } from '../i18n';
@@ -31,10 +31,18 @@ export const TAIL_WINDOW_STEP = SUBAGENT_TRANSCRIPT_WINDOW;
 /** 尾部窗口状态：窗口起点（0 = 全量可见）+「再往前放一屏」的动作。
  *  起点算法在 `@shared/subagentTranscript` 的 `tailWindowStart`（双端唯一实现）——
  *  本模块只持有 anchor state，不再自己写 Math.max/Math.min 组合。 */
-export function useTailWindow(total: number, step: number = TAIL_WINDOW_STEP): { start: number; showEarlier: () => void } {
-  const [anchor, setAnchor] = useState<number | null>(null);
+export function useTailWindow(
+  total: number,
+  step: number = TAIL_WINDOW_STEP,
+  initialAnchor: number | null = null,
+): { start: number; showEarlier: () => void; revealIndex: (index: number) => void } {
+  const [anchor, setAnchor] = useState<number | null>(initialAnchor);
   const start = tailWindowStart(total, anchor, step);
-  return { start, showEarlier: () => setAnchor(Math.max(0, start - step)) };
+  const revealIndex = useCallback((index: number) => {
+    if (index < 0) return;
+    setAnchor((prev) => (prev == null || index < prev ? index : prev));
+  }, []);
+  return { start, showEarlier: () => setAnchor(Math.max(0, start - step)), revealIndex };
 }
 
 /** 「显示更早的 N 条」按钮（顶层与内层折叠段共用同一呈现与粒度）。没有更早的

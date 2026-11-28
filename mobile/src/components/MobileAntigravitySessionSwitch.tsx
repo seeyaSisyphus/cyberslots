@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshCw, Users } from 'lucide-react';
 
 import {
@@ -6,6 +6,7 @@ import {
   ANTIGRAVITY_TONE_TEXT_CLASS,
   antigravityAccountChannelBadge,
   antigravityAccountPoolSupported,
+  antigravityChannelBadgeWindows,
   antigravityChannelForModel,
   antigravityMultiAccountSupported,
   antigravityQuotaSummaryChannels,
@@ -261,8 +262,9 @@ export function MobileAntigravitySessionSwitch({
         ...(detail ? { sublabelContent: detail } : {}),
         selectedTag: opt.current ? t('antigravityAccountCurrent') : undefined,
         pending: isSwitchingTarget,
-        // 当前绑定槽保持满透明度高亮，运行中或切号在途时仅禁选其他切号目标，仍可查看与刷新额度
+        // 当前绑定槽保持高亮，运行中或切号在途时仅禁选其他切号目标，仍可保持清晰对比度查看与刷新额度
         disabled: !opt.current && (!opt.selectable || busy || switching),
+        keepOpacityWhenDisabled: opt.selectable,
         ...(canRefreshSlot
           ? {
               trailing: (
@@ -385,8 +387,13 @@ export function MobileAntigravitySessionSwitch({
               {badge && (
                 <>
                   <span className="text-ink-faint/60">·</span>
-                  <span data-account-pill-quota className={ANTIGRAVITY_TONE_TEXT_CLASS[badge.tone]}>
-                    {badge.percent}%
+                  <span data-account-pill-quota>
+                    {antigravityChannelBadgeWindows(badge).map((win, idx) => (
+                      <Fragment key={win.window}>
+                        {idx > 0 && <span className="text-ink-faint/60">/</span>}
+                        <span className={ANTIGRAVITY_TONE_TEXT_CLASS[win.tone]}>{win.percent}%</span>
+                      </Fragment>
+                    ))}
                   </span>
                 </>
               )}
