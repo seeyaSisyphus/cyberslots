@@ -13,7 +13,7 @@ import {
   type ToolCallStatus,
 } from '@shared/types';
 import { canResumeXAgentTask, isXAgentActiveStatus } from '@shared/xagentStateMachine';
-import type { XAgentTaskPublicView, XAgentTaskRecord, XAgentTaskStatus } from '@shared/xagent';
+import type { XAgentLiveProgress, XAgentTaskPublicView, XAgentTaskRecord, XAgentTaskStatus } from '@shared/xagent';
 
 export function xagentToolCallId(taskId: string): string {
   return `xagent:${taskId}`;
@@ -185,8 +185,13 @@ export function buildXAgentToolTerminalEvent(
   };
 }
 
-export function toPublicTaskView(task: XAgentTaskRecord, now = Date.now()): XAgentTaskPublicView {
+export function toPublicTaskView(
+  task: XAgentTaskRecord,
+  now = Date.now(),
+  liveProgress?: XAgentLiveProgress,
+): XAgentTaskPublicView {
   const endTs = task.endedAt ?? now;
+  const activeLiveProgress = liveProgress && isXAgentActiveStatus(task.status) ? liveProgress : undefined;
   return {
     taskId: task.id,
     parentSessionId: task.parentSessionId,
@@ -222,6 +227,7 @@ export function toPublicTaskView(task: XAgentTaskRecord, now = Date.now()): XAge
     ...(task.retaskedFromTaskId ? { retaskedFromTaskId: task.retaskedFromTaskId } : {}),
     ...(task.supersededByTaskId ? { supersededByTaskId: task.supersededByTaskId } : {}),
     ...(task.retaskMode ? { retaskMode: task.retaskMode } : {}),
+    ...(activeLiveProgress ? { liveProgress: activeLiveProgress } : {}),
   };
 }
 

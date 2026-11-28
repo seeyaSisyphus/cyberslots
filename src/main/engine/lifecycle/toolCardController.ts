@@ -160,6 +160,11 @@ export class ToolCardController {
       return this.maybeEmit(buildToolCard(plain, mergedOpts), opts?.emit);
     }
     const existing = this.registry.get(frame.toolCallId);
+    const waveAdvanced =
+      (plain.content?.subagent?.wave ?? 1) > (existing?.content?.subagent?.wave ?? 1);
+    if (waveAdvanced) {
+      this.settled?.delete(frame.toolCallId);
+    }
     const state = this.registry.upsert(
       frame.toolCallId,
       existing?.turnId ?? frame.turnId,
@@ -213,14 +218,23 @@ export class ToolCardController {
       return this.maybeEmit(buildToolCard(targetFrame, mergedOpts), opts?.emit);
     }
 
+    const before = existing.content;
+    const waveAdvanced =
+      (plain.content?.subagent?.wave ?? 1) > (before?.subagent?.wave ?? 1);
+    if (waveAdvanced) {
+      this.settled?.delete(frame.toolCallId);
+    }
     if (effectiveMode === 'snapshot') {
-      const before = existing.content;
       const state = this.registry.settle(
         frame.toolCallId,
         existing.turnId,
         patchFromFrame(plain),
       );
-      const lostKeys = lostToolContentKeys(before, state.content);
+      const rawLostKeys = lostToolContentKeys(before, state.content);
+      const lostKeys =
+        waveAdvanced && plain.content?.text === undefined
+          ? rawLostKeys.filter((k) => k !== 'text')
+          : rawLostKeys;
       if (lostKeys.length > 0) {
         this.onLostContent?.({ toolCallId: frame.toolCallId, lostKeys });
       }
@@ -230,13 +244,16 @@ export class ToolCardController {
       );
     }
 
-    const before = existing.content;
     const state = this.registry.settle(
       frame.toolCallId,
       existing.turnId,
       patchFromFrame(plain),
     );
-    const lostKeys = lostToolContentKeys(before, state.content);
+    const rawLostKeys = lostToolContentKeys(before, state.content);
+    const lostKeys =
+      waveAdvanced && plain.content?.text === undefined
+        ? rawLostKeys.filter((k) => k !== 'text')
+        : rawLostKeys;
     let content = frame.content;
     if (lostKeys.length > 0 && before !== undefined) {
       this.onLostContent?.({ toolCallId: frame.toolCallId, lostKeys });

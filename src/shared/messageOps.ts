@@ -21,6 +21,9 @@
  */
 
 import type { UnifiedMessage } from './types';
+import { applyToolCallPatch, diffToolCall, type ToolCallPatch } from './messageToolPatch';
+
+export type { ToolCallPatch, ToolProgressPatch, ToolTranscriptAppend } from './messageToolPatch';
 
 /**
  * 一条消息列表变更操作。
@@ -29,14 +32,100 @@ import type { UnifiedMessage } from './types';
  *    id 已存在 = 原位替换（afterId 无意义，diff 侧恒置 null）。
  *  - appendText：纯文本/思考段的后缀增长（流式热路径）——只带增量文本，
  *    避免长正文流式期每个 delta 都携带整段全文（journal 与 IPC 双重重量）。
+ *  - patchTool：子代理/任务型工具卡的原位增量补丁（仅带变更字段与 transcript/tail 增量），
+ *    避免 500KB+ 活跃子代理卡每次 progress 刷新重写整卡。
  *  - truncate：删除 afterId 之后的全部（afterId='' 空串哨兵 = 清空整表）。
  *  - remove：删除指定 id 一条。
  */
 export type MessageOp =
   | { op: 'put'; id: string; afterId: string | null; msg: UnifiedMessage }
   | { op: 'appendText'; id: string; text: string }
+  | { op: 'patchTool'; id: string; patch: ToolCallPatch }
   | { op: 'truncate'; afterId: string }
   | { op: 'remove'; id: string };
+
+const FAST_DIFF_MAX_MUTATIONS = 8;
+
+function diffChangedMessage(old: UnifiedMessage, msg: UnifiedMessage): MessageOp {
+  // 纯文本后缀增长（流式 delta 折叠的形态就是 `{...last, text: last.text + d}`，
+  // 其余字段引用全等）→ 降级为 appendText 增量 op，防长正文流式期 O(n²) 放大。
+  const appended = pureTextAppend(old, msg);
+  if (appended !== undefined) return { op: 'appendText', id: msg.id, text: appended };
+  // 子代理/任务型工具卡原位更新 → 降级为 patchTool 增量 op，避免百 KB 级卡反复整卡落盘与过 IPC。
+  const toolPatch = diffToolCall(old, msg);
+  if (toolPatch !== undefined) return { op: 'patchTool', id: msg.id, patch: toolPatch };
+  return { op: 'put', id: msg.id, afterId: null, msg };
+}
+
+/** 快路径：覆盖 99% 热路径（原位改少数条 / 尾部追加少数条 / 尾部截断），
+ *  零 Map/Set 分配，将 13k+ 长会话单次 diff 从 ~6ms 压到 <0.05ms；不命中回落通用算法。 */
+function tryFastDiff(prev: UnifiedMessage[], next: UnifiedMessage[]): MessageOp[] | undefined {
+  const prevLen = prev.length;
+  const nextLen = next.length;
+
+  // 1) 同长度：仅少量原位替换（id 一一对应，不可能重排或删除）。
+  if (prevLen === nextLen) {
+    const changed: number[] = [];
+    for (let i = 0; i < prevLen; i++) {
+      const o = prev[i]!;
+      const n = next[i]!;
+      if (o === n) continue;
+      if (o.id !== n.id || changed.length >= FAST_DIFF_MAX_MUTATIONS) return undefined;
+      changed.push(i);
+    }
+    if (changed.length === 0) return [];
+    const ops: MessageOp[] = [];
+    for (const i of changed) ops.push(diffChangedMessage(prev[i]!, next[i]!));
+    return ops;
+  }
+
+  // 2) 尾部追加少量新消息（允许前缀少量原位修改，如 endStreaming）。
+  const addedCount = nextLen - prevLen;
+  if (addedCount > 0 && addedCount <= FAST_DIFF_MAX_MUTATIONS) {
+    const changed: number[] = [];
+    for (let i = 0; i < prevLen; i++) {
+      const o = prev[i]!;
+      const n = next[i]!;
+      if (o === n) continue;
+      if (o.id !== n.id || changed.length >= FAST_DIFF_MAX_MUTATIONS) return undefined;
+      changed.push(i);
+    }
+    // 核验新增 id 不与 prev 中任何 id 冲突（否则可能是重排或重复 id，交通用算法判定）。
+    if (addedCount === 1) {
+      const newId = next[prevLen]!.id;
+      for (let i = 0; i < prevLen; i++) {
+        if (prev[i]!.id === newId) return undefined;
+      }
+    } else {
+      const addedIds = new Set<string>();
+      for (let i = prevLen; i < nextLen; i++) {
+        const id = next[i]!.id;
+        if (addedIds.has(id)) return undefined;
+        addedIds.add(id);
+      }
+      for (let i = 0; i < prevLen; i++) {
+        if (addedIds.has(prev[i]!.id)) return undefined;
+      }
+    }
+    const ops: MessageOp[] = [];
+    for (const i of changed) ops.push(diffChangedMessage(prev[i]!, next[i]!));
+    for (let i = prevLen; i < nextLen; i++) {
+      const msg = next[i]!;
+      ops.push({ op: 'put', id: msg.id, afterId: i > 0 ? next[i - 1]!.id : null, msg });
+    }
+    return ops;
+  }
+
+  // 3) 纯尾部截断（保留前缀逐引用相同）。
+  if (nextLen < prevLen) {
+    for (let i = 0; i < nextLen; i++) {
+      if (prev[i] !== next[i]) return undefined;
+    }
+    return [{ op: 'truncate', afterId: nextLen > 0 ? next[nextLen - 1]!.id : '' }];
+  }
+
+  return undefined;
+}
 
 /**
  * 由 prev → next 推导增量 ops。消息对象按**引用**比较判断内容是否变化
@@ -51,6 +140,8 @@ export type MessageOp =
  */
 export function diffMessages(prev: UnifiedMessage[], next: UnifiedMessage[]): MessageOp[] {
   if (prev === next) return [];
+  const fast = tryFastDiff(prev, next);
+  if (fast !== undefined) return fast;
 
   const prevById = new Map<string, UnifiedMessage>();
   const prevIndex = new Map<string, number>();
@@ -106,11 +197,7 @@ export function diffMessages(prev: UnifiedMessage[], next: UnifiedMessage[]): Me
     if (old === undefined) {
       ops.push({ op: 'put', id: msg.id, afterId: i > 0 ? next[i - 1]!.id : null, msg });
     } else if (old !== msg) {
-      // 纯文本后缀增长（流式 delta 折叠的形态就是 `{...last, text: last.text + d}`，
-      // 其余字段引用全等）→ 降级为 appendText 增量 op，防长正文流式期 O(n²) 放大。
-      const appended = pureTextAppend(old, msg);
-      if (appended !== undefined) ops.push({ op: 'appendText', id: msg.id, text: appended });
-      else ops.push({ op: 'put', id: msg.id, afterId: null, msg });
+      ops.push(diffChangedMessage(old, msg));
     }
     // 引用相同 = 未动，跳过。
   }
@@ -146,12 +233,20 @@ function pureTextAppend(old: UnifiedMessage, next: UnifiedMessage): string | und
  * put 的 msg 按原样引用复用（绝不深拷贝 —— 引用相等是 diffMessages 的
  * 「未变化」判据，拷贝会让下一次 diff 把所有消息误判为全量替换）。
  */
+/** 从尾部倒扫按 id 定位（流式增量/活跃工具卡集中在尾部，长会话由 O(N) 降至 O(1)）。 */
+function findLastIndexById(arr: readonly UnifiedMessage[], id: string): number {
+  for (let i = arr.length - 1; i >= 0; i--) {
+    if (arr[i]!.id === id) return i;
+  }
+  return -1;
+}
+
 export function applyOps(messages: UnifiedMessage[], ops: MessageOp[]): UnifiedMessage[] {
   const arr = messages.slice();
   for (const op of ops) {
     switch (op.op) {
       case 'put': {
-        const idx = arr.findIndex((m) => m.id === op.id);
+        const idx = findLastIndexById(arr, op.id);
         if (idx >= 0) {
           // 原位替换：位置不变，锚点按契约忽略。
           arr[idx] = op.msg;
@@ -161,13 +256,13 @@ export function applyOps(messages: UnifiedMessage[], ops: MessageOp[]): UnifiedM
           arr.unshift(op.msg);
           continue;
         }
-        const anchor = arr.findIndex((m) => m.id === op.afterId);
+        const anchor = findLastIndexById(arr, op.afterId);
         if (anchor < 0) throw new Error(`applyOps: put anchor "${op.afterId}" not found`);
         arr.splice(anchor + 1, 0, op.msg);
         continue;
       }
       case 'appendText': {
-        const idx = arr.findIndex((m) => m.id === op.id);
+        const idx = findLastIndexById(arr, op.id);
         if (idx < 0) throw new Error(`applyOps: appendText target "${op.id}" not found`);
         const m = arr[idx]!;
         if (m.kind !== 'text' && m.kind !== 'thinking') {
@@ -176,18 +271,28 @@ export function applyOps(messages: UnifiedMessage[], ops: MessageOp[]): UnifiedM
         arr[idx] = { ...m, text: m.text + op.text };
         continue;
       }
+      case 'patchTool': {
+        const idx = findLastIndexById(arr, op.id);
+        if (idx < 0) throw new Error(`applyOps: patchTool target "${op.id}" not found`);
+        const m = arr[idx]!;
+        if (m.kind !== 'tool_call') {
+          throw new Error(`applyOps: patchTool target "${op.id}" is ${m.kind}, not tool_call`);
+        }
+        arr[idx] = applyToolCallPatch(m, op.patch, true);
+        continue;
+      }
       case 'truncate': {
         if (op.afterId === '') {
           arr.length = 0;
           continue;
         }
-        const idx = arr.findIndex((m) => m.id === op.afterId);
+        const idx = findLastIndexById(arr, op.afterId);
         if (idx < 0) throw new Error(`applyOps: truncate anchor "${op.afterId}" not found`);
         arr.length = idx + 1;
         continue;
       }
       case 'remove': {
-        const idx = arr.findIndex((m) => m.id === op.id);
+        const idx = findLastIndexById(arr, op.id);
         if (idx < 0) throw new Error(`applyOps: remove target "${op.id}" not found`);
         arr.splice(idx, 1);
         continue;
@@ -213,7 +318,7 @@ export function applyOpsTolerant(
   for (const op of ops) {
     switch (op.op) {
       case 'put': {
-        const idx = arr.findIndex((m) => m.id === op.id);
+        const idx = findLastIndexById(arr, op.id);
         if (idx >= 0) {
           arr[idx] = op.msg;
           continue;
@@ -223,7 +328,7 @@ export function applyOpsTolerant(
           if (arr.length === 0 || onMissingAnchor?.(op) === 'append') arr.push(op.msg);
           continue;
         }
-        const anchor = arr.findIndex((m) => m.id === op.afterId);
+        const anchor = findLastIndexById(arr, op.afterId);
         if (anchor < 0) {
           if (onMissingAnchor?.(op) === 'append') arr.push(op.msg);
           continue;
@@ -232,11 +337,19 @@ export function applyOpsTolerant(
         continue;
       }
       case 'appendText': {
-        const idx = arr.findIndex((m) => m.id === op.id);
+        const idx = findLastIndexById(arr, op.id);
         if (idx < 0) continue;
         const m = arr[idx]!;
         if (m.kind !== 'text' && m.kind !== 'thinking') continue;
         arr[idx] = { ...m, text: m.text + op.text };
+        continue;
+      }
+      case 'patchTool': {
+        const idx = findLastIndexById(arr, op.id);
+        if (idx < 0) continue;
+        const m = arr[idx]!;
+        if (m.kind !== 'tool_call') continue;
+        arr[idx] = applyToolCallPatch(m, op.patch, false);
         continue;
       }
       case 'truncate': {
@@ -244,12 +357,12 @@ export function applyOpsTolerant(
           arr = [];
           continue;
         }
-        const idx = arr.findIndex((m) => m.id === op.afterId);
+        const idx = findLastIndexById(arr, op.afterId);
         if (idx >= 0) arr.length = idx + 1;
         continue;
       }
       case 'remove': {
-        const idx = arr.findIndex((m) => m.id === op.id);
+        const idx = findLastIndexById(arr, op.id);
         if (idx >= 0) arr.splice(idx, 1);
         continue;
       }

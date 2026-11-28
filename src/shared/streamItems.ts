@@ -58,6 +58,26 @@ export function streamItemKey<T extends StreamMsg>(it: StreamItemOf<T>): string 
   return it.type === 'tools' ? it.id : it.msg.id;
 }
 
+/** 单条流项包含的全部消息 id（供工具组/搜索/rail 定位；工具组只挂首条 id 会漏点）。 */
+export function streamItemIds<T extends StreamMsg>(it: StreamItemOf<T>): string[] {
+  return it.type === 'msg' ? [it.msg.id] : it.entries.map((e) => e.id);
+}
+
+/** 渲染项包含的全部消息 id：外层任务 Worked for 是递归嵌套，必须逐层展开。 */
+export function renderItemIds<T extends StreamMsg>(it: RenderItemOf<T>): string[] {
+  if (it.type === 'worked') return it.items.flatMap((x) => renderItemIds(x));
+  return streamItemIds(it);
+}
+
+/** 在 Worked for 子项列表中查找包含目标消息 id 的直接子项下标（未命中返回 -1）。 */
+export function findWorkedTargetIndex<T extends StreamMsg>(
+  items: ReadonlyArray<RenderItemOf<T>>,
+  messageId: string | null | undefined,
+): number {
+  if (!messageId) return -1;
+  return items.findIndex((it) => renderItemIds(it).includes(messageId));
+}
+
 /** 两个流项是否可视为同一渲染结果（**按身份比较**，不按内容比较）。
  *
  *  身份语义的真源是 @shared/turnFold：`buildStream` 直接复用原消息对象、

@@ -17,6 +17,7 @@ import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import {
   decodeKapSubagentCancelFrame,
   decodeKapSubagentSpawnFrame,
+  decodeKapSubagentStatsPatchFrame,
   decodeKapSubagentTerminalFrame,
 } from './kimiWireDecoder';
 import {
@@ -36,11 +37,15 @@ import {
 import { decideSubagentPlacement } from './kapSubagentPolicy';
 import {
   KapSubagentHistory,
+  type KapSubagentHistoryView,
   pushSubagentNotice,
   pushSubagentProgress,
   pushSubagentText,
   pushSubagentUsage,
 } from './kapSubagentHistory';
+import { kapRecord } from './dialect/wireParse';
+import { numOf } from './kapTranscriptHelpers';
+import { normalizeStepUsage, sumUsage } from './kapTranscriptHelpers';
 import { displaySummary, mapTodoEntries, type KapToolView } from './kapToolView';
 import type { KapTranscriptIngress, TranscriptTask } from './kapTranscriptIngress';
 import { TOWER_WORKER_PROFILE, TowerBackground } from './towerBackground';
@@ -61,7 +66,48 @@ export interface SubagentView {
   cancelled?: boolean;
   usageSteps?: number;
   usageTakenByTask?: boolean;
+  stepTokensTotal?: number;
+  toolCallIds?: Set<string>;
+  anonymousToolCalls?: number;
+  historySettled?: boolean;
+  historyIncomplete?: boolean;
+  recordToolCall?: (toolCallId: string | undefined, toolName: string) => void;
   stream: SubagentStream;
+}
+
+function hasNumericUsageFields(value: unknown): boolean {
+  const raw = kapRecord(value);
+  if (!raw) return false;
+  return (
+    numOf(raw.inputOther ?? raw.input_other) !== undefined ||
+    numOf(raw.inputCacheRead ?? raw.input_cache_read) !== undefined ||
+    numOf(raw.inputCacheCreation ?? raw.input_cache_creation) !== undefined ||
+    numOf(raw.output) !== undefined
+  );
+}
+
+function buildKapSubagentStats(
+  view: Pick<SubagentView, 'stepTokensTotal' | 'toolCallIds' | 'anonymousToolCalls' | 'historySettled' | 'historyIncomplete'>,
+  terminalUsage?: Json,
+): { totalTokens?: number; totalToolUseCount?: number } | undefined {
+  const termNorm = hasNumericUsageFields(terminalUsage) ? normalizeStepUsage(terminalUsage) : undefined;
+  const termTokens = termNorm ? sumUsage(termNorm) : undefined;
+  // Terminal usage in KAP is cumulative; never add it on top of prior step sums.
+  const totalTokens =
+    view.stepTokensTotal !== undefined || termTokens !== undefined
+      ? Math.max(view.stepTokensTotal ?? 0, termTokens ?? 0)
+      : undefined;
+  const toolCount = (view.toolCallIds?.size ?? 0) + (view.anonymousToolCalls ?? 0);
+  // Only emit totalToolUseCount after history seeding settles cleanly; prevents false "0 tools" when fast child completes before REST seed resolves.
+  const totalToolUseCount =
+    view.historySettled !== false && !view.historyIncomplete && (toolCount > 0 || totalTokens !== undefined)
+      ? toolCount
+      : undefined;
+  if (totalTokens === undefined && totalToolUseCount === undefined) return undefined;
+  return {
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(totalToolUseCount !== undefined ? { totalToolUseCount } : {}),
+  };
 }
 
 export interface KapSubagentEventsHost {
@@ -102,6 +148,7 @@ export class KapSubagentEvents {
   readonly terminalTaskTombstones = new Set<string>();
   readonly turnBindings = new Map<string, number>();
 
+  private readonly settledHistoryViews = new Map<string, { view: SubagentView; terminalUsage?: Json }>();
   private readonly subagentHistory: KapSubagentHistory;
 
   constructor(private readonly host: KapSubagentEventsHost) {
@@ -144,13 +191,51 @@ export class KapSubagentEvents {
       cancel: (agentId) => this.onSubagentLifecycle('subagent.cancelled', { subagentId: agentId }),
     });
     this.subagentHistory = new KapSubagentHistory({
-      getView: (agentId) => this.subagents.get(agentId),
+      getView: (agentId) => {
+        const live = this.subagents.get(agentId);
+        if (live && !live.cancelled) return live;
+        return this.settledHistoryViews.get(agentId)?.view;
+      },
       api: (method, path) => this.host.api(method, path),
       pushNotice: (view, text, level) => view.stream.pushNotice(text, level),
-      markHistoryReady: (agentId) => this.host.markSubagentHistoryReady(agentId),
+      markHistoryReady: (agentId, context) => this.onSubagentHistorySeedDone(agentId, context),
       audit: (kind, summary) => this.host.audit(kind, summary),
       sessionId: () => this.host.getSessionId(),
+      generation: () => this.host.getWireGen(),
     });
+  }
+
+  private onSubagentHistorySeedDone(
+    agentId: string,
+    context?: { view: KapSubagentHistoryView; generation?: number },
+  ): void {
+    if (this.host.isDisposed() || this.host.isTerminated()) return;
+    if (context?.generation !== undefined && context.generation !== this.host.getWireGen()) return;
+    const live = this.subagents.get(agentId);
+    const liveMatches = live !== undefined && !live.cancelled && (!context?.view || live === context.view);
+    const pending = this.settledHistoryViews.get(agentId);
+    const pendingMatches = pending !== undefined && (!context?.view || pending.view === context.view);
+    if (context && !liveMatches && !pendingMatches) return;
+    if (liveMatches && live) live.historySettled = true;
+    if (pendingMatches && pending) {
+      this.settledHistoryViews.delete(agentId);
+      pending.view.historySettled = true;
+    }
+    this.host.markSubagentHistoryReady(agentId);
+    if (!pendingMatches || !pending || pending.view.historyIncomplete) return;
+    const stats = buildKapSubagentStats(pending.view, pending.terminalUsage);
+    if (!stats || stats.totalToolUseCount === undefined) return;
+    const patchFrame = decodeKapSubagentStatsPatchFrame({
+      turnId: pending.view.turnId ?? this.host.getCurrentTurn(),
+      toolCallId: pending.view.toolCallId,
+      subagent: {
+        transcriptIds: [agentId],
+        ...(pending.view.model === undefined ? {} : { model: pending.view.model }),
+        ...(pending.view.agentType === undefined ? {} : { agentType: pending.view.agentType }),
+        stats,
+      },
+    });
+    if (patchFrame) this.host.emitFrame(patchFrame);
   }
 
   onTaskFrame(msg: Json): void {
@@ -305,11 +390,21 @@ export class KapSubagentEvents {
         turnId,
         ...(p.model == null ? {} : { model: String(p.model) }),
         ...(rawName === TOWER_WORKER_PROFILE ? { agentType: rawName } : {}),
+        recordToolCall: (tcId, tcName) => {
+          if (tcName === 'TodoList') return;
+          if (tcId) {
+            view.toolCallIds ??= new Set();
+            view.toolCallIds.add(tcId);
+          } else {
+            view.anonymousToolCalls = (view.anonymousToolCalls ?? 0) + 1;
+          }
+        },
         stream: new SubagentStream({
           emit: (frame) => this.emitSubagentProgress(toolCallId, frame),
         }),
       };
       if (spawnAccepted) {
+        view.historySettled = false;
         this.subagents.set(id, view);
         void this.subagentHistory.seed(id).catch(() => undefined);
       } else {
@@ -368,11 +463,14 @@ export class KapSubagentEvents {
       return;
     }
     view.stream.close();
+    const usage = p.usage as Json | undefined;
+    if (view.historySettled === false) {
+      this.settledHistoryViews.set(id, { view, terminalUsage: usage });
+    }
     this.subagents.delete(id);
     this.towerBackground.settleMember(id);
     const terminal: ToolCallStatus =
       type === 'subagent.completed' ? 'completed' : type === 'subagent.failed' ? 'failed' : 'canceled';
-    const usage = p.usage as Json | undefined;
     if (!(view.usageSteps ?? 0) && !view.usageTakenByTask) {
       this.host.addStepUsage(usage, { model: view.model }, view.turnId ?? turnId);
       if (usage) view.usageTakenByTask = true;
@@ -383,10 +481,12 @@ export class KapSubagentEvents {
         : type === 'subagent.failed'
           ? String(p.error ?? '')
           : '';
+    const stats = buildKapSubagentStats(view, usage);
     const settledSubagent = {
       transcriptIds: [id],
       ...(view.model === undefined ? {} : { model: view.model }),
       ...(view.agentType === undefined ? {} : { agentType: view.agentType }),
+      ...(stats === undefined ? {} : { stats }),
     };
     this.cardKernel.submit({
       kind: 'subagent.signal',
@@ -398,6 +498,7 @@ export class KapSubagentEvents {
       summary: summaryText || undefined,
       isBackground: false,
       receipt: false,
+      ...(stats === undefined ? {} : { stats }),
       immediate: true,
       emitFrame: false,
     });
@@ -442,6 +543,7 @@ export class KapSubagentEvents {
       if (summary) view.stream.setLine(`⚙ ${summary}`, { force: true });
       view.stream.clearLineSource();
       const toolCallId = p.toolCallId == null ? undefined : String(p.toolCallId);
+      view.recordToolCall?.(toolCallId || undefined, rawName ?? '');
       const input = p.args == null ? '' : JSON.stringify(p.args);
       const toolKind = this.host.displayView(p.display as Json | undefined).toolKind ?? 'other';
       const patch = {
@@ -465,15 +567,22 @@ export class KapSubagentEvents {
       return;
     }
     if (type === 'tool.result') {
+      const toolCallId = p.toolCallId == null ? undefined : String(p.toolCallId);
+      const toolName = p.name == null ? '' : String(p.name);
+      if (toolCallId || toolName) view.recordToolCall?.(toolCallId || undefined, toolName);
       view.stream.pushToolResult({
-        text: String(p.name ?? ''),
+        text: toolName,
         output: String(p.output ?? ''),
-        toolCallId: p.toolCallId == null ? undefined : String(p.toolCallId),
+        toolCallId,
         ok: p.isError !== true,
       });
       return;
     }
     if (type === 'turn.step.completed') {
+      const stepUsage = hasNumericUsageFields(p.usage) ? normalizeStepUsage(p.usage) : undefined;
+      if (stepUsage) {
+        view.stepTokensTotal = (view.stepTokensTotal ?? 0) + sumUsage(stepUsage);
+      }
       pushSubagentUsage(view, p, (usage, calls) =>
         this.host.addStepUsage(usage, { calls, model: view.model }, view.turnId),
       );
@@ -494,6 +603,7 @@ export class KapSubagentEvents {
   }
 
   cancelOpenSubagentCards(): void {
+    this.settledHistoryViews.clear();
     const cancelText = L('结果未送达（事件流已断开，不再跟踪）', 'Result not delivered (event stream lost; tracking stopped)');
     this.cardKernel.submit({
       kind: 'subagent.control',
@@ -506,6 +616,7 @@ export class KapSubagentEvents {
       if (view.cancelled) continue;
       view.cancelled = true;
       view.stream.close();
+      const stats = buildKapSubagentStats(view);
       const cancelFrame = decodeKapSubagentCancelFrame({
         turnId: view.turnId ?? this.host.getTurnId(),
         toolCallId: view.toolCallId,
@@ -514,6 +625,7 @@ export class KapSubagentEvents {
           transcriptIds: [id],
           ...(view.model === undefined ? {} : { model: view.model }),
           ...(view.agentType === undefined ? {} : { agentType: view.agentType }),
+          ...(stats === undefined ? {} : { stats }),
         },
       });
       if (cancelFrame) this.host.emitFrame(cancelFrame);
@@ -601,6 +713,7 @@ export class KapSubagentEvents {
   }
 
   terminateCleanup(): void {
+    this.settledHistoryViews.clear();
     this.cancelOpenSubagentCards();
     this.subagents.clear();
     this.agentToolCalls.clear();
@@ -616,6 +729,7 @@ export class KapSubagentEvents {
   }
 
   disposeCleanup(): void {
+    this.settledHistoryViews.clear();
     this.bg.suspendPendingTtl();
     this.cardKernel.submit({ kind: 'subagent.control', op: 'reset' });
     this.cancelSubagentCoalescers();

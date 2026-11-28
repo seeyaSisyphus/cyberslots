@@ -73,6 +73,7 @@ export interface XAgentServiceDeps {
   notify?: XAgentNotifyPort;
   approvalTimeoutMs?: number;
   returnDebounceMs?: number;
+  maxAutoReturnsPerRound?: number;
   settleOverrides?: ChildRunnerSettleOverrides;
 }
 
@@ -114,6 +115,7 @@ export class XAgentService {
   private readonly returns: ReturnScheduler;
   private readonly waiters = new Set<PendingWaiter>();
   private readonly inFlightDispatchSpawns = new Map<string, Promise<McpToolResult>>();
+  private readonly cancelReturnOwners = new Map<string, number>();
   private peakConcurrency = 0;
   private cachedEnginesHint = '';
   private readonly terminalUsageSnapshots = new Map<string, { capturedAt: number; taskUpdatedAt: number; snapshot?: XAgentSessionUsageSnapshot }>();
@@ -131,6 +133,8 @@ export class XAgentService {
       deps.settings,
       deps.notify,
       deps.returnDebounceMs,
+      deps.maxAutoReturnsPerRound,
+      (task) => this.projectTask(task),
     );
     this.runner = new ChildRunner(deps.sessions, deps.store, this.approvals, {
       onTaskChanged: (taskId) => this.emitTaskChanged(taskId),
@@ -265,7 +269,7 @@ export class XAgentService {
       },
       {
         name: 'agent_wait',
-        description: 'Wait for tasks; waited terminal tasks are delivered.',
+        description: 'Wait; timedOut=wait only, check liveProgress.',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
@@ -279,7 +283,7 @@ export class XAgentService {
       },
       {
         name: 'agent_send',
-        description: 'Message an active task.',
+        description: 'Message/steer; skip while thinking/writing.',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
@@ -320,7 +324,7 @@ export class XAgentService {
       },
       {
         name: 'agent_cancel',
-        description: 'Cancel an active task.',
+        description: 'Cancel task (avoid if active).',
         inputSchema: {
           type: 'object',
           additionalProperties: false,
@@ -368,14 +372,20 @@ export class XAgentService {
       case 'agent_retask':
         return this.handleRetask(parentSessionId, args);
       case 'agent_cancel':
-        return this.handleCancel(parentSessionId, args);
+        return this.handleCancel(parentSessionId, args, meta);
       case 'agent_status':
         return this.handleStatus(parentSessionId, args);
     }
   }
 
+  private projectTask(task: XAgentTaskRecord, now = Date.now()): XAgentTaskPublicView {
+    const liveProgress = this.runner?.getLiveProgress(task.id, task.status, now);
+    return toPublicTaskView(task, now, liveProgress);
+  }
+
   listTasksForParent(parentSessionId: string): XAgentTaskPublicView[] {
-    return this.deps.store.listByParent(parentSessionId).map((t) => toPublicTaskView(t));
+    const now = Date.now();
+    return this.deps.store.listByParent(parentSessionId).map((t) => this.projectTask(t, now));
   }
 
   /** 仅供 SessionManager 用量归并注册：XAgent 以任务快照为准，禁止会话级累计覆盖多代任务。 */
@@ -408,14 +418,28 @@ export class XAgentService {
     return this.returns.hasPendingAutoReturn(parentSessionId);
   }
 
-  /** 按宿主聚合 XAgent 任务的排序冒泡信号（活跃时间戳 + 是否仍有在途任务）。 */
+  countPendingAskReturns(parentSessionId: string): number {
+    return this.returns.countPendingManualReturns(parentSessionId);
+  }
+
+  /** 按宿主聚合 XAgent 任务的排序冒泡信号（活跃时间戳 + 是否仍有在途任务 + 需手动确认回传标记）。 */
   listParentSignals(): Record<string, XAgentParentSignal> {
-    return summarizeXAgentParentSignals(this.deps.store.listAll());
+    const base = summarizeXAgentParentSignals(this.deps.store.listAll());
+    for (const [parentId, sig] of Object.entries(base)) {
+      if (this.returns.countPendingManualReturns(parentId) > 0) {
+        base[parentId] = { ...sig, askReturnPending: true };
+      }
+    }
+    return base;
   }
 
   /** 单个宿主的 XAgent 排序冒泡信号。 */
   getParentSignal(parentSessionId: string): XAgentParentSignal | undefined {
-    return summarizeXAgentParentSignal(this.deps.store.listByParent(parentSessionId));
+    const sig = summarizeXAgentParentSignal(this.deps.store.listByParent(parentSessionId));
+    if (!sig) return undefined;
+    return this.returns.countPendingManualReturns(parentSessionId) > 0
+      ? { ...sig, askReturnPending: true }
+      : sig;
   }
 
   /** 为主进程家族时间戳排序提供虚拟后代节点（保留至终态 14 天账本，释子后仍不丢冒泡）。 */
@@ -576,6 +600,10 @@ export class XAgentService {
 
   onParentTurnEnded(parentSessionId: string): void {
     this.returns.onParentTurnIdle(parentSessionId);
+  }
+
+  onParentSessionArchived(parentSessionId: string): void {
+    this.returns.clearParent(parentSessionId, 'parent_archived');
   }
 
   async dispatchPendingReturn(parentSessionId: string): Promise<{ dispatched: boolean; count: number; reason?: string }> {
@@ -838,12 +866,12 @@ export class XAgentService {
       targets = parentTasks.filter((t) => isXAgentActiveStatus(t.status));
       if (targets.length === 0) {
         const recentTerminal = parentTasks.filter((t) => isXAgentTerminalStatus(t.status) && !t.returnedToParent);
-        return this.deliverWaitResult(parentSessionId, recentTerminal, {
+        return this.deliverTerminalResult(parentSessionId, recentTerminal, {
           ok: true,
           settled: true,
           timedOut: false,
-          tasks: recentTerminal.map((t) => toPublicTaskView(t)),
-        }, meta);
+          tasks: recentTerminal.map((t) => this.projectTask(t)),
+        }, meta, 'agent_wait');
       }
     }
 
@@ -852,23 +880,24 @@ export class XAgentService {
       xlog('info', 'wait.started', { parentSessionId, callId, targetCount: targetIdSet.size, mode });
       xlog('info', 'wait.settled', { parentSessionId, callId, reason: 'already_settled', timedOut: false });
       const latestTargets = this.collectTargets(targetIdSet);
-      return this.deliverWaitResult(
+      return this.deliverTerminalResult(
         parentSessionId,
         latestTargets.filter((t) => isXAgentTerminalStatus(t.status)),
         {
           ok: true,
           settled: true,
           timedOut: false,
-          tasks: latestTargets.map((t) => toPublicTaskView(t)),
+          tasks: latestTargets.map((t) => this.projectTask(t)),
           ...(missing.length > 0 ? { missing } : {}),
         },
         meta,
+        'agent_wait',
       );
     }
 
     if (pollOnly) {
       const latestTargets = this.collectTargets(targetIdSet);
-      return this.deliverWaitResult(
+      return this.deliverTerminalResult(
         parentSessionId,
         latestTargets.filter((t) => isXAgentTerminalStatus(t.status)),
         {
@@ -876,10 +905,11 @@ export class XAgentService {
           settled: false,
           timedOut: false,
           reason: 'poll',
-          tasks: latestTargets.map((t) => toPublicTaskView(t)),
+          tasks: latestTargets.map((t) => this.projectTask(t)),
           ...(missing.length > 0 ? { missing } : {}),
         },
         meta,
+        'agent_wait',
       );
     }
 
@@ -902,7 +932,7 @@ export class XAgentService {
     });
 
     const latestTargets = this.collectTargets(targetIdSet);
-    return this.deliverWaitResult(
+    return this.deliverTerminalResult(
       parentSessionId,
       latestTargets.filter((t) => isXAgentTerminalStatus(t.status)),
       {
@@ -910,10 +940,11 @@ export class XAgentService {
         settled: outcome.settled,
         timedOut: outcome.timedOut,
         reason: outcome.reason,
-        tasks: latestTargets.map((t) => toPublicTaskView(t)),
+        tasks: latestTargets.map((t) => this.projectTask(t)),
         ...(missing.length > 0 ? { missing } : {}),
       },
       meta,
+      'agent_wait',
     );
   }
 
@@ -965,11 +996,11 @@ export class XAgentService {
       }, true);
     }
     if (isXAgentActiveStatus(task.status)) {
-      return jsonResult({ ok: true, alreadyActive: true, taskId, task: toPublicTaskView(task) });
+      return jsonResult({ ok: true, alreadyActive: true, taskId, task: this.projectTask(task) });
     }
     if (!isXAgentRestartInterrupted(task)) {
       return jsonResult(
-        { ok: false, code: 'task_not_resumable', error: `Task "${taskId}" is not interrupted by an application restart.`, task: toPublicTaskView(task) },
+        { ok: false, code: 'task_not_resumable', error: `Task "${taskId}" is not interrupted by an application restart.`, task: this.projectTask(task) },
         true,
       );
     }
@@ -1028,7 +1059,7 @@ export class XAgentService {
       }
       const latest = this.deps.store.get(taskId);
       if (latest && isXAgentActiveStatus(latest.status)) {
-        return jsonResult({ ok: true, alreadyActive: true, taskId, task: toPublicTaskView(latest) });
+        return jsonResult({ ok: true, alreadyActive: true, taskId, task: this.projectTask(latest) });
       }
       if (!latest || !isXAgentRestartInterrupted(latest)) {
         return jsonResult({ ok: false, code: 'task_not_resumable', error: `Task "${taskId}" is no longer resumable.` }, true);
@@ -1069,7 +1100,7 @@ export class XAgentService {
       taskId,
       resumeMode: mode,
       ...(mode === 'restarted_with_handover' ? { degraded: true } : {}),
-      task: toPublicTaskView(current),
+      task: this.projectTask(current),
     });
   }
 
@@ -1230,11 +1261,25 @@ export class XAgentService {
       sourceTaskId,
       retaskMode: mode,
       ...(mode === 'retasked_with_handover' ? { degraded: true } : {}),
-      task: toPublicTaskView(this.deps.store.get(taskId) ?? record),
+      task: this.projectTask(this.deps.store.get(taskId) ?? record),
     });
   }
 
-  private async handleCancel(parentSessionId: string, args: Record<string, unknown>): Promise<McpToolResult> {
+  private acquireCancelReturnOwner(taskId: string): void {
+    this.cancelReturnOwners.set(taskId, (this.cancelReturnOwners.get(taskId) ?? 0) + 1);
+  }
+
+  private releaseCancelReturnOwner(taskId: string): void {
+    const next = (this.cancelReturnOwners.get(taskId) ?? 0) - 1;
+    if (next <= 0) this.cancelReturnOwners.delete(taskId);
+    else this.cancelReturnOwners.set(taskId, next);
+  }
+
+  private async handleCancel(
+    parentSessionId: string,
+    args: Record<string, unknown>,
+    meta?: XAgentToolCallMeta,
+  ): Promise<McpToolResult> {
     const taskId = typeof args.task_id === 'string' ? args.task_id.trim() : '';
     if (!taskId) {
       return jsonResult({ ok: false, code: 'invalid_args', error: '"task_id" is required.' }, true);
@@ -1244,13 +1289,41 @@ export class XAgentService {
       return jsonResult({ ok: false, code: 'task_not_found', error: `Subagent task "${taskId}" not found in this session.` }, true);
     }
     if (isXAgentTerminalStatus(task.status)) {
-      return jsonResult({ ok: true, alreadyTerminal: true, task: toPublicTaskView(task) });
+      const unreturned = !task.returnedToParent && task.closeReason !== 'parent_closed' ? [task] : [];
+      return this.deliverTerminalResult(
+        parentSessionId,
+        unreturned,
+        { ok: true, alreadyTerminal: true, task: this.projectTask(task) },
+        meta,
+        'agent_cancel',
+      );
     }
     const reason = typeof args.reason === 'string' && args.reason.trim() ? cutText(args.reason.trim(), 80) : 'agent_cancel';
-    await this.runner.cancel(taskId, { reason });
+    this.acquireCancelReturnOwner(taskId);
+    try {
+      await this.runner.cancel(taskId, { reason });
+    } catch (err) {
+      const latest = this.deps.store.get(taskId);
+      if (latest && isXAgentTerminalStatus(latest.status) && !latest.returnedToParent && latest.closeReason !== 'parent_closed') {
+        this.returns.schedule(parentSessionId);
+      }
+      throw err;
+    } finally {
+      this.releaseCancelReturnOwner(taskId);
+    }
     this.settleMatchingWaiters(parentSessionId, taskId);
     const updated = this.deps.store.get(taskId) ?? task;
-    return jsonResult({ ok: true, task: toPublicTaskView(updated) });
+    const terminalTasks =
+      isXAgentTerminalStatus(updated.status) && !updated.returnedToParent && updated.closeReason !== 'parent_closed'
+        ? [updated]
+        : [];
+    return this.deliverTerminalResult(
+      parentSessionId,
+      terminalTasks,
+      { ok: true, task: this.projectTask(updated) },
+      meta,
+      'agent_cancel',
+    );
   }
 
   private async handleStatus(parentSessionId: string, args: Record<string, unknown>): Promise<McpToolResult> {
@@ -1260,7 +1333,7 @@ export class XAgentService {
       if (!task || task.parentSessionId !== parentSessionId) {
         return jsonResult({ ok: false, code: 'task_not_found', error: `Subagent task "${taskId}" not found in this session.` }, true);
       }
-      return jsonResult({ ok: true, task: toPublicTaskView(task) });
+      return jsonResult({ ok: true, task: this.projectTask(task) });
     }
     const catalog = await Promise.resolve(this.deps.catalog.getCatalog()).catch(
       (): readonly XAgentEngineSnapshot[] => [],
@@ -1297,7 +1370,8 @@ export class XAgentService {
     const task = this.deps.store.get(taskId);
     if (!task) return;
     const waited = this.settleMatchingWaiters(task.parentSessionId, taskId);
-    if (!waited && !task.returnedToParent && task.closeReason !== 'parent_closed') {
+    const ownedByAgentCancel = (this.cancelReturnOwners.get(taskId) ?? 0) > 0;
+    if (!waited && !ownedByAgentCancel && !task.returnedToParent && task.closeReason !== 'parent_closed') {
       this.returns.schedule(task.parentSessionId);
     }
   }
@@ -1358,36 +1432,69 @@ export class XAgentService {
     return out;
   }
 
-  private deliverWaitResult(
+  private deliverTerminalResult(
     parentSessionId: string,
     terminalTasks: readonly XAgentTaskRecord[],
     payload: Record<string, unknown>,
-    meta?: XAgentToolCallMeta,
+    meta: XAgentToolCallMeta | undefined,
+    source: 'agent_wait' | 'agent_cancel',
   ): McpToolResult {
-    const unreturnedIds = terminalTasks
+    const unreturnedSnapshots = terminalTasks
       .filter((t) => !t.returnedToParent && t.closeReason !== 'parent_closed')
-      .map((t) => t.id);
+      .map((t) => ({ id: t.id, status: t.status, endedAt: t.endedAt, resumeCount: t.resumeCount ?? 0 }));
     if (!meta?.onDeliverySettled) {
       this.markReturned(terminalTasks);
       return jsonResult(payload);
     }
     meta.onDeliverySettled((ok) => {
       if (ok) {
-        this.markReturnedByIds(parentSessionId, unreturnedIds);
-      } else if (unreturnedIds.length > 0) {
-        xlog('warn', 'wait.delivery_failed', { parentSessionId, reason: 'transport_aborted', count: unreturnedIds.length });
+        this.markReturnedBySnapshots(parentSessionId, unreturnedSnapshots);
+        return;
+      }
+      const stillUnreturned = unreturnedSnapshots.filter((snap) => {
+        const cur = this.deps.store.get(snap.id);
+        return (
+          !!cur &&
+          cur.parentSessionId === parentSessionId &&
+          isXAgentTerminalStatus(cur.status) &&
+          cur.status === snap.status &&
+          cur.endedAt === snap.endedAt &&
+          (cur.resumeCount ?? 0) === snap.resumeCount &&
+          !cur.returnedToParent &&
+          cur.closeReason !== 'parent_closed'
+        );
+      });
+      if (stillUnreturned.length > 0) {
+        xlog('warn', 'wait.delivery_failed', {
+          parentSessionId,
+          reason: 'transport_aborted',
+          ...(source !== 'agent_wait' ? { tool: source } : {}),
+          count: stillUnreturned.length,
+        });
         this.returns.schedule(parentSessionId);
       }
     });
     return jsonResult(payload);
   }
 
-  private markReturnedByIds(parentSessionId: string, ids: readonly string[]): void {
-    if (ids.length === 0) return;
+  private markReturnedBySnapshots(
+    parentSessionId: string,
+    snapshots: ReadonlyArray<{ id: string; status: XAgentTaskRecord['status']; endedAt: number | undefined; resumeCount: number }>,
+  ): void {
+    if (snapshots.length === 0) return;
     const records: XAgentTaskRecord[] = [];
-    for (const id of ids) {
-      const task = this.deps.store.get(id);
-      if (task && task.parentSessionId === parentSessionId) records.push(task);
+    for (const snap of snapshots) {
+      const task = this.deps.store.get(snap.id);
+      if (
+        task &&
+        task.parentSessionId === parentSessionId &&
+        isXAgentTerminalStatus(task.status) &&
+        task.status === snap.status &&
+        task.endedAt === snap.endedAt &&
+        (task.resumeCount ?? 0) === snap.resumeCount
+      ) {
+        records.push(task);
+      }
     }
     this.markReturned(records);
   }
@@ -1401,6 +1508,7 @@ export class XAgentService {
       }
     }
     for (const pid of touchedParents) {
+      this.returns.clearPendingIfEmpty(pid);
       this.notifyParent(pid);
     }
   }

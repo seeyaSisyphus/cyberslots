@@ -96,6 +96,9 @@ export interface BackgroundRailPillProps {
   /** 原生任务台账（runtime.backgroundTasks）。`undefined` = 该会话无台账 → 回落
    *  消息派生；空数组 = 权威「没有任务」，不回落（防已 lost 任务从正文卡复活）。 */
   tasks?: readonly RemoteBackgroundTask[];
+  /** 引擎本身是否写入过后台任务台账（`runtime.hasEngineBackgroundLedger`）。
+   *  显式 `false` 表示当前 `tasks` 仅含宿主 XAgent 任务，引擎任务仍须合并消息派生并保留计数兜底。 */
+  hasEngineLedger?: boolean;
   /** 后台任务计数（runtime.bg）。与 `tasks` **互不替代**：claude / codex / opencode /
    *  kimi / dsh 只发 `background.status` 的 alive/pending 计数、不喂任务级台账，后台
    *  命令也未必产出 `content.background` 工具卡 —— 旧实现只认任务级明细，于是输入框
@@ -139,20 +142,50 @@ function isVisibleRailItem(item: BackgroundRailItem, now: number): boolean {
   return item.settledAt !== undefined && now - item.settledAt < BACKGROUND_RAIL_TERMINAL_GRACE_MS;
 }
 
+/** 判定当前会话的引擎本身是否拥有任务级台账（排除仅含 owner:'host' 宿主任务的情形）。 */
+function resolveHasEngineLedger(
+  tasks: readonly RemoteBackgroundTask[] | undefined,
+  hasEngineLedger: boolean | undefined,
+): boolean {
+  if (hasEngineLedger !== undefined) return hasEngineLedger;
+  if (tasks === undefined) return false;
+  if (tasks.length > 0 && tasks.every((task) => task.owner === 'host')) return false;
+  return true;
+}
+
+function buildToolCallMessageIdMap(messages: readonly unknown[]): ReadonlyMap<string, string> | undefined {
+  let map: Map<string, string> | undefined;
+  for (const raw of messages) {
+    if (typeof raw !== 'object' || raw === null) continue;
+    const msg = raw as { kind?: unknown; id?: unknown; toolCallId?: unknown };
+    if (msg.kind === 'tool_call' && typeof msg.toolCallId === 'string' && typeof msg.id === 'string') {
+      if (!map) map = new Map();
+      map.set(msg.toolCallId, msg.id);
+    }
+  }
+  return map;
+}
+
 /**
  * 归一化 rail 任务列表（**含已超出保留窗口的终态任务** —— 签名必须稳定，
  * 否则终态任务退场会被误判成「任务变化」让已隐藏的行条重新弹出）。
- * `tasks !== undefined` = 原生台账**权威**（空数组 = 确实没有任务，不得回落派生，
- * 否则已 lost / 已终态的任务会被正文卡复活）；`undefined` = 无台账引擎才回落派生。
+ * 引擎具备任务级台账时（`resolveHasEngineLedger === true`）以原生为准（空数组 = 确实没有任务，
+ * 不得回落派生）；仅含宿主任务或无台账引擎则保留消息派生并与其合并。
  */
 export function buildBackgroundRailItems(
   tasks: readonly RemoteBackgroundTask[] | undefined,
   messages: readonly unknown[],
   now: number = Date.now(),
   clock?: BackgroundRailClock,
+  hasEngineLedger?: boolean,
 ): BackgroundRailItem[] {
+  const engineLedger = resolveHasEngineLedger(tasks, hasEngineLedger);
+  let nativeItems: BackgroundRailItem[] = [];
   if (tasks !== undefined) {
-    const mapped = tasks.filter(isGenericBackgroundTask).map((task) => {
+    const generic = tasks.filter(isGenericBackgroundTask);
+    const needsToolCallLookup = generic.some((task) => task.messageId === undefined && task.toolCallId !== undefined);
+    const toolCallMap = needsToolCallLookup ? buildToolCallMessageIdMap(messages) : undefined;
+    nativeItems = generic.map((task) => {
       const active = isActiveBackgroundItem(task);
       const key = `native:${task.id}`;
       const elapsedMs = active
@@ -162,16 +195,24 @@ export function buildBackgroundRailItems(
       const settledAgoMs = active
         ? undefined
         : (clock?.advance(key, 'settled', task.settledAgoMs, now) ?? task.settledAgoMs);
-      return normalizeNativeBackgroundItem(task, {
-        elapsedMs,
-        settledAt: settledAgoMs !== undefined ? now - settledAgoMs : undefined,
-      });
+      const resolvedMessageId =
+        task.messageId ?? (task.toolCallId !== undefined ? toolCallMap?.get(task.toolCallId) : undefined);
+      return normalizeNativeBackgroundItem(
+        resolvedMessageId !== undefined && task.messageId === undefined
+          ? { ...task, messageId: resolvedMessageId }
+          : task,
+        {
+          elapsedMs,
+          settledAt: settledAgoMs !== undefined ? now - settledAgoMs : undefined,
+        },
+      );
     });
-    clock?.prune(new Set(mapped.map((item) => item.key)));
-    return mapped;
+    clock?.prune(new Set(nativeItems.map((item) => item.key)));
+    if (engineLedger) return nativeItems;
   }
   const state = computeBackgroundRailState(messages, now);
-  return state ? state.tasks.map(normalizeDerivedBackgroundItem) : [];
+  const derivedItems = state ? state.tasks.map(normalizeDerivedBackgroundItem) : [];
+  return nativeItems.length > 0 ? [...nativeItems, ...derivedItems] : derivedItems;
 }
 
 /** 当前应展示的任务：活跃任务 + 终态保留窗口内的任务。 */
@@ -193,6 +234,7 @@ export function visibleBackgroundRailItems(
  */
 export function hasVisibleBackgroundRail(args: {
   tasks: readonly RemoteBackgroundTask[] | undefined;
+  hasEngineLedger?: boolean;
   messages: readonly unknown[];
   bg: { alive: number; pending: number } | undefined;
   dismissed: string | undefined;
@@ -202,13 +244,14 @@ export function hasVisibleBackgroundRail(args: {
   clock?: BackgroundRailClock;
 }): boolean {
   const now = args.now ?? Date.now();
-  const allItems = buildBackgroundRailItems(args.tasks, args.messages, now, args.clock);
+  const engineLedger = resolveHasEngineLedger(args.tasks, args.hasEngineLedger);
+  const allItems = buildBackgroundRailItems(args.tasks, args.messages, now, args.clock, args.hasEngineLedger);
   const visible = visibleBackgroundRailItems(allItems, now);
   const state = resolveBackgroundRailViewState({
     allItems,
     visibleItemCount: visible.length,
     counts: args.bg,
-    hasTaskLedger: args.tasks !== undefined,
+    hasTaskLedger: engineLedger,
     askReturnCount: args.askReturnCount,
     askReturnKey: args.askReturnKey,
   });
@@ -221,6 +264,7 @@ export function hasVisibleBackgroundRail(args: {
 export function useBackgroundRailVisible(args: {
   sessionId?: string;
   tasks: readonly RemoteBackgroundTask[] | undefined;
+  hasEngineLedger?: boolean;
   messages: readonly unknown[];
   bg: { alive: number; pending: number } | undefined;
   dismissed: string | undefined;
@@ -258,6 +302,7 @@ export function useBackgroundRailVisible(args: {
     () =>
       hasVisibleBackgroundRail({
         tasks: args.tasks,
+        hasEngineLedger: args.hasEngineLedger,
         messages: args.messages,
         bg: args.bg,
         dismissed: args.dismissed,
@@ -265,7 +310,17 @@ export function useBackgroundRailVisible(args: {
         askReturnKey: args.askReturnKey,
         clock: clockRef.current ?? undefined,
       }),
-    [args.tasks, args.bg?.alive, args.bg?.pending, args.messages, args.dismissed, args.askReturnCount, args.askReturnKey, clockTick],
+    [
+      args.tasks,
+      args.hasEngineLedger,
+      args.bg?.alive,
+      args.bg?.pending,
+      args.messages,
+      args.dismissed,
+      args.askReturnCount,
+      args.askReturnKey,
+      clockTick,
+    ],
   );
 }
 
@@ -273,6 +328,7 @@ export default function BackgroundRailPill({
   sessionId,
   messages,
   tasks,
+  hasEngineLedger,
   bg,
   separator = false,
   onLocate,
@@ -299,15 +355,16 @@ export default function BackgroundRailPill({
     setNow(Date.now());
   }, [sessionId]);
 
+  const engineLedger = resolveHasEngineLedger(tasks, hasEngineLedger);
   const allItems = useMemo(
-    () => buildBackgroundRailItems(tasks, messages ?? [], now, clock),
-    [tasks, messages, now, clock],
+    () => buildBackgroundRailItems(tasks, messages ?? [], now, clock, hasEngineLedger),
+    [tasks, messages, now, clock, hasEngineLedger],
   );
   const items = useMemo(() => visibleBackgroundRailItems(allItems, now), [allItems, now]);
   const activeCount = useMemo(() => items.filter(isActiveBackgroundItem).length, [items]);
-  // 计数兜底：**没有任务级台账**的引擎（claude / codex / opencode）仍在报在途 →
+  // 计数兜底：**没有引擎任务级台账**的引擎（claude / codex / opencode）仍在报在途 →
   // 出 counts-only 行条（与输入框 placeholder 同一计数源），不可展开（没有内容可展开）。
-  // 台账存在时（`tasks !== undefined`）不走这条路：条目为空就是「没有通用后台任务」，
+  // 引擎台账存在时（`engineLedger === true`）不走这条路：条目为空就是「没有通用后台任务」，
   // 在途计数可能全属专属 rail（dsh workflow / 塔），出了也是重复的死行。
   const {
     countsTotal,
@@ -320,7 +377,7 @@ export default function BackgroundRailPill({
     allItems,
     visibleItemCount: items.length,
     counts: bg,
-    hasTaskLedger: tasks !== undefined,
+    hasTaskLedger: engineLedger,
     askReturnCount,
     askReturnKey,
   });
@@ -359,14 +416,18 @@ export default function BackgroundRailPill({
   };
 
   const expandable = items.length > 0;
+  // 展开态下完整列表已在下方展示，主行不再复读单任务标题与单任务事件/耗时（与 QueueRailPill 同口径）。
+  const showHeaderPreview = !(expandable && open);
   const badgeCount = countsOnly ? countsTotal : activeCount;
-  const primaryTitle = countsOnly
-    ? t('bgRailRunning')
-    : current
-      ? current.title
-      : hasAskReturn
-        ? t('xagentAskReturnReady', { n: askCount })
-        : undefined;
+  const primaryTitle = !showHeaderPreview
+    ? undefined
+    : countsOnly
+      ? t('bgRailRunning')
+      : current
+        ? current.title
+        : hasAskReturn
+          ? t('xagentAskReturnReady', { n: askCount })
+          : undefined;
 
   const toggleOpen = (): void => {
     haptics.impact('light');
@@ -419,7 +480,9 @@ export default function BackgroundRailPill({
         summary={primaryTitle}
         summaryClassName="min-w-0 flex-1 truncate font-medium text-ink"
         trailing={
-          !countsOnly && (current?.eventCount != null || current?.elapsedMs != null) ? (
+          showHeaderPreview &&
+          !countsOnly &&
+          (current?.eventCount != null || current?.elapsedMs != null) ? (
             <>
               {current.eventCount != null && (
                 <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-faint">

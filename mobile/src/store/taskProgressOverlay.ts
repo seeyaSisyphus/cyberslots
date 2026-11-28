@@ -29,6 +29,7 @@ export interface TaskProgressOverlay {
   messageId: string;
   status: ToolCallStatus;
   runEpoch?: number;
+  wave?: number;
   line?: string;
   transcriptReset?: boolean;
   transcript?: RemoteTranscriptEntry[];
@@ -98,6 +99,19 @@ export function applyTaskProgressEvent(
   const key = taskProgressKey(sid, mid);
   const prev = curMap[key];
   const epochChanged = prev !== undefined && ev.runEpoch !== undefined && ev.runEpoch !== prev.runEpoch;
+  if (!epochChanged && prev !== undefined && ev.wave !== undefined && ev.wave < (prev.wave ?? 1)) {
+    return curMap;
+  }
+  const waveChanged =
+    !epochChanged && prev !== undefined && (ev.wave ?? 1) > (prev.wave ?? 1);
+  const nextWave =
+    epochChanged
+      ? ev.wave !== undefined && ev.wave > 1
+        ? ev.wave
+        : undefined
+      : Math.max(prev?.wave ?? 1, ev.wave ?? 1) > 1
+        ? Math.max(prev?.wave ?? 1, ev.wave ?? 1)
+        : undefined;
   const reset = !!ev.transcriptReset || epochChanged;
 
   const prevTx = reset ? undefined : prev?.transcript;
@@ -113,11 +127,12 @@ export function applyTaskProgressEvent(
     messageId: mid,
     status: ev.status,
     runEpoch: ev.runEpoch ?? prev?.runEpoch,
-    line: ev.line !== undefined ? (ev.line || undefined) : prev?.line,
+    ...(nextWave !== undefined ? { wave: nextWave } : {}),
+    line: ev.line !== undefined ? (ev.line || undefined) : (waveChanged ? undefined : prev?.line),
     ...(reset || prev?.transcriptReset ? { transcriptReset: true } : {}),
     ...(mergedTx ? { transcript: mergedTx } : {}),
     transcriptIds: ev.transcriptIds?.length ? ev.transcriptIds : prev?.transcriptIds,
-    activity: ev.activity ?? (reset ? undefined : prev?.activity),
+    activity: ev.activity ?? (reset || waveChanged ? undefined : prev?.activity),
     workflow: (ev.workflow as RemoteWorkflowRunView | undefined) ?? (epochChanged ? undefined : prev?.workflow),
     updatedAt: now,
   };
@@ -233,13 +248,25 @@ export function resolveEffectiveTaskState(params: {
 }) {
   const { msgStatus, taskView, bodyProgress, overlay } = params;
   const msgEpoch = taskView?.subagent?.runEpoch;
-  const staleOverlay =
+  const msgWave = taskView?.subagent?.wave ?? 1;
+  const staleByEpoch =
     !!overlay && msgEpoch !== undefined && overlay.runEpoch !== undefined && overlay.runEpoch < msgEpoch;
+  const sameOrUnsetEpoch =
+    overlay?.runEpoch === undefined || msgEpoch === undefined || overlay.runEpoch === msgEpoch;
+  const staleByWave = !!overlay && sameOrUnsetEpoch && (overlay.wave ?? 1) < msgWave;
+  const staleOverlay = staleByEpoch || staleByWave;
   const validOverlay = staleOverlay ? undefined : overlay;
+
+  const epochAhead =
+    !!validOverlay &&
+    validOverlay.runEpoch !== undefined &&
+    (msgEpoch === undefined || validOverlay.runEpoch > msgEpoch);
+  const waveAhead = !!validOverlay && (validOverlay.wave ?? 1) > msgWave;
+  const overlayAhead = epochAhead || waveAhead;
 
   const status: ToolCallStatus = !validOverlay
     ? msgStatus
-    : validOverlay.runEpoch !== undefined && (msgEpoch === undefined || validOverlay.runEpoch > msgEpoch)
+    : overlayAhead
       ? validOverlay.status
       : !isActiveToolStatus(msgStatus)
         ? msgStatus
@@ -253,16 +280,26 @@ export function resolveEffectiveTaskState(params: {
     msgRunEpoch: msgEpoch,
   });
 
-  const progressLine =
-    active && validOverlay?.line !== undefined ? validOverlay.line : taskView?.progress?.line;
-  const activity = active ? (validOverlay?.activity ?? taskView?.progress?.activity) : undefined;
+  const progressLine = active
+    ? validOverlay?.line !== undefined
+      ? validOverlay.line
+      : overlayAhead
+        ? undefined
+        : taskView?.progress?.line
+    : taskView?.progress?.line;
+  const activity = active
+    ? (validOverlay?.activity ?? (overlayAhead ? undefined : taskView?.progress?.activity))
+    : undefined;
   const transcriptIds = validOverlay?.transcriptIds?.length
     ? validOverlay.transcriptIds
     : taskView?.subagent?.transcriptIds;
+  const resolvedWave = Math.max(msgWave, validOverlay?.wave ?? 1);
 
   return {
     status,
     active,
+    wave: resolvedWave > 1 ? resolvedWave : undefined,
+    overlayAhead,
     transcript,
     rawTranscriptLen: baseTranscript?.length ?? 0,
     progressLine,

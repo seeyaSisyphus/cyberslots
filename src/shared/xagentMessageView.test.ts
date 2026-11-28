@@ -114,4 +114,71 @@ describe('xagentMessageView', () => {
       ].join('\n'),
     });
   });
+
+  it('renders both error and partial resultSummary as well as active liveProgress', () => {
+    const view = formatXAgentMessageView(
+      'agent_wait',
+      JSON.stringify({
+        ok: true,
+        settled: false,
+        timedOut: true,
+        tasks: [
+          {
+            taskId: 'xa_active',
+            role: 'reviewer',
+            engine: 'kimi',
+            status: 'running',
+            liveProgress: {
+              phase: 'thinking',
+              toolCallCount: 4,
+              outputChars: 0,
+              thinkingChars: 1200,
+              lastActivityAt: 1000,
+              idleMs: 2200,
+            },
+          },
+          {
+            taskId: 'xa_to',
+            engine: 'kimi',
+            status: 'timed_out',
+            error: 'Subagent timed out after 120 minute(s)',
+            resultSummary: 'Draft line 1\nDraft line 2',
+          },
+        ],
+      }),
+      helpers,
+    );
+    expect(view).toEqual({
+      verb: 'Waited',
+      object: '2 agents',
+      detail: [
+        '- xa_active (reviewer · kimi): running — thinking · 4 tools · 1200 think · 2s idle',
+        '- xa_to (kimi): timed_out — Error: Subagent timed out after 120 minute(s)\n  Partial output: Draft line 1\n  Draft line 2',
+        'settled: false',
+        'timedOut: true',
+      ].join('\n'),
+    });
+
+    const singleActive = formatXAgentMessageView(
+      'agent_status',
+      JSON.stringify({
+        ok: true,
+        task: {
+          taskId: 'xa_single_run',
+          engine: 'kimi',
+          status: 'running',
+          liveProgress: {
+            phase: 'writing',
+            toolCallCount: 3,
+            outputChars: 5485,
+            thinkingChars: 900,
+            lastActivityAt: 1000,
+            idleMs: 400,
+          },
+        },
+      }),
+      helpers,
+    );
+    expect(singleActive?.detail).toContain('liveProgress: writing · 3 tools · 5485 chars · 0s idle');
+  });
 });

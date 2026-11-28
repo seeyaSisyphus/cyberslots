@@ -733,3 +733,486 @@ describe('readAntigravitySubagentTranscriptFile 与槽位锚定安全', () => {
     }
   });
 });
+
+describe('多波次续跑、send_message 报告保留与父/孙/同级边界过滤', () => {
+  const parentId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const childId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const grandchildId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const peerId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+
+  it('读盘与实时尾随一致：Step 0 不重出、Wave 2 父指令出 user、Reminder/孙/同级过滤、send_message 正文按 \\n\\n 保留并双向去重', async () => {
+    vi.useFakeTimers();
+    const { geminiDir, file } = makeTranscriptFile(childId);
+    const wave1Report = '## Wave 1 Report\nFound 2 issues.';
+    const ack = '已完成审核并通过 send_message 发送给主代理。';
+    const rows = [
+      // Step 0: 父初次派发 → 仅记录 knownParentIds，不出 user
+      {
+        step_index: 0,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-11-27T10:00:00Z',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T10:00:00Z sender=${parentId} priority=MESSAGE_PRIORITY_HIGH content=Wave 1 Initial Prompt\n</SYSTEM_MESSAGE>`,
+      },
+      // Step 1: 内部无信封 system reminder → 忽略
+      {
+        step_index: 1,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        content: '<SYSTEM_MESSAGE>\nReminder: work efficiently.\n</SYSTEM_MESSAGE>',
+      },
+      // Step 2-3: 派发孙子代理（认领 grandchildId）
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: 'sub', Prompt: 'inspect helper' } }],
+      },
+      {
+        step_index: 3,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `Spawned subagent conversation_id: ${grandchildId}`,
+      },
+      // Step 4: 孙子代理回信 → 严禁冒充 user
+      {
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T10:00:05Z sender=${grandchildId} priority=MESSAGE_PRIORITY_HIGH content=Grandchild result\n</SYSTEM_MESSAGE>`,
+      },
+      // Step 5-6: 子向同级 peer 发 send_message → 严禁升格为波次汇报
+      {
+        step_index: 5,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'send_message', args: { Recipient: peerId, Message: 'Peer private ping' } }],
+      },
+      {
+        step_index: 6,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `Message sent to "${peerId}".`,
+      },
+      // Step 7-8: send_message 软错误 → 不升格正文
+      {
+        step_index: 7,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'send_message', args: { Recipient: parentId, Message: 'Failed draft' } }],
+      },
+      {
+        step_index: 8,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: 'Failed: target session not found error',
+      },
+      // Step 9-10: 子向父发送 Wave 1 完整报告 → 保留为可读 text
+      {
+        step_index: 9,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'send_message', args: { Recipient: parentId, Message: wave1Report } }],
+      },
+      {
+        step_index: 10,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: '2026-11-27T10:00:10Z',
+        content: `Message sent to "${parentId}".`,
+      },
+      // Step 11: 模型补一句简短 ack → 与 report 隔开 \n\n 保留
+      {
+        step_index: 11,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-27T10:00:12Z',
+        content: ack,
+      },
+      // Step 12: Wave 2 父继续派发追问 → 出 user 条目
+      {
+        step_index: 12,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        created_at: '2026-11-27T10:01:00Z',
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T10:01:00Z sender=${parentId} priority=MESSAGE_PRIORITY_HIGH content=Wave 2 Followup Prompt\n</SYSTEM_MESSAGE>`,
+      },
+      // Step 13-15: Wave 2 先发报告后又完整复述同文案 → 双向去重仅保留 1 份
+      {
+        step_index: 13,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ name: 'send_message', args: { Recipient: parentId, Message: 'Wave 2 Final' } }],
+      },
+      {
+        step_index: 14,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        content: `Message sent to "${parentId}".`,
+      },
+      {
+        step_index: 15,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'Wave 2 Final',
+      },
+    ];
+    writeFileSync(file, rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+    // 1. 离线分步增量 readFile（验证 cursor 跨增量切片不断链）
+    const half = await readAntigravitySubagentTranscriptFile(file, {
+      allowedFiles: [file],
+      cwd: '/repo',
+      childId,
+      includeCursor: true,
+    });
+    const textEntries = half.entries.filter((e) => e.kind === 'text').map((e) => e.text);
+    const userEntries = half.entries.filter((e) => e.kind === 'user').map((e) => e.text);
+    expect(userEntries).toEqual(['Wave 2 Followup Prompt']);
+    expect(textEntries).toEqual([wave1Report, `\n\n${ack}`, 'Wave 2 Final']);
+    expect(half.entries.find((e) => e.text?.includes('Grandchild result'))).toBeUndefined();
+    expect(half.entries.find((e) => e.text?.includes('Peer private ping'))).toBeUndefined();
+    expect(half.entries.find((e) => e.text?.includes('Failed draft'))).toBeUndefined();
+    expect(half.entries.find((e) => e.text?.includes('Reminder:'))).toBeUndefined();
+    expect(half.entries.find((e) => e.kind === 'text' && e.text === wave1Report)?.ts).toBe(
+      Date.parse('2026-11-27T10:00:10Z'),
+    );
+    expect(half.entries.find((e) => e.kind === 'user' && e.text === 'Wave 2 Followup Prompt')?.ts).toBe(
+      Date.parse('2026-11-27T10:01:00Z'),
+    );
+    expect(half.cursor).toBeDefined();
+
+    // 2. 实时 tailer 输出与离线逐段一致
+    const tailer = new AntigravitySubagentTranscriptTailer(() => ({
+      cwd: () => '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      env: () => undefined,
+      parentSessionId: () => parentId,
+      pollMs: () => 20,
+      isDisposed: () => false,
+      onProgress: () => {},
+    }));
+    tailer.track('call-wave', [childId]);
+    const snap = tailer.settleChild(childId, true);
+    expect(snap?.transcript?.filter((e) => e.kind === 'user').map((e) => e.text)).toEqual([
+      'Wave 2 Followup Prompt',
+    ]);
+    expect(snap?.transcript?.filter((e) => e.kind === 'text').map((e) => e.text)).toEqual([
+      `${wave1Report}\n\n${ack}`,
+      'Wave 2 Final',
+    ]);
+    tailer.dispose();
+  });
+
+  it('transcript.jsonl 切换到 transcript_full.jsonl 后仍保留跨界 pending send_message 与父身份', async () => {
+    vi.useFakeTimers();
+    const root = makeTempDir();
+    const { geminiDir, file: summaryFile } = makeTranscriptFile(childId, root, 'transcript.jsonl');
+    const fullFile = summaryFile.replace(/transcript\.jsonl$/, 'transcript_full.jsonl');
+
+    const step0 = JSON.stringify({
+      step_index: 0,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      content: `<SYSTEM_MESSAGE>\n[Message] sender=${parentId} content=init\n</SYSTEM_MESSAGE>`,
+    });
+    const step1 = JSON.stringify({
+      step_index: 1,
+      source: 'MODEL',
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      tool_calls: [{ name: 'send_message', args: { Recipient: parentId, Message: 'Cross boundary report' } }],
+    });
+    writeFileSync(summaryFile, `${step0}\n${step1}\n`, 'utf8');
+
+    const tailer = new AntigravitySubagentTranscriptTailer(() => ({
+      cwd: () => '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      env: () => undefined,
+      pollMs: () => 20,
+      isDisposed: () => false,
+      onProgress: () => {},
+    }));
+    tailer.track('call-resync', [childId]);
+
+    const step2 = JSON.stringify({
+      step_index: 2,
+      source: 'MODEL',
+      type: 'GENERIC',
+      status: 'DONE',
+      content: `Message sent to "${parentId}".`,
+    });
+    writeFileSync(fullFile, `${step0}\n${step1}\n${step2}\n`, 'utf8');
+    vi.advanceTimersByTime(50);
+
+    const settled = tailer.settleChild(childId, true);
+    expect(settled?.transcript?.filter((e) => e.kind === 'text').map((e) => e.text)).toEqual([
+      'Cross boundary report',
+    ]);
+    tailer.dispose();
+  });
+
+  it('settleChild 聚合 step 去重 tokens / tools / generationMs 进 stats（poll 期间 onProgress 不提前渗出 stats）', () => {
+    vi.useFakeTimers();
+    const { geminiDir, file } = makeTranscriptFile(childId);
+    const onProgressCalls: Array<{ callId: string; hasStats: boolean }> = [];
+    const tailer = new AntigravitySubagentTranscriptTailer(() => ({
+      cwd: () => '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      env: () => undefined,
+      pollMs: () => 20,
+      isDisposed: () => false,
+      onProgress: (callId, snap) => onProgressCalls.push({ callId, hasStats: snap.stats !== undefined }),
+    }));
+
+    writeFileSync(
+      file,
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'PENDING',
+          created_at: '2026-11-27T10:00:00.000Z',
+          model: 'gemini-4-neon',
+          input_tokens: 100,
+          cache_read_tokens: 50,
+          output_tokens: 10,
+          tool_calls: [{ name: 'read_file', args: { Path: '/repo/a.ts' } }],
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    tailer.track('call-stats', [childId]);
+    expect(onProgressCalls.every((c) => !c.hasStats)).toBe(true);
+
+    appendFileSync(
+      file,
+      [
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-27T10:00:05.000Z',
+          model: 'gemini-4-neon',
+          input_tokens: 200,
+          cache_read_tokens: 0,
+          output_tokens: 40,
+          tool_calls: [
+            { name: 'read_file', args: { Path: '/repo/b.ts' } },
+            { name: 'run_command', args: { CommandLine: 'npm test' } },
+          ],
+          content: 'done',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const settled = tailer.settleChild(childId, true);
+    expect(settled?.stats).toEqual({
+      totalTokens: 400,
+      totalDurationMs: 5_000,
+      totalToolUseCount: 3,
+    });
+    tailer.dispose();
+  });
+
+  it('实时 tailer 提取 created_at 时间戳，并在部分成员续跑及 sibling 运行中保持 ordinal/seqBase 隔离与重新唤醒', () => {
+    vi.useFakeTimers();
+    const root = makeTempDir();
+    const c0 = 'bbbbbbbb-0000-4000-8000-000000000001';
+    const c1 = 'bbbbbbbb-0000-4000-8000-000000000002';
+    const { geminiDir, file: f0 } = makeTranscriptFile(c0, root);
+    const { file: f1 } = makeTranscriptFile(c1, root);
+    writeFileSync(
+      f0,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-27T08:00:00.000Z',
+        content: 'C0 wave1',
+      }) + '\n',
+      'utf8',
+    );
+    writeFileSync(
+      f1,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-11-27T08:00:05.000Z',
+        content: 'C1 wave1',
+      }) + '\n',
+      'utf8',
+    );
+    const liveEvents: SubagentTranscriptEntry[][] = [];
+    const tailer = new AntigravitySubagentTranscriptTailer(() => ({
+      cwd: () => '/repo',
+      acpArgs: () => ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      env: () => undefined,
+      pollMs: () => 20,
+      isDisposed: () => false,
+      onProgress: (_callId, snap) => {
+        if (snap.transcript?.length) liveEvents.push(snap.transcript);
+      },
+    }));
+
+    // c1 在 c0 仍在运行期间先结清，然后又原地复醒继续产出
+    vi.setSystemTime(new Date('2026-11-28T12:00:00.000Z'));
+    const ordinals = new Map<string, number>([
+      [c0, 0],
+      [c1, 1],
+    ]);
+    tailer.track('call-multi-ts', [c0, c1], { ordinals });
+    expect(liveEvents.flat().map((e) => [e.seq, e.ts])).toEqual([
+      [1, Date.parse('2026-11-27T08:00:00.000Z')],
+      [1_000_001, Date.parse('2026-11-27T08:00:05.000Z')],
+    ]);
+
+    const c1Settled = tailer.settleChild(c1, false);
+    expect(c1Settled?.transcript?.map((e) => e.seq)).toEqual([1, 1_000_001]);
+
+    // 兄弟 c0 仍在运行（call 仍在 Map 内）的情况下复醒 c1：必须重置 settled 并维持 ordinal=1 (seq >= 1_000_000)
+    tailer.track('call-multi-ts', [c1], { ordinals, reactivate: true });
+    appendFileSync(
+      f1,
+      [
+        JSON.stringify({
+          step_index: 2,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-11-27T08:00:55.000Z',
+          content:
+            '<SYSTEM_MESSAGE>\n[Message] sender=aaaaaaaa-0000-4000-8000-000000000001 content=wave2\n</SYSTEM_MESSAGE>',
+        }),
+        JSON.stringify({
+          step_index: 3,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-27T08:01:00.000Z',
+          content: 'C1 wave2',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    vi.advanceTimersByTime(30);
+    const latest = liveEvents.at(-1) ?? [];
+    const c1Wave2 = latest.find((e) => e.text === 'C1 wave2');
+    expect(c1Wave2?.seq).toBe(1_000_003);
+    expect(c1Wave2?.ts).toBe(Date.parse('2026-11-27T08:01:00.000Z'));
+
+    // 双成员全 settle 后仅重唤醒 c1：即使不穿插 c0，也必须按 ordinal=1 从 1_000_000 起算而非退回 0
+    tailer.settleChild(c0, true);
+    tailer.track('call-multi-ts', [c1], { ordinals, reactivate: true });
+    appendFileSync(
+      f1,
+      [
+        JSON.stringify({
+          step_index: 4,
+          source: 'SYSTEM',
+          type: 'SYSTEM_MESSAGE',
+          status: 'DONE',
+          created_at: '2026-11-27T08:01:55.000Z',
+          content:
+            '<SYSTEM_MESSAGE>\n[Message] sender=aaaaaaaa-0000-4000-8000-000000000001 content=wave3\n</SYSTEM_MESSAGE>',
+        }),
+        JSON.stringify({
+          step_index: 5,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-27T08:02:00.000Z',
+          content: 'C1 wave3',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    vi.advanceTimersByTime(30);
+    const c1Wave3 = (liveEvents.at(-1) ?? []).find((e) => e.text === 'C1 wave3');
+    expect(c1Wave3?.seq).toBe(1_000_005);
+    tailer.dispose();
+  });
+
+  it('readAntigravitySubagentTranscriptForSession 从 transcript.jsonl 升级至后生成的 transcript_full.jsonl 并重置游标', async () => {
+    const root = makeTempDir();
+    const upgradeId = 'cccccccc-0000-4000-8000-000000000001';
+    const slotUserDataDir = join(root, 'userData');
+    const logsDir = join(
+      slotUserDataDir,
+      'antigravity',
+      'accounts',
+      'slot-2',
+      'home',
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      upgradeId,
+      '.system_generated',
+      'logs',
+    );
+    mkdirSync(logsDir, { recursive: true });
+    const liteFile = join(logsDir, 'transcript.jsonl');
+    const fullFile = join(logsDir, 'transcript_full.jsonl');
+    writeFileSync(
+      liteFile,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: 'lite step',
+      }) + '\n',
+      'utf8',
+    );
+
+    const first = await readAntigravitySubagentTranscriptForSession({
+      meta: { cwd: '/repo', antigravityAccountSlot: 2 },
+      userDataDir: slotUserDataDir,
+      agentId: upgradeId,
+      sessionFile: undefined,
+    });
+    expect(first.sessionFile).toBe(liteFile);
+    expect(first.entries.map((e) => e.text)).toEqual(['lite step']);
+
+    // 之后 transcript_full.jsonl 落盘（比 lite 更完整、字节更少或相等都应切换并从头读）
+    writeFileSync(
+      fullFile,
+      [
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'full step 1' }),
+        JSON.stringify({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'full step 2' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const upgraded = await readAntigravitySubagentTranscriptForSession({
+      meta: { cwd: '/repo', antigravityAccountSlot: 2 },
+      userDataDir: slotUserDataDir,
+      agentId: upgradeId,
+      sessionFile: first.sessionFile,
+      cachedFile: first.sessionFile,
+      fromByte: first.nextByte,
+      seqBase: first.nextSeq,
+      cursor: first.cursor,
+    });
+    expect(upgraded.sessionFile).toBe(fullFile);
+    expect(upgraded.reset).toBe(true);
+    expect(upgraded.entries.map((e) => e.text)).toEqual(['full step 1', '\n\nfull step 2']);
+  });
+});

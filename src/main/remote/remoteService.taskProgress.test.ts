@@ -58,6 +58,7 @@ function makeTaskMsg(opts: {
   status?: Extract<UnifiedMessage, { kind: 'tool_call' }>['status'];
   line?: string;
   runEpoch?: number;
+  wave?: number;
   transcript?: SubagentTranscriptEntry[];
 }): Extract<UnifiedMessage, { kind: 'tool_call' }> {
   return {
@@ -78,6 +79,7 @@ function makeTaskMsg(opts: {
       subagent: {
         transcriptIds: ['sub-1'],
         ...(opts.runEpoch !== undefined ? { runEpoch: opts.runEpoch } : {}),
+        ...(opts.wave !== undefined ? { wave: opts.wave } : {}),
       },
     },
   };
@@ -261,5 +263,36 @@ describe('RemoteService session.taskProgress 增量推送', () => {
     const sentWf = taskPushes()[0]?.workflow as Record<string, unknown> | undefined;
     expect(sentWf?.transcriptDir).toBeUndefined();
     expect(taskPushes()[0]?.workflow?.phases[0]?.agents[0]?.toolCalls).toBe(5);
+  });
+
+  it('原卡多波次续跑：wave >= 2 增量下发 wave 与 user 条目且不置 transcriptReset', () => {
+    vi.useFakeTimers();
+    let current = makeTaskMsg({
+      status: 'completed',
+      line: 'done',
+      transcript: [{ seq: 1, kind: 'text', text: 'Wave 1 report', ts: 1 }],
+    });
+    const { svc, taskPushes } = makeService(() => [current]);
+    svc.ingestEngineEvents([envFor(current)]);
+
+    current = makeTaskMsg({
+      status: 'in_progress',
+      line: '',
+      wave: 2,
+      transcript: [
+        { seq: 1, kind: 'text', text: 'Wave 1 report', ts: 1 },
+        { seq: 2, kind: 'user', text: 'Wave 2 instruction', ts: 2 },
+      ],
+    });
+    svc.ingestEngineEvents([envFor(current)]);
+    vi.advanceTimersByTime(310);
+
+    const lastPush = taskPushes().at(-1);
+    expect(lastPush?.status).toBe('in_progress');
+    expect(lastPush?.wave).toBe(2);
+    expect(lastPush?.transcriptReset).toBeUndefined();
+    expect(lastPush?.transcript).toEqual([
+      { seq: 2, kind: 'user', text: 'Wave 2 instruction', ts: 2 },
+    ]);
   });
 });

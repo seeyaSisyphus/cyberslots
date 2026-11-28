@@ -320,3 +320,36 @@ export function RailHint({ children, className = '' }: { children: ReactNode; cl
     </div>
   );
 }
+
+/** 展开清单内的二级分组折叠行：沿用行壳网格并由本原语自绘小箭头（合规不让业务行条自引 Chevron）。 */
+export function RailSubgroupToggle({
+  label,
+  expanded,
+  onClick,
+  tone = 'text-ink-faint',
+}: {
+  label: ReactNode;
+  expanded: boolean;
+  onClick: () => void;
+  tone?: string;
+}): JSX.Element {
+  return (
+    <RailRow as="div" className="pt-1">
+      <RailLeadSpacer />
+      <button
+        type="button"
+        onClick={onClick}
+        aria-expanded={expanded}
+        data-rail-subgroup-toggle=""
+        className={`flex min-w-0 flex-1 items-center gap-1 text-left text-[11px] font-medium transition hover:text-ink ${tone}`}
+      >
+        <ChevronRight
+          size={11}
+          className={`shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
+        />
+        <span className="truncate">{label}</span>
+      </button>
+      <RailTrail />
+    </RailRow>
+  );
+}

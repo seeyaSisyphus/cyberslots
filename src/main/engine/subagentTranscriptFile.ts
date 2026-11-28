@@ -45,8 +45,10 @@ export async function readTaskSubagentTranscriptFile(params: {
   fileToRead: string | undefined;
   fromByte: number;
   seqBase: number;
-}): Promise<{ result: WorkflowAgentTranscript; sessionFile: string } | undefined> {
-  const { meta, userDataDir, agentId, fileToRead, fromByte, seqBase } = params;
+  cursor?: unknown;
+  cachedFile?: string;
+}): Promise<{ result: WorkflowAgentTranscript & { cursor?: unknown; sessionFile?: string }; sessionFile: string } | undefined> {
+  const { meta, userDataDir, agentId, fileToRead, fromByte, seqBase, cursor, cachedFile } = params;
   if (meta && subagentTranscriptFileLayoutOf(meta.engine) === 'antigravity-brain') {
     const resolvedFile =
       fileToRead ??
@@ -59,8 +61,10 @@ export async function readTaskSubagentTranscriptFile(params: {
       sessionFile: fileToRead,
       fromByte,
       seqBase,
+      ...(cursor !== undefined ? { cursor } : {}),
+      ...(cachedFile !== undefined ? { cachedFile } : {}),
     });
-    return { result, sessionFile: resolvedFile ?? '' };
+    return { result, sessionFile: result.sessionFile ?? resolvedFile ?? '' };
   }
   const parentSessionFile = meta?.engineSessionId;
   if (fileToRead !== undefined && parentSessionFile !== undefined) {

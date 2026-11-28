@@ -15,7 +15,6 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { ToolStandalone } from './TurnParts';
 import { buildMobileTranscriptItems } from './SubagentTranscript';
-import { SUBAGENT_LONG_BODY_CHARS } from '@shared/subagentTranscript';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useI18nStore } from '../i18n';
 
@@ -993,33 +992,19 @@ describe('手机端任务卡元数据行：模型与执行态微标恒同处一�
   });
 });
 
-describe('手机端子代理卡「任务」段：超大任务书默认收起', () => {
-  it('任务书（无派发气泡的卡）超阈值默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
-    // 任务书自身没有尺寸上限（数据层已整体去截断，一条可到 MB 级）——「任务」段同样
-    // 要有长正文折叠（与桌面 SubagentSection 同阈值同交互）。
-    const big = `BRIEF_HEAD_${'x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_BRIEF_TAIL`;
+describe('手机端子代理卡「任务」段：长任务书直接全文渲染', () => {
+  it('任务书（无派发气泡的卡）长正文直接全文平铺，不再出现「展开长正文」折叠钮', async () => {
+    const big = `BRIEF_HEAD_${'x'.repeat(10_000)}_BRIEF_TAIL`;
     const el = await render({ ...RUNNING, detail: big });
     await toggleCard(el);
-    expect(el.textContent).toContain(String(big.length)); // 按钮上给出体量
-    expect(el.textContent).not.toContain('BRIEF_HEAD_'); // 收起：正文一个字都没进 DOM
-
-    const btn = [...el.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes(String(big.length)));
-    expect(btn, '找不到展开钮').toBeTruthy();
-    await act(async () => {
-      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
     const shown = el.textContent ?? '';
     expect(shown).toContain('BRIEF_HEAD_');
     expect(shown).toContain('_BRIEF_TAIL');
-    expect(shown).toContain('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)); // 全文逐字可见（无省略）
-  });
-
-  it('阈值以内的任务书照旧直接渲染（不引入无谓的一次点击）', async () => {
-    const brief = 'x'.repeat(SUBAGENT_LONG_BODY_CHARS);
-    const el = await render({ ...RUNNING, detail: brief });
-    await toggleCard(el);
-    expect(el.textContent).toContain(brief);
-    expect(el.textContent).not.toContain(String(SUBAGENT_LONG_BODY_CHARS));
+    expect(shown).toContain('x'.repeat(10_000));
+    expect([...el.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes(String(big.length)))).toBeUndefined();
+    const rail = el.querySelector('.ml-\\[6px\\].border-l-2.pl-3\\.5') as HTMLElement | null;
+    expect(rail).toBeTruthy();
+    expect(rail!.className).toContain('scroll-quiet');
   });
 });
 
@@ -1122,21 +1107,17 @@ describe('子代理任务卡 · 动效承载与极简状态机（契约 29）', 
 });
 
 describe('手机端任务卡结果摘要对齐与全引擎信封去重', () => {
-  it('长结果摘要收起态按钮不在 ml-[6px] border-l-2 内；展开后正文才带强调条', async () => {
-    const big = `CARD_SUM_HEAD_${'z'.repeat(SUBAGENT_LONG_BODY_CHARS + 40)}_CARD_SUM_TAIL`;
+  it('长结果摘要直接平铺在左缘强调条与 scroll-quiet 容器内，无展开长正文按钮', async () => {
+    const big = `CARD_SUM_HEAD_${'z'.repeat(10_000)}_CARD_SUM_TAIL`;
     const el = await render({ ...DONE, detail: big });
     await toggleCard(el);
     const btn = [...el.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes(String(big.length)));
-    expect(btn, '找不到结果摘要展开钮').toBeTruthy();
-    expect(btn!.closest('.border-l-2'), '收起钮不得被包进左缘强调条里').toBeNull();
-
-    await act(async () => {
-      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-    });
+    expect(btn, '不应再出现结果摘要展开钮').toBeUndefined();
     const rail = el.querySelector('.ml-\\[6px\\].border-l-2.pl-3\\.5') as HTMLElement | null;
     expect(rail).toBeTruthy();
     expect(rail!.className).toContain('scroll-quiet');
     expect(rail!.textContent).toContain('CARD_SUM_HEAD_');
+    expect(rail!.textContent).toContain('_CARD_SUM_TAIL');
   });
 
   it('旧卡分支（无转录）的摘要段走 bare：不叠双层 px-3 与双层 border-t', async () => {
@@ -1185,5 +1166,88 @@ describe('手机端任务卡结果摘要对齐与全引擎信封去重', () => {
     await toggleCard(withStats);
     expect(withStats.textContent).not.toContain('Summary');
     expect(withStats.textContent).not.toContain('结果摘要');
+  });
+
+  it('终态折叠第二行原样显示图标+指标且不带「用量」标签；展开后隐藏，兜底/detached 不渲染', async () => {
+    const el = await render({
+      ...BASE,
+      id: 'm-mob-settled-footer',
+      status: 'completed',
+      durationMs: 999_000,
+      detail: '总结',
+      task: {
+        subagent: {
+          stats: { totalTokens: 5_030_000, totalDurationMs: 557_000, totalToolUseCount: 88 },
+        },
+        progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: '过程', ts: 1 }] },
+      },
+    });
+    const footer = el.querySelector('[data-subagent-footer="settled"]');
+    expect(footer, '手机端终态折叠卡应渲染底行 stats').toBeTruthy();
+    expect(footer!.textContent).toContain('⚡ 5.03M tok');
+    expect(footer!.textContent).toContain('⏱️ 9m 17s');
+    expect(footer!.textContent).toContain('🔧 88 tools');
+    expect(footer!.textContent).not.toContain('用量');
+    expect(footer!.textContent).not.toContain('Usage');
+
+    await toggleCard(el);
+    expect(el.querySelector('[data-subagent-footer="settled"]')).toBeNull();
+    expect(el.textContent).toContain('⚡ 5.03M tok');
+    expect(el.textContent).toContain('🔧 88 tools');
+    await toggleCard(el);
+
+    const partialEl = await render({
+      ...BASE,
+      id: 'm-mob-partial-footer',
+      status: 'completed',
+      durationMs: 2_300,
+      detail: '部分',
+      task: {
+        subagent: { stats: { totalTokens: 500 } },
+        progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: 'p', ts: 1 }] },
+      },
+    });
+    expect(partialEl.querySelector('[data-subagent-footer="settled"]')?.textContent).toContain('⏱️ 2.3s');
+    await toggleCard(partialEl);
+    expect(partialEl.textContent).toContain('⏱️ 2.3s');
+    await toggleCard(partialEl);
+
+    const fallbackEl = await render({
+      ...BASE,
+      id: 'm-mob-fallback-footer',
+      status: 'completed',
+      durationMs: 2_300,
+      bgFallbackSettled: true,
+      task: { bgFallbackSettled: true },
+    });
+    expect(fallbackEl.querySelector('[data-subagent-footer="settled"]')).toBeNull();
+
+    // 无结构化 stats（仅 durationMs 回退 + 空 {}）时，statsPresent 恒为 false —— 折叠底行/展开区保留耗时，内联与 Sheet 均不得误剥 <usage>
+    const usageBody = 'TRANSCRIPT_COVERED_BODY';
+    const usageOnlyFallbackEl = await render({
+      ...BASE,
+      id: 'm-mob-duration-only-sheet',
+      status: 'completed',
+      durationMs: 2_300,
+      detail: `${usageBody}\n<usage>total_tokens: 99\ntool_uses: 3</usage>`,
+      task: {
+        subagent: { stats: {} },
+        progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: usageBody, ts: 1 }] },
+      },
+    });
+    expect(usageOnlyFallbackEl.querySelector('[data-subagent-footer="settled"]')?.textContent).toContain('2.3s');
+    await toggleCard(usageOnlyFallbackEl);
+    expect(usageOnlyFallbackEl.textContent).toContain('2.3s');
+    expect(usageOnlyFallbackEl.textContent).toContain('total_tokens: 99');
+    // 先收起内联卡片再点放大，保证 body 中仅 portal Sheet 存在该 <usage> 文本（防假绿）
+    await toggleCard(usageOnlyFallbackEl);
+    const zoomBtn = usageOnlyFallbackEl.querySelectorAll('button')[1];
+    expect(zoomBtn).toBeTruthy();
+    await act(async () => {
+      zoomBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const overlay = document.body.querySelector('.sheet-overlay-in');
+    expect(overlay, '移动端大抽屉 portal 应渲染 .sheet-overlay-in').toBeTruthy();
+    expect(overlay?.textContent).toContain('total_tokens: 99');
   });
 });

@@ -63,7 +63,7 @@ export interface TranscriptMessage {
  *  但条目转换本身永远不产出 user —— 移动端 `toRemote` 的 else 分支按 tool_call
  *  构造，若返回类型放任 user 会给下游留下静默走错分支的雷。 */
 export type TranscriptEntryMessage = TranscriptMessage & {
-  kind: 'text' | 'thinking' | 'tool_call' | 'turn_end' | 'notice';
+  kind: 'user' | 'text' | 'thinking' | 'tool_call' | 'turn_end' | 'notice';
 };
 
 /** 工具卡标题显示上限（对象位，超长入参不进标题）。**显示层**刀口，不在数据层。 */
@@ -85,19 +85,18 @@ export function truncateMiddle(text: string, max: number): string {
 }
 
 /**
- * ## 显示层两个刀口（**双端同一真源**）
+ * ## 显示层窗口刀口（**双端同一真源**）
  *
  * 2026-09-23 数据层整体去截断后（条目环 400→2000、单条正文**无尺寸上限**，见下方
- * 留痕），把整段过程流一次性挂进 DOM 的代价从「有界」变成「无界」—— 收缩动作因此
- * 全部落在**显示层**：尾部窗口 + 超长正文折叠。这两个数此前在两端各自硬编码
- * （桌面 `TRANSCRIPT_ITEM_WINDOW` / `TRANSCRIPT_LONG_BODY_CHARS`、手机
- * `TAIL_WINDOW_STEP`），现下沉到本文件作唯一真源，两端 import —— 值不再各写一份，
- * 改一处即双端生效（守门测试与 `engineParity` 的 `deny.local-transcript-window`
- * 规则共同钉住「不许再各自写一遍」）。
+ * 留痕），把整段过程流一次性挂进 DOM 的代价从「有界」变成「无界」—— 收缩动作落在
+ * **显示层尾部窗口**：`SUBAGENT_TRANSCRIPT_WINDOW` 下沉到本文件作唯一真源，两端
+ * import（守门测试与 `engineParity` 的 `deny.local-transcript-window` 规则共同钉住
+ * 「不许再各自写一遍」）。
  *
- * ⚠ 这两个是**渲染层**刀口，不是数据刀口：窗口只决定「此刻挂进 DOM 哪些条目」，
- * 折叠只决定「markdown 何时解析/挂载」；展开后仍逐字全文。**绝不可**由此反推去裁剪
- * 落库 IR / 手机下行投影 / 交接种子 —— 那正是 2026-09-23 删掉的那批截断。
+ * ⚠ 这是**渲染层**刀口，不是数据刀口：窗口只决定「此刻挂进 DOM 哪些条目」。
+ * 单条长正文不再默认折叠（与主对话一致，直接平铺正文，过程由 `Worked for` 折叠）。
+ * **绝不可**由此反推去裁剪落库 IR / 手机下行投影 / 交接种子 —— 那正是 2026-09-23
+ * 删掉的那批截断。
  */
 
 /**
@@ -153,22 +152,6 @@ export function transcriptPollDelayMs(stall: number): number {
   // 钳到 [0, 末档] → 下标必命中；`!` 据此消除 noUncheckedIndexedAccess 的 undefined 分支。
   const i = Math.min(Math.max(0, stall), TRANSCRIPT_STALL_BACKOFF_MS.length - 1);
   return TRANSCRIPT_STALL_BACKOFF_MS[i]!;
-}
-
-/**
- * 单条正文的「超大」阈值（字符数）—— 超过即默认收起，点开才把 markdown 挂进 DOM。
- * 4000 字符 ≈ 13px 正文 100 行以上（一屏装不下两屏）；低于它的正文逐字不变。
- * 去截断后**一条正文可以到 MB 级**（任务书 / 结果 / 单条正文都不再有尺寸上限），
- * 阈值只在「默认收起」这一步起作用 —— 展开是全文，不是截断。
- */
-export const SUBAGENT_LONG_BODY_CHARS = 4000;
-
-/**
- * 「这条正文算不算超大」—— **口径**与阈值同源（两端渲染层共用同一判定，避免一端改了
- * 比较运算符而另一端不知道）。判定用 `>`：恰好等于阈值不算超大（与既有断言一致）。
- */
-export function isLongSubagentBody(text: string): boolean {
-  return text.length > SUBAGENT_LONG_BODY_CHARS;
 }
 
 /**
@@ -761,9 +744,34 @@ export function buildTranscriptMessages(
   /** 相邻同类 text/think 的累积（引擎按 delta 下发，逐条建卡会碎成一地）。 */
   let openKind: 'text' | 'think' | undefined;
   let openAt = -1;
+  let turnId = 0;
+  let lastTs = entries[0]?.ts ?? 0;
 
   for (const e of entries) {
+    const prevTs = lastTs;
+    lastTs = e.ts;
     switch (e.kind) {
+      case 'user': {
+        if (out.length > 0 && out[out.length - 1]!.kind !== 'turn_end') {
+          out.push({
+            id: `st-end-${e.seq}`,
+            turnId,
+            kind: 'turn_end',
+            createdAt: prevTs || e.ts,
+          });
+        }
+        if (out.length > 0) turnId += 1;
+        out.push({
+          id: `st-user-${e.seq}`,
+          turnId,
+          kind: 'user',
+          text: e.text ?? '',
+          createdAt: e.ts,
+        });
+        openKind = undefined;
+        openAt = -1;
+        continue;
+      }
       case 'text':
       case 'think': {
         const kind = e.kind === 'think' ? 'thinking' : 'text';
@@ -779,7 +787,7 @@ export function buildTranscriptMessages(
         }
         out.push({
           id: `st-${e.seq}`,
-          turnId: 0,
+          turnId,
           kind,
           text,
           createdAt: e.ts,
@@ -857,7 +865,7 @@ export function buildTranscriptMessages(
         if (e.toolCallId) toolAt.set(e.toolCallId, out.length);
         out.push({
           id,
-          turnId: 0,
+          turnId,
           kind: 'tool_call',
           toolCallId: e.toolCallId ?? id,
           title: legacy?.text ?? titleOf(e),
@@ -880,7 +888,7 @@ export function buildTranscriptMessages(
         // 系统行：独立成条，绝不并入相邻正文气泡（openKind 清空）。
         out.push({
           id: `st-${e.seq}`,
-          turnId: 0,
+          turnId,
           kind: 'notice',
           text: e.text ?? '',
           createdAt: e.ts,
@@ -905,7 +913,7 @@ export function buildTranscriptMessages(
           // 配对失败（引擎未回 id / 乱序）→ 单独成卡，不丢内容。
           out.push({
             id: `st-${e.seq}`,
-            turnId: 0,
+            turnId,
             kind: 'tool_call',
             toolCallId: e.toolCallId ?? `st-${e.seq}`,
             title: titleOf(e),
@@ -925,8 +933,8 @@ export function buildTranscriptMessages(
     }
   }
 
-  if (opts?.closed && out.length > 0) {
-    out.push({ id: 'st-end', turnId: 0, kind: 'turn_end', createdAt: entries[entries.length - 1]!.ts });
+  if (opts?.closed && out.length > 0 && out[out.length - 1]!.kind !== 'turn_end') {
+    out.push({ id: 'st-end', turnId, kind: 'turn_end', createdAt: entries[entries.length - 1]!.ts });
   }
   return out;
 }

@@ -367,4 +367,105 @@ describe('ToolCardController', () => {
     expect(patchSettle?.content).toEqual({ text: 'done' });
     expect(emitted).toHaveLength(4);
   });
+
+  it('原卡复醒 wave 递增：解锁终态与 SettledTools、清旧 text，且中途取消不再复活 Wave 1 摘要', () => {
+    const emitted: ToolUpsertEvent[] = [];
+    const ctrl = new ToolCardController({
+      settledGuard: true,
+      emit: (e) => emitted.push(e),
+    });
+
+    ctrl.emitOpen({
+      turnId: 1,
+      toolCallId: 'sub-wave',
+      toolKind: 'task',
+      status: 'in_progress',
+      mode: 'patch',
+      content: { receipt: true, subagent: { transcriptIds: ['c1'] } },
+    });
+    ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'sub-wave',
+      toolKind: 'task',
+      status: 'completed',
+      mode: 'patch',
+      content: { receipt: false, text: 'Wave 1 完整报告', subagent: { transcriptIds: ['c1'] } },
+    });
+
+    // Wave 2 重开：解锁 terminal，删旧 SettledTools 锁与旧 text
+    const reopened = ctrl.emitOpen({
+      turnId: 1,
+      toolCallId: 'sub-wave',
+      toolKind: 'task',
+      status: 'in_progress',
+      mode: 'snapshot',
+      content: { receipt: false, subagent: { transcriptIds: ['c1'], wave: 2 } },
+    });
+    expect(reopened?.status).toBe('in_progress');
+    expect(reopened?.content?.text).toBeUndefined();
+    expect(reopened?.content?.subagent?.wave).toBe(2);
+
+    // 不传 bypass SettledTools，后续 Wave 2 progress 不得被 SettledTools 钳回 completed
+    const prog = ctrl.emitOpen({
+      turnId: 1,
+      toolCallId: 'sub-wave',
+      toolKind: 'task',
+      status: 'in_progress',
+      mode: 'patch',
+      content: { subagent: { transcriptIds: ['c1'], wave: 2 }, progress: { line: 'Working wave 2' } },
+    });
+    expect(prog?.status).toBe('in_progress');
+
+    // Wave 2 中途取消（snapshot & patch 均不得复活 Wave 1 报告）
+    const canceled = ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'sub-wave',
+      toolKind: 'task',
+      status: 'canceled',
+      mode: 'snapshot',
+      content: { subagent: { transcriptIds: ['c1'], wave: 2 } },
+    });
+    expect(canceled?.status).toBe('canceled');
+    expect(canceled?.content?.text).toBeUndefined();
+
+    // 同波次内直跳 Wave 3 settle（patch 模式未带 text）同样不通过 lostToolContentKeys 复活旧 text
+    ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'sub-wave',
+      toolKind: 'task',
+      status: 'completed',
+      mode: 'patch',
+      content: { text: 'Wave 2 result', subagent: { transcriptIds: ['c1'], wave: 2 } },
+    });
+    const canceledW3 = ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'sub-wave',
+      toolKind: 'task',
+      status: 'canceled',
+      mode: 'patch',
+      content: { subagent: { transcriptIds: ['c1'], wave: 3 } },
+    });
+    expect(canceledW3?.status).toBe('canceled');
+    expect(canceledW3?.content?.text).toBeUndefined();
+
+    // 即使跳过 emitOpen 直接在 mode: 'snapshot' 上以 wave=4 settle 且不带 content.text，也不得复活 Wave 2 报告
+    ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'sub-wave',
+      toolKind: 'task',
+      status: 'completed',
+      mode: 'snapshot',
+      content: { text: 'Wave 3 result', subagent: { transcriptIds: ['c1'], wave: 3 } },
+    });
+    const failedW4Snapshot = ctrl.emitSettle({
+      turnId: 1,
+      toolCallId: 'sub-wave',
+      toolKind: 'task',
+      status: 'failed',
+      mode: 'snapshot',
+      content: { subagent: { transcriptIds: ['c1'], wave: 4 } },
+    });
+    expect(failedW4Snapshot?.status).toBe('failed');
+    expect(failedW4Snapshot?.content?.text).toBeUndefined();
+  });
 });

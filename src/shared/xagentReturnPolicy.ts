@@ -2,7 +2,12 @@
  * xagentReturnPolicy — Auto-Return 触发策略与合并回传报文构建（纯函数）。
  */
 
-import { XAGENT_RETURN_DEBOUNCE_MS, type XAgentReturnMode, type XAgentTaskStatus } from './xagent';
+import {
+  XAGENT_MAX_AUTO_RETURNS_PER_ROUND,
+  XAGENT_RETURN_DEBOUNCE_MS,
+  type XAgentReturnMode,
+  type XAgentTaskStatus,
+} from './xagent';
 
 export const COMPOSER_TYPING_ACTIVE_WINDOW_MS = 15_000;
 
@@ -17,7 +22,12 @@ export interface EvaluateReturnPolicyInput {
   parentStatus: string | undefined;
   composerPresence?: ComposerPresenceSnapshot;
   pendingCount: number;
-  alreadyAutoReturnedThisRound: boolean;
+  /** 本轮用户交互以来已触发的自动回传次数（优先使用；未传时回落兼容 `alreadyAutoReturnedThisRound`）。 */
+  autoReturnCountThisRound?: number;
+  /** 单轮用户交互允许的自动回传上限（默认 `XAGENT_MAX_AUTO_RETURNS_PER_ROUND`）。 */
+  maxAutoReturnsPerRound?: number;
+  /** @deprecated 兼容旧调用方：等价于达到单轮上限。 */
+  alreadyAutoReturnedThisRound?: boolean;
   now: number;
 }
 
@@ -39,11 +49,16 @@ export function evaluateReturnPolicy(input: EvaluateReturnPolicyInput): ReturnPo
   if (input.returnMode === 'ask') {
     return { action: 'dispatch', mode: 'prompt_user' };
   }
-  if (input.alreadyAutoReturnedThisRound) {
-    return { action: 'skip', reason: 'already_returned_this_round' };
-  }
   if (input.parentStatus === 'running' || input.parentStatus === 'awaiting' || input.parentStatus === 'starting') {
     return { action: 'defer', reason: 'parent_busy', delayMs: XAGENT_RETURN_DEBOUNCE_MS };
+  }
+  const maxReturns = Math.max(1, input.maxAutoReturnsPerRound ?? XAGENT_MAX_AUTO_RETURNS_PER_ROUND);
+  const limitReached =
+    input.autoReturnCountThisRound !== undefined
+      ? input.autoReturnCountThisRound >= maxReturns
+      : input.alreadyAutoReturnedThisRound === true;
+  if (limitReached) {
+    return { action: 'skip', reason: 'already_returned_this_round' };
   }
   if (
     input.composerPresence?.active &&
@@ -76,11 +91,19 @@ export function formatMergedReturnPrompt(items: readonly XAgentReturnItem[]): st
     const label = item.role ? `${item.role} (${item.engine}${item.modelId ? `/${item.modelId}` : ''})` : `${item.engine}${item.modelId ? `/${item.modelId}` : ''}`;
     const sec = Math.max(0, Math.round(item.elapsedMs / 1000));
     lines.push(`### Task \`${item.taskId}\` · ${label} · ${item.status} · ${sec}s`);
-    if (item.error) {
-      lines.push(`Error: ${item.error}`);
-    } else if (item.resultSummary) {
-      lines.push(item.resultSummary);
-    } else {
+    const err = item.error?.trim() ? item.error : undefined;
+    const summary = item.resultSummary?.trim() ? item.resultSummary : undefined;
+    if (err) {
+      lines.push(`Error: ${err}`);
+    }
+    if (summary) {
+      if (err || item.status !== 'completed') {
+        lines.push(`Partial output (${item.status}):\n${summary}`);
+      } else {
+        lines.push(summary);
+      }
+    }
+    if (!err && !summary) {
       lines.push('(no output text)');
     }
     lines.push('');

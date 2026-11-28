@@ -174,12 +174,19 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(host.textContent).toContain('5s');
 
     toggleExpand();
+    const headerRow = host.querySelector('button[aria-expanded]') as HTMLElement;
+    expect(headerRow.textContent).toContain('后台任务');
+    expect(headerRow.textContent).not.toContain('npm run build');
+    expect(headerRow.textContent).not.toContain('3 事件');
+    expect(headerRow.textContent).not.toContain('5s');
+
     const collapsible = host.querySelector('.collapsible') as HTMLElement;
     expect(collapsible).not.toBeNull();
     expect(collapsible.classList.contains('open')).toBe(true);
     expect(collapsible.textContent).toContain('npm run build');
     expect(collapsible.textContent).toContain('compiling...');
     expect(collapsible.textContent).toContain('3 事件');
+    expect(collapsible.textContent).toContain('5s');
   });
 
   it('★ 子代理行不展示实时执行过程（thinking / tool:xxx），其他任务行照旧展示进度', () => {
@@ -198,21 +205,34 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(collapsible.textContent).toContain('compiling...');
   });
 
-  it('★ 点击行条切换原地折叠展开状态与 aria-expanded', () => {
+  it('★ 点击行条切换原地折叠展开状态与 aria-expanded，展开态主行隐藏单任务标题与耗时、收起后恢复', () => {
     render({
       sessionId: 's1',
-      tasks: [makeTask({ id: 't1', title: 'task 1' }), makeTask({ id: 't2', title: 'task 2' })],
+      tasks: [
+        makeTask({ id: 't1', title: 'task 1', eventCount: 2, elapsedMs: 3000 }),
+        makeTask({ id: 't2', title: 'task 2', eventCount: 4, elapsedMs: 8000 }),
+      ],
     });
 
     const row = host.querySelector('button[aria-expanded]') as HTMLButtonElement;
     const collapsible = host.querySelector('.collapsible') as HTMLElement;
     expect(row.getAttribute('aria-expanded')).toBe('false');
     expect(collapsible.classList.contains('open')).toBe(false);
+    expect(row.textContent).toContain('(2)');
+    expect(row.textContent).toContain('task 2');
+    expect(row.textContent).toContain('4 事件');
+    expect(row.textContent).toContain('8s');
 
     // 展开
     toggleExpand();
     expect(row.getAttribute('aria-expanded')).toBe('true');
     expect(collapsible.classList.contains('open')).toBe(true);
+    expect(row.textContent).toContain('后台任务');
+    expect(row.textContent).toContain('(2)');
+    expect(row.textContent).not.toContain('task 1');
+    expect(row.textContent).not.toContain('task 2');
+    expect(row.textContent).not.toContain('4 事件');
+    expect(row.textContent).not.toContain('8s');
     expect(collapsible.textContent).toContain('task 1');
     expect(collapsible.textContent).toContain('task 2');
 
@@ -220,6 +240,9 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     toggleExpand();
     expect(row.getAttribute('aria-expanded')).toBe('false');
     expect(collapsible.classList.contains('open')).toBe(false);
+    expect(row.textContent).toContain('task 2');
+    expect(row.textContent).toContain('4 事件');
+    expect(row.textContent).toContain('8s');
   });
 
   it('无原生台账时回落消息派生（Monitor 卡）', () => {
@@ -403,6 +426,13 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
     expect(onDispatch).toHaveBeenCalledTimes(1);
     expect(row.getAttribute('aria-expanded')).toBe('false');
     expect(showToast).toHaveBeenCalledWith('回传结果失败，请重试');
+
+    // 有待回传动作按钮（RailRow bare 模式）时展开：主行保留标题与回传按钮，隐藏单任务标题
+    toggleExpand();
+    expect(row.getAttribute('aria-expanded')).toBe('true');
+    expect(row.textContent).toContain('后台任务');
+    expect(row.textContent).not.toContain('claude · review');
+    expect(host.querySelector('[data-xagent-return-btn]')?.textContent).toContain('回传结果 (1)');
   });
 
   it('★ subagent 展开行不渲染中止钮，并展示失败任务 error 摘要', () => {
@@ -505,6 +535,73 @@ describe('BackgroundRailPill 移动端后台任务行条', () => {
       root.render(React.createElement(Probe, { ask: 1 }));
     });
     expect(latest).toBe(true);
+  });
+
+  it('★ 仅有宿主 XAgent 任务（hasEngineLedger=false）时仍合并消息派生的引擎后台卡，且不重复派生 xagent 卡', () => {
+    const xagentMsg = {
+      kind: 'tool_call',
+      id: 'msg-xa-1',
+      turnId: 1,
+      toolName: 'xagent',
+      toolKind: 'task',
+      title: 'duplicate xagent',
+      status: 'in_progress',
+      background: true,
+      createdAt: NOW - 4000,
+    } as unknown as RemoteMessage;
+    const nativeXAgent = makeTask({
+      id: 'xagent:xa-1',
+      kind: 'subagent',
+      owner: 'host',
+      title: 'Kimi · reviewer',
+    });
+
+    const items = buildBackgroundRailItems([nativeXAgent], [xagentMsg, makeMonitorMsg('msg-mon-1')], NOW, undefined, false);
+    expect(items.map((i) => i.key)).toEqual(['native:xagent:xa-1', 'derived:msg-mon-1']);
+
+    render({
+      sessionId: 's1',
+      tasks: [nativeXAgent],
+      hasEngineLedger: false,
+      messages: [xagentMsg, makeMonitorMsg('msg-mon-1')],
+      bg: { alive: 1, pending: 0 },
+    });
+    toggleExpand();
+    expect(host.textContent).toContain('Kimi · reviewer');
+    expect(host.textContent).toContain('watch server');
+    expect(host.textContent).not.toContain('duplicate xagent');
+  });
+
+  it('★ 原生台账任务仅带 toolCallId（缺 messageId）时从 messages 反查锚点并支持点击跳转', () => {
+    const onLocate = vi.fn();
+    const subMsg = {
+      kind: 'tool_call',
+      id: 'msg-sub-77',
+      turnId: 1,
+      toolCallId: 'call-sub-77',
+      toolName: 'invoke_subagent',
+      toolKind: 'task',
+      title: 'Final Auditor',
+      status: 'in_progress',
+      background: true,
+      createdAt: NOW - 2000,
+    } as unknown as RemoteMessage;
+    render({
+      sessionId: 's1',
+      tasks: [makeTask({ id: 'subagent:call-sub-77', kind: 'subagent', title: 'Final Auditor', toolCallId: 'call-sub-77' })],
+      messages: [subMsg],
+      onLocate,
+    });
+
+    toggleExpand();
+    const collapsible = host.querySelector('.collapsible') as HTMLElement;
+    const btn = Array.from(collapsible.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('Final Auditor'),
+    ) as HTMLButtonElement;
+    act(() => {
+      btn.click();
+    });
+    expect(onLocate).toHaveBeenCalledWith('msg-sub-77');
   });
 });
 

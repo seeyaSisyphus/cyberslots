@@ -77,7 +77,10 @@ export interface XAgentSessionPort {
     attachments?: string[],
     effort?: string,
     origin?: 'auto' | 'user',
+    ack?: 'dispatch',
+    onPostAckError?: (info: { reason: string; turnStarted: boolean }) => void,
   ): Promise<{ delivered?: boolean; reason?: string } | void>;
+  isDispatching?(sessionId: string): boolean;
   steer(sessionId: string, text: string, attachments?: string[]): Promise<boolean>;
   cancel(sessionId: string): Promise<void>;
   closeDerived(sessionId: string): Promise<void>;

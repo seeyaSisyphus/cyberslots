@@ -189,16 +189,21 @@ export class SubagentStream {
    * 追加正文（**非 delta 增量**：适配器传本段的增量文本）。
    * `line: false` = 不做自动行推导（行源由调用方 `setLine` 提供，opencode 口径）。
    */
-  pushText(delta: string, opts?: { line?: string | false; kind?: 'text' | 'think' }): void {
-    this.pushBody(delta, opts?.kind ?? 'text', opts?.line);
+  pushText(delta: string, opts?: { line?: string | false; kind?: 'text' | 'think'; ts?: number }): void {
+    this.pushBody(delta, opts?.kind ?? 'text', opts?.line, opts?.ts);
   }
 
   /** 追加思考（同 `pushText`，条目 kind = think）。 */
-  pushThink(delta: string, opts?: { line?: string | false }): void {
-    this.pushBody(delta, 'think', opts?.line);
+  pushThink(delta: string, opts?: { line?: string | false; ts?: number }): void {
+    this.pushBody(delta, 'think', opts?.line, opts?.ts);
   }
 
-  private pushBody(delta: string, kind: 'text' | 'think', lineOpt: string | false | undefined): void {
+  private pushBody(
+    delta: string,
+    kind: 'text' | 'think',
+    lineOpt: string | false | undefined,
+    ts?: number,
+  ): void {
     if (!delta) return;
     // 进度行源：正文尾缓冲的末行（claude/codex/KAP 口径）。
     this.buf = (this.buf + delta).slice(-SUBAGENT_BUF_TAIL);
@@ -227,7 +232,7 @@ export class SubagentStream {
       this.tailDirty = true;
       this.schedule();
     } else {
-      this.append({ kind, text: delta });
+      this.append({ kind, text: delta, ...(ts !== undefined ? { ts } : {}) });
     }
   }
 
@@ -243,6 +248,7 @@ export class SubagentStream {
     /** 工具入参 JSON 原文（全文，不计大小）。 */
     input?: string;
     toolKind?: string;
+    ts?: number;
   }): void {
     // **有值才建键**（与 `toolCard` 同一条纪律）：`text` 缺省时若写死 `''`，
     // 会给原本没有该键的引擎凭空加一个空 `text`。
@@ -256,6 +262,7 @@ export class SubagentStream {
       input: input.input,
       toolCallId: input.toolCallId,
       toolKind: input.toolKind,
+      ...(input.ts !== undefined ? { ts: input.ts } : {}),
     });
   }
 
@@ -266,6 +273,7 @@ export class SubagentStream {
     text?: string;
     output?: string;
     ok?: boolean;
+    ts?: number;
   }): void {
     const text = input.text ?? input.toolName;
     this.append({
@@ -274,6 +282,7 @@ export class SubagentStream {
       output: input.output,
       toolCallId: input.toolCallId,
       ok: input.ok !== false,
+      ...(input.ts !== undefined ? { ts: input.ts } : {}),
     });
   }
 
@@ -320,15 +329,25 @@ export class SubagentStream {
   }
 
   /**
+   * 追加一条父代理后续波次指令（Wave 2+ `user` 段落）：冲刷前段、清空行源并在转录流切出新回合。
+   */
+  pushUser(text: string, ts?: number): void {
+    if (!text.trim()) return;
+    this.clearLineSource();
+    this.append({ kind: 'user', text, ...(ts !== undefined ? { ts } : {}) });
+  }
+
+  /**
    * 追加一条系统行（子代理自身压缩/告警）。`notice` 不参与正文续写：它前后都是
    * 独立条目，渲染层按系统行呈现，绝不并入相邻模型正文。
    */
-  pushNotice(text: string, level?: 'info' | 'warning' | 'error'): void {
+  pushNotice(text: string, level?: 'info' | 'warning' | 'error', ts?: number): void {
     if (!text.trim()) return;
     this.append({
       kind: 'notice',
       text,
       ...(level !== undefined ? { noticeLevel: level } : {}),
+      ...(ts !== undefined ? { ts } : {}),
     });
   }
 
@@ -407,12 +426,12 @@ export class SubagentStream {
   }
 
   /** 追加条目：**先冲刷在途正文尾条再落新条目**（结构事件时序契约）。 */
-  private append(entry: Omit<SubagentTranscriptEntry, 'seq' | 'ts'>): void {
+  private append(entry: Omit<SubagentTranscriptEntry, 'seq' | 'ts'> & { ts?: number }): void {
     this.coalescer.flush();
     // 上一段正文**收笔**：把累积全文一次性写回它的条目（每段一次 O(n)，不是每 delta 一次）。
     this.sealOpenText();
     this.nextSeq += 1;
-    const full: SubagentTranscriptEntry = { ...entry, seq: this.nextSeq, ts: Date.now() };
+    const full: SubagentTranscriptEntry = { ...entry, seq: this.nextSeq, ts: entry.ts ?? Date.now() };
     this.entries.push(full);
     if (this.entries.length > this.max) this.entries.splice(0, this.entries.length - this.max);
     // 工具调用 / 结果都打断正文续写（其后的 text 要另起一条）。

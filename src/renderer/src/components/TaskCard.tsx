@@ -37,7 +37,6 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
   const summary = c?.text;
   const wait = c?.bgWait === true;
   const sub = c?.subagent;
-  const stats = sub?.stats;
   const progressLine = c?.progress?.line;
   const activity = c?.progress?.activity;
   const {
@@ -54,6 +53,8 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
     modelDrift,
     roleBadge,
     statsMissing,
+    settledStats,
+    expandedStats,
     hasDetail,
     showSweep,
     hasZoom,
@@ -69,6 +70,7 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
     taskPrompt: c?.taskPrompt,
     taskPromptMissing: c?.taskPromptMissing,
     summary,
+    durationMs: msg.durationMs,
     progressLine,
     activity,
     eventsCount: events.length,
@@ -202,6 +204,14 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
           {activity && <span className="ml-3"><SubagentLivenessChip activity={activity} /></span>}
         </div>
       )}
+      {!active && !open && settledStats && (
+        <div
+          data-subagent-footer="settled"
+          className="border-t border-line/60 bg-bg-panel px-3 py-1.5"
+        >
+          <SubagentStats stats={settledStats} compact />
+        </div>
+      )}
       <Collapsible open={open && hasDetail}>
         {legacyBatch ? (
           <>
@@ -247,7 +257,7 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
             转录的卡走下方旧面板，此处不含 `stats`，否则同一份用量会渲染两遍。 */}
         {(transcript.length > 0 || !!c?.taskPrompt) ? (
           <>
-            <SubagentTranscript entries={transcript} closed={!active} taskPrompt={c?.taskPrompt} taskPromptTruncated={c?.taskPromptTruncated} stats={stats} sessionId={sessionId} />
+            <SubagentTranscript entries={transcript} closed={!active} taskPrompt={c?.taskPrompt} taskPromptTruncated={c?.taskPromptTruncated} stats={expandedStats} sessionId={sessionId} />
             {/* 收卡摘要（子代理的结论，不属于过程流）：与旧版一致，仅展开时可见 ——
                 折叠态保持「只有标题行 + 进度行」的原样。任务书同文本的卡已在流首
                 渲染为「任务」段（briefOnly），此处不再重复。 */}
@@ -267,9 +277,9 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
             {/* 性能指标（旧卡）：与有转录分支同款呈现、同款「用量」标签，排在面板首位
                 （AGENTS.md 契约 29）。与上方分支互斥（本支恒 `transcript.length === 0`），
                 故不会与 `SubagentTranscript` 内的那份重复渲染。 */}
-            {stats && (
+            {expandedStats && (
               <div className="mb-2 border-b border-line pb-2">
-                <SubagentStats stats={stats} />
+                <SubagentStats stats={expandedStats} />
               </div>
             )}
             {events.length > 0 && (

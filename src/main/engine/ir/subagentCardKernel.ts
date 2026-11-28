@@ -60,6 +60,7 @@ export interface SubagentCardRecord {
   readonly receipt?: boolean;
   readonly bgTracking?: 'live' | 'detached';
   readonly runEpoch?: number;
+  readonly wave?: number;
   readonly splitSlot?: number;
   readonly pendingCloseUntilMs?: number;
   readonly pendingCloseStatus?: 'completed' | 'failed' | 'canceled';
@@ -89,6 +90,7 @@ export type SubagentCardSignal = SubagentSignalEvidence & {
   readonly receipt?: boolean;
   readonly bgTracking?: 'live' | 'detached';
   readonly runEpoch?: number;
+  readonly wave?: number;
   readonly splitSlot?: number;
   readonly immediate?: boolean;
   readonly emitFrame?: boolean;
@@ -210,6 +212,7 @@ export function buildSubagentMetaFromRecord(
     | 'modelsUsed'
     | 'stats'
     | 'runEpoch'
+    | 'wave'
     | 'resultSource'
   >,
 ): NonNullable<ToolCallContent['subagent']> | undefined {
@@ -231,6 +234,7 @@ export function buildSubagentMetaFromRecord(
       : {}),
     ...(record.stats ? { stats: { ...record.stats } } : {}),
     ...(record.runEpoch !== undefined ? { runEpoch: record.runEpoch } : {}),
+    ...(record.wave !== undefined && record.wave > 1 ? { wave: record.wave } : {}),
     ...(record.resultSource !== undefined ? { resultSource: record.resultSource } : {}),
   };
   return Object.keys(out).length > 0 ? out : undefined;
@@ -252,6 +256,7 @@ function buildRecordSignature(record: SubagentCardRecord): string {
     record.line ?? null,
     record.stats ?? null,
     record.runEpoch ?? null,
+    record.wave ?? null,
   ]);
 }
 
@@ -500,6 +505,14 @@ export function reduceSubagentCardKernel(
   if (!id) return noopSubagentResult(state);
   const existing = state.cards[id];
   const shouldEmit = signal.emitFrame !== false;
+  const waveAdvance =
+    existing !== undefined &&
+    signal.wave !== undefined &&
+    signal.wave > (existing.wave ?? 1);
+  const resolvedWave =
+    Math.max(existing?.wave ?? 1, signal.wave ?? 1) > 1
+      ? Math.max(existing?.wave ?? 1, signal.wave ?? 1)
+      : undefined;
 
   switch (signal.phase) {
     case 'opened': {
@@ -509,7 +522,7 @@ export function reduceSubagentCardKernel(
         p.splitCardsSupported &&
         signal.runEpoch !== undefined &&
         signal.runEpoch > (existing.runEpoch ?? 0);
-      if (existing && isTerminalStatus(existing.status) && !epochAdvance) {
+      if (existing && isTerminalStatus(existing.status) && !epochAdvance && !waveAdvance) {
         return noopSubagentResult(state, { duplicateIgnored: true });
       }
       const base = epochAdvance ? undefined : existing;
@@ -590,6 +603,7 @@ export function reduceSubagentCardKernel(
           : base?.runEpoch !== undefined
             ? { runEpoch: base.runEpoch }
             : {}),
+        ...(resolvedWave !== undefined ? { wave: resolvedWave } : {}),
         ...(signal.splitSlot !== undefined
           ? { splitSlot: signal.splitSlot }
           : base?.splitSlot !== undefined
@@ -598,7 +612,7 @@ export function reduceSubagentCardKernel(
         openedAtMs: base?.openedAtMs ?? atMs,
       };
       const sig = buildRecordSignature(nextRec);
-      const duplicate = base !== undefined && base.lastEmitSig === sig;
+      const duplicate = !waveAdvance && base !== undefined && base.lastEmitSig === sig;
       const stamped: SubagentCardRecord = { ...nextRec, lastEmitSig: sig };
       const frames: CanonicalFrame[] =
         shouldEmit && !duplicate
@@ -618,13 +632,24 @@ export function reduceSubagentCardKernel(
     }
 
     case 'meta': {
-      if (!existing || isTerminalStatus(existing.status)) {
+      if (!existing || (isTerminalStatus(existing.status) && !waveAdvance)) {
         return noopSubagentResult(state, { duplicateIgnored: existing !== undefined });
       }
       const mergedModel = mergeModelField(existing, signal.model, signal.modelSource);
       const nextRec: SubagentCardRecord = {
         ...existing,
         ...mergedModel,
+        ...(waveAdvance
+          ? {
+              status: 'in_progress' as const,
+              settledAtMs: undefined,
+              pendingCloseUntilMs: undefined,
+              pendingCloseStatus: undefined,
+              pendingCloseSummary: undefined,
+              pendingCloseMeta: undefined,
+            }
+          : {}),
+        ...(resolvedWave !== undefined ? { wave: resolvedWave } : {}),
         ...(signal.title !== undefined ? { title: signal.title } : {}),
         ...(signal.agentType !== undefined ? { agentType: signal.agentType } : {}),
         ...(signal.modelsUsed !== undefined ? { modelsUsed: [...signal.modelsUsed] } : {}),
@@ -640,7 +665,7 @@ export function reduceSubagentCardKernel(
         ...(signal.stats !== undefined ? { stats: { ...signal.stats } } : {}),
       };
       const sig = buildRecordSignature(nextRec);
-      if (sig === existing.lastEmitSig) {
+      if (!waveAdvance && sig === existing.lastEmitSig) {
         return noopSubagentResult(state, { duplicateIgnored: true });
       }
       const stamped: SubagentCardRecord = { ...nextRec, lastEmitSig: sig };
@@ -658,21 +683,36 @@ export function reduceSubagentCardKernel(
     }
 
     case 'progress': {
-      if (!existing || isTerminalStatus(existing.status)) {
+      if (!existing || (isTerminalStatus(existing.status) && !waveAdvance)) {
         return noopSubagentResult(state, { duplicateIgnored: existing !== undefined });
       }
       const hasTranscript = signal.transcript !== undefined && signal.transcript.length > 0;
       const incomingLine = signal.line !== undefined && signal.line.length > 0 ? signal.line : undefined;
-      const nextLine = incomingLine ?? existing.line;
+      const nextLine = waveAdvance ? incomingLine : (incomingLine ?? existing.line);
       const nextRec: SubagentCardRecord = {
         ...existing,
+        ...(waveAdvance
+          ? {
+              status: 'in_progress' as const,
+              settledAtMs: undefined,
+              pendingCloseUntilMs: undefined,
+              pendingCloseStatus: undefined,
+              pendingCloseSummary: undefined,
+              pendingCloseMeta: undefined,
+            }
+          : {}),
+        ...(resolvedWave !== undefined ? { wave: resolvedWave } : {}),
         turnId: existing.turnId > 0 ? existing.turnId : (signal.turnId ?? existing.turnId),
-        ...(signal.isBackground !== undefined ? { isBackground: signal.isBackground } : {}),
-        ...(nextLine !== undefined ? { line: nextLine } : {}),
+        ...(signal.isBackground !== undefined
+          ? { isBackground: signal.isBackground }
+          : waveAdvance
+            ? { isBackground: true }
+            : {}),
+        ...(nextLine !== undefined ? { line: nextLine } : { line: undefined }),
       };
       const sig = buildRecordSignature(nextRec);
       const lineChanged = incomingLine !== undefined && incomingLine !== existing.line;
-      if (!hasTranscript && !lineChanged && sig === existing.lastEmitSig) {
+      if (!waveAdvance && !hasTranscript && !lineChanged && sig === existing.lastEmitSig) {
         return noopSubagentResult(state, { duplicateIgnored: true });
       }
       const stamped: SubagentCardRecord = { ...nextRec, lastEmitSig: sig };
@@ -693,7 +733,7 @@ export function reduceSubagentCardKernel(
 
     case 'settled':
     case 'cancelled': {
-      if (existing && isTerminalStatus(existing.status)) {
+      if (existing && isTerminalStatus(existing.status) && !waveAdvance) {
         return noopSubagentResult(state, { duplicateIgnored: true });
       }
       const targetStatus: 'completed' | 'failed' | 'canceled' =
@@ -723,12 +763,14 @@ export function reduceSubagentCardKernel(
           ...(signal.sessionFile !== undefined ? { sessionFile: signal.sessionFile } : {}),
           ...(signal.resultSource !== undefined ? { resultSource: signal.resultSource } : {}),
           ...(signal.runEpoch !== undefined ? { runEpoch: signal.runEpoch } : {}),
+          ...(resolvedWave !== undefined ? { wave: resolvedWave } : {}),
         };
 
       const mergedModel = mergeModelField(base, signal.model, signal.modelSource);
       const mergedRec: SubagentCardRecord = {
         ...base,
         turnId: base.turnId > 0 ? base.turnId : (signal.turnId ?? 0),
+        ...(resolvedWave !== undefined ? { wave: resolvedWave } : {}),
         ...(signal.title !== undefined ? { title: signal.title } : {}),
         ...(signal.agentType !== undefined ? { agentType: signal.agentType } : {}),
         ...mergedModel,

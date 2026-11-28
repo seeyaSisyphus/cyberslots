@@ -71,6 +71,9 @@ function mergeContent(
 ): ToolCallContent | undefined {
   if (patch === undefined) return previous;
   const merged: Record<string, unknown> = { ...(previous ?? {}) };
+  const prevWave = previous?.subagent?.wave ?? 1;
+  const nextWave = patch.subagent?.wave ?? 1;
+  const waveAdvanced = nextWave > prevWave;
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;
     const before = merged[key];
@@ -82,10 +85,18 @@ function mergeContent(
       if (key === 'subagent' && !('ids' in value) && Array.isArray(before.ids) && before.ids.length > 0) {
         delete next.ids;
       }
+      if (key === 'subagent') {
+        const maxWave = Math.max(prevWave, nextWave);
+        if (maxWave > 1) next.wave = maxWave;
+        else delete next.wave;
+      }
       merged[key] = next;
     } else {
       merged[key] = value;
     }
+  }
+  if (waveAdvanced && patch.text === undefined) {
+    delete merged.text;
   }
   return Object.keys(merged).length > 0 ? (merged as ToolCallContent) : undefined;
 }
@@ -183,6 +194,13 @@ export class ToolCardRegistry {
       throw new Error(
         `ToolCardRegistry：${card.toolCallId} 属于 turn ${card.turnId}，不能跨回合写到 turn ${turnId}`,
       );
+    }
+    const prevWave = card.content?.subagent?.wave ?? 1;
+    const nextWave = patch.content?.subagent?.wave ?? 1;
+    const waveAdvanced = nextWave > prevWave;
+    if (waveAdvanced) {
+      // 原卡复醒进入新波次：显式解锁终态，防止取消/快照收尾复活上一波次遗留的 content.text。
+      card.terminal = false;
     }
     if (patch.toolName !== undefined) card.toolName = patch.toolName;
     if (patch.toolKind !== undefined) card.toolKind = patch.toolKind;

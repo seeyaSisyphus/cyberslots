@@ -73,6 +73,10 @@ function summarizeTranscriptEntries(
       lines.push(line);
       continue;
     }
+    if (entry.kind === 'user' && entry.text?.trim()) {
+      lines.push(`- [后续指令] ${clipInline(entry.text.replace(/\s+/g, ' '), SUBAGENT_HANDOVER_TEXT_MAX_CHARS)}`);
+      continue;
+    }
     if (entry.kind === 'text' && entry.text?.trim()) {
       lines.push(`- [阶段输出] ${clipInline(entry.text.replace(/\s+/g, ' '), SUBAGENT_HANDOVER_TEXT_MAX_CHARS)}`);
       continue;

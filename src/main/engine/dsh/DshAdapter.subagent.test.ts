@@ -1037,4 +1037,141 @@ describe('dsh 子代理卡 · 子会话实时流（运行中可见）', () => {
     expect(completedCard?.content?.subagent?.name).toBe('reviewer');
     expect(completedCard?.content?.bgTracking).toBe('detached');
   });
+
+  it('★ 结算后补明细把 sessionStats.toolCalls 透传为 subagent.stats.totalToolUseCount（含显式 0）', async () => {
+    const withTools = JSON.parse(JSON.stringify(CHILD_PROJ)) as typeof CHILD_PROJ & {
+      values: { sessionStats?: { toolCalls?: number } };
+    };
+    withTools.values.sessionStats = { toolCalls: 6 };
+    const h = makeHydratingAdapter(withTools);
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-tools', '带工具子代理', '查'));
+    h.feed(catalogFrame(3, CHILD_A, '带工具子代理'));
+    h.feed(settledFrame(4, CHILD_A, 'subagent finished', 'done'));
+
+    await until(() => upserts(h.events).some((f) => f.content?.subagent?.stats !== undefined));
+    const patch = upserts(h.events).filter((f) => f.content?.subagent?.stats !== undefined).at(-1);
+    expect(patch?.content?.subagent?.stats).toEqual({ totalTokens: 623, totalToolUseCount: 6 });
+
+    const zeroToolsOnly = {
+      values: {
+        modelSelection: { lastUsed: { provider: 'p', model: 'm' } },
+        tokenUsage: { uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
+        sessionStats: { toolCalls: 0 },
+      },
+    };
+    const hZero = makeHydratingAdapter(zeroToolsOnly);
+    hZero.feed(wire('turn/start', 1, { turn: 1 }));
+    hZero.feed(dispatchFrame(2, 'call-zero-tools', '零工具子代理', '查'));
+    hZero.feed(catalogFrame(3, CHILD_A, '零工具子代理'));
+    hZero.feed(settledFrame(4, CHILD_A, 'subagent finished', 'done'));
+
+    await until(() => upserts(hZero.events).some((f) => f.content?.subagent?.stats !== undefined));
+    const patchZero = upserts(hZero.events).filter((f) => f.content?.subagent?.stats !== undefined).at(-1);
+    expect(patchZero?.content?.subagent?.stats).toEqual({ totalToolUseCount: 0 });
+  });
+
+  it('★ 首次补读失败后重复结算可补回 stats；continuable 续跑增量更新 stats（同值重复仍静默）', async () => {
+    let callCount = 0;
+    const h = makeHydratingAdapter({} as unknown as Record<string, unknown>);
+    vi.stubGlobal('fetch', async (url: string) => {
+      h.urls.push(url);
+      callCount += 1;
+      if (callCount === 1) {
+        return new Response(
+          JSON.stringify({ type: 'server-response', rpcId: 'x', result: { ok: false, error: { code: 'e', message: 'tmp' } } }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          type: 'server-response',
+          rpcId: 'x',
+          result: {
+            ok: true,
+            value: {
+              asOfSeq: 9,
+              values: {
+                modelSelection: { lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash' } },
+                tokenUsage:
+                  callCount === 2
+                    ? { uncachedInputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 23 }
+                    : { uncachedInputTokens: 900, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 50 },
+                sessionStats: { toolCalls: callCount === 2 ? 2 : 5 },
+              },
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    });
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-retry', '重试子代理', 'x'));
+    h.feed(catalogFrame(3, CHILD_A, '重试子代理'));
+    h.feed(settledFrame(4, CHILD_A, 'subagent finished', 'done'));
+    await until(() => callCount >= 1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(upserts(h.events).some((f) => f.content?.subagent?.stats !== undefined)).toBe(false);
+
+    // 重复结算 #1：恢复 stats
+    h.feed(settledFrame(5, CHILD_A, 'subagent finished again', 'done2'));
+    await until(() => upserts(h.events).some((f) => f.content?.subagent?.stats?.totalTokens === 623));
+    expect(upserts(h.events).at(-1)?.content?.subagent?.stats).toEqual({ totalTokens: 623, totalToolUseCount: 2 });
+
+    // 重复结算 #2：续跑增量更新 stats
+    h.feed(settledFrame(6, CHILD_A, 'subagent finished wave2', 'done3'));
+    await until(() => upserts(h.events).some((f) => f.content?.subagent?.stats?.totalTokens === 1050));
+    expect(upserts(h.events).at(-1)?.content?.subagent?.stats).toEqual({ totalTokens: 1050, totalToolUseCount: 5 });
+  });
+
+  it('★ 并发乱序补读：较早发起但晚返回的旧响应不得回退卡面 stats', async () => {
+    const deferred: Array<(res: Response) => void> = [];
+    const h = makeHydratingAdapter({} as unknown as Record<string, unknown>);
+    vi.stubGlobal('fetch', (url: string) => {
+      h.urls.push(url);
+      return new Promise<Response>((resolve) => {
+        deferred.push(resolve);
+      });
+    });
+    const makeProjRes = (input: number, toolCalls: number) =>
+      new Response(
+        JSON.stringify({
+          type: 'server-response',
+          rpcId: 'x',
+          result: {
+            ok: true,
+            value: {
+              asOfSeq: 9,
+              values: {
+                modelSelection: { lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash' } },
+                tokenUsage: { uncachedInputTokens: input, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 23 },
+                sessionStats: { toolCalls },
+              },
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(dispatchFrame(2, 'call-race', '并发补读', 'x'));
+    h.feed(catalogFrame(3, CHILD_A, '并发补读'));
+    h.feed(settledFrame(4, CHILD_A, 'subagent finished', 'done-1'));
+    await until(() => deferred.length === 1);
+    h.feed(settledFrame(5, CHILD_A, 'subagent finished wave2', 'done-2'));
+    await until(() => deferred.length === 2);
+
+    // 请求 B（后发起）先返回较新 stats：1050 / 5
+    deferred[1]!(makeProjRes(927, 5));
+    await until(() => upserts(h.events).some((f) => f.content?.subagent?.stats?.totalTokens === 1050));
+    const countAfterNewer = upserts(h.events).filter((f) => f.content?.subagent?.stats !== undefined).length;
+
+    // 请求 A（先发起但慢）后返回较旧 stats：623 / 2 —— 不得把 stats 写回 623 / 2
+    deferred[0]!(makeProjRes(500, 2));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(upserts(h.events).filter((f) => f.content?.subagent?.stats !== undefined)).toHaveLength(countAfterNewer);
+    expect(upserts(h.events).filter((f) => f.content?.subagent?.stats !== undefined).at(-1)?.content?.subagent?.stats).toEqual({
+      totalTokens: 1050,
+      totalToolUseCount: 5,
+    });
+  });
 });

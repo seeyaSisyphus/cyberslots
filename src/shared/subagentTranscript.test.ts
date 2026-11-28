@@ -620,3 +620,49 @@ describe('truncateMiddle 头尾刀口代理对安全', () => {
     expect(out.startsWith('\ude00')).toBe(false);
   });
 });
+
+describe('buildTranscriptMessages 多波次续跑（kind: user + 分回合 turn_end）', () => {
+  it('遇 user 条目自动封闭上一波次（turn_end）并递增 turnId；进行中 Wave 2 不封尾', () => {
+    const entries = [
+      { seq: 1, kind: 'tool_call' as const, toolCallId: 'w1-t1', toolName: 'read_file', ts: 10 },
+      { seq: 2, kind: 'tool_result' as const, toolCallId: 'w1-t1', ok: true, output: 'ok', ts: 15 },
+      { seq: 3, kind: 'text' as const, text: 'Wave 1 完整审核报告', ts: 20 },
+      { seq: 4, kind: 'user' as const, text: '请继续核查 Wave 2', ts: 30 },
+      { seq: 5, kind: 'tool_call' as const, toolCallId: 'w2-t1', toolName: 'read_file', ts: 40 },
+    ];
+    const live = buildTranscriptMessages(entries, { closed: false });
+    expect(live.map((m) => [m.kind, m.turnId])).toEqual([
+      ['tool_call', 0],
+      ['text', 0],
+      ['turn_end', 0],
+      ['user', 1],
+      ['tool_call', 1],
+    ]);
+    expect(live[2]).toMatchObject({ kind: 'turn_end', turnId: 0, createdAt: 20 });
+    expect(live[3]).toMatchObject({ id: 'st-user-4', kind: 'user', turnId: 1, text: '请继续核查 Wave 2' });
+    expect(live[4]).toMatchObject({ kind: 'tool_call', status: 'in_progress', turnId: 1 });
+
+    const closed = buildTranscriptMessages(
+      [...entries, { seq: 6, kind: 'text' as const, text: 'Wave 2 结论', ts: 50 }],
+      { closed: true },
+    );
+    expect(closed.at(-1)).toMatchObject({ id: 'st-end', kind: 'turn_end', turnId: 1, createdAt: 50 });
+  });
+
+  it('send_message 报告与简短 ack 按 \\n\\n 分段后，短/长摘要均被 shouldRenderSubagentResult 自动去重', () => {
+    const shortReport = '4 项 P0 确认完成';
+    const ack = '已完成核验并发送给主代理。';
+    expect(
+      shouldRenderSubagentResult({
+        summary: shortReport,
+        taskPrompt: '请核验',
+        entries: [
+          { kind: 'text', text: shortReport },
+          { kind: 'text', text: `\n\n${ack}` },
+        ],
+        receipt: undefined,
+        statsPresent: true,
+      }),
+    ).toBe(false);
+  });
+});

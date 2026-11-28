@@ -8,7 +8,7 @@ import { buildStream, foldFinishedTurns } from '@shared/turnFold';
 import type { EngineEvent, EngineId, PermissionMode, SessionMeta, SessionStatus, UnifiedMessage, UsageInfo } from '@shared/types';
 import type { XAgentEngineSnapshot } from '@shared/xagentResolve';
 import type { XAgentSettings, XAgentTaskPublicView } from '@shared/xagent';
-import { DEFAULT_XAGENT_SETTINGS } from '@shared/xagent';
+import { DEFAULT_XAGENT_SETTINGS, XAGENT_RETURN_DEBOUNCE_MS } from '@shared/xagent';
 import { EngineStartError } from '../engine/engineError';
 import { McpLoopback } from '../infra/mcpLoopback';
 import { log } from '../log/logger';
@@ -46,7 +46,21 @@ class FakeSessionHarness implements XAgentSessionPort {
   sessions = new Map<string, FakeSession>();
   hostEvents = new Map<string, EngineEvent[]>();
   linkedPairs: Array<[string, string]> = [];
-  prompts: Array<{ sessionId: string; text: string; origin?: string }> = [];
+  prompts: Array<{
+    sessionId: string;
+    text: string;
+    origin?: string;
+    ack?: 'dispatch';
+    onPostAckError?: (info: { reason: string; turnStarted: boolean }) => void;
+  }> = [];
+  promptHook?: (
+    sessionId: string,
+    origin?: 'auto' | 'user',
+    ack?: 'dispatch',
+    onPostAckError?: (info: { reason: string; turnStarted: boolean }) => void,
+  ) => Promise<{ delivered?: boolean; reason?: string } | void> | { delivered?: boolean; reason?: string } | void;
+  dispatchingSessions = new Set<string>();
+  keepIdleOnPrompt = false;
   steers: Array<{ sessionId: string; text: string }> = [];
   permissionAnswers: Array<{ sessionId: string; requestId: string; optionId?: string }> = [];
   deletedIds: string[] = [];
@@ -93,7 +107,10 @@ class FakeSessionHarness implements XAgentSessionPort {
 
   setStatus(sessionId: string, status: SessionStatus): void {
     const s = this.sessions.get(sessionId);
-    if (s) s.meta.status = status;
+    if (s) {
+      s.meta.status = status;
+      s.blockingStatus = status === 'running' || status === 'awaiting' ? status : null;
+    }
   }
 
   metaOf(sessionId: string): SessionMeta | undefined {
@@ -134,16 +151,36 @@ class FakeSessionHarness implements XAgentSessionPort {
     return meta;
   }
 
-  async prompt(sessionId: string, text: string, _attachments?: string[], _effort?: string, origin?: 'auto' | 'user') {
+  isDispatching(sessionId: string): boolean {
+    return this.dispatchingSessions.has(sessionId);
+  }
+
+  async prompt(
+    sessionId: string,
+    text: string,
+    _attachments?: string[],
+    _effort?: string,
+    origin?: 'auto' | 'user',
+    ack?: 'dispatch',
+    onPostAckError?: (info: { reason: string; turnStarted: boolean }) => void,
+  ) {
     const s = this.sessions.get(sessionId);
     if (!s) return { delivered: false, reason: 'missing_session' };
     if (this.closingSessions.has(sessionId)) throw new Error('Session is closing');
     if (origin === 'auto' && (s.meta.status === 'running' || s.meta.status === 'awaiting')) {
       return { delivered: false, reason: 'AUTOMATED_PROMPT_BLOCKED' };
     }
-    this.prompts.push({ sessionId, text, origin });
-    s.meta.status = 'running';
-    s.blockingStatus = 'running';
+    if (this.promptHook) {
+      const hookRes = await this.promptHook(sessionId, origin, ack, onPostAckError);
+      if (hookRes && typeof hookRes === 'object' && hookRes.delivered === false) {
+        return hookRes;
+      }
+    }
+    this.prompts.push({ sessionId, text, origin, ack, onPostAckError });
+    if (!this.keepIdleOnPrompt) {
+      s.meta.status = 'running';
+      s.blockingStatus = 'running';
+    }
     return { delivered: true };
   }
 
@@ -255,6 +292,8 @@ class FakeSessionHarness implements XAgentSessionPort {
   linkChanges(parentSessionId: string, childSessionId: string): void {
     this.linkedPairs.push([parentSessionId, childSessionId]);
   }
+
+  absorbChanges?: (parentSessionId: string, childSessionId: string) => Promise<void> | void;
 
   estimateCostUsd(_sessionId: string, usage: UsageInfo): number | undefined {
     return ((usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)) * 0.00001;
@@ -594,6 +633,536 @@ describe('XAgentService', () => {
 
     const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('dispatches Auto-Return with ack="dispatch", supports multi-round loops, and trips cap to ask fallback with user/manual reset', async () => {
+    harness.addParent('p-loop', 'claude');
+    const loopService = new XAgentService({
+      sessions: harness,
+      catalog: {
+        getCatalog: () => [{ id: 'codex', available: true, defaultModelId: 'gpt-5', models: [{ id: 'gpt-5' }] }],
+      },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      notify: {
+        onTasksChanged: (_parentSessionId, tasks) => notifications.tasks.push(tasks),
+        onAskReturnReady: (parentSessionId, tasks) => notifications.askReady.push({ parentSessionId, tasks }),
+      },
+      returnDebounceMs: 3_000,
+      maxAutoReturnsPerRound: 2,
+      settleOverrides: { settleMs: 10, verifyMs: 20, busyMaxWaitMs: 100, bgDrainMaxWaitMs: 100 },
+    });
+
+    try {
+      // Round 1 (within same user turn): spawns task 1 -> auto-returns with ack:'dispatch'
+      const r1 = parseResult(await loopService.handleToolCall('p-loop', 'agent_spawn', { engine: 'codex', prompt: 'review 1' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r1.taskId as string)!.childSessionId!, 'review 1 rejected');
+      await vi.advanceTimersByTimeAsync(3_100);
+
+      const p1 = harness.prompts.filter((p) => p.sessionId === 'p-loop');
+      expect(p1).toHaveLength(1);
+      expect(p1[0]!.ack).toBe('dispatch');
+      expect(p1[0]!.text).toContain('review 1 rejected');
+      expect(store.get(r1.taskId as string)?.returnedToParent).toBe(true);
+
+      // Round 2 (same user turn, NO onParentUserTurn): parent finishes turn, spawns re-review -> auto-returns again!
+      harness.setStatus('p-loop', 'idle');
+      harness.sessions.get('p-loop')!.blockingStatus = null;
+      const r2 = parseResult(await loopService.handleToolCall('p-loop', 'agent_spawn', { engine: 'codex', prompt: 'review 2' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r2.taskId as string)!.childSessionId!, 'review 2 rejected');
+      await vi.advanceTimersByTimeAsync(3_100);
+
+      const p2 = harness.prompts.filter((p) => p.sessionId === 'p-loop');
+      expect(p2).toHaveLength(2);
+      expect(p2[1]!.text).toContain('review 2 rejected');
+      expect(store.get(r2.taskId as string)?.returnedToParent).toBe(true);
+
+      // Round 3 hits maxAutoReturnsPerRound=2 -> skips with already_returned_this_round AND notifies ask fallback
+      harness.setStatus('p-loop', 'idle');
+      harness.sessions.get('p-loop')!.blockingStatus = null;
+      const r3 = parseResult(await loopService.handleToolCall('p-loop', 'agent_spawn', { engine: 'codex', prompt: 'review 3' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r3.taskId as string)!.childSessionId!, 'review 3 result');
+      await vi.advanceTimersByTimeAsync(3_100);
+
+      expect(harness.prompts.filter((p) => p.sessionId === 'p-loop')).toHaveLength(2);
+      expect(store.get(r3.taskId as string)?.returnedToParent).toBeFalsy();
+      expect(loopService.hasPendingAutoReturn('p-loop')).toBe(false);
+      expect(loopService.countPendingAskReturns('p-loop')).toBe(1);
+      expect(loopService.listParentSignals()['p-loop']?.askReturnPending).toBe(true);
+      expect(notifications.askReady).toHaveLength(1);
+      expect(notifications.askReady[0]!.tasks.map((t) => t.taskId)).toEqual([r3.taskId]);
+
+      // Subsequent composerPresence(false) / onParentTurnEnded must NOT spam return.scheduled while capped
+      const scheduledBefore = capturedLogs.filter((e) => e.data.event === 'return.scheduled').length;
+      loopService.setComposerPresence('p-loop', false);
+      loopService.onParentTurnEnded('p-loop');
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(capturedLogs.filter((e) => e.data.event === 'return.scheduled').length).toBe(scheduledBefore);
+
+      // Manual dispatchPendingReturn sends task 3 with ack:'dispatch', clears ask banner, AND resets round budget for task 4
+      const manual = await loopService.dispatchPendingReturn('p-loop');
+      expect(manual).toEqual({ dispatched: true, count: 1 });
+      expect(store.get(r3.taskId as string)?.returnedToParent).toBe(true);
+      expect(loopService.countPendingAskReturns('p-loop')).toBe(0);
+      expect(notifications.askReady.at(-1)?.tasks).toEqual([]);
+      expect(harness.prompts.filter((p) => p.sessionId === 'p-loop')[2]!.ack).toBe('dispatch');
+
+      harness.setStatus('p-loop', 'idle');
+      harness.sessions.get('p-loop')!.blockingStatus = null;
+      const r4 = parseResult(await loopService.handleToolCall('p-loop', 'agent_spawn', { engine: 'codex', prompt: 'review 4' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r4.taskId as string)!.childSessionId!, 'review 4 pass');
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(harness.prompts.filter((p) => p.sessionId === 'p-loop')).toHaveLength(4);
+
+      const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+      expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+    } finally {
+      await loopService.dispose();
+    }
+  });
+
+  it('prevents duplicate Auto-Return while pre-dispatch ensureRuntime is in flight, and releases inAutoDispatch right on ack', async () => {
+    harness.addParent('p-flight', 'claude');
+    let releasePreDispatch!: () => void;
+    let hookCalls = 0;
+    harness.promptHook = (sid, origin) => {
+      if (sid === 'p-flight' && origin === 'auto') {
+        hookCalls += 1;
+        return new Promise<void>((resolve) => {
+          releasePreDispatch = resolve;
+        });
+      }
+      return undefined;
+    };
+
+    const cappedService = new XAgentService({
+      sessions: harness,
+      catalog: {
+        getCatalog: () => [{ id: 'codex', available: true, defaultModelId: 'gpt-5', models: [{ id: 'gpt-5' }] }],
+      },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      returnDebounceMs: 3_000,
+      maxAutoReturnsPerRound: 1,
+      settleOverrides: { settleMs: 10, verifyMs: 20, busyMaxWaitMs: 100, bgDrainMaxWaitMs: 100 },
+    });
+
+    try {
+      const r1 = parseResult(await cappedService.handleToolCall('p-flight', 'agent_spawn', { engine: 'codex', prompt: 'task 1' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r1.taskId as string)!.childSessionId!, 'done 1');
+      await vi.advanceTimersByTimeAsync(3_050);
+
+      // Pre-dispatch is still awaiting ensureRuntime: inAutoDispatch holds hasPendingAutoReturn=true and blocks re-entry
+      expect(hookCalls).toBe(1);
+      expect(cappedService.hasPendingAutoReturn('p-flight')).toBe(true);
+      cappedService.setComposerPresence('p-flight', false);
+      cappedService.onParentTurnEnded('p-flight');
+      await vi.advanceTimersByTimeAsync(3_500);
+      expect(hookCalls).toBe(1);
+
+      // Once ack:'dispatch' settles, inAutoDispatch releases immediately while parent is running;
+      // a subsequent user turn/steer notification is NOT swallowed!
+      releasePreDispatch();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(store.get(r1.taskId as string)?.returnedToParent).toBe(true);
+      expect(harness.statusOf('p-flight')).toBe('running');
+
+      cappedService.onParentUserTurn('p-flight');
+      harness.setStatus('p-flight', 'idle');
+      harness.sessions.get('p-flight')!.blockingStatus = null;
+      harness.promptHook = undefined;
+
+      const r2 = parseResult(await cappedService.handleToolCall('p-flight', 'agent_spawn', { engine: 'codex', prompt: 'task 2' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r2.taskId as string)!.childSessionId!, 'done 2');
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(harness.prompts.filter((p) => p.sessionId === 'p-flight')).toHaveLength(2);
+    } finally {
+      await cappedService.dispose();
+    }
+  });
+
+  it('defers Auto-Return when isDispatching=true with idle status, recovers post-ack pre-turn failure, and honors user reset during inAutoDispatch', async () => {
+    harness.addParent('p-race', 'claude');
+    const raceService = new XAgentService({
+      sessions: harness,
+      catalog: {
+        getCatalog: () => [{ id: 'codex', available: true, defaultModelId: 'gpt-5', models: [{ id: 'gpt-5' }] }],
+      },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      notify: {
+        onTasksChanged: (_pid, tasks) => notifications.tasks.push(tasks),
+        onAskReturnReady: (parentSessionId, tasks) => notifications.askReady.push({ parentSessionId, tasks }),
+      },
+      returnDebounceMs: 1_000,
+      maxAutoReturnsPerRound: 1,
+      settleOverrides: { settleMs: 10, verifyMs: 20, busyMaxWaitMs: 100, bgDrainMaxWaitMs: 100 },
+    });
+
+    try {
+      // 1. Parent status is still 'idle' while isDispatching=true (ack:'dispatch' -> turn.started gap): must defer, NOT collide
+      harness.dispatchingSessions.add('p-race');
+      const r1 = parseResult(await raceService.handleToolCall('p-race', 'agent_spawn', { engine: 'codex', prompt: 'gap task' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r1.taskId as string)!.childSessionId!, 'gap done');
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(harness.prompts.filter((p) => p.sessionId === 'p-race')).toHaveLength(0);
+
+      // Once dispatching clears, deferred auto-return fires; simulate post-ack pre-turn error -> rollback & retry succeeds
+      harness.dispatchingSessions.delete('p-race');
+      harness.keepIdleOnPrompt = true;
+      await vi.advanceTimersByTimeAsync(1_100);
+      const firstPrompt = harness.prompts.filter((p) => p.sessionId === 'p-race')[0]!;
+      expect(firstPrompt).toBeDefined();
+      expect(store.get(r1.taskId as string)?.returnedToParent).toBe(true);
+
+      // Trigger post-ack error BEFORE turnStarted: must rollback returnedToParent & autoReturnCount and retry
+      firstPrompt.onPostAckError?.({ reason: 'EPIPE before turn', turnStarted: false });
+      expect(store.get(r1.taskId as string)?.returnedToParent).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(harness.prompts.filter((p) => p.sessionId === 'p-race')).toHaveLength(2);
+      expect(store.get(r1.taskId as string)?.returnedToParent).toBe(true);
+
+      // Post-ack error AFTER turnStarted must NOT blindly rollback or duplicate prompt
+      const secondPrompt = harness.prompts.filter((p) => p.sessionId === 'p-race')[1]!;
+      secondPrompt.onPostAckError?.({ reason: 'mid-turn disconnect', turnStarted: true });
+      expect(store.get(r1.taskId as string)?.returnedToParent).toBe(true);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(harness.prompts.filter((p) => p.sessionId === 'p-race')).toHaveLength(2);
+
+      // 2. Hit cap -> ask banner emitted; onParentUserTurn authoritatively clears ask banner even if called mid-inAutoDispatch
+      const r2 = parseResult(await raceService.handleToolCall('p-race', 'agent_spawn', { engine: 'codex', prompt: 'capped task' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r2.taskId as string)!.childSessionId!, 'capped done');
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(notifications.askReady.at(-1)?.tasks.map((t) => t.taskId)).toEqual([r2.taskId]);
+
+      raceService.onParentUserTurn('p-race');
+      expect(notifications.askReady.at(-1)?.tasks).toEqual([]);
+      expect(raceService.countPendingAskReturns('p-race')).toBe(0);
+
+      // 3. During inAutoDispatch (slow ensureRuntime), a new user turn resets roundGen; if that in-flight auto-dispatch fails,
+      //    it must NOT corrupt the new round's budget or trigger dispatch_exhausted, and dispatchPending must not kill t3's timer!
+      let rejectPreDispatch!: (err: Error) => void;
+      harness.promptHook = (sid, origin) => {
+        if (sid === 'p-race' && origin === 'auto') {
+          return new Promise<void>((_res, rej) => {
+            rejectPreDispatch = rej;
+          });
+        }
+        return undefined;
+      };
+      // Trigger auto-dispatch of r2 (still unreturned)
+      raceService.onParentTurnEnded('p-race');
+      await vi.advanceTimersByTimeAsync(1_050);
+
+      // While r2 is inAutoDispatch, spawn & finish r3 so a second timer is armed; calling dispatchPendingReturn must NOT kill r3's timer
+      const r3 = parseResult(await raceService.handleToolCall('p-race', 'agent_spawn', { engine: 'codex', prompt: 'concurrent task' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r3.taskId as string)!.childSessionId!, 'concurrent done');
+      await vi.advanceTimersByTimeAsync(100);
+      const concurrentManual = await raceService.dispatchPendingReturn('p-race');
+      expect(concurrentManual.dispatched).toBe(false);
+      expect(concurrentManual.reason).toBe('already_dispatching');
+
+      // User starts a new round while r2 is still inAutoDispatch, then r2's pre-dispatch fails
+      raceService.onParentUserTurn('p-race');
+      harness.promptHook = undefined;
+      rejectPreDispatch(new Error('preempted by user'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // Advance timer -> merged auto-return of r2 + r3 succeeds cleanly under the fresh user round (I10 clean!)
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(store.get(r2.taskId as string)?.returnedToParent).toBe(true);
+      expect(store.get(r3.taskId as string)?.returnedToParent).toBe(true);
+
+      const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+      expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+    } finally {
+      harness.keepIdleOnPrompt = false;
+      harness.dispatchingSessions.clear();
+      harness.promptHook = undefined;
+      await raceService.dispose();
+    }
+  });
+
+  it('closes I10 cleanly on manual dispatch failure during debounce window and ignores in-flight failures after parent close', async () => {
+    harness.addParent('p-manual', 'claude');
+    const svc = new XAgentService({
+      sessions: harness,
+      catalog: {
+        getCatalog: () => [{ id: 'codex', available: true, defaultModelId: 'gpt-5', models: [{ id: 'gpt-5' }] }],
+      },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      notify: {
+        onTasksChanged: (_pid, tasks) => notifications.tasks.push(tasks),
+        onAskReturnReady: (parentSessionId, tasks) => notifications.askReady.push({ parentSessionId, tasks }),
+      },
+      returnDebounceMs: 1_000,
+      settleOverrides: { settleMs: 10, verifyMs: 20, busyMaxWaitMs: 100, bgDrainMaxWaitMs: 100 },
+    });
+
+    try {
+      // 1. Task finishes -> arms 1s timer (return.scheduled). Parent becomes running, user clicks manual return -> fails,
+      //    must log return.skipped & re-schedule in always mode so I10 holds and task auto-returns once idle!
+      const r1 = parseResult(await svc.handleToolCall('p-manual', 'agent_spawn', { engine: 'codex', prompt: 'manual fail test' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r1.taskId as string)!.childSessionId!, 'manual fail payload');
+      await vi.advanceTimersByTimeAsync(100);
+
+      harness.setStatus('p-manual', 'running');
+      const failedManual = await svc.dispatchPendingReturn('p-manual');
+      expect(failedManual.dispatched).toBe(false);
+
+      // Once parent returns to idle, re-scheduled timer succeeds
+      harness.setStatus('p-manual', 'idle');
+      harness.sessions.get('p-manual')!.blockingStatus = null;
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(store.get(r1.taskId as string)?.returnedToParent).toBe(true);
+
+      // 2. Parent closes while auto-dispatch is awaiting ensureRuntime -> rejection must NOT emit dispatch_exhausted or onAskReturnReady
+      const askBeforeClose = notifications.askReady.length;
+      const r2 = parseResult(await svc.handleToolCall('p-manual', 'agent_spawn', { engine: 'codex', prompt: 'close mid-flight' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.setStatus('p-manual', 'idle');
+      harness.sessions.get('p-manual')!.blockingStatus = null;
+      let rejectClosed!: (err: Error) => void;
+      harness.promptHook = (sid, origin) => {
+        if (sid === 'p-manual' && origin === 'auto') {
+          return new Promise<void>((_res, rej) => {
+            rejectClosed = rej;
+          });
+        }
+        return undefined;
+      };
+      harness.completeChildTurn(store.get(r2.taskId as string)!.childSessionId!, 'close payload');
+      await vi.advanceTimersByTimeAsync(1_050);
+
+      await svc.onParentSessionClosed('p-manual');
+      harness.setStatus('p-manual', 'closed');
+      rejectClosed(new Error('Session closed'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(capturedLogs.some((e) => e.data.event === 'return.dispatch_exhausted')).toBe(false);
+      expect(notifications.askReady.slice(askBeforeClose).some((n) => n.tasks.length > 0)).toBe(false);
+
+      const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() + 65_000 });
+      expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+    } finally {
+      harness.promptHook = undefined;
+      await svc.dispose();
+    }
+  });
+
+  it('aligns retry exhaustion boundary (>3), suppresses mid-turn ask count, blocks manual while dispatching, and cleans up on archive/round-reset without I10 leaks', async () => {
+    harness.addParent('p-edge', 'claude');
+    const svc = new XAgentService({
+      sessions: harness,
+      catalog: {
+        getCatalog: () => [{ id: 'codex', available: true, defaultModelId: 'gpt-5', models: [{ id: 'gpt-5' }] }],
+      },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      notify: {
+        onTasksChanged: (_pid, tasks) => notifications.tasks.push(tasks),
+        onAskReturnReady: (parentSessionId, tasks) => notifications.askReady.push({ parentSessionId, tasks }),
+      },
+      returnDebounceMs: 1_000,
+      maxAutoReturnsPerRound: 1,
+      settleOverrides: { settleMs: 10, verifyMs: 20, busyMaxWaitMs: 100, bgDrainMaxWaitMs: 100 },
+    });
+
+    try {
+      // 1) P1-3(b): 触顶后父会话仍在 running 时，countPendingAskReturns 必须为 0（不得中途在手机端提前亮横幅）
+      const r1 = parseResult(await svc.handleToolCall('p-edge', 'agent_spawn', { engine: 'codex', prompt: 'turn 1' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r1.taskId as string)!.childSessionId!, 'done 1');
+      await vi.advanceTimersByTimeAsync(1_050);
+      // harness.prompt sets p-edge status='running' & blockingStatus='running'
+      expect(store.get(r1.taskId as string)?.returnedToParent).toBe(true);
+
+      const r2 = parseResult(await svc.handleToolCall('p-edge', 'agent_spawn', { engine: 'codex', prompt: 'turn 2 mid' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r2.taskId as string)!.childSessionId!, 'done 2 mid');
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(svc.countPendingAskReturns('p-edge')).toBe(0);
+      expect(notifications.askReady).toHaveLength(0);
+
+      // 父会话退出 running -> 防抖触发触顶降级 ask，此时双端才亮横幅
+      harness.setStatus('p-edge', 'idle');
+      harness.sessions.get('p-edge')!.blockingStatus = null;
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(svc.countPendingAskReturns('p-edge')).toBe(1);
+      expect(notifications.askReady.at(-1)?.tasks.map((t) => t.taskId)).toEqual([r2.taskId]);
+
+      // 2) P2-1: 手动回传遇 isDispatching=true（即使 status='idle'）必须返回 parent_busy 而非强插 prompt
+      const promptsBeforeManual = harness.prompts.filter((p) => p.sessionId === 'p-edge').length;
+      harness.dispatchingSessions.add('p-edge');
+      const blockedManual = await svc.dispatchPendingReturn('p-edge');
+      expect(blockedManual).toEqual({ dispatched: false, count: 1, reason: 'parent_busy' });
+      expect(harness.prompts.filter((p) => p.sessionId === 'p-edge')).toHaveLength(promptsBeforeManual);
+      harness.dispatchingSessions.delete('p-edge');
+
+      // 3) P1-3(a): MAX_AUTO_RETURN_RETRIES=3 边界对齐：第 3 次失败后仍在 4s 退避等待（countPendingAskReturns=0, hasPendingAutoReturn=true），
+      //    第 4 次失败才触发 dispatch_exhausted + ask；耗尽后新任务完成不重启死循环而刷新 ask
+      svc.onParentUserTurn('p-edge');
+      let failAttempts = 0;
+      harness.promptHook = (sid, origin) => {
+        if (sid === 'p-edge' && origin === 'auto') {
+          failAttempts += 1;
+          return Promise.reject(new Error(`transient fail #${failAttempts}`));
+        }
+        return undefined;
+      };
+      svc.onParentTurnEnded('p-edge');
+      // 初次派发失败（attempt 1 -> 1s 退避）
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(failAttempts).toBe(1);
+      expect(svc.countPendingAskReturns('p-edge')).toBe(0);
+      expect(svc.hasPendingAutoReturn('p-edge')).toBe(true);
+      // retry 1 失败（attempt 2 -> 2s 退避）
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(failAttempts).toBe(2);
+      expect(svc.countPendingAskReturns('p-edge')).toBe(0);
+      // retry 2 失败（attempt 3 -> 4s 退避）：仍未耗尽，countPendingAskReturns 必须为 0
+      await vi.advanceTimersByTimeAsync(2_050);
+      expect(failAttempts).toBe(3);
+      expect(svc.countPendingAskReturns('p-edge')).toBe(0);
+      expect(svc.hasPendingAutoReturn('p-edge')).toBe(true);
+      // retry 3 失败（attempt 4 > 3 -> dispatch_exhausted + ask）
+      await vi.advanceTimersByTimeAsync(4_050);
+      expect(failAttempts).toBe(4);
+      expect(svc.countPendingAskReturns('p-edge')).toBe(1);
+      expect(svc.hasPendingAutoReturn('p-edge')).toBe(false);
+      expect(notifications.askReady.at(-1)?.tasks.map((t) => t.taskId)).toEqual([r2.taskId]);
+
+      // 耗尽态下再来新终态任务：不发第 5 次自动回传，直接刷新 ask 列表含 2 条
+      const r3 = parseResult(await svc.handleToolCall('p-edge', 'agent_spawn', { engine: 'codex', prompt: 'late task' }));
+      await vi.advanceTimersByTimeAsync(1);
+      harness.completeChildTurn(store.get(r3.taskId as string)!.childSessionId!, 'late done');
+      await vi.advanceTimersByTimeAsync(1_050);
+      expect(failAttempts).toBe(4);
+      expect(notifications.askReady.at(-1)?.tasks.map((t) => t.taskId)).toEqual([r2.taskId, r3.taskId]);
+
+      // 4) P1-4: inAutoDispatch 期间用户开新轮次且切到 off，旧派发失败后必须补打 return.skipped('round_reset') 闭合 I10
+      svc.onParentUserTurn('p-edge');
+      let rejectRoundReset!: (err: Error) => void;
+      harness.promptHook = (sid, origin) => {
+        if (sid === 'p-edge' && origin === 'auto') {
+          return new Promise<void>((_res, rej) => {
+            rejectRoundReset = rej;
+          });
+        }
+        return undefined;
+      };
+      svc.onParentTurnEnded('p-edge');
+      await vi.advanceTimersByTimeAsync(1_050);
+      settingsState = { ...settingsState, defaultReturnMode: 'off' };
+      svc.onParentUserTurn('p-edge');
+      rejectRoundReset(new Error('aborted during round reset'));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(capturedLogs.some((e) => e.data.event === 'return.skipped' && e.data.reason === 'round_reset')).toBe(true);
+
+      // 5) P1-6: 父会话归档立即取消定时器、清 ask 与状态，且不唤醒已归档父会话
+      settingsState = { ...settingsState, defaultReturnMode: 'always' };
+      harness.promptHook = undefined;
+      const promptsBeforeArchive = harness.prompts.filter((p) => p.sessionId === 'p-edge').length;
+      svc.onParentTurnEnded('p-edge');
+      await vi.advanceTimersByTimeAsync(100);
+      harness.sessions.get('p-edge')!.meta.archived = true;
+      svc.onParentSessionArchived('p-edge');
+      expect(svc.hasPendingAutoReturn('p-edge')).toBe(false);
+      expect(svc.countPendingAskReturns('p-edge')).toBe(0);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(harness.prompts.filter((p) => p.sessionId === 'p-edge')).toHaveLength(promptsBeforeArchive);
+
+      const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() + 65_000 });
+      expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+    } finally {
+      harness.dispatchingSessions.clear();
+      harness.promptHook = undefined;
+      await svc.dispose();
+    }
+  });
+
+  it('emits authoritative empty askReturnReady in ask mode even after app restart when askPromptActive is empty', async () => {
+    harness.addParent('p-restart', 'claude');
+    settingsState = { ...settingsState, defaultReturnMode: 'ask' };
+
+    const seedTask = (id: string): void => {
+      store.upsert({
+        id,
+        parentSessionId: 'p-restart',
+        parentEngine: 'claude',
+        parentPermissionMode: 'default',
+        permissionMode: 'default',
+        engine: 'codex',
+        access: 'shared',
+        status: 'completed',
+        resultSummary: `persisted-${id}`,
+        startedAt: Date.now() - 1_000,
+        updatedAt: Date.now(),
+        endedAt: Date.now(),
+      });
+    };
+
+    // 模拟应用重启：store 中有持久化未回传终态任务，但全新 XAgentService 内存 askPromptActive 为空
+    seedTask('t-restart-1');
+    const restarted = new XAgentService({
+      sessions: harness,
+      catalog: { getCatalog: () => [{ id: 'codex', available: true, defaultModelId: 'gpt-5' }] },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      notify: {
+        onTasksChanged: (_pid, tasks) => notifications.tasks.push(tasks),
+        onAskReturnReady: (parentSessionId, tasks) => notifications.askReady.push({ parentSessionId, tasks }),
+      },
+      returnDebounceMs: 1_000,
+    });
+
+    try {
+      expect(restarted.countPendingAskReturns('p-restart')).toBe(1);
+
+      // 1) 重启后直接点手动回传：即使 askPromptActive 为空，也必须发空 askReturnReady([]) 供双端清横幅与刷新 runtime
+      const res = await restarted.dispatchPendingReturn('p-restart');
+      expect(res).toEqual({ dispatched: true, count: 1 });
+      expect(notifications.askReady.at(-1)).toEqual({ parentSessionId: 'p-restart', tasks: [] });
+
+      // 2) 重启后有未回传任务时用户发新回合：必须发空 askReturnReady([])，且 countPendingAskReturns/askReturnPending 同步归 0；
+      //    直到有新终态任务完成后再恢复全量未回传计数
+      harness.setStatus('p-restart', 'idle');
+      seedTask('t-restart-2');
+      expect(restarted.countPendingAskReturns('p-restart')).toBe(1);
+      expect(restarted.listParentSignals()['p-restart']?.askReturnPending).toBe(true);
+      const beforeUser = notifications.askReady.length;
+      restarted.onParentUserTurn('p-restart');
+      expect(notifications.askReady.slice(beforeUser)).toEqual([{ parentSessionId: 'p-restart', tasks: [] }]);
+      expect(restarted.countPendingAskReturns('p-restart')).toBe(0);
+      expect(restarted.listParentSignals()['p-restart']?.askReturnPending).toBeUndefined();
+
+      seedTask('t-restart-3');
+      expect(restarted.countPendingAskReturns('p-restart')).toBe(2);
+      expect(restarted.listParentSignals()['p-restart']?.askReturnPending).toBe(true);
+
+      // 3) 重启后有未回传任务时父会话归档：必须发空 askReturnReady([])
+      const beforeArchive = notifications.askReady.length;
+      harness.sessions.get('p-restart')!.meta.archived = true;
+      restarted.onParentSessionArchived('p-restart');
+      expect(notifications.askReady.slice(beforeArchive)).toEqual([{ parentSessionId: 'p-restart', tasks: [] }]);
+    } finally {
+      await restarted.dispose();
+    }
   });
 
   it('cancels active children and aborts pending waits when parent closes', async () => {
@@ -1190,6 +1759,7 @@ describe('XAgentService', () => {
     const closeParens = (capturedHint.match(/\)/g) ?? []).length;
     expect(openParens).toBe(closeParens);
     expect(JSON.stringify(spawnSpec).length).toBeLessThanOrEqual(1450);
+    expect(service.manifestJson().length).toBeLessThanOrEqual(3000);
   });
 
   it.each(['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh', 'pi'] as const)(
@@ -2371,6 +2941,794 @@ describe('XAgentService', () => {
       backoffStore.dispose();
     }
   });
+
+  it('P2-1：重试耗尽与手动失败推送全量待回传任务并尊重 off 模式，always 降级手动成功后清 askPromptActive', async () => {
+    harness.addParent('p-conc', 'claude', 'yolo');
+    const askPushes: string[][] = [];
+    const concurrentService = new XAgentService({
+      sessions: harness,
+      catalog: { getCatalog: () => catalogList },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      notify: {
+        onAskReturnReady: (_pid, tasks) => askPushes.push(tasks.map((t) => t.taskId)),
+      },
+      returnDebounceMs: 1_000,
+      maxAutoReturnsPerRound: 1,
+      settleOverrides: { settleMs: 10, verifyMs: 30, busyMaxWaitMs: 200, bgDrainMaxWaitMs: 200 },
+    });
+
+    const addCompletedTask = (id: string) => {
+      store.upsert({
+        id,
+        parentSessionId: 'p-conc',
+        parentEngine: 'claude',
+        parentPermissionMode: 'yolo',
+        permissionMode: 'yolo',
+        engine: 'codex',
+        access: 'shared',
+        status: 'completed',
+        resultSummary: `res-${id}`,
+        startedAt: Date.now() - 100,
+        updatedAt: Date.now(),
+        endedAt: Date.now(),
+      });
+    };
+
+    try {
+      // 1) 重试第 4 次在途期间并发到达 t-conc-2 -> 耗尽降级 ask 必须推送 [t-conc-1, t-conc-2] 全量，而非陈旧切片 [t-conc-1]
+      addCompletedTask('t-conc-1');
+      let failAttempt = 0;
+      const origPrompt = harness.prompt.bind(harness);
+      harness.prompt = async (sid, text, att, eff, origin, ack, onPostAckError) => {
+        if (sid === 'p-conc' && origin === 'auto') {
+          failAttempt += 1;
+          if (failAttempt === 4) {
+            addCompletedTask('t-conc-2');
+          }
+          throw new Error(`boom-${failAttempt}`);
+        }
+        return origPrompt(sid, text, att, eff, origin, ack, onPostAckError);
+      };
+
+      concurrentService.onParentTurnEnded('p-conc');
+      await vi.advanceTimersByTimeAsync(1_050); // attempt 1 -> retry 1s
+      await vi.advanceTimersByTimeAsync(1_050); // attempt 2 -> retry 2s
+      await vi.advanceTimersByTimeAsync(2_050); // attempt 3 -> retry 4s
+      await vi.advanceTimersByTimeAsync(4_050); // attempt 4 -> exhausted
+      expect(failAttempt).toBe(4);
+      expect(askPushes.at(-1)).toEqual(['t-conc-1', 't-conc-2']);
+      expect(concurrentService.countPendingAskReturns('p-conc')).toBe(2);
+
+      // 2) always 降级态下用户点手动回传，ensureRuntime 期间并发完成 t-conc-3 ->
+      //    手动成功退出降级态后必须清掉 askPromptActive 并推送空 askReturnReady([])，countPendingAskReturns 归 0
+      askPushes.length = 0;
+      harness.prompt = async (sid, text, att, eff, origin, ack, onPostAckError) => {
+        if (sid === 'p-conc') {
+          addCompletedTask('t-conc-3');
+        }
+        return origPrompt(sid, text, att, eff, origin, ack, onPostAckError);
+      };
+      const manualOk = await concurrentService.dispatchPendingReturn('p-conc');
+      expect(manualOk.dispatched).toBe(true);
+      expect(askPushes.at(-1)).toEqual([]);
+      expect(concurrentService.countPendingAskReturns('p-conc')).toBe(0);
+
+      // 3) 切到 off 模式后手动派发失败不得误弹 Ask 横幅
+      askPushes.length = 0;
+      settingsState.defaultReturnMode = 'off';
+      harness.prompt = async () => {
+        throw new Error('manual boom in off');
+      };
+      const manualFailOff = await concurrentService.dispatchPendingReturn('p-conc');
+      expect(manualFailOff.dispatched).toBe(false);
+      expect(askPushes).toEqual([]);
+      expect(concurrentService.countPendingAskReturns('p-conc')).toBe(0);
+    } finally {
+      await concurrentService.dispose();
+    }
+  });
+
+  it('exposes liveProgress across wait/status/list/notify within 1.2s throttle and drops it at terminal', async () => {
+    harness.addParent('p-lp', 'claude', 'yolo');
+    harness.turnIds.set('p-lp', 1);
+
+    const s1 = parseResult(await service.handleToolCall('p-lp', 'agent_spawn', { engine: 'kimi', prompt: 'live task 1' }));
+    const s2 = parseResult(await service.handleToolCall('p-lp', 'agent_spawn', { engine: 'codex', prompt: 'live task 2' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const tid1 = s1.taskId as string;
+    const tid2 = s2.taskId as string;
+    const child1 = store.get(tid1)!.childSessionId!;
+    const child2 = store.get(tid2)!.childSessionId!;
+
+    // Emit rapid deltas well inside the 1.2s pushProgress throttle window
+    harness.emit(child1, { type: 'thinking.delta', turnId: 1, text: 'reasoning...' });
+    harness.emit(child1, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tc-1',
+      toolName: 'Read',
+      title: 'Read file',
+      status: 'in_progress',
+    });
+    harness.emit(child1, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tc-1',
+      toolName: 'Read',
+      title: 'Read file',
+      status: 'completed',
+    });
+    harness.emit(child1, { type: 'text.delta', turnId: 1, text: 'Draft report body' });
+
+    const singleStatus = parseResult(await service.handleToolCall('p-lp', 'agent_status', { task_id: tid1 })) as {
+      task: XAgentTaskPublicView;
+    };
+    expect(singleStatus.task.liveProgress).toMatchObject({
+      phase: 'writing',
+      toolCallCount: 1,
+      outputChars: 17,
+      thinkingChars: 12,
+    });
+    expect(singleStatus.task.liveProgress!.idleMs).toBeGreaterThanOrEqual(0);
+
+    const listStatus = parseResult(await service.handleToolCall('p-lp', 'agent_status', {})) as {
+      tasks: XAgentTaskPublicView[];
+    };
+    expect(listStatus.tasks.find((t) => t.taskId === tid1)?.liveProgress?.phase).toBe('writing');
+    expect(service.listTasksForParent('p-lp').find((t) => t.taskId === tid1)?.liveProgress?.outputChars).toBe(17);
+
+    // Timeout wait returns current liveProgress for the still-running task
+    const waitPromise = service.handleToolCall('p-lp', 'agent_wait', { task_id: tid1, timeout_sec: 1 });
+    await vi.advanceTimersByTimeAsync(1_050);
+    const waitRes = parseResult(await waitPromise) as { timedOut: boolean; tasks: XAgentTaskPublicView[] };
+    expect(waitRes.timedOut).toBe(true);
+    expect(waitRes.tasks[0]!.liveProgress).toMatchObject({
+      phase: 'writing',
+      toolCallCount: 1,
+      outputChars: 17,
+      thinkingChars: 12,
+    });
+    expect(waitRes.tasks[0]!.liveProgress!.idleMs).toBeGreaterThanOrEqual(1_000);
+
+    // Complete sibling t2 -> ReturnScheduler.notifyParentTasks must preserve liveProgress on active t1
+    notifications.tasks.length = 0;
+    harness.completeChildTurn(child2, 't2 done');
+    await vi.advanceTimersByTimeAsync(20);
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 20);
+    const notifyWithT1 = notifications.tasks.find((batch) =>
+      batch.some((t) => t.taskId === tid2 && t.status === 'completed') &&
+      batch.some((t) => t.taskId === tid1 && t.status === 'running'),
+    );
+    expect(notifyWithT1?.find((t) => t.taskId === tid1)?.liveProgress?.phase).toBe('writing');
+
+    // Awaiting approval maps phase cleanly, then terminal strips liveProgress
+    harness.emit(child1, {
+      type: 'permission.request',
+      turnId: 1,
+      isQuestion: false,
+      requestId: 'perm-lp',
+      toolCallId: 'tc-2',
+      title: 'Run shell',
+      options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+    });
+    expect(service.listTasksForParent('p-lp').find((t) => t.taskId === tid1)?.liveProgress?.phase).toBe('awaiting_approval');
+
+    harness.emit(child1, { type: 'permission.resolved', requestId: 'perm-lp', optionId: 'allow_once' });
+    harness.completeChildTurn(child1, 'final body');
+    await vi.advanceTimersByTimeAsync(30);
+    const doneStatus = parseResult(await service.handleToolCall('p-lp', 'agent_status', { task_id: tid1 })) as {
+      task: XAgentTaskPublicView;
+    };
+    expect(doneStatus.task.status).toBe('completed');
+    expect(doneStatus.task.liveProgress).toBeUndefined();
+    expect('liveProgress' in doneStatus.task).toBe(false);
+  });
+
+  it('salvages partial transcript on cancel/timeout, survives transcript reset on abort, and prevents retask stale bleed', async () => {
+    harness.addParent('p-salvage', 'claude', 'yolo');
+    harness.turnIds.set('p-salvage', 1);
+
+    // Case 1: agent_cancel when session transcript is cleared on cancel -> falls back to run.stream.transcript
+    const s1 = parseResult(await service.handleToolCall('p-salvage', 'agent_spawn', { engine: 'kimi', prompt: 'cancel salvage' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const tid1 = s1.taskId as string;
+    const child1 = store.get(tid1)!.childSessionId!;
+    const partialText = `STREAM-SALVAGE-${'S'.repeat(12_200)}-END`;
+    harness.emit(child1, { type: 'text.delta', turnId: 1, text: partialText });
+    harness.cancelHook = async (sid) => {
+      const sess = harness.sessions.get(sid);
+      if (sess) sess.transcript = '';
+    };
+
+    let deliveredOk = false;
+    const cancel1 = parseResult(
+      await service.handleToolCall(
+        'p-salvage',
+        'agent_cancel',
+        { task_id: tid1, reason: 'user abort' },
+        {
+          onDeliverySettled: (cb) => {
+            cb(true);
+            deliveredOk = true;
+          },
+        },
+      ),
+    ) as { ok: boolean; task: XAgentTaskPublicView };
+    expect(deliveredOk).toBe(true);
+    expect(cancel1.task.status).toBe('cancelled');
+    expect(cancel1.task.resultSummary).toBe(partialText);
+    expect(store.get(tid1)?.returnedToParent).toBe(true);
+    harness.cancelHook = undefined;
+
+    // Advance past return debounce: agent_cancel must NOT emit a stale delayed Auto-Return
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(harness.prompts.filter((p) => p.sessionId === 'p-salvage' && p.origin === 'auto')).toHaveLength(0);
+
+    // Case 2: UI cancel still triggers Auto-Return carrying salvaged partial output
+    const sUi = parseResult(await service.handleToolCall('p-salvage', 'agent_spawn', { engine: 'codex', prompt: 'ui cancel salvage' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const tidUi = sUi.taskId as string;
+    const childUi = store.get(tidUi)!.childSessionId!;
+    harness.sessions.get(childUi)!.transcript = 'UI-CANCEL-PARTIAL-OUTPUT';
+    harness.emit(childUi, { type: 'text.delta', turnId: 1, text: 'UI-CANCEL-PARTIAL-OUTPUT' });
+    expect(await service.cancelTaskFromUi(tidUi, 'p-salvage')).toBe(true);
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 50);
+    const uiAutoPrompts = harness.prompts.filter((p) => p.sessionId === 'p-salvage' && p.origin === 'auto');
+    expect(uiAutoPrompts).toHaveLength(1);
+    expect(uiAutoPrompts[0]!.text).toContain('Partial output (cancelled):');
+    expect(uiAutoPrompts[0]!.text).toContain('UI-CANCEL-PARTIAL-OUTPUT');
+
+    // Reset parent session status to idle after UI-cancel Auto-Return turned it 'running' in FakeSessionHarness
+    harness.setStatus('p-salvage', 'idle');
+
+    // Case 3: taskTimeoutMin timeout retains full >12k partial output alongside timeout Error in Auto-Return
+    harness.prompts.length = 0;
+    const sTo = parseResult(await service.handleToolCall('p-salvage', 'agent_spawn', { engine: 'kimi', prompt: 'timeout salvage' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const tidTo = sTo.taskId as string;
+    const childTo = store.get(tidTo)!.childSessionId!;
+    const timeoutPartial = `TIMEOUT-PARTIAL-${'T'.repeat(12_300)}-TAIL`;
+    harness.sessions.get(childTo)!.transcript = timeoutPartial;
+    await vi.advanceTimersByTimeAsync(120 * 60_000 + XAGENT_RETURN_DEBOUNCE_MS + 100);
+    const timedOutRec = store.get(tidTo)!;
+    expect(timedOutRec.status).toBe('timed_out');
+    expect(timedOutRec.resultSummary).toBe(timeoutPartial);
+    const toAuto = harness.prompts.filter((p) => p.sessionId === 'p-salvage' && p.origin === 'auto');
+    expect(toAuto).toHaveLength(1);
+    expect(toAuto[0]!.text).toContain('Error: Subagent timed out after 120 minute(s)');
+    expect(toAuto[0]!.text).toContain(`Partial output (timed_out):\n${timeoutPartial}`);
+    harness.setStatus('p-salvage', 'idle');
+
+    // Case 4: retask reuses childSessionId that still holds previous generation turnFallback/turnPlanDoc;
+    // cancelling while only thinking.delta arrived must NOT bleed old generation transcript.
+    const sSrc = parseResult(await service.handleToolCall('p-salvage', 'agent_spawn', { engine: 'claude', prompt: 'gen 1' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const childReuse = store.get(sSrc.taskId as string)!.childSessionId!;
+    harness.completeChildTurn(childReuse, 'GEN1-OLD-REPORT');
+    await vi.advanceTimersByTimeAsync(50);
+
+    const sRetask = parseResult(
+      await service.handleToolCall('p-salvage', 'agent_retask', { task_id: sSrc.taskId, prompt: 'gen 2' }),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    const tidGen2 = sRetask.taskId as string;
+    expect(store.get(tidGen2)!.childSessionId).toBe(childReuse);
+    harness.emit(childReuse, { type: 'turn.started', turnId: 2 });
+    harness.emit(childReuse, { type: 'thinking.delta', turnId: 2, text: 'thinking gen 2 only' });
+    const cancelGen2 = parseResult(
+      await service.handleToolCall('p-salvage', 'agent_cancel', { task_id: tidGen2 }),
+    ) as { task: XAgentTaskPublicView };
+    expect(cancelGen2.task.status).toBe('cancelled');
+    expect(cancelGen2.task.resultSummary).toBeUndefined();
+
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('handles agent_cancel alreadyTerminal + finishTerminal/absorbChanges race cleanly while satisfying I10', async () => {
+    let absorbGate: (() => void) | undefined;
+    harness.absorbChanges = async () => {
+      await new Promise<void>((resolve) => {
+        absorbGate = resolve;
+      });
+    };
+    harness.addParent('p-race', 'claude', 'yolo');
+    harness.turnIds.set('p-race', 1);
+
+    // 1) Start task1, settle it so finishTerminal suspends inside absorbChanges; concurrently agent_cancel
+    const s1 = parseResult(await service.handleToolCall('p-race', 'agent_spawn', { engine: 'claude', prompt: 'absorb race' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const tid1 = s1.taskId as string;
+    const child1 = store.get(tid1)!.childSessionId!;
+    harness.completeChildTurn(child1, 'finished before cancel');
+    await vi.advanceTimersByTimeAsync(20);
+    expect(absorbGate).toBeDefined();
+
+    const cancelPromise = service.handleToolCall(
+      'p-race',
+      'agent_cancel',
+      { task_id: tid1 },
+      { onDeliverySettled: (cb) => cb(true) },
+    );
+    absorbGate!();
+    const cancelRaceRes = parseResult(await cancelPromise) as { ok: boolean; alreadyTerminal?: boolean; task: XAgentTaskPublicView };
+    expect(cancelRaceRes.ok).toBe(true);
+    expect(cancelRaceRes.task.status).toBe('completed');
+    expect(cancelRaceRes.task.resultSummary).toBe('finished before cancel');
+    expect(store.get(tid1)?.returnedToParent).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(harness.prompts.filter((p) => p.sessionId === 'p-race' && p.origin === 'auto')).toHaveLength(0);
+
+    // 2) alreadyTerminal agent_cancel while ReturnScheduler timer is armed -> clears pending timer cleanly (I10)
+    harness.absorbChanges = undefined;
+    const s2 = parseResult(await service.handleToolCall('p-race', 'agent_spawn', { engine: 'kimi', prompt: 'already terminal cancel' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const tid2 = s2.taskId as string;
+    const child2 = store.get(tid2)!.childSessionId!;
+    harness.completeChildTurn(child2, 'completed just in time');
+    await vi.advanceTimersByTimeAsync(20);
+    expect(store.get(tid2)?.returnedToParent).not.toBe(true);
+
+    const alreadyRes = parseResult(
+      await service.handleToolCall(
+        'p-race',
+        'agent_cancel',
+        { task_id: tid2 },
+        { onDeliverySettled: (cb) => cb(true) },
+      ),
+    ) as { ok: boolean; alreadyTerminal?: boolean; task: XAgentTaskPublicView };
+    expect(alreadyRes.alreadyTerminal).toBe(true);
+    expect(alreadyRes.task.resultSummary).toBe('completed just in time');
+    expect(store.get(tid2)?.returnedToParent).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(harness.prompts.filter((p) => p.sessionId === 'p-race' && p.origin === 'auto')).toHaveLength(0);
+
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('applies capped exponential backoff on parent_busy defer (<60s I10 threshold) and settles on idle', async () => {
+    harness.addParent('p-busy', 'claude', 'yolo');
+    harness.setStatus('p-busy', 'running');
+    const s = parseResult(await service.handleToolCall('p-busy', 'agent_spawn', { engine: 'kimi', prompt: 'backoff check' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const tid = s.taskId as string;
+    const child = store.get(tid)!.childSessionId!;
+    harness.completeChildTurn(child, 'done while parent busy');
+
+    // Advance 70 seconds while parent remains running
+    await vi.advanceTimersByTimeAsync(70_000);
+    const defers = capturedLogs.filter(
+      (e) => e.msg === 'return.deferred' && e.data.parentSessionId === 'p-busy' && e.data.reason === 'parent_busy',
+    );
+    expect(defers.length).toBeGreaterThanOrEqual(4);
+    expect(defers.length).toBeLessThanOrEqual(8);
+    expect(Number(defers[0]!.data.delayMs)).toBe(XAGENT_RETURN_DEBOUNCE_MS);
+    expect(Number(defers.at(-1)!.data.delayMs)).toBeGreaterThan(XAGENT_RETURN_DEBOUNCE_MS);
+    expect(Number(defers.at(-1)!.data.delayMs)).toBeLessThanOrEqual(30_000);
+
+    harness.setStatus('p-busy', 'idle');
+    service.onParentTurnEnded('p-busy');
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 50);
+    expect(store.get(tid)?.returnedToParent).toBe(true);
+    const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
+    expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('prevents cross-gen transcript bleed in handleSettled, dispose recoverySnapshot, and pre-baseline cancel during retask', async () => {
+    harness.addParent('p-gen', 'claude', 'yolo');
+    harness.turnIds.set('p-gen', 1);
+
+    // Gen 1 completes and leaves stale transcript (modeling retained turnFallback/turnPlanDoc across closeDerived)
+    const s1 = parseResult(await service.handleToolCall('p-gen', 'agent_spawn', { engine: 'kimi', prompt: 'gen1' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const t1Id = s1.taskId as string;
+    const childId = store.get(t1Id)!.childSessionId!;
+    harness.completeChildTurn(childId, 'GEN1-STALE-PLAN');
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 50);
+    harness.setStatus('p-gen', 'idle');
+
+    // Case A: handleSettled on reused child when Gen 2 only emits turn.started + quotaExhausted + thinking.delta + turn.ended
+    const s2 = parseResult(await service.handleToolCall('p-gen', 'agent_retask', { task_id: t1Id, prompt: 'gen2 settle' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const t2Id = s2.taskId as string;
+    expect(store.get(t2Id)?.childSessionId).toBe(childId);
+    const childSess = harness.sessions.get(childId)!;
+    childSess.transcript = 'GEN1-STALE-PLAN';
+    harness.emit(childId, { type: 'turn.started', turnId: 2 });
+    harness.emit(childId, { type: 'thinking.delta', turnId: 2, text: 'gen2 thinking only' });
+    childSess.meta.status = 'idle';
+    childSess.blockingStatus = null;
+    harness.emit(childId, {
+      type: 'turn.ended',
+      turnId: 2,
+      stopReason: 'end_turn',
+      usage: { inputTokens: 10, outputTokens: 0 },
+      durationMs: 100,
+    });
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 50);
+    const afterGen2 = store.get(t2Id)!;
+    expect(afterGen2.resultSummary).toBeUndefined();
+    expect(afterGen2.status).toBe('completed');
+    harness.setStatus('p-gen', 'idle');
+
+    // Case B: pre-baseline cancel while start() is suspended in closeDerived (initialTranscriptBaseline === undefined)
+    let releaseClose!: () => void;
+    harness.closeHook = async () => {
+      await new Promise<void>((resolve) => {
+        releaseClose = resolve;
+      });
+    };
+    const s3 = parseResult(await service.handleToolCall('p-gen', 'agent_retask', { task_id: t2Id, prompt: 'gen3 pre-baseline' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const t3Id = s3.taskId as string;
+    const cancelGen3Promise = service.handleToolCall('p-gen', 'agent_cancel', { task_id: t3Id });
+    await vi.advanceTimersByTimeAsync(5);
+    releaseClose();
+    await vi.advanceTimersByTimeAsync(20);
+    const cancelGen3 = parseResult(await cancelGen3Promise) as { ok: boolean; task: XAgentTaskPublicView };
+    expect(cancelGen3.ok).toBe(true);
+    expect(cancelGen3.task.status).toBe('cancelled');
+    expect(cancelGen3.task.resultSummary).toBeUndefined();
+    harness.closeHook = undefined;
+
+    // Case D1: bare text.delta WITHOUT turn.started on reused child where SessionManager retains GEN1-STALE-PLAN in turnPlanDoc ->
+    // handleSettled masks GEN1-STALE-PLAN and rescues NEW_TEXT_SETTLED from run.stream.transcript.
+    const sBareSettle = parseResult(
+      await service.handleToolCall('p-gen', 'agent_retask', { task_id: t3Id, prompt: 'bare delta settle' }),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    const tBareSettleId = sBareSettle.taskId as string;
+    childSess.transcript = 'GEN1-STALE-PLAN';
+    harness.emit(childId, { type: 'text.delta', turnId: 4, text: 'NEW_TEXT_SETTLED' });
+    childSess.meta.status = 'idle';
+    childSess.blockingStatus = null;
+    harness.emit(childId, {
+      type: 'turn.ended',
+      turnId: 4,
+      stopReason: 'end_turn',
+      usage: { inputTokens: 10, outputTokens: 5 },
+      durationMs: 100,
+    });
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 50);
+    expect(store.get(tBareSettleId)?.resultSummary).toBe('NEW_TEXT_SETTLED');
+    harness.setStatus('p-gen', 'idle');
+
+    // Case D2: bare text.delta WITHOUT turn.started on reused child during agent_cancel -> rescues NEW_TEXT_CANCEL, not baseline NEW_TEXT_SETTLED.
+    childSess.transcript = 'NEW_TEXT_SETTLED';
+    const sBareCancel = parseResult(
+      await service.handleToolCall('p-gen', 'agent_retask', { task_id: tBareSettleId, prompt: 'bare delta cancel' }),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    const tBareCancelId = sBareCancel.taskId as string;
+    harness.emit(childId, { type: 'text.delta', turnId: 5, text: 'NEW_TEXT_CANCEL' });
+    const bareCancelRes = parseResult(
+      await service.handleToolCall('p-gen', 'agent_cancel', { task_id: tBareCancelId }),
+    ) as { task: XAgentTaskPublicView };
+    expect(bareCancelRes.task.resultSummary).toBe('NEW_TEXT_CANCEL');
+
+    // Case D3: turn.started -> turn.ended -> late bare text.delta inside settle window over retained baseline ->
+    // turn.ended resets sawTurnOpen so baseline is still masked and LATE_NEW_TEXT is salvaged cleanly.
+    childSess.transcript = 'OLD_PLAN_D3';
+    const sLateBare = parseResult(
+      await service.handleToolCall('p-gen', 'agent_retask', { task_id: tBareCancelId, prompt: 'late bare delta after turn.ended' }),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    const tLateBareId = sLateBare.taskId as string;
+    harness.emit(childId, { type: 'turn.started', turnId: 6 });
+    childSess.meta.status = 'idle';
+    childSess.blockingStatus = null;
+    harness.emit(childId, {
+      type: 'turn.ended',
+      turnId: 6,
+      stopReason: 'end_turn',
+      usage: { inputTokens: 10, outputTokens: 0 },
+      durationMs: 50,
+    });
+    harness.emit(childId, { type: 'text.delta', turnId: 6, text: 'LATE_NEW_TEXT_D3' });
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 50);
+    expect(store.get(tLateBareId)?.resultSummary).toBe('LATE_NEW_TEXT_D3');
+    harness.setStatus('p-gen', 'idle');
+
+    // Case D4: turn.started -> turn.ended -> implicit bare text.delta -> tool.upsert before cancel over retained baseline ->
+    // sawTurnOpen stays false so subsequent tool.upsert does NOT falsely unlock OLD_PLAN_D4 baseline.
+    childSess.transcript = 'OLD_PLAN_D4';
+    const sImplicitTool = parseResult(
+      await service.handleToolCall('p-gen', 'agent_retask', { task_id: tLateBareId, prompt: 'implicit tool after turn.ended' }),
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    const tImplicitToolId = sImplicitTool.taskId as string;
+    harness.emit(childId, { type: 'turn.started', turnId: 7 });
+    harness.emit(childId, {
+      type: 'turn.ended',
+      turnId: 7,
+      stopReason: 'end_turn',
+      usage: { inputTokens: 10, outputTokens: 0 },
+      durationMs: 50,
+    });
+    harness.emit(childId, { type: 'text.delta', turnId: 7, text: 'IMPLICIT_PRE_TOOL_D4' });
+    harness.emit(childId, {
+      type: 'tool.upsert',
+      turnId: 7,
+      toolCallId: 'tc-d4',
+      toolName: 'Read',
+      title: 'Read file',
+      status: 'in_progress',
+    });
+    const implicitToolCancel = parseResult(
+      await service.handleToolCall('p-gen', 'agent_cancel', { task_id: tImplicitToolId }),
+    ) as { task: XAgentTaskPublicView };
+    expect(implicitToolCancel.task.resultSummary).toBe('IMPLICIT_PRE_TOOL_D4');
+
+    // Case C: dispose() preserveForRestart on reused child before any text/tool/plan emits must not save old text,
+    // and bare text.delta without turn.started preserves only new stream text.
+    const s4 = parseResult(await service.handleToolCall('p-gen', 'agent_retask', { task_id: tImplicitToolId, prompt: 'gen4 dispose' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const t4Id = s4.taskId as string;
+    harness.emit(childId, { type: 'turn.started', turnId: 6 });
+    harness.emit(childId, { type: 'thinking.delta', turnId: 6, text: 'gen4 thinking before shutdown' });
+    await service.dispose();
+    expect(store.get(t4Id)?.recoverySnapshot).toBeUndefined();
+  });
+
+  it('isolates approval projection throws, snapshot throws during timeout, double agent_cancel, and retask close failure vs cancel', async () => {
+    harness.addParent('p-iso', 'claude', 'yolo');
+    harness.turnIds.set('p-iso', 1);
+
+    // 1) ApprovalRelay cancelForTask injectHostEvent throw inside finalizeTerminalRun must not block store/release/Auto-Return
+    const s1 = parseResult(await service.handleToolCall('p-iso', 'agent_spawn', { engine: 'kimi', prompt: 'proj throw' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const t1Id = s1.taskId as string;
+    const child1 = store.get(t1Id)!.childSessionId!;
+    harness.emit(child1, {
+      type: 'permission.request',
+      turnId: 1,
+      isQuestion: false,
+      requestId: 'req-throw',
+      title: 'Bash',
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+    });
+    const origInject = harness.injectHostEvent.bind(harness);
+    harness.injectHostEvent = (sid, ev) => {
+      if (sid === 'p-iso' && ev.type === 'permission.resolved') {
+        throw new Error('projection sink crashed');
+      }
+      return origInject(sid, ev);
+    };
+    expect(await service.cancelTaskFromUi(t1Id, 'p-iso')).toBe(true);
+    const afterUi = store.get(t1Id)!;
+    expect(afterUi.status).toBe('cancelled');
+    expect(afterUi.releasedAt).toBeDefined();
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 50);
+    expect(afterUi.returnedToParent || store.get(t1Id)?.returnedToParent).toBe(true);
+    harness.injectHostEvent = origInject;
+    harness.setStatus('p-iso', 'idle');
+
+    // 2) captureUsageSnapshot throws inside terminateWithAbort during timeout -> still preserves salvaged text & settles as timed_out
+    const s2 = parseResult(await service.handleToolCall('p-iso', 'agent_spawn', { engine: 'codex', prompt: 'snap throw' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const t2Id = s2.taskId as string;
+    const child2 = store.get(t2Id)!.childSessionId!;
+    harness.emit(child2, { type: 'text.delta', turnId: 1, text: 'PARTIAL-DESPITE-SNAP-THROW' });
+    const origSnap = harness.captureUsageSnapshot.bind(harness);
+    harness.captureUsageSnapshot = (sid) => {
+      if (sid === child2) throw new Error('snapshot boom');
+      return origSnap(sid);
+    };
+    await vi.advanceTimersByTimeAsync(120 * 60_000 + XAGENT_RETURN_DEBOUNCE_MS + 100);
+    expect(store.get(t2Id)?.status).toBe('timed_out');
+    expect(store.get(t2Id)?.resultSummary).toBe('PARTIAL-DESPITE-SNAP-THROW');
+    expect(store.get(t2Id)?.releasedAt).toBeDefined();
+
+    // 2b) captureUsageSnapshot throws during normal handleSettled -> still settles cleanly with resultSummary
+    const s2b = parseResult(await service.handleToolCall('p-iso', 'agent_spawn', { engine: 'codex', prompt: 'normal settle snap throw' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const t2bId = s2b.taskId as string;
+    const child2b = store.get(t2bId)!.childSessionId!;
+    harness.captureUsageSnapshot = (sid) => {
+      if (sid === child2b) throw new Error('normal settle snap boom');
+      return origSnap(sid);
+    };
+    harness.setStatus('p-iso', 'idle');
+    harness.completeChildTurn(child2b, 'COMPLETED-DESPITE-SNAP-THROW');
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 50);
+    expect(store.get(t2bId)?.status).toBe('completed');
+    expect(store.get(t2bId)?.resultSummary).toBe('COMPLETED-DESPITE-SNAP-THROW');
+    expect(store.get(t2bId)?.releasedAt).toBeDefined();
+    expect(store.get(t2bId)?.returnedToParent).toBe(true);
+    harness.captureUsageSnapshot = origSnap;
+    harness.setStatus('p-iso', 'idle');
+
+    // 3) Double concurrent agent_cancel keeps refcounted cancelReturnOwners until both settle
+    const promptsBeforeDouble = harness.prompts.length;
+    const s3 = parseResult(await service.handleToolCall('p-iso', 'agent_spawn', { engine: 'kimi', prompt: 'double cancel' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const t3Id = s3.taskId as string;
+    harness.cancelHook = async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    };
+    const pCancelA = service.handleToolCall('p-iso', 'agent_cancel', { task_id: t3Id }, { onDeliverySettled: (cb) => cb(true) });
+    const pCancelB = service.handleToolCall('p-iso', 'agent_cancel', { task_id: t3Id }, { onDeliverySettled: (cb) => cb(true) });
+    await vi.advanceTimersByTimeAsync(50);
+    const [resA, resB] = [parseResult(await pCancelA), parseResult(await pCancelB)];
+    expect(resA.ok).toBe(true);
+    expect(resB.ok).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(harness.prompts.slice(promptsBeforeDouble).filter((p) => p.sessionId === 'p-iso' && p.origin === 'auto')).toHaveLength(0);
+    harness.cancelHook = undefined;
+
+    // 4) Close failure during retask while cancel is running: early return waits for terminalPromise
+    const s4Src = parseResult(await service.handleToolCall('p-iso', 'agent_spawn', { engine: 'claude', prompt: 'fail race' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const t4SrcId = s4Src.taskId as string;
+    harness.completeChildTurn(store.get(t4SrcId)!.childSessionId!, 'done');
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 50);
+    harness.setStatus('p-iso', 'idle');
+
+    let rejectClose!: (err: Error) => void;
+    let absorbGate!: () => void;
+    harness.absorbChanges = async () => {
+      await new Promise<void>((resolve) => {
+        absorbGate = resolve;
+      });
+    };
+    harness.closeHook = async () => {
+      harness.closeHook = undefined;
+      await new Promise<void>((_, reject) => {
+        rejectClose = reject;
+      });
+    };
+    harness.cancelHook = async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    };
+    const s4 = parseResult(await service.handleToolCall('p-iso', 'agent_retask', { task_id: t4SrcId, prompt: 'retask fail' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const t4Id = s4.taskId as string;
+    let cancelDone = false;
+    const cancelT4Promise = service.handleToolCall('p-iso', 'agent_cancel', { task_id: t4Id }).then((res) => {
+      cancelDone = true;
+      return res;
+    });
+    await vi.advanceTimersByTimeAsync(5);
+    rejectClose(new Error('close failed concurrently'));
+    await vi.advanceTimersByTimeAsync(40);
+    // terminateWithAbort finished sessions.cancel and saw run.settled=true -> MUST still be awaiting terminalPromise (blocked on absorbGate)
+    expect(cancelDone).toBe(false);
+    absorbGate();
+    const cancelT4 = parseResult(await cancelT4Promise) as { ok: boolean; task: XAgentTaskPublicView };
+    expect(cancelDone).toBe(true);
+    expect(cancelT4.ok).toBe(true);
+    expect(store.get(t4Id)?.status).toBe('failed');
+    expect(store.get(t4Id)?.releasedAt).toBeDefined();
+    harness.absorbChanges = undefined;
+    harness.cancelHook = undefined;
+  });
+
+  it('ignores stale delayed onDeliverySettled ACK after task was resumed even with same-ms endedAt and matching status', async () => {
+    harness.addParent('p-genack', 'claude', 'yolo');
+    harness.turnIds.set('p-genack', 1);
+
+    const s1 = parseResult(await service.handleToolCall('p-genack', 'agent_spawn', { engine: 'kimi', prompt: 'ack race' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const tId = s1.taskId as string;
+    const childId = store.get(tId)!.childSessionId!;
+    harness.completeChildTurn(childId, 'gen1 result');
+    await vi.advanceTimersByTimeAsync(20);
+    const gen1EndedAt = store.get(tId)!.endedAt!;
+
+    let delayedAck!: (ok: boolean) => void;
+    const waitRes = parseResult(
+      await service.handleToolCall(
+        'p-genack',
+        'agent_wait',
+        { task_id: tId, timeout_sec: 1 },
+        {
+          onDeliverySettled: (cb) => {
+            delayedAck = cb;
+          },
+        },
+      ),
+    );
+    expect(waitRes.settled).toBe(true);
+    expect(delayedAck).toBeDefined();
+
+    // Resume into gen2 and freeze clock so gen2 finishes on the EXACT same millisecond endedAt and status as gen1
+    store.update(tId, { status: 'failed', closeReason: 'failed', interruptedByRestart: true });
+    const resRes = parseResult(await service.handleToolCall('p-genack', 'agent_resume', { task_id: tId }));
+    expect(resRes.ok).toBe(true);
+    expect(store.get(tId)?.returnedToParent).toBe(false);
+
+    // Late ACK from gen1 delivery must NOT mark active gen2 returnedToParent=true
+    delayedAck(true);
+    expect(store.get(tId)?.returnedToParent).toBe(false);
+
+    // Finish gen2 with the exact same status and endedAt timestamp -> resumeCount mismatch STILL rejects stale gen1 ACK
+    await vi.advanceTimersByTimeAsync(5);
+    vi.setSystemTime(gen1EndedAt);
+    harness.completeChildTurn(childId, 'gen2 result');
+    await vi.advanceTimersByTimeAsync(20);
+    store.update(tId, { endedAt: gen1EndedAt });
+    delayedAck(true);
+    expect(store.get(tId)?.returnedToParent).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 50);
+    expect(store.get(tId)?.returnedToParent).toBe(true);
+    expect(harness.prompts.some((p) => p.sessionId === 'p-genack' && p.text.includes('gen2 result'))).toBe(true);
+  });
+
+  it('keeps dismissed ask banner suppressed within active debounce, on sibling wait, onParentTurnIdle, and composer blur until new task settles', async () => {
+    settingsState.defaultReturnMode = 'ask';
+    harness.addParent('p-ask-idle', 'claude', 'yolo');
+    harness.turnIds.set('p-ask-idle', 1);
+
+    // 1) Dismiss DURING open 3s debounce window (timer active) -> must clear timer with return.skipped/no_pending and stay dismissed
+    const s1 = parseResult(await service.handleToolCall('p-ask-idle', 'agent_spawn', { engine: 'kimi', prompt: 'ask 1' }));
+    await vi.advanceTimersByTimeAsync(1);
+    harness.completeChildTurn(store.get(s1.taskId as string)!.childSessionId!, 'done 1');
+    await vi.advanceTimersByTimeAsync(500);
+    notifications.askReady.length = 0;
+    service.onParentUserTurn('p-ask-idle');
+    expect(service.countPendingAskReturns('p-ask-idle')).toBe(0);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(notifications.askReady.filter((n) => n.tasks.length > 0)).toEqual([]);
+    expect(
+      capturedLogs.some((e) => e.msg === 'return.skipped' && e.data.parentSessionId === 'p-ask-idle' && e.data.reason === 'no_pending'),
+    ).toBe(true);
+
+    // 2) Subsequent parent idle / composer blur must NOT resurrect dismissed banner
+    notifications.askReady.length = 0;
+    service.onParentTurnEnded('p-ask-idle');
+    service.setComposerPresence('p-ask-idle', true);
+    service.setComposerPresence('p-ask-idle', false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(service.countPendingAskReturns('p-ask-idle')).toBe(0);
+    expect(notifications.askReady).toEqual([]);
+
+    // 3) Sibling completes (arms 3s timer) then gets synchronously consumed by agent_wait -> dismissed s1 MUST remain hidden!
+    const sSib = parseResult(await service.handleToolCall('p-ask-idle', 'agent_spawn', { engine: 'kimi', prompt: 'ask sibling' }));
+    await vi.advanceTimersByTimeAsync(1);
+    const sibId = sSib.taskId as string;
+    harness.completeChildTurn(store.get(sibId)!.childSessionId!, 'sib done');
+    await vi.advanceTimersByTimeAsync(100);
+    await service.handleToolCall('p-ask-idle', 'agent_wait', { task_id: sibId, timeout_sec: 1 });
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 100);
+    expect(service.countPendingAskReturns('p-ask-idle')).toBe(0);
+    expect(notifications.askReady.filter((n) => n.tasks.length > 0)).toEqual([]);
+
+    // 4) New unconsumed completed task restores ask banner for pending tasks (s1 + s2)
+    const s2 = parseResult(await service.handleToolCall('p-ask-idle', 'agent_spawn', { engine: 'kimi', prompt: 'ask 2' }));
+    await vi.advanceTimersByTimeAsync(1);
+    harness.completeChildTurn(store.get(s2.taskId as string)!.childSessionId!, 'done 2');
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 50);
+    expect(service.countPendingAskReturns('p-ask-idle')).toBe(2);
+
+    // Switch back to always mode and verify hasPendingAutoReturn stays false after retry_exhausted even when late sibling arms debounce timer
+    settingsState.defaultReturnMode = 'always';
+    harness.addParent('p-exh', 'claude', 'yolo');
+    harness.turnIds.set('p-exh', 1);
+    const origPrompt = harness.prompt.bind(harness);
+    harness.prompt = async (sid, text, att, eff, origin, ack, onPostAckError) => {
+      if (sid === 'p-exh' && origin === 'auto') throw new Error('auto fail');
+      return origPrompt(sid, text, att, eff, origin, ack, onPostAckError);
+    };
+    const e1 = parseResult(await service.handleToolCall('p-exh', 'agent_spawn', { engine: 'kimi', prompt: 'fail loop 1' }));
+    await vi.advanceTimersByTimeAsync(1);
+    harness.completeChildTurn(store.get(e1.taskId as string)!.childSessionId!, 'res 1');
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 100);
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS + 100);
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS * 2 + 100);
+    await vi.advanceTimersByTimeAsync(XAGENT_RETURN_DEBOUNCE_MS * 4 + 100);
+    expect(service.hasPendingAutoReturn('p-exh')).toBe(false);
+
+    // Late sibling arms a 3s timer for ask-refresh -> hasPendingAutoReturn MUST remain false
+    const e2 = parseResult(await service.handleToolCall('p-exh', 'agent_spawn', { engine: 'kimi', prompt: 'fail loop 2' }));
+    await vi.advanceTimersByTimeAsync(1);
+    harness.completeChildTurn(store.get(e2.taskId as string)!.childSessionId!, 'res 2');
+    await vi.advanceTimersByTimeAsync(25);
+    expect(service.hasPendingAutoReturn('p-exh')).toBe(false);
+    harness.prompt = origPrompt;
+  });
 });
 
 describe('XAgentService real McpLoopback delivery settlement', () => {
@@ -2451,6 +3809,135 @@ describe('XAgentService real McpLoopback delivery settlement', () => {
       expect(autoPrompts).toHaveLength(1);
       expect(autoPrompts[0]!.text).toContain(conclusion);
       expect(store.get(spawnRes.taskId)?.returnedToParent).toBe(true);
+    } finally {
+      await loop.close();
+      await service.dispose();
+      rmSync(realTmp, { recursive: true, force: true });
+    }
+  });
+
+  it('settles returnedToParent on HTTP 200 agent_cancel and recovers with salvaged output when agent_cancel HTTP aborts', async () => {
+    vi.useRealTimers();
+    const realTmp = mkdtempSync(join(tmpdir(), 'xagent-loop-cancel-'));
+    const harness = new FakeSessionHarness();
+    const store = new XAgentTaskStore(() => join(realTmp, 'xagent-tasks.json'));
+    const settingsState: XAgentSettings = { ...DEFAULT_XAGENT_SETTINGS };
+    const service = new XAgentService({
+      sessions: harness,
+      catalog: {
+        getCatalog: () => [{ id: 'kimi', available: true, defaultModelId: 'kimi-k2.5', models: [{ id: 'kimi-k2.5' }] }],
+      },
+      settings: { getSettings: () => ({ xagent: settingsState }) },
+      store,
+      notify: { onTasksChanged: () => undefined, onAskReturnReady: () => undefined },
+      returnDebounceMs: 120,
+      settleOverrides: { settleMs: 10, verifyMs: 20, busyMaxWaitMs: 100, bgDrainMaxWaitMs: 100 },
+    });
+    const loop = new McpLoopback({
+      dir: realTmp,
+      scope: 'xagent.call',
+      serverName: 'cyberslots-agents',
+      manifestJson: () => '[]',
+      serverScript: '// test',
+      maxBodyBytes: 64 * 1024,
+      onCall: (sid, name, args, meta) => service.handleToolCall(sid, name, args, meta),
+    });
+
+    try {
+      await loop.ensure();
+      const token = loop.manifestEnv('p-http-c').CYBERSLOTS_MCP_TOKEN!;
+      harness.addParent('p-http-c', 'claude', 'yolo');
+      harness.turnIds.set('p-http-c', 1);
+
+      // 1) Normal HTTP 200 agent_cancel -> returnedToParent=true, NO delayed Auto-Return
+      const spawnOk = JSON.parse(
+        (await service.handleToolCall('p-http-c', 'agent_spawn', { engine: 'kimi', prompt: 'http cancel ok' })).content[0]!.text,
+      ) as { taskId: string };
+      await new Promise((r) => setTimeout(r, 20));
+      const childOk = store.get(spawnOk.taskId)!.childSessionId!;
+      harness.emit(childOk, { type: 'text.delta', turnId: 1, text: 'PARTIAL-OK-BODY' });
+
+      const okRespText = await new Promise<string>((resolve, reject) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port: loop.port,
+            method: 'POST',
+            path: '/call',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${token}`,
+              'x-cyberslots-client': 'mcp-stdio pid=1',
+            },
+            agent: false,
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+          },
+        );
+        req.on('error', reject);
+        req.end(
+          JSON.stringify({
+            sessionId: 'p-http-c',
+            callId: 'http-cancel-ok',
+            name: 'agent_cancel',
+            args: { task_id: spawnOk.taskId },
+          }),
+        );
+      });
+      const parsedOk = JSON.parse(okRespText) as { content: Array<{ text: string }> };
+      const bodyOk = JSON.parse(parsedOk.content[0]!.text) as { ok: boolean; task: XAgentTaskPublicView };
+      expect(bodyOk.ok).toBe(true);
+      expect(bodyOk.task.resultSummary).toBe('PARTIAL-OK-BODY');
+      await new Promise((r) => setTimeout(r, 250));
+      expect(store.get(spawnOk.taskId)?.returnedToParent).toBe(true);
+      expect(harness.prompts.filter((p) => p.sessionId === 'p-http-c' && p.origin === 'auto')).toHaveLength(0);
+
+      // 2) Aborted agent_cancel HTTP response -> leaves returnedToParent unset and delivers via Auto-Return with salvaged partial text
+      const spawnAbort = JSON.parse(
+        (await service.handleToolCall('p-http-c', 'agent_spawn', { engine: 'kimi', prompt: 'http cancel abort' })).content[0]!.text,
+      ) as { taskId: string };
+      await new Promise((r) => setTimeout(r, 20));
+      const childAbort = store.get(spawnAbort.taskId)!.childSessionId!;
+      const salvagedOnAbort = 'SALVAGED-ON-CANCEL-HTTP-ABORT';
+      harness.emit(childAbort, { type: 'text.delta', turnId: 1, text: salvagedOnAbort });
+      harness.cancelHook = async () => {
+        await new Promise((r) => setTimeout(r, 80));
+      };
+
+      const reqAbort = httpRequest({
+        host: '127.0.0.1',
+        port: loop.port,
+        method: 'POST',
+        path: '/call',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+          'x-cyberslots-client': 'mcp-stdio pid=1',
+        },
+        agent: false,
+      });
+      reqAbort.on('error', () => undefined);
+      reqAbort.end(
+        JSON.stringify({
+          sessionId: 'p-http-c',
+          callId: 'http-cancel-abort',
+          name: 'agent_cancel',
+          args: { task_id: spawnAbort.taskId },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      const closed = new Promise<void>((resolve) => reqAbort.once('close', () => resolve()));
+      reqAbort.destroy();
+      await closed;
+
+      await new Promise((r) => setTimeout(r, 350));
+      const autoAfterAbort = harness.prompts.filter((p) => p.sessionId === 'p-http-c' && p.origin === 'auto');
+      expect(autoAfterAbort).toHaveLength(1);
+      expect(autoAfterAbort[0]!.text).toContain(salvagedOnAbort);
+      expect(store.get(spawnAbort.taskId)?.returnedToParent).toBe(true);
     } finally {
       await loop.close();
       await service.dispose();

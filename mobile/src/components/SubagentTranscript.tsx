@@ -16,7 +16,6 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { Ic } from './activityLeaves';
-import { LongBodyMd } from './LongBodyMd';
 import { SubagentResultSectionView } from './SubagentResultSection';
 import { BrandSpinner } from './BrandSpinner';
 import { buildRenderItems, type StreamRenderContext } from './streamContext';
@@ -25,6 +24,9 @@ import { ShowEarlierButton, useTailWindow } from './TailWindow';
 import { copyText } from '../services/clipboard';
 
 function toRemote(m: TranscriptMessage): RemoteMessage {
+  if (m.kind === 'user') {
+    return { kind: 'user', id: m.id, turnId: m.turnId, text: m.text ?? '', createdAt: m.createdAt };
+  }
   if (m.kind === 'turn_end') {
     return {
       kind: 'turn_end',
@@ -60,7 +62,7 @@ function toRemote(m: TranscriptMessage): RemoteMessage {
 export function buildMobileTranscriptItems(entries: readonly RemoteTranscriptEntry[], closed: boolean, taskPrompt?: string) {
   const messages = buildTranscriptMessages(entries, { closed }).map(toRemote);
   if (taskPrompt?.trim()) messages.unshift({ kind: 'user', id: SUBAGENT_PROMPT_ID, turnId: 0, text: taskPrompt, createdAt: entries[0]?.ts ?? 0 });
-  return buildRenderItems(messages, { hideTurnStats: true, turnActive: !closed });
+  return buildRenderItems(messages, { hideTurnStats: true, turnActive: !closed, allowTaskRunFold: false });
 }
 
 type TranscriptProps = {
@@ -82,16 +84,12 @@ type TranscriptProps = {
 /** 结果摘要段（卡片 / 放大弹窗共用）：标签 + markdown 正文 + 左缘强调条 ——
  *  「结论 ≠ 过程」的视觉分层；限高滚动由用户自己翻。
  *
- *  外壳（标签 / 段级 chrome / 长正文折叠）已下沉 `@shared-ui/components/
- *  SubagentResultSectionView`（经本目录 `./SubagentResultSection` 薄包装器引用）；
- *  本函数保留公开名与 `bare` 档（在已自带 padding 的容器如 `StreamPane` / 旧面板内
- *  不重复加 `px-3`/底色/顶线，与桌面 `SubagentSection` 同口径），只做端内注入：
- *  `useT` 文案 + 正文块（`max-h-60` 限高 + 左缘强调条 + `LongBodyMd`）。
- *
- *  左缘强调条只包裹 `LongBodyMd` 的正文体（`bodyClassName`，不包折叠按钮）：收起态
- *  的「展开长正文」按钮留在外层 0px 左缘，与同流 `Worked for` / 正文折叠按钮同轴。
- *  展开态与短正文仍保留 `ml-[6px] border-l-2 border-accent/40 pl-3.5`（2px 边框中心
- *  落在左缘 +7px，与上方 14px 行图标槽中心贯通）。 */
+ *  外壳（标签 / 段级 chrome）已下沉 `@shared-ui/components/SubagentResultSectionView`
+ *  （经本目录 `./SubagentResultSection` 薄包装器引用）；本函数保留公开名与 `bare` 档
+ *  （在已自带 padding 的容器如 `StreamPane` / 旧面板内不重复加 `px-3`/底色/顶线，与桌面
+ *  `SubagentSection` 同口径），只做端内注入：正文块（`max-h-60` 限高 + 左缘强调条
+ *  `ml-[6px] border-l-2 border-accent/40 pl-3.5` + `Md`）。正文直接全文渲染，不再按字符
+ *  阈值默认收起。 */
 export function SubagentResultSummary({
   text,
   label,
@@ -103,24 +101,16 @@ export function SubagentResultSummary({
    *  与横向内边距的宿主（`StreamPane` / 旧卡面板）复用，避免双层缩进与嵌套底盒。 */
   bare?: boolean;
 }): JSX.Element {
-  const t = useT();
   return (
     <SubagentResultSectionView
       label={label}
       text={text}
       chromeClassName={bare ? undefined : 'border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5'}
       labelClassName="text-[9.5px]"
-      collapsible={false}
-      /* 段级不折叠（见上），labels 不参与呈现；接口按共享契约必填，端内仍注入真源文案。 */
-      labels={{
-        collapse: t('subagentLongBodyCollapse'),
-        expand: (n) => t('subagentLongBody', { n }),
-      }}
-      renderMarkdown={(text) => (
-        <LongBodyMd
-          text={text}
-          bodyClassName="max-h-60 overflow-auto scroll-quiet ml-[6px] border-l-2 border-accent/40 pl-3.5"
-        />
+      renderMarkdown={(body) => (
+        <div className="max-h-60 overflow-auto scroll-quiet ml-[6px] border-l-2 border-accent/40 pl-3.5">
+          <Md text={body} />
+        </div>
       )}
     />
   );
@@ -156,7 +146,6 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
     () => ({
       hideUndo: true,
       busy: !closed,
-      foldLongBody: true,
       activityWindowTailOnly: true,
       onCopyUserPrompt: (text) => {
         // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined）。

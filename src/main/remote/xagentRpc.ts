@@ -16,6 +16,7 @@ import type { RpcCtx } from './rpcShared';
 export interface XAgentRemotePort {
   listTasksForParent(parentSessionId: string): XAgentTaskPublicView[];
   getParentSignal?(parentSessionId: string): XAgentParentSignal | undefined;
+  countPendingAskReturns?(parentSessionId: string): number;
   dispatchPendingReturn(parentSessionId: string): Promise<{ dispatched: boolean; count: number; reason?: string }>;
   cancelTaskFromUi(taskId: string, parentSessionId?: string): Promise<boolean>;
   setComposerPresence(parentSessionId: string, active: boolean): void;
@@ -43,13 +44,17 @@ export function stripXAgentTaskPayloadsForRemote(tasks: readonly XAgentTaskPubli
   return changed ? out : [...tasks];
 }
 
-/** 计算会话在 Ask 模式下待手动回传的终态 XAgent 任务数（断线重连/冷启动补救）。 */
+/** 计算会话在 Ask 模式或 always 降级态下待手动回传的终态 XAgent 任务数（断线重连/冷启动补救）。 */
 export function countPendingXAgentAskReturns(
   xagent: XAgentRemotePort | undefined,
   settings: AppSettings,
   parentSessionId: string,
 ): number {
-  if (!xagent || settings.xagent?.defaultReturnMode !== 'ask') return 0;
+  if (!xagent || settings.xagent?.defaultReturnMode === 'off') return 0;
+  if (xagent.countPendingAskReturns) {
+    return xagent.countPendingAskReturns(parentSessionId);
+  }
+  if (settings.xagent?.defaultReturnMode !== 'ask') return 0;
   return xagent
     .listTasksForParent(parentSessionId)
     .filter((t) => isXAgentTerminalStatus(t.status) && !t.returnedToParent && t.closeReason !== 'parent_closed')
@@ -143,7 +148,9 @@ export async function dispatchXAgentRpc(
     case 'xagent.tasks': {
       const meta = ctx.requireSession(params.sessionId);
       rpcCtx?.stampSync?.('xagent', meta.id, false);
-      return { tasks: ctx.xagent ? stripXAgentTaskPayloadsForRemote(ctx.xagent.listTasksForParent(meta.id)) : [] };
+      const tasks = ctx.xagent ? stripXAgentTaskPayloadsForRemote(ctx.xagent.listTasksForParent(meta.id)) : [];
+      const askPendingCount = ctx.xagent?.countPendingAskReturns?.(meta.id);
+      return askPendingCount !== undefined ? { tasks, askPendingCount } : { tasks };
     }
     case 'xagent.dispatchReturn': {
       const meta = ctx.requireSession(params.sessionId);

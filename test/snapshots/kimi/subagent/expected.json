@@ -125,6 +125,10 @@
       "subagent": {
         "agentType": "coder",
         "model": "deepseek/deepseek-flash",
+        "stats": {
+          "totalTokens": 15688,
+          "totalToolUseCount": 0
+        },
         "transcriptIds": [
           "agent-0"
         ]

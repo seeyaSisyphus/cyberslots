@@ -1,15 +1,20 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { acpToolStatus } from '../acp/acpWire';
+import type { CanonicalFrame } from '../ir';
 import { isRecord } from './antigravityProtocol';
 import {
   AntigravitySubagentController,
   type AntigravitySubagentControllerHost,
 } from './antigravitySubagentController';
-import type { AntigravitySubagentDispatchEvidence } from './antigravitySubagentLifecycle';
+import {
+  tagSubagentMessageTimestamp,
+  type AntigravitySubagentDispatchEvidence,
+} from './antigravitySubagentLifecycle';
+import { buildAntigravityToolPatch } from './antigravityToolPatch';
 
 const childId = (index: number) => `30000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
 const brief = (index: number) => ({
@@ -108,6 +113,7 @@ function createHost(opts?: { sessionId?: string; env?: NodeJS.ProcessEnv }) {
   controllers.push(controller);
   return {
     controller,
+    host,
     cards,
     evidence,
     forwarded,
@@ -1456,10 +1462,9 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
       const h = createHost({
         env: { HOME: tempHome, USERPROFILE: tempHome },
       });
-      const baseHost = (h.controller as unknown as { host: AntigravitySubagentControllerHost }).host;
-      baseHost.isTurnActive = () => turnActive;
-      baseHost.acpArgs = () => ['acp', '--gemini-dir', join(tempHome, '.gemini'), '--app-data-dir', 'antigravity-cli'];
-      baseHost.transcript.peekSubagentDispatches = () => peekEvidence;
+      h.host.isTurnActive = () => turnActive;
+      h.host.acpArgs = () => ['acp', '--gemini-dir', join(tempHome, '.gemini'), '--app-data-dir', 'antigravity-cli'];
+      h.host.transcript.peekSubagentDispatches = () => peekEvidence;
 
       // P1-1 / P2-2: turnActive=false 时 tryBindDuringTurn 与 scheduleBinding 只认 turnEndEvidence，不读 peekEvidence
       h.controller.dispatch({ toolCallId: 'idle-call', status: 'completed' }, brief(1), 'in_progress', 'Idle');
@@ -1536,8 +1541,7 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
       );
 
       const h = createHost({ sessionId: sessId, env: { HOME: tempHome, USERPROFILE: tempHome } });
-      const baseHost = (h.controller as unknown as { host: AntigravitySubagentControllerHost }).host;
-      baseHost.acpArgs = () => ['acp', '--gemini-dir', join(tempHome, '.gemini'), '--app-data-dir', 'antigravity-cli'];
+      h.host.acpArgs = () => ['acp', '--gemini-dir', join(tempHome, '.gemini'), '--app-data-dir', 'antigravity-cli'];
 
       const workerInput = { action: 'add', name: 'worker-a', brief: 'run' };
       h.controller.dispatch(
@@ -1565,6 +1569,843 @@ describe('AntigravitySubagentController · 子代理 transcript 尾随', () => {
       expect(h.aliveKeys()).toEqual([workerId]);
     } finally {
       rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('短回合无新派发时 via onTurnStarted/scheduleBinding 仍清零陈旧 deadline；缺省 peekSubagentDispatches 仍挂定时器重试；isFailureHandled 按失败指纹去重', () => {
+    vi.useFakeTimers();
+    let turnActive = false;
+    const alive = new Set<string>();
+    const cards: CardFrame[] = [];
+    let controller!: AntigravitySubagentController;
+    const host: AntigravitySubagentControllerHost = {
+      background: {
+        register: (key) => {
+          if (key) alive.add(key);
+          return true;
+        },
+        revoke: (key) => alive.delete(key),
+        settle: (opts) => (opts.key ? alive.delete(opts.key) : true),
+      },
+      transcript: {
+        turnEndSubagentDispatches: () => [],
+        // 故意省略 peekSubagentDispatches 验证 P2-1
+        collectTurnEndRunningTaskIds: () => [],
+        startWatching: () => {},
+      },
+      upsertTool: (update, isUpdate, extraContent, forcedStatus, turnId) => {
+        cards.push({ update, isUpdate, extra: extraContent, forcedStatus, turnId });
+      },
+      canWatch: () => false,
+      isDisposed: () => false,
+      isTurnActive: () => turnActive,
+      pollMs: 10,
+      bindTimeoutMs: 30,
+    };
+    controller = new AntigravitySubagentController(() => host);
+    controllers.push(controller);
+
+    // P2-1: 活跃回合内缺 peekSubagentDispatches 时，tryBindDuringTurn 不跳过 scheduleBinding
+    turnActive = true;
+    controller.dispatch({ toolCallId: 'no-peek-call', status: 'completed' }, brief(1), 'in_progress', 'NoPeek');
+    expect(controller.isBindingPending('no-peek-call')).toBe(true);
+    vi.advanceTimersByTime(60);
+    expect(controller.isBindingPending('no-peek-call')).toBe(true);
+
+    // Turn 1 结束设定 30ms deadline 并挂起 timer；在 20ms 时进入无任何 dispatch 的短 Turn 2
+    turnActive = false;
+    controller.onTurnFinished(false);
+    vi.advanceTimersByTime(20);
+    expect(controller.isBindingPending('no-peek-call')).toBe(true);
+
+    turnActive = true;
+    controller.onTurnStarted();
+    controller.scheduleBinding();
+    vi.advanceTimersByTime(40);
+    expect(controller.isBindingPending('no-peek-call')).toBe(true);
+
+    // Turn 2 未新派发直接结束：获得完整的 30ms 倒计时后才 detach
+    turnActive = false;
+    controller.onTurnFinished(false);
+    vi.advanceTimersByTime(20);
+    expect(controller.isBindingPending('no-peek-call')).toBe(true);
+    vi.advanceTimersByTime(15);
+    expect(controller.isBindingPending('no-peek-call')).toBe(false);
+
+    // P0-1: failWorker 与 isFailureHandled 对称去重
+    const failA = { childId: childId(88), workerName: 'coder', detail: 'worker crashed' };
+    const failB = { childId: childId(88), workerName: 'coder', detail: 'other error' };
+    expect(controller.isFailureHandled(failA)).toBe(false);
+    controller.failWorker(failA);
+    expect(controller.isFailureHandled(failA)).toBe(true);
+    expect(controller.isFailureHandled(failB)).toBe(false);
+  });
+
+  it('普通 invoke_subagent 走空回执占位→迟到绑定→完成全链路只维护唯一 subagent:<callId> 台账项（零重复/零伪 canceled）', () => {
+    const c1 = childId(91);
+    const intents: CanonicalFrame[] = [];
+    const h = createHost();
+    h.host.emitIntent = (frame) => intents.push(frame);
+
+    // 1) 空 completed 回执 → 以 subagent:call-plain 写入台账
+    h.controller.dispatch({ toolCallId: 'call-plain', status: 'completed' }, brief(1), 'in_progress', 'Final Auditor');
+    expect(intents.filter((f) => f.kind === 'background.task.upsert')).toHaveLength(1);
+    expect(intents.filter((f) => f.kind === 'background.task.settled')).toHaveLength(0);
+
+    // 2) 转录迟到绑定真实 childId → 复用同一 subagent:call-plain，绝不发 canceled 伪终态
+    h.evidence.push({ resultStepIndex: 11, rawInput: brief(1), childIds: [c1] });
+    h.controller.bindFromTranscript();
+    expect(intents.filter((f) => f.kind === 'background.task.settled')).toHaveLength(0);
+    const upserts = intents.filter((f) => f.kind === 'background.task.upsert');
+    expect(upserts.every((f) => f.task.id === 'subagent:call-plain' && f.task.link?.toolCallId === 'call-plain')).toBe(true);
+
+    // 3) 子代理完成 → 唯一一次 settled(completed)
+    expect(h.controller.complete({ childId: c1, text: 'approved' })).toBe(true);
+    const settles = intents.filter((f) => f.kind === 'background.task.settled');
+    expect(settles).toHaveLength(1);
+    expect(settles[0]).toMatchObject({ taskId: 'subagent:call-plain', status: 'completed' });
+  });
+
+  it('跨回合 send_message 复醒普通子代理：重开原卡、保留模型与历史、增量尾随 Wave 2（不重放 Wave 1）并按波次账本键结算', () => {
+    const tempHome = mkdtempSync(join(tmpdir(), 'agy-ctrl-reactivate-'));
+    vi.useFakeTimers();
+    try {
+      const c1 = childId(92);
+      const childLogsDir = join(tempHome, '.gemini', 'antigravity-cli', 'brain', c1, '.system_generated', 'logs');
+      mkdirSync(childLogsDir, { recursive: true });
+      const childTxFile = join(childLogsDir, 'transcript_full.jsonl');
+      writeFileSync(
+        childTxFile,
+        [
+          { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen', content: 'WAVE1_STEP' },
+        ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+        'utf8',
+      );
+
+      const intents: CanonicalFrame[] = [];
+      const h = createHost({ env: { HOME: tempHome, USERPROFILE: tempHome } });
+      h.host.emitIntent = (frame) => intents.push(frame);
+      h.host.acpArgs = () => ['acp', '--gemini-dir', join(tempHome, '.gemini'), '--app-data-dir', 'antigravity-cli'];
+      h.setWatchable(true);
+
+      // Turn 1: 派发并结清 Wave 1
+      h.setTurnId(1);
+      h.controller.dispatch(
+        { toolCallId: 'call-r1', status: 'completed', rawOutput: [{ conversationId: c1 }] },
+        brief(1),
+        'in_progress',
+        'Final Auditor',
+      );
+      expect(h.aliveKeys()).toEqual([c1]);
+      const wave1Msg = tagSubagentMessageTimestamp(
+        { childId: c1, text: 'ROUND_4_REJECT' },
+        `[Message] timestamp=2026-11-27T01:40:00Z sender=${c1} content=ROUND_4_REJECT`,
+      )!;
+      expect(h.controller.complete(wave1Msg, { expectContinuation: false })).toBe(true);
+      expect(h.aliveKeys()).toEqual([]);
+      expect(h.controller.isCompletionHandled(c1)).toBe(true);
+      expect(h.controller.isCompletionHandled(c1, wave1Msg)).toBe(true);
+      // 同一通知二次投递幂等拒绝
+      expect(h.controller.complete(wave1Msg, { expectContinuation: false })).toBe(false);
+
+      // Turn 2: 进行中/失败/软错误/未知收件人 send_message 均不得复醒
+      h.setTurnId(2);
+      h.controller.onTurnStarted();
+      h.controller.dispatch(
+        { toolCallId: 'send-prog', kind: 'other', title: 'Run send_message', status: 'in_progress' },
+        { Recipient: c1, Message: 'recheck' },
+        'in_progress',
+        'Run send_message',
+      );
+      h.controller.dispatch(
+        { toolCallId: 'send-fail', kind: 'other', title: 'Run send_message', status: 'failed' },
+        { Recipient: c1, Message: 'recheck' },
+        'failed',
+        'Run send_message',
+      );
+      h.controller.dispatch(
+        {
+          toolCallId: 'send-soft-err',
+          kind: 'other',
+          title: 'Run send_message',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: 'Error: Recipient not found' } }],
+        },
+        { Recipient: c1, Message: 'recheck' },
+        'completed',
+        'Run send_message',
+      );
+      h.controller.dispatch(
+        { toolCallId: 'send-unknown', kind: 'other', title: 'Run send_message', status: 'completed' },
+        { Recipient: childId(99), Message: 'who' },
+        'completed',
+        'Run send_message',
+      );
+      expect(h.aliveKeys()).toEqual([]);
+      expect(h.controller.hasChild(c1)).toBe(false);
+
+      // Turn 2: 成功的 send_message 复醒 Wave 2
+      const cardsBeforeReopen = h.cards.length;
+      h.controller.dispatch(
+        {
+          toolCallId: 'send-ok',
+          kind: 'other',
+          title: 'Run send_message',
+          status: 'completed',
+          content: [{ type: 'content', content: { type: 'text', text: `Message sent to "${c1}".` } }],
+        },
+        { Recipient: c1, Message: 'please re-audit round 5' },
+        'completed',
+        'Run send_message',
+      );
+
+      expect(h.controller.hasChild(c1)).toBe(true);
+      expect(h.controller.isCompletionHandled(c1)).toBe(false);
+      expect(h.aliveKeys()).toEqual([`${c1}#wave:2`]);
+      expect(h.watchStarts()).toBeGreaterThanOrEqual(1);
+      // 仅发出一条重开卡帧（Wave 1 转录未被重放）
+      const reopenCards = h.cards.slice(cardsBeforeReopen).filter((c) => c.update.toolCallId === 'call-r1');
+      expect(reopenCards).toHaveLength(1);
+      expect(reopenCards[0]).toMatchObject({
+        turnId: 1,
+        forcedStatus: 'in_progress',
+        update: { status: 'in_progress' },
+        extra: {
+          background: true,
+          receipt: false,
+          bgTracking: 'live',
+          subagent: { model: 'gemini-4-hydrogen', modelSource: 'engine', transcriptIds: [c1] },
+        },
+      });
+      expect(reopenCards[0]?.extra?.progress).toBeUndefined();
+      expect(intents.some((f) => f.kind === 'background.task.upsert' && f.task.id === 'subagent:call-r1#wave:2' && f.task.link?.toolCallId === 'call-r1')).toBe(true);
+
+      // 相同 send_message toolCallId 重复到达不再重复复醒
+      h.controller.dispatch(
+        { toolCallId: 'send-ok', kind: 'other', title: 'Run send_message', status: 'completed' },
+        { Recipient: c1, Message: 'please re-audit round 5' },
+        'completed',
+        'Run send_message',
+      );
+      expect(h.aliveKeys()).toEqual([`${c1}#wave:2`]);
+
+      // Wave 2 子会话追加新步骤：仅增量推送 Wave 2 条目，不重放 Wave 1
+      const beforeWave2Poll = h.cards.length;
+      appendFileSync(
+        childTxFile,
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          model: 'gemini-4-hydrogen',
+          thinking: 'WAVE2_THINK',
+          content: 'WAVE2_STEP',
+        }) + '\n',
+        'utf8',
+      );
+      vi.advanceTimersByTime(25);
+      const wave2ProgressCards = h.cards.slice(beforeWave2Poll).filter((c) => c.update.toolCallId === 'call-r1');
+      expect(wave2ProgressCards.length).toBeGreaterThanOrEqual(1);
+      const progressTexts = wave2ProgressCards.flatMap((c) => (c.extra?.progress?.transcript ?? []).map((t) => t.text ?? ''));
+      expect(progressTexts.some((t) => t.includes('WAVE2_STEP'))).toBe(true);
+      expect(progressTexts.some((t) => t.includes('WAVE1_STEP'))).toBe(false);
+
+      // Wave 2 完成：ACP/转录同波次幂等去重 + 结算 wave 2 账本键与台账
+      const wave2Msg = tagSubagentMessageTimestamp(
+        { childId: c1, text: 'ROUND_5_APPROVE' },
+        `[Message] timestamp=2026-11-27T01:45:00Z sender=${c1} content=ROUND_5_APPROVE`,
+      )!;
+      expect(h.controller.complete(wave2Msg, { expectContinuation: true })).toBe(true);
+      expect(h.controller.complete(wave2Msg, { expectContinuation: true })).toBe(false);
+      expect(h.aliveKeys()).toEqual([]);
+      expect(h.settleCalls.at(-1)?.key).toBe(`${c1}#wave:2`);
+      expect(intents.some((f) => f.kind === 'background.task.settled' && f.taskId === 'subagent:call-r1#wave:2' && f.status === 'completed')).toBe(true);
+      const finalCard = h.cards.filter((c) => c.update.toolCallId === 'call-r1').at(-1);
+      expect(finalCard).toMatchObject({
+        turnId: 1,
+        update: { status: 'completed' },
+        extra: { background: false, receipt: false, text: 'ROUND_5_APPROVE' },
+      });
+      const finalTranscript = (finalCard?.extra?.progress?.transcript ?? []).map((t) => t.text ?? '').join('\n');
+      expect(finalTranscript).toContain('WAVE1_STEP');
+      expect(finalTranscript).toContain('WAVE2_STEP');
+    } finally {
+      rmSync(tempHome, { recursive: true, force: true });
+    }
+  });
+
+  it('复醒波次遭遇 failWorker / interrupt / failAll 时均按波次键净撤销并结清原卡与台账（无泄漏）', () => {
+    const intents: CanonicalFrame[] = [];
+    const h = createHost();
+    h.host.emitIntent = (frame) => intents.push(frame);
+
+    const cFail = childId(93);
+    const cInt = childId(94);
+    const cAll = childId(95);
+
+    for (const [idx, cid, callId] of [
+      [1, cFail, 'call-w2-fail'],
+      [2, cInt, 'call-w2-int'],
+      [3, cAll, 'call-w2-all'],
+    ] as const) {
+      h.controller.dispatch({ toolCallId: callId, status: 'completed', rawOutput: [{ conversationId: cid }] }, brief(idx), 'in_progress', `A${idx}`);
+      expect(h.controller.complete({ childId: cid, text: 'w1-ok' }, { expectContinuation: false })).toBe(true);
+      h.controller.dispatch(
+        { toolCallId: `send-${callId}`, kind: 'other', title: 'Run send_message', status: 'completed' },
+        { Recipient: cid, Message: 'wave2' },
+        'completed',
+        'Run send_message',
+      );
+    }
+    expect(h.aliveKeys().sort()).toEqual([`${cAll}#wave:2`, `${cFail}#wave:2`, `${cInt}#wave:2`].sort());
+
+    // 1) failWorker 结清 cFail#wave:2 与 subagent:call-w2-fail#wave:2
+    const fw = h.controller.failWorker({ childId: cFail, workerName: 'A1', detail: 'worker crashed in wave 2' });
+    expect(fw).toMatchObject({ accepted: true, owned: true });
+    expect(h.aliveKeys()).not.toContain(`${cFail}#wave:2`);
+    expect(intents.some((f) => f.kind === 'background.task.settled' && f.taskId === 'subagent:call-w2-fail#wave:2' && f.status === 'failed')).toBe(true);
+    expect(h.cards.filter((c) => c.update.toolCallId === 'call-w2-fail').at(-1)).toMatchObject({
+      update: { status: 'failed' },
+      extra: { background: false, text: 'worker crashed in wave 2' },
+    });
+
+    // 2) interrupt 撤销剩余 wave 2 账本键并按 canceled 收卡
+    h.controller.interrupt();
+    expect(h.aliveKeys()).toEqual([]);
+    expect(intents.some((f) => f.kind === 'background.task.settled' && f.taskId === 'subagent:call-w2-int#wave:2' && f.status === 'canceled')).toBe(true);
+    expect(h.cards.filter((c) => c.update.toolCallId === 'call-w2-int').at(-1)?.update.status).toBe('canceled');
+
+    // 3) interrupt 后再复醒 Wave 3 并触发 failAll → 彻底结清且之后 send_message 不得复活
+    h.controller.dispatch(
+      { toolCallId: 'send-w3-all', kind: 'other', title: 'Run send_message', status: 'completed' },
+      { Recipient: cAll, Message: 'wave3' },
+      'completed',
+      'Run send_message',
+    );
+    expect(h.aliveKeys()).toEqual([`${cAll}#wave:3`]);
+    h.controller.failAll('quota exhausted');
+    expect(h.aliveKeys()).toEqual([]);
+    expect(intents.some((f) => f.kind === 'background.task.settled' && f.taskId === 'subagent:call-w2-all#wave:3' && f.status === 'failed')).toBe(true);
+    h.controller.dispatch(
+      { toolCallId: 'send-w4-after-failall', kind: 'other', title: 'Run send_message', status: 'completed' },
+      { Recipient: cAll, Message: 'should not resurrect' },
+      'completed',
+      'Run send_message',
+    );
+    expect(h.aliveKeys()).toEqual([]);
+    expect(h.controller.hasChild(cAll)).toBe(false);
+  });
+
+  it('跨回合保持 reopenedCalls 不被 onTurnStarted 清空，且 hydrateFromMessages 支持重启后 Wave 2 原卡续跑（含 Wave 1 报告保留）', () => {
+    vi.useFakeTimers();
+    const tmp = mkdtempSync(join(tmpdir(), 'agy-hydrate-'));
+    try {
+      const parentId = '99990000-0000-4000-8000-000000000001';
+      const cid = childId(88);
+      const logsDir = join(tmp, '.gemini', 'antigravity-cli', 'brain', cid, '.system_generated', 'logs');
+      mkdirSync(logsDir, { recursive: true });
+      const file = join(logsDir, 'transcript_full.jsonl');
+      writeFileSync(
+        file,
+        [
+          {
+            step_index: 0,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            content: `<SYSTEM_MESSAGE>\n[Message] sender=${parentId} content=Wave 1 brief\n</SYSTEM_MESSAGE>`,
+          },
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            tool_calls: [{ name: 'send_message', args: { Recipient: parentId, Message: 'Wave 1 full report' } }],
+          },
+          {
+            step_index: 2,
+            source: 'MODEL',
+            type: 'GENERIC',
+            status: 'DONE',
+            content: `Message sent to "${parentId}".`,
+          },
+          {
+            step_index: 3,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            content: `<SYSTEM_MESSAGE>\n[Message] sender=${parentId} content=Wave 2 followup\n</SYSTEM_MESSAGE>`,
+          },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+        'utf8',
+      );
+
+      // 模拟重启后新建 controller 并从持久化 Wave 1 消息恢复
+      const h = createHost({ sessionId: parentId, env: { HOME: tmp } });
+      h.controller.hydrateFromMessages([
+        {
+          kind: 'tool_call',
+          id: 'msg-sub-88',
+          turnId: 1,
+          toolCallId: 'call-hydrated-88',
+          toolName: 'invoke_subagent',
+          toolKind: 'task',
+          title: 'Researcher',
+          status: 'completed',
+          createdAt: 1,
+          content: {
+            text: 'Wave 1 full report',
+            taskPrompt: 'Wave 1 brief',
+            subagent: { transcriptIds: [cid], model: 'gemini-4-neon', modelSource: 'engine' },
+            progress: {
+              transcript: [
+                { seq: 1, kind: 'tool_call', toolCallId: 'tx_step_2', toolName: 'send_message', text: parentId, ok: true, ts: 1 },
+                { seq: 2, kind: 'text', text: 'Wave 1 full report', ts: 2 },
+              ],
+            },
+          },
+        },
+      ]);
+
+      h.setTurnId(2);
+      h.controller.dispatch(
+        { toolCallId: 'send-after-hydrate', kind: 'other', title: 'Run send_message', status: 'completed' },
+        { Recipient: cid, Message: 'Wave 2 followup' },
+        'completed',
+        'Run send_message',
+      );
+      expect(h.controller.isReopenedCall('call-hydrated-88')).toBe(true);
+      const reopenFrame = h.cards.find((c) => c.update.toolCallId === 'call-hydrated-88' && c.extra?.subagent?.wave === 2);
+      expect(reopenFrame).toBeDefined();
+      expect(reopenFrame?.extra?.text).toBeUndefined();
+      expect(h.controller.cardKernel.getCard('call-hydrated-88')?.wave).toBe(2);
+
+      // 开启第 3 回合：Wave 2 仍在运行，reopenedCalls 不得被清除
+      h.setTurnId(3);
+      h.controller.onTurnStarted();
+      expect(h.controller.isReopenedCall('call-hydrated-88')).toBe(true);
+
+      // 尾随推进：只发 Wave 2 新增的 user 条目（不重复 Wave 1 已落地 seq <= 2）
+      vi.advanceTimersByTime(50);
+      const wave2Frames = h.cards.filter(
+        (c) =>
+          c.update.toolCallId === 'call-hydrated-88' &&
+          c.extra?.progress?.transcript?.some((e) => e.kind === 'user' && e.text === 'Wave 2 followup'),
+      );
+      expect(wave2Frames.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('dispatch → complete 从子会话 transcript_full.jsonl 聚合三维 stats 写入终态卡 subagent.stats 与 observedSubagentMeta', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'agy-stats-'));
+    try {
+      const cid = childId(95);
+      const logsDir = join(tmp, '.gemini', 'antigravity-cli', 'brain', cid, '.system_generated', 'logs');
+      mkdirSync(logsDir, { recursive: true });
+      writeFileSync(
+        join(logsDir, 'transcript_full.jsonl'),
+        [
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-11-27T10:00:00.000Z',
+            model: 'gemini-4-neon',
+            input_tokens: 300,
+            cache_read_tokens: 100,
+            output_tokens: 50,
+            tool_calls: [{ name: 'read_file', args: { Path: '/repo/x.ts' } }],
+          },
+          {
+            step_index: 2,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-11-27T10:00:08.000Z',
+            model: 'gemini-4-neon',
+            input_tokens: 100,
+            output_tokens: 25,
+            tool_calls: [],
+            content: 'done',
+          },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+        'utf8',
+      );
+
+      const h = createHost({ env: { HOME: tmp, USERPROFILE: tmp } });
+      h.host.acpArgs = () => ['acp', '--gemini-dir', join(tmp, '.gemini'), '--app-data-dir', 'antigravity-cli'];
+      h.setTurnId(1);
+      h.controller.dispatch(
+        { toolCallId: 'call-stats-95', status: 'completed', rawOutput: [{ conversationId: cid }] },
+        brief(95),
+        'in_progress',
+        'Stats Auditor',
+      );
+      expect(h.controller.complete({ childId: cid, text: 'audit ok' })).toBe(true);
+      const settled = h.cards.filter((c) => c.update.toolCallId === 'call-stats-95' && c.update.status === 'completed').at(-1);
+      expect(settled?.extra?.subagent?.stats).toEqual({
+        totalTokens: 575,
+        totalDurationMs: 8_000,
+        totalToolUseCount: 1,
+      });
+      expect(h.controller.observedSubagentMeta('call-stats-95')?.stats).toEqual({
+        totalTokens: 575,
+        totalDurationMs: 8_000,
+        totalToolUseCount: 1,
+      });
+
+      // 重启水合恢复后再次复醒 Wave 2 且遇 interrupt 时仍保住 Wave 1 回退 stats
+      const hydrated = createHost({ sessionId: '99990000-0000-4000-8000-000000000095' });
+      hydrated.controller.hydrateFromMessages([
+        {
+          kind: 'tool_call',
+          id: 'msg-sub-h95',
+          turnId: 1,
+          toolCallId: 'call-hydrated-95',
+          toolName: 'invoke_subagent',
+          toolKind: 'task',
+          title: 'Stats Hydrated',
+          status: 'completed',
+          createdAt: 1,
+          content: {
+            text: 'Wave 1 done',
+            subagent: {
+              transcriptIds: [cid],
+              model: 'gemini-4-neon',
+              modelSource: 'engine',
+              stats: { totalTokens: 575, totalDurationMs: 8_000, totalToolUseCount: 1 },
+            },
+          },
+        },
+      ]);
+      expect(hydrated.controller.observedSubagentMeta('call-hydrated-95')?.stats).toEqual({
+        totalTokens: 575,
+        totalDurationMs: 8_000,
+        totalToolUseCount: 1,
+      });
+      hydrated.setTurnId(2);
+      hydrated.controller.dispatch(
+        { toolCallId: 'send-w2-95', kind: 'other', title: 'Run send_message', status: 'completed' },
+        { Recipient: cid, Message: 'Wave 2 followup' },
+        'completed',
+        'Run send_message',
+      );
+      hydrated.controller.interrupt();
+      const canceledW2 = hydrated.cards.filter((c) => c.update.toolCallId === 'call-hydrated-95').at(-1);
+      expect(canceledW2?.extra?.subagent?.stats).toEqual({
+        totalTokens: 575,
+        totalDurationMs: 8_000,
+        totalToolUseCount: 1,
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('多成员批量中间态（!result.done 与 recordCallChildren）延续 callMeta.stats，interrupt 时不丢失', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'agy-batch-stats-'));
+    try {
+      const c0 = childId(96);
+      const c1 = childId(97);
+      const c2 = childId(98);
+      const logs0 = join(tmp, '.gemini', 'antigravity-cli', 'brain', c0, '.system_generated', 'logs');
+      mkdirSync(logs0, { recursive: true });
+      writeFileSync(
+        join(logs0, 'transcript_full.jsonl'),
+        [
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-11-27T10:00:00.000Z',
+            model: 'gemini-4-neon',
+            input_tokens: 300,
+            cache_read_tokens: 100,
+            output_tokens: 50,
+            tool_calls: [{ name: 'read_file', args: { Path: '/repo/x.ts' } }],
+          },
+          {
+            step_index: 2,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-11-27T10:00:08.000Z',
+            model: 'gemini-4-neon',
+            input_tokens: 100,
+            output_tokens: 25,
+            tool_calls: [],
+            content: 'done',
+          },
+        ]
+          .map((r) => JSON.stringify(r))
+          .join('\n') + '\n',
+        'utf8',
+      );
+
+      // 无 settledCallMeta：仅 c0 有本地转录、c1/c2 无转录，精确锁定 !result.done 与 recordCallChildren
+      const h = createHost({ env: { HOME: tmp, USERPROFILE: tmp } });
+      h.host.acpArgs = () => ['acp', '--gemini-dir', join(tmp, '.gemini'), '--app-data-dir', 'antigravity-cli'];
+      h.setTurnId(1);
+      h.controller.dispatch(
+        {
+          toolCallId: 'call-batch-mid-96',
+          kind: 'task',
+          status: 'completed',
+          rawOutput: [{ conversationId: c0 }, { conversationId: c1 }],
+        },
+        brief(96),
+        'in_progress',
+        'Batch Mid Stats',
+      );
+      // 仅 c0 完成、c1 仍在跑 → result.done === false，写入 callMeta.stats
+      expect(h.controller.complete({ childId: c0, text: 'c0 partial ok' })).toBe(true);
+      // 同卡再新增成员 c2 → 进入 kind:'task' 的 recordCallChildren，不得抹掉已存 stats
+      h.controller.dispatch(
+        {
+          toolCallId: 'call-batch-mid-96',
+          kind: 'task',
+          status: 'completed',
+          rawOutput: [{ conversationId: c2 }],
+        },
+        brief(96),
+        'in_progress',
+        'Batch Mid Stats',
+      );
+      h.controller.interrupt();
+      const canceled = h.cards.filter((c) => c.update.toolCallId === 'call-batch-mid-96').at(-1);
+      expect(canceled?.extra?.subagent?.stats).toEqual({
+        totalTokens: 575,
+        totalDurationMs: 8_000,
+        totalToolUseCount: 1,
+      });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('Wave 2 无 created_at 结算保留 Wave 1 原时间戳、多成员并发续跑只占单张 Wave Rail、且 failAll 联动结算 cardKernel', () => {
+    vi.useFakeTimers();
+    const tmp = mkdtempSync(join(tmpdir(), 'agy-ctrl-audit-fixes-'));
+    try {
+      const c0 = childId(196);
+      const c1 = childId(197);
+      const w1TimeIso = '2026-11-27T08:00:00.000Z';
+      const w1Ts = Date.parse(w1TimeIso);
+      const w2NowIso = '2026-11-28T15:00:00.000Z';
+      const w2Ts = Date.parse(w2NowIso);
+      const makeLog = (id: string, step: Record<string, unknown>) => {
+        const dir = join(tmp, '.gemini', 'antigravity-cli', 'brain', id, '.system_generated', 'logs');
+        mkdirSync(dir, { recursive: true });
+        const file = join(dir, 'transcript_full.jsonl');
+        writeFileSync(file, JSON.stringify(step) + '\n', 'utf8');
+        return file;
+      };
+      vi.setSystemTime(new Date(w1TimeIso));
+      const f0 = makeLog(c0, {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon',
+        content: 'c0-w1-step',
+      });
+      const f1 = makeLog(c1, {
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        model: 'gemini-4-neon',
+        content: 'c1-w1-step',
+      });
+
+      const h = createHost({ env: { HOME: tmp, USERPROFILE: tmp } });
+      const intents: CanonicalFrame[] = [];
+      h.host.emitIntent = (frame) => intents.push(frame);
+      h.host.acpArgs = () => ['acp', '--gemini-dir', join(tmp, '.gemini'), '--app-data-dir', 'antigravity-cli'];
+      h.setTurnId(1);
+      h.controller.dispatch(
+        { toolCallId: 'call-mm-196', status: 'completed', rawOutput: [{ conversationId: c0 }, { conversationId: c1 }] },
+        brief(196),
+        'in_progress',
+        'Multi Audit',
+      );
+      expect(h.controller.complete({ childId: c0, text: 'c0 w1 done' })).toBe(true);
+      expect(h.controller.complete({ childId: c1, text: 'c1 w1 done' })).toBe(true);
+
+      // Wave 2 在显著更晚的墙钟时间触发：Wave 1/2 均刻意不写 created_at，先唤醒 c0、未完时并发唤醒 c1
+      vi.setSystemTime(new Date(w2NowIso));
+      h.setTurnId(2);
+      h.controller.dispatch(
+        { toolCallId: 'send-c0-w2', kind: 'other', title: 'Run send_message', status: 'completed' },
+        { Recipient: c0, Message: 'c0 wave2' },
+        'completed',
+        'Run send_message',
+      );
+      h.controller.dispatch(
+        { toolCallId: 'send-c1-w2', kind: 'other', title: 'Run send_message', status: 'completed' },
+        { Recipient: c1, Message: 'c1 wave2' },
+        'completed',
+        'Run send_message',
+      );
+
+      // 未知 Recipient 不应污染 acpWakeupsInTurn；且并发续跑只开出一张 call 级 #wave:2 detail（不泄漏 #wave:3）
+      h.controller.dispatch(
+        { toolCallId: 'send-unknown-199', kind: 'other', title: 'Run send_message', status: 'completed' },
+        { Recipient: childId(199), Message: 'nobody' },
+        'completed',
+        'Run send_message',
+      );
+      const taskUpserts = intents
+        .filter((f): f is Extract<CanonicalFrame, { kind: 'background.task.upsert' }> => f.kind === 'background.task.upsert')
+        .map((f) => f.task.id);
+      expect(taskUpserts).toEqual(['subagent:call-mm-196', 'subagent:call-mm-196#wave:2']);
+
+      appendFileSync(
+        f0,
+        [
+          {
+            step_index: 2,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            content:
+              '<SYSTEM_MESSAGE>\n[Message] sender=99990000-0000-4000-8000-000000000001 content=c0 wave2 prompt\n</SYSTEM_MESSAGE>',
+          },
+          { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon', content: 'c0-w2-step' },
+        ]
+          .map((s) => JSON.stringify(s))
+          .join('\n') + '\n',
+        'utf8',
+      );
+      appendFileSync(
+        f1,
+        [
+          {
+            step_index: 2,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            content:
+              '<SYSTEM_MESSAGE>\n[Message] sender=99990000-0000-4000-8000-000000000001 content=c1 wave2 prompt\n</SYSTEM_MESSAGE>',
+          },
+          { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-neon', content: 'c1-w2-step' },
+        ]
+          .map((s) => JSON.stringify(s))
+          .join('\n') + '\n',
+        'utf8',
+      );
+      vi.advanceTimersByTime(30);
+
+      expect(h.controller.complete({ childId: c0, text: 'c0 w2 done' })).toBe(true);
+      expect(
+        intents.some((f) => f.kind === 'background.task.settled' && f.taskId === 'subagent:call-mm-196#wave:2'),
+      ).toBe(false);
+      expect(h.controller.complete({ childId: c1, text: 'c1 w2 done' })).toBe(true);
+      expect(
+        intents.some(
+          (f) => f.kind === 'background.task.settled' && f.taskId === 'subagent:call-mm-196#wave:2' && f.status === 'completed',
+        ),
+      ).toBe(true);
+
+      const finalCard = h.cards.filter((c) => c.update.toolCallId === 'call-mm-196' && c.update.status === 'completed').at(-1);
+      const tx = finalCard?.extra?.progress?.transcript ?? [];
+      expect(tx.find((e) => e.text === 'c0-w1-step')?.ts).toBe(w1Ts);
+      expect(tx.find((e) => e.text === 'c1-w1-step')?.ts).toBe(w1Ts);
+      expect(tx.find((e) => e.text === 'c0-w2-step')?.ts).toBeGreaterThanOrEqual(w2Ts);
+      expect(tx.find((e) => e.text === 'c1-w2-step')?.ts).toBeGreaterThanOrEqual(w2Ts);
+
+      // failAll 收口时，cardKernel 同步落为 failed 且无残留 activeCardIds
+      h.controller.dispatch(
+        { toolCallId: 'call-failall-198', status: 'completed', rawOutput: [{ conversationId: childId(198) }] },
+        brief(198),
+        'in_progress',
+        'FailAll Auditor',
+      );
+      h.controller.failAll('quota exceeded');
+      expect(h.controller.cardKernel.activeCardIds()).toEqual([]);
+      expect(h.controller.cardKernel.getCard('call-failall-198')?.status).toBe('failed');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('水合缺 taskPrompt/agentType 仍保住 configured modelSource、toolPatch 升级 other+subagent 为 task 且 completeSettledWindowWakeup 清理旧去重键', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'agy-hydrated-cfg-'));
+    try {
+      const cid = childId(195);
+      const patched = buildAntigravityToolPatch({
+        id: 'call-patch-other',
+        update: { kind: 'other', status: 'completed' },
+        isUpdate: true,
+        rawInput: {},
+        extraContent: {
+          subagent: { transcriptIds: [cid], wave: 2, model: 'custom-w1-model', modelSource: 'configured' },
+        },
+      });
+      expect(patched.kind).toBe('task');
+      expect(patched.content?.subagent?.wave).toBe(2);
+      expect(patched.content?.subagent?.modelSource).toBe('configured');
+
+      const dir = join(tmp, '.gemini', 'antigravity-cli', 'brain', cid, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, 'transcript_full.jsonl');
+      writeFileSync(
+        file,
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'w1 no model field' }) + '\n',
+        'utf8',
+      );
+
+      const h = createHost({ sessionId: '99990000-0000-4000-8000-000000000195', env: { HOME: tmp, USERPROFILE: tmp } });
+      h.host.acpArgs = () => ['acp', '--gemini-dir', join(tmp, '.gemini'), '--app-data-dir', 'antigravity-cli'];
+      h.controller.hydrateFromMessages([
+        {
+          kind: 'tool_call',
+          id: 'msg-cfg-195',
+          turnId: 1,
+          toolCallId: 'call-cfg-195',
+          toolName: 'invoke_subagent',
+          toolKind: 'task',
+          title: 'Configured Hydrated',
+          status: 'completed',
+          createdAt: 1,
+          content: {
+            text: 'same conclusion',
+            progress: {
+              transcript: [{ seq: 1, kind: 'text', text: 'w1 no model field', ts: 100 }],
+            },
+            subagent: {
+              transcriptIds: [cid],
+              model: 'custom-w1-model',
+              modelSource: 'configured',
+            },
+          },
+        },
+      ]);
+
+      expect(h.controller.observedSubagentMeta('call-cfg-195')?.modelSource).toBe('configured');
+      expect(h.controller.cardKernel.getClosedMeta('call-cfg-195')?.modelSource).toBe('configured');
+
+      // 前序先记入一次无时间戳完成键；后续同窗口 Wave 2 wakeupStepIndex=5 到来且结论文本相同，也必须结算为 Wave 2 且不篡改 configured
+      h.controller.markCompletionHandled({ childId: cid, text: 'same conclusion' });
+      appendFileSync(
+        file,
+        JSON.stringify({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'w2 no model field' }) + '\n',
+        'utf8',
+      );
+      expect(h.controller.completeSettledWindowWakeup({ childId: cid, text: 'same conclusion' }, undefined, 5)).toBe(true);
+      expect(h.controller.observedSubagentMeta('call-cfg-195')?.modelSource).toBe('configured');
+      expect(h.controller.observedSubagentMeta('call-cfg-195')?.wave).toBe(2);
+      // 同一 wakeupStepIndex 重复投递保持幂等拦截
+      expect(h.controller.completeSettledWindowWakeup({ childId: cid, text: 'same conclusion' }, undefined, 5)).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

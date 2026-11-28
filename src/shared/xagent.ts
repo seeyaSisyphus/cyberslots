@@ -57,6 +57,9 @@ export const XAGENT_RELEASE_SLA_MS = 5 * 60_000;
 /** Auto-Return 合并防抖窗口（毫秒）。 */
 export const XAGENT_RETURN_DEBOUNCE_MS = 3_000;
 
+/** 单轮用户交互允许的 Auto-Return 熔断上限（支持多轮审核修复 loop 与错峰并行子代理，同时防失控死循环）。 */
+export const XAGENT_MAX_AUTO_RETURNS_PER_ROUND = 10;
+
 export interface XAgentPendingApproval {
   /** 映射到父会话权限系统的复合 ID（`xagent:<taskId>:<childReqId>`）。 */
   requestId: string;
@@ -118,6 +121,17 @@ export interface XAgentTaskRecord {
   returnedToParent?: boolean;
 }
 
+/** 子代理运行时轻量实时进展快照（仅内存态附着于活跃任务视图，绝不持久化，亦不含正文/参数）。 */
+export interface XAgentLiveProgress {
+  /** 当前活跃阶段：'spawning' | 'running' | 'thinking' | 'writing' | 'awaiting_approval' | 'tool:<name>' */
+  phase: string;
+  toolCallCount: number;
+  outputChars: number;
+  thinkingChars: number;
+  lastActivityAt: number;
+  idleMs: number;
+}
+
 export interface XAgentTaskPublicView {
   taskId: string;
   parentSessionId: string;
@@ -149,12 +163,16 @@ export interface XAgentTaskPublicView {
   retaskedFromTaskId?: string;
   supersededByTaskId?: string;
   retaskMode?: XAgentRetaskMode;
+  /** 仅活跃任务附带的轻量实时活动状态；终态自动省略。 */
+  liveProgress?: XAgentLiveProgress;
 }
 
 /** 宿主排序/状态冒泡所需的轻量聚合信号（派生自任务账本，绝不改写宿主 `meta.updatedAt`）。 */
 export interface XAgentParentSignal {
   activeAt: number;
   active: boolean;
+  /** 仅在 ask 模式或 always 降级（触顶/重试耗尽）且存在未回传终态任务时置 true，供桌面重载恢复横幅。 */
+  askReturnPending?: boolean;
 }
 
 export function sanitizeXAgentSettings(raw: unknown): XAgentSettings {

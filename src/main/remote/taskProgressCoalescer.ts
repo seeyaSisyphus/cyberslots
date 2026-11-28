@@ -40,6 +40,7 @@ interface SentCardState {
   sessionId: string;
   status: ToolCallStatus;
   runEpoch?: number;
+  wave?: number;
   line?: string;
   entries: Map<number, string>;
   idsKey?: string;
@@ -205,14 +206,21 @@ export class TaskProgressCoalescer {
     const terminal = msg.status !== 'pending' && msg.status !== 'in_progress';
     const c = msg.content;
     const runEpoch = c?.subagent?.runEpoch;
+    const rawWave = c?.subagent?.wave;
+    const wave =
+      Math.max(prev?.wave ?? 1, rawWave ?? 1) > 1
+        ? Math.max(prev?.wave ?? 1, rawWave ?? 1)
+        : undefined;
 
     const payload: RemoteTaskProgressEvent = {
       sessionId,
       messageId: msg.id,
       status: msg.status,
       ...(runEpoch !== undefined ? { runEpoch } : {}),
+      ...(wave !== undefined ? { wave } : {}),
     };
-    let changed = !prev || prev.status !== msg.status || prev.runEpoch !== runEpoch;
+    let changed =
+      !prev || prev.status !== msg.status || prev.runEpoch !== runEpoch || prev.wave !== wave;
 
     let nextEntries = prev ? new Map(prev.entries) : new Map<number, string>();
     let nextIdsKey = prev?.idsKey;
@@ -295,6 +303,7 @@ export class TaskProgressCoalescer {
       sessionId,
       status: msg.status,
       runEpoch,
+      wave,
       line: nextLine,
       entries: nextEntries,
       idsKey: nextIdsKey,

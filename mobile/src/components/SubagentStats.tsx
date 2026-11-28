@@ -17,15 +17,17 @@ import { useT } from '../i18n';
 
 interface SubagentStatsProps {
   stats: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+  compact?: boolean;
 }
 
-const SubagentStatsView = memo(function SubagentStats({ stats }: SubagentStatsProps): JSX.Element {
+const SubagentStatsView = memo(function SubagentStats({ stats, compact }: SubagentStatsProps): JSX.Element {
   const t = useT();
   return (
     <SharedSubagentStatsView
       stats={stats}
       labels={{ usage: t('subagentUsage') }}
       showIcons
+      showLabel={!compact}
       labelClassName="text-[9.5px]"
     />
   );

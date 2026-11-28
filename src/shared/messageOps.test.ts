@@ -282,3 +282,191 @@ describe('messagesDigest（对账摘要覆盖 selections / webDebugCard）', () 
     expect(messagesDigest([bare])).not.toBe(messagesDigest([withAnn]));
   });
 });
+
+describe('patchTool 增量 op（500KB+ 子代理工具卡防写放大）', () => {
+  const bigTaskCard = (overrides?: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>>): Extract<UnifiedMessage, { kind: 'tool_call' }> => ({
+    kind: 'tool_call',
+    id: 'tc-1',
+    turnId: 12,
+    toolCallId: 'sub-1',
+    title: 'Explore codebase',
+    toolKind: 'task',
+    toolName: 'task',
+    status: 'in_progress',
+    createdAt: 1000,
+    content: {
+      taskPrompt: 'P'.repeat(20_000),
+      subagent: { agentType: 'explore', ids: ['a1'], transcriptIds: ['a1'], stats: { totalTokens: 1000, totalDurationMs: 5000, totalToolUseCount: 3 } },
+      progress: {
+        line: 'step 1',
+        tail: Array.from({ length: 200 }, (_, i) => `line-${i}`),
+        events: [{ kind: 'tool_call', title: 'read a.ts', ts: 10 }],
+        activity: { at: 1000 },
+        transcript: Array.from({ length: 50 }, (_, i) => ({
+          seq: i + 1,
+          kind: 'text' as const,
+          text: `entry-${i}-${'x'.repeat(10_000)}`,
+          ts: 1000 + i,
+        })),
+      },
+    },
+    ...overrides,
+  });
+
+  it('500KB 子代理卡更新 progress/subagent/transcript 后缀只产 <2KB patchTool 且 JSON 往返无损', () => {
+    const prev = bigTaskCard();
+    const prevTranscript = prev.content!.progress!.transcript!;
+    const lastEntry = prevTranscript[prevTranscript.length - 1]!;
+    const nextTranscript = [
+      ...prevTranscript.slice(0, -1),
+      { ...lastEntry, text: `${lastEntry.text}+增量后缀` },
+      { seq: 51, kind: 'tool_call' as const, toolCallId: 'c51', toolName: 'bash', text: 'npm test', output: 'line1', streaming: true, ts: 2000 },
+    ];
+    const next: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...prev,
+      content: {
+        ...prev.content!,
+        subagent: { ...prev.content!.subagent!, stats: { totalTokens: 1200, totalDurationMs: 6000, totalToolUseCount: 4 } },
+        progress: {
+          ...prev.content!.progress!,
+          line: 'step 2',
+          tail: [...prev.content!.progress!.tail!.slice(1), 'line-200'],
+          events: [...prev.content!.progress!.events!, { kind: 'tool_result', title: 'ok', ts: 20 }],
+          activity: { at: 2000 },
+          transcript: nextTranscript,
+        },
+      },
+    };
+
+    const ops = diffMessages([prev], [next]);
+    expect(ops).toHaveLength(1);
+    expect(ops[0]!.op).toBe('patchTool');
+    const serialized = JSON.stringify(ops);
+    expect(serialized.length).toBeLessThan(2048);
+    expect(JSON.stringify(next).length).toBeGreaterThan(500_000);
+
+    const parsedOps = JSON.parse(serialized) as MessageOp[];
+    expect(applyOps([prev], parsedOps)).toEqual([next]);
+    expect(applyOpsTolerant([prev], parsedOps)).toEqual([next]);
+    // 不得原地修改入参对象
+    expect(prev.content!.progress!.transcript).toHaveLength(50);
+    expect(prev.content!.progress!.line).toBe('step 1');
+  });
+
+  it('transcript output 流式追加与环形前移 transcriptDrop 往返无损', () => {
+    const base = bigTaskCard({
+      content: {
+        subagent: { agentType: 'explore' },
+        progress: {
+          transcript: [
+            { seq: 1, kind: 'text', text: 'old-drop', ts: 1 },
+            { seq: 2, kind: 'tool_call', toolCallId: 'b1', toolName: 'bash', output: 'stdout-1', streaming: true, ts: 2 },
+          ],
+        },
+      },
+    });
+    const next: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...base,
+      content: {
+        ...base.content!,
+        progress: {
+          transcript: [
+            { seq: 2, kind: 'tool_call', toolCallId: 'b1', toolName: 'bash', output: 'stdout-1\nstdout-2', streaming: true, ts: 2 },
+            { seq: 3, kind: 'text', text: 'done', ts: 3 },
+          ],
+        },
+      },
+    };
+    const ops = diffMessages([base], [next]);
+    expect(ops).toHaveLength(1);
+    expect(ops[0]).toMatchObject({
+      op: 'patchTool',
+      patch: {
+        progress: {
+          transcriptDrop: 1,
+          transcriptAppend: [{ seq: 2, field: 'output', delta: '\nstdout-2' }],
+          transcriptUpsert: [{ seq: 3, kind: 'text', text: 'done', ts: 3 }],
+        },
+      },
+    });
+    const roundtrip = JSON.parse(JSON.stringify(ops)) as MessageOp[];
+    expect(applyOps([base], roundtrip)).toEqual([next]);
+  });
+
+  it('字段删除（bgFallbackSettled / durationMs）与未知字段变化安全回退 put', () => {
+    const base = bigTaskCard({
+      durationMs: 100,
+      content: {
+        bgFallbackSettled: true,
+        subagent: { agentType: 'explore' },
+        progress: { line: 'a' },
+      },
+    });
+    const cleared: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...base,
+      status: 'completed',
+      durationMs: undefined,
+      content: {
+        subagent: { agentType: 'explore' },
+        progress: { line: undefined },
+      },
+    };
+    const ops = diffMessages([base], [cleared]);
+    expect(ops[0]!.op).toBe('patchTool');
+    const replayed = applyOps([base], JSON.parse(JSON.stringify(ops)) as MessageOp[])[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(replayed.status).toBe('completed');
+    expect(replayed.durationMs).toBeUndefined();
+    expect(replayed.content?.bgFallbackSettled).toBeUndefined();
+    expect(replayed.content?.progress?.line).toBeUndefined();
+
+    // 未知顶层字段变化 → 回退全量 put，绝不静默丢字段
+    const unknownExt = { ...base, customExt: 42 } as unknown as UnifiedMessage;
+    const fallbackOps = diffMessages([base], [unknownExt]);
+    expect(fallbackOps[0]!.op).toBe('put');
+    expect(applyOps([base], fallbackOps)[0]).toEqual(unknownExt);
+  });
+
+  it('patchTool 目标缺失/类型不符：严格模式抛错，宽容模式跳过', () => {
+    const patchOp: MessageOp = { op: 'patchTool', id: 'ghost', patch: { status: 'completed' } };
+    expect(() => applyOps([], [patchOp])).toThrow(/patchTool/);
+    expect(applyOpsTolerant([], [patchOp])).toEqual([]);
+    const txt = mk('t1', 'hello');
+    expect(() => applyOps([txt], [{ op: 'patchTool', id: 't1', patch: { status: 'completed' } }])).toThrow(/patchTool/);
+    expect(applyOpsTolerant([txt], [{ op: 'patchTool', id: 't1', patch: { status: 'completed' } }])).toEqual([txt]);
+  });
+
+  it('快路径防重排守卫：尾部重复 id 仍走通用路径并正确报错', () => {
+    const a = mk('a');
+    const b = mk('b');
+    // next 长度比 prev 大 1，但尾部复用已有 id 'a' → 触发重排错误
+    expect(() => diffMessages([a, b], [a, b, mk('a', 'dup')])).toThrow(/reorder detected/);
+  });
+
+  it('transcript 新增尾部含重复 seq 时安全回退整表替换，不静默覆盖丢条目', () => {
+    const base = bigTaskCard({
+      content: {
+        subagent: { agentType: 'explore' },
+        progress: {
+          transcript: [{ seq: 1, kind: 'text', text: 'a', ts: 1 }],
+        },
+      },
+    });
+    const next: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      ...base,
+      content: {
+        ...base.content!,
+        progress: {
+          transcript: [
+            { seq: 1, kind: 'text', text: 'a', ts: 1 },
+            { seq: 5, kind: 'text', text: 'first', ts: 2 },
+            { seq: 5, kind: 'text', text: 'second', ts: 3 },
+          ],
+        },
+      },
+    };
+    const ops = diffMessages([base], [next]);
+    const replayed = applyOps([base], JSON.parse(JSON.stringify(ops)) as MessageOp[]);
+    expect(replayed).toEqual([next]);
+    expect((replayed[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.progress?.transcript).toHaveLength(3);
+  });
+});

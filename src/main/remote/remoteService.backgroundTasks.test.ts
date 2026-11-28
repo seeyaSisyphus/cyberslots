@@ -261,4 +261,31 @@ describe('RemoteService backgroundTasks — 冷启动回落', () => {
     // 投影成 [] 会让手机把「无台账引擎」当成权威空台账，从而不再回落消息派生。
     expect(svc.buildRuntimeView(meta).backgroundTasks).toBeUndefined();
   });
+
+  it('★ 仅宿主 XAgent 写过台账（engineStructuralRevision 0）：活跃期带 hasEngineBackgroundLedger=false，剪枝后退回 undefined', () => {
+    const meta = metaOf({ engine: 'claude' });
+    const hostTask = taskOf({ id: 'xagent:t1', kind: 'subagent', owner: 'host', source: 'derived' });
+    const svc = makeService(meta, { alive: 1, pending: 0 });
+
+    svc.ingestEngineEvents([
+      env({
+        type: 'background.tasks',
+        snapshot: snapshotOf([hostTask], { structuralRevision: 1, engineStructuralRevision: 0, revision: 1 }),
+      }),
+    ]);
+    const activeView = svc.buildRuntimeView(meta);
+    expect(activeView.backgroundTasks?.map((t) => t.id)).toEqual(['xagent:t1']);
+    expect(activeView.hasEngineBackgroundLedger).toBe(false);
+
+    // XAgent 终态剪枝清空后，engineStructuralRevision 仍为 0 → 退回 undefined，不锁死手机端派生与计数兜底
+    svc.ingestEngineEvents([
+      env({
+        type: 'background.tasks',
+        snapshot: snapshotOf([], { structuralRevision: 2, engineStructuralRevision: 0, revision: 2 }),
+      }),
+    ]);
+    const prunedView = svc.buildRuntimeView(meta);
+    expect(prunedView.backgroundTasks).toBeUndefined();
+    expect(prunedView.hasEngineBackgroundLedger).toBeUndefined();
+  });
 });

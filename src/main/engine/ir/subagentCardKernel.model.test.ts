@@ -202,4 +202,56 @@ describe('SubagentCardKernel (K7) model property tests', () => {
     expect(ctrl.getTurnId('bg-2')).toBe(3);
     expect(emitted.filter((f) => f.toolCallId === 'bg-2').every((f) => f.turnId === 3)).toBe(true);
   });
+
+  it('原卡复醒 wave 递增可解锁已终态卡并推进 progress/settled/cancel-all', () => {
+    const emitted: ReturnType<typeof reduceSubagentCardKernel>['frames'][number][] = [];
+    const ctrl = new SubagentCardKernelController(
+      { cardMode: 'snapshot', closeDebounceMs: 0, splitCardsSupported: false, supportsCards: true, emitCancelOnInterrupt: true },
+      (f) => emitted.push(f),
+    );
+    ctrl.submit({ kind: 'subagent.signal', phase: 'opened', toolCallId: 'w-1', turnId: 1, title: 'Sub' });
+    ctrl.submit({ kind: 'subagent.signal', phase: 'settled', toolCallId: 'w-1', turnId: 1, status: 'completed', summary: 'r1' });
+    expect(ctrl.getCard('w-1')?.status).toBe('completed');
+    expect(ctrl.getClosedMeta('w-1')?.wave).toBeUndefined();
+
+    // 同 wave 迟到信号继续被终态门禁吞掉
+    const lateSameWave = ctrl.submit({ kind: 'subagent.signal', phase: 'progress', toolCallId: 'w-1', turnId: 1, line: 'late' });
+    expect(lateSameWave.duplicateIgnored).toBe(true);
+
+    // wave: 2 解锁重开
+    const reopen = ctrl.submit({
+      kind: 'subagent.signal',
+      phase: 'opened',
+      toolCallId: 'w-1',
+      turnId: 1,
+      wave: 2,
+      isBackground: true,
+    });
+    expect(reopen.duplicateIgnored).toBe(false);
+    expect(ctrl.getCard('w-1')?.status).toBe('in_progress');
+    expect(ctrl.getCard('w-1')?.wave).toBe(2);
+
+    const prog = ctrl.submit({
+      kind: 'subagent.signal',
+      phase: 'progress',
+      toolCallId: 'w-1',
+      turnId: 1,
+      wave: 2,
+      line: 'Wave 2 working',
+    });
+    expect(prog.duplicateIgnored).toBe(false);
+
+    ctrl.submit({
+      kind: 'subagent.signal',
+      phase: 'settled',
+      toolCallId: 'w-1',
+      turnId: 1,
+      wave: 2,
+      status: 'completed',
+      summary: 'r2',
+    });
+    expect(ctrl.getCard('w-1')?.status).toBe('completed');
+    expect(ctrl.getClosedMeta('w-1')?.wave).toBe(2);
+    expect(ctrl.getTurnId('w-1')).toBe(1);
+  });
 });

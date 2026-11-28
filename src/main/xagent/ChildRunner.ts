@@ -11,10 +11,23 @@
 
 import { redactErrorMessage } from '@shared/errorDetail';
 import type { EngineEvent, UsageInfo, UsageModelSegment } from '@shared/types';
-import type { XAgentAccess, XAgentResumeMode, XAgentRetaskMode, XAgentTaskRecord } from '@shared/xagent';
+import type { XAgentAccess, XAgentLiveProgress, XAgentResumeMode, XAgentRetaskMode, XAgentTaskRecord, XAgentTaskStatus } from '@shared/xagent';
 import { canResumeXAgentTask, findActiveXAgentChildUser, isXAgentTerminalStatus, mapTurnStopReasonToXAgentStatus, transitionXAgentStatus } from '@shared/xagentStateMachine';
 import { settleEngineTurn, type TurnSettleResult } from '../infra/turnSettle';
 import type { ApprovalRelay } from './ApprovalRelay';
+import {
+  buildChildLiveProgress,
+  compactDefined,
+  createChildLiveActivity,
+  pickSalvagedTranscript,
+  positiveOrUndefined,
+  recordChildActivityEvent,
+  resolveEffectiveChildTranscript,
+  salvageAbortedChildTranscript,
+  touchChildLiveActivity,
+  updateTurnResetTracking,
+  type ChildLiveActivityState,
+} from './childActivity';
 import type { XAgentSessionPort, XAgentSessionUsageSnapshot, XAgentStreamFrame, XAgentSubagentStream } from './ports';
 import {
   buildHostBackgroundEvent,
@@ -85,7 +98,13 @@ interface ActiveChildRun {
   stopGate?: Promise<void>;
   pendingSettleResult?: TurnSettleResult;
   abortOutcome?: 'done' | 'err' | 'timeout';
+  terminalPromise?: Promise<void>;
   releasePromise?: Promise<void>;
+  live: ChildLiveActivityState;
+  reusedChild?: boolean;
+  sawTurnOpen?: boolean;
+  initialTranscriptBaseline?: string;
+  sawTurnTranscriptReset?: boolean;
 }
 
 const PROGRESS_THROTTLE_MS = 1_200;
@@ -104,18 +123,6 @@ function hasPositiveUsageTokens(usage?: UsageInfo): boolean {
 
 function sumMetric(a?: number, b?: number): number | undefined {
   return a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
-}
-
-function positiveOrUndefined(n: number | undefined): number | undefined {
-  return n !== undefined && n > 0 ? n : undefined;
-}
-
-function compactDefined<T extends Record<string, unknown>>(obj: T): Partial<T> {
-  const out: Partial<T> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) (out as Record<string, unknown>)[k] = v;
-  }
-  return out;
 }
 
 function usageSegments(usage: UsageInfo, fallbackModel?: string): UsageModelSegment[] | undefined {
@@ -279,7 +286,7 @@ export class ChildRunner {
 
   private createRun(
     task: XAgentTaskRecord,
-    opts?: { cancelled?: boolean; parentClosed?: boolean; title?: string; resumed?: boolean },
+    opts?: { cancelled?: boolean; parentClosed?: boolean; title?: string; resumed?: boolean; reusedChild?: boolean },
   ): ActiveChildRun {
     const turnId = this.sessions.currentTurnId?.(task.parentSessionId) ?? 0;
     const run: ActiveChildRun = {
@@ -304,8 +311,16 @@ export class ChildRunner {
       toolCallCount: 0,
       seenTools: new Map(),
       stream: this.sessions.createSubagentStream((frame) => this.emitStreamFrame(run, frame)),
+      live: createChildLiveActivity(Date.now(), task.status === 'running' ? 'running' : 'spawning'),
+      ...(opts?.reusedChild ? { reusedChild: true } : {}),
     };
     return run;
+  }
+
+  getLiveProgress(taskId: string, taskStatus: XAgentTaskStatus, now = Date.now()): XAgentLiveProgress | undefined {
+    const run = this.runs.get(taskId);
+    if (!run) return undefined;
+    return buildChildLiveProgress(run.live, taskStatus, run.settled, run.toolCallCount, now);
   }
 
   private emitStreamFrame(run: ActiveChildRun, frame: XAgentStreamFrame): void {
@@ -452,7 +467,7 @@ export class ChildRunner {
       : opts?.retask
         ? opts.retask.mode === 'retasked' ? 'Starting new task…' : 'Restarting with handover…'
         : undefined;
-    const run = this.createRun(task, { title, resumed: !!opts?.resume });
+    const run = this.createRun(task, { title, resumed: !!opts?.resume, reusedChild: !!reuseChildSessionId });
     this.runs.set(task.id, run);
     this.armTimeout(run, timeoutMin);
     this.sessions.injectHostEvent(
@@ -557,6 +572,9 @@ export class ChildRunner {
     this.store.flushNow();
     this.hooks.onTaskChanged(task.id);
 
+    touchChildLiveActivity(run.live, Date.now(), 'running');
+    run.initialTranscriptBaseline = reuseChildSessionId ? (this.sessions.transcript(childMeta.id)?.trim() ?? '') : '';
+
     this.attachChildSubscriptions(run, childMeta.id, timeoutMin);
 
     xlog('info', 'child.prompted', {
@@ -612,6 +630,7 @@ export class ChildRunner {
     try {
       const steered = await this.sessions.steer(task.childSessionId, message, attachments);
       if (steered) {
+        touchChildLiveActivity(run.live);
         this.store.touchActivity(taskId);
         this.hooks.onTaskChanged(taskId);
         return { ok: true, steered: true };
@@ -623,6 +642,7 @@ export class ChildRunner {
         if (res && typeof res === 'object' && res.delivered === false) {
           return { ok: false, error: res.reason ?? 'Child session declined prompt' };
         }
+        touchChildLiveActivity(run.live);
         this.store.touchActivity(taskId);
         this.hooks.onTaskChanged(taskId);
         return { ok: true, steered: false };
@@ -639,7 +659,7 @@ export class ChildRunner {
     if (!task) return;
     if (run) {
       if (run.settled) {
-        await this.releaseRun(run, opts?.reason ?? 'already_settled');
+        await (run.terminalPromise ?? this.releaseRun(run, opts?.reason ?? 'already_settled'));
         return;
       }
       if (!run.stopGate) {
@@ -670,6 +690,8 @@ export class ChildRunner {
         // 切号重跑新回合时清掉上一槽位残留的错误，避免后续状态失败沿用过期配额文案。
         run.lastError = undefined;
       }
+      updateTurnResetTracking(run, event);
+      recordChildActivityEvent(run.live, event);
       if (event.type === 'permission.request') {
         this.approvals.relay(run.taskId, childSessionId, event);
         return;
@@ -827,7 +849,7 @@ export class ChildRunner {
     }
     if (!chosen) return undefined;
     if (chosen.costUsd === undefined && childSessionId) {
-      const costUsd = this.sessions.estimateCostUsd?.(
+      const costUsd = this.safeEstimateCostUsd(
         childSessionId,
         chosen.usage,
         chosen.usage.contextUsed,
@@ -842,6 +864,47 @@ export class ChildRunner {
 
   /** 先取快照再真正 abort 子会话（待有限窗口后才进 finishTerminal 释放运行时），
    *  通过 `stopGate` 防止 wait 期间 `handleSettled` 抢跑释放（B2）。 */
+  private safeCaptureUsageSnapshot(childSessionId: string | undefined): XAgentSessionUsageSnapshot | undefined {
+    if (!childSessionId) return undefined;
+    try {
+      return this.sessions.captureUsageSnapshot?.(childSessionId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private safeEstimateCostUsd(
+    childSessionId: string | undefined,
+    usage: UsageInfo,
+    contextUsed: number | undefined,
+    model: string | undefined,
+  ): number | undefined {
+    if (!childSessionId) return undefined;
+    try {
+      return this.sessions.estimateCostUsd?.(childSessionId, usage, contextUsed, model);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private readChildTranscript(
+    run: ActiveChildRun,
+    childSessionId: string | undefined,
+    opts?: { fallbackToStreamOnMask?: boolean },
+  ): string {
+    return resolveEffectiveChildTranscript({
+      childSessionId,
+      parentClosed: run.parentClosed,
+      hasSession: (sid) => this.sessions.hasSession(sid),
+      readTranscript: (sid) => this.sessions.transcript(sid),
+      baseline: run.initialTranscriptBaseline,
+      sawTurnReset: !!run.sawTurnTranscriptReset,
+      reusedChild: !!run.reusedChild,
+      streamTranscript: run.stream.transcript,
+      fallbackToStreamOnMask: opts?.fallbackToStreamOnMask,
+    });
+  }
+
   private async terminateWithAbort(
     run: ActiveChildRun,
     opts: {
@@ -851,9 +914,13 @@ export class ChildRunner {
       logCancel?: { parentSessionId: string; reason: string };
     },
   ): Promise<void> {
-    if (run.settled) return;
+    if (run.settled) {
+      await run.terminalPromise;
+      return;
+    }
     if (run.stopGate) {
       await run.stopGate;
+      await run.terminalPromise;
       return;
     }
 
@@ -865,7 +932,8 @@ export class ChildRunner {
     try {
       const childSessionId = run.childSessionId ?? this.store.get(run.taskId)?.childSessionId;
       if (childSessionId && !run.childSessionId) run.childSessionId = childSessionId;
-      const preSnap = childSessionId ? this.sessions.captureUsageSnapshot?.(childSessionId) : undefined;
+      const preSnap = this.safeCaptureUsageSnapshot(childSessionId);
+      const preTranscript = this.readChildTranscript(run, childSessionId);
 
       if (opts.logCancel) {
         xlog('info', 'task.cancelled', {
@@ -887,15 +955,30 @@ export class ChildRunner {
         );
       }
 
-      if (run.settled) return;
-      const postSnap = childSessionId ? this.sessions.captureUsageSnapshot?.(childSessionId) : undefined;
-      const picked = this.pickAuthoritativeUsage(
-        childSessionId,
-        postSnap,
-        preSnap,
-        run.pendingSettleResult,
-        run.lastObservedModel,
-      );
+      if (run.settled) {
+        await run.terminalPromise;
+        return;
+      }
+      const postSnap = this.safeCaptureUsageSnapshot(childSessionId);
+      const postTranscript = this.readChildTranscript(run, childSessionId);
+      const salvagedSummary = salvageAbortedChildTranscript({
+        parentClosed: run.parentClosed,
+        preTranscript,
+        postTranscript,
+        streamTranscript: run.stream.transcript,
+      });
+      let picked: XAgentSessionUsageSnapshot | undefined;
+      try {
+        picked = this.pickAuthoritativeUsage(
+          childSessionId,
+          postSnap,
+          preSnap,
+          run.pendingSettleResult,
+          run.lastObservedModel,
+        );
+      } catch {
+        // 快照/计价异常不得丢弃已抢救的正文，亦不得阻断 finishTerminal 收口
+      }
 
       const hasCumulativeSnapshot = !!(postSnap ?? preSnap);
       const taskUsage = hasCumulativeSnapshot
@@ -908,6 +991,7 @@ export class ChildRunner {
         closeReason: opts.closeReason,
         ...compactDefined({
           error: opts.error,
+          resultSummary: salvagedSummary,
           usage: taskUsage,
           costUsd: taskCostUsd,
           resolvedModel: picked?.resolvedModel || undefined,
@@ -940,13 +1024,13 @@ export class ChildRunner {
       mapped.status = 'timed_out';
       mapped.closeReason = 'timed_out';
     }
-    const transcript = run.childSessionId ? this.sessions.transcript(run.childSessionId).trim() : '';
+    const transcript = this.readChildTranscript(run, run.childSessionId, { fallbackToStreamOnMask: true });
     const summary = transcript || undefined;
     if (result.quotaExhausted && !transcript && mapped.status === 'completed') {
       mapped.status = 'failed';
       mapped.closeReason = 'failed';
     }
-    const snap = run.childSessionId ? this.sessions.captureUsageSnapshot?.(run.childSessionId) : undefined;
+    const snap = this.safeCaptureUsageSnapshot(run.childSessionId);
     const snapTok = totalUsageTokens(snap?.usage);
     const resTok = totalUsageTokens(result.usage);
     const useSnapshot =
@@ -962,14 +1046,12 @@ export class ChildRunner {
     const rateOutput = useSnapshot ? snap.rateOutput : undefined;
     const costUsd = useSnapshot && snap.costUsd !== undefined
       ? snap.costUsd
-      : run.childSessionId
-        ? this.sessions.estimateCostUsd?.(
-            run.childSessionId,
-            effectiveUsage,
-            effectiveUsage.contextUsed ?? result.contextUsed,
-            effectiveModel ?? run.lastObservedModel,
-          )
-        : undefined;
+      : this.safeEstimateCostUsd(
+          run.childSessionId,
+          effectiveUsage,
+          effectiveUsage.contextUsed ?? result.contextUsed,
+          effectiveModel ?? run.lastObservedModel,
+        );
     const taskUsage = useSnapshot
       ? subtractRetaskUsage(effectiveUsage, run.usageSubtract, effectiveModel ?? run.lastObservedModel)
       : effectiveUsage;
@@ -1030,15 +1112,42 @@ export class ChildRunner {
       skipTerminalXlog?: boolean;
     },
   ): Promise<void> {
-    if (run.settled) return;
+    if (run.settled) {
+      await run.terminalPromise;
+      return;
+    }
     run.settled = true;
+    // 先同步创建并挂载 terminalPromise（含 absorbChanges → store.update → onTaskTerminal → releaseRun），
+    // 让 absorbChanges 挂起窗口期内并发到达的 ChildRunner.cancel 等待整条终态收口完成后再返回。
+    const terminalTask = this.finalizeTerminalRun(run, outcome);
+    run.terminalPromise = terminalTask;
+    await terminalTask;
+  }
+
+  private async finalizeTerminalRun(
+    run: ActiveChildRun,
+    outcome: {
+      status: 'completed' | 'failed' | 'cancelled' | 'timed_out';
+      closeReason: 'normal' | 'failed' | 'cancelled' | 'timed_out' | 'parent_closed';
+      stopReason?: string;
+      resultSummary?: string;
+      error?: string;
+      usage?: UsageInfo;
+      costUsd?: number;
+      resolvedModel?: string;
+      genMs?: number;
+      rateMs?: number;
+      rateOutput?: number;
+      skipTerminalXlog?: boolean;
+    },
+  ): Promise<void> {
     // 先把在途正文/思考尾条同步冲进 run.stream.transcript，再清理定时器与订阅，
     // 终态 Snapshot 卡片即可一次性带上完整转录，无竞态延迟帧。
     run.stream.close();
     this.cleanupTimersAndSubs(run);
 
-    // I5：终态转换前强行关闭并注销所有仍挂起的转发审批，避免孤儿审批留在父会话 UI。
-    this.approvals.cancelForTask(run.taskId, outcome.closeReason);
+    // I5 + 契约 643：终态转换前强行关闭并注销所有仍挂起的转发审批，投影异常不得阻断收口与释放。
+    this.projectionStep(run, () => this.approvals.cancelForTask(run.taskId, outcome.closeReason));
 
     const cur = this.store.get(run.taskId);
     if (!cur || isXAgentTerminalStatus(cur.status)) {
@@ -1271,10 +1380,10 @@ export class ChildRunner {
       }
       run.preserveForRestart = true;
       if (run.childSessionId && this.sessions.hasSession(run.childSessionId)) {
-        const snap = this.sessions.captureUsageSnapshot?.(run.childSessionId);
+        const snap = this.safeCaptureUsageSnapshot(run.childSessionId);
         const fallbackModel = snap?.resolvedModel ?? run.lastObservedModel;
         const rawSnapshotCost = snap
-          ? snap.costUsd ?? this.sessions.estimateCostUsd?.(run.childSessionId, snap.usage, snap.usage.contextUsed, fallbackModel)
+          ? snap.costUsd ?? this.safeEstimateCostUsd(run.childSessionId, snap.usage, snap.usage.contextUsed, fallbackModel)
           : undefined;
         const snapshotCost = subtractRetaskCost(rawSnapshotCost, run.costSubtract);
         const snapshotUsage = snap ? subtractRetaskUsage(snap.usage, run.usageSubtract, fallbackModel) : undefined;
@@ -1282,7 +1391,7 @@ export class ChildRunner {
           ? mergeResumedUsage(run.usageBaseline, snapshotUsage, fallbackModel)
           : undefined;
         const costUsd = sumMetric(run.costBaseline, snapshotCost);
-        const transcript = this.sessions.transcript(run.childSessionId).trim();
+        const transcript = this.readChildTranscript(run, run.childSessionId, { fallbackToStreamOnMask: true });
         this.store.update(run.taskId, compactDefined({
           usage,
           costUsd,

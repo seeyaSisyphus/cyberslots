@@ -241,6 +241,248 @@ describe('BackgroundRail XAgent integration + xagentStore + useXAgentComposerPre
     expect(unsubTasks).toHaveBeenCalledTimes(1);
   });
 
+  it('recovers degraded askReturn banner after reload via parentSignals.askReturnPending even in always mode, and clears on empty push', async () => {
+    let askCb: ((p: { parentSessionId: string; tasks: XAgentTaskPublicView[] }) => void) | undefined;
+    const tasksSpy = vi.fn().mockResolvedValue([makeTaskView('t-capped', 'completed')]);
+    (window as { cyberslots?: unknown }).cyberslots = {
+      onXAgentAskReturnReady: (cb: typeof askCb) => {
+        askCb = cb;
+        return () => undefined;
+      },
+      onXAgentTasksChanged: () => () => undefined,
+      xagentParentSignals: vi.fn().mockResolvedValue({
+        [SESSION_ID]: { activeAt: 2000, active: false, askReturnPending: true },
+      }),
+      xagentTasks: tasksSpy,
+    };
+
+    const unsub = initXAgentSubscriptions(
+      () => ({
+        activeSessionId: SESSION_ID,
+        settings: { xagent: { defaultReturnMode: 'always' } },
+      }),
+      () => () => undefined,
+    );
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(tasksSpy).toHaveBeenCalledWith(SESSION_ID);
+    expect(useXAgentStore.getState().askReturn[SESSION_ID]?.map((t) => t.taskId)).toEqual(['t-capped']);
+    expect(useXAgentStore.getState().parentSignals[SESSION_ID]?.askReturnPending).toBe(true);
+
+    // Main process authoritative empty push on new user turn clears both banner and askReturnPending flag
+    askCb?.({ parentSessionId: SESSION_ID, tasks: [] });
+    expect(useXAgentStore.getState().askReturn[SESSION_ID]).toBeUndefined();
+    expect(useXAgentStore.getState().parentSignals[SESSION_ID]?.askReturnPending).toBeUndefined();
+
+    unsub();
+  });
+
+  it('prevents stale xagentParentSignals or in-flight xagentTasks from resurrecting askReturn after empty push or clearAskReturn', async () => {
+    let askCb: ((p: { parentSessionId: string; tasks: XAgentTaskPublicView[] }) => void) | undefined;
+    let resolveSignals!: (val: Record<string, { activeAt: number; active: boolean; askReturnPending?: boolean }>) => void;
+    let resolveTasks!: (val: XAgentTaskPublicView[]) => void;
+    const tasksSpy = vi.fn(
+      () =>
+        new Promise<XAgentTaskPublicView[]>((resolve) => {
+          resolveTasks = resolve;
+        }),
+    );
+    (window as { cyberslots?: unknown }).cyberslots = {
+      onXAgentAskReturnReady: (cb: typeof askCb) => {
+        askCb = cb;
+        return () => undefined;
+      },
+      onXAgentTasksChanged: () => () => undefined,
+      xagentParentSignals: () =>
+        new Promise((resolve) => {
+          resolveSignals = resolve;
+        }),
+      xagentTasks: tasksSpy,
+    };
+
+    const unsub = initXAgentSubscriptions(
+      () => ({
+        activeSessionId: SESSION_ID,
+        settings: { xagent: { defaultReturnMode: 'always' } },
+      }),
+      () => () => undefined,
+    );
+
+    // 1) Startup xagentParentSignals() 仍在途时收到权威空 askReturnReady -> 随后旧 signals 回包不得写回 askReturnPending 或触发水合
+    askCb?.({ parentSessionId: SESSION_ID, tasks: [] });
+    resolveSignals({
+      [SESSION_ID]: { activeAt: 3000, active: false, askReturnPending: true },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useXAgentStore.getState().parentSignals[SESSION_ID]).toEqual({ activeAt: 3000, active: false });
+    expect(tasksSpy).not.toHaveBeenCalled();
+    expect(useXAgentStore.getState().askReturn[SESSION_ID]).toBeUndefined();
+
+    // 2) hydrateAskReturn(sid, true) 在途等待 xagentTasks 期间用户触发 clearAskReturn -> 旧回包必须被 hydrateSeq 丢弃
+    const pendingHydrate = useXAgentStore.getState().hydrateAskReturn(SESSION_ID, true);
+    clearXAgentAskReturn(SESSION_ID);
+    resolveTasks([makeTaskView('t-stale', 'completed')]);
+    await pendingHydrate;
+    expect(useXAgentStore.getState().askReturn[SESSION_ID]).toBeUndefined();
+
+    unsub();
+
+    // 3) P2-1: startup xagentParentSignals() 在途期间先 askReturnReady([t1]) 再 tasksChanged([已回传])，
+    //    或用户主动 clearXAgentAskReturn(sid)，旧 signals 回包均不得把 askReturnPending 覆写回 true
+    let askCb2: ((p: { parentSessionId: string; tasks: XAgentTaskPublicView[] }) => void) | undefined;
+    let tasksCb2: ((p: { parentSessionId: string; tasks: XAgentTaskPublicView[] }) => void) | undefined;
+    let resolveSignals2!: (val: Record<string, { activeAt: number; active: boolean; askReturnPending?: boolean }>) => void;
+    const tasksSpy2 = vi.fn().mockResolvedValue([makeTaskView('t-resurrect', 'completed')]);
+    (window as { cyberslots?: unknown }).cyberslots = {
+      onXAgentAskReturnReady: (cb: typeof askCb2) => {
+        askCb2 = cb;
+        return () => undefined;
+      },
+      onXAgentTasksChanged: (cb: typeof tasksCb2) => {
+        tasksCb2 = cb;
+        return () => undefined;
+      },
+      xagentParentSignals: () =>
+        new Promise((resolve) => {
+          resolveSignals2 = resolve;
+        }),
+      xagentTasks: tasksSpy2,
+    };
+
+    const SID_B = 'sess-cleared-local';
+    const unsub2 = initXAgentSubscriptions(
+      () => ({
+        activeSessionId: SID_B,
+        settings: { xagent: { defaultReturnMode: 'always' } },
+      }),
+      () => () => undefined,
+    );
+    // SESSION_ID: askReady([t1]) -> tasksChanged([returned])
+    askCb2?.({ parentSessionId: SESSION_ID, tasks: [makeTaskView('t-1', 'completed')] });
+    tasksCb2?.({
+      parentSessionId: SESSION_ID,
+      tasks: [{ ...makeTaskView('t-1', 'completed'), returnedToParent: true }],
+    });
+    // SID_B: 用户主动 clearXAgentAskReturn
+    clearXAgentAskReturn(SID_B);
+
+    resolveSignals2({
+      [SESSION_ID]: { activeAt: 4000, active: false, askReturnPending: true },
+      [SID_B]: { activeAt: 5000, active: false, askReturnPending: true },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useXAgentStore.getState().parentSignals[SESSION_ID]?.askReturnPending).toBeUndefined();
+    expect(useXAgentStore.getState().parentSignals[SID_B]).toEqual({ activeAt: 5000, active: false });
+    expect(tasksSpy2).not.toHaveBeenCalled();
+
+    unsub2();
+  });
+
+  it('P1-3 & P2-2：ask 消隐后切会话/重载不复活横幅、切回 ask 补拉恢复，且启动 signals 在途遇并行子任务推送不丢 askReturnPending', async () => {
+    let askCb: ((p: { parentSessionId: string; tasks: XAgentTaskPublicView[] }) => void) | undefined;
+    let tasksCb: ((p: { parentSessionId: string; tasks: XAgentTaskPublicView[] }) => void) | undefined;
+    let storeListener: ((s: { activeSessionId: string | null; settings: { xagent?: { defaultReturnMode?: string } | null } | null }) => void) | undefined;
+    let currentState = {
+      activeSessionId: SESSION_ID as string | null,
+      settings: { xagent: { defaultReturnMode: 'ask' } },
+    };
+    let resolveSignals!: (val: Record<string, { activeAt: number; active: boolean; askReturnPending?: boolean }>) => void;
+    const signalsSpy = vi.fn(
+      () =>
+        new Promise<Record<string, { activeAt: number; active: boolean; askReturnPending?: boolean }>>((resolve) => {
+          resolveSignals = resolve;
+        }),
+    );
+    const tasksSpy = vi.fn().mockResolvedValue([makeTaskView('t-dismissed', 'completed')]);
+    (window as { cyberslots?: unknown }).cyberslots = {
+      onXAgentAskReturnReady: (cb: typeof askCb) => {
+        askCb = cb;
+        return () => undefined;
+      },
+      onXAgentTasksChanged: (cb: typeof tasksCb) => {
+        tasksCb = cb;
+        return () => undefined;
+      },
+      xagentParentSignals: signalsSpy,
+      xagentTasks: tasksSpy,
+    };
+
+    const unsub = initXAgentSubscriptions(
+      () => currentState,
+      (listener) => {
+        storeListener = listener;
+        return () => undefined;
+      },
+    );
+
+    // 1) P1-3：重载启动时主进程已因新回合消隐（askReturnPending=undefined），即使 mode='ask' 也不得水合复活横幅
+    resolveSignals({ [SESSION_ID]: { activeAt: 2000, active: false } });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(tasksSpy).not.toHaveBeenCalled();
+    expect(useXAgentStore.getState().askReturn[SESSION_ID]).toBeUndefined();
+
+    // 切到会话 B 再切回 A：仍不得因 mode='ask' 复活已消隐横幅
+    currentState = { activeSessionId: 'sess-other', settings: { xagent: { defaultReturnMode: 'ask' } } };
+    storeListener?.(currentState);
+    currentState = { activeSessionId: SESSION_ID, settings: { xagent: { defaultReturnMode: 'ask' } } };
+    storeListener?.(currentState);
+    await Promise.resolve();
+    expect(tasksSpy).not.toHaveBeenCalled();
+    expect(useXAgentStore.getState().askReturn[SESSION_ID]).toBeUndefined();
+
+    // 切到 off 再切回 ask：触发一次 xagentParentSignals 对账，若服务端返回 askReturnPending=true 则恢复横幅
+    currentState = { activeSessionId: SESSION_ID, settings: { xagent: { defaultReturnMode: 'off' } } };
+    storeListener?.(currentState);
+    currentState = { activeSessionId: SESSION_ID, settings: { xagent: { defaultReturnMode: 'ask' } } };
+    storeListener?.(currentState);
+    resolveSignals({ [SESSION_ID]: { activeAt: 2500, active: false, askReturnPending: true } });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(tasksSpy).toHaveBeenCalledWith(SESSION_ID);
+    expect(useXAgentStore.getState().askReturn[SESSION_ID]?.map((t) => t.taskId)).toEqual(['t-dismissed']);
+
+    // 收到空 askReturnReady 再次消隐后，切会话不复活
+    tasksSpy.mockClear();
+    askCb?.({ parentSessionId: SESSION_ID, tasks: [] });
+    expect(useXAgentStore.getState().askReturn[SESSION_ID]).toBeUndefined();
+    currentState = { activeSessionId: 'sess-other', settings: { xagent: { defaultReturnMode: 'ask' } } };
+    storeListener?.(currentState);
+    currentState = { activeSessionId: SESSION_ID, settings: { xagent: { defaultReturnMode: 'ask' } } };
+    storeListener?.(currentState);
+    expect(tasksSpy).not.toHaveBeenCalled();
+
+    unsub();
+
+    // 2) P2-2：always 降级态重载，xagentParentSignals() 在途期间同会话并行子任务 t-run 推送 onXAgentTasksChanged，
+    //    不得抹掉权威快照里的 askReturnPending=true
+    useXAgentStore.setState({ askReturn: {}, parentSignals: {} });
+    tasksSpy.mockClear();
+    currentState = { activeSessionId: SESSION_ID, settings: { xagent: { defaultReturnMode: 'always' } } };
+    const unsub2 = initXAgentSubscriptions(
+      () => currentState,
+      () => () => undefined,
+    );
+    tasksCb?.({
+      parentSessionId: SESSION_ID,
+      tasks: [makeTaskView('t-dismissed', 'completed'), makeTaskView('t-run', 'running')],
+    });
+    resolveSignals({ [SESSION_ID]: { activeAt: 3000, active: true, askReturnPending: true } });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(useXAgentStore.getState().parentSignals[SESSION_ID]?.askReturnPending).toBe(true);
+    expect(tasksSpy).toHaveBeenCalledWith(SESSION_ID);
+    expect(useXAgentStore.getState().askReturn[SESSION_ID]?.map((t) => t.taskId)).toEqual(['t-dismissed']);
+
+    unsub2();
+  });
+
   it('throttles active composer presence heartbeats and sends false on clear/unmount', () => {
     vi.useFakeTimers();
     vi.setSystemTime(10_000);

@@ -234,6 +234,7 @@ async function driveHydratingDsh(): Promise<Probe & { urls: string[]; preSettle:
                 { turn: 2, seq: 7, prompt: '再核对', response: '复核：无遗漏' },
               ],
               tokenUsage: { uncachedInputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 23 },
+              sessionStats: { toolCalls: 4 },
             },
           },
         };
@@ -767,7 +768,7 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    // resultText 的 native 引擎 = 六家产卡者（本包已覆盖 kimi/claude/codex/opencode/omp/dsh）。
+    // resultText 的 native 引擎 = 七家产卡者（含 antigravity）。
     expect(nativesOf('resultText')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity']);
   });
 
@@ -777,7 +778,7 @@ describe('conformance · 子代理卡字段（结果落点 resultText）', () =>
 });
 
 describe('conformance · 子代理卡字段（用量 stats）', () => {
-  it('claude：结构化报告的三键进 subagent.stats（唯一产 stats 的引擎）', async () => {
+  it('claude：结构化报告的三键进 subagent.stats', async () => {
     const p = await makeClaude();
     // 开卡：Task tool_use。
     await p.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计', prompt: '审', subagent_type: 'explorer' } }] } });
@@ -826,14 +827,13 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
     await p.dispose();
   });
 
-  it('dsh：子会话 tokenUsage 四桶求和进 subagent.stats.totalTokens（引擎自己的折叠，非本端估算）', async () => {
+  it('dsh：子会话 tokenUsage 与 sessionStats.toolCalls 映射进 subagent.stats（不臆造 totalDurationMs）', async () => {
     const p = await driveHydratingDsh();
     const stats = (cardContent(p.events)?.subagent as Json | undefined)?.stats as Json | undefined;
-    // 四桶之和（含缓存上行，与父路同口径）：500 + 100 + 0 + 23。
+    // 四桶之和（含缓存上行，与父路同口径）：500 + 100 + 0 + 23；toolCalls 映射为 totalToolUseCount；无 totalDurationMs。
     expect(stats?.totalTokens).toBe(623);
-    // 子会话投影只有四桶总量：无时长/工具数可用，绝不臆造。
     expect(stats?.totalDurationMs).toBeUndefined();
-    expect(stats?.totalToolUseCount).toBeUndefined();
+    expect(stats?.totalToolUseCount).toBe(4);
     cover('dsh.stats');
     await p.dispose();
   });
@@ -851,16 +851,228 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
     await p.dispose();
   });
 
-  it('★ 声明 native 的引擎必须都在本面覆盖（claude 引擎自报 + opencode 客户端累计 + dsh 子会话投影）', () => {
-    expect(nativesOf('stats')).toEqual(['opencode', 'omp', 'claude', 'dsh']);
+  it('★ 声明 native 的引擎必须都在本面覆盖（全部 7 家产子代理卡引擎）', () => {
+    expect(nativesOf('stats')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity']);
   });
 
-  it('★ 如实断言：codex / kimi 不产 subagent.stats', async () => {
-    for (const engine of ['codex', 'kimi'] as const) {
-      const p = await drive(engine);
-      const stats = (cardContent(p.events)?.subagent as Json | undefined)?.stats;
-      expect(stats, `${engine} 声明不产 stats 却产了`).toBeUndefined();
-      await p.dispose();
+  it('kimi：子代理逐步/终态用量与去重工具数写入 subagent.stats', async () => {
+    const p = await makeKimi();
+    const now = new Date().toISOString();
+    await p.pushTurnStarted({
+      turn_id: 't1',
+      ordinal: 1,
+      kind: 'agent',
+      status: 'running',
+      started_at: now,
+      steps: [],
+    });
+    await p.pushItemStarted('t1', {
+      type: 'tool_call',
+      item_id: 'tc-stats',
+      status: 'running',
+      created_at: now,
+      started_at: now,
+      name: 'Agent',
+      display: { kind: 'agent_call', agent_name: 'explore', prompt: '统计' },
+      agent_refs: [{ agent_id: 'sa-stats', role: 'child' }],
+    });
+    await p.pushTask({
+      task_id: 'task-stats',
+      kind: 'subagent',
+      status: 'running',
+      detached: false,
+      description: '统计探索',
+      child_agent_id: 'sa-stats',
+      model: 'k2',
+      parent_tool_call_id: 'tc-stats',
+    });
+    await p.pushTurnStarted(
+      { turn_id: 'ct-stats', ordinal: 1, kind: 'agent', status: 'running', started_at: now, steps: [] },
+      'sa-stats',
+    );
+    await p.pushItemStarted(
+      'ct-stats',
+      { type: 'tool_call', item_id: 'child-tc-1', step_index: 1, status: 'running', created_at: now, name: 'ReadFile' },
+      'sa-stats',
+    );
+    await p.pushItemEnded(
+      'ct-stats',
+      { type: 'tool_call', item_id: 'child-tc-1', step_index: 1, status: 'ended', outcome: 'completed', created_at: now, name: 'ReadFile', output: 'ok' },
+      'sa-stats',
+    );
+    await p.pushConv({
+      type: 'turn.updated',
+      session_id: 'sess-1',
+      agent_id: 'sa-stats',
+      event_created_at: now,
+      turn_id: 'ct-stats',
+      step: {
+        index: 1,
+        outcome: 'completed',
+        started_at: now,
+        ended_at: now,
+        usage: { input_other: 100, input_cache_read: 20, output: 10 },
+      },
+    });
+    await p.pushTurnEnded(
+      {
+        turn_id: 'ct-stats',
+        ordinal: 1,
+        kind: 'agent',
+        status: 'ended',
+        outcome: 'completed',
+        started_at: now,
+        ended_at: now,
+        steps: [{ index: 1, outcome: 'completed', usage: { input_other: 100, input_cache_read: 20, output: 10 } }],
+        usage: { input_other: 100, input_cache_read: 20, output: 10 },
+      },
+      'sa-stats',
+    );
+    await p.pushTask({
+      task_id: 'task-stats',
+      kind: 'subagent',
+      status: 'ended',
+      outcome: 'completed',
+      detached: false,
+      description: '统计探索',
+      child_agent_id: 'sa-stats',
+      parent_tool_call_id: 'tc-stats',
+      result_summary: 'done',
+    });
+    await p.pushItemEnded('t1', {
+      type: 'tool_call',
+      item_id: 'tc-stats',
+      status: 'ended',
+      outcome: 'completed',
+      created_at: now,
+      started_at: now,
+      ended_at: now,
+      name: 'Agent',
+      display: { kind: 'agent_call', agent_name: 'explore', prompt: '统计' },
+      output: 'done',
+    });
+    await waitFor(() => {
+      const s = (cardContent(p.events)?.subagent as Json | undefined)?.stats as Json | undefined;
+      return s?.totalTokens === 130 && s?.totalToolUseCount === 1;
+    });
+    const stats = (cardContent(p.events)?.subagent as Json | undefined)?.stats as Json | undefined;
+    expect(stats).toEqual({ totalTokens: 130, totalToolUseCount: 1 });
+    cover('kimi.stats');
+    await p.dispose();
+  });
+
+  it('codex：子线程累计 tokenUsage 在 turn/completed 写入 subagent.stats.totalTokens（不造工具数）', async () => {
+    const p = await makeCodex();
+    await p.feed({
+      __method: 'item/completed',
+      __params: {
+        threadId: 'thread-1',
+        turnId: 't1',
+        item: { type: 'collabAgentToolCall', id: 'item-s', tool: 'spawn_agent', receiverThreadIds: ['sub-stats'], prompt: '统计' },
+      },
+    });
+    await p.feed({
+      __method: 'thread/tokenUsage/updated',
+      __params: {
+        threadId: 'sub-stats',
+        turnId: 'sub-t1',
+        tokenUsage: {
+          total: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 30 },
+          last: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 30 },
+        },
+      },
+    });
+    await p.feed({
+      __method: 'turn/completed',
+      __params: { threadId: 'sub-stats', turn: { id: 'sub-t1', status: 'completed' } },
+    });
+    const stats = (cardContent(p.events)?.subagent as Json | undefined)?.stats as Json | undefined;
+    expect(stats).toEqual({ totalTokens: 150 });
+    expect(stats?.totalToolUseCount).toBeUndefined();
+    cover('codex.stats');
+    await p.dispose();
+  });
+
+  it('antigravity.subagentCardFields：子代理 brain 转录 stats 聚合（tokens / 时长 / 工具数）', async () => {
+    const parentId = 'b411d8e7-3b91-4cf0-a7ff-e0eb31dac800';
+    const childId = 'b411d8e7-3b91-4cf0-a7ff-e0eb31dac801';
+    const h = createAntigravityHarness({
+      sessionId: parentId,
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'task-stats', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: '统计子代理', Role: 'Stats Probe', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'task-stats', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{"conversationId":"${childId}"}' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+      adapter: { transcriptPollMs: 5 },
+    });
+    const parentLogsDir = join(h.dir, '.gemini', 'antigravity-cli', 'brain', parentId, '.system_generated', 'logs');
+    const childLogsDir = join(h.dir, '.gemini', 'antigravity-cli', 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    mkdirSync(childLogsDir, { recursive: true });
+    writeFileSync(
+      join(childLogsDir, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-28T00:00:00.000Z',
+          model: 'gemini-4-neon',
+          input_tokens: 300,
+          cache_read_tokens: 100,
+          output_tokens: 50,
+          tool_calls: [{ name: 'read_file', args: { Path: '/repo/a.ts' } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-11-28T00:00:05.000Z',
+          model: 'gemini-4-neon',
+          input_tokens: 100,
+          output_tokens: 25,
+          tool_calls: [],
+          content: '完毕',
+        }),
+      ].join('\n') + '\n',
+    );
+    const prevHome = process.env.HOME;
+    process.env.HOME = h.dir;
+    try {
+      await h.adapter.start();
+      await h.adapter.prompt('go');
+      writeFileSync(
+        join(parentLogsDir, 'transcript_full.jsonl'),
+        [
+          JSON.stringify({
+            step_index: 0,
+            source: 'USER',
+            type: 'USER_INPUT',
+            status: 'DONE',
+            content: 'go',
+          }),
+          JSON.stringify({
+            step_index: 1,
+            source: 'SYSTEM',
+            type: 'SYSTEM_MESSAGE',
+            status: 'DONE',
+            content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-28T00:00:06Z sender=${childId} content=Stats done\n</SYSTEM_MESSAGE>`,
+          }),
+        ].join('\n') + '\n',
+      );
+      await waitFor(() => {
+        const latest = cards(h.events).find((c) => c.toolCallId === 'task-stats');
+        return latest?.status === 'completed';
+      });
+      const stats = (cardContent(h.events)?.subagent as Json | undefined)?.stats as Json | undefined;
+      expect(stats).toEqual({ totalTokens: 575, totalDurationMs: 5_000, totalToolUseCount: 1 });
+      cover('antigravity.stats');
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      await h.cleanup();
     }
   });
 
@@ -1172,7 +1384,7 @@ describe('conformance · 子代理卡字段（角色 agentType / 模型 model）
  * 每引擎一条**锚点用例**：标题逐字登记在 `SUBAGENT_CARD_FIELDS` 的 `anchor.title`，
  * 由门禁 `anchorExists` 核对存在性（`NATIVE_ANCHOR_MISSING`）。
  *
- * 它与上面按字段分组的断言**互补**：上面的 `describe` 按字段横切（逐字段核六家），
+ * 它与上面按字段分组的断言**互补**：上面的 `describe` 按字段横切（逐字段核各产卡引擎），
  * 这里按引擎纵切（一条用例覆盖该引擎的整行字段矩阵，即该引擎「该产的都产了、
  * 该没有的都没有」）。两条线都要有 —— 只有横切会漏「某引擎整行没被任何用例驱动」，
  * 只有纵切会漏「某字段在所有引擎上都没核」。
@@ -1187,7 +1399,7 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
     expect(c.text).toBe('完整报告');
     expect((c.subagent as Json).agentType).toBe('explore');
     expect((c.subagent as Json).model).toBe('k2');
-    // 不产：stats（协议无逐子代理用量通道）、bgTracking（缺省即 live）。
+    // 不产：无用量帧时不虚构 stats；bgTracking 缺省即 live。
     expect((c.subagent as Json).stats).toBeUndefined();
     expect(c.bgTracking).toBeUndefined();
     await p.dispose();
@@ -1238,7 +1450,7 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
     await p.dispose();
   });
 
-  it('claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）', async () => {
+  it('claude.subagentCardFields：卡字段映射逐格钉死（含三键 stats）', async () => {
     const p = await drive('claude');
     const c = cardContent(p.events)!;
     expect(c.taskPrompt).toBe('审一审');
@@ -1250,7 +1462,7 @@ describe('锚点 · 子代理卡字段逐引擎钉死', () => {
     await p.dispose();
   });
 
-  it('antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）', async () => {
+  it('antigravity.subagentCardFields：卡字段映射逐格钉死（任务书/结果/角色）', async () => {
     const h = createAntigravityHarness({
       promptHandler: `
         update({ sessionUpdate: 'tool_call', toolCallId: 'task-1', title: 'invoke_subagent', status: 'in_progress', rawInput: { Prompt: '找出登录入口', Role: 'Explore', TypeName: 'self' } });
@@ -1339,6 +1551,7 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     expect(sub.name).toBe('reviewer');
     cover('dsh.name');
     expect((sub.stats as Json).totalTokens).toBe(623);
+    expect((sub.stats as Json).totalToolUseCount).toBe(4);
     cover('dsh.stats');
     // 分派判据 `toolKind:'task'` 由本节末的源码级正锚点钉死（content 上没有该键）。
     // `mode:'unknown'` 的子代理无已知终态通道 → 必须如实标「已派发 · 不再跟踪」。
@@ -1379,11 +1592,10 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     expect(/parseSubagentDetail/.test(src)).toBe(true);
     const decoderSrc = readFileSync(join(process.cwd(), 'src/main/engine/dsh/dshWireDecoder.ts'), 'utf8');
     // 用量**只允许**由子会话读回值映射（不是编造，也不是估算）：
-    // 钉死「stats.totalTokens 的实参必须是 detail.totalTokens（直写或经 decodeDshSubagentHydrateFrame 透传）」。
+    // 钉死「stats.totalTokens / totalToolUseCount 的实参必须来自 detail.totalTokens / detail.toolCalls（经 decodeDshSubagentHydrateFrame 透传）」。
     expect(
-      /stats:\s*\{\s*totalTokens:\s*detail\.totalTokens\s*\}/.test(src) ||
-        (/decodeDshSubagentHydrateFrame\([\s\S]*?totalTokens:\s*detail\.totalTokens/.test(src) &&
-          /decodeDshSubagentHydrateFrame[\s\S]*?stats:\s*\{\s*totalTokens:\s*input\.totalTokens\s*\}/.test(decoderSrc)),
+      /decodeDshSubagentHydrateFrame\([\s\S]*?totalTokens:\s*detail\.totalTokens[\s\S]*?totalToolUseCount:\s*detail\.toolCalls/.test(src) &&
+        /decodeDshSubagentHydrateFrame[\s\S]*?totalTokens:\s*input\.totalTokens[\s\S]*?totalToolUseCount:\s*input\.totalToolUseCount/.test(decoderSrc),
     ).toBe(true);
   });
 
@@ -1393,7 +1605,7 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
         expect(SUBAGENT_CARD_FIELDS[e][f], `${e}.${f} 无声明`).toBeTruthy();
       }
     }
-    // 面级 native 的引擎（六家都产子代理卡）与字段表「至少有字段产」的引擎集合一致。
+    // 面级 native 的引擎（七家都产子代理卡）与字段表「至少有字段产」的引擎集合一致。
     const withFields = ENGINES.filter((e) =>
       SUBAGENT_CARD_FIELD_IDS.some((f) => SUBAGENT_CARD_FIELDS[e][f].state === 'native'),
     );

@@ -12,6 +12,7 @@ import type { XAgentParentSignal, XAgentTaskPublicView } from '@shared/xagent';
 import { isXAgentTerminalStatus, summarizeXAgentParentSignal } from '@shared/xagentStateMachine';
 import type { SessionDigest } from '../rpc/protocol';
 import { readRpcSync } from '../rpc/client';
+import { bumpRuntimePushGen, registerRuntimeSnapshotListener } from './remoteRuntimePush';
 import { remoteSyncGate } from './syncRequestGate';
 
 export interface XAgentRpcTransport {
@@ -53,7 +54,7 @@ function applySyncedTasksState(parentSessionId: string, tasks: readonly XAgentTa
   if (!useMobileXAgentStore.getState().askReturn[parentSessionId]) return;
   const unreturned = filterPendingAskReturnTasks(tasks);
   if (unreturned.length === 0) {
-    useMobileXAgentStore.getState().clearAskReturn(parentSessionId);
+    useMobileXAgentStore.getState().clearAskReturn(parentSessionId, true);
   } else {
     useMobileXAgentStore.setState((s) => ({ askReturn: { ...s.askReturn, [parentSessionId]: unreturned } }));
   }
@@ -146,11 +147,14 @@ export function filterPendingAskReturnTasks(tasks: readonly XAgentTaskPublicView
 interface MobileXAgentState {
   /** parentSessionId -> Wait-Ask 模式下待用户手动确认回传的终态子任务列表 */
   askReturn: Record<string, XAgentTaskPublicView[]>;
+  /** 服务端权威清空时的 runtimePushGen 快照（防回落陈旧 `runtimeAskCount` 引起横幅残留/复活；随新 runtime 推送或新拉取自动复位）。 */
+  askCleared: Record<string, number>;
   dispatching: Record<string, boolean>;
   /** 宿主会话名下 XAgent 实时冒泡与后台活跃信号（来自 `xagent.tasksChanged`）。 */
   parentSignals: Record<string, XAgentParentSignal>;
   setAskReturn: (parentSessionId: string, tasks: XAgentTaskPublicView[]) => void;
-  clearAskReturn: (parentSessionId: string) => void;
+  clearAskReturn: (parentSessionId: string, authoritative?: boolean) => void;
+  clearAskCleared: (parentSessionId: string) => void;
   syncTasks: (parentSessionId: string, tasks: XAgentTaskPublicView[]) => void;
   hydrateAskReturn: (parentSessionId: string, askModeActive: boolean) => Promise<void>;
   dispatchReturn: (parentSessionId: string) => Promise<boolean>;
@@ -160,6 +164,7 @@ interface MobileXAgentState {
 
 export const useMobileXAgentStore = create<MobileXAgentState>((set, get) => ({
   askReturn: {},
+  askCleared: {},
   dispatching: {},
   parentSignals: {},
 
@@ -168,19 +173,39 @@ export const useMobileXAgentStore = create<MobileXAgentState>((set, get) => ({
     bumpAskMutationSeq(parentSessionId);
     const pending = filterPendingAskReturnTasks(tasks);
     if (pending.length === 0) {
-      get().clearAskReturn(parentSessionId);
+      get().clearAskReturn(parentSessionId, true);
       return;
     }
-    set((s) => ({ askReturn: { ...s.askReturn, [parentSessionId]: pending } }));
+    set((s) => {
+      if (!(parentSessionId in s.askCleared)) {
+        return { askReturn: { ...s.askReturn, [parentSessionId]: pending } };
+      }
+      const nextCleared = { ...s.askCleared };
+      delete nextCleared[parentSessionId];
+      return { askReturn: { ...s.askReturn, [parentSessionId]: pending }, askCleared: nextCleared };
+    });
   },
 
-  clearAskReturn: (parentSessionId) => {
+  clearAskReturn: (parentSessionId, authoritative = false) => {
     bumpAskMutationSeq(parentSessionId);
+    const clearedGen = authoritative ? bumpRuntimePushGen(parentSessionId) : undefined;
     set((s) => {
-      if (!(parentSessionId in s.askReturn)) return s;
-      const next = { ...s.askReturn };
-      delete next[parentSessionId];
-      return { askReturn: next };
+      const hadAsk = parentSessionId in s.askReturn;
+      const needCleared = clearedGen !== undefined && s.askCleared[parentSessionId] !== clearedGen;
+      if (!hadAsk && !needCleared) return s;
+      const nextAsk = hadAsk ? { ...s.askReturn } : s.askReturn;
+      if (hadAsk) delete nextAsk[parentSessionId];
+      const nextCleared = needCleared ? { ...s.askCleared, [parentSessionId]: clearedGen! } : s.askCleared;
+      return { askReturn: nextAsk, askCleared: nextCleared };
+    });
+  },
+
+  clearAskCleared: (parentSessionId) => {
+    set((s) => {
+      if (!(parentSessionId in s.askCleared)) return s;
+      const nextCleared = { ...s.askCleared };
+      delete nextCleared[parentSessionId];
+      return { askCleared: nextCleared };
     });
   },
 
@@ -203,7 +228,7 @@ export const useMobileXAgentStore = create<MobileXAgentState>((set, get) => ({
     const token = remoteSyncGate.beginPull('xagent', parentSessionId);
     return trackInflight(inflightHydrations, parentSessionId, async () => {
       try {
-        const req = transport?.call<{ tasks?: XAgentTaskPublicView[] }>('xagent.tasks', {
+        const req = transport?.call<{ tasks?: XAgentTaskPublicView[]; askPendingCount?: number }>('xagent.tasks', {
           sessionId: parentSessionId,
         });
         if (!req) {
@@ -227,9 +252,17 @@ export const useMobileXAgentStore = create<MobileXAgentState>((set, get) => ({
           if (!scalar.accept || (livePushSeq.get(parentSessionId) ?? 0) !== startPushSeq) return;
         }
         const tasks = Array.isArray(res?.tasks) ? res.tasks : [];
-        const unreturned = filterPendingAskReturnTasks(tasks);
+        const authoritativeZero = typeof res?.askPendingCount === 'number' && res.askPendingCount <= 0;
+        const unreturned = authoritativeZero ? [] : filterPendingAskReturnTasks(tasks);
         if (unreturned.length > 0) {
-          set((s) => ({ askReturn: { ...s.askReturn, [parentSessionId]: unreturned } }));
+          set((s) => {
+            if (!(parentSessionId in s.askCleared)) {
+              return { askReturn: { ...s.askReturn, [parentSessionId]: unreturned } };
+            }
+            const nextCleared = { ...s.askCleared };
+            delete nextCleared[parentSessionId];
+            return { askReturn: { ...s.askReturn, [parentSessionId]: unreturned }, askCleared: nextCleared };
+          });
         } else if (get().askReturn[parentSessionId]) {
           set((s) => {
             if (!(parentSessionId in s.askReturn)) return s;
@@ -258,7 +291,7 @@ export const useMobileXAgentStore = create<MobileXAgentState>((set, get) => ({
       if (gen !== storeResetGen) return false;
       if (res?.dispatched || res?.reason === 'no_pending') {
         bumpLivePushSeq(parentSessionId);
-        get().clearAskReturn(parentSessionId);
+        get().clearAskReturn(parentSessionId, true);
         return true;
       }
       return false;
@@ -296,7 +329,7 @@ export const useMobileXAgentStore = create<MobileXAgentState>((set, get) => ({
     legacySignalInflight.clear();
     livePushSeq.clear();
     askMutationSeq.clear();
-    set({ askReturn: {}, dispatching: {}, parentSignals: {} });
+    set({ askReturn: {}, askCleared: {}, dispatching: {}, parentSignals: {} });
   },
 }));
 
@@ -410,12 +443,21 @@ export function commitMobileXAgentDigestSnapshot(
       delete nextAskReturn[sid];
     }
   }
+  const curAskCleared = state.askCleared;
+  let nextAskCleared: Record<string, number> | undefined;
+  for (const sid of Object.keys(curAskCleared)) {
+    if (!digestIds.has(sid) && !pinned.has(sid)) {
+      if (!nextAskCleared) nextAskCleared = { ...curAskCleared };
+      delete nextAskCleared[sid];
+    }
+  }
 
   const signalsUnchanged = sameParentSignalsMap(prevSignals, nextSignals);
-  if (!signalsUnchanged || nextAskReturn) {
+  if (!signalsUnchanged || nextAskReturn || nextAskCleared) {
     useMobileXAgentStore.setState({
       ...(signalsUnchanged ? {} : { parentSignals: nextSignals }),
       ...(nextAskReturn ? { askReturn: nextAskReturn } : {}),
+      ...(nextAskCleared ? { askCleared: nextAskCleared } : {}),
     });
   }
 
@@ -468,13 +510,16 @@ export function clearMobileXAgentSession(sessionId: string): void {
   if (!sessionId) return;
   useMobileXAgentStore.setState((s) => {
     const hasAsk = sessionId in s.askReturn;
+    const hasCleared = sessionId in s.askCleared;
     const hasSig = sessionId in s.parentSignals;
-    if (!hasAsk && !hasSig) return s;
+    if (!hasAsk && !hasCleared && !hasSig) return s;
     const askReturn = hasAsk ? { ...s.askReturn } : s.askReturn;
+    const askCleared = hasCleared ? { ...s.askCleared } : s.askCleared;
     const parentSignals = hasSig ? { ...s.parentSignals } : s.parentSignals;
     if (hasAsk) delete askReturn[sessionId];
+    if (hasCleared) delete askCleared[sessionId];
     if (hasSig) delete parentSignals[sessionId];
-    return { askReturn, parentSignals };
+    return { askReturn, askCleared, parentSignals };
   });
 }
 
@@ -512,3 +557,28 @@ export function handleXAgentRemoteEvent(
       return false;
   }
 }
+
+// 与页面是否挂载解耦：无论用户切回首页还是断线重连跨越 1→0→1，只要收到归零推送、
+// 新的全量 session.runtime 推送，或清空之后发起的 session.getRuntime 拉取，即自动复位 askCleared。
+registerRuntimeSnapshotListener((sessionId, view, meta) => {
+  const clearedGen = useMobileXAgentStore.getState().askCleared[sessionId];
+  if (clearedGen === undefined) return;
+  if (meta.observedPushGen < clearedGen) return;
+  const count = typeof view.xagentAskReturnCount === 'number' ? view.xagentAskReturnCount : 0;
+  if (count <= 0) {
+    useMobileXAgentStore.getState().clearAskCleared(sessionId);
+    return;
+  }
+  if (!meta.fullSnapshot) return;
+  if (meta.source === 'push') {
+    useMobileXAgentStore.getState().clearAskCleared(sessionId);
+    return;
+  }
+  if (
+    meta.expectedPushGen !== undefined &&
+    meta.expectedPushGen >= clearedGen &&
+    meta.cursorAdvanced !== false
+  ) {
+    useMobileXAgentStore.getState().clearAskCleared(sessionId);
+  }
+});

@@ -17,6 +17,65 @@ import { taskExecBadge, type TaskExecBadgeKind } from './taskExecBadge';
 export type TaskResultSource = 'output' | 'preview' | 'merge';
 export type TaskTracking = 'live' | 'detached';
 
+export interface TaskCardSettledStats {
+  readonly totalTokens?: number;
+  readonly totalDurationMs?: number;
+  readonly totalToolUseCount?: number;
+}
+
+function finiteNonNeg(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+export function normalizeSubagentStats(rawStats: unknown): TaskCardSettledStats | undefined {
+  if (!rawStats || typeof rawStats !== 'object') return undefined;
+  const s = rawStats as Record<string, unknown>;
+  const totalTokens = finiteNonNeg(s.totalTokens);
+  const totalDurationMs = finiteNonNeg(s.totalDurationMs);
+  const totalToolUseCount = finiteNonNeg(s.totalToolUseCount);
+  if (totalTokens === undefined && totalDurationMs === undefined && totalToolUseCount === undefined) {
+    return undefined;
+  }
+  return {
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(totalDurationMs !== undefined ? { totalDurationMs } : {}),
+    ...(totalToolUseCount !== undefined ? { totalToolUseCount } : {}),
+  };
+}
+
+function resolveSettledStats(input: {
+  active: boolean;
+  receipt?: boolean;
+  bgTracking?: TaskTracking;
+  bgFallbackSettled?: boolean;
+  legacyBatch: boolean;
+  normalizedStats: TaskCardSettledStats | undefined;
+  durationMs?: number;
+}): TaskCardSettledStats | undefined {
+  // Detached/receipt/fallback-settled cards have no reliable terminal execution duration.
+  if (input.active || input.receipt || input.bgFallbackSettled || input.bgTracking === 'detached') {
+    return undefined;
+  }
+  // Legacy multi-member batches store last-writer member stats, so never show member tokens/tools as batch stats.
+  const s = input.legacyBatch ? undefined : input.normalizedStats;
+  const totalTokens = s?.totalTokens;
+  const engineDurationMs = s?.totalDurationMs;
+  const cardDurationMs =
+    typeof input.durationMs === 'number' && Number.isFinite(input.durationMs) && input.durationMs > 0
+      ? input.durationMs
+      : undefined;
+  const totalDurationMs = engineDurationMs ?? cardDurationMs;
+  const totalToolUseCount = s?.totalToolUseCount;
+  if (totalTokens === undefined && totalDurationMs === undefined && totalToolUseCount === undefined) {
+    return undefined;
+  }
+  return {
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(totalDurationMs !== undefined ? { totalDurationMs } : {}),
+    ...(totalToolUseCount !== undefined ? { totalToolUseCount } : {}),
+  };
+}
+
 export interface TaskCardSubagentInput {
   readonly name?: string;
   readonly agentType?: string;
@@ -43,6 +102,7 @@ export interface DeriveTaskCardViewModelInput {
   readonly taskPrompt?: string;
   readonly taskPromptMissing?: boolean;
   readonly summary?: string;
+  readonly durationMs?: number;
   readonly progressLine?: string;
   readonly activity?: unknown;
   readonly eventsCount: number;
@@ -77,7 +137,10 @@ export interface TaskCardViewModel {
   readonly modelInferred: boolean;
   readonly modelDrift: boolean;
   readonly roleBadge: { icon: string; label: string } | null;
+  readonly statsPresent: boolean;
   readonly statsMissing: boolean;
+  readonly settledStats: TaskCardSettledStats | undefined;
+  readonly expandedStats: TaskCardSettledStats | undefined;
   readonly hasDetail: boolean;
   readonly hasBottomContent: boolean;
   readonly showSweep: boolean;
@@ -98,6 +161,7 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
     taskPrompt,
     taskPromptMissing,
     summary,
+    durationMs,
     progressLine,
     activity,
     eventsCount,
@@ -120,12 +184,14 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
     : summary !== undefined
       ? Boolean(summary) && (briefInBubble ? summary === taskPrompt : active)
       : Boolean(detailDeferred && detailMatchesTaskPrompt);
+  const normalizedStats = normalizeSubagentStats(subagent?.stats);
+  const statsPresent = !legacyBatch && Boolean(normalizedStats);
   const showResult = shouldRenderSubagentResult({
     summary,
     taskPrompt,
     entries: transcript,
     receipt,
-    statsPresent: Boolean(subagent?.stats),
+    statsPresent,
   });
   const resultLabelKey: TaskResultLabelKey = receipt
     ? 'subagentReceipt'
@@ -148,7 +214,18 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
   const modelInferred = inferredSource !== undefined;
   const modelDrift = Boolean(modelBadge) && !subagent?.modelsUsed?.length && subagent?.drift === true && Boolean(subagent?.configured);
   const roleBadge = subagentRoleBadge(subagent?.agentType, title);
-  const statsMissing = Boolean(subagent) && !receipt && !active && !bgFallbackSettled && !subagent?.stats;
+  const statsMissing = Boolean(subagent) && !receipt && !active && !bgFallbackSettled && !normalizedStats;
+  const settledStats = resolveSettledStats({
+    active,
+    receipt,
+    bgTracking,
+    bgFallbackSettled,
+    legacyBatch,
+    normalizedStats,
+    durationMs,
+  });
+  // Keep expanded stats aligned with settledStats (preserving durationMs fallback) while avoiding raw member stats on legacyBatch.
+  const expandedStats = active ? normalizedStats : legacyBatch ? undefined : (settledStats ?? normalizedStats);
 
   const hasDetail =
     legacyBatch ||
@@ -156,7 +233,7 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
       tailLength ||
         eventsCount ||
         summary ||
-        subagent?.stats ||
+        normalizedStats ||
         transcript.length ||
         taskPrompt ||
         taskPromptMissing ||
@@ -168,7 +245,8 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
         transcriptDeferred ||
         detailDeferred,
     );
-  const hasBottomContent = Boolean(progressLine) || Boolean(activity) || (open && hasDetail);
+  const hasBottomContent =
+    Boolean(progressLine) || Boolean(activity) || (!active && !open && Boolean(settledStats)) || (open && hasDetail);
   const showSweep = active && hasBottomContent;
   const hasZoom =
     !(subagent?.runEpoch !== undefined && legacyMembers.length === 0) &&
@@ -189,7 +267,10 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
     modelInferred,
     modelDrift,
     roleBadge,
+    statsPresent,
     statsMissing,
+    settledStats,
+    expandedStats,
     hasDetail,
     hasBottomContent,
     showSweep,

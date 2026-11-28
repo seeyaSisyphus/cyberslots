@@ -67,6 +67,14 @@ describe('xagentRpc', () => {
     const askSettings = makeSettings({ xagent: { ...DEFAULT_XAGENT_SETTINGS, defaultReturnMode: 'ask' } });
     expect(countPendingXAgentAskReturns(port, askSettings, 'p1')).toBe(2);
     expect(xagentRuntimeFields(port, askSettings, 'p1')).toEqual({ xagentAskReturnCount: 2 });
+
+    // 接入 countPendingAskReturns 时，always 降级态（触顶/重试耗尽）亦可通过 runtime 计数恢复横幅；off 模式始终归零
+    const degradedPort = { ...port, countPendingAskReturns: vi.fn(() => 2) };
+    const alwaysSettings = makeSettings({ xagent: { ...DEFAULT_XAGENT_SETTINGS, defaultReturnMode: 'always' } });
+    expect(countPendingXAgentAskReturns(degradedPort, alwaysSettings, 'p1')).toBe(2);
+    expect(xagentRuntimeFields(degradedPort, alwaysSettings, 'p1')).toEqual({ xagentAskReturnCount: 2 });
+    const offSettings = makeSettings({ xagent: { ...DEFAULT_XAGENT_SETTINGS, defaultReturnMode: 'off' } });
+    expect(countPendingXAgentAskReturns(degradedPort, offSettings, 'p1')).toBe(0);
   });
 
   it('sanitizeXAgentPublicPatch 忽略空/非对象补丁并钳位数值字段', () => {
@@ -185,8 +193,18 @@ describe('xagentRpc', () => {
       closeReason: 'normal',
       usage: { inputTokens: 12, outputTokens: 34 },
     });
-    const stripped = stripXAgentTaskPayloadsForRemote([richTask]);
-    expect(stripped).toHaveLength(1);
+    const activeWithProgress = makeTask('t-run-lp', 'running', {
+      liveProgress: {
+        phase: 'writing',
+        toolCallCount: 4,
+        outputChars: 2048,
+        thinkingChars: 500,
+        lastActivityAt: 1800,
+        idleMs: 200,
+      },
+    });
+    const stripped = stripXAgentTaskPayloadsForRemote([richTask, activeWithProgress]);
+    expect(stripped).toHaveLength(2);
     expect(stripped[0]!.resultSummary).toBeUndefined();
     expect(stripped[0]!.error).toBeUndefined();
     expect('resultSummary' in stripped[0]!).toBe(false);
@@ -198,6 +216,7 @@ describe('xagentRpc', () => {
       closeReason: 'normal',
       usage: { inputTokens: 12, outputTokens: 34 },
     });
+    expect(stripped[1]!.liveProgress).toEqual(activeWithProgress.liveProgress);
 
     const ctx = {
       xagent: makePort([richTask]),
@@ -211,5 +230,25 @@ describe('xagentRpc', () => {
     expect(rpcRes.tasks[0]!.error).toBeUndefined();
     expect(JSON.stringify(rpcRes)).not.toContain('SUM-HEAD');
     expect(JSON.stringify(rpcRes)).not.toContain('ERR-LINE-1');
+  });
+
+  it('P1-3：xagent.tasks 在 port 实现 countPendingAskReturns 时附带权威 askPendingCount（含消隐归零）', async () => {
+    const task = makeTask('t-dismissed', 'completed');
+    const dismissedPort: XAgentRemotePort = {
+      ...makePort([task]),
+      countPendingAskReturns: vi.fn(() => 0),
+    };
+    const pendingPort: XAgentRemotePort = {
+      ...makePort([task]),
+      countPendingAskReturns: vi.fn(() => 1),
+    };
+    const meta = { id: 'p1' } as SessionMeta;
+
+    expect(
+      await dispatchXAgentRpc('xagent.tasks', { sessionId: 'p1' }, { xagent: dismissedPort, requireSession: () => meta }),
+    ).toEqual({ tasks: [task], askPendingCount: 0 });
+    expect(
+      await dispatchXAgentRpc('xagent.tasks', { sessionId: 'p1' }, { xagent: pendingPort, requireSession: () => meta }),
+    ).toEqual({ tasks: [task], askPendingCount: 1 });
   });
 });

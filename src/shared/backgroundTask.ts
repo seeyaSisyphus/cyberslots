@@ -67,6 +67,10 @@ export interface BackgroundTaskSnapshot {
   sessionId: string;
   revision: number;
   structuralRevision: number;
+  /** 仅由引擎侧任务（owner !== 'host'）推进的结构版本；0 表示当前会话尚无引擎任务级台账
+   * （例如仅 XAgent 宿主任务写入过台账）。契约 502：引擎无台账时双端 rail 仍须保留
+   *  消息派生与 counts-only 兜底，不因宿主任务曾写过台账而被锁死。 */
+  engineStructuralRevision?: number;
   /** 注册表实例代次（每次 `new BackgroundTaskRegistry` 递增）。会话 close/undo 会
    *  重建注册表，新实例的 `revision` 从 0 重来 —— 消费端的补拉单调守卫必须按
    *  `(generation, revision)` 比较，否则旧实例的高 revision 会永久拒绝新实例的
@@ -75,6 +79,21 @@ export interface BackgroundTaskSnapshot {
   tasks: BackgroundTaskView[];
   activeCount: number;
   updatedAt: number;
+}
+
+/**
+ * 当前会话的引擎本身是否拥有任务级台账（排除仅 XAgent 等宿主任务写入过台账的情形）。
+ * 兼容未携带 `engineStructuralRevision` 的旧快照/单测夹具：若非空且全部为 `owner: 'host'`
+ * 视为无引擎台账，其余沿用 `structuralRevision > 0`。
+ */
+export function hasEngineBackgroundTaskLedger(
+  snapshot: Pick<BackgroundTaskSnapshot, 'structuralRevision' | 'engineStructuralRevision' | 'tasks'> | undefined,
+): boolean {
+  if (!snapshot) return false;
+  if (snapshot.engineStructuralRevision !== undefined) return snapshot.engineStructuralRevision > 0;
+  if (snapshot.structuralRevision <= 0) return false;
+  if (snapshot.tasks.length > 0 && snapshot.tasks.every((task) => task.owner === 'host')) return false;
+  return true;
 }
 
 /** 只决定通用 rail 的展示归属，不改变任务台账、活性计数或生命周期。 */

@@ -16,6 +16,8 @@ type Json = Record<string, unknown>;
 
 /** 历史补种只依赖视图的流写入面（与 SubagentStream 结构兼容）。 */
 export interface KapSubagentHistoryView {
+  historyIncomplete?: boolean;
+  recordToolCall?: (toolCallId: string | undefined, toolName: string) => void;
   stream: {
     pushText(delta: string, opts?: { kind?: 'text' | 'think' }): void;
     pushNotice(text: string, level?: 'info' | 'warning' | 'error'): void;
@@ -44,10 +46,15 @@ export interface KapSubagentHistoryHost {
   api(method: string, path: string): Promise<Json>;
   /** 往视图的卡内流推一条系统行。 */
   pushNotice(view: KapSubagentHistoryView, text: string, level: 'info' | 'warning'): void;
-  /** 历史就绪（ingress 据此刻回放缓冲的 live 帧）。 */
-  markHistoryReady(agentId: string): void;
+  /** 历史就绪（ingress 据此刻回放缓冲的 live 帧）；附发起时的 view/代次供陈旧请求防串代。 */
+  markHistoryReady(
+    agentId: string,
+    context?: { view: KapSubagentHistoryView; generation?: number },
+  ): void;
   audit(kind: string, summary: KapAuditSummary): void;
   sessionId(): string;
+  /** 当前协议代次（断线重连换代时陈旧补种必须静默作废）。 */
+  generation?(): number;
   /** 单页 REST 超时（缺省 `HISTORY_PAGE_TIMEOUT_MS`；测试注入用）。 */
   pageTimeoutMs?: number;
 }
@@ -78,6 +85,11 @@ export class KapSubagentHistory {
       this.host.markHistoryReady(agentId);
       return;
     }
+    const startGen = this.host.generation?.();
+    const isStale = (): boolean =>
+      this.host.getView(agentId) === undefined ||
+      (startGen !== undefined &&
+        (this.host.generation?.() !== startGen || this.host.getView(agentId) !== view));
     const safeAgent = encodeURIComponent(agentId);
     let pages = 0;
     let turnsCount = 0;
@@ -95,6 +107,7 @@ export class KapSubagentHistory {
           this.host.api('GET', `/sessions/${this.host.sessionId()}/agents/${safeAgent}/turns?${query}`),
           this.host.pageTimeoutMs ?? HISTORY_PAGE_TIMEOUT_MS,
         );
+        if (isStale()) return;
         const turnsList = Array.isArray(data.turns) ? (data.turns as Json[]) : [];
         const acceptedTurns: Json[] = [];
         for (const turn of turnsList) {
@@ -120,12 +133,14 @@ export class KapSubagentHistory {
         }
         beforeOrdinal = ordinal;
       }
+      if (isStale()) return;
       for (const pageTurns of collectedPages.reverse()) {
         for (const turn of pageTurns) {
           const items = Array.isArray(turn.items) ? (turn.items as Json[]) : [];
           for (const item of items) pushSeedItem(view, item);
         }
       }
+      if (capped) view.historyIncomplete = true;
       if (hasMore && capped) {
         this.host.pushNotice(
           view,
@@ -135,6 +150,8 @@ export class KapSubagentHistory {
         this.host.audit('subagent-history-capped', { agentId, count: turnsCount, bytes });
       }
     } catch (err) {
+      if (isStale()) return;
+      view.historyIncomplete = true;
       this.host.pushNotice(
         view,
         L('子代理历史读取失败，live 流继续', 'Subagent history read failed; live stream continues'),
@@ -142,7 +159,12 @@ export class KapSubagentHistory {
       );
       this.host.audit('subagent-history-failed', { agentId, code: errorMessage(err) });
     } finally {
-      this.host.markHistoryReady(agentId);
+      if (!isStale()) {
+        this.host.markHistoryReady(agentId, {
+          view,
+          ...(startGen === undefined ? {} : { generation: startGen }),
+        });
+      }
     }
   }
 }
@@ -164,6 +186,7 @@ export function pushSeedItem(view: KapSubagentHistoryView, item: Json): void {
     const toolCallId = String(item.item_id ?? '');
     const toolName = String(item.name ?? 'tool');
     if (toolName === 'TodoList') return;
+    view.recordToolCall?.(toolCallId || undefined, toolName);
     const display = kapRecord(item.display);
     const target =
       display === undefined ? toolName : displaySummary(item.display) || toolName;

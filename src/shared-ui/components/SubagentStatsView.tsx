@@ -38,6 +38,8 @@ export interface SubagentStatsViewProps {
   labels: SubagentStatsViewLabels;
   /** 移动端为 true：数值前挂 ⚡/⏱️/🔧；桌面端 false：纯文本。 */
   showIcons?: boolean;
+  /** 是否显示「用量」小标（折叠态底行传 false，展开区默认 true）。 */
+  showLabel?: boolean;
   /** 标签附加类名（字号由端内注入：桌面 10px / 移动 9.5px）。 */
   labelClassName?: string;
   /** 数值行附加类名。 */
@@ -48,12 +50,15 @@ export function SubagentStatsView({
   stats,
   labels,
   showIcons = false,
+  showLabel = true,
   labelClassName = '',
   rowClassName = '',
 }: SubagentStatsViewProps): JSX.Element {
   return (
     <>
-      <div className={`mb-1.5 font-semibold uppercase tracking-wider text-ink-faint ${labelClassName}`}>{labels.usage}</div>
+      {showLabel && (
+        <div className={`mb-1.5 font-semibold uppercase tracking-wider text-ink-faint ${labelClassName}`}>{labels.usage}</div>
+      )}
       <div className={`flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-ink-faint ${rowClassName}`}>
         {stats.totalTokens != null && <span>{showIcons ? '⚡ ' : ''}{fmtTokens(stats.totalTokens)} tok</span>}
         {stats.totalDurationMs != null && <span>{showIcons ? '⏱️ ' : ''}{fmtDurationShort(stats.totalDurationMs)}</span>}

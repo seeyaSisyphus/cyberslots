@@ -195,4 +195,59 @@ describe('remoteStore taskProgress 叠加层', () => {
     expect(eff2.active).toBe(false);
     expect(eff2.workflow?.phases[0]?.agents[0]?.toolCalls).toBe(30);
   });
+
+  it('原卡多波次续跑：overlay wave 领先于消息快照时保持 in_progress、保留 Wave 1 转录并屏蔽旧结果', () => {
+    useRemoteStore.setState({ taskProgressByKey: {} });
+    const handle = useRemoteStore.getState().handleEvent;
+
+    handle('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm-wave',
+      status: 'completed',
+      line: 'wave1 done',
+      transcript: [{ seq: 1, kind: 'text', text: 'Wave 1 完整报告', ts: 1 }],
+    });
+    // Wave 2 启动：msg 尚未刷新仍为 completed + wave 1
+    handle('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm-wave',
+      status: 'in_progress',
+      wave: 2,
+      transcript: [{ seq: 2, kind: 'user', text: 'Wave 2 继续核验', ts: 2 }],
+    });
+    // 迟到的 Wave 1 乱序推送不得把 wave=2 覆写或清空
+    handle('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm-wave',
+      status: 'completed',
+      wave: 1,
+      line: 'stale wave 1',
+    });
+
+    const overlay = useRemoteStore.getState().taskProgressByKey[taskProgressKey('s1', 'm-wave')];
+    expect(overlay?.wave).toBe(2);
+    expect(overlay?.status).toBe('in_progress');
+    expect(overlay?.transcript?.map((e) => e.seq)).toEqual([1, 2]);
+
+    const eff = resolveEffectiveTaskState({
+      msgStatus: 'completed',
+      taskView: {
+        subagent: { transcriptIds: ['c1'] },
+        progress: {
+          line: 'stale wave 1 line on taskView',
+          activity: { idleMs: 1200 },
+          transcript: [{ seq: 1, kind: 'text', text: 'Wave 1 完整报告', ts: 1 }],
+        },
+      },
+      bodyProgress: undefined,
+      overlay,
+    });
+    expect(eff.active).toBe(true);
+    expect(eff.status).toBe('in_progress');
+    expect(eff.wave).toBe(2);
+    expect(eff.overlayAhead).toBe(true);
+    expect(eff.progressLine).toBeUndefined();
+    expect(eff.activity).toBeUndefined();
+    expect(eff.transcript.map((e) => e.kind)).toEqual(['text', 'user']);
+  });
 });

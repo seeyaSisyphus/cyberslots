@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   backgroundTaskSignature,
+  hasEngineBackgroundTaskLedger,
   type BackgroundTaskSnapshot,
   type BackgroundTaskView,
 } from '@shared/backgroundTask';
@@ -354,5 +355,29 @@ describe('BackgroundTaskRegistry', () => {
     registry.reset();
     expect(registry.hasHostTasks()).toBe(false);
     expect(registry.snapshot().tasks).toEqual([]);
+  });
+
+  it('仅宿主任务（owner: host）不推进 engineStructuralRevision，终态剪枝后仍不锁死无台账引擎（契约 502）', () => {
+    const { registry, setNow } = harness();
+    registry.upsert(task({ id: 'xagent:t1', kind: 'subagent', owner: 'host', source: 'derived' }));
+    const activeSnap = registry.snapshot();
+    expect(activeSnap.structuralRevision).toBe(1);
+    expect(activeSnap.engineStructuralRevision).toBe(0);
+    expect(hasEngineBackgroundTaskLedger(activeSnap)).toBe(false);
+
+    setNow(2000);
+    registry.settle('xagent:t1', { status: 'completed' });
+    setNow(2000 + BACKGROUND_TASK_TERMINAL_RETENTION_MS + 1);
+    const prunedSnap = registry.snapshot();
+    expect(prunedSnap.tasks).toEqual([]);
+    expect(prunedSnap.structuralRevision).toBe(2);
+    expect(prunedSnap.engineStructuralRevision).toBe(0);
+    expect(hasEngineBackgroundTaskLedger(prunedSnap)).toBe(false);
+
+    // 一旦引擎本身写入任务，engineStructuralRevision > 0，成为权威引擎台账
+    registry.upsert(task({ id: 'eng-1', kind: 'shell', source: 'engine' }));
+    const engSnap = registry.snapshot();
+    expect(engSnap.engineStructuralRevision).toBe(1);
+    expect(hasEngineBackgroundTaskLedger(engSnap)).toBe(true);
   });
 });

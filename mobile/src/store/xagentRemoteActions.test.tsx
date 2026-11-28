@@ -11,7 +11,12 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+);
+
 import type { XAgentReturnMode, XAgentTaskPublicView } from '@shared/xagent';
+import { useRemoteStore } from './remoteStore';
 import {
   beginMobileXAgentDigestSync,
   clearMobileXAgentAskReturn,
@@ -53,12 +58,14 @@ afterEach(() => {
   }
   registerXAgentRpcTransport(null);
   resetMobileXAgentStore();
+  useRemoteStore.setState({ runtimeBySession: {}, ctxOverflowDismissed: {} });
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
 beforeEach(() => {
   resetMobileXAgentStore();
+  useRemoteStore.setState({ runtimeBySession: {}, ctxOverflowDismissed: {} });
 });
 
 describe('xagentRemoteActions & useMobileXAgentBridge', () => {
@@ -367,5 +374,425 @@ describe('xagentRemoteActions & useMobileXAgentBridge', () => {
     // 空 askReturnReady 快照应清空既有 askReturn
     handleXAgentRemoteEvent('xagent.askReturnReady', { parentSessionId: SID, tasks: [] });
     expect(useMobileXAgentStore.getState().askReturn[SID]).toBeUndefined();
+  });
+
+  it('always 降级态进入会话时不抹除既有 askReturn 横幅，且按 xagent.tasks 对账', async () => {
+    const { useMobileXAgentBridge } = await import('../hooks/useMobileXAgentComposerPresence');
+    const { createRoot } = await import('react-dom/client');
+    const { act } = await import('react');
+    const React = await import('react');
+
+    handleXAgentRemoteEvent('xagent.askReturnReady', {
+      parentSessionId: SID,
+      tasks: [makeTask('t-degraded', 'completed')],
+    });
+    const callMock = vi.fn().mockResolvedValue({
+      tasks: [makeTask('t-degraded', 'completed')],
+    });
+    registerXAgentRpcTransport({ call: callMock });
+
+    let latestCount = -1;
+    function Probe({
+      mode,
+      runtimeAskCount,
+      paused = false,
+    }: {
+      mode: 'always' | 'off';
+      runtimeAskCount?: number;
+      paused?: boolean;
+    }) {
+      const bridge = useMobileXAgentBridge({
+        sessionId: SID,
+        text: '',
+        hasDraft: false,
+        paused,
+        runtimeAskCount,
+        defaultReturnMode: mode,
+      });
+      latestCount = bridge.askReturnCount;
+      return null;
+    }
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => {
+        root.render(React.createElement(Probe, { mode: 'always', runtimeAskCount: 1 }));
+      });
+      expect(callMock).toHaveBeenCalledWith('xagent.tasks', { sessionId: SID });
+      expect(useMobileXAgentStore.getState().askReturn[SID]?.map((t) => t.taskId)).toEqual(['t-degraded']);
+      expect(latestCount).toBe(1);
+
+      // 权威空 askReturnReady 到达（即使陈旧 runtimeAskCount 尚未归零）：立即归零且重跑 effect 不复活旧横幅
+      callMock.mockClear();
+      await act(async () => {
+        handleXAgentRemoteEvent('xagent.askReturnReady', { parentSessionId: SID, tasks: [] });
+      });
+      expect(useMobileXAgentStore.getState().askReturn[SID]).toBeUndefined();
+      expect(latestCount).toBe(0);
+
+      await act(async () => {
+        root.render(React.createElement(Probe, { mode: 'always', runtimeAskCount: 1, paused: true }));
+      });
+      await act(async () => {
+        root.render(React.createElement(Probe, { mode: 'always', runtimeAskCount: 1, paused: false }));
+      });
+      expect(callMock).not.toHaveBeenCalled();
+      expect(latestCount).toBe(0);
+
+      // runtimeAskCount 归零后复位 askCleared；随后再次收到 fresh runtimeAskCount=1 可正常水合
+      await act(async () => {
+        root.render(React.createElement(Probe, { mode: 'always', runtimeAskCount: 0 }));
+      });
+      await act(async () => {
+        root.render(React.createElement(Probe, { mode: 'always', runtimeAskCount: 1 }));
+      });
+      expect(callMock).toHaveBeenCalledWith('xagent.tasks', { sessionId: SID });
+      expect(latestCount).toBe(1);
+
+      // 切到 off 模式即使 runtimeAskCount 仍残留 >0 也必须彻底归零不穿透
+      await act(async () => {
+        root.render(React.createElement(Probe, { mode: 'off', runtimeAskCount: 2 }));
+      });
+      expect(useMobileXAgentStore.getState().askReturn[SID]).toBeUndefined();
+      expect(latestCount).toBe(0);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      host.remove();
+    }
+  });
+
+  it('askCleared 在页面卸载回首页或断线重连跨越 1→0→1 后按 runtime 推送/新拉取自动复位，不永久吞掉后续降级横幅', async () => {
+    const {
+      acceptRuntimeSnapshot,
+      foldMobileRuntimePush,
+      foldMobileUsagePush,
+      getRuntimePushGen,
+      resetMobileRuntimeCursors,
+    } = await import('./remoteRuntimePush');
+    const { useMobileXAgentBridge } = await import('../hooks/useMobileXAgentComposerPresence');
+    const { createRoot } = await import('react-dom/client');
+    const { act } = await import('react');
+    const React = await import('react');
+
+    resetMobileRuntimeCursors();
+    const callMock = vi.fn().mockImplementation(async (method: string) => {
+      if (method === 'xagent.dispatchReturn') return { dispatched: true, count: 1 };
+      return { tasks: [makeTask('t-next', 'completed')] };
+    });
+    registerXAgentRpcTransport({ call: callMock });
+
+    // Path A: 点发送置 askCleared -> 立即卸载页面（退回首页）-> 桌面 session.runtime 归零到达 -> askCleared 自动清零
+    useMobileXAgentStore.getState().setAskReturn(SID, [makeTask('t-1', 'completed')]);
+    expect(await useMobileXAgentStore.getState().dispatchReturn(SID)).toBe(true);
+    expect(useMobileXAgentStore.getState().askCleared[SID]).toBeTypeOf('number');
+
+    // usage.update（携带旧 xagentAskReturnCount=1）不得误解 askCleared
+    const prevRt = {
+      models: { current: 'm1', available: ['m1'] },
+      modes: { current: 'default' as const, available: ['default' as const], planMode: false },
+      xagentAskReturnCount: 1,
+    };
+    const usageFolded = foldMobileUsagePush({ sessionId: SID, used: 100, size: 1000 }, prevRt);
+    expect(usageFolded).toBeDefined();
+    expect(acceptRuntimeSnapshot(SID, usageFolded!.merged)).toBe(true);
+    await Promise.resolve();
+    expect(useMobileXAgentStore.getState().askCleared[SID]).toBeTypeOf('number');
+
+    // 未挂载页面期间收到归零 session.runtime 推送 -> 微任务后立刻复位 askCleared
+    foldMobileRuntimePush(
+      {
+        sessionId: SID,
+        runtime: {
+          models: { current: 'm1', available: ['m1'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+        },
+      },
+      prevRt,
+    );
+    await Promise.resolve();
+    expect(useMobileXAgentStore.getState().askCleared[SID]).toBeUndefined();
+
+    // Path B: 停留在页但断线跨越 1→0→1（手机从未收到 0）：清空之后重新拉取 session.getRuntime(1) 自动复位并触发水合
+    let latestCount = -1;
+    function Probe({ runtimeAskCount }: { runtimeAskCount?: number }) {
+      const bridge = useMobileXAgentBridge({
+        sessionId: SID,
+        text: '',
+        hasDraft: false,
+        paused: false,
+        runtimeAskCount,
+        defaultReturnMode: 'always',
+      });
+      latestCount = bridge.askReturnCount;
+      return null;
+    }
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      const staleGenBeforeClear = getRuntimePushGen(SID);
+      await act(async () => {
+        handleXAgentRemoteEvent('xagent.askReturnReady', { parentSessionId: SID, tasks: [] });
+        root.render(React.createElement(Probe, { runtimeAskCount: 1 }));
+      });
+      expect(latestCount).toBe(0);
+      callMock.mockClear();
+
+      // 清空前已发出的陈旧 getRuntime(1) 被拒绝，不复位 askCleared
+      expect(
+        acceptRuntimeSnapshot(
+          SID,
+          { ...prevRt, xagentAskReturnCount: 1 },
+          { expectedPushGen: staleGenBeforeClear },
+        ),
+      ).toBe(false);
+      expect(useMobileXAgentStore.getState().askCleared[SID]).toBeTypeOf('number');
+
+      // 断线重连后发起的新 session.getRuntime(1) 命中最新 pushGen -> 复位 askCleared 并立即触发 useEffect 水合
+      const freshGen = getRuntimePushGen(SID);
+      await act(async () => {
+        expect(
+          acceptRuntimeSnapshot(
+            SID,
+            { ...prevRt, producerEpoch: 1, runtimeSeq: 10, xagentAskReturnCount: 1 },
+            { expectedPushGen: freshGen },
+          ),
+        ).toBe(true);
+      });
+      expect(useMobileXAgentStore.getState().askCleared[SID]).toBeUndefined();
+      expect(callMock).toHaveBeenCalledWith('xagent.tasks', { sessionId: SID });
+      expect(latestCount).toBe(1);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      host.remove();
+      resetMobileRuntimeCursors();
+    }
+  });
+
+  it('ask 模式停留页面收到空 askReturnReady（无论 runtimeAskCount 为 0 或 1→0）均稳定归零且不重拉复活，新任务到达后正常重现', async () => {
+    const { resetMobileRuntimeCursors } = await import('./remoteRuntimePush');
+    const { useMobileXAgentBridge } = await import('../hooks/useMobileXAgentComposerPresence');
+    const { createRoot } = await import('react-dom/client');
+    const { act } = await import('react');
+    const React = await import('react');
+
+    resetMobileRuntimeCursors();
+    let serverTasks = [makeTask('t-ask-1', 'completed')];
+    const callMock = vi.fn().mockImplementation(async () => ({ tasks: serverTasks }));
+    registerXAgentRpcTransport({ call: callMock });
+
+    const baseRt = {
+      models: { current: 'm1', available: ['m1'] },
+      modes: { current: 'default' as const, available: ['default' as const], planMode: false },
+    };
+
+    let latestCount = -1;
+    function AskProbe() {
+      const runtimeAskCount = useRemoteStore((s) => s.runtimeBySession[SID]?.xagentAskReturnCount);
+      const bridge = useMobileXAgentBridge({
+        sessionId: SID,
+        text: '',
+        hasDraft: false,
+        paused: false,
+        runtimeAskCount,
+        defaultReturnMode: 'ask',
+      });
+      latestCount = bridge.askReturnCount;
+      return null;
+    }
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      // 1) 初次进入 ask 会话（runtimeAskCount=1）水合展示横幅
+      useRemoteStore.setState({
+        runtimeBySession: { [SID]: { ...baseRt, xagentAskReturnCount: 1 } },
+      });
+      await act(async () => {
+        root.render(React.createElement(AskProbe));
+      });
+      expect(callMock).toHaveBeenCalledTimes(1);
+      expect(latestCount).toBe(1);
+
+      // 2) 用户发新消息 -> 收到空 askReturnReady([]) + 真实 remoteStore.handleEvent('session.runtime')(0)：
+      // 经微任务协同复位 askCleared 且无跨 store 撕裂读，横幅稳定归 0、绝不重拉 xagent.tasks 复活
+      callMock.mockClear();
+      await act(async () => {
+        handleXAgentRemoteEvent('xagent.askReturnReady', { parentSessionId: SID, tasks: [] });
+      });
+      expect(latestCount).toBe(0);
+      expect(callMock).not.toHaveBeenCalled();
+
+      await act(async () => {
+        useRemoteStore.getState().handleEvent('session.runtime', {
+          sessionId: SID,
+          runtime: baseRt,
+        });
+      });
+      expect(useMobileXAgentStore.getState().askCleared[SID]).toBeUndefined();
+      expect(latestCount).toBe(0);
+      expect(useMobileXAgentStore.getState().askReturn[SID]).toBeUndefined();
+      expect(callMock).not.toHaveBeenCalled();
+
+      // 3) 即使初始 runtimeAskCount 本就为 0（如旧桌面），收到空 askReturnReady([]) 后仍稳定归 0 不复活
+      await act(async () => {
+        handleXAgentRemoteEvent('xagent.askReturnReady', { parentSessionId: SID, tasks: [makeTask('t-ask-1', 'completed')] });
+      });
+      expect(latestCount).toBe(1);
+      callMock.mockClear();
+      await act(async () => {
+        handleXAgentRemoteEvent('xagent.askReturnReady', { parentSessionId: SID, tasks: [] });
+      });
+      expect(latestCount).toBe(0);
+      expect(callMock).not.toHaveBeenCalled();
+
+      // 4) 后续新任务完成（经真实 session.runtime 推送 runtimeAskCount: 0 → 2）正常水合并重现横幅
+      serverTasks = [makeTask('t-ask-1', 'completed'), makeTask('t-ask-2', 'completed')];
+      await act(async () => {
+        useRemoteStore.getState().handleEvent('session.runtime', {
+          sessionId: SID,
+          runtime: { ...baseRt, xagentAskReturnCount: 2 },
+        });
+      });
+      expect(callMock).toHaveBeenCalledWith('xagent.tasks', { sessionId: SID });
+      expect(latestCount).toBe(2);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      host.remove();
+      resetMobileRuntimeCursors();
+    }
+  });
+
+  it('P1-3 & P1-4：ask 消隐后返页重进遵循 askPendingCount=0 不复活；本地克隆/同序 Swarm setRuntime 不误清 askCleared', async () => {
+    const {
+      acceptRuntimeSnapshot,
+      getRuntimePushGen,
+      resetMobileRuntimeCursors,
+    } = await import('./remoteRuntimePush');
+    const { useMobileXAgentBridge } = await import('../hooks/useMobileXAgentComposerPresence');
+
+    resetMobileRuntimeCursors();
+    let askPendingCount: number | undefined = 0;
+    const callMock = vi.fn().mockImplementation(async () => ({
+      tasks: [makeTask('t-dismissed', 'completed')],
+      ...(askPendingCount !== undefined ? { askPendingCount } : {}),
+    }));
+    registerXAgentRpcTransport({ call: callMock });
+
+    const baseRt = {
+      models: { current: 'm1', available: ['m1', 'm2'] },
+      modes: { current: 'default' as const, available: ['default' as const], planMode: false },
+    };
+
+    let latestCount = -1;
+    function BridgeProbe({ mode }: { mode: XAgentReturnMode }) {
+      const runtimeAskCount = useRemoteStore((s) => s.runtimeBySession[SID]?.xagentAskReturnCount);
+      const bridge = useMobileXAgentBridge({
+        sessionId: SID,
+        text: '',
+        hasDraft: false,
+        paused: false,
+        runtimeAskCount,
+        defaultReturnMode: mode,
+      });
+      latestCount = bridge.askReturnCount;
+      return null;
+    }
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push({ root, el: host });
+    try {
+      // 1) P1-3：ask 模式新回合消隐后退出重进，服务端返回 askPendingCount=0 -> 绝不复活横幅
+      await act(async () => {
+        root.render(React.createElement(BridgeProbe, { mode: 'ask' }));
+      });
+      expect(callMock).toHaveBeenCalledWith('xagent.tasks', { sessionId: SID });
+      expect(latestCount).toBe(0);
+      expect(useMobileXAgentStore.getState().askReturn[SID]).toBeUndefined();
+
+      // 旧桌面缺省 askPendingCount 时仍兼容按 tasks 水合
+      askPendingCount = undefined;
+      await act(async () => {
+        root.unmount();
+      });
+      roots.pop();
+      const root2 = createRoot(host);
+      roots.push({ root: root2, el: host });
+      await act(async () => {
+        root2.render(React.createElement(BridgeProbe, { mode: 'ask' }));
+      });
+      expect(latestCount).toBe(1);
+
+      // 2) P1-4：先写入带序 runtime(seq=5, xagentAskReturnCount=1)，再权威清空置 askCleared
+      await act(async () => {
+        useRemoteStore.getState().handleEvent('session.runtime', {
+          sessionId: SID,
+          producerEpoch: 1,
+          runtimeSeq: 5,
+          runtime: { ...baseRt, xagentAskReturnCount: 1 },
+        });
+        handleXAgentRemoteEvent('xagent.askReturnReady', { parentSessionId: SID, tasks: [] });
+      });
+      expect(useMobileXAgentStore.getState().askCleared[SID]).toBeTypeOf('number');
+      expect(latestCount).toBe(0);
+      callMock.mockClear();
+
+      // 无 expectedPushGen 的本地乐观克隆（如 SessionToolbar 切模型 / Tower 刷新）携带旧 count=1 -> 不得误清 askCleared
+      const curRt = useRemoteStore.getState().runtimeBySession[SID]!;
+      await act(async () => {
+        useRemoteStore.getState().setRuntime(SID, { ...curRt, models: { current: 'm2', available: ['m1', 'm2'] } });
+      });
+      expect(useMobileXAgentStore.getState().askCleared[SID]).toBeTypeOf('number');
+      expect(latestCount).toBe(0);
+      expect(callMock).not.toHaveBeenCalled();
+
+      // 带 expectedPushGen 但未推进 runtimeSeq 的同序本地克隆（如 SessionPage Swarm 刷新）-> cursorAdvanced=false，不得误清 askCleared
+      const genAfterClear = getRuntimePushGen(SID);
+      await act(async () => {
+        expect(
+          acceptRuntimeSnapshot(
+            SID,
+            { ...curRt, producerEpoch: 1, runtimeSeq: 5, xagentAskReturnCount: 1 },
+            { expectedPushGen: genAfterClear },
+          ),
+        ).toBe(true);
+      });
+      expect(useMobileXAgentStore.getState().askCleared[SID]).toBeTypeOf('number');
+      expect(latestCount).toBe(0);
+      expect(callMock).not.toHaveBeenCalled();
+
+      // 真正断线重连拉取到推进序号的新 getRuntime(seq=6, xagentAskReturnCount=1) -> 正常复位 askCleared 并水合
+      askPendingCount = 1;
+      await act(async () => {
+        useRemoteStore.getState().setRuntime(
+          SID,
+          { ...baseRt, producerEpoch: 1, runtimeSeq: 6, xagentAskReturnCount: 1 },
+          { expectedPushGen: genAfterClear },
+        );
+      });
+      expect(useMobileXAgentStore.getState().askCleared[SID]).toBeUndefined();
+      expect(callMock).toHaveBeenCalledWith('xagent.tasks', { sessionId: SID });
+      expect(latestCount).toBe(1);
+    } finally {
+      for (const item of roots.splice(0)) {
+        await act(async () => {
+          item.root.unmount();
+        });
+      }
+      host.remove();
+      resetMobileRuntimeCursors();
+    }
   });
 });

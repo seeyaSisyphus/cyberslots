@@ -26,7 +26,6 @@ import { Square, X } from 'lucide-react';
 import type { SubagentTranscriptEntry, WorkflowAgentState } from '@shared/types';
 import {
   shouldRenderSubagentResult,
-  SUBAGENT_LONG_BODY_CHARS,
   SUBAGENT_TRANSCRIPT_WINDOW,
 } from '@shared/subagentTranscript';
 import { BrandSpinner } from './brand';
@@ -60,10 +59,6 @@ import { MOTION_MODAL } from '../lib/motionTokens';
  */
 export const TRANSCRIPT_ITEM_WINDOW = SUBAGENT_TRANSCRIPT_WINDOW;
 
-/** 单条正文的「超大」阈值（字符数）——超过即默认收起，点开才把 markdown 挂进 DOM。
- *  真源同上（`SUBAGENT_LONG_BODY_CHARS`）；别名保留给既有导入面。 */
-export const TRANSCRIPT_LONG_BODY_CHARS = SUBAGENT_LONG_BODY_CHARS;
-
 /** 转录 → 渲染项（分组 + 已结束段折叠）。本体随过程流搬至 `./stream/TranscriptPane`；
  *  旧位置保留 re-export 维持公开 API（设计 §4.5）。 */
 export { buildTranscriptItems } from './stream/TranscriptPane';
@@ -82,15 +77,10 @@ export function SubagentTranscriptBody(props: TranscriptPaneProps): JSX.Element 
 /** 子代理卡的分段块（任务书 / 结果摘要共用）：标签 + markdown 正文 + 左缘强调条 ——
  *  「结论 ≠ 过程」的视觉分层；限高滚动由用户自己翻。与手机端 SubagentResultSummary 同口径。
  *
- *  外壳（标签 / 段级 chrome / 长正文折叠）已下沉 `@shared-ui/components/
- *  SubagentResultSectionView`（经本目录 `./SubagentResultSection` 薄包装器引用）；
- *  本函数保留公开名与 `bare` 档，只做端内注入：`useT` 文案 + `MdRender`（markdown 唯一壳，
- *  带桌面正文容器的 `.md-body.max-h-60` 与左缘强调条）。
- *
- *  超 `SUBAGENT_LONG_BODY_CHARS` 的正文**默认收起**：任务书与结果摘要都没有尺寸上限
- *  （数据层 2026-09-23 已整体去截断，一条可到 MB 级），`max-h-60 overflow-auto` 只裁
- *  视觉 —— DOM 与 markdown 解析照样全量，展开那一刻就是一次主线程卡顿。折叠把「解析
- *  与挂载」推迟到点开那一刻；展开后仍是逐字全文（折叠 ≠ 截断）。 */
+ *  外壳（标签 / 段级 chrome）已下沉 `@shared-ui/components/SubagentResultSectionView`
+ *  （经本目录 `./SubagentResultSection` 薄包装器引用）；本函数保留公开名与 `bare` 档，
+ *  只做端内注入：`MdRender`（markdown 唯一壳，带桌面正文容器的 `.md-body.max-h-60` 与
+ *  左缘强调条）。正文直接全文渲染，不再按字符阈值默认收起。 */
 export function SubagentSection({
   label,
   text,
@@ -101,34 +91,25 @@ export function SubagentSection({
   text: string;
   sessionId: string;
   /** 去掉外层面板 chrome（`border-t`/`bg-bg-panel`/padding）：供**已自带同类容器**的旧卡
-   *  摘要复用本件（避免双层 padding/border）。内容与折叠语义完全一致 —— 只为「不留第二份
-   *  手写 markdown 块」而存在的档位。
+   *  摘要复用本件（避免双层 padding/border）。只为「不留第二份手写 markdown 块」而存在。
    *  左缘口径：`bare` 时内容左缘恒等于**父容器内容左缘**（父级已给过 padding，段不能再
    *  自带 `px-3`，否则比同卡过程流缩进一格）；非 `bare` 时自带卡级 chrome（`px-3` 与卡
    *  头按钮同列）。用户 2026-09-26 截图裁决的正是前者。 */
   bare?: boolean;
 }): JSX.Element {
-  const t = useT();
   return (
     <SubagentResultSectionView
       label={label}
       text={text}
       chromeClassName={bare ? undefined : 'border-t border-line bg-bg-panel px-3 py-2'}
       labelClassName="text-[10px]"
-      collapsible
-      labels={{
-        collapse: t('subagentLongBodyCollapse'),
-        expand: (n) => t('subagentLongBody', { n }),
-      }}
-      /* 左缘强调条与「折叠长正文」行图标同轴：行内 14px 插槽中心落在段左缘 +7px，
-         故边框取 `ml-[6px]`（2px 边框中心 = 7px，与主对话/手机端手风琴同款口径），
-         正文再 `pl-3.5` 与行文本左缘贯通。此前裸 `border-l-2` 让强调条与行图标
-         差 6px，且正文比过程流缩进一格（用户 2026-09-26 截图裁决：应对齐）。
+      /* 左缘强调条与上方 14px 行图标插槽中心同轴（`ml-[6px]`：2px 边框中心 = 7px，
+         正文再 `pl-3.5` 与行文本左缘贯通，与主对话/手机端手风琴同款口径）。
          容器类名（含 `.md-body`）必须留在端内：既有锚点按 `.md-body.max-h-60` 定位，
          且移动端正文容器不带 `md-body`（由注入的 `Md` 自带），两端不统一。 */
-      renderMarkdown={(text) => (
+      renderMarkdown={(body) => (
         <MdRender
-          text={text}
+          text={body}
           className="md-body max-h-60 overflow-auto ml-[6px] border-l-2 border-accent/40 pl-3.5"
           sessionId={sessionId}
           code={(props) => <MdCode {...props} sessionId={sessionId} />}

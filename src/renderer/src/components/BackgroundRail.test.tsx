@@ -190,18 +190,25 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     expect(chevron).not.toBeNull();
     expect(chevron.classList.contains('rotate-90')).toBe(false);
 
-    await act(async () => {
-      expandBtn.click();
-    });
-    expect(chevron.classList.contains('rotate-90')).toBe(true);
-
-    // 主行指标列：事件数在耗时之前，整体落 RailMetrics（右缘 R-56）。
-    // 注意：指标列是主行按钮的**平级兄弟**（不能塞进 button，否则 actions 里的按钮会形成非法嵌套）。
+    // 收起态主行：包含当前主任务标题，指标列事件数在耗时之前，整体落 RailMetrics（右缘 R-56）。
+    expect(header.textContent).toContain('npm run build');
     const mainMetrics = header.querySelector('[data-rail-metrics]') as HTMLElement;
     expect(mainMetrics).not.toBeNull();
     const mainTexts = Array.from(mainMetrics.children).map((el) => el.textContent ?? '');
     expect(mainTexts[0]).toContain('8 事件');
     expect(/\d+(\.\d+)?s/.test(mainTexts[mainTexts.length - 1] ?? '')).toBe(true);
+
+    await act(async () => {
+      expandBtn.click();
+    });
+    expect(chevron.classList.contains('rotate-90')).toBe(true);
+
+    // 展开态主行只保留「后台任务 (2)」，隐藏单任务标题与事件/耗时（列表已在下方完整展示）。
+    expect(header.textContent).toContain('后台任务');
+    expect(header.textContent).toContain('(2)');
+    expect(header.textContent).not.toContain('npm run build');
+    expect(header.textContent).not.toContain('8 事件');
+    expect(header.querySelector('[data-rail-metrics]')).toBeNull();
 
     // 展开行：类别图标 → 类别 Chip → 标题 → 指标列（4 事件 / 耗时）；尾标为空占位但仍占 16px
     const subBtn = Array.from(host.querySelectorAll('button')).find(
@@ -222,6 +229,13 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     const subTrail = subBtn.querySelector('[data-rail-trail]') as HTMLElement;
     expect(subTrail.children.length).toBe(0);
     expect(subTrail.className).toContain('w-4');
+
+    // 再次收起：主行恢复展示当前任务标题与指标列
+    await act(async () => {
+      expandBtn.click();
+    });
+    expect(header.textContent).toContain('npm run build');
+    expect(header.querySelector('[data-rail-metrics]')).not.toBeNull();
   });
 
   it('原生台账排除有专属 rail 的 workflow / Tower，普通后台任务仍保留', async () => {
@@ -338,7 +352,6 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     expect(titleInset).toBe(36);
 
     // 打开 task-2 的详情（有 progressText），提示必须与标题首字同列（36px）。
-    // 只认展开行（主行摘要也含该标题，按 expandBtn 排除）
     const taskBtn = Array.from(host.querySelectorAll('button')).find(
       (b) => b !== expandBtn && b.textContent?.includes('npm run build'),
     );
@@ -350,5 +363,145 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     expect(hint).not.toBeNull();
     expect(spacePx(hint!.className, 'pl')).toBe(36);
     expect(spacePx(hint!.className, 'pr')).toBe(32);
+  });
+
+  it('★ 仅宿主 XAgent 写过台账（engineStructuralRevision: 0）且已剪枝时，bgPending 仍回落 counts 行条（契约 502）', async () => {
+    useChatStore.setState({
+      ui: {
+        [SID]: {
+          messages: [],
+          bgPending: { alive: 1, pending: 0 },
+          backgroundTasks: { generation: 1, structuralRevision: 2, engineStructuralRevision: 0, tasks: [] },
+        },
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(<BackgroundRailSourceProbe />);
+    });
+    expect(host.textContent).toBe('counts:0:bgPending:1:0');
+  });
+
+  it('★ 无引擎台账且宿主 XAgent 与引擎后台卡并存时合并展示两者，且不重复派生 xagent 消息卡', async () => {
+    const now = Date.now();
+    useChatStore.setState({
+      ui: {
+        [SID]: {
+          messages: [
+            {
+              kind: 'tool_call',
+              id: 'msg-xagent',
+              toolCallId: 'xagent:xa-1',
+              toolName: 'xagent',
+              toolKind: 'task',
+              title: 'XAgent duplicate',
+              status: 'in_progress',
+              createdAt: now - 3000,
+              content: { background: true, subagent: { agentType: 'Kimi' } },
+            },
+            {
+              kind: 'tool_call',
+              id: 'msg-sub',
+              toolCallId: 'call-sub-1',
+              toolName: 'invoke_subagent',
+              toolKind: 'task',
+              title: 'Native Auditor',
+              status: 'in_progress',
+              createdAt: now - 2000,
+              content: { background: true, subagent: { agentType: 'self' } },
+            },
+          ],
+          bgPending: { alive: 1, pending: 0 },
+          backgroundTasks: {
+            generation: 1,
+            structuralRevision: 1,
+            engineStructuralRevision: 0,
+            tasks: [
+              {
+                id: 'xagent:xa-1',
+                engine: 'kimi',
+                kind: 'subagent',
+                status: 'running',
+                title: 'Kimi · reviewer',
+                startedAt: now - 3000,
+                updatedAt: now,
+                cancellable: true,
+                tracking: 'live',
+                source: 'derived',
+                owner: 'host',
+              },
+            ],
+          },
+        },
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(<BackgroundRailDataProbe />);
+    });
+    expect(host.textContent).toBe('xagent:xa-1,msg-sub');
+  });
+
+  it('★ 原生台账任务仅带 link.toolCallId 时，点击展开行自动反查消息 id 并定位滚动', async () => {
+    const anchor = document.createElement('div');
+    anchor.setAttribute('data-msg-id', 'msg-sub-locate');
+    let scrolled = false;
+    anchor.scrollIntoView = () => {
+      scrolled = true;
+    };
+    document.body.appendChild(anchor);
+    try {
+      useChatStore.setState({
+        ui: {
+          [SID]: {
+            messages: [
+              {
+                kind: 'tool_call',
+                id: 'msg-sub-locate',
+                toolCallId: 'call-sub-locate',
+                toolName: 'invoke_subagent',
+                toolKind: 'task',
+                title: 'Auditor',
+                status: 'in_progress',
+                createdAt: Date.now() - 1000,
+              },
+            ],
+          },
+        },
+      } as never);
+      const dataByCallId: BackgroundRailData = {
+        tasks: [
+          {
+            ...sampleTasks[0]!,
+            id: 'subagent:call-sub-locate',
+            title: 'Auditor',
+            link: { toolCallId: 'call-sub-locate' },
+          },
+        ],
+        signature: 'sig-locate',
+        source: 'native',
+      };
+      await act(async () => {
+        root.render(<BackgroundRail sessionId={SID} data={dataByCallId} />);
+      });
+      const expandBtn = host.querySelector('button[aria-label="展开后台任务"]') as HTMLButtonElement;
+      await act(async () => {
+        expandBtn.click();
+      });
+      const subRow = Array.from(host.querySelectorAll('button')).find(
+        (b) => b !== expandBtn && b.textContent?.includes('Auditor'),
+      ) as HTMLButtonElement;
+      await act(async () => {
+        subRow.click();
+      });
+      expect(scrolled).toBe(true);
+      expect(useChatStore.getState().searchHighlight).toMatchObject({
+        sessionId: SID,
+        messageId: 'msg-sub-locate',
+      });
+    } finally {
+      useChatStore.setState({ searchHighlight: null });
+      anchor.remove();
+    }
   });
 });

@@ -11,8 +11,10 @@
     "thinking.delta",
     "tool.upsert",
     "background.status",
+    "background.task.upsert",
     "text.delta",
-    "turn.ended"
+    "turn.ended",
+    "background.task.reset"
   ],
   "events": [
     {
@@ -229,6 +231,9 @@
       "type": "background.status"
     },
     {
+      "type": "background.task.upsert"
+    },
+    {
       "text": "<text:length=106>",
       "turnId": 1,
       "type": "thinking.delta"
@@ -286,6 +291,9 @@
     {
       "status": "idle",
       "type": "session.status"
+    },
+    {
+      "type": "background.task.reset"
     },
     {
       "type": "background.status"

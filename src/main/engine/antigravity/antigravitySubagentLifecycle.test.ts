@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
-import { AntigravitySubagentLifecycle } from './antigravitySubagentLifecycle';
+import {
+  AntigravitySubagentLifecycle,
+  extractAntigravitySendMessageRecipient,
+  extractAntigravitySystemMessageTimestamp,
+  routeTranscriptWindowSteps,
+  subagentMessageDedupKey,
+  tagSubagentMessageTimestamp,
+} from './antigravitySubagentLifecycle';
 
 const child = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
 const call = (index: number): { callId: string; title: string; rawInput: Record<string, unknown> } => ({
@@ -204,7 +211,238 @@ describe('AntigravitySubagentLifecycle', () => {
     lifecycle.track({ ...call(3), callId: 'call-d2' }, []);
     expect(lifecycle.bind({ resultStepIndex: 13, rawInput: call(3).rawInput, childIds: [child(3)] })).toBeUndefined();
 
+    // interrupt() 后即使经同一会话取消/打断，历史已认领的 childId 仍不得被 bind() 劫持
+    lifecycle.track({ ...call(4), callId: 'call-i1' }, [child(4)]);
+    lifecycle.interrupt();
+    lifecycle.track({ ...call(4), callId: 'call-i2' }, []);
+    expect(lifecycle.wasChildClaimed(child(4))).toBe(true);
+    expect(lifecycle.bind({ resultStepIndex: 14, rawInput: call(4).rawInput, childIds: [child(4)] })).toBeUndefined();
+    expect(lifecycle.bind({ resultStepIndex: 15, rawInput: call(4).rawInput, childIds: [child(5)] })).toMatchObject({
+      callId: 'call-i2',
+      childIds: [child(5)],
+    });
+
     lifecycle.clear();
     expect(lifecycle.wasChildClaimed(child(1))).toBe(false);
+    expect(lifecycle.wasChildClaimed(child(4))).toBe(false);
+  });
+
+  it('reactivate 为已结算普通子代理递增波次与账本键，拒绝活跃/未知/Swarm/forget/failAll 成员', () => {
+    const lifecycle = new AntigravitySubagentLifecycle();
+    const c1 = child(10);
+    const cSwarm = child(11);
+    const cForgot = child(12);
+    const cFailed = child(13);
+
+    // Wave 1 → complete → Wave 2 → complete → Wave 3
+    lifecycle.track({ ...call(1), callId: 'call-native' }, [c1]);
+    expect(lifecycle.ledgerKeyOf(c1)).toBe(c1);
+    expect(lifecycle.callWaveOf('call-native')).toBe(1);
+    expect(lifecycle.reactivate(c1)).toBeUndefined(); // 仍在运行中，禁止重入
+
+    expect(lifecycle.complete(c1, 'round-1')).toMatchObject({ callId: 'call-native', done: true });
+    const wave2 = lifecycle.reactivate(c1);
+    expect(wave2).toMatchObject({
+      callId: 'call-native',
+      childId: c1,
+      wave: 2,
+      ledgerKey: `${c1}#wave:2`,
+    });
+    expect(lifecycle.ledgerKeyOf(c1)).toBe(`${c1}#wave:2`);
+    expect(lifecycle.callWaveOf('call-native')).toBe(2);
+    expect(lifecycle.hasChild(c1)).toBe(true);
+
+    expect(lifecycle.complete(c1, 'round-2')).toMatchObject({ callId: 'call-native', done: true, text: 'round-2' });
+    const wave3 = lifecycle.reactivate(c1);
+    expect(wave3).toMatchObject({ wave: 3, ledgerKey: `${c1}#wave:3` });
+    expect(lifecycle.complete(c1, 'round-3')).toMatchObject({ done: true, text: 'round-3' });
+
+    // 未知成员拒绝
+    expect(lifecycle.reactivate(child(99))).toBeUndefined();
+
+    // Swarm Worker 拒绝（Swarm 走自有 board/wave 协议）
+    lifecycle.track(
+      { callId: 'call-swarm', title: 'worker-a', rawInput: { action: 'add', name: 'worker-a', brief: 'work' } },
+      [cSwarm],
+    );
+    lifecycle.complete(cSwarm, 'swarm-done');
+    expect(lifecycle.reactivate(cSwarm)).toBeUndefined();
+
+    // forget 后拒绝
+    lifecycle.track({ ...call(2), callId: 'call-forgot' }, [cForgot]);
+    lifecycle.forget('call-forgot');
+    expect(lifecycle.reactivate(cForgot)).toBeUndefined();
+
+    // failAll (rememberSettled: true) 后拒绝复活
+    lifecycle.track({ ...call(3), callId: 'call-failed' }, [cFailed]);
+    lifecycle.interrupt({ rememberSettled: true });
+    expect(lifecycle.reactivate(cFailed)).toBeUndefined();
+  });
+
+  it('extractAntigravitySendMessageRecipient 精确识别已成功 send_message 并过滤未完成/失败/软错误/普通命令', () => {
+    const target = child(21);
+    // ACP completed send_message
+    expect(
+      extractAntigravitySendMessageRecipient({
+        update: {
+          status: 'completed',
+          kind: 'other',
+          title: 'Run send_message',
+          content: [{ type: 'content', content: { type: 'text', text: `Created At: 2026-11-27T01:48:00Z\nMessage sent to "${target}".` } }],
+        },
+        rawInput: { Recipient: target, Message: 'please re-audit' },
+        status: 'completed',
+        title: 'Run send_message',
+      }),
+    ).toBe(target);
+
+    // 仅 rawInput（无 content 输出）的已成功 send_message
+    expect(
+      extractAntigravitySendMessageRecipient({
+        update: { status: 'completed' },
+        rawInput: { Recipient: target, Message: 'ping' },
+        status: 'completed',
+        title: 'Send message',
+      }),
+    ).toBe(target);
+
+    // 进行中 / 失败 / 取消一律忽略
+    for (const status of ['in_progress', 'pending', 'failed', 'canceled'] as const) {
+      expect(
+        extractAntigravitySendMessageRecipient({
+          update: { status, title: 'Run send_message' },
+          rawInput: { Recipient: target, Message: 'ping' },
+          status,
+          title: 'Run send_message',
+        }),
+      ).toBeUndefined();
+    }
+
+    // 软错误文本输出（status=completed 但输出明确失败）拒绝
+    expect(
+      extractAntigravitySendMessageRecipient({
+        update: {
+          status: 'completed',
+          title: 'Run send_message',
+          content: [{ type: 'content', content: { type: 'text', text: `Error: Recipient "${target}" not found.` } }],
+        },
+        rawInput: { Recipient: target, Message: 'ping' },
+        status: 'completed',
+        title: 'Run send_message',
+      }),
+    ).toBeUndefined();
+
+    // 命令执行工具或其他显式工具绝不误匹配
+    expect(
+      extractAntigravitySendMessageRecipient({
+        update: { status: 'completed', kind: 'execute', title: 'Run send_message' },
+        rawInput: { CommandLine: 'echo send_message', Recipient: target, Message: 'ping' },
+        status: 'completed',
+        title: 'Run send_message',
+      }),
+    ).toBeUndefined();
+    expect(
+      extractAntigravitySendMessageRecipient({
+        update: { status: 'completed', kind: 'other', name: 'other_tool', title: 'Run other_tool' },
+        rawInput: { Recipient: target, Message: 'ping' },
+        status: 'completed',
+        title: 'Run other_tool',
+      }),
+    ).toBeUndefined();
+  });
+
+  it('extractAntigravitySystemMessageTimestamp 仅提取协议头时间戳，不受正文 timestamp= 污染', () => {
+    const raw =
+      '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T01:48:06Z sender=abc priority=MESSAGE_PRIORITY_HIGH content=log says timestamp=1999-01-01T00:00:00Z ok\n</SYSTEM_MESSAGE>';
+    expect(extractAntigravitySystemMessageTimestamp(raw)).toBe('2026-11-27T01:48:06Z');
+
+    const bodyOnly =
+      '<SYSTEM_MESSAGE>\n[Message] sender=abc content=timestamp=1999-01-01T00:00:00Z only in body\n</SYSTEM_MESSAGE>';
+    expect(extractAntigravitySystemMessageTimestamp(bodyOnly)).toBeUndefined();
+
+    expect(subagentMessageDedupKey('c1', 'ok', '2026-11-27T01:00:00Z')).not.toBe(
+      subagentMessageDedupKey('c1', 'ok', '2026-11-27T02:00:00Z'),
+    );
+  });
+
+  it('routeTranscriptWindowSteps 同窗多轮仅按末轮净结算并标前序已消费；尾随 send_message 触发复醒回调', () => {
+    const c1 = child(31);
+    const msg1 = tagSubagentMessageTimestamp(
+      { childId: c1, text: 'round-4-reject' },
+      `[Message] timestamp=2026-11-27T01:40:00Z sender=${c1} content=round-4-reject`,
+    )!;
+    const msg2 = tagSubagentMessageTimestamp(
+      { childId: c1, text: 'round-5-reject' },
+      `[Message] timestamp=2026-11-27T01:45:00Z sender=${c1} content=round-5-reject`,
+    )!;
+    const msg3 = tagSubagentMessageTimestamp(
+      { childId: c1, text: 'round-6-approve' },
+      `[Message] timestamp=2026-11-27T01:48:06Z sender=${c1} content=round-6-approve`,
+    )!;
+
+    const marked: string[] = [];
+    const finals: Array<{ childId: string; text: string; hasLaterPlanner: boolean; hadWakeupBefore: boolean }> = [];
+    const wakeups: Array<{ childId: string; count: number }> = [];
+
+    routeTranscriptWindowSteps(
+      [
+        { kind: 'system', stepIndex: 13, subagentMessage: msg1 },
+        { kind: 'planner', stepIndex: 123, toolCalls: [{ resultStepIndex: 124, name: 'send_message', args: { Recipient: c1, Message: 'r5' } }] },
+        { kind: 'generic', stepIndex: 124, status: 'DONE', content: `Message sent to "${c1}".` },
+        { kind: 'system', stepIndex: 127, subagentMessage: msg2 },
+        { kind: 'planner', stepIndex: 143, toolCalls: [{ resultStepIndex: 144, name: 'send_message', args: { Recipient: c1, Message: 'r6' } }] },
+        { kind: 'generic', stepIndex: 144, status: 'DONE', content: `Message sent to "${c1}".` },
+        { kind: 'system', stepIndex: 146, subagentMessage: msg3 },
+        { kind: 'planner', stepIndex: 147, content: 'all done', toolCalls: [] },
+      ],
+      {
+        onBeforeSubagentSteps: () => {},
+        onSwarmSubagentMessage: () => {},
+        onMarkSubagentMessageHandled: (m) => marked.push(m.text),
+        onMarkSubagentFailureHandled: () => {},
+        onFinalSubagentMessage: (cid, m, hasLaterPlanner, hadWakeupBefore) =>
+          finals.push({ childId: cid, text: m.text, hasLaterPlanner, hadWakeupBefore }),
+        onFinalSubagentFailure: () => {},
+        onTrailingSubagentWakeup: (cid, count) => wakeups.push({ childId: cid, count }),
+        onWorkflowPlannerCall: () => {},
+        onGenericStep: () => false,
+        onBackgroundTaskStarted: () => {},
+        onTaskCompletion: () => {},
+      },
+    );
+
+    expect(marked).toEqual(['round-4-reject', 'round-5-reject']);
+    expect(finals).toEqual([
+      { childId: c1, text: 'round-6-approve', hasLaterPlanner: true, hadWakeupBefore: true },
+    ]);
+    expect(wakeups).toEqual([]);
+
+    // 尾随 send_message 场景：前序 msg1 标已消费，触发 onTrailingSubagentWakeup
+    marked.length = 0;
+    finals.length = 0;
+    routeTranscriptWindowSteps(
+      [
+        { kind: 'system', stepIndex: 13, subagentMessage: msg1 },
+        { kind: 'planner', stepIndex: 20, toolCalls: [{ resultStepIndex: 21, name: 'send_message', args: { Recipient: c1, Message: 'wake' } }] },
+        { kind: 'generic', stepIndex: 21, status: 'DONE', content: `Message sent to "${c1}".` },
+      ],
+      {
+        onBeforeSubagentSteps: () => {},
+        onSwarmSubagentMessage: () => {},
+        onMarkSubagentMessageHandled: (m) => marked.push(m.text),
+        onMarkSubagentFailureHandled: () => {},
+        onFinalSubagentMessage: (cid, m, hasLaterPlanner, hadWakeupBefore) =>
+          finals.push({ childId: cid, text: m.text, hasLaterPlanner, hadWakeupBefore }),
+        onFinalSubagentFailure: () => {},
+        onTrailingSubagentWakeup: (cid, count) => wakeups.push({ childId: cid, count }),
+        onWorkflowPlannerCall: () => {},
+        onGenericStep: () => false,
+        onBackgroundTaskStarted: () => {},
+        onTaskCompletion: () => {},
+      },
+    );
+    expect(marked).toEqual(['round-4-reject']);
+    expect(finals).toEqual([]);
+    expect(wakeups).toEqual([{ childId: c1, count: 1 }]);
   });
 });

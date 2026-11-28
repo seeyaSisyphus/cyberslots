@@ -20,6 +20,7 @@ export type HostControlCommand =
   | 'compact'
   | 'archive'
   | 'worktreeOp'
+  | 'worktreePlanBranch'
   | 'close';
 
 export type HostControlRejectReason =
@@ -108,11 +109,15 @@ export function evaluateHostControlCommand(
     return { allowed: true };
   }
 
-  // command === 'worktreeOp'
+  // command === 'worktreeOp' | 'worktreePlanBranch'
   if (state.compacting) return { allowed: false, reason: 'compacting' };
   if (state.worktreeBusy) return { allowed: false, reason: 'worktree-busy' };
   if (state.dispatching) return { allowed: false, reason: 'dispatching' };
-  if (state.status === 'running' || state.status === 'starting' || state.status === 'awaiting') {
+  if (
+    state.status === 'running' ||
+    state.status === 'starting' ||
+    (command === 'worktreeOp' && state.status === 'awaiting')
+  ) {
     return { allowed: false, reason: 'status-busy' };
   }
   return { allowed: true };

@@ -10,7 +10,7 @@
  *  ③ 已完成卡（整段折成 `Worked for` 一行）展开后同样窗口化 —— 终态卡是长任务卡的
  *     常态入口，只窗口化顶层条目对它无效；单个工具组内（一组 read/search 会全并进
  *     一组）同理；
- *  ④ 超大正文块默认收起、点开才逐字进 DOM —— 旧实现一上来就平铺全文，必红。
+ *  ④ 长正文直接全文渲染，不再出现「展开长正文」折叠钮。
  *
  * 计数锚点：TailWindowed 给每个进 DOM 的条目套一层 `data-tx-item`（`contents`
  * 包裹，版式上等于不存在）。
@@ -19,8 +19,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 
-import { SubagentTranscript, SubagentTranscriptBody, TRANSCRIPT_ITEM_WINDOW, TRANSCRIPT_LONG_BODY_CHARS } from './SubagentTranscript';
-import { isLongSubagentBody, SUBAGENT_LONG_BODY_CHARS, SUBAGENT_TRANSCRIPT_WINDOW } from '@shared/subagentTranscript';
+import { SubagentTranscript, SubagentTranscriptBody, TRANSCRIPT_ITEM_WINDOW } from './SubagentTranscript';
+import { SUBAGENT_TRANSCRIPT_WINDOW } from '@shared/subagentTranscript';
 import type { SubagentTranscriptEntry } from '@shared/types';
 
 const W = TRANSCRIPT_ITEM_WINDOW;
@@ -116,14 +116,6 @@ async function clickText(host: HTMLElement, text: string): Promise<void> {
   expect(btn, `找不到按钮：${text}`).toBeTruthy();
   await act(async () => {
     btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-  });
-}
-
-/** Collapsible 收起是「先播完动效再卸载子内容」（MOTION_PANE + 40ms 兜底）——
- *  断「收起来了」必须等这一拍落地，否则看到的还是收起前一帧。 */
-async function settleCollapse(): Promise<void> {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 400));
   });
 }
 
@@ -302,50 +294,32 @@ describe('桌面端子代理过程流条目层懒渲染（尾部窗口）', () =
   });
 });
 
-describe('桌面端子代理过程流超大正文块', () => {
-  it('超阈值正文默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
-    const text = `LONG_HEAD_${'x'.repeat(TRANSCRIPT_LONG_BODY_CHARS + 20)}_LONG_TAIL`;
+describe('桌面端子代理过程流长正文直接平铺', () => {
+  it('长正文直接逐字全文进 DOM，不再出现「展开长正文」折叠钮', async () => {
+    const text = `LONG_HEAD_${'x'.repeat(18_000)}_LONG_TAIL`;
     const host = await renderBody([{ seq: 1, kind: 'text', text, ts: 1 }]);
     expect(domItems(host).length).toBe(1);
-    expect(host.textContent).not.toContain('LONG_HEAD_'); // 收起：正文一个字都没进 DOM
-    expect(host.textContent).toContain(String(text.length)); // 按钮上给出体量
-
-    await clickText(host, '展开长正文');
     const shown = host.textContent ?? '';
     expect(shown).toContain('LONG_HEAD_');
     expect(shown).toContain('_LONG_TAIL');
-    expect(shown).toContain('x'.repeat(TRANSCRIPT_LONG_BODY_CHARS + 20)); // 全文逐字可见（无省略）
-    expect(buttonWith(host, '折叠长正文')).toBeTruthy(); // 可再次收起
-
-    await clickText(host, '折叠长正文');
-    await settleCollapse();
-    expect(host.textContent).not.toContain('LONG_HEAD_');
-  });
-
-  it('阈值以内的正文照旧直接渲染（不引入无谓的一次点击）', async () => {
-    const text = 'x'.repeat(TRANSCRIPT_LONG_BODY_CHARS);
-    const host = await renderBody([{ seq: 1, kind: 'text', text, ts: 1 }]);
-    expect(host.textContent).toContain('x'.repeat(TRANSCRIPT_LONG_BODY_CHARS));
+    expect(shown).toContain('x'.repeat(18_000));
     expect(buttonWith(host, '展开长正文')).toBeUndefined();
+    expect(buttonWith(host, '折叠长正文')).toBeUndefined();
   });
 
-  it('流式增长跨过阈值时不从眼前收起：已平铺的实例保持展开（旧实现跨过即折叠 → 红）', async () => {
+  it('流式增长到超长正文时持续保持全文可见、不出现折叠按钮', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
     roots.push(root);
     await renderIncremental(host, root, [{ seq: 1, kind: 'text', text: 'SHORT_START', ts: 1 }]);
-    expect(host.textContent).toContain('SHORT_START'); // 首帧是短正文：直接平铺
+    expect(host.textContent).toContain('SHORT_START');
 
-    // 同一条正文随 delta 长大、跨过阈值（阈值以内 → 超阈值）
-    await renderIncremental(host, root, [{ seq: 1, kind: 'text', text: `SHORT_START${'x'.repeat(SUBAGENT_LONG_BODY_CHARS + 10)}`, ts: 1 }]);
-    expect(host.textContent).toContain('SHORT_START'); // 仍在屏上，没被折叠掉
-    expect(buttonWith(host, '展开长正文')).toBeUndefined(); // 也没有出现「突然收起」的按钮
-
-    // 但用户主动点「折叠」必须真的收起（不能因为钉住逻辑点了没反应）
-    await clickText(host, '折叠长正文');
-    await settleCollapse();
-    expect(host.textContent).not.toContain('SHORT_START');
+    await renderIncremental(host, root, [{ seq: 1, kind: 'text', text: `SHORT_START${'x'.repeat(18_000)}_END`, ts: 1 }]);
+    expect(host.textContent).toContain('SHORT_START');
+    expect(host.textContent).toContain('_END');
+    expect(buttonWith(host, '展开长正文')).toBeUndefined();
+    expect(buttonWith(host, '折叠长正文')).toBeUndefined();
   });
 });
 
@@ -369,54 +343,38 @@ describe('桌面端：追加新条目不右移窗口', () => {
   });
 });
 
-describe('桌面端子代理卡：任务书气泡 / 结果摘要的超大正文', () => {
-  const BRIEF = `BRIEF_HEAD_${'x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_BRIEF_TAIL`;
-  const RESULT = `RESULT_HEAD_${'y'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_RESULT_TAIL`;
+describe('桌面端子代理卡：任务书气泡 / 结果摘要的长正文', () => {
+  const BRIEF = `BRIEF_HEAD_${'x'.repeat(10_000)}_BRIEF_TAIL`;
+  const RESULT = `RESULT_HEAD_${'y'.repeat(10_000)}_RESULT_TAIL`;
 
-  it('任务书超阈值 → 用户气泡：纯文本 + CSS 限高，全文在 DOM，无「展开长正文」钮', async () => {
+  it('长任务书 → 用户气泡：纯文本 + CSS 限高，全文在 DOM，无「展开长正文」钮', async () => {
     const host = await renderCard({ taskPrompt: BRIEF });
     const bubble = host.querySelector('[data-msg-id="st-prompt"]');
     expect(bubble, '任务书气泡不在 DOM 里').toBeTruthy();
     // 纯文本气泡：全文在 DOM（限高是 CSS 视觉裁剪，不是折叠卸载）。
     expect(bubble!.textContent).toContain('BRIEF_HEAD_');
     expect(bubble!.textContent).toContain('_BRIEF_TAIL');
-    expect(bubble!.textContent).toContain('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50));
-    // 不再走 SubagentSection 的「展开长正文」折叠钮。
+    expect(bubble!.textContent).toContain('x'.repeat(10_000));
     expect(buttonWith(host, '展开长正文')).toBeUndefined();
     // 任务书本身不是 markdown 段（过程流正文的 `.md-body` 不受影响，只看气泡内部）。
     expect(bubble!.querySelector('.md-body')).toBeNull();
     expect(bubble!.querySelector('.file-chip')).toBeNull();
   });
 
-  it('结果摘要超阈值默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
+  it('长结果摘要直接全文渲染，不再出现「展开长正文」折叠钮', async () => {
     const host = await renderCard({ summary: RESULT });
     expect(host.textContent).toContain('结果摘要');
-    expect(host.textContent).not.toContain('RESULT_HEAD_');
-    expect(host.textContent).toContain(String(RESULT.length));
-
-    await clickText(host, '展开长正文');
     const shown = host.textContent ?? '';
     expect(shown).toContain('RESULT_HEAD_');
     expect(shown).toContain('_RESULT_TAIL');
-    expect(shown).toContain('y'.repeat(SUBAGENT_LONG_BODY_CHARS + 50));
-  });
-
-  it('阈值以内的任务书 / 结果摘要照旧直接渲染（不引入无谓的一次点击）', async () => {
-    const brief = 'x'.repeat(SUBAGENT_LONG_BODY_CHARS);
-    const host = await renderCard({ taskPrompt: brief, summary: '结论' });
-    expect(host.textContent).toContain(brief);
-    expect(host.textContent).toContain('结论');
+    expect(shown).toContain('y'.repeat(10_000));
     expect(buttonWith(host, '展开长正文')).toBeUndefined();
   });
 });
 
-describe('桌面端：窗口步长 / 长正文阈值与共享件同源', () => {
-  it('两个常量就是 @shared/subagentTranscript 的真源（端内不留同值第二份）', () => {
+describe('桌面端：窗口步长与共享件同源', () => {
+  it('窗口常量就是 @shared/subagentTranscript 的真源（端内不留同值第二份）', () => {
     expect(TRANSCRIPT_ITEM_WINDOW).toBe(SUBAGENT_TRANSCRIPT_WINDOW);
-    expect(TRANSCRIPT_LONG_BODY_CHARS).toBe(SUBAGENT_LONG_BODY_CHARS);
-    // 判定口径同源：恰好等于阈值不算长（既有断言依赖这一点）。
-    expect(isLongSubagentBody('x'.repeat(SUBAGENT_LONG_BODY_CHARS))).toBe(false);
-    expect(isLongSubagentBody('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 1))).toBe(true);
   });
 });
 

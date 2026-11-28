@@ -91,6 +91,7 @@ export class BackgroundTaskRegistry {
   private readonly generation = nextRegistryGeneration++;
   private revision = 0;
   private structuralRevision = 0;
+  private engineStructuralRevision = 0;
   private progressTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
@@ -108,6 +109,7 @@ export class BackgroundTaskRegistry {
       this.tasks.set(task.id, { ...cloneTask(task), updatedAt: this.now() });
       this.revision += 1;
       this.structuralRevision += 1;
+      if (task.owner !== 'host') this.engineStructuralRevision += 1;
       this.emitNow();
       return;
     }
@@ -122,6 +124,7 @@ export class BackgroundTaskRegistry {
     this.revision += 1;
     if (statusChanged) {
       this.structuralRevision += 1;
+      if (existing.owner !== 'host') this.engineStructuralRevision += 1;
       this.emitNow();
     } else {
       this.scheduleProgressEmit();
@@ -143,6 +146,7 @@ export class BackgroundTaskRegistry {
     else if (outcome.status === 'timed_out') task.timedOut = true;
     this.revision += 1;
     this.structuralRevision += 1;
+    if (task.owner !== 'host') this.engineStructuralRevision += 1;
     this.emitNow();
   }
 
@@ -162,6 +166,7 @@ export class BackgroundTaskRegistry {
     if (!changed) return;
     this.revision += 1;
     this.structuralRevision += 1;
+    this.engineStructuralRevision += 1;
     this.emitNow();
   }
 
@@ -176,19 +181,28 @@ export class BackgroundTaskRegistry {
   /** 清空台账（会话重置 / 引擎重启）。keepHost=true 时仅清引擎任务、保留 host 任务。 */
   reset(opts?: { keepHost?: boolean }): void {
     if (this.disposed) return;
+    let removedEngine = false;
     if (opts?.keepHost) {
       let removed = false;
       for (const [id, task] of this.tasks) {
         if (task.owner === 'host') continue;
         this.tasks.delete(id);
         removed = true;
+        removedEngine = true;
       }
       if (!removed) return;
     } else {
+      for (const task of this.tasks.values()) {
+        if (task.owner !== 'host') {
+          removedEngine = true;
+          break;
+        }
+      }
       this.tasks.clear();
     }
     this.revision += 1;
     this.structuralRevision += 1;
+    if (removedEngine) this.engineStructuralRevision += 1;
     this.emitNow();
   }
 
@@ -232,6 +246,7 @@ export class BackgroundTaskRegistry {
       sessionId: this.sessionId,
       revision: this.revision,
       structuralRevision: this.structuralRevision,
+      engineStructuralRevision: this.engineStructuralRevision,
       generation: this.generation,
       tasks,
       activeCount: tasks.filter((task) => isActiveBackgroundTask(task)).length,

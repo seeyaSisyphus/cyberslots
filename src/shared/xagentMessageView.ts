@@ -36,6 +36,46 @@ function indentContinuation(text: string): string {
   return text.includes('\n') ? text.replace(/\n/g, '\n  ') : text;
 }
 
+function formatTaskLiveProgress(
+  raw: unknown,
+  asRecord: XAgentMessageViewHelpers['asRecord'],
+  trimmedString: XAgentMessageViewHelpers['trimmedString'],
+): string | undefined {
+  const lp = asRecord(raw);
+  if (!lp) return undefined;
+  const phase = trimmedString(lp.phase);
+  if (!phase) return undefined;
+  const parts = [phase];
+  if (typeof lp.toolCallCount === 'number' && Number.isFinite(lp.toolCallCount) && lp.toolCallCount > 0) {
+    parts.push(`${Math.trunc(lp.toolCallCount)} tools`);
+  }
+  if (typeof lp.outputChars === 'number' && Number.isFinite(lp.outputChars) && lp.outputChars > 0) {
+    parts.push(`${Math.trunc(lp.outputChars)} chars`);
+  } else if (typeof lp.thinkingChars === 'number' && Number.isFinite(lp.thinkingChars) && lp.thinkingChars > 0) {
+    parts.push(`${Math.trunc(lp.thinkingChars)} think`);
+  }
+  if (typeof lp.idleMs === 'number' && Number.isFinite(lp.idleMs) && lp.idleMs >= 0) {
+    parts.push(`${Math.max(0, Math.round(lp.idleMs / 1000))}s idle`);
+  }
+  return parts.join(' · ');
+}
+
+function formatTaskListSuffix(
+  taskRec: Record<string, unknown>,
+  asRecord: XAgentMessageViewHelpers['asRecord'],
+  trimmedString: XAgentMessageViewHelpers['trimmedString'],
+): string {
+  const summary = trimmedString(taskRec.resultSummary);
+  const err = trimmedString(taskRec.error);
+  if (err && summary) {
+    return ` — Error: ${indentContinuation(err)}\n  Partial output: ${indentContinuation(summary)}`;
+  }
+  const lpText = formatTaskLiveProgress(taskRec.liveProgress, asRecord, trimmedString);
+  const single = summary ?? err;
+  const parts = [lpText, single ? indentContinuation(single) : undefined].filter(Boolean);
+  return parts.length > 0 ? ` — ${parts.join(' | ')}` : '';
+}
+
 /** 格式化 XAgent 7 工具调用结果为 `{ verb, object?, detail? }`；非 XAgent 工具返回 `undefined`。 */
 export function formatXAgentMessageView(
   toolName: string | undefined,
@@ -80,10 +120,8 @@ export function formatXAgentMessageView(
       const tid = trimmedString(taskRec.taskId) ?? 'task';
       const who = [trimmedString(taskRec.role), trimmedString(taskRec.engine)].filter(Boolean).join(' · ');
       const st = trimmedString(taskRec.status) ?? '';
-      const msgText = trimmedString(taskRec.resultSummary) ?? trimmedString(taskRec.error);
-      lines.push(
-        `- ${tid}${who ? ` (${who})` : ''}${st ? `: ${st}` : ''}${msgText ? ` — ${indentContinuation(msgText)}` : ''}`,
-      );
+      const suffix = formatTaskListSuffix(taskRec, asRecord, trimmedString);
+      lines.push(`- ${tid}${who ? ` (${who})` : ''}${st ? `: ${st}` : ''}${suffix}`);
     }
   }
 
@@ -91,6 +129,8 @@ export function formatXAgentMessageView(
     const val = trimmedString(src[key]) ?? trimmedString(rec[key]);
     if (val) lines.push(`${key}: ${val}`);
   }
+  const liveProgressText = formatTaskLiveProgress(src.liveProgress, asRecord, trimmedString);
+  if (liveProgressText) lines.push(`liveProgress: ${liveProgressText}`);
   const summary = singleTask ? trimmedString(singleTask.resultSummary) : trimmedString(rec.resultSummary);
   if (summary) {
     lines.push(summary.includes('\n') ? `resultSummary:\n  ${indentContinuation(summary)}` : `resultSummary: ${summary}`);

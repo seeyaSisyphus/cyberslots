@@ -62,8 +62,26 @@ export function createXAgentSessionPort(
       attachments?: string[],
       effort?: string,
       origin: 'auto' | 'user' = 'auto',
+      ack?: 'dispatch',
+      onPostAckError?: (info: { reason: string; turnStarted: boolean }) => void,
     ) {
-      return sessions.prompt(sessionId, text, attachments, effort, undefined, origin);
+      return sessions.prompt(
+        sessionId,
+        text,
+        attachments,
+        effort,
+        undefined,
+        origin,
+        undefined,
+        ack,
+        false,
+        undefined,
+        undefined,
+        onPostAckError,
+      );
+    },
+    isDispatching(sessionId: string): boolean {
+      return sessions.isDispatching(sessionId);
     },
     steer(sessionId: string, text: string, attachments?: string[]): Promise<boolean> {
       return sessions.steer(sessionId, text, attachments);

@@ -97,6 +97,8 @@ export class CodexSubagents {
   private readonly subagentMetaDone = new Set<string>();
   private subagentMetaCursor = '';
   private readonly subagentMetaPending = new Set<string>();
+  private readonly closedWavesByThread = new Map<string, number>();
+  private readonly priorStatsTokensByThread = new Map<string, number>();
 
   constructor(
     private readonly host: CodexSubagentsHost,
@@ -123,8 +125,17 @@ export class CodexSubagents {
         if (frame.kind !== 'tool.upsert') return;
         if (frame.status === 'in_progress') return;
         const missingTaskPrompt = this.pendingMissingTaskPromptIds.delete(frame.toolCallId);
+        const settledSub = frame.content?.subagent;
+        const subagentMeta =
+          settledSub && (settledSub.stats !== undefined || settledSub.wave !== undefined)
+            ? {
+                ...(settledSub.stats !== undefined ? { stats: settledSub.stats } : {}),
+                ...(settledSub.wave !== undefined ? { wave: settledSub.wave } : {}),
+              }
+            : undefined;
         const content = buildToolContent({
           ...(frame.content?.text !== undefined ? { text: frame.content.text } : {}),
+          ...(subagentMeta !== undefined ? { subagent: subagentMeta } : {}),
           ...(missingTaskPrompt ? { taskPromptMissing: true } : {}),
         });
         this.host.toolCards.emitSettle(
@@ -457,6 +468,7 @@ export class CodexSubagents {
       }),
     };
     this.subagentCards.set(thread, card);
+    const wave = (this.closedWavesByThread.get(thread) ?? 0) + 1;
     log.debug('engine.codex', 'subagent card opened', { threadId: thread });
     this.cardKernel.submit({
       kind: 'subagent.signal',
@@ -467,10 +479,18 @@ export class CodexSubagents {
       title: L('子代理', 'Subagent'),
       toolName: 'subagent',
       isBackground: true,
+      ...(wave > 1 ? { wave } : {}),
       ...(taskPrompt ? { taskPrompt: taskPrompt.taskPrompt, taskPromptTruncated: taskPrompt.taskPromptTruncated } : {}),
       ...(meta?.model ? { model: meta.model, modelSource: meta.modelSource ?? 'engine' } : {}),
       emitFrame: false,
     });
+    const openSubagent =
+      meta?.model || wave > 1
+        ? {
+            ...(meta?.model ? { model: meta.model, modelSource: meta.modelSource ?? 'engine' } : {}),
+            ...(wave > 1 ? { wave } : {}),
+          }
+        : undefined;
     this.host.emitTaskCardOpen({
       turnId,
       toolCallId: card.toolCallId,
@@ -479,7 +499,7 @@ export class CodexSubagents {
         background: true,
         taskPrompt: taskPrompt?.taskPrompt,
         taskPromptTruncated: taskPrompt?.taskPromptTruncated,
-        ...(meta?.model ? { subagent: { model: meta.model, modelSource: meta.modelSource ?? 'engine' } } : {}),
+        ...(openSubagent ? { subagent: openSubagent } : {}),
       }),
     });
     return card;
@@ -705,8 +725,10 @@ export class CodexSubagents {
     if (!card) return;
     card.stream.close();
     const ownerTurn = card.localTurnId;
+    let turnTokens: number | undefined;
     if (card.usageAccum || card.apiCalls) {
       const nb = card.usageAccum ? normalizeBreakdown(card.usageAccum) : undefined;
+      if (nb) turnTokens = nb.inputTokens + nb.outputTokens;
       const calls = card.apiCalls ?? 0;
       if (this.settledTurns.has(ownerTurn)) {
         this.backgroundUsage.addBackground(nb, { calls, ...(card.model ? { model: card.model } : {}) });
@@ -724,6 +746,11 @@ export class CodexSubagents {
         });
       }
     }
+    const prevTokens = this.priorStatsTokensByThread.get(thread);
+    const totalTokens = turnTokens !== undefined ? (prevTokens ?? 0) + turnTokens : prevTokens;
+    if (totalTokens !== undefined) this.priorStatsTokensByThread.set(thread, totalTokens);
+    const closedWave = (this.closedWavesByThread.get(thread) ?? 0) + 1;
+    this.closedWavesByThread.set(thread, closedWave);
     this.subagentCards.delete(thread);
     log.debug('engine.codex', 'subagent card closed', { threadId: thread, status });
     const summary = card.textBuf.trim();
@@ -737,6 +764,8 @@ export class CodexSubagents {
       turnId: ownerTurn,
       status: status === 'completed' || status === 'failed' || status === 'canceled' ? status : 'completed',
       summary: summary ? summary : undefined,
+      ...(closedWave > 1 ? { wave: closedWave } : {}),
+      ...(totalTokens !== undefined ? { stats: { totalTokens } } : {}),
       immediate: true,
     });
   }

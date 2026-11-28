@@ -6,7 +6,7 @@ import { useI18nStore } from '../i18n';
 import { SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
 import { MessageBubble } from './MessageBubble';
 import { TAIL_WINDOW_STEP } from './TailWindow';
-import { isLongSubagentBody, SUBAGENT_LONG_BODY_CHARS, SUBAGENT_TRANSCRIPT_WINDOW } from '@shared/subagentTranscript';
+import { SUBAGENT_TRANSCRIPT_WINDOW } from '@shared/subagentTranscript';
 import type { RemoteMessage, RemoteTranscriptEntry } from '../rpc/protocol';
 
 let host: HTMLDivElement;
@@ -291,61 +291,48 @@ describe('子代理转录懒渲染窗口', () => {
   });
 });
 
-describe('手机端子代理长正文折叠（阈值与桌面同源）', () => {
-  /** 折叠行的展开钮：按**体量数字**定位（不依赖语言 —— 测试环境 locale 随 navigator）。 */
+describe('手机端子代理长正文直接平铺与窗口步长同源', () => {
   const longToggle = (scope: ParentNode, chars: number): HTMLButtonElement | undefined =>
     [...scope.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes(String(chars)));
 
-  it('窗口步长与长正文阈值就是 @shared/subagentTranscript 的常量（端内不留同值第二份）', () => {
+  it('窗口步长就是 @shared/subagentTranscript 的常量（端内不留同值第二份）', () => {
     expect(TAIL_WINDOW_STEP).toBe(SUBAGENT_TRANSCRIPT_WINDOW);
-    // 判定口径同源：恰好等于阈值不算长。
-    expect(isLongSubagentBody('x'.repeat(SUBAGENT_LONG_BODY_CHARS))).toBe(false);
-    expect(isLongSubagentBody('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 1))).toBe(true);
   });
 
-  it('过程流正文超阈值默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
-    const big = `BODY_HEAD_${'x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_BODY_TAIL`;
+  it('过程流长正文直接全文渲染，不再出现「展开长正文」折叠钮', async () => {
+    const big = `BODY_HEAD_${'x'.repeat(10_000)}_BODY_TAIL`;
     await act(async () => {
       root.render(<SubagentTranscript entries={[{ seq: 1, kind: 'text', text: big, ts: 1 } as RemoteTranscriptEntry]} closed={false} taskId="long-body" />);
     });
-    expect(host.textContent).not.toContain('BODY_HEAD_'); // 收起：正文一个字都没进 DOM
-    const btn = longToggle(host, big.length);
-    expect(btn, '找不到展开钮').toBeTruthy();
-
-    await clickEl(btn!);
     const shown = host.textContent ?? '';
     expect(shown).toContain('BODY_HEAD_');
     expect(shown).toContain('_BODY_TAIL');
-    expect(shown).toContain('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)); // 全文逐字可见（无省略）
+    expect(shown).toContain('x'.repeat(10_000));
+    expect(longToggle(host, big.length)).toBeUndefined();
   });
 
-  it('结果摘要超阈值默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
-    const big = `SUM_HEAD_${'y'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_SUM_TAIL`;
+  it('长结果摘要直接全文渲染，不再出现「展开长正文」折叠钮', async () => {
+    const big = `SUM_HEAD_${'y'.repeat(10_000)}_SUM_TAIL`;
     await act(async () => {
       root.render(
         <SubagentTranscript entries={[{ seq: 1, kind: 'text', text: '过程正文', ts: 1 } as RemoteTranscriptEntry]} closed={false} taskId="sum" summary={big} />,
       );
     });
-    expect(host.textContent).not.toContain('SUM_HEAD_');
-    const btn = longToggle(host, big.length);
-    expect(btn, '找不到展开钮').toBeTruthy();
-
-    await clickEl(btn!);
     const shown = host.textContent ?? '';
     expect(shown).toContain('SUM_HEAD_');
     expect(shown).toContain('_SUM_TAIL');
-    expect(shown).toContain('y'.repeat(SUBAGENT_LONG_BODY_CHARS + 50));
+    expect(shown).toContain('y'.repeat(10_000));
+    expect(longToggle(host, big.length)).toBeUndefined();
   });
 
-  it('主对话气泡不受影响：foldLongBody 缺省关闭，长回答照旧全文平铺', async () => {
-    // 子代理转录才传 foldLongBody；主对话正文是用户要连读的回答，不因为长就加一次点击。
-    const big = `ANSWER_HEAD_${'z'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_ANSWER_TAIL`;
+  it('主对话气泡长回答照旧全文平铺', async () => {
+    const big = `ANSWER_HEAD_${'z'.repeat(10_000)}_ANSWER_TAIL`;
     const msg = { kind: 'text', id: 'a1', turnId: 1, text: big, streaming: false, createdAt: 1 } as RemoteMessage;
     await act(async () => {
       root.render(<MessageBubble msg={msg} />);
     });
     expect(host.textContent).toContain('ANSWER_HEAD_');
-    expect(host.textContent).toContain('z'.repeat(SUBAGENT_LONG_BODY_CHARS + 50));
+    expect(host.textContent).toContain('z'.repeat(10_000));
   });
 
   it('★ 回执 + 任务书在场 → 回执行不呈现（此前该接线无锚点，摘掉门控全绿 → 红）', async () => {
@@ -605,8 +592,8 @@ describe('手机端子代理转录活动组收拢（与桌面 TranscriptPane 同
 });
 
 describe('手机端结果摘要对齐与全引擎信封去重', () => {
-  it('大抽屉（SubagentTranscriptSheet）内结果摘要走 bare：无多余 px-3 / bg-bg-canvas/40 嵌套盒，分隔线铺满内容区', async () => {
-    const long = `SUM_ALIGN_HEAD_${'a'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_SUM_ALIGN_TAIL`;
+  it('大抽屉（SubagentTranscriptSheet）内结果摘要走 bare：无多余 px-3 / bg-bg-canvas/40 嵌套盒，长正文直接平铺且带左缘强调条', async () => {
+    const long = `SUM_ALIGN_HEAD_${'a'.repeat(10_000)}_SUM_ALIGN_TAIL`;
     await act(async () => {
       root.render(
         <SubagentTranscriptSheet
@@ -625,19 +612,16 @@ describe('手机端结果摘要对齐与全引擎信封去重', () => {
     // bare 下不再叠一层 px-3 / bg-bg-canvas/40 导致缩进错位
     expect(scrollPane!.querySelector('.bg-bg-canvas\\/40.px-3')).toBeNull();
 
-    // 收起态「展开长正文」按钮不得被包进 ml-[6px] border-l-2 pl-3.5，避免与上方同轴错开 22px
+    // 不再出现「展开长正文」折叠钮，正文直接落入左缘强调条与 scroll-quiet 容器
     const summaryExpandBtn = [...scrollPane!.querySelectorAll('button')].find((b) =>
       (b.textContent ?? '').includes(String(long.length)),
     );
-    expect(summaryExpandBtn, '找不到结果摘要的展开长正文按钮').toBeTruthy();
-    expect(summaryExpandBtn!.closest('.border-l-2')).toBeNull();
-
-    // 展开后正文容器带左缘强调条与 scroll-quiet
-    await clickEl(summaryExpandBtn!);
+    expect(summaryExpandBtn, '不应再出现结果摘要的展开长正文按钮').toBeUndefined();
     const bodyRail = scrollPane!.querySelector('.ml-\\[6px\\].border-l-2.pl-3\\.5') as HTMLElement | null;
-    expect(bodyRail, '展开后正文容器应带左缘强调条').toBeTruthy();
+    expect(bodyRail, '正文容器应直接带左缘强调条').toBeTruthy();
     expect(bodyRail!.className).toContain('scroll-quiet');
     expect(bodyRail!.textContent).toContain('SUM_ALIGN_HEAD_');
+    expect(bodyRail!.textContent).toContain('_SUM_ALIGN_TAIL');
   });
 
   it('大抽屉内 Kimi 信封包裹的同文长摘要自动去重隐藏；Claude <usage> 随 statsPresent 分流', async () => {
@@ -695,6 +679,33 @@ describe('手机端结果摘要对齐与全引擎信封去重', () => {
         />,
       );
     });
+    expect(document.body.textContent).not.toContain('结果摘要');
+  });
+
+  it('原卡多波次续跑（大抽屉）：正确渲染 Wave 1 汇报与 Wave 2 user 追问气泡且进行中不显结果摘要', async () => {
+    await act(async () => {
+      root.render(
+        <SubagentTranscriptSheet
+          open={true}
+          title="Backend & Concurrency Auditor"
+          onClose={() => {}}
+          taskPrompt="Wave 1 任务"
+          entries={[
+            { seq: 1, kind: 'tool_call', toolCallId: 'c1', toolName: 'read_file', toolKind: 'read', text: 'a.ts', ts: 1 } as RemoteTranscriptEntry,
+            { seq: 2, kind: 'tool_result', toolCallId: 'c1', ok: true, output: 'ok', ts: 2 } as RemoteTranscriptEntry,
+            { seq: 3, kind: 'text', text: 'Wave 1 完整报告内容', ts: 3 } as RemoteTranscriptEntry,
+            { seq: 4, kind: 'user', text: 'Wave 2 追问内容', ts: 4 } as RemoteTranscriptEntry,
+            { seq: 5, kind: 'tool_call', toolCallId: 'c2', toolName: 'grep_search', toolKind: 'search', text: 'needle', ts: 5 } as RemoteTranscriptEntry,
+          ]}
+          closed={false}
+          summary={undefined}
+          taskId="sheet-multiwave"
+        />,
+      );
+    });
+    expect(document.body.textContent).toContain('Wave 1 任务');
+    expect(document.body.textContent).toContain('Wave 1 完整报告内容');
+    expect(document.body.textContent).toContain('Wave 2 追问内容');
     expect(document.body.textContent).not.toContain('结果摘要');
   });
 });

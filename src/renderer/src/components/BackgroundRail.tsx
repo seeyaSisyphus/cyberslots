@@ -16,6 +16,7 @@ import { Activity, Bot, Radar, TerminalSquare } from 'lucide-react';
 import { fmtCost, fmtDurationShort, fmtTokens } from '@shared/format';
 import {
   backgroundTaskSignature,
+  hasEngineBackgroundTaskLedger,
   isTerminalBackgroundTaskStatus,
   visibleBackgroundTasks,
   type BackgroundTaskKind,
@@ -46,6 +47,7 @@ import {
 
 const NO_MESSAGES: UnifiedMessage[] = [];
 const EMPTY_TASKS: BackgroundTaskView[] = [];
+let bgLocateNonce = 0;
 
 export interface BackgroundRailData {
   tasks: BackgroundTaskView[];
@@ -114,9 +116,9 @@ function selectBackgroundStableMessages(
 
 export function useBackgroundRailData(sessionId: string): BackgroundRailData | null {
   const snapshot = useChatStore((s) => s.ui[sessionId]?.backgroundTasks);
-  const hasNativeLedger = snapshot !== undefined && snapshot.structuralRevision > 0;
+  const hasEngineLedger = hasEngineBackgroundTaskLedger(snapshot);
   const messages = useChatStore((s) =>
-    selectBackgroundStableMessages(s.ui[sessionId]?.messages, hasNativeLedger, sessionId),
+    selectBackgroundStableMessages(s.ui[sessionId]?.messages, hasEngineLedger, sessionId),
   );
   const bgPending = useChatStore((s) => s.ui[sessionId]?.bgPending);
   const dismissed = useChatStore((s) => s.ui[sessionId]?.backgroundRailDismissed);
@@ -133,38 +135,40 @@ export function useBackgroundRailData(sessionId: string): BackgroundRailData | n
     const at = Date.now();
     const nativeAll = (snapshot?.tasks ?? EMPTY_TASKS).filter(isGenericBackgroundTask);
     const native = visibleBackgroundTasks(nativeAll, at);
-    const countsState = resolveBackgroundCountsState({
-      counts: bgPending,
-      hasTaskLedger: snapshot !== undefined && snapshot.structuralRevision > 0,
-      visibleItemCount: native.length,
-    });
-    if (native.length > 0) {
-      return { tasks: native, signature: backgroundTaskSignature(nativeAll), source: 'native' };
+    // 引擎本身已启用任务级台账（engineStructuralRevision > 0）→ 以原生为准：可见列表为空就是
+    // 「没有通用后台任务」，绝不回落消息派生（防已 lost 任务复活），也不再出 counts-only 死行
+    // （台账里的任务可能全被专属 rail 过滤，2026-11-04 dsh workflow 实证）。
+    if (hasEngineLedger) {
+      if (native.length > 0) {
+        return { tasks: native, signature: backgroundTaskSignature(nativeAll), source: 'native' };
+      }
+      return null;
     }
-    // 计数兜底（契约 502）：**没有任务级台账**的引擎（claude / codex / opencode）
-    // 只发 `background.status` 的 alive/pending 计数；后台命令也不一定产出
-    // `content.background` 工具卡。旧实现只认任务级明细，于是输入框说「后台任务运行中」、
-    // rail 却整条消失（2026-10-31 kimi 跑后台全量测试的实证）。计数与 placeholder 同源，
-    // 必须同样可见 —— 但**只在台账缺席时**（台账存在时计数已由台账解释，见下）。
-    // 注册表确实上报过任务（structuralRevision > 0）→ 以原生为准：可见列表为空就是
-    // 「没有通用后台任务」，**绝不回落消息派生**（否则已 lost / 已终态的任务会被正文里
-    // 那张 `content.background:true` 的卡重新派生为 running），也**不再出 counts-only
-    // 行条** —— 台账里的任务可能全被专属 rail（workflow / 塔）去重过滤，此时再出一行
-    // 不可展开的「运行中」就是与专属 rail 重复的死行（2026-11-04 dsh workflow 实证）。
-    // 未上报过（claude/codex/opencode 等）才用消息派生 + 计数兜底。
-    if (snapshot && snapshot.structuralRevision > 0) return null;
+    // 引擎未启用任务级台账（claude/codex/opencode，含曾跑过 owner:'host' XAgent 的会话）：
+    // 宿主原生任务与消息派生引擎任务并存；均为空时按契约 502 回落 counts-only 兜底。
     const derived = deriveBackgroundTasks(messages, at, engine);
-    if (derived.length === 0) {
-      if (!countsState.countsOnly) return null;
+    const combinedAll = derived.length > 0 ? [...nativeAll, ...derived] : nativeAll;
+    const combined = derived.length > 0 ? [...native, ...derived] : native;
+    if (combined.length > 0) {
       return {
-        tasks: [],
-        signature: countsState.countsSignature,
-        source: 'counts',
-        counts: countsState.counts,
+        tasks: combined,
+        signature: backgroundTaskSignature(combinedAll),
+        source: native.length > 0 ? 'native' : 'derived',
       };
     }
-    return { tasks: derived, signature: backgroundTaskSignature(derived), source: 'derived' };
-  }, [snapshot, messages, bgPending, now, engine]);
+    const countsState = resolveBackgroundCountsState({
+      counts: bgPending,
+      hasTaskLedger: false,
+      visibleItemCount: 0,
+    });
+    if (!countsState.countsOnly) return null;
+    return {
+      tasks: [],
+      signature: countsState.countsSignature,
+      source: 'counts',
+      counts: countsState.counts,
+    };
+  }, [snapshot, hasEngineLedger, messages, bgPending, now, engine]);
 
   const data = useMemo<BackgroundRailData | null>(() => {
     if (!askReturn || askReturn.length === 0) return baseData;
@@ -261,19 +265,39 @@ export function BackgroundRail({
   if (!current && !countsOnly && !hasAskReturn) return null;
 
   const expandable = data.tasks.length > 0;
+  // 展开态下完整列表已在下方展示，主行不再复读单任务标题与单任务事件/耗时（与等待队列同口径）。
+  const showHeaderPreview = !(expandable && open);
   const runningCount = countsOnly ? countsTotal : activeTasks.length;
   const at = Date.now();
   const currentElapsed = current ? elapsedOf(current, at) : undefined;
 
   const locate = (messageId: string): void => {
-    // 工具组只把首条 entry 的 id 挂在 data-msg-id；后台 Bash 常不是组首条，
-    // 因此同时查 data-message-ids（MessageList 已补全整组 id）。
-    const el = document.querySelector(
-      `[data-msg-id="${messageId}"], [data-message-ids~="${messageId}"]`,
-    );
+    // 经 ChatView 唯一的 searchHighlight 通道：自动展开折叠的 Worked for / ToolGroup，
+    // 等精确子节点挂载后居中定位、闪烁 search-flash 并打断自动贴底。
+    useChatStore.setState({
+      searchHighlight: { sessionId, messageId, query: '', nonce: ++bgLocateNonce },
+    });
+    const escSession =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(sessionId) : sessionId;
+    if (document.querySelector(`[data-chat-scroll="${escSession}"]`)) return;
+    // 同步兜底：仅当未挂载 ChatView 主滚动容器时（如单独挂载 BackgroundRail 的组件单测）直接定位 DOM。
+    const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(messageId) : messageId;
+    const matches = document.querySelectorAll(`[data-msg-id="${esc}"]:not([data-worked-group])`);
+    const el =
+      (matches.length > 0 ? matches[matches.length - 1] : null) ??
+      document.querySelector(`[data-msg-id="${esc}"], [data-message-ids~="${esc}"]`);
     if (el instanceof HTMLElement) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
   };
 
+
+  const resolveLocateMessageId = (task: BackgroundTaskView): string | undefined => {
+    if (task.link?.messageId) return task.link.messageId;
+    const callId = task.link?.toolCallId;
+    if (!callId) return undefined;
+    return useChatStore
+      .getState()
+      .ui[sessionId]?.messages?.find((m) => m.kind === 'tool_call' && m.toolCallId === callId)?.id;
+  };
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
@@ -290,11 +314,13 @@ export function BackgroundRail({
           ) : undefined
         }
         summary={
-          countsOnly
-            ? t('bgRailRunning')
-            : !current && hasAskReturn
-              ? t('xagentAskReturnReady', { n: askReturnCount })
-              : current?.title
+          !showHeaderPreview
+            ? undefined
+            : countsOnly
+              ? t('bgRailRunning')
+              : !current && hasAskReturn
+                ? t('xagentAskReturnReady', { n: askReturnCount })
+                : current?.title
         }
         actions={
           hasAskReturn ? (
@@ -324,7 +350,7 @@ export function BackgroundRail({
         ariaLabel={!expandable ? undefined : open ? t('bgRailCollapse') : t('bgRailExpand')}
         trail={!expandable ? 'none' : 'chevron'}
         metrics={
-          expandable && (current?.eventCount != null || currentElapsed != null) ? (
+          showHeaderPreview && expandable && (current?.eventCount != null || currentElapsed != null) ? (
             <>
               {current?.eventCount != null && <span>{t('bgRailEvents', { n: current.eventCount })}</span>}
               {currentElapsed != null && <span>{fmtDurationShort(currentElapsed)}</span>}
@@ -337,7 +363,7 @@ export function BackgroundRail({
       <CollapsibleGroup expanded={expandable && open}>
         <div className="pb-1.5">
           {data.tasks.map((task) => {
-            const messageId = task.link?.messageId;
+            const messageId = resolveLocateMessageId(task);
             const detailOpen = detailId === task.id;
             const detailMeta = formatTaskDetailMeta(task.detail, currency);
             const hasDetail =

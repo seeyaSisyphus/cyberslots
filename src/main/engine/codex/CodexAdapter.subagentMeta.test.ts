@@ -16,7 +16,8 @@ vi.mock('../compatAudit', () => ({
   compatAudit: { record: audit.record, snapshot: () => ({ engines: {}, logFile: '' }) },
 }));
 
-import type { EngineEvent } from '@shared/types';
+import type { EngineEvent, UnifiedMessage } from '@shared/types';
+import { foldMessages } from '@shared/messageFold';
 import { createFakeCodexSession, type FakeCodexSession } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 
 beforeEach(() => audit.record.mockClear());
@@ -144,6 +145,93 @@ describe('CodexAdapter 角色绑定模型收敛与漂移审计', () => {
     await spawn(session, { model: 'gpt-5.2-codex' });
     await threadStarted(session, { agentRole: 'explorer' });
     expect(audit.record).not.toHaveBeenCalled();
+    await session.dispose();
+  });
+
+  it('子代理累计 tokenUsage 在 turn/completed 收卡时写回 subagent.stats.totalTokens（不造 totalToolUseCount）', async () => {
+    const { session, events } = await makeAdapter('deepseek-flash');
+    await spawn(session, { model: 'gpt-5.2-codex' });
+    await session.pushNotification('thread/tokenUsage/updated', {
+      threadId: 'sub-1',
+      turnId: 'sub-t1',
+      tokenUsage: {
+        total: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 30 },
+        last: { inputTokens: 120, cachedInputTokens: 20, outputTokens: 30 },
+      },
+    });
+    await session.pushNotification('turn/completed', {
+      threadId: 'sub-1',
+      turn: { id: 'sub-t1', status: 'completed' },
+    });
+    const settled = cardUpserts(events).find((u) => u.status === 'completed');
+    expect(settled?.content?.subagent?.stats).toEqual({ totalTokens: 150 });
+    expect(settled?.content?.subagent?.stats).not.toHaveProperty('totalToolUseCount');
+    await session.dispose();
+  });
+
+  it('同子线程多轮续跑重开收卡时累加后续轮次 stats.totalTokens 并透传 wave 清理旧正文与耗时', async () => {
+    const { session, events } = await makeAdapter('deepseek-flash');
+    await spawn(session, { model: 'gpt-5.2-codex' });
+    await session.pushNotification('item/agentMessage/delta', {
+      threadId: 'sub-1',
+      turnId: 'sub-t1',
+      itemId: 'msg-w1',
+      delta: 'wave1 done',
+    });
+    await session.pushNotification('thread/tokenUsage/updated', {
+      threadId: 'sub-1',
+      turnId: 'sub-t1',
+      tokenUsage: {
+        total: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 20 },
+        last: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 20 },
+      },
+    });
+    await session.pushNotification('turn/completed', {
+      threadId: 'sub-1',
+      turn: { id: 'sub-t1', status: 'completed' },
+    });
+    // Wave 2 on the same sub-1 thread
+    await session.pushNotification('turn/started', { threadId: 'sub-1', turn: { id: 'sub-t2' } });
+    await session.pushNotification('thread/tokenUsage/updated', {
+      threadId: 'sub-1',
+      turnId: 'sub-t2',
+      tokenUsage: {
+        total: { inputTokens: 180, cachedInputTokens: 0, outputTokens: 40 },
+        last: { inputTokens: 80, cachedInputTokens: 0, outputTokens: 20 },
+      },
+    });
+    await session.pushNotification('turn/completed', {
+      threadId: 'sub-1',
+      turn: { id: 'sub-t2', status: 'completed' },
+    });
+    const upserts = cardUpserts(events);
+    const wave2Open = upserts.find((u) => u.status === 'in_progress' && u.content?.subagent?.wave === 2);
+    expect(wave2Open).toBeDefined();
+    const completedUpserts = upserts.filter((u) => u.status === 'completed');
+    expect(completedUpserts.map((u) => u.content?.subagent)).toEqual([
+      { stats: { totalTokens: 120 } },
+      { stats: { totalTokens: 220 }, wave: 2 },
+    ]);
+
+    // 验证真实折叠流：Wave 2 开卡清掉 Wave 1 正文与耗时，Wave 2 收卡重算耗时并更新为 cumulative tokens
+    let msgs: UnifiedMessage[] = [];
+    let tick = 1_000;
+    const wave2OpenIdx = events.indexOf(wave2Open!);
+    for (let i = 0; i < events.length; i += 1) {
+      tick += 500;
+      msgs = foldMessages(msgs, events[i]!, { now: () => tick, uuid: () => `id-${i}` });
+      if (i === wave2OpenIdx) {
+        const reopened = msgs.find((m) => m.kind === 'tool_call' && m.toolCallId === 'subagent:sub-1');
+        expect(reopened?.kind === 'tool_call' ? reopened.content?.text : undefined).toBeUndefined();
+        expect(reopened?.kind === 'tool_call' ? reopened.durationMs : undefined).toBeUndefined();
+      }
+    }
+    const finalCard = msgs.find((m) => m.kind === 'tool_call' && m.toolCallId === 'subagent:sub-1');
+    expect(finalCard?.kind === 'tool_call' ? finalCard.content?.subagent?.stats : undefined).toEqual({
+      totalTokens: 220,
+    });
+    expect(finalCard?.kind === 'tool_call' ? finalCard.content?.subagent?.wave : undefined).toBe(2);
+    expect(finalCard?.kind === 'tool_call' ? finalCard.durationMs : undefined).toBeGreaterThan(0);
     await session.dispose();
   });
 });

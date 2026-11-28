@@ -14,11 +14,12 @@ import {
   collectAntigravityReadOnlySlotContexts,
   realDescendantPath,
 } from '../../swarm/swarmPath';
+import { SUBAGENT_GEN_GAP_THRESHOLD_MS } from '../ompShared/subagentUsage';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { acpSwarmWorkerName, acpToolKind, antigravityArg } from './antigravityAcp';
 import { str } from './antigravityProtocol';
 import { canonicalSwarmToolName } from './dialect';
-import { agyRecord } from './dialect/wireParse';
+import { agyRecord, parseAgyJsonRecord } from './dialect/wireParse';
 import {
   antigravityAppDataPath,
   antigravityTranscriptCandidates,
@@ -30,17 +31,22 @@ import {
   type AntigravityTranscriptStep,
   type TranscriptToolCall,
 } from './antigravityTranscriptWatch';
+import {
+  cloneAntigravitySubagentStepCursor,
+  createAntigravitySubagentStepCursor,
+  extractAntigravityStepTimestamp,
+  isAntigravitySubagentStepCursor,
+  preserveAntigravityCursorForResync,
+  reduceAntigravitySubagentStep,
+  type AntigravitySubagentStepCursor,
+  type AntigravityTranscriptToolDescription,
+} from './antigravitySubagentStepReducer';
+
+export type { AntigravitySubagentStepCursor, AntigravityTranscriptToolDescription };
 
 export const ANTIGRAVITY_SUBAGENT_FILE_MAX_BYTES = 4 * 1024 * 1024;
 export const ANTIGRAVITY_SUBAGENT_FILE_MAX_ENTRIES = 20_000;
 const FILE_READ_CHUNK_BYTES = 64 * 1024;
-
-export interface AntigravityTranscriptToolDescription {
-  toolName: string;
-  toolKind: string;
-  text: string;
-  input?: string;
-}
 
 /**
  * 将 `brain/<child>/transcript_full.jsonl` 中的工具调用投影为 `SubagentTranscriptEntry` 契约口径：
@@ -109,64 +115,82 @@ function transcriptToolCallId(stepIndex: number, childTag?: string): string {
 export function pushAntigravityStepToStream(
   stream: SubagentStream,
   step: AntigravityTranscriptStep,
-  options: { cwd: string; childTag?: string; openedTools: Map<number, string> },
+  options: {
+    cwd: string;
+    childTag?: string;
+    openedTools: Map<number, string>;
+    cursor?: AntigravitySubagentStepCursor;
+    ts?: number;
+  },
 ): void {
-  if (step.kind === 'system') return;
-
-  if (step.kind === 'planner') {
-    if (step.thinking) {
-      const prevKind = stream.transcript.at(-1)?.kind;
-      if (prevKind !== 'think') stream.clearLineSource();
-      stream.pushThink(prevKind === 'think' ? `\n\n${step.thinking}` : step.thinking);
-    }
-    for (const call of step.toolCalls) {
-      const toolCallId = transcriptToolCallId(call.resultStepIndex, options.childTag);
-      const desc = describeAntigravityTranscriptToolCall(call, options.cwd);
-      options.openedTools.set(call.resultStepIndex, toolCallId);
-      const lineHead = desc.text.split(/\r?\n/, 1)[0]?.trim() || call.name;
-      stream.clearLineSource();
-      stream.setLine(`⚙ ${lineHead}`, { force: true });
-      stream.pushToolCall({
-        toolCallId,
-        toolName: desc.toolName,
-        toolKind: desc.toolKind,
-        text: desc.text,
-        ...(desc.input !== undefined ? { input: desc.input } : {}),
-      });
-    }
-    if (step.content) {
-      const prevKind = stream.transcript.at(-1)?.kind;
-      if (prevKind !== 'text') stream.clearLineSource();
-      stream.pushText(prevKind === 'text' ? `\n\n${step.content}` : step.content);
-    }
-    return;
-  }
-  if (step.kind === 'checkpoint') return;
-
-  const toolCallId = options.openedTools.get(step.stepIndex);
-  if (!toolCallId) return;
-  if (step.status === 'RUNNING') {
-    stream.patchTool(toolCallId, {
-      streaming: true,
-      ...(step.content !== undefined ? { output: step.content } : {}),
-    });
-    return;
-  }
-  options.openedTools.delete(step.stepIndex);
-  const ok = !(step.status === 'ERROR' || step.status === 'INVALID');
-  const output = step.content ?? step.error;
-  const patched = stream.patchTool(toolCallId, {
-    streaming: false,
-    ok,
-    ...(output !== undefined ? { output } : {}),
+  const cursor = options.cursor ?? createAntigravitySubagentStepCursor();
+  const ts = options.ts;
+  reduceAntigravitySubagentStep({
+    cursor,
+    step,
+    cwd: options.cwd,
+    describeToolCall: describeAntigravityTranscriptToolCall,
+    sink: {
+      pushUser: (text) => {
+        stream.pushUser(text, ts);
+      },
+      pushThink: (text, prependBreak) => {
+        const prevKind = stream.transcript.at(-1)?.kind;
+        if (prevKind !== 'think') stream.clearLineSource();
+        stream.pushThink(prependBreak || prevKind === 'think' ? `\n\n${text}` : text, {
+          ...(ts !== undefined ? { ts } : {}),
+        });
+      },
+      pushToolCall: (call, desc) => {
+        const toolCallId = transcriptToolCallId(call.resultStepIndex, options.childTag);
+        options.openedTools.set(call.resultStepIndex, toolCallId);
+        const lineHead = desc.text.split(/\r?\n/, 1)[0]?.trim() || call.name;
+        stream.clearLineSource();
+        stream.setLine(`⚙ ${lineHead}`, { force: true });
+        stream.pushToolCall({
+          toolCallId,
+          toolName: desc.toolName,
+          toolKind: desc.toolKind,
+          text: desc.text,
+          ...(desc.input !== undefined ? { input: desc.input } : {}),
+          ...(ts !== undefined ? { ts } : {}),
+        });
+      },
+      pushToolResult: (genericStep, ok, output) => {
+        const toolCallId = options.openedTools.get(genericStep.stepIndex);
+        if (!toolCallId) return false;
+        if (genericStep.status === 'RUNNING') {
+          stream.patchTool(toolCallId, {
+            streaming: true,
+            ...(genericStep.content !== undefined ? { output: genericStep.content } : {}),
+          });
+          return false;
+        }
+        options.openedTools.delete(genericStep.stepIndex);
+        const patched = stream.patchTool(toolCallId, {
+          streaming: false,
+          ok,
+          ...(output !== undefined ? { output } : {}),
+        });
+        if (!patched) {
+          stream.pushToolResult({
+            toolCallId,
+            ok,
+            ...(output !== undefined ? { output } : {}),
+            ...(ts !== undefined ? { ts } : {}),
+          });
+        }
+        return true;
+      },
+      pushText: (text, prependBreak) => {
+        const prevKind = stream.transcript.at(-1)?.kind;
+        if (prevKind !== 'text') stream.clearLineSource();
+        stream.pushText(prependBreak || prevKind === 'text' ? `\n\n${text}` : text, {
+          ...(ts !== undefined ? { ts } : {}),
+        });
+      },
+    },
   });
-  if (!patched) {
-    stream.pushToolResult({
-      toolCallId,
-      ok,
-      ...(output !== undefined ? { output } : {}),
-    });
-  }
 }
 
 export interface AntigravitySubagentTailSnapshot {
@@ -174,6 +198,18 @@ export interface AntigravitySubagentTailSnapshot {
   transcript?: SubagentTranscriptEntry[];
   model?: string;
   modelsUsed?: string[];
+  stats?: {
+    totalTokens?: number;
+    totalDurationMs?: number;
+    totalToolUseCount?: number;
+  };
+}
+
+interface StepStatSample {
+  hasTokens: boolean;
+  tokens: number;
+  toolCalls: number;
+  tsMs?: number;
 }
 
 interface TrackedChildStream {
@@ -182,7 +218,9 @@ interface TrackedChildStream {
   childTag?: string;
   stream: SubagentStream;
   openedTools: Map<number, string>;
+  cursor: AntigravitySubagentStepCursor;
   modelsUsed: string[];
+  stepMetrics: Map<number, StepStatSample>;
   file?: string;
   offset: number;
   lastStepIndex: number;
@@ -213,10 +251,87 @@ function collectCallModelMeta(call: TrackedCallStreams): { model?: string; model
   };
 }
 
+function parseStepTimestampMs(line: string): number | undefined {
+  if (!line.includes('"created_at"')) return undefined;
+  try {
+    const rec = agyRecord(parseAgyJsonRecord(line.trim()));
+    const raw = rec ? str(rec.created_at) : undefined;
+    if (!raw) return undefined;
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? ms : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function collectChildDurationMs(samples: readonly StepStatSample[]): number | undefined {
+  let genMs = 0;
+  let lastUsageTs: number | undefined;
+  let usageTsCount = 0;
+  let spanFirst: number | undefined;
+  let spanLast: number | undefined;
+  let tsCount = 0;
+  for (const s of samples) {
+    if (s.tsMs === undefined) continue;
+    tsCount += 1;
+    if (spanFirst === undefined || s.tsMs < spanFirst) spanFirst = s.tsMs;
+    if (spanLast === undefined || s.tsMs > spanLast) spanLast = s.tsMs;
+    if (s.hasTokens) {
+      usageTsCount += 1;
+      if (lastUsageTs === undefined) {
+        lastUsageTs = s.tsMs;
+      } else {
+        const d = s.tsMs - lastUsageTs;
+        if (d > 0) {
+          if (d <= SUBAGENT_GEN_GAP_THRESHOLD_MS) genMs += d;
+          lastUsageTs = s.tsMs;
+        }
+      }
+    }
+  }
+  if (usageTsCount >= 2) return genMs;
+  if (tsCount >= 2 && spanFirst !== undefined && spanLast !== undefined) {
+    return Math.max(0, spanLast - spanFirst);
+  }
+  return undefined;
+}
+
+function collectCallStats(call: TrackedCallStreams): AntigravitySubagentTailSnapshot['stats'] | undefined {
+  let totalTokens = 0;
+  let hasTokens = false;
+  let totalToolUseCount = 0;
+  let durationSum = 0;
+  let hasDuration = false;
+  for (const entry of call.children.values()) {
+    const ordered = [...entry.stepMetrics.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map((pair) => pair[1]);
+    for (const s of ordered) {
+      if (s.hasTokens) {
+        hasTokens = true;
+        totalTokens += s.tokens;
+      }
+      totalToolUseCount += s.toolCalls;
+    }
+    const childMs = collectChildDurationMs(ordered);
+    if (childMs !== undefined) {
+      hasDuration = true;
+      durationSum += childMs;
+    }
+  }
+  if (!hasTokens && totalToolUseCount === 0 && !hasDuration) return undefined;
+  return {
+    ...(hasTokens ? { totalTokens } : {}),
+    ...(hasDuration ? { totalDurationMs: durationSum } : {}),
+    ...(hasTokens || totalToolUseCount > 0 ? { totalToolUseCount } : {}),
+  };
+}
+
 export interface AntigravitySubagentTranscriptTailerHost {
   cwd(): string;
   acpArgs(): readonly string[];
   env(): NodeJS.ProcessEnv | undefined;
+  parentSessionId?: () => string | undefined;
   pollMs(): number;
   isDisposed(): boolean;
   onProgress(callId: string, progress: AntigravitySubagentTailSnapshot): void;
@@ -235,7 +350,11 @@ export class AntigravitySubagentTranscriptTailer {
 
   constructor(private readonly getHost: () => AntigravitySubagentTranscriptTailerHost) {}
 
-  track(callId: string, childIds: readonly string[]): void {
+  track(
+    callId: string,
+    childIds: readonly string[],
+    opts?: { ordinals?: ReadonlyMap<string, number>; reactivate?: boolean },
+  ): void {
     if (this.getHost().isDisposed() || childIds.length === 0) return;
     let call = this.calls.get(callId);
     if (!call) {
@@ -252,8 +371,20 @@ export class AntigravitySubagentTranscriptTailer {
     const newlyAdded: TrackedChildStream[] = [];
     for (const childId of childIds) {
       if (!isValidAntigravitySessionId(childId)) continue;
-      if (call.children.has(childId)) continue;
-      const ordinal = call.children.size;
+      const existing = call.children.get(childId);
+      if (existing) {
+        if (opts?.reactivate && existing.settled) {
+          existing.settled = false;
+          newlyAdded.push(existing);
+        }
+        continue;
+      }
+      let ordinal = opts?.ordinals?.get(childId);
+      if (ordinal === undefined || ordinal < 0) {
+        const used = new Set([...call.children.values()].map((c) => c.ordinal));
+        ordinal = 0;
+        while (used.has(ordinal)) ordinal += 1;
+      }
       const childTag = ordinal > 0 ? `c${ordinal}` : undefined;
       const state: TrackedChildStream = {
         childId,
@@ -266,7 +397,12 @@ export class AntigravitySubagentTranscriptTailer {
           { seqBase: ordinal * 1_000_000 },
         ),
         openedTools: new Map(),
+        cursor: createAntigravitySubagentStepCursor({
+          parentSessionId: this.getHost().parentSessionId?.(),
+          selfChildId: childId,
+        }),
         modelsUsed: [],
+        stepMetrics: new Map(),
         offset: 0,
         lastStepIndex: -1,
         skipUntilStepIndex: -1,
@@ -311,20 +447,24 @@ export class AntigravitySubagentTranscriptTailer {
       }
     }
 
-    const transcript = [...call.children.values()].flatMap((entry) => [...entry.stream.transcript]);
+    const transcript = [...call.children.values()]
+      .sort((a, b) => a.ordinal - b.ordinal)
+      .flatMap((entry) => [...entry.stream.transcript]);
     const line = call.latestLine || child.stream.line;
     const modelMeta = collectCallModelMeta(call);
+    const stats = collectCallStats(call);
     const hasRunningSibling = [...call.children.values()].some((entry) => !entry.settled);
     if (!hasRunningSibling) {
       this.cleanupCall(callId);
     } else {
       this.ensureTimerIfActive();
     }
-    if (transcript.length === 0 && !line && !modelMeta.model) return undefined;
+    if (transcript.length === 0 && !line && !modelMeta.model && !stats) return undefined;
     return {
       ...(line ? { line } : {}),
       ...(transcript.length > 0 ? { transcript } : {}),
       ...modelMeta,
+      ...(stats ? { stats } : {}),
     };
   }
 
@@ -350,14 +490,18 @@ export class AntigravitySubagentTranscriptTailer {
       } finally {
         call.suppressEmit = false;
       }
-      const transcript = [...call.children.values()].flatMap((entry) => [...entry.stream.transcript]);
+      const transcript = [...call.children.values()]
+      .sort((a, b) => a.ordinal - b.ordinal)
+      .flatMap((entry) => [...entry.stream.transcript]);
       const line = call.latestLine;
       const modelMeta = collectCallModelMeta(call);
-      if (transcript.length > 0 || line || modelMeta.model) {
+      const stats = collectCallStats(call);
+      if (transcript.length > 0 || line || modelMeta.model || stats) {
         snapshots.set(callId, {
           ...(line ? { line } : {}),
           ...(transcript.length > 0 ? { transcript } : {}),
           ...modelMeta,
+          ...(stats ? { stats } : {}),
         });
       }
       this.cleanupCall(callId);
@@ -400,10 +544,11 @@ export class AntigravitySubagentTranscriptTailer {
     if (!file) return;
 
     if (child.file && child.file !== file) {
-      // 从 transcript.jsonl 切换到 transcript_full.jsonl：游标与去重基准必须归零（仅用 lastStepIndex 跳过已消费步）。
+      // 从 transcript.jsonl 切换到 transcript_full.jsonl：保留身份映射与尚未结算的跨界 send_message。
       child.offset = 0;
       child.skipUntilStepIndex = child.lastStepIndex;
       child.openedTools.clear();
+      preserveAntigravityCursorForResync(child.cursor, child.lastStepIndex);
     }
     child.file = file;
 
@@ -412,15 +557,38 @@ export class AntigravitySubagentTranscriptTailer {
       if (prevOffset > 0 && statSync(file).size < prevOffset) {
         child.skipUntilStepIndex = child.lastStepIndex;
         child.openedTools.clear();
+        preserveAntigravityCursorForResync(child.cursor, child.lastStepIndex);
       }
     } catch {
       return;
+    }
+    const parentId = host.parentSessionId?.();
+    if (parentId && parentId !== child.childId && !child.cursor.knownParentIds.includes(parentId)) {
+      child.cursor.knownParentIds.push(parentId);
     }
     const cwd = host.cwd();
     call.emittedDuringPoll = false;
     const { consumedOffset } = streamCompleteLines(file, prevOffset, (line) => {
       const step = parseAntigravityTranscriptStep(line);
       if (!step) return;
+      const hasTokens =
+        (step.kind === 'planner' || step.kind === 'checkpoint') &&
+        (step.inputTokens !== undefined || step.cacheReadTokens !== undefined || step.outputTokens !== undefined);
+      const tokens =
+        step.kind === 'planner' || step.kind === 'checkpoint'
+          ? (step.inputTokens ?? 0) + (step.cacheReadTokens ?? 0) + (step.outputTokens ?? 0)
+          : 0;
+      const toolCalls = step.kind === 'planner' ? step.toolCalls.length : 0;
+      const tsMs = parseStepTimestampMs(line) ?? extractAntigravityStepTimestamp(line);
+      const prevMetric = child.stepMetrics.get(step.stepIndex);
+      if (!prevMetric || step.stepIndex > child.skipUntilStepIndex || hasTokens || toolCalls > 0 || tsMs !== undefined) {
+        child.stepMetrics.set(step.stepIndex, {
+          hasTokens: hasTokens || (prevMetric?.hasTokens ?? false),
+          tokens: hasTokens ? tokens : (prevMetric?.tokens ?? tokens),
+          toolCalls: toolCalls > 0 ? toolCalls : (prevMetric?.toolCalls ?? toolCalls),
+          ...((tsMs ?? prevMetric?.tsMs) !== undefined ? { tsMs: tsMs ?? prevMetric?.tsMs } : {}),
+        });
+      }
       if (step.stepIndex <= child.skipUntilStepIndex) return;
       child.skipUntilStepIndex = -1;
       child.lastStepIndex = Math.max(child.lastStepIndex, step.stepIndex);
@@ -431,6 +599,8 @@ export class AntigravitySubagentTranscriptTailer {
         cwd,
         ...(child.childTag !== undefined ? { childTag: child.childTag } : {}),
         openedTools: child.openedTools,
+        cursor: child.cursor,
+        ...(tsMs !== undefined ? { ts: tsMs } : {}),
       });
     });
 
@@ -612,18 +782,28 @@ export interface ReadAntigravitySubagentTranscriptOptions {
   cwd?: string;
   fromByte?: number;
   seqBase?: number;
+  parentSessionId?: string;
+  childId?: string;
+  cursor?: unknown;
+  includeCursor?: boolean;
+  cachedFile?: string;
+}
+
+export interface AntigravitySubagentTranscriptResult extends WorkflowAgentTranscript {
+  cursor?: AntigravitySubagentStepCursor;
+  sessionFile?: string;
 }
 
 /**
  * 读取 Antigravity 子代理本地 `transcript_full.jsonl`（严格锚定在 `allowedFiles` 列表内）：
  *  - 锚外路径一律返回 `{ unavailable: true, source: 'file' }`，绝不读任意 `.jsonl`；
  *  - 支持 `fromByte` / `seqBase` 增量轮询、`fromByte > size` 重置与 4MB/20k 尾部保护；
- *  - 跳过 `system`（父派发 `SYSTEM_MESSAGE`），工具调用按 `toolCallId` 配对 `tool_result`。
+ *  - 与实时尾随共用步骤归约器：识别续跑指令（`'user'`）并保留发往父代理的 `send_message` 报告（`'text'`）。
  */
 export async function readAntigravitySubagentTranscriptFile(
   filePath: string,
   options: ReadAntigravitySubagentTranscriptOptions,
-): Promise<WorkflowAgentTranscript> {
+): Promise<AntigravitySubagentTranscriptResult> {
   if (!filePath || options.allowedFiles.length === 0) {
     return { entries: [], unavailable: true, source: 'file' };
   }
@@ -648,14 +828,29 @@ export async function readAntigravitySubagentTranscriptFile(
   }
 
   const requestedFrom = Math.max(0, options.fromByte ?? 0);
-  const reset = requestedFrom > fileSize;
+  const fileSwitched =
+    options.cachedFile !== undefined && resolve(anchored) !== resolve(options.cachedFile);
+  const reset = requestedFrom > fileSize || fileSwitched;
   const fromByte = reset ? 0 : requestedFrom;
+  const cursor =
+    !reset && isAntigravitySubagentStepCursor(options.cursor)
+      ? cloneAntigravitySubagentStepCursor(options.cursor)
+      : createAntigravitySubagentStepCursor({
+          parentSessionId: options.parentSessionId,
+          selfChildId: options.childId,
+        });
+  if (options.parentSessionId && options.parentSessionId !== cursor.selfChildId && !cursor.knownParentIds.includes(options.parentSessionId)) {
+    cursor.knownParentIds.push(options.parentSessionId);
+  }
+  const includeCursor = options.includeCursor === true || options.cursor !== undefined;
   if (fileSize === fromByte) {
     return {
       entries: [],
       nextByte: fileSize,
       nextSeq: options.seqBase ?? 0,
       ...(reset ? { reset: true } : {}),
+      ...(includeCursor ? { cursor } : {}),
+      ...(fileSwitched || reset ? { sessionFile: anchored } : {}),
       source: 'file',
     };
   }
@@ -680,6 +875,8 @@ export async function readAntigravitySubagentTranscriptFile(
       nextSeq: options.seqBase ?? 0,
       ...(reset ? { reset: true } : {}),
       ...(tooLarge ? { tooLarge: true } : {}),
+      ...(includeCursor ? { cursor } : {}),
+      ...(fileSwitched || reset ? { sessionFile: anchored } : {}),
       source: 'file',
     };
   }
@@ -693,48 +890,56 @@ export async function readAntigravitySubagentTranscriptFile(
 
   const entries: SubagentTranscriptEntry[] = [];
   let seq = reset ? 0 : (options.seqBase ?? 0);
-  const now = Date.now();
+  const fallbackNow = Date.now();
   const cwd = options.cwd ?? '';
 
   for (const rawLine of text.split('\n')) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
     const step = parseAntigravityTranscriptStep(trimmed);
-    if (!step || step.kind === 'system' || step.kind === 'checkpoint') continue;
+    if (!step) continue;
+    const stepTs = extractAntigravityStepTimestamp(trimmed) ?? fallbackNow;
 
-    if (step.kind === 'planner') {
-      if (step.thinking) {
-        entries.push({ seq: seq++, kind: 'think', text: step.thinking, ts: now });
-      }
-      for (const call of step.toolCalls) {
-        const desc = describeAntigravityTranscriptToolCall(call, cwd);
-        entries.push({
-          seq: seq++,
-          kind: 'tool_call',
-          toolCallId: transcriptToolCallId(call.resultStepIndex),
-          toolName: desc.toolName,
-          toolKind: desc.toolKind,
-          text: desc.text,
-          ...(desc.input !== undefined ? { input: desc.input } : {}),
-          ts: now,
-        });
-      }
-      if (step.content) {
-        entries.push({ seq: seq++, kind: 'text', text: step.content, ts: now });
-      }
-      continue;
-    }
-
-    if (step.status === 'RUNNING') continue;
-    const ok = !(step.status === 'ERROR' || step.status === 'INVALID');
-    const output = step.content ?? step.error;
-    entries.push({
-      seq: seq++,
-      kind: 'tool_result',
-      toolCallId: transcriptToolCallId(step.stepIndex),
-      ok,
-      ...(output !== undefined ? { output } : {}),
-      ts: now,
+    reduceAntigravitySubagentStep({
+      cursor,
+      step,
+      cwd,
+      describeToolCall: describeAntigravityTranscriptToolCall,
+      sink: {
+        pushUser: (userText) => {
+          entries.push({ seq: seq++, kind: 'user', text: userText, ts: stepTs });
+        },
+        pushThink: (thinkText, prependBreak) => {
+          entries.push({ seq: seq++, kind: 'think', text: prependBreak ? `\n\n${thinkText}` : thinkText, ts: stepTs });
+        },
+        pushToolCall: (call, desc) => {
+          entries.push({
+            seq: seq++,
+            kind: 'tool_call',
+            toolCallId: transcriptToolCallId(call.resultStepIndex),
+            toolName: desc.toolName,
+            toolKind: desc.toolKind,
+            text: desc.text,
+            ...(desc.input !== undefined ? { input: desc.input } : {}),
+            ts: stepTs,
+          });
+        },
+        pushToolResult: (genericStep, ok, output) => {
+          if (genericStep.status === 'RUNNING') return false;
+          entries.push({
+            seq: seq++,
+            kind: 'tool_result',
+            toolCallId: transcriptToolCallId(genericStep.stepIndex),
+            ok,
+            ...(output !== undefined ? { output } : {}),
+            ts: stepTs,
+          });
+          return true;
+        },
+        pushText: (bodyText, prependBreak) => {
+          entries.push({ seq: seq++, kind: 'text', text: prependBreak ? `\n\n${bodyText}` : bodyText, ts: stepTs });
+        },
+      },
     });
   }
 
@@ -749,19 +954,39 @@ export async function readAntigravitySubagentTranscriptFile(
     nextSeq: seq,
     ...(reset ? { reset: true } : {}),
     ...(tooLarge ? { tooLarge: true } : {}),
+    ...(includeCursor ? { cursor } : {}),
+    sessionFile: anchored,
     source: 'file',
   };
 }
 
+function preferFullTranscriptFile(
+  sessionFile: string | undefined,
+  resolvedExisting: string | undefined,
+  fallback: string,
+): string {
+  if (
+    resolvedExisting !== undefined &&
+    (!sessionFile ||
+      (basename(sessionFile) === 'transcript.jsonl' &&
+        basename(resolvedExisting) === 'transcript_full.jsonl'))
+  ) {
+    return resolvedExisting;
+  }
+  return sessionFile ?? fallback;
+}
+
 /** 解析当前工作区下某一 Antigravity 会话子代理对应的本地转录（供 `SessionManager` 调用）。 */
 export async function readAntigravitySubagentTranscriptForSession(params: {
-  meta: Pick<SessionMeta, 'cwd' | 'antigravityAccountSlot'>;
+  meta: Pick<SessionMeta, 'cwd' | 'antigravityAccountSlot' | 'engineSessionId'>;
   userDataDir: string;
   agentId: string | undefined;
   sessionFile: string | undefined;
   fromByte?: number;
   seqBase?: number;
-}): Promise<WorkflowAgentTranscript> {
+  cursor?: unknown;
+  cachedFile?: string;
+}): Promise<AntigravitySubagentTranscriptResult> {
   if (!params.agentId || !isValidAntigravitySessionId(params.agentId)) {
     return { entries: [], unavailable: true, source: 'file' };
   }
@@ -782,12 +1007,17 @@ export async function readAntigravitySubagentTranscriptForSession(params: {
   if (candidates.length === 0) {
     return { entries: [], unavailable: true, source: 'file' };
   }
-  const fileToRead = params.sessionFile ?? resolvedExisting ?? candidates[0]!;
+  const fileToRead = preferFullTranscriptFile(params.sessionFile, resolvedExisting, candidates[0]!);
   return readAntigravitySubagentTranscriptFile(fileToRead, {
     allowedFiles: candidates,
     cwd: params.meta.cwd,
+    childId: params.agentId,
+    includeCursor: true,
+    ...(params.meta.engineSessionId ? { parentSessionId: params.meta.engineSessionId } : {}),
     ...(params.fromByte !== undefined ? { fromByte: params.fromByte } : {}),
     ...(params.seqBase !== undefined ? { seqBase: params.seqBase } : {}),
+    ...(params.cursor !== undefined ? { cursor: params.cursor } : {}),
+    ...(params.cachedFile !== undefined ? { cachedFile: params.cachedFile } : {}),
   });
 }
 
@@ -810,23 +1040,29 @@ export function attachAntigravitySubagentSessionFile(
 export async function readAntigravityAdapterSubagentTranscript(params: {
   ref: { subagentId?: string; sessionFile?: string };
   fromByte?: number;
+  parentSessionId?: string;
+  cursor?: unknown;
+  includeCursor?: boolean;
+  cachedFile?: string;
   cwd: string;
   acpArgs: readonly string[];
   env: NodeJS.ProcessEnv | undefined;
-}): Promise<WorkflowAgentTranscript> {
+}): Promise<AntigravitySubagentTranscriptResult> {
   const childId = params.ref.subagentId;
   if (!childId || !isValidAntigravitySessionId(childId)) {
     return { entries: [], unavailable: true, source: 'rpc-fallback' };
   }
   const candidates = antigravityTranscriptCandidates(childId, params.acpArgs, params.env);
-  const target =
-    params.ref.sessionFile ??
-    resolveAntigravityTranscriptFile(childId, params.acpArgs, params.env) ??
-    candidates[0] ??
-    '';
+  const resolvedExisting = resolveAntigravityTranscriptFile(childId, params.acpArgs, params.env);
+  const target = preferFullTranscriptFile(params.ref.sessionFile, resolvedExisting, candidates[0] ?? '');
   const read = await readAntigravitySubagentTranscriptFile(target, {
     allowedFiles: candidates,
     cwd: params.cwd,
+    childId,
+    ...(params.parentSessionId ? { parentSessionId: params.parentSessionId } : {}),
+    ...(params.cursor !== undefined ? { cursor: params.cursor } : {}),
+    ...(params.includeCursor !== undefined ? { includeCursor: params.includeCursor } : {}),
+    ...(params.cachedFile !== undefined ? { cachedFile: params.cachedFile } : {}),
     fromByte: params.fromByte ?? 0,
   });
   return { ...read, source: 'rpc-fallback' };
