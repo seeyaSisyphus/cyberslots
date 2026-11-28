@@ -19,7 +19,6 @@ import {
   buildChildLiveProgress,
   compactDefined,
   createChildLiveActivity,
-  pickSalvagedTranscript,
   positiveOrUndefined,
   recordChildActivityEvent,
   resolveEffectiveChildTranscript,
@@ -29,6 +28,7 @@ import {
   type ChildLiveActivityState,
 } from './childActivity';
 import type { XAgentSessionPort, XAgentSessionUsageSnapshot, XAgentStreamFrame, XAgentSubagentStream } from './ports';
+import { forwardChildToolUpsert, type SeenChildToolState } from './childToolTranscript';
 import {
   buildHostBackgroundEvent,
   buildXAgentToolOpenEvent,
@@ -90,7 +90,7 @@ interface ActiveChildRun {
   wasAwaitingApproval?: boolean;
   lastObservedModel?: string;
   toolCallCount: number;
-  seenTools: Map<string, { settled: boolean }>;
+  seenTools: Map<string, SeenChildToolState>;
   stream: XAgentSubagentStream;
   unsubEvents?: () => void;
   unsubSettle?: () => void;
@@ -370,41 +370,9 @@ export class ChildRunner {
   }
 
   private recordChildToolEvent(run: ActiveChildRun, event: Extract<EngineEvent, { type: 'tool.upsert' }>): void {
-    const seen = run.seenTools.get(event.toolCallId);
-    const displayTitle = event.title || event.toolName || event.toolCallId;
-    const inputArg = event.content?.command ?? event.content?.diff?.path ?? event.locations?.[0];
-    const terminal = event.status === 'completed' || event.status === 'failed' || event.status === 'canceled';
-    if (!seen) {
+    forwardChildToolUpsert(run.stream, run.seenTools, event, () => {
       run.toolCallCount += 1;
-      run.seenTools.set(event.toolCallId, { settled: terminal });
-      run.stream.pushToolCall({
-        toolCallId: event.toolCallId,
-        toolName: event.toolName,
-        text: displayTitle,
-        input: inputArg,
-        toolKind: event.toolKind,
-      });
-      if (terminal) {
-        run.stream.pushToolResult({
-          toolCallId: event.toolCallId,
-          toolName: event.toolName,
-          text: displayTitle,
-          output: event.content?.text,
-          ok: event.status !== 'failed' && event.status !== 'canceled',
-        });
-      }
-      return;
-    }
-    if (terminal && !seen.settled) {
-      seen.settled = true;
-      run.stream.pushToolResult({
-        toolCallId: event.toolCallId,
-        toolName: event.toolName,
-        text: displayTitle,
-        output: event.content?.text,
-        ok: event.status !== 'failed' && event.status !== 'canceled',
-      });
-    }
+    });
   }
 
   async start(

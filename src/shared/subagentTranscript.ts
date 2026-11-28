@@ -25,6 +25,7 @@
 import type { SubagentTranscriptEntry } from './types';
 import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
 import { ompToolKind, ompToolTarget } from './ompTool';
+import { extractSubagentEditMeta, isEditLikeTool, isStrReplaceViewCommand, type SubagentEditMetadata } from './subagentEditExtract';
 import { cutText, cutTail } from './text';
 
 /** 派发任务书在转录消息流里的固定 id（契约 189：双端子代理转录把 taskPrompt
@@ -53,9 +54,80 @@ export interface TranscriptMessage {
   toolName?: string;
   toolKind?: string;
   status?: string;
-  content?: { text?: string };
+  locations?: string[];
+  content?: {
+    text?: string;
+    diff?: { path: string; oldText?: string; newText?: string };
+    patch?: string;
+    changeKind?: 'add' | 'modify' | 'delete';
+    additions?: number;
+    deletions?: number;
+  };
   /** kind='notice'：子代理自身压缩/告警的系统行级别（渲染层着色；缺省 info）。 */
   noticeLevel?: 'info' | 'warning' | 'error';
+}
+
+function mergeToolContent(
+  prevContent: TranscriptMessage['content'] | undefined,
+  text: string | undefined,
+  meta: SubagentEditMetadata,
+  keepTextBox = false,
+): TranscriptMessage['content'] | undefined {
+  const diff = meta.diff ?? prevContent?.diff;
+  const patch = meta.patch ?? prevContent?.patch;
+  const changeKind = meta.changeKind ?? prevContent?.changeKind;
+  const additions = meta.additions ?? prevContent?.additions;
+  const deletions = meta.deletions ?? prevContent?.deletions;
+  const nextText = text !== undefined ? text : prevContent?.text;
+  if (
+    !keepTextBox &&
+    nextText === undefined &&
+    diff === undefined &&
+    patch === undefined &&
+    changeKind === undefined &&
+    additions === undefined &&
+    deletions === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    ...(keepTextBox ? { text: nextText } : nextText !== undefined ? { text: nextText } : {}),
+    ...(diff !== undefined ? { diff } : {}),
+    ...(patch !== undefined ? { patch } : {}),
+    ...(changeKind !== undefined ? { changeKind } : {}),
+    ...(additions !== undefined ? { additions } : {}),
+    ...(deletions !== undefined ? { deletions } : {}),
+  };
+}
+
+function mergeEditLocations(
+  e: Pick<SubagentTranscriptEntry, 'locations'>,
+  meta: SubagentEditMetadata,
+  prevLocations: string[] | undefined,
+): string[] | undefined {
+  // tool_result 只补了单个 diff / 单路径时（含 pickStructuredEditPayload 从 diff.path 合成的 locations），
+  // 不得覆盖前序多文件 locations（如 multi-file apply_patch）。
+  if (meta.locations && prevLocations && prevLocations.length > meta.locations.length && meta.patch === undefined) {
+    return prevLocations;
+  }
+  if (e.locations?.length && meta.locations?.length) return meta.locations;
+  const hasAuthoritative = meta.diff !== undefined || meta.patch !== undefined;
+  return (hasAuthoritative ? meta.locations : undefined) ?? prevLocations ?? meta.locations;
+}
+
+function normalizeEditTranscriptKind(
+  kind: string,
+  toolName: string | undefined,
+  input: string | undefined,
+  diff: SubagentEditMetadata['diff'],
+  patch: string | undefined,
+): string {
+  if (isStrReplaceViewCommand(toolName, input)) return 'read';
+  if (kind === 'write') return 'edit';
+  if (kind === 'other' && isEditLikeTool({ toolKind: kind, toolName, input, diff, patch })) {
+    return 'edit';
+  }
+  return kind;
 }
 
 /** `buildTranscriptMessages` 的产物：「转录条目能还原出的 kind」子集（**不含 user**）。
@@ -840,9 +912,15 @@ export function buildTranscriptMessages(
             nextTitle && (!prev.title || prev.title === 'tool' || prevIsBareName || !nextIsBareName)
               ? nextTitle
               : prev.title;
-          const incomingKind = e.toolKind ?? legacy?.toolKind;
-          const mergedKind =
-            incomingKind && incomingKind !== 'other'
+          const incomingKind = (e.toolKind || undefined) ?? legacy?.toolKind;
+          const keepReadOnStrReplace =
+            prev.toolKind === 'read' &&
+            incomingKind === 'edit' &&
+            (mergedToolName ?? '').trim().toLowerCase() === 'str_replace_editor' &&
+            !e.input?.trim();
+          const rawMergedKind = keepReadOnStrReplace
+            ? 'read'
+            : incomingKind && incomingKind !== 'other'
               ? incomingKind
               : prev.toolKind && prev.toolKind !== 'other'
                 ? prev.toolKind
@@ -850,19 +928,39 @@ export function buildTranscriptMessages(
           const mergedStatus = nextTerminal ? status : prevTerminal ? prev.status : status;
           const mergedText =
             e.output ?? (prevTerminal ? (prev.content?.text || e.input) : e.input || prev.content?.text);
+          const meta = extractSubagentEditMeta({
+            ...e,
+            toolName: mergedToolName,
+            toolKind: rawMergedKind,
+            text: e.text ?? prev.title,
+          });
+          const mergedKind = normalizeEditTranscriptKind(
+            rawMergedKind,
+            mergedToolName,
+            e.input,
+            meta.diff ?? prev.content?.diff,
+            meta.patch ?? prev.content?.patch,
+          );
+          const mergedLocations = mergeEditLocations(e, meta, prev.locations);
+          const mergedContent = mergeToolContent(prev.content, mergedText, meta, prev.content !== undefined);
           out[existingAt] = {
             ...prev,
             title: mergedTitle ?? prev.title,
             toolName: mergedToolName,
             toolKind: mergedKind,
             status: mergedStatus,
-            content: mergedText !== undefined ? { text: mergedText } : prev.content,
+            ...(mergedLocations?.length ? { locations: mergedLocations } : {}),
+            ...(mergedContent !== undefined ? { content: mergedContent } : {}),
           };
           openKind = undefined;
           openAt = -1;
           continue;
         }
         if (e.toolCallId) toolAt.set(e.toolCallId, out.length);
+        const toolName = e.toolName ?? legacy?.toolName ?? e.text;
+        const rawKind = (e.toolKind || undefined) ?? legacy?.toolKind ?? 'other';
+        const meta = extractSubagentEditMeta({ ...e, toolName, toolKind: rawKind });
+        const toolKind = normalizeEditTranscriptKind(rawKind, toolName, e.input, meta.diff, meta.patch);
         out.push({
           id,
           turnId,
@@ -871,12 +969,13 @@ export function buildTranscriptMessages(
           title: legacy?.text ?? titleOf(e),
           // 原始工具名（动词/卡片形态的判据）与展示目标（`text`）分离；旧条目没有
           // toolName 时仍按 `text` 兜底，历史渲染不倒退。
-          toolName: e.toolName ?? legacy?.toolName ?? e.text,
-          toolKind: e.toolKind ?? legacy?.toolKind ?? 'other',
+          toolName,
+          toolKind,
           // 自足工具条目（引擎把结果写回同一条目）：output 即终态。分离式
           // （kimi/claude 另发 tool_result）由下方配对分支回填。
           status,
-          content: { text: e.output ?? e.input },
+          ...(meta.locations?.length ? { locations: meta.locations } : {}),
+          content: mergeToolContent(undefined, e.output ?? e.input, meta, true),
           createdAt: e.ts,
         });
         // 工具卡打断正文气泡的续写（后续 text 要另起一条）。
@@ -903,14 +1002,35 @@ export function buildTranscriptMessages(
         const text = e.output ?? '';
         if (at != null) {
           const card = out[at]!;
+          const cardKind = card.toolKind ?? 'other';
+          const meta = extractSubagentEditMeta({
+            ...e,
+            toolKind: (e.toolKind || undefined) ?? cardKind,
+            toolName: e.toolName ?? card.toolName,
+          });
+          const mergedKind = normalizeEditTranscriptKind(
+            cardKind,
+            e.toolName ?? card.toolName,
+            e.input,
+            meta.diff ?? card.content?.diff,
+            meta.patch ?? card.content?.patch,
+          );
+          const mergedLocations = mergeEditLocations(e, meta, card.locations);
           out[at] = {
             ...card,
+            toolKind: mergedKind,
             status: e.ok === false ? 'failed' : 'completed',
-            // 入参若缺失（引擎只回结果）则由结果兜底，保证展开区有内容可看。
-            content: { text: text || card.content?.text },
+            ...(mergedLocations?.length ? { locations: mergedLocations } : {}),
+            // 入参若缺失（引擎只回结果）则由结果兜底，同时保留/合入结构化编辑载荷。
+            content: mergeToolContent(card.content, text || card.content?.text, meta, true),
           };
         } else {
           // 配对失败（引擎未回 id / 乱序）→ 单独成卡，不丢内容。
+          const rawKind = (e.toolKind || undefined) ?? 'other';
+          const effectiveName = e.toolName ?? e.text;
+          const meta = extractSubagentEditMeta({ ...e, toolName: effectiveName, toolKind: rawKind });
+          const toolKind = normalizeEditTranscriptKind(rawKind, effectiveName, e.input, meta.diff, meta.patch);
+          const mergedContent = mergeToolContent(undefined, text || undefined, meta, false);
           out.push({
             id: `st-${e.seq}`,
             turnId,
@@ -918,9 +1038,10 @@ export function buildTranscriptMessages(
             toolCallId: e.toolCallId ?? `st-${e.seq}`,
             title: titleOf(e),
             toolName: e.toolName,
-            toolKind: e.toolKind ?? 'other',
+            toolKind,
             status: e.ok === false ? 'failed' : 'completed',
-            content: text ? { text } : undefined,
+            ...(meta.locations?.length ? { locations: meta.locations } : {}),
+            ...(mergedContent !== undefined ? { content: mergedContent } : {}),
             createdAt: e.ts,
           });
           openKind = undefined;

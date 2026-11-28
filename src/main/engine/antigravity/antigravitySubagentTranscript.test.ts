@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { buildTranscriptMessages } from '@shared/subagentTranscript';
 import type { SubagentTranscriptEntry } from '@shared/types';
 import {
   ANTIGRAVITY_SUBAGENT_FILE_MAX_BYTES,
@@ -1343,6 +1344,69 @@ describe('多波次续跑、send_message 报告保留与父/孙/同级边界过�
       kind: 'tool_call',
       ok: true,
       output: 'cross-file tool output',
+    });
+  });
+
+  it('replace_file_content 步骤经 AntigravitySubagentTranscriptTailer + buildTranscriptMessages 自动还原 EditCard diff', () => {
+    const root4 = makeTempDir();
+    const childId = 'dddddddd-0000-4000-8000-000000000004';
+    const { file: full4 } = makeTranscriptFile(childId, root4, 'transcript_full.jsonl');
+    writeFileSync(
+      full4,
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [
+            {
+              result_step_index: 2,
+              name: 'replace_file_content',
+              args: {
+                TargetFile: '/repo/src/target.ts',
+                TargetContent: 'const x = 1;',
+                ReplacementContent: 'const x = 2;\nconst y = 3;',
+              },
+            },
+          ],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'Edited /repo/src/target.ts',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const tailer = new AntigravitySubagentTranscriptTailer(() => ({
+      cwd: () => '/repo',
+      acpArgs: () => ['acp'],
+      env: () => ({ HOME: root4, USERPROFILE: root4 }),
+      pollMs: () => 50,
+      isDisposed: () => false,
+      onProgress: () => undefined,
+    }));
+    tailer.track('call-ag-edit', [childId]);
+    const settled = tailer.settleChild(childId, true);
+    tailer.dispose();
+    const built = buildTranscriptMessages(settled?.transcript ?? [], { closed: true }).filter(
+      (m) => m.kind === 'tool_call',
+    );
+    expect(built).toHaveLength(1);
+    expect(built[0]).toMatchObject({
+      kind: 'tool_call',
+      toolKind: 'edit',
+      locations: ['/repo/src/target.ts'],
+      content: {
+        diff: {
+          path: '/repo/src/target.ts',
+          oldText: 'const x = 1;',
+          newText: 'const x = 2;\nconst y = 3;',
+        },
+      },
     });
   });
 });

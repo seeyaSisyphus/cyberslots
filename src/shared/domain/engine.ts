@@ -109,6 +109,17 @@ export interface SubagentTranscriptEntry {
   streaming?: boolean;
   /** `notice` 条目的严重级别（渲染层用于着色/图标；缺省 info）。 */
   noticeLevel?: 'info' | 'warning' | 'error';
+  /** tool_call 的受影响文件路径（与 UnifiedMessage.locations 同口径）。 */
+  locations?: string[];
+  /** tool_call 的结构化文件 diff（供 EditCard 行数统计与内联 DiffView）。 */
+  diff?: { path: string; oldText?: string; newText?: string };
+  /** tool_call 的 unified diff patch 原文（供 EditCard PatchView 与多块编辑）。 */
+  patch?: string;
+  /** 文件变更性质（仅在引擎显式上报时写入，禁止兜底伪造 `'modify'`，契约 110）。 */
+  changeKind?: 'add' | 'modify' | 'delete';
+  /** 编辑新增/删除行数（仅在引擎显式上报时写入）。 */
+  additions?: number;
+  deletions?: number;
   ok?: boolean;
   ts: number;
 }

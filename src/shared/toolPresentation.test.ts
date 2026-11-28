@@ -117,6 +117,8 @@ describe('toolPresentationOf：固定分派顺序（顺序即优先级）', () =
     //   按编辑卡呈现，否则历史会话永久退化成活动组普通行。
     expect(toolPresentationOf(tool({ toolKind: 'other', content: { diff: { path: '/tmp/a.ts' } } }))).toBe('edit');
     expect(toolPresentationOf(tool({ toolKind: 'other', diff: { path: '/tmp/a.ts' } }))).toBe('edit');
+    expect(toolPresentationOf(tool({ toolKind: 'other', content: { patch: '@@ -1 +1 @@\n-a\n+b' } }))).toBe('edit');
+    expect(toolPresentationOf(tool({ toolKind: 'other', patch: '@@ -1 +1 @@\n-a\n+b' }))).toBe('edit');
     expect(toolPresentationOf(tool({ toolKind: 'execute' }))).toBe('shell');
     expect(toolPresentationOf(tool({ toolKind: 'read', toolName: 'read' }))).toBe('line');
   });

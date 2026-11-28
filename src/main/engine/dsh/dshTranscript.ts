@@ -18,7 +18,10 @@
  * `seq*2+1` 分槽，既唯一又保持单调。
  */
 import { isBuiltinMcpTool } from '@shared/mcpToolName';
+import { pickStructuredEditPayload } from '@shared/subagentEditExtract';
 import type { SubagentTranscriptEntry } from '@shared/types';
+import { parseJsonObject } from './dshFileEdit';
+import { dshPatchCardParts } from './dshPatchCard';
 
 import type { DshNormalizedEvent } from './protocol';
 
@@ -70,7 +73,7 @@ export function buildDshTranscript(events: readonly DshNormalizedEvent[]): DshTr
           text: evt.name,
           input: evt.argumentsText,
           toolCallId: evt.callId,
-          toolKind: mapDshToolKind(evt.name),
+          ...dshSubagentToolCallMeta(evt.name, evt.argumentsText),
           ts: evt.time ?? 0,
         });
         break;
@@ -91,6 +94,7 @@ export function buildDshTranscript(events: readonly DshNormalizedEvent[]): DshTr
           output: evt.text,
           toolCallId: evt.callId,
           ok: !evt.isError,
+          ...pickStructuredEditPayload(dshPatchCardParts(evt.meta)),
           ts: evt.time ?? 0,
         });
         break;
@@ -117,6 +121,8 @@ const DSH_TOOL_KINDS: Record<string, string> = {
   pwsh: 'execute',
   edit: 'edit',
   write: 'edit',
+  apply_patch: 'edit',
+  str_replace_editor: 'edit',
   web_search: 'fetch',
   web_fetch: 'fetch',
   // 编排 / 后台作业类：词表只有文件与检索语义，它们不落在任何一档，归 other。
@@ -127,10 +133,13 @@ const DSH_TOOL_KINDS: Record<string, string> = {
   job_kill: 'other',
 };
 
-/** 工具名 → 统一 toolKind（与主对话工具卡分派同口径，供渲染层折叠分组）。 */
-export function mapDshToolKind(name: string): string {
+/** 工具名 → 统一 toolKind（与主对话工具卡分派同口径，供渲染层折叠分组；`str_replace_editor view` 视为只读）。 */
+export function mapDshToolKind(name: string, argumentsText?: string): string {
   if (isBuiltinMcpTool(name)) return 'other';
   const n = name.toLowerCase();
+  if (n === 'str_replace_editor' && argumentsText && parseJsonObject(argumentsText)?.command === 'view') {
+    return 'read';
+  }
   const exact = DSH_TOOL_KINDS[n];
   if (exact !== undefined) return exact;
   if (n.includes('bash') || n.includes('shell') || n.includes('pwsh') || n.includes('command')) return 'execute';
@@ -139,4 +148,17 @@ export function mapDshToolKind(name: string): string {
   if (n.includes('grep') || n.includes('glob') || n.includes('search') || n.includes('find')) return 'search';
   if (n.includes('web') || n.includes('fetch')) return 'fetch';
   return 'other';
+}
+
+/** 抽取 DSH 子代理 `toolCall` 所需的 `toolKind` 与 `str_replace_editor view` 的文件路径。 */
+export function dshSubagentToolCallMeta(
+  name: string,
+  argumentsText?: string,
+): { toolKind: string; locations?: string[] } {
+  const toolKind = mapDshToolKind(name, argumentsText);
+  if (name.toLowerCase() === 'str_replace_editor' && toolKind === 'read' && argumentsText) {
+    const p = parseJsonObject(argumentsText)?.path;
+    if (typeof p === 'string' && p.trim()) return { toolKind, locations: [p.trim()] };
+  }
+  return { toolKind };
 }

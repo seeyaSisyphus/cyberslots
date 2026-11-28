@@ -55,6 +55,12 @@ function toRemote(m: TranscriptMessage): RemoteMessage {
     toolName: m.toolName,
     status: (m.status ?? 'completed') as Extract<RemoteMessage, { kind: 'tool_call' }>['status'],
     detail: m.content?.text,
+    ...(m.locations?.length ? { locations: m.locations } : {}),
+    ...(m.content?.diff !== undefined ? { diff: m.content.diff } : {}),
+    ...(m.content?.patch !== undefined ? { patch: m.content.patch } : {}),
+    ...(m.content?.changeKind !== undefined ? { changeKind: m.content.changeKind } : {}),
+    ...(m.content?.additions !== undefined ? { additions: m.content.additions } : {}),
+    ...(m.content?.deletions !== undefined ? { deletions: m.content.deletions } : {}),
     createdAt: m.createdAt,
   };
 }

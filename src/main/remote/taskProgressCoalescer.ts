@@ -63,13 +63,25 @@ function entrySignature(e: RemoteTranscriptEntry): string {
     e.toolName ?? null,
     e.toolKind ?? null,
     e.noticeLevel ?? null,
+    e.locations ?? null,
+    e.diff ?? null,
+    e.patch ?? null,
+    e.changeKind ?? null,
+    e.additions ?? null,
+    e.deletions ?? null,
   ]);
 }
 
 function transcriptCharLength(entries: readonly RemoteTranscriptEntry[]): number {
   let total = 0;
   for (const e of entries) {
-    total += (e.text?.length ?? 0) + (e.input?.length ?? 0) + (e.output?.length ?? 0);
+    total +=
+      (e.text?.length ?? 0) +
+      (e.input?.length ?? 0) +
+      (e.output?.length ?? 0) +
+      (e.patch?.length ?? 0) +
+      (e.diff?.oldText?.length ?? 0) +
+      (e.diff?.newText?.length ?? 0);
   }
   return total;
 }

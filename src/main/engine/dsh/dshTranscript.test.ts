@@ -354,4 +354,34 @@ describe('协议边界 · 两代 tool/result wire 形态（normalizeFollowItem �
     }));
     expect(Object.keys(v3 ?? {}).sort()).toEqual(Object.keys(v4 ?? {}).sort());
   });
+
+  it('str_replace_editor view 按只读 read 归类，str_replace 按 edit 归类', () => {
+    expect(mapDshToolKind('str_replace_editor', '{"command":"view","path":"src/a.ts"}')).toBe('read');
+    expect(mapDshToolKind('str_replace_editor', '{"command":"str_replace","path":"src/a.ts","old_str":"a","new_str":"b"}')).toBe('edit');
+    const { entries } = buildDshTranscript([
+      call('call-view', 'str_replace_editor', '{"command":"view","path":"src/a.ts"}', 1),
+      result('call-view', 'contents', false, 2),
+    ]);
+    expect(entries[0]).toMatchObject({ kind: 'tool_call', toolKind: 'read', locations: ['src/a.ts'], toolCallId: 'call-view' });
+  });
+
+  it('toolResult.meta 上的 patch_diff / locations 在 buildDshTranscript 透传给 tool_result', () => {
+    const { entries } = buildDshTranscript([
+      call('call-patch', 'apply_patch', '*** Begin Patch\n*** Update File: src/app.ts\n@@ -1 +1 @@\n-a\n+b\n*** End Patch', 1),
+      {
+        ...result('call-patch', 'Applied', false, 2),
+        meta: {
+          diffs: [{ path: 'src/app.ts', oldText: 'a\n', newText: 'b\n' }],
+        },
+      } as Extract<DshNormalizedEvent, { kind: 'toolResult' }>,
+    ]);
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({ kind: 'tool_call', toolKind: 'edit', toolCallId: 'call-patch' });
+    expect(entries[1]).toMatchObject({
+      kind: 'tool_result',
+      toolCallId: 'call-patch',
+      locations: ['src/app.ts'],
+      diff: { path: 'src/app.ts', oldText: 'a\n', newText: 'b\n' },
+    });
+  });
 });

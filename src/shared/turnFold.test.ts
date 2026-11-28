@@ -4321,4 +4321,67 @@ describe('toolLabel 裸工具名去重与 JSON 参数目标抢救', () => {
       ),
     ).toEqual({ verb: 'Ran', object: 'npm run typecheck' });
   });
+
+  it('回归（Antigravity 首帧缺 toolName）：title 抄进 toolName 时文件名里的 eval 不再误判成 Evaluated', () => {
+    expect(
+      toolLabel(
+        tc({
+          title: 'Edit scripts/engine-candidate-eval.mjs',
+          toolKind: 'edit',
+          toolName: 'Edit scripts/engine-candidate-eval.mjs',
+          locations: ['scripts/engine-candidate-eval.mjs'],
+        }),
+      ),
+    ).toEqual({ verb: 'Edited', object: 'engine-candidate-eval.mjs' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'Edited scripts/engine-candidate-eval.mjs',
+          toolKind: 'edit',
+          toolName: 'Edit scripts/engine-candidate-eval.mjs',
+        }),
+      ),
+    ).toEqual({ verb: 'Edited', object: 'engine-candidate-eval.mjs' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'Edited eval_config',
+          toolKind: 'edit',
+          toolName: 'Edited eval_config',
+        }),
+      ),
+    ).toEqual({ verb: 'Edited', object: 'eval_config' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'Write eval.gitignore',
+          toolKind: 'write',
+          toolName: 'Write eval.gitignore',
+        }),
+      ),
+    ).toEqual({ verb: 'Wrote', object: 'eval.gitignore' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'Edit eval.ts:10-20',
+          toolKind: 'edit',
+          toolName: 'eval.ts:10-20',
+        }),
+      ),
+    ).toEqual({ verb: 'Edited', object: 'eval.ts:10-20' });
+
+    expect(
+      toolLabel(
+        tc({
+          title: 'src/a.ts',
+          toolKind: 'edit',
+          toolName: 'fs.write',
+        }),
+      ),
+    ).toEqual({ verb: 'Wrote', object: 'a.ts' });
+  });
 });

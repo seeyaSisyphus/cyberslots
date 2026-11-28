@@ -708,4 +708,99 @@ describe('手机端结果摘要对齐与全引擎信封去重', () => {
     expect(document.body.textContent).toContain('Wave 2 追问内容');
     expect(document.body.textContent).not.toContain('结果摘要');
   });
+
+  it('子代理过程流里的编辑调用透传为手机端 EditCard（含 +N/-N、可展开 diff、不伪造 M 且不误判 Evaluated）', async () => {
+    await act(async () => {
+      root.render(
+        <SubagentTranscript
+          entries={[
+            {
+              seq: 1,
+              kind: 'tool_call',
+              toolCallId: 'm-edit-1',
+              toolKind: 'edit',
+              toolName: 'Edit',
+              text: 'Edit scripts/engine-candidate-eval.mjs',
+              locations: ['scripts/engine-candidate-eval.mjs'],
+              diff: {
+                path: 'scripts/engine-candidate-eval.mjs',
+                oldText: 'oldCheck()\n',
+                newText: 'newCheck()\naddedLine()\n',
+              },
+              ok: true,
+              output: 'ok',
+              ts: 1,
+            } as RemoteTranscriptEntry,
+          ]}
+          closed={false}
+          taskId="sheet-edit"
+        />,
+      );
+    });
+    const txt = document.body.textContent ?? '';
+    expect(txt).toContain('engine-candidate-eval.mjs');
+    expect(txt).toContain('+2');
+    expect(txt).toContain('−1');
+    expect(txt).not.toContain('Evaluated');
+    const visibleM = [...document.body.querySelectorAll('span')].filter(
+      (el) => el.textContent?.trim() === 'M' && !el.className.includes('invisible'),
+    );
+    expect(visibleM).toHaveLength(0);
+
+    const btn = [...document.body.querySelectorAll('button')].find((b) =>
+      b.textContent?.includes('engine-candidate-eval.mjs'),
+    );
+    expect(btn).toBeTruthy();
+    await act(async () => {
+      btn!.click();
+    });
+    expect(document.body.textContent).toContain('addedLine()');
+  });
+
+  it('无结构化 diff 时剥除过去式前缀（Edited Makefile），MultiEdit 多块 patch 亦渲染 EditCard', async () => {
+    await act(async () => {
+      root.render(
+        <SubagentTranscript
+          entries={[
+            {
+              seq: 1,
+              kind: 'tool_call',
+              toolCallId: 'm-past',
+              toolKind: 'edit',
+              text: 'Edited Makefile',
+              ok: true,
+              output: 'ok',
+              ts: 1,
+            } as RemoteTranscriptEntry,
+            {
+              seq: 2,
+              kind: 'tool_call',
+              toolCallId: 'm-patch',
+              toolKind: 'other',
+              toolName: 'MultiEdit',
+              text: 'MultiEdit src/multi.ts',
+              input: JSON.stringify({
+                file_path: 'src/multi.ts',
+                edits: [
+                  { old_string: 'old1', new_string: 'new1' },
+                  { old_string: 'old2', new_string: 'new2' },
+                ],
+              }),
+              ok: true,
+              output: 'ok',
+              ts: 2,
+            } as RemoteTranscriptEntry,
+          ]}
+          closed={false}
+          taskId="sheet-edit-past-patch"
+        />,
+      );
+    });
+    const txt = document.body.textContent ?? '';
+    expect(txt).toContain('Makefile');
+    expect(txt).not.toContain('Edited Makefile');
+    expect(txt).toContain('multi.ts');
+    expect(txt).toContain('+2');
+    expect(txt).toContain('−2');
+  });
 });

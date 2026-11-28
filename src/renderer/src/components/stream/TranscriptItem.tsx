@@ -36,6 +36,8 @@ export interface TranscriptLeaves {
   }) => JSX.Element;
   /** 思考块（转录侧是**非受控**展开，组件自持开合态）。 */
   ThinkingBlock: (props: { text: string; streaming: boolean; createdAt: number }) => JSX.Element;
+  /** edit 工具卡（需传 sessionId 供相对路径归一）。 */
+  EditCard: (props: { msg: ToolCallMsg; sessionId: string }) => JSX.Element;
   /** shell 工具卡。 */
   ShellCard: (props: { msg: ToolCallMsg }) => JSX.Element;
   /** 其余工具行。 */
@@ -46,8 +48,7 @@ export interface TranscriptLeaves {
   Collapsible: (props: { open: boolean; children: ReactNode }) => JSX.Element | null;
 }
 
-/** 转录消息与 UnifiedMessage 的工具卡同形（前者是后者的最小子集），
- *  在这里做唯一一次收口转换，下游组件签名保持主对话原样。 */
+/** `TranscriptMessage` 转成叶子组件可消费的 `tool_call` 形状。 */
 export function asToolCall(m: TxMessage): ToolCallMsg {
   return {
     kind: 'tool_call',
@@ -58,6 +59,7 @@ export function asToolCall(m: TxMessage): ToolCallMsg {
     toolKind: m.toolKind ?? 'other',
     toolName: m.toolName,
     status: (m.status ?? 'completed') as ToolCallMsg['status'],
+    ...(m.locations?.length ? { locations: m.locations } : {}),
     content: m.content,
     createdAt: m.createdAt,
   } as ToolCallMsg;
@@ -147,7 +149,7 @@ export function TranscriptItem({ it, sessionId, leaves, live = false }: { it: Tx
         open={open}
         onOpenChange={setOpen}
         collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
-        renderRow={(row) => <RowLine row={row} leaves={leaves} />}
+        renderRow={(row) => <RowLine row={row} leaves={leaves} sessionId={sessionId} />}
       />
     );
   }
@@ -167,7 +169,7 @@ export function TranscriptItem({ it, sessionId, leaves, live = false }: { it: Tx
   }
   if (m.kind === 'thinking') return <ThinkingBlock text={m.text ?? ''} streaming={m.streaming === true} createdAt={m.createdAt} />;
   if (m.kind === 'notice') return <NoticeLine text={m.text ?? ''} level={m.noticeLevel} />;
-  if (m.kind === 'tool_call') return <EntryLine entry={m} leaves={leaves} />;
+  if (m.kind === 'tool_call') return <EntryLine entry={m} leaves={leaves} sessionId={sessionId} />;
   // turn_end 只是折叠边界（转录合成），不渲染为内容行。
   if (m.kind === 'turn_end') return <></>;
   return <MarkdownBody text={m.text ?? ''} />;
@@ -175,7 +177,7 @@ export function TranscriptItem({ it, sessionId, leaves, live = false }: { it: Tx
 
 /** 折叠后的一行：分派顺序在流内核 `stream/ToolRow`（与主对话同一份）；
  *  本件只注入**非受控**思考块、转录侧 `asToolCall` 收口后的快照与工具行。 */
-export function RowLine({ row, leaves }: { row: CollapsedRow<TxMessage>; leaves: TranscriptLeaves }): JSX.Element {
+export function RowLine({ row, leaves, sessionId }: { row: CollapsedRow<TxMessage>; leaves: TranscriptLeaves; sessionId?: string }): JSX.Element {
   const { ThinkingBlock, SnapshotRun } = leaves;
   return (
     <ToolRow<TxMessage, TxMessage>
@@ -184,16 +186,18 @@ export function RowLine({ row, leaves }: { row: CollapsedRow<TxMessage>; leaves:
         <ThinkingBlock text={first.text ?? ''} streaming={first.streaming === true} createdAt={first.createdAt} />
       )}
       renderSnapshot={(runs, repeat) => <SnapshotRun entries={runs.map((e) => asToolCall(e))} repeat={repeat} />}
-      renderTool={(entry) => <EntryLine entry={entry} leaves={leaves} />}
+      renderTool={(entry) => <EntryLine entry={entry} leaves={leaves} sessionId={sessionId} />}
     />
   );
 }
 
 /** 组内条目行：条目本身就是消息（thinking / tool_call 两种），按共享呈现分类分派
- *  （shell → ShellCard，其余 → ToolLine），不再手写 `toolKind === 'execute'` 第二套映射。 */
-export function EntryLine({ entry, leaves }: { entry: TxMessage; leaves: TranscriptLeaves }): JSX.Element {
-  const { ThinkingBlock, ShellCard, ToolLine } = leaves;
+ *  （edit → EditCard，shell → ShellCard，其余 → ToolLine），不再手写第二套映射。 */
+export function EntryLine({ entry, leaves, sessionId }: { entry: TxMessage; leaves: TranscriptLeaves; sessionId?: string }): JSX.Element {
+  const { ThinkingBlock, EditCard, ShellCard, ToolLine } = leaves;
   if (entry.kind === 'thinking') return <ThinkingBlock text={entry.text ?? ''} streaming={entry.streaming === true} createdAt={entry.createdAt} />;
   const msg = asToolCall(entry);
-  return toolPresentationOf(msg) === 'shell' ? <ShellCard msg={msg} /> : <ToolLine msg={msg} />;
+  const pres = toolPresentationOf(msg);
+  if (pres === 'edit') return <EditCard msg={msg} sessionId={sessionId ?? ''} />;
+  return pres === 'shell' ? <ShellCard msg={msg} /> : <ToolLine msg={msg} />;
 }

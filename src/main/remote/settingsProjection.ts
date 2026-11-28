@@ -255,10 +255,28 @@ function eventsLength(events: ReadonlyArray<{ title: string; detail?: string }> 
 }
 
 /** 过程流条目的估算长（判 defer 用）：正文/入参/输出三者字符数之和。 */
-function transcriptLength(tx: ReadonlyArray<{ text?: string; input?: string; output?: string }> | undefined): number {
+function transcriptLength(
+  tx:
+    | ReadonlyArray<{
+        text?: string;
+        input?: string;
+        output?: string;
+        patch?: string;
+        diff?: { oldText?: string; newText?: string };
+      }>
+    | undefined,
+): number {
   if (!tx?.length) return 0;
   let n = 0;
-  for (const e of tx) n += (e.text?.length ?? 0) + (e.input?.length ?? 0) + (e.output?.length ?? 0);
+  for (const e of tx) {
+    n +=
+      (e.text?.length ?? 0) +
+      (e.input?.length ?? 0) +
+      (e.output?.length ?? 0) +
+      (e.patch?.length ?? 0) +
+      (e.diff?.oldText?.length ?? 0) +
+      (e.diff?.newText?.length ?? 0);
+  }
   return n;
 }
 
@@ -311,6 +329,12 @@ export function toRemoteTranscriptEntry(e: SubagentTranscriptEntry): RemoteTrans
     noticeLevel: e.noticeLevel,
     ok: e.ok,
     ts: e.ts,
+    ...(e.locations !== undefined ? { locations: e.locations } : {}),
+    ...(e.diff !== undefined ? { diff: e.diff } : {}),
+    ...(e.patch !== undefined ? { patch: e.patch } : {}),
+    ...(e.changeKind !== undefined ? { changeKind: e.changeKind } : {}),
+    ...(e.additions !== undefined ? { additions: e.additions } : {}),
+    ...(e.deletions !== undefined ? { deletions: e.deletions } : {}),
   };
 }
 
@@ -695,22 +719,7 @@ export function toRemoteMessageBody(raw: UnifiedMessage): RemoteMessageBody {
   if (raw.kind !== 'tool_call') return {};
   const c = raw.content;
   const rawTx = c?.progress?.transcript;
-  const transcript = rawTx?.length
-    ? rawTx.map((e) => ({
-        seq: e.seq,
-        kind: e.kind,
-        text: e.text == null ? undefined : e.text,
-        input: e.input == null ? undefined : e.input,
-        output: e.output == null ? undefined : e.output,
-        toolCallId: e.toolCallId,
-        toolKind: e.toolKind,
-        toolName: e.toolName,
-        streaming: e.streaming,
-        noticeLevel: e.noticeLevel,
-        ok: e.ok,
-        ts: e.ts,
-      }))
-    : undefined;
+  const transcript = rawTx?.length ? rawTx.map(toRemoteTranscriptEntry) : undefined;
   const events = c?.progress?.events?.length ? c.progress.events.map(toRemoteEvent) : undefined;
   const tail = c?.progress?.tail?.length ? c.progress.tail : undefined;
   return {

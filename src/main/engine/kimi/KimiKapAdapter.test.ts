@@ -6328,4 +6328,69 @@ describe('KimiKapAdapter KAP 1.0 (2.7.0) 协议演进与双代兼容', () => {
       await new Promise<void>((resolve) => wss.close(() => resolve()));
     }
   });
+
+  it('KapSubagentHistory 对 display.kind=diff 的工具调用透传 toolKind:edit 与 locations/diff（供子代理渲染 EditCard）', async () => {
+    const pushed: Array<Record<string, unknown>> = [];
+    const view = {
+      stream: {
+        pushText: () => undefined,
+        pushNotice: () => undefined,
+        setLine: () => undefined,
+        pushToolCall: (input: Record<string, unknown>) => pushed.push(input),
+        pushToolResult: () => undefined,
+      },
+    };
+    const history = new KapSubagentHistory({
+      getView: () => view,
+      api: async () => ({
+        turns: [
+          {
+            turn_id: 't1',
+            ordinal: 1,
+            kind: 'agent',
+            status: 'ended',
+            started_at: '2026-11-16T00:00:00.000Z',
+            steps: [],
+            items: [
+              {
+                type: 'tool_call',
+                item_id: 'tc-diff',
+                status: 'ended',
+                outcome: 'completed',
+                name: 'StrReplaceFile',
+                display: { kind: 'diff', path: 'src/kimi.ts', before: 'old\n', after: 'new\nline\n' },
+                input: { path: 'src/kimi.ts', edit: { old: 'old\n', new: 'new\nline\n' } },
+                output: 'ok',
+              },
+              {
+                type: 'tool_call',
+                item_id: 'tc-nodisp',
+                status: 'started',
+                name: 'StrReplaceFile',
+              },
+            ],
+          },
+        ],
+        has_more: false,
+      }),
+      pushNotice: () => undefined,
+      markHistoryReady: () => undefined,
+      audit: () => undefined,
+      sessionId: () => 'sess-1',
+    });
+    await history.seed('child-diff');
+    expect(pushed).toHaveLength(2);
+    expect(pushed[0]).toMatchObject({
+      toolCallId: 'tc-diff',
+      toolName: 'StrReplaceFile',
+      toolKind: 'edit',
+      locations: ['src/kimi.ts'],
+      diff: { path: 'src/kimi.ts', oldText: 'old\n', newText: 'new\nline\n' },
+    });
+    expect(pushed[1]).toMatchObject({
+      toolCallId: 'tc-nodisp',
+      toolName: 'StrReplaceFile',
+      toolKind: 'other',
+    });
+  });
 });

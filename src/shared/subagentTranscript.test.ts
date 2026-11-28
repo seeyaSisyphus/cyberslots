@@ -665,4 +665,224 @@ describe('buildTranscriptMessages 多波次续跑（kind: user + 分回合 turn_
       }),
     ).toBe(false);
   });
+
+  it('编辑类工具在实时增量、结果配对与历史回放时均完整保留或从 input JSON 还原 diff / patch / locations（且不丢于 tool_result）', () => {
+    const msgs = buildTranscriptMessages(
+      [
+        // 1. 历史只有 input JSON 的编辑条目
+        {
+          seq: 1,
+          kind: 'tool_call',
+          toolCallId: 'e-hist',
+          toolName: 'replace_file_content',
+          toolKind: 'edit',
+          text: 'Edit src/a.ts',
+          input: JSON.stringify({
+            TargetFile: 'src/a.ts',
+            TargetContent: 'alpha\n',
+            ReplacementContent: 'beta\ngamma\n',
+          }),
+          ts: 100,
+        },
+        { seq: 2, kind: 'tool_result', toolCallId: 'e-hist', ok: true, output: 'done', ts: 101 },
+        // 2. XAgent/ACP 首帧裸 in_progress，随后就地 patch 结构化 diff，最终以 tool_result 收尾
+        {
+          seq: 3,
+          kind: 'tool_call',
+          toolCallId: 'e-live',
+          toolKind: 'edit',
+          text: 'Edit scripts/engine-candidate-eval.mjs',
+          streaming: true,
+          ts: 102,
+        },
+        {
+          seq: 4,
+          kind: 'tool_call',
+          toolCallId: 'e-live',
+          toolKind: 'edit',
+          toolName: 'edit_file',
+          text: 'Edited scripts/engine-candidate-eval.mjs',
+          locations: ['scripts/engine-candidate-eval.mjs'],
+          diff: { path: 'scripts/engine-candidate-eval.mjs', oldText: 'v1', newText: 'v2' },
+          changeKind: 'modify',
+          additions: 1,
+          deletions: 1,
+          ts: 103,
+        },
+        { seq: 5, kind: 'tool_result', toolCallId: 'e-live', ok: true, output: 'Applied', ts: 104 },
+        // 3. DSH apply_patch：结构化 locations/diff 在 tool_result 上补回
+        {
+          seq: 6,
+          kind: 'tool_call',
+          toolCallId: 'e-dsh',
+          toolName: 'apply_patch',
+          toolKind: 'edit',
+          text: 'apply_patch',
+          ts: 105,
+        },
+        {
+          seq: 7,
+          kind: 'tool_result',
+          toolCallId: 'e-dsh',
+          ok: true,
+          output: 'patched',
+          locations: ['src/dsh.ts'],
+          diff: { path: 'src/dsh.ts', oldText: 'a', newText: 'b' },
+          ts: 106,
+        },
+      ],
+      { closed: false },
+    );
+
+    expect(msgs).toHaveLength(3);
+    expect(msgs[0]).toMatchObject({
+      kind: 'tool_call',
+      status: 'completed',
+      locations: ['src/a.ts'],
+      content: {
+        text: 'done',
+        diff: { path: 'src/a.ts', oldText: 'alpha\n', newText: 'beta\ngamma\n' },
+      },
+    });
+    expect(msgs[0]!.content?.changeKind).toBeUndefined();
+
+    expect(msgs[1]).toMatchObject({
+      kind: 'tool_call',
+      status: 'completed',
+      toolName: 'edit_file',
+      locations: ['scripts/engine-candidate-eval.mjs'],
+      content: {
+        text: 'Applied',
+        diff: { path: 'scripts/engine-candidate-eval.mjs', oldText: 'v1', newText: 'v2' },
+        changeKind: 'modify',
+        additions: 1,
+        deletions: 1,
+      },
+    });
+
+    expect(msgs[2]).toMatchObject({
+      kind: 'tool_call',
+      status: 'completed',
+      locations: ['src/dsh.ts'],
+      content: {
+        text: 'patched',
+        diff: { path: 'src/dsh.ts', oldText: 'a', newText: 'b' },
+      },
+    });
+  });
+
+  it('toolKind 为空/other/write 的编辑工具统一归一为 edit；多文件 locations 不被 tool_result 单 diff 缩窄', () => {
+    const msgs = buildTranscriptMessages(
+      [
+        {
+          seq: 1,
+          kind: 'tool_call',
+          toolCallId: 'k-empty',
+          toolName: 'StrReplaceFile',
+          toolKind: '',
+          text: 'StrReplaceFile',
+          ts: 1,
+        },
+        {
+          seq: 2,
+          kind: 'tool_call',
+          toolCallId: 'w-kind',
+          toolName: 'Write',
+          toolKind: 'write',
+          text: 'Write src/w.ts',
+          input: JSON.stringify({ file_path: 'src/w.ts', content: 'hi\n' }),
+          ts: 2,
+        },
+        {
+          seq: 3,
+          kind: 'tool_call',
+          toolCallId: 'multi-1',
+          toolName: 'apply_patch',
+          toolKind: 'edit',
+          text: 'apply_patch',
+          input: '*** Begin Patch\n*** Update File: src/a.ts\n@@\n-1\n+2\n*** Update File: src/b.ts\n@@\n-3\n+4\n*** End Patch',
+          ts: 3,
+        },
+        {
+          seq: 4,
+          kind: 'tool_result',
+          toolCallId: 'multi-1',
+          ok: true,
+          output: 'Applied',
+          // 模拟上游 pickStructuredEditPayload 从单文件 diff.path 自动合成 locations 的形态
+          locations: ['src/a.ts'],
+          diff: { path: 'src/a.ts', oldText: '1', newText: '2' },
+          ts: 4,
+        },
+        {
+          seq: 5,
+          kind: 'tool_call',
+          toolCallId: 'hist-view',
+          toolName: 'str_replace_editor',
+          toolKind: 'edit',
+          text: 'str_replace_editor',
+          input: JSON.stringify({ command: 'view', path: 'src/v.ts' }),
+          ts: 5,
+        },
+        // 重复 tool_call 携带空 input（或无 input）且仍标 toolKind:'edit' 时不得把已归一的 read 翻回 edit
+        {
+          seq: 6,
+          kind: 'tool_call',
+          toolCallId: 'hist-view',
+          toolName: 'str_replace_editor',
+          toolKind: 'edit',
+          text: 'str_replace_editor',
+          input: '',
+          ts: 6,
+        },
+        {
+          seq: 7,
+          kind: 'tool_result',
+          toolCallId: 'hist-view',
+          ok: true,
+          output: 'file contents',
+          ts: 7,
+        },
+        // 孤立 tool_result 只在 text 携带 str_replace_editor 时同样归一为 read
+        {
+          seq: 8,
+          kind: 'tool_result',
+          toolCallId: 'orphan-view',
+          toolKind: 'edit',
+          text: 'str_replace_editor',
+          input: JSON.stringify({ command: 'view', path: 'src/orphan.ts' }),
+          ok: true,
+          output: 'orphan contents',
+          ts: 8,
+        },
+      ],
+      { closed: false },
+    );
+
+    expect(msgs[0]).toMatchObject({ kind: 'tool_call', toolKind: 'edit', status: 'in_progress' });
+    expect(msgs[1]).toMatchObject({
+      kind: 'tool_call',
+      toolKind: 'edit',
+      locations: ['src/w.ts'],
+      content: { diff: { path: 'src/w.ts', newText: 'hi\n' } },
+    });
+    expect(msgs[2]).toMatchObject({
+      kind: 'tool_call',
+      toolKind: 'edit',
+      locations: ['src/a.ts', 'src/b.ts'],
+      content: { patch: expect.stringContaining('@@ src/b.ts @@') },
+    });
+    expect(msgs[3]).toMatchObject({
+      kind: 'tool_call',
+      toolKind: 'read',
+      status: 'completed',
+      content: { text: 'file contents' },
+    });
+    expect(msgs[4]).toMatchObject({
+      kind: 'tool_call',
+      toolKind: 'read',
+      status: 'completed',
+      content: { text: 'orphan contents' },
+    });
+  });
 });

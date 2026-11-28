@@ -1601,4 +1601,62 @@ describe('toRemoteMessages — 交互策略字段逐字段透传', () => {
     expect(body.subagent?.wave).toBe(2);
     expect(body.progress?.transcript?.[1]).toMatchObject({ kind: 'user', text: 'Wave 2 prompt' });
   });
+
+  it('toRemoteMessages 与 toRemoteMessageBody 原样透传子代理转录条目的结构化编辑字段并在缺失时不增键', () => {
+    const msg = {
+      kind: 'tool_call',
+      id: 'task-edit-1',
+      turnId: 1,
+      toolCallId: 'task-edit-1',
+      title: 'Subagent',
+      toolKind: 'task',
+      toolName: 'Agent',
+      status: 'completed',
+      createdAt: 1,
+      content: {
+        text: 'done',
+        subagent: { agentType: 'coder', stats: { totalTokens: 10, totalToolUseCount: 2 } },
+        progress: {
+          line: 'done',
+          transcript: [
+            {
+              seq: 1,
+              kind: 'tool_call',
+              toolCallId: 'e1',
+              toolName: 'Edit',
+              toolKind: 'edit',
+              text: 'Edit src/a.ts',
+              locations: ['src/a.ts'],
+              diff: { path: 'src/a.ts', oldText: 'old', newText: 'new' },
+              patch: '@@ -1 +1 @@\n-old\n+new',
+              changeKind: 'modify',
+              additions: 1,
+              deletions: 1,
+              ts: 1,
+            },
+            { seq: 2, kind: 'text', text: 'ok', ts: 2 },
+          ],
+        },
+      },
+    } as UnifiedMessage;
+
+    const remote = toRemoteMessages([msg], 'zh');
+    const card = remote[0] as Extract<typeof remote[number], { kind: 'tool_call' }>;
+    expect(card.task?.progress?.transcript?.[0]).toMatchObject({
+      locations: ['src/a.ts'],
+      diff: { path: 'src/a.ts', oldText: 'old', newText: 'new' },
+      patch: '@@ -1 +1 @@\n-old\n+new',
+      changeKind: 'modify',
+      additions: 1,
+      deletions: 1,
+    });
+    expect('diff' in (card.task?.progress?.transcript?.[1] ?? {})).toBe(false);
+
+    const body = toRemoteMessageBody(msg);
+    expect(body.progress?.transcript?.[0]).toMatchObject({
+      locations: ['src/a.ts'],
+      diff: { path: 'src/a.ts', oldText: 'old', newText: 'new' },
+      changeKind: 'modify',
+    });
+  });
 });

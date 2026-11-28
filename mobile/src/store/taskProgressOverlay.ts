@@ -192,15 +192,41 @@ export function pruneTaskProgressForSession(curMap: TaskProgressMap, sessionId: 
   return next;
 }
 
+function entryPayloadLength(e: RemoteTranscriptEntry): number {
+  return (
+    (e.text?.length ?? 0) +
+    (e.input?.length ?? 0) +
+    (e.output?.length ?? 0) +
+    (e.patch?.length ?? 0) +
+    (e.diff?.oldText?.length ?? 0) +
+    (e.diff?.newText?.length ?? 0)
+  );
+}
+
+function entryEditMetaCount(e: RemoteTranscriptEntry): number {
+  let n = 0;
+  if (e.locations?.length) n += 1;
+  if (e.diff !== undefined) n += 1;
+  if (e.patch !== undefined) n += 1;
+  if (e.changeKind !== undefined) n += 1;
+  if (e.additions !== undefined) n += 1;
+  if (e.deletions !== undefined) n += 1;
+  return n;
+}
+
 function isEntryMoreAdvanced(cand: RemoteTranscriptEntry, base: RemoteTranscriptEntry): boolean {
   const candSettled = cand.streaming !== true;
   const baseSettled = base.streaming !== true;
   if (candSettled !== baseSettled) return candSettled;
   if (cand.ok !== undefined && base.ok === undefined) return true;
   if (cand.ok === undefined && base.ok !== undefined) return false;
-  const candLen = (cand.text?.length ?? 0) + (cand.input?.length ?? 0) + (cand.output?.length ?? 0);
-  const baseLen = (base.text?.length ?? 0) + (base.input?.length ?? 0) + (base.output?.length ?? 0);
-  return candLen >= baseLen;
+  const candHasStructured = cand.diff !== undefined || cand.patch !== undefined;
+  const baseHasStructured = base.diff !== undefined || base.patch !== undefined;
+  if (candHasStructured !== baseHasStructured) return candHasStructured;
+  const candMeta = entryEditMetaCount(cand);
+  const baseMeta = entryEditMetaCount(base);
+  if (candMeta < baseMeta) return false;
+  return entryPayloadLength(cand) >= entryPayloadLength(base);
 }
 
 export function mergeLiveTranscript(params: {

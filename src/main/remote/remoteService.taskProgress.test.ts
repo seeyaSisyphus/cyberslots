@@ -295,4 +295,55 @@ describe('RemoteService session.taskProgress 增量推送', () => {
       { seq: 2, kind: 'user', text: 'Wave 2 instruction', ts: 2 },
     ]);
   });
+
+  it('同 seq 编辑条目补齐 diff / additions / deletions 后签名变化并触发推送', () => {
+    vi.useFakeTimers();
+    let current = makeTaskMsg({
+      status: 'in_progress',
+      line: 'editing',
+      transcript: [
+        {
+          seq: 1,
+          kind: 'tool_call',
+          toolCallId: 'tc-e',
+          toolName: 'edit_file',
+          toolKind: 'edit',
+          text: 'Edit src/a.ts',
+          ts: 1,
+        },
+      ],
+    });
+    const { svc, taskPushes } = makeService(() => [current]);
+    svc.ingestEngineEvents([envFor(current)]);
+    vi.advanceTimersByTime(310);
+    const firstLen = taskPushes().length;
+
+    current = makeTaskMsg({
+      status: 'in_progress',
+      line: 'editing',
+      transcript: [
+        {
+          seq: 1,
+          kind: 'tool_call',
+          toolCallId: 'tc-e',
+          toolName: 'edit_file',
+          toolKind: 'edit',
+          text: 'Edit src/a.ts',
+          locations: ['src/a.ts'],
+          diff: { path: 'src/a.ts', oldText: 'a', newText: 'b' },
+          additions: 1,
+          deletions: 1,
+          ts: 1,
+        },
+      ],
+    });
+    svc.ingestEngineEvents([envFor(current)]);
+    vi.advanceTimersByTime(310);
+    expect(taskPushes().length).toBeGreaterThan(firstLen);
+    expect(taskPushes().at(-1)?.transcript?.[0]).toMatchObject({
+      diff: { path: 'src/a.ts', oldText: 'a', newText: 'b' },
+      additions: 1,
+      deletions: 1,
+    });
+  });
 });

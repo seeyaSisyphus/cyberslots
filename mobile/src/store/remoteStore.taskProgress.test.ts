@@ -273,4 +273,99 @@ describe('remoteStore taskProgress 叠加层', () => {
     expect(epochOverlay?.status).toBe('in_progress');
     expect(epochOverlay?.transcript?.map((e) => e.text)).toEqual(['Epoch 2 Live']);
   });
+
+  it('同 seq 合并保护结构化编辑字段：旧 overlay 不抹除 base 的 diff/locations，新 overlay 可补齐 diff', () => {
+    const staleOverlayDropped = resolveEffectiveTaskState({
+      msgStatus: 'in_progress',
+      taskView: {
+        progress: {
+          transcript: [
+            {
+              seq: 10,
+              kind: 'tool_call',
+              toolCallId: 'e1',
+              toolName: 'edit_file',
+              toolKind: 'edit',
+              text: 'Edit src/a.ts',
+              locations: ['src/a.ts'],
+              diff: { path: 'src/a.ts', oldText: 'old\n', newText: 'new\n' },
+              additions: 1,
+              deletions: 1,
+              ts: 10,
+            },
+          ],
+        },
+      },
+      bodyProgress: undefined,
+      overlay: {
+        sessionId: 's1',
+        messageId: 'm-edit',
+        status: 'in_progress',
+        updatedAt: 1,
+        transcript: [
+          {
+            seq: 10,
+            kind: 'tool_call',
+            toolCallId: 'e1',
+            toolName: 'edit_file',
+            toolKind: 'edit',
+            text: 'Edit src/a.ts (same-length extra)',
+            ts: 10,
+          },
+        ],
+      },
+    });
+    expect(staleOverlayDropped.transcript[0]?.diff).toEqual({
+      path: 'src/a.ts',
+      oldText: 'old\n',
+      newText: 'new\n',
+    });
+    expect(staleOverlayDropped.transcript[0]?.locations).toEqual(['src/a.ts']);
+
+    const newerOverlayUpgraded = resolveEffectiveTaskState({
+      msgStatus: 'in_progress',
+      taskView: {
+        progress: {
+          transcript: [
+            {
+              seq: 10,
+              kind: 'tool_call',
+              toolCallId: 'e1',
+              toolName: 'edit_file',
+              toolKind: 'edit',
+              text: 'Edit src/a.ts',
+              ts: 10,
+            },
+          ],
+        },
+      },
+      bodyProgress: undefined,
+      overlay: {
+        sessionId: 's1',
+        messageId: 'm-edit',
+        status: 'in_progress',
+        updatedAt: 2,
+        transcript: [
+          {
+            seq: 10,
+            kind: 'tool_call',
+            toolCallId: 'e1',
+            toolName: 'edit_file',
+            toolKind: 'edit',
+            text: 'Edit src/a.ts',
+            locations: ['src/a.ts'],
+            diff: { path: 'src/a.ts', oldText: 'a', newText: 'b' },
+            additions: 1,
+            deletions: 1,
+            ts: 10,
+          },
+        ],
+      },
+    });
+    expect(newerOverlayUpgraded.transcript[0]?.diff).toEqual({
+      path: 'src/a.ts',
+      oldText: 'a',
+      newText: 'b',
+    });
+  });
 });

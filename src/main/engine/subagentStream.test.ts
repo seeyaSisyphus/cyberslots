@@ -425,4 +425,50 @@ describe('subagentStream 对抗评审补充', () => {
     expect(snap).toHaveLength(1);
     expect(stream.transcript).toHaveLength(2);
   });
+
+  it('pushToolCall / patchTool / pushToolResult 完整保留与就地修补结构化编辑字段', () => {
+    const { stream, frames } = makeStream();
+    stream.pushToolCall({
+      toolCallId: 'edit-1',
+      toolName: 'edit_file',
+      toolKind: 'edit',
+      text: 'Edit src/a.ts',
+      locations: ['src/a.ts'],
+    });
+    expect(stream.transcript[0]).toMatchObject({
+      kind: 'tool_call',
+      locations: ['src/a.ts'],
+    });
+
+    const patched = stream.patchTool('edit-1', {
+      diff: { path: 'src/a.ts', oldText: 'old', newText: 'new' },
+      changeKind: 'modify',
+      additions: 1,
+      deletions: 1,
+    });
+    expect(patched).toBe(true);
+    expect(stream.transcript[0]).toMatchObject({
+      diff: { path: 'src/a.ts', oldText: 'old', newText: 'new' },
+      changeKind: 'modify',
+      additions: 1,
+      deletions: 1,
+    });
+    expect(frames.at(-1)?.transcript?.[0]).toMatchObject({
+      diff: { path: 'src/a.ts', oldText: 'old', newText: 'new' },
+      changeKind: 'modify',
+    });
+
+    stream.pushToolResult({
+      toolCallId: 'edit-2',
+      output: 'ok',
+      ok: true,
+      locations: ['src/b.ts'],
+      patch: '@@ -1 +1 @@\n-x\n+y',
+    });
+    expect(stream.transcript[1]).toMatchObject({
+      kind: 'tool_result',
+      locations: ['src/b.ts'],
+      patch: '@@ -1 +1 @@\n-x\n+y',
+    });
+  });
 });

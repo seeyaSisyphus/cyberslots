@@ -6,6 +6,7 @@
  * 也复用本模块提供的 `bookChildUsage` / `childTotalTokens`。
  */
 
+import { pickStructuredEditPayload } from '@shared/subagentEditExtract';
 import { compatAudit } from '../compatAudit';
 import {
   reportProtocolIssue,
@@ -14,9 +15,11 @@ import {
 } from '../ir';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent, type ToolCardFrame } from '../toolCard';
+import { dshPatchCardParts } from './dshPatchCard';
 import type { DshServerHost } from './DshServerHost';
 import type { DshSubagentBackground } from './DshSubagentBackground';
 import { dshSubagentClaimCard } from './dshSubagentCard';
+import { dshSubagentToolCallMeta } from './dshTranscript';
 import {
   jobSettlementStatus,
   normalizeSubagentMode,
@@ -467,13 +470,20 @@ export class DshSubagentRuntime {
         state.attemptText = '';
         state.attemptThinking = '';
         state.stream.clearLineSource();
-        state.stream.pushToolCall({ toolCallId: evt.callId, toolName: evt.name, input: evt.argumentsText });
+        state.stream.pushToolCall({
+          toolCallId: evt.callId,
+          toolName: evt.name,
+          input: evt.argumentsText,
+          ...dshSubagentToolCallMeta(evt.name, evt.argumentsText),
+        });
         return;
-      case 'toolResult':
-        if (!state.stream.patchTool(evt.callId, { ok: !evt.isError, output: evt.text })) {
-          state.stream.pushToolResult({ toolCallId: evt.callId, output: evt.text, ok: !evt.isError });
+      case 'toolResult': {
+        const editPatch = pickStructuredEditPayload(dshPatchCardParts(evt.meta));
+        if (!state.stream.patchTool(evt.callId, { ok: !evt.isError, output: evt.text, ...editPatch })) {
+          state.stream.pushToolResult({ toolCallId: evt.callId, output: evt.text, ok: !evt.isError, ...editPatch });
         }
         return;
+      }
       case 'streamError': {
         if (evt.sessionId !== childId) return;
         compatAudit.record('dsh', 'rejected-method', 'session/follow(subagent)', evt.message);

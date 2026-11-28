@@ -5,6 +5,7 @@ import { editChangeCounts } from '@shared/editChangeCounts';
 import { fmtDurationShort } from '@shared/format';
 import { deriveMonitorCardViewModel } from '@shared/monitorCardViewModel';
 import { findingLine, REVIEW_OUTCOME_LABEL_KEY } from '@shared/reviewFindings';
+import { EDIT_VERB_PREFIX_RE } from '@shared/subagentEditExtract';
 import { assertNever, toolPresentationOf } from '@shared/toolPresentation';
 import { isToolCallActive } from '@shared/toolCallActivity';
 import { useT } from '../i18n';
@@ -313,7 +314,7 @@ export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const [open, setOpen] = useState(false);
   const active = isToolCallActive(msg);
   const proposed = msg.status === 'proposed';
-  const rawTarget = (msg.locations?.[0] ?? msg.diff?.path ?? msg.title.replace(/^(?:edit|write|patch|modify)\s+/i, '')).trim();
+  const rawTarget = (msg.locations?.[0] ?? msg.diff?.path ?? msg.title.replace(EDIT_VERB_PREFIX_RE, '')).trim();
   const file = rawTarget.split(/[\\/]/).pop()?.trim() || rawTarget;
   const { body, loading, ensure } = useMessageBody(msg);
   const { patch: effPatch, diff: effDiff, detail: effDetail, hasLoadedBody, hasDetail: bodyHasDetail } = resolveEditCardBody(msg, body, active);

@@ -4,6 +4,7 @@
  */
 
 import type { ToolCallStatus } from '@shared/types';
+import { pickStructuredEditPayload } from '@shared/subagentEditExtract';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { BackgroundLedger } from '../backgroundLedger';
@@ -545,12 +546,18 @@ export class KapSubagentEvents {
       const toolCallId = p.toolCallId == null ? undefined : String(p.toolCallId);
       view.recordToolCall?.(toolCallId || undefined, rawName ?? '');
       const input = p.args == null ? '' : JSON.stringify(p.args);
-      const toolKind = this.host.displayView(p.display as Json | undefined).toolKind ?? 'other';
+      const viewData = this.host.displayView(p.display as Json | undefined);
+      const toolKind = viewData.toolKind ?? 'other';
+      const editPayload = pickStructuredEditPayload({
+        locations: viewData.locations,
+        ...viewData.content,
+      });
       const patch = {
         ...(displayText ? { text: displayText } : {}),
         ...(rawName ? { toolName: rawName } : {}),
         ...(input ? { input } : {}),
         ...(toolKind !== 'other' ? { toolKind } : {}),
+        ...editPayload,
       };
       // KAP 对同一 toolCallId 先发裸 started（仅工具名），入参/display 就绪后再发一次
       // enriched tool.call.started：二次到达原地 patch 同 seq 条目，绝不再 push 第二条
@@ -562,6 +569,7 @@ export class KapSubagentEvents {
           input,
           toolCallId,
           toolKind,
+          ...editPayload,
         });
       }
       return;

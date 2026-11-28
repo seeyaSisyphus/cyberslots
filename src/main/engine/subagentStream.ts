@@ -248,6 +248,12 @@ export class SubagentStream {
     /** 工具入参 JSON 原文（全文，不计大小）。 */
     input?: string;
     toolKind?: string;
+    locations?: string[];
+    diff?: { path: string; oldText?: string; newText?: string };
+    patch?: string;
+    changeKind?: 'add' | 'modify' | 'delete';
+    additions?: number;
+    deletions?: number;
     ts?: number;
   }): void {
     // **有值才建键**（与 `toolCard` 同一条纪律）：`text` 缺省时若写死 `''`，
@@ -262,6 +268,12 @@ export class SubagentStream {
       input: input.input,
       toolCallId: input.toolCallId,
       toolKind: input.toolKind,
+      ...(input.locations !== undefined ? { locations: input.locations } : {}),
+      ...(input.diff !== undefined ? { diff: input.diff } : {}),
+      ...(input.patch !== undefined ? { patch: input.patch } : {}),
+      ...(input.changeKind !== undefined ? { changeKind: input.changeKind } : {}),
+      ...(input.additions !== undefined ? { additions: input.additions } : {}),
+      ...(input.deletions !== undefined ? { deletions: input.deletions } : {}),
       ...(input.ts !== undefined ? { ts: input.ts } : {}),
     });
   }
@@ -273,6 +285,12 @@ export class SubagentStream {
     text?: string;
     output?: string;
     ok?: boolean;
+    locations?: string[];
+    diff?: { path: string; oldText?: string; newText?: string };
+    patch?: string;
+    changeKind?: 'add' | 'modify' | 'delete';
+    additions?: number;
+    deletions?: number;
     ts?: number;
   }): void {
     const text = input.text ?? input.toolName;
@@ -282,6 +300,12 @@ export class SubagentStream {
       output: input.output,
       toolCallId: input.toolCallId,
       ok: input.ok !== false,
+      ...(input.locations !== undefined ? { locations: input.locations } : {}),
+      ...(input.diff !== undefined ? { diff: input.diff } : {}),
+      ...(input.patch !== undefined ? { patch: input.patch } : {}),
+      ...(input.changeKind !== undefined ? { changeKind: input.changeKind } : {}),
+      ...(input.additions !== undefined ? { additions: input.additions } : {}),
+      ...(input.deletions !== undefined ? { deletions: input.deletions } : {}),
       ...(input.ts !== undefined ? { ts: input.ts } : {}),
     });
   }
@@ -310,6 +334,12 @@ export class SubagentStream {
       toolKind?: string;
       toolName?: string;
       streaming?: boolean;
+      locations?: string[];
+      diff?: { path: string; oldText?: string; newText?: string };
+      patch?: string;
+      changeKind?: 'add' | 'modify' | 'delete';
+      additions?: number;
+      deletions?: number;
     },
   ): boolean {
     const idx = this.entries.findIndex((e) => e.kind === 'tool_call' && e.toolCallId === toolCallId);
@@ -322,6 +352,12 @@ export class SubagentStream {
     if (patch.toolKind !== undefined) patched.toolKind = patch.toolKind;
     if (patch.toolName !== undefined) patched.toolName = patch.toolName;
     if (patch.streaming !== undefined) patched.streaming = patch.streaming;
+    if (patch.locations !== undefined) patched.locations = patch.locations;
+    if (patch.diff !== undefined) patched.diff = patch.diff;
+    if (patch.patch !== undefined) patched.patch = patch.patch;
+    if (patch.changeKind !== undefined) patched.changeKind = patch.changeKind;
+    if (patch.additions !== undefined) patched.additions = patch.additions;
+    if (patch.deletions !== undefined) patched.deletions = patch.deletions;
     this.entries[idx] = patched; // 写时复制（同上：不得追溯改写已下发的帧）
     // 修补的是历史条目（非 open 段）→ 立发，不等尾沿窗口。
     this.host.emit({ line: this.lineText, transcript: [patched] });

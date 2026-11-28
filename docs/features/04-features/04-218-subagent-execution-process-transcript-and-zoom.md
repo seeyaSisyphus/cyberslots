@@ -1040,3 +1040,66 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 - **待用户实测**：① 派子代理完成 Wave 1 → 父代理 `send_message` 复醒 → 双端打开原卡：仍是同一张卡，Wave 1 过程与 `send_message` 报告完整保留，续跑指令以用户气泡出现，进行中不再显示 Wave 1「结果摘要」；② Wave 2 收口后摘要刷新为最新一轮、`Worked for` 分波耗时合理；③ 续跑期间在手机端点开过大报告卡（延迟正文）→ Wave 2 结束后重新打开能刷出最新正文；④ 重启应用后再复醒历史子代理，波次与卡片仍能续上。
 
 > [← 返回功能索引](../index.md)
+
+## 30. 子代理过程流的编辑调用复用主对话 `EditCard`：结构化编辑元数据从入参还原 · `eval` 误判与只读 `view` 分流（2026-11-28，功能设计遗漏补齐，新增契约 726）
+
+### 30.1 用户诉求与判据
+
+用户附子代理过程流截图问「**子代理里的编辑文件，不像正文一样是编辑卡吗？就一个 edited？**」，追问「**为何不复用**」后下令「**处理好**」，并要求连派审核子代理走「有问题修复再审核」的 loop（5 轮原生只读审核子代理（含终审）逐轮复审，多轮 Major / Minor 全量闭环；Kimi XAgent 通道因 KAP 侧立即失败未参与结论）。
+
+- **判据：四处功能设计遗漏（非纯代码 bug）**
+  - ⓐ **叶子插槽只规划了 `shell` / `line` 两档** —— 主对话 `MessageItem.ToolCallItem` 早已按 `toolPresentationOf` 全量分派 `EditCard`，而子代理转录内核 `EntryLine` 只判 `shell → ShellCard`、其余一律 `ToolLine`，`TRANSCRIPT_LEAVES` 也没给 `EditCard` 留槽位 —— 子代理里改文件只能读成一行 `| Edited xxx`（点开是纯文本），属「同一交互在主对话规划了编辑卡、在子代理过程流没规划」。
+  - ⓑ **结构化编辑数据只有「引擎显式上报」一条通道** —— `SubagentTranscriptEntry` 从设计起只承载 `text` / `input` / `output` / `toolKind`，而 Claude / Antigravity / OMP / DSH / Kimi 的历史与部分实时转录只把工具入参 JSON 落在 `input` 里；`diff` / `patch` / `locations` / `changeKind` / 增删统计一律没有，即使接上卡片也只有边框与文件名。
+  - ⓒ **远端投影、节流与手机叠加层按「文本三元组」规划** —— `toRemoteMessageBody` 手抄条目字段，`entrySignature` / `transcriptLength` 只算 `text + input + output`，手机 `isEntryMoreAdvanced` 只比这三者长度 —— 编辑字段过不了端，且同 `seq` 增量补全 `diff` 后会被旧 overlay 判成「不更新」。
+  - ⓓ **行标签只按真工具名规划** —— ACP 首帧缺 `toolName` 时把 `title`（`Edit scripts/engine-candidate-eval.mjs`）抄进 `toolName`，`TOOL_VERBS` 的 `eval` 正则直接命中文件名 ⇒ `Evaluated engine-candidate-eval.mjs`；同一处还漏了 DSH 只读命令 `str_replace_editor view`（被当成编辑卡）。
+
+### 30.2 共享抽取层（`src/shared/subagentEditExtract.ts`，双端唯一真源）
+
+- **契约字段**：`SubagentTranscriptEntry` / `RemoteTranscriptEntry` 增可选 `locations` / `diff` / `patch` / `changeKind` / `additions` / `deletions`；一律「有值才写键」，缺失不增字段（旧转录、旧快照零变化）。
+- **`pickStructuredEditPayload`** —— 显式结构化字段归一：`diff` 仅在至少一侧带 `oldText` / `newText` 时保留（只有路径时降为 `locations`，避免 `EditCard` 被空 `DiffView` 遮住正文），缺 `locations` 时用 `diff.path` 合成一条。
+- **`extractSubagentEditMeta`** —— 从入参 JSON 还原（仅编辑类工具参与，只读与 `todo*` 一律跳过）：
+  - Claude `Edit` / `Write` / `MultiEdit`（`file_path` + `old_string` / `new_string` / `content` / `edits[]`）；
+  - Antigravity `edit_file` / `write_to_file` / `replace_file_content` / `multi_replace_file_content`（`TargetFile` + `TargetContent` / `ReplacementContent` / `CodeContent`）；
+  - OMP `edit` / `write`；
+  - DSH `edit` / `write` / `str_replace_editor` / `apply_patch`（`*** Begin Patch` 多文件解析出全部 `locations` + patch 原文）；
+  - Kimi `StrReplaceFile` / `WriteFile`（`edit.{old,new}` / `content`）。
+  - 多块编辑（`edits[]` / `ReplacementChunks`）用 `diffRows` 的 `buildRows` / `foldRows` 合成带 hunk 头的 patch；`changeKind` 只在引擎显式上报时保留（契约 110，严禁伪造 `'M'`）。
+- **`stripEditVerbPrefix` / `EDIT_VERB_PREFIX_RE`** —— 双端剥 `Edit ` / `Edited ` / `Wrote ` / `Written ` / `Patched ` / `Modified ` 等前缀；无扩展名的状态词（`Edit failed` / `Write error`）不当作文件路径；虚拟路径（`htmlpreview:` 等）一律不收集。
+- **`isStrReplaceViewCommand` / `isEditLikeTool`** —— `str_replace_editor` 且入参 `command: 'view'` 判为只读；编辑判定优先相信非 `other` 的显式 `toolKind`。
+
+### 30.3 转录还原（`src/shared/subagentTranscript.ts`）
+
+- 四条分支（新建条目 / 同 `toolCallId` 增量合并 / `tool_result` 配对 / 孤立 `tool_result`）都合入编辑字段，**`tool_result` 不再用 `{ text }` 覆写掉前序 `diff` / `patch` / `locations`**。
+- `mergeToolContent`：text 与结构化载荷各自独立合并（`tool_result` 只回结果时保留入参侧还原出的 diff）；`mergeEditLocations`：`tool_result` 只带单文件 `diff`（含由 `diff.path` 合成的单路径）时不得缩窄前序多文件 `locations`（multi-file `apply_patch` 典型）。
+- `normalizeEditTranscriptKind`：`toolKind: 'write'` → `'edit'`；`'other'` 但识别为编辑工具 → `'edit'`；历史误标的 `str_replace_editor view` → `'read'`（重复 `tool_call` 的空串 / 缺省 `input` 也保持 `'read'`，不被后续帧翻回 `'edit'`）。孤立 `tool_result` 用 `toolName ?? text` 参与判定，与 `tool_call` 同口径。
+- 产物类型 `TranscriptMessage` 增顶层 `locations` 与 `content` 内的结构化五元组，桌面 `asToolCall` / 手机 `toRemote` 直接透传。
+
+### 30.4 双端呈现
+
+- **共享判据** —— `toolPresentationOf` 把 `patch`（顶层与 `content.patch`）与 `diff` 并列为编辑强信号：`toolKind` 落成 `other`、但带结构化编辑产物的条目照样按编辑卡呈现（存量子代理转录无需重跑即可修）。
+- **桌面** —— `stream/TranscriptItem.tsx` 的 `TranscriptLeaves` 新增 `EditCard: (props: { msg: ToolCallMsg; sessionId: string })` 槽位，`sessionId` 由 `TranscriptPane` → `TranscriptItem` → `RowLine` / `EntryLine` 透传；`EntryLine` 按 `toolPresentationOf` 派发 `edit → EditCard` / `shell → ShellCard` / 其余 `ToolLine`。`SubagentTranscript.tsx` 把主对话同款 `stream/leaves/EditCard` 注入 `TRANSCRIPT_LEAVES` —— 卡内过程流、终态 `Worked for` 展开行、`⤢` `SubagentTranscriptModal` 三处同构；`asToolCall` 带上 `locations`（卡片文件名与「跳到变更面板」判据）。
+- **手机** —— `mobile/src/components/SubagentTranscript.tsx` 的 `toRemote` 透传 `locations` / `diff` / `patch` / `changeKind` / `additions` / `deletions`；`ToolLeafCards.EditCard` 复用共享 `EDIT_VERB_PREFIX_RE` 剥标题前缀（不再各自手写一份）；`mobile/src/store/taskProgressOverlay.ts` 的 `isEntryMoreAdvanced` 改为先比「有无结构化 `diff` / `patch`」、再比编辑元数据项数，最后才比负载长度 —— 同 `seq` 增量补全 diff 不再被旧 overlay 覆写。
+
+### 30.5 适配与传输链路透传
+
+- **流内核** `src/main/engine/subagentStream.ts`：`pushToolCall` / `pushToolResult` / `patchTool` 接受编辑六元组，`patchTool` 写时复制（不追溯改写已下发帧），补历史条目时立即发帧。
+- **远端投影** `src/main/remote/settingsProjection.ts`：`toRemoteTranscriptEntry` 成为唯一投影（`toRemoteMessageBody` 复用之，删掉手抄分支），`transcriptLength` 计入 `patch` 与 `diff` 正文；`taskProgressCoalescer.ts` 的 `entrySignature` / `transcriptCharLength` 同源 —— 增量补全编辑字段会触发一次推送。
+- **DSH** `dshTranscript.ts` / `dshSubagentRuntime.ts`：`mapDshToolKind` 认 `apply_patch` / `str_replace_editor`（后者 `command: 'view'` 判 `read`），新增 `dshSubagentToolCallMeta`（`view` 同时带出 `locations`）；`toolResult.meta` 经 `dshPatchCardParts` 取出 `diffs` 补进转录。
+- **Kimi** `kapSubagentEvents.ts` / `kapSubagentHistory.ts`：`displayView` / `displayViewCore` 投影出的 `locations` / `diff` 收进 `editPayload`，实时帧与历史补种同口径（含 `display.kind = diff` 与 `file_io` 编辑）。
+- **XAgent** 新增 `src/main/xagent/childToolTranscript.ts`（`forwardChildToolUpsert`，`ChildRunner.recordChildToolEvent` 收口调用）：显式 `title` 不被裸 `toolName` / `toolCallId` 覆写（`hasTitle` 状态）、非 `other` 的 `toolKind` 不被后续 `other` 回落、单文件 `diff` 不缩窄前序多文件 `locations`、无变化心跳不补帧、终态才落 `tool_result`；`ports.ts` 的 `XAgentSubagentStream` 同步扩参。
+
+### 30.6 行标签收口（`src/shared/turnFoldLabels.ts`）
+
+- `toolKind: 'edit' | 'write'` 且 `toolName` 实为退化标题（含路径分隔符、空白、文件扩展名，如 `Edit scripts/engine-candidate-eval.mjs` / `eval.ts:10-20`）时：**不**走 `TOOL_VERBS`（`eval` / `test` / `grep` 子串不再把编辑判成 `Evaluated` / `Tested` / `Grepped`），也**不**把该名字当「重复工具名」剥掉对象位（`finalizeToolLabel` / `resolveToolFileTarget` 收到空名兜底）。
+- `toolKind: 'read'` 下工具名含 `edit` / `patch` / `write` 子串（`str_replace_editor view`）不再命中编辑动词，落 `Read`。
+- `strippedTitle` 支持过去式（`Edited ` / `Wrote ` / `Patched ` / `Modified ` / `Created ` / `Deleted `），历史标题也能剥出纯文件名。
+
+### 30.7 验证
+
+- 末笔改动后 `npm run typecheck`（node / web / mobile / tests 四段，含 `hooks-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `contract-verify` / `xagent-boundary-guard` 全链静态守卫）exit 0；`npm run lint` 通过（违规 121 ≤ 基线 131）。
+- 定向 `npx vitest run` **32 文件 / 964 例全绿**：`subagentEditExtract` / `subagentTranscript` / `turnFold` / `toolPresentation`、桌面 `SubagentTranscript.editCard`（新增）与 window / layout / liveWindow / toolSummary / workedRow、`EditCard.align`、手机 `SubagentTranscript` / `TurnParts.edit` / `remoteStore.taskProgress`、`transcriptCrossEnd.parity`、`streamKernel.imports`、`settingsProjection` / `remoteService.taskProgress`、`subagentStream`、`XAgentService`、`dshTranscript` / `dshSubagentRuntime` / `dshWireDecoder` / `DshAdapter.toolResult` / `DshAdapter.changes` / `dshFileEdit`、`kapSubagentEvents` / `KimiKapAdapter`、`OmpAdapter.subagent`、`antigravitySubagentTranscript`、`workflowTranscript`、`engineParity`。
+- `node scripts/scope-guard.mjs`：本会话 36 个改动/新增文件全在允许面内（另 11 个 `src/main/engine/kimi/*` 越界属并行会话在途改动，未触碰）。
+- 按契约 417 **未跑全量**。**待用户实测**：① 派一个会改文件的子代理（XAgent / Claude / Kimi / DSH / OMP 任一）→ 展开 `TaskCard` 或点右上角 `⤢`：编辑调用应为带文件图标的 `EditCard`（进行中 `Generating`，完成后 `+N −N`、点击就地展开着色 hunk），不再是 `| Edited xxx` / `| Evaluated xxx`；② 历史会话里只落过 `input` JSON 的编辑条目同样出 `+N −N` 与 diff；③ 手机端同一会话的子代理抽屉同样呈现 `EditCard` 并可展开；④ DSH 只跑过 `str_replace_editor view` 的条目落进 `Read` 活动行，不进编辑卡。
+- **回归锚点**：`src/renderer/src/components/SubagentTranscript.editCard.test.tsx`（新增：实时 / 历史编辑派发 `EditCard`、`Worked for` 展开与详情弹窗同构、`eval` 文件名不误判、显式 `M` 才显示）、`mobile/src/components/SubagentTranscript.test.tsx`（手机 `EditCard` 与 `+N −N`、可展开、不伪造 `M`）、`test/transcriptCrossEnd.parity.test.tsx`（双端同源渲染与 diff 展开一致性）、`src/shared/subagentEditExtract.test.ts`（五引擎入参还原、只读 `view`、多文件 patch、不伪造 `changeKind`）、`src/shared/subagentTranscript.test.ts`（四条分支合并、多文件 `locations` 保护、`write`/`other`/`view` 归一）、`src/main/xagent/XAgentService.test.ts`（`patch` 帧不覆写标签、kind 不回退、`locations` 不缩窄、心跳去重）与各引擎适配套件。
+
+> [← 返回功能索引](../index.md)

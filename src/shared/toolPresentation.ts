@@ -59,8 +59,9 @@ export interface ToolPresentationView {
   skillProposals?: { items?: readonly unknown[] };
   task?: unknown;
   progress?: unknown;
-  /** 部分投影把 diff 平铺在顶层（手机端旧投影）；与 `content.diff` 同义。 */
+  /** 部分投影把 diff/patch 平铺在顶层（手机端旧投影）；与 `content.*` 同义。 */
   diff?: { path?: string };
+  patch?: string;
   content?: {
     text?: string;
     monitor?: unknown;
@@ -71,8 +72,9 @@ export interface ToolPresentationView {
     bgFallbackSettled?: boolean;
     /** 后台任务等待卡标记（kimi TaskOutput）：无 toolKind，靠它认 task 形态。 */
     bgWait?: boolean;
-    /** 结构化 diff（编辑结果的强信号）：即使 toolKind 落成 other 也按编辑卡呈现。 */
+    /** 结构化 diff / patch（编辑结果的强信号）：即使 toolKind 落成 other 也按编辑卡呈现。 */
     diff?: { path?: string };
+    patch?: string;
   };
 }
 
@@ -141,7 +143,9 @@ export function toolPresentationOf(msg: ToolPresentationView): ToolPresentation 
   // 消息已把 `toolKind` 落成 `other`（2026-11-04 真机：Edit 卡退化成活动组普通行，
   // diff 明明在 content 里却不渲染）。只认 toolKind 会让存量会话永久不修，故 diff
   // 在场一律按编辑卡呈现；`toolKind === 'edit'` 仍是最直接的真源。
-  if (msg.toolKind === 'edit' || name === 'edit' || msg.diff || msg.content?.diff) return 'edit';
+  if (msg.toolKind === 'edit' || name === 'edit' || msg.diff || msg.content?.diff || msg.patch || msg.content?.patch) {
+    return 'edit';
+  }
   if (msg.toolKind === 'execute') return 'shell';
   return 'line';
 }

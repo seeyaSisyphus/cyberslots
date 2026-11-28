@@ -3814,6 +3814,23 @@
         "mobile/src/components/TurnStats.tsx",
         "mobile/src/components/ActivityGroup.tsx"
       ]
+    },
+    "726": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/SubagentTranscript.editCard.test.tsx",
+        "test/transcriptCrossEnd.parity.test.tsx",
+        "mobile/src/components/SubagentTranscript.test.tsx",
+        "src/shared/subagentEditExtract.test.ts"
+      ],
+      "owner": [
+        "src/shared/subagentEditExtract.ts",
+        "src/shared/subagentTranscript.ts",
+        "src/renderer/src/components/stream/TranscriptItem.tsx",
+        "src/renderer/src/components/SubagentTranscript.tsx",
+        "mobile/src/components/SubagentTranscript.tsx",
+        "src/shared/turnFoldLabels.ts"
+      ]
     }
   }
 }

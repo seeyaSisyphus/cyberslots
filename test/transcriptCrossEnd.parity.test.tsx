@@ -438,4 +438,57 @@ describe('跨端子代理转录语义 parity', () => {
       expect(rootEl.textContent).not.toContain('结果摘要');
     }
   });
+
+  it('双端同源渲染子代理内的 EditCard（含 eval 文件名防误判与 +N/-N diff 展开一致性）', async () => {
+    const entries: SubagentTranscriptEntry[] = [
+      {
+        seq: 1,
+        kind: 'tool_call',
+        toolCallId: 'p-edit-1',
+        toolKind: 'edit',
+        text: 'Edit scripts/engine-candidate-eval.mjs',
+        streaming: true,
+        ts: 1,
+      },
+      {
+        seq: 2,
+        kind: 'tool_call',
+        toolCallId: 'p-edit-2',
+        toolKind: 'edit',
+        toolName: 'replace_file_content',
+        text: 'Edit src/app.ts',
+        input: JSON.stringify({
+          TargetFile: 'src/app.ts',
+          TargetContent: 'one\n',
+          ReplacementContent: 'two\nthree\n',
+        }),
+        ok: true,
+        output: 'ok',
+        ts: 2,
+      },
+    ];
+
+    const desktop = await mount(
+      <DesktopTranscriptBody entries={entries} closed={false} sessionId="parity-sess" />,
+    );
+    const mobile = await mount(
+      <MobileTranscriptBody entries={toMobile(entries)} closed={false} taskId="parity-edit" />,
+    );
+
+    for (const rootEl of [desktop, mobile]) {
+      const txt = rootEl.textContent ?? '';
+      expect(txt).toContain('engine-candidate-eval.mjs');
+      expect(txt).toContain('Generating');
+      expect(txt).toContain('app.ts');
+      expect(txt).toContain('+2');
+      expect(txt).toContain('−1');
+      expect(txt).not.toContain('Evaluated');
+      const btn = [...rootEl.querySelectorAll('button')].find((b) => b.textContent?.includes('app.ts'));
+      expect(btn).toBeTruthy();
+      await act(async () => {
+        btn!.click();
+      });
+      expect(rootEl.textContent).toContain('three');
+    }
+  });
 });

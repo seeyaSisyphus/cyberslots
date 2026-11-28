@@ -29,6 +29,12 @@ export interface XAgentSubagentStream {
     text?: string;
     input?: string;
     toolKind?: Extract<EngineEvent, { type: 'tool.upsert' }>['toolKind'];
+    locations?: string[];
+    diff?: { path: string; oldText?: string; newText?: string };
+    patch?: string;
+    changeKind?: 'add' | 'modify' | 'delete';
+    additions?: number;
+    deletions?: number;
   }): void;
   pushToolResult(entry: {
     toolCallId: string;
@@ -36,7 +42,31 @@ export interface XAgentSubagentStream {
     text?: string;
     output?: string;
     ok?: boolean;
+    locations?: string[];
+    diff?: { path: string; oldText?: string; newText?: string };
+    patch?: string;
+    changeKind?: 'add' | 'modify' | 'delete';
+    additions?: number;
+    deletions?: number;
   }): void;
+  patchTool?(
+    toolCallId: string,
+    patch: {
+      ok?: boolean;
+      output?: string;
+      text?: string;
+      input?: string;
+      toolKind?: string;
+      toolName?: string;
+      streaming?: boolean;
+      locations?: string[];
+      diff?: { path: string; oldText?: string; newText?: string };
+      patch?: string;
+      changeKind?: 'add' | 'modify' | 'delete';
+      additions?: number;
+      deletions?: number;
+    },
+  ): boolean;
   setLine(line: string, opts?: { force?: boolean }): void;
   close(): void;
   cancel(): void;

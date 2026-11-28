@@ -3944,4 +3944,353 @@ describe('XAgentService real McpLoopback delivery settlement', () => {
       rmSync(realTmp, { recursive: true, force: true });
     }
   });
+
+  it('forwardChildToolUpsert 在 XAgent 子会话工具增量补全与结算时无损转发 locations / diff / counts 且不重复噪推', async () => {
+    const { forwardChildToolUpsert } = await import('./childToolTranscript');
+    const { buildTranscriptMessages } = await import('@shared/subagentTranscript');
+    const frames: XAgentStreamFrame[] = [];
+    const stream = new SubagentStream({ emit: (f) => frames.push(f) });
+    const seenTools = new Map();
+    let count = 0;
+
+    // 1. 首帧缺 toolName 与 diff（类似 Antigravity ACP 初始帧）
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-e1',
+        toolKind: 'edit',
+        title: 'Edit scripts/engine-candidate-eval.mjs',
+        status: 'in_progress',
+      },
+      () => {
+        count += 1;
+      },
+    );
+    expect(count).toBe(1);
+
+    // 2. 相同内容重复心跳不触发额外 patch 帧
+    const beforeHeartbeat = frames.length;
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-e1',
+        toolKind: 'edit',
+        title: 'Edit scripts/engine-candidate-eval.mjs',
+        status: 'in_progress',
+      },
+      () => {
+        count += 1;
+      },
+    );
+    expect(count).toBe(1);
+    expect(frames).toHaveLength(beforeHeartbeat);
+
+    // 3. 增量补全结构化 diff 与 toolName
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-e1',
+        toolKind: 'edit',
+        toolName: 'replace_file_content',
+        title: 'Edited scripts/engine-candidate-eval.mjs',
+        status: 'completed',
+        locations: ['scripts/engine-candidate-eval.mjs'],
+        content: {
+          text: 'Applied edit',
+          diff: { path: 'scripts/engine-candidate-eval.mjs', oldText: 'v1\n', newText: 'v2\nv3\n' },
+          changeKind: 'modify',
+          additions: 2,
+          deletions: 1,
+        },
+      },
+      () => {
+        count += 1;
+      },
+    );
+    expect(count).toBe(1);
+
+    // 4. 无正文的空壳 diff 降级为仅 locations，避免 EditCard 被空 DiffView 遮蔽
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-e2',
+        toolKind: 'edit',
+        toolName: 'edit_file',
+        title: 'Edit src/empty-diff.ts',
+        status: 'completed',
+        content: {
+          text: 'Applied patch text',
+          diff: { path: 'src/empty-diff.ts' },
+        },
+      },
+      () => {
+        count += 1;
+      },
+    );
+
+    // 5. mode: 'patch' 终态帧省略 title / toolName 时不得用 toolCallId 覆盖原条目 text
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-patch-settle',
+        toolKind: 'edit',
+        toolName: 'Edit',
+        title: 'Edit src/keep-title.ts',
+        status: 'in_progress',
+      },
+      () => {
+        count += 1;
+      },
+    );
+    const beforePatchSettle = frames.length;
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-patch-settle',
+        title: '',
+        status: 'completed',
+        content: { text: 'Updated file' },
+      },
+      () => {
+        count += 1;
+      },
+    );
+    // 只有 terminal tool_result 1 帧，不额外触发 patchTool 覆写标题
+    expect(frames.slice(beforePatchSettle)).toHaveLength(1);
+
+    // 6. mode: 'patch' 省略 title 但带 toolName 与 toolKind:'other'（如 pi 增量/终态帧），
+    //    不得覆写已有 title（'git status'）与 toolKind（'execute'），且不触发多余 patchTool
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-pi-patch',
+        toolKind: 'execute',
+        toolName: 'bash',
+        title: 'git status',
+        status: 'in_progress',
+      },
+      () => {
+        count += 1;
+      },
+    );
+    const beforePiUpdate = frames.length;
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-pi-patch',
+        toolKind: 'other',
+        toolName: 'bash',
+        title: '',
+        status: 'in_progress',
+        content: { text: 'On branch main' },
+      },
+      () => {
+        count += 1;
+      },
+    );
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-pi-patch',
+        toolKind: 'other',
+        title: '',
+        status: 'completed',
+        content: { text: 'clean' },
+      },
+      () => {
+        count += 1;
+      },
+    );
+    expect(frames.slice(beforePiUpdate)).toHaveLength(1);
+
+    // 7. 多文件 locations 在先，后续局部 patch 只补单文件 diff（无 locations）时不得缩窄多文件 locations；
+    //    首帧无 title/toolName 的条目先落 toolCallId，随后补 title 再终态只补 diff（不重复 patchTool）
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-multi-loc',
+        toolKind: 'edit',
+        toolName: 'apply_patch',
+        title: 'apply_patch',
+        locations: ['src/one.ts', 'src/two.ts'],
+        status: 'in_progress',
+      },
+      () => {
+        count += 1;
+      },
+    );
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-multi-loc',
+        toolKind: 'edit',
+        toolName: 'apply_patch',
+        title: 'apply_patch (2 files)',
+        status: 'completed',
+        content: {
+          text: 'Applied',
+          diff: { path: 'src/one.ts', oldText: '1', newText: '2' },
+        },
+      },
+      () => {
+        count += 1;
+      },
+    );
+
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-bare-start',
+        toolKind: 'edit',
+        title: '',
+        status: 'in_progress',
+      },
+      () => {
+        count += 1;
+      },
+    );
+    // 先仅补 toolName（无 title）：!seen.hasTitle 支路用 toolName 升格替换原 toolCallId
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-bare-start',
+        toolKind: 'edit',
+        toolName: 'edit_file',
+        title: '',
+        status: 'in_progress',
+      },
+      () => {
+        count += 1;
+      },
+    );
+    expect(stream.transcript.at(-1)?.text).toBe('edit_file');
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-bare-start',
+        toolKind: 'edit',
+        toolName: 'edit_file',
+        title: 'Edit src/late.ts',
+        locations: ['src/late.ts'],
+        status: 'in_progress',
+      },
+      () => {
+        count += 1;
+      },
+    );
+    const beforeBareSettle = frames.length;
+    forwardChildToolUpsert(
+      stream,
+      seenTools,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'tc-bare-start',
+        toolKind: 'edit',
+        toolName: 'edit_file',
+        title: 'Edit src/late.ts',
+        locations: ['src/late.ts'],
+        status: 'completed',
+        content: { text: 'done', diff: { path: 'src/late.ts', oldText: 'x', newText: 'y' } },
+      },
+      () => {
+        count += 1;
+      },
+    );
+    expect(frames.slice(beforeBareSettle)).toHaveLength(1);
+
+    const built = buildTranscriptMessages(stream.transcript, { closed: true }).filter(
+      (m) => m.kind === 'tool_call',
+    );
+    expect(built).toHaveLength(6);
+    expect(built[0]).toMatchObject({
+      kind: 'tool_call',
+      toolName: 'replace_file_content',
+      toolKind: 'edit',
+      locations: ['scripts/engine-candidate-eval.mjs'],
+      content: {
+        text: 'Applied edit',
+        diff: { path: 'scripts/engine-candidate-eval.mjs', oldText: 'v1\n', newText: 'v2\nv3\n' },
+        changeKind: 'modify',
+        additions: 2,
+        deletions: 1,
+      },
+    });
+    expect(built[1]).toMatchObject({
+      kind: 'tool_call',
+      locations: ['src/empty-diff.ts'],
+      content: { text: 'Applied patch text' },
+    });
+    expect(built[1]!.content?.diff).toBeUndefined();
+    expect(built[2]).toMatchObject({
+      kind: 'tool_call',
+      title: 'Edit src/keep-title.ts',
+      toolName: 'Edit',
+      status: 'completed',
+      locations: ['src/keep-title.ts'],
+      content: { text: 'Updated file' },
+    });
+    expect(built[3]).toMatchObject({
+      kind: 'tool_call',
+      title: 'git status',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'completed',
+      content: { text: 'clean' },
+    });
+    expect(built[4]).toMatchObject({
+      kind: 'tool_call',
+      locations: ['src/one.ts', 'src/two.ts'],
+      content: { diff: { path: 'src/one.ts', oldText: '1', newText: '2' } },
+    });
+    expect(built[5]).toMatchObject({
+      kind: 'tool_call',
+      title: 'Edit src/late.ts',
+      toolName: 'edit_file',
+      locations: ['src/late.ts'],
+      content: { text: 'done', diff: { path: 'src/late.ts', oldText: 'x', newText: 'y' } },
+    });
+  });
 });

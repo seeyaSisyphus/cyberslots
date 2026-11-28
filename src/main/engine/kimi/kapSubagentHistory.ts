@@ -6,11 +6,12 @@
  * 分页/大小上限与截断提示见 spec §6.4（5 页 / 500 turn / 8MiB）。
  */
 
+import { pickStructuredEditPayload } from '@shared/subagentEditExtract';
 import { L } from '../../i18n';
 import { errorMessage, stringifyOutputFull, type KapAuditSummary } from './kapCommon';
 import { kapRecord } from './dialect/wireParse';
 import { safeJsonKey } from './kapTranscriptIngressBase';
-import { displaySummary } from './kapToolView';
+import { displaySummary, displayViewCore } from './kapToolView';
 
 type Json = Record<string, unknown>;
 
@@ -28,6 +29,12 @@ export interface KapSubagentHistoryView {
       text?: string;
       input?: string;
       toolKind?: string;
+      locations?: string[];
+      diff?: { path: string; oldText?: string; newText?: string };
+      patch?: string;
+      changeKind?: 'add' | 'modify' | 'delete';
+      additions?: number;
+      deletions?: number;
     }): void;
     pushToolResult(input: {
       toolCallId?: string;
@@ -35,6 +42,12 @@ export interface KapSubagentHistoryView {
       text?: string;
       output?: string;
       ok?: boolean;
+      locations?: string[];
+      diff?: { path: string; oldText?: string; newText?: string };
+      patch?: string;
+      changeKind?: 'add' | 'modify' | 'delete';
+      additions?: number;
+      deletions?: number;
     }): void;
   };
 }
@@ -188,8 +201,13 @@ export function pushSeedItem(view: KapSubagentHistoryView, item: Json): void {
     if (toolName === 'TodoList') return;
     view.recordToolCall?.(toolCallId || undefined, toolName);
     const display = kapRecord(item.display);
+    const viewData = displayViewCore(display);
     const target =
       display === undefined ? toolName : displaySummary(item.display) || toolName;
+    const editPayload = pickStructuredEditPayload({
+      locations: viewData.locations,
+      ...viewData.content,
+    });
     view.stream.pushToolCall({
       toolCallId,
       toolName,
@@ -199,7 +217,8 @@ export function pushSeedItem(view: KapSubagentHistoryView, item: Json): void {
         : item.input === undefined
           ? {}
           : { input: stringifyOutputFull(item.input) }),
-      toolKind: String(display?.kind ?? ''),
+      toolKind: viewData.toolKind ?? (String(display?.kind ?? '') || 'other'),
+      ...editPayload,
     });
     if (String(item.status ?? '') === 'ended') {
       const outcome = String(item.outcome ?? '');

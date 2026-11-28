@@ -36,6 +36,7 @@ import { SubagentStats } from './SubagentStats';
 import { SubagentResultSectionView } from './SubagentResultSection';
 import { AgentStateBadge } from './stream/AgentStateBadge';
 import { Collapsible } from './stream/leaves/Collapsible';
+import { EditCard } from './stream/leaves/EditCard';
 import { MdCode } from './stream/leaves/MdCode';
 import { ShellCard } from './stream/leaves/ShellCard';
 import { SnapshotRun } from './stream/leaves/SnapshotRun';
@@ -65,7 +66,7 @@ export { buildTranscriptItems } from './stream/TranscriptPane';
 
 /** 宿主叶子注入：内核按设计 §3.5 不得 import `MessageItem`，由本壳在调用点绑定。
  *  模块级常量，引用稳定（不触发内核重渲染）。 */
-const TRANSCRIPT_LEAVES: TranscriptLeaves = { Collapsible, ShellCard, SnapshotRun, ThinkingBlock, ToolLine, UserBubble };
+const TRANSCRIPT_LEAVES: TranscriptLeaves = { Collapsible, EditCard, ShellCard, SnapshotRun, ThinkingBlock, ToolLine, UserBubble };
 
 /** 过程流本体（供卡内与模态共用的内层，自身不设外框）。
  *  公开名与 props 逐字保留；本体在 `./stream/TranscriptPane`，这里只把宿主叶子

@@ -67,9 +67,20 @@ export function toolLabel(msg: ToolCallView): { verb: string; object?: string } 
     const hit = TOOL_VERBS.find(([re]) => name && re.test(name));
     return resolveDirectToolLabel(msg, hit?.[1] ?? 'Searched', 'search', name);
   }
-  const strippedTitle = (msg.title ?? '').replace(/^(?:edit|write|patch|modify|read)(?:\s*:\s*|\s+)/i, '').trim();
-  const isRead = msg.toolKind === 'read' || /read/.test(name);
-  const rawTarget = resolveToolFileTarget(msg, strippedTitle, isRead, name);
+  const strippedTitle = (msg.title ?? '').replace(/^(?:edit(?:ed)?|write|wrote|written|patch(?:ed)?|modif(?:y|ied)|read)(?:\s*:\s*|\s+)/i, '').trim();
+  // 缺 toolName 的编辑条目（如 ACP 首帧未报工具名）会把 title/路径抄进 toolName；禁止文件名里的 eval/test/grep 等子串误触 TOOL_VERBS（例如 Evaluated engine-candidate-eval.mjs），
+  // 同时也不能让 `finalizeToolLabel` / `resolveToolFileTarget` 把抄进 toolName 的文件名当成「重复工具名」剥掉对象位（如 `eval.ts:10-20`）。
+  // 注意区分裸工具名（如 toolName: 'write' / 'fs.write'）——含路径分隔符、空白字符（动作+目标）或非工具动词的文件扩展名时视为退化标题兜底。
+  const isEditKind = msg.toolKind === 'edit' || msg.toolKind === 'write';
+  const isFallbackTitleName =
+    isEditKind &&
+    (name.includes('/') ||
+      name.includes('\\') ||
+      /\s/.test(name) ||
+      (/\.[a-z0-9]{1,16}(?::\d+(?:-\d+)?)?$/i.test(name) && !/\.(?:edit|patch|write)$/.test(name)));
+  const effectiveName = isFallbackTitleName ? '' : name;
+  const isRead = msg.toolKind === 'read' || /read/.test(effectiveName);
+  const rawTarget = resolveToolFileTarget(msg, strippedTitle, isRead, effectiveName);
   // read：剥 `[path#hash]` 信封 + 拆尾部内联选择器（`:raw` / `:N+K` / 多区间…），
   // 行内对象 = 文件名 + 选择器（同一文件全文 + 区间不再显示成两行同名）。
   const titleTarget = isRead ? unwrapReadTitle(strippedTitle) : '';
@@ -79,18 +90,23 @@ export function toolLabel(msg: ToolCallView): { verb: string; object?: string } 
   const cleanFile = targetSplit.path.split(/[\\/]/).pop() || targetSplit.path;
   const selector = targetSplit.selector ?? titleSplit.selector;
   const object = isRead && selector ? `${cleanFile}:${selector}` : cleanFile;
-  for (const [re, verb] of TOOL_VERBS) if (name && re.test(name)) return finalizeToolLabel(verb, object, name);
+  // toolKind === 'read' 时不得被工具名中的 `edit` 子串（如 DSH `str_replace_editor view`）误命中 Edited。
+  const skipEditVerbsOnRead =
+    msg.toolKind === 'read' && /edit|patch|write/.test(effectiveName) && !/read|list|^ls$|inspect_image|vision/.test(effectiveName);
+  if (effectiveName && !skipEditVerbsOnRead) {
+    for (const [re, verb] of TOOL_VERBS) if (re.test(effectiveName)) return finalizeToolLabel(verb, object, effectiveName);
+  }
   switch (msg.toolKind) {
     case 'read':
-      return finalizeToolLabel('Read', object, name);
+      return finalizeToolLabel('Read', object, effectiveName);
     case 'edit':
-      return finalizeToolLabel('Edited', cleanFile, name);
+      return finalizeToolLabel('Edited', cleanFile, effectiveName);
     case 'write':
-      return finalizeToolLabel('Wrote', cleanFile, name);
+      return finalizeToolLabel('Wrote', cleanFile, effectiveName);
     case 'search':
-      return finalizeToolLabel('Searched', msg.title, name);
+      return finalizeToolLabel('Searched', msg.title, effectiveName);
     case 'fetch':
-      return resolveDirectToolLabel(msg, 'Fetched', 'fetch', name);
+      return resolveDirectToolLabel(msg, 'Fetched', 'fetch', effectiveName);
     default: {
       const verbMatch = msg.title.match(/^(\w+)\s+(.+)$/);
       if (verbMatch && verbMatch[2] && (verbMatch[2].includes('/') || verbMatch[2].includes('\\'))) {
