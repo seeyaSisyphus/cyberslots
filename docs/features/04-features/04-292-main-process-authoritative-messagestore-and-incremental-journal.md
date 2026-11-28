@@ -191,3 +191,36 @@ SessionManager.forward()  ───► 【主进程权威 MessageStore】 (内�
 新增 `src/main/engine/SessionManager.displayText.test.ts`（6 例：prompt 落库取显示文本 + 引擎仍收信封、缺省 displayText 行为不变、steer 回显取显示文本、加载期收敛脏行且幂等、复述信封文字不误删、已净行不被改写）与 `src/shared/selectionChips.test.ts` 信封组（5 例：序列化含出处与快照、剥离只留提问、幂等、零启发式四条反例、三类选区各自成篇）。
 
 **契约 203 可失败性自检通过**：分别把「落库取 text」「加载期剥离」「steer 回显」「剥离函数本体」四处改坏，对应用例逐组转红（2 红 / 2 红 / 1 红 / 2 红），还原后全绿。`npm run typecheck` 全量通过；受影响面（`src/shared/`、`src/main/engine/`、`src/renderer/src/store/`、`src/main/remote/`）**1295 例全绿**。端到端场景核对：引擎文本含信封、收敛后只剩提问、幂等、复述信封文字不误删。
+
+## 追加：消息 op 增量编码与快照写放大预算（2026-11-28，性能/持久化预算类功能设计遗漏收口，契约 719/720）
+
+用户按最新 HEAD 构建 Windows 后反馈「打字卡顿」，并附自采证据：OMP 长会话（turn 121）消息快照 **58.8 MB / 13,508 条**，其中工具卡占 50.57 MB；两张进行中的子代理卡各约 590 KB / 562 KB，逐拍刷新 `content.progress` / `content.subagent`，合计 >1 MB 恰好持续顶到快照阈值 ⇒ **6.09 秒内重写 6 次完整快照**（间隔 0.79–0.94 s，≈59 MB/s 持续写盘），单次 `JSON.stringify` 约 205 ms、单次消息差分约 6.17 ms；61 秒采样主进程吃掉约 52.5 秒 CPU，RSS 在 0.9–1.9 GB 锯齿。同期日志另有三次 `message fold failed` + `diffMessages: reorder detected` + `message fold resync requested; rehydrate`。
+
+### ① 判据
+
+- **功能设计遗漏（性能 / 持久化预算面，两条）**：② 节列出的 `MessageOp` 只给正文 / 思考段规划了 `appendText` 增量，工具卡任何字段变化只能整卡 `put` —— 子代理进度恰是逐拍刷新的高频字段，于是每拍重发几百 KB，13k 条历史的 `diffMessages` 还每次新建三张 13k 级 `Map` / `Set`；③ 节的快照策略只按固定 `journal > 1 MB` 整份重写，从未按历史体量缩放，也没有「干净态不写」「大历史冷却」两档 —— 58 MB 历史等于 56 倍写放大。附带的可观测性缺口：`residentStats()` 自落地起无消费方，出问题没有快照耗时 / 字节证据。
+- **纯代码 bug（1 处，不入功能点）**：`plan.update(sessionLevel)` 为让 PlanWidget 取「数组最后一条 plan」，把**同一个** plan 卡 `id` 从数组中段搬到尾部，撞上契约 568 的「既有 id 相对次序不得重排」红线 ⇒ `messageStore.fold` 抛错 → 渲染层收到 `resync` 后 `hydrateSession(force: true)`，把 56 MB 历史整份重推给渲染层。单次、无数据丢失，且契约 568 已钉死该不变量，故只在本节与 changelog 记录、不登记避坑模式库。
+
+### ② 增量 op（`src/shared/messageToolPatch.ts` 新增 · `messageOps.ts` · `messageFoldHelpers.ts` · `messageFold.ts`）
+
+- **工具卡互逆增量**：`diffToolCall` / `applyToolCallPatch` 对含 `taskPrompt` / `progress` / `subagent` 的 `tool_call` 只发差异段 —— 未变字段与既有 `transcript` 条目整体省略；容器支持 `tailDrop` / `tailAppend`（`progress.tail`）、`eventsDrop` / `eventsAppend`（`subagent.events`）、`transcriptDrop` / `transcriptUpsert`（含环形窗口前移），单条转录的 `text` / `output` 后缀增长再降级为 `transcriptAppend`。未知字段、非前缀改写或尾部重复 `seq` 一律**安全回退整条 `put`**（宁多写一次，不静默丢条目）。实测 500 KB+ 子代理卡单次刷新 op 载荷从 >500 KB 降到 <2 KB。
+- **快路径与严宽二分**：`MessageOp` 增 `patchTool`；`diffMessages` 增 `tryFastDiff` 零分配快路径（同长度少量原位更新 / 尾部少量追加 / 纯尾部截断，命中即不建 `Map` / `Set`，检测到重排仍走通用路径照常抛错）；`applyOps`（journal 严格重放）与 `applyOpsTolerant`（渲染视图宽容）改用尾扫 `findLastIndexById`。
+- **折叠层保引用**：`mergeSubagentTranscript` / `mergeToolContent` 写时复制，未变条目不换引用；`tool.upsert` 倒扫定位并跳过与原条目完全相同的帧 —— 返回原数组引用 ⇒ 零 op / 零 journal / 零 IPC。
+- **计划卡保序**：`plan.update(sessionLevel)` 已在数组尾部则原位刷新（保 `id` / `createdAt`，内容未变直接跳过）；不在尾部则摘旧卡并以**新 `uuid()`** 挂尾，绝不搬同一个 `id`；非 `sessionLevel` 的 `plan.update` 同样补内容未变跳过。
+
+### ③ 快照写放大预算与观测（`src/main/engine/messageStore.ts`，契约 720）
+
+- **自适应阈值**：快照字节阈值按当前快照体量的 25% 缩放（钳 1–16 MiB），ops 阈值同比例放大（2,000–10,000），58 MB 历史不再每 1 MB journal 重写整份。
+- **大历史冷却与干净态跳过**：≥4 MiB 且已落过快照的会话启用 15 s 最小冷却（超过 2× 硬上限才绕过）；冷却窗内的自动压缩与普通 `snapshot()`（含 `turn.ended` 触发）只**立即冲刷 journal** 保崩溃安全，快照由延后定时器合并落盘；`dirty === false` 时零写入（同样只限这类大历史的非 `awaitFresh` 路径）。显式 `snapshot(id, { awaitFresh: true })` 的「await 返回即落盘」语义不变，小会话行为不变。
+- **journal 预序列化**：`pendingOps` → 预序列化 `pendingLines: string[]`，消除 `queueJournal` + `flush` 的双次 `JSON.stringify`；`appendPendingInline` 走 `appendFileWithRetry` 并在失败时把待写行回滚进缓冲（不再静默丢 tail）。
+- **并发边界（同轮审核收口）**：`snapshot({ awaitFresh: true })` 与 `evict()` 并发时先校验 `states.get(sessionId) === st`，不得用已淘汰的空数组覆盖磁盘 `.json`；`resetJournal` 异步窗口内新到的 op 不得被误标 `dirty = false`（按 `snapshotWatermark` 切水位后重算脏标）；`flushAll()` 统一清理冷却定时器。
+- **观测面**：新增 `snapshotStats()`，`writeSnapshot` 输出结构化日志（`count` / `messages` / `bytes` / `stringifyMs` / `writeMs` / `journalOps` / `journalBytes`；慢快照 `≥100 ms`、`stringify ≥50 ms` 或大快照 `≥8 MiB` 记 `warn` 并附 `heapUsedMb` / `rssMb`）；30 s 常驻巡检消费 `residentStats()` 与主进程 `memoryUsage()`，常规 5 分钟 `info`、异常（常驻字节超预算 / heap ≥512 MB / 窗口内快照 ≥10 次或 ≥32 MiB）60 s 节流 `warn`（`resident stats elevated`）。
+
+### ④ 验证
+
+- 定向 `npx vitest run` **10 文件 / 277 例全绿**：`src/shared/messageOps.test.ts`（29 例，含 500 KB 子代理卡更新只产 <2 KB `patchTool` 且 `JSON.parse(JSON.stringify())` 往返无损、transcript 环形前移、字段删除与未知字段回退 `put`、尾部重复 `seq` 回退整表、快路径防重排仍抛错）、`src/shared/messageFold.test.ts`（77 例，`sessionLevel` 尾原位刷新 / 非尾挂尾换新 `id` 不触发重排）、`src/main/engine/messageStore.test.ts`（47 例，含 500 KB 卡连续 10 次 progress 刷新不触发全量快照风暴、≥4 MiB 自适应阈值 + 冷却 + 显式快照仍立即落盘、`awaitFresh`×`evict` 竞态、`resetJournal` 窗口脏标）、`test/snapshot/projectionParity.test.ts`（47 例跨端往返），以及 `OmpAdapter.subagent` / `OmpAdapter.splitCards` / `desktopEventProjector` / `chatStore.plan` / `chatStore.opsView` / `sessionEventRouter.errorIsolation`。
+- `npm run typecheck` 四段 exit 0（含 `contract-verify` 等全链静态守卫）；改动文件 `oxlint` 0/0。
+- **Linux 本机实测（2026-11-27 13:31 重打包后）**：全部 `main-*` / `renderer-*` 日志中 `reorder detected` / `message fold failed` / `message fold resync requested` **0 次**；`15:51` 自动快照的 `journalBytes` 已按自适应阈值放宽到约 1.4 MB；`16:06–16:27` 连续 20+ 分钟（期间 28 MB 会话仍在写、journal 仅 236 KB）`snapshots: 0`、`heapUsedMb` 稳定 231–239 MB，`16:01` 短暂升到 598.9 MB 时 `resident stats elevated` 如期留痕并经 `evictions: 15` 回收。
+- 按契约 417 **未跑全量**；Windows 长会话（含两个仍在输出的子代理）的输入流畅度与 `<id>.json` 写频**待用户实测**。
+
+**行为口诀**：**「工具卡只发变的那截，没变就别发；快照阈值跟着历史长，干净了就别写；计划卡要挪就换新 id —— 老 id 的位置一寸都不许动」**。

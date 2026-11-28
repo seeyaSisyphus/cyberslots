@@ -3718,6 +3718,29 @@
         "src/renderer/src/components/BackgroundRail.tsx",
         "mobile/src/components/BackgroundRailPill.tsx"
       ]
+    },
+    "719": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/messageOps.test.ts",
+        "src/shared/messageFold.test.ts",
+        "src/main/engine/messageStore.test.ts"
+      ],
+      "owner": [
+        "src/shared/messageOps.ts",
+        "src/shared/messageToolPatch.ts",
+        "src/shared/messageFold.ts",
+        "src/shared/messageFoldHelpers.ts"
+      ]
+    },
+    "720": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/messageStore.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/messageStore.ts"
+      ]
     }
   }
 }
