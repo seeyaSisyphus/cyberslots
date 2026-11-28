@@ -133,3 +133,11 @@
 - 截断点按 UTF-8 字符边界裁剪 —— 末尾替换字符会让字节数反而超上限，撞上 HTML 预览管线 `HTML_PREVIEW_LIMITS.maxBytes` 的 2MB 硬闸口会导致 HTML 预览整帧不渲染；`fpTooLarge` 文案同步改「文件过大，仅预览前 2MB」。
 - 深色 HTML 文档右侧曾出现的 4px 纯白竖条已同源收口：滚动条轨道铺实测页面画布色（`--cs-scrollbar-track`，探不到才透明），见 [04-98-subtle-scrollbars-parity.md](04-98-subtle-scrollbars-parity.md) 与契约 153。
 - 验证：`src/main/fs/fsService.read.test.ts` 5 例；`npx vitest run src/main/fs src/main/remote src/shared src/main/preview` 79 文件 / 921 例全绿；`npm run typecheck`（Node + Web + hooks-guard + check-reuse）零错误。
+
+### 2.7 顶栏路径标签截断优先级与右侧操作槽位（2026-11-28，功能设计遗漏补齐）
+
+- **现场**：右侧面板拖窄后预览长文件名（如 `aliplayer.min.js%3Fv=2025111801`），文件名直接压在编辑 / 添加到对话 / 外部打开 / 关闭按钮上（用户附截图反馈）。
+- **判据：功能设计遗漏补齐**（非纯代码 bug）—— 共享 `FileLabel`（`src/renderer/src/components/changedFilePath.tsx`）的既定口径是「文件名恒完整从左起、截断只发生在弱化目录前缀」，即目录前缀 `min-w-0 truncate`、文件名 `shrink-0`。该口径只在「目录前缀还有宽度可吐」时成立：面板窄于文件名本身，或文件就在工作区根（无目录前缀）时，`flex-1` 容器已无余量，不可收缩的文件名向右溢出盖住按钮 —— 同一个截断策略少规划了「文件名自己也放不下」这一档，影响 `FileLabel` 的全部调用点（文件预览顶栏、变更对照 `DiffView` 顶栏、变更列表、`ChangesBar` 胶囊）。
+- **改法（截断优先级三层）**：① 弱化目录前缀先收缩截断，可收至 `0`（不变）；② 文件名 `<span>` 改 `max-w-full shrink-0 truncate` —— 仅当自身超出可用宽度时就地省略，走全局 `.truncate` 轴向解耦（契约 270：横向出省略号、纵向不建立裁剪矩形，西文 `g/j/p/q/y` 降部不被切平）；③ 同行右侧操作槽位一律 `shrink-0` 恒定不被推走：`workspace/FilePreview.tsx` 顶栏行补 `min-w-0`、`OpenInMenu` 外层补 `shrink-0`；`workspace/FilePreviewPanels.tsx` 共享 `IconBtn` 补 `shrink-0`；`workspace/DiffView.tsx` 头部行补 `min-w-0`，`+adds` / `−dels` 统计与布局切换、加批注 / 发送 / 清除等按钮补 `shrink-0`。
+- **验证**：最后一笔改动后定向 `npx vitest run` **7 文件 / 53 例全绿**（`FilePreview.toolbarAndDiffOverview.test.tsx` 新增「FilePreview 窄宽顶栏防重叠」两条：带目录前缀时断言文件名 `max-w-full` + `truncate`、目录前缀 `min-w-0` + `truncate`、顶栏全部按钮与 `OpenInMenu` 外层 `shrink-0`；根路径无目录前缀长文件名同口径）；`test/truncateAxisDecoupling.test.ts` 3 例、`ChangesBar.chips.test.tsx` / `RailAlignment.test.tsx` 合 21 例通过；`npm run typecheck`（含 ui-guard / hooks-guard / check-reuse）与 `npm run lint` 通过（123 ≤ 基线 131）；离屏 Chromium 几何探针按现有编译 CSS 复刻顶栏：240px 宽下修复前文件名向右越界 `+115.3px`，修复后各组恒为 `−4px`（`gap-1` 的 4px 间距），目录前缀可先收至 `0px`、短文件名不被压折、降部无裁剪；按契约 417 未跑全量。真机表现**待用户实测**（拖窄面板打开长文件名：文件名提前省略、目录优先省略、零重叠）。
+- **规范沉淀**：新增契约 724（共享行内路径标签截断优先级 + 操作槽位不收缩）。
