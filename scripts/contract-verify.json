@@ -3741,6 +3741,18 @@
       "owner": [
         "src/main/engine/messageStore.ts"
       ]
+    },
+    "721": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/ControlStatusBadges.test.tsx",
+        "src/renderer/src/styles/titlebarDragRegion.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/ControlStatusBadges.tsx",
+        "src/renderer/src/components/ChatView.tsx",
+        "src/renderer/src/components/RightDock.tsx"
+      ]
     }
   }
 }

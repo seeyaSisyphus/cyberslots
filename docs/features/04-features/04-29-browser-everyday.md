@@ -18,7 +18,7 @@
   - 日常模式**不 setViewportSize**（尊重用户窗口/页面尺寸）；受管模式保持固定视口 1280×800。
   - `PageRef` 新增 `ownsPage` / `offPage`：本会话新建页 `ownsPage=true`（会话回收时关闭）；用户原有/接管页 `ownsPage=false`（回收只摘 close/crash 监听、绝不关闭）。
 - **新增 MCP 工具 `select_page`（read 级）**：按 `list_pages` 的 index 把该会话活动页切换到既有标签（接续半截任务）；执行前分流（不先创建/认领页面再切换）；切换时摘旧页监听，本会话自建标签先关闭（用户原有标签一律不碰）；切换后清 uid 注册表与快照底稿（uid 回指只对活动页有效）；非法/越界 index 给引导文案。`list_pages` 输出同步增加 `owned` 标记（当前活动页是否为本会话新建）。`validateArgs` 参数预校验纳入 select_page（非法参数不拉起 Chrome）。
-- **面板提示**：`BrowserPanelState` 携带 `mode`；浏览器面板运行中且为 everyday 时显示小字「日常浏览器（复用你的登录态与标签页；停止服务不会关闭它）」。
+- **面板提示（2026-11-28 改由标题栏控制卡承接）**：`BrowserPanelState` 携带 `mode`；浏览器控制在运行中且为 everyday 时，模式与提示落在标题栏「浏览器控制」胶囊的控制卡里 —— 模式徽标 `controlModeEveryday`（「日常浏览器」）+ 小字 `browserPanelEveryday`（「复用你的登录态与标签页；停止服务不会关闭它」）。原右侧 dock 的 `browser` 面板与 rail 入口已下线，详见 [04-07-dock-panels.md](04-07-dock-panels.md) 同日条目与契约 721。
 - **测试**：`BrowserServiceEveryday.test.ts`（模式携带、空白页认领不抢用户标签、回收语义、select_page 切换/越界/回收不关用户页）+ `browserHostUtils.test.ts`（DevToolsActivePort 解析）；工具清单单测更新为 11 个原语。
 - **设计动机与见**：避免重复登录 + 接续半截任务；机制对齐 chrome-devtools-mcp `--autoConnect`（Chrome 144+ `DevToolsActivePort`）与 browser-harness「附加运行中 Chrome」路线。已知限制：同一 Chrome profile 同一时间只能一个进程（单实例锁），命令行 `--remote-debugging-port` 的官方限制（非默认 user-data-dir）由「显式 `--user-data-dir=<真实路径>` 启动」或 `chrome://inspect` 开关绕开；日常模式下 agent 可访问用户全部登录会话，写动作审批、敏感字段检测、navigate 白名单等安全闸口保持不变。
 - **免审批档与 plan 轴（2026-08-12 两轴正交收口）**：`isAutoApproveMode` 现按「权限档 × plan 轴」双判——仅 auto/yolo 且**不在 plan 期间**才通透；plan（只读意图）期间即使 auto/yolo 也照旧走审批（`src/main/browser/BrowserService.ts` 直通判定 `sessInfo?.planMode`），与 computer use 同口径；default/plan 保守档一律审批。
