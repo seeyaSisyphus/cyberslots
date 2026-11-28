@@ -79,7 +79,7 @@
 | BP-PROC-011 | git 索引里仅大小写不同的两条目争同一物理文件，Windows 检出恒脏、diff 假变化 | 1 | process | 仓库卫生门禁按 `git ls-files` 小写归一套红且不进基线；修法 `git mv` 改名而非 `rm --cached` | ✅ selftest（`verify-tracked-artifacts --selftest` 注索引反例） | 2026-11-27 |
 | BP-REMOTE-004 | 多设备推流的状态去重串/健康戳/档位写回流级共享字段，第 2 台设备状态被吞、慢设备被拉回高码率 | 2 | remote | 一切按订阅粒度分账（每 sub 独立去重串/健康戳/ack 窗口）；流级档位取最保守 `Math.max`，停流清零 | ✅ 单测锚点（`screencastHub.test.ts`） | 2026-11-27 |
 | BP-REMOTE-005 | 推流暂停态清理晚于帧差早退 + 单拍失败即翻公共状态，恢复后卡遮罩/周期闪烁 | 2 | remote | 状态清理/恢复先于任何早退判等；失败连续 2 拍才翻 paused（锁屏立即）；基线样本只在真发帧时刷新 | ✅ 单测锚点（`ComputerService.test.ts` / `screenDiff.test.ts`） | 2026-11-27 |
-| BP-ENG-033 | 子代理通知按裸 `childId` 去重 + 回合窗口跨过后一轮，多轮回报只首轮生效 | 3 | engine | 去重键带轮次（协议头时间戳+正文摘要 / `swarm:seq`），复醒递增 wave 换账本键，终结 `PLANNER` 后通知一律截断 | ✅ 单测锚点（`antigravitySubagentController` / `antigravityTranscriptWatch`） | 2026-11-28 |
+| BP-ENG-033 | 子代理通知按裸 `childId` 去重 + 回合窗口跨过后一轮，多轮回报只首轮生效 | 4 | engine | 去重键带轮次（时间戳+正文摘要 / `swarm:seq`）；窗口按 ACP 交付证据判同回合，下一轮发问前先冲刷未读尾段 | ✅ 单测锚点（`antigravitySubagentController` / `antigravityTranscriptWatch` / `AntigravityAdapter.continuation`） | 2026-11-28 |
 | BP-REMOTE-006 | ask/降级横幅消隐态只在渲染层，切回/重进/乐观克隆按旧任务表重算即复活或丢标 | 4 | remote | 主进程给权威 `askPendingCount` / `askReturnPending`，消隐用客户端纪元；拉取带 `expectedPushGen` + `cursorAdvanced`，落地通知微任务延后 | ✅ 契约 723 + 单测锚点（`xagentRemoteActions` / `BackgroundRail.xagent`） | 2026-11-28 |
 
 ## 归档

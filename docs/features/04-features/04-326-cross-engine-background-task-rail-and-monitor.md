@@ -243,3 +243,38 @@
 **待用户实测**：双端各跑 2 个以上后台任务 —— 收起态主行显示 `后台任务 (N)` + 当前任务标题 + `N 事件 / 耗时`；展开后主行只剩 `后台任务 (N)`（有待回传时保留 `回传结果 (N)`）与折叠箭头，标题与耗时只在下方列表；再次收起恢复。
 
 **行为口诀**：**「列表已经说了的，标题栏不再重复；展开只报态势与数量，收起才报当前任务」**。
+
+## 十八、后台任务「有提示无 rail」二次根治：宿主台账与引擎台账分源（2026-11-28，功能设计遗漏收口，契约 502 补写）
+
+用户先后附两张对照截图：`子代理完成后中断原因` 会话里，agy 原生子代理卡（`Adversarial Code Reviewer`，`background: true`）在输入框上方正常显示「后台任务 · Adversarial Code Reviewer」且可展开；`Agy引擎子代理过程丢失` 会话里输入框同样提示「后台任务运行中（可继续输入）」，输入框上方却**整条 rail 消失**。
+
+**现场取证（两张截图的差异点）**：正常显示的会话 XAgent 派发 **0 次**，事故会话派发 **3 次**（`xa_3e4671ec4be6` / `xa_820a3559bea7` / `xa_150cae142aeb`）；两个会话都有处于 `in_progress` + `content.background: true` 的原生子代理卡（事故会话那张距消息尾部更近）。同一条子代理在正文卡上可见、在 rail 上不可见，差别只在「这个会话跑没跑过 XAgent」。
+
+**判据：两处功能设计遗漏收口**（不是纯代码 bug）：
+
+1. **台账「权威」只有「有 / 无」两档，未区分写入者** —— §十五 把 counts-only 兜底收窄为「仅在引擎没有任务级台账时成立」，判据落在 `structuralRevision > 0`。但 XAgent 以 `owner: 'host'` 往**同一个**会话注册表写任务（`src/main/xagent/projections.ts`），把 `structuralRevision` 永久推高；宿主任务结算后 5 s 被惰性剪枝，快照变成 `tasks: []`，投影端仍按「有台账」下发 `backgroundTasks: []`（权威空数组）—— 双端 rail 于是既跳过消息派生、又关掉 counts-only 兜底，违反契约 502。属「宿主与引擎是两类写入者」这一维在设计时漏了，连带影响所有只发计数的引擎（claude / codex / opencode）：只要会话跑过一次 XAgent，counts-only 兜底就被终生屏蔽。
+2. **普通 `invoke_subagent` 没有镜像进台账** —— 契约 419/502/506 要求有精确生命周期帧的引擎把登记 / 结算镜像成 `background.task.*`；agy 当时只给 Swarm worker 镜像（`detail.agentType = swarm-worker`），普通原生子代理全靠 rail 的消息派生兜着。台账一旦被宿主「激活」，这条唯一可视通路就被切断，而正文卡上的 `content.background: true` 仍在 ⇒ 「有提示、无 rail」。
+
+**落地（五层）**：
+
+1. **注册表（`src/main/engine/backgroundTaskRegistry.ts` / `src/shared/backgroundTask.ts`）** —— 快照新增 `engineStructuralRevision`：只在 `owner !== 'host'` 的任务发生**结构变化**（新增 / 状态翻转 / 结算 / `markLost` / 真正移除引擎任务）时递增，`reset({ keepHost: true })` 仅在确实删掉引擎任务时递增；新增 `hasEngineBackgroundTaskLedger(snapshot)` 单一判据，兼容缺字段的旧快照与单测夹具（非空且全部 `owner: 'host'` 视为无引擎台账）。
+2. **跨端投影（`src/shared/sessionRuntimeSelect.ts` / `src/shared/remote.ts` / `mobile/src/rpc/protocol.ts`）** —— 引擎台账存在 ⇒ `backgroundTasks` 原样（空数组 = 权威「没有任务」）；仅宿主任务在跑 ⇒ 下发宿主任务并显式带 `hasEngineBackgroundLedger: false`；宿主任务已剪枝且引擎从未写过 ⇒ 退回 `backgroundTasks: undefined`，恢复无台账引擎的消息派生与计数兜底（契约 502）。
+3. **双端 rail（`src/renderer/src/components/BackgroundRail.tsx` / `mobile/src/components/BackgroundRailPill.tsx` / `mobile/src/pages/SessionPage.tsx`）** —— 判据统一走 `hasEngineLedger`：为真时以原生台账为准（可见列表为空即「没有通用后台任务」，不出不可展开的死行条）；为假或无台账时把宿主原生活动项与消息派生引擎项**合并**展示，两者皆空才按计数出 counts-only 兜底。手机端 `hasVisibleBackgroundRail` / `useBackgroundRailVisible` 与行条本体同源，`SessionPage` 的 `railSlots.active` 直传 `runtime.hasEngineBackgroundLedger`。`src/shared/backgroundRailState.ts` 的消息派生**排除 `toolName === 'xagent'`**，避免同一宿主任务既走原生投影又走派生双份展示。
+4. **平行镜像（`src/main/engine/antigravity/antigravitySubagentController.ts` / `antigravitySubagentLifecycle.ts`）** —— 普通 `invoke_subagent` 与 Swarm 成员一样实时镜像进台账：`subagentDetailKey(callId, wave)` 产出稳定主键 `subagent:<callId>`（第 2+ 波带 `#wave:<N>`，避开终态粘滞），`kind: 'subagent'` / `source: 'engine'` / `detail.agentType` 取真实类型（`self` 不再被写成 `swarm-worker`），`link.toolCallId` 指回派发卡；空回执占位 → 迟到绑定 → 完成 / 失败 / 取消逐点 `background.task.upsert` / `settled`，同一主键不重复、取消不留 5 s 幽灵终态。
+5. **点击定位（双端）** —— 台账只带 `link.toolCallId` 时，行条从会话消息反查 `kind === 'tool_call' && toolCallId` 的消息 id 再滚动定位（桌面 `resolveLocateMessageId`、手机 `buildToolCallMessageIdMap`），不再出现「子代理行点不开」。
+
+**验证**：
+
+- 本对话收尾（末笔改动后）定向 `npx vitest run` **16 文件 / 366 例全绿**（`backgroundTaskRegistry`、`remoteService.backgroundTasks`、`backgroundRailState`、`backgroundRailView`、`BackgroundRail`、`BackgroundRailPill`、Antigravity 转录 / 续传 / 子代理 / Swarm、`antigravity.replay` 快照回放等）；收尾复核在当前 HEAD 复跑 `backgroundTaskRegistry` + `remoteService.backgroundTasks` + `backgroundRailState` + 双端 rail 5 文件 **90 例**与 Antigravity 三套件 **140 例**全绿（首次并发满载跑时 1 例时序用例抖动，复跑通过）。
+- `npm run typecheck` 四段 exit 0（含全链静态守卫）；本对话 23 个改动文件 `oxlint` 0 error（warning 只出现在 `src/shared/remote.ts` 的既有导入行，非本对话新增）；`engine-compatibility-guard` 本对话文件零新增违规；`arch-budget-guard` 零新增（`antigravityTranscriptWatch.ts` 拆出 `antigravityTurnWindowBoundary.ts` 后回到 400 分支预算内）。按契约 417 **未跑全量**。
+- `test/snapshots/antigravity/subagent/expected.json` 按新行为刷新并逐条核对：普通子代理用例新增 `background.task.upsert` 与 `background.task.reset` 两类帧，其余事件序与消息折叠零变化。
+
+**同轮纯代码缺陷（未硬写为功能点）**：回合同一轮内多波次「空工具 `PLANNER_RESPONSE` → 子代理 `SYSTEM_MESSAGE` → 后续 `PLANNER_RESPONSE`」时，窗口扫描按「终结 `PLANNER` 后一律截断」误判同回合中段通知；回合刚结束、下一轮 prompt 在 350 ms 尾随轮询前抢跑时，`prompt()` 直接跳游标把未消费的完成通知永久跳过（`bg.alive` 与卡片 `in_progress` 双双悬挂）。修法：窗口边界改由 ACP 本回合实际交付证据（`turnTextNonWsLen` / `textTail` / `toolCallCount`）判定已确认边界（`resolveAcpConfirmedEndIndex` / `shouldBreakTurnWindowScan`），并在发新 prompt 跳游标前同步 `flushPendingTranscriptNotificationsBeforePrompt()`（`drainUnreadTailSteps` + `flushUnreadBackgroundSteps`，一律 `expectContinuation: false`，契约 654）。按黄金判据属纯代码缺陷，已合并登记 `BP-ENG-033`。
+
+**待用户实测**：
+
+1. 同一 agy 会话先跑几次 XAgent（等宿主任务结算、rail 收起）→ 再派一个普通原生子代理：双端 rail 应显示该子代理标题，输入框提示与 rail 同时出现，展开行可展开、点击可定位到正文卡。
+2. 子代理完成并收卡后，输入框占位恢复普通文案、`bg.alive` 归零，rail 在 5 s 终态保留窗后退场，不残留「后台任务运行中」。
+3. 仅宿主 XAgent 在跑的 claude / codex / opencode 会话：rail 同时显示宿主任务与消息派生的引擎后台卡且不出现 xagent 双份行；XAgent 完全退场后若仍有 `bgPending` 计数，counts-only 行条照旧出现（不再被宿主台账锁死）。
+
+**行为口诀**：**「宿主写的账不算引擎的账 —— 计数要有人解释；引擎有台账才能信空表，子代理派发就得自己入库」**。
