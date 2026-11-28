@@ -990,18 +990,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const showChangesPill = changesVisible && !effectiveArchivedView;
   const changesReqSeqRef = useRef(0);
   const fetchSessionChangesNow = useCallback(
-    async (throwOnError = false): Promise<RemoteSessionChangeEntry[]> => {
+    async (throwOnError = false): Promise<{ entries: RemoteSessionChangeEntry[]; applied: boolean }> => {
       const req = ++changesReqSeqRef.current;
       const sid = sessionId;
       try {
         const entries = await client.call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId: sid }, 30_000);
-        if (req === changesReqSeqRef.current && Array.isArray(entries)) {
-          setChangesState({ sessionId: sid, entries, loaded: true });
+        if (req !== changesReqSeqRef.current) return { entries: [], applied: false };
+        const safe = Array.isArray(entries) ? entries : [];
+        if (Array.isArray(entries)) {
+          setChangesState({ sessionId: sid, entries: safe, loaded: true });
         }
-        return Array.isArray(entries) ? entries : [];
+        return { entries: safe, applied: true };
       } catch (err) {
-        if (throwOnError) throw err;
-        return [];
+        if (throwOnError && req === changesReqSeqRef.current) throw err;
+        return { entries: [], applied: false };
       }
     },
     [sessionId],
@@ -2105,6 +2107,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         setShowFiles={setShowFiles}
         filesInitialTab={filesInitialTab}
         workspaceRefreshKey={workspaceRefreshKey}
+        changesRefreshTick={changesExternalTick}
         sessionChanges={sessionChangesReady ? changesState.entries : undefined}
         onRequestRefreshChanges={requestChangesRefresh}
         appendDraftSnippet={appendDraftSnippet}

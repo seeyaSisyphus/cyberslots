@@ -114,6 +114,7 @@ export async function gitRaw(cwd: string, args: string[], timeoutMs = 15000, ext
     const { stdout, stderr } = await execFileAsync('git', ['-C', cwd, ...args], {
       timeout: timeoutMs,
       windowsHide: true,
+      maxBuffer: 256 * 1024 * 1024,
       env: gitEnv(extraEnv),
     });
     return { code: 0, stdout, stderr };

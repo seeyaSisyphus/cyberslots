@@ -126,8 +126,9 @@ export interface SessionOverlaysProps {
   setShowFiles: (open: boolean) => void;
   filesInitialTab: 'files' | 'changes';
   workspaceRefreshKey: string;
+  changesRefreshTick?: number;
   sessionChanges?: RemoteSessionChangeEntry[];
-  onRequestRefreshChanges?: () => Promise<RemoteSessionChangeEntry[]>;
+  onRequestRefreshChanges?: () => Promise<{ entries: RemoteSessionChangeEntry[]; applied: boolean }>;
   appendDraftSnippet: (snippet: string) => void;
   addDraftFileRef: (ref: DraftFileRef) => void;
   fileRefOpen: { path: string; nonce: number } | null;
@@ -265,6 +266,7 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
     setShowFiles,
     filesInitialTab,
     workspaceRefreshKey,
+    changesRefreshTick,
     sessionChanges,
     onRequestRefreshChanges,
     appendDraftSnippet,
@@ -551,13 +553,14 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
         )}
       </Sheet>
 
-      {wsMeta && (
+      {wsMeta && wsMeta.id === sessionId && (
         <WorkspaceFilesSheet
           open={showFiles}
           sessionId={sessionId}
           meta={wsMeta}
           initialTab={filesInitialTab}
           refreshKey={workspaceRefreshKey}
+          changesRefreshTick={changesRefreshTick}
           externalChanges={sessionChanges}
           onRequestRefreshChanges={onRequestRefreshChanges}
           onClose={() => setShowFiles(false)}
@@ -569,7 +572,7 @@ export function SessionOverlays(props: SessionOverlaysProps): JSX.Element {
 
       <SelectionViewSheet open={selView !== null} onClose={() => setSelView(null)} sessionId={sessionId} target={selView} />
 
-      {wsMeta && (
+      {wsMeta && wsMeta.id === sessionId && (
         <WorkspaceSheet
           open={showWs}
           meta={wsMeta}

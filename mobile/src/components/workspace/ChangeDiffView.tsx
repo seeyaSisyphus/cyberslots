@@ -40,6 +40,7 @@ export function ChangeDiffView({
     lastLoadedKeyRef.current = loadKey;
     if (firstLoad) {
       setLoading(true);
+      setData(null);
       setExpanded(new Set());
     }
     setError('');
@@ -69,7 +70,7 @@ export function ChangeDiffView({
 
   // 仅在首次加载当前 (sessionId, path) 时定位首个改动块，避免在途刷新把用户展开状态或阅读滚动位置拉走。
   useEffect(() => {
-    if (!data) return;
+    if (!data || loading) return;
     const loadKey = `${sessionId}\0${path}`;
     if (scrolledKeyRef.current === loadKey) return;
     scrolledKeyRef.current = loadKey;
@@ -77,7 +78,7 @@ export function ChangeDiffView({
       scrollBoxRef.current?.querySelector('[data-first-hunk]')?.scrollIntoView({ block: 'nearest' });
     });
     return () => cancelAnimationFrame(id);
-  }, [data, sessionId, path]);
+  }, [data, loading, sessionId, path]);
 
   const toggleGap = (idx: number): void =>
     setExpanded((prev) => {

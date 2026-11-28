@@ -1,9 +1,12 @@
 # 4.349 文件变更 rail 隐藏后自动重现（编辑活动维度 + settle 补拉 + 双端单一真源收敛）
 
+> 2026-11-28 追加入账：§五「变更提交态分层（uncommitted / staged / partial / committed / ignored）与已提交保护闸」—— 同一模块文档现同时覆盖「改了什么」与「相对真实 Git HEAD 提交了什么」两个维度。
+
 > 对应源码：
-- 共享层：`src/shared/changesVisibility.ts`、`src/shared/changesVisibility.test.ts`
-- 桌面端：`src/renderer/src/components/workspace/useChangedFiles.ts`（新）、`src/renderer/src/components/useChangesRailState.ts`（新）、`src/renderer/src/components/workspace/WorkspacePanel.tsx`、`src/renderer/src/components/ChangesBar.tsx`、`src/renderer/src/components/Composer.tsx`、`src/renderer/src/components/RightDock.tsx`、`src/renderer/src/components/MessageItem.tsx`
-- 移动端：`mobile/src/pages/SessionPage.tsx`、`mobile/src/components/ChangesStatusPill.tsx`、`mobile/src/components/workspace/WorkspaceFilesSheet.tsx`
+- 共享层：`src/shared/changesVisibility.ts`、`src/shared/changesVisibility.test.ts`、`src/shared/i18n/changes.ts`
+- 主进程：`src/main/worktree/sessionGitState.ts`（提交态唯一探测）、`src/main/worktree/sessionGitState.test.ts`、`src/main/worktree/gitRunner.ts`、`src/main/engine/changeTracker.ts`、`src/main/engine/session/sessionLifecycleOpsCoordinator.ts`
+- 桌面端：`src/renderer/src/components/workspace/useChangedFiles.ts`（新）、`src/renderer/src/components/useChangesRailState.ts`（新）、`src/renderer/src/components/workspace/WorkspacePanel.tsx`、`src/renderer/src/components/workspace/DiffView.tsx`、`src/renderer/src/components/ChangesBar.tsx`、`src/renderer/src/components/railRow.tsx`、`src/renderer/src/components/Composer.tsx`、`src/renderer/src/components/RightDock.tsx`、`src/renderer/src/components/MessageItem.tsx`
+- 移动端：`mobile/src/pages/SessionPage.tsx`、`mobile/src/pages/session/SessionOverlays.tsx`、`mobile/src/components/ChangesStatusPill.tsx`、`mobile/src/components/workspace/WorkspaceFilesSheet.tsx`、`mobile/src/components/workspace/ChangeDiffView.tsx`
 
 ---
 
@@ -65,3 +68,75 @@
 ### 四、行为口诀
 
 **「隐藏记活动，变化才醒；台账三拍稳，快旧不回头；双端一真源，叶子不取数」**
+
+---
+
+### 五、变更提交态分层与已提交保护闸（2026-11-28 追加）
+
+#### 1. 用户诉求与判据
+
+用户问「文件变更 rail 和文件变更 tab，如果文件变更已经 commit 了，要怎么显示呢？要考虑各种情况，比如变更的文件只 commit 了其中一部分等情况，怎么设计页面与交互」，并拍板：**1B** 全部提交时保留弱化完成态行条（用户想隐藏自己隐藏）；**2A** 待提交区区分「已暂存 / 部分已提交 / 已忽略」；**3A** 已提交文件隐藏回退按钮、Diff 严格只读；**双端同步**。
+
+**判据：功能设计遗漏**（不是纯代码 bug）—— 变更清单自始只规划了**影子 diff「本会话累计改了什么」**这一维，从未规划**「相对真实 Git HEAD 已提交了什么」**：
+
+- 全部 `git commit` 后清单与待办角标照旧、`[全部回退]` 仍可点 —— 一点就把刚提交的代码在工作区反改脏；
+- 部分提交（`git add` 暂存 / `git add -p` / commit 后再改 / `git rm --cached` 后转忽略）与「完全没提交」被算成同一档，rail 汇总与 Tab 角标无法解释；
+- 已提交文件沿用了未提交文件的交互（可回退），与「已接受即只读」的既有语义不一致。
+
+#### 2. 共享真源（`src/shared/changesVisibility.ts` / `src/shared/i18n/changes.ts`）
+
+- 新增 `ChangeGitState`：`uncommitted` / `staged` / `partial` / `committed` / `ignored`（**省略 = 非 Git / 0 commit 空仓 / 嵌套仓 / `tracked:false` / 探测不可得**，端上零噪音）。
+- 新增 `summarizeChanges`（双端唯一口径）：`uncommitted` / `committed` 分组、`uncommittedCount` / `committedCount`、`allCommitted` / `partialCommitted`、**`pendingCount`**（Tab 角标：既未 accepted 也未 committed）、`acceptedOnlyCount`、**`activeAdds` / `activeDels`**（部分提交时只计未提交的 `tracked` 文件，全部提交时计全部 `tracked` 文件）与 `totalAdds` / `totalDels`。
+- `changesSignature` 追加第五段 `gitState`（**缺省严格保持旧四段**，向后兼容既有隐藏记忆与签名断言）；`gitState` 变化即视为清单真更新，`git reset` / 新提交后行条自动回弹。
+- 共享 i18n 新增 `wsCommittedFile` / `wsCommittedTip` / `changesStagedChip|Tip` / `changesPartialChip|Tip` / `changesIgnoredChip|Tip` / `wsAcceptUncommittedTitle` / `wsRevertUncommittedTitle`（批量入口明示「已提交文件不受影响」）。
+
+#### 3. 主进程唯一探测（`src/main/worktree/sessionGitState.ts`）
+
+- **分类口径**：`git status --porcelain -z --no-renames`（显式 `-unormal`，兼容 `status.showUntrackedFiles=no`；折叠未跟踪目录用 `-uall --ignored=traditional` 甄别叶子文件）+ `baselineGitHead..HEAD` 已提交集 + 作用域 `--ignored=traditional`：
+  - `committed`：洁净、未命中忽略；**已知基线时必须确认该路径确在基线后的提交集内**（零提交时删除未跟踪草稿 / 把预脏文件改回旧 HEAD / `skip-worktree` 一律**不**标 committed，仍可从影子快照回退）；
+  - `partial`：仍在 porcelain 脏集里，且基线之后该路径已产生提交（`git add -p` 或提交后再改）；
+  - `staged`：仅暂存区脏（`M ` / `A ` / `D `），工作树干净且基线后无提交；
+  - `uncommitted`：工作树有改动 / 未跟踪 / 冲突（含 ` A` intent-to-add）；
+  - `ignored`：**只认 `!!`**（折叠未跟踪目录要用 `-uall --ignored=traditional` 甄别叶子文件，非 `!!` 脏码回落到脏态分类，防 TOCTOU 误标「已忽略」）。
+- **只读与安全**：全链路 `GIT_OPTIONAL_LOCKS=0`；`readSessionPathCandidates` 对祖先目录与**叶节点符号链接双向 `realpath`**，逃出仓库根 / 指向嵌套 Git 仓 / 子模块一律返回 `null`（不计提交态、不放行安全闸）。
+- **多根与多基线**：`roots` 按仓分组各自探测；`baselineGitHeads`（root → sha）优先于单根 `baselineGitHead`；同仓挂接子会话（赛马 Builder / XAgent）由 `ChangeTracker.baselineGitHeadForPath` 按 `resolveOwner` 解析条目归属会话的基线，**同一仓内的不同基线各算各的**；`baselineGitHeadsFor` 按 `pathKeyOf` 去重且宿主优先。
+- **稳健性（审核加固）**：
+  - 所有 git 调用固定 `LC_ALL=C, LANGUAGE=C`（中文系统下 `fatal: 不是 Git 仓库…` 不再被误判为探测失败而禁止一切回退/接受）；`gitRaw` 补 `maxBuffer: 256MiB`（与 `gitReadExact` 同口径，大仓 `git diff --name-only` 不再撞 Node 默认 1MiB）；
+  - `HEAD` **前后一致采样**：`git status` 前后两读 HEAD，漂移重试一次，连续漂移判 `checkFailed`；`fresh`（安全闸）在分类结束后再无条件复核一次 HEAD（含全部为脏态的早路径）；
+  - 已提交集的**方向判定**：`merge-base --is-ancestor` 双向探测；HEAD 越过基线向后 reset / 跳到无关分支不误判；`amend` 用 `isLikelyAmendChainOfBaseline` 沿第一父链找到紧邻 `baseline^` 的首提交并核对父提交与作者身份/时间（`amend` 后再普通 commit 仍算已提交）；
+  - 损坏 `.git/HEAD` 与真实非 Git 目录分开判定（向上 `.git` 标记 + 已知基线 sha）；非 Git 目录与空仓**不置 `checkFailed`**，探测异常/超时才置位供安全闸 fail-closed。
+- **单飞与新鲜度**：非 `fresh` 调用按「根 + 基线 + 条目集合」签名共享在飞 Promise（双端多实例只发一轮 git）；`fresh:true` 跳过共享表与 5s `diffStatCache` 现查 —— **安全闸读提交前在飞承诺会漏掉刚提交的文件**；`ChangeTracker.clearDiffCaches` 用 `diffCacheEpoch` 隔离旧在飞回写。
+
+#### 4. 已提交保护闸（`src/main/engine/session/sessionLifecycleOpsCoordinator.ts`）
+
+- `changesRevert` / `changesAccept` 先 `listMerged(..., { fresh: true })` + `baselineGitHeadForPath` 逐条带归属基线分类，剔除 `committed` 后执行；**`force = true`、单文件入口、旧台账 `accepted` 一律不豁免**（旧台账无 `baselineGitHead` 时用非 accepted 洁净条目的兼容判定兜底锁定已提交文件）。
+- 候选路径同时纳入 `touchedPathsFor` 全集（不依赖 `changesList` 的 5s 缓存口径），防「缓存里没有这条 → 安全闸漏拦」。
+- 分类 `checkFailed` 时抛本地化错误「无法确认文件 Git 提交状态，已中止回退以保护已提交内容」；桌面 `WorkspacePanel` 用 `showToast` 透出中止原因并复位「全部回退」二次确认态，绝不静默无反馈。
+
+#### 5. 双端展示与交互
+
+**桌面**（`ChangesBar` / `railRow.tsx` / `RightDock` / `WorkspacePanel` / `DiffView` / `useChangedFiles`）：
+
+- **1B 全提交**：行条保留弱化完成态（`FileDiff` 绿图标 + 淡化统计，`✓ N 个变更已全部提交`），仍可手动隐藏（EyeOff）；隐藏后靠签名（含 `gitState`）监听，`git reset` / 再编辑会自动回弹。
+- **部分提交**：汇总位显示 `N 个待提交 · M 已提交`，`+/-` 只统计未提交文件；展开后待提交行在上，底部 `▸ 已提交 (M)` 默认折叠（行条矮，折叠头不挤压清单）。
+- **2A 微标**：`staged` → `已暂存`、`partial` → `部分已提交`、`ignored` → `已忽略`（中性 chip，普通未提交不贴标）；`accepted + committed` 直接归已提交，不重复贴绿标。
+- **3A 只读**：已提交行隐藏 ✓/↺；`DiffView` 挂「已提交」徽标、隐藏回退按钮，仍可看完整文件与行批注；`partial` 在头部下方常显「展示本会话累计改动」轻提示（不再只靠 hover Tip）。
+- **角标与分组**：`RightDock` 变更 Tab 角标 = `pendingCount`（排除 accepted 与 committed）；`WorkspacePanel` 列表分「待提交 / 已提交」两组，顶部 `[全部接受] / [全部回退]` Tooltip 明示只作用未提交文件，`openDiff.accepted` 不再被「已提交」行污染（`git reset` 后无需关重开即恢复回退钮）。
+- **取数纪律**：`useChangedFiles` 只在**进入**变更 Tab 时单拍刷新（离开 Tab 不白拉、不叠加 900/1800ms 补拉）；单飞按 `${sessionId}|${refreshTick}|${worktreeDirtyNonce}` 分槽（显式刷新不被旧在飞请求吞掉），双 effect 共享单调 `reqSeqRef`，旧慢响应不得覆盖新清单。
+
+**手机**（`ChangesStatusPill` / `WorkspaceFilesSheet` / `ChangeDiffView` / `SessionPage` / `SessionOverlays`）：
+
+- 同构 1B / 2A / 3A：行条完成态弱化并可隐藏；变更 Tab 角标 = `pendingCount`；分组「待提交 / 已提交 (M)」可折叠（36px 热区）；已提交行隐藏回退；`partial` 的 `ChangeDiffView` 头部下方常显轻提示。
+- `ChangeDiffView` 只在 `(sessionId, path)` 首次加载时重置展开态与定位首个改动块（在途刷新不收起已展开行、不拉回顶部）；切文件先 `setData(null)` 再加载（不闪上一文件统计、首屏定位不被提前锁死）；`diffRefreshKey` 纳入 `changesRefreshTick`，同增删行数的外部改盘也能重拉正文。
+- **跨会话零帧隔离**：`SessionPage` 的变更状态按 `{ sessionId, entries, loaded }` 派生（切会话当帧即视为未加载，不闪上一会话的文件）；`SessionOverlays` 用 `wsMeta.id === sessionId` 零帧守卫，抽屉首帧不会组合「B 的 sessionId + A 的 meta」。
+- **父子单源刷新**：`onRequestRefreshChanges` 返回 `{ entries, applied }`，父页统一仲裁请求序号；被顶替（`applied=false`）时抽屉保持 loading 等新请求落地，旧请求失败也不覆盖屏幕上的有效清单；卸载/退出变更 Tab 递增序号屏蔽在飞回包。
+
+#### 6. 验证与待实测
+
+- 定向 `npx vitest run` **19 文件 / 328 例全绿**：`src/main/worktree/sessionGitState.test.ts`（分类 + 中文 locale 非 Git、`core.ignorecase`、符号链接、嵌套仓、HEAD 漂移 / 损坏、amend 链、多基线）、`src/main/engine/session/sessionLifecycleOpsCoordinator.changes.test.ts`（部分提交分组、批量/单文件/force 均跳过已提交、同仓挂接子会话早基线、真 `ChangeTracker` 产出 `ignored`）、`src/renderer/src/components/workspace/WorkspacePanel.committed.test.tsx`、`mobile/src/components/workspace/WorkspaceFilesSheet.committed.test.tsx`、`ChangesBar.chips` / `ChangesStatusPill` / `DiffView.layout` / `rails.conformance` / `i18nParity` / `i18nEnglishPurity` / `packGate.smoke` 等；最后一笔修正后 3 组后端套件 39/39 复跑绿。按契约 417 **未跑全量**。
+- `npm run typecheck` 四段 exit 0（含 `hooks-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `check-deps` / `rpc-wire-parity` 等全链静态守卫）；`npm run lint` 通过；改动文件 `oxlint --deny unused-vars --deny no-floating-promises` 0/0。
+- **待用户实测**：① 改动 4 个文件后分别 commit / 仅 `git add` / 提交后再改 / 命中 `.gitignore` → rail 显示 `3 个待提交 · 1 已提交`（行数只计未提交），待提交行出现对应微标，批量回退只动 3 个；② 全部 commit → 行条转弱化完成态，点已提交文件 Diff 无回退钮；在外置终端 `git reset --mixed HEAD~1` 后切回窗口，行条自动回弹且无需重开 Diff 即恢复回退钮；③ 中文系统下的非 Git 目录会话，接受 / 回退均正常（不再被安全闸误杀）；④ 手机端从有变更的会话直接跳到另一会话，rail 与变更抽屉不闪旧会话文件。
+
+#### 7. 行为口诀
+
+**「提交了就只读回顾，没提交的才进待办；部分提交只算剩下的账，回退永远不碰 commit 过的文件」**

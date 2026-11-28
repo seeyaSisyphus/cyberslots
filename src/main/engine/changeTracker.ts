@@ -633,25 +633,39 @@ export class ChangeTracker {
     return undefined;
   }
 
-  /** 汇总本会话与全部挂接子会话按根目录映射的基线 Git HEAD（多根工作区按仓分别对齐）。 */
+  /** 汇总本会话与全部挂接子会话按根目录映射的基线 Git HEAD（按 pathKeyOf 去重，优先保留宿主基线）。 */
   baselineGitHeadsFor(sessionId: string, root?: string): Map<string, string> {
     this.ensureLoaded(sessionId);
     const out = new Map<string, string>();
+    const seenRootKeys = new Set<string>();
     const s = this.sessions.get(sessionId);
     if (!s) return out;
     const hostRoot = root ?? this.sessionRoots.get(sessionId);
     if (hostRoot && s.baselineGitHead !== undefined) {
       out.set(hostRoot, s.baselineGitHead);
+      seenRootKeys.add(pathKeyOf(hostRoot));
     }
     for (const [linkedId, linkedRoot] of s.linked) {
       if (!linkedRoot) continue;
+      const rk = pathKeyOf(linkedRoot);
+      if (seenRootKeys.has(rk)) continue;
       this.ensureLoaded(linkedId);
       const linkedHead = this.sessions.get(linkedId)?.baselineGitHead;
-      if (linkedHead !== undefined && !out.has(linkedRoot)) {
+      if (linkedHead !== undefined) {
         out.set(linkedRoot, linkedHead);
+        seenRootKeys.add(rk);
       }
     }
     return out;
+  }
+
+  /** 按文件路径解析归属会话（含同仓挂接子会话如赛马 Builder）并读取该归属会话的基线 Git HEAD。 */
+  baselineGitHeadForPath(sessionId: string, abs: string, root: string): string | undefined {
+    this.ensureLoaded(sessionId);
+    this.ensureCanonicalPaths(sessionId, root);
+    const owner = this.resolveOwner(sessionId, abs);
+    this.ensureLoaded(owner);
+    return this.sessions.get(owner)?.baselineGitHead;
   }
 
   /** 返回本会话及挂接子会话台账中全部 `touched` 规范路径（回退/接受安全闸全集核验，不受 diffStat 缓存影响）。 */

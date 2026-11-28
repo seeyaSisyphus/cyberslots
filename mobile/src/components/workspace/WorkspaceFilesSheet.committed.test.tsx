@@ -270,4 +270,94 @@ describe('WorkspaceFilesSheet 移动端变更 Tab 提交态展示', () => {
     expect(document.body.textContent ?? '').not.toContain('line-15');
     expect(document.body.textContent ?? '').toContain('暂无');
   });
+
+  it('changesRefreshTick 递增驱动同增删行数外部修改重拉 Diff，且过期父页刷新报错不覆写有效清单', async () => {
+    const entries: RemoteSessionChangeEntry[] = [mkEntry('same-stat.ts', { adds: 1, dels: 1, gitState: 'uncommitted' })];
+    let diffCalls = 0;
+    vi.spyOn(client, 'call').mockImplementation(async (method: string) => {
+      if (method === 'session.changesDiff') {
+        diffCalls += 1;
+        return { path: `${ROOT}/same-stat.ts`, before: 'a\n', after: diffCalls === 1 ? 'b\n' : 'c\n' };
+      }
+      if (method === 'fs.tree') return { nodes: [], truncated: false };
+      if (method === 'fs.gitStatus') return { status: {}, ignored: [], truncated: false };
+      return entries;
+    });
+
+    let rejectFirst!: (err: Error) => void;
+    const onRequestRefresh = vi.fn(
+      () =>
+        new Promise<{ entries: RemoteSessionChangeEntry[]; applied: boolean }>((_res, rej) => {
+          rejectFirst = rej;
+        }),
+    );
+
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="sess-mobile-tick-race"
+          meta={META}
+          refreshKey="1"
+          changesRefreshTick={0}
+          initialTab="changes"
+          externalChanges={entries}
+          onRequestRefreshChanges={onRequestRefresh}
+          onClose={() => undefined}
+        />,
+      );
+      await Promise.resolve();
+    });
+
+    // 期间父页新数据先到达（externalChanges 更新引用）→ 递增 changesSeqRef 屏蔽滞后的 rejectFirst
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="sess-mobile-tick-race"
+          meta={META}
+          refreshKey="1"
+          changesRefreshTick={1}
+          initialTab="changes"
+          externalChanges={[...entries]}
+          onRequestRefreshChanges={onRequestRefresh}
+          onClose={() => undefined}
+        />,
+      );
+      rejectFirst(new Error('stale timeout'));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(document.body.textContent ?? '').toContain('same-stat.ts');
+    expect(document.body.textContent ?? '').not.toContain('stale timeout');
+
+    // 点开 Diff 后再递增 changesRefreshTick（条目行数与签名完全不变）→ 仍触发 session.changesDiff 重拉新正文
+    const card = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('same-stat.ts'),
+    )!;
+    await act(async () => card.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(diffCalls).toBe(1);
+
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open
+          sessionId="sess-mobile-tick-race"
+          meta={META}
+          refreshKey="1"
+          changesRefreshTick={2}
+          initialTab="changes"
+          externalChanges={entries}
+          onRequestRefreshChanges={onRequestRefresh}
+          onClose={() => undefined}
+        />,
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(diffCalls).toBe(2);
+  });
 });

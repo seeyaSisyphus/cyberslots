@@ -85,7 +85,12 @@ export interface LifecycleOpsHost {
     Partial<
       Pick<
         ChangeTracker,
-        'touchedSummary' | 'revertSessionsToBaseline' | 'baselineGitHeadFor' | 'baselineGitHeadsFor' | 'touchedPathsFor'
+        | 'touchedSummary'
+        | 'revertSessionsToBaseline'
+        | 'baselineGitHeadFor'
+        | 'baselineGitHeadsFor'
+        | 'baselineGitHeadForPath'
+        | 'touchedPathsFor'
       >
     >;
   readonly usageRollbackLedger: Pick<UsageLedger, 'append'>;
@@ -447,8 +452,12 @@ export class SessionLifecycleOpsCoordinator {
     const roots = this.host.effectiveWorkspaceRoots(s.meta);
     const baselineGitHead = this.host.changes.baselineGitHeadFor?.(sessionId, s.meta.cwd);
     const baselineGitHeads = this.host.changes.baselineGitHeadsFor?.(sessionId, s.meta.cwd);
+    const classifyInputs = entries.map((entry) => {
+      const ownerHead = this.host.changes.baselineGitHeadForPath?.(sessionId, entry.path, s.meta.cwd);
+      return ownerHead !== undefined ? { ...entry, baselineGitHead: ownerHead } : entry;
+    });
     try {
-      const states = await this.host.worktree.classifySessionChanges(entries, roots, {
+      const states = await this.host.worktree.classifySessionChanges(classifyInputs, roots, {
         ...(baselineGitHead !== undefined ? { baselineGitHead } : {}),
         ...(baselineGitHeads && baselineGitHeads.size > 0 ? { baselineGitHeads } : {}),
         baselineGitRoot: s.meta.cwd,
@@ -478,7 +487,11 @@ export class SessionLifecycleOpsCoordinator {
     const includeSuspects =
       s.meta.worktree?.entries.some((entry) => entry.managed && entry.path === s.meta.cwd) === true;
     const entries = await this.host.changes.listMerged(s.meta.id, s.meta.cwd, { includeSuspects, fresh: true });
-    const candidates: Array<{ path: string; status?: 'modified' | 'added' | 'deleted' | 'accepted' }> = [];
+    const candidates: Array<{
+      path: string;
+      status?: 'modified' | 'added' | 'deleted' | 'accepted';
+      baselineGitHead?: string;
+    }> = [];
     const seen = new Set<string>();
     const addCandidate = (
       itemPath: string,
@@ -487,10 +500,12 @@ export class SessionLifecycleOpsCoordinator {
       const k = pathKeyOf(itemPath);
       if (seen.has(k)) return;
       seen.add(k);
+      const ownerHead = this.host.changes.baselineGitHeadForPath?.(s.meta.id, itemPath, s.meta.cwd);
       candidates.push({
         path: itemPath,
         // 回退安全闸一律不走 accepted-only 豁免（旧台账无 baselineGitHead 时同样锁住已提交文件）
         status: mode === 'revert' ? 'modified' : status,
+        ...(ownerHead !== undefined ? { baselineGitHead: ownerHead } : {}),
       });
     };
     if (path) {

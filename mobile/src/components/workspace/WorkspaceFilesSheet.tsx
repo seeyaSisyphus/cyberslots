@@ -86,6 +86,7 @@ export function WorkspaceFilesSheet({
   sessionId,
   meta,
   refreshKey,
+  changesRefreshTick,
   initialTab,
   externalChanges,
   onRequestRefreshChanges,
@@ -100,10 +101,14 @@ export function WorkspaceFilesSheet({
   meta: SafeSessionMeta | null;
   /** 会话消息/状态变化签名：文件预览与变更清单据此自动重读。 */
   refreshKey: number | string;
+  /** 外部提交/回前台/关终端递增代次：同增删行数的外部改盘也能驱动 ChangeDiffView 重拉正文。 */
+  changesRefreshTick?: number;
   /** 父页（SessionPage）共享的最新变更清单（仅在属于当前 sessionId 且已首拉落地后传入）。 */
   externalChanges?: RemoteSessionChangeEntry[];
   /** 父页统一单源刷新出口（单调请求序号归父页统一仲裁，杜绝父子双路竞态覆盖）。 */
-  onRequestRefreshChanges?: () => Promise<RemoteSessionChangeEntry[]>;
+  onRequestRefreshChanges?: () => Promise<
+    { entries: RemoteSessionChangeEntry[]; applied: boolean } | RemoteSessionChangeEntry[]
+  >;
   onClose: () => void;
   /** 文件/选区片段引用出口（透传 FilePreviewView）；未传则引用按钮与选区气泡关闭。 */
   onAddToDraft?: (snippet: string) => void;
@@ -464,7 +469,10 @@ export function WorkspaceFilesSheet({
     if (detail?.kind !== 'diff') return undefined;
     return changes.find((c) => normKey(c.path) === normKey(detail.path))?.gitState;
   }, [changes, detail]);
-  const diffRefreshKey = useMemo(() => `${refreshKey}|${changesSignature(changes)}`, [refreshKey, changes]);
+  const diffRefreshKey = useMemo(
+    () => `${refreshKey}|${changesRefreshTick ?? 0}|${changesSignature(changes)}`,
+    [refreshKey, changesRefreshTick, changes],
+  );
 
   // 与父页共享最新变更清单（父页仅在属于当前 sessionId 且首拉落地后才传 externalChanges，杜绝跨会话缓存污染）。
   useEffect(() => {
@@ -485,19 +493,24 @@ export function WorkspaceFilesSheet({
   }, [sessionId, externalChanges]);
 
   const fetchSheetChanges = useCallback(async (): Promise<void> => {
+    const seq = ++changesSeqRef.current;
     const parentRefresh = onRequestRefreshRef.current;
     if (parentRefresh) {
+      let applied = true;
       try {
-        await parentRefresh();
-        setChangesError('');
+        const res = await parentRefresh();
+        if (seq !== changesSeqRef.current) return;
+        applied = Array.isArray(res) ? true : res.applied;
+        if (applied) setChangesError('');
       } catch (err) {
+        if (seq !== changesSeqRef.current) return;
         setChangesError(rpcErrorMessage(err, translate('readChangesFailed')));
       } finally {
-        setChangesLoading(false);
+        // 若被父页更新请求顶替（applied=false），保持 loading 等待新请求经 externalChanges 落地，避免闪出空态。
+        if (seq === changesSeqRef.current && applied) setChangesLoading(false);
       }
       return;
     }
-    const seq = ++changesSeqRef.current;
     try {
       const entries = await client.call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId }, 30_000);
       if (seq !== changesSeqRef.current) return;
@@ -520,11 +533,13 @@ export function WorkspaceFilesSheet({
     if (!active) return;
     if (managedByParent) {
       // 有父页单源刷新时：仅在刚打开/切进变更 Tab 或切换会话时触发一次父页现查，
-      // 不受 refreshKey cleanup 误伤，也不与父页 settle 重复发 RPC。
+      // 不受 refreshKey 变动重复发 RPC；卸载或退出变更 Tab 时递增序号屏蔽在飞回包。
       if (prev.sessionId === sessionId && prev.active) return;
       if (externalChanges === undefined && !changesCache.has(sessionId)) setChangesLoading(true);
       void fetchSheetChanges();
-      return;
+      return () => {
+        changesSeqRef.current += 1;
+      };
     }
     if (!changesCache.has(sessionId)) setChangesLoading(true);
     void fetchSheetChanges();

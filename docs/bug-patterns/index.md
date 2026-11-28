@@ -40,7 +40,7 @@
 | BP-UI-012 | 悬浮浮层触发行用 mouse、浮层用 pointer，跨入后落定成「已离开」致闪关 | 2 | ui | 悬浮两侧统一 pointer 事件族；回归用例按真实派发顺序（pointer 先、mouse 后）断言 | ✅ 单测锚点 | 2026-11-10 |
 | BP-WORKTREE-001 | scoped add 把空 status 当待重试，单个失效路径拖垮整次 diff | 1 | worktree | status 空且非忽略即跳过 pathspec；真实 add 失败仍 ok=false | ✅ 单测锚点 | 2026-11-06 |
 | BP-WORKTREE-002 | 影子 git 残留 index.lock 致基线恒缺，变更清单整栏静默消失 | 1 | worktree | 锁龄超阈值即自愈重试；无 diff 数据时 E2/E3 按 tracked:false 降级展示并提示 | ✅ 契约 578 + 单测锚点 | 2026-11-15 |
-| BP-WORKTREE-003 | 影子 git 读取/写盘失败与「当时不存在」混同：悬空快照被当空串参与合并可删文件或置空，台账半截被当空覆盖 | 1 | worktree | 失败路径必须带可判别的载荷（`showChecked` 三态 `ok/missing/error`，`error` 转 conflict 拒改磁盘）；台账 `writeFileAtomicSync` + 损坏 `retainCorruptCopy` 留证并上抛事件 | ✅ 契约 615 + 单测锚点 | 2026-11-18 |
+| BP-WORKTREE-003 | 影子 git 读取/写盘失败与「当时不存在」混同：悬空快照被当空串参与合并可删文件或置空，台账半截被当空覆盖 | 2 | worktree | 失败路径必须带可判别的载荷（`showChecked` 三态 `ok/missing/error`，`error` 转 conflict 拒改磁盘）；台账 `writeFileAtomicSync` + 损坏 `retainCorruptCopy` 留证并上抛事件；真实 Git 探测失败/HEAD 漂移必置 `checkFailed`，禁与「空仓 / 无提交」同形（固定 `LC_ALL=C`、buffer 同口径） | ✅ 契约 615 / 717 + 单测锚点 | 2026-11-28 |
 | BP-BROWSER-005 | 不可信块内页面文本只按字段净化，`</browser-recording>` 可提前闭合块 | 1 | browser | 页面可控文本统一过 `safeText()` 剥 `<`，新增字段必须走同一出口并补注入回归 | ✅ 单测锚点 | 2026-11-10 |
 | BP-UI-013 | 终端自适应尺寸忽略父容器内边距与滚动条，最右列文字被滚动条遮挡 | 1 | ui | calculateTerminalDimensions 扣除宿主 padding 与 TERMINAL_SCROLLBAR_GUTTER (14px) | ✅ 契约 547 + 单测锚点 | 2026-11-11 |
 | BP-UI-014 | CSS Grid 折叠容器默认 min-width:auto，长单行标题撑破窄侧栏致 loading 与操作外溢 | 1 | ui | .group-collapse 与 inner 显式 min-width:0，nav 补 overflow-x-hidden | ✅ 契约 548 + 单测锚点 | 2026-11-11 |

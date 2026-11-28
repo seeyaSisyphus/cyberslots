@@ -298,4 +298,94 @@ describe('SessionLifecycleOpsCoordinator 变更提交态与批量接受/回退�
     expect(singleRes.reverted).toEqual([]);
     expect(readFileSync(committedFile, 'utf8')).toBe('v1-committed\n');
   }, 60_000);
+
+  it('同仓挂接子会话（Builder 早基线已提交 + 宿主晚基线未提交）按条目基线独立判定，安全闸精准跳过 Builder 已提交文件；非 Git 目录可正常回退', async () => {
+    mkdirSync(userData, { recursive: true });
+    const repo = makeTempDir('cs-coord-linked-head-');
+    git(repo, ['init', '-b', 'main']);
+    git(repo, ['config', 'user.email', 'test@example.com']);
+    git(repo, ['config', 'user.name', 'Test User']);
+    const builderFile = join(repo, 'builder.ts');
+    const hostFile = join(repo, 'host.ts');
+    writeFileSync(builderFile, 'b0\n');
+    writeFileSync(hostFile, 'h0\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'H0']);
+
+    const tracker = new ChangeTracker();
+    const builderSid = 'sess-builder-early';
+    const hostSid = 'sess-host-later';
+
+    // Builder 在 H0 拍基线、改动 builder.ts 并提交到 H1
+    await tracker.onTurnStart(builderSid, repo);
+    tracker.noteEdit(builderSid, builderFile, repo);
+    writeFileSync(builderFile, 'b1-committed\n');
+    await tracker.scanTurnEnd(builderSid, repo);
+    git(repo, ['add', 'builder.ts']);
+    git(repo, ['commit', '-m', 'H1 builder commit']);
+
+    // 宿主在 H1 拍基线、挂接 Builder 并修改未提交的 host.ts
+    await tracker.onTurnStart(hostSid, repo);
+    tracker.link(hostSid, builderSid, repo);
+    tracker.noteEdit(hostSid, hostFile, repo);
+    writeFileSync(hostFile, 'h1-dirty\n');
+    await tracker.scanTurnEnd(hostSid, repo);
+
+    const meta = {
+      id: hostSid,
+      title: 'linked-head',
+      cwd: repo,
+      chatMode: 'work',
+      engine: 'codex',
+      status: 'idle',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    } as SessionMeta;
+    const coord = new SessionLifecycleOpsCoordinator({
+      sessions: new Map([[hostSid, { meta } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]]]),
+      changes: tracker,
+      worktree: {
+        classifySessionChanges: classifySessionChangeGitStates,
+        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
+      },
+      recoveredChangeSessions: new Set([hostSid]),
+      effectiveWorkspaceRoots: () => [repo],
+      getMessages: () => [],
+    } as unknown as LifecycleOpsHost);
+
+    const list = await coord.changesList(hostSid);
+    expect(list.find((e) => e.name === 'builder.ts')?.gitState).toBe('committed');
+    expect(list.find((e) => e.name === 'host.ts')?.gitState).toBe('uncommitted');
+
+    // 批量回退只回退未提交的 host.ts，绝不覆写 Builder 已提交的 builder.ts
+    const rev = await coord.changesRevert(hostSid);
+    expect(rev.reverted.map((p) => p.split(/[\\/]/).pop())).toEqual(['host.ts']);
+    expect(readFileSync(builderFile, 'utf8')).toBe('b1-committed\n');
+    expect(readFileSync(hostFile, 'utf8')).toBe('h0\n');
+
+    // 非 Git 工作区：在中文 locale 下仍正常回退，绝不因英文正则失配触发 fail-closed 误杀
+    const nonGit = makeTempDir('cs-coord-nongit-');
+    const plainFile = join(nonGit, 'plain.ts');
+    writeFileSync(plainFile, 'before\n');
+    const nonGitSid = 'sess-nongit-revert';
+    await tracker.onTurnStart(nonGitSid, nonGit);
+    tracker.noteEdit(nonGitSid, plainFile, nonGit);
+    writeFileSync(plainFile, 'after\n');
+    await tracker.scanTurnEnd(nonGitSid, nonGit);
+    const ngMeta = { ...meta, id: nonGitSid, cwd: nonGit } as SessionMeta;
+    const ngCoord = new SessionLifecycleOpsCoordinator({
+      sessions: new Map([[nonGitSid, { meta: ngMeta } as unknown as Parameters<LifecycleOpsHost['sessions']['set']>[1]]]),
+      changes: tracker,
+      worktree: {
+        classifySessionChanges: classifySessionChangeGitStates,
+        classifySessionChangesDetailed: classifySessionChangeGitStatesDetailed,
+      },
+      recoveredChangeSessions: new Set([nonGitSid]),
+      effectiveWorkspaceRoots: () => [nonGit],
+      getMessages: () => [],
+    } as unknown as LifecycleOpsHost);
+    const ngRev = await ngCoord.changesRevert(nonGitSid);
+    expect(ngRev.reverted.map((p) => p.split(/[\\/]/).pop())).toEqual(['plain.ts']);
+    expect(readFileSync(plainFile, 'utf8')).toBe('before\n');
+  }, 60_000);
 });

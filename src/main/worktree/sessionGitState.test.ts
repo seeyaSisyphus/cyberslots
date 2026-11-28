@@ -359,6 +359,73 @@ describe('sessionGitState — classifySessionChangeGitStates & readBaselineGitHe
       { baselineGitHead: baselineC2, baselineGitRoot: repo, fresh: true },
     );
     expect(afterAmend.get(join(repo, 'f.ts'))).toBe('committed');
+
+    // 场景 4：amend 之后再追加新的普通提交 C3 → 已提交的 f.ts 与新提交的 g.ts 仍保持 committed
+    writeFileSync(join(repo, 'g.ts'), 'c3\n');
+    git(repo, ['add', 'g.ts']);
+    git(repo, ['commit', '-m', 'c3 after amend']);
+    const afterAmendPlusCommit = await classifySessionChangeGitStates(
+      [
+        { path: join(repo, 'f.ts'), status: 'modified' },
+        { path: join(repo, 'g.ts'), status: 'added' },
+      ],
+      [repo],
+      { baselineGitHead: baselineC2, baselineGitRoot: repo, fresh: true },
+    );
+    expect(afterAmendPlusCommit.get(join(repo, 'f.ts'))).toBe('committed');
+    expect(afterAmendPlusCommit.get(join(repo, 'g.ts'))).toBe('committed');
+  });
+
+  it('中文 locale 下非 Git 目录详细探测 checkFailed 必为 false，不误杀非 Git 工作区回退/接受', async () => {
+    const prevLang = process.env.LANG;
+    const prevLanguage = process.env.LANGUAGE;
+    process.env.LANG = 'zh_CN.UTF-8';
+    process.env.LANGUAGE = 'zh_CN';
+    try {
+      const nonGit = makeTempDir('cs-非git目录-');
+      writeFileSync(join(nonGit, 'plain.ts'), 'hello\n');
+      const res = await classifySessionChangeGitStatesDetailed(
+        [{ path: join(nonGit, 'plain.ts'), status: 'modified' }],
+        [nonGit],
+        { fresh: true },
+      );
+      expect(res.checkFailed).toBe(false);
+      expect(res.states.size).toBe(0);
+    } finally {
+      if (prevLang === undefined) delete process.env.LANG;
+      else process.env.LANG = prevLang;
+      if (prevLanguage === undefined) delete process.env.LANGUAGE;
+      else process.env.LANGUAGE = prevLanguage;
+    }
+  });
+
+  it('同仓不同条目各自携带 baselineGitHead（如挂接 Builder 基线早于宿主）时互不覆盖', async () => {
+    const repo = makeTempDir('cs-gitstate-per-entry-');
+    initRepo(repo);
+    writeFileSync(join(repo, 'builder.ts'), 'b0\n');
+    writeFileSync(join(repo, 'host.ts'), 'h0\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'H0']);
+    const h0 = (await readBaselineGitHead(repo))!;
+
+    writeFileSync(join(repo, 'builder.ts'), 'b1-committed\n');
+    git(repo, ['add', 'builder.ts']);
+    git(repo, ['commit', '-m', 'H1']);
+    const h1 = (await readBaselineGitHead(repo))!;
+
+    writeFileSync(join(repo, 'host.ts'), 'h1-dirty\n');
+
+    const res = await classifySessionChangeGitStatesDetailed(
+      [
+        { path: join(repo, 'builder.ts'), status: 'modified', baselineGitHead: h0 },
+        { path: join(repo, 'host.ts'), status: 'modified', baselineGitHead: h1 },
+      ],
+      [repo],
+      { baselineGitHead: h1, baselineGitRoot: repo, fresh: true },
+    );
+    expect(res.checkFailed).toBe(false);
+    expect(res.states.get(join(repo, 'builder.ts'))).toBe('committed');
+    expect(res.states.get(join(repo, 'host.ts'))).toBe('uncommitted');
   });
 
   it('真实 Git 仓库 HEAD 损坏/失踪时返回 checkFailed=true（不 fail-open 成空仓）', async () => {

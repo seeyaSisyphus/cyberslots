@@ -3694,6 +3694,19 @@
         "src/renderer/src/hooks/usePlanWorktreeIsolate.ts",
         "mobile/src/pages/session/useWorktreeIsolateAction.ts"
       ]
+    },
+    "717": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/worktree/sessionGitState.test.ts",
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.changes.test.ts"
+      ],
+      "owner": [
+        "src/main/worktree/sessionGitState.ts",
+        "src/main/worktree/gitRunner.ts",
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
+        "src/shared/changesVisibility.ts"
+      ]
     }
   }
 }
