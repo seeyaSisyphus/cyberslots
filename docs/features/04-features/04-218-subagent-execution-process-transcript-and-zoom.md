@@ -1014,4 +1014,29 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 - **新增 / 改写的回归锚点** —— 桌面 `SubagentTranscript.window.test.tsx`：「长正文直接逐字全文进 DOM，不再出现「展开长正文」折叠钮」「流式增长到超长正文时持续保持全文可见」「长任务书 → 用户气泡：纯文本 + CSS 限高，全文在 DOM」「长结果摘要直接全文渲染」；`SubagentTranscript.layout.test.tsx`：「长文本直接渲染时同样不挂 `pl-*`」；手机 `SubagentTranscript.test.tsx`：「过程流长正文直接全文渲染」「长结果摘要直接全文渲染」「主对话气泡长回答照旧全文平铺」；`src/shared-ui/components/SubagentResultSectionView.test.tsx`：「长正文同样直接逐字全文呈现，不折成按钮」；`test/transcriptCrossEnd.parity.test.tsx`：「长正文双端直接全文平铺，不再默认折叠（双端同构）」；`TurnParts.deferredBody.test.tsx`：长正文按需取回后直接渲染，不再需要再点一次展开钮。
 - 按契约 417 **未跑全量**。**待用户实测**：双端打开含超 4000 字结论的子代理卡 / `⤢` 大窗 / 手机抽屉 → 正文与结果摘要直接全文显示（内滚），无「展开长正文（N 字）」按钮；任务书气泡限高「展开」与过程 `Worked for` 折叠保持不变。
 
+## 29. 子代理原卡多波次续跑的双端详情收口：转录按波次分段 · 结果摘要只认当前波次 · 手机端按波次/代次取回延迟正文（2026-11-28，跨端功能设计遗漏补齐，契约 150 改写）
+
+### 29.1 用户诉求与判据
+
+用户附手机端子代理详情截图报障：父代理对已完成的原卡再次 `send_message` 复醒后，**卡是进行中，点开详情却对不上** —— 上方仍是 Wave 1 的 tool summary + ack（「已完成……通过 `send_message` 发送给主代理」），下方直接接 Wave 2 的 `Working 85 steps`；**Wave 2 的派发指令整段丢失**，两轮被糊进同一个 `turnId: 0`；卡底还挂着 Wave 1 的「结果摘要」。用户追问「续跑就把之前的刷没了？」，裁定「**就原卡续跑**」，并明确要求「续跑不能把之前 Wave 1 的报告和过程刷没」。
+
+- **判据：跨端功能设计遗漏（非纯代码 bug）** —— 「同一子会话 + 同一张卡多波次续派」是引擎既有语义（同 `childId` 追加写同一份 `transcript_full.jsonl`），但卡内容 / 转录模型 / 远程投影 / 手机叠加层全部只按「单波次」规划：① 结果摘要只有一个 `content.text` 槽位，复醒帧不带 `text` 时 `{ ...prev, ...incoming }` 会把上一波报告原样留下；② 转录恒 `turnId: 0`、流中入站指令被过滤，没有「续跑指令」这类条目；③ 除 `runEpoch` 外没有波次维度，手机端叠加层领先时会把旧 `msg` 的状态 / 摘要 / 延迟正文当当前值。
+- **目标口径** —— 同一张卡内按波次分段：顶部初始任务书 → Wave 1（过程折 `Worked for`，报告与汇报正文留在自己的回合）→ 续跑指令用户气泡 → Wave 2 实时过程；进行中不渲染上一波的「结果摘要」，Wave 2 收口后摘要只认最新一轮；旧波正文一律不删。
+
+### 29.2 改法（六处收口）
+
+- **共享契约与折叠（`src/shared/domain/session.ts` / `remote.ts` / `messageFoldHelpers.ts` / `messageFold.ts`）** —— `ToolCallContent.subagent` 新增 `wave`（仅 `> 1` 下发，Wave 1 快照零变化）与 `reopenedAt`；`mergeToolContent` 以 `(runEpoch, wave)` 单调收敛：波次前进且新帧不带 `text` 时删掉上一波结论、剥离 `progress.line` / `activity`（保留 `transcript` / `tail` / `events`），`Math.max` 防波次倒退；`foldMessages` 在跨波次 / 拆卡重试时清 `durationMs` 并从本波开跑时刻重算（`reopenedAt`），终态清掉该标记；`foldTurnEndedEvent` 的兜底耗时同口径取 `reopenedAt ?? createdAt`，出卡时剥离标记。
+- **转录模型（`src/shared/subagentTranscript.ts` + 双端渲染）** —— `SubagentTranscriptEntry.kind` 增加 `'user'`；`buildTranscriptMessages` 遇 `kind: 'user'` 先给上一波补合成 `turn_end`、再 `turnId += 1` 并推入只读用户气泡，`closed` 时才封末轮；双端过程流一律 `allowTaskRunFold: false`，各波各自折 `Worked for`、不被外层任务链吞掉；手机 `SubagentTranscript.toRemote()` 补 `'user'` 分支（漏了会掉进 `tool_call`），桌面沿用 `TranscriptItem` 的 `UserBubble readOnly` 与首条任务书置顶（仅 `SUBAGENT_PROMPT_ID` 作 `promptHead`）。
+- **卡片生命周期（`toolCardRegistry.ts` / `toolCardController.ts` / `subagentCardKernel.ts`）** —— 波次前进时卸掉终态锁：`ToolCardRegistry` 置 `terminal = false` 并清旧结论，`ToolCardController` 删除 `SettledTools` 终态记录、`lostKeys` 对「刻意清掉的 `text`」免告警（`patch` / `snapshot` 双模式同口径，Antigravity 终态帧走 `snapshot`），`SubagentCardKernel` 的 `waveAdvance` 解除终态短路并清旧 `line`（新波还没有进度行时不回显上一波的行）；`settleAll('failed')` 同步把活跃卡结算进内核，避免宿主态与内核态分裂。
+- **Antigravity 采集 / 水合（`antigravitySubagentStepReducer.ts` / `antigravitySubagentTranscript.ts` / `antigravitySubagentHydration.ts` / `AntigravityAdapter.ts` / `SessionManager.ts`）** —— 实时尾随与离线读盘共用同一份步骤归约：Step 0 只学父会话 UUID，后续仅「来自父会话的非 `Reminder:` `SYSTEM_MESSAGE`」产出 `'user'`（排除孙子代理回传与同级私信）；`send_message` 仅在成功送达时把报告升格为正文，并与相邻 `PLANNER_RESPONSE` 双向去重；`created_at` 透传保每波时间戳；`transcript.jsonl → transcript_full.jsonl` 切换走 `cursor` 重建（换文件强制 `fromByte = 0`）；`hydrateSubagents` 从消息库恢复 `wave` / `transcriptIds` / 统计 / `seq` 基线，且只在有效 resume 时执行（`quietResumeFallback` 不水合）。
+- **远程投影与手机叠加层（`settingsProjection.ts` / `taskProgressCoalescer.ts` / `taskProgressOverlay.ts` / `useToolBody.ts` / `TurnParts.tsx`）** —— 投影与节流器同步下发 `wave`（仅 `> 1`）与 `'user'` 条目；手机 `resolveEffectiveTaskState` 按 `(runEpoch, wave)` 单调合并、忽略旧波事件，`overlayAhead` 期间不回退旧 `line` / `activity`；`useMessageBody` 用 `expectedWave` / `expectedEpoch` 判缓存新旧，旧波 / 旧代 body 视为未取回，并按 `deferredSig` / `settledOverlaySig` 各只补拉一次（RPC 成功才锁存，断网可重试）；`TurnParts` 在 `overlayAhead` 期间屏蔽旧 `detail` / `events` / `tail` / `durationMs` / `stats`，`deferredMissing` 计入 `staleByOverlay`，延迟正文取回 key 带波次与代次。
+- **交接摘要（`subagentHandoverProgress.ts`）** —— 切换引擎时的未完成子代理摘要统计 `'user'` 条目，并把 `engineSessionId` 透传给 Antigravity 读盘（父会话识别不再依赖 Step 0）。
+
+### 29.3 验证
+
+- 开发回合收尾（末笔改动后）：`npm run typecheck` 四段（node / web / mobile / tests，含全链静态守卫）exit 0；白名单文件 `oxlint --type-aware` 0 error；定向 `npx vitest run` **34 文件 / 828 例全绿**（Antigravity 转录 / 生命周期 / 控制器 / 适配器续传、`subagentCardKernel.model`、`toolCardController`、`messageFold`、`subagentTranscript`、远程投影与 `taskProgress`、手机 `TurnParts` 四套 + `SubagentTranscript`、双端定位与 `engineParity` / `capability.subagentCard` 等）。
+- 文档回合在当前 HEAD 复跑 `messageFold` / `TurnParts.deferredBody` / 双端定位 5 文件 **121 例全绿**，确认折叠与延迟正文口径未漂移。按契约 417 **未跑全量**。
+- **新增 / 改写的回归锚点** —— `messageFold.test.ts`（跨波次清结论 / 清进度行 / 每波耗时 / `Math.max` 防倒退）、`subagentTranscript.test.ts`（`'user'` 切波 + 合成 `turn_end`）、`subagentCardKernel.model.test.ts`（`waveAdvance` 解终态、缺行清旧 `line`）、`toolCardController.test.ts`（`snapshot` / `patch` 波次解锁与 `text` 免告警）、`antigravitySubagentTranscript.test.ts`（父会话 `SYSTEM_MESSAGE` → `user`、`send_message` 升格与去重、切文件 cursor）、`antigravitySubagentController.test.ts`（多成员局部复醒、波次账本结算、`failAll` 收口）、`remoteStore.taskProgress.test.ts` / `TurnParts.deferredBody.test.tsx`（旧波 / 旧代 body 失效与终态补拉）、`transcriptCrossEnd.parity.test.tsx`（双端波次分段同构）。
+- **待用户实测**：① 派子代理完成 Wave 1 → 父代理 `send_message` 复醒 → 双端打开原卡：仍是同一张卡，Wave 1 过程与 `send_message` 报告完整保留，续跑指令以用户气泡出现，进行中不再显示 Wave 1「结果摘要」；② Wave 2 收口后摘要刷新为最新一轮、`Worked for` 分波耗时合理；③ 续跑期间在手机端点开过大报告卡（延迟正文）→ Wave 2 结束后重新打开能刷出最新正文；④ 重启应用后再复醒历史子代理，波次与卡片仍能续上。
+
 > [← 返回功能索引](../index.md)

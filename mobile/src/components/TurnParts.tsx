@@ -628,7 +628,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const overlay = useRemoteStore((s) =>
     sessionId ? s.taskProgressByKey?.[taskProgressKey(sessionId, msg.id)] : undefined,
   );
-  const { body, loading: bodyLoading, ensure: ensureBody } = useMessageBody(msg);
+  const { body, loading: bodyLoading, ensure: ensureBody, staleByOverlay } = useMessageBody(msg);
   const taskView = msg.task;
   const effective = resolveEffectiveTaskState({
     msgStatus: msg.status,
@@ -694,10 +694,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const retryBadge = active ? msg.retry : undefined;
   const progressLine = effective.progressLine;
   const activity = effective.activity;
-  const events = taskView?.progress?.events ?? body?.progress?.events ?? [];
+  const events = effective.overlayAhead ? [] : (taskView?.progress?.events ?? body?.progress?.events ?? []);
   const transcript = effective.transcript;
-  const tail = taskView?.progress?.tail ?? body?.progress?.tail;
-  const summary = effective.overlayAhead ? undefined : (msg.detail ?? body?.detail);
+  const tail = effective.overlayAhead ? undefined : (taskView?.progress?.tail ?? body?.progress?.tail);
+  const summary = effective.overlayAhead ? body?.detail : (msg.detail ?? body?.detail);
   const laneWfFetch = useWorkflowTranscriptFetcher();
   const [selectedMemberId, setSelectedMemberId] = useState<string | undefined>(undefined);
   const {
@@ -774,15 +774,23 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     t,
   });
   // fetch-then-open：**未随帧的字段**还没到手时才先取回、再打开（避免展开区二次长高）。
+  const [bodyError, setBodyError] = useState(false);
+  const canFetchOverlaySettled = !effective.overlayAhead || !effective.active;
   const deferredMissing =
-    (!effective.overlayAhead && !!msg.detailDeferred && summary === undefined) ||
-    (!!taskView?.eventsDeferred && events.length === 0) ||
-    (!!taskView?.tailDeferred && !tail?.length) ||
-    (!!taskView?.transcriptDeferred && effective.rawTranscriptLen === 0);
+    canFetchOverlaySettled &&
+    (staleByOverlay ||
+      (!effective.overlayAhead &&
+        ((!!msg.detailDeferred && summary === undefined) ||
+          (!!taskView?.eventsDeferred && events.length === 0) ||
+          (!!taskView?.tailDeferred && !tail?.length) ||
+          (!!taskView?.transcriptDeferred && effective.rawTranscriptLen === 0))));
   const autoFetchKeyRef = useRef<string | null>(null);
   const deferredFetchKey = deferredMissing
-    ? `${msg.id}:${sub?.runEpoch ?? ''}:${sub?.wave ?? effective.wave ?? ''}:${!!msg.detailDeferred}:${!!taskView?.eventsDeferred}:${!!taskView?.tailDeferred}:${!!taskView?.transcriptDeferred}`
+    ? `${msg.id}:${sub?.runEpoch ?? ''}:${sub?.wave ?? effective.wave ?? ''}:${staleByOverlay ? 'ov' : 'df'}:${!!msg.detailDeferred}:${!!taskView?.eventsDeferred}:${!!taskView?.tailDeferred}:${!!taskView?.transcriptDeferred}`
     : null;
+  useEffect(() => {
+    if (!deferredMissing) setBodyError(false);
+  }, [deferredMissing]);
   useEffect(() => {
     if (!(open || sheet) || !deferredFetchKey) {
       autoFetchKeyRef.current = null;
@@ -790,7 +798,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     }
     if (!bodyLoading && autoFetchKeyRef.current !== deferredFetchKey) {
       autoFetchKeyRef.current = deferredFetchKey;
-      void ensureBody();
+      setBodyError(false);
+      void ensureBody().then((ok) => {
+        if (!ok) setBodyError(true);
+      });
     }
   }, [open, sheet, deferredFetchKey, bodyLoading]);
   const openWithBody = (): void => {
@@ -798,16 +809,20 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       setOpen(!open);
       return;
     }
+    setBodyError(false);
     void ensureBody().then((ok) => {
       if (ok) setOpen(true);
+      else setBodyError(true);
     });
   };
   const openSheet = (): void => {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     // 放大抽屉要展示过程流：未随帧时先取回，到位再开（抽屉内容一次性就位，无二次布局）。
     if (deferredMissing) {
+      setBodyError(false);
       void ensureBody().then((ok) => {
         if (ok) setSheet(true);
+        else setBodyError(true);
       });
       return;
     }
@@ -975,6 +990,25 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           className="border-t border-line/60 bg-bg-canvas/30 px-3 py-1.5"
         >
           <SubagentStats stats={settledStats} compact />
+        </div>
+      )}
+
+      {bodyError && !bodyLoading && (
+        <div className="flex items-center justify-between gap-2 border-t border-line/60 bg-bg-canvas/30 px-3 py-1.5 text-[11px] text-err">
+          <span>{t('toolBodyUnavailable')}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setBodyError(false);
+              void ensureBody().then((ok) => {
+                if (ok) setOpen(true);
+                else setBodyError(true);
+              });
+            }}
+            className="shrink-0 font-medium underline"
+          >
+            {t('retry')}
+          </button>
         </div>
       )}
 

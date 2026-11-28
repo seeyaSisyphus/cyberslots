@@ -635,7 +635,8 @@ export function foldTurnEndedEvent(
           && !!m.content?.workflow && workflowViewHasActiveMembers(m.content.workflow))
       )
     ) {
-      const elapsed = m.durationMs ?? Math.max(0, now - m.createdAt);
+      const elapsed = m.durationMs ?? Math.max(0, now - (m.reopenedAt ?? m.createdAt));
+      const { reopenedAt: _reopenedAt, ...baseMsg } = m;
       if (m.content?.workflow && event.stopReason === 'error' && isTerminalToolStatus(m.status)) {
         const healed = healWorkflowCardMessage(m);
         if (healed) return healed;
@@ -643,13 +644,13 @@ export function foldTurnEndedEvent(
       if ((m.content?.background || m.content?.monitor || m.content?.workflow) && event.stopReason === 'error') return m;
       if (ctx?.aborted) {
         const nextStatus = m.status === 'in_progress' || m.status === 'pending' ? 'canceled' as const : m.status;
-        const aborted = { ...m, status: nextStatus, durationMs: elapsed };
+        const aborted = { ...baseMsg, status: nextStatus, durationMs: elapsed };
         return healWorkflowCardMessage(aborted) ?? aborted;
       }
       if (m.content?.background || m.content?.monitor || m.content?.workflow) return m;
       if (isTaskLikeToolCall(m)) {
         return {
-          ...m,
+          ...baseMsg,
           status: 'completed' as const,
           durationMs: elapsed,
           content: { ...(m.content ?? {}), bgFallbackSettled: true },

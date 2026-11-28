@@ -831,6 +831,8 @@ export type UnifiedMessage =
       /** 工具执行耗时（首个 upsert → 终态 status；由渲染层定格）。
        *  并发工具按各卡分别计时，会话聚合相加（与 Claude Code 展示口径一致）。 */
       durationMs?: number;
+      /** 跨波次原卡重开 / 拆卡重试回进行中时的本波次起算时刻（供纯折叠与持久化重放后准确计算单波次 durationMs，终态清除）。 */
+      reopenedAt?: number;
       createdAt: number;
     }
   | {

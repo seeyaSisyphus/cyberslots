@@ -44,9 +44,9 @@
 
 ## 五、双端 rail 与隐藏交互
 
-- **桌面（`src/renderer/src/components/BackgroundRail.tsx`）**：TopRails 顺序 `WorkflowRail → BackgroundRail → TowerRail`。默认折叠一行：活跃数 + 当前任务标题 + 耗时 + 事件数；**展开后主行只留 `后台任务 (N)` 与行内动作（`回传结果 (N)`）**，单任务标题与单条事件数 / 耗时只在下方列表呈现（§十七，契约 718）；展开列出全部任务，有 `link.messageId` 的点击定位正文（同时查 `data-msg-id` 与 `data-message-ids`，工具组内非首条也能命中），无锚点的就地展开详情（`progressText / lastEvent / exitCode`）。右侧 `EyeOff` 点击隐藏：隐藏记忆按结构签名比对，**进度更新不重现，新任务/状态跃迁才重现**；终态任务退场不改变签名。
+- **桌面（`src/renderer/src/components/BackgroundRail.tsx`）**：TopRails 顺序 `WorkflowRail → BackgroundRail → TowerRail`。默认折叠一行：活跃数 + 当前任务标题 + 耗时 + 事件数；**展开后主行只留 `后台任务 (N)` 与行内动作（`回传结果 (N)`）**，单任务标题与单条事件数 / 耗时只在下方列表呈现（§十七，契约 718）；展开列出全部任务，有 `link.messageId` 的点击经唯一 `searchHighlight` 通道定位正文：折叠着的 `Worked for` / 工具组 / 快照组自动逐层展开、精确到条目本体居中并闪烁 `search-flash`、同时打断自动贴底（§十九，契约 725）；无锚点的就地展开详情（`progressText / lastEvent / exitCode`）。右侧 `EyeOff` 点击隐藏：隐藏记忆按结构签名比对，**进度更新不重现，新任务/状态跃迁才重现**；终态任务退场不改变签名。
 - **原生优先 + 派生兜底**：`snapshot` 存在且 `structuralRevision > 0` → 原生台账是权威，可见列表为空就是「没有任务」，**绝不回落消息派生**（否则已 lost/已终态任务会被正文里 `content.background:true` 的卡重新派生为 running，rail 永远转圈）；未上报过台账的引擎（claude/codex/opencode）才用 `deriveBackgroundTasks` 从消息派生（Monitor、后台 Bash、异步子代理；Workflow / Tower 与 `bgWait` 等待卡排除）。kimi / dsh 已在 §十五 接入任务级台账（与 omp 同源），台账存在时一律以台账为准。
-- **移动端（`mobile/src/components/BackgroundRailPill.tsx`）**：位于 `WorkflowRailPill` 之后。沿用 `SwipeRail` 左滑隐藏 + 带「撤销」Toast（210ms 离场动画；撤销会清掉离场定时器，避免「撤销后仍隐藏」）；点按在输入框上方原地手风琴折叠展开（`.collapsible`，契约 49/80），消灭全屏模态遮罩与底部抽屉对输入框和正文的视口破坏；任务行第一行微胶囊化类别并展示标题与耗时，第二行外露 `progressText` 实时进度 —— **唯独 `kind === 'subagent'` 的行不渲染第二行**（子代理的思考态 / 正在调用的工具属实时执行过程，正文子代理任务卡与过程流已完整承载，行条复读只会重复信息并让输入框上方持续跳字；数据层 `progressText` 照旧上行，桌面 `BackgroundRail` 详情继续消费），点击有正文锚点的任务平滑定位并收起折叠面板。`tasks === undefined` = 无台账引擎 → 回落消息派生；`[]` = 权威「没有任务」，不回落。滚动区挂 `max-h-48 overflow-y-auto overscroll-contain no-scrollbar`：按契约 49 归零滚动条槽位，任务数超过限高触发内滚时不再以 4px 槽位把展开项「N 事件 / 耗时」整体左推（与主行指标右缘同一条垂线）；限高内滚与 `overscroll-contain` 防穿透不变。
+- **移动端（`mobile/src/components/BackgroundRailPill.tsx`）**：位于 `WorkflowRailPill` 之后。沿用 `SwipeRail` 左滑隐藏 + 带「撤销」Toast（210ms 离场动画；撤销会清掉离场定时器，避免「撤销后仍隐藏」）；点按在输入框上方原地手风琴折叠展开（`.collapsible`，契约 49/80），消灭全屏模态遮罩与底部抽屉对输入框和正文的视口破坏；任务行第一行微胶囊化类别并展示标题与耗时，第二行外露 `progressText` 实时进度 —— **唯独 `kind === 'subagent'` 的行不渲染第二行**（子代理的思考态 / 正在调用的工具属实时执行过程，正文子代理任务卡与过程流已完整承载，行条复读只会重复信息并让输入框上方持续跳字；数据层 `progressText` 照旧上行，桌面 `BackgroundRail` 详情继续消费），点击有正文锚点的任务平滑定位并收起折叠面板；目标若被收进 `Worked for` / 工具摘要 / 快照组，折叠行会按目标自动展开、超尾部窗口的条目先前放，再精确高亮落位（§十九，契约 725）。`tasks === undefined` = 无台账引擎 → 回落消息派生；`[]` = 权威「没有任务」，不回落。滚动区挂 `max-h-48 overflow-y-auto overscroll-contain no-scrollbar`：按契约 49 归零滚动条槽位，任务数超过限高触发内滚时不再以 4px 槽位把展开项「N 事件 / 耗时」整体左推（与主行指标右缘同一条垂线）；限高内滚与 `overscroll-contain` 防穿透不变。
 - **重现语义**：桌面与手机同口径 —— 签名只计活跃任务的 `key:kind:status`；进度/耗时变化不重现，任务新增/状态跃迁重现；终态退场不算变化。
 
 ## 六、验证与对抗审核
@@ -63,7 +63,7 @@
 - **rail 不带逐任务取消按钮**：omp RPC 的 `cancel_subagent` 已有独立入口（后台子代理大窗），未接进 rail；Monitor 卡也未提供停止按钮（停止走模型/引擎侧）。2026-11-23 起宿主 xagent 任务同口径收口 —— 展开行不再渲染中止钮（见 §十六，契约 649）。
 - **omp 任务只有 `link.toolCallId`，没有 `link.messageId`**：桌面/手机对无卡任务只能就地展开详情，不能定位正文。
 - **`eventCount` 语义未拆**：omp 子代理取 `toolCount`（工具调用数），文案仍是「N 事件」；跨引擎语义不完全一致。
-- **桌面 rail 定位只滚动、无闪烁高亮**；桌面 rail 的隐藏/重现 hook 无组件级回归测试（移动端 pill 有 17 例）。
+- **桌面 rail 的隐藏/重现 hook 无组件级回归测试**（移动端 pill 有 17 例；定位链路已有 `ChatView.workedLocate.test.tsx` 与 `BackgroundRail.test.tsx` 覆盖）。
 - **移动端派生 rail 只扫描已加载的消息窗口**：任务卡被划出尾部窗口后 rail 会消失（与 WorkflowRail 同源限制）；omp RPC 有原生台账不受影响。
 - **终态任务 5s 后从台账剔除**：这是有意的内存上界；需要更长的「刚完成」回看时，正文卡仍是权威记录。
 
@@ -278,3 +278,22 @@
 3. 仅宿主 XAgent 在跑的 claude / codex / opencode 会话：rail 同时显示宿主任务与消息派生的引擎后台卡且不出现 xagent 双份行；XAgent 完全退场后若仍有 `bgPending` 计数，counts-only 行条照旧出现（不再被宿主台账锁死）。
 
 **行为口诀**：**「宿主写的账不算引擎的账 —— 计数要有人解释；引擎有台账才能信空表，子代理派发就得自己入库」**。
+
+## 十九、点击后台任务 rail 定位折叠组内条目：先展开再落位 · 精确高亮 · 打断贴底（2026-11-28，双端功能设计遗漏补齐，新增契约 725）
+
+**背景**：用户问「续跑时，后台任务 rail 里点击该 subagent 卡，能滑动定位到该 subagent 的位置吗？如果之前完成后 subagent 被收进 `Worked for xx s` 的情况呢？」，确认后下令「实施」。旧实现只能滚到「最先命中的元素」：`data-message-ids` 只挂在折叠容器上，折叠着的 `Worked for` / `ToolSummary` / `SnapshotRun` 内部子节点根本不在 DOM 里，于是落点停在包装行；桌面 rail 还自己写了一套 `scrollIntoView`，绕过 `searchHighlight` 通道 —— 不展开、不闪烁、不打断自动贴底（推流会把视口拽回底部）；手机 `WorkedForRow` 只有本地 `open`，没有按目标自动展开，工具摘要与快照组更没接目标信号；目标若落在尾部窗口（`SUBAGENT_TRANSCRIPT_WINDOW` / 工具行窗口 120 条）之外还会被裁掉。
+
+**判据：功能设计遗漏补齐** —— 「定位」有多条入口（全局搜索 / 后台任务 rail / 提问胶囊 / 回合目录），但既有设计只规划了「滚到命中的元素」一条，漏了「目标在折叠组里时先展开、目标在尾部窗口外时先前放、落定后要给本体高亮并接管贴底」。缺了这两步，定位永远只能落在包装层，且高亮随折叠组卸载被吞掉。
+
+**落地**：
+
+- **共享 id 展开（`src/shared/streamItems.ts`）** —— 新增 `streamItemIds` / `renderItemIds` / `findWorkedTargetIndex`，把「一个渲染项包含哪些消息 id」「目标在 `Worked for` 的哪一项里」沉成双端同一份判据；手机 `mobile/src/pages/messageWindow.ts` 的 `renderItemMessageIds` 直接委托 `renderItemIds`。
+- **桌面（`BackgroundRail.tsx` / `MessageList.tsx` / `ChatView.tsx` / `stream/ActivityWindow.tsx`）** —— rail 的 `locate(messageId)` 只写 `chatStore.searchHighlight`（`bgLocateNonce` 自增驱动重复点击），仅当本会话 `[data-chat-scroll]` 未挂载（组件单测 / 独立挂载）时才同步 DOM 兜底；`MessageList` 给 `WorkedFor` / `ToolGroup` 容器挂 `data-worked-group` / `data-tool-group`，组内行与嵌套工具组补 `data-msg-id` / `data-message-ids`，`WorkedFor` / `ToolGroup` / `SnapshotRun` 命中 `highlightId` 自动展开（`highlightNonce` 变化可重新展开）；`ChatView` 在本会话滚动容器内消费一次性信号：精确匹配排除组容器（`:not([data-worked-group])…`）、折叠组最多等 8 拍自动展开、240ms 后几何变化再对齐一次、每个节点独立 2s `search-flash` 定时器、落位后 `stick.interrupt()` 打断自动贴底、消费即清、跨会话信号丢弃；`ActivityWindow` 的 `×N` 合并行补 `data-message-ids`，让进行中的合并快照也能命中。
+- **手机（`jumpLockSignal.ts` / `useJumpLock.ts` / `TurnStats.tsx` / `ActivityGroup.tsx` / `TailWindow.tsx`）** —— 新增轻量外部订阅 `JumpTarget { messageId, nonce }`（无定位时 `null`，零重渲染，不进入 `RenderItemNode` 的 memo 依赖）；`useJumpLock` 建立 / 取消定位时同步目标，`findJumpNode` 优先取最内层精确命中（`headId` 与合并行同 id 时落内层），`flashJumpNode` 在外层容器升级到内层子卡时平滑移交高亮与定时器；`WorkedForRow` 订阅目标自动展开，目标落在尾部窗口外时用 `TailWindow.revealIndex` 前放到 DOM；`ToolSummary` / `SnapshotRun` 订阅目标自动展开并对组内行挂 `data-msg-id`；`WorkedForRow` 为展开项补 `data-message-ids`（任务链子项、工具组）。
+- **过渡期（双端）** —— 命中组内条目时立即置 `summaryOpen` / 取消 220ms `collapsing` 收拢遮罩（否则 `DampedCollapse` 副本会抢占「最后一个匹配」，高亮 20ms 后随卸载消失）；`ActivityGroup` / `ToolGroup` 根结构统一为「摘要 + 可选收拢层」，收拢结束时不再把根从 `Fragment` 换成裸摘要导致整树重挂、闪烁丢失。
+
+**验证**：收尾 `npm run typecheck` 四段 exit 0（含全链静态守卫）、白名单 `oxlint --type-aware` 0 error；定向 34 文件 / 828 例全绿（`ChatView.workedLocate`、`BackgroundRail`、`SessionPage.searchHighlight`、`MessageList.thinkingFold` / `toolProgress`、`BackgroundRailPill`、`TurnParts.*`、`transcriptCrossEnd.parity` 等）；文档回合复跑 `ChatView.workedLocate` 7 例 + `BackgroundRail` 13 例 + 手机 `SessionPage.searchHighlight` 5 例（含 220ms 过渡期、越窗口、`ToolSummary` 内快照、`ActivityWindow` 首项同 id）+ 延迟正文 18 例 + `messageFold` 78 例，**5 文件 / 121 例全绿**。按契约 417 **未跑全量**。
+
+**待用户实测**：① 子代理完成后被收进单层 / 多层 `Worked for`（或落在工具组、`SnapshotRun ×N`、进行中的活动窗里）→ 双端从后台任务 rail 点该条：折叠组逐层展开、视口居中到卡片本体并闪烁 2s，主会话仍在推流也不会被拽回底部；② 手机端即使卡片在更早历史分页或超出组内 120 条窗口也能加载并展开落位；③ 搜索命中折叠组内第 2 条以后同样展开落位（同一条通道）。
+
+**行为口诀**：**「折叠里的节点要先见天日再落位 —— 滚到包装行只算半程，闪到本体、且别让推流把视口拽回底部」**。

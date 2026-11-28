@@ -251,7 +251,42 @@ describe('SubagentCardKernel (K7) model property tests', () => {
       summary: 'r2',
     });
     expect(ctrl.getCard('w-1')?.status).toBe('completed');
+    expect(ctrl.getCard('w-1')?.line).toBeUndefined();
     expect(ctrl.getClosedMeta('w-1')?.wave).toBe(2);
     expect(ctrl.getTurnId('w-1')).toBe(1);
+
+    // 直接通过 settled 推进到 Wave 3（不经 progress）：若未传新 line 必须清掉旧 line；若传入新 line 则更新
+    ctrl.submit({
+      kind: 'subagent.signal',
+      phase: 'progress',
+      toolCallId: 'w-1',
+      turnId: 1,
+      wave: 2,
+      line: 'Wave 2 stale line',
+    });
+    ctrl.submit({
+      kind: 'subagent.signal',
+      phase: 'settled',
+      toolCallId: 'w-1',
+      turnId: 1,
+      wave: 3,
+      status: 'completed',
+      summary: 'r3',
+    });
+    expect(ctrl.getCard('w-1')?.wave).toBe(3);
+    expect(ctrl.getCard('w-1')?.line).toBeUndefined();
+
+    ctrl.submit({
+      kind: 'subagent.signal',
+      phase: 'settled',
+      toolCallId: 'w-1',
+      turnId: 1,
+      wave: 4,
+      status: 'completed',
+      line: 'Wave 4 final line',
+      summary: 'r4',
+    });
+    expect(ctrl.getCard('w-1')?.wave).toBe(4);
+    expect(ctrl.getCard('w-1')?.line).toBe('Wave 4 final line');
   });
 });

@@ -200,17 +200,30 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
         const prev = messages[idx]!;
         if (prev.kind !== 'tool_call') return messages;
         // 首个终态 status 到达时定格工具执行耗时（会话用量「工具调用」栏）；
-        // 原卡跨波次重开回进行中时清掉上一波次终态耗时，待本波结算再重新定格。
-        const waveChanged = (event.content?.subagent?.wave ?? 1) > (prev.content?.subagent?.wave ?? 1);
+        // 原卡跨波次推进/重开或拆卡重试时不得沿用上一波次/代次的 durationMs，且从本波次重开时刻起算回退耗时。
+        const nextStatus = event.status ?? prev.status;
+        const epochChanged =
+          event.content?.subagent?.runEpoch !== undefined &&
+          event.content.subagent.runEpoch !== (prev.content?.subagent?.runEpoch ?? 1);
+        const waveChanged =
+          !epochChanged &&
+          (event.content?.subagent?.wave ?? 1) > (prev.content?.subagent?.wave ?? 1);
+        const waveOrEpochChanged = waveChanged || epochChanged;
+        const waveStart = waveOrEpochChanged ? now : (prev.reopenedAt ?? prev.createdAt);
         const durationMs =
-          waveChanged && !isTerminalToolStatus(event.status)
+          waveOrEpochChanged && !isTerminalToolStatus(nextStatus)
             ? undefined
-            : (prev.durationMs ??
-                (isTerminalToolStatus(event.status) ? Math.max(0, now - prev.createdAt) : undefined));
+            : ((waveOrEpochChanged ? undefined : prev.durationMs) ??
+                (isTerminalToolStatus(nextStatus) ? Math.max(0, now - waveStart) : undefined));
+        const reopenedAt = isTerminalToolStatus(nextStatus)
+          ? undefined
+          : waveOrEpochChanged
+            ? now
+            : prev.reopenedAt;
         const title = event.title ?? prev.title;
         const toolKind = event.toolKind ?? prev.toolKind;
         const toolName = event.toolName ?? prev.toolName;
-        const status = event.status ?? prev.status;
+        const status = nextStatus;
         const content = mergeToolContent(prev.content, event.content, isTaskLikeToolCall(prev), isTerminalToolStatus(event.status));
         const locations =
           event.locations === undefined
@@ -226,12 +239,14 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           status === prev.status &&
           content === prev.content &&
           locations === prev.locations &&
-          durationMs === prev.durationMs
+          durationMs === prev.durationMs &&
+          reopenedAt === prev.reopenedAt
         ) {
           return messages;
         }
+        const { reopenedAt: _prevReopenedAt, ...prevBase } = prev;
         const merged: UnifiedMessage = {
-          ...prev,
+          ...prevBase,
           title,
           toolKind,
           toolName,
@@ -239,6 +254,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           content,
           locations,
           durationMs,
+          ...(reopenedAt !== undefined ? { reopenedAt } : {}),
         };
         const next = messages.slice();
         next[idx] = merged;

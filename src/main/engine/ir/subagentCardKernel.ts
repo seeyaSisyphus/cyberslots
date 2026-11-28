@@ -767,10 +767,13 @@ export function reduceSubagentCardKernel(
         };
 
       const mergedModel = mergeModelField(base, signal.model, signal.modelSource);
+      const incomingLine = signal.line !== undefined && signal.line.length > 0 ? signal.line : undefined;
+      const nextLine = incomingLine;
       const mergedRec: SubagentCardRecord = {
         ...base,
         turnId: base.turnId > 0 ? base.turnId : (signal.turnId ?? 0),
         ...(resolvedWave !== undefined ? { wave: resolvedWave } : {}),
+        ...(nextLine !== undefined ? { line: nextLine } : { line: undefined }),
         ...(signal.title !== undefined ? { title: signal.title } : {}),
         ...(signal.agentType !== undefined ? { agentType: signal.agentType } : {}),
         ...mergedModel,

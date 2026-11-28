@@ -98,7 +98,18 @@ export function applyTaskProgressEvent(
 
   const key = taskProgressKey(sid, mid);
   const prev = curMap[key];
-  const epochChanged = prev !== undefined && ev.runEpoch !== undefined && ev.runEpoch !== prev.runEpoch;
+  if (
+    prev !== undefined &&
+    prev.runEpoch !== undefined &&
+    ev.runEpoch !== undefined &&
+    ev.runEpoch < prev.runEpoch
+  ) {
+    return curMap;
+  }
+  const epochChanged =
+    prev !== undefined &&
+    ev.runEpoch !== undefined &&
+    (prev.runEpoch !== undefined ? ev.runEpoch > prev.runEpoch : ev.runEpoch > 1);
   if (!epochChanged && prev !== undefined && ev.wave !== undefined && ev.wave < (prev.wave ?? 1)) {
     return curMap;
   }

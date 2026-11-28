@@ -378,4 +378,313 @@ describe('工具卡大正文按需拉取（defer）', () => {
     expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer-wave');
     expect(el.textContent).toContain('FRESH_WAVE2_REPORT');
   });
+
+  it('Wave 2 overlayAhead 期间不预缓存半成品，且即使已缓存 Wave 2 途中无 detail 的 body 终态仍会补拉 detailDeferred', async () => {
+    // 场景 A：Wave 1 带 transcriptDeferred，Wave 2 尚在 overlayAhead → 展开不得提前请求旧/半成品 body
+    useRemoteStore.setState({
+      messageBodies: {},
+      taskProgressByKey: {
+        [taskProgressKey('s-1', 'm-w2-body')]: {
+          sessionId: 's-1',
+          messageId: 'm-w2-body',
+          status: 'in_progress',
+          wave: 2,
+          transcript: [{ seq: 2, kind: 'user', text: 'Wave 2 继续', ts: 2 }],
+          updatedAt: 20,
+        },
+      },
+    });
+    const el = await render(
+      msg({
+        id: 'm-w2-body',
+        toolKind: 'task',
+        toolName: 'task',
+        title: '审计代码',
+        status: 'completed',
+        detail: 'W1_OLD',
+        task: {
+          subagent: { transcriptIds: ['c-w2'] },
+          transcriptDeferred: true,
+        },
+      } as Partial<ToolCallMsg>),
+    );
+    await act(async () => {
+      cardButton(el)?.click();
+    });
+    expect(loadMessageBody).not.toHaveBeenCalled();
+
+    // 场景 B：假设已缓存了 Wave 2 进行中 body（wave=2, detail: undefined），随后终态下发 detailDeferred: true → 必须重新拉取终态摘要
+    useRemoteStore.setState({
+      taskProgressByKey: {},
+      messageBodies: {
+        's-1:m-w2-body': {
+          subagent: { wave: 2 },
+          progress: { transcript: [{ seq: 2, kind: 'text', text: 'W2_STEP', ts: 3 }] },
+        },
+      },
+    });
+    loadMessageBody.mockImplementationOnce(async (sessionId: string, messageId: string) => {
+      useRemoteStore.setState({
+        messageBodies: {
+          [`${sessionId}:${messageId}`]: {
+            detail: 'W2_FINAL_DEFERRED_SUMMARY',
+            subagent: { wave: 2 },
+            progress: { transcript: [{ seq: 2, kind: 'text', text: 'W2_STEP', ts: 3 }] },
+          },
+        },
+      });
+      return true;
+    });
+    await render(
+      msg({
+        id: 'm-w2-body',
+        toolKind: 'task',
+        toolName: 'task',
+        title: '审计代码',
+        status: 'completed',
+        detail: undefined,
+        detailDeferred: true,
+        task: {
+          subagent: { transcriptIds: ['c-w2'], wave: 2 },
+          progress: { transcript: [{ seq: 2, kind: 'text', text: 'W2_STEP', ts: 3 }] },
+        },
+      } as Partial<ToolCallMsg>),
+    );
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-w2-body');
+    expect(el.textContent).toContain('W2_FINAL_DEFERRED_SUMMARY');
+  });
+
+  it('Wave 2 拉取失败（返回 false）时不锁死 retriedWave / retriedDeferredSig，不回吐 Wave 1 旧缓存且可点击重试成功', async () => {
+    useRemoteStore.setState({
+      taskProgressByKey: {},
+      messageBodies: {
+        's-1:m-w2-fail': {
+          detail: 'STALE_W1_POLLUTION',
+          progress: { transcript: [{ seq: 1, kind: 'text', text: 'W1_TX', ts: 1 }] },
+        },
+      },
+    });
+    loadMessageBody.mockResolvedValueOnce(false);
+    const cardMsg = msg({
+      id: 'm-w2-fail',
+      toolKind: 'task',
+      toolName: 'task',
+      title: '失败重拉测试',
+      status: 'completed',
+      detail: undefined,
+      detailDeferred: true,
+      task: {
+        subagent: { transcriptIds: ['c-fail'], wave: 2 },
+        progress: { transcript: [{ seq: 1, kind: 'text', text: 'W1_TX', ts: 1 }] },
+      },
+    } as Partial<ToolCallMsg>);
+
+    const el = await render(cardMsg);
+    // 第一次点击失败：不得锁死 retriedWave=2 也不得把 Wave 1 旧报告吐出
+    await act(async () => {
+      cardButton(el)?.click();
+    });
+    expect(loadMessageBody).toHaveBeenCalledTimes(1);
+    expect(el.textContent).not.toContain('STALE_W1_POLLUTION');
+    expect(el.textContent).toContain('Body unavailable');
+
+    // 第二次重试成功：必须重新发请求并渲染 Wave 2 新报告
+    loadMessageBody.mockImplementationOnce(async (sessionId: string, messageId: string) => {
+      useRemoteStore.setState({
+        messageBodies: {
+          [`${sessionId}:${messageId}`]: {
+            detail: 'RECOVERED_W2_REPORT',
+            subagent: { wave: 2 },
+            progress: { transcript: [{ seq: 1, kind: 'text', text: 'W1_TX', ts: 1 }] },
+          },
+        },
+      });
+      return true;
+    });
+    const retryBtn = Array.from(el.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Retry'),
+    );
+    expect(retryBtn).toBeDefined();
+    await act(async () => {
+      retryBtn?.click();
+    });
+    expect(loadMessageBody).toHaveBeenCalledTimes(2);
+    expect(el.textContent).toContain('RECOVERED_W2_REPORT');
+  });
+
+  it('ShellCard 已缓存残缺 body 时若仍带 commandDeferred，点击仍能触发补拉', async () => {
+    useRemoteStore.setState({
+      taskProgressByKey: {},
+      messageBodies: {
+        's-1:m-cmd-partial': { detail: 'PARTIAL_OUTPUT_ONLY' },
+      },
+    });
+    loadMessageBody.mockImplementationOnce(async (sessionId: string, messageId: string) => {
+      useRemoteStore.setState({
+        messageBodies: {
+          [`${sessionId}:${messageId}`]: {
+            command: 'echo recovered_cmd',
+            detail: 'PARTIAL_OUTPUT_ONLY',
+          },
+        },
+      });
+      return true;
+    });
+    const el = await render(
+      msg({
+        id: 'm-cmd-partial',
+        toolKind: 'execute',
+        toolName: 'bash',
+        title: 'Run shell',
+        status: 'completed',
+        command: undefined,
+        commandDeferred: true,
+        detail: undefined,
+      } as Partial<ToolCallMsg>),
+    );
+    await act(async () => {
+      cardButton(el)?.click();
+    });
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-cmd-partial');
+    expect(el.textContent).toContain('echo recovered_cmd');
+  });
+
+  it('Wave 1 内联终态（无 *Deferred 标记）在 Wave 2 overlayAhead 终态后点击仍主动按需取回 Wave 2 报告', async () => {
+    useRemoteStore.setState({
+      messageBodies: {
+        's-1:m-inline-w2': {
+          detail: 'INLINE_W1_CACHED',
+          subagent: { wave: 1 },
+        },
+      },
+      taskProgressByKey: {
+        [taskProgressKey('s-1', 'm-inline-w2')]: {
+          sessionId: 's-1',
+          messageId: 'm-inline-w2',
+          status: 'completed',
+          wave: 2,
+          transcript: [
+            { seq: 1, kind: 'text', text: 'W1_TX', ts: 1 },
+            { seq: 2, kind: 'user', text: 'Wave 2 continue', ts: 2 },
+            { seq: 3, kind: 'text', text: 'W2_TX', ts: 3 },
+          ],
+          updatedAt: 30,
+        },
+      },
+    });
+    loadMessageBody.mockImplementationOnce(async (sessionId: string, messageId: string) => {
+      useRemoteStore.setState({
+        messageBodies: {
+          [`${sessionId}:${messageId}`]: {
+            detail: 'INLINE_W2_SETTLED_REPORT',
+            subagent: { wave: 2 },
+            progress: {
+              transcript: [
+                { seq: 1, kind: 'text', text: 'W1_TX', ts: 1 },
+                { seq: 2, kind: 'user', text: 'Wave 2 continue', ts: 2 },
+                { seq: 3, kind: 'text', text: 'W2_TX', ts: 3 },
+              ],
+            },
+          },
+        },
+      });
+      return true;
+    });
+
+    // msg 仍停在 Wave 1 内联终态（无任何 *Deferred 标记）
+    const el = await render(
+      msg({
+        id: 'm-inline-w2',
+        toolKind: 'task',
+        toolName: 'task',
+        title: '内联续跑卡',
+        status: 'completed',
+        detail: 'INLINE_W1_OLD',
+        task: {
+          subagent: { transcriptIds: ['c-inline'] },
+          progress: { transcript: [{ seq: 1, kind: 'text', text: 'W1_TX', ts: 1 }] },
+        },
+      } as Partial<ToolCallMsg>),
+    );
+    await act(async () => {
+      cardButton(el)?.click();
+    });
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-inline-w2');
+    expect(el.textContent).toContain('INLINE_W2_SETTLED_REPORT');
+    expect(el.textContent).not.toContain('INLINE_W1_CACHED');
+    expect(el.textContent).not.toContain('INLINE_W1_OLD');
+  });
+
+  it('runEpoch overlayAhead 期间屏蔽 Epoch 1 缓存正文，终态后拉取 Epoch 2 新报告', async () => {
+    useRemoteStore.setState({
+      messageBodies: {
+        's-1:m-epoch-ahead': {
+          detail: 'STALE_EPOCH1_BODY',
+          subagent: { runEpoch: 1 },
+          progress: { transcript: [{ seq: 1, kind: 'text', text: 'E1_TX', ts: 1 }] },
+        },
+      },
+      taskProgressByKey: {
+        [taskProgressKey('s-1', 'm-epoch-ahead')]: {
+          sessionId: 's-1',
+          messageId: 'm-epoch-ahead',
+          status: 'in_progress',
+          runEpoch: 2,
+          transcript: [{ seq: 1, kind: 'text', text: 'E2_LIVE', ts: 10 }],
+          updatedAt: 10,
+        },
+      },
+    });
+    const staleCard = msg({
+      id: 'm-epoch-ahead',
+      toolKind: 'task',
+      toolName: 'task',
+      title: 'Epoch 领先屏蔽测试',
+      status: 'completed',
+      detail: 'STALE_EPOCH1_MSG',
+      task: {
+        subagent: { transcriptIds: ['c-ep'], runEpoch: 1 },
+        progress: { transcript: [{ seq: 1, kind: 'text', text: 'E1_TX', ts: 1 }] },
+      },
+    } as Partial<ToolCallMsg>);
+
+    const el = await render(staleCard);
+    await act(async () => {
+      cardButton(el)?.click();
+    });
+    expect(el.textContent).toContain('E2_LIVE');
+    expect(el.textContent).not.toContain('STALE_EPOCH1_BODY');
+    expect(el.textContent).not.toContain('STALE_EPOCH1_MSG');
+    expect(loadMessageBody).not.toHaveBeenCalled();
+
+    // Epoch 2 在 overlay 率先终态 → 已展开的卡自动拉取 Epoch 2 正文
+    loadMessageBody.mockImplementationOnce(async (sessionId: string, messageId: string) => {
+      useRemoteStore.setState({
+        messageBodies: {
+          [`${sessionId}:${messageId}`]: {
+            detail: 'FRESH_EPOCH2_REPORT',
+            subagent: { runEpoch: 2 },
+            progress: { transcript: [{ seq: 1, kind: 'text', text: 'E2_DONE', ts: 12 }] },
+          },
+        },
+      });
+      return true;
+    });
+    await act(async () => {
+      useRemoteStore.setState({
+        taskProgressByKey: {
+          [taskProgressKey('s-1', 'm-epoch-ahead')]: {
+            sessionId: 's-1',
+            messageId: 'm-epoch-ahead',
+            status: 'completed',
+            runEpoch: 2,
+            transcript: [{ seq: 1, kind: 'text', text: 'E2_DONE', ts: 12 }],
+            updatedAt: 20,
+          },
+        },
+      });
+    });
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-epoch-ahead');
+    expect(el.textContent).toContain('FRESH_EPOCH2_REPORT');
+  });
 });

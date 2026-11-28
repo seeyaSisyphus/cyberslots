@@ -10,7 +10,7 @@
  * （`.collapsible`，与既有折叠容器同一 house curve），不做滚动补偿。
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 
 import {
   collapseSnapshotRuns,
@@ -34,6 +34,7 @@ import { isToolCallActive } from '@shared/toolCallActivity';
 import { fmtElapsed } from '@shared/format';
 import type { RemoteMessage } from '../rpc/protocol';
 import { haptics } from '../services/haptics';
+import { getJumpTarget, subscribeJumpTarget, type JumpTarget } from '../services/jumpLockSignal';
 import { BrandSpinner } from './BrandSpinner';
 import { RowIconSlot } from './RowIconSlot';
 import { ThinkingRevealWindow } from './ThinkingRevealWindow';
@@ -48,26 +49,41 @@ type GroupEntry = GroupEntryOf<RemoteMessage>;
 /** 同签名终态快照的折叠行（ListAgents ×N）：行 = 代表条目的 toolLabel + ×N + chevron；
  *  展开后**逐条**渲染 ToolLine（每条各自持有展开态、各自按需取回正文）。
  *  `repeat === 1` 时直接渲染普通 ToolLine，不引入额外层级。 */
-function SnapshotRun({ row }: { row: CollapsedRow<GroupEntry> }): JSX.Element {
+function SnapshotRun({ row, jumpTarget }: { row: CollapsedRow<GroupEntry>; jumpTarget?: JumpTarget | null }): JSX.Element {
   const tools = row.entries.filter((e): e is ToolCallMsg => e.kind === 'tool_call');
   const head = tools[0]!;
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const targetId = jumpTarget?.messageId;
+  const containsTarget = targetId != null && tools.some((m) => m.id === targetId);
+  useLayoutEffect(() => {
+    if (!containsTarget || !wrapRef.current) return;
+    // 只检外层 ToolLine 自己的 Collapsible（紧跟在折叠按钮后的兄弟节点），
+    // 避免收起过渡期内层子项的 .collapsible.open 误导外层跳过重开。
+    const btn = wrapRef.current.querySelector('button');
+    const isOuterOpen = btn?.nextElementSibling?.classList.contains('open') ?? false;
+    if (!isOuterOpen) {
+      btn?.click();
+    }
+  }, [containsTarget, targetId, jumpTarget?.nonce]);
   // 调用点只在 repeat > 1 时渲染本组件（repeat === 1 由调用方直接出 ToolLine），
   // 故这里不再保留 `repeat === 1` 的死分支（桌面同件亦无）。
   return (
-    <ToolLine msg={head} repeat={row.repeat}>
-      <div className="ml-[6px] mt-1 flex flex-col gap-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
-        {tools.map((m, i) => (
-          <div key={m.id} className="flex items-start gap-2">
-            <span className="w-4 shrink-0 pt-[3px] text-right font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-              {i + 1}.
-            </span>
-            <div className="min-w-0 flex-1">
-              <ToolLine msg={m} />
+    <div ref={wrapRef} data-snapshot-run>
+      <ToolLine msg={head} repeat={row.repeat}>
+        <div className="ml-[6px] mt-1 flex flex-col gap-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
+          {tools.map((m, i) => (
+            <div key={m.id} data-msg-id={m.id} className="flex items-start gap-2">
+              <span className="w-4 shrink-0 pt-[3px] text-right font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+                {i + 1}.
+              </span>
+              <div className="min-w-0 flex-1">
+                <ToolLine msg={m} />
+              </div>
             </div>
-          </div>
-        ))}
-      </div>
-    </ToolLine>
+          ))}
+        </div>
+      </ToolLine>
+    </div>
   );
 }
 
@@ -95,6 +111,14 @@ export function ActivityGroup({
   // 思考正文会在迟到的 thinking 流式开始→结束的往返切换中丢失。把两个视图
   // 的展开状态提升到 ActivityGroup 级，边界切换不再吞掉用户选择。
   const [summaryOpen, setSummaryOpen] = useState(false);
+  const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getJumpTarget, () => null);
+  const containsJumpTarget = jumpTarget != null && group.entries.some((e) => e.id === jumpTarget.messageId);
+  useLayoutEffect(() => {
+    if (containsJumpTarget && !windowOpen) {
+      setSummaryOpen(true);
+      setCollapsing(false);
+    }
+  }, [containsJumpTarget, windowOpen, jumpTarget?.nonce]);
   const [thinkOverrides, setThinkOverrides] = useState<Record<string, boolean>>({});
   const setThinkOverride = (id: string, open: boolean): void => {
     setThinkOverrides((prev) => (prev[id] === open ? prev : { ...prev, [id]: open }));
@@ -110,14 +134,18 @@ export function ActivityGroup({
     const wasOpen = prevWindowOpen.current;
     prevWindowOpen.current = windowOpen;
     if (!wasOpen || windowOpen) return;
-    // 手动阅读现场（摘要已展开 / 组内当前存在已展开思考）：直接落定，不播自动收拢。
+    // 手动阅读现场（摘要已展开 / 组内当前存在已展开思考 / 正被定位）：直接落定，不播自动收拢。
     // 只检组内现存条目（避免临时合成思考 id 替换后残留键把摘要误展开）。
-    if (summaryOpen || group.entries.some((e) => e.kind === 'thinking' && thinkOverrides[e.id] === true)) {
+    if (
+      summaryOpen ||
+      containsJumpTarget ||
+      group.entries.some((e) => e.kind === 'thinking' && thinkOverrides[e.id] === true)
+    ) {
       setSummaryOpen(true);
       return;
     }
     setCollapsing(true);
-  }, [windowOpen]); // 只在开合翻转时判定；手动状态取翻转当帧快照
+  }, [windowOpen]); // 只在开合翻转时判定；手动/命中状态取翻转当帧快照
   useEffect(() => {
     if (!collapsing) return;
     const id = setTimeout(() => setCollapsing(false), 220);
@@ -148,43 +176,20 @@ export function ActivityGroup({
     );
   }
 
-  // 收拢过渡：摘要行已是交互态，旧预览窗阻尼收起后卸载。
-  if (collapsing) {
-    return (
-      <>
-        <ToolSummary
-          lead={lead}
-          summary={formatActivitySummary(counts)}
-          breakdown={formatActivitySummary(counts, 'expanded')}
-          groupSummary={groupSummary}
-          failed={counts.failed}
-          rows={rows}
-          open={summaryOpen}
-          onOpenChange={setSummaryOpen}
-          thinkOverrides={thinkOverrides}
-          onThinkOverride={setThinkOverride}
-        />
-        <DampedCollapse>
-          <ActivityPreview rows={rows} scanning={false} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />
-        </DampedCollapse>
-      </>
-    );
-  }
-
   // 已完成分支优先级（「单行组」的关键是工具侧只剩一行，thinking 行不算）：
   const toolRows = rows.filter((row) => row.entries[0]?.kind === 'tool_call');
   const onlyToolRow = toolRows.length === 1 ? toolRows[0] : undefined;
 
   // ① 纯快照单行组：工具侧恰好一行且 repeat > 1（可同时含 thinking 行）→ 不渲染组摘要，
   //    组行直接是 `Listed … ×N`，不再套一层 `N agent queries`。
-  if (onlyToolRow && onlyToolRow.repeat > 1) {
+  if (!collapsing && onlyToolRow && onlyToolRow.repeat > 1) {
     return (
       <div className="text-[13px]">
         {rows.map((row) => {
           const first = row.entries[0]!;
           if (first.kind === 'thinking') {
             return (
-              <div key={first.id}>
+              <div key={first.id} data-msg-id={first.id}>
                 <ThinkRow
                   msg={first}
                   expanded={thinkOverrides[first.id] === true}
@@ -193,50 +198,64 @@ export function ActivityGroup({
               </div>
             );
           }
-          return <SnapshotRun key={first.id} row={row} />;
+          return (
+            <div key={first.id} data-message-ids={row.entries.map((e) => e.id).join(' ')}>
+              <SnapshotRun row={row} jumpTarget={jumpTarget} />
+            </div>
+          );
         })}
       </div>
     );
   }
 
   // ② 单条 line 工具（agent / other）：紧邻思考之后也不被「1 agent query」摘要吞掉。
-  if (tools.length === 1) {
+  if (!collapsing && tools.length === 1) {
     const only = tools[0]!;
     const category = activityCategoryOf(only);
     if (toolPresentationOf(only) === 'line' && (category === 'agent' || category === 'other')) {
       return (
         <div className="text-[13px]">
-          {group.entries.map((e) =>
-            e.kind === 'thinking' ? (
-              <ThinkingBlock
-                key={e.id}
-                msg={e}
-                expanded={thinkOverrides[e.id] === true}
-                onExpandedChange={(next) => setThinkOverride(e.id, next)}
-              />
-            ) : (
-              <ToolLine key={e.id} msg={e} />
-            ),
-          )}
+          {group.entries.map((e) => (
+            <div key={e.id} data-msg-id={e.id}>
+              {e.kind === 'thinking' ? (
+                <ThinkingBlock
+                  msg={e}
+                  expanded={thinkOverrides[e.id] === true}
+                  onExpandedChange={(next) => setThinkOverride(e.id, next)}
+                />
+              ) : (
+                <ToolLine msg={e} />
+              )}
+            </div>
+          ))}
         </div>
       );
     }
   }
 
-  // ③ 其余 → 摘要行（单类别具体短语 / 多类别调用数）；展开首行是共享分类明细。
+  // ③ 其余（含收拢过渡期）→ 保持 Fragment + ToolSummary 同一树位，避免 collapsing true→false
+  //    从 Fragment 切裸 ToolSummary 引起整树卸载重挂载（保留展开态与 search-flash）。
   return (
-    <ToolSummary
-      lead={lead}
-      summary={formatActivitySummary(counts)}
-      breakdown={formatActivitySummary(counts, 'expanded')}
-      groupSummary={groupSummary}
-      failed={counts.failed}
-      rows={rows}
-      open={summaryOpen}
-      onOpenChange={setSummaryOpen}
-      thinkOverrides={thinkOverrides}
-      onThinkOverride={setThinkOverride}
-    />
+    <>
+      <ToolSummary
+        lead={lead}
+        summary={formatActivitySummary(counts)}
+        breakdown={formatActivitySummary(counts, 'expanded')}
+        groupSummary={groupSummary}
+        failed={counts.failed}
+        rows={rows}
+        open={summaryOpen}
+        onOpenChange={setSummaryOpen}
+        thinkOverrides={thinkOverrides}
+        onThinkOverride={setThinkOverride}
+        jumpTarget={jumpTarget}
+      />
+      {collapsing && (
+        <DampedCollapse>
+          <ActivityPreview rows={rows} scanning={false} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />
+        </DampedCollapse>
+      )}
+    </>
   );
 }
 
@@ -363,12 +382,18 @@ function ActivityPreview({
         <div className={`flex flex-col ${expandedInWindow ? '' : 'min-h-full justify-end'}`}>
           {visibleTail.map((row) => {
             const first = row.entries[0]!;
-            return first.kind === 'thinking' ? (
-              <div key={first.id}>
-                <ThinkRow msg={first} expanded={isThinkOpen(first.id)} onToggle={() => toggleThink(first.id)} />
+            return (
+              <div
+                key={first.id}
+                data-msg-id={row.repeat > 1 ? undefined : first.id}
+                data-message-ids={row.repeat > 1 ? row.entries.map((e) => e.id).join(' ') : undefined}
+              >
+                {first.kind === 'thinking' ? (
+                  <ThinkRow msg={first} expanded={isThinkOpen(first.id)} onToggle={() => toggleThink(first.id)} />
+                ) : (
+                  <ToolRow msg={first} inWindow repeat={row.repeat} />
+                )}
               </div>
-            ) : (
-              <ToolRow key={first.id} msg={first} inWindow repeat={row.repeat} />
             );
           })}
         </div>
@@ -411,6 +436,7 @@ function ToolSummary({
   onOpenChange,
   thinkOverrides,
   onThinkOverride,
+  jumpTarget,
 }: {
   lead: 'shell' | 'explore';
   summary: string;
@@ -423,10 +449,17 @@ function ToolSummary({
   onOpenChange: (open: boolean) => void;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
+  jumpTarget?: JumpTarget | null;
 }): JSX.Element {
   // 组内条目同样可能上百上千（去截断后一组连续 read/search 会全并进一组）——
   // 展开组摘要时按**折叠行**窗口化（同一个 run 不可被窗口切成两行）。
-  const { start, showEarlier } = useTailWindow(rows.length);
+  const targetIndex = jumpTarget
+    ? rows.findIndex((r) => r.entries.some((e) => e.id === jumpTarget.messageId))
+    : -1;
+  const { start, showEarlier, revealIndex } = useTailWindow(rows.length);
+  useLayoutEffect(() => {
+    if (open && targetIndex >= 0 && targetIndex < start) revealIndex(targetIndex);
+  }, [open, jumpTarget, targetIndex, start, revealIndex]);
   return (
     <div className="text-[13px]">
       <button
@@ -455,21 +488,26 @@ function ToolSummary({
           <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier-tools" />
           {rows.slice(start).map((row) => {
             const first = row.entries[0]!;
-            if (first.kind === 'thinking') {
-              return (
-                <ThinkingBlock
-                  key={first.id}
-                  msg={first}
-                  expanded={thinkOverrides[first.id] === true}
-                  onExpandedChange={(next) => onThinkOverride(first.id, next)}
-                />
-              );
-            }
-            if (row.repeat > 1) return <SnapshotRun key={first.id} row={row} />;
-            return toolPresentationOf(first) === 'shell' ? (
-              <ShellCard key={first.id} msg={first} />
-            ) : (
-              <ToolLine key={first.id} msg={first} />
+            return (
+              <div
+                key={first.id}
+                data-msg-id={row.repeat > 1 ? undefined : first.id}
+                data-message-ids={row.repeat > 1 ? row.entries.map((e) => e.id).join(' ') : undefined}
+              >
+                {first.kind === 'thinking' ? (
+                  <ThinkingBlock
+                    msg={first}
+                    expanded={thinkOverrides[first.id] === true}
+                    onExpandedChange={(next) => onThinkOverride(first.id, next)}
+                  />
+                ) : row.repeat > 1 ? (
+                  <SnapshotRun row={row} jumpTarget={jumpTarget} />
+                ) : toolPresentationOf(first) === 'shell' ? (
+                  <ShellCard msg={first} />
+                ) : (
+                  <ToolLine msg={first} />
+                )}
+              </div>
             );
           })}
         </div>

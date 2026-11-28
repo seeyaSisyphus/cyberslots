@@ -98,15 +98,17 @@ export function useJumpLock({
     return el ? measureItemTopInContent(el, item) : null;
   };
 
-  /** 目标节点查询：优先精确 data-msg-id（多层同名取最内层子节点），回退 data-message-ids（折叠容器）。 */
+  /** 目标节点查询：优先精确 data-msg-id（多层同名取最内层子节点），但若其内部还包着更具体的 data-message-ids 容器（如工具组首条落入活动窗/快照合并行），取更内层容器；其余回退 data-message-ids。 */
   const findJumpNode = (messageId: string): HTMLElement | null => {
     const el = listRef.current;
     if (!el) return null;
     const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(messageId) : messageId;
     const exactMatches = el.querySelectorAll<HTMLElement>(`[data-msg-id="${esc}"]`);
-    if (exactMatches.length > 0) return exactMatches[exactMatches.length - 1]!;
+    const exact = exactMatches.length > 0 ? exactMatches[exactMatches.length - 1]! : null;
     const wrapperMatches = el.querySelectorAll<HTMLElement>(`[data-message-ids~="${esc}"]`);
-    return wrapperMatches.length > 0 ? wrapperMatches[wrapperMatches.length - 1]! : null;
+    const wrapper = wrapperMatches.length > 0 ? wrapperMatches[wrapperMatches.length - 1]! : null;
+    if (exact && wrapper && exact !== wrapper && exact.contains(wrapper)) return wrapper;
+    return exact ?? wrapper;
   };
 
   /** 落点钳制：目标靠内容末尾时接受钳制值判成功，绝不进入校正循环。 */
@@ -631,7 +633,7 @@ export function useJumpLock({
         }
         return;
       }
-      beginJumpToMessage(targetId, { align: 'center' });
+      void handleJumpToTurn(targetId, 'center');
       useRemoteStore.getState().setSearchHighlight(null);
     };
 

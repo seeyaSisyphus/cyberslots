@@ -269,4 +269,387 @@ describe('SessionPage search highlight & scroll positioning', () => {
       root.unmount();
     });
   });
+
+  it('定位 ToolSummary（>120 行）头部 SnapshotRun（×2）内第 2 条快照时自动展开摘要、前放尾部窗并展开快照逐条节点', async () => {
+    const now = Date.now();
+    const roster =
+      'This session is cyberslots-f9 [42ba04] — the name other sessions use to message it.\n\n' +
+      'Subagents (1):\n' +
+      '  a6315e02e249b1966  ·  racer-opus  ·  running  ·  started 6m ago';
+    const tailReads: RemoteMessage[] = Array.from({ length: 125 }, (_, i) => ({
+      id: `r-tail-${i}`,
+      turnId: 1,
+      toolCallId: `call-r-tail-${i}`,
+      toolName: 'read_file',
+      toolKind: 'read',
+      kind: 'tool_call',
+      title: `Read file-${i}.ts`,
+      status: 'completed',
+      locations: [`/repo/file-${i}.ts`],
+      createdAt: 200 + i,
+    })) as RemoteMessage[];
+    const msgs: RemoteMessage[] = [
+      { id: 'u-ts', turnId: 1, kind: 'user', text: '展开超窗工具组与快照', createdAt: 1 },
+      {
+        id: 'la-early-1',
+        turnId: 1,
+        toolCallId: 'call-la-1',
+        toolName: 'ListAgents',
+        toolKind: 'other',
+        kind: 'tool_call',
+        title: 'ListAgents',
+        status: 'completed',
+        detail: roster,
+        createdAt: 10,
+      } as RemoteMessage,
+      {
+        id: 'la-early-2',
+        turnId: 1,
+        toolCallId: 'call-la-2',
+        toolName: 'ListAgents',
+        toolKind: 'other',
+        kind: 'tool_call',
+        title: 'ListAgents',
+        status: 'completed',
+        detail: roster,
+        createdAt: 11,
+      } as RemoteMessage,
+      ...tailReads,
+      { id: 't-ts-end', turnId: 1, kind: 'text', text: '全部读取完毕。', streaming: false, createdAt: 1000 },
+      { id: 'te-ts', turnId: 1, kind: 'turn_end', durationMs: 2000, createdAt: 1010 } as RemoteMessage,
+    ];
+
+    callMock.mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'session.getMessages' || method === 'session.getMessagesTail') {
+        return { total: msgs.length, items: msgs };
+      }
+      if (method === 'session.getRuntime') {
+        return {
+          models: { current: 'gpt-5', available: ['gpt-5'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+        };
+      }
+      if (method === 'session.getUserImages') return {};
+      if (method === 'session.getMeta') {
+        return {
+          id: 'sess-highlight-1',
+          engine: 'antigravity',
+          title: 'ToolSummary + SnapshotRun Locate',
+          cwd: '/test',
+          status: 'idle',
+        };
+      }
+      return {};
+    });
+
+    useRemoteStore.setState({
+      sessions: [
+        {
+          id: 'sess-highlight-1',
+          engine: 'antigravity',
+          title: 'ToolSummary + SnapshotRun Locate',
+          cwd: '/test',
+          status: 'idle',
+          chatMode: 'work',
+          modelId: 'default',
+          permissionMode: 'default',
+          planMode: false,
+          pinned: false,
+          updatedAt: now,
+        },
+      ],
+      runtimeBySession: {
+        'sess-highlight-1': {
+          models: { current: 'gpt-5', available: ['gpt-5'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+        } as unknown as SessionRuntimeView,
+      },
+      searchHighlight: {
+        sessionId: 'sess-highlight-1',
+        messageId: 'la-early-2',
+        nonce: 901,
+      },
+    });
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<SessionPage sessionId="sess-highlight-1" />);
+    });
+    // 推进定时器使 WorkedForRow → ToolSummary → revealIndex(0) → SnapshotRun 展开完成
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(200);
+    });
+
+    const exactTarget = host.querySelector('[data-snapshot-run] [data-msg-id="la-early-2"]') as HTMLElement | null;
+    expect(exactTarget).not.toBeNull();
+    const flashed = Array.from(host.querySelectorAll('.search-flash')).map(
+      (n) => `${n.tagName}:${n.getAttribute('data-msg-id') ?? ''}:${n.getAttribute('data-message-ids') ?? ''}`,
+    );
+    expect(flashed).toEqual(['DIV:la-early-2:']);
+    expect(exactTarget?.classList.contains('search-flash')).toBe(true);
+    expect(host.querySelector('[data-snapshot-run]')?.classList.contains('search-flash')).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('定位进行中 ActivityWindow 首项合并快照行（headId 与合并行共享首条目）时精确闪亮内层快照行而非外层工具组', async () => {
+    const now = Date.now();
+    const roster =
+      'This session is cyberslots-f9 [42ba04] — the name other sessions use to message it.\n\n' +
+      'Subagents (1):\n' +
+      '  a6315e02e249b1966  ·  racer-opus  ·  running  ·  started 6m ago';
+    const msgs: RemoteMessage[] = [
+      { id: 'u-aw', turnId: 1, kind: 'user', text: '进行中定位快照首项', createdAt: 1 },
+      {
+        id: 'aw-snap-1',
+        turnId: 1,
+        toolCallId: 'call-aw-1',
+        toolName: 'ListAgents',
+        toolKind: 'other',
+        kind: 'tool_call',
+        title: 'ListAgents',
+        status: 'completed',
+        detail: roster,
+        createdAt: 10,
+      } as RemoteMessage,
+      {
+        id: 'aw-snap-2',
+        turnId: 1,
+        toolCallId: 'call-aw-2',
+        toolName: 'ListAgents',
+        toolKind: 'other',
+        kind: 'tool_call',
+        title: 'ListAgents',
+        status: 'completed',
+        detail: roster,
+        createdAt: 11,
+      } as RemoteMessage,
+      {
+        id: 'aw-live-3',
+        turnId: 1,
+        toolCallId: 'call-aw-3',
+        toolName: 'read_file',
+        toolKind: 'read',
+        kind: 'tool_call',
+        title: 'Read live.ts',
+        status: 'in_progress',
+        createdAt: 12,
+      } as RemoteMessage,
+    ];
+
+    callMock.mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'session.getMessages' || method === 'session.getMessagesTail') {
+        return { total: msgs.length, items: msgs };
+      }
+      if (method === 'session.getRuntime') {
+        return {
+          models: { current: 'gpt-5', available: ['gpt-5'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+        };
+      }
+      if (method === 'session.getUserImages') return {};
+      if (method === 'session.getMeta') {
+        return {
+          id: 'sess-highlight-1',
+          engine: 'antigravity',
+          title: 'ActivityWindow Snapshot Head Locate',
+          cwd: '/test',
+          status: 'running',
+        };
+      }
+      return {};
+    });
+
+    useRemoteStore.setState({
+      sessions: [
+        {
+          id: 'sess-highlight-1',
+          engine: 'antigravity',
+          title: 'ActivityWindow Snapshot Head Locate',
+          cwd: '/test',
+          status: 'running',
+          chatMode: 'work',
+          modelId: 'default',
+          permissionMode: 'default',
+          planMode: false,
+          pinned: false,
+          updatedAt: now,
+        },
+      ],
+      runtimeBySession: {
+        'sess-highlight-1': {
+          models: { current: 'gpt-5', available: ['gpt-5'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+        } as unknown as SessionRuntimeView,
+      },
+      searchHighlight: {
+        sessionId: 'sess-highlight-1',
+        messageId: 'aw-snap-1',
+        nonce: 902,
+      },
+    });
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<SessionPage sessionId="sess-highlight-1" />);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+
+    const innerSnapRow = host.querySelector('[data-message-ids="aw-snap-1 aw-snap-2"]') as HTMLElement | null;
+    expect(innerSnapRow).not.toBeNull();
+    expect(innerSnapRow?.classList.contains('search-flash')).toBe(true);
+    expect(host.querySelector('[data-item-key]')?.classList.contains('search-flash')).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('220ms collapsing 过渡期内定位组内工具：立即取消收拢遮罩并精确闪亮 ToolSummary 子项', async () => {
+    const now = Date.now();
+    const runningMsgs: RemoteMessage[] = [
+      { id: 'u-mcol', turnId: 1, kind: 'user', text: '手机收拢窗口定位', createdAt: 1 },
+      {
+        id: 'mcol-1',
+        turnId: 1,
+        toolCallId: 'call-mc-1',
+        toolName: 'read_file',
+        toolKind: 'read',
+        kind: 'tool_call',
+        title: 'Read a.ts',
+        status: 'completed',
+        createdAt: 10,
+      } as RemoteMessage,
+      {
+        id: 'mcol-2',
+        turnId: 1,
+        toolCallId: 'call-mc-2',
+        toolName: 'read_file',
+        toolKind: 'read',
+        kind: 'tool_call',
+        title: 'Read b.ts',
+        status: 'in_progress',
+        createdAt: 11,
+      } as RemoteMessage,
+    ];
+    let currentMsgs = runningMsgs;
+    let currentStatus: 'running' | 'idle' = 'running';
+
+    callMock.mockImplementation(async (method: string): Promise<unknown> => {
+      if (method === 'session.getMessages' || method === 'session.getMessagesTail') {
+        return { total: currentMsgs.length, items: currentMsgs };
+      }
+      if (method === 'session.getRuntime') {
+        return {
+          models: { current: 'gpt-5', available: ['gpt-5'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+        };
+      }
+      if (method === 'session.getUserImages') return {};
+      if (method === 'session.getMeta') {
+        return {
+          id: 'sess-highlight-1',
+          engine: 'antigravity',
+          title: 'Mobile Collapsing Locate',
+          cwd: '/test',
+          status: currentStatus,
+        };
+      }
+      return {};
+    });
+
+    useRemoteStore.setState({
+      sessions: [
+        {
+          id: 'sess-highlight-1',
+          engine: 'antigravity',
+          title: 'Mobile Collapsing Locate',
+          cwd: '/test',
+          status: 'running',
+          chatMode: 'work',
+          modelId: 'default',
+          permissionMode: 'default',
+          planMode: false,
+          pinned: false,
+          updatedAt: now,
+        },
+      ],
+      runtimeBySession: {
+        'sess-highlight-1': {
+          models: { current: 'gpt-5', available: ['gpt-5'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+        } as unknown as SessionRuntimeView,
+      },
+      searchHighlight: null,
+    });
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<SessionPage sessionId="sess-highlight-1" />);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+
+    // 工具组收尾并跟出正文，触发 220ms collapsing
+    currentStatus = 'idle';
+    currentMsgs = [
+      runningMsgs[0]!,
+      runningMsgs[1]!,
+      { ...runningMsgs[2]!, status: 'completed' } as RemoteMessage,
+      { id: 't-mcol-end', turnId: 1, kind: 'text', text: '收尾完成。', streaming: false, createdAt: 20 },
+    ];
+    await act(async () => {
+      useRemoteStore.getState().handleEvent('session.status', { sessionId: 'sess-highlight-1', status: 'idle' });
+      useRemoteStore.getState().handleEvent('session.invalidate', { sessionId: 'sess-highlight-1' });
+    });
+    // useSessionMessages REFETCH_DELAYS[0] = 150ms：等待 refetch 落地进入 220ms collapsing 窗口
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(160);
+    });
+    expect(host.querySelector('[data-tool-divider]')).not.toBeNull();
+
+    // 220ms 窗口内触发定位到 mcol-2
+    await act(async () => {
+      useRemoteStore.getState().setSearchHighlight({
+        sessionId: 'sess-highlight-1',
+        messageId: 'mcol-2',
+        nonce: 903,
+      });
+    });
+    // 分两段推进（总计 180ms < 220ms collapsing 定时器）：首段触发 tryLocate + React effect 展开，次段让 rAF jumpTick 落定搜索闪烁
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(130);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    expect(host.querySelector('[data-tool-divider]')).toBeNull();
+    const targets = Array.from(host.querySelectorAll('[data-msg-id="mcol-2"]')) as HTMLElement[];
+    expect(targets).toHaveLength(1);
+    const flashed = Array.from(host.querySelectorAll('.search-flash')).map(
+      (n) => `${n.tagName}:${n.getAttribute('data-item-key') ?? ''}:${n.getAttribute('data-msg-id') ?? ''}:${n.getAttribute('data-message-ids') ?? ''}`,
+    );
+    expect(flashed).toEqual(['DIV::mcol-2:']);
+    expect(targets[0]!.classList.contains('search-flash')).toBe(true);
+    expect(host.querySelector('[data-item-key]')?.classList.contains('search-flash')).toBe(false);
+    // 跨过 220ms collapsing 计时器后，节点仍然在 DOM 中且保持闪烁
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120);
+    });
+    expect(targets[0]!.isConnected).toBe(true);
+    expect(targets[0]!.classList.contains('search-flash')).toBe(true);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

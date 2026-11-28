@@ -296,6 +296,19 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 信号属于别的会话（用户已切走）→ 直接丢弃；
   // 目标消息未渲染（水合中）→ 退避重试（总窗口约 3s）后放弃并清信号。
   const searchHighlight = useChatStore((s) => s.searchHighlight);
+  const settleTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const flashTimersRef = useRef(new Map<HTMLElement, ReturnType<typeof setTimeout>>());
+  useEffect(
+    () => () => {
+      clearTimeout(settleTimerRef.current);
+      for (const [node, t] of flashTimersRef.current) {
+        clearTimeout(t);
+        node.classList.remove('search-flash');
+      }
+      flashTimersRef.current.clear();
+    },
+    [sessionId],
+  );
   useEffect(() => {
     if (!searchHighlight) return;
     if (searchHighlight.sessionId !== sessionId) {
@@ -304,18 +317,24 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       return;
     }
     if (!searchHighlight.messageId) return;
+    clearTimeout(settleTimerRef.current);
+    settleTimerRef.current = undefined;
     const { messageId } = searchHighlight;
-    // 水合可能分帧完成：找不到目标节点时按梯度退避重试。
+    // 水合可能分帧完成：找不到目标节点时按梯度退避重试；折叠组自动展开与水合退避各记独立预算，
+    // 避免长水合耗尽延迟预算后误闪外层折叠容器。
     const delays = [200, 300, 500, 800, 1200];
+    const MAX_GROUP_EXPAND_ATTEMPTS = 8;
     let attempt = 0;
+    let groupExpandAttempts = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(messageId) : messageId;
     const tryScroll = (): void => {
-      // 外层任务 Worked for 把阶段正文收进了折叠子树：先找精确非 worked 容器的 data-msg-id
-      //（防止第一项即目标时误命中外层 data-worked-group）；找不到时等 Worked for 由
-      // MessageList 自动打开后再落定到精确卡片，或对 ToolGroup 容器点击展开并重试。
+      // 外层任务 Worked for 把阶段正文收进了折叠子树：先找精确非 worked/tool-group/snapshot-group 容器的 data-msg-id
+      //（防止第一项即目标时误命中外层容器）；找不到时等折叠组自动打开后再落定到精确卡片。
       const root = scrollRef.current;
-      const exactMatches = root?.querySelectorAll(`[data-msg-id="${esc}"]:not([data-worked-group])`);
+      const exactMatches = root?.querySelectorAll(
+        `[data-msg-id="${esc}"]:not([data-worked-group]):not([data-tool-group]):not([data-snapshot-group])`,
+      );
       let el = (
         exactMatches && exactMatches.length > 0 ? exactMatches[exactMatches.length - 1] : null
       ) as HTMLElement | null;
@@ -325,16 +344,12 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           wrapperMatches && wrapperMatches.length > 0 ? wrapperMatches[wrapperMatches.length - 1] : null
         ) as HTMLElement | null;
         if (wrapper) {
-          const isWorked = wrapper.hasAttribute('data-worked-group');
-          const toggle = wrapper.querySelector('button');
-          if (!isWorked && toggle && !wrapper.dataset.msgId?.includes(messageId) && attempt < delays.length - 1) {
-            toggle.click();
-            attempt += 1;
-            timer = setTimeout(tryScroll, 80);
-            return;
-          }
-          if (isWorked && attempt < delays.length - 1) {
-            attempt += 1;
+          const isGroup =
+            wrapper.hasAttribute('data-worked-group') ||
+            wrapper.hasAttribute('data-tool-group') ||
+            wrapper.hasAttribute('data-snapshot-group');
+          if (isGroup && groupExpandAttempts < MAX_GROUP_EXPAND_ATTEMPTS) {
+            groupExpandAttempts += 1;
             timer = setTimeout(tryScroll, 80);
             return;
           }
@@ -350,16 +365,39 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         }
         return;
       }
+      const beforeRect = el.getBoundingClientRect();
       el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      if (el.closest('[data-worked-group], [data-tool-group], [data-snapshot-group]')) {
+        // 用组件级 ref 持住二段对齐定时器：下方清 searchHighlight 会立即触发本 effect cleanup，
+        // 若挂在局部变量并随 cleanup clearTimeout，240ms 的折叠展开后补齐会被瞬间取消而失效。
+        settleTimerRef.current = setTimeout(() => {
+          settleTimerRef.current = undefined;
+          if (!el?.isConnected) return;
+          const afterRect = el.getBoundingClientRect();
+          if (Math.abs(afterRect.top - beforeRect.top) > 16 || Math.abs(afterRect.height - beforeRect.height) > 16) {
+            el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          }
+        }, 240);
+      }
+      const prevFlashTimer = flashTimersRef.current.get(el);
+      if (prevFlashTimer) clearTimeout(prevFlashTimer);
       el.classList.add('search-flash');
-      setTimeout(() => el.classList.remove('search-flash'), 2000);
+      flashTimersRef.current.set(
+        el,
+        setTimeout(() => {
+          flashTimersRef.current.delete(el);
+          el.classList.remove('search-flash');
+        }, 2000),
+      );
       // 刻意离开底部并置粘性打断：阻止会话切换 guard（500ms 强制贴底）与在途推流
       // （drip + ResizeObserver）把视图拽回底部。
       stick.interrupt();
       useChatStore.setState({ searchHighlight: null }); // 消费即清
     };
     timer = setTimeout(tryScroll, delays[0]!);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+    };
     // stick.interrupt 每次渲染都是新闭包，但它只读 ref、无捕获状态，不入依赖安全
     // （入依赖会让 effect 每次渲染重跑、把退避重试链打断）。
     // eslint-disable-next-line react-hooks/exhaustive-deps

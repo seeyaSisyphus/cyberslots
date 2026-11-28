@@ -7,7 +7,7 @@
  * 只是把「完全相同的终态快照」在过程块里收成一行。`repeat === 1` 的调用方直接渲染
  * 普通 `ToolLine`，不引入额外层级。
  */
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 import { ChevronDown, ChevronRight } from 'lucide-react';
 
@@ -18,8 +18,22 @@ import { RowIconSlot } from '../../RowIconSlot';
 import { Collapsible } from './Collapsible';
 import { ToolLine } from './ToolLine';
 
-export function SnapshotRun({ entries, repeat }: { entries: Extract<UnifiedMessage, { kind: 'tool_call' }>[]; repeat: number }): JSX.Element {
+export function SnapshotRun({
+  entries,
+  repeat,
+  highlightId,
+  highlightNonce,
+}: {
+  entries: Extract<UnifiedMessage, { kind: 'tool_call' }>[];
+  repeat: number;
+  highlightId?: string;
+  highlightNonce?: number;
+}): JSX.Element {
   const [open, setOpen] = useState(false);
+  const containsHighlight = highlightId != null && entries.some((e) => e.id === highlightId);
+  useEffect(() => {
+    if (containsHighlight) setOpen(true);
+  }, [containsHighlight, highlightNonce]);
   const lead = entries[0]!;
   const { verb, object } = toolLabel(lead);
   const hasObject = !!object && object !== verb;
@@ -52,7 +66,7 @@ export function SnapshotRun({ entries, repeat }: { entries: Extract<UnifiedMessa
       <Collapsible open={open}>
         <div className="ml-[6px] mt-1 flex flex-col gap-0.5 border-l-2 border-line pl-3.5">
           {entries.map((m, i) => (
-            <div key={m.id} className="flex items-baseline gap-1.5">
+            <div key={m.id} data-msg-id={m.id} className="flex items-baseline gap-1.5">
               <span className="w-4 shrink-0 text-right font-mono text-[10px] leading-[20px] tabular-nums text-ink-faint/70">
                 {i + 1}
               </span>

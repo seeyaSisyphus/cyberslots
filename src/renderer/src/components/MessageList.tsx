@@ -99,6 +99,7 @@ function MessageList({
   const retryPending = !!retryState && retryState.phase !== 'exhausted';
   const searchHighlight = useChatStore((s) => s.searchHighlight);
   const highlightId = searchHighlight?.sessionId === sessionId ? searchHighlight.messageId : undefined;
+  const highlightNonce = searchHighlight?.sessionId === sessionId ? searchHighlight.nonce : undefined;
   // 主进程侧投递在途（cron/赛马等来源无 sending）：引擎启动/落库期同样算进行态。
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
   // 宿主回合**真实在途**（活动组流尾驻留的唯一宿主信号）：冷启动 starting、
@@ -220,8 +221,20 @@ function MessageList({
             />
           </div>
         ) : it.type === 'tools' ? (
-          <div key={it.id} data-msg-id={it.entries[0]!.id} data-message-ids={it.entries.map((e) => e.id).join(' ')}>
-            <ToolGroupMemo entries={it.entries} holdOpen={it.holdOpen} awaiting={status === 'awaiting'} bgActive={bgActive} />
+          <div
+            key={it.id}
+            data-tool-group=""
+            data-msg-id={it.entries[0]!.id}
+            data-message-ids={it.entries.map((e) => e.id).join(' ')}
+          >
+            <ToolGroupMemo
+              entries={it.entries}
+              holdOpen={it.holdOpen}
+              awaiting={status === 'awaiting'}
+              bgActive={bgActive}
+              highlightId={highlightId}
+              highlightNonce={highlightNonce}
+            />
           </div>
         ) : (
           <div
@@ -239,6 +252,7 @@ function MessageList({
               turnCosts={turnCosts}
               turnMetrics={turnMetrics}
               highlightId={highlightId}
+              highlightNonce={highlightNonce}
             />
           </div>
         ),
@@ -273,6 +287,7 @@ function WorkedFor({
   turnCosts,
   turnMetrics,
   highlightId,
+  highlightNonce,
 }: {
   durationMs?: number;
   stageCount?: number;
@@ -282,12 +297,13 @@ function WorkedFor({
   turnCosts?: Record<string, TurnUsageCost>;
   turnMetrics?: Map<string, TurnMetrics>;
   highlightId?: string;
+  highlightNonce?: number;
 }): JSX.Element {
   const [open, setOpen] = useState(false);
   const containsHighlight = highlightId != null && items.some((it) => renderItemIds(it).includes(highlightId));
   useEffect(() => {
     if (containsHighlight) setOpen(true);
-  }, [containsHighlight]);
+  }, [containsHighlight, highlightNonce]);
   return (
     <WorkedRow
       durationMs={durationMs}
@@ -311,6 +327,7 @@ function WorkedFor({
               turnCosts={turnCosts}
               turnMetrics={turnMetrics}
               highlightId={highlightId}
+              highlightNonce={highlightNonce}
             />
           </div>
         ) : it.type === 'msg' ? (
@@ -324,8 +341,13 @@ function WorkedFor({
             />
           </div>
         ) : (
-          <div key={it.id} data-msg-id={it.entries[0]!.id} data-message-ids={it.entries.map((e) => e.id).join(' ')}>
-            <ToolGroupMemo entries={it.entries} />
+          <div
+            key={it.id}
+            data-tool-group=""
+            data-msg-id={it.entries[0]!.id}
+            data-message-ids={it.entries.map((e) => e.id).join(' ')}
+          >
+            <ToolGroupMemo entries={it.entries} highlightId={highlightId} highlightNonce={highlightNonce} />
           </div>
         ),
       )}
@@ -339,6 +361,7 @@ const WorkedForMemo = memo(WorkedFor, (prev, next) => {
     prev.stageCount !== next.stageCount ||
     prev.sessionId !== next.sessionId ||
     prev.highlightId !== next.highlightId ||
+    prev.highlightNonce !== next.highlightNonce ||
     prev.items.length !== next.items.length
   ) {
     return false;
@@ -371,11 +394,15 @@ function ToolGroup({
   holdOpen = false,
   awaiting = false,
   bgActive = false,
+  highlightId,
+  highlightNonce,
 }: {
   entries: GroupEntry[];
   holdOpen?: boolean;
   awaiting?: boolean;
   bgActive?: boolean;
+  highlightId?: string;
+  highlightNonce?: number;
 }): JSX.Element {
   const tools = entries.filter((e): e is ToolMsg => e.kind === 'tool_call');
   const active = entries.some((e) =>
@@ -392,6 +419,13 @@ function ToolGroup({
   // 用 Record 保存每条 thinking 的用户显式开合（默认态之外），天然支持
   // 多条思考同时展开 —— 点开历史思考不会挤掉正在流式自动展开的思考。
   const [summaryOpen, setSummaryOpen] = useState(false);
+  const containsHighlight = highlightId != null && entries.some((e) => e.id === highlightId);
+  useEffect(() => {
+    if (containsHighlight && !windowOpen) {
+      setSummaryOpen(true);
+      setCollapsing(false);
+    }
+  }, [containsHighlight, windowOpen, highlightNonce]);
   const [thinkOverrides, setThinkOverrides] = useState<Record<string, boolean>>({});
   const setThinkOverride = (id: string, open: boolean): void => {
     setThinkOverrides((prev) => (prev[id] === open ? prev : { ...prev, [id]: open }));
@@ -408,13 +442,13 @@ function ToolGroup({
     const wasOpen = prevWindowOpen.current;
     prevWindowOpen.current = windowOpen;
     if (!wasOpen || windowOpen) return;
-    // 手动阅读现场（摘要已展开 / 任一思考已展开）：直接落定，不播自动收拢。
-    if (summaryOpen || Object.values(thinkOverrides).some(Boolean)) {
+    // 手动阅读现场（摘要已展开 / 任一思考已展开 / 命中定位高亮）：直接落定，不播自动收拢。
+    if (summaryOpen || containsHighlight || Object.values(thinkOverrides).some(Boolean)) {
       setSummaryOpen(true);
       return;
     }
     setCollapsing(true);
-  }, [windowOpen]); // 只在开合翻转时判定；手动状态取翻转当帧快照
+  }, [windowOpen]); // 只在开合翻转时判定；手动/命中状态取翻转当帧快照
   useEffect(() => {
     if (!collapsing) return;
     const id = setTimeout(() => setCollapsing(false), 220);
@@ -451,22 +485,60 @@ function ToolGroup({
     );
   }
 
-  // 收拢过渡：摘要行已是交互态（点击展开完整历史），旧预览窗阻尼收起后卸载。
-  if (collapsing) {
+  // 完成态优先「纯快照单行组」：工具侧只剩一行且被折叠（repeat > 1）→ 不套组摘要，
+  // 组行本身就是 `Listed … ×N`（thinking 行照常逐条渲染）。
+  const toolRows = rows.filter((r) => r.entries[0]!.kind === 'tool_call');
+  if (!collapsing && toolRows.length === 1 && toolRows[0]!.repeat > 1) {
     return (
-      <>
-        <ToolSummary
-          lead={lead}
-          summary={formatActivitySummary(counts)}
-          breakdown={formatActivitySummary(counts, 'expanded')}
-          groupSummary={groupSummary}
-          failed={counts.failed}
+      <CollapsedRows
+        rows={rows}
+        thinkOverrides={thinkOverrides}
+        onThinkOverride={setThinkOverride}
+        highlightId={highlightId}
+        highlightNonce={highlightNonce}
+      />
+    );
+  }
+
+  // 单条 line 工具的行组（agent / other）：不套 `1 agent query` 摘要，直接出行 ——
+  // 紧邻思考之后的 ListAgents / MCP 仍带计数与行内语义。shell 单条与 read/search/fetch
+  // 单条继续走 ToolSummary（`Ran 1 command` / `Read 1 file` / `Explored 1 search`），
+  // 单类别保留具体动作短语。
+  if (!collapsing && counts.total === 1 && tools[0]) {
+    const only = tools[0];
+    const category = activityCategoryOf(only);
+    if (toolPresentationOf(only) === 'line' && (category === 'agent' || category === 'other')) {
+      return (
+        <CollapsedRows
           rows={rows}
-          open={summaryOpen}
-          onOpenChange={setSummaryOpen}
           thinkOverrides={thinkOverrides}
           onThinkOverride={setThinkOverride}
+          highlightId={highlightId}
+          highlightNonce={highlightNonce}
         />
+      );
+    }
+  }
+
+  // 其余（含收拢过渡期）→ 保持 Fragment + ToolSummary 同一树位，避免 collapsing true→false
+  // 从 Fragment 切裸 ToolSummary 引起整树卸载重挂载（保留展开态与 search-flash）。
+  return (
+    <>
+      <ToolSummary
+        lead={lead}
+        summary={formatActivitySummary(counts)}
+        breakdown={formatActivitySummary(counts, 'expanded')}
+        groupSummary={groupSummary}
+        failed={counts.failed}
+        rows={rows}
+        open={summaryOpen}
+        onOpenChange={setSummaryOpen}
+        thinkOverrides={thinkOverrides}
+        onThinkOverride={setThinkOverride}
+        highlightId={highlightId}
+        highlightNonce={highlightNonce}
+      />
+      {collapsing && (
         <DampedCollapse>
           <ActivityPreview
             rows={rows}
@@ -477,43 +549,8 @@ function ToolGroup({
             renderImages={(e) => <ToolImages images={e.content?.images} />}
           />
         </DampedCollapse>
-      </>
-    );
-  }
-
-  // 完成态优先「纯快照单行组」：工具侧只剩一行且被折叠（repeat > 1）→ 不套组摘要，
-  // 组行本身就是 `Listed … ×N`（thinking 行照常逐条渲染）。
-  const toolRows = rows.filter((r) => r.entries[0]!.kind === 'tool_call');
-  if (toolRows.length === 1 && toolRows[0]!.repeat > 1) {
-    return <CollapsedRows rows={rows} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />;
-  }
-
-  // 单条 line 工具的行组（agent / other）：不套 `1 agent query` 摘要，直接出行 ——
-  // 紧邻思考之后的 ListAgents / MCP 仍带计数与行内语义。shell 单条与 read/search/fetch
-  // 单条继续走 ToolSummary（`Ran 1 command` / `Read 1 file` / `Explored 1 search`），
-  // 单类别保留具体动作短语。
-  if (counts.total === 1 && tools[0]) {
-    const only = tools[0];
-    const category = activityCategoryOf(only);
-    if (toolPresentationOf(only) === 'line' && (category === 'agent' || category === 'other')) {
-      return <CollapsedRows rows={rows} thinkOverrides={thinkOverrides} onThinkOverride={setThinkOverride} />;
-    }
-  }
-
-  // 其余 → 单行摘要，点击展开完整历史（按 rows 逐行：思考 / SnapshotRun / ShellCard / ToolLine）。
-  return (
-    <ToolSummary
-      lead={lead}
-      summary={formatActivitySummary(counts)}
-      breakdown={formatActivitySummary(counts, 'expanded')}
-      groupSummary={groupSummary}
-      failed={counts.failed}
-      rows={rows}
-      open={summaryOpen}
-      onOpenChange={setSummaryOpen}
-      thinkOverrides={thinkOverrides}
-      onThinkOverride={setThinkOverride}
-    />
+      )}
+    </>
   );
 }
 
@@ -522,6 +559,8 @@ const ToolGroupMemo = memo(ToolGroup, (prev, next) => {
     Boolean(prev.holdOpen) !== Boolean(next.holdOpen) ||
     Boolean(prev.awaiting) !== Boolean(next.awaiting) ||
     Boolean(prev.bgActive) !== Boolean(next.bgActive) ||
+    prev.highlightId !== next.highlightId ||
+    prev.highlightNonce !== next.highlightNonce ||
     prev.entries.length !== next.entries.length
   ) {
     return false;
@@ -537,15 +576,26 @@ function CollapsedRows({
   rows,
   thinkOverrides,
   onThinkOverride,
+  highlightId,
+  highlightNonce,
 }: {
   rows: ToolRowData[];
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
+  highlightId?: string;
+  highlightNonce?: number;
 }): JSX.Element {
   return (
     <div className="text-ui flex flex-col gap-0.5">
       {rows.map((row) => (
-        <CollapsedRow key={row.entries[0]!.id} row={row} thinkOverrides={thinkOverrides} onThinkOverride={onThinkOverride} />
+        <CollapsedRow
+          key={row.entries[0]!.id}
+          row={row}
+          thinkOverrides={thinkOverrides}
+          onThinkOverride={onThinkOverride}
+          highlightId={highlightId}
+          highlightNonce={highlightNonce}
+        />
       ))}
     </div>
   );
@@ -559,29 +609,41 @@ function CollapsedRow({
   row,
   thinkOverrides,
   onThinkOverride,
+  highlightId,
+  highlightNonce,
 }: {
   row: ToolRowData;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
+  highlightId?: string;
+  highlightNonce?: number;
 }): JSX.Element {
   return (
-    <ToolRow<ThinkMsg, ToolMsg>
-      row={row}
-      renderThinking={(first) => (
-        <ThinkingBlock
-          text={first.text}
-          streaming={first.streaming}
-          createdAt={first.createdAt}
-          durationMs={first.durationMs}
-          expanded={thinkOverrides[first.id] === true}
-          onExpandedChange={(next) => onThinkOverride(first.id, next)}
-        />
-      )}
-      renderSnapshot={(runs, repeat) => <SnapshotRun entries={runs} repeat={repeat} />}
-      renderTool={(first) =>
-        toolPresentationOf(first) === 'shell' ? <ShellCard msg={first} /> : <ToolLine msg={first} />
-      }
-    />
+    <div
+      data-snapshot-group={row.repeat > 1 ? '' : undefined}
+      data-msg-id={row.repeat > 1 ? undefined : row.entries[0]!.id}
+      data-message-ids={row.repeat > 1 ? row.entries.map((e) => e.id).join(' ') : undefined}
+    >
+      <ToolRow<ThinkMsg, ToolMsg>
+        row={row}
+        renderThinking={(first) => (
+          <ThinkingBlock
+            text={first.text}
+            streaming={first.streaming}
+            createdAt={first.createdAt}
+            durationMs={first.durationMs}
+            expanded={thinkOverrides[first.id] === true}
+            onExpandedChange={(next) => onThinkOverride(first.id, next)}
+          />
+        )}
+        renderSnapshot={(runs, repeat) => (
+          <SnapshotRun entries={runs} repeat={repeat} highlightId={highlightId} highlightNonce={highlightNonce} />
+        )}
+        renderTool={(first) =>
+          toolPresentationOf(first) === 'shell' ? <ShellCard msg={first} /> : <ToolLine msg={first} />
+        }
+      />
+    </div>
   );
 }
 
@@ -626,6 +688,8 @@ function ToolSummary({
   onOpenChange,
   thinkOverrides,
   onThinkOverride,
+  highlightId,
+  highlightNonce,
 }: {
   /** 图标来源（activityLeadKind）：有命令 shell，否则 explore。 */
   lead: 'shell' | 'explore';
@@ -639,6 +703,8 @@ function ToolSummary({
   onOpenChange: (open: boolean) => void;
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
+  highlightId?: string;
+  highlightNonce?: number;
 }): JSX.Element {
   const Icon = lead === 'shell' ? TerminalSquare : Telescope;
   return (
@@ -655,7 +721,13 @@ function ToolSummary({
       onOpenChange={onOpenChange}
       collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
       renderRow={(row) => (
-        <CollapsedRow row={row} thinkOverrides={thinkOverrides} onThinkOverride={onThinkOverride} />
+        <CollapsedRow
+          row={row}
+          thinkOverrides={thinkOverrides}
+          onThinkOverride={onThinkOverride}
+          highlightId={highlightId}
+          highlightNonce={highlightNonce}
+        />
       )}
     />
   );

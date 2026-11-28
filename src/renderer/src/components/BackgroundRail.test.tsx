@@ -445,11 +445,19 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
   it('★ 原生台账任务仅带 link.toolCallId 时，点击展开行自动反查消息 id 并定位滚动', async () => {
     const anchor = document.createElement('div');
     anchor.setAttribute('data-msg-id', 'msg-sub-locate');
+    const decoyGroup = document.createElement('div');
+    decoyGroup.setAttribute('data-tool-group', '');
+    decoyGroup.setAttribute('data-msg-id', 'msg-sub-locate');
     let scrolled = false;
+    let decoyScrolled = false;
     anchor.scrollIntoView = () => {
       scrolled = true;
     };
+    decoyGroup.scrollIntoView = () => {
+      decoyScrolled = true;
+    };
     document.body.appendChild(anchor);
+    document.body.appendChild(decoyGroup);
     try {
       useChatStore.setState({
         ui: {
@@ -495,6 +503,7 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
         subRow.click();
       });
       expect(scrolled).toBe(true);
+      expect(decoyScrolled).toBe(false);
       expect(useChatStore.getState().searchHighlight).toMatchObject({
         sessionId: SID,
         messageId: 'msg-sub-locate',
@@ -502,6 +511,7 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     } finally {
       useChatStore.setState({ searchHighlight: null });
       anchor.remove();
+      decoyGroup.remove();
     }
   });
 });

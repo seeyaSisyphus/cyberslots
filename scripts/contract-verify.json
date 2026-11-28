@@ -3797,6 +3797,23 @@
         "src/renderer/src/components/workspace/FilePreviewPanels.tsx",
         "src/renderer/src/components/workspace/DiffView.tsx"
       ]
+    },
+    "725": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/ChatView.workedLocate.test.tsx",
+        "src/renderer/src/components/BackgroundRail.test.tsx",
+        "mobile/src/pages/SessionPage.searchHighlight.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/BackgroundRail.tsx",
+        "src/renderer/src/components/ChatView.tsx",
+        "src/renderer/src/components/MessageList.tsx",
+        "mobile/src/pages/session/useJumpLock.ts",
+        "mobile/src/services/jumpLockSignal.ts",
+        "mobile/src/components/TurnStats.tsx",
+        "mobile/src/components/ActivityGroup.tsx"
+      ]
     }
   }
 }

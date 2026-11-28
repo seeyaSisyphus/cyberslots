@@ -249,5 +249,28 @@ describe('remoteStore taskProgress 叠加层', () => {
     expect(eff.progressLine).toBeUndefined();
     expect(eff.activity).toBeUndefined();
     expect(eff.transcript.map((e) => e.kind)).toEqual(['text', 'user']);
+
+    // 乱序迟到的旧 runEpoch 不得清空新 runEpoch 的转录与波次状态
+    handle('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm-epoch',
+      status: 'in_progress',
+      runEpoch: 2,
+      wave: 2,
+      transcript: [{ seq: 10, kind: 'text', text: 'Epoch 2 Live', ts: 10 }],
+    });
+    handle('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm-epoch',
+      status: 'completed',
+      runEpoch: 1,
+      wave: 1,
+      transcript: [{ seq: 1, kind: 'text', text: 'Stale Epoch 1', ts: 1 }],
+    });
+    const epochOverlay = useRemoteStore.getState().taskProgressByKey[taskProgressKey('s1', 'm-epoch')];
+    expect(epochOverlay?.runEpoch).toBe(2);
+    expect(epochOverlay?.wave).toBe(2);
+    expect(epochOverlay?.status).toBe('in_progress');
+    expect(epochOverlay?.transcript?.map((e) => e.text)).toEqual(['Epoch 2 Live']);
   });
 });

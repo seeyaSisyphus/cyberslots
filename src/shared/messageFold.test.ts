@@ -1486,6 +1486,84 @@ describe('★ thinking.promote —— 引擎把「写给用户的正文」当思
     const settledWave2 = liveStep[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
     expect(settledWave2.content?.subagent?.wave).toBe(2);
     expect(settledWave2.content?.text).toBe('Wave 2 新报告');
-    expect(settledWave2.durationMs).toBe(4000);
+    // 从 Wave 2 重开时刻（6000）而非 Wave 1 createdAt（5000）计算回退耗时
+    expect(settledWave2.durationMs).toBe(3000);
+
+    // 若从 Wave 2 completed (3000ms) 直跳 Wave 3 completed（未经过 in_progress 重开），亦不得沿用 Wave 2 陈旧 durationMs
+    const jumpWave3 = fold(
+      liveStep,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'sub-w1',
+        status: 'completed',
+        content: {
+          text: 'Wave 3 直结报告',
+          subagent: { transcriptIds: ['child-1'], wave: 3 },
+        },
+      },
+      { now: () => 9500, uuid },
+    );
+    const settledWave3 = jumpWave3[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(settledWave3.content?.subagent?.wave).toBe(3);
+    expect(settledWave3.durationMs).toBe(0);
+
+    // 经 JSON 持久化序列化往返后（模拟重启/驱逐重载），reopenedAt 仍保留且 Wave 4 结算与 turn.ended 兜底不再退回 createdAt
+    const reopenedWave4 = fold(
+      liveStep,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'sub-w1',
+        status: 'in_progress',
+        content: {
+          background: true,
+          subagent: { transcriptIds: ['child-1'], wave: 4 },
+        },
+      },
+      { now: () => 12_000, uuid },
+    );
+    const persisted = JSON.parse(JSON.stringify(reopenedWave4)) as UnifiedMessage[];
+    const settledAfterReload = fold(
+      persisted,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'sub-w1',
+        status: 'completed',
+        content: {
+          text: 'Wave 4 重载后结清',
+          subagent: { transcriptIds: ['child-1'], wave: 4 },
+        },
+      },
+      { now: () => 13_500, uuid },
+    );
+    const settledW4Msg = settledAfterReload[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(settledW4Msg.durationMs).toBe(1500);
+    expect('reopenedAt' in settledW4Msg).toBe(false);
+
+    // 拆卡重试（runEpoch 1 → 2）重开时清旧 durationMs，并在 turn.ended 兜底按重开时刻起算
+    const epochReopened = fold(
+      settledAfterReload,
+      {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'sub-w1',
+        status: 'in_progress',
+        content: {
+          subagent: { transcriptIds: ['child-1'], runEpoch: 2, wave: 4 },
+        },
+      },
+      { now: () => 20_000, uuid },
+    );
+    expect((epochReopened[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).durationMs).toBeUndefined();
+    const turnEndedAbort = fold(
+      epochReopened,
+      { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' },
+      { now: () => 22_000, uuid, aborted: true },
+    );
+    const abortedMsg = turnEndedAbort[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+    expect(abortedMsg.status).toBe('canceled');
+    expect(abortedMsg.durationMs).toBe(2000);
   });
 });

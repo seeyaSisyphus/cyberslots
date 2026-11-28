@@ -225,7 +225,7 @@ export function formatUnfinishedSubagentProgress(
  */
 export async function enrichAntigravityUnfinishedSubagentProgress(
   messages: readonly UnifiedMessage[],
-  meta: Pick<SessionMeta, 'engine' | 'cwd' | 'antigravityAccountSlot'>,
+  meta: Pick<SessionMeta, 'engine' | 'cwd' | 'antigravityAccountSlot' | 'engineSessionId'>,
   userDataDir: string | undefined,
 ): Promise<UnifiedMessage[]> {
   if (!antigravityAccountPoolSupported(meta.engine) || !userDataDir || messages.length === 0) {

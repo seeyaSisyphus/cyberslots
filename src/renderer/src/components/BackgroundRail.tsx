@@ -282,7 +282,7 @@ export function BackgroundRail({
     if (document.querySelector(`[data-chat-scroll="${escSession}"]`)) return;
     // 同步兜底：仅当未挂载 ChatView 主滚动容器时（如单独挂载 BackgroundRail 的组件单测）直接定位 DOM。
     const esc = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(messageId) : messageId;
-    const matches = document.querySelectorAll(`[data-msg-id="${esc}"]:not([data-worked-group])`);
+    const matches = document.querySelectorAll(`[data-msg-id="${esc}"]:not([data-worked-group]):not([data-tool-group])`);
     const el =
       (matches.length > 0 ? matches[matches.length - 1] : null) ??
       document.querySelector(`[data-msg-id="${esc}"], [data-message-ids~="${esc}"]`);

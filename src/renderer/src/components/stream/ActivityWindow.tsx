@@ -220,7 +220,11 @@ export function ActivityPreview<T extends StreamMsg>({
             const head = row.entries[0] as unknown as EntryLike;
             const think = head.kind === 'thinking' ? head : undefined;
             return (
-              <div key={head.id}>
+              <div
+                key={head.id}
+                data-msg-id={row.repeat > 1 ? undefined : head.id}
+                data-message-ids={row.repeat > 1 ? row.entries.map((e) => e.id).join(' ') : undefined}
+              >
                 <CompactRow
                   entry={head}
                   repeat={row.repeat}
