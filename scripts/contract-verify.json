@@ -3766,6 +3766,25 @@
         "src/main/engine/antigravity/antigravitySubagentLifecycle.ts",
         "src/main/engine/antigravity/antigravityTranscriptWatch.ts"
       ]
+    },
+    "723": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.deferredUnread.test.ts",
+        "src/main/xagent/XAgentService.test.ts"
+      ],
+      "owner": [
+        "src/main/xagent/ReturnScheduler.ts",
+        "src/main/xagent/ports.ts",
+        "src/main/xagent/sessionPortImpl.ts",
+        "src/main/engine/session/domainEventPort.ts",
+        "src/main/engine/session/sessionPromptCoordinator.ts",
+        "src/main/engine/session/sessionQueueCoordinator.ts",
+        "src/main/app/domainEventBus.ts",
+        "src/main/app/DesktopShellSubscriber.ts",
+        "src/shared/xagent.ts",
+        "src/shared/xagentReturnPolicy.ts"
+      ]
     }
   }
 }

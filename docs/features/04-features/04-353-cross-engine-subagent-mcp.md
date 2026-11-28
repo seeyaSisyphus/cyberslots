@@ -483,6 +483,67 @@
 
 ---
 
+## 20. 2026-11-28 收口：自动回传卡停根治与单轮回传配额（契约 723）
+
+用户先问「查这个对话，子代理完成后为何没继续」（附截图），随后下令「全部修复」，再连派两轮只读审核子代理做对抗性复审（Round 1→5 逐项闭环）。
+
+**判据：三处功能设计遗漏（非纯代码 bug）** —— ① **「用户回合」复位钩子只规划了主入口一条**：`xagent.onParentUserTurn` 只接 `preparePrompt`（桌面直发）、`steer`、`setGoal`，而忙碌态经 outbox 排队、由 `dispatchQueuedItem()` 自动出队的用户消息走的是 `SessionManager.prompt` 直连（绕过 `SessionDispatchAppService`），`outboxSteer` / `steerRemoteQueued` 的成功分支也各自独立 —— 同一份用户回合的多条投放入口只规划了一条复位。② **回传派发没有「送达」这一档**：`XAgentSessionPort.prompt` 只有「整回合跑完才 resolve」一种口径，`ReturnScheduler` 只能把 `returnedToParent = true` 与 `inAutoDispatch` 释放压到回合结束（本次 Turn 4 跑 18 分 8 秒，期间任何新回合复位都被静默吞掉）。③ **单轮上限是布尔锁、触顶无出口**：`evaluateReturnPolicy` 只认 `alreadyAutoReturnedThisRound`，把「防死循环」实现成「一轮只能自动回传一次」，用户要的「审核 → 修复 → 再审核」loop 从第 2 轮起必然被拦且双端无手动出口。
+
+### 20.1 现场时间线（`main-2026-11-27.jsonl`）
+
+| 时刻 | 事件 | 说明 |
+|---|---|---|
+| `07:18:37` | Turn 4 由 Auto-Return 派发 | `inAutoDispatch` 置位（旧版要到回合结束才释放） |
+| `07:35:36` | outbox 排队用户消息 | 用户在 Turn 4 运行中经 `session.enqueue` 排队 |
+| `07:36:45` | Turn 4 结束 / 队列项自动出队派发 Turn 5 | 出队走 `SessionManager.prompt` 直连，**不复位配额** |
+| `07:37:35` | `task.spawned`（`xa_820a3559bea7`） | 父会话派新子代理复审 |
+| `07:50:55` | `child.settled` | 子代理正常终结，结论完整落盘 |
+| `07:50:58` / `08:35:25` / `08:36:24` | **`return.skipped`（`already_returned_this_round`）** | 三次都被 Turn 4 遗留的锁拦死 |
+
+### 20.2 用户回合派发点同源复位（契约 723）
+
+- 领域事件链：`src/main/engine/session/domainEventPort.ts` 新增 `onUserTurnDispatched` / `emitUserTurnDispatched` → `src/main/app/domainEventBus.ts` 转 `session.userTurnDispatched` → `src/main/app/DesktopShellSubscriber.ts` 调 `port.onParentUserTurn` → `src/main/index.ts` 接 `xagent.onParentUserTurn`。
+- 只在该回合**真实送达引擎**时触发：
+  - `sessionPromptCoordinator.markDispatched`（`origin === 'user'`）—— 天然覆盖 outbox 自动出队的用户项与空闲态 `outboxSteer` 回落（它们最终都走 `prompt(..., 'user')`）；
+  - `sessionQueueCoordinator.onUserSteerAccepted` —— 忙碌态 `outboxSteer` / `steerRemoteQueued` 被引擎接受，且队列项 `source` 非 `cron` / `auto`；
+  - `setGoal` 的 `markDispatched`（`skipAccountRecoveryWait === true` 的账号切号重放不触发）；
+  - 原生 `continueTurn` 成功（同时仍保留 `onUserPromptDispatched` 供 queue coordinator 用）。
+- `cron` / `auto` 出队项一律**不**复位（避免后台定时任务把用户配额刷回去）。
+
+### 20.3 `ack: 'dispatch'` 派发语义与 post-ack 回滚退避
+
+- `src/main/xagent/ports.ts` / `sessionPortImpl.ts`：`XAgentSessionPort.prompt` 增加 `ack?: 'dispatch'` 与 `onPostAckError?: ({ reason, turnStarted }) => void`，透传到 `SessionManager.prompt`。
+- `ReturnScheduler.executeDispatch` 自动与手动回传**一律**传 `'dispatch'`：送达即 `store.update(returnedToParent: true)`、写 `return.dispatched`、清 `autoRetryCounts`（手动成功再清 `autoReturnCounts`）、立刻 `inAutoDispatch.delete`。
+- 开回合前失败（`turnStarted === false`）走 `handlePostAckDispatchFailure`：回滚 `returnedToParent`、按派发前快照**对称**恢复 `autoRetryCounts` / `autoReturnCounts`（防 auto 永远 attempt=1 死循环、防 manual 失败意外解开触顶锁），再按 `debounce × 2^(n-1)`（默认 3s→6s→12s、`MAX_AUTO_RETURN_RETRIES = 3`）重试；第 4 次失败记 `return.dispatch_exhausted` 并 `emitAskReturnReady`。
+- 竞态守卫：`roundGen` 改全局单调非零 `nextRoundGen`（`clearParent` 后不再有第 0 轮碰撞），迟到回调先判 `isParentAlive` 再比代次；`sessionUsageRuntimeCoordinator.scheduleDeferredRealize` 把 `isDispatching` 纳入「引擎仍忙」，堵住 ack 已返回、`turn.started` 未到的空窗；`sessionPromptCoordinator` 对 pre-turn 合成 `error` / `turn.ended` 用 `turnId: 0` 哨兵（`sessionEventRouter` 侧 `skipTurnInvariants`，已开回合补偿 `turnIdBase`），并识别 `reopenTurnForRetry`（Pi / OMP 先 `turn.ended('error')` 再 `throw`）不重复补发、不提前 `settleCommand`；用户关闭会话（`closingSessions` / `closedByUser` 且非 handover）期间跳过合成报错与 `onPostAckError`。
+
+### 20.4 单轮计数熔断与触顶降级 `ask`
+
+- `src/shared/xagent.ts` 新增 `XAGENT_MAX_AUTO_RETURNS_PER_ROUND = 10`；`evaluateReturnPolicy` 改 `autoReturnCountThisRound >= maxAutoReturnsPerRound` 判定（`alreadyAutoReturnedThisRound` 保留为兼容入参），触顶仍回报 `already_returned_this_round` 以便日志口径不变。
+- `ReturnScheduler`：`notifyParentUserTurn` 复位计数并刷新一代 `roundGen`；`evaluateAndDispatch` 触顶与重试耗尽时 `emitAskReturnReady(pending)` 让双端出手动「回传结果」；`dispatchPending` 手动成功清零配额；`countPendingManualReturns` 对 `off` 恒 0、`always` 只在降级态（`askPromptActive`）计数，手动失败 / 重试耗尽分支重查全量 `listPendingTasks` 并守 `mode !== 'off'`。
+
+### 20.5 双端 ask / 降级横幅权威化
+
+- 主进程：`src/main/remote/xagentRpc.ts` 的 `xagent.tasks` 附 `askPendingCount`（`countPendingAskReturns`），旧桌面缺省时移动端回退 `filterPendingAskReturnTasks`。
+- 桌面 `src/renderer/src/store/xagentStore.ts`：`parentSignals.askReturnPending` 成为 ask 判定权威（`hydrateXAgentAskReturn` 不再「`mode === 'ask'` 就无条件水合」；模式切回非 `off` 时补一次 `refreshParentSignals()` 对账；水合在途收到含未回传终态的 `onXAgentTasksChanged` 时不许被旧快照抹掉，`hydrateSeq` 仍保证 `clearAskReturn` 之后旧回包失效）。
+- 移动端 `mobile/src/store/remoteRuntimePush.ts` + `xagentRemoteActions.ts`：`askCleared` 纪元 + `session.runtime` 拉取必须带 `expectedPushGen >= clearedGen` 且 `cursorAdvanced !== false`（本地乐观克隆 `{ ...cur }` 与同序 Swarm 刷新不再误清消隐态，真实 `1→0→1` 断线重连仍会复位）；`notifyRuntimeSnapshotListeners` 改微任务延后 —— 等调用方写完 `runtimeBySession` 再通知，防跨 store 撕裂读。
+
+### 20.6 关键文件
+
+- 共享层：`src/shared/xagent.ts`、`src/shared/xagentReturnPolicy.ts`
+- XAgent 调度：`src/main/xagent/ports.ts`、`sessionPortImpl.ts`、`ReturnScheduler.ts`、`XAgentService.ts`
+- 会话派发：`src/main/engine/session/domainEventPort.ts`、`sessionPromptCoordinator.ts`、`sessionQueueCoordinator.ts`、`sessionUsageRuntimeCoordinator.ts`、`sessionCoordinatorAssembly.ts`、`sessionEventRouter.ts`、`sessionLifecycleOpsCoordinator.ts`、`turnOrdering.ts`、`src/main/engine/SessionManager.ts`
+- 事件桥：`src/main/app/domainEventBus.ts`、`DesktopShellSubscriber.ts`、`sessionDispatch.ts`、`src/main/index.ts`
+- 远程与双端：`src/main/remote/xagentRpc.ts`、`RemoteProjectionSubscriber.ts`、`src/renderer/src/store/xagentStore.ts`、`mobile/src/store/remoteRuntimePush.ts`、`mobile/src/store/xagentRemoteActions.ts`、`mobile/src/hooks/useMobileXAgentComposerPresence.ts`
+- 回归：`src/shared/xagentReturnPolicy.test.ts`、`src/main/xagent/XAgentService.test.ts`、`src/main/app/domainEventBus.test.ts`、`src/main/app/appServices.test.ts`、`src/main/engine/SessionManager.deferredUnread.test.ts`、`src/main/remote/xagentRpc.test.ts`、`src/renderer/src/components/BackgroundRail.xagent.test.tsx`、`mobile/src/store/xagentRemoteActions.test.tsx`、`mobile/src/store/remoteRuntimePush.ordering.test.ts`
+
+### 20.7 验证与待实测
+
+- 收尾复核 `npx vitest run` **9 文件 / 139 例全绿**（`xagentReturnPolicy`、`XAgentService`、`domainEventBus`、`SessionManager.deferredUnread`、`xagentRpc`、`appServices`、`BackgroundRail.xagent`、`xagentRemoteActions`、`remoteRuntimePush.ordering`）；开发回合最后一笔改动后另跑过 19 文件 / 236 例、`npm run typecheck` 四段 exit 0、`oxlint` 33 文件 0/0、`node .agents/skills/xagent-diagnostics/scan.mjs --selftest` 通过。按契约 417 **未跑全量**。
+- **待用户实测**：① `always` 模式父回合运行时排队发消息并再派子代理，子代理结束后应自动回传唤醒父会话，日志无 `already_returned_this_round`；② 同一回合内连跑 2–3 轮「派审核 → 修复 → 再派」，`return.dispatched` 应在派发瞬间落盘；③ 触顶 / 重试耗尽后双端 Rail 出手动「回传结果」，新用户消息复位配额并消隐；④ 自动回传刚派发、尚未开回合时关闭父会话，不应弹伪错误通知、不留假未读。
+
+---
+
 ## 相关
 
 - §4.156 跨引擎子代理/后台派发回执正名与后台活跃生命周期契约（任务卡语义、后台活跃态）
@@ -493,6 +554,7 @@
 - `docs/agents/engine.md` 契约 580（跨引擎子代理内联任务卡全生命周期与宿主独立取消）
 - `docs/agents/engine.md` 契约 641（结论回传零截断与 `agent_wait` 投递结算）
 - `docs/agents/session.md` 契约 714（活跃度观测 / 取消正文抢救 / 取消投递结算）
+- `docs/agents/session.md` 契约 723（用户回合派发点同源复位与自动回传配额）
 - `docs/agents/ui.md` 契约 697（用户提问气泡下标记行单行不折行）
 
 > [← 返回总览](../index.md)

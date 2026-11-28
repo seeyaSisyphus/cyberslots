@@ -28,7 +28,7 @@
 | BP-ENG-016 | 后台自动任务用 force 查询绕过粘性暂停，周期性弹 OAuth 并重复触发同周期动作 | 1 | engine | 后台路径只走非 force 查询；鉴权失效回报粘性暂停；同资源串行队列去重 | ✅ 单测锚点 | 2026-11-15 |
 | BP-ENG-017 | 取消终态通知未识别，后台账本永挂、等待队列不自动发出 | 1 | engine | 终态回执枚举 finished / was canceled 全变体并与发送者同源校验；取消态不期待接续回合 | ⚠️ 观察中 | 2026-11-15 |
 | BP-ENG-020 | 重叠回合共享单槽回合态/账本，续跑被吞且正文与用量串账 | 2 | engine | 回合态与用量按 localTurn/engineTurnId 分槽（K2 `spontaneousTurns` / K3 `turnSlots`）；settled 槽不再认领；后到样本进 background 池 | ✅ 单测锚点 | 2026-11-18 |
-| BP-ENG-021 | 同代迟到回执被自己的退役门控吞掉或反被形态巡检误报（`turnId` 哨兵 / 契约 504 迟到确认） | 4 | engine | 非中止收尾的迟到确认必须放行（`turnId: 0` 哨兵由后续 `turn.started` 回填）；形态巡检与不变量同口径豁免中止回合后的同代迟到回显 | ✅ 单测锚点 | 2026-11-25 |
+| BP-ENG-021 | 同代迟到回执被自己的退役门控吞掉或反被形态巡检误报（`turnId` 哨兵 / 契约 504 迟到确认） | 5 | engine | 非中止收尾的迟到确认必须放行（`turnId: 0` 哨兵由后续 `turn.started` 回填）；合成回执禁用已退役 `turnId`，形态巡检与不变量同口径豁免 | ✅ 单测锚点 | 2026-11-28 |
 | BP-ENG-022 | 确认/回显路径先消费后登记，因果绑定永久失效且平回滚制造幽灵条目 | 3 | engine | 先预登记/绑号再消费（先 `onSteerConfirmed` 再 `flush`）；派生条件（`outbox` 项）不早删，失败路径配平回滚 | ✅ 单测锚点 | 2026-11-25 |
 | BP-RACE-002 | 墙钟/负载敏感断言在满载或插桩下随机假红，CI 红得没有信息量 | 7 | race | 假时钟/固定时间戳 + 墙钟断言取区间 + 显式 ≥60s 预算与有界轮询 | ✅ 单测锚点 | 2026-11-10 |
 | BP-BROWSER-006 | 截断 JSON/正文进 URLSearchParams 编码或缺右引号绕过行内脱敏 | 1 | browser | 先全量脱敏再裁尾；`{`/`[` 或无 `=` 禁转 URLSearchParams；行内正则兜底未闭合尾部引号 | ✅ 单测锚点 | 2026-11-17 |
@@ -80,6 +80,7 @@
 | BP-REMOTE-004 | 多设备推流的状态去重串/健康戳/档位写回流级共享字段，第 2 台设备状态被吞、慢设备被拉回高码率 | 2 | remote | 一切按订阅粒度分账（每 sub 独立去重串/健康戳/ack 窗口）；流级档位取最保守 `Math.max`，停流清零 | ✅ 单测锚点（`screencastHub.test.ts`） | 2026-11-27 |
 | BP-REMOTE-005 | 推流暂停态清理晚于帧差早退 + 单拍失败即翻公共状态，恢复后卡遮罩/周期闪烁 | 2 | remote | 状态清理/恢复先于任何早退判等；失败连续 2 拍才翻 paused（锁屏立即）；基线样本只在真发帧时刷新 | ✅ 单测锚点（`ComputerService.test.ts` / `screenDiff.test.ts`） | 2026-11-27 |
 | BP-ENG-033 | 子代理通知按裸 `childId` 去重 + 回合窗口跨过后一轮，多轮回报只首轮生效 | 3 | engine | 去重键带轮次（协议头时间戳+正文摘要 / `swarm:seq`），复醒递增 wave 换账本键，终结 `PLANNER` 后通知一律截断 | ✅ 单测锚点（`antigravitySubagentController` / `antigravityTranscriptWatch`） | 2026-11-28 |
+| BP-REMOTE-006 | ask/降级横幅消隐态只在渲染层，切回/重进/乐观克隆按旧任务表重算即复活或丢标 | 4 | remote | 主进程给权威 `askPendingCount` / `askReturnPending`，消隐用客户端纪元；拉取带 `expectedPushGen` + `cursorAdvanced`，落地通知微任务延后 | ✅ 契约 723 + 单测锚点（`xagentRemoteActions` / `BackgroundRail.xagent`） | 2026-11-28 |
 
 ## 归档
 
