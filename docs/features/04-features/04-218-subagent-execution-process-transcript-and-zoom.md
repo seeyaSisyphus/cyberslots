@@ -142,7 +142,7 @@
    - ③ 相邻同类文本合并为单条气泡；
    - ④ 工具调用精准打断正文续写；
    - ⑤ `closed: false` 保持全展开，`closed: true` 精准折叠出 `Worked for` 摘要行；
-   - ⑥ 超长文本按**显示层**口径处理（数据层不截断；显示层收缩改由尾部窗口与超长正文折叠承担，见 §9.3）。
+   - ⑥ 超长文本按**显示层**口径处理（数据层不截断；显示层收缩只由尾部窗口与端内 `max-h-60` 内滚承担 —— 正文不再按字符阈值折叠，见 §9.3 / §28）。
 2. **移动端组件状态机测试（`mobile/src/components/TurnParts.taskCard.test.tsx`）**：
    在 JSDOM 真实渲染环境中验证 6 项交互断言，全部通过（6/6 PASS）：
    - 折叠态仅有标题与进度行，过程流与摘要绝不泄漏；
@@ -264,8 +264,8 @@
 ### 9.3 显示层收缩（双端同一真源，数字不许写第二遍）
 
 - `SUBAGENT_TRANSCRIPT_WINDOW = 120`（**尾部窗口**）：默认只把最后 120 条挂进 DOM，顶部一行「显示更早的 N 条」逐次往前放回，反复点到底可全部可达（**窗口只决定「此刻挂进 DOM 的是哪些」，数据一条不丢**）；窗口状态存**起点**而不是「已多放的条数」—— 子代理还在跑时新条目不断追加，存条数会让窗口整体右移、刚放出来的历史又被推回去。已结束子代理整段折成一条 `Worked for` 后，**内层同样窗口化**（否则展开那一下仍是一次性挂载上千条过程行）。
-- `SUBAGENT_LONG_BODY_CHARS = 4000` + `isLongSubagentBody`（**超长正文折叠**）：超阈值正文默认收起、点开才把 markdown 挂进 DOM；**流式跨过阈值时不从眼前收起**（已平铺的实例保持展开 —— 用户正在读的正文变成一行按钮是更坏的失败），只有用户显式点「折叠」才解除；短起手的实例跨过阈值不会被收起。
-- 接线：桌面 `src/renderer/src/components/SubagentTranscript.tsx`（`TailWindowed` / `useLongBodyFold`）与手机 `mobile/src/components/TailWindow.tsx`（`useTailWindow` / `ShowEarlierButton`）+ `mobile/src/components/TurnParts.tsx`（`LongBodyMd`）共用同一份常量与判定函数；端内只允许留**同值别名**（`X = SUBAGENT_TRANSCRIPT_WINDOW;`）。
+- **长正文不再做字符阈值折叠（2026-11-28 双端整体移除，见 §28）**：`SUBAGENT_LONG_BODY_CHARS` / `isLongSubagentBody` 与两端的段级折叠件（桌面 `LongBodyToggle` / `LongBodyText`、手机 `LongBodyMd`、共享 `useLongBodyFold`）已删除 —— 过程流正文与结果摘要一律**直接全文渲染**，高度只由端内 `max-h-60 overflow-auto` 内滚承载；与主对话「长回答不折叠」同口径（进子代理就是来读正文，过程折叠只留 `Worked for`）。
+- 接线：桌面 `src/renderer/src/components/SubagentTranscript.tsx`（`TailWindowed`）与手机 `mobile/src/components/TailWindow.tsx`（`useTailWindow` / `ShowEarlierButton`）共用同一份尾部窗口常量；端内只允许留**同值别名**（`X = SUBAGENT_TRANSCRIPT_WINDOW;`）。
 - 守卫：`engineParity` 新增 `deny.local-transcript-window`（拦「名字 = 数字字面量」的二次定义，别名合法）+ **G3 接线核对**（这些标识符必须真的从 `@shared/subagentTranscript` import 进来 —— 同值的另一份实现值对得上、口径却会分叉）。
 
 ### 9.4 大正文按需下发（`*Deferred` + `messageBody`，2026-09-26）
@@ -285,7 +285,7 @@
 
 ### 9.6 验证
 
-- 定向 8 套件 **152 例全绿**：`src/shared/subagentTranscript.test.ts` 12（含「不计大小全文产出：>200KB 任务书一字不丢」与「恰为旧上限 / 超一字符」两条**字面量**反向锚点）、`src/main/engine/subagentStream.test.ts` 29、`src/renderer/src/components/SubagentTranscript.window.test.tsx` 18（窗口三态 + 超长正文折叠与「跨过阈值不从眼前收起」）、`MessageItem.taskSummary.test.tsx` 10、`src/main/remote/rpcHandler.messageBody.test.ts` 7、手机 `SubagentTranscript.test.tsx` 16、`TurnParts.taskCard.test.tsx` 53、`TurnParts.deferredBody.test.tsx` 7。
+- 定向 8 套件 **152 例全绿**：`src/shared/subagentTranscript.test.ts` 12（含「不计大小全文产出：>200KB 任务书一字不丢」与「恰为旧上限 / 超一字符」两条**字面量**反向锚点）、`src/main/engine/subagentStream.test.ts` 29、`src/renderer/src/components/SubagentTranscript.window.test.tsx` 18（窗口三态 + 超长正文折叠与「跨过阈值不从眼前收起」—— 该折叠用例 2026-11-28 改为「全文直出、无折叠钮」，见 §28）、`MessageItem.taskSummary.test.tsx` 10、`src/main/remote/rpcHandler.messageBody.test.ts` 7、手机 `SubagentTranscript.test.tsx` 16、`TurnParts.taskCard.test.tsx` 53、`TurnParts.deferredBody.test.tsx` 7。
 - `npm run typecheck` 三配置（node / web / mobile，含 hooks-guard / check-reuse / ui-guard）零错误。
 - **如实说明**：`scripts/smoke-subagent-transcript.mjs` 的 ⑦ 块仍在断言已删除的 8KB 上限（本轮实测 **19 ok / 3 FAIL**），属脚本未随去截断更新 —— 「旧刀口复活即红」的职责现由 `engineParity` 的 `deny.local-transcript-caps` 与 vitest 的字面量反向锚点承担。**真机长会话滚动与首屏体感未实测**（待用户实测）。
 
@@ -413,7 +413,7 @@ function MarkdownBody({ text }: { text: string }): JSX.Element {
 ### 12.3 研发与设计规范沉淀
 
 在根目录 `AGENTS.md` 沉淀第 305 条强制契约：
-- **桌面端子代理卡过程流正文左侧对齐与留白呼吸契约（强制）**：子代理卡过程流（`SubagentTranscriptBody`）中，工具行（`RowIconSlot` 14px + `gap-2` 8px = 22px）、思考行（`ThinkingBlock`）、分段块（`SubagentSection bare` 22px）与长正文折叠按钮的文本起始列均恒定在 22px 纵轴；过程流直接回复正文（`MarkdownBody` / `LongBodyText`）必须显式挂载 `pl-[22px]`，使正文首字与工具调用文本起始列绝对贯通对齐，左侧留出与工具图标槽同宽的视觉留白（加上外层 `px-3` 共形成 34px 呼吸缓冲带），严禁正文在 0px 裸露排版导致向左突出及紧贴卡片左边框产生逼仄感。
+- **桌面端子代理卡过程流正文左侧对齐与留白呼吸契约（强制）**：子代理卡过程流（`SubagentTranscriptBody`）中，工具行（`RowIconSlot` 14px + `gap-2` 8px = 22px）、思考行（`ThinkingBlock`）、分段块（`SubagentSection bare` 的 `ml-[6px] border-l-2 pl-3.5` = 22px）的文本起始列恒定在 22px 纵轴，**缩进只由各自内部图标槽 / 左缘强调条承担**；过程流直接回复正文（`MarkdownBody`）与该行**同轴 0 起排**（2026-10-07 用户截图裁决取代 2026-09-28 的 `pl-[22px]` 口径，见契约 305），正文不再有「展开长正文」折叠钮（2026-11-28 移除，见 §28），严禁把正文或折叠行按钮挂 `pl-[22px]` 一类外边距缩进。
 
 ### 12.4 验证
 
@@ -976,6 +976,7 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 - `SubagentTranscriptBody` 的 `after` 槽改为 `mt-2 border-t border-line/60 pt-2.5` 外壳 + `<SubagentResultSummary bare>`：分隔线铺满内容区、标题与正文左缘回到 `StreamPane` 的 `px-4` 轴；`TurnParts` 旧卡无转录分支外层本就有 `px-3 py-2.5` + `border-t`，同样改走 `bare` 消除双层缩进与嵌套底盒；限高滚动区补 `.scroll-quiet`（触屏无 hover，全局滚动条会常驻）。
 - `briefOnly` 分支（卡面文本即任务书）同改 `LongBodyMd` + `bodyClassName`，折叠钮与上方 `Worked for` 同轴。
 - **桌面端逐处核查，无需改 DOM**：卡内 / 大窗 / `TaskCard` 的 `briefOnly` 与无转录分支都已走 `bare`，`SubagentSection` 走 `collapsible` 档（标签与折叠钮在外层、只有正文进强调条），本就符合契约 11；本轮只补 `statsPresent` 透传。
+- **后续演进（2026-11-28，见 §28）**：本节所述的段级折叠件（手机 `LongBodyMd` / 正文折叠钮、桌面 `collapsible` 档）已整体删除 —— 段级只剩「标签 + 正文」两件，正文一律直接全文渲染；`bare` 档、左缘强调条（`ml-[6px] border-l-2 border-accent/40 pl-3.5`）与 `after` 槽分隔线口径不变。
 
 ### 27.4 真实数据回测（用生产函数跑本机消息库）
 
@@ -988,5 +989,29 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 - 新增锚点：`src/shared/subagentTranscript.test.ts` 八条（kimi completed 信封 / 非 completed 保留 / handback+harness 归一 / 尾注顺序互换 / 省略号截断 / 多气泡 + 可见占比闸 / omp echo / 错误包装与尾部新增句）+ `statsPresent` 透传一条；`mobile/src/components/TurnParts.taskCard.test.tsx`（收起钮不在强调条内、旧卡 `bare` 无双层 `px-3` 与 `border-t`、Kimi 卡内去重与 `<usage>` 分流）、`MessageItem.taskSummary.test.tsx`（桌面卡内 + 大窗）、`test/transcriptCrossEnd.parity.test.tsx`（双端同源隐藏 / 非 completed 双端保留）。
 - `npm run typecheck` 四配置（node / web / mobile / tests）0 错误，链上 `hooks-guard` / `airspace-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` / `agents-md check` / `check-deps` / `contract-verify` 等守卫全过；改动文件 `oxlint` 0 error（`mobile/src/components/SubagentTranscript.tsx` 既有的 1 条 unused `Md` warning 未动）。
 - 按契约 417 **未跑全量**。**待用户实测**：① 手机端打开截图那张 kimi 子代理抽屉 → 底部不再出现「结果摘要」；有独立摘要的卡 → 分隔线通宽、「结果摘要」标题与 `Worked for` 左缘对齐、收起态折叠钮外侧无竖条、点开后正文才带强调条；② 桌面端同一张卡卡内与 `⤢` 大窗同样不再重复，桌面版式不变。
+
+## 28. 「展开长正文」折叠退场：双端子代理正文一律直接全文渲染（2026-11-28，显示层收缩一致性收口，契约 11 / 225 收口）
+
+### 28.1 用户诉求与判据
+
+用户附手机端子代理抽屉截图（上千字结论被折成一行「展开长正文（N 字）」，收起态下方只剩一片空白）提「**子代理这里，展开长正文可以去掉吧？本来进来就是要看内容，下面也没有其他东西都空白着，不需要展开折叠正文，过程有 worked for 折叠就够了，是吧**」，确认后裁定「**双端改**」。
+
+- **判据：显示层收缩多规划了一层（功能设计一致性收口，非纯代码 bug）** —— `SUBAGENT_LONG_BODY_CHARS = 4000` 的折叠是 §9.1 数据层去截断后补的护栏（防单条超大正文拖慢 markdown 解析）。但**同类正文在主对话从不折叠**：AI 回答恒全文平铺，代码注释与用例都写明「主对话正文是用户要连读的回答，不因为长就加一次点击」。子代理面却折两道：过程折进 `Worked for`、正文再折一个按钮 —— 进卡 / 进抽屉的唯一目的就是读结论，收起态底部只剩空白，多花一次点击；4000 字对常见评审 / 分析报告（一两万字很常见）偏低。更重要的是收缩已有三条腿：`SUBAGENT_TRANSCRIPT_WINDOW` 尾部窗口（DOM 规模）、`Worked for`（过程折叠）、端内 `max-h-60 overflow-auto`（结论段限高内滚）；手机首屏字节另由 `REMOTE_BODY_INLINE_MAX` + `*Deferred` 按需取回解决（§9.4）。故这一层属「同一件事多规划了一道」，且与主对话口径不一致。
+
+### 28.2 改法（双端同源退场）
+
+- **共享层** —— `src/shared/subagentTranscript.ts` 删 `SUBAGENT_LONG_BODY_CHARS` 与 `isLongSubagentBody`（尾部窗口常量、摘要去重与数据层去截断口径一字不动）；`src/shared-ui/components/SubagentResultSectionView.tsx` 删段级 `collapsible` / `labels` / `useLongBodyFold`，外壳收为「标签 + 注入正文」，正文直接全文渲染（高度由端内 `max-h-60 overflow-auto` 承载）；删除无消费方的 `src/shared-ui/hooks/useLongBodyFold.ts`。
+- **桌面** —— `src/renderer/src/components/stream/TranscriptItem.tsx` 删 `LongBodyToggle` / `LongBodyText`，正文段直接走 `MarkdownBody`（`md-body max-w-none text-[13px]`，0 起排见契约 305）；`src/renderer/src/components/SubagentTranscript.tsx` 删 `TRANSCRIPT_LONG_BODY_CHARS` 别名，`SubagentSection` 只注入 `MdRender`（`.md-body.max-h-60` + 左缘强调条）。
+- **手机** —— 删 `mobile/src/components/LongBodyMd.tsx`；`mobile/src/components/SubagentTranscript.tsx` 过程流去掉 `foldLongBody: true`，`SubagentResultSummary` 用 `Md` 在 `max-h-60 overflow-auto scroll-quiet` + 左缘强调条内全文渲染；`streamContext.ts` / `StreamItems.tsx` / `MessageBubble.tsx` 清掉 `foldLongBody` 透传链；`TurnParts.tsx` 撤 `LongBodyMd` 导入 / 导出，旧卡「任务」段统一复用 `SubagentResultSummary`。
+- **i18n** —— 双端删 `subagentLongBody` / `subagentLongBodyCollapse`（`src/renderer/src/i18n/domains/misc.ts`、`mobile/src/i18n/{types,zh,en}.ts`）。
+- **保持不变** —— 任务书用户气泡自身的 CSS 限高 + 底部渐隐 + 「展开 / 收起」（约 10 行，`stream/leaves/UserBubble.tsx`）；过程 `Worked for` 折叠；尾部窗口与「显示更早的 N 条」；结果摘要段与过程流之间的单条分隔线、`bare` 档、左缘强调条口径。
+- **守卫** —— `test/engineParity.guard.ts` 的 `deny.local-transcript-window` 仍把「端内再写一遍 `*_LONG_BODY_CHARS = 4000`」拦在门外（历史阈值名保留在禁写表），接线核对 `RENDER_WINDOW_CONSUMERS` 收窄为唯一真源 `SUBAGENT_TRANSCRIPT_WINDOW`。
+
+### 28.3 验证
+
+- 开发回合收尾：`npm run typecheck`（node / web / mobile / tests 四段，含全链静态守卫）与 `npm run lint`（违规 123 ≤ 基线 131）通过；定向 `npx vitest run` **19 文件 / 279 例全绿**（`SubagentResultSectionView`、桌面 `SubagentTranscript` window / layout / liveWindow / toolSummary / airspace / workedRow、`MessageItem.taskSummary`、`WorkflowCard.execModal`、手机 `SubagentTranscript` / `TurnParts.taskCard` / `TurnParts.deferredBody` / `TurnParts.taskProgress`、`test/transcriptCrossEnd.parity`、`test/engineParity`、`test/streamKernel.imports`、`i18nParity` / `i18nEnglishPurity` / `packGate.smoke`）。
+- 文档回合在当前 HEAD 复跑核心六套件（`SubagentResultSectionView` / 桌面 `SubagentTranscript.window` / `SubagentTranscript.layout` / 手机 `SubagentTranscript` / `transcriptCrossEnd.parity` / `engineParity`）**6 文件 / 97 例全绿**，确认折叠件已彻底退场。
+- **新增 / 改写的回归锚点** —— 桌面 `SubagentTranscript.window.test.tsx`：「长正文直接逐字全文进 DOM，不再出现「展开长正文」折叠钮」「流式增长到超长正文时持续保持全文可见」「长任务书 → 用户气泡：纯文本 + CSS 限高，全文在 DOM」「长结果摘要直接全文渲染」；`SubagentTranscript.layout.test.tsx`：「长文本直接渲染时同样不挂 `pl-*`」；手机 `SubagentTranscript.test.tsx`：「过程流长正文直接全文渲染」「长结果摘要直接全文渲染」「主对话气泡长回答照旧全文平铺」；`src/shared-ui/components/SubagentResultSectionView.test.tsx`：「长正文同样直接逐字全文呈现，不折成按钮」；`test/transcriptCrossEnd.parity.test.tsx`：「长正文双端直接全文平铺，不再默认折叠（双端同构）」；`TurnParts.deferredBody.test.tsx`：长正文按需取回后直接渲染，不再需要再点一次展开钮。
+- 按契约 417 **未跑全量**。**待用户实测**：双端打开含超 4000 字结论的子代理卡 / `⤢` 大窗 / 手机抽屉 → 正文与结果摘要直接全文显示（内滚），无「展开长正文（N 字）」按钮；任务书气泡限高「展开」与过程 `Worked for` 折叠保持不变。
 
 > [← 返回功能索引](../index.md)
