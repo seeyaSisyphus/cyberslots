@@ -44,7 +44,7 @@
 
 ## 五、双端 rail 与隐藏交互
 
-- **桌面（`src/renderer/src/components/BackgroundRail.tsx`）**：TopRails 顺序 `WorkflowRail → BackgroundRail → TowerRail`。默认折叠一行：活跃数 + 当前任务标题 + 耗时 + 事件数；展开列出全部任务，有 `link.messageId` 的点击定位正文（同时查 `data-msg-id` 与 `data-message-ids`，工具组内非首条也能命中），无锚点的就地展开详情（`progressText / lastEvent / exitCode`）。右侧 `EyeOff` 点击隐藏：隐藏记忆按结构签名比对，**进度更新不重现，新任务/状态跃迁才重现**；终态任务退场不改变签名。
+- **桌面（`src/renderer/src/components/BackgroundRail.tsx`）**：TopRails 顺序 `WorkflowRail → BackgroundRail → TowerRail`。默认折叠一行：活跃数 + 当前任务标题 + 耗时 + 事件数；**展开后主行只留 `后台任务 (N)` 与行内动作（`回传结果 (N)`）**，单任务标题与单条事件数 / 耗时只在下方列表呈现（§十七，契约 718）；展开列出全部任务，有 `link.messageId` 的点击定位正文（同时查 `data-msg-id` 与 `data-message-ids`，工具组内非首条也能命中），无锚点的就地展开详情（`progressText / lastEvent / exitCode`）。右侧 `EyeOff` 点击隐藏：隐藏记忆按结构签名比对，**进度更新不重现，新任务/状态跃迁才重现**；终态任务退场不改变签名。
 - **原生优先 + 派生兜底**：`snapshot` 存在且 `structuralRevision > 0` → 原生台账是权威，可见列表为空就是「没有任务」，**绝不回落消息派生**（否则已 lost/已终态任务会被正文里 `content.background:true` 的卡重新派生为 running，rail 永远转圈）；未上报过台账的引擎（claude/codex/opencode）才用 `deriveBackgroundTasks` 从消息派生（Monitor、后台 Bash、异步子代理；Workflow / Tower 与 `bgWait` 等待卡排除）。kimi / dsh 已在 §十五 接入任务级台账（与 omp 同源），台账存在时一律以台账为准。
 - **移动端（`mobile/src/components/BackgroundRailPill.tsx`）**：位于 `WorkflowRailPill` 之后。沿用 `SwipeRail` 左滑隐藏 + 带「撤销」Toast（210ms 离场动画；撤销会清掉离场定时器，避免「撤销后仍隐藏」）；点按在输入框上方原地手风琴折叠展开（`.collapsible`，契约 49/80），消灭全屏模态遮罩与底部抽屉对输入框和正文的视口破坏；任务行第一行微胶囊化类别并展示标题与耗时，第二行外露 `progressText` 实时进度 —— **唯独 `kind === 'subagent'` 的行不渲染第二行**（子代理的思考态 / 正在调用的工具属实时执行过程，正文子代理任务卡与过程流已完整承载，行条复读只会重复信息并让输入框上方持续跳字；数据层 `progressText` 照旧上行，桌面 `BackgroundRail` 详情继续消费），点击有正文锚点的任务平滑定位并收起折叠面板。`tasks === undefined` = 无台账引擎 → 回落消息派生；`[]` = 权威「没有任务」，不回落。滚动区挂 `max-h-48 overflow-y-auto overscroll-contain no-scrollbar`：按契约 49 归零滚动条槽位，任务数超过限高触发内滚时不再以 4px 槽位把展开项「N 事件 / 耗时」整体左推（与主行指标右缘同一条垂线）；限高内滚与 `overscroll-contain` 防穿透不变。
 - **重现语义**：桌面与手机同口径 —— 签名只计活跃任务的 `key:kind:status`；进度/耗时变化不重现，任务新增/状态跃迁重现；终态退场不算变化。
@@ -225,3 +225,21 @@
 **待用户实测**：桌面与手机各派一个子代理，展开后台任务 rail 的 subagent 行 → 行内只有任务信息与正文定位，没有停止按钮；需要中止时点正文内联任务卡的停止按钮或进过程抽屉。
 
 **行为口诀**：**「行条报态势，正文做动作；一个动作只留一个入口」**。
+
+## 十七、后台任务 rail 展开态主行不复读单条明细（2026-11-28，功能设计遗漏收口，契约 718）
+
+用户附桌面截图问「后台任务 rail 展开时标题栏就不显示标题了吧？」，随后拍板「耗时也隐藏，双端处理」。
+
+**判据：功能设计遗漏收口**（不是纯代码 bug）—— 行条展开态只规划了「下方原地列出全部任务」，从未规划「主行与展开列表的信息去重」。桌面 `BackgroundRail` 与手机 `BackgroundRailPill` 展开后主行仍无条件输出当前主任务标题（`summary`）与其单条 `事件数 / 耗时`（`metrics` / `trailing`），与展开区同一行文字重复；同为 TopRails 的等待发送队列早已是「展开后主行只留 `等待发送 N`」（`QueuePanel` 的 `summary={!open && …}`、`QueueRailPill` 的 `summary={!queueExpanded && …}`），同一交互两处口径不一致。另一隐患：主行耗时的来源是 `selectPrimaryBackgroundItem` 选中的**单条**任务（截图三条任务分别 9m38s / 9m36s / 9m34s，主行显示 9m34s），脱离列表后极易被误读成总耗时、或与首条「对不上」。
+
+**落地**：
+
+1. **桌面（`src/renderer/src/components/BackgroundRail.tsx`）** —— 新增 `showHeaderPreview = !(expandable && open)`：展开态 `RailHeaderRow` 的 `summary` 与 `metrics` 传 `undefined`，`badge`（活跃数 `(N)`）、`actions`（`回传结果 (N)`）、`trail`（折叠箭头）保持不变；收起即恢复当前任务标题与事件数 / 耗时。
+2. **手机（`mobile/src/components/BackgroundRailPill.tsx`）** —— 同口径 `showHeaderPreview`：`summary={primaryTitle}` 置空、`trailing`（`N 事件` / 耗时）置空，`badge` / `actions` / `chevron` 与 `aria-expanded` 语义不变。
+3. **不改的部分** —— `countsOnly`（无任务明细的计数兜底行）与「仅有待回传、无任务明细」的不可展开态仍照旧报「后台任务运行中」/「回传结果就绪」；`RailHeaderRow` 具名插槽几何（契约 542）零改动，指标列消失后 `R-56` / `R-32` 两条右缘线与折叠箭头位置不位移。
+
+**验证**：定向 `npx vitest run src/renderer/src/components/BackgroundRail.test.tsx src/renderer/src/components/BackgroundRail.xagent.test.tsx src/renderer/src/components/RailAlignment.test.tsx mobile/src/components/BackgroundRailPill.test.tsx test/conformance/rails.conformance.test.ts` → **5 文件 90 例全绿**（`BackgroundRail.test.tsx` 13 / `BackgroundRailPill.test.tsx` 33 / `RailAlignment` 13 / `rails.conformance` 23 / `BackgroundRail.xagent` 8；新增断言：收起态主行含当前任务标题与 `[data-rail-metrics]`、展开态主行标题与指标列双双缺席而 `后台任务 (2)` 在位、再次收起恢复；有待回传按钮时展开仍保留 `回传结果 (N)` 入口并隐藏单任务标题）；`npm run typecheck` 四段 exit 0；改动 4 文件 `oxlint` 0/0。按契约 417 **未跑全量**。
+
+**待用户实测**：双端各跑 2 个以上后台任务 —— 收起态主行显示 `后台任务 (N)` + 当前任务标题 + `N 事件 / 耗时`；展开后主行只剩 `后台任务 (N)`（有待回传时保留 `回传结果 (N)`）与折叠箭头，标题与耗时只在下方列表；再次收起恢复。
+
+**行为口诀**：**「列表已经说了的，标题栏不再重复；展开只报态势与数量，收起才报当前任务」**。

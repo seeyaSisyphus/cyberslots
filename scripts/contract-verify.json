@@ -3707,6 +3707,17 @@
         "src/main/engine/session/sessionLifecycleOpsCoordinator.ts",
         "src/shared/changesVisibility.ts"
       ]
+    },
+    "718": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/BackgroundRail.test.tsx",
+        "mobile/src/components/BackgroundRailPill.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/BackgroundRail.tsx",
+        "mobile/src/components/BackgroundRailPill.tsx"
+      ]
     }
   }
 }
