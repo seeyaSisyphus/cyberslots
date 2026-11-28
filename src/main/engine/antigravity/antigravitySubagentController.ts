@@ -56,9 +56,11 @@ import {
   buildSubagentMetaPayload,
   clearChildTimestamplessHandledKeys,
   collectActiveExtraSwarmMembers,
+  evaluateSettledWindowWakeup,
   extractAntigravitySendMessageRecipient,
   matchUnboundAuxiliarySubagent,
   rememberBounded,
+  resolveSubagentTailSnapshot,
   resolveSwarmControlDispatch,
   resolveSwarmWakeupDecision,
   setBoundedMap,
@@ -79,7 +81,6 @@ import {
   extractHydratedAntigravitySubagents,
   filterReattachTailSnapshot,
   hydrateCardInKernel,
-  reapplySettledTranscriptTimestamps,
   settleFailedSubagentsInKernel,
   type HydratedAntigravitySubagentCard,
   type SubagentReattachFloor,
@@ -164,6 +165,7 @@ export class AntigravitySubagentController {
   private readonly callToolNames = new Map<string, SwarmControlToolName>();
   private readonly consumedWakeupCallIds = new Set<string>();
   private readonly acpWakeupsInTurn = new Map<string, number>();
+  private readonly turnReactivatedCount = new Map<string, number>();
   private readonly reopenedCalls = new Set<string>();
   private readonly reattachSeqFloor = new Map<
     string,
@@ -187,7 +189,7 @@ export class AntigravitySubagentController {
     env: () => this.host.env?.(),
     parentSessionId: () => this.host.sessionId?.(),
     pollMs: () => this.host.pollMs,
-    isDisposed: () => this.disposed || this.host.isDisposed(),
+    isDisposed: () => this.isStopped(),
     onProgress: (callId, progress) => this.emitCardProgress(callId, progress),
   }));
   private flushScheduled = false;
@@ -197,6 +199,10 @@ export class AntigravitySubagentController {
 
   private get host(): AntigravitySubagentControllerHost {
     return this.hostRef();
+  }
+
+  private isStopped(): boolean {
+    return this.disposed || this.host.isDisposed();
   }
 
   get cardKernel(): SubagentCardKernelController {
@@ -534,7 +540,7 @@ export class AntigravitySubagentController {
         ...(turnId !== undefined ? { turnId } : {}),
         title,
         isBackground: true,
-        transcriptIds: [...added],
+        transcriptIds: [...addedIds],
         emitFrame: false,
       });
     } else if (frameChildIds.length === 0 && this.lifecycle.isBindingPending(callId)) {
@@ -573,6 +579,7 @@ export class AntigravitySubagentController {
   onTurnStarted(): void {
     this.deadline = 0;
     this.acpWakeupsInTurn.clear();
+    this.turnReactivatedCount.clear();
     // 仍处于跟踪中的复醒调用跨越用户新回合时不得被清除，否则 SettledTools 会将后续进度钳回 Wave 1 completed。
     for (const callId of [...this.reopenedCalls]) {
       if (!this.lifecycle.isCallTracked(callId)) {
@@ -674,7 +681,7 @@ export class AntigravitySubagentController {
   /** 有界重试绑定：活跃回合只轮询探测、不计时超时；回合结束后在 `bindTimeoutMs` 内仍无证据才降级 detached。 */
   scheduleBinding(): void {
     const host = this.host;
-    if (this.disposed || host.isDisposed()) return;
+    if (this.isStopped()) return;
     const turnActive = host.isTurnActive?.() ?? false;
     if (turnActive) this.deadline = 0;
     if (this.timer || !this.hasAnyUnbound) return;
@@ -684,7 +691,7 @@ export class AntigravitySubagentController {
       : Math.max(0, Math.min(host.pollMs, this.deadline - Date.now()));
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      if (this.disposed || this.host.isDisposed()) return;
+      if (this.isStopped()) return;
       const activeNow = this.host.isTurnActive?.() ?? false;
       if (activeNow) {
         this.deadline = 0;
@@ -764,11 +771,13 @@ export class AntigravitySubagentController {
     message: AntigravitySubagentMessage,
     timestamp?: string,
     wakeupStepIndex?: number,
+    wakeupCount?: number,
   ): boolean {
     return this.settleSettledWindowWakeup(
       { status: 'completed', childId: message.childId, text: message.text, message },
       timestamp,
       wakeupStepIndex,
+      wakeupCount,
     ).accepted;
   }
 
@@ -776,6 +785,7 @@ export class AntigravitySubagentController {
   failSettledWindowWakeup(
     failure: AntigravitySubagentFailure,
     wakeupStepIndex?: number,
+    wakeupCount?: number,
   ): {
     accepted: boolean;
     owned: boolean;
@@ -787,6 +797,7 @@ export class AntigravitySubagentController {
       { status: 'failed', childId: failure.childId, text: failure.detail, failure },
       undefined,
       wakeupStepIndex,
+      wakeupCount,
     );
     return {
       accepted: res.accepted,
@@ -801,37 +812,61 @@ export class AntigravitySubagentController {
       | { status: 'failed'; childId: string; text: string; failure: AntigravitySubagentFailure },
     timestamp?: string,
     wakeupStepIndex?: number,
+    wakeupCount?: number,
   ): { accepted: boolean; childModel?: string } {
     const hist = this.lifecycle.historicalCallForChild(outcome.childId);
     if (!hist || hist.isSwarm) return { accepted: false };
     const prevMeta = this.settledCallMeta.get(hist.callId);
-    if (
-      wakeupStepIndex !== undefined &&
-      (prevMeta?.lastWakeupStepIndex === undefined || wakeupStepIndex > prevMeta.lastWakeupStepIndex)
-    ) {
+    const alreadyReactivatedCount = this.turnReactivatedCount.get(outcome.childId) ?? 0;
+    const gate = evaluateSettledWindowWakeup({
+      outcome,
+      handled: this.handled,
+      sessionId: this.host.sessionId?.(),
+      timestamp,
+      wakeupStepIndex,
+      prevLastWakeupStepIndex: prevMeta?.lastWakeupStepIndex,
+      wakeupCount,
+      alreadyReactivatedCount,
+    });
+    if (!gate.accept) return { accepted: false };
+    if (gate.clearTimestampless) {
       clearChildTimestamplessHandledKeys(this.handled, outcome.childId);
-      this.handledChildren.delete(outcome.childId);
     }
-    const handledKey =
-      outcome.status === 'completed'
-        ? this.handledKeyOf(outcome.childId, outcome.message, timestamp)
-        : subagentFailureHandledKey(outcome.failure);
-    if (
-      this.handled.has(handledKey) ||
-      (outcome.status === 'completed' && this.handled.has(outcome.childId))
-    ) {
-      return { accepted: false };
+    if (this.lifecycle.isCallTracked(hist.callId)) {
+      this.reactivateSubagent(outcome.childId, { source: 'transcript' });
+      if (wakeupCount !== undefined) {
+        this.turnReactivatedCount.set(
+          outcome.childId,
+          Math.max(this.turnReactivatedCount.get(outcome.childId) ?? 0, wakeupCount),
+        );
+      }
+      if (outcome.status === 'completed') {
+        const accepted = this.complete(outcome.message, { expectContinuation: true, timestamp });
+        return { accepted };
+      }
+      const res = this.failWorker(outcome.failure);
+      return {
+        accepted: res.accepted,
+        ...(res.childModel ? { childModel: res.childModel } : {}),
+      };
     }
-    this.rememberHandled(handledKey);
+    if (wakeupCount !== undefined && wakeupCount > alreadyReactivatedCount) {
+      this.turnReactivatedCount.set(outcome.childId, wakeupCount);
+    }
+    this.rememberHandled(gate.handledKey);
     if (outcome.status === 'completed') {
       rememberBounded(this.handledChildren, outcome.childId, MAX_HANDLED_CHILD_IDS);
+    } else {
+      this.handledChildren.delete(outcome.childId);
     }
     const advanced = this.lifecycle.advanceSettledWave(outcome.childId);
-    const rawSnap = this.readChildSnapshotSilently(hist.callId, outcome.childId, hist.transcriptIds);
-    const tail = splitSubagentTailSnapshot(
-      reapplySettledTranscriptTimestamps(rawSnap, prevMeta?.settledTsBySeq),
+    const tail = resolveSubagentTailSnapshot({
+      snap: this.readChildSnapshotSilently(hist.callId, outcome.childId, hist.transcriptIds),
       prevMeta,
-    );
+      settledTsBySeq: prevMeta?.settledTsBySeq,
+      totalMembers: hist.transcriptIds.length,
+      trackedCount: 1,
+    });
     const childModel = tail.model ?? prevMeta?.model ?? subagentViewOf(hist.rawInput, {}, 'in_progress')?.model;
     const ownerTurnId = prevMeta?.turnId ?? this.cardKernel.getTurnId(hist.callId) ?? this.host.getTurnId?.();
     this.saveSettledCallMeta(
@@ -865,7 +900,7 @@ export class AntigravitySubagentController {
     childId: string,
     opts: { source: 'acp' | 'transcript'; wakeupCallId?: string },
   ): boolean {
-    if (this.disposed || this.host.isDisposed()) return false;
+    if (this.isStopped()) return false;
     if (opts.wakeupCallId && this.consumedWakeupCallIds.has(opts.wakeupCallId)) return false;
     const reactivated = this.lifecycle.reactivate(childId);
     if (!reactivated) return false;
@@ -875,6 +910,7 @@ export class AntigravitySubagentController {
     if (opts.source === 'acp') {
       this.acpWakeupsInTurn.set(childId, (this.acpWakeupsInTurn.get(childId) ?? 0) + 1);
     }
+    this.turnReactivatedCount.set(childId, (this.turnReactivatedCount.get(childId) ?? 0) + 1);
     this.handledChildren.delete(childId);
     clearChildTimestamplessHandledKeys(this.handled, childId);
     const prevSettled = this.settledCallMeta.get(reactivated.callId);
@@ -943,7 +979,7 @@ export class AntigravitySubagentController {
     childId: string,
     transcriptIds: readonly string[],
   ): AntigravitySubagentTailSnapshot | undefined {
-    if (this.disposed || this.host.isDisposed() || this.lifecycle.isCallTracked(callId)) return undefined;
+    if (this.isStopped() || this.lifecycle.isCallTracked(callId)) return undefined;
     const prevFloor = this.reattachSeqFloor.get(callId);
     this.reattachSeqFloor.set(callId, { seq: Number.MAX_SAFE_INTEGER, textLen: Number.MAX_SAFE_INTEGER });
     try {
@@ -1078,6 +1114,10 @@ export class AntigravitySubagentController {
     const failed = status === 'failed';
     const ledgerKeys = this.lifecycle.snapshotActiveLedgerKeys();
     const callWaves = this.lifecycle.snapshotActiveCallWaves();
+    const trackedCounts = new Map<string, number>();
+    for (const callId of callWaves.keys()) {
+      trackedCounts.set(callId, this.tailer.trackedChildCount(callId));
+    }
     this.clearBinding();
     this.clearSwarmReconcile();
     const snapshots = this.tailer.interruptAll();
@@ -1087,6 +1127,7 @@ export class AntigravitySubagentController {
     this.reopenedCalls.clear();
     this.reattachSeqFloor.clear();
     this.acpWakeupsInTurn.clear();
+    this.turnReactivatedCount.clear();
     this.unboundAuxiliary.clear();
     this.revokeAllSwarmExtraWorking();
     this.resetTurnFlags();
@@ -1116,11 +1157,15 @@ export class AntigravitySubagentController {
     try {
       for (const call of [...active, ...unbound]) {
         const prevSettled = prevSettledMap.get(call.callId);
-        const tail = splitSubagentTailSnapshot(
-          reapplySettledTranscriptTimestamps(snapshots.get(call.callId), prevSettled?.settledTsBySeq),
-          prevCallMeta.get(call.callId),
-        );
-        const ownerTurnId = prevCallMeta.get(call.callId)?.turnId ?? this.cardKernel.getTurnId(call.callId);
+        const prevMeta = prevCallMeta.get(call.callId);
+        const tail = resolveSubagentTailSnapshot({
+          snap: snapshots.get(call.callId),
+          prevMeta,
+          settledTsBySeq: prevSettled?.settledTsBySeq,
+          fallbackTotalMembers: call.transcriptIds.length,
+          trackedCount: trackedCounts.get(call.callId) ?? 0,
+        });
+        const ownerTurnId = prevMeta?.turnId ?? this.cardKernel.getTurnId(call.callId);
         const wave = callWaves.get(call.callId) ?? 1;
         if (!failed && call.transcriptIds.length > 0) {
           this.saveSettledCallMeta(
@@ -1182,6 +1227,7 @@ export class AntigravitySubagentController {
     this.callToolNames.clear();
     this.consumedWakeupCallIds.clear();
     this.acpWakeupsInTurn.clear();
+    this.turnReactivatedCount.clear();
     this.reopenedCalls.clear();
     this.reattachSeqFloor.clear();
     this.unboundAuxiliary.clear();
@@ -1210,16 +1256,15 @@ export class AntigravitySubagentController {
     if (!result) return false;
     const prevMeta = this.callMeta.get(result.callId);
     const prevSettled = this.settledCallMeta.get(result.callId);
-    const tail = splitSubagentTailSnapshot(
-      reapplySettledTranscriptTimestamps(
-        this.tailer.settleChild(
-          message.childId,
-          !this.disposed && !this.host.isDisposed(),
-        ),
-        prevSettled?.settledTsBySeq,
-      ),
+    // 必须在 settleChild 清空尾随跟踪前读取仍在途成员数，否则局部重唤醒错判为全员结清而覆盖聚合 stats。
+    const trackedCount = this.tailer.trackedChildCount(result.callId);
+    const tail = resolveSubagentTailSnapshot({
+      snap: this.tailer.settleChild(message.childId, !this.isStopped()),
       prevMeta,
-    );
+      settledTsBySeq: prevSettled?.settledTsBySeq,
+      fallbackTotalMembers: result.transcriptIds.length,
+      trackedCount,
+    });
     const ownerTurnId = prevMeta?.turnId ?? this.cardKernel.getTurnId(result.callId) ?? this.host.getTurnId?.();
     if (result.done) {
       this.callMeta.delete(result.callId);
@@ -1304,7 +1349,7 @@ export class AntigravitySubagentController {
     callId: string,
     snap: AntigravitySubagentTailSnapshot,
   ): void {
-    if (this.disposed || this.host.isDisposed()) return;
+    if (this.isStopped()) return;
     const meta = this.callMeta.get(callId);
     if (!meta) return;
     const seqFloor = this.reattachSeqFloor.get(callId);
@@ -1314,7 +1359,11 @@ export class AntigravitySubagentController {
         : snap;
     if (!effectiveSnap) return;
     const ownerTurnId = meta.turnId ?? this.cardKernel.getTurnId(callId) ?? this.host.getTurnId?.();
-    const tail = splitSubagentTailSnapshot(effectiveSnap, meta);
+    const tail = resolveSubagentTailSnapshot({
+      snap: effectiveSnap,
+      prevMeta: meta,
+      trackedCount: this.tailer.trackedChildCount(callId),
+    });
     const nextSource = tail.modelSource ?? meta.modelSource;
     if (
       tail.model &&
@@ -1532,7 +1581,7 @@ export class AntigravitySubagentController {
 
   private reconcileSwarmFromDisk(atTurnEnd: boolean, fromTimer = false): void {
     const engineSessionId = this.host.sessionId?.();
-    if (!engineSessionId || this.disposed || this.host.isDisposed()) return;
+    if (!engineSessionId || this.isStopped()) return;
     const snap = readSwarmSnapshotSync({
       engineSessionId,
       acpArgs: this.host.acpArgs?.() ?? ['acp'],
@@ -1635,13 +1684,15 @@ export class AntigravitySubagentController {
     this.buffered.delete(childId);
     const prevMeta = this.callMeta.get(detached.callId);
     const prevSettled = this.settledCallMeta.get(detached.callId);
-    const tail = splitSubagentTailSnapshot(
-      reapplySettledTranscriptTimestamps(
-        this.tailer.settleChild(childId, !this.disposed && !this.host.isDisposed()),
-        prevSettled?.settledTsBySeq,
-      ),
+    // 必须在 settleChild 前读取仍在途成员数，避免同批尚有 sibling 在跑时被错判为全员结清。
+    const trackedCount = this.tailer.trackedChildCount(detached.callId);
+    const tail = resolveSubagentTailSnapshot({
+      snap: this.tailer.settleChild(childId, !this.isStopped()),
       prevMeta,
-    );
+      settledTsBySeq: prevSettled?.settledTsBySeq,
+      fallbackTotalMembers: detached.transcriptIds.length,
+      trackedCount,
+    });
     const resolvedChildModel =
       tail.model ?? prevMeta?.model ?? subagentViewOf(detached.rawInput, {}, 'in_progress')?.model;
     this.host.background.settle({
@@ -1706,10 +1757,10 @@ export class AntigravitySubagentController {
   }
 
   private scheduleSwarmReconcile(delayMs = SWARM_POST_RECONCILE_DELAY_MS): void {
-    if (this.swarmReconcileTimer || this.disposed || this.host.isDisposed()) return;
+    if (this.swarmReconcileTimer || this.isStopped()) return;
     this.swarmReconcileTimer = setTimeout(() => {
       this.swarmReconcileTimer = undefined;
-      if (this.disposed || this.host.isDisposed()) return;
+      if (this.isStopped()) return;
       this.reconcileSwarmFromDisk(false, true);
     }, delayMs);
     this.swarmReconcileTimer.unref?.();

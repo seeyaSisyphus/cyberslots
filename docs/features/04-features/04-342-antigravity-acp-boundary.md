@@ -652,6 +652,41 @@ Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/u
 
 **行为口诀**：**「补丁版本也要走完真机取证：握手同形不等于零风险；顺序与分片变动按非不变量签字，卡片终态少一个都不行」**。
 
+## 32. 2026-11-28：子代理过程流「活跃回合实时绑定」、完成通知按轮次去重与原生子代理 `send_message` 多轮复醒
+
+### 32.1 背景与现场取证
+
+- **第一现场（活跃回合无过程流）**：用户报「agy 引擎子代理过程怎么又没了」。会话 `a9031984…`（23:10）同一回合同时派 `xagent` 与两个 agy 原生子代理，父 `session/prompt` 一直挂着不 `end_turn` —— 两张子代理卡始终没有 `transcriptIds` / `sessionFile` / `progress.transcript`，直到回合末才补齐。
+- **第二现场（长回合中段通知截断后续绑定）**：会话 `1e53eded…` Turn 28 同回合串行四轮 `invoke_subagent`，Round 9 中段落一条不在 ACP 通道的 `<SYSTEM_MESSAGE>`（step 41）后父代理继续 Round 10–12；回合末扫描遇到该通知即停，后三轮在 `bindTimeoutMs`（5 s）到期后退化成 `bgTracking: 'detached'`（无过程流），并被后续轮询重放出重复 `tx_step_*` 卡。
+- **第三现场（多轮 `send_message` 复醒）**：父转录 step 11 派发原生子代理后经 `send_message` 往返三轮（step 13 第 4 轮驳回 → step 123 通知 → step 127 第 5 轮驳回 → step 143 通知 → step 146 第 6 轮通过）。修复前卡片结论停在**首轮驳回**、复醒轮次既不重开运行态也不重新计入后台活性，末轮「通过」被永久吞掉。
+
+### 32.2 判据：三处功能设计遗漏补齐（附同轮纯代码缺陷）
+
+1. **绑定入口只规划了「回合末扫描」这一条**：`b01f597a` / `393a8635` 铺底时只设计了回合末 `scanTurnWindow()` 抽取派发证据，活跃回合内没有任何只读通路；`88e3620b` 只在子会话转发帧回执处补了一个触发点（`lastSubagentDispatches` 回合结束前恒为空，等于空跑），`4451416c` 只给 `run_workflow` 补了 `peekWorkflowTaskBindings()` 而漏了 `invoke_subagent` / `swarm(add)` 的同型探测。
+2. **多波次只按 Swarm Worker 规划**：`swarm:seq` 有多波次去重与复醒追踪，普通原生子代理却是「首轮 `complete()` 即停 tailer + 永久占坑裸 `childId`」；父代理后续 `send_message` 复醒同一成员时，卡片不回到 `in_progress`、不发新后台账本键、新一轮通知被旧去重键吞掉。
+3. **完成通知去重键按「成员」而非「轮次」规划**：`handled` 只认裸 `childId`，同回合多轮回报只有第一条生效（末轮结论丢失）；同时窗口扫描把「同回合中段通知」与「回合已终结后的下一回合通知」用同一条件处理，会跨过下一回合的 `PLANNER_RESPONSE` 把整轮正文/思考/用量吞掉。
+
+同轮评审另发现若干**纯代码缺陷**（游标倒卷、切文件步号去重、陈旧 `deadline`、`SYSTEM_MESSAGE` 时间戳未透传等），按黄金判据不入功能点，已登记避坑模式 `BP-ENG-033`。
+
+### 32.3 改法（六个文件分层）
+
+- **转录游标与窗口边界（`antigravityTranscriptWatch.ts`）**：新增 `peekSubagentDispatches()` —— 活跃回合内以独立只读游标（`subagentPeekOffset` + `subagentPeekMinStepIndex` 重锚）增量读派发证据，**不推进** `watchOffset` / `turnStartOffset` / `maxSeenStepIndex`；`scanTurnWindow()` 拆出 `seenTerminalPlanner` 与 `tailBoundary` 两类硬边界，终结 `PLANNER_RESPONSE(toolCalls: [])` 之后的系统通知一律留给尾随器截断，`stopOnSubagentNotify` 仅在「前方存在匹配待绑定派发」时才跨越中段通知；`transcript.jsonl` → `transcript_full.jsonl` 切文件统一用 `findOffsetAfterStep` 按步号重定位（不再用旧文件字节偏移 seek 新文件），同文件截断也走步号重锚；`collectTurnWindowEvents()` 把 `step.subagentMessage` 完整透传给 `isSubagentMessageConsumed`，`subagentFailure` 增加对称的已消费判定。
+- **子代理控制器（`antigravitySubagentController.ts`）**：活跃回合 `tryBindDuringTurn()` / `scheduleBinding()` 用 `peekSubagentDispatches()` 轮询补齐空回执绑定，回合进行中不计超时、`onTurnStarted()` 清零 `deadline`；`consumedDispatchSteps` / `claimedAuxChildren` 有界留痕，禁止新派发被劫持到已死或已消费的子会话；窗口内路由改由 `routeTranscriptWindowSteps()` 统一收口（同 `childId` 多轮只按末轮净结算，前序标已消费），发问前用 `coalesceUnreadSubagentSteps()` 合并未读尾段；新增 `reactivateSubagent()`：`send_message` 复醒时重开原卡 `in_progress`（`background: true` / `receipt: false` / `bgTracking: 'live'`，保留原 `turnId`、模型与历史）、按 `reattachSeqFloor` 只增量尾随新波次；`turnReactivatedCount` / `consumedWakeupCallIds` / `evaluateSettledWindowWakeup()` 保证 ACP 与转录双通道对**同一轮**通知严格幂等；`settlingAll` 守卫取消/清账回流重入。
+- **子代理生命周期（`antigravitySubagentLifecycle.ts`）**：新增 `extractAntigravitySendMessageRecipient()`（只认 `status === 'completed'`、非 `execute`、且原生输出为「已送达」的 `send_message`，失败/取消/软错误/普通命令一律忽略）；`reactivate()` 按波次递增并生成 `${childId}#wave:<N>` 后台账本键（避开 `BackgroundLedger` 的 retired 墓碑与任务台账 5 s 终态粘滞），拒绝运行中/未知/Swarm/已 forget 成员；去重键改为 `subagentMessageDedupKey()`（`childId` + `[Message]` 协议头 `timestamp` + 正文 sha256 摘要）、Swarm 唤醒仍用 `scope#swarm:seq`、失败用 `worker-failure:<childId>:<timestamp>:<detail>`；`routeTranscriptWindowSteps()` / `coalesceUnreadSubagentSteps()` 把「同窗多轮只留末轮 + 前序标已消费 + 唤醒计数」沉为纯函数；`resolveSubagentTailSnapshot()` + `isPartialBatchCount()` 让局部波次不拿单成员快照覆盖全员聚合 `stats`。
+- **水合与尾巴过滤（`antigravitySubagentHydration.ts`）**：`filterReattachTailSnapshot()` 以 `{ seq, textLen, outputLen, ok }` 联合基线过滤重挂期重放（Wave 1 旧步骤不重发，Wave 2 新步骤与同段纯正文续写照发）；`evaluateSettledWindowWakeup()` / `buildReactivatedFloorMap()` 提供复醒 gate 与逐成员基线；水合卡写入内核时 `turnId: 0` 保持「未绑定局部回合号」，等真实复醒再绑当前回合。
+- **子会话转录尾巴（`antigravitySubagentTranscript.ts`）**：切文件/截断只清 `stepIndex <= lastStepIndex` 的在途 `tool_call`（跨界工具卡不凭空挂起），新增 `trackedChildCount()` 供分段批次判定，空读时按 `reset` / `seqBase` 归零并如实回带 `sessionFile`。
+- **窗口边界回调与适配器（`antigravityTurnWindowBoundary.ts` / `AntigravityAdapter.ts`）**：`lastWakeupStepIndex` / `wakeupCount` 透传到 `completeSettledWindowWakeup()` / `failSettledWindowWakeup()`；适配器 `consumeTranscriptWindowSteps()` 改走 `routeTranscriptWindowSteps()`，`flushPendingTranscriptNotificationsBeforePrompt()` 走 `coalesceUnreadSubagentSteps()`，`upsertTool()` 在空闲且存在未绑定子代理时补 `scheduleBinding()`（`preparePrompt` 冻结期内不抢跑）。
+
+### 32.4 验证（绑定最后一笔改动）
+
+- 定向 `npx vitest run`（`antigravitySubagentLifecycle` / `antigravitySubagentController` / `antigravitySubagentTranscript` / `antigravityTranscriptWatch` / `antigravitySwarm` / `AntigravityAdapter.continuation`）→ **6 文件 / 181 例全绿**，覆盖：活跃回合实时绑定与流式 `progress`、同回合多轮同任务书不劫持、单回合三轮 `send_message` 取末轮结论、跨回合复醒重开原卡 + 增量尾随 + 波次账本结算、ACP 与转录双通道同波次幂等、`failWorker` / `interrupt` / `failAll` 收口无泄漏、终结 `PLANNER` 后不吞下一回合。
+- `npm run typecheck:node` / `npm run typecheck:tests` 各 exit 0；`node scripts/arch-budget-guard.mjs` OK（新增越界 0）；10 个改动文件 `npx oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。
+- **待用户实测**（本机无已登录 `agy` 真机链路）：① 长回合内派发原生子代理，父回合未结束时展开卡即应有实时过程流；② 子代理首轮收卡后由父代理 `send_message` 复醒，原卡应回到运行态、保留历史与模型、后台条重新显示并推迟父回合落幕；③ 复醒中途取消应即时收口为 `canceled` 且后台条归零。
+
+**关键文件**：`src/main/engine/antigravity/antigravityTranscriptWatch.ts`、`antigravitySubagentController.ts`、`antigravitySubagentLifecycle.ts`、`antigravitySubagentHydration.ts`、`antigravitySubagentTranscript.ts`、`antigravityTurnWindowBoundary.ts`、`AntigravityAdapter.ts` 及各自测试。
+
+**行为口诀**：**「回合没结束也要自己去找绑定；一条通知只认一轮（时间戳 + 正文），复醒要换波次键 —— 旧键只配躺在墓碑里」**。
+
 ## 行为口诀
 
-**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；Worker 失败只收自己那张卡，通用 429 只是暂时不是没额度；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；回合挂着也要找绑定，收口前先读最终日志；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**
+**「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；Worker 失败只收自己那张卡，通用 429 只是暂时不是没额度；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；回合挂着也要找绑定，收口前先读最终日志；一条通知只认一轮，复醒换波次键；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**

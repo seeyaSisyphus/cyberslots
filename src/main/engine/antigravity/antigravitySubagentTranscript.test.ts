@@ -19,6 +19,7 @@ import {
   describeAntigravityTranscriptToolCall,
   readAntigravitySubagentTranscriptFile,
   readAntigravitySubagentTranscriptForSession,
+  type AntigravitySubagentTailSnapshot,
 } from './antigravitySubagentTranscript';
 
 const tempDirs: string[] = [];
@@ -1214,5 +1215,134 @@ describe('多波次续跑、send_message 报告保留与父/孙/同级边界过�
     expect(upgraded.sessionFile).toBe(fullFile);
     expect(upgraded.reset).toBe(true);
     expect(upgraded.entries.map((e) => e.text)).toEqual(['full step 1', '\n\nfull step 2']);
+
+    // 回归：fileToRead 预指 transcript_full.jsonl、cachedFile=transcript.jsonl 时经历零增长轮询，
+    // sessionFile 必须维持 transcript.jsonl；待 transcript_full.jsonl 稍后出现且尺寸>=原文件时仍重置从头读，且 reset 早退 nextSeq 归 0
+    const upgradeId2 = 'cccccccc-0000-4000-8000-000000000002';
+    const root2 = makeTempDir();
+    const { logsDir: logsDir2, file: full2 } = makeTranscriptFile(upgradeId2, root2, 'transcript_full.jsonl');
+    const lite2 = join(logsDir2, 'transcript.jsonl');
+    writeFileSync(
+      lite2,
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'lite-only-1' }) + '\n',
+      'utf8',
+    );
+    const r1 = await readAntigravitySubagentTranscriptFile(full2, {
+      allowedFiles: [full2, lite2],
+      cwd: '/repo',
+      childId: upgradeId2,
+      includeCursor: true,
+    });
+    expect(r1.sessionFile).toBe(lite2);
+    expect(r1.nextSeq).toBe(1);
+
+    // 零增长中间轮询（transcript_full.jsonl 尚未建好）：sessionFile 不得退化成 full2
+    const rZero = await readAntigravitySubagentTranscriptFile(full2, {
+      allowedFiles: [full2, lite2],
+      cwd: '/repo',
+      childId: upgradeId2,
+      fromByte: r1.nextByte,
+      seqBase: r1.nextSeq,
+      cursor: r1.cursor,
+      cachedFile: r1.sessionFile,
+      includeCursor: true,
+    });
+    expect(rZero.sessionFile).toBe(lite2);
+    expect(rZero.nextSeq).toBe(1);
+
+    // 随后先写空 transcript_full.jsonl：触发 fileSwitched reset 时早退 nextSeq 必须归 0
+    writeFileSync(full2, '', 'utf8');
+    const rEmptySwitch = await readAntigravitySubagentTranscriptFile(full2, {
+      allowedFiles: [full2, lite2],
+      cwd: '/repo',
+      childId: upgradeId2,
+      fromByte: rZero.nextByte,
+      seqBase: rZero.nextSeq,
+      cursor: rZero.cursor,
+      cachedFile: rZero.sessionFile,
+      includeCursor: true,
+    });
+    expect(rEmptySwitch.reset).toBe(true);
+    expect(rEmptySwitch.nextSeq).toBe(0);
+    expect(rEmptySwitch.sessionFile).toBe(full2);
+
+    // 接着新 transcript_full.jsonl 写入大于 lite2 字节数：仍能从 byte 0 读出首步
+    writeFileSync(
+      full2,
+      [
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'full2-head-step' }),
+        JSON.stringify({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'full2-second-step-padded-long' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const rSwitchedRead = await readAntigravitySubagentTranscriptFile(full2, {
+      allowedFiles: [full2, lite2],
+      cwd: '/repo',
+      childId: upgradeId2,
+      fromByte: r1.nextByte,
+      seqBase: r1.nextSeq,
+      cursor: r1.cursor,
+      cachedFile: rZero.sessionFile,
+      includeCursor: true,
+    });
+    expect(rSwitchedRead.reset).toBe(true);
+    expect(rSwitchedRead.sessionFile).toBe(full2);
+    expect(rSwitchedRead.entries.map((e) => e.text)).toEqual(['full2-head-step', '\n\nfull2-second-step-padded-long']);
+
+    // 回归：tailer 在 transcript.jsonl 打开在途工具调用后升级至 transcript_full.jsonl，
+    // 不得清空跨界在途 openedTools，后续 GENERIC 结果仍须收口对应 tool_call
+    const crossId = 'dddddddd-0000-4000-8000-000000000003';
+    const root3 = makeTempDir();
+    const { logsDir: logsDir3, file: full3 } = makeTranscriptFile(crossId, root3, 'transcript_full.jsonl');
+    const lite3 = join(logsDir3, 'transcript.jsonl');
+    writeFileSync(
+      lite3,
+      JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [{ result_step_index: 2, name: 'read_file', args: { Path: '/repo/cross.ts' } }],
+      }) + '\n',
+      'utf8',
+    );
+    const updates: Array<{ callId: string; snapshot: AntigravitySubagentTailSnapshot }> = [];
+    const tailer = new AntigravitySubagentTranscriptTailer(() => ({
+      cwd: () => '/repo',
+      acpArgs: () => ['acp'],
+      env: () => ({ HOME: root3, USERPROFILE: root3 }),
+      pollMs: () => 50,
+      isDisposed: () => false,
+      onProgress: (callId, snapshot) => updates.push({ callId, snapshot }),
+    }));
+    tailer.track('call-cross-tool', [crossId]);
+    writeFileSync(
+      full3,
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          tool_calls: [{ result_step_index: 2, name: 'read_file', args: { Path: '/repo/cross.ts' } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'GENERIC',
+          status: 'DONE',
+          content: 'cross-file tool output',
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const settledCross = tailer.settleChild(crossId, true);
+    tailer.dispose();
+    const crossToolEntry = settledCross?.transcript?.find((e) => e.kind === 'tool_call');
+    expect(crossToolEntry).toMatchObject({
+      kind: 'tool_call',
+      ok: true,
+      output: 'cross-file tool output',
+    });
   });
 });

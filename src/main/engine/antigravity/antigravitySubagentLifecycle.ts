@@ -10,6 +10,9 @@ import { acpToolStatus } from '../acp/acpWire';
 import type { SubagentCardModelSource, SubagentCardSignal } from '../ir';
 import {
   extractTranscriptChildAnchors,
+  isPartialBatchCount,
+  reapplySettledTranscriptTimestamps,
+  resolveSettledWindowWakeupGate,
   type SubagentReattachFloor,
 } from './antigravitySubagentHydration';
 export type { SubagentReattachFloor };
@@ -108,6 +111,12 @@ export function tagSubagentFailureTimestamp(
   return failure;
 }
 
+export function subagentFailureTimestampOf(
+  failure: AntigravitySubagentFailure | undefined,
+): string | undefined {
+  return failure ? failureTimestamps.get(failure) : undefined;
+}
+
 export function subagentFailureHandledKey(failure: AntigravitySubagentFailure): string {
   const ts = failureTimestamps.get(failure);
   return ts
@@ -156,6 +165,7 @@ export interface AntigravityCallModelMeta {
 export function splitSubagentTailSnapshot(
   snap: AntigravitySubagentTailSnapshot | undefined,
   prevMeta?: AntigravityCallModelMeta,
+  partialBatch = false,
 ): {
   progress?: { line?: string; transcript?: SubagentTranscriptEntry[] };
   model?: string;
@@ -187,7 +197,7 @@ export function splitSubagentTailSnapshot(
       ? 'engine'
       : prevMeta?.modelSource
     : undefined;
-  const stats = snap?.stats ?? prevMeta?.stats;
+  const stats = partialBatch && prevMeta?.stats ? prevMeta.stats : (snap?.stats ?? prevMeta?.stats);
   return {
     ...(progress ? { progress } : {}),
     ...(model ? { model } : {}),
@@ -624,11 +634,14 @@ export interface TranscriptWindowRouteCallbacks {
     hasLaterPlanner: boolean,
     hadWakeupBefore: boolean,
     lastWakeupStepIndex?: number,
+    wakeupCount?: number,
   ): void;
   onFinalSubagentFailure(
     childId: string,
     failure: AntigravitySubagentFailure,
     hadWakeupBefore: boolean,
+    lastWakeupStepIndex?: number,
+    wakeupCount?: number,
   ): void;
   onTrailingSubagentWakeup(childId: string, wakeupCount: number): void;
   onWorkflowPlannerCall(call: { resultStepIndex: number; name: string; args: Record<string, unknown> }): void;
@@ -741,10 +754,20 @@ export function routeTranscriptWindowSteps(
       for (let i = 0; i < tl.failures.length - 1; i += 1) {
         cb.onMarkSubagentFailureHandled(tl.failures[i]!.failure);
       }
+      let failWakeupCount = 0;
+      let lastFailWakeupStepIndex: number | undefined;
+      for (const w of tl.wakeups) {
+        if (w.stepIndex < failIdx) {
+          failWakeupCount += 1;
+          lastFailWakeupStepIndex = w.stepIndex;
+        }
+      }
       cb.onFinalSubagentFailure(
         childId,
         lastFail.failure,
-        tl.wakeups.some((w) => w.stepIndex < failIdx),
+        lastFailWakeupStepIndex !== undefined,
+        lastFailWakeupStepIndex,
+        failWakeupCount > 0 ? failWakeupCount : undefined,
       );
       continue;
     }
@@ -753,9 +776,13 @@ export function routeTranscriptWindowSteps(
         cb.onMarkSubagentMessageHandled(tl.messages[i]!.message);
       }
       for (const item of tl.failures) cb.onMarkSubagentFailureHandled(item.failure);
+      let msgWakeupCount = 0;
       let lastWakeupStepIndex: number | undefined;
       for (const w of tl.wakeups) {
-        if (w.stepIndex < msgIdx) lastWakeupStepIndex = w.stepIndex;
+        if (w.stepIndex < msgIdx) {
+          msgWakeupCount += 1;
+          lastWakeupStepIndex = w.stepIndex;
+        }
       }
       cb.onFinalSubagentMessage(
         childId,
@@ -763,6 +790,7 @@ export function routeTranscriptWindowSteps(
         maxPlannerStepIndex > msgIdx,
         lastWakeupStepIndex !== undefined,
         lastWakeupStepIndex,
+        msgWakeupCount > 0 ? msgWakeupCount : undefined,
       );
     }
   }
@@ -1202,7 +1230,8 @@ export class AntigravitySubagentLifecycle {
   }
 
   hasChild(childId: string): boolean {
-    return this.isClaimed(childId);
+    // 局部复醒多成员批次时，未唤醒的兄弟不在 childOwners 中；若借 isClaimed 扫描 transcriptIds 会误判为活跃而拦截补唤醒/结清/失败。
+    return this.childOwners.has(childId);
   }
 
   wasChildClaimed(childId: string): boolean {
@@ -1337,4 +1366,60 @@ export class AntigravitySubagentLifecycle {
     const oldest = set.values().next().value;
     if (oldest !== undefined) set.delete(oldest);
   }
+}
+
+export function resolveSubagentTailSnapshot(params: {
+  snap: AntigravitySubagentTailSnapshot | undefined;
+  prevMeta?: AntigravityCallModelMeta & { transcriptIds?: readonly string[] };
+  settledTsBySeq?: Readonly<Record<number, number>>;
+  totalMembers?: number;
+  fallbackTotalMembers?: number;
+  trackedCount: number;
+}): ReturnType<typeof splitSubagentTailSnapshot> {
+  const totalMembers = params.totalMembers ?? params.prevMeta?.transcriptIds?.length ?? params.fallbackTotalMembers;
+  return splitSubagentTailSnapshot(
+    reapplySettledTranscriptTimestamps(params.snap, params.settledTsBySeq),
+    params.prevMeta,
+    isPartialBatchCount(totalMembers, params.trackedCount),
+  );
+}
+
+export function evaluateSettledWindowWakeup(params: {
+  outcome:
+    | { status: 'completed'; childId: string; message: AntigravitySubagentMessage }
+    | { status: 'failed'; childId: string; failure: AntigravitySubagentFailure };
+  handled: ReadonlySet<string>;
+  sessionId?: string;
+  timestamp?: string;
+  wakeupStepIndex?: number;
+  prevLastWakeupStepIndex?: number;
+  wakeupCount?: number;
+  alreadyReactivatedCount: number;
+}): { accept: boolean; clearTimestampless: boolean; handledKey: string } {
+  const { outcome, timestamp, sessionId, wakeupCount, alreadyReactivatedCount } = params;
+  const ts =
+    timestamp ??
+    (outcome.status === 'completed'
+      ? subagentMessageTimestampOf(outcome.message)
+      : subagentFailureTimestampOf(outcome.failure));
+  const handledKey =
+    outcome.status === 'completed'
+      ? subagentHandledKey({
+          childId: outcome.childId,
+          text: outcome.message.text,
+          timestamp: ts,
+          sessionId,
+        })
+      : subagentFailureHandledKey(outcome.failure);
+  const gate = resolveSettledWindowWakeupGate({
+    handled: params.handled,
+    childId: outcome.childId,
+    handledKey,
+    hasTimestamp: Boolean(ts),
+    wakeupStepIndex: params.wakeupStepIndex,
+    prevLastWakeupStepIndex: params.prevLastWakeupStepIndex,
+    hasUnpairedWakeup: wakeupCount === undefined || wakeupCount > alreadyReactivatedCount,
+    isCompleted: outcome.status === 'completed',
+  });
+  return { ...gate, handledKey };
 }

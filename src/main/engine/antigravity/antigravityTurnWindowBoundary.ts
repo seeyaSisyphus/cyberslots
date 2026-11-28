@@ -26,10 +26,10 @@ export interface AntigravityWindowStepHost {
   settleSwarmMessage(msg: AntigravitySubagentMessage, expectContinuation: boolean | undefined): void;
   markSubagentMessageHandled(msg: AntigravitySubagentMessage): void;
   markSubagentFailureHandled(failure: AntigravitySubagentFailure): void;
-  completeSettledWindowWakeup(msg: AntigravitySubagentMessage, stepIndex?: number): boolean;
+  completeSettledWindowWakeup(msg: AntigravitySubagentMessage, stepIndex?: number, wakeupCount?: number): boolean;
   clearBackgroundFailureLatch(): void;
   settleSubagentCompletion(msg: AntigravitySubagentMessage, expectContinuation: boolean | undefined): void;
-  failSettledWindowWakeup(failure: AntigravitySubagentFailure): unknown;
+  failSettledWindowWakeup(failure: AntigravitySubagentFailure, stepIndex?: number, wakeupCount?: number): unknown;
   failWorker(failure: AntigravitySubagentFailure): void;
   settleSubagentFailure(failure: AntigravitySubagentFailure, settled: unknown): void;
   reactivateFromTranscriptWindow(childId: string, wakeupCount: number): boolean;
@@ -59,9 +59,10 @@ export function buildWindowStepRouteCallbacks(host: AntigravityWindowStepHost, p
       hasLaterPlanner: boolean,
       hadWakeupBefore: boolean,
       lastWakeupStepIndex?: number,
+      wakeupCount?: number,
     ) => {
       if (!host.hasSubagentChild(childId) && hadWakeupBefore) {
-        if (host.completeSettledWindowWakeup(msg, lastWakeupStepIndex)) {
+        if (host.completeSettledWindowWakeup(msg, lastWakeupStepIndex, wakeupCount)) {
           host.clearBackgroundFailureLatch();
         }
         return;
@@ -72,10 +73,12 @@ export function buildWindowStepRouteCallbacks(host: AntigravityWindowStepHost, p
       childId: string,
       failure: AntigravitySubagentFailure,
       hadWakeupBefore: boolean,
+      lastWakeupStepIndex?: number,
+      wakeupCount?: number,
     ) => {
       const settled =
         !host.hasSubagentChild(childId) && hadWakeupBefore
-          ? host.failSettledWindowWakeup(failure)
+          ? host.failSettledWindowWakeup(failure, lastWakeupStepIndex, wakeupCount)
           : undefined;
       if (prePrompt) {
         if (!settled) host.failWorker(failure);

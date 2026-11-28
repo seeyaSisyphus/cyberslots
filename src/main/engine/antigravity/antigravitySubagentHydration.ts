@@ -155,6 +155,49 @@ export function filterReattachTailSnapshot(
   };
 }
 
+export function isPartialBatchCount(totalMembers: number | undefined, trackedCount: number): boolean {
+  return totalMembers !== undefined && totalMembers > 1 && trackedCount > 0 && trackedCount < totalMembers;
+}
+
+export function resolveSettledWindowWakeupGate(params: {
+  handled: ReadonlySet<string>;
+  childId: string;
+  handledKey: string;
+  hasTimestamp: boolean;
+  wakeupStepIndex?: number;
+  prevLastWakeupStepIndex?: number;
+  hasUnpairedWakeup?: boolean;
+  isCompleted: boolean;
+}): { accept: boolean; clearTimestampless: boolean } {
+  const {
+    handled,
+    childId,
+    handledKey,
+    hasTimestamp,
+    wakeupStepIndex,
+    prevLastWakeupStepIndex,
+    hasUnpairedWakeup = true,
+    isCompleted,
+  } = params;
+  if (hasTimestamp && handled.has(handledKey)) {
+    return { accept: false, clearTimestampless: false };
+  }
+  const advancing =
+    hasUnpairedWakeup &&
+    wakeupStepIndex !== undefined &&
+    (prevLastWakeupStepIndex === undefined || wakeupStepIndex > prevLastWakeupStepIndex);
+  if (!advancing) {
+    if (handled.has(handledKey) || (isCompleted && handled.has(childId))) {
+      return { accept: false, clearTimestampless: false };
+    }
+    return { accept: true, clearTimestampless: false };
+  }
+  if (isCompleted && handled.has(childId)) {
+    return { accept: false, clearTimestampless: false };
+  }
+  return { accept: true, clearTimestampless: true };
+}
+
 export function settleFailedSubagentsInKernel(
   cardKernel: SubagentCardKernelController,
   calls: readonly { callId: string }[],
@@ -268,8 +311,8 @@ export function extractHydratedAntigravitySubagents(
 export function buildHydratedSettledMeta(
   card: HydratedAntigravitySubagentCard,
 ): SettledSubagentCallProgressMeta {
+  // msg.turnId 为前进程持久化全局回合号，不能直接作为新适配器局部 turnId 传入 withSessionTurnId 二次加基。
   return {
-    turnId: card.turnId,
     title: card.title,
     rawInput: card.rawInput,
     transcriptIds: [...card.transcriptIds],
@@ -298,11 +341,12 @@ export function hydrateCardInKernel(
     card.status === 'completed' || card.status === 'failed' || card.status === 'canceled'
       ? card.status
       : 'in_progress';
+  // 置 0 让内核在新适配器进程里保持未绑定局部回合号，待真实复醒时再绑定到当前适配器局部回合或哨兵 0。
   cardKernel.submit({
     kind: 'subagent.signal',
     phase: 'settled',
     toolCallId: card.callId,
-    turnId: card.turnId,
+    turnId: 0,
     title: card.title,
     status,
     isBackground: false,

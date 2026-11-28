@@ -7,6 +7,7 @@ import { foldMessages } from '@shared/messageFold';
 import { buildStream, foldFinishedTurns } from '@shared/turnFold';
 import type { EngineEvent, UnifiedMessage } from '@shared/types';
 
+import { SessionUsageRuntimeCoordinator } from '../session/sessionUsageRuntimeCoordinator';
 import { createInvariantLedger, type TurnInvariantViolation } from '../turnInvariantLedger';
 import { antigravityAdapterSeam } from '../../../../test/helpers/engineCompatibility/adapterTestSeams';
 import { FAKE_AGENT_SESSION_ID, createAntigravityHarness, fakeAgentSource, waitFor } from './fixtures/fakeAgent';
@@ -3911,5 +3912,84 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
     const preTx = (finalCard?.content?.progress?.transcript ?? []).map((t) => t.text ?? '').join('\n');
     expect(preTx).toContain('PRE_W1_STEP');
     expect(preTx).toContain('PRE_W2_STEP');
+  });
+
+  it('重启 hydrateSubagents 恢复全局 turnId=2 卡片后再发 Wave 2，经 withSessionTurnId 不得二次叠加 turnIdBase 也不得触发 activity-after-idle', async () => {
+    const childId = '9f400000-0000-4000-8000-000000000001';
+    const turnIdBase = new Map<string, number>([['s-hyd-turn', 2]]);
+    const maxSessionTurnId = new Map<string, number>([['s-hyd-turn', 2]]);
+    const usageCoord = new SessionUsageRuntimeCoordinator({
+      turnIdBase,
+      maxSessionTurnId,
+    } as never);
+    const ledger = createInvariantLedger({ engine: 'antigravity' });
+    const mappedEvents: EngineEvent[] = [];
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 5_000,
+        selfResumedQuietMs: 40,
+      },
+      eventSink: (ev) => {
+        const mapped = usageCoord.withSessionTurnId('s-hyd-turn', ev);
+        mappedEvents.push(mapped);
+        ledger.observe('s-hyd-turn', mapped);
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'send-w2-hyd', kind: 'other', title: 'Run send_message', status: 'completed', rawInput: { Recipient: '${childId}', Message: 'Wave 2 continue' } });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DISPATCHED_W2' } });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-28T02:15:00Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=W2_HYD_DONE\\n</SYSTEM_MESSAGE>' } }), 20);
+        setTimeout(() => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'HYD_W2_CONTINUED' } }), 35);
+      `,
+    });
+    cleanups.push(h.cleanup);
+
+    // 从上一进程（turnId = 2）水合已结清子代理卡
+    h.adapter.hydrateSubagents([
+      {
+        kind: 'tool_call',
+        id: 'msg-hyd-turn-2',
+        turnId: 2,
+        toolCallId: 'call-hyd-turn-2',
+        toolName: 'invoke_subagent',
+        toolKind: 'task',
+        title: 'Hydrated Turn Auditor',
+        status: 'completed',
+        createdAt: 100,
+        content: {
+          text: 'W1_OLD',
+          taskPrompt: 'audit v1',
+          subagent: { transcriptIds: [childId], model: 'gemini-4-hydrogen', modelSource: 'engine' },
+        },
+      } as UnifiedMessage,
+    ]);
+
+    await h.adapter.start();
+    await h.adapter.prompt('继续该子代理');
+    await waitFor(
+      () =>
+        mappedEvents.some(
+          (e) =>
+            e.type === 'tool.upsert' &&
+            e.toolCallId === 'call-hyd-turn-2' &&
+            e.status === 'completed' &&
+            e.content?.subagent?.wave === 2,
+        ) &&
+        mappedEvents.some((e) => e.type === 'text.delta' && e.text.includes('HYD_W2_CONTINUED')),
+      4000,
+    );
+
+    const hydratedMappedUpserts = mappedEvents.filter(
+      (e): e is Extract<EngineEvent, { type: 'tool.upsert' }> =>
+        e.type === 'tool.upsert' && e.toolCallId === 'call-hyd-turn-2',
+    );
+    expect(hydratedMappedUpserts.length).toBeGreaterThanOrEqual(2);
+    // 新适配器局部 turnId=1 + turnIdBase=2 = 3；绝不得因水合旧全局 turnId=2 被二次叠加成 4；
+    // 随后自起续跑回合占局部 turnId=2 → 全局 maxSessionTurnId=4，全程零台账违规。
+    expect(hydratedMappedUpserts.every((e) => e.turnId === 3)).toBe(true);
+    expect(mappedEvents.filter((e) => e.type === 'turn.started').map((e) => e.turnId)).toEqual([3, 4]);
+    expect(maxSessionTurnId.get('s-hyd-turn')).toBe(4);
+    expect(ledger.violations('s-hyd-turn')).toEqual([]);
   });
 });

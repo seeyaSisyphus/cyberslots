@@ -444,5 +444,33 @@ describe('AntigravitySubagentLifecycle', () => {
     expect(marked).toEqual(['round-4-reject']);
     expect(finals).toEqual([]);
     expect(wakeups).toEqual([{ childId: c1, count: 1 }]);
+
+    // 同窗前置 send_message 后子代理失败：onFinalSubagentFailure 必须收到精确 lastWakeupStepIndex
+    const finalFailures: Array<{ childId: string; detail: string; hadWakeupBefore: boolean; lastWakeupStepIndex?: number }> = [];
+    routeTranscriptWindowSteps(
+      [
+        { kind: 'system', stepIndex: 13, subagentMessage: msg1 },
+        { kind: 'planner', stepIndex: 20, toolCalls: [{ resultStepIndex: 21, name: 'send_message', args: { Recipient: c1, Message: 'wake' } }] },
+        { kind: 'generic', stepIndex: 21, status: 'DONE', content: `Message sent to "${c1}".` },
+        { kind: 'system', stepIndex: 25, subagentFailure: { childId: c1, workerName: 'subagent', detail: 'boom w2' } },
+      ],
+      {
+        onBeforeSubagentSteps: () => {},
+        onSwarmSubagentMessage: () => {},
+        onMarkSubagentMessageHandled: () => {},
+        onMarkSubagentFailureHandled: () => {},
+        onFinalSubagentMessage: () => {},
+        onFinalSubagentFailure: (cid, f, hadWakeupBefore, lastWakeupStepIndex) =>
+          finalFailures.push({ childId: cid, detail: f.detail, hadWakeupBefore, lastWakeupStepIndex }),
+        onTrailingSubagentWakeup: () => {},
+        onWorkflowPlannerCall: () => {},
+        onGenericStep: () => false,
+        onBackgroundTaskStarted: () => {},
+        onTaskCompletion: () => {},
+      },
+    );
+    expect(finalFailures).toEqual([
+      { childId: c1, detail: 'boom w2', hadWakeupBefore: true, lastWakeupStepIndex: 21 },
+    ]);
   });
 });

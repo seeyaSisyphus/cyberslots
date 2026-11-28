@@ -3753,6 +3753,19 @@
         "src/renderer/src/components/ChatView.tsx",
         "src/renderer/src/components/RightDock.tsx"
       ]
+    },
+    "722": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/antigravity/antigravitySubagentController.test.ts",
+        "src/main/engine/antigravity/antigravitySubagentLifecycle.test.ts",
+        "src/main/engine/antigravity/antigravityTranscriptWatch.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/antigravity/antigravitySubagentController.ts",
+        "src/main/engine/antigravity/antigravitySubagentLifecycle.ts",
+        "src/main/engine/antigravity/antigravityTranscriptWatch.ts"
+      ]
     }
   }
 }

@@ -418,6 +418,10 @@ export class AntigravitySubagentTranscriptTailer {
     this.ensureTimerIfActive();
   }
 
+  trackedChildCount(callId: string): number {
+    return this.calls.get(callId)?.children.size ?? 0;
+  }
+
   /** 子代理结算：先同步补读遗留增量，再 flush/close 对应 stream，返回卡上当前可写入的 `progress` 快照。 */
   settleChild(
     childId: string,
@@ -544,10 +548,12 @@ export class AntigravitySubagentTranscriptTailer {
     if (!file) return;
 
     if (child.file && child.file !== file) {
-      // 从 transcript.jsonl 切换到 transcript_full.jsonl：保留身份映射与尚未结算的跨界 send_message。
+      // 从 transcript.jsonl 切换到 transcript_full.jsonl：保留身份映射、未结算跨界 send_message 与跨界在途 tool_call。
       child.offset = 0;
       child.skipUntilStepIndex = child.lastStepIndex;
-      child.openedTools.clear();
+      for (const stepIdx of child.openedTools.keys()) {
+        if (stepIdx <= child.lastStepIndex) child.openedTools.delete(stepIdx);
+      }
       preserveAntigravityCursorForResync(child.cursor, child.lastStepIndex);
     }
     child.file = file;
@@ -556,7 +562,9 @@ export class AntigravitySubagentTranscriptTailer {
     try {
       if (prevOffset > 0 && statSync(file).size < prevOffset) {
         child.skipUntilStepIndex = child.lastStepIndex;
-        child.openedTools.clear();
+        for (const stepIdx of child.openedTools.keys()) {
+          if (stepIdx <= child.lastStepIndex) child.openedTools.delete(stepIdx);
+        }
         preserveAntigravityCursorForResync(child.cursor, child.lastStepIndex);
       }
     } catch {
@@ -843,14 +851,21 @@ export async function readAntigravitySubagentTranscriptFile(
     cursor.knownParentIds.push(options.parentSessionId);
   }
   const includeCursor = options.includeCursor === true || options.cursor !== undefined;
+  const includeAnchoredFile =
+    fileSwitched ||
+    reset ||
+    includeCursor ||
+    options.cachedFile !== undefined ||
+    resolve(anchored) !== resolve(filePath);
+  const nextSeqFallback = reset ? 0 : (options.seqBase ?? 0);
   if (fileSize === fromByte) {
     return {
       entries: [],
       nextByte: fileSize,
-      nextSeq: options.seqBase ?? 0,
+      nextSeq: nextSeqFallback,
       ...(reset ? { reset: true } : {}),
       ...(includeCursor ? { cursor } : {}),
-      ...(fileSwitched || reset ? { sessionFile: anchored } : {}),
+      ...(includeAnchoredFile ? { sessionFile: anchored } : {}),
       source: 'file',
     };
   }
@@ -872,11 +887,11 @@ export async function readAntigravitySubagentTranscriptFile(
     return {
       entries: [],
       nextByte: fromByte,
-      nextSeq: options.seqBase ?? 0,
+      nextSeq: nextSeqFallback,
       ...(reset ? { reset: true } : {}),
       ...(tooLarge ? { tooLarge: true } : {}),
       ...(includeCursor ? { cursor } : {}),
-      ...(fileSwitched || reset ? { sessionFile: anchored } : {}),
+      ...(includeAnchoredFile ? { sessionFile: anchored } : {}),
       source: 'file',
     };
   }

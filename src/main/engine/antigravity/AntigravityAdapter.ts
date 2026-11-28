@@ -1938,14 +1938,15 @@ export class AntigravityAdapter
             this.settleSubagentCompletion(msg, false, expectContinuation === undefined ? undefined : { expectContinuation }),
           markSubagentMessageHandled: (msg) => this.subagents.markCompletionHandled(msg),
           markSubagentFailureHandled: (failure) => this.subagents.markFailureHandled(failure),
-          completeSettledWindowWakeup: (msg, stepIndex) =>
-            this.subagents.completeSettledWindowWakeup(msg, undefined, stepIndex),
+          completeSettledWindowWakeup: (msg, stepIndex, wakeupCount) =>
+            this.subagents.completeSettledWindowWakeup(msg, undefined, stepIndex, wakeupCount),
           clearBackgroundFailureLatch: () => {
             this.backgroundFailureLatched = false;
           },
           settleSubagentCompletion: (msg, expectContinuation) =>
             this.settleSubagentCompletion(msg, false, expectContinuation === undefined ? undefined : { expectContinuation }),
-          failSettledWindowWakeup: (failure) => this.subagents.failSettledWindowWakeup(failure),
+          failSettledWindowWakeup: (failure, stepIndex, wakeupCount) =>
+            this.subagents.failSettledWindowWakeup(failure, stepIndex, wakeupCount),
           failWorker: (failure) => this.subagents.failWorker(failure),
           settleSubagentFailure: (failure, settled) =>
             this.settleSubagentFailure(failure, settled as ReturnType<AntigravitySubagentController['failSettledWindowWakeup']> | undefined),
