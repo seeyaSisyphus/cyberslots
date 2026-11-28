@@ -199,6 +199,7 @@ export class TurnOrdering {
   }
 
   retireTurn(sessionId: string, turnId: number): void {
+    if (turnId <= 0) return;
     let retired = this.retiredTurnIds.get(sessionId);
     if (!retired) {
       retired = new Set<number>();

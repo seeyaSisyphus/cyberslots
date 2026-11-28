@@ -329,8 +329,6 @@ export class SessionDispatchAppService {
       this.autoTitleIfDefault(input.sessionId, input.displayText ?? input.text, input.fileRefPaths, input.selections);
     }
 
-    this.deps.xagent?.onParentUserTurn(input.sessionId);
-
     const hasExtras =
       input.selections?.length ||
       input.webDebugCard !== undefined ||
@@ -384,7 +382,7 @@ export class SessionDispatchAppService {
   }
 
   /**
-   * 同步执行前置门禁（忙闸/护栏拼文/autoTitle/xagent），随后后台投递并立即返回受理回执：
+   * 同步执行前置门禁（忙闸/护栏拼文/autoTitle），随后后台投递并立即返回受理回执：
    * 避免远程 RPC 或桌面合流按钮在长回合（800s+）上阻塞。
    */
   dispatchAsync(input: DispatchPromptInput): { accepted: true; messageId: string } {
@@ -421,8 +419,7 @@ export class SessionDispatchAppService {
   }
 
   async steer(input: DispatchSteerInput): Promise<boolean> {
-    this.deps.xagent?.onParentUserTurn(input.sessionId);
-    return invokeTrimmed(this.deps.sessions, this.deps.sessions.steer, [
+    const ok = await invokeTrimmed(this.deps.sessions, this.deps.sessions.steer, [
       input.sessionId,
       input.text,
       input.attachments,
@@ -431,6 +428,10 @@ export class SessionDispatchAppService {
       input.selections,
       input.xagentDispatch,
     ]);
+    if (ok) {
+      this.deps.xagent?.onParentUserTurn(input.sessionId);
+    }
+    return ok;
   }
 
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult> {
@@ -526,7 +527,6 @@ export class SessionDispatchAppService {
       input.onAccepted,
       input.extras,
     );
-    this.deps.xagent?.onParentUserTurn(input.sessionId);
   }
 
   controlGoal(sessionId: string, action: GoalControlAction): Promise<void> {

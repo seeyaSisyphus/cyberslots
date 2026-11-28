@@ -58,6 +58,7 @@ import {
   type RenderTarget,
   type SubagentTranscriptCacheEntry,
 } from './sessionTypes';
+import type { SessionDomainEventPort } from './domainEventPort';
 
 export interface ReconcileLoadedHooks {
   repairCumulativeClaudeUsage?: (messages: UnifiedMessage[], sessionCreatedAt?: number) => UnifiedMessage[];
@@ -106,6 +107,7 @@ export interface PersistenceHost {
   ) => Promise<WorkflowAgentTranscript | undefined>;
   readWorkflowAgentTranscript: (dir: string, agentId: string) => Promise<WorkflowAgentTranscript>;
   stripLegacyStaleCapabilities: (meta: SessionMeta) => boolean | undefined;
+  readonly domainEvents?: Pick<SessionDomainEventPort, 'emitPlanImplemented'>;
 }
 
 /** 持久化、历史整理、全文检索、子代理转录与计划/赛马卡落盘协调器。 */
@@ -284,8 +286,12 @@ export class SessionPersistenceCoordinator {
     const s = this.host.sessions.get(sessionId);
     const cached = this.subagentTranscriptCache.get(key);
     const fileToRead = sessionFile ?? cached?.sessionFile;
-    const fromByte = cached?.source === 'file' ? cached.fromByte : 0;
-    const seqBase = cached?.source === 'file' ? cached.nextSeq : 0;
+    const isAntigravity = subagentTranscriptFileLayoutOf(s?.meta?.engine) === 'antigravity-brain';
+    const needsAntigravityCursorReset =
+      isAntigravity && cached?.source === 'file' && cached.fromByte > 0 && cached.cursor === undefined;
+    const fromByte = cached?.source === 'file' && !needsAntigravityCursorReset ? cached.fromByte : 0;
+    const seqBase = cached?.source === 'file' && !needsAntigravityCursorReset ? cached.nextSeq : 0;
+    const prevCursor = !needsAntigravityCursorReset && cached?.source === 'file' ? cached.cursor : undefined;
     const fileOutcome = await readTaskSubagentTranscriptFile({
       meta: s?.meta,
       userDataDir: this.host.userDataDir,
@@ -293,6 +299,8 @@ export class SessionPersistenceCoordinator {
       fileToRead,
       fromByte,
       seqBase,
+      ...(prevCursor !== undefined ? { cursor: prevCursor } : {}),
+      ...(cached?.source === 'file' && cached.sessionFile ? { cachedFile: cached.sessionFile } : {}),
     });
     if (canCache && !canCache()) {
       return { entries: [], unavailable: true, source: 'file' };
@@ -300,7 +308,8 @@ export class SessionPersistenceCoordinator {
     if (!fileOutcome) return undefined;
     const { result: fileRead, sessionFile: resolvedSessionFile } = fileOutcome;
     if (!fileRead.unavailable && !fileRead.missing) {
-      const base = fileRead.reset || cached?.source !== 'file' ? [] : cached.entries;
+      const base =
+        fileRead.reset || cached?.source !== 'file' || needsAntigravityCursorReset ? [] : cached.entries;
       const merged = base.concat(fileRead.entries);
       const entries =
         merged.length > SUBAGENT_TRANSCRIPT_FILE_MAX_ENTRIES
@@ -317,6 +326,7 @@ export class SessionPersistenceCoordinator {
         ...(fileRead.nextByte !== undefined ? { nextByte: fileRead.nextByte } : {}),
         source: 'file',
         sessionFile: resolvedSessionFile,
+        ...(fileRead.cursor !== undefined ? { cursor: fileRead.cursor } : {}),
       });
       return {
         entries,
@@ -420,7 +430,10 @@ export class SessionPersistenceCoordinator {
       return fileTranscript;
     }
 
-    if (cached?.source === 'rpc-fallback') {
+    const cardWave = card.content?.subagent?.wave ?? 1;
+    const cardActive =
+      card.status !== 'completed' && card.status !== 'failed' && card.status !== 'canceled';
+    if (cached?.source === 'rpc-fallback' && !cardActive && (cached.wave ?? 1) === cardWave) {
       return {
         entries: cached.entries,
         ...(cached.taskPrompt !== undefined ? { taskPrompt: cached.taskPrompt } : {}),
@@ -449,6 +462,7 @@ export class SessionPersistenceCoordinator {
           ...(rpc.nextByte !== undefined ? { nextByte: rpc.nextByte } : {}),
           source: 'rpc-fallback',
           sessionFile: fileToRead,
+          wave: cardWave,
         });
         return {
           ...rpc,
@@ -532,6 +546,7 @@ export class SessionPersistenceCoordinator {
         /* 渲染帧失效：磁盘已是新值，下次水合读到的就是新内容 */
       }
     }
+    this.host.domainEvents?.emitPlanImplemented(sessionId, messageId);
     return true;
   }
 

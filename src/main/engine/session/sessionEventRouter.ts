@@ -190,7 +190,12 @@ export class SessionEventRouter {
     return true;
   }
 
-  onEngineEvent(sessionId: string, event: EngineEvent, adapterEpoch?: number): void {
+  onEngineEvent(
+    sessionId: string,
+    event: EngineEvent,
+    adapterEpoch?: number,
+    options?: { skipTurnInvariants?: boolean },
+  ): void {
     if (this.shouldDropStaleEvent(sessionId, event, adapterEpoch)) return;
     if (captureDeferredStartEvent(this.host.sessions.get(sessionId), event, adapterEpoch)) return;
     if (this.handleBackgroundTaskLedgerFrame(sessionId, event)) return;
@@ -198,7 +203,9 @@ export class SessionEventRouter {
     event = this.host.withSessionTurnId(sessionId, event);
     if (this.host.turnOrdering.dropRetiredEvent(sessionId, event)?.action === 'drop') return;
     this.host.turnOrdering.beforeEngineEvent(sessionId, event);
-    this.host.turnInvariants.observe(sessionId, this.host.sessions.get(sessionId)?.meta.engine, event);
+    if (!options?.skipTurnInvariants) {
+      this.host.turnInvariants.observe(sessionId, this.host.sessions.get(sessionId)?.meta.engine, event);
+    }
     event = this.host.trackTurnOutputDuration(sessionId, event);
     this.host.trackUsageCheckpoint(sessionId, event);
 

@@ -2,7 +2,7 @@
  * domainEventBus + 平行订阅器（DesktopShellSubscriber / RemoteProjectionSubscriber）单测：
  *  1) `emit()` 同步同帧派发（不延后到微任务/定时器，保持与 16ms flushBatchNow 的因果序）；
  *  2) 订阅器异常隔离：一个订阅器抛错经 `log.error` 留痕，绝不阻断其他平行订阅器；
- *  3) `bridgeSessionDomainPort` 将 SessionDomainEventPort 全 6 类事件桥接到总线，退订后干净摘除；
+ *  3) `bridgeSessionDomainPort` 将 SessionDomainEventPort 全 9 类事件桥接到总线，退订后干净摘除；
  *  4) `DesktopShellSubscriber` 与 `RemoteProjectionSubscriber` 平行消费与 XAgent 可见性过滤；
  *  5) `wireClearField` 产生显式 `null` 哨兵（BP-REMOTE-002）。
  */
@@ -106,7 +106,7 @@ describe('domainEventBus', () => {
     );
   });
 
-  it('bridgeSessionDomainPort 同步桥接全 6 类 SessionDomainEventPort 事件，且支持退订', () => {
+  it('bridgeSessionDomainPort 同步桥接全 9 类 SessionDomainEventPort 事件，且支持退订', () => {
     const bus = createDomainEventBus();
     const port = createDomainEventPort();
     const received: string[] = [];
@@ -127,23 +127,32 @@ describe('domainEventBus', () => {
     port.emitEnvelopeBatch([env]);
     port.emitMetasChanged();
     port.emitSessionClosed('s1');
+    port.emitSessionArchived('s1');
+    port.emitUserTurnDispatched('s1');
     port.emitOutboxSnapshot('s1', [qItem]);
     port.emitOutboxConsumed('s1', qItem);
     port.emitSubagentApplied(status);
+    port.emitPlanImplemented('s1', 'm1');
 
     expect(received).toEqual([
       'session.eventsBatch',
       'session.metasChanged',
       'session.closed',
+      'session.archived',
+      'session.userTurnDispatched',
       'outbox.snapshot',
       'outbox.consumed',
       'session.subagentApplied',
+      'session.planImplemented',
     ]);
 
     unsub();
     received.length = 0;
     port.emitMetasChanged();
     port.emitSessionClosed('s1');
+    port.emitSessionArchived('s1');
+    port.emitUserTurnDispatched('s1');
+    port.emitPlanImplemented('s1', 'm2');
     expect(received).toEqual([]);
   });
 
@@ -167,8 +176,10 @@ describe('domainEventBus', () => {
         desktopCalls.push(`readSess:${sid}`);
         throw new Error('desktop shell failed');
       },
+      onParentUserTurn: (sid) => desktopCalls.push(`userTurn:${sid}`),
       onParentTurnEnded: (sid) => desktopCalls.push(`turnEnd:${sid}`),
       onParentSessionClosed: (sid) => desktopCalls.push(`parentClose:${sid}`),
+      onParentSessionArchived: (sid) => desktopCalls.push(`parentArchive:${sid}`),
     };
 
     const fakeRemote = {
@@ -185,6 +196,7 @@ describe('domainEventBus', () => {
         const p = params as { parentSessionId?: string };
         remoteCalls.push(`push:${method}:${p?.parentSessionId ?? ''}`);
       },
+      pushRuntimeFor: (sid: string) => remoteCalls.push(`runtime:${sid}`),
       markSessionUpdated: (sid: string) => remoteCalls.push(`updated:${sid}`),
       rpc: {
         pushCronUpdated: () => remoteCalls.push('cronUpdated'),
@@ -213,7 +225,13 @@ describe('domainEventBus', () => {
     expect(desktopCalls).toContain('readSess:s-vis');
     expect(remoteCalls).toContain('drop:s-vis');
 
-    // XAgent 可见性过滤：归档会话只送桌面，不推远端
+    // 用户回合派发与归档事件经总线透传给 DesktopShellPort
+    bus.emit({ type: 'session.userTurnDispatched', sessionId: 's-vis' });
+    expect(desktopCalls).toContain('userTurn:s-vis');
+    bus.emit({ type: 'session.archived', sessionId: 's-vis' });
+    expect(desktopCalls).toContain('parentArchive:s-vis');
+
+    // XAgent 可见性过滤：归档会话只送桌面，不推远端；askReady 同步刷新远端 runtime 计数
     bus.emit({ type: 'xagent.changed', parentSessionId: 's-arch', tasks: [] });
     expect(desktopCalls).toContain(`ipc:${IPC.xagentTasksChanged}`);
     expect(remoteCalls.some((c) => c.startsWith('push:xagent.tasksChanged'))).toBe(false);
@@ -221,6 +239,10 @@ describe('domainEventBus', () => {
     bus.emit({ type: 'xagent.changed', parentSessionId: 's-vis', tasks: [] });
     expect(remoteCalls).toContain('push:xagent.tasksChanged:s-vis');
     expect(remoteCalls).toContain('updated:s-vis');
+
+    bus.emit({ type: 'xagent.askReady', parentSessionId: 's-vis', tasks: [] });
+    expect(remoteCalls).toContain('push:xagent.askReturnReady:s-vis');
+    expect(remoteCalls).toContain('runtime:s-vis');
 
     // Cron 与初始 Outbox 播种
     bus.emit({ type: 'cron.changed' });
@@ -432,5 +454,38 @@ describe('domainEventBus', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('session.planImplemented：可见会话推送 session.invalidate，隐藏/归档/赛马/XAgent 会话不推（P1-1）', () => {
+    const bus = createDomainEventBus();
+    const pushed: Array<{ method: string; params: unknown }> = [];
+    const fakeRemote = {
+      push: (method: string, params: unknown) => pushed.push({ method, params }),
+    } as unknown as RemoteService;
+    const metas = new Map<string, SessionMeta>([
+      ['s-vis', makeMeta({ id: 's-vis' })],
+      ['s-side', makeMeta({ id: 's-side', sidechat: true })],
+      ['s-arch', makeMeta({ id: 's-arch', archived: true })],
+      ['s-race', makeMeta({ id: 's-race', raceId: 'r1' })],
+      ['s-xagent', makeMeta({ id: 's-xagent', derivedKind: 'xagent' })],
+    ]);
+
+    attachRemoteProjectionSubscriber(bus, {
+      getRemote: () => fakeRemote,
+      settings: { get: () => ({ language: 'zh' }) } as unknown as SettingsStore,
+      sessions: { metaOf: (id) => metas.get(id), outboxSnapshot: () => ({}) },
+    });
+
+    bus.emit({ type: 'session.planImplemented', sessionId: 's-vis', messageId: 'm1' });
+    bus.emit({ type: 'session.planImplemented', sessionId: 's-side', messageId: 'm2' });
+    bus.emit({ type: 'session.planImplemented', sessionId: 's-arch', messageId: 'm3' });
+    bus.emit({ type: 'session.planImplemented', sessionId: 's-race', messageId: 'm4' });
+    bus.emit({ type: 'session.planImplemented', sessionId: 's-xagent', messageId: 'm5' });
+    bus.emit({ type: 'session.planImplemented', sessionId: 'missing', messageId: 'm6' });
+
+    expect(pushed).toEqual([
+      { method: 'session.invalidate', params: { sessionId: 's-vis', reason: 'plan-implemented' } },
+      { method: 'session.invalidate', params: { sessionId: 's-side', reason: 'plan-implemented' } },
+    ]);
   });
 });

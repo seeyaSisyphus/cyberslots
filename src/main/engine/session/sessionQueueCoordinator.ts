@@ -90,6 +90,7 @@ export interface QueueCoordinatorHost {
     extras?: { selections?: ChatSelection[]; displayText?: string },
   ): Promise<void>;
   onQueueConsumed?(sessionId: string, item: QueuedMessage): void;
+  onUserSteerAccepted?(sessionId: string): void;
   onQueueDispatchError?(sessionId: string, item: QueuedMessage, error: unknown): void;
   canDispatchXAgent?(sessionId: string): boolean;
   newId(): string;
@@ -319,6 +320,7 @@ export class SessionQueueCoordinator {
           const goalExtras = item.selections?.length ? { selections: item.selections, displayText: item.text } : undefined;
           await this.host.setGoal(sessionId, engineGoal, item.attachments, item.id, item.commandId, undefined, goalExtras);
         } else {
+          const origin: PromptOrigin = item.source === 'cron' || item.source === 'auto' ? 'auto' : 'user';
           const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
           const delivery = await this.host.prompt(
             sessionId,
@@ -326,7 +328,7 @@ export class SessionQueueCoordinator {
             item.attachments,
             undefined,
             item.id,
-            'user',
+            origin,
             {
               ...(item.selections?.length ? { selections: item.selections } : {}),
               ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
@@ -396,6 +398,9 @@ export class SessionQueueCoordinator {
     }
 
     if (ok) {
+      if (item.source !== 'cron' && item.source !== 'auto') {
+        this.host.onUserSteerAccepted?.(sessionId);
+      }
       const current = this.host.outbox.get(sessionId).find((m) => m.id === itemId);
       let items: QueuedMessage[];
       if (current?.steering) {
@@ -556,6 +561,10 @@ export class SessionQueueCoordinator {
 
   onRetrySettledOrDismissed(sessionId: string): void {
     this.tryDispatchNext(sessionId);
+  }
+
+  onSessionArchived(sessionId: string): void {
+    this.clearDispatchTimer(sessionId);
   }
 
   onSessionUnarchived(sessionId: string): void {
@@ -729,7 +738,7 @@ export class SessionQueueCoordinator {
 
     const s = this.host.sessions.get(sessionId);
     if (!s) return;
-    if (s.meta.archived && nextItem.source !== 'cron' && nextItem.source !== 'auto') return;
+    if (s.meta.archived) return;
 
     const blockedBy = this.blockReason(sessionId, s);
     if (blockedBy) {
@@ -764,7 +773,7 @@ export class SessionQueueCoordinator {
       const head = this.host.outbox.get(sessionId).find((m) => !m.steering);
       if (!head) return;
       if (this.blockedHeadBySession.get(sessionId) === head.id) return;
-      if (currentSession.meta.archived && head.source !== 'cron' && head.source !== 'auto') return;
+      if (currentSession.meta.archived) return;
       if (this.blockReason(sessionId, currentSession)) {
         if (!opts?.noRetry) this.tryDispatchNext(sessionId);
         return;
@@ -881,8 +890,7 @@ export class SessionQueueCoordinator {
         compacting: this.host.isCompacting?.(sessionId) === true,
         dispatching: this.host.isDispatching(sessionId),
         worktreeBusy: this.host.worktreeOpBlocking(sessionId),
-        // cron/auto 排队项的归档门控由 tryDispatchNext 按 source 裁决
-        archived: false,
+        archived: Boolean(s.meta.archived),
         locked: Boolean(s.meta.locked),
         cancelling: this.host.isCancelling?.(sessionId) === true,
       },

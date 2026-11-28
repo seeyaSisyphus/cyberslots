@@ -1550,4 +1550,55 @@ describe('toRemoteMessages — 交互策略字段逐字段透传', () => {
     expect(out[2]).not.toHaveProperty('blocking');
     expect(out[2]).not.toHaveProperty('persistence');
   });
+
+  it('原卡多波次续跑：Wave 1 省略 wave、Wave >= 2 在 toRemoteMessages / toRemoteMessageBody 透传 wave 与 user 转录', async () => {
+    const { toRemoteMessageBody } = await import('./settingsProjection');
+    const wave1 = {
+      kind: 'tool_call',
+      id: 'm-w1',
+      turnId: 1,
+      toolCallId: 'tc-w1',
+      toolName: 'task',
+      toolKind: 'task',
+      title: 'Subagent',
+      status: 'completed',
+      createdAt: 1,
+      content: {
+        text: 'Wave 1 report',
+        subagent: { transcriptIds: ['c1'] },
+      },
+    } as UnifiedMessage;
+    const wave2 = {
+      kind: 'tool_call',
+      id: 'm-w2',
+      turnId: 1,
+      toolCallId: 'tc-w2',
+      toolName: 'task',
+      toolKind: 'task',
+      title: 'Subagent',
+      status: 'completed',
+      createdAt: 2,
+      content: {
+        text: 'Wave 2 report',
+        subagent: { transcriptIds: ['c1'], wave: 2 },
+        progress: {
+          transcript: [
+            { seq: 1, kind: 'text', text: 'Wave 1 report', ts: 1 },
+            { seq: 2, kind: 'user', text: 'Wave 2 prompt', ts: 2 },
+            { seq: 3, kind: 'text', text: 'Wave 2 report', ts: 3 },
+          ],
+        },
+      },
+    } as UnifiedMessage;
+
+    const remote = toRemoteMessages([wave1, wave2], 'zh');
+    expect((remote[0] as Extract<typeof remote[number], { kind: 'tool_call' }>).task?.subagent?.wave).toBeUndefined();
+    const r2 = remote[1] as Extract<typeof remote[number], { kind: 'tool_call' }>;
+    expect(r2.task?.subagent?.wave).toBe(2);
+    expect(r2.task?.progress?.transcript?.[1]).toMatchObject({ kind: 'user', text: 'Wave 2 prompt' });
+
+    const body = toRemoteMessageBody(wave2);
+    expect(body.subagent?.wave).toBe(2);
+    expect(body.progress?.transcript?.[1]).toMatchObject({ kind: 'user', text: 'Wave 2 prompt' });
+  });
 });

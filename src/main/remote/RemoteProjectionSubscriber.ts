@@ -128,6 +128,14 @@ export function attachRemoteProjectionSubscriber(
     bus.on('session.subagentApplied', ({ status }) => {
       deps.getRemote()?.ingestSubagentApplyStatus(status);
     }),
+    bus.on('session.planImplemented', ({ sessionId }) => {
+      const remote = deps.getRemote();
+      if (!remote) return;
+      const meta = deps.sessions.metaOf(sessionId);
+      if (meta && isRemoteEventVisible(meta)) {
+        remote.push('session.invalidate', { sessionId, reason: 'plan-implemented' });
+      }
+    }),
     bus.on('outbox.snapshot', ({ sessionId, items }) => {
       const remote = deps.getRemote();
       if (!remote) return;
@@ -171,6 +179,7 @@ export function attachRemoteProjectionSubscriber(
       const meta = deps.sessions.metaOf(parentSessionId);
       if (meta && isRemoteEventVisible(meta)) {
         remote.push('xagent.askReturnReady', { parentSessionId, tasks: stripXAgentTaskPayloadsForRemote(tasks) });
+        remote.pushRuntimeFor?.(parentSessionId);
       }
     }),
     bus.on('notification.updated', ({ items }) => {

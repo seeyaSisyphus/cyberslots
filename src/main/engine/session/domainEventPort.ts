@@ -17,23 +17,32 @@ import { log } from '../../log/logger';
 
 export type DomainEnvelopeBatchSubscriber = (batch: readonly EngineEventEnvelope[]) => void;
 export type SessionClosedSubscriber = (sessionId: string) => void;
+export type SessionArchivedSubscriber = (sessionId: string) => void;
+export type UserTurnDispatchedSubscriber = (sessionId: string) => void;
 export type OutboxSnapshotSubscriber = (sessionId: string, items: QueuedMessage[]) => void;
 export type OutboxConsumedSubscriber = (sessionId: string, item: QueuedMessage) => void;
 export type SubagentAppliedSubscriber = (status: SubagentApplyStatus) => void;
+export type PlanImplementedSubscriber = (sessionId: string, messageId: string) => void;
 
 export interface SessionDomainEventPort {
   onEnvelopeBatch(listener: DomainEnvelopeBatchSubscriber): () => void;
   onSessionClosed(listener: SessionClosedSubscriber): () => void;
+  onSessionArchived(listener: SessionArchivedSubscriber): () => void;
+  onUserTurnDispatched(listener: UserTurnDispatchedSubscriber): () => void;
   onMetasChanged(listener: () => void): () => void;
   onOutboxSnapshot(listener: OutboxSnapshotSubscriber): () => void;
   onOutboxConsumed(listener: OutboxConsumedSubscriber): () => void;
   onSubagentApplied(listener: SubagentAppliedSubscriber): () => void;
+  onPlanImplemented(listener: PlanImplementedSubscriber): () => void;
   emitEnvelopeBatch(batch: readonly EngineEventEnvelope[]): void;
   emitSessionClosed(sessionId: string): void;
+  emitSessionArchived(sessionId: string): void;
+  emitUserTurnDispatched(sessionId: string): void;
   emitMetasChanged(): void;
   emitOutboxSnapshot(sessionId: string, items: QueuedMessage[]): void;
   emitOutboxConsumed(sessionId: string, item: QueuedMessage): void;
   emitSubagentApplied(status: SubagentApplyStatus): void;
+  emitPlanImplemented(sessionId: string, messageId: string): void;
   clear(): void;
 }
 
@@ -41,10 +50,13 @@ export interface SessionDomainEventPort {
 export function createDomainEventPort(): SessionDomainEventPort {
   const batchListeners = new Set<DomainEnvelopeBatchSubscriber>();
   const closedListeners = new Set<SessionClosedSubscriber>();
+  const archivedListeners = new Set<SessionArchivedSubscriber>();
+  const userTurnListeners = new Set<UserTurnDispatchedSubscriber>();
   const metaListeners = new Set<() => void>();
   const outboxSnapListeners = new Set<OutboxSnapshotSubscriber>();
   const outboxConsumedListeners = new Set<OutboxConsumedSubscriber>();
   const subagentAppliedListeners = new Set<SubagentAppliedSubscriber>();
+  const planImplementedListeners = new Set<PlanImplementedSubscriber>();
 
   return {
     onEnvelopeBatch(listener) {
@@ -54,6 +66,14 @@ export function createDomainEventPort(): SessionDomainEventPort {
     onSessionClosed(listener) {
       closedListeners.add(listener);
       return () => closedListeners.delete(listener);
+    },
+    onSessionArchived(listener) {
+      archivedListeners.add(listener);
+      return () => archivedListeners.delete(listener);
+    },
+    onUserTurnDispatched(listener) {
+      userTurnListeners.add(listener);
+      return () => userTurnListeners.delete(listener);
     },
     onMetasChanged(listener) {
       metaListeners.add(listener);
@@ -71,6 +91,10 @@ export function createDomainEventPort(): SessionDomainEventPort {
       subagentAppliedListeners.add(listener);
       return () => subagentAppliedListeners.delete(listener);
     },
+    onPlanImplemented(listener) {
+      planImplementedListeners.add(listener);
+      return () => planImplementedListeners.delete(listener);
+    },
     emitEnvelopeBatch(batch) {
       if (batch.length === 0) return;
       for (const listener of [...batchListeners]) {
@@ -87,6 +111,24 @@ export function createDomainEventPort(): SessionDomainEventPort {
           listener(sessionId);
         } catch (err) {
           log.error('session', 'domain event sessionClosed listener failed', { sessionId }, err);
+        }
+      }
+    },
+    emitSessionArchived(sessionId) {
+      for (const listener of [...archivedListeners]) {
+        try {
+          listener(sessionId);
+        } catch (err) {
+          log.error('session', 'domain event sessionArchived listener failed', { sessionId }, err);
+        }
+      }
+    },
+    emitUserTurnDispatched(sessionId) {
+      for (const listener of [...userTurnListeners]) {
+        try {
+          listener(sessionId);
+        } catch (err) {
+          log.error('session', 'domain event userTurnDispatched listener failed', { sessionId }, err);
         }
       }
     },
@@ -126,13 +168,25 @@ export function createDomainEventPort(): SessionDomainEventPort {
         }
       }
     },
+    emitPlanImplemented(sessionId, messageId) {
+      for (const listener of [...planImplementedListeners]) {
+        try {
+          listener(sessionId, messageId);
+        } catch (err) {
+          log.error('session', 'domain event planImplemented listener failed', { sessionId, messageId }, err);
+        }
+      }
+    },
     clear() {
       batchListeners.clear();
       closedListeners.clear();
+      archivedListeners.clear();
+      userTurnListeners.clear();
       metaListeners.clear();
       outboxSnapListeners.clear();
       outboxConsumedListeners.clear();
       subagentAppliedListeners.clear();
+      planImplementedListeners.clear();
     },
   };
 }

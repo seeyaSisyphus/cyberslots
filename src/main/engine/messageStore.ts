@@ -34,9 +34,37 @@ import { retainCorruptCopy, writeFileAtomic } from '../util/atomicFile';
 
 /** journal 攒批冲刷间隔（流式期的崩溃丢失窗口上限）。 */
 const JOURNAL_FLUSH_MS = 250;
-/** 快照触发阈值：journal 未快照部分超过该体量即压缩（防长回合 journal 无限增长）。 */
+/** 快照触发基线阈值：小历史（<=4 MiB）沿用 2000 ops / 1 MiB；大历史按当前快照体量自适应放大，
+ *  避免 56 MB 历史每攒 1 MB journal 就触发 ~56 倍写放大。 */
 const SNAPSHOT_OPS_THRESHOLD = 2000;
+const SNAPSHOT_OPS_MAX_THRESHOLD = 10_000;
 const SNAPSHOT_BYTES_THRESHOLD = 1 * 1024 * 1024;
+const SNAPSHOT_ADAPTIVE_RATIO = 0.25;
+const SNAPSHOT_BYTES_MAX_THRESHOLD = 16 * 1024 * 1024;
+/** 大历史自动压缩快照冷却（仅在已有快照 >=4 MiB 时生效；显式 snapshot()/evict() 不受限）。 */
+const LARGE_SNAPSHOT_COOLDOWN_MIN_BYTES = 4 * 1024 * 1024;
+const AUTO_SNAPSHOT_COOLDOWN_MS = 15_000;
+const AUTO_SNAPSHOT_HARD_BYTES_MULTIPLIER = 2;
+/** 快照与常驻观测日志阈值（超过即 warn 留痕，常态记 debug/低频 info 防刷盘）。 */
+const SNAPSHOT_SLOW_WARN_MS = 100;
+const SNAPSHOT_STRINGIFY_WARN_MS = 50;
+const SNAPSHOT_LARGE_WARN_BYTES = 8 * 1024 * 1024;
+const RESIDENT_STATS_INFO_INTERVAL_MS = 5 * 60_000;
+const RESIDENT_STATS_WARN_INTERVAL_MS = 60_000;
+const RESIDENT_STATS_HEAP_WARN_MB = 512;
+const RESIDENT_STATS_SNAP_COUNT_WARN = 10;
+const RESIDENT_STATS_SNAP_BYTES_WARN = 32 * 1024 * 1024;
+
+type SnapshotWriteReason = 'explicit' | 'auto' | 'evict' | 'replaceAll';
+interface SnapshotWriteMeta {
+  reason: SnapshotWriteReason;
+  journalOps?: number;
+  journalBytes?: number;
+}
+
+function toMb(bytes: number): number {
+  return Math.round((bytes / (1024 * 1024)) * 10) / 10;
+}
 
 /** Windows 下 journal 追加的瞬时占用错误（杀软/索引器持句柄）：退避重试。
  *  实证（2026-10-01 本机 `messageStore persist failed` 55 条）：`EPERM: operation
@@ -225,20 +253,27 @@ interface SessionState {
   bytes: number;
   /** 有未落入快照的变更（journal 里还有有效内容）。 */
   dirty: boolean;
-  /** 已产生但尚未写进 journal 文件的 ops。 */
-  pendingOps: MessageOp[];
+  /** 已产生但尚未写进 journal 文件的预序列化 JSONL 行（避免 queueJournal + flush 双次 stringify）。 */
+  pendingLines: string[];
   /** 自上次快照以来 journal 累计的 op 数与估算字节（阈值压缩用）。 */
   journalOps: number;
   journalBytes: number;
+  /** 最近一次全量快照落盘时刻与本会话累计快照次数（大历史冷却与诊断观测用）。 */
+  lastSnapshotAt: number;
+  snapshotCount: number;
   /** 已有快照在链上排队/执行（`snapshot()` 的在飞闸）。
    *  必要性：阈值一旦被越过，`queueJournal` 每个 op 都会再排一个快照 ——
    *  同步突发 1500 条时首次越阈后的 550 条各排一个（实测 605 次全量写）；
    *  流式期则是「单次快照 74ms 窗口内的全部事件」。闸门把这段冗余压成 1 个。 */
   snapInFlight: boolean;
-  /** 最近一遍快照的 `pendingOps` 水位：该水位**之前**的 ops 已进快照，
+  /** 最近一遍快照的 `pendingLines` 水位：该水位**之前**的 ops 已进快照，
    *  任何后续补写（journal）都必须从水位之后开始，否则 appendText 双倍。 */
   snapshotWatermark: number;
   flushTimer?: ReturnType<typeof setTimeout>;
+  /** 大历史自动压缩快照冷却定时器（冷却到期后复检阈值再决定是否压缩）。 */
+  autoSnapTimer?: ReturnType<typeof setTimeout>;
+  /** 冷却期间是否收到过非 awaitFresh 显式压缩请求（如大历史 turn.ended）：到期只要仍脏就落一次快照。 */
+  deferredCompactPending: boolean;
   /** 按会话串行的写链：journal append 与 snapshot 统一排队，保证顺序。 */
   chain: Promise<void>;
 }
@@ -280,6 +315,19 @@ export class MessageStore {
   /** rev 单调下限（淘汰时记录）：`load()` 归零会让 `r<rev>` 内容戳**回退**，
    *  使 usageRowCache 误命中旧行、手机端签名倒退。 */
   private readonly revFloor = new Map<string, number>();
+
+  /** 快照与常驻统计观测计数（随 writeSnapshot / enforceResidentCapFully 输出结构化日志）。 */
+  private totalSnapshots = 0;
+  private totalSnapshotBytes = 0;
+  private totalSnapshotMs = 0;
+  private lastSnapshotMs = 0;
+  private lastStringifyMs = 0;
+  private lastStatsLogAt = Date.now();
+  private snapshotsSinceStats = 0;
+  private snapshotBytesSinceStats = 0;
+  private maxSnapshotMsSinceStats = 0;
+  private maxStringifyMsSinceStats = 0;
+  private evictionsSinceStats = 0;
 
   // ------------------------------------------------------------ 读取
 
@@ -465,6 +513,7 @@ export class MessageStore {
   /** 整包替换（fork/切引擎的历史复制：新会话直接落全量快照，无 journal 积压）。 */
   replaceAll(sessionId: string, messages: UnifiedMessage[]): void {
     const st = this.state(sessionId);
+    this.clearAutoSnapTimer(st);
     st.messages = messages.slice();
     st.rev += 1;
     st.lastMutatedAt = Date.now();
@@ -474,11 +523,15 @@ export class MessageStore {
       const epoch = st.rev;
       const opsAtStart = st.journalOps;
       const bytesAtStart = st.journalBytes;
-      // 同 snapshot()：本遍快照的 pendingOps 水位（整包替换时 st.messages 已整体
+      // 同 snapshot()：本遍快照的 pendingLines 水位（整包替换时 st.messages 已整体
       // 换新，此刻缓冲里的 ops 会随快照落地，不得再重复写进新 journal）。
-      const pendingAtEpoch = st.pendingOps.length;
+      const pendingAtEpoch = st.pendingLines.length;
       const snapshot = st.messages;
-      await this.writeSnapshot(sessionId, snapshot);
+      await this.writeSnapshot(sessionId, snapshot, {
+        reason: 'replaceAll',
+        journalOps: opsAtStart,
+        journalBytes: bytesAtStart,
+      });
       st.journalOps = Math.max(0, st.journalOps - opsAtStart);
       st.journalBytes = Math.max(0, st.journalBytes - bytesAtStart);
       if (st.rev !== epoch) {
@@ -491,8 +544,17 @@ export class MessageStore {
         return;
       }
       await this.resetJournal(sessionId);
-      st.dirty = false;
-      st.pendingOps = [];
+      // 审慎处理 await resetJournal 期间新到的 ops：只剥离已进本遍快照的 pendingAtEpoch 之前部分，
+      // 新到的保留并立即补写进新 journal，避免无条件清空导致丢数据或误标 clean。
+      st.pendingLines = st.pendingLines.slice(pendingAtEpoch);
+      if (st.rev !== epoch || st.pendingLines.length > 0) {
+        st.dirty = true;
+        if (st.pendingLines.length > 0) {
+          await this.appendPendingInline(sessionId, st, 0);
+        }
+      } else {
+        st.dirty = false;
+      }
     });
   }
 
@@ -516,7 +578,10 @@ export class MessageStore {
    *  刻意**不**顺手快照：journal 本身就是完整的崩溃恢复体（重放可还原），
    *  退出时逐会话快照会让大历史会话拖慢退出；快照由 turn.ended/淘汰/阈值负责。 */
   async flushAll(): Promise<void> {
-    for (const [id, st] of this.states) this.flushJournalNow(id, st);
+    for (const [id, st] of this.states) {
+      this.clearAutoSnapTimer(st);
+      this.flushJournalNow(id, st);
+    }
     // 在飞淘汰同样要等：它们的快照写链尚未落地，漏等会在退出路径丢尾部数据
     // （evict 现在由常驻预算高频触发，不再是 close/suspend 的稀有时刻）。
     await Promise.allSettled([
@@ -533,27 +598,50 @@ export class MessageStore {
    *  排空（含在飞 pass），若期间产生了未落盘变更（dirty）则再排一遍。
    *  阈值路径（`queueJournal` 触发）保持 false：那里重复调用是冗余的，合并掉正是
    *  在飞闸的目的（否则同步突发 1500 条会排 550 个全量快照）。 */
-  async snapshot(sessionId: string, opts?: { awaitFresh?: boolean }): Promise<void> {
+  async snapshot(sessionId: string, opts?: { awaitFresh?: boolean; reason?: SnapshotWriteReason }): Promise<void> {
     const st = this.states.get(sessionId);
     if (!st) return;
+    const reason = opts?.reason ?? 'explicit';
+    // 大历史（>=4 MiB 且已有磁盘快照）的非 awaitFresh 压缩（含 turn.ended 触发）：
+    //  1) 干净态直接零写入跳过（避免 58 MB 空转 stringify/重写）；
+    //  2) 15s 冷却窗内且 journal 未破 2x 硬上限时：立即冲刷 journal 保障崩溃安全，并延后到冷却到期再压快照。
+    if (!opts?.awaitFresh && st.bytes >= LARGE_SNAPSHOT_COOLDOWN_MIN_BYTES && st.lastSnapshotAt > 0) {
+      if (!st.dirty) return;
+      const { bytes: bytesLimit } = this.snapshotThresholds(st.bytes);
+      const hardBytesLimit = bytesLimit * AUTO_SNAPSHOT_HARD_BYTES_MULTIPLIER;
+      const elapsed = Date.now() - st.lastSnapshotAt;
+      if (elapsed < AUTO_SNAPSHOT_COOLDOWN_MS && st.journalBytes <= hardBytesLimit) {
+        this.flushJournalNow(sessionId, st);
+        st.deferredCompactPending = true;
+        this.armAutoSnapTimer(sessionId, st, AUTO_SNAPSHOT_COOLDOWN_MS - elapsed);
+        return;
+      }
+    }
+    this.clearAutoSnapTimer(st);
     // 在飞快照闸：已有快照在链上排队/执行时，本次请求由那一遍覆盖。
-    // 必要性（2026-09-29 实测）：阈值一旦被越过，**后续每个事件都会再排一个
-    // 快照**（`queueJournal` 每个 op 都判一次阈值）。同步突发 1500 条时首次
-    // 越阈后的 550 条各排一个 → 550 次全量写；流式期则是「单次快照 74ms 窗口
-    // 内的全部事件」。闸门把「越阈到首次扣除之间」的冗余入队压成 1 个。
     if (st.snapInFlight) {
-      if (!opts?.awaitFresh) return;
-      // 显式 await：等含在飞 pass 的链排空；若期间有新变更（dirty）则再排一遍，
-      // 保证「本次调用时已完成的变更」一定进快照。
       await st.chain.catch(() => undefined);
-      if (!st.dirty || st.snapInFlight) return;
+      if (!opts?.awaitFresh) return;
+      // 竞态防线（P0）：await 期间若被 evict() 摘出 states，严禁在已淘汰的 st 上再排 S2
+      // （evict 尾部会置空 st.messages = []，再排快照会把磁盘 .json 覆盖成 []）；
+      // 等 evict 自己的写链落地即可满足 awaitFresh。
+      if (this.states.get(sessionId) !== st) {
+        await st.chain.catch(() => undefined);
+        return;
+      }
+      if (!st.dirty) return;
+      // 若上一遍的 finally 已同步启动新一轮压缩（必然捕获本调用前全部变更），等它落地即可满足 M1。
+      if (st.snapInFlight) {
+        await st.chain.catch(() => undefined);
+        return;
+      }
     }
     st.snapInFlight = true;
     this.enqueue(sessionId, st, async () => {
       // try/finally 兜住闸门：writeSnapshot/resetJournal 抛错时若不解锁，
       // 该会话将**永不再快照**（journal 无限增长）—— 比崩溃更隐蔽的故障。
       try {
-        // 内联冲刷：相位闸已拦住 flushJournalNow 的排队路径，这里的 pendingOps
+        // 内联冲刷：相位闸已拦住 flushJournalNow 的排队路径，这里的 pendingLines
         // 必须由本 pass 在**快照之前**落盘 —— 顺序红线（journal 先含全部 ops，
         // 快照才可覆盖它；反了就是「快照含 op 而 journal 没有」的不可重放态）。
         await this.appendPendingInline(sessionId, st);
@@ -565,65 +653,49 @@ export class MessageStore {
         // JSON.stringify 同处一个同步块，中间不会插进新 op）。
         const opsAtStart = st.journalOps;
         const bytesAtStart = st.journalBytes;
-        // **本遍快照的 pendingOps 水位**：此刻仍在缓冲里的 ops（开头冲刷之后新到的）
+        // **本遍快照的 pendingLines 水位**：此刻仍在缓冲里的 ops（开头冲刷之后新到的）
         // 会随 st.messages 一起进本次快照，但它们**尚未落 journal**。下方补写
         // journal 时只能写**这个水位之后**新到的 —— 否则会把「已进快照的 ops」
         // 重复写进新 journal，崩溃重放时 `appendText` 非幂等（`text + op.text`）
         // 即文本双倍拼接。水位在快照捕获点读，且闸期间只增不减（flush 全被相位闸
-        // 拦住，只有本 pass 自己清空 pendingOps）。
-        const pendingAtEpoch = st.pendingOps.length;
+        // 拦住，只有本 pass 自己清空 pendingLines）。
+        const pendingAtEpoch = st.pendingLines.length;
         st.snapshotWatermark = pendingAtEpoch;
         const snapshot = st.messages;
-        await this.writeSnapshot(sessionId, snapshot);
+        await this.writeSnapshot(sessionId, snapshot, {
+          reason,
+          journalOps: opsAtStart,
+          journalBytes: bytesAtStart,
+        });
         // 计数扣除**必须在 epoch 分支之外**：流式期 rev 恒变，把它放进分支里
-        // 会让计数永不归零 → `queueJournal` 的阈值判据（2000 ops / 1MB）永久
-        // 超限 → 退化成「每个引擎事件都排一次全量快照」（2026-09-29 实测主进程
-        // 198% CPU / 59.9 MB/s 写入）。扣除留下的是「取快照之后新到的 ops」，
-        // 由下一次阈值/回合边界收敛。
+        // 会让计数永不归零 → `queueJournal` 的阈值判据永久超限 → 退化成
+        // 「每个引擎事件都排一次全量快照」（2026-09-29 实测主进程 198% CPU / 59.9 MB/s 写入）。
         st.journalOps = Math.max(0, st.journalOps - opsAtStart);
         st.journalBytes = Math.max(0, st.journalBytes - bytesAtStart);
         if (st.rev !== epoch) {
           // 链窗口内又有新变更。**此时 journal 里含的是「已进快照的 ops」**：
-          // 直接留着会让崩溃重启时重放它们 —— `put` 幂等所以无害，但
-          // `appendText` **非幂等**（`text + op.text`），流式期重启即文本双倍
-          // 拼接。正确做法：删掉陈旧 journal（快照已含其内容），只补写快照
-          // **之后**新到的 ops（水位之后的那些）。
+          // 删掉陈旧 journal（快照已含其内容），只补写快照**之后**新到的 ops（水位之后的那些）。
           await this.resetJournal(sessionId);
           st.dirty = true;
           await this.appendPendingInline(sessionId, st, pendingAtEpoch);
           return;
         }
         await this.resetJournal(sessionId);
-        st.dirty = false;
-        // 成功路径必须消费掉水位内的 ops（审核阻断项 B2，实测 'AAACCC' → 'AAACCCCCC'）：
-        // 它们是「内联冲刷之后、epoch 捕获之前」到达的，**已进本遍快照**，但仍留在
-        // pendingOps 里。此刻 journal 已重置、dirty=false，下一个冲刷点（250ms
-        // flushTimer / turn.ended 的 flush() / 淘汰）会把它们当成新变更写进 journal
-        // → 重放时 appendText 非幂等（text + op.text）即双倍拼接。
-        // 水位之前的 ops 已进快照 → 丢弃；水位之后的尚未进快照 → 留给 finally 补臂。
-        st.pendingOps = st.pendingOps.slice(st.snapshotWatermark);
+        // 成功路径必须消费掉水位内的 ops（审核阻断项 B2）；若 await resetJournal 期间
+        // 又有新 op 到达（rev !== epoch 或 pendingLines 水位后非空），必须保持 dirty=true，
+        // 防止被读路径误判干净而跳过快照直接淘汰（违反不变量 1）。
+        st.pendingLines = st.pendingLines.slice(st.snapshotWatermark);
+        st.dirty = st.rev !== epoch || st.pendingLines.length > 0;
       } finally {
         // 写盘已完成、计数已扣除 → 解锁。
         st.snapInFlight = false;
         // **补臂**：闸期间 `flushJournalNow` 被拦下时**清掉了 flushTimer 且未重排**，
-        // 若此后没有新 op 到达，那些 pendingOps 会一直留在内存（空闲会话落盘窗口
-        // 无界，旧行为恒 ≤250ms）。解锁后补一次：此刻闸已关，走正常排队路径。
-        // 此刻 `pendingOps` 里只剩「尚未进快照」的 ops（成功路径上面已按水位 slice、
-        // `rev !== epoch` 分支已按水位补写过），故无条件补写是安全的。
-        if (st.pendingOps.length > 0) {
+        // 解锁后补一次，确保未进快照的 ops 不会无限期留在内存。
+        if (st.pendingLines.length > 0) {
           this.flushJournalNow(sessionId, st);
         }
-        // **阈值复检**（审核次要项 m1）：扣除后若仍超阈值，说明**本遍写盘窗口内**
-        // 又到了一大块（>1MB / >2000 ops）。此前只在「下一个 op 到达」时才重新
-        // 触发，若会话随即安静，journal 就停在阈值之上（实测 1.47MB > 1MB 阈值）。
-        // 这里补一次复检：不会成环 —— 本遍已扣除，残余只可能来自写窗口内新到的
-        // ops，下一遍会把它们纳入快照并再次扣除。
-        if (
-          !st.snapInFlight &&
-          (st.journalOps > SNAPSHOT_OPS_THRESHOLD || st.journalBytes > SNAPSHOT_BYTES_THRESHOLD)
-        ) {
-          void this.snapshot(sessionId);
-        }
+        // **阈值复检**（审核次要项 m1）：统一经自适应阈值 + 大历史冷却调度，防止慢快照窗内连环重写。
+        this.maybeScheduleAutoSnapshot(sessionId, st);
       }
     });
     await st.chain.catch(() => undefined);
@@ -634,10 +706,12 @@ export class MessageStore {
   evict(sessionId: string): Promise<void> {
     const st = this.states.get(sessionId);
     if (!st) return Promise.resolve();
+    this.evictionsSinceStats += 1;
     if (st.flushTimer) {
       clearTimeout(st.flushTimer);
       st.flushTimer = undefined;
     }
+    this.clearAutoSnapTimer(st);
     // rev 单调下限：`load()` 会从 0 起算，内容戳因此回退（缓存误命中/签名倒退）。
     const floor = this.revFloor.get(sessionId) ?? 0;
     if (st.rev > floor) this.revFloor.set(sessionId, st.rev);
@@ -655,12 +729,12 @@ export class MessageStore {
           .then(() => {
             if (!this.states.has(sessionId)) {
               st.messages = [];
-              st.pendingOps = [];
+              st.pendingLines = [];
             }
           });
       } else {
         st.messages = [];
-        st.pendingOps = [];
+        st.pendingLines = [];
       }
       return Promise.resolve();
     }
@@ -670,9 +744,15 @@ export class MessageStore {
     // 失去内容来源 —— 实测：数据静默丢失）。
     this.flushJournalNow(sessionId, st);
     const epoch = st.rev;
+    const opsAtStart = st.journalOps;
+    const bytesAtStart = st.journalBytes;
     const snapshot = st.messages;
     this.enqueue(sessionId, st, async () => {
-      await this.writeSnapshot(sessionId, snapshot);
+      await this.writeSnapshot(sessionId, snapshot, {
+        reason: 'evict',
+        journalOps: opsAtStart,
+        journalBytes: bytesAtStart,
+      });
       if (st.rev !== epoch) {
         // 淘汰窗口内又变更：快照已落后，journal 必须保留（不变量 1 靠下一次
         // 淘汰/回合边界快照收敛），dirty 如实保持。
@@ -690,7 +770,7 @@ export class MessageStore {
       // 写成空（journal 已重置 → 无恢复来源）。以「是否仍在 states」为判据。
       if (!this.states.has(sessionId)) {
         st.messages = [];
-        st.pendingOps = [];
+        st.pendingLines = [];
       }
     });
     // 写链在飞期间必须留在 pendingEvict：否则 `state()` 会重新 load 出第二份
@@ -724,7 +804,8 @@ export class MessageStore {
     const st = this.states.get(sessionId);
     if (st) {
       if (st.flushTimer) clearTimeout(st.flushTimer);
-      st.pendingOps = [];
+      this.clearAutoSnapTimer(st);
+      st.pendingLines = [];
       st.dirty = false;
       await st.chain.catch(() => undefined);
       this.states.delete(sessionId);
@@ -856,7 +937,7 @@ export class MessageStore {
         this.states.size <= MessageStore.MAX_RESIDENT_SESSIONS &&
         this.residentBytes() <= MessageStore.MAX_RESIDENT_BYTES
       ) {
-        return;
+        break;
       }
       const cleanVictim = this.pickVictim(protectId, { cleanOnly: true });
       if (cleanVictim) {
@@ -864,9 +945,10 @@ export class MessageStore {
         continue; // 干净淘汰同步释放，无需等链
       }
       const victim = this.pickVictim(protectId);
-      if (!victim) return; // 只剩保护会话 → 允许超预算
+      if (!victim) break; // 只剩保护会话 → 允许超预算
       await this.evict(victim).catch(() => undefined);
     }
+    this.maybeLogResidentStats();
   }
 
   /** 按需淘汰（warmup 自清等）：保护会话与在飞淘汰一律跳过。 */
@@ -892,6 +974,61 @@ export class MessageStore {
       pendingEvict: this.pendingEvict.size,
       revFloor: this.revFloor.size,
     };
+  }
+
+  /** 快照写盘累积诊断（次数、总字节、耗时、最近一次耗时）。 */
+  snapshotStats(): {
+    count: number;
+    totalBytes: number;
+    totalMs: number;
+    lastMs: number;
+    lastStringifyMs: number;
+  } {
+    return {
+      count: this.totalSnapshots,
+      totalBytes: this.totalSnapshotBytes,
+      totalMs: Math.round(this.totalSnapshotMs * 10) / 10,
+      lastMs: Math.round(this.lastSnapshotMs * 10) / 10,
+      lastStringifyMs: Math.round(this.lastStringifyMs * 10) / 10,
+    };
+  }
+
+  /** 周期性消费 residentStats() 与主进程 heap 指标：常态每 5 分钟 info，一旦超预算/高频快照/高堆占即按 60s 节流 warn。 */
+  private maybeLogResidentStats(): void {
+    const now = Date.now();
+    const elapsed = now - this.lastStatsLogAt;
+    const stats = this.residentStats();
+    const mem = process.memoryUsage();
+    const heapUsedMb = toMb(mem.heapUsed);
+    const elevated =
+      stats.bytes > MessageStore.MAX_RESIDENT_BYTES ||
+      heapUsedMb >= RESIDENT_STATS_HEAP_WARN_MB ||
+      this.snapshotsSinceStats >= RESIDENT_STATS_SNAP_COUNT_WARN ||
+      this.snapshotBytesSinceStats >= RESIDENT_STATS_SNAP_BYTES_WARN;
+    const minInterval = elevated ? RESIDENT_STATS_WARN_INTERVAL_MS : RESIDENT_STATS_INFO_INTERVAL_MS;
+    if (elapsed < minInterval) return;
+
+    this.lastStatsLogAt = now;
+    const payload = {
+      ...stats,
+      heapUsedMb,
+      heapTotalMb: toMb(mem.heapTotal),
+      rssMb: toMb(mem.rss),
+      externalMb: toMb(mem.external),
+      snapshots: this.snapshotsSinceStats,
+      snapshotBytes: this.snapshotBytesSinceStats,
+      maxSnapshotMs: Math.round(this.maxSnapshotMsSinceStats * 10) / 10,
+      maxStringifyMs: Math.round(this.maxStringifyMsSinceStats * 10) / 10,
+      evictions: this.evictionsSinceStats,
+      windowMs: elapsed,
+    };
+    this.snapshotsSinceStats = 0;
+    this.snapshotBytesSinceStats = 0;
+    this.maxSnapshotMsSinceStats = 0;
+    this.maxStringifyMsSinceStats = 0;
+    this.evictionsSinceStats = 0;
+    if (elevated) log.warn('messageStore', 'resident stats elevated', payload);
+    else log.info('messageStore', 'resident stats', payload);
   }
 
   private pickVictim(protectId?: string, opts?: { cleanOnly?: boolean }): string | undefined {
@@ -1007,77 +1144,134 @@ export class MessageStore {
       // `claude/cumulativeUsageRepair`。
       // journal 重放同样标脏：淘汰前必须把增量固化进快照，维持「未驻留 ⇒ 快照完整」。
       dirty: reconciled || replayedJournal,
-      pendingOps: [],
+      pendingLines: [],
       journalOps: 0,
       journalBytes: 0,
+      lastSnapshotAt: 0,
+      snapshotCount: 0,
       snapInFlight: false,
       snapshotWatermark: 0,
+      deferredCompactPending: false,
       chain: Promise.resolve(),
     };
   }
 
-  /** ops 入队：先进内存缓冲（250ms 攒批冲刷），过阈值顺手调度快照压缩。 */
+  private clearAutoSnapTimer(st: SessionState): void {
+    if (st.autoSnapTimer) {
+      clearTimeout(st.autoSnapTimer);
+      st.autoSnapTimer = undefined;
+    }
+    st.deferredCompactPending = false;
+  }
+
+  private armAutoSnapTimer(sessionId: string, st: SessionState, remainingMs: number): void {
+    if (st.autoSnapTimer) return;
+    const delay = Math.max(50, remainingMs);
+    st.autoSnapTimer = setTimeout(() => {
+      st.autoSnapTimer = undefined;
+      const cur = this.states.get(sessionId);
+      if (cur !== st) return;
+      if (cur.deferredCompactPending) {
+        cur.deferredCompactPending = false;
+        if (cur.dirty && !cur.snapInFlight) {
+          void this.snapshot(sessionId, { reason: 'auto' });
+        }
+        return;
+      }
+      this.maybeScheduleAutoSnapshot(sessionId, cur);
+    }, delay);
+    st.autoSnapTimer.unref?.();
+  }
+
+  private snapshotThresholds(snapshotBytes: number): { ops: number; bytes: number } {
+    const bytes = Math.min(
+      SNAPSHOT_BYTES_MAX_THRESHOLD,
+      Math.max(SNAPSHOT_BYTES_THRESHOLD, Math.round(snapshotBytes * SNAPSHOT_ADAPTIVE_RATIO)),
+    );
+    const scale = bytes / SNAPSHOT_BYTES_THRESHOLD;
+    const ops = Math.min(
+      SNAPSHOT_OPS_MAX_THRESHOLD,
+      Math.max(SNAPSHOT_OPS_THRESHOLD, Math.round(SNAPSHOT_OPS_THRESHOLD * scale)),
+    );
+    return { ops, bytes };
+  }
+
+  /** 自动压缩快照调度：按当前快照体量自适应阈值 + 大历史（>=4 MiB）最小冷却间隔。 */
+  private maybeScheduleAutoSnapshot(sessionId: string, st: SessionState): void {
+    if (st.snapInFlight) return;
+    const { ops: opsLimit, bytes: bytesLimit } = this.snapshotThresholds(st.bytes);
+    if (st.journalOps <= opsLimit && st.journalBytes <= bytesLimit) return;
+
+    if (st.bytes >= LARGE_SNAPSHOT_COOLDOWN_MIN_BYTES && st.lastSnapshotAt > 0) {
+      const hardBytesLimit = bytesLimit * AUTO_SNAPSHOT_HARD_BYTES_MULTIPLIER;
+      const elapsed = Date.now() - st.lastSnapshotAt;
+      if (elapsed < AUTO_SNAPSHOT_COOLDOWN_MS && st.journalBytes <= hardBytesLimit) {
+        this.armAutoSnapTimer(sessionId, st, AUTO_SNAPSHOT_COOLDOWN_MS - elapsed);
+        return;
+      }
+    }
+    this.clearAutoSnapTimer(st);
+    void this.snapshot(sessionId, { reason: 'auto' });
+  }
+
+  /** ops 入队：预序列化进内存缓冲（250ms 攒批冲刷），过自适应阈值顺手调度快照压缩。 */
   private queueJournal(sessionId: string, st: SessionState, ops: MessageOp[]): void {
     if (ops.length === 0) return;
-    st.pendingOps.push(...ops);
+    let addedBytes = 0;
+    for (const op of ops) {
+      const line = JSON.stringify(op);
+      st.pendingLines.push(line);
+      addedBytes += line.length + 1;
+    }
     st.dirty = true;
     st.journalOps += ops.length;
-    for (const op of ops) st.journalBytes += JSON.stringify(op).length + 1;
+    st.journalBytes += addedBytes;
     if (!st.flushTimer) {
       st.flushTimer = setTimeout(() => this.flushJournalNow(sessionId, st), JOURNAL_FLUSH_MS);
       st.flushTimer.unref?.();
     }
-    if (st.journalOps > SNAPSHOT_OPS_THRESHOLD || st.journalBytes > SNAPSHOT_BYTES_THRESHOLD) {
-      void this.snapshot(sessionId);
-    }
+    this.maybeScheduleAutoSnapshot(sessionId, st);
   }
 
-  /** 把 pendingOps 的**第 from 个起**内联追加进 journal（**不排队**，调用方自持顺序）。
-   *  用于快照 pass 内部：相位闸拦住了 flushJournalNow 的排队路径，且 pass 必须
-   *  在「快照之前」或「重置 journal 之后」这两个正确时点落盘。
-   *
+  /** 把 pendingLines 的**第 from 个起**内联追加进 journal（**不排队**，调用方自持顺序）。
    *  `from` = 本遍快照的水位（`pendingAtEpoch`）：**只写水位之后的 ops**。
-   *  水位之前（含）的那些已进本遍快照，若一并写进新 journal，崩溃重放时
-   *  `appendText` 非幂等（`text + op.text`）即文本双倍拼接 —— 这是必须守住的
-   *  数据安全红线，不是优化。 */
-  private appendPendingInline(sessionId: string, st: SessionState, from = 0): Promise<void> {
-    if (st.pendingOps.length <= from) {
-      st.pendingOps = from > 0 ? [] : st.pendingOps;
-      return Promise.resolve();
+   *  写盘彻底失败时放回缓冲头并标脏，与 flushJournalNow 保持同等数据安全底线。 */
+  private async appendPendingInline(sessionId: string, st: SessionState, from = 0): Promise<void> {
+    if (st.pendingLines.length <= from) {
+      if (from > 0) st.pendingLines = [];
+      return;
     }
-    const tail = st.pendingOps.slice(from);
-    st.pendingOps = [];
-    const lines = tail.map((op) => JSON.stringify(op)).join('\n') + '\n';
+    const tail = st.pendingLines.slice(from);
+    st.pendingLines = [];
+    const lines = tail.join('\n') + '\n';
     mkdirSync(this.dir(), { recursive: true });
-    return appendFile(this.journalFile(sessionId), lines, 'utf8');
+    try {
+      await appendFileWithRetry(this.journalFile(sessionId), lines);
+    } catch (err) {
+      st.pendingLines = [...tail, ...st.pendingLines];
+      st.dirty = true;
+      throw err;
+    }
   }
 
-  /** 立即把缓冲 ops 追加进 journal 文件（串行链尾）。
-   *  **相位闸**：有快照在飞时不另起链任务 —— 否则该 flush 会排在快照任务之后
-   *  执行，把「已进快照的 ops」重新写进 journal；而 `appendText` **非幂等**
-   *  （`messageOps.ts` 是 `text + op.text`），重放即双倍拼接（真数据损坏）。
-   *  这些 ops 留给快照 pass 的**内联冲刷**（在快照之前落盘，顺序才正确）。 */
+  /** 立即把缓冲 ops 追加进 journal 文件（串行链尾）。 */
   private flushJournalNow(sessionId: string, st: SessionState): void {
     if (st.flushTimer) {
       clearTimeout(st.flushTimer);
       st.flushTimer = undefined;
     }
-    if (st.pendingOps.length === 0) return;
+    if (st.pendingLines.length === 0) return;
     if (st.snapInFlight) return;
-    const ops = st.pendingOps;
-    const lines = ops.map((op) => JSON.stringify(op)).join('\n') + '\n';
-    st.pendingOps = [];
+    const batch = st.pendingLines;
+    const lines = batch.join('\n') + '\n';
+    st.pendingLines = [];
     this.enqueue(sessionId, st, async () => {
       mkdirSync(this.dir(), { recursive: true });
       try {
         await appendFileWithRetry(this.journalFile(sessionId), lines);
       } catch (err) {
-        // **落盘彻底失败时把 ops 放回缓冲**（数据安全底线）：这些 op 尚未进入任何
-        // 快照，丢弃即永久丢失（本机 b26049dc 会话的 user turnId 序列缺整个 turn 5
-        // 就是这类丢失的实证）。放回后由下一次冲刷点重试；重复放回不会双写 ——
-        // 失败的 append 没有写进文件，而 `put` 本身幂等、`appendText` 只在成功
-        // 写入后才可能被重放（快照水位与 journal 重置的顺序红线不受影响）。
-        st.pendingOps = [...ops, ...st.pendingOps];
+        // 落盘彻底失败时把原序列放回缓冲头，由下次冲刷点重试。
+        st.pendingLines = [...batch, ...st.pendingLines];
         st.dirty = true;
         throw err;
       }
@@ -1093,14 +1287,57 @@ export class MessageStore {
     });
   }
 
-  private async writeSnapshot(sessionId: string, messages: UnifiedMessage[]): Promise<void> {
+  private async writeSnapshot(
+    sessionId: string,
+    messages: UnifiedMessage[],
+    meta?: SnapshotWriteMeta,
+  ): Promise<void> {
     mkdirSync(this.dir(), { recursive: true });
+    const t0 = performance.now();
     const payload = JSON.stringify(messages);
+    const stringifyMs = performance.now() - t0;
     await writeFileAtomic(this.snapshotFile(sessionId), payload);
-    // 常驻体量随快照同步（供预算判定）：state 可能已被淘汰（写链自持引用），
-    // 故经 states 现取，取不到就只更新磁盘、不动内存估算。
+    const writeMs = performance.now() - t0;
+    const bytes = payload.length;
+    // 常驻体量与冷却时钟随快照同步：state 可能已被淘汰，现取不到只记全局观测。
     const st = this.states.get(sessionId);
-    if (st) st.bytes = payload.length;
+    let sessionCount = 1;
+    if (st) {
+      st.bytes = bytes;
+      st.lastSnapshotAt = Date.now();
+      st.snapshotCount += 1;
+      sessionCount = st.snapshotCount;
+    }
+    this.totalSnapshots += 1;
+    this.totalSnapshotBytes += bytes;
+    this.totalSnapshotMs += writeMs;
+    this.lastSnapshotMs = writeMs;
+    this.lastStringifyMs = stringifyMs;
+    this.snapshotsSinceStats += 1;
+    this.snapshotBytesSinceStats += bytes;
+    if (writeMs > this.maxSnapshotMsSinceStats) this.maxSnapshotMsSinceStats = writeMs;
+    if (stringifyMs > this.maxStringifyMsSinceStats) this.maxStringifyMsSinceStats = stringifyMs;
+
+    const slowOrLarge =
+      writeMs >= SNAPSHOT_SLOW_WARN_MS ||
+      stringifyMs >= SNAPSHOT_STRINGIFY_WARN_MS ||
+      bytes >= SNAPSHOT_LARGE_WARN_BYTES;
+    const mem = slowOrLarge ? process.memoryUsage() : undefined;
+    const data = {
+      sessionId,
+      reason: meta?.reason ?? 'explicit',
+      count: this.totalSnapshots,
+      sessionCount,
+      messages: messages.length,
+      bytes,
+      stringifyMs: Math.round(stringifyMs * 10) / 10,
+      writeMs: Math.round(writeMs * 10) / 10,
+      ...(meta?.journalOps !== undefined ? { journalOps: meta.journalOps } : {}),
+      ...(meta?.journalBytes !== undefined ? { journalBytes: meta.journalBytes } : {}),
+      ...(mem ? { heapUsedMb: toMb(mem.heapUsed), rssMb: toMb(mem.rss) } : {}),
+    };
+    if (slowOrLarge) log.warn('messageStore', 'snapshot written (slow or large)', data);
+    else log.debug('messageStore', 'snapshot written', data);
   }
 
   private async resetJournal(sessionId: string): Promise<void> {

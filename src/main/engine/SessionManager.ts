@@ -61,7 +61,13 @@ import type {
   SessionWorkspaceUpdateResult,
   ShadowMaintResult,
   UndoPreview,
+  WorktreeBranchToWorktreeRequest,
+  WorktreeBranchToWorktreeResult,
   WorktreeDeletePrecheck,
+  WorktreeImplementPlanRequest,
+  WorktreeImplementPlanResult,
+  WorktreeIsolatePrecheck,
+  WorktreeIsolatePrecheckRequest,
   WorktreeManageList,
   WorktreeManageRemoveCheckoutResult,
   WorktreeMergeApplyResult,
@@ -1167,6 +1173,7 @@ export class SessionManager implements SessionPort {
     skipAccountRecoveryWait = false,
     commandId?: string,
     onAccepted?: () => void,
+    onPostAckError?: (info: { reason: string; turnStarted: boolean }) => void,
   ): Promise<PromptDeliveryResult> {
     return this.promptCoordinator.prompt(
       sessionId,
@@ -1180,6 +1187,7 @@ export class SessionManager implements SessionPort {
       skipAccountRecoveryWait,
       commandId,
       onAccepted,
+      onPostAckError,
     );
   }
 
@@ -2249,6 +2257,21 @@ export class SessionManager implements SessionPort {
     return this.worktreeCoordinator.worktreeMigrate(req);
   }
 
+  /** 普通工作区会话（含 Plan 审批挂起态）派生隔离 Worktree 资格预检。 */
+  async worktreeIsolatePrecheck(req: WorktreeIsolatePrecheckRequest): Promise<WorktreeIsolatePrecheck> {
+    return this.worktreeCoordinator.worktreeIsolatePrecheck(req);
+  }
+
+  /** 普通空闲 work 会话派生独立隔离 Worktree 会话。 */
+  async worktreeBranchToWorktree(req: WorktreeBranchToWorktreeRequest): Promise<WorktreeBranchToWorktreeResult> {
+    return this.worktreeCoordinator.worktreeBranchToWorktree(req);
+  }
+
+  /** Plan 审批卡一键派生独立隔离 Worktree 并派发实施指令。 */
+  async worktreeImplementPlanInWorktree(req: WorktreeImplementPlanRequest): Promise<WorktreeImplementPlanResult> {
+    return this.worktreeCoordinator.worktreeImplementPlanInWorktree(req);
+  }
+
   private get noticeOpsHost() {
     return {
       sessions: this.sessions,
@@ -2659,6 +2682,14 @@ export class SessionManager implements SessionPort {
         this.turnOrdering.noteSteerBoundary(meta.id);
       }
     });
+    if (
+      effectiveResumeSessionId &&
+      !quietResumeFallback &&
+      'hydrateSubagents' in adapter &&
+      typeof adapter.hydrateSubagents === 'function'
+    ) {
+      adapter.hydrateSubagents(this.messageStore.get(meta.id));
+    }
     return adapter;
   }
 
@@ -2946,6 +2977,7 @@ export class SessionManager implements SessionPort {
       eventRouter: sm.eventRouter,
       flightRecorder: sm.flightRecorder,
       changes: sm.changes,
+      discardOpenPendingTurn: (sessionId: string) => sm.changes.discardOpenPendingTurn(sessionId),
       persistenceCoordinator: sm.persistenceCoordinator,
       usageLedgerCoordinator: sm.usageLedgerCoordinator,
       steerEcho: sm.steerEcho,

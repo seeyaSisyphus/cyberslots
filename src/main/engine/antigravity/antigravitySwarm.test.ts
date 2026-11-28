@@ -218,7 +218,8 @@ describe('Antigravity native Swarm adapter integration', () => {
     // 验证同步镜像 BackgroundTaskRegistry（detail.agentType = 'swarm-worker'）
     expect(ingested.some((f) => f.kind === 'background.task.upsert' && f.task.detail?.agentType === SWARM_WORKER_PROFILE)).toBe(true);
 
-    // 验证普通非 swarm invoke_subagent 不发出 background.task.upsert / reset（保留回放快照兼容）
+    // 验证普通非 swarm invoke_subagent 同样镜像进 BackgroundTaskRegistry（带稳定 subagent:<callId> 键），
+    // 且 detail.agentType !== SWARM_WORKER_PROFILE，不会被 countRunningSwarmTasks 误计入 Swarm 成员数。
     const plainCheck = createTestController();
     plainCheck.controller.dispatch(
       { toolCallId: 'call-plain-sub', name: 'invoke_subagent', status: 'completed', rawInput: { TypeName: 'self', Prompt: 'hi' } },
@@ -226,8 +227,22 @@ describe('Antigravity native Swarm adapter integration', () => {
       'completed',
       'invoke_subagent',
     );
+    const plainUpserts = plainCheck.ingested.filter((f) => f.kind === 'background.task.upsert');
+    expect(plainUpserts).toHaveLength(1);
+    expect(plainUpserts[0]).toMatchObject({
+      kind: 'background.task.upsert',
+      task: {
+        id: 'subagent:call-plain-sub',
+        kind: 'subagent',
+        status: 'running',
+        link: { toolCallId: 'call-plain-sub' },
+      },
+    });
+    expect(plainUpserts[0]?.kind === 'background.task.upsert' && plainUpserts[0].task.detail?.agentType).not.toBe(
+      SWARM_WORKER_PROFILE,
+    );
     plainCheck.controller.dispose();
-    expect(plainCheck.ingested.filter((f) => f.kind.startsWith('background.task.'))).toEqual([]);
+    expect(plainCheck.ingested.some((f) => f.kind === 'background.task.reset')).toBe(true);
 
     // 1. 快照尚未初始化时收到唤醒：放行接续但绝不用裸 "[swarm] new board message #2" 误结项卡片
     const wakeBeforeInit = { childId: WORKER_A, text: '[swarm] new board message #2' };

@@ -70,6 +70,11 @@ export class AntigravityBackgroundCommandTracker {
     return this.byCall.has(callId);
   }
 
+  /** 判断 `task-<n>` 是否仍在追踪或可能属于尚未关联 taskId 的跨回合遗留命令。 */
+  isTaskPotentiallyActive(taskId: string): boolean {
+    return this.byTask.has(taskId) || (!this.settledTaskIds.has(taskId) && this.unlinked.length > 0);
+  }
+
   /** 在 `upsertTool` 入账前检查已跟踪后台命令是否已走到终态，必要时收口账本并剥离 `background` 标记。 */
   resolveToolUpdateExtra(
     id: string,
@@ -158,7 +163,11 @@ export class AntigravityBackgroundCommandTracker {
   }
 
   /** 收到后台命令完成通知后结算账本、更新卡片并视需要延续回合。 */
-  settle(task: AntigravityTaskCompletion, adoptOverAcp: boolean): void {
+  settle(
+    task: AntigravityTaskCompletion,
+    adoptOverAcp: boolean,
+    opts?: { expectContinuation?: boolean },
+  ): void {
     if (this.settledTaskIds.has(task.taskId)) return;
     const meta = this.byTask.get(task.taskId) ?? this.unlinked.shift();
     if (meta) {
@@ -186,7 +195,8 @@ export class AntigravityBackgroundCommandTracker {
       key: ledgerKey,
       ...(displayTitle ? { title: displayTitle } : {}),
       onUnderflow: 'compensate',
-      expectContinuation: shouldExpectBackgroundContinuation(this.deps.isTurnActive(), adoptOverAcp, task),
+      expectContinuation:
+        opts?.expectContinuation ?? shouldExpectBackgroundContinuation(this.deps.isTurnActive(), adoptOverAcp, task),
     });
     recordBoundedTaskId(this.settledTaskIds, task.taskId);
     if (!settled) return;

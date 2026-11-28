@@ -400,8 +400,9 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
           // 完整历史寻址键（含已终态成员；只出 id，绝不投影内部 sessionFile 路径）。
           transcriptIds: sub.transcriptIds,
           stats: sub.stats,
-          // 拆卡重试代次与结果来源：手机端折叠层据此 reset 旧 run、卡面标注 preview。
+          // 拆卡重试代次、原卡续跑波次与结果来源：手机端折叠层据此 reset 旧 run / 清旧波次结论、卡面标注 preview。
           runEpoch: sub.runEpoch,
+          ...(sub.wave !== undefined && sub.wave > 1 ? { wave: sub.wave } : {}),
           resultSource: sub.resultSource,
         }
       : undefined,
@@ -720,12 +721,19 @@ export function toRemoteMessageBody(raw: UnifiedMessage): RemoteMessageBody {
     ...(events || tail || transcript ? { progress: { events, tail, transcript } } : {}),
     // 技能提案全文：投影层 defer 掉的 `skillMd` 在这里整份取回（含元数据，幂等）。
     ...(c?.skillProposals?.items.length ? { skillProposals: c.skillProposals } : {}),
-    // 拆卡重试：延迟正文里带上 runEpoch，消费端据此丢弃上一轮 run 的旧 body。
-    ...(c?.subagent?.runEpoch !== undefined || c?.subagent?.resultSource !== undefined
+    // 拆卡重试 / 原卡续跑波次：延迟正文里带上 runEpoch 与 wave，消费端据此丢弃旧 run / 旧波次 body。
+    ...(c?.subagent?.runEpoch !== undefined ||
+    (c?.subagent?.wave !== undefined && c.subagent.wave > 1) ||
+    c?.subagent?.resultSource !== undefined
       ? {
           subagent: {
             ...(c.subagent.runEpoch !== undefined ? { runEpoch: c.subagent.runEpoch } : {}),
-            ...(c.subagent.resultSource !== undefined ? { resultSource: c.subagent.resultSource } : {}),
+            ...(c.subagent.wave !== undefined && c.subagent.wave > 1
+              ? { wave: c.subagent.wave }
+              : {}),
+            ...(c.subagent.resultSource !== undefined
+              ? { resultSource: c.subagent.resultSource }
+              : {}),
           },
         }
       : {}),

@@ -55,7 +55,7 @@ export interface LifecycleOpsHost {
   readonly userDataDir: string;
   readonly trust: Pick<TrustService, 'isTrusted' | 'confirm'>;
   readonly worktree: Pick<typeof worktreeService, 'create' | 'markOwnership' | 'precheckDelete' | 'cleanup'> &
-    Partial<Pick<typeof worktreeService, 'forkFrom'>>;
+    Partial<Pick<typeof worktreeService, 'forkFrom' | 'classifySessionChanges' | 'classifySessionChangesDetailed'>>;
   createUntrustedWorkspaceError: (engine: EngineId, cwd: string) => Error;
   createWorktreeError: (code: WorktreeError['code'], message: string) => Error;
   mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
@@ -82,7 +82,12 @@ export interface LifecycleOpsHost {
     | 'noteEdit'
     | 'noteShellEvidence'
   > &
-    Partial<Pick<ChangeTracker, 'touchedSummary' | 'revertSessionsToBaseline'>>;
+    Partial<
+      Pick<
+        ChangeTracker,
+        'touchedSummary' | 'revertSessionsToBaseline' | 'baselineGitHeadFor' | 'baselineGitHeadsFor' | 'touchedPathsFor'
+      >
+    >;
   readonly usageRollbackLedger: Pick<UsageLedger, 'append'>;
   readonly usageCheckpointLedger: Pick<UsageLedger, 'removeTurns'>;
   readonly usageLedger: Pick<UsageLedger, 'append'>;
@@ -105,7 +110,7 @@ export interface LifecycleOpsHost {
     | 'onSessionClosed'
     | 'onSessionDeleted'
   > &
-    Partial<Pick<SessionQueueCoordinator, 'onUndoSettled'>>;
+    Partial<Pick<SessionQueueCoordinator, 'onUndoSettled' | 'onSessionArchived'>>;
   readonly scanSettle: Map<string, Promise<void>>;
   getTarget: () => RenderTarget | undefined;
   require: (sessionId: string) => LiveSession;
@@ -151,6 +156,7 @@ export interface LifecycleOpsHost {
   releaseBuiltinMcpSession: (sessionId: string) => void;
   emitLocal: (sessionId: string, event: EngineEvent) => void;
   onSessionClosed: (sessionId: string) => void;
+  onSessionArchived?: (sessionId: string) => void;
   pruneSubagentApplyPending: (sessionId: string) => void;
   onSessionDeletedState: (sessionId: string, deletedMeta: SessionMeta) => void;
   usageRows: (
@@ -436,7 +442,97 @@ export class SessionLifecycleOpsCoordinator {
     if (s.meta.status === 'idle') await this.recoverHistoricalChanges(sessionId, s.meta.cwd);
     const includeSuspects =
       s.meta.worktree?.entries.some((entry) => entry.managed && entry.path === s.meta.cwd) === true;
-    return this.host.changes.listMerged(sessionId, s.meta.cwd, { includeSuspects });
+    const entries = await this.host.changes.listMerged(sessionId, s.meta.cwd, { includeSuspects });
+    if (entries.length === 0 || !this.host.worktree.classifySessionChanges) return entries;
+    const roots = this.host.effectiveWorkspaceRoots(s.meta);
+    const baselineGitHead = this.host.changes.baselineGitHeadFor?.(sessionId, s.meta.cwd);
+    const baselineGitHeads = this.host.changes.baselineGitHeadsFor?.(sessionId, s.meta.cwd);
+    try {
+      const states = await this.host.worktree.classifySessionChanges(entries, roots, {
+        ...(baselineGitHead !== undefined ? { baselineGitHead } : {}),
+        ...(baselineGitHeads && baselineGitHeads.size > 0 ? { baselineGitHeads } : {}),
+        baselineGitRoot: s.meta.cwd,
+      });
+      if (states.size === 0) return entries;
+      return entries.map((entry) => {
+        const gitState = states.get(entry.path);
+        return gitState ? { ...entry, gitState } : entry;
+      });
+    } catch {
+      return entries;
+    }
+  }
+
+  /** 回退/接受写操作前的现查安全闸：清 diff 缓存 + 跳过单飞表 + 剥离 tracked:false（防影子 git 降级绕过真实 Git 保护）
+   *  + 覆盖直接路径/touched 全集；mode='revert' 统一按非 accepted 口径保护（防旧台账单文件强回退绕过）；探测异常返回 checkFailed=true。 */
+  private async committedPathsForSafetyGate(
+    s: LiveSession,
+    mode: 'revert' | 'accept',
+    path?: string,
+  ): Promise<{ committed: Set<string>; checkFailed: boolean }> {
+    const classifyDetailed = this.host.worktree.classifySessionChangesDetailed;
+    const classifyPlain = this.host.worktree.classifySessionChanges;
+    if (!classifyDetailed && !classifyPlain) {
+      return { committed: new Set(), checkFailed: false };
+    }
+    const includeSuspects =
+      s.meta.worktree?.entries.some((entry) => entry.managed && entry.path === s.meta.cwd) === true;
+    const entries = await this.host.changes.listMerged(s.meta.id, s.meta.cwd, { includeSuspects, fresh: true });
+    const candidates: Array<{ path: string; status?: 'modified' | 'added' | 'deleted' | 'accepted' }> = [];
+    const seen = new Set<string>();
+    const addCandidate = (
+      itemPath: string,
+      status: 'modified' | 'added' | 'deleted' | 'accepted' = 'modified',
+    ): void => {
+      const k = pathKeyOf(itemPath);
+      if (seen.has(k)) return;
+      seen.add(k);
+      candidates.push({
+        path: itemPath,
+        // 回退安全闸一律不走 accepted-only 豁免（旧台账无 baselineGitHead 时同样锁住已提交文件）
+        status: mode === 'revert' ? 'modified' : status,
+      });
+    };
+    if (path) {
+      const matched = entries.find((e) => pathKeyOf(e.path) === pathKeyOf(path));
+      addCandidate(path, matched?.status ?? 'modified');
+    } else {
+      for (const e of entries) addCandidate(e.path, e.status);
+      if (this.host.changes.touchedPathsFor) {
+        for (const touchedPath of this.host.changes.touchedPathsFor(s.meta.id, s.meta.cwd)) {
+          addCandidate(touchedPath, 'modified');
+        }
+      }
+    }
+    if (candidates.length === 0) return { committed: new Set(), checkFailed: false };
+
+    const roots = this.host.effectiveWorkspaceRoots(s.meta);
+    const baselineGitHead = this.host.changes.baselineGitHeadFor?.(s.meta.id, s.meta.cwd);
+    const baselineGitHeads = this.host.changes.baselineGitHeadsFor?.(s.meta.id, s.meta.cwd);
+    const opts = {
+      ...(baselineGitHead !== undefined ? { baselineGitHead } : {}),
+      ...(baselineGitHeads && baselineGitHeads.size > 0 ? { baselineGitHeads } : {}),
+      baselineGitRoot: s.meta.cwd,
+      fresh: true,
+    };
+    try {
+      const res = classifyDetailed
+        ? await classifyDetailed(candidates, roots, opts)
+        : { states: await classifyPlain!(candidates, roots, opts), checkFailed: false };
+      const committed = new Set<string>();
+      for (const [p, st] of res.states) {
+        if (st === 'committed') committed.add(pathKeyOf(p));
+      }
+      return { committed, checkFailed: res.checkFailed };
+    } catch (err) {
+      log.warn(
+        'changes',
+        'safety gate git classification failed',
+        { sessionId: s.meta.id, mode, singlePath: !!path },
+        err instanceof Error ? err : undefined,
+      );
+      return { committed: new Set(), checkFailed: true };
+    }
   }
 
   changesDiff(sessionId: string, path: string): Promise<SessionChangeDiff> {
@@ -447,24 +543,54 @@ export class SessionLifecycleOpsCoordinator {
     return this.host.changes.diffMerged(sessionId, s.meta.cwd, path);
   }
 
-  changesRevert(sessionId: string, path?: string, force?: boolean): Promise<SessionRevertResult> {
+  async changesRevert(sessionId: string, path?: string, force?: boolean): Promise<SessionRevertResult> {
     const s = this.host.sessions.get(sessionId);
     if (s?.meta.archived) {
-      return Promise.reject(
-        new Error(L('已归档会话不能回退变更', 'Archived sessions cannot revert file changes')),
-      );
+      throw new Error(L('已归档会话不能回退变更', 'Archived sessions cannot revert file changes'));
     }
     if (!s || (path && !this.changePathInsideSession(s.meta, path))) {
-      return Promise.resolve({ reverted: [], conflicts: [] });
+      return { reverted: [], conflicts: [] };
     }
-    return this.host.changes.revertMerged(sessionId, s.meta.cwd, path, force);
+    let excludePaths: Set<string> | undefined;
+    const gate = await this.committedPathsForSafetyGate(s, 'revert', path);
+    if (gate.checkFailed) {
+      throw new Error(
+        L(
+          '无法确认文件 Git 提交状态，已中止回退以保护已提交内容',
+          'Unable to verify Git commit status; revert aborted to protect committed files',
+        ),
+      );
+    }
+    if (path) {
+      if (gate.committed.has(pathKeyOf(path))) {
+        return { reverted: [], conflicts: [] };
+      }
+    } else if (gate.committed.size > 0) {
+      excludePaths = gate.committed;
+    }
+    return this.host.changes.revertMerged(sessionId, s.meta.cwd, path, force, excludePaths);
   }
 
   async changesAccept(sessionId: string, path?: string): Promise<void> {
     const s = this.host.sessions.get(sessionId);
     if (!s) return;
     if (path && !this.changePathInsideSession(s.meta, path)) return;
-    await this.host.changes.acceptMerged(sessionId, s.meta.cwd, path);
+    let excludePaths: Set<string> | undefined;
+    const gate = await this.committedPathsForSafetyGate(s, 'accept', path);
+    if (gate.checkFailed) {
+      throw new Error(
+        L(
+          '无法确认文件 Git 提交状态，已中止接受以保护已提交内容',
+          'Unable to verify Git commit status; accept aborted to protect committed files',
+        ),
+      );
+    }
+    if (path) {
+      if (gate.committed.has(pathKeyOf(path))) return;
+    } else if (gate.committed.size > 0) {
+      excludePaths = gate.committed;
+    }
+    await this.host.changes.acceptMerged(sessionId, s.meta.cwd, path, excludePaths);
   }
 
   changesRevertSafety(sessionId: string): { files: string[]; ts: number } | null {
@@ -841,6 +967,8 @@ export class SessionLifecycleOpsCoordinator {
       s.meta.unread = false;
       this.host.cancelTurnRetry(sessionId, 'closed', false);
       this.host.clearDeferredCompletion?.(sessionId);
+      this.host.queueCoordinator?.onSessionArchived?.(sessionId);
+      this.host.onSessionArchived?.(sessionId);
     }
     this.host.persistMetas();
     this.host.forward(sessionId, {

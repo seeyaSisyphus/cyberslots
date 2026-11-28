@@ -266,6 +266,9 @@ export class DshAdapter
   private readonly kernel: TurnLifecycleKernel;
   readonly dialectCensus = new DialectCensusTracker('dsh');
   private readonly toolCards: ToolCardController;
+  private readonly hydratedSubagentStats = new Map<string, { totalTokens?: number; totalToolUseCount?: number }>();
+  private readonly hydrateSeqByCallId = new Map<string, number>();
+  private readonly appliedHydrateSeqByCallId = new Map<string, number>();
   private readonly turnWatchdog: TurnWatchdog;
   private readonly turnSettlement: TurnSettlementController;
   private get turnId(): number {
@@ -1263,26 +1266,54 @@ export class DshAdapter
   private async hydrateSubagent(childId: string, callId: string, opts?: { skipProgress?: boolean; usageOnly?: boolean }): Promise<void> {
     const conn = this.host.conn();
     if (!conn) return;
+    const seq = (this.hydrateSeqByCallId.get(callId) ?? 0) + 1;
+    this.hydrateSeqByCallId.set(callId, seq);
     const call = await dshRpc(conn, SESSION_PROJECTIONS_ENDPOINT, sessionProjectionsArgs(childId), DSH_CONTROL_TIMEOUT_MS).catch(() => undefined);
     if (!call?.ok || this.disposed) return;
     const detail = parseSubagentDetail(call.value);
     if (!detail) return;
-    this.subagentRuntime.bookChildUsage(childId, detail, 'turn-or-background');
-    if (opts?.usageOnly) return;
-    const transcript = detail.turns?.map((t, i) => ({
-      seq: t.turn,
-      kind: 'text' as const,
-      text: i === 0 ? t.response : `\n\n${t.response}`,
-      ts: 0,
-    }));
-    const lastResponseLine = (detail.turns?.at(-1)?.response ?? '').split(/\r?\n/)[0] ?? '';
+    const isFresher = seq > (this.appliedHydrateSeqByCallId.get(callId) ?? 0);
+    const emitProgress = !opts?.usageOnly && !opts?.skipProgress;
+    if (!isFresher && !emitProgress) return;
+    if (isFresher) {
+      this.appliedHydrateSeqByCallId.set(callId, seq);
+      this.subagentRuntime.bookChildUsage(childId, detail, 'turn-or-background');
+      const nextStats = {
+        ...(detail.totalTokens !== undefined ? { totalTokens: detail.totalTokens } : {}),
+        ...(detail.toolCalls !== undefined ? { totalToolUseCount: detail.toolCalls } : {}),
+      };
+      const hasStats = nextStats.totalTokens !== undefined || nextStats.totalToolUseCount !== undefined;
+      const prevStats = this.hydratedSubagentStats.get(callId);
+      const statsChanged =
+        hasStats &&
+        (prevStats?.totalTokens !== nextStats.totalTokens ||
+          prevStats?.totalToolUseCount !== nextStats.totalToolUseCount);
+      if (opts?.usageOnly && !statsChanged) return;
+      if (hasStats) this.hydratedSubagentStats.set(callId, nextStats);
+    }
+    const transcript = emitProgress
+      ? detail.turns?.map((t, i) => ({
+          seq: t.turn,
+          kind: 'text' as const,
+          text: i === 0 ? t.response : `\n\n${t.response}`,
+          ts: 0,
+        }))
+      : undefined;
+    const lastResponseLine = emitProgress
+      ? (detail.turns?.at(-1)?.response ?? '').split(/\r?\n/)[0] ?? ''
+      : undefined;
     this.kernel.applyIntent(
       decodeDshSubagentHydrateFrame({
         turnId: this.subagentRuntime.subagents.get(childId)?.turnId ?? this.turnId,
         toolCallId: callId,
-        model: detail.model,
-        totalTokens: detail.totalTokens,
-        transcript: !opts?.skipProgress ? transcript : undefined,
+        ...(isFresher
+          ? {
+              model: detail.model,
+              totalTokens: detail.totalTokens,
+              totalToolUseCount: detail.toolCalls,
+            }
+          : {}),
+        transcript,
         lastResponseLine,
       }),
     );

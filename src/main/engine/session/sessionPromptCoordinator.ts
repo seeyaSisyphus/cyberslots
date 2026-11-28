@@ -25,7 +25,7 @@ import {
   type SessionAccountRecovery,
 } from '../engineAccountRecovery';
 import { inlineImageMime } from '../attachments';
-import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type PromptOrigin } from '../automatedPromptGuard';
+import { assertAutomatedPromptAllowed, automatedPromptBlockedError, automatedPromptBlockingStatus, type PromptOrigin } from '../automatedPromptGuard';
 import type { ChangeTracker } from '../changeTracker';
 import { serializeHandoverHistory } from '../compactionHistory';
 import { resolveNativeDocumentExtensions } from '../documentPolicy';
@@ -147,6 +147,7 @@ export interface PromptHost {
   persistMetas: () => void;
   forward: (sessionId: string, event: EngineEvent) => void;
   emitLocal?: (sessionId: string, event: EngineEvent) => void;
+  onSyntheticEngineEvent?: (sessionId: string, event: EngineEvent) => void;
   touch: (meta: SessionMeta) => void;
   refreshTowerSnapshot: (sessionId: string) => Promise<unknown>;
   readonly commandCausality?: Pick<
@@ -154,6 +155,7 @@ export interface PromptHost {
     'registerDispatch' | 'entryOf' | 'settleCommand'
   >;
   onUserPromptDispatched?: (sessionId: string) => void;
+  onUserTurnDispatched?: (sessionId: string) => void;
   onUserCancel?: (sessionId: string) => void;
   onDispatchingEnded?: (sessionId: string) => void;
   isCancelling?: (sessionId: string) => boolean;
@@ -403,6 +405,7 @@ export class SessionPromptCoordinator {
     skipAccountRecoveryWait = false,
     commandId?: string,
     onAccepted?: () => void,
+    onPostAckError?: (info: { reason: string; turnStarted: boolean }) => void,
   ): Promise<PromptDeliveryResult> {
     const live = this.host.sessions.get(sessionId);
     const promptState: HostControlState = {
@@ -412,7 +415,7 @@ export class SessionPromptCoordinator {
       compacting: this.host.compactingSessions?.has(sessionId) === true,
       dispatching: this.isDispatching(sessionId),
       worktreeBusy: this.worktreeOpBlocking(sessionId),
-      archived: Boolean(live?.meta.archived && origin === 'user'),
+      archived: Boolean(live?.meta.archived),
       locked: Boolean(live?.meta.locked),
       // 手动 prompt 在 promptInner 中通过 turnOrdering.waitCancelQuiescence 等待中止静默，不直接拒绝；
       // 队列自动派发在 SessionQueueCoordinator 中以 cancelling=true 门控。
@@ -477,6 +480,7 @@ export class SessionPromptCoordinator {
     };
     const markDispatched = (): void => {
       dispatched = true;
+      if (origin === 'user') this.host.onUserTurnDispatched?.(sessionId);
       onAccepted?.();
       this.untrackPendingDispatchAbort(sessionId, ctrl);
       notifyDispatchAck?.();
@@ -501,18 +505,65 @@ export class SessionPromptCoordinator {
       } catch (err) {
         this.host.turnOrdering.clearDispatchOwner(sessionId, userMessageId);
         if (dispatched) {
+          const closingByUser =
+            (this.host.closingSessions?.has(sessionId) === true ||
+              this.host.sessions.get(sessionId)?.closedByUser === true) &&
+            this.host.isHandovering?.(sessionId) !== true;
           const unresolvedEntry = causalCommandId ? this.host.commandCausality?.entryOf(causalCommandId) : undefined;
-          const unresolvedByTurn = causalCommandId ? unresolvedEntry !== undefined : !this.host.turnOpen.has(sessionId);
+          const reopenedForRetry =
+            causalCommandId !== undefined &&
+            unresolvedEntry !== undefined &&
+            unresolvedEntry.turnId === undefined &&
+            !this.host.turnOpen.has(sessionId) &&
+            (this.host.turnRetryOf(sessionId)?.phase === 'waiting' ||
+              (!skipAccountRecoveryWait && this.host.agyRecovery.pending(sessionId) !== undefined));
+          const unresolvedByTurn = causalCommandId
+            ? unresolvedEntry !== undefined && !reopenedForRetry
+            : !this.host.turnOpen.has(sessionId);
+          const turnStarted = causalCommandId
+            ? reopenedForRetry || !(unresolvedEntry !== undefined && unresolvedEntry.turnId === undefined)
+            : this.host.turnOpen.has(sessionId);
           const msg = err instanceof Error ? err.message : String(err);
-          if (ack === 'dispatch' && unresolvedByTurn && this.host.sessions.has(sessionId)) {
+          if (
+            ack === 'dispatch' &&
+            !closingByUser &&
+            (unresolvedByTurn || this.host.turnOpen.has(sessionId)) &&
+            this.host.sessions.has(sessionId)
+          ) {
             // ack:'dispatch' 下 markDispatched 之后 adapter.prompt 抛错且未发 turn.ended 时，
-            // 补发合成 error + turn.ended 防止 turnSettle / 赛马 / XAgent 永久等待。
-            const tid = unresolvedEntry?.turnId ?? this.host.activeTurnIdForCancel(sessionId);
-            this.host.emitLocal?.(sessionId, { type: 'error', source: 'engine', turnId: tid, message: msg });
-            this.host.emitLocal?.(sessionId, { type: 'turn.ended', turnId: tid, stopReason: 'error' });
+            // 优先经 onSyntheticEngineEvent（主事件路由）补发 error + turn.ended（及清 running 态），
+            // 阻止 Path B 误发假 taskComplete、防止 turnOpen/running 永久卡死并同步向 UI 报错。
+            // 若尚未开回合，必须使用哨兵 turnId=0（不得借用已退役的上一回合 turnId，否则会被 dropRetiredEvent 丢弃）。
+            const tid = turnStarted
+              ? (unresolvedEntry?.turnId ?? this.host.activeTurnIdForCancel(sessionId))
+              : 0;
+            const emitSynthetic = this.host.onSyntheticEngineEvent ?? this.host.emitLocal;
+            emitSynthetic?.(sessionId, {
+              type: 'error',
+              source: 'engine',
+              turnId: tid,
+              message: msg,
+              ...(turnStarted ? {} : { transient: false }),
+            });
+            emitSynthetic?.(sessionId, { type: 'turn.ended', turnId: tid, stopReason: 'error' });
+            const liveAfter = this.host.sessions.get(sessionId);
+            if (liveAfter && (liveAfter.meta.status === 'running' || liveAfter.meta.status === 'awaiting')) {
+              emitSynthetic?.(sessionId, { type: 'session.status', status: 'error', detail: msg });
+            }
           }
-          if (causalCommandId) {
-            this.host.commandCausality?.settleCommand(causalCommandId, 'error', msg);
+          if (causalCommandId && !reopenedForRetry) {
+            this.host.commandCausality?.settleCommand(
+              causalCommandId,
+              closingByUser ? 'aborted' : 'error',
+              closingByUser ? undefined : msg,
+            );
+          }
+          if (ack === 'dispatch' && !closingByUser) {
+            try {
+              onPostAckError?.({ reason: msg, turnStarted });
+            } catch (hookErr) {
+              log.warn('session', 'onPostAckError callback failed', { sessionId }, hookErr);
+            }
           }
           throw err;
         }
@@ -582,13 +633,17 @@ export class SessionPromptCoordinator {
     });
   }
 
-  private guardAutomatedPrompt(s: LiveSession, origin: PromptOrigin): void {
+  private guardAutomatedPrompt(s: LiveSession, origin: PromptOrigin, skipAccountRecoveryWait = false): void {
     try {
       assertAutomatedPromptAllowed(s.meta.status, origin);
+      if (origin === 'auto' && !skipAccountRecoveryWait && (this.host.dispatchingCount.get(s.meta.id) ?? 0) > 1) {
+        throw automatedPromptBlockedError('running', s.meta.id);
+      }
     } catch (err) {
       log.info('session', 'automated prompt blocked by delivery guard', {
         sessionId: s.meta.id,
         status: s.meta.status,
+        dispatchingCount: this.host.dispatchingCount.get(s.meta.id) ?? 0,
       });
       throw err;
     }
@@ -631,7 +686,7 @@ export class SessionPromptCoordinator {
     }
     await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId));
     throwIfAborted(signal);
-    this.guardAutomatedPrompt(s, origin);
+    this.guardAutomatedPrompt(s, origin, skipAccountRecoveryWait);
     const unattendedAuto =
       origin === 'auto' && !skipAccountRecoveryWait && !s.meta.raceId && s.meta.derivedKind !== 'xagent';
     this.host.agyRecovery.notePrompt(sessionId, {
@@ -861,7 +916,7 @@ export class SessionPromptCoordinator {
             dispatchState?.setPhase('marking');
             await this.abortable(signal, marking ?? Promise.resolve());
             throwIfAborted(signal);
-            this.guardAutomatedPrompt(s, origin);
+            this.guardAutomatedPrompt(s, origin, skipAccountRecoveryWait);
             markDispatched();
             handedOffToAdapter = true;
             await cmdAware.command(
@@ -886,7 +941,7 @@ export class SessionPromptCoordinator {
             dispatchState?.setPhase('marking');
             await this.abortable(signal, marking ?? Promise.resolve());
             throwIfAborted(signal);
-            this.guardAutomatedPrompt(s, origin);
+            this.guardAutomatedPrompt(s, origin, skipAccountRecoveryWait);
             markDispatched();
             handedOffToAdapter = true;
             await skillPromptable.promptSkill(route.name, route.path, prepared?.text ?? route.args ?? '');
@@ -922,7 +977,7 @@ export class SessionPromptCoordinator {
       });
       throwIfAborted(signal);
       try {
-        this.guardAutomatedPrompt(s, origin);
+        this.guardAutomatedPrompt(s, origin, skipAccountRecoveryWait);
         markDispatched();
         handedOffToAdapter = true;
         if (seedAttached) this.host.seedPreserve.add(s.meta.id);
@@ -1042,7 +1097,7 @@ export class SessionPromptCoordinator {
   async continueTurn(sessionId: string): Promise<boolean> {
     const s = this.host.sessions.get(sessionId);
     if (!s) return false;
-    return requestNativeContinue({
+    const continued = await requestNativeContinue({
       archived: s.meta.archived,
       status: s.meta.status,
       ensureRuntime: () => this.host.ensureRuntime(s),
@@ -1054,6 +1109,11 @@ export class SessionPromptCoordinator {
           err: err instanceof Error ? err.message : String(err),
         }),
     });
+    if (continued) {
+      this.host.onUserPromptDispatched?.(sessionId);
+      this.host.onUserTurnDispatched?.(sessionId);
+    }
+    return continued;
   }
 
   async steer(
@@ -1284,7 +1344,6 @@ export class SessionPromptCoordinator {
     if (s.meta.archived) {
       throw new Error(L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before setting goals'));
     }
-    this.host.onUserPromptDispatched?.(sessionId);
     const causalCommandId = this.host.commandCausality?.registerDispatch(commandId, sessionId, 'goal');
     this.host.goalDispatchInFlight.add(sessionId);
     const ctrl = new AbortController();
@@ -1293,6 +1352,10 @@ export class SessionPromptCoordinator {
     let goalDispatched = false;
     const markDispatched = (): void => {
       goalDispatched = true;
+      if (!skipAccountRecoveryWait) {
+        this.host.onUserPromptDispatched?.(sessionId);
+        this.host.onUserTurnDispatched?.(sessionId);
+      }
       onAccepted?.();
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };

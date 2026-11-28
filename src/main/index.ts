@@ -1021,11 +1021,17 @@ function startApp(): void {
       markNotificationReadForSession: (sessionId) => {
         notificationCenter().markReadForSession(sessionId);
       },
+      onParentUserTurn: (sessionId) => {
+        xagent?.onParentUserTurn(sessionId);
+      },
       onParentTurnEnded: (sessionId) => {
         xagent?.onParentTurnEnded(sessionId);
       },
       onParentSessionClosed: (sessionId) => {
         void xagent?.onParentSessionClosed(sessionId);
+      },
+      onParentSessionArchived: (sessionId) => {
+        xagent?.onParentSessionArchived(sessionId);
       },
       applyDeviceThresholds,
       onAntigravityWarmupSettingsUpdated: () => antigravityWarmup.onSettingsUpdated(),

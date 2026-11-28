@@ -18,6 +18,7 @@ import type {
   AntigravityWarmupStatus,
 } from './antigravityWarmup';
 import type { RemoteSyncEnvelopeMeta } from './remoteSync';
+import type { ChangeGitState } from './changesVisibility';
 import type { ComposerLayout, ComposerLayoutPatch } from './composerLayout';
 import type { XAgentDispatchSpec } from './xagentDispatch';
 import { cutText } from './text';
@@ -115,8 +116,10 @@ import type {
 } from './ipc';
 import type { BootVerdict } from './bootTrace';
 import type { XAgentSettings, XAgentTaskPublicView } from './xagent';
+import type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck } from './worktreeIsolate';
 export * from './stt';
 export type { XAgentSettings, XAgentTaskPublicView };
+export type { WorktreeIsolateIneligibleReason, WorktreeIsolatePrecheck };
 
 export interface RemoteEngineModelOption {
   value: string;
@@ -963,6 +966,8 @@ export interface RemoteSessionChangeEntry {
   externalModified?: boolean;
   /** 回合统计里的「纯格式」增删近似（缺省 = 语言不安全或无法分解）。 */
   formatting?: { adds: number; dels: number; only: boolean };
+  /** 相对真实 Git 仓库 HEAD 的提交态（与 status 正交；非 Git 仓 / 空仓 / 未知时省略）。 */
+  gitState?: ChangeGitState;
 }
 
 /** 单个变更文件的编辑前/后内容（null = 不存在）。 */
@@ -1046,7 +1051,7 @@ export interface RemoteSubagentEvent {
  *  进程流的唯一条数上限在上游的环形窗口（`subagentStream.SUBAGENT_TRANSCRIPT_MAX`）。 */
 export interface RemoteTranscriptEntry {
   seq: number;
-  kind: 'text' | 'think' | 'tool_call' | 'tool_result' | 'notice';
+  kind: 'text' | 'think' | 'tool_call' | 'tool_result' | 'notice' | 'user';
   text?: string;
   input?: string;
   output?: string;
@@ -1068,6 +1073,8 @@ export interface RemoteTaskProgressEvent {
   messageId: string;
   status: ToolCallStatus;
   runEpoch?: number;
+  /** 原卡多波次续跑代次（Wave >= 2 下发；用于清空旧结果摘要并保留既有转录）。 */
+  wave?: number;
   line?: string;
   transcriptReset?: boolean;
   transcript?: RemoteTranscriptEntry[];
@@ -1130,8 +1137,8 @@ export interface RemoteMessageBody {
   progress?: { events?: RemoteSubagentEvent[]; tail?: string[]; transcript?: RemoteTranscriptEntry[] };
   /** 技能提案全文（含被投影层 defer 的 `skillMd`）。 */
   skillProposals?: RemoteSkillProposalsView;
-  /** 拆卡 runEpoch / 结果来源：延迟正文取回时用于判断 body 是否属于旧 run。 */
-  subagent?: { runEpoch?: number; resultSource?: 'output' | 'preview' | 'merge' };
+  /** 拆卡 runEpoch / 原卡 wave / 结果来源：延迟正文取回时用于判断 body 是否属于旧 run 或旧波次。 */
+  subagent?: { runEpoch?: number; wave?: number; resultSource?: 'output' | 'preview' | 'merge' };
 }
 
 /** 子代理任务卡视图（桌面 TaskCard 同构投影）：仅 task 类工具调用携带
@@ -1199,6 +1206,8 @@ export interface RemoteTaskCardView {
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
     /** 拆卡重试代次（仅拆卡路径；折叠层据此 reset 旧 run 的转录/正文）。 */
     runEpoch?: number;
+    /** 原卡多波次续跑代次（Wave >= 2 下发；清旧波次结论、保留前序转录并失效前端 body 缓存）。 */
+    wave?: number;
     /** 结果正文来源（preview 时卡面显示「预览」中性标注）。 */
     resultSource?: 'output' | 'preview' | 'merge';
   };
@@ -1540,6 +1549,9 @@ export interface SessionRuntimeView {
    *  `bg` 是旧式聚合计数。**缺省 = 该会话无权威台账**（引擎未上报过任务，消费端
    *  可回落消息派生）；空数组 = 权威「没有任务」，不得回落派生。 */
   backgroundTasks?: RemoteBackgroundTask[];
+  /** 当前会话的引擎本身是否写入过后台任务台账（排除仅 XAgent 宿主任务写入的情形）。
+   *  仅在 `backgroundTasks` 含宿主任务但引擎尚无任务级台账时显式下发 `false`；缺省时按既有语义处理。 */
+  hasEngineBackgroundLedger?: boolean;
   /** 本轮执行已流逝毫秒（主进程 `SessionManager` 盖章的回合起点算起；无活跃
    *  回合/旧桌面缺省）。手机端顶栏「执行中」胶囊据此显示时长 —— **不裸减
    *  对方时钟**（契约 44）：消费侧以收帧时刻为锚点本地外推，本字段只作对表基准。 */
@@ -1965,6 +1977,18 @@ export interface RemoteTerminalEntry {
 export interface WorktreeMergePrecheckRpcResult {
   precheck: WorktreeMergePrecheck | null;
   lastRef: boolean;
+}
+
+export interface RemoteWorktreeBranchResult {
+  session: SessionSummary;
+  warnings: string[];
+}
+
+export interface RemoteWorktreeImplementPlanResult {
+  session: SessionSummary;
+  warnings: string[];
+  stage: 'dispatched' | 'prompt-failed';
+  promptError?: string;
 }
 
 /** worktree.mergeDispatch 请求：主进程按 settings.worktreePrompts 模板 + 语言

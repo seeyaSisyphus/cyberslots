@@ -138,7 +138,7 @@ export interface SwitchHost {
 export class SessionSwitchCoordinator {
   constructor(private readonly host: SwitchHost) {}
 
-  private resolveInheritedAntigravitySlot(
+  resolveInheritedAntigravitySlot(
     srcMeta: Pick<SessionMeta, 'engine' | 'antigravityAccountSlot' | 'modelId'>,
     targetEngine: EngineId,
     targetModel?: string,

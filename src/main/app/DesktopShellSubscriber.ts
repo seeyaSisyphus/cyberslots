@@ -27,8 +27,10 @@ export interface DesktopShellPort {
   markNotificationReadForRequest(sessionId: string, requestId: string): void;
   markNotificationReadForKind(sessionId: string, kind: 'question'): void;
   markNotificationReadForSession(sessionId: string): void;
+  onParentUserTurn?(sessionId: string): void;
   onParentTurnEnded?(sessionId: string): void;
   onParentSessionClosed?(sessionId: string): void;
+  onParentSessionArchived?(sessionId: string): void;
   applyDeviceThresholds?(next: AppSettings): void;
   onAntigravityWarmupSettingsUpdated?(): void;
 }
@@ -91,6 +93,12 @@ export function attachDesktopShellSubscriber(
     bus.on('session.closed', ({ sessionId }) => {
       port.markNotificationReadForSession(sessionId);
       port.onParentSessionClosed?.(sessionId);
+    }),
+    bus.on('session.archived', ({ sessionId }) => {
+      port.onParentSessionArchived?.(sessionId);
+    }),
+    bus.on('session.userTurnDispatched', ({ sessionId }) => {
+      port.onParentUserTurn?.(sessionId);
     }),
     bus.on('session.metasChanged', () => {
       port.send(IPC.sessionMetasChanged, port.listMetasForBroadcast());

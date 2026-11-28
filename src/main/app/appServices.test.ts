@@ -85,7 +85,8 @@ describe('SessionDispatchAppService', () => {
     });
 
     await svc.prompt({ sessionId: 'side-kimi', text: '解释这个函数' });
-    expect(onParentUserTurn).toHaveBeenCalledWith('side-kimi');
+    // 用户回合复位已统一收口到 SessionManager 门禁通过后的 session.userTurnDispatched，SessionDispatchAppService 不在前置准备期误触发
+    expect(onParentUserTurn).not.toHaveBeenCalled();
     expect(prompt).toHaveBeenCalledTimes(1);
     expect(prompt.mock.calls[0]![1]).toBe('解释这个函数');
     expect(prompt.mock.calls[0]![1]).not.toContain(SIDECHAT_GUARD);
@@ -95,6 +96,42 @@ describe('SessionDispatchAppService', () => {
 
     await svc.prompt({ sessionId: 'side-codex', text: '解释这个函数' });
     expect(prompt.mock.calls[2]![1]).toBe('解释这个函数');
+  });
+
+  it('prompt/setGoal 不在前置或收尾重复触发 xagent.onParentUserTurn；仅被接受的直连 steer 触发', async () => {
+    const onParentUserTurn = vi.fn();
+    let steerOk = false;
+    const metas = [makeMeta({ id: 'p-guard', engine: 'claude' })];
+    const svc = new SessionDispatchAppService({
+      sessions: {
+        list: () => metas,
+        prompt: vi.fn(async () => ({ delivered: true })),
+        steer: vi.fn(async () => steerOk),
+        cancelSteer: vi.fn(async () => 'cancelled' as const),
+        cancel: vi.fn(async () => ({})),
+        cancelSubagents: vi.fn(async () => ({ cancelled: 0, noop: 0, failed: 0 })),
+        setGoal: vi.fn(async () => {}),
+        controlGoal: vi.fn(async () => {}),
+        fork: vi.fn(async () => metas[0]!),
+        warmUp: vi.fn(async () => {}),
+        rename: vi.fn(),
+      },
+      settings: { get: () => makeSettings() },
+      xagent: { onParentUserTurn },
+    });
+
+    await svc.prompt({ sessionId: 'p-guard', text: 'race result', origin: 'auto' });
+    await svc.prompt({ sessionId: 'p-guard', text: 'user prompt', origin: 'user' });
+    await svc.setGoal({ sessionId: 'p-guard', objective: 'user goal' });
+    expect(onParentUserTurn).not.toHaveBeenCalled();
+
+    expect(await svc.steer({ sessionId: 'p-guard', text: 'rejected steer' })).toBe(false);
+    expect(onParentUserTurn).not.toHaveBeenCalled();
+
+    steerOk = true;
+    expect(await svc.steer({ sessionId: 'p-guard', text: 'accepted steer' })).toBe(true);
+    expect(onParentUserTurn).toHaveBeenCalledTimes(1);
+    expect(onParentUserTurn).toHaveBeenCalledWith('p-guard');
   });
 
   it('enforceIdleGate 放行 starting、拦截 running/awaiting 与 dispatching/undoing (4009)', () => {
@@ -296,6 +333,172 @@ describe('WorktreeAppService & WorkspaceCatalogAppService', () => {
     expect(svc.projectList().map((p) => p.cwd)).toEqual(['/proj/live']);
     await svc.workspaceCreate({ name: 'W', folders: ['/a', '/b'] });
     expect(emitted).toEqual(['settings.changed']);
+  });
+
+  it('WorktreeAppService.isolatePrecheck / branchToWorktree / implementPlanInWorktree 校验入参、远程可见性与委托', async () => {
+    const worktreeIsolatePrecheck = vi.fn(async () => ({
+      eligible: true,
+      changedCount: 0,
+      nonGitFolders: [],
+      baseBranches: ['main'],
+      sourceDirtyCount: 0,
+    }));
+    const childMeta = makeMeta({ id: 'child-1', parentId: 's1' });
+    const worktreeBranchToWorktree = vi.fn(async () => ({ meta: childMeta, warnings: [] }));
+    const worktreeImplementPlanInWorktree = vi.fn(async () => ({
+      meta: childMeta,
+      warnings: [],
+      stage: 'dispatched' as const,
+    }));
+
+    const svc = new WorktreeAppService({
+      sessions: {
+        list: () => [makeMeta({ id: 's1' }), makeMeta({ id: 'arch', archived: true })],
+        notifyMetasChanged: vi.fn(),
+        worktreeDeletePrecheck: vi.fn(async () => null),
+        worktreeCurrentBranch: vi.fn(async () => null),
+        worktreeMergePrecheck: vi.fn(async () => null),
+        worktreeMergeApply: vi.fn(),
+        worktreeMergeAbort: vi.fn(),
+        worktreeMergeFinalize: vi.fn(),
+        worktreePendingSummary: vi.fn(async () => ({})),
+        worktreeQuickCommit: vi.fn(),
+        worktreeMigrate: vi.fn(),
+        worktreeIsolatePrecheck,
+        worktreeBranchToWorktree,
+        worktreeImplementPlanInWorktree,
+        worktreeManageList: vi.fn(),
+        worktreeManageRemoveCheckout: vi.fn(),
+        worktreeManageDeleteBranch: vi.fn(),
+      },
+      settings: { get: () => makeSettings() },
+      dispatchPrompt: vi.fn(),
+    });
+
+    await expect(svc.isolatePrecheck({ sessionId: '  ' })).rejects.toMatchObject({ code: 'invalid-params' });
+    await expect(svc.isolatePrecheck({ sessionId: 'arch' }, { enforceRemoteVisible: true })).rejects.toMatchObject({
+      code: 'not-found',
+    });
+
+    await expect(svc.isolatePrecheck({ sessionId: 's1', forPlan: true, planRequestId: 'req-1' })).resolves.toMatchObject({
+      eligible: true,
+    });
+    expect(worktreeIsolatePrecheck).toHaveBeenCalledWith({
+      sessionId: 's1',
+      forPlan: true,
+      planRequestId: 'req-1',
+    });
+
+    await expect(svc.branchToWorktree({ sessionId: 's1', branchName: 'feat/x' })).resolves.toEqual({
+      meta: childMeta,
+      warnings: [],
+    });
+    expect(worktreeBranchToWorktree).toHaveBeenCalledWith({ sessionId: 's1', branchName: 'feat/x' });
+
+    await expect(
+      svc.implementPlanInWorktree({ sessionId: 's1', messageId: 'm1', planRequestId: 'req-1' }),
+    ).resolves.toMatchObject({ stage: 'dispatched', meta: childMeta });
+    expect(worktreeImplementPlanInWorktree).toHaveBeenCalledWith({
+      sessionId: 's1',
+      messageId: 'm1',
+      planRequestId: 'req-1',
+    });
+
+    const minimalSvc = new WorktreeAppService({
+      sessions: {
+        list: () => [makeMeta({ id: 's1' })],
+        notifyMetasChanged: vi.fn(),
+        worktreeDeletePrecheck: vi.fn(),
+        worktreeCurrentBranch: vi.fn(),
+        worktreeMergePrecheck: vi.fn(),
+        worktreeMergeApply: vi.fn(),
+        worktreeMergeAbort: vi.fn(),
+        worktreeMergeFinalize: vi.fn(),
+        worktreePendingSummary: vi.fn(),
+        worktreeQuickCommit: vi.fn(),
+        worktreeMigrate: vi.fn(),
+        worktreeManageList: vi.fn(),
+        worktreeManageRemoveCheckout: vi.fn(),
+        worktreeManageDeleteBranch: vi.fn(),
+      },
+      settings: { get: () => makeSettings() },
+      dispatchPrompt: vi.fn(),
+    });
+    await expect(minimalSvc.isolatePrecheck({ sessionId: 's1' })).rejects.toMatchObject({ code: 'internal' });
+
+    // P0-2：回归类方法 `this` 绑定（若用 `const fn = this.deps.sessions.worktreeXxx` 解构裸调必抛 TypeError）。
+    class BoundSessionsPort {
+      private readonly tag = 'bound-ok';
+      list() {
+        return [makeMeta({ id: 's1' })];
+      }
+      notifyMetasChanged() {}
+      async worktreeDeletePrecheck() {
+        return null;
+      }
+      async worktreeCurrentBranch() {
+        return null;
+      }
+      async worktreeMergePrecheck() {
+        return null;
+      }
+      async worktreeMergeApply() {
+        return { ok: true, merged: true, branch: 'b', head: 'h', warnings: [] };
+      }
+      async worktreeMergeAbort() {}
+      async worktreeMergeFinalize() {
+        return { entries: [], warnings: [], skipped: [] };
+      }
+      async worktreePendingSummary() {
+        return { ahead: 0, behind: 0, dirty: 0 };
+      }
+      async worktreeQuickCommit() {
+        return { ok: true, committed: 0 };
+      }
+      async worktreeMigrate() {
+        return { ok: true, meta: makeMeta({ id: 's1' }) };
+      }
+      async worktreeIsolatePrecheck() {
+        return {
+          eligible: this.tag === 'bound-ok',
+          changedCount: 0,
+          nonGitFolders: [],
+          baseBranches: [this.tag],
+          sourceDirtyCount: 0,
+        };
+      }
+      async worktreeBranchToWorktree() {
+        return { meta: makeMeta({ id: 'child-bound', title: this.tag }), warnings: [] };
+      }
+      async worktreeImplementPlanInWorktree() {
+        return { meta: makeMeta({ id: 'child-bound', title: this.tag }), warnings: [], stage: 'dispatched' as const };
+      }
+      async worktreeManageList() {
+        return { checkouts: [], branches: [] };
+      }
+      async worktreeManageRemoveCheckout() {
+        return { ok: true };
+      }
+      async worktreeManageDeleteBranch() {
+        return { ok: true };
+      }
+    }
+    const boundSvc = new WorktreeAppService({
+      sessions: new BoundSessionsPort() as unknown as ConstructorParameters<typeof WorktreeAppService>[0]['sessions'],
+      settings: { get: () => makeSettings() },
+      dispatchPrompt: vi.fn(),
+    });
+    await expect(boundSvc.isolatePrecheck({ sessionId: 's1' })).resolves.toMatchObject({
+      eligible: true,
+      baseBranches: ['bound-ok'],
+    });
+    await expect(boundSvc.branchToWorktree({ sessionId: 's1' })).resolves.toMatchObject({
+      meta: expect.objectContaining({ id: 'child-bound', title: 'bound-ok' }),
+    });
+    await expect(boundSvc.implementPlanInWorktree({ sessionId: 's1' })).resolves.toMatchObject({
+      meta: expect.objectContaining({ id: 'child-bound', title: 'bound-ok' }),
+      stage: 'dispatched',
+    });
   });
 });
 

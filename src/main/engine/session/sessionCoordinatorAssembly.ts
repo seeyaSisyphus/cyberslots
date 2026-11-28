@@ -437,6 +437,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     cancelSteer: deps.cancelSteer,
     setGoal: deps.setGoal,
     onQueueConsumed: (sessionId, item) => eventRouter.domainEvents.emitOutboxConsumed(sessionId, item),
+    onUserSteerAccepted: (sessionId) => eventRouter.domainEvents.emitUserTurnDispatched(sessionId),
     onQueueDispatchError: (sessionId, _item, error) => {
       if (isXAgentDispatchUnavailableError(error)) deps.pushOutboxDispatchNotice(sessionId);
     },
@@ -489,6 +490,9 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     onMessagesReplaced: (sessionId, messages) => usageLedgerCoordinator.onMessagesReplaced(sessionId, messages),
     messagesFile: deps.messagesFile,
     diskMtimeMs: deps.diskMtimeMs,
+    domainEvents: {
+      emitPlanImplemented: (sessionId, messageId) => eventRouter.domainEvents.emitPlanImplemented(sessionId, messageId),
+    },
   });
 
   usageLedgerCoordinator = new SessionUsageLedgerCoordinator({
@@ -540,6 +544,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     derivedClosedSnapshots: deps.derivedClosedSnapshots,
     hasActiveDerived: deps.hasActiveDerived,
     hasPendingDerivedContinuation: deps.hasPendingDerivedContinuation,
+    isDispatching: deps.isDispatching,
     onDeferredRealized: (sessionId) => {
       deps.commandCausality.flushDeferredSettlement(sessionId);
       queueCoordinator.onBackgroundIdleTimeout(sessionId);
@@ -762,6 +767,21 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     persistMetas: deps.persistMetas,
     forward: deps.forward,
     emitLocal: deps.emitLocal,
+    onSyntheticEngineEvent: (sessionId, event) => {
+      const rawTid = (event as { turnId?: number }).turnId;
+      const base = state.turnIdBase.get(sessionId) ?? 0;
+      const normalized =
+        typeof rawTid === 'number' && rawTid > 0 && base > 0
+          ? ({ ...event, turnId: Math.max(1, rawTid - base) } as EngineEvent)
+          : event;
+      const isPreTurnSentinel = rawTid === 0 && (event.type === 'turn.ended' || event.type === 'error');
+      eventRouter.onEngineEvent(
+        sessionId,
+        normalized,
+        undefined,
+        isPreTurnSentinel ? { skipTurnInvariants: true } : undefined,
+      );
+    },
     touch: (meta) => {
       meta.updatedAt = nowMs();
       deps.persistMetas();
@@ -770,6 +790,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     commandCausality: deps.commandCausality,
     isCancelling,
     onUserPromptDispatched: (sessionId) => queueCoordinator.onUserPromptDispatched(sessionId),
+    onUserTurnDispatched: (sessionId) => eventRouter.domainEvents.emitUserTurnDispatched(sessionId),
     onUserCancel: (sessionId) => queueCoordinator.onUserCancel(sessionId),
     onDispatchingEnded: (sessionId) => queueCoordinator.onDispatchingEnded(sessionId),
   });
@@ -954,6 +975,24 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     forward: deps.forward,
     persistMetas: deps.persistMetas,
     appendSystemNote: deps.appendSystemNote,
+    branchOut: {
+      nextId,
+      saveMessages: deps.saveMessages,
+      deleteMessages: (sessionId) => deps.messageStore.delete(sessionId),
+      usageSnapshotFor: deps.usageSnapshotFor,
+      forkWindowFor: (engine, modelId, persisted) => switchCoordinator.forkWindowFor(engine, modelId, persisted),
+      supportsRuntimeFork: (engine) => deps.supportsRuntimeFork?.(engine) ?? true,
+      ensureRuntime: deps.ensureRuntime,
+      resolveInheritedAntigravitySlot: (srcMeta, targetEngine, targetModel) =>
+        switchCoordinator.resolveInheritedAntigravitySlot(srcMeta, targetEngine, targetModel),
+      inheritedBranchTitle: (meta) => switchCoordinator.inheritedBranchTitle(meta),
+      agyRecovery: deps.agyRecovery,
+      resolveModelContextWindow: deps.resolveModelContextWindow,
+      notifyMetasChanged: deps.notifyMetasChanged,
+      prompt: (...args) => deps.prompt(...args),
+      markPlanImplemented: (sessionId, messageId) => persistenceCoordinator.markPlanImplemented(sessionId, messageId),
+      close: deps.close,
+    },
   });
 
   const lifecycleOpsCoordinator = new SessionLifecycleOpsCoordinator({
@@ -1015,6 +1054,9 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     emitLocal: deps.emitLocal,
     onSessionClosed: (sessionId) => {
       eventRouter.domainEvents.emitSessionClosed(sessionId);
+    },
+    onSessionArchived: (sessionId) => {
+      eventRouter.domainEvents.emitSessionArchived(sessionId);
     },
     pruneSubagentApplyPending: deps.pruneSubagentApplyPending,
     onSessionDeletedState: deps.onSessionDeletedState,

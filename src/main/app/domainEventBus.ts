@@ -26,7 +26,10 @@ export type MainDomainEvent =
   | { type: 'session.eventsBatch'; batch: readonly EngineEventEnvelope[] }
   | { type: 'session.metasChanged' }
   | { type: 'session.closed'; sessionId: string }
+  | { type: 'session.archived'; sessionId: string }
+  | { type: 'session.userTurnDispatched'; sessionId: string }
   | { type: 'session.subagentApplied'; status: SubagentApplyStatus }
+  | { type: 'session.planImplemented'; sessionId: string; messageId: string }
   | { type: 'outbox.snapshot'; sessionId: string; items: QueuedMessage[] }
   | { type: 'outbox.consumed'; sessionId: string; item: QueuedMessage }
   | { type: 'settings.changed'; next: AppSettings; before?: AppSettings }
@@ -122,9 +125,12 @@ export function bridgeSessionDomainPort(bus: DomainEventBus, port: SessionDomain
     port.onEnvelopeBatch((batch) => bus.emit({ type: 'session.eventsBatch', batch })),
     port.onMetasChanged(() => bus.emit({ type: 'session.metasChanged' })),
     port.onSessionClosed((sessionId) => bus.emit({ type: 'session.closed', sessionId })),
+    port.onSessionArchived((sessionId) => bus.emit({ type: 'session.archived', sessionId })),
+    port.onUserTurnDispatched((sessionId) => bus.emit({ type: 'session.userTurnDispatched', sessionId })),
     port.onOutboxSnapshot((sessionId, items) => bus.emit({ type: 'outbox.snapshot', sessionId, items })),
     port.onOutboxConsumed((sessionId, item) => bus.emit({ type: 'outbox.consumed', sessionId, item })),
     port.onSubagentApplied((status) => bus.emit({ type: 'session.subagentApplied', status })),
+    port.onPlanImplemented((sessionId, messageId) => bus.emit({ type: 'session.planImplemented', sessionId, messageId })),
   ];
   return () => {
     for (const off of unsubs) off();

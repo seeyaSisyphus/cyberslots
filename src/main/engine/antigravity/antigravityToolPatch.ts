@@ -72,7 +72,11 @@ export function buildAntigravityToolPatch(input: ToolPatchInput): ToolPatchResul
   const { id, update, isUpdate, rawInput } = input;
   // 非 update 帧缺 status → 视为开卡（in_progress）；update 帧缺 status → 不改状态。
   let status = acpToolStatus(update.status) ?? (isUpdate ? undefined : 'in_progress');
-  const kind = acpToolKind(update.kind, rawInput, str(update.title), str(update.name));
+  const rawKind = acpToolKind(update.kind, rawInput, str(update.title), str(update.name));
+  const kind =
+    rawKind === 'other' && input.extraContent?.subagent !== undefined
+      ? 'task'
+      : rawKind;
   const preserveExisting = isUpdate && input.hasExisting === true;
   const includeKind = !preserveExisting || kind !== 'other';
   const effectiveKind = includeKind ? kind : (input.existingKind ?? kind);
@@ -96,8 +100,8 @@ export function buildAntigravityToolPatch(input: ToolPatchInput): ToolPatchResul
       if (status === 'failed' || status === 'canceled') contentInput.background = false;
     }
   }
-  const subagent = kind === 'task' ? input.subagentOf?.(rawInput, update, status) : undefined;
-  const extraSubagent = kind === 'task' ? input.extraContent?.subagent : undefined;
+  const subagent = effectiveKind === 'task' ? input.subagentOf?.(rawInput, update, status) : undefined;
+  const extraSubagent = effectiveKind === 'task' ? input.extraContent?.subagent : undefined;
   if (subagent || extraSubagent) {
     // 部分成员完成帧由调用方补 transcriptIds；浅合并且 extra 优先，避免计算视图
     // 只带 ids/agentType 时把已认领的历史寻址键洗掉。

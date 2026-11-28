@@ -3035,4 +3035,881 @@ describe('AntigravityAdapter · turnFlowHost live getters across self-resume', (
       content: { background: false, receipt: false, text: 'q2-done' },
     });
   });
+
+  it('ACP 自起回合静默收口窗口内 unlinked 后台命令完成与下轮回复已落盘时，保留下轮回复并结清 unlinked 命令卡', async () => {
+    const child1 = '55000000-0000-4000-8000-000000000001';
+    const taskId = `${FAKE_AGENT_SESSION_ID}/task-77`;
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-spontaneous-unlinked-task-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const parentLogsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
+    writeFileSync(parentTxFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 10,
+        selfResumedQuietMs: 40,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-u1', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'u1', Role: 'U1', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-u1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${child1}"\\n}' } }] });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'shell-unlinked', kind: 'execute', title: 'sleep 2', status: 'in_progress', rawInput: { CommandLine: 'sleep 2' } });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '<SYSTEM_MESSAGE>\\n[Message] sender=${child1} content=u1-done' } });
+        }, 10);
+        setTimeout(() => {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'TURN2_ACP_DONE' } });
+          fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TURN2_ACP_DONE', tool_calls: [] }),
+            JSON.stringify({ step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=${taskId} content=Task id "${taskId}" finished with result:\\nUNLINKED_DONE\\nCommand exited with code 0.\\n</SYSTEM_MESSAGE>' }),
+            JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TURN3_AFTER_UNLINKED', tool_calls: [] }),
+          ].join('\\n') + '\\n');
+        }, 20);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('测试 unlinked 命令完成后下轮回复保留');
+
+    await waitFor(() =>
+      of(h.events, 'turn.ended').length >= 3 &&
+      of(h.events, 'text.delta').some((e) => e.text === 'TURN3_AFTER_UNLINKED') &&
+      of(h.events, 'background.status').at(-1)?.alive === 0 &&
+      of(h.events, 'background.status').at(-1)?.pending === 0,
+    );
+
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'shell-unlinked').at(-1)).toMatchObject({
+      status: 'completed',
+      content: { background: false, exitCode: 0 },
+    });
+  });
+
+  it('scheduleBinding 迟到扫描同步链接 unlinked 后台命令且截断保留新落盘 taskCompletion 与下轮回复', async () => {
+    const childLate = '58000000-0000-4000-8000-000000000001';
+    const taskId = `${FAKE_AGENT_SESSION_ID}/task-88`;
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-schedule-binding-late-task-'));
+    const geminiDir = join(tempRoot, '.gemini');
+    const parentLogsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
+    writeFileSync(parentTxFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 10,
+        selfResumedQuietMs: 40,
+        subagentDispatchBindTimeoutMs: 400,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-late', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'late-sub', Role: 'Late', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-late', status: 'completed' });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'shell-late', kind: 'execute', title: 'sleep 1', status: 'in_progress', rawInput: { CommandLine: 'sleep 1' } });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+              { name: 'invoke_subagent', args: { Prompt: 'late-sub', Role: 'Late', TypeName: 'research' } },
+              { name: 'run_command', args: { CommandLine: 'sleep 1' } },
+            ] }),
+            JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\\n{\\n  "conversationId": "${childLate}"\\n}' }),
+            JSON.stringify({ step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ${taskId}' }),
+            JSON.stringify({ step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=${taskId} content=Task id "${taskId}" finished with result:\\nLATE_SHELL_OK\\nCommand exited with code 0.\\n</SYSTEM_MESSAGE>' }),
+            JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TURN2_LATE_TASK_SURVIVED', tool_calls: [] }),
+          ].join('\\n') + '\\n');
+        }, 25);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('测试迟到绑定与未链接命令同步');
+
+    await waitFor(() =>
+      of(h.events, 'tool.upsert').some((e) => e.toolCallId === 'sub-late' && e.content?.subagent?.transcriptIds?.[0] === childLate) &&
+      of(h.events, 'tool.upsert').some((e) => e.toolCallId === 'shell-late' && e.status === 'completed') &&
+      of(h.events, 'text.delta').some((e) => e.text === 'TURN2_LATE_TASK_SURVIVED'),
+    );
+
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'shell-late').at(-1)).toMatchObject({
+      status: 'completed',
+      content: { background: false, exitCode: 0 },
+    });
+  });
+
+  it('preparePrompt 阻塞自起期间收到已有子代理空 completed 回执：持有期不提前收口，取消预处理后通过 scheduleBinding 正常收口', async () => {
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 10,
+        selfResumedQuietMs: 40,
+        subagentDispatchBindTimeoutMs: 60,
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-prep', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'prep', Role: 'Prep', TypeName: 'research' } });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-prep', status: 'completed' });
+        }, 20);
+      `,
+    });
+    cleanups.push(h.cleanup);
+
+    await h.adapter.start();
+    await h.adapter.prompt('预处理期间空回执');
+    await h.adapter.preparePrompt(undefined, 'prep-token-1');
+
+    await waitFor(() =>
+      of(h.events, 'background.status').some((e) => e.alive >= 1),
+    );
+    // 等待超过 bindTimeoutMs (60ms)，验证 preparePrompt 冻结期内不提前启动 scheduleBinding 或 detach
+    await new Promise((r) => setTimeout(r, 110));
+    expect(
+      of(h.events, 'tool.upsert').some(
+        (e) => e.toolCallId === 'sub-prep' && e.content?.bgTracking === 'detached',
+      ),
+    ).toBe(false);
+
+    h.adapter.cancelPreparedPrompt('prep-token-1');
+
+    await waitFor(() =>
+      of(h.events, 'tool.upsert').some(
+        (e) => e.toolCallId === 'sub-prep' && e.status === 'completed' && e.content?.bgTracking === 'detached',
+      ) &&
+      of(h.events, 'background.status').at(-1)?.alive === 0,
+    );
+  });
+
+  it('preparePrompt 持有期收到空 completed 回执后紧接 prompt()：立即 detach 旧调用不泄漏到 Turn 2', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-prep-next-prompt-'));
+    const geminiDir = join(tempRoot, 'gemini');
+    const childTurn2 = '9a000000-0000-4000-8000-000000000002';
+    const parentLogsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
+    writeFileSync(parentTxFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 10,
+        selfResumedQuietMs: 40,
+        subagentDispatchBindTimeoutMs: 400,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        const callCount = (globalThis.__prepNextPromptCount = (globalThis.__prepNextPromptCount || 0) + 1);
+        if (callCount === 1) {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'sub-t1', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'same-brief', Role: 'Same', TypeName: 'research' } });
+          result(message.id, { stopReason: 'end_turn' });
+          setTimeout(() => {
+            update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-t1', status: 'completed' });
+          }, 20);
+        } else {
+          fs.appendFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 10, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+              { name: 'invoke_subagent', args: { Prompt: 'same-brief', Role: 'Same', TypeName: 'research' } },
+            ] }),
+            JSON.stringify({ step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\\n{\\n  "conversationId": "${childTurn2}"\\n}' }),
+          ].join('\\n') + '\\n');
+          update({ sessionUpdate: 'tool_call', toolCallId: 'sub-t2', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'same-brief', Role: 'Same', TypeName: 'research' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-t2', status: 'completed' });
+          result(message.id, { stopReason: 'end_turn' });
+        }
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('回合 1');
+    await h.adapter.preparePrompt(undefined, 'prep-token-2');
+    await waitFor(() => of(h.events, 'background.status').some((e) => e.alive >= 1));
+
+    await h.adapter.prompt('回合 2');
+
+    await waitFor(() =>
+      of(h.events, 'tool.upsert').some(
+        (e) => e.toolCallId === 'sub-t1' && e.status === 'completed' && e.content?.bgTracking === 'detached',
+      ) &&
+      of(h.events, 'tool.upsert').some(
+        (e) => e.toolCallId === 'sub-t2' && e.content?.subagent?.transcriptIds?.[0] === childTurn2,
+      ),
+    );
+    expect(
+      of(h.events, 'tool.upsert').some(
+        (e) => e.toolCallId === 'sub-t1' && e.content?.subagent?.transcriptIds?.includes(childTurn2),
+      ),
+    ).toBe(false);
+  });
+
+  it('迟到窗口中前置活跃 taskCompletion 后紧跟本轮未绑定子代理派发时：跨越中段通知完成绑定且不重放 Turn 1', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-late-mid-notify-'));
+    const geminiDir = join(tempRoot, 'gemini');
+    const childLate = '9b000000-0000-4000-8000-000000000001';
+    const taskId = `${FAKE_AGENT_SESSION_ID}/task-11`;
+    const parentLogsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
+    writeFileSync(parentTxFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 10,
+        selfResumedQuietMs: 40,
+        subagentDispatchBindTimeoutMs: 400,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'shell-prev', kind: 'execute', title: 'sleep 0.1', status: 'in_progress', rawInput: { CommandLine: 'sleep 0.1' } });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-after-notify', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'after-mid-notify', Role: 'After', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-after-notify', status: 'completed' });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+              { name: 'run_command', args: { CommandLine: 'sleep 0.1' } },
+            ] }),
+            JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ${taskId}' }),
+            JSON.stringify({ step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=${taskId} content=Task id "${taskId}" finished with result:\\nPREV_DONE\\nCommand exited with code 0.\\n</SYSTEM_MESSAGE>' }),
+            JSON.stringify({ step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+              { name: 'invoke_subagent', args: { Prompt: 'after-mid-notify', Role: 'After', TypeName: 'research' } },
+            ] }),
+            JSON.stringify({ step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\\n{\\n  "conversationId": "${childLate}"\\n}' }),
+            JSON.stringify({ step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TURN1_SHOULD_NOT_REPLAY', tool_calls: [] }),
+            JSON.stringify({ step_index: 7, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=${childLate} content=LATE_SUB_RESULT\\n</SYSTEM_MESSAGE>' }),
+            JSON.stringify({ step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TURN2_AFTER_LATE_SUB', tool_calls: [] }),
+          ].join('\\n') + '\\n');
+        }, 25);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('测试迟到中段通知跨越绑定');
+
+    await waitFor(() =>
+      of(h.events, 'tool.upsert').some(
+        (e) => e.toolCallId === 'sub-after-notify' && e.content?.subagent?.transcriptIds?.[0] === childLate && e.status === 'completed',
+      ) &&
+      of(h.events, 'tool.upsert').some((e) => e.toolCallId === 'shell-prev' && e.status === 'completed') &&
+      of(h.events, 'text.delta').some((e) => e.text === 'TURN2_AFTER_LATE_SUB'),
+    );
+
+    expect(of(h.events, 'text.delta').some((e) => e.text === 'TURN1_SHOULD_NOT_REPLAY')).toBe(false);
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'sub-after-notify').at(-1)?.content?.bgTracking).not.toBe('detached');
+  });
+
+  it('迟到窗口同现 run_workflow 与未链接 shell 命令时：workflow 先认领不抢占 shell 的 unlinked 槽位', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-late-wf-shell-'));
+    const geminiDir = join(tempRoot, 'gemini');
+    const childLate = '9c000000-0000-4000-8000-000000000001';
+    const wfTaskId = `${FAKE_AGENT_SESSION_ID}/task-21`;
+    const shellTaskId = `${FAKE_AGENT_SESSION_ID}/task-22`;
+    const parentLogsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
+    writeFileSync(parentTxFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 10,
+        selfResumedQuietMs: 40,
+        subagentDispatchBindTimeoutMs: 400,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'wf-1', title: 'Run run_workflow', status: 'in_progress', rawInput: { Description: 'wf-job', Script: 'pass' } });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'shell-real', kind: 'execute', title: 'echo shell', status: 'in_progress', rawInput: { CommandLine: 'echo shell' } });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-wf', title: 'Run invoke_subagent', status: 'in_progress', rawInput: { Prompt: 'with-wf', Role: 'W', TypeName: 'research' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-wf', status: 'completed' });
+        result(message.id, { stopReason: 'end_turn' });
+        setTimeout(() => {
+          fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+              { name: 'run_workflow', args: { Description: 'wf-job', Script: 'pass' } },
+              { name: 'run_command', args: { CommandLine: 'echo shell' } },
+              { name: 'invoke_subagent', args: { Prompt: 'with-wf', Role: 'W', TypeName: 'research' } },
+            ] }),
+            JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ${wfTaskId}\\nTask Description: wf-job' }),
+            JSON.stringify({ step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: ${shellTaskId}' }),
+            JSON.stringify({ step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\\n{\\n  "conversationId": "${childLate}"\\n}' }),
+            JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'WAIT_ALL', tool_calls: [] }),
+          ].join('\\n') + '\\n');
+        }, 25);
+        setTimeout(() => {
+          fs.appendFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 6, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=${wfTaskId} content=Task id "${wfTaskId}" finished with result:\\nWF_OK\\n</SYSTEM_MESSAGE>' }),
+            JSON.stringify({ step_index: 7, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=${shellTaskId} content=Task id "${shellTaskId}" finished with result:\\nSHELL_OK\\nCommand exited with code 0.\\n</SYSTEM_MESSAGE>' }),
+          ].join('\\n') + '\\n');
+        }, 70);
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('测试迟到 workflow 与 shell 不串卡');
+
+    await waitFor(() =>
+      of(h.events, 'tool.upsert').some((e) => e.toolCallId === 'sub-wf' && e.content?.subagent?.transcriptIds?.[0] === childLate) &&
+      of(h.events, 'tool.upsert').some((e) => e.toolCallId === 'shell-real' && e.status === 'completed'),
+    );
+
+    const lastShell = of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'shell-real').at(-1);
+    expect(lastShell).toMatchObject({
+      status: 'completed',
+      content: { background: false, exitCode: 0 },
+    });
+    expect(lastShell?.content?.text).toContain('SHELL_OK');
+  });
+
+  it('单回合内多波次空工具 PLANNER→子代理 SYSTEM_MESSAGE→最终回复后紧接新 prompt：Turn 1 同步结清子代理与 bg.alive=0，不重放也不残留', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-multiwave-intra-subagent-'));
+    const geminiDir = join(tempRoot, 'gemini');
+    const childId = '9d000000-0000-4000-8000-000000000001';
+    const parentLogsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
+    writeFileSync(parentTxFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 5_000,
+        selfResumedQuietMs: 40,
+        subagentDispatchBindTimeoutMs: 400,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        const callCount = (globalThis.__multiwaveCount = (globalThis.__multiwaveCount || 0) + 1);
+        if (callCount === 1) {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'sub-mw-1', title: 'Antigravity Final Code Auditor', status: 'in_progress', rawInput: { Prompt: 'final-audit', Role: 'Antigravity Final Code Auditor', TypeName: 'self' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-mw-1', status: 'completed' });
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已派发原生子代理，等待审核结果。' } });
+          // 同一个 session/prompt 回合内子代理回传后继续干活并给出终结结论
+          update({ sessionUpdate: 'tool_call', toolCallId: 'read-mw-2', kind: 'read', title: 'Read file', status: 'in_progress', rawInput: { Path: '/repo/a.ts' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'read-mw-2', status: 'completed' });
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n\\n最终结论：全部通过。' } });
+          fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+              { name: 'invoke_subagent', args: { Prompt: 'final-audit', Role: 'Antigravity Final Code Auditor', TypeName: 'self' } },
+            ] }),
+            JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' }),
+            JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已派发原生子代理，等待审核结果。', tool_calls: [] }),
+            JSON.stringify({ step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] sender=${childId} content=AUDIT_APPROVED_FINAL\\n</SYSTEM_MESSAGE>' }),
+            JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+              { name: 'read_file', args: { Path: '/repo/a.ts' } },
+            ] }),
+            JSON.stringify({ step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'ok' }),
+            JSON.stringify({ step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '最终结论：全部通过。', tool_calls: [] }),
+          ].join('\\n') + '\\n');
+          result(message.id, { stopReason: 'end_turn' });
+        } else {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'TURN2_ACK' } });
+          result(message.id, { stopReason: 'end_turn' });
+        }
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('执行多波次审核');
+
+    // Turn 1 结束当下即同步结清子代理卡、background.task 与 background.status（无需等 350ms watcher）
+    expect(of(h.events, 'turn.ended')[0]).toMatchObject({ stopReason: 'end_turn' });
+    expect(of(h.events, 'turn.ended')[0]?.backgroundPending).not.toBe(true);
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 0 });
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'sub-mw-1').at(-1)).toMatchObject({
+      status: 'completed',
+      content: { background: false, receipt: false, text: 'AUDIT_APPROVED_FINAL' },
+    });
+    expect(of(h.events, 'background.task.upsert').some((e) => e.task.id === 'subagent:sub-mw-1')).toBe(true);
+    expect(of(h.events, 'background.task.settled').some((e) => e.taskId === 'subagent:sub-mw-1' && e.status === 'completed')).toBe(true);
+
+    // 紧接发 Turn 2（模拟 XAgent Auto-Return 在 <350ms 内到来）：不残留 bg.alive、不重放 Turn 1
+    await h.adapter.prompt('XAgent Auto-Return');
+    expect(of(h.events, 'turn.ended')[1]).toMatchObject({ stopReason: 'end_turn' });
+    expect(of(h.events, 'turn.ended')[1]?.backgroundPending).not.toBe(true);
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 0 });
+    expect(of(h.events, 'text.delta').filter((e) => e.text.includes('最终结论：全部通过。'))).toHaveLength(1);
+  });
+
+  it('Turn 1 结束后在 350ms 轮询前落盘的子代理完成通知，在紧接的新 prompt() 跳游标前同步冲刷结清（无接续公告、bg.alive 归零）', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-preprompt-flush-notify-'));
+    const geminiDir = join(tempRoot, 'gemini');
+    const childId = '9e000000-0000-4000-8000-000000000001';
+    const parentLogsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
+    writeFileSync(parentTxFile, '', 'utf8');
+
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        // 长轮询间隔模拟 <350ms 竞态窗口：watcher 定时器在 Turn 2 到来前不会触发
+        transcriptPollMs: 60_000,
+        selfResumedQuietMs: 40,
+        subagentDispatchBindTimeoutMs: 400,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        const callCount = (globalThis.__prePromptFlushCount = (globalThis.__prePromptFlushCount || 0) + 1);
+        if (callCount === 1) {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'sub-race-1', title: 'Code Auditor', status: 'in_progress', rawInput: { Prompt: 'race-audit', Role: 'Code Auditor', TypeName: 'self' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-race-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' } }] });
+          fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+              { name: 'invoke_subagent', args: { Prompt: 'race-audit', Role: 'Code Auditor', TypeName: 'self' } },
+            ] }),
+            JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' }),
+            JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'WAIT_SUB', tool_calls: [] }),
+          ].join('\\n') + '\\n');
+          result(message.id, { stopReason: 'end_turn' });
+        } else {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'TURN2_CLEAN' } });
+          result(message.id, { stopReason: 'end_turn' });
+        }
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('派发子代理');
+    expect(of(h.events, 'turn.ended')[0]).toMatchObject({ stopReason: 'end_turn', backgroundPending: true });
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 1, pending: 0 });
+
+    // Turn 1 结束后、watcher 定时器触发前，子代理通知写入磁盘，紧接着外部触发 Turn 2 prompt()
+    appendFileSync(
+      parentTxFile,
+      JSON.stringify({
+        step_index: 4,
+        source: 'SYSTEM',
+        type: 'SYSTEM_MESSAGE',
+        status: 'DONE',
+        content: `<SYSTEM_MESSAGE>\n[Message] sender=${childId} content=RACE_SUB_DONE\n</SYSTEM_MESSAGE>`,
+      }) + '\n',
+      'utf8',
+    );
+
+    await h.adapter.prompt('紧接发来的下一轮');
+
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'sub-race-1').at(-1)).toMatchObject({
+      status: 'completed',
+      content: { background: false, receipt: false, text: 'RACE_SUB_DONE' },
+    });
+    expect(of(h.events, 'background.task.settled').some((e) => e.taskId === 'subagent:sub-race-1' && e.status === 'completed')).toBe(true);
+    const terminated = of(h.events, 'background.status').filter((e) => e.change === 'terminated');
+    expect(terminated).toHaveLength(1);
+    expect(terminated[0]).toMatchObject({ alive: 0, pending: 0, expectContinuation: false });
+    expect(of(h.events, 'turn.ended')[1]).toMatchObject({ stopReason: 'end_turn' });
+    expect(of(h.events, 'turn.ended')[1]?.backgroundPending).not.toBe(true);
+  });
+
+  it('单回合内同一普通子代理经 send_message 连续 3 轮往返（复刻真实 Turn 9）：原卡落末轮结论与全过程转录，后台账单次净结清', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-sameturn-3round-pingpong-'));
+    const geminiDir = join(tempRoot, 'gemini');
+    const childId = '9f000000-0000-4000-8000-000000000001';
+    const parentLogsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const childLogsDir = join(geminiDir, 'antigravity-cli', 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    mkdirSync(childLogsDir, { recursive: true });
+    const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
+    const childTxFile = join(childLogsDir, 'transcript_full.jsonl');
+    writeFileSync(parentTxFile, '', 'utf8');
+    writeFileSync(
+      childTxFile,
+      [
+        { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen', content: 'CHILD_ROUND_4_AUDIT' },
+        { step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen', content: 'CHILD_ROUND_5_AUDIT' },
+        { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen', content: 'CHILD_ROUND_6_AUDIT' },
+      ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 5_000,
+        selfResumedQuietMs: 40,
+        subagentDispatchBindTimeoutMs: 400,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-t9', title: 'Antigravity Final Code Auditor', status: 'in_progress', rawInput: { Prompt: 'audit-9', Role: 'Antigravity Final Code Auditor', TypeName: 'self' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-t9', status: 'completed' });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已派发终审子代理。' } });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'send-r5', kind: 'other', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: '${childId}', Message: 'fix round 4' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'send-r5', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Message sent to "${childId}".' } }] });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n等待第 5 轮。' } });
+        update({ sessionUpdate: 'tool_call', toolCallId: 'send-r6', kind: 'other', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: '${childId}', Message: 'fix round 5' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'send-r6', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Message sent to "${childId}".' } }] });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n等待第 6 轮。' } });
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\\n\\n第 6 轮终审已通过。' } });
+        fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
+          JSON.stringify({ step_index: 10, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+            { name: 'invoke_subagent', args: { Prompt: 'audit-9', Role: 'Antigravity Final Code Auditor', TypeName: 'self' } },
+          ] }),
+          JSON.stringify({ step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' }),
+          JSON.stringify({ step_index: 12, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已派发终审子代理。', tool_calls: [] }),
+          JSON.stringify({ step_index: 13, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-27T01:40:00Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=ROUND_4_REJECT\\n</SYSTEM_MESSAGE>' }),
+          JSON.stringify({ step_index: 123, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+            { name: 'send_message', args: { Recipient: '${childId}', Message: 'fix round 4' } },
+          ] }),
+          JSON.stringify({ step_index: 124, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created At: 2026-11-27T01:44:00Z\\nMessage sent to "${childId}".' }),
+          JSON.stringify({ step_index: 125, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待第 5 轮。', tool_calls: [] }),
+          JSON.stringify({ step_index: 127, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-27T01:45:00Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=ROUND_5_REJECT\\n</SYSTEM_MESSAGE>' }),
+          JSON.stringify({ step_index: 143, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+            { name: 'send_message', args: { Recipient: '${childId}', Message: 'fix round 5' } },
+          ] }),
+          JSON.stringify({ step_index: 144, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created At: 2026-11-27T01:47:00Z\\nMessage sent to "${childId}".' }),
+          JSON.stringify({ step_index: 145, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待第 6 轮。', tool_calls: [] }),
+          JSON.stringify({ step_index: 146, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-27T01:48:06Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=ROUND_6_APPROVE\\n</SYSTEM_MESSAGE>' }),
+          JSON.stringify({ step_index: 147, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '第 6 轮终审已通过。', tool_calls: [] }),
+        ].join('\\n') + '\\n');
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('跑 3 轮同回合审核');
+
+    expect(of(h.events, 'turn.ended')).toHaveLength(1);
+    expect(of(h.events, 'turn.ended')[0]?.backgroundPending).not.toBe(true);
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 0 });
+    const terminated = of(h.events, 'background.status').filter((e) => e.change === 'terminated');
+    expect(terminated).toHaveLength(1);
+
+    const lastCard = of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'sub-t9').at(-1);
+    expect(lastCard).toMatchObject({
+      status: 'completed',
+      content: { background: false, receipt: false, text: 'ROUND_6_APPROVE' },
+    });
+    const transcriptText = (lastCard?.content?.progress?.transcript ?? []).map((t) => t.text ?? '').join('\n');
+    expect(transcriptText).toContain('CHILD_ROUND_4_AUDIT');
+    expect(transcriptText).toContain('CHILD_ROUND_5_AUDIT');
+    expect(transcriptText).toContain('CHILD_ROUND_6_AUDIT');
+
+    // foldMessages 端到端折叠校验：卡片最终展示第 6 轮结论而非停留在第 4 轮
+    let messages: UnifiedMessage[] = [];
+    for (const ev of h.events) messages = foldMessages(messages, ev);
+    const foldedCard = messages.find((m) => m.kind === 'tool_call' && m.toolCallId === 'sub-t9');
+    expect(foldedCard?.kind === 'tool_call' && foldedCard.status).toBe('completed');
+    expect(foldedCard?.kind === 'tool_call' && foldedCard.content?.text).toBe('ROUND_6_APPROVE');
+  });
+
+  it('跨回合 send_message 复醒（ACP 新回合 + 转录投影自醒双路径）：重开原 Turn 1 卡、增量推 Wave 2、不早掉 idle 并按终态完整收口', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-crossturn-reactivate-'));
+    const geminiDir = join(tempRoot, 'gemini');
+    const childId = '9f100000-0000-4000-8000-000000000001';
+    const parentLogsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const childLogsDir = join(geminiDir, 'antigravity-cli', 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    mkdirSync(childLogsDir, { recursive: true });
+    const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
+    const childTxFile = join(childLogsDir, 'transcript_full.jsonl');
+    writeFileSync(parentTxFile, '', 'utf8');
+    writeFileSync(
+      childTxFile,
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen', content: 'CHILD_W1_WORK' }) + '\n',
+      'utf8',
+    );
+
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 10,
+        selfResumedQuietMs: 40,
+        subagentDispatchBindTimeoutMs: 400,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        const callCount = (globalThis.__crossTurnReactivate = (globalThis.__crossTurnReactivate || 0) + 1);
+        if (callCount === 1) {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'sub-ct-1', title: 'Code Auditor', status: 'in_progress', rawInput: { Prompt: 'audit-ct', Role: 'Code Auditor', TypeName: 'self' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-ct-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' } }] });
+          fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+              { name: 'invoke_subagent', args: { Prompt: 'audit-ct', Role: 'Code Auditor', TypeName: 'self' } },
+            ] }),
+            JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' }),
+            JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'WAIT_W1', tool_calls: [] }),
+          ].join('\\n') + '\\n');
+          result(message.id, { stopReason: 'end_turn' });
+        } else {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'send-w2', kind: 'other', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: '${childId}', Message: 'run round 2' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'send-w2', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Message sent to "${childId}".' } }] });
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '已通知子代理进入第 2 轮。' } });
+          fs.appendFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 10, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+              { name: 'send_message', args: { Recipient: '${childId}', Message: 'run round 2' } },
+            ] }),
+            JSON.stringify({ step_index: 11, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Message sent to "${childId}".' }),
+            JSON.stringify({ step_index: 12, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: '已通知子代理进入第 2 轮。', tool_calls: [] }),
+          ].join('\\n') + '\\n');
+          result(message.id, { stopReason: 'end_turn' });
+        }
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('回合 1 派发');
+    expect(of(h.events, 'turn.ended')[0]).toMatchObject({ backgroundPending: true });
+
+    // Wave 1 通过转录完成 → 原卡落 ROUND_1_REJECT；随后父自醒在转录投影里发 send_message 复醒 Wave 2
+    appendFileSync(
+      parentTxFile,
+      [
+        { step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T01:40:00Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=ROUND_1_REJECT\n</SYSTEM_MESSAGE>` },
+        { step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'send_message', args: { Recipient: childId, Message: 'tx-wave-2' } }] },
+        { step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Message sent to "${childId}".` },
+        { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TX_WAITING_W2', tool_calls: [] },
+      ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+
+    // 转录投影回合结束后，backgroundPending 必须仍为 true（原卡已重开为 in_progress）
+    await waitFor(() => of(h.events, 'turn.ended').length === 2);
+    expect(of(h.events, 'turn.ended')[1]).toMatchObject({ backgroundPending: true });
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 1, pending: 0 });
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'sub-ct-1').at(-1)).toMatchObject({
+      turnId: 1,
+      status: 'in_progress',
+      content: { background: true, receipt: false, bgTracking: 'live' },
+    });
+
+    // Wave 2 子代理增量写入并完成
+    appendFileSync(
+      childTxFile,
+      JSON.stringify({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen', content: 'CHILD_W2_WORK' }) + '\n',
+      'utf8',
+    );
+    await waitFor(() =>
+      of(h.events, 'tool.upsert').some(
+        (e) =>
+          e.toolCallId === 'sub-ct-1' &&
+          e.status === 'in_progress' &&
+          (e.content?.progress?.transcript ?? []).some((t) => t.text?.includes('CHILD_W2_WORK')),
+      ),
+    );
+    appendFileSync(
+      parentTxFile,
+      [
+        { step_index: 8, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T01:45:00Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=ROUND_2_REJECT\n</SYSTEM_MESSAGE>` },
+        { step_index: 9, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'TX_DONE_W2', tool_calls: [] },
+      ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+    await waitFor(() => of(h.events, 'turn.ended').length === 3);
+    expect(of(h.events, 'turn.ended')[2]?.backgroundPending).toBe(false);
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 0 });
+
+    // 用户发起新一轮 prompt（ACP 路径 send_message 复醒 Wave 3）
+    await h.adapter.prompt('让审核员再查第 3 轮');
+    expect(of(h.events, 'turn.ended')[3]).toMatchObject({ backgroundPending: true });
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 1, pending: 0 });
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'sub-ct-1').at(-1)).toMatchObject({
+      turnId: 1,
+      status: 'in_progress',
+      content: { background: true, receipt: false, bgTracking: 'live' },
+    });
+
+    // Wave 3 子代理完成并最终结清
+    appendFileSync(
+      childTxFile,
+      JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen', content: 'CHILD_W3_WORK' }) + '\n',
+      'utf8',
+    );
+    appendFileSync(
+      parentTxFile,
+      [
+        { step_index: 13, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T01:50:00Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=ROUND_3_APPROVE\n</SYSTEM_MESSAGE>` },
+        { step_index: 14, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'ALL_WAVES_APPROVED', tool_calls: [] },
+      ].map((s) => JSON.stringify(s)).join('\n') + '\n',
+      'utf8',
+    );
+    await waitFor(() => of(h.events, 'turn.ended').length === 5);
+
+    expect(of(h.events, 'turn.ended')[4]?.backgroundPending).toBe(false);
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 0 });
+    const finalCard = of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'sub-ct-1').at(-1);
+    expect(finalCard).toMatchObject({
+      turnId: 1,
+      status: 'completed',
+      content: { background: false, receipt: false, text: 'ROUND_3_APPROVE' },
+    });
+    const fullTx = (finalCard?.content?.progress?.transcript ?? []).map((t) => t.text ?? '').join('\n');
+    expect(fullTx).toContain('CHILD_W1_WORK');
+    expect(fullTx).toContain('CHILD_W2_WORK');
+    expect(fullTx).toContain('CHILD_W3_WORK');
+
+    let messages: UnifiedMessage[] = [];
+    for (const ev of h.events) messages = foldMessages(messages, ev);
+    const foldedCards = messages.filter((m) => m.kind === 'tool_call' && m.toolCallId === 'sub-ct-1');
+    expect(foldedCards).toHaveLength(1);
+    expect(foldedCards[0]?.kind === 'tool_call' && foldedCards[0].status).toBe('completed');
+    expect(foldedCards[0]?.kind === 'tool_call' && foldedCards[0].content?.text).toBe('ROUND_3_APPROVE');
+  });
+
+  it('同回合 ACP 完成后再经 send_message 重开不被 SettledTools 锁死，且中途 cancel() 净结清 Wave 2 卡与台账', async () => {
+    const childId = '9f200000-0000-4000-8000-000000000001';
+    const h = createAntigravityHarness({
+      adapter: { selfResumedQuietMs: 40, transcriptPollMs: 5_000 },
+      promptHandler: `
+        update({ sessionUpdate: 'tool_call', toolCallId: 'sub-reopen-cancel', title: 'Auditor', status: 'in_progress', rawInput: { Prompt: 'audit-cancel', Role: 'Auditor', TypeName: 'self' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-reopen-cancel', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' } }] });
+        update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-27T01:40:00Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=W1_DONE\\n</SYSTEM_MESSAGE>' } });
+        // 同回合内已 completed 后由 send_message 重开：SettledTools 不得把状态钳回 completed
+        update({ sessionUpdate: 'tool_call', toolCallId: 'send-reopen', kind: 'other', title: 'Run send_message', status: 'in_progress', rawInput: { Recipient: '${childId}', Message: 'recheck' } });
+        update({ sessionUpdate: 'tool_call_update', toolCallId: 'send-reopen', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Message sent to "${childId}".' } }] });
+        result(message.id, { stopReason: 'end_turn' });
+      `,
+    });
+    cleanups.push(h.cleanup);
+
+    await h.adapter.start();
+    await h.adapter.prompt('同回合重开后取消');
+
+    expect(of(h.events, 'turn.ended')[0]).toMatchObject({ backgroundPending: true });
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 1, pending: 0 });
+    const cardFrames = of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'sub-reopen-cancel');
+    expect(cardFrames.some((e) => e.status === 'completed' && e.content?.text === 'W1_DONE')).toBe(true);
+    expect(cardFrames.at(-1)).toMatchObject({
+      status: 'in_progress',
+      content: { background: true, receipt: false, bgTracking: 'live' },
+    });
+
+    await h.adapter.cancel();
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 0 });
+    expect(of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'sub-reopen-cancel').at(-1)).toMatchObject({
+      status: 'canceled',
+      content: { background: false },
+    });
+    expect(
+      of(h.events, 'background.task.settled').some(
+        (e) => e.taskId === 'subagent:sub-reopen-cancel#wave:2' && e.status === 'canceled',
+      ),
+    ).toBe(true);
+  });
+
+  it('无活跃后台任务时新用户 prompt 跳游标前仍冲刷历史子代理的未读 send_message 复醒与终态完成', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'agy-preprompt-drain-'));
+    const geminiDir = join(tempRoot, 'gemini');
+    const childId = '9f300000-0000-4000-8000-000000000001';
+    const parentLogsDir = join(geminiDir, 'antigravity-cli', 'brain', FAKE_AGENT_SESSION_ID, '.system_generated', 'logs');
+    const childLogsDir = join(geminiDir, 'antigravity-cli', 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(parentLogsDir, { recursive: true });
+    mkdirSync(childLogsDir, { recursive: true });
+    const parentTxFile = join(parentLogsDir, 'transcript_full.jsonl');
+    const childTxFile = join(childLogsDir, 'transcript_full.jsonl');
+    writeFileSync(parentTxFile, '', 'utf8');
+    writeFileSync(
+      childTxFile,
+      JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen', content: 'PRE_W1_STEP' }) + '\n',
+      'utf8',
+    );
+
+    const h = createAntigravityHarness({
+      adapter: {
+        permissionMode: 'yolo',
+        transcriptPollMs: 5_000,
+        selfResumedQuietMs: 40,
+        subagentDispatchBindTimeoutMs: 400,
+        acpArgs: ['acp', '--gemini-dir', geminiDir, '--app-data-dir', 'antigravity-cli'],
+      },
+      promptHandler: `
+        const callCount = (globalThis.__prePromptDrain = (globalThis.__prePromptDrain || 0) + 1);
+        if (callCount === 1) {
+          update({ sessionUpdate: 'tool_call', toolCallId: 'sub-pre-1', title: 'PrePrompt Auditor', status: 'in_progress', rawInput: { Prompt: 'audit-pre', Role: 'Auditor', TypeName: 'self' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'sub-pre-1', status: 'completed', content: [{ type: 'content', content: { type: 'text', text: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' } }] });
+          update({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-27T01:40:00Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=W1_PRE_DONE\\n</SYSTEM_MESSAGE>' } });
+          fs.writeFileSync(${JSON.stringify(parentTxFile)}, [
+            JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'invoke_subagent', args: { Prompt: 'audit-pre', Role: 'Auditor', TypeName: 'self' } }] }),
+            JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Created the following subagent:\\n{\\n  "conversationId": "${childId}"\\n}' }),
+            JSON.stringify({ step_index: 3, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>\\n[Message] timestamp=2026-11-27T01:40:00Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=W1_PRE_DONE\\n</SYSTEM_MESSAGE>' }),
+            JSON.stringify({ step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'W1_ACK', tool_calls: [] }),
+          ].join('\\n') + '\\n');
+          result(message.id, { stopReason: 'end_turn' });
+        } else {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'NEXT_USER_TURN' } });
+          result(message.id, { stopReason: 'end_turn' });
+        }
+      `,
+    });
+    cleanups.push(async () => {
+      await h.cleanup();
+      rmSync(tempRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    });
+
+    await h.adapter.start();
+    await h.adapter.prompt('Wave 1');
+    expect(of(h.events, 'turn.ended')[0]?.backgroundPending).not.toBe(true);
+    expect(of(h.events, 'background.status').at(-1)).toMatchObject({ alive: 0, pending: 0 });
+
+    // Wave 1 已彻底结清且 hasBackgroundWork() === false；在用户下一轮 prompt() 前往父转录追加未读 Wave 2 send_message + 完成通知
+    appendFileSync(
+      childTxFile,
+      JSON.stringify({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-4-hydrogen', content: 'PRE_W2_STEP' }) + '\n',
+      'utf8',
+    );
+    appendFileSync(
+      parentTxFile,
+      [
+        JSON.stringify({ step_index: 5, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'send_message', args: { Recipient: childId, Message: 'pre-prompt wave2' } }] }),
+        JSON.stringify({ step_index: 6, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: `Message sent to "${childId}".` }),
+        JSON.stringify({ step_index: 7, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-11-27T01:42:00Z sender=${childId} priority=MESSAGE_PRIORITY_HIGH content=W2_PRE_DONE\n</SYSTEM_MESSAGE>` }),
+        JSON.stringify({ step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'W2_ACK', tool_calls: [] }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    await h.adapter.prompt('新一轮用户提问');
+
+    const finalCard = of(h.events, 'tool.upsert').filter((e) => e.toolCallId === 'sub-pre-1').at(-1);
+    expect(finalCard).toMatchObject({
+      status: 'completed',
+      content: {
+        text: 'W2_PRE_DONE',
+        subagent: { wave: 2 },
+      },
+    });
+    const preTx = (finalCard?.content?.progress?.transcript ?? []).map((t) => t.text ?? '').join('\n');
+    expect(preTx).toContain('PRE_W1_STEP');
+    expect(preTx).toContain('PRE_W2_STEP');
+  });
 });

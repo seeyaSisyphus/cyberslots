@@ -148,15 +148,24 @@ export function decodeDshSubagentHydrateFrame(input: {
   toolCallId: string;
   model?: string;
   totalTokens?: number;
+  totalToolUseCount?: number;
   transcript?: Array<{ seq: number; kind: 'text'; text: string; ts: number }>;
   lastResponseLine?: string;
 }): CanonicalToolUpsertFrame {
+  const hasStats = input.totalTokens !== undefined || input.totalToolUseCount !== undefined;
   const content = buildToolContent({
-    ...(input.model !== undefined || input.totalTokens !== undefined
+    ...(input.model !== undefined || hasStats
       ? {
           subagent: {
             ...(input.model ? { model: input.model, modelSource: 'engine' as const } : {}),
-            ...(input.totalTokens !== undefined ? { stats: { totalTokens: input.totalTokens } } : {}),
+            ...(hasStats
+              ? {
+                  stats: {
+                    ...(input.totalTokens !== undefined ? { totalTokens: input.totalTokens } : {}),
+                    ...(input.totalToolUseCount !== undefined ? { totalToolUseCount: input.totalToolUseCount } : {}),
+                  },
+                }
+              : {}),
           },
         }
       : {}),

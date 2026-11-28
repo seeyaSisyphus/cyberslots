@@ -33,7 +33,11 @@ import {
   acpSwarmWorkerName,
   antigravityArg,
 } from './antigravityAcp';
-import type { AntigravitySubagentDispatchEvidence } from './antigravitySubagentLifecycle';
+import {
+  tagSubagentFailureTimestamp,
+  tagSubagentMessageTimestamp,
+  type AntigravitySubagentDispatchEvidence,
+} from './antigravitySubagentLifecycle';
 import {
   antigravityBackgroundTaskId,
   parseAntigravityTaskCompletion,
@@ -50,6 +54,12 @@ import {
 } from './antigravityContinuation';
 import type { AntigravityFailureDetail } from './antigravityFailure';
 import { num, str } from './antigravityProtocol';
+import {
+  collectUnreadTailSteps,
+  resolveAcpConfirmedEndIndex,
+  shouldBreakTurnWindowScan,
+  type AntigravityAcpTurnEvidence,
+} from './antigravityTurnWindowBoundary';
 import { canonicalSwarmToolName, stripOuterQuotes } from './dialect';
 import { agyRecord, parseAgyJsonRecord } from './dialect/wireParse';
 
@@ -243,11 +253,27 @@ function accumulateStepUsage(
   }
 }
 
-/** 单行 JSONL → 归一化步骤；无关行（USER_INPUT 等）返回 undefined。 */
-export function parseAntigravityTranscriptStep(line: string): AntigravityTranscriptStep | undefined {
+function parseTranscriptRecord(line: string): Record<string, unknown> | undefined {
   const trimmed = line.trim();
   if (!trimmed.startsWith('{')) return undefined;
-  const parsed = parseAgyJsonRecord(trimmed);
+  try {
+    return agyRecord(parseAgyJsonRecord(trimmed));
+  } catch {
+    return undefined;
+  }
+}
+
+function parseIgnorableUserInputStepIndex(line: string): number | undefined {
+  const parsed = parseTranscriptRecord(line);
+  if (!parsed || str(parsed.source) !== 'USER' || str(parsed.type) !== 'USER_INPUT') {
+    return undefined;
+  }
+  return num(parsed.step_index);
+}
+
+/** 单行 JSONL → 归一化步骤；无关行（USER_INPUT 等）返回 undefined。 */
+export function parseAntigravityTranscriptStep(line: string): AntigravityTranscriptStep | undefined {
+  const parsed = parseTranscriptRecord(line);
   if (!parsed) return undefined;
   const stepIndex = num(parsed.step_index);
   if (stepIndex === undefined) return undefined;
@@ -256,10 +282,15 @@ export function parseAntigravityTranscriptStep(line: string): AntigravityTranscr
 
   if (source === 'SYSTEM' && type === 'SYSTEM_MESSAGE') {
     const content = str(parsed.content) ?? '';
-    const subagentFailure =
-      parseAntigravitySubagentFailure(content) ?? parseAntigravitySubagentQuotaFailure(content);
+    const subagentFailure = tagSubagentFailureTimestamp(
+      parseAntigravitySubagentFailure(content) ?? parseAntigravitySubagentQuotaFailure(content),
+      content,
+    );
     const taskCompletion = subagentFailure ? undefined : parseAntigravityTaskCompletion(content);
-    const subagentMessage = taskCompletion || subagentFailure ? undefined : parseAntigravitySubagentMessage(content);
+    const subagentMessage =
+      taskCompletion || subagentFailure
+        ? undefined
+        : tagSubagentMessageTimestamp(parseAntigravitySubagentMessage(content), content);
     return {
       kind: 'system',
       stepIndex,
@@ -580,6 +611,34 @@ function tailMaxStepIndex(file: string): { size: number; maxStepIndex: number } 
   return { size, maxStepIndex };
 }
 
+function fileSizeOf(file: string): number {
+  try {
+    return statSync(file).size;
+  } catch {
+    return 0;
+  }
+}
+
+function findOffsetAfterStep(file: string, minStepIndex: number): number {
+  if (minStepIndex < 0) return 0;
+  let resumeOffset = 0;
+  let reachedNewStep = false;
+  const { consumedOffset } = streamCompleteLines(file, 0, (line, lineStart, lineEnd) => {
+    if (reachedNewStep) return false;
+    if (!line) return true;
+    const step = parseAntigravityTranscriptStep(line);
+    if (!step) return true;
+    if (step.stepIndex > minStepIndex) {
+      reachedNewStep = true;
+      resumeOffset = lineStart;
+      return false;
+    }
+    resumeOffset = lineEnd;
+    return true;
+  });
+  return reachedNewStep ? resumeOffset : consumedOffset;
+}
+
 export interface TranscriptWatcherCallbacks {
   sessionId: () => string;
   cwd: string;
@@ -593,6 +652,14 @@ export interface TranscriptWatcherCallbacks {
   hasBackgroundPending: () => boolean;
   /** ACP 已消费或已缓冲的子代理通知；只有这些通知才允许越过游标，不能重复投影父回复。 */
   isSubagentMessageConsumed?: (childId: string, msg?: AntigravitySubagentMessage) => boolean;
+  /** 已消费的子代理失败通知（`worker-failure:*`）；未消费过的失败通知必须截断窗口并留给尾随器。 */
+  isSubagentFailureConsumed?: (failure: AntigravitySubagentFailure) => boolean;
+  /** 任务是否仍处于活跃/待关联态（用于过滤已结算的 taskCompletion，避免误判为待消费系统通知）。 */
+  isTaskActive?: (taskId: string) => boolean;
+  /** 迟到子代理重绑前瞻用（只读）：判断派发证据是否匹配当前仍未绑定的空回执调用。 */
+  matchesUnboundSubagentDispatch?: (evidence: AntigravitySubagentDispatchEvidence) => boolean;
+  /** 本回合已由 ACP 真实交付的文本尾部与工具数（用于区分同回合多波次中段停顿与下一回合边界）。 */
+  getAcpTurnEvidence?: () => AntigravityAcpTurnEvidence | undefined;
   onTaskCompletion: (task: AntigravityTaskCompletion) => void;
   onSubagentMessage: (msg: AntigravitySubagentMessage) => void;
   onSubagentFailure?: (failure: AntigravitySubagentFailure) => void;
@@ -637,6 +704,7 @@ interface TurnWindowEvent {
   taskCompletion: AntigravityTaskCompletion | undefined;
   isSystemNotify: boolean;
   isSubagentNotify: boolean;
+  isIgnorableTail?: boolean;
 }
 
 interface CollectedTurnWindow {
@@ -651,10 +719,15 @@ interface CollectedTurnWindow {
 function collectTurnWindowEvents(
   file: string,
   scanStartOffset: number,
-  isSubagentMessageConsumed?: (childId: string, msg?: AntigravitySubagentMessage) => boolean,
-  isTaskActive?: (taskId: string) => boolean,
+  opts?: {
+    minStepIndex?: number;
+    isSubagentMessageConsumed?: (childId: string, msg?: AntigravitySubagentMessage) => boolean;
+    isSubagentFailureConsumed?: (failure: AntigravitySubagentFailure) => boolean;
+    isTaskActive?: (taskId: string) => boolean;
+  },
 ): CollectedTurnWindow {
   const events: TurnWindowEvent[] = [];
+  const windowRunningTasks = new Set<string>();
   let lastPlannerIdx = -1;
   let lastRunningIdx = -1;
 
@@ -664,34 +737,69 @@ function collectTurnWindowEvents(
     (line, _lineStart, lineEnd) => {
       if (!line) return;
       const step = parseAntigravityTranscriptStep(line);
+      const userInputStepIndex = step ? undefined : parseIgnorableUserInputStepIndex(line);
+      const parsedStepIndex = step?.stepIndex ?? userInputStepIndex;
+      if (parsedStepIndex !== undefined && opts?.minStepIndex !== undefined && parsedStepIndex <= opts.minStepIndex) {
+        return;
+      }
       const idx = events.length;
       const runningTaskId =
         step?.kind === 'generic' && step.status === 'RUNNING' ? step.backgroundTaskId : undefined;
+      if (runningTaskId) windowRunningTasks.add(runningTaskId);
       const taskCompletion = step?.kind === 'system' ? step.taskCompletion : undefined;
       const completionTaskId = taskCompletion?.taskId;
-      const subagentPending =
+      const failurePending =
+        step?.kind === 'system' &&
+        step.subagentFailure !== undefined &&
+        !(opts?.isSubagentFailureConsumed?.(step.subagentFailure) ?? false);
+      const messagePending =
         step?.kind === 'system' &&
         step.subagentMessage !== undefined &&
-        !(isSubagentMessageConsumed?.(step.subagentMessage.childId, step.subagentMessage) ?? false);
+        !(opts?.isSubagentMessageConsumed?.(step.subagentMessage.childId, step.subagentMessage) ?? false);
+      const subagentPending = messagePending || failurePending;
       const taskNotifyPending =
         taskCompletion !== undefined &&
-        (isTaskActive === undefined || (completionTaskId !== undefined && isTaskActive(completionTaskId)));
+        (opts?.isTaskActive === undefined ||
+          (completionTaskId !== undefined &&
+            (opts.isTaskActive(completionTaskId) || windowRunningTasks.has(completionTaskId))));
       const isSystemNotify = step?.kind === 'system' && Boolean(taskNotifyPending || subagentPending);
       if (step?.kind === 'planner') lastPlannerIdx = idx;
       if (runningTaskId) lastRunningIdx = idx;
       events.push({
         endOffset: lineEnd,
         step,
-        stepIndex: step?.stepIndex ?? -1,
+        stepIndex: parsedStepIndex ?? -1,
         runningTaskId,
         completionTaskId,
         taskCompletion,
         isSystemNotify,
         isSubagentNotify: subagentPending,
+        isIgnorableTail: userInputStepIndex !== undefined,
       });
     },
   );
   return { startOffset, consumedOffset, fileSize, events, lastPlannerIdx, lastRunningIdx };
+}
+
+function hasLookaheadMatchingSubagentDispatch(
+  events: readonly TurnWindowEvent[],
+  fromIndex: number,
+  prefixSteps: readonly AntigravityTranscriptStep[],
+  matches: (evidence: AntigravitySubagentDispatchEvidence) => boolean,
+): boolean {
+  const combined: AntigravityTranscriptStep[] = [...prefixSteps];
+  for (let j = fromIndex; j < events.length; j += 1) {
+    const step = events[j]!.step;
+    if (!step) continue;
+    combined.push(step);
+    if (step.kind === 'planner' && !step.incomplete && step.toolCalls.length === 0) break;
+  }
+  const prefixStepIds = new Set(
+    antigravitySubagentDispatchEvidence(prefixSteps).map((d) => d.resultStepIndex),
+  );
+  return antigravitySubagentDispatchEvidence(combined).some(
+    (d) => !prefixStepIds.has(d.resultStepIndex) && matches(d),
+  );
 }
 
 /** 判定自起回合转录窗口内 agy 是否仍在执行或思考，还是已落盘末步 `PLANNER_RESPONSE(toolCalls: [])`。 */
@@ -703,7 +811,7 @@ export function classifySelfResumedTranscriptWindow(
   let turnEndCount = window.events.length;
   while (turnEndCount > tailBoundary + 1) {
     const ev = window.events[turnEndCount - 1]!;
-    if (!ev.isSubagentNotify && !ev.isSystemNotify) break;
+    if (ev.step?.kind !== 'system' && !ev.isIgnorableTail) break;
     turnEndCount -= 1;
   }
   if (window.lastPlannerIdx !== turnEndCount - 1) return 'active';
@@ -762,6 +870,7 @@ export class AntigravityTranscriptWatcher {
   private readonly stallMs: number;
   private file: string | undefined;
   private turnStartOffset = 0;
+  private turnMinStepIndex = -1;
   private watchOffset = 0;
   private maxSeenStepIndex = -1;
   private lastSubagentDispatches: AntigravitySubagentDispatchEvidence[] = [];
@@ -778,10 +887,15 @@ export class AntigravityTranscriptWatcher {
   };
   private tailText = '';
   private stalledPlanner:
-    | { step: Extract<AntigravityTranscriptStep, { kind: 'planner' }>; since: number }
+    | {
+        step: Extract<AntigravityTranscriptStep, { kind: 'planner' }>;
+        since: number;
+        anchor?: { file: string; offset: number; prevMaxStep: number };
+      }
     | undefined;
   private workflowPeekFile: string | undefined;
   private workflowPeekOffset = 0;
+  private workflowPeekMinStepIndex = -1;
   private readonly workflowPeekedPlanners = new Map<number, Record<string, unknown>>();
   private readonly workflowPeekedNonWorkflowSteps = new Set<number>();
   private readonly workflowPeekedBindings = new Map<number, AntigravityWorkflowTaskBinding>();
@@ -809,6 +923,10 @@ export class AntigravityTranscriptWatcher {
     return this.stalledPlanner !== undefined;
   }
 
+  get hasWatchCursor(): boolean {
+    return this.file !== undefined || this.maxSeenStepIndex >= 0;
+  }
+
   /** Whether watcher consumed any post-prompt transcript step not yet synced back to ACP SessionState. */
   hasConsumedUnseenSteps(): boolean {
     return this.consumedUnseenSteps;
@@ -828,17 +946,19 @@ export class AntigravityTranscriptWatcher {
     this.file = resolved;
     if (!resolved) {
       this.turnStartOffset = 0;
+      this.turnMinStepIndex = -1;
       this.watchOffset = 0;
       this.maxSeenStepIndex = -1;
-      this.resetWorkflowPeek(undefined, 0);
+      this.resetWorkflowPeek(undefined, 0, -1);
       this.resetSubagentPeek(undefined, 0, -1);
       return;
     }
     const { size, maxStepIndex } = tailMaxStepIndex(resolved);
     this.turnStartOffset = size;
+    this.turnMinStepIndex = maxStepIndex;
     this.watchOffset = size;
     this.maxSeenStepIndex = maxStepIndex;
-    this.resetWorkflowPeek(resolved, size);
+    this.resetWorkflowPeek(resolved, size, maxStepIndex);
     this.resetSubagentPeek(resolved, size, maxStepIndex);
   }
 
@@ -854,15 +974,17 @@ export class AntigravityTranscriptWatcher {
     this.resetTurnState();
     const resolved = this.resolveFile();
     if (!resolved) {
-      this.resetWorkflowPeek(undefined, 0);
+      this.turnMinStepIndex = this.maxSeenStepIndex;
+      this.resetWorkflowPeek(undefined, 0, this.maxSeenStepIndex);
       this.resetSubagentPeek(undefined, 0, this.maxSeenStepIndex);
       return;
     }
     const fileChanged = this.file !== undefined && this.file !== resolved;
     this.file = resolved;
     if (fileChanged) {
-      this.turnStartOffset = 0;
-      this.watchOffset = 0;
+      const nextOffset = findOffsetAfterStep(resolved, this.maxSeenStepIndex);
+      this.turnStartOffset = nextOffset;
+      this.watchOffset = nextOffset;
     } else if (this.watchOffset === 0 && this.maxSeenStepIndex < 0) {
       const { size, maxStepIndex } = tailMaxStepIndex(resolved);
       this.turnStartOffset = size;
@@ -871,7 +993,8 @@ export class AntigravityTranscriptWatcher {
     } else if (this.turnStartOffset < this.watchOffset) {
       this.turnStartOffset = this.watchOffset;
     }
-    this.resetWorkflowPeek(resolved, this.watchOffset);
+    this.turnMinStepIndex = this.maxSeenStepIndex;
+    this.resetWorkflowPeek(resolved, this.watchOffset, this.maxSeenStepIndex);
     this.resetSubagentPeek(resolved, this.watchOffset, this.maxSeenStepIndex);
   }
 
@@ -920,8 +1043,10 @@ export class AntigravityTranscriptWatcher {
       this.workflowPeekOffset,
       (file, offset) => this.resetWorkflowPeek(file, offset),
       (step) => {
+        if (step.stepIndex <= this.workflowPeekMinStepIndex) return;
         if (step.kind === 'planner') {
           for (const call of step.toolCalls) {
+            if (call.resultStepIndex <= this.workflowPeekMinStepIndex) continue;
             if (call.name.toLowerCase() === 'run_workflow') {
               const rawInput: Record<string, unknown> = { name: call.name, ...call.args };
               this.workflowPeekedPlanners.set(call.resultStepIndex, rawInput);
@@ -1014,9 +1139,14 @@ export class AntigravityTranscriptWatcher {
     );
   }
 
-  private resetWorkflowPeek(file: string | undefined, offset: number): void {
+  private resetWorkflowPeek(
+    file: string | undefined,
+    offset: number,
+    minStepIndex = this.workflowPeekMinStepIndex,
+  ): void {
     this.workflowPeekFile = file;
     this.workflowPeekOffset = offset;
+    this.workflowPeekMinStepIndex = minStepIndex;
     this.workflowPeekedPlanners.clear();
     this.workflowPeekedNonWorkflowSteps.clear();
     this.workflowPeekedBindings.clear();
@@ -1057,7 +1187,7 @@ export class AntigravityTranscriptWatcher {
 
   /** ACP 侧静默收口的自起接续回合结束后：推进游标与步号、抽取遗漏的用量/上下文并保留尾随未消费通知。 */
   syncAfterAcpSpontaneousTurn(isTaskActive?: (taskId: string) => boolean): SpontaneousTurnTranscriptSync {
-    return this.scanTurnWindow(this.watchOffset, { isTaskActive, collectUsage: true });
+    return this.scanTurnWindow(this.watchOffset, { isTaskActive, collectUsage: true, fromWatchCursor: true });
   }
 
   /** 收口未由 `toolCalls=[]` 终结的转录投影回合（ACP 静默/报错/被抢占结束时调用），结清累计用量并复位 `projectingTurn`。 */
@@ -1076,12 +1206,17 @@ export class AntigravityTranscriptWatcher {
   peekSpontaneousTurnTranscriptState(isTaskActive?: (taskId: string) => boolean): SelfResumedTranscriptPeek {
     const resolved = this.resolveFile();
     if (!resolved) return { phase: 'no-transcript', watermark: 'none' };
-    const collected = collectTurnWindowEvents(
-      resolved,
-      this.watchOffset,
-      this.cb.isSubagentMessageConsumed,
-      isTaskActive,
-    );
+    const fileChanged = this.file !== undefined && this.file !== resolved;
+    const reanchored = fileChanged || fileSizeOf(resolved) < this.watchOffset;
+    const scanOffset = reanchored
+      ? findOffsetAfterStep(resolved, this.maxSeenStepIndex)
+      : this.watchOffset;
+    const collected = collectTurnWindowEvents(resolved, scanOffset, {
+      ...(reanchored ? { minStepIndex: this.maxSeenStepIndex } : {}),
+      isSubagentMessageConsumed: this.cb.isSubagentMessageConsumed,
+      isSubagentFailureConsumed: this.cb.isSubagentFailureConsumed,
+      isTaskActive: isTaskActive ?? this.cb.isTaskActive,
+    });
     const hasPartialTail = collected.fileSize > Math.max(collected.startOffset, collected.consumedOffset);
     const lastStepIndex = collected.events.at(-1)?.stepIndex ?? -1;
     const watermark = `${collected.fileSize}:${collected.events.length}:${lastStepIndex}:${hasPartialTail ? 1 : 0}`;
@@ -1100,10 +1235,12 @@ export class AntigravityTranscriptWatcher {
       isTaskActive?: (taskId: string) => boolean;
       collectUsage?: boolean;
       stopOnSubagentNotify?: boolean;
+      fromWatchCursor?: boolean;
     },
   ): SpontaneousTurnTranscriptSync {
     const prevFile = this.file;
     const prevWatchOffset = this.watchOffset;
+    const prevMaxSeenStep = this.maxSeenStepIndex;
     this.lastSubagentDispatches = [];
     this.lastTurnEndTaskState = { startedTaskIds: [], completions: [] };
     const resolved = this.resolveFile();
@@ -1111,18 +1248,31 @@ export class AntigravityTranscriptWatcher {
       return { runningTaskIds: [], taskState: this.lastTurnEndTaskState, dispatches: [] };
     }
     const fileChanged = prevFile !== undefined && prevFile !== resolved;
-    if (fileChanged) {
-      this.turnStartOffset = 0;
+    const reanchored = fileChanged || fileSizeOf(resolved) < Math.max(scanStartOffset, prevWatchOffset);
+    const filterMinStep = reanchored
+      ? opts?.fromWatchCursor
+        ? prevMaxSeenStep
+        : this.turnMinStepIndex
+      : undefined;
+    const effectiveScanStart = reanchored
+      ? findOffsetAfterStep(resolved, filterMinStep ?? -1)
+      : scanStartOffset;
+    if (reanchored) {
+      this.turnStartOffset = findOffsetAfterStep(resolved, this.turnMinStepIndex);
     }
     this.file = resolved;
 
     const { startOffset, fileSize, events, lastPlannerIdx, lastRunningIdx } = collectTurnWindowEvents(
       resolved,
-      scanStartOffset,
-      this.cb.isSubagentMessageConsumed,
-      opts?.isTaskActive,
+      effectiveScanStart,
+      {
+        ...(filterMinStep !== undefined ? { minStepIndex: filterMinStep } : {}),
+        isSubagentMessageConsumed: this.cb.isSubagentMessageConsumed,
+        isSubagentFailureConsumed: this.cb.isSubagentFailureConsumed,
+        isTaskActive: opts?.isTaskActive ?? this.cb.isTaskActive,
+      },
     );
-    const sameFile = !fileChanged && startOffset >= scanStartOffset;
+    const sameFile = !reanchored && startOffset >= scanStartOffset;
     const advanceWatchOffset = (nextOffset: number): void => {
       if (!sameFile || nextOffset > prevWatchOffset) this.watchOffset = nextOffset;
     };
@@ -1153,33 +1303,57 @@ export class AntigravityTranscriptWatcher {
 
     const tailBoundary = Math.max(lastPlannerIdx, lastRunningIdx);
     const stopOnSubagentNotify = opts?.stopOnSubagentNotify ?? false;
+    const acpConfirmedEndIdx = resolveAcpConfirmedEndIndex(events, this.cb.getAcpTurnEvidence?.());
     for (let i = 0; i < events.length; i += 1) {
       const ev = events[i]!;
+      const isNewStep = sameFile ? ev.endOffset > prevWatchOffset : ev.stepIndex > prevMaxSeenStep;
       // 尾随未消费的 SYSTEM_MESSAGE（或已越过当前回合终结 PLANNER_RESPONSE 后的新通知）留给尾随器结算；
-      // 仅回合后迟到重绑（stopOnSubagentNotify）见子代理通知即停，回合末结算允许跨越中段通知避免吞掉后半程子代理绑定。
-      const isTrailingCompletion =
-        (stopOnSubagentNotify && ev.isSubagentNotify) ||
-        (seenTerminalPlanner && ev.isSystemNotify) ||
-        (i > tailBoundary && (ev.isSubagentNotify || ev.isSystemNotify));
-      if (isTrailingCompletion) break;
+      // 若后续步骤已有本回合 ACP 交付证据（单次 session/prompt 多波次自唤醒），则不因前序空工具 PLANNER 提前截断。
+      // 回合后迟到重绑（stopOnSubagentNotify）遇到子代理/新系统通知时，仅当通知之后至当前回合终结前仍含匹配待绑定调用的派发才跨越，否则截断保护下轮。
+      if (
+        shouldBreakTurnWindowScan({
+          index: i,
+          acpConfirmedEndIdx,
+          seenTerminalPlanner,
+          tailBoundary,
+          isSystemNotify: ev.isSystemNotify,
+          isSubagentNotify: ev.isSubagentNotify,
+          isNewStep,
+          stopOnSubagentNotify,
+          hasLookaheadMatch: () =>
+            Boolean(
+              this.cb.matchesUnboundSubagentDispatch &&
+                hasLookaheadMatchingSubagentDispatch(
+                  events,
+                  i + 1,
+                  safeSteps,
+                  this.cb.matchesUnboundSubagentDispatch,
+                ),
+            ),
+        })
+      ) {
+        break;
+      }
       safeCount = i + 1;
       safeOffset = ev.endOffset;
       if (ev.step) {
         safeSteps.push(ev.step);
-        if (!sameFile || ev.endOffset > prevWatchOffset) {
+        if (isNewStep) {
           windowNewSteps.push(ev.step);
         }
         if (ev.step.kind === 'planner') {
           lastSafePlannerIdx = i;
-          if (!ev.step.incomplete && ev.step.toolCalls.length === 0) {
-            seenTerminalPlanner = true;
-          }
+          seenTerminalPlanner = !ev.step.incomplete && ev.step.toolCalls.length === 0;
         }
       }
       if (ev.stepIndex > this.maxSeenStepIndex) this.maxSeenStepIndex = ev.stepIndex;
       if (ev.runningTaskId) startedTaskIds.push(ev.runningTaskId);
       if (ev.taskCompletion) completions.push(ev.taskCompletion);
-      if (opts?.collectUsage && (ev.step?.kind === 'planner' || ev.step?.kind === 'checkpoint')) {
+      if (
+        opts?.collectUsage &&
+        (sameFile || ev.stepIndex > prevMaxSeenStep) &&
+        (ev.step?.kind === 'planner' || ev.step?.kind === 'checkpoint')
+      ) {
         accumulateStepUsage(usageAcc, ev.step, ev.step.kind === 'planner');
       }
     }
@@ -1223,6 +1397,8 @@ export class AntigravityTranscriptWatcher {
           const { size, maxStepIndex } = tailMaxStepIndex(resolved);
           this.watchOffset = size;
           this.maxSeenStepIndex = maxStepIndex;
+          this.turnMinStepIndex = maxStepIndex;
+          this.workflowPeekMinStepIndex = maxStepIndex;
           this.subagentPeekMinStepIndex = maxStepIndex;
         }
       }
@@ -1236,6 +1412,26 @@ export class AntigravityTranscriptWatcher {
     this.resetTurnState();
   }
 
+  /** 新用户 prompt 跳游标前同步读取 `[watchOffset .. EOF]` 未消费步骤并推进游标，防止轮询间隙内终态通知被吞。 */
+  drainUnreadTailSteps(): readonly AntigravityTranscriptStep[] {
+    const drained = collectUnreadTailSteps({
+      resolved: this.resolveFile(),
+      prevFile: this.file,
+      watchOffset: this.watchOffset,
+      maxSeenStepIndex: this.maxSeenStepIndex,
+      fileSizeOf,
+      findOffsetAfterStep,
+      streamCompleteLines,
+      parseStep: parseAntigravityTranscriptStep,
+    });
+    this.file = drained.file;
+    this.watchOffset = drained.watchOffset;
+    this.maxSeenStepIndex = drained.maxSeenStepIndex;
+    const dispatches = antigravitySubagentDispatchEvidence(drained.steps);
+    if (dispatches.length > 0) this.lastSubagentDispatches = dispatches;
+    return drained.steps;
+  }
+
   /** 单步轮询（公开供单测确定性驱动）。 */
   pollOnce(now = Date.now()): void {
     if (this.cb.isBusyOnAcp()) return;
@@ -1244,9 +1440,17 @@ export class AntigravityTranscriptWatcher {
     if (resolved) {
       if (this.file !== resolved) {
         this.file = resolved;
-        this.watchOffset = 0;
-        if (this.subagentPeekMinStepIndex < this.maxSeenStepIndex) {
-          this.subagentPeekMinStepIndex = this.maxSeenStepIndex;
+        this.watchOffset = findOffsetAfterStep(resolved, this.maxSeenStepIndex);
+        if (this.projectingTurn || this.stalledPlanner) {
+          const minStep = this.projectingTurn
+            ? this.turnMinStepIndex
+            : (this.stalledPlanner?.anchor?.prevMaxStep ?? this.turnMinStepIndex);
+          this.turnStartOffset = findOffsetAfterStep(resolved, minStep);
+        } else {
+          this.turnStartOffset = this.watchOffset;
+          this.turnMinStepIndex = Math.max(this.turnMinStepIndex, this.maxSeenStepIndex);
+          this.workflowPeekMinStepIndex = Math.max(this.workflowPeekMinStepIndex, this.maxSeenStepIndex);
+          this.subagentPeekMinStepIndex = Math.max(this.subagentPeekMinStepIndex, this.maxSeenStepIndex);
         }
       }
 
@@ -1340,7 +1544,11 @@ export class AntigravityTranscriptWatcher {
         });
       if (mayAwaitInteraction) {
         this.consumedUnseenSteps = true;
-        this.stalledPlanner = { step, since: now };
+        this.stalledPlanner = {
+          step,
+          since: now,
+          ...(this.stepOpenAnchor ? { anchor: this.stepOpenAnchor } : {}),
+        };
         return true;
       }
       return this.emitPlannerStep(step);
@@ -1358,10 +1566,17 @@ export class AntigravityTranscriptWatcher {
     if (this.projectingTurn) return true;
     if (this.cb.onOpenTurn() === false) return false;
     this.projectingTurn = true;
-    const anchor = this.stepOpenAnchor;
+    const anchor = this.stalledPlanner?.anchor ?? this.stepOpenAnchor;
     if (anchor) {
-      this.resetWorkflowPeek(anchor.file, anchor.offset);
-      this.resetSubagentPeek(anchor.file, anchor.offset, anchor.prevMaxStep);
+      const targetFile = this.file ?? anchor.file;
+      const anchorOffset =
+        anchor.file === targetFile
+          ? anchor.offset
+          : findOffsetAfterStep(targetFile, anchor.prevMaxStep);
+      this.turnStartOffset = anchorOffset;
+      this.turnMinStepIndex = anchor.prevMaxStep;
+      this.resetWorkflowPeek(targetFile, anchorOffset, anchor.prevMaxStep);
+      this.resetSubagentPeek(targetFile, anchorOffset, anchor.prevMaxStep);
     }
     return true;
   }

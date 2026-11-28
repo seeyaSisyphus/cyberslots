@@ -43,6 +43,7 @@ export interface SessionCloseResetHost extends TurnTransientResetHost {
   readonly bgNoticeBuf: SessionStateBags['bgNoticeBuf'];
   readonly eventRouter: Pick<SessionEventRouter, 'forgetRuntimeFold' | 'forgetSession' | 'clearAll'>;
   readonly sessions: SessionStateBags['sessions'];
+  readonly discardOpenPendingTurn?: (sessionId: string) => void;
 }
 
 /** Level 3（Delete 级）全会话资产清理宿主。 */
@@ -167,6 +168,7 @@ export function resetSessionCloseState(
   host.pendingGoalDoneMsg.delete(sessionId);
   host.eventRouter.forgetRuntimeFold(sessionId);
   clearBgNoticeTimers(host.bgNoticeBuf, sessionId);
+  host.discardOpenPendingTurn?.(sessionId);
 }
 
 /** L3（Delete 级）会话销毁状态彻底收口：在 L2 关闭态之上释放全部会话台账、重试链、artifacts 与缓存。 */

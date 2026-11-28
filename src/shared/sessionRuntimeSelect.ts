@@ -10,7 +10,14 @@
  * and never cached inside `SessionRuntimeFoldState`.
  */
 
-import { countRunningSwarmTasks, isActiveBackgroundTask, isGenericBackgroundTask, type BackgroundTaskSnapshot, type BackgroundTaskView } from './backgroundTask';
+import {
+  countRunningSwarmTasks,
+  hasEngineBackgroundTaskLedger,
+  isActiveBackgroundTask,
+  isGenericBackgroundTask,
+  type BackgroundTaskSnapshot,
+  type BackgroundTaskView,
+} from './backgroundTask';
 import { usesClaudeModelLabels } from './claudeModelLabels';
 import { canonicalizeEngineModelId, resolveEngineThinkingFallback } from './engineModelCatalog';
 import { filterHiddenSlugs, visibleProviderNames } from './modelCatalog';
@@ -216,11 +223,18 @@ export function selectRuntimeView(
   const thinking = selectThinking(fold, ctx, currentModelId, models.current);
   const fallbackMode = normalizePermissionMode(meta.engine, meta.permissionMode);
 
-  const rawBgTasks = fold.backgroundTasks
-    ? fold.backgroundTasks.tasks
+  const bgSnap = fold.backgroundTasks
+    ? fold.backgroundTasks
     : bgTasksSnap && bgTasksSnap.structuralRevision > 0
-      ? bgTasksSnap.tasks
+      ? bgTasksSnap
       : undefined;
+  const engineBgLedger = hasEngineBackgroundTaskLedger(bgSnap);
+  // 仅宿主（XAgent）写过台账且已全量剪枝为空时退回 undefined，不锁死无台账引擎的消息派生与计数兜底。
+  const rawBgTasks = bgSnap
+    ? engineBgLedger || bgSnap.tasks.length > 0
+      ? bgSnap.tasks
+      : undefined
+    : undefined;
   const swarmRunning = countRunningSwarmTasks(rawBgTasks);
   const backgroundTasks: RemoteBackgroundTask[] | undefined = rawBgTasks
     ? projectRemoteBackgroundTasks(rawBgTasks, now)
@@ -251,6 +265,7 @@ export function selectRuntimeView(
     subagents: ctx.subagents,
     bg: fold.bg ?? ctx.bgCountsFallback ?? { alive: 0, pending: 0 },
     backgroundTasks,
+    ...(rawBgTasks !== undefined && !engineBgLedger ? { hasEngineBackgroundLedger: false } : {}),
     shadowRefusal: fold.shadowRefusal ?? ctx.shadowRefusalFallback ?? undefined,
     swarm: fold.swarm,
     tower: fold.tower,

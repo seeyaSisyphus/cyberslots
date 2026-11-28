@@ -222,6 +222,7 @@ export interface UsageRuntimeHost {
   notifyTaskComplete: (meta: SessionMeta) => void;
   hasActiveDerived?: (sessionId: string) => boolean;
   hasPendingDerivedContinuation?: (sessionId: string) => boolean;
+  isDispatching?: (sessionId: string) => boolean;
   onDeferredRealized?: (sessionId: string) => void;
   onBackgroundTasksDrained?: (sessionId: string) => void;
   flushBackgroundUsage: (sessionId: string, adapterOverride?: FacetedEngineAdapter) => void;
@@ -895,6 +896,7 @@ export class SessionUsageRuntimeCoordinator {
         }
         if (
           s.meta.status === 'starting' ||
+          this.host.isDispatching?.(sessionId) ||
           s.adapterLastUsedAt !== seenUsedAt ||
           this.host.hasPendingDerivedContinuation?.(sessionId)
         ) {

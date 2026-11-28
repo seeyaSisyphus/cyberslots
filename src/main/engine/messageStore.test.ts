@@ -858,4 +858,204 @@ describe('messageStore', () => {
     // 单次调用即收敛到上限内（±在飞快照豁免，留 2 个余量）
     expect(after).toBeLessThanOrEqual(MAX + 2);
   }, 60000);
+
+  it('500KB 子代理工具卡持续 progress 刷新走 patchTool 增量落 journal，不触发全量快照风暴', async () => {
+    const { store, dir } = mkStore();
+    let writeCalls = 0;
+    hookWriteSnapshot(store, (real) => async (id, msgs) => {
+      writeCalls++;
+      return real(id, msgs);
+    });
+    // 初始写入一张 ~500KB 的子代理卡并落基准快照
+    store.fold('s1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'sub-big',
+      toolName: 'task',
+      toolKind: 'task',
+      title: 'Big Subagent',
+      status: 'in_progress',
+      content: {
+        taskPrompt: 'P'.repeat(20_000),
+        subagent: { agentType: 'explore', stats: { totalTokens: 100, totalDurationMs: 1000, totalToolUseCount: 1 } },
+        progress: {
+          line: 'init',
+          transcript: Array.from({ length: 50 }, (_, i) => ({
+            seq: i + 1,
+            kind: 'text' as const,
+            text: `seed-${i}-${'x'.repeat(10_000)}`,
+            ts: 1000 + i,
+          })),
+        },
+      },
+    });
+    await store.snapshot('s1');
+    const baselineWrites = writeCalls;
+
+    // 连续 10 次 progress 更新（旧实现 10 × 500KB = 5MB，触发多次全量快照；新实现仅 ~5KB）
+    for (let i = 1; i <= 10; i++) {
+      store.fold('s1', {
+        type: 'tool.upsert',
+        turnId: 1,
+        toolCallId: 'sub-big',
+        status: 'in_progress',
+        content: {
+          subagent: { stats: { totalTokens: 100 + i * 10, totalDurationMs: 1000 + i * 500, totalToolUseCount: 1 + i } },
+          progress: {
+            line: `step-${i}`,
+            tail: [`tail-${i}`],
+            transcript: [{ seq: 50 + i, kind: 'text', text: `delta-${i}`, ts: 2000 + i }],
+          },
+        },
+      });
+    }
+    // 重复相同帧应零 op 跳过
+    const revBeforeNoop = store.revOf('s1');
+    store.fold('s1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'sub-big',
+      status: 'in_progress',
+      content: {
+        subagent: { stats: { totalTokens: 200, totalDurationMs: 6000, totalToolUseCount: 11 } },
+        progress: {
+          line: 'step-10',
+          tail: ['tail-10'],
+          transcript: [{ seq: 60, kind: 'text', text: 'delta-10', ts: 2010 }],
+        },
+      },
+    });
+    expect(store.revOf('s1')).toBe(revBeforeNoop);
+
+    await settle(store);
+    expect(writeCalls).toBe(baselineWrites);
+    const journalRaw = readFileSync(jrnlFile(dir, 's1'), 'utf8');
+    expect(journalRaw).toContain('"patchTool"');
+    expect(journalRaw.length).toBeLessThan(10_000);
+
+    // 崩溃重放必须逐字还原
+    const fresh = new MessageStore(() => dir);
+    expect(fresh.get('s1')).toEqual(store.get('s1'));
+  }, 30000);
+
+  it('plan.update(sessionLevel) 跨回合重挂尾部不抛 reorder detected 且 journal 重放一致', async () => {
+    const { store, dir } = mkStore();
+    store.fold('s1', {
+      type: 'plan.update',
+      turnId: 0,
+      sessionLevel: true,
+      entries: [{ content: 'A', status: 'pending' }],
+    });
+    store.fold('s1', delta(1, '第一轮回复'));
+    store.fold('s1', turnEnd(1));
+    await store.snapshot('s1');
+
+    // 第二轮后再次 sessionLevel 回填（旧实现此处直接抛 diffMessages: reorder detected）
+    expect(() =>
+      store.fold('s1', {
+        type: 'plan.update',
+        turnId: 0,
+        sessionLevel: true,
+        entries: [{ content: 'A', status: 'completed' }, { content: 'B', status: 'in_progress' }],
+      }),
+    ).not.toThrow();
+
+    await settle(store);
+    const fresh = new MessageStore(() => dir);
+    const replayed = fresh.get('s1');
+    expect(replayed).toEqual(store.get('s1'));
+    expect(replayed[replayed.length - 1]).toMatchObject({
+      kind: 'plan',
+      turnId: 0,
+      sessionLevel: true,
+    });
+  }, 30000);
+
+  it('大历史自适应阈值与冷却：>=4MiB 快照后新增 1.5MiB journal 不触发二次全量重写，显式 snapshot 仍立即落盘', async () => {
+    const { store, dir } = mkStore();
+    let writeCalls = 0;
+    hookWriteSnapshot(store, (real) => async (id, msgs) => {
+      writeCalls++;
+      return real(id, msgs);
+    });
+    // 构造 ~8 MiB 基础快照（自适应字节阈值 = 25% ≈ 2 MiB，且 >= 4 MiB 启用 15s 自动冷却）
+    const bigChunk = 'a'.repeat(1024 * 1024);
+    for (let i = 0; i < 8; i++) store.append('s1', textMsg(`base-${i}`, bigChunk));
+    await store.snapshot('s1', { awaitFresh: true });
+    const afterBase = writeCalls;
+    expect(store.snapshotStats().count).toBeGreaterThanOrEqual(1);
+    expect(store.snapshotStats().totalBytes).toBeGreaterThan(8 * 1024 * 1024);
+
+    // 再写入 1.5 MiB（> 旧固定 1 MiB 阈值，但 < 自适应 2 MiB 且在 15s 冷却窗内）→ 不触发自动全量重写
+    const halfMb = 'b'.repeat(512 * 1024);
+    for (let i = 0; i < 3; i++) store.append('s1', textMsg(`inc-${i}`, halfMb));
+    await settle(store);
+    expect(writeCalls).toBe(afterBase);
+    expect(existsSync(jrnlFile(dir, 's1'))).toBe(true);
+
+    // 显式 snapshot() 仍立即落盘并重置 journal；非 awaitFresh 干净大历史零重写，冷却内非 awaitFresh 延后而非连写
+    await store.snapshot('s1', { awaitFresh: true });
+    expect(writeCalls).toBe(afterBase + 1);
+    expect(existsSync(jrnlFile(dir, 's1'))).toBe(false);
+    expect(new MessageStore(() => dir).get('s1')).toHaveLength(11);
+
+    // 干净 >=4MiB 会话调普通 snapshot() → 零写盘跳过
+    await store.snapshot('s1');
+    expect(writeCalls).toBe(afterBase + 1);
+
+    // 冷却窗内再来一笔小变更并调普通 snapshot()（模拟大历史频繁 turn.ended）→ 冲刷 journal 但不立即重写 8MiB 快照
+    store.append('s1', textMsg('inc-turn-end', 'small'));
+    await store.snapshot('s1');
+    expect(writeCalls).toBe(afterBase + 1);
+    await settle(store);
+    expect(existsSync(jrnlFile(dir, 's1'))).toBe(true);
+    expect(new MessageStore(() => dir).get('s1')).toHaveLength(12);
+  }, 60000);
+
+  it('awaitFresh 与 evict 并发竞态：不得把已淘汰会话的空数组覆盖写入磁盘快照', async () => {
+    const { store, dir } = mkStore();
+    let releaseFirst!: () => void;
+    let firstEntered!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+    const enteredPromise = new Promise<void>((r) => { firstEntered = r; });
+    let firstGated = false;
+    hookWriteSnapshot(store, (real) => async (id, msgs) => {
+      if (!firstGated) {
+        firstGated = true;
+        firstEntered();
+        await firstGate;
+      }
+      return real(id, msgs);
+    });
+    store.append('s1', textMsg('m1', 'AAA'));
+    const s1 = store.snapshot('s1');
+    await enteredPromise;
+    store.append('s1', textMsg('m2', 'BBB'));
+    const freshReq = store.snapshot('s1', { awaitFresh: true });
+    const evictReq = store.evict('s1');
+    releaseFirst();
+    await Promise.all([s1, freshReq, evictReq]);
+    const onDisk = JSON.parse(readFileSync(snapFile(dir, 's1'), 'utf8')) as UnifiedMessage[];
+    expect(onDisk.map(textOfMessage)).toEqual(['AAA', 'BBB']);
+  }, 30000);
+
+  it('resetJournal 异步窗口内到达的新 op 必须保持 dirty 并落盘（不得被误标 clean 后跳过快照淘汰）', async () => {
+    const { store, dir } = mkStore();
+    const origReset = (Reflect.get(store, 'resetJournal') as (id: string) => Promise<void>).bind(store);
+    let injected = false;
+    Reflect.set(store, 'resetJournal', async (id: string) => {
+      await origReset(id);
+      if (!injected) {
+        injected = true;
+        store.append(id, textMsg('late', 'LATE_OP'));
+      }
+    });
+    store.append('s1', textMsg('m1', 'FIRST'));
+    await store.snapshot('s1');
+    await store.whenIdle('s1');
+    // 随后淘汰：因为 st.dirty 必须仍为 true，evict 会先固化快照再释放内存
+    await store.evict('s1');
+    const onDisk = JSON.parse(readFileSync(snapFile(dir, 's1'), 'utf8')) as UnifiedMessage[];
+    expect(onDisk.map(textOfMessage)).toEqual(['FIRST', 'LATE_OP']);
+  }, 30000);
 });

@@ -82,6 +82,8 @@ export interface SubagentTranscriptCacheEntry {
   nextByte?: number;
   source: 'file' | 'rpc-fallback';
   sessionFile?: string;
+  cursor?: unknown;
+  wave?: number;
 }
 
 /** 切引擎交接的**瞬时回执**：forkToEngineInner 写入，首条 prompt 投递成功即清。 */

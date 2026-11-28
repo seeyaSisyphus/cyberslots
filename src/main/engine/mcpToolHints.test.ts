@@ -63,6 +63,9 @@ describe('mcpToolHints 文案组装', () => {
     expect(agentsOnly).toContain('-highspeed');
     expect(agentsOnly).toContain('原生子代理');
     expect(agentsOnly).toContain('未明确要求使用 xagent');
+    expect(agentsOnly).toContain('timedOut=true');
+    expect(agentsOnly).toContain('liveProgress');
+    expect(agentsOnly).toContain('steer');
     expect(agentsOnly).not.toContain('cyberslots-browser');
 
     setMainLang('en');
@@ -73,6 +76,11 @@ describe('mcpToolHints 文案组装', () => {
     expect(merged).toContain('OMIT both "model" and "effort"');
     expect(merged).toContain('-highspeed');
     expect(merged).toContain("current engine's OWN native subagent");
+    expect(merged).toContain('timedOut=true');
+    expect(merged).toContain('liveProgress');
+    expect(merged).toContain('steer/interrupt');
+    expect(merged).toContain('reserve agent_send strictly for genuine updated or additional instructions');
+    expect(merged).not.toContain('for stalled tasks');
   });
 });
 

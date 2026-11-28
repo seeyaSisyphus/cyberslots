@@ -86,8 +86,8 @@ export interface SubagentTranscriptEntry {
   /** 单调递增序号，同一段的更新复用同一 seq。批量派发的一张卡内，各成员用互不重叠
    *  的 seq 段（适配器按成员序号分配 `seqBase`），合并侧只认 seq 唯一性。 */
   seq: number;
-  /** `notice` = 子代理自身压缩/告警等系统行（不是模型正文，渲染层不得并入相邻气泡）。 */
-  kind: 'text' | 'think' | 'tool_call' | 'tool_result' | 'notice';
+  /** `notice` = 子代理自身压缩/告警等系统行；`user` = 父代理跨波次续跑追问指令（均不并入相邻气泡）。 */
+  kind: 'text' | 'think' | 'tool_call' | 'tool_result' | 'notice' | 'user';
   /** text/think = 正文全文（适配层每次发该条目**当前完整正文**，非 delta ——
    *  渲染层整体替换，丢帧不会永久损坏文本）；tool_call = **展示目标**（命令原文 /
    *  文件路径 / 搜索 pattern；缺省退到工具名，见 `subagentTranscript.titleOf`）。 */

@@ -409,7 +409,12 @@ export function decodeKapSubagentTerminalFrame(input: {
   toolCallId: string;
   status: ToolCallStatus;
   summaryText?: string;
-  subagent?: { model?: string; agentType?: string; transcriptIds?: string[] };
+  subagent?: {
+    model?: string;
+    agentType?: string;
+    transcriptIds?: string[];
+    stats?: { totalTokens?: number; totalToolUseCount?: number };
+  };
 }): CanonicalToolUpsertFrame | undefined {
   if (!input.toolCallId.trim()) return undefined;
   const content = buildToolContent({
@@ -424,6 +429,27 @@ export function decodeKapSubagentTerminalFrame(input: {
     turnId: input.turnId,
     toolCallId: input.toolCallId,
     status: input.status,
+    ...(content === undefined ? {} : { content }),
+  };
+}
+
+export function decodeKapSubagentStatsPatchFrame(input: {
+  turnId: number;
+  toolCallId: string;
+  subagent: {
+    model?: string;
+    agentType?: string;
+    transcriptIds?: string[];
+    stats: { totalTokens?: number; totalToolUseCount?: number };
+  };
+}): CanonicalToolUpsertFrame | undefined {
+  if (!input.toolCallId.trim()) return undefined;
+  const content = buildToolContent({ subagent: input.subagent });
+  return {
+    kind: 'tool.upsert',
+    mode: 'patch',
+    turnId: input.turnId,
+    toolCallId: input.toolCallId,
     ...(content === undefined ? {} : { content }),
   };
 }
@@ -448,7 +474,12 @@ export function decodeKapSubagentCancelFrame(input: {
   turnId: number;
   toolCallId: string;
   cancelText: string;
-  subagent?: { model?: string; agentType?: string; transcriptIds?: string[] };
+  subagent?: {
+    model?: string;
+    agentType?: string;
+    transcriptIds?: string[];
+    stats?: { totalTokens?: number; totalToolUseCount?: number };
+  };
 }): CanonicalToolUpsertFrame | undefined {
   if (!input.toolCallId.trim()) return undefined;
   const content = buildToolContent({

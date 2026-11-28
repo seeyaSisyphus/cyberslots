@@ -22,6 +22,7 @@ import type {
   PermissionMode,
   ToolCallContent,
   ToolCallStatus,
+  UnifiedMessage,
   UsageInfo,
   WorkflowAgentTranscript,
 } from '@shared/types';
@@ -62,7 +63,7 @@ import { DEFAULT_ANTIGRAVITY_FALLBACK_PROFILE } from '../plugins/antigravity.plu
 import { QuestionFlowController } from '../lifecycle/questionFlowController';
 import type { QuestionSettleReason } from '../lifecycle/questionRegistry';
 import { isTerminal } from '../lifecycle/toolCardRegistry';
-import type { buildToolContent } from '../toolCard';
+import { SettledTools, type buildToolContent } from '../toolCard';
 import { feedUsage, TurnUsageAccumulator } from '../turnUsage';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import {
@@ -108,6 +109,10 @@ import {
   syncAntigravitySpontaneousTurnEnd,
 } from './antigravityTurnEnd';
 import {
+  buildWindowStepRouteCallbacks,
+  countNonWhitespace,
+} from './antigravityTurnWindowBoundary';
+import {
   antigravityCliLogDir,
   antigravityFailureError,
   antigravityFailureLogMark,
@@ -141,6 +146,12 @@ import {
 } from './antigravityWireDecoder';
 import { AntigravityTranscriptWatcher, antigravityTranscriptToolStatus, buildTranscriptToolCallUpdate, DEFAULT_TRANSCRIPT_POLL_MS, type AntigravityTranscriptStep } from './antigravityTranscriptWatch';
 import { AntigravitySubagentController, DEFAULT_SUBAGENT_BIND_TIMEOUT_MS } from './antigravitySubagentController';
+import {
+  coalesceUnreadSubagentSteps,
+  routeTranscriptWindowSteps,
+  tagSubagentFailureTimestamp,
+  tagSubagentMessageTimestamp,
+} from './antigravitySubagentLifecycle';
 import {
   attachAntigravitySubagentSessionFile,
   readAntigravityAdapterSubagentTranscript,
@@ -248,6 +259,7 @@ export class AntigravityAdapter
   private turnResponse: Promise<PromptResponse> | undefined;
   private continuationInFlight = false;
   private turnTextTail = '';
+  private turnTextNonWsLen = 0;
   /** 当前回合是否发出过任何用户可见输出（文本/思考/新工具卡/计划/交互题），供契约 575 showStats 判定。 */
   private turnHasVisibleOutput = false;
   private readonly seenToolCallIds = new Set<string>();
@@ -435,6 +447,17 @@ export class AntigravityAdapter
         hasBackgroundPending: () =>
           this.background.hasPending() || this.workflow.hasActiveRuns(),
         isSubagentMessageConsumed: (childId, msg) => this.subagents.isCompletionHandled(childId, msg),
+        isSubagentFailureConsumed: (failure) => this.subagents.isFailureHandled(failure),
+        isTaskActive: (taskId) => this.isTranscriptTaskActive(taskId),
+        matchesUnboundSubagentDispatch: (evidence) => this.subagents.matchesUnboundDispatch(evidence),
+        getAcpTurnEvidence: () =>
+          this.transcriptWatcher.isProjectingTurn
+            ? undefined
+            : {
+                textTail: this.turnTextTail,
+                textNonWsLen: this.turnTextNonWsLen,
+                toolCallCount: this.turnToolCallIds.size,
+              },
         onTaskCompletion: (task) => {
           if (this.workflow.onTaskCompletion(task, false)) return;
           this.bgCommands.settle(task, false);
@@ -490,17 +513,7 @@ export class AntigravityAdapter
         this.upsertTool(update, isUpdate, extraContent, forcedStatus, turnId),
       emitIntent: (frame) => this.kernel.applyIntent(frame),
       getTurnId: () => this.turnId,
-      canWatch: () =>
-        canResumeIdleTranscriptWatch({
-          disposed: this.disposed,
-          started: this.started,
-          turnActive: this.turnActive,
-          postCancel: this.suppression.postCancel,
-          adoptionBlocked: this.suppression.adoptionBlocked(),
-          respawning: this.respawning,
-          subagentBindingPending: this.subagents.hasUnboundTranscriptBinding,
-          backgroundPending: this.background.hasPending() || this.workflow.hasActiveRuns(),
-        }),
+      canWatch: () => this.canWatchIdleTranscript(),
       isDisposed: () => this.disposed,
       isTurnActive: () => this.turnActive,
       sessionId: () => this.sessionId,
@@ -587,6 +600,7 @@ export class AntigravityAdapter
         const preserve = this.preserveNextFailureLogMark;
         this.preserveNextFailureLogMark = false;
         this.turnTextTail = '';
+        this.turnTextNonWsLen = 0;
         this.turnHasVisibleOutput = false;
         if (!preserve) {
           this.backgroundFailureLatched = false;
@@ -596,6 +610,7 @@ export class AntigravityAdapter
         this.turnResponse = undefined;
         this.turnUsageUpdateSeen = false;
         this.turnToolCallIds.clear();
+        this.subagents.onTurnStarted();
       },
       onBeforeTurnEnd: () => {
         this.workflow.settlePendingOnTurnEnd();
@@ -715,6 +730,7 @@ export class AntigravityAdapter
       getTurnTextTail: () => this.turnTextTail,
       appendTurnTextTail: (text) => {
         this.turnTextTail = (this.turnTextTail + text).slice(-2048);
+        this.turnTextNonWsLen += countNonWhitespace(text);
       },
       getTurnUsageUpdateSeen: () => this.turnUsageUpdateSeen,
       markTurnUsageUpdateSeen: () => {
@@ -1035,28 +1051,34 @@ export class AntigravityAdapter
     this.suppression.beginPromptPrepare();
   }
 
-  private releaseAllPreparedPromptTokens(): void {
+  private releaseAllPreparedPromptTokens(resumeWatch = true): void {
     for (const _ of this.preparedPromptTokens) this.suppression.endPromptPrepare();
     this.preparedPromptTokens.clear();
     this.lastPreparedEffortToken = undefined;
     this.preparedEffortApplied = undefined;
-    this.resumeIdleTranscriptWatch();
+    if (resumeWatch) this.resumeIdleTranscriptWatch();
+  }
+
+  private canWatchIdleTranscript(forSubagentBinding = false): boolean {
+    return canResumeIdleTranscriptWatch({
+      disposed: this.disposed,
+      started: this.started,
+      turnActive: this.turnActive,
+      postCancel: this.suppression.postCancel,
+      adoptionBlocked: this.suppression.adoptionBlocked(),
+      respawning: this.respawning,
+      subagentBindingPending: forSubagentBinding ? false : this.subagents.hasUnboundTranscriptBinding,
+      backgroundPending: forSubagentBinding
+        ? this.subagents.hasUnboundTranscriptBinding
+        : this.background.hasPending() || this.workflow.hasActiveRuns(),
+    });
   }
 
   private resumeIdleTranscriptWatch(): void {
-    if (
-      canResumeIdleTranscriptWatch({
-        disposed: this.disposed,
-        started: this.started,
-        turnActive: this.turnActive,
-        postCancel: this.suppression.postCancel,
-        adoptionBlocked: this.suppression.adoptionBlocked(),
-        respawning: this.respawning,
-        subagentBindingPending: this.subagents.hasUnboundTranscriptBinding,
-        backgroundPending: this.background.hasPending() || this.workflow.hasActiveRuns(),
-      })
-    ) {
+    if (this.canWatchIdleTranscript()) {
       this.transcriptWatcher.startWatching();
+    } else if (this.canWatchIdleTranscript(true)) {
+      this.subagents.scheduleBinding();
     }
   }
 
@@ -1159,9 +1181,9 @@ export class AntigravityAdapter
   async preparePrompt(effort?: string, token = '__default__'): Promise<void> {
     if (this.disposed) return;
     this.preemptSelfResumed();
+    this.acquirePreparedPromptToken(token);
     this.subagents.detachUnbound();
     this.transcriptWatcher.stop();
-    this.acquirePreparedPromptToken(token);
     try {
       await this.prepareSessionBeforePrompt(effort);
       if (this.disposed || !this.preparedPromptTokens.has(token)) return;
@@ -1187,14 +1209,29 @@ export class AntigravityAdapter
     }
   }
 
+  private flushPendingTranscriptNotificationsBeforePrompt(): void {
+    const canDrain =
+      !this.suppression.postCancel &&
+      this.transcriptWatcher.hasWatchCursor &&
+      (this.hasBackgroundWork() || this.subagents.hasHistoricalSubagents);
+    if (!canDrain) return;
+    const steps = coalesceUnreadSubagentSteps(this.transcriptWatcher.drainUnreadTailSteps(), (msg) =>
+      this.subagents.markCompletionHandled(msg),
+    );
+    if (steps.length === 0) return;
+    this.consumeTranscriptWindowSteps(steps, { prePrompt: true });
+    if (steps.some((step) => step.kind !== 'system')) this.needsTranscriptCursorSync = true;
+  }
+
   async prompt(text: string, attachments?: string[], effort?: string): Promise<void> {
     this.preemptSelfResumed();
     const hadPreparedHold = this.preparedPromptTokens.size > 0;
     if (!hadPreparedHold) {
-      this.subagents.detachUnbound();
-      this.transcriptWatcher.stop();
       this.acquirePreparedPromptToken('__prompt__');
     }
+    this.flushPendingTranscriptNotificationsBeforePrompt();
+    this.subagents.detachUnbound();
+    this.transcriptWatcher.stop();
     const needRespawn = this.needsPermissionRespawn();
     const needSync = !needRespawn && this.shouldSyncSessionBeforePrompt();
     const needEffort = Boolean(effort && (!hadPreparedHold || effort !== this.preparedEffortApplied));
@@ -1214,7 +1251,10 @@ export class AntigravityAdapter
       this.releaseAllPreparedPromptTokens();
       return;
     }
-    this.releaseAllPreparedPromptTokens();
+    this.flushPendingTranscriptNotificationsBeforePrompt();
+    this.subagents.detachUnbound();
+    this.transcriptWatcher.stop();
+    this.releaseAllPreparedPromptTokens(false);
     const blocks = this.promptBlocks(text, attachments);
     this.suppression.clearPostCancel();
     this.suppression.setIdleSuppressed(false);
@@ -1420,6 +1460,10 @@ export class AntigravityAdapter
     }
   }
 
+  hydrateSubagents(messages: readonly UnifiedMessage[]): void {
+    this.subagents.hydrateFromMessages(messages);
+  }
+
   readSubagentTranscript(
     ref: { subagentId?: string; sessionFile?: string },
     fromByte?: number,
@@ -1427,6 +1471,7 @@ export class AntigravityAdapter
     return readAntigravityAdapterSubagentTranscript({
       ref,
       ...(fromByte !== undefined ? { fromByte } : {}),
+      ...(this.sessionId ? { parentSessionId: this.sessionId } : {}),
       cwd: this.opts.cwd,
       acpArgs: this.acpArgsForSubagent(),
       env: this.opts.env,
@@ -1529,10 +1574,12 @@ export class AntigravityAdapter
     this.clearSelfResumedQuietTimer();
   }
 
+  private isTranscriptTaskActive(taskId: string): boolean {
+    return this.bgCommands.isTaskPotentiallyActive(taskId) || this.workflow.hasActiveRuns();
+  }
+
   private peekSelfResumedTranscript(): SelfResumedTranscriptPeek {
-    return this.transcriptWatcher.peekSpontaneousTurnTranscriptState(
-      (taskId) => this.bgCommands.byTask.has(taskId) || this.workflow.hasActiveRuns(),
-    );
+    return this.transcriptWatcher.peekSpontaneousTurnTranscriptState();
   }
 
   private adoptSelfResumedTurn(reason: string): void {
@@ -1626,10 +1673,7 @@ export class AntigravityAdapter
         projectingTranscript: this.transcriptWatcher.isProjectingTurn,
         hasTurnResponse: Boolean(this.turnResponse),
         stopReason,
-        syncTranscript: () =>
-          this.transcriptWatcher.syncAfterAcpSpontaneousTurn(
-            (taskId) => this.bgCommands.byTask.has(taskId) || this.workflow.hasActiveRuns(),
-          ),
+        syncTranscript: () => this.transcriptWatcher.syncAfterAcpSpontaneousTurn(),
         applyTranscriptUsage: (summary) => this.applyTurnSummaryUsage(summary),
         bindSubagentsFromTranscript: () => this.subagents.bindFromTranscript(),
         scheduleSubagentBinding: () => this.subagents.scheduleBinding(),
@@ -1664,8 +1708,10 @@ export class AntigravityAdapter
   }
 
   private onUserMessage(text: string): void {
-    const subagentFailure =
-      parseAntigravitySubagentFailure(text) ?? parseAntigravitySubagentQuotaFailure(text);
+    const subagentFailure = tagSubagentFailureTimestamp(
+      parseAntigravitySubagentFailure(text) ?? parseAntigravitySubagentQuotaFailure(text),
+      text,
+    );
     if (subagentFailure) {
       this.settleSubagentFailure(subagentFailure);
       return;
@@ -1681,13 +1727,16 @@ export class AntigravityAdapter
       this.bgCommands.settle(task, true);
       return;
     }
-    const message = parseAntigravitySubagentMessage(text);
+    const message = tagSubagentMessageTimestamp(parseAntigravitySubagentMessage(text), text);
     if (!message) return;
     this.settleSubagentCompletion(message, true);
   }
 
-  private settleSubagentFailure(failure: AntigravitySubagentFailure): void {
-    const result = this.subagents.failWorker(failure);
+  private settleSubagentFailure(
+    failure: AntigravitySubagentFailure,
+    precomputed?: ReturnType<AntigravitySubagentController['failWorker']>,
+  ): void {
+    const result = precomputed ?? this.subagents.failWorker(failure);
     if (!result.accepted) return;
     const childModel = result.childModel;
     const sanitizedDetail = antigravityDiagnostic(failure.detail);
@@ -1788,7 +1837,9 @@ export class AntigravityAdapter
       ...(incomingStatus === undefined ? {} : { status: incomingStatus }),
       turnId,
     });
-    if (this.turnActive) this.turnToolCallIds.add(this.workflow.logicalToolCallId(id));
+    if (this.turnActive && turnId === this.turnId) {
+      this.turnToolCallIds.add(this.workflow.logicalToolCallId(id));
+    }
     if (workflowClaimed) {
       this.turnWatchdog.feed();
       this.seenToolCallIds.add(id);
@@ -1832,7 +1883,12 @@ export class AntigravityAdapter
       this.liveToolIds.delete(id);
       this.core.toolArgs.delete(id);
     }
-    this.kernel.applyIntent(decoded.toolFrame);
+    this.kernel.applyIntent(
+      decoded.toolFrame,
+      !isTerminal(status) && this.subagents.isReopenedCall(id)
+        ? { settled: new SettledTools() }
+        : undefined,
+    );
     if (turnId === this.turnId && !this.seenToolCallIds.has(id)) this.turnHasVisibleOutput = true;
     this.seenToolCallIds.add(id);
     if (!this.suppression.postCancel) {
@@ -1854,7 +1910,9 @@ export class AntigravityAdapter
       }
       this.subagents.dispatch(update, rawInput, status, effectiveTitle, mergedExtra?.receipt === false);
     }
-    if (this.selfResumed) this.subagents.scheduleBinding();
+    if (this.selfResumed || this.canWatchIdleTranscript(true)) {
+      this.subagents.scheduleBinding();
+    }
     if (effectiveKind === 'execute' && mergedExtra?.background !== false) {
       this.bgCommands.track(update, status, effectiveTitle);
     }
@@ -1863,54 +1921,62 @@ export class AntigravityAdapter
     }
   }
 
-  private consumeTranscriptWindowSteps(steps: readonly AntigravityTranscriptStep[]): void {
-    // 若同窗内既有空回执派发又有 subagentFailure/subagentMessage，先做纯绑定（不触发回合末对账/标记复位，留给外层唯一一次终结）。
-    if (steps.some((step) => step.kind === 'system' && (step.subagentFailure || step.subagentMessage))) {
-      this.subagents.bindFromTranscript({ reconcileTurnEnd: false });
-    }
-    for (const step of steps) {
-      if (step.kind === 'system' && step.subagentFailure) {
-        this.settleSubagentFailure(step.subagentFailure);
-        continue;
-      }
-      if (step.kind === 'system' && step.subagentMessage) {
-        const hasLaterPlanner = steps.some(
-          (candidate) => candidate.kind === 'planner' && candidate.stepIndex > step.stepIndex,
-        );
-        this.settleSubagentCompletion(
-          step.subagentMessage,
-          false,
-          hasLaterPlanner ? { expectContinuation: false } : undefined,
-        );
-        continue;
-      }
-      if (step.kind === 'planner') {
-        for (const call of step.toolCalls) {
-          if (call.name.toLowerCase() !== 'run_workflow') continue;
-          this.upsertTool(buildTranscriptToolCallUpdate(call, this.opts.cwd), false);
-        }
-        continue;
-      }
-      if (step.kind === 'generic') {
-        const text = step.content ?? step.error;
-        const status = antigravityTranscriptToolStatus(step.status);
-        this.workflow.handleToolUpdate({
-          id: `tx_step_${step.stepIndex}`,
-          update: {
-            toolCallId: `tx_step_${step.stepIndex}`,
-            status,
-            ...(text
-              ? { content: [{ type: 'content', content: { type: 'text', text } }] }
-              : {}),
+  private consumeTranscriptWindowSteps(
+    steps: readonly AntigravityTranscriptStep[],
+    opts?: { prePrompt?: boolean },
+  ): void {
+    routeTranscriptWindowSteps(
+      steps,
+      buildWindowStepRouteCallbacks(
+        {
+          cwd: this.opts.cwd,
+          turnActive: this.turnActive,
+          hasUnboundTranscriptBinding: this.subagents.hasUnboundTranscriptBinding,
+          hasSubagentChild: (childId) => this.subagents.hasChild(childId),
+          bindFromTranscript: () => this.subagents.bindFromTranscript({ reconcileTurnEnd: false }),
+          settleSwarmMessage: (msg, expectContinuation) =>
+            this.settleSubagentCompletion(msg, false, expectContinuation === undefined ? undefined : { expectContinuation }),
+          markSubagentMessageHandled: (msg) => this.subagents.markCompletionHandled(msg),
+          markSubagentFailureHandled: (failure) => this.subagents.markFailureHandled(failure),
+          completeSettledWindowWakeup: (msg, stepIndex) =>
+            this.subagents.completeSettledWindowWakeup(msg, undefined, stepIndex),
+          clearBackgroundFailureLatch: () => {
+            this.backgroundFailureLatched = false;
           },
-          isUpdate: true,
-          status,
-          turnId: this.turnDriver.resolveTurnId(),
-        });
-        continue;
-      }
-      if (step.kind === 'system' && step.taskCompletion) this.workflow.onTaskCompletion(step.taskCompletion, false);
-    }
+          settleSubagentCompletion: (msg, expectContinuation) =>
+            this.settleSubagentCompletion(msg, false, expectContinuation === undefined ? undefined : { expectContinuation }),
+          failSettledWindowWakeup: (failure) => this.subagents.failSettledWindowWakeup(failure),
+          failWorker: (failure) => this.subagents.failWorker(failure),
+          settleSubagentFailure: (failure, settled) =>
+            this.settleSubagentFailure(failure, settled as ReturnType<AntigravitySubagentController['failSettledWindowWakeup']> | undefined),
+          reactivateFromTranscriptWindow: (childId, wakeupCount) =>
+            this.subagents.reactivateFromTranscriptWindow(childId, wakeupCount),
+          upsertPlannerCall: (call) => this.upsertTool(buildTranscriptToolCallUpdate(call, this.opts.cwd), false),
+          handleGenericStep: (step) => {
+            const text = step.content ?? step.error;
+            const status = antigravityTranscriptToolStatus(step.status);
+            return this.workflow.handleToolUpdate({
+              id: `tx_step_${step.stepIndex}`,
+              update: {
+                toolCallId: `tx_step_${step.stepIndex}`,
+                status,
+                ...(text ? { content: [{ type: 'content', content: { type: 'text', text } }] } : {}),
+              },
+              isUpdate: true,
+              status,
+              turnId: this.turnDriver.resolveTurnId(),
+            });
+          },
+          linkBackgroundTask: (taskId) => this.bgCommands.linkUnlinked(taskId),
+          settleWorkflowTask: (task) => this.workflow.onTaskCompletion(task, false),
+          hasCommandTask: (taskId) => this.bgCommands.byTask.has(taskId),
+          hasUnlinkedCommandTasks: () => this.bgCommands.unlinked.length > 0,
+          settleCommandTask: (task, expectContinuation) =>
+            this.bgCommands.settle(task, false, expectContinuation === undefined ? undefined : { expectContinuation }),
+        },
+        opts?.prePrompt === true,
+      ),
+    );
   }
 
   private buildAcpArgs(): string[] {

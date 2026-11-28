@@ -426,6 +426,8 @@ export interface ToolCallContent {
      *  普通路径（一张卡聚合多个成员）**不写**：同卡多成员共享 transcript，
      *  逐成员 epoch 会把兄弟成员的过程反复清空。 */
     runEpoch?: number;
+    /** 原卡多波次续跑代次（Wave >= 2 下发；清旧波次结论、保留前序转录）。 */
+    wave?: number;
     /** 结果正文来源：output = `<output>` 全文；preview = `<preview full-output>` 预览
      *  （全文在成员转录里）；merge = `<merge-summary>`；job = 作业快照 resultText。
      *  卡面对 preview 显示中性「预览」标注，避免把截断预览当全文。 */
