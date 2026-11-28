@@ -492,7 +492,7 @@
 - `docs/agents/engine.md` 契约 570（XAgent 边界与日志收敛）
 - `docs/agents/engine.md` 契约 580（跨引擎子代理内联任务卡全生命周期与宿主独立取消）
 - `docs/agents/engine.md` 契约 641（结论回传零截断与 `agent_wait` 投递结算）
-- `docs/agents/engine.md` 契约 714（活跃度观测 / 取消正文抢救 / 取消投递结算）
+- `docs/agents/session.md` 契约 714（活跃度观测 / 取消正文抢救 / 取消投递结算）
 - `docs/agents/ui.md` 契约 697（用户提问气泡下标记行单行不折行）
 
 > [← 返回总览](../index.md)
