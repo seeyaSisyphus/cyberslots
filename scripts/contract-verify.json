@@ -3649,6 +3649,21 @@
         "src/renderer/src/components/AntigravityAccountsCard.tsx",
         "mobile/src/components/settings/AntigravityAccounts.tsx"
       ]
+    },
+    "714": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/xagent/XAgentService.test.ts"
+      ],
+      "owner": [
+        "src/main/xagent/XAgentService.ts",
+        "src/main/xagent/ChildRunner.ts",
+        "src/main/xagent/childActivity.ts",
+        "src/main/xagent/ReturnScheduler.ts",
+        "src/main/xagent/projections.ts",
+        "src/shared/xagent.ts",
+        "src/main/engine/mcpToolHints.ts"
+      ]
     }
   }
 }

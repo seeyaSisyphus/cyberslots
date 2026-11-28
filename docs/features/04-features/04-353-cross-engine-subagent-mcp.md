@@ -1,6 +1,6 @@
 # 4.353 跨引擎子代理（`cyberslots-agents` MCP）—— 一个对话里的 agent 可派单给另一引擎 · 统一实现而非逐引擎对接
 
-> 状态：🟡 待用户实测 · 2026-11-21
+> 状态：🟡 待用户实测 · 2026-11-28
 > 涉及端：主进程领域层（`src/main/xagent/`）+ 共享契约（`src/shared/`）+ 内置 MCP 基础设施（`src/main/infra/`、`src/main/engine/builtinMcp.ts`）+ 消息与折叠投影（`src/shared/turnFold.ts`、`messageFold.ts`、`mcpToolName.ts`）+ 多引擎解码层（Codex / Antigravity / Qoder / Claude / OpenCode / DSH）+ 桌面设置页 + 移动端设置页
 > 影响范围：跨引擎多智能体协同、对话流内联任务卡（TaskCard）、内置 MCP 注入与解码面、子会话派生与审批转发、后台任务 rail、用量/费用归集
 
@@ -429,6 +429,60 @@
 
 ---
 
+## 19. 2026-11-28 收口：等待期观测 · 取消/超时正文抢救 · 取消投递结算（契约 714）
+
+用户先问「查对话为何子代理都超时了？」，实机日志（`main-*.jsonl` / 子会话消息库 / 引擎 wire）排查后的结论是：**没有任何系统级硬超时**（`xagent.taskTimeoutMin` 为 120 分钟从未触顶），三个子代理卡全被同一条链路掐断 —— `agent_wait` 只返回 `status` / `updatedAt` / `elapsedMs`，父代理看不出子代理是在长思考还是在流式吐终稿，于是每次等待窗超时就 `agent_send` 催一下；而支持 mid-turn steer 的引擎（本次 `kimi/k3.1-pro`）会因此**整轮丢弃已想完的思考**重开回合（三次分别丢弃 149s / 98s 的思考），最终在它已吐出 5,485 字终稿时被 `agent_cancel` 掐断，回执却因未采集已流正文而显示 `(no output text)`，取消回执还因未做投递结算而拖到 41 分钟后才送达（日志里 826 条 `return.scheduled`）。随后用户要求「派子代理和 kimi xagent 审核，有问题修复再派审核 loop」，按此跑完四轮「审核 → 修复 → 回归 → 复核」。
+
+**判据：功能设计遗漏（三处，非纯代码 bug）** —— ⓐ 等待期没有观测面（跨引擎子代理自始只按「状态 + 时间戳」规划，没规划「在思考 / 在写 / 在跑哪个工具、已吐多少字、多久没动」）；ⓑ 取消 / 硬超时不是内容出口（只规划了用量快照抢救，正文只读一次会话转录，遇到引擎 `cancel` 清 `turnText`、或复用子会话里仍有上一代 `turnFallback` / `turnPlanDoc` 时必然空正文或串台）；ⓒ 取消路径没规划投递结算（`agent_wait` 已按契约 641 走「写完才置 `returnedToParent`」，`agent_cancel` 只 return 结果就作数，`onTaskTerminal` 于是把同一份结果又排进 Auto-Return）。
+
+### 19.1 活跃度观测：`liveProgress`（仅内存态、只挂活跃任务）
+
+- `src/shared/xagent.ts`：新增 `XAgentLiveProgress`（`phase` / `toolCallCount` / `outputChars` / `thinkingChars` / `lastActivityAt` / `idleMs`）与 `XAgentTaskPublicView.liveProgress?`。字段**只驻留内存**，`XAgentTaskStore` 落盘结构不变，也**绝不**携带正文、工具入参或工具输出。
+- `src/main/xagent/childActivity.ts`（新叶子，下沉以守 `ChildRunner.ts` 400 分支预算）：`recordChildActivityEvent` 在 1.2s `pushProgress` 节流门**之外**按事件 O(1) 更新 —— `thinking.delta` → `thinking`、`text.delta` → `writing`、`tool.upsert` → `tool:<名截 48 字>`（全闭环后回落 `running`），`turn.started` / `session.status: running` / `permission.*` 只刷新 `lastActivityAt`；`buildChildLiveProgress` 在 `settled` 或非活跃状态返回 `undefined`，`awaiting_approval` 强制映射同名 phase。字符数单调累计（跨两次 `agent_wait` 可比对是否推进），不因新回合重置。
+- `src/main/xagent/ChildRunner.ts` `getLiveProgress(taskId, taskStatus)`：`!run || settled` 返回 `undefined`，避免终态残影。
+- `src/main/xagent/XAgentService.ts` `projectTask()` 成为**唯一投影入口**：`listTasksForParent`、`agent_wait`（含超时回包）、`agent_status`（单任务 / 列表）、`agent_resume`、`agent_retask`、`agent_cancel` 以及注入 `ReturnScheduler` 的 `projectTask` 回调全部走它；`toPublicTaskView(task, now, liveProgress)` 只在 `isXAgentActiveStatus(task.status)` 时附字段，终态自动省略。
+- 远端：`liveProgress` 约百字节且只现于活跃任务，保留在 `xagent.tasks` / 推送投影里；大正文仍按原策略剥离（`stripXAgentTaskPayloadsForRemote` 不动）。
+
+### 19.2 取消 / 超时的正文抢救与跨代掩码
+
+- `ChildRunner.terminateWithAbort`（`agent_cancel` / 界面停止 / 硬超时三路共用）：在 `sessions.cancel` **前后双采** `sessions.transcript(childSessionId)` 取更长者；两者皆空时回落到子代理流转录**最后一条**通过 `isEngineBookkeepingText` / `isFenceOnlyText` 过滤的 `kind === 'text'` 正文（禁拼接所有 text —— 会混入工具间碎语与被打断回合的残句；禁截断，守契约 641）。父会话已关闭（`parent_closed`）不抢救。
+- 异常隔离：`safeCaptureUsageSnapshot` / `safeEstimateCostUsd` 各自独立 try，用量快照或计价抛错不再连带丢弃 `salvagedSummary`；`handleSettled` 与 `dispose()` 的恢复快照同样走安全包装。
+- 跨代掩码（`retask` / `resume` 复用同一个 `childSessionId`）：`start()` 记录 `initialTranscriptBaseline`；`sawTurnTranscriptReset` 由 `updateTurnResetTracking` 维护 —— `turn.started` 置位 `sawTurnOpen`、`turn.ended` **同步复位**（严格对齐 `SessionManager.host.turnOpen` 的删改时序），避免 `turn.started → turn.ended → 晚到裸 text.delta / 隐式工具回合` 绕过掩码；`resolveEffectiveChildTranscript` 在「掩码命中且需要回落」时从流转录取新正文。正常 settle 与 dispose 也走同一过滤，杜绝上一代 `turnFallback` / `turnPlanDoc` 冒充本代结果。
+
+### 19.3 取消投递结算与回传收口（契约 641 / I9 / I10）
+
+- `XAgentService.handleToolCall` 把 `meta`（含 `onDeliverySettled`）透传给 `handleCancel`；正常终态与 `alreadyTerminal` 分支都走 `deliverTerminalResult(..., 'agent_cancel')`：投递确认成功才 `markReturned`，断连复用既有 `wait.delivery_failed` 事件（保 I9 白名单不新增）并回退 Auto-Return。
+- 冗余回传抑制：`cancelReturnOwners` 引用计数（`try/catch/finally` 兜底）在 `agent_cancel` 主导取消期间让 `onTaskTerminal` 不再排 Auto-Return；`cancelTaskFromUi` 不占位，界面取消仍通知父会话。
+- 迟到确认防串代：投递时快照 `{id, status, endedAt, resumeCount}`，确认回调与 `markReturnedBySnapshots` 逐项核对（`resumeCount` 覆盖同毫秒 `endedAt` 碰撞），旧确认不会把 resume 后的新一代标成已回传。
+- `ReturnScheduler.clearPendingIfEmpty`：已无未消隐待回传时清残留定时器并补 `return.skipped/no_pending` 闭合 I10；`hasUndismissedPending` 让 ask 模式被用户消隐的兄弟任务不再在空闲 / 失焦 / 丢焦时复活，`notifyParentUserTurn` 消隐即清开放定时器。
+- `ChildRunner.finishTerminal` 同步挂 `terminalPromise`（包住 `absorbChanges → store.update → onTaskTerminal → releaseRun`），`cancel` 与 `terminateWithAbort` 遇 `run.settled` 一律等它，消除 `absorbChanges` 挂起窗口内的状态竞态；`approvals.cancelForTask` 纳入 `projectionStep` 隔离，审批投影抛错不再阻断账本落定、回传与释放（契约 643）。
+
+### 19.4 父忙退避与双端显示
+
+- `ReturnScheduler.deferSchedule`：`parent_busy` 让行改 **3s → 6s → 12s → 24s → 30s 上限**（严格 < 60s 的 I10 闭合窗），`onParentTurnIdle` / 新 `schedule` / `notifyParentUserTurn` 清零退避并立即回常规防抖；`user_typing` 分支维持短窗。
+- `src/shared/xagentReturnPolicy.ts`：`formatMergedReturnPrompt` 改为 `error` 与 `resultSummary` **独立判空** —— 两者都有时输出 `Error: …` + `Partial output (<status>): …`，仅 `completed` 且无错误时原样输出正文，零截断。
+- `src/shared/xagentMessageView.ts`：列表与单任务视图同样双段显示，并在活跃任务上追加 `liveProgress` 紧凑行（`formatTaskLiveProgress` / `formatTaskListSuffix`），双端折叠视图同源。
+
+### 19.5 提示文案与 MCP 清单预算
+
+- `src/main/engine/mcpToolHints.ts` 中英双语写明：`agent_wait` 的 `timedOut=true` **只代表本次等待窗结束**，先看 `liveProgress`（phase / 字符数 / `idleMs`）再决定继续等；`thinking` / `writing` / `tool` 活跃期调 `agent_send` 会 steer 打断并丢弃当前轮思考与草稿，只用于确有补充或变更指令；严禁仅因等待窗超时而 `agent_cancel`。
+- `XAgentService.manifestJson()` 只给 `agent_wait` / `agent_send` / `agent_cancel` 补紧致文案（不动 `agent_spawn` 与契约 584 既有锚点），同时守住 `builtinMcpBudget.test.ts` 的 xagent 3000B 与 Antigravity 展开 65000B 两条上限。
+
+### 19.6 关键文件
+
+- 共享层：`src/shared/xagent.ts`、`src/shared/xagentReturnPolicy.ts`、`src/shared/xagentMessageView.ts`
+- 领域层：`src/main/xagent/childActivity.ts`（新）、`ChildRunner.ts`、`XAgentService.ts`、`ReturnScheduler.ts`、`projections.ts`
+- 提示与清单：`src/main/engine/mcpToolHints.ts`、`XAgentService.manifestJson()`
+- 回归：`src/main/xagent/XAgentService.test.ts`、`src/shared/xagentReturnPolicy.test.ts`、`src/shared/xagentMessageView.test.ts`、`src/main/engine/mcpToolHints.test.ts`、`src/main/engine/builtinMcpBudget.test.ts`、`src/main/remote/xagentRpc.test.ts`、`test/xagentLogEvents.skillSync.test.ts`、`src/main/engine/SessionManager.deferredUnread.test.ts`
+
+### 19.7 验证与待实测
+
+- 定向 `npx vitest run`（9 文件 / 263 例）全绿；`XAgentService.test.ts` 66 例覆盖：`liveProgress` 在 1.2s 节流窗内跨 wait/status/list/notify 可见且终态剥离、取消/超时抢救与 `retask` 复用不串台、`agent_cancel` 的 `alreadyTerminal` + `absorbChanges` 竞态、父忙退避 <60s 且空闲即结、迟到确认不污染新一代、审批投影与用量快照抛错隔离、ask 消隐与重试耗尽清 `hasPendingAutoReturn`、真实 loopback 下 `agent_cancel` 的 200 收口与断连回退。
+- `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；`arch-budget-guard`、`xagent-boundary-guard`（含 `--selftest`）、`node .agents/skills/xagent-diagnostics/scan.mjs --selftest`（I2–I10）通过。按契约 417 **未跑全量**。
+- **待用户实测**（需重启应用加载本批代码）：① 派长耗时 Kimi 子代理，用 `timeout_sec: 15` 的 `agent_wait` 观察回包 `liveProgress.phase` / `outputChars` / `idleMs` 是否推进，父代理应继续等待而不催；② 子代理已流式吐正文时调 `agent_cancel`，回执应带已流出的 `resultSummary`，且不再出现延迟抵达的自动回传；③ 界面卡片点停止仍应在父回合结束后正常回传并带正文；④ 跑完 `node .agents/skills/xagent-diagnostics/scan.mjs --all` 应 `violations: []` 且无高频 `return.scheduled`。
+
+---
+
 ## 相关
 
 - §4.156 跨引擎子代理/后台派发回执正名与后台活跃生命周期契约（任务卡语义、后台活跃态）
@@ -437,6 +491,8 @@
 - §4.347 桌面 TopRails 五槽同轴网格与行壳插槽原语（rail 行原语）
 - `docs/agents/engine.md` 契约 570（XAgent 边界与日志收敛）
 - `docs/agents/engine.md` 契约 580（跨引擎子代理内联任务卡全生命周期与宿主独立取消）
+- `docs/agents/engine.md` 契约 641（结论回传零截断与 `agent_wait` 投递结算）
+- `docs/agents/engine.md` 契约 714（活跃度观测 / 取消正文抢救 / 取消投递结算）
 - `docs/agents/ui.md` 契约 697（用户提问气泡下标记行单行不折行）
 
 > [← 返回总览](../index.md)
