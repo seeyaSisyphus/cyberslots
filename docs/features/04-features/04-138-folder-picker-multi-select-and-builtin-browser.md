@@ -143,6 +143,16 @@
    - 手机端：`fs.browse` 缺省跟随桌面设置（`rpcHandler.ts`，浏览 Linux 主机落 ~、Windows 主机照旧盘符列表），手机端不设独立设置项。
 4. **`path: ''` 哨兵（显式回根层）**：
    - 桌面与手机端「此电脑」按钮固定发 `path: ''`，显式回根层、**不随「起始位置」设置漂移**；缺省（`undefined` / `null`）才表示「按设置给起点」；桌面 `FolderBrowserModal` 的「此电脑」按钮补 `aria-label`。
+
+### 3.10 桌面端弹窗尺寸放大与大图标网格列数自适应（`FolderBrowserModal.tsx`，呈现层规格回补）
+1. **问题与判据（呈现层规格回补，非纯 bug）**：
+   - 用户提「内置文件选择器弹窗再大一点」；
+   - 桌面弹窗几何 `h-[600px] max-h-[85vh] w-[540px] max-w-[92vw]` 与写死的 `grid grid-cols-4` 都定型于「单栏列表 + 一屏几个盘符」阶段；此后多选购物车、详细信息 / 大图标双视图、四档排序、底部路径胶囊陆续叠加，同一块 540px 要同时容纳路径栏、排序菜单、4 列卡片与购物车抽屉，长目录名与时间列被压到贴边；网格列数写死后，窗口拉宽卡片不跟着变宽、缩窗也不降列。
+2. **落地（只动几何，交互与数据流零改动）**：
+   - 外框：`h-[740px] max-h-[88vh] w-[860px] max-w-[92vw]`（宽 +320 / 高 +140；`max-w-[92vw]` 视口上限保留，纵向自 `85vh` 放宽到 `88vh`，小窗口下仍居中不溢出）；
+   - 大图标网格：`grid grid-cols-3 gap-2.5 p-1 sm:grid-cols-4 md:grid-cols-5`（窄窗 3 列保底、`sm` 4 列、`md` 起 5 列），单卡更宽、长目录名少折行；
+   - 不变项：列表下钻、单选 Radio 交付（§3.7）、多选购物车、四档排序偏好（§3.5）、`path: ''` 回根层哨兵（§3.9）、Enter 快捷确认、`rounded-2xl` 外框与 `OverlaySurface` 遮罩层级全部原样；移动端 `FolderBrowser` 已是 `h-[88vh] w-full max-w-md` 固定高抽屉（契约 91），本次不动。
+3. **回归锚点**：`src/renderer/src/components/FolderBrowserModal.test.tsx` 新增「弹窗采用放大后的桌面尺寸（860x740 + max-w-[92vw]/max-h-[88vh]）及响应式多列网格」，同时断言外框四段尺寸类与网格三档列数类。
 ---
 
 ## 4. 验证结果
@@ -153,3 +163,4 @@
 4. **全局类型检查**：移动端 `tsc --noEmit`、`npm --prefix mobile run build` 与主工程 `npm run typecheck`（Node + Web 双配置 + hooks-guard + check-reuse + ui-guard）全量零错误通过；
 5. **研发契约沉淀**：在 `AGENTS.md` 沉淀第 91 条、第 92 条、第 149 条、第 63 条，并强化第 270 条契约「文本截断与行高下伸部（Descender）安全契约（强制）」，将多行 `line-clamp` 小字号场景明确纳管。
 6. **「起始位置」专项验证（2026-10-11）**：`src/main/remote/fsBrowse.test.ts` 新增 `listStart` 落点用例（home 列主目录本身 / roots 与 `listRoots` 同构）、`src/main/config/settings.test.ts` 新增 `folderPickerStart` 平台默认与消毒 5 例、`src/renderer/src/components/FolderBrowserModal.test.tsx`（起始位置锚点用例与既有 7 例同档）与 `mobile/src/components/FolderBrowser.test.tsx` 各新增「首开缺省不指定路径 / 「此电脑」按钮发 `''` 哨兵」用例；契约 203 能红自检（按钮改回 `load()` / `listStart` 恒根层 ⇒ 对应用例准确变红，还原即绿）；`npm run typecheck` 全链（node / web / mobile + 各守卫）与 `scope:check` 通过；研发规范沉淀：`docs/agents/remote.md` 新增契约 410。
+7. **弹窗放大专项验证（2026-11-28）**：`src/renderer/src/components/FolderBrowserModal.test.tsx` 新增尺寸与响应式列数断言（先改测试见红、再改组件转绿），与 `test/folderBrowserDescender.test.ts` 合计 **2 文件 6 例全绿**；同轮 `WorkspaceDialog` / `SessionWorkspaceDialog` / `ScheduledView.nested` / `NewSessionView` / `Sidebar.enginePickDshPreset` / `AirspaceMigration` / `layerContract` 等共 **9 文件 63 例全绿**，`npm run typecheck`（node / web / mobile / tests 四段，含全链静态守卫）exit 0，改动文件 `oxlint` 0/0。按契约 417 **未跑全量**；桌面真机观感**待用户实测**。
