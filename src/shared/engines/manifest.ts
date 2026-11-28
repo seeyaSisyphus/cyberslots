@@ -154,6 +154,8 @@ export interface EngineManifest<Id extends EngineId = EngineId> {
   /** 目标引擎的 `/compact` 是否支持在活跃上下文已超模型窗口时分片/降预算压缩（仅 `omp` 为 true）。 */
   readonly overflowCompactSupported: boolean;
   readonly cwdBoundResume: boolean;
+  /** 普通空闲会话派生隔离 Worktree（切换 cwd）时，原生文件/lazy fork 是否已实证改写目标 cwd（未证明一律 false 走 text-seed）。 */
+  readonly worktreeForkNativeCwdSafe: boolean;
   readonly hydratesRemoteCatalog: boolean;
   readonly hydratesThinkingFallback: boolean;
   readonly slashPolicy: SlashEnginePolicy;

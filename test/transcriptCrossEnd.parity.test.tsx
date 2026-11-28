@@ -17,7 +17,7 @@
  * 3. 终态整段折成 `Worked for`，点开才还原过程行；
  * 4. 活动组摘要同为英文（单类别 `Read N files`；多类别折叠 `Used N tools`、展开
  *    breakdown `N command(s) · N file(s) read`，@shared/toolPresentation 单一真源）；
- * 5. 长正文阈值一致：4000 平铺、4001 默认收起（@shared/subagentTranscript 单一真源）；
+ * 5. 长正文双端直接全文平铺，不再出现「展开长正文」折叠钮（过程由 `Worked for` 折叠）；
  * 6. 回执 + 任务书 → 结果摘要段不渲染（`shouldRenderSubagentResult` 单一真源），
  *    且非回执且未被转录覆盖时仍渲染（证明第 6 条不是「恒不渲染」的空断言）。
  *
@@ -135,9 +135,10 @@ function mixedEntries(): SubagentTranscriptEntry[] {
   ];
 }
 
-/** 单条正文 fixture（长度精确可控：阈值判据是 `>`，恰好 4000 不算超大）。 */
-function bodyEntries(len: number, marker: string): SubagentTranscriptEntry[] {
-  return [{ seq: 1, kind: 'text', text: marker + 'x'.repeat(Math.max(0, len - marker.length)), ts: 1 }];
+/** 单条正文 fixture（长度精确可控，用于验证长正文直接全文平铺）。 */
+function bodyEntries(len: number, head: string, tail = ''): SubagentTranscriptEntry[] {
+  const fill = Math.max(0, len - head.length - tail.length);
+  return [{ seq: 1, kind: 'text', text: head + 'x'.repeat(fill) + tail, ts: 1 }];
 }
 
 // ---------------------------------------------------------------- DOM 口径
@@ -272,31 +273,20 @@ describe('跨端子代理转录语义 parity', () => {
     }
   });
 
-  it('长正文阈值一致：4000 平铺、4001 默认收起（双端同构）', async () => {
-    const shortText = 'SHORT_BODY_MARKER' + 'x'.repeat(4000 - 'SHORT_BODY_MARKER'.length);
-    const longText = 'LONG_BODY_MARKER' + 'x'.repeat(4001 - 'LONG_BODY_MARKER'.length);
-
-    const desktopShort = await mount(
-      <DesktopTranscriptBody entries={bodyEntries(4000, 'SHORT_BODY_MARKER')} closed={false} sessionId="parity" />,
-    );
-    const mobileShort = await mount(
-      <MobileTranscriptBody entries={toMobile(bodyEntries(4000, 'SHORT_BODY_MARKER'))} closed={false} taskId="parity" />,
-    );
-    expect(shortText.length).toBe(4000);
-    expect(desktopShort.textContent, '桌面：4000 字正文应平铺').toContain('SHORT_BODY_MARKER');
-    expect(mobileShort.textContent, '移动：4000 字正文应平铺').toContain('SHORT_BODY_MARKER');
+  it('长正文双端直接全文平铺，不再默认折叠（双端同构）', async () => {
+    const entries = bodyEntries(18_000, 'LONG_BODY_HEAD_', '_LONG_BODY_TAIL');
 
     const desktopLong = await mount(
-      <DesktopTranscriptBody entries={bodyEntries(4001, 'LONG_BODY_MARKER')} closed={false} sessionId="parity" />,
+      <DesktopTranscriptBody entries={entries} closed={false} sessionId="parity" />,
     );
     const mobileLong = await mount(
-      <MobileTranscriptBody entries={toMobile(bodyEntries(4001, 'LONG_BODY_MARKER'))} closed={false} taskId="parity" />,
+      <MobileTranscriptBody entries={toMobile(entries)} closed={false} taskId="parity" />,
     );
-    expect(longText.length).toBe(4001);
     for (const [end, host] of [['desktop', desktopLong], ['mobile', mobileLong]] as const) {
-      expect(host.textContent, `${end}: 4001 字正文应默认收起`).not.toContain('LONG_BODY_MARKER');
-      // 收起态的唯一呈现：一行带字数的展开按钮（两端同一 i18n 键 `subagentLongBody`）。
-      expect(buttonWithText(host, '4001'), `${end}: 长正文展开按钮缺失`).toBeTruthy();
+      expect(host.textContent, `${end}: 长正文应直接全文平铺（头部缺失）`).toContain('LONG_BODY_HEAD_');
+      expect(host.textContent, `${end}: 长正文应直接全文平铺（尾部缺失）`).toContain('_LONG_BODY_TAIL');
+      expect(buttonWithText(host, '18000'), `${end}: 不应再出现「展开长正文」折叠钮`).toBeUndefined();
+      expect(buttonWithText(host, '展开长正文'), `${end}: 不应再出现「展开长正文」折叠钮`).toBeUndefined();
     }
   });
 
@@ -414,5 +404,38 @@ describe('跨端子代理转录语义 parity', () => {
     );
     expect(desktopFailed.textContent).toContain('status: failed');
     expect(mobileFailed.textContent).toContain('status: failed');
+  });
+
+  it('7. 原卡多波次续跑（Wave 1 完整报告 + Wave 2 user 追问进行中）：双端只读呈现 Wave 2 气泡且不折叠成外层 Worked for', async () => {
+    const entries: SubagentTranscriptEntry[] = [
+      { seq: 1, kind: 'tool_call', toolCallId: 'w1-tc', toolName: 'read_file', toolKind: 'read', text: 'a.ts', ts: 10 },
+      { seq: 2, kind: 'tool_result', toolCallId: 'w1-tc', ok: true, output: 'ok', ts: 11 },
+      { seq: 3, kind: 'text', text: 'Wave 1 深度审核报告正文', ts: 12 },
+      { seq: 4, kind: 'user', text: '请根据意见继续复审 Wave 2', ts: 20 },
+      { seq: 5, kind: 'tool_call', toolCallId: 'w2-tc', toolName: 'grep_search', toolKind: 'search', text: 'query', ts: 21 },
+    ];
+    const desktop = await mount(
+      <DesktopTranscriptBody
+        entries={entries}
+        closed={false}
+        taskPrompt="Wave 1 初次派发"
+      />,
+    );
+    const mobile = await mount(
+      <MobileTranscriptBody
+        entries={toMobile(entries)}
+        closed={false}
+        taskPrompt="Wave 1 初次派发"
+        taskId="parity-multiwave"
+      />,
+    );
+
+    for (const rootEl of [desktop, mobile]) {
+      expect(rootEl.textContent).toContain('Wave 1 初次派发');
+      expect(rootEl.textContent).toContain('Wave 1 深度审核报告正文');
+      expect(rootEl.textContent).toContain('请根据意见继续复审 Wave 2');
+      expect(rootEl.querySelectorAll(`[data-msg-id="${SUBAGENT_PROMPT_ID}"]`)).toHaveLength(1);
+      expect(rootEl.textContent).not.toContain('结果摘要');
+    }
   });
 });

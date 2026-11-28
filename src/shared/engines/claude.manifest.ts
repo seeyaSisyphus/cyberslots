@@ -68,6 +68,7 @@ export const CLAUDE_MANIFEST = {
   defaultCliChannel: 'npm',
   overflowCompactSupported: false,
   cwdBoundResume: false,
+  worktreeForkNativeCwdSafe: true,
   hydratesRemoteCatalog: false,
   hydratesThinkingFallback: false,
   slashPolicy: { hideGenericSkills: true, usesBuiltinFallbackCache: true, commandSeparator: ':' },

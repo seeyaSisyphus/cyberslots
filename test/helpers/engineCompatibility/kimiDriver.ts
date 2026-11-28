@@ -764,6 +764,7 @@ export interface KimiPublicPipeline {
   readonly cwd: string;
   readonly events: readonly EngineEvent[];
   start(): Promise<{ engineSessionId: string }>;
+  waitForSubagentTurnsSettled(agentId?: string): Promise<void>;
   teardown(): Promise<void>;
 }
 
@@ -782,11 +783,39 @@ export async function startKimiPublicPipeline(options: {
   const server = options.server ?? (await FakeKapServer.start());
   const host = new FakeKimiKapHost(server);
   const eventSource = createEngineEventSource();
+  const turnsSeedFetches: Array<{ agentId: string; done: Promise<void> }> = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const match = /\/agents\/([^/?]+)\/turns(?:\?|$)/.exec(url);
+    const agentId = match ? decodeURIComponent(match[1]!) : undefined;
+    let resolveDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    if (agentId !== undefined) turnsSeedFetches.push({ agentId, done });
+    try {
+      const res = await fetch(input, init);
+      if (agentId === undefined) return res;
+      const origJson = res.json.bind(res);
+      res.json = async () => {
+        try {
+          return await origJson();
+        } finally {
+          resolveDone();
+        }
+      };
+      return res;
+    } catch (err) {
+      resolveDone();
+      throw err;
+    }
+  };
   const adapter = new KimiKapAdapter(
     {
       host,
       cwd: options.cwd,
       modelId: options.modelId ?? 'kimi-fake-1',
+      fetchImpl,
       ...(options.resumeSessionId === undefined ? {} : { resumeSessionId: options.resumeSessionId }),
     },
     eventSource.emit,
@@ -812,6 +841,21 @@ export async function startKimiPublicPipeline(options: {
       return driver.events;
     },
     start: () => driver.start(),
+    async waitForSubagentTurnsSettled(agentId?: string) {
+      const matches = (entry: { agentId: string }) => agentId === undefined || entry.agentId === agentId;
+      await waitUntil(
+        () => turnsSeedFetches.some(matches),
+        `client GET /agents/${agentId ?? '*'}/turns`,
+      );
+      let processed = 0;
+      while (processed < turnsSeedFetches.length) {
+        const batch = turnsSeedFetches.slice(processed).filter(matches).map((e) => e.done);
+        processed = turnsSeedFetches.length;
+        if (batch.length > 0) await Promise.all(batch);
+      }
+      // 让 KapSubagentHistory.seed 在 res.json() 之后的同步收尾与 onSubagentHistorySeedDone 落账完成
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    },
     async teardown() {
       if (tornDown) return;
       tornDown = true;

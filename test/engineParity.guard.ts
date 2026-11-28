@@ -872,17 +872,15 @@ export const DENY_RULES: readonly DenyRule[] = [
   },
   {
     id: 'deny.local-transcript-window',
-    // 上一半（transcript-caps）管「数据层不许截断」，这一半管「显示层口径只有一份」：
-    // 去截断后收缩全在渲染层（尾部窗口 + 超长正文折叠），这两个数是**双端**口径 ——
-    // 桌面曾写 `TRANSCRIPT_ITEM_WINDOW = 120` / `TRANSCRIPT_LONG_BODY_CHARS = 4000`，
-    // 手机另写 `TAIL_WINDOW_STEP = 120`，正是「改一处漏一处」的温床（对抗审核实测：
-    // 移动端当时连长正文折叠都整个没有）。真源只有 `src/shared/subagentTranscript.ts`
-    // 一份；端内**同值别名**（`X = SUBAGENT_TRANSCRIPT_WINDOW;`）合法 —— 故只认
-    // 「名字 = 数字字面量」这一种定义形态。
+    // 上一半（transcript-caps）管「数据层不许截断」，这一半管「显示层窗口步长只有一份」：
+    // 去截断后收缩落在渲染层尾部窗口，`SUBAGENT_TRANSCRIPT_WINDOW` 真源只有
+    // `src/shared/subagentTranscript.ts` 一份；端内**同值别名**（`X = SUBAGENT_TRANSCRIPT_WINDOW;`）
+    // 合法 —— 故只认「名字 = 数字字面量」这一种定义形态。历史长正文阈值名也一并保留在
+    // 禁写表里，防止端内再悄悄写回 `*_LONG_BODY_CHARS = 4000`。
     roots: ['src/main/engine', 'src/shared', 'src/renderer/src', 'mobile/src'],
     allowedFiles: ['src/shared/subagentTranscript.ts'],
     pattern: /\b(?:SUBAGENT_TRANSCRIPT_WINDOW|SUBAGENT_LONG_BODY_CHARS|TRANSCRIPT_ITEM_WINDOW|TRANSCRIPT_LONG_BODY_CHARS|TRANSCRIPT_WINDOW_STEP|TAIL_WINDOW_STEP)\s*=\s*\d/,
-    useInstead: "import { SUBAGENT_TRANSCRIPT_WINDOW, SUBAGENT_LONG_BODY_CHARS, isLongSubagentBody } from '@shared/subagentTranscript'（双端唯一真源；端内可留同值别名，但数字不许再写一遍）",
+    useInstead: "import { SUBAGENT_TRANSCRIPT_WINDOW } from '@shared/subagentTranscript'（双端唯一真源；端内可留同值别名，但数字不许再写一遍；长正文不再默认折叠）",
   },
   // ---- 契约 200 的 4 个共享件缺口（G5 / spec §3.4 W4.4）----
   // `toolCard` / `shellCommand` / `turnWatchdog` / `subagentTranscript` 都已提取，
@@ -1008,19 +1006,15 @@ export interface RenderWindowConsumer {
 }
 
 export const RENDER_WINDOW_CONSUMERS: readonly RenderWindowConsumer[] = [
-  // 桌面壳：窗口步长 / 长正文阈值 / 结果摘要复合判据（别名 re-export 给测试）。
-  // 2026-10-23 架构重构：`isLongSubagentBody` 的消费点已随单条渲染项搬到
-  // `stream/TranscriptItem.tsx`，随后长正文折叠状态机收口到
-  // `src/shared-ui/hooks/useLongBodyFold.ts`（双端共用）—— 接线核对跟随真实消费面。
-  { file: 'src/renderer/src/components/SubagentTranscript.tsx', names: ['SUBAGENT_TRANSCRIPT_WINDOW', 'SUBAGENT_LONG_BODY_CHARS', 'shouldRenderSubagentResult'] },
-  { file: 'src/shared-ui/hooks/useLongBodyFold.ts', names: ['isLongSubagentBody'] },
-  // 手机：窗口封装的步长别名、长正文折叠的判定口径、结果摘要复合判据。
+  // 桌面壳：窗口步长 / 结果摘要复合判据（别名 re-export 给测试）。
+  { file: 'src/renderer/src/components/SubagentTranscript.tsx', names: ['SUBAGENT_TRANSCRIPT_WINDOW', 'shouldRenderSubagentResult'] },
+  // 手机：窗口封装的步长别名、结果摘要复合判据。
   { file: 'mobile/src/components/TailWindow.tsx', names: ['SUBAGENT_TRANSCRIPT_WINDOW'] },
   { file: 'src/shared/taskCardViewModel.ts', names: ['shouldRenderSubagentResult'] },
   { file: 'mobile/src/components/SubagentTranscript.tsx', names: ['shouldRenderSubagentResult'] },
 ];
 
-/** 共享件里必须**声明**这两个常量（定义侧的存在性；缺了说明真源被搬走或改名）。 */
+/** 共享件里必须**声明**窗口步长常量（定义侧的存在性；缺了说明真源被搬走或改名）。 */
 export const RENDER_WINDOW_DECLARATION = 'src/shared/subagentTranscript.ts';
 
 export function collectRenderWindowViolations(opts?: {
@@ -1032,9 +1026,9 @@ export function collectRenderWindowViolations(opts?: {
   const consumers = opts?.consumers ?? RENDER_WINDOW_CONSUMERS;
   const decl = readSource(declFile);
   if (decl === undefined) {
-    out.push({ face: 'parity.render-window-source', engine: '-', code: 'PROBE_FILE_MISSING', detail: `${declFile} 读不到（窗口/阈值真源必须在共享件）` });
+    out.push({ face: 'parity.render-window-source', engine: '-', code: 'PROBE_FILE_MISSING', detail: `${declFile} 读不到（窗口步长真源必须在共享件）` });
   } else {
-    for (const name of ['SUBAGENT_TRANSCRIPT_WINDOW', 'SUBAGENT_LONG_BODY_CHARS']) {
+    for (const name of ['SUBAGENT_TRANSCRIPT_WINDOW']) {
       if (!new RegExp(`export\\s+const\\s+${name}\\b`).test(decl)) {
         out.push({ face: 'parity.render-window-source', engine: '-', code: 'WINDOW_SOURCE_MISSING', detail: `${declFile} 未导出 ${name}` });
       }

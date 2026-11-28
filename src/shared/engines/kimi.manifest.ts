@@ -43,6 +43,7 @@ export const KIMI_MANIFEST = {
   documentChannel: 'kimiKap',
   overflowCompactSupported: false,
   cwdBoundResume: false,
+  worktreeForkNativeCwdSafe: false,
   hydratesRemoteCatalog: false,
   hydratesThinkingFallback: true,
   slashPolicy: { narrowProjectGenericToGitRoot: true, topLevelFlatMdSkills: true, commandSeparator: '/' },

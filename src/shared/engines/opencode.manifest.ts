@@ -50,6 +50,7 @@ export const OPENCODE_MANIFEST = {
   documentChannel: 'opencodePdf',
   overflowCompactSupported: false,
   cwdBoundResume: true,
+  worktreeForkNativeCwdSafe: false,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,
   slashPolicy: { hideUnnamedSkills: true, skillCommandDispatch: true, commandSeparator: '/' },

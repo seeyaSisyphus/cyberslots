@@ -388,9 +388,8 @@ describe('engineParity denylist 自检', () => {
         'const cliProbe = createCliVersionProbe({ resolve, timeoutMs: 5_000, parse });',
         'function probeVersion(): string | undefined { return cliProbe.version(undefined); }',
         'truncateMiddle(JSON.stringify(input), SUBAGENT_TRANSCRIPT_ARG_MAX);',
-        // 合法形态：**同值别名**（引用共享件，不重写数字）与引用判定函数。
+        // 合法形态：**同值别名**（引用共享件，不重写数字）。
         'const TRANSCRIPT_ITEM_WINDOW = SUBAGENT_TRANSCRIPT_WINDOW;',
-        'if (isLongSubagentBody(text)) return null;',
         // 契约 200 的 4 个共享件：只许 import / new / 调用（定义形才违例）。
         'import { buildToolCard } from "../toolCard";',
         'import { shellCommandTitle } from "@shared/shellCommand";',
@@ -590,14 +589,14 @@ describe('engineParity 新引擎禁用 legacy', () => {
  *     同值的第二份实现（常量名换了、比较运算符改了）也会被拦。
  * 另有**真仓库**断言：真实源码此刻就是同源的（改回硬编码会让门禁直接红，不只是自检红）。
  */
-describe('engineParity 显示层窗口/阈值同源', () => {
-  it('真仓库：两端都从共享件 import，且共享件确实导出两个常量', () => {
+describe('engineParity 显示层窗口同源', () => {
+  it('真仓库：两端都从共享件 import，且共享件确实导出窗口步长常量', () => {
     expect(collectRenderWindowViolations()).toEqual([]);
   });
 
   it('自检：端内改用同值的自持常量（未 import 共享件）会被拦', () => {
     const decl = '__selftest__/window-decl.ts';
-    __setSource(decl, 'export const SUBAGENT_TRANSCRIPT_WINDOW = 120;\nexport const SUBAGENT_LONG_BODY_CHARS = 4000;');
+    __setSource(decl, 'export const SUBAGENT_TRANSCRIPT_WINDOW = 120;\n');
     const consumer = '__selftest__/window-consumer.ts';
     __setSource(consumer, 'export const TAIL_WINDOW_STEP = 120;\n');
     const v = collectRenderWindowViolations({
@@ -610,10 +609,10 @@ describe('engineParity 显示层窗口/阈值同源', () => {
 
   it('自检：共享件缺常量声明（真源被搬走/改名）会被拦', () => {
     const decl = '__selftest__/window-decl-thin.ts';
-    __setSource(decl, 'export const SUBAGENT_TRANSCRIPT_WINDOW = 120;\n');
+    __setSource(decl, 'export const OTHER = 1;\n');
     const v = collectRenderWindowViolations({ declaration: decl, consumers: [] });
     expect(v.map((x) => x.code)).toEqual(['WINDOW_SOURCE_MISSING']);
-    expect(v[0]!.detail).toContain('SUBAGENT_LONG_BODY_CHARS');
+    expect(v[0]!.detail).toContain('SUBAGENT_TRANSCRIPT_WINDOW');
   });
 });
 

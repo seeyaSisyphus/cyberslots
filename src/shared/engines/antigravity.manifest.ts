@@ -44,6 +44,7 @@ export const ANTIGRAVITY_MANIFEST = {
   handoverSinglePromptLimit: 57_600,
   overflowCompactSupported: false,
   cwdBoundResume: true,
+  worktreeForkNativeCwdSafe: false,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,
   slashPolicy: { commandSeparator: '/' },

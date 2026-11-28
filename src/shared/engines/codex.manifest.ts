@@ -46,6 +46,7 @@ export const CODEX_MANIFEST = {
   defaultCliChannel: 'npm',
   overflowCompactSupported: false,
   cwdBoundResume: false,
+  worktreeForkNativeCwdSafe: true,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,
   slashPolicy: { allowedHiddenSkillDir: '.system', commandSeparator: '/' },

@@ -370,8 +370,8 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
   it('★ 负样本：理由写占位语 / 缺 ui / 锚点不存在 都会被抓出', () => {
     // ① 占位语理由
     expect(weakCapabilityReason('TODO')).toBe(true);
-    // ② 真理由不误杀（取真表里的一条）
-    expect(weakCapabilityReason(SUBAGENT_CARD_FIELDS.kimi.stats.state === 'unsupported' ? SUBAGENT_CARD_FIELDS.kimi.stats.reason : '')).toBe(false);
+    // ② 真理由不误杀（取真表里的一条 unsupported 理由）
+    expect(weakCapabilityReason(SUBAGENT_CARD_FIELDS.kimi.bgTracking.state === 'unsupported' ? SUBAGENT_CARD_FIELDS.kimi.bgTracking.reason : '')).toBe(false);
     // ③ 不存在的锚点
     expect(anchorExists({ file: 'test/conformance/capability.subagentCard.test.ts', title: '这条用例根本不存在' }, readSource)).toBe(false);
     // ④ 真锚点存在（改标题即红 —— 与 descriptor 字面量绑定）
@@ -380,16 +380,13 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
   });
 
   it('★ 关键格钉死（防日后「顺手补全」把协议事实改掉）', () => {
-    // stats 有 claude（引擎自报）与 opencode（客户端累计观测）两家产。
-    // ⚠ `opencode.model` 于 v1→v2 替换时由 unsupported **升为 native**（v2 的子代理
-    // 跑在真子会话里并有权威自报模型）—— 此处随之改为钉死 native，防止被「顺手改回」。
-    // ⚠ `opencode.stats` 同样在 v2 升为 native（子会话逐步用量 + 客户端累计：
-    // 后台子代理在父回合收尾后产出的量由适配器携带并冲账）—— 一并钉死。
+    // stats 现已覆盖全部 7 家产子代理卡引擎（claude / omp / dsh / opencode / kimi / codex / antigravity）；只有 pi 无子代理面留 unsupported。
     expect(SUBAGENT_CARD_FIELD_IDS.map((f) => [f, SUBAGENT_CARD_FIELDS.claude[f].state])).toContainEqual(['stats', 'native']);
     expect(SUBAGENT_CARD_FIELDS.opencode.stats.state).toBe('native');
-    for (const e of ['kimi', 'codex'] as const) {
-      expect(SUBAGENT_CARD_FIELDS[e].stats.state, `${e}.stats`).toBe('unsupported');
+    for (const e of ['kimi', 'codex', 'antigravity'] as const) {
+      expect(SUBAGENT_CARD_FIELDS[e].stats.state, `${e}.stats`).toBe('native');
     }
+    expect(SUBAGENT_CARD_FIELDS.pi.stats.state).toBe('unsupported');
     // ⚠ `dsh` 三格（过程/用量/模型）于 2026-09-30 升为 native：结算后**一次**
     // `session/projections(childId)` 读子会话（官方哲学是 openChild，上游不会为我们的
     // 卡片改它，故本端主动读 —— 用户裁定）；余下的 agentType **全链无此概念**，如实留 unsupported。

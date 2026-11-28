@@ -43,6 +43,7 @@ export const PI_MANIFEST = {
   defaultCliChannel: 'npm',
   overflowCompactSupported: false,
   cwdBoundResume: true,
+  worktreeForkNativeCwdSafe: false,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,
   slashPolicy: { commandSeparator: '/' },

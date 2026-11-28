@@ -730,6 +730,27 @@ function loadScenario(scenario: ScenarioName, cwd: string): ScenarioData {
       );
     });
     if (splitIndex < 0) throw new Error('cancel: 找不到 :abort 出站请求');
+  } else if (
+    scenario === 'subagent' &&
+    httpResponses.some(
+      (entry) =>
+        entry.method === 'GET' && entry.path.includes('/agents/') && entry.path.endsWith('/turns'),
+    )
+  ) {
+    // 真实会话里 task(running) 触发的 REST /agents/:id/turns 在后续终态 WS 帧之前已返回；
+    // 在此处切分并等待补种落地，避免本地 HTTP 与同步爆发的 WS 帧赛跑。
+    splitIndex = frames.findIndex((raw) => {
+      const envelope = asRecord(raw);
+      const payload = asRecord(envelope?.payload);
+      return (
+        envelope?.channel === 'ws' &&
+        envelope.direction === 'in' &&
+        payload?.type === 'task' &&
+        payload.status === 'running' &&
+        typeof payload.child_agent_id === 'string' &&
+        payload.child_agent_id.length > 0
+      );
+    });
   }
 
   const beforeFrames =
@@ -1263,6 +1284,10 @@ async function runScenario(
       ),
     ).toEqual([]);
     questionBackgroundAnswers = answers;
+  } else if (scenario === 'subagent' && data.afterFrames.length > 0) {
+    await sendFrames(server, data.beforeFrames);
+    await rig.waitForSubagentTurnsSettled(data.subagent?.agentId);
+    await sendFrames(server, data.afterFrames);
   } else {
     await sendFrames(server, data.beforeFrames);
   }

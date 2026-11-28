@@ -635,7 +635,7 @@ export const ENGINE_CAPABILITIES = {
     // （tool.upsert）。本面语义 = 子代理可见卡片，故按卡锚点声明 native。
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'kimi.subagentCards：子代理活动出任务卡（tool.upsert）'),
     // 字段级细化（逐字段三态见 SUBAGENT_CARD_FIELDS）：kimi 产 taskPrompt/transcript/
-    // resultText/agentType/model，不产 stats（协议无逐子代理用量通道）与 bgTracking
+    // resultText/agentType/model/stats（step/terminal 用量 + 补种后去重工具数），无 bgTracking
     //（缺省即 live，无需标注）。
     subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
     // 经源码核实：kimi 无 `thinking.update` 发射点；档位经 profile `agent_config.thinking`
@@ -732,8 +732,7 @@ export const ENGINE_CAPABILITIES = {
     ),
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'codex.subagentCards：子代理线程事件映射为任务卡'),
     // 字段级细化：codex 与 antigravity 对未自报阶段诚实标 inherited/configured，权威到达后升格 engine；
-    // 不产 stats（子代理用量并入 thread/tokenUsage 汇总池，
-    // 见 CodexAdapter.ts:351/:1559 注释）与 bgTracking。
+    // stats 产出累计 totalTokens（来自 thread/tokenUsage/updated；不造耗时与工具数）且不报 bgTracking。
     // **multi-agent v2 的取证通道**（2026-10-04 实证）：v2 的 `spawn_agent` 只写私有
     // analytics 通道不发公开 item、子线程 `thread/started` 不发给父连接、任务书走
     // `InterAgentCommunication` 且被 history 投影排除 —— 三项元数据在通知面上全不可得。
@@ -857,9 +856,8 @@ export const ENGINE_CAPABILITIES = {
     ),
     // opencode 不产 `subagents.update`（角色配置回执族），但产**子代理卡**（tool.upsert）。
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'opencode.subagentCards：子会话转录还原为父卡条目'),
-    // 字段级细化：opencode 产 taskPrompt/transcript/resultText/agentType，**不产
-    // `subagent.model`**（子代理模型只进用量分账 `:1303`，协议不映射到卡面）与 stats/
-    // bgTracking。
+    // 字段级细化：opencode 产 taskPrompt/transcript/resultText/agentType/model（权威值，标 modelSource='engine'）与
+    // stats（客户端累计 totalTokens）；无 bgTracking（缺省即 live）。
     subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
     // 经源码核实：opencode 无 `thinking.update` 发射点；档位随请求体 `variant` 下发。
     thinkingTier: U(
@@ -1095,10 +1093,10 @@ export const ENGINE_CAPABILITIES = {
       '不渲染塔回声控件（与 tower 面同为 unsupported）',
     ),
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'claude.subagentCards：Task 工具调用开子代理卡'),
-    // 字段级细化：claude 是**唯一产 `subagent.stats`** 的引擎（totalTokens/
-    // totalDurationMs/totalToolUseCount，:2140/:3034/:3114）；不产 modelSource
-    //（模型恒为引擎自报权威值 resolvedModel，全文件无 modelSource 写入）与 bgTracking。
-    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+    // 字段级细化：claude 产结构化 `subagent.stats`（totalTokens/totalDurationMs/
+    // totalToolUseCount，:2140/:3034/:3114）；不产 modelSource（模型恒为引擎自报
+    // 权威值 resolvedModel，全文件无 modelSource 写入）与 bgTracking。
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含三键 stats）'),
     // 经源码核实：claude 无 `thinking.update` 发射点；档位走 spawn flag/`--effort`
     // 与 prompt 载荷。故本面 = unsupported。
     thinkingTier: U(
@@ -1462,7 +1460,7 @@ export const ENGINE_CAPABILITIES = {
       '不渲染塔回声控件（与 tower 面同为 unsupported）',
     ),
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'antigravity.subagentCards：invoke_subagent 开子代理任务卡'),
-    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）'),
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'antigravity.subagentCardFields：卡字段映射逐格钉死（任务书/结果/角色）'),
     thinkingTier: N('test/conformance/capability.anchors.test.ts', 'antigravity.thinkingTier：configOptions.thought_level 归一为 thinking.update'),
     steerAck: U(
       'ACP 没有 steer.confirmed 消费确认帧；也不存在可支持的回合内 steer 注入面',
@@ -1545,10 +1543,7 @@ export const SUBAGENT_CARD_FIELDS = {
     taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
     transcript: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
     resultText: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
-    stats: U(
-      'KAP 协议无逐子代理用量通道：子代理 token 并入父回合总量（按模型分账），卡上无 stats 字段可映射',
-      '卡内不显用量区；终态卡展开区由 statsMissing 文案如实说明「用量不可得」',
-    ),
+    stats: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
     background: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
     bgTracking: U(
       'KAP 有逐子代理终态事件（subagent.completed/failed），缺省即 live —— 无需显式标注，detached 仅无终态通道的引擎需要',
@@ -1567,10 +1562,7 @@ export const SUBAGENT_CARD_FIELDS = {
     taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
     transcript: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
     resultText: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
-    stats: U(
-      'codex 子代理用量并入 thread/tokenUsage 汇总池（CodexAdapter.ts:351/:1559 注释），协议无逐子代理用量回传，卡上无 stats 可映射',
-      '卡内不显用量区；终态卡展开区由 statsMissing 文案如实说明「用量不可得」',
-    ),
+    stats: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
     background: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
     bgTracking: U(
       'codex 有子线程 turn/completed 逐任务终态事件，缺省即 live —— 无需显式标注，detached 仅无终态通道的引擎需要',
@@ -1633,17 +1625,17 @@ export const SUBAGENT_CARD_FIELDS = {
 
   // ---------------------------------------------------------------- claude
   claude: {
-    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
-    transcript: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
-    resultText: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
-    stats: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
-    background: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含三键 stats）'),
+    transcript: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含三键 stats）'),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含三键 stats）'),
+    stats: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含三键 stats）'),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含三键 stats）'),
     bgTracking: U(
       'claude 有 task_notification + child-exit 的逐任务终态通道，缺省即 live —— detached 仅无终态通道的引擎需要',
       '执行态微标按 background 渲染「后台」；不出现「不再跟踪」标',
     ),
-    agentType: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
-    model: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+    agentType: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含三键 stats）'),
+    model: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含三键 stats）'),
     name: U(
       'claude Task 的 subagent_type 是角色类别，不是实例名；ListAgents 的 pin.name/ref 属于 agent-team 工具，不随 Task 派发卡下发',
       '卡面不渲染名字徽标（角色徽标仍按 subagent_type 显示）',
@@ -1729,7 +1721,7 @@ export const SUBAGENT_CARD_FIELDS = {
   antigravity: {
     taskPrompt: N(
       'test/conformance/capability.subagentCard.test.ts',
-      'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
+      'antigravity.subagentCardFields：卡字段映射逐格钉死（任务书/结果/角色）',
       'invoke_subagent 的真实派发入参经 captureTaskPrompt 归一，不用展示摘要代替任务书。',
     ),
     transcript: N(
@@ -1739,12 +1731,13 @@ export const SUBAGENT_CARD_FIELDS = {
     ),
     resultText: N(
       'test/conformance/capability.subagentCard.test.ts',
-      'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
+      'antigravity.subagentCardFields：卡字段映射逐格钉死（任务书/结果/角色）',
       '非回执的 tool_call_update content/rawOutput 才是子代理结果正文；Created the following subagent 回执只标 receipt，不冒充结果。',
     ),
-    stats: U(
-      'agy ACP 没有逐子代理 token/时长/工具次数元数据，不能把主会话累计拆成虚假的子代理统计',
-      '子代理卡不显示 stats 微标（statsMissing 缺省即不渲染）',
+    stats: N(
+      'test/conformance/capability.subagentCard.test.ts',
+      'antigravity.subagentCardFields：子代理 brain 转录 stats 聚合（tokens / 时长 / 工具数）',
+      '子代理结算时由 AntigravitySubagentTranscriptTailer 从 transcript_full.jsonl 按 stepIndex 去重聚合 tokens / 生成时长 / 工具调用次数写入 subagent.stats；无本地转录时如实不虚构。',
     ),
     background: N(
       'test/conformance/capability.subagentCard.test.ts',
@@ -1758,7 +1751,7 @@ export const SUBAGENT_CARD_FIELDS = {
     ),
     agentType: N(
       'test/conformance/capability.subagentCard.test.ts',
-      'antigravity.subagentCardFields：卡字段映射逐格钉死（ACP 只有任务书/结果/角色）',
+      'antigravity.subagentCardFields：卡字段映射逐格钉死（任务书/结果/角色）',
       'rawInput.subagent_type/type_name/role 是引擎自报角色类别，按优先级保真映射。',
     ),
     model: N(

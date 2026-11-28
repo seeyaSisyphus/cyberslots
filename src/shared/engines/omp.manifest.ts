@@ -54,6 +54,7 @@ export const OMP_MANIFEST = {
   defaultCliChannel: 'npm',
   overflowCompactSupported: true,
   cwdBoundResume: true,
+  worktreeForkNativeCwdSafe: true,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,
   slashPolicy: { hideAllScanned: true, commandSeparator: '/' },
