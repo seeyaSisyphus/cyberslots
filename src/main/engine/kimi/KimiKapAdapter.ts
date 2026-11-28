@@ -842,7 +842,12 @@ export class KimiKapAdapter
     this.wsClient.closeSocket();
   }
 
-  private emitActivePromptEnded(localTurn: number, reason: string, startedAt?: number): void {
+  private emitActivePromptEnded(
+    localTurn: number,
+    reason: string,
+    startedAt?: number,
+    quotaExhausted?: boolean,
+  ): void {
     if (this.kernel.isDisposed()) return;
     const usage = this.eventStream.finishTurnUsage(localTurn);
     this.turnSettlement.submit({
@@ -853,6 +858,7 @@ export class KimiKapAdapter
       showStats: false,
       ...(usage !== undefined ? { usage } : {}),
       ...(startedAt === undefined ? {} : { durationMs: Math.max(0, Date.now() - startedAt) }),
+      ...(quotaExhausted ? { quotaExhausted: true } : {}),
       backgroundPending: this.hasBackgroundPending(),
       emitIdle: false,
     });
@@ -958,7 +964,7 @@ export class KimiKapAdapter
       promptStopReason = mapStopReason(reason);
       if (promptActive && promptActive.endedEmitted !== true) {
         promptActive.endedEmitted = true;
-        this.emitActivePromptEnded(localTurn, reason, started);
+        this.emitActivePromptEnded(localTurn, reason, started, promptActive.quotaExhausted);
       }
     } catch (err) {
       promptStopReason = 'error';
@@ -1362,6 +1368,7 @@ export class KimiKapAdapter
       origin: 'user',
     });
     const started = Date.now();
+    let skillActive: ActivePrompt | undefined;
     // 先占槽后提交（同 prompt）：turn.started 可能跑赢 :activate 响应。
     const done = new Promise<string>((resolve) => {
       const active: ActivePrompt = {
@@ -1372,6 +1379,7 @@ export class KimiKapAdapter
           resolve(reason);
         },
       };
+      skillActive = active;
       this.active = active;
     });
     // 同 prompt()：WS 事件整段丢失（冷订阅窗口等）时回合仍会结束，周期性对账
@@ -1391,19 +1399,24 @@ export class KimiKapAdapter
       if (this.active?.localTurn === localTurn) this.active.submitDone = true;
       const reason = await done;
       skillStopReason = mapStopReason(reason);
-      this.emitActivePromptEnded(localTurn, reason, started);
+      if (skillActive && skillActive.endedEmitted !== true) {
+        skillActive.endedEmitted = true;
+        this.emitActivePromptEnded(localTurn, reason, started, skillActive.quotaExhausted);
+      }
     } catch (err) {
       // 刻意不重试 :activate：recordActivation 在 loop.submit 前已派发/持久化
       // SkillActivated，重试会留下重复激活标记与遥测。占用错误只做显性化。
       skillStopReason = 'error';
       this.emitApiError(err, localTurn);
-      if (!this.kernel.isDisposed()) {
+      if (!this.kernel.isDisposed() && skillActive?.endedEmitted !== true) {
+        if (skillActive) skillActive.endedEmitted = true;
         this.turnSettlement.submit({
           kind: 'turn.settlement',
           op: 'turn-finished',
           turnId: localTurn,
           stopReason: 'error',
           showStats: false,
+          ...(skillActive?.quotaExhausted ? { quotaExhausted: true } : {}),
           backgroundPending: this.hasBackgroundPending(),
           emitIdle: false,
         });

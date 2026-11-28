@@ -1,5 +1,33 @@
 # 4.12 引擎层
 
+## Kimi KAP 回合错误透出链路收口：同回合 `error` 先于 `turn.ended` · 配额耗尽按协议类名识别并透传 `quotaExhausted`/`status` · 尾随同形 `notice` 双向去重 · 回合外 `error` 不借退休 `turnId`（2026-11-28，功能设计遗漏补齐 + 纯代码时序缺陷）
+
+**背景与现场**：用户附 XAgent 卡「`Subagent failed`」截图问「查日志，为何 xagent 派发失败」。日志取证（`main-*.jsonl` + `~/.kimi-code` 会话日志 / `wire.jsonl`）显示：Kimi 官方订阅的月度/周期额度已耗尽，上游对每次首请求回 `statusCode 429` / `name=APIProviderQuotaExhaustedError` / `code=provider.api_error`（`0 tokens`），而界面只看到笼统的 `Subagent failed`；每次失败都伴随两条 `retired turn event dropped`（`type: "error"`，`reason: "retired-turn"`）警告。
+
+**判据：三条设计只规划了单通道（功能设计遗漏），一条纯时序缺陷** ——
+
+1. **额度识别只规划了「整码表」一档** —— KAP 把额度耗尽仍报通用 `provider.api_error`，仅靠错误类名 `APIProviderQuotaExhaustedError` 区分；而 `mapKapNotice` 只查 `KAP_ERROR_META` 整码表 ⇒ `quotaExhausted` 恒 false、`turn.ended` 不带标记、`status 429` 被丢，重试判定退化成「provider 默认可重试」的文本兜底（与契约 496「结构化码语义取自协议枚举」相悖）。
+2. **同回合错误只按「只出现一次」规划** —— 上游在 `turn.ended` 后还会补一条同文 `notice(level:'error')`（`detail` 是序列化后的错误元数据 JSON），导致双卡且暴露原始 JSON；而 `recentErrors` 去重集从不清零 ⇒ 同一会话下一轮再撞同一错误时被永久吞掉。
+3. **回合归属只按「总在回合内」规划** —— 回合结束后的 standalone `error` 借用 `getTurnId()` 的已退休号，同样被 `retired-turn` 丢弃。
+4. **「结算与报错的先后关系」没规划（纯时序缺陷）** —— `turn.ended` 会经 `SessionEventRouter` → `TurnOrdering.retireTurn` 同步退休 `turnId`，适配器却在 `turn.ended` **之后**才发同回合 `error`，错误帧被 `dropRetiredEvent` 静默丢弃 ⇒ `ChildRunner.run.lastError` 恒 `undefined`，最终回落 `'Subagent failed'`（该纯 bug 合并登记 `BP-ENG-021`）。
+
+**改法（Kimi 适配层一处收口，7 个生产文件）** ——
+
+- **统一终态出口（`src/main/engine/kimi/kapTranscriptIngressBase.ts`）**：抽出 `emitMainTurnTerminal`，**先** `emitTurnError`（固定带 `localTurn` / `turnId` / `status`）**再**发 `turn.ended`，两者同源判定 `quotaExhausted`；`endTurnStored` 不再只在 `started` 存在时才发终态 —— 骨架回合（`skeleton.originKind='user'`）与 `turn.started` 丢帧的实时失败回合用 `skeleton.localTurn` / `bindTranscriptTurn` 兜底绑定后走同一出口，`seedColdTurn` 对 attach 之后结束的失败回合补发终态（`started_at < attachedAt` 的纯历史冷回合仍只补 `prompt.completed`，不回放旧错）；`ensureStarted` 在新主回合进入 `startedTurns` 时清 `recentErrors`（同回合重复仍由 `turnErrors` 守）。
+- **错误归一与去重（`kapTranscriptIngressTasks.ts`）**：`handleNotice` 与 `emitTurnError` 统一走共享 `normalizeKapErrorNotice` —— 顶层 `name` / `retryable` / `status` 优先，`detail` JSON 元数据兜底（`name` / `retryable` / `details.statusCode`），有 `title` 时用它做展示文案（不拼原始 JSON），`status` 只认 `100..599`；去重键改为 `code:title` 与 `code:message` **双向登记**（`notice` 先到或 `turn.ended` 先到都只出一张卡），`recentErrors` 上限 32。
+- **方言边界收口（`kimiWireDecoder.ts`）**：新增 `parseKapErrorNoticeDetail` / `isKapJsonObjectText` / `normalizeKapErrorNotice`（`asRecord` / `JSON.parse` 只许在 `dialect*` / `*WireDecoder.ts`，满足 `engine-lifecycle-guard`）；`decodeKapErrorFrame` 透传 `name` 与校验后的 `status`；`pushConvTurnEnded` 复用同一个 `errFrame.quotaExhausted` 给离线 `turn.ended` 补标记，离线回放与实时路径同口径。
+- **协议类名与文案拼接（`kapCommon.ts`）**：新增 `formatKapNoticeMessage`（title/detail 均非空且不等才 `title: detail`，空串不吞详情）、`KAP_QUOTA_EXHAUSTED_ERROR_NAME = 'APIProviderQuotaExhaustedError'`；`mapKapNotice` 新增 `name` 参数，**仅整名匹配**置 `quotaExhausted`（不做前缀/子串）。
+- **回合归属与三出口透传（`kapEventStream.ts`）**：`ActivePrompt` 新增 `quotaExhausted`，active / `bgTurn` / `skill:` 三条 `turn.ended` 出口统一透传；新增 `errorTurnId()` —— 只有事件显式指向回合（`engineTurnId` / 合法 `localTurn`，空串不算）或仍有在途回合才挂号，否则 `turnId: undefined`，不再借用已退休号。
+- **适配器结算（`KimiKapAdapter.ts`）**：`emitActivePromptEnded` 增 `quotaExhausted` 参；`runSkill` 保留槽引用并加 `endedEmitted` 幂等（`:activate` 抛错分支同样保留 `quotaExhausted`，不双发 `turn.ended`）。`dialectInbound.ts` 的 `turn.ended` 事件同步透传该标记。
+
+**效果**：错误卡能拿到真实配额文案与 `429` 状态；`SessionRetryRouter.handleTurnEndedRetry` 命中 `quotaExhausted` 直接取消重试链（不再发无意义请求）；`ChildRunner` 优先用 `lastError` 真实文案（`quotaExhausted` 时至少是 `Quota exhausted`）；同一错误下一轮仍会重新透出。
+
+**关键文件**：`src/main/engine/kimi/{kapTranscriptIngressBase,kapTranscriptIngressTasks,kimiWireDecoder,kapCommon,kapEventStream,KimiKapAdapter,dialectInbound}.ts`；测试 `src/main/engine/kimi/{kapTurnErrorOrder,kapTranscriptIngress,kapEventStream,kimiWireDecoder,kapCommon}.test.ts`。
+
+**验证与待实测**：最后一笔改动后定向 `npx vitest run src/main/engine/kimi/ src/main/engine/SessionManager.turnRetry.test.ts src/main/infra/turnSettle.test.ts src/main/engine/turnRetry.engineCodes.test.ts test/snapshot/kimi.replay.test.ts` → **28 文件 / 591 例全绿**（新增 `kapTurnErrorOrder.test.ts`：`error` 先于 `turn.ended`、不排重试、尾随 notice 去重、同会话下轮仍透出、`/skill:` 激活 429 全链路、`turn.started` 丢帧、`:activate` 抛错保留标记）；12 个改动文件 `oxlint` 0 warning / 0 error；`npm run typecheck` 四段 exit 0（含 `engine-lifecycle-guard` / `arch-budget` / `contract-verify` / `agents-md` 全链静态门禁）。**可失败性自检**：把 `emitTurnError` 临时移回 `turn.ended` 之后，`kapTurnErrorOrder` / `kapTranscriptIngress` 立即复现 `retired turn event dropped (type: 'error', reason: 'retired-turn')` 并转红，恢复顺序后全绿。按契约 417 **未跑全量**。**（文档口径）** `docs/agents/engine.md` 体积预算仅余 45 字节且本回合不扩预算，故未新增编号契约；不变式由上述测试文件守。**真机待用户实测**：配额已耗尽的 Kimi 账号上派 XAgent / 发主会话提问 / 跑 `/skill:`，期望只出现一张干净配额错误卡、不自动重试、XAgent 回传真实报错；同会话再发一轮仍显示；当天日志无同 `turnId` 的 `retired turn event dropped (type: "error")`。
+
+**行为口诀**：**「报错必须跑到结算前面；额度要看协议给的类名，别猜文案；去重只管本回合，出了回合就不许再挂退休号」**。
+
 ## 引擎 CLI 更新检查 / 升级的可配置独立 npm 源：单一消毒入口 · 缓存键按源隔离 · 检查与安装同源 · `ahead` 说清「镜像未同步」· 标题栏按需弹窗（2026-11-26，功能设计遗漏补齐）
 
 **背景与现场**：设置 → 引擎的版本表里 kimi-code / codex / opencode 三行显示绿色「领先 latest」，实际是本机版本高于**镜像**里的 `latest` —— 当时所用内网源上 `npm view <pkg>@latest version` 返回 `0.38.0` / `0.166.0` / `2.2.7`，官方源分别是 `2.7.3` / `0.172.0` / `2.4.1`；`npm view @moonshot-ai/kimi-code time.modified` 与版本列表本身证明该源**根本没同步**（不是 dist-tag 写错）。原生安装（omp / claude）走各自更新器，不查 registry，不受影响。

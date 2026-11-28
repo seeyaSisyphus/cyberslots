@@ -6,11 +6,12 @@
 import type { EngineEvent } from '@shared/types';
 import { canonicalFrameToEngineEvent, type CanonicalFrame } from '../ir';
 
+import { normalizeErrorStatus } from '@shared/errorDetail';
 import { syntheticCardId } from '../toolCard';
 
 import { KAP_ERROR_META, mapKapNotice } from './kapCommon';
 import type { ConversationTurnHeader } from './kapTranscriptTypes';
-import { decodeKapInternalFrame } from './kimiWireDecoder';
+import { decodeKapInternalFrame, normalizeKapErrorNotice } from './kimiWireDecoder';
 import {
   BUFFER_MAX_BYTES,
   BUFFER_MAX_ENTRIES,
@@ -832,6 +833,18 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
 
   // ---------------------------------------------------------------- notice
 
+  private rememberRecentError(proj: AgentProjection, code: string, text: string): boolean {
+    if (!code && !text) return false;
+    const recent = `${code}:${text}`;
+    if (proj.recentErrors.has(recent)) return false;
+    if (proj.recentErrors.size >= 32) {
+      const oldest = proj.recentErrors.values().next().value;
+      if (oldest !== undefined) proj.recentErrors.delete(oldest);
+    }
+    proj.recentErrors.add(recent);
+    return true;
+  }
+
   protected override handleNotice(
     agentId: string,
     level: 'error' | 'warning' | 'info',
@@ -861,21 +874,38 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
       if (message) this.deps.notice(message);
       return;
     }
+    const proj = this.projection(agentId);
+    const title = strOf(event?.title);
+    if (proj.recentErrors.has(`${code}:${message}`) || (title && proj.recentErrors.has(`${code}:${title}`))) {
+      return;
+    }
+    const dedupKeyText = title || message;
+    this.rememberRecentError(proj, code, dedupKeyText);
+    if (title && message && message !== dedupKeyText) {
+      this.rememberRecentError(proj, code, message);
+    }
     if (code && !(code in KAP_ERROR_META)) this.audit('unknown-error-code', { agentId, code });
-    const retryable = event?.retryable;
-    const quota = event?.quotaExhausted;
-    const meta = mapKapNotice({
-      code,
-      source: strOf(event?.source),
-      retryable: typeof retryable === 'boolean' ? retryable : undefined,
-      quotaExhausted: typeof quota === 'boolean' ? quota : undefined,
-    });
+    const normalized = normalizeKapErrorNotice(
+      {
+        code,
+        title,
+        detail: event?.detail,
+        name: event?.name,
+        source: event?.source,
+        retryable: event?.retryable,
+        quotaExhausted: event?.quotaExhausted,
+        status: event?.status,
+      },
+      this.l('未知错误', 'Unknown error'),
+      message,
+    );
     this.emit('error', {
-      ...(code ? { code } : {}),
-      message: message || code || this.l('未知错误', 'Unknown error'),
-      source: meta.source,
-      retryable: meta.transient,
-      quotaExhausted: meta.quotaExhausted,
+      ...(normalized.code ? { code: normalized.code } : {}),
+      message: normalized.message,
+      source: normalized.source,
+      retryable: normalized.transient,
+      quotaExhausted: normalized.quotaExhausted,
+      ...(normalized.status === undefined ? {} : { status: normalized.status }),
     });
   }
 
@@ -883,6 +913,7 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     agentId: string,
     wireTurnId: string,
     turn: ConversationTurnHeader,
+    localTurn?: number,
   ): void {
     if (agentId !== MAIN_AGENT_ID) return;
     const proj = this.projection(agentId);
@@ -898,23 +929,21 @@ export class KapTranscriptIngressTasks extends KapTranscriptIngressBase {
     const key = `${wireTurnId}:${code}:${message}`;
     if (proj.turnErrors.has(key)) return;
     proj.turnErrors.add(key);
-    const recent = `${code}:${message}`;
-    if (proj.recentErrors.has(recent)) return;
-    if (proj.recentErrors.size >= 32) {
-      const oldest = proj.recentErrors.values().next().value;
-      if (oldest !== undefined) proj.recentErrors.delete(oldest);
-    }
-    proj.recentErrors.add(recent);
+    if (!this.rememberRecentError(proj, code, message)) return;
     const meta = mapKapNotice({
       ...(code ? { code } : {}),
+      ...(turn.error?.name ? { name: turn.error.name } : {}),
       ...(turn.error?.retryable === undefined ? {} : { retryable: turn.error.retryable }),
     });
+    const status = normalizeErrorStatus(turn.error?.status_code);
     this.emit('error', {
       ...(code ? { code } : {}),
       message: message || code,
       source: meta.source,
-      ...(turn.error?.retryable !== undefined ? { retryable: turn.error.retryable } : {}),
-      ...(meta.quotaExhausted ? { quotaExhausted: true } : {}),
+      retryable: meta.transient,
+      quotaExhausted: meta.quotaExhausted,
+      ...(status === undefined ? {} : { status }),
+      ...(localTurn === undefined ? {} : { localTurn, turnId: this.ordinal(agentId, wireTurnId) }),
     });
   }
 }

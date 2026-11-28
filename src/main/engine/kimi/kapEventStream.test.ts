@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { EngineEvent, PermissionMode } from '@shared/types';
-import { TurnLifecycleKernel } from '../ir';
+import { EngineSessionPipeline, TurnLifecycleKernel } from '../ir';
+import { DEFAULT_KIMI_FALLBACK_PROFILE } from './KimiKapAdapter';
 import { KapEventStream, type ActivePrompt, type KapBackgroundTurn, type KapEventStreamHost } from './kapEventStream';
 import { KapSubagentEvents, type KapSubagentEventsHost } from './kapSubagentEvents';
 
-function createEventStreamHarness() {
+function createEventStreamHarness(pipeline?: EngineSessionPipeline) {
   const events: EngineEvent[] = [];
   let curModel = '';
   let curSwarm = false;
@@ -19,12 +20,14 @@ function createEventStreamHarness() {
   let statusRefreshCount = 0;
   let hostDecodeCalls = 0;
 
-  const kernel = new TurnLifecycleKernel({
-    sessionId: 'kap-stream-test',
-    engine: 'kimi',
-    emit: (e) => events.push(e),
-    toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'always' },
-  });
+  const kernel =
+    pipeline?.turnKernel ??
+    new TurnLifecycleKernel({
+      sessionId: 'kap-stream-test',
+      engine: 'kimi',
+      emit: (e) => events.push(e),
+      toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'always' },
+    });
 
   const subHost: KapSubagentEventsHost = {
     emitFrame: (frame) => kernel.applyIntent(frame),
@@ -110,7 +113,7 @@ function createEventStreamHarness() {
     },
   };
 
-  const stream = new KapEventStream(host, subagentEvents, kernel);
+  const stream = new KapEventStream(host, subagentEvents, kernel, undefined, pipeline?.settlement);
   return {
     stream,
     events,
@@ -189,5 +192,135 @@ describe('KapEventStream', () => {
     expect(h.events.some((e) => e.type === 'swarm.update' && e.active)).toBe(true);
     expect(h.events.some((e) => e.type === 'tower.update' && e.active)).toBe(true);
     expect(h.events.some((e) => e.type === 'usage.update' && e.used === 4000 && e.size === 128000)).toBe(true);
+  });
+
+  it('回合结束后迟到的 standalone error 帧不再借用已退休 turnId', () => {
+    const h = createEventStreamHarness();
+    h.stream.onEvent('turn.started', { turnId: 1 });
+    h.stream.onEvent('error', {
+      code: 'provider.rate_limit',
+      message: 'in-turn',
+      retryable: true,
+    });
+    h.stream.onEvent('turn.ended', { turnId: 1, reason: 'error', quotaExhausted: true });
+
+    h.stream.onEvent('error', {
+      code: 'provider.api_error',
+      name: 'APIProviderQuotaExhaustedError',
+      status_code: 429,
+      retryable: false,
+      message: "You've reached your monthly usage limit.",
+    });
+
+    const errors = h.events.filter((e) => e.type === 'error');
+    const ended = h.events.find((e) => e.type === 'turn.ended');
+    expect(ended).toMatchObject({ type: 'turn.ended', quotaExhausted: true });
+    expect(errors).toHaveLength(2);
+    expect(errors[0]?.turnId).toBeGreaterThan(0);
+    expect(errors[1]).toMatchObject({
+      type: 'error',
+      source: 'provider',
+      quotaExhausted: true,
+      status: 429,
+    });
+    expect(errors[1]?.turnId).toBeUndefined();
+  });
+
+  it('active 回合 turn.ended 透传 quotaExhausted 标记', () => {
+    const events: EngineEvent[] = [];
+    const pipeline = new EngineSessionPipeline({
+      engine: 'kimi',
+      sessionId: 'kap-stream-test',
+      emit: (e) => events.push(e),
+      profile: DEFAULT_KIMI_FALLBACK_PROFILE,
+      toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'always' },
+    });
+    const h = createEventStreamHarness(pipeline);
+    pipeline.settlement.submit({
+      kind: 'turn.settlement',
+      op: 'prompt-dispatched',
+      turnId: 1,
+      exactTurnId: true,
+    });
+    h.setActive({
+      promptId: 'prompt-1',
+      localTurn: 1,
+      engineTurnId: 5,
+      resolve: () => undefined,
+    });
+    h.stream.onEvent('turn.started', { turnId: 5, localTurn: 1, promptId: 'prompt-1' });
+    h.stream.onEvent('turn.ended', {
+      turnId: 5,
+      localTurn: 1,
+      reason: 'error',
+      quotaExhausted: true,
+    });
+
+    const ended = events.find((e) => e.type === 'turn.ended');
+    expect(ended).toMatchObject({
+      type: 'turn.ended',
+      stopReason: 'error',
+      quotaExhausted: true,
+    });
+  });
+
+  it('bgTurn 与 active.settled 后行为及 skill 回合 quotaExhausted 透传', () => {
+    const h = createEventStreamHarness();
+    h.stream.onEvent('turn.started', { turnId: 42 });
+    h.stream.onEvent('turn.ended', {
+      turnId: 42,
+      reason: 'error',
+      quotaExhausted: true,
+    });
+    expect(h.events.find((e) => e.type === 'turn.ended')).toMatchObject({
+      type: 'turn.ended',
+      stopReason: 'background',
+      quotaExhausted: true,
+    });
+
+    // active.settled === true 时迟到的 standalone error 不得借用已结束回合 turnId
+    h.setActive({
+      promptId: 'p-done',
+      localTurn: 9,
+      engineTurnId: 90,
+      settled: true,
+      resolve: () => undefined,
+    });
+    h.stream.onEvent('error', {
+      code: 'provider.connection_error',
+      message: 'late error after settle',
+    });
+    const lateErr = h.events.filter((e) => e.type === 'error').at(-1);
+    expect(lateErr).toMatchObject({ type: 'error', message: 'late error after settle' });
+    expect(lateErr?.turnId).toBeUndefined();
+
+    // 空串 localTurn 不得被 Number('')===0 误判为回合内错误
+    h.stream.onEvent('error', {
+      localTurn: '',
+      code: 'provider.connection_error',
+      message: 'empty localTurn after settle',
+    });
+    const emptyTurnErr = h.events.filter((e) => e.type === 'error').at(-1);
+    expect(emptyTurnErr).toMatchObject({ type: 'error', message: 'empty localTurn after settle' });
+    expect(emptyTurnErr?.turnId).toBeUndefined();
+
+    // skill: active 回合收到 quotaExhausted 终态时标记 active.quotaExhausted
+    let resolvedReason: string | undefined;
+    const skillActive: ActivePrompt = {
+      promptId: 'skill:demo',
+      localTurn: 10,
+      engineTurnId: 91,
+      resolve: (reason) => {
+        resolvedReason = reason;
+      },
+    };
+    h.setActive(skillActive);
+    h.stream.onEvent('turn.ended', {
+      turnId: 91,
+      reason: 'failed',
+      quotaExhausted: true,
+    });
+    expect(resolvedReason).toBe('failed');
+    expect(skillActive.quotaExhausted).toBe(true);
   });
 });

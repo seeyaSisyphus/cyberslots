@@ -54,6 +54,7 @@ export type KapDecodedEvent =
       readonly localTurn?: number;
       readonly reason: string;
       readonly durationMs?: number;
+      readonly quotaExhausted?: boolean;
     }
   | { readonly kind: 'assistant.delta' | 'thinking.delta'; readonly agentId?: string; readonly raw: Json }
   | {
@@ -182,6 +183,7 @@ export function decodeKapInboundEvent(
           localTurn: parseFiniteLocalTurn(p.localTurn),
           reason: String(p.reason ?? 'completed'),
           durationMs: p.durationMs == null ? undefined : Number(p.durationMs),
+          ...(p.quotaExhausted === true ? { quotaExhausted: true } : {}),
         };
         break;
       case 'assistant.delta':

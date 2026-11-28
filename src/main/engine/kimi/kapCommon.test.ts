@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 
 import {
   KAP_ERROR_META,
+  KAP_QUOTA_EXHAUSTED_ERROR_NAME,
   asRecord,
   errorMessage,
+  formatKapNoticeMessage,
   mapKapNotice,
   mimeOf,
   stringifyOutputFull,
@@ -199,5 +201,50 @@ describe('kapCommon mapKapNotice（契约 496：整码枚举，禁止前缀/子�
       transient: true,
       quotaExhausted: false,
     });
+  });
+
+  it('provider.api_error 仅在准确命中 APIProviderQuotaExhaustedError 时标记 quotaExhausted', () => {
+    expect(
+      mapKapNotice({
+        code: 'provider.api_error',
+        name: KAP_QUOTA_EXHAUSTED_ERROR_NAME,
+        retryable: false,
+      }),
+    ).toEqual({
+      source: 'provider',
+      transient: false,
+      quotaExhausted: true,
+    });
+
+    expect(
+      mapKapNotice({
+        code: 'provider.api_error',
+        name: 'APIProviderError',
+        retryable: true,
+      }),
+    ).toEqual({
+      source: 'provider',
+      transient: true,
+      quotaExhausted: false,
+    });
+
+    expect(
+      mapKapNotice({
+        code: 'provider.api_error',
+        name: 'SomethingQuotaExhaustedSubstring',
+        retryable: false,
+      }),
+    ).toEqual({
+      source: 'provider',
+      transient: false,
+      quotaExhausted: false,
+    });
+  });
+
+  it('formatKapNoticeMessage 处理拼接、去重与空串回落', () => {
+    expect(formatKapNoticeMessage('Title', 'Detail')).toBe('Title: Detail');
+    expect(formatKapNoticeMessage('Same', 'Same')).toBe('Same');
+    expect(formatKapNoticeMessage('', 'Fallback detail')).toBe('Fallback detail');
+    expect(formatKapNoticeMessage(undefined, undefined)).toBe('');
   });
 });

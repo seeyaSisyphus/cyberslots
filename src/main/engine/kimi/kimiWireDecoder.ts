@@ -13,6 +13,7 @@ import type {
   ToolCallContent,
   ToolCallStatus,
 } from '@shared/types';
+import { normalizeErrorStatus } from '@shared/errorDetail';
 import {
   classifyInboundFrame,
   decodeResult,
@@ -26,7 +27,14 @@ import type { SubagentProgressFrame } from '../subagentStream';
 import { buildToolContent } from '../toolCard';
 import { KAP_WS_ENVELOPE_CATALOG } from './dialect';
 import { parseKapJsonValue } from './dialect/wireParse';
-import { asRecord, mapGoalInfo, mapKapNotice, stringifyOutputFull } from './kapCommon';
+import {
+  asRecord,
+  formatKapNoticeMessage,
+  mapGoalInfo,
+  mapKapNotice,
+  stringifyOutputFull,
+  type KapNoticeSource,
+} from './kapCommon';
 import { mapTodoEntries } from './kapToolView';
 import type { ConversationToolCallItem } from './kapTranscriptTypes';
 import { TOWER_WORKER_PROFILE } from './towerBackground';
@@ -330,8 +338,11 @@ export function decodeKapErrorFrame(
   unknownFallback: string,
 ): CanonicalFrame {
   const code = String(p.code ?? '');
+  const name = p.name == null ? undefined : String(p.name);
+  const status = normalizeErrorStatus(p.status ?? p.status_code);
   const meta = mapKapNotice({
     code,
+    name,
     source: p.source == null ? undefined : String(p.source),
     retryable: typeof p.retryable === 'boolean' ? p.retryable : undefined,
     quotaExhausted: typeof p.quotaExhausted === 'boolean' ? p.quotaExhausted : undefined,
@@ -344,6 +355,7 @@ export function decodeKapErrorFrame(
     code,
     transient: meta.transient,
     quotaExhausted: meta.quotaExhausted,
+    ...(status === undefined ? {} : { status }),
   };
 }
 
@@ -572,9 +584,39 @@ export function decodeKimiWireEnvelope(
 
   if (type === 'notice') {
     const level = String(msg.level ?? 'info');
-    const text = strOf(msg.detail) ?? strOf(msg.title) ?? '';
+    const title = strOf(msg.title);
+    const detail = strOf(msg.detail);
+    const text = formatKapNoticeMessage(title, detail);
     if (level === 'error') {
-      return [decodeKapErrorFrame({ code: msg.code, message: text || 'Unknown error' }, turnId, 'Unknown error')];
+      const normalized = normalizeKapErrorNotice(
+        {
+          code: msg.code,
+          title,
+          detail: msg.detail,
+          name: msg.name,
+          source: msg.source,
+          retryable: msg.retryable,
+          quotaExhausted: msg.quotaExhausted,
+          status: msg.status_code ?? msg.status,
+        },
+        'Unknown error',
+        text,
+      );
+      return [
+        decodeKapErrorFrame(
+          {
+            code: normalized.code,
+            ...(normalized.name !== undefined ? { name: normalized.name } : {}),
+            source: normalized.source,
+            retryable: normalized.transient,
+            quotaExhausted: normalized.quotaExhausted,
+            ...(normalized.status !== undefined ? { status_code: normalized.status } : {}),
+            message: normalized.message,
+          },
+          turnId,
+          'Unknown error',
+        ),
+      ];
     }
     return text ? [{ kind: 'system.notice', turnId, text }] : [];
   }
@@ -628,14 +670,18 @@ function pushConvTurnEnded(turn: Json, turnId: number, out: CanonicalFrame[]): v
   const stopReason = mapConvOutcomeStopReason(turn.outcome);
   const dur = numOf(turn.duration_ms);
   const err = asRecord(turn.error);
+  let quotaExhausted = false;
   if (err) {
-    out.push(decodeKapErrorFrame(err, turnId, 'Unknown error'));
+    const errFrame = decodeKapErrorFrame(err, turnId, 'Unknown error');
+    quotaExhausted = errFrame.kind === 'error' && errFrame.quotaExhausted === true;
+    out.push(errFrame);
   }
   out.push({
     kind: 'turn.ended',
     turnId,
     stopReason,
     ...(dur !== undefined && dur >= 0 ? { durationMs: dur } : {}),
+    ...(quotaExhausted ? { quotaExhausted: true } : {}),
   });
 }
 
@@ -834,6 +880,93 @@ export const decodeKimiWireResult: PureWireDecoder<unknown, KimiWireDecodeContex
   }
   return decodeSingleKimiEnvelopeResult(raw, ctx);
 };
+
+export interface ParsedKapNoticeDetail {
+  name?: string;
+  retryable?: boolean;
+  status?: number;
+}
+
+function parseJsonObjectRecord(detail: unknown): Json | undefined {
+  if (typeof detail !== 'string') return undefined;
+  const trimmed = detail.trim();
+  if (!trimmed.startsWith('{')) return undefined;
+  try {
+    return asRecord(parseKapJsonValue(trimmed));
+  } catch {
+    return undefined;
+  }
+}
+
+export function isKapJsonObjectText(detail: unknown): boolean {
+  return parseJsonObjectRecord(detail) !== undefined;
+}
+
+/**
+ * 解析 KAP `notice.detail` 中由上游 `errorNotice` 序列化的元数据 JSON。
+ * 非结构化文本 detail 返回 undefined，保持原文展示。
+ */
+export function parseKapErrorNoticeDetail(detail: unknown): ParsedKapNoticeDetail | undefined {
+  const rec = parseJsonObjectRecord(detail);
+  if (!rec) return undefined;
+  const name = typeof rec.name === 'string' && rec.name ? rec.name : undefined;
+  const retryable = typeof rec.retryable === 'boolean' ? rec.retryable : undefined;
+  const details = asRecord(rec.details);
+  const status = normalizeErrorStatus(details?.statusCode ?? details?.status_code ?? rec.statusCode ?? rec.status_code);
+  if (name === undefined && retryable === undefined && status === undefined) return undefined;
+  return { name, retryable, status };
+}
+
+/** 离线 envelope 解码与实时 transcript notice 共享同一误差归一化口径（避免字段优先级/JSON 防漏分叉）。 */
+export function normalizeKapErrorNotice(
+  input: {
+    code?: unknown;
+    title?: unknown;
+    detail?: unknown;
+    name?: unknown;
+    source?: unknown;
+    retryable?: unknown;
+    quotaExhausted?: unknown;
+    status?: unknown;
+  },
+  fallbackMessage: string,
+  combinedMessage?: string,
+): {
+  code: string;
+  message: string;
+  name?: string;
+  source: KapNoticeSource;
+  transient: boolean;
+  quotaExhausted: boolean;
+  status?: number;
+} {
+  const code = strOf(input.code) ?? '';
+  const title = strOf(input.title);
+  const detail = strOf(input.detail);
+  const text = combinedMessage ?? formatKapNoticeMessage(title, detail);
+  const parsed = parseKapErrorNoticeDetail(input.detail);
+  const structuredJsonDetail = !parsed && isKapJsonObjectText(input.detail);
+  const message = parsed || structuredJsonDetail ? title || code || fallbackMessage : text || code || fallbackMessage;
+  const name = strOf(input.name) ?? parsed?.name;
+  const retryable = typeof input.retryable === 'boolean' ? input.retryable : parsed?.retryable;
+  const status = normalizeErrorStatus(input.status) ?? parsed?.status;
+  const meta = mapKapNotice({
+    ...(code ? { code } : {}),
+    ...(name ? { name } : {}),
+    source: strOf(input.source),
+    retryable,
+    quotaExhausted: typeof input.quotaExhausted === 'boolean' ? input.quotaExhausted : undefined,
+  });
+  return {
+    code,
+    message,
+    ...(name !== undefined ? { name } : {}),
+    source: meta.source,
+    transient: meta.transient,
+    quotaExhausted: meta.quotaExhausted,
+    ...(status === undefined ? {} : { status }),
+  };
+}
 
 export {
   classifyKapWsFrame,

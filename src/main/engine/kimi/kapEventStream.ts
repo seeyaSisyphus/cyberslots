@@ -72,6 +72,7 @@ export interface ActivePrompt {
   submitDone?: boolean;
   settled?: boolean;
   endedEmitted?: boolean;
+  quotaExhausted?: boolean;
   startedAt?: number;
   resolve: (reason: string) => void;
 }
@@ -317,6 +318,19 @@ export class KapEventStream {
     return this.latestOpenTurn() ?? this.host.getTurnId();
   }
 
+  /** error 仅在显式指向回合或仍有在途回合时挂回合号；回合外 notice 不得借用已退休的 getTurnId() 导致被 retired-turn 丢弃。 */
+  private errorTurnId(p: Json): number | undefined {
+    const hasLocalTurn =
+      p.localTurn !== undefined &&
+      p.localTurn !== null &&
+      p.localTurn !== '' &&
+      Number.isFinite(Number(p.localTurn));
+    if (this.engineTurnId(p) !== undefined || hasLocalTurn) {
+      return this.currentTurn(p);
+    }
+    return this.latestOpenTurn();
+  }
+
   compactCardIdFor(): string {
     return (
       this.compaction.activeCard?.cardId ??
@@ -415,7 +429,7 @@ export class KapEventStream {
         this.handleCompactionAborted(e.kind, e.fromReset);
         return;
       case 'error':
-        this.handleErrorEvent(e.raw, turnId);
+        this.handleErrorEvent(e.raw, this.errorTurnId(decoded.rawPayload));
         return;
       default:
         return;
@@ -491,6 +505,7 @@ export class KapEventStream {
         this.host.getBgTurns().length === 0 &&
         this.host.getCompactTurn() === undefined;
       if (matched || orphaned) {
+        if (e.quotaExhausted) active.quotaExhausted = true;
         active.resolve(e.reason);
         return;
       }
@@ -514,6 +529,7 @@ export class KapEventStream {
           showStats: true,
           usage: this.finishTurnUsage(local),
           ...(e.durationMs === undefined ? {} : { durationMs: e.durationMs }),
+          ...(e.quotaExhausted ? { quotaExhausted: true } : {}),
           backgroundPending: this.subagentEvents.hasPendingBackground(),
           emitIdle: false,
         });
@@ -542,6 +558,7 @@ export class KapEventStream {
         showStats: true,
         usage: this.finishTurnUsage(local),
         ...(e.durationMs === undefined ? {} : { durationMs: e.durationMs }),
+        ...(e.quotaExhausted ? { quotaExhausted: true } : {}),
         backgroundPending: this.subagentEvents.hasPendingBackground(),
       });
       // handled 的 turn.ended 不一定在 decoded.result 里：自发回合必须显式走 pipeline 收口，
@@ -780,7 +797,7 @@ export class KapEventStream {
     }
   }
 
-  private handleErrorEvent(p: Json, turnId: number): void {
+  private handleErrorEvent(p: Json, turnId: number | undefined): void {
     this.kernel.applyIntent(decodeKapErrorFrame(p, turnId, L('未知错误', 'Unknown error')));
   }
 

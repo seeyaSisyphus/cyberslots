@@ -1041,3 +1041,281 @@ describe('KapTranscriptIngress turns.failed / resync / 纯函数', () => {
     expect(h.events.some((e) => e.type === 'agent.status.updated')).toBe(true);
   });
 });
+
+describe('KapTranscriptIngress error ordering and notice deduplication', () => {
+  it('failed turn.ended emits error before turn.ended, deduplicates trailing notice, and clears dedup on next turn', () => {
+    const h = makeHarness();
+    const quotaError = {
+      code: 'provider.api_error',
+      name: 'APIProviderQuotaExhaustedError',
+      status_code: 429,
+      retryable: false,
+      message: "You've reached your monthly usage limit.",
+    };
+
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_3', 3)));
+    h.ingress.onConversationFrame(
+      turnFrame(
+        'turn.ended',
+        convHeader('t_3', 3, {
+          status: 'ended',
+          outcome: 'failed',
+          error: quotaError,
+        }),
+      ),
+    );
+
+    const errIdx = h.events.findIndex((e) => e.type === 'error');
+    const endedIdx = h.events.findIndex((e) => e.type === 'turn.ended');
+    expect(errIdx).toBeGreaterThan(-1);
+    expect(endedIdx).toBeGreaterThan(errIdx);
+    expect(h.events[errIdx]?.payload).toMatchObject({
+      turnId: 3,
+      localTurn: 1,
+      code: 'provider.api_error',
+      status: 429,
+      source: 'provider',
+      quotaExhausted: true,
+      retryable: false,
+      message: "You've reached your monthly usage limit.",
+    });
+    expect(h.events[endedIdx]?.payload).toMatchObject({
+      turnId: 3,
+      reason: 'failed',
+      quotaExhausted: true,
+    });
+
+    // Trailing upstream notice(level='error') for the same error must not emit a duplicate error event.
+    h.ingress.onConversationFrame({
+      type: 'notice',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: NOW,
+      level: 'error',
+      code: 'provider.api_error',
+      title: "You've reached your monthly usage limit.",
+      detail: JSON.stringify({
+        name: 'APIProviderQuotaExhaustedError',
+        retryable: false,
+        details: { statusCode: 429 },
+      }),
+    });
+    expect(h.events.filter((e) => e.type === 'error')).toHaveLength(1);
+
+    // Next turn failing with the same 429 error in the same live session must surface again.
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_4', 4)));
+    h.ingress.onConversationFrame(
+      turnFrame(
+        'turn.ended',
+        convHeader('t_4', 4, {
+          status: 'ended',
+          outcome: 'failed',
+          error: quotaError,
+        }),
+      ),
+    );
+    expect(h.events.filter((e) => e.type === 'error')).toHaveLength(2);
+    const secondErrIdx = h.events.map((e) => e.type).lastIndexOf('error');
+    const secondEndedIdx = h.events.map((e) => e.type).lastIndexOf('turn.ended');
+    expect(secondEndedIdx).toBeGreaterThan(secondErrIdx);
+  });
+
+  it('standalone notice(level=error) extracts upstream detail metadata and uses clean title', () => {
+    const h = makeHarness();
+    h.ingress.onConversationFrame({
+      type: 'notice',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: NOW,
+      level: 'error',
+      code: 'provider.api_error',
+      title: "You've reached your monthly usage limit.",
+      detail: JSON.stringify({
+        name: 'APIProviderQuotaExhaustedError',
+        retryable: false,
+        details: { statusCode: 429 },
+      }),
+    });
+
+    const errors = h.events.filter((e) => e.type === 'error');
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.payload).toMatchObject({
+      code: 'provider.api_error',
+      source: 'provider',
+      quotaExhausted: true,
+      retryable: false,
+      status: 429,
+      message: "You've reached your monthly usage limit.",
+    });
+  });
+
+  it('skeleton 或缺失 turn.started 的实时失败回合仍先发 error 再发带 quotaExhausted 的 turn.ended；历史冷回合不补发 error', () => {
+    // 1. user skeleton（尚未出助手正文即失败）
+    const hSkel = makeHarness({ attachedAt: 1_000 });
+    hSkel.ingress.onConversationFrame(
+      turnsFrame('main', [
+        convTurn('t_skel', 1, {
+          status: 'running',
+          started_at: NOW,
+          items: [userItem('u-skel', 'opener', ['prompt-skel'])],
+        }),
+      ]),
+    );
+    expect(hSkel.eventTypes()).toEqual([]);
+
+    hSkel.ingress.onConversationFrame(
+      turnFrame(
+        'turn.ended',
+        convHeader('t_skel', 1, {
+          status: 'ended',
+          outcome: 'failed',
+          started_at: NOW,
+          ended_at: NOW,
+          error: {
+            code: 'provider.api_error',
+            name: 'APIProviderQuotaExhaustedError',
+            status_code: 429,
+            retryable: false,
+            message: "You've reached your monthly usage limit.",
+          },
+        }),
+      ),
+    );
+    const skelErrIdx = hSkel.events.findIndex((e) => e.type === 'error');
+    const skelEndedIdx = hSkel.events.findIndex((e) => e.type === 'turn.ended');
+    expect(skelErrIdx).toBeGreaterThan(-1);
+    expect(skelEndedIdx).toBeGreaterThan(skelErrIdx);
+    expect(hSkel.events[skelEndedIdx]?.payload).toMatchObject({
+      turnId: 1,
+      quotaExhausted: true,
+      reason: 'failed',
+    });
+
+    // 2. turn.started 丢帧，仅收到 post-attach turn.ended(failed)
+    const hDrop = makeHarness({ attachedAt: 1_000 });
+    hDrop.ingress.onConversationFrame(
+      turnFrame(
+        'turn.ended',
+        convHeader('t_drop', 2, {
+          status: 'ended',
+          outcome: 'failed',
+          started_at: NOW,
+          ended_at: NOW,
+          error: {
+            code: 'provider.api_error',
+            name: 'APIProviderQuotaExhaustedError',
+            status_code: 429,
+            retryable: false,
+            message: 'Missing started turn quota error',
+          },
+        }),
+      ),
+    );
+    expect(hDrop.eventTypes()).toEqual(['error', 'turn.ended']);
+    expect(hDrop.events[1]?.payload).toMatchObject({ quotaExhausted: true });
+
+    // 3. 历史冷启动已终态 failed 回合（started_at < attachedAt 且 ended_at < attachedAt）不回放 error/turn.ended
+    const hCold = makeHarness({ attachedAt: 10_000 });
+    hCold.ingress.onConversationFrame(
+      turnsFrame('main', [
+        convTurn('t_hist', 0, {
+          status: 'ended',
+          outcome: 'failed',
+          started_at: '1970-01-01T00:00:01.000Z',
+          ended_at: '1970-01-01T00:00:05.000Z',
+          error: { code: 'provider.api_error', message: 'old error' },
+          items: [userItem('u-old', 'opener', ['p-old'])],
+        }),
+      ]),
+    );
+    expect(hCold.eventTypes()).toEqual(['prompt.completed']);
+
+    // 4. 跨 attach 窗口失败回合（started_at < attachedAt 但 ended_at >= attachedAt）须透出 error 与 turn.ended
+    const hCrossAttach = makeHarness({ attachedAt: 10_000 });
+    hCrossAttach.ingress.onConversationFrame(
+      turnsFrame('main', [
+        convTurn('t_cross', 1, {
+          status: 'ended',
+          outcome: 'failed',
+          started_at: '1970-01-01T00:00:05.000Z',
+          ended_at: '1970-01-01T00:00:12.000Z',
+          error: {
+            code: 'provider.api_error',
+            name: 'APIProviderQuotaExhaustedError',
+            status_code: 429,
+            retryable: false,
+            message: 'Cross-attach quota exhausted',
+          },
+          items: [userItem('u-cross', 'opener', ['p-cross'])],
+        }),
+      ]),
+    );
+    expect(hCrossAttach.eventTypes()).toEqual(['error', 'turn.ended', 'prompt.completed']);
+    expect(hCrossAttach.events[0]?.payload).toMatchObject({
+      quotaExhausted: true,
+      status: 429,
+      message: 'Cross-attach quota exhausted',
+    });
+    expect(hCrossAttach.events[1]?.payload).toMatchObject({
+      reason: 'failed',
+      quotaExhausted: true,
+    });
+  });
+
+  it('先 notice 后 turn.ended 去重、未知 JSON detail 保持干净 title，且孤儿 startedTurns 不锁死下轮错误', () => {
+    const h = makeHarness();
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_1', 1)));
+    h.ingress.onConversationFrame({
+      type: 'notice',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: NOW,
+      level: 'error',
+      code: 'provider.api_error',
+      title: 'Quota exhausted clean title',
+      detail: '{"extra":"opaque"}',
+    });
+    expect(h.events.find((e) => e.type === 'error')?.payload).toMatchObject({
+      message: 'Quota exhausted clean title',
+    });
+
+    // 同回合随后随 turn.ended 到达也应命中去重
+    h.ingress.onConversationFrame(
+      turnFrame(
+        'turn.ended',
+        convHeader('t_1', 1, {
+          status: 'ended',
+          outcome: 'failed',
+          error: { code: 'provider.api_error', message: 'Quota exhausted clean title' },
+        }),
+      ),
+    );
+    expect(h.events.filter((e) => e.type === 'error')).toHaveLength(1);
+
+    // 即使存在未正常收尾的孤儿 startedTurns（t_orphan），且期间写过同名 error，后续新回合 t_next 仍清零去重缓存并透出错误
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_orphan', 2)));
+    h.ingress.onConversationFrame({
+      type: 'notice',
+      session_id: 'sess-1',
+      agent_id: 'main',
+      event_created_at: NOW,
+      level: 'error',
+      code: 'provider.api_error',
+      title: 'Quota exhausted clean title',
+    });
+    expect(h.events.filter((e) => e.type === 'error')).toHaveLength(2);
+
+    h.ingress.onConversationFrame(turnFrame('turn.started', convHeader('t_next', 3)));
+    h.ingress.onConversationFrame(
+      turnFrame(
+        'turn.ended',
+        convHeader('t_next', 3, {
+          status: 'ended',
+          outcome: 'failed',
+          error: { code: 'provider.api_error', message: 'Quota exhausted clean title' },
+        }),
+      ),
+    );
+    expect(h.events.filter((e) => e.type === 'error')).toHaveLength(3);
+  });
+});

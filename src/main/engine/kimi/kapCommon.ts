@@ -108,9 +108,18 @@ export const KAP_ERROR_META: Readonly<Record<string, { source: KapNoticeSource; 
   'context.overflow': { source: 'provider', transient: true },
 };
 
-/** notice/error 归一：显式字段优先，其次整码表，最后安全默认（绝不猜）。 */
+/** notice 标题与详情拼接口径：两者均非空且不等时以冒号拼接。 */
+export function formatKapNoticeMessage(title: string | undefined, detail: string | undefined): string {
+  return detail && title && detail !== title ? `${title}: ${detail}` : title || detail || '';
+}
+
+/** kimi-code 协议层在月度/周期额度耗尽时仍用 `provider.api_error`，以精确类名区分。 */
+export const KAP_QUOTA_EXHAUSTED_ERROR_NAME = 'APIProviderQuotaExhaustedError';
+
+/** notice/error 归一：显式字段优先，其次整码表（及精确协议类名），最后安全默认（绝不猜）。 */
 export function mapKapNotice(event: {
   code?: string;
+  name?: string;
   source?: string;
   retryable?: boolean;
   quotaExhausted?: boolean;
@@ -120,10 +129,14 @@ export function mapKapNotice(event: {
     event.source === 'provider' || event.source === 'engine' || event.source === 'client'
       ? event.source
       : (meta?.source ?? 'engine');
+  const quotaExhausted =
+    event.quotaExhausted === undefined
+      ? (meta?.quota === true || event.name === KAP_QUOTA_EXHAUSTED_ERROR_NAME)
+      : event.quotaExhausted === true;
   return {
     source,
     transient: event.retryable === true || (event.retryable === undefined && meta?.transient === true),
-    quotaExhausted: event.quotaExhausted === undefined ? meta?.quota === true : event.quotaExhausted === true,
+    quotaExhausted,
   };
 }
 

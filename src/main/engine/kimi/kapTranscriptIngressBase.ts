@@ -12,7 +12,11 @@
 import type { GoalInfo } from '@shared/types';
 import { RetryKernelController, type CanonicalFrame } from '../ir';
 
-import type { KapAuditSummary } from './kapCommon';
+import {
+  formatKapNoticeMessage,
+  mapKapNotice,
+  type KapAuditSummary,
+} from './kapCommon';
 import {
   BUFFER_MAX_BYTES,
   BUFFER_MAX_ENTRIES,
@@ -193,7 +197,12 @@ export abstract class KapTranscriptIngressBase {
     status: string,
     source: 'prompt' | 'turn',
   ): void;
-  protected abstract emitTurnError(agentId: string, wireTurnId: string, turn: ConversationTurnHeader): void;
+  protected abstract emitTurnError(
+    agentId: string,
+    wireTurnId: string,
+    turn: ConversationTurnHeader,
+    localTurn?: number,
+  ): void;
   protected abstract emitSubagentTerminal(
     agentId: string,
     taskId: string,
@@ -505,12 +514,11 @@ export abstract class KapTranscriptIngressBase {
       this.emit('compaction.blocked', {});
       return;
     }
-    const message =
-      frame.detail && frame.title && frame.detail !== frame.title
-        ? `${frame.title}: ${frame.detail}`
-        : frame.title || frame.detail || '';
+    const message = formatKapNoticeMessage(frame.title, frame.detail);
     this.handleNotice(agentId, frame.level, message, {
       ...(frame.code === undefined ? {} : { code: frame.code }),
+      ...(frame.title ? { title: frame.title } : {}),
+      ...(frame.detail ? { detail: frame.detail } : {}),
     });
   }
 
@@ -567,6 +575,7 @@ export abstract class KapTranscriptIngressBase {
     const startedAt = isoMs(stored.header.started_at);
     const endedAt = isoMs(stored.header.ended_at);
     if (stored.header.status === 'ended') {
+      const alreadyEnded = proj.endedTurns.has(turnId);
       proj.endedTurns.add(turnId);
       runSeedTurnItemsSilent(proj, stored);
       // 本会话期间刚结束的短子代理：WS 订阅首帧即 ended 时仍须补记 token 用量。
@@ -576,6 +585,28 @@ export abstract class KapTranscriptIngressBase {
           (startedAt !== undefined && startedAt >= this.deps.attachedAt()));
       if (liveChildAfterAttach) this.projectTurnSteps(agentId, proj, stored);
       else runSeedTurnStepsSilent(proj, stored);
+      const hasFailure = Boolean(
+        stored.header.error || stored.header.end_reason === 'filtered' || stored.header.end_reason === 'blocked',
+      );
+      const postAttachLive =
+        endedAt !== undefined
+          ? endedAt >= this.deps.attachedAt()
+          : startedAt !== undefined && startedAt >= this.deps.attachedAt();
+      if (agentId === MAIN_AGENT_ID && !alreadyEnded && hasFailure && postAttachLive) {
+        const localTurn = this.deps.bindTranscriptTurn(
+          agentId,
+          turnId,
+          stored.openerPromptIds[0],
+          stored.header.ordinal,
+        );
+        this.emitMainTurnTerminal(
+          agentId,
+          turnId,
+          stored.header,
+          localTurn,
+          mapTurnOutcomeToReason(stored.header.outcome),
+        );
+      }
       for (const pid of collectTurnPromptIds(stored)) {
         this.emitPromptTerminal(agentId, pid, mapTurnOutcomeToReason(stored.header.outcome), 'turn');
       }
@@ -650,6 +681,44 @@ export abstract class KapTranscriptIngressBase {
     this.ensureStarted(agentId, wireTurnId, promptId, 'user');
   }
 
+  private emitMainTurnTerminal(
+    agentId: string,
+    wireTurnId: string,
+    header: ConversationTurnHeader,
+    localTurn: number,
+    reason: string,
+  ): void {
+    const endedAtMs = isoMs(header.ended_at);
+    const startedAtMs = isoMs(header.started_at);
+    const durationMs =
+      numOf(header.duration_ms) ??
+      (endedAtMs !== undefined && startedAtMs !== undefined
+        ? Math.max(0, endedAtMs - startedAtMs)
+        : undefined);
+    // 先于 turn.ended 发 error：turn.ended 会同步退休 turnId 并触发 retry/XAgent 结算，
+    // 若后发则同回合 error 会被 TurnOrdering 按 retired-turn 静默丢弃且结算端拿不到报错。
+    if (header.error || header.end_reason === 'filtered' || header.end_reason === 'blocked') {
+      this.emitTurnError(agentId, wireTurnId, header, localTurn);
+    }
+    const quotaExhausted = Boolean(
+      header.error &&
+        mapKapNotice({
+          ...(header.error.code ? { code: header.error.code } : {}),
+          ...(header.error.name ? { name: header.error.name } : {}),
+          ...(header.error.retryable === undefined ? {} : { retryable: header.error.retryable }),
+        }).quotaExhausted,
+    );
+    this.emit('turn.ended', {
+      agentId,
+      turnId: this.ordinal(agentId, wireTurnId),
+      localTurn,
+      reason,
+      ...(durationMs === undefined ? {} : { durationMs }),
+      ...(header.error?.message === undefined ? {} : { error: header.error.message }),
+      ...(quotaExhausted ? { quotaExhausted: true } : {}),
+    });
+  }
+
   protected endTurnStored(agentId: string, stored: KapStoredTurn): void {
     const header = stored.header;
     const wireTurnId = header.turn_id;
@@ -663,25 +732,22 @@ export abstract class KapTranscriptIngressBase {
       if (reason === 'completed') this.recoverRetries(agentId, wireTurnId);
       else if (reason === 'cancelled') this.cancelRetries(agentId, wireTurnId);
       else this.exhaustRetries(agentId, wireTurnId);
-      if (started) {
-        const endedAtMs = isoMs(header.ended_at);
-        const startedAtMs = isoMs(header.started_at);
-        const durationMs =
-          numOf(header.duration_ms) ??
-          (endedAtMs !== undefined && startedAtMs !== undefined
-            ? Math.max(0, endedAtMs - startedAtMs)
-            : undefined);
-        this.emit('turn.ended', {
-          agentId,
-          turnId: this.ordinal(agentId, wireTurnId),
-          localTurn: started.localTurn,
-          reason,
-          ...(durationMs === undefined ? {} : { durationMs }),
-          ...(header.error?.message === undefined ? {} : { error: header.error.message }),
-        });
-        if (header.error || header.end_reason === 'filtered' || header.end_reason === 'blocked') {
-          this.emitTurnError(agentId, wireTurnId, header);
-        }
+      const hasFailure = Boolean(header.error || header.end_reason === 'filtered' || header.end_reason === 'blocked');
+      const startedAtMs = isoMs(header.started_at);
+      const endedAtMs = isoMs(header.ended_at);
+      const isLiveUnstarted =
+        !started &&
+        (skeleton?.originKind === 'user' ||
+          (hasFailure &&
+            (skeleton
+              ? endedAtMs === undefined || endedAtMs >= this.deps.attachedAt()
+              : startedAtMs === undefined || startedAtMs >= this.deps.attachedAt())));
+      if (started || isLiveUnstarted) {
+        const localTurn =
+          started?.localTurn ??
+          skeleton?.localTurn ??
+          this.deps.bindTranscriptTurn(agentId, wireTurnId, stored.openerPromptIds[0], header.ordinal);
+        this.emitMainTurnTerminal(agentId, wireTurnId, header, localTurn, reason);
       }
       for (const pid of collectTurnPromptIds(stored)) {
         this.emitPromptTerminal(agentId, pid, reason, 'turn');
@@ -719,6 +785,11 @@ export abstract class KapTranscriptIngressBase {
     const localTurn = skeleton
       ? skeleton.localTurn
       : this.deps.bindTranscriptTurn(agentId, wireTurnId, resolvedPromptId, turnOrdinal);
+    if (agentId === MAIN_AGENT_ID) {
+      // Clear per-turn error dedup cache when a new live main turn enters startedTurns;
+      // same-turn duplicates remain guarded by proj.turnErrors.
+      proj.recentErrors.clear();
+    }
     proj.startedTurns.set(wireTurnId, {
       localTurn,
       promptId: resolvedPromptId ?? skeleton?.promptId,

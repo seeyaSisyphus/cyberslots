@@ -23,6 +23,7 @@ import {
   decodeKapSubagentSpawnFrame,
   decodeKapSubagentTerminalFrame,
   decodeKapToolProgressFrame,
+  parseKapErrorNoticeDetail,
   decodeKapToolResultFrame,
   decodeKapToolStartedFrame,
   decodeKimiWireEnvelope,
@@ -162,6 +163,170 @@ describe('kimiWireDecoder (pure wire -> CanonicalFrame)', () => {
     const err = decodeKapErrorFrame({ code: 'rate_limit', message: 'slow down', retryable: true }, 1, 'Unknown');
     expect(err).toMatchObject({ kind: 'error', transient: true, message: 'slow down' });
     expect(validateCanonicalFrame(err)).toEqual({ ok: true });
+
+    const quotaErr = decodeKapErrorFrame(
+      {
+        code: 'provider.api_error',
+        name: 'APIProviderQuotaExhaustedError',
+        status_code: 429,
+        retryable: false,
+        message: "You've reached your monthly usage limit.",
+      },
+      1,
+      'Unknown',
+    );
+    expect(quotaErr).toMatchObject({
+      kind: 'error',
+      source: 'provider',
+      transient: false,
+      quotaExhausted: true,
+      status: 429,
+      message: "You've reached your monthly usage limit.",
+    });
+    expect(validateCanonicalFrame(quotaErr)).toEqual({ ok: true });
+
+    const invalidStatusErr = decodeKapErrorFrame(
+      { code: 'provider.api_error', status_code: 0, message: 'zero status' },
+      1,
+      'Unknown',
+    );
+    expect(invalidStatusErr.kind === 'error' ? invalidStatusErr.status : 'bad').toBeUndefined();
+
+    expect(
+      parseKapErrorNoticeDetail(
+        JSON.stringify({
+          name: 'APIProviderQuotaExhaustedError',
+          retryable: false,
+          details: { statusCode: 429 },
+        }),
+      ),
+    ).toEqual({
+      name: 'APIProviderQuotaExhaustedError',
+      retryable: false,
+      status: 429,
+    });
+    expect(parseKapErrorNoticeDetail('{"status_code":503}')).toEqual({
+      name: undefined,
+      retryable: undefined,
+      status: 503,
+    });
+    expect(parseKapErrorNoticeDetail('{"status_code":0}')).toBeUndefined();
+    expect(parseKapErrorNoticeDetail('plain detail')).toBeUndefined();
+    expect(parseKapErrorNoticeDetail('{broken')).toBeUndefined();
+    expect(parseKapErrorNoticeDetail('{}')).toBeUndefined();
+
+    const envEnded = decodeKimiWireEnvelope({
+      type: 'turn.ended',
+      turn: {
+        ordinal: 3,
+        outcome: 'failed',
+        error: {
+          code: 'provider.api_error',
+          name: 'APIProviderQuotaExhaustedError',
+          status_code: 429,
+          retryable: false,
+          message: "You've reached your monthly usage limit.",
+        },
+      },
+    });
+    expect(envEnded).toHaveLength(2);
+    expect(envEnded[0]).toMatchObject({
+      kind: 'error',
+      turnId: 3,
+      quotaExhausted: true,
+      status: 429,
+    });
+    expect(envEnded[1]).toMatchObject({
+      kind: 'turn.ended',
+      turnId: 3,
+      stopReason: 'error',
+      quotaExhausted: true,
+    });
+
+    const envNotice = decodeKimiWireEnvelope({
+      type: 'notice',
+      level: 'error',
+      code: 'provider.api_error',
+      title: "You've reached your monthly usage limit.",
+      detail: JSON.stringify({
+        name: 'APIProviderQuotaExhaustedError',
+        retryable: false,
+        details: { statusCode: 429 },
+      }),
+    });
+    expect(envNotice[0]).toMatchObject({
+      kind: 'error',
+      source: 'provider',
+      quotaExhausted: true,
+      status: 429,
+      transient: false,
+      message: "You've reached your monthly usage limit.",
+    });
+
+    const envUnknownJsonNotice = decodeKimiWireEnvelope({
+      type: 'notice',
+      level: 'error',
+      code: 'provider.api_error',
+      title: 'Clean Notice Title',
+      detail: '{"extra":true}',
+    });
+    expect(envUnknownJsonNotice[0]).toMatchObject({
+      kind: 'error',
+      message: 'Clean Notice Title',
+    });
+
+    const envPlainDetailNotice = decodeKimiWireEnvelope({
+      type: 'notice',
+      level: 'error',
+      code: 'provider.connection_error',
+      title: 'Socket Closed',
+      detail: 'EOF on stream',
+    });
+    expect(envPlainDetailNotice[0]).toMatchObject({
+      kind: 'error',
+      source: 'provider',
+      transient: true,
+      message: 'Socket Closed: EOF on stream',
+    });
+
+    const envTopLevelOverrideNotice = decodeKimiWireEnvelope({
+      type: 'notice',
+      level: 'error',
+      code: 'provider.api_error',
+      name: 'APIProviderError',
+      source: 'engine',
+      retryable: true,
+      quotaExhausted: false,
+      status_code: 503,
+      title: 'Top level wins',
+      detail: JSON.stringify({
+        name: 'APIProviderQuotaExhaustedError',
+        retryable: false,
+        details: { statusCode: 429 },
+      }),
+    });
+    expect(envTopLevelOverrideNotice[0]).toMatchObject({
+      kind: 'error',
+      source: 'engine',
+      transient: true,
+      quotaExhausted: false,
+      status: 503,
+      message: 'Top level wins',
+    });
+
+    const envCodeFallbackNotice = decodeKimiWireEnvelope({
+      type: 'notice',
+      level: 'error',
+      code: 'provider.timeout',
+      detail: '{"name":"TimeoutError"}',
+    });
+    expect(envCodeFallbackNotice[0]).toMatchObject({
+      kind: 'error',
+      code: 'provider.timeout',
+      source: 'provider',
+      transient: true,
+      message: 'provider.timeout',
+    });
   });
 
   it('decodes subagent spawn/model/progress/terminal/cancel frames with valid IR modes', () => {
