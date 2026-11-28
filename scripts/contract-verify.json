@@ -3638,6 +3638,17 @@
         "mobile/src/pages/session/SessionOverlays.tsx",
         "mobile/src/components/EnginePicker.tsx"
       ]
+    },
+    "713": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/AntigravityAccountsCard.test.tsx",
+        "mobile/src/components/settings/AntigravityAccounts.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/AntigravityAccountsCard.tsx",
+        "mobile/src/components/settings/AntigravityAccounts.tsx"
+      ]
     }
   }
 }

@@ -743,4 +743,101 @@ describe('AntigravityAccounts · 手机账号与登录', () => {
     expect(row.textContent).toContain('额度接口超时');
     expect(row.querySelector('[data-account-stale]')?.textContent).toBe('参考 · 3h');
   });
+
+  it('最后一个槽位点击退出登录或移除槽位弹出原地确认框超出视窗时自动滚动定位', async () => {
+    useI18nStore.setState({ locale: 'zh' });
+    const fleetPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 'm1@example.com' },
+        { slot: 2, isolated: true, configured: true, status: 'auth-required', email: 'm2@example.com' },
+        { slot: 3, isolated: true, configured: true, status: 'ready', email: 'm3@example.com' },
+      ],
+    };
+    callMock.mockResolvedValue(fleetPool);
+    const scrollIntoViewSpy = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => undefined);
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    await act(async () => {
+      root.render(<AntigravityAccounts />);
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    });
+
+    const outerScroller = document.createElement('div');
+    const scrollToSpy = vi.fn();
+    outerScroller.scrollTo = scrollToSpy;
+    Object.defineProperty(outerScroller, 'scrollHeight', { value: 1200, configurable: true });
+    Object.defineProperty(outerScroller, 'clientHeight', { value: 600, configurable: true });
+    outerScroller.scrollTop = 300;
+    vi.spyOn(outerScroller, 'getBoundingClientRect').mockReturnValue({
+      top: 0, bottom: 600, left: 0, right: 400, width: 400, height: 600, x: 0, y: 0, toJSON: () => ({}),
+    });
+    const origGetComputedStyle = window.getComputedStyle;
+    const computedStyleSpy = vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+      if (el === outerScroller) return { overflowY: 'auto' } as CSSStyleDeclaration;
+      return origGetComputedStyle(el, pseudo);
+    });
+    container.parentElement?.insertBefore(outerScroller, container);
+    outerScroller.appendChild(container);
+
+    try {
+      // 1) 最后一个槽位（#3）点击更多 -> 退出登录：确认框落在视窗底边外时自动滚动进视野
+      const lastMoreBtn = [...container.querySelectorAll<HTMLButtonElement>('button[aria-label="账号更多操作"]')].at(-1)!;
+      await act(async () => {
+        lastMoreBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await Promise.resolve();
+      });
+      await click(document.body, '退出登录');
+      const logoutConfirm = container.querySelector<HTMLElement>('[data-antigravity-confirm="logout-3"]')!;
+      expect(logoutConfirm).toBeTruthy();
+      vi.spyOn(logoutConfirm, 'getBoundingClientRect').mockReturnValue({
+        top: 610, bottom: 730, left: 0, right: 400, width: 400, height: 120, x: 0, y: 610, toJSON: () => ({}),
+      });
+      await act(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 40));
+      });
+      expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth' }));
+
+      // 2) 确认框已在安全可视区内时（200..320），不触发多余滚动
+      scrollToSpy.mockClear();
+      const removeSlot2Btn = container.querySelector<HTMLButtonElement>('button[aria-label="移除槽位"]')!;
+      await act(async () => {
+        removeSlot2Btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await Promise.resolve();
+      });
+      const removeConfirm2 = container.querySelector<HTMLElement>('[data-antigravity-confirm="remove-2"]')!;
+      expect(removeConfirm2).toBeTruthy();
+      vi.spyOn(removeConfirm2, 'getBoundingClientRect').mockReturnValue({
+        top: 200, bottom: 320, left: 0, right: 400, width: 400, height: 120, x: 0, y: 200, toJSON: () => ({}),
+      });
+      await act(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 40));
+      });
+      expect(scrollToSpy).not.toHaveBeenCalled();
+
+      // 3) 最后一个槽位（#3）点击移除槽位且确认框超出视窗底边时同样自动滚动定位
+      await act(async () => {
+        lastMoreBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await Promise.resolve();
+      });
+      await click(document.body, '移除槽位');
+      const removeConfirm3 = container.querySelector<HTMLElement>('[data-antigravity-confirm="remove-3"]')!;
+      expect(removeConfirm3).toBeTruthy();
+      vi.spyOn(removeConfirm3, 'getBoundingClientRect').mockReturnValue({
+        top: 620, bottom: 740, left: 0, right: 400, width: 400, height: 120, x: 0, y: 620, toJSON: () => ({}),
+      });
+      await act(async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 40));
+      });
+      expect(scrollToSpy).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth' }));
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+    } finally {
+      computedStyleSpy.mockRestore();
+      scrollIntoViewSpy.mockRestore();
+    }
+  });
 });

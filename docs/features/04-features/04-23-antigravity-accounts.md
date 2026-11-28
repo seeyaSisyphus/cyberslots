@@ -149,3 +149,21 @@
 **待用户实测**：设置 → 引擎 → Antigravity：健康账号行只剩两行（`#N` + 完整邮箱 / 通道额度），全表不出现 `默认配置`、`独立配置目录`、`已登录`；长邮箱侧叠加角标后仍先截邮箱；未登录 / 受限 / 报错行仍保留语义状态行；有过期缓存的账号在额度行尾看到 `参考 · Xh`。
 
 **行为口诀**：**「实现细节不进账号行，已登录不占额度行；`#N` 恒摆最前、邮箱自截在后」**。
+
+## 2026-11-28：账号卡「退出登录 / 移除槽位」原地确认框自动滚入视窗
+
+**用户诉求**：「agy 设置 最后一个 slot 点击退出，弹出的确认框在视窗外，还以为没反应。应该也做自动滚动定位？」
+
+**判据：功能设计遗漏补齐（非纯代码 bug，同一类第二次出现）**。2026-11-26 落地的自动定位只规划了「数据驱动的行变化」两条路径 —— `antigravityAddedSlot` 命中新槽、登录成功把该槽滚回视野；漏了「行下方就地展开的增量面板」这一类：`退出登录` / `移除槽位` 的二次确认块是挂在账号行下方的内联 `mt-2` 块，槽位 > 6 时账号组本身是 `max-h-[420px] overflow-y-auto` 内层滚动容器，最后一个槽位一展开整块就长进裁剪区之外，行头位置纹丝不动 —— 与「登录面板长在列表行内」被判为遗漏的是同一根因：**就地展开的内容必须自己滚进视野**，不能指望用户先手动往下拖。
+
+**改法（双端同构）**
+
+- **桌面（`src/renderer/src/components/AntigravityAccountsCard.tsx`）** —— 抽出 `openConfirm(kind, slot)` 单入口：收起 `⋯` 菜单、`logoutSlot` / `removeSlot` 互斥置位，并递增 `confirmRevealReq`（键 `${kind}-${slot}`）的一次性 seq；两处确认块挂 `ref` 收集进 `confirmRefs` 并加 `data-antigravity-confirm` 锚点；`useEffect` 在 seq 前进时取元素，于 `requestAnimationFrame` 内走 `scheduleScrollIntoScrollableAncestors` → `scrollElementIntoScrollableAncestors` **逐层**滚入（内层账号组与外层设置页滚动容器两层联动，按已发生的位移逐层抵扣）。
+- **手机（`mobile/src/components/settings/AntigravityAccounts.tsx`）** —— 同构的 `openConfirm` + `confirmRevealReq` + `scheduleScrollMobileIntoView`（只滚最近一个可滚祖先，跳过 `overflow: hidden` 的页面壳）；`scrollMobileRowIntoView` 补 `< 1px` 位移跳过，避免无意义的 `scrollTo`。
+- **通用口径** —— 两端只改容器 `scrollTop` / `scrollTo`，**不调 `scrollIntoView()`**（会连锁滚动所有可滚祖先）；确认框已在安全可视区内时不得产生多余滚动；`rAF` 回调执行前先校验 `el.isConnected`（并集到契约 713）。
+
+**验证** —— 定向 `npx vitest run src/renderer/src/components/AntigravityAccountsCard.test.tsx mobile/src/components/settings/AntigravityAccounts.test.tsx` **2 文件 27 例全绿**（桌面 15 / 手机 12，新增锚点：最后一个槽位确认框落到底边外时内层滚到底 `{ top: 568, behavior: 'smooth' }`、已在安全区内不滚、内外两层同时超出时两层联动、`scrollIntoView` 全程未被调用）；关联回归 `SettingsView.keepAlive.test.tsx` + `SettingsPi.test.tsx` 2 文件 14 例全绿；`npm run typecheck` 四段 exit 0（含 `hooks-guard` / `check-reuse` / `ui-guard` / `agents-md check` / `contract-verify` 全链静态守卫），改动 4 文件 `oxlint` 0 警告 0 错误；按契约 417 **未跑全量**。
+
+**待用户实测** —— 设置 → 引擎 → Antigravity（≥ 6 槽让账号组出现内层滚动）：把页面滚到最后一个已登录槽贴住视窗底缘 → 点 `⋯` →「退出登录」（或「移除槽位」）。期望列表 / 页面自动平滑下滚，确认框与「取消 / 确认退出」按钮完整进入可视区；对已在视窗中部的槽位做同样动作时页面不乱跳。
+
+**行为口诀**：**「就地长出来的框，自己滚进视野 —— 只滚容器不惊动祖先，已经在看得见的地方就别乱动」**。

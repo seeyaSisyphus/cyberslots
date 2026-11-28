@@ -50,16 +50,30 @@ function scrollMobileRowIntoView(el: HTMLElement): void {
         const delta = (elRect.top + elRect.height / 2) - (parentRect.top + parentRect.height / 2);
         const maxTop = Math.max(0, parent.scrollHeight - parent.clientHeight);
         const nextTop = Math.max(0, Math.min(maxTop, parent.scrollTop + delta));
-        if (typeof parent.scrollTo === 'function') {
-          parent.scrollTo({ top: nextTop, behavior: 'smooth' });
-        } else {
-          parent.scrollTop = nextTop;
+        if (Math.abs(nextTop - parent.scrollTop) >= 1) {
+          if (typeof parent.scrollTo === 'function') {
+            parent.scrollTo({ top: nextTop, behavior: 'smooth' });
+          } else {
+            parent.scrollTop = nextTop;
+          }
         }
       }
       return;
     }
     parent = parent.parentElement;
   }
+}
+
+function scheduleScrollMobileIntoView(el: HTMLElement): (() => void) | undefined {
+  const run = (): void => {
+    if (el.isConnected) scrollMobileRowIntoView(el);
+  };
+  if (typeof window.requestAnimationFrame === 'function') {
+    const frame = window.requestAnimationFrame(run);
+    return () => window.cancelAnimationFrame(frame);
+  }
+  run();
+  return undefined;
 }
 
 const CHANNEL_DOT_CLASS: Record<AntigravityQuotaChannel, string> = {
@@ -445,18 +459,31 @@ export function AntigravityAccounts({
   const [revealReq, setRevealReq] = useState<{ slot: AntigravityAccountSlotId; seq: number }>();
   const [logoutSlot, setLogoutSlot] = useState<AntigravityAccountSlotId>();
   const [removeSlot, setRemoveSlot] = useState<AntigravityAccountSlotId>();
+  const [confirmRevealReq, setConfirmRevealReq] = useState<{
+    key: `${'logout' | 'remove'}-${AntigravityAccountSlotId}`;
+    seq: number;
+  }>();
   const [authDrafts, setAuthDrafts] = useState<AuthDrafts>({});
   const onPoolChangeRef = useRef(onPoolChange);
   onPoolChangeRef.current = onPoolChange;
   const rowRefs = useRef<Map<AntigravityAccountSlotId, HTMLDivElement>>(new Map());
+  const confirmRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const revealSeqRef = useRef(0);
   const handledRevealSeqRef = useRef(0);
+  const confirmRevealSeqRef = useRef(0);
+  const handledConfirmRevealSeqRef = useRef(0);
   const sawActiveLoginSlotsRef = useRef<Set<AntigravityAccountSlotId>>(new Set());
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const requestReveal = useCallback((slot: AntigravityAccountSlotId): void => {
     setHighlightedSlot(slot);
     setRevealReq({ slot, seq: ++revealSeqRef.current });
+  }, []);
+
+  const openConfirm = useCallback((kind: 'logout' | 'remove', slot: AntigravityAccountSlotId): void => {
+    setLogoutSlot(kind === 'logout' ? slot : undefined);
+    setRemoveSlot(kind === 'remove' ? slot : undefined);
+    setConfirmRevealReq({ key: `${kind}-${slot}`, seq: ++confirmRevealSeqRef.current });
   }, []);
 
   useEffect(() => {
@@ -584,13 +611,16 @@ export function AntigravityAccounts({
     const rowEl = rowRefs.current.get(revealReq.slot);
     if (!rowEl) return;
     handledRevealSeqRef.current = revealReq.seq;
-    if (typeof window.requestAnimationFrame === 'function') {
-      const frame = window.requestAnimationFrame(() => scrollMobileRowIntoView(rowEl));
-      return () => window.cancelAnimationFrame(frame);
-    }
-    scrollMobileRowIntoView(rowEl);
-    return undefined;
+    return scheduleScrollMobileIntoView(rowEl);
   }, [pool, revealReq]);
+
+  useEffect(() => {
+    if (!confirmRevealReq || confirmRevealReq.seq === handledConfirmRevealSeqRef.current) return;
+    const confirmEl = confirmRefs.current.get(confirmRevealReq.key);
+    if (!confirmEl) return;
+    handledConfirmRevealSeqRef.current = confirmRevealReq.seq;
+    return scheduleScrollMobileIntoView(confirmEl);
+  }, [confirmRevealReq]);
 
   useEffect(() => {
     if (highlightedSlot === undefined) return;
@@ -845,16 +875,10 @@ export function AntigravityAccounts({
                           disabled={busy !== undefined || account.status === 'unverified'}
                           triggerLabel={t('antigravityAccountActions')}
                           logoutLabel={t('antigravityLogout')}
-                          onLogout={() => {
-                            setRemoveSlot(undefined);
-                            setLogoutSlot(account.slot);
-                          }}
+                          onLogout={() => openConfirm('logout', account.slot)}
                           {...(showRemove ? {
                             removeLabel: t('antigravityRemoveSlot'),
-                            onRemove: () => {
-                              setLogoutSlot(undefined);
-                              setRemoveSlot(account.slot);
-                            },
+                            onRemove: () => openConfirm('remove', account.slot),
                           } : {})}
                         />
                       ) : (
@@ -876,8 +900,7 @@ export function AntigravityAccounts({
                               onClick={() => {
                                 haptic.impact('light');
                                 if (configured) {
-                                  setLogoutSlot(undefined);
-                                  setRemoveSlot(account.slot);
+                                  openConfirm('remove', account.slot);
                                 } else {
                                   void call(`remove-${account.slot}`, () => client.call('antigravity.accountRemove', { slot: account.slot }, 60_000));
                                 }
@@ -938,7 +961,15 @@ export function AntigravityAccounts({
                   </div>
                 )}
                 {multiAccount && logoutSlot === account.slot && (
-                <div className="mt-3 rounded-2xl border border-err/20 bg-err/[0.04] p-3.5">
+                <div
+                  ref={(el) => {
+                    const key = `logout-${account.slot}`;
+                    if (el) confirmRefs.current.set(key, el);
+                    else confirmRefs.current.delete(key);
+                  }}
+                  data-antigravity-confirm={`logout-${account.slot}`}
+                  className="mt-3 rounded-2xl border border-err/20 bg-err/[0.04] p-3.5"
+                >
                   <div className="flex items-center gap-1.5 text-[12px] font-semibold text-err">
                     <AlertTriangle size={13} className="shrink-0" />
                     <span>{t('antigravityLogoutConfirm')}</span>
@@ -973,7 +1004,15 @@ export function AntigravityAccounts({
                 </div>
               )}
               {multiAccount && removeSlot === account.slot && (
-                <div className="mt-3 rounded-2xl border border-err/20 bg-err/[0.04] p-3.5">
+                <div
+                  ref={(el) => {
+                    const key = `remove-${account.slot}`;
+                    if (el) confirmRefs.current.set(key, el);
+                    else confirmRefs.current.delete(key);
+                  }}
+                  data-antigravity-confirm={`remove-${account.slot}`}
+                  className="mt-3 rounded-2xl border border-err/20 bg-err/[0.04] p-3.5"
+                >
                   <div className="flex items-center gap-1.5 text-[12px] font-semibold text-err">
                     <AlertTriangle size={13} className="shrink-0" />
                     <span>{t('antigravityRemoveSlotConfirm')}</span>

@@ -762,6 +762,110 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
     expect(row.textContent).toContain('额度接口超时');
     expect(row.querySelector('[data-account-stale]')?.textContent).toBe('参考 · 4h');
   });
+
+  it('最后一个槽位点击退出登录或移除槽位弹出原地确认框超出视窗时自动滚动定位，已在可视区内不乱滚', async () => {
+    const scrollPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 1,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      accounts: [
+        { slot: 1, isolated: false, configured: true, status: 'ready', email: 's1@example.com' },
+        { slot: 2, isolated: true, configured: true, status: 'ready', email: 's2@example.com' },
+        { slot: 3, isolated: true, configured: false, status: 'auth-required' },
+        { slot: 4, isolated: true, configured: false, status: 'auth-required' },
+        { slot: 5, isolated: true, configured: false, status: 'auth-required' },
+        { slot: 6, isolated: true, configured: true, status: 'auth-required', email: 's6@example.com' },
+        { slot: 7, isolated: true, configured: true, status: 'ready', email: 's7@example.com' },
+      ],
+    };
+    mockApi({ antigravityAccountsGet: vi.fn(async () => scrollPool) });
+    const scrollIntoViewSpy = vi.spyOn(Element.prototype, 'scrollIntoView').mockImplementation(() => undefined);
+    const container = await mount();
+    await flush();
+
+    const scrollGroup = container.querySelector('[data-settings-group]') as HTMLElement;
+    const outerScroller = document.createElement('div');
+    const groupScrollTo = vi.fn();
+    const outerScrollTo = vi.fn();
+    scrollGroup.scrollTo = groupScrollTo;
+    outerScroller.scrollTo = outerScrollTo;
+    Object.defineProperty(scrollGroup, 'scrollHeight', { value: 988, configurable: true });
+    Object.defineProperty(scrollGroup, 'clientHeight', { value: 420, configurable: true });
+    scrollGroup.scrollTop = 480;
+    Object.defineProperty(outerScroller, 'scrollHeight', { value: 1200, configurable: true });
+    Object.defineProperty(outerScroller, 'clientHeight', { value: 600, configurable: true });
+    outerScroller.scrollTop = 0;
+
+    vi.spyOn(scrollGroup, 'getBoundingClientRect').mockReturnValue({
+      top: 100, bottom: 520, left: 0, right: 500, width: 500, height: 420, x: 0, y: 100, toJSON: () => ({}),
+    });
+    vi.spyOn(outerScroller, 'getBoundingClientRect').mockReturnValue({
+      top: 40, bottom: 640, left: 0, right: 800, width: 800, height: 600, x: 0, y: 40, toJSON: () => ({}),
+    });
+    const origGetComputedStyle = window.getComputedStyle;
+    vi.spyOn(window, 'getComputedStyle').mockImplementation((el, pseudo) => {
+      if (el === scrollGroup || el === outerScroller) return { overflowY: 'auto' } as CSSStyleDeclaration;
+      return origGetComputedStyle(el, pseudo);
+    });
+    container.parentElement?.insertBefore(outerScroller, container);
+    outerScroller.appendChild(container);
+
+    // 1) 最后一个槽位（#7）点更多 -> 退出登录：确认框落在列表底边外（520..600），列表容器自动滚到底以显露确认框
+    const moreBtns = [...container.querySelectorAll<HTMLButtonElement>('button[aria-label="账号更多操作"]')];
+    const lastMoreBtn = moreBtns.at(-1)!;
+    await act(async () => {
+      lastMoreBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    await click(document.body, '退出登录');
+
+    const logoutConfirm = container.querySelector<HTMLElement>('[data-antigravity-confirm="logout-7"]')!;
+    expect(logoutConfirm).toBeTruthy();
+    vi.spyOn(logoutConfirm, 'getBoundingClientRect').mockReturnValue({
+      top: 520, bottom: 600, left: 0, right: 500, width: 500, height: 80, x: 0, y: 520, toJSON: () => ({}),
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 40));
+    });
+    expect(groupScrollTo).toHaveBeenCalledWith({ top: 568, behavior: 'smooth' });
+    expect(outerScrollTo).not.toHaveBeenCalled();
+
+    // 2) 若确认框已在容器安全可视区内（200..280），再次触发移除确认时不得多余滚动
+    groupScrollTo.mockClear();
+    const removeSlot6Btn = [...container.querySelectorAll<HTMLButtonElement>('button[aria-label="移除槽位"]')].at(-1)!;
+    await act(async () => {
+      removeSlot6Btn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    const removeConfirm6 = container.querySelector<HTMLElement>('[data-antigravity-confirm="remove-6"]')!;
+    expect(removeConfirm6).toBeTruthy();
+    vi.spyOn(removeConfirm6, 'getBoundingClientRect').mockReturnValue({
+      top: 200, bottom: 280, left: 0, right: 500, width: 500, height: 80, x: 0, y: 200, toJSON: () => ({}),
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 40));
+    });
+    expect(groupScrollTo).not.toHaveBeenCalled();
+    expect(outerScrollTo).not.toHaveBeenCalled();
+
+    // 3) 通过更多菜单触发最后一个槽位（#7）移除确认且同时超出内层与外层视口时，两层容器联动抵扣滚动
+    await act(async () => {
+      lastMoreBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+    await click(document.body, '移除槽位');
+    const removeConfirm7 = container.querySelector<HTMLElement>('[data-antigravity-confirm="remove-7"]')!;
+    expect(removeConfirm7).toBeTruthy();
+    vi.spyOn(removeConfirm7, 'getBoundingClientRect').mockReturnValue({
+      top: 660, bottom: 740, left: 0, right: 500, width: 500, height: 80, x: 0, y: 660, toJSON: () => ({}),
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 40));
+    });
+    expect(groupScrollTo).toHaveBeenCalledWith({ top: 568, behavior: 'smooth' });
+    expect(outerScrollTo).toHaveBeenCalledWith(expect.objectContaining({ behavior: 'smooth' }));
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe('AntigravityConfigCard · 自动切号开关按平台能力显隐', () => {
