@@ -5,6 +5,7 @@ import type { SessionChangeEntry, SessionRevertResult, UndoPreview, UndoSkipReas
 import type { RaceBuilderChangeSummary, RaceBuilderRevertResult } from '@shared/race';
 
 import { log } from '../log/logger';
+import { pathKeyOf } from '../util/pathFlavor';
 import { isBinaryish, normRel, safeRead, sameBlobHash, semanticCounts } from './changeTrackerSemantic';
 import {
   lastTurnStat,
@@ -110,6 +111,7 @@ export async function runRevert(
   root: string,
   path?: string,
   force = false,
+  excludePaths?: ReadonlySet<string>,
 ): Promise<SessionRevertResult> {
   await host.awaitRebind(sessionId);
   host.clearDiffCaches();
@@ -119,7 +121,12 @@ export async function runRevert(
   const result: SessionRevertResult = { reverted: [], conflicts: [] };
   const blocked: NonNullable<SessionRevertResult['blocked']> = {};
   if (!s.baselineHash) return result;
-  const targets = (path ? [path] : [...s.touched.keys()]).map((p) => host.canonicalAbs(root, p));
+  const excludeKeys = excludePaths && excludePaths.size > 0
+    ? new Set([...excludePaths].map((p) => pathKeyOf(p)))
+    : null;
+  const targets = (path ? [path] : [...s.touched.keys()])
+    .map((p) => host.canonicalAbs(root, p))
+    .filter((abs) => !excludeKeys || !excludeKeys.has(pathKeyOf(abs)));
   if (targets.length === 0) return result;
   const safety = await host.shadow.snapshot(root, { sessionId, caller: 'runRevert' });
   const safetyTs = Date.now();

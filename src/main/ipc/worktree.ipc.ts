@@ -3,7 +3,21 @@
  */
 
 import { BrowserWindow, dialog } from 'electron';
-import type { FsCreateKind, FsReplaceRequest, FsSearchRequest, OpenTarget, SessionWorkspaceUpdateRequest, WorktreeInspectRequest, WorktreeMergeDispatchRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
+import type {
+  FsCreateKind,
+  FsReplaceRequest,
+  FsSearchRequest,
+  OpenTarget,
+  SessionWorkspaceUpdateRequest,
+  WorktreeBranchToWorktreeRequest,
+  WorktreeImplementPlanRequest,
+  WorktreeInspectRequest,
+  WorktreeIsolatePrecheckRequest,
+  WorktreeMergeDispatchRequest,
+  WorktreeMergeFinalizeRequest,
+  WorktreeMigrateRequest,
+  WorkspaceCreateRequest,
+} from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from '../dialogDir';
 import { inlineImageDataUrl } from '../engine/attachments';
@@ -26,6 +40,11 @@ export function registerWorktreeIpc({ sessions, settings, apps }: IpcRegisterCon
   handle(IPC.worktreePendingSummary, () => apps.worktree.pendingSummary());
   handle(IPC.worktreeQuickCommit, (_e, req: { sessionId: string; title: string }) => apps.worktree.quickCommit(req));
   handle(IPC.worktreeMigrate, (_e, req: WorktreeMigrateRequest) => apps.worktree.migrate(req));
+  handle(IPC.worktreeIsolatePrecheck, (_e, req: WorktreeIsolatePrecheckRequest) => apps.worktree.isolatePrecheck(req));
+  handle(IPC.worktreeBranchToWorktree, (_e, req: WorktreeBranchToWorktreeRequest) => apps.worktree.branchToWorktree(req));
+  handle(IPC.worktreeImplementPlanInWorktree, (_e, req: WorktreeImplementPlanRequest) =>
+    apps.worktree.implementPlanInWorktree(req),
+  );
   // 隔离工作区管理界面（契约 370）：编排（含会话台账反查）收口在 WorktreeAppService。
   handle(IPC.worktreeManageList, () => apps.worktree.manageList());
   handle(IPC.worktreeManageRemoveCheckout, (_e, req: { path: string; force?: boolean }) =>

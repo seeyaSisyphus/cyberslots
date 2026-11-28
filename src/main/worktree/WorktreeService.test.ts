@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, rm, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -27,7 +27,15 @@ vi.mock('../trust/trustService', () => ({
 }));
 vi.mock('../fs/fsService', () => ({ findNestedRepos: async () => [] }));
 
-import { baseBranchName, mapRootToWorktree, sharesWorktree, uniqueWorktreeEntries, WorktreeError, worktreeService } from './WorktreeService';
+import {
+  baseBranchName,
+  mapRootToWorktree,
+  sharesWorktree,
+  uniqueWorktreeEntries,
+  worktreeDirFor,
+  WorktreeError,
+  worktreeService,
+} from './WorktreeService';
 import { linkSharedDeps } from './sharedDeps';
 
 function git(cwd: string, args: string[]): string {
@@ -373,4 +381,278 @@ describe('错误类型', () => {
     expect(new WorktreeError('NOT_GIT', 'x').message).toBe('WORKTREE_NOT_GIT: x');
     expect(new WorktreeError('CONFIRM_REQUIRED', '3 dirty file(s)').message).toContain('WORKTREE_CONFIRM_REQUIRED');
   });
+});
+
+describe('exactBranch + custom-slug + inspectForIsolate', () => {
+  it('exactBranch 创建原样分支名、custom-slug 目录防 a/b 与 a-b 撞目录，且保留 node_modules 软链（选项 A）', async () => {
+    const repo = await makeRepo();
+    writeFileSync(join(repo, 'package.json'), '{"name":"t"}');
+    writeFileSync(join(repo, 'package-lock.json'), '{"lockfileVersion":3}');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'pkg']);
+    await mkdir(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules', 'marker.txt'), 'shared');
+
+    const { worktree: wtA } = await worktreeService.create([repo], 'codex', 'feat/a/b', {
+      exactBranch: true,
+      pathStyle: 'custom-slug',
+    });
+    const { worktree: wtB } = await worktreeService.create([repo], 'codex', 'feat/a-b', {
+      exactBranch: true,
+      pathStyle: 'custom-slug',
+    });
+
+    expect(wtA.branch).toBe('feat/a/b');
+    expect(wtA.branchPathStyle).toBe('custom-slug');
+    expect(wtB.branch).toBe('feat/a-b');
+    expect(wtB.branchPathStyle).toBe('custom-slug');
+    expect(wtA.entries[0]!.path).not.toBe(wtB.entries[0]!.path);
+    expect(worktreeDirFor(repo, 'feat/a/b', 'custom-slug')).toBe(wtA.entries[0]!.path);
+    expect(worktreeDirFor(repo, 'feat/a/b', 'legacy')).not.toBe(wtA.entries[0]!.path);
+    expect(branchExists(repo, 'feat/a/b')).toBe(true);
+    expect(branchExists(repo, 'feat/a-b')).toBe(true);
+    expect(lstatSync(join(wtA.entries[0]!.path, 'node_modules')).isSymbolicLink()).toBe(true);
+
+    await worktreeService.cleanup(wtA);
+    await worktreeService.cleanup(wtB);
+    await rm(repo, { recursive: true, force: true });
+  }, 60000);
+
+  it('exactBranch 拒绝非法分支名并抛 INVALID_BRANCH；撞名抛 BRANCH_EXISTS 且不自动 -2', async () => {
+    const repo = await makeRepo();
+    await expect(
+      worktreeService.create([repo], 'codex', 'feat..bad', { exactBranch: true }),
+    ).rejects.toThrow(/WORKTREE_INVALID_BRANCH/);
+    await expect(
+      worktreeService.create([repo], 'codex', '   ', { exactBranch: true }),
+    ).rejects.toThrow(/WORKTREE_INVALID_BRANCH/);
+
+    const { worktree: first } = await worktreeService.create([repo], 'codex', 'feat/dup', { exactBranch: true });
+    await expect(
+      worktreeService.create([repo], 'codex', 'feat/dup', { exactBranch: true }),
+    ).rejects.toThrow(/WORKTREE_BRANCH_EXISTS: feat\/dup/);
+    expect(branchExists(repo, 'feat/dup-2')).toBe(false);
+
+    await worktreeService.cleanup(first);
+    await rm(repo, { recursive: true, force: true });
+  }, 60000);
+
+  it('exactBranch 多仓任一撞名时全量回滚不留残骸', async () => {
+    const repo1 = await makeRepo();
+    const repo2 = await makeRepo();
+    git(repo2, ['branch', 'feat/multi-collide']);
+
+    await expect(
+      worktreeService.create([repo1, repo2], 'codex', 'feat/multi-collide', { exactBranch: true }),
+    ).rejects.toThrow(/WORKTREE_BRANCH_EXISTS: feat\/multi-collide/);
+
+    expect(branchExists(repo1, 'feat/multi-collide')).toBe(false);
+    expect(existsSync(worktreeDirFor(repo1, 'feat/multi-collide', 'custom-slug'))).toBe(false);
+
+    await rm(repo1, { recursive: true, force: true });
+    await rm(repo2, { recursive: true, force: true });
+  }, 60000);
+
+  it('inspectForIsolate 返回 baseBranches / sourceDirtyCount（含共享软链豁免）与 nonGitFolders', async () => {
+    const repo = await makeRepo();
+    writeFileSync(join(repo, 'package.json'), '{"name":"t"}');
+    writeFileSync(join(repo, 'package-lock.json'), '{"lockfileVersion":3}');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'pkg']);
+    const extDeps = mkdtempSync(join(tmpdir(), 'cyberslots-ext-nm-'));
+    writeFileSync(join(extDeps, 'dep-marker.json'), '{"ok":true}');
+    // 尾斜杠目录型 ignore 在 git 中不忽略 symlink，必须靠 dirtyFilesFor -> listSharedDepLinks 豁免（防假绿）。
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'pkg']);
+    symlinkSync(extDeps, join(repo, 'node_modules'), 'junction');
+
+    // 验证 raw porcelain 确实会把软链报出来，证明测试走了真实过滤逻辑而非空目录被 git 忽略。
+    const rawPorcelain = execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' });
+    expect(rawPorcelain).toContain('node_modules');
+
+    const clean = await worktreeService.inspectForIsolate([repo]);
+    expect(clean).toEqual({
+      available: true,
+      nonGitFolders: [],
+      baseBranches: ['main'],
+      sourceDirtyCount: 0,
+    });
+
+    // detached HEAD 时 baseBranches 诚实返回 [] 而非 ['']（P2-3）。
+    git(repo, ['checkout', '--detach', 'HEAD']);
+    const detached = await worktreeService.inspectForIsolate([repo]);
+    expect(detached).toEqual({
+      available: true,
+      nonGitFolders: [],
+      baseBranches: [],
+      sourceDirtyCount: 0,
+    });
+    git(repo, ['checkout', 'main']);
+    await rm(extDeps, { recursive: true, force: true });
+
+    writeFileSync(join(repo, 'untracked.txt'), 'dirty');
+    const dirty = await worktreeService.inspectForIsolate([repo]);
+    expect(dirty.available).toBe(true);
+    expect(dirty.baseBranches).toEqual(['main']);
+    expect(dirty.sourceDirtyCount).toBe(1);
+
+    const nonGit = mkdtempSync(join(tmpdir(), 'cyberslots-nongit-'));
+    const bad = await worktreeService.inspectForIsolate([nonGit]);
+    expect(bad.available).toBe(false);
+    expect(bad.nonGitFolders).toEqual([nonGit]);
+
+    await rm(repo, { recursive: true, force: true });
+    await rm(nonGit, { recursive: true, force: true });
+  }, 60000);
+
+  it('inspectForIsolate 按 git HEAD 精确核验 sessionChangedAbsPaths 是否已提交（含暂存/忽略/嵌套仓/子目录/未诞生HEAD）', async () => {
+    const repo = await makeRepo();
+    writeFileSync(join(repo, '.gitignore'), 'ignored.local\nignored-dir/\n');
+    writeFileSync(join(repo, 'committed.ts'), 'v1');
+    writeFileSync(join(repo, 'partial.ts'), 'v1');
+    writeFileSync(join(repo, 'staged.ts'), 'v1');
+    writeFileSync(join(repo, 'deleted-committed.ts'), 'v1');
+    mkdirSync(join(repo, 'packages/app/src'), { recursive: true });
+    writeFileSync(join(repo, 'packages/app/src/index.ts'), 'v1');
+    mkdirSync(join(repo, 'app/[id]'), { recursive: true });
+    writeFileSync(join(repo, 'app/[id]/page.tsx'), 'v1');
+    mkdirSync(join(repo, '中文'), { recursive: true });
+    writeFileSync(join(repo, '中文/测试.ts'), 'v1');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'base']);
+
+    // 1) 提交一部分变更（含删除、glob 特殊字符路径、中文路径、子目录路径）
+    writeFileSync(join(repo, 'committed.ts'), 'v2');
+    rmSync(join(repo, 'deleted-committed.ts'));
+    writeFileSync(join(repo, 'packages/app/src/index.ts'), 'v2');
+    writeFileSync(join(repo, 'app/[id]/page.tsx'), 'v2');
+    writeFileSync(join(repo, '中文/测试.ts'), 'v2');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'session changes']);
+
+    // 同时制造一处与本会话无关的源目录未提交改动（不应阻断已提交的会话文件）
+    writeFileSync(join(repo, 'unrelated-user.txt'), 'user wip');
+
+    const allCommitted = await worktreeService.inspectForIsolate([repo], {
+      sessionChangedAbsPaths: [
+        join(repo, 'committed.ts'),
+        join(repo, 'deleted-committed.ts'),
+        join(repo, 'packages/app/src/index.ts'),
+        join(repo, 'app/[id]/page.tsx'),
+        join(repo, '中文/测试.ts'),
+      ],
+    });
+    expect(allCommitted.available).toBe(true);
+    expect(allCommitted.sourceDirtyCount).toBe(1);
+    expect(allCommitted.uncommittedSessionChangedCount).toBe(0);
+    expect(allCommitted.sessionCommitCheckFailed).toBeUndefined();
+
+    // 2) 子目录会话视角：子目录内文件 + 同仓上层已提交文件均能正确放行
+    const subRes = await worktreeService.inspectForIsolate([join(repo, 'packages/app')], {
+      sessionChangedAbsPaths: [join(repo, 'packages/app/src/index.ts'), join(repo, 'committed.ts')],
+    });
+    expect(subRes.uncommittedSessionChangedCount).toBe(0);
+
+    // 3) 各种未提交形态必须被拦截并精确计数：工作树修改、仅 git add 未提交、深层未跟踪、.gitignore 忽略落盘、嵌套 git 仓、仓外路径
+    writeFileSync(join(repo, 'partial.ts'), 'v2-dirty');
+    writeFileSync(join(repo, 'staged.ts'), 'v2-staged');
+    git(repo, ['add', 'staged.ts']);
+    mkdirSync(join(repo, 'newdir/deep'), { recursive: true });
+    writeFileSync(join(repo, 'newdir/deep/untracked.ts'), 'new');
+    writeFileSync(join(repo, 'ignored.local'), 'secret');
+    mkdirSync(join(repo, 'ignored-dir/sub'), { recursive: true });
+    writeFileSync(join(repo, 'ignored-dir/sub/x.ts'), 'ignored');
+
+    const nestedRepo = join(repo, 'nested-repo');
+    mkdirSync(nestedRepo, { recursive: true });
+    git(nestedRepo, ['init', '-b', 'main']);
+    git(nestedRepo, ['config', 'user.email', 'test@cyberslots.local']);
+    git(nestedRepo, ['config', 'user.name', 'Test']);
+    writeFileSync(join(nestedRepo, 'inner.ts'), 'v1');
+    git(nestedRepo, ['add', '-A']);
+    git(nestedRepo, ['commit', '-m', 'nested commit']);
+
+    const outsidePath = join(repo, '..', 'outside-file.txt');
+    const mixedRes = await worktreeService.inspectForIsolate([repo], {
+      sessionChangedAbsPaths: [
+        join(repo, 'committed.ts'), // 已提交（0）
+        join(repo, 'partial.ts'), // 工作树未提交（+1）
+        join(repo, 'staged.ts'), // 仅暂存未提交（+1）
+        join(repo, 'newdir/deep/untracked.ts'), // 未跟踪（+1）
+        join(repo, 'ignored.local'), // .gitignore 忽略文件（+1）
+        join(repo, 'ignored-dir/sub/x.ts'), // .gitignore 忽略目录内文件（+1）
+        join(nestedRepo, 'inner.ts'), // 嵌套 git 仓内文件（+1）
+        outsidePath, // 逃出仓外路径（+1）
+      ],
+    });
+    expect(mixedRes.uncommittedSessionChangedCount).toBe(7);
+
+    // 4) 未诞生 HEAD（0 commit 空仓）全部计为未提交
+    const unbornRepo = mkdtempSync(join(tmpdir(), 'cyberslots-unborn-'));
+    git(unbornRepo, ['init', '-b', 'main']);
+    writeFileSync(join(unbornRepo, 'a.ts'), 'hello');
+    const unbornRes = await worktreeService.inspectForIsolate([unbornRepo], {
+      sessionChangedAbsPaths: [join(unbornRepo, 'a.ts')],
+    });
+    expect(unbornRes.uncommittedSessionChangedCount).toBe(1);
+
+    // 5) 符号链接穿越 & 大小写不敏感仓库（core.ignorecase=true）防御（P1-1 / P1-2）
+    const realTargetDir = join(repo, 'real-dir');
+    mkdirSync(realTargetDir, { recursive: true });
+    writeFileSync(join(realTargetDir, 'skill.md'), 'v1');
+    writeFileSync(join(repo, 'App.tsx'), 'export const a = 1;');
+    writeFileSync(join(repo, 'DeleteCase.tsx'), 'export const d = 1;');
+    git(repo, ['add', 'real-dir/skill.md', 'App.tsx', 'DeleteCase.tsx']);
+    git(repo, ['commit', '-m', 'symlink & ignorecase fixtures']);
+
+    // (a) 仓内符号链接目录（类似 .claude/skills -> .agents/skills）下的未提交改动必须拦截
+    const aliasDir = join(repo, 'alias-dir');
+    symlinkSync(realTargetDir, aliasDir, 'junction');
+    writeFileSync(join(realTargetDir, 'skill.md'), 'v2-uncommitted');
+    const symInRepoDirty = await worktreeService.inspectForIsolate([repo], {
+      sessionChangedAbsPaths: [join(aliasDir, 'skill.md')],
+    });
+    expect(symInRepoDirty.uncommittedSessionChangedCount).toBe(1);
+
+    // (b) 指向仓外目录的符号链接目录必须 fail-closed 拦截
+    const outsideDir = mkdtempSync(join(tmpdir(), 'cyberslots-sym-outside-'));
+    writeFileSync(join(outsideDir, 'ext.ts'), 'outside');
+    const extLink = join(repo, 'ext-link');
+    symlinkSync(outsideDir, extLink, 'junction');
+    const symOutside = await worktreeService.inspectForIsolate([repo], {
+      sessionChangedAbsPaths: [join(extLink, 'ext.ts')],
+    });
+    expect(symOutside.uncommittedSessionChangedCount).toBe(1);
+
+    // (c) 未跟踪叶节点符号链接指向已提交文件也必须拦截（不把链本体漏放）
+    const leafLink = join(repo, 'untracked-leaf-link.ts');
+    symlinkSync(join(repo, 'committed.ts'), leafLink, 'file');
+    const symLeaf = await worktreeService.inspectForIsolate([repo], {
+      sessionChangedAbsPaths: [leafLink],
+    });
+    expect(symLeaf.uncommittedSessionChangedCount).toBe(1);
+
+    // (d) core.ignorecase=true 下大小写不一致路径（未提交修改 & 未提交删除）均必须拦截
+    git(repo, ['config', 'core.ignorecase', 'true']);
+    writeFileSync(join(repo, 'App.tsx'), 'export const a = 2;');
+    rmSync(join(repo, 'DeleteCase.tsx'));
+    const icaseRes = await worktreeService.inspectForIsolate([repo], {
+      sessionChangedAbsPaths: [join(repo, 'app.tsx'), join(repo, 'deletecase.tsx')],
+    });
+    expect(icaseRes.uncommittedSessionChangedCount).toBe(2);
+
+    // (e) 通过符号链接路径访问子目录会话时，同仓上层已提交文件不被误拒（P2-1）
+    const repoSymlink = `${repo}-symlink`;
+    symlinkSync(repo, repoSymlink, 'junction');
+    const symSubRes = await worktreeService.inspectForIsolate([join(repoSymlink, 'packages/app')], {
+      sessionChangedAbsPaths: [join(repoSymlink, 'committed.ts')],
+    });
+    expect(symSubRes.uncommittedSessionChangedCount).toBe(0);
+
+    await rm(repoSymlink, { recursive: true, force: true });
+    await rm(outsideDir, { recursive: true, force: true });
+    await rm(repo, { recursive: true, force: true });
+    await rm(unbornRepo, { recursive: true, force: true });
+  }, 60000);
 });

@@ -138,6 +138,18 @@ export function worktreeMigrateNote(branch: string, cwd: string): string {
   );
 }
 
+/** 派生隔离 worktree 公告 + 选项 A 依赖软链警示（随 contextSeed 注入新子会话）。 */
+export function worktreeIsolateNote(branch: string, cwd: string, sourceRoot: string): string {
+  return L(
+    `本对话已派生到独立的 Git Worktree 隔离检出（分支 ${branch}），当前工作目录（相对路径基准）：${cwd}。\n` +
+      `此前对话历史中出现的源目录路径（${sourceRoot}）仅作参考，禁止修改源目录中的任何文件，所有代码编辑、文件读写与命令执行必须落在当前隔离目录 ${cwd} 内。\n` +
+      `隔离目录中的 node_modules 可能以符号链接共享自源目录，如需执行 npm install / npm ci / npm prune 等改动依赖的操作，请先删除该软链接再安装，切勿直接穿透修改源目录依赖。`,
+    `This conversation was branched into an isolated Git worktree checkout (branch ${branch}). Current working directory (base for relative paths): ${cwd}.\n` +
+      `Any source folder paths mentioned earlier in the conversation (${sourceRoot}) are for reference only — do NOT modify files in the source folder; keep all code edits, file reads/writes, and command executions inside ${cwd}.\n` +
+      `node_modules in the isolated checkout may be symlinked to share dependencies from the source folder. Before running npm install / npm ci / npm prune or any dependency-modifying command, remove that symlink first so you never mutate source dependencies.`,
+  );
+}
+
 /** 子目录 / 非 git 目录的告警注记（增根时可能出现）。 */
 export function warningNote(warnings: readonly string[]): string | undefined {
   return warnings.length ? warnings.map((w) => `⚠ ${w}`).join('\n') : undefined;

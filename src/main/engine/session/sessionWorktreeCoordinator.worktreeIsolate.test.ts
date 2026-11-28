@@ -1,0 +1,612 @@
+/**
+ * 真实类实例集成回归测试：
+ * 串联 WorktreeAppService + SessionWorktreeCoordinator + ChangeTracker + WorktreeService + resetSessionCloseState，
+ * 不解构保留各自 `this` 绑定，直击 P0-1 / P0-2 / P0-3 / P0-4 / P1-1 / P1-4 / P1-5 / P1-6 端到端链路。
+ */
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+
+const userDataDir = mkdtempSync(join(tmpdir(), 'cs-coord-isolate-'));
+
+vi.mock('electron', () => ({
+  app: { getPath: () => userDataDir },
+}));
+vi.mock('../../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+vi.mock('../../i18n', () => ({ L: (zh: string) => zh }));
+vi.mock('../../trust/trustService', () => ({
+  trustService: {
+    isTrusted: () => true,
+    confirm: async () => true,
+    inheritTrusted: vi.fn(async () => undefined),
+  },
+}));
+
+import { sessionPolicyFor } from '@shared/sessionPolicy';
+import type {
+  AppSettings,
+  EngineEvent,
+  PromptDeliveryResult,
+  SessionMeta,
+  UnifiedMessage,
+} from '@shared/types';
+import { WorktreeAppService, type WorktreeSessionsPort } from '../../app/worktreeApp';
+import { WorktreeError } from '../../worktree/gitRunner';
+import {
+  mapRootToWorktree,
+  mapWorktreeToRoot,
+  sharesWorktree,
+  uniqueWorktreeEntries,
+  worktreeService,
+} from '../../worktree/WorktreeService';
+import { ChangeTracker } from '../changeTracker';
+import { InFlightTurnTracker } from './inFlightTurnTracker';
+import { resetSessionCloseState, type SessionCloseResetHost } from './sessionLifecycleReset';
+import type { SessionStateBags } from './sessionManagerState';
+import type { LiveSession } from './sessionTypes';
+import { SessionWorktreeCoordinator, type WorktreeHost } from './sessionWorktreeCoordinator';
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+function makeRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'cs-coord-repo-'));
+  git(dir, ['init', '-b', 'main']);
+  git(dir, ['config', 'user.email', 'test@cyberslots.local']);
+  git(dir, ['config', 'user.name', 'Test User']);
+  writeFileSync(join(dir, 'README.md'), 'init\n');
+  git(dir, ['add', '.']);
+  git(dir, ['commit', '-m', 'init']);
+  return dir;
+}
+
+function makeMeta(partial: Partial<SessionMeta>): SessionMeta {
+  return {
+    id: 's1',
+    engine: 'kimi',
+    title: '重构计划',
+    cwd: '/repo',
+    chatMode: 'work',
+    modelId: 'kimi-k2',
+    permissionMode: 'default',
+    planMode: false,
+    status: 'idle',
+    createdAt: 1,
+    updatedAt: 2,
+    pinned: false,
+    capabilities: { goal: true, steer: true, fork: true, compact: true },
+    ...partial,
+  };
+}
+
+function makeHarness() {
+  const tracker = new ChangeTracker();
+  const sessions = new Map<string, LiveSession>();
+  const messages = new Map<string, UnifiedMessage[]>();
+  const dispatchingCount = new Map<string, number>();
+  const worktreeOpsBusy = new Set<string>();
+  const closingSessions = new Set<string>();
+  const undoingSessions = new Set<string>();
+  const compactingSessions = new Set<string>();
+  const rehomeTrimCache = new Map<string, { signature: string; value: boolean }>();
+  const forwarded: Array<{ sessionId: string; event: EngineEvent }> = [];
+  let settings: AppSettings = { workspaces: [], engineDefaults: {} } as unknown as AppSettings;
+  let seq = 0;
+
+  const deleteMessages = vi.fn(async (sessionId: string) => {
+    messages.delete(sessionId);
+  });
+  const saveMessages = vi.fn(async (sessionId: string, list: UnifiedMessage[]) => {
+    messages.set(sessionId, list);
+  });
+  const markPlanImplemented = vi.fn(async (sessionId: string, messageId: string) => {
+    const list = messages.get(sessionId) ?? [];
+    const hit = list.find((m) => m.kind === 'text' && m.id === messageId);
+    if (!hit || hit.kind !== 'text') return false;
+    hit.planImplemented = true;
+    return true;
+  });
+  const promptMock = vi.fn(async (): Promise<PromptDeliveryResult> => ({ delivered: true }));
+  const notifyMetasChanged = vi.fn();
+
+  const closeResetHost: SessionCloseResetHost = {
+    sessions,
+    turnInvariants: { reset: vi.fn(), evaluateSilentFinalize: vi.fn() },
+    inFlightTurn: new InFlightTurnTracker(),
+    turnOpen: new Set(),
+    turnFresh: new Set(),
+    liveSnippets: new Map(),
+    turnClock: { forgetSession: vi.fn(), clearAll: vi.fn() },
+    turnError: new Map(),
+    userStopPending: new Set(),
+    turnText: new Map(),
+    foldPrevPlanMode: new Map() as SessionStateBags['foldPrevPlanMode'],
+    deferredCompletion: new Set(),
+    deferredRealizeTimers: new Map() as SessionStateBags['deferredRealizeTimers'],
+    pendingGoalDoneMsg: new Map(),
+    bgNoticeBuf: new Map() as SessionStateBags['bgNoticeBuf'],
+    eventRouter: { forgetRuntimeFold: vi.fn(), forgetSession: vi.fn(), clearAll: vi.fn() },
+    discardOpenPendingTurn: (sid) => tracker.discardOpenPendingTurn(sid),
+  };
+
+  const close = vi.fn(async (sessionId: string) => {
+    const live = sessions.get(sessionId);
+    if (live) live.meta.status = 'closed';
+    resetSessionCloseState(closeResetHost, sessionId, live?.meta.engine);
+  });
+
+  const host: WorktreeHost = {
+    sessions,
+    settings: {
+      get: () => settings,
+      set: (patch) => {
+        settings = { ...settings, ...patch };
+        return settings;
+      },
+    },
+    messageStore: { stamp: vi.fn(() => undefined) },
+    changes: tracker,
+    dispatchingCount,
+    worktreeOpsBusy,
+    closingSessions,
+    undoingSessions,
+    compactingSessions,
+    isCancelling: () => false,
+    rehomeTrimCache,
+    require: (sid) => {
+      const s = sessions.get(sid);
+      if (!s) throw new Error(`missing session ${sid}`);
+      return s;
+    },
+    policyOf: (meta) => sessionPolicyFor(meta),
+    getMessages: (sid) => messages.get(sid) ?? [],
+    currentModelFor: (sid) => sessions.get(sid)?.meta.modelId ?? 'kimi-k2',
+    isSessionBusy: (sid) => {
+      const st = sessions.get(sid)?.meta.status;
+      return st === 'running' || st === 'starting' || (dispatchingCount.get(sid) ?? 0) > 0;
+    },
+    dispatchingBegin: (sid) => {
+      dispatchingCount.set(sid, (dispatchingCount.get(sid) ?? 0) + 1);
+    },
+    dispatchingEnd: (sid) => {
+      const next = (dispatchingCount.get(sid) ?? 0) - 1;
+      if (next <= 0) dispatchingCount.delete(sid);
+      else dispatchingCount.set(sid, next);
+    },
+    pinEngineSessionCwd: vi.fn(),
+    retireAdapter: vi.fn(() => undefined),
+    bumpAdapterEpoch: vi.fn((s) => ++s.adapterEpoch),
+    cancelTurnRetry: vi.fn(),
+    prepareCwdRehome: vi.fn(async () => undefined),
+    trackStarting: async (_s, p) => p,
+    rehomeRuntime: vi.fn(async () => undefined),
+    replaySeedBudgetFor: async () => 40_000,
+    forward: (sid, event) => forwarded.push({ sessionId: sid, event }),
+    persistMetas: vi.fn(),
+    appendSystemNote: async (sid, note) => {
+      const list = messages.get(sid) ?? [];
+      list.push(note);
+      messages.set(sid, list);
+    },
+    userDataDir,
+    trust: {
+      isTrusted: async () => ({ trusted: true, source: 'store' as const }),
+      confirm: async () => ({ propagated: false }),
+    },
+    worktree: worktreeService,
+    branchOut: {
+      nextId: () => `child-${++seq}`,
+      saveMessages,
+      deleteMessages,
+      usageSnapshotFor: () => undefined,
+      forkWindowFor: async () => 128_000,
+      supportsRuntimeFork: () => false,
+      ensureRuntime: async () => undefined,
+      resolveInheritedAntigravitySlot: (m) => ({ slot: m.antigravityAccountSlot, changed: false }),
+      inheritedBranchTitle: (m) => m.title,
+      resolveModelContextWindow: async () => 128_000,
+      notifyMetasChanged,
+      prompt: promptMock,
+      markPlanImplemented,
+      close,
+    },
+    notify: vi.fn(),
+    mapRootToWorktree,
+    mapWorktreeToRoot,
+    sharesWorktree,
+    uniqueWorktreeEntries,
+    isWorktreeError: (err): err is WorktreeError => err instanceof WorktreeError,
+    createWorktreeError: (code, msg) => new WorktreeError(code, msg),
+  };
+
+  const coordinator = new SessionWorktreeCoordinator(host);
+
+  class SessionPort implements WorktreeSessionsPort {
+    constructor(private readonly coord: SessionWorktreeCoordinator) {}
+    list() {
+      return [...sessions.values()].map((s) => s.meta);
+    }
+    notifyMetasChanged() {
+      notifyMetasChanged();
+    }
+    worktreeDeletePrecheck(sessionId: string) {
+      return this.coord.worktreeDeletePrecheck(sessionId);
+    }
+    worktreeCurrentBranch(sessionId: string) {
+      return this.coord.worktreeCurrentBranch(sessionId);
+    }
+    worktreeMergePrecheck(sessionId: string) {
+      return this.coord.worktreeMergePrecheck(sessionId);
+    }
+    worktreeMergeApply(req: Parameters<WorktreeSessionsPort['worktreeMergeApply']>[0]) {
+      return this.coord.worktreeMergeApply(req);
+    }
+    worktreeMergeAbort(sessionId: string) {
+      return this.coord.worktreeMergeAbort(sessionId);
+    }
+    worktreeMergeFinalize(req: Parameters<WorktreeSessionsPort['worktreeMergeFinalize']>[0]) {
+      return this.coord.worktreeMergeFinalize(req);
+    }
+    worktreePendingSummary() {
+      return this.coord.worktreePendingSummary();
+    }
+    worktreeQuickCommit(req: Parameters<WorktreeSessionsPort['worktreeQuickCommit']>[0]) {
+      return this.coord.worktreeQuickCommit(req);
+    }
+    worktreeMigrate(req: Parameters<WorktreeSessionsPort['worktreeMigrate']>[0]) {
+      return this.coord.worktreeMigrate(req);
+    }
+    worktreeIsolatePrecheck(req: Parameters<NonNullable<WorktreeSessionsPort['worktreeIsolatePrecheck']>>[0]) {
+      return this.coord.worktreeIsolatePrecheck(req);
+    }
+    worktreeBranchToWorktree(req: Parameters<NonNullable<WorktreeSessionsPort['worktreeBranchToWorktree']>>[0]) {
+      return this.coord.worktreeBranchToWorktree(req);
+    }
+    worktreeImplementPlanInWorktree(
+      req: Parameters<NonNullable<WorktreeSessionsPort['worktreeImplementPlanInWorktree']>>[0],
+    ) {
+      return this.coord.worktreeImplementPlanInWorktree(req);
+    }
+    async worktreeManageList() {
+      return { checkouts: [], branches: [] };
+    }
+    async worktreeManageRemoveCheckout() {
+      return { branch: 'main', branchKept: false };
+    }
+    async worktreeManageDeleteBranch() {}
+  }
+
+  const app = new WorktreeAppService({
+    sessions: new SessionPort(coordinator),
+    settings: { get: () => settings },
+    dispatchPrompt: vi.fn(),
+  });
+
+  return {
+    tracker,
+    sessions,
+    messages,
+    worktreeOpsBusy,
+    dispatchingCount,
+    forwarded,
+    saveMessages,
+    deleteMessages,
+    markPlanImplemented,
+    promptMock,
+    notifyMetasChanged,
+    close,
+    coordinator,
+    app,
+  };
+}
+
+let testRepo = '';
+
+beforeAll(() => {
+  testRepo = makeRepo();
+});
+
+afterAll(() => {
+  rmSync(testRepo, { recursive: true, force: true });
+  rmSync(userDataDir, { recursive: true, force: true });
+});
+
+describe('SessionWorktreeCoordinator + WorktreeAppService + ChangeTracker real-instance integration', () => {
+  it('preserves this across App -> Coordinator -> ChangeTracker/WorktreeService and runs branchToWorktree inside runWorktreeOp (P0-1, P0-2)', async () => {
+    const h = makeHarness();
+    h.sessions.set('s-clean', {
+      meta: makeMeta({ id: 's-clean', cwd: testRepo, status: 'idle' }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    h.messages.set('s-clean', [{ kind: 'user', id: 'u1', turnId: 1, text: 'hello', createdAt: 1 }]);
+
+    const pre = await h.app.isolatePrecheck({ sessionId: 's-clean' });
+    expect(pre).toMatchObject({
+      eligible: true,
+      changedCount: 0,
+      baseBranches: ['main'],
+      sourceDirtyCount: 0,
+    });
+
+    const branched = await h.app.branchToWorktree({ sessionId: 's-clean', branchName: 'feat/real-instance' });
+    expect(branched.meta.parentId).toBe('s-clean');
+    expect(branched.meta.worktree?.branch).toBe('feat/real-instance');
+    expect(existsSync(branched.meta.cwd)).toBe(true);
+    expect(h.worktreeOpsBusy.size).toBe(0);
+    expect(h.dispatchingCount.size).toBe(0);
+
+    await worktreeService.cleanup(branched.meta.worktree!);
+  }, 60000);
+
+  it('allows read-only Plan awaiting turn, rejects concurrent op under single runWorktreeOp lock, forwards status closed, and cleans pending turn (P0-3, P0-4, P1-1, P1-5, P1-6)', async () => {
+    const h = makeHarness();
+    const sid = 's-plan-real';
+    h.sessions.set(sid, {
+      meta: makeMeta({ id: sid, cwd: testRepo, status: 'awaiting', planMode: true }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    h.messages.set(sid, [
+      { kind: 'user', id: 'u1', turnId: 1, text: '出一版重构方案', createdAt: 1 },
+      {
+        kind: 'text',
+        id: 'plan-doc-1',
+        turnId: 1,
+        text: '# Plan',
+        streaming: false,
+        planDoc: true,
+        planExitRequestId: 'exit-req-1',
+        createdAt: 2,
+      },
+      {
+        kind: 'permission',
+        id: 'perm-1',
+        turnId: 1,
+        requestId: 'plan-req-1',
+        title: 'Plan Review',
+        planReview: true,
+        options: [],
+        createdAt: 3,
+      },
+    ]);
+
+    // 真实在途回合 + 纯读工具终态：不得被 inFlightScan 误拒
+    await h.tracker.onTurnStart(sid, testRepo);
+    h.tracker.noteToolTerminal(sid, 'read-1', 'completed');
+
+    const prePlan = await h.app.isolatePrecheck({
+      sessionId: sid,
+      forPlan: true,
+      planRequestId: 'plan-req-1',
+    });
+    expect(prePlan.eligible).toBe(true);
+
+    // 非 Plan 预检在途回合仍必须拒 busy
+    const preNonPlan = await h.app.isolatePrecheck({ sessionId: sid });
+    expect(preNonPlan.reason).toBe('busy');
+
+    let releasePrompt!: () => void;
+    h.promptMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releasePrompt = () => resolve({ delivered: true });
+        }),
+    );
+
+    const pendingImpl = h.app.implementPlanInWorktree({
+      sessionId: sid,
+      planRequestId: 'plan-req-1',
+    });
+
+    await vi.waitFor(() => expect(h.promptMock).toHaveBeenCalledTimes(1));
+    // P0-4：冷启/dispatch 窗口仍持有单锁
+    expect(h.worktreeOpsBusy.has(sid)).toBe(true);
+    expect(h.dispatchingCount.get(sid)).toBe(1);
+    await expect(h.app.branchToWorktree({ sessionId: sid })).rejects.toThrow(/正在派生隔离工作区/);
+
+    releasePrompt();
+    const result = await pendingImpl;
+    expect(result.stage).toBe('dispatched');
+    expect(h.promptMock).toHaveBeenCalledWith(
+      result.meta.id,
+      expect.stringContaining('计划'),
+      undefined,
+      undefined,
+      expect.any(String),
+      undefined,
+      undefined,
+      'dispatch',
+    );
+    expect(h.markPlanImplemented).toHaveBeenCalledWith(sid, 'plan-doc-1');
+    expect(h.markPlanImplemented).toHaveBeenCalledWith(result.meta.id, 'plan-doc-1');
+    expect(h.forwarded).toEqual([
+      { sessionId: sid, event: { type: 'permission.resolved', requestId: 'plan-req-1' } },
+      { sessionId: sid, event: { type: 'permission.resolved', requestId: 'exit-req-1' } },
+      { sessionId: sid, event: { type: 'session.status', status: 'closed' } },
+    ]);
+    expect(h.close).toHaveBeenCalledWith(sid);
+    // P0-3：close(src) 清理了孤儿在途回合但保留已落盘基线
+    const afterCloseCheck = await h.tracker.inspectForIsolate(sid, testRepo);
+    expect(afterCloseCheck.openTurnPending).toBe(false);
+    expect(afterCloseCheck.hasBaseline).toBe(true);
+
+    await worktreeService.cleanup(result.meta.worktree!);
+  }, 60000);
+
+  it('fails closed when open plan turn runs writable shell tool and deletes messages on branch rollback (P0-3, P1-4)', async () => {
+    const h = makeHarness();
+    const sid = 's-plan-shell';
+    h.sessions.set(sid, {
+      meta: makeMeta({ id: sid, cwd: testRepo, status: 'awaiting', planMode: true }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    h.messages.set(sid, [
+      {
+        kind: 'permission',
+        id: 'perm-1',
+        turnId: 1,
+        requestId: 'plan-req-2',
+        title: 'Plan Review',
+        planReview: true,
+        options: [],
+        createdAt: 1,
+      },
+    ]);
+
+    await h.tracker.onTurnStart(sid, testRepo);
+    h.tracker.noteFileCapable(sid, 'sh-1', 'in_progress', 'shell');
+    const badPre = await h.app.isolatePrecheck({
+      sessionId: sid,
+      forPlan: true,
+      planRequestId: 'plan-req-2',
+    });
+    expect(badPre.reason).toBe('busy');
+
+    // 回滚验证（P1-4）：saveMessages 抛出时清掉 worktree 与持久化消息
+    h.sessions.set('s-rollback', {
+      meta: makeMeta({ id: 's-rollback', cwd: testRepo, status: 'idle' }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    h.saveMessages.mockRejectedValueOnce(new Error('sqlite write failed'));
+    await expect(h.app.branchToWorktree({ sessionId: 's-rollback', branchName: 'feat/rollback-real' })).rejects.toThrow(
+      'sqlite write failed',
+    );
+    expect(h.deleteMessages).toHaveBeenCalledWith(expect.stringMatching(/^child-/));
+  }, 60000);
+
+  it('fails closed in worktreeIsolatePrecheck when dirty open turn is discarded via resetSessionCloseState (P0-2)', async () => {
+    const h = makeHarness();
+    const sid = 's-dirty-close-real';
+    h.sessions.set(sid, {
+      meta: makeMeta({ id: sid, cwd: testRepo, status: 'running' }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    h.messages.set(sid, [{ kind: 'user', id: 'u1', turnId: 1, text: 'run shell', createdAt: 1 }]);
+
+    await h.tracker.onTurnStart(sid, testRepo);
+    h.tracker.noteFileCapable(sid, 'sh-dirty', 'in_progress', 'shell');
+    await h.close(sid);
+
+    const pre = await h.app.isolatePrecheck({ sessionId: sid });
+    expect(pre.eligible).toBe(false);
+    expect(pre.reason).toBe('shadow-unavailable');
+    expect((await h.tracker.inspectForIsolate(sid, testRepo)).unverifiedClosedTurn).toBe(true);
+  }, 60000);
+
+  it('allows branching into worktree once all session file changes are committed to HEAD (real git + real ChangeTracker)', async () => {
+    const h = makeHarness();
+    const sid = 's-committed-branch';
+    h.sessions.set(sid, {
+      meta: makeMeta({ id: sid, cwd: testRepo, status: 'idle' }),
+      adapter: undefined,
+      adapterEpoch: 0,
+      adapterLastUsedAt: 1,
+      bgAlive: 0,
+      bgPending: 0,
+    });
+    h.messages.set(sid, [{ kind: 'user', id: 'u1', turnId: 1, text: 'implement feat', createdAt: 1 }]);
+
+    // 1. 回合内编辑 2 个文件并落账
+    await h.tracker.onTurnStart(sid, testRepo);
+    const featFile = join(testRepo, 'feat.ts');
+    const helperFile = join(testRepo, 'helper.ts');
+    writeFileSync(featFile, 'export const feat = 1;\n');
+    writeFileSync(helperFile, 'export const helper = 2;\n');
+    h.tracker.noteEdit(sid, featFile, testRepo, { toolCallId: 'edit-1' });
+    h.tracker.noteEdit(sid, helperFile, testRepo, { toolCallId: 'edit-2' });
+    await h.tracker.scanTurnEnd(sid, testRepo);
+
+    // 2. 未提交前预检拒绝 has-changes (2)
+    const beforeCommit = await h.app.isolatePrecheck({ sessionId: sid });
+    expect(beforeCommit.eligible).toBe(false);
+    expect(beforeCommit.reason).toBe('has-changes');
+    expect(beforeCommit.changedCount).toBe(2);
+
+    // 3. 只提交 1 个文件 → 仍拒绝 has-changes (1)
+    git(testRepo, ['add', 'feat.ts']);
+    git(testRepo, ['commit', '-m', 'commit feat']);
+    const afterPartial = await h.app.isolatePrecheck({ sessionId: sid });
+    expect(afterPartial.eligible).toBe(false);
+    expect(afterPartial.reason).toBe('has-changes');
+    expect(afterPartial.changedCount).toBe(1);
+
+    // 4. 另一个文件仅 git add 未 commit → 仍拒绝 has-changes (1)
+    git(testRepo, ['add', 'helper.ts']);
+    const afterStaged = await h.app.isolatePrecheck({ sessionId: sid });
+    expect(afterStaged.eligible).toBe(false);
+    expect(afterStaged.reason).toBe('has-changes');
+    expect(afterStaged.changedCount).toBe(1);
+
+    // 5. 全部 commit，并在源目录留一个无关未提交文件 → 允许转入 worktree 且正确报告 sourceDirtyCount=1
+    git(testRepo, ['commit', '-m', 'commit helper']);
+    writeFileSync(join(testRepo, 'unrelated-wip.txt'), 'keep in source\n');
+    const afterAllCommitted = await h.app.isolatePrecheck({ sessionId: sid });
+    expect(afterAllCommitted.eligible).toBe(true);
+    expect(afterAllCommitted.changedCount).toBe(0);
+    expect(afterAllCommitted.sourceDirtyCount).toBe(1);
+
+    // 6. 真实派生 worktree，验证新隔离目录包含已提交的两个文件且不含无关未提交文件
+    const branched = await h.app.branchToWorktree({ sessionId: sid, branchName: 'feat/from-committed' });
+    const wtPath = branched.meta.worktree!.entries[0]!.path;
+    expect(existsSync(join(wtPath, 'feat.ts'))).toBe(true);
+    expect(existsSync(join(wtPath, 'helper.ts'))).toBe(true);
+    expect(existsSync(join(wtPath, 'unrelated-wip.txt'))).toBe(false);
+
+    // 7. 同会话切入 Plan 模式（只读 Explore 挂起审批）后，已提交的旧变更同样允许「在 Worktree 中实施」
+    h.sessions.get(sid)!.meta.status = 'awaiting';
+    h.sessions.get(sid)!.meta.planMode = true;
+    h.messages.set(sid, [
+      ...h.messages.get(sid)!,
+      { kind: 'text', id: 'plan-after-commit', turnId: 2, text: '# Next Plan', streaming: false, createdAt: 2, planDoc: true },
+      {
+        kind: 'permission',
+        id: 'perm-after-commit',
+        turnId: 2,
+        requestId: 'req-after-commit',
+        title: 'ExitPlanMode',
+        body: '# Next Plan',
+        planReview: true,
+        options: [],
+        createdAt: 3,
+      },
+    ]);
+    await h.tracker.onTurnStart(sid, testRepo);
+    h.tracker.noteToolTerminal(sid, 'explore-read', 'completed');
+    const planPre = await h.app.isolatePrecheck({
+      sessionId: sid,
+      forPlan: true,
+      planRequestId: 'req-after-commit',
+    });
+    expect(planPre.eligible).toBe(true);
+    expect(planPre.changedCount).toBe(0);
+
+    await worktreeService.cleanup(branched.meta.worktree!);
+    rmSync(join(testRepo, 'unrelated-wip.txt'), { force: true });
+  }, 60000);
+});

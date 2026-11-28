@@ -24,11 +24,16 @@ export interface WorktreeEntry {
   relCwd?: string;
 }
 
+export type WorktreeBranchPathStyle = 'legacy' | 'custom-slug';
+
 /** 会话级 worktree 身份：branch = 会话任务分支名（跨仓库同名，chip 显示用），
  *  entries 逐仓库一条（单目录项目 = 1 条；同仓多目录去重后共享一条）。 */
 export interface SessionWorktree {
   branch: string;
   entries: WorktreeEntry[];
+  /** 目录名风格：legacy = `branch.replace(/\//g, '-')` 给自动 `cs/MMDD-xxxx`；
+   *  custom-slug = 单路径段安全 slug + 6 位哈希给用户自定义分支名，供后续增目录复用，不靠 `wantedBranch` 猜测。 */
+  branchPathStyle?: WorktreeBranchPathStyle;
 }
 
 /** 敏感目录权限控制表规则。pattern 支持绝对路径前缀与 `*`/`**` glob

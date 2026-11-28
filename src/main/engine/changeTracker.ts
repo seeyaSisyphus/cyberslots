@@ -76,8 +76,9 @@ import type { ShadowGitSettings, ShadowRefusal, ToolCallStatus } from '@shared/t
 import * as fallback from './changeTrackerFallback';
 import { log } from '../log/logger';
 import { pathKeyOf, pathOpsForPaths } from '../util/pathFlavor';
+import { readBaselineGitHead } from '../worktree/sessionGitState';
 import { applyEvidence, mergeChanges, pathsFor, type EditReceipt } from './fileMutationRisk';
-import { ShadowGit, type ShadowOpContext } from './shadowGit';
+import { isDriveRoot, ShadowGit, type ShadowOpContext } from './shadowGit';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
 import { absorbInTracker, linkInTracker } from './changeTrackerAbsorb';
 import {
@@ -121,12 +122,16 @@ import {
   type DiffEntry,
   type FileToolWindow,
   type IndexedTurn,
+  type InFlightTurnStart,
   type PathIndex,
   type PendingTurn,
+  type SessionIsolateChangeCheck,
   type SessionState,
   type TurnFileStat,
   type WriteIntent,
 } from './changeTrackerTypes';
+
+export type { SessionIsolateChangeCheck };
 import {
   computeSessionsTouchedSummary,
   runRevert,
@@ -143,7 +148,15 @@ export class ChangeTracker {
   private readonly shadow = new ShadowGit();
   private readonly sessions = new Map<string, SessionState>();
   private readonly loaded = new Set<string>();
+  /** 磁盘台账 JSON 解析损坏的会话（fail-closed：隔离前先拒绝，clear/rebind/delete 时清）。 */
+  private readonly corruptLedgers = new Set<string>();
   private readonly pendingTurns = new Map<string, PendingTurn>();
+  /** 在途回合代次（clearState / discardOpenPendingTurn 递增，用于防在途 onTurnStart 快照写回僵尸 pending）。 */
+  private readonly pendingTurnGen = new Map<string, number>();
+  /** 关闭/删除代次（仅 discardOpenPendingTurn / clear 递增，rebindRoot 不递增），防 awaitRebind 期间被 discard 后装回僵尸 pending。 */
+  private readonly discardGen = new Map<string, number>();
+  /** onTurnStart 异步 awaitRebind/snapshot 窗口内的写信号暂存（完成后折叠进 PendingTurn）。 */
+  private readonly inFlightTurnStarts = new Map<string, InFlightTurnStart>();
   /** 已收到 turn.ended、但 scanTurnEnd 仍在串行链里排队的回合（FIFO）。
    *  为什么不能只靠 pendingTurns：扫描轮到执行时，下一回合可能已经 onTurnStart
    *  并安装了新 pending；此时读 pendingTurns 会把「上一回合的结束」扫成下一
@@ -174,6 +187,8 @@ export class ChangeTracker {
    *  轮询各自撞进来会重复付整份代价。键/失效口径与 diffStatShared 完全一致。 */
   private readonly diffStatDetailedCache = new Map<string, { at: number; value: Map<string, DetailedDiffEntry> }>();
   private readonly diffStatDetailedInflight = new Map<string, Promise<Map<string, DetailedDiffEntry>>>();
+  /** diff 缓存代次：clearDiffCaches 递增以隔离写盘前在飞 promise，防止旧结果回写污染 5s 缓存。 */
+  private diffCacheEpoch = 0;
   /** sessionId → 已完成台账路径规范化的根（ensureCanonicalPaths 的幂等标记）。 */
   private readonly canonicalRoots = new Map<string, string>();
   /** 台账路径索引（按 root 分账，脏了整表重建；见 pathIndexFor）。只缓存**当前
@@ -203,108 +218,174 @@ export class ChangeTracker {
 
   /** 回合开始（AI 未动手）：拍回合前快照（首个回合同时固化为该会话基线）。 */
   async onTurnStart(sessionId: string, root: string): Promise<void> {
-    await this.awaitRebind(sessionId);
-    this.ensureLoaded(sessionId);
-    this.ensureCanonicalPaths(sessionId, root);
-    this.fileToolWindows.delete(sessionId);
-    // 新回合开始 = 上一回合的窗口全部结束：残留的开放窗口（终态事件丢失）
-    // 会按 now 外推，永久压制同根其它会话的归因。
-    this.clearWriteIntents(sessionId);
-    this.sessionRoots.set(sessionId, root);
-    const s = this.state(sessionId);
-    let dirty = false;
-    // 每回合默认关闭无事件归因：本回合必须真的出现过写文件能力工具才会再打开。
-    if (s.fallbackEligible !== false) {
-      s.fallbackEligible = false;
-      dirty = true;
-    }
-    // 单调回合序号：**在任何 await 之前同步分配**。snapshot 是异步的（大根上
-    // 可达数秒），期间 rebindRoot 可能 clearState 并用新台账重建 pending；
-    // 若等到快照返回再从旧 state 对象上取号，会把已被丢弃的旧计数器写回，
-    // 「nextTurnSeq 递增」静默丢失且 pending.seq 与新台账编号脱钩。
-    const seq = s.nextTurnSeq;
-    s.nextTurnSeq = seq + 1;
-    dirty = true;
-    const hash = await this.shadow.snapshot(root, { sessionId, caller: 'onTurnStart' });
-    // 快照期间换根（rebind 已 clearState + 安装自己的新 pending）或会话被删除：
-    // 本次回合属于旧根，绝不能覆盖新 pending / 写旧基线。
-    if (this.sessions.get(sessionId) !== s || this.sessionRoots.get(sessionId) !== root) {
-      if (dirty) this.persist(sessionId);
-      return;
-    }
-    if (!hash) {
-      if (dirty) this.persist(sessionId);
-      return;
-    }
-    this.pendingTurns.set(sessionId, {
-      hash,
-      ts: Date.now(),
-      files: new Set(),
+    const startDiscardGen = this.discardGen.get(sessionId) ?? 0;
+    const inFlight: InFlightTurnStart = {
+      id: Symbol('inFlightTurnStart'),
       allowUnattributed: false,
-      toolPaths: new Map(),
-      toolStatus: new Map(),
-      shellNamed: new Set(),
+      opaqueWrites: false,
       anySuccessfulMutation: false,
-      seq,
-    });
-    // 基线自愈：**悬空的 baselineHash 必须重拍**，否则本会话的变更清单永久失明。
-    // 旧实现只在 `!s.baselineHash`（从未拍过）时写入 —— 基线对象被销毁/被 gc 后
-    // 引用一直挂着，diffStat 恒 `fatal: bad object` → changesDigest 恒返回空串 →
-    // 赛马审计拿到「（无文件改动）」并对空摘要判 FAIL（2026-09-29 事故：影子仓库
-    // 因扫描超时被误销毁，527 份台账里 504 份基线悬空）。
-    // 代价：一次 cat-file 探针（本回合已跑过整树 add -A，可忽略）。
-    const refusal = this.shadow.getRefusalReason(root);
-    if (fallback.isPermanentShadowRefusal(refusal)) {
-      // 永久判拒（drive-root / too-large）下 `hasSnapshot` 恒 false 属**假阴性**：
-      // 重拍只会把台账基线每回合改写成当前树，把「相对基线的变更」永久抹平。
-      log.debug('changes', 'baseline check skipped — shadow git refused for root', { sessionId, root, reason: refusal.reason });
-    } else {
-      const baselineAlive = s.baselineHash ? await this.shadow.hasSnapshot(root, s.baselineHash) : false;
-      if (!baselineAlive) {
-        const staleBaseline = s.baselineHash ? `${s.baselineHash.slice(0, 8)}...` : undefined;
-        const newBaseline = `${hash.slice(0, 8)}...`;
-        // 自愈链路的两个时刻都要落事件：detect（发现悬空/首拍）与 reset（已重拍），
-        // 共用同一 traceId —— 「哪条基线什么时候悬空、被换成了什么」一条 grep 就能还原。
-        const traceId = generateTraceId();
-        shadowEventBus.emitEvent({
-          timestamp: Date.now(),
-          traceId,
-          root,
-          scope: 'heal',
-          phase: 'detect',
-          status: staleBaseline ? 'warn' : 'success',
-          sessionId,
-          caller: 'onTurnStart',
-          staleBaseline,
-          newBaseline,
-        });
-        if (staleBaseline) {
-          log.warn('changes', 'baseline snapshot missing — re-baselining this session', {
-            sessionId,
-            staleBaseline,
-            root,
-          });
-        } else {
-          log.debug('changes', 'baseline hash not set — shot initial', { sessionId, root });
-        }
-        s.baselineHash = hash;
+      hasMutation: false,
+      mutationTools: new Set(),
+      shellNamed: new Set(),
+      files: new Set(),
+    };
+    this.inFlightTurnStarts.set(sessionId, inFlight);
+    try {
+      if (this.rebinds.has(sessionId)) {
+        await this.awaitRebind(sessionId);
+      }
+      if (
+        (this.discardGen.get(sessionId) ?? 0) !== startDiscardGen ||
+        this.deleted.has(sessionId) ||
+        this.inFlightTurnStarts.get(sessionId)?.id !== inFlight.id
+      ) {
+        return;
+      }
+      this.ensureLoaded(sessionId);
+      this.ensureCanonicalPaths(sessionId, root);
+      this.fileToolWindows.delete(sessionId);
+      // 新回合开始 = 上一回合的窗口全部结束：残留的开放窗口（终态事件丢失）
+      // 会按 now 外推，永久压制同根其它会话的归因。
+      this.clearWriteIntents(sessionId);
+      this.sessionRoots.set(sessionId, root);
+      const s = this.state(sessionId);
+      let dirty = false;
+      // 每回合默认关闭无事件归因：本回合必须真的出现过写文件能力工具才会再打开。
+      if (s.fallbackEligible !== false) {
+        s.fallbackEligible = false;
         dirty = true;
-        shadowEventBus.emitEvent({
-          timestamp: Date.now(),
-          traceId,
-          root,
-          scope: 'heal',
-          phase: 'reset',
-          status: 'success',
-          sessionId,
-          caller: 'onTurnStart',
-          staleBaseline,
-          newBaseline,
-        });
-        log.info('changes', 'baseline reset complete', { sessionId, newBaseline });
+      }
+      // 单调回合序号：**在任何 await 之前同步分配**。snapshot 是异步的（大根上
+      // 可达数秒），期间 rebindRoot 可能 clearState 并用新台账重建 pending；
+      // 若等到快照返回再从旧 state 对象上取号，会把已被丢弃的旧计数器写回，
+      // 「nextTurnSeq 递增」静默丢失且 pending.seq 与新台账编号脱钩。
+      const seq = s.nextTurnSeq;
+      s.nextTurnSeq = seq + 1;
+      dirty = true;
+      const gen = this.pendingTurnGen.get(sessionId) ?? 0;
+      // 仅首次拍基线时并行采集真实 Git HEAD（非 Git 仓 / 旧台账已有 baselineHash 时不白跑 git rev-parse）。
+      const baselineHeadPromise = !s.baselineHash ? readBaselineGitHead(root).catch(() => undefined) : undefined;
+      const hash = await this.shadow.snapshot(root, { sessionId, caller: 'onTurnStart' });
+      // 快照期间换根（rebind 已 clearState + 安装自己的新 pending）、会话被删除或被 close/discard：
+      // 本次回合已失效，绝不能覆盖新 pending / 写僵尸 pending。
+      if (
+        this.sessions.get(sessionId) !== s ||
+        this.sessionRoots.get(sessionId) !== root ||
+        (this.pendingTurnGen.get(sessionId) ?? 0) !== gen ||
+        (this.discardGen.get(sessionId) ?? 0) !== startDiscardGen ||
+        this.inFlightTurnStarts.get(sessionId)?.id !== inFlight.id
+      ) {
+        if (dirty) this.persist(sessionId);
+        return;
+      }
+      const preWindows = this.fileToolWindows.get(sessionId);
+      if (preWindows && preWindows.size > 0) {
+        this.fileToolWindows.delete(sessionId);
+      }
+      if (!hash) {
+        if (inFlight.hasMutation || (preWindows?.size ?? 0) > 0) {
+          s.unverifiedClosedTurn = true;
+          dirty = true;
+        }
+        if (dirty) this.persist(sessionId);
+        return;
+      }
+      this.pendingTurns.set(sessionId, {
+        hash,
+        ts: Date.now(),
+        files: new Set(inFlight.files),
+        allowUnattributed: inFlight.allowUnattributed,
+        toolPaths: new Map(),
+        toolStatus: new Map(),
+        ...(inFlight.mutationTools.size > 0 ? { mutationTools: new Set(inFlight.mutationTools) } : {}),
+        shellNamed: new Set(inFlight.shellNamed),
+        anySuccessfulMutation: inFlight.anySuccessfulMutation,
+        ...(inFlight.opaqueWrites ? { opaqueWrites: true } : {}),
+        ...(preWindows && preWindows.size > 0 ? { windows: preWindows } : {}),
+        seq,
+      });
+      if (this.inFlightTurnStarts.get(sessionId)?.id === inFlight.id) {
+        this.inFlightTurnStarts.delete(sessionId);
+      }
+      // 基线自愈：**悬空的 baselineHash 必须重拍**，否则本会话的变更清单永久失明。
+      // 旧实现只在 `!s.baselineHash`（从未拍过）时写入 —— 基线对象被销毁/被 gc 后
+      // 引用一直挂着，diffStat 恒 `fatal: bad object` → changesDigest 恒返回空串 →
+      // 赛马审计拿到「（无文件改动）」并对空摘要判 FAIL（2026-09-29 事故：影子仓库
+      // 因扫描超时被误销毁，527 份台账里 504 份基线悬空）。
+      // 代价：一次 cat-file 探针（本回合已跑过整树 add -A，可忽略）。
+      const refusal = this.shadow.getRefusalReason(root);
+      if (fallback.isPermanentShadowRefusal(refusal)) {
+        // 永久判拒（drive-root / too-large）下 `hasSnapshot` 恒 false 属**假阴性**：
+        // 重拍只会把台账基线每回合改写成当前树，把「相对基线的变更」永久抹平。
+        log.debug('changes', 'baseline check skipped — shadow git refused for root', { sessionId, root, reason: refusal.reason });
+      } else {
+        const baselineAlive = s.baselineHash ? await this.shadow.hasSnapshot(root, s.baselineHash) : false;
+        if (!baselineAlive) {
+          const staleBaseline = s.baselineHash ? `${s.baselineHash.slice(0, 8)}...` : undefined;
+          const newBaseline = `${hash.slice(0, 8)}...`;
+          // 自愈链路的两个时刻都要落事件：detect（发现悬空/首拍）与 reset（已重拍），
+          // 共用同一 traceId —— 「哪条基线什么时候悬空、被换成了什么」一条 grep 就能还原。
+          const traceId = generateTraceId();
+          shadowEventBus.emitEvent({
+            timestamp: Date.now(),
+            traceId,
+            root,
+            scope: 'heal',
+            phase: 'detect',
+            status: staleBaseline ? 'warn' : 'success',
+            sessionId,
+            caller: 'onTurnStart',
+            staleBaseline,
+            newBaseline,
+          });
+          if (staleBaseline) {
+            log.warn('changes', 'baseline snapshot missing — re-baselining this session', {
+              sessionId,
+              staleBaseline,
+              root,
+            });
+          } else {
+            log.debug('changes', 'baseline hash not set — shot initial', { sessionId, root });
+          }
+          if (this.sessions.get(sessionId) === s && this.sessionRoots.get(sessionId) === root) {
+            s.baselineHash = hash;
+            dirty = true;
+            shadowEventBus.emitEvent({
+              timestamp: Date.now(),
+              traceId,
+              root,
+              scope: 'heal',
+              phase: 'reset',
+              status: 'success',
+              sessionId,
+              caller: 'onTurnStart',
+              staleBaseline,
+              newBaseline,
+            });
+            log.info('changes', 'baseline reset complete', { sessionId, newBaseline });
+            const gitHead = staleBaseline
+              ? await readBaselineGitHead(root).catch(() => undefined)
+              : baselineHeadPromise
+                ? await baselineHeadPromise
+                : await readBaselineGitHead(root).catch(() => undefined);
+            if (
+              this.sessions.get(sessionId) === s &&
+              this.sessionRoots.get(sessionId) === root &&
+              s.baselineHash === hash
+            ) {
+              if (gitHead !== undefined) s.baselineGitHead = gitHead;
+              else delete s.baselineGitHead;
+              dirty = true;
+            }
+          }
+        }
+      }
+      if (dirty) this.persist(sessionId);
+    } finally {
+      if (this.inFlightTurnStarts.get(sessionId)?.id === inFlight.id) {
+        this.inFlightTurnStarts.delete(sessionId);
       }
     }
-    if (dirty) this.persist(sessionId);
   }
 
   /** 本回合出现了可能写工作区文件的工具（execute/edit/task/写类 MCP）。
@@ -391,7 +472,15 @@ export class ChangeTracker {
    *  整回合的 E2 内容回执链都可能被它改写 → 全部按 unknown 处理。 */
   noteOpaqueWrite(sessionId: string): void {
     const pending = this.pendingTurns.get(sessionId);
-    if (pending) pending.opaqueWrites = true;
+    if (pending) {
+      pending.opaqueWrites = true;
+      return;
+    }
+    const inFlight = this.inFlightTurnStarts.get(sessionId);
+    if (inFlight) {
+      inFlight.opaqueWrites = true;
+      inFlight.hasMutation = true;
+    }
   }
 
   /** 回合结束（turn.ended 同步到达）：标记 pending 已闭合。scanTurnEnd 可能
@@ -429,10 +518,13 @@ export class ChangeTracker {
     return sharedDiffStat(this.listHost(), root, hash, paths, ctx);
   }
 
-  /** 变更已落盘：两种 diff 缓存立刻失效（不吃 TTL 陈旧值）。 */
+  /** 变更已落盘：两种 diff 缓存与在飞表代次立刻失效（不吃 TTL 陈旧值，也防写前在飞回写污染）。 */
   private clearDiffCaches(): void {
+    this.diffCacheEpoch += 1;
     this.diffStatCache.clear();
+    this.diffStatInflight.clear();
     this.diffStatDetailedCache.clear();
+    this.diffStatDetailedInflight.clear();
   }
 
   /** list() 的 diffStat 路径域：只要本会话碰过的文件。 */
@@ -467,10 +559,24 @@ export class ChangeTracker {
   }
 
   absorb(hostId: string, srcId: string, root?: string): void {
+    const srcDirtyOpen = Boolean(hostId && srcId && hostId !== srcId && this.hasDirtyOpenTurn(srcId));
     absorbInTracker(hostId, srcId, root, this.ledgerHostOps());
+    if (srcDirtyOpen) {
+      this.ensureLoaded(hostId);
+      const hostState = this.state(hostId);
+      if (!hostState.unverifiedClosedTurn) {
+        hostState.unverifiedClosedTurn = true;
+        this.persist(hostId);
+      }
+    }
   }
 
-  async listMerged(sessionId: string, root: string, opts?: { includeSuspects?: boolean }): Promise<SessionChangeEntry[]> {
+  async listMerged(
+    sessionId: string,
+    root: string,
+    opts?: { includeSuspects?: boolean; fresh?: boolean },
+  ): Promise<SessionChangeEntry[]> {
+    if (opts?.fresh) this.clearDiffCaches();
     const audited = opts?.includeSuspects ? (await this.auditList(sessionId, root)).entries : undefined;
     return mergeChanges({
       own: await this.list(sessionId, root),
@@ -488,14 +594,89 @@ export class ChangeTracker {
   }
 
   /** 主对话口径的接受：指定路径只落到归属会话；全部接受则覆盖本会话 +
-   *  全部挂接 Builder 会话的待接受台账。 */
-  async acceptMerged(sessionId: string, root: string, path?: string): Promise<void> {
-    return runAcceptMerged(this.listHost(), sessionId, root, path);
+   *  全部挂接 Builder 会话的待接受台账（excludePaths 可跳过已提交文件）。 */
+  async acceptMerged(
+    sessionId: string,
+    root: string,
+    path?: string,
+    excludePaths?: ReadonlySet<string>,
+  ): Promise<void> {
+    return runAcceptMerged(this.listHost(), sessionId, root, path, excludePaths);
   }
 
-  /** 主对话口径的回退：指定路径落到归属会话；全部回退按会话聚合结果。 */
-  async revertMerged(sessionId: string, root: string, path?: string, force = false): Promise<SessionRevertResult> {
-    return runRevertMerged(this.listHost(), sessionId, root, path, force);
+  /** 主对话口径的回退：指定路径落到归属会话；全部回退按会话聚合结果（excludePaths 可跳过已提交文件）。 */
+  async revertMerged(
+    sessionId: string,
+    root: string,
+    path?: string,
+    force = false,
+    excludePaths?: ReadonlySet<string>,
+  ): Promise<SessionRevertResult> {
+    return runRevertMerged(this.listHost(), sessionId, root, path, force, excludePaths);
+  }
+
+  /** 读取会话基线时刻记录的真实 Git HEAD sha（'' = 当时为空仓，undefined = 非 Git 仓或旧台账）；
+   *  宿主未跑过普通回合时回退查同根挂接子会话（赛马 Builder / XAgent）。 */
+  baselineGitHeadFor(sessionId: string, root?: string): string | undefined {
+    this.ensureLoaded(sessionId);
+    const s = this.sessions.get(sessionId);
+    if (!s) return undefined;
+    if (s.baselineGitHead !== undefined) return s.baselineGitHead;
+    const hostRoot = root ?? this.sessionRoots.get(sessionId);
+    const hostRootKey = hostRoot ? pathKeyOf(hostRoot) : undefined;
+    for (const [linkedId, linkedRoot] of s.linked) {
+      if (hostRootKey && linkedRoot && pathKeyOf(linkedRoot) !== hostRootKey) continue;
+      this.ensureLoaded(linkedId);
+      const linkedHead = this.sessions.get(linkedId)?.baselineGitHead;
+      if (linkedHead !== undefined) return linkedHead;
+    }
+    return undefined;
+  }
+
+  /** 汇总本会话与全部挂接子会话按根目录映射的基线 Git HEAD（多根工作区按仓分别对齐）。 */
+  baselineGitHeadsFor(sessionId: string, root?: string): Map<string, string> {
+    this.ensureLoaded(sessionId);
+    const out = new Map<string, string>();
+    const s = this.sessions.get(sessionId);
+    if (!s) return out;
+    const hostRoot = root ?? this.sessionRoots.get(sessionId);
+    if (hostRoot && s.baselineGitHead !== undefined) {
+      out.set(hostRoot, s.baselineGitHead);
+    }
+    for (const [linkedId, linkedRoot] of s.linked) {
+      if (!linkedRoot) continue;
+      this.ensureLoaded(linkedId);
+      const linkedHead = this.sessions.get(linkedId)?.baselineGitHead;
+      if (linkedHead !== undefined && !out.has(linkedRoot)) {
+        out.set(linkedRoot, linkedHead);
+      }
+    }
+    return out;
+  }
+
+  /** 返回本会话及挂接子会话台账中全部 `touched` 规范路径（回退/接受安全闸全集核验，不受 diffStat 缓存影响）。 */
+  touchedPathsFor(sessionId: string, root: string): string[] {
+    this.ensureLoaded(sessionId);
+    this.ensureCanonicalPaths(sessionId, root);
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const addFrom = (sid: string, r: string): void => {
+      this.ensureLoaded(sid);
+      this.ensureCanonicalPaths(sid, r);
+      const st = this.sessions.get(sid);
+      if (!st) return;
+      for (const p of st.touched.keys()) {
+        const k = pathKeyOf(p);
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(p);
+      }
+    };
+    addFrom(sessionId, root);
+    for (const [linkedId, linkedRoot] of this.sessions.get(sessionId)?.linked ?? []) {
+      addFrom(linkedId, linkedRoot);
+    }
+    return out;
   }
 
   /** 单文件的 before(快照)/after(磁盘)，供 diff 视图。 */
@@ -519,8 +700,14 @@ export class ChangeTracker {
    *   - force：无视归因整文件恢复到基线（新建 = 删除）。
    * 返回 { reverted, conflicts }；动手改盘前拍反悔快照（lastUndoSafety）。
    */
-  async revert(sessionId: string, root: string, path?: string, force = false): Promise<SessionRevertResult> {
-    return runRevert(this.undoHost(), sessionId, root, path, force);
+  async revert(
+    sessionId: string,
+    root: string,
+    path?: string,
+    force = false,
+    excludePaths?: ReadonlySet<string>,
+  ): Promise<SessionRevertResult> {
+    return runRevert(this.undoHost(), sessionId, root, path, force, excludePaths);
   }
 
   /** 同步汇总多任会话的待处理改动摘要（供赛马换执行者 UI 判定，零 git spawn）。 */
@@ -650,17 +837,28 @@ export class ChangeTracker {
     return runUndoLastRevert(this.undoHost(), sessionId, root);
   }
 
-  /** 接受（保留改动、标记已接受，不动磁盘）；path 省略 = 全部。 */
-  async accept(sessionId: string, root: string, path?: string): Promise<void> {
+  /** 接受（保留改动、标记已接受，不动磁盘）；path 省略 = 全部（excludePaths 可跳过已提交文件）。 */
+  async accept(
+    sessionId: string,
+    root: string,
+    path?: string,
+    excludePaths?: ReadonlySet<string>,
+  ): Promise<void> {
     await this.awaitRebind(sessionId);
     this.clearDiffCaches(); // 变更已落盘：立刻可见，不吃 TTL 陈旧值
     this.ensureLoaded(sessionId);
     this.ensureCanonicalPaths(sessionId, root);
     const s = this.state(sessionId);
     const { diffAvailable, stat } = await fallback.loadAcceptDiffStat(this.shadow, root, s.baselineHash);
+    const excludeKeys =
+      excludePaths && excludePaths.size > 0
+        ? new Set([...excludePaths].map((p) => pathKeyOf(p)))
+        : null;
     // 入参路径统一成台账键（renderer/远端可能给正斜杠/相对形态），否则
     // `s.touched.has(abs)` 静默 miss、接受不生效。
-    const targets = (path ? [path] : [...s.touched.keys()]).map((p) => this.canonicalAbs(root, p));
+    const targets = (path ? [path] : [...s.touched.keys()])
+      .map((p) => this.canonicalAbs(root, p))
+      .filter((abs) => !excludeKeys || !excludeKeys.has(pathKeyOf(abs)));
     for (const abs of targets) {
       if (!s.touched.has(abs)) continue;
       const rel = normRel(root, abs);
@@ -699,13 +897,41 @@ export class ChangeTracker {
   clear(sessionId: string): void {
     // 墓碑：若 rebindRoot 的快照还在途，回来后不得重建已删除会话的孤儿台账。
     this.deleted.add(sessionId);
+    this.bumpDiscardGen(sessionId);
+    this.inFlightTurnStarts.delete(sessionId);
     this.clearState(sessionId);
+  }
+
+  private bumpPendingTurnGen(sessionId: string): void {
+    this.pendingTurnGen.set(sessionId, (this.pendingTurnGen.get(sessionId) ?? 0) + 1);
+  }
+
+  private bumpDiscardGen(sessionId: string): void {
+    this.discardGen.set(sessionId, (this.discardGen.get(sessionId) ?? 0) + 1);
+  }
+
+  private hasDirtyOpenTurn(sessionId: string): boolean {
+    if (this.inFlightTurnStarts.get(sessionId)?.hasMutation) return true;
+    if ((this.fileToolWindows.get(sessionId)?.size ?? 0) > 0) return true;
+    const pending = this.pendingTurns.get(sessionId);
+    return Boolean(
+      pending &&
+        !pending.closed &&
+        (pending.allowUnattributed ||
+          pending.opaqueWrites === true ||
+          pending.anySuccessfulMutation === true ||
+          pending.files.size > 0 ||
+          (pending.shellNamed?.size ?? 0) > 0 ||
+          (pending.toolPaths?.size ?? 0) > 0),
+    );
   }
 
   /** 内部清账（rebind 自用，不写墓碑）。 */
   private clearState(sessionId: string): void {
+    this.bumpPendingTurnGen(sessionId);
     this.sessions.delete(sessionId);
     this.loaded.delete(sessionId);
+    this.corruptLedgers.delete(sessionId);
     this.pendingTurns.delete(sessionId);
     this.closedPendings.delete(sessionId);
     // 窗口登记与根记忆属于该会话：不清会让丢失终态的开放窗口按 now 外推，
@@ -721,6 +947,23 @@ export class ChangeTracker {
       rmSync(this.file(sessionId), { force: true });
     } catch {
       /* ignore */
+    }
+  }
+
+  /** 会话挂起/关闭（close）时丢弃内存态未闭环在途回合；若有未扫描写信号则持久化 fail-closed 标记（保留 baselineHash 与 closedPendings）。 */
+  discardOpenPendingTurn(sessionId: string): void {
+    this.bumpDiscardGen(sessionId);
+    this.bumpPendingTurnGen(sessionId);
+    const dirtyOpen = this.hasDirtyOpenTurn(sessionId);
+    this.inFlightTurnStarts.delete(sessionId);
+    this.fileToolWindows.delete(sessionId);
+    this.clearWriteIntents(sessionId);
+    this.pendingTurns.delete(sessionId);
+    if (dirtyOpen) {
+      this.ensureLoaded(sessionId);
+      const s = this.state(sessionId);
+      s.unverifiedClosedTurn = true;
+      this.persist(sessionId);
     }
   }
 
@@ -748,12 +991,17 @@ export class ChangeTracker {
         // 回合内 (a) 失败编辑的 E2 回收被 `if (root)` 门控整段跳过（乐观归属
         // 冻结进清单），(b) shell 写窗口一个都不登记（同根并发会话无从避让）。
         this.sessionRoots.set(sessionId, root);
-        const hash = await this.shadow.snapshot(root, { sessionId, caller: 'rebindRoot' });
+        const [hash, gitHead] = await Promise.all([
+          this.shadow.snapshot(root, { sessionId, caller: 'rebindRoot' }),
+          readBaselineGitHead(root),
+        ]);
         if (!hash) return;
         // 快照期间会话被删除 → 不重建孤儿台账。
         if (this.deleted.has(sessionId)) return;
         const s = this.state(sessionId);
         s.baselineHash = hash;
+        if (gitHead !== undefined) s.baselineGitHead = gitHead;
+        else delete s.baselineGitHead;
         // clearState 已把 nextTurnSeq 重置为 1（新根 = 新台账）；换根后的回合
         // 仍需要一个单调序号供 markPrompt/undo 使用。
         const seq = s.nextTurnSeq;
@@ -1075,11 +1323,158 @@ export class ChangeTracker {
    *  文件出现两份键（清单双行；回退只摘掉规范键，旧键下次又把文件复活）。
    *  ensureLoaded 时根未知，故在首次拿到 root 的入口惰性执行；同一会话同一
    *  根只跑一次（rebind/清账会重置标记）。 */
+  private shadowCheckForRoot(root: string): { refusal: ShadowRefusal | null; unavailable: boolean } {
+    if (!root) return { refusal: null, unavailable: false };
+    const recordedRefusal = this.shadow.getRefusalReason(root);
+    const driveRootRefusal: ShadowRefusal | null =
+      !recordedRefusal && isDriveRoot(root) && !this.shadow.limits.allowDriveRoot
+        ? { reason: 'drive-root' }
+        : null;
+    const refusal = recordedRefusal ?? driveRootRefusal;
+    return {
+      refusal,
+      unavailable: refusal !== null || this.shadow.hadRecentDiffFailure(root),
+    };
+  }
+
+  /** 派生隔离 Worktree 前的轻量只读门禁检查（绝不调用 shadow.ensure 触发慢扫）。 */
+  async inspectForIsolate(sessionId: string, root: string): Promise<SessionIsolateChangeCheck> {
+    await this.awaitRebind(sessionId);
+    this.ensureLoaded(sessionId);
+    let ledgerUnavailable = this.corruptLedgers.has(sessionId);
+
+    const rootShadow = this.shadowCheckForRoot(root);
+    let shadowRefusal = rootShadow.refusal;
+    let shadowUnavailable = rootShadow.unavailable;
+
+    const pending = this.pendingTurns.get(sessionId);
+    const inFlight = this.inFlightTurnStarts.get(sessionId);
+    const hasPrePendingWin = (this.fileToolWindows.get(sessionId)?.size ?? 0) > 0;
+    const closedList = this.closedPendings.get(sessionId) ?? [];
+    let closedScanPending = closedList.length > 0 || pending?.closed === true;
+    let openTurnPending = Boolean((pending && !pending.closed) || inFlight);
+    let openTurnUnverifiedWrite = Boolean(
+      (pending &&
+        !pending.closed &&
+        (pending.allowUnattributed || pending.opaqueWrites || pending.anySuccessfulMutation)) ||
+        inFlight?.hasMutation ||
+        hasPrePendingWin,
+    );
+
+    const s = this.sessions.get(sessionId);
+    const hasBaseline = Boolean(s?.baselineHash);
+    let missingBaselineAfterTurns = Boolean(s && s.nextTurnSeq > 1 && !s.baselineHash);
+    let unverifiedClosedTurn = Boolean(s?.unverifiedClosedTurn);
+
+    const changedPaths = new Map<string, string>();
+    const addChangedPath = (targetRoot: string, rawPath: string): void => {
+      const effectiveRoot = targetRoot || root;
+      const abs = effectiveRoot ? pathOpsForPaths(effectiveRoot, rawPath).resolve(effectiveRoot, rawPath) : rawPath;
+      const rel = effectiveRoot ? this.relOf(effectiveRoot, abs) : rawPath;
+      const scopeKey = effectiveRoot ? pathKeyOf(effectiveRoot) : '';
+      const dedupKey = `${scopeKey}\u0000${rel}`;
+      if (!changedPaths.has(dedupKey)) {
+        changedPaths.set(dedupKey, abs);
+      }
+    };
+    const collectPending = (targetRoot: string, p: PendingTurn): void => {
+      for (const path of p.files) addChangedPath(targetRoot, path);
+      if (p.shellNamed) for (const path of p.shellNamed) addChangedPath(targetRoot, path);
+      if (p.toolPaths) {
+        for (const paths of p.toolPaths.values()) {
+          for (const path of paths) addChangedPath(targetRoot, path);
+        }
+      }
+    };
+    const collectSession = (targetRoot: string, state: SessionState | undefined): void => {
+      if (!state) return;
+      for (const path of state.touched.keys()) addChangedPath(targetRoot, path);
+      for (const path of state.accepted.keys()) addChangedPath(targetRoot, path);
+    };
+
+    collectSession(root, s);
+    if (pending) collectPending(root, pending);
+    if (inFlight) {
+      for (const path of inFlight.files) addChangedPath(root, path);
+      for (const path of inFlight.shellNamed) addChangedPath(root, path);
+    }
+    for (const closed of closedList) collectPending(root, closed);
+
+    if (s && s.linked.size > 0) {
+      const queue: Array<{ id: string; sourceRoot: string }> = [...s.linked.entries()].map(([id, sourceRoot]) => ({
+        id,
+        sourceRoot,
+      }));
+      const visited = new Set<string>([sessionId]);
+      while (queue.length > 0) {
+        const next = queue.shift()!;
+        if (visited.has(next.id)) continue;
+        visited.add(next.id);
+        await this.awaitRebind(next.id);
+        this.ensureLoaded(next.id);
+        if (this.corruptLedgers.has(next.id)) ledgerUnavailable = true;
+
+        const linkedRoot = next.sourceRoot || this.sessionRoots.get(next.id) || root;
+        const linkedShadow = this.shadowCheckForRoot(linkedRoot);
+        if (linkedShadow.unavailable) shadowUnavailable = true;
+        if (!shadowRefusal && linkedShadow.refusal) shadowRefusal = linkedShadow.refusal;
+
+        const lp = this.pendingTurns.get(next.id);
+        const lInFlight = this.inFlightTurnStarts.get(next.id);
+        const lPreWin = (this.fileToolWindows.get(next.id)?.size ?? 0) > 0;
+        const lClosed = this.closedPendings.get(next.id) ?? [];
+        if (lClosed.length > 0 || lp?.closed === true) closedScanPending = true;
+        if ((lp && !lp.closed) || lInFlight) {
+          openTurnPending = true;
+        }
+        if (
+          (lp && !lp.closed && (lp.allowUnattributed || lp.opaqueWrites || lp.anySuccessfulMutation)) ||
+          lInFlight?.hasMutation ||
+          lPreWin
+        ) {
+          openTurnUnverifiedWrite = true;
+        }
+        const ls = this.sessions.get(next.id);
+        if (ls && ls.nextTurnSeq > 1 && !ls.baselineHash) missingBaselineAfterTurns = true;
+        if (ls?.unverifiedClosedTurn) unverifiedClosedTurn = true;
+        collectSession(linkedRoot, ls);
+        if (lp) collectPending(linkedRoot, lp);
+        if (lInFlight) {
+          for (const path of lInFlight.files) addChangedPath(linkedRoot, path);
+          for (const path of lInFlight.shellNamed) addChangedPath(linkedRoot, path);
+        }
+        for (const c of lClosed) collectPending(linkedRoot, c);
+
+        if (ls && ls.linked.size > 0) {
+          for (const [childId, childRoot] of ls.linked.entries()) {
+            if (!visited.has(childId)) queue.push({ id: childId, sourceRoot: childRoot });
+          }
+        }
+      }
+    }
+
+    return {
+      shadowUnavailable,
+      shadowRefusal,
+      ledgerUnavailable,
+      closedScanPending,
+      openTurnPending,
+      openTurnUnverifiedWrite,
+      unverifiedClosedTurn,
+      inFlightScan: closedScanPending || openTurnPending,
+      hasBaseline,
+      missingBaselineAfterTurns,
+      changedCount: changedPaths.size,
+      ...(changedPaths.size > 0 ? { changedAbsPaths: [...changedPaths.values()] } : {}),
+    };
+  }
+
   private ledgerHost(): LedgerCodecHost {
     return {
       dir: this.dir,
       file: (sessionId) => this.file(sessionId),
       loaded: this.loaded,
+      corruptLedgers: this.corruptLedgers,
       canonicalRoots: this.canonicalRoots,
       sessions: this.sessions,
       canonicalAbs: (root, rawPath) => this.canonicalAbs(root, rawPath),
@@ -1140,6 +1535,7 @@ export class ChangeTracker {
     return {
       sessions: this.sessions,
       pendingTurns: this.pendingTurns,
+      inFlightTurnStarts: this.inFlightTurnStarts,
       fileToolWindows: this.fileToolWindows,
       writeIntents: this.writeIntents,
       sessionRoots: this.sessionRoots,
@@ -1156,6 +1552,7 @@ export class ChangeTracker {
   }
 
   private listHost(): ChangeListHost {
+    const self = this;
     return {
       shadow: this.shadow,
       sessions: this.sessions,
@@ -1163,6 +1560,9 @@ export class ChangeTracker {
       diffStatInflight: this.diffStatInflight,
       diffStatDetailedCache: this.diffStatDetailedCache,
       diffStatDetailedInflight: this.diffStatDetailedInflight,
+      get diffCacheEpoch(): number {
+        return self.diffCacheEpoch;
+      },
       awaitRebind: (sessionId) => this.awaitRebind(sessionId),
       ensureLoaded: (sessionId) => this.ensureLoaded(sessionId),
       ensureCanonicalPaths: (sessionId, root) => this.ensureCanonicalPaths(sessionId, root),
@@ -1174,8 +1574,8 @@ export class ChangeTracker {
       isForeign: (sessionId, root, rel, abs) => this.isForeign(sessionId, root, rel, abs),
       resolveOwner: (sessionId, abs) => this.resolveOwner(sessionId, abs),
       rootFor: (sessionId, ownerId, fallbackRoot) => this.rootFor(sessionId, ownerId, fallbackRoot),
-      accept: (sessionId, root, path) => this.accept(sessionId, root, path),
-      revert: (sessionId, root, path, force) => this.revert(sessionId, root, path, force),
+      accept: (sessionId, root, path, excludePaths) => this.accept(sessionId, root, path, excludePaths),
+      revert: (sessionId, root, path, force, excludePaths) => this.revert(sessionId, root, path, force, excludePaths),
     };
   }
 

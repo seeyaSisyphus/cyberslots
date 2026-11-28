@@ -255,3 +255,45 @@ describe('DiffOverview（git gutter 概览条）点击热区扩大', () => {
     expect(topHitTop + parseFloat(topBar.style.top)).toBeCloseTo(0, 1);
   });
 });
+
+describe('FilePreview 窄宽顶栏防重叠', () => {
+  it('长文件名在 FileLabel 中挂载 max-w-full + truncate 且目录前缀优先收缩，右侧按钮均不收缩', async () => {
+    const longPath = '/w/assets/vendor/aliplayer.min.js%3Fv=2025111801';
+    const { container } = await mount(<FilePreview path={longPath} root={ROOT} sessionId={SID} onClose={vi.fn()} />);
+    await settle();
+
+    const header = container.querySelector<HTMLElement>('[data-file-preview-ready] > div');
+    expect(header?.className).toContain('min-w-0');
+
+    const spans = Array.from(header!.querySelectorAll('span'));
+    const dirSpan = spans.find((el) => el.children.length === 0 && el.textContent === 'assets/vendor/');
+    const nameSpan = spans.find((el) => el.children.length === 0 && el.textContent === 'aliplayer.min.js%3Fv=2025111801');
+    expect(dirSpan?.className).toContain('min-w-0');
+    expect(dirSpan?.className).toContain('truncate');
+    expect(nameSpan?.className).toContain('max-w-full');
+    expect(nameSpan?.className).toContain('shrink-0');
+    expect(nameSpan?.className).toContain('truncate');
+
+    // 右侧全部操作按钮与 OpenInMenu 外层均带 shrink-0，窄宽下保持各自槽位
+    const headerButtons = Array.from(header!.querySelectorAll<HTMLButtonElement>('button'));
+    expect(headerButtons.length).toBeGreaterThanOrEqual(4);
+    for (const btn of headerButtons) {
+      expect(btn.className).toContain('shrink-0');
+    }
+    const openInWrapper = header!.querySelector<HTMLElement>('.relative');
+    expect(openInWrapper?.className).toContain('shrink-0');
+  });
+
+  it('无目录前缀的根路径长文件名同样挂载 max-w-full + truncate', async () => {
+    const rootLongPath = '/w/aliplayer.min.js%3Fv=2025111801';
+    const { container } = await mount(<FilePreview path={rootLongPath} root={ROOT} sessionId={SID} onClose={vi.fn()} />);
+    await settle();
+
+    const header = container.querySelector<HTMLElement>('[data-file-preview-ready] > div');
+    const nameSpan = Array.from(header!.querySelectorAll('span')).find(
+      (el) => el.children.length === 0 && el.textContent === 'aliplayer.min.js%3Fv=2025111801',
+    );
+    expect(nameSpan?.className).toContain('max-w-full');
+    expect(nameSpan?.className).toContain('truncate');
+  });
+});

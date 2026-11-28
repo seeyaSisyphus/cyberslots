@@ -9,15 +9,24 @@
  */
 
 import { useState } from 'react';
-import { FileDiff, Info } from 'lucide-react';
+import { FileDiff, GitCommitHorizontal, Info } from 'lucide-react';
 
 import type { SessionChangeEntry } from '@shared/ipc';
+import { summarizeChanges } from '@shared/changesVisibility';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { changeStatCh, DiffStat } from './changeStats';
 import { FileLabel } from './changedFilePath';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import { RailHeaderRow, RailLeadSpacer, RailMetrics, RailRow, RailTrail } from './railRow';
+import {
+  RailHeaderRow,
+  RailLeadIcon,
+  RailLeadSpacer,
+  RailMetrics,
+  RailRow,
+  RailSubgroupToggle,
+  RailTrail,
+} from './railRow';
 import { Tip } from './Tip';
 
 /** 中性标注 chip 的统一视觉：10px 小字号、弱描边/弱底、不抢路径与统计的主层级。
@@ -26,7 +35,7 @@ const CHANGE_CHIP_CLASS =
   'shrink-0 self-center whitespace-nowrap rounded border border-line/60 bg-bg-input/40 px-1 text-[10px] leading-4 text-ink-faint';
 
 /**
- * 变更行的中性标注 chip（外部已改 / 纯格式 / 含格式）。
+ * 变更行的中性标注 chip（已暂存 / 部分已提交 / 已忽略 / 外部已改 / 纯格式 / 含格式）。
  * 唯一渲染真源：ChangesBar 与 WorkspacePanel 共用，保证两处口径一致。
  * 解释文本以 sr-only 附在 chip 内进入行按钮可访问名；无字段返回 null。
  * 刻意不渲染 verified —— 内容校验结论不做主列表徽标。
@@ -34,6 +43,13 @@ const CHANGE_CHIP_CLASS =
 export function ChangeEntryChips({ entry }: { entry: SessionChangeEntry }): JSX.Element | null {
   const t = useT();
   const chips: { label: string; hint: string }[] = [];
+  if (entry.gitState === 'staged') {
+    chips.push({ label: t('changesStagedChip'), hint: t('changesStagedTip') });
+  } else if (entry.gitState === 'partial') {
+    chips.push({ label: t('changesPartialChip'), hint: t('changesPartialTip') });
+  } else if (entry.gitState === 'ignored') {
+    chips.push({ label: t('changesIgnoredChip'), hint: t('changesIgnoredTip') });
+  }
   if (entry.externalModified === true) {
     chips.push({ label: t('changesExternalChip'), hint: t('changesExternalTip') });
   }
@@ -59,9 +75,12 @@ export function ChangeEntryChips({ entry }: { entry: SessionChangeEntry }): JSX.
 }
 
 /** 行级 tooltip 的标注说明段（与 {@link ChangeEntryChips} 同源）：
- *  调用方按「路径 · 外部已改说明 · 格式说明」合成，全行只出现一个 tooltip。 */
+ *  调用方按「路径 · Git 状态说明 · 外部已改说明 · 格式说明」合成，全行只出现一个 tooltip。 */
 export function changeEntryTips(entry: SessionChangeEntry, t: ReturnType<typeof useT>): string[] {
   const tips: string[] = [];
+  if (entry.gitState === 'staged') tips.push(t('changesStagedTip'));
+  else if (entry.gitState === 'partial') tips.push(t('changesPartialTip'));
+  else if (entry.gitState === 'ignored') tips.push(t('changesIgnoredTip'));
   if (entry.externalModified === true) tips.push(t('changesExternalTip'));
   if (entry.formatting?.only === true) {
     tips.push(t('changesFormatOnlyTip'));
@@ -84,14 +103,72 @@ export default function ChangesBar({
 }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
+  // 部分提交时，输入框上方紧凑展开区里「已提交」子组默认折叠，优先露出待提交项。
+  const [committedOpen, setCommittedOpen] = useState(false);
   // 行内目录前缀以会话 cwd 为基准（影子 git 跟踪根 = cwd）。
   const cwd = useChatStore((s) => s.sessions.find((x) => x.id === sessionId)?.cwd ?? '');
-  // 合计只计 tracked 条目 —— git 不可见条目恒 0/0，展示出来反而误导。
+  const summary = summarizeChanges(entries);
   const tracked = entries.filter((e) => e.tracked !== false);
-  const adds = tracked.reduce((n, e) => n + e.adds, 0);
-  const dels = tracked.reduce((n, e) => n + e.dels, 0);
   // 统计列宽：合计 + 全部 tracked 行一起取最长「+N」「−N」（tracked:false 行无统计，不参与）。
-  const statCh = changeStatCh([...tracked, { adds, dels }]);
+  const statCh = changeStatCh([...tracked, { adds: summary.activeAdds, dels: summary.activeDels }]);
+
+  const title = summary.allCommitted
+    ? t('wsChangesAllCommitted', { n: summary.committedCount })
+    : summary.partialCommitted
+      ? t('wsChangesPendingCount', { n: summary.uncommittedCount })
+      : t('wsChangesCount', { n: entries.length });
+
+  const renderEntryRow = (e: SessionChangeEntry, committedRow: boolean): JSX.Element => {
+    const untracked = e.tracked === false;
+    const tips = committedRow
+      ? [e.path, t('wsCommittedTip'), ...changeEntryTips(e, t)]
+      : [e.path, ...changeEntryTips(e, t)];
+    return (
+      <RailRow as="li" key={e.path} className={`text-ui ${committedRow ? 'opacity-70 transition-opacity hover:opacity-100' : ''}`}>
+        {committedRow ? (
+          <RailLeadIcon tone="text-ok">
+            <GitCommitHorizontal size={11} />
+          </RailLeadIcon>
+        ) : (
+          <RailLeadSpacer />
+        )}
+        {untracked ? (
+          // 影子 git 不可见（嵌套仓库/目录外）：无行数、不提供 diff 跳转。
+          <>
+            <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <FileLabel path={e.path} name={e.name} root={cwd} faint />
+              <ChangeEntryChips entry={e} />
+              <Tip content={t('wsUntrackedFileTitle')}>
+                <span className="shrink-0 self-center text-ink-faint">
+                  <Info size={12} />
+                </span>
+              </Tip>
+            </span>
+            <RailTrail />
+          </>
+        ) : (
+          <>
+            <Tip content={tips.join(' · ')}>
+              <button
+                onClick={() => useChatStore.getState().requestChangePreview(sessionId, e.path)}
+                className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left"
+              >
+                <FileLabel path={e.path} name={e.name} root={cwd} faint={committedRow} tip={false} />
+                <ChangeEntryChips entry={e} />
+                {!committedRow && e.status === 'accepted' && (
+                  <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
+                )}
+              </button>
+            </Tip>
+            <RailMetrics>
+              <DiffStat adds={e.adds} dels={e.dels} ch={statCh} />
+            </RailMetrics>
+            <RailTrail />
+          </>
+        )}
+      </RailRow>
+    );
+  };
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
@@ -99,11 +176,26 @@ export default function ChangesBar({
           R-32、指标列右缘恒 R-56 —— 与全部同类行条逐像素贯通（契约 256 / 441 / 542）。 */}
       <RailHeaderRow
         icon={<FileDiff size={13} strokeWidth={2} />}
-        iconTone="text-ink-soft"
-        title={t('wsChangesCount', { n: entries.length })}
+        iconTone={summary.allCommitted ? 'text-ok' : 'text-ink-soft'}
+        title={title}
+        badge={
+          summary.partialCommitted ? (
+            <span className="shrink-0 text-[11px] text-ok">
+              · {t('wsChangesCommittedCount', { n: summary.committedCount })}
+            </span>
+          ) : undefined
+        }
         onClick={() => setOpen(!open)}
         expanded={open}
-        metrics={<DiffStat adds={adds} dels={dels} ch={statCh} />}
+        metrics={
+          summary.allCommitted ? (
+            <span className="opacity-60">
+              <DiffStat adds={summary.activeAdds} dels={summary.activeDels} ch={statCh} />
+            </span>
+          ) : (
+            <DiffStat adds={summary.activeAdds} dels={summary.activeDels} ch={statCh} />
+          )
+        }
         dismiss={{
           label: t('changesDismissHint'),
           onClick: () => useChatStore.getState().dismissChanges(sessionId, dismissKey),
@@ -112,50 +204,32 @@ export default function ChangesBar({
       <CollapsibleGroup expanded={open}>
         {/* 清单行与主行同一网格（<RailRow as="li">）：无图标行用 <RailLeadSpacer> 占位，
             文件名仍起于 36px；统计列落 RailMetrics，与主行合计同一条 R-56 垂线。 */}
-        <ul className="no-scrollbar max-h-44 space-y-1 overflow-y-auto pb-2 pt-0.5">
-          {entries.map((e) => {
-            const untracked = e.tracked === false;
-            return (
-              <RailRow as="li" key={e.path} className="text-ui">
-                <RailLeadSpacer />
-                {untracked ? (
-                  // 影子 git 不可见（嵌套仓库/目录外）：无行数、不提供 diff 跳转。
-                  <>
-                    <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                      <FileLabel path={e.path} name={e.name} root={cwd} faint />
-                      <ChangeEntryChips entry={e} />
-                      <Tip content={t('wsUntrackedFileTitle')}>
-                        <span className="shrink-0 self-center text-ink-faint">
-                          <Info size={12} />
-                        </span>
-                      </Tip>
-                    </span>
-                    <RailTrail />
-                  </>
-                ) : (
-                  <>
-                    <Tip content={[e.path, ...changeEntryTips(e, t)].join(' · ')}>
-                      <button
-                        onClick={() => useChatStore.getState().requestChangePreview(sessionId, e.path)}
-                        className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left"
-                      >
-                        <FileLabel path={e.path} name={e.name} root={cwd} tip={false} />
-                        <ChangeEntryChips entry={e} />
-                        {e.status === 'accepted' && (
-                          <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
-                        )}
-                      </button>
-                    </Tip>
-                    <RailMetrics>
-                      <DiffStat adds={e.adds} dels={e.dels} ch={statCh} />
-                    </RailMetrics>
-                    <RailTrail />
-                  </>
-                )}
-              </RailRow>
-            );
-          })}
-        </ul>
+        <div className="no-scrollbar max-h-44 overflow-y-auto pb-2 pt-0.5">
+          {summary.partialCommitted ? (
+            <>
+              <ul className="space-y-1">
+                {summary.uncommitted.map((e) => renderEntryRow(e, false))}
+              </ul>
+              <RailSubgroupToggle
+                label={t('wsChangesCommittedSection', { n: summary.committedCount })}
+                expanded={committedOpen}
+                onClick={() => setCommittedOpen((v) => !v)}
+                tone="text-ok/85"
+              />
+              <CollapsibleGroup expanded={committedOpen}>
+                <ul className="space-y-1 pt-0.5">
+                  {summary.committed.map((e) => renderEntryRow(e, true))}
+                </ul>
+              </CollapsibleGroup>
+            </>
+          ) : (
+            <ul className="space-y-1">
+              {(summary.allCommitted ? summary.committed : entries).map((e) =>
+                renderEntryRow(e, summary.allCommitted),
+              )}
+            </ul>
+          )}
+        </div>
       </CollapsibleGroup>
     </div>
   );

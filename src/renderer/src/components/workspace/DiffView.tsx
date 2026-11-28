@@ -23,6 +23,7 @@ import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { AlignJustify, ChevronRight, Columns2, FileCode, MessageSquarePlus, RotateCcw, Rows2, Send, Trash2, X } from 'lucide-react';
 
 import type { SessionChangeDiff } from '@shared/ipc';
+import type { ChangeGitState } from '@shared/changesVisibility';
 import type { DiffComment } from '@shared/types';
 import { buildDiffCommentsPrompt, unsentDiffComments } from '@shared/diffComments';
 import { BrandHero } from '../brand';
@@ -62,6 +63,7 @@ export default function DiffView({
   path,
   nonce,
   canRevert = true,
+  gitState,
   root,
   showRootName,
   onClose,
@@ -70,8 +72,10 @@ export default function DiffView({
   sessionId: string;
   path: string;
   nonce: number;
-  /** 已接受文件只读查看 diff，隐藏回退按钮。 */
+  /** 已接受或已提交文件只读查看 diff，隐藏回退按钮。 */
   canRevert?: boolean;
+  /** 相对真实 Git HEAD 的提交态（头部展示状态徽标与语义提示）。 */
+  gitState?: ChangeGitState;
   /** 归属 workspace 根 — header 目录前缀口径与 ChangesList 一致。 */
   root: string;
   /** 多根 workspace：目录前缀补 root 名。 */
@@ -343,13 +347,41 @@ export default function DiffView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2">
-        {/* 文件名恒完整从左起：截断只发生在弱化目录前缀（与 ChangesList 同组件同口径） */}
+      <div className="flex min-w-0 shrink-0 items-center gap-2 border-b border-line px-3 py-2">
+        {/* 截断只发生在弱化目录前缀，文件名不足时再省略（与 ChangesList 同组件同口径） */}
         <span className="min-w-0 flex-1 text-ui font-medium">
           <FileLabel path={path} name={name} root={root} showRootName={showRootName} />
         </span>
-        <span className="font-mono text-[11px] text-ok">+{adds}</span>
-        <span className="font-mono text-[11px] text-err">−{dels}</span>
+        {gitState === 'committed' && (
+          <Tip content={t('wsCommittedTip')}>
+            <span className="shrink-0 rounded bg-ok/10 px-1.5 py-0.5 text-[10px] font-medium text-ok">
+              {t('wsCommittedFile')}
+            </span>
+          </Tip>
+        )}
+        {gitState === 'partial' && (
+          <Tip content={t('changesPartialTip')}>
+            <span className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px] text-ink-faint">
+              {t('changesPartialChip')}
+            </span>
+          </Tip>
+        )}
+        {gitState === 'staged' && (
+          <Tip content={t('changesStagedTip')}>
+            <span className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px] text-ink-faint">
+              {t('changesStagedChip')}
+            </span>
+          </Tip>
+        )}
+        {gitState === 'ignored' && (
+          <Tip content={t('changesIgnoredTip')}>
+            <span className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px] text-ink-faint">
+              {t('changesIgnoredChip')}
+            </span>
+          </Tip>
+        )}
+        <span className="shrink-0 font-mono text-[11px] text-ok">+{adds}</span>
+        <span className="shrink-0 font-mono text-[11px] text-err">−{dels}</span>
         {/* 布局切换（对标 VS Code diff 的 Inline / Side by Side）：选择跨会话记忆 */}
         <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-line p-0.5">
           <Tip content={t('diffLayoutInline')}>
@@ -372,7 +404,7 @@ export default function DiffView({
         <Tip content={t('diffCommentAddFile')}>
           <button
             onClick={() => { setCommentLine(0); setCommentDraft(''); }}
-            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+            className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
           >
             <MessageSquarePlus size={13} />
           </button>
@@ -382,7 +414,7 @@ export default function DiffView({
             <button
               onClick={() => void sendComments()}
               disabled={sendingComments}
-              className="flex items-center gap-1 rounded-md bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-accent/25 disabled:opacity-40"
+              className="flex shrink-0 items-center gap-1 rounded-md bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-accent/25 disabled:opacity-40"
             >
               <Send size={11} />
               {unsent.length}
@@ -393,7 +425,7 @@ export default function DiffView({
           <Tip content={t('diffCommentsClearSent')}>
             <button
               onClick={() => useChatStore.getState().clearSentDiffComments(sessionId, path)}
-              className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+              className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
             >
               <Trash2 size={12} />
             </button>
@@ -404,7 +436,7 @@ export default function DiffView({
           <Tip content={t('diffOpenFullFile')}>
             <button
               onClick={() => void requestFilePreviewWithFeedback(sessionId, path)}
-              className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+              className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
             >
               <FileCode size={13} />
             </button>
@@ -414,16 +446,21 @@ export default function DiffView({
           <Tip content={t('wsRevertFileTitle')}>
             <button
               onClick={onRevert}
-              className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-err"
+              className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-err"
             >
               <RotateCcw size={13} />
             </button>
           </Tip>
         )}
-        <Tip content={t('close')}><button onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink">
+        <Tip content={t('close')}><button onClick={onClose} className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink">
           <X size={14} />
         </button></Tip>
       </div>
+      {gitState === 'partial' && (
+        <div className="shrink-0 border-b border-line/60 bg-bg-panel/60 px-3 py-1.5 text-[11px] text-ink-soft">
+          {t('changesPartialTip')}
+        </div>
+      )}
       {layout === 'inline' ? (
         <div ref={bodyRef} className="min-h-0 flex-1 overflow-auto font-mono text-[11.5px] leading-5">
           {segments === null ? loadingBlock : (

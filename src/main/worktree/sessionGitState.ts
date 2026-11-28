@@ -1,0 +1,943 @@
+/**
+ * sessionGitState — 会话变更文件相对真实 Git 仓库 HEAD 的只读提交态核验（唯一真源）。
+ *
+ * 服务两条链路：
+ *  1. `countUncommittedSessionPaths`：转入隔离 Worktree 预检（fail-closed 核验本会话
+ *     改动是否已全部干净提交进 HEAD）；
+ *  2. `classifySessionChangeGitStates`：文件变更 Rail 与文件变更 Tab 的逐文件提交态分类
+ *     （uncommitted / staged / partial / committed / ignored），支持多根工作区、大小写不敏感
+ *     文件系统、符号链接双向核验、嵌套仓库豁免、单飞并发去重，全链路只读 `GIT_OPTIONAL_LOCKS=0`。
+ */
+
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+
+import type { ChangeGitState } from '@shared/changesVisibility';
+
+import { pathOpsForPaths } from '../util/pathFlavor';
+import { canonicalWorkspaceRoot, workspacePathKey } from '../workspace/workspacePaths';
+import { existsOnDisk, gitRaw, gitRead, gitReadExact, LIT, porcelainStatus } from './gitRunner';
+
+const COMMIT_CHECK_CHUNK_MAX_PATHS = 100;
+const COMMIT_CHECK_CHUNK_MAX_CHARS = 12_000;
+const GIT_SHA_RE = /^[0-9a-f]{40,64}$/i;
+
+export interface SessionChangeGitInput {
+  readonly path: string;
+  readonly status?: 'modified' | 'added' | 'deleted' | 'accepted';
+  readonly tracked?: boolean;
+}
+
+export interface ClassifySessionChangesOptions {
+  /** 会话基线时刻的真实 Git HEAD sha（'' = 当时为空仓无 commit，undefined = 未知/旧台账）。 */
+  baselineGitHead?: string;
+  /** `baselineGitHead` 所属的会话根目录（多根工作区下避免跨仓错配 HEAD）。 */
+  baselineGitRoot?: string;
+  /** 多根工作区按目录根映射的基线 HEAD（rootPath → sha / ''），优先于单根 baselineGitHead。 */
+  baselineGitHeads?: ReadonlyMap<string, string>;
+  /** 跳过单飞共享表，强制现场现查（回退/接受安全闸必传，严禁读提交前在飞承诺）。 */
+  fresh?: boolean;
+}
+
+export interface ClassifySessionChangesDetailedResult {
+  readonly states: Map<string, ChangeGitState>;
+  /** 有效 Git 仓库且存在 HEAD，但 git status / 忽略探测失败（安全闸据此 fail-closed）。 */
+  readonly checkFailed: boolean;
+}
+
+function chunkPathspecs(paths: readonly string[]): string[][] {
+  const chunks: string[][] = [];
+  let cur: string[] = [];
+  let curChars = 0;
+  for (const p of paths) {
+    if (
+      cur.length > 0 &&
+      (cur.length >= COMMIT_CHECK_CHUNK_MAX_PATHS || curChars + p.length + 1 > COMMIT_CHECK_CHUNK_MAX_CHARS)
+    ) {
+      chunks.push(cur);
+      cur = [];
+      curChars = 0;
+    }
+    cur.push(p);
+    curChars += p.length + 1;
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks;
+}
+
+function normalizeRepoRelKey(rel: string, caseInsensitive: boolean): string {
+  const clean = rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  return caseInsensitive ? clean.toLowerCase() : clean;
+}
+
+function isRelativeEscape(rel: string, pathSep: string): boolean {
+  return !rel || rel === '.' || rel === '..' || rel.startsWith(`..${pathSep}`) || rel.startsWith('../') || isAbsolute(rel);
+}
+
+/** 仅解析最近存在祖先目录的真实路径（不追踪末段文件本身的符号链接），
+ *  既打通符号链接目录（如 .claude/skills → .agents/skills、macOS /tmp → /private/tmp），
+ *  又保留未跟踪叶节点符号链接本体供 git status 检出。 */
+function canonicalizeAncestorDir(absPath: string): string {
+  const leaf = basename(absPath);
+  const startDir = dirname(absPath);
+  if (startDir === absPath) return absPath;
+  const tail: string[] = [];
+  let cur = startDir;
+  for (;;) {
+    try {
+      const real = realpathSync.native(cur);
+      return tail.length > 0 ? join(real, ...tail.reverse(), leaf) : join(real, leaf);
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return absPath;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function toRepoRel(
+  rawTop: string,
+  canonicalTop: string,
+  abs: string,
+): { abs: string; rel: string } | null {
+  let rel = relative(canonicalTop, abs);
+  if (isRelativeEscape(rel, sep) && workspacePathKey(rawTop) !== workspacePathKey(canonicalTop)) {
+    const rawRel = relative(rawTop, abs);
+    if (!isRelativeEscape(rawRel, sep)) {
+      rel = rawRel;
+    }
+  }
+  if (isRelativeEscape(rel, sep)) return null;
+  const posixRel = rel.split(sep).join('/').replace(/^\.\//, '');
+  if (!posixRel || posixRel === '.' || posixRel === '..' || posixRel.startsWith('../')) return null;
+  if (posixRel === '.git' || posixRel.startsWith('.git/')) return null;
+  return { abs: join(canonicalTop, ...posixRel.split('/')), rel: posixRel };
+}
+
+function hasNestedGitRoot(canonicalTop: string, abs: string, cache: Map<string, boolean>): boolean {
+  const topKey = workspacePathKey(canonicalTop);
+  const checkDir = (dir: string): boolean => {
+    const key = workspacePathKey(dir);
+    const hit = cache.get(key);
+    if (hit !== undefined) return hit;
+    const has = existsSync(join(dir, '.git'));
+    cache.set(key, has);
+    return has;
+  };
+  if (workspacePathKey(abs) !== topKey && checkDir(abs)) return true;
+  let dir = dirname(abs);
+  for (;;) {
+    const key = workspacePathKey(dir);
+    if (key === topKey) return false;
+    if (checkDir(dir)) return true;
+    const parent = dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
+/** 将单条会话路径解析为需要在仓库内核验的相对路径集合（叶节点符号链接返回 [链本体, 目标]）；
+ *  逃出检出根、指向仓外/嵌套仓或不可读时返回 null。 */
+function resolveSessionPathCandidates(
+  rawTop: string,
+  canonicalTop: string,
+  rawAbs: string,
+  folderPairs: ReadonlyArray<{ raw: string; canonical: string }>,
+  nestedCache: Map<string, boolean>,
+): string[] | null {
+  let abs = rawAbs;
+  for (const pair of folderPairs) {
+    if (workspacePathKey(pair.raw) === workspacePathKey(pair.canonical)) continue;
+    const ops = pathOpsForPaths(pair.raw, rawAbs);
+    const fromRaw = ops.relative(pair.raw, rawAbs);
+    if (
+      fromRaw === '' ||
+      (fromRaw !== '..' &&
+        !fromRaw.startsWith(`..${ops.sep}`) &&
+        !fromRaw.startsWith('../') &&
+        !ops.isAbsolute(fromRaw))
+    ) {
+      abs = join(pair.canonical, fromRaw);
+      break;
+    }
+  }
+  const ancestorResolved = canonicalizeAncestorDir(abs);
+  const base = toRepoRel(rawTop, canonicalTop, ancestorResolved);
+  if (!base || hasNestedGitRoot(canonicalTop, base.abs, nestedCache)) return null;
+
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(base.abs);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      return [base.rel];
+    }
+    return null;
+  }
+
+  if (st.isSymbolicLink()) {
+    try {
+      const targetReal = realpathSync.native(base.abs);
+      const target = toRepoRel(rawTop, canonicalTop, targetReal);
+      if (!target || hasNestedGitRoot(canonicalTop, target.abs, nestedCache)) {
+        return null;
+      }
+      return target.rel === base.rel ? [base.rel] : [base.rel, target.rel];
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return [base.rel];
+      }
+      return null;
+    }
+  }
+
+  try {
+    const leafReal = realpathSync.native(base.abs);
+    const resolved = toRepoRel(rawTop, canonicalTop, leafReal);
+    if (!resolved || hasNestedGitRoot(canonicalTop, resolved.abs, nestedCache)) return null;
+    return [resolved.rel];
+  } catch {
+    return null;
+  }
+}
+
+interface PorcelainDirtyIndex {
+  readonly exact: Map<string, string[]>;
+  readonly dirs: Array<{ prefix: string; xy: string }>;
+  readonly exactEntries: Array<{ key: string; xy: string }>;
+}
+
+function indexPorcelainDirty(rawOut: string, caseInsensitive: boolean): PorcelainDirtyIndex {
+  const exact = new Map<string, string[]>();
+  const dirs: Array<{ prefix: string; xy: string }> = [];
+  const exactEntries: Array<{ key: string; xy: string }> = [];
+  if (!rawOut) return { exact, dirs, exactEntries };
+  const statusMap = porcelainStatus(rawOut);
+  for (const [gitPath, xy] of statusMap) {
+    if (gitPath.endsWith('/')) {
+      dirs.push({ prefix: `${normalizeRepoRelKey(gitPath, caseInsensitive)}/`, xy });
+    } else {
+      const k = normalizeRepoRelKey(gitPath, caseInsensitive);
+      const list = exact.get(k);
+      if (list) list.push(xy);
+      else exact.set(k, [xy]);
+      exactEntries.push({ key: k, xy });
+    }
+  }
+  return { exact, dirs, exactEntries };
+}
+
+interface PorcelainMatchDetail {
+  readonly codes: string[];
+  /** 仅命中折叠的未跟踪目录条目（`?? dir/`），未命中任何精确文件/子项条目 —— 需进一步排除目录内 `.gitignore` 叶子文件。 */
+  readonly onlyCollapsedUntrackedDir: boolean;
+}
+
+function matchPorcelainDetail(rel: string, dirty: PorcelainDirtyIndex, caseInsensitive: boolean): PorcelainMatchDetail {
+  const rk = normalizeRepoRelKey(rel, caseInsensitive);
+  const codes: string[] = [];
+  let exactOrChildHit = false;
+  const hit = dirty.exact.get(rk);
+  if (hit && hit.length > 0) {
+    codes.push(...hit);
+    exactOrChildHit = true;
+  }
+  const dirCodes: string[] = [];
+  for (const d of dirty.dirs) {
+    if (rk.startsWith(d.prefix) || d.prefix === `${rk}/` || d.prefix.startsWith(`${rk}/`)) {
+      codes.push(d.xy);
+      dirCodes.push(d.xy);
+    }
+  }
+  const rkDir = `${rk}/`;
+  for (const e of dirty.exactEntries) {
+    if (e.key.startsWith(rkDir)) {
+      codes.push(e.xy);
+      exactOrChildHit = true;
+    }
+  }
+  return {
+    codes,
+    onlyCollapsedUntrackedDir: !exactOrChildHit && dirCodes.length > 0 && dirCodes.every((xy) => xy === '??'),
+  };
+}
+
+function matchPorcelainCodes(rel: string, dirty: PorcelainDirtyIndex, caseInsensitive: boolean): string[] {
+  return matchPorcelainDetail(rel, dirty, caseInsensitive).codes;
+}
+
+function matchesDirtyIndex(rel: string, dirty: PorcelainDirtyIndex, caseInsensitive: boolean): boolean {
+  return matchPorcelainCodes(rel, dirty, caseInsensitive).length > 0;
+}
+
+/** 仅暂存区有变更且工作树与暂存区一致（排除 `??`/`!!` 与全部冲突态 `UU/AA/DD/AU/UD/UA/DU`）。 */
+function isIndexOnlyStaged(xy: string): boolean {
+  if (xy.length < 2) return false;
+  const x = xy[0]!;
+  const y = xy[1]!;
+  return x !== ' ' && x !== '?' && x !== '!' && y === ' ';
+}
+
+async function detectCaseInsensitive(canonicalTop: string): Promise<boolean> {
+  return (
+    process.platform === 'win32' ||
+    (await gitRead(canonicalTop, ['config', '--get', '--bool', 'core.ignorecase']).catch(() => '')) === 'true'
+  );
+}
+
+const NOT_GIT_REPO_RE = /not a git repository/i;
+const BAD_OBJECT_RE = /(?:bad object|unknown revision|invalid object name|not a valid object|not a commit)/i;
+
+function gitReadRaw(
+  cwd: string,
+  args: string[],
+  timeoutMs = 8000,
+  extraEnv: Record<string, string> = {},
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return gitRaw(cwd, args, timeoutMs, { GIT_OPTIONAL_LOCKS: '0', ...extraEnv });
+}
+
+type HeadProbeResult = { kind: 'sha'; sha: string } | { kind: 'unborn' } | { kind: 'error' };
+
+/** 区分「有效 HEAD」「真实 0-commit 空仓」「探测失败/超时」三态（禁止把超时或异常吞成空仓）。 */
+async function probeRepoHead(
+  canonicalTop: string,
+  knownBaselineHead?: string,
+): Promise<HeadProbeResult> {
+  const res = await gitReadRaw(canonicalTop, ['rev-parse', '--verify', '-q', 'HEAD'], 8000);
+  const out = res.stdout.trim();
+  if (res.code === 0 && GIT_SHA_RE.test(out)) {
+    return { kind: 'sha', sha: out };
+  }
+  if (res.code === 1 && !out && !res.stderr.trim()) {
+    // 已知本会话曾记录过 40 位 HEAD SHA，突然变空属异常而非正常 0-commit 空仓。
+    if (knownBaselineHead && GIT_SHA_RE.test(knownBaselineHead)) {
+      return { kind: 'error' };
+    }
+    const sym = await gitReadRaw(canonicalTop, ['symbolic-ref', '-q', 'HEAD'], 5000);
+    return sym.code === 0 && sym.stdout.trim() ? { kind: 'unborn' } : { kind: 'error' };
+  }
+  return { kind: 'error' };
+}
+
+/** 只读采集工作区根目录当前的 Git HEAD（非 Git 仓或瞬时异常返回 undefined，仅确认真实 0 commit 空仓才返回 ''）。 */
+export async function readBaselineGitHead(root: string): Promise<string | undefined> {
+  if (!root) return undefined;
+  const inside = await gitReadRaw(root, ['rev-parse', '--is-inside-work-tree'], 5000);
+  if (inside.code !== 0 || inside.stdout.trim() !== 'true') return undefined;
+  const head = await probeRepoHead(root);
+  if (head.kind === 'sha') return head.sha;
+  if (head.kind === 'unborn') return '';
+  return undefined;
+}
+
+/** 只读核验一组绝对路径在 checkoutTop 中是否全部已干净提交进 HEAD（fail-closed）。
+ *  - 未诞生 HEAD（0 commit）、路径逃出检出根、经符号链接指向仓外、位于嵌套仓库/子模块、
+ *    被 .gitignore 忽略但仍落盘、未跟踪/已暂存未提交/工作树已修改/未提交删除/冲突，全部计入 uncommittedCount；
+ *  - 全仓 `git status --porcelain -z --no-renames` 兜底大小写不敏感仓库（Windows / macOS core.ignorecase=true），
+ *    再仅对磁盘现存路径做作用域 `--ignored=traditional` 探测（避免全仓扫描 node_modules 等大目录）；
+ *  - git 探测异常置 checkFailed=true（调用方 fail-closed 拒绝）。 */
+export async function countUncommittedSessionPaths(
+  rawTop: string,
+  canonicalTop: string,
+  sessionChangedAbsPaths: readonly string[],
+  folderPairs: ReadonlyArray<{ raw: string; canonical: string }>,
+): Promise<{ uncommittedCount: number; checkFailed: boolean }> {
+  if (sessionChangedAbsPaths.length === 0) {
+    return { uncommittedCount: 0, checkFailed: false };
+  }
+  const headSha = (await gitRead(canonicalTop, ['rev-parse', '--verify', '-q', 'HEAD']).catch(() => '')).trim();
+  if (!headSha) {
+    return { uncommittedCount: sessionChangedAbsPaths.length, checkFailed: false };
+  }
+
+  const caseInsensitive = await detectCaseInsensitive(canonicalTop);
+
+  let uncommittedCount = 0;
+  const groups: Array<{ rels: string[] }> = [];
+  const seenGroupKeys = new Set<string>();
+  const nestedCache = new Map<string, boolean>();
+  for (const rawAbs of sessionChangedAbsPaths) {
+    const rels = resolveSessionPathCandidates(rawTop, canonicalTop, rawAbs, folderPairs, nestedCache);
+    if (!rels) {
+      uncommittedCount += 1;
+      continue;
+    }
+    const gKey = rels.map((r) => normalizeRepoRelKey(r, caseInsensitive)).join('\u0000');
+    if (seenGroupKeys.has(gKey)) continue;
+    seenGroupKeys.add(gKey);
+    groups.push({ rels });
+  }
+
+  if (groups.length === 0) {
+    return { uncommittedCount, checkFailed: false };
+  }
+
+  let repoStatusOut: string;
+  try {
+    repoStatusOut = await gitReadExact(canonicalTop, ['status', '--porcelain', '-z', '-unormal', '--no-renames'], 30000);
+  } catch {
+    return { uncommittedCount: sessionChangedAbsPaths.length, checkFailed: true };
+  }
+  const repoDirty = indexPorcelainDirty(repoStatusOut, caseInsensitive);
+
+  const remainingGroups: Array<{ rels: string[] }> = [];
+  const ignoredCheckRels: string[] = [];
+  const seenIgnoredKeys = new Set<string>();
+  for (const g of groups) {
+    if (g.rels.some((r) => matchesDirtyIndex(r, repoDirty, caseInsensitive))) {
+      uncommittedCount += 1;
+      continue;
+    }
+    remainingGroups.push(g);
+    for (const r of g.rels) {
+      if (!existsOnDisk(canonicalTop, r)) continue;
+      const k = normalizeRepoRelKey(r, caseInsensitive);
+      if (seenIgnoredKeys.has(k)) continue;
+      seenIgnoredKeys.add(k);
+      ignoredCheckRels.push(r);
+    }
+  }
+
+  if (ignoredCheckRels.length === 0) {
+    return { uncommittedCount, checkFailed: false };
+  }
+
+  const ignoredDirty = await scanIgnoredDirty(canonicalTop, ignoredCheckRels, caseInsensitive, 30000);
+  if (!ignoredDirty) {
+    return { uncommittedCount: sessionChangedAbsPaths.length, checkFailed: true };
+  }
+  for (const g of remainingGroups) {
+    if (g.rels.some((r) => matchesDirtyIndex(r, ignoredDirty, caseInsensitive))) {
+      uncommittedCount += 1;
+    }
+  }
+
+  return { uncommittedCount, checkFailed: false };
+}
+
+async function scanIgnoredDirty(
+  canonicalTop: string,
+  rels: readonly string[],
+  caseInsensitive: boolean,
+  timeoutMs: number,
+): Promise<PorcelainDirtyIndex | null> {
+  const exact = new Map<string, string[]>();
+  const dirs: Array<{ prefix: string; xy: string }> = [];
+  const exactEntries: Array<{ key: string; xy: string }> = [];
+  for (const chunk of chunkPathspecs(rels)) {
+    let out: string;
+    try {
+      out = await gitReadExact(
+        canonicalTop,
+        ['status', '--porcelain', '-z', '-uall', '--ignored=traditional', '--no-renames', '--', ...chunk],
+        timeoutMs,
+        LIT,
+      );
+    } catch {
+      return null;
+    }
+    if (!out) continue;
+    const chunkDirty = indexPorcelainDirty(out, caseInsensitive);
+    for (const [k, list] of chunkDirty.exact) {
+      const cur = exact.get(k);
+      if (cur) cur.push(...list);
+      else exact.set(k, [...list]);
+    }
+    dirs.push(...chunkDirty.dirs);
+    exactEntries.push(...chunkDirty.exactEntries);
+  }
+  return { exact, dirs, exactEntries };
+}
+
+interface OwnerRootCandidate {
+  readonly raw: string;
+  readonly rawKey: string;
+  readonly canonKey: string;
+}
+
+/** 选出路径最内层归属根（最长前缀优先，双口径兼容符号链接根如 macOS /tmp → /private/tmp）。 */
+function ownerRootForPath(absPath: string, rootCandidates: readonly OwnerRootCandidate[]): string | undefined {
+  if (rootCandidates.length === 0) return undefined;
+  const matchBest = (pathKey: string): string | undefined => {
+    let best: string | undefined;
+    let bestLen = -1;
+    for (const r of rootCandidates) {
+      for (const rk of r.rawKey === r.canonKey ? [r.rawKey] : [r.rawKey, r.canonKey]) {
+        if (pathKey === rk || pathKey.startsWith(`${rk}/`)) {
+          if (rk.length > bestLen) {
+            bestLen = rk.length;
+            best = r.raw;
+          }
+        }
+      }
+    }
+    return best;
+  };
+  const direct = matchBest(workspacePathKey(absPath));
+  if (direct) return direct;
+  const canonAbs = canonicalizeAncestorDir(absPath);
+  if (canonAbs !== absPath) {
+    const viaCanon = matchBest(workspacePathKey(canonAbs));
+    if (viaCanon) return viaCanon;
+  }
+  return rootCandidates.length === 1 ? rootCandidates[0]!.raw : undefined;
+}
+
+type CommittedSinceBaselineResult =
+  | { kind: 'paths'; paths: Set<string> }
+  | { kind: 'unknown' }
+  | { kind: 'error' };
+
+/** 判定 headSha 是否为基于 baselineSha 的 `git commit --amend`：
+ *  需同时满足「第一父提交一致（或同为根提交）」且「作者身份与作者时间戳 `%an/%ae/%at` 一致」，
+ *  防止把同一父提交分叉出去的无关分支提交误判为 amend。 */
+async function isLikelyAmendOfBaseline(
+  canonicalTop: string,
+  baselineSha: string,
+  headSha: string,
+): Promise<boolean | 'error'> {
+  const [pa, pb, auth] = await Promise.all([
+    gitReadRaw(canonicalTop, ['rev-parse', '--verify', '-q', `${baselineSha}^`], 8000),
+    gitReadRaw(canonicalTop, ['rev-parse', '--verify', '-q', `${headSha}^`], 8000),
+    gitReadRaw(canonicalTop, ['show', '-s', '--format=%an%x00%ae%x00%at', baselineSha, headSha], 8000),
+  ]);
+  const aRoot = pa.code === 1 && !pa.stdout.trim() && !pa.stderr.trim();
+  const bRoot = pb.code === 1 && !pb.stdout.trim() && !pb.stderr.trim();
+  if ((pa.code !== 0 && !aRoot) || (pb.code !== 0 && !bRoot) || auth.code !== 0) return 'error';
+  const sameParent = (aRoot && bRoot) || (pa.code === 0 && pb.code === 0 && pa.stdout.trim() === pb.stdout.trim());
+  if (!sameParent) return false;
+  const lines = auth.stdout.split(/\r?\n/).filter(Boolean);
+  return lines.length === 2 && lines[0] === lines[1];
+}
+
+/** 查询从 baselineGitHead 到 headSha 之间真实 Git 树差异触及的规范化相对路径集合：
+ *  - 方向校验：HEAD 严格回退到基线祖先（`git reset HEAD~1`）或跳到无关分支（非基线后代且非 amend）→ 返回空集；
+ *  - `unknown`：旧台账无 baselineGitHead 或基线提交已被 gc/浅克隆裁掉；
+ *  - `error`：git 子进程超时或瞬时 I/O 异常（安全闸据此 fail-closed）。 */
+async function readCommittedPathsSinceBaseline(
+  canonicalTop: string,
+  baselineGitHead: string | undefined,
+  headSha: string,
+  candidateRels: readonly string[],
+  caseInsensitive: boolean,
+): Promise<CommittedSinceBaselineResult> {
+  if (baselineGitHead === undefined) return { kind: 'unknown' };
+  if (baselineGitHead === headSha) return { kind: 'paths', paths: new Set() };
+  if (baselineGitHead === '') {
+    // 会话基线时为空仓（0 commit），现已诞生首个或多个 commit：凡存在于 HEAD 树的候选路径均已被提交过。
+    const out = new Set<string>();
+    for (const chunk of chunkPathspecs(candidateRels)) {
+      const res = await gitReadRaw(
+        canonicalTop,
+        ['ls-tree', '-r', '--name-only', '-z', headSha, '--', ...chunk],
+        15000,
+        LIT,
+      );
+      if (res.code !== 0) return { kind: 'error' };
+      for (const p of res.stdout.split('\0')) {
+        if (p) out.add(normalizeRepoRelKey(p, caseInsensitive));
+      }
+    }
+    return { kind: 'paths', paths: out };
+  }
+  if (!GIT_SHA_RE.test(baselineGitHead)) return { kind: 'unknown' };
+
+  // 1. 先判定 headSha 是否为 baselineGitHead 的后代（常规前向提交）。
+  const fwd = await gitReadRaw(canonicalTop, ['merge-base', '--is-ancestor', baselineGitHead, headSha], 8000);
+  if (fwd.code !== 0) {
+    if (fwd.code === 1) {
+      // HEAD 未包含基线提交：要么严格回退到基线祖先（git reset HEAD~1），要么 amend，要么跳到无关分支。
+      const back = await gitReadRaw(canonicalTop, ['merge-base', '--is-ancestor', headSha, baselineGitHead], 8000);
+      if (back.code === 0) {
+        return { kind: 'paths', paths: new Set() };
+      }
+      if (back.code !== 1) {
+        return BAD_OBJECT_RE.test(back.stderr) ? { kind: 'unknown' } : { kind: 'error' };
+      }
+      const amended = await isLikelyAmendOfBaseline(canonicalTop, baselineGitHead, headSha);
+      if (amended === 'error') return { kind: 'error' };
+      if (!amended) {
+        // 跳到其他分支的无关提交（不含会话基线且非 amend）：不把两分支历史差异误认成本会话提交。
+        return { kind: 'paths', paths: new Set() };
+      }
+    } else if (BAD_OBJECT_RE.test(fwd.stderr)) {
+      return { kind: 'unknown' };
+    } else {
+      return { kind: 'error' };
+    }
+  }
+
+  const diffRes = await gitReadRaw(
+    canonicalTop,
+    ['diff', '--name-only', '-z', '--no-renames', baselineGitHead, headSha],
+    15000,
+  );
+  if (diffRes.code !== 0) {
+    return BAD_OBJECT_RE.test(diffRes.stderr) ? { kind: 'unknown' } : { kind: 'error' };
+  }
+  const out = new Set<string>();
+  for (const p of diffRes.stdout.split('\0')) {
+    if (p) out.add(normalizeRepoRelKey(p, caseInsensitive));
+  }
+  return { kind: 'paths', paths: out };
+}
+
+/** 同请求单飞表：RightDock / ChangesBar / 手机端并发拉取同一清单时共享一次 git 探测。 */
+const classifyInflight = new Map<string, Promise<ClassifySessionChangesDetailedResult>>();
+
+/**
+ * 批量只读分类会话变更条目的真实 Git 提交态（带探测失败标记）：
+ * - 非 Git 仓库 / 0 commit 空仓 / 嵌套子仓 / `tracked === false`：对应路径不写入 Map（省略 gitState）；
+ * - 探测异常/超时/并发 HEAD 漂移：置 `checkFailed = true`（安全闸据此 fail-closed）；
+ * - `committed`：相对稳定 HEAD 干净、未被 .gitignore 忽略，且（已知基线 HEAD 时）`baselineGitHead..HEAD` 确有该路径提交；
+ * - `partial`：仍在 porcelain 脏集里，且基线 HEAD → 当前 HEAD 之间该路径已产生提交（`git add -p` 或提交后再改）；
+ * - `staged`：仅暂存区脏（`M `/`A `/`D `），工作树干净且尚未在基线后提交；
+ * - `uncommitted`：工作树有未提交改动 / 未跟踪 / 冲突；
+ * - `ignored`：命中 `.gitignore` 规则的现存文件（仅 `!!`，不与未跟踪/TOCTOU 脏码混同）。
+ */
+export async function classifySessionChangeGitStatesDetailed(
+  entries: readonly SessionChangeGitInput[],
+  roots: readonly string[],
+  opts?: ClassifySessionChangesOptions,
+): Promise<ClassifySessionChangesDetailedResult> {
+  const trackable = entries.filter((e) => e.tracked !== false);
+  if (trackable.length === 0 || roots.length === 0) {
+    return { states: new Map(), checkFailed: false };
+  }
+
+  if (opts?.fresh) {
+    return runClassifySessionChangeGitStates(trackable, roots, opts);
+  }
+
+  const multiHeadSig = opts?.baselineGitHeads
+    ? [...opts.baselineGitHeads.entries()]
+        .map(([r, h]) => `${workspacePathKey(r)}=${h}`)
+        .sort()
+        .join(',')
+    : '~';
+
+  const key = [
+    [...roots].map(workspacePathKey).sort().join('|'),
+    opts?.baselineGitHead ?? '~',
+    opts?.baselineGitRoot ? workspacePathKey(opts.baselineGitRoot) : '~',
+    multiHeadSig,
+    trackable
+      .map((e) => `${e.path}\u0001${e.status ?? ''}`)
+      .sort()
+      .join('\u0000'),
+  ].join('\u0002');
+
+  const existing = classifyInflight.get(key);
+  if (existing) {
+    const shared = await existing;
+    return { states: new Map(shared.states), checkFailed: shared.checkFailed };
+  }
+
+  const run = runClassifySessionChangeGitStates(trackable, roots, opts).finally(() => {
+    if (classifyInflight.get(key) === run) classifyInflight.delete(key);
+  });
+  classifyInflight.set(key, run);
+  const resolved = await run;
+  return { states: new Map(resolved.states), checkFailed: resolved.checkFailed };
+}
+
+export async function classifySessionChangeGitStates(
+  entries: readonly SessionChangeGitInput[],
+  roots: readonly string[],
+  opts?: ClassifySessionChangesOptions,
+): Promise<Map<string, ChangeGitState>> {
+  const { states } = await classifySessionChangeGitStatesDetailed(entries, roots, opts);
+  return states;
+}
+
+async function runClassifySessionChangeGitStates(
+  entries: readonly SessionChangeGitInput[],
+  roots: readonly string[],
+  opts?: ClassifySessionChangesOptions,
+): Promise<ClassifySessionChangesDetailedResult> {
+  const result = new Map<string, ChangeGitState>();
+  let checkFailed = false;
+
+  // 1. 按归属根分组，并并发探测各根对应的 Git 检出根（仅确认 `not a git repository` 才跳过，其余错误置 checkFailed）。
+  const rootCandidates: OwnerRootCandidate[] = roots.map((r) => ({
+    raw: r,
+    rawKey: workspacePathKey(r),
+    canonKey: workspacePathKey(canonicalWorkspaceRoot(r)),
+  }));
+  const byOwnerRoot = new Map<string, SessionChangeGitInput[]>();
+  for (const e of entries) {
+    const owner = ownerRootForPath(e.path, rootCandidates);
+    if (!owner) continue;
+    const list = byOwnerRoot.get(owner);
+    if (list) list.push(e);
+    else byOwnerRoot.set(owner, [e]);
+  }
+
+  const rootTargets = new Set<string>(byOwnerRoot.keys());
+  if (opts?.baselineGitRoot) rootTargets.add(opts.baselineGitRoot);
+  if (opts?.baselineGitHeads) {
+    for (const r of opts.baselineGitHeads.keys()) rootTargets.add(r);
+  }
+
+  const topByRootKey = new Map<string, { rawTop: string; canonicalTop: string; rawRoot: string; canonicalRoot: string }>();
+  await Promise.all(
+    [...rootTargets].map(async (r) => {
+      const res = await gitReadRaw(r, ['rev-parse', '--show-toplevel'], 8000);
+      const rawTop = res.stdout.trim();
+      if (res.code === 0 && rawTop) {
+        topByRootKey.set(workspacePathKey(r), {
+          rawTop,
+          canonicalTop: canonicalWorkspaceRoot(rawTop),
+          rawRoot: r,
+          canonicalRoot: canonicalWorkspaceRoot(r),
+        });
+        return;
+      }
+      if (res.code === 128 && NOT_GIT_REPO_RE.test(res.stderr)) {
+        return; // 确认非 Git 目录，正常跳过
+      }
+      // 仅对存在待检查条目的归属根置 checkFailed（避免无关 baselineGitRoot 失效误伤）。
+      if (byOwnerRoot.has(r)) {
+        checkFailed = true;
+      }
+    }),
+  );
+
+  // 汇总每个检出根对应的基线 HEAD（多根 baselineGitHeads 优先，单根 baselineGitHead 兜底）。
+  const baselineHeadByRepoKey = new Map<string, string>();
+  if (opts?.baselineGitHeads) {
+    for (const [r, sha] of opts.baselineGitHeads) {
+      const info = topByRootKey.get(workspacePathKey(r));
+      if (info) baselineHeadByRepoKey.set(workspacePathKey(info.canonicalTop), sha);
+    }
+  }
+  if (opts?.baselineGitHead !== undefined && opts?.baselineGitRoot !== undefined) {
+    const info = topByRootKey.get(workspacePathKey(opts.baselineGitRoot));
+    if (info && !baselineHeadByRepoKey.has(workspacePathKey(info.canonicalTop))) {
+      baselineHeadByRepoKey.set(workspacePathKey(info.canonicalTop), opts.baselineGitHead);
+    }
+  }
+
+  // 2. 合并映射到同一个 Git 检出根（canonicalTop）的条目与 folderPairs。
+  interface RepoBucket {
+    rawTop: string;
+    canonicalTop: string;
+    folderPairs: Array<{ raw: string; canonical: string }>;
+    entries: SessionChangeGitInput[];
+  }
+  const byRepo = new Map<string, RepoBucket>();
+  for (const [owner, list] of byOwnerRoot) {
+    const info = topByRootKey.get(workspacePathKey(owner));
+    if (!info) continue;
+    const repoKey = workspacePathKey(info.canonicalTop);
+    let bucket = byRepo.get(repoKey);
+    if (!bucket) {
+      bucket = { rawTop: info.rawTop, canonicalTop: info.canonicalTop, folderPairs: [], entries: [] };
+      byRepo.set(repoKey, bucket);
+    }
+    bucket.folderPairs.push({ raw: info.rawRoot, canonical: info.canonicalRoot });
+    bucket.entries.push(...list);
+  }
+
+  // 3. 逐仓库分类。
+  await Promise.all(
+    [...byRepo.entries()].map(async ([repoKey, bucket]) => {
+      const { rawTop, canonicalTop, folderPairs } = bucket;
+      const repoBaselineHead =
+        baselineHeadByRepoKey.get(repoKey) ??
+        (opts?.baselineGitRoot === undefined && byRepo.size === 1 ? opts?.baselineGitHead : undefined);
+
+      const caseInsensitive = await detectCaseInsensitive(canonicalTop);
+      const nestedCache = new Map<string, boolean>();
+      const resolvedEntries: Array<{ entry: SessionChangeGitInput; rels: string[] }> = [];
+      const allCandidateRels: string[] = [];
+      const seenCandKeys = new Set<string>();
+      for (const entry of bucket.entries) {
+        const rels = resolveSessionPathCandidates(rawTop, canonicalTop, entry.path, folderPairs, nestedCache);
+        if (!rels) continue;
+        resolvedEntries.push({ entry, rels });
+        for (const r of rels) {
+          const k = normalizeRepoRelKey(r, caseInsensitive);
+          if (!seenCandKeys.has(k)) {
+            seenCandKeys.add(k);
+            allCandidateRels.push(r);
+          }
+        }
+      }
+      if (resolvedEntries.length === 0) return;
+
+      // 原子一致性采样（HEAD_before → git status → HEAD_after）：
+      // 若 status 期间发生 commit/reset 导致 HEAD 移动，自动重试一次；连续漂移则 fail-closed。
+      let headSha = '';
+      let repoStatusOut = '';
+      let stable = false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const headBefore = await probeRepoHead(canonicalTop, repoBaselineHead);
+        if (headBefore.kind === 'error') {
+          checkFailed = true;
+          return;
+        }
+        if (headBefore.kind === 'unborn') return; // 真实 0 commit 空仓，不标提交态
+
+        try {
+          repoStatusOut = await gitReadExact(
+            canonicalTop,
+            ['status', '--porcelain', '-z', '-unormal', '--no-renames'],
+            15000,
+          );
+        } catch {
+          checkFailed = true;
+          return;
+        }
+
+        const headAfter = await probeRepoHead(canonicalTop, repoBaselineHead);
+        if (headAfter.kind === 'error') {
+          checkFailed = true;
+          return;
+        }
+        if (headAfter.kind === 'unborn') return;
+        if (headBefore.sha === headAfter.sha) {
+          headSha = headAfter.sha;
+          stable = true;
+          break;
+        }
+      }
+      if (!stable) {
+        checkFailed = true;
+        return;
+      }
+
+      const repoDirty = indexPorcelainDirty(repoStatusOut, caseInsensitive);
+      const committedRes = await readCommittedPathsSinceBaseline(
+        canonicalTop,
+        repoBaselineHead,
+        headSha,
+        allCandidateRels,
+        caseInsensitive,
+      );
+      if (committedRes.kind === 'error') {
+        checkFailed = true;
+        return;
+      }
+      const committedSinceBaseline = committedRes.kind === 'paths' ? committedRes.paths : null;
+
+      const classifyDirtyItem = (
+        item: { entry: SessionChangeGitInput; rels: string[] },
+        codes: readonly string[],
+      ): void => {
+        const hasPriorCommit =
+          committedSinceBaseline !== null &&
+          item.rels.some((r) => committedSinceBaseline.has(normalizeRepoRelKey(r, caseInsensitive)));
+        if (hasPriorCommit) {
+          result.set(item.entry.path, 'partial');
+        } else if (codes.every(isIndexOnlyStaged)) {
+          result.set(item.entry.path, 'staged');
+        } else {
+          result.set(item.entry.path, 'uncommitted');
+        }
+      };
+
+      const deferredEntries: Array<{
+        item: { entry: SessionChangeGitInput; rels: string[] };
+        fromCollapsedDir: boolean;
+      }> = [];
+      const ignoredCheckRels: string[] = [];
+      const seenIgnoredKeys = new Set<string>();
+      const queueIgnoredCheck = (rels: readonly string[]): void => {
+        for (const r of rels) {
+          if (!existsOnDisk(canonicalTop, r)) continue;
+          const k = normalizeRepoRelKey(r, caseInsensitive);
+          if (!seenIgnoredKeys.has(k)) {
+            seenIgnoredKeys.add(k);
+            ignoredCheckRels.push(r);
+          }
+        }
+      };
+
+      for (const item of resolvedEntries) {
+        const codes: string[] = [];
+        let allMatchedViaCollapsedDir = true;
+        for (const r of item.rels) {
+          const detail = matchPorcelainDetail(r, repoDirty, caseInsensitive);
+          if (detail.codes.length > 0) {
+            codes.push(...detail.codes);
+            if (!detail.onlyCollapsedUntrackedDir) allMatchedViaCollapsedDir = false;
+          }
+        }
+        if (codes.length > 0) {
+          // 仅命中折叠的未跟踪目录 `?? dir/` 且磁盘现存：需用 `-uall --ignored=traditional`
+          // 甄别叶子文件是未跟踪 (`??`) 还是被 `.gitignore` 忽略 (`!!`)。
+          if (allMatchedViaCollapsedDir && item.rels.some((r) => existsOnDisk(canonicalTop, r))) {
+            deferredEntries.push({ item, fromCollapsedDir: true });
+            queueIgnoredCheck(item.rels);
+            continue;
+          }
+          classifyDirtyItem(item, codes);
+          continue;
+        }
+        deferredEntries.push({ item, fromCollapsedDir: false });
+        queueIgnoredCheck(item.rels);
+      }
+
+      if (deferredEntries.length === 0) return;
+
+      let ignoredDirty: PorcelainDirtyIndex | null = null;
+      if (ignoredCheckRels.length > 0) {
+        ignoredDirty = await scanIgnoredDirty(canonicalTop, ignoredCheckRels, caseInsensitive, 15000);
+        if (!ignoredDirty) {
+          checkFailed = true;
+          return; // 无法确认是否忽略时保守不标 committed，并向安全闸报探测失败
+        }
+        if (opts?.fresh) {
+          const headFinal = await probeRepoHead(canonicalTop, repoBaselineHead);
+          if (headFinal.kind !== 'sha' || headFinal.sha !== headSha) {
+            checkFailed = true;
+            return;
+          }
+        }
+      }
+
+      for (const { item, fromCollapsedDir } of deferredEntries) {
+        const extraCodes: string[] = [];
+        if (ignoredDirty) {
+          for (const r of item.rels) {
+            extraCodes.push(...matchPorcelainCodes(r, ignoredDirty, caseInsensitive));
+          }
+        }
+        if (extraCodes.length > 0) {
+          if (extraCodes.every((xy) => xy === '!!')) {
+            result.set(item.entry.path, 'ignored');
+          } else {
+            // 仅把非 `!!` 脏码送入脏态分类（防 TOCTOU 新变脏或未跟踪目录下真文件被误标 ignored）。
+            const dirtyCodes = extraCodes.filter((xy) => xy !== '!!');
+            classifyDirtyItem(item, dirtyCodes.length > 0 ? dirtyCodes : extraCodes);
+          }
+          continue;
+        }
+        if (fromCollapsedDir) {
+          classifyDirtyItem(item, ['??']);
+          continue;
+        }
+        if (committedSinceBaseline !== null) {
+          // 已知会话基线 HEAD：所有状态均须确认 baselineGitHead..HEAD 确有提交，
+          // 防删除未跟踪文件 / 预脏文件改回旧 HEAD / skip-worktree 在零提交时误标 committed 锁死回退。
+          const confirmedCommitted = item.rels.some((r) =>
+            committedSinceBaseline.has(normalizeRepoRelKey(r, caseInsensitive)),
+          );
+          if (confirmedCommitted) {
+            result.set(item.entry.path, 'committed');
+          }
+          continue;
+        }
+        // 旧台账（无 baselineGitHead）或基线提交不可达：非 accepted 洁净条目沿用兼容判定。
+        if (item.entry.status !== 'accepted') {
+          result.set(item.entry.path, 'committed');
+        }
+      }
+    }),
+  );
+
+  return { states: result, checkFailed };
+}

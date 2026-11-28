@@ -10,7 +10,7 @@
  * 据此展示加载指示器而非误导性的"无文件变更"。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { SessionChangeEntry } from '@shared/ipc';
 import { CHANGES_SETTLE_DELAYS_MS, isEditTool } from '@shared/changesVisibility';
@@ -19,6 +19,29 @@ import { useRaceStore } from '../../store/raceStore';
 
 /** 模块级缓存：同 sessionId 切换 tab / 面板重挂载时直接命中，不闪空。 */
 export const changesCache = new Map<string, SessionChangeEntry[]>();
+/** 同 sessionId 并发拉取单飞表：RightDock / ChangesBar 同时触发时共享一次 IPC。 */
+const changesInflight = new Map<string, Promise<SessionChangeEntry[]>>();
+/** 外部终端 / 内置终端聚焦切换触发重拉的防抖时间戳（ms）。 */
+const lastExternalRefreshAt = new Map<string, number>();
+const EXTERNAL_REFRESH_COOLDOWN_MS = 400;
+
+function fetchChangesShared(sessionId: string, inflightKey = sessionId): Promise<SessionChangeEntry[]> {
+  const inflight = changesInflight.get(inflightKey);
+  if (inflight) return inflight;
+  const p = window.cyberslots.sessionChangesList(sessionId).finally(() => {
+    if (changesInflight.get(inflightKey) === p) changesInflight.delete(inflightKey);
+  });
+  changesInflight.set(inflightKey, p);
+  return p;
+}
+
+function triggerExternalRefresh(sessionId: string): void {
+  const now = Date.now();
+  const prev = lastExternalRefreshAt.get(sessionId) ?? 0;
+  if (now - prev < EXTERNAL_REFRESH_COOLDOWN_MS) return;
+  lastExternalRefreshAt.set(sessionId, now);
+  useChatStore.getState().refreshSessionChanges(sessionId);
+}
 
 export interface ChangedFilesResult {
   entries: SessionChangeEntry[];
@@ -72,25 +95,116 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
   // 手动刷新 nonce（接受/回退由右侧面板触发）：提升到 chatStore，
   // 本 hook 所有挂载实例（RightDock / Composer 变更栏）同步重取。
   const refreshTick = useChatStore((s) => s.changesRefreshTick[sessionId] ?? 0);
+  // 隔离工作区程序化快速提交 / 合流动作完成后也同步重取，及时切入已提交态。
+  const worktreeDirtyNonce = useChatStore((s) => s.worktreeDirtyNonce);
+  // 切到右侧「变更」tab 时触发一次新鲜查询，及时感知外部 git commit / reset（离开不重复拉取）。
+  const changesTabActive = useChatStore((s) => {
+    const rp = s.rightPanels[sessionId];
+    return !!rp?.open && rp.activeTab === 'changes';
+  });
+  const prevChangesTabRef = useRef({ sessionId, active: changesTabActive });
+  useEffect(() => {
+    const prev = prevChangesTabRef.current;
+    prevChangesTabRef.current = { sessionId, active: changesTabActive };
+    if (prev.sessionId === sessionId && !prev.active && changesTabActive) {
+      triggerExternalRefresh(sessionId);
+    }
+  }, [sessionId, changesTabActive]);
+
+  const aliveRef = useRef(true);
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+  const activeSessionRef = useRef(sessionId);
+  activeSessionRef.current = sessionId;
+  // 双 effect 共享单调请求序号，防止旧慢请求（如 settle 补拉）晚于新外部刷新 resolve 时倒灌覆写。
+  const reqSeqRef = useRef(0);
+  const refreshKeyRef = useRef(`${sessionId}|${refreshTick}|${worktreeDirtyNonce}`);
+  refreshKeyRef.current = `${sessionId}|${refreshTick}|${worktreeDirtyNonce}`;
+
   useEffect(() => {
     let alive = true;
     // 依赖变化时仅在无缓存时标记 loading（有缓存则静默刷新，不闪屏）。
     if (!changesCache.has(sessionId)) setLoading(true);
-    const fetchNow = (): void =>
-      void window.cyberslots.sessionChangesList(sessionId).then((e) => {
-        if (alive) {
-          changesCache.set(sessionId, e);
-          setEntries(e);
-          setLoading(false);
-        }
-      });
+    const fetchNow = (): void => {
+      const seq = ++reqSeqRef.current;
+      void fetchChangesShared(sessionId, refreshKeyRef.current)
+        .then((e) => {
+          if (alive && aliveRef.current && activeSessionRef.current === sessionId && seq === reqSeqRef.current) {
+            changesCache.set(sessionId, e);
+            setEntries(e);
+            setLoading(false);
+          }
+        })
+        .catch(() => {
+          if (alive && aliveRef.current && activeSessionRef.current === sessionId && seq === reqSeqRef.current) {
+            setLoading(false);
+          }
+        });
+    };
     fetchNow();
     const timers = CHANGES_SETTLE_DELAYS_MS.map((delay) => setTimeout(fetchNow, delay));
     return () => {
       alive = false;
+      reqSeqRef.current += 1;
       timers.forEach(clearTimeout);
     };
-  }, [sessionId, editTick, settledFileToolTick, status, raceTick, raceBuilderStatus, refreshTick]);
+  }, [sessionId, editTick, settledFileToolTick, status, raceTick, raceBuilderStatus]);
+
+  // 外部刷新（接受/回退、窗口 focus、终端离焦、切进变更 Tab、Worktree 快捷提交）：
+  // 磁盘与台账均已落定，按新代次 key 发起单拍现查（不复用操作前的旧 inflight，同代次多实例仍共享一次 IPC）。
+  const prevExternalRef = useRef({ sessionId, refreshTick, worktreeDirtyNonce });
+  useEffect(() => {
+    const prev = prevExternalRef.current;
+    prevExternalRef.current = { sessionId, refreshTick, worktreeDirtyNonce };
+    if (
+      prev.sessionId !== sessionId ||
+      (prev.refreshTick === refreshTick && prev.worktreeDirtyNonce === worktreeDirtyNonce)
+    ) {
+      return;
+    }
+    let alive = true;
+    const seq = ++reqSeqRef.current;
+    const inflightKey = `${sessionId}|${refreshTick}|${worktreeDirtyNonce}`;
+    void fetchChangesShared(sessionId, inflightKey)
+      .then((e) => {
+        if (alive && aliveRef.current && activeSessionRef.current === sessionId && seq === reqSeqRef.current) {
+          changesCache.set(sessionId, e);
+          setEntries(e);
+          setLoading(false);
+        }
+      })
+      .catch(() => {
+        if (alive && aliveRef.current && activeSessionRef.current === sessionId && seq === reqSeqRef.current) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [sessionId, refreshTick, worktreeDirtyNonce]);
+
+  // 仅在当前会话确有变更条目时监听窗口重获焦点 / 离开内置终端，及时同步外部 git commit / reset。
+  const hasEntries = entries.length > 0;
+  useEffect(() => {
+    if (!hasEntries || typeof window === 'undefined' || typeof document === 'undefined') return;
+    const onFocus = (): void => triggerExternalRefresh(sessionId);
+    const onFocusOut = (ev: FocusEvent): void => {
+      if (ev.target instanceof Element && ev.target.closest('.xterm')) {
+        triggerExternalRefresh(sessionId);
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('focusout', onFocusOut);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('focusout', onFocusOut);
+    };
+  }, [hasEntries, sessionId]);
+
   return { entries, loading };
 }
 

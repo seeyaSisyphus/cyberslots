@@ -1,9 +1,33 @@
+import type { ShadowRefusal } from '@shared/types';
 import type { EditReceipt } from './fileMutationRisk';
 import type { FileStatus } from './shadowGit';
+
+export interface SessionIsolateChangeCheck {
+  readonly shadowUnavailable: boolean;
+  readonly shadowRefusal: ShadowRefusal | null;
+  readonly ledgerUnavailable: boolean;
+  /** 已结束待扫描的回合队列非空（或当前 pending 已标 closed）—— 任何模式都必拒 busy。 */
+  readonly closedScanPending: boolean;
+  /** 存在尚未 turn.ended 的在途回合（非 Plan 模式必拒 busy；Plan awaiting 下结合 openTurnUnverifiedWrite 判定）。 */
+  readonly openTurnPending: boolean;
+  /** 在途回合里已触发可写 shell / 不透明写 / 成功写文件工具 —— Plan awaiting 下也必须 fail-closed 拒绝。 */
+  readonly openTurnUnverifiedWrite: boolean;
+  /** 存在尚未 turn.ended 却因会话关闭被丢弃的脏在途回合 —— fail-closed 拒绝隔离派生。 */
+  readonly unverifiedClosedTurn?: boolean;
+  /** 向后兼容聚合位：`closedScanPending || openTurnPending` */
+  readonly inFlightScan: boolean;
+  readonly hasBaseline: boolean;
+  readonly missingBaselineAfterTurns: boolean;
+  readonly changedCount: number;
+  /** 本会话（含挂接子会话）记录到的变更文件规范绝对路径集合（供 git 已提交校验使用）。 */
+  readonly changedAbsPaths?: readonly string[];
+}
 
 export interface SessionState {
   /** 基线快照 tree hash（首个回合开始时拍；null = 尚未拍到）。 */
   baselineHash: string | null;
+  /** 基线快照时刻真实 Git 仓库的 HEAD sha（'' = 当时为空仓无 commit，undefined = 非 Git 仓或旧台账）。 */
+  baselineGitHead?: string;
   /** 本会话编辑过的绝对路径 → 最后编辑 ts（供变更清单过滤到「本对话」范围）。
    *  undo 过滤只认 ts ≥ mark.ts 的文件；ts=0 = 旧格式台账载入，视为恒有效。 */
   touched: Map<string, number>;
@@ -32,6 +56,8 @@ export interface SessionState {
   lastUndoSafety?: { hash: string; ts: number; files?: string[] };
   /** 最近/当前回合是否出现过可能写工作区文件的工具。 */
   fallbackEligible?: boolean;
+  /** 存在尚未 turn.ended 却因会话关闭被丢弃的脏在途回合（跨重启持久化，fail-closed）。 */
+  unverifiedClosedTurn?: boolean;
   /** 本会话作为主对话时归并展示的子会话（赛马 Builder）台账。 */
   linked: Map<string, string>;
   /** 单调回合序号分配器（下一个待分配的 turnSeq，从 1 起；持久化）。 */
@@ -100,6 +126,7 @@ export interface PendingTurn {
   allowUnattributed: boolean;
   toolPaths?: Map<string, Set<string>>;
   toolStatus?: Map<string, 'success' | 'failed'>;
+  mutationTools?: Set<string>;
   shellNamed?: Set<string>;
   shellNamedByTool?: Map<string, Set<string>>;
   successOwners?: Map<string, Set<string>>;
@@ -112,6 +139,18 @@ export interface PendingTurn {
   closed?: boolean;
   seq?: number;
   windows?: Map<string, FileToolWindow>;
+}
+
+/** `onTurnStart` 异步 awaitRebind/snapshot 窗口内暂存的回合写信号，快照完成后折叠进 `PendingTurn`。 */
+export interface InFlightTurnStart {
+  readonly id: symbol;
+  allowUnattributed: boolean;
+  opaqueWrites: boolean;
+  anySuccessfulMutation: boolean;
+  hasMutation: boolean;
+  readonly mutationTools: Set<string>;
+  readonly shellNamed: Set<string>;
+  readonly files: Set<string>;
 }
 
 export interface FileToolWindow {

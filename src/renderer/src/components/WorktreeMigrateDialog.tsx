@@ -1,114 +1,227 @@
 /**
- * WorktreeMigrateDialog — 中途迁移（WT-43）确认框：普通 work 会话 → 隔离会话。
- * ChatView 头部 ⋯ 菜单「迁移到隔离 worktree…」打开；说明隔离语义 +
- * [x] 携带源目录未提交改动（默认勾）→ worktreeMigrate。
- * 成功后 meta 经 session.meta 事件自更新（worktree 字段出现 → chip/侧栏图标
- * 自然出现），无需手动刷新；失败文案框内透出（WORKTREE_MIGRATE_FAILED 等
- * 前缀原样保留）。有勾选输入 —— 禁止 click-outside 关闭（Esc/取消按钮）。
+ * WorktreeMigrateDialog — 普通会话派生隔离 Worktree 确认框：
+ * ChatView 头部 ⋯ 菜单「在隔离 Worktree 中继续…」打开。
+ *
+ * 接入双端共享状态机 @shared-ui/hooks/useWorktreeIsolateController：
+ *   - 预检分支基线、源目录未提交改动数、引擎上下文精简提示；
+ *   - 支持可选自定义任务分支名（实时校验 + 服务端冲突/非法行内透出）；
+ *   - 创建成功后 adoptBranchedSession 切入新隔离会话并弹全局 Toast。
+ * 有文本输入 —— 禁止 click-outside 关闭（DialogFrame 默认关闭，Esc/取消可关）。
  */
 
-import { useEffect, useState } from 'react';
-import { Check, GitBranch } from 'lucide-react';
+import { useId } from 'react';
+import { GitBranch, Info } from 'lucide-react';
 
-import { useChatStore } from '../store/chatStore';
+import {
+  isWorktreeBranchNameErrorCode,
+  worktreeBranchNameErrorKey,
+  worktreeIsolateIneligibleMessageKey,
+  type WorktreeIsolatePrecheck,
+} from '@shared/worktreeIsolate';
+import {
+  useWorktreeIsolateController,
+  type WorktreeIsolateBranchFieldError,
+} from '@shared-ui/hooks/useWorktreeIsolateController';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
+import { useChatStore } from '../store/chatStore';
+import { showToast } from '../store/toastStore';
 import { BrandSpinner } from './brand';
 import DialogFrame from './DialogFrame';
+
+function formatBranchFieldError(
+  err: WorktreeIsolateBranchFieldError,
+  t: ReturnType<typeof useT>,
+): string {
+  if (err.kind === 'validation') {
+    return t(worktreeBranchNameErrorKey(err.code));
+  }
+  if (err.kind === 'exists') {
+    return t('worktreeIsolateBranchExists', { branch: err.branch });
+  }
+  if (isWorktreeBranchNameErrorCode(err.message)) {
+    return t(worktreeBranchNameErrorKey(err.message));
+  }
+  return t('worktreeIsolateBranchInvalid');
+}
 
 export default function WorktreeMigrateDialog({
   sessionId,
   open,
   onClose,
+  initialPrecheck,
 }: {
   sessionId: string;
   open: boolean;
   onClose: () => void;
+  initialPrecheck?: WorktreeIsolatePrecheck | null;
 }): JSX.Element {
   const t = useT();
-  const [carry, setCarry] = useState(true);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  // 每次打开重置：默认携带未提交改动，清掉上次的错误。
-  useEffect(() => {
-    if (!open) return;
-    setCarry(true);
-    setBusy(false);
-    setError(null);
-  }, [open]);
+  const branchInputId = useId();
+  const {
+    precheck,
+    loadingPrecheck,
+    precheckError,
+    branchName,
+    setBranchName,
+    branchFieldError,
+    submitError,
+    submitting,
+    canSubmit,
+    submit,
+    reloadPrecheck,
+  } = useWorktreeIsolateController({
+    open,
+    sessionId,
+    initialPrecheck,
+    loadPrecheck: (sid) => window.cyberslots.worktreeIsolatePrecheck({ sessionId: sid }),
+    submitBranch: (req) => window.cyberslots.worktreeBranchToWorktree(req),
+    onSuccess: (result) => {
+      useChatStore.getState().adoptBranchedSession(result.meta);
+      onClose();
+      const branch = result.meta.worktree?.branch ?? '';
+      const baseMsg = t('worktreeIsolateSuccess', { branch });
+      const warningText = (result.warnings ?? []).filter(Boolean).join(t('punctSemicolon'));
+      showToast(
+        warningText
+          ? {
+              message: `${baseMsg}${t('punctParenOpen')}${warningText}${t('punctParenClose')}`,
+              kind: 'warn',
+              duration: 6000,
+            }
+          : {
+              message: baseMsg,
+              kind: 'success',
+            },
+      );
+    },
+    onError: (err) => {
+      rlog.error('chat', 'worktreeBranchToWorktree ipc failed', { sessionId }, err);
+    },
+  });
 
   const close = (): void => {
-    if (busy) return;
+    if (submitting) return;
     onClose();
   };
 
-  const run = async (): Promise<void> => {
-    if (busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await window.cyberslots.worktreeMigrate({ sessionId, carryChanges: carry });
-      onClose();
-    } catch (err) {
-      rlog.error('chat', 'worktreeMigrate ipc failed', { sessionId }, err);
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  };
+  const base = precheck?.baseBranches?.filter(Boolean).join(' / ');
+  const checkingWithSeed = loadingPrecheck && Boolean(precheck);
 
   return (
     <DialogFrame
       open={open}
       onClose={close}
       z="z-50"
-      ariaLabel={t('worktreeMigrateTitle')}
-      onEnter={() => void run()}
-      className="w-[420px] rounded-modal border border-line bg-bg p-5 shadow-2xl"
+      ariaLabel={t('worktreeIsolateTitle')}
+      onEnter={() => {
+        if (canSubmit) void submit();
+      }}
+      className="w-[440px] rounded-modal border border-line bg-bg p-5 shadow-2xl"
     >
       <div className="mb-3 flex items-center gap-2">
         <GitBranch size={16} className="shrink-0 text-accent" />
-        <span className="text-sm font-semibold">{t('worktreeMigrateTitle')}</span>
+        <span className="text-sm font-semibold">{t('worktreeIsolateTitle')}</span>
       </div>
-      <p className="text-ui leading-relaxed text-ink-soft">{t('worktreeMigrateHint')}</p>
-      <button
-        role="checkbox"
-        aria-checked={carry}
-        disabled={busy}
-        onClick={() => setCarry(!carry)}
-        className="mt-3 flex items-center gap-2 text-ui text-ink-soft"
-      >
-        <span
-          className={`flex h-3.5 w-3.5 shrink-0 self-center items-center justify-center rounded border transition ${
-            carry ? 'border-accent bg-accent text-white' : 'border-line bg-bg-input'
-          }`}
-        >
-          {carry && <Check size={11} />}
-        </span>
-        <span className="self-center">{t('worktreeMigrateCarry')}</span>
-      </button>
-      {error && (
-        <div className="mt-3 break-all rounded-lg bg-err/10 px-3 py-2 text-ui text-err">
-          {t('worktreeMigrateFailed', { msg: error })}
+
+      <p className="text-ui leading-relaxed text-ink-soft">
+        {base ? t('worktreeIsolateHintWithBase', { base }) : t('worktreeIsolateHint')}
+      </p>
+
+      {loadingPrecheck && !precheck && (
+        <div className="mt-3 flex items-center gap-2 text-ui text-ink-soft">
+          <BrandSpinner size={13} className="shrink-0" />
+          <span>{t('worktreeIsolateChecking')}</span>
         </div>
       )}
+
+      {!loadingPrecheck && precheckError && (
+        <div role="alert" className="mt-3 flex items-center gap-2 rounded-lg bg-err/10 px-3 py-2 text-ui text-err">
+          <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{precheckError}</span>
+          <button
+            type="button"
+            onClick={reloadPrecheck}
+            className="shrink-0 rounded-full border border-err/30 px-2.5 py-0.5 text-[11.5px] font-medium text-err transition hover:bg-err/10"
+          >
+            {t('retry')}
+          </button>
+        </div>
+      )}
+
+      {precheck && !precheck.eligible && (
+        <div className="mt-3 rounded-lg bg-warn/10 px-3 py-2 text-ui text-warn">
+          {t(worktreeIsolateIneligibleMessageKey(precheck.reason), { n: precheck.changedCount })}
+        </div>
+      )}
+
+      <div className="mt-3">
+        <label htmlFor={branchInputId} className="block text-[12px] font-medium text-ink-soft">
+          {t('worktreeIsolateBranchLabel')}
+        </label>
+        <input
+          id={branchInputId}
+          data-autofocus
+          type="text"
+          className="mt-1.5 w-full rounded-lg border border-line bg-bg-input px-3 py-1.5 font-mono text-ui text-ink outline-none transition placeholder:text-ink-faint focus:border-accent disabled:opacity-60"
+          placeholder={t('worktreeIsolateBranchPlaceholder')}
+          value={branchName}
+          onChange={(e) => setBranchName(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && canSubmit) {
+              e.preventDefault();
+              void submit();
+            }
+          }}
+          disabled={submitting || Boolean(precheck && !precheck.eligible)}
+        />
+        {branchFieldError && (
+          <div className="mt-1.5 text-[11.5px] text-err">
+            {formatBranchFieldError(branchFieldError, t)}
+          </div>
+        )}
+      </div>
+
+      {precheck && precheck.sourceDirtyCount > 0 && (
+        <div className="mt-2.5 flex items-baseline gap-1.5 text-[12px] leading-relaxed text-ink-soft">
+          <Info size={13} className="shrink-0 self-center text-ink-faint" />
+          <span>{t('worktreeIsolateSourceDirtyNote', { n: precheck.sourceDirtyCount })}</span>
+        </div>
+      )}
+
+      {precheck?.rehomeTrimsContext && (
+        <div className="mt-1.5 flex items-baseline gap-1.5 text-[12px] leading-relaxed text-ink-soft">
+          <Info size={13} className="shrink-0 self-center text-ink-faint" />
+          <span>{t('worktreeIsolateTrimsContextNote')}</span>
+        </div>
+      )}
+
+      {submitError && (
+        <div role="alert" className="mt-3 break-words [overflow-wrap:anywhere] rounded-lg bg-err/10 px-3 py-2 text-ui text-err">
+          {t('worktreeIsolateFailed', { msg: submitError })}
+        </div>
+      )}
+
       <div className="mt-5 flex justify-end gap-2">
         <button
+          type="button"
           onClick={close}
-          disabled={busy}
+          disabled={submitting}
           className="rounded-full border border-line px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover disabled:opacity-50"
         >
           {t('cancel')}
         </button>
         <button
-          data-autofocus
-          onClick={() => void run()}
-          disabled={busy}
+          type="button"
+          onClick={() => void submit()}
+          disabled={!canSubmit}
           className="flex items-center gap-1.5 rounded-full bg-accent px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-70"
         >
-          {busy && <BrandSpinner size={13} color="#fff" />}
-          {busy ? t('worktreeMigrateBusy') : t('worktreeMigrateRun')}
+          {submitting || checkingWithSeed ? <BrandSpinner size={13} color="#fff" className="shrink-0" /> : null}
+          {submitting
+            ? t('worktreeIsolateBusy')
+            : checkingWithSeed
+              ? t('worktreeIsolateChecking')
+              : t('worktreeIsolateRun')}
         </button>
       </div>
     </DialogFrame>

@@ -32,7 +32,9 @@ export function relativeDirLabel(path: string, root: string, showRootName = fals
 
 /** 行内路径标签（行容器需 items-baseline，文本项天然基线对齐）。
  *  faint = tracked:false 条目整行弱化；showRootName = 多根 workspace 补项目名前缀。
- *  tip = 是否自带悬浮完整路径 Tip（外层整行已套 Tip 时可设为 false 防双弹窗重叠）。 */
+ *  tip = 是否自带悬浮完整路径 Tip（外层整行已套 Tip 时可设为 false 防双弹窗重叠）。
+ *  截断优先级：弱化目录前缀先收缩截断（可收至 0）；仅当连文件名本身都超出可用宽度时，
+ *  文件名才按 max-w-full + truncate 就地省略，避免向外溢出盖住右侧按钮。 */
 export function FileLabel({
   path,
   name,
@@ -52,7 +54,7 @@ export function FileLabel({
   const label = (
     <span className="flex min-w-0 flex-1 items-baseline">
       {dir !== '' && <span className="min-w-0 truncate text-ink-faint">{dir}</span>}
-      <span className={`shrink-0 ${faint ? 'text-ink-faint' : ''}`}>{name}</span>
+      <span className={`max-w-full shrink-0 truncate${faint ? ' text-ink-faint' : ''}`}>{name}</span>
     </span>
   );
   if (!tip) return label;

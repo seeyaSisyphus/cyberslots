@@ -43,6 +43,7 @@ export interface AbsorbableChangeState<
   TAcc extends AbsorbableAcceptedChange = AbsorbableAcceptedChange,
 > {
   baselineHash: string | null;
+  baselineGitHead?: string;
   touched: Map<string, number>;
   accepted: Map<string, TAcc>;
   marks: unknown[];
@@ -53,6 +54,7 @@ export interface AbsorbableChangeState<
   lastWriteHash: Map<string, string>;
   lastUndoSafety?: unknown;
   fallbackEligible?: boolean;
+  unverifiedClosedTurn?: boolean;
   linked: Map<string, string>;
   nextTurnSeq: number;
 }
@@ -92,12 +94,16 @@ export function absorbSessionChangeState<
     src.auditTurns.length > 0 ||
     src.suspectTurns.length > 0 ||
     src.lastWriteHash.size > 0 ||
-    src.fallbackEligible === true;
+    src.fallbackEligible === true ||
+    src.unverifiedClosedTurn === true;
   const hadLink = host.linked.delete(sourceSessionId);
   if (!hasSrcChanges) return hadLink;
 
   if (!host.baselineHash && src.baselineHash) {
     host.baselineHash = src.baselineHash;
+    if (host.baselineGitHead === undefined && src.baselineGitHead !== undefined) {
+      host.baselineGitHead = src.baselineGitHead;
+    }
   }
 
   // 在覆写 host.touched 之前快照既有时间戳，供 lastWriteHash 判新用。
@@ -167,8 +173,12 @@ export function absorbSessionChangeState<
   if (src.fallbackEligible === true && host.fallbackEligible === undefined) {
     host.fallbackEligible = true;
   }
+  if (src.unverifiedClosedTurn === true) {
+    host.unverifiedClosedTurn = true;
+  }
 
   src.baselineHash = null;
+  delete src.baselineGitHead;
   src.touched.clear();
   src.accepted.clear();
   src.marks = [];
@@ -179,6 +189,7 @@ export function absorbSessionChangeState<
   src.lastWriteHash.clear();
   src.lastUndoSafety = undefined;
   src.fallbackEligible = undefined;
+  src.unverifiedClosedTurn = undefined;
   src.linked.clear();
   src.nextTurnSeq = 1;
   return true;

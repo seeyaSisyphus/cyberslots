@@ -19,6 +19,7 @@ export interface LedgerCodecHost {
   dir: string;
   file(sessionId: string): string;
   loaded: Set<string>;
+  corruptLedgers: Set<string>;
   canonicalRoots: Map<string, string>;
   sessions: Map<string, SessionState>;
   canonicalAbs(root: string, rawPath: string): string;
@@ -78,11 +79,13 @@ export function ensureSessionCanonicalPaths(host: LedgerCodecHost, sessionId: st
 export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): void {
   if (host.loaded.has(sessionId)) return;
   host.loaded.add(sessionId);
+  host.corruptLedgers.delete(sessionId);
   try {
     const f = host.file(sessionId);
     if (!existsSync(f)) return;
     const raw = JSON.parse(readFileSync(f, 'utf8')) as {
       baselineHash?: unknown;
+      baselineGitHead?: unknown;
       touched?: unknown;
       accepted?: unknown;
       marks?: unknown;
@@ -93,6 +96,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
       lastWriteHash?: unknown;
       lastUndoSafety?: unknown;
       fallbackEligible?: unknown;
+      unverifiedClosedTurn?: unknown;
       linked?: unknown;
       nextTurnSeq?: unknown;
     };
@@ -213,6 +217,7 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
       const nextTurnSeq = Math.max(positiveSeq(raw.nextTurnSeq) ?? 0, maxSeq + 1, 1);
       host.sessions.set(sessionId, {
         baselineHash: typeof raw.baselineHash === 'string' ? raw.baselineHash : null,
+        ...(typeof raw.baselineGitHead === 'string' ? { baselineGitHead: raw.baselineGitHead } : {}),
         touched,
         accepted,
         marks,
@@ -223,12 +228,22 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
         lastWriteHash,
         lastUndoSafety,
         fallbackEligible: typeof raw.fallbackEligible === 'boolean' ? raw.fallbackEligible : undefined,
+        unverifiedClosedTurn: raw.unverifiedClosedTurn === true ? true : undefined,
         linked,
         nextTurnSeq,
       });
       host.markLedgerDirty();
+    } else {
+      host.corruptLedgers.add(sessionId);
+      const file = host.file(sessionId);
+      const backup = existsSync(file) ? retainCorruptCopy(file) : undefined;
+      log.warn('changes', 'change ledger schema invalid, retained copy and treating as unavailable', {
+        sessionId,
+        backup,
+      });
     }
   } catch (err) {
+    host.corruptLedgers.add(sessionId);
     const file = host.file(sessionId);
     const backup = existsSync(file) ? retainCorruptCopy(file) : undefined;
     const error = err instanceof Error ? err.message : String(err);
@@ -254,6 +269,7 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
     if (
       !s ||
       (!s.baselineHash &&
+        s.nextTurnSeq <= 1 &&
         s.touched.size === 0 &&
         s.accepted.size === 0 &&
         s.marks.length === 0 &&
@@ -261,7 +277,8 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
         s.auditTurns.length === 0 &&
         s.suspectTurns.length === 0 &&
         s.linked.size === 0 &&
-        s.fallbackEligible !== true)
+        s.fallbackEligible !== true &&
+        s.unverifiedClosedTurn !== true)
     ) {
       rmSync(host.file(sessionId), { force: true });
       return;
@@ -271,6 +288,7 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
       host.file(sessionId),
       JSON.stringify({
         baselineHash: s.baselineHash,
+        ...(s.baselineGitHead !== undefined ? { baselineGitHead: s.baselineGitHead } : {}),
         touched: Object.fromEntries(s.touched),
         accepted: Object.fromEntries(s.accepted),
         marks: s.marks,
@@ -281,6 +299,7 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
         lastWriteHash: Object.fromEntries(s.lastWriteHash),
         lastUndoSafety: s.lastUndoSafety,
         fallbackEligible: s.fallbackEligible,
+        ...(s.unverifiedClosedTurn ? { unverifiedClosedTurn: true } : {}),
         linked: Object.fromEntries(s.linked),
         nextTurnSeq: s.nextTurnSeq,
       }),

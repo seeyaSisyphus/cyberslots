@@ -5,7 +5,29 @@ import { relative, resolve } from 'node:path';
 import { stat } from 'node:fs/promises';
 import type { WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
-import { isRemoteVisible, type RemoteFsListing, type RemoteFsTreeResult, type RemoteFsResolveResult, type RemoteFileContent, type RemoteGitStatusResult, type RemoteGitBaseContent, type RemoteSessionChangeDiff, type RemoteSessionChangeEntry, type RemoteUndoPreview, type RemoteUndoResult, type RemoteProjectEntry, type RemoteSessionWorkspaceUpdateResult, type RemoteWorkspaceCreateResult, type RemoteWorkspaceEntry, type WorktreeMergePrecheckRpcResult, type WorktreePendingSummary, type WorktreeQuickCommitResult } from '@shared/remote';
+import {
+  isRemoteVisible,
+  type RemoteFsListing,
+  type RemoteFsTreeResult,
+  type RemoteFsResolveResult,
+  type RemoteFileContent,
+  type RemoteGitStatusResult,
+  type RemoteGitBaseContent,
+  type RemoteSessionChangeDiff,
+  type RemoteSessionChangeEntry,
+  type RemoteUndoPreview,
+  type RemoteUndoResult,
+  type RemoteProjectEntry,
+  type RemoteSessionWorkspaceUpdateResult,
+  type RemoteWorktreeBranchResult,
+  type RemoteWorktreeImplementPlanResult,
+  type RemoteWorkspaceCreateResult,
+  type RemoteWorkspaceEntry,
+  type WorktreeIsolatePrecheck,
+  type WorktreeMergePrecheckRpcResult,
+  type WorktreePendingSummary,
+  type WorktreeQuickCommitResult,
+} from '@shared/remote';
 import type { ApplicationServices } from '../composition/application';
 import { log } from '../log/logger';
 import { RemoteError } from './deviceRegistry';
@@ -76,6 +98,91 @@ export async function worktreeQuickCommitRpc(host: RpcWorktreeFsHost, params: Re
   const sessionId = str(params.sessionId, 'sessionId', 128);
   const title = typeof params.title === 'string' ? str(params.title, 'title', 200).trim() : '';
   return wrapAppRpc(() => host.apps.worktree.quickCommit({ sessionId, title }, { enforceRemoteVisible: true }));
+}
+
+export async function worktreeIsolatePrecheckRpc(
+  host: RpcWorktreeFsHost,
+  params: Record<string, unknown>,
+): Promise<WorktreeIsolatePrecheck> {
+  const sessionId = str(params.sessionId, 'sessionId', 128);
+  const forPlan = params.forPlan === true;
+  const planRequestId =
+    typeof params.planRequestId === 'string' && params.planRequestId.trim()
+      ? str(params.planRequestId, 'planRequestId', 128)
+      : undefined;
+  return wrapAppRpc(() =>
+    host.apps.worktree.isolatePrecheck(
+      {
+        sessionId,
+        ...(forPlan ? { forPlan: true } : {}),
+        ...(planRequestId ? { planRequestId } : {}),
+      },
+      { enforceRemoteVisible: true },
+    ),
+  );
+}
+
+export async function worktreeBranchToWorktreeRpc(
+  host: RpcWorktreeFsHost,
+  params: Record<string, unknown>,
+): Promise<RemoteWorktreeBranchResult> {
+  const sessionId = str(params.sessionId, 'sessionId', 128);
+  if (params.branchName !== undefined && params.branchName !== null && typeof params.branchName !== 'string') {
+    throw new RemoteError(-32602, 'invalid_params: branchName');
+  }
+  const branchName = typeof params.branchName === 'string' ? params.branchName.slice(0, 512) : undefined;
+  const res = await wrapAppRpc(() =>
+    host.apps.worktree.branchToWorktree(
+      {
+        sessionId,
+        ...(branchName !== undefined ? { branchName } : {}),
+      },
+      { enforceRemoteVisible: true },
+    ),
+  );
+  const session = toSessionSummary(res.meta);
+  if (isRemoteVisible(res.meta)) host.deps.service.push('session.updated', session);
+  return { session, warnings: res.warnings };
+}
+
+export async function worktreeImplementPlanInWorktreeRpc(
+  host: RpcWorktreeFsHost,
+  params: Record<string, unknown>,
+): Promise<RemoteWorktreeImplementPlanResult> {
+  const sessionId = str(params.sessionId, 'sessionId', 128);
+  const messageId =
+    typeof params.messageId === 'string' && params.messageId.trim()
+      ? str(params.messageId, 'messageId', 128)
+      : undefined;
+  const planRequestId =
+    typeof params.planRequestId === 'string' && params.planRequestId.trim()
+      ? str(params.planRequestId, 'planRequestId', 128)
+      : undefined;
+  const res = await wrapAppRpc(() =>
+    host.apps.worktree.implementPlanInWorktree(
+      {
+        sessionId,
+        ...(messageId ? { messageId } : {}),
+        ...(planRequestId ? { planRequestId } : {}),
+      },
+      { enforceRemoteVisible: true },
+    ),
+  );
+  const session = toSessionSummary(res.meta);
+  if (isRemoteVisible(res.meta)) host.deps.service.push('session.updated', session);
+  if (res.stage === 'dispatched') {
+    const srcMeta = host.deps.sessions.list().find((x) => x.id === sessionId);
+    if (srcMeta && isRemoteVisible(srcMeta)) {
+      host.deps.service.push('session.updated', toSessionSummary(srcMeta));
+    }
+    host.deps.service.push('session.invalidate', { sessionId, reason: 'plan-implemented' });
+  }
+  return {
+    session,
+    warnings: res.warnings,
+    stage: res.stage,
+    ...(res.promptError !== undefined ? { promptError: res.promptError } : {}),
+  };
 }
 
 export async function worktreeMergeDispatchRpc(host: RpcWorktreeFsHost, params: Record<string, unknown>, _ctx: RpcCtx): Promise<{ accepted: true; messageId: string }> {
@@ -300,6 +407,7 @@ export async function sessionChangesList(host: RpcWorktreeFsHost, params: Record
       ...(e.externalModified !== undefined ? { externalModified: e.externalModified } : {}),
       ...(e.formatting !== undefined ? { formatting: e.formatting } : {}),
       ...(e.verified !== undefined ? { verified: e.verified } : {}),
+      ...(e.gitState !== undefined ? { gitState: e.gitState } : {}),
     }));
   }
 

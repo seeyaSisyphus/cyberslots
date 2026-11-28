@@ -270,6 +270,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
     onAfterMutate: () => {
       void useChatStore.getState().refreshWorktreePending();
       useChatStore.getState().bumpWorktreeDirty();
+      if (sessionId) useChatStore.getState().refreshSessionChanges(sessionId);
     },
   });
   confirmAbortRef.current = confirmAbort;

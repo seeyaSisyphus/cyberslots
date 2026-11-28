@@ -13,7 +13,17 @@ export const DIRTY_LIST_CAP = 50;
 /** 类型化错误：IPC 序列化只留 message，渲染层/日志靠前缀识别类别。 */
 export class WorktreeError extends Error {
   constructor(
-    readonly code: 'NOT_GIT' | 'CREATE_FAILED' | 'SOURCE_MISSING' | 'BRANCH_MISSING' | 'CONFIRM_REQUIRED' | 'MERGE_NOT_READY' | 'MERGE_FAILED' | 'MIGRATE_FAILED',
+    readonly code:
+      | 'NOT_GIT'
+      | 'CREATE_FAILED'
+      | 'SOURCE_MISSING'
+      | 'BRANCH_MISSING'
+      | 'CONFIRM_REQUIRED'
+      | 'MERGE_NOT_READY'
+      | 'MERGE_FAILED'
+      | 'MIGRATE_FAILED'
+      | 'INVALID_BRANCH'
+      | 'BRANCH_EXISTS',
     msg: string,
   ) {
     super(`WORKTREE_${code}: ${msg}`);

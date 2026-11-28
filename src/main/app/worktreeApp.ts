@@ -8,9 +8,15 @@
  */
 
 import type {
+  WorktreeBranchToWorktreeRequest,
+  WorktreeBranchToWorktreeResult,
   WorktreeDeletePrecheck,
+  WorktreeImplementPlanRequest,
+  WorktreeImplementPlanResult,
   WorktreeInspectRequest,
   WorktreeInspectResult,
+  WorktreeIsolatePrecheck,
+  WorktreeIsolatePrecheckRequest,
   WorktreeManageList,
   WorktreeManageRemoveCheckoutResult,
   WorktreeMergeApplyResult,
@@ -49,6 +55,9 @@ export interface WorktreeSessionsPort {
   worktreePendingSummary(): Promise<WorktreePendingSummary>;
   worktreeQuickCommit(req: { sessionId: string; title: string }): Promise<WorktreeQuickCommitResult>;
   worktreeMigrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult>;
+  worktreeIsolatePrecheck?(req: WorktreeIsolatePrecheckRequest): Promise<WorktreeIsolatePrecheck>;
+  worktreeBranchToWorktree?(req: WorktreeBranchToWorktreeRequest): Promise<WorktreeBranchToWorktreeResult>;
+  worktreeImplementPlanInWorktree?(req: WorktreeImplementPlanRequest): Promise<WorktreeImplementPlanResult>;
   worktreeManageList(): Promise<WorktreeManageList>;
   worktreeManageRemoveCheckout(req: { path: string; force?: boolean }): Promise<WorktreeManageRemoveCheckoutResult>;
   worktreeManageDeleteBranch(req: { repoRoot: string; branch: string; force?: boolean }): Promise<void>;
@@ -263,6 +272,56 @@ export class WorktreeAppService {
 
   migrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult> {
     return this.deps.sessions.worktreeMigrate(req);
+  }
+
+  async isolatePrecheck(
+    req: WorktreeIsolatePrecheckRequest,
+    opts?: { enforceRemoteVisible?: boolean },
+  ): Promise<WorktreeIsolatePrecheck> {
+    const sessionId = typeof req?.sessionId === 'string' ? req.sessionId.trim() : '';
+    if (!sessionId) throw new AppCodedError('invalid-params', 'invalid_params: sessionId');
+    if (opts?.enforceRemoteVisible) this.requireSession(sessionId, true);
+    if (typeof this.deps.sessions.worktreeIsolatePrecheck !== 'function') {
+      throw new AppCodedError('internal', 'worktree isolate unsupported');
+    }
+    return this.deps.sessions.worktreeIsolatePrecheck({
+      sessionId,
+      ...(req.forPlan ? { forPlan: true } : {}),
+      ...(req.planRequestId ? { planRequestId: req.planRequestId } : {}),
+    });
+  }
+
+  async branchToWorktree(
+    req: WorktreeBranchToWorktreeRequest,
+    opts?: { enforceRemoteVisible?: boolean },
+  ): Promise<WorktreeBranchToWorktreeResult> {
+    const sessionId = typeof req?.sessionId === 'string' ? req.sessionId.trim() : '';
+    if (!sessionId) throw new AppCodedError('invalid-params', 'invalid_params: sessionId');
+    if (opts?.enforceRemoteVisible) this.requireSession(sessionId, true);
+    if (typeof this.deps.sessions.worktreeBranchToWorktree !== 'function') {
+      throw new AppCodedError('internal', 'worktree isolate unsupported');
+    }
+    return this.deps.sessions.worktreeBranchToWorktree({
+      sessionId,
+      ...(req.branchName !== undefined ? { branchName: req.branchName } : {}),
+    });
+  }
+
+  async implementPlanInWorktree(
+    req: WorktreeImplementPlanRequest,
+    opts?: { enforceRemoteVisible?: boolean },
+  ): Promise<WorktreeImplementPlanResult> {
+    const sessionId = typeof req?.sessionId === 'string' ? req.sessionId.trim() : '';
+    if (!sessionId) throw new AppCodedError('invalid-params', 'invalid_params: sessionId');
+    if (opts?.enforceRemoteVisible) this.requireSession(sessionId, true);
+    if (typeof this.deps.sessions.worktreeImplementPlanInWorktree !== 'function') {
+      throw new AppCodedError('internal', 'worktree isolate unsupported');
+    }
+    return this.deps.sessions.worktreeImplementPlanInWorktree({
+      sessionId,
+      ...(req.messageId ? { messageId: req.messageId } : {}),
+      ...(req.planRequestId ? { planRequestId: req.planRequestId } : {}),
+    });
   }
 
   manageList(): Promise<WorktreeManageList> {

@@ -14,6 +14,7 @@ import { normRel } from './changeTrackerSemantic';
 import {
   type FileToolWindow,
   type IndexedTurn,
+  type InFlightTurnStart,
   type PathIndex,
   type PendingTurn,
   type SessionState,
@@ -27,6 +28,7 @@ const MAX_WRITE_INTENTS = 4096;
 export interface AttributionHost {
   readonly sessions: Map<string, SessionState>;
   readonly pendingTurns: Map<string, PendingTurn>;
+  readonly inFlightTurnStarts?: Map<string, InFlightTurnStart>;
   readonly fileToolWindows: Map<string, Map<string, FileToolWindow>>;
   readonly writeIntents: Map<string, WriteIntent>;
   readonly sessionRoots: Map<string, string>;
@@ -57,7 +59,25 @@ export function recordFileCapable(
   // 随机键会让 in_progress 与终态各开一条记录，开放 intent 永不关闭（长回合
   // 堆到上限后淘汰最老条目会误删别会话的在途窗口）。稳定键让终态能关闭它。
   const key = toolCallId?.trim() || 'anonymous';
-  if (pending && status === 'completed') pending.anySuccessfulMutation = true;
+  if (kind === 'other') {
+    if (pending) {
+      (pending.toolStatus ??= new Map()).set(key, status === 'completed' ? 'success' : 'failed');
+    }
+    return;
+  }
+  const inFlight = !pending ? host.inFlightTurnStarts?.get(sessionId) : undefined;
+  if (pending) {
+    (pending.mutationTools ??= new Set()).add(key);
+    if (status === 'completed') pending.anySuccessfulMutation = true;
+  } else if (inFlight) {
+    inFlight.mutationTools.add(key);
+    if (status === 'completed') {
+      inFlight.anySuccessfulMutation = true;
+      inFlight.hasMutation = true;
+    } else if (status === undefined || status === 'in_progress') {
+      inFlight.hasMutation = true;
+    }
+  }
   if (kind === 'edit' || kind === 'task') {
     // 路径由编辑事件直报；不建窗口、不打开「无事件归因」。
     if (pending) {
@@ -66,21 +86,17 @@ export function recordFileCapable(
     host.noteFallbackEligible(sessionId);
     return;
   }
-  if (kind === 'other') {
-    if (pending) {
-      (pending.toolStatus ??= new Map()).set(key, status === 'completed' ? 'success' : 'failed');
-    }
-    return;
-  }
   // shell / undefined：保留窗口口径。allowUnattributed 只在「成功完成」或
   // 「在途/未知且是 shell」时打开；failed/canceled 绝不打开。
+  const openAllowUnattributed =
+    status === 'completed' ||
+    ((status === undefined || status === 'in_progress') && (kind === 'shell' || kind === undefined));
   if (pending) {
-    if (
-      status === 'completed' ||
-      ((status === undefined || status === 'in_progress') && (kind === 'shell' || kind === undefined))
-    ) {
-      pending.allowUnattributed = true;
-    }
+    if (openAllowUnattributed) pending.allowUnattributed = true;
+  } else if (inFlight) {
+    if (openAllowUnattributed) inFlight.allowUnattributed = true;
+    // shell 即使 failed/canceled 也不能排除部分写入（无快照窗口下必须 fail-closed）。
+    inFlight.hasMutation = true;
   }
   // 窗口按**回合**登记（pending.windows）：scanTurnEnd 可能排队数秒，期间
   // 下一回合已开始；会话级 map 会让上一回合的扫描读走下一回合的窗口。
@@ -153,12 +169,29 @@ export function recordShellPaths(
   root: string,
   opts?: { toolCallId?: string },
 ): void {
+  if (paths.length === 0) return;
   const pending = host.pendingTurns.get(sessionId);
-  if (!pending || paths.length === 0) return;
-  const named = (pending.shellNamed ??= new Set());
   const toolKey = opts?.toolCallId?.trim();
+  if (!pending) {
+    const inFlight = host.inFlightTurnStarts?.get(sessionId);
+    if (!inFlight) return;
+    let added = false;
+    for (const rawPath of paths) {
+      if (!rawPath || isVirtualPath(rawPath)) continue;
+      inFlight.shellNamed.add(normRel(root, host.canonicalAbs(root, rawPath)));
+      added = true;
+    }
+    if (added) {
+      inFlight.hasMutation = true;
+      inFlight.allowUnattributed = true;
+      if (toolKey) inFlight.mutationTools.add(toolKey);
+    }
+    return;
+  }
+  const named = (pending.shellNamed ??= new Set());
   let byTool: Set<string> | undefined;
   if (toolKey) {
+    (pending.mutationTools ??= new Set()).add(toolKey);
     byTool = (pending.shellNamedByTool ??= new Map()).get(toolKey);
     if (!byTool) {
       byTool = new Set<string>();
@@ -204,10 +237,27 @@ export function recordToolTerminal(
     }
   }
   const pending = host.pendingTurns.get(sessionId);
-  if (!pending) return;
+  if (!pending) {
+    if (status === 'completed') {
+      const inFlight = host.inFlightTurnStarts?.get(sessionId);
+      if (inFlight && (inFlight.mutationTools.has(key) || host.fileToolWindows.get(sessionId)?.has(key))) {
+        inFlight.anySuccessfulMutation = true;
+        inFlight.hasMutation = true;
+      }
+    }
+    return;
+  }
   (pending.toolStatus ??= new Map()).set(key, status === 'completed' ? 'success' : 'failed');
   if (status === 'completed') {
-    pending.anySuccessfulMutation = true;
+    if (
+      pending.windows?.has(key) ||
+      pending.toolPaths?.has(key) ||
+      pending.shellNamedByTool?.has(key) ||
+      pending.mutationTools?.has(key) ||
+      host.fileToolWindows.get(sessionId)?.has(key)
+    ) {
+      pending.anySuccessfulMutation = true;
+    }
     return;
   }
   // ③ 失败/取消：先按引用计数撤销该工具点名的 shell 路径（别的工具仍持有
@@ -266,6 +316,10 @@ export function recordEdit(
   // 编辑事件直报 = 最硬的归属证据，直接记入进行中回合。
   if (pending) {
     pending.files.add(rel);
+    const toolKey = opts?.toolCallId?.trim();
+    if (toolKey) {
+      (pending.mutationTools ??= new Set()).add(toolKey);
+    }
     if (opts?.toolCallId) {
       noteToolPath(pending, opts.toolCallId, rel, 'success');
       const owners = (pending.successOwners ??= new Map()).get(rel) ?? new Set<string>();
@@ -291,6 +345,14 @@ export function recordEdit(
       if (!sameToolHasReceipt) (pending.receiptless ??= new Set()).add(rel);
     }
     if (isNew) (pending.newTouched ??= new Set()).add(canonical);
+  } else {
+    const inFlight = host.inFlightTurnStarts?.get(sessionId);
+    if (inFlight) {
+      inFlight.files.add(rel);
+      inFlight.hasMutation = true;
+      const toolKey = opts?.toolCallId?.trim();
+      if (toolKey) inFlight.mutationTools.add(toolKey);
+    }
   }
   if (isNew) host.persist(sessionId);
 }

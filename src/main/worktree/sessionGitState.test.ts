@@ -1,0 +1,381 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import {
+  classifySessionChangeGitStates,
+  classifySessionChangeGitStatesDetailed,
+  readBaselineGitHead,
+} from './sessionGitState';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function git(cwd: string, args: string[]): string {
+  return execFileSync('git', ['-C', cwd, ...args], {
+    encoding: 'utf8',
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+  }).trim();
+}
+
+function initRepo(dir: string): void {
+  git(dir, ['init', '-b', 'main']);
+  git(dir, ['config', 'user.email', 'test@example.com']);
+  git(dir, ['config', 'user.name', 'Test User']);
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('sessionGitState — classifySessionChangeGitStates & readBaselineGitHead', () => {
+  it('区分 committed / uncommitted / staged / partial / ignored，且支持 reset 回弹', async () => {
+    const repo = makeTempDir('cs-gitstate-');
+    initRepo(repo);
+    writeFileSync(join(repo, '.gitignore'), 'ignored.local\n');
+    writeFileSync(join(repo, 'committed.ts'), 'v1\n');
+    writeFileSync(join(repo, 'uncommitted.ts'), 'v1\n');
+    writeFileSync(join(repo, 'staged.ts'), 'v1\n');
+    writeFileSync(join(repo, 'partial.ts'), 'v1\n');
+    writeFileSync(join(repo, 'deleted-committed.ts'), 'v1\n');
+    writeFileSync(join(repo, 'predirty.ts'), 'v0\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'init']);
+
+    // 会话开始前已有未提交脏改动（predirty.ts）：会话后未 commit，不得误判为 partial。
+    writeFileSync(join(repo, 'predirty.ts'), 'v1-before-session\n');
+    const baselineHead = await readBaselineGitHead(repo);
+    expect(baselineHead).toMatch(/^[0-9a-f]{40}$/i);
+
+    // 本会话执行各类变更
+    writeFileSync(join(repo, 'committed.ts'), 'v2\n');
+    writeFileSync(join(repo, 'added-committed.ts'), 'new\n');
+    rmSync(join(repo, 'deleted-committed.ts'));
+    writeFileSync(join(repo, 'partial.ts'), 'v2-part1\n');
+    git(repo, ['add', 'committed.ts', 'added-committed.ts', 'deleted-committed.ts', 'partial.ts']);
+    git(repo, ['commit', '-m', 'session partial commit']);
+
+    // partial.ts 提交后再改；uncommitted.ts 工作区修改；staged.ts 仅 git add；predirty.ts 继续改；ignored.local 落盘
+    writeFileSync(join(repo, 'partial.ts'), 'v2-part1\nv3-part2\n');
+    writeFileSync(join(repo, 'uncommitted.ts'), 'v2\n');
+    writeFileSync(join(repo, 'staged.ts'), 'v2\n');
+    git(repo, ['add', 'staged.ts']);
+    writeFileSync(join(repo, 'predirty.ts'), 'v2-during-session\n');
+    writeFileSync(join(repo, 'ignored.local'), 'secret\n');
+
+    const entries = [
+      { path: join(repo, 'committed.ts'), status: 'modified' as const },
+      { path: join(repo, 'added-committed.ts'), status: 'added' as const },
+      { path: join(repo, 'deleted-committed.ts'), status: 'deleted' as const },
+      { path: join(repo, 'partial.ts'), status: 'modified' as const },
+      { path: join(repo, 'uncommitted.ts'), status: 'modified' as const },
+      { path: join(repo, 'staged.ts'), status: 'modified' as const },
+      { path: join(repo, 'predirty.ts'), status: 'modified' as const },
+      { path: join(repo, 'ignored.local'), status: 'added' as const },
+    ];
+
+    const states = await classifySessionChangeGitStates(entries, [repo], {
+      baselineGitHead: baselineHead,
+      baselineGitRoot: repo,
+    });
+
+    expect(states.get(join(repo, 'committed.ts'))).toBe('committed');
+    expect(states.get(join(repo, 'added-committed.ts'))).toBe('committed');
+    expect(states.get(join(repo, 'deleted-committed.ts'))).toBe('committed');
+    expect(states.get(join(repo, 'partial.ts'))).toBe('partial');
+    expect(states.get(join(repo, 'uncommitted.ts'))).toBe('uncommitted');
+    expect(states.get(join(repo, 'staged.ts'))).toBe('staged');
+    // 会话前已脏但未提交：绝不误报 partial
+    expect(states.get(join(repo, 'predirty.ts'))).toBe('uncommitted');
+    // .gitignore 忽略文件：绝不误报 committed
+    expect(states.get(join(repo, 'ignored.local'))).toBe('ignored');
+
+    // git reset --soft HEAD~1：此前 committed 的文件退回 staged，partial 退回 uncommitted（因为 HEAD 回到 baselineHead）
+    git(repo, ['reset', '--soft', 'HEAD~1']);
+    const afterSoft = await classifySessionChangeGitStates(entries, [repo], {
+      baselineGitHead: baselineHead,
+      baselineGitRoot: repo,
+    });
+    expect(afterSoft.get(join(repo, 'committed.ts'))).toBe('staged');
+    expect(afterSoft.get(join(repo, 'added-committed.ts'))).toBe('staged');
+    expect(afterSoft.get(join(repo, 'deleted-committed.ts'))).toBe('staged');
+    expect(afterSoft.get(join(repo, 'partial.ts'))).toBe('uncommitted');
+
+    // git reset --mixed：全部回到 uncommitted
+    git(repo, ['reset', '--mixed']);
+    const afterMixed = await classifySessionChangeGitStates(entries, [repo], {
+      baselineGitHead: baselineHead,
+      baselineGitRoot: repo,
+    });
+    expect(afterMixed.get(join(repo, 'committed.ts'))).toBe('uncommitted');
+    expect(afterMixed.get(join(repo, 'staged.ts'))).toBe('uncommitted');
+  });
+
+  it('accepted 条目：仅在基线后确实提交进 HEAD 时标 committed，被 git checkout 还原的保持未标 committed', async () => {
+    const repo = makeTempDir('cs-gitstate-acc-');
+    initRepo(repo);
+    writeFileSync(join(repo, 'reverted.ts'), 'v1\n');
+    writeFileSync(join(repo, 'committed-acc.ts'), 'v1\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'init']);
+    const baselineHead = await readBaselineGitHead(repo);
+
+    // committed-acc.ts 真实提交；reverted.ts 保持与旧 HEAD 一致（模拟接受后手动 checkout 还原）
+    writeFileSync(join(repo, 'committed-acc.ts'), 'v2\n');
+    git(repo, ['add', 'committed-acc.ts']);
+    git(repo, ['commit', '-m', 'commit accepted']);
+
+    const states = await classifySessionChangeGitStates(
+      [
+        { path: join(repo, 'reverted.ts'), status: 'accepted' },
+        { path: join(repo, 'committed-acc.ts'), status: 'accepted' },
+      ],
+      [repo],
+      { baselineGitHead: baselineHead, baselineGitRoot: repo },
+    );
+    expect(states.get(join(repo, 'reverted.ts'))).toBeUndefined();
+    expect(states.get(join(repo, 'committed-acc.ts'))).toBe('committed');
+  });
+
+  it('0 commit 空仓、非 Git 目录、嵌套仓库与多根混合工作区各自独立安全降级', async () => {
+    const unborn = makeTempDir('cs-gitstate-unborn-');
+    initRepo(unborn);
+    writeFileSync(join(unborn, 'a.ts'), 'v1\n');
+    expect(await readBaselineGitHead(unborn)).toBe('');
+    const unbornStates = await classifySessionChangeGitStates([{ path: join(unborn, 'a.ts'), status: 'added' }], [unborn], {
+      baselineGitHead: '',
+      baselineGitRoot: unborn,
+    });
+    expect(unbornStates.size).toBe(0);
+
+    // 首次提交后（baselineGitHead === ''）：提交的算 committed，再改的算 partial
+    writeFileSync(join(unborn, 'b.ts'), 'v1\n');
+    git(unborn, ['add', '-A']);
+    git(unborn, ['commit', '-m', 'first']);
+    writeFileSync(join(unborn, 'b.ts'), 'v2\n');
+    const afterFirst = await classifySessionChangeGitStates(
+      [
+        { path: join(unborn, 'a.ts'), status: 'added' },
+        { path: join(unborn, 'b.ts'), status: 'added' },
+      ],
+      [unborn],
+      { baselineGitHead: '', baselineGitRoot: unborn },
+    );
+    expect(afterFirst.get(join(unborn, 'a.ts'))).toBe('committed');
+    expect(afterFirst.get(join(unborn, 'b.ts'))).toBe('partial');
+
+    // 非 Git 目录 + 嵌套仓库 + tracked:false
+    const nonGit = makeTempDir('cs-gitstate-nongit-');
+    writeFileSync(join(nonGit, 'plain.ts'), 'x\n');
+    expect(await readBaselineGitHead(nonGit)).toBeUndefined();
+
+    const nestedDir = join(unborn, 'nested');
+    mkdirSync(nestedDir, { recursive: true });
+    initRepo(nestedDir);
+    writeFileSync(join(nestedDir, 'n.ts'), 'n\n');
+    git(nestedDir, ['add', '-A']);
+    git(nestedDir, ['commit', '-m', 'nested']);
+
+    const mixed = await classifySessionChangeGitStates(
+      [
+        { path: join(unborn, 'a.ts'), status: 'added' },
+        { path: join(nonGit, 'plain.ts'), status: 'modified' },
+        { path: join(nestedDir, 'n.ts'), status: 'modified' },
+        { path: join(unborn, 'b.ts'), status: 'added', tracked: false },
+      ],
+      [unborn, nonGit],
+      { baselineGitHead: '', baselineGitRoot: unborn },
+    );
+    expect(mixed.get(join(unborn, 'a.ts'))).toBe('committed');
+    expect(mixed.get(join(nonGit, 'plain.ts'))).toBeUndefined();
+    expect(mixed.get(join(nestedDir, 'n.ts'))).toBeUndefined();
+    expect(mixed.get(join(unborn, 'b.ts'))).toBeUndefined();
+  });
+
+  it('零提交场景（删除未跟踪文件 / 把预脏文件改回旧 HEAD）绝不误判为 committed', async () => {
+    const repo = makeTempDir('cs-gitstate-p0-');
+    initRepo(repo);
+    writeFileSync(join(repo, 'app.ts'), 'v0\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'init']);
+
+    // 会话开始前磁盘已有未跟踪草稿 draft.ts 与预脏 app.ts
+    writeFileSync(join(repo, 'draft.ts'), 'untracked-draft\n');
+    writeFileSync(join(repo, 'app.ts'), 'v1-predirty\n');
+    const baselineHead = await readBaselineGitHead(repo);
+
+    // 会话中删除未跟踪草稿、把 app.ts 改回 v0，且未做任何 git commit
+    rmSync(join(repo, 'draft.ts'));
+    writeFileSync(join(repo, 'app.ts'), 'v0\n');
+
+    const { states, checkFailed } = await classifySessionChangeGitStatesDetailed(
+      [
+        { path: join(repo, 'draft.ts'), status: 'deleted' },
+        { path: join(repo, 'app.ts'), status: 'modified' },
+      ],
+      [repo],
+      { baselineGitHead: baselineHead, baselineGitRoot: repo, fresh: true },
+    );
+    expect(checkFailed).toBe(false);
+    expect(states.get(join(repo, 'draft.ts'))).toBeUndefined();
+    expect(states.get(join(repo, 'app.ts'))).toBeUndefined();
+  });
+
+  it('status.showUntrackedFiles=no 与新建未跟踪目录内的 .gitignore 文件均准确分类', async () => {
+    const repo = makeTempDir('cs-gitstate-untracked-');
+    initRepo(repo);
+    writeFileSync(join(repo, '.gitignore'), '*.log\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'init']);
+    git(repo, ['config', 'status.showUntrackedFiles', 'no']);
+    const baselineHead = await readBaselineGitHead(repo);
+
+    writeFileSync(join(repo, 'brand-new.ts'), 'export const x = 1;\n');
+    mkdirSync(join(repo, 'newdir'), { recursive: true });
+    writeFileSync(join(repo, 'newdir', 'app.ts'), 'export const y = 2;\n');
+    writeFileSync(join(repo, 'newdir', 'debug.log'), 'noise\n');
+
+    const states = await classifySessionChangeGitStates(
+      [
+        { path: join(repo, 'brand-new.ts'), status: 'added' },
+        { path: join(repo, 'newdir', 'app.ts'), status: 'added' },
+        { path: join(repo, 'newdir', 'debug.log'), status: 'added' },
+      ],
+      [repo],
+      { baselineGitHead: baselineHead, baselineGitRoot: repo, fresh: true },
+    );
+    expect(states.get(join(repo, 'brand-new.ts'))).toBe('uncommitted');
+    expect(states.get(join(repo, 'newdir', 'app.ts'))).toBe('uncommitted');
+    expect(states.get(join(repo, 'newdir', 'debug.log'))).toBe('ignored');
+  });
+
+  it('双 Git 仓多根工作区按各自 baselineGitHeads 独立识别 partial / committed / accepted', async () => {
+    const repoA = makeTempDir('cs-gitstate-multi-a-');
+    const repoB = makeTempDir('cs-gitstate-multi-b-');
+    initRepo(repoA);
+    initRepo(repoB);
+    writeFileSync(join(repoA, 'a.ts'), 'a0\n');
+    writeFileSync(join(repoB, 'b.ts'), 'b0\n');
+    writeFileSync(join(repoB, 'b-acc.ts'), 'acc0\n');
+    git(repoA, ['add', '-A']);
+    git(repoA, ['commit', '-m', 'init A']);
+    git(repoB, ['add', '-A']);
+    git(repoB, ['commit', '-m', 'init B']);
+    const headA = (await readBaselineGitHead(repoA))!;
+    const headB = (await readBaselineGitHead(repoB))!;
+
+    writeFileSync(join(repoA, 'a.ts'), 'a1\n');
+    git(repoA, ['add', 'a.ts']);
+    git(repoA, ['commit', '-m', 'commit A']);
+
+    writeFileSync(join(repoB, 'b.ts'), 'b1\n');
+    writeFileSync(join(repoB, 'b-acc.ts'), 'acc1\n');
+    git(repoB, ['add', '-A']);
+    git(repoB, ['commit', '-m', 'commit B']);
+    writeFileSync(join(repoB, 'b.ts'), 'b2-dirty\n');
+
+    const states = await classifySessionChangeGitStates(
+      [
+        { path: join(repoA, 'a.ts'), status: 'modified' },
+        { path: join(repoB, 'b.ts'), status: 'modified' },
+        { path: join(repoB, 'b-acc.ts'), status: 'accepted' },
+      ],
+      [repoA, repoB],
+      {
+        baselineGitHead: headA,
+        baselineGitRoot: repoA,
+        baselineGitHeads: new Map([
+          [repoA, headA],
+          [repoB, headB],
+        ]),
+        fresh: true,
+      },
+    );
+    expect(states.get(join(repoA, 'a.ts'))).toBe('committed');
+    expect(states.get(join(repoB, 'b.ts'))).toBe('partial');
+    expect(states.get(join(repoB, 'b-acc.ts'))).toBe('committed');
+  });
+
+  it('HEAD 越过基线向后 reset 或跳到无关分支不误标 committed/partial；直接 amend 正常标 committed', async () => {
+    const repo = makeTempDir('cs-gitstate-ancestry-');
+    initRepo(repo);
+    writeFileSync(join(repo, 'f.ts'), 'c1\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'c1']);
+
+    // 在 c1 上拉出另一条分叉分支 other（修改 f.ts 为 other 内容，使用独立的更早作者时间）
+    git(repo, ['checkout', '-b', 'other']);
+    writeFileSync(join(repo, 'f.ts'), 'other-branch\n');
+    git(repo, ['add', 'f.ts']);
+    execFileSync('git', ['-C', repo, 'commit', '-m', 'other commit'], {
+      encoding: 'utf8',
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_AUTHOR_DATE: '2025-01-01T00:00:00Z' },
+    });
+    const otherHead = (await readBaselineGitHead(repo))!;
+
+    // 切回 main 做 c2 作为会话基线
+    git(repo, ['checkout', 'main']);
+    writeFileSync(join(repo, 'f.ts'), 'c2\n');
+    git(repo, ['add', 'f.ts']);
+    git(repo, ['commit', '-m', 'c2']);
+    const baselineC2 = (await readBaselineGitHead(repo))!;
+
+    // 场景 1：未提交新内容却 git reset --mixed HEAD~1 回退到 c1（越过基线 c2）→ 必须标 uncommitted，绝不误标 partial
+    git(repo, ['reset', '--mixed', 'HEAD~1']);
+    const afterBackReset = await classifySessionChangeGitStates(
+      [{ path: join(repo, 'f.ts'), status: 'modified' }],
+      [repo],
+      { baselineGitHead: baselineC2, baselineGitRoot: repo, fresh: true },
+    );
+    expect(afterBackReset.get(join(repo, 'f.ts'))).toBe('uncommitted');
+
+    // 场景 2：reset --hard 到无关分叉分支 otherHead（与基线 c2 存在树差但非基线后代且非 amend）→ 绝不误标 committed
+    git(repo, ['reset', '--hard', otherHead]);
+    const afterDivergedReset = await classifySessionChangeGitStates(
+      [{ path: join(repo, 'f.ts'), status: 'modified' }],
+      [repo],
+      { baselineGitHead: baselineC2, baselineGitRoot: repo, fresh: true },
+    );
+    expect(afterDivergedReset.get(join(repo, 'f.ts'))).toBeUndefined();
+
+    // 场景 3：回到 baselineC2 后修改并 git commit --amend（与 c2 同父 c1）→ 正常标 committed
+    git(repo, ['reset', '--hard', baselineC2]);
+    writeFileSync(join(repo, 'f.ts'), 'c2-amended\n');
+    git(repo, ['add', 'f.ts']);
+    git(repo, ['commit', '--amend', '-m', 'c2 amended']);
+    const afterAmend = await classifySessionChangeGitStates(
+      [{ path: join(repo, 'f.ts'), status: 'modified' }],
+      [repo],
+      { baselineGitHead: baselineC2, baselineGitRoot: repo, fresh: true },
+    );
+    expect(afterAmend.get(join(repo, 'f.ts'))).toBe('committed');
+  });
+
+  it('真实 Git 仓库 HEAD 损坏/失踪时返回 checkFailed=true（不 fail-open 成空仓）', async () => {
+    const repo = makeTempDir('cs-gitstate-corrupt-');
+    initRepo(repo);
+    writeFileSync(join(repo, 'x.ts'), 'v1\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'init']);
+    const baselineHead = (await readBaselineGitHead(repo))!;
+
+    // 破坏 .git/HEAD 指向不存在的无效 ref（非正常空仓）
+    writeFileSync(join(repo, '.git', 'HEAD'), 'invalid-ref-garbage\n');
+    const res = await classifySessionChangeGitStatesDetailed(
+      [{ path: join(repo, 'x.ts'), status: 'modified' }],
+      [repo],
+      { baselineGitHead: baselineHead, baselineGitRoot: repo, fresh: true },
+    );
+    expect(res.checkFailed).toBe(true);
+  });
+});

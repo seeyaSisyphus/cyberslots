@@ -15,12 +15,15 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { Check, Info, RotateCcw, X } from 'lucide-react';
+import { Check, ChevronRight, GitCommitHorizontal, Info, RotateCcw, X } from 'lucide-react';
 
 import type { DiffComment } from '@shared/types';
 import type { SessionChangeEntry } from '@shared/ipc';
+import { summarizeChanges } from '@shared/changesVisibility';
+import { stripIpcError } from '@shared/ipcError';
 import { isPathInsideAnyRoot } from '@shared/localLinks';
-import { useChatStore } from '../../store/chatStore';
+import { pathKeyEq, useChatStore } from '../../store/chatStore';
+import { showToast } from '../../store/toastStore';
 import { planFsEvent } from './fsEventPlan';
 import { useT } from '../../i18n';
 import FileTree, { ownerRoot } from './FileTree';
@@ -197,7 +200,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   useEffect(() => {
     // 刚重挂载时清单可能还在拉取中，等首包落地再判断，避免误关恢复出来的 diff。
     if (changesLoading) return;
-    if (openDiff && !openDiff.external && !changes.some((c) => c.path === openDiff.path)) {
+    if (openDiff && !openDiff.external && !changes.some((c) => pathKeyEq(c.path, openDiff.path))) {
       setWorkspaceView(sessionId, { diff: null });
     }
   }, [changes, changesLoading, openDiff, sessionId, setWorkspaceView]);
@@ -219,11 +222,17 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   const [revertConflicts, setRevertConflicts] = useState<string[]>([]);
   const doRevert = (path: string | undefined, force = false, after?: () => void): void => {
     if (archived) return;
-    void window.cyberslots.sessionChangesRevert(sessionId, path, force).then((r) => {
-      setRevertConflicts(r.conflicts);
-      onRefreshChanges();
-      after?.();
-    });
+    void window.cyberslots
+      .sessionChangesRevert(sessionId, path, force)
+      .then((r) => {
+        setRevertConflicts(r.conflicts);
+        onRefreshChanges();
+        after?.();
+      })
+      .catch((err) => {
+        showToast({ message: stripIpcError(err), kind: 'warn' });
+        onRefreshChanges();
+      });
   };
 
   return (
@@ -239,23 +248,29 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
           <FilePreview key={`${sessionId}:${openFile.path}`} path={openFile.path} root={ownerRoot(openFile.path, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}|${fsProbeNonce}`} initialLine={openFile.line} initialLineNonce={openFile.lineNonce} hidden={hidden || tab !== 'files'} readOnly={!isPathInsideAnyRoot(openFile.path, roots)} onClose={() => setWorkspaceView(sessionId, { file: null })} />
         </aside>
       )}
-      {openDiff && (
-        <aside
-          className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 sheet-in flex-col border-r border-line bg-bg`}
-          style={tab === 'changes' ? { width: effectivePreviewWidth } : undefined}
-        >
-          <DiffView
-            sessionId={sessionId}
-            path={openDiff.path}
-            nonce={changesNonce}
-            canRevert={!archived && !openDiff.accepted}
-            root={ownerRoot(openDiff.path, roots)}
-            showRootName={roots.length > 1}
-            onClose={() => setWorkspaceView(sessionId, { diff: null })}
-            onRevert={() => doRevert(openDiff.path, false, () => setWorkspaceView(sessionId, { diff: null }))}
-          />
-        </aside>
-      )}
+      {openDiff && (() => {
+        const openDiffEntry = changes.find((c) => pathKeyEq(c.path, openDiff.path));
+        const openDiffCommitted = openDiffEntry?.gitState === 'committed';
+        const openDiffAccepted = openDiffEntry ? openDiffEntry.status === 'accepted' : Boolean(openDiff.accepted);
+        return (
+          <aside
+            className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 sheet-in flex-col border-r border-line bg-bg`}
+            style={tab === 'changes' ? { width: effectivePreviewWidth } : undefined}
+          >
+            <DiffView
+              sessionId={sessionId}
+              path={openDiff.path}
+              nonce={changesNonce}
+              canRevert={!archived && !openDiffAccepted && !openDiffCommitted}
+              gitState={openDiffEntry?.gitState}
+              root={ownerRoot(openDiff.path, roots)}
+              showRootName={roots.length > 1}
+              onClose={() => setWorkspaceView(sessionId, { diff: null })}
+              onRevert={() => doRevert(openDiff.path, false, () => setWorkspaceView(sessionId, { diff: null }))}
+            />
+          </aside>
+        );
+      })()}
       {hasPreview && (
         <>
           {/* 预览与树/变更清单之间的拖拽把手 — 调整当前 tab 的左侧栏收窄宽度 */}
@@ -366,6 +381,8 @@ function ChangesList({
   const t = useT();
   // 全部回退是不可逆写盘，用两次点击确认（3s 自动撤销）。
   const [confirmAll, setConfirmAll] = useState(false);
+  // 部分提交时，「已提交」分组在变更 Tab 中默认展开且可折叠。
+  const [committedOpen, setCommittedOpen] = useState(true);
   // 批注只做计数徽标（行内批注在 DiffView 内查看/编辑）。
   const diffComments = useChatStore((s) => s.diffComments[sessionId] ?? NO_WORKSPACE_COMMENTS);
   // 撤销回退：上次回退的反悔快照（主进程台账）。清单每次重取后顺带重查——
@@ -416,30 +433,161 @@ function ChangesList({
     }
     return <div className="px-3 py-8 text-center text-ui text-ink-faint">{t('wsNoChanges')}</div>;
   }
-  const pendingCount = changes.filter((c) => c.status !== 'accepted').length;
-  const acceptedCount = changes.length - pendingCount;
-  const totalAdds = changes.reduce((n, c) => n + c.adds, 0);
-  const totalDels = changes.reduce((n, c) => n + c.dels, 0);
+  const summary = summarizeChanges(changes);
+  const { pendingCount, acceptedOnlyCount, committedCount, uncommittedCount, allCommitted, partialCommitted } = summary;
   // 统计列宽：合计 + 全部 tracked 行一起取最长「+N」「−N」（与 ChangesBar 同口径；
   // tracked:false 行无统计，不参与）。
-  const statCh = changeStatCh([...changes.filter((c) => c.tracked !== false), { adds: totalAdds, dels: totalDels }]);
-  const accept = (path?: string): void => void window.cyberslots.sessionChangesAccept(sessionId, path).then(onRefresh);
+  const statCh = changeStatCh([
+    ...changes.filter((c) => c.tracked !== false),
+    { adds: summary.activeAdds, dels: summary.activeDels },
+  ]);
+  const accept = (path?: string): void =>
+    void window.cyberslots
+      .sessionChangesAccept(sessionId, path)
+      .then(onRefresh)
+      .catch((err) => {
+        showToast({ message: stripIpcError(err), kind: 'warn' });
+        onRefresh();
+      });
+
+  const renderRow = (c: SessionChangeEntry, committedRow: boolean): JSX.Element => {
+    // 影子 git 不可见（嵌套 git 仓库/会话目录之外）：无行数统计、不提供
+    // diff 与回退 —— 行点击禁用，只留接受与说明图标。
+    const untracked = c.tracked === false;
+    const tips = committedRow
+      ? [c.path, t('wsCommittedTip'), ...changeEntryTips(c, t)]
+      : [c.path, ...changeEntryTips(c, t)];
+    return (
+      <div
+        key={c.path}
+        className={`group flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-3 py-1.5 text-[12.5px] hover:bg-bg-hover ${
+          committedRow ? 'opacity-75 transition-opacity hover:opacity-100' : ''
+        }`}
+      >
+        {untracked ? (
+          <Tip content={c.path}>
+            <span className="flex min-w-0 flex-1 items-baseline gap-2 text-left text-ink-faint">
+              <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>
+                {STATUS_BADGE[c.status].label}
+              </span>
+              <span className="min-w-0 flex-1 overflow-hidden">
+                <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} faint showRootName={roots.length > 1} tip={false} />
+              </span>
+              <ChangeEntryChips entry={c} />
+              {!committedRow && c.status === 'accepted' && (
+                <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
+              )}
+              <Tip content={t('wsUntrackedFileTitle')}>
+                <span className="shrink-0 self-center text-ink-faint">
+                  <Info size={12} />
+                </span>
+              </Tip>
+            </span>
+          </Tip>
+        ) : (
+          <Tip content={tips.join(' · ')}>
+            <button
+              onClick={() => onOpen(c.path, c.status === 'accepted')}
+              className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left"
+            >
+              {committedRow ? (
+                <span className="flex w-3 shrink-0 self-center items-center justify-center text-ok">
+                  <GitCommitHorizontal size={12} />
+                </span>
+              ) : (
+                <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>
+                  {STATUS_BADGE[c.status].label}
+                </span>
+              )}
+              <span className="min-w-0 flex-1 overflow-hidden">
+                <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} faint={committedRow} showRootName={roots.length > 1} tip={false} />
+              </span>
+              <ChangeEntryChips entry={c} />
+              {diffComments.some((cm) => cm.path === c.path) && (
+                <Tip content={t('diffCommentCount', { n: diffComments.filter((cm) => cm.path === c.path).length })}>
+                  <span className="shrink-0 self-center rounded bg-accent/10 px-1 text-[10px] text-accent">
+                    💬{diffComments.filter((cm) => cm.path === c.path).length}
+                  </span>
+                </Tip>
+              )}
+              {!committedRow && c.status === 'accepted' && (
+                <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
+              )}
+              {c.sessions > 1 && (
+                <Tip content={t('wsMultiSessionTitle', { n: c.sessions })}>
+                  <span className="shrink-0 self-center rounded bg-warn/15 px-1 text-[10px] text-warn">
+                    {t('wsSessionsBadge', { n: c.sessions })}
+                  </span>
+                </Tip>
+              )}
+              <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />
+            </button>
+          </Tip>
+        )}
+        {!detailOpen && !committedRow && (c.status === 'accepted' ? (
+          <Tip content={t('wsAcceptedFile')}>
+            <span className="shrink-0 self-center text-ok">
+              <Check size={13} />
+            </span>
+          </Tip>
+        ) : (
+          <>
+            <Tip content={t('wsAcceptFile')}>
+              <button
+                onClick={() => accept(c.path)}
+                className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ok group-hover:opacity-100"
+              >
+                <Check size={13} />
+              </button>
+            </Tip>
+            {!readOnly && !untracked && (
+              <Tip content={c.sessions > 1 ? t('wsRevertFileMultiTitle') : t('wsRevertFileTitle')}>
+                <button
+                  onClick={() => onRevert(c.path)}
+                  className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-err group-hover:opacity-100"
+                >
+                  <RotateCcw size={13} />
+                </button>
+              </Tip>
+            )}
+          </>
+        ))}
+      </div>
+    );
+  };
 
   return (
     <div className="flex h-full flex-col">
       <div className="flex shrink-0 items-center gap-2 border-b border-line px-3 py-2 text-ui">
-        <span className="font-medium">
-          {pendingCount === 0
-            ? t('wsAllAccepted', { n: changes.length })
-            : t('wsChangesCount', { n: changes.length })}
-          {pendingCount > 0 && acceptedCount > 0 && (
-            <span className="ml-1.5 text-ok">· {t('wsAcceptedCount', { n: acceptedCount })}</span>
-          )}
+        {allCommitted ? (
+          <span className="flex items-center gap-1.5 font-medium text-ok">
+            <GitCommitHorizontal size={13} className="shrink-0" />
+            <span>{t('wsChangesAllCommitted', { n: committedCount })}</span>
+          </span>
+        ) : partialCommitted ? (
+          <span className="font-medium">
+            {t('wsChangesPendingCount', { n: uncommittedCount })}
+            <span className="ml-1.5 text-ok">· {t('wsChangesCommittedCount', { n: committedCount })}</span>
+            {acceptedOnlyCount > 0 && (
+              <span className="ml-1.5 text-ok">· {t('wsAcceptedCount', { n: acceptedOnlyCount })}</span>
+            )}
+          </span>
+        ) : (
+          <span className="font-medium">
+            {pendingCount === 0
+              ? t('wsAllAccepted', { n: changes.length })
+              : t('wsChangesCount', { n: changes.length })}
+            {pendingCount > 0 && acceptedOnlyCount > 0 && (
+              <span className="ml-1.5 text-ok">· {t('wsAcceptedCount', { n: acceptedOnlyCount })}</span>
+            )}
+          </span>
+        )}
+        <span className={allCommitted ? 'opacity-60' : undefined}>
+          <DiffStat adds={summary.activeAdds} dels={summary.activeDels} ch={statCh} />
         </span>
-        <DiffStat adds={totalAdds} dels={totalDels} ch={statCh} />
         {pendingCount > 0 && !detailOpen && (
           <div className="ml-auto flex items-center gap-1">
-            <Tip content={t('wsAcceptAllTitle')}>
+            <Tip content={partialCommitted ? t('wsAcceptUncommittedTitle', { n: pendingCount }) : t('wsAcceptAllTitle')}>
               <button
                 onClick={() => accept()}
                 className="rounded-md px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover"
@@ -448,9 +596,16 @@ function ChangesList({
               </button>
             </Tip>
             {!readOnly && (
-              <Tip content={t('wsRevertAllTitle')}>
+              <Tip content={partialCommitted ? t('wsRevertUncommittedTitle', { n: pendingCount }) : t('wsRevertAllTitle')}>
                 <button
-                  onClick={() => (confirmAll ? onRevert() : setConfirmAll(true))}
+                  onClick={() => {
+                    if (confirmAll) {
+                      setConfirmAll(false);
+                      onRevert();
+                    } else {
+                      setConfirmAll(true);
+                    }
+                  }}
                   className={`rounded-md px-2 py-0.5 text-[11px] transition ${confirmAll ? 'bg-err/10 font-medium text-err' : 'text-ink-soft hover:bg-bg-hover'
                     }`}
                 >
@@ -498,91 +653,28 @@ function ChangesList({
         </div>
       )}
       <div className="min-h-0 flex-1 overflow-y-auto py-1">
-        {changes.map((c) => {
-          // 影子 git 不可见（嵌套 git 仓库/会话目录之外）：无行数统计、不提供
-          // diff 与回退 —— 行点击禁用，只留接受与说明图标。
-          const untracked = c.tracked === false;
-          return (
-            <div key={c.path} className="group flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-3 py-1.5 text-[12.5px] hover:bg-bg-hover">
-              {untracked ? (
-                <Tip content={c.path}>
-                  <span className="flex min-w-0 flex-1 items-baseline gap-2 text-left text-ink-faint">
-                    <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
-                    <span className="min-w-0 flex-1 overflow-hidden">
-                      <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} faint showRootName={roots.length > 1} tip={false} />
-                    </span>
-                    {c.status === 'accepted' && (
-                      <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
-                    )}
-                    <Tip content={t('wsUntrackedFileTitle')}>
-                      <span className="shrink-0 self-center text-ink-faint">
-                        <Info size={12} />
-                      </span>
-                    </Tip>
-                  </span>
-                </Tip>
-              ) : (
-                <Tip content={[c.path, ...changeEntryTips(c, t)].join(' · ')}>
-                  <button onClick={() => onOpen(c.path, c.status === 'accepted')} className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left">
-                    <span className={`w-3 shrink-0 self-center text-center font-mono text-[10px] ${STATUS_BADGE[c.status].cls}`}>{STATUS_BADGE[c.status].label}</span>
-                    <span className="min-w-0 flex-1 overflow-hidden">
-                      <FileLabel path={c.path} name={c.name} root={ownerRoot(c.path, roots)} showRootName={roots.length > 1} tip={false} />
-                    </span>
-                    <ChangeEntryChips entry={c} />
-                    {diffComments.some((cm) => cm.path === c.path) && (
-                      <Tip content={t('diffCommentCount', { n: diffComments.filter((cm) => cm.path === c.path).length })}>
-                        <span className="shrink-0 self-center rounded bg-accent/10 px-1 text-[10px] text-accent">
-                          💬{diffComments.filter((cm) => cm.path === c.path).length}
-                        </span>
-                      </Tip>
-                    )}
-                    {c.status === 'accepted' && (
-                      <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
-                    )}
-                    {c.sessions > 1 && (
-                      <Tip content={t('wsMultiSessionTitle', { n: c.sessions })}>
-                        <span
-                          className="shrink-0 self-center rounded bg-warn/15 px-1 text-[10px] text-warn"
-                        >
-                          {t('wsSessionsBadge', { n: c.sessions })}
-                        </span>
-                      </Tip>
-                    )}
-                    <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />
-                  </button>
-                </Tip>
-              )}
-              {!detailOpen && (c.status === 'accepted' ? (
-                <Tip content={t('wsAcceptedFile')}>
-                  <span className="shrink-0 self-center text-ok">
-                    <Check size={13} />
-                  </span>
-                </Tip>
-              ) : (
-                <>
-                  <Tip content={t('wsAcceptFile')}>
-                    <button
-                      onClick={() => accept(c.path)}
-                      className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-ok group-hover:opacity-100"
-                    >
-                      <Check size={13} />
-                    </button>
-                  </Tip>
-                  {!readOnly && !untracked && (
-                    <Tip content={c.sessions > 1 ? t('wsRevertFileMultiTitle') : t('wsRevertFileTitle')}>
-                      <button
-                        onClick={() => onRevert(c.path)}
-                        className="shrink-0 self-center rounded-md p-1 text-ink-faint opacity-0 transition hover:bg-bg-active hover:text-err group-hover:opacity-100"
-                      >
-                        <RotateCcw size={13} />
-                      </button>
-                    </Tip>
-                  )}
-                </>
-              ))}
+        {partialCommitted ? (
+          <>
+            <div className="px-3 pb-1 pt-1 text-[11px] font-medium text-ink-faint">
+              {t('wsChangesPendingSection', { n: uncommittedCount })}
             </div>
-          );
-        })}
+            {summary.uncommitted.map((c) => renderRow(c, false))}
+            <button
+              type="button"
+              onClick={() => setCommittedOpen((v) => !v)}
+              aria-expanded={committedOpen}
+              className="mt-1.5 flex w-full items-center gap-1 px-3 py-1 text-left text-[11px] font-medium text-ok/85 transition hover:text-ok"
+            >
+              <ChevronRight size={11} className={`shrink-0 transition-transform ${committedOpen ? 'rotate-90' : ''}`} />
+              <span>{t('wsChangesCommittedSection', { n: committedCount })}</span>
+            </button>
+            {committedOpen && summary.committed.map((c) => renderRow(c, true))}
+          </>
+        ) : allCommitted ? (
+          summary.committed.map((c) => renderRow(c, true))
+        ) : (
+          changes.map((c) => renderRow(c, false))
+        )}
       </div>
     </div>
   );

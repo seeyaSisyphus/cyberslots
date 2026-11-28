@@ -13,7 +13,13 @@ import type {
 import type {
   SessionWorkspaceUpdateRequest,
   SessionWorkspaceUpdateResult,
+  WorktreeBranchToWorktreeRequest,
+  WorktreeBranchToWorktreeResult,
   WorktreeDeletePrecheck,
+  WorktreeImplementPlanRequest,
+  WorktreeImplementPlanResult,
+  WorktreeIsolatePrecheck,
+  WorktreeIsolatePrecheckRequest,
   WorktreeManageCheckout,
   WorktreeManageList,
   WorktreeManageRemoveCheckoutResult,
@@ -58,12 +64,19 @@ import {
   worktreeMigrateNote,
 } from '../workspaceFacts';
 import type { LiveSession } from './sessionTypes';
+import {
+  branchSessionToWorktree,
+  evaluateWorktreeIsolateEligibility,
+  implementPlanInWorktree,
+  type WorktreeBranchOutHost,
+} from './worktreeBranchOut';
 
 export interface WorktreeHost {
   readonly sessions: Map<string, LiveSession>;
   readonly settings: { get: () => AppSettings; set: (patch: Partial<AppSettings>) => AppSettings };
   readonly messageStore: Pick<MessageStore, 'stamp'>;
-  readonly changes: Pick<ChangeTracker, 'rebindRoot' | 'destroyRoot'>;
+  readonly changes: Pick<ChangeTracker, 'rebindRoot' | 'destroyRoot'> &
+    Partial<Pick<ChangeTracker, 'inspectForIsolate'>>;
   readonly dispatchingCount: Map<string, number>;
   readonly worktreeOpsBusy: Set<string>;
   readonly closingSessions?: ReadonlySet<string>;
@@ -72,7 +85,7 @@ export interface WorktreeHost {
   isCancelling?: (sessionId: string) => boolean;
   readonly rehomeTrimCache: Map<string, { signature: string; value: boolean }>;
   require: (sessionId: string) => LiveSession;
-  policyOf: (meta: Pick<SessionMeta, 'raceId' | 'sidechat'>) => SessionPolicy;
+  policyOf: (meta: Pick<SessionMeta, 'raceId' | 'sidechat' | 'derivedKind'>) => SessionPolicy;
   getMessages: (sessionId: string) => UnifiedMessage[];
   currentModelFor: (sessionId: string) => string;
   isSessionBusy: (sessionId: string) => boolean;
@@ -117,6 +130,25 @@ export interface WorktreeHost {
     | 'carryChanges'
     | 'cleanup'
     | 'markOwnership'
+  > &
+    Partial<Pick<typeof worktreeService, 'inspectForIsolate'>>;
+  readonly branchOut?: Pick<
+    WorktreeBranchOutHost,
+    | 'nextId'
+    | 'saveMessages'
+    | 'deleteMessages'
+    | 'usageSnapshotFor'
+    | 'forkWindowFor'
+    | 'supportsRuntimeFork'
+    | 'ensureRuntime'
+    | 'resolveInheritedAntigravitySlot'
+    | 'inheritedBranchTitle'
+    | 'agyRecovery'
+    | 'resolveModelContextWindow'
+    | 'notifyMetasChanged'
+    | 'prompt'
+    | 'markPlanImplemented'
+    | 'close'
   >;
   notify: (opts: NotifyOptions) => void;
   mapRootToWorktree: (wt: SessionWorktree, root: string) => string;
@@ -387,7 +419,12 @@ export class SessionWorktreeCoordinator {
     let midJoinWarnings: string[] = [];
     if (s.meta.worktree && added.length > 0) {
       try {
-        const ext = await this.host.worktree.create(added, s.meta.engine, s.meta.worktree.branch);
+        const ext = await this.host.worktree.create(
+          added,
+          s.meta.engine,
+          s.meta.worktree.branch,
+          s.meta.worktree.branchPathStyle ? { pathStyle: s.meta.worktree.branchPathStyle } : undefined,
+        );
         s.meta.worktree.entries.push(...ext.worktree.entries);
         members = members.map((m) => this.host.mapRootToWorktree(ext.worktree, m));
         if (added.some((m) => isSameWorkspacePath(m, activeCwd))) {
@@ -537,8 +574,12 @@ export class SessionWorktreeCoordinator {
     actionZh: string,
     actionEn: string,
     fn: () => Promise<T>,
+    opts?: { allowPlanAwaiting?: boolean },
   ): Promise<T> {
-    const decision = evaluateHostControlCommand(this.controlState(s), 'worktreeOp');
+    const decision = evaluateHostControlCommand(
+      this.controlState(s),
+      opts?.allowPlanAwaiting ? 'worktreePlanBranch' : 'worktreeOp',
+    );
     if (!decision.allowed) {
       if (decision.reason === 'worktree-busy') {
         throw new Error(
@@ -1028,6 +1069,53 @@ export class SessionWorktreeCoordinator {
       });
       return { meta: { ...s.meta }, warnings };
     });
+  }
+
+  private branchOutHost(): WorktreeBranchOutHost {
+    const extra = this.host.branchOut;
+    if (!extra || !this.host.changes.inspectForIsolate || !this.host.worktree.inspectForIsolate) {
+      throw new Error('worktree branch-out dependencies missing on WorktreeHost');
+    }
+    return {
+      sessions: this.host.sessions,
+      settings: this.host.settings,
+      worktree: {
+        create: (...args) => this.host.worktree.create(...args),
+        // 严禁把 inspectForIsolate 解构成自由函数：WorktreeService / ChangeTracker 方法依赖内部 this（P0-2）。
+        inspectForIsolate: (...args) => this.host.worktree.inspectForIsolate!(...args),
+        markOwnership: (...args) => this.host.worktree.markOwnership(...args),
+        cleanup: (...args) => this.host.worktree.cleanup(...args),
+      },
+      controlState: (s) => this.controlState(s),
+      runWorktreeOp: (s, zh, en, fn, opts) => this.runWorktreeOp(s, zh, en, fn, opts),
+      policyOf: (meta) => this.host.policyOf(meta),
+      effectiveWorkspaceRoots: (meta) => this.effectiveWorkspaceRoots(meta),
+      inspectChangesForIsolate: (sessionId, root) => this.host.changes.inspectForIsolate!(sessionId, root),
+      mapRootToWorktree: (wt, root) => this.host.mapRootToWorktree(wt, root),
+      createWorktreeError: (code, msg) => this.host.createWorktreeError(code, msg),
+      getMessages: (sessionId) => this.host.getMessages(sessionId),
+      appendSystemNote: (sessionId, note) => this.host.appendSystemNote(sessionId, note),
+      currentModelFor: (sessionId) => this.host.currentModelFor(sessionId),
+      replaySeedBudgetFor: (sessionId) => this.host.replaySeedBudgetFor(sessionId),
+      persistMetas: () => this.host.persistMetas(),
+      forward: (sessionId, event) => this.host.forward(sessionId, event),
+      ...extra,
+    };
+  }
+
+  worktreeIsolatePrecheck(req: WorktreeIsolatePrecheckRequest): Promise<WorktreeIsolatePrecheck> {
+    return evaluateWorktreeIsolateEligibility(this.branchOutHost(), req.sessionId, {
+      forPlan: req.forPlan,
+      planRequestId: req.planRequestId,
+    });
+  }
+
+  worktreeBranchToWorktree(req: WorktreeBranchToWorktreeRequest): Promise<WorktreeBranchToWorktreeResult> {
+    return branchSessionToWorktree(this.branchOutHost(), req);
+  }
+
+  worktreeImplementPlanInWorktree(req: WorktreeImplementPlanRequest): Promise<WorktreeImplementPlanResult> {
+    return implementPlanInWorktree(this.branchOutHost(), req);
   }
 }
 

@@ -32,6 +32,7 @@ export interface ChangeListHost {
   readonly diffStatInflight: Map<string, Promise<Map<string, DiffEntry>>>;
   readonly diffStatDetailedCache: Map<string, { at: number; value: Map<string, DetailedDiffEntry> }>;
   readonly diffStatDetailedInflight: Map<string, Promise<Map<string, DetailedDiffEntry>>>;
+  readonly diffCacheEpoch: number;
   awaitRebind(sessionId: string): Promise<void>;
   ensureLoaded(sessionId: string): void;
   ensureCanonicalPaths(sessionId: string, root: string): void;
@@ -43,8 +44,14 @@ export interface ChangeListHost {
   isForeign(sessionId: string, root: string, rel: string, abs: string): boolean;
   resolveOwner(sessionId: string, abs: string): string;
   rootFor(sessionId: string, ownerId: string, fallbackRoot: string): string;
-  accept(sessionId: string, root: string, path?: string): Promise<void>;
-  revert(sessionId: string, root: string, path?: string, force?: boolean): Promise<SessionRevertResult>;
+  accept(sessionId: string, root: string, path?: string, excludePaths?: ReadonlySet<string>): Promise<void>;
+  revert(
+    sessionId: string,
+    root: string,
+    path?: string,
+    force?: boolean,
+    excludePaths?: ReadonlySet<string>,
+  ): Promise<SessionRevertResult>;
 }
 
 /** diffStat 单飞 + 5s TTL：多端/轮询重复调用只跑一次整仓 add+diff。 */
@@ -61,13 +68,18 @@ export function sharedDiffStat(
   if (hit && Date.now() - hit.at < 5_000) return Promise.resolve(hit.value);
   const run = host.diffStatInflight.get(key);
   if (run) return run;
+  const epoch = host.diffCacheEpoch;
   const p = host.shadow
     .diffStat(root, hash, scoped ? paths : undefined, ctx)
     .then((value) => {
-      host.diffStatCache.set(key, { at: Date.now(), value });
+      if (host.diffCacheEpoch === epoch) {
+        host.diffStatCache.set(key, { at: Date.now(), value });
+      }
       return value;
     })
-    .finally(() => host.diffStatInflight.delete(key));
+    .finally(() => {
+      if (host.diffStatInflight.get(key) === p) host.diffStatInflight.delete(key);
+    });
   host.diffStatInflight.set(key, p);
   return p;
 }
@@ -102,13 +114,18 @@ export function sharedDiffStatDetailed(
   if (run) return run;
   // 签名换键会留下旧键：粗粒度封顶（清空整表），避免长跑无界增长。
   if (host.diffStatDetailedCache.size >= 64) host.diffStatDetailedCache.clear();
+  const epoch = host.diffCacheEpoch;
   const p = host.shadow
     .diffStatDetailed(root, hash, scoped ? paths : undefined, ctx)
     .then((value) => {
-      host.diffStatDetailedCache.set(key, { at: Date.now(), value });
+      if (host.diffCacheEpoch === epoch) {
+        host.diffStatDetailedCache.set(key, { at: Date.now(), value });
+      }
       return value;
     })
-    .finally(() => host.diffStatDetailedInflight.delete(key));
+    .finally(() => {
+      if (host.diffStatDetailedInflight.get(key) === p) host.diffStatDetailedInflight.delete(key);
+    });
   host.diffStatDetailedInflight.set(key, p);
   return p;
 }
@@ -318,18 +335,19 @@ export async function runAcceptMerged(
   sessionId: string,
   root: string,
   path?: string,
+  excludePaths?: ReadonlySet<string>,
 ): Promise<void> {
   host.ensureLoaded(sessionId);
   if (path) {
     const owner = host.resolveOwner(sessionId, path);
-    await host.accept(owner, host.rootFor(sessionId, owner, root), path);
+    await host.accept(owner, host.rootFor(sessionId, owner, root), path, excludePaths);
     return;
   }
-  await host.accept(sessionId, root);
+  await host.accept(sessionId, root, undefined, excludePaths);
   const s = host.sessions.get(sessionId);
   if (!s) return;
   for (const [sourceId, sourceRoot] of s.linked) {
-    if (sourceId !== sessionId && sourceRoot) await host.accept(sourceId, sourceRoot);
+    if (sourceId !== sessionId && sourceRoot) await host.accept(sourceId, sourceRoot, undefined, excludePaths);
   }
 }
 
@@ -339,11 +357,12 @@ export async function runRevertMerged(
   root: string,
   path?: string,
   force = false,
+  excludePaths?: ReadonlySet<string>,
 ): Promise<SessionRevertResult> {
   host.ensureLoaded(sessionId);
   if (path) {
     const owner = host.resolveOwner(sessionId, path);
-    return host.revert(owner, host.rootFor(sessionId, owner, root), path, force);
+    return host.revert(owner, host.rootFor(sessionId, owner, root), path, force, excludePaths);
   }
   const result: SessionRevertResult = { reverted: [], conflicts: [] };
   const blocked: NonNullable<SessionRevertResult['blocked']> = {};
@@ -352,11 +371,13 @@ export async function runRevertMerged(
     for (const p of r.conflicts) if (!result.conflicts.some((x) => pathKeyOf(x) === pathKeyOf(p))) result.conflicts.push(p);
     if (r.blocked) for (const [p, reason] of Object.entries(r.blocked)) blocked[p] = reason;
   };
-  collect(await host.revert(sessionId, root, undefined, force));
+  collect(await host.revert(sessionId, root, undefined, force, excludePaths));
   const s = host.sessions.get(sessionId);
   if (s) {
     for (const [sourceId, sourceRoot] of s.linked) {
-      if (sourceId !== sessionId && sourceRoot) collect(await host.revert(sourceId, sourceRoot, undefined, force));
+      if (sourceId !== sessionId && sourceRoot) {
+        collect(await host.revert(sourceId, sourceRoot, undefined, force, excludePaths));
+      }
     }
   }
   if (Object.keys(blocked).length > 0) result.blocked = blocked;

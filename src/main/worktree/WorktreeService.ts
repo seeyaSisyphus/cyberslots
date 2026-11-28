@@ -55,7 +55,8 @@ import type {
   WorktreeMergePrecheck,
   WorktreeQuickCommitEntry,
 } from '@shared/ipc';
-import type { EngineId, SessionWorktree, WorktreeEntry } from '@shared/types';
+import type { EngineId, SessionWorktree, WorktreeBranchPathStyle, WorktreeEntry } from '@shared/types';
+import { sanitizeWorktreeBranchSlug, validateWorktreeBranchName } from '@shared/worktreeBranchName';
 
 import { L } from '../i18n';
 import { findNestedRepos } from '../fs/fsService';
@@ -72,6 +73,13 @@ import {
   gitRead,
   WorktreeError,
 } from './gitRunner';
+import {
+  classifySessionChangeGitStates,
+  classifySessionChangeGitStatesDetailed,
+  countUncommittedSessionPaths,
+  type ClassifySessionChangesOptions,
+  type SessionChangeGitInput,
+} from './sessionGitState';
 import { readOwnership, writeOwnership, type WorktreeOwnerRecord } from './ownership';
 import { linkSharedDeps, sourceTopOf } from './sharedDeps';
 import {
@@ -106,9 +114,17 @@ export function baseBranchName(now = new Date(), rand = randomBytes(4)): string 
 }
 
 /** worktree 检出落盘目录：userData/worktrees/<repoHash8>/<branch 目录化>/。 */
-export function worktreeDirFor(repoRoot: string, branch: string): string {
+export function worktreeDirFor(
+  repoRoot: string,
+  branch: string,
+  pathStyle: WorktreeBranchPathStyle = 'legacy',
+): string {
   const hash = createHash('sha1').update(repoRoot).digest('hex').slice(0, 8);
-  return join(app.getPath('userData'), 'worktrees', hash, branch.replace(/\//g, '-'));
+  const dirName =
+    pathStyle === 'custom-slug'
+      ? sanitizeWorktreeBranchSlug(branch, createHash('sha1').update(branch).digest('hex').slice(0, 6))
+      : branch.replace(/\//g, '-');
+  return join(app.getPath('userData'), 'worktrees', hash, dirName);
 }
 
 /** 仓库信息：repoRoot = 主工作区根（分组键）；checkoutTop = 本检出根
@@ -128,6 +144,19 @@ async function repoInfo(folder: string): Promise<RepoInfo | undefined> {
     return { repoRoot: first ? first.slice('worktree '.length).trim() : top, checkoutTop: top };
   } catch {
     return undefined; // 非 git 目录 / git 未安装
+  }
+}
+
+/** 只读仓库信息（GIT_OPTIONAL_LOCKS=0）：precheck 禁止与并发 git 写操作抢锁。 */
+async function readRepoInfo(folder: string): Promise<RepoInfo | undefined> {
+  try {
+    const top = await gitRead(folder, ['rev-parse', '--show-toplevel']);
+    if (!top) return undefined;
+    const list = await gitRead(folder, ['worktree', 'list', '--porcelain']);
+    const first = list.split('\n').find((l) => l.startsWith('worktree '));
+    return { repoRoot: first ? first.slice('worktree '.length).trim() : top, checkoutTop: top };
+  } catch {
+    return undefined;
   }
 }
 
@@ -195,6 +224,91 @@ class WorktreeService {
     return { available: folders.length > nonGit.length && folders.length > 0, nonGitFolders: nonGit };
   }
 
+  /** 只读批量分类会话变更文件相对真实 Git 仓库 HEAD 的提交态（供变更 Rail/Tab 与批量安全闸消费）。 */
+  classifySessionChanges(
+    entries: readonly SessionChangeGitInput[],
+    roots: readonly string[],
+    opts?: ClassifySessionChangesOptions,
+  ) {
+    return classifySessionChangeGitStates(entries, roots, opts);
+  }
+
+  /** 带探测失败标记的只读提交态分类（回退/接受安全闸用，确认有效 Git 仓探测异常时 fail-closed）。 */
+  classifySessionChangesDetailed(
+    entries: readonly SessionChangeGitInput[],
+    roots: readonly string[],
+    opts?: ClassifySessionChangesOptions,
+  ) {
+    return classifySessionChangeGitStatesDetailed(entries, roots, opts);
+  }
+
+  /** 普通会话派生隔离 Worktree 的只读 Git 探测（GIT_OPTIONAL_LOCKS=0 + 共享软链豁免）。 */
+  async inspectForIsolate(
+    folders: string[],
+    opts?: { sessionChangedAbsPaths?: readonly string[] },
+  ): Promise<{
+    available: boolean;
+    nonGitFolders: string[];
+    baseBranches: string[];
+    sourceDirtyCount: number;
+    uncommittedSessionChangedCount?: number;
+    sessionCommitCheckFailed?: boolean;
+  }> {
+    const nonGitFolders: string[] = [];
+    const seenCheckouts = new Set<string>();
+    const checkoutInfos: Array<{ rawTop: string; canonicalTop: string }> = [];
+    const folderPairs: Array<{ raw: string; canonical: string }> = [];
+    for (const raw of folders) {
+      const folder = canonicalWorkspaceRoot(raw);
+      folderPairs.push({ raw, canonical: folder });
+      const info = await readRepoInfo(folder);
+      if (!info) {
+        nonGitFolders.push(raw);
+        continue;
+      }
+      const canonicalTop = canonicalWorkspaceRoot(info.checkoutTop);
+      const key = workspacePathKey(canonicalTop);
+      if (!seenCheckouts.has(key)) {
+        seenCheckouts.add(key);
+        checkoutInfos.push({ rawTop: info.checkoutTop, canonicalTop });
+      }
+    }
+    const baseBranches: string[] = [];
+    let sourceDirtyCount = 0;
+    for (const { canonicalTop } of checkoutInfos) {
+      const branch = (await gitRead(canonicalTop, ['symbolic-ref', '--short', '-q', 'HEAD']).catch(() => '')).trim();
+      if (branch) baseBranches.push(branch);
+      const dirty = await this.dirtyFilesFor(canonicalTop).catch(() => []);
+      sourceDirtyCount += dirty.length;
+    }
+    const available = folders.length > 0 && nonGitFolders.length === 0;
+    let uncommittedSessionChangedCount: number | undefined;
+    let sessionCommitCheckFailed: boolean | undefined;
+    const sessionPaths = opts?.sessionChangedAbsPaths;
+    if (sessionPaths && sessionPaths.length > 0) {
+      if (available && checkoutInfos.length === 1) {
+        const res = await countUncommittedSessionPaths(
+          checkoutInfos[0]!.rawTop,
+          checkoutInfos[0]!.canonicalTop,
+          sessionPaths,
+          folderPairs,
+        );
+        uncommittedSessionChangedCount = res.uncommittedCount;
+        if (res.checkFailed) sessionCommitCheckFailed = true;
+      } else {
+        uncommittedSessionChangedCount = sessionPaths.length;
+      }
+    }
+    return {
+      available,
+      nonGitFolders,
+      baseBranches,
+      sourceDirtyCount,
+      ...(uncommittedSessionChangedCount !== undefined ? { uncommittedSessionChangedCount } : {}),
+      ...(sessionCommitCheckFailed ? { sessionCommitCheckFailed: true } : {}),
+    };
+  }
+
   /** 创建计划（混合模式分区）：git 目录按源检出去重；非 git 目录直通（不进计划）。
    *  全部非 git 才抛 NOT_GIT（单目录非 git 项目禁用开关的兜底防御）。 */
   private async plan(folders: string[]): Promise<{ repos: PlanRepo[]; passedThrough: string[] }> {
@@ -225,10 +339,28 @@ class WorktreeService {
    * 不留空目录。返回 SessionWorktree + 提示（子模块/嵌套仓库/直通目录）。
    * wantedBranch：隔离会话中途新增目录时传会话既有分支名（保持同分支语义）。
    */
-  async create(folders: string[], engine: EngineId, wantedBranch?: string): Promise<{ worktree: SessionWorktree; warnings: string[] }> {
+  async create(
+    folders: string[],
+    engine: EngineId,
+    wantedBranch?: string,
+    opts?: { exactBranch?: boolean; pathStyle?: WorktreeBranchPathStyle },
+  ): Promise<{ worktree: SessionWorktree; warnings: string[] }> {
     const started = Date.now();
+    const exactBranch = opts?.exactBranch === true;
+    let resolvedWanted = wantedBranch;
+    if (exactBranch) {
+      if (typeof wantedBranch !== 'string') {
+        throw new WorktreeError('INVALID_BRANCH', 'empty branch name');
+      }
+      const checked = validateWorktreeBranchName(wantedBranch);
+      if (!checked.ok || !checked.normalized) {
+        throw new WorktreeError('INVALID_BRANCH', checked.ok ? 'empty branch name' : checked.code);
+      }
+      resolvedWanted = checked.normalized;
+    }
     const { repos, passedThrough } = await this.plan(folders);
-    const wanted = wantedBranch ?? baseBranchName();
+    const wanted = resolvedWanted ?? baseBranchName();
+    const resolvedStyle: WorktreeBranchPathStyle = opts?.pathStyle ?? (exactBranch ? 'custom-slug' : 'legacy');
     const entries: WorktreeEntry[] = [];
     // 回滚账本：已建（path, branch, repoRoot）三元组。
     const built: { path: string; branch: string; repoRoot: string }[] = [];
@@ -237,7 +369,7 @@ class WorktreeService {
     try {
       for (const repo of repos) {
         await this.repoMutex(repo.repoRoot, async () => {
-          const one = await this.addOne(repo.checkoutTop, repo.repoRoot, wanted);
+          const one = await this.addOne(repo.checkoutTop, repo.repoRoot, wanted, resolvedStyle, exactBranch);
           built.push({ path: one.path, branch: one.branch, repoRoot: repo.repoRoot });
           for (const rel of (await linkSharedDeps(one.path, repo.checkoutTop)).drifted) {
             drifted.push(rel ? `${repo.checkoutTop}/${rel}` : repo.checkoutTop);
@@ -264,7 +396,11 @@ class WorktreeService {
       log.warn('worktree', 'worktree create failed, rolled back', { engine, repos: repos.length, rolledBack: built.length });
       throw err instanceof WorktreeError ? err : new WorktreeError('CREATE_FAILED', err instanceof Error ? err.message : String(err));
     }
-    const worktree: SessionWorktree = { branch: entries[0]?.branch ?? wanted, entries };
+    const worktree: SessionWorktree = {
+      branch: entries[0]?.branch ?? wanted,
+      entries,
+      ...(resolvedStyle === 'custom-slug' ? { branchPathStyle: resolvedStyle } : {}),
+    };
     // 信任继承（G1）：源目录已过 create 的 trust 门；worktree 新路径对本程序
     // 存储与各引擎原生配置都是陌生路径，不继承则 codex 只读沙盒卡死写盘。
     const targets = [...new Set(entries.map((e) => mapRootToWorktree(worktree, e.sourceRepo)))];
@@ -280,14 +416,29 @@ class WorktreeService {
     return { worktree, warnings };
   }
 
-  /** 单仓建 worktree（HEAD/基分支名按源检出口径解析）：撞名自动 -2/-3；
+  /** 单仓建 worktree（HEAD/基分支名按源检出口径解析）：默认撞名自动 -2/-3；exactBranch=true 严格校验并拒撞名；
    *  空仓库（unborn HEAD）走 --orphan；基分支名双写仓内 config 防台账丢失（orca）。 */
-  private async addOne(checkoutTop: string, repoRoot: string, wanted: string): Promise<{ path: string; branch: string; baseCommit: string; baseBranch: string }> {
+  private async addOne(
+    checkoutTop: string,
+    repoRoot: string,
+    wanted: string,
+    pathStyle: WorktreeBranchPathStyle = 'legacy',
+    exactBranch = false,
+  ): Promise<{ path: string; branch: string; baseCommit: string; baseBranch: string }> {
     let branch = wanted;
-    for (let i = 2; await gitOk(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]); i++) {
-      branch = `${wanted}-${i}`;
+    if (exactBranch) {
+      if (!(await gitOk(repoRoot, ['check-ref-format', '--branch', wanted]))) {
+        throw new WorktreeError('INVALID_BRANCH', wanted);
+      }
+      if (await gitOk(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${wanted}`])) {
+        throw new WorktreeError('BRANCH_EXISTS', wanted);
+      }
+    } else {
+      for (let i = 2; await gitOk(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`]); i++) {
+        branch = `${wanted}-${i}`;
+      }
     }
-    const path = worktreeDirFor(repoRoot, branch);
+    const path = worktreeDirFor(repoRoot, branch, pathStyle);
     await mkdir(dirname(path), { recursive: true });
     const head = await git(checkoutTop, ['rev-parse', '--verify', 'HEAD']).catch(() => '');
     const baseBranch = await git(checkoutTop, ['symbolic-ref', '--short', '-q', 'HEAD']).catch(() => '');

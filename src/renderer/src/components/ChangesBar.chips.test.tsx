@@ -275,4 +275,100 @@ describe('变更面板中性标注 chip', () => {
       await cleanup(host, root);
     }
   });
+
+  it('gitState 细粒度微标（staged/partial/ignored）正常渲染，uncommitted/committed 不出中性 chip', async () => {
+    for (const [gitState, expectedLabel, expectedTip] of [
+      ['staged', translate('changesStagedChip'), translate('changesStagedTip')],
+      ['partial', translate('changesPartialChip'), translate('changesPartialTip')],
+      ['ignored', translate('changesIgnoredChip'), translate('changesIgnoredTip')],
+    ] as const) {
+      const { host, root } = await renderInto(<ChangeEntryChips entry={entry({ gitState })} />);
+      try {
+        expect(host.textContent).toContain(expectedLabel);
+        expect(host.querySelector('[title]')).toBeNull();
+        expect(host.querySelector('.sr-only')?.textContent).toContain(expectedTip);
+        expect(changeEntryTips(entry({ gitState }), translate)).toEqual([expectedTip]);
+      } finally {
+        await cleanup(host, root);
+      }
+    }
+    for (const gitState of ['uncommitted', 'committed'] as const) {
+      const { host, root } = await renderInto(<ChangeEntryChips entry={entry({ gitState })} />);
+      try {
+        expect(host.textContent).toBe('');
+      } finally {
+        await cleanup(host, root);
+      }
+    }
+  });
+
+  it('ChangesBar 部分已提交与全部已提交态（1B）渲染、统计与分组折叠正确', async () => {
+    stubCyberslotsBridge();
+    const sessionId = 'test-session-changesbar-committed';
+    useChatStore.setState({
+      sessions: [
+        {
+          id: sessionId,
+          title: 'test',
+          cwd: '/tmp/test',
+          chatMode: 'work',
+          engine: 'opencode',
+          status: 'idle',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        } as unknown as SessionMeta,
+      ],
+    });
+
+    // 部分提交：1 待提交（staged）+ 2 已提交
+    const partialEntries: SessionChangeEntry[] = [
+      entry({ path: '/tmp/test/a.ts', name: 'a.ts', adds: 5, dels: 2, gitState: 'staged' }),
+      entry({ path: '/tmp/test/b.ts', name: 'b.ts', adds: 40, dels: 10, gitState: 'committed' }),
+      entry({ path: '/tmp/test/c.ts', name: 'c.ts', adds: 20, dels: 5, gitState: 'committed' }),
+    ];
+    const partialView = await renderInto(
+      <ChangesBar sessionId={sessionId} entries={partialEntries} dismissKey="partial-key" />,
+    );
+    try {
+      const header = partialView.host.querySelector('[data-rail-header]')!;
+      expect(header.textContent).toContain('1 个待提交');
+      expect(header.textContent).toContain('2 已提交');
+      // 头部统计只汇总未提交（+5 / −2），不含已提交的 +60/−15
+      expect(header.textContent).toContain('+5');
+      expect(header.textContent).toContain('\u22122');
+      expect(header.textContent).not.toContain('+65');
+      // 仍保持唯一类别图标 FileDiff
+      expect(header.querySelector('.lucide-file-diff')).not.toBeNull();
+
+      // 展开主行：露出待提交项与默认折叠的「已提交 (2)」子分组
+      await act(async () => (header.querySelector('button') as HTMLButtonElement).click());
+      expect(partialView.host.textContent).toContain('已暂存');
+      const subToggle = partialView.host.querySelector('[data-rail-subgroup-toggle]') as HTMLButtonElement;
+      expect(subToggle).not.toBeNull();
+      expect(subToggle.getAttribute('aria-expanded')).toBe('false');
+      expect(subToggle.textContent).toContain('已提交 (2)');
+      await act(async () => subToggle.click());
+      expect(subToggle.getAttribute('aria-expanded')).toBe('true');
+    } finally {
+      await cleanup(partialView.host, partialView.root);
+    }
+
+    // 全部已提交（方案 1B：保留弱化完成态行条，用户可手动隐藏）
+    const allCommittedEntries: SessionChangeEntry[] = [
+      entry({ path: '/tmp/test/b.ts', name: 'b.ts', adds: 40, dels: 10, gitState: 'committed' }),
+      entry({ path: '/tmp/test/c.ts', name: 'c.ts', adds: 20, dels: 5, gitState: 'committed' }),
+    ];
+    const allView = await renderInto(
+      <ChangesBar sessionId={sessionId} entries={allCommittedEntries} dismissKey="all-committed-key" />,
+    );
+    try {
+      const header = allView.host.querySelector('[data-rail-header]')!;
+      expect(header.textContent).toContain('2 个变更已全部提交');
+      expect(header.querySelector('.lucide-file-diff')).not.toBeNull();
+      expect(header.querySelector('[data-rail-dismiss]')).not.toBeNull();
+      expect(allView.host.querySelector('[data-rail-subgroup-toggle]')).toBeNull();
+    } finally {
+      await cleanup(allView.host, allView.root);
+    }
+  });
 });

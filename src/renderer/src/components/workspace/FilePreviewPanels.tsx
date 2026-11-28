@@ -894,7 +894,7 @@ export function IconBtn({
         onClick={onClick}
         disabled={disabled}
         data-action={dataAction}
-        className={`rounded-md p-1 ${
+        className={`shrink-0 rounded-md p-1 ${
           disabled
             ? 'cursor-default text-ink-faint/40'
             : accent

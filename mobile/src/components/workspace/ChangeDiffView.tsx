@@ -6,6 +6,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 
 import type { RemoteSessionChangeDiff } from '../../rpc/protocol';
+import type { ChangeGitState } from '@shared/changesVisibility';
 import { client } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
 import { translate } from '../../i18n';
@@ -13,25 +14,40 @@ import { BrandSpinner } from '../BrandSpinner';
 import { DiffStat } from '../changeStats';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
 
-export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: string; path: string; refreshKey: number | string }): JSX.Element {
+export function ChangeDiffView({
+  sessionId,
+  path,
+  refreshKey,
+  gitState,
+}: {
+  sessionId: string;
+  path: string;
+  refreshKey: number | string;
+  gitState?: ChangeGitState;
+}): JSX.Element {
   const [data, setData] = useState<RemoteSessionChangeDiff | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
-  const lastLoadedPathRef = useRef('');
+  const lastLoadedKeyRef = useRef('');
+  const scrolledKeyRef = useRef('');
+  const scrollBoxRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let alive = true;
-    const firstLoad = lastLoadedPathRef.current !== path;
-    lastLoadedPathRef.current = path;
-    if (firstLoad) setLoading(true);
+    const loadKey = `${sessionId}\0${path}`;
+    const firstLoad = lastLoadedKeyRef.current !== loadKey;
+    lastLoadedKeyRef.current = loadKey;
+    if (firstLoad) {
+      setLoading(true);
+      setExpanded(new Set());
+    }
     setError('');
     client
       .call<RemoteSessionChangeDiff>('session.changesDiff', { sessionId, path }, 30_000)
       .then((d) => {
         if (!alive) return;
         setData(d);
-        setExpanded(new Set());
       })
       .catch((err) => {
         if (!alive) return;
@@ -51,13 +67,17 @@ export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: str
   const dels = rows?.reduce((n, r) => n + (r.t === 'del' ? 1 : 0), 0) ?? 0;
   const firstHunk = segments?.findIndex((s) => s.t === 'hunk') ?? -1;
 
+  // 仅在首次加载当前 (sessionId, path) 时定位首个改动块，避免在途刷新把用户展开状态或阅读滚动位置拉走。
   useEffect(() => {
     if (!data) return;
+    const loadKey = `${sessionId}\0${path}`;
+    if (scrolledKeyRef.current === loadKey) return;
+    scrolledKeyRef.current = loadKey;
     const id = requestAnimationFrame(() => {
-      document.querySelector('[data-first-hunk]')?.scrollIntoView({ block: 'nearest' });
+      scrollBoxRef.current?.querySelector('[data-first-hunk]')?.scrollIntoView({ block: 'nearest' });
     });
     return () => cancelAnimationFrame(id);
-  }, [data]);
+  }, [data, sessionId, path]);
 
   const toggleGap = (idx: number): void =>
     setExpanded((prev) => {
@@ -93,14 +113,51 @@ export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: str
       {/* 头部信息（无生硬底线，纯净排版） */}
       <div className="flex shrink-0 items-center gap-2 px-4 py-2.5">
         <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] font-medium text-ink">{path.split(/[\\/]/).pop() ?? path}</span>
+        {gitState === 'committed' && (
+          <span
+            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+            style={{ background: 'color-mix(in srgb, var(--ok) 12%, transparent)', color: 'var(--ok)' }}
+          >
+            {translate('wsCommittedFile')}
+          </span>
+        )}
+        {gitState === 'partial' && (
+          <span
+            className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px]"
+            style={{ color: 'var(--ink-faint)' }}
+          >
+            {translate('changesPartialChip')}
+          </span>
+        )}
+        {gitState === 'staged' && (
+          <span
+            className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px]"
+            style={{ color: 'var(--ink-faint)' }}
+          >
+            {translate('changesStagedChip')}
+          </span>
+        )}
+        {gitState === 'ignored' && (
+          <span
+            className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px]"
+            style={{ color: 'var(--ink-faint)' }}
+          >
+            {translate('changesIgnoredChip')}
+          </span>
+        )}
         <DiffStat adds={adds} dels={dels} />
       </div>
+      {gitState === 'partial' && (
+        <div className="shrink-0 bg-bg-panel/80 px-4 py-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
+          {translate('changesPartialTip')}
+        </div>
+      )}
       {data?.truncated && (
         <div className="shrink-0 bg-warn/10 px-4 py-1.5 text-[11px] text-warn">
           {translate('diffTooLarge')}
         </div>
       )}
-      <div className="pv-diff-scroll min-h-0 flex-1 overflow-auto" style={{ background: 'var(--bg-panel)', overscrollBehavior: 'contain' }}>
+      <div ref={scrollBoxRef} className="pv-diff-scroll min-h-0 flex-1 overflow-auto" style={{ background: 'var(--bg-panel)', overscrollBehavior: 'contain' }}>
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
             <BrandSpinner size={14} color="var(--accent)" /> {translate('readingDiff')}

@@ -1101,8 +1101,8 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
 
   return (
     <div data-file-preview-ready={!hidden && !imageUrl && !binary ? '' : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex items-center gap-1 px-3 pb-1 pt-2">
-        {/* 文件名恒完整从左起：截断只发生在弱化目录前缀（与 ChangesList 同组件同口径）。
+      <div className="flex min-w-0 items-center gap-1 px-3 pb-1 pt-2">
+        {/* 截断只发生在弱化目录前缀，文件名不足时再省略（与 ChangesList 同组件同口径）。
             orphan（磁盘已删）→ 划线 + 降透明（VS Code strikethrough 同款语义）。 */}
         <span className={`min-w-0 flex-1 font-mono text-[12.5px] text-ink${deleted ? ' line-through opacity-60' : ''}`}>
           <FileLabel path={path} name={fileName} root={root} showRootName={showRootName} />
@@ -1438,7 +1438,7 @@ function OpenInMenu({ path, sessionId }: { path: string; sessionId: string }): J
     else void window.cyberslots.openIn('browser', path);
   };
   return (
-    <div className="relative">
+    <div className="relative shrink-0">
       <IconBtn title={t('railOpenIn')} onClick={() => setOpen(!open)}>
         <ExternalLink size={13} />
       </IconBtn>

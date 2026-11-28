@@ -6,7 +6,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Folder, FolderOpen, RefreshCw, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Folder, FolderOpen, GitCommitHorizontal, RefreshCw, X } from 'lucide-react';
 
 import { useForeground } from '../../hooks/useForeground';
 
@@ -21,7 +21,7 @@ import FileIcon from './fileIcons';
 import { ChangeDiffView } from './ChangeDiffView';
 import { FilePreviewView } from './FilePreviewView';
 import { baseName } from '@shared/format';
-import { CHANGES_SETTLE_DELAYS_MS } from '@shared/changesVisibility';
+import { CHANGES_SETTLE_DELAYS_MS, changesSignature, summarizeChanges, type ChangeGitState } from '@shared/changesVisibility';
 import { ABS_PATH_RE, isPathInsideAnyRoot } from '@shared/localLinks';
 import { translate } from '../../i18n';
 import { changeStatCh, DiffStat } from '../changeStats';
@@ -87,6 +87,8 @@ export function WorkspaceFilesSheet({
   meta,
   refreshKey,
   initialTab,
+  externalChanges,
+  onRequestRefreshChanges,
   onClose,
   onAddToDraft,
   onAddFileRef,
@@ -98,6 +100,10 @@ export function WorkspaceFilesSheet({
   meta: SafeSessionMeta | null;
   /** 会话消息/状态变化签名：文件预览与变更清单据此自动重读。 */
   refreshKey: number | string;
+  /** 父页（SessionPage）共享的最新变更清单（仅在属于当前 sessionId 且已首拉落地后传入）。 */
+  externalChanges?: RemoteSessionChangeEntry[];
+  /** 父页统一单源刷新出口（单调请求序号归父页统一仲裁，杜绝父子双路竞态覆盖）。 */
+  onRequestRefreshChanges?: () => Promise<RemoteSessionChangeEntry[]>;
   onClose: () => void;
   /** 文件/选区片段引用出口（透传 FilePreviewView）；未传则引用按钮与选区气泡关闭。 */
   onAddToDraft?: (snippet: string) => void;
@@ -283,8 +289,15 @@ export function WorkspaceFilesSheet({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, sessionId, rootsKey, refreshKey]);
 
-  // 外部编辑器改动感知：手机回到前台且面板开着时刷新一次（三通道，含飞行模式恢复的 online）。
-  useForeground(() => void refreshTree(), { enabled: open && roots.length > 0 });
+  // 外部编辑器改动感知：手机回到前台且面板开着时刷新当前激活的 Tab（三通道，含飞行模式恢复的 online）。
+  // 当父页提供 onRequestRefreshChanges（由 SessionPage 统一在回前台时单拍拉取）时，不再在变更 Tab 重复发 RPC。
+  useForeground(
+    () => {
+      if (tab === 'files') void refreshTree();
+      else if (!onRequestRefreshChanges) setChangesTick((n) => n + 1);
+    },
+    { enabled: open && roots.length > 0 },
+  );
 
   // 打开时回到列表视图，避免上次关闭前停留在详情页造成割裂。
   useEffect(() => {
@@ -425,54 +438,116 @@ export function WorkspaceFilesSheet({
   };
 
   // -------------------------------------------------------------- 变更清单
-  const [changes, setChanges] = useState<RemoteSessionChangeEntry[]>(() => changesCache.get(sessionId) ?? []);
-  const [changesLoading, setChangesLoading] = useState(() => !changesCache.has(sessionId));
+  const [changes, setChanges] = useState<RemoteSessionChangeEntry[]>(
+    () => externalChanges ?? changesCache.get(sessionId) ?? [],
+  );
+  const [changesLoading, setChangesLoading] = useState(
+    () => externalChanges === undefined && !changesCache.has(sessionId),
+  );
   const [changesError, setChangesError] = useState('');
   const [changesTick, setChangesTick] = useState(0);
+  const [committedOpen, setCommittedOpen] = useState(true);
   const changesSeqRef = useRef(0);
+  const onRequestRefreshRef = useRef(onRequestRefreshChanges);
+  onRequestRefreshRef.current = onRequestRefreshChanges;
+  const managedByParent = Boolean(onRequestRefreshChanges);
+  const changesSummary = useMemo(() => summarizeChanges(changes), [changes]);
   const statCh = useMemo(
-    () => changeStatCh(changes.filter((c) => c.tracked !== false)),
-    [changes],
+    () =>
+      changeStatCh([
+        ...changes.filter((c) => c.tracked !== false),
+        { adds: changesSummary.activeAdds, dels: changesSummary.activeDels },
+      ]),
+    [changes, changesSummary.activeAdds, changesSummary.activeDels],
   );
+  const detailGitState: ChangeGitState | undefined = useMemo(() => {
+    if (detail?.kind !== 'diff') return undefined;
+    return changes.find((c) => normKey(c.path) === normKey(detail.path))?.gitState;
+  }, [changes, detail]);
+  const diffRefreshKey = useMemo(() => `${refreshKey}|${changesSignature(changes)}`, [refreshKey, changes]);
+
+  // 与父页共享最新变更清单（父页仅在属于当前 sessionId 且首拉落地后才传 externalChanges，杜绝跨会话缓存污染）。
+  useEffect(() => {
+    if (externalChanges === undefined) return;
+    changesSeqRef.current += 1;
+    changesCache.set(sessionId, externalChanges);
+    setChanges(externalChanges);
+    setChangesLoading(false);
+    setChangesError('');
+  }, [sessionId, externalChanges]);
 
   // 组件复用时（路由 key 未强制重挂）按会话复位清单缓存视图。
   useEffect(() => {
+    if (externalChanges !== undefined) return;
     setChanges(changesCache.get(sessionId) ?? []);
     setChangesLoading(!changesCache.has(sessionId));
     setChangesError('');
-  }, [sessionId]);
+  }, [sessionId, externalChanges]);
 
-  useEffect(() => {
-    if (!open || tab !== 'changes') return;
-    const seq = ++changesSeqRef.current;
-    const fetchNow = async (): Promise<void> => {
+  const fetchSheetChanges = useCallback(async (): Promise<void> => {
+    const parentRefresh = onRequestRefreshRef.current;
+    if (parentRefresh) {
       try {
-        const entries = await client.call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId }, 30_000);
-        if (seq !== changesSeqRef.current) return;
-        changesCache.set(sessionId, entries);
-        setChanges(entries);
+        await parentRefresh();
         setChangesError('');
       } catch (err) {
-        if (seq !== changesSeqRef.current) return;
         setChangesError(rpcErrorMessage(err, translate('readChangesFailed')));
       } finally {
-        if (seq === changesSeqRef.current) setChangesLoading(false);
+        setChangesLoading(false);
       }
-    };
+      return;
+    }
+    const seq = ++changesSeqRef.current;
+    try {
+      const entries = await client.call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId }, 30_000);
+      if (seq !== changesSeqRef.current) return;
+      changesCache.set(sessionId, entries);
+      setChanges(entries);
+      setChangesError('');
+    } catch (err) {
+      if (seq !== changesSeqRef.current) return;
+      setChangesError(rpcErrorMessage(err, translate('readChangesFailed')));
+    } finally {
+      if (seq === changesSeqRef.current) setChangesLoading(false);
+    }
+  }, [sessionId]);
+
+  const prevChangesOpenRef = useRef({ sessionId, active: false });
+  useEffect(() => {
+    const active = open && tab === 'changes';
+    const prev = prevChangesOpenRef.current;
+    prevChangesOpenRef.current = { sessionId, active };
+    if (!active) return;
+    if (managedByParent) {
+      // 有父页单源刷新时：仅在刚打开/切进变更 Tab 或切换会话时触发一次父页现查，
+      // 不受 refreshKey cleanup 误伤，也不与父页 settle 重复发 RPC。
+      if (prev.sessionId === sessionId && prev.active) return;
+      if (externalChanges === undefined && !changesCache.has(sessionId)) setChangesLoading(true);
+      void fetchSheetChanges();
+      return;
+    }
     if (!changesCache.has(sessionId)) setChangesLoading(true);
-    void fetchNow();
-    // 工具活动的 invalidate 可能先于台账落账：立即读取后按共享节奏补拉两拍
-    // （CHANGES_SETTLE_DELAYS_MS，与桌面 useChangedFiles / SessionPage 同源）。
-    const timers = CHANGES_SETTLE_DELAYS_MS.map((delay) => setTimeout(() => void fetchNow(), delay));
+    void fetchSheetChanges();
+    const timers = CHANGES_SETTLE_DELAYS_MS.map((delay) => setTimeout(() => void fetchSheetChanges(), delay));
     return () => {
+      changesSeqRef.current += 1;
       timers.forEach(clearTimeout);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, tab, sessionId, refreshKey, changesTick]);
+  }, [open, tab, sessionId, refreshKey, managedByParent, fetchSheetChanges]);
 
-  // 打开中的 diff 对应文件若从变更清单消失（AI 自改自回/清单刷新），关闭详情防误导。
+  // 手动点击刷新图标：单拍现查（父页托管时走父页单调序号），不再叠 900/1800ms 补拉。
+  const prevChangesTickRef = useRef({ sessionId, tick: changesTick });
   useEffect(() => {
-    if (detail?.kind !== 'diff' || changesLoading || changes.length === 0) return;
+    const prev = prevChangesTickRef.current;
+    prevChangesTickRef.current = { sessionId, tick: changesTick };
+    if (!open || tab !== 'changes' || prev.sessionId !== sessionId || prev.tick === changesTick) return;
+    void fetchSheetChanges();
+  }, [open, tab, sessionId, changesTick, fetchSheetChanges]);
+
+  // 打开中的 diff 对应文件若从变更清单消失（含最后一条变更被 AI 自回退/清空），自动关闭详情防误导。
+  useEffect(() => {
+    if (detail?.kind !== 'diff' || changesLoading) return;
     if (!changes.some((c) => normKey(c.path) === normKey(detail.path))) setDetail(null);
   }, [changes, changesLoading, detail]);
 
@@ -540,7 +615,7 @@ export function WorkspaceFilesSheet({
                 onRequestClose={() => setDetail(null)}
               />
             ) : (
-              <ChangeDiffView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} />
+              <ChangeDiffView sessionId={sessionId} path={detail.path} refreshKey={diffRefreshKey} gitState={detailGitState} />
             )}
           </div>
         </>
@@ -572,7 +647,7 @@ export function WorkspaceFilesSheet({
                   color: tab === 'changes' ? 'var(--ink)' : 'var(--ink-faint)',
                 }}
               >
-                {translate('tabChanges')}{changes.length > 0 ? ` ${changes.length}` : ''}
+                {translate('tabChanges')}{changesSummary.pendingCount > 0 ? ` ${changesSummary.pendingCount}` : ''}
               </button>
             </div>
             <div className="flex-1" />
@@ -667,39 +742,123 @@ export function WorkspaceFilesSheet({
                 <div className="py-8 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
                   {translate('noAiChanges')}
                 </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {changes.map((c) => {
-                    const st = CHANGE_STATUS[c.status] ?? CHANGE_STATUS.modified;
-                    return (
-                      <button
-                        key={c.path}
-                        onClick={() => setDetail({ kind: 'diff', path: c.path })}
-                        className="flex w-full items-center gap-2.5 rounded-2xl bg-bg-panel p-3 text-left transition active:scale-[0.98] active:bg-bg-hover"
-                      >
-                        <FileIcon name={c.name} size={13} className="shrink-0" />
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+              ) : (() => {
+                const gitChipLabel = (gs: ChangeGitState | undefined): string | null => {
+                  if (gs === 'staged') return translate('changesStagedChip');
+                  if (gs === 'partial') return translate('changesPartialChip');
+                  if (gs === 'ignored') return translate('changesIgnoredChip');
+                  return null;
+                };
+                const renderChangeCard = (c: RemoteSessionChangeEntry, committedCard: boolean): JSX.Element => {
+                  const st = CHANGE_STATUS[c.status] ?? CHANGE_STATUS.modified;
+                  const chip = committedCard ? null : gitChipLabel(c.gitState);
+                  return (
+                    <button
+                      key={c.path}
+                      onClick={() => setDetail({ kind: 'diff', path: c.path })}
+                      className={`flex w-full items-center gap-2.5 rounded-2xl bg-bg-panel p-3 text-left transition active:scale-[0.98] active:bg-bg-hover ${
+                        committedCard ? 'opacity-75' : ''
+                      }`}
+                    >
+                      <FileIcon name={c.name} size={13} className="shrink-0" />
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-center gap-1.5">
+                          <span
+                            className="min-w-0 truncate text-[12.5px] font-medium"
+                            style={{ color: committedCard ? 'var(--ink-soft)' : 'var(--ink)' }}
+                          >
                             {c.name}
                           </span>
-                          <span className="block truncate font-mono text-[10px]" style={{ color: 'var(--ink-faint)' }}>
-                            {relPath(c.path, roots)}
-                          </span>
+                          {chip && (
+                            <span
+                              className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1 text-[9.5px] leading-4"
+                              style={{ color: 'var(--ink-faint)' }}
+                            >
+                              {chip}
+                            </span>
+                          )}
                         </span>
-                        {c.tracked === false && (
-                          <span className="shrink-0 text-[9px]" style={{ color: 'var(--warn)' }}>
-                            {translate('noBaseline')}
-                          </span>
-                        )}
-                        <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />
+                        <span className="block truncate font-mono text-[10px]" style={{ color: 'var(--ink-faint)' }}>
+                          {relPath(c.path, roots)}
+                        </span>
+                      </span>
+                      {c.tracked === false && (
+                        <span className="shrink-0 text-[9px]" style={{ color: 'var(--warn)' }}>
+                          {translate('noBaseline')}
+                        </span>
+                      )}
+                      <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />
+                      {committedCard ? (
+                        <span className="flex w-4 shrink-0 items-center justify-center" style={{ color: 'var(--ok)' }}>
+                          <GitCommitHorizontal size={13} />
+                        </span>
+                      ) : (
                         <span className="w-4 shrink-0 text-center font-mono text-[11px] font-bold leading-none" style={{ color: st.color }}>
                           {st.label}
                         </span>
+                      )}
+                    </button>
+                  );
+                };
+
+                if (changesSummary.partialCommitted) {
+                  return (
+                    <div>
+                      <div className="flex items-center justify-between gap-2 px-1 pb-1.5 text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>
+                        <span>{translate('wsChangesPendingSection', { n: changesSummary.uncommittedCount })}</span>
+                        <DiffStat adds={changesSummary.activeAdds} dels={changesSummary.activeDels} ch={statCh} />
+                      </div>
+                      <div className="space-y-1.5">
+                        {changesSummary.uncommitted.map((c) => renderChangeCard(c, false))}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          haptics.impact('light');
+                          setCommittedOpen((v) => !v);
+                        }}
+                        aria-expanded={committedOpen}
+                        className="mt-2 flex min-h-[36px] w-full items-center gap-1.5 rounded-xl px-1 py-2 text-left text-[11.5px] font-medium active:bg-bg-hover/50"
+                        style={{ color: 'var(--ok)' }}
+                      >
+                        <ChevronRight
+                          size={12}
+                          className={`shrink-0 transition-transform duration-200 ${committedOpen ? 'rotate-90' : ''}`}
+                        />
+                        <span>{translate('wsChangesCommittedSection', { n: changesSummary.committedCount })}</span>
                       </button>
-                    );
-                  })}
-                </div>
-              )}
+                      {committedOpen && (
+                        <div className="space-y-1.5">
+                          {changesSummary.committed.map((c) => renderChangeCard(c, true))}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                if (changesSummary.allCommitted) {
+                  return (
+                    <div>
+                      <div className="mb-2 flex items-center gap-1.5 px-1 text-[11.5px] font-medium" style={{ color: 'var(--ok)' }}>
+                        <GitCommitHorizontal size={13} className="shrink-0" />
+                        <span>{translate('wsChangesAllCommitted', { n: changesSummary.committedCount })}</span>
+                        <span className="ml-auto opacity-60">
+                          <DiffStat adds={changesSummary.activeAdds} dels={changesSummary.activeDels} ch={statCh} />
+                        </span>
+                      </div>
+                      <div className="space-y-1.5">
+                        {changesSummary.committed.map((c) => renderChangeCard(c, true))}
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div className="space-y-1.5">
+                    {changes.map((c) => renderChangeCard(c, false))}
+                  </div>
+                );
+              })()}
             </div>
           )}
         </>
