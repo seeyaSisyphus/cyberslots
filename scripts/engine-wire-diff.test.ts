@@ -9,6 +9,7 @@ import {
   buildClassification,
   buildReport,
   buildStructure,
+  buildWireCensusDiff,
   census,
   classify,
   diffCensus,
@@ -361,5 +362,92 @@ describe('engine-wire-diff 判定层负例（spec S2）', () => {
     const framesOf = (text: string) =>
       readWireFrames(wire(dir(), [frame({ type: 'usage', text, total: 1 })])).frames;
     expect(census(framesOf('short'))).toEqual(census(framesOf('a much longer text')));
+  });
+
+  it('census 有界深层递归检出 params.turn.durationMs / DSH HTTP projections 与 WS projections.values 并跳过超大字典', () => {
+    const bigDict = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`k${i}`, i]));
+    const codexDiff = buildWireCensusDiff({
+      engine: 'codex',
+      baselineFrames: [
+        { direction: 'in', channel: 'proc', value: { method: 'turn/completed', params: { turn: { status: 'completed' } } } },
+      ],
+      candidateFrames: [
+        { direction: 'in', channel: 'proc', value: { method: 'turn/completed', params: { turn: { status: 'completed', durationMs: 2500 } } } },
+      ],
+      knownTypes: { handled: new Set(['turn/completed']), ignored: new Set(), all: new Set(['turn/completed']) },
+    });
+    const codexFieldDiffs = codexDiff.fieldDiffs as Record<
+      string,
+      { addedFields?: string[]; removedFields?: string[] }
+    >;
+    expect(codexFieldDiffs['turn/completed']?.addedFields).toContain('params.turn.durationMs');
+
+    const dshHttpDiff = buildWireCensusDiff({
+      engine: 'dsh',
+      baselineFrames: [
+        {
+          direction: 'in',
+          channel: 'http',
+          value: {
+            status: 200,
+            url: 'http://127.0.0.1:9/api/session/projections',
+            body: { type: 'server-response', result: { ok: true, value: { values: { sessionStats: { turns: 1 }, usage: { ...bigDict } } } } },
+          },
+        },
+      ],
+      candidateFrames: [
+        {
+          direction: 'in',
+          channel: 'http',
+          value: {
+            status: 200,
+            url: 'http://127.0.0.1:9/api/session/projections',
+            body: {
+              type: 'server-response',
+              result: { ok: true, value: { values: { sessionStats: { turns: 1, toolCalls: 3 }, usage: { ...bigDict, extraKey: 1 } } } },
+            },
+          },
+        },
+      ],
+    });
+    const dshHttpFieldDiffs = dshHttpDiff.fieldDiffs as Record<
+      string,
+      { addedFields?: string[]; removedFields?: string[] }
+    >;
+    expect(dshHttpFieldDiffs['http:session/projections']?.addedFields).toContain('body.result.value.values.sessionStats.toolCalls');
+    expect(dshHttpFieldDiffs['http:session/projections']?.addedFields?.some((f) => f.includes('extraKey'))).toBe(false);
+    expect(dshHttpDiff.unclassifiedFrames).toEqual([]);
+
+    const dshWsDiff = buildWireCensusDiff({
+      engine: 'dsh',
+      baselineFrames: [
+        {
+          direction: 'in',
+          channel: 'ws',
+          value: {
+            type: 'item',
+            streamId: 'follow:p1',
+            value: { type: 'snapshot', projections: { asOfSeq: 1, values: { sessionStats: { turns: 1 } } } },
+          },
+        },
+      ],
+      candidateFrames: [
+        {
+          direction: 'in',
+          channel: 'ws',
+          value: {
+            type: 'item',
+            streamId: 'follow:p1',
+            value: { type: 'snapshot', projections: { asOfSeq: 2, values: { sessionStats: { turns: 1, toolCalls: 5 } } } },
+          },
+        },
+      ],
+    });
+    const dshWsFieldDiffs = dshWsDiff.fieldDiffs as Record<
+      string,
+      { addedFields?: string[]; removedFields?: string[] }
+    >;
+    expect(dshWsFieldDiffs['snapshot']?.addedFields).toContain('value.projections.values.sessionStats.toolCalls');
+    expect(dshWsDiff.unclassifiedFrames).toEqual([]);
   });
 });

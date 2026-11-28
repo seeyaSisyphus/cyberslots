@@ -19,12 +19,33 @@ import { join, relative } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 
-import { CAPABILITY_FACE_IDS } from '../src/shared/engineCapabilities';
+import { CAPABILITY_FACE_IDS, SUBAGENT_STATS_FIELD_IDS } from '../src/shared/engineCapabilities';
 
 const ROOT = process.cwd();
 const FAKE = 'fakeengine';
 
-/** 把声明模块搬进临时目录并注入假引擎（`extra` 控制它有没有格子）。 */
+/** 把真实 8 引擎声明模块搬进临时目录并按指定变异函数改写（不注入 fakeengine，不加 extra 包装）。 */
+function stageStatsMutation(dir: string, mutateSection: (statsBlock: string) => string): string {
+  const src = readFileSync(join(ROOT, 'src/shared/engineCapabilities.ts'), 'utf8').replace(
+    "import type { EngineId } from './types';",
+    "type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi';",
+  );
+  const startMarker = 'export const SUBAGENT_STATS_CAPABILITIES = {';
+  const endMarker =
+    '} satisfies Record<CapabilityEngineId, Record<SubagentStatsFieldId, SubagentStatsMemberDeclaration>>;';
+  const startIdx = src.indexOf(startMarker);
+  const endIdx = src.indexOf(endMarker, startIdx);
+  if (startIdx < 0 || endIdx < 0) {
+    throw new Error('无法定位 SUBAGENT_STATS_CAPABILITIES 声明区间');
+  }
+  const fullEnd = endIdx + endMarker.length;
+  const section = src.slice(startIdx, fullEnd);
+  const mutatedSection = mutateSection(section);
+  expect(mutatedSection, 'stats 变异未命中目标源码').not.toBe(section);
+  const file = join(dir, 'engineCapabilities.ts');
+  writeFileSync(file, `${src.slice(0, startIdx)}${mutatedSection}${src.slice(fullEnd)}`);
+  return file;
+}
 function stageDecl(dir: string, extra: string): string {
   const src = readFileSync(join(ROOT, 'src/shared/engineCapabilities.ts'), 'utf8');
   // staged `EngineId` 是**真实 `EngineId` 的手写镜像** + 假引擎（新增引擎加入联合时
@@ -92,6 +113,110 @@ describe('假引擎演练 · 编译期穷举（真 tsc）', () => {
       expect(total, `缺失面数 ${total} != 面总数 ${CAPABILITY_FACE_IDS.length}\n${out.slice(0, 600)}`).toBe(
         CAPABILITY_FACE_IDS.length,
       );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it('★ stats 子键维：SUBAGENT_STATS_CAPABILITIES 同样逐引擎、逐子键编译期穷举', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-fake-stats-'));
+    try {
+      // 1) 引擎维：直接在 stageDecl(dir, '') 上跑 tsc（不注入任何 extra 包装），
+      // 报错必须明确命中 SUBAGENT_STATS_CAPABILITIES 所在行号段或 Record<CapabilityEngineId, Record<SubagentStatsFieldId, SubagentStatsMemberDeclaration>>
+      const out = runTsc(stageDecl(dir, ''));
+      expect(out, 'tsc 未报错 —— stats 引擎维穷举失效').toMatch(/error TS\d+/);
+      expect(out).toMatch(
+        new RegExp(
+          `error TS1360:[^\\n]*does not satisfy the expected type 'Record<(?:Capability)?EngineId, Record<SubagentStatsFieldId, SubagentStatsMemberDeclaration>>'[\\s\\S]*?Property '${FAKE}' is missing`,
+        ),
+      );
+
+      const lines = readFileSync(join(dir, 'engineCapabilities.ts'), 'utf8').split('\n');
+      const statsStartLine = lines.findIndex((l) => l.includes('export const SUBAGENT_STATS_CAPABILITIES = {')) + 1;
+      const statsEndLine =
+        lines.findIndex(
+          (l, idx) =>
+            idx >= statsStartLine - 1 &&
+            l.includes('satisfies Record<CapabilityEngineId, Record<SubagentStatsFieldId, SubagentStatsMemberDeclaration>>'),
+        ) + 1;
+      expect(statsStartLine).toBeGreaterThan(0);
+      expect(statsEndLine).toBeGreaterThan(statsStartLine);
+      const lineHits = [...out.matchAll(/engineCapabilities\.ts\((\d+),\d+\):\s*error TS\d+/g)].map((m) =>
+        Number(m[1]),
+      );
+      expect(
+        lineHits.some((ln) => ln >= statsStartLine && ln <= statsEndLine),
+        `SUBAGENT_STATS_CAPABILITIES 行号段 [${statsStartLine}, ${statsEndLine}] 未触发 tsc 报错：\n${out.slice(0, 1200)}`,
+      ).toBe(true);
+
+      // 2) 空行子键维：把 fakeengine: {} 直接塞进 SUBAGENT_STATS_CAPABILITIES 本体（不手写本地 Record<...> 包装）
+      const emptyStatsDir = mkdtempSync(join(tmpdir(), 'cs-stats-empty-row-'));
+      try {
+        const src = readFileSync(join(ROOT, 'src/shared/engineCapabilities.ts'), 'utf8').replace(
+          "import type { EngineId } from './types';",
+          `type EngineId = 'kimi' | 'codex' | 'opencode' | 'omp' | 'antigravity' | 'claude' | 'dsh' | 'pi' | '${FAKE}';`,
+        );
+        const endMarker =
+          '} satisfies Record<CapabilityEngineId, Record<SubagentStatsFieldId, SubagentStatsMemberDeclaration>>;';
+        const withEmptyFake = src.replace(endMarker, `  ${FAKE}: {},\n${endMarker}`);
+        expect(withEmptyFake).not.toBe(src);
+        const emptyFile = join(emptyStatsDir, 'engineCapabilities.ts');
+        writeFileSync(emptyFile, withEmptyFake);
+        const emptyOut = runTsc(emptyFile);
+        expect(emptyOut, 'tsc 未报错 —— stats 空行子键维穷举失效').toMatch(/error TS\d+/);
+        const m =
+          /is missing the following properties from type 'Record<SubagentStatsFieldId, SubagentStatsMemberDeclaration>': ([^\n.]+)/.exec(
+            emptyOut,
+          );
+        expect(m, `未匹配到 stats 缺失子键清单：\n${emptyOut.slice(0, 1800)}`).toBeTruthy();
+        const list = m![1]!.trim();
+        const andMore = /and (\d+) more/.exec(list);
+        const named = list
+          .replace(/and \d+ more\.?/, '')
+          .split(',')
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const total = named.length + (andMore ? Number(andMore[1]) : 0);
+        expect(total).toBe(SUBAGENT_STATS_FIELD_IDS.length);
+      } finally {
+        rmSync(emptyStatsDir, { recursive: true, force: true });
+      }
+
+      // 3) 单引擎缺失维（不注入 fakeengine、不加任何 extra 包装）：删掉 SUBAGENT_STATS_CAPABILITIES.kimi
+      //    若源码删掉 satisfies，本条用例必红（契约 203 真变异）。
+      const dropEngineDir = mkdtempSync(join(tmpdir(), 'cs-stats-drop-eng-'));
+      try {
+        const dropEngFile = stageStatsMutation(dropEngineDir, (section) =>
+          section.replace(/\n  kimi:\s*\{[\s\S]*?\n  \},\n/, '\n'),
+        );
+        const dropEngOut = runTsc(dropEngFile);
+        expect(dropEngOut, '删掉 SUBAGENT_STATS_CAPABILITIES.kimi 后 tsc 必须报错（删 satisfies 必红）').toMatch(
+          /error TS\d+/,
+        );
+        expect(dropEngOut).toContain("Property 'kimi' is missing");
+      } finally {
+        rmSync(dropEngineDir, { recursive: true, force: true });
+      }
+
+      // 4) 子键缺失维（不注入 fakeengine、不加任何 extra 包装）：删掉 SUBAGENT_STATS_CAPABILITIES.codex.totalDurationMs
+      //    若源码删掉 satisfies，本条用例必红（契约 203 真变异）。
+      const dropFieldDir = mkdtempSync(join(tmpdir(), 'cs-stats-drop-field-'));
+      try {
+        const dropFieldFile = stageStatsMutation(dropFieldDir, (section) =>
+          section.replace(
+            /(  codex:\s*\{[\s\S]*?\n)    totalDurationMs:\s*\{[\s\S]*?\n    \},\n/,
+            '$1',
+          ),
+        );
+        const dropFieldOut = runTsc(dropFieldFile);
+        expect(
+          dropFieldOut,
+          '删掉 SUBAGENT_STATS_CAPABILITIES.codex.totalDurationMs 后 tsc 必须报错（删 satisfies 必红）',
+        ).toMatch(/error TS\d+/);
+        expect(dropFieldOut).toContain("Property 'totalDurationMs' is missing");
+      } finally {
+        rmSync(dropFieldDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -52,6 +52,7 @@ import {
 } from './engine-evidence.mjs';
 import { buildReport, buildWireCensusDiff, formatMarkdown, readWireFrames } from './engine-wire-diff.mjs';
 import {
+  CAPABILITY_SURFACE_FIELD_RE,
   assessUnsupportedCapabilityRecheck,
   buildCoverage,
   buildNativeCapabilityGaps,
@@ -59,6 +60,11 @@ import {
   checkCapabilityGapRatchet,
   coverageSummary,
 } from './engine-scenario-coverage.mjs';
+import {
+  SUBAGENT_STATS_SCENARIOS,
+  auditCandidateWithEffectiveBaseline,
+  hasSubagentStatsDeclaration,
+} from './engine-capability-evidence.mjs';
 import { scanText } from './engine-fixture-privacy-guard.mjs';
 import { SCENARIO_DEFINITIONS, SCENARIO_NAMES } from './engine-wire-recorder.mjs';
 
@@ -358,6 +364,7 @@ export function parseArgs(argv) {
     capabilityAudit: false,
     acceptStructuralChange: undefined,
     acceptReview: undefined,
+    acceptCapabilityAudit: undefined,
     incident: undefined,
     promoteIncident: undefined,
     confirm: undefined,
@@ -433,6 +440,12 @@ export function parseArgs(argv) {
         throw new Error('--accept-review 缺少理由：接受 REVIEW 评估时必须写明审阅依据');
       }
       args.acceptReview = value.trim();
+    } else if (flag === '--accept-capability-audit') {
+      const value = argv[++i];
+      if (value === undefined || value.trim() === '' || value.startsWith('--')) {
+        throw new Error('--accept-capability-audit 缺少理由：S1b 必须写明具体复查能力项与核查结论');
+      }
+      args.acceptCapabilityAudit = value.trim();
     }
     else if (flag === '--write') args.write = true;
     else if (flag === '--json') args.json = true;
@@ -515,15 +528,27 @@ export function parseArgs(argv) {
   if (args.acceptReview !== undefined && !args.promote) {
     throw new Error('--accept-review 只能与 --promote 一起使用（它记录晋级时对 REVIEW 评估的审阅理由）');
   }
+  if (args.acceptCapabilityAudit !== undefined && !args.promote) {
+    throw new Error('--accept-capability-audit 只能与 --promote 一起使用（它记录 S1b 能力复查结论）');
+  }
+  if (args.strictAuto === true && args.acceptCapabilityAudit !== undefined) {
+    throw new Error('--strict-auto 严控低阶自动模式禁止 --accept-capability-audit（S1b 必须交高阶模型人工复查）');
+  }
   if (args.acceptStructuralChange !== undefined) {
     args.acceptStructuralChange = validateAcceptReason('structural-change', args.acceptStructuralChange);
   }
   if (args.acceptReview !== undefined) {
     args.acceptReview = validateAcceptReason('review', args.acceptReview);
   }
+  if (args.acceptCapabilityAudit !== undefined) {
+    args.acceptCapabilityAudit = validateAcceptReason('capability-audit', args.acceptCapabilityAudit);
+  }
   if (args.strictAuto === true) {
     if (args.acceptStructuralChange !== undefined) {
       throw new Error('--strict-auto 严控低阶自动模式禁止 --accept-structural-change（结构变化必须停手并转交高阶模型审阅）');
+    }
+    if (args.acceptReview !== undefined) {
+      throw new Error('--strict-auto 严控低阶自动模式禁止 --accept-review（REVIEW 评估必须停手并转交高阶模型审阅）');
     }
     if (args.graduate === true) {
       throw new Error('--strict-auto 严控低阶自动模式禁止 --graduate（只允许观察期 probation 晋级）');
@@ -893,6 +918,8 @@ function buildEvaluation({ args, outDir, engine, scenarios, io, log }) {
         baselineRoot: io.snapshotsRoot,
         spawnSync: io.evalSpawnSync,
         testFiles: io.testFiles,
+        ...(io.vitestEntry !== undefined ? { vitestEntry: io.vitestEntry } : {}),
+        ...(io.capBaselinePath === undefined ? {} : { capBaselinePath: io.capBaselinePath }),
         log,
       },
     );
@@ -905,6 +932,7 @@ function buildEvaluation({ args, outDir, engine, scenarios, io, log }) {
       outDir: result?.outDir,
       expectedRecomputed: result?.expectedRecomputed === true,
       ...(result?.expectedDiff === undefined ? {} : { expectedDiff: result.expectedDiff }),
+      ...(result?.capabilityEvidence === undefined ? {} : { capabilityEvidence: result.capabilityEvidence }),
       note: result?.note,
       scenarios: (result?.scenarios ?? []).map((row) => ({
         scenario: row.scenario,
@@ -933,10 +961,143 @@ function sameSortedSet(actual, expected) {
   );
 }
 
+function extractSideChannelSchemaEntries(meta) {
+  if (!meta || typeof meta !== 'object') return [];
+  const raw = Array.isArray(meta.sideChannelSchema)
+    ? meta.sideChannelSchema
+    : meta.sideChannelSchema && typeof meta.sideChannelSchema === 'object'
+      ? [meta.sideChannelSchema]
+      : [];
+  return raw.filter((item) => item && typeof item === 'object');
+}
+
+function sideChannelKeySet(entries) {
+  const keys = new Set();
+  for (const entry of entries) {
+    const binding = typeof entry.binding === 'string' ? entry.binding : '';
+    const keyPaths = Array.isArray(entry.keyPaths)
+      ? entry.keyPaths
+      : Array.isArray(entry.keys)
+        ? entry.keys
+        : [];
+    for (const kp of keyPaths) {
+      if (typeof kp === 'string' && kp !== '') keys.add(binding ? `${binding}:${kp}` : kp);
+    }
+  }
+  return keys;
+}
+
+export function buildSideChannelDiff({ scenarios }) {
+  const byScenario = {};
+  const addedAll = new Set();
+  const removedAll = new Set();
+  const baseKeysAll = new Set();
+  const candKeysAll = new Set();
+
+  for (const item of scenarios ?? []) {
+    if (item.status !== 'recorded') continue;
+    const baseMeta = item.baseline ? readJson(join(item.baseline, 'snapshot.json')) : undefined;
+    const candMeta = item.output ? readJson(join(item.output, 'snapshot.json')) : undefined;
+    const bSet = sideChannelKeySet(extractSideChannelSchemaEntries(baseMeta));
+    const cSet = sideChannelKeySet(extractSideChannelSchemaEntries(candMeta));
+    for (const k of bSet) baseKeysAll.add(k);
+    for (const k of cSet) candKeysAll.add(k);
+    const addedKeys = [...cSet].filter((k) => !bSet.has(k)).sort();
+    const removedKeys = [...bSet].filter((k) => !cSet.has(k)).sort();
+    if (addedKeys.length > 0 || removedKeys.length > 0) {
+      byScenario[item.scenario] = { addedKeys, removedKeys };
+      for (const k of addedKeys) addedAll.add(k);
+      for (const k of removedKeys) removedAll.add(k);
+    }
+  }
+  const addedKeys = [...addedAll].sort();
+  const removedKeys = [...removedAll].sort();
+  return {
+    addedKeys,
+    removedKeys,
+    baselineKeyCount: baseKeysAll.size,
+    candidateKeyCount: candKeysAll.size,
+    changed: addedKeys.length > 0 || removedKeys.length > 0,
+    byScenario,
+  };
+}
+
+function buildCapabilityAuditReasonContext(report) {
+  const recheck = report?.unsupportedCapabilityRecheck;
+  const audit = recheck?.audit;
+  const engine = report?.engine;
+  const deferredKeys = (audit?.unsupportedSubagentStats ?? [])
+    .filter((item) => item?.unsupportedCause === 'client-not-connected')
+    .map((item) => `${engine}.${item.field}`);
+  const fieldDiffHits = [];
+  for (const [frameKey, diff] of Object.entries(report?.censusDiff?.fieldDiffs ?? {})) {
+    for (const field of diff?.addedFields ?? []) {
+      if (typeof field === 'string' && CAPABILITY_SURFACE_FIELD_RE.test(field)) {
+        fieldDiffHits.push(`${frameKey}.${field}`);
+      }
+    }
+  }
+  const signalTokens = [
+    ...(report?.censusDiff?.frameTypesAdded ?? []),
+    ...(report?.censusDiff?.unclassifiedFrames ?? []),
+    ...fieldDiffHits,
+    ...(report?.sideChannelDiff?.addedKeys ?? []),
+    ...(report?.sideChannelDiff?.removedKeys ?? []),
+    ...(report?.capabilityEvidenceDiff?.addedObservedUnsupported ?? []),
+    ...(report?.capabilityEvidenceDiff?.contradictions ?? [])
+      .map((item) => (typeof item === 'string' ? item : item?.key))
+      .filter(Boolean),
+    ...(report?.capabilityEvidenceDiff?.sourceDropped ?? [])
+      .map((item) => (typeof item === 'string' ? item : item?.key))
+      .filter(Boolean),
+    ...(report?.capabilityEvidenceDiff?.sideChannelErrors ?? [])
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        const binding = item?.error?.binding;
+        if (binding) return binding;
+        return item?.engine && item?.scenario ? `${item.engine}/${item.scenario}` : '';
+      })
+      .filter(Boolean),
+    ...(report?.protocolDiffAdded ?? recheck?.protocolDiffAdded ?? []),
+  ];
+  const requiredIds = [
+    ...(audit?.unsupportedFaces ?? []).map((x) => x.face),
+    ...(audit?.emulatedFaces ?? []).map((x) => x.face),
+    ...(audit?.unsupportedSubagentFields ?? []).map((x) => x.field),
+    ...(audit?.unsupportedSubagentStats ?? []).map((x) => x.field),
+    ...deferredKeys,
+    ...signalTokens,
+  ];
+  // 独立分组校验：requiredItems 仅放能力项（deferredKeys / unsupportedFaces），绝不与 signalTokens 混并。
+  const requiredItems = [
+    ...new Set([...deferredKeys, ...(audit?.unsupportedFaces ?? []).map((x) => x.face)]),
+  ];
+  return { requiredIds, requiredItems, requiredSignals: [...new Set(signalTokens)] };
+}
+
 /**
  * 强校验：晋级必须绑定通过的语义评估，且覆盖全部分场景、型号/版本/probe/配置/wire sha 一致、无未解释失败。
  */
 function assertPromoteEvaluationGate({ report, outDir, engine, scenarios, args, writeMode }) {
+  const capEv = report.capabilityEvidence;
+  if (
+    capEv &&
+    (capEv.hardBlocking === true ||
+      (capEv.contradictions?.length ?? 0) > 0 ||
+      (capEv.regressions?.length ?? 0) > 0 ||
+      (capEv.sideChannelErrors?.length ?? 0) > 0 ||
+      (capEv.baselineErrors?.length ?? 0) > 0)
+  ) {
+    const details = [
+      ...(capEv.contradictions ?? []).map((c) => `${c.code}:${c.key}`),
+      ...(capEv.regressions ?? []).map((r) => `${r.code}:${r.key}`),
+      ...(capEv.sideChannelErrors ?? []).map(
+        (s) => `SIDE_CHANNEL_ERROR:${s.engine ?? engine}/${s.scenario ?? ''}`,
+      ),
+      ...(capEv.baselineErrors ?? []).map((e) => `${e.code}:${e.key ?? e.detail}`),
+    ];
+    throw new Error(`能力证据硬错误阻断晋级（不可绕过）：${details.join(', ')}`);
+  }
   const evaluation = report.evaluation;
   if (evaluation === undefined) {
     throw new Error('--promote 缺少语义评估结果（evaluation）：禁止绕过语义评估直接晋级');
@@ -1281,6 +1442,11 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
           ...(report.evaluation?.expectedDiff?.overallVerdict === 'SEMANTIC_CHANGED'
             ? ['staging expected.json 存在语义变更（SEMANTIC_CHANGED）：--strict-auto 禁止自动晋级，请转交高阶（Class-B/C）逐条审阅后再决定。']
             : []),
+          ...(report.unsupportedCapabilityRecheck?.level === 'required' && !(args.acceptCapabilityAudit ?? '').trim()
+            ? [
+                'S1b 未支持/降级能力复查为 required：先运行能力对账确认 S1b-Delta 与 S1b-Reality 后，附 --accept-capability-audit "<点名具体能力项与结论>" 并加 --write 执行。',
+              ]
+            : []),
           ...(diffBlocking.length > 0
             ? [
                 `候选相对基线有 ${diffBlocking.length} 个场景的结构变化：逐条看 wire diff，确认是上游有意变更后，` +
@@ -1311,6 +1477,16 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
           '确实可接受时加 --accept-structural-change "<理由>"（理由会写进台账 anomalies）。',
       );
     }
+    if (report.unsupportedCapabilityRecheck?.level === 'required') {
+      const capReason = (args.acceptCapabilityAudit ?? '').trim();
+      if (!capReason) {
+        throw new Error(
+          '--promote --write 拒绝（S1b 未支持/降级能力复查为 required）：' +
+            '请先运行 capability-audit / engine-capability-evidence 对账，并附 --accept-capability-audit "<点名能力面/子键与结论>"',
+        );
+      }
+      validateAcceptReason('capability-audit', capReason, buildCapabilityAuditReasonContext(report));
+    }
 
     // expected.json 的重算、三元 sha 校验与落盘全部交给唯一写口 promote()：它会在自己的
     // 隔离 staging 根强制重算一遍。外层再预重算并预传 sha 会引入两次 expected 的非确定性
@@ -1325,6 +1501,15 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
           ? `accepted-structural-change: ${acceptReason} (${structural.map((item) => `${item.scenario}:${item.structural}`).join(', ')})`
           : `accepted-structural-change: ${acceptReason}`;
     const reviewReason = args.acceptReview;
+    const capabilityAuditEntry =
+      args.acceptCapabilityAudit !== undefined
+        ? {
+            auditedAt: new Date().toISOString(),
+            reason: args.acceptCapabilityAudit,
+            triggerLevel: report.unsupportedCapabilityRecheck?.level ?? 'manual',
+            counts: report.unsupportedCapabilityRecheck?.audit?.counts ?? report.capabilityEvidence?.counts ?? {},
+          }
+        : undefined;
     const promote = io.promote ?? promoteEvidence;
     const result = promote({
       candidateRoot: viewRoot,
@@ -1338,6 +1523,7 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
           ? { rejectSemanticExpectedChange: true, requireExpectedBaseline: true }
           : {}),
         ...(reviewReason === undefined ? {} : { reviewReason }),
+        ...(capabilityAuditEntry === undefined ? {} : { capabilityAudit: capabilityAuditEntry }),
         ...(anomalyEntry === undefined ? {} : { anomalies: [anomalyEntry] }),
       },
       probation: args.graduate !== true,
@@ -1352,6 +1538,7 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       ...(io.verifyRollback === undefined ? {} : { verifyRollback: io.verifyRollback }),
       ...(io.ledgerPath === undefined ? {} : { ledgerPath: io.ledgerPath }),
       ...(io.certificationPath === undefined ? {} : { certificationPath: io.certificationPath }),
+      ...(io.capBaselinePath === undefined ? {} : { capBaselinePath: io.capBaselinePath }),
     });
     return {
       dryRun: false,
@@ -1374,6 +1561,7 @@ function buildPromotion({ args, outDir, snapshotsRoot, engine, scenarios, report
       ledgerEntries: result?.ledger?.entries?.length,
       structural,
       acceptedStructuralChange: acceptReason ?? null,
+      acceptedCapabilityAudit: args.acceptCapabilityAudit ?? null,
       evaluationVerdict: report.evaluation?.verdict ?? null,
       nextSteps: result?.nextSteps ?? [],
     };
@@ -1403,7 +1591,7 @@ function varianceCacheKey({ engine, scenario, version, modelId, configSha }) {
 }
 
 /** `--strict-auto`（低阶/高性价比模型 Class-A 严控模式）事前检查：有任何越界/不确定信号即返回阻断清单。 */
-export function evaluateStrictAuto({ report, scenarios }) {
+export function evaluateStrictAuto({ report, scenarios = report?.scenarios ?? [] }) {
   const issues = [];
   if (!report.ok) {
     issues.push('存在录制失败场景');
@@ -1443,6 +1631,29 @@ export function evaluateStrictAuto({ report, scenarios }) {
   }
   if ((report.nativeCapabilityGapsRatchetErrors?.length ?? 0) > 0) {
     issues.push(`存在 native 能力面场景缺口回升（${report.nativeCapabilityGapsRatchetErrors.join('; ')}）`);
+  }
+  const capEv = report.capabilityEvidence;
+  if (
+    capEv &&
+    (capEv.hardBlocking === true ||
+      (capEv.contradictions?.length ?? 0) > 0 ||
+      (capEv.regressions?.length ?? 0) > 0 ||
+      (capEv.sideChannelErrors?.length ?? 0) > 0 ||
+      (capEv.baselineErrors?.length ?? 0) > 0)
+  ) {
+    issues.push(
+      `存在能力证据硬错误（contradiction=${capEv.contradictions?.length ?? 0}, regression=${capEv.regressions?.length ?? 0}, sideChannelErrors=${capEv.sideChannelErrors?.length ?? 0}, baselineErrors=${capEv.baselineErrors?.length ?? 0}），禁止自动晋级`,
+    );
+  }
+  if (report.evaluation && report.evaluation.verdict !== 'PASS') {
+    issues.push(
+      `语义评估结论为 ${String(report.evaluation.verdict)}（非 PASS），--strict-auto 必须停手并转交高阶（Class-C）人工审阅`,
+    );
+  }
+  if (report.unsupportedCapabilityRecheck?.level === 'required') {
+    issues.push(
+      `未支持/降级能力复查级别为 required（${(report.unsupportedCapabilityRecheck.reasons ?? []).join('；')}），--strict-auto 必须停手转交高阶（Class-B/C）做 S1b-Delta + S1b-Reality 复查`,
+    );
   }
   const expectedDiff = report.promotion?.expectedDiff ?? report.evaluation?.expectedDiff;
   if (expectedDiff !== undefined && expectedDiff?.skipped !== true) {
@@ -1808,6 +2019,61 @@ export function runDoctor(args, io = {}) {
     incidentFrames,
     ...(io.censusKnownTypes ? { knownTypes: io.censusKnownTypes } : {}),
   });
+  report.sideChannelDiff = io.sideChannelDiff ?? buildSideChannelDiff({ scenarios });
+  let capabilityEvidenceDiff;
+  if (io.capabilityEvidence !== undefined) {
+    report.capabilityEvidence = io.capabilityEvidence;
+    capabilityEvidenceDiff = io.capabilityEvidenceDiff ?? {
+      addedObservedUnsupported: io.capabilityEvidence.addedObservedUnsupported ?? [],
+      sourceDropped: io.capabilityEvidence.sourceDropped ?? [],
+      sideChannelErrors: io.capabilityEvidence.sideChannelErrors ?? [],
+      contradictions: io.capabilityEvidence.contradictions ?? [],
+    };
+  } else {
+    const subagentScens = scenarios.filter(
+      (item) => (item.scenario === 'subagent' || item.scenario === 'subagent-stats') && item.status === 'recorded' && item.output,
+    );
+    if (subagentScens.length > 0 && hasSubagentStatsDeclaration(engine)) {
+      const capTmp = mkdtempSync(join(tmpdir(), 'cs-doctor-capev-'));
+      try {
+        for (const scenItem of subagentScens) {
+          const dst = join(capTmp, engine, scenItem.scenario);
+          mkdirSync(dst, { recursive: true });
+          for (const f of ['wire.jsonl', 'snapshot.json', 'expected.json']) {
+            const srcFile = join(scenItem.output, f);
+            if (existsSync(srcFile)) cpSync(srcFile, join(dst, f));
+          }
+        }
+        const capAudit = auditCandidateWithEffectiveBaseline({
+          candidateRoot: capTmp,
+          baselineRoot: snapshotsRoot,
+          engine,
+          candidateScenarios: subagentScens.map((s) => s.scenario),
+          candidateMode: true,
+          ...(io.capBaselinePath !== undefined ? { baselinePath: io.capBaselinePath } : {}),
+        });
+        if (!capAudit.skipped) {
+          report.capabilityEvidence = capAudit;
+          capabilityEvidenceDiff = {
+            addedObservedUnsupported: capAudit.addedObservedUnsupported,
+            sourceDropped: capAudit.sourceDropped,
+            sideChannelErrors: capAudit.sideChannelErrors,
+            contradictions: capAudit.contradictions,
+          };
+        }
+      } finally {
+        rmSync(capTmp, { recursive: true, force: true });
+      }
+    } else if (io.capabilityEvidenceDiff !== undefined) {
+      capabilityEvidenceDiff = io.capabilityEvidenceDiff;
+    }
+  }
+  if (capabilityEvidenceDiff !== undefined) {
+    report.capabilityEvidenceDiff = capabilityEvidenceDiff;
+  }
+  if (report.capabilityEvidence?.hardBlocking === true && report.verdict !== 'FAILED') {
+    report.verdict = 'BLOCKING';
+  }
   const negotiationNote = summarizeAskNegotiationFallback(engine, candFrames);
   if (negotiationNote !== null) {
     report.negotiationNotes = [negotiationNote];
@@ -1833,17 +2099,22 @@ export function runDoctor(args, io = {}) {
   })();
   const candidateVersionForAudit =
     probedVersions.find((v) => v !== baselineVersionFromSnapshots) ?? probedVersions[0];
-  try {
+  // 仅跳过未在 SUBAGENT_STATS_CAPABILITIES 声明的合成测试引擎；真实已声明引擎抛错直接向上传播不吞异常。
+  if (hasSubagentStatsDeclaration(engine) || io.unsupportedCapabilityAudit !== undefined) {
+    if (Array.isArray(io.protocolDiffAdded) && io.protocolDiffAdded.length > 0) {
+      report.protocolDiffAdded = io.protocolDiffAdded;
+    }
     report.unsupportedCapabilityRecheck = assessUnsupportedCapabilityRecheck({
       engine,
       fromVersion: baselineVersionFromSnapshots,
       toVersion: candidateVersionForAudit,
       censusDiff: report.censusDiff,
+      sideChannelDiff: report.sideChannelDiff,
+      ...(capabilityEvidenceDiff ? { capabilityEvidenceDiff } : {}),
       ...(io.protocolDiffAdded ? { protocolDiffAdded: io.protocolDiffAdded } : {}),
       ...(io.unsupportedCapabilityAudit ? { audit: io.unsupportedCapabilityAudit } : {}),
+      ...(io.unsupportedCapabilityAuditOptions ?? {}),
     });
-  } catch {
-    /* 合成测试引擎若不在真实 ENGINE_CAPABILITIES 表内则跳过只读能力复查 */
   }
   if (snapshotsRoot === SNAPSHOTS || io.capabilityBaseline !== undefined) {
     const capGaps = buildNativeCapabilityGaps({ snapshotsRoot });
@@ -1860,6 +2131,25 @@ export function runDoctor(args, io = {}) {
   // `--promote` 自动绑定语义评估，禁止绕过 eval 直接晋级。
   if (args.evaluate === true || args.promote === true) {
     report.evaluation = buildEvaluation({ args, outDir, engine, scenarios, io, log });
+    const recordedSubagentScens = scenarios
+      .filter((item) => item.status === 'recorded' && SUBAGENT_STATS_SCENARIOS.includes(item.scenario))
+      .map((item) => item.scenario);
+    const evalDriveByScenario = new Map(
+      (report.evaluation?.scenarios ?? []).map((row) => [row.scenario, row.drive]),
+    );
+    const allRecordedSubagentEvalOk = recordedSubagentScens.every(
+      (s) => evalDriveByScenario.get(s) === 'ok',
+    );
+    if (
+      io.capabilityEvidence === undefined &&
+      report.evaluation?.capabilityEvidence?.evaluatedOnStagedExpected === true &&
+      allRecordedSubagentEvalOk
+    ) {
+      report.capabilityEvidence = report.evaluation.capabilityEvidence;
+      if (report.capabilityEvidence.hardBlocking === true && report.verdict !== 'FAILED') {
+        report.verdict = 'BLOCKING';
+      }
+    }
   }
   const writeReports = () => {
     report.coverage = coverageSummary();
@@ -2311,6 +2601,28 @@ export function formatDoctorMarkdown(report) {
       ...((ng.gaps ?? []).filter((g) => g.engine === report.engine).map((g) => `  - 缺口：\`${g.face}\`（mapped=${String(g.mappedScenario ?? 'none')}, reason=${g.reason}）`)),
     );
   }
+  if (report.sideChannelDiff?.changed) {
+    const sd = report.sideChannelDiff;
+    lines.push(
+      '',
+      '## 旁路结构差异（Side-Channel Diff）',
+      `- 新增键：${sd.addedKeys.length > 0 ? sd.addedKeys.join(', ') : '无'}`,
+      `- 移除键：${sd.removedKeys.length > 0 ? sd.removedKeys.join(', ') : '无'}`,
+    );
+  }
+  if (report.capabilityEvidence !== undefined) {
+    const ce = report.capabilityEvidence;
+    const c = ce.counts ?? {};
+    lines.push(
+      '',
+      '## 能力证据对账（subagent.stats）',
+      `- proven=${c.proven ?? 0} / unproven=${c.unproven ?? 0} / deferred=${c.deferred ?? 0} / contradiction=${ce.contradictions?.length ?? c.contradiction ?? 0} / regressions=${ce.regressions?.length ?? 0} / sideChannelErrors=${ce.sideChannelErrors?.length ?? 0} / baselineErrors=${ce.baselineErrors?.length ?? 0}`,
+      ...(ce.contradictions ?? []).map((item) => `  - [HARD] ${item.code} ${item.key}: ${item.detail}`),
+      ...(ce.regressions ?? []).map((item) => `  - [HARD] ${item.code} ${item.key}: ${item.detail}`),
+      ...(ce.sideChannelErrors ?? []).map((item) => `  - [HARD] SIDE_CHANNEL_ERROR ${item.engine ?? ''}/${item.scenario ?? ''}: ${JSON.stringify(item.error ?? item)}`),
+      ...(ce.baselineErrors ?? []).map((item) => `  - [HARD] ${item.code} ${item.key ?? ''}: ${item.detail}`),
+    );
+  }
   if (report.unsupportedCapabilityRecheck !== undefined) {
     lines.push(...formatUnsupportedCapabilityRecheckMarkdown(report.unsupportedCapabilityRecheck));
   }
@@ -2338,6 +2650,7 @@ export function formatCapabilityAuditMarkdown(audit, options = {}) {
   lines.push(
     `- 汇总：\`ENGINE_CAPABILITIES\` unsupported=${c.unsupportedFaces} / emulated=${c.emulatedFaces} · ` +
       `\`SUBAGENT_CARD_FIELDS\` unsupported=${c.unsupportedSubagentFields} · ` +
+      `\`SUBAGENT_STATS_CAPABILITIES\` unsupported=${c.unsupportedSubagentStats ?? 0} (deferred=${c.deferredSubagentStats ?? 0}) · ` +
       `\`ENGINE_PARITY\` waived=${c.waivedParityFaces} · ` +
       `\`unrecordable\` 场景=${c.unrecordableScenarios}（共 ${c.total} 项）`,
   );
@@ -2365,6 +2678,12 @@ export function formatCapabilityAuditMarkdown(audit, options = {}) {
       );
     }
   }
+  if (Array.isArray(audit.sideChannels) && audit.sideChannels.length > 0) {
+    lines.push('', '### 0b. 旁路采集信道（`sideChannels`）');
+    for (const sc of audit.sideChannels) {
+      lines.push(`- \`${sc.binding}\`（模板 \`${sc.pathTemplate}\`）：${sc.note}`);
+    }
+  }
   if (audit.unsupportedFaces.length > 0) {
     lines.push('', '### 1. `ENGINE_CAPABILITIES` — `unsupported`');
     for (const item of audit.unsupportedFaces) {
@@ -2381,6 +2700,13 @@ export function formatCapabilityAuditMarkdown(audit, options = {}) {
     lines.push('', '### 3. `SUBAGENT_CARD_FIELDS` — `unsupported`');
     for (const item of audit.unsupportedSubagentFields) {
       lines.push(`- \`${item.field}\`：${item.reason}`);
+    }
+  }
+  if (Array.isArray(audit.unsupportedSubagentStats) && audit.unsupportedSubagentStats.length > 0) {
+    lines.push('', '### 3b. `SUBAGENT_STATS_CAPABILITIES` — `unsupported` / `deferred`');
+    for (const item of audit.unsupportedSubagentStats) {
+      const causeTag = item.unsupportedCause ? ` [${item.unsupportedCause}]` : '';
+      lines.push(`- \`${item.field}\`${causeTag}：${item.reason}`);
     }
   }
   if (audit.waivedParityFaces.length > 0) {
@@ -2489,6 +2815,7 @@ function isHealthyReport(report) {
   if (report?.ok !== true) return false;
   if (report.inconclusive === true) return false;
   if (report.diffBlocking === true) return false;
+  if (report.capabilityEvidence?.hardBlocking === true) return false;
   const verdict = report.evaluation?.verdict;
   return verdict !== 'BLOCKED' && verdict !== 'ERROR';
 }
@@ -2499,6 +2826,7 @@ function isAcceptedLivePromotion(report, liveVersion) {
     report?.promotion?.written === true &&
     report?.ok === true &&
     report?.inconclusive !== true &&
+    report?.capabilityEvidence?.hardBlocking !== true &&
     report?.evaluation?.verdict !== 'BLOCKED' &&
     report?.evaluation?.verdict !== 'ERROR' &&
     (liveVersion === undefined || report?.promotion?.version === liveVersion)
@@ -2510,6 +2838,7 @@ function reportCandidateStage(report) {
   if (!report.ok) return 'RECORD_FAILED';
   if (report.inconclusive === true) return 'INCONCLUSIVE';
   if (report.diffBlocking) return 'BLOCKED_STRUCTURAL_DIFF';
+  if (report.capabilityEvidence?.hardBlocking === true) return 'BLOCKED_CAPABILITY_EVIDENCE';
   if (report.evaluation?.verdict === 'BLOCKED' || report.evaluation?.verdict === 'ERROR') {
     return 'EVAL_BLOCKED';
   }
@@ -2621,6 +2950,8 @@ function deriveNextCommand(engine, stage, liveEntry) {
       return `node scripts/engine-doctor.mjs --engine ${engine} --repeat 3`;
     case 'BLOCKED_STRUCTURAL_DIFF':
       return `node scripts/engine-doctor.mjs --engine ${engine} --promote --accept-structural-change "<审阅理由>" --write`;
+    case 'BLOCKED_CAPABILITY_EVIDENCE':
+      return `node scripts/engine-capability-evidence.mjs --check --engine ${engine}`;
     case 'EVAL_BLOCKED': {
       const replayFile =
         engine === 'pi'
@@ -2769,7 +3100,7 @@ export function getUpgradeStatus({
       if (rep.evaluation === undefined && rep.ok) {
         missingEvidence.push('最新体检尚未执行语义评估（--evaluate）');
       }
-      if (rep.promotion?.written !== true && rep.ok && !rep.diffBlocking) {
+      if (rep.promotion?.written !== true && rep.ok && !rep.diffBlocking && !rep.capabilityEvidence?.hardBlocking) {
         missingEvidence.push('最新候选尚未通过 --promote --write 晋级');
       }
     }
@@ -4150,6 +4481,7 @@ function selftest() {
         timeoutSec: 1,
         promote: true,
         write: true,
+        acceptCapabilityAudit: 'S1b-Delta 与 S1b-Reality 已核查：kimi.totalDurationMs 仍暂未接入，thinkingTier 无新事件',
       },
       {
         spawnSync: probeSpawn,
@@ -4211,6 +4543,7 @@ function selftest() {
         timeoutSec: 1,
         promote: true,
         write: true,
+        acceptCapabilityAudit: 'S1b-Delta 与 S1b-Reality 已核查：kimi.totalDurationMs 仍暂未接入，thinkingTier 无新事件',
       },
       {
         spawnSync: prebakedSpawn,
@@ -4294,6 +4627,7 @@ function selftest() {
         promote: true,
         write: true,
         acceptReview: '已逐条确认 basic-turn 仅 <text:length> 与时间戳 value-only 差异',
+        acceptCapabilityAudit: 'S1b-Delta 与 S1b-Reality 已核查：kimi.totalDurationMs 与 thinkingTier 无新增协议能力',
       },
       {
         spawnSync: probeSpawn,
@@ -4368,6 +4702,7 @@ function selftest() {
         promote: true,
         write: true,
         acceptStructuralChange: '上游 2.0.0 basic-turn 新增 in:ws:turn.step.completed 帧，已按 wire diff 逐条确认',
+        acceptCapabilityAudit: 'S1b-Delta 与 S1b-Reality 已核查：turn.step.completed 不涉未支持能力解锁，kimi.totalDurationMs 仍 deferred，thinkingTier 仍 unsupported',
       },
       {
         spawnSync: structuralSpawn,
@@ -4428,6 +4763,7 @@ function selftest() {
         write: true,
         acceptReview: '已逐条确认 basic-turn 的结构 BLOCKING 可接受（wire diff 已人工核对）',
         acceptStructuralChange: '已逐条审阅 kimi 2.0.0 basic-turn 的 in:ws:turn.step.completed wire diff',
+        acceptCapabilityAudit: 'S1b-Delta 与 S1b-Reality 已核查：turn.step.completed 无未支持能力解锁，kimi.totalDurationMs 仍 client-not-connected',
       },
       {
         spawnSync: structuralSpawn,
@@ -4512,6 +4848,7 @@ function selftest() {
         promote: true,
         write: true,
         acceptStructuralChange: '真实 promoteEvidence 字符串数组 anomalies 联调验证：basic-turn 新增 in:ws:turn.step.completed',
+        acceptCapabilityAudit: 'S1b-Delta 与 S1b-Reality 已核查：turn.step.completed 非新能力帧，kimi.totalDurationMs 仍暂未接入',
       },
       {
         spawnSync: structuralSpawn,
@@ -4538,6 +4875,7 @@ function selftest() {
         promote: true,
         write: true,
         acceptStructuralChange: '归档旧版本不兼容测试：basic-turn in:ws:turn.step.completed 已审阅',
+        acceptCapabilityAudit: 'S1b-Delta 与 S1b-Reality 已核查：turn.step.completed 不影响 kimi.totalDurationMs 与 thinkingTier 未支持结论',
       },
       {
         spawnSync: (cmd, argv) => {
@@ -5226,11 +5564,673 @@ function selftest() {
       surfacePatchReport.unsupportedCapabilityRecheck?.level === 'required',
       `patch 出现新增帧类型必须触发 required（实际 ${surfacePatchReport.unsupportedCapabilityRecheck?.level}）`,
     );
+
+    // ---- 新增 S1b-Delta / S1b-Reality 门禁联调正/反例 ----
+    // 1) --strict-auto 传 --accept-capability-audit 必拒
+    let strictWithAuditRejected = false;
+    try {
+      parseArgs([
+        '--engine', 'kimi',
+        '--promote',
+        '--strict-auto',
+        '--accept-capability-audit', 'S1b-Delta 已核查 kimi.totalDurationMs 暂未接入',
+      ]);
+    } catch (err) {
+      strictWithAuditRejected = /strict-auto.*accept-capability-audit/i.test(
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    assert(strictWithAuditRejected, '--strict-auto 禁止与 --accept-capability-audit 同用');
+
+    // 2) required 下 --strict-auto --promote --write 必阻断
+    const s1bGateRoot = join(capAuditRoot, 's1b-gate');
+    const s1bLive = join(s1bGateRoot, 'live');
+    const s1bLedger = join(s1bGateRoot, 'ledger.json');
+    const s1bCert = join(s1bGateRoot, 'cert.ts');
+    mkdirSync(join(s1bLive, 'kimi', 'basic-turn'), { recursive: true });
+    writeFileSync(join(s1bLive, 'kimi', 'basic-turn', 'wire.jsonl'), `${JSON.stringify({ channel: 'ws', direction: 'in', payload: { type: 'turn.started' } })}\n`);
+    writeFileSync(
+      join(s1bLive, 'kimi', 'basic-turn', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '2.0.0', engineVersionSource: 'probe', protocolGen: 'kimi.kap.v1', source: 'recorded', normalizer: 'kimi.kap.wire', driverType: 'adapter', modelId: 'kimi-k2', configProfile: 'p' }),
+    );
+    writeFileSync(join(s1bLive, 'kimi', 'basic-turn', 'expected.json'), '{"eventTypes":["turn.started"]}\n');
+    writeFileSync(s1bLedger, JSON.stringify({ version: 1, entries: [] }, null, 2));
+    writeFileSync(s1bCert, "export const ENGINE_CERTIFIED_VERSIONS = {\n  kimi: ['2.0.0'],\n};\nexport const ENGINE_PROBATION_VERSIONS = {};\n");
+
+    const makeS1bCandSpawn = (ver, sideSchema) => (_cmd, argv) => {
+      const dir = argv[argv.indexOf('--output') + 1];
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'wire.jsonl'), `${JSON.stringify({ channel: 'ws', direction: 'in', payload: { type: 'turn.started' } })}\n`);
+      writeFileSync(
+        join(dir, 'snapshot.json'),
+        JSON.stringify({
+          description: 'cand',
+          engineVersion: ver,
+          engineVersionSource: 'probe',
+          protocolGen: 'kimi.kap.v1',
+          source: 'recorded',
+          normalizer: 'kimi.kap.wire',
+          driverType: 'adapter',
+          modelId: 'kimi-k2',
+          configProfile: 'p',
+          recordedAt: '2026-11-28T00:00:00.000Z',
+          ...(sideSchema ? { sideChannelSchema: sideSchema } : {}),
+        }),
+      );
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const makePassEval = () => (evalArgs) => {
+      const scens = ['basic-turn'];
+      return {
+        overall: { verdict: 'PASS' },
+        verdict: 'PASS',
+        candidateMeta: {
+          engineVersions: [JSON.parse(readFileSync(join(evalArgs.from, 'kimi', 'basic-turn', 'snapshot.json'), 'utf8')).engineVersion],
+          engineVersionSources: ['probe'],
+          modelIds: ['kimi-k2'],
+          configProfiles: ['p'],
+          scenarios: scens,
+          wireSha256: candidateInputSha256('kimi', scens, evalArgs.from),
+        },
+        scenarios: [{ scenario: 'basic-turn', drive: 'ok', structural: { skipped: false, verdict: 'CLEAN' } }],
+      };
+    };
+
+    let strictS1bBlocked = false;
+    try {
+      runDoctor(
+        {
+          engine: 'kimi',
+          scenarios: ['basic-turn'],
+          out: join(s1bGateRoot, 'out-strict-req'),
+          promote: true,
+          write: true,
+          strictAuto: true,
+          timeoutSec: 1,
+        },
+        {
+          snapshotsRoot: s1bLive,
+          spawnSync: makeS1bCandSpawn('3.0.0'),
+          evaluate: makePassEval(),
+          ledgerPath: s1bLedger,
+          certificationPath: s1bCert,
+          verifyRollback: 'skip',
+          log: () => {},
+        },
+      );
+    } catch (err) {
+      strictS1bBlocked = /S1b-Delta|required/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(strictS1bBlocked, 'S1b required 下 --strict-auto --promote --write 必须阻断');
+
+    // 3) --promote --write 缺 --accept-capability-audit 必红
+    let missingAuditBlocked = false;
+    try {
+      runDoctor(
+        {
+          engine: 'kimi',
+          scenarios: ['basic-turn'],
+          out: join(s1bGateRoot, 'out-missing-audit'),
+          promote: true,
+          write: true,
+          timeoutSec: 1,
+        },
+        {
+          snapshotsRoot: s1bLive,
+          spawnSync: makeS1bCandSpawn('3.0.0'),
+          evaluate: makePassEval(),
+          ledgerPath: s1bLedger,
+          certificationPath: s1bCert,
+          verifyRollback: 'skip',
+          log: () => {},
+        },
+      );
+    } catch (err) {
+      missingAuditBlocked = /--accept-capability-audit/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(missingAuditBlocked, 'S1b required 下 --promote --write 缺 --accept-capability-audit 必须拒绝');
+
+    // 4) 空洞套话或未点名具体项 必红
+    let hollowAuditRejected = false;
+    try {
+      validateAcceptReason('capability-audit', '已核对 S1b-Delta 无任何问题', {
+        requiredItems: ['kimi.totalDurationMs'],
+      });
+    } catch {
+      hollowAuditRejected = true;
+    }
+    assert(hollowAuditRejected, '--accept-capability-audit 未点名实际 deferred/信号项时必须拒绝');
+
+    // 5) 点名具体能力项 必绿，且 capabilityAudit 写入台账独立字段、绝不污染 anomalies
+    const fakeStageOk = ({ engine: stE, scenarios: stS, stagedRoot }) => {
+      for (const s of stS) writeFileSync(join(stagedRoot, stE, s, 'expected.json'), '{"ok":true}\n');
+      return { stagedRoot, scenarios: stS.map((s) => ({ scenario: s, passed: 1 })) };
+    };
+    const goodAuditPromo = runDoctor(
+      {
+        engine: 'kimi',
+        scenarios: ['basic-turn'],
+        out: join(s1bGateRoot, 'out-good-audit'),
+        promote: true,
+        write: true,
+        acceptCapabilityAudit: 'S1b-Delta 与 S1b-Reality 已核查：kimi.totalDurationMs 与 thinkingTier 在 3.0.0 暂保持现状',
+        timeoutSec: 1,
+      },
+      {
+        snapshotsRoot: s1bLive,
+        spawnSync: makeS1bCandSpawn('3.0.0'),
+        evaluate: makePassEval(),
+        stageExpected: fakeStageOk,
+        ledgerPath: s1bLedger,
+        certificationPath: s1bCert,
+        verifyRollback: 'skip',
+        log: () => {},
+      },
+    );
+    assert(goodAuditPromo.promotion?.written === true, '合法 --accept-capability-audit 必须放行晋级');
+    const savedLedger = JSON.parse(readFileSync(s1bLedger, 'utf8'));
+    const liveRow = savedLedger.entries.find((e) => e.version === '3.0.0');
+    assert(
+      liveRow?.capabilityAudit?.reason?.includes('kimi.totalDurationMs'),
+      '台账条目必须把审阅结论记录到独立 capabilityAudit 字段',
+    );
+    assert(
+      Array.isArray(liveRow?.anomalies) && liveRow.anomalies.length === 0,
+      `capabilityAudit 绝不写入 anomalies（实际 ${JSON.stringify(liveRow?.anomalies)}）`,
+    );
+
+    // 6) sideChannelDiff 不进 unclassifiedFrames 且触发 S1b required
+    const sideReport = runDoctor(
+      {
+        engine: 'kimi',
+        scenarios: ['basic-turn'],
+        out: join(s1bGateRoot, 'out-side-diff'),
+        timeoutSec: 1,
+      },
+      {
+        snapshotsRoot: s1bLive,
+        spawnSync: makeS1bCandSpawn('3.0.1', {
+          binding: 'antigravity.subagent.brain',
+          keyPaths: ['input_tokens', 'tool_calls[].name'],
+          metrics: { stepMetricCount: 1, timestampCount: 1, toolCallCount: 1 },
+        }),
+        log: () => {},
+      },
+    );
+    assert(sideReport.sideChannelDiff?.addedKeys?.includes('antigravity.subagent.brain:tool_calls[].name'), 'sideChannelDiff 必须检出新增旁路键');
+    assert((sideReport.censusDiff?.unclassifiedFrames?.length ?? 0) === 0, 'sideChannelDiff 绝不得混入 unclassifiedFrames');
+    assert(sideReport.unsupportedCapabilityRecheck?.level === 'required', 'sideChannelDiff 新增键即使在 patch 版本也必须触发 S1b required');
+
+    // 7) P1-4: --strict-auto 禁止 --accept-review 且 evaluate.verdict === REVIEW 必须阻断
+    let strictAcceptReviewBlocked = false;
+    try {
+      parseArgs([
+        '--engine',
+        'kimi',
+        '--promote',
+        '--write',
+        '--strict-auto',
+        '--accept-review',
+        'basic-turn only value changed and accepted',
+      ]);
+    } catch (err) {
+      strictAcceptReviewBlocked = /--accept-review/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(strictAcceptReviewBlocked, '--strict-auto 必须拒绝 --accept-review');
+    const strictReviewVerdict = evaluateStrictAuto({
+      report: {
+        ok: true,
+        diffBlocking: false,
+        evaluation: { verdict: 'REVIEW' },
+      },
+      scenarios: [{ scenario: 'basic-turn', engineVersionSource: 'probe', diff: { summary: { structural: 0, moved: 0 } } }],
+    });
+    assert(
+      !strictReviewVerdict.ok && strictReviewVerdict.issues.some((i) => i.includes('REVIEW')),
+      'evaluateStrictAuto 遇到 evaluation.verdict=REVIEW 必须阻断',
+    );
+
+    // 8) P3-3: 自愿传 --accept-capability-audit 且无 S1b trigger 时，triggerLevel 不伪造为 required
+    const manualLive = join(s1bGateRoot, 'manual-live');
+    const manualLedgerPath = join(s1bGateRoot, 'manual-ledger.json');
+    const manualCertPath = join(s1bGateRoot, 'manual-cert.ts');
+    mkdirSync(join(manualLive, 'kimi', 'basic-turn'), { recursive: true });
+    writeFileSync(join(manualLive, 'kimi', 'basic-turn', 'wire.jsonl'), `${JSON.stringify({ channel: 'ws', direction: 'in', payload: { type: 'turn.started' } })}\n`);
+    writeFileSync(
+      join(manualLive, 'kimi', 'basic-turn', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '2.0.0', engineVersionSource: 'probe', protocolGen: 'kimi.kap.v1', source: 'recorded', normalizer: 'kimi.kap.wire', driverType: 'adapter', modelId: 'kimi-k2', configProfile: 'p' }),
+    );
+    writeFileSync(join(manualLive, 'kimi', 'basic-turn', 'expected.json'), '{"eventTypes":["turn.started"]}\n');
+    writeFileSync(manualLedgerPath, JSON.stringify({ version: 1, entries: [] }, null, 2));
+    writeFileSync(manualCertPath, "export const ENGINE_CERTIFIED_VERSIONS = {\n  kimi: ['2.0.0'],\n};\nexport const ENGINE_PROBATION_VERSIONS = {};\n");
+    const manualS1bPromo = runDoctor(
+      {
+        engine: 'kimi',
+        scenarios: ['basic-turn'],
+        out: join(s1bGateRoot, 'out-manual-audit'),
+        promote: true,
+        write: true,
+        acceptCapabilityAudit: 'S1b-Delta 与 S1b-Reality 人工抽查：kimi.totalDurationMs 保持 deferred',
+        timeoutSec: 1,
+      },
+      {
+        snapshotsRoot: manualLive,
+        spawnSync: makeS1bCandSpawn('2.0.1'),
+        evaluate: makePassEval(),
+        stageExpected: fakeStageOk,
+        ledgerPath: manualLedgerPath,
+        certificationPath: manualCertPath,
+        verifyRollback: 'skip',
+        log: () => {},
+      },
+    );
+    const manualLedger = JSON.parse(readFileSync(manualLedgerPath, 'utf8'));
+    const manualRow = manualLedger.entries.find((e) => e.version === '2.0.1');
+    assert(manualS1bPromo.promotion?.written === true, '自愿带 --accept-capability-audit 的 patch 晋级应成功');
+    assert(
+      manualRow?.capabilityAudit?.triggerLevel === 'none' || manualRow?.capabilityAudit?.triggerLevel === 'manual',
+      `patch 无触发时 triggerLevel 不得伪造为 required（实际 ${String(manualRow?.capabilityAudit?.triggerLevel)}）`,
+    );
+
+    // 9) sideChannelError 全链路 fail-closed 硬阻断（report.capabilityEvidence.hardBlocking + evaluateStrictAuto + promote + S1b required）
+    const scErrLive = join(s1bGateRoot, 'sc-err-live');
+    const scErrLedger = join(s1bGateRoot, 'sc-err-ledger.json');
+    const scErrCert = join(s1bGateRoot, 'sc-err-cert.ts');
+    mkdirSync(join(scErrLive, 'antigravity', 'subagent'), { recursive: true });
+    writeFileSync(join(scErrLive, 'antigravity', 'subagent', 'wire.jsonl'), `${JSON.stringify({ channel: 'proc', direction: 'in', payload: { jsonrpc: '2.0', method: 'session/update' } })}\n`);
+    writeFileSync(
+      join(scErrLive, 'antigravity', 'subagent', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.0.0', engineVersionSource: 'probe', protocolGen: 'agy.acp.v1', source: 'recorded', normalizer: 'agy.acp.wire', driverType: 'adapter', modelId: 'gemini-3', configProfile: 'p' }),
+    );
+    writeFileSync(join(scErrLive, 'antigravity', 'subagent', 'expected.json'), '{"events":[]}\n');
+    writeFileSync(scErrLedger, JSON.stringify({ version: 1, entries: [] }, null, 2));
+    writeFileSync(scErrCert, "export const ENGINE_CERTIFIED_VERSIONS = {\n  antigravity: ['1.0.0'],\n};\nexport const ENGINE_PROBATION_VERSIONS = {};\n");
+    const scErrSpawn = (_cmd, argv) => {
+      const dir = argv[argv.indexOf('--output') + 1];
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'wire.jsonl'), `${JSON.stringify({ channel: 'proc', direction: 'in', payload: { jsonrpc: '2.0', method: 'session/update' } })}\n`);
+      writeFileSync(
+        join(dir, 'snapshot.json'),
+        JSON.stringify({
+          description: 'cand',
+          engineVersion: '1.0.1',
+          engineVersionSource: 'probe',
+          protocolGen: 'agy.acp.v1',
+          source: 'recorded',
+          normalizer: 'agy.acp.wire',
+          driverType: 'adapter',
+          modelId: 'gemini-3',
+          configProfile: 'p',
+          recordedAt: '2026-11-28T00:00:00.000Z',
+          sideChannelError: { binding: 'antigravity.subagent.brain', code: 'SIDE_CHANNEL_READ_FAILED', malformedLines: 1, readErrors: 1, parsedRecords: 0 },
+        }),
+      );
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const scErrReport = runDoctor(
+      { engine: 'antigravity', scenarios: ['subagent'], out: join(s1bGateRoot, 'out-sc-err'), timeoutSec: 1 },
+      { snapshotsRoot: scErrLive, spawnSync: scErrSpawn, log: () => {} },
+    );
+    assert(
+      scErrReport.capabilityEvidence?.hardBlocking === true &&
+        scErrReport.capabilityEvidence?.sideChannelErrors?.length === 1 &&
+        scErrReport.capabilityEvidence?.baselineErrors?.some((e) => e.code === 'SIDE_CHANNEL_ERROR') &&
+        scErrReport.verdict === 'BLOCKING' &&
+        isHealthyReport(scErrReport) === false &&
+        reportCandidateStage(scErrReport) === 'BLOCKED_CAPABILITY_EVIDENCE',
+      `sideChannelError 在无 eval/promote/strict-auto 且 wire CLEAN 时必须将 report.verdict 置 BLOCKING、isHealthyReport=false、阶段=BLOCKED_CAPABILITY_EVIDENCE（实际 verdict=${scErrReport.verdict}）`,
+    );
+    const contraOnlyReport = runDoctor(
+      { engine: 'opencode', scenarios: ['basic-turn'], out: join(s1bGateRoot, 'out-contra-only'), timeoutSec: 1 },
+      {
+        snapshotsRoot: scErrLive,
+        spawnSync: makeS1bCandSpawn('1.0.1'),
+        capabilityEvidence: {
+          hardBlocking: true,
+          contradictions: [{ code: 'SOURCE_ABSENT_BUT_OBSERVED', key: 'opencode.totalDurationMs', detail: 'synthetic contradiction' }],
+          counts: { contradiction: 1 },
+        },
+        log: () => {},
+      },
+    );
+    assert(
+      contraOnlyReport.verdict === 'BLOCKING' &&
+        isHealthyReport(contraOnlyReport) === false &&
+        reportCandidateStage(contraOnlyReport) === 'BLOCKED_CAPABILITY_EVIDENCE',
+      `SOURCE_ABSENT_BUT_OBSERVED 在 CLEAN wire 下必须置 verdict=BLOCKING 且判不健康（实际 ${contraOnlyReport.verdict}）`,
+    );
+    assert(
+      isHealthyReport({ ok: true, inconclusive: false, diffBlocking: false, capabilityEvidence: { hardBlocking: false } }) === true,
+      'hardBlocking=false 且无其它阻断时 isHealthyReport 必须返回 true',
+    );
+    assert(
+      scErrReport.unsupportedCapabilityRecheck?.level === 'required',
+      'sideChannelError 必须触发 S1b required',
+    );
+    const scErrStrict = evaluateStrictAuto({ report: scErrReport, scenarios: scErrReport.scenarios });
+    assert(!scErrStrict.ok && scErrStrict.issues.some((i) => i.includes('sideChannelErrors=1')), 'evaluateStrictAuto 必须因 sideChannelErrors 阻断');
+    let scErrPromoteBlocked = false;
+    try {
+      runDoctor(
+        {
+          engine: 'antigravity',
+          scenarios: ['subagent'],
+          out: join(s1bGateRoot, 'out-sc-err-promo'),
+          promote: true,
+          write: true,
+          acceptCapabilityAudit: 'S1b-Delta 与 S1b-Reality 已核查：antigravity.subagent.brain 旁路损坏不可放行 totalDurationMs',
+          timeoutSec: 1,
+        },
+        {
+          snapshotsRoot: scErrLive,
+          spawnSync: scErrSpawn,
+          evaluate: () => ({
+            overall: { verdict: 'PASS' },
+            verdict: 'PASS',
+            candidateMeta: { engineVersions: ['1.0.1'], engineVersionSources: ['probe'], modelIds: ['gemini-3'], configProfiles: ['p'], scenarios: ['subagent'], wireSha256: '0'.repeat(64) },
+            scenarios: [{ scenario: 'subagent', drive: 'ok', structural: { skipped: false, verdict: 'CLEAN' } }],
+          }),
+          stageExpected: ({ stagedRoot }) => {
+            mkdirSync(join(stagedRoot, 'antigravity', 'subagent'), { recursive: true });
+            writeFileSync(join(stagedRoot, 'antigravity', 'subagent', 'expected.json'), '{"events":[]}\n');
+            return { stagedRoot, scenarios: [{ scenario: 'subagent', passed: 1 }] };
+          },
+          ledgerPath: scErrLedger,
+          certificationPath: scErrCert,
+          verifyRollback: 'skip',
+          log: () => {},
+        },
+      );
+    } catch (err) {
+      scErrPromoteBlocked = /SIDE_CHANNEL_ERROR|能力证据硬错误/.test(err instanceof Error ? err.message : String(err));
+    }
+    assert(scErrPromoteBlocked, '存在 sideChannelError 时 --promote --write 必须阻断且不可被 --accept-capability-audit 绕过');
+
+    // 10) P1-6: 空 baseline 快照目录在 runDoctor 对比期不抛 EVIDENCE_SCHEMA: 快照目录为空，且已声明引擎传损坏/非法能力源必抛错（不被吞掉）
+    const emptyBaseLive = join(s1bGateRoot, 'empty-base-live');
+    mkdirSync(emptyBaseLive, { recursive: true });
+    let noEmptyThrow = true;
+    try {
+      runDoctor(
+        { engine: 'antigravity', scenarios: ['subagent'], out: join(s1bGateRoot, 'out-empty-base-live'), timeoutSec: 1 },
+        { snapshotsRoot: emptyBaseLive, spawnSync: scErrSpawn, ledgerPath: scErrLedger, log: () => {} },
+      );
+    } catch (err) {
+      if (String(err).includes('快照目录为空')) noEmptyThrow = false;
+    }
+    assert(noEmptyThrow, 'runDoctor 遇到空 snapshotsRoot 不得抛出 EVIDENCE_SCHEMA: 快照目录为空');
+
+    let declaredEngineCapErrPropagated = false;
+    try {
+      runDoctor(
+        { engine: 'antigravity', scenarios: ['subagent'], out: join(s1bGateRoot, 'out-corrupt-cap'), timeoutSec: 1 },
+        {
+          snapshotsRoot: scErrLive,
+          spawnSync: makeS1bCandSpawn('1.0.1'),
+          protocolDiffAdded: ['subagentTiming'],
+          unsupportedCapabilityAuditOptions: { capabilitiesSource: 'export const ENGINE_CAPABILITIES = {};' },
+          log: () => {},
+        },
+      );
+    } catch (err) {
+      declaredEngineCapErrPropagated = /ENGINE_CAPABILITIES.*antigravity/.test(
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+    assert(declaredEngineCapErrPropagated, '已声明引擎的 assessUnsupportedCapabilityRecheck 异常必须向上抛出、不得被吞掉');
+
+    // 11) buildCapabilityAuditReasonContext 分组校验：signalTokens 补齐 fieldDiffs/contradictions/protocolDiffAdded，不与 requiredItems 混并
+    const ctx = buildCapabilityAuditReasonContext({
+      engine: 'codex',
+      censusDiff: { fieldDiffs: { 'in:proc:turn/completed': { addedFields: ['subagentTiming'] } } },
+      protocolDiffAdded: ['subagentTiming'],
+      unsupportedCapabilityRecheck: {
+        audit: { unsupportedSubagentStats: [{ field: 'totalDurationMs', unsupportedCause: 'client-not-connected' }], unsupportedFaces: [] },
+      },
+    });
+    assert(
+      ctx.requiredItems.includes('codex.totalDurationMs') &&
+        !ctx.requiredItems.includes('in:proc:turn/completed.subagentTiming') &&
+        ctx.requiredSignals.includes('subagentTiming'),
+      `buildCapabilityAuditReasonContext 分组应严格隔离，实际 ${JSON.stringify(ctx)}`,
+    );
+
+    // 12) T1 常规升级：live 含 subagent + subagent-stats，收紧 capBaselinePath 后，cand 仅录 subagent 不误报死锁
+    const t1Live = join(s1bGateRoot, 't1-live');
+    const t1TightBaseline = join(s1bGateRoot, 't1-tight-baseline.json');
+    writeFileSync(t1TightBaseline, JSON.stringify({ version: 1, unproven: [] }));
+    const kimiSubagentWire = [
+      { channel: 'ws', direction: 'in', payload: { type: 'task', kind: 'subagent', child_agent_id: 'agent-t1' } },
+      { channel: 'ws', direction: 'in', payload: { type: 'turn.ended', agent_id: 'agent-t1', turn: { turn_id: 'ct-t1', usage: { input_other: 90, output: 10 } } } },
+    ];
+    const kimiStatsWire = [
+      { channel: 'ws', direction: 'in', payload: { type: 'task', kind: 'subagent', child_agent_id: 'agent-t1-s' } },
+      { channel: 'ws', direction: 'in', payload: { type: 'item.started', agent_id: 'agent-t1-s', item: { type: 'tool_call', name: 'ReadFile' } } },
+      { channel: 'ws', direction: 'in', payload: { type: 'turn.ended', agent_id: 'agent-t1-s', turn: { turn_id: 'ct-t1-s', usage: { input_other: 80, output: 20 } } } },
+    ];
+    mkdirSync(join(t1Live, 'kimi', 'subagent'), { recursive: true });
+    writeFileSync(join(t1Live, 'kimi', 'subagent', 'wire.jsonl'), `${kimiSubagentWire.map((f) => JSON.stringify(f)).join('\n')}\n`);
+    writeFileSync(
+      join(t1Live, 'kimi', 'subagent', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.0.0', engineVersionSource: 'probe', protocolGen: 'kimi.kap.v1', source: 'recorded', normalizer: 'kimi.kap.wire', driverType: 'adapter', modelId: 'kimi-k2', configProfile: 'p' }),
+    );
+    writeFileSync(
+      join(t1Live, 'kimi', 'subagent', 'expected.json'),
+      JSON.stringify({ messages: [{ kind: 'tool_call', subagent: { stats: { totalTokens: 100 } } }] }),
+    );
+    mkdirSync(join(t1Live, 'kimi', 'subagent-stats'), { recursive: true });
+    writeFileSync(join(t1Live, 'kimi', 'subagent-stats', 'wire.jsonl'), `${kimiStatsWire.map((f) => JSON.stringify(f)).join('\n')}\n`);
+    writeFileSync(
+      join(t1Live, 'kimi', 'subagent-stats', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.0.0', engineVersionSource: 'probe', protocolGen: 'kimi.kap.v1', source: 'recorded', normalizer: 'kimi.kap.wire', driverType: 'adapter', modelId: 'kimi-k2', configProfile: 'p' }),
+    );
+    writeFileSync(
+      join(t1Live, 'kimi', 'subagent-stats', 'expected.json'),
+      JSON.stringify({ messages: [{ kind: 'tool_call', subagent: { stats: { totalTokens: 100, totalToolUseCount: 1 } } }] }),
+    );
+    const makeT1CandSpawn = (wire) => (_cmd, argv) => {
+      const dir = argv[argv.indexOf('--output') + 1];
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'wire.jsonl'), `${wire.map((f) => JSON.stringify(f)).join('\n')}\n`);
+      writeFileSync(
+        join(dir, 'snapshot.json'),
+        JSON.stringify({
+          description: 'cand',
+          engineVersion: '1.0.1',
+          engineVersionSource: 'probe',
+          protocolGen: 'kimi.kap.v1',
+          source: 'recorded',
+          normalizer: 'kimi.kap.wire',
+          driverType: 'adapter',
+          modelId: 'kimi-k2',
+          configProfile: 'p',
+          recordedAt: '2026-11-28T00:00:00.000Z',
+        }),
+      );
+      return { status: 0, stdout: '', stderr: '' };
+    };
+    const t1OkReport = runDoctor(
+      parseArgs(['--engine', 'kimi', '--scenarios', 'subagent', '--out', join(s1bGateRoot, 'out-t1-ok')]),
+      { snapshotsRoot: t1Live, spawnSync: makeT1CandSpawn(kimiSubagentWire), capBaselinePath: t1TightBaseline, log: () => {} },
+    );
+    assert(
+      t1OkReport.capabilityEvidence?.hardBlocking === false &&
+        t1OkReport.verdict !== 'BLOCKING' &&
+        (t1OkReport.capabilityEvidence?.sourceDropped?.length ?? -1) === 0 &&
+        t1OkReport.capabilityEvidence?.preservedLiveScenarios?.includes('subagent-stats'),
+      `T1 常规升级（仅录 subagent + live 留 subagent-stats）不得死锁，实际 ${JSON.stringify({ verdict: t1OkReport.verdict, cap: t1OkReport.capabilityEvidence })}`,
+    );
+
+    const t1LostTokReport = runDoctor(
+      parseArgs(['--engine', 'kimi', '--scenarios', 'subagent', '--out', join(s1bGateRoot, 'out-t1-lost')]),
+      {
+        snapshotsRoot: t1Live,
+        spawnSync: makeT1CandSpawn([{ channel: 'ws', direction: 'in', payload: { type: 'task', kind: 'subagent', child_agent_id: 'agent-t1' } }]),
+        capBaselinePath: t1TightBaseline,
+        log: () => {},
+      },
+    );
+    assert(
+      t1LostTokReport.capabilityEvidence?.hardBlocking === true &&
+        t1LostTokReport.verdict === 'BLOCKING' &&
+        t1LostTokReport.capabilityEvidence?.regressions?.some(
+          (r) => r.code === 'SOURCE_DROPPED_REGRESSION' && r.key === 'kimi.totalTokens',
+        ) &&
+        t1LostTokReport.capabilityEvidence?.sourceDropped?.some((d) => d.key === 'kimi.totalTokens'),
+      `T1 常规升级若 candidate/subagent 丢 totalTokens 即使保留 subagent-stats 仍必须硬阻断 SOURCE_DROPPED_REGRESSION，实际 ${JSON.stringify({ verdict: t1LostTokReport.verdict, cap: t1LostTokReport.capabilityEvidence })}`,
+    );
+
+    // 13) computeDoctorExitCode 在 evaluation.verdict === 'ERROR' 且 --fail-on-verdict 时必须返回 1（无 --fail-on-verdict 时返回 0）
+    const piErrLive = join(s1bGateRoot, 'pi-err-live');
+    mkdirSync(join(piErrLive, 'pi', 'basic-turn'), { recursive: true });
+    writeFileSync(join(piErrLive, 'pi', 'basic-turn', 'wire.jsonl'), `${JSON.stringify({ channel: 'rpc', direction: 'in', payload: { type: 'agent_end' } })}\n`);
+    writeFileSync(
+      join(piErrLive, 'pi', 'basic-turn', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.6.0', engineVersionSource: 'probe', protocolGen: 'pi.rpc.v1', source: 'recorded', normalizer: 'pi.rpc.wire', driverType: 'adapter', modelId: 'm1', configProfile: 'p' }),
+    );
+    writeFileSync(join(piErrLive, 'pi', 'basic-turn', 'expected.json'), '[]\n');
+    const corruptCapBaseline = join(s1bGateRoot, 'corrupt-cap-baseline.json');
+    writeFileSync(corruptCapBaseline, '{not-valid-json');
+    const fakePiVitest = join(s1bGateRoot, 'fake-pi-vitest.mjs');
+    const fakePiTest = join(s1bGateRoot, 'fake-pi.replay.test.ts');
+    writeFileSync(fakePiVitest, '// fake\n');
+    writeFileSync(fakePiTest, '// fake\n');
+    const errEvalOut = join(s1bGateRoot, 'out-eval-error-exit');
+    const errEvalReport = runDoctor(
+      parseArgs(['--engine', 'pi', '--scenarios', 'basic-turn', '--evaluate', '--stage-expected-diff', '--fail-on-verdict', '--out', errEvalOut]),
+      {
+        snapshotsRoot: piErrLive,
+        capBaselinePath: corruptCapBaseline,
+        vitestEntry: fakePiVitest,
+        testFiles: { pi: fakePiTest },
+        spawnSync: (_cmd, argv) => {
+          const dir = argv[argv.indexOf('--output') + 1];
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(join(dir, 'wire.jsonl'), `${JSON.stringify({ channel: 'rpc', direction: 'in', payload: { type: 'agent_end' } })}\n`);
+          writeFileSync(
+            join(dir, 'snapshot.json'),
+            JSON.stringify({
+              description: 'cand',
+              engineVersion: '1.6.1',
+              engineVersionSource: 'probe',
+              protocolGen: 'pi.rpc.v1',
+              source: 'recorded',
+              normalizer: 'pi.rpc.wire',
+              driverType: 'adapter',
+              modelId: 'm1',
+              configProfile: 'p',
+              recordedAt: '2026-11-28T00:00:00.000Z',
+            }),
+          );
+          return { status: 0, stdout: '', stderr: '' };
+        },
+        evalSpawnSync: (_cmd, argv, opts) => {
+          const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+          if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+          if (opts?.env?.CS_SNAPSHOT_STAGE === '1') {
+            writeFileSync(join(opts.env.CS_SNAPSHOT_STAGE_ROOT, 'pi', 'basic-turn', 'expected.json'), '[]\n');
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+        log: () => {},
+      },
+    );
+    assert(
+      errEvalReport.ok === true &&
+        errEvalReport.evaluation?.verdict === 'ERROR' &&
+        /EVIDENCE_SCHEMA/.test(errEvalReport.evaluation?.error ?? ''),
+      `损坏 capBaselinePath 下 --evaluate --stage-expected-diff 应使 evaluation.verdict=ERROR，实际 ${JSON.stringify(errEvalReport.evaluation)}`,
+    );
+    assert(
+      computeDoctorExitCode(errEvalReport, { failOnVerdict: true }) === 1 &&
+        computeDoctorExitCode(errEvalReport, { failOnVerdict: false }) === 0,
+      'computeDoctorExitCode 在 evaluation.verdict=ERROR 时：--fail-on-verdict 必返回 1，否则返回 0',
+    );
+
+    // 14) post-staging evaluation.capabilityEvidence 同步至 report.capabilityEvidence 并渲染 baselineErrors，且 getUpgradeStatus 不误报未晋级
+    const syncLive = join(s1bGateRoot, 'sync-live');
+    mkdirSync(join(syncLive, 'kimi', 'subagent'), { recursive: true });
+    writeFileSync(join(syncLive, 'kimi', 'subagent', 'wire.jsonl'), `${kimiSubagentWire.map((f) => JSON.stringify(f)).join('\n')}\n`);
+    writeFileSync(
+      join(syncLive, 'kimi', 'subagent', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.0.0', engineVersionSource: 'probe', protocolGen: 'kimi.kap.v1', source: 'recorded', normalizer: 'kimi.kap.wire', driverType: 'adapter', modelId: 'kimi-k2', configProfile: 'p' }),
+    );
+    writeFileSync(
+      join(syncLive, 'kimi', 'subagent', 'expected.json'),
+      JSON.stringify({ messages: [{ kind: 'tool_call', subagent: { stats: { totalTokens: 100 } } }] }),
+    );
+    const syncOut = join(s1bGateRoot, 'out-post-stage-sync');
+    const syncReport = runDoctor(
+      parseArgs(['--engine', 'kimi', '--scenarios', 'subagent', '--evaluate', '--stage-expected-diff', '--out', syncOut]),
+      {
+        snapshotsRoot: syncLive,
+        spawnSync: makeT1CandSpawn(kimiSubagentWire),
+        capBaselinePath: t1TightBaseline,
+        vitestEntry: fakePiVitest,
+        testFiles: { kimi: fakePiTest },
+        evalSpawnSync: (_cmd, argv, opts) => {
+          const outArg = argv.find((a) => a.startsWith('--outputFile='))?.slice('--outputFile='.length);
+          if (outArg) writeFileSync(outArg, JSON.stringify({ numPassedTests: 1, numFailedTests: 0 }));
+          if (opts?.env?.CS_SNAPSHOT_STAGE === '1') {
+            // 故意不写入 stats，制造 post-staging NATIVE_MAPPING_REGRESSION + UNPROVEN_REGRESSION
+            writeFileSync(
+              join(opts.env.CS_SNAPSHOT_STAGE_ROOT, 'kimi', 'subagent', 'expected.json'),
+              JSON.stringify({ messages: [{ kind: 'tool_call', subagent: {} }] }),
+            );
+          }
+          return { status: 0, stdout: '', stderr: '' };
+        },
+        log: () => {},
+      },
+    );
+    assert(
+      syncReport.evaluation?.verdict === 'BLOCKED' &&
+        syncReport.capabilityEvidence?.evaluatedOnStagedExpected === true &&
+        syncReport.capabilityEvidence?.hardBlocking === true &&
+        syncReport.verdict === 'BLOCKING',
+      `post-staging 阻断必须同步到 report.capabilityEvidence 与 report.verdict=BLOCKING，实际 ${JSON.stringify({ evalV: syncReport.evaluation?.verdict, verdict: syncReport.verdict, capEv: syncReport.capabilityEvidence })}`,
+    );
+    const syncMd = readFileSync(join(syncOut, 'report.md'), 'utf8');
+    assert(
+      /\[HARD\] NATIVE_MAPPING_REGRESSION/.test(syncMd) &&
+        /\[HARD\] UNPROVEN_REGRESSION/.test(syncMd) &&
+        /baselineErrors=2/.test(syncMd),
+      `report.md 必须渲染 regressions 与 baselineErrors [HARD] 明细，实际：\n${syncMd}`,
+    );
+    const stDoctors = join(s1bGateRoot, 'status-doctors');
+    const stCandDir = join(stDoctors, 'kimi-sync');
+    mkdirSync(stCandDir, { recursive: true });
+    writeFileSync(join(stCandDir, 'report.json'), JSON.stringify(syncReport, null, 2));
+    const stRes = getUpgradeStatus({
+      engine: 'kimi',
+      doctorDirRoot: stDoctors,
+      ledgerPath: join(s1bGateRoot, 'status-ledger.json'),
+      certificationPath: s1bCert,
+    });
+    assert(
+      stRes.engines[0]?.stage === 'BLOCKED_CAPABILITY_EVIDENCE' &&
+        !stRes.engines[0]?.missingEvidence?.includes('最新候选尚未通过 --promote --write 晋级'),
+      `capabilityEvidence.hardBlocking=true 时 getUpgradeStatus 不得提示「尚未通过 --promote --write 晋级」，实际 ${JSON.stringify(stRes.engines[0])}`,
+    );
   } finally {
     rmSync(capAuditRoot, { recursive: true, force: true });
   }
 
   console.log('engine-doctor selftest：全部通过');
+}
+
+/** 计算 `engine-doctor` CLI 进程退出码（纯函数，供 `main` 与单测共用）。 */
+export function computeDoctorExitCode(report, args = {}) {
+  const failed = !report?.ok;
+  const blocked =
+    (Boolean(args?.failOnVerdict) &&
+      (Boolean(report?.diffBlocking) ||
+        report?.inconclusive === true ||
+        report?.capabilityEvidence?.hardBlocking === true ||
+        report?.evaluation?.verdict === 'BLOCKED' ||
+        report?.evaluation?.verdict === 'ERROR')) ||
+    report?.strictAuto?.ok === false;
+  return failed || blocked ? 1 : 0;
 }
 
 function main() {
@@ -5312,7 +6312,7 @@ function main() {
       `用法：node scripts/engine-doctor.mjs --engine ${DOCTOR_ENGINES.join('|')}（T2：${DOCTOR_T2_ENGINES.join('|')}） [--candidate <bin目录> | --from <已录制目录>] ` +
         `[--scenarios ${DOCTOR_SCENARIOS.join(',')}] [--out <dir>] [--engine-version <v>] ` +
         `[--timeout 600] [--repeat 1-${MAX_REPEAT}] [--retry 0-${MAX_RETRY}] [--evaluate] [--stage-expected-diff] [--strict-auto] [--promote [--write]] ` +
-        `[--formal-scenarios <a,b>] [--accept-structural-change <理由>] [--accept-review <理由>] [--json] [--fail-on-verdict]\n` +
+        `[--formal-scenarios <a,b>] [--accept-structural-change <理由>] [--accept-review <理由>] [--accept-capability-audit <理由>] [--json] [--fail-on-verdict]\n` +
         `      node scripts/engine-doctor.mjs --status [--engine <engine>] [--out <dir>] [--json]\n` +
         `      node scripts/engine-doctor.mjs --capability-audit --engine <engine> [--json]\n` +
         `      node scripts/engine-doctor.mjs --selftest\n` +
@@ -5334,7 +6334,9 @@ function main() {
         `                候选 wire 相对基线有结构变化时，显式确认「已逐条审阅且可接受」（必须点名受影响场景/帧或字段）；\n` +
         `                理由写进认证台账 anomalies。不带它则 --promote --write 直接拒绝。\n` +
         `  --accept-review <理由>\n` +
-        `                语义评估为 REVIEW 时，显式写明具体审阅依据（点名场景/帧或字段）后才允许 --promote --write。`,
+        `                语义评估为 REVIEW 时，显式写明具体审阅依据（点名场景/帧或字段）后才允许 --promote --write。\n` +
+        `  --accept-capability-audit <理由>\n` +
+        `                S1b 能力复查为 required 时，显式写明 S1b-Delta/S1b-Reality 核查结论并点名受影响能力项或子键。`,
     );
     process.exit(args.help ? 0 : 2);
   }
@@ -5349,12 +6351,7 @@ function main() {
     process.exit(2);
   }
   console.log(args.json ? JSON.stringify(report, null, 2) : formatDoctorMarkdown(report));
-  const failed = !report.ok;
-  const blocked =
-    (args.failOnVerdict &&
-      (report.diffBlocking || report.inconclusive === true || report.evaluation?.verdict === 'BLOCKED')) ||
-    report.strictAuto?.ok === false;
-  process.exit(failed || blocked ? 1 : 0);
+  process.exit(computeDoctorExitCode(report, args));
 }
 
 if (process.argv[1] !== undefined && resolve(process.argv[1]) === resolve(new URL(import.meta.url).pathname)) {

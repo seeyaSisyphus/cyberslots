@@ -9,6 +9,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -47,7 +48,13 @@ import {
   errorDigest,
   runScenario,
 } from './observer.mjs';
-import { runPreflightProbe } from './engines.mjs';
+import {
+  extractSanitizedSideChannelSchema,
+  findAntigravityChildTranscriptFile,
+  readAntigravitySideChannelSchema,
+  runPreflightProbe,
+} from './engines.mjs';
+import { scanText } from '../engine-fixture-privacy-guard.mjs';
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -338,6 +345,32 @@ export async function runSelftest(options = {}) {
       assert(
         String(ocDeepName.payload.data.args.name).startsWith('<text:length='),
         'session.tool.* 深层 data.args.name 不得豁免脱敏',
+      );
+      const dshToolCall = sanitizeForWire(
+        { type: 'tool/call', seq: 2, data: { callId: 'c1', name: 'subagent', arguments: 'secret arg text' } },
+        { pathTokens },
+      );
+      assert(dshToolCall.data.name === 'subagent', 'dsh tool/call 的直接 data.name 应保真');
+      const dshNaturalName = sanitizeForWire(
+        { type: 'tool/call', seq: 3, data: { callId: 'c2', name: 'my custom tool name' } },
+        { pathTokens },
+      );
+      assert(
+        String(dshNaturalName.data.name).startsWith('<text:length='),
+        'dsh tool/call 含空白自然语言 name 必须继续脱敏',
+      );
+      const dshBlockCall = sanitizeForWire(
+        { type: 'tool-call', name: 'read_file', id: 'tc1' },
+        { pathTokens },
+      );
+      assert(dshBlockCall.name === 'read_file', 'tool-call 块的合法结构 token name 应保真');
+      const dshBlockNatural = sanitizeForWire(
+        { type: 'tool-call', name: 'read secret notes', id: 'tc2' },
+        { pathTokens },
+      );
+      assert(
+        String(dshBlockNatural.name).startsWith('<text:length='),
+        'tool-call 块含空白自然语言 name 必须继续脱敏',
       );
       const slugTokenized = sanitizeForWire(
         { memoryPath: `${homedir()}/.claude/projects/-home-testuser-proj-x/memory/` },
@@ -2023,6 +2056,246 @@ export async function runSelftest(options = {}) {
         threwTwoCards = true;
       }
       assert(threwTwoCards, 'omp 回退 select 弹出第 2 张提问卡时必须报错');
+    });
+
+    await check('subagent-stats 观察器与脱敏 sideChannelSchema 零隐私校验', async () => {
+      const schema = extractSanitizedSideChannelSchema('antigravity.subagent.brain', [
+        {
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-28T00:00:00.000Z',
+          input_tokens: 300,
+          output_tokens: 45,
+          tool_calls: [
+            { name: 'read_file', args: { Path: '/home/alice/repo/secret.ts' } },
+            { name: 'bash', status: 'completed', duration_ms: 120, input: { secretFlag: true } },
+          ],
+          answers: { 'secret question': 'yes' },
+          metadata: { rawToken: 'secret' },
+          content: 'SENSITIVE BODY TEXT',
+        },
+      ]);
+      assert(schema.binding === 'antigravity.subagent.brain', 'sideChannelSchema binding 应匹配');
+      assert(schema.metrics.stepMetricCount === 1, 'stepMetricCount 应为 1');
+      assert(schema.metrics.timestampCount === 1, 'timestampCount 应为 1');
+      assert(schema.metrics.toolCallCount === 2, 'toolCallCount 应为 2');
+      assert(schema.keyPaths.includes('tool_calls[].name'), '应保留脱敏路径 tool_calls[].name');
+      assert(schema.keyPaths.includes('tool_calls[].status'), '应遍历后续数组元素提取 tool_calls[].status');
+      const forbiddenSegs = new Set(['args', 'input', 'arguments', 'answers', 'metadata', 'env', 'headers', 'rawInput', 'rawOutput']);
+      assert(
+        !schema.keyPaths.some((p) => p.split(/[.[\]]+/).some((seg) => forbiddenSegs.has(seg))),
+        `sideChannelSchema 禁止记录 args/input/answers/metadata 键路径：${JSON.stringify(schema.keyPaths)}`,
+      );
+      const serialized = JSON.stringify(schema);
+      mustNotContain(serialized, '/home/alice', 'sideChannelSchema');
+      mustNotContain(serialized, 'SENSITIVE BODY', 'sideChannelSchema');
+      const privacyHits = scanText(serialized);
+      assert(privacyHits.length === 0, `sideChannelSchema 不得触发隐私守卫：${JSON.stringify(privacyHits)}`);
+
+      const statsReport = {
+        scenario: 'subagent-stats',
+        ended: 1,
+        endTurn: 1,
+        errors: 0,
+        answerErrors: [],
+        backgroundDrainTimedOut: false,
+        subagentCards: [{ toolCallId: 'tc-1', status: 'completed', statsKeys: ['totalTokens', 'totalToolUseCount'] }],
+      };
+      assertScenarioOutcome('subagent-stats', statsReport, tempRoot, 'kimi');
+      let threwTimeout = false;
+      try {
+        assertScenarioOutcome('subagent-stats', { ...statsReport, backgroundDrainTimedOut: true }, tempRoot, 'kimi');
+      } catch {
+        threwTimeout = true;
+      }
+      assert(threwTimeout, 'subagent-stats 超时标记为 true 必须拒绝');
+
+      // P1-2: waitForBackgroundSettled 须同时看 background.status.alive 与在途 subagent 卡
+      const bgObs = createScenarioObserver('subagent-stats', 'kimi');
+      bgObs.beginPrompt();
+      bgObs.emit({ type: 'background.status', alive: 1, pending: 0 });
+      const timedOutAlive = await bgObs.waitForBackgroundSettled(30);
+      assert(timedOutAlive === false, 'background.status alive=1 时 waitForBackgroundSettled 不得提前返回');
+      bgObs.emit({ type: 'background.status', alive: 0, pending: 0 });
+      bgObs.emit({ type: 'tool.upsert', toolCallId: 'sub-1', toolKind: 'task', status: 'in_progress', content: { subagent: {} } });
+      const timedOutCard = await bgObs.waitForBackgroundSettled(30);
+      assert(timedOutCard === false, '子代理卡仍为 in_progress 时 waitForBackgroundSettled 不得提前返回');
+      bgObs.emit({ type: 'tool.upsert', toolCallId: 'sub-1', toolKind: 'task', status: 'completed', content: { subagent: { stats: { totalTokens: 10 } } } });
+      const settledAll = await bgObs.waitForBackgroundSettled(500);
+      assert(settledAll === true, 'alive=0 且子代理卡 completed 后 waitForBackgroundSettled 应返回 true');
+
+      // alive=0 但 pending>0 仍阻塞 waitForBackgroundSettled；以及真实异步 setTimeout 唤醒等待链路
+      bgObs.emit({ type: 'background.status', alive: 0, pending: 1 });
+      const timedOutPending = await bgObs.waitForBackgroundSettled(30);
+      assert(timedOutPending === false, 'background.status alive=0 但 pending=1 时 waitForBackgroundSettled 不得提前返回');
+      const asyncObs = createScenarioObserver('subagent-stats', 'kimi');
+      asyncObs.beginPrompt();
+      asyncObs.emit({ type: 'background.status', alive: 0, pending: 1 });
+      const waitPromise = asyncObs.waitForBackgroundSettled(500);
+      setTimeout(() => {
+        asyncObs.emit({ type: 'background.status', alive: 0, pending: 0 });
+      }, 20);
+      const wokeAsync = await waitPromise;
+      assert(wokeAsync === true, '异步 pending=1 -> 0 后 waitForBackgroundSettled 必须被真实唤醒并返回 true');
+
+      // Antigravity 旁路：1) 软链父目录逃逸被拒
+      const agyRoot = join(tempRoot, 'agy-sec');
+      const agyDefaultHome = join(agyRoot, 'default-home');
+      const agyOutsideDir = join(agyRoot, 'outside-secret');
+      mkdirSync(join(agyDefaultHome, '.gemini', 'antigravity-cli', 'brain'), { recursive: true });
+      mkdirSync(join(agyOutsideDir, '.system_generated', 'logs'), { recursive: true });
+      const escapedChildId = 'aaaaaaaa-1111-2222-3333-444444444444';
+      const outsideTranscript = join(agyOutsideDir, '.system_generated', 'logs', 'transcript.jsonl');
+      writeFileSync(outsideTranscript, `${JSON.stringify({ step_index: 1, input_tokens: 999 })}\n`);
+      const symlinkChildDir = join(agyDefaultHome, '.gemini', 'antigravity-cli', 'brain', escapedChildId);
+      symlinkSync(agyOutsideDir, symlinkChildDir);
+      assert(
+        findAntigravityChildTranscriptFile(escapedChildId, 1, { tempHome: agyDefaultHome, electronHome: agyDefaultHome }) === undefined,
+        'Antigravity 父目录软链逃逸必须被 realpathSync+isWithinDir 拒绝',
+      );
+      const escapeObs = createScenarioObserver('subagent-stats', 'antigravity');
+      escapeObs.emit({
+        type: 'tool.upsert',
+        toolCallId: 'sub-escape',
+        toolKind: 'task',
+        status: 'completed',
+        content: { subagent: { sessionFile: join(symlinkChildDir, '.system_generated', 'logs', 'transcript.jsonl') } },
+      });
+      assert(
+        escapeObs.getSubagentSessionFiles().length === 1,
+        `单数 sessionFile 必须被 observer 采集，实际 ${escapeObs.getSubagentSessionFiles().length}`,
+      );
+      assert(
+        readAntigravitySideChannelSchema(escapeObs, 1, { tempHome: agyDefaultHome, electronHome: agyDefaultHome }) === undefined,
+        'Antigravity sessionFile 软链逃逸必须被拦截',
+      );
+
+      // Antigravity 旁路：2) accountSlot=2 优先于 ~/.gemini/antigravity-cli
+      const agySlotTemp = join(agyRoot, 'slot-temp');
+      const agyFallbackHome = join(agyRoot, 'fallback-home');
+      const slotChildId = 'bbbbbbbb-1111-2222-3333-444444444444';
+      const fallbackLogs = join(agyFallbackHome, '.gemini', 'antigravity-cli', 'brain', slotChildId, '.system_generated', 'logs');
+      const slot2Logs = join(agySlotTemp, 'electron-user-data', 'antigravity', 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'brain', slotChildId, '.system_generated', 'logs');
+      mkdirSync(fallbackLogs, { recursive: true });
+      mkdirSync(slot2Logs, { recursive: true });
+      writeFileSync(join(fallbackLogs, 'transcript.jsonl'), `${JSON.stringify({ step_index: 1, input_tokens: 1 })}\n`);
+      writeFileSync(
+        join(slot2Logs, 'transcript.jsonl'),
+        `${JSON.stringify({ step_index: 1, model_usage: { total_tokens: 20 } })}\n${JSON.stringify({ step_index: 2, output_tokens: 30 })}\n`,
+      );
+      const slotObs = createScenarioObserver('subagent-stats', 'antigravity');
+      slotObs.emit({ type: 'tool.upsert', toolCallId: 'sub-slot', toolKind: 'task', status: 'completed', content: { subagent: { transcriptIds: [slotChildId] } } });
+      const slotSide = readAntigravitySideChannelSchema(slotObs, 2, { tempRoot: agySlotTemp, tempHome: agyFallbackHome, electronHome: agyFallbackHome });
+      assert(
+        slotSide?.sideChannelSchema?.recordCount === 2 && slotSide.sideChannelSchema.keyPaths.includes('model_usage.total_tokens'),
+        `slot=2 必须优先于默认 ~/.gemini/antigravity-cli，实际 ${JSON.stringify(slotSide)}`,
+      );
+
+      // Antigravity 旁路：3) 单数 sessionFile 双别名与 childIds 同 child 不重复读 transcript.jsonl + transcript_full.jsonl
+      const dedupChildId = 'cccccccc-1111-2222-3333-444444444444';
+      const dedupLogs = join(agySlotTemp, 'electron-user-data', 'antigravity', 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'brain', dedupChildId, '.system_generated', 'logs');
+      mkdirSync(dedupLogs, { recursive: true });
+      writeFileSync(join(dedupLogs, 'transcript.jsonl'), `${JSON.stringify({ step_index: 1, input_tokens: 10 })}\n`);
+      writeFileSync(
+        join(dedupLogs, 'transcript_full.jsonl'),
+        `${JSON.stringify({ step_index: 1, input_tokens: 10 })}\n${JSON.stringify({ step_index: 2, output_tokens: 5 })}\n`,
+      );
+      const dedupObs = createScenarioObserver('subagent-stats', 'antigravity');
+      dedupObs.emit({
+        type: 'tool.upsert',
+        toolCallId: 'sub-dedup-1',
+        toolKind: 'task',
+        status: 'completed',
+        content: { subagent: { sessionFile: join(dedupLogs, 'transcript.jsonl') } },
+      });
+      dedupObs.emit({
+        type: 'tool.upsert',
+        toolCallId: 'sub-dedup-2',
+        toolKind: 'task',
+        status: 'completed',
+        content: {
+          subagent: {
+            transcriptIds: [dedupChildId],
+            sessionFile: join(dedupLogs, 'transcript_full.jsonl'),
+          },
+        },
+      });
+      assert(
+        dedupObs.getSubagentSessionFiles().length === 2 && dedupObs.getSubagentChildIds().length === 1,
+        `双别名去重前置采样应为 2 files / 1 child，实际 ${dedupObs.getSubagentSessionFiles().length} / ${dedupObs.getSubagentChildIds().length}`,
+      );
+      const dedupSide = readAntigravitySideChannelSchema(dedupObs, 2, { tempRoot: agySlotTemp, tempHome: agyFallbackHome, electronHome: agyFallbackHome });
+      assert(
+        dedupSide?.sideChannelSchema?.recordCount === 2,
+        `同一 child 的 sessionFile 与 childIds 不得重复读导致计数翻倍，实际 ${dedupSide?.sideChannelSchema?.recordCount}`,
+      );
+
+      // Antigravity 旁路：3b) coveredChildIds 拦二次补读：sessionFile 仅传 1 条的 transcript.jsonl，同目录另有 2 条的 transcript_full.jsonl
+      const coveredChildId = 'FEDCBA22-3333-4444-5555-666666666666';
+      const coveredLogs = join(agySlotTemp, 'electron-user-data', 'antigravity', 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'brain', coveredChildId, '.system_generated', 'logs');
+      mkdirSync(coveredLogs, { recursive: true });
+      writeFileSync(join(coveredLogs, 'transcript.jsonl'), `${JSON.stringify({ step_index: 1, input_tokens: 10 })}\n`);
+      writeFileSync(
+        join(coveredLogs, 'transcript_full.jsonl'),
+        `${JSON.stringify({ step_index: 1, input_tokens: 10 })}\n${JSON.stringify({ step_index: 2, output_tokens: 5 })}\n`,
+      );
+      const coveredObs = createScenarioObserver('subagent-stats', 'antigravity');
+      coveredObs.emit({
+        type: 'tool.upsert',
+        toolCallId: 'sub-covered',
+        toolKind: 'task',
+        status: 'completed',
+        content: {
+          subagent: {
+            transcriptIds: [coveredChildId],
+            sessionFile: join(coveredLogs, 'transcript.jsonl'),
+          },
+        },
+      });
+      assert(
+        coveredObs.getSubagentSessionFiles().length === 1 && coveredObs.getSubagentChildIds().length === 1,
+        `coveredChildIds 前置采样应为 1 file / 1 child，实际 ${coveredObs.getSubagentSessionFiles().length} / ${coveredObs.getSubagentChildIds().length}`,
+      );
+      const coveredSide = readAntigravitySideChannelSchema(coveredObs, 2, { tempRoot: agySlotTemp, tempHome: agyFallbackHome, electronHome: agyFallbackHome });
+      assert(
+        coveredSide?.sideChannelSchema?.recordCount === 1,
+        `coveredChildIds 必须拦截 childIds 回退重读 transcript_full.jsonl（期望 1，实际 ${coveredSide?.sideChannelSchema?.recordCount}）`,
+      );
+
+      // Antigravity 旁路：4) 白名单协议容器控制：tool_calls[].parameters 与 files 动态键绝不进入 keyPaths
+      const whitelistSchema = extractSanitizedSideChannelSchema('antigravity.subagent.brain', [
+        {
+          step_index: 1,
+          input_tokens: 50,
+          tool_calls: [{ name: 'read_file', parameters: { SecretPath: '/tmp/a', Flag: true } }],
+          files: { '/Users/alice/secret.ts': { lines: 10 } },
+          variables: { SECRET_API_KEY: 'x' },
+        },
+      ]);
+      assert(
+        whitelistSchema.keyPaths.includes('tool_calls[].name') &&
+          !whitelistSchema.keyPaths.some((p) => p.includes('SecretPath') || p.includes('secret.ts') || p.includes('SECRET_API_KEY') || p.includes('tool_calls[].parameters')),
+        `tool_calls[].parameters 与 files/variables 动态键绝不得进入 keyPaths：${JSON.stringify(whitelistSchema.keyPaths)}`,
+      );
+
+      // P1-7: DSH tool-call / tool/call 非法工具名不得绕过脱敏
+      const dshSafe = sanitizeForWire({
+        type: 'tool/call',
+        data: { name: 'read_file', path: '/tmp/a', extra: 'secret' },
+      });
+      assert(dshSafe.data.name === 'read_file', 'DSH 白名单工具名应保留');
+      const dshMcp = sanitizeForWire({ type: 'tool-call', name: 'mcp_github_get_issue' });
+      assert(dshMcp.name === 'mcp_github_get_issue', 'DSH mcp_ 工具名应保留');
+      const dshSpoof1 = sanitizeForWire({ type: 'tool-call', name: 'read-secret-notes' });
+      assert(
+        String(dshSpoof1.name).startsWith('<text:length='),
+        `DSH 伪造 tool-call name 必须脱敏，实际 ${JSON.stringify(dshSpoof1)}`,
+      );
+      const dshSpoof2 = sanitizeForWire({ type: 'tool/call', data: { name: 'exfiltrate-user-secrets' } });
+      assert(
+        String(dshSpoof2.data.name).startsWith('<text:length='),
+        `DSH 伪造 tool/call data.name 必须脱敏，实际 ${JSON.stringify(dshSpoof2)}`,
+      );
     });
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });

@@ -33,9 +33,9 @@ npm run engine:doctor -- --status --engine <id>
 
 | 任务级别 | 能力与职责边界 | 允许改动范围 | 硬禁区（越界立即停手转交） |
 | --- | --- | --- | --- |
-| **Class-A**（只读侦察 / 机械录制与门禁执行） | 状态探查、`protocol:diff`、`--capability-audit`（大版本未支持/降级能力盘点）、Pre-flight、候选录包、`--strict-auto` 评估、无结构变更的观察期晋级、既定单测/门禁运行与证据汇总 | 仅命令行运行与 `.dev/engine-doctor/**` 报告产出（零源码与快照改动） | **禁改** `src/**`、`mobile/**`、`scripts/engine-*.mjs`、`test/snapshot/*.replay.test.ts`；禁传 `--accept-structural-change` / `--accept-review` / `--graduate` / `--engine-version`；遇到任何 `diffBlocking` / `unclassifiedFrames` / `modelMismatch` / `SEMANTIC_CHANGED` / `NO_BASELINE` 必须原地停手 |
+| **Class-A**（只读侦察 / 机械录制与门禁执行） | 状态探查、`protocol:diff`、`--capability-audit` 与 `engine-capability-evidence --check`（S1b-Delta / S1b-Reality 离线盘点）、Pre-flight、候选录包、`--strict-auto` 评估、无结构变更且非 `S1b required` 的观察期晋级、既定单测/门禁运行与证据汇总 | 仅命令行运行与 `.dev/engine-doctor/**` 报告产出（零源码与快照改动） | **禁改** `src/**`、`mobile/**`、`scripts/engine-*.mjs`、`test/snapshot/*.replay.test.ts`；禁传 `--accept-structural-change` / `--accept-review` / `--accept-capability-audit` / `--graduate` / `--engine-version`；遇到任何 `diffBlocking` / `unclassifiedFrames` / `modelMismatch` / `SEMANTIC_CHANGED` / `NO_BASELINE` / `S1b required` / `contradiction` / `NATIVE_MAPPING_REGRESSION` 必须原地停手转交 |
 | **Class-B**（单引擎局部适配与断言修复） | Wire 差异归因、目标引擎 `dialect` / 解码器 / `versionOverrides` 修复、未支持能力解锁的最小协议探针、回放不变量测试调整、`--from` 零重录复验与事故回放定位 | 目标引擎 `dialect`、`*WireDecoder.ts`、`<id>.plugin.ts` 的 `protocolProfile.versionOverrides` 及对应单引擎测试 | **禁改**共享 K1–K8 内核、`@shared/steerPolicy`、`@shared/interactionPolicy`、UI 组件、跨端协议与测试基础库；禁止弱化或删除回放不变量来凑绿；遇跨层改造、新原生能力接入或 `SEMANTIC_CHANGED` 用户后果需裁决时升级 `Class-C` |
-| **Class-C**（跨层架构、语义终审与正式签字） | 跨层/传输/认证升级定级与已解锁能力接入（转 `engine-onboard`）、`SEMANTIC_CHANGED` 用户可见外观裁决、`--accept-structural-change` / `--accept-review` 签字、`--graduate` 转正、事故夹具固化与应用侧升级闸门调整 | 全仓（遵循常规任务边界与共享件准则） | 不做无差别的首次录包与常规跑测，应直接消费下级留存的 `--from <recordedDir>` 与 `report.md` 零重录终审 |
+| **Class-C**（跨层架构、语义终审与正式签字） | 跨层/传输/认证升级定级与已解锁能力接入（转 `engine-onboard`）、`SEMANTIC_CHANGED` 用户可见外观裁决、`--accept-structural-change` / `--accept-review` / `--accept-capability-audit` 签字、`--graduate` 转正、新增 `native` 子键时跑 `--require-proven subagent.stats`、UI 升格前全引擎横向实证对账 | 全仓（遵循常规任务边界与共享件准则） | 不做无差别的首次录包与常规跑测，应直接消费下级留存的 `--from <recordedDir>` 与 `report.md` 零重录终审 |
 
 - **严控自动化（`Class-A`）与跨档零重录移交**：
   ```bash
@@ -56,16 +56,16 @@ npm run engine:doctor -- --status --engine <id>
    ```bash
    npm run engine:protocol:diff -- --engine <id> --from <old> --to <new>
    ```
-2. **`S1b` 未支持/降级能力复查（`[Class-A]` 盘点 → `[Class-B]` 探针 → `[Class-C]` 裁决）**：
-   - **触发口径**：① **必须复查（`required`）**：主版本跃迁（`major` 变化）、`0.x` 次版本跃迁，或 `protocol:diff` / 候选录制 `censusDiff` 出现新增协议面（新增帧类型、`unclassifiedFrames`、新增 `capabilities`/`tools`/`commands` 等协议能力位）；② **按需提示（`recommended`）**：普通 `minor` 版本跃迁（`report.md` 自动提醒，可按上游变更决定是否展开）。
-   - **一键拉取四张真源清单与上游核查来源**（`ENGINE_CAPABILITIES` 的 `unsupported`/`emulated`、`SUBAGENT_CARD_FIELDS` 缺席字段、`ENGINE_PARITY` 的 `waived` 项、`engine-scenario-gaps.json` 的 `unrecordable` 场景；体检报告在触发时也会自动嵌入同一清单）：
+2. **`S1b` 未支持/降级能力复查（`S1b-Delta` + `S1b-Reality`：`[Class-A]` 盘点 → `[Class-B]` 探针 → `[Class-C]` 裁决）**：
+   - **触发口径**：① **必须复查（`required`）**：主版本跃迁（`major` 变化）、`0.x` 次版本跃迁，或 `protocol:diff` / `censusDiff` / `sideChannelDiff` / 能力证据出现新增协议或旁路信号；② **按需提示（`recommended`）**：普通 `minor` 版本跃迁。
+   - **`S1b-Delta`（版本增量复查）**：按 `oldTag..newTag` 源码 diff / 官方 Changelog / `protocol:diff` / `sideChannelDiff` 核对本次新解锁的能力。
+   - **`S1b-Reality`（存量真值抽查，离线零 token）**：每次升级可执行下列两命令，直查真机 `wire.jsonl`（默认合并 `subagent` + `subagent-stats`，可 `--scenario` 定向）、旁路信道与延迟未接子键（`client-not-connected`）；**严禁以 `oldTag..newTag` 无改动反推「上游协议不支持」**：
      ```bash
+     node scripts/engine-capability-evidence.mjs --check --engine <id>
      npm run engine:doctor -- --capability-audit --engine <id>
      ```
-   - **上游变更查证双通道（先看源码/Changelog 线索，再做协议取证，详情与 8 引擎源表见 [references/promotion-internals.md](references/promotion-internals.md)）**：
-     - **开源引擎（`kimi` / `codex` / `omp` / `opencode` / `pi` / `dsh`）**：优先搜索本机已 clone 的上游仓库（默认相对路径 `../engines/<repo>` 或 `../deepseek-harness`），先 `git status` 确认干净，执行 `git fetch --tags --prune`（干净时 `git pull --ff-only`，**严禁改写或 `reset` 上游源码仓**），再按版本 tag 跑 `git log` / `git diff <oldTag>..<newTag>` 针对协议/工具目录并结合 S1b 缺口关键词定向检索（未 clone 时回退 GitHub Releases 或只读浅克隆）。
-     - **非开源引擎（`antigravity` / `claude`）**：查阅官方 Changelog（`antigravity`：`https://antigravity.google/docs/changelog` 中的 Antigravity CLI 条目；`claude`：`https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md`，**严禁采信第三方非官方镜像仓**），并结合 `CLI --help`、握手帧（ACP `initialize` / stream-json `system/init`）交叉核验。
-   - **逐项三态处置**：① **仍不支持 / 机制未变** → 留证维持现状；② **疑似解锁**（上游源码 diff / 官方 Changelog / `--help` / 握手帧 / `protocol:diff` 出现对应端点、字段或参数）→ 升级 `[Class-B]` 做最小原始帧探针实证（禁仅凭文案下结论）；③ **确认已支持（可转 `native` 或降级转原生）** → 移交 `[Class-C]` 转走 `engine-onboard`（更新三态声明、锚点、适配与 `unrecordable`）；若本期暂缓接入，**必须更新 `unsupported` 理由写明「上游新版本已提供但暂缓接入」**，严禁保留已失实的「上游协议无此能力」。
+   - **上游核查渠道与处置边界**：开源仓只读 `fetch` 按 tag diff，闭源引擎只看官方 Changelog 与 CLI/握手帧（来源总表见 [references/promotion-internals.md](references/promotion-internals.md)）。遇到 `contradiction`（`SOURCE_ABSENT_BUT_OBSERVED`）、`NATIVE_MAPPING_REGRESSION` / `SOURCE_DROPPED_REGRESSION` 或 `S1b required` 时，`Class-A` 立即停手转交（现网弱语料的 `unproven` / `unobserved` 不阻断常规晋级）；疑似解锁交 `[Class-B]` 做最小探针；暂缓接入须更新理由（禁留失实「上游无此能力」）。
+   - **UI 升格联动规范**：当 UI 将某能力字段升格为主视图一等展示位前，必须先对全部已接入引擎跑通横向实证对账与真值补齐，避免 UI 空位放大隐蔽缺口（详规见 [references/promotion-internals.md](references/promotion-internals.md)）。
 3. **分流定级**（若版本号未变且 `--status` 为 `CLEAN` 则无需跃迁，直接收尾）：
    - **纯加性/无退化 → `[Class-A]`**：只新增未见帧/字段、既有回放与能力面无退化 → 走 S2 录制与方差校准（默认零源码改动），直达 `S4a` 凭 `probe` 证据晋级观察期。
    - **字段/帧方言或版本局部策略漂移 → 移交 `[Class-B]`**：协议通道与能力面不变 → 进入 `S3a` 维护目标引擎 `dialect`、`*WireDecoder.ts` 与 `<id>.plugin.ts` 的 `protocolProfile.versionOverrides`。
@@ -82,7 +82,7 @@ npm run engine:doctor -- --engine <id> --strict-auto --evaluate --fail-on-verdic
 
 - 大批量/易超时场景可调用录制器断点续录与瞬态重试：
   `node scripts/engine-wire-recorder.mjs --engine <id> --resume-dir <dir> [--scenarios s1,s2] --retry 2`
-- 涉及后台提问或并发引导变动时，可按 `engine-scenario-extras.json#probes` 显式点名真机探针（如 `question-background` / `steer-during-tool` / `steer-with-background`；不进正式认证集）。
+- 涉及后台提问、并发引导或子代理统计/工具计数与旁路实证时，可按 `engine-scenario-extras.json#probes` 显式点名真机探针（如 `question-background` / `steer-during-tool` / `steer-with-background` / `subagent-stats`；不进正式认证集）。当新增或升格 `native` 子代理统计子键时，`[Class-C]` 须执行 `node scripts/engine-capability-evidence.mjs --check --engine <id> --require-proven subagent.stats` 验实。
 - 规则：认证仅接受 `engineVersionSource === 'probe'`；出现 diff/mismatch 时 doctor 自动触发按需方差测量，严禁绕过。
 
 ### S3 差异审阅与映射修复（`[Class-B]` 修复 / `[Class-C]` 语义终审）
@@ -101,12 +101,13 @@ node scripts/engine-wire-diff.mjs --old <baselineDir> --new <candidateDir> --cla
   ```bash
   npm run engine:doctor -- --engine <id> --from <recordedDir> --strict-auto --promote --write
   ```
-- **S4b 需审阅签字晋级或转正（`[Class-C]`）**：涉及 `--accept-structural-change`、`--accept-review` 或观察期稳定后 `--graduate` 写入 `ENGINE_CERTIFIED_VERSIONS` 时，复用 `--from` 执行唯一写口（理由校验会拒绝空洞套话并强制点名受影响场景、帧或字段路径）：
+- **S4b 需审阅签字晋级或转正（`[Class-C]`）**：涉及 `--accept-structural-change`、`--accept-review`、`S1b required`（须附 `--accept-capability-audit` 点名具体能力面/子键与结论）或观察期稳定后 `--graduate` 时，复用 `--from` 执行唯一写口（独立记录台账 `capabilityAudit` 字段，不污染 `anomalies`）：
   ```bash
   npm run engine:doctor -- --engine <id> --candidate <candidateDir> --promote --write
   npm run engine:doctor -- --engine <id> --from <recordedDir> --promote --write \
     --accept-structural-change "<点名受影响场景、帧或字段路径及理由>" \
     --accept-review "<点名受影响场景与值差异/UI后果审阅依据>" \
+    --accept-capability-audit "<点名具体能力面/子键与 S1b-Delta/S1b-Reality 核查结论>" \
     --graduate
   ```
 - **S4c 事故回放定位与回归固化（`[Class-B]` 复现 / `[Class-C]` 确认固化）**：`--incident` 复现可由 `Class-B` 执行；确认固化为非认证回归夹具（`test/snapshots/<engine>/_incidents/`）需 `Class-C` 签发 `--confirm`：

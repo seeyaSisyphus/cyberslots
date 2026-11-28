@@ -639,14 +639,26 @@ export function extractDialectCatalogKnownTypes(engine, root = DEFAULT_REPO_ROOT
       }
     }
   }
+  if (engine === 'dsh') {
+    handled.add('http:session/projections');
+  }
   return { handled, ignored, all: new Set([...handled, ...ignored]) };
 }
 
 /** 提取入站帧对应的方言分类键（null = 传输层握手/HTTP/响应帧，不进方言事件目录）。 */
 export function inboundClassificationKeys(engine, frame) {
-  if (!frame || frame.direction !== 'in' || frame.channel === 'http') return [];
+  if (!frame || frame.direction !== 'in') return [];
   const v = frame.value;
   if (v === null || typeof v !== 'object' || Array.isArray(v)) return [];
+  if (frame.channel === 'http') {
+    if (engine === 'dsh') {
+      const url = typeof v.url === 'string' ? v.url : '';
+      if (/\/api\/session\/projections(?:[?#]|$)/.test(url)) {
+        return ['http:session/projections'];
+      }
+    }
+    return [];
+  }
   switch (engine) {
     case 'claude': {
       const type = typeof v.type === 'string' ? v.type : '';
@@ -717,16 +729,55 @@ export function inboundClassificationKeys(engine, frame) {
   }
 }
 
-function collectObjectFieldNames(value) {
+const BOUNDED_FIELD_CONTAINERS = new Set([
+  'params',
+  'data',
+  'update',
+  'properties',
+  'payload',
+  'message',
+  'event',
+  'request',
+  'item',
+  'turn',
+  'step',
+  'tool_use_result',
+  'progress',
+  'value',
+  'projections',
+  'body',
+  'result',
+  'values',
+  'sessionStats',
+  'tokenUsage',
+  'subagentTiming',
+  'usage',
+]);
+
+const RPC_ENVELOPE_CONTAINERS = new Set(['body', 'result', 'value', 'projections', 'values']);
+
+export function collectObjectFieldNames(value, maxDepth = 3) {
   const fields = new Set();
   if (!value || typeof value !== 'object' || Array.isArray(value)) return fields;
-  for (const key of Object.keys(value)) fields.add(key);
-  for (const container of ['params', 'data', 'update', 'properties', 'payload', 'message', 'event', 'request', 'item']) {
-    const nested = value[container];
-    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-      for (const k of Object.keys(nested)) fields.add(`${container}.${k}`);
+  const maxTotalDepth = maxDepth + 4;
+  const walk = (node, prefix, depth, totalDepth) => {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return;
+    const keys = Object.keys(node);
+    if (totalDepth > 0 && keys.length > 64) return;
+    for (const key of keys) {
+      const path = prefix ? `${prefix}.${key}` : key;
+      fields.add(path);
+      if (!BOUNDED_FIELD_CONTAINERS.has(key)) continue;
+      if (totalDepth >= maxTotalDepth) continue;
+      const nextDepth = RPC_ENVELOPE_CONTAINERS.has(key) ? depth : depth + 1;
+      if (nextDepth > maxDepth) continue;
+      const nested = node[key];
+      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        walk(nested, path, nextDepth, totalDepth + 1);
+      }
     }
-  }
+  };
+  walk(value, '', 0, 0);
   return fields;
 }
 
@@ -747,14 +798,25 @@ export function collectFrameFieldCatalog(engine, frames) {
   return byType;
 }
 
-/** 帧普查差异（含每类帧字段集合差、现场独有未覆盖帧、未分类阻断项）。 */
+/**
+ * 帧普查差异（含每类帧字段集合差、现场独有未覆盖帧、未分类阻断项）。
+ *
+ * @param {{
+ *   engine: string;
+ *   baselineFrames: unknown[];
+ *   candidateFrames: unknown[];
+ *   incidentFrames?: unknown[];
+ *   root?: string;
+ *   knownTypes?: { handled: Set<string>; ignored: Set<string>; all: Set<string> };
+ * }} opts
+ */
 export function buildWireCensusDiff({
   engine,
   baselineFrames,
   candidateFrames,
   incidentFrames = [],
   root = DEFAULT_REPO_ROOT,
-  knownTypes,
+  knownTypes = undefined,
 }) {
   const catalog = knownTypes ?? extractDialectCatalogKnownTypes(engine, root);
   const baseMap = collectFrameFieldCatalog(engine, baselineFrames);
@@ -1582,6 +1644,92 @@ export function runSelftest() {
     });
     assertSelftest(cd.frameTypesAdded.includes('brand_new_unclassified'), 'census diff 应列出新增帧类型');
     assertSelftest(cd.fieldDiffs.known_ev?.addedFields.includes('b'), 'census diff 应列出同帧新增字段');
+    const nestedBigMap = Object.fromEntries(Array.from({ length: 80 }, (_, i) => [`huge_${i}`, i]));
+    const codexDeep = buildWireCensusDiff({
+      engine: 'codex',
+      knownTypes: {
+        handled: new Set(['turn/completed']),
+        ignored: new Set(),
+        all: new Set(['turn/completed']),
+      },
+      baselineFrames: [
+        { direction: 'in', channel: 'proc', value: { method: 'turn/completed', params: { turn: { status: 'completed' } } } },
+      ],
+      candidateFrames: [
+        { direction: 'in', channel: 'proc', value: { method: 'turn/completed', params: { turn: { status: 'completed', durationMs: 1200 } } } },
+      ],
+    });
+    assertSelftest(
+      codexDeep.fieldDiffs['turn/completed']?.addedFields.includes('params.turn.durationMs'),
+      '有界递归必须检出 params.turn.durationMs',
+    );
+    const dshHttpDiff = buildWireCensusDiff({
+      engine: 'dsh',
+      root: DEFAULT_REPO_ROOT,
+      baselineFrames: [
+        {
+          direction: 'in',
+          channel: 'http',
+          value: {
+            status: 200,
+            url: 'http://127.0.0.1:9/api/session/projections',
+            body: { type: 'server-response', result: { ok: true, value: { values: { sessionStats: { turns: 1 }, usage: { ...nestedBigMap } } } } },
+          },
+        },
+      ],
+      candidateFrames: [
+        {
+          direction: 'in',
+          channel: 'http',
+          value: {
+            status: 200,
+            url: 'http://127.0.0.1:9/api/session/projections',
+            body: {
+              type: 'server-response',
+              result: { ok: true, value: { values: { sessionStats: { turns: 1, toolCalls: 2 }, usage: { ...nestedBigMap, leaked: 1 } } } },
+            },
+          },
+        },
+      ],
+    });
+    assertSelftest(
+      dshHttpDiff.fieldDiffs['http:session/projections']?.addedFields.includes('body.result.value.values.sessionStats.toolCalls'),
+      'DSH HTTP /api/session/projections 必须检出 body.result.value.values.sessionStats.toolCalls',
+    );
+    assertSelftest(
+      !dshHttpDiff.fieldDiffs['http:session/projections']?.addedFields.some((f) => f.includes('leaked')),
+      '超大字典（>64 键）不得递归进 census',
+    );
+    assertSelftest(
+      !dshHttpDiff.unclassifiedFrames.includes('http:session/projections'),
+      'http:session/projections 应登记为已知 DSH 方言分类键',
+    );
+    const dshWsDiff = buildWireCensusDiff({
+      engine: 'dsh',
+      root: DEFAULT_REPO_ROOT,
+      baselineFrames: [
+        {
+          direction: 'in',
+          channel: 'ws',
+          value: { type: 'item', streamId: 'follow:p1', value: { type: 'snapshot', projections: { asOfSeq: 1, values: { sessionStats: { turns: 1 } } } } },
+        },
+      ],
+      candidateFrames: [
+        {
+          direction: 'in',
+          channel: 'ws',
+          value: {
+            type: 'item',
+            streamId: 'follow:p1',
+            value: { type: 'snapshot', projections: { asOfSeq: 2, values: { sessionStats: { turns: 1, toolCalls: 4 } } } },
+          },
+        },
+      ],
+    });
+    assertSelftest(
+      dshWsDiff.fieldDiffs['snapshot']?.addedFields.includes('value.projections.values.sessionStats.toolCalls'),
+      'DSH WS snapshot.projections.values 必须检出 value.projections.values.sessionStats.toolCalls',
+    );
     assertSelftest(cd.unclassifiedFrames.includes('brand_new_unclassified'), 'census diff 应拦截未分类帧');
     assertSelftest(cd.fieldOnlyUncoveredFrames.includes('known_ign'), 'census diff 应标出现场出现过但基线未覆盖的帧');
 

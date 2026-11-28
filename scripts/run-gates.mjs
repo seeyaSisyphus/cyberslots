@@ -220,6 +220,7 @@ function buildEngineUpgradeGates({ scope, tiers, afterGate, exists = (rel) => ex
             'test/engineCapabilities.test.ts',
             'test/engineCapabilityEmitParity.test.ts',
             'test/conformance/capability.conformance.test.ts',
+            'test/conformance/capability.subagentCard.test.ts',
             'test/conformance/lifecycle.conformance.test.ts',
           ]
         : []),
@@ -282,6 +283,7 @@ function buildEngineUpgradeGates({ scope, tiers, afterGate, exists = (rel) => ex
     'test/engineScenarioCoverage.test.ts',
     'test/engineTiers.test.ts',
     'test/conformance/capability.conformance.test.ts',
+    'test/conformance/capability.subagentCard.test.ts',
     'test/conformance/lifecycle.conformance.test.ts',
     'test/conformance/invariantMonitor.test.ts',
     ...allConformance,
@@ -526,6 +528,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/engine-protocol-diff.mjs', '--selftest'],
   },
+  'engine-capability-evidence:guard': {
+    label: '引擎能力证据对账门禁（子作用域 wire × expected.json 五态审计）',
+    cmd: process.execPath,
+    args: ['scripts/engine-capability-evidence.mjs', '--check'],
+  },
+  'engine-capability-evidence:selftest': {
+    label: '引擎能力证据对账门禁自检（contradiction / regression / sideChannelError / scope 正/反例自检）',
+    cmd: process.execPath,
+    args: ['scripts/engine-capability-evidence.mjs', '--selftest'],
+  },
   'engine-onboarding:guard': {
     label: '接新引擎注册面棘轮（Record<EngineId> 文件只减不增）',
     cmd: process.execPath,
@@ -761,6 +773,8 @@ const AGGREGATES = {
     'engine-wire-recorder:selftest',
     'engine-wire-diff:selftest',
     'engine-protocol-diff:selftest',
+    'engine-capability-evidence:guard',
+    'engine-capability-evidence:selftest',
     'engine-onboarding:guard',
     'engine-onboarding:selftest',
     'contract-verify:selftest',
@@ -843,6 +857,8 @@ const AGGREGATES = {
     'engine-wire-recorder:selftest',
     'engine-wire-diff:selftest',
     'engine-protocol-diff:selftest',
+    'engine-capability-evidence:guard',
+    'engine-capability-evidence:selftest',
   ],
   'engine-onboarding:guard': ['engine-onboarding:guard'],
   'engine-onboarding:selftest': ['engine-onboarding:selftest'],
@@ -1595,6 +1611,8 @@ async function cmdSelftest() {
       'engine-coverage-truth:selftest',
       'engine-doctor:selftest',
       'engine-protocol-diff:selftest',
+      'engine-capability-evidence:guard',
+      'engine-capability-evidence:selftest',
     ];
     const ciStatic = AGGREGATES['ci-static'] ?? [];
     const missingWiring = (list) => required.filter((name) => !list.includes(name));
@@ -1657,8 +1675,72 @@ async function cmdSelftest() {
   // 15) 单引擎升级门禁聚合（engine-upgrade）、ENGINE_TIER 联动与差异化触发自检
   {
     const upgradeGates = planGates(['engine-upgrade']);
-    if (!upgradeGates.includes('engine-protocol-diff:selftest') || !upgradeGates.includes('engine-doctor:selftest')) {
+    if (
+      !upgradeGates.includes('engine-protocol-diff:selftest') ||
+      !upgradeGates.includes('engine-doctor:selftest') ||
+      !upgradeGates.includes('engine-capability-evidence:guard') ||
+      !upgradeGates.includes('engine-capability-evidence:selftest')
+    ) {
       problems.push('[selftest] engine-upgrade 聚合缺少核心升级门禁');
+    }
+    const checkCapEvidenceGateDecl = (gateTable) => {
+      const guard = gateTable['engine-capability-evidence:guard'];
+      const self = gateTable['engine-capability-evidence:selftest'];
+      const guardArgs = Array.isArray(guard?.args) ? guard.args : [];
+      const selfArgs = Array.isArray(self?.args) ? self.args : [];
+      return (
+        guardArgs.length === 2 &&
+        guardArgs[0] === 'scripts/engine-capability-evidence.mjs' &&
+        guardArgs[1] === '--check' &&
+        selfArgs.length === 2 &&
+        selfArgs[0] === 'scripts/engine-capability-evidence.mjs' &&
+        selfArgs[1] === '--selftest'
+      );
+    };
+    if (!checkCapEvidenceGateDecl(GATES)) {
+      problems.push('[selftest] engine-capability-evidence 门禁声明参数未严格指向 --check / --selftest');
+    }
+    const degradedGates = {
+      ...GATES,
+      'engine-capability-evidence:guard': {
+        ...GATES['engine-capability-evidence:guard'],
+        args: ['scripts/engine-capability-evidence.mjs', '--help'],
+      },
+    };
+    if (checkCapEvidenceGateDecl(degradedGates)) {
+      problems.push('[selftest] 反例失败：--check → --help 退化门禁未被检出');
+    }
+    const extraHelpGuard = {
+      ...GATES,
+      'engine-capability-evidence:guard': {
+        ...GATES['engine-capability-evidence:guard'],
+        args: ['scripts/engine-capability-evidence.mjs', '--check', '--help'],
+      },
+    };
+    if (checkCapEvidenceGateDecl(extraHelpGuard)) {
+      problems.push('[selftest] 反例失败：guard 附带多余参数 [--check, --help] 未被检出');
+    }
+    const extraHelpSelftest = {
+      ...GATES,
+      'engine-capability-evidence:selftest': {
+        ...GATES['engine-capability-evidence:selftest'],
+        args: ['scripts/engine-capability-evidence.mjs', '--selftest', '--help'],
+      },
+    };
+    if (checkCapEvidenceGateDecl(extraHelpSelftest)) {
+      problems.push('[selftest] 反例失败：selftest 附带多余参数 [--selftest, --help] 未被检出');
+    }
+    const fullMatrixBuild = buildEngineUpgradeGates({
+      scope: { mode: 'shared-core', engines: [...readEngineTiers(ROOT).keys()], tier: 1 },
+      tiers: readEngineTiers(ROOT),
+      afterGate: 'engine-compatibility-guard',
+    });
+    if (
+      !fullMatrixBuild.extraGates['engine-upgrade:contracts-full']?.args?.includes(
+        'test/conformance/capability.subagentCard.test.ts',
+      )
+    ) {
+      problems.push('[selftest] engine-upgrade:contracts-full 缺少 test/conformance/capability.subagentCard.test.ts');
     }
     const parsed = parseRunGatesArgs(['engine-upgrade', '--engine', 'kimi', '--no-fail-fast']);
     if (parsed.engine !== 'kimi' || parsed.names.join() !== 'engine-upgrade' || parsed.failFast !== false) {
@@ -1694,7 +1776,8 @@ async function cmdSelftest() {
       !kimiBuild.extraGates['engine-upgrade:decoder']?.args?.includes('src/main/engine/kimi/kimiWireDecoder.test.ts') ||
       !kimiBuild.extraGates['engine-upgrade:replay']?.args?.includes('test/snapshot/kimi.replay.test.ts') ||
       !kimiBuild.extraGates['engine-upgrade:smoke']?.args?.includes('kimi · ') ||
-      !kimiBuild.extraGates['engine-upgrade:invariants']?.args?.includes('test/conformance/capability.conformance.test.ts')
+      !kimiBuild.extraGates['engine-upgrade:invariants']?.args?.includes('test/conformance/capability.conformance.test.ts') ||
+      !kimiBuild.extraGates['engine-upgrade:invariants']?.args?.includes('test/conformance/capability.subagentCard.test.ts')
     ) {
       problems.push('[selftest] --engine kimi 定向选测未准确锁定 Tier 1 解码/回放/装配冒烟/一致性');
     }

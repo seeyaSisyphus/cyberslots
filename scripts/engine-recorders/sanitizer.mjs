@@ -666,6 +666,51 @@ export function formHtmlSkeleton(html) {
  * `options.preserveKeys`：按引擎注入的结构键白名单（未登记的引擎为空集 →
  * 与改动前逐字节一致）。白名单只影响「键名是否为结构键」，值仍过 token 正则。
  */
+const DSH_KNOWN_TOOL_NAMES = new Set([
+  'bash',
+  'pwsh',
+  'shell',
+  'read',
+  'read_file',
+  'read_image',
+  'write',
+  'edit',
+  'str_replace_editor',
+  'apply_patch',
+  'grep',
+  'glob',
+  'find',
+  'ls',
+  'list',
+  'search',
+  'web_search',
+  'web_fetch',
+  'workflow',
+  'subagent',
+  'todo',
+  'todowrite',
+  'todo_write',
+  'ask',
+  'ask_user',
+  'ask_question',
+  'plan',
+  'task',
+  'job_output',
+  'job_kill',
+  'send_message',
+  'list_agents',
+  'wait',
+  'sleep',
+  'notebook',
+  'notebook_edit',
+]);
+
+const DSH_MCP_TOOL_RE = /^mcp_{1,2}[a-z0-9_-]{1,64}$/i;
+
+function isAllowedDshToolName(name) {
+  return typeof name === 'string' && (DSH_KNOWN_TOOL_NAMES.has(name.toLowerCase()) || DSH_MCP_TOOL_RE.test(name));
+}
+
 export function sanitizeForWire(value, options = {}, depth = 0, flags = { sensitive: false, body: false }) {
   const preserveKeys =
     options.preserveKeys instanceof Set
@@ -693,6 +738,7 @@ export function sanitizeForWire(value, options = {}, depth = 0, flags = { sensit
         sensitive: flags.sensitive,
         body: false,
         toolName: flags.toolName === true,
+        dshToolName: flags.dshToolName === true,
       });
     });
   }
@@ -708,11 +754,14 @@ export function sanitizeForWire(value, options = {}, depth = 0, flags = { sensit
     // 其它任何位置的同名键照旧走通用脱敏。
     //   · claude：`type:'tool_use'` 块自带 name；
     //   · kimi Conversation v1：`type:'tool_call'` 条目与 `type:'item.updated'` 的 `set` 携带 name；
-    //   · opencode v2：name 在 `session.tool.*` 载荷的 `data.name`（比块低一层），
-    //     所以除了本层判定，还要把 `toolName` 标记传给子对象（否则拿不到）。
+    //   · opencode v2：name 在 `session.tool.*` 载荷的 `data.name`；
+    //   · dsh：`type:'tool-call'` 块与 `type:'tool/call'` `data.name` 必须额外过受控工具名白名单或 MCP 前缀。
     const toolUseBlock =
-      typeof value.type === 'string' && (value.type === 'tool_use' || value.type === 'tool_call');
+      typeof value.type === 'string' &&
+      (value.type === 'tool_use' || value.type === 'tool_call');
+    const dshToolBlock = typeof value.type === 'string' && value.type === 'tool-call';
     const toolFrame = typeof value.type === 'string' && /^session\.tool\./.test(value.type);
+    const dshToolCallFrame = typeof value.type === 'string' && value.type === 'tool/call';
     const itemUpdatedFrame = typeof value.type === 'string' && value.type === 'item.updated';
     // omp 19.1.0+ 的 `method:"form"` 提问帧：`html` 必须结构保真（否则回放退化成空表单），
     // 正文/自然语言属性由 `formHtmlSkeleton` 占位。
@@ -723,22 +772,25 @@ export function sanitizeForWire(value, options = {}, depth = 0, flags = { sensit
         out[outKey] = formHtmlSkeleton(item);
         continue;
       }
-      if (
-        (toolUseBlock || flags.toolName === true) &&
-        normalizeKey(key) === 'name' &&
-        typeof item === 'string' &&
-        STRUCTURAL_TOKEN_RE.test(item)
-      ) {
-        out[outKey] = item;
-        continue;
+      if (normalizeKey(key) === 'name' && typeof item === 'string') {
+        if (dshToolBlock || flags.dshToolName === true) {
+          if (isAllowedDshToolName(item)) {
+            out[outKey] = item;
+            continue;
+          }
+        } else if ((toolUseBlock || flags.toolName === true) && STRUCTURAL_TOKEN_RE.test(item)) {
+          out[outKey] = item;
+          continue;
+        }
       }
       out[outKey] = sanitizeForWire(item, { ...opts, key }, depth + 1, {
         sensitive: flags.sensitive || isSensitiveKey(key),
         body: false,
-        // 只放行 `session.tool.*` 直接子级 `data.name` 与 `item.updated` 直接子级 `set.name`；不再无限下传。
+        // 只放行 `session.tool.*` / `tool/call` 直接子级 `data.name` 与 `item.updated` 直接子级 `set.name`；不再无限下传。
         toolName:
           (toolFrame && normalizeKey(key) === 'data') ||
           (itemUpdatedFrame && normalizeKey(key) === 'set'),
+        dshToolName: dshToolCallFrame && normalizeKey(key) === 'data',
       });
     }
     return out;

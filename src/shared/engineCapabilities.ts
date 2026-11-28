@@ -1767,6 +1767,229 @@ export const SUBAGENT_CARD_FIELDS = {
 
 } satisfies Record<CapabilityEngineId, Record<SubagentCardFieldId, CapabilityDeclaration>>;
 
+// ---------------------------------------------------------------- 子代理 stats 复合子键表
+
+/** `TaskCardSettledStats` 的三个可独立演化子键（禁止合并成笼统 stats 一格）。 */
+export type SubagentStatsFieldId = 'totalTokens' | 'totalDurationMs' | 'totalToolUseCount';
+
+export const SUBAGENT_STATS_FIELD_IDS: readonly SubagentStatsFieldId[] = [
+  'totalTokens',
+  'totalDurationMs',
+  'totalToolUseCount',
+];
+
+/** `declaration.state === 'unsupported'` 的三态归因（与 `protocol-absent` 反证门禁联动）。 */
+export type UnsupportedCause = 'protocol-absent' | 'client-not-connected' | 'not-applicable';
+
+export interface SubagentStatsMemberDeclaration {
+  declaration: CapabilityDeclaration;
+  /** 仅 `declaration.state === 'unsupported'` 时必填：区分协议真缺、本端暂未接、无此面。 */
+  unsupportedCause?: UnsupportedCause;
+  /** 对应的证据绑定 id（供 `engine-capability-evidence.mjs` 与审计追踪）。 */
+  evidenceBinding: string;
+}
+
+/**
+ * `SUBAGENT_CARD_FIELDS[*].stats` 的复合子键真源表：
+ * 把 tokens / 时长 / 工具数拆开单独声明、单独绑定证据与未接入归因，
+ * 避免父级 stats=native 掩盖某个子键「wire 已有但本端未接（deferred）」的事实。
+ */
+export const SUBAGENT_STATS_CAPABILITIES = {
+  claude: {
+    totalTokens: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'claude：结构化报告的三键进 subagent.stats',
+      ),
+      evidenceBinding: 'claude.subagent.tool_use_result.totalTokens',
+    },
+    totalDurationMs: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'claude：结构化报告的三键进 subagent.stats',
+      ),
+      evidenceBinding: 'claude.subagent.tool_use_result.totalDurationMs',
+    },
+    totalToolUseCount: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'claude：结构化报告的三键进 subagent.stats',
+      ),
+      evidenceBinding: 'claude.subagent.tool_use_result.totalToolUseCount',
+    },
+  },
+  omp: {
+    totalTokens: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'omp.subagentCardFields：卡字段映射逐格钉死',
+      ),
+      evidenceBinding: 'omp.subagent.progress.tokens',
+    },
+    totalDurationMs: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'omp.subagentCardFields：卡字段映射逐格钉死',
+      ),
+      evidenceBinding: 'omp.subagent.progress.durationMs',
+    },
+    totalToolUseCount: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'omp.subagentCardFields：卡字段映射逐格钉死',
+      ),
+      evidenceBinding: 'omp.subagent.progress.toolCount',
+    },
+  },
+  antigravity: {
+    totalTokens: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'antigravity.subagentCardFields：子代理 brain 转录 stats 聚合（tokens / 时长 / 工具数）',
+      ),
+      evidenceBinding: 'antigravity.subagent.brain.tokens',
+    },
+    totalDurationMs: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'antigravity.subagentCardFields：子代理 brain 转录 stats 聚合（tokens / 时长 / 工具数）',
+      ),
+      evidenceBinding: 'antigravity.subagent.brain.durationMs',
+    },
+    totalToolUseCount: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'antigravity.subagentCardFields：子代理 brain 转录 stats 聚合（tokens / 时长 / 工具数）',
+      ),
+      evidenceBinding: 'antigravity.subagent.brain.toolCalls',
+    },
+  },
+  kimi: {
+    totalTokens: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'kimi：子代理逐步/终态用量与去重工具数写入 subagent.stats',
+      ),
+      evidenceBinding: 'kimi.subagent.turn_usage',
+    },
+    totalDurationMs: {
+      declaration: U(
+        'KAP 子代理 turn.ended.turn.duration_ms 已在 wire 提供，本端暂未映射到 subagent.stats.totalDurationMs',
+        'UI 由卡片耗时 durationMs 回退展示，不缺时长显示',
+      ),
+      unsupportedCause: 'client-not-connected',
+      evidenceBinding: 'kimi.subagent.turn_duration_ms',
+    },
+    totalToolUseCount: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'kimi：子代理逐步/终态用量与去重工具数写入 subagent.stats',
+      ),
+      evidenceBinding: 'kimi.subagent.tool_calls',
+    },
+  },
+  codex: {
+    totalTokens: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'codex：子线程累计 tokenUsage 在 turn/completed 写入 subagent.stats.totalTokens（不造工具数）',
+      ),
+      evidenceBinding: 'codex.subagent.thread_token_usage',
+    },
+    totalDurationMs: {
+      declaration: U(
+        'codex 子线程 turn/completed.turn.durationMs 已在 wire 提供，本端暂未映射进 subagent.stats.totalDurationMs',
+        'UI 由卡片耗时 durationMs 回退展示',
+      ),
+      unsupportedCause: 'client-not-connected',
+      evidenceBinding: 'codex.subagent.turn_duration_ms',
+    },
+    totalToolUseCount: {
+      declaration: U(
+        'codex 无服务端汇总 totalToolUseCount 字段，但子线程流式 commandExecution 等工具事件可见，本端暂未累计子线程工具调用数',
+        'UI 如实不展示工具次数',
+      ),
+      unsupportedCause: 'client-not-connected',
+      evidenceBinding: 'codex.subagent.child_tool_items',
+    },
+  },
+  opencode: {
+    totalTokens: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'opencode：子代理自身消耗进 subagent.stats.totalTokens（客户端累计，非引擎自报）',
+      ),
+      evidenceBinding: 'opencode.subagent.step_tokens',
+    },
+    totalDurationMs: {
+      declaration: U(
+        'opencode v2 子会话 SSE 未提供子代理汇总耗时字段，仅可走客户端卡片墙钟计时回退',
+        'UI 由卡片 durationMs 回退展示',
+      ),
+      unsupportedCause: 'protocol-absent',
+      evidenceBinding: 'opencode.subagent.duration_absent',
+    },
+    totalToolUseCount: {
+      declaration: U(
+        'opencode 子会话 SSE 已下发 session.tool.* 事件，本端暂未在子会话统计里累计去重工具调用次数',
+        'UI 如实不展示工具次数',
+      ),
+      unsupportedCause: 'client-not-connected',
+      evidenceBinding: 'opencode.subagent.child_tool_events',
+    },
+  },
+  dsh: {
+    totalTokens: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'dsh：子会话 tokenUsage 与 sessionStats.toolCalls 映射进 subagent.stats（不臆造 totalDurationMs）',
+      ),
+      evidenceBinding: 'dsh.subagent.projections_token_usage',
+    },
+    totalDurationMs: {
+      declaration: U(
+        'dsh 子会话 session/projections 已有 subagentTiming.settledMs 与 sessionStats.llmMs/toolMs，语义与墙钟/生成耗时有别且本端暂未映射进 subagent.stats.totalDurationMs',
+        'UI 由卡片耗时 durationMs 回退展示',
+      ),
+      unsupportedCause: 'client-not-connected',
+      evidenceBinding: 'dsh.subagent.projections_timing',
+    },
+    totalToolUseCount: {
+      declaration: N(
+        'test/conformance/capability.subagentCard.test.ts',
+        'dsh：子会话 tokenUsage 与 sessionStats.toolCalls 映射进 subagent.stats（不臆造 totalDurationMs）',
+      ),
+      evidenceBinding: 'dsh.subagent.projections_tool_calls',
+    },
+  },
+  pi: {
+    totalTokens: {
+      declaration: U(
+        'Pi 无子代理面，不存在逐子代理 token 用量通道',
+        '不渲染子代理卡，用量区不可达',
+      ),
+      unsupportedCause: 'not-applicable',
+      evidenceBinding: 'pi.subagent.not_applicable.totalTokens',
+    },
+    totalDurationMs: {
+      declaration: U(
+        'Pi 无子代理面，不存在逐子代理耗时统计通道',
+        '不渲染子代理卡，用量区不可达',
+      ),
+      unsupportedCause: 'not-applicable',
+      evidenceBinding: 'pi.subagent.not_applicable.totalDurationMs',
+    },
+    totalToolUseCount: {
+      declaration: U(
+        'Pi 无子代理面，不存在逐子代理工具调用统计通道',
+        '不渲染子代理卡，用量区不可达',
+      ),
+      unsupportedCause: 'not-applicable',
+      evidenceBinding: 'pi.subagent.not_applicable.totalToolUseCount',
+    },
+  },
+} satisfies Record<CapabilityEngineId, Record<SubagentStatsFieldId, SubagentStatsMemberDeclaration>>;
+
 // ---------------------------------------------------------------- 快照投影
 
 /** 全部面 id（顺序稳定，供遍历/报告）。 */

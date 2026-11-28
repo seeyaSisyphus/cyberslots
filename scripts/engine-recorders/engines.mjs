@@ -2,8 +2,9 @@
  * engine-wire-recorder 各引擎版本探测、Pre-flight 健康探针与运行时驱动表。
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, resolve } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import {
   EngineWireRecorderError,
@@ -24,6 +25,373 @@ import {
   createRecordingProcess,
   killPortListeners,
 } from './taps.mjs';
+
+const SAFE_SIDE_CHANNEL_SEG_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const FORBIDDEN_SIDE_CHANNEL_KEYS = new Set([
+  'args',
+  'input',
+  'arguments',
+  'answers',
+  'metadata',
+  'env',
+  'headers',
+  'rawinput',
+  'rawoutput',
+]);
+const PROTOCOL_CONTAINER_KEYS = new Set([
+  'tool_calls',
+  'usage',
+  'metrics',
+  'token_usage',
+  'tokenUsage',
+  'model_usage',
+  'planner_response',
+]);
+const TOOL_CALL_STRUCTURAL_KEYS = new Set([
+  'name',
+  'type',
+  'id',
+  'status',
+  'call_id',
+  'tool_call_id',
+  'duration_ms',
+  'durationMs',
+]);
+const BRAIN_TRANSCRIPT_CHILD_RE =
+  /[\\/]brain[\\/]([A-Za-z0-9_.-]{1,64})[\\/]\.system_generated[\\/]logs[\\/](transcript_full\.jsonl|transcript\.jsonl)$/;
+
+/**
+ * 从本地旁路 JSONL 记录抽取**零隐私脱敏结构摘要**：
+ * 仅保留记录条数、type 计数、深度<=3 且仅沿着显式协议容器白名单向下递归的合法标识符键路径
+ * （`tool_calls[]` 仅保留白名单结构键；`parameters`/`params`/`payload`/`files`/`variables`/
+ * `context`/`data`/`args`/`answers`/`metadata`/`env`/`headers` 等未知嵌套对象绝不向下递归收集动态键）；
+ * 绝不保留任何路径值、正文、命令原文或秘密令牌。
+ */
+export function extractSanitizedSideChannelSchema(binding, records) {
+  const list = Array.isArray(records)
+    ? records.filter((item) => item !== null && typeof item === 'object' && !Array.isArray(item))
+    : [];
+  const typeCounts = {};
+  const keyPaths = new Set();
+  let stepMetricCount = 0;
+  let timestampCount = 0;
+  let toolCallCount = 0;
+
+  const collectKeyPaths = (node, prefix, depth, inToolCall = false) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      if (depth >= 3 || node.length === 0) return;
+      const limit = Math.min(node.length, 64);
+      for (let idx = 0; idx < limit; idx += 1) {
+        const el = node[idx];
+        if (el !== null && typeof el === 'object' && !Array.isArray(el)) {
+          collectKeyPaths(el, `${prefix}[]`, depth + 1, inToolCall);
+        }
+      }
+      return;
+    }
+    const keys = Object.keys(node);
+    if (depth > 0 && keys.length > 64) return;
+    for (const k of keys) {
+      const lower = k.toLowerCase();
+      if (FORBIDDEN_SIDE_CHANNEL_KEYS.has(lower)) continue;
+      if (!SAFE_SIDE_CHANNEL_SEG_RE.test(k)) continue;
+      if (inToolCall) {
+        if (!TOOL_CALL_STRUCTURAL_KEYS.has(k)) continue;
+        keyPaths.add(prefix ? `${prefix}.${k}` : k);
+        continue;
+      }
+      const path = prefix ? `${prefix}.${k}` : k;
+      keyPaths.add(path);
+      if (depth < 3 && PROTOCOL_CONTAINER_KEYS.has(k)) {
+        const val = node[k];
+        if (val !== null && typeof val === 'object') {
+          collectKeyPaths(val, path, depth + 1, k === 'tool_calls');
+        }
+      }
+    }
+  };
+
+  for (const rec of list) {
+    if (typeof rec.type === 'string' && SAFE_SIDE_CHANNEL_SEG_RE.test(rec.type)) {
+      typeCounts[rec.type] = (typeCounts[rec.type] ?? 0) + 1;
+    }
+    collectKeyPaths(rec, '', 0, false);
+    const hasStepMetric =
+      typeof rec.input_tokens === 'number' ||
+      typeof rec.output_tokens === 'number' ||
+      typeof rec.cache_read_tokens === 'number' ||
+      typeof rec.cache_write_tokens === 'number' ||
+      (rec.usage !== null && typeof rec.usage === 'object' && !Array.isArray(rec.usage));
+    if (hasStepMetric) stepMetricCount += 1;
+    if (
+      (typeof rec.created_at === 'string' && rec.created_at.trim() !== '') ||
+      (typeof rec.timestamp === 'string' && rec.timestamp.trim() !== '') ||
+      (typeof rec.started_at === 'string' && rec.started_at.trim() !== '') ||
+      (typeof rec.completed_at === 'string' && rec.completed_at.trim() !== '') ||
+      (typeof rec.updated_at === 'string' && rec.updated_at.trim() !== '')
+    ) {
+      timestampCount += 1;
+    }
+    if (Array.isArray(rec.tool_calls)) {
+      toolCallCount += rec.tool_calls.length;
+    }
+  }
+
+  return {
+    binding: String(binding ?? ''),
+    recordCount: list.length,
+    typeCounts: Object.fromEntries(Object.entries(typeCounts).sort(([a], [b]) => a.localeCompare(b))),
+    keyPaths: [...keyPaths].sort(),
+    metrics: {
+      stepMetricCount,
+      timestampCount,
+      toolCallCount,
+    },
+  };
+}
+
+function isWithinDir(realPath, realRoot) {
+  const normPath = process.platform === 'win32' ? realPath.toLowerCase() : realPath;
+  const normRoot = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+  const rel = relative(normRoot, normPath);
+  if (!rel) return false;
+  if (rel === '..' || rel.startsWith('../') || rel.startsWith('..\\')) return false;
+  return !isAbsolute(rel);
+}
+
+function tryRealpath(target) {
+  try {
+    return realpathSync(target);
+  } catch {
+    return undefined;
+  }
+}
+
+function collectAntigravityBaseDirs(accountSlot = 1, plan = undefined) {
+  const dirs = [];
+  const addDir = (p) => {
+    if (typeof p === 'string' && p.trim() !== '' && !dirs.includes(p)) dirs.push(p);
+  };
+  const homes = [];
+  if (plan?.tempHome) homes.push(plan.tempHome);
+  if (plan?.electronHome) homes.push(plan.electronHome);
+  const envHome = process.env.HOME?.trim() || process.env.USERPROFILE?.trim() || homedir();
+  if (envHome) homes.push(envHome);
+  const uniqueHomes = [...new Set(homes)];
+
+  const slot = Number(accountSlot);
+  if (Number.isInteger(slot) && slot > 1) {
+    if (typeof plan?.tempRoot === 'string' && plan.tempRoot.trim() !== '') {
+      addDir(
+        join(
+          plan.tempRoot.trim(),
+          'electron-user-data',
+          'antigravity',
+          'accounts',
+          `slot-${slot}`,
+          'home',
+          '.gemini',
+          'antigravity-cli',
+        ),
+      );
+    }
+    if (typeof plan?.userDataDir === 'string' && plan.userDataDir.trim() !== '') {
+      addDir(
+        join(
+          plan.userDataDir.trim(),
+          'antigravity',
+          'accounts',
+          `slot-${slot}`,
+          'home',
+          '.gemini',
+          'antigravity-cli',
+        ),
+      );
+    }
+    const cfgDirs = [];
+    if (process.env.XDG_CONFIG_HOME?.trim()) cfgDirs.push(process.env.XDG_CONFIG_HOME.trim());
+    if (process.env.APPDATA?.trim()) cfgDirs.push(process.env.APPDATA.trim());
+    for (const h of uniqueHomes) {
+      cfgDirs.push(
+        join(h, '.config'),
+        join(h, 'Library', 'Application Support'),
+        join(h, 'AppData', 'Roaming'),
+      );
+    }
+    for (const cfgBase of [...new Set(cfgDirs)]) {
+      addDir(
+        join(cfgBase, 'CyberSlots', 'antigravity', 'accounts', `slot-${slot}`, 'home', '.gemini', 'antigravity-cli'),
+      );
+    }
+  }
+
+  if (process.env.GEMINI_HOME?.trim()) {
+    addDir(join(process.env.GEMINI_HOME.trim(), 'antigravity-cli'));
+  }
+  for (const h of uniqueHomes) {
+    addDir(join(h, '.gemini', 'antigravity-cli'));
+  }
+  return dirs;
+}
+
+function isSafeRegularTranscriptFile(candidate) {
+  if (typeof candidate !== 'string' || candidate.trim() === '' || candidate.includes('\0')) return false;
+  if (candidate.split(/[\\/]/).includes('..')) return false;
+  if (!existsSync(candidate)) return false;
+  try {
+    const st = lstatSync(candidate);
+    return st.isFile() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function resolveSafeTranscriptRealPath(candidate, allowedRealRoots) {
+  if (!isSafeRegularTranscriptFile(candidate)) return undefined;
+  const realPath = tryRealpath(candidate);
+  if (!realPath) return undefined;
+  if (!allowedRealRoots.some((realRoot) => isWithinDir(realPath, realRoot))) return undefined;
+  return realPath;
+}
+
+/**
+ * @param {string} childId
+ * @param {number} [accountSlot]
+ * @param {{ tempRoot?: string; userDataDir?: string; tempHome?: string; electronHome?: string }} [plan]
+ * @returns {string | undefined}
+ */
+export function findAntigravityChildTranscriptFile(childId, accountSlot = 1, plan = undefined) {
+  if (!SAFE_SIDE_CHANNEL_SEG_RE.test(String(childId ?? '')) || String(childId).includes('..')) {
+    return undefined;
+  }
+  const appDataCandidates = collectAntigravityBaseDirs(accountSlot, plan);
+  for (const base of appDataCandidates) {
+    const realBase = tryRealpath(base);
+    if (!realBase) continue;
+    for (const file of ['transcript_full.jsonl', 'transcript.jsonl']) {
+      const candidate = join(base, 'brain', childId, '.system_generated', 'logs', file);
+      if (resolveSafeTranscriptRealPath(candidate, [realBase])) return candidate;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * @param {{ getSubagentChildIds?: () => string[]; getSubagentSessionFiles?: () => string[] }} observer
+ * @param {number} [accountSlot]
+ * @param {{ tempRoot?: string; userDataDir?: string; tempHome?: string; electronHome?: string }} [plan]
+ * @returns {{ sideChannelSchema?: ReturnType<typeof extractSanitizedSideChannelSchema>; sideChannelError?: { binding: string; code: string; malformedLines: number; readErrors: number; parsedRecords: number } } | undefined}
+ */
+export function readAntigravitySideChannelSchema(observer, accountSlot = 1, plan = undefined) {
+  const childIds =
+    typeof observer.getSubagentChildIds === 'function' ? observer.getSubagentChildIds() : [];
+  const sessionFiles =
+    typeof observer.getSubagentSessionFiles === 'function' ? observer.getSubagentSessionFiles() : [];
+
+  const allowedRealRoots = [];
+  const seenRealRoots = new Set();
+  for (const base of collectAntigravityBaseDirs(accountSlot, plan)) {
+    const realBase = tryRealpath(base);
+    if (!realBase) continue;
+    const rootKey = process.platform === 'win32' ? realBase.toLowerCase() : realBase;
+    if (seenRealRoots.has(rootKey)) continue;
+    seenRealRoots.add(rootKey);
+    allowedRealRoots.push(realBase);
+  }
+
+  const sessionEntriesByChild = new Map();
+  const extraSessionFiles = [];
+  for (const sf of sessionFiles) {
+    if (typeof sf !== 'string' || !isAbsolute(sf)) continue;
+    const realPath = resolveSafeTranscriptRealPath(sf, allowedRealRoots);
+    if (!realPath) continue;
+    const match = sf.match(BRAIN_TRANSCRIPT_CHILD_RE) ?? realPath.match(BRAIN_TRANSCRIPT_CHILD_RE);
+    if (match) {
+      const childId = match[1].toLowerCase();
+      const fileName = match[2];
+      const prev = sessionEntriesByChild.get(childId);
+      if (!prev || (prev.fileName !== 'transcript_full.jsonl' && fileName === 'transcript_full.jsonl')) {
+        sessionEntriesByChild.set(childId, { path: sf, realPath, fileName });
+      }
+    } else {
+      extraSessionFiles.push({ path: sf, realPath });
+    }
+  }
+
+  const candidateFiles = [];
+  const seenRealFiles = new Set();
+  const coveredChildIds = new Set();
+  const addUniqueFile = (filePath, realPath) => {
+    const realKey = process.platform === 'win32' ? realPath.toLowerCase() : realPath;
+    if (seenRealFiles.has(realKey)) return;
+    seenRealFiles.add(realKey);
+    candidateFiles.push(filePath);
+  };
+
+  for (const [childId, entry] of sessionEntriesByChild) {
+    coveredChildIds.add(childId);
+    coveredChildIds.add(childId.toLowerCase());
+    addUniqueFile(entry.path, entry.realPath);
+  }
+  for (const entry of extraSessionFiles) {
+    addUniqueFile(entry.path, entry.realPath);
+  }
+  for (const childId of childIds) {
+    if (typeof childId !== 'string' || !SAFE_SIDE_CHANNEL_SEG_RE.test(childId) || childId.includes('..')) {
+      continue;
+    }
+    if (coveredChildIds.has(childId) || coveredChildIds.has(childId.toLowerCase())) continue;
+    const file = findAntigravityChildTranscriptFile(childId, accountSlot, plan);
+    if (!file) continue;
+    const realPath = resolveSafeTranscriptRealPath(file, allowedRealRoots);
+    if (!realPath) continue;
+    coveredChildIds.add(childId);
+    coveredChildIds.add(childId.toLowerCase());
+    addUniqueFile(file, realPath);
+  }
+
+  const records = [];
+  let malformedLines = 0;
+  let readErrors = 0;
+  for (const file of candidateFiles) {
+    let raw;
+    try {
+      raw = readFileSync(file, 'utf8');
+    } catch {
+      readErrors += 1;
+      continue;
+    }
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) records.push(parsed);
+        else malformedLines += 1;
+      } catch {
+        malformedLines += 1;
+      }
+    }
+  }
+  const sideChannelError =
+    malformedLines > 0 || readErrors > 0
+      ? {
+          binding: 'antigravity.subagent.brain',
+          code: records.length > 0 ? 'SIDE_CHANNEL_PARTIAL_CORRUPT' : readErrors > 0 ? 'SIDE_CHANNEL_READ_ERROR' : 'SIDE_CHANNEL_CORRUPT',
+          malformedLines,
+          readErrors,
+          parsedRecords: records.length,
+        }
+      : undefined;
+  if (records.length === 0) {
+    return sideChannelError ? { sideChannelError } : undefined;
+  }
+  return {
+    sideChannelSchema: extractSanitizedSideChannelSchema('antigravity.subagent.brain', records),
+    ...(sideChannelError ? { sideChannelError } : {}),
+  };
+}
 
 export const CLI_VERSION_TIMEOUT_MS = 10_000;
 
@@ -353,7 +721,7 @@ const ENGINE_RUNNERS = {
     return ENGINE_RUNNERS.claude(ctx);
   },
 
-  async antigravity({ mod, args, recorder, cwd }) {
+  async antigravity({ mod, args, recorder, cwd, plan }) {
     const observer = createObserver(args);
     const procTap = createAntigravityProcTap(recorder);
     const makeAdapter = (extra = {}) =>
@@ -374,7 +742,11 @@ const ENGINE_RUNNERS = {
         observer.emit,
       );
     try {
-      return await runStandardLifecycle(makeAdapter, { engine: 'antigravity', args, observer, recorder, supportsCompact: false });
+      const report = await runStandardLifecycle(makeAdapter, { engine: 'antigravity', args, observer, recorder, supportsCompact: false });
+      const side = readAntigravitySideChannelSchema(observer, args.antigravitySlot ?? 1, plan);
+      if (side?.sideChannelSchema) report.sideChannelSchema = side.sideChannelSchema;
+      if (side?.sideChannelError) report.sideChannelError = side.sideChannelError;
+      return report;
     } finally {
       procTap.flush();
     }

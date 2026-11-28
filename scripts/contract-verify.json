@@ -3831,6 +3831,21 @@
         "mobile/src/components/SubagentTranscript.tsx",
         "src/shared/turnFoldLabels.ts"
       ]
+    },
+    "727": {
+      "kind": "process",
+      "verify": [
+        "scripts/engine-capability-evidence.mjs",
+        "test/engineCapabilities.test.ts",
+        "test/conformance/capability.subagentCard.test.ts"
+      ],
+      "owner": [
+        "src/shared/engineCapabilities.ts",
+        "scripts/engine-capability-evidence.mjs",
+        "scripts/engine-doctor.mjs",
+        "scripts/engine-candidate-eval.mjs",
+        "scripts/engine-evidence.mjs"
+      ]
     }
   }
 }

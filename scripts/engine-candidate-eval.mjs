@@ -48,6 +48,10 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { buildReport } from './engine-wire-diff.mjs';
+import {
+  auditCandidateWithEffectiveBaseline,
+  hasSubagentStatsDeclaration,
+} from './engine-capability-evidence.mjs';
 import { coverageSummary } from './engine-scenario-coverage.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -397,15 +401,26 @@ function textMatchesTokens(text, tokens) {
   return false;
 }
 
+const CAPABILITY_AUDIT_ANCHOR_RE =
+  /(?:\b(?:S1b-Delta|S1b-Reality|subagent\.stats|totalTokens|totalDurationMs|totalToolUseCount|steerCancel|goalLiveEdit|contextWindowPush|askUserForm|thinkingTier|nativeInject|inFlightUsage|commandCatalog|subagentCardFields|protocol-absent|client-not-connected|sideChannelSchema|sideChannelDiff|sessionStats|tokenUsage|subagentTiming|tool_use_result|subagent_progress|tool_calls)\b|(?:[a-z0-9_-]+\.(?:totalTokens|totalDurationMs|totalToolUseCount|subagentCard|steer|goal|plan|fork|compact|askUser|thinking|usage))|(?:(?:frameTypesAdded|unclassifiedFrames|addedObservedUnsupported|sideChannelDiff):[^\s]+))/i;
+
 /**
- * 严格校验 `--accept-structural-change` 与 `--accept-review` 的审阅理由：
- * 拒绝空串、空洞套话、过短字符以及未点名实际受影响场景/帧/字段路径的盖章。
+ * 严格校验 `--accept-structural-change`、`--accept-review` 与 `--accept-capability-audit` 的审阅理由：
+ * 拒绝空串、空洞套话、过短字符以及未点名实际受影响场景/帧/字段路径/能力项的盖章。
  */
 export function validateAcceptReason(kind, rawReason, context = undefined) {
-  const label = kind === 'review' ? '--accept-review' : '--accept-structural-change';
+  const label =
+    kind === 'review'
+      ? '--accept-review'
+      : kind === 'capability-audit'
+        ? '--accept-capability-audit'
+        : '--accept-structural-change';
   if (typeof rawReason !== 'string' || rawReason.trim() === '' || rawReason.trim().startsWith('--')) {
     if (kind === 'review') {
       throw new Error('--accept-review 缺少理由：接受 REVIEW 评估时必须写明审阅依据');
+    }
+    if (kind === 'capability-audit') {
+      throw new Error('--accept-capability-audit 缺少理由：S1b 必须写明 S1b-Delta/S1b-Reality 核查的具体能力面或子键结论');
     }
     throw new Error(
       '--accept-structural-change 缺少理由：可以接受结构变化，但必须写明看了什么、为什么可接受',
@@ -414,8 +429,53 @@ export function validateAcceptReason(kind, rawReason, context = undefined) {
   const text = rawReason.trim();
   if (HOLLOW_REASON_RE.test(text) || text.length < MIN_ACCEPT_REASON_LENGTH) {
     throw new Error(
-      `${label} 理由过短或为空洞套话（至少 ${MIN_ACCEPT_REASON_LENGTH} 字，且必须点名受影响场景、帧类型或字段路径）：${JSON.stringify(text)}`,
+      `${label} 理由过短或为空洞套话（至少 ${MIN_ACCEPT_REASON_LENGTH} 字，且必须点名具体项）：${JSON.stringify(text)}`,
     );
+  }
+  const requiredIds = Array.isArray(context?.requiredIds) ? context.requiredIds.filter((s) => typeof s === 'string' && s.trim() !== '') : [];
+  const requiredItems = Array.isArray(context?.requiredItems) ? context.requiredItems.filter((s) => typeof s === 'string' && s.trim() !== '') : [];
+  const requiredSignals = Array.isArray(context?.requiredSignals)
+    ? context.requiredSignals.filter((s) => typeof s === 'string' && s.trim() !== '')
+    : [];
+  if (kind === 'capability-audit') {
+    const matchesToken = (item) => {
+      const raw = item.trim();
+      if (!raw) return false;
+      const escaped = escapeRegExp(raw);
+      const tailRe = /[A-Za-z0-9_-]$/.test(raw) ? '(?![A-Za-z0-9_-])' : '';
+      const exactRe = new RegExp(`(?<![A-Za-z0-9_.:-])${escaped}${tailRe}`, 'i');
+      if (exactRe.test(text)) return true;
+      const sepIdx = Math.max(raw.lastIndexOf(':'), raw.lastIndexOf('.'));
+      if (sepIdx >= 0) {
+        const leaf = raw.slice(sepIdx + 1).trim();
+        if (leaf.length >= 4 && !GENERIC_PATH_LEAVES.has(leaf.toLowerCase())) {
+          const leafTailRe = /[A-Za-z0-9_-]$/.test(leaf) ? '(?![A-Za-z0-9_-])' : '';
+          const leafRe = new RegExp(`(?<![A-Za-z0-9_.:-])${escapeRegExp(leaf)}${leafTailRe}`, 'i');
+          return leafRe.test(text);
+        }
+      }
+      return false;
+    };
+    const hasAnchor =
+      CAPABILITY_AUDIT_ANCHOR_RE.test(text) ||
+      requiredIds.some((id) => matchesToken(id));
+    if (!hasAnchor) {
+      throw new Error(
+        `${label} 理由缺少具体审阅依据：必须点名能力面/子键或 S1b-Delta / S1b-Reality 核查结论`,
+      );
+    }
+    if (requiredSignals.length > 0 && !requiredSignals.some(matchesToken)) {
+      throw new Error(
+        `${label} 理由未点名本次 S1b 新增触发信号（不可沿用旧例行理由；实际信号：${requiredSignals.slice(0, 5).join(', ')}）`,
+      );
+    }
+    const itemsToCheck = requiredItems.length > 0 ? requiredItems : requiredIds;
+    if (itemsToCheck.length > 0 && !itemsToCheck.some(matchesToken)) {
+      throw new Error(
+        `${label} 理由未点名本次待复查的能力项或触发信号（实际：${itemsToCheck.slice(0, 5).join(', ')}）`,
+      );
+    }
+    return text;
   }
   if (!TECHNICAL_ANCHOR_RE.test(text)) {
     throw new Error(
@@ -1341,6 +1401,8 @@ export function evaluateCandidate(args, io = {}) {
 
   const rows = [];
   let expectedDiff;
+  let stagedCapEvidence;
+  let capabilityEvidence;
   try {
     stageCandidate({ root, engine, engineDir, scenarios, targetRoot: stagedRoot });
     log(`[candidate-eval] ${engine}: 已装配 ${scenarios.length} 个场景（${layout}；eval 模式，不写盘）`);
@@ -1416,6 +1478,39 @@ export function evaluateCandidate(args, io = {}) {
           engine,
           scenarios: okScenarios,
         });
+        if (hasSubagentStatsDeclaration(engine)) {
+          const capAudit = auditCandidateWithEffectiveBaseline({
+            candidateRoot: diffStageRoot,
+            baselineRoot,
+            engine,
+            candidateScenarios: okScenarios,
+            candidateMode: false,
+            ...(io.capBaselinePath !== undefined ? { baselinePath: io.capBaselinePath } : {}),
+          });
+          if (!capAudit.skipped) {
+            stagedCapEvidence = {
+              ...capAudit,
+              evaluatedOnStagedExpected: true,
+            };
+          }
+        }
+      }
+    }
+    capabilityEvidence = stagedCapEvidence;
+    if (capabilityEvidence === undefined && hasSubagentStatsDeclaration(engine)) {
+      const capAudit = auditCandidateWithEffectiveBaseline({
+        candidateRoot: stagedRoot,
+        baselineRoot,
+        engine,
+        candidateScenarios: scenarios,
+        candidateMode: true,
+        ...(io.capBaselinePath !== undefined ? { baselinePath: io.capBaselinePath } : {}),
+      });
+      if (!capAudit.skipped) {
+        capabilityEvidence = {
+          ...capAudit,
+          evaluatedOnStagedExpected: false,
+        };
       }
     }
   } finally {
@@ -1445,7 +1540,7 @@ export function evaluateCandidate(args, io = {}) {
   })();
 
   const acceptedScenarios = acceptStructuralChanges(rows, args.acceptStructuralChange);
-  const verdict = aggregateVerdict(rows);
+  const verdict = capabilityEvidence?.hardBlocking ? 'BLOCKED' : aggregateVerdict(rows);
   const report = {
     engine,
     candidateRoot: root,
@@ -1476,10 +1571,12 @@ export function evaluateCandidate(args, io = {}) {
           row.structural?.verdict === 'INCONCLUSIVE',
       ),
       missingBaseline: rows.some((row) => row.structural?.skipped === true),
+      capabilityEvidenceBlocking: capabilityEvidence?.hardBlocking === true,
       // 事实口径不变（结构差异确实存在）；另记「谁被人工审阅接受」，供晋级闸判定与台账留痕。
       structuralAccepted: acceptedScenarios.length > 0,
       acceptedScenarios,
     },
+    ...(capabilityEvidence === undefined ? {} : { capabilityEvidence }),
     ...(acceptedScenarios.length === 0
       ? {}
       : {
@@ -1579,6 +1676,20 @@ export function formatMarkdown(report) {
     }
   }
   lines.push(...formatExpectedDiffMarkdown(report.expectedDiff));
+  if (report.capabilityEvidence !== undefined) {
+    const ce = report.capabilityEvidence;
+    const c = ce.counts ?? {};
+    lines.push(
+      '',
+      '## Capability Evidence Audit (`subagent.stats`)',
+      '',
+      `- proven=${c.proven ?? 0} / unproven=${c.unproven ?? 0} / deferred=${c.deferred ?? 0} / unobserved=${c.unobserved ?? 0} / not-applicable=${c.notApplicable ?? 0} / contradiction=${ce.contradictions?.length ?? c.contradiction ?? 0} / regressions=${ce.regressions?.length ?? 0} / sideChannelErrors=${ce.sideChannelErrors?.length ?? 0} / baselineErrors=${ce.baselineErrors?.length ?? 0}`,
+      ...(ce.contradictions ?? []).map((item) => `- [HARD] ${item.code} ${item.key}: ${item.detail}`),
+      ...(ce.regressions ?? []).map((item) => `- [HARD] ${item.code} ${item.key}: ${item.detail}`),
+      ...(ce.sideChannelErrors ?? []).map((item) => `- [HARD] SIDE_CHANNEL_ERROR ${item.engine ?? ''}/${item.scenario ?? ''}: ${JSON.stringify(item.error ?? item)}`),
+      ...(ce.baselineErrors ?? []).map((item) => `- [HARD] ${item.code} ${item.key ?? ''}: ${item.detail}`),
+    );
+  }
   lines.push(
     '',
     '## 边界',

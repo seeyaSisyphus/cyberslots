@@ -349,6 +349,26 @@ export function writeRecording(outputDir, recorder, meta, options = {}) {
     ...(meta.capabilityProbe && typeof meta.capabilityProbe === 'object'
       ? { capabilityProbe: meta.capabilityProbe }
       : {}),
+    ...(meta.sideChannelSchema && typeof meta.sideChannelSchema === 'object'
+      ? { sideChannelSchema: meta.sideChannelSchema }
+      : {}),
+    ...(meta.sideChannelError && typeof meta.sideChannelError === 'object'
+      ? {
+          sideChannelError: {
+            binding: String(meta.sideChannelError.binding ?? ''),
+            code: String(meta.sideChannelError.code ?? 'SIDE_CHANNEL_ERROR'),
+            ...(typeof meta.sideChannelError.malformedLines === 'number'
+              ? { malformedLines: meta.sideChannelError.malformedLines }
+              : {}),
+            ...(typeof meta.sideChannelError.readErrors === 'number'
+              ? { readErrors: meta.sideChannelError.readErrors }
+              : {}),
+            ...(typeof meta.sideChannelError.parsedRecords === 'number'
+              ? { parsedRecords: meta.sideChannelError.parsedRecords }
+              : {}),
+          },
+        }
+      : {}),
     ...(typeof meta.modelId === 'string' && meta.modelId !== '' ? { modelId: meta.modelId } : {}),
   };
   atomicWriteFile(join(outputDir, 'snapshot.json'), `${JSON.stringify(snapshot, null, 2)}\n`);

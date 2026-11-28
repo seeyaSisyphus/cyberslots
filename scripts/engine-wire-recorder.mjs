@@ -36,6 +36,7 @@ import {
   writeRecording,
 } from './engine-recorders/constants.mjs';
 import {
+  extractSanitizedSideChannelSchema,
   probeEngineVersion,
   runEngine,
   runPreflightProbe,
@@ -97,6 +98,7 @@ export {
   createScenarioObserver,
   engineDefaults,
   errorDigest,
+  extractSanitizedSideChannelSchema,
   hasRecordedFixture,
   installFetchTap,
   installWsTap,
@@ -286,6 +288,14 @@ export const SCENARIO_DEFINITIONS = Object.freeze({
       'Call your native task/subagent tool immediately as your first action. Do not read files, ' +
       'do not run any shell command, do not inspect the workspace. Delegate this exact task to ' +
       'exactly one subagent: reply with exactly SUBAGENT_OK. Then report the subagent result.',
+  }),
+  'subagent-stats': Object.freeze({
+    prompt:
+      'Call your native task/subagent tool immediately as your first action to spawn ONE subagent. ' +
+      'Do not read WIRE_SUBAGENT_PROBE.txt yourself; instruct the subagent to use a read-only file ' +
+      'tool to read WIRE_SUBAGENT_PROBE.txt in the workspace and return the exact token inside it. ' +
+      'Wait for the subagent to finish, then report that token in your final reply.',
+    coverage: 'extra',
   }),
   todowrite: Object.freeze({
     prompt:
@@ -498,6 +508,7 @@ async function recordScenario(args, deps = {}) {
   let restoreEnv = () => {};
   let restoreFetch = () => {};
   let restoreWs = () => {};
+  let createdProbeFile;
   try {
     const plan = createIsolationPlan({
       tempRoot,
@@ -511,6 +522,20 @@ async function recordScenario(args, deps = {}) {
       );
     }
     restoreEnv = applyIsolationPlan(plan);
+    if (args.scenario === 'subagent-stats') {
+      const probePath = join(plan.workspace, 'WIRE_SUBAGENT_PROBE.txt');
+      if (existsSync(probePath)) {
+        if (plan.cwdMode === 'explicit') {
+          throw new EngineWireRecorderError(
+            RecorderErrorCode.RECORD_FAILED,
+            `subagent-stats: ${probePath} 已存在；拒绝覆盖显式 --cwd 工作区已有文件`,
+          );
+        }
+      } else {
+        writeFileSync(probePath, 'SUBAGENT_TOOL_PROBE_OK\n', 'utf8');
+        createdProbeFile = probePath;
+      }
+    }
     const defaults = engineDefaults(args.engine);
     const recorder = new WireRecorder({
       pathTokens: plan.pathTokens,
@@ -520,13 +545,17 @@ async function recordScenario(args, deps = {}) {
       `[engine-wire-recorder] 真实会话提醒：将启动真实引擎并产生模型用量/费用 ` +
         `(home=${plan.homeMode}, cwd=${plan.cwdMode}, configProfile=${args.configProfile}, scenario=${args.scenario})`,
     );
-    const bundle = await buildRecorderBundle(tempRoot, plan.electronHome, args.engine);
-    const mod = await import(`${pathToFileURL(bundle).href}?v=${Date.now()}`);
+    const buildBundle = deps.buildBundleFn ?? buildRecorderBundle;
+    const bundle = await buildBundle(tempRoot, plan.electronHome, args.engine);
+    const mod = deps.importBundleFn
+      ? await deps.importBundleFn(bundle)
+      : await import(`${pathToFileURL(bundle).href}?v=${Date.now()}`);
     if (args.skipPreflight !== true) {
       const preflightFn = deps.preflightFn ?? runPreflightProbe;
       await preflightFn({ engine: args.engine, mod, args });
     }
-    const engineVersion = args.engineVersion ?? (await probeEngineVersion(mod, args.engine));
+    const probeVersion = deps.probeVersionFn ?? probeEngineVersion;
+    const engineVersion = args.engineVersion ?? (await probeVersion(mod, args.engine));
     restoreFetch = installFetchTap(recorder);
     restoreWs = installWsTap(mod.WebSocket, recorder);
     const idleLimitMs = (args.idleTimeoutSec ?? 240) * 1000;
@@ -561,14 +590,22 @@ async function recordScenario(args, deps = {}) {
             console.error(`[engine-wire-recorder] 静默中止的现场落盘失败：${String(err)}`);
           }
         }
+        if (createdProbeFile) {
+          try {
+            rmSync(createdProbeFile, { force: true });
+          } catch {
+            /* best effort before forced exit */
+          }
+        }
         process.exit(2);
       }, 5000);
       idleTimer.unref?.();
     });
     let report;
     try {
+      const runEngineFn = deps.runEngineFn ?? runEngine;
       report = await Promise.race([
-        runEngine(mod, args.engine, args, recorder, plan),
+        runEngineFn(mod, args.engine, args, recorder, plan),
         idleGuard,
       ]);
     } finally {
@@ -626,6 +663,12 @@ async function recordScenario(args, deps = {}) {
         isolation: { home: plan.homeMode, cwd: plan.cwdMode },
         ...(args.modelId ? { modelId: args.modelId } : {}),
         ...(Array.isArray(report.phases) ? { phases: report.phases } : {}),
+        ...(report.sideChannelSchema && typeof report.sideChannelSchema === 'object'
+          ? { sideChannelSchema: report.sideChannelSchema }
+          : {}),
+        ...(report.sideChannelError && typeof report.sideChannelError === 'object'
+          ? { sideChannelError: report.sideChannelError }
+          : {}),
         ...(report.controlPlane
           ? {
               capabilityProbe: {
@@ -652,6 +695,7 @@ async function recordScenario(args, deps = {}) {
     restoreFetch();
     restoreWs();
     restoreEnv();
+    if (createdProbeFile) rmSync(createdProbeFile, { force: true });
     await sleep(TRAILING_SETTLE_MS);
     rmSync(tempRoot, { recursive: true, force: true });
   }

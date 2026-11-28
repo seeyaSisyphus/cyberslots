@@ -77,6 +77,7 @@ export interface OpencodeSubagentsHost {
   markStepUsage: () => void;
   onChildPermissionAsked: (childSessionId: string, permission: OpencodeDecodedPermissionAsked) => void;
   onChildFormEvent: (childSessionId: string, event: OpencodeDecodedFormEvent) => void;
+  onSseTap?: (event: { type: string; data: Record<string, unknown> }) => void;
   subagentCardProfile?: SubagentCardKernelProfile;
 }
 export class OpencodeSubagents {
@@ -208,6 +209,12 @@ export class OpencodeSubagents {
   /** 子会话 SSE 事件 → 父卡过程流 / 子代理用量 / 权限与表单转发。 */
   onChildSse(childSessionId: string, view: ChildSubagentView, evt: OpencodeSseEvent): void {
     if (this.childSessions.get(childSessionId) !== view) return;
+    // 录制器旁路：只读透传子会话原始 SSE，不改 evt，也不允许旁路抛错阻断子会话消费。
+    try {
+      this.host.onSseTap?.({ type: evt.type, data: (evt.data ?? {}) as Record<string, unknown> });
+    } catch {
+      /* 采集是旁路：失败不许影响真实事件处理 */
+    }
     const outcome = decodeOpencodeInboundSse(evt, {
       census: this.host.census,
       isChild: true,

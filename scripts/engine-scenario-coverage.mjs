@@ -628,13 +628,58 @@ function parseEngineDeclMapFromObject(objLiteral, itemKeyName) {
   return byEngine;
 }
 
-/** 从 `src/shared/engineCapabilities.ts` 精确解析 `ENGINE_CAPABILITIES` 与 `SUBAGENT_CARD_FIELDS` 三态明细。 */
+function parseSubagentStatsMapFromObject(objLiteral) {
+  const byEngine = {};
+  for (const engProp of objLiteral.properties) {
+    if (!ts.isPropertyAssignment(engProp)) continue;
+    const eng = astPropName(engProp);
+    const engObj = unwrapAstExpr(engProp.initializer);
+    if (!eng || !engObj || !ts.isObjectLiteralExpression(engObj)) continue;
+    const unsupported = [];
+    const native = [];
+    for (const fieldProp of engObj.properties) {
+      if (!ts.isPropertyAssignment(fieldProp)) continue;
+      const field = astPropName(fieldProp);
+      const memberObj = unwrapAstExpr(fieldProp.initializer);
+      if (!field || !memberObj || !ts.isObjectLiteralExpression(memberObj)) continue;
+      let declNode;
+      let unsupportedCause;
+      let evidenceBinding = '';
+      for (const mp of memberObj.properties) {
+        if (!ts.isPropertyAssignment(mp)) continue;
+        const k = astPropName(mp);
+        if (k === 'declaration') declNode = mp.initializer;
+        else if (k === 'unsupportedCause') unsupportedCause = evalAstString(mp.initializer);
+        else if (k === 'evidenceBinding') evidenceBinding = evalAstString(mp.initializer) ?? '';
+      }
+      const parsed = declNode ? parseCapabilityDeclNode(declNode) : undefined;
+      if (!parsed) continue;
+      if (parsed.state === 'unsupported') {
+        unsupported.push({
+          field,
+          reason: parsed.reason,
+          ui: parsed.ui,
+          ...(unsupportedCause ? { unsupportedCause } : {}),
+          evidenceBinding,
+        });
+      } else if (parsed.state === 'native') {
+        native.push(field);
+      }
+    }
+    byEngine[eng] = { unsupported, native };
+  }
+  return byEngine;
+}
+
+/** 从 `src/shared/engineCapabilities.ts` 精确解析 `ENGINE_CAPABILITIES`、`SUBAGENT_CARD_FIELDS` 与 `SUBAGENT_STATS_CAPABILITIES`。 */
 export function parseCapabilityDeclarationsByEngine(capSource) {
   const capObj = findExportedObjectLiteral(capSource, 'ENGINE_CAPABILITIES');
   const subObj = findExportedObjectLiteral(capSource, 'SUBAGENT_CARD_FIELDS');
+  const statsObj = findExportedObjectLiteral(capSource, 'SUBAGENT_STATS_CAPABILITIES');
   return {
     capabilities: capObj ? parseEngineDeclMapFromObject(capObj, 'face') : {},
     subagentFields: subObj ? parseEngineDeclMapFromObject(subObj, 'field') : {},
+    subagentStats: statsObj ? parseSubagentStatsMapFromObject(statsObj) : {},
   };
 }
 
@@ -763,6 +808,13 @@ export const UPSTREAM_AUDIT_SOURCES = Object.freeze({
       'agy --help / agy acp --help',
       'ACP initialize 握手（agentCapabilities / promptCapabilities / configOptions / availableModels）',
     ]),
+    sideChannels: Object.freeze([
+      Object.freeze({
+        binding: 'antigravity.subagent.brain',
+        pathTemplate: '.gemini/antigravity-cli/brain/<childId>/.system_generated/logs/transcript_full.jsonl',
+        note: '子代理 brain 转录（含 PLANNER_RESPONSE model / tokens / created_at / tool_calls）',
+      }),
+    ]),
   }),
   claude: Object.freeze({
     kind: 'closed-source',
@@ -807,7 +859,7 @@ export function buildUnsupportedCapabilityAudit(engine, options = {}) {
       ? JSON.parse(readFileSync(options.gapsFile ?? PATHS.gapsFile, 'utf8'))
       : {});
 
-  const { capabilities, subagentFields } = parseCapabilityDeclarationsByEngine(capSource);
+  const { capabilities, subagentFields, subagentStats } = parseCapabilityDeclarationsByEngine(capSource);
   if (!Object.prototype.hasOwnProperty.call(capabilities, engine)) {
     const known = Object.keys(capabilities).join(' / ') || '(无)';
     throw new Error(`未在 ENGINE_CAPABILITIES 中找到引擎 ${String(engine)}（已知：${known}）`);
@@ -816,11 +868,16 @@ export function buildUnsupportedCapabilityAudit(engine, options = {}) {
   const unsupportedFaces = capabilities[engine].unsupported;
   const emulatedFaces = capabilities[engine].emulated;
   const unsupportedSubagentFields = subagentFields[engine]?.unsupported ?? [];
+  const unsupportedSubagentStats = subagentStats[engine]?.unsupported ?? [];
+  const deferredSubagentStats = unsupportedSubagentStats.filter(
+    (item) => item?.unsupportedCause === 'client-not-connected',
+  ).length;
   const waivedParityFaces = waivedByEngine[engine] ?? [];
   const unrecordableScenarios = (gapsData.unrecordable ?? [])
     .filter((item) => item?.engine === engine)
     .map((item) => ({ scenario: String(item.scenario ?? ''), reason: String(item.reason ?? '') }));
   const upstreamSource = resolveUpstreamAuditSource(engine, { repoRoot: options.repoRoot ?? ROOT });
+  const sideChannels = Array.isArray(upstreamSource?.sideChannels) ? [...upstreamSource.sideChannels] : [];
 
   return {
     engine,
@@ -828,18 +885,23 @@ export function buildUnsupportedCapabilityAudit(engine, options = {}) {
     unsupportedFaces,
     emulatedFaces,
     unsupportedSubagentFields,
+    unsupportedSubagentStats,
+    sideChannels,
     waivedParityFaces,
     unrecordableScenarios,
     counts: {
       unsupportedFaces: unsupportedFaces.length,
       emulatedFaces: emulatedFaces.length,
       unsupportedSubagentFields: unsupportedSubagentFields.length,
+      unsupportedSubagentStats: unsupportedSubagentStats.length,
+      deferredSubagentStats,
       waivedParityFaces: waivedParityFaces.length,
       unrecordableScenarios: unrecordableScenarios.length,
       total:
         unsupportedFaces.length +
         emulatedFaces.length +
         unsupportedSubagentFields.length +
+        unsupportedSubagentStats.length +
         waivedParityFaces.length +
         unrecordableScenarios.length,
     },
@@ -869,11 +931,16 @@ export function classifyVersionJump(fromVersion, toVersion) {
   return { kind: 'patch', from, to };
 }
 
-const CAPABILITY_SURFACE_FIELD_RE =
-  /(?:^|[._$/-])(?:capabilit|promptCapabilit|tools|commands|slash_commands|skills|methods|configOptions|agent_config|steer|plan|compact|fork|goal|swarm|tower|subagent|thinking|effort|modes|permissionMode|mcp)/i;
+export const CAPABILITY_SURFACE_FIELD_RE =
+  /(?:^|[._$/-])(?:capabilit(?:y|ies)?|promptCapabilit(?:y|ies)?|tools|commands|slash_commands|skills|methods|configOptions|agent_config|steer|plan|compact|fork|goal|swarm|tower|subagent|thinking|effort|modes|permissionMode|mcp|sessionStats|tokenUsage|totalTokens|totalToolUseCount|totalDurationMs|toolCalls|tool_use_result|subagent_progress|stepMetrics|subagentTiming)(?=$|[._$/-])/i;
 
-/** 从帧普查差异与显式协议新增面中提取「可能解锁旧能力」的新增协议/能力位信号。 */
-export function detectCapabilitySurfaceSignals({ censusDiff, protocolDiffAdded = [] } = {}) {
+/** 从帧普查差异、旁路结构差、能力证据差与显式协议新增面中提取「可能解锁旧能力」的信号。 */
+export function detectCapabilitySurfaceSignals({
+  censusDiff,
+  protocolDiffAdded = [],
+  sideChannelDiff,
+  capabilityEvidenceDiff,
+} = {}) {
   const signals = [];
   if (censusDiff && typeof censusDiff === 'object') {
     const addedFrames = Array.isArray(censusDiff.frameTypesAdded) ? censusDiff.frameTypesAdded : [];
@@ -898,6 +965,49 @@ export function detectCapabilitySurfaceSignals({ censusDiff, protocolDiffAdded =
       signals.push(`新增能力/协议字段：${capabilityFieldHits.slice(0, 8).join(', ')}`);
     }
   }
+  if (Array.isArray(sideChannelDiff?.addedKeys) && sideChannelDiff.addedKeys.length > 0) {
+    signals.push(`sideChannelSchema 新增键：${sideChannelDiff.addedKeys.slice(0, 8).join(', ')}`);
+  }
+  if (Array.isArray(sideChannelDiff?.removedKeys) && sideChannelDiff.removedKeys.length > 0) {
+    signals.push(`sideChannelSchema 消失键：${sideChannelDiff.removedKeys.slice(0, 8).join(', ')}`);
+  }
+  const newlyObservedUnsupported = [
+    ...(Array.isArray(capabilityEvidenceDiff?.addedObservedUnsupported)
+      ? capabilityEvidenceDiff.addedObservedUnsupported
+      : []),
+    ...(Array.isArray(capabilityEvidenceDiff?.newlyObservedUnsupported)
+      ? capabilityEvidenceDiff.newlyObservedUnsupported
+      : []),
+    ...(Array.isArray(capabilityEvidenceDiff?.contradictions)
+      ? capabilityEvidenceDiff.contradictions
+          .map((item) => (typeof item === 'string' ? item : item?.key))
+          .filter(Boolean)
+      : []),
+  ];
+  if (newlyObservedUnsupported.length > 0) {
+    signals.push(`能力证据新观测未支持来源：${[...new Set(newlyObservedUnsupported)].slice(0, 8).join(', ')}`);
+  }
+  const sideChannelErrs = Array.isArray(capabilityEvidenceDiff?.sideChannelErrors)
+    ? capabilityEvidenceDiff.sideChannelErrors
+        .map((item) => {
+          if (typeof item === 'string') return item;
+          const prefix = [item?.engine, item?.scenario].filter(Boolean).join('/');
+          const code = item?.error?.code ?? item?.code ?? 'SIDE_CHANNEL_ERROR';
+          return prefix ? `${prefix}:${code}` : code;
+        })
+        .filter(Boolean)
+    : [];
+  if (sideChannelErrs.length > 0) {
+    signals.push(`旁路采集错误：${[...new Set(sideChannelErrs)].slice(0, 8).join(', ')}`);
+  }
+  const droppedSources = Array.isArray(capabilityEvidenceDiff?.sourceDropped)
+    ? capabilityEvidenceDiff.sourceDropped
+        .map((item) => (typeof item === 'string' ? item : item?.key))
+        .filter(Boolean)
+    : [];
+  if (droppedSources.length > 0) {
+    signals.push(`能力证据来源消失：${[...new Set(droppedSources)].slice(0, 8).join(', ')}`);
+  }
   if (Array.isArray(protocolDiffAdded) && protocolDiffAdded.length > 0) {
     signals.push(`protocol:diff 新增面：${protocolDiffAdded.slice(0, 8).join(', ')}`);
   }
@@ -916,11 +1026,18 @@ export function assessUnsupportedCapabilityRecheck({
   toVersion,
   censusDiff,
   protocolDiffAdded,
+  sideChannelDiff,
+  capabilityEvidenceDiff,
   audit,
   ...auditOptions
 }) {
   const versionJump = classifyVersionJump(fromVersion, toVersion);
-  const surfaceSignals = detectCapabilitySurfaceSignals({ censusDiff, protocolDiffAdded });
+  const surfaceSignals = detectCapabilitySurfaceSignals({
+    censusDiff,
+    protocolDiffAdded,
+    sideChannelDiff,
+    capabilityEvidenceDiff,
+  });
   const reasons = [];
   if (versionJump.kind === 'major') {
     reasons.push(`主版本跃迁（${versionJump.from} → ${versionJump.to}）`);
@@ -1056,6 +1173,24 @@ function selftest() {
           "  engone: {\n" +
           "    stats: U('协议不提供子代理用量统计字段', '展示用量不可得'),\n" +
           "  },\n" +
+          "};\n" +
+          "export const SUBAGENT_STATS_CAPABILITIES = {\n" +
+          "  engone: {\n" +
+          "    totalTokens: {\n" +
+          "      declaration: U('无子代理 token 字段', '不展示'),\n" +
+          "      unsupportedCause: 'protocol-absent',\n" +
+          "      evidenceBinding: 'engone.subagent.tokens',\n" +
+          "    },\n" +
+          "    totalDurationMs: {\n" +
+          "      declaration: U('wire 已有 durationMs 但本端暂未接线', '回退展示'),\n" +
+          "      unsupportedCause: 'client-not-connected',\n" +
+          "      evidenceBinding: 'engone.subagent.duration',\n" +
+          "    },\n" +
+          "    totalToolUseCount: {\n" +
+          "      declaration: N('f', 't3'),\n" +
+          "      evidenceBinding: 'engone.subagent.tools',\n" +
+          "    },\n" +
+          "  },\n" +
           "};\n",
       );
       writeFileSync(
@@ -1075,6 +1210,8 @@ function selftest() {
       assertEq(audit.counts.unsupportedFaces, 1, 'S1b 解析 unsupported 能力面');
       assertEq(audit.counts.emulatedFaces, 1, 'S1b 解析 emulated 能力面');
       assertEq(audit.counts.unsupportedSubagentFields, 1, 'S1b 解析 unsupported 子代理字段');
+      assertEq(audit.counts.unsupportedSubagentStats, 2, 'S1b 解析 unsupported stats 子键');
+      assertEq(audit.counts.deferredSubagentStats, 1, 'S1b 统计 client-not-connected 延迟子键');
       assertEq(audit.counts.waivedParityFaces, 1, 'S1b 解析 waived 矩阵面');
       assertEq(audit.counts.unrecordableScenarios, 1, 'S1b 解析 unrecordable 场景');
       let unknownEngineRejected = false;
@@ -1126,10 +1263,40 @@ function selftest() {
           engine: 'engone',
           fromVersion: '2.1.322',
           toVersion: '2.1.323',
-          censusDiff: { frameTypesAdded: [], unclassifiedFrames: [], fieldDiffs: { 'in:proc:result': { addedFields: ['served_by_host'] } } },
+          censusDiff: { frameTypesAdded: [], unclassifiedFrames: [], fieldDiffs: { 'in:proc:result': { addedFields: ['served_by_host', 'model', 'duration', 'cost'] } } },
         }).level,
         'none',
-        '普通 patch 且无能力位/新帧信号不应误触发',
+        '普通 patch 且无高信噪比能力位/新帧信号（含裸 model/duration/cost）不应误触发',
+      );
+      assertEq(
+        assessUnsupportedCapabilityRecheck({
+          engine: 'engone',
+          fromVersion: '2.1.322',
+          toVersion: '2.1.323',
+          sideChannelDiff: { addedKeys: ['tool_calls'] },
+        }).level,
+        'required',
+        'sideChannelDiff 新增键必须触发 required',
+      );
+      assertEq(
+        assessUnsupportedCapabilityRecheck({
+          engine: 'engone',
+          fromVersion: '2.1.322',
+          toVersion: '2.1.323',
+          capabilityEvidenceDiff: { addedObservedUnsupported: ['engone.totalDurationMs'] },
+        }).level,
+        'required',
+        'capabilityEvidenceDiff 新观测未支持来源必须触发 required',
+      );
+      assertEq(
+        assessUnsupportedCapabilityRecheck({
+          engine: 'engone',
+          fromVersion: '2.1.322',
+          toVersion: '2.1.323',
+          censusDiff: { frameTypesAdded: [], unclassifiedFrames: [], fieldDiffs: { 'in:proc:turn/completed': { addedFields: ['params.turn.totalDurationMs'] } } },
+        }).level,
+        'required',
+        '新增高信噪比复合 stats 字段 totalDurationMs 必须触发 required',
       );
       assertEq(
         assessUnsupportedCapabilityRecheck({ engine: 'engone', fromVersion: '2.7.2', toVersion: '2.7.2' }).level,
@@ -1156,7 +1323,46 @@ function selftest() {
       } else {
         assertEq(src.changelogUrl.startsWith('https://'), true, `${eng} 闭源配置需含官方 HTTPS changelog URL`);
       }
+      if (Array.isArray(src.sideChannels)) {
+        for (const sc of src.sideChannels) {
+          assertEq(!sc.pathTemplate.startsWith('/'), true, `${eng} sideChannels 不得包含绝对路径`);
+        }
+      }
     }
+    const agyAudit = buildUnsupportedCapabilityAudit('antigravity');
+    assertEq((agyAudit.sideChannels?.length ?? 0) > 0, true, 'antigravity S1b 清单需列出 brain 旁路信道');
+    const noNoiseSignals = detectCapabilitySurfaceSignals({
+      censusDiff: {
+        frameTypesAdded: [],
+        unclassifiedFrames: [],
+        fieldDiffs: { turn_started: { addedFields: ['params.planType', 'params.toolsTokens'] } },
+      },
+    });
+    assertEq(noNoiseSignals.length, 0, 'planType / toolsTokens 不得误触发能力面字段信号');
+    const subagentTimingSignals = detectCapabilitySurfaceSignals({
+      censusDiff: {
+        frameTypesAdded: [],
+        unclassifiedFrames: [],
+        fieldDiffs: { 'in:http:projections': { addedFields: ['values.subagentTiming.settledMs'] } },
+      },
+    });
+    assertEq(subagentTimingSignals.length > 0, true, 'subagentTiming 新增字段必须触发 S1b 能力面信号');
+    const sideErrSignals = detectCapabilitySurfaceSignals({
+      capabilityEvidenceDiff: {
+        sideChannelErrors: [{ engine: 'antigravity', scenario: 'subagent-stats', error: { code: 'SIDE_CHANNEL_CORRUPT' } }],
+      },
+    });
+    assertEq(sideErrSignals.length > 0, true, 'capabilityEvidenceDiff.sideChannelErrors 必须触发 S1b 信号');
+    const droppedSignals = detectCapabilitySurfaceSignals({
+      capabilityEvidenceDiff: {
+        sourceDropped: [{ key: 'claude.totalTokens' }],
+      },
+    });
+    assertEq(droppedSignals.length > 0, true, 'capabilityEvidenceDiff.sourceDropped 必须触发 S1b 信号');
+    const removedSideSignals = detectCapabilitySurfaceSignals({
+      sideChannelDiff: { addedKeys: [], removedKeys: ['antigravity.subagent.brain:input_tokens'] },
+    });
+    assertEq(removedSideSignals.length > 0, true, 'sideChannelDiff removedKeys 必须触发 S1b 退化信号');
     console.log('engine-scenario-coverage selftest：全部通过');
   } finally {
     rmSync(root, { recursive: true, force: true });

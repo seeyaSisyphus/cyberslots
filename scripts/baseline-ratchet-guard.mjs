@@ -4,7 +4,7 @@ import { copyFileSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { auditBaselineRegistry, detectBaselineRegression, REGISTERED_BASELINE_SCHEMAS } from './lib/baselineDiff.mjs';
+import { auditBaselineRegistry, detectBaselineRegression, REGISTERED_BASELINE_SCHEMAS, validateBaselineDocument } from './lib/baselineDiff.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 function parseArgs(argv) {
@@ -69,6 +69,7 @@ function selftest() {
       ['scripts/engine-fixture-baseline.json', { base: 'a'.repeat(40), reason: 'old' }, { base: 'b'.repeat(40), reason: 'fixture repair' }],
       ['scripts/engine-literals-baseline.json', { counts: { kimi: 2 }, history: [{ total: 2 }] }, { counts: {}, history: [{ total: 0 }] }],
       ['scripts/tracked-artifacts-baseline.json', { violations: [{ path: 'a', rule: 'probe' }] }, { violations: [] }],
+      ['scripts/engine-capability-evidence-baseline.json', { unproven: ['a.b', 'c.d'] }, { unproven: ['a.b'] }],
     ];
     for (const [rel, before, after] of extraTightening) {
       const got = detectBaselineRegression(rel, before, after);
@@ -84,9 +85,28 @@ function selftest() {
       ['scripts/engine-onboarding-baseline.json', { recordEngineIdFiles: ['a.test.ts'] }, { recordEngineIdFiles: [] }],
       ['scripts/rpc-wire-baseline.json', { unresolvedCalls: 0 }, { unresolvedCalls: 1 }],
       ['scripts/oxlint-baseline.json', { violations: [] }, null],
+      ['scripts/engine-capability-evidence-baseline.json', { unproven: ['a.b'] }, { unproven: ['a.b', 'x.y'] }],
+      ['scripts/engine-capability-evidence-baseline.json', { unproven: ['a.b'] }, { unproven: 'not-an-array' }],
+      ['scripts/engine-capability-evidence-baseline.json', null, { unproven: ['a.b'] }],
+      ['scripts/engine-capability-evidence-baseline.json', { unproven: [] }, { unproven: [], contradictions: ['kimi.totalTokens'] }],
+      ['scripts/engine-capability-evidence-baseline.json', { unproven: [] }, { unproven: [], contradictions: 'bad' }],
+      ['scripts/engine-capability-evidence-baseline.json', { unproven: [] }, { unproven: [], contradictions: {} }],
     ];
     for (const [rel, before, after] of regressions) {
       if (!detectBaselineRegression(rel, before, after).length) failures.push(`膨胀/删除未被阻断 ${rel}`);
+    }
+    if (detectBaselineRegression('scripts/engine-capability-evidence-baseline.json', null, { unproven: [] }).length) {
+      failures.push('新建零债务 capability-evidence 基线被误报');
+    }
+    for (const badDoc of [
+      { unproven: [], contradictions: ['kimi.totalTokens'] },
+      { unproven: [], contradictions: 'bad' },
+      { unproven: [], contradictions: {} },
+      { unproven: [], contradictions: 1 },
+    ]) {
+      if (!validateBaselineDocument('scripts/engine-capability-evidence-baseline.json', badDoc).length) {
+        failures.push(`畸形/非空 contradictions 未被 validateBaselineDocument 拦截：${JSON.stringify(badDoc)}`);
+      }
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

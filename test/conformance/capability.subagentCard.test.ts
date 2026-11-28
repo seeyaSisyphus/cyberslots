@@ -63,6 +63,8 @@ import {
 import {
   SUBAGENT_CARD_FIELD_IDS,
   SUBAGENT_CARD_FIELDS,
+  SUBAGENT_STATS_CAPABILITIES,
+  SUBAGENT_STATS_FIELD_IDS,
   type SubagentCardFieldId,
 } from '@shared/engineCapabilities';
 import { foldMessages } from '@shared/messageFold';
@@ -105,9 +107,14 @@ const nativesOf = (field: SubagentCardFieldId): CapabilityEngine[] =>
  * 断言之后跑）。这是刻意取舍：换取「清单不可能撒谎」。
  */
 const COVERED = new Set<string>();
+const COVERED_STATS = new Set<string>();
 /** 登记「本格已被真实断言覆盖」。 */
 const cover = (...cells: string[]): void => {
   for (const c of cells) COVERED.add(c);
+};
+/** 登记「stats 子键已被真实断言覆盖」。 */
+const coverStats = (...cells: string[]): void => {
+  for (const c of cells) COVERED_STATS.add(c);
 };
 
 /**
@@ -804,6 +811,7 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
     expect(stats?.totalDurationMs).toBe(1200);
     expect(stats?.totalToolUseCount).toBe(7);
     cover('claude.stats');
+    coverStats('claude.totalTokens', 'claude.totalDurationMs', 'claude.totalToolUseCount');
     await p.dispose();
   });
 
@@ -824,6 +832,7 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
     expect(stats?.totalToolUseCount).toBeUndefined();
     expect(stats?.totalDurationMs).toBeUndefined();
     cover('opencode.stats');
+    coverStats('opencode.totalTokens');
     await p.dispose();
   });
 
@@ -835,6 +844,7 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
     expect(stats?.totalDurationMs).toBeUndefined();
     expect(stats?.totalToolUseCount).toBe(4);
     cover('dsh.stats');
+    coverStats('dsh.totalTokens', 'dsh.totalToolUseCount');
     await p.dispose();
   });
 
@@ -846,8 +856,11 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
     const sub = cardContent(p.events)?.subagent as Json | undefined;
     const stats = sub?.stats as Json | undefined;
     expect(stats?.totalTokens).toBe(5384);
+    expect(typeof stats?.totalDurationMs).toBe('number');
+    expect(stats?.totalDurationMs).toBeGreaterThanOrEqual(0);
     expect(stats?.totalToolUseCount).toBe(0);
     cover('omp.stats');
+    coverStats('omp.totalTokens', 'omp.totalDurationMs', 'omp.totalToolUseCount');
     await p.dispose();
   });
 
@@ -958,6 +971,7 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
     const stats = (cardContent(p.events)?.subagent as Json | undefined)?.stats as Json | undefined;
     expect(stats).toEqual({ totalTokens: 130, totalToolUseCount: 1 });
     cover('kimi.stats');
+    coverStats('kimi.totalTokens', 'kimi.totalToolUseCount');
     await p.dispose();
   });
 
@@ -990,6 +1004,7 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
     expect(stats).toEqual({ totalTokens: 150 });
     expect(stats?.totalToolUseCount).toBeUndefined();
     cover('codex.stats');
+    coverStats('codex.totalTokens');
     await p.dispose();
   });
 
@@ -1069,6 +1084,7 @@ describe('conformance · 子代理卡字段（用量 stats）', () => {
       const stats = (cardContent(h.events)?.subagent as Json | undefined)?.stats as Json | undefined;
       expect(stats).toEqual({ totalTokens: 575, totalDurationMs: 5_000, totalToolUseCount: 1 });
       cover('antigravity.stats');
+      coverStats('antigravity.totalTokens', 'antigravity.totalDurationMs', 'antigravity.totalToolUseCount');
     } finally {
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
@@ -1626,5 +1642,23 @@ describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
     expect(missing, `字段级 native 但本包无断言：${missing.join(', ')}`).toEqual([]);
     // 自检：登记表非空且确实登记了格子（防 cover() 被删后本用例空转）。
     expect(COVERED.size).toBeGreaterThan(20);
+
+    const missingStats: string[] = [];
+    for (const e of ENGINES) {
+      for (const f of SUBAGENT_STATS_FIELD_IDS) {
+        if (SUBAGENT_STATS_CAPABILITIES[e][f].declaration.state !== 'native') continue;
+        if (!COVERED_STATS.has(`${e}.${f}`)) missingStats.push(`${e}.${f}`);
+      }
+    }
+    expect(missingStats, `stats 子键 native 但本包无逐键断言：${missingStats.join(', ')}`).toEqual([]);
+    const expectedNativeStatsCount = ENGINES.reduce(
+      (acc, e) =>
+        acc +
+        SUBAGENT_STATS_FIELD_IDS.filter(
+          (f) => SUBAGENT_STATS_CAPABILITIES[e][f].declaration.state === 'native',
+        ).length,
+      0,
+    );
+    expect(COVERED_STATS.size).toBe(expectedNativeStatsCount);
   });
 });

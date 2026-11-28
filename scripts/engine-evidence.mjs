@@ -34,6 +34,11 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  SUBAGENT_STATS_SCENARIOS,
+  auditCandidateWithEffectiveBaseline,
+  hasSubagentStatsDeclaration,
+} from './engine-capability-evidence.mjs';
+import {
   ENGINE_REPLAY_TESTS,
   candidateInputSha256,
   diffExpectedRoot,
@@ -256,6 +261,12 @@ function assertEntryShape(entry, label) {
   ) {
     throw new Error(`${label} 的 certificationState 必须是 certified 或 probation`);
   }
+  if (
+    entry.capabilityAudit !== undefined &&
+    (entry.capabilityAudit === null || typeof entry.capabilityAudit !== 'object' || Array.isArray(entry.capabilityAudit))
+  ) {
+    throw new Error(`${label} 的 capabilityAudit 必须是对象`);
+  }
 }
 
 /** 递归收集目录下指定扩展名文件，按相对路径排序。 */
@@ -454,11 +465,15 @@ export function appendLedger(entry, ledgerPath = LEDGER_PATH) {
   );
   const existingRev = existingLive?.revision === undefined ? '' : JSON.stringify(existingLive.revision);
   const nextRev = entry.revision === undefined ? '' : JSON.stringify(entry.revision);
+  const existingCapAudit =
+    existingLive?.capabilityAudit === undefined ? '' : JSON.stringify(existingLive.capabilityAudit);
+  const nextCapAudit = entry.capabilityAudit === undefined ? '' : JSON.stringify(entry.capabilityAudit);
   if (
     existingLive !== undefined &&
     (existingLive.evidenceSha256 ?? existingLive.sha) === (entry.evidenceSha256 ?? entry.sha) &&
     [...existingLive.scenarios].sort().join('\u0000') === scenarios.join('\u0000') &&
     existingRev === nextRev &&
+    existingCapAudit === nextCapAudit &&
     existingLive.certificationState === entry.certificationState &&
     (existingLive.rollbackCompatible ?? undefined) === (entry.rollbackCompatible ?? undefined) &&
     (existingLive.wireCompatible ?? undefined) === (entry.wireCompatible ?? undefined)
@@ -479,6 +494,7 @@ export function appendLedger(entry, ledgerPath = LEDGER_PATH) {
     ...(entry.wireCompatible === undefined ? {} : { wireCompatible: entry.wireCompatible }),
     evidenceStatus: 'live',
     ...(entry.certificationState === undefined ? {} : { certificationState: entry.certificationState }),
+    ...(entry.capabilityAudit === undefined ? {} : { capabilityAudit: entry.capabilityAudit }),
   };
   ledger.entries = ledger.entries.map((item) =>
     sameKey(item, entry.engine, entry.version) && (item.evidenceStatus ?? 'live') === 'live'
@@ -1042,6 +1058,7 @@ export function promote({
   preserveScenarios = [],
   minSupportedPath = MIN_SUPPORTED_PATH,
   minSupported = undefined,
+  capBaselinePath = undefined,
   /**
    * 写进台账 `entry.scenarios` 的**正式场景**集合（默认 = 全部候选）。
    *
@@ -1110,6 +1127,51 @@ export function promote({
       const stagedExpectedPath = evidencePath(stagedCandidateRoot, engine, s, 'expected.json');
       if (!existsSync(stagedExpectedPath) || statSync(stagedExpectedPath).size === 0) {
         throw new Error(`staging 期望重算完成后仍缺少 ${engine}/${s}/expected.json`);
+      }
+    }
+
+    if (hasSubagentStatsDeclaration(engine)) {
+      const preserveSetEarly = new Set(preserveScenarios);
+      const promotedSetEarly = new Set(scenarios);
+      const preservedSubagentScens = SUBAGENT_STATS_SCENARIOS.filter((s) => {
+        if (promotedSetEarly.has(s)) return false;
+        const liveDir = join(liveRoot, engine, s);
+        if (!existsSync(liveDir)) return false;
+        const meta = readScenarioMeta(liveDir);
+        const oldVersion = meta?.engineVersion ?? 'unknown';
+        return oldVersion === version || preserveSetEarly.has(s);
+      });
+      const capAudit = auditCandidateWithEffectiveBaseline({
+        candidateRoot: stagedCandidateRoot,
+        baselineRoot: liveRoot,
+        engine,
+        candidateScenarios: scenarios,
+        preservedLiveScenarios: preservedSubagentScens,
+        candidateMode: false,
+        checkPostPromoteLoss: true,
+        ...(capBaselinePath !== undefined ? { baselinePath: capBaselinePath } : {}),
+      });
+      if (!capAudit.skipped) {
+        if ((capAudit.sideChannelErrors?.length ?? 0) > 0) {
+          throw new Error(
+            `staging 旁路读取/解析异常阻断晋级（SIDE_CHANNEL_ERROR）：${JSON.stringify(capAudit.sideChannelErrors)}`,
+          );
+        }
+        if ((capAudit.contradictions?.length ?? 0) > 0) {
+          throw new Error(
+            `staging 能力证据矛盾（SOURCE_ABSENT_BUT_OBSERVED）：${capAudit.contradictions.map((c) => c.key).join(', ')}`,
+          );
+        }
+        if ((capAudit.regressions?.length ?? 0) > 0) {
+          throw new Error(
+            `staging 能力证据回退阻断晋级（regressions）：${capAudit.regressions.map((r) => `${r.code}:${r.key}`).join(', ')}`,
+          );
+        }
+        if ((capAudit.baselineErrors?.length ?? 0) > 0) {
+          throw new Error(
+            `staging 能力证据未过基线门槛（baselineErrors）：${capAudit.baselineErrors.map((e) => `${e.code}:${e.key ?? e.detail}`).join(', ')}`,
+          );
+        }
       }
     }
 
@@ -1289,6 +1351,7 @@ export function promote({
         wireCompatible: resolvedWireCompatible,
         evidenceStatus: 'live',
         certificationState: probation ? 'probation' : 'certified',
+        ...(verdict?.capabilityAudit === undefined ? {} : { capabilityAudit: verdict.capabilityAudit }),
       };
       const appended = appendLedger(entry, ledgerPath);
       const archivedVersions = new Set(archived.map((item) => item.version));
@@ -2491,6 +2554,302 @@ export function runSelftest() {
       verifyRollback: 'skip',
     });
     assert(valueOkPromote.expectedDiff?.overallVerdict === 'VALUE_ONLY', 'VALUE_ONLY 应在严控模式下放行并写入 expectedDiff');
+
+    // P0-1: promote() 对 staging 重算后的 capability-evidence 硬拦截（NATIVE_MAPPING_REGRESSION）
+    const capLive = join(temp, 'cap-live');
+    const capCand = join(temp, 'cap-cand');
+    const capArch = join(temp, 'cap-arch');
+    const capLedger = join(temp, 'cap-ledger.json');
+    const claudeWire = [
+      { channel: 'proc', direction: 'in', payload: { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu-p', name: 'Agent' }] } } },
+      { channel: 'proc', direction: 'in', payload: { type: 'user', tool_use_result: { agentId: 'a-p', totalTokens: 100, totalDurationMs: 500, totalToolUseCount: 1 }, message: { content: [{ type: 'tool_result', tool_use_id: 'tu-p' }] } } },
+    ];
+    mkdirSync(join(capLive, 'claude', 'subagent'), { recursive: true });
+    writeFileSync(join(capLive, 'claude', 'subagent', 'wire.jsonl'), `${claudeWire.map((x) => JSON.stringify(x)).join('\n')}\n`);
+    writeFileSync(
+      join(capLive, 'claude', 'subagent', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.0.0', engineVersionSource: 'probe', source: 'recorded', recordedAt: '2026-11-28T00:00:00Z' }),
+    );
+    writeFileSync(
+      join(capLive, 'claude', 'subagent', 'expected.json'),
+      JSON.stringify({ events: [{ type: 'tool.upsert', toolKind: 'task', content: { subagent: { stats: { totalTokens: 100, totalDurationMs: 500, totalToolUseCount: 1 } } } }] }),
+    );
+    mkdirSync(join(capCand, 'claude', 'subagent'), { recursive: true });
+    writeFileSync(join(capCand, 'claude', 'subagent', 'wire.jsonl'), `${claudeWire.map((x) => JSON.stringify(x)).join('\n')}\n`);
+    writeFileSync(
+      join(capCand, 'claude', 'subagent', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.0.1', engineVersionSource: 'probe', source: 'recorded', recordedAt: '2026-11-28T01:00:00Z' }),
+    );
+    let promoteCapBlocked = false;
+    let promoteCapMsg = '';
+    try {
+      promote({
+        candidateRoot: capCand,
+        liveRoot: capLive,
+        archiveRoot: capArch,
+        engine: 'claude',
+        verdict: {
+          blocking: [],
+          engineVersionSource: 'probe',
+          evaluation: makeEvalForSelftest(capCand, 'claude', ['subagent']),
+        },
+        stageExpected: ({ stagedRoot: sRoot }) => {
+          writeFileSync(
+            join(sRoot, 'claude', 'subagent', 'expected.json'),
+            JSON.stringify({ events: [{ type: 'tool.upsert', toolKind: 'task', content: { subagent: {} } }] }),
+          );
+        },
+        ledgerPath: capLedger,
+        minSupported: {},
+        verifyRollback: 'skip',
+      });
+    } catch (err) {
+      promoteCapMsg = err instanceof Error ? err.message : String(err);
+      promoteCapBlocked = /NATIVE_MAPPING_REGRESSION/.test(promoteCapMsg);
+    }
+    assert(promoteCapBlocked, `promote() 在 staging 丢 stats 映射时必须阻断 NATIVE_MAPPING_REGRESSION（实际：${promoteCapMsg}）`);
+    assert(!existsSync(capLedger), 'capability-evidence 阻断 promote 后绝不能写台账');
+
+    // sideChannelError：直接调用 promote() 遇损坏旁路必抛 SIDE_CHANNEL_ERROR 中止且不改台账/不归档 live
+    const scErrLive = join(temp, 'sc-err-live');
+    const scErrCand = join(temp, 'sc-err-cand');
+    const scErrArch = join(temp, 'sc-err-arch');
+    const scErrLedger = join(temp, 'sc-err-ledger.json');
+    mkdirSync(join(scErrLive, 'claude', 'subagent'), { recursive: true });
+    writeFileSync(join(scErrLive, 'claude', 'subagent', 'wire.jsonl'), `${claudeWire.map((x) => JSON.stringify(x)).join('\n')}\n`);
+    writeFileSync(
+      join(scErrLive, 'claude', 'subagent', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.0.0', engineVersionSource: 'probe', source: 'recorded', recordedAt: '2026-11-28T00:00:00Z' }),
+    );
+    writeFileSync(
+      join(scErrLive, 'claude', 'subagent', 'expected.json'),
+      JSON.stringify({ events: [{ type: 'tool.upsert', toolKind: 'task', content: { subagent: { stats: { totalTokens: 100, totalDurationMs: 500, totalToolUseCount: 1 } } } }] }),
+    );
+    mkdirSync(join(scErrCand, 'claude', 'subagent'), { recursive: true });
+    writeFileSync(join(scErrCand, 'claude', 'subagent', 'wire.jsonl'), `${claudeWire.map((x) => JSON.stringify(x)).join('\n')}\n`);
+    writeFileSync(
+      join(scErrCand, 'claude', 'subagent', 'snapshot.json'),
+      JSON.stringify({
+        engineVersion: '1.0.2',
+        engineVersionSource: 'probe',
+        source: 'recorded',
+        recordedAt: '2026-11-28T02:00:00Z',
+        sideChannelError: {
+          binding: 'antigravity.subagent.brain',
+          code: 'SIDE_CHANNEL_PARTIAL_CORRUPT',
+          malformedLines: 1,
+          readErrors: 0,
+          parsedRecords: 1,
+        },
+      }),
+    );
+    let sideErrBlocked = false;
+    let sideErrMsg = '';
+    try {
+      promote({
+        candidateRoot: scErrCand,
+        liveRoot: scErrLive,
+        archiveRoot: scErrArch,
+        engine: 'claude',
+        verdict: {
+          blocking: [],
+          engineVersionSource: 'probe',
+          evaluation: makeEvalForSelftest(scErrCand, 'claude', ['subagent']),
+        },
+        stageExpected: ({ stagedRoot: sRoot }) => {
+          writeFileSync(
+            join(sRoot, 'claude', 'subagent', 'expected.json'),
+            JSON.stringify({ events: [{ type: 'tool.upsert', toolKind: 'task', content: { subagent: { stats: { totalTokens: 100, totalDurationMs: 500, totalToolUseCount: 1 } } } }] }),
+          );
+        },
+        ledgerPath: scErrLedger,
+        minSupported: {},
+        verifyRollback: 'skip',
+      });
+    } catch (err) {
+      sideErrMsg = err instanceof Error ? err.message : String(err);
+      sideErrBlocked = /SIDE_CHANNEL_ERROR/.test(sideErrMsg);
+    }
+    assert(sideErrBlocked, `promote() 遇到 sideChannelError 必须抛 SIDE_CHANNEL_ERROR 中止（实际：${sideErrMsg}）`);
+    assert(!existsSync(scErrLedger), 'sideChannelError 阻断 promote 后绝不能写台账');
+    assert(!existsSync(join(scErrArch, 'claude', '1.0.0')), 'sideChannelError 阻断 promote 后绝不能归档 live');
+    assert(
+      JSON.parse(readFileSync(join(scErrLive, 'claude', 'subagent', 'snapshot.json'), 'utf8')).engineVersion === '1.0.0',
+      'sideChannelError 阻断 promote 后绝不能覆写 live',
+    );
+
+    // P2-7: appendLedger 对同 sha/revision 但不同 capabilityAudit 不得幂等跳过
+    const auditLedgerPath = join(temp, 'audit-ledger.json');
+    writeLedger({ version: 1, entries: [] }, auditLedgerPath);
+    const baseEntry = {
+      engine: 'kimi',
+      version: '1.0.0',
+      scenarios: ['basic-turn'],
+      sha: 'a'.repeat(64),
+      engineVersionSource: 'probe',
+      capabilityAudit: { triggerLevel: 'required', reason: 'initial reason' },
+    };
+    appendLedger(baseEntry, auditLedgerPath);
+    appendLedger({ ...baseEntry, capabilityAudit: { triggerLevel: 'required', reason: 'updated reason' } }, auditLedgerPath);
+    const updatedAuditLedger = JSON.parse(readFileSync(auditLedgerPath, 'utf8'));
+    const liveAuditEntry = updatedAuditLedger.entries.find((e) => e.evidenceStatus === 'live');
+    assert(liveAuditEntry?.capabilityAudit?.reason === 'updated reason', 'appendLedger 必须识别 capabilityAudit 变更并更新 live 条目');
+
+    // T1 常规升级与 subagent-stats 保留/丢失闸门（传入收紧 capBaselinePath）
+    const t1Base = join(temp, 't1-cap-baseline.json');
+    writeFileSync(t1Base, JSON.stringify({ version: 1, unproven: [] }));
+    const kimiSubWire = [
+      { channel: 'ws', direction: 'in', payload: { type: 'task', kind: 'subagent', child_agent_id: 'a-sub' } },
+      { channel: 'ws', direction: 'in', payload: { type: 'turn.ended', agent_id: 'a-sub', turn: { turn_id: 't-sub', usage: { input_other: 90, output: 10 } } } },
+    ];
+    const kimiStatsWire = [
+      { channel: 'ws', direction: 'in', payload: { type: 'task', kind: 'subagent', child_agent_id: 'a-stats' } },
+      { channel: 'ws', direction: 'in', payload: { type: 'item.started', agent_id: 'a-stats', item: { type: 'tool_call', name: 'ReadFile' } } },
+      { channel: 'ws', direction: 'in', payload: { type: 'turn.ended', agent_id: 'a-stats', turn: { turn_id: 't-stats', usage: { input_other: 80, output: 20 } } } },
+    ];
+    const setupT1Live = (root) => {
+      mkdirSync(join(root, 'kimi', 'subagent'), { recursive: true });
+      writeFileSync(join(root, 'kimi', 'subagent', 'wire.jsonl'), `${kimiSubWire.map((x) => JSON.stringify(x)).join('\n')}\n`);
+      writeFileSync(
+        join(root, 'kimi', 'subagent', 'snapshot.json'),
+        JSON.stringify({ engineVersion: '1.0.0', engineVersionSource: 'probe', source: 'recorded', recordedAt: '2026-11-28T00:00:00Z' }),
+      );
+      writeFileSync(
+        join(root, 'kimi', 'subagent', 'expected.json'),
+        JSON.stringify({ messages: [{ kind: 'tool_call', subagent: { stats: { totalTokens: 100 } } }] }),
+      );
+      mkdirSync(join(root, 'kimi', 'subagent-stats'), { recursive: true });
+      writeFileSync(join(root, 'kimi', 'subagent-stats', 'wire.jsonl'), `${kimiStatsWire.map((x) => JSON.stringify(x)).join('\n')}\n`);
+      writeFileSync(
+        join(root, 'kimi', 'subagent-stats', 'snapshot.json'),
+        JSON.stringify({ engineVersion: '1.0.0', engineVersionSource: 'probe', source: 'recorded', recordedAt: '2026-11-28T00:00:00Z' }),
+      );
+      writeFileSync(
+        join(root, 'kimi', 'subagent-stats', 'expected.json'),
+        JSON.stringify({ messages: [{ kind: 'tool_call', subagent: { stats: { totalTokens: 100, totalToolUseCount: 1 } } }] }),
+      );
+    };
+    const t1Cand = join(temp, 't1-cand');
+    mkdirSync(join(t1Cand, 'kimi', 'subagent'), { recursive: true });
+    writeFileSync(join(t1Cand, 'kimi', 'subagent', 'wire.jsonl'), `${kimiSubWire.map((x) => JSON.stringify(x)).join('\n')}\n`);
+    writeFileSync(
+      join(t1Cand, 'kimi', 'subagent', 'snapshot.json'),
+      JSON.stringify({ engineVersion: '1.0.1', engineVersionSource: 'probe', source: 'recorded', recordedAt: '2026-11-28T01:00:00Z' }),
+    );
+
+    // ① preserveScenarios=['subagent-stats'] → 晋级成功且 live 保留 subagent-stats
+    const t1LiveOk = join(temp, 't1-live-ok');
+    const t1ArchOk = join(temp, 't1-arch-ok');
+    const t1LedgerOk = join(temp, 't1-ledger-ok.json');
+    setupT1Live(t1LiveOk);
+    writeLedger({ version: 1, entries: [] }, t1LedgerOk);
+    const t1Promoted = promote({
+      candidateRoot: t1Cand,
+      liveRoot: t1LiveOk,
+      archiveRoot: t1ArchOk,
+      engine: 'kimi',
+      verdict: {
+        blocking: [],
+        engineVersionSource: 'probe',
+        evaluation: makeEvalForSelftest(t1Cand, 'kimi', ['subagent']),
+      },
+      stageExpected: ({ stagedRoot: sRoot }) => {
+        writeFileSync(
+          join(sRoot, 'kimi', 'subagent', 'expected.json'),
+          JSON.stringify({ messages: [{ kind: 'tool_call', subagent: { stats: { totalTokens: 100 } } }] }),
+        );
+      },
+      preserveScenarios: ['subagent-stats'],
+      capBaselinePath: t1Base,
+      ledgerPath: t1LedgerOk,
+      minSupported: {},
+      verifyRollback: 'skip',
+    });
+    assert(
+      t1Promoted.entry?.version === '1.0.1' &&
+        existsSync(join(t1LiveOk, 'kimi', 'subagent-stats', 'wire.jsonl')) &&
+        JSON.parse(readFileSync(join(t1LiveOk, 'kimi', 'subagent-stats', 'snapshot.json'), 'utf8')).engineVersion === '1.0.0' &&
+        JSON.parse(readFileSync(join(t1LiveOk, 'kimi', 'subagent', 'snapshot.json'), 'utf8')).engineVersion === '1.0.1',
+      'preserveScenarios=[subagent-stats] 下 T1 常规升级必须成功并保留 live 的 subagent-stats',
+    );
+
+    // ② preserveScenarios=[] → 抛错阻断（SOURCE_DROPPED_REGRESSION）且不改 live、不写台账
+    const t1LiveFail = join(temp, 't1-live-fail');
+    const t1ArchFail = join(temp, 't1-arch-fail');
+    const t1LedgerFail = join(temp, 't1-ledger-fail.json');
+    setupT1Live(t1LiveFail);
+    let t1LossBlocked = false;
+    let t1LossMsg = '';
+    try {
+      promote({
+        candidateRoot: t1Cand,
+        liveRoot: t1LiveFail,
+        archiveRoot: t1ArchFail,
+        engine: 'kimi',
+        verdict: {
+          blocking: [],
+          engineVersionSource: 'probe',
+          evaluation: makeEvalForSelftest(t1Cand, 'kimi', ['subagent']),
+        },
+        stageExpected: ({ stagedRoot: sRoot }) => {
+          writeFileSync(
+            join(sRoot, 'kimi', 'subagent', 'expected.json'),
+            JSON.stringify({ messages: [{ kind: 'tool_call', subagent: { stats: { totalTokens: 100 } } }] }),
+          );
+        },
+        preserveScenarios: [],
+        capBaselinePath: t1Base,
+        ledgerPath: t1LedgerFail,
+        minSupported: {},
+        verifyRollback: 'skip',
+      });
+    } catch (err) {
+      t1LossMsg = err instanceof Error ? err.message : String(err);
+      t1LossBlocked = /SOURCE_DROPPED_REGRESSION/.test(t1LossMsg);
+    }
+    assert(t1LossBlocked, `preserveScenarios=[] 丢失 subagent-stats 时 promote 必须阻断 SOURCE_DROPPED_REGRESSION（实际：${t1LossMsg}）`);
+    assert(!existsSync(t1LedgerFail), 'subagent-stats 丢失阻断后绝不能写台账');
+    assert(!existsSync(join(t1ArchFail, 'kimi', '1.0.0')), 'subagent-stats 丢失阻断后绝不能归档 live');
+    assert(
+      JSON.parse(readFileSync(join(t1LiveFail, 'kimi', 'subagent', 'snapshot.json'), 'utf8')).engineVersion === '1.0.0',
+      'subagent-stats 丢失阻断后绝不能改写 live',
+    );
+
+    // ③ 即使基线仍豁免 kimi.totalToolUseCount，Step D（checkPostPromoteLoss: true）仍必须以 SOURCE_DROPPED_REGRESSION 独立阻断
+    const t1ExemptBase = join(temp, 't1-cap-exempt-baseline.json');
+    writeFileSync(t1ExemptBase, JSON.stringify({ version: 1, unproven: ['kimi.totalToolUseCount'] }));
+    let t1ExemptBlocked = false;
+    let t1ExemptMsg = '';
+    try {
+      promote({
+        candidateRoot: t1Cand,
+        liveRoot: t1LiveFail,
+        archiveRoot: t1ArchFail,
+        engine: 'kimi',
+        verdict: {
+          blocking: [],
+          engineVersionSource: 'probe',
+          evaluation: makeEvalForSelftest(t1Cand, 'kimi', ['subagent']),
+        },
+        stageExpected: ({ stagedRoot: sRoot }) => {
+          writeFileSync(
+            join(sRoot, 'kimi', 'subagent', 'expected.json'),
+            JSON.stringify({ messages: [{ kind: 'tool_call', subagent: { stats: { totalTokens: 100 } } }] }),
+          );
+        },
+        preserveScenarios: [],
+        capBaselinePath: t1ExemptBase,
+        ledgerPath: t1LedgerFail,
+        minSupported: {},
+        verifyRollback: 'skip',
+      });
+    } catch (err) {
+      t1ExemptMsg = err instanceof Error ? err.message : String(err);
+      t1ExemptBlocked = /SOURCE_DROPPED_REGRESSION/.test(t1ExemptMsg);
+    }
+    assert(t1ExemptBlocked, `基线仍豁免 kimi.totalToolUseCount 时 Step D 仍必须阻断 SOURCE_DROPPED_REGRESSION（实际：${t1ExemptMsg}）`);
+    assert(!existsSync(t1LedgerFail), 'Step D 阻断后绝不能写台账');
+    assert(!existsSync(join(t1ArchFail, 'kimi', '1.0.0')), 'Step D 阻断后绝不能归档 live');
     return true;
   } finally {
     rmSync(temp, { recursive: true, force: true });

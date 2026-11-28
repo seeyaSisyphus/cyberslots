@@ -98,6 +98,10 @@ export function createScenarioObserver(scenario, engine, options = {}) {
     approvals: 0,
     questions: 0,
     toolCards: [],
+    /** 脱敏子代理卡视图（按 toolCallId 归并最新态，绝不保留正文/参数文本）。 */
+    subagentCards: [],
+    /** `subagent` / `subagent-stats` 后台任务收敛超时标记（绝不静默丢弃 waitForBackgroundSettled 返回值）。 */
+    backgroundDrainTimedOut: false,
     planModeAcks: 0,
     planOutput: false,
     steerAccepted: false,
@@ -154,6 +158,46 @@ export function createScenarioObserver(scenario, engine, options = {}) {
   const terminalToolCallIds = new Set();
   /** 已结束的回合 id：after-turn-end 的补答判据。 */
   const endedTurnIds = new Set();
+  /** 已记录的子代理卡片（按 toolCallId 归并最新态，同步写入 report.subagentCards）。 */
+  const subagentCardsByCallId = new Map();
+  /** 仅供内存旁路使用的子代理 conversationId / transcript 文件路径（绝不序列化进报告或快照）。 */
+  const internalSubagentChildIds = new Set();
+  const internalSubagentSessionFiles = new Set();
+  const safeChildIdRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const safeBrainTranscriptRe =
+    /[\\/]brain[\\/][A-Za-z0-9_.-]{1,64}[\\/]\.system_generated[\\/]logs[\\/]transcript(?:_full)?\.jsonl$/;
+  const noteSubagentSessionFile = (rawPath) => {
+    if (typeof rawPath !== 'string') return;
+    const trimmed = rawPath.trim();
+    if (!trimmed || trimmed.includes('\0') || trimmed.split(/[\\/]/).includes('..')) return;
+    if (!safeBrainTranscriptRe.test(trimmed)) return;
+    internalSubagentSessionFiles.add(trimmed);
+  };
+  let latestBackgroundAlive = 0;
+  const syncSubagentCards = () => {
+    report.subagentCards.length = 0;
+    report.subagentCards.push(...subagentCardsByCallId.values());
+  };
+  const hasInProgressSubagentCard = () =>
+    [...subagentCardsByCallId.values()].some(
+      (card) => typeof card?.status === 'string' && !TERMINAL_TOOL_STATUSES.has(card.status),
+    );
+  const noteSubagentChildIds = (event) => {
+    const tIds = event?.content?.subagent?.transcriptIds;
+    if (Array.isArray(tIds)) {
+      for (const id of tIds) {
+        if (typeof id === 'string' && safeChildIdRe.test(id)) internalSubagentChildIds.add(id);
+      }
+    }
+    noteSubagentSessionFile(event?.content?.subagent?.sessionFile);
+    noteSubagentSessionFile(event?.content?.sessionFile);
+    const textCandidate = event?.content?.text;
+    if (typeof textCandidate === 'string' && textCandidate.includes('conversationId')) {
+      for (const m of textCandidate.matchAll(/"conversationId"\s*:\s*"([0-9a-f-]{36})"/gi)) {
+        if (m[1]) internalSubagentChildIds.add(m[1]);
+      }
+    }
+  };
   const rememberBounded = (set, id) => {
     if (id === undefined || id === null) return;
     set.delete(id);
@@ -263,7 +307,12 @@ export function createScenarioObserver(scenario, engine, options = {}) {
     // `background.task.upsert/settled`。三者任一都算「后台通道被点亮」。
     if (event?.type === 'background.status') {
       report.backgroundTasks += 1;
-      if ((event.alive ?? 0) > 0 || (event.pending ?? 0) > 0) {
+      const aliveCount =
+        typeof event.alive === 'number' && Number.isFinite(event.alive) ? Math.max(0, event.alive) : 0;
+      const pendingCount =
+        typeof event.pending === 'number' && Number.isFinite(event.pending) ? Math.max(0, event.pending) : 0;
+      latestBackgroundAlive = aliveCount + pendingCount;
+      if (aliveCount > 0 || pendingCount > 0) {
         report.backgroundActive += 1;
         report.steerBackgroundSeen = true;
       }
@@ -336,7 +385,8 @@ export function createScenarioObserver(scenario, engine, options = {}) {
         break;
       }
       case 'tool.upsert': {
-        report.toolCards.push({          // 终态帧可能是**补丁**（只带 status/content，无 toolName/toolKind，如 claude）：
+        report.toolCards.push({
+          // 终态帧可能是**补丁**（只带 status/content，无 toolName/toolKind，如 claude）：
           // 必须同时记 toolCallId，判定才能把「开卡帧认出的壳」与「终态补丁」归到一组。
           toolCallId: event.toolCallId,
           toolName: event.toolName,
@@ -347,6 +397,44 @@ export function createScenarioObserver(scenario, engine, options = {}) {
           hasSubagent:
             event.content?.subagent !== undefined || event.content?.taskPrompt !== undefined,
         });
+        noteSubagentChildIds(event);
+        const callId = event.toolCallId;
+        const isSubagentCard =
+          event.content?.subagent !== undefined ||
+          event.content?.taskPrompt !== undefined ||
+          event.toolName === 'subagent' ||
+          event.toolKind === 'task' ||
+          (typeof callId === 'string' && subagentCardsByCallId.has(callId));
+        if (isSubagentCard && typeof callId === 'string' && callId !== '') {
+          const prev = subagentCardsByCallId.get(callId);
+          const rawStats = event.content?.subagent?.stats;
+          const nextStatsKeys =
+            rawStats && typeof rawStats === 'object'
+              ? Object.keys(rawStats).filter(
+                  (k) => typeof rawStats[k] === 'number' && Number.isFinite(rawStats[k]),
+                )
+              : [];
+          const statsKeys = [...new Set([...(prev?.statsKeys ?? []), ...nextStatsKeys])].sort();
+          subagentCardsByCallId.set(callId, {
+            toolCallId: callId,
+            toolName: event.toolName ?? prev?.toolName,
+            toolKind: event.toolKind ?? prev?.toolKind,
+            status: event.status ?? prev?.status,
+            hasTaskPrompt: Boolean(prev?.hasTaskPrompt || event.content?.taskPrompt !== undefined),
+            hasTranscript: Boolean(
+              prev?.hasTranscript ||
+                (Array.isArray(event.content?.progress?.transcript) &&
+                  event.content.progress.transcript.length > 0),
+            ),
+            hasModel: Boolean(
+              prev?.hasModel ||
+                (typeof event.content?.subagent?.model === 'string' &&
+                  event.content.subagent.model !== ''),
+            ),
+            statsKeys,
+          });
+          syncSubagentCards();
+        }
         if (event.toolKind === 'edit' || event.content?.diff !== undefined || event.content?.planText !== undefined) {
           report.planOutput = true;
         }
@@ -513,6 +601,12 @@ export function createScenarioObserver(scenario, engine, options = {}) {
       report.choiceQuestionCards = 0;
       report.planOutput = false;
       report.toolCards.length = 0;
+      subagentCardsByCallId.clear();
+      report.subagentCards.length = 0;
+      report.backgroundDrainTimedOut = false;
+      latestBackgroundAlive = 0;
+      internalSubagentChildIds.clear();
+      internalSubagentSessionFiles.clear();
       report.lifecycleEvents.length = 0;
       report.steerConfirmed = 0;
       report.steerCancelled = 0;
@@ -531,6 +625,12 @@ export function createScenarioObserver(scenario, engine, options = {}) {
     getActiveBackgroundCount() {
       return activeBgTaskIds.size;
     },
+    getSubagentChildIds() {
+      return [...internalSubagentChildIds];
+    },
+    getSubagentSessionFiles() {
+      return [...internalSubagentSessionFiles];
+    },
     hasOpenTurn() {
       return report.started > report.ended;
     },
@@ -538,9 +638,12 @@ export function createScenarioObserver(scenario, engine, options = {}) {
     waitForEndTurns(count, timeoutMs) {
       return waitUntil(() => report.endTurn >= count, timeoutMs);
     },
-    /** 等当前仍在途的后台子代理任务完成（用于异步 subagent 的真实完成收尾）。 */
+    /** 等当前仍在途的后台子代理任务与在途子代理卡完成（用于异步 subagent 的真实完成收尾）。 */
     waitForBackgroundSettled(timeoutMs) {
-      return waitUntil(() => activeBgTaskIds.size === 0, timeoutMs);
+      return waitUntil(
+        () => activeBgTaskIds.size === 0 && latestBackgroundAlive === 0 && !hasInProgressSubagentCard(),
+        timeoutMs,
+      );
     },
     /** 每个真实事件都续 quiet 窗口；总预算独立于普通回合 drain，失败由调用方显性抛出。 */
     waitForBackgroundLifecycle(lifecycle, timeoutMs) {
@@ -997,9 +1100,13 @@ export async function runScenario(adapter, args, observer, options = {}) {
   }
   const drainTimeoutMs = activityTimeoutMs;
   // 异步子代理引擎（如 opencode v2.3.0）Turn 1 先落 Running 回执再由子会话触发 Turn 2 总结：
-  // `subagent` 场景须等子代理与自发续跑回合一并收尾，避免截断成 `turn.open-at-finalize` 或双录方差。
-  if (args.scenario === 'subagent' && typeof observer.waitForBackgroundSettled === 'function') {
-    await observer.waitForBackgroundSettled(drainTimeoutMs);
+  // `subagent` / `subagent-stats` 场景须等子代理与自发续跑回合一并收尾，并将是否超时写回 report。
+  if (
+    (args.scenario === 'subagent' || args.scenario === 'subagent-stats') &&
+    typeof observer.waitForBackgroundSettled === 'function'
+  ) {
+    const settled = await observer.waitForBackgroundSettled(drainTimeoutMs);
+    observer.report.backgroundDrainTimedOut = settled === false;
   }
   if (args.scenario === 'background' && args.engine) {
     const bgLifecycle = backgroundScenarioLifecycle(args.engine);
@@ -1608,6 +1715,24 @@ export function assertScenarioOutcome(scenario, report, workspace, engine) {
       )
     ) {
       failed('subagent: 未观察到子代理卡（content.subagent / taskPrompt / toolName=subagent）');
+    }
+    return;
+  }
+  if (scenario === 'subagent-stats') {
+    if (report.backgroundDrainTimedOut === true) {
+      failed('subagent-stats: 后台子代理等待收尾超时（backgroundDrainTimedOut=true）');
+    }
+    const cards = Array.isArray(report.subagentCards) ? report.subagentCards : [];
+    const completed = cards.filter((card) => card.status === 'completed');
+    if (completed.length === 0) {
+      failed('subagent-stats: 未观察到终态 completed 的子代理卡');
+    }
+    const statsEngines = new Set(['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh', 'antigravity']);
+    if (
+      (engine === undefined || statsEngines.has(engine)) &&
+      !completed.some((card) => Array.isArray(card.statsKeys) && card.statsKeys.length > 0)
+    ) {
+      failed('subagent-stats: 终态子代理卡未观察到任何 subagent.stats 数值键');
     }
     return;
   }

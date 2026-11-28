@@ -68,6 +68,7 @@ async function makeAdapter(opts?: {
   resumeSessionId?: string;
   quietResumeFallback?: boolean;
   catalog?: OpencodeCatalog;
+  onSseTap?: (event: { type: string; data: Json }) => void;
   deferredStart?: boolean;
   respondDuringStart?: boolean;
   respond?: (
@@ -92,6 +93,7 @@ async function makeAdapter(opts?: {
     resumeSessionId: opts?.resumeSessionId,
     quietResumeFallback: opts?.quietResumeFallback,
     catalog: opts?.catalog,
+    onSseTap: opts?.onSseTap,
     respond: opts?.respond
       ? (path, body) => (started ? opts.respond!(path, body) : undefined)
       : undefined,
@@ -1717,6 +1719,52 @@ describe('OpencodeAdapter v2 子代理（subagent 工具 + 真子会话）', () 
     expect(sub?.agentType).toBe('explore');
     // 刻意不写 totalToolUseCount：那是**工具调用**次数，本适配器只有 API 调用（step）数。
     expect(sub?.stats && 'totalToolUseCount' in sub.stats ? sub.stats : undefined).toBeUndefined();
+    await a.adapter.dispose();
+  });
+
+  it('★ 子会话 SSE 事件经 onChildSse 透传给 onSseTap，且 onSseTap 抛错不阻断正文与用量归约', async () => {
+    const tapped: Array<{ type: string; data: Json }> = [];
+    let shouldThrow = true;
+    const a = await makeAdapter({
+      modelId: 'p1/m',
+      onSseTap: (evt) => {
+        tapped.push(evt);
+        if (shouldThrow && evt.type === 'session.step.ended') {
+          throw new Error('tap boom');
+        }
+      },
+    });
+    const { done } = await startTurn(a);
+    a.onSse(sse('session.tool.input.started', withSid({ assistantMessageID: 'm1', id: CAll, name: 'subagent' })));
+    a.onSse(sse('session.tool.called', withSid({ assistantMessageID: 'm1', id: CAll, input: { description: 'TapTest' } })));
+    a.onSse(sse('session.tool.progress', withSid({ assistantMessageID: 'm1', id: CAll, metadata: { sessionID: CHILD, status: 'running' } })));
+    // 子会话逐步用量与正文（首次 step.ended 故意让 onSseTap 抛错，验证旁路异常不破坏真实状态）
+    a.session.pushSse('session.text.delta', { sessionID: CHILD, assistantMessageID: 'mc1', ordinal: 0, delta: '子会话输出' }, CHILD);
+    a.session.pushSse('session.step.ended', {
+      sessionID: CHILD,
+      tokens: { input: 300, output: 15, reasoning: 5, cache: { read: 50, write: 0 } },
+    }, CHILD);
+    shouldThrow = false;
+    a.onSse(sse('session.tool.success', withSid({
+      assistantMessageID: 'm1',
+      id: CAll,
+      metadata: { sessionID: CHILD, status: 'completed' },
+      content: [{ type: 'text', text: 'done' }],
+    })));
+    a.onSse(sse('session.execution.succeeded', withSid()));
+    await done;
+
+    const childSteps = tapped.filter((e) => e.type === 'session.step.ended' && e.data.sessionID === CHILD);
+    expect(childSteps).toHaveLength(1);
+    expect(tapped.some((e) => e.type === 'session.text.delta' && e.data.sessionID === CHILD)).toBe(true);
+
+    let msgs: UnifiedMessage[] = [];
+    for (const e of a.events) msgs = foldMessages(msgs, e);
+    const card = msgs
+      .filter((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.toolKind === 'task')
+      .at(-1)!;
+    expect(card.content?.subagent?.stats?.totalTokens).toBe(370);
+    expect(JSON.stringify(card.content?.progress?.transcript ?? [])).toContain('子会话输出');
     await a.adapter.dispose();
   });
 

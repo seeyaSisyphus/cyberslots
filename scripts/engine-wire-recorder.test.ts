@@ -13,6 +13,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
@@ -39,6 +40,11 @@ import {
   backgroundScenarioLifecycle,
 } from './engine-recorders/constants.mjs';
 import {
+  findAntigravityChildTranscriptFile,
+  readAntigravitySideChannelSchema,
+  runEngine,
+} from './engine-recorders/engines.mjs';
+import {
   EngineWireRecorderError,
   RecorderErrorCode,
   SCENARIO_DEFINITIONS,
@@ -52,10 +58,12 @@ import {
   createScenarioObserver,
   defaultScenarioPrompt,
   engineDefaults,
+  extractSanitizedSideChannelSchema,
   installFetchTap,
   installWsTap,
   isSensitiveKey,
   parseArgs,
+  recordScenario,
   retryBackoffMs,
   runScenario,
   runSelftest,
@@ -782,5 +790,413 @@ describe('ProtocolProfile background.scenarioLifecycle 与录制器注册表一�
       expect(fromPlugin).toBe(backgroundScenarioLifecycle(id));
     }
     expect(() => backgroundScenarioLifecycle('unknown-engine')).toThrow();
+  });
+});
+
+describe('subagent-stats 探针与脱敏 sideChannelSchema', () => {
+  it('SCENARIO_DEFINITIONS 注册 subagent-stats (coverage:extra) 且含 WIRE_SUBAGENT_PROBE.txt 指令', () => {
+    const def = SCENARIO_DEFINITIONS['subagent-stats'] as { coverage?: string; prompt: string } | undefined;
+    expect(def).toBeTruthy();
+    expect(def?.coverage).toBe('extra');
+    expect(def?.prompt).toContain('WIRE_SUBAGENT_PROBE.txt');
+    expect(SCENARIO_DEFINITIONS.subagent.prompt).not.toContain('WIRE_SUBAGENT_PROBE.txt');
+  });
+
+  it('createScenarioObserver 归并 subagentCards 并保留 statsKeys（含 0 值）而不留正文', () => {
+    const obs = createScenarioObserver('subagent-stats', {});
+    obs.emit({
+      type: 'tool.upsert',
+      toolCallId: 'tc-1',
+      toolName: 'subagent',
+      toolKind: 'task',
+      status: 'in_progress',
+      content: { taskPrompt: 'SECRET PROMPT TEXT', text: 'raw output' },
+    });
+    obs.emit({
+      type: 'tool.upsert',
+      toolCallId: 'tc-1',
+      status: 'completed',
+      content: {
+        text: 'SECRET FINAL RESULT',
+        subagent: {
+          model: 'deepseek/deepseek-flash',
+          stats: { totalTokens: 1200, totalToolUseCount: 0, totalDurationMs: undefined },
+        },
+        progress: { transcript: [{ seq: 1, kind: 'text', text: 'SECRET TRANSCRIPT', ts: 1 }] },
+      },
+    });
+    expect(obs.report.subagentCards).toEqual([
+      {
+        toolCallId: 'tc-1',
+        toolName: 'subagent',
+        toolKind: 'task',
+        status: 'completed',
+        hasTaskPrompt: true,
+        hasTranscript: true,
+        hasModel: true,
+        statsKeys: ['totalTokens', 'totalToolUseCount'],
+      },
+    ]);
+    expect(JSON.stringify(obs.report.subagentCards)).not.toContain('SECRET');
+  });
+
+  it('assertScenarioOutcome(subagent-stats)：正例通过，缺 statsKeys / 超时 / 非终态必红', () => {
+    const goodReport = {
+      scenario: 'subagent-stats',
+      ended: 1,
+      endTurn: 1,
+      errors: 0,
+      answerErrors: [],
+      backgroundDrainTimedOut: false,
+      subagentCards: [
+        { toolCallId: 'tc-1', status: 'completed', statsKeys: ['totalTokens'] },
+      ],
+    };
+    expect(() => assertScenarioOutcome('subagent-stats', goodReport, tempDir(), 'kimi')).not.toThrow();
+    expect(() =>
+      assertScenarioOutcome('subagent-stats', { ...goodReport, backgroundDrainTimedOut: true }, tempDir(), 'kimi'),
+    ).toThrow(/backgroundDrainTimedOut/);
+    expect(() =>
+      assertScenarioOutcome(
+        'subagent-stats',
+        { ...goodReport, subagentCards: [{ toolCallId: 'tc-1', status: 'in_progress', statsKeys: ['totalTokens'] }] },
+        tempDir(),
+        'kimi',
+      ),
+    ).toThrow(/completed/);
+    expect(() =>
+      assertScenarioOutcome(
+        'subagent-stats',
+        { ...goodReport, subagentCards: [{ toolCallId: 'tc-1', status: 'completed', statsKeys: [] }] },
+        tempDir(),
+        'claude',
+      ),
+    ).toThrow(/stats/);
+  });
+
+  it('writeRecording 将脱敏 sideChannelSchema 写入 snapshot.json，绝不泄露隐私', () => {
+    const schema = extractSanitizedSideChannelSchema('antigravity.subagent.brain', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-11-28T00:00:00.000Z',
+        input_tokens: 100,
+        output_tokens: 20,
+        tool_calls: [{ name: 'read_file', args: { Path: '/home/secret/user/project/file.ts' } }],
+        content: 'SECRET USER BODY CONTENT user@example.com',
+      },
+    ]);
+    expect(schema.binding).toBe('antigravity.subagent.brain');
+    expect(schema.metrics).toEqual({ stepMetricCount: 1, timestampCount: 1, toolCallCount: 1 });
+    expect(schema.keyPaths).toContain('tool_calls[].name');
+    expect(JSON.stringify(schema)).not.toContain('/home/secret');
+    expect(JSON.stringify(schema)).not.toContain('SECRET');
+
+    const out = join(tempDir(), 'snap');
+    const recorder = new WireRecorder();
+    recorder.record('proc', 'out', { jsonrpc: '2.0', id: '1', method: 'session/prompt' });
+    recorder.record('proc', 'in', { type: 'ready' });
+    writeRecording(out, recorder, {
+      engine: 'antigravity',
+      scenario: 'subagent-stats',
+      description: 'test',
+      sideChannelSchema: schema,
+      sideChannelError: { binding: 'antigravity.subagent.brain', code: 'SIDE_CHANNEL_PARTIAL_CORRUPT', malformedLines: 1, parsedRecords: 1 },
+    });
+    const snap = JSON.parse(readFileSync(join(out, 'snapshot.json'), 'utf8'));
+    expect(snap.sideChannelSchema).toEqual(schema);
+    expect(snap.sideChannelError).toEqual({
+      binding: 'antigravity.subagent.brain',
+      code: 'SIDE_CHANNEL_PARTIAL_CORRUPT',
+      malformedLines: 1,
+      parsedRecords: 1,
+    });
+  });
+
+  it('P0-3 subagent-stats 探针创建时序：默认隔离目录成功创建，--cwd 已有文件拒绝覆盖，新建后 finally 清理', async () => {
+    class StubWs extends EventEmitter {
+      send() {}
+    }
+    const stubDeps = (onRun: (cwd: string) => void) => ({
+      buildBundleFn: async () => join(tempDir(), 'stub.mjs'),
+      importBundleFn: async () => ({ WebSocket: StubWs }),
+      preflightFn: async () => {},
+      probeVersionFn: async () => '1.0.0',
+      runEngineFn: async (_mod: unknown, _eng: string, _args: unknown, rec: WireRecorder, plan: { workspace: string }) => {
+        onRun(plan.workspace);
+        rec.record('proc', 'out', { method: 'session/prompt' });
+        rec.record('proc', 'in', { type: 'ready' });
+        return {
+          scenario: 'subagent-stats',
+          ended: 1,
+          endTurn: 1,
+          errors: 0,
+          answerErrors: [],
+          backgroundDrainTimedOut: false,
+          lastStop: 'end_turn',
+          subagentCards: [{ toolCallId: 'tc-1', status: 'completed', statsKeys: ['totalTokens'] }],
+        };
+      },
+    });
+
+    // 1. 默认隔离工作区（未传 cwd）：applyIsolationPlan 后成功创建探针文件，不再 ENOENT
+    const out1 = join(tempDir(), 'out-default');
+    let seenProbeInIsolated = false;
+    await recordScenario(
+      { engine: 'claude', scenario: 'subagent-stats', output: out1, configProfile: 'probe-default', force: false },
+      stubDeps((ws) => {
+        const p = join(ws, 'WIRE_SUBAGENT_PROBE.txt');
+        seenProbeInIsolated = existsSync(p) && readFileSync(p, 'utf8') === 'SUBAGENT_TOOL_PROBE_OK\n';
+      }),
+    );
+    expect(seenProbeInIsolated).toBe(true);
+    expect(existsSync(join(out1, 'wire.jsonl'))).toBe(true);
+
+    // 2. 显式 --cwd 且已有 WIRE_SUBAGENT_PROBE.txt：必须拒绝覆盖并保留原内容
+    const explicitExistCwd = tempDir('explicit-existing-');
+    const existingProbe = join(explicitExistCwd, 'WIRE_SUBAGENT_PROBE.txt');
+    writeFileSync(existingProbe, 'USER_ORIGINAL_DO_NOT_OVERWRITE\n', 'utf8');
+    await expect(
+      recordScenario(
+        { engine: 'claude', scenario: 'subagent-stats', cwd: explicitExistCwd, output: join(tempDir(), 'out-2'), configProfile: 'probe-default' },
+        stubDeps(() => {}),
+      ),
+    ).rejects.toThrow(/拒绝覆盖/);
+    expect(readFileSync(existingProbe, 'utf8')).toBe('USER_ORIGINAL_DO_NOT_OVERWRITE\n');
+
+    // 3. 显式 --cwd 无原有文件：运行期创建供探针读，finally 自动删除
+    const explicitCleanCwd = tempDir('explicit-clean-');
+    const cleanProbe = join(explicitCleanCwd, 'WIRE_SUBAGENT_PROBE.txt');
+    let seenInCleanCwd = false;
+    await recordScenario(
+      { engine: 'claude', scenario: 'subagent-stats', cwd: explicitCleanCwd, output: join(tempDir(), 'out-3'), configProfile: 'probe-default' },
+      stubDeps(() => {
+        seenInCleanCwd = existsSync(cleanProbe);
+      }),
+    );
+    expect(seenInCleanCwd).toBe(true);
+    expect(existsSync(cleanProbe)).toBe(false);
+  });
+
+  it('P1-5 旁路损坏行与 plan.tempHome 路径可正确识别并输出结构化 sideChannelError', () => {
+    const fakeHome = tempDir('agy-plan-home-');
+    const childId = '12345678-1234-1234-1234-1234567890ab';
+    const logsDir = join(fakeHome, '.gemini', 'antigravity-cli', 'brain', childId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(
+      join(logsDir, 'transcript.jsonl'),
+      `${JSON.stringify({ step_index: 1, input_tokens: 10, created_at: '2026-11-28T00:00:00Z' })}\n{broken json line\n`,
+    );
+    const obs = createScenarioObserver('subagent-stats', 'antigravity');
+    obs.emit({
+      type: 'tool.upsert',
+      toolCallId: 'sub-1',
+      toolKind: 'task',
+      status: 'completed',
+      content: { subagent: { transcriptIds: [childId] } },
+    });
+    const res = readAntigravitySideChannelSchema(obs, 1, { tempHome: fakeHome, electronHome: fakeHome });
+    expect(res?.sideChannelSchema?.metrics.stepMetricCount).toBe(1);
+    expect(res?.sideChannelError).toEqual({
+      binding: 'antigravity.subagent.brain',
+      code: 'SIDE_CHANNEL_PARTIAL_CORRUPT',
+      malformedLines: 1,
+      readErrors: 0,
+      parsedRecords: 1,
+    });
+  });
+
+  it('ENGINE_RUNNERS.antigravity 接收 plan 并在 slot-2 下提取 sideChannelSchema', async () => {
+    const tempRoot = tempDir('agy-run-engine-');
+    const fallbackHome = tempDir('agy-fallback-');
+    const childId = 'dddddddd-1111-2222-3333-444444444444';
+    const slotLogs = join(
+      tempRoot,
+      'electron-user-data',
+      'antigravity',
+      'accounts',
+      'slot-2',
+      'home',
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      childId,
+      '.system_generated',
+      'logs',
+    );
+    mkdirSync(slotLogs, { recursive: true });
+    writeFileSync(
+      join(slotLogs, 'transcript.jsonl'),
+      `${JSON.stringify({ step_index: 1, input_tokens: 120, output_tokens: 30, tool_calls: [{ name: 'read_file', parameters: { SecretArg: 'x' } }] })}\n`,
+    );
+    const plan = {
+      tempRoot,
+      tempHome: fallbackHome,
+      electronHome: join(tempRoot, 'electron-user-data'),
+      workspace: tempDir('agy-ws-'),
+    };
+    const fakeMod = {
+      DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER: {},
+      createAntigravityAcpProcess: (opts: { tap?: { onWrite?: (chunk: string) => void } }) => {
+        opts.tap?.onWrite?.(`${JSON.stringify({ jsonrpc: '2.0', method: 'initialize' })}\n`);
+        return {};
+      },
+      AntigravityAdapter: class {
+        private emit: (e: unknown) => void;
+        private createProcess: (o: unknown) => unknown;
+        constructor(opts: { createProcess: (o: unknown) => unknown }, emit: (e: unknown) => void) {
+          this.createProcess = opts.createProcess;
+          this.emit = emit;
+        }
+        async start() {
+          this.createProcess({});
+          return { engineSessionId: 'agy-sess-1' };
+        }
+        async prompt() {
+          this.emit({ type: 'session.started', sessionId: 's', engineSessionId: 'agy-sess-1' });
+          this.emit({ type: 'turn.started', sessionId: 's', turnId: 't1' });
+          this.emit({
+            type: 'tool.upsert',
+            sessionId: 's',
+            toolCallId: 'tc-agy-1',
+            toolKind: 'task',
+            status: 'completed',
+            content: { subagent: { conversationId: childId, transcriptIds: [childId] } },
+          });
+          this.emit({ type: 'text.delta', sessionId: 's', text: 'ok' });
+          this.emit({ type: 'turn.ended', sessionId: 's', turnId: 't1', endTurn: true });
+          this.emit({ type: 'session.status', sessionId: 's', status: 'idle' });
+        }
+        async dispose() {}
+      },
+    };
+    const recorded: unknown[] = [];
+    const fakeRecorder = { record: (channel: string, direction: string, payload: unknown) => recorded.push({ channel, direction, payload }) };
+    const report = await runEngine(
+      fakeMod,
+      'antigravity',
+      {
+        scenario: 'subagent-stats',
+        antigravitySlot: 2,
+        prompt: 'test',
+        settleAfterTurnSec: 0,
+      },
+      fakeRecorder,
+      plan,
+    );
+    expect(report.sideChannelSchema).toBeDefined();
+    expect(report.sideChannelSchema?.recordCount).toBe(1);
+    expect(report.sideChannelSchema?.keyPaths).toContain('tool_calls[].name');
+    expect(report.sideChannelSchema?.keyPaths).not.toContain('tool_calls[].parameters');
+    expect(recorded.length).toBeGreaterThan(0);
+  });
+
+  it('Antigravity 旁路安全：软链逃逸拦截、slot-2 优先、sessionFiles+childIds 去重及协议容器白名单', () => {
+    const root = tempDir('agy-p1-2-');
+    const defaultHome = join(root, 'default-home');
+    const outside = join(root, 'outside');
+    const escapedChild = 'eeeeeeee-1111-2222-3333-444444444444';
+    mkdirSync(join(defaultHome, '.gemini', 'antigravity-cli', 'brain'), { recursive: true });
+    mkdirSync(join(outside, '.system_generated', 'logs'), { recursive: true });
+    writeFileSync(join(outside, '.system_generated', 'logs', 'transcript.jsonl'), `${JSON.stringify({ step_index: 1, input_tokens: 5 })}\n`);
+    const linkedBrain = join(defaultHome, '.gemini', 'antigravity-cli', 'brain', escapedChild);
+    symlinkSync(outside, linkedBrain);
+
+    // 1. 软链父目录逃逸被拒（childIds 与单数 sessionFile 分别拦截）
+    expect(findAntigravityChildTranscriptFile(escapedChild, 1, { tempHome: defaultHome, electronHome: defaultHome })).toBeUndefined();
+    const obsEscape = createScenarioObserver('subagent-stats', 'antigravity');
+    obsEscape.emit({
+      type: 'tool.upsert',
+      toolCallId: 'sub-esc',
+      toolKind: 'task',
+      status: 'completed',
+      content: { subagent: { sessionFile: join(linkedBrain, '.system_generated', 'logs', 'transcript.jsonl') } },
+    });
+    expect(obsEscape.getSubagentSessionFiles().length).toBe(1);
+    expect(readAntigravitySideChannelSchema(obsEscape, 1, { tempHome: defaultHome, electronHome: defaultHome })).toBeUndefined();
+
+    // 2. accountSlot=2 优先于 ~/.gemini/antigravity-cli
+    const slotTemp = join(root, 'slot-temp');
+    const slotChild = 'ffffffff-1111-2222-3333-444444444444';
+    const fallbackLog = join(defaultHome, '.gemini', 'antigravity-cli', 'brain', slotChild, '.system_generated', 'logs');
+    const slot2Log = join(slotTemp, 'electron-user-data', 'antigravity', 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'brain', slotChild, '.system_generated', 'logs');
+    mkdirSync(fallbackLog, { recursive: true });
+    mkdirSync(slot2Log, { recursive: true });
+    writeFileSync(join(fallbackLog, 'transcript.jsonl'), `${JSON.stringify({ step_index: 1, input_tokens: 1 })}\n`);
+    writeFileSync(
+      join(slot2Log, 'transcript.jsonl'),
+      `${JSON.stringify({ step_index: 1, token_usage: { input_tokens: 77 } })}\n`,
+    );
+    writeFileSync(
+      join(slot2Log, 'transcript_full.jsonl'),
+      `${JSON.stringify({ step_index: 1, token_usage: { input_tokens: 77 } })}\n${JSON.stringify({ step_index: 2, output_tokens: 33 })}\n`,
+    );
+
+    // 3. 单数 sessionFile 双别名（transcript.jsonl + transcript_full.jsonl）与 childIds 同 child 不重复读（且 slot-2 优先命中 2 条）
+    const obsSlotDedup = createScenarioObserver('subagent-stats', 'antigravity');
+    obsSlotDedup.emit({
+      type: 'tool.upsert',
+      toolCallId: 'sub-slot-dedup-1',
+      toolKind: 'task',
+      status: 'completed',
+      content: { subagent: { sessionFile: join(slot2Log, 'transcript.jsonl') } },
+    });
+    obsSlotDedup.emit({
+      type: 'tool.upsert',
+      toolCallId: 'sub-slot-dedup-2',
+      toolKind: 'task',
+      status: 'completed',
+      content: {
+        subagent: {
+          transcriptIds: [slotChild.toUpperCase()],
+          sessionFile: join(slot2Log, 'transcript_full.jsonl'),
+        },
+      },
+    });
+    expect(obsSlotDedup.getSubagentSessionFiles().length).toBe(2);
+    expect(obsSlotDedup.getSubagentChildIds().length).toBe(1);
+    const slotDedupRes = readAntigravitySideChannelSchema(obsSlotDedup, 2, { tempRoot: slotTemp, tempHome: defaultHome, electronHome: defaultHome });
+    expect(slotDedupRes?.sideChannelSchema?.recordCount).toBe(2);
+    expect(slotDedupRes?.sideChannelSchema?.keyPaths).toContain('token_usage.input_tokens');
+
+    // 3b. coveredChildIds 拦二次补读：sessionFile 仅给 transcript.jsonl（1 条），同目录另有 transcript_full.jsonl（2 条）时 childIds 不回退补读
+    const coveredChild = 'ABCDEF11-2222-3333-4444-555555555555';
+    const coveredLogs = join(slotTemp, 'electron-user-data', 'antigravity', 'accounts', 'slot-2', 'home', '.gemini', 'antigravity-cli', 'brain', coveredChild, '.system_generated', 'logs');
+    mkdirSync(coveredLogs, { recursive: true });
+    writeFileSync(join(coveredLogs, 'transcript.jsonl'), `${JSON.stringify({ step_index: 1, input_tokens: 10 })}\n`);
+    writeFileSync(
+      join(coveredLogs, 'transcript_full.jsonl'),
+      `${JSON.stringify({ step_index: 1, input_tokens: 10 })}\n${JSON.stringify({ step_index: 2, output_tokens: 20 })}\n`,
+    );
+    const obsCovered = createScenarioObserver('subagent-stats', 'antigravity');
+    obsCovered.emit({
+      type: 'tool.upsert',
+      toolCallId: 'sub-covered',
+      toolKind: 'task',
+      status: 'completed',
+      content: {
+        subagent: {
+          transcriptIds: [coveredChild],
+          sessionFile: join(coveredLogs, 'transcript.jsonl'),
+        },
+      },
+    });
+    expect(obsCovered.getSubagentSessionFiles().length).toBe(1);
+    expect(obsCovered.getSubagentChildIds().length).toBe(1);
+    const coveredRes = readAntigravitySideChannelSchema(obsCovered, 2, { tempRoot: slotTemp, tempHome: defaultHome, electronHome: defaultHome });
+    expect(coveredRes?.sideChannelSchema?.recordCount).toBe(1);
+
+    // 4. tool_calls[].parameters 与 files 动态键绝不进入 keyPaths
+    const schema = extractSanitizedSideChannelSchema('antigravity.subagent.brain', [
+      {
+        step_index: 1,
+        tool_calls: [{ name: 'bash', parameters: { SecretCmd: 'ls' }, type: 'function' }],
+        files: { '/Users/alice/private.txt': { modified: true } },
+        params: { DynamicKey: 123 },
+      },
+    ]);
+    expect(schema.keyPaths).toContain('tool_calls[].name');
+    expect(schema.keyPaths).toContain('tool_calls[].type');
+    expect(schema.keyPaths.some((p: string) => p.includes('SecretCmd') || p.includes('private.txt') || p.includes('DynamicKey') || p.includes('tool_calls[].parameters'))).toBe(false);
   });
 });

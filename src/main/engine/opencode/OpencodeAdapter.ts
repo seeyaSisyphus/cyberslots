@@ -430,6 +430,7 @@ export class OpencodeAdapter
       markStepUsage: () => {},
       onChildPermissionAsked: (childSessionId, perm) => this.handlePermissionAsked(childSessionId, perm),
       onChildFormEvent: (childSessionId, event) => this.forms.handleDecodedSse(childSessionId, event),
+      onSseTap: this.opts.onSseTap,
       subagentCardProfile: this.pipeline.profile.subagentCard,
     });
     this.forms = new OpencodeFormFlow({

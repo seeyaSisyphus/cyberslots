@@ -1160,4 +1160,68 @@
 
 > 行为口诀：**「认证是开发者的回归基线，不是用户的升级闸门；升得动就得退得回 —— 回退目标只认主进程重算的白名单，绝不套娃、绝不静默反向回放」**。
 
+## 引擎升级「能力证据对账」门禁：`SUBAGENT_STATS_CAPABILITIES` 子键穷举 · 声明/来源/实证三轴五态审计 + 基线棘轮 · S1b-Delta/Reality 双步 · 录制证据链补齐（2026-11-28，功能设计遗漏补齐，新增契约 727）
+
+**背景与现场**：上一轮刚把 `kimi` / `codex` / `dsh` / `antigravity` 四家缺失的 `subagent.stats` 补齐，用户随即追问「**我很多次通过 engine-upgrade 这个 skill 做引擎升级对接，为何都没发现？反映了 skill、代码门禁怎样的缺失？**」。回查归档录包得到硬证据：
+
+- `kimi`：归档 `2.5.2` / `2.6.2` / `2.7.x` 到 live 的 `subagent/wire.jsonl` 中，子代理（`agent_id: 'agent-0'`）的 `turn.updated.step.usage` 与 `turn.ended.turn.duration_ms` 一直都在。
+- `codex`：归档 `0.167.0` 到 live 的 `thread/tokenUsage/updated` 按**子线程自己的 `threadId`** 独立上报，子线程 `turn/completed.turn.durationMs` 亦在（实测 2579ms）。
+- `dsh`：`session/projections` 同时给 `tokenUsage` 与 `sessionStats`，但 live `expected.json` 没有 `stats`；`subagent` 录制 prompt 明文禁止子代理读文件/跑命令，工具数只会是 0。
+- `antigravity`：ACP wire 只有父会话 `usage`，子代理统计全部落在本地旁路 `.gemini/antigravity-cli/brain/<childId>/.system_generated/logs/transcript_full.jsonl`。
+- `opencode`：live wire 有子会话 `session.created`，但 `session.step.ended` 都是父会话 —— 录制器的 `onSseTap` 只挂在父会话 `onSse`，`opencodeSubagents.onChildSse` 没接。
+
+**判据：六处功能设计遗漏（非纯代码 bug）** ——
+
+1. **升级链路只规划「旧版 ↔ 新版增量 diff」一条轴**：`engine-wire-diff` 比对的是 `old_wire ↔ new_wire`，两侧都没接、两侧 `expected.json` 都没该字段时恒判 `CLEAN` —— 「协议一直给、本端一直没吃」在增量回归里天然不可见。
+2. **`SUBAGENT_CARD_FIELDS.stats` 只规划一个复合格**：`dsh` 只接了 `totalTokens` 就把整格标 `native`，`totalToolUseCount` 的缺口既不进 `unsupported` 清单，也不触发任何复查（能力面只做到「字段」粒度、没做到「子键」粒度）。
+3. **`unsupported` 一格承载「协议没有 / 本端未接 / 不适用」三义**：早期「KAP / codex 协议无逐子代理用量通道」的误判没有归因字段可分辨，随后又被 conformance 的合成负锚点与「关键格钉死」焊死 —— 越错越像定论，谁质疑反而像要推翻既有结论。
+4. **S1b 只规划成「报告里的提示」**：不进 `evaluateStrictAuto` / `assertPromoteEvaluationGate`；触发正则 `CAPABILITY_SURFACE_FIELD_RE` 只认控制面词（不含 `stats` / `usage` / `tokenUsage` / `toolCalls` / `sessionStats` 等计量字段）；且只查 `oldTag..newTag` 增量 —— 老字段从不改动，永远点不到。
+5. **录制证据链只规划「父会话 + 帧存在性」**：OpenCode 子会话 SSE 无 tap；DSH 脱敏器把 `tool/call` 的 `data.name` 与流式 `tool-call` 块工具名当正文遮掉（live `expected.json` 退化成 `toolKind: 'other'`）；Antigravity 旁路 JSONL 从未纳管；`observer` 的 `subagent` 结局断言只验「有没有出子代理壳卡」，不核 `stats`；`waitForBackgroundSettled()` 的超时返回值被丢弃，录制可能提前结束；`collectObjectFieldNames` 只下钻一层且 `diffOptionsFor()` 全局忽略 HTTP —— DSH `session/projections` 正好同时落在这两层盲区。
+6. **单引擎升级聚合漏挂字段级 conformance**：`test/conformance/capability.subagentCard.test.ts` 不在 Tier-1 `invariantFiles` 与共享核 `fullMatrixTests`，S4 路径不保证执行字段级行为断言。
+
+**改法** ——
+
+### ① 声明层：复合子键穷举 + 未接归因（`src/shared/engineCapabilities.ts`）
+
+- 新增 `SubagentStatsFieldId` / `SUBAGENT_STATS_FIELD_IDS` / `UnsupportedCause` / `SubagentStatsMemberDeclaration` 与 `SUBAGENT_STATS_CAPABILITIES`（8 引擎 × `totalTokens` / `totalDurationMs` / `totalToolUseCount`），`satisfies Record<CapabilityEngineId, Record<SubagentStatsFieldId, SubagentStatsMemberDeclaration>>` 编译期穷举。父级 `SUBAGENT_CARD_FIELDS[*].stats` 保持不变，由测试保证父子双向一致，不扩散重写其它 32 个能力面。
+- `unsupported` 必须给 `unsupportedCause`：`protocol-absent`（协议真缺，需机制证据）/ `client-not-connected`（协议已有、本端暂未映射的延迟债）/ `not-applicable`（无此面）。现网落点：kimi 时长、codex 时长与工具数、opencode 工具数、dsh 时长 = `client-not-connected`；opencode 时长（v2 子会话 SSE 无汇总耗时字段）= `protocol-absent`；pi 三键 = `not-applicable`；claude / omp / antigravity 三键与 kimi 的 `totalTokens` / `totalToolUseCount`、dsh 的 `totalTokens` / `totalToolUseCount` = `native`。每格配唯一 `evidenceBinding` 供审计追踪。
+- 测试：`test/engineCapabilities.test.ts` 补子键穷举、`unsupportedCause` 与 `evidenceBinding` 唯一性、父子双向一致、与 `TaskCardSettledStats` 键集联动；`test/engineCapabilities.typecheck.test.ts` 用**真 `tsc`** 对真表做「去掉 `satisfies`」「删引擎键」「删 `totalDurationMs`」变异（契约 203 改坏必红）；`test/conformance/capability.subagentCard.test.ts` 的 `cover()` 保持兼容的同时逐子键 `coverStats()`，并在收尾穷举 `native` 子键是否全部有锚点。
+
+### ② 门禁层：独立五态审计 + 单一共享入口（`scripts/engine-capability-evidence.mjs`）
+
+- 用 TypeScript AST 读 `SUBAGENT_STATS_CAPABILITIES`（**绝不读适配器源码**推导「协议不支持」），逐引擎只在**子作用域**取证：kimi 按子 `agent_id` 的 turn usage；codex 按非 `forkedFromId` 的子线程 `thread/tokenUsage/updated` 与子 `turn/completed`；claude 关联 `Task` / `Agent` 工具调用与 `tool_use_result` 三键；omp 读 `subagent_progress.progress`；opencode 用 `session.created.parentID` 关联子会话 step / usage；dsh 用 `session/projections` 的 `tokenUsage` / `sessionStats`；antigravity 读登记的 brain 旁路；pi 按实际子进度帧。父会话 `usage` 永不充作子代理证据。
+- 五态：`proven`（来源 + IR 都在）/ `unobserved`（本次没录到）/ `unproven`（有来源但 IR 没产出）/ `deferred`（`client-not-connected`）/ `contradiction`（`SOURCE_ABSENT_BUT_OBSERVED`）。
+- 硬错误只有三类 + 两类结构错：`SOURCE_ABSENT_BUT_OBSERVED`、`NATIVE_MAPPING_REGRESSION`、`SOURCE_DROPPED_REGRESSION`（基线 `proven` 在候选里来源消失）、`sideChannelError`（旁路损坏行 / 读失败）、`EVIDENCE_SCHEMA`（空目录 / 未知引擎 / 损坏 JSON）。弱语料缺口走 `scripts/engine-capability-evidence-baseline.json`（当前 7 项 `unproven`：antigravity × 3、dsh × 2、kimi / opencode 各 1），`scripts/lib/baselineDiff.mjs` 新增 `capability-evidence` schema：`unproven` 只减不增、`contradictions` 必须为空数组、缺文件即 fail-closed。
+- `auditCandidateWithEffectiveBaseline` 是 doctor / eval / promote 的**唯一共享入口**，五步口径：A 候选审计（`--scenario` 支持、无 `expected.json` 不误判回归）→ B 在候选实际包含的场景子集上与 live 同口径 diff → C 叠加「晋级后仍会保留在 live 的 `subagent-stats`」形成有效视图 → D `checkPostPromoteLoss` 抓「保留探针后仍丢源」→ E 基线棘轮（`candidateMode` 只豁免 `observed: true` 且本次确实没有 `expected.json` 的情形）。CLI 支持 `--check` / `--engine` / `--scenario` / `--candidate` / `--require-proven subagent.stats` / `--update-baseline`（禁与单引擎/候选/场景联用）/ `--baseline` / `--json` / `--selftest`。
+
+### ③ 升级闸：S1b 有牙 + 失败关闭的退出码（`engine-doctor` / `engine-candidate-eval` / `engine-evidence` / `engine-scenario-coverage`）
+
+- `engine-doctor.mjs`：新增 `--accept-capability-audit "<点名能力面/子键与 S1b-Delta/S1b-Reality 结论>"` —— 必须逐项命中本次 `requiredItems`（完整 `engine.field`，禁跨引擎借叶子名）且点名本批新触发 `requiredSignals`，`--strict-auto` 明确禁用；结论写独立 `capabilityAudit` 台账字段（不混入 `anomalies`，`appendLedger` 幂等比对同步纳入）。新增 `sideChannelDiff`（与 `unclassifiedFrames` 分列，`removedKeys` 也计入 S1b 信号）；`hardBlocking` 同步 `report.verdict = 'BLOCKING'`、`isHealthyReport` / `isAcceptedLivePromotion` / `getUpgradeStatus`；候选阶段新增 `BLOCKED_CAPABILITY_EVIDENCE`；`computeDoctorExitCode` 让 `--fail-on-verdict` 对 `BLOCKED` 与 `ERROR` 都返回非零（此前 `EVIDENCE_SCHEMA` 转 `ERROR` 会误退 0）。post-staging 同步 `report.capabilityEvidence` 仅在已录制子代理场景全部 `drive === 'ok'` 时进行，避免吞掉失败场景的旁路错误。
+- `engine-candidate-eval.mjs`：`--stage-expected-diff` 在隔离 staging 重算 `expected.json` 后审计；非 staging 回退改为对只含 `wire.jsonl` + `snapshot.json` 的纯净 `stagedRoot` 审计（不读用户目录里的陈旧 `expected.json`）；`validateAcceptReason('capability-audit')` 与 structural/review 同强度校验。
+- `engine-evidence.mjs`：`promote()` 在写 live / 写台账 / 归档之前，按「晋级后有效 live 视图」跑能力证据校验与 `checkPostPromoteLoss`，任一硬错直接抛错并回滚，不落任何半成品。
+- `engine-scenario-coverage.mjs`：S1b 清单纳入 `SUBAGENT_STATS_CAPABILITIES` 的 `unsupported` 子键（含 `client-not-connected` 延迟计数）与 `UPSTREAM_AUDIT_SOURCES.antigravity.sideChannels`；`CAPABILITY_SURFACE_FIELD_RE` 补 `stats` / `usage` / `tokenUsage` / `sessionStats` / `toolCalls` / `subagentTiming` 等计量词并按词边界排除 `planType` / `toolsTokens` 误报；`detectCapabilitySurfaceSignals` 消费 `sideChannelDiff` / `sideChannelErrors` / `sourceDropped` / `contradictions` / `addedObservedUnsupported`。
+
+### ④ 证据链：把「录制器看不见的地方」补齐
+
+- `scripts/engine-wire-diff.mjs`：`collectObjectFieldNames` 改有界递归（`BOUNDED_FIELD_CONTAINERS` 含 `projections` / `usage` / `result` / `values` 等，`RPC_ENVELOPE_CONTAINERS` 只透传信封键，>64 键的大字典整体跳过），DSH HTTP `session/projections` 与 nested `sessionStats` 不再落在盲区。
+- `src/main/engine/opencode/{OpencodeAdapter,opencodeSubagents}.ts`：`OpencodeSubagentsHost` 增可选 `onSseTap`，`onChildSse` 先只读透传原始子会话 SSE（`try/catch` 隔离，采集失败不影响主循环），生产不传即零行为变化。
+- `scripts/engine-recorders/sanitizer.mjs`：DSH `tool/call` 的 `data.name` 与 `tool-call` 块 `name` 改受控白名单（`DSH_KNOWN_TOOL_NAMES` + `mcp_{1,2}*`），未知名称（如 `read-secret-notes`）仍按正文脱敏 —— 结构保真不以泄漏自由文本为代价。
+- `scripts/engine-recorders/engines.mjs`：Antigravity 旁路读取加 `realpath` 越界校验（拒绝软链逃逸）、`slot-N` 隔离目录优先、`sessionFile` / `transcriptIds` 同 child 去重（`coveredChildIds` 大小写归一）；`extractSanitizedSideChannelSchema` 只递归协议容器白名单（`tool_calls` / `usage` / `metrics` / `tokenUsage` …），`args` / `parameters` / `answers` / `metadata` / `files` / `env` / `headers` 下的自由键绝不入 schema；损坏行/读失败输出脱敏 `sideChannelError` 而不是静默丢。
+- `scripts/engine-recorders/observer.mjs` + `scripts/engine-wire-recorder.mjs`：`report.subagentCards` 按 `toolCallId` 归并终态摘要（stats / model / 是否有任务书与转录，不记正文）；`waitForBackgroundSettled` 同时跟踪后台 `alive + pending` 与非终态子代理卡，超时显式记 `backgroundDrainTimedOut`；新增 `coverage: 'extra'` 的 `subagent-stats` 探针 —— 隔离工作区建好后写入 `WIRE_SUBAGENT_PROBE.txt`，要求子代理用**一次只读工具**读取并回报，显式 `--cwd` 若已有同名文件直接拒绝覆盖，`finally` 与 `idleGuard` 双路径精确清理本次创建的文件。
+- `scripts/run-gates.mjs`：新增 `engine-capability-evidence:guard` / `:selftest`，同时挂进 `ci-static` 与 `engine-upgrade`；自检精确断言两条门禁的脚本路径与**全部参数**（`--check` → `--help`、追加 `--help` 都必须判红）；`capability.subagentCard.test.ts` 补进 Tier-1 `invariantFiles` 与 `fullMatrixTests`。
+
+### ⑤ Skill：S1b 拆双步 + 升降级边界（`.agents/skills/engine-upgrade/**`）
+
+- `SKILL.md`（仍 ≤200 行）：S1b 拆为 **`S1b-Delta`**（按 `oldTag..newTag` 源码 diff / Changelog / `protocol:diff` / `sideChannelDiff` 看本次新解锁）与 **`S1b-Reality`**（离线零 token 直查真机 `wire.jsonl` + 旁路 + 延迟未接子键，默认合并 `subagent` + `subagent-stats`，可 `--scenario` 定向）；明确「**严禁以 `oldTag..newTag` 无改动反推上游协议不支持**」。
+- Class-A 职责边界：可跑 `engine-capability-evidence --check`，遇 `contradiction` / `NATIVE_MAPPING_REGRESSION` / `SOURCE_DROPPED_REGRESSION` / `S1b required` 立即停手转交，禁传 `--accept-capability-audit`；Class-C 才做 `--accept-capability-audit` 签字、`--require-proven subagent.stats` 验实与「UI 升格前全引擎横向实证对账」。`references/promotion-internals.md` 同步三轴模型、旁路信道与探针说明。
+
+**效果**：能力声明从「父格一个三态」变成「子键 × 归因 × 证据绑定」可对账；升级从「只看新旧差异」变成「增量 + 存量真值」两条腿；假 `unsupported` 会被真机录包直接顶成 `contradiction` 硬红，而现网弱语料只记 `unproven` 债务、不阻塞常规晋级；保留探针与常规候选的叠加视图让「单录 `subagent`」的升级不再被误判死锁。
+
+**关键文件**：`src/shared/engineCapabilities.ts`；`scripts/engine-capability-evidence.mjs`、`scripts/engine-capability-evidence-baseline.json`、`scripts/lib/baselineDiff.mjs`、`scripts/baseline-ratchet-guard.mjs`；`scripts/{engine-doctor,engine-candidate-eval,engine-evidence,engine-scenario-coverage,engine-wire-diff,engine-wire-recorder,run-gates}.mjs`；`scripts/engine-recorders/{observer,engines,sanitizer,constants,selftest}.mjs`；`scripts/engine-scenario-extras.json`；`src/main/engine/opencode/{OpencodeAdapter,opencodeSubagents}.ts`；测试 `test/{engineCapabilities,engineCapabilities.typecheck,engineScenarioCoverage,skillDocCounts}.test.ts`、`test/conformance/capability.subagentCard.test.ts`、`scripts/{engine-wire-diff,engine-wire-recorder,engine-candidate-eval,engine-evidence}.test.ts`、`src/main/engine/opencode/OpencodeAdapter.test.ts`；Skill `.agents/skills/engine-upgrade/{SKILL.md,references/promotion-internals.md}`。
+
+**验证与待实测**：末笔改动后 `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；`node scripts/engine-capability-evidence.mjs --check` 输出 `proven=8 / unproven=7 / deferred=5 / unobserved=1 / not-applicable=3 / contradiction=0 / sideChannelErrors=0`，`--selftest` 覆盖正/反例（假 `protocol-absent` 被真机证据推翻、丢映射回归、旁路损坏、空目录、`--update-baseline` 联用冲突等）；10 项脚本 `--selftest` 全绿；定向 11 测试文件 **388 例全绿**；`conformance-provenance` 22/22、`engine-fixture-privacy-guard` 1527 夹具 0 敏感、`verify:artifacts` 通过、`oxlint` 0/0、`scope-guard` 本会话 30 文件全在允许面内。实施与审核共 5 轮 loop（首轮双路 3 P0 / 7 P1 / 8 P2 / 3 P3 全量闭环，终轮 0 P0 / 0 P1 / 0 P2）。按契约 417 **未跑全量**。**真机待用户实测**：① 任选已登录引擎执行 `node scripts/engine-wire-recorder.mjs --engine <id> --scenario subagent-stats --out <dir>`，期望子代理确实读到探针、`wire.jsonl` 带真实 `stats` / 工具数（antigravity 另带无 `sideChannelError` 的 `sideChannelSchema`）、探针文件被清理；② `node scripts/engine-capability-evidence.mjs --check --engine <id>` 对应 `unproven` 转 `observed` 后再收紧基线；③ 已有 `subagent-stats` 的引擎跑常规升级 dry-run 不误报 `SOURCE_DROPPED_REGRESSION` / `UNPROVEN_REGRESSION`，`report.md` 的 `sideChannelDiff` 与能力证据汇总可读。
+
+> 行为口诀：**「协议给没给看真机子作用域，本端接没接看声明，这次录没录到看证据 —— 三件事分开算；假 `unsupported` 只能被真机录包推翻，不能靠版本 diff 洗白」**。
+
+
 > [← 返回总览](../index.md)

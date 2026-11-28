@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "unproven": [
+    "antigravity.totalDurationMs",
+    "antigravity.totalTokens",
+    "antigravity.totalToolUseCount",
+    "dsh.totalTokens",
+    "dsh.totalToolUseCount",
+    "kimi.totalToolUseCount",
+    "opencode.totalTokens"
+  ]
+}

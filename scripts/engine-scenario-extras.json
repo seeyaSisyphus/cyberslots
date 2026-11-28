@@ -45,27 +45,36 @@
     "kimi": [
       "question-background",
       "steer-during-tool",
-      "steer-with-background"
+      "steer-with-background",
+      "subagent-stats"
     ],
     "codex": [
       "steer-during-tool",
-      "steer-with-background"
+      "steer-with-background",
+      "subagent-stats"
     ],
     "claude": [
       "steer-during-tool",
-      "steer-with-background"
+      "steer-with-background",
+      "subagent-stats"
     ],
     "opencode": [
       "steer-during-tool",
-      "steer-with-background"
+      "steer-with-background",
+      "subagent-stats"
     ],
     "omp": [
       "steer-during-tool",
-      "steer-with-background"
+      "steer-with-background",
+      "subagent-stats"
     ],
     "dsh": [
       "steer-during-tool",
-      "steer-with-background"
+      "steer-with-background",
+      "subagent-stats"
+    ],
+    "antigravity": [
+      "subagent-stats"
     ],
     "pi": [
       "steer-during-tool"

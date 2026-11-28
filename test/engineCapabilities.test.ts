@@ -25,6 +25,8 @@ import {
   SNAPSHOT_BIT_FACE,
   SUBAGENT_CARD_FIELD_IDS,
   SUBAGENT_CARD_FIELDS,
+  SUBAGENT_STATS_CAPABILITIES,
+  SUBAGENT_STATS_FIELD_IDS,
   anchorExists,
   capabilityOf,
   checkCapabilityConsistency,
@@ -34,7 +36,10 @@ import {
   weakCapabilityReason,
   type CapabilityFaceId,
   type CapabilitySnapshotBits,
+  type SubagentStatsMemberDeclaration,
+  type UnsupportedCause,
 } from '@shared/engineCapabilities';
+import type { TaskCardSettledStats } from '@shared/taskCardViewModel';
 import type { FacetedEngineAdapter } from '../../src/main/engine/EngineAdapter';
 import type { EngineId } from '@shared/types';
 
@@ -403,6 +408,138 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
     for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude'] as const) {
       expect(SUBAGENT_CARD_FIELDS[e].bgTracking.state, `${e}.bgTracking`).toBe('unsupported');
     }
+  });
+});
+
+// ---------------------------------------------------------------- ⑤b stats 复合子键表
+
+const VALID_UNSUPPORTED_CAUSES: ReadonlySet<UnsupportedCause> = new Set([
+  'protocol-absent',
+  'client-not-connected',
+  'not-applicable',
+]);
+
+function checkSubagentStatsTable(
+  table: Record<string, Record<string, SubagentStatsMemberDeclaration>>,
+): string[] {
+  const errs: string[] = [];
+  const seenBindings = new Set<string>();
+  for (const e of Object.keys(table)) {
+    for (const f of SUBAGENT_STATS_FIELD_IDS) {
+      const m = table[e]?.[f];
+      if (!m) {
+        errs.push(`${e}.${f}: 缺失声明`);
+        continue;
+      }
+      if (!m.evidenceBinding?.trim()) {
+        errs.push(`${e}.${f}: evidenceBinding 为空`);
+      } else if (seenBindings.has(m.evidenceBinding)) {
+        errs.push(`${e}.${f}: evidenceBinding 重复（${m.evidenceBinding}）`);
+      } else {
+        seenBindings.add(m.evidenceBinding);
+      }
+      const d = m.declaration;
+      if (d.state === 'native') {
+        if (m.unsupportedCause !== undefined) {
+          errs.push(`${e}.${f}: native 不得携带 unsupportedCause`);
+        }
+        if (!anchorExists(d.anchor, readSource)) {
+          errs.push(`${e}.${f}: 锚点不存在或已被 skip（${d.anchor.file} :: ${d.anchor.title}）`);
+        }
+      } else if (d.state === 'unsupported') {
+        if (!m.unsupportedCause || !VALID_UNSUPPORTED_CAUSES.has(m.unsupportedCause)) {
+          errs.push(`${e}.${f}: unsupported 必须填合法 unsupportedCause`);
+        }
+        if (weakCapabilityReason(d.reason)) {
+          errs.push(`${e}.${f}: 理由过弱或含占位语`);
+        }
+        if (!d.ui.trim()) {
+          errs.push(`${e}.${f}: 缺双端 UI 收敛`);
+        }
+      }
+    }
+  }
+  return errs;
+}
+
+describe('engineCapabilities · 子代理 stats 子键表（SUBAGENT_STATS_CAPABILITIES）', () => {
+  it('★ 穷举：8 引擎 × 3 子键无空缺且与 TaskCardSettledStats 键集严格一致', () => {
+    for (const e of ENGINES) {
+      for (const f of SUBAGENT_STATS_FIELD_IDS) {
+        expect(SUBAGENT_STATS_CAPABILITIES[e][f], `${e}.${f} 无声明`).toBeTruthy();
+      }
+    }
+    type _KeysExact =
+      Record<keyof TaskCardSettledStats, unknown> extends Record<
+        (typeof SUBAGENT_STATS_FIELD_IDS)[number],
+        unknown
+      >
+        ? Record<(typeof SUBAGENT_STATS_FIELD_IDS)[number], unknown> extends Record<
+            keyof TaskCardSettledStats,
+            unknown
+          >
+          ? true
+          : never
+        : never;
+    const _exactCheck: _KeysExact = true;
+    expect(_exactCheck).toBe(true);
+
+    const vmSrc = readSource('src/shared/taskCardViewModel.ts') ?? '';
+    const ifaceMatch = /export interface TaskCardSettledStats\s*\{([\s\S]*?)\}/.exec(vmSrc);
+    expect(ifaceMatch, '未能解析 TaskCardSettledStats 接口').toBeTruthy();
+    const vmKeys = [...ifaceMatch![1]!.matchAll(/^\s*(?:readonly\s+)?([A-Za-z0-9_]+)\??:/gm)].map(
+      (m) => m[1]!,
+    );
+    expect([...vmKeys].sort()).toEqual([...SUBAGENT_STATS_FIELD_IDS].sort());
+  });
+
+  it('★ 逐格质量：native 锚点存在且未 skip、unsupported 原因与 UI 非空、evidenceBinding 唯一', () => {
+    expect(checkSubagentStatsTable(SUBAGENT_STATS_CAPABILITIES)).toEqual([]);
+  });
+
+  it('★ 父子双向一致性：SUBAGENT_CARD_FIELDS[*].stats=native ⇔ SUBAGENT_STATS_CAPABILITIES[*] 至少一个 native 子键', () => {
+    for (const e of ENGINES) {
+      const parentNative = SUBAGENT_CARD_FIELDS[e].stats.state === 'native';
+      const anyChildNative = SUBAGENT_STATS_FIELD_IDS.some(
+        (f) => SUBAGENT_STATS_CAPABILITIES[e][f].declaration.state === 'native',
+      );
+      expect(anyChildNative, `${e}: 父级 stats=${SUBAGENT_CARD_FIELDS[e].stats.state} 但子键不一致`).toBe(
+        parentNative,
+      );
+    }
+  });
+
+  it('★ 负样本：漏 unsupportedCause / 弱理由 / 锚点失效 / native 误带 cause 均被抓出', () => {
+    const missingCause = structuredClone(SUBAGENT_STATS_CAPABILITIES) as unknown as Record<
+      string,
+      Record<string, SubagentStatsMemberDeclaration>
+    >;
+    delete missingCause.codex.totalDurationMs.unsupportedCause;
+    expect(checkSubagentStatsTable(missingCause).some((x) => x.includes('codex.totalDurationMs'))).toBe(true);
+
+    const weakReason = structuredClone(SUBAGENT_STATS_CAPABILITIES) as unknown as Record<
+      string,
+      Record<string, SubagentStatsMemberDeclaration>
+    >;
+    weakReason.kimi.totalDurationMs.declaration = { state: 'unsupported', reason: 'TODO', ui: 'ok' };
+    expect(checkSubagentStatsTable(weakReason).some((x) => x.includes('理由过弱'))).toBe(true);
+
+    const deadAnchor = structuredClone(SUBAGENT_STATS_CAPABILITIES) as unknown as Record<
+      string,
+      Record<string, SubagentStatsMemberDeclaration>
+    >;
+    deadAnchor.claude.totalTokens.declaration = {
+      state: 'native',
+      anchor: { file: 'test/conformance/capability.subagentCard.test.ts', title: '根本不存在的 stats 锚点' },
+    };
+    expect(checkSubagentStatsTable(deadAnchor).some((x) => x.includes('锚点不存在'))).toBe(true);
+
+    const strayCause = structuredClone(SUBAGENT_STATS_CAPABILITIES) as unknown as Record<
+      string,
+      Record<string, SubagentStatsMemberDeclaration>
+    >;
+    strayCause.claude.totalTokens.unsupportedCause = 'protocol-absent';
+    expect(checkSubagentStatsTable(strayCause).some((x) => x.includes('不得携带 unsupportedCause'))).toBe(true);
   });
 });
 

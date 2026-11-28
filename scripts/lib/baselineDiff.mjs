@@ -16,6 +16,7 @@ const SCHEMAS = {
   'scripts/coverage-desktop-baseline.json': 'coverage-base',
   'scripts/coverage-full-baseline.json': 'coverage-base',
   'scripts/deps-baseline.json': 'deps',
+  'scripts/engine-capability-evidence-baseline.json': 'capability-evidence',
   'scripts/engine-capability-scenario-baseline.json': 'capability-scenario',
   'scripts/engine-compatibility-baseline.json': 'identities',
   'scripts/engine-compatibility-engine-tests-baseline.json': 'identities',
@@ -34,6 +35,9 @@ export const REGISTERED_BASELINE_SCHEMAS = Object.freeze(SCHEMAS);
 const record = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const entries = (v) => (record(v) ? Object.entries(v) : []);
 const canonical = (v) => JSON.stringify(v);
+const invalidCapabilityEvidenceContradictions = (obj) =>
+  Object.prototype.hasOwnProperty.call(obj, 'contradictions') &&
+  (!Array.isArray(obj.contradictions) || obj.contradictions.length > 0);
 const added = (before = [], after = [], key = canonical) => {
   const old = new Set(before.map(key));
   return after.filter((v) => !old.has(key(v)));
@@ -46,6 +50,11 @@ function debtInNewBaseline(schema, obj) {
   if (!record(obj)) return true;
   if (schema === 'onboarding-coverage' || schema.startsWith('coverage-')) return false;
   if (schema === 'arch-budget') return Object.keys(obj.grandfathered ?? {}).length > 0;
+  if (schema === 'capability-evidence') {
+    if (invalidCapabilityEvidenceContradictions(obj)) return true;
+    if (!Array.isArray(obj.unproven)) return true;
+    return obj.unproven.length > 0;
+  }
   if (schema === 'capability-scenario') return Number(obj.totalGaps ?? 0) > 0;
   if (schema === 'rpc-wire') return Number(obj.unresolvedCalls ?? 0) > 0 || Number(obj.staleTimeoutKeys ?? 0) > 0;
   if (schema === 'fixture-base') return false;
@@ -117,6 +126,20 @@ export function detectBaselineRegression(relPath, beforeObj, afterObj) {
       p.push(...added(beforeObj.violations, afterObj.violations).map((v) => `新增依赖违规：${canonical(v)}`));
       p.push(...added(beforeObj.cycles, afterObj.cycles).map((v) => `新增循环依赖：${canonical(v)}`));
       break;
+    case 'capability-evidence':
+      if (!record(afterObj) || !Array.isArray(afterObj.unproven)) {
+        p.push('unproven 必须是字符串数组');
+      } else {
+        if (afterObj.unproven.some((v) => typeof v !== 'string' || v.trim() === '')) {
+          p.push('unproven 每一项都必须是非空字符串');
+        }
+        const prevUnproven = Array.isArray(beforeObj?.unproven) ? beforeObj.unproven : [];
+        p.push(...added(prevUnproven, afterObj.unproven).map((v) => `unproven 新增：${v}`));
+      }
+      if (record(afterObj) && invalidCapabilityEvidenceContradictions(afterObj)) {
+        p.push('contradictions 非空或非数组（禁止豁免或畸形结构）');
+      }
+      break;
     case 'capability-scenario':
       if (Number(afterObj.totalGaps ?? 0) > Number(beforeObj.totalGaps ?? 0)) p.push('totalGaps 上升');
       for (const [k, v] of entries(beforeObj.byEngine)) {
@@ -182,6 +205,15 @@ export function validateBaselineDocument(relPath, obj) {
   if (schema === 'arch-budget') { requireObject('grandfathered'); requireObject('policy'); }
   if (schema === 'coverage-partitions') requireObject('partitions');
   if (schema === 'coverage-base') { requireObject('base'); requireObject('policy'); }
+  if (schema === 'capability-evidence') {
+    requireArray('unproven');
+    if (Array.isArray(obj.unproven) && obj.unproven.some((v) => typeof v !== 'string' || v.trim() === '')) {
+      p.push(`${relPath}: unproven 每一项都必须是非空字符串`);
+    }
+    if (invalidCapabilityEvidenceContradictions(obj)) {
+      p.push(`${relPath}: contradictions 必须为空数组（禁止豁免或畸形结构）`);
+    }
+  }
   if (schema === 'capability-scenario') requireObject('byEngine');
   if (schema === 'lifecycle-bypass') { requireObject('files'); if (!nonEmptyReason(obj)) p.push(`${relPath}: reason 为空`); }
   if (schema === 'counts-map') {

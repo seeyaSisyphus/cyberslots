@@ -203,6 +203,11 @@ function validateUpgradeSkill(markdown: string): string[] {
       name: 'engine-wire-diff',
       allowed: extractScriptFlags(readFileSync(join(REPO_ROOT, 'scripts/engine-wire-diff.mjs'), 'utf8')),
     },
+    {
+      pattern: /engine-capability-evidence\.mjs([^\n`]+)/g,
+      name: 'engine-capability-evidence',
+      allowed: extractScriptFlags(readFileSync(join(REPO_ROOT, 'scripts/engine-capability-evidence.mjs'), 'utf8')),
+    },
   ];
 
   // 提取 bash 代码块，禁止出现过期写入命令并逐条核对 CLI 参数真实存在
