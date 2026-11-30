@@ -664,4 +664,105 @@ describe('XAgent + Antigravity 真实接缝切号与结果回传集成测试', (
     expect(slot1Snap?.cooldowns?.thirdParty).toBeGreaterThanOrEqual(beforeSpawnMs + expectedResetDeltaMs - 5_000);
     expect(slot1Snap?.cooldowns?.thirdParty).toBeLessThanOrEqual(Date.now() + expectedResetDeltaMs + 5_000);
   });
+
+  it('普通 Antigravity 父会话收到 XAgent 自动回传后命中额度耗尽，必须自动切号并续跑（不被误判为 Cron 无人值守）', async () => {
+    const { sm: manager, xagent: svc, store, emitToSession, watchParentTurnEnd } = setupHarness();
+    const parentId = 'p-agy-return-failover';
+    watchParentTurnEnd(parentId);
+
+    const parentSlotPrompts: Array<{ slot: number; text: string }> = [];
+    const makeParentAdapter = (slot: number): EngineAdapter => ({
+      commandsReady: Promise.resolve(),
+      async start() {
+        return { engineSessionId: `parent-conv-slot-${slot}` };
+      },
+      async prompt(text: string) {
+        parentSlotPrompts.push({ slot, text });
+        if (slot === 1) {
+          emitToSession(parentId, { type: 'turn.started', turnId: 1 });
+          emitToSession(parentId, {
+            type: 'error',
+            turnId: 1,
+            source: 'provider',
+            code: 'antigravity-quota-exhausted',
+            quotaExhausted: true,
+            message: 'Antigravity quota is exhausted: ⚠ Individual quota reached. Resets in 3h16m31s.',
+          });
+          emitToSession(parentId, { type: 'turn.ended', turnId: 1, stopReason: 'error', quotaExhausted: true, durationMs: 10 });
+          emitToSession(parentId, { type: 'session.status', status: 'error', detail: 'quota exhausted' });
+          return;
+        }
+        emitToSession(parentId, { type: 'turn.started', turnId: 2 });
+        emitToSession(parentId, { type: 'text.delta', turnId: 2, text: 'parent resumed on slot 2' });
+        emitToSession(parentId, { type: 'turn.ended', turnId: 2, stopReason: 'end_turn', durationMs: 12 });
+        emitToSession(parentId, { type: 'session.status', status: 'idle' });
+      },
+      async cancel() {},
+      async setModel() {},
+      async setMode() {},
+      async setPlanMode() {},
+      answerPermission() {},
+      async dispose() {},
+    });
+
+    const parentMeta: SessionMeta = {
+      ...makeParentMeta(parentId),
+      antigravityAccountSlot: 1,
+      engineSessionId: 'parent-conv-slot-1',
+    };
+    (manager as unknown as { sessions: Map<string, unknown> }).sessions.set(parentId, {
+      meta: parentMeta,
+      adapter: makeParentAdapter(1),
+      adapterLastUsedAt: Date.now(),
+      bgAlive: 0,
+      bgPending: 0,
+    });
+
+    (manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> }).buildAdapter = vi.fn(
+      async (m: SessionMeta) => {
+        if (m.id === parentId) {
+          return makeParentAdapter(m.antigravityAccountSlot ?? 1);
+        }
+        return {
+          commandsReady: Promise.resolve(),
+          async start() {
+            return { engineSessionId: `child-conv-${m.id}` };
+          },
+          async prompt() {
+            emitToSession(m.id, { type: 'turn.started', turnId: 1 });
+            emitToSession(m.id, { type: 'text.delta', turnId: 1, text: 'kimi review verdict: APPROVE' });
+            emitToSession(m.id, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 8 });
+            emitToSession(m.id, { type: 'session.status', status: 'idle' });
+          },
+          async cancel() {},
+          async setModel() {},
+          async setMode() {},
+          async setPlanMode() {},
+          answerPermission() {},
+          async dispose() {},
+        };
+      },
+    );
+
+    const spawnRes = await svc.handleToolCall(parentId, 'agent_spawn', {
+      engine: 'antigravity',
+      role: 'reviewer',
+      prompt: 'audit design',
+    });
+    expect(spawnRes.isError).toBeFalsy();
+    const { taskId } = JSON.parse(spawnRes.content[0]!.text!) as { taskId: string };
+
+    await vi.waitFor(() => {
+      const task = store.get(taskId);
+      expect(task?.status).toBe('completed');
+      expect(task?.returnedToParent).toBe(true);
+      expect(manager.metaOf(parentId)?.antigravityAccountSlot).toBe(2);
+      expect(parentSlotPrompts.some((p) => p.slot === 2)).toBe(true);
+    }, { timeout: 15_000 });
+
+    expect(parentSlotPrompts[0]?.slot).toBe(1);
+    expect(parentSlotPrompts[0]?.text).toContain('kimi review verdict: APPROVE');
+    expect(parentSlotPrompts[1]?.slot).toBe(2);
+    expect(manager.metaOf(parentId)?.status).toBe('idle');
+  }, 60_000);
 });

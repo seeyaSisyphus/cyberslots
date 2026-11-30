@@ -367,6 +367,7 @@ function makeEventRouterHarness(
     bgTasksFor: () => undefined,
     withSessionTurnId: (_id, ev) => ev,
     observeAgyRecovery: () => undefined,
+    unattendedAutoForAccountRecovery: () => false,
     trackTurnOutputDuration: (_id, ev) => ev,
     trackUsageCheckpoint: () => undefined,
     noteAdapterUse: () => undefined,
@@ -696,7 +697,9 @@ describe('SessionQueueCoordinator / Router / Causality 对抗审计修复回归'
     await vi.advanceTimersByTimeAsync(10);
     expect(h.promptCalls).toEqual([]);
     expect(h.outbox.get('s1').map((item) => item.id)).toEqual([id]);
-    expect(h.commandCausality.entryOf('cmd-late')?.status).toBe('steered');
+    // engine 取消同步解除 steered 因果绑定（退回 queued，防止后续/重试回合误绑），
+    // 待同代真实迟到确认到达时由 onSteerConfirmed 精确重绑到真实回合。
+    expect(h.commandCausality.entryOf('cmd-late')?.status).toBe('queued');
 
     h.coordinator.onSteerConfirmed('s1', id, 2);
     expect(h.outbox.get('s1')).toEqual([]);
@@ -794,8 +797,136 @@ describe('SessionQueueCoordinator / Router / Causality 对抗审计修复回归'
       expect(h.promptCalls).toEqual([]);
       expect(h.outbox.get('s1').map((x) => x.id)).toEqual([`q-${stopReason}`]);
 
+      // 引擎自起 turn.started 不得解除停止闩锁，仅宿主显式用户新输入可解除。
       h.coordinator.onTurnStarted('s1');
+      expect(h.coordinator.isUserStopped('s1')).toBe(true);
+      h.coordinator.onUserPromptDispatched('s1');
       expect(h.coordinator.isUserStopped('s1')).toBe(false);
     }
+  });
+
+  it('enqueueCron({ effort }) forwards materialized effort on dequeue dispatch and idle steerQueued fallback', async () => {
+    const efforts: Array<string | undefined> = [];
+    const h = makeCoordinatorHarness({
+      dispatchDelayMs: 0,
+      sessionPatch: { meta: { status: 'running' } },
+      promptImpl: async (_sid, _text, _atts, effort, _uid, _origin, _extras, _ack, _skip, _cmdId, onAccepted) => {
+        efforts.push(effort);
+        onAccepted?.();
+        return { delivered: true };
+      },
+    });
+    h.coordinator.enqueueCron('s1', 'cron-job', undefined, 'Nightly', { effort: 'high' });
+
+    // 1. Dequeue after active turn ends preserves effort
+    h.sessions.get('s1')!.meta.status = 'idle';
+    h.coordinator.onTurnEnded('s1', { stopReason: 'end_turn' });
+    await vi.waitFor(() => expect(efforts).toEqual(['high']));
+
+    // 2. Idle steerQueued fallback also forwards queued effort
+    h.sessions.get('s1')!.meta.status = 'running';
+    h.coordinator.enqueueCron('s1', 'cron-steer', undefined, 'Nightly2', { effort: 'xhigh' });
+    const queued = h.outbox.get('s1')[0]!;
+    h.sessions.get('s1')!.meta.status = 'idle';
+    await h.coordinator.steerQueued('s1', queued.id);
+    expect(efforts).toEqual(['high', 'xhigh']);
+  });
+
+  it('enqueueCron({ modelId, effort }) defers setModel to dequeue and fails closed without blocking next queued item', async () => {
+    const events: string[] = [];
+    let failNextSetModel = false;
+    const h = makeCoordinatorHarness({
+      dispatchDelayMs: 0,
+      sessionPatch: { meta: { status: 'running', modelId: 'old-model' } },
+      hostPatch: {
+        setModel: async (sid, modelId) => {
+          events.push(`setModel:${modelId}`);
+          if (failNextSetModel) throw new Error('invalid model');
+          h.sessions.get(sid)!.meta.modelId = modelId;
+        },
+      },
+      promptImpl: async (_sid, text, _atts, effort, _uid, _origin, _extras, _ack, _skip, _cmdId, onAccepted) => {
+        events.push(`prompt:${text}:${effort ?? ''}`);
+        onAccepted?.();
+        return { delivered: true };
+      },
+    });
+
+    // 1. Busy enqueue does not call setModel yet; dequeue switches model before prompt
+    h.coordinator.enqueueCron('s1', 'cron-ok', undefined, 'Nightly', { modelId: 'kimi-k2', effort: 'high' });
+    expect(events).toEqual([]);
+    h.sessions.get('s1')!.meta.status = 'idle';
+    h.coordinator.onTurnEnded('s1', { stopReason: 'end_turn' });
+    await vi.waitFor(() => expect(events).toEqual(['setModel:kimi-k2', 'prompt:cron-ok:high']));
+
+    // 2. When setModel fails on dequeue, fail-closed: settle command with error, skip prompt, advance queue to next item
+    events.length = 0;
+    failNextSetModel = true;
+    h.sessions.get('s1')!.meta.status = 'running';
+    const badCmdId = h.coordinator.enqueueCron('s1', 'cron-bad', undefined, 'Bad', { modelId: 'bad-model', effort: 'max' });
+    h.coordinator.enqueue({ sessionId: 's1', text: 'user-after' });
+    let settled: { ok: boolean; reason: string; error?: string } | undefined;
+    h.commandCausality.onSettled(badCmdId, (s) => {
+      settled = { ok: s.ok, reason: s.reason, error: s.error };
+    });
+
+    h.sessions.get('s1')!.meta.status = 'idle';
+    h.coordinator.onTurnEnded('s1', { stopReason: 'end_turn' });
+    await vi.waitFor(() => expect(events).toEqual(['setModel:bad-model', 'prompt:user-after:']));
+    expect(settled).toMatchObject({ ok: false, reason: 'error' });
+    expect(settled?.error).toContain('bad-model');
+    expect(settled?.error).toContain('invalid model');
+  });
+
+  it('enqueueCron 区分定时（cron）与手动（auto）并在出队与空闲 steerQueued 两条路径保持一致', async () => {
+    const dispatched: Array<{ text: string; origin: string | undefined }> = [];
+    const h = makeCoordinatorHarness({
+      dispatchDelayMs: 0,
+      sessionPatch: { meta: { status: 'running' } },
+      promptImpl: async (_sid, text, _atts, _effort, _uid, origin, _extras, _ack, _skip, _cmdId, onAccepted) => {
+        dispatched.push({ text, origin });
+        onAccepted?.();
+        return { delivered: true };
+      },
+    });
+
+    // 1) 自动出队路径：定时 cron → 'cron'，手动 cron → 'auto'，旧无字段 cron → 'cron'，auto → 'auto'，用户 → 'user'
+    const schedCmd = h.coordinator.enqueueCron('s1', 'sched-cron', undefined, 'Nightly');
+    const manualCmd = h.coordinator.enqueueCron('s1', 'manual-cron', undefined, 'RunNow', { manual: true });
+    h.coordinator.enqueue({ sessionId: 's1', text: 'legacy-cron', source: 'cron', cronTaskName: 'Legacy' });
+    h.coordinator.enqueue({ sessionId: 's1', text: 'auto-item', source: 'auto' });
+    h.coordinator.enqueue({ sessionId: 's1', text: 'user-item' });
+
+    expect(h.commandCausality.entryOf(schedCmd)?.origin).toBe('cron');
+    expect(h.commandCausality.entryOf(manualCmd)?.origin).toBe('auto');
+    expect(h.outbox.get('s1')[0]?.unattendedAuto).toBe(true);
+    expect(h.outbox.get('s1')[1]?.unattendedAuto).toBe(false);
+
+    h.sessions.get('s1')!.meta.status = 'idle';
+    for (let i = 0; i < 5; i++) {
+      h.coordinator.onTurnEnded('s1', { stopReason: 'end_turn' });
+      await vi.waitFor(() => expect(dispatched.length).toBe(i + 1));
+    }
+    expect(dispatched).toEqual([
+      { text: 'sched-cron', origin: 'cron' },
+      { text: 'manual-cron', origin: 'auto' },
+      { text: 'legacy-cron', origin: 'cron' },
+      { text: 'auto-item', origin: 'auto' },
+      { text: 'user-item', origin: 'user' },
+    ]);
+
+    // 2) 空闲 steerQueued 回落路径：定时 cron → 'cron'，手动 cron → 'auto'
+    dispatched.length = 0;
+    h.sessions.get('s1')!.meta.status = 'running';
+    h.coordinator.enqueueCron('s1', 'steer-sched', undefined, 'Nightly');
+    h.coordinator.enqueueCron('s1', 'steer-manual', undefined, 'RunNow', { manual: true });
+    const [schedItem, manualItem] = h.outbox.get('s1');
+    h.sessions.get('s1')!.meta.status = 'idle';
+    await h.coordinator.steerQueued('s1', schedItem!.id);
+    await h.coordinator.steerQueued('s1', manualItem!.id);
+    expect(dispatched).toEqual([
+      { text: 'steer-sched', origin: 'cron' },
+      { text: 'steer-manual', origin: 'auto' },
+    ]);
   });
 });

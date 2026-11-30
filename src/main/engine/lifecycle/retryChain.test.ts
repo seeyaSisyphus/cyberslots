@@ -82,6 +82,23 @@ describe('RetryChain：会话级自动重试链', () => {
     expect(chain.get()?.phase).toBe('running');
   });
 
+  it('起链快照的 unattendedAuto 标记跨 begin / fail 状态迁移持续保留', () => {
+    const { chain, clock, fired } = makeChain();
+    chain.start({ retryId: 'r-cron', failedTurnId: 1, maxAttempts: 3, message: '503', unattendedAuto: true, config: CONFIG });
+    expect(chain.get()?.unattendedAuto).toBe(true);
+    expect(chain.begin('r-cron')).toBe(true);
+    expect(chain.get()?.unattendedAuto).toBe(true);
+    expect(chain.fail({ message: '502', retryable: true, config: CONFIG })).toBe('scheduled');
+    expect(chain.get()?.unattendedAuto).toBe(true);
+    clock.advance(2_000);
+    expect(fired).toHaveLength(1);
+    expect(fired[0]?.unattendedAuto).toBe(true);
+
+    // 缺省时不设置 unattendedAuto
+    chain.start({ retryId: 'r-user', failedTurnId: 2, maxAttempts: 2, message: '503', config: CONFIG });
+    expect(chain.get()?.unattendedAuto).toBeUndefined();
+  });
+
   it('再失败递增退避；达到 maxAttempts 发 exhausted 并清状态', () => {
     const { chain, clock, scheduled, exhausted } = makeChain();
     chain.start({ retryId: 'r1', failedTurnId: 7, maxAttempts: 2, message: 'e1', config: CONFIG });

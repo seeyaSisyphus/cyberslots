@@ -413,4 +413,41 @@ describe('SessionManager 回合重试的产出点退避基准', () => {
     expect(delayMs).toBeLessThanOrEqual(130_000 * (1 + ERROR_RETRY.jitterRatio));
     expect(chainOf(sm, 's1')?.get()?.baseDelayMs).toBe(65_000);
   });
+
+  it('★ 定时 Cron 瞬时重试快照 unattendedAuto=true 并跨二次失败持续以 origin=cron 派发；后续普通 auto/user 回合恢复 origin=auto', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's-cron-retry', 'antigravity');
+    const promptSpy = vi.spyOn(sm, 'prompt').mockResolvedValue({ delivered: true });
+    const agyRecovery = (sm as unknown as { agyRecovery: { notePrompt: (id: string, input: { text: string; unattendedAuto?: boolean }) => void } }).agyRecovery;
+
+    // 1) 定时 Cron 回合瞬时失败：起链即快照 unattendedAuto=true，第 1 次与第 2 次重放均走 'cron'
+    agyRecovery.notePrompt('s-cron-retry', { text: 'nightly task', unattendedAuto: true });
+    seedError(sm, 's-cron-retry', 1, '503 Service Unavailable');
+    endTurn(sm, 's-cron-retry', 1, 'error');
+    expect(chainOf(sm, 's-cron-retry')?.get()?.unattendedAuto).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(ERROR_RETRY.initialDelayMs * (1 + ERROR_RETRY.jitterRatio) + 1);
+    expect(promptSpy).toHaveBeenLastCalledWith('s-cron-retry', '继续', undefined, undefined, undefined, 'cron', undefined);
+
+    // 模拟重试第 1 次再次瞬时失败（attempt 2）：仍保留 unattendedAuto=true，第二次重放继续走 'cron'
+    seedError(sm, 's-cron-retry', 2, '502 Bad Gateway');
+    endTurn(sm, 's-cron-retry', 2, 'error');
+    expect(chainOf(sm, 's-cron-retry')?.get()?.unattendedAuto).toBe(true);
+    await vi.advanceTimersByTimeAsync(ERROR_RETRY.initialDelayMs * 2 * (1 + ERROR_RETRY.jitterRatio) + 1);
+    expect(promptSpy).toHaveBeenLastCalledWith('s-cron-retry', '继续', undefined, undefined, undefined, 'cron', undefined);
+
+    // 收尾该链
+    endTurn(sm, 's-cron-retry', 3, 'end_turn');
+    promptSpy.mockClear();
+
+    // 2) 同会话随后由 XAgent 回传 / 赛马交付 / 用户发起新回合（unattendedAuto 未置位）：
+    //    必须清除旧 Cron 标记，重试快照不再带 unattendedAuto，派发走 'auto'
+    agyRecovery.notePrompt('s-cron-retry', { text: 'xagent return payload' });
+    seedError(sm, 's-cron-retry', 4, '503 Service Unavailable');
+    endTurn(sm, 's-cron-retry', 4, 'error');
+    expect(chainOf(sm, 's-cron-retry')?.get()?.unattendedAuto).toBeUndefined();
+
+    await vi.advanceTimersByTimeAsync(ERROR_RETRY.initialDelayMs * (1 + ERROR_RETRY.jitterRatio) + 1);
+    expect(promptSpy).toHaveBeenLastCalledWith('s-cron-retry', '继续', undefined, undefined, undefined, 'auto', undefined);
+  });
 });

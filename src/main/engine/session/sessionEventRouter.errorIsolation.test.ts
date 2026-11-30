@@ -140,6 +140,7 @@ function makeRouterHarness(opts: {
     bgTasksFor: () => undefined,
     withSessionTurnId: (_id, ev) => ev,
     observeAgyRecovery: () => undefined,
+    unattendedAutoForAccountRecovery: () => false,
     trackTurnOutputDuration: (_id, ev) => ev,
     trackUsageCheckpoint: () => undefined,
     noteAdapterUse: () => undefined,

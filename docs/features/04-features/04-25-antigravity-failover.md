@@ -80,6 +80,7 @@
 - **永久粘性熔断**：`accountPool.ts` 的 `restricted()` 移除 10 分钟自动恢复，403/ToS 命中后持久化锁死、`shouldQuery` 跳过、`antigravityAccountRowActions` 对受限槽隐藏「切换」并暴露「登录」，仅手动完成重登 / 退出 / 移除槽位解除。
 - **单路串行 `/usage`**：`refreshAll` 移除 4 路并发工作器，改为逐槽串行刷新并锁定复用在途同代 `fresh` 探测（`reusableInFlight`）。
 - **无人值守定时任务禁自动切号 & XAgent 同槽继承**：`sessionPromptCoordinator` 对非 `race` / 非 `xagent` 的 `auto` 定时任务标记 `unattendedAuto`，阻断 `antigravityRecovery` 在额度耗尽与模型不可用时的自动跨账号轮换（403/ToS 仍照常执行 `markRestricted`）；`sessionLifecycleOpsCoordinator` 让 `xagent` 派生的 Antigravity 子会话继承父会话 `antigravityAccountSlot`。
+  > **2026-11-30 修正**：上述「按 `origin==='auto'` 反推无人值守」的判据已被 `PromptOrigin='cron'` 取代 —— `auto` 一律允许切号，只有真正的定时触发（`'cron'`）才禁跨号，见文末 2026-11-30 小节。
 
 ## 2026-11-23：恢复器按回合实际模型 + 官方 reset + 原生自起仲裁
 
@@ -172,3 +173,25 @@
 **待用户实测**：准备两槽 —— 其中一个 `thirdParty`（Claude / GPT）5h 或周额度已耗尽且未到重置点，另一个有余量，`antigravityAutoSwitch` 开启；派 `antigravity` / `claude-opus-5-5` 的 XAgent 跑到命中 `Third-party quota reached`。期望：界面出现 quota 错误而非「完成」，源槽 `thirdParty` 进入冷却，自动切到备用槽继续跑，最终由备用槽把结果回传父会话。
 
 **行为口诀**：**「额度文案认模板不认家族：一处真源管全量，消费点只准复用一个谓词；`Resets in` 是官方重置证据，`/usage` 滞后也得让路」**。
+
+## 2026-11-30：自动切号判据与「无人值守」解耦 —— `PromptOrigin` 三分 + 来源全链携带
+
+**背景**：用户附截图问「查这个agy对话为何没能自动切号继续，我手动切的」。日志还原（会话 `659487fd…`，非赛马、非子会话）：16:21 派 Kimi XAgent，16:38:22 子任务结算、16:38:30 `ReturnScheduler` 自动回传父会话（`origin:'auto'`）启动新回合；`#4` 槽早在 10 分钟前因额度耗尽进入冷却（同一槽位当天 16:28 / 16:30 对两个普通用户回合都正常切号到 `#10` / `#6`），但这次回传回合的**回合前静默预切被跳过**，3.2s 后 `#4` 返回 `antigravity-quota-exhausted`（`Resets in 3h16m31s`），**回合后配额切号又静默中止**，直到 16:57 用户手动从 `#4` 切到 `#6` 并手打「继续」才恢复。同一对话在 14:43 → 14:45 已完整复现过一次（`#3` 槽 `Resets in 73h39m47s`）。
+
+**判据：功能设计遗漏（非纯代码 bug）** —— 2026-11-18 的「无人值守定时任务禁自动切号」只规划了「程序代发 = `origin === 'auto'`」一条反推判据：`origin === 'auto' && !skipAccountRecoveryWait && !raceId && derivedKind !== 'xagent'` 被当作「定时触发」的近似定义，于是 XAgent 自动回传、赛马结果交付、定时任务「立即运行」与瞬时重试这些同样走 `'auto'` 的程序代发全被当成无人值守 Cron 拦死；反过来赛马、XAgent 子会话又靠 `raceId` / `derivedKind` 逐个豁免 —— 全是「从来源旁证反推来源」，系统里从未有过「定时触发」这个独立来源。
+
+**落地**
+
+1. **共享来源契约（`src/shared/domain/session.ts`、`src/shared/ipc.ts`）**：`PromptOrigin = 'user' | 'auto' | 'cron'` —— `auto` = 程序代发（XAgent 回传 / 赛马交付 / 定时任务「立即运行」/ 瞬时重试），`cron` = 无人值守定时触发；新增 `isAutomatedPromptOrigin()`（`auto` / `cron` 在自动化安全门上完全同权）与 `promptOriginForQueuedMessage()`（排队项来源单一归一：缺省 → `user`，`source:'auto'` → `auto`，`source:'cron'` 且 `unattendedAuto === false` → `auto`，其余 `source:'cron'` → `cron`，旧持久化缺字段 fail-closed 视为定时）。`QueuedMessage.unattendedAuto` 随 `OutboxEnqueueRequest` / `OutboxEnqueueInput` 落盘，`OutboxStore` 的克隆 / 加载清洗 / 入队三处都保留显式 `false`（不得把它当成缺省丢掉）。
+2. **派发侧（`sessionPromptCoordinator.ts`、`sessionQueueCoordinator.ts`、`CronService.ts`、`SessionManager.ts` / `sessionPort.ts` / `sessionLifecycleOpsCoordinator.ts`）**：`unattendedAuto` 只由 `origin === 'cron'` 派生并随 `notePrompt` 下发，`raceId` / `derivedKind` / `skipAccountRecoveryWait` 全部退出合规推断；安全门与并发派发守卫改走 `isAutomatedPromptOrigin()`；`enqueueCron(..., { manual })` 写 `unattendedAuto: opts?.manual !== true`，出队与空闲 `steerQueued` 两条路共用 `promptOriginForQueuedMessage`；Cron 定时 tick → `'cron'`（单绑直发 / 独立无头 / 多目标直发 / 忙碌排队全覆盖），`runNow` 与多目标「重试失败项」 → `'auto'`。
+3. **恢复侧（`antigravityRecovery.ts`）**：新增 `isUnattendedAutoRestricted(sessionId, { unattendedAuto, includeLastContext })` 三态判定 —— 显式 `true`（`origin:'cron'` 的 Prompt 启动期）恒拦，覆盖「旁路 `turn.ended` 已把 Attempt 清掉」的窗口；显式 `false` 或未传（`warmUp` 冷唤醒 / 手动压缩 / Goal 控制等非 Prompt 启动）只查当前活跃 `Attempt`、**绝不读历史 `lastContext`**（否则上轮 Cron 正常结束后用户再点会话会被历史 Cron 标记误拦）；`includeLastContext: true` 仅供 Prompt 回合前预切使用（`recoverModelUnavailableBeforeTurn` / `recoverCooledSlotBeforeTurn`），并在 `await findFailover` 之后、handover 之前实时复查。403 / ToS 的 `restrictedFailure` 分支仍绕过该门禁无条件 `markRestricted`。
+4. **启动与重试（`sessionRuntimeLifecycle.ts`、`retryChain.ts`、`sessionRetryRouter.ts`）**：`activeStarts` 为每次启动维护一份共享可变来源上下文 —— `ensureRuntime(s, { unattendedAuto })` 在判活 / 等 `s.starting` 之前更新它（后到的 Cron 汇合把 `true` 单调升级、绝不降级），`startRuntime` 在首个 `await` 前注册、外层 `finally` 按引用清理、`disposeAll` 清空；`healAntigravityUnavailableAccount` 用 getter 在入口、探号返回、种子落地后三次实时求值。瞬时重试在起链时把 `unattendedAutoFor()` 快照进 `RetryRecord`，跨 `fail()` / `begin()` 保持不变，`fireTurnRetry()` 按快照发 `'cron'` 或 `'auto'` —— 定时 Cron 不得借重试绕过禁令，普通 auto / XAgent / 赛马 / 手动 Cron 重试后仍可切号。
+5. **渲染层与共享测试替身（`chatStore.ts`、`promptDelivery.ts`、`test/helpers/outboxIpcTestDouble.ts`）**：渲染层自动化判据与排队来源改用共享谓词与同一映射；替身复用同一来源函数、对齐归档会话无条件扣留（不再放行 `cron` / `auto`）、`modelId` / `effort` / `xagentDispatch` 透传与 `setModel → prompt` 顺序，并按契约 204 改为从 `SessionQueueCoordinator` 源码派生公开面做 parity。
+
+**关键文件**：`src/shared/domain/session.ts`、`src/shared/ipc.ts`、`src/main/infra/automatedPromptGuard.ts`、`src/main/cron/CronService.ts`、`src/main/app/sessionPort.ts`、`src/main/engine/SessionManager.ts`、`src/main/engine/session/{sessionPromptCoordinator,sessionQueueCoordinator,sessionRetryRouter,sessionRouterTypes,sessionCoordinatorAssembly,sessionRuntimeLifecycle,sessionLifecycleOpsCoordinator}.ts`、`src/main/engine/antigravity/antigravityRecovery.ts`、`src/main/engine/lifecycle/retryChain.ts`、`src/main/outbox/{OutboxStore,types}.ts`、`src/renderer/src/store/{chatStore,promptDelivery}.ts`、`test/helpers/outboxIpcTestDouble.ts`。
+
+**验证**：连派 Kimi XAgent 对抗式只读复审 4 轮（R1 指出「Attempt 被正常 `turn.ended` 清理后仍可走模型不可用预切」与替身 parity 缺口；R2 指出「历史 `lastContext` 会误拦非 Prompt 冷启动」与替身缺 `setModel`；R3 指出「`warmUp` 在途被 Cron 汇合时后到的 `unattendedAuto` 丢失」；R4 `APPROVE`，终轮零残留 P0/P1/P2）。定向 `npx vitest run` **21 文件 / 357 例全绿**；按契约 417 跑完 `npm run test:full` **1849 文件 / 21255 用例**，本会话 16 个测试文件 16/16 通过（其余 12 个失败文件均属同工作树他会话在途改动或独立基线，已单独归因）；契约 203 实现反证 7 组（改回 `unattendedAuto = isAutomatedPromptOrigin(origin)`、写坏队列 `cron` 来源映射、回退 `attempts.get()?.unattendedAuto`、去掉启动上下文升级、让替身跳过 `setModel` 等）均按预期报红并 SHA-256 逐字节复原；末笔改动后 `typecheck:node` exit 0、`typecheck:web` / `typecheck:tests` 本会话文件零错误、`electron-vite build` exit 0、`oxlint` 0 warning / 0 error。
+
+**待用户实测**：① 普通 Antigravity 父会话（停在即将/已经耗尽的槽）收到 XAgent 自动回传后撞额度耗尽 → 自动切到备用槽并在同一对话续跑，回传不丢；② 同一槽位上定时 Cron 触发（空闲直发与忙碌排队出队各一次）→ 留原槽报额度错误，403/ToS 仍熔断标记受限；③ 同一任务点「立即运行」（空闲与忙碌各一次）→ 按显式用户触发允许切号续跑；④ 定时 Cron 正常结束后切回该会话冷唤醒（适配器已挂起、原槽模型不可用）→ 允许切到支持该模型的槽，不被历史 Cron 标记误拦；⑤ 会话 `running` / `awaiting` 时 XAgent 回传、赛马交付、Cron 直发三条路径仍被 `AUTOMATED_PROMPT_BLOCKED` 拦截或转入队列，不打断当前回合、不替用户点审批。
+
+**行为口诀**：**「『程序代发』不等于『无人值守』—— 只有定时触发才禁跨号；来源要随消息一路带到队列、重试和冷启动，别让下游靠 `raceId` / `derivedKind` 反推」**。

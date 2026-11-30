@@ -3858,6 +3858,20 @@
         "src/renderer/src/components/WebDebugDrawer.tsx",
         "mobile/src/pages/session/mobilePromptDelivery.ts"
       ]
+    },
+    "729": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/SessionManager.antigravity.test.ts",
+        "src/shared/promptOrigin.test.ts"
+      ],
+      "owner": [
+        "src/shared/domain/session.ts",
+        "src/main/engine/session/sessionPromptCoordinator.ts",
+        "src/main/engine/session/sessionQueueCoordinator.ts",
+        "src/main/engine/session/sessionRuntimeLifecycle.ts",
+        "src/main/engine/antigravity/antigravityRecovery.ts"
+      ]
     }
   }
 }

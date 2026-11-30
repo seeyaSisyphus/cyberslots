@@ -1790,4 +1790,508 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     expect(raceDelivered[0]?.slot).not.toBe(1);
     expect(manager.metaOf(raceStartId)?.antigravityAccountSlot).toBe(raceDelivered[0]?.slot);
   }, 60_000);
+
+  it('普通父会话的 origin=auto（XAgent 回传/赛马结果/手动 Cron）允许预切与回合后切号，origin=cron 全链路禁止且保持安全门拦截', async () => {
+    manager = managerWithSettings();
+    const pool = antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
+    });
+    pool.setActiveSlot(1);
+
+    const emit = (sid: string, event: EngineEvent): void => {
+      sessionManagerSeam(manager!).onEngineEvent(sid, event);
+    };
+
+    const slotsBySession = new Map<string, number[]>();
+    const callCountBySession = new Map<string, number>();
+
+    const makeAdapterFor = (sid: string, slot: number): FacetedEngineAdapter => ({
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: `conv-${sid}-slot-${slot}` }; },
+      async prompt() {
+        const seen = slotsBySession.get(sid) ?? [];
+        seen.push(slot);
+        slotsBySession.set(sid, seen);
+        const count = (callCountBySession.get(sid) ?? 0) + 1;
+        callCountBySession.set(sid, count);
+        emit(sid, { type: 'turn.started', turnId: count });
+        if (slot === 1) {
+          emit(sid, {
+            type: 'error',
+            turnId: count,
+            source: 'provider',
+            message: 'RESOURCE_EXHAUSTED',
+            code: 'antigravity-quota-exhausted',
+            quotaExhausted: true,
+          });
+          emit(sid, { type: 'turn.ended', turnId: count, stopReason: 'error', quotaExhausted: true });
+          emit(sid, { type: 'session.status', status: 'error', detail: 'RESOURCE_EXHAUSTED' });
+          return;
+        }
+        emit(sid, { type: 'text.delta', turnId: count, text: `ok-on-slot-${slot}` });
+        emit(sid, { type: 'turn.ended', turnId: count, stopReason: 'end_turn', durationMs: 5 });
+        emit(sid, { type: 'session.status', status: 'idle' });
+      },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    });
+
+    vi.spyOn(
+      manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> },
+      'buildAdapter',
+    ).mockImplementation(async (m: SessionMeta) => makeAdapterFor(m.id, m.antigravityAccountSlot ?? 1));
+
+    const mountSession = (sid: string) => {
+      const m: SessionMeta = { ...fakeMeta(sid), antigravityAccountSlot: 1, engineSessionId: `conv-${sid}-slot-1` };
+      const live = createTestLiveSession(m, { adapter: makeAdapterFor(sid, 1), adapterLastUsedAt: Date.now() });
+      sessionManagerSeam(manager!).sessions.set(sid, live);
+    };
+
+    // 1) 普通父会话（无 raceId / 无 derivedKind）收到 origin='auto' + raceResult → 回合后额度耗尽必须自动切号续跑
+    mountSession('s-race-deliver');
+    await manager.prompt('s-race-deliver', 'race summary', undefined, undefined, 'u-race-1', 'auto', {
+      raceResult: {
+        raceId: 'r-1',
+        prompt: 'race task',
+        delivered: true,
+        auditPassed: true,
+        repairRound: 0,
+        version: 1,
+        finalPlan: 'done',
+      },
+    });
+    await vi.waitFor(() => {
+      expect(manager!.metaOf('s-race-deliver')?.antigravityAccountSlot).toBe(2);
+      expect(slotsBySession.get('s-race-deliver')).toEqual([1, 2]);
+    }, { timeout: 15_000 });
+
+    // 2) 此时 1 号槽已被记入冷却：普通父会话再收到 origin='auto' 应直接走回合前静默预切到 2 号槽（不打 1 号槽）
+    mountSession('s-preturn-auto');
+    await manager.prompt('s-preturn-auto', 'xagent return on cooled slot', undefined, undefined, undefined, 'auto');
+    expect(manager.metaOf('s-preturn-auto')?.antigravityAccountSlot).toBe(2);
+    expect(slotsBySession.get('s-preturn-auto')).toEqual([2]);
+
+    // 3) 同一冷却状态下，定时 Cron（origin='cron'）禁止预切也禁止回合后切号，留在 1 号槽报错
+    mountSession('s-preturn-cron');
+    await manager.prompt('s-preturn-cron', 'scheduled nightly', undefined, undefined, undefined, 'cron');
+    await new Promise((r) => setTimeout(r, 80));
+    expect(manager.metaOf('s-preturn-cron')?.antigravityAccountSlot).toBe(1);
+    expect(slotsBySession.get('s-preturn-cron')).toEqual([1]);
+
+    // 4) origin='cron' 在 running/awaiting 态同样被自动化安全门拦截（AUTOMATED_PROMPT_BLOCKED）
+    sessionManagerSeam(manager).sessions.get('s-preturn-cron')!.meta.status = 'running';
+    await expect(
+      manager.prompt('s-preturn-cron', 'blocked cron', undefined, undefined, undefined, 'cron'),
+    ).rejects.toThrow(/AUTOMATED_PROMPT_BLOCKED/);
+    sessionManagerSeam(manager).sessions.get('s-preturn-cron')!.meta.status = 'awaiting';
+    await expect(
+      manager.prompt('s-preturn-cron', 'blocked cron awaiting', undefined, undefined, undefined, 'cron'),
+    ).rejects.toThrow(/AUTOMATED_PROMPT_BLOCKED/);
+  }, 60_000);
+
+  it('瞬时重试链保留原始来源：定时 Cron 重试再遇配额仍禁切号，普通 auto 重试再遇配额正常自动切号', async () => {
+    const retryEnabledSettings = () => ({
+      ...settings(),
+      errorRetry: { enabled: true, maxAttempts: 2, initialDelayMs: 20, maxDelayMs: 50, jitterRatio: 0 },
+    });
+    manager = new SessionManager(
+      { get: retryEnabledSettings } as never,
+      {} as never, {} as never, {} as never, {} as never, {} as never,
+      { entries: () => [], record: () => undefined } as never,
+    );
+    const pool = antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
+    });
+    pool.setActiveSlot(1);
+
+    const emit = (sid: string, event: EngineEvent): void => {
+      sessionManagerSeam(manager!).onEngineEvent(sid, event);
+    };
+    const slotsBySession = new Map<string, number[]>();
+    const callCountBySession = new Map<string, number>();
+
+    const makeAdapterFor = (sid: string, slot: number): FacetedEngineAdapter => ({
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: `conv-${sid}-slot-${slot}` }; },
+      async prompt() {
+        const seen = slotsBySession.get(sid) ?? [];
+        seen.push(slot);
+        slotsBySession.set(sid, seen);
+        const count = (callCountBySession.get(sid) ?? 0) + 1;
+        callCountBySession.set(sid, count);
+        emit(sid, { type: 'turn.started', turnId: count });
+        if (slot === 1 && count === 1) {
+          emit(sid, { type: 'error', turnId: count, source: 'provider', message: '503 Service Unavailable', transient: true });
+          emit(sid, { type: 'turn.ended', turnId: count, stopReason: 'error' });
+          emit(sid, { type: 'session.status', status: 'error', detail: '503 Service Unavailable' });
+          return;
+        }
+        if (slot === 1) {
+          emit(sid, {
+            type: 'error',
+            turnId: count,
+            source: 'provider',
+            message: 'RESOURCE_EXHAUSTED',
+            code: 'antigravity-quota-exhausted',
+            quotaExhausted: true,
+          });
+          emit(sid, { type: 'turn.ended', turnId: count, stopReason: 'error', quotaExhausted: true });
+          emit(sid, { type: 'session.status', status: 'error', detail: 'RESOURCE_EXHAUSTED' });
+          return;
+        }
+        emit(sid, { type: 'text.delta', turnId: count, text: `ok-on-slot-${slot}` });
+        emit(sid, { type: 'turn.ended', turnId: count, stopReason: 'end_turn', durationMs: 5 });
+        emit(sid, { type: 'session.status', status: 'idle' });
+      },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    });
+
+    vi.spyOn(
+      manager as unknown as { buildAdapter: (m: SessionMeta) => Promise<EngineAdapter> },
+      'buildAdapter',
+    ).mockImplementation(async (m: SessionMeta) => makeAdapterFor(m.id, m.antigravityAccountSlot ?? 1));
+
+    const mountSession = (sid: string) => {
+      const m: SessionMeta = { ...fakeMeta(sid), antigravityAccountSlot: 1, engineSessionId: `conv-${sid}-slot-1` };
+      const live = createTestLiveSession(m, { adapter: makeAdapterFor(sid, 1), adapterLastUsedAt: Date.now() });
+      sessionManagerSeam(manager!).sessions.set(sid, live);
+    };
+
+    // 1) 定时 Cron 瞬时失败 → turnRetry 以 'cron' 重放 → 再遇配额耗尽：仍不得切号（且未触发 /usage 写冷）
+    mountSession('s-cron-retry-quota');
+    await manager.prompt('s-cron-retry-quota', 'scheduled flaky', undefined, undefined, undefined, 'cron');
+    await vi.waitFor(() => {
+      expect(slotsBySession.get('s-cron-retry-quota')).toEqual([1, 1]);
+    }, { timeout: 10_000 });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(manager.metaOf('s-cron-retry-quota')?.antigravityAccountSlot).toBe(1);
+
+    // 清除 s-cron-retry-quota 留下的 suspect 标记（1 号槽尚未写冷），让下一个普通 auto 会话真正在 1 号槽上跑完「503→重试→配额→切 2 号槽」全链路
+    pool.markSlotChannelHealthy(1, 'gemini-3.8-flash-low');
+
+    // 2) 普通 auto 回合瞬时失败 → turnRetry 以 'auto' 重放 → 再遇配额耗尽：必须自动切号续跑
+    mountSession('s-auto-retry-quota');
+    await manager.prompt('s-auto-retry-quota', 'auto flaky', undefined, undefined, undefined, 'auto');
+    await vi.waitFor(() => {
+      expect(manager!.metaOf('s-auto-retry-quota')?.antigravityAccountSlot).toBe(2);
+      expect(slotsBySession.get('s-auto-retry-quota')).toEqual([1, 1, 2]);
+    }, { timeout: 15_000 });
+  }, 60_000);
+
+  it('preparePrompt 阶段交错 turn.ended 清理 Attempt 后报 model-unavailable：定时 Cron 禁止预切，普通 auto 正常切号续跑', async () => {
+    const proOnlyUsage = `
+const home = process.env.GEMINI_HOME ?? '';
+const isPro = home.includes('slot-2');
+const groups = [
+  { name: 'Gemini Models', buckets: [
+    { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+  ] },
+  ...(isPro ? [
+    { name: 'Claude and GPT models', buckets: [
+      { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+      { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    ] },
+  ] : []),
+];
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`;
+    writeFileSync(join(state.dir, 'usage.cjs'), proOnlyUsage);
+    const pool = antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
+    });
+    pool.setActiveSlot(1);
+
+    manager = managerWithSettings();
+    const promptsDelivered = new Map<string, number[]>();
+    const makeAdapterFor = (sid: string, slot: number): FacetedEngineAdapter => ({
+      commandsReady: Promise.resolve(),
+      async start() { return { engineSessionId: `conv-${sid}-slot-${slot}` }; },
+      async preparePrompt() {
+        if (slot === 1) {
+          // 模拟 prepare 期间前序/旁路回合正常结束清理 Attempt
+          sessionManagerSeam(manager!).onEngineEvent(sid, { type: 'turn.ended', turnId: 99, stopReason: 'end_turn', durationMs: 1 });
+          throw Object.assign(new Error('selected model "gemini-4-hydrogen" is not among the models available to this account'), {
+            code: 'antigravity-model-unavailable',
+          });
+        }
+      },
+      async prompt() {
+        const list = promptsDelivered.get(sid) ?? [];
+        list.push(slot);
+        promptsDelivered.set(sid, list);
+        sessionManagerSeam(manager!).onEngineEvent(sid, { type: 'turn.started', turnId: 1 });
+        sessionManagerSeam(manager!).onEngineEvent(sid, { type: 'text.delta', turnId: 1, text: `ok-slot-${slot}` });
+        sessionManagerSeam(manager!).onEngineEvent(sid, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+        sessionManagerSeam(manager!).onEngineEvent(sid, { type: 'session.status', status: 'idle' });
+      },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    });
+
+    sessionManagerSeam(manager).setBuildAdapter(async (m: SessionMeta) => makeAdapterFor(m.id, m.antigravityAccountSlot ?? 1));
+
+    const mount = (sid: string) => {
+      const m: SessionMeta = {
+        ...fakeMeta(sid),
+        modelId: 'gemini-4-hydrogen',
+        antigravityAccountSlot: 1,
+        engineSessionId: `conv-${sid}-slot-1`,
+        status: 'idle',
+      };
+      sessionManagerSeam(manager!).sessions.set(sid, createTestLiveSession(m, { adapter: makeAdapterFor(sid, 1), adapterLastUsedAt: Date.now() }));
+    };
+
+    // 1) 定时 Cron：即便 prepare 期间 Attempt 被 turn.ended 清理，也绝不得预切到 2 号槽
+    mount('s-cron-prepare-model-unavail');
+    await expect(
+      manager.prompt('s-cron-prepare-model-unavail', 'nightly cron', undefined, undefined, undefined, 'cron'),
+    ).rejects.toThrow(/not among the models available/);
+    expect(manager.metaOf('s-cron-prepare-model-unavail')?.antigravityAccountSlot).toBe(1);
+    expect(promptsDelivered.get('s-cron-prepare-model-unavail')).toBeUndefined();
+
+    // 2) 普通 auto：同条件必须预切到 2 号槽并成功送达
+    mount('s-auto-prepare-model-unavail');
+    await manager.prompt('s-auto-prepare-model-unavail', 'manual or xagent', undefined, undefined, undefined, 'auto');
+    expect(manager.metaOf('s-auto-prepare-model-unavail')?.antigravityAccountSlot).toBe(2);
+    expect(promptsDelivered.get('s-auto-prepare-model-unavail')).toEqual([2]);
+  }, 60_000);
+
+  it('定时 Cron 完成并挂起适配器后，用户 warmUp 冷唤醒撞 model-unavailable 允许自动切号；但真正 origin=cron 冷启撞 model-unavailable 仍禁止切号', async () => {
+    const proOnlyUsage = `
+const home = process.env.GEMINI_HOME ?? '';
+const isPro = home.includes('slot-2');
+const groups = [
+  { name: 'Gemini Models', buckets: [
+    { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+  ] },
+  ...(isPro ? [
+    { name: 'Claude and GPT models', buckets: [
+      { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+      { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    ] },
+  ] : []),
+];
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`;
+    writeFileSync(join(state.dir, 'usage.cjs'), proOnlyUsage);
+    const pool = antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
+    });
+    pool.setActiveSlot(1);
+
+    manager = managerWithSettings();
+    let failSlot1Start = false;
+    let emitInterleavedTurnEndOnStart = false;
+    const startedSlots = new Map<string, number[]>();
+
+    const makeAdapterFor = (sid: string, slot: number): FacetedEngineAdapter => ({
+      commandsReady: Promise.resolve(),
+      async start() {
+        const list = startedSlots.get(sid) ?? [];
+        list.push(slot);
+        startedSlots.set(sid, list);
+        if (slot === 1 && failSlot1Start) {
+          if (emitInterleavedTurnEndOnStart) {
+            sessionManagerSeam(manager!).onEngineEvent(sid, { type: 'turn.ended', turnId: 88, stopReason: 'end_turn', durationMs: 1 });
+          }
+          throw Object.assign(new Error('selected model "gemini-4-hydrogen" is not among the models available to this account'), {
+            code: 'antigravity-model-unavailable',
+          });
+        }
+        return { engineSessionId: `conv-${sid}-slot-${slot}` };
+      },
+      async prompt() {
+        sessionManagerSeam(manager!).onEngineEvent(sid, { type: 'turn.started', turnId: 1 });
+        sessionManagerSeam(manager!).onEngineEvent(sid, { type: 'text.delta', turnId: 1, text: `ok-slot-${slot}` });
+        sessionManagerSeam(manager!).onEngineEvent(sid, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', durationMs: 5 });
+        sessionManagerSeam(manager!).onEngineEvent(sid, { type: 'session.status', status: 'idle' });
+      },
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    });
+
+    sessionManagerSeam(manager).setBuildAdapter(async (m: SessionMeta) => makeAdapterFor(m.id, m.antigravityAccountSlot ?? 1));
+
+    // 1) 定时 Cron 正常完成后挂起适配器（Attempt 已清、lastContext.unattendedAuto === true）
+    const warmSid = 's-cron-then-warmup';
+    const warmMeta: SessionMeta = {
+      ...fakeMeta(warmSid),
+      modelId: 'gemini-4-hydrogen',
+      antigravityAccountSlot: 1,
+      engineSessionId: 'conv-warm-slot-1',
+      status: 'idle',
+    };
+    const warmLive = createTestLiveSession(warmMeta, { adapter: makeAdapterFor(warmSid, 1), adapterLastUsedAt: Date.now() });
+    sessionManagerSeam(manager).sessions.set(warmSid, warmLive);
+
+    await manager.prompt(warmSid, 'nightly scheduled run', undefined, undefined, undefined, 'cron');
+    warmLive.adapter = undefined;
+    warmLive.meta.status = 'closed';
+
+    // 用户选择会话触发 warmUp 冷启动撞 model-unavailable：不应被历史 Cron lastContext 误拦，自动切到 2 号 Pro 槽启动成功
+    failSlot1Start = true;
+    await manager.warmUp(warmSid);
+    expect(manager.metaOf(warmSid)?.antigravityAccountSlot).toBe(2);
+    expect(warmLive.adapter).toBeDefined();
+    expect(startedSlots.get(warmSid)).toEqual([1, 2]);
+
+    // 2) 真正的 origin='cron' 冷启动撞 model-unavailable（即便 start 期间交错 turn.ended 清掉 Attempt）：仍禁止切号
+    const cronColdSid = 's-cron-cold-start-blocked';
+    const cronColdMeta: SessionMeta = {
+      ...fakeMeta(cronColdSid),
+      modelId: 'gemini-4-hydrogen',
+      antigravityAccountSlot: 1,
+      status: 'closed',
+    };
+    sessionManagerSeam(manager).sessions.set(cronColdSid, createTestLiveSession(cronColdMeta));
+    emitInterleavedTurnEndOnStart = true;
+    await expect(
+      manager.prompt(cronColdSid, 'scheduled cold start', undefined, undefined, undefined, 'cron'),
+    ).rejects.toThrow(/not among the models available/);
+    expect(manager.metaOf(cronColdSid)?.antigravityAccountSlot).toBe(1);
+    expect(startedSlots.get(cronColdSid)).toEqual([1]);
+  }, 60_000);
+
+  it('非 Prompt warmUp 启动在途时被定时 Cron 汇合：无论在 start 前还是 findFailover 等待期间汇入且 Attempt 被清，均禁止切号留原槽', async () => {
+    const proOnlyUsage = `
+const home = process.env.GEMINI_HOME ?? '';
+const isPro = home.includes('slot-2');
+const groups = [
+  { name: 'Gemini Models', buckets: [
+    { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+  ] },
+  ...(isPro ? [
+    { name: 'Claude and GPT models', buckets: [
+      { window: 'weekly', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+      { window: '5h', remaining_fraction: 1, reset_time: '2030-01-01T00:00:00Z' },
+    ] },
+  ] : []),
+];
+process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '', command: { name: 'usage', data: { groups } } } }) + '\\n');
+`;
+    writeFileSync(join(state.dir, 'usage.cjs'), proOnlyUsage);
+    const pool = antigravityAccountPool({
+      rootDir: join(state.dir, 'antigravity'),
+      cliPath: join(state.dir, 'usage.cjs'),
+      isolatedCredentialsSupported: true,
+    });
+    pool.setActiveSlot(1);
+
+    manager = managerWithSettings();
+    const findFailoverSpy = vi.spyOn(pool, 'findFailover');
+
+    // 场景 A：warmUp 先进入 start() 等待（opts=undefined），Cron 汇合进 s.starting 后交错 turn.ended 清 Attempt，再报 model-unavailable
+    let releaseStartA!: () => void;
+    let startAEntered!: () => void;
+    const startAEnteredP = new Promise<void>((r) => { startAEntered = r; });
+    const startAGate = new Promise<void>((r) => { releaseStartA = r; });
+    const startedSlotsA: number[] = [];
+
+    sessionManagerSeam(manager).setBuildAdapter(async (m: SessionMeta): Promise<FacetedEngineAdapter> => ({
+      commandsReady: Promise.resolve(),
+      async start() {
+        const slot = m.antigravityAccountSlot ?? 1;
+        startedSlotsA.push(slot);
+        if (m.id === 's-coalesce-pre-failover' && slot === 1) {
+          startAEntered();
+          await startAGate;
+          sessionManagerSeam(manager!).onEngineEvent(m.id, { type: 'turn.ended', turnId: 77, stopReason: 'end_turn', durationMs: 1 });
+          throw Object.assign(new Error('selected model "gemini-4-hydrogen" is not among the models available to this account'), {
+            code: 'antigravity-model-unavailable',
+          });
+        }
+        return { engineSessionId: `conv-${m.id}-slot-${slot}` };
+      },
+      async prompt() {},
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    }));
+
+    const sidA = 's-coalesce-pre-failover';
+    const liveA = createTestLiveSession({
+      ...fakeMeta(sidA),
+      modelId: 'gemini-4-hydrogen',
+      antigravityAccountSlot: 1,
+      status: 'closed',
+    });
+    sessionManagerSeam(manager).sessions.set(sidA, liveA);
+
+    const warmPromiseA = manager.warmUp(sidA);
+    await startAEnteredP;
+    expect(liveA.starting).toBeDefined();
+    // 定时 Cron 汇合进 warmUp 已开启的 s.starting
+    const cronPromiseA = manager.prompt(sidA, 'coalesced scheduled cron', undefined, undefined, undefined, 'cron');
+    // 让 Cron prompt 执行到 ensureRuntime 汇合点
+    await new Promise((r) => setTimeout(r, 20));
+    releaseStartA();
+    await expect(cronPromiseA).rejects.toThrow(/not among the models available/);
+    await warmPromiseA;
+
+    expect(findFailoverSpy).not.toHaveBeenCalled();
+    expect(manager.metaOf(sidA)?.antigravityAccountSlot).toBe(1);
+    expect(startedSlotsA).toEqual([1]);
+
+    // 场景 B：warmUp 已经进入 await findFailover 期间，Cron 才汇合进 s.starting 且 Attempt 被清 → findFailover 返回后实时重查仍拒绝切号
+    let probeBStarted!: () => void;
+    const probeBStartedP = new Promise<void>((r) => { probeBStarted = r; });
+    let releaseProbeB!: (res: { kind: 'switch'; slot: 2 }) => void;
+    const probeBGate = new Promise<{ kind: 'switch'; slot: 2 }>((r) => { releaseProbeB = r; });
+    findFailoverSpy.mockImplementationOnce(async () => {
+      probeBStarted();
+      return probeBGate;
+    });
+
+    const sidB = 's-coalesce-during-failover';
+    const startedSlotsB: number[] = [];
+    sessionManagerSeam(manager).setBuildAdapter(async (m: SessionMeta): Promise<FacetedEngineAdapter> => ({
+      commandsReady: Promise.resolve(),
+      async start() {
+        const slot = m.antigravityAccountSlot ?? 1;
+        startedSlotsB.push(slot);
+        if (slot === 1) {
+          throw Object.assign(new Error('selected model "gemini-4-hydrogen" is not among the models available to this account'), {
+            code: 'antigravity-model-unavailable',
+          });
+        }
+        return { engineSessionId: `conv-${m.id}-slot-${slot}` };
+      },
+      async prompt() {},
+      async cancel() {}, async setModel() {}, async setMode() {}, async setPlanMode() {}, answerPermission() {}, async dispose() {},
+    }));
+    const liveB = createTestLiveSession({
+      ...fakeMeta(sidB),
+      modelId: 'gemini-4-hydrogen',
+      antigravityAccountSlot: 1,
+      status: 'closed',
+    });
+    sessionManagerSeam(manager).sessions.set(sidB, liveB);
+
+    const warmPromiseB = manager.warmUp(sidB);
+    await probeBStartedP;
+    expect(liveB.starting).toBeDefined();
+    // 仅在 findFailover 进行中 Cron 才汇合进 s.starting，随后交错 turn.ended 清掉 Attempt
+    const cronPromiseB = manager.prompt(sidB, 'late coalesced cron', undefined, undefined, undefined, 'cron');
+    await new Promise((r) => setTimeout(r, 20));
+    sessionManagerSeam(manager).onEngineEvent(sidB, { type: 'turn.ended', turnId: 78, stopReason: 'end_turn', durationMs: 1 });
+    releaseProbeB({ kind: 'switch', slot: 2 });
+    await expect(cronPromiseB).rejects.toThrow(/not among the models available/);
+    await warmPromiseB;
+
+    expect(manager.metaOf(sidB)?.antigravityAccountSlot).toBe(1);
+    expect(startedSlotsB).toEqual([1]);
+
+    // 验证启动收尾后 activeStarts 已彻底清理：随后无 Cron 参与的 warmUp 仍可正常切到 2 号槽
+    findFailoverSpy.mockRestore();
+    liveB.modelFailureCount?.clear();
+    await manager.warmUp(sidB);
+    expect(manager.metaOf(sidB)?.antigravityAccountSlot).toBe(2);
+    expect(startedSlotsB).toEqual([1, 1, 2]);
+  }, 60_000);
 });

@@ -28,11 +28,13 @@ describe('assertAutomatedPromptAllowed', () => {
     expect(() => assertAutomatedPromptAllowed('running', undefined)).not.toThrow();
   });
 
-  it('自动来源在 running/awaiting 时抛哨兵错误', () => {
-    for (const status of ['running', 'awaiting'] as const) {
-      expect(() => assertAutomatedPromptAllowed(status, 'auto')).toThrow(/AUTOMATED_PROMPT_BLOCKED/);
+  it('自动来源（auto / cron）在 running/awaiting 时均抛哨兵错误，idle 放行', () => {
+    for (const origin of ['auto', 'cron'] as const) {
+      for (const status of ['running', 'awaiting'] as const) {
+        expect(() => assertAutomatedPromptAllowed(status, origin)).toThrow(/AUTOMATED_PROMPT_BLOCKED/);
+      }
+      expect(() => assertAutomatedPromptAllowed('idle', origin)).not.toThrow();
     }
-    expect(() => assertAutomatedPromptAllowed('idle', 'auto')).not.toThrow();
   });
 });
 

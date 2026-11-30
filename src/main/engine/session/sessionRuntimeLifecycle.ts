@@ -101,6 +101,7 @@ export interface RuntimeLifecycleHost {
   readonly liveSnippets: Map<string, string>;
   readonly turnError: Map<string, TurnErrorEntry>;
   readonly userStopPending: Set<string>;
+  readonly userStopPendingOpenTurn?: Set<string>;
   readonly retryChains: Map<string, RetryChain>;
   readonly retryPromptMarkers: Map<string, string>;
   readonly handoverReceipts: Map<string, EngineHandoverReceipt>;
@@ -112,8 +113,8 @@ export interface RuntimeLifecycleHost {
   hasPendingDispatchAbort: (sessionId: string) => boolean;
   hasPendingWork?: (sessionId: string, ignoreIdleAdapter?: boolean, ignoreStarting?: boolean) => boolean;
   require: (sessionId: string) => LiveSession;
-  ensureRuntime: (s: LiveSession) => Promise<void>;
-  startRuntime: (s: LiveSession) => Promise<void>;
+  ensureRuntime: (s: LiveSession, opts?: { unattendedAuto?: boolean }) => Promise<void>;
+  startRuntime: (s: LiveSession, opts?: { unattendedAuto?: boolean }) => Promise<void>;
   buildAdapter: (
     meta: SessionMeta,
     resumeSessionId: string | undefined,
@@ -204,6 +205,8 @@ export class SessionRuntimeLifecycle {
   private lastSpawnAt = 0;
   private readonly bgReconciler = new BackgroundLivenessReconciler();
   private readonly handshakes = new SessionHandshakeMachine();
+  /** 本次在途启动共享的可变无人值守上下文：后到汇合进 `s.starting` 的定时 Cron 可实时升级标记，启动收尾即清除。 */
+  private readonly activeStarts = new Map<string, { unattendedAuto?: boolean }>();
 
   constructor(private readonly host: RuntimeLifecycleHost) {}
 
@@ -238,7 +241,7 @@ export class SessionRuntimeLifecycle {
     return tracked;
   }
 
-  async ensureRuntime(s: LiveSession): Promise<void> {
+  async ensureRuntime(s: LiveSession, opts?: { unattendedAuto?: boolean }): Promise<void> {
     this.noteAdapterUse(s);
     if (this.host.isShuttingDown()) {
       throw new Error(L('应用正在退出，引擎已停止', 'The app is shutting down — the engine has stopped'));
@@ -252,6 +255,13 @@ export class SessionRuntimeLifecycle {
     const genAtAwait = s.runtimeGen ?? 0;
     let awaitedStarting = false;
     if (s.starting) {
+      if (opts?.unattendedAuto !== undefined) {
+        const active = this.activeStarts.get(s.meta.id);
+        if (active) {
+          if (opts.unattendedAuto === true) active.unattendedAuto = true;
+          else if (active.unattendedAuto === undefined) active.unattendedAuto = false;
+        }
+      }
       awaitedStarting = true;
       try {
         await s.starting;
@@ -279,7 +289,7 @@ export class SessionRuntimeLifecycle {
       return;
     }
     if (s.adapter) return;
-    await this.trackStarting(s, this.host.startRuntime(s));
+    await this.trackStarting(s, this.host.startRuntime(s, opts));
   }
 
   async warmUp(sessionId: string): Promise<void> {
@@ -318,7 +328,7 @@ export class SessionRuntimeLifecycle {
     }
   }
 
-  async startRuntime(s: LiveSession): Promise<void> {
+  async startRuntime(s: LiveSession, opts?: { unattendedAuto?: boolean }): Promise<void> {
     this.assertStartRuntimeAllowed(s);
     if (!isKnownEngineId(s.meta.engine)) {
       throw new Error(
@@ -330,38 +340,47 @@ export class SessionRuntimeLifecycle {
     }
     const startTs = Date.now();
     this.noteAdapterUse(s);
-    if (s.meta.worktree) {
-      await this.host.worktree.ensureAlive(s.meta.worktree);
-      await this.host.worktree.markOwnership(s.meta.worktree, { sessionId: s.meta.id, engine: s.meta.engine }).catch((err) => {
-        log.warn('worktree', 'ownership re-mark failed', { sessionId: s.meta.id }, err instanceof Error ? err : undefined);
-      });
-    }
+    const startCtx: { unattendedAuto?: boolean } =
+      opts?.unattendedAuto !== undefined ? { unattendedAuto: opts.unattendedAuto } : {};
+    this.activeStarts.set(s.meta.id, startCtx);
     try {
-      await this.ensureWorkspaceDirReady(s.meta);
-    } catch (err) {
-      this.host.flushBackgroundUsage(s.meta.id, s.adapter);
-      this.detachAdapter(s);
-      if (this.host.sessions.get(s.meta.id) === s && !this.host.undoingSessions.has(s.meta.id)) {
-        this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err, 'preflight');
+      if (s.meta.worktree) {
+        await this.host.worktree.ensureAlive(s.meta.worktree);
+        await this.host.worktree.markOwnership(s.meta.worktree, { sessionId: s.meta.id, engine: s.meta.engine }).catch((err) => {
+          log.warn('worktree', 'ownership re-mark failed', { sessionId: s.meta.id }, err instanceof Error ? err : undefined);
+        });
       }
-      throw err;
-    }
-    if (s.meta.cwd && !this.isScratchChatDir(s.meta) && !(await this.host.trust.isTrusted(s.meta.engine, s.meta.cwd)).trusted) {
-      if (this.host.settings.get().workspaceAutoTrust) await this.host.trust.confirm(s.meta.engine, s.meta.cwd);
-      else throw this.host.createUntrustedWorkspaceError(s.meta.engine, s.meta.cwd);
-    }
-    if (this.activeSpawns >= this.MAX_CONCURRENT_SPAWNS) {
-      await new Promise<void>((resolve) => this.spawnQueue.push(resolve));
-    }
-    const gapMs = this.lastSpawnAt + SessionRuntimeLifecycle.SPAWN_MIN_GAP_MS - Date.now();
-    if (gapMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, gapMs));
-    this.lastSpawnAt = Date.now();
-    this.activeSpawns += 1;
-    try {
-      await this.startRuntimeInner(s);
+      try {
+        await this.ensureWorkspaceDirReady(s.meta);
+      } catch (err) {
+        this.host.flushBackgroundUsage(s.meta.id, s.adapter);
+        this.detachAdapter(s);
+        if (this.host.sessions.get(s.meta.id) === s && !this.host.undoingSessions.has(s.meta.id)) {
+          this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err, 'preflight');
+        }
+        throw err;
+      }
+      if (s.meta.cwd && !this.isScratchChatDir(s.meta) && !(await this.host.trust.isTrusted(s.meta.engine, s.meta.cwd)).trusted) {
+        if (this.host.settings.get().workspaceAutoTrust) await this.host.trust.confirm(s.meta.engine, s.meta.cwd);
+        else throw this.host.createUntrustedWorkspaceError(s.meta.engine, s.meta.cwd);
+      }
+      if (this.activeSpawns >= this.MAX_CONCURRENT_SPAWNS) {
+        await new Promise<void>((resolve) => this.spawnQueue.push(resolve));
+      }
+      const gapMs = this.lastSpawnAt + SessionRuntimeLifecycle.SPAWN_MIN_GAP_MS - Date.now();
+      if (gapMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, gapMs));
+      this.lastSpawnAt = Date.now();
+      this.activeSpawns += 1;
+      try {
+        await this.startRuntimeInner(s, 1, 2, 2, startCtx);
+      } finally {
+        this.activeSpawns -= 1;
+        this.spawnQueue.shift()?.();
+      }
     } finally {
-      this.activeSpawns -= 1;
-      this.spawnQueue.shift()?.();
+      if (this.activeStarts.get(s.meta.id) === startCtx) {
+        this.activeStarts.delete(s.meta.id);
+      }
     }
   }
 
@@ -370,6 +389,7 @@ export class SessionRuntimeLifecycle {
     healBudget = 1,
     agySwitchBudget = 2,
     desiredSwitchBudget = 2,
+    opts?: { unattendedAuto?: boolean },
   ): Promise<void> {
     this.assertStartRuntimeAllowed(s);
     if (s.desiredModel && s.desiredModel !== s.meta.modelId && desiredSwitchBudget > 0) {
@@ -602,7 +622,7 @@ export class SessionRuntimeLifecycle {
       ) {
         modelHealed = healBudget > 0 ? await this.healUnavailableModel(s, err, genAtStart) : false;
         if (!modelHealed) {
-          agyHealed = await this.healAntigravityUnavailableAccount(s, err, genAtStart, agySwitchBudget, healBudget);
+          agyHealed = await this.healAntigravityUnavailableAccount(s, err, genAtStart, agySwitchBudget, healBudget, opts);
         }
         if (!modelHealed && agyHealed === 'none') {
           desiredAction = adoptDesiredRetry();
@@ -646,6 +666,7 @@ export class SessionRuntimeLifecycle {
           modelHealed || agyHealed === 'model-healed' ? Math.max(0, healBudget - 1) : healBudget,
           agyHealed === 'slot-switched' ? Math.max(0, agySwitchBudget - 1) : agySwitchBudget,
           desiredAction === 'retry' ? desiredSwitchBudget - 1 : desiredSwitchBudget,
+          opts,
         );
       }
       if (
@@ -694,6 +715,8 @@ export class SessionRuntimeLifecycle {
 
   bumpAdapterEpoch(s: LiveSession): number {
     this.host.bumpOrderingEpoch(s.meta.id);
+    this.host.userStopPending.delete(s.meta.id);
+    this.host.userStopPendingOpenTurn?.delete(s.meta.id);
     s.adapterEpoch = (s.adapterEpoch ?? 0) + 1;
     pruneTurnSlotsBeforeEpoch(this.host.inFlightTurn, s.meta.id, s.adapterEpoch);
     if (s.closedByUser || this.host.closingSessions.has(s.meta.id)) {
@@ -956,6 +979,7 @@ export class SessionRuntimeLifecycle {
 
   async disposeAll(): Promise<void> {
     this.host.setShuttingDown(true);
+    this.activeStarts.clear();
     this.host.clearTurnOrdering?.();
     await this.host.agyRecovery.dispose();
     this.host.clearBackgroundTimers();
@@ -1336,14 +1360,23 @@ export class SessionRuntimeLifecycle {
     genAtStart: number,
     agySwitchBudget: number,
     healBudget: number,
+    opts?: { unattendedAuto?: boolean },
   ): Promise<'none' | 'slot-switched' | 'model-healed'> {
     if (!antigravityAccountPoolSupported(s.meta.engine)) return 'none';
     if (!isAntigravityModelUnavailableError(err)) return 'none';
     const failoverFn = this.host.agyRecovery.failoverModelUnavailableSlot;
     if (!failoverFn) return 'none';
+    const resolveUnattendedAuto = (): boolean | undefined => {
+      const liveStart = this.activeStarts.get(s.meta.id)?.unattendedAuto;
+      if (liveStart === true || opts?.unattendedAuto === true) return true;
+      return liveStart ?? opts?.unattendedAuto;
+    };
     const res =
       agySwitchBudget > 0
-        ? await failoverFn.call(this.host.agyRecovery, s.meta.id, { deferNotice: true })
+        ? await failoverFn.call(this.host.agyRecovery, s.meta.id, {
+            deferNotice: true,
+            unattendedAuto: resolveUnattendedAuto,
+          })
         : ({ kind: 'failed', reason: 'model-unavailable' } as const);
     if (!this.runtimeStartAliveForHeal(s, genAtStart)) return 'none';
     if (s.desiredModel && s.desiredModel !== s.meta.modelId) return 'none';
@@ -1352,6 +1385,7 @@ export class SessionRuntimeLifecycle {
       await this.host.seedHistoryFor(s.meta.id, { replayOriginal: false });
       if (!this.runtimeStartAliveForHeal(s, genAtStart)) return 'none';
       if (s.desiredModel && s.desiredModel !== s.meta.modelId) return 'none';
+      if (resolveUnattendedAuto() === true) return 'none';
       const fromLabel = this.antigravityAccountLabel(res.fromSlot);
       const toLabel = this.antigravityAccountLabel(res.toSlot);
       await this.commitAntigravitySlotMigration(

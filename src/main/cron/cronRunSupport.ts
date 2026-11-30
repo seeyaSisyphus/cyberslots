@@ -102,6 +102,7 @@ export async function switchCronTargetEngine(
   runRec: CronRun,
   item: CronRunItem,
   ensureEngineUsable: () => Promise<boolean>,
+  opts?: { deferSameEngineModelSwitch?: boolean },
 ): Promise<boolean> {
   const target = task.switchEngine!;
   const meta = host.sessions.list().find((m) => m.id === item.sessionId);
@@ -110,20 +111,32 @@ export async function switchCronTargetEngine(
     return false;
   }
   if (meta.engine === target) {
-    if (target === 'dsh' && task.agentPreset && meta.agentPreset !== task.agentPreset) {
-      host.setItem(runRec, item, 'error', {
-        error: L(
-          `会话模式为 ${meta.agentPreset ?? '未记录'}，任务要求 ${task.agentPreset}；DSH 模式创建后不可更改，请新建会话或改用匹配模式的任务`,
-          `Session preset is ${meta.agentPreset ?? 'unrecorded'}, but the task requires ${task.agentPreset}; DSH presets are fixed after creation — create a new session or use a matching task`,
-        ),
-      });
-      return false;
+    if (engineSupportsAgentPreset(target) && task.agentPreset) {
+      // 未记录 preset 的存量/默认 DSH 会话在运行期等价于默认 'standard'，避免任务快照物化 'standard' 后误报失败。
+      const effectiveMetaPreset = meta.agentPreset ?? 'standard';
+      if (effectiveMetaPreset !== task.agentPreset) {
+        host.setItem(runRec, item, 'error', {
+          error: L(
+            `会话模式为 ${meta.agentPreset ?? '未记录'}，任务要求 ${task.agentPreset}；DSH 模式创建后不可更改，请新建会话或改用匹配模式的任务`,
+            `Session preset is ${meta.agentPreset ?? 'unrecorded'}, but the task requires ${task.agentPreset}; DSH presets are fixed after creation — create a new session or use a matching task`,
+          ),
+        });
+        return false;
+      }
     }
-    if (task.modelId && meta.modelId !== task.modelId) {
+    if (task.modelId && meta.modelId !== task.modelId && !opts?.deferSameEngineModelSwitch) {
       try {
         await host.sessions.setModel(item.sessionId, task.modelId);
       } catch (err) {
+        const msg = cronErrMsg(err);
         log.warn('cron', 'failed to set model on existing session', { sessionId: item.sessionId, modelId: task.modelId, err });
+        host.setItem(runRec, item, 'error', {
+          error: L(
+            `切换定时任务指定模型失败（${task.modelId}）：${msg}`,
+            `Failed to switch session model to "${task.modelId}": ${msg}`,
+          ),
+        });
+        return false;
       }
     }
     return true;

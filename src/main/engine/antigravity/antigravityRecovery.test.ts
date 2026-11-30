@@ -977,4 +977,141 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     expect(noEmailMsg).toContain('#4');
     expect(noEmailMsg).not.toContain('()');
   });
+
+  it('unattendedAutoFor 与 lastContext 边界：Cron 经 steer/continuation/自起继承，被新 user/auto/goal 立即清除', async () => {
+    const { host, recovery } = harness(
+      { kind: 'switch', slot: 2 },
+      { session: vi.fn(() => ({ slot: 1 as const, modelId: 'gemini-4-hydrogen' })) },
+    );
+
+    expect(recovery.unattendedAutoFor('s-ctx')).toBe(false);
+
+    // 1) Cron 起回合 + steer 保留 unattendedAuto
+    recovery.notePrompt('s-ctx', { text: 'cron job', unattendedAuto: true });
+    expect(recovery.unattendedAutoFor('s-ctx')).toBe(true);
+    recovery.noteSteer('s-ctx', 'steer detail');
+    expect(recovery.unattendedAutoFor('s-ctx')).toBe(true);
+
+    // 2) 非配额错误结束删掉 Attempt 后，仍从 lastContext 读回 true（供瞬时重试起链快照）
+    recovery.observe('s-ctx', { type: 'turn.started', turnId: 1 });
+    recovery.observe('s-ctx', { type: 'error', turnId: 1, source: 'provider', message: '503', quotaExhausted: false });
+    recovery.observe('s-ctx', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
+    expect(recovery.unattendedAutoFor('s-ctx')).toBe(true);
+
+    // 3) 自起接续回合继承 Cron 标记
+    recovery.observe('s-ctx', { type: 'turn.started', turnId: 2 });
+    expect(recovery.unattendedAutoFor('s-ctx')).toBe(true);
+    recovery.observe('s-ctx', { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' });
+    expect(recovery.unattendedAutoFor('s-ctx')).toBe(true);
+
+    // 4) 新普通 auto / user prompt（如 XAgent 回传、赛马交付、手动运行）立即清除旧 Cron 标记并允许切号
+    recovery.notePrompt('s-ctx', { text: 'xagent return payload' });
+    expect(recovery.unattendedAutoFor('s-ctx')).toBe(false);
+    recovery.observe('s-ctx', { type: 'turn.started', turnId: 3 });
+    recovery.observe('s-ctx', { ...quotaError, turnId: 3 });
+    recovery.observe('s-ctx', { ...quotaEnded, turnId: 3 });
+    await recovery.pending('s-ctx');
+    expect(host.findFailover).toHaveBeenCalledTimes(1);
+    expect(host.handover).toHaveBeenCalledWith('s-ctx', 2, true);
+
+    // 5) Cron 之后用户发起 noteGoal 同样清除旧 Cron 标记
+    recovery.notePrompt('s-ctx', { text: 'cron again', unattendedAuto: true });
+    expect(recovery.unattendedAutoFor('s-ctx')).toBe(true);
+    recovery.noteGoal('s-ctx', 'user goal');
+    expect(recovery.unattendedAutoFor('s-ctx')).toBe(false);
+
+    // 6) dispose 清空上下文
+    recovery.notePrompt('s-ctx', { text: 'cron before dispose', unattendedAuto: true });
+    await recovery.dispose();
+    expect(recovery.unattendedAutoFor('s-ctx')).toBe(false);
+  });
+
+  it('Attempt 被正常 turn.ended 清理后区分调用上下文：Prompt 预切与显式 Cron 仍拦截，非 Prompt 冷启动不被历史 lastContext 误拦', async () => {
+    const pickPreTurnFailover = vi.fn(() => ({
+      kind: 'switch' as const,
+      fromSlot: 1 as const,
+      toSlot: 2 as const,
+      reason: 'cached-quota' as const,
+    }));
+    const { host, recovery } = harness(
+      { kind: 'switch', slot: 2 },
+      {
+        session: vi.fn(() => ({ slot: 1 as const, modelId: 'gemini-4-hydrogen' })),
+        pickPreTurnFailover,
+      },
+    );
+
+    // 1) Cron 写入 Attempt + lastContext，随后正常 turn.ended 清掉 Attempt 但保留 lastContext
+    recovery.notePrompt('s-cleared', { text: 'cron job', unattendedAuto: true });
+    recovery.observe('s-cleared', { type: 'turn.started', turnId: 1 });
+    recovery.observe('s-cleared', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    expect(recovery.unattendedAutoFor('s-cleared')).toBe(true);
+
+    // Prompt 预切（includeLastContext）与显式 Cron 启动（unattendedAuto:true）仍必须拦截
+    await expect(recovery.recoverModelUnavailableBeforeTurn('s-cleared')).resolves.toBe(false);
+    await expect(
+      recovery.recoverCooledSlotBeforeTurn('s-cleared', { replayOriginal: false, skipSeed: true }),
+    ).resolves.toBe(false);
+    await expect(
+      recovery.failoverModelUnavailableSlot('s-cleared', { deferNotice: true, unattendedAuto: true }),
+    ).resolves.toEqual({ kind: 'failed' });
+    expect(host.findFailover).not.toHaveBeenCalled();
+    expect(pickPreTurnFailover).not.toHaveBeenCalled();
+    expect(host.handover).not.toHaveBeenCalled();
+
+    // 非 Prompt 冷启动（如用户选择会话 warmUp / 手动压缩）未传 unattendedAuto 且无活跃 Attempt：绝不得被历史 lastContext 误拦
+    await expect(recovery.failoverModelUnavailableSlot('s-cleared', { deferNotice: true })).resolves.toEqual({
+      kind: 'switch',
+      fromSlot: 1,
+      toSlot: 2,
+      modelId: 'gemini-4-hydrogen',
+    });
+    expect(host.findFailover).toHaveBeenCalledTimes(1);
+
+    // 2) 异步 findFailover 期间切入 Cron：Prompt 预切与冷启动均在决策返回后重查并拒绝切号
+    let resolveProbe!: (res: { kind: 'switch'; slot: 2 }) => void;
+    const asyncProbe = new Promise<{ kind: 'switch'; slot: 2 }>((resolve) => {
+      resolveProbe = resolve;
+    });
+    const racing = harness(
+      { kind: 'switch', slot: 2 },
+      {
+        session: vi.fn(() => ({ slot: 1 as const, modelId: 'gemini-4-hydrogen' })),
+        findFailover: vi.fn(() => asyncProbe),
+      },
+    );
+    racing.recovery.notePrompt('s-race', { text: 'user prompt' });
+    const pendingRecover = racing.recovery.recoverModelUnavailableBeforeTurn('s-race');
+    racing.recovery.notePrompt('s-race', { text: 'cron took over', unattendedAuto: true });
+    resolveProbe({ kind: 'switch', slot: 2 });
+    await expect(pendingRecover).resolves.toBe(false);
+    expect(racing.host.handover).not.toHaveBeenCalled();
+
+    // 2b) 实时 getter 形式的 unattendedAuto：在 await findFailover 期间动态翻为 true（即便无活跃 Attempt），返回后重查同样拒绝切号
+    let resolveDynamicProbe!: (res: { kind: 'switch'; slot: 2 }) => void;
+    const dynamicProbe = new Promise<{ kind: 'switch'; slot: 2 }>((resolve) => {
+      resolveDynamicProbe = resolve;
+    });
+    const dynamicRacing = harness(
+      { kind: 'switch', slot: 2 },
+      {
+        session: vi.fn(() => ({ slot: 1 as const, modelId: 'gemini-4-hydrogen' })),
+        findFailover: vi.fn(() => dynamicProbe),
+      },
+    );
+    let liveUnattended: boolean | undefined;
+    const pendingDynamic = dynamicRacing.recovery.failoverModelUnavailableSlot('s-dyn', {
+      deferNotice: true,
+      unattendedAuto: () => liveUnattended,
+    });
+    liveUnattended = true;
+    resolveDynamicProbe({ kind: 'switch', slot: 2 });
+    await expect(pendingDynamic).resolves.toEqual({ kind: 'failed' });
+
+    // 3) 随后新普通 auto/user 回合清除标记后，Prompt 预切能力恢复
+    recovery.notePrompt('s-cleared', { text: 'manual run' });
+    expect(recovery.unattendedAutoFor('s-cleared')).toBe(false);
+    await expect(recovery.recoverModelUnavailableBeforeTurn('s-cleared')).resolves.toBe(true);
+    expect(host.handover).toHaveBeenCalledWith('s-cleared', 2, false);
+  });
 });

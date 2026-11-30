@@ -1,14 +1,14 @@
 /**
  * automatedPromptGuard — 自动化输入安全门。
  *
- * 用户主动发送（composer / 明确点击）不经过拦截；只有 origin='auto'
- * 的程序代发路径（定时任务、赛马、自动续跑、结果回流等）受此门约束。
+ * 用户主动发送（composer / 明确点击）不经过拦截；自动化来源（origin='auto' | 'cron'，
+ * 含定时任务、赛马、自动续跑、结果回流等）均受此门约束。
  *
  * 从 `engine/automatedPromptGuard` 下沉到 `infra`，让 race/cron 等功能域无需直连 engine 层（D4）。
  */
 
 import type { PromptOrigin, SessionStatus } from '@shared/types';
-import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED, isAutomatedPromptOrigin } from '@shared/types';
 import { L } from '../i18n';
 
 export type { PromptOrigin };
@@ -34,9 +34,9 @@ export function automatedPromptBlockedError(status: SessionStatus | undefined, s
   return new Error(`${AUTOMATED_PROMPT_BLOCKED}:${blocked ?? 'busy'}: ${reason}${sessionId ? ` [${sessionId}]` : ''}`);
 }
 
-/** 自动发送前/写入引擎前的纯校验；origin 不是 auto 时恒放行。 */
+/** 自动发送前/写入引擎前的纯校验；非自动化来源（user / undefined）恒放行。 */
 export function assertAutomatedPromptAllowed(status: SessionStatus | undefined, origin: PromptOrigin | undefined): void {
-  if (origin !== 'auto') return;
+  if (!isAutomatedPromptOrigin(origin)) return;
   if (automatedPromptBlockingStatus(status)) throw automatedPromptBlockedError(status);
 }
 

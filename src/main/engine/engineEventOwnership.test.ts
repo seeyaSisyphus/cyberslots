@@ -320,6 +320,7 @@ describe('契约 487 · EngineEvent 三层归属登记', () => {
       bgTasksFor: () => undefined,
       withSessionTurnId: (_id: string, ev: EngineEvent) => ev,
       observeAgyRecovery: () => undefined,
+      unattendedAutoForAccountRecovery: () => false,
       trackTurnOutputDuration: (_id: string, ev: EngineEvent) => ev,
       trackUsageCheckpoint: () => undefined,
       noteAdapterUse: () => undefined,

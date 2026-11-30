@@ -389,6 +389,13 @@ export class AntigravityRecovery {
     return !this.disposed && this.host.autoSwitchEnabled(sessionId);
   }
 
+  /** 读取当前会话的无人值守 Cron 标记：优先读活跃 Attempt，无 Attempt 时回落 lastContext（覆盖自起/错误清理后的瞬时重试起链）。 */
+  unattendedAutoFor(sessionId: string): boolean {
+    const attempt = this.attempts.get(sessionId);
+    if (attempt) return attempt.unattendedAuto === true;
+    return this.lastContext.get(sessionId)?.unattendedAuto === true;
+  }
+
   onSlotInvalidated(
     listener: (slot: AntigravityAccountSlotId, reason: 'removed' | 'logged-out') => void,
   ): () => void {
@@ -443,15 +450,32 @@ export class AntigravityRecovery {
     return undefined;
   }
 
+  /** 判定当前槽位模型不可用恢复是否受无人值守 Cron 禁令约束：
+   *  - 显式 `unattendedAuto: true`（如 `origin:'cron'` Prompt 启动期）：恒拦截（即便 Attempt 已被旁路 turn.ended 清理）；
+   *  - 显式 `unattendedAuto: false` 或未传且未开 `includeLastContext`（如用户冷唤醒 `warmUp` / 手动压缩等非 Prompt 启动）：
+   *    仅检查当前活跃 Attempt，绝不读取历史 `lastContext`（防止上轮 Cron 结束后误拦用户操作）；
+   *  - `includeLastContext: true`（Prompt 回合前预切路径）：沿用 `unattendedAutoFor()` 覆盖 Attempt 清理窗口。 */
+  private isUnattendedAutoRestricted(
+    sessionId: string,
+    options?: { unattendedAuto?: boolean | (() => boolean | undefined); includeLastContext?: boolean },
+  ): boolean {
+    const explicit =
+      typeof options?.unattendedAuto === 'function' ? options.unattendedAuto() : options?.unattendedAuto;
+    if (explicit === true) return true;
+    if (explicit === false) return this.attempts.get(sessionId)?.unattendedAuto === true;
+    if (options?.includeLastContext === true) return this.unattendedAutoFor(sessionId);
+    return this.attempts.get(sessionId)?.unattendedAuto === true;
+  }
+
   async failoverModelUnavailableSlot(
     sessionId: string,
-    options?: { deferNotice?: boolean },
+    options?: { deferNotice?: boolean; unattendedAuto?: boolean | (() => boolean | undefined); includeLastContext?: boolean },
   ): Promise<
     | { kind: 'switch'; fromSlot: AntigravityAccountSlotId; toSlot: AntigravityAccountSlotId; modelId: string }
     | { kind: 'failed'; reason?: Exclude<AntigravityFailoverResult['kind'], 'switch'>; notice?: string }
   > {
     if (this.disposed || this.cancelled.has(sessionId) || this.inFlight.has(sessionId)) return { kind: 'failed' };
-    if (this.attempts.get(sessionId)?.unattendedAuto) return { kind: 'failed' };
+    if (this.isUnattendedAutoRestricted(sessionId, options)) return { kind: 'failed' };
     const current = this.host.session(sessionId);
     if (!current) return { kind: 'failed' };
     const slot = current.slot ?? 1;
@@ -469,7 +493,9 @@ export class AntigravityRecovery {
       sessionId,
       ...(activeSessions !== undefined ? { activeSessions } : {}),
     });
-    if (this.disposed || this.cancelled.has(sessionId)) return { kind: 'failed' };
+    if (this.disposed || this.cancelled.has(sessionId) || this.isUnattendedAutoRestricted(sessionId, options)) {
+      return { kind: 'failed' };
+    }
     if (decision.kind !== 'switch') {
       const notice = this.failoverFailureNotice('model-unavailable', current.modelId, decision);
       if (notice && !options?.deferNotice) await this.host.announce(sessionId, notice);
@@ -479,11 +505,12 @@ export class AntigravityRecovery {
   }
 
   async recoverModelUnavailableBeforeTurn(sessionId: string): Promise<boolean> {
-    const res = await this.failoverModelUnavailableSlot(sessionId);
+    const res = await this.failoverModelUnavailableSlot(sessionId, { includeLastContext: true });
     if (res.kind !== 'switch') return false;
     if (
       this.disposed ||
       this.cancelled.has(sessionId) ||
+      this.unattendedAutoFor(sessionId) ||
       this.inFlight.has(sessionId) ||
       this.manualInFlight.has(sessionId) ||
       this.handovering.has(sessionId)
@@ -517,7 +544,7 @@ export class AntigravityRecovery {
     ) {
       return false;
     }
-    if (this.attempts.get(sessionId)?.unattendedAuto) return false;
+    if (this.unattendedAutoFor(sessionId)) return false;
     if (!this.host.autoSwitchEnabled(sessionId)) return false;
     if (this.host.multiAccountSupported && !this.host.multiAccountSupported()) return false;
     const current = this.host.session(sessionId);

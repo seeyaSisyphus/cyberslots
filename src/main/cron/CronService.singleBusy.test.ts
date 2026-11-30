@@ -163,7 +163,7 @@ describe('CronService 单目标会话忙碌排队（与多目标同口径）', (
     svc.save(manualTask());
     svc.runNow('t1');
     await vi.waitFor(() => expect(sessions.enqueueCron).toHaveBeenCalledTimes(1));
-    expect(sessions.enqueueCron).toHaveBeenCalledWith('s1', '干活', undefined, '人工一把');
+    expect(sessions.enqueueCron).toHaveBeenCalledWith('s1', '干活', undefined, '人工一把', { manual: true });
     expect(sessions.prompt).not.toHaveBeenCalled();
     // 排队不是结果：此刻不得留下“有时间戳没状态”的中间态。
     expect(svc.list()[0]!.lastResult).toBeUndefined();
@@ -183,6 +183,16 @@ describe('CronService 单目标会话忙碌排队（与多目标同口径）', (
     emit('s1', { type: 'turn.ended', turnId: 9, stopReason: 'error' } as EngineEvent);
     await vi.waitFor(() => expect(svc.list()[0]?.lastResult).toBe('error'));
     expect(notifyMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('会话忙碌时保留任务自带的 effort 传给 enqueueCron', async () => {
+    const { svc, sessions, settleQueued } = makeService({ busy: true });
+    svc.save(manualTask({ effort: 'high' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(sessions.enqueueCron).toHaveBeenCalledTimes(1));
+    expect(sessions.enqueueCron).toHaveBeenCalledWith('s1', '干活', undefined, '人工一把', { effort: 'high', manual: true });
+    settleQueued();
+    await vi.waitFor(() => expect(svc.list()[0]?.lastResult).toBe('ok'));
   });
 
   it('繁忙排队 + onceAfter=delete：任务活到排队回合结束才被删除', async () => {
@@ -342,5 +352,40 @@ describe('CronService 调度触发的一次性任务在忙碌会话上排队（�
       settledAt: Date.now(),
     });
     await vi.waitFor(() => expect(svc.list()[0]?.lastResult).toBe('ok'));
+  });
+
+  it('定时触发走 cron 来源（禁跨号轮换）；手动立即运行走 auto 来源（允许自动切号）', async () => {
+    // 1) 单绑空闲直发：手动 runNow → 'auto'，定时 tick → 'cron'
+    const manualBound = makeService();
+    manualBound.svc.save(manualTask({ id: 'm-bound' }));
+    manualBound.svc.runNow('m-bound');
+    await vi.waitFor(() => expect(manualBound.sessions.prompt).toHaveBeenCalledTimes(1));
+    expect(manualBound.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'auto');
+
+    const schedBound = makeService();
+    schedBound.svc.save(manualTask({ id: 's-bound', onceAt: Date.now() - 1_000 }));
+    (schedBound.svc as unknown as { tick(): void }).tick();
+    await vi.waitFor(() => expect(schedBound.sessions.prompt).toHaveBeenCalledTimes(1));
+    expect(schedBound.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'cron');
+
+    // 2) 独立无头会话：手动 runNow → 'auto'，定时 tick → 'cron'
+    const manualStandalone = makeService();
+    manualStandalone.svc.save(manualTask({ id: 'm-free', sessionId: undefined }));
+    manualStandalone.svc.runNow('m-free');
+    await vi.waitFor(() => expect(manualStandalone.sessions.prompt).toHaveBeenCalledTimes(1));
+    expect(manualStandalone.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'auto');
+
+    const schedStandalone = makeService();
+    schedStandalone.svc.save(manualTask({ id: 's-free', sessionId: undefined, onceAt: Date.now() - 1_000 }));
+    (schedStandalone.svc as unknown as { tick(): void }).tick();
+    await vi.waitFor(() => expect(schedStandalone.sessions.prompt).toHaveBeenCalledTimes(1));
+    expect(schedStandalone.sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'cron');
+
+    // 3) 单绑忙碌排队：定时 tick 不带 manual: true（保持无人值守）
+    const schedBusy = makeService({ busy: true });
+    schedBusy.svc.save(manualTask({ id: 's-busy', onceAt: Date.now() - 1_000, onceAfter: 'disable' }));
+    (schedBusy.svc as unknown as { tick(): void }).tick();
+    await vi.waitFor(() => expect(schedBusy.sessions.enqueueCron).toHaveBeenCalledTimes(1));
+    expect(schedBusy.sessions.enqueueCron).toHaveBeenCalledWith('s1', '干活', undefined, '人工一把');
   });
 });

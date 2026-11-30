@@ -244,9 +244,29 @@ describe('CronService 多目标批量任务', () => {
     await vi.waitFor(() =>
       expect(svc.listRuns('t1')[0]?.items.find((i) => i.sessionId === 's2')?.status).toBe('dispatching'),
     );
-    expect(sessions.enqueueCron).toHaveBeenCalledWith('s2', '干活', undefined, '批量');
+    expect(sessions.enqueueCron).toHaveBeenCalledWith('s2', '干活', undefined, '批量', { manual: true });
     emit('s2', { type: 'turn.started', turnId: 2 } as EngineEvent);
     emit('s2', { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' } as EngineEvent);
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+  });
+
+  it('并行 busy + switchEngine 同引擎目标 → 不中途 setModel，将 modelId 与 effort 随 enqueueCron 延后到出队', async () => {
+    const metas = [meta('s1'), { ...meta('s2'), engine: 'kimi' as const, modelId: 'old-model' }];
+    const { svc, sessions, emit } = makeService({ metas, busy: (id) => id === 's2' });
+    sessions.setModel = vi.fn(async () => undefined);
+    svc.save(task({ switchEngine: 'kimi', modelId: 'kimi-k2', effort: 'high' }));
+    svc.runNow('t1');
+    await vi.waitFor(() =>
+      expect(svc.listRuns('t1')[0]?.items.find((i) => i.sessionId === 's2')?.status).toBe('dispatching'),
+    );
+    expect(sessions.setModel).not.toHaveBeenCalled();
+    expect(sessions.enqueueCron).toHaveBeenCalledWith('s2', '干活', undefined, '批量', {
+      modelId: 'kimi-k2',
+      effort: 'high',
+      manual: true,
+    });
+    emit('s2', { type: 'turn.started', turnId: 3 } as EngineEvent);
+    emit('s2', { type: 'turn.ended', turnId: 3, stopReason: 'end_turn' } as EngineEvent);
     await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
   });
 
@@ -274,6 +294,22 @@ describe('CronService 多目标批量任务', () => {
     await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
     expect(sessions.forkToEngine).toHaveBeenCalledWith('s1', 'kimi', { modelId: 'kimi-k2', effort: 'high' });
     expect(sessions.setModel).toHaveBeenCalledWith('s2', 'kimi-k2');
+  });
+
+  it('switchEngine 同引擎会话 setModel 失败时记录 error 并阻断下发 prompt', async () => {
+    const metas = [{ ...meta('s1'), engine: 'kimi' as const, modelId: 'old-model' }];
+    const { svc, sessions } = makeService({ metas });
+    sessions.setModel = vi.fn(async () => {
+      throw new Error('unsupported model');
+    });
+    svc.save(task({ sessionIds: ['s1'], switchEngine: 'kimi', modelId: 'kimi-k2', effort: 'high' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('error'));
+    const run = svc.listRuns('t1')[0]!;
+    expect(run.items[0]?.status).toBe('error');
+    expect(run.items[0]?.error).toContain('kimi-k2');
+    expect(run.items[0]?.error).toContain('unsupported model');
+    expect(sessions.prompt).not.toHaveBeenCalled();
   });
 
   it('save 归一化 handover：已删除的 {recent:N} 落库前归一为 auto', () => {
@@ -842,5 +878,26 @@ describe('CronService 多目标批量任务', () => {
     await new Promise((r) => setTimeout(r, 20));
     expect(svc.list()).toHaveLength(0);
     expect(svc.listRuns()).toHaveLength(0);
+  });
+
+  it('多目标定时触发：空闲目标直发 origin=cron、忙碌目标 enqueueCron 不带 manual:true；手动失败重跑走 origin=auto', async () => {
+    const { svc, sessions, emit } = makeService({ busy: (id) => id === 's2' });
+    svc.save(task({ id: 't-sched', onceAt: Date.now() - 1_000, onceAfter: 'disable' }));
+    (svc as unknown as { tick(): void }).tick();
+    await vi.waitFor(() => expect(sessions.prompt).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(sessions.enqueueCron).toHaveBeenCalledTimes(1));
+
+    expect(sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'cron');
+    expect(sessions.enqueueCron).toHaveBeenCalledWith('s2', '干活', undefined, '批量');
+
+    emit('s2', { type: 'turn.started', turnId: 4 } as EngineEvent);
+    emit('s2', { type: 'turn.ended', turnId: 4, stopReason: 'end_turn' } as EngineEvent);
+    await vi.waitFor(() => expect(svc.listRuns('t-sched')[0]?.status).toBe('done'));
+
+    // 手动针对单个目标重跑：trigger=manual → origin='auto'
+    sessions.prompt.mockClear();
+    svc.runNow('t-sched', ['s1']);
+    await vi.waitFor(() => expect(sessions.prompt).toHaveBeenCalledTimes(1));
+    expect(sessions.prompt).toHaveBeenCalledWith('s1', '干活', undefined, undefined, undefined, 'auto');
   });
 });

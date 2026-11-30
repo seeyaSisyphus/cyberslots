@@ -360,7 +360,7 @@ export class SessionLifecycleOpsCoordinator {
       ...(assignedAgySlot !== undefined ? { antigravityAccountSlot: assignedAgySlot } : {}),
       ...raceHandoverMetaFields(handover, initialContextSeed, req.engine),
       modelId,
-      effort: req.effort || settings.engineDefaults?.[req.engine]?.effort || undefined,
+      effort: req.effort === null ? undefined : (req.effort || settings.engineDefaults?.[req.engine]?.effort || undefined),
       permissionMode: normalizePermissionMode(
         req.engine,
         req.permissionMode ?? settings.defaultPermissionMode,
@@ -473,16 +473,17 @@ export class SessionLifecycleOpsCoordinator {
   }
 
   /** 回退/接受写操作前的现查安全闸：清 diff 缓存 + 跳过单飞表 + 剥离 tracked:false（防影子 git 降级绕过真实 Git 保护）
-   *  + 覆盖直接路径/touched 全集；mode='revert' 统一按非 accepted 口径保护（防旧台账单文件强回退绕过）；探测异常返回 checkFailed=true。 */
+   *  + 覆盖直接路径/touched 全集；mode='revert' 统一按非 accepted 口径保护（防旧台账单文件强回退绕过）；
+   *  同时收集已忽略路径集合供批量回退/接受按方案 2A 跳过（单文件回退仍允许显式回退有基线的已忽略文件）；探测异常返回 checkFailed=true。 */
   private async committedPathsForSafetyGate(
     s: LiveSession,
     mode: 'revert' | 'accept',
     path?: string,
-  ): Promise<{ committed: Set<string>; checkFailed: boolean }> {
+  ): Promise<{ committed: Set<string>; ignored: Set<string>; checkFailed: boolean }> {
     const classifyDetailed = this.host.worktree.classifySessionChangesDetailed;
     const classifyPlain = this.host.worktree.classifySessionChanges;
     if (!classifyDetailed && !classifyPlain) {
-      return { committed: new Set(), checkFailed: false };
+      return { committed: new Set(), ignored: new Set(), checkFailed: false };
     }
     const includeSuspects =
       s.meta.worktree?.entries.some((entry) => entry.managed && entry.path === s.meta.cwd) === true;
@@ -490,12 +491,15 @@ export class SessionLifecycleOpsCoordinator {
     const candidates: Array<{
       path: string;
       status?: 'modified' | 'added' | 'deleted' | 'accepted';
+      gitState?: SessionChangeEntry['gitState'];
       baselineGitHead?: string;
     }> = [];
     const seen = new Set<string>();
+    const provisionalIgnored = new Set<string>();
     const addCandidate = (
       itemPath: string,
       status: 'modified' | 'added' | 'deleted' | 'accepted' = 'modified',
+      gitState?: SessionChangeEntry['gitState'],
     ): void => {
       const k = pathKeyOf(itemPath);
       if (seen.has(k)) return;
@@ -505,21 +509,26 @@ export class SessionLifecycleOpsCoordinator {
         path: itemPath,
         // 回退安全闸一律不走 accepted-only 豁免（旧台账无 baselineGitHead 时同样锁住已提交文件）
         status: mode === 'revert' ? 'modified' : status,
+        ...(gitState === 'ignored' ? { gitState } : {}),
         ...(ownerHead !== undefined ? { baselineGitHead: ownerHead } : {}),
       });
     };
     if (path) {
       const matched = entries.find((e) => pathKeyOf(e.path) === pathKeyOf(path));
-      addCandidate(path, matched?.status ?? 'modified');
+      addCandidate(path, matched?.status ?? 'modified', matched?.gitState);
+      if (matched?.gitState === 'ignored') provisionalIgnored.add(pathKeyOf(path));
     } else {
-      for (const e of entries) addCandidate(e.path, e.status);
+      for (const e of entries) {
+        addCandidate(e.path, e.status, e.gitState);
+        if (e.gitState === 'ignored') provisionalIgnored.add(pathKeyOf(e.path));
+      }
       if (this.host.changes.touchedPathsFor) {
         for (const touchedPath of this.host.changes.touchedPathsFor(s.meta.id, s.meta.cwd)) {
           addCandidate(touchedPath, 'modified');
         }
       }
     }
-    if (candidates.length === 0) return { committed: new Set(), checkFailed: false };
+    if (candidates.length === 0) return { committed: new Set(), ignored: new Set(), checkFailed: false };
 
     const roots = this.host.effectiveWorkspaceRoots(s.meta);
     const baselineGitHead = this.host.changes.baselineGitHeadFor?.(s.meta.id, s.meta.cwd);
@@ -535,10 +544,20 @@ export class SessionLifecycleOpsCoordinator {
         ? await classifyDetailed(candidates, roots, opts)
         : { states: await classifyPlain!(candidates, roots, opts), checkFailed: false };
       const committed = new Set<string>();
+      const ignored = new Set<string>();
+      const classifiedKeys = new Set<string>();
       for (const [p, st] of res.states) {
-        if (st === 'committed') committed.add(pathKeyOf(p));
+        const k = pathKeyOf(p);
+        classifiedKeys.add(k);
+        if (st === 'committed') committed.add(k);
+        else if (st === 'ignored') ignored.add(k);
       }
-      return { committed, checkFailed: res.checkFailed };
+      // 非 Git 目录 / 空仓时真实 Git 分类为空，沿用台账基于 .gitignore 判出的预置 ignored；
+      // 若真实 Git 已给出明确状态（如 git add -f 强制跟踪文件），则以真实 Git 状态为准。
+      for (const k of provisionalIgnored) {
+        if (!classifiedKeys.has(k)) ignored.add(k);
+      }
+      return { committed, ignored, checkFailed: res.checkFailed };
     } catch (err) {
       log.warn(
         'changes',
@@ -546,7 +565,7 @@ export class SessionLifecycleOpsCoordinator {
         { sessionId: s.meta.id, mode, singlePath: !!path },
         err instanceof Error ? err : undefined,
       );
-      return { committed: new Set(), checkFailed: true };
+      return { committed: new Set(), ignored: new Set(), checkFailed: true };
     }
   }
 
@@ -580,8 +599,8 @@ export class SessionLifecycleOpsCoordinator {
       if (gate.committed.has(pathKeyOf(path))) {
         return { reverted: [], conflicts: [] };
       }
-    } else if (gate.committed.size > 0) {
-      excludePaths = gate.committed;
+    } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
+      excludePaths = new Set([...gate.committed, ...gate.ignored]);
     }
     return this.host.changes.revertMerged(sessionId, s.meta.cwd, path, force, excludePaths);
   }
@@ -601,9 +620,10 @@ export class SessionLifecycleOpsCoordinator {
       );
     }
     if (path) {
-      if (gate.committed.has(pathKeyOf(path))) return;
-    } else if (gate.committed.size > 0) {
-      excludePaths = gate.committed;
+      const k = pathKeyOf(path);
+      if (gate.committed.has(k) || gate.ignored.has(k)) return;
+    } else if (gate.committed.size > 0 || gate.ignored.size > 0) {
+      excludePaths = new Set([...gate.committed, ...gate.ignored]);
     }
     await this.host.changes.acceptMerged(sessionId, s.meta.cwd, path, excludePaths);
   }
@@ -883,9 +903,15 @@ export class SessionLifecycleOpsCoordinator {
     }
   }
 
-  enqueueCron(sessionId: string, text: string, attachments: string[] | undefined, taskName: string): string {
+  enqueueCron(
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    taskName: string,
+    opts?: { modelId?: string; effort?: string; manual?: boolean },
+  ): string {
     if (this.host.queueCoordinator) {
-      return this.host.queueCoordinator.enqueueCron(sessionId, text, attachments, taskName);
+      return this.host.queueCoordinator.enqueueCron(sessionId, text, attachments, taskName, opts);
     }
     this.host.forward(sessionId, { type: 'cron.enqueue', text, attachments, taskName });
     return '';

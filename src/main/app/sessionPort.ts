@@ -49,6 +49,7 @@ export interface SessionQueryPort {
   hasSession(sessionId: string): boolean;
   isArchived(sessionId: string): boolean;
   isSessionBusy(sessionId: string): boolean;
+  isUserStopped?(sessionId: string): boolean;
   getMessages(sessionId: string): UnifiedMessage[];
   transcript(sessionId: string): string;
   changesDigest(sessionId: string): Promise<string>;
@@ -116,7 +117,13 @@ export interface SessionCommandPort {
   rename(sessionId: string, title: string): void;
   setModel(sessionId: string, modelId: string): Promise<void>;
   forkToEngine(sessionId: string, engine: SessionMeta['engine'], opts?: EngineSwitchOptions): Promise<SessionMeta>;
-  enqueueCron(sessionId: string, text: string, attachments: string[] | undefined, taskName: string): string;
+  enqueueCron(
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    taskName: string,
+    opts?: { modelId?: string; effort?: string; manual?: boolean },
+  ): string;
   announceUser(
     sessionId: string,
     text: string,

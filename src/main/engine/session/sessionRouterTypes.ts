@@ -58,6 +58,7 @@ export interface EventRouterHost {
   readonly turnError: Map<string, TurnErrorEntry>;
   readonly retryChains: Map<string, RetryChain>;
   readonly userStopPending: Set<string>;
+  readonly userStopPendingOpenTurn?: Set<string>;
   readonly retryPromptMarkers: Map<string, string>;
   readonly foldPrevPlanMode: Map<string, boolean>;
   readonly runtimeSnaps: Map<string, RuntimeSnap>;
@@ -95,6 +96,7 @@ export interface EventRouterHost {
   withSessionTurnId: (sessionId: string, event: EngineEvent) => EngineEvent;
   observeAgyRecovery: (sessionId: string, event: EngineEvent) => void;
   hasPendingAccountRecovery?: (sessionId: string) => boolean;
+  unattendedAutoForAccountRecovery: (sessionId: string) => boolean;
   bindAccountRecoveryCommandId?: (sessionId: string, commandId: string) => void;
   trackTurnOutputDuration: (sessionId: string, event: EngineEvent) => EngineEvent;
   trackUsageCheckpoint: (sessionId: string, event: EngineEvent) => void;

@@ -632,7 +632,16 @@ export class CronService {
             // 同一 FIFO），当前回合结束后自动出队作为新一轮发送。队列经渲染层
             // outbox 落盘（重启不丢）。排队期间占用 running 槽——同一任务在
             // 长会话忙碌期内不会按 cron 点重复入队堆叠重复 prompt。
-            const commandId = this.sessions.enqueueCron(singleBound, task.prompt, task.attachments, task.name);
+            const cronOpts =
+              task.effort || opts.manual
+                ? {
+                    ...(task.effort ? { effort: task.effort } : {}),
+                    ...(opts.manual ? { manual: true } : {}),
+                  }
+                : undefined;
+            const commandId = cronOpts
+              ? this.sessions.enqueueCron(singleBound, task.prompt, task.attachments, task.name, cronOpts)
+              : this.sessions.enqueueCron(singleBound, task.prompt, task.attachments, task.name);
             fired = true;
             runSessionId = singleBound;
             this.current(task).lastSessionId = singleBound;
@@ -672,7 +681,14 @@ export class CronService {
           // 按首条消息规则自动命名（AI 标题生成开启时异步覆盖，失败回退截取式）。
           this.autoTitleFirstPrompt(singleBound, task.prompt);
           this.sessions.announceUser(singleBound, task.prompt, task.attachments);
-          const delivery = await this.sessions.prompt(singleBound, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+          const delivery = await this.sessions.prompt(
+            singleBound,
+            task.prompt,
+            task.attachments,
+            task.effort || undefined,
+            undefined,
+            opts.manual ? 'auto' : 'cron',
+          );
           // 投递期被中止 = 引擎没跑：抛错走 catch 的 error 分支，不假报成功。
           // 用 `=== false` 正向否定（同 dispatchToSession）：老调用方/测试替身
           // 返回 undefined 时保持原行为。
@@ -693,7 +709,8 @@ export class CronService {
         engine: effectiveEngine,
         cwd: task.cwd,
         modelId: task.modelId || undefined,
-        effort: task.effort || undefined,
+        // 已物化模型快照但无思考档（如已知无档位模型）时传 null，避免 sessions.create 二次回灌 engineDefaults.effort。
+        effort: task.effort || (task.modelId ? null : undefined),
         workspaceId: task.workspaceId,
         title: `⏰ ${task.name}`,
         agentPreset: sanitizeCronAgentPreset({ ...task, engine: effectiveEngine, switchEngine: undefined, sessionId: undefined, sessionIds: undefined }),
@@ -703,7 +720,14 @@ export class CronService {
       fired = true;
       // Echo the prompt so the session transcript shows what was asked.
       this.sessions.announceUser(meta.id, task.prompt, task.attachments);
-      const delivery = await this.sessions.prompt(meta.id, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+      const delivery = await this.sessions.prompt(
+        meta.id,
+        task.prompt,
+        task.attachments,
+        task.effort || undefined,
+        undefined,
+        opts.manual ? 'auto' : 'cron',
+      );
       // 投递期被中止 = 引擎没跑：抛错走 catch 的 error 分支，不假报成功。
       // 用 `=== false` 正向否定（同 dispatchToSession）。
       if (delivery?.delivered === false) throw new Error(L('投递被中止，任务未送达引擎', 'Dispatch aborted before reaching the engine'));
@@ -863,8 +887,24 @@ export class CronService {
         this.setItem(runRec, item, 'skipped', { error: L('会话已归档', 'Session archived') });
         return;
       }
-      // switchEngine：并行模式开工即 fork（无 lazy 必要），绑定同步替换。
-      if (task.switchEngine && !(await this.switchTargetEngine(task, runRec, item, ensureEngineUsable))) return;
+      // switchEngine：跨引擎并行开工即 fork（绑定同步替换）；同引擎且会话正忙时，把
+      // 换模延迟到排队出队时执行（避免中途 setModel 篡改正在运行的回合或前方排队用户消息）。
+      const metaBeforeSwitch = task.switchEngine
+        ? this.sessions.list().find((m) => m.id === item.sessionId)
+        : undefined;
+      const deferSameEngineModelSwitch = Boolean(
+        task.switchEngine &&
+          metaBeforeSwitch?.engine === task.switchEngine &&
+          this.sessions.isSessionBusy(item.sessionId),
+      );
+      if (
+        task.switchEngine &&
+        !(await this.switchTargetEngine(task, runRec, item, ensureEngineUsable, {
+          deferSameEngineModelSwitch,
+        }))
+      ) {
+        return;
+      }
       // fork 等待期间用户可能已取消（cancelRun 已把本项记 canceled）——派发前
       // 复查，保证「未派发项取消」不被后续状态覆盖。
       if (ctl.canceled || item.status === 'canceled') {
@@ -875,12 +915,30 @@ export class CronService {
       if (this.sessions.isSessionBusy(item.sessionId)) {
         // 沿用单绑逻辑：busy 插入排队队列（回合结束自动出队）；排队的 item 记
         // dispatching，终态靠订阅该会话排队回合的收尾回填（不杀不抢）。
-        const commandId = this.sessions.enqueueCron(item.sessionId, task.prompt, task.attachments, task.name);
+        const manual = runRec.trigger === 'manual';
+        const cronOpts =
+          task.effort || (deferSameEngineModelSwitch && task.modelId) || manual
+            ? {
+                ...(deferSameEngineModelSwitch && task.modelId ? { modelId: task.modelId } : {}),
+                ...(task.effort ? { effort: task.effort } : {}),
+                ...(manual ? { manual: true } : {}),
+              }
+            : undefined;
+        const commandId = cronOpts
+          ? this.sessions.enqueueCron(item.sessionId, task.prompt, task.attachments, task.name, cronOpts)
+          : this.sessions.enqueueCron(item.sessionId, task.prompt, task.attachments, task.name);
         this.setItem(runRec, item, 'dispatching', { startedAt: Date.now() });
         log.info('cron', 'run item queued (session busy)', { taskId: task.id, runId: runRec.id, sessionId: item.sessionId });
         const outcome = await this.awaitQueuedTurn(item.sessionId, IDLE_WAIT_TIMEOUT_MS, commandId);
         if (outcome.ok) this.setItem(runRec, item, 'done');
         else this.setItem(runRec, item, 'error', { error: outcome.error });
+        return;
+      }
+      // 若因 busy 延后了同引擎换模、但入队前会话刚好转空闲，立即补做同引擎 setModel 后直发。
+      if (
+        deferSameEngineModelSwitch &&
+        !(await this.switchTargetEngine(task, runRec, item, ensureEngineUsable))
+      ) {
         return;
       }
       await this.dispatchToSession(task, runRec, item);
@@ -966,12 +1024,19 @@ export class CronService {
     }
   }
 
-  /** 空闲直发：announceUser + prompt(origin 'auto')；与单绑路径同口径。 */
+  /** 空闲直发：announceUser + prompt（手动触发走 'auto'，定时触发走 'cron'）；与单绑路径同口径。 */
   private async dispatchToSession(task: CronTask, runRec: CronRun, item: CronRunItem): Promise<void> {
     this.setItem(runRec, item, 'running', { startedAt: Date.now() });
     this.autoTitleFirstPrompt(item.sessionId, task.prompt);
     this.sessions.announceUser(item.sessionId, task.prompt, task.attachments);
-    const delivery = await this.sessions.prompt(item.sessionId, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+    const delivery = await this.sessions.prompt(
+      item.sessionId,
+      task.prompt,
+      task.attachments,
+      task.effort || undefined,
+      undefined,
+      runRec.trigger === 'manual' ? 'auto' : 'cron',
+    );
     // 投递期被中止（用户点停止 / 会话被关 / 引擎重置）时引擎**必然没跑**：
     // 如实记 error，绝不假报成功（旧实现静默 resolve 即记 done + 发成功通知）。
     // 判据用 `=== false` 正向否定：只在我们**确知**未送达时才改判，
@@ -996,6 +1061,7 @@ export class CronService {
     runRec: CronRun,
     item: CronRunItem,
     ensureEngineUsable: () => Promise<boolean>,
+    opts?: { deferSameEngineModelSwitch?: boolean },
   ): Promise<boolean> {
     return switchCronTargetEngine(
       {
@@ -1015,6 +1081,7 @@ export class CronService {
       runRec,
       item,
       ensureEngineUsable,
+      opts,
     );
   }
 

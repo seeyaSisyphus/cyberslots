@@ -40,6 +40,8 @@ export interface RetryRecord {
   activeTurnId?: number;
   /** 定时器句柄（由注入的 setTimeout 返回）。 */
   timer?: unknown;
+  /** 起链快照：原失败回合是否属无人值守 Cron（重放期间保持不变，防止借 retry 绕过合规禁令）。 */
+  unattendedAuto?: boolean;
 }
 
 export interface RetryChainConfig {
@@ -56,6 +58,7 @@ export interface RetryStartInput {
   retryText?: string;
   retryDisplayText?: string;
   baseDelayMs?: number;
+  unattendedAuto?: boolean;
   config: RetryChainConfig;
 }
 
@@ -105,6 +108,7 @@ export class RetryChain {
       ...(input.retryText === undefined ? {} : { retryText: input.retryText }),
       ...(input.retryDisplayText === undefined ? {} : { retryDisplayText: input.retryDisplayText }),
       ...(input.baseDelayMs === undefined ? {} : { baseDelayMs: input.baseDelayMs }),
+      ...(input.unattendedAuto ? { unattendedAuto: true } : {}),
     };
     this.record = record;
     this.schedule(record, input.config, 'start');

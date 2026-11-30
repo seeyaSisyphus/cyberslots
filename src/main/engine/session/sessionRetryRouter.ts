@@ -185,6 +185,7 @@ export class SessionRetryRouter {
     const live = this.host.sessions.get(sessionId);
     if (!live || live.closedByUser) return;
     const cfg = this.retrySettings();
+    const unattendedAuto = this.host.unattendedAutoForAccountRecovery(sessionId);
     this.ensureRetryChain(sessionId).start({
       retryId: randomUUID(),
       failedTurnId,
@@ -193,6 +194,7 @@ export class SessionRetryRouter {
       ...(error.retryText ? { retryText: error.retryText } : {}),
       ...(error.retryDisplayText ? { retryDisplayText: error.retryDisplayText } : {}),
       ...(error.retryDelayMs !== undefined ? { baseDelayMs: error.retryDelayMs } : {}),
+      ...(unattendedAuto ? { unattendedAuto: true } : {}),
       config: cfg,
     });
   }
@@ -261,7 +263,7 @@ export class SessionRetryRouter {
         undefined,
         undefined,
         undefined,
-        'auto',
+        retry.unattendedAuto ? 'cron' : 'auto',
         retry.retryDisplayText ? { displayText: retry.retryDisplayText } : undefined,
       );
     } catch (err) {

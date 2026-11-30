@@ -270,8 +270,8 @@ export interface SessionCoordinatorAssemblyDeps {
   dropTowerSnapshot: (sessionId: string) => void;
   emitLiveSnippet: (sessionId: string, snippet: string) => void;
   onEngineEvent: (sessionId: string, event: EngineEvent, adapterEpoch?: number) => void;
-  ensureRuntime: (s: LiveSession) => Promise<void>;
-  startRuntime: (s: LiveSession) => Promise<void>;
+  ensureRuntime: (s: LiveSession, opts?: { unattendedAuto?: boolean }) => Promise<void>;
+  startRuntime: (s: LiveSession, opts?: { unattendedAuto?: boolean }) => Promise<void>;
   trackStarting: (s: LiveSession, p: Promise<void>) => Promise<void>;
   buildAdapter: (
     meta: SessionMeta,
@@ -433,6 +433,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     isAwaitingSplitTurnHandoff: (sessionId) => steerLifecycle.isAwaitingSplitTurnHandoff(sessionId),
     steerPolicyOf: (sessionId) => steerLifecycle.policyOf(sessionId),
     prompt: deps.prompt,
+    setModel: (sessionId, modelId) => subagentCoordinator.setModel(sessionId, modelId),
     steer: deps.steer,
     cancelSteer: deps.cancelSteer,
     setGoal: deps.setGoal,
@@ -573,6 +574,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     turnError: state.turnError,
     retryChains: state.retryChains,
     userStopPending: state.userStopPending,
+    userStopPendingOpenTurn: state.userStopPendingOpenTurn,
     retryPromptMarkers: state.retryPromptMarkers,
     foldPrevPlanMode: state.foldPrevPlanMode,
     runtimeSnaps: state.runtimeSnaps,
@@ -608,6 +610,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     withSessionTurnId: deps.withSessionTurnId,
     observeAgyRecovery: (sessionId, event) => deps.agyRecovery.observe(sessionId, event),
     hasPendingAccountRecovery: (sessionId) => deps.agyRecovery.pendingOutcome(sessionId) !== undefined,
+    unattendedAutoForAccountRecovery: (sessionId) => deps.agyRecovery.unattendedAutoFor(sessionId),
     bindAccountRecoveryCommandId: (sessionId, commandId) => deps.agyRecovery.bindCommandId(sessionId, commandId),
     trackTurnOutputDuration: deps.trackTurnOutputDuration,
     trackUsageCheckpoint: deps.trackUsageCheckpoint,
@@ -734,6 +737,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     compactingSessions: state.compactingSessions,
     isHandovering: (sessionId) => deps.agyRecovery.isHandovering(sessionId),
     userStopPending: state.userStopPending,
+    userStopPendingOpenTurn: state.userStopPendingOpenTurn,
     turnOpen: state.turnOpen,
     seedInflight: state.seedInflight,
     seedPreserve: state.seedPreserve,
@@ -826,6 +830,7 @@ export function assembleSessionCoordinators(deps: SessionCoordinatorAssemblyDeps
     liveSnippets: state.liveSnippets,
     turnError: state.turnError,
     userStopPending: state.userStopPending,
+    userStopPendingOpenTurn: state.userStopPendingOpenTurn,
     retryChains: state.retryChains,
     retryPromptMarkers: state.retryPromptMarkers,
     handoverReceipts: state.handoverReceipts,

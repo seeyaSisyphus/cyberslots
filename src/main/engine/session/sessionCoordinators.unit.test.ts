@@ -477,6 +477,7 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
       bgTasksFor: () => undefined,
       withSessionTurnId: (_id, ev) => ev,
       observeAgyRecovery: () => undefined,
+      unattendedAutoForAccountRecovery: () => false,
       trackTurnOutputDuration: (_id, ev) => ev,
       trackUsageCheckpoint: () => undefined,
       noteAdapterUse: () => undefined,
