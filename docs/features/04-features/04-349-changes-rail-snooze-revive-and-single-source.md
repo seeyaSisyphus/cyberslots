@@ -140,3 +140,44 @@
 #### 7. 行为口诀
 
 **「提交了就只读回顾，没提交的才进待办；部分提交只算剩下的账，回退永远不碰 commit 过的文件」**
+
+### 六、变更清单顶栏窄栏单行锁定（2026-12-01 追加）
+
+#### 1. 用户诉求与判据
+
+用户附右侧面板截图问「**变更 tab，宽度不够时你看有换行，就变成两行宽度了，怎么设计**」，确认方案后实施。
+
+**判据：功能设计遗漏**（不是纯代码 bug）—— §五把提交态汇总规划成了「一次画全的多段长句」（`2 个待提交 · 10 已提交 · 1 已忽略` / `N 个变更已全部提交`），却从未规划**窄宽度**这一形态：
+
+- 打开文件 diff 后，变更清单按 §四的收窄逻辑降到 `CHANGES_MINI_DEF = 240px`（下限 `CHANGES_MINI_MIN = 180px`）；Dock 左缘还可把面板拖到 `PANEL_MIN = 200px`；
+- 顶栏文案既无 `min-w-0` / `truncate` 约束，右侧 `DiffStat`（保底 `4ch 4ch`）与「全部接受 / 全部回退」又都是 `shrink-0` 竞争者 —— 可用宽度只剩 ~70–130px 时，中文按字硬折（`10 已 / 交`）把顶栏顶成两行，再窄连统计都会被挤出视口；
+- 左侧 `DiffView` 顶栏是严格单行（`px-3 py-2` + 单行 `text-ui`）—— 右栏一折行，分屏中线的 `border-b` 立刻一高一低错层，这是用户截图里最刺眼的部分；
+- 长句还与下方紧邻的分组头重复（`待提交 (N)` / `已提交 (M)` / `已忽略 (K)` 本就在列表里），窄栏里悬着一条冗余长句毫无收益。
+
+#### 2. 改法（宽度真源 → 摘要单一真源 → 单行锁定 → 按钮退让）
+
+**宽度真源（不新建测量）**：`WorkspacePanel` 把实时 `effectiveTreeWidth` 作为 `panelWidth` 下发给 `ChangesList` —— `detailOpen` 时它天然就是收窄后的宽度，拖中间把手改 `changesPreviewWidth`、拖 Dock 左缘改 `panelWidth` 都即时反映，无需额外 `ResizeObserver`。
+
+**摘要单一真源**：新增 `buildChangesHeaderSummary(summary, t)`（`WorkspacePanel.tsx`），一次算出
+
+- `segments`：完整多段（首段主色、`· M 已提交` 绿、`· K 已忽略` 弱化、`· J 已接受` 绿），带 `toneClass`（全提交 = `text-ok` + `GitCommitHorizontal` 图标）与 `showCommitIcon`；
+- `compactText`：窄态短句 —— 部分提交 `{n} 个待提交`、全提交 `{n} 已提交`、全忽略 `{n} 已忽略`、全接受 `{n} 个已接受`、普通待提交 `{n} 个变更`（新增词典键 `wsChangesCompactCount`，`{n} 个变更` / `{n} change(s)`，其余复用既有计数键）。
+
+**显示与 Tip 共用同一判据**：`fullSummaryText = segments.map(s => s.text).join(' · ')`；`summaryCondensed = compactHeader && compactText !== fullSummaryText`，`Tip` 的 `onlyOverflow={!summaryCondensed}` —— 紧凑态恒可悬停看到被精简的完整汇总，宽态只在真截断（`truncate`）时弹出，避免短文案也弹遮挡。
+
+**单行锁定**：顶栏容器 `flex min-h-[39px] min-w-0 shrink-0 items-center gap-2 border-b border-line px-3 py-2 text-ui`（`min-h-[39px]` 与左侧 `DiffView` 顶栏等高，分隔线像素级齐平；锚点 `data-changes-header`），摘要 `min-w-0 truncate font-medium`（锚点 `data-changes-summary`），统计与动作簇 `shrink-0`。阈值 `CHANGES_HEADER_COMPACT_W = 400`：`detailOpen || panelWidth < 400` 走紧凑文案。
+
+**批量按钮退让**：`!detailOpen && panelWidth < 400` 时「全部接受 / 全部回退」从文字钮退为 22×22 图标钮（`Check` / `RotateCcw`；二次确认态 `bg-err/15 text-err` + `Check`），两态都带 `aria-label` 与既有 `acceptAllTip` / `revertAllTip`（确认态提示切 `wsConfirmRevertAll`）；宽态文字钮补 `whitespace-nowrap` 防自身折行。二段确认语义不变（3s 自动复位）。
+
+#### 3. 验证与待实测
+
+- 定向 `npx vitest run src/renderer/src/components/workspace/WorkspacePanel.committed.test.tsx src/renderer/src/components/workspace/FilePreview.switchSave.test.tsx test/i18nParity.test.ts test/i18nEnglishPurity.test.ts` —— **4 文件 / 39 例全绿**，其中新增 2 例：
+  - 「窄栏与 Diff 展开态」：宽态（520）看到完整三段汇总；点开 diff 后（`detailOpen` + 收窄）顶栏含 `min-h-[39px]` / `min-w-0`、摘要含 `truncate` 且文本恰为 `2 个待提交`、统计仍完整；悬停摘要弹出 Tip 含 `1 已提交` / `1 已忽略`；
+  - 「未开 Diff 但 < 400px」：全提交态摘要 `2 已提交`、待提交态摘要 = `wsChangesCompactCount(2)`，批量按钮渲染为空文本图标钮（`aria-label` 定位），点 ↺ → `wsConfirmRevertAll` → 再点真正调用 `sessionChangesRevert`。
+  - 已按契约 203 做可失败性自检（把阈值分支或紧凑文案改坏即转红）。
+- 末笔 `npm run typecheck` 四段 exit 0（含 `hooks-guard` / `check-reuse` / `ui-guard` / `arch-budget-guard` 等静态守卫）、`npm run lint` 零新增（121 / 基线 131）；文档收尾复跑 `WorkspacePanel.committed.test.tsx` **11 例全绿**。按契约 417 **未跑全量**。
+- **待用户实测**：① 同一会话里既有待提交又有已提交文件 → 右侧「变更」Tab 点开任一文件（清单收窄到 240px，可再拖到 180px）→ 顶栏仍单行 `N 个待提交`，右侧 `+N −N` 完整可见，顶栏分隔线与左侧 Diff 顶栏齐平；悬停摘要弹出「· M 已提交 / · K 已忽略」完整汇总；② 关掉 Diff 把 Dock 拖到 < 400px → 顶栏仍单行，批量按钮变「✓ / ↺」图标钮，点 ↺ 进入红色确认态再点执行批量回退。
+
+#### 4. 行为口诀
+
+**「分栏顶栏只许一行 —— 宽度不够先降噪（只留主计数、全文交给 Tip），再退按钮（文字换图标）；宁可省略也别按字折行，右栏一折就把左栏的分隔线拽错层」**
