@@ -119,6 +119,7 @@ function applySessionStatusEvent(
   s: LiveSession,
   event: Extract<EngineStreamEvent, { type: 'session.status' }>,
 ): void {
+  const prevStatus = s.meta.status;
   s.meta.status = event.status;
   if (event.status === 'running' || event.status === 'awaiting') host.stampTurnClock(sessionId);
   else if (event.status === 'idle' || event.status === 'error' || event.status === 'closed') {

@@ -10,7 +10,7 @@
  */
 
 import { redactErrorMessage } from '@shared/errorDetail';
-import type { EngineEvent, UsageInfo, UsageModelSegment } from '@shared/types';
+import type { EngineEvent, SessionStatus, UsageInfo, UsageModelSegment } from '@shared/types';
 import type { XAgentAccess, XAgentLiveProgress, XAgentResumeMode, XAgentRetaskMode, XAgentTaskRecord, XAgentTaskStatus } from '@shared/xagent';
 import { canResumeXAgentTask, findActiveXAgentChildUser, isXAgentTerminalStatus, mapTurnStopReasonToXAgentStatus, transitionXAgentStatus } from '@shared/xagentStateMachine';
 import { settleEngineTurn, type TurnSettleResult } from '../infra/turnSettle';
@@ -85,8 +85,8 @@ interface ActiveChildRun {
   usageSubtract?: UsageInfo;
   costSubtract?: number;
   lastError?: string;
+  lastChildStatus?: SessionStatus;
   lastProgressPushAt: number;
-  lastActivityNotifyAt?: number;
   wasAwaitingApproval?: boolean;
   lastObservedModel?: string;
   toolCallCount: number;
@@ -108,7 +108,6 @@ interface ActiveChildRun {
 }
 
 const PROGRESS_THROTTLE_MS = 1_200;
-const ACTIVITY_NOTIFY_THROTTLE_MS = 3_000;
 const CANCEL_ABORT_WAIT_MS = 2_000;
 const RELEASE_WAIT_MS = 5_000;
 
@@ -673,14 +672,13 @@ export class ChildRunner {
         return;
       }
       if (event.type === 'session.status') {
+        const prevChildStatus = run.lastChildStatus;
+        run.lastChildStatus = event.status;
         if (event.status === 'error' && event.detail) {
           if (!run.lastError) run.lastError = event.detail;
           return;
         }
         if (event.status === 'running') {
-          const now = Date.now();
-          this.store.touchActivity(run.taskId, now);
-          run.lastActivityNotifyAt = now;
           const curTask = this.store.get(run.taskId);
           if (curTask && !isXAgentTerminalStatus(curTask.status)) {
             this.sessions.injectHostEvent(
@@ -688,7 +686,11 @@ export class ChildRunner {
               buildHostBackgroundEvent(curTask, { lastEvent: 'running' }),
             );
           }
-          this.hooks.onTaskChanged(run.taskId);
+          // 仅在状态真正转入 running 时刷新活跃戳；引擎回合内重复广播 running 不得推进排序时间（契约 24）。
+          if (prevChildStatus !== 'running') {
+            this.store.touchActivity(run.taskId, Date.now());
+            this.hooks.onTaskChanged(run.taskId);
+          }
           return;
         }
         return;
@@ -697,7 +699,12 @@ export class ChildRunner {
         const modelId = typeof event.patch?.modelId === 'string' ? event.patch.modelId.trim() : '';
         if (modelId && modelId !== 'default' && modelId !== run.lastObservedModel) {
           run.lastObservedModel = modelId;
-          const updatedTask = this.store.update(run.taskId, { resolvedModel: modelId }) ?? this.store.get(run.taskId);
+          const curTask = this.store.get(run.taskId);
+          const updatedTask =
+            this.store.update(run.taskId, {
+              resolvedModel: modelId,
+              ...(curTask ? { updatedAt: curTask.updatedAt } : {}),
+            }) ?? curTask;
           if (updatedTask && !isXAgentTerminalStatus(updatedTask.status)) {
             this.sessions.injectHostEvent(
               run.parentSessionId,
@@ -760,13 +767,8 @@ export class ChildRunner {
     run.lastProgressPushAt = now;
     const cur = this.store.get(run.taskId);
     if (!cur || isXAgentTerminalStatus(cur.status)) return;
-    this.store.touchActivity(run.taskId, now);
-    const task = this.store.get(run.taskId) ?? cur;
-    this.sessions.injectHostEvent(run.parentSessionId, buildHostBackgroundEvent(task, { lastEvent: label }));
-    if (now - (run.lastActivityNotifyAt ?? 0) >= ACTIVITY_NOTIFY_THROTTLE_MS) {
-      run.lastActivityNotifyAt = now;
-      this.hooks.onTaskChanged(run.taskId);
-    }
+    // 流式增量仅刷新后台 rail 状态行；严禁在此推进 task.updatedAt / activeAt，避免多进行中 XAgent 对话在排序中竞相超车（契约 24/682）。
+    this.sessions.injectHostEvent(run.parentSessionId, buildHostBackgroundEvent(cur, { lastEvent: label }));
   }
 
   private async handleTimeout(run: ActiveChildRun, timeoutMin: number): Promise<void> {
@@ -1262,6 +1264,7 @@ export class ChildRunner {
       genMs: snapshot.genMs,
       rateMs: snapshot.rateMs,
       rateOutput: snapshot.rateOutput,
+      updatedAt: task.updatedAt,
     }));
   }
 
@@ -1287,7 +1290,11 @@ export class ChildRunner {
       }
       if (!run.released) {
         run.released = true;
-        this.store.update(run.taskId, { releasedAt: Date.now() });
+        const curTask = this.store.get(run.taskId);
+        this.store.update(run.taskId, {
+          releasedAt: Date.now(),
+          ...(curTask ? { updatedAt: curTask.updatedAt } : {}),
+        });
         this.store.flushNow();
         xlog('info', 'child.released', {
           taskId: run.taskId,
@@ -1360,6 +1367,7 @@ export class ChildRunner {
           : undefined;
         const costUsd = sumMetric(run.costBaseline, snapshotCost);
         const transcript = this.readChildTranscript(run, run.childSessionId, { fallbackToStreamOnMask: true });
+        const curTask = this.store.get(run.taskId);
         this.store.update(run.taskId, compactDefined({
           usage,
           costUsd,
@@ -1368,6 +1376,7 @@ export class ChildRunner {
           rateOutput: snap?.rateOutput,
           resolvedModel: fallbackModel || undefined,
           recoverySnapshot: transcript || undefined,
+          updatedAt: curTask?.updatedAt,
         }));
       }
       xlog('info', 'child.retained', {

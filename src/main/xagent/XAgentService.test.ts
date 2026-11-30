@@ -1197,7 +1197,7 @@ describe('XAgentService', () => {
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
   });
 
-  it('refreshes task updatedAt during child streaming/follow-up/running status and retains parent signal after runtime release', async () => {
+  it('keeps task updatedAt and parentSignal.activeAt stable during child streaming/duplicate running status, refreshes on discrete transitions, and retains signal after release', async () => {
     const parent = harness.addParent('p-1', 'claude');
     const initParentUpdatedAt = parent.updatedAt;
 
@@ -1207,27 +1207,39 @@ describe('XAgentService', () => {
     const childId = store.get(taskId)!.childSessionId!;
     const t0 = store.get(taskId)!.updatedAt;
 
-    // 1. 子会话流式进度超过节流窗后刷新 task.updatedAt 与 parentSignal
+    // 1. 子会话流式进度（即使跨过节流窗）不再刷新 task.updatedAt 与 parentSignal.activeAt，避免多进行中对话排序互超
     await vi.advanceTimersByTimeAsync(4_000);
+    harness.emit(childId, { type: 'thinking.delta', turnId: 1, text: 'reasoning...' });
     harness.emit(childId, { type: 'text.delta', turnId: 1, text: 'analyzing...' });
-    const t1 = store.get(taskId)!.updatedAt;
-    expect(t1).toBeGreaterThan(t0);
-    expect(service.listParentSignals()['p-1']).toEqual({ activeAt: t1, active: true });
-    expect(service.getDerivedFamilyNodes().find((n) => n.parentId === 'p-1')?.updatedAt).toBe(t1);
+    harness.emit(childId, {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tc-stream-1',
+      toolName: 'Read',
+      title: 'Read file',
+      status: 'completed',
+    });
+    expect(store.get(taskId)!.updatedAt).toBe(t0);
+    expect(service.listParentSignals()['p-1']).toEqual({ activeAt: t0, active: true });
+    expect(service.getDerivedFamilyNodes().find((n) => n.parentId === 'p-1')?.updatedAt).toBe(t0);
 
-    // 2. agent_send 跟进指令刷新活跃时间
+    // 2. agent_send 跟进指令属真实交互边界，刷新活跃时间
     await vi.advanceTimersByTimeAsync(4_000);
     const sent = await service.handleToolCall('p-1', 'agent_send', { task_id: taskId, message: 'next step' });
     expect(sent.isError).toBeFalsy();
     const t2 = store.get(taskId)!.updatedAt;
-    expect(t2).toBeGreaterThan(t1);
+    expect(t2).toBeGreaterThan(t0);
     expect(service.getParentSignal('p-1')).toEqual({ activeAt: t2, active: true });
 
-    // 3. 子会话进入 running 状态（如新一轮运行）再次刷新
+    // 3. 子会话首次进入 running 状态刷新一次；已处于 running 时重复收到 running 不再推进活跃时间
     await vi.advanceTimersByTimeAsync(4_000);
     harness.emit(childId, { type: 'session.status', status: 'running' });
     const t3 = store.get(taskId)!.updatedAt;
     expect(t3).toBeGreaterThan(t2);
+    await vi.advanceTimersByTimeAsync(4_000);
+    harness.emit(childId, { type: 'session.status', status: 'running' });
+    expect(store.get(taskId)!.updatedAt).toBe(t3);
+    expect(service.getParentSignal('p-1')).toEqual({ activeAt: t3, active: true });
 
     // 4. 终态关闭运行时并保留派生会话后，仍保留宿主冒泡时间戳且 active 转为 false，宿主 meta.updatedAt 不被篡改
     harness.completeChildTurn(childId, 'all done');
@@ -1238,11 +1250,42 @@ describe('XAgentService', () => {
     expect(sigAfterRelease).toBeDefined();
     expect(sigAfterRelease!.active).toBe(false);
     expect(sigAfterRelease!.activeAt).toBeGreaterThanOrEqual(t3);
+    expect(sigAfterRelease!.activeAt).toBe(store.get(taskId)!.updatedAt);
     expect(service.getDerivedFamilyNodes().find((n) => n.parentId === 'p-1')?.updatedAt).toBe(sigAfterRelease!.activeAt);
     expect(parent.updatedAt).toBe(initParentUpdatedAt);
 
     const audit = analyzeXAgentLogs(capturedLogs, { nowMs: Date.now() });
     expect(audit.ok, JSON.stringify(audit.violations)).toBe(true);
+  });
+
+  it('keeps concurrent XAgent parent signals deterministic without racing on streaming progress or duplicate running frames', async () => {
+    harness.addParent('p-older', 'claude');
+    const olderSpawn = parseResult(await service.handleToolCall('p-older', 'agent_spawn', { engine: 'codex', prompt: 'older task' }));
+    const olderTaskId = olderSpawn.taskId as string;
+    const olderChildId = store.get(olderTaskId)!.childSessionId!;
+    harness.emit(olderChildId, { type: 'session.status', status: 'running' });
+
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    harness.addParent('p-newer', 'claude');
+    const newerSpawn = parseResult(await service.handleToolCall('p-newer', 'agent_spawn', { engine: 'kimi', prompt: 'newer task' }));
+    const newerTaskId = newerSpawn.taskId as string;
+    const newerChildId = store.get(newerTaskId)!.childSessionId!;
+    harness.emit(newerChildId, { type: 'session.status', status: 'running' });
+
+    const baselineSignals = service.listParentSignals();
+    expect(baselineSignals['p-newer']!.activeAt).toBeGreaterThan(baselineSignals['p-older']!.activeAt);
+
+    // 较旧子代理此后持续流式输出并重复上报 running，不得反超较新任务
+    for (let i = 0; i < 4; i += 1) {
+      await vi.advanceTimersByTimeAsync(3_500);
+      harness.emit(olderChildId, { type: 'text.delta', turnId: 1, text: `chunk-${i}` });
+      harness.emit(olderChildId, { type: 'session.status', status: 'running' });
+    }
+    const afterStreamingSignals = service.listParentSignals();
+    expect(afterStreamingSignals['p-older']!.activeAt).toBe(baselineSignals['p-older']!.activeAt);
+    expect(afterStreamingSignals['p-newer']!.activeAt).toBe(baselineSignals['p-newer']!.activeAt);
+    expect(afterStreamingSignals['p-newer']!.activeAt).toBeGreaterThan(afterStreamingSignals['p-older']!.activeAt);
   });
 
   it('clears stale child lastError on turn.started across Antigravity slot retry', async () => {

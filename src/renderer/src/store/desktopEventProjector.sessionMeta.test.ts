@@ -165,4 +165,63 @@ describe('desktopEventProjector F5 · session.meta 同步与 undefined 清零', 
     expect(h.getState().ui.s1?.models.available).toEqual([]);
     expect(h.getState().ui.s1?.thinking).toBeUndefined();
   });
+
+  it('仅在非 running 跳变为 running 时调用 bumpSessionUpdatedAt，回合内重复 running 不得反复推进排序', () => {
+    const bumpCalls: string[] = [];
+    const customHost = createHarness();
+    let seq = 1;
+    // 用自定义 bumpSessionUpdatedAt 观测真实调用次数与 updatedAt 推进语义
+    let state: ChatState = {
+      ...customHost.getState(),
+      sessions: [makeMeta({ status: 'idle', updatedAt: 1000 })],
+    } as ChatState;
+    const set = (updater: Partial<ChatState> | ((s: ChatState) => Partial<ChatState>)) => {
+      const patch = typeof updater === 'function' ? updater(state) : updater;
+      state = { ...state, ...patch };
+    };
+    const get = () => state;
+    const host: DesktopProjectorHost = {
+      mutateUi: () => {},
+      removePendingMessage: vi.fn(),
+      clearCancelling: vi.fn(),
+      isBusyStatus: (st) => st === 'running' || st === 'awaiting' || st === 'starting',
+      sessionTurnBusy: (g, sid) => g().sessions.find((m) => m.id === sid)?.status === 'running',
+      stampTurnStart: vi.fn(),
+      bumpSessionUpdatedAt: (sessions, sid) => {
+        bumpCalls.push(sid);
+        return sessions.map((m) => (m.id === sid ? { ...m, updatedAt: m.updatedAt + 100 } : m));
+      },
+      clearActivity: vi.fn(),
+      noteActivity: vi.fn(),
+      touchHistory: vi.fn(),
+      persistDismissMap: vi.fn(),
+      towerDismissKey: 'dismiss-key',
+      activityTerminalSessions: new Set(),
+      activityLatestTurn: new Map(),
+      turnErrorRetryInFlight: () => false,
+    };
+    const sendStatus = (status: SessionMeta['status']) =>
+      applyDesktopEnvelope(set as never, get, host, {
+        sessionId: 's1',
+        seq: seq++,
+        ts: Date.now(),
+        producerEpoch: 1,
+        event: { type: 'session.status', status },
+      });
+
+    sendStatus('running');
+    expect(bumpCalls).toEqual(['s1']);
+    expect(get().sessions[0]?.updatedAt).toBe(1100);
+
+    // 重复 running 不得再次调用 bumpSessionUpdatedAt
+    sendStatus('running');
+    expect(bumpCalls).toEqual(['s1']);
+    expect(get().sessions[0]?.updatedAt).toBe(1100);
+
+    // awaiting -> running 正常刷新一次
+    sendStatus('awaiting');
+    sendStatus('running');
+    expect(bumpCalls).toEqual(['s1', 's1']);
+    expect(get().sessions[0]?.updatedAt).toBe(1200);
+  });
 });

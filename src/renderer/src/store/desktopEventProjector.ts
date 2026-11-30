@@ -724,8 +724,14 @@ function processDesktopEnvelope(
     case 'session.status': {
       const wasTurnBusy = host.sessionTurnBusy(get, sessionId);
       set((s) => {
+        const prevStatus = s.sessions.find((m) => m.id === sessionId)?.status;
         const base = s.sessions.map((m) => (m.id === sessionId ? { ...m, status: event.status } : m));
-        return { sessions: event.status === 'running' ? host.bumpSessionUpdatedAt(base, sessionId) : base };
+        return {
+          sessions:
+            event.status === 'running' && prevStatus !== 'running'
+              ? host.bumpSessionUpdatedAt(base, sessionId)
+              : base,
+        };
       });
       if (!wasTurnBusy && host.isBusyStatus(event.status)) {
         host.mutateUi(set, sessionId, (ui) => ({ ...ui, turnStartedAt: Date.now() }));

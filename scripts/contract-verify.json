@@ -3907,6 +3907,19 @@
         "src/renderer/src/popup/main.ts",
         "src/renderer/popup.html"
       ]
+    },
+    "733": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/xagent/XAgentService.test.ts",
+        "src/main/engine/SessionManager.turnClock.test.ts",
+        "src/renderer/src/store/desktopEventProjector.sessionMeta.test.ts"
+      ],
+      "owner": [
+        "src/main/xagent/ChildRunner.ts",
+        "src/main/engine/session/sessionEventHandlers.ts",
+        "src/renderer/src/store/desktopEventProjector.ts"
+      ]
     }
   }
 }

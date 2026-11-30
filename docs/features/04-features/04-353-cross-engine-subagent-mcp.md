@@ -93,7 +93,7 @@
   - **Claude / OpenCode / DSH**：`claudeWire` / `workflowTranscript` / `opencodeFrames` / `dshWireDecoder` / `dshTranscript` 引入 `isBuiltinMcpTool` 白名单短路，防止内置工具名（如 find、screenshot）落入子串规则被错分类。
 - **宿主后台任务（`owner: 'host'`）**：`projections.toHostBackgroundTask` 把子任务投影成父会话的后台任务视图（标题 = 引擎短名 + 角色 + 模型），经 `injectHostEvent` 注入父会话 rail；`BackgroundTaskView.owner` 新增该字段，**引擎进程重启/断连的 `reset` / `markLost` 不得抹掉宿主任务**（它们不归引擎管）。
 - **rail 行（`BackgroundRail.tsx`）**：宿主任务可展开看进度/耗时/令牌/费用，**只报态势、不提供单条中止**（原 `xagent:cancel` 尾部按钮已于 2026-11-23 移除，见 [04-326](04-326-cross-engine-background-task-rail-and-monitor.md) §十六）；`ask` 模式待回传时行条即便没有在跑任务也**仍可见**（不挡输入），行内直接给「回传结果 (n)」按钮。
-- **排序冒泡（`XAgentParentSignal`）**：`listParentSignals` / `getDerivedFamilyNodes` 由账本派生 `activeAt`（活跃时刻）与 `active`（是否仍有在途任务），以虚拟家族节点 `__xagent__<parentId>` 参与 `derivedFamilyTimestamps` —— 宿主会话因此按「子代理刚有进展」浮到最近更新前列，但**绝不改写宿主自身 `meta.updatedAt`**；子会话被释放删除后，账本仍保留到终态 14 天，排序位次不回落。
+- **排序冒泡（`XAgentParentSignal`）**：`listParentSignals` / `getDerivedFamilyNodes` 由账本派生 `activeAt`（活跃时刻）与 `active`（是否仍有在途任务），以虚拟家族节点 `__xagent__<parentId>` 参与 `derivedFamilyTimestamps` —— 宿主会话因此按「子代理进入新一段真实活动」浮到最近更新前列，但**绝不改写宿主自身 `meta.updatedAt`**；**流式增量与回合内重复 `running` 不推进 `activeAt`**（只认派单 / `agent_send` / 非 running→running / 收尾等离散边界，见 §21 与契约 733）；子会话被释放删除后，账本仍保留到终态 14 天，排序位次不回落。
 - **用量与费用**：`getDerivedUsageSnapshots` 把子任务 tokens / `costUsd` 归集到父会话用量视图（`estimateCostUsd` 走既有计价表）。
 
 ---
@@ -544,6 +544,33 @@
 
 ---
 
+## 21. 2026-11-30 收口：进行中排序位次稳定（契约 733）
+
+用户附手机首页截图问「这个『进行中优先』排序，就三个进行中的对话，怎么位置还切来切去的呢，跟赛跑似的」。
+
+**判据：功能设计遗漏 + 双端收口（非纯代码 bug）** —— ① XAgent 账本的 `activeAt` 只按「子代理一有进展就上浮」规划：`ChildRunner.pushProgress` 在子代 `text.delta` / `thinking.delta` / `tool.upsert` 每次跨过 1.2s 节流窗时 `touchActivity` 覆写 `task.updatedAt`，并每 3s `onTaskChanged` —— 单个子代理冒泡成立，但多个进行中对话并行时排序键每 1–3s 换人。② 宿主 `applySessionStatusEvent` 与桌面投影 `session.status` 分支对回合内重复广播的 `running` 无条件刷 `meta.updatedAt` / 调 `bumpSessionUpdatedAt`，与契约 24 的「只表达真实离散活动」不符。③ 账本元信息补写（`resolvedModel`）、终态用量回填、`releasedAt` 释放与关停保留也各自推进了时间。
+
+### 21.1 改法：排序键只认离散边界
+
+- `ChildRunner.pushProgress` 只 `injectHostEvent(buildHostBackgroundEvent(cur, { lastEvent: label }))` 刷后台 rail 状态行，不再 `touchActivity`、不再按 3s 发 `onTaskChanged`（删 `ACTIVITY_NOTIFY_THROTTLE_MS` / `lastActivityNotifyAt`）。
+- 子会话 `session.status` 记 `lastChildStatus`，仅「非 running → running」跳变才 `touchActivity` + `onTaskChanged`；`agent_send`、终态收尾等既有离散边界不变。
+- `session.meta` 的模型漂移、`refreshTerminalUsageAfterClose`、`releaseRun` 的 `releasedAt`、`dispose` 关停保留写回时透传既有 `updatedAt`。
+- 主进程 `applySessionStatusEvent`：`running` 且 `prevStatus !== 'running'` 才刷 `meta.updatedAt`；渲染层 `desktopEventProjector` 同判据才调 `bumpSessionUpdatedAt`。
+
+### 21.2 关键文件
+
+- 主进程：`src/main/xagent/ChildRunner.ts`、`src/main/engine/session/sessionEventHandlers.ts`
+- 渲染层：`src/renderer/src/store/desktopEventProjector.ts`
+- 回归：`src/main/xagent/XAgentService.test.ts`、`src/main/engine/SessionManager.turnClock.test.ts`、`src/renderer/src/store/desktopEventProjector.sessionMeta.test.ts`
+
+### 21.3 验证与待实测
+
+- 定向 `npx vitest run` **8 文件 / 156 例全绿**（另含 `chatStore.sessionUpdatedAt` / `sidebarModel` / `sessionTree` / `HomePage.raceSort` / `xagentRemoteActions`）；`XAgentService` 新增并发双父会话用例：较旧子代持续流式 + 重复 `running` 不得反超较新任务；`SessionManager.turnClock` 与 `desktopEventProjector.sessionMeta` 各补「重复 `running` 不推进 / `awaiting → running` 刷新一次」。
+- 末笔 `npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0，`npm run lint` 零新增违规（121 / 基线 131）；`scope:check` 越界清单 293 项全部属同工作树他会话在途改动（本任务 12 个文件均在声明面内，未回退他人改动）。按契约 417 **未跑全量**。
+- **待用户实测**：桌面与手机同时保持 3 个进行中对话（其中 2 个在跑 XAgent 子代）→ 数十秒内位次按真实离散活动时间稳定、不再每 1–3 秒互换；后台任务行条文字仍随子代输出刷新；新追问 / 审批放行 / 回合收尾时位次正常更新。
+
+---
+
 ## 相关
 
 - §4.156 跨引擎子代理/后台派发回执正名与后台活跃生命周期契约（任务卡语义、后台活跃态）
@@ -555,6 +582,7 @@
 - `docs/agents/engine.md` 契约 641（结论回传零截断与 `agent_wait` 投递结算）
 - `docs/agents/session.md` 契约 714（活跃度观测 / 取消正文抢救 / 取消投递结算）
 - `docs/agents/session.md` 契约 723（用户回合派发点同源复位与自动回传配额）
+- `docs/agents/session.md` 契约 733（排序时间戳只许在离散活动边界推进）
 - `docs/agents/ui.md` 契约 697（用户提问气泡下标记行单行不折行）
 
 > [← 返回总览](../index.md)

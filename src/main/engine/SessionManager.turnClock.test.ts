@@ -203,4 +203,29 @@ describe('SessionManager 本轮计时（手机端胶囊时长基准）', () => {
     await sm.delete('s1');
     expect(sm.turnElapsedFor('s1')).toBeUndefined();
   });
+
+  it('仅非 running → running 跳变刷新 meta.updatedAt，回合内重复 running 不得抢占排序', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', { status: 'idle', updatedAt: 100 });
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(10_000);
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
+      const meta = sessionManagerSeam(sm).sessions.get('s1')!.meta;
+      expect(meta.updatedAt).toBe(10_000);
+
+      // 回合内重复广播 running 不得推进 updatedAt
+      vi.setSystemTime(25_000);
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
+      expect(meta.updatedAt).toBe(10_000);
+
+      // 经 awaiting 恢复到 running 属于真实状态跳变，可刷新一次
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('awaiting'));
+      vi.setSystemTime(30_000);
+      sessionManagerSeam(sm).onEngineEvent('s1', statusEvent('running'));
+      expect(meta.updatedAt).toBe(30_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
