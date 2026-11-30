@@ -20,6 +20,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { engineSupportsAskUserFreeText } from '@shared/engineCapabilities';
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { useToastStore } from '../store/toastStore';
 import PermissionSheet from './PermissionSheet';
 
 function askMsg(): Extract<UnifiedMessage, { kind: 'ask_user' }> {
@@ -259,5 +260,82 @@ describe('提问卡自定义回答：原值提交（不裁首尾空白 / 保留�
       root.unmount();
     });
     host.remove();
+  });
+
+  it('★ 非原生自由文本引擎降级入队：enqueueTo 返回 false 或抛错时不答复卡片、不清空输入并显式告警；answer 失败时回滚已入队项', async () => {
+    const origEnqueue = useChatStore.getState().enqueueTo;
+    const origRemove = useChatStore.getState().removeQueued;
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      // 1) enqueueTo 返回 false → 不调用 sessionAnswerPermission、不标 answeredOptionId、保留草稿、弹 warn Toast
+      const sessionId = seed('newbie' as unknown as EngineId, { ...askMsg(), requestId: 'req-fb-false', allowFreeText: true });
+      const answerSpy = vi.fn(async () => undefined);
+      const enqueueFalse = vi.fn(async () => false);
+      const removeSpy = vi.fn();
+      vi.stubGlobal('cyberslots', { sessionAnswerPermission: answerSpy });
+      useToastStore.setState({ active: null });
+      useChatStore.setState({ enqueueTo: enqueueFalse as never, removeQueued: removeSpy as never });
+
+      await act(async () => {
+        root.render(<PermissionSheet sessionId={sessionId} />);
+      });
+      const input = host.querySelector<HTMLInputElement>('input')!;
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      await act(async () => {
+        setter.call(input, 'preserve-on-false');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      });
+
+      expect(enqueueFalse).toHaveBeenCalledTimes(1);
+      expect(answerSpy).not.toHaveBeenCalled();
+      expect(host.querySelector<HTMLInputElement>('input')?.value).toBe('preserve-on-false');
+      expect(useToastStore.getState().active?.kind).toBe('warn');
+
+      // 2) enqueueTo 抛错 → 同样保留输入且不调用 sessionAnswerPermission
+      useToastStore.setState({ active: null });
+      const enqueueReject = vi.fn(async () => {
+        throw new Error('outbox rejected');
+      });
+      useChatStore.setState({ enqueueTo: enqueueReject as never });
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      });
+      expect(enqueueReject).toHaveBeenCalledTimes(1);
+      expect(answerSpy).not.toHaveBeenCalled();
+      expect(host.querySelector<HTMLInputElement>('input')?.value).toBe('preserve-on-false');
+      expect(useToastStore.getState().active?.kind).toBe('warn');
+
+      // 3) enqueueTo 成功但 sessionAnswerPermission 抛错 → 回滚 removeQueued、保留输入
+      useToastStore.setState({ active: null });
+      const enqueueOk = vi.fn(async () => true);
+      const answerFail = vi.fn(async () => {
+        throw new Error('answer ipc failed');
+      });
+      vi.stubGlobal('cyberslots', { sessionAnswerPermission: answerFail });
+      useChatStore.setState({ enqueueTo: enqueueOk as never, removeQueued: removeSpy as never });
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      });
+      expect(enqueueOk).toHaveBeenCalledTimes(1);
+      expect(answerFail).toHaveBeenCalledTimes(1);
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+      expect(host.querySelector<HTMLInputElement>('input')?.value).toBe('preserve-on-false');
+      expect(useToastStore.getState().active?.kind).toBe('warn');
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      host.remove();
+      useChatStore.setState({ enqueueTo: origEnqueue, removeQueued: origRemove });
+      useToastStore.setState({ active: null });
+    }
   });
 });

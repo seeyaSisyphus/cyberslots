@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { projectBackgroundActivity } from '@shared/backgroundTask';
 import type { OutboxMutationResult, QueueSteerOutcome } from '@shared/ipc';
 import { serializeSelections } from '@shared/selectionChips';
-import type { ChatSelection, PromptDeliveryResult, QueuedMessage, SessionStatus } from '@shared/types';
+import { promptOriginForQueuedMessage, type ChatSelection, type PromptDeliveryResult, type QueuedMessage, type SessionStatus, type WebDebugCard } from '@shared/types';
 import { shouldHoldAutoDispatchOnTurnEnd, type SteerPolicy } from '@shared/steerPolicy';
 import { isXAgentDispatchUnavailableError, XAGENT_DISPATCH_UNAVAILABLE, XAgentDispatchUnavailableError, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 
@@ -61,6 +61,7 @@ export interface QueueCoordinatorHost {
     origin?: PromptOrigin,
     userMsgExtras?: {
       selections?: ChatSelection[];
+      webDebugCard?: WebDebugCard;
       displayText?: string;
       xagentDispatch?: XAgentDispatchSpec;
     },
@@ -69,6 +70,7 @@ export interface QueueCoordinatorHost {
     commandId?: string,
     onAccepted?: () => void,
   ): Promise<PromptDeliveryResult>;
+  setModel?(sessionId: string, modelId: string): Promise<void>;
   steer(
     sessionId: string,
     text: string,
@@ -78,6 +80,7 @@ export interface QueueCoordinatorHost {
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
     commandId?: string,
+    webDebugCard?: WebDebugCard,
   ): Promise<boolean>;
   cancelSteer(sessionId: string, messageId: string): Promise<SteerCancelResult>;
   setGoal(
@@ -112,6 +115,10 @@ const ENGINE_CANCEL_HOLD_MS = 4_000;
  */
 export class SessionQueueCoordinator {
   private readonly userStopLatch = new Set<string>();
+  private readonly errorHoldLatch = new Set<string>();
+  /** 一次性用户恢复意图：忙态（starting/dispatching/undoing/cancelling 等）到达的 resumeHeldQueue
+   *  不丢弃，留待会话真正空闲并按 FIFO 派发旧队首前消费并同步解除停止/错误闩锁。 */
+  private readonly pendingResumeHeldQueue = new Set<string>();
   private readonly queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly queueDispatchArmed = new Set<string>();
   private readonly inFlightPreAccept = new Map<string, { itemId: string; commandId?: string }>();
@@ -134,12 +141,13 @@ export class SessionQueueCoordinator {
     }
     const candidateCommandId = input.commandId?.trim() || randomUUID();
     const res = this.host.outbox.enqueue({ ...input, commandId: candidateCommandId });
+    const queuedOrigin = promptOriginForQueuedMessage(res.item);
     const commandId = res.deduplicated
       ? res.item.commandId ?? candidateCommandId
       : this.host.commandCausality.registerQueued(
           res.item.commandId ?? candidateCommandId,
           input.sessionId,
-          input.source === 'cron' ? 'cron' : input.source === 'auto' ? 'auto' : 'queue',
+          queuedOrigin === 'user' ? 'queue' : queuedOrigin,
         );
     log.info('session', 'outbox queued item', {
       sessionId: input.sessionId,
@@ -150,7 +158,11 @@ export class SessionQueueCoordinator {
       queueLength: res.items.length,
     });
     if (!res.deduplicated) {
-      this.tryDispatchNext(input.sessionId, { noRetry: true });
+      const wantsResume = input.resumeHeldQueue === true && queuedOrigin === 'user';
+      if (wantsResume) {
+        this.pendingResumeHeldQueue.add(input.sessionId);
+      }
+      this.tryDispatchNext(input.sessionId, { noRetry: !wantsResume });
     }
     return {
       sessionId: input.sessionId,
@@ -160,7 +172,13 @@ export class SessionQueueCoordinator {
     };
   }
 
-  enqueueCron(sessionId: string, text: string, attachments: string[] | undefined, taskName: string): string {
+  enqueueCron(
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    taskName: string,
+    opts?: { modelId?: string; effort?: string; manual?: boolean },
+  ): string {
     const id = this.host.newId();
     const commandId = this.host.newId();
     const res = this.enqueue({
@@ -169,7 +187,10 @@ export class SessionQueueCoordinator {
       text,
       attachments,
       source: 'cron',
+      unattendedAuto: opts?.manual !== true,
       cronTaskName: taskName,
+      ...(opts?.modelId ? { modelId: opts.modelId } : {}),
+      ...(opts?.effort ? { effort: opts.effort } : {}),
       commandId,
     });
     return res.commandId ?? commandId;
@@ -320,17 +341,21 @@ export class SessionQueueCoordinator {
           const goalExtras = item.selections?.length ? { selections: item.selections, displayText: item.text } : undefined;
           await this.host.setGoal(sessionId, engineGoal, item.attachments, item.id, item.commandId, undefined, goalExtras);
         } else {
-          const origin: PromptOrigin = item.source === 'cron' || item.source === 'auto' ? 'auto' : 'user';
+          const origin: PromptOrigin = promptOriginForQueuedMessage(item);
           const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
+          if (item.modelId && this.host.setModel && s.meta.modelId !== item.modelId) {
+            await this.host.setModel(sessionId, item.modelId);
+          }
           const delivery = await this.host.prompt(
             sessionId,
             engineText,
             item.attachments,
-            undefined,
+            item.effort,
             item.id,
             origin,
             {
               ...(item.selections?.length ? { selections: item.selections } : {}),
+              ...(item.webDebugCard ? { webDebugCard: item.webDebugCard } : {}),
               ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
               displayText: item.text,
             },
@@ -380,8 +405,19 @@ export class SessionQueueCoordinator {
 
     let ok = false;
     try {
+      // Busy steer injects into the active turn and cannot rewrite turn model/effort; those apply only on idle/dequeue dispatch.
       const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
-      ok = await this.host.steer(sessionId, engineText, item.attachments, item.id, item.text, item.selections, item.xagentDispatch, item.commandId);
+      ok = await this.host.steer(
+        sessionId,
+        engineText,
+        item.attachments,
+        item.id,
+        item.text,
+        item.selections,
+        item.xagentDispatch,
+        item.commandId,
+        item.webDebugCard,
+      );
     } catch (err) {
       if (isXAgentDispatchUnavailableError(err)) {
         if (item.commandId) this.host.commandCausality.detachSteeredCommand(item.commandId);
@@ -398,12 +434,12 @@ export class SessionQueueCoordinator {
     }
 
     if (ok) {
-      if (item.source !== 'cron' && item.source !== 'auto') {
-        this.host.onUserSteerAccepted?.(sessionId);
-      }
       const current = this.host.outbox.get(sessionId).find((m) => m.id === itemId);
       let items: QueuedMessage[];
       if (current?.steering) {
+        if (item.source !== 'cron' && item.source !== 'auto') {
+          this.host.onUserSteerAccepted?.(sessionId);
+        }
         items = this.host.outbox.setSteering(sessionId, itemId, true, true).items;
       } else {
         items = this.host.outbox.get(sessionId);
@@ -416,11 +452,20 @@ export class SessionQueueCoordinator {
       };
     }
 
-    // Steer rejected/unsupported: revert steer flag, detach steered causality, promote item to queue head.
+    // Steer rejected/unsupported: revert steer flag, detach steered causality.
+    // If rejected while stopped/cancelling, keep original position instead of jumping to head.
     if (item.commandId) {
       this.host.commandCausality.detachSteeredCommand(item.commandId);
     }
-    this.host.outbox.setSteering(sessionId, itemId, false);
+    const updated = this.host.outbox.setSteering(sessionId, itemId, false);
+    if (this.userStopLatch.has(sessionId) || this.host.isCancelling?.(sessionId) === true) {
+      return {
+        sessionId,
+        items: updated.items,
+        outcome: 'rejected',
+        commandId: item.commandId,
+      };
+    }
     const moveRes = this.host.outbox.move(sessionId, itemId, 0);
     return {
       sessionId,
@@ -438,6 +483,9 @@ export class SessionQueueCoordinator {
     }
     if (res.outcome === 'rejected' && !res.fallbackToQueue) {
       if (res.error === XAGENT_DISPATCH_UNAVAILABLE) throw new XAgentDispatchUnavailableError('session_capability');
+      if (!res.error && (this.userStopLatch.has(sessionId) || this.host.isCancelling?.(sessionId) === true)) {
+        return false;
+      }
       throw new Error(res.error ?? 'steer rejected');
     }
     return true;
@@ -491,15 +539,38 @@ export class SessionQueueCoordinator {
 
   onUserPromptDispatched(sessionId: string): void {
     this.userStopLatch.delete(sessionId);
+    this.errorHoldLatch.delete(sessionId);
+    this.pendingResumeHeldQueue.delete(sessionId);
   }
 
   onUserCancel(sessionId: string): void {
     this.userStopLatch.add(sessionId);
+    this.errorHoldLatch.delete(sessionId);
+    this.pendingResumeHeldQueue.delete(sessionId);
     this.clearDispatchTimer(sessionId);
   }
 
-  onTurnStarted(sessionId: string): void {
-    this.userStopLatch.delete(sessionId);
+  /**
+   * 引擎侧 `turn.started` 默认不得解除 `userStopLatch`（否则撤回失败并自起新回合的
+   * 引擎会偷偷解开停止闩锁并放跑其余排队项）；仅宿主明确受理用户新输入意图
+   * （`userInitiated: true` 或 `onUserPromptDispatched`）才允许解锁。
+   */
+  onTurnStarted(sessionId: string, opts?: { userInitiated?: boolean }): void {
+    if (opts?.userInitiated === true) {
+      this.userStopLatch.delete(sessionId);
+      this.errorHoldLatch.delete(sessionId);
+      this.pendingResumeHeldQueue.delete(sessionId);
+    }
+  }
+
+  onAdapterEpochBumped(sessionId: string, cancelledSteerCount = 0): void {
+    this.clearEngineCancelledHoldTimer(sessionId);
+    this.engineCancelledSteers.delete(sessionId);
+    if (cancelledSteerCount > 0) {
+      this.userStopLatch.add(sessionId);
+      this.pendingResumeHeldQueue.delete(sessionId);
+      this.clearDispatchTimer(sessionId);
+    }
   }
 
   private readonly dispatchEpoch = new Map<string, number>();
@@ -513,11 +584,26 @@ export class SessionQueueCoordinator {
       opts.stopReason === 'cancelled' ||
       opts.stopReason === 'interrupted';
     if (userStopped) {
+      // 若本次取消由更早的 onUserCancel 触发，且用户在取消收尾期间又主动提交了 resumeHeldQueue，
+      // 保留该恢复意图并在本次取消落定后按 FIFO 推进；若是新发生的停止，则清除一切待恢复意图并扣留队列。
+      const keepPendingResume = this.userStopLatch.has(sessionId) && this.pendingResumeHeldQueue.has(sessionId);
       this.userStopLatch.add(sessionId);
+      this.errorHoldLatch.delete(sessionId);
+      if (!keepPendingResume) {
+        this.pendingResumeHeldQueue.delete(sessionId);
+        this.clearDispatchTimer(sessionId);
+        return;
+      }
+      this.tryDispatchNext(sessionId);
+      return;
+    }
+    if (opts.stopReason === 'error' || opts.retrying) {
+      this.errorHoldLatch.add(sessionId);
+      this.pendingResumeHeldQueue.delete(sessionId);
       this.clearDispatchTimer(sessionId);
       return;
     }
-    if (opts.stopReason === 'error' || opts.retrying) return;
+    this.errorHoldLatch.delete(sessionId);
     if (this.hasEngineCancelledHold(sessionId)) return;
     if (opts.stopReason === 'background') {
       if (!opts.backgroundKind || opts.backgroundPending === true) return;
@@ -622,6 +708,7 @@ export class SessionQueueCoordinator {
         this.scheduleEngineCancelledHoldTimer(sessionId);
         return;
       }
+      if (!this.pendingResumeHeldQueue.has(sessionId) && (this.errorHoldLatch.has(sessionId) || this.userStopLatch.has(sessionId))) return;
       this.tryDispatchNext(sessionId);
     }, Math.max(0, maxExpiresAt - now));
     timer.unref?.();
@@ -655,6 +742,10 @@ export class SessionQueueCoordinator {
     const item = this.host.outbox.get(sessionId).find((m) => m.id === messageId && m.steering);
     if (!item) return;
     this.host.outbox.setSteering(sessionId, messageId, false);
+    // 无论 user 还是 engine 取消，一律解除 steered 因果绑定（防止自动重试或后续回合
+    // 经 bindTurnStarted 误绑已退回的排队项）；若 confirmable 引擎稍后送达同代真实
+    // 迟到确认，onSteerConfirmed 会精确按 turnId 重新绑定。
+    if (item.commandId) this.host.commandCausality.detachSteeredCommand(item.commandId);
     if (reason === 'engine') {
       const ids = this.engineCancelledSteers.get(sessionId) ?? new Map<string, number>();
       ids.set(messageId, Date.now() + ENGINE_CANCEL_HOLD_MS);
@@ -664,7 +755,6 @@ export class SessionQueueCoordinator {
     }
     this.engineCancelledSteers.get(sessionId)?.delete(messageId);
     this.scheduleEngineCancelledHoldTimer(sessionId);
-    if (item.commandId) this.host.commandCausality.detachSteeredCommand(item.commandId);
     this.tryDispatchNext(sessionId);
   }
 
@@ -676,6 +766,8 @@ export class SessionQueueCoordinator {
     this.inFlightPreAccept.delete(sessionId);
     this.queueDispatchArmed.delete(sessionId);
     this.userStopLatch.delete(sessionId);
+    this.errorHoldLatch.delete(sessionId);
+    this.pendingResumeHeldQueue.delete(sessionId);
     this.host.outbox.resetTransientFlags(sessionId);
     if (inflight?.commandId) {
       this.host.commandCausality.onDispatchRequeued(inflight.commandId);
@@ -690,6 +782,8 @@ export class SessionQueueCoordinator {
     this.inFlightPreAccept.delete(sessionId);
     this.queueDispatchArmed.delete(sessionId);
     this.userStopLatch.delete(sessionId);
+    this.errorHoldLatch.delete(sessionId);
+    this.pendingResumeHeldQueue.delete(sessionId);
     this.host.outbox.clearSession(sessionId);
     this.host.commandCausality.cancelSessionCommands(sessionId, 'deleted');
   }
@@ -710,11 +804,17 @@ export class SessionQueueCoordinator {
     }
     this.inFlightPreAccept.clear();
     this.userStopLatch.clear();
+    this.errorHoldLatch.clear();
+    this.pendingResumeHeldQueue.clear();
     this.blockedHeadBySession.clear();
   }
 
   isUserStopped(sessionId: string): boolean {
     return this.userStopLatch.has(sessionId);
+  }
+
+  isErrorHeld(sessionId: string): boolean {
+    return this.errorHoldLatch.has(sessionId);
   }
 
   tryDispatchNext(sessionId: string, opts?: { noRetry?: boolean }): void {
@@ -724,15 +824,23 @@ export class SessionQueueCoordinator {
 
     const queue = this.host.outbox.get(sessionId);
     const nextItem = queue.find((m) => !m.steering);
-    if (!nextItem) return;
+    if (!nextItem) {
+      this.pendingResumeHeldQueue.delete(sessionId);
+      return;
+    }
     const blockedHead = this.blockedHeadBySession.get(sessionId);
     if (blockedHead) {
       if (blockedHead === nextItem.id) return;
       this.blockedHeadBySession.delete(sessionId);
     }
 
-    if (this.userStopLatch.has(sessionId)) {
+    const wantsResume = this.pendingResumeHeldQueue.has(sessionId);
+    if (!wantsResume && this.userStopLatch.has(sessionId)) {
       log.debug('session', 'outbox dispatch skipped: user-stopped latch', { sessionId, queueLength: queue.length });
+      return;
+    }
+    if (!wantsResume && this.errorHoldLatch.has(sessionId)) {
+      log.debug('session', 'outbox dispatch skipped: error-hold latch', { sessionId, queueLength: queue.length });
       return;
     }
 
@@ -743,7 +851,7 @@ export class SessionQueueCoordinator {
     const blockedBy = this.blockReason(sessionId, s);
     if (blockedBy) {
       log.debug('session', 'outbox dispatch blocked', { sessionId, blockedBy, noRetry: opts?.noRetry === true });
-      if (opts?.noRetry) return;
+      if (opts?.noRetry && !wantsResume) return;
       const timer = setTimeout(() => {
         this.queueDispatchTimers.delete(sessionId);
         this.tryDispatchNext(sessionId);
@@ -764,19 +872,29 @@ export class SessionQueueCoordinator {
       const currentSession = this.host.sessions.get(sessionId);
       if (!currentSession || this.host.isShuttingDown()) return;
       if (this.host.isAccountHandovering?.(sessionId)) {
-        if (!opts?.noRetry) this.tryDispatchNext(sessionId);
+        if (!opts?.noRetry || this.pendingResumeHeldQueue.has(sessionId)) this.tryDispatchNext(sessionId);
         return;
       }
       if (this.host.isClosing(sessionId)) return;
       if (this.hasEngineCancelledHold(sessionId)) return;
-      if (this.userStopLatch.has(sessionId)) return;
+      const fireWantsResume = this.pendingResumeHeldQueue.has(sessionId);
+      if (!fireWantsResume && this.userStopLatch.has(sessionId)) return;
+      if (!fireWantsResume && this.errorHoldLatch.has(sessionId)) return;
       const head = this.host.outbox.get(sessionId).find((m) => !m.steering);
-      if (!head) return;
+      if (!head) {
+        this.pendingResumeHeldQueue.delete(sessionId);
+        return;
+      }
       if (this.blockedHeadBySession.get(sessionId) === head.id) return;
       if (currentSession.meta.archived) return;
       if (this.blockReason(sessionId, currentSession)) {
-        if (!opts?.noRetry) this.tryDispatchNext(sessionId);
+        if (!opts?.noRetry || fireWantsResume) this.tryDispatchNext(sessionId);
         return;
+      }
+      if (fireWantsResume) {
+        this.pendingResumeHeldQueue.delete(sessionId);
+        this.userStopLatch.delete(sessionId);
+        this.errorHoldLatch.delete(sessionId);
       }
       void this.dispatchQueuedItem(sessionId, head);
     };
@@ -808,6 +926,7 @@ export class SessionQueueCoordinator {
 
     this.queueDispatchArmed.add(sessionId);
     this.inFlightPreAccept.set(sessionId, { itemId: item.id, commandId: item.commandId });
+    let advanceQueueAfterDrop = false;
     try {
       if (item.goal) {
         const engineGoal = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
@@ -816,17 +935,43 @@ export class SessionQueueCoordinator {
         confirmAccepted();
         return;
       }
-      const origin: PromptOrigin = item.source === 'cron' || item.source === 'auto' ? 'auto' : 'user';
+      const origin: PromptOrigin = promptOriginForQueuedMessage(item);
       const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
+      if (item.modelId && this.host.setModel && this.host.sessions.get(sessionId)?.meta.modelId !== item.modelId) {
+        try {
+          await this.host.setModel(sessionId, item.modelId);
+        } catch (modelErr) {
+          const modelMsg = modelErr instanceof Error ? modelErr.message : String(modelErr);
+          const errorText = L(
+            `切换定时任务指定模型失败（${item.modelId}）：${modelMsg}`,
+            `Failed to switch session model to "${item.modelId}": ${modelMsg}`,
+          );
+          log.warn('session', 'queued item setModel failed; dropping item fail-closed', {
+            sessionId,
+            itemId: item.id,
+            modelId: item.modelId,
+            commandId: item.commandId,
+            error: modelMsg,
+          });
+          confirmAccepted();
+          if (item.commandId) {
+            this.host.commandCausality.settleCommand(item.commandId, 'error', errorText);
+          }
+          this.host.onQueueDispatchError?.(sessionId, item, new Error(errorText));
+          advanceQueueAfterDrop = true;
+          return;
+        }
+      }
       const delivery = await this.host.prompt(
         sessionId,
         engineText,
         item.attachments,
-        undefined,
+        item.effort,
         item.id,
         origin,
         {
           ...(item.selections?.length ? { selections: item.selections } : {}),
+          ...(item.webDebugCard ? { webDebugCard: item.webDebugCard } : {}),
           ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
           displayText: item.text,
         },
@@ -874,6 +1019,9 @@ export class SessionQueueCoordinator {
     } finally {
       this.inFlightPreAccept.delete(sessionId);
       this.queueDispatchArmed.delete(sessionId);
+      if (advanceQueueAfterDrop) {
+        this.tryDispatchNext(sessionId, { noRetry: true });
+      }
     }
   }
 

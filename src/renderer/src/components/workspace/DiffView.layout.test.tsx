@@ -9,7 +9,7 @@
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionChangeDiff } from '@shared/ipc';
 
@@ -107,5 +107,78 @@ describe('DiffView 布局切换', () => {
     expect(localStorage.getItem('cs.diffLayout')).toBe('side');
     expect(el.querySelectorAll('[data-diff-pane]')).toHaveLength(2);
     expect(el.querySelector('[data-diff-layout="side"]')!.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('发送 diff 批注：异步直发拒绝或入队失败时不得标 sent，仅权威受理后才标 sent', async () => {
+    const origSend = useChatStore.getState().sendPromptTo;
+    const origEnqueue = useChatStore.getState().enqueueTo;
+    try {
+      // 1) 空闲直发异步拒绝 → 批注保持 unsent（sentAt === undefined）
+      let rejectSend!: (err: Error) => void;
+      const sendReject = vi.fn(() => new Promise<void>((_res, rej) => { rejectSend = rej; }));
+      useChatStore.setState({
+        sessions: [{ id: 's1', status: 'idle', engine: 'claude' } as never],
+        sending: {},
+        dispatching: {},
+        undoing: {},
+        queues: {},
+        diffComments: {
+          s1: [{ id: 'c1', path: PATH, line: 2, body: '这里改成常量', createdAt: 1 }],
+        },
+        sendPromptTo: sendReject as never,
+        enqueueTo: vi.fn(async () => true) as never,
+      });
+      const el = await render('inline');
+      const sendBtn = [...el.querySelectorAll('button')].find((b) => b.querySelector('svg.lucide-send') !== null);
+      expect(sendBtn).toBeTruthy();
+
+      await act(async () => {
+        sendBtn!.click();
+        await Promise.resolve();
+      });
+      // 尚未 settle 时不得提前标 sent
+      expect(useChatStore.getState().diffComments.s1?.[0]?.sentAt).toBeUndefined();
+
+      await act(async () => {
+        rejectSend(new Error('ipc rejected'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useChatStore.getState().diffComments.s1?.[0]?.sentAt).toBeUndefined();
+
+      // 2) 忙碌入队权威失败（enqueueTo 返回 false）→ 同样保持 unsent
+      useChatStore.setState({
+        sessions: [{ id: 's1', status: 'running', engine: 'claude' } as never],
+        enqueueTo: vi.fn(async () => false) as never,
+      });
+      await act(async () => {
+        sendBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useChatStore.getState().diffComments.s1?.[0]?.sentAt).toBeUndefined();
+
+      // 3) 忙碌入队权威确认（enqueueTo 返回 true）→ 标 sentAt
+      useChatStore.setState({
+        enqueueTo: vi.fn(async () => true) as never,
+      });
+      await act(async () => {
+        sendBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(useChatStore.getState().diffComments.s1?.[0]?.sentAt).toEqual(expect.any(Number));
+    } finally {
+      useChatStore.setState({
+        sessions: [],
+        sending: {},
+        dispatching: {},
+        undoing: {},
+        queues: {},
+        diffComments: {},
+        sendPromptTo: origSend,
+        enqueueTo: origEnqueue,
+      });
+    }
   });
 });

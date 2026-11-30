@@ -59,16 +59,32 @@ describe('outboxBridge F10 · IPC 失败回滚与权威重同步', () => {
     dbl.dispose();
   });
 
-  it('bridgeEnqueue IPC reject → 回滚乐观项并经 outboxLoad 追齐主进程', async () => {
+  it('bridgeEnqueue IPC reject → 回滚乐观项、返回 false 并经 outboxLoad 追齐主进程', async () => {
     dbl.api.outboxEnqueue.mockRejectedValueOnce(new Error('ipc lost'));
 
     const st = createStore({});
-    bridgeEnqueue(st.set, 's1', 'optimistic-msg', undefined, undefined, { id: 'q1' });
+    const p = bridgeEnqueue(st.set, 's1', 'optimistic-msg', undefined, undefined, { id: 'q1' });
     expect(st.get().queues.s1?.map((q) => q.id)).toEqual(['q1']);
 
+    expect(await p).toBe(false);
     await flushMicrotasks();
     expect(st.get().queues.s1).toBeUndefined();
     expect(dbl.api.outboxLoad).toHaveBeenCalledTimes(1);
+  });
+
+  it('bridgeEnqueue 权威成功返回 true，主进程返回 error 时返回 false 并对齐权威快照', async () => {
+    const st = createStore({});
+    expect(await bridgeEnqueue(st.set, 's1', 'accepted-msg', undefined, undefined, { id: 'q-ok', resumeHeldQueue: true })).toBe(true);
+    expect(dbl.api.outboxEnqueue).toHaveBeenCalledWith(expect.objectContaining({ id: 'q-ok', resumeHeldQueue: true }));
+    expect(st.get().queues.s1?.map((q) => q.id)).toEqual(['q-ok']);
+
+    dbl.api.outboxEnqueue.mockResolvedValueOnce({
+      sessionId: 's1',
+      items: st.get().queues.s1 ?? [],
+      error: 'queue rejected',
+    });
+    expect(await bridgeEnqueue(st.set, 's1', 'rejected-msg', undefined, undefined, { id: 'q-bad' })).toBe(false);
+    expect(st.get().queues.s1?.map((q) => q.id)).toEqual(['q-ok']);
   });
 
   it('bridgeRemoveQueued / bridgeMoveQueued IPC reject → 先回滚再吸收 outboxLoad 权威状态', async () => {
@@ -102,11 +118,12 @@ describe('outboxBridge F10 · IPC 失败回滚与权威重同步', () => {
     dbl.api.outboxLoad.mockImplementationOnce(() => loadDef.promise);
 
     const st = createStore({});
-    bridgeEnqueue(st.set, 's1', 'optimistic', undefined, undefined, { id: 'q-opt' });
+    const enqPromise = bridgeEnqueue(st.set, 's1', 'optimistic', undefined, undefined, { id: 'q-opt' });
     const pushed: QueuedMessage = { id: 'q-newer', text: 'from-push', createdAt: 10 };
     applyOutboxSnapshot(st.set, 's1', [pushed]);
 
     enqDef.reject(new Error('late error'));
+    expect(await enqPromise).toBe(false);
     await flushMicrotasks();
     expect(st.get().queues.s1?.map((q) => q.id)).toEqual(['q-newer']);
 

@@ -9,7 +9,8 @@ import {
   SUBAGENT_APPLY_EVENT,
   normalizeSubagentApplyStatus,
 } from '@shared/subagentApply';
-import type { RaceArtifactSelection } from '@shared/types';
+import type { RaceArtifactSelection, WebDebugCard } from '@shared/types';
+import { sanitizeWebDebugCard } from '@shared/webDebugCard';
 import { sanitizeXAgentDispatch, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 
 import { approvalPushTag, dismissPushNotifications, reconcileActivePushNotifications } from '../pushDismiss';
@@ -54,6 +55,8 @@ export interface QueuedMessage {
   fileAttachments?: string[];
   /** 选区/赛马产物魔法贴投影（气泡/队列行预览与编辑重建用）。 */
   selections?: RemoteSelectionRef[];
+  /** 内置浏览器调试数据魔法贴元数据（队列行摘要展示用）。 */
+  webDebugCard?: WebDebugCard;
   /** 仅内存：手机本机创建的赛马产物完整选区快照（重发/引导/编辑用，持久化时剥离）。 */
   localSelections?: RaceArtifactSelection[];
   /** 已委托桌面队列。 */
@@ -296,6 +299,7 @@ export function buildQueuedSnapshotList(prev: QueuedMessage[], items: RemoteQueu
       documentDatas: old?.documentDatas,
       fileAttachments: workspaceFileRefs(it.fileAttachments) ?? workspaceFileRefs(old?.fileAttachments),
       ...(it.selections?.length ? { selections: it.selections } : old?.selections?.length ? { selections: old.selections } : {}),
+      ...(sanitizeWebDebugCard(it.webDebugCard ?? old?.webDebugCard) ? { webDebugCard: sanitizeWebDebugCard(it.webDebugCard ?? old?.webDebugCard) } : {}),
       ...(old?.localSelections?.length ? { localSelections: old.localSelections } : {}),
       steering: it.steering,
       steerAcked: it.steerAcked === false ? false : undefined,
@@ -405,6 +409,14 @@ export function applyRemoteStoreEvent(
         if (curTh && !curTh.ended) th[summary.id] = { ...curTh, ended: true };
         if (hadD || (cur && !cur.ended) || (curTh && !curTh.ended)) {
           set({ dispatching: d, streamBySession: s, thinkingBySession: th });
+        }
+        if (summary.status === 'closed') {
+          const localList = get().queues[summary.id];
+          if (localList?.some((q) => !q.synced && q.steering)) {
+            for (const q of localList) {
+              if (!q.synced && q.steering) get().setQueuedSteering(summary.id, q.id, false, false);
+            }
+          }
         }
       }
       break;
@@ -553,6 +565,16 @@ export function applyRemoteStoreEvent(
       if (!remoteSyncGate.acceptPush('queues', qsid, sync).accept) break;
       const qitems = Array.isArray(p.items) ? (p.items as RemoteQueuedItem[]) : [];
       get().applyQueuedSnapshot(qsid, qitems);
+      break;
+    }
+    case 'session.steerCancelled': {
+      const scSid = typeof p.sessionId === 'string' ? p.sessionId : '';
+      const scMsgId = typeof p.messageId === 'string' ? p.messageId : '';
+      if (!scSid || !scMsgId) break;
+      const localList = get().queues[scSid];
+      if (localList?.some((q) => !q.synced && q.id === scMsgId && q.steering)) {
+        get().setQueuedSteering(scSid, scMsgId, false, false);
+      }
       break;
     }
     case 'session.queueConsumed': {

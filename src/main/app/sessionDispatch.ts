@@ -188,6 +188,8 @@ export interface DispatchEnqueueInput {
   selections?: ChatSelection[];
   displayText?: string;
   xagentDispatch?: XAgentDispatchSpec;
+  /** 空闲且主进程 Outbox 已有排队项时，按 FIFO 追加并解除停止/错误闩锁推进旧队首。 */
+  resumeHeldQueue?: boolean;
 }
 
 export interface DispatchGoalInput {
@@ -439,6 +441,20 @@ export class SessionDispatchAppService {
   }
 
   async enqueueRemote(input: DispatchEnqueueInput): Promise<unknown> {
+    if (input.resumeHeldQueue === true && this.deps.sessions.outboxEnqueue) {
+      this.deps.sessions.outboxEnqueue({
+        sessionId: input.sessionId,
+        id: input.clientId,
+        clientId: input.clientId,
+        text: input.text,
+        attachments: input.attachments,
+        selections: input.selections?.length ? input.selections : undefined,
+        xagentDispatch: input.xagentDispatch,
+        goal: input.goal || undefined,
+        resumeHeldQueue: true,
+      });
+      return true;
+    }
     if (!this.deps.sessions.enqueueRemote) {
       throw new AppCodedError('internal', 'enqueueRemote unavailable');
     }

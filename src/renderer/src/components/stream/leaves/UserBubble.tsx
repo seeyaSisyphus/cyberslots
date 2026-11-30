@@ -20,6 +20,7 @@ import { selectionChipMarker } from '@shared/selectionChips';
 import { escapeHtml } from '@shared/text';
 import type { ChatSelection, UnifiedMessage, WebDebugCard } from '@shared/types';
 import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
+import { webDebugCardKindI18nKey } from '@shared/webDebugCard';
 
 import { useCopyFeedback } from '../../../hooks/useCopyFeedback';
 import { useT, type MsgKey } from '../../../i18n';
@@ -218,13 +219,7 @@ function WebDebugMagicCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'user
       : card.kind === 'mixed'
         ? <Braces size={14} />
         : <Database size={14} />;
-  const kindLabel = card.kind === 'console'
-    ? t('dbgConsole')
-    : card.kind === 'network'
-      ? t('dbgNetwork')
-      : card.kind === 'mixed'
-        ? t('dbgMixed')
-        : t('dbgStorage');
+  const kindLabel = t(webDebugCardKindI18nKey(card.kind));
   return (
     <div className="rounded-2xl border border-line bg-bg-panel px-3 py-2.5 text-left shadow-sm">
       <div className="flex items-center gap-2 text-[12.5px] font-semibold text-ink">

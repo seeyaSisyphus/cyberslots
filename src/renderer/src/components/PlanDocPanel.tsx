@@ -9,9 +9,16 @@
  *  4. 积累批注后点「根据批注重审方案」发给 AI 重新规划
  */
 
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Check, Copy, Download, GitBranch, NotebookText, Play, RefreshCw, Trash2, X } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
+import {
+  isPlanImplementing,
+  isSessionPromptInFlight,
+  runPlanImplementSingleFlight,
+  subscribePlanImplement,
+} from '../store/promptDelivery';
 import { useRaceStore } from '../store/raceStore';
 import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
@@ -27,6 +34,7 @@ import {
   buildAnnotationList,
   clampedQuote,
   planReviewCarriesNote,
+  retryWhileBusy,
 } from '@shared/planAnnotation';
 
 // ── Component ──────────────────────────────────────────────────
@@ -90,8 +98,21 @@ export default function PlanDocPanel({
     messageId: previewMsgId,
     planRequestId: planExitRequestId,
   });
-  const implementBusy = busy || planWt.busy;
-  const isolateBusy = isolateActionBusy || planWt.busy;
+  const [reviewing, setReviewing] = useState(false);
+  const reviewingRef = useRef(false);
+  const implementing = useSyncExternalStore(
+    subscribePlanImplement,
+    () => isPlanImplementing(sessionId),
+  );
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const implementBusy = busy || planWt.busy || implementing;
+  const isolateBusy = isolateActionBusy || planWt.busy || implementing;
   // 复制反馈统一走 useCopyFeedback（成功才变对勾、定时器随卸载清理）。
   const { isCopied, copy: copyText } = useCopyFeedback();
   const title = extractPlanTitle(text) ?? t('planDocTitle');
@@ -129,25 +150,43 @@ export default function PlanDocPanel({
   };
 
   const implement = (): void => {
-    if (isPlanWorktreeIsolateBusy(sessionId)) return;
-    // 一次性按钮：先落标记（面板与卡片按钮随即隐藏并随消息持久化）。
-    if (previewMsgId) useChatStore.getState().markPlanImplemented(sessionId, previewMsgId);
-    onClose();
-    if (planExitRequestId) {
-      // opencode plan_exit 原生通道：answer Yes → opencode 内部切 build agent + 注入实施 prompt。
-      void useChatStore.getState().answerPermissionTo(sessionId, planExitRequestId, 'Yes');
-    } else {
-      // 旧路径（codex 等正文流提升的 planDoc）：手动退 plan + 发实施指令。
-      void setPlanMode(false);
-      setTimeout(() => void useChatStore.getState().sendPromptTo(sessionId, t('planImplementPrompt')), 300);
-    }
+    if (isPlanWorktreeIsolateBusy(sessionId) || isPlanImplementing(sessionId)) return;
+    void runPlanImplementSingleFlight(sessionId, async () => {
+      try {
+        if (planExitRequestId) {
+          // opencode plan_exit 原生通道：等待应答成功后再落已实施标记并关闭面板，失败保留可重试。
+          await useChatStore.getState().answerPermissionTo(sessionId, planExitRequestId, 'Yes');
+          if (previewMsgId) useChatStore.getState().markPlanImplemented(sessionId, previewMsgId);
+          if (mountedRef.current) onClose();
+          return;
+        }
+        // 旧路径（codex 等正文流提升的 planDoc）：手动退 plan + 统一投递/排队入口（防 300ms 窗口忙态撞车），
+        // 仅在权威受理（sent / queued）后才落已实施标记并关闭面板，失败或阻塞保留按钮可重试。
+        await setPlanMode(false, sessionId);
+        await new Promise<void>((resolve) => setTimeout(resolve, 300));
+        const outcome = await useChatStore.getState().deliverOrQueuePrompt(sessionId, {
+          text: t('planImplementPrompt'),
+        });
+        if (outcome === 'sent' || outcome === 'queued') {
+          if (previewMsgId) useChatStore.getState().markPlanImplemented(sessionId, previewMsgId);
+          if (mountedRef.current) onClose();
+        }
+      } catch (err) {
+        const detail = (err instanceof Error ? err.message : String(err ?? ''))
+          .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '')
+          .trim();
+        showToast({ message: detail || t('planReviewFailed'), kind: 'warn' });
+      }
+    });
   };
 
   const reviewWithAnnotations = async (): Promise<void> => {
-    if (planWt.busy || isPlanWorktreeIsolateBusy(sessionId)) return;
+    if (planWt.busy || isPlanWorktreeIsolateBusy(sessionId) || reviewingRef.current) return;
     const pending = footInput.trim();
     const all = pending ? [...annotations, { id: '__draft__', selectedText: '', comment: pending }] : annotations;
     if (all.length === 0) return;
+    reviewingRef.current = true;
+    setReviewing(true);
     const list = buildAnnotationList(all);
     const prompt = t('planReviewPrompt', { annotations: list });
     const store = useChatStore.getState();
@@ -171,6 +210,10 @@ export default function PlanDocPanel({
       setFootInput(pending);
       showToast({ message: busyish ? t('planReviewBusy') : t('planReviewFailed'), kind: 'warn' });
     };
+    const isBusyError = (err: unknown): boolean => {
+      const m = String(err instanceof Error ? err.message : err).toLowerCase();
+      return m.includes('automated_prompt_blocked') || m.includes('busy') || m.includes('already processing');
+    };
     try {
       if (pendingCard?.kind === 'permission') {
         const rejectId = pendingCard.options.find((o) => o.kind.startsWith('reject'))?.optionId;
@@ -182,12 +225,33 @@ export default function PlanDocPanel({
         }
         await store.answerPermissionTo(sessionId, pendingCard.requestId, rejectId);
       }
-      await store.sendPromptTo(sessionId, prompt);
+      // 非 noteCarrier 引擎：answerPermissionTo 仅完成应答 IPC，回合收尾是异步的；
+      // 复用与移动端同源的有界退避 retryWhileBusy 等会话回落空闲后再投递：
+      // 空闲且队空时直发；空闲但已有排队项时走统一 deliverOrQueuePrompt（带 resumeHeldQueue 推进旧队首，保 FIFO）。
+      await retryWhileBusy(
+        async () => {
+          const latest = useChatStore.getState();
+          if (isSessionPromptInFlight(latest, sessionId)) {
+            throw new Error('session busy');
+          }
+          if ((latest.queues[sessionId]?.length ?? 0) > 0) {
+            const outcome = await latest.deliverOrQueuePrompt(sessionId, { text: prompt });
+            if (outcome !== 'sent' && outcome !== 'queued') {
+              throw new Error('plan review delivery failed');
+            }
+            return;
+          }
+          await latest.sendPromptTo(sessionId, prompt, undefined, undefined, undefined, undefined, 'user', 'dispatch');
+        },
+        isBusyError,
+      );
       setAnnotations([]);
       setFootInput('');
     } catch (err) {
-      const msg = String(err instanceof Error ? err.message : err);
-      fail(msg.includes('AUTOMATED_PROMPT_BLOCKED') || msg.includes('busy'));
+      fail(isBusyError(err));
+    } finally {
+      reviewingRef.current = false;
+      setReviewing(false);
     }
   };
   // ── Render ───────────────────────────────────────────────────
@@ -328,7 +392,7 @@ export default function PlanDocPanel({
           value={footInput}
           onChange={(e) => setFootInput(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey && !planWt.busy && (annotations.length > 0 || footInput.trim())) {
+            if (e.key === 'Enter' && !e.shiftKey && !planWt.busy && !reviewing && (annotations.length > 0 || footInput.trim())) {
               e.preventDefault();
               void reviewWithAnnotations();
             }
@@ -339,7 +403,7 @@ export default function PlanDocPanel({
         />
         {!archived && (annotations.length > 0 || footInput.trim()) && (
           <button
-            disabled={planWt.busy}
+            disabled={planWt.busy || reviewing}
             onClick={() => void reviewWithAnnotations()}
             className="flex w-full items-center justify-center gap-2 rounded-lg border border-accent bg-accent/10 py-2 text-ui font-medium text-accent transition hover:bg-accent/20 disabled:cursor-not-allowed disabled:opacity-40"
           >

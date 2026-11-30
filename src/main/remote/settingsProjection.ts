@@ -16,9 +16,11 @@ import type {
   SessionMeta,
   SubagentTranscriptEntry,
   UnifiedMessage,
+  WebDebugCard,
   WorkspaceInfo,
   WorkflowRunView,
 } from '@shared/types';
+import { sanitizeWebDebugCard } from '@shared/webDebugCard';
 import { sanitizeAntigravityWarmup } from '@shared/antigravityWarmup';
 import { mergeComposerLayout } from '@shared/composerLayout';
 import { sanitizeXAgentSettings } from '@shared/xagent';
@@ -27,6 +29,7 @@ import { sanitizeRaceMaxRepairRounds } from '@shared/race';
 import { RACE_DEFAULT_ROLES, sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
+import { normalizeSubagentStats } from '@shared/taskCardViewModel';
 import { isToolCallActive } from '@shared/toolCallActivity';
 import { toolPresentationOf } from '@shared/toolPresentation';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
@@ -50,6 +53,7 @@ import type {
   RemoteSkillProposalsView,
   RemoteSubagentEvent,
   RemoteTaskCardView,
+  RemoteTaskProgressEvent,
   RemoteTranscriptEntry,
   RemoteWorkspaceEntry,
   SafeSessionMeta,
@@ -338,6 +342,26 @@ export function toRemoteTranscriptEntry(e: SubagentTranscriptEntry): RemoteTrans
   };
 }
 
+/** 子代理增量推送的轻量 subagent 投影（`TaskProgressCoalescer` 专用，白名单防内部字段泄漏）。 */
+export function toRemoteTaskProgressSubagent(
+  sub: NonNullable<Extract<UnifiedMessage, { kind: 'tool_call' }>['content']>['subagent'],
+): RemoteTaskProgressEvent['subagent'] | undefined {
+  if (!sub) return undefined;
+  const stats = normalizeSubagentStats(sub.stats);
+  const modelsUsed = sub.modelsUsed?.length ? [...sub.modelsUsed] : undefined;
+  const out: NonNullable<RemoteTaskProgressEvent['subagent']> = {
+    ...(sub.model !== undefined ? { model: sub.model } : {}),
+    ...(sub.name !== undefined ? { name: sub.name } : {}),
+    ...(sub.modelSource !== undefined ? { modelSource: sub.modelSource } : {}),
+    ...(modelsUsed ? { modelsUsed } : {}),
+    ...(sub.configured !== undefined ? { configured: sub.configured } : {}),
+    ...(sub.drift !== undefined ? { drift: sub.drift } : {}),
+    ...(stats ? { stats } : {}),
+    ...(sub.resultSource !== undefined ? { resultSource: sub.resultSource } : {}),
+  };
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /** UnifiedMessage(tool_call) → 手机子代理任务卡视图：仅 task 类调用携带，判定复用
  *  `@shared/toolPresentation.toolPresentationOf`（双端 dispatch 同一份真源，本地不再
  *  重复实现 —— 历史本地判据「携带 progress 即 task」过宽，kimi 给命令卡写的流式
@@ -464,7 +488,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           documentNames: uploadedDocs.length > 0 ? uploadedDocs.map(displayAttachmentName) : undefined,
           fileAttachments: fileAtts.length > 0 ? fileAtts : undefined,
           selections: selRefs,
-          ...(raw.webDebugCard ? { webDebugCard: raw.webDebugCard } : {}),
+          ...pickQueueWebDebugCardFields(raw),
           raceResult: raw.raceResult,
         });
         break;
@@ -1059,4 +1083,9 @@ export function pickQueueSelectionFields(it: { selections?: unknown }): { select
 export function pickQueueXAgentFields(it: { xagentDispatch?: unknown }): { xagentDispatch?: XAgentDispatchSpec } {
   const spec = sanitizeXAgentDispatch(it.xagentDispatch);
   return spec ? { xagentDispatch: spec } : {};
+}
+
+export function pickQueueWebDebugCardFields(it: { webDebugCard?: unknown }): { webDebugCard?: WebDebugCard } {
+  const card = sanitizeWebDebugCard(it.webDebugCard);
+  return card ? { webDebugCard: card } : {};
 }

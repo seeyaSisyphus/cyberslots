@@ -67,7 +67,7 @@ function makeAnn(overrides: Partial<WebAnnotation> = {}): WebAnnotation {
 
 function createStoreHarness(initial: Partial<ChatState> = {}) {
   const sendPromptTo = vi.fn(async (..._args: unknown[]) => undefined);
-  const enqueueTo = vi.fn((..._args: unknown[]) => undefined);
+  const enqueueTo = vi.fn(async (..._args: unknown[]) => true);
   const state: Record<string, unknown> = {
     sessions: [makeMeta()],
     settings: { language: 'zh', browser: { envAnnotateConfirm: true } },
@@ -115,8 +115,12 @@ afterEach(() => {
 });
 
 describe('chatStoreWebActions 批注投递 / 排队 / 魔法贴', () => {
-  it('空闲时发送批注：以 text="" + selections(不含 thumbDataUrl) + attachments 发送', async () => {
-    const ann = makeAnn({ pastedPaths: ['/tmp/pasted.png'] });
+  it('空闲时发送批注：以 text="" + selections(不含 thumbDataUrl，透传 html/htmlTruncated) + attachments 发送', async () => {
+    const ann = makeAnn({
+      pastedPaths: ['/tmp/pasted.png'],
+      html: '<button id="submit-btn">提交</button>',
+      htmlTruncated: true,
+    });
     const { actions, sendPromptTo, enqueueTo } = createStoreHarness({
       webAnnotations: { [SID]: [ann] },
     });
@@ -138,6 +142,8 @@ describe('chatStoreWebActions 批注投递 / 排队 / 魔法贴', () => {
       selector: '#submit-btn',
       title: 'Dev App',
       ownership: 'local',
+      html: '<button id="submit-btn">提交</button>',
+      htmlTruncated: true,
       attachmentPath: '/tmp/ann-crop.png',
       attachmentPaths: ['/tmp/ann-crop.png', '/tmp/pasted.png'],
     });
@@ -151,6 +157,7 @@ describe('chatStoreWebActions 批注投递 / 排队 / 魔法贴', () => {
       { sessions: [makeMeta({ status: 'awaiting' })] },
       { sending: { [SID]: true } },
       { dispatching: { [SID]: true } },
+      { undoing: { [SID]: true } },
       { queues: { [SID]: [{ id: 'q0', text: 'first' }] } },
     ];
 
@@ -265,5 +272,248 @@ describe('chatStoreWebActions 批注投递 / 排队 / 魔法贴', () => {
     await pArch;
     expect(hArch.sendPromptTo).not.toHaveBeenCalled();
     expect((hArch.state.webAnnotations as Record<string, WebAnnotation[]>)[SID]).toEqual([aKeep]);
+  });
+
+  it('deliverWebRecording(send) 与 sendWebErrorReport 复用统一排队闸（含 dispatching/undoing/队列非空/归档阻止）', async () => {
+    // 1. deliverWebRecording('send') 在 dispatching/undoing/队列非空 时一律入队并弹 Toast
+    window.cyberslots.webRecordAttach = vi.fn(async () => ({
+      steps: [{ id: 'st1', createdAt: 1, action: 'click' as const, selector: '#go', url: 'http://localhost:5173', title: 'App', ownership: 'local' as const }],
+      evidence: { from: 0, to: 100, consoleErrors: 0, consoleWarns: 0, requests: 0, posts: 0 },
+    }));
+    window.cyberslots.webRecordClear = vi.fn(async () => undefined);
+
+    for (const patch of [
+      { dispatching: { [SID]: true } },
+      { undoing: { [SID]: true } },
+      { queues: { [SID]: [{ id: 'q0', text: 'first' }] } },
+    ] as Array<Partial<ChatState>>) {
+      useToastStore.setState({ active: null });
+      const hRec = createStoreHarness({
+        ...patch,
+        webRecordings: {
+          [SID]: [{ id: 'st1', createdAt: 1, action: 'click', selector: '#go', url: 'http://localhost:5173', title: 'App', ownership: 'local' }],
+        },
+      });
+      await hRec.actions.deliverWebRecording(SID, 'send');
+      expect(hRec.sendPromptTo).not.toHaveBeenCalled();
+      expect(hRec.enqueueTo).toHaveBeenCalledTimes(1);
+      expect(useToastStore.getState().active?.message).toBe(translate('queueAddedToast'));
+    }
+
+    // 2. sendWebErrorReport 在 dispatching/队列非空 入队并弹 Toast，在 archived 时提前拦截且不记验收台账
+    window.cyberslots.webErrorReport = vi.fn(async () => ({
+      url: 'http://localhost:5173',
+      title: 'App',
+      ownership: 'local' as const,
+      viewport: { width: 1280, height: 800 },
+      consoleErrors: ['TypeError: x'],
+      netErrors: [],
+    }));
+    useToastStore.setState({ active: null });
+    const hErrBusy = createStoreHarness({ dispatching: { [SID]: true } });
+    expect(await hErrBusy.actions.sendWebErrorReport(SID)).toBe(true);
+    expect(hErrBusy.sendPromptTo).not.toHaveBeenCalled();
+    expect(hErrBusy.enqueueTo).toHaveBeenCalledTimes(1);
+    expect(useToastStore.getState().active?.message).toBe(translate('queueAddedToast'));
+
+    useToastStore.setState({ active: null });
+    useWebAcceptStore.setState({ batches: {} });
+    const hErrArchived = createStoreHarness({ sessions: [makeMeta({ archived: true })] });
+    expect(await hErrArchived.actions.sendWebErrorReport(SID)).toBe(false);
+    expect(hErrArchived.sendPromptTo).not.toHaveBeenCalled();
+    expect(hErrArchived.enqueueTo).not.toHaveBeenCalled();
+    expect(useWebAcceptStore.getState().batches[SID]).toBeUndefined();
+    expect(useToastStore.getState().active?.kind).toBe('error');
+  });
+
+  it('deliverWebRecording(send)：异步归档或投递/入队失败时保留录制清单且不提前调用 webRecordClear', async () => {
+    const recStep = {
+      id: 'st-keep',
+      createdAt: 1,
+      action: 'click' as const,
+      selector: '#save',
+      url: 'http://localhost:5173',
+      title: 'App',
+      ownership: 'local' as const,
+    };
+    let resolveAttach!: (v: { steps: typeof recStep[]; evidence: { from: number; to: number; consoleErrors: number; consoleWarns: number; requests: number; posts: number } }) => void;
+    window.cyberslots.webRecordAttach = vi.fn(
+      () =>
+        new Promise<{ steps: typeof recStep[]; evidence: { from: number; to: number; consoleErrors: number; consoleWarns: number; requests: number; posts: number } }>((r) => {
+          resolveAttach = r;
+        }),
+    ) as unknown as typeof window.cyberslots.webRecordAttach;
+    window.cyberslots.webRecordClear = vi.fn(async () => undefined);
+
+    // 1) 异步 attach 期间会话被归档 → deliver 返回 blocked，清单与裁图登记完整保留
+    const hArch = createStoreHarness({ webRecordings: { [SID]: [recStep] } });
+    const pArch = hArch.actions.deliverWebRecording(SID, 'send');
+    (hArch.state.sessions as SessionMeta[])[0] = makeMeta({ archived: true });
+    resolveAttach({
+      steps: [recStep],
+      evidence: { from: 0, to: 100, consoleErrors: 0, consoleWarns: 0, requests: 0, posts: 0 },
+    });
+    await pArch;
+    expect(hArch.state.webRecordings).toEqual({ [SID]: [recStep] });
+    expect(window.cyberslots.webRecordClear).not.toHaveBeenCalled();
+
+    // 2) 入队权威拒绝（enqueueTo 返回 false）或直发抛错 → 同样保留录制且不调 webRecordClear
+    window.cyberslots.webRecordAttach = vi.fn(async () => ({
+      steps: [recStep],
+      evidence: { from: 0, to: 100, consoleErrors: 0, consoleWarns: 0, requests: 0, posts: 0 },
+    }));
+    const hQueueFail = createStoreHarness({
+      sessions: [makeMeta({ status: 'running' })],
+      webRecordings: { [SID]: [recStep] },
+      enqueueTo: vi.fn(async () => false) as never,
+    });
+    await hQueueFail.actions.deliverWebRecording(SID, 'send');
+    expect(hQueueFail.state.webRecordings).toEqual({ [SID]: [recStep] });
+    expect(window.cyberslots.webRecordClear).not.toHaveBeenCalled();
+
+    const hSendFail = createStoreHarness({
+      webRecordings: { [SID]: [recStep] },
+      sendPromptTo: vi.fn(async () => {
+        throw new Error('send boom');
+      }) as never,
+    });
+    await hSendFail.actions.deliverWebRecording(SID, 'send');
+    expect(hSendFail.state.webRecordings).toEqual({ [SID]: [recStep] });
+    expect(window.cyberslots.webRecordClear).not.toHaveBeenCalled();
+
+    // 3) 权威受理后才清空清单并调用 webRecordClear(SID, true)
+    const callOrder: string[] = [];
+    window.cyberslots.webRecordClear = vi.fn(async () => {
+      callOrder.push('clear');
+    });
+    const hOk = createStoreHarness({
+      webRecordings: { [SID]: [recStep] },
+      sendPromptTo: vi.fn(async () => {
+        callOrder.push('send');
+      }) as never,
+    });
+    await hOk.actions.deliverWebRecording(SID, 'send');
+    expect(callOrder).toEqual(['send', 'clear']);
+    expect(hOk.state.webRecordings).toEqual({ [SID]: [] });
+  });
+
+  it('sendWebAnnotations / sendWebErrorReport 在入队失败或直发拒绝时不误清清单、不记验收台账', async () => {
+    const ann = makeAnn({ id: 'ann-keep' });
+    const hAnnFail = createStoreHarness({
+      sessions: [makeMeta({ status: 'running' })],
+      webAnnotations: { [SID]: [ann] },
+      enqueueTo: vi.fn(async () => false) as never,
+    });
+    await hAnnFail.actions.sendWebAnnotations(SID);
+    expect(hAnnFail.state.webAnnotations).toEqual({ [SID]: [ann] });
+    expect(window.cyberslots.webAnnotationClear).not.toHaveBeenCalled();
+    expect(useWebAcceptStore.getState().batches[SID]).toBeUndefined();
+
+    window.cyberslots.webErrorReport = vi.fn(async () => ({
+      url: 'http://localhost:5173',
+      title: 'App',
+      ownership: 'local' as const,
+      viewport: { width: 1280, height: 800 },
+      consoleErrors: ['TypeError: x'],
+      netErrors: [],
+    }));
+    const hErrFail = createStoreHarness({
+      sendPromptTo: vi.fn(async () => {
+        throw new Error('ipc down');
+      }) as never,
+    });
+    expect(await hErrFail.actions.sendWebErrorReport(SID)).toBe(false);
+    expect(useWebAcceptStore.getState().batches[SID]).toBeUndefined();
+
+    // 正向控制：权威受理成功后才登记 useWebAcceptStore 验收批次
+    const hAnnOk = createStoreHarness({
+      webAnnotations: { [SID]: [ann] },
+    });
+    await hAnnOk.actions.sendWebAnnotations(SID);
+    expect(useWebAcceptStore.getState().batches[SID]).toHaveLength(1);
+    expect(useWebAcceptStore.getState().batches[SID]![0]!.kind).toBe('annotations');
+
+    useWebAcceptStore.setState({ batches: {} });
+    const hErrOk = createStoreHarness({});
+    expect(await hErrOk.actions.sendWebErrorReport(SID)).toBe(true);
+    expect(useWebAcceptStore.getState().batches[SID]).toHaveLength(1);
+    expect(useWebAcceptStore.getState().batches[SID]![0]!.kind).toBe('errorReport');
+  });
+
+  it('deliverWebRecording：webRecordClear 失败/超时不静默清空清单并显式告警重同步，且同会话并发调用防重入', async () => {
+    const recStep = {
+      id: 'st-clear-fail',
+      createdAt: 1,
+      action: 'click' as const,
+      selector: '#go',
+      url: 'http://localhost:5173',
+      title: 'App',
+      ownership: 'local' as const,
+    };
+    window.cyberslots.webRecordAttach = vi.fn(async () => ({
+      steps: [recStep],
+      evidence: { from: 0, to: 100, consoleErrors: 0, consoleWarns: 0, requests: 0, posts: 0 },
+    }));
+
+    // 1) webRecordClear 拒绝 → 显式 warn Toast 并从 webRecordSnapshot 回拉权威状态，不静默清空
+    window.cyberslots.webRecordClear = vi.fn(async () => {
+      throw new Error('cdp clear failed');
+    });
+    window.cyberslots.webRecordSnapshot = vi.fn(async () => ({
+      sessionId: SID,
+      tabId: 't1',
+      steps: [recStep],
+      active: false,
+      paused: false,
+      startedAt: 1,
+    })) as unknown as typeof window.cyberslots.webRecordSnapshot;
+    const hReject = createStoreHarness({ webRecordings: { [SID]: [recStep] } });
+    await hReject.actions.deliverWebRecording(SID, 'send');
+    expect(hReject.state.webRecordings).toEqual({ [SID]: [recStep] });
+    expect(useToastStore.getState().active?.kind).toBe('warn');
+    expect(window.cyberslots.webRecordSnapshot).toHaveBeenCalledWith(SID);
+
+    // 2) webRecordClear 超时 (>1200ms) → 同样显式 warn Toast 且不静默清零
+    vi.useFakeTimers();
+    try {
+      useToastStore.setState({ active: null });
+      window.cyberslots.webRecordClear = vi.fn(() => new Promise<void>(() => undefined));
+      window.cyberslots.webRecordSnapshot = vi.fn(async () => ({
+        sessionId: SID,
+        tabId: 't1',
+        steps: [recStep],
+        active: false,
+        paused: false,
+        startedAt: 1,
+      })) as unknown as typeof window.cyberslots.webRecordSnapshot;
+      const hTimeout = createStoreHarness({ webRecordings: { [SID]: [recStep] } });
+      const pTimeout = hTimeout.actions.deliverWebRecording(SID, 'send');
+      await vi.advanceTimersByTimeAsync(1300);
+      await pTimeout;
+      expect(hTimeout.state.webRecordings).toEqual({ [SID]: [recStep] });
+      expect(useToastStore.getState().active?.kind).toBe('warn');
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 3) 重入守卫：首次交付在途时二次并发调用被忽略
+    let resolveAttach!: () => void;
+    window.cyberslots.webRecordAttach = vi.fn(
+      () =>
+        new Promise<{ steps: typeof recStep[]; evidence: { from: number; to: number; consoleErrors: number; consoleWarns: number; requests: number; posts: number } }>((r) => {
+          resolveAttach = () =>
+            r({
+              steps: [recStep],
+              evidence: { from: 0, to: 100, consoleErrors: 0, consoleWarns: 0, requests: 0, posts: 0 },
+            });
+        }),
+    ) as unknown as typeof window.cyberslots.webRecordAttach;
+    window.cyberslots.webRecordClear = vi.fn(async () => undefined);
+    const hReentry = createStoreHarness({ webRecordings: { [SID]: [recStep] } });
+    const p1 = hReentry.actions.deliverWebRecording(SID, 'send');
+    const p2 = hReentry.actions.deliverWebRecording(SID, 'send');
+    resolveAttach();
+    await Promise.all([p1, p2]);
+    expect(hReentry.sendPromptTo).toHaveBeenCalledTimes(1);
   });
 });

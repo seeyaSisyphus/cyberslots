@@ -125,9 +125,17 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
   text: string,
   attachments?: string[],
   selections?: ChatSelection[],
-  extra?: { id?: string; source?: QueuedMessage['source']; cronTaskName?: string; goal?: boolean; xagentDispatch?: QueuedMessage['xagentDispatch'] },
+  extra?: {
+    id?: string;
+    source?: QueuedMessage['source'];
+    cronTaskName?: string;
+    goal?: boolean;
+    xagentDispatch?: QueuedMessage['xagentDispatch'];
+    webDebugCard?: QueuedMessage['webDebugCard'];
+    resumeHeldQueue?: boolean;
+  },
   onError?: (error: unknown) => void,
-): void {
+): Promise<boolean> {
   const id = extra?.id ?? crypto.randomUUID();
   const seq = nextSnapshotSeq(sessionId);
   const optimistic: QueuedMessage = {
@@ -135,6 +143,7 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
     text,
     attachments,
     selections: selections?.length ? selections : undefined,
+    webDebugCard: extra?.webDebugCard,
     source: extra?.source,
     cronTaskName: extra?.cronTaskName,
     goal: extra?.goal,
@@ -149,23 +158,39 @@ export function bridgeEnqueue<S extends OutboxBridgeState>(
     } as Partial<S>;
   });
 
-  void window.cyberslots
+  return window.cyberslots
     .outboxEnqueue({
       sessionId,
       id,
       text,
       attachments,
       selections: selections?.length ? selections : undefined,
+      webDebugCard: extra?.webDebugCard,
       source: extra?.source,
       cronTaskName: extra?.cronTaskName,
       goal: extra?.goal,
       xagentDispatch: extra?.xagentDispatch,
+      ...(extra?.resumeHeldQueue ? { resumeHeldQueue: true } : {}),
     })
-    .then((res) => applyIfCurrentSeq(set, sessionId, seq, res.items))
+    .then((res) => {
+      applyIfCurrentSeq(set, sessionId, seq, res.items);
+      if (res.error) {
+        showToast({ message: res.error, kind: 'error' });
+        return false;
+      }
+      return true;
+    })
     .catch((err) => {
-      if (isXAgentDispatchUnavailableError(err)) showToast({ message: translate('xagentUnavailable'), kind: 'warn' });
+      if (isXAgentDispatchUnavailableError(err)) {
+        showToast({ message: translate('xagentUnavailable'), kind: 'warn' });
+      } else {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        const clean = msg.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '').trim();
+        if (clean) showToast({ message: clean, kind: 'error' });
+      }
       handleBridgeFailure(set, sessionId, prevQueue, seq, 'outboxEnqueue', err);
       onError?.(err);
+      return false;
     });
 }
 

@@ -148,28 +148,14 @@ export default function DiffView({
     setCommentLine(null);
   };
 
-  /** 一键发回 agent：空闲直接发送，忙碌进现有 FIFO 队列（重启不丢）。 */
+  /** 一键发回 agent：统一走异步 deliverOrQueuePrompt，等待权威受理后才标 sent（失败保留 unsent 供重试）。 */
   const sendComments = async (): Promise<void> => {
     if (!unsent.length || sendingComments) return;
     setSendingComments(true);
     try {
       const prompt = buildDiffCommentsPrompt(path, unsent);
-      const meta = useChatStore.getState().sessions.find((m) => m.id === sessionId);
-      const busy =
-        (!!meta &&
-          (meta.status === 'running' || meta.status === 'awaiting' || meta.status === 'starting')) ||
-        !!useChatStore.getState().sending[sessionId] ||
-        !!useChatStore.getState().dispatching[sessionId];
-      if (busy) {
-        useChatStore.getState().enqueueTo(sessionId, prompt);
-      } else {
-        try {
-          await useChatStore.getState().sendPromptTo(sessionId, prompt);
-        } catch {
-          // 发送失败不标 sentAt，用户可直接重试。
-          return;
-        }
-      }
+      const outcome = await useChatStore.getState().deliverOrQueuePrompt(sessionId, { text: prompt });
+      if (outcome !== 'sent' && outcome !== 'queued') return;
       useChatStore.getState().markDiffCommentsSent(sessionId, unsent.map((c) => c.id));
     } finally {
       setSendingComments(false);
@@ -459,6 +445,11 @@ export default function DiffView({
       {gitState === 'partial' && (
         <div className="shrink-0 border-b border-line/60 bg-bg-panel/60 px-3 py-1.5 text-[11px] text-ink-soft">
           {t('changesPartialTip')}
+        </div>
+      )}
+      {gitState === 'ignored' && (
+        <div className="shrink-0 border-b border-line/60 bg-bg-panel/60 px-3 py-1.5 text-[11px] text-ink-soft">
+          {t('changesIgnoredTip')}
         </div>
       )}
       {layout === 'inline' ? (

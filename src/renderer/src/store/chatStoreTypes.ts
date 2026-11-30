@@ -729,16 +729,22 @@ export interface ChatState {
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
   ): Promise<'steered' | 'queued' | 'sent' | 'blocked'>;
+  /** 统一异步投递/排队入口：已归档阻止并提示；回合在途或队列非空 → 等待权威入队并弹提示；空闲且队空 → 等待引擎受理。
+   *  所有非 Composer 面板/按钮/调试数据/批注/录制/diff 批注发往会话的入口均应走本方法。 */
+  deliverOrQueuePrompt(
+    sessionId: string,
+    opts: import('./promptDelivery').DeliverPromptOptions,
+  ): Promise<import('./promptDelivery').DeliverPromptOutcome>;
   enqueue(text: string, attachments?: string[], selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec): void;
-  /** Enqueue into a specific session（PermissionSheet 补充说明 / 定时任务忙碌插入用）。
-   *  extra.source='cron' 时队列项带 ⏰ 定时任务角标。 */
+  /** Enqueue into a specific session（PermissionSheet 补充说明 / 定时任务忙碌插入 / 调试数据排队用）。
+   *  extra.source='cron' 时队列项带 ⏰ 定时任务角标；返回 Promise<boolean> 供权威确认。 */
   enqueueTo(
     sessionId: string,
     text: string,
     attachments?: string[],
     selections?: ChatSelection[],
-    extra?: Partial<Pick<QueuedMessage, 'id' | 'source' | 'cronTaskName' | 'goal' | 'xagentDispatch'>>,
-  ): void;
+    extra?: import('./promptDelivery').EnqueueExtra,
+  ): Promise<boolean>;
   removeQueued(sessionId: string, id: string): void;
   moveQueued(sessionId: string, from: number, to: number): void;
   steerQueued(sessionId: string, id: string): Promise<'steering' | 'moved' | 'head' | 'sent' | 'none'>;

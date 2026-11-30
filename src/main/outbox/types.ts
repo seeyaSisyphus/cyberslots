@@ -1,4 +1,4 @@
-import type { ChatSelection, QueuedMessage } from '@shared/types';
+import type { ChatSelection, QueuedMessage, WebDebugCard } from '@shared/types';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
 
 export const MAX_OUTBOX_PER_SESSION = 200;
@@ -12,11 +12,17 @@ export interface OutboxEnqueueInput {
   text: string;
   attachments?: string[];
   selections?: ChatSelection[];
+  webDebugCard?: WebDebugCard;
   xagentDispatch?: XAgentDispatchSpec;
   source?: QueuedMessage['source'];
+  unattendedAuto?: boolean;
   goal?: boolean;
   cronTaskName?: string;
+  modelId?: string;
+  effort?: string;
   commandId?: string;
+  /** 空闲且存在停止/错误扣留闩锁时，用户主动提交新条目允许解除闩锁并按 FIFO 派发既有队首。 */
+  resumeHeldQueue?: boolean;
 }
 
 export type OutboxMoveDirection = 'up' | 'down' | number;

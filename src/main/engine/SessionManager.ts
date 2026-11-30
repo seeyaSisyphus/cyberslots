@@ -353,6 +353,8 @@ export class SessionManager implements SessionPort {
     onHandoffChanged: (sessionId, active) => this.queueCoordinator?.onSplitHandoffChanged(sessionId, active),
     onSteerCancelled: (sessionId, messageId, reason) =>
       this.queueCoordinator?.onSteerCancelled(sessionId, messageId, reason),
+    onAdapterEpochBumped: (sessionId, cancelledSteerCount) =>
+      this.queueCoordinator?.onAdapterEpochBumped(sessionId, cancelledSteerCount),
     toolCallExists: (sessionId, toolCallId) =>
       this.getMessages(sessionId).some((m) => m.kind === 'tool_call' && m.toolCallId === toolCallId),
     hasOpenToolCards: (sessionId, turnId) => messagesHaveOpenToolCards(this.getMessages(sessionId), turnId),
@@ -763,8 +765,8 @@ export class SessionManager implements SessionPort {
       dropTowerSnapshot: (sessionId) => this.dropTowerSnapshot(sessionId),
       emitLiveSnippet: (sessionId, snippet) => this.emitLiveSnippet(sessionId, snippet),
       onEngineEvent: (...args) => this.onEngineEvent(...args),
-      ensureRuntime: (s) => this.ensureRuntime(s),
-      startRuntime: (s) => this.startRuntime(s),
+      ensureRuntime: (s, opts) => this.ensureRuntime(s, opts),
+      startRuntime: (s, opts) => this.startRuntime(s, opts),
       trackStarting: (s, p) => this.trackStarting(s, p),
       buildAdapter: (meta, resumeSessionId, startupFacts, adapterEpoch) => this.buildAdapter(meta, resumeSessionId, startupFacts, adapterEpoch),
       injectPendingNativeHandover: (s, adapter) => this.injectPendingNativeHandover(s, adapter),
@@ -1214,8 +1216,8 @@ export class SessionManager implements SessionPort {
   }
 
   /** Lazily revive the engine process for sessions closed by app restart. */
-  private ensureRuntime(s: LiveSession): Promise<void> {
-    return this.runtimeLifecycle.ensureRuntime(s);
+  private ensureRuntime(s: LiveSession, opts?: { unattendedAuto?: boolean }): Promise<void> {
+    return this.runtimeLifecycle.ensureRuntime(s, opts);
   }
 
   /** Wait briefly for an async dispose on a suspended adapter. */
@@ -1233,13 +1235,19 @@ export class SessionManager implements SessionPort {
     return this.runtimeLifecycle.trackStarting(s, p);
   }
 
-  private async startRuntime(s: LiveSession): Promise<void> {
-    return this.runtimeLifecycle.startRuntime(s);
+  private async startRuntime(s: LiveSession, opts?: { unattendedAuto?: boolean }): Promise<void> {
+    return this.runtimeLifecycle.startRuntime(s, opts);
   }
 
   /** @param healBudget 本次启动链上还剩几次「模型失效自愈」机会。 */
-  private async startRuntimeInner(s: LiveSession, healBudget = 1): Promise<void> {
-    return this.runtimeLifecycle.startRuntimeInner(s, healBudget);
+  private async startRuntimeInner(
+    s: LiveSession,
+    healBudget = 1,
+    agySwitchBudget = 2,
+    desiredSwitchBudget = 2,
+    opts?: { unattendedAuto?: boolean },
+  ): Promise<void> {
+    return this.runtimeLifecycle.startRuntimeInner(s, healBudget, agySwitchBudget, desiredSwitchBudget, opts);
   }
 
   /** 登记「该事件世代已预期消亡」：换代后的残留帧只 debug/计数，不刷 WARN。
@@ -1700,6 +1708,7 @@ export class SessionManager implements SessionPort {
     selections?: ChatSelection[],
     dispatchSpec?: Parameters<SessionPromptCoordinator['steer']>[6],
     commandId?: string,
+    webDebugCard?: WebDebugCard,
   ): Promise<boolean> {
     const effectiveMessageId = messageId?.trim() ? messageId : this.nextId();
     return this.promptCoordinator.steer(
@@ -1711,6 +1720,7 @@ export class SessionManager implements SessionPort {
       selections,
       dispatchSpec,
       commandId,
+      webDebugCard,
     );
   }
 
@@ -1729,8 +1739,18 @@ export class SessionManager implements SessionPort {
     selections?: ChatSelection[],
     dispatchSpec?: Parameters<SessionPromptCoordinator['trackPendingSteerEcho']>[5],
     commandId?: string,
+    webDebugCard?: WebDebugCard,
   ): void {
-    this.promptCoordinator.trackPendingSteerEcho(sessionId, messageId, text, attachments, selections, dispatchSpec, commandId);
+    this.promptCoordinator.trackPendingSteerEcho(
+      sessionId,
+      messageId,
+      text,
+      attachments,
+      selections,
+      dispatchSpec,
+      commandId,
+      webDebugCard,
+    );
   }
 
   /** 取消登记（注入被拒/会话关闭）：不回显、只清定时器。 */
@@ -2065,8 +2085,14 @@ export class SessionManager implements SessionPort {
 
   /** 定时任务在绑定会话忙碌时改为插入主进程 OutboxStore 排队队列（与用户手打排队同一
    *  FIFO，回合结束自动出队发送；原子持久化，应用重启不丢）；返回因果关联 commandId。 */
-  enqueueCron(sessionId: string, text: string, attachments: string[] | undefined, taskName: string): string {
-    return this.lifecycleOpsCoordinator.enqueueCron(sessionId, text, attachments, taskName);
+  enqueueCron(
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    taskName: string,
+    opts?: { modelId?: string; effort?: string; manual?: boolean },
+  ): string {
+    return this.lifecycleOpsCoordinator.enqueueCron(sessionId, text, attachments, taskName, opts);
   }
 
   readonly outbox: OutboxStore;
@@ -2095,6 +2121,11 @@ export class SessionManager implements SessionPort {
   /** 手机端引导已委托桌面的排队消息（session.steerQueued RPC）：转发渲染层 */
   steerRemoteQueued(sessionId: string, id: string, text: string): Promise<boolean> {
     return this.lifecycleOpsCoordinator.steerRemoteQueued(sessionId, id, text);
+  }
+
+  /** 当前会话是否处于用户停止扣留态（`userStopLatch`）或停止/撤回在途。 */
+  isUserStopped(sessionId: string): boolean {
+    return this.queueCoordinator?.isUserStopped(sessionId) === true || this.userStopPending.has(sessionId);
   }
 
   /** 手机端删除排队项（session.removeQueued RPC）：转发渲染层按 id 出队

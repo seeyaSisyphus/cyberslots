@@ -91,4 +91,47 @@ describe('QueuePanel 批注排队展示', () => {
       translate('webAnnSummaryMulti', { n: 2, first: '把主按钮改成金黄色' }),
     );
   });
+
+  it('调试数据排队项展示 4 类 webDebugCard 摘要而非原始报告，且隐藏编辑钮（普通项保留编辑钮）', async () => {
+    const host = await mountQueue([
+      {
+        id: 'q-net',
+        text: 'RAW_NETWORK_REPORT_SHOULD_NOT_SHOW',
+        webDebugCard: {
+          kind: 'network',
+          url: 'https://demo-app.example.com/ui',
+          n: 22,
+          prompt: '查监控点数据',
+        },
+      },
+      {
+        id: 'q-con',
+        text: 'RAW_CONSOLE_REPORT',
+        webDebugCard: { kind: 'console', url: 'https://demo-app.example.com/ui', n: 3 },
+      },
+      {
+        id: 'q-sto',
+        text: 'RAW_STORAGE_REPORT',
+        webDebugCard: { kind: 'storage', url: 'https://demo-app.example.com/ui', n: 4 },
+      },
+      {
+        id: 'q-mix',
+        text: 'RAW_MIXED_REPORT',
+        webDebugCard: { kind: 'mixed', url: 'https://demo-app.example.com/ui', n: 7, prompt: '联合排查' },
+      },
+      {
+        id: 'q-plain',
+        text: '普通排队消息',
+      },
+    ]);
+    expect(host.textContent).toContain('网络 · 22 条 · 查监控点数据');
+    expect(host.textContent).toContain('控制台 · 3 条');
+    expect(host.textContent).toContain('存储 · 4 条');
+    expect(host.textContent).toContain('Console+Network · 7 条 · 联合排查');
+    expect(host.textContent).not.toContain('RAW_NETWORK_REPORT_SHOULD_NOT_SHOW');
+    expect(host.textContent).not.toContain('RAW_CONSOLE_REPORT');
+    // 只有普通排队项显示编辑钮，4 条调试卡均不渲染编辑钮（防回填剥离 webDebugCard）
+    const editBtns = host.querySelectorAll(`button[aria-label="${translate('queueEdit')}"]`);
+    expect(editBtns).toHaveLength(1);
+  });
 });

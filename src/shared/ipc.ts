@@ -93,7 +93,7 @@ import type {
 import type { RaceViewModel } from './raceViewModel';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView, SettingsWritePatch } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
-import type { WebAnnotation, WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
+import type { WebAnnotation, WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingAttachResult, WebRecordingSnapshot, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset, WebNotifyEvent } from './webBrowser';
 export const IPC = {
   // renderer → main (invoke/handle)
   sessionCreate: 'session:create',
@@ -467,7 +467,6 @@ export const IPC = {
   /** 弹出窗 chrome 工具条：点击会话微胶囊，将主窗唤回前台并定位到该会话。 */
   webFocusSession: 'web:focus-session',
   webLocalStorage: 'web:local-storage',
-  webDomPick: 'web:dom-pick',
   // 外部窗口批注（来源 2 无 CDP 降级形态，V1.5）：枚举系统窗口 + 整窗原分辨率截图
   webExternalList: 'web:external-list',
   webExternalCapture: 'web:external-capture',
@@ -598,8 +597,8 @@ export interface SessionCreateRequest {
   engine: EngineId;
   cwd: string; // '' → chat mode (scratch dir)
   modelId?: string;
-  /** 新会话默认思考深度（本程序每引擎默认，随 meta 一起落盘）。 */
-  effort?: string;
+  /** 新会话默认思考深度（`undefined` = 继承引擎设置默认；`null` = 调用方已解析为无思考档，不再二次回灌引擎默认）。 */
+  effort?: string | null;
   permissionMode?: PermissionMode;
   /** 计划模式开关（与 permissionMode 正交，缺省 false）。 */
   planMode?: boolean;
@@ -965,8 +964,8 @@ export interface SessionPromptRequest {
   effort?: string;
   /** 对应的用户消息 id — 发送前拍逐提问快照（回退还原点）。 */
   userMessageId?: string;
-  /** user = 用户界面主动发送；auto = 定时/赛马/自动续跑等程序代发。
-   *  auto 在会话 running/awaiting 时会被主进程投递安全门拦截。 */
+  /** user = 用户界面主动发送；auto = 赛马/XAgent 回传/手动触发/自动续跑等程序代发；
+   *  cron = 无人值守定时触发（除与 auto 同等经过主进程安全门拦截外，同时禁止跨账号自动轮换）。 */
   origin?: PromptOrigin;
   /** dispatch = 到达引擎投递点即返回；完整回合仍由主进程 continuation 收尾。 */
   ack?: 'dispatch';
@@ -988,11 +987,15 @@ export interface OutboxEnqueueRequest {
   text: string;
   attachments?: string[];
   selections?: ChatSelection[];
+  webDebugCard?: WebDebugCard;
   xagentDispatch?: XAgentDispatchSpec;
   source?: QueuedMessage['source'];
+  unattendedAuto?: boolean;
   goal?: boolean;
   cronTaskName?: string;
   commandId?: string;
+  /** 空闲且存在停止/错误扣留闩锁时，用户主动提交新条目允许解除闩锁并按 FIFO 派发既有队首。 */
+  resumeHeldQueue?: boolean;
 }
 
 export type QueueSteerOutcome = 'steered' | 'dispatched' | 'rejected' | 'not-found';
@@ -2416,8 +2419,6 @@ export interface CyberSlotsApi {
   webStopFind(sessionId: string): Promise<void>;
   /** 当前页 localStorage 快照（value 已截 8KB；非 http 页/异常返回 null）。 */
   webLocalStorage(sessionId: string): Promise<{ entries: [string, string][] } | null>;
-  /** DOM 拾取：页面内点选元素返回 selector/组件定位/outerHTML；取消/超时返回 null。 */
-  webDomPick(sessionId: string): Promise<WebDomPickResult | null>;
   // --- 外部窗口批注（来源 2 无 CDP 降级形态，V1.5；desktopCapturer 枚举 + 整窗截图） ---
   /** 枚举可批注外部窗口（已排除 CyberSlots 自身与无标题窗口；带小缩略图）。 */
   webExternalList(): Promise<WebExternalWindow[]>;

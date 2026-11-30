@@ -25,6 +25,7 @@ export interface PendingSteerBoundary {
   text: string;
   attachments?: string[];
   selections?: import('@shared/types').ChatSelection[];
+  webDebugCard?: import('@shared/types').WebDebugCard;
   xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec;
   commandId?: string;
   activeTurnId?: number;
@@ -251,6 +252,14 @@ export class TurnOrdering {
 
   beginBoundaryDispatch(sessionId: string, messageId: string, commandId?: string): void {
     this.steerLifecycle.beginBoundaryDispatch(sessionId, messageId, commandId);
+  }
+
+  isBoundaryDispatchCancelled(sessionId: string, messageId: string): boolean {
+    return this.steerLifecycle.isBoundaryDispatchCancelled(sessionId, messageId);
+  }
+
+  lastTurnEndWasAborting(sessionId: string): boolean {
+    return this.steerLifecycle.lastTurnEndWasAborting(sessionId);
   }
 
   endBoundaryDispatch(sessionId: string, messageId: string): void {

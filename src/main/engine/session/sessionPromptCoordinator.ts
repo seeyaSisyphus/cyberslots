@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { projectBackgroundActivity } from '@shared/backgroundTask';
 import { capabilityOf } from '@shared/engineCapabilities';
 import {
+  isAutomatedPromptOrigin,
   isKnownEngineId,
   type AppSettings,
   type ChatSelection,
@@ -54,6 +55,7 @@ import type { RuntimeSnap } from './sessionEventRouter';
 import { assertTowerBaseSafe } from './sessionPersistenceHelpers';
 import type { SteerLifecycleCoordinator } from './steerLifecycleCoordinator';
 import type { SteerPolicy } from '@shared/steerPolicy';
+import { sanitizeWebDebugCard } from '@shared/webDebugCard';
 import type { TurnClock } from './turnClock';
 import type { TurnOrdering } from './turnOrdering';
 import type { CommandCausalityTracker } from './commandCausality';
@@ -87,7 +89,12 @@ export interface PromptHost {
     | 'flushAcceptedBoundaryAfterTurnClose'
     | 'queueBoundarySteer'
   > &
-    Partial<Pick<TurnOrdering, 'beginCancel' | 'beginBoundaryDispatch' | 'endBoundaryDispatch'>>;
+    Partial<
+      Pick<
+        TurnOrdering,
+        'beginCancel' | 'beginBoundaryDispatch' | 'endBoundaryDispatch' | 'isBoundaryDispatchCancelled' | 'lastTurnEndWasAborting'
+      >
+    >;
   readonly dispatchingCount: Map<string, number>;
   readonly worktreeOpsBusy: Set<string>;
   readonly pendingDispatchAborts: Map<string, Set<AbortController>>;
@@ -97,6 +104,7 @@ export interface PromptHost {
   readonly undoingSessions: Set<string>;
   readonly compactingSessions?: ReadonlySet<string>;
   readonly userStopPending: Set<string>;
+  readonly userStopPendingOpenTurn?: Set<string>;
   readonly turnOpen: Set<string>;
   readonly seedInflight: Map<string, Promise<unknown>>;
   readonly seedPreserve: Set<string>;
@@ -125,7 +133,7 @@ export interface PromptHost {
   cancelHostSubagent?: (subagentId: string, sessionId: string) => Promise<boolean> | undefined;
   notifyBuiltinMcpTurnEnded: (sessionId: string) => void;
   require: (sessionId: string) => LiveSession;
-  ensureRuntime: (s: LiveSession) => Promise<void>;
+  ensureRuntime: (s: LiveSession, opts?: { unattendedAuto?: boolean }) => Promise<void>;
   cancelTurnRetry: (sessionId: string, reason: 'user-cancel' | 'superseded' | 'session-closed') => void;
   turnRetryOf: (sessionId: string) => RetryRecord | undefined;
   appendUserMessageFromPrompt: (
@@ -444,6 +452,10 @@ export class SessionPromptCoordinator {
           );
       }
     }
+    const sanitizedWebDebugCard = sanitizeWebDebugCard(userMsgExtras?.webDebugCard);
+    if (userMsgExtras?.webDebugCard !== undefined) {
+      userMsgExtras = { ...userMsgExtras, webDebugCard: sanitizedWebDebugCard };
+    }
     if (userMsgExtras?.xagentDispatch !== undefined) {
       if (!live) throw new XAgentDispatchUnavailableError('session_not_found');
       const prepared = applyXAgentDispatchEnvelope({
@@ -459,9 +471,12 @@ export class SessionPromptCoordinator {
       userMsgExtras = prepared.extras;
     }
     if (!this.host.retryPromptMarkers.has(sessionId)) this.host.cancelTurnRetry(sessionId, 'superseded');
-    if (origin === 'user') this.host.onUserPromptDispatched?.(sessionId);
-    const causalOrigin = origin === 'auto' ? 'auto' : 'user';
-    const causalCommandId = this.host.commandCausality?.registerDispatch(commandId, sessionId, causalOrigin);
+    if (origin === 'user') {
+      this.host.userStopPending.delete(sessionId);
+      this.host.userStopPendingOpenTurn?.delete(sessionId);
+      this.host.onUserPromptDispatched?.(sessionId);
+    }
+    const causalCommandId = this.host.commandCausality?.registerDispatch(commandId, sessionId, origin);
     const ctrl = new AbortController();
     this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId, kind: 'prompt' });
     this.dispatchingBegin(sessionId);
@@ -480,6 +495,8 @@ export class SessionPromptCoordinator {
     };
     const markDispatched = (): void => {
       dispatched = true;
+      this.host.userStopPending.delete(sessionId);
+      this.host.userStopPendingOpenTurn?.delete(sessionId);
       if (origin === 'user') this.host.onUserTurnDispatched?.(sessionId);
       onAccepted?.();
       this.untrackPendingDispatchAbort(sessionId, ctrl);
@@ -636,7 +653,7 @@ export class SessionPromptCoordinator {
   private guardAutomatedPrompt(s: LiveSession, origin: PromptOrigin, skipAccountRecoveryWait = false): void {
     try {
       assertAutomatedPromptAllowed(s.meta.status, origin);
-      if (origin === 'auto' && !skipAccountRecoveryWait && (this.host.dispatchingCount.get(s.meta.id) ?? 0) > 1) {
+      if (isAutomatedPromptOrigin(origin) && !skipAccountRecoveryWait && (this.host.dispatchingCount.get(s.meta.id) ?? 0) > 1) {
         throw automatedPromptBlockedError('running', s.meta.id);
       }
     } catch (err) {
@@ -687,8 +704,7 @@ export class SessionPromptCoordinator {
     await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId));
     throwIfAborted(signal);
     this.guardAutomatedPrompt(s, origin, skipAccountRecoveryWait);
-    const unattendedAuto =
-      origin === 'auto' && !skipAccountRecoveryWait && !s.meta.raceId && s.meta.derivedKind !== 'xagent';
+    const unattendedAuto = origin === 'cron';
     this.host.agyRecovery.notePrompt(sessionId, {
       text,
       attachments,
@@ -772,7 +788,7 @@ export class SessionPromptCoordinator {
       throwIfAborted(signal);
     }
     const initialContextSeed = s.meta.contextSeed;
-    let runtime = this.abortable(signal, this.host.ensureRuntime(s));
+    let runtime = this.abortable(signal, this.host.ensureRuntime(s, { unattendedAuto }));
     const nativeSlash = isNativeSlashText(s.meta.engine, text, this.host.runtimeSnaps.get(sessionId)?.commands);
     const wt = s.meta.worktree;
     const roots = this.host.effectiveWorkspaceRoots(s.meta);
@@ -877,6 +893,7 @@ export class SessionPromptCoordinator {
           cleanupPreparedPrompt();
           if (
             attempt === 0 &&
+            !unattendedAuto &&
             this.host.hasNativeAccountRecovery(s.meta.engine) &&
             isAntigravityModelUnavailableError(err) &&
             this.host.agyRecovery.recoverModelUnavailableBeforeTurn
@@ -888,7 +905,7 @@ export class SessionPromptCoordinator {
             );
             if (switched) {
               throwIfAborted(signal);
-              runtime = this.abortable(signal, this.host.ensureRuntime(s));
+              runtime = this.abortable(signal, this.host.ensureRuntime(s, { unattendedAuto }));
               continue;
             }
           }
@@ -1077,6 +1094,8 @@ export class SessionPromptCoordinator {
         activeTurnAtStart || s.meta.status === 'running' || s.meta.status === 'awaiting' || this.host.turnOpen.has(sessionId);
       if (hasOpenTurn || !pendingAborted) {
         this.host.userStopPending.add(sessionId);
+        if (hasOpenTurn) this.host.userStopPendingOpenTurn?.add(sessionId);
+        else this.host.userStopPendingOpenTurn?.delete(sessionId);
         const preCancelTurnId = this.host.turnOpen.has(sessionId) ? this.host.activeTurnIdForCancel(sessionId) : 0;
         await s.adapter?.cancel();
         const postCancelTurnId = this.host.turnOpen.has(sessionId) ? this.host.activeTurnIdForCancel(sessionId) : 0;
@@ -1110,6 +1129,8 @@ export class SessionPromptCoordinator {
         }),
     });
     if (continued) {
+      this.host.userStopPending.delete(sessionId);
+      this.host.userStopPendingOpenTurn?.delete(sessionId);
       this.host.onUserPromptDispatched?.(sessionId);
       this.host.onUserTurnDispatched?.(sessionId);
     }
@@ -1125,6 +1146,7 @@ export class SessionPromptCoordinator {
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
     commandId?: string,
+    webDebugCard?: WebDebugCard,
   ): Promise<boolean> {
     if (this.host.undoingSessions.has(sessionId)) return false;
     if (this.host.compactingSessions?.has(sessionId)) return false;
@@ -1153,8 +1175,21 @@ export class SessionPromptCoordinator {
       dispatched = true;
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
+    const sanitizedWebDebugCard = sanitizeWebDebugCard(webDebugCard);
     try {
-      return await this.steerInner(sessionId, text, attachments, effectiveMessageId, ctrl.signal, markDispatched, displayText, selections, xagentDispatch, commandId);
+      return await this.steerInner(
+        sessionId,
+        text,
+        attachments,
+        effectiveMessageId,
+        ctrl.signal,
+        markDispatched,
+        displayText,
+        selections,
+        xagentDispatch,
+        commandId,
+        sanitizedWebDebugCard,
+      );
     } catch (err) {
       if (ctrl.signal.aborted && !dispatched) return false;
       throw err;
@@ -1207,11 +1242,15 @@ export class SessionPromptCoordinator {
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
     commandId?: string,
+    webDebugCard?: WebDebugCard,
   ): Promise<boolean> {
     throwIfAborted(signal);
     const s = this.host.require(sessionId);
     await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId));
     throwIfAborted(signal);
+    if (this.host.userStopPending.has(sessionId) || this.host.isCancelling?.(sessionId) === true) {
+      return false;
+    }
     const steerable = asSteerable(s.adapter);
     if (!steerable) return false;
     const confirmable = this.host.steerPolicyOf
@@ -1231,11 +1270,15 @@ export class SessionPromptCoordinator {
     }
     let ok = false;
     throwIfAborted(signal);
+    if (this.host.userStopPending.has(sessionId) || this.host.isCancelling?.(sessionId) === true) {
+      return false;
+    }
+    const epochBefore = s.adapterEpoch ?? 0;
     const preTurnOpen = this.host.turnOpen.has(sessionId);
     if (confirmable) {
-      this.trackPendingSteerEcho(sessionId, messageId, echoText, sendAttachments, selections, xagentDispatch, commandId);
+      this.trackPendingSteerEcho(sessionId, messageId, echoText, sendAttachments, selections, xagentDispatch, commandId, webDebugCard);
     }
-    if (!confirmable && commandId) {
+    if (!confirmable) {
       this.host.turnOrdering.beginBoundaryDispatch?.(sessionId, messageId, commandId);
     }
     try {
@@ -1244,12 +1287,15 @@ export class SessionPromptCoordinator {
           await this.abortable(signal, this.markPromptBestEffort(sessionId, s.meta.cwd, messageId, signal, true));
         }
         throwIfAborted(signal);
+        if (this.host.userStopPending.has(sessionId) || this.host.isCancelling?.(sessionId) === true) {
+          return false;
+        }
         markDispatched();
         const acceptTurnId = this.host.activeTurnIdForCancel(sessionId);
         this.host.onSteerDispatching?.(
           sessionId,
           messageId,
-          s.adapterEpoch ?? 0,
+          epochBefore,
           acceptTurnId > 0 ? acceptTurnId : undefined,
         );
         ok = await steerable.steer(sendText, sendAttachments, messageId);
@@ -1264,11 +1310,28 @@ export class SessionPromptCoordinator {
       this.host.agyRecovery.noteSteer(sessionId, text, attachments, s.meta.effort);
       const selExtra = {
         ...(selections?.length ? { selections } : {}),
+        ...(webDebugCard ? { webDebugCard } : {}),
         ...(xagentDispatch !== undefined ? { xagentDispatch } : {}),
         ...(commandId ? { commandId } : {}),
       };
+      const epochChanged = (s.adapterEpoch ?? 0) !== epochBefore;
+      const postTurnOpen = this.host.turnOpen.has(sessionId);
+      const stoppingNow = this.host.userStopPending.has(sessionId) || this.host.isCancelling?.(sessionId) === true;
+      const postTurnAborting = !postTurnOpen && this.host.turnOrdering.lastTurnEndWasAborting?.(sessionId) === true;
+      if (confirmable) {
+        if (epochChanged || stoppingNow || (preTurnOpen && !postTurnOpen && postTurnAborting)) {
+          this.host.onFallbackSteerCancelled?.(sessionId, messageId, 'engine');
+        }
+        return true;
+      }
       if (!confirmable) {
-        const postTurnOpen = this.host.turnOpen.has(sessionId);
+        if (this.host.turnOrdering.isBoundaryDispatchCancelled?.(sessionId, messageId)) {
+          return true;
+        }
+        if (epochChanged || stoppingNow) {
+          this.host.onFallbackSteerCancelled?.(sessionId, messageId, 'engine');
+          return true;
+        }
         if (preTurnOpen && !postTurnOpen) {
           this.host.turnOrdering.flushAcceptedBoundaryAfterTurnClose(sessionId, {
             messageId,
@@ -1277,18 +1340,30 @@ export class SessionPromptCoordinator {
             ...selExtra,
             boundaryReady: true,
           });
-          log.info('session', 'steer accepted as turn ended; echoed immediately after turn_end', {
-            sessionId,
-            messageId,
-          });
+          if (!postTurnAborting) {
+            log.info('session', 'steer accepted as turn ended; echoed immediately after turn_end', {
+              sessionId,
+              messageId,
+            });
+          }
         } else if (!postTurnOpen) {
-          this.host.turnOrdering.queueBoundarySteer(sessionId, {
-            messageId,
-            text: echoText,
-            attachments: sendAttachments,
-            ...selExtra,
-            boundaryReady: true,
-          });
+          if (postTurnAborting) {
+            this.host.turnOrdering.flushAcceptedBoundaryAfterTurnClose(sessionId, {
+              messageId,
+              text: echoText,
+              attachments: sendAttachments,
+              ...selExtra,
+              boundaryReady: true,
+            });
+          } else {
+            this.host.turnOrdering.queueBoundarySteer(sessionId, {
+              messageId,
+              text: echoText,
+              attachments: sendAttachments,
+              ...selExtra,
+              boundaryReady: true,
+            });
+          }
         } else {
           const activeTurnId = this.host.activeTurnIdForCancel(sessionId);
           this.host.turnOrdering.queueBoundarySteer(sessionId, { messageId, text: echoText, attachments: sendAttachments, ...selExtra, activeTurnId });
@@ -1296,7 +1371,7 @@ export class SessionPromptCoordinator {
       }
       return true;
     } finally {
-      if (!confirmable && commandId) {
+      if (!confirmable) {
         this.host.turnOrdering.endBoundaryDispatch?.(sessionId, messageId);
       }
     }
@@ -1314,8 +1389,18 @@ export class SessionPromptCoordinator {
     selections?: ChatSelection[],
     xagentDispatch?: XAgentDispatchSpec,
     commandId?: string,
+    webDebugCard?: WebDebugCard,
   ): void {
-    this.host.steerEcho.track(sessionId, messageId, text, attachments, selections, xagentDispatch, commandId);
+    this.host.steerEcho.track(
+      sessionId,
+      messageId,
+      text,
+      attachments,
+      selections,
+      xagentDispatch,
+      commandId,
+      sanitizeWebDebugCard(webDebugCard),
+    );
   }
 
   cancelPendingSteerEcho(sessionId: string, messageId: string, preserveLateConfirmation = false): void {
@@ -1352,6 +1437,8 @@ export class SessionPromptCoordinator {
     let goalDispatched = false;
     const markDispatched = (): void => {
       goalDispatched = true;
+      this.host.userStopPending.delete(sessionId);
+      this.host.userStopPendingOpenTurn?.delete(sessionId);
       if (!skipAccountRecoveryWait) {
         this.host.onUserPromptDispatched?.(sessionId);
         this.host.onUserTurnDispatched?.(sessionId);

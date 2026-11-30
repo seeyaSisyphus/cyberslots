@@ -30,8 +30,10 @@ import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useSessionId } from './sessionScope';
 import { resolveUserBubbleLayout } from '@shared/userBubbleLayout';
+import { sanitizeWebDebugCard } from '@shared/webDebugCard';
 import { useStreamRenderCtx } from './streamContext';
 import { UserMessageFlagBadge } from './UserMessageFlagBadge';
+import { WebDebugMagicCard } from './WebDebugMagicCard';
 
 const STATUS_LABEL_KEY: Record<string, MobileMsgKey> = {
   pending: 'statusPending',
@@ -847,15 +849,17 @@ function UserMessageBubble({
   const documentNames = msg.documentNames ?? [];
   const documentPlaceholders = Math.max(0, (msg.documentCount ?? 0) - documentNames.length);
   const hasDocumentBlock = documentNames.length > 0 || documentPlaceholders > 0;
+  const debugCard = useMemo(() => sanitizeWebDebugCard(msg.webDebugCard), [msg.webDebugCard]);
 
   const layout = resolveUserBubbleLayout({
-    text: msg.text,
+    text: debugCard ? '' : msg.text,
     previews,
     imageCount: msg.imageCount,
     documentNames,
     // 只有张数时也必须走「实体块」排版（等宽环带 + 8px 下边缘），
     // 否则纯文档占位会落到纯文本内边距上（契约 239/165 单一真源）。
     hasDocuments: hasDocumentBlock,
+    webDebugCard: debugCard,
     hasAnnotationCards: standaloneAnnRefs.length > 0,
   });
 
@@ -920,7 +924,7 @@ function UserMessageBubble({
           </div>
         )}
         {standaloneAnnRefs.length > 0 && (
-          <div className={`flex flex-wrap gap-1.5 ${msg.text.trim() ? 'mb-2' : ''}`}>
+          <div className={`flex flex-wrap gap-1.5 ${debugCard || msg.text.trim() ? 'mb-2' : ''}`}>
             {standaloneAnnRefs.map((selRef) => (
               <SelRefChip
                 key={selRef.id}
@@ -930,7 +934,8 @@ function UserMessageBubble({
             ))}
           </div>
         )}
-        {!!msg.text && (
+        {debugCard && <WebDebugMagicCard card={debugCard} rawText={msg.text} />}
+        {!debugCard && !!msg.text && (
         <>
         <div className="relative">
           <div

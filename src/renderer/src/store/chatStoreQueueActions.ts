@@ -18,11 +18,13 @@ import {
   bridgeRemoveQueued,
   bridgeSteerQueued,
 } from './outboxBridge';
+import { deliverOrQueuePromptImpl, isSessionPromptInFlight } from './promptDelivery';
 import { showToast } from './toastStore';
 
 export type ChatQueueActions = Pick<
   ChatState,
   | 'steerLive'
+  | 'deliverOrQueuePrompt'
   | 'enqueue'
   | 'enqueueTo'
   | 'removeQueued'
@@ -36,16 +38,21 @@ export type ChatQueueActions = Pick<
 
 export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueueActions {
   return {
+    deliverOrQueuePrompt(sessionId, opts) {
+      return deliverOrQueuePromptImpl(get, sessionId, opts);
+    },
+
     async steerLive(sessionId, text, attachments, selections, xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec) {
-      const status = get().sessions.find((m) => m.id === sessionId)?.status;
-      // 空闲/出错会话没有可注入的回合 — 直接作为新提问发送。
-      if (status !== 'running' && status !== 'awaiting' && !get().sending[sessionId] && !get().dispatching[sessionId]) {
-        void get()
-          // 与 steerQueued 的空闲分支同口径：附件与选区一并直发，不能只发正文
-          //（Composer 已清空本地草稿，丢了就找不回）。
-          .sendPromptTo(sessionId, text, attachments, undefined, selections, undefined, 'user', undefined, xagentDispatch)
-          .catch((err) => rlog.error('chat', 'steer idle direct send failed', { sessionId }, err));
-        return 'sent';
+      // 空闲/出错会话没有可注入的回合 — 走统一投递/排队入口（队列非空时保 FIFO 并解除扣留，队空直发并携带完整附件与选区）。
+      if (!isSessionPromptInFlight(get(), sessionId)) {
+        const outcome = await deliverOrQueuePromptImpl(get, sessionId, {
+          text,
+          attachments,
+          selections,
+          xagentDispatch,
+          queuedMessage: false,
+        });
+        return outcome === 'queued' ? 'queued' : outcome === 'blocked' ? 'blocked' : 'sent';
       }
       let ok = false;
       try {
@@ -84,18 +91,18 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
       }
       if (ok) return 'steered';
       // 降级入队必须连同附件与选区 —— 只 enqueue 正文会把它们静默丢掉。
-      get().enqueueTo(sessionId, text, attachments, selections, { xagentDispatch });
+      void get().enqueueTo(sessionId, text, attachments, selections, { xagentDispatch });
       return 'queued';
     },
 
     enqueue(text, attachments, selections, xagentDispatch?: import('@shared/xagentDispatch').XAgentDispatchSpec) {
       const { activeSessionId } = get();
       if (!activeSessionId) return;
-      get().enqueueTo(activeSessionId, text, attachments, selections, { xagentDispatch });
+      void get().enqueueTo(activeSessionId, text, attachments, selections, { xagentDispatch });
     },
 
     enqueueTo(sessionId, text, attachments, selections, extra) {
-      bridgeEnqueue(set, sessionId, text, attachments, selections, extra, (err) => {
+      return bridgeEnqueue(set, sessionId, text, attachments, selections, extra, (err) => {
         if (!isXAgentDispatchUnavailableError(err)) return;
         set((s) => ({
           composerDrafts: {

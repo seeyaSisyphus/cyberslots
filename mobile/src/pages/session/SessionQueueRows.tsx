@@ -1,11 +1,22 @@
 import type { MutableRefObject, TouchEvent } from 'react';
 import { ArrowUp, FileText, GripVertical, Paperclip, Pencil, Trash2, X } from 'lucide-react';
 import { formatSelectionQueuePreview } from '@shared/selectionChips';
+import { formatWebDebugCardQueuePreview, type WebDebugCardLabelT } from '@shared/webDebugCard';
 import type { QueuedMessage } from '../../store/remoteStore';
 import { useT } from '../../i18n';
 import { BrandSpinner } from '../../components/BrandSpinner';
 import { RaceHorse } from '../../components/RaceHorse';
 import { QueueFlagBadge } from '../../components/QueueFlagBadge';
+
+/** 移动端队列行与折叠摘要共用的标题格式化：调试卡走摘要、选区/批注走胶囊可读预览。 */
+export function formatMobileQueueRowLabel(
+  q: Pick<QueuedMessage, 'text' | 'selections' | 'webDebugCard'>,
+  t: WebDebugCardLabelT,
+): string {
+  return q.webDebugCard
+    ? formatWebDebugCardQueuePreview(q.webDebugCard, t)
+    : formatSelectionQueuePreview(q.text, q.selections);
+}
 
 export interface SessionQueueRowsProps {
   displayQueue: readonly QueuedMessage[];
@@ -83,7 +94,7 @@ export function SessionQueueRows({
               <GripVertical size={13} />
             </button>
             <span className="min-w-0 flex-1 truncate leading-[20px]" style={{ color: 'var(--ink)' }}>
-              {formatSelectionQueuePreview(q.text, q.selections)}
+              {formatMobileQueueRowLabel(q, t)}
             </span>
             {q.selections?.some((s) => s.kind === 'race_artifact') && (
               <span className="flex shrink-0 items-center gap-0.5 self-center rounded px-1 py-0.5 text-[10px]" style={{ background: 'var(--bg-panel)', color: 'var(--accent)' }}>
@@ -139,16 +150,18 @@ export function SessionQueueRows({
                 <ArrowUp size={12} className="rotate-45" />
               </button>
             )}
-            {/* 引导中的行隐藏编辑/删除（与桌面 Composer 同口径） */}
+            {/* 引导中的行隐藏编辑/删除；含 webDebugCard 的调试卡不允许拆回纯文本输入框（防剥元数据）。 */}
             {!steering && (
               <>
-                <button
-                  onClick={() => onEditQueuedItem(q)}
-                  className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint active:opacity-60"
-                  aria-label={t('goalEdit')}
-                >
-                  <Pencil size={12} />
-                </button>
+                {!q.webDebugCard && (
+                  <button
+                    onClick={() => onEditQueuedItem(q)}
+                    className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint active:opacity-60"
+                    aria-label={t('goalEdit')}
+                  >
+                    <Pencil size={12} />
+                  </button>
+                )}
                 <button
                   onClick={() => onDeleteQueuedItem(q)}
                   className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint active:opacity-60"

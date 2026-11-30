@@ -38,7 +38,7 @@ import type { ApprovalTracker } from './approvalTracker';
 import type { RelayLeg } from './relayLeg';
 import { MAX_SEND_TEXT_CHARS, REMOTE_TERMINAL_PREFIX } from './rpcHandler';
 import { projectEnvelopeResync, projectSessionOrderingEvent } from './sessionOrderingProjection';
-import { pickQueueAttachmentFields, pickQueueSelectionFields, pickQueueXAgentFields } from './settingsProjection';
+import { pickQueueAttachmentFields, pickQueueSelectionFields, pickQueueWebDebugCardFields, pickQueueXAgentFields } from './settingsProjection';
 import type { TaskProgressCoalescer } from './taskProgressCoalescer';
 import type { ThinkingBuffer } from './laneStreamTracker';
 
@@ -370,6 +370,15 @@ export function ingestRemoteEnvelopeImpl(remote: RemoteEnvelopeHost, env: Engine
         }
       }
       break;
+    case 'steer.cancelled':
+      if (meta && isRemoteEventVisible(meta)) {
+        remote.push('session.steerCancelled', {
+          sessionId: env.sessionId,
+          messageId: ev.messageId,
+          reason: ev.reason,
+        });
+      }
+      break;
     case 'usage.update':
       // 上下文占用（手机端 ContextRing 数据源）：已在 foldSessionRuntime 更新 fold.usage，
       // 这里推送 runtime 视图及独立 usage.update 出口。
@@ -475,6 +484,7 @@ export function handleQueuesSyncImpl(
         text: it.text,
         ...pickQueueAttachmentFields(it),
         ...pickQueueSelectionFields(it),
+        ...pickQueueWebDebugCardFields(it),
         ...pickQueueXAgentFields(it),
         steering: it.steering === true ? true : undefined,
         steerAcked: it.steerAcked === false ? false : undefined,
@@ -504,6 +514,7 @@ export function handleQueueConsumedImpl(
       text: it.text.slice(0, MAX_SEND_TEXT_CHARS),
       ...pickQueueAttachmentFields(it),
       ...pickQueueSelectionFields(it),
+      ...pickQueueWebDebugCardFields(it),
       ...pickQueueXAgentFields(it),
       goal: it.goal === true ? true : undefined,
     },

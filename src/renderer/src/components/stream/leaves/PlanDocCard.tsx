@@ -3,7 +3,7 @@
  * 从 MessageItem.tsx 抽出至 stream/leaves/（设计 §3.5 宿主叶子）。
  */
 
-import { useState } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import { Check, Copy, Download, GitBranch, Lightbulb, Maximize2, Minimize2, Play, X } from 'lucide-react';
 
 import type { UnifiedMessage } from '@shared/types';
@@ -12,7 +12,13 @@ import { isPlanWorktreeIsolateBusy, usePlanWorktreeIsolate } from '../../../hook
 import { useT } from '../../../i18n';
 import { downloadMarkdown, extractPlanTitle } from '../../../planDoc';
 import { useChatStore } from '../../../store/chatStore';
+import {
+  isPlanImplementing,
+  runPlanImplementSingleFlight,
+  subscribePlanImplement,
+} from '../../../store/promptDelivery';
 import { useRaceStore } from '../../../store/raceStore';
+import { showToast } from '../../../store/toastStore';
 import { BrandSpinner } from '../../brand';
 import ColumnOverlay from '../../ColumnOverlay';
 import MdLink from '../../MdLink';
@@ -54,6 +60,10 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
   const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
   const hasWorktree = useChatStore((s) => Boolean(s.sessions.find((m) => m.id === sessionId)?.worktree));
   const [modalOpen, setModalOpen] = useState(false);
+  const implementing = useSyncExternalStore(
+    subscribePlanImplement,
+    () => isPlanImplementing(sessionId),
+  );
   const { isCopied, copy: copyText } = useCopyFeedback();
   const planWt = usePlanWorktreeIsolate({
     sessionId,
@@ -72,23 +82,38 @@ export function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, {
   };
 
   const implement = (): void => {
-    if (isPlanWorktreeIsolateBusy(sessionId)) return;
-    // 一次性按钮：先落标记（按钮随即隐藏并随消息持久化），再触发实施。
-    useChatStore.getState().markPlanImplemented(sessionId, msg.id);
-    if (msg.planExitRequestId) {
-      // opencode plan_exit 原生通道：answer Yes → opencode 内部切 build agent + 注入实施 prompt。
-      void useChatStore.getState().answerPermissionTo(sessionId, msg.planExitRequestId, 'Yes');
-    } else {
-      // 旧路径（codex 等正文流提升的 planDoc）：手动退 plan + 发实施指令。
-      void setPlanMode(false);
-      setTimeout(() => void useChatStore.getState().sendPromptTo(sessionId, t('planImplementPrompt')), 300);
-    }
+    if (isPlanWorktreeIsolateBusy(sessionId) || isPlanImplementing(sessionId)) return;
+    void runPlanImplementSingleFlight(sessionId, async () => {
+      try {
+        if (msg.planExitRequestId) {
+          // opencode plan_exit 原生通道：等待应答成功后再落已实施标记，失败保留按钮可重试。
+          await useChatStore.getState().answerPermissionTo(sessionId, msg.planExitRequestId, 'Yes');
+          useChatStore.getState().markPlanImplemented(sessionId, msg.id);
+          return;
+        }
+        // 旧路径（codex 等正文流提升的 planDoc）：手动退 plan + 统一投递/排队入口（防 300ms 窗口忙态撞车），
+        // 仅在权威受理（sent / queued）后才落已实施标记，失败或阻塞保留按钮可重试。
+        await setPlanMode(false, sessionId);
+        await new Promise<void>((resolve) => setTimeout(resolve, 300));
+        const outcome = await useChatStore.getState().deliverOrQueuePrompt(sessionId, {
+          text: t('planImplementPrompt'),
+        });
+        if (outcome === 'sent' || outcome === 'queued') {
+          useChatStore.getState().markPlanImplemented(sessionId, msg.id);
+        }
+      } catch (err) {
+        const detail = (err instanceof Error ? err.message : String(err ?? ''))
+          .replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '')
+          .trim();
+        showToast({ message: detail || t('planReviewFailed'), kind: 'warn' });
+      }
+    });
   };
 
   // 「按此计划实施」按钮本体：完整卡片态放进卡片内部底部；预览收起态（单行小条）放进小条内。
   // 描边胶囊低调样式（对齐 PermissionSheet 次级按钮），不用明黄 accent 实心；planImplemented 后永久隐藏。
-  const implementBusy = busy || planWt.busy;
-  const isolateBusy = isolateActionBusy || planWt.busy;
+  const implementBusy = busy || planWt.busy || implementing;
+  const isolateBusy = isolateActionBusy || planWt.busy || implementing;
   const implementButton = !msg.streaming && !isRaceRole && !msg.planImplemented && (
     <Tip content={planWt.busy ? t('worktreeIsolatePlanBusy') : t('running')} disabled={!implementBusy}>
     <button

@@ -21,6 +21,7 @@ import { composerSwarmKind, isComposerPermissionActive, type ComposerActionId } 
 import { canSessionTriggerXAgent, withoutXAgentDispatchId } from '@shared/xagentDispatch';
 import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
+import { isPromptInFlightFlags } from '../store/promptDelivery';
 import { COMPOSER_BAR_PL, COMPOSER_TOP_RAILS_MX } from './chatColumnLayout';
 import { engineDefaultsToGoalSupported, engineSupportsGoalLiveEdit, engineSupportsMagicKeywords } from '@shared/engineCapabilities';
 import { engineEffortControl, engineUsesOmpCatalog, type EffortControlVariant } from '@shared/engines';
@@ -235,7 +236,6 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
     if (meta && !xagentSessionCapable) onXAgentSpecChange(undefined);
   }, [canXAgent, meta, onXAgentSpecChange, xagentSessionCapable]);
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
-  const sendPrompt = useChatStore((s) => s.sendPrompt);
   const selections = useChatStore((s) => s.selections[sessionId] ?? NO_SELECTIONS);
   const cancel = useChatStore((s) => s.cancel);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
@@ -248,8 +248,8 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
   // 在途发送（含启动期等待投递）也算忙 — 后续消息走排队，避免并发 prompt。
   const busy = meta?.status === 'running' || meta?.status === 'awaiting' || sending;
   // 广义在途 = 回合在跑（busy，可停）或投递在途/回退事务（无可停）——
-  // 排队/占位/按钮指示用它；停止按钮仍只看 busy。
-  const inFlight = busy || dispatching || undoing;
+  // 与 promptDelivery / SideChatPanel / steerLive 共用同一判据真源；停止按钮仍只看 busy。
+  const inFlight = isPromptInFlightFlags({ status: meta?.status, sending, dispatching, undoing });
   // 引擎启动中：不再拦发送 — 主进程 prompt 会等启动完成后自动投递
   //（ws-b 同款体验：输入永不禁用，首条消息后台补投）。
   const starting = meta?.status === 'starting';
@@ -364,7 +364,6 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
       setSwarmMode,
       setCtxFullOpen,
       collapseExpanded,
-      sendPrompt,
       xagentDispatch: xagentController.spec,
       clearXAgentDraft: xagentController.clear,
       t,
@@ -499,6 +498,10 @@ function Composer({ sessionId }: { sessionId: string }): JSX.Element {
             }}
             onEditItem={(item) => {
               if (archived) return;
+              if (item.webDebugCard) {
+                showToast({ message: t('queueDebugCardEditBlocked'), kind: 'warn' });
+                return;
+              }
               media.restoreMessage(item.text, item.attachments, item.selections);
               onXAgentSpecChange(item.goal ? undefined : withoutXAgentDispatchId(item.xagentDispatch));
               if (item.goal) setXagentOpen(false);

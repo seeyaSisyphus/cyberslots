@@ -37,7 +37,7 @@ describe('OutboxStore', () => {
     });
     store1.enqueue({ sessionId: 's1', id: 'm1', text: 'first', goal: true });
     store1.setSteering('s1', 'm1', true, true);
-    store1.enqueue({ sessionId: 's1', id: 'm2', text: 'second', source: 'cron', cronTaskName: 'nightly' });
+    store1.enqueue({ sessionId: 's1', id: 'm2', text: 'second', source: 'cron', cronTaskName: 'nightly', effort: ' high ' });
     store1.flushSync();
     store1.dispose();
 
@@ -51,7 +51,7 @@ describe('OutboxStore', () => {
     expect(loaded[0]?.steering).toBeUndefined();
     expect(loaded[0]?.steerAcked).toBeUndefined();
     expect(loaded[0]?.commandId).toBeTruthy();
-    expect(loaded[1]).toMatchObject({ id: 'm2', source: 'cron', cronTaskName: 'nightly' });
+    expect(loaded[1]).toMatchObject({ id: 'm2', source: 'cron', cronTaskName: 'nightly', effort: 'high' });
     store2.dispose();
   });
 
@@ -147,7 +147,7 @@ describe('OutboxStore', () => {
         s1: [
           null,
           { id: '', text: 'bad' },
-          { id: 'ok1', text: 'hello', steering: true, steerAcked: false, source: 'cron', cronTaskName: 't1' },
+          { id: 'ok1', text: 'hello', steering: true, steerAcked: false, source: 'cron', cronTaskName: 't1', modelId: ' kimi-k2 ', effort: ' high ' },
         ],
         empty: [],
       },
@@ -162,7 +162,82 @@ describe('OutboxStore', () => {
         createdAt: 42,
         source: 'cron',
         cronTaskName: 't1',
+        modelId: 'kimi-k2',
+        effort: 'high',
       },
+    ]);
+  });
+
+  it('persists, reloads, clones, and sanitizes webDebugCard cleanly', () => {
+    const file = makeTempFile();
+    const card = {
+      kind: 'network' as const,
+      url: 'https://demo-app.example.com/ui',
+      n: 22,
+      prompt: '检查监控接口',
+      summary: ['GET /monitor 200'],
+    };
+    const store = new OutboxStore({ filePath: file, debounceMs: 0 });
+    store.enqueue({ sessionId: 's1', id: 'net-1', text: 'raw network report', webDebugCard: card });
+    store.flushSync();
+    expect(store.get('s1')[0]?.webDebugCard).toEqual(card);
+    store.dispose();
+
+    const reloaded = new OutboxStore({ filePath: file, debounceMs: 0 });
+    expect(reloaded.get('s1')[0]?.webDebugCard).toEqual(card);
+    reloaded.dispose();
+
+    // Malformed webDebugCard is stripped rather than poisoning the queued item
+    const sanitized = sanitizeOutboxRecord(
+      {
+        s1: [
+          { id: 'bad-card', text: 'keep text', webDebugCard: { kind: 'bogus', url: 123, n: -5 } },
+          { id: 'good-card', text: 'keep card', webDebugCard: card },
+        ],
+      },
+      { maxPerSession: 10, stripTransientSteer: true, now: () => 1, newId: () => 'c1' },
+    );
+    expect(sanitized.get('s1')?.[0]?.webDebugCard).toBeUndefined();
+    expect(sanitized.get('s1')?.[1]?.webDebugCard).toEqual(card);
+  });
+
+  it('persists, reloads, clones, and sanitizes unattendedAuto boolean (preserving explicit false)', () => {
+    const file = makeTempFile();
+    const store = new OutboxStore({ filePath: file, debounceMs: 0 });
+    store.enqueue({ sessionId: 's1', id: 'cron-sched', text: 'sched', source: 'cron', unattendedAuto: true, cronTaskName: 'nightly' });
+    store.enqueue({ sessionId: 's1', id: 'cron-manual', text: 'manual', source: 'cron', unattendedAuto: false, cronTaskName: 'run-now' });
+    store.enqueue({ sessionId: 's1', id: 'cron-legacy', text: 'legacy', source: 'cron', cronTaskName: 'old' });
+    store.flushSync();
+
+    expect(store.get('s1').map((m) => [m.id, m.unattendedAuto])).toEqual([
+      ['cron-sched', true],
+      ['cron-manual', false],
+      ['cron-legacy', undefined],
+    ]);
+    store.dispose();
+
+    const reloaded = new OutboxStore({ filePath: file, debounceMs: 0 });
+    expect(reloaded.get('s1').map((m) => [m.id, m.unattendedAuto])).toEqual([
+      ['cron-sched', true],
+      ['cron-manual', false],
+      ['cron-legacy', undefined],
+    ]);
+    reloaded.dispose();
+
+    const sanitized = sanitizeOutboxRecord(
+      {
+        s1: [
+          { id: 'c1', text: 'a', source: 'cron', unattendedAuto: false },
+          { id: 'c2', text: 'b', source: 'cron', unattendedAuto: true },
+          { id: 'c3', text: 'c', source: 'cron', unattendedAuto: 'false' },
+        ],
+      },
+      { maxPerSession: 10, stripTransientSteer: true, now: () => 1, newId: () => 'cmd' },
+    );
+    expect(sanitized.get('s1')?.map((m) => [m.id, m.unattendedAuto])).toEqual([
+      ['c1', false],
+      ['c2', true],
+      ['c3', undefined],
     ]);
   });
 });

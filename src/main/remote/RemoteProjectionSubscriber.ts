@@ -13,7 +13,7 @@ import type { AppSettings, QueuedMessage, SessionMeta } from '@shared/types';
 import type { DomainEventBus } from '../app/domainEventBus';
 import type { SettingsStore } from '../config/settings';
 import type { RemoteService } from './remoteService';
-import { pickQueueXAgentFields, toPublicSettings } from './settingsProjection';
+import { pickQueueWebDebugCardFields, pickQueueXAgentFields, toPublicSettings } from './settingsProjection';
 import { stripXAgentTaskPayloadsForRemote } from './xagentRpc';
 
 export interface RemoteProjectionSessionsPort {
@@ -66,6 +66,7 @@ export function toRemoteQueuedItem(q: QueuedMessage, lang: 'zh' | 'en'): RemoteQ
     text: q.text,
     ...projectQueuedAttachments(q.attachments),
     ...(selRefs ? { selections: selRefs } : {}),
+    ...pickQueueWebDebugCardFields(q),
     ...(q.steering ? { steering: true } : {}),
     ...(q.steerAcked === false ? { steerAcked: false } : {}),
     ...(q.goal ? { goal: true } : {}),
@@ -80,6 +81,7 @@ export function toRemoteQueueConsumedItem(item: QueuedMessage, lang: 'zh' | 'en'
     text: item.text,
     ...projectQueuedAttachments(item.attachments),
     ...(selRefs ? { selections: selRefs } : {}),
+    ...pickQueueWebDebugCardFields(item),
     ...(item.goal ? { goal: true } : {}),
     ...pickQueueXAgentFields(item),
   };

@@ -3846,6 +3846,18 @@
         "scripts/engine-candidate-eval.mjs",
         "scripts/engine-evidence.mjs"
       ]
+    },
+    "728": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/store/promptDelivery.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/store/promptDelivery.ts",
+        "src/renderer/src/components/composer/composerSendAction.ts",
+        "src/renderer/src/components/WebDebugDrawer.tsx",
+        "mobile/src/pages/session/mobilePromptDelivery.ts"
+      ]
     }
   }
 }

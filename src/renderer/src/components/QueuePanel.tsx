@@ -10,6 +10,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ArrowUp, Clock, GripVertical, Paperclip, Pencil, Trash2, X } from 'lucide-react';
 
 import type { ChatSelection } from '@shared/types';
+import { formatWebDebugCardQueuePreview } from '@shared/webDebugCard';
 import { formatXAgentDelegationLabel, sanitizeXAgentDispatch } from '@shared/xagentDispatch';
 import { useChatStore, type QueuedMessage } from '../store/chatStore';
 import { useT, type MsgKey } from '../i18n';
@@ -23,11 +24,14 @@ import { QueueFlagBadge } from './QueueFlagBadge';
 
 const EMPTY_QUEUE: QueuedMessage[] = [];
 
-/** 队列行展示标题：正文为空时按选区/批注摘要或附件计数兜底，避免批注排队显示为空白。 */
+/** 队列行展示标题：调试数据优先按魔法贴摘要展示；正文为空时按选区/批注摘要或附件计数兜底。 */
 function queueItemLabel(
   item: QueuedMessage,
   t: (key: MsgKey, params?: Record<string, string | number>) => string,
 ): string {
+  if (item.webDebugCard) {
+    return formatWebDebugCardQueuePreview(item.webDebugCard, t);
+  }
   if (item.text.trim()) return item.text;
   const sels = item.selections ?? [];
   const anns = sels.filter(isAnnotationSelection);
@@ -101,8 +105,7 @@ export function QueuePanel({
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      {/* 行条网格五槽（契约 542）：行首 16px 类别图标 → 标题 36px，尾标箭头恒在 R-32，
-          与待办/变更/后台任务同一条垂线（此前 arrow 在行尾、外壳用 px-3，右缘比同类凸出 20px）。 */}
+      {/* 行条网格（设计 1）：行首 16px 类别图标 → 标题 36px → 内联箭头，左右对称 12px。 */}
       <RailHeaderRow
         icon={<Clock size={13} strokeWidth={2} />}
         iconTone="text-ink-soft"
@@ -265,15 +268,17 @@ export function QueuePanel({
               )}
               {!item.steering && steeringId !== item.id && (
                 <>
-                  <Tip content={t('queueEdit')}>
-                    <button
-                      onClick={() => onEditItem(item)}
-                      aria-label={t('queueEdit')}
-                      className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                    >
-                      <Pencil size={12} />
-                    </button>
-                  </Tip>
+                  {!item.webDebugCard && (
+                    <Tip content={t('queueEdit')}>
+                      <button
+                        onClick={() => onEditItem(item)}
+                        aria-label={t('queueEdit')}
+                        className="flex h-5 w-5 shrink-0 items-center justify-center self-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                      >
+                        <Pencil size={12} />
+                      </button>
+                    </Tip>
+                  )}
                   <Tip content={t('remove')}>
                     <button
                       onClick={() => removeQueued(sessionId, item.id)}
@@ -289,8 +294,8 @@ export function QueuePanel({
           );
           })}
           {steerNotice && (
-            // 提示条走 <RailHint>（pl-9 pr-8 = 36/32）：左缘与队列行正文列严格同列，
-            // 右缘让出隐藏槽，不再手写 pl-[19px] 之类的第二套缩进（契约 256 / 542）。
+            // 提示条走 <RailHint>（pl-9 pr-3 = 36/12）：左缘与队列行正文列严格同列，
+            // 右缘对称 12px，不再手写 pl-[19px] 之类的第二套缩进。
             <RailHint className="pb-1 text-[11px] text-warn">
               {t(
                 (

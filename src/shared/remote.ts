@@ -128,6 +128,8 @@ export interface RemoteEngineModelOption {
    *  剥成短名；`provider`/`providerLabel` 是给分组与组头用的加法字段。 */
   label: string;
   efforts: string[];
+  /** 模型级默认思考档位（若目录/引擎有声明）。 */
+  defaultEffort?: string;
   /** 引擎权威 provider id（分组键）。缺省 = 该引擎无 provider 概念（codex/claude）。 */
   provider?: string;
   /** provider 友好名（组头文案）。缺省回落 provider。 */
@@ -150,6 +152,10 @@ export interface RemoteVisibilityRow {
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
 export type RemoteEngineSettingsCatalog = PartialEngineMap<{
   models: RemoteEngineModelOption[];
+  /** 引擎当前默认模型 ID（未在 settings.engineDefaults 配置时的目录/配置回退值）。 */
+  defaultModelId?: string;
+  /** 引擎当前默认思考档位（对应 defaultModelId 的默认档位）。 */
+  defaultEffort?: string;
   /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
    *  空数组 = 必须先选模型，kimi/opencode/dsh 同桌面口径）。 */
   defaultEfforts?: string[];
@@ -1092,6 +1098,21 @@ export interface RemoteTaskProgressEvent {
   transcriptIds?: string[];
   activity?: RemoteSubagentActivity;
   workflow?: WorkflowRunView;
+  /** 随帧同步的最新卡级/终态元信息（消除终态冲刷到 session.invalidate 间的 1.5s 空窗）。 */
+  durationMs?: number;
+  receipt?: boolean;
+  bgTracking?: 'live' | 'detached';
+  bgFallbackSettled?: boolean;
+  subagent?: {
+    model?: string;
+    name?: string;
+    modelSource?: 'engine' | 'inherited' | 'configured';
+    modelsUsed?: string[];
+    configured?: string;
+    drift?: boolean;
+    stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+    resultSource?: 'output' | 'preview' | 'merge';
+  };
 }
 
 /** Claude Code Monitor 工具的监控任务视图（桌面 MonitorTaskView 同构投影）。
@@ -1926,6 +1947,8 @@ export interface RemoteQueuedItem {
   fileAttachments?: string[];
   /** 选区/赛马产物魔法贴投影（marker 预计算供手机端队列预览与编辑回填，不含快照正文）。 */
   selections?: RemoteSelectionRef[];
+  /** 内置浏览器调试数据魔法贴元数据（供队列行展示摘要，不含原文重复拷贝）。 */
+  webDebugCard?: WebDebugCard;
   /** 本队列项挂载的单次跨引擎委派目标。 */
   xagentDispatch?: XAgentDispatchSpec;
   /** 引导已注入、等待引擎消费（user.echo）——手机行内显示「引导中」。 */
@@ -1937,9 +1960,13 @@ export interface RemoteQueuedItem {
   goal?: boolean;
 }
 
+export type RemoteSteerQueuedOutcome = 'steered' | 'held' | 'rejected';
+
 export interface RemoteSteerQueuedResult {
   ok: true;
   steered?: boolean;
+  /** 显式区分已受理 / 因停止扣留（原位保留不移队首） / 引擎不支持或拒绝（可降级队首）。 */
+  outcome?: RemoteSteerQueuedOutcome;
   /** 渲染层回执超窗，原操作仍未决；迟到回执不翻案，客户端以队列快照对账。 */
   pending?: boolean;
 }
@@ -1958,6 +1985,8 @@ export interface RemoteQueueConsumedItem {
   fileAttachments?: string[];
   /** 选区/赛马产物魔法贴投影（桥接 pending 气泡切分胶囊，不出正文）。 */
   selections?: RemoteSelectionRef[];
+  /** 内置浏览器调试数据魔法贴元数据（桥接 pending 气泡保留卡片摘要）。 */
+  webDebugCard?: WebDebugCard;
   /** 被消费队列项携带的单次跨引擎委派目标。 */
   xagentDispatch?: XAgentDispatchSpec;
   /** 该队列项按 Goal 派发（手机桥接气泡带 sentAsGoal 语义）。 */

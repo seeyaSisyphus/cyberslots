@@ -5,7 +5,7 @@
 import type { MutableRefObject, TouchEvent } from 'react';
 import { Clock } from 'lucide-react';
 import { useT } from '../i18n';
-import { SessionQueueRows } from '../pages/session/SessionQueueRows';
+import { formatMobileQueueRowLabel, SessionQueueRows } from '../pages/session/SessionQueueRows';
 import type { QueuedMessage } from '../store/remoteStore';
 import { RailHeaderRow, RailShell } from './RailRow';
 
@@ -74,7 +74,7 @@ export function QueueRailPill({
           icon={<Clock size={12} />}
           iconClassName="text-ink-soft"
           title={t('waitingToSend', { n: shownQueue.length })}
-          summary={!queueExpanded && shownQueue[0] ? shownQueue[0].text : undefined}
+          summary={!queueExpanded && shownQueue[0] ? formatMobileQueueRowLabel(shownQueue[0], t) : undefined}
           summaryClassName="min-w-0 max-w-[50%] truncate text-ink-soft"
           expanded={queueExpanded}
           onClick={onToggleExpand}

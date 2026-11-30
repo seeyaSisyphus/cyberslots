@@ -47,7 +47,7 @@ import { engineSupportsAskUserFreeText } from '@shared/engineCapabilities';
 import { stripIpcError } from '@shared/ipcError';
 import { useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
-import { showToast } from '../store/toastStore';
+import { showToast, useToastStore } from '../store/toastStore';
 import { useT } from '../i18n';
 import { IconButton } from './IconButton';
 
@@ -239,12 +239,29 @@ function PermissionSheet({ sessionId }: { sessionId: string }): JSX.Element | nu
                 }
               }
               try {
-                await window.cyberslots.sessionAnswerPermission({
-                  sessionId,
-                  requestId: current.requestId,
-                });
+                const queuedId = crypto.randomUUID();
+                const prevToast = useToastStore.getState().active;
+                // 先等待权威入队受理（提问挂起期会话处于 awaiting，入队不会抢跑）；
+                // 失败时不关闭提问卡、不清空草稿/批注并显式提示。
+                const queued = await useChatStore
+                  .getState()
+                  .enqueueTo(sessionId, text, undefined, undefined, { id: queuedId });
+                if (!queued) {
+                  if (useToastStore.getState().active === prevToast) {
+                    showToast({ message: t('askAnswerFailed'), kind: 'warn' });
+                  }
+                  return false;
+                }
+                try {
+                  await window.cyberslots.sessionAnswerPermission({
+                    sessionId,
+                    requestId: current.requestId,
+                  });
+                } catch (answerErr) {
+                  useChatStore.getState().removeQueued(sessionId, queuedId);
+                  throw answerErr;
+                }
                 useChatStore.getState().noteAskUserAnswer(sessionId, current.requestId, text);
-                useChatStore.getState().enqueueTo(sessionId, text);
                 return true;
               } catch (err) {
                 const detail = stripIpcError(err);

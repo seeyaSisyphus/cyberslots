@@ -17,6 +17,7 @@ import type { WorktreeIsolatePrecheck } from '@shared/worktreeIsolate';
 import { resetPlanWorktreeIsolateCacheForTest } from '../../../hooks/usePlanWorktreeIsolate';
 import { setI18nLang } from '../../../i18nLang';
 import { useChatStore } from '../../../store/chatStore';
+import { resetPlanImplementForTest } from '../../../store/promptDelivery';
 import { useRaceStore } from '../../../store/raceStore';
 import { useToastStore } from '../../../store/toastStore';
 import PlanDocPanel from '../../PlanDocPanel';
@@ -151,6 +152,7 @@ function seedSession(sessionId: string, msg: Extract<UnifiedMessage, { kind: 'te
 beforeEach(() => {
   setI18nLang('zh');
   resetPlanWorktreeIsolateCacheForTest();
+  resetPlanImplementForTest();
   useToastStore.getState().dismiss();
   useRaceStore.setState({ races: {} });
   mockPrecheck.mockReset();
@@ -169,6 +171,7 @@ afterEach(async () => {
   }
   for (const c of containers.splice(0)) c.remove();
   resetPlanWorktreeIsolateCacheForTest();
+  resetPlanImplementForTest();
   useToastStore.getState().dismiss();
   useChatStore.setState({
     adoptBranchedSession: originalAdopt,
@@ -369,5 +372,421 @@ describe('PlanDocCard 1A 并排按钮', () => {
     expect(cardImpl?.disabled).toBe(true);
     expect(panelIso?.disabled).toBe(false);
     expect(panelImpl?.disabled).toBe(true);
+  });
+
+  it('PlanDocPanel 批注重审（非 noteCarrier 引擎）：应答后若会话仍在收尾则走有界忙等重试，非忙错立即还原草稿', async () => {
+    vi.useFakeTimers();
+    const origAnswer = useChatStore.getState().answerPermissionTo;
+    const origSend = useChatStore.getState().sendPromptTo;
+    const sid = 's-plan-review-retry';
+    const msg = makePlanMsg();
+    const permMsg: UnifiedMessage = {
+      id: 'perm-codex',
+      kind: 'permission',
+      createdAt: 2,
+      turnId: 1,
+      requestId: 'req-codex',
+      title: 'Plan Review',
+      body: msg.text,
+      planReview: true,
+      options: [
+        { optionId: 'approve', name: 'Approve', kind: 'allow_once' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    };
+    const answerSpy = vi.fn(async () => {
+      // 模拟应答刚发出、引擎回合尚未收尾（status 仍为 running），且权限卡标为已答复
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.map((m) => (m.id === sid ? { ...m, status: 'running' as const } : m)),
+        ui: {
+          ...s.ui,
+          [sid]: {
+            ...s.ui[sid]!,
+            messages: s.ui[sid]!.messages.map((m) =>
+              m.kind === 'permission' && m.requestId === 'req-codex' ? { ...m, answeredOptionId: 'reject' } : m,
+            ),
+          },
+        },
+      }));
+    });
+    const sendSpy = vi.fn(async (..._args: unknown[]) => undefined);
+    try {
+      useChatStore.setState({
+        sessions: [
+          {
+            id: sid,
+            engine: 'codex',
+            cwd: '/repo',
+            title: 'Plan Retry',
+            modelId: 'gpt-5',
+            permissionMode: 'default',
+            pinned: false,
+            status: 'awaiting',
+            createdAt: 1,
+            updatedAt: 2,
+            chatMode: 'work',
+            planMode: true,
+          },
+        ],
+        sending: {},
+        dispatching: {},
+        undoing: {},
+        activeSessionId: sid,
+        ui: {
+          [sid]: {
+            messages: [msg, permMsg],
+            models: { current: 'gpt-5', available: [] },
+            modes: { current: 'default', available: ['default'], planMode: true },
+            commands: [],
+          },
+        },
+        answerPermissionTo: answerSpy as never,
+        sendPromptTo: sendSpy as never,
+      });
+      mockPrecheck.mockResolvedValue(makePrecheck(false));
+      const panelHost = await mountNode(<PlanDocPanel sessionId={sid} text={msg.text} width={360} onClose={vi.fn()} />);
+
+      const textarea = panelHost.querySelector<HTMLTextAreaElement>('textarea')!;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        setter.call(textarea, '补充错误处理步骤');
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      const reviewBtn = findButton(panelHost, '根据批注重审方案')!;
+      expect(reviewBtn).toBeTruthy();
+
+      // 触发重审：先应答拒绝，但此时会话仍 running，首次尝试不得裸发 sendPromptTo
+      await act(async () => {
+        reviewBtn.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(answerSpy).toHaveBeenCalledWith(sid, 'req-codex', 'reject');
+      expect(sendSpy).not.toHaveBeenCalled();
+
+      // 引擎 600ms 内收尾回落 idle → retryWhileBusy 自动补发并清空草稿
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.map((m) => (m.id === sid ? { ...m, status: 'idle' as const } : m)),
+      }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(700);
+      });
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(sendSpy.mock.calls[0]![7]).toBe('dispatch');
+      expect(textarea.value).toBe('');
+
+      // 非忙错立即失败并完整还原用户输入
+      sendSpy.mockRejectedValueOnce(new Error('network down'));
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        setter.call(textarea, '保留这条意见');
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        findButton(panelHost, '根据批注重审方案')!.click();
+        for (let i = 0; i < 8; i += 1) await Promise.resolve();
+      });
+      expect(sendSpy).toHaveBeenCalledTimes(2);
+      expect(textarea.value).toBe('保留这条意见');
+      expect(useToastStore.getState().active?.kind).toBe('warn');
+    } finally {
+      useChatStore.setState({ answerPermissionTo: origAnswer, sendPromptTo: origSend });
+      vi.useRealTimers();
+    }
+  });
+
+  it('PlanDocPanel 批注重审（空闲但已有排队项）：绝不绕过既有队列直发，走 deliverOrQueuePrompt(resumeHeldQueue) 并在失败时保留草稿', async () => {
+    vi.useFakeTimers();
+    const origAnswer = useChatStore.getState().answerPermissionTo;
+    const origSend = useChatStore.getState().sendPromptTo;
+    const origEnqueue = useChatStore.getState().enqueueTo;
+    const sid = 's-plan-review-fifo';
+    const msg = makePlanMsg();
+    const permMsg: UnifiedMessage = {
+      id: 'perm-fifo',
+      kind: 'permission',
+      createdAt: 2,
+      turnId: 1,
+      requestId: 'req-fifo',
+      title: 'Plan Review',
+      body: msg.text,
+      planReview: true,
+      options: [
+        { optionId: 'approve', name: 'Approve', kind: 'allow_once' },
+        { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+    };
+    const answerSpy = vi.fn(async () => {
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.map((m) => (m.id === sid ? { ...m, status: 'idle' as const } : m)),
+        ui: {
+          ...s.ui,
+          [sid]: {
+            ...s.ui[sid]!,
+            messages: s.ui[sid]!.messages.map((m) =>
+              m.kind === 'permission' && m.requestId === 'req-fifo' ? { ...m, answeredOptionId: 'reject' } : m,
+            ),
+          },
+        },
+      }));
+    });
+    const sendSpy = vi.fn(async (..._args: unknown[]) => undefined);
+    const enqueueSpy = vi.fn(async (..._args: unknown[]) => true);
+    try {
+      useChatStore.setState({
+        sessions: [
+          {
+            id: sid,
+            engine: 'codex',
+            cwd: '/repo',
+            title: 'Plan FIFO',
+            modelId: 'gpt-5',
+            permissionMode: 'default',
+            pinned: false,
+            status: 'awaiting',
+            createdAt: 1,
+            updatedAt: 2,
+            chatMode: 'work',
+            planMode: true,
+          },
+        ],
+        queues: { [sid]: [{ id: 'q-existing-head', text: 'earlier queued prompt' }] },
+        sending: {},
+        dispatching: {},
+        undoing: {},
+        activeSessionId: sid,
+        ui: {
+          [sid]: {
+            messages: [msg, permMsg],
+            models: { current: 'gpt-5', available: [] },
+            modes: { current: 'default', available: ['default'], planMode: true },
+            commands: [],
+          },
+        },
+        answerPermissionTo: answerSpy as never,
+        sendPromptTo: sendSpy as never,
+        enqueueTo: enqueueSpy as never,
+      });
+      mockPrecheck.mockResolvedValue(makePrecheck(false));
+      const panelHost = await mountNode(<PlanDocPanel sessionId={sid} text={msg.text} width={360} onClose={vi.fn()} />);
+
+      const textarea = panelHost.querySelector<HTMLTextAreaElement>('textarea')!;
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        setter.call(textarea, '排在旧队首后面的重审意见');
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        findButton(panelHost, '根据批注重审方案')!.click();
+        for (let i = 0; i < 8; i += 1) await Promise.resolve();
+      });
+
+      // 空闲但已有排队项 q-existing-head → 不得裸调 sendPromptTo，必须经 enqueueTo(..., { resumeHeldQueue: true })
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(enqueueSpy).toHaveBeenCalledTimes(1);
+      expect(enqueueSpy.mock.calls[0]![4]).toEqual({ resumeHeldQueue: true });
+      expect(textarea.value).toBe('');
+
+      // 入队失败（enqueueTo 返回 false）→ 不得清草稿并弹 warn Toast
+      enqueueSpy.mockResolvedValueOnce(false);
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+        setter.call(textarea, '入队失败须保留');
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        findButton(panelHost, '根据批注重审方案')!.click();
+        for (let i = 0; i < 8; i += 1) await Promise.resolve();
+      });
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(textarea.value).toBe('入队失败须保留');
+      expect(useToastStore.getState().active?.kind).toBe('warn');
+    } finally {
+      useChatStore.setState({ answerPermissionTo: origAnswer, sendPromptTo: origSend, enqueueTo: origEnqueue, queues: {} });
+      vi.useRealTimers();
+    }
+  });
+
+  it('PlanDocCard 与 PlanDocPanel 桌面计划实施：投递失败不提前落标且保留可重试，防重入，成功后才落标并关面板', async () => {
+    vi.useFakeTimers();
+    const prevApi = window.cyberslots;
+    const origSetPlanMode = useChatStore.getState().setPlanMode;
+    const origDeliver = useChatStore.getState().deliverOrQueuePrompt;
+    const origMark = useChatStore.getState().markPlanImplemented;
+    const sid = 's-plan-impl-guard';
+    const msg = makePlanMsg({ id: 'msg-impl-1' });
+    try {
+      let deliverOutcome: 'sent' | 'queued' | 'blocked' | 'failed' = 'failed';
+      const setPlanModeSpy = vi.fn(async () => undefined);
+      const deliverSpy = vi.fn(async () => deliverOutcome);
+      const markIpcSpy = vi.fn(async () => undefined);
+      window.cyberslots = {
+        ...prevApi,
+        worktreeIsolatePrecheck: mockPrecheck,
+        worktreeImplementPlanInWorktree: mockImplement,
+        sessionMarkPlanImplemented: markIpcSpy,
+      } as unknown as typeof window.cyberslots;
+      mockPrecheck.mockResolvedValue(makePrecheck(false));
+      seedSession(sid, msg, false);
+      useChatStore.setState({
+        planPreview: { [sid]: msg.id },
+        setPlanMode: setPlanModeSpy as never,
+        deliverOrQueuePrompt: deliverSpy as never,
+      });
+
+      // 1) PlanDocCard：首次投递失败 → 不落 planImplemented、不调 IPC、按钮仍可见可重试
+      const cardEl = await mountNode(<PlanDocCard msg={msg} sessionId={sid} />);
+      expect(findButton(cardEl, '按此计划实施')).toBeTruthy();
+      await act(async () => {
+        findButton(cardEl, '按此计划实施')!.click();
+        await vi.advanceTimersByTimeAsync(350);
+      });
+      expect(deliverSpy).toHaveBeenCalledTimes(1);
+      expect(markIpcSpy).not.toHaveBeenCalled();
+      const cardMsgAfterFail = useChatStore.getState().ui[sid]!.messages[0]!;
+      expect(cardMsgAfterFail.kind === 'text' && cardMsgAfterFail.planImplemented).toBeFalsy();
+      expect(findButton(cardEl, '按此计划实施')).toBeTruthy();
+
+      // 2) PlanDocPanel：首次投递失败 → 不落标且不关闭面板；第二次连点只触发一次并在成功后落标 + 关面板
+      const onClose = vi.fn();
+      const panelEl = await mountNode(<PlanDocPanel sessionId={sid} text={msg.text} width={360} onClose={onClose} />);
+      expect(findButton(panelEl, '按此计划实施')).toBeTruthy();
+      await act(async () => {
+        findButton(panelEl, '按此计划实施')!.click();
+        await vi.advanceTimersByTimeAsync(350);
+      });
+      expect(deliverSpy).toHaveBeenCalledTimes(2);
+      expect(markIpcSpy).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(findButton(panelEl, '按此计划实施')).toBeTruthy();
+
+      // 重试并快速连点两次：防重入只触发 1 次投递，成功后落标并关闭面板
+      deliverOutcome = 'queued';
+      await act(async () => {
+        const btn = findButton(panelEl, '按此计划实施')!;
+        btn.click();
+        btn.click();
+        await vi.advanceTimersByTimeAsync(350);
+      });
+      expect(deliverSpy).toHaveBeenCalledTimes(3);
+      expect(markIpcSpy).toHaveBeenCalledWith(sid, msg.id);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      const msgAfterOk = useChatStore.getState().ui[sid]!.messages[0]!;
+      expect(msgAfterOk.kind === 'text' && msgAfterOk.planImplemented).toBe(true);
+    } finally {
+      window.cyberslots = prevApi;
+      useChatStore.setState({
+        setPlanMode: origSetPlanMode,
+        deliverOrQueuePrompt: origDeliver,
+        markPlanImplemented: origMark,
+      });
+      vi.useRealTimers();
+    }
+  });
+
+  it('PlanDocCard 与 PlanDocPanel 同时挂载预览：共享单飞锁阻止跨入口并发点击，仅允许一次 setPlanMode/投递/落标并在失败后同步解锁', async () => {
+    vi.useFakeTimers();
+    const prevApi = window.cyberslots;
+    const origSetPlanMode = useChatStore.getState().setPlanMode;
+    const origDeliver = useChatStore.getState().deliverOrQueuePrompt;
+    const origMark = useChatStore.getState().markPlanImplemented;
+    const sid = 's-plan-impl-cross';
+    const msg = makePlanMsg({ id: 'msg-cross-1' });
+    try {
+      let pendingDelivery = deferred<'sent' | 'queued' | 'blocked' | 'failed'>();
+      const setPlanModeSpy = vi.fn(async () => undefined);
+      const deliverSpy = vi.fn(() => pendingDelivery.promise);
+      const markIpcSpy = vi.fn(async () => undefined);
+      window.cyberslots = {
+        ...prevApi,
+        worktreeIsolatePrecheck: mockPrecheck,
+        worktreeImplementPlanInWorktree: mockImplement,
+        sessionMarkPlanImplemented: markIpcSpy,
+      } as unknown as typeof window.cyberslots;
+      mockPrecheck.mockResolvedValue(makePrecheck(false));
+      // previewing=true：收起的 PlanDocCard 单行条与右侧 PlanDocPanel 同时渲染「按此计划实施」按钮
+      seedSession(sid, msg, true);
+      useChatStore.setState({
+        setPlanMode: setPlanModeSpy as never,
+        deliverOrQueuePrompt: deliverSpy as never,
+      });
+
+      const onClose = vi.fn();
+      const cardHost = document.createElement('div');
+      const panelHost = document.createElement('div');
+      document.body.append(cardHost, panelHost);
+      containers.push(cardHost, panelHost);
+      const cardRoot = createRoot(cardHost);
+      const panelRoot = createRoot(panelHost);
+      roots.push(cardRoot, panelRoot);
+
+      await act(async () => {
+        cardRoot.render(<PlanDocCard msg={msg} sessionId={sid} />);
+        panelRoot.render(<PlanDocPanel sessionId={sid} text={msg.text} width={360} onClose={onClose} />);
+        await Promise.resolve();
+      });
+
+      const cardBtn = findButton(cardHost, '按此计划实施')!;
+      const panelBtn = findButton(panelHost, '按此计划实施')!;
+      expect(cardBtn).toBeTruthy();
+      expect(panelBtn).toBeTruthy();
+
+      // 1) 同一拍内先后点击卡片与面板两颗按钮，随后推进 300ms 让投递保持 pending：
+      //    共享单飞锁必须拦截第二次点击，双按钮同步禁用，且只触发 1 次 setPlanMode 与 1 次 deliverOrQueuePrompt
+      await act(async () => {
+        cardBtn.click();
+        panelBtn.click();
+        await vi.advanceTimersByTimeAsync(350);
+      });
+      expect(findButton(cardHost, '按此计划实施')?.disabled).toBe(true);
+      expect(findButton(panelHost, '按此计划实施')?.disabled).toBe(true);
+      // 投递仍在 pending 期间再点一次面板按钮同样无效
+      await act(async () => {
+        findButton(panelHost, '按此计划实施')?.click();
+      });
+      expect(setPlanModeSpy).toHaveBeenCalledTimes(1);
+      expect(deliverSpy).toHaveBeenCalledTimes(1);
+      expect(markIpcSpy).not.toHaveBeenCalled();
+
+      // 2) 首次投递失败 → 不落标、不关面板，且单飞锁释放后双按钮均恢复可重试
+      await act(async () => {
+        pendingDelivery.resolve('failed');
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(markIpcSpy).not.toHaveBeenCalled();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(findButton(cardHost, '按此计划实施')?.disabled).toBe(false);
+      expect(findButton(panelHost, '按此计划实施')?.disabled).toBe(false);
+
+      // 3) 反向顺序（先点面板再点卡片）重试并成功 → 仍只允许 1 次 setPlanMode/投递，成功后落标 1 次并关闭面板
+      pendingDelivery = deferred<'sent' | 'queued' | 'blocked' | 'failed'>();
+      await act(async () => {
+        findButton(panelHost, '按此计划实施')!.click();
+        findButton(cardHost, '按此计划实施')!.click();
+        await vi.advanceTimersByTimeAsync(350);
+      });
+      expect(setPlanModeSpy).toHaveBeenCalledTimes(2);
+      expect(deliverSpy).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        pendingDelivery.resolve('sent');
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(markIpcSpy).toHaveBeenCalledTimes(1);
+      expect(markIpcSpy).toHaveBeenCalledWith(sid, msg.id);
+      expect(onClose).toHaveBeenCalledTimes(1);
+      const finalMsg = useChatStore.getState().ui[sid]!.messages[0]!;
+      expect(finalMsg.kind === 'text' && finalMsg.planImplemented).toBe(true);
+    } finally {
+      window.cyberslots = prevApi;
+      useChatStore.setState({
+        setPlanMode: origSetPlanMode,
+        deliverOrQueuePrompt: origDeliver,
+        markPlanImplemented: origMark,
+      });
+      vi.useRealTimers();
+    }
   });
 });

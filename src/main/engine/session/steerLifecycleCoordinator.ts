@@ -35,6 +35,7 @@ export interface SteerLifecycleHost extends SteerEchoHost {
   readonly observeHostEvent: (sessionId: string, event: EngineEvent) => void;
   readonly onHandoffChanged?: (sessionId: string, active: boolean) => void;
   readonly onSteerCancelled?: (sessionId: string, messageId: string, reason: 'user' | 'engine') => void;
+  readonly onAdapterEpochBumped?: (sessionId: string, cancelledSteerCount: number) => void;
   readonly log?: TurnOrderingHost['log'];
   readonly toolCallExists: TurnOrderingHost['toolCallExists'];
   readonly hasOpenToolCards: TurnOrderingHost['hasOpenToolCards'];
@@ -46,7 +47,7 @@ export class SteerLifecycleCoordinator {
 
   private readonly handoffs = new Map<string, Map<string, ReturnType<typeof setTimeout>>>();
   private readonly boundaries = new Map<string, PendingSteerBoundary[]>();
-  private readonly inFlightBoundaryDispatches = new Map<string, Array<{ messageId: string; commandId?: string }>>();
+  private readonly inFlightBoundaryDispatches = new Map<string, Array<{ messageId: string; commandId?: string; cancelled?: boolean }>>();
   private readonly owners = new Map<string, DispatchOwner[]>();
   private readonly echoed = new Map<string, { epoch: number; ids: Set<string> }>();
   private readonly cancelled = new Map<string, { epoch: number; ids: Set<string> }>();
@@ -191,6 +192,22 @@ export class SteerLifecycleCoordinator {
       userStopped: end?.userStopped,
       hasNewOutput: false,
     });
+    if (placement.action === 'cancel') {
+      if (item.messageId) {
+        this.forwardHostEvent(sessionId, {
+          type: 'steer.cancelled',
+          messageId: item.messageId,
+          reason: placement.reason,
+        });
+      }
+      this.host.log?.('info', 'steer accepted after aborting turn close; cancelled without echo', {
+        sessionId,
+        messageId: item.messageId,
+        stopReason: end?.stopReason,
+        userStopped: end?.userStopped,
+      });
+      return;
+    }
     if (placement.action !== 'echo-after-turn-end') return;
     if (item.messageId && placement.bindNextTurnOwner) {
       this.setDispatchOwner(sessionId, {
@@ -206,9 +223,16 @@ export class SteerLifecycleCoordinator {
       text: item.text,
       attachments: item.attachments,
       ...(item.selections?.length ? { selections: item.selections } : {}),
+      ...(item.webDebugCard ? { webDebugCard: item.webDebugCard } : {}),
       ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
       messageId: item.messageId,
     });
+  }
+
+  lastTurnEndWasAborting(sessionId: string): boolean {
+    const end = this.lastTurnEnds.get(sessionId);
+    if (!end) return false;
+    return isAbortingTurnStopReason(end.stopReason, end.userStopped);
   }
 
   queueBoundarySteer(sessionId: string, item: PendingSteerBoundary): void {
@@ -231,10 +255,16 @@ export class SteerLifecycleCoordinator {
   }
 
   beginBoundaryDispatch(sessionId: string, messageId: string, commandId?: string): void {
-    if (!commandId) return;
-    const list = this.inFlightBoundaryDispatches.get(sessionId) ?? [];
-    list.push({ messageId, commandId });
+    if (!messageId) return;
+    const list = (this.inFlightBoundaryDispatches.get(sessionId) ?? []).filter((entry) => entry.messageId !== messageId);
+    list.push({ messageId, ...(commandId ? { commandId } : {}) });
     this.inFlightBoundaryDispatches.set(sessionId, list);
+  }
+
+  isBoundaryDispatchCancelled(sessionId: string, messageId: string): boolean {
+    return this.inFlightBoundaryDispatches.get(sessionId)?.some(
+      (entry) => entry.messageId === messageId && entry.cancelled === true,
+    ) === true;
   }
 
   endBoundaryDispatch(sessionId: string, messageId: string): void {
@@ -274,7 +304,9 @@ export class SteerLifecycleCoordinator {
     }
     if (
       !aborting &&
-      this.inFlightBoundaryDispatches.get(sessionId)?.some((entry) => !commandId || entry.commandId === commandId)
+      this.inFlightBoundaryDispatches.get(sessionId)?.some(
+        (entry) => entry.cancelled !== true && (!commandId || entry.commandId === commandId),
+      )
     ) {
       return true;
     }
@@ -353,17 +385,19 @@ export class SteerLifecycleCoordinator {
   }
 
   bumpEpoch(sessionId: string): void {
-    this.flushBoundarySteers(sessionId, undefined, 'adapter-epoch');
+    const cancelledIds = this.cancelAllUnsettledSteers(sessionId, 'adapter-epoch');
     this.owners.delete(sessionId);
+    this.boundaries.delete(sessionId);
     this.inFlightBoundaryDispatches.delete(sessionId);
     this.clear(sessionId);
     this.echoed.delete(sessionId);
     this.cancelled.delete(sessionId);
     this.lastTurnEnds.delete(sessionId);
+    this.host.onAdapterEpochBumped?.(sessionId, cancelledIds.length);
   }
 
   closeSession(sessionId: string): void {
-    this.flushBoundarySteers(sessionId, undefined, 'close');
+    this.cancelAllUnsettledSteers(sessionId, 'close');
     this.owners.delete(sessionId);
     this.boundaries.delete(sessionId);
     this.inFlightBoundaryDispatches.delete(sessionId);
@@ -379,7 +413,10 @@ export class SteerLifecycleCoordinator {
   ): void {
     const policy = this.host.policyOf(sessionId);
     const aborting = isAbortingTurnStopReason(event.stopReason, event.userStopped);
-    if (aborting) this.clearAllHandoffs(sessionId, true);
+    if (aborting) {
+      this.clearAllHandoffs(sessionId, true);
+      this.cancelBoundarySteers(sessionId, event.turnId, 'turn-abort');
+    }
     const messageIds = this.pendingIds(sessionId);
     for (const messageId of messageIds) {
       const decision = decideSteerOnTurnEnd(policy, { messageId }, event.stopReason, event.userStopped);
@@ -398,6 +435,86 @@ export class SteerLifecycleCoordinator {
         messageIds,
       });
     }
+  }
+
+  private cancelBoundarySteers(
+    sessionId: string,
+    turnId: number | undefined,
+    reason: string,
+  ): string[] {
+    const cancelledIds: string[] = [];
+    const seen = new Set<string>();
+    const pending = this.boundaries.get(sessionId);
+    if (pending?.length) {
+      const matches = (item: PendingSteerBoundary): boolean =>
+        turnId === undefined || item.activeTurnId === undefined || item.activeTurnId === 0 || item.activeTurnId === turnId;
+      const selected = pending.filter(matches);
+      const remaining = pending.filter((item) => !matches(item));
+      if (remaining.length > 0) this.boundaries.set(sessionId, remaining);
+      else this.boundaries.delete(sessionId);
+      for (const item of selected) {
+        if (item.messageId && !seen.has(item.messageId)) {
+          seen.add(item.messageId);
+          cancelledIds.push(item.messageId);
+        }
+      }
+    }
+    const inflight = this.inFlightBoundaryDispatches.get(sessionId);
+    if (inflight?.length) {
+      for (const entry of inflight) {
+        entry.cancelled = true;
+        if (entry.messageId && !seen.has(entry.messageId)) {
+          seen.add(entry.messageId);
+          cancelledIds.push(entry.messageId);
+        }
+      }
+    }
+    for (const messageId of cancelledIds) {
+      this.forwardHostEvent(sessionId, { type: 'steer.cancelled', messageId, reason: 'engine' });
+    }
+    if (cancelledIds.length > 0) {
+      this.host.log?.('info', 'pending boundary steers cancelled without echo', {
+        sessionId,
+        turnId,
+        reason,
+        count: cancelledIds.length,
+        messageIds: cancelledIds,
+      });
+    }
+    return cancelledIds;
+  }
+
+  private cancelAllUnsettledSteers(sessionId: string, reason: string): string[] {
+    const collected: string[] = [];
+    const seen = new Set<string>();
+    const add = (messageId: string | undefined): void => {
+      if (!messageId || seen.has(messageId)) return;
+      seen.add(messageId);
+      collected.push(messageId);
+    };
+    for (const item of this.boundaries.get(sessionId) ?? []) add(item.messageId);
+    for (const entry of this.inFlightBoundaryDispatches.get(sessionId) ?? []) {
+      entry.cancelled = true;
+      add(entry.messageId);
+    }
+    for (const messageId of this.echo.pendingIds(sessionId)) add(messageId);
+    for (const messageId of this.handoffs.get(sessionId)?.keys() ?? []) add(messageId);
+    this.boundaries.delete(sessionId);
+    this.clearAllHandoffs(sessionId, false);
+    this.echo.clear(sessionId);
+    this.host.onHandoffChanged?.(sessionId, false);
+    for (const messageId of collected) {
+      this.forwardHostEvent(sessionId, { type: 'steer.cancelled', messageId, reason: 'engine' });
+    }
+    if (collected.length > 0) {
+      this.host.log?.('info', 'unsettled steers cancelled on lifecycle boundary', {
+        sessionId,
+        reason,
+        count: collected.length,
+        messageIds: collected,
+      });
+    }
+    return collected;
   }
 
   private beginHandoff(sessionId: string, messageId: string, policy: SteerPolicy): void {
@@ -529,6 +646,7 @@ export class SteerLifecycleCoordinator {
         text: item.text,
         attachments: item.attachments,
         ...(item.selections?.length ? { selections: item.selections } : {}),
+        ...(item.webDebugCard ? { webDebugCard: item.webDebugCard } : {}),
         ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
         messageId: item.messageId,
       });

@@ -51,7 +51,7 @@ import { toSessionSummary } from './settingsProjection';
 import { dispatchXAgentRpc } from './xagentRpc';
 
 interface SendInFlightEntry {
-  promise: Promise<{ accepted: true; messageId: string }>;
+  promise: Promise<{ accepted: true; messageId: string; queued?: true }>;
 }
 
 /** 同 nonce 重试去重键必须含 deviceId 与 sessionId。 */
@@ -78,7 +78,7 @@ export async function remoteSessionSend(
   host: RpcSessionRouteHost,
   params: Record<string, unknown>,
   ctx: RpcCtx,
-): Promise<{ accepted: true; messageId: string }> {
+): Promise<{ accepted: true; messageId: string; queued?: true }> {
   const { deps } = host;
   const sessions = deps.sessions;
   const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
@@ -88,6 +88,7 @@ export async function remoteSessionSend(
   if (!text.trim() && !hasAttachments && !selections.length) throw new RemoteError(-32602, 'invalid_params: text');
   const nonce = str(params.nonce, 'nonce', 64);
   if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
+  const preserveFifo = params.preserveFifo === true;
 
   const key = `${ctx.deviceId}|${meta.id}|${nonce}`;
   const existing = sendInFlight.get(key);
@@ -107,6 +108,41 @@ export async function remoteSessionSend(
     ...(await ingestAttachments(deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...fileRefPaths,
   ];
+  // 移动端在「空闲但主进程 Outbox 已有排队项（如停止/错误闩锁扣留）」下提交时，
+  // 禁止越过既有队首裸发：按 FIFO 追加至桌面 Outbox 并带 resumeHeldQueue 推进旧队首。
+  if (preserveFifo) {
+    const outboxCount =
+      typeof sessions.outboxList === 'function'
+        ? sessions.outboxList(meta.id).length
+        : (deps.service.getQueuedSnapshot?.(meta.id)?.length ?? 0);
+    if (outboxCount > 0) {
+      assertNotUndoing(sessions, meta);
+      await wrapAppRpc(async () => {
+        await host.apps.sessionDispatch.enqueueRemote({
+          sessionId: meta.id,
+          text,
+          attachments: attachmentPaths.length ? attachmentPaths : undefined,
+          clientId: nonce,
+          selections: selections.length ? selections : undefined,
+          xagentDispatch,
+          resumeHeldQueue: true,
+        });
+      });
+      const queuedResult = { accepted: true as const, messageId: nonce, queued: true as const };
+      log.info(SCOPE, 'session send preserved FIFO via outbox resume', {
+        sessionId: meta.id,
+        chars: text.length,
+        attachments: attachmentPaths.length,
+        outboxCount,
+      });
+      const entry: SendInFlightEntry = { promise: Promise.resolve(queuedResult) };
+      sendInFlight.set(key, entry);
+      setTimeout(() => {
+        if (sendInFlight.get(key) === entry) sendInFlight.delete(key);
+      }, SEND_DEDUPE_TTL_MS).unref();
+      return queuedResult;
+    }
+  }
   const effort = deps.service.promptEffort(meta);
   const engineText = (selections.length ? serializeSelections(selections) : '') + text;
   const messageId = randomUUID();

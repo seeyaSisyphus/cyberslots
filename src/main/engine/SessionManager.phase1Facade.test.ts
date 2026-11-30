@@ -111,4 +111,18 @@ describe('Phase 1 门面 parity', () => {
     expect(sm.shadowRefusalFor('known')).toEqual(refusal);
     expect(sm.shadowRefusalFor('empty')).toBeNull();
   });
+
+  it('私有门面 trackPendingSteerEcho 完整转发全部 8 个参数（含第 8 参 webDebugCard）', () => {
+    const sm = makeSM();
+    const promptCoordinator = Reflect.get(sm, 'promptCoordinator') as {
+      trackPendingSteerEcho: (...args: unknown[]) => void;
+    };
+    const spy = vi.spyOn(promptCoordinator, 'trackPendingSteerEcho').mockImplementation(() => undefined);
+    const fn = Reflect.get(sm, 'trackPendingSteerEcho') as (...args: unknown[]) => void;
+    const card = { kind: 'network' as const, url: 'https://example.com', n: 2, prompt: 'check' };
+    const xagent = { version: 1 as const, targets: [{ engine: 'kimi' as const }] };
+
+    fn.call(sm, 's1', 'm1', 'hello', ['/tmp/a.png'], undefined, xagent, 'cmd-1', card);
+    expect(spy).toHaveBeenCalledWith('s1', 'm1', 'hello', ['/tmp/a.png'], undefined, xagent, 'cmd-1', card);
+  });
 });

@@ -10,6 +10,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUp, GitFork, Image as ImageIcon, Square } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
+import { isPromptInFlightFlags } from '../store/promptDelivery';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
@@ -69,9 +70,10 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   // 的 memo/useMemo 能命中，避免每次都对分支历史重跑折叠。
   const visible = useMemo(() => (seed > 0 ? messages.slice(seed) : messages), [messages, seed]);
   const sending = useChatStore((s) => !!s.sending[sessionId]);
-  // 主进程投递在途（cron/赛马等来源）同样算忙：此时直发会撞上在途投递。
+  // 主进程投递在途（cron/赛马等来源）与回退事务同样算忙：与 promptDelivery/Composer 同源。
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
-  const busy = meta?.status === 'running' || meta?.status === 'awaiting' || sending || dispatching;
+  const undoing = useChatStore((s) => !!s.undoing[sessionId]);
+  const busy = isPromptInFlightFlags({ status: meta?.status, sending, dispatching, undoing });
   // 注：本面板 busy 时**恒显中止钮**（不随草稿切换为排队），无主 Composer
   // 「有草稿就摸不到中止」的死角，故不接右键翻面彩蛋。
 
@@ -90,7 +92,11 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
     setText('');
     for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
     setAttachments([]);
-    void useChatStore.getState().sendPromptTo(sessionId, value, paths);
+    // 统一走 deliverOrQueuePrompt：空闲且已有排队项时按 FIFO 追加并带 resumeHeldQueue，绝不越过既有队列裸发。
+    void useChatStore.getState().deliverOrQueuePrompt(sessionId, {
+      text: value,
+      attachments: paths,
+    });
   };
 
   const fileInputRef = useRef<HTMLInputElement>(null);

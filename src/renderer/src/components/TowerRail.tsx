@@ -85,7 +85,7 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
   const snapshot = useChatStore((s) => s.ui[sessionId]?.towerSnapshot);
   const dismiss = useChatStore((s) => s.dismissTower);
   const refreshTower = useChatStore((s) => s.refreshTower);
-  const sendPromptTo = useChatStore((s) => s.sendPromptTo);
+  const deliverOrQueuePrompt = useChatStore((s) => s.deliverOrQueuePrompt);
   const archived = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.archived === true);
   // 塔忙（有成员在跑 / 会话回合在跑）→ 写操作禁用。
   // 新语义下投递 = steer 进当前回合（会与塔正在做的事打架），故忙时不投写指令。
@@ -149,7 +149,9 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
    *  故本程序沿用同一路径 —— 不自己发明塔的 API。 */
   const report = (): void => {
     if (archived) return;
-    void sendPromptTo(sessionId, 'Report the current tower status: call TowerStatus and give a compact summary.');
+    void deliverOrQueuePrompt(sessionId, {
+      text: 'Report the current tower status: call TowerStatus and give a compact summary.',
+    });
   };
 
   /** 收尾（TowerTeardown）：同样走自然语言投递 —— 官方 `/tower teardown` 就是这么做的。
@@ -157,10 +159,9 @@ export default function TowerRail({ sessionId }: { sessionId: string }): JSX.Ele
    *  保留分支与 `.tower/comms/`，故不是破坏性操作。 */
   const teardown = (): void => {
     if (archived || towerBusy) return;
-    void sendPromptTo(
-      sessionId,
-      'Tear down the tower: call TowerTeardown and report what it did. It refuses to destroy dirty worktrees unless forced.',
-    );
+    void deliverOrQueuePrompt(sessionId, {
+      text: 'Tear down the tower: call TowerTeardown and report what it did. It refuses to destroy dirty worktrees unless forced.',
+    });
   };
 
   return (

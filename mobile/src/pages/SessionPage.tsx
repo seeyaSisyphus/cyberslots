@@ -57,7 +57,7 @@ import { hasActiveBackgroundWork } from '@shared/toolPresentation';
 import { normalizeEngineId, planModeSupported, engineLabel, type EngineId } from '@shared/types';
 import { canSessionTriggerXAgent } from '@shared/xagentDispatch';
 import { canMobileSessionTriggerXAgent } from './session/xagentMobileCapability';
-import { xagentModelLabel } from '../components/engineTargetModel';
+import { xagentOverrideModelLabel } from '../components/engineTargetModel';
 import { effortLabel } from '@shared/format';
 import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
 import { summarizeTurnMetrics } from '@shared/usageSummary';
@@ -115,6 +115,7 @@ import { useSessionEngines } from './session/useSessionEngines';
 import { useSessionMessages } from './session/useSessionMessages';
 import { useSessionScroll } from './session/useSessionScroll';
 import { useSessionSendAndQueue } from './session/useSessionSendAndQueue';
+import { deliverOrQueueMobilePrompt } from './session/mobilePromptDelivery';
 import { useWorktreeIsolateAction } from './session/useWorktreeIsolateAction';
 import { useSessionActivity } from '../hooks/useSessionActivity';
 
@@ -368,7 +369,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     spec: xagentSpec,
     onChange: onXAgentSpecChange,
     engineLabel: (engine) => engineLabel(engine, { short: true }),
-    modelLabel: (target) => xagentModelLabel(target, xagentCatalog, locale, t('xagentFollowDefault'), t('xagentFollowDefault')),
+    modelLabel: (target) => xagentOverrideModelLabel(target, xagentCatalog, locale),
     effortLabel,
   });
   useEffect(() => {
@@ -842,9 +843,35 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     },
     [sessionApprovals, approvalId],
   );
+  const implementingPlanRef = useRef(false);
+  const deliverActionPrompt = useCallback(
+    (text: string) => {
+      const st = useRemoteStore.getState();
+      const curSession = st.sessions.find((s) => s.id === sessionId) ?? session;
+      return deliverOrQueueMobilePrompt({
+        sessionId,
+        text,
+        connState: st.connState,
+        session: curSession,
+        dispatching: Boolean(st.dispatching[sessionId]),
+        undoing,
+        queue: st.queues[sessionId],
+        onResumeLocalQueue: () => {
+          cancelSkipRef.current = false;
+        },
+        sendRpc: (p, timeoutMs) => client.call('session.send', p, timeoutMs),
+        enqueueRpc: (p, timeoutMs) => client.call('session.enqueue', p, timeoutMs),
+        enqueueLocal: st.enqueueTo,
+        showToast,
+        t,
+      });
+    },
+    [sessionId, session, undoing, showToast, t],
+  );
   const handleImplementPlan = useCallback(
     (msgId?: string) => {
-      if (msgId) {
+      const markImplemented = () => {
+        if (!msgId) return;
         void enqueueWindowUpdate((cur) => {
           if (cur.sessionId !== sessionId) return null;
           return {
@@ -853,20 +880,30 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           };
         });
         void client.call('session.markPlanImplemented', { sessionId, messageId: msgId }, 10_000).catch(() => undefined);
-      }
+      };
       if (sessionApprovals.length > 0) {
+        markImplemented();
         openApprovalFor(sessionApprovals[0].requestId);
         return;
       }
-      void client
-        .call('session.setPlanMode', { sessionId, active: false }, 60_000)
-        .then(() => {
+      if (implementingPlanRef.current) return;
+      implementingPlanRef.current = true;
+      void (async () => {
+        try {
+          await client.call('session.setPlanMode', { sessionId, active: false }, 60_000);
           showToast(translate('planModeToastOff'));
-          return client.call('session.send', { sessionId, text: isZh ? '按此计划实施' : 'Please implement this plan' }, 60_000);
-        })
-        .catch(() => showToast(translate('failed')));
+          const outcome = await deliverActionPrompt(isZh ? '按此计划实施' : 'Please implement this plan');
+          if (outcome === 'sent' || outcome === 'queued') {
+            markImplemented();
+          }
+        } catch {
+          showToast(translate('failed'));
+        } finally {
+          implementingPlanRef.current = false;
+        }
+      })();
     },
-    [sessionId, enqueueWindowUpdate, sessionApprovals, openApprovalFor, isZh, showToast],
+    [sessionId, enqueueWindowUpdate, sessionApprovals, openApprovalFor, isZh, showToast, deliverActionPrompt],
   );
 
   useBackIntercept(showMore, () => setShowMore(false), { modal: 'more-menu' });
@@ -1412,7 +1449,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onQueueTouchCancel={onQueueTouchCancel}
           onCancelQueuedItem={(q) => void cancelQueuedItem(q)}
           onSteerQueuedItem={(q) => void steerQueuedItem(q)}
-          onEditQueuedItem={editQueuedItem}
+          onEditQueuedItem={(q) => {
+            if (q.webDebugCard) {
+              showToast(t('desktopSelectionEditBlocked'));
+              return;
+            }
+            editQueuedItem(q);
+          }}
           onDeleteQueuedItem={(q) => void deleteQueuedItem(q)}
         />
       ),
@@ -1497,28 +1540,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           snapshot={towerSnapshot}
           runningMembers={runtime?.towerRunning ?? 0}
           onReport={() => {
-            void client
-              .call(
-                'session.send',
-                {
-                  sessionId,
-                  text: 'Report the current tower status: call TowerStatus and give a compact summary.',
-                },
-                60_000,
-              )
-              .catch(() => showToast(translate('failed')));
+            void deliverActionPrompt('Report the current tower status: call TowerStatus and give a compact summary.');
           }}
           onTeardown={() => {
-            void client
-              .call(
-                'session.send',
-                {
-                  sessionId,
-                  text: 'Tear down the tower: call TowerTeardown and report what it did. It refuses to destroy dirty worktrees unless forced.',
-                },
-                60_000,
-              )
-              .catch(() => showToast(translate('failed')));
+            void deliverActionPrompt('Tear down the tower: call TowerTeardown and report what it did. It refuses to destroy dirty worktrees unless forced.');
           }}
           onLoadInbox={() =>
             client.call<RemoteTowerInboxView>('session.towerInbox', { sessionId }, 30_000)

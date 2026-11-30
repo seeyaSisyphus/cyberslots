@@ -551,3 +551,19 @@ SGVsbG8gd29ybGQ…
 **验证与待实测**：`npm run typecheck` 四段（node / web 含全链静态门禁 / mobile / tests）exit 0；定向复跑终态 **9 文件 / 90 例全绿**（P2 收尾组：`MessageItem.copyQuestion` / `MessageItem.bubbleCardPadding` / `useComposerMediaAndDrafts` / `webAnnotationRecorder` / `webAnnotationRecorder.recapture` / `annotationLayer` / `i18nParity` / `i18nEnglishPurity` / `packGate.smoke`），此前各轮定向 **36 文件 / 723 例**与 **20 文件 / 243 例**全绿，独立审核员另行复跑 14 文件 / 247 例全绿；改动文件 `oxlint` 0 error；按契约 417 **未跑全量**。两轮独立只读代码审核：首轮查出 4 P0（`user.echo` 漏传 `selections`、队列编辑 / 回退遇空正文销毁批注、`collect` 双写竞态复活幽灵批注、5 个 codec 与种子交接 / 导出不吃 `selections`）+ 7 P1 + 6 P2，全部修复后二轮复审判定「通过（可交付）」，残留 5 条 P2 边角亦已处理。**待用户实测**（桌面内嵌面板 + 独立弹出窗）：① 加 2 条批注后页面右下角出现「🔖 2」胶囊、弹出窗顶栏出现计数与「清单 2」入口，连续 `Esc` 逐层收起后胶囊与条目仍在，切 tab / 切深浅色主题同步；② Agent 输出中发批注弹「已加入发送队列」、队列行带 `🔖` 摘要、回合结束自动发出且实时流直接显示魔法贴卡（不闪现消失）；③ 队列项「编辑」与气泡「回退」后输入框出现批注胶囊，补字重发既不丢批注也不重复附图；④ 提交 / 收集时页面不再整屏闪动，详情弹窗截图无卡片与胶囊残影，手机 / 平板模拟视口与 Agent 钉死视口下裁位准确；⑤ 切引擎后新引擎能读到之前的批注指令，复制批注气泡粘回输入框重发只附一份图。
 
 **行为口诀**：**「清单只有一个真源（主进程），渲染层只做覆盖式同步；`Esc` 只收浮层不收条目；纯引用消息没有正文 —— 谁消费谁回退序列化 `selections`；忙就排队，别拿直插去撞引擎」**。
+
+## 调试数据外发统一入队与 `webDebugCard` 全链排队透传（2026-11-30 · 契约 728）
+
+**背景与判据（功能设计遗漏）**：用户附调试抽屉「网络」截图报障「之前给内置浏览器网页批注加了发送进入等待队列，现在发送 network 数据就直接发出去了还报错了，没进等待队列呢？」，并追问「这里架构，复用，要把各处都接线吧？」。2026-11-26 那轮入队闸口只规划了「页面批注」这一条链路（且实现为 `chatStoreWebActions` 的文件私有函数），调试数据的 Console / Network / Storage / 混合四类外发、DOM 拾取确认、录屏发送、一键报错仍裸调 `sendPromptTo`（或自写残缺忙判据），运行中发送直接撞引擎「已在处理」（历史同类报错：`omp-prompt-error`）；`webDebugCard` 又只规划到「消息渲染」一档 —— 队列项 / 出队 / steer 回显 / 跨端投影都没这个字段，于是调试数据入队后队列行铺整段原始网络报告、出队后折叠卡退化为全文。
+
+**落地实现**：
+
+- **调试抽屉四条外发路径统一闸口（`src/renderer/src/components/WebDebugDrawer.tsx`）**：`doSend`（Console / Network / Storage / 混合，含勾选与附言）与 `onPickSend`（DOM 拾取确认）均改为 `await useChatStore.getState().deliverOrQueuePrompt(sessionId, { text, webDebugCard })`，并按结果决定清理：`sent` / `queued` 才清勾选、贴图与关闭弹窗；`blocked` / `failed` 保留抽屉内容与勾选供重试。发送前统一前置归档拦截（已归档会话直接报错阻止）。普通报告发送另有同步重入锁 + 操作代次：前置闸（`gateWebSend`）未答复前重复点击或 `Ctrl/Cmd+Enter` 不重入，取消 / 切会话后迟到的确认不再误发。
+- **录屏 / 报错 / 批注只在权威受理后清理**（`src/renderer/src/store/chatStoreWebActions.ts`）：录屏交付加 per-session 重入锁，`webRecordAttach` / `claimCrops` 与投递全部完成后才清本地 `webRecordings` 并调 `webRecordClear`（清理被拒或超时改为显式 warn + 从 `webRecordSnapshot` 回拉权威状态，不静默清零）；单条批注 / 清单批量 / 外部窗口批注 / 一键报错同样只在 `sent` / `queued` 后移除条目并登记 `useWebAcceptStore` 验收批次。
+- **`webDebugCard` 全链路字段**：共享纯函数 `src/shared/webDebugCard.ts`（`sanitizeWebDebugCard` 只认四类形态并限制 `url` / `prompt` / `summary` 条数与长度、`n` 上界，限长走 `@shared/text` 的 `cutText` 码点安全切分，**绝不截断发给 agent 的原始报告正文**）；`QueuedMessage` / `OutboxEnqueueRequest` / 远程队列投影类型全部带该字段，`OutboxStore` 在克隆 / 加载 / 入队三处清洗；主进程出队 `dispatchQueuedItem` 随 `prompt` extras 下发、`steer` 第 9 参与 `user.echo` / `turnOrdering` 同步透传；历史消息与队列经 `settingsProjection` / `RemoteProjectionSubscriber` 投影前同样消毒。
+- **队列行摘要与编辑守卫**：桌面 `QueuePanel.tsx` 与手机 `mobile/src/pages/session/SessionQueueRows.tsx` 经 `formatWebDebugCardQueuePreview` 统一显示 `网络 · 22 条`（有附言时追加 `· 附言`），并对带卡片的队列项**隐藏编辑钮**（`Composer` 队列回填与手机 `SessionPage` 双层守卫拦截），避免编辑把卡片元数据静默剥掉、重发后退化成纯文本。
+- **手机端同构展示**：新增 `mobile/src/components/WebDebugMagicCard.tsx`（四类图标 / 标题 / URL / 附言 + 最多 3 条摘要，原始报告折进 `<details>`），接入 `MessageBubble.tsx` 的用户气泡与 `useQueueTransitions.ts` 的 `disp-*` / `steer-*` 桥接气泡，历史消息与队列出队后不再铺原始网络报告。
+
+**验证与待实测**：定向 `npx vitest run` **32 文件 / 267 例全绿**（`WebDebugDrawer` 39 例含重入与迟到确认、`webDebugCard` 含代理对切分、`chatStoreWebActions` 含清理失败 / 超时 / 重入、`OutboxStore`、`sessionQueueCoordinator.webDebugCard`、`MessageBubble.webDebugCard`、`SessionQueueRows.webDebugCard`、`QueuePanel`、`mobilePromptDelivery` 等）；末笔改动后 `tsc` 四段 exit 0、11 项静态门禁全绿、本会话文件 `oxlint` 0 新增违规；Kimi XAgent 5 轮只读复审终轮 0 P0 / 0 P1 / 0 P2。按契约 417 **未跑全量**。**待用户实测**：① 会话运行中从调试抽屉发送「网络」→ 弹「已加入等待队列」、队列行显 `网络 · N 条`、不报引擎并发错，回合结束自动出队且消息流内仍是可折叠卡片；② 发送时点取消或连续点发送 → 只投递一次、勾选不被误清；③ 已归档会话发送 → 报错阻止且勾选 / 弹窗保留；④ 手机端同一会话的调试卡折叠渲染、队列行不可编辑。
+
+**行为口诀**：**「调试数据也是一个附件身份 —— 忙就排队，卡要跟着走完队列与双端；清单只在受理后才清」**。

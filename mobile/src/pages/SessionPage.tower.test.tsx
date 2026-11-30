@@ -161,4 +161,80 @@ describe('手机端塔失败原因', () => {
     expect(useRemoteStore.getState().toast?.message).not.toBe(translate('failed'));
     expect(callMock.mock.calls.filter(([method]) => method === 'session.getRuntime')).toHaveLength(runtimeCallsBefore);
   });
+
+  it('计划实施无审批直发：投递失败时不得提前标记 planImplemented 且按钮保持可重试；重试成功后才落标', async () => {
+    let sendShouldFail = true;
+    const planMessage = {
+      id: 'm-plan-1',
+      kind: 'text',
+      role: 'assistant',
+      turnId: 1,
+      createdAt: now,
+      planDoc: true,
+      text: '# 实施计划\n\n1. 修复队列\n2. 补测试',
+    };
+    callMock.mockImplementation((method: string) => {
+      if (method === 'session.getMeta') {
+        return Promise.resolve({
+          id: SID,
+          title: '测试会话',
+          engine: 'kimi',
+          status: 'idle',
+          cwd: '/repo',
+          modelId: 'kimi/k3.1-pro',
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      if (method === 'session.getRuntime') {
+        return Promise.resolve({
+          models: { current: 'kimi/k3.1-pro', available: ['kimi/k3.1-pro'] },
+          modes: { current: 'default', available: ['default'], planMode: true },
+          thinking: { current: 'medium', available: ['medium'] },
+          capabilities: { tower: true, goal: true, steer: true, fork: true, compact: true },
+        } satisfies Partial<SessionRuntimeView>);
+      }
+      if (method === 'session.getMessages' || method === 'session.getMessagesTail') {
+        return Promise.resolve({ total: 1, items: [planMessage], messages: [planMessage] });
+      }
+      if (method === 'session.setPlanMode') {
+        return Promise.resolve({});
+      }
+      if (method === 'session.send') {
+        if (sendShouldFail) return Promise.reject(new RpcError(4000, 'send failed'));
+        return Promise.resolve({ accepted: true, messageId: 'm-impl-ok' });
+      }
+      if (method === 'session.markPlanImplemented') {
+        return Promise.resolve({});
+      }
+      return Promise.resolve({});
+    });
+
+    await mountSession();
+
+    const findImplementBtn = (): HTMLButtonElement | undefined =>
+      Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('按此计划实施'));
+
+    // 首次点击：session.send 失败 → 不得调用 session.markPlanImplemented，按钮保持可见可重试
+    expect(findImplementBtn()).toBeDefined();
+    await act(async () => {
+      findImplementBtn()!.click();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    expect(callMock.mock.calls.filter(([m]) => m === 'session.send')).toHaveLength(1);
+    expect(callMock.mock.calls.filter(([m]) => m === 'session.markPlanImplemented')).toHaveLength(0);
+    expect(findImplementBtn()).toBeDefined();
+
+    // 第二次重试：session.send 成功 → 触发 session.markPlanImplemented 且按钮隐藏
+    sendShouldFail = false;
+    await act(async () => {
+      findImplementBtn()!.click();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+    expect(callMock.mock.calls.filter(([m]) => m === 'session.send')).toHaveLength(2);
+    expect(callMock.mock.calls.filter(([m]) => m === 'session.markPlanImplemented')).toEqual([
+      ['session.markPlanImplemented', { sessionId: SID, messageId: 'm-plan-1' }, 10_000],
+    ]);
+    expect(findImplementBtn()).toBeUndefined();
+  });
 });

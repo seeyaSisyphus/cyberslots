@@ -98,7 +98,9 @@ export function useQueueTransitions({
     const removed = prev.filter((q) => !curIds.has(q.id));
     if (removed.length > 0) {
       for (const q of removed) {
-        if (!q.steering || steerBridgeSkipRef.current.has(q.id)) continue;
+        // 仅已委托桌面 Outbox 的 synced 项存在「队列快照先于消息 refetch 消失」空窗，才做桥接气泡；
+        // 非 synced 本机项只在 refetch 命中真实消息后移除，禁止在无真实回显时伪造桥接气泡。
+        if (!q.steering || !q.synced || steerBridgeSkipRef.current.has(q.id)) continue;
         if (
           refs.windowRef.current.items.some(
             (m) => m.id === q.id || (m.kind === 'user' && m.text === q.text && m.createdAt >= q.createdAt - 60_000),
@@ -110,7 +112,7 @@ export function useQueueTransitions({
         setPending((p) =>
           p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === q.text))
             ? p
-            : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: q.text, createdAt: q.createdAt || Date.now(), imageCount: q.imageCount, documentCount: q.documentCount, fileAttachments: q.fileAttachments, ...(q.selections?.length ? { selections: q.selections } : {}), ...(q.xagentDispatch ? { xagentDispatch: q.xagentDispatch } : {}) }],
+            : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: q.text, createdAt: q.createdAt || Date.now(), imageCount: q.imageCount, documentCount: q.documentCount, fileAttachments: q.fileAttachments, ...(q.selections?.length ? { selections: q.selections } : {}), ...(q.webDebugCard ? { webDebugCard: q.webDebugCard } : {}), ...(q.xagentDispatch ? { xagentDispatch: q.xagentDispatch } : {}) }],
         );
       }
       const removedIds = removed.map((q) => q.id);
@@ -170,7 +172,7 @@ export function useQueueTransitions({
       setPending((p) =>
         p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === item.text))
           ? p
-          : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: item.text, createdAt: Date.now(), imageCount: item.imageCount, documentCount: item.documentCount, fileAttachments: item.fileAttachments, ...(item.selections?.length ? { selections: item.selections } : {}), ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}), sentAsGoal: item.goal || undefined }],
+          : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: item.text, createdAt: Date.now(), imageCount: item.imageCount, documentCount: item.documentCount, fileAttachments: item.fileAttachments, ...(item.selections?.length ? { selections: item.selections } : {}), ...(item.webDebugCard ? { webDebugCard: item.webDebugCard } : {}), ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}), sentAsGoal: item.goal || undefined }],
       );
     }
     dismissConsumedQueued(sessionId, dismissIds);

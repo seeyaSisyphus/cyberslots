@@ -91,7 +91,7 @@ describe('chatStore mainOwnedOutbox bridge', () => {
     await useChatStore.getState().init();
     dbl.pushSnapshot(SID, []);
 
-    useChatStore.getState().enqueueTo(SID, 'queued msg');
+    void useChatStore.getState().enqueueTo(SID, 'queued msg');
     expect(dbl.api.outboxEnqueue).toHaveBeenCalledWith(
       expect.objectContaining({ sessionId: SID, text: 'queued msg' }),
     );

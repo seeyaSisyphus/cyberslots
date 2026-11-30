@@ -22,10 +22,31 @@ export type SessionStatus =
   | 'error'
   | 'closed';
 
-/** 消息来源：user = 用户在界面主动发送；auto = 定时/赛马/自动续跑等程序代发。
- *  自动来源在会话 running/awaiting 时会被主进程安全门拦截，避免并发打断或
+/** 消息来源：user = 用户在界面主动发送；auto = 赛马/XAgent 回传/手动立即运行/自动续跑等程序代发；
+ *  cron = 无人值守定时触发（除与 auto 同等经过自动化安全门拦截外，同时禁止 Antigravity 额度/模型不可用时的跨账号自动轮换）。
+ *  自动来源（auto / cron）在会话 running/awaiting 时会被主进程安全门拦截，避免并发打断或
  *  在审批弹窗上替用户回车。 */
-export type PromptOrigin = 'user' | 'auto';
+export type PromptOrigin = 'user' | 'auto' | 'cron';
+
+/** 判定该消息来源是否属于自动化程序代发（auto / cron）；仅 user 与 undefined 返回 false。 */
+export function isAutomatedPromptOrigin(origin: PromptOrigin | undefined): boolean {
+  return origin === 'auto' || origin === 'cron';
+}
+
+/** 将排队项的持久化来源字段归一为发送给主进程的 PromptOrigin（单一真源）：
+ *  - 缺省 → 'user'
+ *  - source:'auto' → 'auto'
+ *  - source:'cron' && unattendedAuto === false（手动立即运行）→ 'auto'
+ *  - source:'cron' && unattendedAuto !== false（定时触发 / 旧持久化缺省，fail-closed）→ 'cron' */
+export function promptOriginForQueuedMessage(
+  item: Pick<QueuedMessage, 'source' | 'unattendedAuto'>,
+): PromptOrigin {
+  if (item.source === 'cron') {
+    return item.unattendedAuto === false ? 'auto' : 'cron';
+  }
+  if (item.source === 'auto') return 'auto';
+  return 'user';
+}
 
 /** `SessionManager.prompt()` 的投递结果。
  *
@@ -647,6 +668,10 @@ export interface AnnotationSelection {
   scroll?: { x: number; y: number };
   /** 用户勾选附带的 console 错误。 */
   consoleErrors?: string[];
+  /** 用户勾选附带的目标元素 outerHTML 片段。 */
+  html?: string;
+  /** 元素 HTML 片段是否已截断。 */
+  htmlTruncated?: boolean;
   /** 是否为自由矩形框选。 */
   region?: boolean;
   /** 采集期间页面发生过热更新。 */
@@ -699,6 +724,8 @@ export interface QueuedMessage {
   attachments?: string[];
   /** 随消息排队的选区引用（发送时与正文一起序列化）。 */
   selections?: ChatSelection[];
+  /** 随消息排队的内置浏览器调试数据魔法贴（出队/引导后保留气泡折叠卡形态）。 */
+  webDebugCard?: WebDebugCard;
   /** 本队列项挂载的单次跨引擎委派目标。 */
   xagentDispatch?: XAgentDispatchSpec;
   /** 已成功注入引擎、等待真正消费确认（codex steer.confirmed → user.echo）。
@@ -712,10 +739,17 @@ export interface QueuedMessage {
   /** 来源标记：'cron' = 定时任务在会话忙碌时插入（队列项显示 ⏰ 角标）；
    *  'auto' = 程序代发的自动续跑等被安全门转入排队；缺省 = 用户手打。 */
   source?: 'cron' | 'auto';
+  /** source='cron' 时的无人值守合规语义：true/缺省 = 定时触发（出队走 'cron'，禁跨号自动轮换）；
+   *  false = 手动「立即运行」（出队走 'auto'，允许自动切号）。 */
+  unattendedAuto?: boolean;
     /** 该队列项按 Goal 提交（而不是普通对话回合）。 */
     goal?: boolean;
   /** source='cron' 时的任务名（角标 chip / tooltip 展示）。 */
   cronTaskName?: string;
+  /** 队列项自带的模型覆盖（同引擎定时任务在会话忙碌时延迟到出队再切模，避免污染运行中回合或前方排队消息）。 */
+  modelId?: string;
+  /** 队列项自带的思考深度覆盖（定时任务在会话忙碌时保留快照物化后的 effort）。 */
+  effort?: string;
   /** Causal command identifier correlating enqueue -> turn dispatch -> settlement. */
   commandId?: string;
   /** Enqueue timestamp (ms) maintained by main-process OutboxStore. */

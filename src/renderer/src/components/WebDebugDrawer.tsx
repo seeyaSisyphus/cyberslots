@@ -1,20 +1,21 @@
 /**
- * WebDebugDrawer — 网页面板底部调试抽屉：Console / 网络 / Storage 三 tab +
- * DOM 拾取，勾选或全量组装成 agent 面向的英文报告（模板风格对齐
- * chatStore buildWebErrorReportMessage），统一走 sendPromptTo 发送。
+ * WebDebugDrawer — 网页面板底部调试抽屉：Console / 网络 / Storage 三 tab，
+ * 勾选或全量组装成 agent 面向的英文报告（模板风格对齐
+ * chatStore buildWebErrorReportMessage），统一走 deliverOrQueuePrompt 投递/排队。
  *
  * 数据通道：webDebugSnapshot 全量初始化 + onWebDebugEvent 增量合并（console 按 id
  * 去重追加、network 按 id 覆盖，封顶与主进程环形缓冲一致）；打开期间 webDebugWatch(true)
  * 提升采集级别，关闭还原。隐私红线：条目内容只进 agent 消息，不落日志。
  */
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, forwardRef, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ButtonHTMLAttributes } from 'react';
 
-import { Ban, Check, ChevronDown, ChevronLeft, ChevronRight, Crosshair, MoreHorizontal, RotateCw, Search, Send } from 'lucide-react';
+import { Ban, Check, ChevronDown, ChevronLeft, ChevronRight, MoreHorizontal, RotateCw, Search, Send } from 'lucide-react';
 
-import type { WebConsoleEntry, WebDomPickResult, WebNetworkEntry } from '@shared/webBrowser';
+import type { WebConsoleEntry, WebNetworkEntry } from '@shared/webBrowser';
 import type { WebDebugCard } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
+import { showToast } from '../store/toastStore';
 import { gateWebSend, scanNetworkSensitive, scanStorageSensitive, scanTextSensitive } from '../store/webSendGateStore';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
@@ -26,7 +27,6 @@ import FadeScroll from './FadeScroll';
 import { PastedImageTray } from './PastedImageTray';
 import { Tip } from './Tip';
 import { NET_BUCKETS, isCorsPreflight, matchesNetBuckets, netBucketCounts, netBucketOf, netTypeLabel, type NetBucket } from './webDebugNetFilter';
-import { Select } from './Select';
 
 /** 本地缓冲封顶（与主进程环形缓冲一致）。 */
 const CONSOLE_CAP = 300;
@@ -42,6 +42,14 @@ const TABS: { id: DbgTab; labelKey: 'dbgConsole' | 'dbgNetwork' | 'dbgStorage' }
   { id: 'console', labelKey: 'dbgConsole' },
   { id: 'network', labelKey: 'dbgNetwork' },
   { id: 'storage', labelKey: 'dbgStorage' },
+];
+
+/** 控制台级别过滤胶囊配置（顺序固定：全部 → 错误 → 警告 → 日志）。 */
+const LEVEL_FILTERS: { id: LevelFilter; labelKey: 'dbgLevelAll' | 'dbgLevelError' | 'dbgLevelWarn' | 'dbgLevelLog' }[] = [
+  { id: 'all', labelKey: 'dbgLevelAll' },
+  { id: 'error', labelKey: 'dbgLevelError' },
+  { id: 'warn', labelKey: 'dbgLevelWarn' },
+  { id: 'log', labelKey: 'dbgLevelLog' },
 ];
 
 /** 类型 chip 的文案 key（顺序即 NET_BUCKETS 的顺序）。 */
@@ -62,7 +70,7 @@ const BUCKET_I18N: Record<NetBucket, 'dbgTypeXhr' | 'dbgTypeDoc' | 'dbgTypeCss' 
 const TYPES_KEY = 'cs.webDebugTypes';
 /** 「隐藏 CORS 预检」记忆（默认关：预检是真事务，默认藏起来会丢诊断信息）。 */
 const HIDE_PREFLIGHT_KEY = 'cs.webDebugHidePreflight';
-/** 抽屉窄于该宽度时：发送按钮收成图标+数字，「保留日志/全选」回落第二行，给筛选框留宽度。 */
+/** 抽屉窄态切换阈值：小于该宽度时网络高级过滤收进左锚定「更多」浮层，清空/发送钮同步紧凑化。 */
 const NARROW_ROW_PX = 460;
 
 /** 读出记忆的类型选择：只认已知桶（旧版本残留值 / 手改值都不炸）。 */
@@ -92,6 +100,36 @@ function DbgCheckboxMark({ checked }: { checked: boolean }): JSX.Element {
     </span>
   );
 }
+
+interface DbgCheckboxProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'type' | 'role'> {
+  checked: boolean;
+  label: string;
+  menuItem?: boolean;
+}
+
+/** 调试抽屉头部与窄屏浮层共用的自绘复选框按钮（契约 219；forwardRef 供 <Tip> 挂接触发器）。 */
+const DbgCheckbox = forwardRef<HTMLButtonElement, DbgCheckboxProps>(function DbgCheckbox(
+  { checked, label, menuItem = false, className, ...rest },
+  ref,
+) {
+  return (
+    <button
+      ref={ref}
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      className={
+        menuItem
+          ? `flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink${className ? ` ${className}` : ''}`
+          : `flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink${className ? ` ${className}` : ''}`
+      }
+      {...rest}
+    >
+      <DbgCheckboxMark checked={checked} />
+      <span className={menuItem ? 'min-w-0 flex-1 truncate' : undefined}>{label}</span>
+    </button>
+  );
+});
 
 /** 增量事件合并（Console）：按 id 去重追加，超出封顶丢弃最旧 —— console 一行一个 id，天然只增不改。 */
 function mergeById<T>(prev: T[], inc: T[], cap: number, key: (e: T) => string | number): T[] {
@@ -383,50 +421,6 @@ function buildStorageMessage(rows: [string, string][], page: { title: string; ur
   return L.join('\n');
 }
 
-/** DOM 拾取报告模板：selector/组件定位/样式摘要 + ```html fence（截断时末尾注明）。
- *  instruction 为用户在设计模式确认卡里填的修改意图；截图经附件一并发送。 */
-function buildDomPickMessage(
-  res: WebDomPickResult,
-  page: { title: string; url: string },
-  instruction = '',
-  screenshotAttached: boolean | undefined = undefined,
-): string {
-  const L: string[] = [];
-  if (instruction.trim()) L.push(instruction.trim(), '');
-  const hasScreenshot = screenshotAttached ?? !!res.screenshotDataUrl;
-  L.push(
-    hasScreenshot
-      ? 'Rendered DOM fragment — use for styling work. A cropped screenshot of the element is attached.'
-      : 'Rendered DOM fragment — use for styling work. (No element screenshot available.)',
-    '',
-  );
-  L.push(pageLine(page));
-  L.push(`Target: ${res.selector}`);
-  if (res.elementText) L.push(`Text: ${res.elementText}`);
-  if (res.componentPath) L.push(`Component: ${res.componentPath}`);
-  if (res.componentSource) L.push(`Source: ${res.componentSource}`);
-  if (res.styleSummary) L.push('', 'Key computed styles:', res.styleSummary);
-  L.push('', '```html', res.html, '```');
-  if (res.truncated) L.push('(fragment truncated)');
-  return L.join('\n');
-}
-
-/** data URL → 临时 PNG 附件路径（主进程落盘 userData/pasted）。 */
-async function dataUrlToAttachment(dataUrl: string): Promise<string | null> {
-  const m = /^data:image\/([a-zA-Z0-9]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(dataUrl);
-  if (!m || !m[1] || !m[2]) return null;
-  const ext = (m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase()) || 'png';
-  const b64 = m[2].replace(/\s/g, '');
-  try {
-    const bin = atob(b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return await window.cyberslots.attachmentSaveTemp(bytes, ext);
-  } catch {
-    return null;
-  }
-}
-
 /** Console 行色调：error/warn 用左缘色条 + 低饱和底色 + 级别徽标，避免纯红文字在深色下刺眼。 */
 function consoleTone(level: WebConsoleEntry['level']): { row: string; badge: string; text: string } {
   if (level === 'error') {
@@ -505,10 +499,8 @@ function currentPage(sessionId: string): { title: string; url: string } {
 
 export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JSX.Element {
   const t = useT();
-  // console/network/storage 对外站同样采集、可发送（发送前过脱敏确认闸）；
-  // 仅 DOM 拾取对外站禁用（注入探针收紧，主进程同样守卫）。
+  // console/network/storage 对外站同样采集、可发送（发送前过脱敏确认闸）。
   const ownership = useChatStore((s) => s.webViews[sessionId]?.ownership);
-  const external = ownership === 'external';
   // 切 tab 时重初始化（debugWatch 主进程已跟随新活动 tab，这里重拉快照换数据源）。
   const activeTabId = useChatStore((s) => s.webViews[sessionId]?.activeTabId);
   // 页面 URL：网络行拿它比对请求 origin，只给跨域请求挂 host 前缀。
@@ -522,30 +514,29 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const [onlyFailed, setOnlyFailed] = useState(false);
   /** 隐藏 CORS 预检（默认关：预检是真事务，默认藏起来会丢诊断信息）。 */
   const [hidePreflight, setHidePreflight] = useState<boolean>(() => localStorage.getItem(HIDE_PREFLIGHT_KEY) === '1');
-  // 网络专属低频开关（仅失败 / 隐藏 CORS 预检）收进「更多」**浮层**菜单：
-  // 不占列表高度（行内布局行会直接从固定高的抽屉里挖走列表可视区）。
+  // 网络开关（仅失败 / 隐藏 CORS 预检）在宽抽屉直接平铺于第二行；窄抽屉收进左锚定「更多」浮层，
+  // 避免第二行拥挤折行或挤占列表高度。
   const [moreOpen, setMoreOpen] = useState(false);
-  /** 浮层位置/尺寸：开菜单时按抽屉实时矩形量一次（宽度夹到抽屉内，高度按剩余空间封顶）。 */
-  const [menuBox, setMenuBox] = useState({ width: 224, maxHeight: 200, top: 32 });
-  // 抽屉窄态：发送按钮收成图标 + 数字，避免 400px 级右面板把动作组挤爆。
+  /** 浮层位置/尺寸：开菜单时按触发按钮与抽屉实时矩形量一次，左缘贴齐触发钮、不越出抽屉。 */
+  const [menuBox, setMenuBox] = useState({ width: 200, maxHeight: 200, top: 32, left: 8 });
+  // 抽屉窄态：发送/清空按钮收紧，网络筛选开关收进左锚定浮层，给 400px 级右栏留足空间。
   const [narrow, setNarrow] = useState(false);
   const headRowRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
   const [consoleEntries, setConsoleEntries] = useState<WebConsoleEntry[]>([]);
   const [networkEntries, setNetworkEntries] = useState<WebNetworkEntry[]>([]);
   const [storageEntries, setStorageEntries] = useState<[string, string][] | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [picking, setPicking] = useState(false);
-  /** DOM 拾取确认卡：截图 + DOM/样式摘要预览，确认后才发送。 */
-  const [pickResult, setPickResult] = useState<WebDomPickResult | null>(null);
-  const [pickDraft, setPickDraft] = useState('');
-  const [pickSending, setPickSending] = useState(false);
   // 发送前提示词：勾选 console/network 后点发送先开这个小输入框，确认后把提示词放报告前。
   const [composeOpen, setComposeOpen] = useState(false);
   const [promptDraft, setPromptDraft] = useState('');
-  // 两个发送输入框（提示词 / DOM 拾取确认）各自独立的粘贴图托盘：图随消息附件发送。
+  // 普通报告发送防重入闩 + 代次令牌（覆盖 gateWebSend 与 deliverOrQueuePrompt 异步窗口）。
+  const [composeSending, setComposeSending] = useState(false);
+  const composeSendingRef = useRef(false);
+  const sendGenRef = useRef(0);
+  // 提示词发送框的粘贴图托盘：图随消息附件发送。
   const composePaste = usePasteImages();
-  const pickPaste = usePasteImages();
   // F12 风格网络详情：点击请求行后，列表区切换为该请求的 Headers/Payload/Response。
   const [netDetailId, setNetDetailId] = useState<string | null>(null);
   const [netDetailTab, setNetDetailTab] = useState<'headers' | 'payload' | 'response' | 'stream'>('headers');
@@ -561,7 +552,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     maxViewportRatio: 0.7,
   });
 
-  // 抽屉窄态跟踪（jsdom 无 ResizeObserver 时保持宽态，测试行为确定）。
+  // 抽屉窄态跟踪（< NARROW_ROW_PX 时收紧按钮与网络高级筛选）。
   useEffect(() => {
     const el = headRowRef.current;
     if (!el || typeof ResizeObserver !== 'function') return;
@@ -572,27 +563,47 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     return () => ro.disconnect();
   }, []);
 
-  // 浮层菜单位置/尺寸：开菜单那一刻按抽屉实时矩形量一次（宽度不超出抽屉，高度按剩余空间封顶）。
-  // 两行头部会随字体/语言变化，故 top 不写死，按头部实际高度下移。
+  // 浮层菜单位置/尺寸：按触发钮实际位置紧贴其下方左对齐弹出，并夹在抽屉矩形内（不碰网页区）。
   useLayoutEffect(() => {
     if (!moreOpen) return;
-    const el = rootRef.current;
-    const r = el?.getBoundingClientRect();
-    if (!r) return;
-    const headH = Math.round(headRowRef.current?.getBoundingClientRect().height ?? 32);
-    const top = headH + 4;
+    const rootRect = rootRef.current?.getBoundingClientRect();
+    if (!rootRect) return;
+    const headRect = headRowRef.current?.getBoundingClientRect();
+    const btnRect = moreBtnRef.current?.getBoundingClientRect();
+    const width = Math.max(168, Math.min(220, Math.round(rootRect.width) - 16));
+    const anchorBottom = btnRect && btnRect.height > 0 ? btnRect.bottom - rootRect.top : (headRect ? headRect.height : 32);
+    const top = Math.max(4, Math.round(anchorBottom + 4));
+    const rawLeft = btnRect ? Math.round(btnRect.left - rootRect.left) : 8;
+    const left = Math.max(8, Math.min(rawLeft, Math.max(8, Math.round(rootRect.width) - width - 8)));
     setMenuBox({
-      width: Math.max(180, Math.min(240, Math.round(r.width) - 16)),
-      maxHeight: Math.max(120, Math.round(r.height) - top - 8),
+      width,
+      maxHeight: Math.max(96, Math.round(rootRect.height) - top - 8),
       top,
+      left,
     });
-  }, [moreOpen]);
+  }, [moreOpen, narrow, tab]);
 
-  // 「更多」菜单 Esc 关闭。菜单是抽屉内的浮层（不占列表高度）：发送提示词弹窗 / DOM 拾取
-  // 确认卡开着时不接管 Esc —— 否则 Esc 会关掉弹窗底下那一层、而弹窗本身毫无反应。
-  useEscClose(moreOpen && !composeOpen && !pickResult, () => setMoreOpen(false));
+  // 切换会话或卸载时失效在途发送代次，避免异步回包误关新会话弹窗或清空新选择。
+  useEffect(() => {
+    sendGenRef.current += 1;
+    composeSendingRef.current = false;
+    setComposeSending(false);
+    return () => {
+      sendGenRef.current += 1;
+      composeSendingRef.current = false;
+    };
+  }, [sessionId]);
+
+  // 回到宽屏或离开网络 tab 时收起窄屏浮层，避免残留开启态。
+  useEffect(() => {
+    if ((!narrow || tab !== 'network') && moreOpen) setMoreOpen(false);
+  }, [narrow, tab, moreOpen]);
+
+  // 「更多」菜单 Esc 关闭。菜单是抽屉内的浮层（不占列表高度）：发送提示词弹窗开着时
+  // 不接管 Esc —— 否则 Esc 会关掉弹窗底下那一层、而弹窗本身毫无反应。
+  useEscClose(moreOpen && narrow && tab === 'network' && !composeOpen, () => setMoreOpen(false));
   // 浮层进出场（pop-in / pop-out + overlay 淡入淡出），与全应用浮层同一动效口径。
-  const { menuOpen, leaving } = useMenuAnimation(moreOpen);
+  const { menuOpen, leaving } = useMenuAnimation(moreOpen && narrow && tab === 'network');
 
   /** 类型 chip 开关：取反写入并落记忆；清空 = 回到「全部」。 */
   const toggleType = useCallback((b: NetBucket): void => {
@@ -661,6 +672,19 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     if (level === 'log') return e.level === 'log' || e.level === 'info' || e.level === 'debug';
     return true;
   }), [consoleEntries, q, level]);
+
+  // Console 各级别条数（全量口，不受关键词或当前级别筛选影响，与网络类型条数一致）。
+  const consoleCounts = useMemo<Record<LevelFilter, number>>(() => {
+    let error = 0;
+    let warn = 0;
+    let log = 0;
+    for (const e of consoleEntries) {
+      if (e.level === 'error') error += 1;
+      else if (e.level === 'warn') warn += 1;
+      else log += 1;
+    }
+    return { all: consoleEntries.length, error, warn, log };
+  }, [consoleEntries]);
 
   // Network 过滤：搜索（URL）+ 类型多选（同维度 OR；空集 = 不筛）+ 仅失败。
   const filteredNetwork = useMemo(() => networkEntries.filter((e) => {
@@ -747,6 +771,11 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   }, [n, selectedAnyCount, composePaste]);
 
   const doSend = useCallback((prompt: string): void => {
+    if (composeSendingRef.current) return;
+    if (useChatStore.getState().sessions.find((m) => m.id === sessionId)?.archived) {
+      showToast({ message: t('inputArchived'), kind: 'error' });
+      return;
+    }
     const page = currentPage(sessionId);
     // 有任意勾选：优先只发勾选项（console/network/storage 可任意组合成一份报告）；
     // 无勾选：发送当前 tab 的过滤结果（保持原有整体发送语义）。
@@ -802,113 +831,76 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       n: sendCount,
       summary,
     };
-    void gateWebSend({
-      kind,
-      n: sendCount,
-      url: page.url,
-      ownership: ownership ?? 'local',
-      confirmEnabled: useChatStore.getState().settings?.browser.envAnnotateConfirm !== false,
-      hits,
-    }).then((ok) => {
-      if (!ok) return; // 取消：勾选保留，方便用户删改后再发
-      // 粘贴图随报告一起作为附件（托盘可见才发送，不做隐式夹带）
-      const attachments = composePaste.paths.length ? composePaste.paths : undefined;
-      void useChatStore.getState()
-        .sendPromptTo(sessionId, finalText, attachments, undefined, undefined, card)
-        .catch(() => undefined);
-      composePaste.clear();
-      setSelected(new Set());
-      setComposeOpen(false);
-    });
-  }, [hasCrossSelection, selectedConsole, selectedNetwork, selectedStorage, tab, filteredConsole, filteredNetwork, filteredStorage, sessionId, ownership, composePaste]);
+    composeSendingRef.current = true;
+    setComposeSending(true);
+    const gen = ++sendGenRef.current;
+    void (async () => {
+      try {
+        const ok = await gateWebSend({
+          kind,
+          n: sendCount,
+          url: page.url,
+          ownership: ownership ?? 'local',
+          confirmEnabled: useChatStore.getState().settings?.browser.envAnnotateConfirm !== false,
+          hits,
+        });
+        if (!ok || sendGenRef.current !== gen) return; // 取消或已失效：勾选保留，方便用户删改后再发
+        // 粘贴图随报告一起作为附件（托盘可见才发送，不做隐式夹带）
+        const attachments = composePaste.paths.length ? composePaste.paths : undefined;
+        const outcome = await useChatStore.getState().deliverOrQueuePrompt(sessionId, {
+          text: finalText,
+          attachments,
+          webDebugCard: card,
+        });
+        if (sendGenRef.current !== gen) return;
+        if (outcome !== 'sent' && outcome !== 'queued') return;
+        composePaste.clear();
+        setSelected(new Set());
+        setComposeOpen(false);
+      } finally {
+        if (sendGenRef.current === gen) {
+          composeSendingRef.current = false;
+          setComposeSending(false);
+        }
+      }
+    })();
+  }, [hasCrossSelection, selectedConsole, selectedNetwork, selectedStorage, tab, filteredConsole, filteredNetwork, filteredStorage, sessionId, ownership, composePaste, t]);
 
-  // DOM 拾取：主进程注入层进入点选模式；resolve 出结果后先弹确认卡（截图/DOM/样式），
-  // 用户补一句修改意图再发送（Design Mode 同款）。
-  const onPickDom = useCallback((): void => {
-    if (picking || external) return; // 外部站点收紧：拒绝（主进程同样守卫）
-    setPicking(true);
-    window.cyberslots
-      .webDomPick(sessionId)
-      .then((res) => {
-        if (!res) return;
-        setPickDraft('');
-        pickPaste.clear();
-        setPickResult(res);
-      })
-      .catch(() => undefined)
-      .finally(() => setPicking(false));
-  }, [picking, external, sessionId]);
-
-  /** 确认卡发送：过脱敏闸 → 截图落盘附件 → 组 prompt → 现有发送管线。 */
-  const onPickSend = useCallback(async (): Promise<void> => {
-    const res = pickResult;
-    if (!res || pickSending) return;
-    setPickSending(true);
-    const page = currentPage(sessionId);
-    // 工程环境同样过脱敏确认闸（DOM 片段无 key 可扫，走「页面数据可能含敏感信息」文案）。
-    const ok = await gateWebSend({
-      kind: 'dom',
-      n: 1,
-      url: page.url,
-      ownership: ownership ?? 'local',
-      confirmEnabled: useChatStore.getState().settings?.browser.envAnnotateConfirm !== false,
-    }).catch(() => false);
-    if (!ok) {
-      setPickSending(false);
-      setPickResult(null);
-      return;
-    }
-    try {
-      const screenshotPath = res.screenshotDataUrl ? await dataUrlToAttachment(res.screenshotDataUrl) : null;
-      // 拾取截图在前，用户粘贴的见图殿后（托盘可见才发送）
-      const attachments = [...(screenshotPath ? [screenshotPath] : []), ...pickPaste.paths];
-      await useChatStore.getState()
-        .sendPromptTo(
-          sessionId,
-          buildDomPickMessage(res, page, pickDraft, !!screenshotPath),
-          attachments.length ? attachments : undefined,
-        )
-        .catch(() => undefined);
-    } finally {
-      setPickSending(false);
-    }
-    pickPaste.clear();
-    setPickResult(null);
-  }, [pickResult, pickDraft, pickSending, ownership, sessionId, pickPaste]);
-  const onPickKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
-    mode: 'ctrl-enter',
-    onSend: () => void onPickSend(),
-  });
   const onComposeKeyDown = useSendKeyHandler<HTMLTextAreaElement>({
     mode: 'ctrl-enter',
-    onSend: () => doSend(promptDraft),
+    onSend: () => {
+      if (!composeSendingRef.current) doSend(promptDraft);
+    },
   });
 
-  // 「保留日志 / 全选」复选组：宽抽屉里挂在筛选框右侧同一行；窄抽屉（<460px）回落到
-  // 第二行，否则 400px 级右栏的筛选框会被这两组文字挤成只剩图标。
+  const toggleHidePreflight = useCallback((next: boolean): void => {
+    localStorage.setItem(HIDE_PREFLIGHT_KEY, next ? '1' : '0');
+    setHidePreflight(next);
+  }, []);
+
+  const netToggleItems = [
+    {
+      id: 'onlyFailed',
+      label: t('dbgOnlyFailed'),
+      checked: onlyFailed,
+      onToggle: () => setOnlyFailed((v) => !v),
+    },
+    {
+      id: 'hidePreflight',
+      label: t('dbgHidePreflight'),
+      checked: hidePreflight,
+      onToggle: () => toggleHidePreflight(!hidePreflight),
+    },
+  ];
+
+  // 「保留日志 / 全选」复选组：统一置于第二行右侧，与左侧当前 tab 筛选同排对齐（存储 tab 不展示「保留日志」）。
   const preserveToggle = (
     <Tip content={t('dbgPreserveHint')}>
-      <button
-        role="checkbox"
-        aria-checked={preserve}
-        className="flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-        onClick={() => togglePreserve(!preserve)}
-      >
-        <DbgCheckboxMark checked={preserve} />
-        <span>{t('dbgPreserve')}</span>
-      </button>
+      <DbgCheckbox checked={preserve} label={t('dbgPreserve')} onClick={() => togglePreserve(!preserve)} />
     </Tip>
   );
   const selectAllToggle = (
-    <button
-      role="checkbox"
-      aria-checked={allFilteredSelected}
-      className="flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-      onClick={toggleSelectAll}
-    >
-      <DbgCheckboxMark checked={allFilteredSelected} />
-      <span>{t('dbgSelectAll')}</span>
-    </button>
+    <DbgCheckbox checked={allFilteredSelected} label={t('dbgSelectAll')} onClick={toggleSelectAll} />
   );
 
   return (
@@ -919,14 +911,13 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         title={t('dbgResizeHint')}
         {...dragHandleProps}
       />
-      {/* 头部两行：第一行是导航 / 清空 / 筛选 / 保留日志 / 全选；第二行是当前 tab 筛选 + 拾取 + 发送。
-          宽抽屉里「保留日志 / 全选」贴着筛选框右侧同一行；窄抽屉（<460px）回落到第二行，
-          否则这两组文字会把筛选框挤没。 */}
+      {/* 头部两行：第一行全局主控（Tab / 清空 / 关键词过滤 / 发送）；第二行当前 tab 筛选 + 保留日志/全选。 */}
       <div ref={headRowRef} className="shrink-0 border-b border-line px-2 py-1">
         <div className="flex items-center gap-1">
           {TABS.map((tb) => (
             <button
               key={tb.id}
+              type="button"
               className={`inline-flex h-5 shrink-0 items-center rounded-full px-2 text-[11px] transition ${tab === tb.id ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
               onClick={() => {
                 setTab(tb.id);
@@ -942,12 +933,15 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
           ))}
           <Tip content={t('dbgClearHint')}>
             <button
-              className="flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
+              type="button"
+              className={`flex h-5 shrink-0 items-center justify-center gap-1 rounded-md text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40 ${
+                narrow ? 'w-5' : 'px-1.5'
+              }`}
               disabled={!hasDebugData}
               onClick={clearDebug}
             >
               <Ban size={12} />
-              <span>{t('dbgClear')}</span>
+              {!narrow && <span>{t('dbgClear')}</span>}
             </button>
           </Tip>
           <div className="flex h-5 min-w-0 flex-1 items-center gap-1 rounded-md border border-line bg-bg px-1.5 focus-within:border-accent">
@@ -960,69 +954,9 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
-          {!narrow && (
-            <>
-              {preserveToggle}
-              {selectAllToggle}
-            </>
-          )}
-        </div>
-        <div className="mt-1 flex items-center gap-1">
-          {tab === 'console' && (
-            <Select
-              className="shrink-0 rounded-md border border-line bg-bg px-1 py-0.5 text-[11px] text-ink-soft outline-none"
-              value={level}
-              onChange={(v) => setLevel(v as LevelFilter)}
-            >
-              <option value="all">{t('dbgLevelAll')}</option>
-              <option value="error">{t('dbgLevelError')}</option>
-              <option value="warn">{t('dbgLevelWarn')}</option>
-              <option value="log">{t('dbgLevelLog')}</option>
-            </Select>
-          )}
-          {tab === 'storage' && (
-            <Tip content={t('dbgRefresh')}>
-              <button
-                className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-                onClick={loadStorage}
-              >
-                <RotateCw size={12} />
-              </button>
-            </Tip>
-          )}
-          {tab === 'network' && (
-            <Tip content={t('dbgMore')}>
-              <button
-                className={`relative flex h-5 w-5 shrink-0 items-center justify-center rounded transition ${moreOpen ? 'bg-bg-hover text-ink' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-                aria-expanded={moreOpen}
-                onClick={() => setMoreOpen((v) => !v)}
-              >
-                <MoreHorizontal size={13} />
-                {/* 菜单内有过滤生效（网络列表被静默筛掉）时亮一点提示，免得用户去找不存在的行。 */}
-                {(onlyFailed || hidePreflight) && (
-                  <span className="absolute right-0 top-0 h-1 w-1 rounded-full bg-warn" />
-                )}
-              </button>
-            </Tip>
-          )}
-          {narrow && (
-            <>
-              {preserveToggle}
-              {selectAllToggle}
-            </>
-          )}
-          <span className="flex-1" />
-          <Tip content={external ? t('dbgExternalDisabled') : t('dbgPickDom')}>
-            <button
-              className={`flex h-5 w-5 shrink-0 items-center justify-center rounded transition disabled:opacity-40 ${picking ? 'animate-pulse text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
-              disabled={picking || external}
-              onClick={onPickDom}
-            >
-              <Crosshair size={12} />
-            </button>
-          </Tip>
           <button
-            className="flex shrink-0 items-center gap-1 rounded-md bg-accent px-2 py-0.5 text-[11px] font-medium text-white transition hover:opacity-90 disabled:opacity-40"
+            type="button"
+            className="flex h-5 shrink-0 items-center gap-1 rounded-md bg-accent px-2 text-[11px] font-medium text-white transition hover:opacity-90 disabled:opacity-40"
             disabled={n === 0 && selectedAnyCount === 0}
             onClick={onSend}
           >
@@ -1032,6 +966,95 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               : selectedAnyCount > 0 ? t('dbgSendSelected', { n: selectedAnyCount }) : t('dbgSendAll', { n })}
             <Send size={11} />
           </button>
+        </div>
+        <div className="mt-1 flex items-center gap-1">
+          {tab === 'console' && (
+            <FadeScroll
+              axis="x"
+              from="panel"
+              className="min-w-0 flex-1"
+              scrollClassName="no-scrollbar flex items-center gap-1 whitespace-nowrap"
+            >
+              {LEVEL_FILTERS.map((lv) => {
+                const on = level === lv.id;
+                const count = consoleCounts[lv.id];
+                const empty = count === 0;
+                const countTone = on
+                  ? 'text-accent/70'
+                  : lv.id === 'error' && count > 0
+                    ? 'font-medium text-err'
+                    : lv.id === 'warn' && count > 0
+                      ? 'font-medium text-warn'
+                      : 'text-ink-faint';
+                return (
+                  <button
+                    key={lv.id}
+                    type="button"
+                    aria-pressed={on}
+                    className={`inline-flex h-5 shrink-0 items-center rounded-full px-2 text-[11px] transition ${
+                      on ? 'bg-accent/15 text-accent' : empty ? 'text-ink-faint hover:bg-bg-hover' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
+                    }`}
+                    onClick={() => setLevel(lv.id)}
+                  >
+                    {t(lv.labelKey)}
+                    <span className={`ml-1 font-mono text-[10px] ${countTone}`}>{count}</span>
+                  </button>
+                );
+              })}
+            </FadeScroll>
+          )}
+          {tab === 'storage' && (
+            <>
+              <Tip content={t('dbgRefresh')}>
+                <button
+                  type="button"
+                  className="flex h-5 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+                  onClick={loadStorage}
+                >
+                  <RotateCw size={12} />
+                  <span>{t('dbgRefresh')}</span>
+                </button>
+              </Tip>
+              <span className="flex-1" />
+            </>
+          )}
+          {tab === 'network' && (
+            <>
+              {narrow ? (
+                <Tip content={t('dbgMore')}>
+                  <button
+                    ref={moreBtnRef}
+                    type="button"
+                    className={`relative flex h-5 w-5 shrink-0 items-center justify-center rounded transition ${moreOpen ? 'bg-bg-hover text-ink' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+                    aria-expanded={moreOpen}
+                    onClick={() => setMoreOpen((v) => !v)}
+                  >
+                    <MoreHorizontal size={13} />
+                    {/* 菜单内有过滤生效（网络列表被静默筛掉）时亮一点提示，免得用户去找不存在的行。 */}
+                    {(onlyFailed || hidePreflight) && (
+                      <span className="absolute right-0 top-0 h-1 w-1 rounded-full bg-warn" />
+                    )}
+                  </button>
+                </Tip>
+              ) : (
+                <div className="flex min-w-0 items-center gap-1">
+                  {netToggleItems.map((item) => (
+                    <DbgCheckbox
+                      key={item.id}
+                      checked={item.checked}
+                      label={item.label}
+                      onClick={item.onToggle}
+                    />
+                  ))}
+                </div>
+              )}
+              <span className="flex-1" />
+            </>
+          )}
+          <div className="flex shrink-0 items-center gap-1">
+            {tab !== 'storage' && preserveToggle}
+            {selectAllToggle}
+          </div>
         </div>
       </div>
 
@@ -1046,7 +1069,8 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
           scrollClassName="no-scrollbar flex items-center gap-1 whitespace-nowrap px-2 py-1"
         >
           <button
-            className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] transition ${types.size === 0 ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+            type="button"
+            className={`inline-flex h-5 shrink-0 items-center rounded-full px-2 text-[11px] transition ${types.size === 0 ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
             onClick={clearTypes}
           >
             {t('dbgTypeAll')}
@@ -1057,8 +1081,9 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             return (
               <button
                 key={b}
+                type="button"
                 aria-pressed={on}
-                className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] transition ${
+                className={`inline-flex h-5 shrink-0 items-center rounded-full px-2 text-[11px] transition ${
                   on ? 'bg-accent/15 text-accent' : empty ? 'text-ink-faint hover:bg-bg-hover' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
                 }`}
                 onClick={() => toggleType(b)}
@@ -1071,12 +1096,9 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         </FadeScroll>
       )}
 
-      {/* 「更多」浮层菜单：网络专属低频筛选。
-          行内布局行的代价是**直接吃掉列表高度**（抽屉总高固定，多一行 = 少一行数据），
-          改成浮层后列表高度恒定、开菜单不引起任何布局位移。
-          菜单恒定留在抽屉矩形内部，既不越过原生 WebContentsView（airspace 覆盖问题），
-          也不需要盖住网页区的全屏遮罩。 */}
-      {menuOpen && tab === 'network' && (
+      {/* 「更多」浮层菜单（仅窄抽屉网络 tab 出现）：左缘锚定触发按钮，紧贴其下方弹出。
+          菜单恒定留在抽屉矩形内部，既不越过原生 WebContentsView，也不占列表可视高度。 */}
+      {menuOpen && tab === 'network' && narrow && (
         <>
           {/* 抽屉内点击关闭（不覆盖网页区：那里的点击归原生 view，菜单在那里本就点不到） */}
           <div
@@ -1084,105 +1106,24 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             onClick={() => setMoreOpen(false)}
           />
           <div
-            className={`absolute right-2 z-30 flex flex-col overflow-hidden rounded-lg border border-line bg-bg-panel py-1 shadow-xl ${
+            className={`absolute z-30 flex flex-col overflow-hidden rounded-xl border border-line/70 bg-bg-input p-1 shadow-xl ${
               leaving ? 'pop-out pointer-events-none' : 'pop-in'
             }`}
-            style={{ width: menuBox.width, maxHeight: menuBox.maxHeight, top: menuBox.top }}
+            style={{ left: menuBox.left, top: menuBox.top, width: menuBox.width, maxHeight: menuBox.maxHeight }}
           >
             <div className="min-h-0 flex-1 overflow-y-auto">
-              {tab === 'network' && (
-                <label className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink">
-                  <input type="checkbox" checked={onlyFailed} onChange={(e) => setOnlyFailed(e.target.checked)} />
-                  <span className="min-w-0 flex-1 truncate">{t('dbgOnlyFailed')}</span>
-                </label>
-              )}
-              {tab === 'network' && (
-                <label className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink">
-                  <input
-                    type="checkbox"
-                    checked={hidePreflight}
-                    onChange={(e) => {
-                      localStorage.setItem(HIDE_PREFLIGHT_KEY, e.target.checked ? '1' : '0');
-                      setHidePreflight(e.target.checked);
-                    }}
-                  />
-                  <span className="min-w-0 flex-1 truncate">{t('dbgHidePreflight')}</span>
-                </label>
-              )}
+              {netToggleItems.map((item) => (
+                <DbgCheckbox
+                  key={item.id}
+                  checked={item.checked}
+                  label={item.label}
+                  onClick={item.onToggle}
+                  menuItem
+                />
+              ))}
             </div>
           </div>
         </>
-      )}
-
-      {/* 拾取等待提示（用户在页面上点选元素期间） */}
-      {picking && (
-        <div className="shrink-0 border-b border-line bg-accent/10 px-2 py-0.5 text-[11px] text-accent">
-          {t('dbgPicking')}
-        </div>
-      )}
-
-      {/* DOM 拾取确认卡（Design Mode）：截图 + 定位/样式摘要 + 修改意图 */}
-      {pickResult && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center modal-backdrop p-2">
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="flex max-h-full w-[min(560px,calc(100%-24px))] flex-col gap-2 overflow-hidden rounded-xl border border-line bg-bg p-3 shadow-2xl"
-          >
-            <div className="shrink-0 text-[12.5px] font-semibold text-ink">{t('dbgPickDomTitle')}</div>
-            <div className="flex min-h-0 flex-1 gap-3 overflow-y-auto">
-              <div className="w-40 shrink-0 overflow-hidden rounded-lg border border-line bg-bg-panel">
-                {pickResult.screenshotDataUrl ? (
-                  <img src={pickResult.screenshotDataUrl} alt={t('fpPreview')} className="h-full w-full object-contain" />
-                ) : (
-                  <div className="flex h-full min-h-28 items-center justify-center text-[11px] text-ink-faint">{t('dbgNoData')}</div>
-                )}
-              </div>
-              <div className="min-w-0 flex-1 space-y-1.5 text-[11.5px] leading-relaxed text-ink-soft">
-                <div>
-                  <span className="font-medium text-ink-faint">{t('dbgPickDomTarget')}:</span>{' '}
-                  <code className="break-all font-mono text-[11px]">{pickResult.selector || '-'}</code>
-                </div>
-                {pickResult.elementText && <div className="line-clamp-2">{pickResult.elementText}</div>}
-                {pickResult.componentPath && <div className="line-clamp-2"><span className="text-ink-faint">{t('dbgPickDomComponent')}:</span> {pickResult.componentPath}</div>}
-                {pickResult.componentSource && <div className="line-clamp-2"><span className="text-ink-faint">{t('dbgPickDomSource')}:</span> {pickResult.componentSource}</div>}
-                {pickResult.styleSummary && (
-                  <div>
-                    <div className="font-medium text-ink-faint">{t('dbgPickDomStyles')}</div>
-                    <div className="mt-0.5 max-h-24 overflow-y-auto whitespace-pre-wrap break-all rounded-md bg-bg-input px-2 py-1 font-mono text-[10.5px]">
-                      {pickResult.styleSummary}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-            <textarea
-              autoFocus
-              value={pickDraft}
-              placeholder={t('dbgPickDomPlaceholder')}
-              onChange={(e) => setPickDraft(e.target.value)}
-              onPaste={pickPaste.paste}
-              onKeyDown={onPickKeyDown}
-              className="h-16 min-h-[44px] shrink-0 resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-ui text-ink outline-none focus:border-accent"
-            />
-            <PastedImageTray images={pickPaste.images} onRemove={pickPaste.remove} className="shrink-0" />
-            <div className="flex shrink-0 justify-end gap-2">
-              <button
-                onClick={() => { pickPaste.clear(); setPickResult(null); }}
-                disabled={pickSending}
-                className="rounded-lg border border-line px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover disabled:opacity-40"
-              >
-                {t('cancel')}
-              </button>
-              <button
-                onClick={() => void onPickSend()}
-                disabled={pickSending}
-                className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
-              >
-                {t('dbgPickDomSend')}
-              </button>
-            </div>
-          </div>
-        </div>
       )}
 
       {/* 发送前提示词输入框（勾选 console/network 后点发送触发） */}
@@ -1207,14 +1148,21 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             </div>
             <div className="flex shrink-0 justify-end gap-2 pt-0.5">
               <button
-                onClick={() => { composePaste.clear(); setComposeOpen(false); }}
+                onClick={() => {
+                  sendGenRef.current += 1;
+                  composeSendingRef.current = false;
+                  setComposeSending(false);
+                  composePaste.clear();
+                  setComposeOpen(false);
+                }}
                 className="rounded-lg border border-line px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
               >
                 {t('cancel')}
               </button>
               <button
+                disabled={composeSending}
                 onClick={() => doSend(promptDraft)}
-                className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
               >
                 {t('dbgPromptSend')}
               </button>

@@ -23,13 +23,23 @@ import type {
   QueueSteerOutcome,
 } from '@shared/ipc';
 import { serializeSelections } from '@shared/selectionChips';
-import type {
-  ChatSelection,
-  EngineEvent,
-  PromptDeliveryResult,
-  QueuedMessage,
-  SessionStatus,
-  SteerCancelResult,
+import { sanitizeWebDebugCard } from '@shared/webDebugCard';
+import {
+  sanitizeXAgentDispatch,
+  XAGENT_DISPATCH_UNAVAILABLE,
+  XAgentDispatchUnavailableError,
+  type XAgentDispatchSpec,
+} from '@shared/xagentDispatch';
+import {
+  promptOriginForQueuedMessage,
+  type ChatSelection,
+  type EngineEvent,
+  type PromptDeliveryResult,
+  type PromptOrigin,
+  type QueuedMessage,
+  type SessionStatus,
+  type SteerCancelResult,
+  type WebDebugCard,
 } from '@shared/types';
 
 export type OutboxMoveDirection = 'up' | 'down' | number;
@@ -37,6 +47,7 @@ export type OutboxMoveDirection = 'up' | 'down' | number;
 export interface OutboxDoubleGateState {
   exists?: boolean;
   status?: SessionStatus;
+  modelId?: string;
   archived?: boolean;
   starting?: boolean;
   isDispatching?: boolean;
@@ -62,13 +73,14 @@ export interface OutboxIpcTestDoubleOptions {
     attachments?: string[],
     effort?: string,
     userMessageId?: string,
-    origin?: 'user' | 'auto',
-    userMsgExtras?: { selections?: ChatSelection[]; displayText?: string },
+    origin?: PromptOrigin,
+    userMsgExtras?: { selections?: ChatSelection[]; webDebugCard?: WebDebugCard; displayText?: string; xagentDispatch?: XAgentDispatchSpec },
     ack?: 'dispatch',
     skipAccountRecoveryWait?: boolean,
     commandId?: string,
     onAccepted?: () => void,
   ) => Promise<PromptDeliveryResult>;
+  setModel?: (sessionId: string, modelId: string) => Promise<void>;
   steer?: (
     sessionId: string,
     text: string,
@@ -76,6 +88,9 @@ export interface OutboxIpcTestDoubleOptions {
     messageId?: string,
     displayText?: string,
     selections?: ChatSelection[],
+    xagentDispatch?: XAgentDispatchSpec,
+    commandId?: string,
+    webDebugCard?: WebDebugCard,
   ) => Promise<boolean>;
   cancelSteer?: (sessionId: string, messageId: string) => Promise<SteerCancelResult>;
   setGoal?: (
@@ -88,6 +103,7 @@ export interface OutboxIpcTestDoubleOptions {
     extras?: { selections?: ChatSelection[]; displayText?: string },
   ) => Promise<void>;
   onQueueConsumed?: (sessionId: string, item: QueuedMessage) => void;
+  onQueueDispatchError?: (sessionId: string, item: QueuedMessage, error: unknown) => void;
   now?: () => number;
   newId?: () => string;
 }
@@ -119,11 +135,18 @@ function cloneItem(m: QueuedMessage): QueuedMessage {
   };
   if (m.attachments?.length) copy.attachments = [...m.attachments];
   if (m.selections?.length) copy.selections = cloneSelections(m.selections);
+  const webDebugCard = sanitizeWebDebugCard(m.webDebugCard);
+  if (webDebugCard) copy.webDebugCard = webDebugCard;
+  const xagentDispatch = sanitizeXAgentDispatch(m.xagentDispatch);
+  if (xagentDispatch) copy.xagentDispatch = xagentDispatch;
   if (m.steering !== undefined) copy.steering = m.steering;
   if (m.steerAcked !== undefined) copy.steerAcked = m.steerAcked;
   if (m.source !== undefined) copy.source = m.source;
+  if (m.unattendedAuto !== undefined) copy.unattendedAuto = m.unattendedAuto;
   if (m.goal !== undefined) copy.goal = m.goal;
   if (m.cronTaskName !== undefined) copy.cronTaskName = m.cronTaskName;
+  if (m.modelId !== undefined) copy.modelId = m.modelId;
+  if (m.effort !== undefined) copy.effort = m.effort;
   if (m.commandId !== undefined) copy.commandId = m.commandId;
   if (m.createdAt !== undefined) copy.createdAt = m.createdAt;
   return copy;
@@ -142,6 +165,8 @@ export class OutboxIpcTestDouble {
   private readonly listeners = new Set<(sessionId: string, items: QueuedMessage[]) => void>();
   private readonly gates = new Map<string, OutboxDoubleGateState>();
   private readonly userStopLatch = new Set<string>();
+  private readonly errorHoldLatch = new Set<string>();
+  private readonly pendingResumeHeldQueue = new Set<string>();
   private readonly queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly queueDispatchArmed = new Set<string>();
   private readonly dispatchEpoch = new Map<string, number>();
@@ -153,9 +178,11 @@ export class OutboxIpcTestDouble {
   private readonly now: () => number;
   private readonly newIdFn: () => string;
   private readonly onQueueConsumedCb?: (sessionId: string, item: QueuedMessage) => void;
+  private readonly onQueueDispatchErrorCb?: (sessionId: string, item: QueuedMessage, error: unknown) => void;
   private shuttingDown = false;
 
   readonly promptMock: Mock;
+  readonly setModelMock?: Mock;
   readonly steerMock: Mock;
   readonly cancelSteerMock: Mock;
   readonly setGoalMock: Mock;
@@ -182,6 +209,10 @@ export class OutboxIpcTestDouble {
     this.now = opts.now ?? (() => Date.now());
     this.newIdFn = opts.newId ?? (() => defaultNewId(idSeq));
     this.onQueueConsumedCb = opts.onQueueConsumed;
+    this.onQueueDispatchErrorCb = opts.onQueueDispatchError;
+    if (opts.setModel) {
+      this.setModelMock = vi.fn(opts.setModel);
+    }
 
     this.promptMock = vi.fn(
       opts.prompt ??
@@ -283,6 +314,10 @@ export class OutboxIpcTestDouble {
     return (this.queues.get(sessionId) ?? []).map(cloneItem);
   }
 
+  getQueue(sessionId: string): QueuedMessage[] {
+    return this.get(sessionId);
+  }
+
   snapshot(): Record<string, QueuedMessage[]> {
     const out: Record<string, QueuedMessage[]> = {};
     for (const [sessionId, list] of this.queues) {
@@ -299,7 +334,7 @@ export class OutboxIpcTestDouble {
     this.notify(sessionId, this.queues.get(sessionId) ?? []);
   }
 
-  enqueue(input: OutboxEnqueueRequest): OutboxMutationResult {
+  enqueue(input: OutboxEnqueueRequest & { modelId?: string; effort?: string }): OutboxMutationResult {
     const list = this.queues.get(input.sessionId) ?? [];
     const dedupKey = input.id ?? input.clientId;
     const candidateCommandId = input.commandId?.trim() || this.newIdFn();
@@ -325,20 +360,79 @@ export class OutboxIpcTestDouble {
     };
     if (input.attachments?.length) item.attachments = [...input.attachments];
     if (input.selections?.length) item.selections = cloneSelections(input.selections);
+    const webDebugCard = sanitizeWebDebugCard(input.webDebugCard);
+    if (webDebugCard) item.webDebugCard = webDebugCard;
+    const xagentDispatch = sanitizeXAgentDispatch(input.xagentDispatch);
+    if (xagentDispatch) item.xagentDispatch = xagentDispatch;
     if (input.source) item.source = input.source;
+    if (typeof input.unattendedAuto === 'boolean') item.unattendedAuto = input.unattendedAuto;
     if (input.goal) item.goal = true;
     if (input.cronTaskName) item.cronTaskName = input.cronTaskName;
+    const modelId = input.modelId?.trim();
+    if (modelId) item.modelId = modelId;
+    const effort = input.effort?.trim();
+    if (effort) item.effort = effort;
 
     const next = [...list, item];
     this.queues.set(input.sessionId, next);
     this.notify(input.sessionId, next);
-    this.tryDispatchNext(input.sessionId, { noRetry: true });
+    const queuedOrigin = promptOriginForQueuedMessage(item);
+    const wantsResume = input.resumeHeldQueue === true && queuedOrigin === 'user';
+    if (wantsResume) {
+      this.pendingResumeHeldQueue.add(input.sessionId);
+    }
+    this.tryDispatchNext(input.sessionId, { noRetry: !wantsResume });
     return {
       sessionId: input.sessionId,
       items: next.map(cloneItem),
       enqueued: cloneItem(item),
       commandId: candidateCommandId,
     };
+  }
+
+  enqueueCron(
+    sessionId: string,
+    text: string,
+    attachments: string[] | undefined,
+    taskName: string,
+    opts?: { modelId?: string; effort?: string; manual?: boolean },
+  ): string {
+    const id = this.newIdFn();
+    const commandId = this.newIdFn();
+    const res = this.enqueue({
+      sessionId,
+      id,
+      text,
+      attachments,
+      source: 'cron',
+      unattendedAuto: opts?.manual !== true,
+      cronTaskName: taskName,
+      ...(opts?.modelId ? { modelId: opts.modelId } : {}),
+      ...(opts?.effort ? { effort: opts.effort } : {}),
+      commandId,
+    });
+    return res.commandId ?? commandId;
+  }
+
+  async enqueueRemote(
+    sessionId: string,
+    text: string,
+    attachments?: string[],
+    clientId?: string,
+    goal?: boolean,
+    extras: { selections?: ChatSelection[]; xagentDispatch?: XAgentDispatchSpec } = {},
+  ): Promise<boolean> {
+    this.enqueue({
+      sessionId,
+      id: clientId,
+      clientId,
+      text,
+      attachments,
+      selections: extras.selections?.length ? extras.selections : undefined,
+      xagentDispatch: extras.xagentDispatch,
+      goal: goal || undefined,
+    });
+    return true;
   }
 
   remove(sessionId: string, itemId: string): OutboxMutationResult {
@@ -359,6 +453,13 @@ export class OutboxIpcTestDouble {
     else this.queues.set(sessionId, next);
     this.notify(sessionId, next);
     return { sessionId, items: next.map(cloneItem), removed: cloneItem(target) };
+  }
+
+  async removeRemoteQueued(sessionId: string, itemId: string): Promise<boolean> {
+    const res = this.remove(sessionId, itemId);
+    if (res.error) throw new Error(res.error);
+    if (res.removed) this.tryDispatchNext(sessionId, { noRetry: true });
+    return true;
   }
 
   move(sessionId: string, itemId: string, direction: OutboxMoveDirection): OutboxMutationResult {
@@ -394,6 +495,16 @@ export class OutboxIpcTestDouble {
     this.queues.set(sessionId, next);
     this.notify(sessionId, next);
     return { sessionId, items: next.map(cloneItem) };
+  }
+
+  async moveRemoteQueued(sessionId: string, itemId: string, to: number): Promise<boolean> {
+    const target = this.get(sessionId).find((m) => m.id === itemId);
+    if (!target || target.steering) {
+      throw new Error('queued item not found or currently steering');
+    }
+    this.move(sessionId, itemId, to);
+    this.tryDispatchNext(sessionId, { noRetry: true });
+    return true;
   }
 
   async steerQueued(sessionId: string, itemId: string): Promise<OutboxMutationResult> {
@@ -434,16 +545,22 @@ export class OutboxIpcTestDouble {
           const goalExtras = item.selections?.length ? { selections: item.selections, displayText: item.text } : undefined;
           await this.setGoalMock(sessionId, engineGoal, item.attachments, item.id, item.commandId, undefined, goalExtras);
         } else {
+          const origin: PromptOrigin = promptOriginForQueuedMessage(item);
           const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
+          if (item.modelId && this.setModelMock && gate.modelId !== item.modelId) {
+            await this.setModelMock(sessionId, item.modelId);
+          }
           const delivery = (await this.promptMock(
             sessionId,
             engineText,
             item.attachments,
-            undefined,
+            item.effort,
             item.id,
-            'user',
+            origin,
             {
               ...(item.selections?.length ? { selections: item.selections } : {}),
+              ...(item.webDebugCard ? { webDebugCard: item.webDebugCard } : {}),
+              ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
               displayText: item.text,
             },
             'dispatch',
@@ -482,7 +599,19 @@ export class OutboxIpcTestDouble {
     let ok = false;
     try {
       const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
-      ok = Boolean(await this.steerMock(sessionId, engineText, item.attachments, item.id, item.text, item.selections));
+      ok = Boolean(
+        await this.steerMock(
+          sessionId,
+          engineText,
+          item.attachments,
+          item.id,
+          item.text,
+          item.selections,
+          item.xagentDispatch,
+          item.commandId,
+          item.webDebugCard,
+        ),
+      );
     } catch {
       ok = false;
     }
@@ -498,7 +627,15 @@ export class OutboxIpcTestDouble {
       };
     }
 
-    this.setSteering(sessionId, itemId, false);
+    const updated = this.setSteering(sessionId, itemId, false);
+    if (this.userStopLatch.has(sessionId) || this.resolveGate(sessionId).isCancelling === true) {
+      return {
+        sessionId,
+        items: updated.items,
+        outcome: 'rejected',
+        commandId: item.commandId,
+      };
+    }
     const beforeMove = this.get(sessionId);
     const movedRes = this.move(sessionId, itemId, 0);
     const moved = movedRes.items.some((m, i) => beforeMove[i]?.id !== m.id);
@@ -549,17 +686,54 @@ export class OutboxIpcTestDouble {
     };
   }
 
+  async steerRemoteQueued(sessionId: string, itemId: string, _text: string): Promise<boolean> {
+    const res = await this.steerQueued(sessionId, itemId);
+    if (res.outcome === 'not-found') {
+      throw new Error('queued item not found');
+    }
+    if (res.outcome === 'rejected' && !res.fallbackToQueue) {
+      if (res.error === XAGENT_DISPATCH_UNAVAILABLE) throw new XAgentDispatchUnavailableError('session_capability');
+      if (!res.error && (this.userStopLatch.has(sessionId) || this.resolveGate(sessionId).isCancelling === true)) {
+        return false;
+      }
+      throw new Error(res.error ?? 'steer rejected');
+    }
+    return true;
+  }
+
+  onDispatchCapabilityRestored(): void {
+    for (const sessionId of this.queues.keys()) {
+      this.tryDispatchNext(sessionId, { noRetry: true });
+    }
+  }
+
   onUserPromptDispatched(sessionId: string): void {
     this.userStopLatch.delete(sessionId);
+    this.errorHoldLatch.delete(sessionId);
+    this.pendingResumeHeldQueue.delete(sessionId);
   }
 
   onUserCancel(sessionId: string): void {
     this.userStopLatch.add(sessionId);
+    this.errorHoldLatch.delete(sessionId);
+    this.pendingResumeHeldQueue.delete(sessionId);
     this.clearDispatchTimer(sessionId);
   }
 
-  onTurnStarted(sessionId: string): void {
-    this.userStopLatch.delete(sessionId);
+  onTurnStarted(sessionId: string, opts?: { userInitiated?: boolean }): void {
+    if (opts?.userInitiated === true) {
+      this.userStopLatch.delete(sessionId);
+      this.errorHoldLatch.delete(sessionId);
+      this.pendingResumeHeldQueue.delete(sessionId);
+    }
+  }
+
+  onAdapterEpochBumped(sessionId: string, cancelledSteerCount = 0): void {
+    if (cancelledSteerCount > 0) {
+      this.userStopLatch.add(sessionId);
+      this.pendingResumeHeldQueue.delete(sessionId);
+      this.clearDispatchTimer(sessionId);
+    }
   }
 
   onTurnEnded(
@@ -571,11 +745,24 @@ export class OutboxIpcTestDouble {
       opts.stopReason === 'cancelled' ||
       opts.stopReason === 'interrupted';
     if (userStopped) {
+      const keepPendingResume = this.userStopLatch.has(sessionId) && this.pendingResumeHeldQueue.has(sessionId);
       this.userStopLatch.add(sessionId);
+      this.errorHoldLatch.delete(sessionId);
+      if (!keepPendingResume) {
+        this.pendingResumeHeldQueue.delete(sessionId);
+        this.clearDispatchTimer(sessionId);
+        return;
+      }
+      this.tryDispatchNext(sessionId);
+      return;
+    }
+    if (opts.stopReason === 'error' || opts.retrying) {
+      this.errorHoldLatch.add(sessionId);
+      this.pendingResumeHeldQueue.delete(sessionId);
       this.clearDispatchTimer(sessionId);
       return;
     }
-    if (opts.stopReason === 'error' || opts.retrying) return;
+    this.errorHoldLatch.delete(sessionId);
     if (opts.stopReason === 'background') {
       if (!opts.backgroundKind || opts.backgroundPending === true) return;
       this.tryDispatchNext(sessionId);
@@ -589,8 +776,21 @@ export class OutboxIpcTestDouble {
     if (status === 'idle') this.tryDispatchNext(sessionId);
   }
 
+  onSplitHandoffChanged(sessionId: string, active: boolean): void {
+    if (!active) this.tryDispatchNext(sessionId, { noRetry: true });
+  }
+
   onGoalSettled(sessionId: string): void {
     this.tryDispatchNext(sessionId);
+  }
+
+  onHostAttached(): void {
+    for (const sessionId of this.queues.keys()) {
+      const gate = this.resolveGate(sessionId);
+      if (gate.exists && gate.status === 'idle') {
+        this.tryDispatchNext(sessionId, { noRetry: true });
+      }
+    }
   }
 
   onBackgroundIdleTimeout(sessionId: string): void {
@@ -605,7 +805,15 @@ export class OutboxIpcTestDouble {
     this.tryDispatchNext(sessionId);
   }
 
+  onSessionArchived(sessionId: string): void {
+    this.clearDispatchTimer(sessionId);
+  }
+
   onSessionUnarchived(sessionId: string): void {
+    this.tryDispatchNext(sessionId, { noRetry: true });
+  }
+
+  onUndoSettled(sessionId: string): void {
     this.tryDispatchNext(sessionId, { noRetry: true });
   }
 
@@ -631,6 +839,8 @@ export class OutboxIpcTestDouble {
     this.clearDispatchTimer(sessionId);
     this.queueDispatchArmed.delete(sessionId);
     this.userStopLatch.delete(sessionId);
+    this.errorHoldLatch.delete(sessionId);
+    this.pendingResumeHeldQueue.delete(sessionId);
     const list = this.queues.get(sessionId);
     if (!list || !list.some((m) => m.steering || m.steerAcked !== undefined)) return;
     const next = list.map((m) => {
@@ -647,6 +857,8 @@ export class OutboxIpcTestDouble {
     this.clearDispatchTimer(sessionId);
     this.queueDispatchArmed.delete(sessionId);
     this.userStopLatch.delete(sessionId);
+    this.errorHoldLatch.delete(sessionId);
+    this.pendingResumeHeldQueue.delete(sessionId);
     if (this.queues.delete(sessionId)) {
       this.notify(sessionId, []);
     }
@@ -654,6 +866,10 @@ export class OutboxIpcTestDouble {
 
   isUserStopped(sessionId: string): boolean {
     return this.userStopLatch.has(sessionId);
+  }
+
+  isErrorHeld(sessionId: string): boolean {
+    return this.errorHoldLatch.has(sessionId);
   }
 
   /**
@@ -740,15 +956,19 @@ export class OutboxIpcTestDouble {
 
     const queue = this.get(sessionId);
     const nextItem = queue.find((m) => !m.steering);
-    if (!nextItem) return;
-    if (this.userStopLatch.has(sessionId)) return;
+    if (!nextItem) {
+      this.pendingResumeHeldQueue.delete(sessionId);
+      return;
+    }
+    const wantsResume = this.pendingResumeHeldQueue.has(sessionId);
+    if (!wantsResume && (this.userStopLatch.has(sessionId) || this.errorHoldLatch.has(sessionId))) return;
 
     const gate = this.resolveGate(sessionId);
     if (!gate.exists) return;
-    if (gate.archived && nextItem.source !== 'cron' && nextItem.source !== 'auto') return;
+    if (gate.archived) return;
 
     if (this.blockReason(sessionId, gate)) {
-      if (opts?.noRetry) return;
+      if (opts?.noRetry && !wantsResume) return;
       const timer = setTimeout(() => {
         this.queueDispatchTimers.delete(sessionId);
         this.tryDispatchNext(sessionId);
@@ -767,16 +987,26 @@ export class OutboxIpcTestDouble {
       const currentGate = this.resolveGate(sessionId);
       if (!currentGate.exists || this.shuttingDown) return;
       if (currentGate.isHandovering) {
-        if (!opts?.noRetry) this.tryDispatchNext(sessionId);
+        if (!opts?.noRetry || this.pendingResumeHeldQueue.has(sessionId)) this.tryDispatchNext(sessionId);
         return;
       }
-      if (currentGate.isClosing || this.userStopLatch.has(sessionId)) return;
+      if (currentGate.isClosing) return;
+      const fireWantsResume = this.pendingResumeHeldQueue.has(sessionId);
+      if (!fireWantsResume && (this.userStopLatch.has(sessionId) || this.errorHoldLatch.has(sessionId))) return;
       const head = this.get(sessionId).find((m) => !m.steering);
-      if (!head) return;
-      if (currentGate.archived && head.source !== 'cron' && head.source !== 'auto') return;
-      if (this.blockReason(sessionId, currentGate)) {
-        if (!opts?.noRetry) this.tryDispatchNext(sessionId);
+      if (!head) {
+        this.pendingResumeHeldQueue.delete(sessionId);
         return;
+      }
+      if (currentGate.archived) return;
+      if (this.blockReason(sessionId, currentGate)) {
+        if (!opts?.noRetry || fireWantsResume) this.tryDispatchNext(sessionId);
+        return;
+      }
+      if (fireWantsResume) {
+        this.pendingResumeHeldQueue.delete(sessionId);
+        this.userStopLatch.delete(sessionId);
+        this.errorHoldLatch.delete(sessionId);
       }
       void this.dispatchQueuedItem(sessionId, head);
     };
@@ -798,6 +1028,8 @@ export class OutboxIpcTestDouble {
     }
     this.queueDispatchArmed.clear();
     this.userStopLatch.clear();
+    this.errorHoldLatch.clear();
+    this.pendingResumeHeldQueue.clear();
   }
 
   dispose(): void {
@@ -854,6 +1086,7 @@ export class OutboxIpcTestDouble {
     };
 
     this.queueDispatchArmed.add(sessionId);
+    let advanceQueueAfterDrop = false;
     try {
       if (item.goal) {
         const engineGoal = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
@@ -862,17 +1095,32 @@ export class OutboxIpcTestDouble {
         confirmAccepted();
         return;
       }
-      const origin: 'user' | 'auto' = item.source === 'cron' || item.source === 'auto' ? 'auto' : 'user';
+      const origin: PromptOrigin = promptOriginForQueuedMessage(item);
       const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
+      const currentGate = this.resolveGate(sessionId);
+      if (item.modelId && this.setModelMock && currentGate.modelId !== item.modelId) {
+        try {
+          await this.setModelMock(sessionId, item.modelId);
+        } catch (modelErr) {
+          const modelMsg = modelErr instanceof Error ? modelErr.message : String(modelErr);
+          const errorText = `Failed to switch session model to "${item.modelId}": ${modelMsg}`;
+          confirmAccepted();
+          this.onQueueDispatchErrorCb?.(sessionId, item, new Error(errorText));
+          advanceQueueAfterDrop = true;
+          return;
+        }
+      }
       const delivery = (await this.promptMock(
         sessionId,
         engineText,
         item.attachments,
-        undefined,
+        item.effort,
         item.id,
         origin,
         {
           ...(item.selections?.length ? { selections: item.selections } : {}),
+          ...(item.webDebugCard ? { webDebugCard: item.webDebugCard } : {}),
+          ...(item.xagentDispatch ? { xagentDispatch: item.xagentDispatch } : {}),
           displayText: item.text,
         },
         undefined,
@@ -888,11 +1136,15 @@ export class OutboxIpcTestDouble {
       // Pre-acceptance failure leaves item queued; after acceptance nothing to undo here.
     } finally {
       this.queueDispatchArmed.delete(sessionId);
+      if (advanceQueueAfterDrop) {
+        this.tryDispatchNext(sessionId, { noRetry: true });
+      }
     }
   }
 
-  private resolveGate(sessionId: string): Required<Omit<OutboxDoubleGateState, 'activeRetryId'>> & {
+  private resolveGate(sessionId: string): Required<Omit<OutboxDoubleGateState, 'activeRetryId' | 'modelId'>> & {
     activeRetryId?: string;
+    modelId?: string;
   } {
     const stored = this.gates.get(sessionId);
     const dynamic = this.readSessionGate?.(sessionId);
@@ -900,6 +1152,7 @@ export class OutboxIpcTestDouble {
     return {
       exists,
       status: dynamic?.status ?? stored?.status ?? 'idle',
+      modelId: dynamic?.modelId ?? stored?.modelId,
       archived: dynamic?.archived ?? stored?.archived ?? false,
       starting: dynamic?.starting ?? stored?.starting ?? false,
       isDispatching: dynamic?.isDispatching ?? stored?.isDispatching ?? false,

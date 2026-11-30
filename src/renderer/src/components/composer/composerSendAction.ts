@@ -29,7 +29,6 @@ export interface ComposerSendContext {
   setSwarmMode?: (v: boolean) => void;
   setCtxFullOpen: (v: boolean) => void;
   collapseExpanded: () => void;
-  sendPrompt: (text: string, attachments?: string[], selections?: ChatSelection[], xagentDispatch?: XAgentDispatchSpec) => Promise<void>;
   xagentDispatch?: XAgentDispatchSpec;
   clearXAgentDraft?: () => void;
   t: (key: MsgKey) => string;
@@ -58,7 +57,7 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
     ctx.chipRef.current?.setPlainText('');
     ctx.collapseExpanded();
     if (ctx.inFlight && (ctx.undoing || !ctx.goalLiveEdit)) {
-      useChatStore.getState().enqueueTo(ctx.sessionId, rawText, paths, undefined, { goal: true });
+      void useChatStore.getState().enqueueTo(ctx.sessionId, rawText, paths, undefined, { goal: true });
     } else {
       void useChatStore.getState().setGoal(rawText, paths);
     }
@@ -95,10 +94,16 @@ export function executeComposerSend(ctx: ComposerSendContext): void {
         if (r === 'steered') showToast({ message: ctx.t('injectedIntoRunningTurn') });
       })
       .catch(() => undefined);
-  } else if (ctx.inFlight) {
-    useChatStore.getState().enqueue(fullText, paths, sels, ctx.xagentDispatch);
   } else {
-    void ctx.sendPrompt(fullText, paths, sels, ctx.xagentDispatch);
+    // 统一走 deliverOrQueuePrompt：在途入队；空闲且已有排队项（停止/错误闩锁扣留）按 FIFO 追加并带
+    // resumeHeldQueue 推进旧队首，绝不越过既有队列裸发；输入框上方已有 QueuePanel，故静音重复排队 Toast。
+    void useChatStore.getState().deliverOrQueuePrompt(ctx.sessionId, {
+      text: fullText,
+      attachments: paths,
+      selections: sels,
+      xagentDispatch: ctx.xagentDispatch,
+      queuedMessage: false,
+    });
   }
   ctx.clearXAgentDraft?.();
   ctx.chipRef.current?.focus();

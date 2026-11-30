@@ -3,10 +3,12 @@ import type { AnnotationSelection } from '@shared/types';
 import type { WebAnnotation, WebErrorReport, WebExternalAnnotationPayload, WebRecordingEvidence } from '@shared/webBrowser';
 
 import { translate } from '../i18n';
+import { rlog } from '../log/logger';
 import {
   buildWebErrorReportMessage,
 } from './chatStoreHelpers';
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
+import { deliverOrQueuePromptImpl } from './promptDelivery';
 import { showToast } from './toastStore';
 import { useWebAcceptStore } from './webAcceptStore';
 import { gateWebSend, scanTextSensitive } from './webSendGateStore';
@@ -33,6 +35,8 @@ export function webAnnotationToSelection(a: WebAnnotation, stale = false): Annot
     viewport: a.viewport?.width ? a.viewport : undefined,
     scroll: a.viewport?.width ? a.scroll : undefined,
     consoleErrors: a.consoleErrors?.length ? a.consoleErrors : undefined,
+    html: a.html || undefined,
+    htmlTruncated: a.html && a.htmlTruncated ? true : undefined,
     region: a.region,
     frameStale: a.frameStale || undefined,
     stale: stale && !!a.selector ? true : undefined,
@@ -56,46 +60,6 @@ export function externalAnnotationToSelections(payload: WebExternalAnnotationPay
     screenshotSize: { width: payload.width, height: payload.height },
     attachmentPath: item.attachmentPath,
   }));
-}
-
-/** 统一批注投递/排队守卫：归档阻止；回合进行中/等待/在途/已有排队 → 入队并 toast；空闲 → 直接发送。 */
-function deliverOrQueuePrompt(
-  get: ChatGetFn,
-  sessionId: string,
-  opts: {
-    text: string;
-    attachments?: string[];
-    selections?: AnnotationSelection[];
-    queuedMessage?: string;
-    archivedMessage?: string;
-  },
-): 'sent' | 'queued' | 'blocked' {
-  const meta = get().sessions.find((m) => m.id === sessionId);
-  if (meta?.archived) {
-    showToast({ message: opts.archivedMessage ?? translate('webAnnArchivedBlocked'), kind: 'error' });
-    return 'blocked';
-  }
-  const status = meta?.status;
-  const busy =
-    status === 'running' ||
-    status === 'awaiting' ||
-    !!get().sending[sessionId] ||
-    !!get().dispatching[sessionId] ||
-    (get().queues[sessionId]?.length ?? 0) > 0;
-  const attachments = opts.attachments?.length ? opts.attachments : undefined;
-  const selections = opts.selections?.length ? opts.selections : undefined;
-  if (busy) {
-    get().enqueueTo(sessionId, opts.text, attachments, selections);
-    if (opts.queuedMessage) showToast(opts.queuedMessage);
-    return 'queued';
-  }
-  void get()
-    .sendPromptTo(sessionId, opts.text, attachments, undefined, selections)
-    .catch((err) => {
-      const msg = err instanceof Error ? err.message : String(err ?? '');
-      if (msg) showToast({ message: msg, kind: 'error' });
-    });
-  return 'sent';
 }
 
 export type ChatWebActions = Pick<
@@ -125,6 +89,7 @@ export type ChatWebActions = Pick<
 export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebActions {
   // 防止用户连点「发送」/「合并发送」在异步确认闸或探活窗口期内重入双发。
   const sendingAnnotations = new Set<string>();
+  const deliveringRecordings = new Set<string>();
   return {
     async webOpenInPanel(sessionId, url, expand) {
       // 已弹出为独立窗口时不再展开主窗「已弹出」占位面板或折叠侧栏；若主进程
@@ -245,19 +210,20 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
         url: annotation.url,
         ownership: annotation.ownership,
         confirmEnabled,
-      }).then((ok) => {
+      }).then(async (ok) => {
         if (!ok) return;
         const sel = webAnnotationToSelection(annotation);
         // 元素裁剪图 + 用户粘贴图（批注卡片里 Ctrl+V 的图主进程已落盘）
         const attachments = [annotation.attachmentPath, ...(annotation.pastedPaths ?? [])]
           .filter((p): p is string => !!p);
-        const outcome = deliverOrQueuePrompt(get, sessionId, {
+        const outcome = await deliverOrQueuePromptImpl(get, sessionId, {
           text: '',
           attachments,
           selections: [sel],
           queuedMessage: translate('webAnnQueued'),
+          archivedMessage: translate('webAnnArchivedBlocked'),
         });
-        if (outcome !== 'blocked') {
+        if (outcome === 'sent' || outcome === 'queued') {
           // 验收闭环（§5.6）：批次快照登记（待锚定），回合结束台账有改动才转待验收。
           useWebAcceptStore.getState().recordAnnotations(sessionId, [annotation]);
         }
@@ -315,14 +281,15 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
         const attachments = items
           .flatMap((a) => [a.attachmentPath, ...(a.pastedPaths ?? [])])
           .filter((p): p is string => !!p);
-        // 先确认投递/入队成功（如异步等待期间会话被归档则返回 blocked，保留清单且不记台账）。
-        const outcome = deliverOrQueuePrompt(get, sessionId, {
+        // 先等待权威投递/入队受理（归档或入队/直发失败时保留清单且不记台账）。
+        const outcome = await deliverOrQueuePromptImpl(get, sessionId, {
           text: '',
           attachments,
           selections,
           queuedMessage: translate('webAnnQueued'),
+          archivedMessage: translate('webAnnArchivedBlocked'),
         });
-        if (outcome === 'blocked') return;
+        if (outcome !== 'sent' && outcome !== 'queued') return;
         // 仅按本次已发 ids 精确摘除，保留异步确认/探活窗口内用户新收集的批注。
         const sentIds = new Set(items.map((a) => a.id));
         set((s) => ({
@@ -389,104 +356,151 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
     },
 
     async deliverWebRecording(sessionId, mode, opts) {
+      if (deliveringRecordings.has(sessionId)) return;
       const steps = get().webRecordings[sessionId] ?? [];
       if (!steps.length) return;
       // 归档会话只读：交付入口 UI 已禁用，这里兜底 —— 必须先于裁图脱离登记，
       // 否则清完清单再发送失败会让一段录制凭空消失。
       const meta = get().sessions.find((m) => m.id === sessionId);
       if (meta?.archived) return;
-      const zh = get().settings?.language !== 'en';
-      // 复核弹层载荷：意图输入（可空）与粘贴图片（已落临时文件）。
-      const note = opts?.note?.trim() ?? '';
-      const pasted = (opts?.attachments ?? []).filter((p) => !!p);
-      /**
-       * 交付确认：裁图登记**同步**脱离（必须先于建消息，否则组销毁/丢弃会扫掉消息里
-       * 还在引用的图）。上限 1.2s —— 页面主线程卡死时不能让「发送」被无超时的 CDP
-       * 往返无限期拖住（超时后照常发送，仅保留毫秒级竞态窗口）。
-       */
-      const claimCrops = async (): Promise<void> => {
-        await Promise.race([
-          window.cyberslots.webRecordClear(sessionId, true).catch(() => undefined),
-          new Promise<void>((r) => setTimeout(r, 1200)),
-        ]);
-      };
-      // 全分辨率裁图**仅在交付时刻**生成（列表演示用缩略图，避免 N 步 N 份全图落盘）；
-      // 同一趟还取回**交付证据**（console/网络计数 + 每步 `effect`）—— 证据只在主进程
-      // 手上有（netLog/consoleLog），渲染层拼不出，所以必须随 attach 一起拿。
-      let withShots = steps;
-      let evidence: WebRecordingEvidence | undefined;
+      deliveringRecordings.add(sessionId);
       try {
-        const ids = steps.filter((s) => s.box).map((s) => s.id);
-        const res = await window.cyberslots.webRecordAttach(sessionId, ids, opts?.includeNetwork === true);
-        withShots = res.steps;
-        evidence = res.evidence;
-      } catch {
-        withShots = steps; // 补图/取证失败不阻塞交付（文本步骤本身可用）
-      }
-      const text = buildRecordingSelectionText(withShots, zh, evidence);
-      // 交付前脱敏确认闸（工程环境/外部站点）：**send 与 tochat 两条交付路径同闸**——
-      // 只给 send 挂闸会让「放入输入框」把站点结构信息绕过确认直接送进引擎。
-      const envItem = withShots.find((s) => s.ownership !== 'local');
-      if (envItem) {
-        const ok = await gateWebSend({
-          kind: 'annotations',
-          n: withShots.length,
-          n2: withShots.filter((s) => s.attachmentPath).length,
-          url: envItem.url ?? envItem.title ?? '',
-          ownership: envItem.ownership,
-          confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
-        });
-        if (!ok) return;
-      }
-      const crops = withShots.map((s) => s.attachmentPath).filter((p): p is string => !!p);
-      // 附件序：逐步裁图在前（录制本体），用户粘贴的见图殿后。
-      const attachments = [...crops, ...pasted];
-      if (mode === 'send') {
-        // 复核弹层补充的意图在前、录制块在后（块内自带不可信数据声明）。
-        const body = note ? `${note}\n\n${text}` : text;
-        set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
-        await claimCrops();
-        // 忙碌语义对齐普通输入框：回合进行中/投递在途不裸发（并发 prompt 会被引擎
-        // 拒收且静默丢失），转排队等空闲后自动派发；starting 不拦（主进程会等启动完）。
-        const status = meta?.status;
-        if (status === 'running' || status === 'awaiting' || get().sending[sessionId]) {
-          get().enqueueTo(sessionId, body, attachments.length ? attachments : undefined);
+        const zh = get().settings?.language !== 'en';
+        // 复核弹层载荷：意图输入（可空）与粘贴图片（已落临时文件）。
+        const note = opts?.note?.trim() ?? '';
+        const pasted = (opts?.attachments ?? []).filter((p) => !!p);
+        /**
+         * 交付确认：裁图登记脱离（仅在权威投递/入队或写入输入框成功后执行，避免归档/失败
+         * 时提前清空清单与裁图登记导致录制丢失）。上限 1.2s —— 页面主线程卡死时不能让
+         * 「发送」被无超时的 CDP 往返无限期拖住；失败或超时显式告警并回拉权威快照，不静默吞错。
+         */
+        const claimCrops = async (): Promise<'ok' | 'failed' | 'timeout'> => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await Promise.race([
+              window.cyberslots.webRecordClear(sessionId, true).then(
+                () => 'ok' as const,
+                (err: unknown) => {
+                  rlog.warn('web', 'webRecordClear failed after recording delivery', {
+                    sessionId,
+                    mode,
+                    error: err instanceof Error ? err.message : String(err),
+                  });
+                  return 'failed' as const;
+                },
+              ),
+              new Promise<'timeout'>((resolve) => {
+                timer = setTimeout(() => {
+                  rlog.warn('web', 'webRecordClear timed out after recording delivery', { sessionId, mode });
+                  resolve('timeout');
+                }, 1200);
+              }),
+            ]);
+          } finally {
+            if (timer !== undefined) clearTimeout(timer);
+          }
+        };
+        const finalizeRecordingClear = async (): Promise<void> => {
+          const claimStatus = await claimCrops();
+          if (claimStatus === 'ok') {
+            set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
+            return;
+          }
+          showToast({ message: translate('webRecordClearFailed'), kind: 'warn' });
+          if (typeof window.cyberslots?.webRecordSnapshot === 'function') {
+            try {
+              const snap = await window.cyberslots.webRecordSnapshot(sessionId);
+              if (snap && Array.isArray(snap.steps)) {
+                set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: snap.steps } }));
+              }
+            } catch (err) {
+              rlog.warn('web', 'webRecordSnapshot resync failed after clear error', {
+                sessionId,
+                mode,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+        };
+        // 全分辨率裁图**仅在交付时刻**生成（列表演示用缩略图，避免 N 步 N 份全图落盘）；
+        // 同一趟还取回**交付证据**（console/网络计数 + 每步 `effect`）—— 证据只在主进程
+        // 手上有（netLog/consoleLog），渲染层拼不出，所以必须随 attach 一起拿。
+        let withShots = steps;
+        let evidence: WebRecordingEvidence | undefined;
+        try {
+          const ids = steps.filter((s) => s.box).map((s) => s.id);
+          const res = await window.cyberslots.webRecordAttach(sessionId, ids, opts?.includeNetwork === true);
+          withShots = res.steps;
+          evidence = res.evidence;
+        } catch {
+          withShots = steps; // 补图/取证失败不阻塞交付（文本步骤本身可用）
+        }
+        const text = buildRecordingSelectionText(withShots, zh, evidence);
+        // 交付前脱敏确认闸（工程环境/外部站点）：**send 与 tochat 两条交付路径同闸**——
+        // 只给 send 挂闸会让「放入输入框」把站点结构信息绕过确认直接送进引擎。
+        const envItem = withShots.find((s) => s.ownership !== 'local');
+        if (envItem) {
+          const ok = await gateWebSend({
+            kind: 'annotations',
+            n: withShots.length,
+            n2: withShots.filter((s) => s.attachmentPath).length,
+            url: envItem.url ?? envItem.title ?? '',
+            ownership: envItem.ownership,
+            confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+          });
+          if (!ok) return;
+        }
+        const crops = withShots.map((s) => s.attachmentPath).filter((p): p is string => !!p);
+        // 附件序：逐步裁图在前（录制本体），用户粘贴的见图殿后。
+        const attachments = [...crops, ...pasted];
+        if (mode === 'send') {
+          // 复核弹层补充的意图在前、录制块在后（块内自带不可信数据声明）。
+          const body = note ? `${note}\n\n${text}` : text;
+          // 先等待权威投递/入队受理结果，再清空清单并脱离裁图登记，杜绝异步归档或失败窗口丢录制。
+          const outcome = await deliverOrQueuePromptImpl(get, sessionId, {
+            text: body,
+            attachments,
+            archivedMessage: translate('webRecordArchived'),
+          });
+          if (outcome !== 'sent' && outcome !== 'queued') return;
+          await finalizeRecordingClear();
           return;
         }
-        void get().sendPromptTo(sessionId, body, attachments.length ? attachments : undefined).catch(() => undefined);
-        return;
-      }
-      // tochat：作为选区引用进输入框（胶囊），用户可先补一句再发 —— 激活既有 tochat 语义。
-      // **必须携带完整步骤**：AnnotationSelection 的既有字段只有 instruction/url，
-      // 发送时由 serializeAnnotationSelection 序列化，缺 recording 就只剩一句标题。
-      // 多图全带上：只留首图会让 N-1 张裁图既丢交付、又脱离登记变孤儿。
-      // 粘贴图刻意不进 attachmentPaths：Composer 发送时会把它与自身附件合并，
-      // 双写会重复上送 —— 粘贴图只经 composerDrafts 回填输入框附件通道。
-      const ann: AnnotationSelection = {
-        id: `rec-${Date.now().toString(36)}`,
-        kind: 'annotation',
-        instruction: zh ? `录制: ${withShots.length} 步` : `Recording: ${withShots.length} steps`,
-        url: withShots[0]?.url ?? '',
-        attachmentPath: crops[0],
-        attachmentPaths: crops.length ? crops : undefined,
-        // 缩略图（base64 data URL）剥掉再入胶囊：选区随消息落盘，N 步缩略图会把会话
-        // JSON 撑到数百 KB～MB 级；展示层一律按附件路径重新读图，不依赖这份内联副本。
-        recording: withShots.map((s) => (s.thumbDataUrl ? { ...s, thumbDataUrl: undefined } : s)),
-        // 证据只在主进程手上有，tochat 要等用户真正发送才序列化 —— 不随选区存就永远缺。
-        // 但**明细指针不带**：选区会随会话落盘并投影到手机端，本机绝对路径在那边无意义
-        // 且暴露目录结构；L2 只走「直接发送」这一条路径。
-        evidence: evidence ? { ...evidence, net: undefined } : undefined,
-      };
-      get().addSelection(sessionId, ann);
-      // 与 send 同源：主进程清空并停止录制（页内条随之收起），镜像同帧归零。
-      // 只清镜像会让 next 快照把步骤捞回来，与已进输入框的胶囊重复。
-      set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
-      // 胶囊已引用这批裁图（随后随消息发出）：同 send 一样在返回前完成交付确认。
-      await claimCrops();
-      // 复核弹层的意图文字与粘贴图片**追加**回输入框（非破坏性：不动用户已有
-      // 草稿/胶囊/附件）：Composer 消费即清，用户可继续编辑、与其他上下文合并后再发。
-      if (note || pasted.length) {
-        get().appendComposerDraft(sessionId, { text: note, images: pasted });
+        if (get().sessions.find((m) => m.id === sessionId)?.archived) {
+          showToast({ message: translate('webRecordArchived'), kind: 'error' });
+          return;
+        }
+        // tochat：作为选区引用进输入框（胶囊），用户可先补一句再发 —— 激活既有 tochat 语义。
+        // **必须携带完整步骤**：AnnotationSelection 的既有字段只有 instruction/url，
+        // 发送时由 serializeAnnotationSelection 序列化，缺 recording 就只剩一句标题。
+        // 多图全带上：只留首图会让 N-1 张裁图既丢交付、又脱离登记变孤儿。
+        // 粘贴图刻意不进 attachmentPaths：Composer 发送时会把它与自身附件合并，
+        // 双写会重复上送 —— 粘贴图只经 composerDrafts 回填输入框附件通道。
+        const ann: AnnotationSelection = {
+          id: `rec-${Date.now().toString(36)}`,
+          kind: 'annotation',
+          instruction: zh ? `录制: ${withShots.length} 步` : `Recording: ${withShots.length} steps`,
+          url: withShots[0]?.url ?? '',
+          attachmentPath: crops[0],
+          attachmentPaths: crops.length ? crops : undefined,
+          // 缩略图（base64 data URL）剥掉再入胶囊：选区随消息落盘，N 步缩略图会把会话
+          // JSON 撑到数百 KB～MB 级；展示层一律按附件路径重新读图，不依赖这份内联副本。
+          recording: withShots.map((s) => (s.thumbDataUrl ? { ...s, thumbDataUrl: undefined } : s)),
+          // 证据只在主进程手上有，tochat 要等用户真正发送才序列化 —— 不随选区存就永远缺。
+          // 但**明细指针不带**：选区会随会话落盘并投影到手机端，本机绝对路径在那边无意义
+          // 且暴露目录结构；L2 只走「直接发送」这一条路径。
+          evidence: evidence ? { ...evidence, net: undefined } : undefined,
+        };
+        get().addSelection(sessionId, ann);
+        // 与 send 同源：等待主进程清空与裁图脱离结果后再同步清镜像；失败/超时显式告警并回拉快照。
+        await finalizeRecordingClear();
+        // 复核弹层的意图文字与粘贴图片**追加**回输入框（非破坏性：不动用户已有
+        // 草稿/胶囊/附件）：Composer 消费即清，用户可继续编辑、与其他上下文合并后再发。
+        if (note || pasted.length) {
+          get().appendComposerDraft(sessionId, { text: note, images: pasted });
+        }
+      } finally {
+        deliveringRecordings.delete(sessionId);
       }
     },
 
@@ -534,16 +548,21 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
       ].filter((p): p is string => !!p);
       // 不进验收闭环：§5.6 复验依赖内置浏览器视图按 selector/box 重裁，
       // 任意外部窗口无法重截，登记了只会得到无法复验的待验收卡（刻意跳过 record）。
-      const outcome = deliverOrQueuePrompt(get, sessionId, {
+      const outcome = await deliverOrQueuePromptImpl(get, sessionId, {
         text: '',
         attachments,
         selections,
         queuedMessage: translate('webAnnQueued'),
+        archivedMessage: translate('webAnnArchivedBlocked'),
       });
-      return outcome !== 'blocked';
+      return outcome === 'sent' || outcome === 'queued';
     },
 
     async sendWebErrorReport(sessionId, opts) {
+      if (get().sessions.find((m) => m.id === sessionId)?.archived) {
+        showToast({ message: translate('inputArchived'), kind: 'error' });
+        return false;
+      }
       let rep: WebErrorReport | null = null;
       try {
         rep = await window.cyberslots.webErrorReport(sessionId);
@@ -562,27 +581,18 @@ export function createChatWebActions(set: ChatSetFn, get: ChatGetFn): ChatWebAct
         hits: scanTextSensitive([...rep.consoleErrors, ...rep.netErrors]),
       });
       if (!ok) return false;
-      // 验收闭环（§5.6）：报错反馈同属批注类批次（无图条目，只参与回合归因/待验收转换）。
-      useWebAcceptStore.getState().recordErrorReport(sessionId, rep);
       const reportText = buildWebErrorReportMessage(rep, get().settings?.language !== 'en');
       const note = opts?.note?.trim() ?? '';
       const text = note ? `${note}\n\n${reportText}` : reportText;
       const attachments = (opts?.attachments ?? []).filter((p): p is string => !!p);
-      // 忙碌语义对齐普通输入框/steer：回合进行中（running/awaiting）或在途投递
-      // （sending）时不裸发 —— 并发 prompt 在 claude 下会被引擎拒收且静默丢失，
-      // 转排队等 turn.ended 后自动派发。starting 不拦（主进程会等启动完再投递，
-      // 排队反而滞留到下个 turn.ended）。归档会话只读：不排队不发送。
-      const meta = get().sessions.find((m) => m.id === sessionId);
-      if (!meta?.archived) {
-        const status = meta?.status;
-        if (status === 'running' || status === 'awaiting' || get().sending[sessionId]) {
-          get().enqueueTo(sessionId, text, attachments.length ? attachments : undefined);
-          return true;
-        }
-      }
-      void get()
-        .sendPromptTo(sessionId, text, attachments.length ? attachments : undefined)
-        .catch(() => undefined);
+      // 统一走 deliverOrQueuePromptImpl：归档阻止；运行/等待/在途/回退/已有排队入队并提示；空闲直发。
+      const outcome = await deliverOrQueuePromptImpl(get, sessionId, {
+        text,
+        attachments,
+      });
+      if (outcome !== 'sent' && outcome !== 'queued') return false;
+      // 验收闭环（§5.6）：报错反馈同属批注类批次（无图条目，只参与回合归因/待验收转换）。
+      useWebAcceptStore.getState().recordErrorReport(sessionId, rep);
       return true;
     },
   };

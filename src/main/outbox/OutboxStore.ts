@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 import type { ChatSelection, QueuedMessage } from '@shared/types';
+import { sanitizeWebDebugCard } from '@shared/webDebugCard';
 import { sanitizeXAgentDispatch, XAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 
 import { L } from '../i18n';
@@ -27,13 +28,18 @@ function cloneItem(m: QueuedMessage): QueuedMessage {
   };
   if (m.attachments?.length) copy.attachments = [...m.attachments];
   if (m.selections?.length) copy.selections = cloneSelections(m.selections);
+  const webDebugCard = sanitizeWebDebugCard(m.webDebugCard);
+  if (webDebugCard) copy.webDebugCard = webDebugCard;
   const xagentDispatch = sanitizeXAgentDispatch(m.xagentDispatch);
   if (xagentDispatch) copy.xagentDispatch = xagentDispatch;
   if (m.steering !== undefined) copy.steering = m.steering;
   if (m.steerAcked !== undefined) copy.steerAcked = m.steerAcked;
   if (m.source !== undefined) copy.source = m.source;
+  if (m.unattendedAuto !== undefined) copy.unattendedAuto = m.unattendedAuto;
   if (m.goal !== undefined) copy.goal = m.goal;
   if (m.cronTaskName !== undefined) copy.cronTaskName = m.cronTaskName;
+  if (m.modelId !== undefined) copy.modelId = m.modelId;
+  if (m.effort !== undefined) copy.effort = m.effort;
   if (m.commandId !== undefined) copy.commandId = m.commandId;
   if (m.createdAt !== undefined) copy.createdAt = m.createdAt;
   return copy;
@@ -67,6 +73,8 @@ export function sanitizeOutboxRecord(
       if (Array.isArray(obj.selections) && obj.selections.length > 0) {
         item.selections = cloneSelections(obj.selections as ChatSelection[]);
       }
+      const webDebugCard = sanitizeWebDebugCard(obj.webDebugCard);
+      if (webDebugCard) item.webDebugCard = webDebugCard;
       if (!opts.stripTransientSteer) {
         if (obj.steering === true) item.steering = true;
         if (typeof obj.steerAcked === 'boolean') item.steerAcked = obj.steerAcked;
@@ -74,8 +82,11 @@ export function sanitizeOutboxRecord(
       const xagentDispatch = sanitizeXAgentDispatch(obj.xagentDispatch);
       if (xagentDispatch) item.xagentDispatch = xagentDispatch;
       if (obj.source === 'cron' || obj.source === 'auto') item.source = obj.source;
+      if (typeof obj.unattendedAuto === 'boolean') item.unattendedAuto = obj.unattendedAuto;
       if (obj.goal === true) item.goal = true;
       if (typeof obj.cronTaskName === 'string' && obj.cronTaskName) item.cronTaskName = obj.cronTaskName;
+      if (typeof obj.modelId === 'string' && obj.modelId.trim()) item.modelId = obj.modelId.trim();
+      if (typeof obj.effort === 'string' && obj.effort.trim()) item.effort = obj.effort.trim();
       valid.push(item);
       if (valid.length >= opts.maxPerSession) break;
     }
@@ -175,12 +186,19 @@ export class OutboxStore {
     };
     if (input.attachments?.length) item.attachments = [...input.attachments];
     if (input.selections?.length) item.selections = cloneSelections(input.selections);
+    const webDebugCard = sanitizeWebDebugCard(input.webDebugCard);
+    if (webDebugCard) item.webDebugCard = webDebugCard;
     const xagentDispatch = sanitizeXAgentDispatch(input.xagentDispatch);
     if (input.xagentDispatch !== undefined && !xagentDispatch) throw new XAgentDispatchUnavailableError('invalid_spec');
     if (xagentDispatch) item.xagentDispatch = xagentDispatch;
     if (input.source) item.source = input.source;
+    if (typeof input.unattendedAuto === 'boolean') item.unattendedAuto = input.unattendedAuto;
     if (input.goal) item.goal = true;
     if (input.cronTaskName) item.cronTaskName = input.cronTaskName;
+    const modelId = input.modelId?.trim();
+    if (modelId) item.modelId = modelId;
+    const effort = input.effort?.trim();
+    if (effort) item.effort = effort;
 
     const next = [...list, item];
     this.queues.set(input.sessionId, next);

@@ -18,7 +18,7 @@ import { clearXAgentAskReturn } from './xagentStore';
 import { translate } from '../i18n';
 
 import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
-import { AUTOMATED_PROMPT_BLOCKED, planModeSupported } from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED, isAutomatedPromptOrigin, planModeSupported } from '@shared/types';
 import type { UnifiedMessage } from '@shared/types';
 import type { SessionWorkspaceUpdateRequest } from '@shared/ipc';
 import { mergeSessionListTitles, mergeSessionTitle } from '@shared/remote';
@@ -376,7 +376,10 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     let meta: Awaited<ReturnType<typeof window.cyberslots.sessionCreate>> | undefined;
     try {
       const engineDef = get().settings?.engineDefaults?.[req.engine];
-      meta = await withIpcTimeout(window.cyberslots.sessionCreate(engineDef?.effort ? { ...req, effort: engineDef.effort } : req), translate('opCreateSession')).catch((err) => {
+      meta = await withIpcTimeout(
+        window.cyberslots.sessionCreate(req.effort === undefined && engineDef?.effort ? { ...req, effort: engineDef.effort } : req),
+        translate('opCreateSession'),
+      ).catch((err) => {
         // 主进程卡口兜底（预查后被撤信/竞态）：弹信任框重试，不当错误上抛。
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
           useTrustStore.getState().requestTrust({ engine: req.engine, cwd: trustCwd, resume: () => get().createSession(req) });
@@ -1031,10 +1034,15 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 回合/审批结束后再发（避免先插乐观气泡又被主进程安全门撤回）。starting
     // 不拦截 —— 主进程 prompt 会等启动完成后投递，这里排队反而会滞留到
     // 下个 turn.ended。
-    if (origin === 'auto') {
+    if (isAutomatedPromptOrigin(origin)) {
       const status = get().sessions.find((m) => m.id === sessionId)?.status;
       if (status === 'running' || status === 'awaiting') {
-        get().enqueueTo(sessionId, typedText, attachments, selections, { source: 'auto', xagentDispatch });
+        const queued = await get().enqueueTo(sessionId, typedText, attachments, selections, {
+          source: origin === 'cron' ? 'cron' : 'auto',
+          xagentDispatch,
+          webDebugCard,
+        });
+        if (!queued) throw new Error('automated prompt enqueue failed');
         return;
       }
     }
@@ -1115,7 +1123,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         selections: userMsg.selections,
         webDebugCard: userMsg.webDebugCard,
         xagentDispatch: userMsg.xagentDispatch,
-      }).catch((err) => {
+      }).catch(async (err) => {
         if (isXAgentDispatchUnavailableError(err)) {
           removePendingMessage(set, sessionId, userMsg.id);
           set((s) => ({
@@ -1131,6 +1139,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
             },
           }));
           showToast({ message: translate('xagentUnavailable'), kind: 'warn' });
+          if (ack === 'dispatch') throw err;
           return;
         }
         // workspaceTrust 卡口兜底（历史会话懒唤醒触发）：撤回乐观气泡，
@@ -1145,18 +1154,29 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
             useTrustStore.getState().requestTrust({
               engine: m.engine,
               cwd: m.cwd,
-              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, undefined, origin, ack, xagentDispatch),
+              resume: () => get().sendPromptTo(sessionId, typedText, attachments, enginePrefix, selections, webDebugCard, origin, ack, xagentDispatch),
             });
           }
           return;
         }
-        // 主进程安全门复验拦截（转写/启动期间会话变忙）：撤回乐观气泡，
-        // 转入同一 FIFO 队列，等空闲后自动补发 —— 自动消息不丢也不硬闯。
-        if (String(err?.message ?? err).includes(AUTOMATED_PROMPT_BLOCKED) && origin === 'auto') {
+        // 主进程安全门复验拦截（转写/启动期间会话变忙）：撤回乐观气泡；
+        // ack==='dispatch' 时将错误交给统一投递入口（deliverOrQueuePromptImpl）等待权威入队并
+        // 如实返回 'queued'|'failed'（绝不伪报 'sent'）；其余直调方同步 await 入队并在失败时上抛。
+        if (String(err?.message ?? err).includes(AUTOMATED_PROMPT_BLOCKED) && isAutomatedPromptOrigin(origin)) {
           removePendingMessage(set, sessionId, userMsg.id);
-          get().enqueueTo(sessionId, typedText, attachments, selections, { source: 'auto', xagentDispatch });
+          if (ack === 'dispatch') throw err;
+          const queued = await get().enqueueTo(sessionId, typedText, attachments, selections, {
+            source: origin === 'cron' ? 'cron' : 'auto',
+            xagentDispatch,
+            webDebugCard,
+          });
+          if (!queued) throw err;
           return;
         }
+        // 主进程早期拒绝（undoing/compacting/worktree/closing/archived 或引擎未受理前抛错）
+        // 不会补发 session.dispatchAborted；此处统一撤销乐观层的待确认气泡（若主进程已落库并回声，
+        // pendingMessages 中本已无该 id，绝不影响权威消息列表）。
+        removePendingMessage(set, sessionId, userMsg.id);
         // superseded（并发总闸拒绝）由调用方按场景静默吞，
         // 此处不重复记 error。
         if (!String(err?.message ?? err).includes('superseded')) {
@@ -1164,7 +1184,10 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         }
         throw err;
       });
-      if (ack === 'dispatch' && delivery?.delivered === false) throw new Error('prompt not delivered');
+      if (ack === 'dispatch' && delivery?.delivered === false) {
+        removePendingMessage(set, sessionId, userMsg.id);
+        throw new Error('prompt not delivered');
+      }
     } finally {
       set((s) => ({ sending: { ...s.sending, [sessionId]: false } }));
     }
@@ -1549,7 +1572,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     const msgs = ui?.hydrated ? ui.messages : await window.cyberslots.sessionMessagesGet(sessionId);
     const lastUser = [...msgs].reverse().find((m) => m.kind === 'user');
     if (!lastUser || lastUser.kind !== 'user') return false;
-    await get().sendPromptTo(sessionId, lastUser.text, lastUser.attachments, undefined, lastUser.selections, undefined, 'user', undefined, lastUser.xagentDispatch);
+    await get().sendPromptTo(sessionId, lastUser.text, lastUser.attachments, undefined, lastUser.selections, lastUser.webDebugCard, 'user', undefined, lastUser.xagentDispatch);
     return true;
   },
 

@@ -29,12 +29,14 @@
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SessionStatus, TowerSnapshot } from '@shared/types';
 
+import { translate } from '../i18n';
 import TowerRail from './TowerRail';
 import { useChatStore } from '../store/chatStore';
+import { useToastStore } from '../store/toastStore';
 
 // 每个用例用**唯一 sessionId**：store 是模块级单例，跨用例复用同一 id 会让
 // 上一个用例的 ui 条目（tower / towerRunning）串到下一个，造成与业务无关的假通过。
@@ -447,5 +449,37 @@ describe('TowerRail · 收起态右侧态势（方案 A：去彩球密码串 + �
     });
     expect(summary.textContent).toBe('✓ 已合并 1');
     expect(summary.querySelector('.text-ok')?.textContent).toBe('✓ 已合并 1');
+  });
+
+  it('★ 会话运行中点击「汇报」走统一等待队列而非裸发 sendPromptTo', async () => {
+    const origSend = useChatStore.getState().sendPromptTo;
+    const origEnqueue = useChatStore.getState().enqueueTo;
+    const sendSpy = vi.fn(async (..._args: unknown[]) => undefined);
+    const enqueueSpy = vi.fn(async (..._args: unknown[]) => true);
+    useToastStore.setState({ active: null });
+    try {
+      setSession('running');
+      useChatStore.setState({ sendPromptTo: sendSpy as never, enqueueTo: enqueueSpy as never });
+      const { container } = mount();
+      // 展开行条并点击「汇报」
+      const headerBtn = container.querySelector('button');
+      act(() => {
+        headerBtn!.click();
+      });
+      const reportBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('汇报'));
+      expect(reportBtn).toBeTruthy();
+      await act(async () => {
+        reportBtn!.click();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(enqueueSpy).toHaveBeenCalledTimes(1);
+      expect(enqueueSpy.mock.calls[0]![0]).toBe(SID);
+      expect(useToastStore.getState().active?.message).toBe(translate('queueAddedToast'));
+    } finally {
+      useChatStore.setState({ sendPromptTo: origSend, enqueueTo: origEnqueue });
+      useToastStore.setState({ active: null });
+    }
   });
 });
