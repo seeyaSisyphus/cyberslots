@@ -51,11 +51,11 @@ describe('certifiedState：当前安装版本的四态（设置页徽标唯一�
     // 现有认证版本都必须落 certified（否则设置页会给已认证版本挂徽标）。
     expect(certifiedState('dsh', '0.2.2-rc.5')).toBe('certified');
     expect(certifiedState('claude', '2.1.331')).toBe('certified');
-    // omp 19.2.1 已晋级观察期（certified=[]、probation=['19.2.1']），与 opencode/antigravity 口径一致。
+    // omp 19.3.0 已晋级观察期（certified=[]、probation=['19.3.0']），与 opencode/antigravity 口径一致。
     expect(certifiedVersionList('omp')).toEqual([]);
-    expect(ENGINE_PROBATION_VERSIONS.omp).toEqual(['19.2.1']);
-    expect(certificationStatusFor('omp', '19.2.1')).toBe('probation');
-    expect(certifiedState('omp', '19.2.1')).toBe('uncertified');
+    expect(ENGINE_PROBATION_VERSIONS.omp).toEqual(['19.3.0']);
+    expect(certificationStatusFor('omp', '19.3.0')).toBe('probation');
+    expect(certifiedState('omp', '19.3.0')).toBe('uncertified');
     expect(certifiedState('kimi', '2.5.0')).toBe('uncertified');
     expect(certifiedState('kimi', '9.9.9')).toBe('uncertified');
   });

@@ -1376,7 +1376,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -1441,6 +1441,43 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": true,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "omp",
+      "version": "19.3.0",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "compact",
+        "edit",
+        "question",
+        "question-choice-free-text",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "steer",
+        "subagent"
+      ],
+      "evidenceSha256": "63b2917fbc81755207ccd870176973e0f0d27cfc1f8f3b23ebd193e668c52283",
+      "recordedAt": "2026-11-29T23:42:32.628Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-structural-change: Class-C 审阅 omp 19.2.1→19.3.0：全 14 场景（basic-turn, edit, question, question-multi, cancel, approval, shell, shell-error, subagent, background, compact, question-choice-free-text, resume, steer）真实录制经 OmpAdapter 回放 14/14 drive=ok、unclassifiedFrames 为空且 census 无新增帧类型。(1) 全场景 in:rpc:response 系统性变化 8 处：$.data.dumpTools[].parameters.properties.cwd / cwd.type 及 $.data.dumpTools[].parameters.properties.limit.maximum 移除（上游移除 bash.cwd 与 limit.maximum 约束，本端不消费 dumpTools），新增 $.data.model.compat.neutralizeDeepseekSpecialTokens / whenThinking.neutralizeDeepseekSpecialTokens / $.data.models[].compat... / $.data.models[].kind（resolveOmp normalizeCatalog 与 OmpAdapter 安全忽略新增元数据）；(2) approval, shell, shell-error, background 另减少 bash cwd 相关 12 处路径（tool_execution_start $.args.cwd、tool_execution_update $.args.cwd 与 $.partialResult.details.cwd、tool_execution_end $.result.details.cwd、message_start/message_end/agent_end/turn_end/message_update 中 toolCall/details.cwd），因上游 v19.3.0 精简 bash 工具入参 cwd，本端 bash 卡片由 command 与 exit/isError 渲染且不依赖 bash cwd；(3) question out:rpc:extension_ui_response $.data.fruit→$.data.choice 为模型自拟表单字段名变化，适配器原样透传；(4) subagent 差异来自瞬时/模型运行方差（in:rpc:message_start $.message.content[] 工具调用块预建、in:rpc:subagent_progress 缺失瞬时 $.payload.progress.streaming{,.kind}、in:rpc:tool_execution_end 缺失重试失败 $.result.isError），task/wait/subagent_lifecycle/subagent_progress 核心结构完整。 (basic-turn:8, edit:8, question:10, question-multi:8, cancel:8, approval:20, shell:20, shell-error:20, subagent:16, background:20, compact:8, question-choice-free-text:8, resume:8, steer:8)",
+        "accepted-review: Class-C 语义与能力终审 omp 19.2.1→19.3.0：14 场景真实 OmpAdapter 回放 14/14 drive=ok，运行时不变量 0 违例，subagent.stats 证据对账 proven=3/unproven=0/contradiction=0/sideChannelErrors=0。(1) Staging expected.json 显示 7 个 VALUE_ONLY（cancel, edit, question-choice-free-text, resume, shell, shell-error, steer，仅 thinking/text delta、token 用量与脱敏长度浮动）与 7 个 SEMANTIC_CHANGED：approval（events.counts.tool.upsert 6→5，bash 流式分片 4→3 次，审批卡与终态一致）、background（messages 9→7，turn 1/2 省略可选 thinking 块，bash async 卡与 background.task.upsert 完整）、basic-turn（thinking.delta 51→0，messages 3→2，模型对简单问答未输出 thinking 块，text 与 turn_end 完整）、compact（thinking.delta 43→0，messages 4→3，turn 1 省略 thinking 块，compact 工具卡成对收口）、question（messages[1].answeredOptionId apple→a，模型自拟选项 ID 差异）、question-multi（messages 7→6，末轮省略可选 thinking 块）、subagent（19.2.1 基线曾先失败 1 次后重试成功，本次 19.3.0 首次 task 即成功：permission.request 2→1、task.status failed→completed、messages 11→6，子代理 id/transcript 与 stats.totalTokens 正常提取，首次偶发选取内置 sonic agent 因未配置 openrouter 凭据 401 已按失败重试原则用 task 成功录制与复录对照替换）；(2) S1b 复查（19.2.1→19.3.0 minor）：核对 oh-my-pi v19.2.1..v19.3.0 源码确认 rpc-goal / plan / steer / swarm / tower / fork / attach 机制未变更，24 项 unsupported/emulated/waived 能力维持原判；按观察期（probation）晋级。"
+      ],
+      "revision": {
+        "gitHead": "3accff906e3dbf46eee34cfcdb8bdb3f24999b29",
+        "dirty": true,
+        "filesSha256": "65f0ab60cb0cdb5a1a65decbe26d81a6261ac5e3d8c14f3c0056bab9eaf0e630"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
       "evidenceStatus": "live",
       "certificationState": "probation"
     }

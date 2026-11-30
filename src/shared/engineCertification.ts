@@ -61,7 +61,7 @@ export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string
   pi: ['1.7.0'],
   codex: ['0.172.0'],
   kimi: ['2.8.0'],
-  omp: ['19.2.1'],
+  omp: ['19.3.0'],
 };
 
 let probationEnabledOverride: boolean | undefined;
