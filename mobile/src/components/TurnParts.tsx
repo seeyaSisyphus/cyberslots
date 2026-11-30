@@ -14,7 +14,7 @@ import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore }
 import { fmtDurationShort, fmtInt, fmtTokens } from '@shared/format';
 import { CircleAlert, CircleCheck, Infinity } from 'lucide-react';
 import { TASK_EXEC_BADGE_KEYS } from '@shared/taskExecBadge';
-import { deriveTaskCardViewModel } from '@shared/taskCardViewModel';
+import { deriveTaskCardViewModel, type TaskCardTerminalBadge } from '@shared/taskCardViewModel';
 import { hasToolCallFallbackSettled, isToolCallActive } from '@shared/toolCallActivity';
 import {
   WORKFLOW_OUTCOME_KEYS,
@@ -617,9 +617,24 @@ export const renderToolStandalone = (msg: ToolCallMsg): JSX.Element => <ToolStan
 
 export { SubagentStats };
 
+const TASK_AVATAR_SLOT_CLASS: Record<TaskCardTerminalBadge, string> = {
+  done: 'bg-ok/10 text-ok',
+  failed: 'bg-err/10 text-err',
+  canceled: 'bg-bg-hover text-ink-faint',
+  unknown: 'bg-bg-hover text-ink-faint',
+  none: 'bg-bg-hover text-ink-faint',
+};
+
+const TASK_TERMINAL_TEXT_CLASS: Record<Exclude<TaskCardTerminalBadge, 'none'>, string> = {
+  done: 'inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-ok',
+  unknown: 'shrink-0 text-[11px] text-ink-faint',
+  failed: 'shrink-0 text-[11px] font-medium text-err',
+  canceled: 'shrink-0 text-[11px] text-ink-faint',
+};
+
 /** 子代理任务卡（TaskCard 移动端高科技感重塑）：
- *  左侧星环公转 Loading + 纯净宽标题 + 模型 Badge + 在途进度行 + 过程流（Process Events）+
- *  性能指标（Stats）+ 结果摘要（Summary）。执行中去 Delegating/免审批，完成态收敛无 Done。 */
+ *  左侧星环公转 Loading + 纯净宽标题 + 实例名/模型 Badge + 在途进度行 + 过程流 +
+ *  性能指标（Stats）+ 结果摘要（Summary）。真完成态左圆片浅绿底绿图标、右上角绿色对号「已完成」。 */
 function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const t = useT();
   const sessionId = useSessionId();
@@ -635,12 +650,12 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     taskView,
     bodyProgress: body?.progress,
     overlay,
+    msgDurationMs: msg.durationMs,
+    msgBgFallbackSettled: msg.bgFallbackSettled,
   });
-  const active = isToolCallActive({ status: effective.status, bgFallbackSettled: msg.bgFallbackSettled, task: taskView });
-  const fallbackSettled = hasToolCallFallbackSettled({ bgFallbackSettled: msg.bgFallbackSettled, task: taskView });
-  const failed = effective.status === 'failed';
-  const canceled = effective.status === 'canceled';
-  const sub = taskView?.subagent;
+  const active = isToolCallActive({ status: effective.status, bgFallbackSettled: effective.bgFallbackSettled });
+  const fallbackSettled = effective.bgFallbackSettled;
+  const sub = effective.subagent;
   // 运行中子代理的单独停止：能力由数据在场判定（卡上有引擎侧 ids），不按引擎名
   // 硬编码；前台/后台都显示（OMP 的 cancel_subagent 支持任意运行中成员，且不打断
   // 主回合）。批量卡聚合多个 id → 一次全停。
@@ -707,6 +722,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     briefOnly,
     showResult,
     resultLabelKey,
+    terminalBadge,
     execBadge,
     modelBadge,
     inferredSource,
@@ -722,23 +738,24 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     hasZoom,
   } = deriveTaskCardViewModel({
     title: msg.title,
+    status: effective.status,
     active,
     open,
     wait,
-    receipt: taskView?.receipt,
+    receipt: effective.receipt,
     background: taskView?.background,
-    bgTracking: taskView?.bgTracking,
+    bgTracking: effective.bgTracking,
     bgFallbackSettled: fallbackSettled,
     taskPrompt: taskView?.taskPrompt,
     taskPromptMissing: taskView?.taskPromptMissing,
     summary,
-    durationMs: effective.overlayAhead ? undefined : msg.durationMs,
+    durationMs: effective.durationMs,
     progressLine,
     activity,
     eventsCount: events.length,
     tailLength: tail?.length ?? 0,
     transcript,
-    subagent: effective.overlayAhead && sub ? { ...sub, stats: undefined } : sub,
+    subagent: sub,
     transcriptIds: effective.transcriptIds,
     eventsDeferred: taskView?.eventsDeferred,
     tailDeferred: taskView?.tailDeferred,
@@ -748,7 +765,14 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   });
   const resultLabel = t(resultLabelKey);
   const taskTranscriptId = legacyBatch ? (selectedMemberId ?? legacyMembers[0]) : legacyMembers[0];
-  const badges = legacyBadgeVisibility({ legacyBatch, role: roleBadge, model: modelBadge, retry: retryBadge, execBadge });
+  const badges = legacyBadgeVisibility({
+    legacyBatch,
+    role: roleBadge,
+    model: modelBadge,
+    retry: retryBadge,
+    name: sub?.name?.trim() || undefined,
+    execBadge,
+  });
   const taskActiveRef = useRef(false);
   taskActiveRef.current = active;
   const tailTx = transcript.at(-1);
@@ -854,9 +878,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${
             active
               ? 'ring-1 ring-accent/35 bg-accent/10'
-              : failed
-                ? 'bg-err/10 text-err'
-                : 'bg-bg-hover text-ink-faint'
+              : TASK_AVATAR_SLOT_CLASS[terminalBadge]
           }`}
           aria-hidden
         >
@@ -886,13 +908,22 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
               {taskCardTitle({ members: legacyMembers, title: msg.title, fallbackTitle: t('subagentTask') })}
             </span>
-            {fallbackSettled ? (
-              <span className="shrink-0 text-[11px] text-ink-faint">{t('subagentMemberUnknown')}</span>
-            ) : failed ? (
-              <span className="shrink-0 text-[11px] font-medium text-err">Failed</span>
-            ) : canceled ? (
-              <span className="shrink-0 text-[11px] text-ink-faint">Canceled</span>
-            ) : null}
+            {terminalBadge !== 'none' && (
+              <span
+                data-badge="subagent-terminal"
+                data-badge-kind={terminalBadge}
+                className={TASK_TERMINAL_TEXT_CLASS[terminalBadge]}
+              >
+                {terminalBadge === 'done' && <CircleCheck size={11} className="shrink-0" />}
+                {terminalBadge === 'done'
+                  ? t('workflowDone')
+                  : terminalBadge === 'unknown'
+                    ? t('subagentMemberUnknown')
+                    : terminalBadge === 'failed'
+                      ? 'Failed'
+                      : 'Canceled'}
+              </span>
+            )}
           </div>
           {badges.metadataRow && (
             /* 元数据行**恒为单行**（用户裁定 2026-09-24）：后台任务绝大多数没有类别徽标
@@ -901,6 +932,15 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                单独占一行（手机截图实证），白吃一行高度。改为模型名截断、微标与类别徽标
                恒完整可见（shrink-0）：状态指示绝不截断，长模型名才是可牺牲的那个。 */
             <div className="mt-1 flex items-center gap-1.5 font-mono text-[9.5px] text-ink-soft">
+              {badges.name && (
+                <span
+                  data-badge="subagent-name"
+                  className="inline-flex min-w-0 max-w-[9.5rem] shrink items-center rounded bg-bg-hover px-1.5 py-0.5 text-ink-soft"
+                  title={badges.name}
+                >
+                  <span className="min-w-0 truncate">{badges.name}</span>
+                </span>
+              )}
               {badges.role && (
                 <span className="inline-flex shrink-0 items-center gap-1 rounded bg-bg-hover px-1.5 py-0.5">
                   {badges.role.icon} {badges.role.label}
@@ -1017,7 +1057,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         {legacyBatch ? (
           <>
             {/* 卡级诚实性说明保留（不是 last-writer 单成员字段）。 */}
-            {taskView?.bgTracking === 'detached' && (
+            {effective.bgTracking === 'detached' && (
               <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
             )}
             {fallbackSettled && (
@@ -1043,7 +1083,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         {/* 子代理自己的对话流：与主对话同一条渲染管线。有转录时以它为主视图 ——
             只有真实 transcript 存在才让旧 events 摘要行让位（任务书不算）。 */}
         {/* 无终态通道的卡：终态后微标已清，只有这句常驻说明留下"本应用并不知道它何时结束"的事实（与桌面同键）。 */}
-        {taskView?.bgTracking === 'detached' && (
+        {effective.bgTracking === 'detached' && (
           <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
         )}
         {/* 兜底收尾（引擎自始至终没给终态）：与桌面同键同文案。 */}
@@ -1158,7 +1198,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           cardTaskPrompt: taskView?.taskPrompt,
           cardTaskPromptTruncated: taskView?.taskPromptTruncated,
           summary,
-          receipt: taskView?.receipt,
+          receipt: effective.receipt,
           fullEntries: fullTaskEntries,
           liveEntries: transcript,
           memberTaskPrompt: taskExecView?.taskPrompt,

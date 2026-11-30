@@ -990,6 +990,34 @@ describe('手机端任务卡元数据行：模型与执行态微标恒同处一�
     expect(row!.textContent).toContain('impl-reviewer');
     expect(row!.textContent?.toLowerCase()).toContain('background');
   });
+
+  it('透出 subagent.name 实例名：单卡仅含 name 也渲染元数据行，长名截断且微标不折行，legacy 批量卡屏蔽', async () => {
+    const withName = await render({
+      ...BASE,
+      status: 'completed',
+      task: { subagent: { name: 'OS & System Integration Auditor' } },
+    });
+    const row = metaRow(withName);
+    expect(row, '仅有 sub.name 时也应显示元数据行').toBeTruthy();
+    const nameBadge = row!.querySelector('[data-badge="subagent-name"]');
+    expect(nameBadge?.textContent).toBe('OS & System Integration Auditor');
+    expect(nameBadge?.querySelector('.truncate')).toBeTruthy();
+
+    act(() => root.unmount());
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    const legacyBatch = await render({
+      ...BASE,
+      status: 'in_progress',
+      task: {
+        background: true,
+        subagent: { name: 'last-writer-name', transcriptIds: ['A', 'B'] },
+      },
+    });
+    expect(legacyBatch.querySelector('[data-badge="subagent-name"]')).toBeNull();
+  });
 });
 
 describe('手机端子代理卡「任务」段：长任务书直接全文渲染', () => {
@@ -1076,15 +1104,53 @@ describe('子代理任务卡 · 动效承载与极简状态机（契约 29）', 
     }
   });
 
-  it('★ 完成态：星轨静默收敛（去动效）、圆片回静态中性浅底，且仍无 Done 标签', async () => {
+  it('★ 完成态：星轨静默收敛、圆片转浅绿底绿图标（bg-ok/10 text-ok）且右上角显绿色对号「已完成 / Done」', async () => {
+    useI18nStore.setState({ locale: 'en' });
     const el = await render({ ...BASE, status: 'completed' });
     expect(el.querySelector('.engine-orbit-ring'), '完成态不得残留星轨').toBeNull();
     const circle = iconCircle(el);
     expect(circle, '圆片必须在（几何不塌）').toBeTruthy();
-    expect(circle!.className, '完成态 = 静态中性浅底').toContain('bg-bg-hover');
-    expect(circle!.className).toContain('text-ink-faint');
+    expect(circle!.className, '完成态 = 浅绿底').toContain('bg-ok/10');
+    expect(circle!.className, '完成态 = 绿图标').toContain('text-ok');
     expect(circle!.className, '完成态不得标红').not.toContain('bg-err/10');
-    expect(el.textContent).not.toContain('Done');
+    const badge = el.querySelector('[data-badge="subagent-terminal"]');
+    expect(badge?.getAttribute('data-badge-kind')).toBe('done');
+    expect(badge?.className).toContain('text-ok');
+    expect(badge?.querySelector('.lucide-circle-check')).toBeTruthy();
+    expect(badge?.textContent).toContain('Done');
+
+    act(() => root.unmount());
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    useI18nStore.setState({ locale: 'zh' });
+    const zhEl = await render({ ...BASE, status: 'completed' });
+    expect(zhEl.querySelector('[data-badge="subagent-terminal"]')?.textContent).toContain('已完成');
+    useI18nStore.setState({ locale: 'en' });
+  });
+
+  it('★ 诚实性边界：bgFallbackSettled / detached / receipt / proposed 绝不亮绿标', async () => {
+    const fallback = await render({ ...BASE, status: 'completed', task: { bgFallbackSettled: true } });
+    expect(iconCircle(fallback)!.className).toContain('bg-bg-hover');
+    expect(iconCircle(fallback)!.className).not.toContain('bg-ok/10');
+    expect(fallback.querySelector('[data-badge="subagent-terminal"]')?.getAttribute('data-badge-kind')).toBe('unknown');
+    expect(fallback.textContent).not.toContain('Done');
+
+    for (const [taskExtra, status] of [
+      [{ bgTracking: 'detached' }, 'completed'],
+      [{ receipt: true }, 'completed'],
+      [{}, 'proposed'],
+    ] as const) {
+      act(() => root.unmount());
+      host = document.createElement('div');
+      document.body.appendChild(host);
+      root = createRoot(host);
+      const edge = await render({ ...BASE, status, task: taskExtra });
+      expect(iconCircle(edge)!.className).toContain('bg-bg-hover');
+      expect(iconCircle(edge)!.className).not.toContain('bg-ok/10');
+      expect(edge.querySelector('[data-badge="subagent-terminal"]')).toBeNull();
+      expect(edge.textContent).not.toContain('Done');
+    }
   });
 
   it('★ 异常显式标红 / 取消标中性（只有异常才破例上色）', async () => {

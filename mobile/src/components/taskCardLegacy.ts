@@ -82,17 +82,25 @@ export function taskTranscriptNotice(input: {
 /** 卡头徽标可见性（legacy 卡的角色/模型/重试都是 last-writer 单成员值，必须屏蔽；
  *  执行态微标是卡级事实，照常显示）。返回**已过滤**的值，宿主里不再散落
  *  `!legacyBatch &&` 三元。 */
-export function legacyBadgeVisibility<R, M, T>(input: {
+export function legacyBadgeVisibility<R, M, T, N = unknown>(input: {
   legacyBatch: boolean;
   role?: R;
   model?: M;
   retry?: T;
+  name?: N;
   execBadge: string;
-}): { role?: R; model?: M; retry?: T; metadataRow: boolean } {
+}): { role?: R; model?: M; retry?: T; name?: N; metadataRow: boolean } {
   const role = input.legacyBatch ? undefined : input.role;
   const model = input.legacyBatch ? undefined : input.model;
   const retry = input.legacyBatch ? undefined : input.retry;
-  return { role, model, retry, metadataRow: !!(role || model || retry) || input.execBadge !== 'none' };
+  const name = input.legacyBatch ? undefined : input.name;
+  return {
+    role,
+    model,
+    retry,
+    name,
+    metadataRow: !!(role || model || retry || name) || input.execBadge !== 'none',
+  };
 }
 
 /** 卡头标题块纵向对齐（移动端 TaskCard）：`self-start` 仅在「有徽标行」或「有 ⤢ 放大

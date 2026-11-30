@@ -36,6 +36,11 @@ export interface TaskProgressOverlay {
   transcriptIds?: string[];
   activity?: RemoteSubagentActivity;
   workflow?: RemoteWorkflowRunView;
+  durationMs?: number;
+  receipt?: boolean;
+  bgTracking?: 'live' | 'detached';
+  bgFallbackSettled?: boolean;
+  subagent?: RemoteTaskProgressEvent['subagent'];
   updatedAt: number;
 }
 
@@ -115,6 +120,7 @@ export function applyTaskProgressEvent(
   }
   const waveChanged =
     !epochChanged && prev !== undefined && (ev.wave ?? 1) > (prev.wave ?? 1);
+  const resetRunMeta = epochChanged || waveChanged;
   const nextWave =
     epochChanged
       ? ev.wave !== undefined && ev.wave > 1
@@ -133,6 +139,26 @@ export function applyTaskProgressEvent(
       ) as RemoteTranscriptEntry[])
     : prevTx;
 
+  const prevSub = epochChanged
+    ? undefined
+    : waveChanged && prev?.subagent
+      ? { ...prev.subagent, stats: undefined, resultSource: undefined }
+      : prev?.subagent;
+  const nextSubagent: RemoteTaskProgressEvent['subagent'] | undefined =
+    prevSub || ev.subagent ? { ...prevSub, ...ev.subagent } : undefined;
+  const nextDurationMs =
+    ev.durationMs !== undefined ? ev.durationMs : resetRunMeta ? undefined : prev?.durationMs;
+  const nextReceipt =
+    ev.receipt !== undefined ? ev.receipt : resetRunMeta ? undefined : prev?.receipt;
+  const nextBgTracking =
+    ev.bgTracking !== undefined ? ev.bgTracking : resetRunMeta ? undefined : prev?.bgTracking;
+  const nextBgFallbackSettled =
+    ev.bgFallbackSettled !== undefined
+      ? ev.bgFallbackSettled
+      : resetRunMeta
+        ? undefined
+        : prev?.bgFallbackSettled;
+
   const next: TaskProgressOverlay = {
     sessionId: sid,
     messageId: mid,
@@ -145,6 +171,11 @@ export function applyTaskProgressEvent(
     transcriptIds: ev.transcriptIds?.length ? ev.transcriptIds : prev?.transcriptIds,
     activity: ev.activity ?? (reset || waveChanged ? undefined : prev?.activity),
     workflow: (ev.workflow as RemoteWorkflowRunView | undefined) ?? (epochChanged ? undefined : prev?.workflow),
+    ...(nextDurationMs !== undefined ? { durationMs: nextDurationMs } : {}),
+    ...(nextReceipt !== undefined ? { receipt: nextReceipt } : {}),
+    ...(nextBgTracking !== undefined ? { bgTracking: nextBgTracking } : {}),
+    ...(nextBgFallbackSettled !== undefined ? { bgFallbackSettled: nextBgFallbackSettled } : {}),
+    ...(nextSubagent ? { subagent: nextSubagent } : {}),
     updatedAt: now,
   };
 
@@ -277,13 +308,138 @@ export function mergeLiveTranscript(params: {
   return out;
 }
 
+type TaskSubagentView = RemoteTaskCardView['subagent'];
+
+function mergeSubagentFields(
+  base: TaskSubagentView | undefined,
+  over: Partial<NonNullable<TaskSubagentView>> | undefined,
+): TaskSubagentView | undefined {
+  if (!base && !over) return undefined;
+  const merged = { ...base, ...over } as Record<string, unknown>;
+  for (const k of Object.keys(merged)) {
+    if (merged[k] === undefined) delete merged[k];
+  }
+  return Object.keys(merged).length > 0 ? (merged as TaskSubagentView) : undefined;
+}
+
+function resolveEffectiveTaskMeta(params: {
+  msgStatus: ToolCallStatus;
+  taskView: RemoteTaskCardView | undefined;
+  validOverlay: TaskProgressOverlay | undefined;
+  epochAhead: boolean;
+  overlayAhead: boolean;
+  msgDurationMs: number | undefined;
+  msgBgFallbackSettled: boolean | undefined;
+}): {
+  status: ToolCallStatus;
+  durationMs: number | undefined;
+  receipt: boolean | undefined;
+  bgTracking: 'live' | 'detached' | undefined;
+  bgFallbackSettled: boolean;
+  subagent: TaskSubagentView | undefined;
+} {
+  const { msgStatus, taskView, validOverlay, epochAhead, overlayAhead, msgDurationMs, msgBgFallbackSettled } = params;
+  const msgFallback = msgBgFallbackSettled === true || taskView?.bgFallbackSettled === true;
+  if (!validOverlay) {
+    return {
+      status: msgStatus,
+      durationMs: msgDurationMs,
+      receipt: taskView?.receipt,
+      bgTracking: taskView?.bgTracking,
+      bgFallbackSettled: msgFallback,
+      subagent: taskView?.subagent,
+    };
+  }
+  if (overlayAhead) {
+    const baseSub: TaskSubagentView | undefined = epochAhead
+      ? {
+          ...(taskView?.subagent?.agentType !== undefined ? { agentType: taskView.subagent.agentType } : {}),
+          ...(taskView?.subagent?.name !== undefined ? { name: taskView.subagent.name } : {}),
+          ...(validOverlay.transcriptIds?.length
+            ? { transcriptIds: validOverlay.transcriptIds }
+            : taskView?.subagent?.transcriptIds
+              ? { transcriptIds: taskView.subagent.transcriptIds }
+              : {}),
+          ...(validOverlay.runEpoch !== undefined ? { runEpoch: validOverlay.runEpoch } : {}),
+          ...(validOverlay.wave !== undefined ? { wave: validOverlay.wave } : {}),
+        }
+      : taskView?.subagent
+        ? { ...taskView.subagent, stats: undefined, resultSource: undefined }
+        : undefined;
+    return {
+      status: validOverlay.status,
+      durationMs: validOverlay.durationMs,
+      receipt: validOverlay.receipt,
+      bgTracking: epochAhead ? validOverlay.bgTracking : (validOverlay.bgTracking ?? taskView?.bgTracking),
+      bgFallbackSettled: validOverlay.bgFallbackSettled ?? false,
+      subagent: mergeSubagentFields(baseSub, validOverlay.subagent),
+    };
+  }
+  const msgTerminal = !isActiveToolStatus(msgStatus);
+  const overlayTerminal = !isActiveToolStatus(validOverlay.status);
+  if (msgTerminal && !overlayTerminal) {
+    return {
+      status: msgStatus,
+      durationMs: msgDurationMs,
+      receipt: taskView?.receipt,
+      bgTracking: taskView?.bgTracking,
+      bgFallbackSettled: msgFallback,
+      subagent: taskView?.subagent,
+    };
+  }
+  if (msgTerminal && overlayTerminal) {
+    return {
+      status: msgStatus,
+      durationMs: msgDurationMs ?? validOverlay.durationMs,
+      receipt: taskView?.receipt ?? validOverlay.receipt,
+      bgTracking: taskView?.bgTracking ?? validOverlay.bgTracking,
+      bgFallbackSettled: msgFallback,
+      subagent: mergeSubagentFields(validOverlay.subagent, taskView?.subagent),
+    };
+  }
+  if (!msgTerminal && overlayTerminal) {
+    return {
+      status: validOverlay.status,
+      durationMs: validOverlay.durationMs ?? msgDurationMs,
+      receipt: validOverlay.receipt ?? taskView?.receipt,
+      bgTracking: validOverlay.bgTracking ?? taskView?.bgTracking,
+      bgFallbackSettled: validOverlay.bgFallbackSettled ?? false,
+      subagent: mergeSubagentFields(taskView?.subagent, validOverlay.subagent),
+    };
+  }
+  const preserveMsgModel =
+    taskView?.subagent?.modelSource === 'engine' &&
+    !!validOverlay.subagent &&
+    validOverlay.subagent.modelSource !== 'engine';
+  const overlaySub = preserveMsgModel
+    ? {
+        ...validOverlay.subagent,
+        model: taskView?.subagent?.model,
+        modelSource: taskView?.subagent?.modelSource,
+        modelsUsed: taskView?.subagent?.modelsUsed,
+        configured: taskView?.subagent?.configured,
+        drift: taskView?.subagent?.drift,
+      }
+    : validOverlay.subagent;
+  return {
+    status: validOverlay.status,
+    durationMs: validOverlay.durationMs ?? msgDurationMs,
+    receipt: validOverlay.receipt ?? taskView?.receipt,
+    bgTracking: validOverlay.bgTracking ?? taskView?.bgTracking,
+    bgFallbackSettled: validOverlay.bgFallbackSettled !== undefined ? validOverlay.bgFallbackSettled : msgFallback,
+    subagent: mergeSubagentFields(taskView?.subagent, overlaySub),
+  };
+}
+
 export function resolveEffectiveTaskState(params: {
   msgStatus: ToolCallStatus;
   taskView: RemoteTaskCardView | undefined;
   bodyProgress: RemoteTaskCardView['progress'] | undefined;
   overlay: TaskProgressOverlay | undefined;
+  msgDurationMs?: number;
+  msgBgFallbackSettled?: boolean;
 }) {
-  const { msgStatus, taskView, bodyProgress, overlay } = params;
+  const { msgStatus, taskView, bodyProgress, overlay, msgDurationMs, msgBgFallbackSettled } = params;
   const msgEpoch = taskView?.subagent?.runEpoch;
   const msgWave = taskView?.subagent?.wave ?? 1;
   const staleByEpoch =
@@ -301,15 +457,16 @@ export function resolveEffectiveTaskState(params: {
   const waveAhead = !!validOverlay && (validOverlay.wave ?? 1) > msgWave;
   const overlayAhead = epochAhead || waveAhead;
 
-  const status: ToolCallStatus = !validOverlay
-    ? msgStatus
-    : overlayAhead
-      ? validOverlay.status
-      : !isActiveToolStatus(msgStatus)
-        ? msgStatus
-        : validOverlay.status;
-
-  const active = isActiveToolStatus(status);
+  const meta = resolveEffectiveTaskMeta({
+    msgStatus,
+    taskView,
+    validOverlay,
+    epochAhead,
+    overlayAhead,
+    msgDurationMs,
+    msgBgFallbackSettled,
+  });
+  const active = !meta.bgFallbackSettled && isActiveToolStatus(meta.status);
   const baseTranscript = taskView?.progress?.transcript ?? bodyProgress?.transcript;
   const transcript = mergeLiveTranscript({
     base: baseTranscript,
@@ -333,7 +490,7 @@ export function resolveEffectiveTaskState(params: {
   const resolvedWave = Math.max(msgWave, validOverlay?.wave ?? 1);
 
   return {
-    status,
+    status: meta.status,
     active,
     wave: resolvedWave > 1 ? resolvedWave : undefined,
     overlayAhead,
@@ -342,6 +499,11 @@ export function resolveEffectiveTaskState(params: {
     progressLine,
     activity,
     transcriptIds,
+    durationMs: meta.durationMs,
+    receipt: meta.receipt,
+    bgTracking: meta.bgTracking,
+    bgFallbackSettled: meta.bgFallbackSettled,
+    subagent: meta.subagent,
   };
 }
 

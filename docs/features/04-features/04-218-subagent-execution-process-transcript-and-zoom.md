@@ -1102,4 +1102,51 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 - 按契约 417 **未跑全量**。**待用户实测**：① 派一个会改文件的子代理（XAgent / Claude / Kimi / DSH / OMP 任一）→ 展开 `TaskCard` 或点右上角 `⤢`：编辑调用应为带文件图标的 `EditCard`（进行中 `Generating`，完成后 `+N −N`、点击就地展开着色 hunk），不再是 `| Edited xxx` / `| Evaluated xxx`；② 历史会话里只落过 `input` JSON 的编辑条目同样出 `+N −N` 与 diff；③ 手机端同一会话的子代理抽屉同样呈现 `EditCard` 并可展开；④ DSH 只跑过 `str_replace_editor view` 的条目落进 `Read` 活动行，不进编辑卡。
 - **回归锚点**：`src/renderer/src/components/SubagentTranscript.editCard.test.tsx`（新增：实时 / 历史编辑派发 `EditCard`、`Worked for` 展开与详情弹窗同构、`eval` 文件名不误判、显式 `M` 才显示）、`mobile/src/components/SubagentTranscript.test.tsx`（手机 `EditCard` 与 `+N −N`、可展开、不伪造 `M`）、`test/transcriptCrossEnd.parity.test.tsx`（双端同源渲染与 diff 展开一致性）、`src/shared/subagentEditExtract.test.ts`（五引擎入参还原、只读 `view`、多文件 patch、不伪造 `changeKind`）、`src/shared/subagentTranscript.test.ts`（四条分支合并、多文件 `locations` 保护、`write`/`other`/`view` 归一）、`src/main/xagent/XAgentService.test.ts`（`patch` 帧不覆写标签、kind 不回退、`locations` 不缩窄、心跳去重）与各引擎适配套件。
 
+## 31. 子代理任务卡「终态可辨识」收口：收起态指标行原样常显 · 真完成态浅绿底绿图标 + 右上角「✓ 已完成」· 终态 `taskProgress` 随帧补齐卡级元信息 · 手机端实例名徽标（2026-12-01，两处功能设计遗漏补齐，契约 29 改写）
+
+### 31.1 用户诉求与判据
+
+用户先后两次就同一张卡提诉求：① 附桌面截图「**子代理卡完成后下面那行就没了，我觉得可以再设计设计，完成后的下面第二小行可以显示点什么呢**」，在两版设计里选定**方案 B（纯结构化读数条）**，并追加两条硬口径「**原样显示，不需要加「用量」字**」「**各引擎的行为要核对**」「**漏的补齐**」；② 附手机端截图「**这样不好分辨子代理是不是已经完成了，设计下**」，最终拍板「**方案 A 头像绿色？右上角对号「已完成」可以。双端处理**」。
+
+- **判据一：终态只做减法（功能设计遗漏）** —— 运行期底栏（`✦ progressLine` / `activity`）严格绑在 `active`，收卡即整行消失，卡片高度突然塌一段；而真正值钱的信息（三键用量、结论首句）全沉进折叠体，收起态读不出「这次花了多少、跑出了什么」。
+- **判据二：真完成态没有任何正向锚点（功能设计遗漏）** —— 卡片只有 `bgFallbackSettled`（状态未知）/ `failed`（红）/ `canceled`（灰）三档会写字，`completed` 分支渲染 `null`；用户只能靠「星环停了 + 没有『后台』金标 + 多出一行用量」反推完成。叠加两条链路缺陷后更糟：终态 `session.taskProgress` 只带 `status` / `progress`，`stats` / `durationMs` / 权威模型要等 1.5 s 节流后的 `session.invalidate` 拉回，其间卡片是「灰底 + 无底行」的空白窗（多张同名已完成卡并排时尤为明显）；手机端元数据行也没渲染 `subagent.name`，5 张同名卡完全无从区分。
+
+### 31.2 收起态指标行（方案 B：原样读数，无「用量」前缀）
+
+- **共享视图模型**（`src/shared/taskCardViewModel.ts`）—— 导出 `normalizeSubagentStats`（三键只在有限非负时保留，空 `{}` 归一为 `undefined`），`resolveSettledStats` 统一裁决：`active` / `receipt` / `bgFallbackSettled` / `bgTracking === 'detached'` 一律不显示（无可靠终态耗时）；`legacyBatch` 只保留卡级耗时、绝不用 last-writer 成员指标冒充整卡；`stats.totalDurationMs` 缺省时以**正数** `msg.durationMs` 回退（引擎显式上报的 `0` 保留，合成 `0` 不显示）。另派生 `expandedStats` 与 `statsPresent`（仅结构化统计非空时为真），供展开区与 `<usage>` 去重共用判据。
+- **双端挂载**（桌面 `src/renderer/src/components/TaskCard.tsx` / 手机 `mobile/src/components/TurnParts.tsx`）—— 仅 `!active && !open && settledStats` 渲染 `<SubagentStats compact />` 底行（`data-subagent-footer="settled"`、`border-t border-line/60`），展开后让位给过程区完整面板，避免同一份用量上下重复两遍。
+- **读数件**（`src/shared-ui/components/SubagentStatsView.tsx` + 双端 `SubagentStats.tsx`）—— 新增 `showLabel`：折叠底行传 `false`（只出数值，不带「用量 / Usage」小标），桌面不带图标、手机带 `⚡ / ⏱️ / 🔧` 三枚图标，与运行期 `✦` 进度行同一位置对齐。
+- **各引擎数据源** —— `kimi`（`turn.step.completed` / `subagent.completed` 的 step 与终态用量取大不双计 + 工具去重）、`codex`（子线程 `thread/tokenUsage/updated` 累积 + 多波次增量）、`dsh`（`session/projections` 的 `tokenUsage` + `sessionStats.toolCalls`）、`antigravity`（本地 brain `transcript_full.jsonl` 的 `input/output/cache_read_tokens` 与 `tool_calls` 按 `stepIndex` 去重聚合）四家从「全无」补齐为三键可用；`claude` / `omp` / `opencode` / XAgent 沿用既有形状。声明层、证据对账与升级门禁侧见 [04-12-engine-layer.md](04-12-engine-layer.md) 与 `index.md` 2026-11-28「引擎升级能力证据对账」条目。
+
+### 31.3 真完成态双端视觉（左圆片浅绿底绿图标 + 右上角绿色对号）
+
+- **单一真源**（`src/shared/taskCardViewModel.ts`）—— 新增 `TaskCardTerminalBadge = 'done' | 'failed' | 'canceled' | 'unknown' | 'none'` 与 `resolveTerminalBadge`：`bgFallbackSettled → 'unknown'`；`active → 'none'`；`failed` / `canceled` 各归其位；**只有** `!active && status === 'completed' && !receipt && bgTracking !== 'detached'` 才判 `'done'`；其余（含 `proposed`）一律 `'none'`。
+- **左侧 24px 圆片** —— 桌面 `AVATAR_SLOT_CLASS` / 手机 `TASK_AVATAR_SLOT_CLASS` 同表：`done` 为 `bg-ok/10 text-ok`（浅绿底绿图标，与运行中金底 `ring-accent/35 bg-accent/10` + `AgentOrbitRing`、失败 `bg-err/10 text-err`、取消 / 未知 `bg-bg-hover text-ink-faint` 形成四档对称）。
+- **右上角状态位（`⤢` 左侧、与 `Failed` / `Canceled` / `状态未知` 互斥）** —— 新增 `[data-badge="subagent-terminal"]`：`done` 渲染 `<CircleCheck />` + `t('workflowDone')`（`已完成` / `Done`，与 `WorkflowCard` 同词同源），`unknown` 沿用 `subagentMemberUnknown`，`failed` / `canceled` 沿用红 / 灰文本；运行期该槽位不占位，标题宽度零损失。
+- **诚实性边界（绝不误报绿标）** —— 重启后兜底（`bgFallbackSettled`）、无终态通道（`bgTracking === 'detached'`）、派发回执（`receipt`）、`proposed` 与非终态一律不亮绿勾，只给灰底或「状态未知」。
+
+### 31.4 终态 `taskProgress` 随帧补齐卡级元信息（消除空白窗）
+
+- **事件契约**（`src/shared/remote.ts`）—— `RemoteTaskProgressEvent` 新增 `durationMs` / `receipt` / `bgTracking` / `bgFallbackSettled` / `subagent`（`model` / `name` / `modelSource` / `modelsUsed` / `configured` / `drift` / `stats` / `resultSource`）。
+- **白名单投影**（`src/main/remote/settingsProjection.ts`）—— 新增 `toRemoteTaskProgressSubagent()`：只放上述卡级字段，`sessionFile` / `ids` 等内部字段不外抛，`stats` 经 `normalizeSubagentStats` 归一。
+- **节流合并**（`src/main/remote/taskProgressCoalescer.ts`）—— 以 `metaSig`（耗时 + 回执 + 跟踪方式 + 兜底标 + subagent 投影的 JSON 签名）只推变化项；终态立即冲刷；`receipt` / `bgFallbackSettled` 置真后仍允许被后续 `false` 擦除（避免旧兜底标粘住）。
+- **手机叠加层**（`mobile/src/store/taskProgressOverlay.ts`）—— `applyTaskProgressEvent` 合并新字段并在 `runEpoch` / `wave` 变化时清掉上一波 `stats` 与 `durationMs`；新增 `resolveEffectiveTaskMeta` 做四态仲裁（无 overlay / overlay 领先 / 消息已终态而 overlay 仍在途 / 双方终态 / overlay 终态而消息仍在途），并对齐两条保守规则：引擎权威模型（`modelSource === 'engine'`）不被 overlay 的推断值降级、消息已终态时优先消息侧终态元信息。`TurnParts` 全量改读 `effective.subagent` / `effective.durationMs` / `effective.receipt` / `effective.bgTracking` / `effective.bgFallbackSettled`。
+- **效果** —— 子代理结束的同一帧里：星环停转 + 浅绿圆片 + 绿色 `✓ 已完成` + 底行三键指标 + 权威模型名一步到位，不再出现「先变灰变空、1~2 秒后才长出 stats」的空窗。
+
+### 31.5 手机端实例名徽标（同名卡可区分）
+
+- `mobile/src/components/taskCardLegacy.ts` 的 `legacyBadgeVisibility` 新增 `name` 入参（`legacyBatch` 自动屏蔽，`metadataRow` 判定纳入 `name`）。
+- `mobile/src/components/TurnParts.tsx` 在元数据行首位渲染 `[data-badge="subagent-name"]`（`max-w-[9.5rem]` 截断 + `title` 全文），数据源与桌面 `SubagentNameBadge` 同为 `subagent.name`（如 `OS & System Integration Auditor`）。单卡只有实例名时也会自然长出第二行，`execBadge` 仍 `shrink-0` 不折行。
+
+### 31.6 契约 29 改写
+
+`docs/agents/engine.md` 契约 29 由「完成态静默收敛…去 Done」改为「真完成态左圆片转浅绿底绿图标（`bg-ok/10 text-ok`）并右显绿色对号 `已完成` / `Done`（`bgFallbackSettled` / `detached` / 回执 / `proposed` 绝不亮绿标，异常显 `Failed` / 灰 `Canceled`）」。编号与标题不变，`node scripts/contract-verify.mjs` 与 `node scripts/agents-md.mjs check` 均通过（强绑定 318 / 契约 691 条）。
+
+### 31.7 验证与待实测
+
+- 末笔改动后定向 `npx vitest run` **11 文件 / 182 例全绿**：`taskCardViewModel`、`MessageItem.subagentBadge`、`MessageItem.taskSummary`、`MessageItem.taskStats`、`MessageItem.bgWait`、`remoteService.taskProgress`、`remoteStore.taskProgress`、`TurnParts.taskCard`（含「真完成态浅绿底 + 绿标」与「兜底 / detached / 回执 / proposed 不亮绿标」两组新锚点）、`TurnParts.taskProgress`、`i18nParity`、`i18nEnglishPurity`。
+- `node scripts/run-gates.mjs wfcard-probe`（Electron 离屏像素几何 + 复刻态可失败自检）**ALL PASS**：图标槽与阶段行箭头同列残差 0px、`⤢` 不纵向侵入次行、标题可用宽与「撤掉让位即转红」自检全绿。
+- 静态门禁：`npm run typecheck:web`（含 `hooks-guard` / `airspace-guard` / `check-reuse` / `split-i18n` / `ui-guard` / `arch-budget-guard` / `agents-md` / `notes-guard` / `check-deps` / `check-engine-literals` / `contract-verify` / `test-policy` / `xagent-boundary` / `rpc-wire-parity` / `ipc-surface-parity` / `pricing` / `engine-lifecycle` / `arch-hub` / `baseline-ratchet` / `shell-spawn`）、`typecheck:mobile`、`typecheck:tests` 中本任务改动文件 0 错误（`typecheck:node` 的存量报错来自并行会话在途文件，未触碰）；涉改文件 `oxlint` 0 error。
+- 按契约 417 **未跑全量**。**待用户实测**：① 同一会话派多个同名子代理 → 进行中左圆片为金底星环、无状态字；② 收卡瞬间左圆片转浅绿底绿机器人、右上角出现绿色 `✓ 已完成`、底行原样显示 `tok / 时长 / tools`（无「用量」字样）且模型名去 `≈`；手机端第 2 行同时出现实例名徽标；③ 点开卡片后底行收起（内部面板接管），关掉恢复；④ 兜底未知 / 无终态通道 / 回执卡保持灰底、无绿标。
+
 > [← 返回功能索引](../index.md)

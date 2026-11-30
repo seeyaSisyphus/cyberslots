@@ -346,4 +346,82 @@ describe('RemoteService session.taskProgress 增量推送', () => {
       deletions: 1,
     });
   });
+
+  it('终态 taskProgress 立即携带 durationMs / stats / 权威模型 / name（并剥除 sessionFile），且支持 bgFallbackSettled 置位与擦除', () => {
+    vi.useFakeTimers();
+    const { svc, taskPushes } = makeService();
+
+    const startMsg: Extract<UnifiedMessage, { kind: 'tool_call' }> = {
+      kind: 'tool_call',
+      id: 'msg-meta-1',
+      turnId: 1,
+      toolCallId: 'tc-meta-1',
+      toolName: 'Agent',
+      toolKind: 'task',
+      title: 'Audit',
+      status: 'in_progress',
+      createdAt: 100,
+      content: {
+        subagent: {
+          name: 'OS Auditor',
+          model: 'haiku',
+          modelSource: 'inherited',
+          sessionFile: '/tmp/secret-session.jsonl',
+          transcriptIds: ['sub-1'],
+        },
+        progress: { line: 'Running' },
+      },
+    };
+    svc.ingestEngineEvents([envFor(startMsg)]);
+    vi.advanceTimersByTime(300);
+    expect(taskPushes()).toHaveLength(1);
+    expect(taskPushes()[0]?.subagent).toEqual({
+      name: 'OS Auditor',
+      model: 'haiku',
+      modelSource: 'inherited',
+    });
+    expect((taskPushes()[0]?.subagent as Record<string, unknown> | undefined)?.sessionFile).toBeUndefined();
+
+    // 兜底收尾置位 -> 下发 bgFallbackSettled: true
+    svc.ingestEngineEvents([
+      envFor({
+        ...startMsg,
+        content: { ...startMsg.content, bgFallbackSettled: true },
+      }),
+    ]);
+    vi.advanceTimersByTime(300);
+    expect(taskPushes().at(-1)?.bgFallbackSettled).toBe(true);
+
+    // 真实终态引擎帧到来 -> 擦除 bgFallbackSettled (false) 并补齐 durationMs + stats + engine model
+    svc.ingestEngineEvents([
+      envFor({
+        ...startMsg,
+        status: 'completed',
+        durationMs: 438_000,
+        content: {
+          subagent: {
+            name: 'OS Auditor',
+            model: 'deepseek-flash',
+            modelSource: 'engine',
+            sessionFile: '/tmp/secret-session.jsonl',
+            stats: { totalTokens: 13_420_000, totalDurationMs: 438_000, totalToolUseCount: 80 },
+            resultSource: 'output',
+            transcriptIds: ['sub-1'],
+          },
+          progress: { line: '' },
+        },
+      }),
+    ]);
+    const termPush = taskPushes().at(-1);
+    expect(termPush?.status).toBe('completed');
+    expect(termPush?.durationMs).toBe(438_000);
+    expect(termPush?.bgFallbackSettled).toBe(false);
+    expect(termPush?.subagent).toEqual({
+      name: 'OS Auditor',
+      model: 'deepseek-flash',
+      modelSource: 'engine',
+      stats: { totalTokens: 13_420_000, totalDurationMs: 438_000, totalToolUseCount: 80 },
+      resultSource: 'output',
+    });
+  });
 });

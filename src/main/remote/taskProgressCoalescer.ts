@@ -13,6 +13,7 @@ import { toRemoteSubagentActivity } from '@shared/subagentLiveness';
 import { toolPresentationOf } from '@shared/toolPresentation';
 import {
   REMOTE_BODY_INLINE_MAX,
+  toRemoteTaskProgressSubagent,
   toRemoteTranscriptEntry,
   toRemoteWorkflowView,
 } from './settingsProjection';
@@ -46,6 +47,9 @@ interface SentCardState {
   idsKey?: string;
   activityAt?: number;
   workflowSig?: string;
+  metaSig?: string;
+  receipt?: boolean;
+  bgFallbackSettled?: boolean;
 }
 
 function cardKey(sessionId: string, messageId: string): string {
@@ -238,6 +242,9 @@ export class TaskProgressCoalescer {
     let nextIdsKey = prev?.idsKey;
     let nextActivityAt = prev?.activityAt;
     let nextLine = prev?.line;
+    let nextMetaSig = prev?.metaSig;
+    let nextReceipt = prev?.receipt;
+    let nextBgFallbackSettled = prev?.bgFallbackSettled;
 
     if (isTask) {
       const line = c?.progress?.line;
@@ -297,6 +304,33 @@ export class TaskProgressCoalescer {
         nextActivityAt = actAt;
         if (actAt !== prev?.activityAt) changed = true;
       }
+
+      const durationMs =
+        typeof msg.durationMs === 'number' && Number.isFinite(msg.durationMs) && msg.durationMs >= 0
+          ? msg.durationMs
+          : undefined;
+      const receipt = c?.receipt === true;
+      const bgTracking = c?.bgTracking;
+      const bgFallbackSettled = c?.bgFallbackSettled === true;
+      const subagent = toRemoteTaskProgressSubagent(c?.subagent);
+      const metaSig = JSON.stringify([
+        durationMs ?? null,
+        receipt,
+        bgTracking ?? null,
+        bgFallbackSettled,
+        subagent ?? null,
+      ]);
+      if (metaSig !== prev?.metaSig) {
+        if (durationMs !== undefined) payload.durationMs = durationMs;
+        if (receipt || prev?.receipt) payload.receipt = receipt;
+        if (bgTracking !== undefined) payload.bgTracking = bgTracking;
+        if (bgFallbackSettled || prev?.bgFallbackSettled) payload.bgFallbackSettled = bgFallbackSettled;
+        if (subagent) payload.subagent = subagent;
+        nextMetaSig = metaSig;
+        changed = true;
+      }
+      nextReceipt = receipt || undefined;
+      nextBgFallbackSettled = bgFallbackSettled || undefined;
     }
 
     let nextWorkflowSig = prev?.workflowSig;
@@ -321,6 +355,9 @@ export class TaskProgressCoalescer {
       idsKey: nextIdsKey,
       activityAt: nextActivityAt,
       workflowSig: nextWorkflowSig,
+      metaSig: nextMetaSig,
+      receipt: nextReceipt,
+      bgFallbackSettled: nextBgFallbackSettled,
     });
     this.deps.pushTaskProgress(payload);
   }

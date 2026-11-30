@@ -342,4 +342,65 @@ describe('TurnParts 实时子代理执行过程推进', () => {
     expect(document.body.textContent).toContain('27 steps');
     expect(document.body.textContent).not.toContain('Full history is unavailable');
   });
+
+  it('终态 taskProgress 在 msg 未刷新时立即亮绿 Done + 权威模型 + sub.name + 底行 stats', async () => {
+    const staleMsg: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'msg-task-race',
+      turnId: 1,
+      toolName: 'Agent',
+      toolKind: 'task',
+      title: '【只读调研任务】',
+      status: 'in_progress',
+      createdAt: 1,
+      task: {
+        subagent: {
+          name: 'OS & System Integration Auditor',
+          model: 'deepseek-flash',
+          modelSource: 'inherited',
+          transcriptIds: ['sub-1'],
+        },
+        progress: { line: 'Reading files' },
+      },
+    };
+    await act(async () => {
+      root.render(
+        <SessionIdContext.Provider value="s1">
+          <ToolStandalone msg={staleMsg} />
+        </SessionIdContext.Provider>,
+      );
+    });
+    expect(host.querySelector('.engine-orbit-ring')).toBeTruthy();
+    expect(host.textContent).toContain('≈ deepseek-flash');
+    expect(host.querySelector('[data-subagent-footer="settled"]')).toBeNull();
+
+    // 仅由 WS 推来终态 taskProgress（msg prop 仍停在 in_progress，模拟 1.5s invalidate 尚未回包）
+    await act(async () => {
+      useRemoteStore.getState().handleEvent('session.taskProgress', {
+        sessionId: 's1',
+        messageId: 'msg-task-race',
+        status: 'completed',
+        durationMs: 438_000,
+        line: '',
+        subagent: {
+          name: 'OS & System Integration Auditor',
+          model: 'deepseek-flash',
+          modelSource: 'engine',
+          stats: { totalTokens: 13_420_000, totalDurationMs: 438_000, totalToolUseCount: 80 },
+        },
+      });
+    });
+
+    expect(host.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(host.querySelector('span[aria-hidden].rounded-full')?.className).toContain('bg-ok/10');
+    expect(host.querySelector('[data-badge="subagent-terminal"]')?.textContent).toContain('Done');
+    expect(host.querySelector('[data-badge="subagent-name"]')?.textContent).toBe('OS & System Integration Auditor');
+    expect(host.textContent).not.toContain('≈ deepseek-flash');
+    expect(host.textContent).toContain('deepseek-flash');
+    const footer = host.querySelector('[data-subagent-footer="settled"]');
+    expect(footer).toBeTruthy();
+    expect(footer!.textContent).toContain('⚡ 13.42M tok');
+    expect(footer!.textContent).toContain('⏱️ 7m 18s');
+    expect(footer!.textContent).toContain('🔧 80 tools');
+  });
 });

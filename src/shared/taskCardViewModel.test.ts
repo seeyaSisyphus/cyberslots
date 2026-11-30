@@ -309,4 +309,45 @@ describe('taskCardViewModel', () => {
     expect(legacyBatch.expandedStats).toBeUndefined();
     expect(legacyBatch.statsPresent).toBe(false);
   });
+
+  it('derives terminalBadge honestly across active, done, failed, canceled, fallback, and non-terminal states', () => {
+    const base = {
+      open: false,
+      wait: false,
+      eventsCount: 0,
+      tailLength: 0,
+      transcript: [],
+    } as const;
+
+    expect(deriveTaskCardViewModel({ ...base, active: true, status: 'in_progress' }).terminalBadge).toBe('none');
+    expect(deriveTaskCardViewModel({ ...base, active: true, status: 'completed' }).terminalBadge).toBe('none');
+    expect(deriveTaskCardViewModel({ ...base, active: false, status: 'completed' }).terminalBadge).toBe('done');
+    expect(
+      deriveTaskCardViewModel({ ...base, active: false, status: 'completed', background: true }).terminalBadge,
+    ).toBe('done');
+    expect(
+      deriveTaskCardViewModel({ ...base, active: false, wait: true, status: 'completed' }).terminalBadge,
+    ).toBe('done');
+    expect(deriveTaskCardViewModel({ ...base, active: false, status: 'failed' }).terminalBadge).toBe('failed');
+    expect(
+      deriveTaskCardViewModel({ ...base, active: false, status: 'failed', receipt: true }).terminalBadge,
+    ).toBe('failed');
+    expect(deriveTaskCardViewModel({ ...base, active: false, status: 'canceled' }).terminalBadge).toBe('canceled');
+
+    // Honesty boundaries: never show green done badge on unknown/detached/receipt/proposed/missing status
+    expect(
+      deriveTaskCardViewModel({ ...base, active: false, status: 'in_progress', bgFallbackSettled: true }).terminalBadge,
+    ).toBe('unknown');
+    expect(
+      deriveTaskCardViewModel({ ...base, active: false, status: 'completed', bgFallbackSettled: true }).terminalBadge,
+    ).toBe('unknown');
+    expect(
+      deriveTaskCardViewModel({ ...base, active: false, status: 'completed', receipt: true }).terminalBadge,
+    ).toBe('none');
+    expect(
+      deriveTaskCardViewModel({ ...base, active: false, status: 'completed', bgTracking: 'detached' }).terminalBadge,
+    ).toBe('none');
+    expect(deriveTaskCardViewModel({ ...base, active: false, status: 'proposed' }).terminalBadge).toBe('none');
+    expect(deriveTaskCardViewModel({ ...base, active: false }).terminalBadge).toBe('none');
+  });
 });

@@ -368,4 +368,112 @@ describe('remoteStore taskProgress 叠加层', () => {
       newText: 'b',
     });
   });
+
+  it('终态 taskProgress 在 refetch 到达前立即补齐 durationMs / stats / 权威模型与 name，且旧 overlay 不降级已终态消息', () => {
+    useRemoteStore.setState({ taskProgressByKey: {} });
+    const handle = useRemoteStore.getState().handleEvent;
+
+    handle('session.taskProgress', {
+      sessionId: 's1',
+      messageId: 'm-term',
+      status: 'completed',
+      durationMs: 438_000,
+      bgFallbackSettled: false,
+      subagent: {
+        name: 'OS Auditor',
+        model: 'deepseek-flash',
+        modelSource: 'engine',
+        stats: { totalTokens: 13_420_000, totalDurationMs: 438_000, totalToolUseCount: 80 },
+      },
+    });
+    const overlay = useRemoteStore.getState().taskProgressByKey[taskProgressKey('s1', 'm-term')];
+
+    // 消息快照仍滞留在 in_progress + inherited 模型时，overlay 终态与 stats 必须立即生效
+    const effDuringWindow = resolveEffectiveTaskState({
+      msgStatus: 'in_progress',
+      msgDurationMs: undefined,
+      msgBgFallbackSettled: true,
+      taskView: {
+        bgFallbackSettled: true,
+        subagent: { name: 'OS Auditor', model: 'deepseek-flash', modelSource: 'inherited', ids: ['sub-1'] },
+      },
+      bodyProgress: undefined,
+      overlay,
+    });
+    expect(effDuringWindow.status).toBe('completed');
+    expect(effDuringWindow.active).toBe(false);
+    expect(effDuringWindow.bgFallbackSettled).toBe(false);
+    expect(effDuringWindow.durationMs).toBe(438_000);
+    expect(effDuringWindow.subagent?.modelSource).toBe('engine');
+    expect(effDuringWindow.subagent?.stats).toEqual({
+      totalTokens: 13_420_000,
+      totalDurationMs: 438_000,
+      totalToolUseCount: 80,
+    });
+
+    // 若消息已由 refetch 推进到 completed + engine 模型，旧的 in_progress overlay 绝不回退或降级它
+    const effMsgAhead = resolveEffectiveTaskState({
+      msgStatus: 'completed',
+      msgDurationMs: 12_000,
+      taskView: {
+        subagent: {
+          name: 'OS Auditor',
+          model: 'deepseek-flash',
+          modelSource: 'engine',
+          stats: { totalTokens: 500 },
+        },
+      },
+      bodyProgress: undefined,
+      overlay: {
+        sessionId: 's1',
+        messageId: 'm-term',
+        status: 'in_progress',
+        subagent: { model: 'deepseek-flash', modelSource: 'inherited' },
+        updatedAt: 1,
+      },
+    });
+    expect(effMsgAhead.status).toBe('completed');
+    expect(effMsgAhead.durationMs).toBe(12_000);
+    expect(effMsgAhead.subagent?.modelSource).toBe('engine');
+    expect(effMsgAhead.subagent?.stats).toEqual({ totalTokens: 500 });
+
+    // wave 2 领先：先清空 wave 1 的旧 stats/durationMs，并在 wave 2 终态时采纳 wave 2 新值
+    const wave2Running = resolveEffectiveTaskState({
+      msgStatus: 'completed',
+      msgDurationMs: 9_000,
+      taskView: {
+        subagent: { name: 'OS Auditor', model: 'm1', stats: { totalTokens: 100 } },
+      },
+      bodyProgress: undefined,
+      overlay: {
+        sessionId: 's1',
+        messageId: 'm-wave2',
+        status: 'in_progress',
+        wave: 2,
+        updatedAt: 2,
+      },
+    });
+    expect(wave2Running.durationMs).toBeUndefined();
+    expect(wave2Running.subagent?.stats).toBeUndefined();
+
+    const wave2Done = resolveEffectiveTaskState({
+      msgStatus: 'completed',
+      msgDurationMs: 9_000,
+      taskView: {
+        subagent: { name: 'OS Auditor', model: 'm1', stats: { totalTokens: 100 } },
+      },
+      bodyProgress: undefined,
+      overlay: {
+        sessionId: 's1',
+        messageId: 'm-wave2',
+        status: 'completed',
+        wave: 2,
+        durationMs: 15_000,
+        subagent: { stats: { totalTokens: 350 } },
+        updatedAt: 3,
+      },
+    });
+    expect(wave2Done.durationMs).toBe(15_000);
+    expect(wave2Done.subagent?.stats).toEqual({ totalTokens: 350 });
+  });
 });

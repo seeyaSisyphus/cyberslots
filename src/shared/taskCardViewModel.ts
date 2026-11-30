@@ -13,9 +13,11 @@
 import { shouldRenderSubagentResult, type TranscriptEntryLike } from './subagentTranscript';
 import { subagentRoleBadge } from './subagentPresets';
 import { taskExecBadge, type TaskExecBadgeKind } from './taskExecBadge';
+import type { ToolCallStatus } from './types';
 
 export type TaskResultSource = 'output' | 'preview' | 'merge';
 export type TaskTracking = 'live' | 'detached';
+export type TaskCardTerminalBadge = 'done' | 'failed' | 'canceled' | 'unknown' | 'none';
 
 export interface TaskCardSettledStats {
   readonly totalTokens?: number;
@@ -92,6 +94,7 @@ export interface TaskCardSubagentInput {
 
 export interface DeriveTaskCardViewModelInput {
   readonly title?: string;
+  readonly status?: ToolCallStatus | string;
   readonly active: boolean;
   readonly open: boolean;
   readonly wait: boolean;
@@ -131,6 +134,7 @@ export interface TaskCardViewModel {
   readonly briefOnly: boolean;
   readonly showResult: boolean;
   readonly resultLabelKey: TaskResultLabelKey;
+  readonly terminalBadge: TaskCardTerminalBadge;
   readonly execBadge: TaskExecBadgeKind;
   readonly modelBadge: string | undefined;
   readonly inferredSource: 'inherited' | 'configured' | undefined;
@@ -147,10 +151,28 @@ export interface TaskCardViewModel {
   readonly hasZoom: boolean;
 }
 
+function resolveTerminalBadge(input: {
+  active: boolean;
+  status?: ToolCallStatus | string;
+  receipt?: boolean;
+  bgTracking?: TaskTracking;
+  bgFallbackSettled?: boolean;
+}): TaskCardTerminalBadge {
+  if (input.bgFallbackSettled) return 'unknown';
+  if (input.active) return 'none';
+  if (input.status === 'failed') return 'failed';
+  if (input.status === 'canceled') return 'canceled';
+  if (input.status === 'completed' && !input.receipt && input.bgTracking !== 'detached') {
+    return 'done';
+  }
+  return 'none';
+}
+
 /** 统一推导子代理 TaskCard 的视觉与详情门控状态，双端直接消费返回值。 */
 export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): TaskCardViewModel {
   const {
     title,
+    status,
     active,
     open,
     wait,
@@ -200,6 +222,14 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
       : subagent?.resultSource === 'preview'
         ? 'subagentResultPreview'
         : 'subagentResult';
+
+  const terminalBadge = resolveTerminalBadge({
+    active,
+    status,
+    receipt,
+    bgTracking,
+    bgFallbackSettled,
+  });
 
   const execBadge = taskExecBadge(
     { background, tracking: bgTracking, wait },
@@ -261,6 +291,7 @@ export function deriveTaskCardViewModel(input: DeriveTaskCardViewModelInput): Ta
     briefOnly,
     showResult,
     resultLabelKey,
+    terminalBadge,
     execBadge,
     modelBadge,
     inferredSource,

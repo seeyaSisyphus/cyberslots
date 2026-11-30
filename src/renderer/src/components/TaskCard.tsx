@@ -8,10 +8,10 @@
  */
 
 import { useState } from 'react';
-import { Bot, ChevronDown, ChevronRight, Hourglass, Maximize2 } from 'lucide-react';
+import { Bot, ChevronDown, ChevronRight, CircleCheck, Hourglass, Maximize2 } from 'lucide-react';
 
-import { deriveTaskCardViewModel } from '@shared/taskCardViewModel';
-import { hasToolCallFallbackSettled, isToolCallActive } from '@shared/toolCallActivity';
+import { deriveTaskCardViewModel, type TaskCardTerminalBadge } from '@shared/taskCardViewModel';
+import { isToolCallActive } from '@shared/toolCallActivity';
 import { TASK_EXEC_BADGE_KEYS } from '@shared/taskExecBadge';
 import type { UnifiedMessage } from '@shared/types';
 import { useT } from '../i18n';
@@ -25,12 +25,26 @@ import { Tip } from './Tip';
 import { Collapsible } from './stream/leaves/Collapsible';
 import { ToolImages } from './stream/leaves/ToolImages';
 
+const AVATAR_SLOT_CLASS: Record<TaskCardTerminalBadge, string> = {
+  done: 'bg-ok/10 text-ok',
+  failed: 'bg-err/10 text-err',
+  canceled: 'bg-bg-hover text-ink-faint',
+  unknown: 'bg-bg-hover text-ink-faint',
+  none: 'bg-bg-hover text-ink-faint',
+};
+
+const TERMINAL_TEXT_CLASS: Record<Exclude<TaskCardTerminalBadge, 'none'>, string> = {
+  done: 'inline-flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-ok',
+  unknown: 'shrink-0 text-[11.5px] text-ink-faint',
+  failed: 'shrink-0 text-[11.5px] font-medium text-err',
+  canceled: 'shrink-0 text-[11.5px] text-ink-faint',
+};
+
 export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
   const c = msg.content;
   const active = isToolCallActive(msg);
-  const fallbackSettled = hasToolCallFallbackSettled(msg);
   const tail = c?.progress?.tail;
   const events = c?.progress?.events ?? [];
   const transcript = c?.progress?.transcript ?? [];
@@ -46,6 +60,7 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
     briefOnly,
     showResult,
     resultLabelKey,
+    terminalBadge,
     execBadge,
     modelBadge,
     inferredSource,
@@ -60,6 +75,7 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
     hasZoom,
   } = deriveTaskCardViewModel({
     title: msg.title,
+    status: msg.status,
     active,
     open,
     wait,
@@ -91,16 +107,14 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
           className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
             active
               ? 'ring-1 ring-accent/35 bg-accent/10'
-              : msg.status === 'failed'
-                ? 'bg-err/10 text-err'
-                : 'bg-bg-hover text-ink-faint'
+              : AVATAR_SLOT_CLASS[terminalBadge]
           }`}
           aria-hidden
         >
           {wait ? (
-            <Hourglass size={12} className={active ? 'hourglass-flip text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'} />
+            <Hourglass size={12} className={active ? 'hourglass-flip text-accent' : undefined} />
           ) : (
-            <Bot size={12} className={active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'} />
+            <Bot size={12} className={active ? 'text-accent' : undefined} />
           )}
           {active && !wait && <AgentOrbitRing />}
         </span>
@@ -155,13 +169,22 @@ export function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
             {c.retry.delayMs != null ? ` · ${Math.max(1, Math.round(c.retry.delayMs / 1000))}s` : ''}
           </span>
         )}
-        {fallbackSettled ? (
-          <span className="shrink-0 text-[11.5px] text-ink-faint">{t('subagentMemberUnknown')}</span>
-        ) : msg.status === 'failed' ? (
-          <span className="shrink-0 text-[11.5px] font-medium text-err">Failed</span>
-        ) : msg.status === 'canceled' ? (
-          <span className="shrink-0 text-[11.5px] text-ink-faint">Canceled</span>
-        ) : null}
+        {terminalBadge !== 'none' && (
+          <span
+            data-badge="subagent-terminal"
+            data-badge-kind={terminalBadge}
+            className={TERMINAL_TEXT_CLASS[terminalBadge]}
+          >
+            {terminalBadge === 'done' && <CircleCheck size={12} className="shrink-0" />}
+            {terminalBadge === 'done'
+              ? t('workflowDone')
+              : terminalBadge === 'unknown'
+                ? t('subagentMemberUnknown')
+                : terminalBadge === 'failed'
+                  ? 'Failed'
+                  : 'Canceled'}
+          </span>
+        )}
         {hasDetail &&
           (open ? (
             <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
