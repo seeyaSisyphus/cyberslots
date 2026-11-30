@@ -16,8 +16,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { TopRails } from './Composer';
-import { RAIL_RIGHT_SLOT_PX, RAIL_TRAIL_SLOT_PX } from './railLayout';
-import { spacePx, widthPx } from '../test-utils/spacing';
+import { RAIL_RIGHT_SLOT_PX } from './railLayout';
+import { spacePx } from '../test-utils/spacing';
 
 const SID = 's-desktop-queue-align';
 
@@ -104,32 +104,35 @@ afterEach(async () => {
   for (const c of containers.splice(0)) c.remove();
 });
 
-describe('桌面 QueuePanel 右侧与其它行条同一条 R-32 竖线', () => {
-  it('折叠箭头进 16px 尾标槽（右缘 32），队列行同样 pr-8', async () => {
+describe('桌面 QueuePanel 左右 12px 对称与行条同轴', () => {
+  it('折叠箭头紧跟标题后，主行与队列项行统一 pl-3 pr-3（12px 对称），行内动作直接贴 R-12', async () => {
     const host = await mount();
 
     const header = host.querySelector('[data-rail-header]') as HTMLElement;
     expect(header, '队列主行经行壳渲染').toBeTruthy();
-    // 右缘 = 隐藏槽 32px（本行条不可隐藏，但槽位仍保留）
+    // 右缘对称 12px（不再为隐藏槽留 32px 空隙）
+    expect(spacePx(header.className, 'pl')).toBe(12);
     expect(spacePx(header.className, 'pr')).toBe(RAIL_RIGHT_SLOT_PX);
+    expect(RAIL_RIGHT_SLOT_PX).toBe(12);
 
-    const trail = header.querySelector('[data-rail-trail]') as HTMLElement;
-    expect(trail, '主行尾标槽存在').toBeTruthy();
-    expect(widthPx(trail.className)).toBe(RAIL_TRAIL_SLOT_PX);
-    expect(trail.querySelector('svg.lucide-chevron-right')).toBeTruthy();
+    expect(header.querySelector('[data-rail-trail]')).toBeNull();
+    const chevron = header.querySelector('button [data-rail-chevron]') as SVGElement;
+    expect(chevron, '方向箭头紧跟标题位于主行按钮内').toBeTruthy();
+    expect(chevron.classList.contains('rotate-90')).toBe(true);
 
-    // 队列项行：同一行壳（pl-3 / pr-8），行首 16px 图标槽
+    // 队列项行：同一对称行壳（pl-3 / pr-3），行首 16px 图标槽
     const queueRow = host.querySelector('.queue-row-in') as HTMLElement;
     expect(queueRow, '队列项行存在').toBeTruthy();
     expect(spacePx(queueRow.className, 'pl')).toBe(12);
     expect(spacePx(queueRow.className, 'pr')).toBe(RAIL_RIGHT_SLOT_PX);
     expect(queueRow.firstElementChild?.getAttribute('data-rail-lead')).not.toBeNull();
 
-    // 行内动作（引导/编辑/删除）仍是 20px 图标槽，贴同一条右缘
+    // 行内动作（引导/编辑/删除）仍是 20px 图标槽，贴齐 12px 右缘
     const trashBtn = queueRow.querySelector('button[aria-label="删除"]') as HTMLElement;
     expect(trashBtn).toBeTruthy();
     expect(trashBtn.className).toContain('h-5');
     expect(trashBtn.className).toContain('w-5');
+    expect(queueRow.lastElementChild).toBe(trashBtn);
     const editBtn = queueRow.querySelector('button[aria-label="编辑（回填输入框）"]') as HTMLElement;
     expect(editBtn.className).toContain('h-5');
     const steerBtn = queueRow.querySelector('button[aria-label^="引导"]') as HTMLElement;

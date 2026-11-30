@@ -2,6 +2,8 @@
 
 > 对应源码：`src/renderer/src/components/railLayout.ts`、`railRow.tsx`（新增）、`PlanWidget.tsx`、`ChangesBar.tsx`、`BackgroundRail.tsx`、`ShadowGitRail.tsx`、`TowerRail.tsx`、`WorkflowRail.tsx`、`ContextOverflowRail.tsx`、`CronRail.tsx`、`WorktreeMergeBar.tsx`、`Composer.tsx`（QueuePanel / GoalBar）、`race/RaceStatusPill.tsx`、`src/renderer/src/test-utils/railAlignment.ts`、`test/conformance/rails.conformance.test.ts`、`mobile/src/components/RailRow.tsx`、`mobile/src/components/BackgroundRailPill.tsx`、`mobile/src/components/RaceStatusPill.tsx`
 
+> **⚠ 现行几何（2026-12-01 起，契约 441 / 542 已改写）见 §六**：左右 12px 对称贴边、方向箭头紧跟标题/角标内联、隐藏钮常态零宽悬停滑出、交互按钮零位移。本文 §一–§五 与 §5.1 / §5.2 保留 2026-11-11「五槽网格 / `pr-8` 隐藏槽 / 16px 尾标槽」的历史决策与审核过程，仅作演进记录。
+
 ---
 
 ### 一、用户诉求与设计根因分析
@@ -96,3 +98,31 @@
 - **移动端全量**：`npx vitest run mobile/src` → **2094 例全绿**。
 - **类型与门禁**：`tsc` web / mobile / test 三配置零错误；`agents-md check`（契约 518 条）、`ui-guard`（含 U9 EyeOff 唯一）、`check-reuse`、`hooks-guard`、`airspace-guard`、`notes-guard`、`contract-verify`（契约 441 / 542 均已强绑定）全 OK。按契约 417 **未跑全量**。
 - **待用户实测**：同时展开「待办 / 后台任务 / 文件变更」三条行条，看三处折叠箭头是否同一条竖线、后台任务主行与子代理行的「事件数 / 耗时」是否上下对齐、Goal 行条与赛马行条右缘是否与变更条齐平。
+
+---
+
+### 六、2026-12-01 改版：设计 1（现行几何，§二 五槽网格已被本节替代）
+
+**用户诉求**：附桌面行条截图问「**桌面端 rail，为何给隐藏按钮留空间，右侧都是空白一块。不好看，怎么设计？**」。先后否掉「悬停时在指标左侧淡入」「隐藏钮外挂边框外侧」「状态条胶囊化」三案，最终裁定「**设计 1**」：去掉行右端独立箭头按钮，方向箭头紧跟标题，隐藏钮在最右悬停滑出。
+
+**判据：功能设计遗漏（非纯代码 bug）** —— 旧口径把「隐藏按钮常驻 32px 槽」当成不可让的边界（契约 441 的 `pr-8` + `absolute right-1`），并要求不支持隐藏的行条也照样留槽、折叠箭头一律钉在 `R-32`，展开子行继续继承 `pr-8`。于是每条行条右缘都常驻一条肉眼可见的空走廊，隐身 `EyeOff` 悬停才出现 —— 用户看到的就是「右边空白一块」；箭头独占最右端又与隐藏钮抢同一位置，左 12px / 右 32px 严重不对称。
+
+**现行网格（`railLayout.ts`，契约 441 / 542）**：
+
+```
+|--12--|--16--|-8-|<标题/角标 [›/⌄]><--- 弹性摘要/留白 --->|--[actions]--|--③指标列--|--12--|
+  pl-3  ①图标  gap   ②标题首字恒 X=36                                        常态贴 R-12   pr-3
+```
+
+- **左右对称 12px**：`RAIL_HEADER_ROW` / `RAIL_ROW` 统一 `pl-3 pr-3`，`RAIL_HINT` 改 `pl-9 pr-3`；`RAIL_RIGHT_SLOT_PX` 与 `RAIL_METRICS_RIGHT_PX` 收口为 `RAIL_PAD_X_PX`（12）—— 指标、行内动作、展开行末元素全部贴 `R-12`，**不再有不支持隐藏的行条「陪跑留空」**。
+- **方向箭头内联**：`RailChevron`（`data-rail-chevron`，`size=11`，`-ml-1` 收 gap，展开 `rotate-90`）渲染在主行 `<button>` 内、紧跟 `title` / `badge`；`RailTrail`、16px 尾标槽、`data-rail-trail-toggle` 与 `RAIL_TRAIL_SLOT(_PX)` 整体删除。无 `summary` 时用 `-ml-2 min-w-0 flex-1` 占位抵消父级 `gap-2`。
+- **隐藏钮零宽滑出（`RAIL_DISMISS_SLOT`）**：常态 `-ml-2 w-0 opacity-0 pointer-events-none` 净占 **0px**；`group-hover` / `focus-within` 时滑出 `w-5`（20px，`-ml-1` 留 4px 间距）并淡入。槽序按 `actions` 有无分流：
+  - 无 `actions`：`[metrics][dismiss]` —— 滑出在最右缘，仅纯展示数字左让 24px（`+5300 −445` 这类只读文本，不承载点击）；
+  - 有 `actions`：`[dismiss][actions][metrics]` —— 滑出固定插在动作簇**左侧**，`换模型 / 压缩 / 继续` 等交互按钮常态与 hover **零位移**，不会在鼠标奔向按钮时躲开导致误点。
+- **尺寸原语**：`RailDismissButton` 新增 `sizeClassName`（默认 `h-6 w-6` 不变，桌面行内传 `h-5 w-5`），图标仍恒为 `EyeOff`（契约 441 / ui-guard U9）。
+
+**同步改动**：`ChangesBar` / `PlanWidget` / `BackgroundRail` / `CronRail` / `RaceStatusPill` 移除 `<RailTrail />`；`WorkflowRail` / `GoalBar` / `ChangesBar` 的几何注释与 `src/renderer/src/test-utils/railAlignment.ts` 的登记说明同步为 `R-12` 口径；契约 441 / 542 改写（标题与正文去掉「五槽 / R-32 / R-56 / `pr-8`」旧口径），竞速域契约 80 的 `py-1.5 pr-8` + `absolute right-1` 表述同步收口。
+
+**回归锚点**：`src/renderer/src/components/RailAlignment.test.tsx`（左右对称 12、标题内联箭头、`trail="none"`、actions 与主行平级、纯动作贴 `R-12`、`dismiss` 常态 0px + hover 滑出 20px、有 actions 时滑出在其左侧、展开行同轴、真实行条贯通）、`test/conformance/rails.conformance.test.ts`（几何字面量禁令仍锁 `pl-3 pr-8`）、`BackgroundRail.test.tsx`、`Composer.queueAlign.test.tsx`、`ChangesBar.chips.test.tsx`、`RaceStatusPill.render.test.tsx`、`src/shared-ui/components/RailDismissButton.test.tsx`。
+
+**验证**：定向 `npx vitest run` **16 文件 / 148 例全绿**；末笔 `npm run typecheck` 四段 exit 0（含全链静态门禁）、`npm run lint` 无新增。按契约 417 **未跑全量**。**待用户实测**：① 行条最右元素齐贴右缘 12px、与左侧对称、无空块；② 悬停隐藏钮滑出位置符合上述两条分流规则且交互按钮不位移；③ `Tab` 聚焦隐藏钮可见可点。

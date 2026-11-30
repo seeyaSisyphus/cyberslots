@@ -169,8 +169,8 @@ export function WorkflowRail({ sessionId }: { sessionId: string }): JSX.Element 
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      {/* 隐藏槽恒定占位（契约 441）：进行中的工作流不可关（`dismissible === false`），
-          但 32px 槽位仍必须留着，否则整条行条的右缘比同类行条向外凸出 20px。 */}
+      {/* 左右对称 12px 内边距：进行中的工作流不可关（`dismissible === false`），
+          常态零空白占位，可隐藏态悬停时滑出隐藏钮。 */}
       <RailHeaderRow
         icon={<Infinity size={13} strokeWidth={2.2} className={TONE_ICON_CLASS[railTone]} />}
         iconClassName="relative"

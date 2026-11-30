@@ -260,7 +260,7 @@ describe('EditCard 与变更卡水平对齐契约', () => {
     }
   });
 
-  it('ChangesBar 保持 pr-8 槽位守卫，保证与 PlanWidget 等 TopRails 各类行条右侧文字边缘与关闭按钮绝对对齐贯通', async () => {
+  it('ChangesBar 保持 pl-3 pr-3 左右对称内边距，隐藏按钮由悬停滑出槽承载且常态零留白', async () => {
     const sessionId = 'test-session-changesbar-align';
     (window as unknown as { cyberslots: unknown }).cyberslots = {
       sessionChangesList: vi.fn(async () => []),
@@ -276,16 +276,21 @@ describe('EditCard 与变更卡水平对齐契约', () => {
       root.render(<ChangesBar sessionId={sessionId} entries={entries} dismissKey={'src/a.ts:4:1:1'} />);
     });
 
-    // 表头容器保持 pr-8，为绝对定位 X 预留槽位，与 PlanWidget 等各 rail 右侧文字边缘绝对贯通
+    // 表头容器左右对称 12px，无 pr-8 常驻空白槽
     const headerDiv = host.querySelector('.relative.flex.items-center');
     expect(headerDiv).not.toBeNull();
-    expect(headerDiv?.className).toContain('pr-8');
+    expect(headerDiv?.className).toContain('pl-3');
+    expect(headerDiv?.className).toContain('pr-3');
+    expect(headerDiv?.className).not.toContain('pr-8');
 
-    // 关闭按钮锚定在 absolute right-1，与 PlanWidget 关闭按钮同轴重合
-    const dismissBtn = host.querySelector('button[aria-label]');
+    // 隐藏按钮位于悬停滑出槽，常态 w-0 不占宽度，hover 滑出至 w-5
+    const dismissSlot = host.querySelector('[data-rail-dismiss-slot]');
+    expect(dismissSlot).not.toBeNull();
+    expect(dismissSlot?.className).toContain('w-0');
+    expect(dismissSlot?.className).toContain('group-hover:w-5');
+    const dismissBtn = host.querySelector('[data-rail-dismiss]');
     expect(dismissBtn).not.toBeNull();
-    expect(dismissBtn?.className).toContain('absolute');
-    expect(dismissBtn?.className).toContain('right-1');
+    expect(dismissBtn?.className).not.toContain('absolute');
 
     await act(async () => root.unmount());
     host.remove();

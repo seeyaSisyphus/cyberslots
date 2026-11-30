@@ -25,7 +25,6 @@ import {
   RailMetrics,
   RailRow,
   RailSubgroupToggle,
-  RailTrail,
 } from './railRow';
 import { Tip } from './Tip';
 
@@ -144,7 +143,6 @@ export default function ChangesBar({
                 </span>
               </Tip>
             </span>
-            <RailTrail />
           </>
         ) : (
           <>
@@ -163,7 +161,6 @@ export default function ChangesBar({
             <RailMetrics>
               <DiffStat adds={e.adds} dels={e.dels} ch={statCh} />
             </RailMetrics>
-            <RailTrail />
           </>
         )}
       </RailRow>
@@ -172,8 +169,8 @@ export default function ChangesBar({
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      {/* 行条网格唯一真源：<RailHeaderRow> 恒定 32px 隐藏槽，尾标槽（箭头）恒在右缘
-          R-32、指标列右缘恒 R-56 —— 与全部同类行条逐像素贯通（契约 256 / 441 / 542）。 */}
+      {/* 行条网格唯一真源：<RailHeaderRow> 左右对称 12px，标题内联箭头 + 悬停滑出隐藏钮，
+          统计列常态与展开文件行同落 R-12。 */}
       <RailHeaderRow
         icon={<FileDiff size={13} strokeWidth={2} />}
         iconTone={summary.allCommitted ? 'text-ok' : 'text-ink-soft'}

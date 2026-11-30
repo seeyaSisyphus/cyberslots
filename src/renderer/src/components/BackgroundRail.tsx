@@ -42,7 +42,6 @@ import {
   RailLeadIcon,
   RailMetrics,
   RailRow,
-  RailTrail,
 } from './railRow';
 
 const NO_MESSAGES: UnifiedMessage[] = [];
@@ -394,7 +393,6 @@ export function BackgroundRail({
                       {task.eventCount != null && <span>{t('bgRailEvents', { n: task.eventCount })}</span>}
                       {elapsedOf(task, at) != null && <span>{fmtDurationShort(elapsedOf(task, at)!)}</span>}
                     </RailMetrics>
-                    <RailTrail />
                   </RailRow>
                 </div>
                 {!messageId && detailOpen && hasDetail && (

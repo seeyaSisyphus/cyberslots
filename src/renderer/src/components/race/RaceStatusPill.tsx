@@ -37,7 +37,7 @@ import { BrandSpinner } from '../brand';
 import { CollapsibleGroup } from '../CollapsibleGroup';
 import { EngineIcon } from '../EngineIcon';
 import { RaceHorse } from '../RaceHorse';
-import { RailHeaderRow, RailLeadIcon, RailRow, RailTrail } from '../railRow';
+import { RailHeaderRow, RailLeadIcon, RailRow } from '../railRow';
 import { Tip } from '../Tip';
 import { fmtElapsed } from '@shared/format';
 import ArtifactZoom from './ArtifactZoom';
@@ -459,8 +459,8 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      {/* 五槽网格统一（契约 542）：左起始 **唯一** 16px 类别图标槽（赛场马 + 状态字形相邻），
-          尾标槽在最右缘放动作 + 折叠箭头 —— 与待办/变更/后台任务/塔逐像素贯通。 */}
+      {/* 统一网格（设计 1）：左起始 **唯一** 16px 类别图标槽（赛场马 + 状态字形相邻），
+          方向箭头紧跟标题/状态字形，动作与耗时贴右缘 R-12。 */}
       <RailHeaderRow
         icon={<RaceHorse size={13} />}
         iconTone="text-accent"
@@ -596,7 +596,6 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                     <MessageSquarePlus size={11} />
                     <span>{t('raceQuoteToChat')}</span>
                   </button>
-                  <RailTrail />
                 </RailRow>
               ))}
               <RailRow
@@ -609,7 +608,6 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                 </RailLeadIcon>
                 <span className="text-[12px] font-medium">{t('raceStatusActionOpen')}</span>
                 <span className="min-w-0 flex-1" />
-                <RailTrail />
               </RailRow>
             </div>
           ) : (
@@ -663,7 +661,6 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                         {m.activity}
                       </span>
                     )}
-                    {!isSkipped && <RailTrail />}
                   </RailRow>
                 );
               })}

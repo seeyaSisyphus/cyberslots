@@ -255,7 +255,7 @@ describe('变更面板中性标注 chip', () => {
       const first = rows[0]!;
       // 行壳由 <RailRow> 统一承担（不在行容器上换行；可换行的只有正文区）。
       expect(first.className).toContain('pl-3');
-      expect(first.className).toContain('pr-8');
+      expect(first.className).toContain('pr-3');
       expect((first.children[1] as HTMLElement).className).toContain('flex-wrap');
       expect(first.textContent).toContain('外部已改');
       const text = first.textContent ?? '';

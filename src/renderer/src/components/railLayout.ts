@@ -1,42 +1,30 @@
 /**
- * 桌面输入框上方行条（TopRails）横向几何单一真源（契约 256 / 441 / 80 / 542）。
+ * 桌面输入框上方行条（TopRails）横向几何单一真源（设计 1 · 对称贴右 + 标题内联箭头 + 悬停滑出隐藏钮）。
  *
- * ## 唯一网格：五槽同轴（header 与展开行、行条与行条之间全部对齐）
+ * ## 唯一网格（header 与展开行、行条与行条之间左右对称贴齐 12px）
  *
  * ```
- * |--12--|--16--|-8-|<------- 弹性主内容 ------->|--指标列--|-8-|--16--|--32--|
- *   pl-3  ①图标  gap   ②标题首字（恒定 X=36）      ③指标     gap  ④尾标   ⑤隐藏槽
+ * |--12--|--16--|-8-|<标题/角标 [›/⌄]><--- 弹性摘要/留白 --->|--[actions]--|--③指标列--|--12--|
+ *   pl-3  ①图标  gap   ②标题首字（恒定 X=36）                                  常态贴 R-12   pr-3
  * ```
  *
  * · ① 行首图标槽恒 16px（`RAIL_LEAD_SLOT`）：主行放类别图标，展开行放状态/类别图标，
  *   没有图标的展开行用 `RailLeadSpacer` 占位 —— **所有行正文恒起于 36px**；
- * · ② 标题首字 36px = `12 + 16 + 8`（`RAIL_TITLE_INSET_PX`）；
- * · ③ 指标列（耗时 / 事件数 / 增删 / 进度）右缘恒 `R-56` = `32 + 16 + 8`
- *   （`RAIL_METRICS_RIGHT_PX`）—— 因为主行与展开行**都**带 16px 尾标槽；
- * · ④ 尾标槽恒 16px（`RAIL_TRAIL_SLOT`）：可折叠行条放 `ChevronRight`（展开转 90°），
- *   展开行放空占位（`RailTrail` 无子节点）—— 保证③在两种行上同一条垂线；
- * · ⑤ 隐藏槽恒 32px（`RAIL_RIGHT_SLOT_PX` = `pr-8`）：**不支持隐藏的行条也必须留**
- *   （否则右缘比同类行条向外凸出 20px），`RailDismissButton` 绝对定位在 `right-1`。
- *
- * ## 为什么要有它（历史事故）
- *
- * 2026-11-02 用户截图：ChangesBar 展开清单左缘比标题左探 20px。
- * 2026-11-08 用户截图：待办/变更的箭头在行首、后台任务/塔的箭头在行尾、等待发送
- * 又在行尾 —— 同一容器里「左起第一列」有 4 种缩进（32 / 36 / 52 / 58），右缘有
- * 2 套边距（12 / 32），叠在一起逐行锯齿。
- *
- * 根因不是「少写一个 pl-5」，而是**对齐被当成元素属性来守**：行条各自手写壳，
- * 靠散文契约与类名断言维持，谁都能在不动别人的情况下把轴线挪走。故本文件只留
- * **数值 + 完整类名字面量**，DOM 结构由 `./railRow.tsx` 的插槽原语唯一实现，
- * 业务行条不再手写 `pl-3 pr-8` / `ChevronRight` / `h-4 w-4` 这类几何。
+ * · ② 标题首字 36px = `12 + 16 + 8`（`RAIL_TITLE_INSET_PX`）；可点击/可展开行条的微弱方向
+ *   箭头（`›` / `⌄`）紧跟标题/角标右侧，整行本身就是点击开关，右端不再另占独立箭头列；
+ * · ③ 右侧内容（指标列 / 队列操作 / 行内动作）常态全部贴齐 `R-12`（`pr-3`，与 `pl-3` 完全对称），
+ *   彻底取消「隐身却占流式边距」的 `pr-8` 32px 空走廊；
+ * · ④ 隐藏钮滑出槽（`RAIL_DISMISS_SLOT`）：常态 `-ml-2 w-0`（净占 0px）；悬停 / 键盘聚焦时平滑
+ *   滑出至 `20px`（`4px` 间距）：纯指标行滑出在最右（仅纯展示数字左让 24px），带 `actions` 的
+ *   行滑出在动作簇左侧（动作按钮 0px 位移，绝不躲鼠标）。
  *
  * ## 约定
  *
  * 导出值必须是完整 Tailwind 类名字面量（JIT 静态扫描）；调用点只拼接追加类，
- * 不得再手写 `pl-3 pr-8` / `pl-5` / `pl-[34px]` 等同一串字面量。
+ * 不得再手写 `pl-3 pr-3` / `pl-3 pr-8` / `pl-9 pr-3` / `pl-5` / `pl-[34px]` 等字面量。
  */
 
-/** 行条左右内边距（`pl-3` 的左 12px）。 */
+/** 行条左右对称内边距（`pl-3` / `pr-3` 的 12px）。 */
 export const RAIL_PAD_X_PX = 12;
 
 /** 行首图标槽宽度（①，16px）。 */
@@ -48,17 +36,17 @@ export const RAIL_LEAD_GAP_PX = 8;
 /** 标题首字内距（② = 12 + 16 + 8）。 */
 export const RAIL_TITLE_INSET_PX = RAIL_PAD_X_PX + RAIL_LEAD_ICON_PX + RAIL_LEAD_GAP_PX;
 
-/** 尾标槽宽度（④，16px；主行放箭头、展开行放空占位）。 */
-export const RAIL_TRAIL_SLOT_PX = 16;
+/** 右侧常态内边距（12px，与左侧 pl-3 完全对称）。 */
+export const RAIL_RIGHT_SLOT_PX = RAIL_PAD_X_PX;
 
-/** 右侧隐藏/关闭按钮槽位（⑤ = `pr-8`，契约 441）。 */
-export const RAIL_RIGHT_SLOT_PX = 32;
+/** 指标列（③）常态右缘内距 = 12px（无右端箭头占位与 32px 死槽）。 */
+export const RAIL_METRICS_RIGHT_PX = RAIL_PAD_X_PX;
 
-/** 指标列（③）右缘内距 = ⑤ + ④ + 槽后间距。 */
-export const RAIL_METRICS_RIGHT_PX = RAIL_RIGHT_SLOT_PX + RAIL_TRAIL_SLOT_PX + RAIL_LEAD_GAP_PX;
+/** 隐藏按钮滑出槽宽度（w-5 = 20px）与间距（4px，hover 时右缘净让位 24px）。 */
+export const RAIL_DISMISS_SLOT_PX = 20;
 
-/** 行条主行：左 12px、右 32px 隐藏槽、槽间 8px（尾标/指标由 `railRow.tsx` 接管）。 */
-export const RAIL_HEADER_ROW = 'relative flex items-center gap-2 py-1.5 pl-3 pr-8';
+/** 行条主行：左右对称 12px、槽间 8px。 */
+export const RAIL_HEADER_ROW = 'relative flex items-center gap-2 py-1.5 pl-3 pr-3';
 
 /** 主行可点区：不携带左右内边距（由 `RAIL_HEADER_ROW` 统一承担）。 */
 export const RAIL_HEADER_BTN = 'flex min-w-0 flex-1 items-center gap-2 text-left text-[12px]';
@@ -66,21 +54,18 @@ export const RAIL_HEADER_BTN = 'flex min-w-0 flex-1 items-center gap-2 text-left
 /** ① 行首图标槽（16px 定宽居中）。 */
 export const RAIL_LEAD_SLOT = 'flex h-4 w-4 shrink-0 items-center justify-center';
 
-/** ④ 尾标槽（16px 定宽居中）：折叠箭头，或展开行的空占位。
- *  定宽是「指标列恒落 `R-56`」的充要条件 —— 箭头/占位同宽，主行与展开行才同一条垂线。 */
-export const RAIL_TRAIL_SLOT = 'flex h-4 w-4 shrink-0 items-center justify-center';
-
-/** ④ 尾标动作簇（自适应宽度、右缘仍钉在 `R-32`）：行内动作按钮（Goal 暂停/编辑/删除、
- *  赛马 CTA、上下文超窗的换模型/压缩）。与 `RAIL_TRAIL_SLOT` 互斥使用：
- *  动作簇不占 16px 定宽槽，但因为它恒是 `pr-8` 之前的最后一个元素，右缘与所有行条的
- *  箭头落在同一条 `R-32` 竖线上。 */
+/** 行内动作簇：无 metrics 时右缘直接贴 `R-12`。 */
 export const RAIL_TRAIL_ACTIONS = 'flex shrink-0 items-center gap-1';
 
-/** ③ 指标列（等宽数字；右缘由 ④⑤ 共同钉死在 `R-56`）。 */
+/** ③ 指标列（等宽数字；常态右缘贴 `R-12`，hover 仅纯展示数字左让 24px）。 */
 export const RAIL_METRICS = 'flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums text-ink-faint/80';
 
-/** 展开行壳（与主行同网格：12 + ① + 8 … ③ … ④ + 32）。 */
-export const RAIL_ROW = 'flex w-full items-center gap-2 py-0.5 pl-3 pr-8 text-left transition hover:bg-bg-hover/50';
+/** 隐藏按钮滑出槽：常态 `-ml-2 w-0` 抵消父级 `gap-2` 净占 0px；hover / 聚焦滑出 20px（`4px` 间距）。 */
+export const RAIL_DISMISS_SLOT =
+  'pointer-events-none flex shrink-0 items-center overflow-hidden -ml-2 w-0 opacity-0 transition-[width,margin,opacity] duration-150 ease-out motion-reduce:transition-none group-hover:pointer-events-auto group-hover:-ml-1 group-hover:w-5 group-hover:opacity-100 focus-within:pointer-events-auto focus-within:-ml-1 focus-within:w-5 focus-within:opacity-100';
 
-/** 行条次级说明 / 提示：与标题首字同列（36px），右侧同样让出隐藏槽。 */
-export const RAIL_HINT = 'pl-9 pr-8';
+/** 展开行壳（与主行同网格：左 12 + ① + 8 … 右 12 对称）。 */
+export const RAIL_ROW = 'flex w-full items-center gap-2 py-0.5 pl-3 pr-3 text-left transition hover:bg-bg-hover/50';
+
+/** 行条次级说明 / 提示：与标题首字同列（36px），右侧同样 12px 对称边距。 */
+export const RAIL_HINT = 'pl-9 pr-3';

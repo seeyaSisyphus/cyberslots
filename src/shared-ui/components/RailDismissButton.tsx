@@ -49,11 +49,16 @@ export interface RailDismissButtonProps extends Omit<ButtonHTMLAttributes<HTMLBu
   label: string;
   /** 图标尺寸（默认 12；移动端左滑胶囊用 11）。 */
   iconSize?: number;
+  /** 按钮尺寸类（默认 `h-6 w-6`；桌面行条行内滑出槽用 `h-5 w-5`）。 */
+  sizeClassName?: string;
 }
 
-/** 行条隐藏按钮：24×24 图标槽 + EyeOff，语义固定为「暂时隐藏」。 */
+/** 行条隐藏按钮：默认 24×24 图标槽（可按场景通过 `sizeClassName` 调整）+ EyeOff，语义固定为「暂时隐藏」。 */
 export const RailDismissButton = forwardRef<HTMLButtonElement, RailDismissButtonProps>(
-  function RailDismissButton({ label, iconSize = 12, className = '', type = 'button', ...rest }, ref) {
+  function RailDismissButton(
+    { label, iconSize = 12, sizeClassName = 'h-6 w-6', className = '', type = 'button', ...rest },
+    ref,
+  ) {
     return (
       <button
         {...rest}
@@ -61,7 +66,7 @@ export const RailDismissButton = forwardRef<HTMLButtonElement, RailDismissButton
         type={type}
         aria-label={label}
         data-rail-dismiss=""
-        className={`grid h-6 w-6 shrink-0 place-items-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 ${className}`.trim()}
+        className={`grid ${sizeClassName} shrink-0 place-items-center rounded text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 ${className}`.trim()}
       >
         <RailHideIcon size={iconSize} />
       </button>

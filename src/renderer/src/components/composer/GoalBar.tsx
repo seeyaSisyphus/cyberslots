@@ -111,8 +111,7 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
 
   return (
     <div className="border-b border-line bg-bg-panel/60">
-      {/* 行条网格五槽（契约 542）：Goal 无手动隐藏，但隐藏槽 32px **仍然保留**，
-          使本行右缘与其它行条贯通（旧实现用 px-3，右缘比同类向外凸出 20px）。 */}
+      {/* 对称网格（设计 1）：Goal 无手动隐藏，左右统一 12px 对称内边距，计时器贴齐 R-12。 */}
       <RailHeaderRow
         icon={
           /* 计数 tip 按引擎口径：dsh 只给轮次（不给 token 计量），其余引擎给 tokens/预算。
@@ -142,8 +141,7 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
           </Tip>
         }
         actions={
-          /* 动作簇在指标列**左侧**：Goal 计时器因此恒落 R-56，与后台任务的耗时同一条垂线
-              （上一版把动作放尾标槽，把计时器推到 R-84~R-108，实测与 BackgroundRail 错开 28~52px）。 */
+          /* 动作簇在指标列**左侧**：Goal 计时器恒贴右缘 R-12，与后台任务的耗时同一条垂线 */
           <>
             {!terminalGoal &&
               (paused ? (

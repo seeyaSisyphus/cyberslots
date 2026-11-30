@@ -13,7 +13,7 @@ import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { latestTurnId, planDismissKey, resolveVisiblePlan } from '@shared/planVisibility';
-import { RailHeaderRow, RailLeadIcon, RailRow, RailTrail } from './railRow';
+import { RailHeaderRow, RailLeadIcon, RailRow } from './railRow';
 
 const EMPTY_MESSAGES: UnifiedMessage[] = [];
 
@@ -75,7 +75,6 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
               <span className={`min-w-0 flex-1 ${e.status === 'completed' ? 'text-ink-soft' : e.status === 'in_progress' ? (running ? 'font-medium text-ink' : 'text-ink') : 'text-ink'}`}>
                 {e.content}
               </span>
-              <RailTrail />
             </RailRow>
           ))}
         </ul>

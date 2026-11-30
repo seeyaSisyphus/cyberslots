@@ -160,7 +160,7 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
     expect(flags.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('未完赛态：主行与尾标直达赛马页且无 ↗ 小图标；点成员芯片组原地展开态势，渲染单一 BrandSpinner 与 FinishFlag', async () => {
+  it('未完赛态：整行直达赛马页且无 ↗ 小图标、方向箭头跟在标题后；点成员芯片组原地展开态势，渲染单一 BrandSpinner 与 FinishFlag', async () => {
     const race = makeRace({}, { sessionStatuses: { racerA: 'running', racerB: 'idle', racerC: 'running' } });
     useRaceStore.setState({
       races: { [race.id]: race },
@@ -181,15 +181,13 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
       root.render(<RaceStatusPill sessionId="parent-1" />);
     });
 
-    // 无 20px ↗ 小图标
+    // 无 20px ↗ 小图标，也无右端独立箭头按钮
     expect(container.querySelector('[data-rail-header] .lucide-arrow-up-right')).toBeNull();
+    expect(container.querySelector('[data-rail-trail-toggle]')).toBeNull();
 
-    // 契约 542：折叠箭头统一在**行尾尾标槽**且本身是可点按钮（不再挂行首、也不是死图标）。
+    // 方向箭头紧跟标题/角标，位于主行按钮内
     const button = container.querySelector('button');
-    const trailToggle = container.querySelector('[data-rail-trail-toggle]') as HTMLButtonElement;
-    expect(trailToggle).not.toBeNull();
-    expect(trailToggle.tagName).toBe('BUTTON');
-    expect(trailToggle.querySelector('.lucide-chevron-right')).not.toBeNull();
+    expect(button?.querySelector('[data-rail-chevron]')).not.toBeNull();
     // 行内 CTA / 导航按钮在指标列左侧的动作簇里
     expect(container.querySelector('[data-rail-trail-actions]')).not.toBeNull();
     expect(button?.firstElementChild?.hasAttribute('data-rail-lead')).toBe(true);
@@ -216,15 +214,9 @@ describe('RaceStatusPill · 图标状态与三规划渲染', () => {
     const sparkles = container.querySelectorAll('.brand-sparkle');
     expect(sparkles.length).toBe(3); // BrandSpinner 恒为 3 星芒 = 1 个 spinner
 
-    // 点击主行或尾标按钮直接进入赛马视图
+    // 点击主行直接进入赛马视图
     await act(async () => {
       button?.click();
-    });
-    expect(useRaceStore.getState().activeRaceId).toBe(race.id);
-
-    useRaceStore.setState({ activeRaceId: null });
-    await act(async () => {
-      trailToggle.click();
     });
     expect(useRaceStore.getState().activeRaceId).toBe(race.id);
 

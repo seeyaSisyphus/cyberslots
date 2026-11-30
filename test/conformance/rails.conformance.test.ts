@@ -743,7 +743,9 @@ const COMPONENT_DIR = 'src/renderer/src/components/';
  * 2026-11-11 审核补面：`pl-9 pr-8`（提示列必须走 `<RailHint>`）。
  */
 const SHELL_LITERALS = [
+  'pl-3 pr-3',
   'pl-3 pr-8',
+  'pl-9 pr-3',
   'pl-9 pr-8',
   'items-center gap-2 py-1.5',
   'absolute right-1 top-1/2',
@@ -1222,8 +1224,8 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
     const shell = read(ROW_PRIMITIVES);
     expect(shell).toContain('export function RailHeaderRow');
     expect(shell).toContain('export function RailRow');
-    expect(read(ROW_LAYOUT)).toContain("'relative flex items-center gap-2 py-1.5 pl-3 pr-8'");
-    expect(read(ROW_LAYOUT)).toContain("'pl-9 pr-8'");
+    expect(read(ROW_LAYOUT)).toContain("'relative flex items-center gap-2 py-1.5 pl-3 pr-3'");
+    expect(read(ROW_LAYOUT)).toContain("'pl-9 pr-3'");
   });
 
   it('类别 chip 不得复用 disabled 灰底（rounded-full bg-bg-active）', () => {
@@ -1265,12 +1267,17 @@ describe('rails.conformance · 桌面行条五槽同轴（契约 256 / 441 / 542
     ).toBeGreaterThan(0);
     expect(
       railGeometryLiteralViolations({
+        'src/renderer/src/components/X.tsx': '<div className="relative flex items-center gap-2 py-1.5 pl-3 pr-3" />',
+      }).length,
+    ).toBeGreaterThan(0);
+    expect(
+      railGeometryLiteralViolations({
         'src/renderer/src/components/X.tsx': '<div className="relative flex items-center gap-2 py-1.5 pl-3 pr-8" />',
       }).length,
     ).toBeGreaterThan(0);
     expect(
       railGeometryLiteralViolations({
-        'src/renderer/src/components/X.tsx': "<div className='pl-9 pr-8' />",
+        'src/renderer/src/components/X.tsx': "<div className='pl-9 pr-3' />",
       }).length,
     ).toBeGreaterThan(0);
     expect(

@@ -54,7 +54,7 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     subRows: true,
     dismissible: true,
     trail: 'mixed',
-    note: '后台任务：Activity 类别图标；不可展开时 trail="none"，可展开时 chevron；主行与任务行指标同落 R-56',
+    note: '后台任务：Activity 类别图标；不可展开时 trail="none"，可展开时标题后带方向箭头；主行与任务行指标同落 R-12',
   },
   {
     file: 'WorkflowRail.tsx',
@@ -108,7 +108,7 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     subRows: true,
     dismissible: false,
     trail: 'chevron',
-    note: '定时任务去向：CalendarClock 类别图标；「处理」在 actions，箭头在尾标槽（同为可点按钮）',
+    note: '定时任务去向：CalendarClock 类别图标；「处理」在 actions，标题后带方向箭头',
   },
   {
     file: 'WorktreeMergeBar.tsx',
@@ -126,7 +126,7 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     subRows: true,
     dismissible: true,
     trail: 'chevron',
-    note: '赛马：单 16px 类别槽（状态字形贴标题）；CTA 在 actions、耗时在 metrics、箭头在尾标槽',
+    note: '赛马：单 16px 类别槽（状态字形贴标题 + 内联箭头）；CTA 在 actions、耗时在 metrics 贴 R-12',
   },
   {
     file: 'QueuePanel.tsx',
@@ -144,6 +144,6 @@ export const DESKTOP_RAIL_ALIGNMENT: RailAlignmentSpec[] = [
     subRows: false,
     dismissible: false,
     trail: 'none',
-    note: 'Goal 行条（自 Composer 抽出独立成文件）：动作用 actions、计时器在 metrics 恒落 R-56、尾标留空占位（无折叠语义）',
+    note: 'Goal 行条（自 Composer 抽出独立成文件）：动作用 actions、计时器在 metrics 贴右缘 R-12（无折叠语义）',
   },
 ];

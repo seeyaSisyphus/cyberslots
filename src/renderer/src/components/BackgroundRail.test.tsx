@@ -100,14 +100,15 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     host.remove();
   });
 
-  it('主行与展开行都经行壳原语：隐藏槽 pr-8 + 尾标槽 16px 贯通', async () => {
+  it('主行与展开行都经行壳原语：对称 pr-3（12px）且无右端空尾标槽', async () => {
     await act(async () => {
       root.render(<BackgroundRail sessionId={SID} data={railData} />);
     });
 
     const mainRow = host.querySelector('[data-rail-header]') as HTMLElement;
     expect(mainRow).not.toBeNull();
-    expect(mainRow.className).toContain('pr-8');
+    expect(mainRow.className).toContain('pr-3');
+    expect(mainRow.className).not.toContain('pr-8');
 
     const expandBtn = mainRow.querySelector('button[aria-label="展开后台任务"]') as HTMLButtonElement;
     expect(expandBtn).not.toBeNull();
@@ -115,13 +116,13 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
       expandBtn.click();
     });
 
-    // 展开行也走同一行壳（RailRow）：pr-8 隐藏槽 + 16px 尾标占位
+    // 展开行也走同一行壳（RailRow）：对称 pr-3，不再保留右端 16px 尾标占位
     const subRowBtn = Array.from(host.querySelectorAll('button')).find(
       (b) => b !== expandBtn && b.querySelector('[data-rail-lead]'),
     ) as HTMLElement;
     expect(subRowBtn).toBeTruthy();
-    expect(subRowBtn.className).toContain('pr-8');
-    expect(subRowBtn.querySelector('[data-rail-trail]')).not.toBeNull();
+    expect(subRowBtn.className).toContain('pr-3');
+    expect(subRowBtn.querySelector('[data-rail-trail]')).toBeNull();
   });
 
   it('主行图标与展开行的子代理图标槽均具备 h-4 w-4 居中对齐结构', async () => {
@@ -145,17 +146,24 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     }
   });
 
-  it('隐藏按钮具备绝对定位与悬浮 opacity-0 样式，并配置 Tip 提示', async () => {
+  it('隐藏按钮位于最右滑出槽（常态 w-0 opacity-0，hover 滑出 w-5 opacity-100），并配置 Tip 提示', async () => {
     await act(async () => {
       root.render(<BackgroundRail sessionId={SID} data={railData} />);
     });
 
+    const dismissSlot = host.querySelector('[data-rail-dismiss-slot]') as HTMLElement;
+    expect(dismissSlot).not.toBeNull();
+    expect(dismissSlot.className).toContain('w-0');
+    expect(dismissSlot.className).toContain('-ml-2');
+    expect(dismissSlot.className).toContain('opacity-0');
+    expect(dismissSlot.className).toContain('group-hover:w-5');
+    expect(dismissSlot.className).toContain('group-hover:opacity-100');
+
     const dismissBtn = host.querySelector('button[aria-label="隐藏这条后台任务栏（任务有变化后自动恢复）"]') as HTMLButtonElement;
     expect(dismissBtn).not.toBeNull();
-    expect(dismissBtn.className).toContain('absolute');
-    expect(dismissBtn.className).toContain('right-1');
-    expect(dismissBtn.className).toContain('opacity-0');
-    expect(dismissBtn.className).toContain('group-hover:opacity-100');
+    expect(dismissBtn.className).toContain('h-5');
+    expect(dismissBtn.className).toContain('w-5');
+    expect(dismissBtn.className).not.toContain('absolute');
     // 隐藏动作的图形恒为 EyeOff（共享原语）；X 只属于弹窗关闭，绝不出现在行条隐藏槽。
     expect(dismissBtn.querySelector('[data-rail-hide-icon]')).not.toBeNull();
     expect(dismissBtn.querySelector('.lucide-eye-off')).not.toBeNull();
@@ -170,7 +178,7 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     expect(state.ui[SID]?.backgroundRailDismissed).toBe('sig-test-1');
   });
 
-  it('结构统一（契约 542）：行首是类别图标，折叠箭头恒在尾标槽；同类数据落指标列', async () => {
+  it('结构统一（设计 1）：行首是类别图标，折叠箭头紧跟标题后在主按钮内；同类数据落指标列', async () => {
     await act(async () => {
       root.render(<BackgroundRail sessionId={SID} data={railData} />);
     });
@@ -178,19 +186,18 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     const header = host.querySelector('[data-rail-header]') as HTMLElement;
     const expandBtn = host.querySelector('button[aria-label="展开后台任务"]') as HTMLButtonElement;
 
-    // 行首第一项是 16px 类别图标槽（不再是折叠箭头 —— 箭头已统一到行尾尾标槽）
+    // 行首第一项是 16px 类别图标槽
     const firstChild = expandBtn.firstElementChild as HTMLElement;
     expect(firstChild.hasAttribute('data-rail-lead')).toBe(true);
     expect(firstChild.querySelector('.lucide-activity')).not.toBeNull();
 
-    // 折叠箭头的唯一出口是尾标槽（右缘 R-32，与待办/变更/塔逐像素贯通）
-    const trail = header.querySelector('[data-rail-trail]') as HTMLElement;
-    expect(trail).not.toBeNull();
-    const chevron = trail.querySelector('.lucide-chevron-right') as SVGElement;
+    // 折叠箭头紧跟标题/角标后，位于主行按钮内（右端不再单占尾标列）
+    expect(header.querySelector('[data-rail-trail]')).toBeNull();
+    const chevron = expandBtn.querySelector('[data-rail-chevron]') as SVGElement;
     expect(chevron).not.toBeNull();
     expect(chevron.classList.contains('rotate-90')).toBe(false);
 
-    // 收起态主行：包含当前主任务标题，指标列事件数在耗时之前，整体落 RailMetrics（右缘 R-56）。
+    // 收起态主行：包含当前主任务标题，指标列事件数在耗时之前，整体落 RailMetrics（常态贴 R-12）。
     expect(header.textContent).toContain('npm run build');
     const mainMetrics = header.querySelector('[data-rail-metrics]') as HTMLElement;
     expect(mainMetrics).not.toBeNull();
@@ -210,7 +217,7 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     expect(header.textContent).not.toContain('8 事件');
     expect(header.querySelector('[data-rail-metrics]')).toBeNull();
 
-    // 展开行：类别图标 → 类别 Chip → 标题 → 指标列（4 事件 / 耗时）；尾标为空占位但仍占 16px
+    // 展开行：类别图标 → 类别 Chip → 标题 → 指标列（4 事件 / 耗时）；右缘直接贴 pr-3
     const subBtn = Array.from(host.querySelectorAll('button')).find(
       (b) => b !== expandBtn && b.querySelector('[data-rail-lead]'),
     ) as HTMLButtonElement;
@@ -226,9 +233,7 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     const subTexts = Array.from(subMetrics.children).map((el) => el.textContent ?? '');
     expect(subTexts[0]).toContain('4 事件');
     expect(/\d+(\.\d+)?s/.test(subTexts[subTexts.length - 1] ?? '')).toBe(true);
-    const subTrail = subBtn.querySelector('[data-rail-trail]') as HTMLElement;
-    expect(subTrail.children.length).toBe(0);
-    expect(subTrail.className).toContain('w-4');
+    expect(subBtn.querySelector('[data-rail-trail]')).toBeNull();
 
     // 再次收起：主行恢复展示当前任务标题与指标列
     await act(async () => {
@@ -362,7 +367,7 @@ describe('BackgroundRail 对齐、隐藏与展开测试', () => {
     const hint = host.querySelector('[data-rail-hint]') as HTMLElement | null;
     expect(hint).not.toBeNull();
     expect(spacePx(hint!.className, 'pl')).toBe(36);
-    expect(spacePx(hint!.className, 'pr')).toBe(32);
+    expect(spacePx(hint!.className, 'pr')).toBe(12);
   });
 
   it('★ 仅宿主 XAgent 写过台账（engineStructuralRevision: 0）且已剪枝时，bgPending 仍回落 counts 行条（契约 502）', async () => {

@@ -22,7 +22,7 @@ import { BrandSpinner } from './brand';
 import { ENGINE_LABELS } from './EngineIcon';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { cronTaskHasNoSchedule, describeCrons, describeOnce } from '@shared/cronFmt';
-import { RailHeaderRow, RailHint, RailLeadIcon, RailMetrics, RailRow, RailTrail } from './railRow';
+import { RailHeaderRow, RailHint, RailLeadIcon, RailMetrics, RailRow } from './railRow';
 
 export interface CronRailView {
   /** 源会话（fork / 切引擎前的父会话）。 */
@@ -113,7 +113,7 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
               // 而非「已停用」——后者会让用户以为「关了就不会再跑」，与列表页口径一致。
               const noSchedule = cronTaskHasNoSchedule(task);
               return (
-                // 与主行同一网格：行首 16px 槽（圆点居中）→ 正文恒 36px，排期落指标列 R-56
+                // 与主行同一网格：行首 16px 槽（圆点居中）→ 正文恒 36px，排期贴右缘 R-12
                 <RailRow key={task.id}>
                   <RailLeadIcon>
                     <span className="h-1 w-1 rounded-full bg-ink-faint/50" />
@@ -138,7 +138,6 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
                           : describeCrons(task.crons?.length ? task.crons : [task.cron], lang)}
                     </span>
                   </RailMetrics>
-                  <RailTrail />
                 </RailRow>
               );
             })}

@@ -82,6 +82,19 @@ describe('RailDismissButton', () => {
     }
   });
 
+  it('支持通过 sizeClassName 覆盖按钮尺寸（如桌面滑出槽用 h-5 w-5）', async () => {
+    const mounted = await mount(<RailDismissButton label="隐藏" sizeClassName="h-5 w-5" onClick={() => {}} />);
+    try {
+      const button = mounted.host.querySelector('[data-rail-dismiss]') as HTMLButtonElement;
+      expect(button.className).toContain('h-5');
+      expect(button.className).toContain('w-5');
+      expect(button.className).not.toContain('h-6');
+      expect(button.className).not.toContain('w-6');
+    } finally {
+      await unmount(mounted);
+    }
+  });
+
   it('RailHideIcon 是 aria-hidden 的装饰图标（名称只由按钮承载）', async () => {
     const mounted = await mount(<RailHideIcon size={11} />);
     try {
