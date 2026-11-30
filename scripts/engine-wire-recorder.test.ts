@@ -680,6 +680,15 @@ describe('场景机与自动作答', () => {
       assertScenarioOutcome('basic-turn', { ...base, usageUpdates: 1, lastStop: 'error', endTurn: 0 }, dir),
     ).toThrow(/未成功收尾/);
   });
+
+  it('steer 收尾状态不取正常 dispose，但仍保留异常退出', () => {
+    const observer = createScenarioObserver('steer', 'pi');
+    observer.emit({ type: 'session.status', status: 'idle' });
+    observer.emit({ type: 'session.status', status: 'closed', detail: 'disposed' });
+    expect(observer.report.lastStatus).toBe('idle');
+    observer.emit({ type: 'session.status', status: 'closed', detail: 'engine-exited' });
+    expect(observer.report.lastStatus).toBe('closed');
+  });
 });
 
 describe('CLI 参数与 selftest', () => {

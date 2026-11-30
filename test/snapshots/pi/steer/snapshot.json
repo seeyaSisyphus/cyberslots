@@ -1,10 +1,10 @@
 {
   "description": "pi steer: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "1.6.0",
+  "engineVersion": "1.7.0",
   "protocolGen": "pi.rpc.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-22T01:25:45.358Z",
+  "recordedAt": "2026-11-29T23:41:12.914Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "pi.replayEvents",
   "driverType": "adapter",

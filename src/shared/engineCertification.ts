@@ -58,7 +58,7 @@ export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string
 export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
   antigravity: ['1.5.18'],
   opencode: ['2.4.1'],
-  pi: ['1.6.0'],
+  pi: ['1.7.0'],
   codex: ['0.172.0'],
   kimi: ['2.8.0'],
   omp: ['19.2.1'],

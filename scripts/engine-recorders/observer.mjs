@@ -143,7 +143,7 @@ export function createScenarioObserver(scenario, engine, options = {}) {
     /** 双轨场景证据：注入 steer 时确有前台工具/后台任务在跑。 */
     steerToolSeen: false,
     steerBackgroundSeen: false,
-    /** 最近一次 session.status（steer 场景收尾必须 idle）。 */
+    /** 最近一次运行期 session.status（正常 dispose 不覆盖；steer 场景收尾必须 idle）。 */
     lastStatus: undefined,
     controlPlane: undefined,
     forked: undefined,
@@ -345,7 +345,9 @@ export function createScenarioObserver(scenario, engine, options = {}) {
     }
     switch (event?.type) {
       case 'session.status': {
-        report.lastStatus = event.status;
+        if (!(event.status === 'closed' && event.detail === 'disposed')) {
+          report.lastStatus = event.status;
+        }
         break;
       }
       case 'turn.started': {

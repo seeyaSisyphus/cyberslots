@@ -1013,7 +1013,7 @@
         "filesSha256": "48c142ad5886311c6df57a182ebfbad54ab116926c077dd35cbc6b74aff3f15a"
       },
       "rollbackCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -1413,6 +1413,34 @@
       },
       "rollbackCompatible": false,
       "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "pi",
+      "version": "1.7.0",
+      "scenarios": [
+        "basic-turn",
+        "cancel",
+        "edit",
+        "resume",
+        "shell",
+        "steer"
+      ],
+      "evidenceSha256": "69da8c51e2075b3805ffc39a3468d1ac3a0499286b7d9650fe0f3413498a5633",
+      "recordedAt": "2026-11-29T23:41:54.884Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: Class-C 终审 pi 1.6.0→1.7.0 的 11 场景 staging expected：cancel/capability-probe/compact 为 CLEAN；basic-turn 仅 4.used 5841→5842 与本轮 cacheRead=0 导致 cachedInputTokens 可选键消失；edit 的 write/read 工具开卡与 completed 收卡序列一致，128 处 diff 来自模型 text/thinking delta 数量与相对顺序变化；question 与 question-free-text 是 requestId 随机值同步变化及 token 数变化，permission.request/resolved 卡片形态不变；resume 的 system.notice 是本次流修复提示，turn.ended=end_turn 与 idle 收尾保持；shell 仅 toolCallId 随机值及 cache 数变化，bash 卡 completed；skill-prompt 为临时 SKILL.md 路径、toolCallId 与模型 thinking/text delta 变化，read 卡 completed；steer 仅 used/token 数变化。全部场景 drive=ok，帧普查无新增、无消失、无未分类帧，无提问、审批或子代理能力退化，接受 REVIEW。"
+      ],
+      "revision": {
+        "gitHead": "3accff906e3dbf46eee34cfcdb8bdb3f24999b29",
+        "dirty": true,
+        "filesSha256": "259d5b0124f2fbe462fc6b70213d1dbea9d8aced0b4cc74fa6c5ed8f339271b0"
+      },
+      "rollbackCompatible": false,
+      "wireCompatible": true,
       "evidenceStatus": "live",
       "certificationState": "probation"
     }

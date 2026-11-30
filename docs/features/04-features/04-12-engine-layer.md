@@ -1,5 +1,25 @@
 # 4.12 引擎层
 
+## pi `1.6.0` → `1.7.0` 对接与观察期认证晋级：wire 纯加性（仅 `responseModel` 可选元数据）· 12 场景真机取证零适配 · 录制器正常 dispose 不再误判 steer 未回 idle（2026-12-01，引擎版本跃迁与工具链功能设计遗漏补齐）
+
+**背景与判据**：用户先提「pi 引擎更新了做好适配」，升级完成后又要求「刚完成升级，重新跑」。`engine:doctor --status --engine pi` 报清单 `1.6.0`（`PROMOTED_PROBATION`），零消耗 `engine-wire-recorder --preflight` 探到本机 CLI **`1.7.0`**（minor）。上游 `v1.6.0..v1.7.0` 逐文件核查：RPC 只改 JSONL 分包读取（含图片的大行从平方级降到线性）与退出清理，**没有新增 plan / 后台 / 审批 / 子代理通道**；breaking 只有移除安装遥测；`models.schema.json` 新增图片输出计费，而 `imageOutput` 是 `output` 的子集，适配器按 `output` 归一不会双计。判定 Class-A 零适配，Pi 解码器与适配器均未改。
+
+**取证与晋级（唯一写口）**：真机 12 场景全部 `drive=ok` —— 台账正式场景 6 个（`basic-turn` / `cancel` / `edit` / `resume` / `shell` / `steer`），辅助/扩展证据 6 个（`capability-probe` / `compact` / `question` / `question-free-text` / `skill-prompt` / `steer-during-tool`）。`capability-probe` 统一按基线口径 `--effort low` 复录两遍，方差 **0**；帧普查无新增 / 消失 / 未分类帧，native 能力面 13/13 无缺口。Staging `expected.json` 差异逐条审阅后接受（随机 `requestId` / `toolCallId`、模型 text/thinking 分片与 token 数、`resume` 的流修复 `system.notice`、`skill-prompt` 的临时目录路径；`cancel` / `capability-probe` / `compact` 为 CLEAN）。`--promote --write --accept-review "<逐场景点名结论>"` 走单写口：`test/snapshots/pi/` 三件套刷新为 `1.7.0`，旧版归档 `test/snapshots/_archive/pi/1.6.0/`（补 `compact`），台账 `pi@1.6.0 → superseded`、`pi@1.7.0 live(probation)`（`evidenceSha256=69da8c51…`），`ENGINE_PROBATION_VERSIONS.pi = ['1.7.0']`、认证清单 `pi: []`；`rollbackCompatible: false`（`1.5.2` 低于最低支持 `1.6.0`）、`wireCompatible: true`。`engine-scenario-coverage.json` 的 11 个 pi 行同步 `1.7.0`。
+
+**复跑与提供商口径**：按要求重跑后 12 场景再次 `drive=ok`。首轮 `question` / `question-free-text` / `skill-prompt` 各报 3 处结构差异 —— 逐帧核对是**探针模型不同**（默认 `wb/g:deepseek-flash` vs 基线 `deepseek/deepseek-flash`，`message.model` / `provider` 与新增 `responseModel` 随之变化），同模型复录两遍方差 0；带 `--model-id deepseek/deepseek-flash` 按基线口径重录后三场景结构归零。结论：`responseModel` 是 1.7.0 的**可选加性元数据**，Pi 适配器只读 `message.model` / `provider`，不读它，卡片 / 提问 / 审批 / 子代理与用量行为零变化。复跑后 `--status` 仍为 `PROMOTED_PROBATION`。
+
+**取证工具修正（纯代码 bug）**：`steer` 首次录制连续三次报「收尾未回落 session.status=idle（实际 closed）」。保留现场 `wire.failed.jsonl` 取证显示两个回合都正常 `turn_end`、末帧 `agent_settled`，`closed` 是录制器自己 `adapter.dispose()` 发出的正常销毁。`scripts/engine-recorders/observer.mjs` 的 `lastStatus` 改为忽略 `session.status=closed` 且 `detail=disposed`；异常 `engine-exited` 仍记 `closed` 并继续判红。`scripts/engine-wire-recorder.test.ts` 补正反例（正常 dispose 不覆盖 idle / 异常退出仍覆盖）。
+
+**关键文件**：`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`test/snapshots/pi/**`、`test/snapshots/_archive/pi/1.6.0/**`、`scripts/engine-recorders/observer.mjs`、`scripts/engine-wire-recorder.test.ts`、`test/engineCertification.snapshots.test.ts`、`test/piSnapshot.replay.test.ts`。
+
+**验证**：定向 `npx vitest run src/main/engine/pi test/piSnapshot.replay.test.ts test/piProtocol.test.ts test/piSteerEcho.test.ts test/piCatalogProbe.test.ts test/piWorktreeFork.test.ts test/conformance/publicPipeline.pi.test.ts scripts/engine-wire-recorder.test.ts` → **20 文件 / 259 例全绿**；`productionComposition.smoke` pi **3 例**、`journey` pi **1 例**通过；`engine-wire-recorder --selftest` **31 例**通过；`npm run typecheck` 四段 exit 0；`verify:artifacts`、`engine-capability-evidence --check --engine pi`、`engine-lifecycle:guard`、`git diff --check` 通过；`pi@1.7.0` 台账 `evidenceSha256` 独立重算一致。按契约 417 **未跑全量**。
+
+**边界（非本任务，均只点名归属、未回退或改写）**：`engine-upgrade` 聚合门禁仍被历史 DSH 提交 `9abb31ee` 缺同批夹具阻断；`test/engineCertification.snapshots.test.ts` 仍有 `codex@0.172.0` 台账 sha 与现场不一致；`engine:compat:guard` 报其他测试文件 34 处既有 `as unknown`；`scope:check` 检出并发会话的 Antigravity / OMP / Kimi 晋级改动。
+
+**待用户实测**：① 设置 › 引擎 › Pi 显示 `1.7.0` 且无「未认证」阻断徽标；② 新建 Pi 会话问答 → 目录列举（bash 卡 completed）→ 长命令执行中追加引导（回显一次、回合回到 idle）→ 重启应用 `resume` 续接；③ 设置 › 诊断无新增 Pi 协议告警。零异常后可用 `engine-doctor --engine pi --promote --graduate --write` 转正。
+
+**行为口诀**：**「升级先看 wire 有没有新通道 —— 只加可选元数据就零适配；复录比对钉住基线模型 id，别把提供商差异当成协议漂移；正常 dispose 的 closed 不是回合失败」**。
+
 ## Kimi KAP 回合错误透出链路收口：同回合 `error` 先于 `turn.ended` · 配额耗尽按协议类名识别并透传 `quotaExhausted`/`status` · 尾随同形 `notice` 双向去重 · 回合外 `error` 不借退休 `turnId`（2026-11-28，功能设计遗漏补齐 + 纯代码时序缺陷）
 
 **背景与现场**：用户附 XAgent 卡「`Subagent failed`」截图问「查日志，为何 xagent 派发失败」。日志取证（`main-*.jsonl` + `~/.kimi-code` 会话日志 / `wire.jsonl`）显示：Kimi 官方订阅的月度/周期额度已耗尽，上游对每次首请求回 `statusCode 429` / `name=APIProviderQuotaExhaustedError` / `code=provider.api_error`（`0 tokens`），而界面只看到笼统的 `Subagent failed`；每次失败都伴随两条 `retired turn event dropped`（`type: "error"`，`reason: "retired-turn"`）警告。
