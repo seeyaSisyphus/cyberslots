@@ -19,7 +19,9 @@ function makeHandler(messagesBySession: Record<string, UnifiedMessage[]>): RpcHa
       list: () => [
         { id: 's-open', archived: false },
         { id: 's-arch', archived: true },
-        { id: 's-side', sidechatOf: 's-open', forkSeedCount: 2 },
+        { id: 's-side', sidechat: true, parentId: 's-open', forkSeedCount: 2 },
+        { id: 's-fork', parentId: 's-open', forkSeedCount: 2 },
+        { id: 's-chained', parentId: 's-fork', chained: true, forkSeedCount: 2 },
         { id: 's-race', raceId: 'race-1' },
       ],
       getMessages: (id: string) => messagesBySession[id] ?? [],
@@ -80,6 +82,15 @@ describe('RpcHandler · session.getTurnOutline', () => {
         },
       ],
     });
+  });
+
+  it('普通 fork 与切引擎派生会话（非 sidechat）保留 forkSeedCount 之前的全部回合目录', async () => {
+    const handler = makeHandler({ 's-open': SAMPLE_MSGS, 's-fork': SAMPLE_MSGS, 's-chained': SAMPLE_MSGS });
+    const openRes = await handler.handle('session.getTurnOutline', { sessionId: 's-open' }, { deviceId: 'd1', authed: true } as never);
+    const forkRes = await handler.handle('session.getTurnOutline', { sessionId: 's-fork' }, { deviceId: 'd1', authed: true } as never);
+    const chainedRes = await handler.handle('session.getTurnOutline', { sessionId: 's-chained' }, { deviceId: 'd1', authed: true } as never);
+    expect(forkRes).toEqual(openRes);
+    expect(chainedRes).toEqual(openRes);
   });
 
   it('赛马角色会话与未知会话统一按 4004 拒绝（信任边界与 session.getMessages 一致）', async () => {

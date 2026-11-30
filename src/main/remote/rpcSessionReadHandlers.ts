@@ -162,7 +162,10 @@ export function sessionGetMessagesTail(
 /** session.getTurnOutline：手机端「回合目录」抽屉读取全会话轻量问答大纲（放行已归档会话）。 */
 export function sessionGetTurnOutline(host: RpcSessionReadHost, params: Record<string, unknown>): RemoteTurnOutlineResult {
   const meta = requireRemoteSessionOrSidechatAllowArchived(host.deps.sessions, params.sessionId);
-  return buildRemoteTurnOutline(host.deps.sessions.getMessages(meta.id), meta.forkSeedCount);
+  // 仅 sidechat 临时分支隐藏 forkSeedCount 之前的父会话历史；普通 fork / worktree 派生 / 切引擎
+  // 在主消息流里完整渲染继承历史，回合目录必须与消息流一致保留全量轮次。
+  const skipSeed = meta.sidechat ? meta.forkSeedCount : 0;
+  return buildRemoteTurnOutline(host.deps.sessions.getMessages(meta.id), skipSeed);
 }
 
 /** session.messageBody：手机端展开工具卡时按需拉取**全文正文**。

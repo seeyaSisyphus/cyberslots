@@ -90,6 +90,11 @@
   - 回合行去嵌套框（契约 2），当前视口所在轮次仅在左槽亮起品牌金圆点与金色序号（契约 149 消除彩色行底），打开抽屉自动平滑居中对准当前轮；
   - 点击某轮时关闭抽屉，调用 `handleJumpToTurn`：若目标在本地窗口则平滑直达并触发 2s `.search-flash` 脉冲高亮；若目标在未加载的历史深处，通过 `loadAllOlder` 或受控 `loadOlder` 循环拉齐数据后由 ResizeObserver 精确落位。
 
+### 6. 回合目录范围与消息流同源（2026-11-30 修订）
+- 原实现把 `meta.forkSeedCount` 无条件传给 `buildRemoteTurnOutline`，等于假设「所有带种子历史的派生会话都应隐藏前缀」；实际只有 `sidechat: true` 临时分支在 UI 上隐藏继承历史，普通 fork / worktree 派生 / 切引擎在主消息流里完整渲染继承轮次。
+- `sessionGetTurnOutline` 收窄为 `const skipSeed = meta.sidechat ? meta.forkSeedCount : 0`，目录 `#1` 与消息流第一条提问同源；`buildRemoteTurnOutline` 的切片与 `msgIndex` 还原逻辑不变。
+- 回归：`rpcHandler.turnOutline.test.ts` 修正 sidechat 夹具字段（`sidechatOf` → `sidechat: true` + `parentId`）并新增非 sidechat 用例（普通 fork + `chained` 切引擎链），断言两者目录与源会话完全一致；修复前该用例红（只剩 `u-2`，`turnIndex` 归零）。
+
 ---
 
 ## 四、验证结果
@@ -113,3 +118,4 @@
    - `arch-budget-guard` 零增长：`SessionPage.tsx` 净减 3 分支 / 8,317 字节，`rpcHandler.ts` 净减 13 分支 / 20 语句 / 547 字节，均低于祖父基线；
    - `npm run build:mobile` 打包成功，`mobile-guard` 验证新鲜度通过；
    - `scope-guard` 验证本次修改的 20 个文件完全在允许面之内。
+4. **2026-11-30 回合目录范围修订回归**：定向 `npx vitest run` 6 文件 / 49 例全绿（新增非 sidechat 全量目录用例先红后绿）；`npm run typecheck` 四段 exit 0；`oxlint` 0/0；按契约 417 未跑全量。
