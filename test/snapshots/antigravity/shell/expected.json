@@ -22,13 +22,19 @@
     },
     {
       "available": [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-argon",
         "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
         "gemini-3.8-flash",
-        "claude-sonnet-4-6",
-        "claude-opus-4-6-thinking",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
         "gpt-oss-120b-medium"
       ],
-      "current": "gemini-4-hydrogen",
+      "current": "gemini-4-neon",
       "type": "models.update"
     },
     {
@@ -39,7 +45,7 @@
         "xhigh"
       ],
       "current": "high",
-      "model": "gemini-4-hydrogen",
+      "model": "gemini-4-neon",
       "type": "thinking.update"
     },
     {
@@ -54,10 +60,16 @@
     },
     {
       "available": [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-argon",
         "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
         "gemini-3.8-flash",
-        "claude-sonnet-4-6",
-        "claude-opus-4-6-thinking",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
         "gpt-oss-120b-medium"
       ],
       "current": "gemini-3.8-flash",
@@ -103,10 +115,16 @@
     },
     {
       "available": [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-argon",
         "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
         "gemini-3.8-flash",
-        "claude-sonnet-4-6",
-        "claude-opus-4-6-thinking",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
         "gpt-oss-120b-medium"
       ],
       "current": "gemini-3.8-flash",
@@ -134,10 +152,16 @@
     },
     {
       "available": [
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-argon",
         "gemini-4-hydrogen",
+        "gemini-pro-orchestrator-neon",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-argon",
         "gemini-3.8-flash",
-        "claude-sonnet-4-6",
-        "claude-opus-4-6-thinking",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
         "gpt-oss-120b-medium"
       ],
       "current": "gemini-3.8-flash",
@@ -182,19 +206,19 @@
     },
     {
       "patch": {
-        "title": "<text:length=25>"
+        "title": "<text:length=27>"
       },
       "type": "session.meta"
     },
     {
-      "text": "<text:length=229>",
+      "text": "<text:length=175>",
       "turnId": 1,
       "type": "thinking.delta"
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 15892
+      "used": 15891
     },
     {
       "command": "<text:length=18>",
@@ -267,12 +291,12 @@
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 16027
+      "used": 16025
     },
     {
       "size": 1048576,
       "type": "usage.update",
-      "used": 16027
+      "used": 16025
     },
     {
       "backgroundPending": false,
@@ -285,18 +309,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 13572,
+            "cachedInputTokens": 13558,
             "calls": 2,
-            "inputTokens": 31606,
-            "outputTokens": 313
+            "inputTokens": 31590,
+            "outputTokens": 326
           }
         ],
-        "cachedInputTokens": 13572,
+        "cachedInputTokens": 13558,
         "contextMax": 1048576,
-        "contextUsed": 16027,
-        "inputTokens": 31606,
-        "outputTokens": 313,
-        "totalTokens": 31919
+        "contextUsed": 16025,
+        "inputTokens": 31590,
+        "outputTokens": 326,
+        "totalTokens": 31916
       }
     },
     {
@@ -308,7 +332,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=229>",
+      "text": "<text:length=175>",
       "turnId": 1
     },
     {
@@ -349,18 +373,18 @@
         "apiCallsEstimated": true,
         "byModel": [
           {
-            "cachedInputTokens": 13572,
+            "cachedInputTokens": 13558,
             "calls": 2,
-            "inputTokens": 31606,
-            "outputTokens": 313
+            "inputTokens": 31590,
+            "outputTokens": 326
           }
         ],
-        "cachedInputTokens": 13572,
+        "cachedInputTokens": 13558,
         "contextMax": 1048576,
-        "contextUsed": 16027,
-        "inputTokens": 31606,
-        "outputTokens": 313,
-        "totalTokens": 31919
+        "contextUsed": 16025,
+        "inputTokens": 31590,
+        "outputTokens": 326,
+        "totalTokens": 31916
       }
     }
   ],
@@ -368,7 +392,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=229>",
+      "text": "<text:length=175>",
       "turnId": 1
     },
     {

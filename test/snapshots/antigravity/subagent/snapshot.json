@@ -1,10 +1,10 @@
 {
   "description": "antigravity subagent: 公开适配器直连录制（configProfile=probe-default，非 SessionManager 生产装配；脱敏，source=recorded）",
-  "engineVersion": "1.5.18",
+  "engineVersion": "1.5.20",
   "protocolGen": "antigravity.acp.v1",
   "source": "recorded",
   "engineVersionSource": "probe",
-  "recordedAt": "2026-11-26T10:01:35.269Z",
+  "recordedAt": "2026-11-30T15:32:43.953Z",
   "sanitizerPolicy": "wire-sanitize-v2",
   "normalizer": "antigravity.acp",
   "driverType": "adapter",
@@ -14,6 +14,35 @@
   "isolation": {
     "home": "real",
     "cwd": "temp"
+  },
+  "sideChannelSchema": {
+    "binding": "antigravity.subagent.brain",
+    "recordCount": 4,
+    "typeCounts": {
+      "GENERIC": 1,
+      "PLANNER_RESPONSE": 2,
+      "SYSTEM_MESSAGE": 1
+    },
+    "keyPaths": [
+      "cache_read_tokens",
+      "content",
+      "created_at",
+      "input_tokens",
+      "model",
+      "output_tokens",
+      "source",
+      "status",
+      "step_index",
+      "thinking",
+      "tool_calls",
+      "tool_calls[].name",
+      "type"
+    ],
+    "metrics": {
+      "stepMetricCount": 2,
+      "timestampCount": 4,
+      "toolCallCount": 1
+    }
   },
   "modelId": "gemini-3.8-flash"
 }

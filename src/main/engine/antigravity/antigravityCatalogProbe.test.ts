@@ -448,4 +448,110 @@ describe('warmAntigravityCatalog · 未安装 / spawn 同步抛错', () => {
     });
     expect(withTier.tier).toEqual({ id: 'g1-ultra-tier', name: 'Google AI Ultra' });
   });
+
+  it('agy 1.5.20 的 11 模型目录（Gemini 4 Carbon/Argon/Neon 与 Orchestrator 行、Claude 5.5）不得折叠成 5 行旧目录', () => {
+    // 夹具来自 1.5.20 真机 `agy acp` 的 session/new 响应（零 prompt 录制）：configOptions.model 给 11 个
+    // canonical 基名，models.availableModels 给 27 个「模型×思考档」variant。1.5.19 基线只有 5 个模型，
+    // 这条锚点保证目录升级后仍按 canonical 基名折叠、思考档按 variant 矩阵派生、编排行不虚构档位。
+    const extracted = extractAntigravityCatalogFromSession({
+      configOptions: [
+        {
+          id: 'model',
+          name: 'Model',
+          category: 'model',
+          type: 'select',
+          currentValue: 'gemini-4-neon',
+          options: [
+            { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+            { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+            { value: "gemini-4-argon", name: "Gemini 4 Argon" },
+            { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+            { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+            { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+            { value: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+            { value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
+            { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+            { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+            { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+          ],
+        },
+        {
+          id: 'thought_level',
+          name: 'Thinking Level',
+          category: 'thought_level',
+          type: 'select',
+          currentValue: 'high',
+          options: [
+            { value: "low", name: "Low" },
+            { value: "medium", name: "Medium" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Extra" },
+          ],
+        },
+      ],
+      models: {
+        currentModelId: 'gemini-4-neon-high',
+        availableModels: [
+          { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+          { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
+          { modelId: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)" },
+          { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+          { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+          { modelId: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)" },
+          { modelId: "gemini-4-carbon-low", name: "Gemini 4 Carbon (Low)" },
+          { modelId: "gemini-4-argon-medium", name: "Gemini 4 Argon (Medium)" },
+          { modelId: "gemini-4-argon-high", name: "Gemini 4 Argon (High)" },
+          { modelId: "gemini-4-argon-low", name: "Gemini 4 Argon (Low)" },
+          { modelId: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)" },
+          { modelId: "gemini-4-hydrogen-xhigh", name: "Gemini 4 Hydrogen (XHigh)" },
+          { modelId: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)" },
+          { modelId: "gemini-4-hydrogen-low", name: "Gemini 4 Hydrogen (Low)" },
+          { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+          { modelId: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+          { modelId: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+          { modelId: "gemini-3.8-flash-high", name: "Gemini 3.8 Flash (High)" },
+          { modelId: "gemini-3.8-flash-medium", name: "Gemini 3.8 Flash (Medium)" },
+          { modelId: "gemini-3.8-flash-low", name: "Gemini 3.8 Flash (Low)" },
+          { modelId: "claude-opus-5-5-low", name: "Claude Opus 5.5 (Low)" },
+          { modelId: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)" },
+          { modelId: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)" },
+          { modelId: "claude-sonnet-5-5-low", name: "Claude Sonnet 5.5 (Low)" },
+          { modelId: "claude-sonnet-5-5-medium", name: "Claude Sonnet 5.5 (Medium)" },
+          { modelId: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)" },
+          { modelId: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+        ],
+      },
+      _meta: { antigravity: { tier: { id: 'g1-pro-tier', name: 'Google AI Pro' } } },
+    });
+    expect(extracted.hasVariantMatrix).toBe(true);
+    expect(extracted.initialModel).toBe('gemini-4-neon');
+    expect(extracted.tier).toEqual({ id: 'g1-pro-tier', name: 'Google AI Pro' });
+    expect(extracted.models.map((m) => m.slug)).toEqual([
+      'gemini-4-neon',
+      'gemini-4-carbon',
+      'gemini-4-argon',
+      'gemini-4-hydrogen',
+      'gemini-pro-orchestrator-neon',
+      'gemini-pro-orchestrator',
+      'gemini-pro-orchestrator-argon',
+      'gemini-3.8-flash',
+      'claude-opus-5-5',
+      'claude-sonnet-5-5',
+      'gpt-oss-120b-medium',
+    ]);
+    const bySlug = new Map(extracted.models.map((m) => [m.slug, m]));
+    // 初始模型沿用 thought_level 的四档；其余模型按各自 variant 矩阵派生（Carbon 无 xhigh）。
+    expect(bySlug.get('gemini-4-neon')).toMatchObject({
+      displayName: 'Gemini 4 Neon',
+      efforts: ['low', 'medium', 'high', 'xhigh'],
+      defaultEffort: 'high',
+    });
+    expect(bySlug.get('gemini-4-carbon')).toMatchObject({ efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' });
+    expect(bySlug.get('claude-opus-5-5')).toMatchObject({ efforts: ['low', 'medium', 'high'], defaultEffort: 'low' });
+    // Orchestrator 行只以「(Neon)/(Carbon)/(Argon)」区分，variant id 不带思考档后缀：
+    // 不得被 EFFORT_SUFFIX 误剥成同一个基名，也不得凭空造出档位。
+    expect(bySlug.get('gemini-pro-orchestrator-neon')?.efforts).toEqual([]);
+    expect(bySlug.get('gemini-pro-orchestrator-argon')?.efforts).toEqual([]);
+    expect(bySlug.get('gemini-pro-orchestrator')?.displayName).toBe('Orchestrator (Carbon)');
+  });
 });

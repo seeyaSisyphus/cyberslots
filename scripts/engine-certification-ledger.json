@@ -1339,7 +1339,7 @@
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
-      "evidenceStatus": "live",
+      "evidenceStatus": "superseded",
       "certificationState": "probation"
     },
     {
@@ -1417,6 +1417,55 @@
       "certificationState": "probation"
     },
     {
+      "engine": "antigravity",
+      "version": "1.5.19",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "ddf67f716ca26e0dcca71fd4f8ff19248e36788e7bfa04479c7d4d78ae8de234",
+      "recordedAt": "2026-11-29T23:24:59.113Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: Class-C 终审 agy 1.5.18→1.5.19 全 12 场景（approval, background, basic-turn, cancel, edit, plan, question, question-multi, resume, shell, shell-error, subagent）wire 结构差异为 0、census 无新增/未分类帧、candidate-eval 12/12 drive=ok 且 staging 重算通过：(1) 会前 config_option_update(models.update/thinking.update/modes.update)、available_commands_update(commands.update)、usage_update 与 session.meta 异步到达顺序及 question-multi 尾帧 usage_update/text.delta 顺序波动；(2) question 场景由 tool_call(in_progress)→tool_call_update(pending)→elicitation/create→tool_call_update(in_progress/completed) 正常开收卡致 events 35→37，messages/remoteMessages 卡片与 ask_user 终态完全一致；(3) subagent 本轮模型在 tool_call_update(completed) 后直接输出 text.delta（省略后置 thinking 块）致 events 38→37、messages 少第二段 thinking，task 后台派发卡（background:true/bgTracking:live/taskPrompt）与 turn_end 完全保留；(4) 其余 11 场景 messages 与 remoteMessages 卡片种类与终态（edit/resume/shell-error 仅流式 <text:length> 分片与 usage.used 数值波动，approval/background/basic-turn/cancel/plan/shell 同构）均无退化。"
+      ],
+      "revision": {
+        "gitHead": "3accff906e3dbf46eee34cfcdb8bdb3f24999b29",
+        "dirty": true,
+        "filesSha256": "569ff5e2662dd0043840cd5ec24611f84fe1d0c4f9a787746d3f11c2afe47458"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "superseded",
+      "certificationState": "probation",
+      "capabilityAudit": {
+        "auditedAt": "2026-11-29T23:34:24.178Z",
+        "reason": "S1b-Delta 与 S1b-Reality 核查 agy 1.5.18→1.5.19：official changelog、agy --help/acp --help 与 1.5.19 initialize/session/new 握手均未解锁新 ACP 能力，21 项 unsupported（goal/goalLiveEdit/steer/steerCancel/compact/swarm/tower/subagentRoles/builtinAgentSwitches/builtinAgentTakeovers/nativeSlashCommand/nativeSkillPrompt/nativeInject/nativeDocumentAttach/modelDocDetection/inFlightUsage/goalState/swarmState/towerState/steerAck/contextLostSignal）、2 项 emulated（fork/commandCatalog）、subagent.name 与 compact unrecordable 维持原判；S1b required 由 subagent snapshot 新增 sideChannelSchema（antigravity.subagent.brain:cache_read_tokens/input_tokens/output_tokens/model/created_at/tool_calls/content/source/status/step_index/thinking/type）触发，因 1.5.18 基线早于 sideChannelSchema 采集入库而非上游新增字段；engine-capability-evidence --check 对 subagent.stats（totalTokens/totalDurationMs/totalToolUseCount）输出 proven=0/unproven=3（已有基线豁免，离线回放未挂本地 brain 转录）、contradiction=0、regressions=0、sideChannelErrors=0。",
+        "triggerLevel": "required",
+        "counts": {
+          "unsupportedFaces": 21,
+          "emulatedFaces": 2,
+          "unsupportedSubagentFields": 1,
+          "unsupportedSubagentStats": 0,
+          "deferredSubagentStats": 0,
+          "waivedParityFaces": 9,
+          "unrecordableScenarios": 1,
+          "total": 34
+        }
+      }
+    },
+    {
       "engine": "pi",
       "version": "1.7.0",
       "scenarios": [
@@ -1475,6 +1524,40 @@
         "gitHead": "3accff906e3dbf46eee34cfcdb8bdb3f24999b29",
         "dirty": true,
         "filesSha256": "65f0ab60cb0cdb5a1a65decbe26d81a6261ac5e3d8c14f3c0056bab9eaf0e630"
+      },
+      "rollbackCompatible": true,
+      "wireCompatible": false,
+      "evidenceStatus": "live",
+      "certificationState": "probation"
+    },
+    {
+      "engine": "antigravity",
+      "version": "1.5.20",
+      "scenarios": [
+        "approval",
+        "background",
+        "basic-turn",
+        "cancel",
+        "edit",
+        "plan",
+        "question",
+        "question-multi",
+        "resume",
+        "shell",
+        "shell-error",
+        "subagent"
+      ],
+      "evidenceSha256": "c2c0137b72936dacbcaaa3c12d26e8dce7bd7dcc7b315dfc2665d07eb7168068",
+      "recordedAt": "2026-11-30T15:33:38.895Z",
+      "engineVersionSource": "probe",
+      "sanitizerPolicy": "wire-sanitize-v2",
+      "anomalies": [
+        "accepted-review: Class-C 终审 agy 1.5.19→1.5.20：全 12 场景（approval, background, basic-turn, cancel, edit, plan, question, question-multi, resume, shell, shell-error, subagent）wire 结构差异为 0（census frameTypesAdded/frameTypesRemoved 均空、unclassifiedFrames=0、diffBlocking=false），sideChannelSchema 13 键未变（S1b level=none）；staging 重算 expected.json 的 SEMANTIC_CHANGED 全部来自上游模型目录升级：events[1/4/11/14].available 长度 5→11（新增 gemini-4-neon / gemini-4-carbon / gemini-4-argon / gemini-pro-orchestrator-neon / gemini-pro-orchestrator-argon / gemini-pro-orchestrator / gemini-pro-orchestrator-argon，claude-sonnet-4-6→claude-sonnet-5-5、claude-opus-4-6-thinking→claude-opus-5-5），events[1].current 与 events[2].model 由 gemini-4-hydrogen 变为上游默认 gemini-4-neon，12 场景同构且无卡型增减；cancel/resume/shell/subagent 另含 commands.update 与 usage.update/session.meta 的相对顺序互换（I/O 时序非不变量，契约 598），approval/background/edit/plan/question/question-multi/shell-error/basic-turn 的 messages 与 remoteMessages 卡片种类、终态与 ask_user/tool 语义一致，usage.used/totalTokens 与 <text:length> 流式分片仅为数量波动。模型目录属 ACP configOptions 数据面（model + thought_level + models.availableModels variant 矩阵），适配器按 canonical 基名与 effort 后缀解析，11 个新条目全部走既有 models.update/effort 路径，无需改解码器。"
+      ],
+      "revision": {
+        "gitHead": "e63891e9339c0244c694073372cbf12821aaea33",
+        "dirty": true,
+        "filesSha256": "89ba8c28611b7793f5ad25775352aaf672faef752595eecc65288a1c1d1851cc"
       },
       "rollbackCompatible": true,
       "wireCompatible": false,
