@@ -980,7 +980,7 @@ KAP 对同一 `toolCallId` 先发裸 `tool.call.started`（只有工具名），
 
 ### 27.4 真实数据回测（用生产函数跑本机消息库）
 
-- 921 张「有转录、非派发回执」子代理卡：隐藏 **428 张**（既有判据 163 张）—— kimi 144/184、dsh 106/324、opencode 18/37、omp 30/49、pi 21/101、claude 3/6、codex 8/8、未知引擎 10/12（含已退役 antigravity 的历史卡）。
+- 921 张「有转录、非派发回执」子代理卡：隐藏 **428 张**（既有判据 163 张）—— kimi 144/184、dsh 106/324、opencode 18/37、omp 30/49、pi 21/101、claude 3/6、codex 8/8、未知引擎 10/12（含 antigravity 退役期遗留的历史卡）。
 - 新增命中的 265 张里，摘要落在末气泡的比例最低 0.86、九成 ≥ 0.99（0.8 闸不误挡）；截图那张 kimi 卡 `isSummaryRedundantByTranscript === true`、`shouldRenderSubagentResult === false`。
 
 ### 27.5 验证

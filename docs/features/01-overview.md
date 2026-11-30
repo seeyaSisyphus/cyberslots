@@ -1,5 +1,7 @@
 # 一、项目速览
 
+> **2026-12-01 现状**：现行引擎为 **8 家**（`claude` / `codex` / `kimi` / `opencode` / `omp` / `pi` / `dsh` / `antigravity`）；Antigravity 于 2026-11-09 重新接入、2026-12-01 认证至 `1.5.20`。下文「主 / 副 / 第三 / 第四引擎」分工是 2026-10 的设计快照，不再是当前口径；当前口径见 [`docs/agents/engine.md`](../agents/engine.md)。
+
 - 目标：Windows 桌面 AI Agent 客户端（Electron + React + TS + Tailwind，纯 JS/TS 不碰 Rust）
 - 主引擎：kimi-code CLI（官方，经 ACP stdio 驱动，`@agentclientprotocol/sdk`）
 - 副引擎：codex CLI（官方，经 app-server v2 ndjson JSON-RPC 驱动）

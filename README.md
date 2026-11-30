@@ -7,7 +7,7 @@
   <p>
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-4a5568?style=flat-square" alt="Platform" />
     <img src="https://img.shields.io/badge/Mobile-PWA%20Full%20Client-d97706?style=flat-square" alt="Mobile PWA" />
-    <img src="https://img.shields.io/badge/Engines-Claude%20%7C%20Codex%20%7C%20Kimi%20%7C%20OpenCode%20%7C%20OMP%20%7C%20Pi%20%7C%20DSH-2563eb?style=flat-square" alt="Engines" />
+    <img src="https://img.shields.io/badge/Engines-Claude%20%7C%20Codex%20%7C%20Kimi%20%7C%20OpenCode%20%7C%20OMP%20%7C%20Pi%20%7C%20DSH%20%7C%20Antigravity-2563eb?style=flat-square" alt="Engines" />
     <img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="License" />
   </p>
 </div>
@@ -20,7 +20,7 @@ CyberSlots 把主流编程 Agent 装进同一个好看、好玩、顺手的工�
 
 ### 1. 多引擎深度功能（直连本机 CLI，不套壳、不设中间代理）
 
-支持 **Claude Code、Codex、Kimi Code、OpenCode、Oh My Pi (omp)、Pi、DSH**，直接复用本机已有配置与登录态，把各家独有能力做成直观界面：
+支持 **Claude Code、Codex、Kimi Code、OpenCode、Oh My Pi (omp)、Pi、DSH、Antigravity (agy)**，直接复用本机已有配置与登录态，把各家独有能力做成直观界面：
 
 - **中途无缝换引擎**：同一对话随时切到另一家引擎接力，上下文与附件内容自动交接。
 - **动态 Workflow 与团队花名册**：Claude 多阶段编排自动聚合成阶段化 **Workflow 卡片**（展示并行子代理、隔离环境、缓存与耗时）；Agent Team 自动渲染为清晰成员名册。
@@ -85,7 +85,7 @@ CyberSlots 把主流编程 Agent 装进同一个好看、好玩、顺手的工�
 
 ## 快速开始
 
-**环境要求**：Node.js `>= 22.19`（或 `>= 24`），并至少安装一款支持的 CLI（`claude` / `codex` / `kimi` / `opencode` / `omp` / `pi` / `dsh`，首次启动自动检测）。
+**环境要求**：Node.js `>= 22.19`（或 `>= 24`），并至少安装一款支持的 CLI（`claude` / `codex` / `kimi` / `opencode` / `omp` / `pi` / `dsh` / `agy`，首次启动自动检测）。
 
 ```bash
 # 安装依赖并启动开发模式

@@ -10350,14 +10350,14 @@
 | 4.20 大模型赛马（竞争式规划工作流，DAG 编排） | [04-20-model-racing.md](04-features/04-20-model-racing.md) |
 | 4.21 引擎兼容性审计（优雅降级 + 全量记账） | [04-21-compat-audit.md](04-features/04-21-compat-audit.md) |
 | 4.22 品牌 loading 动效体系 | [04-22-brand-loading.md](04-features/04-22-brand-loading.md) |
-| 4.23 ~~Antigravity 账号导入池与设置区块~~（**已于 2026-11-03 随引擎退役删除**） | [04-23-antigravity-accounts.md](04-features/04-23-antigravity-accounts.md) |
+| 4.23 Antigravity 账号池与设置区块（**2026-11-09 随引擎重新接入恢复**） | [04-23-antigravity-accounts.md](04-features/04-23-antigravity-accounts.md) |
 | 4.24 顶部钉住当前提问（QuestionPin） | [04-24-question-pin.md](04-features/04-24-question-pin.md) |
-| 4.25 ~~Antigravity 额度不足自动切号~~（**已于 2026-11-03 随引擎退役删除**） | [04-25-antigravity-failover.md](04-features/04-25-antigravity-failover.md) |
+| 4.25 Antigravity 额度不足自动切号（**2026-11-09 随引擎重新接入恢复**，默认关闭、硬额度坐实后串行切换） | [04-25-antigravity-failover.md](04-features/04-25-antigravity-failover.md) |
 | 4.26 kimi KAP（REST+WS 单通道） | [04-26-kimi-kap.md](04-features/04-26-kimi-kap.md) |
 | 4.27 应用内通知中心 | [04-27-notification-center.md](04-features/04-27-notification-center.md) |
 | 4.28 桌面萌宠（Desktop Pet） | [04-28-desktop-pet.md](04-features/04-28-desktop-pet.md) |
 | 4.29 browser use 浏览器工具（受管/日常/内置三宿主；快照/点击/填表/截图/等待/坐标 grounding；会话预热与执行提速；CDP 桥会话路由可靠性） | [04-29-browser-everyday.md](04-features/04-29-browser-everyday.md) |
-| 4.30 ~~Antigravity 引擎 goal 模式~~（**已于 2026-11-03 随引擎退役删除**） | [04-30-antigravity-goal.md](04-features/04-30-antigravity-goal.md) |
+| 4.30 Antigravity 引擎 goal 模式（**2026-11-09 重新接入时 ACP 仍无 Goal，保持 unsupported**） | [04-30-antigravity-goal.md](04-features/04-30-antigravity-goal.md) |
 | 4.31 AI 回答代码块一键复制（语言标签 + 复制按钮） | [04-31-code-block-copy.md](04-features/04-31-code-block-copy.md) |
 | 4.32 computer use 桌面控制（受管桌面自动化，Windows-only；UIA/SendInput、截图坐标自动映射、侧车自愈与等待工具） | [04-32-computer-use.md](04-features/04-32-computer-use.md) |
 | 4.33 快捷键体系（应用内全局 / Composer / ChatView + 设置页说明） | [04-33-keyboard-shortcuts.md](04-features/04-33-keyboard-shortcuts.md) |

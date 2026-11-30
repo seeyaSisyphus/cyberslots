@@ -1,6 +1,6 @@
 # AGENTS.md
 
-CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端（codex / kimi / opencode / omp）。
+CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端（claude / codex / kimi / opencode / omp / pi / dsh / antigravity）。
 主进程 `src/main`，渲染层 `src/renderer/src`（React + Tailwind + zustand），共享类型 `src/shared`。
 
 各子系统架构与模块职责详见 [`docs/agents/architecture.md`](docs/agents/architecture.md)。
