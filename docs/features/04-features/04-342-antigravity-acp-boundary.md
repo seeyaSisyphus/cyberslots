@@ -687,6 +687,36 @@ Swarm 场景下两者叠加即成循环：Worker 429 → 主会话红卡 → `/u
 
 **行为口诀**：**「回合没结束也要自己去找绑定；一条通知只认一轮（时间戳 + 正文），复醒要换波次键 —— 旧键只配躺在墓碑里」**。
 
+## 33. 2026-11-29 → 2026-11-30：agy `1.5.18` → `1.5.19` → `1.5.20` 连续观察期晋级（零协议差异 · 零适配器改动 · 模型目录 5→11 为唯一语义来源）
+
+**背景**：用户提出「`/engine-upgrade` agy 引擎更新了做好适配」。`engine:doctor --status --engine antigravity` 停在 `T1 | 1.5.18 | probe | PROMOTED_PROBATION`，本机 `agy --version` 已是 `1.5.19`。本对话完成 `1.5.18 → 1.5.19` 的真机取证与观察期晋级；同日后续会话沿用同一写口把观察期继续推进到 `1.5.20`（本节按演进收尾，当前 live 状态以 `1.5.20` 为准）。两次跃迁判级均为 **Class-A 零适配**：`src/main/engine/antigravity/**` 零改动，最低支持版本 `1.5.3` 不动。
+
+**握手与能力面核对（0 token）**：
+
+- `initialize` / `session/new`：`protocolVersion: 1`、`agentCapabilities`（`loadSession` / `promptCapabilities.image+embeddedContext` / `sessionCapabilities.resume|close|load|list|additionalDirectories` / `auth.logout` / `_meta.antigravity.tier` 与 `systemPrompt.append`）、`modes` 四档、`configOptions`（`model` / `thought_level` 含 `xhigh` / `mode`）与 `available_commands_update` 24 条斜杠命令，`1.5.19` / `1.5.20` 与 `1.5.18` 逐项同形；`agy changelog` / `agy --help` / `agy acp --help` 无新增 ACP 方法或开关。
+- `1.5.20` 的唯一语义变化在**数据面**：`models.availableModels` 由 5 基模型扩到 11（新增 `gemini-4-neon` / `gemini-4-carbon` / `gemini-4-argon` / `gemini-pro-orchestrator-neon` / `gemini-pro-orchestrator-argon` / `gemini-pro-orchestrator`，`claude-sonnet-4-6` → `claude-sonnet-5-5`、`claude-opus-4-6-thinking` → `claude-opus-5-5`），上游默认模型由 `gemini-4-hydrogen` 变为 `gemini-4-neon`。适配器按 canonical 基名 + effort 后缀解析，全部走既有 `models.update` / `thinking.update` 路径，解码器零改动。
+
+**S1b 未支持/降级能力复查**：
+
+- `1.5.19` 的复查级别为 `required`，触发源是 `subagent/snapshot.json` 新增 `sideChannelSchema`（`antigravity.subagent.brain` 13 键：`cache_read_tokens` / `content` / `created_at` / `input_tokens` / `model` / `output_tokens` / `source` / `status` / `step_index` / `thinking` / `tool_calls` / `tool_calls[].name` / `type`），经核对属 `1.5.18` 基线录制早于该字段入库的**采集缺口**，不是上游新增能力面。
+- 21 项 `unsupported`（`goal` / `goalLiveEdit` / `steer` / `steerCancel` / `compact` / `swarm` / `tower` / `subagentRoles` / `builtinAgentSwitches` / `builtinAgentTakeovers` / `nativeSlashCommand` / `nativeSkillPrompt` / `nativeInject` / `nativeDocumentAttach` / `modelDocDetection` / `inFlightUsage` / `goalState` / `swarmState` / `towerState` / `steerAck` / `contextLostSignal`）、2 项 `emulated`（`fork` / `commandCatalog`）、`SUBAGENT_CARD_FIELDS.name` 与 `compact` unrecordable 维持原判；`1.5.20` 的 `sideChannelSchema` 13 键未变，S1b 级别降为 `none`。`engine-capability-evidence --check --engine antigravity`：`proven=0` / `unproven=3`（`totalTokens` / `totalDurationMs` / `totalToolUseCount`，已有基线豁免）、`contradiction=0` / `regressions=0` / `sideChannelErrors=0`。
+
+**取证与晋级（同一写口，两次原子事务）**：
+
+- `1.5.19`：12 个 T1 场景（`approval` / `background` / `basic-turn` / `cancel` / `edit` / `plan` / `question` / `question-multi` / `resume` / `shell` / `shell-error` / `subagent`）以探针 `gemini-3.8-flash` 真机录制（`engineVersionSource=probe`）：wire 结构差异 0、census 零新增/消失/未分类帧、`candidate-eval` 12/12 `drive=ok`。staging `expected.json` 差异只有三类：① 会话前段 `config_option_update`（`models.update` / `thinking.update` / `modes.update`）与 `commands.update` / `usage_update` / `session.meta` 的到达顺序；② `question` 的 `tool_call` 以 `pending` 开卡、`elicitation/create` 后直接 `completed` 收卡，`events` 35 → 37（`ask_user` / `tool_call` / `text` / `turn_end` 消息不变）；③ `subagent` 本回合省略后置一段 thinking，`events` 38 → 37，task 派发卡（`background:true` / `bgTracking:live` / `taskPrompt`）与 `turn_end` 完整。`--promote --write --accept-review … --accept-capability-audit …`：夹具刷为 `1.5.19`、`1.5.18` 全量归档 `test/snapshots/_archive/antigravity/1.5.18/`、台账 `1.5.19 live(probation)`（`evidenceSha256=ddf67f71…`）、观察期 `antigravity: ['1.5.19']`、覆盖总表 12 格同步 `1.5.19`。
+- `1.5.20`（同日后续）：12 场景同形取证，wire 结构差异 0、census 0、S1b `none`；staging 的 `SEMANTIC_CHANGED` 全部来自模型目录扩容（`events[1/4/11/14].available` 5→11、`events[1].current` 与 `events[2].model` 随默认模型变为 `gemini-4-neon`），12 场景同构、无卡型增减；`cancel` / `resume` / `shell` / `subagent` 另含 `commands.update` 与 `usage_update` / `session.meta` 的相对顺序互换（契约 598 非不变量）。`--promote --write`：`1.5.19 → superseded`、`1.5.20 live(probation)`（`evidenceSha256=c2c0137b…`）、观察期 `['1.5.20']`、`1.5.19` 归档 `test/snapshots/_archive/antigravity/1.5.19/`。
+- 归档回滚校验：`1.5.12` / `1.5.13` / `1.5.14` / `1.5.17` / `1.5.18` / `1.5.19` 全量回放通过；`1.5.8` 因历史已撤 `steer` 场景按预期 `false`。`rollbackCompatible: true` / `wireCompatible: false` 如实记账（当前适配器只承诺消费现役夹具，历史 wire 回放另行验证）。
+
+**验证**：
+
+- 本对话（`1.5.19` 夹具）：`npm run typecheck` 四段（node / web 含全链静态门禁 / mobile / tests）exit 0；`src/main/engine/antigravity/` + `antigravity.replay` + `publicPipeline.antigravity` / `engineCompatibility.antigravity` + `projectionParity` / `journey` / 认证与覆盖锚点 **44 文件 / 632 例全绿**；`productionComposition.smoke -t "antigravity · "` **2/2**；`engine:lifecycle:guard` / `verify:artifacts` / `oxlint` 通过；`run-gates engine-upgrade --engine antigravity` 19 条中 16 条通过，3 条红项均为既有基线或他会话在途（`engine-fixture:guard` 的 `9abb31ee` dsh 历史提交、`engine:compat:guard` 存量测试断言、`codex@0.172.0` 台账 sha），与 antigravity 变更无关。
+- 文档收尾按当前 `1.5.20` 夹具复跑：`antigravity.replay` **24/24**、覆盖表 `--check --fail-on-drift` 通过（136 格，drift 4 均为并行会话在途）、`engineCertification.snapshots` **24/25**（唯一红项仍是并行会话 `codex@0.172.0` 台账 sha 与在途夹具错位，`antigravity@1.5.20` 断言全过）。按契约 417 **未跑全量**。
+- **待用户实测**：① 设置 › 引擎显示 `antigravity 1.5.20` 且观察期为非阻断提示；② 新建会话完成普通问答 + 工具审批 + 提问卡 + 子代理/后台任务，卡片终态与 `turn_end` 用量正常；③ 重启 `resume` 续接；④ 模型下拉出现 11 个基模型（含 `gemini-4-neon` / `claude-sonnet-5-5`）并可切换、思考档仍为四档。
+
+**关键文件**：`src/shared/engineCertification.ts`、`scripts/engine-certification-ledger.json`、`scripts/engine-scenario-coverage.json`、`test/snapshots/antigravity/**`、`test/snapshots/_archive/antigravity/{1.5.18,1.5.19}/**`、`src/shared/engineCertification.test.ts`、`test/engineCertification.snapshots.test.ts`。
+
+**行为口诀**：**「补丁版也要走完真机取证；握手同形 + wire 结构 0 就零适配 —— 模型目录扩条只是数据面，别动解码器；被后续版本超越的观察期按台账 superseded 记账」**。
+
 ## 行为口诀
 
 **「对话只走 ACP，额度只读 stream-json；账号按槽隔离，退出先删再改账；额度通知认末尾，真实原因读本回合；工具身份看结构，后台管理不冒充子代理；空回执不是终态，子会话消息才收卡；额度失败要连座收卡，迟到帧不许复活；Worker 失败只收自己那张卡，通用 429 只是暂时不是没额度；自起接续有产出，统计行照常出；能 resume 就不 load，回放没静不派发；yolo 提问中段也续流；回合挂着也要找绑定，收口前先读最终日志；一条通知只认一轮，复醒换波次键；Google 凭据只走官仓 `agy`，受限永久锁死，后台低频串行、Cron 禁自动切号」**
