@@ -3872,6 +3872,15 @@
         "src/main/engine/session/sessionRuntimeLifecycle.ts",
         "src/main/engine/antigravity/antigravityRecovery.ts"
       ]
+    },
+    "730": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/WebDebugDrawer.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/WebDebugDrawer.tsx"
+      ]
     }
   }
 }
