@@ -1,5 +1,32 @@
 # 4.12 引擎层
 
+## 引擎 CLI 升级的「真实活动」超时与在途状态恢复：npm 安装按日志增长判停滞（2 分钟）· 总上限 45 分钟 · 进度与终态随快照下发，设置页重挂载不再只剩「Updating」（2026-12-01，功能设计遗漏补齐）
+
+**背景与现场**：用户报「opencode 引擎升级，我点击后回到对话再回到设置，就只有 Updating 这个信息了，现在好像卡住了」。截图里 opencode 行显示 `2.4.1 → 2.4.3` + 「Updating」，兼容性诊断卡也显示升级中；主日志时间线为 `22:37:30` 开始 → `22:42:33` `engine CLI upgrade timed out` → `22:42:41` 自动回滚到 `2.4.1`；版本始终停在 `2.4.1`。
+
+**判据：两处功能设计遗漏（非纯代码 bug）** ——
+
+1. **npm 安装只按「固定墙钟」规划，没规划「慢但仍在动」与「挂死」的区分** —— `@opencode/cli` 本体只有 8KB，真正的二进制在 13 个平台 optionalDependencies 里；其中 linux-x64 的 4 个包只声明 `os:["linux"], cpu:["x64"]`（不区分 glibc / musl、不区分 AVX2），npm 四个全装：每个解包 263MB、压缩 130MB ⇒ 单次升级约 520MB。实测该镜像当时 130MB / 294s ≈ 440KB/s，npm 缓存里 `cli-linux-x64-2.4.3.tgz` 落盘于 `22:42:29`（离 5 分钟上限只剩 4 秒），即正常下载被墙钟在 4/5 处杀掉。npm 非 TTY 下不打印进度条，旧实现既无字节进度、也无真实活动判据，「慢下载」和「连接挂死」完全同形。
+2. **长耗时操作的在途状态只规划了「组件内存」** —— `progress` / `failures` / `notes` 全是 `EngineCliVersionSection` 的局部 state，而设置页是「关即卸载」的覆盖层（`SettingsView` 直接 `return null`）。离开再回来时只能从主进程快照拿到 `updating: ['opencode']`，行内进度行因 `isUpdating && live` 缺 `live` 而整块不渲染 ⇒ 只剩一句「升级中」；超时终态到达时页面已卸载，失败原因（npm 超时、已自动回滚）也就永远没有入口展示，用户看到的是「无声恢复成 Update 按钮」。
+
+**改法（主进程活动真源 + 账本化 + 双端呈现）** ——
+
+- **npm 侧活动真源（`src/main/engine/cliUpdateDiscovery.ts`）**：新增 `npmCacheDir()`（env `npm_config_cache` 优先，否则 `~/.npm`）与 `newestNpmDebugLog()` —— npm 每条网络 / 解包动作都会追加写入 `<cache>/_logs/*-debug-0.log`，取 `sinceMs` 之后最近被写过的那个文件及其字节数。
+- **停滞超时与进度推送（`src/main/engine/cliUpdateExecutors.ts` / `cliUpdateState.ts`）**：`spawnNpmInstall` 由 `spawnProbe(5min)` 改为 `spawnProbeWithProgress` —— `NPM_INSTALL_TIMEOUT_MS` 由 5 分钟放宽到 **45 分钟**（总上限兜底），新增 `NPM_INSTALL_STALL_TIMEOUT_MS = 2 分钟`；每 1s tick 观测日志字节增长，有增长即续命并推 `{ phase: 'installing', via: 'npm', receivedBytes, bytesPerSec }`；**日志量不是下载量，`totalBytes` 缺省，UI 不画百分比**；同时把 `spawnNpmInstall` 的 kill 句柄接进 `aborters`（npm 安装阶段此前不可取消）。
+- **停滞与总上限文案分岔（`engineCliUpdate.ts` / `cliUpdateRollback.ts`）**：`res.stalled` 为真时输出「npm 安装 N 分钟无任何进展（无输出、npm 日志无新增），通常是镜像无响应或连接挂死，可更换更新源后重试」；否则仍报「npm 安装超时（M 分钟）」。回退安装走同一口径。
+- **在途进度与终态账本（`cliUpdateState.ts` / `engine.ipc.ts` / `src/shared/domain/engine.ts`）**：新增 `progressCurrent`（每引擎最新一次完整进度，`beginProgress` / `endProgress` 同步清空）与 `terminals`（每引擎最近一次终态，附 `endedAt` 时间锚；新操作与入队时清除）；`EngineCliVersionsSnapshot` 增 `progress` / `terminals`，`EngineCliUpdateResult` 增 `endedAt`，`EngineCliUpdateProgress.via` 增 `'npm'`，随 `engine-cli:versions-get` 一并下发。
+- **重挂载恢复（`src/renderer/src/components/EngineCliVersionSection.tsx`）**：新增 `adoptSnap()` —— 按主进程 `startedAt` / `updatedAt` / `endedAt` 判代次恢复在途进度与错过的失败卡；进度推送与 `clearProgress` 改用**代次（`startedAt`）判据**，不再用本地 `Date.now()` 当界（否则会吞掉紧接着发起的新代次）。npm 通道行内显示「npm 安装」徽标 + 「npm 活动 N（日志量，非下载量）」，保持不确定态脉冲条。
+- **审计卡同步（`SettingsEngineCards.tsx`）**：`CompatAuditCard` 也消费快照里的回退终态，回退失败原因在重进设置后仍可见。
+- **i18n（`src/renderer/src/i18n/domains/settings.ts`）**：新增 `cliNpmInstall`（npm 安装 / npm install）与 `cliNpmActivity`（npm 活动 {size}（日志量，非下载量）/ npm activity {size} (log volume, not download bytes)）中英双语。
+
+**关键文件**：`src/main/engine/cliUpdateDiscovery.ts`、`src/main/engine/cliUpdateExecutors.ts`、`src/main/engine/cliUpdateState.ts`、`src/main/engine/engineCliUpdate.ts`、`src/main/engine/cliUpdateRollback.ts`、`src/main/ipc/engine.ipc.ts`、`src/shared/domain/engine.ts`、`src/renderer/src/components/EngineCliVersionSection.tsx`、`src/renderer/src/components/SettingsEngineCards.tsx`、`src/renderer/src/i18n/domains/settings.ts`。
+
+**验证**：定向 `npx vitest run src/main/engine/spawnProbe.test.ts src/main/engine/engineCliUpdate.test.ts src/main/engine/cliUpdateRollback.test.ts src/renderer/src/components/EngineCliVersionSection.test.tsx src/renderer/src/components/SettingsEngineCards.rollback.test.tsx` → **5 文件 / 210 例全绿**（新增：长下载零 stdout 只靠外部字节增长不被停滞误杀、进展中途停止仍中止、npm 停滞文案、终态入账本、新操作清旧终态、重挂载恢复 npm 进度且无百分比、重挂载补回失败卡、终态不重复挂卡）；`npm run typecheck` 四段 exit 0（含 `check-reuse` / `ui-guard` / `arch-budget` / `contract-verify` / `agents-md` 全链静态门禁）；**真机探针**：用真实 `spawnNpmInstall` 把 `@opencode/cli@2.4.3` 装到临时 prefix，`status=0`，产出 3 条 `via=npm` 进度、日志量 `3888 → 5036 → 8532` 单调递增并带速率 —— 证明「npm 日志在安装期间持续增长」这一停滞判据前提在真实 npm 上成立；暖缓存下完整安装实测 **9.4s**、产物 `opencode v2.4.3`。按契约 417 **未跑全量**。
+
+**待用户实测**：① 设置 › 引擎 › opencode 点 `Update`（四份 tarball 已暖缓存，应约 10 秒完成），行内应出现「安装中 / npm 安装 / npm 活动 …（日志量，非下载量）」而非只有 Updating；② 升级途中切回对话再回设置，进度应原样恢复；若失败，行下应挂出原因卡（「无进展」或「超时」+ 是否已自动回滚），不再无声回到 Update 按钮；③ 慢网 / 镜像挂死时，连续 2 分钟无任何活动才中止，不会再在下载到 4/5 时被 5 分钟墙钟杀掉。
+
+**行为口诀**：**「墙钟只配当兜底，停滞才该杀 —— 判据要盯真实活动（npm 自己的日志）；设置页关了就卸载，进度与失败必须存在主进程账本里」**。
+
 ## pi `1.6.0` → `1.7.0` 对接与观察期认证晋级：wire 纯加性（仅 `responseModel` 可选元数据）· 12 场景真机取证零适配 · 录制器正常 dispose 不再误判 steer 未回 idle（2026-12-01，引擎版本跃迁与工具链功能设计遗漏补齐）
 
 **背景与判据**：用户先提「pi 引擎更新了做好适配」，升级完成后又要求「刚完成升级，重新跑」。`engine:doctor --status --engine pi` 报清单 `1.6.0`（`PROMOTED_PROBATION`），零消耗 `engine-wire-recorder --preflight` 探到本机 CLI **`1.7.0`**（minor）。上游 `v1.6.0..v1.7.0` 逐文件核查：RPC 只改 JSONL 分包读取（含图片的大行从平方级降到线性）与退出清理，**没有新增 plan / 后台 / 审批 / 子代理通道**；breaking 只有移除安装遥测；`models.schema.json` 新增图片输出计费，而 `imageOutput` 是 `output` 的子集，适配器按 `output` 归一不会双计。判定 Class-A 零适配，Pi 解码器与适配器均未改。

@@ -3988,6 +3988,20 @@
         "src/main/engine/changeTrackerUndo.ts",
         "src/main/engine/shadowGit.ts"
       ]
+    },
+    "739": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/engineCliUpdate.test.ts",
+        "src/main/engine/spawnProbe.test.ts",
+        "src/renderer/src/components/EngineCliVersionSection.test.tsx"
+      ],
+      "owner": [
+        "src/main/engine/cliUpdateExecutors.ts",
+        "src/main/engine/cliUpdateState.ts",
+        "src/main/ipc/engine.ipc.ts",
+        "src/renderer/src/components/EngineCliVersionSection.tsx"
+      ]
     }
   }
 }

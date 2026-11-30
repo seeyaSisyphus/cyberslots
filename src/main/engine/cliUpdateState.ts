@@ -10,6 +10,7 @@ import type {
   EngineCliUpdateResult,
   EngineCliVersionInfo,
   EngineId,
+  PartialEngineMap,
 } from '@shared/types';
 import { log } from '../log/logger';
 import { blockersForLog } from './cliUpdateBusyGate';
@@ -19,7 +20,13 @@ import type { SpawnProbeResult } from './spawnProbe';
 export const DEFAULT_SELF_UPDATE_TIMEOUT_MS = 45 * 60_000;
 export const SELF_UPDATE_STALL_TIMEOUT_MS = 2 * 60_000;
 export const STALE_ARTIFACT_MS = 24 * 60 * 60_000;
-export const NPM_INSTALL_TIMEOUT_MS = 5 * 60_000;
+/** npm 安装：总上限（45 分钟，覆盖 520MB 平台二进制包在 200KB/s 下的最差情况）
+ *  与「停滞超时」并列 —— 实测 opencode 2.4.3 在 npmmirror 440KB/s 时要 ~20 分钟，
+ *  原先 5 分钟墙钟会在 4/5 处把正常下载杀掉并触发无谓回滚。 */
+export const NPM_INSTALL_TIMEOUT_MS = 45 * 60_000;
+/** npm 安装的停滞上限：连续 2 分钟**无输出、且 npm debug 日志字节不增长**才中止。
+ *  npm 侧活动真源 = 它自己写的日志（见 `newestNpmDebugLog`）。 */
+export const NPM_INSTALL_STALL_TIMEOUT_MS = 2 * 60_000;
 export const FAILURE_TAIL_LINES = 12;
 export const FAILURE_TAIL_CHARS = 8_000;
 export const SELF_ROLLBACK_UNSUPPORTED = 'unsupported';
@@ -83,7 +90,8 @@ export interface DirectOutcome {
 }
 
 export interface NpmInstallRun {
-  res: SpawnProbeResult;
+  /** 流式入口的应答：`stalled` 区分「停滞中止」与「总上限超时」（编排层文案据此分岔）。 */
+  res: SpawnProbeResult & { stalled?: boolean };
   executed: boolean;
 }
 
@@ -155,7 +163,7 @@ export interface EngineCliUpdateOptions {
 export interface ProgressPatch {
   phase: EngineCliUpdatePhase;
   action?: 'upgrade' | 'rollback';
-  via?: 'updater' | 'direct';
+  via?: 'updater' | 'direct' | 'npm';
   receivedBytes?: number;
   totalBytes?: number;
   bytesPerSec?: number;
@@ -176,17 +184,28 @@ const progressStartedAt = new Map<EngineId, number>();
 const progressAction = new Map<EngineId, 'upgrade' | 'rollback'>();
 export const progressLast = new Map<EngineId, { at: number; phase: EngineCliUpdatePhase }>();
 
+/** 当前在途进度快照（含最新一次 `emitProgress` 的完整载荷）。
+ *  设置页关闭期间进度事件丢失，重挂载时直接读这份账本恢复行内进度。 */
+const progressCurrent = new Map<EngineId, EngineCliUpdateProgress>();
+
+/** 在途进度快照（随 `engine-cli:versions-get` 一起下发）。 */
+export function engineCliUpdateProgressSnapshot(): PartialEngineMap<EngineCliUpdateProgress> {
+  return Object.fromEntries(progressCurrent) as PartialEngineMap<EngineCliUpdateProgress>;
+}
+
 export function beginProgress(engine: EngineId, action?: 'upgrade' | 'rollback'): void {
   progressStartedAt.set(engine, Date.now());
   if (action) progressAction.set(engine, action);
   else progressAction.delete(engine);
   progressLast.delete(engine);
+  progressCurrent.delete(engine);
 }
 
 export function endProgress(engine: EngineId): void {
   progressStartedAt.delete(engine);
   progressAction.delete(engine);
   progressLast.delete(engine);
+  progressCurrent.delete(engine);
 }
 
 export function emitProgress(engine: EngineId, patch: ProgressPatch, force = false): void {
@@ -218,6 +237,7 @@ export function emitProgress(engine: EngineId, patch: ProgressPatch, force = fal
     startedAt: progressStartedAt.get(engine) ?? now,
     updatedAt: now,
   };
+  progressCurrent.set(engine, progress);
   try {
     onEngineCliUpdateProgress?.(progress);
   } catch (err) {
@@ -289,6 +309,8 @@ export function resetEngineCliUpdateRunning(): void {
   progressStartedAt.clear();
   progressAction.clear();
   progressLast.clear();
+  progressCurrent.clear();
+  terminals.clear();
 }
 
 export const queued = new Map<
@@ -324,8 +346,28 @@ export function setEngineCliUpdateOutcomeListener(
   onEngineCliUpdateOutcome = fn;
 }
 
+/** 每个引擎最近一次升级/回退终态：设置页关闭期间事件丢失，重挂载靠它补回失败卡
+ *  （含 npm 超时、已自动回滚等）。只记最近一条；新操作开始时清除。 */
+const terminals = new Map<EngineId, EngineCliUpdateResult & { endedAt: number }>();
+
+export function recordEngineCliTerminal(outcome: EngineCliUpdateResult): void {
+  terminals.set(outcome.engine, { ...outcome, endedAt: Date.now() });
+}
+
+/** 新操作（含入队）开始时丢弃旧终态，避免上一轮的失败卡盖住本次进行中状态。 */
+export function clearEngineCliTerminal(engine: EngineId): void {
+  terminals.delete(engine);
+}
+
+/** 终态快照（随 `engine-cli:versions-get` 下发）。 */
+export function engineCliUpdateTerminals(): PartialEngineMap<EngineCliUpdateResult> {
+  return Object.fromEntries(terminals) as PartialEngineMap<EngineCliUpdateResult>;
+}
+
 export function emitEngineCliUpdateOutcome(outcome: EngineCliUpdateOutcome): void {
+  // busy 是「已有升级在跑」的入口拒绝，不改变任何状态，不覆盖已有终态。
   if (outcome.code === 'busy') return;
+  if (!outcome.queued) recordEngineCliTerminal(outcome);
   try {
     onEngineCliUpdateOutcome?.(outcome);
   } catch (err) {

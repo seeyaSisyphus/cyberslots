@@ -421,6 +421,88 @@ describe('EngineCliVersionSection：状态呈现', () => {
     expect(text).not.toContain('排队中');
   });
 
+  it('重挂载：快照自带在途进度 → 不再只剩「升级中」，npm 通道显示日志量且不画百分比', async () => {
+    // 用户实测：点升级后离开设置页再回来，只剩 Updating。进度是组件局部 state，
+    // 必须靠快照的 `progress` 字段恢复（npm 通道是日志量，绝不能冒充下载百分比）。
+    installApi({
+      versions: [base({ engine: 'opencode', state: 'outdated', current: '2.4.1', latest: '2.4.3' })],
+      updating: ['opencode'],
+      queued: [],
+      progress: {
+        opencode: {
+          engine: 'opencode',
+          phase: 'installing',
+          via: 'npm',
+          receivedBytes: 12_288,
+          startedAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_010_000,
+        },
+      },
+    });
+    const text = await renderSection();
+    expect(text).toContain('安装中');
+    expect(text).toContain('npm 安装');
+    expect(text).toContain('npm 活动');
+    expect(text).toContain('日志量');
+    // 没有 totalBytes → 不确定态，不出现任何百分比读数。
+    expect(document.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBeNull();
+    // npm 安装阶段不给取消（主进程也拒绝），但阶段与活动必须可见。
+    expect(text).toContain('升级中');
+  });
+
+  it('重挂载：快照带错过的失败终态 → 补回失败卡与原因（npm 超时不再无声消失）', async () => {
+    // 用户实测：npm 超时后离开对话再回设置，只剩 Update 按钮、没有失败原因。
+    installApi({
+      versions: [base({ engine: 'opencode', state: 'outdated', current: '2.4.1', latest: '2.4.3' })],
+      updating: [],
+      queued: [],
+      terminals: {
+        opencode: {
+          ok: false,
+          engine: 'opencode',
+          from: '2.4.1',
+          to: '2.4.3',
+          code: 'npm-failed',
+          message: 'npm 安装 2 分钟无任何进展（无输出、npm 日志无新增），已中止。',
+          rolledBack: true,
+          endedAt: 1_700_000_020_000,
+        },
+      },
+    });
+    const text = await renderSection();
+    expect(text).toContain('升级失败');
+    expect(text).toContain('无任何进展');
+    // 失败卡给重试入口（而不是只剩行尾的 Update）。
+    expect([...document.body.querySelectorAll('button')].some((b) => (b.textContent ?? '').includes('重试'))).toBe(true);
+  });
+
+  it('已在本实例收尾的终态不因快照重放而重复挂卡', async () => {
+    const terminal: EngineCliUpdateResult = {
+      ok: false,
+      engine: 'kimi',
+      code: 'npm-failed',
+      message: 'npm 安装超时',
+      endedAt: 1_700_000_030_000,
+    };
+    const snap: EngineCliVersionsSnapshot = {
+      versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0' })],
+      updating: [],
+      queued: [],
+      terminals: { kimi: terminal },
+    };
+    installApi(snap);
+    await renderSection();
+    // 事件先被本实例消费一次（applyTerminal 记账 endedAt）。
+    await emitDone(terminal);
+    // 再次 load 拿到同一条终态：不应重复 setFailures（不重复渲染/不抖动）。
+    const before = document.body.textContent ?? '';
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(document.body.textContent ?? '').toBe(before);
+    expect(document.body.textContent ?? '').toContain('npm 安装超时');
+  });
+
   it('取消排队后立即重拉快照，行回到可升级', async () => {
     const first: EngineCliVersionsSnapshot = {
       versions: [base({ engine: 'kimi', state: 'outdated', current: '1.0.0', latest: '2.0.0' })],

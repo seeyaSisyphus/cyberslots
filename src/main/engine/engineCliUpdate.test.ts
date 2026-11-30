@@ -27,8 +27,10 @@ import {
   cancelQueuedEngineCliUpdate,
   computeAllEngineCliPlans,
   computeEngineCliPlan,
+  engineCliUpdateProgressSnapshot,
   engineCliUpdateQueued,
   engineCliUpdateRunning,
+  engineCliUpdateTerminals,
   flushQueuedEngineCliUpdate,
   resetEngineCliUpdateQueue,
   resetEngineCliUpdateRunning,
@@ -44,6 +46,8 @@ import {
   type EngineCliUpdateDeps,
 } from './engineCliUpdate';
 import { explainNpmFailure, parseOmpUpdateCheck } from './engineCliUpdateParsers';
+import type { SpawnProbeProgressOptions } from './spawnProbe';
+import { NPM_INSTALL_STALL_TIMEOUT_MS, NPM_INSTALL_TIMEOUT_MS } from './cliUpdateState';
 import { ENGINE_CERTIFIED_VERSIONS } from '@shared/engineCertification';
 import { log } from '../log/logger';
 import { ENGINE_LABELS, type EngineCliUpdateProgress, type PartialEngineMap } from '@shared/types';
@@ -62,6 +66,16 @@ vi.mock('./npmGlobal', async (importOriginal) => {
       }
       return undefined;
     },
+  };
+});
+
+// npm debug 日志观测：受控（真机行为由真实安装验证；这里不扫 ~/.npm/_logs）。
+const npmLogStub = vi.hoisted(() => ({ size: 0 }));
+vi.mock('./cliUpdateDiscovery', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./cliUpdateDiscovery')>();
+  return {
+    ...actual,
+    newestNpmDebugLog: () => (npmLogStub.size > 0 ? { path: '/tmp/npm-debug-0.log', size: npmLogStub.size } : undefined),
   };
 });
 
@@ -208,6 +222,7 @@ beforeEach(() => {
   resetEngineCliUpdateQueue();
   resetEngineCliUpdateStableInfo();
   resetEngineCliUpdateRunning();
+  npmLogStub.size = 0;
   setEngineCliUpdateOutcomeListener(undefined);
   setEngineCliUpdateProgressListener(undefined);
   resumableStub.resolveReleaseAsset.mockReset();
@@ -226,6 +241,20 @@ beforeEach(() => {
   spawnProbeStub.fn.mockResolvedValue({ status: 0, stdout: 'added 1 package', stderr: '', timedOut: false });
   primeNpm();
 });
+
+/** 从共用 stub 的调用表里取 npm **安装**那次的流式选项。
+ *  运行时收窄：`args.includes('install')` + 第二参是对象（spawnProbe 的纯毫秒签名被排除）。 */
+function installOptionsOf(calls: unknown[][]): SpawnProbeProgressOptions {
+  for (const call of calls) {
+    const [spec, second] = call;
+    if (typeof spec !== 'object' || spec === null) continue;
+    if (!('args' in spec) || !Array.isArray(spec.args) || !spec.args.includes('install')) continue;
+    if (typeof second !== 'object' || second === null) continue;
+    // 到这一步就是 spawnProbeWithProgress 的选项对象（spawnProbe 的第二参是 number）。
+    return second as SpawnProbeProgressOptions;
+  }
+  throw new Error('npm install 调用未找到');
+}
 
 describe('packageFromShimText — 从 npm shim 文本反查包名', () => {
   it('Windows .cmd 形态（node_modules\\<pkg>\\...）', () => {
@@ -1040,9 +1069,10 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     const res = await runEngineCliUpdate('claude', settings, d, { enforceCertification: true });
     expect(res.code).not.toBe('uncertified');
     expect(res.to).toBe('2.1.331');
+    // npm 安装第二参是流式选项（停滞窗 + 硬上限 + onTick），不再是裸毫秒数。
     expect(spawnProbeStub.fn).toHaveBeenCalledWith(
       expect.objectContaining({ args: expect.arrayContaining(['@anthropic-ai/claude-code@2.1.331']) }),
-      expect.any(Number),
+      expect.objectContaining({ timeoutMs: NPM_INSTALL_TIMEOUT_MS, stallTimeoutMs: NPM_INSTALL_STALL_TIMEOUT_MS }),
     );
 
     // 用户显式「仍要升级」→ 目标是 registry latest（不静默改成认证旧版）。
@@ -1532,6 +1562,90 @@ describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
     expect(spawnProbeStub.fn).toHaveBeenCalledTimes(2);
     const rollback = spawnProbeStub.fn.mock.calls[1]![0] as { args: string[] };
     expect(rollback.args.at(-1)).toBe('@moonshot-ai/kimi-code@1.0.0');
+  });
+
+  it('npm 安装改走停滞超时：stallTimeoutMs 生效、硬上限放宽、onTick 产出 via=npm 进度', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const events: EngineCliUpdateProgress[] = [];
+    setEngineCliUpdateProgressListener((p) => events.push(p));
+    // 首读旧版、装后读新版：恒定读数会在计划阶段就判 not-outdated，根本走不到安装。
+    const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+    let opts: SpawnProbeProgressOptions | undefined;
+    let ticked = 0;
+    // 在**安装进行中**触发 onTick（真机上由 spawnProbe 每 1s 调一次）。
+    // 升级结束后再调是无效的：finally 的 endProgress 已关闭进度账本。
+    spawnProbeStub.fn.mockImplementation(async (spec: unknown, second?: unknown) => {
+      const args = typeof spec === 'object' && spec !== null && 'args' in spec ? spec.args : undefined;
+      if (!Array.isArray(args) || !args.includes('install')) {
+        return { status: 0, stdout: '', stderr: '', timedOut: false };
+      }
+      opts = installOptionsOf([[spec, second]]);
+      npmLogStub.size = 4_096;
+      // 越过 emitProgress 的 200ms 同 phase 节流窗（编排层刚 force 推过 installing）。
+      // 用假时钟推进读数，不做真实等待；spawnProbe 已 mock，无真计时器依赖。
+      vi.useFakeTimers();
+      try {
+        vi.advanceTimersByTime(250);
+        ticked = opts.onTick?.() === true ? 1 : 0;
+      } finally {
+        vi.useRealTimers();
+      }
+      return { status: 0, stdout: 'added 1 package', stderr: '', timedOut: false };
+    });
+    await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+    // npm 安装必须带停滞窗与 onTick：旧实现是纯 spawnProbe(5min)，无进度、误杀慢下载。
+    expect(opts).toBeDefined();
+    expect(opts!.stallTimeoutMs).toBe(NPM_INSTALL_STALL_TIMEOUT_MS);
+    expect(opts!.timeoutMs).toBe(NPM_INSTALL_TIMEOUT_MS);
+    expect(ticked).toBe(1);
+    // 观测到日志增长 → 推送 via=npm 的活动进度（含 startedAt 代次标识）。
+    // 注意取**带字节数**那条：编排层进入安装时还 force 推过一条无字节的 installing。
+    const progressed = events.find((e) => e.phase === 'installing' && e.via === 'npm' && e.receivedBytes != null);
+    expect(progressed).toBeDefined();
+    expect(progressed?.receivedBytes).toBe(4_096);
+    expect(progressed?.startedAt).toBeGreaterThan(0);
+    // 日志量不是下载量：绝不给 totalBytes（UI 据此不画百分比）。
+    expect(progressed?.totalBytes).toBeUndefined();
+    // 日志没再增长 → 无进展，不续命（停滞判据依赖这个 false）。
+    expect(opts!.onTick?.()).toBe(false);
+  });
+
+  it('npm 停滞中止（stalled）→ 文案点名「无进展/日志无新增」，不是笼统墙钟超时', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    spawnProbeStub.fn.mockResolvedValueOnce({ status: null, stdout: '', stderr: '', timedOut: true, stalled: true });
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(res.code).toBe('npm-failed');
+    expect(res.message).toMatch(/无任何进展|no progress/);
+  });
+
+  it('升级终态进入账本：设置页重挂载后能从快照恢复失败原因与在途进度', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    spawnProbeStub.fn.mockResolvedValueOnce({ status: null, stdout: '', stderr: '', timedOut: true });
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(res.ok).toBe(false);
+    const terminal = engineCliUpdateTerminals().kimi;
+    // 终态带原因 + endedAt 时序锚点：重挂载实例据此补回失败卡，不再无声回到 Update。
+    expect(terminal?.code).toBe('npm-failed');
+    expect(terminal?.message).toBeTruthy();
+    expect(terminal?.endedAt).toBeGreaterThan(0);
+    // 收尾后在途进度账本必须清空，否则快照会把「进行中」复活。
+    expect(engineCliUpdateProgressSnapshot().kimi).toBeUndefined();
+  });
+
+  it('新一次升级开始时清掉上一轮终态：旧失败卡不得盖住进行中状态', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    spawnProbeStub.fn.mockResolvedValueOnce({ status: null, stdout: '', stderr: '', timedOut: true });
+    await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(engineCliUpdateTerminals().kimi?.code).toBe('npm-failed');
+    // 第二次发起（成功路径）→ 旧终态立即清除，progress 重新建立代次。
+    const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+    await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+    expect(engineCliUpdateTerminals().kimi?.ok).toBe(true);
+    expect(engineCliUpdateTerminals().kimi?.code).toBeUndefined();
   });
 
   it('命令成功但版本未变 → version-unchanged（被别处遮蔽，如实上报）', async () => {

@@ -8,7 +8,7 @@ import type { EngineCliUpdatePhase, EngineCliUpdatePlan, EngineId } from '@share
 import { sanitizeEngineUpdateRegistry } from '@shared/engineDefaults';
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { npmLaunch, npmRegistry, selfSpawnEnv } from './cliUpdateDiscovery';
+import { newestNpmDebugLog, npmLaunch, npmRegistry, selfSpawnEnv } from './cliUpdateDiscovery';
 import { isConfinedBackupPath, isSafeNativeBinaryTarget } from './cliUpdateHistory';
 import { npmAllowScripts, npmInstallTarget } from './cliUpdatePlan';
 import {
@@ -18,6 +18,7 @@ import {
   emitProgress,
   FAILURE_TAIL_CHARS,
   FAILURE_TAIL_LINES,
+  NPM_INSTALL_STALL_TIMEOUT_MS,
   NPM_INSTALL_TIMEOUT_MS,
   SELF_ROLLBACK_UNSUPPORTED,
   STALE_ARTIFACT_MS,
@@ -514,13 +515,42 @@ export function spawnNpmInstall(
     });
   }
 
-  return spawnProbe(
+  // npm 安装：停滞超时（而不是 5 分钟墙钟）。opencode 等平台二进制包要下几百 MB，
+  // 镜像 400KB/s 时正常下载就要十几分钟；原先墙钟会在 4/5 处把正常下载杀掉再自动回滚。
+  // 活动真源 = npm 自己写的 debug 日志字节增长量（非 TTY 下没有进度条输出）。
+  const startedAt = Date.now();
+  let lastBytes = 0;
+  let lastAt = Date.now();
+  let bytesPerSec = 0;
+  return spawnProbeWithProgress(
     {
       command: launch.command,
       args: launch.args,
       ...(launch.env ? { env: launch.env } : {}),
     },
-    NPM_INSTALL_TIMEOUT_MS,
+    {
+      timeoutMs: NPM_INSTALL_TIMEOUT_MS,
+      stallTimeoutMs: NPM_INSTALL_STALL_TIMEOUT_MS,
+      onSpawn: (_child, kill) => aborters.set(plan.engine, kill),
+      onTick: () => {
+        const logFile = newestNpmDebugLog(startedAt);
+        const bytes = logFile?.size ?? 0;
+        if (bytes <= lastBytes) return false;
+        const now = Date.now();
+        const dt = (now - lastAt) / 1000;
+        if (dt > 0.5) bytesPerSec = (bytes - lastBytes) / dt;
+        lastBytes = bytes;
+        lastAt = now;
+        emitProgress(plan.engine, {
+          phase: 'installing',
+          via: 'npm',
+          // 日志量（不是下载量）：只用于呈现「npm 仍在动」与速度，不画百分比。
+          receivedBytes: bytes,
+          bytesPerSec: bytesPerSec > 0 ? bytesPerSec : undefined,
+        });
+        return true;
+      },
+    },
   ).then((res) => {
     if (res.status !== 0 && !isOfficialRegistry) {
       const detail = res.stderr || res.stdout;
@@ -637,6 +667,13 @@ async function rollbackSelfUpdate(
   });
   try {
     await moveFileWithRetry(backupPath, targetPath);
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(targetPath, 0o755);
+      } catch {
+        /* 权限位失败不阻断 */
+      }
+    }
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     log.warn(

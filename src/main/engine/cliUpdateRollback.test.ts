@@ -14,7 +14,9 @@ vi.mock('../log/logger', () => ({
 }));
 vi.mock('./spawnProbe', () => ({
   spawnProbe: (...args: unknown[]) => state.spawnFn(...args),
-  spawnProbeWithProgress: vi.fn(),
+  // npm 安装走流式入口（停滞窗 + 日志进度）：必须与 spawnProbe 共用同一受控应答，
+  // 否则测试里会真的去 spawn npm。
+  spawnProbeWithProgress: (...args: unknown[]) => state.spawnFn(...args),
 }));
 vi.mock('./cliUpdateDiscovery', async (orig) => {
   const actual = await orig<typeof import('./cliUpdateDiscovery')>();

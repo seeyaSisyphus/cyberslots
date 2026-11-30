@@ -70,19 +70,23 @@ import {
   cancelEngineCliUpdate,
   cancelQueuedEngineCliUpdate,
   cancelledEngines,
+  clearEngineCliTerminal,
   emitEngineCliUpdateOutcome,
   emitProgress,
   endProgress,
+  engineCliUpdateProgressSnapshot,
   engineCliUpdateQueued,
   engineCliUpdateQueuedRollingBack,
   engineCliUpdateRollingBack,
   engineCliUpdateRunning,
+  engineCliUpdateTerminals,
   engineFamily,
   enqueue,
   FAILURE_TAIL_LINES,
   flushing,
   getObservedEngineVersion,
   isAuthoritativeInfo,
+  NPM_INSTALL_STALL_TIMEOUT_MS,
   NPM_INSTALL_TIMEOUT_MS,
   onEngineCliUpdateOutcome,
   onEngineCliUpdateProgress,
@@ -115,7 +119,10 @@ import {
 export {
   cancelEngineCliUpdate,
   cancelQueuedEngineCliUpdate,
+  clearEngineCliTerminal,
   computeEngineCliPlan,
+  engineCliUpdateProgressSnapshot,
+  engineCliUpdateTerminals,
   emitEngineCliUpdateOutcome,
   engineCliUpdateQueued,
   engineCliUpdateQueuedRollingBack,
@@ -188,13 +195,17 @@ async function runEngineCliUpdateCore(
   }
 
   const blocking = busyForEngine(engine, deps.gate);
-  if (blocking > 0) return enqueue(engine, blocking, options, blockersOf(deps.gate, engine));
+  if (blocking > 0) {
+    clearEngineCliTerminal(engine);
+    return enqueue(engine, blocking, options, blockersOf(deps.gate, engine));
+  }
 
   // 立即启动升级前，若存在反方向的陈旧排队回退项则立刻清除，防止 30s 兜底 sweep 事后静默回退；
   // 同方向排队升级在本次升级进行期间保留（避免并发 flush 误删），升级成功后于 finally 清理。
   if (queued.get(engine)?.rollbackTo) queued.delete(engine);
   running.add(engine);
   cancelledEngines.delete(engine);
+  clearEngineCliTerminal(engine);
   beginProgress(engine);
   aborters.set(engine, () => undefined);
   emitProgress(engine, { phase: 'preparing' }, true);
@@ -472,10 +483,10 @@ async function runEngineCliUpdateCore(
         }
       }
     } else {
-      emitProgress(engine, { phase: 'installing' }, true);
+      emitProgress(engine, { phase: 'installing', via: 'npm' }, true);
       destructiveStarted = true;
       markInFlight('npm');
-      const npmRun = await spawnNpmInstall(plan as NpmUpdatePlan);
+      const npmRun = await spawnNpmInstall(plan as NpmUpdatePlan).finally(() => aborters.delete(engine));
       npmExecuted = npmRun.executed;
       res = npmRun.res;
     }
@@ -487,7 +498,10 @@ async function runEngineCliUpdateCore(
     if (res.timedOut) {
       const stalledMinutes = Math.max(
         1,
-        Math.round(((method === 'self' ? exec?.stallTimeoutMs : 0) ?? SELF_UPDATE_STALL_TIMEOUT_MS) / 60_000),
+        Math.round(
+          ((method === 'self' ? exec?.stallTimeoutMs : NPM_INSTALL_STALL_TIMEOUT_MS) ?? SELF_UPDATE_STALL_TIMEOUT_MS) /
+            60_000,
+        ),
       );
       log.warn('engine.update', 'engine CLI upgrade timed out', {
         engine,
@@ -509,7 +523,12 @@ async function runEngineCliUpdateCore(
                   `Updater made no progress for ${stalledMinutes} minutes; aborted`,
                 )
               : L(`更新器超时（${timeoutMinutes} 分钟）`, `Updater timed out (${timeoutMinutes} minutes)`)
-            : L(`npm 安装超时（${timeoutMinutes} 分钟）`, `npm install timed out (${timeoutMinutes} minutes)`),
+            : res.stalled
+              ? L(
+                  `npm 安装 ${stalledMinutes} 分钟无任何进展（无输出、npm 日志无新增），已中止。通常是镜像无响应或连接挂死，可更换更新源后重试。`,
+                  `npm install made no progress for ${stalledMinutes} minutes (no output, no npm log growth); aborted. The registry mirror is likely unresponsive — try another update registry.`,
+                )
+              : L(`npm 安装超时（${timeoutMinutes} 分钟）`, `npm install timed out (${timeoutMinutes} minutes)`),
       };
       return {
         ...failure,

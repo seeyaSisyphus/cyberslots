@@ -189,8 +189,11 @@ export function EngineCliVersionSection({
   const [notes, setNotes] = useState<PartialEngineMap<NoteInfo>>({});
   // 排队动作方向：用于区分排队提示文案（「自动升级」vs「自动回退」）。
   const [queuedAction, setQueuedAction] = useState<PartialEngineMap<'upgrade' | 'rollback'>>({});
-  // 实时进度：主进程节流推送；无字节可观测时字段缺省（走不确定态）。
+  // 实时进度：主进程节流推送 + 快照恢复（设置页关即卸载，重挂载时事件已丢失）。
   const [progress, setProgress] = useState<PartialEngineMap<EngineCliUpdateProgress>>({});
+  /** 进度的 ref 镜像：clearProgress 需要读被清那一代的 `startedAt`，不能用闭包里的旧值。 */
+  const progressRef = useRef<PartialEngineMap<EngineCliUpdateProgress>>({});
+  progressRef.current = progress;
   // 升级终态后正在重拉快照的引擎：期间禁用升级/重试入口（防用旧读数再跑一次安装）。
   const [settling, setSettling] = useState<Set<EngineId>>(() => new Set());
   // 「检查更新」在途（**全表作用域**）：首屏尚无快照时以及标题栏按钮置位期间，所有行统一显示「检查中」。
@@ -310,6 +313,85 @@ export function EngineCliVersionSection({
     [],
   );
 
+  /** 失败卡（升级/回退）：行下常驻，用户自行关闭或重试。
+   *  快照的 `terminals` 也走这里，保证关闭再打开设置页后失败原因仍在。 */
+  const rememberFailure = useCallback((res: EngineCliUpdateResult): void => {
+    // queued = 引擎忙，已入队等回合收尾；not-outdated = 重算后发现已最新。
+    // 两者都既非失败也非成功，不挂任何卡。
+    if (res.ok || res.queued || res.code === 'not-outdated') return;
+    // 取消是用户主动动作：给中性提示（分片已保留时按钮是「继续下载」），不标红。
+    if (res.code === 'cancelled') {
+      setFailures((f) => ({
+        ...f,
+        [res.engine]: {
+          message: res.message ?? '',
+          action: res.action,
+          targetVersion: res.to,
+          cancelled: true,
+          resumable: res.resumable,
+          partialBytes: res.partialBytes,
+          totalBytes: res.totalBytes,
+          code: res.code,
+        },
+      }));
+      return;
+    }
+    if (!res.message) return;
+    setFailures((f) => ({
+      ...f,
+      [res.engine]: {
+        message: res.message!,
+        action: res.action,
+        targetVersion: res.to,
+        resumable: res.resumable,
+        partialBytes: res.partialBytes,
+        totalBytes: res.totalBytes,
+        code: res.code,
+      },
+    }));
+  }, []);
+
+  /** 已展示的终态时刻：快照里的 terminals 只补回「设置页关闭期间错过」的那一条，
+   *  本实例已经收尾过的（applyTerminal / rememberFailure）不重复呈现。 */
+  const terminalShownAt = useRef<PartialEngineMap<number>>({});
+
+  /** 从快照恢复本地在途进度与错过的终态。
+   *  时序判据用主进程时间戳（`startedAt` / `updatedAt` / `endedAt`），不依赖本地时钟。 */
+  const adoptSnap = useCallback((next: EngineCliVersionsSnapshot): void => {
+    setProgress((cur) => {
+      let changed = false;
+      const merged: PartialEngineMap<EngineCliUpdateProgress> = { ...cur };
+      const active = new Set<EngineId>([...(next.updating ?? []), ...(next.queued ?? [])]);
+      for (const key of Object.keys(merged) as EngineId[]) {
+        // 已不在主进程账本里的进度一律丢弃：升级已结束，不该继续显示进行态。
+        if (!active.has(key)) {
+          delete merged[key];
+          changed = true;
+        }
+      }
+      for (const [engine, p] of Object.entries(next.progress ?? {}) as Array<[EngineId, EngineCliUpdateProgress | undefined]>) {
+        if (!p) continue;
+        const prev = merged[engine];
+        // 新代次：startedAt 变了即整份采用；同代次只认更新的读数（清标记靠上面的 active 判据）。
+        if (prev && prev.startedAt === p.startedAt && prev.updatedAt > p.updatedAt) continue;
+        if (prev && prev.startedAt === p.startedAt && prev.updatedAt === p.updatedAt && prev.phase === p.phase) continue;
+        merged[engine] = p;
+        changed = true;
+      }
+      return changed ? merged : cur;
+    });
+    for (const [engine, terminal] of Object.entries(next.terminals ?? {}) as Array<[EngineId, EngineCliUpdateResult | undefined]>) {
+      if (!terminal) continue;
+      const at = terminal.endedAt ?? 0;
+      if (at <= (terminalShownAt.current[engine] ?? 0)) continue;
+      if (at <= (settledAt.current[engine] ?? 0)) continue;
+      // 仍在跑/仍在排队的引擎不该还挂着上一次的失败卡（主进程在新操作时已清，这里是双保险）。
+      if (next.updating.includes(engine) || next.queued.includes(engine)) continue;
+      terminalShownAt.current[engine] = at;
+      rememberFailure(terminal);
+    }
+  }, [rememberFailure]);
+
   // 请求代次：并发 load（例如取消排队后立刻重拉）时，旧响应不得覆盖新快照。
   const loadGen = useRef(0);
   const load = useCallback(
@@ -335,6 +417,7 @@ export function EngineCliVersionSection({
         const next = await window.cyberslots.engineCliVersionsGet(force);
         if (!mounted.current || gen !== loadGen.current) return;
         commitSnap(() => next);
+        adoptSnap(next);
       } catch {
         /* 失败保留旧快照（离线/主进程忙时不该把已有信息清空） */
       } finally {
@@ -347,7 +430,7 @@ export function EngineCliVersionSection({
         }
       }
     },
-    [commitSnap],
+    [adoptSnap, commitSnap],
   );
 
   useEffect(() => {
@@ -366,14 +449,30 @@ export function EngineCliVersionSection({
   useEffect(() => {
     const off = window.cyberslots.onEngineCliUpdateProgress?.((p) => {
       if (!mounted.current) return;
-      if (p.updatedAt <= (clearedAt.current[p.engine] ?? 0)) return;
-      setProgress((cur) => ({ ...cur, [p.engine]: p }));
+      // 已收尾代次的迟到事件：startedAt 早于本实例收尾时刻即丢弃（主进程不会为新代次
+      // 复用 startedAt，因此不会误杀新进度）。
+      if (p.startedAt <= (clearedAt.current[p.engine] ?? 0)) return;
+      // 同代次内只认更新的读数；代次切换（startedAt 变化）无条件接受。
+      setProgress((cur) => {
+        const prev = cur[p.engine];
+        if (prev && prev.startedAt === p.startedAt && prev.updatedAt >= p.updatedAt && prev.phase === p.phase) return cur;
+        return { ...cur, [p.engine]: p };
+      });
+      // 同步到本地快照，保证下一次 load 合并时同源（全局 store 由 commitSnap 维护）。
+      commitSnap((cur) =>
+        cur ? { ...cur, progress: { ...(cur.progress ?? {}), [p.engine]: p } } : cur,
+      );
     });
     return () => off?.();
-  }, []);
+  }, [commitSnap]);
 
   const clearProgress = useCallback((engine: EngineId): void => {
-    clearedAt.current[engine] = Date.now();
+    // 记录的是**被清掉那一代的主进程 startedAt**：比它新的代次一律放行。
+    // 没有进度可清时绝不留门槛 —— 否则会拿本地 Date.now() 当界，把紧接着发起的新代次
+    // （主进程 startedAt 早于它）整代吞掉。
+    const startedAt = progressRef.current[engine]?.startedAt;
+    if (startedAt !== undefined) clearedAt.current[engine] = startedAt;
+    else delete clearedAt.current[engine];
     setProgress((cur) => {
       if (!(engine in cur)) return cur;
       const next = { ...cur };
@@ -439,42 +538,6 @@ export function EngineCliVersionSection({
     [load],
   );
 
-  const rememberFailure = useCallback((res: EngineCliUpdateResult): void => {
-    // queued = 引擎忙，已入队等回合收尾；not-outdated = 重算后发现已最新。
-    // 两者都既非失败也非成功，不挂任何卡。
-    if (res.ok || res.queued || res.code === 'not-outdated') return;
-    // 取消是用户主动动作：给中性提示（分片已保留时按钮是「继续下载」），不标红。
-    if (res.code === 'cancelled') {
-      setFailures((f) => ({
-        ...f,
-        [res.engine]: {
-          message: res.message ?? '',
-          action: res.action,
-          targetVersion: res.to,
-          cancelled: true,
-          resumable: res.resumable,
-          partialBytes: res.partialBytes,
-          totalBytes: res.totalBytes,
-          code: res.code,
-        },
-      }));
-      return;
-    }
-    if (!res.message) return;
-    setFailures((f) => ({
-      ...f,
-      [res.engine]: {
-        message: res.message!,
-        action: res.action,
-        targetVersion: res.to,
-        resumable: res.resumable,
-        partialBytes: res.partialBytes,
-        totalBytes: res.totalBytes,
-        code: res.code,
-      },
-    }));
-  }, []);
-
   const clearSettling = useCallback((engine: EngineId): void => {
     setSettling((cur) => {
       if (!cur.has(engine)) return cur;
@@ -514,11 +577,20 @@ export function EngineCliVersionSection({
             ? [...new Set([...(cur.queuedRollingBack ?? []), res.engine])]
             : (cur.queuedRollingBack ?? []).filter((e) => e !== res.engine)
           : (cur.queuedRollingBack ?? []).filter((e) => e !== res.engine);
+        // 本实例已消费这次终态：快照里同步清掉进度与终态记录，后续 load 不再重复呈现。
+        const nextProgress = { ...(cur.progress ?? {}) };
+        delete nextProgress[res.engine];
+        const nextTerminals = { ...(cur.terminals ?? {}) };
+        if (res.queued) delete nextTerminals[res.engine];
+        else nextTerminals[res.engine] = res;
+        if (!res.queued) terminalShownAt.current[res.engine] = res.endedAt ?? Date.now();
         return {
           ...cur,
           versions,
           updating: cur.updating.filter((e) => e !== res.engine),
           rollingBack: (cur.rollingBack ?? []).filter((e) => e !== res.engine),
+          progress: nextProgress,
+          terminals: nextTerminals,
           queued: res.queued
             ? [...new Set([...cur.queued, res.engine])]
             : cur.queued.filter((e) => e !== res.engine),
@@ -1011,7 +1083,19 @@ export function EngineCliVersionSection({
                           {t('cliDirectDownload')}
                         </span>
                       )}
-                      {live.receivedBytes != null && live.totalBytes != null && (
+                      {live.via === 'npm' && (
+                        <span className="shrink-0 rounded bg-accent/10 px-1 text-[9.5px] text-accent">
+                          {t('cliNpmInstall')}
+                        </span>
+                      )}
+                      {/* npm 通道的字节数是 npm debug 日志量（非 TTY 下 npm 唯一可观测活动），
+                          不是下载量：只展示「仍在动」与活动速率，绝不折算百分比。 */}
+                      {live.via === 'npm' && live.receivedBytes != null && (
+                        <span className="shrink-0 font-mono tabular-nums">
+                          {t('cliNpmActivity', { size: fmtBytes(live.receivedBytes) })}
+                        </span>
+                      )}
+                      {live.via !== 'npm' && live.receivedBytes != null && live.totalBytes != null && (
                         <span className="shrink-0 font-mono tabular-nums">
                           {fmtBytes(live.receivedBytes)} / {fmtBytes(live.totalBytes)}
                         </span>

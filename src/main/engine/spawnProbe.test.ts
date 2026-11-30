@@ -64,4 +64,35 @@ describe('spawnProbeWithProgress — 停滞判定与流式输出', () => {
     expect(res.stdout).toBe('ab');
     expect(streamed).toBe('ab');
   });
+
+  it('长下载零 stdout、只有外部字节增长（npm 日志）→ 不被停滞误杀，硬超时仍兜底', async () => {
+    // 复现 2026-11-30 opencode 升级场景：520MB 平台包在 440KB/s 下要 ~20 分钟，
+    // 全程无 stdout；只有 npm debug 日志持续追加。旧 5 分钟墙钟会在中途误杀。
+    // 真计时器例外：停滞/硬超时是本模块被测行为本身，假时钟无法覆盖 killTree 的真实进程等待。
+    const started = Date.now();
+    const res = await spawnProbeWithProgress(
+      { command: process.execPath, args: ['-e', 'setTimeout(() => {}, 60_000)'] },
+      { timeoutMs: 2_200, stallTimeoutMs: 800, onTick: () => true },
+    );
+    // 外部进展一直续命 → 不是停滞，而是总上限；且必须等满总上限（证明未被 800ms 停滞杀掉）。
+    expect(res.stalled).toBe(false);
+    expect(res.timedOut).toBe(true);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2_000);
+  });
+
+  it('外部进展中途停止 → 恢复停滞判定并中止（不是续命一次就永久豁免）', async () => {
+    // 真计时器例外：同上，被测对象就是真实时钟上的停滞判定与进程树退出。
+    let active = true;
+    const started = Date.now();
+    const timer = setTimeout(() => { active = false; }, 1_200);
+    const res = await spawnProbeWithProgress(
+      { command: process.execPath, args: ['-e', 'setTimeout(() => {}, 60_000)'] },
+      { timeoutMs: 60_000, stallTimeoutMs: 800, onTick: () => active },
+    );
+    clearTimeout(timer);
+    expect(res.stalled).toBe(true);
+    expect(res.timedOut).toBe(true);
+    // 1.2s 有进展 + 0.8s 停滞窗，总耗时应远小于 60s 硬上限。
+    expect(Date.now() - started).toBeLessThan(20_000);
+  });
 });

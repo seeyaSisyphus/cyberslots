@@ -15,10 +15,12 @@ import { engineCliReadingFromSnapshot, engineCliReadingsFromSnapshot } from '../
 import {
   cancelEngineCliUpdate,
   computeAllEngineCliPlans,
+  engineCliUpdateProgressSnapshot,
   engineCliUpdateQueued,
   engineCliUpdateQueuedRollingBack,
   engineCliUpdateRollingBack,
   engineCliUpdateRunning,
+  engineCliUpdateTerminals,
   flushQueuedEngineCliUpdate,
   runEngineCliRollback,
   runEngineCliUpdate,
@@ -177,6 +179,10 @@ export function registerEngineIpc({
       rollingBack: engineCliUpdateRollingBack(),
       queued: engineCliUpdateQueued(),
       queuedRollingBack: engineCliUpdateQueuedRollingBack(),
+      // 设置页是「关即卸载」的覆盖层：在途进度与终态必须随快照下发，
+      // 否则重进设置只剩一句「升级中」，失败原因（npm 超时等）也永远看不到。
+      progress: engineCliUpdateProgressSnapshot(),
+      terminals: engineCliUpdateTerminals(),
     };
   });
   // 一键升级：忙闸（在跑的引擎**入队等空闲**）+ 停引擎 + 锚定 npm 安装 + 版本校验。

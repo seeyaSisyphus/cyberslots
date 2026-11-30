@@ -3,8 +3,9 @@
  * 从 engineCliUpdate.ts 抽出。
  */
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { delimiter, dirname } from 'node:path';
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, dirname, join } from 'node:path';
 
 import type { EngineId } from '@shared/types';
 import { sanitizeEngineUpdateRegistry } from '@shared/engineDefaults';
@@ -142,6 +143,39 @@ export function locateAnchorViaShim(command: string, declaredPackage?: string): 
 // ------------------------------------------------------- npm 全局 prefix
 
 let npmGlobalPrefixCache: string | null | undefined;
+
+/** npm 缓存目录（默认 `<home>/.npm`），其 `_logs/*-debug-0.log` 是 npm 侧的活动真源：
+ *  非 TTY 安装不打印进度条，但每条网络/解包动作都会追加一行日志。
+ *  与 npm 的配置优先级一致：env `npm_config_cache` 优先，其次 `~/.npm`。 */
+export function npmCacheDir(): string {
+  const configured = process.env.npm_config_cache?.trim();
+  if (configured) return configured;
+  return join(homedir(), '.npm');
+}
+
+/** 安装命令写入的 debug 日志文件名（本次运行的最大时间戳）。 */
+export function newestNpmDebugLog(sinceMs: number, cacheDir = npmCacheDir()): { path: string; size: number } | undefined {
+  const dir = join(cacheDir, '_logs');
+  let best: { path: string; size: number; mtime: number } | undefined;
+  try {
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith('-debug-0.log')) continue;
+      const p = join(dir, name);
+      try {
+        const st = statSync(p);
+        if (!st.isFile() || st.mtimeMs < sinceMs - 1_000) continue;
+        // npm 日志名以命令开始时刻（UTC ISO）命名：同一秒内可能有 npm view / prefix -g
+        // 等伴生命令，取**最近被写过**的那个即安装进程（下载期间日志持续追加）。
+        if (!best || st.mtimeMs > best.mtime) best = { path: p, size: st.size, mtime: st.mtimeMs };
+      } catch {
+        /* 并发删除/写盘中 */
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return best ? { path: best.path, size: best.size } : undefined;
+}
 
 export function npmGlobalPrefix(): string | undefined {
   if (npmGlobalPrefixCache !== undefined) return npmGlobalPrefixCache ?? undefined;

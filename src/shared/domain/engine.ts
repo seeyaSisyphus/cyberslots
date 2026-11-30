@@ -861,6 +861,10 @@ export type EngineCliUpdatePhase =
  *   · 直连下载（`via: 'direct'`）—— 逐块精确；
  *   · 厂商自带更新器（`via: 'updater'`）—— 轮询它写盘的临时文件大小；
  *     omp 下载期间一行输出都没有，文件大小是唯一可信来源。
+ *   · npm 安装（`via: 'npm'`）—— 轮询 npm 自己写的 debug 日志的**字节增长量**：
+ *     非 TTY 下 npm 不打印进度条，但每条网络/解包活动都写进
+ *     `<cache>/_logs/*-debug-0.log`，这是 npm 侧唯一可观测的活动真源。
+ *     该字节数是**日志量**，不是下载量，UI 不画百分比（totalBytes 缺省）。
  * 观测不到时字段缺省，UI 走不确定态（不能编造百分比）。
  */
 export interface EngineCliUpdateProgress {
@@ -868,8 +872,8 @@ export interface EngineCliUpdateProgress {
   phase: EngineCliUpdatePhase;
   /** 操作方向：upgrade（缺省同 upgrade）或 rollback。 */
   action?: 'upgrade' | 'rollback';
-  /** 下载通道：引擎自带更新器 / 本程序直连（可续传）。 */
-  via?: 'updater' | 'direct';
+  /** 下载通道：引擎自带更新器 / 本程序直连（可续传）/ npm 安装（日志量）。 */
+  via?: 'updater' | 'direct' | 'npm';
   receivedBytes?: number;
   totalBytes?: number;
   bytesPerSec?: number;
@@ -924,6 +928,9 @@ export interface EngineCliUpdateResult {
   rolledBack?: boolean;
   /** 自动回滚未能完成的原因（原失败 `code`/`message` 仍保留）。 */
   rollbackError?: string;
+  /** 该引擎的本次操作结束时刻（主进程账本）。用于渲染层对「设置页关闭期间错过
+   *  的终态」与当前请求做时序判定，新发起的操作会把它清掉。 */
+  endedAt?: number;
 }
 
 /** 「引擎版本」Section 的整表快照。 */
@@ -937,6 +944,12 @@ export interface EngineCliVersionsSnapshot {
   queued: EngineId[];
   /** 排队等待回退中的引擎（`queued` 的子集，供重挂载/跨组件区分「排队回退」与「排队升级」）。 */
   queuedRollingBack?: EngineId[];
+  /** 在途升级的最新进度。设置页重挂载时靠它恢复阶段/字节/速度/ETA 与取消入口，
+   *  否则整页只剩一句「升级中」（实测用户报障：离开对话再回来完全看不到进度）。 */
+  progress?: PartialEngineMap<EngineCliUpdateProgress>;
+  /** 最近一次的升级/回退终态（含失败原因与是否已自动回滚），重挂载时补回失败卡。
+   *  只保留最近一次；用户在该引擎上发起新操作即被清除。 */
+  terminals?: PartialEngineMap<EngineCliUpdateResult>;
 }
 
 /** 引擎级新会话默认：模型 + 思考深度（本程序设置，不写各 CLI 配置文件）。 */

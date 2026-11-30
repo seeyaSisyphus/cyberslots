@@ -2,9 +2,9 @@
   "$comment": "docs/agents/*.md 体积预算（只减不增）：check 超预算即红；上涨必须 budget --update --reason <理由> 并留档。",
   "files": {
     "engine.md": {
-      "max": 164922,
+      "max": 165538,
       "updatedAt": "2026-11-30",
-      "reason": "新增契约 734（引擎默认模型/思考深度/DSH 模式解析单一真源与写回三语义，跨 XAgent/定时任务/赛马/双端四模块），正文已压缩至单条最小表述"
+      "reason": "新增契约 739（引擎 CLI 升级真实活动停滞判据 + 进度/终态快照可恢复），已绑定 engineCliUpdate / EngineCliVersionSection / spawnProbe 回归测试"
     }
   },
   "history": [
@@ -168,6 +168,13 @@
       "from": 163609,
       "to": 164922,
       "reason": "新增契约 734（引擎默认模型/思考深度/DSH 模式解析单一真源与写回三语义，跨 XAgent/定时任务/赛马/双端四模块），正文已压缩至单条最小表述"
+    },
+    {
+      "at": "2026-11-30",
+      "file": "engine.md",
+      "from": 164922,
+      "to": 165538,
+      "reason": "新增契约 739（引擎 CLI 升级真实活动停滞判据 + 进度/终态快照可恢复），已绑定 engineCliUpdate / EngineCliVersionSection / spawnProbe 回归测试"
     }
   ]
 }

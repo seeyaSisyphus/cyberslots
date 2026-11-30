@@ -3,7 +3,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, Eye, EyeOff, RotateCcw, Search } from 'lucide-react';
-import type { ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, DshConfigSnapshot, EngineCliVersionInfo, EngineId, KimiConfigSnapshot, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, PartialEngineMap } from '@shared/types';
+import type { ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, DshConfigSnapshot, EngineCliUpdateResult, EngineCliVersionInfo, EngineId, KimiConfigSnapshot, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, PartialEngineMap } from '@shared/types';
 import { isVersionAboveTestedBaseline, latestTestedVersion } from '@shared/engineCertification';
 import { hiddenModelsDeltaForToggle, type HiddenModelsDelta } from '@shared/remote';
 import type { ClaudeSkillProposalsProbeResult } from '@shared/ipc';
@@ -645,6 +645,25 @@ export function CompatAuditCard({ engine }: { engine?: EngineId }): JSX.Element 
       }));
     }
   }, []);
+
+  // 快照里的回退终态（用户在版本列表/其它页发起、或设置页关闭期间完成）也要落到这张卡：
+  // 否则重进设置只剩「已回退/失败」都没有的静态读数，npm 超时这类失败会被静默吞掉。
+  const seenTerminalAt = useRef<PartialEngineMap<number>>({});
+  useEffect(() => {
+    for (const [id, terminal] of Object.entries(cliVersions?.terminals ?? {}) as Array<
+      [EngineId, EngineCliUpdateResult | undefined]
+    >) {
+      if (!terminal || terminal.action !== 'rollback') continue;
+      const at = terminal.endedAt ?? 0;
+      if (at <= (seenTerminalAt.current[id] ?? 0)) continue;
+      seenTerminalAt.current[id] = at;
+      if (terminal.ok || terminal.queued || terminal.code === 'cancelled') {
+        setRollbackFailures((cur) => ({ ...cur, [id]: undefined }));
+      } else if (terminal.message) {
+        setRollbackFailures((cur) => ({ ...cur, [id]: { message: terminal.message, targetVersion: terminal.to } }));
+      }
+    }
+  }, [cliVersions?.terminals]);
 
   return (
     <div data-settings-row data-settings-hint={t('auditHint')} className="group/row rounded-xl border border-line bg-bg-panel px-4 py-3.5">

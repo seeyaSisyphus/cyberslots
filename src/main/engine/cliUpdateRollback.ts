@@ -24,12 +24,14 @@ import {
   beginProgress,
   busyForEngine,
   cancelledEngines,
+  clearEngineCliTerminal,
   emitEngineCliUpdateOutcome,
   emitProgress,
   endProgress,
   enqueue,
   FAILURE_TAIL_LINES,
   isAuthoritativeInfo,
+  NPM_INSTALL_STALL_TIMEOUT_MS,
   NPM_INSTALL_TIMEOUT_MS,
   queued,
   recordObservedEngineVersion,
@@ -97,6 +99,7 @@ async function runEngineCliRollbackCore(
 
   const blocking = busyForEngine(engine, deps.gate);
   if (blocking > 0) {
+    clearEngineCliTerminal(engine);
     return enqueue(engine, blocking, { rollbackTo: targetVersion }, blockersOf(deps.gate, engine));
   }
 
@@ -105,6 +108,7 @@ async function runEngineCliRollbackCore(
   running.add(engine);
   rollingBack.add(engine);
   cancelledEngines.delete(engine);
+  clearEngineCliTerminal(engine);
   beginProgress(engine, 'rollback');
   aborters.set(engine, () => undefined);
   emitProgress(engine, { phase: 'preparing', action: 'rollback' }, true);
@@ -226,7 +230,7 @@ async function runEngineCliRollbackCore(
       };
     }
 
-    emitProgress(engine, { phase: 'installing', action: 'rollback' }, true);
+    emitProgress(engine, { phase: 'installing', action: 'rollback', via: 'npm' }, true);
 
     if (target.method === 'npm') {
       if (!info.package || !info.anchorRoot) {
@@ -254,9 +258,10 @@ async function runEngineCliRollbackCore(
         ...(overrideRegistry ? { registry: overrideRegistry } : {}),
         command: target.command,
       };
-      const run = await spawnNpmInstall(npmPlan, target.version);
+      const run = await spawnNpmInstall(npmPlan, target.version).finally(() => aborters.delete(engine));
       if (run.res.timedOut) {
         const mins = Math.max(1, Math.round(NPM_INSTALL_TIMEOUT_MS / 60_000));
+        const stallMins = Math.max(1, Math.round(NPM_INSTALL_STALL_TIMEOUT_MS / 60_000));
         return {
           ok: false,
           engine,
@@ -264,7 +269,12 @@ async function runEngineCliRollbackCore(
           from: current,
           to: target.version,
           code: 'npm-failed',
-          message: L(`npm 回退安装超时（${mins} 分钟）`, `npm rollback install timed out (${mins} minutes)`),
+          message: run.res.stalled
+            ? L(
+                `npm 回退安装 ${stallMins} 分钟无任何进展（无输出、npm 日志无新增），已中止。可更换更新源后重试。`,
+                `npm rollback install made no progress for ${stallMins} minutes (no output, no npm log growth); aborted. Try another update registry.`,
+              )
+            : L(`npm 回退安装超时（${mins} 分钟）`, `npm rollback install timed out (${mins} minutes)`),
         };
       }
       if (run.res.status !== 0) {
