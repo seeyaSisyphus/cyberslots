@@ -1889,6 +1889,7 @@ export interface MobileOnlyTranslations {
   jumpedToHead: string;
   offlineJumpedHead: string;
   steerRequested: string;
+  steerHeldOnStop: string;
   steerInjected: string;
   sentDirectly: string;
   steerFailed: string;

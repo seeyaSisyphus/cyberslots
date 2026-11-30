@@ -5,7 +5,7 @@ import { isAntigravityAccountSlot } from '@shared/antigravity';
 import { isXAgentDispatchUnavailableError } from '@shared/xagentDispatch';
 import { canCompactSession } from '@shared/sessionActivity';
 import { type EngineSwitchPlan, type GoalControlAction, type SessionMeta, type SteerCancelResult, type SwarmBoardView, type SwarmSnapshot, type TowerInboxView, type TowerSnapshot, coerceEngineId } from '@shared/types';
-import { isRemoteVisible, type EngineInfo, type RemoteQueuedItem, type RemoteRemoveQueuedResult, type RemoteSteerQueuedResult, type SidechatOpenResult, type SessionSummary, type SessionRuntimeView } from '@shared/remote';
+import { isRemoteVisible, type EngineInfo, type RemoteQueuedItem, type RemoteRemoveQueuedResult, type RemoteSteerQueuedOutcome, type RemoteSteerQueuedResult, type SidechatOpenResult, type SessionSummary, type SessionRuntimeView } from '@shared/remote';
 import type { ApplicationServices } from '../composition/application';
 import {
   ASK_FREE_TEXT_UNSUPPORTED_CODE,
@@ -100,12 +100,17 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
   const id = params.id === undefined ? undefined : str(params.id, 'id', 64);
   if (params.synced === true) {
     if (!id) throw new RemoteError(-32602, 'invalid_params: id');
+    let accepted: boolean | undefined;
     try {
-      await host.apps.sessionDispatch.steerRemoteQueued(meta.id, id, text);
+      accepted = await host.apps.sessionDispatch.steerRemoteQueued(meta.id, id, text);
     } catch (err) {
       log.warn(SCOPE, 'queued steer execution failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
       if (isXAgentDispatchUnavailableError(err)) throw new RemoteError(4012, 'xagent_dispatch_unavailable');
       throw new RemoteError(-32000, 'desktop_queue_unavailable');
+    }
+    if (accepted === false) {
+      log.info(SCOPE, 'queued steer held on stop via remote', { sessionId: meta.id, chars: text.length });
+      return { ok: true, steered: false, outcome: 'held' };
     }
     log.info(SCOPE, 'queued steer forwarded via remote', { sessionId: meta.id, chars: text.length });
     return { ok: true };
@@ -126,8 +131,10 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
     ...(selections.length ? { displayText: text, selections } : {}),
     ...(xagentDispatch ? { xagentDispatch } : {}),
   }));
-  log.info(SCOPE, 'queued steer via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length, steered });
-  return { ok: true, steered };
+  const held = !steered && sessions.isUserStopped?.(meta.id) === true;
+  const outcome: RemoteSteerQueuedOutcome = steered ? 'steered' : held ? 'held' : 'rejected';
+  log.info(SCOPE, 'queued steer via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length, steered, outcome });
+  return { ok: true, steered, outcome };
 }
 
 export async function sessionCancelSteer(host: RpcSessionControlHost, params: Record<string, unknown>): Promise<{ ok: true; result: SteerCancelResult }> {

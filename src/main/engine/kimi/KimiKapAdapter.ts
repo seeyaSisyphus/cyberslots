@@ -71,6 +71,11 @@ import type { KapServerHost, KapServerInfo } from './KapServerHost';
 import { displayBody, planReviewChoices, recommendedPlanLabel, recommendedPlanOptionId } from './kapApprovalDisplay';
 import { KapAttachmentAssembler, type FileMeta } from './kapAttachments';
 import {
+  KapSteerCancelState,
+  abortKapPendingSteersOnCancel,
+  abortKapSteerPromptBestEffort,
+} from './kapSteerCancel';
+import {
   describeSessionLockError,
   errorMessage,
 
@@ -231,6 +236,7 @@ export class KimiKapAdapter
   private readonly wsClient: KapWsClient;
   private steerBoundaryListener: (() => void) | undefined;
   private readonly userSteerPromptIds = new Set<string>();
+  private readonly steerCancelState = new KapSteerCancelState();
   private sessionId = '';
   private readonly turnSettlement: TurnSettlementController;
   private disposed = false;
@@ -803,6 +809,7 @@ export class KimiKapAdapter
   async dispose(): Promise<void> {
     this.disposed = true;
     this.userSteerPromptIds.clear();
+    this.steerCancelState.clearAll();
     this.answeredInteractions.clear();
     this.reconcileTriggered.clear();
     this.reconcileNeeded.clear();
@@ -908,6 +915,7 @@ export class KimiKapAdapter
       }
     }
     const localTurn = this.turnSettlement.turnId + 1;
+    this.steerCancelState.clearTurn(localTurn);
     // 新回合起点清工具卡状态机（同 claude）：上一回合的后台子代理卡若在后续回合
     // 迟到收尾，`settleToolCard` 走 openAndSettle 单帧兜底（不丢卡）；这里清空只防
     // 跨回合 toolCallId 空间与状态无界增长。
@@ -1054,10 +1062,24 @@ export class KimiKapAdapter
     // 显式停止**不得**伪造用户作答或擅自 dismiss：不向 interaction 发任何 POST，
     // 只做本地裸收卡（local-cancel）+ 既有 turn abort/cancel。
     this.cancelAllInteractions();
+    this.steerCancelState.noteCancel(this.active?.localTurn ?? this.bgTurn?.localTurn);
+    const activePromptId =
+      this.active?.promptId && !this.active.promptId.startsWith('skill:') ? this.active.promptId : undefined;
+    await abortKapPendingSteersOnCancel({
+      sessionId: this.sessionId,
+      pendingViews: this.pipeline.steer.pendingViews(),
+      userSteerPromptIds: this.userSteerPromptIds,
+      excludePromptId: activePromptId,
+      api: (method, path, body) => this.api(method, path, body),
+      onError: (promptId, detail) => {
+        log.warn('engine.kimi', 'kap steer prompt abort failed', { sessionId: this.sessionId, promptId, detail });
+        compatAudit.record('kimi', 'rejected-method', 'kap steer prompt:abort', detail);
+      },
+    });
     if (this.active) {
       // skill 激活回合无 prompt id — 用会话级 cancel；40903 = 已结束（幂等）静默。
-      if (this.active.promptId && !this.active.promptId.startsWith('skill:')) {
-        await this.api('POST', `/sessions/${this.sessionId}/prompts/${this.active.promptId}:abort`, {}).catch(
+      if (activePromptId) {
+        await this.api('POST', `/sessions/${this.sessionId}/prompts/${activePromptId}:abort`, {}).catch(
           () => undefined,
         );
       } else {
@@ -1070,6 +1092,18 @@ export class KimiKapAdapter
     if (this.bgTurn || this.compactTurn !== undefined) {
       await this.cancelSessionFallback();
     }
+  }
+
+  private abortSteerPromptBestEffort(promptId: string): Promise<void> {
+    return abortKapSteerPromptBestEffort({
+      sessionId: this.sessionId,
+      promptId,
+      api: (method, path, body) => this.api(method, path, body),
+      onError: (pid, detail) => {
+        log.warn('engine.kimi', 'kap steer prompt abort failed', { sessionId: this.sessionId, promptId: pid, detail });
+        compatAudit.record('kimi', 'rejected-method', 'kap steer prompt:abort', detail);
+      },
+    });
   }
 
   /** KAP 1.0 唯一的会话级中止面是 `POST /sessions/:id:cancel`（2.6 的 `:abort` 已上游删除）。 */
@@ -1206,13 +1240,18 @@ export class KimiKapAdapter
   /** Native mid-turn steer：排队 prompt + prompts:steer 并入活跃回合。 */
   async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
     const acceptedTurnId = this.active?.localTurn ?? this.bgTurn?.localTurn ?? 0;
-    if (!this.active && !this.bgTurn) return false;
+    if ((!this.active && !this.bgTurn) || this.disposed || this.steerCancelState.isTurnCancelled(acceptedTurnId)) return false;
+    const cancelSeqBefore = this.steerCancelState.currentSeq();
     const submitted = await this.api<Json>('POST', `/sessions/${this.sessionId}/prompts`, {
       // 与 prompt 共用附件装配：图片 base64 内联、文件上传拿 file_id，
       // 失败退化路径附注——steer 注入不丢附件。
       content: await this.buildContent(text, attachments),
     });
     const promptId = String(submitted.prompt_id ?? '');
+    if (this.disposed || this.steerCancelState.wasCancelledSince(cancelSeqBefore, acceptedTurnId)) {
+      if (promptId) void this.abortSteerPromptBestEffort(promptId);
+      return false;
+    }
     if (promptId) this.registerPendingSteer(promptId, messageId, acceptedTurnId);
     // promptId 缺失属于异常响应：prompt 已入队、会自成一回合，消息不丢，
     // 不能再拼 [''] 调 steer（服务端必 400）。
@@ -1224,6 +1263,10 @@ export class KimiKapAdapter
           log.warn('engine.kimi', 'kap prompts:steer failed', { sessionId: this.sessionId, promptId, detail });
           compatAudit.record('kimi', 'rejected-method', 'kap prompts:steer', detail);
         });
+        if (this.disposed || this.steerCancelState.wasCancelledSince(cancelSeqBefore, acceptedTurnId)) {
+          void this.abortSteerPromptBestEffort(promptId);
+          this.cancelPendingSteer(promptId);
+        }
       }
     }
     return true;
@@ -1249,9 +1292,16 @@ export class KimiKapAdapter
   }
 
   private cancelPendingSteersOnTurnEnd(localTurn: number, stopReason: string): void {
-    if (stopReason === 'end_turn' || stopReason === 'background') return;
+    const mode = this.steerCancelState.resolveTurnEndCancelMode(localTurn, stopReason, this.cancelRequested);
+    if (mode === 'none') return;
+    if (mode === 'all') {
+      this.cancelAllPendingSteers();
+      return;
+    }
     for (const pending of this.pipeline.steer.pendingViews()) {
-      if (pending.turnId === localTurn) this.cancelPendingSteer(pending.externalKey ?? pending.messageId);
+      if (pending.turnId === localTurn || pending.turnId === undefined) {
+        this.cancelPendingSteer(pending.externalKey ?? pending.messageId);
+      }
     }
   }
 
@@ -1354,6 +1404,7 @@ export class KimiKapAdapter
    *  engineTurnId 对齐等待，保持与普通 prompt 一致的忙碌/排队语义。 */
   private async runSkill(name: string, args?: string): Promise<void> {
     const localTurn = this.turnSettlement.turnId + 1;
+    this.steerCancelState.clearTurn(localTurn);
     // 同 prompt()：新回合起点清工具卡状态机（迟到终态走 openAndSettle 兜底）。
     this.toolCards.clear();
     // 同 prompt()：刻意不清 lastMainEngineTurnId（占槽时快照为地板）。

@@ -549,6 +549,12 @@ export class OmpAdapter
   }
 
   async cancel(): Promise<void> {
+    if (!this.transport || this.disposed) return;
+    this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
+    await this.abortTransport('user');
+  }
+
+  private async abortTransport(origin: 'user' | 'watchdog'): Promise<void> {
     const transport = this.transport;
     if (!transport || this.disposed) return;
     this.controlPlane.withdrawPendingInputs('cancel');
@@ -557,13 +563,13 @@ export class OmpAdapter
     const restored = await transport
       .request({ type: 'abort_and_restore_queue' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS })
       .catch((err: unknown) => {
-        log.warn('engine.omp', 'abort_and_restore_queue failed', { detail: String(err) });
+        log.warn('engine.omp', 'abort_and_restore_queue failed', { origin, detail: String(err) });
         return undefined;
       });
     if (!restored || restored.success !== true) {
       ompAudit('rejected-method', 'abort_and_restore_queue', restored ?? 'no-response');
       await transport.request({ type: 'abort' }, { timeoutMs: CONTROL_REQUEST_TIMEOUT_MS }).catch((err: unknown) => {
-        log.warn('engine.omp', 'abort failed', { detail: String(err) });
+        log.warn('engine.omp', 'abort failed', { origin, detail: String(err) });
       });
     }
     if (restored && restored.success === true && typeof restored.data === 'object' && restored.data !== null) {
@@ -573,6 +579,7 @@ export class OmpAdapter
       const count = steering.length + followUp.length;
       if (count > 0) {
         log.info('engine.omp', 'abort withdrew queued input', {
+          origin,
           count,
           steering: steering.length,
           followUp: followUp.length,
@@ -636,7 +643,7 @@ export class OmpAdapter
 
   async steer(text: string, attachments?: string[], _messageId?: string): Promise<boolean> {
     const transport = this.transport;
-    if (!transport || this.disposed) return false;
+    if (!transport || this.disposed || !this.activeTurn || this.turnSettlement.isCancelRequested()) return false;
     const id = transport.newId();
     const frame = prepareOmpSteerFrame(
       id,
@@ -655,6 +662,10 @@ export class OmpAdapter
       });
     if (!res || res.success !== true) {
       ompAudit('rejected-method', 'steer', res ? (str(res.error) ?? res) : 'no-response');
+      return false;
+    }
+    if (this.disposed || this.turnSettlement.isCancelRequested()) {
+      void transport.request({ type: 'abort_and_restore_queue' }, { timeoutMs: 5_000 }).catch(() => undefined);
       return false;
     }
     return true;
@@ -847,7 +858,7 @@ export class OmpAdapter
         transient: true,
       }),
     );
-    void this.cancel().catch(() => undefined);
+    void this.abortTransport('watchdog').catch(() => undefined);
   }
 
   private onTurnWatchdogKill(): void {

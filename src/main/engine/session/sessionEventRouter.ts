@@ -202,6 +202,19 @@ export class SessionEventRouter {
 
     event = this.host.withSessionTurnId(sessionId, event);
     if (this.host.turnOrdering.dropRetiredEvent(sessionId, event)?.action === 'drop') return;
+    if (
+      event.type === 'turn.ended' &&
+      this.host.sessions.has(sessionId) &&
+      this.host.userStopPending.delete(sessionId)
+    ) {
+      this.host.userStopPendingOpenTurn?.delete(sessionId);
+      log.info('session', 'turn ended stamped userStopped', {
+        sessionId,
+        turnId: event.turnId,
+        stopReason: event.stopReason,
+      });
+      event = { ...event, userStopped: true };
+    }
     this.host.turnOrdering.beforeEngineEvent(sessionId, event);
     if (!options?.skipTurnInvariants) {
       this.host.turnInvariants.observe(sessionId, this.host.sessions.get(sessionId)?.meta.engine, event);

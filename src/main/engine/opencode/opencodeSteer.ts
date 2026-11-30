@@ -45,6 +45,7 @@ export interface OpencodeSteerHost {
 
 export class OpencodeSteerController {
   private readonly kernel: SteerKernelController;
+  private abortSeq = 0;
 
   constructor(private readonly host: OpencodeSteerHost) {
     this.kernel =
@@ -60,6 +61,7 @@ export class OpencodeSteerController {
   /** 运行中引导：`POST /api/session/{id}/prompt` with `{delivery:'steer'}`。 */
   async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
     if (!this.host.hasActiveTurn()) return false;
+    const abortSeqBefore = this.abortSeq;
     const engineId = messageId ? `msg_${stripMsgPrefix(messageId)}` : undefined;
     if (messageId) {
       this.kernel.registerPending({
@@ -169,7 +171,46 @@ export class OpencodeSteerController {
     } else if (!engineId) {
       compatAudit.record('opencode', 'protocol-mismatch', 'session/prompt(delivery=steer)', 'response carries no inbox id');
     }
+    if (this.abortSeq !== abortSeqBefore) {
+      const targetInboxId = inboxId ?? engineId;
+      if (targetInboxId) void this.withdrawSingleOnAbort(targetInboxId, 1_500);
+    }
     return true;
+  }
+
+  /** 回合中止前并行 best-effort 撤回服务端 inbox 中未消费 steer（有界短超时、不等 SSE、不阻塞停止）。 */
+  async withdrawPendingOnAbort(timeoutMs = 1_500): Promise<void> {
+    this.abortSeq += 1;
+    const entries = this.kernel.pendingViews();
+    if (entries.length === 0) return;
+    const sessionId = this.host.getSessionId();
+    if (!sessionId) return;
+    const inboxIds = [...new Set(entries.map((e) => e.externalKey ?? e.messageId).filter(Boolean))];
+    if (inboxIds.length === 0) return;
+    await Promise.all(inboxIds.map((inboxId) => this.withdrawSingleOnAbort(inboxId, timeoutMs)));
+  }
+
+  private async withdrawSingleOnAbort(inboxId: string, timeoutMs: number): Promise<void> {
+    const sessionId = this.host.getSessionId();
+    if (!sessionId || !inboxId) return;
+    try {
+      const res = await this.host.api(
+        ocV2SessionRoute(sessionId, `inbox/${encodeURIComponent(inboxId)}`),
+        { method: 'DELETE' },
+        timeoutMs,
+      );
+      if (!res.ok && res.status !== 404 && res.status !== 409) {
+        log.warn('engine.opencode', 'steer withdraw on abort rejected', { sessionId, inboxId, status: res.status });
+        compatAudit.record('opencode', 'rejected-method', 'session/inbox(DELETE on abort)', `HTTP ${res.status}`);
+      }
+    } catch (err) {
+      log.warn('engine.opencode', 'steer withdraw on abort failed', {
+        sessionId,
+        inboxId,
+        message: errMsg(err),
+      });
+      compatAudit.record('opencode', 'rejected-method', 'session/inbox(DELETE on abort)', errMsg(err));
+    }
   }
 
   /** 撤回一条已被引擎受理、尚未消费的 steer。 */

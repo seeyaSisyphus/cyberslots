@@ -1848,6 +1848,7 @@ const mobileOnlyEn: MobileOnlyTranslations = {
   jumpedToHead: 'Moved to the queue head; sends after this turn',
   offlineJumpedHead: 'Offline · moved to the queue head',
   steerRequested: 'Steering requested',
+  steerHeldOnStop: 'Turn stopped — message kept in queue',
   steerInjected: 'Injected into the current task',
   sentDirectly: 'Chat idle · sent directly',
   steerFailed: 'Steering failed, please retry',

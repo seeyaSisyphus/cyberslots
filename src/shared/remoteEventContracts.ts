@@ -67,6 +67,7 @@ export interface RemoteEventMap {
     producerEpoch?: number;
     runtimeSeq?: number;
   };
+  'session.steerCancelled': { sessionId: string; messageId: string; reason: 'user' | 'engine' };
   'session.stream': { sessionId: string; turnId: number; append: string; offset?: number };
   'session.taskProgress': RemoteTaskProgressEvent;
   'session.thinking': {
@@ -286,6 +287,13 @@ export const REMOTE_EVENT_CONTRACTS: { readonly [M in RemoteEventMethod]: Remote
     method: 'session.runtime',
     delivery: 'broadcast',
     payloadKind: 'entity',
+    consumer: 'store',
+    replay: { kind: 'append' },
+  },
+  'session.steerCancelled': {
+    method: 'session.steerCancelled',
+    delivery: 'broadcast',
+    payloadKind: 'edge-event',
     consumer: 'store',
     replay: { kind: 'append' },
   },

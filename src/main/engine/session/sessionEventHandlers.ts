@@ -147,7 +147,8 @@ function applySessionStatusEvent(
   if (event.status === 'error' && (event.detail === 'engine-exited' || event.detail === 'spawn-failed')) {
     host.onIncidentTrigger?.(sessionId, 'adapter-exit', event.detail);
   }
-  if (event.status === 'running') s.meta.updatedAt = Date.now();
+  // 仅非 running → running 跳变刷新 updatedAt；回合内重复广播 running 不得抢占排位（契约 24）。
+  if (event.status === 'running' && prevStatus !== 'running') s.meta.updatedAt = Date.now();
   host.persistMetas();
   if (event.status === 'idle') {
     host.sweepIdleAdapters();
@@ -315,7 +316,8 @@ function applyTurnEndedEvent(
 ): Extract<EngineStreamEvent, { type: 'turn.ended' }> {
   const { host } = deps;
   let nextEvent = event;
-  if (host.userStopPending.delete(sessionId)) {
+  if (nextEvent.userStopped !== true && host.userStopPending.delete(sessionId)) {
+    host.userStopPendingOpenTurn?.delete(sessionId);
     log.info('session', 'turn ended stamped userStopped', {
       sessionId,
       turnId: event.turnId,
@@ -490,7 +492,9 @@ function applyTurnStartedEvent(
     s.meta.updatedAt = Date.now();
     host.persistMetas();
   }
-  host.userStopPending.delete(sessionId);
+  if (!host.userStopPendingOpenTurn?.has(sessionId)) {
+    host.userStopPending.delete(sessionId);
+  }
   host.queueCoordinator?.onTurnStarted(sessionId);
   const retry = hasRetry ? host.retryChains.get(sessionId)?.get() : undefined;
   if (retry?.phase === 'running' && retry.activeTurnId === undefined) retry.activeTurnId = event.turnId;

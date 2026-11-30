@@ -92,15 +92,27 @@ describe('SteerLifecycleCoordinator 竞态矩阵', () => {
     edge.coordinator.flushAcceptedBoundaryAfterTurnClose('s', { messageId: 'after-err', text: 'after-err' });
     expect(echoes(edge.events).map((event) => [event.messageId, event.turnId])).toEqual([
       ['ok', 0],
-      ['after-err', 0],
     ]);
-    expect(edge.events.some((event) => event.type === 'steer.cancelled')).toBe(false);
+    expect(edge.events.filter((event) => event.type === 'steer.cancelled')).toEqual([
+      { type: 'steer.cancelled', messageId: 'after-err', reason: 'engine' },
+    ]);
     expect(edge.coordinator.dispatchOwnersFor('s', 0).map((owner) => owner.messageId)).toEqual(['ok']);
 
     const queuedCancel = makeCoordinator(boundary);
     queuedCancel.coordinator.queueBoundarySteer('s', { messageId: 'qc', text: 'qc', activeTurnId: 1 });
-    queuedCancel.coordinator.afterEngineEvent('s', { type: 'turn.ended', turnId: 1, stopReason: 'cancelled', userStopped: true, backgroundPending: false });
-    expect(echoes(queuedCancel.events).map((event) => [event.messageId, event.turnId])).toEqual([['qc', 0]]);
+    const abortEnd: Extract<EngineEvent, { type: 'turn.ended' }> = {
+      type: 'turn.ended',
+      turnId: 1,
+      stopReason: 'cancelled',
+      userStopped: true,
+      backgroundPending: false,
+    };
+    queuedCancel.coordinator.beforeEngineEvent('s', abortEnd);
+    queuedCancel.coordinator.afterEngineEvent('s', abortEnd);
+    expect(echoes(queuedCancel.events)).toEqual([]);
+    expect(queuedCancel.events.filter((event) => event.type === 'steer.cancelled')).toEqual([
+      { type: 'steer.cancelled', messageId: 'qc', reason: 'engine' },
+    ]);
     expect(queuedCancel.coordinator.dispatchOwnersFor('s', 0)).toEqual([]);
     expect(queuedCancel.coordinator.hasPending('s')).toBe(false);
   });

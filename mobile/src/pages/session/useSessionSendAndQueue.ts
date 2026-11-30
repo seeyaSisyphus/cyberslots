@@ -310,6 +310,7 @@ export function useSessionSendAndQueue({
       return { ok: false, code: -32602 };
     }
     const nonce = nonceOverride ?? crypto.randomUUID();
+    cancelSkipRef.current = false;
     setSending(true);
     const attachments = mergeAttachmentPayload(imgs, docsArg);
     const files: string[] | undefined = fileAtts?.length ? fileAtts : undefined;
@@ -479,6 +480,7 @@ export function useSessionSendAndQueue({
     const attachments = mergeAttachmentPayload(imgs, docPayload);
     const fileAtts: string[] | undefined = files.length ? files.map((f) => f.path) : undefined;
     const localId = `pending-${nonce}`;
+    cancelSkipRef.current = false;
     setSending(true);
     setPending((p) => [
       ...p,
@@ -739,18 +741,17 @@ export function useSessionSendAndQueue({
     dispatchLocalQueuedAction(queueActionHost(), head);
   };
 
-  // 用户刚点过停止 → 跳过一次自动派发（同桌面语义），标记消费即清。
+  // 用户点过停止 → 持久扣留本机队列自动派发（对齐桌面 userStopLatch），仅由用户新发送解除。
   const prevBusyRef = useRef(busy);
   useEffect(() => {
     const wasBusy = prevBusyRef.current;
     prevBusyRef.current = busy;
     if (!wasBusy || busy || connState !== 'ready') return;
     if (cancelSkipRef.current) {
-      cancelSkipRef.current = false;
       return;
     }
     const head = queue?.[0];
-    if (!head || head.synced || head.paused || localDispatchInFlightRef.current) return;
+    if (!head || head.synced || head.paused || head.steering || localDispatchInFlightRef.current) return;
     const rec = localRetryRef.current.get(head.id);
     if (rec && Date.now() < rec.nextAt) return;
     dispatchLocalQueued(head);
@@ -766,7 +767,7 @@ export function useSessionSendAndQueue({
       const st = useRemoteStore.getState();
       if (st.connState !== 'ready' || busyNowRef.current || cancelSkipRef.current) return;
       const head = st.queues[sessionId]?.[0];
-      if (!head || head.synced || head.paused || localDispatchInFlightRef.current) return;
+      if (!head || head.synced || head.paused || head.steering || localDispatchInFlightRef.current) return;
       const now = Date.now();
       const rec = localRetryRef.current.get(head.id);
       if (rec && now < rec.nextAt) return;

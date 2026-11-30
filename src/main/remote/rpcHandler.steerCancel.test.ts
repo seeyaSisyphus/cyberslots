@@ -107,15 +107,28 @@ describe('rpcHandler · session.cancelSteer', () => {
     );
   });
 
-  it('本机 steer 必须把队列项 id 透传给 sessions.steer', async () => {
+  it('本机 steer 必须把队列项 id 透传给 sessions.steer 并返回 typed outcome', async () => {
     const { rpc, sessions } = makeRpc();
     await expect(
       rpc.handle('session.steerQueued', { sessionId: 's1', id: 'q1', text: 'hi' }, ctx),
-    ).resolves.toEqual({ ok: true, steered: true });
+    ).resolves.toEqual({ ok: true, steered: true, outcome: 'steered' });
     expect(sessions.steer).toHaveBeenCalledWith('s1', 'hi', undefined, 'q1');
+
+    // 停止扣留态下拒绝 steer 必须返回 outcome: 'held'（区分普通引擎不支持的 'rejected'）
+    sessions.steer.mockResolvedValueOnce(false);
+    (sessions as Record<string, unknown>).isUserStopped = vi.fn(() => true);
+    await expect(
+      rpc.handle('session.steerQueued', { sessionId: 's1', id: 'q2', text: 'held-msg' }, ctx),
+    ).resolves.toEqual({ ok: true, steered: false, outcome: 'held' });
+
+    sessions.steer.mockResolvedValueOnce(false);
+    (sessions as Record<string, unknown>).isUserStopped = vi.fn(() => false);
+    await expect(
+      rpc.handle('session.steerQueued', { sessionId: 's1', id: 'q3', text: 'unsupported-msg' }, ctx),
+    ).resolves.toEqual({ ok: true, steered: false, outcome: 'rejected' });
   });
 
-  it('主进程自有队列模式下 synced steer 成功即同步回 ok（不再伪返回 pending）', async () => {
+  it('主进程自有队列模式下 synced steer 成功即同步回 ok，停止扣留态返回 outcome: held', async () => {
     const { rpc, sessions } = makeRpc();
     sessions.steerRemoteQueued.mockResolvedValue(true);
 
@@ -123,6 +136,11 @@ describe('rpcHandler · session.cancelSteer', () => {
       rpc.handle('session.steerQueued', { sessionId: 's1', id: 'q1', text: 'hi', synced: true }, ctx),
     ).resolves.toEqual({ ok: true });
     expect(sessions.steerRemoteQueued).toHaveBeenCalledWith('s1', 'q1', 'hi');
+
+    sessions.steerRemoteQueued.mockResolvedValueOnce(false);
+    await expect(
+      rpc.handle('session.steerQueued', { sessionId: 's1', id: 'q2', text: 'hi', synced: true }, ctx),
+    ).resolves.toEqual({ ok: true, steered: false, outcome: 'held' });
   });
 
   it('synced steer 明确拒绝仍返回 desktop_queue_unavailable', async () => {

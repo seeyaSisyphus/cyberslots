@@ -178,6 +178,8 @@ export class PiAdapter
   private channel: PiChannel | undefined;
   private started = false;
   private disposed = false;
+  private steeredTurnId: number | undefined;
+  private steerInFlightCount = 0;
   private engineSessionId = '';
   private sessionFile: string | undefined;
   private sessionFilePersisted = false;
@@ -503,6 +505,21 @@ export class PiAdapter
     const channel = this.channel;
     if (!channel || this.disposed) return;
     this.turnSettlement.submit({ kind: 'turn.settlement', op: 'cancel-requested' });
+    if (this.steeredTurnId !== undefined || this.steerInFlightCount > 0) {
+      this.steeredTurnId = undefined;
+      try {
+        // Pi 上游 abort() 不清空 _steeringMessages；先 best-effort clear_queue 再 abort。
+        const cleared = await channel.request({ type: 'clear_queue' }, { timeoutMs: 5_000 });
+        if (!cleared.success) {
+          compatAudit.record('pi', 'rejected-method', 'clear_queue rejected', cleared.error);
+          log.warn('engine.pi', 'clear_queue before abort rejected', { detail: cleared.error ?? 'unknown' });
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        compatAudit.record('pi', 'rejected-method', 'clear_queue failed', message);
+        log.warn('engine.pi', 'clear_queue before abort failed', { message });
+      }
+    }
     try {
       // `abort` 的响应在会话真正 idle 后才回（官方语义）；`agent_settled{aborted}`
       // 与之同批到达，故这里不额外等。
@@ -904,18 +921,30 @@ export class PiAdapter
    *  `messageId` 仍接收（接口对齐），但**不参与任何确认判定**。 */
   async steer(text: string, attachments?: string[], _messageId?: string): Promise<boolean> {
     const channel = this.channel;
-    if (!channel || !this.turnActive) return false;
+    if (!channel || !this.turnActive || this.disposed || this.turnSettlement.isCancelRequested()) return false;
+    const acceptedTurnId = this.turnId;
     const images = this.collectImages(attachments);
     const noteText = this.attachmentNotes(attachments, images.inlined);
     const message = noteText ? `${text}\n\n${noteText}` : text;
-    const res = await channel.request(
-      { type: 'steer', message, ...(images.blocks.length ? { images: images.blocks } : {}) },
-      { timeoutMs: 30_000 },
-    );
+    this.steerInFlightCount += 1;
+    let res;
+    try {
+      res = await channel.request(
+        { type: 'steer', message, ...(images.blocks.length ? { images: images.blocks } : {}) },
+        { timeoutMs: 30_000 },
+      );
+    } finally {
+      this.steerInFlightCount = Math.max(0, this.steerInFlightCount - 1);
+    }
     if (!res.success) {
       compatAudit.record('pi', 'rejected-method', 'steer rejected', res.error);
       return false;
     }
+    if (this.disposed || this.turnSettlement.isCancelRequested()) {
+      void channel.request({ type: 'clear_queue' }, { timeoutMs: 5_000 }).catch(() => undefined);
+      return false;
+    }
+    this.steeredTurnId = acceptedTurnId;
     // `handled` / `queued` 都只代表「已受理」；消费确认在 Pi 侧没有可靠信号。
     return true;
   }
@@ -923,6 +952,7 @@ export class PiAdapter
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.steeredTurnId = undefined;
     this.turnWatchdog.disarm();
     const channel = this.channel;
     this.channel = undefined;
@@ -1119,6 +1149,7 @@ export class PiAdapter
     this.stream.text = '';
     this.stream.thinking = '';
     this.stream.usage = undefined;
+    this.steeredTurnId = undefined;
     this.turnUsage.reset();
     this.stream.repairNoticed = false;
     this.retryKernel.submit({ kind: 'retry.control', op: 'turn-started', clearActive: true });
@@ -1166,6 +1197,7 @@ export class PiAdapter
     emitIdle = true,
   ): void {
     if (!this.turnActive) return;
+    this.steeredTurnId = undefined;
     this.turnWatchdog.disarm();
     this.clearRetryTimer();
     this.settleQuestionsForTurn(stopReason);
@@ -1242,6 +1274,7 @@ export class PiAdapter
   private async terminate(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.steeredTurnId = undefined;
     this.turnWatchdog.disarm();
     this.clearRetryTimer();
     // 终止旧进程 = 不再有作答通道：提问按取消口径全清（K6 发裸 resolved）。

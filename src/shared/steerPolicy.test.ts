@@ -44,15 +44,23 @@ describe('steerPolicy 回合末二维裁决', () => {
     expect(decideSteerOnTurnEnd(policy, pending, 'cancelled')).toEqual({ action: 'cancel', reason: 'engine' });
   });
 
-  it('边界模拟型只在旧回合无新输出时落到 turn_end 后，且中止不误绑下一回合', () => {
+  it('边界模拟型只在自然结束且无新输出时落到 turn_end 后，中止与错误一律取消不回显', () => {
     expect(decideSteerOnTurnEnd(boundary, pending, 'end_turn')).toEqual({
       action: 'boundary-after-turn-end',
       bindNextTurnOwner: true,
     });
     expect(decideSteerOnTurnEnd(boundary, { ...pending, hasNewOutput: true }, 'end_turn')).toEqual({ action: 'none' });
     expect(decideSteerOnTurnEnd(boundary, pending, 'error')).toEqual({
-      action: 'boundary-after-turn-end',
-      bindNextTurnOwner: false,
+      action: 'cancel',
+      reason: 'engine',
+    });
+    expect(decideSteerOnTurnEnd(boundary, pending, 'cancelled')).toEqual({
+      action: 'cancel',
+      reason: 'engine',
+    });
+    expect(decideSteerOnTurnEnd(boundary, pending, 'end_turn', true)).toEqual({
+      action: 'cancel',
+      reason: 'engine',
     });
   });
 });
@@ -96,9 +104,16 @@ describe('steerPolicy 队列、因果与回显', () => {
       bindNextTurnOwner: true,
     });
     expect(decideSteerEchoPlacement({ ...pending, ackMode: 'boundary-emulated', turnEnded: true, stopReason: 'cancelled' })).toEqual({
-      action: 'echo-after-turn-end',
-      turnId: 0,
-      bindNextTurnOwner: false,
+      action: 'cancel',
+      reason: 'engine',
+    });
+    expect(decideSteerEchoPlacement({ ...pending, ackMode: 'boundary-emulated', turnEnded: true, stopReason: 'error' })).toEqual({
+      action: 'cancel',
+      reason: 'engine',
+    });
+    expect(decideSteerEchoPlacement({ ...pending, ackMode: 'boundary-emulated', turnEnded: true, stopReason: 'end_turn', userStopped: true })).toEqual({
+      action: 'cancel',
+      reason: 'engine',
     });
     expect(decideSteerEchoPlacement({ ...pending, ackMode: 'boundary-emulated', turnEnded: true, stopReason: 'end_turn', hasNewOutput: true })).toEqual({
       action: 'hold',

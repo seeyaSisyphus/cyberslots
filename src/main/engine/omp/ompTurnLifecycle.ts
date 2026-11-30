@@ -459,7 +459,12 @@ export class OmpTurnLifecycle {
       this.host.emitError('provider', message, code, httpStatus, retryable);
     }
     const sessionSettled = frame.sessionSettled !== false;
-    const stopReason = status === 'aborted' ? 'cancelled' : status === 'error' ? 'error' : 'end_turn';
+    const stopReason =
+      status === 'aborted' || (status === 'completed' && this.turnSettlement.isCancelRequested())
+        ? 'cancelled'
+        : status === 'error'
+          ? 'error'
+          : 'end_turn';
     this.settleTurn(stopReason, { backgroundPending: !sessionSettled || turn.backgroundPending });
     this.promptSettled = true;
   }
@@ -473,7 +478,8 @@ export class OmpTurnLifecycle {
     this.host.background.clearScanLens();
     const turn = this.activeTurn;
     if (!turn) return;
-    this.settleTurn(turn.host ? 'end_turn' : 'background', {
+    const stopReason = this.turnSettlement.isCancelRequested() ? 'cancelled' : turn.host ? 'end_turn' : 'background';
+    this.settleTurn(stopReason, {
       backgroundPending: false,
       ...(turn.host ? {} : { backgroundKind: 'task' as const, showStats: true }),
     });

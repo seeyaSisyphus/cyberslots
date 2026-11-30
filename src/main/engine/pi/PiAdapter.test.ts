@@ -1768,3 +1768,109 @@ describe('PiAdapter Phase 1B 协议健壮性与核收尾对齐', () => {
     await adapter.dispose();
   });
 });
+
+describe('PiAdapter 引导中遇主动停止（clear_queue 前置撤回）', () => {
+  it('本回合 steer 过：cancel() 先发 clear_queue 再发 abort，并以 cancelled 收口', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.channel.sent.length = 0;
+    h.events.length = 0;
+
+    const done = h.adapter.prompt('work');
+    await waitFor(() => h.channel.sent.some((c) => c.type === 'prompt'));
+    h.channel.emit({ type: 'agent_start' });
+
+    await expect(h.adapter.steer('redirect', undefined, 'q-pi-1')).resolves.toBe(true);
+    await h.adapter.cancel();
+    h.channel.emit({ type: 'agent_settled', aborted: true });
+    await done;
+
+    const types = h.channel.types();
+    const clearIdx = types.indexOf('clear_queue');
+    const abortIdx = types.indexOf('abort');
+    expect(clearIdx).toBeGreaterThanOrEqual(0);
+    expect(abortIdx).toBeGreaterThan(clearIdx);
+    expect(of(h.events, 'turn.ended').at(-1)?.stopReason).toBe('cancelled');
+    await h.adapter.dispose();
+  });
+
+  it('clear_queue 失败/拒绝时降级继续发 abort，不阻断停止', async () => {
+    const channel = new FakePiChannel((cmd) =>
+      cmd.type === 'clear_queue' ? { success: false, error: 'unsupported' } : undefined,
+    );
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.channel.sent.length = 0;
+    h.events.length = 0;
+
+    const done = h.adapter.prompt('work');
+    await waitFor(() => h.channel.sent.some((c) => c.type === 'prompt'));
+    h.channel.emit({ type: 'agent_start' });
+    await expect(h.adapter.steer('redirect', undefined, 'q-pi-2')).resolves.toBe(true);
+
+    await h.adapter.cancel();
+    h.channel.emit({ type: 'agent_settled', aborted: true });
+    await done;
+
+    expect(h.channel.types()).toContain('clear_queue');
+    expect(h.channel.types()).toContain('abort');
+    expect(of(h.events, 'turn.ended').at(-1)?.stopReason).toBe('cancelled');
+    await h.adapter.dispose();
+  });
+
+  it('未 steer 过的回合：cancel() 零额外请求（不发 clear_queue），仅发 abort', async () => {
+    const h = makeAdapter();
+    await h.adapter.start();
+    h.channel.sent.length = 0;
+
+    const done = h.adapter.prompt('plain work');
+    await waitFor(() => h.channel.sent.some((c) => c.type === 'prompt'));
+    h.channel.emit({ type: 'agent_start' });
+
+    await h.adapter.cancel();
+    h.channel.emit({ type: 'agent_settled', aborted: true });
+    await done;
+
+    expect(h.channel.types()).not.toContain('clear_queue');
+    expect(h.channel.types()).toContain('abort');
+    await h.adapter.dispose();
+  });
+
+  it('cancel() 后 steer() 前置返回 false；steer RPC 在途遇 cancel() 回返后补清 clear_queue 并返回 false', async () => {
+    let releaseSteer!: () => void;
+    const channel = new FakePiChannel();
+    const original = channel.request.bind(channel);
+    channel.request = (cmd, opts) => {
+      if (cmd.type === 'steer') {
+        channel.sent.push(cmd);
+        return new Promise((resolve) => {
+          releaseSteer = () => resolve({ id: 's', type: 'response', command: 'steer', success: true });
+        });
+      }
+      return original(cmd, opts);
+    };
+    const h = makeAdapter({}, channel);
+    await h.adapter.start();
+    h.channel.sent.length = 0;
+
+    const done = h.adapter.prompt('work');
+    await waitFor(() => h.channel.sent.some((c) => c.type === 'prompt'));
+    h.channel.emit({ type: 'agent_start' });
+
+    const inFlight = h.adapter.steer('mid', undefined, 'q-pi-mid');
+    await waitFor(() => h.channel.sent.some((c) => c.type === 'steer'));
+    const cancelDone = h.adapter.cancel();
+    await waitFor(() => h.channel.sent.some((c) => c.type === 'abort'));
+    const clearsBefore = h.channel.sent.filter((c) => c.type === 'clear_queue').length;
+
+    releaseSteer();
+    await expect(inFlight).resolves.toBe(false);
+    await cancelDone;
+    await waitFor(() => h.channel.sent.filter((c) => c.type === 'clear_queue').length > clearsBefore);
+    await expect(h.adapter.steer('after stop', undefined, 'q-pi-after')).resolves.toBe(false);
+
+    h.channel.emit({ type: 'agent_settled', aborted: true });
+    await done;
+    await h.adapter.dispose();
+  });
+});

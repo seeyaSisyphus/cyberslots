@@ -925,6 +925,7 @@ export class OpencodeAdapter
     // 为空），看门狗会保持 paused → feed() 空转 → interrupt 无效时 onFire/onKill
     // 永不触发，「停止无效」的兜底被关掉、回合可无限挂。
     this.turnWatchdog.resume();
+    await this.steers.withdrawPendingOnAbort(1_500);
     await this.sendInterrupt();
   }
 
@@ -1445,7 +1446,9 @@ export class OpencodeAdapter
     const wasSpontaneous = this.turnSettlement.isSpontaneous();
     this.settleQuestionsForTurn(stopReason);
     this.engineRetry.settle(this.cancelRequested ? 'cancelled' : 'exhausted');
-    if (stopReason === 'cancelled') this.steers.cancelUnconsumedSteers();
+    if (stopReason === 'cancelled' || stopReason === 'error' || this.cancelRequested) {
+      this.steers.cancelUnconsumedSteers();
+    }
     for (const p of this.splitter.flush()) {
       this.kernel.applyIntent({ kind: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
     }

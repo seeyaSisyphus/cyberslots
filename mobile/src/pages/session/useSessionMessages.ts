@@ -546,6 +546,10 @@ export function useSessionMessages({
             if (r.items.some((m) => userMatch(m) && m.createdAt >= item.createdAt - 60_000)) {
               removeQueued(sessionId, item.id);
             }
+          } else if (item.steering) {
+            if (r.items.some((m) => m.kind === 'user' && m.id === item.id)) {
+              removeQueued(sessionId, item.id);
+            }
           } else if (item.retryNonce) {
             if (
               r.items.some(

@@ -134,6 +134,7 @@ export class ClaudeAdapter
   private sessionId = '';
   private disposed = false;
   private promptActive = false;
+  private turnInterruptOrigin: 'user' | 'watchdog' | 'pending-cancel' | undefined;
   private modelId: string;
   private resolvedModel: string | undefined;
 
@@ -414,10 +415,15 @@ export class ClaudeAdapter
         hasTurnDone: () => !!this.turnDone,
         completeTurnDone: () => {
           this.promptActive = false;
+          this.turnInterruptOrigin = undefined;
           this.turnDone?.();
           this.turnDone = undefined;
         },
         clearTurnTimersOnFinish: () => this.clearTurnTimersOnFinish(),
+        wasTurnInterrupted: () => this.turnInterruptOrigin !== undefined,
+        clearTurnInterruptOrigin: () => {
+          this.turnInterruptOrigin = undefined;
+        },
         emitUsageUpdate: (used, size, costUsd) =>
           this.kernel.applyIntent({ kind: 'usage.update', used, size, ...(costUsd !== undefined ? { costUsd } : {}) }),
       },
@@ -597,6 +603,7 @@ export class ClaudeAdapter
     this.goalRuntime.resetOnSpawn();
     this.subagents.resetBackgroundLedger();
     this.controlPlane.resetGenerationSteers();
+    this.turnInterruptOrigin = undefined;
     this.pendingInterruptIds.clear();
     this.workflows.monitorTaskIdToToolUse.clear();
     this.engineCapabilities.clear();
@@ -708,6 +715,7 @@ export class ClaudeAdapter
     this.systemRouter.dispose();
     this.resultRouter.dispose();
     this.goalRuntime.dispose();
+    this.turnInterruptOrigin = undefined;
     this.pipeline.dispose({ settleOpenTurn: false });
     if (this.child) killEngineTree(this.child);
     this.child = undefined;
@@ -719,6 +727,7 @@ export class ClaudeAdapter
     const turnId = this.turnSettlement.turnId + 1;
     this.systemRouter.startManualCompactPrompt(isManualCompact, turnId);
     this.promptActive = true;
+    this.turnInterruptOrigin = undefined;
     this.systemRouter.resetOnTurnStart();
     this.goalRuntime.clearGoalCompletionTimer();
     this.messageRouter.resetOnTurnStart();
@@ -777,7 +786,7 @@ export class ClaudeAdapter
         return;
       }
       if (pendingCancel && this.turnDone) {
-        this.sendInterrupt();
+        this.sendInterrupt('pending-cancel');
       }
     } finally {
       this.goalRuntime.releaseEngineStdin();
@@ -815,17 +824,18 @@ export class ClaudeAdapter
     this.controlPlane.cancelOpenQuestions();
     if (!this.promptActive) {
       if (this.goalRuntime.injectedTurnActive) {
-        this.sendInterrupt();
+        this.sendInterrupt('user');
         return;
       }
       this.cancelRequested = true;
       return;
     }
-    this.sendInterrupt();
+    this.sendInterrupt('user');
     if (this.subagents.turnHeld) this.armStopKillFallback();
   }
 
-  private sendInterrupt(): void {
+  private sendInterrupt(origin: 'user' | 'watchdog' | 'pending-cancel' = 'user'): void {
+    this.turnInterruptOrigin = origin;
     const cancelQueued = this.controlPlane.pendingSteerCount() > 0;
     const requestId = `int-${randomUUID().slice(0, 8)}`;
     this.pendingInterruptIds.add(requestId);
@@ -1092,6 +1102,7 @@ export class ClaudeAdapter
     const hadPlan = this.messageRouter.resetOnConversationReset(!activeTurn);
     if (hadPlan) this.kernel.applyIntent({ kind: 'plan.update', turnId: this.turnId, entries: [] });
     this.controlPlane.resetGenerationSteers();
+    this.turnInterruptOrigin = undefined;
     this.pendingInterruptIds.clear();
     this.cancelRequested = false;
     this.systemRouter.resetOnConversationReset();
@@ -1123,6 +1134,7 @@ export class ClaudeAdapter
 
   private beginInjectedTurn(userMessageUuids?: readonly string[]): void {
     this.goalRuntime.injectedTurnActive = true;
+    this.turnInterruptOrigin = undefined;
     this.systemRouter.resetOnInjectedTurnStart();
     this.subagents.settleBackgroundOnContinuation();
     const pendingCancel = this.cancelRequested;
@@ -1136,7 +1148,7 @@ export class ClaudeAdapter
       this.controlPlane.markConfirmedSteerTurn(this.turnId);
     }
     if (pendingCancel) {
-      this.sendInterrupt();
+      this.sendInterrupt('pending-cancel');
     }
   }
 
@@ -1181,7 +1193,7 @@ export class ClaudeAdapter
       code: 'watchdog-idle-timeout',
       transient: true,
     });
-    this.sendInterrupt();
+    this.sendInterrupt('watchdog');
     this.watchdogKillTimer = setTimeout(() => {
       this.watchdogKillTimer = undefined;
       if ((!this.turnDone && !this.goalRuntime.injectedTurnActive) || !this.child || this.stopKilling) return;

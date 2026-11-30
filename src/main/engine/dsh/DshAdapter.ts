@@ -710,7 +710,7 @@ export class DshAdapter
 
   /** steer 注入在途回合；无在途回合返回 false（SessionManager 改走排队）。 */
   async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
-    if (!this.turnActive || !this.sessionID) return false;
+    if (!this.turnActive || !this.sessionID || this.cancelRequested) return false;
     const conn = this.host.conn();
     if (!conn) return false;
     const content = this.buildContent(text, attachments);
@@ -728,6 +728,13 @@ export class DshAdapter
       const message = 'transport' in call ? call.transport : call.error.message;
       log.warn('dsh', 'steer rejected', { sessionId: this.sessionID, message });
       return false;
+    }
+    if (this.cancelRequested) {
+      const pending = this.pendingSteer.get(requestId);
+      if (pending?.engineItemId) {
+        void dshRpc(conn, 'session/updateQueue', sessionUpdateQueueArgs(this.sessionID, pending.engineItemId, { kind: 'remove' }), 1_500)
+          .catch(() => undefined);
+      }
     }
     return true;
   }
@@ -879,6 +886,20 @@ export class DshAdapter
     for (const requestId of this.questions.pendingIds()) this.answerPermission(requestId);
     const conn = this.host.conn();
     if (!conn) return;
+    // 仅对已从 spliced 回填真实 engineItemId 的待消费 steer 做 best-effort remove，绝不拿 requestId 猜。
+    const knownItemIds = [...new Set(
+      [...this.pendingSteer.values()]
+        .map((p) => p.engineItemId)
+        .filter((id): id is string => typeof id === 'string' && id.length > 0),
+    )];
+    if (knownItemIds.length > 0) {
+      await Promise.all(
+        knownItemIds.map((itemId) =>
+          dshRpc(conn, 'session/updateQueue', sessionUpdateQueueArgs(this.sessionID, itemId, { kind: 'remove' }), 1_500)
+            .catch(() => undefined),
+        ),
+      );
+    }
     await dshRpc(conn, 'session/cancel', sessionCancelArgs(this.sessionID), DSH_CONTROL_TIMEOUT_MS)
       .catch(() => undefined);
   }
@@ -1391,12 +1412,10 @@ export class DshAdapter
     } finally {
       this.turnWatchdog.disarm();
       this.turnSettlement.resolvePromptWaiter();
-      for (const [requestId, pending] of this.pendingSteer) {
-        pending.wakeReason = 'unknown';
-        pending.wake?.();
-        this.pipeline.steer.forget(requestId);
+      if (this.pendingSteer.size > 0) {
+        // 收尾后补偿取消：防止异常退出或延迟受理把排队项卡死在「引导中」，不再静默 forget。
+        this.cancelPendingSteers(false);
       }
-      this.pendingSteer.clear();
       if (this.kernel.shouldEmitIdleOnFinally(this.disposed, this.turnSettlement.isTurnActive())) {
         this.kernel.applyIntent(decodeDshSessionStatusFrame('idle'));
       }
@@ -1574,7 +1593,9 @@ export class DshAdapter
       turnId: this.turnId,
       turnStatus: stopReason === 'cancelled' ? 'cancelled' : stopReason === 'error' ? 'failed' : 'completed',
     });
-    if (stopReason === 'cancelled') this.cancelPendingSteers(true);
+    if (stopReason === 'cancelled' || stopReason === 'error' || this.cancelRequested) {
+      this.cancelPendingSteers(true);
+    }
     this.syncUsageContext();
     const usage = this.turnUsage.finish();
     this.turnSettlement.submit({

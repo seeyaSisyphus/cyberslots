@@ -114,4 +114,52 @@ describe('OpencodeSteerController', () => {
     h.steer.ackSteer('msg_q-net');
     expect(h.events).toEqual([{ type: 'steer.confirmed', turnId: 4, messageId: 'q-net' }]);
   });
+
+  it('withdrawPendingOnAbort：无 pending 时零 DELETE；有 pending 时并行 DELETE 全部 inbox 条目', async () => {
+    const hEmpty = makeHarness();
+    await hEmpty.steer.withdrawPendingOnAbort(1_500);
+    expect(hEmpty.apiCalls).toHaveLength(0);
+
+    let seq = 0;
+    const h = makeHarness({
+      api: async (path, init) => {
+        if (init?.method === 'DELETE') return { ok: true, status: 204, json: {} };
+        seq += 1;
+        return { ok: true, status: 200, json: { data: { id: `inbox_${seq}`, delivery: 'steer' } } };
+      },
+    });
+    expect(await h.steer.steer('first', undefined, 'q-a')).toBe(true);
+    expect(await h.steer.steer('second', undefined, 'q-b')).toBe(true);
+    h.apiCalls.length = 0;
+
+    await h.steer.withdrawPendingOnAbort(1_500);
+    const deletes = h.apiCalls.filter((c) => c.init?.method === 'DELETE').map((c) => c.path);
+    expect(deletes).toHaveLength(2);
+    expect(deletes.some((p) => p.includes('inbox/msg_q-a') || p.includes('inbox/inbox_1'))).toBe(true);
+    expect(deletes.some((p) => p.includes('inbox/msg_q-b') || p.includes('inbox/inbox_2'))).toBe(true);
+  });
+
+  it('steer() 在途遇 withdrawPendingOnAbort：POST 落回后检测到 abortSeq 变化补发 DELETE', async () => {
+    let releasePost!: () => void;
+    const h = makeHarness({
+      api: async (_path, init) => {
+        if (init?.method === 'DELETE') return { ok: true, status: 204, json: {} };
+        return new Promise((resolve) => {
+          releasePost = () => resolve({ ok: true, status: 200, json: { data: { id: 'inbox_late', delivery: 'steer' } } });
+        });
+      },
+    });
+
+    const steerPromise = h.steer.steer('mid-flight', undefined, 'q-race');
+    await Promise.resolve();
+    await h.steer.withdrawPendingOnAbort(1_500);
+    const deletesBeforeResolve = h.apiCalls.filter((c) => c.init?.method === 'DELETE').length;
+
+    releasePost();
+    await steerPromise;
+    await Promise.resolve();
+    const deletesAfterResolve = h.apiCalls.filter((c) => c.init?.method === 'DELETE');
+    expect(deletesAfterResolve.length).toBeGreaterThan(deletesBeforeResolve);
+    expect(deletesAfterResolve.some((c) => c.path.includes('inbox/inbox_late'))).toBe(true);
+  });
 });

@@ -343,8 +343,13 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
   host.setQueuedSteering(sessionId, q.id, true, false);
   try {
     if (q.synced) {
-      await client.call<RemoteSteerQueuedResult>('session.steerQueued', { sessionId, id: q.id, text: q.text, synced: true }, 120_000);
-      host.showToast(host.t('steerRequested'));
+      const r = await client.call<RemoteSteerQueuedResult>('session.steerQueued', { sessionId, id: q.id, text: q.text, synced: true }, 120_000);
+      if (r?.outcome === 'held') {
+        host.setQueuedSteering(sessionId, q.id, false, false);
+        host.showToast(host.t('steerHeldOnStop'));
+      } else {
+        host.showToast(host.t('steerRequested'));
+      }
       void host.refreshQueuedSnapshot();
       return;
     }
@@ -364,9 +369,13 @@ export async function steerQueuedItemAction(host: SessionQueueActionsHost, q: Qu
       120_000,
     );
     if (r?.steered) {
-      host.dispatchedIdsRef.current.add(q.id);
-      host.removeQueued(sessionId, q.id);
-      host.showToast(host.t('steerInjected'));
+      // 仅代表适配器受理，不代表模型已消费：原位留队标已受理，等真实 user.echo
+      // 落盘后由 refetch 移除；若中途停止则由 session.steerCancelled 复位，绝不画假气泡。
+      host.setQueuedSteering(sessionId, q.id, true, true);
+      host.showToast(host.t('steerRequested'));
+    } else if (r?.outcome === 'held') {
+      host.setQueuedSteering(sessionId, q.id, false, false);
+      host.showToast(host.t('steerHeldOnStop'));
     } else {
       host.setQueuedSteering(sessionId, q.id, false, false);
       const list = useRemoteStore.getState().queues[sessionId] ?? [];

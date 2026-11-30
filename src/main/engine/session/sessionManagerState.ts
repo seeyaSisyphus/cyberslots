@@ -110,6 +110,7 @@ export interface SessionStateBags {
   readonly pendingDispatchAborts: Map<string, Set<AbortController>>;
   readonly pendingDispatchMeta: Map<AbortController, { userMessageId?: string; kind: 'prompt' | 'steer' | 'goal' }>;
   readonly userStopPending: Set<string>;
+  readonly userStopPendingOpenTurn: Set<string>;
   readonly compactingSessions: Set<string>;
 }
 
@@ -170,6 +171,7 @@ export function createSessionManagerState(
     pendingDispatchAborts: new Map(),
     pendingDispatchMeta: new Map(),
     userStopPending: new Set(),
+    userStopPendingOpenTurn: new Set(),
     compactingSessions: new Set(),
   };
 }

@@ -483,4 +483,106 @@ describe('SessionPage · 引导中可撤回 steer', () => {
     expect(aIdx).toBeGreaterThan(-1);
     expect(qIdx, '新回合乐观提问必须仍在快回流式回答之前').toBeLessThan(aIdx);
   });
+
+  it('P0-2 非 synced 本机队列 steer 受理后留队不画假气泡，收到 session.steerCancelled 原位复位', async () => {
+    const { applyRemoteStoreEvent } = await import('../store/remoteStoreEvents');
+    seed({ synced: false, steering: false, steerAcked: false });
+    const base = callSpy.getMockImplementation()!;
+    callSpy.mockImplementation((method: string, ...args: unknown[]) => {
+      if (method === 'session.getQueued') {
+        return Promise.resolve({ sessionId: SID, items: [] });
+      }
+      if (method === 'session.steerQueued') {
+        return Promise.resolve({ ok: true, steered: true, outcome: 'steered' });
+      }
+      return base(method, ...args);
+    });
+    await renderPage();
+
+    await act(async () => {
+      findButton('引导')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+
+    // 受理后必须原位留在队列，且消息流中不得出现假桥接气泡
+    const afterAccept = useRemoteStore.getState().queues[SID]?.find((q) => q.id === QID);
+    expect(afterAccept).toMatchObject({ id: QID, synced: false, steering: true, steerAcked: true });
+    expect(useRemoteStore.getState().toast?.message).toBe('已请求引导');
+    const messageArea = host.querySelector('.session-scroll');
+    expect(messageArea?.textContent ?? '').not.toContain('并行pull');
+
+    // 停止回合后主机推送 session.steerCancelled → 本机项清 steering、原位保留、仍无假气泡
+    await act(async () => {
+      applyRemoteStoreEvent(
+        'session.steerCancelled',
+        { sessionId: SID, messageId: QID, reason: 'engine' },
+        useRemoteStore.setState,
+        useRemoteStore.getState,
+        {
+          call: callSpy as unknown as <T = unknown>(method: string) => Promise<T>,
+          scheduleListRefresh: () => undefined,
+          scheduleDigestRefresh: () => undefined,
+          isSessionBuried: () => false,
+          foldRuntimePush: () => undefined,
+          foldUsagePush: () => undefined,
+          clearCtxOverflow: () => undefined,
+        },
+      );
+    });
+    await flush();
+
+    const afterCancel = useRemoteStore.getState().queues[SID]?.find((q) => q.id === QID);
+    expect(afterCancel).toMatchObject({ id: QID, synced: false, steering: false, steerAcked: false });
+    expect(messageArea?.textContent ?? '').not.toContain('并行pull');
+  });
+
+  it('P0-2 停止扣留 outcome=held（非 synced 与 synced）不移队首且提示原位保留', async () => {
+    useRemoteStore.setState({
+      sessions: [
+        {
+          id: SID,
+          engine: 'omp',
+          title: '停止扣留测试',
+          status: 'running',
+          updatedAt: Date.now(),
+        } as unknown as SessionSummary,
+      ],
+      connState: 'ready',
+      sessionsLoaded: true,
+      crons: [],
+      races: [],
+      dispatching: {},
+      toast: null,
+      queues: {
+        [SID]: [
+          { id: 'q-first', text: '第一条', createdAt: 1000, synced: false } as QueuedMessage,
+          { id: QID, text: '第二条引导', createdAt: 2000, synced: false } as QueuedMessage,
+        ],
+      },
+      drafts: {},
+      runtimeBySession: { [SID]: runtimeWith(false) },
+    });
+    const base = callSpy.getMockImplementation()!;
+    callSpy.mockImplementation((method: string, ...args: unknown[]) => {
+      if (method === 'session.steerQueued') {
+        return Promise.resolve({ ok: true, steered: false, outcome: 'held' });
+      }
+      return base(method, ...args);
+    });
+    await renderPage();
+
+    const steerBtns = Array.from(document.querySelectorAll('button')).filter(
+      (b) => b.getAttribute('aria-label') === '引导',
+    );
+    expect(steerBtns.length).toBeGreaterThanOrEqual(2);
+    await act(async () => {
+      steerBtns[1]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flush();
+
+    // 顺序必须维持 ['q-first', QID]（不跳队首），steering 复位，提示原位保留
+    expect((useRemoteStore.getState().queues[SID] ?? []).map((q) => q.id)).toEqual(['q-first', QID]);
+    expect(useRemoteStore.getState().queues[SID]?.[1]).toMatchObject({ steering: false, steerAcked: false });
+    expect(useRemoteStore.getState().toast?.message).toBe('对话已停止，消息已保留在队列原位');
+  });
 });

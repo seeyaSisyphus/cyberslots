@@ -155,7 +155,7 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     expect(record).not.toHaveBeenCalled();
   });
 
-  it('close 清定时器：再推进 60s 不回显不审计', async () => {
+  it('close 结算待确认 steer 并清定时器：只发一次 steer.cancelled，再推进 60s 不回显不审计', async () => {
     const sm = makeSM();
     injectConfirmableSession(sm, 's1');
     const forwarded = captureForward(sm);
@@ -165,7 +165,10 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     await sm.close('s1');
     await vi.advanceTimersByTimeAsync(60_100);
 
-    expect(forwarded).toHaveLength(0);
+    expect(forwarded.filter((e) => e.event.type === 'user.echo')).toHaveLength(0);
+    expect(forwarded.filter((e) => e.event.type === 'steer.cancelled').map((e) => e.event)).toEqual([
+      { type: 'steer.cancelled', messageId: 'm1', reason: 'engine' },
+    ]);
     expect(record).not.toHaveBeenCalled();
   });
 
@@ -357,25 +360,44 @@ describe('SessionManager SteerEchoTracker 接线', () => {
     sessionManagerSeam(sm).onEngineEvent('s-omp-race', { type: 'turn.ended', turnId: 2, stopReason: 'end_turn' });
     expect(raceSettlements).toEqual([expect.objectContaining({ turnId: 2, reason: 'completed' })]);
 
-    // boundary-emulated 中止结束 -> 在 turn 1 正常以 cancelled 结清
+    // boundary-emulated 中止结束 -> 在 turn.ended 前取消未回显 steer：原位留队、不发假 user.echo、command 退回 queued 不提前结算
     sessionManagerSeam(sm).sessions.set(
       's-omp-abort',
       createTestLiveSession(metaOf('s-omp-abort', 'omp'), {
         adapter: makeFakeEngineAdapter({ steer: vi.fn(async () => true), dispose: async () => undefined }),
       }),
     );
+    const abortForwarded = captureForward(sm);
     sessionManagerSeam(sm).onEngineEvent('s-omp-abort', { type: 'turn.started', turnId: 1, origin: 'user' });
     const abortSettlements: Array<{ turnId?: number; reason: string }> = [];
     sm.onCommandSettled('cmd-omp-abort', (s) => abortSettlements.push({ turnId: s.turnId, reason: s.reason }));
     const abortEnq = sm.outboxEnqueue({ sessionId: 's-omp-abort', text: 'abort steer', commandId: 'cmd-omp-abort' });
-    await expect(sm.outboxSteer('s-omp-abort', abortEnq.enqueued!.id)).resolves.toMatchObject({ outcome: 'steered' });
+    const abortItemId = abortEnq.enqueued!.id;
+    await expect(sm.outboxSteer('s-omp-abort', abortItemId)).resolves.toMatchObject({ outcome: 'steered' });
     sessionManagerSeam(sm).onEngineEvent('s-omp-abort', {
       type: 'turn.ended',
       turnId: 1,
       stopReason: 'cancelled',
       userStopped: true,
     });
-    expect(abortSettlements).toEqual([expect.objectContaining({ turnId: 1, reason: 'cancelled' })]);
+    expect(abortSettlements).toEqual([]);
+    expect(sm.commandCausality.entryOf('cmd-omp-abort')?.status).toBe('queued');
+    expect(sm.outboxList('s-omp-abort')).toEqual([
+      expect.objectContaining({ id: abortItemId, text: 'abort steer' }),
+    ]);
+    expect(sm.outboxList('s-omp-abort')[0]?.steering).toBeFalsy();
+    expect(
+      abortForwarded.filter(
+        (e) => e.event.type === 'user.echo' && e.event.messageId === abortItemId,
+      ),
+    ).toEqual([]);
+    expect(
+      abortForwarded
+        .filter((e) => e.event.type === 'steer.cancelled' && e.event.messageId === abortItemId)
+        .map((e) => e.event),
+    ).toEqual([
+      { type: 'steer.cancelled', messageId: abortItemId, reason: 'engine' },
+    ]);
   });
 
   it('在途 dispatched 命令不得被先到的 background turn.started 抢先绑定并随后台回合提前结算', async () => {

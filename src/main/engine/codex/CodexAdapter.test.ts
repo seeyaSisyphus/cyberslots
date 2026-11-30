@@ -1902,3 +1902,75 @@ describe('CodexAdapter 多回合并发 / 退出终态 / 跨回合子代理归属
     await session.dispose();
   });
 });
+
+describe('CodexAdapter 引导中遇停止与有限迟到确认窗口', () => {
+  it('cancel() + turn/completed(interrupted)：在 turn.ended 前撤回未消费 steer（零虚假确认）', async () => {
+    const { session, events } = await makeAdapter();
+    const { done } = await session.startTurn();
+    await expect(session.adapter.steer('redirect', undefined, 'q-codex-stop')).resolves.toBe(true);
+
+    await session.adapter.cancel();
+    expect(session.calls.some((c) => c.method === 'turn/interrupt')).toBe(true);
+
+    await session.pushNotification('turn/completed', {
+      threadId: 'thread-parent',
+      turn: { id: 'turn-1', status: 'interrupted' },
+    });
+    await done;
+
+    const cancelIdx = events.findIndex(
+      (e) => e.type === 'steer.cancelled' && e.messageId === 'q-codex-stop' && e.reason === 'engine',
+    );
+    const endedIdx = events.findIndex((e) => e.type === 'turn.ended' && e.stopReason === 'interrupted');
+    expect(cancelIdx).toBeGreaterThanOrEqual(0);
+    expect(endedIdx).toBeGreaterThan(cancelIdx);
+    expect(events.filter((e) => e.type === 'steer.confirmed')).toHaveLength(0);
+    await session.dispose();
+  });
+
+  it('turn/completed → finally 窗口内允许 1 次真实迟到 userMessage 确认（重复去重），finally 后彻底拦截', async () => {
+    const { session, events } = await makeAdapter();
+    const { done } = await session.startTurn();
+    await expect(session.adapter.steer('race-1', undefined, 'q-race-1')).resolves.toBe(true);
+    await expect(session.adapter.steer('race-2', undefined, 'q-race-2')).resolves.toBe(true);
+
+    // 同步推进 turn/completed（不 await done，保持在 runTurn finally 清理 activeCodexTurnId 之前）
+    session.adapter.ingestEngineFrame({
+      method: 'turn/completed',
+      params: { threadId: 'thread-parent', turn: { id: 'turn-1', status: 'interrupted' } },
+    });
+
+    // 窗口内到达真实 userMessage(q-race-1)：放行 1 次，重复帧去重
+    session.adapter.ingestEngineFrame({
+      method: 'item/started',
+      params: {
+        threadId: 'thread-parent',
+        turnId: 'turn-1',
+        item: { type: 'userMessage', id: 'um-1', clientId: 'q-race-1' },
+      },
+    });
+    session.adapter.ingestEngineFrame({
+      method: 'item/started',
+      params: {
+        threadId: 'thread-parent',
+        turnId: 'turn-1',
+        item: { type: 'userMessage', id: 'um-1-dup', clientId: 'q-race-1' },
+      },
+    });
+
+    // 等待 runTurn finally 清空 activeCodexTurnId
+    await done;
+
+    // finally 之后再到达的 userMessage(q-race-2) 被彻底丢弃
+    await session.pushNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 'turn-1',
+      item: { type: 'userMessage', id: 'um-2', clientId: 'q-race-2' },
+    });
+
+    const confirmed = events.filter((e) => e.type === 'steer.confirmed');
+    expect(confirmed).toHaveLength(1);
+    expect(confirmed[0]).toMatchObject({ type: 'steer.confirmed', messageId: 'q-race-1' });
+    await session.dispose();
+  });
+});

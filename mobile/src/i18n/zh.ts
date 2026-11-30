@@ -1844,6 +1844,7 @@ const mobileOnlyZh: MobileOnlyTranslations = {
   jumpedToHead: '已插队到队首，本轮结束后自动发送',
   offlineJumpedHead: '未连接 · 已插队到队首',
   steerRequested: '已请求引导',
+  steerHeldOnStop: '对话已停止，消息已保留在队列原位',
   steerInjected: '已注入当前任务',
   sentDirectly: '会话空闲 · 已直接发送',
   steerFailed: '引导失败，请重试',

@@ -27,6 +27,7 @@ export interface TurnTransientResetHost {
   readonly turnClock: Pick<TurnClock, 'forgetSession' | 'clearAll'>;
   readonly turnError: SessionStateBags['turnError'];
   readonly userStopPending: SessionStateBags['userStopPending'];
+  readonly userStopPendingOpenTurn?: SessionStateBags['userStopPendingOpenTurn'];
 }
 
 /** Level 2（Close 级）运行时态清理宿主。 */
@@ -49,7 +50,7 @@ export interface SessionCloseResetHost extends TurnTransientResetHost {
 /** Level 3（Delete 级）全会话资产清理宿主。 */
 export interface SessionDeleteResetHost
   extends SessionCloseResetHost,
-    Omit<SessionStateBags, 'inFlightTurn' | 'turnTextChunks' | 'turnTextTail' | 'liveSnippetAt'> {
+    Omit<SessionStateBags, 'inFlightTurn' | 'turnTextChunks' | 'turnTextTail' | 'liveSnippetAt' | 'userStopPendingOpenTurn'> {
   readonly flightRecorder: Pick<FlightRecorder, 'forgetSession'>;
   readonly turnInvariants: TurnTransientResetHost['turnInvariants'] & Pick<TurnInvariantMonitor, 'forget' | 'evaluateSilentFinalize'>;
   readonly changes: Pick<ChangeTracker, 'clear'>;
@@ -147,6 +148,7 @@ export function resetTurnTransientState(host: TurnTransientResetHost, sessionId:
   host.turnClock.forgetSession(sessionId);
   host.turnError.delete(sessionId);
   host.userStopPending.delete(sessionId);
+  host.userStopPendingOpenTurn?.delete(sessionId);
 }
 
 /** L2（Close 级）会话挂起/关闭状态收敛：先结算静默不变量，再叠加 L1 复位与折叠/公告态清理。 */
@@ -241,6 +243,7 @@ export function disposeAllManagerState(host: ManagerDisposeStateHost): void {
   host.pendingDispatchAborts.clear();
   host.pendingDispatchMeta.clear();
   host.userStopPending.clear();
+  host.userStopPendingOpenTurn?.clear();
   host.steerCancelInFlight.clear();
   host.recoveredChangeSessions.clear();
   host.compactingSessions.clear();

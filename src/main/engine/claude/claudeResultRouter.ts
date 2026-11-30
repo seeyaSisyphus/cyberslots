@@ -51,6 +51,8 @@ export interface ClaudeResultRouterHost {
   hasTurnDone: () => boolean;
   completeTurnDone: () => void;
   clearTurnTimersOnFinish: () => void;
+  wasTurnInterrupted?: () => boolean;
+  clearTurnInterruptOrigin?: () => void;
   emitUsageUpdate: (used: number, size: number, costUsd?: number) => void;
 }
 
@@ -314,7 +316,10 @@ export class ClaudeResultRouter {
     }
     const usageHasData = (x: UsageInfo | undefined): x is UsageInfo =>
       x != null && (x.inputTokens ?? 0) + (x.outputTokens ?? 0) + (x.cachedInputTokens ?? 0) > 0;
-    if (stopReason === 'interrupted') this.host.controlPlane.cancelUnconsumedSteers();
+    if (stopReason === 'interrupted' || stopReason === 'error' || this.host.wasTurnInterrupted?.() === true) {
+      this.host.controlPlane.cancelUnconsumedSteers();
+    }
+    this.host.clearTurnInterruptOrigin?.();
     const allowApprox = this.host.usageProfile?.allowApproxFallback !== false;
     const finalUsage =
       (usageHasData(usage) ? usage : undefined) ??

@@ -799,3 +799,40 @@ describe('cancelSteer：cancel_async_message 按 uuid 撤回', () => {
     });
   });
 });
+
+describe('ClaudeAdapter 停止与降级回执收口（turnInterruptOrigin）', () => {
+  const steerCancelled = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'steer.cancelled' }> => e.type === 'steer.cancelled');
+
+  it('cancel() 后 CLI 返回降级 success result：未消费 steer 在 turn.ended 前撤回，已确认 steer 不被重撤，且下一回合清零标志', async () => {
+    const { session, adapter, as, events, frames } = makeAdapter();
+    const t1 = await armTurn(session);
+    await adapter.steer('已消费的那条', undefined, 'q-done');
+    await adapter.steer('未消费的那条', undefined, 'q-pending');
+    const [uDone] = steerFrames(frames).map((f) => String(f.uuid));
+
+    // q-done 已真正进入回合
+    as.handleLine(lifecycle(uDone!, 'started'));
+    expect(confirmed(events).map((e) => e.messageId)).toEqual(['q-done']);
+
+    // 用户主动停止，随后 CLI 返回降级的 success result（非 interrupted）
+    await adapter.cancel();
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t1.promise;
+
+    const cancelled = steerCancelled(events);
+    expect(cancelled).toEqual([{ type: 'steer.cancelled', messageId: 'q-pending', reason: 'engine' }]);
+    const cancelIdx = events.findIndex((e) => e.type === 'steer.cancelled' && e.messageId === 'q-pending');
+    const endedIdx = events.findIndex((e) => e.type === 'turn.ended');
+    expect(cancelIdx).toBeGreaterThanOrEqual(0);
+    expect(endedIdx).toBeGreaterThan(cancelIdx);
+
+    // 下一正常回合：turnInterruptOrigin 已清零，不会误撤未消费的纯文本排期 steer
+    events.length = 0;
+    const t2 = await armTurn(session, ['msg_lifecycle_v1'], 'turn-2');
+    await adapter.steer('正常回合的 steer', undefined, 'q-next');
+    as.handleLine(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
+    await t2.promise;
+    expect(steerCancelled(events)).toHaveLength(0);
+  });
+});

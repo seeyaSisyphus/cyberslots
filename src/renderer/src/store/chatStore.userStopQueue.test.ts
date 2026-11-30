@@ -96,17 +96,28 @@ describe('用户中止后排队消息的派发闸门', () => {
     expect(queueLen()).toBe(1);
   });
 
-  it('★ 新回合起跑解除闩锁 → 再来的派发踢生效（不会永久卡死队列）', async () => {
+  it('★ 引擎自起 turn.started 不解锁闩锁；仅用户显式新输入解除闩锁后才恢复派发（P0-1）', async () => {
     push({ type: 'turn.ended', turnId: 1, stopReason: 'end_turn', userStopped: true });
     push({ type: 'session.dispatching', active: false });
     await vi.advanceTimersByTimeAsync(600);
     expect(queueLen()).toBe(1);
 
-    // 新回合起跑（用户再发 / 引擎自起）→ 闩锁解除，随后回到 idle + dispatching 结束放行出队
+    // 引擎自起新回合（未带 userInitiated）不得解除 userStopLatch
     push({ type: 'turn.started', turnId: 2 });
     push({ type: 'session.status', status: 'idle' });
     push({ type: 'session.dispatching', active: false });
     await vi.advanceTimersByTimeAsync(600);
+    expect(dbl.isUserStopped(SID)).toBe(true);
+    expect(dbl.promptMock).not.toHaveBeenCalled();
+    expect(queueLen()).toBe(1);
+
+    // 用户显式重新提交新输入（宿主受理）→ 闩锁解除，随后回到 idle + dispatching 结束放行出队
+    dbl.onUserPromptDispatched(SID);
+    push({ type: 'turn.started', turnId: 3 });
+    push({ type: 'session.status', status: 'idle' });
+    push({ type: 'session.dispatching', active: false });
+    await vi.advanceTimersByTimeAsync(600);
+    expect(dbl.isUserStopped(SID)).toBe(false);
     expect(dbl.promptMock).toHaveBeenCalledTimes(1);
     expect(queueLen()).toBe(0);
   });

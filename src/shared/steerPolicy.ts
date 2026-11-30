@@ -50,6 +50,7 @@ export type SteerEchoPlacement =
   | { readonly action: 'echo-confirmed'; readonly turnId: number }
   | { readonly action: 'echo-in-turn'; readonly turnId: number }
   | { readonly action: 'echo-after-turn-end'; readonly turnId: 0; readonly bindNextTurnOwner: boolean }
+  | { readonly action: 'cancel'; readonly reason: 'engine' }
   | { readonly action: 'hold' };
 
 export interface SteerOwnerClaim<T extends { readonly activeTurnId?: number }> {
@@ -88,12 +89,14 @@ export function decideSteerOnTurnEnd(
 ): SteerTurnEndDecision {
   if (policy.ackMode === 'unsupported') return { action: 'none' };
   if (policy.ackMode === 'boundary-emulated') {
-    return pendingEntry.hasNewOutput === true
-      ? { action: 'none' }
-      : {
-          action: 'boundary-after-turn-end',
-          bindNextTurnOwner: !isAbortingTurnStopReason(stopReason, userStopped),
-        };
+    if (pendingEntry.hasNewOutput === true) return { action: 'none' };
+    if (isAbortingTurnStopReason(stopReason, userStopped)) {
+      return { action: 'cancel', reason: 'engine' };
+    }
+    return {
+      action: 'boundary-after-turn-end',
+      bindNextTurnOwner: true,
+    };
   }
   if (isAbortingTurnStopReason(stopReason, userStopped)) return { action: 'cancel', reason: 'engine' };
   return policy.turnTopology === 'in-turn'
@@ -127,13 +130,15 @@ export function decideSteerEchoPlacement(state: SteerEchoState): SteerEchoPlacem
   }
   if (state.ackMode === 'confirmable') return { action: 'hold' };
   if (state.turnEnded === true) {
-    return state.hasNewOutput === true
-      ? { action: 'hold' }
-      : {
-          action: 'echo-after-turn-end',
-          turnId: 0,
-          bindNextTurnOwner: !isAbortingTurnStopReason(state.stopReason, state.userStopped),
-        };
+    if (state.hasNewOutput === true) return { action: 'hold' };
+    if (isAbortingTurnStopReason(state.stopReason, state.userStopped)) {
+      return { action: 'cancel', reason: 'engine' };
+    }
+    return {
+      action: 'echo-after-turn-end',
+      turnId: 0,
+      bindNextTurnOwner: true,
+    };
   }
   if (state.boundaryReady === true && state.hasOpenForegroundTools !== true) {
     return { action: 'echo-in-turn', turnId: state.activeTurnId ?? 0 };

@@ -65,6 +65,7 @@ export type {
   RpcResponse,
   RpcEvent,
   RemoteQueuedItem,
+  RemoteSteerQueuedOutcome,
   RemoteSteerQueuedResult,
   RemoteQueueConsumedItem,
   /** 审批/提问快照：直接再导出 `@shared/remote` 的 canonical 声明 ——

@@ -1744,3 +1744,77 @@ describe('OmpAdapter 自发 2-turn / 跨回合子代理 jsonl 用量 / 退出与
     expect(turnEnds(events).at(-1)?.stopReason).toBe('cancelled');
   });
 });
+
+describe('OmpAdapter 引导中遇主动停止与看门狗隔离', () => {
+  it('用户 cancel() 标 cancelRequested（降级 completed 仍收口 cancelled）并阻断 steer()', async () => {
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
+    const p = adapter.prompt('run');
+    await flush();
+    const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+
+    await adapter.cancel();
+    expect(transport.requests.some((r) => r.type === 'abort_and_restore_queue')).toBe(true);
+    // 停止后 steer 必须被前置拦住，不再下发 steer RPC
+    await expect(adapter.steer('late steer', undefined, 'q-after-stop')).resolves.toBe(false);
+    expect(transport.requests.some((r) => r.type === 'steer')).toBe(false);
+
+    // 引擎即便回降级 completed，因 cancelRequested=true 仍按 cancelled 收口
+    emitFrame(promptResultOk(promptId));
+    await p;
+    expect(turnEnds(events).at(-1)?.stopReason).toBe('cancelled');
+  });
+
+  it('看门狗 abort 不置 cancelRequested（不把超时降级误判为用户主动取消）', async () => {
+    const { adapter, emitFrame, events, transport } = await makeAdapter({ turnTimeoutMin: 1 });
+    vi.useFakeTimers();
+    const p = adapter.prompt('slow turn');
+    await vi.advanceTimersByTimeAsync(0);
+    const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+
+    // 推进到看门狗首次触发：下发 abort_and_restore_queue，但不置 cancelRequested
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(transport.requests.some((r) => r.type === 'abort_and_restore_queue')).toBe(true);
+    expect(events.some((e) => e.type === 'error' && e.code === 'watchdog-idle-timeout')).toBe(true);
+
+    // 若引擎恢复并以 completed 收口，不得被误打成 cancelled
+    emitFrame(promptResultOk(promptId));
+    await p;
+    expect(turnEnds(events).at(-1)?.stopReason).toBe('end_turn');
+  });
+
+  it('steer() 在无活跃回合时直接拒发；RPC 在途遇 cancel() 后补发 abort_and_restore_queue 并返回 false', async () => {
+    const { adapter, emitFrame, transport } = await makeAdapter();
+    // 空闲态拒发
+    await expect(adapter.steer('idle steer', undefined, 'q-idle')).resolves.toBe(false);
+    expect(transport.requests.some((r) => r.type === 'steer')).toBe(false);
+
+    let resolveSteer!: (res: Json) => void;
+    transport.request = async (command) => {
+      transport.requests.push(command);
+      if (command.type === 'steer') {
+        return new Promise<Json>((resolve) => {
+          resolveSteer = resolve;
+        });
+      }
+      return { success: true, data: {} };
+    };
+
+    const p = adapter.prompt('working');
+    await flush();
+    const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+
+    const steerPromise = adapter.steer('mid-flight', undefined, 'q-mid');
+    await flush();
+    await adapter.cancel();
+    const abortsBeforeSteerResolve = transport.requests.filter((r) => r.type === 'abort_and_restore_queue').length;
+
+    resolveSteer({ success: true, data: {} });
+    await expect(steerPromise).resolves.toBe(false);
+    await flush();
+    const abortsAfterSteerResolve = transport.requests.filter((r) => r.type === 'abort_and_restore_queue').length;
+    expect(abortsAfterSteerResolve).toBeGreaterThan(abortsBeforeSteerResolve);
+
+    emitFrame(promptResultOk(promptId));
+    await p;
+  });
+});
