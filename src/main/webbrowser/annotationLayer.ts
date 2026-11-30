@@ -27,11 +27,11 @@ export const ANNOTATION_LAYER_SRC = `
       cancel: 'Esc 取消',
       withConsole: '附带 console 错误',
       withDom: '附带定位信息（selector/组件/样式）',
+      withHtml: '附带元素 HTML',
       closedShadow: '该元素在封闭 Shadow DOM 内（只能整体批注宿主）',
       inFrame: '该元素在 iframe 内',
       emptyHint: '先写一句要改成什么',
       regionShot: '自由截图 {w}×{h}',
-      domPickHint: '点击元素拾取 DOM，Esc 取消',
       recTitle: '录制中',
       recPausedTitle: '已暂停',
       recSteps: '{n} 步',
@@ -63,11 +63,11 @@ export const ANNOTATION_LAYER_SRC = `
       cancel: 'Esc to cancel',
       withConsole: 'Attach console errors',
       withDom: 'Attach DOM info (selector/component/styles)',
+      withHtml: 'Attach element HTML',
       closedShadow: 'Inside a closed Shadow DOM (annotating host)',
       inFrame: 'Inside an iframe',
       emptyHint: 'Describe the change first',
       regionShot: 'Region shot {w}×{h}',
-      domPickHint: 'Click an element to capture its DOM, Esc to cancel',
       recTitle: 'Recording',
       recPausedTitle: 'Paused',
       recSteps: '{n} steps',
@@ -121,6 +121,7 @@ export const ANNOTATION_LAYER_SRC = `
   let hl = null;            // hover 高亮框
   let card = null;          // 输入卡
   let cardInfo = null;      // 当前点选元素信息
+  let cardTarget = null;    // 当前点选 DOM 引用（按需读取 outerHTML）
   let pill = null;          // 页内右下角批注清单悬浮胶囊（常驻可见）
   let drawer = null;        // 可展开批注清单浮层
   let annList = [];         // 主进程同步下来的待发送批注清单
@@ -134,8 +135,6 @@ export const ANNOTATION_LAYER_SRC = `
   let dragStart = null;     // mousedown 起点（框选判定用）
   let regionActive = false; // 位移已超阈值，处于框选中
   let selectStyle = null;   // 框选期间禁页面文本选中的样式节点
-  let picking = false;      // DOM 拾取一次性模式
-  let pickHint = null;      // 拾取顶部提示条
   let regionOnly = false;   // 外部站点收紧模式（V1.5 二档）：仅自由框选截图批注，不做元素点选/DOM 采集
   let mode = 'annotate';    // 注入层当前模式：annotate = 拦截页面交互；record = 零干扰旁路采集
   let pasted = [];          // 卡片里粘贴的图片（{ dataUrl, name }），随 submit 载荷交主进程落盘
@@ -275,7 +274,6 @@ export const ANNOTATION_LAYER_SRC = `
     '.hl{position:fixed;border:2px solid var(--cs-gold);background:var(--cs-goldFill);border-radius:6px;pointer-events:none;z-index:2147483646;display:none;box-sizing:border-box;transition:left .05s,top .05s,width .05s,height .05s}',
     '.rg{position:fixed;border:1.5px dashed var(--cs-gold);background:var(--cs-goldFillSoft);border-radius:6px;pointer-events:none;z-index:2147483646;display:none;box-sizing:border-box}',
     '.badge{position:fixed;min-width:20px;height:20px;border-radius:10px;background:var(--cs-accent);color:var(--cs-accentText);font:600 12px/20px ' + UI_FONT + ';text-align:center;pointer-events:none;z-index:2147483646;display:none;box-shadow:0 2px 6px rgba(0,0,0,.18)}',
-    '.pickhint{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:var(--cs-panel);color:var(--cs-soft);border:1px solid var(--cs-line);border-radius:999px;padding:5px 14px;font:12px/1.6 ' + UI_FONT + ';z-index:2147483646;pointer-events:none;box-shadow:var(--cs-shadow)}',
     '.card{position:fixed;z-index:2147483647;width:304px;background:var(--cs-panel);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:12px;box-shadow:var(--cs-shadow);padding:12px;display:none;font:13px/1.5 ' + UI_FONT + ';pointer-events:auto;box-sizing:border-box;animation:cspop .12s ease-out;cursor:default}',
     '@keyframes cspop{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:scale(1)}}',
     '.sel{font:11px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--cs-gold);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:8px;letter-spacing:.2px;cursor:default;user-select:none}',
@@ -290,8 +288,8 @@ export const ANNOTATION_LAYER_SRC = `
     '.paste-x{position:absolute;top:0;right:0;width:14px;height:14px;padding:0;border:none;border-radius:0 0 0 6px;background:rgba(0,0,0,.55);color:#fff;font:10px/14px ' + UI_FONT + ';display:flex;align-items:center;justify-content:center}',
     '.paste-x:hover{background:var(--cs-err)}',
     '.paste-note{font-size:11px;color:var(--cs-faint);line-height:1.4;padding-top:1px}',
-    '.ce,.di{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--cs-soft);margin:6px 0;cursor:pointer;user-select:none}',
-    '.ce input,.di input{accent-color:var(--cs-accent);margin:0;width:13px;height:13px;cursor:pointer}',
+    '.ce,.di,.hi{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--cs-soft);margin:6px 0;cursor:pointer;user-select:none}',
+    '.ce input,.di input,.hi input{accent-color:var(--cs-accent);margin:0;width:13px;height:13px;cursor:pointer}',
     '.row{display:flex;align-items:center;gap:8px;margin-top:8px}',
     'button{cursor:pointer;border-radius:7px;font:12.5px ' + UI_FONT + ';padding:5px 14px;border:1px solid transparent;transition:filter .12s,background .12s}',
     '.primary{background:var(--cs-accent);color:var(--cs-accentText);font-weight:500}',
@@ -365,6 +363,7 @@ export const ANNOTATION_LAYER_SRC = `
       '<div class="paste"><div class="paste-strip"></div><span class="paste-note"></span></div>' +
       '<label class="ce"><input type="checkbox" /><span></span></label>' +
       '<label class="di"><input type="checkbox" /><span></span></label>' +
+      '<label class="hi"><input type="checkbox" /><span></span></label>' +
       '<div class="row"><button class="primary"></button><button class="ghost"></button><button type="button" class="hint"></button></div>';
     shadow.appendChild(card);
     // 卡片内事件不透传页面（卡片是我们的 UI，页面不该看到）
@@ -414,6 +413,7 @@ export const ANNOTATION_LAYER_SRC = `
     ta.placeholder = t('placeholder');
     card.querySelector('.ce span').textContent = t('withConsole');
     card.querySelector('.di span').textContent = t('withDom');
+    card.querySelector('.hi span').textContent = t('withHtml');
     const primary = card.querySelector('.primary');
     const ghost = card.querySelector('.ghost');
     primary.textContent = primaryAction === 'collect' ? t('collect') : t('send');
@@ -529,8 +529,9 @@ export const ANNOTATION_LAYER_SRC = `
     }
   }
 
-  function showCard(info) {
+  function showCard(info, targetEl) {
     cardInfo = info;
+    cardTarget = !info.region && targetEl ? targetEl : null;
     ensureHost();
     resetPasted(); // 新卡从空列表开始：上一张卡的粘贴图不泄漏到下一条批注
     applyStrings(window.__cyberAnnotatePrimary || 'send');
@@ -538,9 +539,11 @@ export const ANNOTATION_LAYER_SRC = `
       // 自由框选：无 selector/组件信息，标题行显示区域尺寸，隐藏定位信息勾选（.ce 保留）
       card.querySelector('.sel').textContent = t('regionShot').replace('{w}', Math.round(info.box.width)).replace('{h}', Math.round(info.box.height));
       card.querySelector('.di').style.display = 'none';
+      card.querySelector('.hi').style.display = 'none';
     } else {
       card.querySelector('.sel').textContent = info.selector + (info.componentPath ? '   ⟨' + info.componentPath + '⟩' : '');
       card.querySelector('.di').style.display = '';
+      card.querySelector('.hi').style.display = regionOnly ? 'none' : '';
     }
     const warn = card.querySelector('.warn');
     if (info.closedShadow) { warn.textContent = t('closedShadow'); warn.style.display = 'block'; }
@@ -553,6 +556,8 @@ export const ANNOTATION_LAYER_SRC = `
     card.querySelector('.ce input').checked = false;
     // 定位信息默认附带（保持既有行为）；只要截图+指令的场景由用户手动取消
     card.querySelector('.di input').checked = true;
+    // 元素 outerHTML 默认不勾选：体积可能较大，由用户按需附带
+    card.querySelector('.hi input').checked = false;
     // 定位：元素下方优先，空间不足翻转到上方；水平贴右边界内收
     const cw = 300, gap = 8;
     let x = Math.min(Math.max(8, info.box.x), innerWidth - cw - 8);
@@ -571,6 +576,7 @@ export const ANNOTATION_LAYER_SRC = `
   function closeCard() {
     if (card) card.style.display = 'none';
     cardInfo = null;
+    cardTarget = null;
     resetPasted();
     if (hl) hl.style.display = 'none';
   }
@@ -592,13 +598,29 @@ export const ANNOTATION_LAYER_SRC = `
 
   function submitCard(action) {
     if (!cardInfo) return;
+    const info = cardInfo;
     const ta = card.querySelector('textarea');
     const instruction = ta.value.trim();
     if (!instruction) { ta.placeholder = t('emptyHint'); ta.focus(); return; }
     const includeConsoleErrors = card.querySelector('.ce input').checked;
     const includeDomInfo = card.querySelector('.di input').checked;
+    const includeHtml = !info.region && !regionOnly && card.querySelector('.hi input').checked;
+    let html = '';
+    let htmlTruncated = false;
+    if (includeHtml && cardTarget && typeof cardTarget.outerHTML === 'string') {
+      const rawHtml = cardTarget.outerHTML;
+      const limit = 100000;
+      if (rawHtml.length > limit) {
+        let end = limit;
+        const unit = rawHtml.charCodeAt(end - 1);
+        if (unit >= 0xd800 && unit <= 0xdbff) end -= 1;
+        html = rawHtml.slice(0, end);
+        htmlTruncated = true;
+      } else {
+        html = rawHtml;
+      }
+    }
     const realAction = action === 'primary' ? (card.querySelector('.primary').dataset.action || 'send') : action;
-    const info = cardInfo;
     const fHash = frameHash();
     const eHash = enableHash;
     const imgs = pasted.length ? pasted.map((x) => ({ dataUrl: x.dataUrl, name: x.name })) : null;
@@ -629,6 +651,7 @@ export const ANNOTATION_LAYER_SRC = `
         info,
         frameHash: fHash,
         enableHash: eHash,
+        ...(html ? { html, ...(htmlTruncated ? { htmlTruncated: true } : {}) } : {}),
         ...(imgs ? { images: imgs } : {}),
       });
       if (captureHidden.length) {
@@ -771,7 +794,7 @@ export const ANNOTATION_LAYER_SRC = `
     const shadowPath = hosts.reverse(); // composedPath 内→外，存储为外→内
     const info = elementInfo(first, closedShadow, shadowPath);
     if (closedShadow) info.closedShadowHost = buildSelector(first);
-    showCard(info);
+    showCard(info, first);
   }
 
   function syncKeyListener() {
@@ -1017,7 +1040,7 @@ export const ANNOTATION_LAYER_SRC = `
   }
 
   const onScroll = () => { if (lastHover && !cardInfo) paintHl(lastHover.getBoundingClientRect()); };
-  const block = (e) => { if ((active || picking) && !inOwnUi(e)) { e.preventDefault(); e.stopPropagation(); } };
+  const block = (e) => { if (active && !inOwnUi(e)) { e.preventDefault(); e.stopPropagation(); } };
 
   /** 批注模式装配（拦截式：crosshair + preventDefault 全家桶）。 */
   function enableAnnotate() {
@@ -1743,7 +1766,7 @@ export const ANNOTATION_LAYER_SRC = `
   }
 
   function onRecClick(e) {
-    if (!recording || recPaused || picking || inOwnUi(e)) return;
+    if (!recording || recPaused || inOwnUi(e)) return;
     const path = e.composedPath ? e.composedPath() : [];
     const first = path[0] && path[0].nodeType === 1 ? path[0] : (e.target && e.target.nodeType === 1 ? e.target : null);
     if (!first) return;
@@ -1805,7 +1828,7 @@ export const ANNOTATION_LAYER_SRC = `
   /** 右键：走 contextmenu 旁路记录（**不 preventDefault** —— 录制必须零干扰，页面自己的
    *  右键菜单照常弹出）。真机里 \`click\` 事件不会为右键派发，所以必须单开一条。 */
   function onRecContextMenu(e) {
-    if (!recording || recPaused || picking || inOwnUi(e)) return;
+    if (!recording || recPaused || inOwnUi(e)) return;
     const path = e.composedPath ? e.composedPath() : [];
     const first = path[0] && path[0].nodeType === 1 ? path[0] : (e.target && e.target.nodeType === 1 ? e.target : null);
     if (!first) return;
@@ -2021,102 +2044,6 @@ export const ANNOTATION_LAYER_SRC = `
     window.removeEventListener('pagehide', onRecPageHide, true);
   }
 
-  // ------------------------------------------------------------ DOM 拾取（一次性模式）
-  function onPickMouseMove(e) {
-    if (!picking || rafPending) return;
-    rafPending = true;
-    const x = e.clientX, y = e.clientY;
-    requestAnimationFrame(() => {
-      rafPending = false;
-      if (!picking) return;
-      const el = document.elementFromPoint(x, y);
-      if (!el || el === host) return;
-      paintHl(el.getBoundingClientRect());
-    });
-  }
-
-  function onPickClick(e) {
-    if (!picking) return;
-    if (inOwnUi(e)) return; // 提示条 pointer-events:none，正常到不了这
-    e.preventDefault();
-    e.stopPropagation();
-    const path = e.composedPath ? e.composedPath() : [];
-    const first = path[0] && path[0].nodeType === 1 ? path[0] : (e.target && e.target.nodeType === 1 ? e.target : null);
-    if (!first) return;
-    // 复用批注元素信息（Vue/React 框架链 + selector + 样式摘要 + 元素盒）
-    const info = elementInfo(first, false);
-    let html = '';
-    let truncated = false;
-    try {
-      html = first.outerHTML || '';
-      if (html.length > 100000) { html = html.slice(0, 100000); truncated = true; }
-    } catch { /* outerHTML 读取失败按空串上报 */ }
-    send({
-      type: 'dom-pick',
-      selector: info.selector,
-      componentPath: info.componentPath,
-      componentSource: info.componentSource,
-      elementText: info.elementText,
-      box: info.box,
-      styleSummary: info.styleSummary,
-      html: html,
-      truncated: truncated,
-    });
-    stopDomPick();
-  }
-
-  function onPickKeyDown(e) {
-    if (!picking) return;
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      send({ type: 'dom-pick-cancel' });
-      stopDomPick();
-    }
-  }
-
-  function startDomPick(opts) {
-    if (picking) return true;
-    if (active || recording) return false; // 批注/录制激活中不进入拾取，避免监听叠加
-    if (opts && opts.lang) lang = opts.lang;
-    if (opts && opts.theme) setTheme(opts.theme);
-    if (!ensureHost()) return false;
-    picking = true;
-    // crosshair 复用批注的页面级样式节点思路
-    cursorStyle = document.createElement('style');
-    cursorStyle.id = '__cyber-annotate-cursor';
-    cursorStyle.textContent = '*{cursor:crosshair!important}#__cyber-annotate-host,#__cyber-annotate-host *{cursor:auto!important}#__cyber-annotate-host .card{cursor:default!important}#__cyber-annotate-host textarea{cursor:text!important}#__cyber-annotate-host button,#__cyber-annotate-host label,#__cyber-annotate-host input{cursor:pointer!important}';
-    (document.head || document.documentElement).appendChild(cursorStyle);
-    // 顶部居中提示条，退出时移除
-    pickHint = document.createElement('div');
-    pickHint.className = 'pickhint';
-    pickHint.textContent = t('domPickHint');
-    shadow.appendChild(pickHint);
-    window.addEventListener('mousemove', onPickMouseMove, true);
-    window.addEventListener('click', onPickClick, true);
-    window.addEventListener('mousedown', block, true);
-    window.addEventListener('mouseup', block, true);
-    window.addEventListener('contextmenu', block, true);
-    window.addEventListener('keydown', onPickKeyDown, true);
-    return true;
-  }
-
-  function stopDomPick() {
-    if (!picking) return;
-    picking = false;
-    if (hl) hl.style.display = 'none';
-    if (pickHint && pickHint.parentNode) pickHint.parentNode.removeChild(pickHint);
-    pickHint = null;
-    if (cursorStyle && cursorStyle.parentNode) cursorStyle.parentNode.removeChild(cursorStyle);
-    cursorStyle = null;
-    window.removeEventListener('mousemove', onPickMouseMove, true);
-    window.removeEventListener('click', onPickClick, true);
-    window.removeEventListener('mousedown', block, true);
-    window.removeEventListener('mouseup', block, true);
-    window.removeEventListener('contextmenu', block, true);
-    window.removeEventListener('keydown', onPickKeyDown, true);
-  }
-
   /** 交付前收口（主进程 recordAttach 调用）：把聚合窗内的 fill/click 立即入账。 */
   function flushPending() {
     if (!recording || recPaused) return false;
@@ -2125,7 +2052,7 @@ export const ANNOTATION_LAYER_SRC = `
     return a || b;
   }
 
-  window.__cyberAnnotate = { setActive, setRecord, setList, toggleList, setTheme, restoreOverlay, flashBadge, startDomPick, flushPending, pageOutline };
+  window.__cyberAnnotate = { setActive, setRecord, setList, toggleList, setTheme, restoreOverlay, flashBadge, flushPending, pageOutline };
   return true;
 })();
 `;

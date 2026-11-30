@@ -106,7 +106,6 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   handle(IPC.webStopFind, (_e, a: { sessionId: string }) => service.stopFind(a.sessionId));
   handle(IPC.webErrorReportSend, (_e, a: { sessionId: string }) => service.errorReportSend(a.sessionId));
   handle(IPC.webLocalStorage, (_e, a: { sessionId: string }) => service.localStorageEntries(a.sessionId));
-  handle(IPC.webDomPick, (_e, a: { sessionId: string }) => service.domPick(a.sessionId));
   // 密码管理器（V2）。capture/fill 是 web view preload 专用通道：校验上报方 frame
   // 的 origin 与声明一致——防页面脚本伪造他站捕获、或套取他站凭据（fill 回传明文）。
   ipcMain.on(IPC.webPasswordCapture, (e, a: WebPasswordCapture) => {

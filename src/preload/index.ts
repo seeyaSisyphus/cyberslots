@@ -460,7 +460,6 @@ const api: CyberSlotsApi = {
   webFindInPage: (sessionId, text, findNext) => ipcRenderer.invoke(IPC.webFindInPage, { sessionId, text, findNext }),
   webStopFind: (sessionId) => ipcRenderer.invoke(IPC.webStopFind, { sessionId }),
   webLocalStorage: (sessionId) => ipcRenderer.invoke(IPC.webLocalStorage, { sessionId }),
-  webDomPick: (sessionId) => ipcRenderer.invoke(IPC.webDomPick, { sessionId }),
   // --- 外部窗口批注（来源 2 无 CDP 降级形态，V1.5） ---
   webExternalList: () => ipcRenderer.invoke(IPC.webExternalList),
   webExternalCapture: (id) => ipcRenderer.invoke(IPC.webExternalCapture, { id }),

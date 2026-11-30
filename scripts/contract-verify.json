@@ -3881,6 +3881,21 @@
       "owner": [
         "src/renderer/src/components/WebDebugDrawer.tsx"
       ]
+    },
+    "731": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/annotationLayer.test.ts",
+        "src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx"
+      ],
+      "owner": [
+        "src/main/webbrowser/annotationLayer.ts",
+        "src/main/webbrowser/webAnnotationRecorder.ts",
+        "src/shared/selectionChips.ts",
+        "src/renderer/src/components/WebBrowserPanel.tsx",
+        "src/renderer/src/popup/main.ts",
+        "src/renderer/src/components/WebDebugDrawer.tsx"
+      ]
     }
   }
 }

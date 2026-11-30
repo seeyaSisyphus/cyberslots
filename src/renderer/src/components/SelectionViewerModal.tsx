@@ -404,6 +404,18 @@ function AnnotationBody({ ann, shotUrls }: { ann: AnnotationSelection; shotUrls:
           {ann.consoleErrors?.length ? <MetaRow label={t('annMetaConsole')} value={ann.consoleErrors.join('\n')} /> : null}
         </div>
       </section>
+
+      {ann.html && (
+        <section className="rounded-xl border border-line/80 bg-bg-panel p-3">
+          <div className="mb-2 flex items-center justify-between gap-2 text-[11px] font-medium text-ink-faint">
+            <span>{t('annMetaHtml')}</span>
+            {ann.htmlTruncated && <span className="text-warn">{t('selTruncateNote')}</span>}
+          </div>
+          <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-bg-input p-2.5 font-mono text-[11.5px] leading-relaxed text-ink scroll-quiet select-text">
+            {ann.html}
+          </pre>
+        </section>
+      )}
     </div>
   );
 }

@@ -310,4 +310,39 @@ describe('WebAnnotationRecorder 批注 SSOT 与无闪烁截图', () => {
       payload: { sessionId: 's1', key: 'annotate-list' },
     });
   });
+
+  it('onLayerMessage submit：工程环境保留并安全截断 html，外部站点一律剥离 html', async () => {
+    const localH = createHarness();
+    const oversized = 'x'.repeat(99999) + '\uD83D\uDE00tail';
+    await localH.recorder.onLayerMessage(localH.group as never, localH.tab as never, JSON.stringify({
+      type: 'submit',
+      action: 'send',
+      instruction: '带 HTML',
+      includeDomInfo: true,
+      html: oversized,
+      info: { selector: '#card', box: { x: 0, y: 0, width: 20, height: 20 } },
+    }));
+    const localEvt = localH.sent.find((m) => m.channel === IPC.webAnnotation)?.payload as {
+      annotation?: { html?: string; htmlTruncated?: boolean; attachmentPath?: string };
+    } | undefined;
+    if (localEvt?.annotation?.attachmentPath) dirsToClean.push(dirname(localEvt.annotation.attachmentPath));
+    expect(localEvt?.annotation?.htmlTruncated).toBe(true);
+    expect(localEvt?.annotation?.html?.length).toBe(99999);
+
+    const extH = createHarness();
+    (extH.tab as { ownership: string }).ownership = 'external';
+    await extH.recorder.onLayerMessage(extH.group as never, extH.tab as never, JSON.stringify({
+      type: 'submit',
+      action: 'send',
+      instruction: '外站框选',
+      includeDomInfo: true,
+      html: '<div id="secret">token</div>',
+      info: { selector: '#secret', box: { x: 0, y: 0, width: 20, height: 20 } },
+    }));
+    const extEvt = extH.sent.find((m) => m.channel === IPC.webAnnotation)?.payload as {
+      annotation?: { html?: string; attachmentPath?: string };
+    } | undefined;
+    if (extEvt?.annotation?.attachmentPath) dirsToClean.push(dirname(extEvt.annotation.attachmentPath));
+    expect(extEvt?.annotation?.html).toBeUndefined();
+  });
 });

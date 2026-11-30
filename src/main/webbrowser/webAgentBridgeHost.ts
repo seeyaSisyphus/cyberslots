@@ -660,7 +660,6 @@ export class WebAgentBridgeHost {
       debugWatch: false, debugPreserve: false, debugDocumentSeq: 1,
       debugPending: { console: [], network: [] }, debugFlushTimer: null,
       captureReady: false, frameReady: false, layerReady: false, initPromise: null, captureEpoch: 0, captureWarmup: null, navSeq: 0,
-      domPickPending: null, domPickTimer: null,
       dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
       dbg: null, debuggerDeferred: true, mainFrameId: null, isoContextId: null,
       layerContexts: new Map(),

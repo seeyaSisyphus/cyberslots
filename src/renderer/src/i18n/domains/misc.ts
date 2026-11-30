@@ -258,6 +258,7 @@ export const zh = {
   annMetaText: "元素文本",
   annMetaStyle: "关键样式",
   annMetaConsole: "控制台报错",
+  annMetaHtml: "元素 HTML",
   shadowRefusalDismissHint: "隐藏这条提示（判拒状态变化后自动恢复）",
   // ---- 塔（Tower，kimi 多 Agent 编排模式）----
   towerTeardownHint: "让塔拆除各任务的检出目录（分支与任务记录保留；在跑成员与有未提交改动的检出受保护）",
@@ -600,6 +601,7 @@ export const en: Record<keyof typeof zh, string> = {
   annMetaText: "Element text",
   annMetaStyle: "Styles",
   annMetaConsole: "Console errors",
+  annMetaHtml: "Element HTML",
   // ---- Tower (kimi multi-agent orchestration mode) ----
   towerTeardownHint: "Have the tower remove the per-mission checkouts (branches and mission records are kept; running members and dirty checkouts are protected)",
   towerTeardownBusy: "The tower is busy (members running) — teardown would collide with its work; wait for this round to end",

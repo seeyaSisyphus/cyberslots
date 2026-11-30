@@ -268,3 +268,59 @@ describe('WebBrowserPanel 批注清单与主进程快照同步', () => {
     expect(useChatStore.getState().webAnnotations[SID]).toEqual([]);
   });
 });
+
+describe('WebBrowserPanel 批注模式跨窗 Esc 退出', () => {
+  it('内嵌展开且 annotating=true 时，焦点留在主窗按 Esc 调用 webAnnotate(SID, false)；地址栏聚焦/折叠/弹出时不误退', async () => {
+    const webAnnotate = vi.fn(async () => undefined);
+    window.cyberslots = { ...window.cyberslots, webAnnotate } as unknown as typeof window.cyberslots;
+
+    await mount(false);
+    await act(async () => {
+      useChatStore.setState({
+        webViews: { [SID]: { ...POPPED_VIEW, popped: false, annotating: true } },
+        rightPanels: { [SID]: { open: true, activeTab: 'web' } },
+      });
+    });
+
+    // 地址栏聚焦时（addrFocused=true）按第 1 下 Esc 先收起地址栏焦点，不误退批注
+    const addrInput = document.querySelector<HTMLInputElement>(`input[placeholder="${translate('webAddressPlaceholder')}"]`)!;
+    expect(addrInput).toBeTruthy();
+    await act(async () => {
+      addrInput.focus();
+    });
+    await act(async () => {
+      addrInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(webAnnotate).not.toHaveBeenCalled();
+
+    // 失焦回到面板后，按第 2 下 Esc 退出批注
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(webAnnotate).toHaveBeenCalledWith(SID, false);
+
+    // 弹出态（popped=true）由弹出窗负责 Esc，主窗不误退
+    webAnnotate.mockClear();
+    await act(async () => {
+      useChatStore.setState({
+        webViews: { [SID]: { ...POPPED_VIEW, popped: true, annotating: true } },
+      });
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(webAnnotate).not.toHaveBeenCalled();
+
+    // 面板收起态（open=false）不抢 Esc
+    await act(async () => {
+      useChatStore.setState({
+        webViews: { [SID]: { ...POPPED_VIEW, popped: false, annotating: true } },
+        rightPanels: { [SID]: { open: false, activeTab: 'web' } },
+      });
+    });
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(webAnnotate).not.toHaveBeenCalled();
+  });
+});

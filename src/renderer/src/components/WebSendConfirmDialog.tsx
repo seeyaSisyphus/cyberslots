@@ -19,7 +19,6 @@ const KIND_LABEL: Record<WebSendKind, MsgKey> = {
   console: 'webGateKindConsole',
   network: 'webGateKindNetwork',
   storage: 'webGateKindStorage',
-  dom: 'webGateKindDom',
   errorReport: 'webGateKindErrorReport',
   extShots: 'webGateKindExtShots',
   mixed: 'webGateKindMixed',

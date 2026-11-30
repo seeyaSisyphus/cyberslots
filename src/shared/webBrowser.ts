@@ -275,6 +275,10 @@ export interface WebAnnotation {
   thumbDataUrl?: string;
   /** 用户勾选附带的最近 error 级 console 输出。 */
   consoleErrors?: string[];
+  /** 用户勾选附带的目标元素 outerHTML 片段（可选；大节点按字符上限截断）。 */
+  html?: string;
+  /** 元素 HTML 片段是否已被截断。 */
+  htmlTruncated?: boolean;
   /** 自由框选截图批注（用户框的就是精确区域，裁剪不留边、无元素定位信息）。 */
   region?: boolean;
   /** 帧指纹不匹配（批注期间页面被 HMR 改过）—— UI 打 ⚠ 标记。 */
@@ -543,7 +547,7 @@ export interface WebErrorReport {
   netErrors: string[];
 }
 
-// ---------- 调试抽屉（console/network 捕获 + DOM 拾取；仅内存缓冲，不落盘不进日志） ----------
+// ---------- 调试抽屉（console/network 捕获；仅内存缓冲，不落盘不进日志） ----------
 
 /** 单条 console 输出（全级别捕获；text 截 1KB）。 */
 export interface WebConsoleEntry { id: number; level: 'log' | 'info' | 'warn' | 'error' | 'debug'; text: string; source?: string; ts: number }
@@ -563,24 +567,6 @@ export interface WebNetworkEntry { id: string; method: string; url: string; type
 
 /** 调试数据全量快照（webDebugSnapshot 返回）。 */
 export interface WebDebugSnapshot { console: WebConsoleEntry[]; network: WebNetworkEntry[] }
-
-/** DOM 拾取结果（注入层点选元素；componentSource 主进程已归一化）。
- *  screenshotDataUrl = 元素裁剪图（1x PNG），样式摘要是注入层现取的关键 computed styles。 */
-export interface WebDomPickResult {
-  selector: string;
-  componentPath?: string;
-  componentSource?: string;
-  /** 元素可见文本截断（与批注 elementText 同口径）。 */
-  elementText?: string;
-  /** 元素盒（CSS px，视口坐标系）。 */
-  box?: { x: number; y: number; width: number; height: number };
-  /** 关键计算样式子集（display/font/color/padding…）。 */
-  styleSummary?: string;
-  /** 元素裁剪图 data URL（主进程 capturePage 后 DSF 归一化）。 */
-  screenshotDataUrl?: string;
-  html: string;
-  truncated: boolean;
-}
 
 /** view 内白名单快捷键触发（main → renderer；地址栏聚焦/查找条等渲染层 UI 动作）。 */
 export interface WebShortcutEvent {

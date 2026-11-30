@@ -11,8 +11,9 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { IPC } from '../../shared/ipc';
 import type { ResolvedMode } from '../../shared/types';
+import { cutText } from '../../shared/text';
 import type {
-  WebAnnotation, WebAnnotationEvent, WebBrowserSettings, WebDebugSnapshot, WebDomPickResult,
+  WebAnnotation, WebAnnotationEvent, WebBrowserSettings, WebDebugSnapshot,
   WebRecaptureRequest, WebRecaptureResult, WebRecordingAttachResult, WebRecordingEvent,
   WebRecordingSnapshot, WebRecordingStep,
 } from '../../shared/webBrowser';
@@ -162,43 +163,16 @@ export class WebAnnotationRecorder {
     } catch { return null; }
   }
 
-  /** DOM 拾取：确保注入层在 → isolated world 里 startDomPick()；挂起等回包，5 分钟超时。 */
-  async domPick(sessionId: string): Promise<WebDomPickResult | null> {
-    const g = this.env.groups.get(sessionId);
-    if (!g) return null;
-    const tab = this.env.activeTab(g);
-    if (tab.dead || tab.ownership === 'external' || !this.env.annotateSupported(g)) return null;
-    this.resolveDomPick(tab, null);
-    try {
-      await this.ensureLayerWorld(g, tab);
-      const lang = this.env.lang();
-      const theme = this.env.theme();
-      const started = await this.evalInLayer(
-        g, tab,
-        `window.__cyberAnnotate && typeof window.__cyberAnnotate.startDomPick === 'function'`
-        + ` ? (window.__cyberAnnotate.startDomPick(${JSON.stringify({ lang, theme })}), true) : false`,
-      );
-      if (started !== true) return null;
-    } catch (err) {
-      log.warn('web.dompick', 'start failed', { sessionId }, err);
-      return null;
-    }
-    log.info('web.dompick', 'pick started', { sessionId });
-    return new Promise<WebDomPickResult | null>((resolve) => {
-      tab.domPickPending = { resolve };
-      tab.domPickTimer = setTimeout(() => {
-        log.warn('web.dompick', 'pick timeout', { sessionId });
-        this.resolveDomPick(tab, null);
-      }, 5 * 60 * 1000);
-    });
-  }
-
-  /** 兑现挂起中的 DOM 拾取（回包/取消/超时/切 tab/视图销毁共用）。 */
-  resolveDomPick(tab: WebTab, r: WebDomPickResult | null): void {
-    if (tab.domPickTimer) { clearTimeout(tab.domPickTimer); tab.domPickTimer = null; }
-    const p = tab.domPickPending;
-    tab.domPickPending = null;
-    p?.resolve(r);
+  private sanitizeSubmittedHtml(
+    rawHtml: unknown,
+    rawTruncated: unknown,
+    allowed: boolean,
+  ): { html?: string; htmlTruncated?: boolean } {
+    if (!allowed || typeof rawHtml !== 'string' || !rawHtml) return {};
+    const clipped = cutText(rawHtml, 100_000);
+    if (!clipped) return {};
+    const htmlTruncated = rawTruncated === true || clipped.length < rawHtml.length;
+    return htmlTruncated ? { html: clipped, htmlTruncated: true } : { html: clipped };
   }
 
   async evalInLayer(g: WebGroup, tab: WebTab, expression: string): Promise<unknown> {
@@ -735,33 +709,6 @@ export class WebAnnotationRecorder {
       this.env.pushState(g);
       return;
     }
-    if (data.type === 'dom-pick') {
-      const info = (data.info ?? data.payload ?? data) as Record<string, unknown>;
-      const box = info.box && typeof info.box === 'object' ? info.box as WebAnnotation['box'] : undefined;
-      const result: WebDomPickResult = {
-        selector: String(info.selector ?? ''),
-        componentPath: typeof info.componentPath === 'string' && info.componentPath ? info.componentPath : undefined,
-        componentSource: typeof info.componentSource === 'string' && info.componentSource
-          ? normalizeSourcePath(info.componentSource, g.root) : undefined,
-        elementText: typeof info.elementText === 'string' && info.elementText ? info.elementText : undefined,
-        box: box && box.width > 0 && box.height > 0 ? box : undefined,
-        styleSummary: typeof info.styleSummary === 'string' && info.styleSummary ? info.styleSummary : undefined,
-        html: String(info.html ?? ''),
-        truncated: info.truncated === true,
-      };
-      if (result.box) {
-        try {
-          const img = await this.captureElementCrop(tab, result.box, 0);
-          if (img) result.screenshotDataUrl = img.toDataURL();
-        } catch { /* 截图失败不阻塞拾取 */ }
-      }
-      this.resolveDomPick(tab, result);
-      return;
-    }
-    if (data.type === 'dom-pick-cancel') {
-      this.resolveDomPick(tab, null);
-      return;
-    }
     if (data.type === 'record-step') {
       await this.onRecordStep(g, tab, (data.step ?? {}) as Record<string, unknown>, executionContextId);
       return;
@@ -844,6 +791,7 @@ export class WebAnnotationRecorder {
       consoleErrors: data.includeConsoleErrors === true && tab.ownership !== 'external'
         ? currentDocumentErrorTexts(tab.consoleErrorEntries, tab.consoleErrors, tab.debugDocumentSeq)
         : undefined,
+      ...this.sanitizeSubmittedHtml(data.html, data.htmlTruncated, tab.ownership !== 'external' && info.region !== true),
       region: info.region === true ? true : undefined,
       frameStale: typeof data.frameHash === 'string' && data.frameHash !== data.enableHash,
       createdAt: Date.now(),

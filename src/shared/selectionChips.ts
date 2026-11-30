@@ -469,6 +469,12 @@ export function serializeAnnotationSelection(sel: AnnotationSelection): string {
   }
   if (sel.elementText) lines.push(`Text: ${sel.elementText}`);
   if (sel.styleSummary) lines.push(`Style: ${sel.styleSummary}`);
+  if (sel.html) {
+    const maxRun = Math.max(2, ...(sel.html.match(/`+/g)?.map((m) => m.length) ?? [0]));
+    const fence = '`'.repeat(maxRun + 1);
+    const truncNote = sel.htmlTruncated ? ' (truncated)' : '';
+    lines.push(`HTML${truncNote}:\n${fence}html\n${sel.html}\n${fence}`);
+  }
   if (sel.frameStale) lines.push('Warning: Page hot-reloaded while annotating; element info may not match the current page.');
   if (sel.consoleErrors?.length) lines.push(`Console errors:\n${sel.consoleErrors.map((e) => `  - ${e}`).join('\n')}`);
   lines.push('</browser-annotation>');
@@ -739,6 +745,8 @@ export function isChatSelection(v: unknown): v is ChatSelection {
       (o.viewport === undefined || isFiniteViewport(o.viewport)) &&
       (o.scroll === undefined || isFinitePoint(o.scroll)) &&
       (o.consoleErrors === undefined || isStringArray(o.consoleErrors)) &&
+      (o.html === undefined || typeof o.html === 'string') &&
+      (o.htmlTruncated === undefined || typeof o.htmlTruncated === 'boolean') &&
       (o.region === undefined || typeof o.region === 'boolean') &&
       (o.frameStale === undefined || typeof o.frameStale === 'boolean') &&
       (o.stale === undefined || typeof o.stale === 'boolean') &&

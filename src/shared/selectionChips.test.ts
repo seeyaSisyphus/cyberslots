@@ -742,12 +742,16 @@ describe('isSelectionTruncated / isSameChatSelection / isChatSelection 与 Selec
       viewport: { width: 1280, height: 800, dpr: 2 },
       scroll: { x: 0, y: 120 },
       consoleErrors: ['TypeError: x'],
+      html: '<button id="save-btn">保存```更改</button>',
+      htmlTruncated: true,
       frameStale: true,
       stale: true,
     };
     expect(isChatSelection(rich)).toBe(true);
     expect(isChatSelection({ ...rich, ownership: 'invalid' })).toBe(false);
     expect(isChatSelection({ ...rich, consoleErrors: [123] })).toBe(false);
+    expect(isChatSelection({ ...rich, html: 123 })).toBe(false);
+    expect(isChatSelection({ ...rich, htmlTruncated: 'yes' })).toBe(false);
 
     const richOut = serializeAnnotationSelection(rich);
     expect(richOut).toContain('Ownership: project environment');
@@ -758,6 +762,7 @@ describe('isSelectionTruncated / isSameChatSelection / isChatSelection 与 Selec
     expect(richOut).toContain('Page: 表单页 — http://localhost:5173/form');
     expect(richOut).toContain('Viewport: 1280×800 @2x; Scroll: 0,120');
     expect(richOut).toContain('Text: 保存更改');
+    expect(richOut).toContain('HTML (truncated):\n````html\n<button id="save-btn">保存```更改</button>\n````');
     expect(richOut).toContain('Warning: Page hot-reloaded');
     expect(richOut).toContain('Console errors:\n  - TypeError: x');
   });

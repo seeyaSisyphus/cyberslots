@@ -16,7 +16,7 @@ import { create } from 'zustand';
 import type { WebNetworkEntry, WebUrlOwnership } from '@shared/webBrowser';
 
 /** 外发数据类别（确认框摘要文案按类别选取）。 */
-export type WebSendKind = 'annotations' | 'console' | 'network' | 'storage' | 'dom' | 'errorReport' | 'extShots' | 'mixed';
+export type WebSendKind = 'annotations' | 'console' | 'network' | 'storage' | 'errorReport' | 'extShots' | 'mixed';
 
 /** 待确认的外发请求（确认框数据源；resolve 由闸持有，答复后清掉）。 */
 export interface WebSendGateRequest {

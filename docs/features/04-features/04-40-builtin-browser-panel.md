@@ -1,20 +1,16 @@
-# 4.40 内置浏览器面板（WebContentsView dock + 页面批注 / 调试抽屉 / DOM 拾取 Design Mode）
+# 4.40 内置浏览器面板（WebContentsView dock + 页面批注（按需元素 HTML）/ 调试抽屉）
 
-> 2026-08-16 补充成文：内置浏览器是右侧 dock 的 Browser tab，负责「用户验证页面 + 指哪改哪」的反馈闭环；本模块记录调试抽屉、页面批注、DOM 拾取增强（Design Mode）。
+> 2026-08-16 补充成文：内置浏览器是右侧 dock 的 Browser tab，负责「用户验证页面 + 指哪改哪」的反馈闭环；本模块记录调试抽屉与页面批注（含按需元素 HTML 与操作录制）。
 
 - **多 tab 页面视图**：每个会话一组 `WebContentsView`（WebGroup），多 tab、活动 tab 挂载、后台/冻结 tab 保活或惰性重建；支持地址栏、前进/后退/刷新、标签页冻结/恢复、弹出独立窗口（popup）、视口档位（自适应 / 1280 / 1440 / iPhone / iPad）、URL 池与证书信任、密码管理器（V2）。
-- **调试抽屉（WebDebugDrawer）**：Console / Network / Storage 三 tab 全量快照 + 增量合并，F12 风格网络详情（Headers / Payload / Response / Stream），勾选 / 全选 / 过滤 / 仅失败，保留日志，DOM 拾取；所有外发报告过脱敏确认闸（`gateWebSend`）。
+- **调试抽屉（WebDebugDrawer）**：Console / Network / Storage 三 tab 全量快照 + 增量合并，F12 风格网络详情（Headers / Payload / Response / Stream），勾选 / 全选 / 过滤 / 仅失败，保留日志；所有外发报告过脱敏确认闸（`gateWebSend`）。
 - **网络采集与 F12 对齐（2026-09-21）**：首次导航预热闸门、ExtraInfo（Cookie/Sec-Fetch-*）、OOPIF/Worker 子 target 归并、缓冲与预检可读性 —— 详见 [04-260-builtin-browser-network-capture-parity.md](04-260-builtin-browser-network-capture-parity.md)。
 - **网络身份 UA 包装标记剥离与内外单一真源对齐（2026-09-22）**：剥离 `<AppName>/<ver>` 与 `Electron/<ver>` 封装标记，页面侧（`sessionFor`）与 agent 桥（`BuiltinBridgeBackend`）单一真源对齐，消除 DeepSeek 等外站反自动化/内嵌壳拦截风险，遵循「只剥不伪造」原则。详见下文 §网络身份 UA 包装标记剥离与内外单一真源对齐。
-- **页面批注闭环**：批注模式点选 / 框选页面元素 → 提取 selector、Vue/React 组件路径、样式摘要、元素盒、裁剪截图 → 输入「改成什么」→ 发送或加入清单；支持 iframe / shadow DOM 深度定位、micro-app 上下文、复验重裁、清单逐条发送前探活。
-- **DOM 拾取 / Design Mode（2026-08-16 增强）**：调试抽屉的「拾取元素」从原来只取 outerHTML 升级为完整设计反馈：
-  - 注入层复用 `elementInfo`：selector + 组件路径/源码 + 元素文本 + 关键 computed styles + 元素盒；
-  - 主进程按元素盒精确裁剪截图（`capturePage` + DSF 归一化 1x PNG，失败不阻塞拾取）；
-  - 拾取后先弹确认卡：元素截图预览 + 目标 / 组件 / 源码 / 关键样式 + 修改意图输入框；
-  - 确认发送时截图落盘为临时附件，HTML + computed styles + 用户意图组装 prompt，走现有 `sendPromptTo` 管线。
+- **页面批注闭环**：批注模式点选 / 框选页面元素 → 提取 selector、Vue/React 组件路径、样式摘要、元素盒、裁剪截图 → 输入「改成什么」→ 发送或加入清单；支持 iframe / shadow DOM 深度定位、micro-app 上下文、复验重裁、清单逐条发送前探活；元素 `outerHTML` 由输入卡「附带元素 HTML」复选项**按需**携带（默认关，外部站点 / 框选不提供）。
+- **独立 DOM 拾取已下线（2026-11-30）**：调试抽屉的「拾取元素（截图 + DOM）」与页面批注共用同一注入层 / `elementInfo()` / 元素裁图，唯一差异只有 `outerHTML` —— 属重复入口且退出路径不完整（拾取中按钮禁用、无取消 IPC、`Esc` 只监听页内），已整体并入页面批注并删除 `webDomPick` 全链，详见末节「元素拾取并入页面批注 + 批注 Esc 跨窗退出」。
 - **实现**：`src/main/webbrowser/WebBrowserService.ts`、`annotationLayer.ts`、`src/renderer/src/components/WebBrowserPanel.tsx`、`WebDebugDrawer.tsx`、`src/shared/webBrowser.ts`。
 - **页面操作录制（2026-09-16 新增）**：在批注之外补齐「时序流程」表达通道——用户在真实页面里照常操作一遍，系统把演示沉淀为**结构化步骤序列**（动作 + 可重定位选择器 + 组件/源码路径 + 元素截图）交给 AI，解决批注「一条批注 = 一个元素 + 一句指令」表达不了「先点 A、填 B、切到 C 页才复现」的问题。与批注**复用同一注入层**（isolated world + binding + 跨导航存活）但**行为相反**：批注靠拦截页面交互工作，录制必须零干扰；人机区分只能在主进程按**单条 CDP 命令**打标（页面侧 `isTrusted` 实测恒为 `true`）；敏感字段值在**采集时刻**即脱敏（密码/卡号/验证码明文不入产物）。**2026-09-17 加固**（收口时序 · 清单 SSOT · 裁图按 tab 分账 · send/tochat 双入口同闸 · 同组单 tab 在录互斥）。**2026-09-18 加固**（录制载荷瘦身与 selector 定位精度：模型口径 / 回放口径分离 · `Site:` 行折叠 · `Refs:` 压缩 · 深页兜底全链根因修复 · role/可访问名入产物 · 每步补站点 URL，实测外站 2 步消息 1382 → 420 字符）。详见独立模块文档 [04-219-page-action-recording.md](04-219-page-action-recording.md) §8 与 §9。
-- **发送入口统一贴图与报错复核层（2026-09-27）**：页面批注卡片 / 外部窗口批注 / 调试抽屉提示词 / DOM 拾取确认卡 / 报错复核层全部支持 Ctrl+V 贴图（渲染层统一 `usePasteImages` + `PastedImageTray`；注入层批注卡片走同口径 `onPasteImage`；可见缩略图才发送）；「反馈报错给 Agent」由一键直发升级为复核层（报错摘要 + 补充说明 + 贴图 + 确认发送），弹出窗错误按钮经 `webErrorReportRequests` 回主窗面板复核；录制停录后的步骤清单/意图/贴图统一由 `WebRecordingReview` 复核弹层承载，不再占面板底部高度。详见下文同名小节与 [04-219-page-action-recording.md](04-219-page-action-recording.md) §5.1 / §5.3。
+- **发送入口统一贴图与报错复核层（2026-09-27）**：页面批注卡片 / 外部窗口批注 / 调试抽屉提示词 / 报错复核层全部支持 Ctrl+V 贴图（渲染层统一 `usePasteImages` + `PastedImageTray`；注入层批注卡片走同口径 `onPasteImage`；可见缩略图才发送）；「反馈报错给 Agent」由一键直发升级为复核层（报错摘要 + 补充说明 + 贴图 + 确认发送），弹出窗错误按钮经 `webErrorReportRequests` 回主窗面板复核；录制停录后的步骤清单/意图/贴图统一由 `WebRecordingReview` 复核弹层承载，不再占面板底部高度。详见下文同名小节与 [04-219-page-action-recording.md](04-219-page-action-recording.md) §5.1 / §5.3。
 - **聊天正文链接接入与本地文件打开（2026-09-15）**：聊天正文的本地文件 Alt+点击仅工作区内开本面板（2026-09-17 起仅内置浏览器可渲染类型 —— html/htm/xhtml/svg/xml/图片 —— 消耗该修饰键，md 等纯文本回落预览、PDF 交系统浏览器）；网页 Alt+点击开本面板、Ctrl 交系统浏览器、普通点击按 browser.urlOpenPreference（internal/external/ask）。详见 [04-03-conversation.md](04-03-conversation.md) / [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md)。
 - **全量权限自绘确认闸与本对话记忆（2026-09-17 新增）**：网页权限在 ask 模式下彻底废除系统原生 MessageBox；全面收拢至自绘确认闸（主窗口 React WebPermissionDialog + 弹出窗 popup.html TS 模态），支持 openExternal / 地理位置 / 通知 / 麦克风与摄像头 / 指针锁定 / 全屏 / 未知权限兜底；SSO 客窗权限自动路由所属会话窗口；提供「允许 / 本对话一律允许 / 拒绝 / 本对话一律拒绝」四键交互，纯内存按「本对话 × 权限类型」记忆。详见独立模块文档 [04-224-builtin-browser-unified-permission-dialog.md](04-224-builtin-browser-unified-permission-dialog.md)。
 - **侧栏导航折叠态图标高亮与动态感知气泡（2026-09-17 新增，2026-09-27 改版）**：右侧栏 Globe 按钮折叠态指示 —— 加载中挂 PlanetOrbit 天体引力公转星轨动效；**只要组内有任一页签已真正载入网页（`hasLoadedWebPage`，空白新页 `''` / `about:blank` 不算）且面板折叠，图标即高亮为 accent 色（`glow`，无背景色 —— 背景色专属「面板展开且当前 tab 就是它」的 `active`）**；录制中红点高敏脉冲；三者**并存叠加、不再互斥压制**。悬浮 Tip 升级为结构化卡片（展示加载状态/独立窗口/标签页数 + 活动页标题/URL，无已载页面时回退纯名称）。详见 [04-252-builtin-browser-rail-state-orbit-and-dock-dot.md](04-252-builtin-browser-rail-state-orbit-and-dock-dot.md)。
@@ -70,7 +66,7 @@
 - **网络请求列表状态码对齐与分列排版**：此前请求方法（GET/POST/OPTIONS）宽度不一且状态码（200/ERR/…）紧随其后无定宽，导致状态码 X 轴参差不齐。收口为：Method 徽标设为定宽 `w-14`（56px）居中药丸，Status 状态码设为定宽 `w-7`（28px）与 `leading-4`，后续 URL 左对齐起点绝对统一，形成标准工整的数据列。
 - **Payload 与 Response JSON 树紧凑内联预览（对标 Chrome DevTools Preview）**：此前 `JsonNode` 在展开态直接输出 `{}` 导致顶层根节点显示为空对象 `v {}`、折叠态错误拼接为 `{ {…} 2 keys`。重构引入 `formatPreview` 算法，对标 Chrome DevTools Network Preview 呈现风格：展开态顶行完整呈现内联紧凑预览（形如 `▼ {code: 0, msg: "...", …}`），子对象折叠态呈现为 `▶ data: {page: {num: 1, ...}, …}`；叶子属性行前置 10px（`w-2.5`）占位槽，实现普通属性键名与带展开箭头的对象属性键名在同一垂直线绝对左对齐。
 - **详情页「返回列表」与后续 URL 绝对水平对齐**：此前详情页顶部栏按钮（含 12px SVG 图标与 padding）与纯 mono 文本在 `items-center` 下因行盒与中英文字体视心差异，墨迹基线错开达 1.5px（按钮偏高、URL 偏低）。收口为统一容器与各子元素行高基准为 `leading-5`（20px），经 Electron 离屏探针测量文字墨迹质心垂直残差收敛至 ≤ 0.02px。
-- **调试抽屉顶部清除/图标按钮水平对齐**：此前清空按钮、刷新按钮、DOM 拾取按钮等因缺少 flex 居中约束，内联 SVG 按基线排版向上漂浮 1.5px。收口为统一补齐 `flex items-center justify-center h-5 w-5 rounded`，将图标几何中心与 Tab 药丸及输入框严格锁定在同一水平线上，实测垂直残差降至 0.0px。
+- **调试抽屉顶部清除/图标按钮水平对齐**：此前清空按钮、刷新按钮等因缺少 flex 居中约束，内联 SVG 按基线排版向上漂浮 1.5px。收口为统一补齐 `flex items-center justify-center h-5 w-5 rounded`，将图标几何中心与 Tab 药丸及输入框严格锁定在同一水平线上，实测垂直残差降至 0.0px。
 - **Tooltip 智能截断溢出检测（`onlyOverflow`）**：基础组件 `Tip.tsx` 扩展 `onlyOverflow?: boolean` 属性与 `isElementOverflowing`（`scrollWidth > clientWidth + 1`）动态检测机制；Headers 请求头/响应头、URL、Console 日志、Storage 键值等文本行仅在真实产生截断省略号时才触发悬停浮层，未截断短文本静默展示，消除冗余遮挡。
 - **双态工具条图标 Chrome 同款化与黄金动线重构**：
   - **图标 100% 同款收口**：DevTools 彻底废弃小虫子（Bug），双端统一为 Chrome 官方代码窗口图标（`<rect>` 窗口 + `< >` 代码）；调试抽屉双端统一为标准 `PanelBottom` 底栏抽屉图标（有网络错误时均亮起右上角红点 `has-dot`）；报错给 Agent 彻底废弃文件感叹号（FileWarning），统一为 Chrome 控制台同款三角警示牌（`TriangleAlert`，有错标红、无错置灰）；批注统一为斜笔 `PenLine`；弹出独立窗使用行业标准 `ExternalLink`（废除容易误解的画中画图标），回嵌主窗使用 `PanelRight`（对应 Chrome DevTools 的 `Undock` ↔ `Dock to right`）。
@@ -267,7 +263,7 @@ SGVsbG8gd29ybGQ…
 - **横向是唯一的「宽度」稀缺轴**（抽屉高度可拖 180–600px）：头部行原先除搜索框外**全部 `shrink-0`**（3 个 tab 胶囊 + 清除 + 全选 + 保留日志 + 类型下拉 + 仅失败 + DOM 拾取 + 发送 ≈ **590px**），而右侧面板通常只有 380–560px —— 也就是说**搜索框早就被挤到接近 0**。在这一行里再加一级筛选，只会把搜索彻底挤没。**注：当时的「纵向不稀缺」判断后来被证伪** —— 抽屉高度是固定偏好，见下方「抽屉高度防溢出」条。
 - **收口**：低频控件（**仅失败 / 保留日志 / 全选**，后又加入**隐藏 CORS 预检**）收进头部行新增的「⋯」菜单（当时是行内面板，2026-09-23 改为**抽屉内浮层菜单**，见下条）；类型筛选升格为**独占第二行的 chip 行**（Chrome 经典形态）。头部常驻宽度减到 ≈330px，搜索框拿回宽度；窄面板（<460px）下发送按钮自动收成「图标 + 数字」，再让出 ≈50px。
 - **类型 chip 行**：`全部` + 10 个类型，与 Chrome 同序（Fetch/XHR、Doc、CSS、JS、Font、Img、Media、WS、Other），外加本工程**自有桶 SSE**；**不做 Wasm**（CDP 的 ResourceType 里没有 Wasm，要靠 mime 嗅探，成本与收益不成比例），Manifest / TextTrack / Ping 等冷门类型统一归 `other`。**多选 = 同维度 OR；空集 = 不筛** —— 选空而非"默认全选"是为了让**新出现的类型自动可见**，不被历史勾选静默挡在门外。每个 chip 右侧灰字是该类型条数，**按未筛选的全量算**（与 tab 上的失败角标同口径，否则一筛数字全变 0，读不出列表构成）。选择落 `cs.webDebugTypes` 记忆。
-- **「更多」是抽屉内浮层菜单（2026-09-23 定型，取代此前的行内布局行）**：抽屉总高由偏好固定（180–600px），**行内面板多一行就是从列表可视区里挖走一行**，而这几个开关一开就长期常驻，等于长期占着列表高度。改为浮层后开菜单不引起任何布局位移。**浮层不越抽屉矩形**（菜单紧贴头部行下方、右缘对齐 —— 2026-11-30 起改为**左缘锚定触发钮**且只在窄抽屉出现，见末节「调试抽屉双行工具栏重排」）—— 既不伸进原生 WebContentsView 区（airspace），也就不需要 `useAirspaceMenu` 那套「打开时藏网页」；关掉时间时**不覆盖网页区**（那里的点击归原生 view，菜单在那里本就点不到）。点击抽屉内空白处 / Esc / 再点 ⋯ 关闭。Esc 在**发送提示词弹窗 / DOM 拾取确认卡开着时不接管**（否则 Esc 会关掉弹窗底下那一层、而弹窗本身毫无反应）。菜单内「仅失败 / 隐藏 CORS 预检」生效时在 ⋯ 右上角点一颗黄点，**且只在网络 tab 亮** —— 这些开关只作用于网络列表，在别的 tab 亮着既误导又无处可关（对抗评审指出后收口）；类型 chip 行常驻可见、自带高亮，不用黄点复述。
+- **「更多」是抽屉内浮层菜单（2026-09-23 定型，取代此前的行内布局行）**：抽屉总高由偏好固定（180–600px），**行内面板多一行就是从列表可视区里挖走一行**，而这几个开关一开就长期常驻，等于长期占着列表高度。改为浮层后开菜单不引起任何布局位移。**浮层不越抽屉矩形**（菜单紧贴头部行下方、右缘对齐 —— 2026-11-30 起改为**左缘锚定触发钮**且只在窄抽屉出现，见末节「调试抽屉双行工具栏重排」）—— 既不伸进原生 WebContentsView 区（airspace），也就不需要 `useAirspaceMenu` 那套「打开时藏网页」；关掉时间时**不覆盖网页区**（那里的点击归原生 view，菜单在那里本就点不到）。点击抽屉内空白处 / Esc / 再点 ⋯ 关闭。Esc 在**发送提示词弹窗开着时不接管**（否则 Esc 会关掉弹窗底下那一层、而弹窗本身毫无反应；DOM 拾取确认卡已于 2026-11-30 随拾取能力并入页面批注而下线）。菜单内「仅失败 / 隐藏 CORS 预检」生效时在 ⋯ 右上角点一颗黄点，**且只在网络 tab 亮** —— 这些开关只作用于网络列表，在别的 tab 亮着既误导又无处可关（对抗评审指出后收口）；类型 chip 行常驻可见、自带高亮，不用黄点复述。
 - **溢出横滚 + 两端渐隐**：复用 `FadeScroll axis="x"`（`useEdgeFade`；非 mask-image —— mask 会丢小字号 ClearType）。顺带把 `useEdgeFade` 的 `ResizeObserver` 缺失守卫补上（`Tip` / `HtmlPreviewZoom` 早有此守卫，这里漏了，jsdom 下会直接崩）。
 - **纯模块 `src/renderer/src/components/webDebugNetFilter.ts`**：`NET_BUCKETS` / `netBucketOf` / `matchesNetBuckets` / `netBucketCounts`。顺带修掉旧兜底的一个漏：`(^|\/)css([?]|$)` 只认 `/css?family=` 这类 CSS API 路径，`.css` 文件反而漏成 `other`，现补 `\.css([?#]|$)`，并把 `.js` 那条也补上 `#`（两条口径对齐，避免后人抄错）。
 - **抽屉高度防溢出（`useDrawerMaxHeight.ts`，2026-09-23 实测定位「网络数据超出屏幕、滚动也滚不到最底」的根因）**：抽屉高度是 localStorage 偏好（上限 600），而它插在网页面板底部、又在 `DockReveal` 的 `overflow-clip` 内。flex 先压 flex-1 的网页区（**可压到 0**），仍放不下的部分被外层**裁掉** —— 抽屉根被切，内部 `overflow-y-auto` 却仍按抽屉自身高度滚动，落在可视区之外的那段列表**永远滚不出来**（缺陷量 = 面板头部 + 抽屉高 − 面板高，与面板高强相关）。收敛：按「面板高 − 固定兄弟行 − 网页区保底 `DRAWER_MIN_PAGE_H = 120`」夹紧渲染高度。**上界只由不随抽屉高度变化的量推导** —— 若把 flex-1 网页的实际高度当输入，会与抽屉形成自我引用的收缩死循环。与底部下载抽屉**共用同一份数学**（`src/renderer/src/hooks/useDrawerMaxHeight.ts`，禁止各写一份）；拖动基准取渲染高（被夹紧时 = 实际高度，手柄不偏）。
@@ -296,7 +292,7 @@ SGVsbG8gd29ybGQ…
 - **入口覆盖**：
   - **页面批注卡片**：注入层 `onPasteImage`（单卡 ≤4 张 / 单张 ≤6MB / base64 总量 ≤12M 字符），提交时图片随批注载荷回主进程二次校验并落盘，挂到 `WebAnnotation.pastedPaths`；
   - **外部窗口批注**：编辑浮层底部托盘，发送时经 `extraAttachmentPaths` 进入附件序（各框裁剪图 → 整窗截图 → 粘贴图）；
-  - **调试抽屉**：提示词输入框（console / network / storage）与 DOM 拾取确认卡各挂独立托盘，随 `sendPromptTo` 附件发送；
+  - **调试抽屉**：提示词输入框（console / network / storage）挂独立托盘，随发送管线作为附件发送（DOM 拾取确认卡于 2026-11-30 随拾取能力并入页面批注而下线）；
   - **报错复核层**：见下条；
   - **录制复核层**：见 [04-219](04-219-page-action-recording.md) §5.1，粘贴图与意图文字一起交付或非破坏性追加进 Composer。
 - **报错复核层（`WebErrorReportReview.tsx`）**：一键报错不再直发，先经 `webErrorReport` 拉取 console / network 错误快照，展示计数与 URL；textarea 支持补充说明与 Ctrl+V 贴图，确认后调用 `sendWebErrorReport(sessionId, { note, attachments })` 过脱敏闸，闸上取消返回 false 保留弹层与草稿，忙碌时连同附件入队。弹出窗错误按钮经 `webErrorReportRequests` 请求通道回主窗「网页」面板消费（网页保持弹出，不回嵌）；主进程只保留弹出窗到主窗的转发，发送链路唯一收口在渲染层复核层。
@@ -558,7 +554,7 @@ SGVsbG8gd29ybGQ…
 
 **落地实现**：
 
-- **调试抽屉四条外发路径统一闸口（`src/renderer/src/components/WebDebugDrawer.tsx`）**：`doSend`（Console / Network / Storage / 混合，含勾选与附言）与 `onPickSend`（DOM 拾取确认）均改为 `await useChatStore.getState().deliverOrQueuePrompt(sessionId, { text, webDebugCard })`，并按结果决定清理：`sent` / `queued` 才清勾选、贴图与关闭弹窗；`blocked` / `failed` 保留抽屉内容与勾选供重试。发送前统一前置归档拦截（已归档会话直接报错阻止）。普通报告发送另有同步重入锁 + 操作代次：前置闸（`gateWebSend`）未答复前重复点击或 `Ctrl/Cmd+Enter` 不重入，取消 / 切会话后迟到的确认不再误发。
+- **调试抽屉外发路径统一闸口（`src/renderer/src/components/WebDebugDrawer.tsx`）**：`doSend`（Console / Network / Storage / 混合，含勾选与附言）改为 `await useChatStore.getState().deliverOrQueuePrompt(sessionId, { text, webDebugCard })`（原 `onPickSend` 的 DOM 拾取确认路径已于同日随能力并入页面批注而移除，见末节），并按结果决定清理：`sent` / `queued` 才清勾选、贴图与关闭弹窗；`blocked` / `failed` 保留抽屉内容与勾选供重试。发送前统一前置归档拦截（已归档会话直接报错阻止）。普通报告发送另有同步重入锁 + 操作代次：前置闸（`gateWebSend`）未答复前重复点击或 `Ctrl/Cmd+Enter` 不重入，取消 / 切会话后迟到的确认不再误发。
 - **录屏 / 报错 / 批注只在权威受理后清理**（`src/renderer/src/store/chatStoreWebActions.ts`）：录屏交付加 per-session 重入锁，`webRecordAttach` / `claimCrops` 与投递全部完成后才清本地 `webRecordings` 并调 `webRecordClear`（清理被拒或超时改为显式 warn + 从 `webRecordSnapshot` 回拉权威状态，不静默清零）；单条批注 / 清单批量 / 外部窗口批注 / 一键报错同样只在 `sent` / `queued` 后移除条目并登记 `useWebAcceptStore` 验收批次。
 - **`webDebugCard` 全链路字段**：共享纯函数 `src/shared/webDebugCard.ts`（`sanitizeWebDebugCard` 只认四类形态并限制 `url` / `prompt` / `summary` 条数与长度、`n` 上界，限长走 `@shared/text` 的 `cutText` 码点安全切分，**绝不截断发给 agent 的原始报告正文**）；`QueuedMessage` / `OutboxEnqueueRequest` / 远程队列投影类型全部带该字段，`OutboxStore` 在克隆 / 加载 / 入队三处清洗；主进程出队 `dispatchQueuedItem` 随 `prompt` extras 下发、`steer` 第 9 参与 `user.echo` / `turnOrdering` 同步透传；历史消息与队列经 `settingsProjection` / `RemoteProjectionSubscriber` 投影前同样消毒。
 - **队列行摘要与编辑守卫**：桌面 `QueuePanel.tsx` 与手机 `mobile/src/pages/session/SessionQueueRows.tsx` 经 `formatWebDebugCardQueuePreview` 统一显示 `网络 · 22 条`（有附言时追加 `· 附言`），并对带卡片的队列项**隐藏编辑钮**（`Composer` 队列回填与手机 `SessionPage` 双层守卫拦截），避免编辑把卡片元数据静默剥掉、重发后退化成纯文本。
@@ -583,3 +579,20 @@ SGVsbG8gd29ybGQ…
 **验证与待实测**：`npx vitest run src/renderer/src/components/WebDebugDrawer.test.tsx src/renderer/src/components/WebBrowserPanel*.test.tsx` → **3 文件 / 52 例全绿**（本会话新增：控制台胶囊计数、方案 B 两行顺序与存储 tab 隐藏项、宽态平铺、窄态浮层左缘对齐且不含原生 input）；`webDebugNetFilter.test.ts` 12 例全绿；`hooks-guard` / `airspace-guard` / `ui-guard` / `check-reuse` / `arch-budget-guard` 全绿，改动两文件 `oxlint` 0/0；按契约 417 **未跑全量**（同工作树 `changeTracker*` 与 `CodexAdapter.test.ts` 的在途改动会阻断全仓 `typecheck:web` / `lint`，与本改动无关，未触碰）。**待用户实测**：① 宽抽屉下第一行为「Tab / 清空 / 过滤框 / 发送」、第二行左为面内筛选、右为「保留日志 / 全选」；② 控制台胶囊点击只过滤列表且计数不变；③ 拖窄到 < 460px 后 `···` 浮层贴在按钮左下方（不再从右侧弹出）；④ 存储 tab 只剩「全选」且「刷新」是图文钮。
 
 **行为口诀**：**「一行只放面板级主控，面内筛选与开关归二行；浮层方向跟钮走，别拿写死的 `right-*` 去追一个搬过家的按钮」**。
+
+## 元素拾取并入页面批注 + 批注 Esc 跨窗退出（2026-11-30 · 契约 731）
+
+**背景与判据（功能设计遗漏 / 双入口收口，非纯代码 bug）**：用户附调试抽屉截图报障「**内置浏览器，这里的网页拾取，按 esc 无法退出，再点击图标也无法退出**」，并追问「**这个和内置浏览器的批注功能重复了吧？**」。核对后确认两件事：① 调试抽屉的「拾取元素（截图 + DOM）」与顶栏「页面批注」共用同一注入层、同一 `elementInfo()`（selector / Vue·React 组件路径与源码 / 元素文本 / 关键样式 / 元素盒）与同一元素裁图，唯一差异只有 `outerHTML` 片段 —— 它是 2026-08-16 引入的早期单元素版批注，后来批注本身已长成完整设计反馈，于是成了**重复入口**。② 该拾取只规划了「点元素 → 确认卡 → 发送」这一条正向路径，退出路径三处都漏了：拾取中按钮 `disabled` 且没有取消 IPC（再点图标无反应）；`Esc` 只监听了 `WebContentsView` 顶层页面（点抽屉按钮后键盘焦点仍在主窗，焦点落进 iframe 时顶层 `window` 也收不到）；收起抽屉不通知主进程，还会留下 5 分钟挂起的 promise。
+
+**落地实现**：
+
+- **元素 HTML 并入批注（`src/main/webbrowser/annotationLayer.ts`）**：输入卡新增 `.hi` 复选项「附带元素 HTML / Attach element HTML」，**默认不勾选**（`showCard` 每次重置为 `false`）；自由框选（`info.region`）与外部站点收紧（`regionOnly`）下隐藏。勾选后读取命中元素 `cardTarget.outerHTML`，超过 100,000 码元时按 UTF-16 代理对安全边界回退一位截断并标 `htmlTruncated`，随 `submit` 载荷上报。注入层另删除 `startDomPick` / `stopDomPick` / `.pickhint` / 拾取专用 crosshair 样式与监听。
+- **主进程复核（`src/main/webbrowser/webAnnotationRecorder.ts`）**：`submit` 分支经 `sanitizeSubmittedHtml` 用 `@shared/text` 的 `cutText` 复核截断，**外部站点与框选一律剥离 `html`**（与注入层隐藏双保险）；删除 `domPick` / `resolveDomPick`、`dom-pick` / `dom-pick-cancel` 回包处理与 5 分钟定时器。
+- **类型与全链清理**：`WebAnnotation` / `AnnotationSelection` 增可选 `html` / `htmlTruncated`（`webBrowser.ts` / `domain/session.ts` / `chatStoreWebActions.webAnnotationToSelection`，`selectionChips.isChatSelection` 校验）；`WebDomPickResult`、`IPC.webDomPick`、`WebTab.domPickPending` / `domPickTimer`、`resolveDomPick` 及 `webBrowserIpc` / `preload` / `WebBrowserService` / `webTabLifecycle` / `webAgentBridgeHost` 的接线全部移除；脱敏闸 `WebSendKind` 去掉 `'dom'`，`WebSendConfirmDialog` 类别表与中英文案同步删除。
+- **序列化与查看**：`serializeAnnotationSelection` 在 `sel.html` 存在时输出 `HTML:`（截断时 `HTML (truncated):`）块，围栏长度按片段内最长反引号串动态加一（元素 HTML 自带的反引号不会提前闭合块）；桌面 `SelectionViewerModal` 的批注详情新增「元素 HTML / Element HTML」只读区（`max-h-72` 自身滚动、截断显黄字提示），手机端 `SelectionViewSheet` 直接展示同一序列化结果。
+- **调试抽屉删掉独立拾取（`WebDebugDrawer.tsx`）**：Crosshair 按钮、等待提示条、拾取确认卡（`pickResult` / `pickDraft` / `pickSending` / `pickPaste`）、`buildDomPickMessage` 与 `dataUrlToAttachment` 全删；抽屉提示词弹窗保留。
+- **批注 `Esc` 三条退出路径**：① 页面已聚焦 —— 仍由注入层自己的 `keydown` 处理（命中即退出批注态）；② 主窗内嵌面板 —— `WebBrowserPanel` 在「`annotating` + `hasView` + `panelOpen` + 非弹出态 + 无 airspace 浮层 + 无菜单 / 报错复核 / 录制复核 / 查找条 / 地址栏聚焦 / 清单行内编辑」时用 `useEscClose` 调 `webAnnotate(sessionId, false)`；③ 弹出窗 chrome —— `popup/main.ts` 的 window `keydown` 顺序固定为「权限确认答复 → 地址栏 `blur()` → 退出批注」，输入法组合态直接放行。
+
+**验证与待实测**：定向 `npx vitest run` **14 文件 / 202 例全绿**（`annotationLayer` 31 例含「HTML 默认关 / 勾选附带 / 框选与外部隐藏 / `startDomPick` 已移除 / 代理对截断」、`webAnnotationRecorder` 7 例含 HTML 复核与外部剥离、`selectionChips`、`chatStoreWebActions`、`WebBrowserPanel.popupFocus` 含主窗 `Esc` 退出且地址栏聚焦 / 折叠态不误退、`WebDebugDrawer` 等）；改动文件 `oxlint` 0 error（`src/preload/index.ts` 4 条存量未用类型导入 warning，未触碰）。按契约 417 **未跑全量**。`tsc` 本会话文件零错误；终态 `typecheck:node` / `typecheck:web` 被并行会话在途的 `src/main/engine/cliUpdateRollback.ts` / `cliUpdateState.ts` 5 处类型错误阻断（未触碰）。**待用户实测**：① 调试抽屉发送按钮左侧不再有十字准星，Console / Network / Storage 外发照常；② 触发批注后**不点网页**直接按 `Esc`（主窗内嵌 / 独立弹出窗各一次）→ 立即退出；地址栏聚焦时第 1 下只失焦、第 2 下退出；③ 批注元素时「附带元素 HTML」默认关，勾选提交后选区详情出现「元素 HTML」、发给 Agent 的消息带 `HTML:` 段（`html` 围栏块）；外部站点框选不出现该选项。
+
+**行为口诀**：**「同一个元素只能有一个拾取入口 —— 截图与定位早就在批注里，`outerHTML` 别再单开一套；能进得去的模式，都必须能按 Esc 出来」**。

@@ -511,6 +511,22 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   }, [view?.url, activeTabId, addrFocused]);
 
   const annotating = view?.annotating ?? false;
+  // 刚点击工具栏「批注」按钮或切回主窗控件时，键盘焦点仍在主窗而非 WebContentsView；
+  // 此时由主窗按栈序接管 Esc 退出批注，避开弹出态 / 折叠态 / 遮罩 / 页内编辑控件。
+  useEscClose(
+    annotating
+      && hasView
+      && panelOpen
+      && !popped
+      && !airspaceHidden
+      && !menuOpen
+      && !errorReviewOpen
+      && !reviewVisible
+      && !findOpen
+      && !addrFocused
+      && !editingAnn,
+    () => { void window.cyberslots.webAnnotate(sessionId, false); },
+  );
   const recState = view?.recording;
   const recording = recState?.active ?? false;
   // 停录且有步骤 → 弹复核；录制中恒关（页面零占位），交付/丢弃清空后自动关闭。

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrowserWindow, WebContentsView } from 'electron';
 import type {
-  WebAnnotation, WebConsoleEntry, WebDomPickResult, WebNetworkEntry, WebRecordingEvidence, WebRecordingNetDetails,
+  WebAnnotation, WebConsoleEntry, WebNetworkEntry, WebRecordingEvidence, WebRecordingNetDetails,
   WebRecordingSignal, WebRecordingStep, WebTabOwner, WebTrustedCert, WebUrlOwnership, WebViewState,
   WebViewportPreset,
 } from '../../shared/webBrowser';
@@ -155,9 +155,6 @@ export interface WebTab {
   captureWarmup: Promise<void> | null;
   /** 导航序号：预热期间又来新导航时，旧的一次作废（只让最新一次落地）。 */
   navSeq: number;
-  /** DOM 拾取挂起中的 promise（webDomPick；注入层回包/取消/超时/销毁时兑现） */
-  domPickPending: { resolve: (r: WebDomPickResult | null) => void } | null;
-  domPickTimer: ReturnType<typeof setTimeout> | null;
   dead: boolean;
   devtoolsOpen: boolean;
   /** 最近激活时刻（组内 LRU 自动冻结的受害序；永不冻活动 tab） */

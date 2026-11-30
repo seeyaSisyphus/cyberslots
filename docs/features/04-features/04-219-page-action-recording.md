@@ -177,7 +177,7 @@ Refs: 1 → … > div:nth-of-type(1) > div:nth-of-type(1) > span:nth-of-type(1) 
 内置浏览器所有「发给 Agent」输入面统一走同一套粘贴管线，避免每个入口各写一份落盘 / 预览 / 上限逻辑：
 
 - **渲染层共享件**：`usePasteImages`（图片项识别 → `attachmentSaveTemp` 落盘 → objectURL 预览与卸载回收 → `paths` 只含已落盘可见图）+ `PastedImageTray`（缩略图 + ✕ 移除）。
-- **入口覆盖**：页面批注卡片（注入层 `onPasteImage`，单卡 ≤4 张、单张 ≤6MB、base64 总量 ≤12M 字符；主进程二次校验后落盘并挂 `WebAnnotation.pastedPaths`）、外部窗口批注（`extraAttachmentPaths`，附件序 = 各框裁剪图 → 整窗截图 → 粘贴图）、调试抽屉提示词与 DOM 拾取确认卡（`composePaste` / `pickPaste`）、报错复核层与录制复核层（见 §5.1）。
+- **入口覆盖**：页面批注卡片（注入层 `onPasteImage`，单卡 ≤4 张、单张 ≤6MB、base64 总量 ≤12M 字符；主进程二次校验后落盘并挂 `WebAnnotation.pastedPaths`）、外部窗口批注（`extraAttachmentPaths`，附件序 = 各框裁剪图 → 整窗截图 → 粘贴图）、调试抽屉提示词（`composePaste`；DOM 拾取确认卡于 2026-11-30 随拾取能力并入页面批注而下线）、报错复核层与录制复核层（见 §5.1）。
 - **可见才发送**：粘贴图只有渲染出托盘缩略图后才进 `attachments`，删除缩略图即撤销附件；不做隐式夹带。
 - **报错复核层**：`WebErrorReportReview(sessionId)` 进入时经 `webErrorReport` 取 console / network 错误快照，textarea 支持贴图；确认后调用 `sendWebErrorReport(sessionId, { note, attachments })`，脱敏闸取消返回 false 并保留弹层与草稿，忙碌时备注与附件一起入队。弹出窗错误按钮经 `webErrorReportRequests` 回主窗「网页」面板消费，不在弹出窗内直发。
 - **tochat 去重**：录制复核「放入输入框」的粘贴图只走 `composerAppends` 回填 Composer 附件通道，不写入录制选区的 `attachmentPaths`，避免发送时双写上送。

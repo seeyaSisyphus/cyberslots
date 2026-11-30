@@ -513,7 +513,6 @@ export class WebBrowserService {
       applyRecordState: (g, tab) => this.annotator.applyRecordState(g, tab, {}),
       syncAnnotationListToTab: (g, tab) => this.annotator.syncAnnotationListToTab(g, tab),
       evalInLayer: (g, tab, expr) => this.annotator.evalInLayer(g, tab, expr),
-      resolveDomPick: (tab, result) => this.resolveDomPick(tab, result),
       sweepRecordCrops: (tab) => this.sweepRecordCrops(tab),
       clearCdpSub: (wcId) => this.bridge.clearCdpSub(wcId),
       clearViewReadySubs: (sessionId) => this.bridge.clearViewReadySubs(sessionId),
@@ -598,7 +597,6 @@ export class WebBrowserService {
       debugWatch: false, debugPreserve: false, debugDocumentSeq: 1,
       debugPending: { console: [], network: [] }, debugFlushTimer: null,
       captureReady: false, frameReady: false, layerReady: false, initPromise: null, captureEpoch: 0, captureWarmup: null, navSeq: 0,
-      domPickPending: null, domPickTimer: null,
       dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
       dbg: null, debuggerDeferred: false, mainFrameId: null, isoContextId: null,
       layerContexts: new Map(),
@@ -1700,7 +1698,6 @@ export class WebBrowserService {
   }
 
   private maybeEmitAgentViewReady(g: WebGroup): void { this.bridge.maybeEmitAgentViewReady(g); }
-  private resolveDomPick(tab: WebTab, r: Parameters<WebAnnotationRecorder['resolveDomPick']>[1]): void { this.annotator.resolveDomPick(tab, r); }
   private sweepRecordCrops(tab: WebTab | undefined): void { this.annotator.sweepRecordCrops(tab); }
 
   // ---------- agent CDP 桥 / 调试捕获（委托 WebAgentBridgeHost） ----------
@@ -1773,7 +1770,6 @@ export class WebBrowserService {
   debugSnapshot(sessionId: string): Promise<WebDebugSnapshot> { return this.annotator.debugSnapshot(sessionId); }
   debugWatch(sessionId: string, on: boolean, preserve?: boolean): Promise<void> { return this.annotator.debugWatch(sessionId, on, preserve); }
   localStorageEntries(sessionId: string): ReturnType<WebAnnotationRecorder['localStorageEntries']> { return this.annotator.localStorageEntries(sessionId); }
-  domPick(sessionId: string): ReturnType<WebAnnotationRecorder['domPick']> { return this.annotator.domPick(sessionId); }
   annotate(sessionId: string, active: boolean): Promise<void> { return this.annotator.annotate(sessionId, active); }
   annotationsSnapshot(sessionId: string): ReturnType<WebAnnotationRecorder['annotationsSnapshot']> { return this.annotator.annotationsSnapshot(sessionId); }
   annotationUpdate(sessionId: string, annotationId: string, instruction: string): void { this.annotator.annotationUpdate(sessionId, annotationId, instruction); }

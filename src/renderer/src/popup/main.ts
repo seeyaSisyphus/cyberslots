@@ -620,7 +620,10 @@ extOverlay.addEventListener('click', (e) => {
   if (e.target === extOverlay) answerPermission('deny');
 });
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && extRequestId) answerPermission('deny');
+  if (e.key !== 'Escape' || e.isComposing) return;
+  if (extRequestId) { answerPermission('deny'); return; }
+  if (document.activeElement === addr) { addr.blur(); return; }
+  if (annotating) { e.preventDefault(); void window.cyberslots.webAnnotate(sessionId, false); }
 });
 
 // 权限确认推送：null = 主进程已了结收弹窗；按 sessionId 过滤归属。

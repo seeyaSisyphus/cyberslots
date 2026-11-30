@@ -744,4 +744,70 @@ describe('批注层修复：默认动作按钮 / 悬浮清单 / Layered Esc / �
     const host = dom.window.document.getElementById('__cyber-annotate-host')!;
     expect(host.style.getPropertyValue('--cs-panel')).toBe('#242220');
   });
+
+  it('元素 HTML 勾选默认关闭、按需附带 outerHTML（含代理对安全截断），外部收紧/自由框选隐藏，独立 startDomPick 已移除', async () => {
+    const bigText = 'a'.repeat(99990) + '\uD83D\uDE00'.repeat(10);
+    const { dom, w, sent, getShadow } = setupAnnotateDom(
+      `<!doctype html><html><body><div id="target" class="card-box">hello</div><div id="huge">${bigText}</div></body></html>`,
+    );
+    expect(w.__cyberAnnotate.startDomPick).toBeUndefined();
+    expect(w.__cyberAnnotate.setActive(true, { lang: 'zh', theme: 'light' })).toBe(true);
+
+    const shadow = getShadow()!;
+    const target = dom.window.document.querySelector('#target')!;
+    target.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, composed: true }));
+
+    const card = shadow.querySelector('.card')!;
+    const hiWrap = card.querySelector('.hi')!;
+    const hiInput = card.querySelector('.hi input')! as unknown as { checked: boolean };
+    const ta = card.querySelector('textarea')!;
+    expect(hiWrap.style.display).not.toBe('none');
+    expect(hiInput.checked).toBe(false);
+    expect(card.querySelector('.hi span')!.textContent).toBe('附带元素 HTML');
+
+    // 默认不勾选 → 不附带 html
+    ta.value = '改一下样式';
+    card.querySelector('.primary')!.click();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sent[0]).toMatchObject({ type: 'submit', instruction: '改一下样式' });
+    expect('html' in sent[0]!).toBe(false);
+
+    // 勾选附带元素 HTML → 回传目标元素 outerHTML
+    expect(w.__cyberAnnotate.setActive(true, { lang: 'zh', theme: 'light' })).toBe(true);
+    target.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, composed: true }));
+    (card.querySelector('.hi input')! as unknown as { checked: boolean }).checked = true;
+    card.querySelector('textarea')!.value = '附带结构';
+    card.querySelector('.primary')!.click();
+    await new Promise((r) => setTimeout(r, 25));
+    expect(sent[1]!.html).toBe('<div id="target" class="card-box">hello</div>');
+    expect(sent[1]!.htmlTruncated).toBeUndefined();
+
+    // 超大元素触发 ≤100,000 截断且不劈开 UTF-16 代理对
+    expect(w.__cyberAnnotate.setActive(true, { lang: 'zh', theme: 'light' })).toBe(true);
+    const huge = dom.window.document.querySelector('#huge')!;
+    huge.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, composed: true }));
+    (card.querySelector('.hi input')! as unknown as { checked: boolean }).checked = true;
+    card.querySelector('textarea')!.value = '太大了';
+    card.querySelector('.primary')!.click();
+    await new Promise((r) => setTimeout(r, 25));
+    const clip = sent[2]!.html as string;
+    expect(sent[2]!.htmlTruncated).toBe(true);
+    expect(clip.length).toBeLessThanOrEqual(100000);
+    const lastUnit = clip.charCodeAt(clip.length - 1);
+    expect(lastUnit >= 0xd800 && lastUnit <= 0xdbff).toBe(false);
+
+    // 外部站点收紧模式（regionOnly）：鼠标拖拽自由框选时隐藏 .hi 且忽略 html
+    sent.length = 0;
+    expect(w.__cyberAnnotate.setActive(true, { lang: 'en', regionOnly: true })).toBe(true);
+    dom.window.dispatchEvent(new dom.window.MouseEvent('mousedown', { clientX: 10, clientY: 10, bubbles: true }));
+    dom.window.dispatchEvent(new dom.window.MouseEvent('mousemove', { clientX: 120, clientY: 80, buttons: 1, bubbles: true }));
+    await new Promise((r) => setTimeout(r, 25));
+    dom.window.dispatchEvent(new dom.window.MouseEvent('mouseup', { clientX: 120, clientY: 80, bubbles: true }));
+    expect(hiWrap.style.display).toBe('none');
+    expect(card.querySelector('.hi span')!.textContent).toBe('Attach element HTML');
+    card.querySelector('textarea')!.value = 'region note';
+    card.querySelector('.primary')!.click();
+    await new Promise((r) => setTimeout(r, 25));
+    expect('html' in sent[0]!).toBe(false);
+  });
 });

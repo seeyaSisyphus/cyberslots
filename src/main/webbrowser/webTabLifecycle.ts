@@ -40,7 +40,6 @@ export interface WebTabLifecycleHost {
   applyRecordState: (g: WebGroup, tab: WebTab) => Promise<void>;
   syncAnnotationListToTab?: (g: WebGroup, tab: WebTab) => Promise<void> | void;
   evalInLayer: (g: WebGroup, tab: WebTab, expr: string) => Promise<unknown>;
-  resolveDomPick: (tab: WebTab, result: null) => void;
   sweepRecordCrops: (tab: WebTab | undefined) => void;
   clearCdpSub: (wcId: number) => void;
   clearViewReadySubs: (sessionId: string) => void;
@@ -122,7 +121,6 @@ export function activateTabImpl(h: WebTabLifecycleHost, sessionId: string, tabId
         g, prev, 'window.__cyberAnnotate && window.__cyberAnnotate.setRecord(false)',
       ).catch(() => undefined);
     }
-    h.resolveDomPick(prev, null);
     prev.debugWatch = false;
     prev.debugPending = { console: [], network: [] };
     if (prev.debugFlushTimer) { clearTimeout(prev.debugFlushTimer); prev.debugFlushTimer = null; }
@@ -286,7 +284,6 @@ export function destroyViewImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab
   tab.debugPending = { console: [], network: [] };
   clearNetBuffers(tab);
   tab.netSessions.clear(); tab.netDisabledSessions.clear(); tab.blankNavIndexes.length = 0;
-  h.resolveDomPick(tab, null);
   const view = tab.view;
   tab.view = null;
   tab.zeroMounted = false;
