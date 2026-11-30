@@ -27,9 +27,12 @@ import {
 } from 'lucide-react';
 
 import { fmtBytes, timeAgoHuman, type RelTimeKey } from '@shared/format';
+import { stripIpcError } from '@shared/ipcError';
 import type { WebDownloadCmd, WebDownloadItem } from '@shared/webBrowser';
 import { useChatStore } from '../store/chatStore';
+import { showToast } from '../store/toastStore';
 import { useT } from '../i18n';
+import { rlog } from '../log/logger';
 import { useResizableDrawerHeight } from '../hooks/useResizableDrawerHeight';
 import FileIcon from './workspace/fileIcons';
 import { Tip } from './Tip';
@@ -224,8 +227,19 @@ export default function WebDownloadDrawer({
   }, [hasUnreadItem, sessionId, setWebDownloads]);
 
   const clearDone = useCallback(() => {
-    void window.cyberslots.webDownloadClear(sessionId).then((list) => setWebDownloads(sessionId, list)).catch(() => undefined);
-  }, [sessionId, setWebDownloads]);
+    void (async () => {
+      try {
+        const list = await window.cyberslots.webDownloadClear(sessionId);
+        setWebDownloads(sessionId, list);
+      } catch (err) {
+        const message = stripIpcError(err);
+        rlog.warn('web.download', 'download clear failed', { sessionId, error: message });
+        showToast({ message: `${t('webDownloadClear')}: ${message}`, kind: 'error' });
+        const list = await window.cyberslots.webDownloadSnapshot(sessionId).catch(() => null);
+        if (list) setWebDownloads(sessionId, list);
+      }
+    })();
+  }, [sessionId, setWebDownloads, t]);
 
   const openFolder = useCallback(() => {
     void window.cyberslots.webDownloadOpenFolder?.().catch(() => undefined);
@@ -279,16 +293,14 @@ export default function WebDownloadDrawer({
           </button>
 
           {hasTerminal && (
-            <Tip content={t('webDownloadClear')}>
-              <IconButton
-                className="flex h-5 w-5 items-center justify-center rounded text-ink-soft transition hover:bg-bg-hover hover:text-err"
-                onClick={clearDone}
-                bare
-                label={t('webDownloadClear')}
-              >
-                <Trash2 size={13} />
-              </IconButton>
-            </Tip>
+            <IconButton
+              className="flex h-5 w-5 items-center justify-center rounded text-ink-soft transition hover:bg-bg-hover hover:text-err"
+              onClick={clearDone}
+              bare
+              label={t('webDownloadClear')}
+            >
+              <Trash2 size={13} />
+            </IconButton>
           )}
 
           <IconButton

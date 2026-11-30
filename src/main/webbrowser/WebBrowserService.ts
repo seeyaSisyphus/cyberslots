@@ -1065,7 +1065,7 @@ export class WebBrowserService {
     this.popIn(g, true);
   }
 
-  /** 把主窗唤回前台：popup 回嵌 / 发送报错确认框需要用户在主窗操作。 */
+  /** 把主窗唤回前台：popup 回嵌 / 下载抽屉 / 发送报错确认框需要用户在主窗操作。 */
   private focusMainWindow(): void {
     if (this.win) this.bringToFront(this.win);
   }
@@ -1760,7 +1760,10 @@ export class WebBrowserService {
   downloadMarkRead(sessionId: string): void { this.downloadHost.downloadMarkRead(sessionId); }
   downloadClear(sessionId: string): WebDownloadItem[] { return this.downloadHost.downloadClear(sessionId); }
   downloadCmd(sessionId: string, id: string, cmd: WebDownloadCmd): boolean { return this.downloadHost.downloadCmd(sessionId, id, cmd); }
-  downloadDrawerToggle(sessionId: string): void { this.downloadHost.downloadDrawerToggle(sessionId); }
+  downloadDrawerToggle(sessionId: string): void {
+    this.focusMainWindow();
+    this.downloadHost.downloadDrawerToggle(sessionId);
+  }
   downloadOpenFolder(): boolean { return this.downloadHost.downloadOpenFolder(); }
 
   // ---------- 批注与录制（委托 WebAnnotationRecorder） ----------

@@ -14,6 +14,7 @@ import type { AppSettings } from '@shared/types';
 import type { WebDownloadItem } from '@shared/webBrowser';
 import { translate } from '../i18n';
 import { useChatStore } from '../store/chatStore';
+import { useToastStore } from '../store/toastStore';
 import WebDownloadDrawer from './WebDownloadDrawer';
 
 const SID = 's-dl';
@@ -83,6 +84,7 @@ afterEach(async () => {
   }
   document.body.innerHTML = '';
   useChatStore.setState({ webDownloads: {} });
+  useToastStore.setState({ active: null });
 });
 
 describe('WebDownloadDrawer', () => {
@@ -152,5 +154,45 @@ describe('WebDownloadDrawer', () => {
       fullBtn?.click();
     });
     expect(mockOpenFolder).toHaveBeenCalled();
+  });
+
+  it('点垃圾桶清空终态记录并保留在途下载', async () => {
+    const active = item({ id: 'dl-active', filename: 'active.zip' });
+    const done = item({ id: 'dl-done', filename: 'done.zip', state: 'completed' });
+    mockClear.mockResolvedValueOnce([active]);
+    await mount([done, active]);
+
+    const clearBtn = document.querySelector<HTMLButtonElement>(
+      `button[aria-label="${translate('webDownloadClear')}"]`,
+    );
+    expect(clearBtn).toBeTruthy();
+    await act(async () => {
+      clearBtn?.click();
+    });
+
+    expect(mockClear).toHaveBeenCalledWith(SID);
+    expect(useChatStore.getState().webDownloads[SID]).toEqual([active]);
+    expect(document.body.textContent).not.toContain('done.zip');
+    expect(document.body.textContent).toContain('active.zip');
+  });
+
+  it('清空请求失败：重新拉权威快照对账并提示错误，不静默', async () => {
+    const done = item({ id: 'dl-done', filename: 'done.zip', state: 'completed' });
+    await mount([done]);
+    mockSnapshot.mockResolvedValueOnce([]);
+    mockClear.mockRejectedValueOnce(new Error('clear boom'));
+
+    const clearBtn = document.querySelector<HTMLButtonElement>(
+      `button[aria-label="${translate('webDownloadClear')}"]`,
+    );
+    await act(async () => {
+      clearBtn?.click();
+    });
+
+    expect(mockClear).toHaveBeenCalledWith(SID);
+    expect(mockSnapshot).toHaveBeenCalledTimes(2);
+    expect(useChatStore.getState().webDownloads[SID]).toEqual([]);
+    expect(useToastStore.getState().active?.kind).toBe('error');
+    expect(useToastStore.getState().active?.message).toContain('clear boom');
   });
 });

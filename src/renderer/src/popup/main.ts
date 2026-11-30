@@ -5,6 +5,7 @@
  */
 import type { WebDownloadItem, WebPermissionAsk, WebPermissionDecision, WebViewState } from '@shared/webBrowser';
 import { escapeHtml } from '@shared/text';
+import { popupTipLines, setPopupTip, unmountPopupTips } from './popupTip';
 
 const query = new URLSearchParams(location.search);
 const sessionId = query.get('sessionId') ?? '';
@@ -171,18 +172,18 @@ const addr = el<HTMLInputElement>('addr');
 const hint = el<HTMLDivElement>('hint');
 const tabStrip = el<HTMLDivElement>('tabs');
 
-btnBack.title = t.back;
-btnForward.title = t.forward;
-btnReload.title = t.reload;
-btnAnnotate.title = t.annotate;
-btnRecord.title = t.record;
-btnDevtools.title = t.devtools;
-btnDevtoolsMode.title = t.devtoolsMode;
-btnDebug.title = t.debug;
-btnDownload.title = t.download;
-btnError.title = t.reportError;
-btnPin.title = t.pin;
-btnDock.title = t.dock;
+setPopupTip(btnBack, t.back);
+setPopupTip(btnForward, t.forward);
+setPopupTip(btnReload, t.reload);
+setPopupTip(btnAnnotate, t.annotate);
+setPopupTip(btnRecord, t.record);
+setPopupTip(btnDevtools, t.devtools);
+setPopupTip(btnDevtoolsMode, t.devtoolsMode);
+setPopupTip(btnDebug, t.debug);
+setPopupTip(btnDownload, t.download);
+setPopupTip(btnError, t.reportError);
+setPopupTip(btnPin, t.pin);
+setPopupTip(btnDock, t.dock);
 addr.placeholder = t.addrPlaceholder;
 
 // DevTools 位置图标 = Chrome「Dock side」同款语义（实心块 = DevTools 停靠的一侧），
@@ -199,7 +200,7 @@ function applyDevtoolsMode(mode: WebViewState['devtoolsMode']): void {
   devtoolsMode = mode;
   btnDevtoolsMode.innerHTML = DEVTOOLS_MODE_SVG[mode];
   const name = mode === 'bottom' ? t.modeBottom : mode === 'right' ? t.modeRight : t.modeDetach;
-  btnDevtoolsMode.title = t.devtoolsMode + (lang === 'en' ? ': ' : '：') + name;
+  setPopupTip(btnDevtoolsMode, t.devtoolsMode + (lang === 'en' ? ': ' : '：') + name);
 }
 
 // 轻提示（2.4s 自动消失）：锚定触发按钮下方，横向钳制在窗口内。
@@ -256,11 +257,11 @@ async function syncDownloads(): Promise<void> {
 }
 
 function applyDownloadState(s: WebViewState): void {
-  btnDownload.title = s.downloadActive > 0
+  setPopupTip(btnDownload, s.downloadActive > 0
     ? t.downloadActive.replace('{n}', String(s.downloadActive))
     : s.downloadUnread > 0
       ? t.downloadUnread.replace('{n}', String(s.downloadUnread))
-      : t.download;
+      : t.download);
   if (dlBar && dlBarFill) {
     dlBar.hidden = s.downloadActive <= 0;
     dlBarFill.style.width = `${maxDownloadPercent()}%`;
@@ -293,7 +294,9 @@ function applyWindowChromeState(s: { focused: boolean; maximized: boolean }): vo
   wctlEl.dataset.focused = s.focused ? '1' : '0';
   const maxBtn = wctlEl.querySelector<HTMLButtonElement>('button[data-act="maximize"]');
   if (maxBtn) {
-    maxBtn.setAttribute('aria-label', s.maximized ? t.windowRestore : t.windowMaximize);
+    const label = s.maximized ? t.windowRestore : t.windowMaximize;
+    maxBtn.setAttribute('aria-label', label);
+    setPopupTip(maxBtn, label, { preserve: true });
     const disc = maxBtn.firstElementChild;
     if (disc) disc.innerHTML = s.maximized ? WC_GLYPH.restore : WC_GLYPH.maximize;
   }
@@ -310,6 +313,10 @@ function ensureWindowControls(): HTMLDivElement | null {
     `<button type="button" data-act="close" aria-label="${escapeHtml(t.windowClose)}"><span class="disc close">${WC_GLYPH.close}</span></button>` +
     `<button type="button" data-act="minimize" aria-label="${escapeHtml(t.windowMinimize)}"><span class="disc min">${WC_GLYPH.minimize}</span></button>` +
     `<button type="button" data-act="maximize" aria-label="${escapeHtml(t.windowMaximize)}"><span class="disc max">${WC_GLYPH.maximize}</span></button>`;
+  for (const [action, label] of [['close', t.windowClose], ['minimize', t.windowMinimize], ['maximize', t.windowMaximize]] as const) {
+    const button = wrap.querySelector<HTMLButtonElement>(`button[data-act="${action}"]`);
+    if (button) setPopupTip(button, label, { preserve: true });
+  }
   wrap.addEventListener('click', (e) => {
     const act = (e.target as HTMLElement).closest('button')?.dataset.act;
     if (act === 'close') void window.cyberslots.windowClose();
@@ -356,7 +363,11 @@ function applyTabs(s: WebViewState): void {
     pill.className = 'session-pill';
     pill.type = 'button';
     const shortTitle = sessionTitle.split(' · ')[0] || sessionTitle;
-    pill.title = `${t.sessionPrefix}: ${sessionTitle}\n${t.clickToFocusSession}`;
+    setPopupTip(
+      pill,
+      popupTipLines(`${t.sessionPrefix}: ${sessionTitle}`, t.clickToFocusSession),
+      { ariaLabel: `${t.sessionPrefix}: ${sessionTitle} ${t.clickToFocusSession}` },
+    );
     pill.innerHTML = `${SESSION_ICON_SVG}<span class="session-title">${escapeHtml(shortTitle)}</span>`;
     pill.addEventListener('click', () => {
       void window.cyberslots.webFocusSession(sessionId);
@@ -384,14 +395,19 @@ function applyTabs(s: WebViewState): void {
     close.className = 'close';
     close.type = 'button';
     close.innerHTML = TAB_CLOSE_SVG;
-    close.title = t.tabClose;
+    setPopupTip(close, t.tabClose);
     // 关闭钮独立热区：阻止冒泡避免误触发切页签
     close.addEventListener('click', (e) => {
       e.stopPropagation();
       void window.cyberslots.webTabClose(sessionId, tab.id);
     });
     item.appendChild(close);
-    item.title = tab.frozen ? `${title}\n${t.tabFrozen}` : tab.owner === 'agent' ? `${title}\n${t.tabAgent}` : title;
+    const status = tab.frozen ? t.tabFrozen : tab.owner === 'agent' ? t.tabAgent : '';
+    setPopupTip(
+      label,
+      status ? popupTipLines(title, status) : title,
+      { onlyOverflow: !status, ariaLabel: status ? `${title} ${status}` : title },
+    );
     item.addEventListener('click', () => void window.cyberslots.webTabActivate(sessionId, tab.id));
     frag.appendChild(item);
   }
@@ -401,13 +417,14 @@ function applyTabs(s: WebViewState): void {
   plus.innerHTML = TAB_PLUS_SVG;
   const full = tabs.length >= limit;
   plus.disabled = full;
-  plus.title = full ? t.tabLimit.replace('{n}', String(limit)) : t.tabNew;
+  setPopupTip(plus, full ? t.tabLimit.replace('{n}', String(limit)) : t.tabNew);
   plus.addEventListener('click', () => void window.cyberslots.webTabNew(sessionId));
   frag.appendChild(plus);
   // 右侧留白吃掉剩余宽度（拖拽移动窗口）
   const spacer = document.createElement('div');
   spacer.className = 'tabs-spacer';
   frag.appendChild(spacer);
+  unmountPopupTips(tabStrip);
   tabStrip.replaceChildren(frag);
 }
 
@@ -421,11 +438,11 @@ function applyState(s: WebViewState): void {
   btnAnnotate.classList.toggle('active', s.annotating);
   btnAnnotate.classList.toggle('has-count', annCount > 0);
   btnAnnotate.dataset.count = annCount > 99 ? '99+' : String(annCount);
-  btnAnnotate.title = annCount > 0 ? t.annotateWithCount.replace('{n}', String(annCount)) : t.annotate;
+  setPopupTip(btnAnnotate, annCount > 0 ? t.annotateWithCount.replace('{n}', String(annCount)) : t.annotate);
   btnAnnotate.disabled = !s.annotateSupported;
   btnAnnList.hidden = annCount === 0;
   btnAnnList.textContent = t.annListBtn.replace('{n}', String(annCount));
-  btnAnnList.title = t.annListTitle.replace('{n}', String(annCount));
+  setPopupTip(btnAnnList, t.annListTitle.replace('{n}', String(annCount)));
   btnDebug.classList.toggle('has-dot', s.netErrorCount > 0);
   // 无 console/network 错误时「发送报错给 Agent」无内容可发，与主窗面板按钮同口径禁用。
   btnError.disabled = s.consoleErrorCount === 0 && s.netErrorCount === 0;
@@ -439,11 +456,11 @@ function applyState(s: WebViewState): void {
   btnRecord.classList.toggle('has-count', !recActive && recSteps > 0);
   btnRecord.dataset.count = String(recSteps);
   btnRecord.innerHTML = recActive ? REC_ON_SVG : REC_SVG;
-  btnRecord.title = recActive
+  setPopupTip(btnRecord, recActive
     ? (recPaused ? t.recordStopPaused : t.recordStop)
     : recSteps > 0
       ? t.recordReview.replace('{n}', String(recSteps))
-      : t.record;
+      : t.record);
   // 在弹出窗里刚停录（页内条「完成」/工具条停止）：复核入口在主窗面板，给一次去向提示
   if (wasRecording && !recActive && recSteps > 0) {
     showHint(t.recordPendingHint.replace('{n}', String(recSteps)), btnRecord);
@@ -493,7 +510,7 @@ btnPin.addEventListener('click', () => {
   void window.cyberslots.webPopupPin(sessionId).then((on) => {
     btnPin.classList.toggle('active', on);
     btnPin.innerHTML = on ? PIN_OFF_SVG : PIN_SVG;
-    btnPin.title = on ? t.unpin : t.pin;
+    setPopupTip(btnPin, on ? t.unpin : t.pin);
   });
 });
 btnDock.addEventListener('click', () => void window.cyberslots.webPopToggle(sessionId));
@@ -582,7 +599,7 @@ function showPermissionAsk(ask: WebPermissionAsk): void {
   extRowUrl.style.display = isExternal && ask.url ? '' : 'none';
   if (isExternal && ask.url) {
     extUrl.textContent = ask.url;
-    extUrl.title = ask.url;
+    setPopupTip(extUrl, ask.url, { onlyOverflow: true });
   }
   extRowOrigin.style.display = ask.origin ? '' : 'none';
   extOrigin.textContent = ask.origin;
@@ -590,7 +607,7 @@ function showPermissionAsk(ask: WebPermissionAsk): void {
   extRowPerm.style.display = known ? 'none' : '';
   if (!known) {
     extPerm.textContent = ask.permission;
-    extPerm.title = ask.permission;
+    setPopupTip(extPerm, ask.permission, { onlyOverflow: true });
   }
   extHint.textContent = isExternal && ask.scheme
     ? t.extRemember.replace('{scheme}', `${ask.scheme}://`)

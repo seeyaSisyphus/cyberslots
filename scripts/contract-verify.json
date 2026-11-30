@@ -3896,6 +3896,17 @@
         "src/renderer/src/popup/main.ts",
         "src/renderer/src/components/WebDebugDrawer.tsx"
       ]
+    },
+    "732": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/popup/popupTip.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/popup/popupTip.ts",
+        "src/renderer/src/popup/main.ts",
+        "src/renderer/popup.html"
+      ]
     }
   }
 }

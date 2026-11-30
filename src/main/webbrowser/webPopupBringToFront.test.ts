@@ -14,6 +14,7 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { IPC } from '../../shared/ipc';
 
 const { fakeWins, fakeViews, fakeDisplays, FakeWindow, FakeView } = vi.hoisted(() => {
   type Listener = ((...args: unknown[]) => void) & { listener?: Listener };
@@ -470,6 +471,24 @@ describe('WebBrowserService · 弹出窗最小化/遮挡后打开链接唤回最
 
     expect(mainWin.isMinimized()).toBe(false);
     expect(mainWin.calls).toEqual(['restore', 'moveTop', 'focus']);
+  });
+
+  it('downloadDrawerToggle()：弹出窗点下载先唤回主窗，再转发下载抽屉请求', async () => {
+    const { service, mainWin } = createService();
+    await openAndPopOut(service);
+
+    mainWin.minimize();
+    mainWin.calls = [];
+    mainWin.webContents.send.mockClear();
+
+    service.downloadDrawerToggle('s1');
+
+    expect(mainWin.isMinimized()).toBe(false);
+    expect(mainWin.calls).toEqual(['restore', 'moveTop', 'focus']);
+    expect(mainWin.webContents.send).toHaveBeenCalledWith(IPC.webShortcut, {
+      sessionId: 's1',
+      key: 'downloaddrawer',
+    });
   });
 
   it('异常自愈：g.popped 为 true 但 popup 已销毁时，open() 自动回嵌并推送 popped=false', async () => {
