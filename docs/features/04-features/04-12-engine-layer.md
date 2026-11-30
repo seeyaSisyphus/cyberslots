@@ -1158,11 +1158,11 @@
 
 ### ⑤ 入口与视觉（`EngineCliVersionSection` / `SettingsEngineCards`）
 
-- **行内 `↺` 回退钮**：仅当存在可回退目标时渲染，`24×24` 纯图标，常态 `opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100`（悬停或键盘聚焦才显形）；该引擎有 `compatAudit` 异常时常驻琥珀高亮，直接引导急救。第 5 列补齐 `overflow-hidden` 与 `truncate` + `<Tip onlyOverflow>`，英文文案在定宽 `156px` 内不溢出、不左侵渠道列（契约 623）。
+- **行内 `↺` 回退钮**：仅当存在可回退目标时渲染，`20×20`（`RotateCcw` 11px，与行内 19px 状态徽标等高），常态 `opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100`（悬停或键盘聚焦才显形）；该引擎有 `compatAudit` 异常时常驻显形，但保持中性次级微钮（`border-line/80 bg-bg/75 text-ink-soft`，hover `bg-bg-hover text-ink`），**严禁套 `warn` / `err` 警示配色** —— 兼容异常由行内黄点与诊断卡独立表达，可逆修复按钮只承担动作语义（2026-12-01 收口，契约 735）。第 5 列补齐 `overflow-hidden` 与 `truncate` + `<Tip onlyOverflow>`，英文文案在定宽 `156px` 内不溢出、不左侵渠道列（契约 623）。
 - **删掉旧噪音**：行内「当前版本未认证」灰标与两段式未认证拦截块整体移除，升级一次点击直达。
 - **升级后微提示**：升到高于实测基线时，行下出现可关闭中性条（「已升级至 vX（高于最近实测 vY）」+ 快捷「回退到 vY」）；等 `isSettling` 结束、按**真实** `rollbackTargets` 决定措辞 —— 没有可退目标时改为「异常请查看兼容性诊断」，绝不空口承诺「可随时回退」。
 - **失败 / 排队可读**：升级与回退共用行内失败卡（含「重试」保留原回退目标）、「排队中 · 回合结束后自动回退」+ 取消排队、`回退中 / 升级中 / 校验中` 文案分流，一律带 `BrandSpinner`。
-- **兼容性诊断卡急救入口**（`SettingsEngineCards.tsx` 的 `CompatAuditCard`）：有异常的引擎行显示「当前 vX · 最近实测 vY」+ 显式「回退到 vY」；失败就地展开失败卡（重试 / 关闭）、排队给「取消排队」，并把乐观在途态写回 `useChatStore.cliVersions`（切页返回不失效）；单引擎子页在 `cliVersions` 为空时补拉一次，避免急救入口缺席。
+- **兼容性诊断卡急救入口**（`SettingsEngineCards.tsx` 的 `CompatAuditCard`）：有异常的引擎行显示「当前 vX · 最近实测 vY」+ 显式「回退到 vY」；失败就地展开失败卡（重试 / 关闭）、排队给「取消排队」，并把乐观在途态写回 `useChatStore.cliVersions`（切页返回不失效）；「回退到 vX」与同卡「取消排队 / 重试」同款中性边框微钮（`border-line bg-bg text-ink-soft` + 10px 图标），不再用琥珀实心描边（2026-12-01 收口，契约 735）。单引擎子页在 `cliVersions` 为空时补拉一次，避免急救入口缺席。
 
 ### ⑥ 运行期护航（`flightRecorder` / `engineConfigs`）
 
@@ -1174,7 +1174,7 @@
 - `npm run typecheck` 四段（node / web 含全部静态守卫 / mobile / tests）exit 0；`npx oxlint` 覆盖本对话 28 个文件 0 error（`src/preload/index.ts` 仅剩 4 条与本轮无关的存量 unused-type 告警，按改动边界未触碰）；`npm run verify:artifacts` 通过。
 - 定向单测 12 文件：**10 文件全绿（269 passed / 1 skipped）**，含 `cliUpdateHistory`（8 例）、`cliUpdateRollback`（8 例，含 npm 精确回退 + 写 `rolledBackFrom`、目标不在白名单拒绝、原生 `.bak` 越界拒绝、回退中取消不停引擎）、`flightRecorder`、`engineResumableDownload`（25 例）、`EngineCliVersionSection`（52 例）、`SettingsEngineCards.rollback`（4 例）、`ipc.application`、`autostart.ipc`、`packGate.smoke`。
 - 另 2 文件含 **6 条既有版本漂移断言**（并行会话把认证台账抬到 kimi `2.7.3` 观察期 / omp `19.1.1` 等，旧用例仍硬编码 `2.6.2` / `18.22.0` / `1.5.13`）：`engineCertification.test.ts` 5 条与 `engineCliUpdate.test.ts` 第 1041 行 1 条，与本轮代码无关，未越界改写；本轮新增用例全绿。按契约 417 **未跑全量**。
-- **待用户实测**：① 设置 → 引擎列表不再有「当前版本未认证」灰标，点升级在弹窗内一步确认（无二次拦截）；② 有回退目标的行悬停出 `↺`、兼容异常时常驻琥珀高亮，诊断卡内对应引擎右侧有「回退到 vX.Y.Z」；③ 回退（含双目标切换、引擎忙时排队与取消排队）完成后版本号恢复，再对该版本点升级会出现「你曾从 vX 回退」提醒。
+- **待用户实测**：① 设置 → 引擎列表不再有「当前版本未认证」灰标，点升级在弹窗内一步确认（无二次拦截）；② 有回退目标的行悬停出 `↺`、兼容异常时常驻显形（20×20 中性微钮、无警示色），诊断卡内对应引擎右侧有「回退到 vX.Y.Z」；③ 回退（含双目标切换、引擎忙时排队与取消排队）完成后版本号恢复，再对该版本点升级会出现「你曾从 vX 回退」提醒。
 
 **关键文件**：`src/shared/engineCertification.ts`、`src/shared/domain/engine.ts`、`src/main/ipc/engine.ipc.ts`、`src/preload/index.ts`、`src/main/engine/{cliUpdateHistory,cliUpdateRollback,cliUpdateExecutors,cliUpdatePlan,cliUpdateState,engineCliUpdate,engineResumableDownload}.ts`、`src/main/engine/runtimeWire/flightRecorder.ts`、`src/main/config/engineConfigs.ts`、`src/renderer/src/components/{EngineCliUpdateDialog,EngineCliVersionSection,SettingsEngineCards}.tsx`、`src/renderer/src/store/chatStoreCatalogInit.ts`、`src/renderer/src/i18n/domains/settings.ts`。
 

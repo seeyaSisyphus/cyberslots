@@ -1319,7 +1319,7 @@ describe('EngineCliVersionSection：检查更新进行中', () => {
 });
 
 describe('EngineCliVersionSection：一键回退交互与样式', () => {
-  it('常态无异常时回退按钮为 hover 显形（opacity-0 + group-hover/row:opacity-100），兼容异常时常驻警示高亮', async () => {
+  it('常态无异常时回退按钮为 hover 显形（opacity-0 + group-hover/row:opacity-100），兼容异常时常驻中性微钮（不用红/警示色）', async () => {
     const onOpenEngine = vi.fn();
     installApi({
       versions: [
@@ -1348,6 +1348,8 @@ describe('EngineCliVersionSection：一键回退交互与样式', () => {
     });
     const btnNormal = document.body.querySelector<HTMLButtonElement>('[data-rollback-btn="claude"]');
     expect(btnNormal).not.toBeNull();
+    expect(btnNormal!.className).toContain('h-5');
+    expect(btnNormal!.className).toContain('w-5');
     expect(btnNormal!.className).toContain('opacity-0');
     expect(btnNormal!.className).toContain('group-hover/row:opacity-100');
 
@@ -1358,7 +1360,7 @@ describe('EngineCliVersionSection：一键回退交互与样式', () => {
     expect(onOpenEngine).not.toHaveBeenCalled();
     await clickText('取消');
 
-    // 触发兼容异常后：回退图标切换为常驻警示高亮（opacity-100 + text-warn）。
+    // 触发兼容异常后：回退图标切换为常驻中性微钮（opacity-100 + text-ink-soft），绝不挂红/警示色误导用户出错。
     await act(async () => {
       useChatStore.setState({
         compatAudit: {
@@ -1369,9 +1371,11 @@ describe('EngineCliVersionSection：一键回退交互与样式', () => {
         },
       });
     });
-    const btnWarn = document.body.querySelector<HTMLButtonElement>('[data-rollback-btn="claude"]');
-    expect(btnWarn!.className).toContain('opacity-100');
-    expect(btnWarn!.className).toContain('text-warn');
+    const btnCompat = document.body.querySelector<HTMLButtonElement>('[data-rollback-btn="claude"]');
+    expect(btnCompat!.className).toContain('opacity-100');
+    expect(btnCompat!.className).toContain('text-ink-soft');
+    expect(btnCompat!.className).not.toContain('text-warn');
+    expect(btnCompat!.className).not.toContain('text-err');
   });
 
   it('双回退目标（升级前版本 + 最近实测版本）在复用弹窗内支持 radiogroup 与键盘方向键切换并调用 engineCliRollback', async () => {

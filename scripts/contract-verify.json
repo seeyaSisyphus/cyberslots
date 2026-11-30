@@ -3939,6 +3939,16 @@
         "src/shared-ui/hooks/useCronEditorController.ts",
         "mobile/src/components/engineTargetModel.ts"
       ]
+    },
+    "735": {
+      "kind": "visual",
+      "verify": [
+        "src/renderer/src/components/EngineCliVersionSection.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/EngineCliVersionSection.tsx",
+        "src/renderer/src/components/SettingsEngineCards.tsx"
+      ]
     }
   }
 }

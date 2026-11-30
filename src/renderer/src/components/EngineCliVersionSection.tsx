@@ -789,7 +789,7 @@ export function EngineCliVersionSection({
             const off = info.state === 'not-installed';
             const hasCompatIssue = (compatByEngine?.[info.engine]?.length ?? 0) > 0;
             const primaryRollback = info.rollbackTargets?.[0];
-            // 一键回退入口：仅在主进程确认存在可执行回退目标时出现；常态 hover 显形，兼容异常常驻高亮。
+            // 一键回退入口：仅在主进程确认存在可执行回退目标时出现；常态 hover 显形，兼容异常常驻显形（中性克制，避免误判出错）。
             const canRollback =
               Boolean(primaryRollback) &&
               !isUpdating &&
@@ -939,13 +939,13 @@ export function EngineCliVersionSection({
                                 e.stopPropagation();
                                 setPending({ mode: 'rollback', info, from: info.current });
                               }}
-                              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition ${
+                              className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md transition ${
                                 hasCompatIssue
-                                  ? 'border border-warn/40 bg-warn/10 text-warn opacity-100 hover:bg-warn/20'
-                                  : 'text-ink-faint opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 hover:bg-bg-hover hover:text-ink'
+                                  ? 'border border-line/80 bg-bg/75 text-ink-soft opacity-100 hover:border-ink-faint/40 hover:bg-bg-hover hover:text-ink'
+                                  : 'text-ink-faint opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100 hover:bg-bg-active/60 hover:text-ink'
                               }`}
                             >
-                              <RotateCcw size={12} />
+                              <RotateCcw size={11} />
                             </button>
                           </Tip>
                         )}

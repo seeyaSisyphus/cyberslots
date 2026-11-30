@@ -720,9 +720,9 @@ export function CompatAuditCard({ engine }: { engine?: EngineId }): JSX.Element 
                       <button
                         type="button"
                         onClick={() => setRollbackPending({ info: vInfo })}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-warn/40 bg-warn/10 px-2 py-0.5 text-[10.5px] font-medium text-warn transition hover:bg-warn/20"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-line bg-bg px-2 py-0.5 text-[10px] font-medium text-ink-soft transition hover:bg-bg-hover hover:text-ink"
                       >
-                        <RotateCcw size={11} />
+                        <RotateCcw size={10} />
                         {t('cliRollbackToShort', { version: primaryRollback.version })}
                       </button>
                     ) : showManualHint && tested ? (
