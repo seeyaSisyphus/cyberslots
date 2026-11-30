@@ -262,13 +262,7 @@ export function useComposerFloatMotion(
         : '1';
     const toOpacity = isExpanding ? '1' : '0';
 
-    // 优先遵循应用设置的动效包；仅当显式配置 off 时才短路过渡，防 Windows 媒体查询策略误杀。
-    const isMotionOff =
-      typeof document !== 'undefined' &&
-      document.documentElement.dataset.motionPack === 'off';
-    const durationMs = isMotionOff
-      ? 0
-      : computeComposerExpandDurationMs(toHeight - fromHeight, isExpanding);
+    const durationMs = computeComposerExpandDurationMs(toHeight - fromHeight, isExpanding);
 
     if (durationMs <= 0 || expandedTargetH <= 0) {
       slotEl.style.transition = '';

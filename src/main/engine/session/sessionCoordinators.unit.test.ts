@@ -89,7 +89,6 @@ const TEST_ENGINE_ORDER: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'anti
 function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
   return {
     themeMode: 'light',
-    motionPack: 'standard',
     language: 'zh',
     closeBehavior: 'tray',
     folderPickerMode: 'builtin',

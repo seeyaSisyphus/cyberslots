@@ -275,11 +275,6 @@ export type AppLanguage = 'zh' | 'en';
 
 export type ThemeMode = 'light' | 'white' | 'dark' | 'system';
 
-/** 桌面动效包（--motion-* 覆盖层，设置 → 通用 → 动效）：
- *  standard = 出厂节奏；snappy = 更短更利落；calm = 更慢更柔和；off = 只影响 UI 过渡，
- *  不关闭品牌拉霸/流光等「运行状态语义」动画。 */
-export type MotionPack = 'standard' | 'snappy' | 'calm' | 'off';
-
 /** system 解析后的实际外观值；'white' = 纯白中性浅色（与米色浅色并存，用户显式选择，
  *  system 只解析出 light/dark，永不到 white）。 */
 export type ResolvedMode = 'light' | 'white' | 'dark';

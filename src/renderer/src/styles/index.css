@@ -59,7 +59,7 @@
      在部分 Chromium 下不正确解析 color-mix() 输出，会回退到系统默认蓝/白）。 */
   --selection-bg: rgba(180, 150, 70, 0.14);  /* ============ Motion tokens ============
      UI 过渡时长/缓动的单一真源：所有 overlay/menu/modal/tab/tip 动画类
-     与 hooks 均读这些变量，主题或动效包只需覆盖变量即可整体换肤。
+     与 hooks 均读这些变量，保持统一默认节奏（系统减动效时由 @media 统一压为 1ms）。
      品牌拉霸/流光等「运行状态语义」动画不在此列，保持各自叙事时长。 */
   --motion-menu: 160ms;
   --motion-fade: 160ms;
@@ -1720,6 +1720,22 @@ input[type='number']::-webkit-inner-spin-button {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* 系统减动效：UI 过渡时长压到 1ms（resolveMotionMs 同步感知），品牌拉霸/流光等运行态语义动画不受影响。 */
+  :root {
+    --motion-menu: 1ms;
+    --motion-fade: 1ms;
+    --motion-overlay: 1ms;
+    --motion-modal: 1ms;
+    --motion-pane: 1ms;
+    --motion-panel: 1ms;
+    --motion-view: 1ms;
+    --motion-tab: 1ms;
+    --motion-tip: 1ms;
+    --motion-chip: 1ms;
+    --motion-height: 1ms;
+    --motion-height-max: 1ms;
+  }
+
   .race-repair-loop--live {
     animation: none;
   }

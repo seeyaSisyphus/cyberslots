@@ -8,7 +8,7 @@ import type { EngineId, PartialEngineMap, SubagentRole, McpEngineFlags, SkillTar
 import type { ComposerLayout } from '../composerLayout';
 import type { FsGuardRule, ShadowGitSettings } from './worktree';
 import type { UsageGroupingSettings, PricingEntry } from './usage';
-import type { BrowserUseSettings, ComputerUseMode, ControlGlowScope, PetMode, WindowBounds, AppLanguage, ThemeMode, MotionPack, FolderPickerStart } from './ui';
+import type { BrowserUseSettings, ComputerUseMode, ControlGlowScope, PetMode, WindowBounds, AppLanguage, ThemeMode, FolderPickerStart } from './ui';
 import type { PermissionMode } from './session';
 
 /**
@@ -210,8 +210,6 @@ export interface TitleGenSettings {
 export interface AppSettings {
   /** 明暗模式：浅色（米色护眼）/ 白色（纯白中性）/ 深色 / 跟随系统（只解析出浅色/深色）。 */
   themeMode: ThemeMode;
-  /** 桌面动效包：standard（默认）/ snappy / calm / off。可选 = 旧配置升级时按 standard 处理。 */
-  motionPack?: MotionPack;
   language: AppLanguage;
   /** 点击窗口关闭按钮时的行为（Windows）：'tray' = 缩到系统托盘（默认）/
    *  'quit' = 直接退出。非 Windows 平台不生效（保持直接关闭）。 */

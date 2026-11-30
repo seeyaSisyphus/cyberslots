@@ -3,7 +3,6 @@ import type {
   DocumentAttachmentSettings,
   EngineDefaults,
   EngineId,
-  MotionPack,
   PartialEngineMap,
   ShadowGitSettings,
   SubagentRole,
@@ -266,11 +265,6 @@ export function sanitizeDocumentAttachments(
     opencodePdf: mode(s.opencodePdf),
     overrides,
   };
-}
-
-/** 动效包消毒：只接受四个已知 profile，非法/缺失回退 standard。 */
-export function sanitizeMotionPack(raw: unknown, fallback: MotionPack = 'standard'): MotionPack {
-  return raw === 'snappy' || raw === 'calm' || raw === 'off' || raw === 'standard' ? raw : fallback;
 }
 
 /** 0–720 分钟取整消毒；非数值返回 undefined，由调用侧决定回退。 */

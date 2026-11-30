@@ -25,7 +25,6 @@ vi.mock('../../log/logger', () => ({
 function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
   return {
     themeMode: 'light',
-    motionPack: 'standard',
     language: 'zh',
     closeBehavior: 'tray',
     folderPickerMode: 'builtin',

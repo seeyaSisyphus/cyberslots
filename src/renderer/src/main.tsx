@@ -4,7 +4,6 @@ import ReactDOM from 'react-dom/client';
 import App from './App';
 import { installGlobalErrorHandlers, rlog } from './log/logger';
 import './styles/index.css';
-import './styles/motionPacks.css';
 
 // 全局未捕获异常/未处理 rejection → 结构化日志（转发主进程落盘）。
 installGlobalErrorHandlers();

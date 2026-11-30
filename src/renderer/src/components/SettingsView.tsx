@@ -103,12 +103,11 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'langZh', 'langEn', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
     'closeToTray', 'closeQuit', 'sendEnter', 'sendCtrlEnter',
     'settingsZoomReset', 'settingsWidthReset', 'errorRetryAttempts', 'errorRetryMaxDelay',
-    'motionPack', 'motionStandard', 'motionSnappy', 'motionCalm', 'motionOff',
     'folderPickerMode', 'folderPickerBuiltin', 'folderPickerNative',
     'folderPickerStart', 'folderPickerStartHome', 'folderPickerStartRoots',
     'deviceAlertTitle', 'deviceAlertThreshold', 'deviceAlertDuration', 'deviceAlertHint',
     'settingsOpenAtLoginHint', 'settingsContextMenuHintWindows', 'settingsContextMenuHintLinux',
-    'motionPackHint', 'folderPickerModeHint', 'folderPickerStartHint', 'engineTurnTimeoutHint',
+    'folderPickerModeHint', 'folderPickerStartHint', 'engineTurnTimeoutHint',
     'errorRetryHint', 'codeCollapseThresholdHint', 'htmlPreviewEnabledHint', 'htmlPreviewExternalResourcesHint',
     'settingsPanelWidthHint', 'settingsTreeMiniWidthHint', 'settingsZoomHint',
     'composerFeatureSettingsTitle', 'composerFeatureSettingsHint', 'composerSettingsDevice',
@@ -868,18 +867,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
               { id: 'system', label: t('modeSystem') },
             ]}
             onChange={(themeMode) => commit({ themeMode: themeMode as AppSettings['themeMode'] })}
-          />
-        </SettingRow>
-        <SettingRow label={t('motionPack')} hint={t('motionPackHint')}>
-          <Segmented
-            value={settings.motionPack ?? 'standard'}
-            options={[
-              { id: 'standard', label: t('motionStandard') },
-              { id: 'snappy', label: t('motionSnappy') },
-              { id: 'calm', label: t('motionCalm') },
-              { id: 'off', label: t('motionOff') },
-            ]}
-            onChange={(motionPack) => commit({ motionPack: motionPack as AppSettings['motionPack'] })}
           />
         </SettingRow>
         <SettingRow label={t('settingsZoom')} hint={t('settingsZoomHint', { pct: Math.round(zoom * 100) })}>

@@ -102,33 +102,19 @@ describe('onboardingCompleted 迁移与消毒', () => {
   });
 });
 
-describe('motionPack 迁移与消毒', () => {
-  it('新装默认 standard', () => {
-    expect(storeWith(undefined).get().motionPack).toBe('standard');
-  });
-
-  it('老配置缺字段 → 回填 standard', () => {
-    expect(storeWith({ themeMode: 'dark' }).get().motionPack).toBe('standard');
-  });
-
-  it('合法 profile 保留', () => {
-    for (const profile of ['standard', 'snappy', 'calm', 'off'] as const) {
-      expect(storeWith({ motionPack: profile }).get().motionPack).toBe(profile);
-    }
-  });
-
-  it('非法值回退 standard', () => {
-    expect(storeWith({ motionPack: 'turbo' }).get().motionPack).toBe('standard');
-  });
-
-  it('set() 写入并持久化', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
-    dirs.push(dir);
+describe('已退役 motionPack 字段兼容与清理', () => {
+  it('老配置残留 motionPack 在 get() 时忽略不回传、set() 透传时剔除且不落盘', () => {
+    const dir = rawDir({ themeMode: 'dark', motionPack: 'calm' });
     const store = new SettingsStore(dir);
-    expect(store.set({ motionPack: 'snappy' }).motionPack).toBe('snappy');
-    expect(new SettingsStore(dir).get().motionPack).toBe('snappy');
-    store.set({ motionPack: 'off' });
-    expect(store.get().motionPack).toBe('off');
+    const loaded = store.get() as unknown as Record<string, unknown>;
+    expect('motionPack' in loaded).toBe(false);
+    expect(loaded.themeMode).toBe('dark');
+
+    const wireLegacy = { themeMode: 'light', motionPack: 'off' } as unknown as Parameters<SettingsStore['set']>[0];
+    const next = store.set(wireLegacy) as unknown as Record<string, unknown>;
+    expect('motionPack' in next).toBe(false);
+    const disk = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as Record<string, unknown>;
+    expect('motionPack' in disk).toBe(false);
   });
 });
 

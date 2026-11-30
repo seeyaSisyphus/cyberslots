@@ -38,7 +38,6 @@ import {
   sanitizeErrorRetry,
   sanitizeKimiSubagentModel,
   sanitizeMcpServers,
-  sanitizeMotionPack,
   sanitizePetPos,
   sanitizePricingExcluded,
   sanitizeRemoteSettings,
@@ -63,7 +62,6 @@ const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'claude', 'dsh', 'o
 
 const DEFAULTS: AppSettings = {
   themeMode: 'light',
-  motionPack: 'standard',
   language: 'zh',
   closeBehavior: 'tray',
   folderPickerMode: 'builtin',
@@ -324,7 +322,6 @@ function migrate(stored: Record<string, unknown>): AppSettings {
 
   return {
     themeMode: s.themeMode ?? (s.theme === 'dark' ? 'dark' : DEFAULTS.themeMode),
-    motionPack: sanitizeMotionPack(s.motionPack, DEFAULTS.motionPack ?? 'standard'),
     language: s.language ?? DEFAULTS.language,
     closeBehavior: s.closeBehavior === 'quit' ? 'quit' : 'tray',
     folderPickerMode: s.folderPickerMode === 'native' ? 'native' : 'builtin',
@@ -690,10 +687,14 @@ export class SettingsStore {
     // 丢弃未知引擎，归一晚了就是静默落空（见该函数的注释）。
     patch = normalizeLegacyEngineIdsInPatch(patch);
     // 注册表字段走与 migrate 同一套逐条校验（set 通道同样可能收到非法条目）。
-    const { composerLayout: _composerPatch, ...plainPatch } = patch;
+    // 剥离退役 motionPack，避免旧端/历史载荷透传重新落盘；composerLayout 走下方增量合并。
+    const {
+      composerLayout: _composerPatch,
+      motionPack: _retiredMotionPack,
+      ...plainPatch
+    } = patch as SettingsWritePatch & { motionPack?: unknown };
     const clean: Partial<AppSettings> = { ...plainPatch };
     if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers, DEFAULTS.mcpServers);
-    if (patch.motionPack !== undefined) clean.motionPack = sanitizeMotionPack(patch.motionPack, DEFAULTS.motionPack ?? 'standard');
     if (patch.claudeSkillProposals !== undefined) {
       // IPC 载荷是信任边界：非布尔一律回退 false（与 migrate 同口径）。
       clean.claudeSkillProposals = typeof patch.claudeSkillProposals === 'boolean' ? patch.claudeSkillProposals : false;

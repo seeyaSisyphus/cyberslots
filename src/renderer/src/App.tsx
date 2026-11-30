@@ -121,7 +121,6 @@ export default function App(): JSX.Element {
   });
   const themeMode = useChatStore((s) => s.settings?.themeMode);
   const mode = useResolvedMode(themeMode ?? 'light');
-  const motionPack = useChatStore((s) => s.settings?.motionPack);
   const sidebarCollapsed = useChatStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useChatStore((s) => s.toggleSidebar);
   // 侧栏可拖拽调宽：宽度真源在 sidebarLayoutStore（localStorage cs.sidebarWidth 持久化），
@@ -241,12 +240,11 @@ export default function App(): JSX.Element {
     void useNotificationStore.getState().init();
   }, []);
 
-  // 主题与动效包属性都挂 <html>（而非根 div）：portal 到 body 的弹层
+  // 主题属性挂 <html>（而非根 div）：portal 到 body 的弹层
   // （WorkspaceDialog 等）也能继承 CSS 变量；未加载完成前走 CSS :root 回退。
   useEffect(() => {
     document.documentElement.dataset.mode = mode;
-    document.documentElement.dataset.motionPack = motionPack ?? 'standard';
-  }, [mode, motionPack]);
+  }, [mode]);
 
   // 已解析外观推送主进程 → 原生标题栏/窗口底色同步（含 OS 明暗切换）；
   // 设置未加载完成前不推，避免默认值盖掉建窗时从配置文件读到的正确配色。

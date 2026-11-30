@@ -74,7 +74,6 @@ function makeSession(patch: Omit<Partial<LiveSession>, 'meta'> & { meta?: Partia
 function makeSettings(overrides: Partial<AppSettings> = {}): AppSettings {
   return {
     themeMode: 'light',
-    motionPack: 'standard',
     language: 'zh',
     closeBehavior: 'tray',
     folderPickerMode: 'builtin',
