@@ -44,10 +44,7 @@ describe('raceRoleModel', () => {
       engines: ENGINES,
       catalog: CATALOG,
       locale: 'zh',
-      allowEmptyDefault: false,
       showAgentPreset: true,
-      followModelLabel: '跟随引擎默认',
-      followEffortLabel: '默认（最大档）',
     });
 
     expect(codexState.modelShortText).toBe('GLM 5.3');
@@ -59,42 +56,37 @@ describe('raceRoleModel', () => {
       engines: ENGINES,
       catalog: CATALOG,
       locale: 'zh',
-      allowEmptyDefault: false,
       showAgentPreset: true,
-      followModelLabel: '跟随引擎默认',
-      followEffortLabel: '默认（最大档）',
     });
     expect(claudeState.modelShortText).toContain('glm-4.6');
   });
 
-  it('设置默认面（allowEmptyDefault=true）：注入空值哨兵、保留目录外旧值在哨兵之后、回退 defaultEfforts', () => {
+  it('直接加载 engineDefaults / 目录默认、保留目录外旧值、绝不注入「跟随引擎默认 / 默认（最大档）」', () => {
     const state = deriveRaceRoleFieldState({
       role: 'racerA',
       value: { engine: 'codex', modelId: 'wb/gone', effort: '' },
       engines: ENGINES,
       catalog: CATALOG,
       locale: 'zh',
-      allowEmptyDefault: true,
       showAgentPreset: true,
-      followModelLabel: '跟随引擎默认',
-      followEffortLabel: '默认（最大档）',
     });
 
-    expect(state.models[0]).toEqual({ value: '', label: '跟随引擎默认' });
-    expect(state.models[1]?.value).toBe('wb/gone');
+    expect(state.models[0]?.value).toBe('wb/gone');
+    expect(state.models.some((m) => m.value === '')).toBe(false);
+    expect(state.efforts.some((e) => e.value === '')).toBe(false);
 
     const emptyModelState = deriveRaceRoleFieldState({
       role: 'racerA',
       value: { engine: 'codex', modelId: '', effort: '' },
       engines: ENGINES,
       catalog: CATALOG,
+      engineDefaults: { codex: { modelId: 'wb/glm-5.3', effort: 'low' } },
       locale: 'zh',
-      allowEmptyDefault: true,
       showAgentPreset: true,
-      followModelLabel: '跟随引擎默认',
-      followEffortLabel: '默认（最大档）',
     });
-    expect(emptyModelState.efforts.map((e) => e.value)).toEqual(['', 'low', 'medium', 'high']);
+    expect(emptyModelState.effectiveModelId).toBe('wb/glm-5.3');
+    expect(emptyModelState.effectiveEffort).toBe('low');
+    expect(emptyModelState.efforts.map((e) => e.value)).toEqual(['low', 'high']);
     expect(emptyModelState.effortDisabled).toBe(false);
   });
 
@@ -105,10 +97,7 @@ describe('raceRoleModel', () => {
       engines: ENGINES,
       catalog: CATALOG,
       locale: 'zh',
-      allowEmptyDefault: true,
       showAgentPreset: true,
-      followModelLabel: '跟随引擎默认',
-      followEffortLabel: '默认（最大档）',
     });
     expect(builder.engineShortText).toBe('DSH');
     expect(builder.presetWing).toBe('editable');
@@ -120,10 +109,7 @@ describe('raceRoleModel', () => {
       engines: ENGINES,
       catalog: CATALOG,
       locale: 'zh',
-      allowEmptyDefault: true,
       showAgentPreset: true,
-      followModelLabel: '跟随引擎默认',
-      followEffortLabel: '默认（最大档）',
     });
     expect(racer.presetWing).toBe('readonly');
     expect(racer.effectivePreset).toBe('standard');
@@ -136,17 +122,14 @@ describe('raceRoleModel', () => {
       engines: ENGINES,
       catalog: CATALOG,
       locale: 'zh',
-      allowEmptyDefault: false,
       showAgentPreset: true,
       builderPresetEditable: false,
-      followModelLabel: '跟随引擎默认',
-      followEffortLabel: '默认（最大档）',
     });
     expect(locked.presetWing).toBe('readonly');
     expect(locked.effectivePreset).toBe('minimal');
   });
 
-  it('切换引擎与物化目录：设置面清空回默认并清理残留 preset，发令面物化首项', () => {
+  it('切换引擎与物化目录：设置面清空回默认并清理残留 preset，发令面优先加载 engineDefaults 再回退目录/最大档', () => {
     expect(
       buildRoleEngineSwitchPatch('builder', 'codex', CATALOG, {
         allowEmptyDefault: true,
@@ -169,11 +152,30 @@ describe('raceRoleModel', () => {
     ).toEqual({
       engine: 'dsh',
       modelId: 'deepseek-r1',
+      effort: 'max',
+      agentPreset: 'minimal',
+    });
+
+    expect(
+      buildRoleEngineSwitchPatch('builder', 'dsh', CATALOG, {
+        allowEmptyDefault: false,
+        showAgentPreset: true,
+        prevPreset: 'minimal',
+        engineDefaults: { dsh: { modelId: 'deepseek-r1', effort: 'high' } },
+      }),
+    ).toEqual({
+      engine: 'dsh',
+      modelId: 'deepseek-r1',
       effort: 'high',
       agentPreset: 'minimal',
     });
 
-    expect(buildRoleModelSwitchPatch('dsh', 'deepseek-r1', CATALOG, { allowEmptyDefault: false })).toEqual({
+    expect(
+      buildRoleModelSwitchPatch('dsh', 'deepseek-r1', CATALOG, {
+        allowEmptyDefault: false,
+        engineDefaults: { dsh: { effort: 'high' } },
+      }),
+    ).toEqual({
       modelId: 'deepseek-r1',
       effort: 'high',
     });
@@ -181,12 +183,82 @@ describe('raceRoleModel', () => {
     const initial = {
       racerA: { engine: 'dsh', modelId: '', effort: '' },
     };
-    const materialized = materializeRoleCatalogDefaults(initial, CATALOG);
+    const materialized = materializeRoleCatalogDefaults(initial, CATALOG, {
+      dsh: { modelId: 'deepseek-r1', effort: 'high' },
+    });
     expect(materialized.racerA).toEqual({
       engine: 'dsh',
       modelId: 'deepseek-r1',
       effort: 'high',
     });
-    expect(materializeRoleCatalogDefaults(materialized, CATALOG)).toBe(materialized);
+    expect(materializeRoleCatalogDefaults(materialized, CATALOG, { dsh: { modelId: 'deepseek-r1', effort: 'high' } })).toBe(materialized);
+
+    // Catalog 尚未到达时仍直接从 engineDefaults 物化（不等待慢目录 RPC）
+    const fromEmptyCatalog = materializeRoleCatalogDefaults(initial, {}, {
+      dsh: { modelId: 'deepseek-r1', effort: 'high' },
+    });
+    expect(fromEmptyCatalog.racerA).toEqual({
+      engine: 'dsh',
+      modelId: 'deepseek-r1',
+      effort: 'high',
+    });
+    expect(materializeRoleCatalogDefaults(fromEmptyCatalog, {}, { dsh: { modelId: 'deepseek-r1', effort: 'high' } })).toBe(fromEmptyCatalog);
+  });
+
+  it('目录内无思考档模型在设置面与发令面一致清空旧 effort；目录外隐藏模型双面均保留旧 effort，且思考深度展示为可读标签', () => {
+    const richCatalog: RemoteEngineSettingsCatalog = {
+      kimi: {
+        models: [
+          { value: 'kimi/think', label: 'Kimi Think', efforts: ['low', 'high'] },
+          { value: 'kimi/plain', label: 'Kimi Plain', efforts: [] },
+        ],
+        defaultEfforts: [],
+      },
+    };
+
+    const thinkState = deriveRaceRoleFieldState({
+      role: 'racerA',
+      value: { engine: 'kimi', modelId: 'kimi/think', effort: 'high' },
+      engines: ENGINES,
+      catalog: richCatalog,
+      locale: 'zh',
+      showAgentPreset: true,
+    });
+    expect(thinkState.effortText).toBe('High');
+    expect(thinkState.efforts.map((e) => e.label)).toEqual(['Low', 'High']);
+
+    // Known non-reasoning model (efforts: []) clears stale effort on both settings and fire
+    const plainSettings = deriveRaceRoleFieldState({
+      role: 'racerA',
+      value: { engine: 'kimi', modelId: 'kimi/plain', effort: 'high' },
+      engines: ENGINES,
+      catalog: richCatalog,
+      locale: 'zh',
+      showAgentPreset: true,
+    });
+    expect(plainSettings.effectiveEffort).toBeUndefined();
+    expect(plainSettings.effortDisabled).toBe(true);
+    const plainFire = materializeRoleCatalogDefaults(
+      { racerA: { engine: 'kimi', modelId: 'kimi/plain', effort: 'high' } },
+      richCatalog,
+    );
+    expect(plainFire.racerA.effort).toBe('');
+
+    // Hidden/out-of-catalog model on defaultEfforts:[] engine preserves saved effort on both settings and fire
+    const hiddenSettings = deriveRaceRoleFieldState({
+      role: 'racerA',
+      value: { engine: 'kimi', modelId: 'kimi/hidden', effort: 'high' },
+      engines: ENGINES,
+      catalog: richCatalog,
+      locale: 'zh',
+      showAgentPreset: true,
+    });
+    expect(hiddenSettings.effectiveEffort).toBe('high');
+    expect(hiddenSettings.effortText).toBe('High');
+    const hiddenFire = materializeRoleCatalogDefaults(
+      { racerA: { engine: 'kimi', modelId: 'kimi/hidden', effort: 'high' } },
+      richCatalog,
+    );
+    expect(hiddenFire.racerA.effort).toBe('high');
   });
 });

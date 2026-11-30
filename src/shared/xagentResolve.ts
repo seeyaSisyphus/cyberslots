@@ -5,6 +5,11 @@
  * 全部经 `MCP_TOOL_SUPPORT`、`normalizeEngineId`、`inheritPermissionMode` 与引擎目录快照推导。
  */
 
+import {
+  clampEffortToSupported,
+  matchCatalogModelEntry,
+  resolveEngineTargetDefaults,
+} from './engineTargetDefaults';
 import { inheritPermissionMode } from './permissionModes';
 import { MCP_TOOL_SUPPORT, normalizeEngineId, type EngineDefaults, type EngineId, type PermissionMode } from './types';
 import { XAGENT_MAX_DEPTH, type XAgentAccess } from './xagent';
@@ -14,6 +19,7 @@ export interface XAgentCatalogModelEntry {
   label?: string;
   alias?: string;
   efforts?: readonly string[];
+  defaultEffort?: string;
 }
 
 export interface XAgentEngineSnapshot {
@@ -57,57 +63,7 @@ export function isCallerEngineSupportedForXAgent(engine: EngineId, callerDepth =
   return MCP_TOOL_SUPPORT[engine] === 'supported';
 }
 
-const EFFORT_SCALE = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
-
-function effortRank(effort: string): number {
-  return EFFORT_SCALE.indexOf(effort.trim().toLowerCase() as (typeof EFFORT_SCALE)[number]);
-}
-
-function clampEffortToSupported(requested: string, supported: readonly string[]): string | undefined {
-  const exact =
-    supported.find((s) => s === requested) ??
-    supported.find((s) => s.toLowerCase() === requested.toLowerCase());
-  if (exact) return exact;
-  const askedRank = effortRank(requested);
-  if (askedRank < 0) return undefined;
-  const lowerReq = requested.toLowerCase();
-  const isOff = lowerReq === 'off' || lowerReq === 'none';
-  const pool = isOff
-    ? supported
-    : (() => {
-        const nonOff = supported.filter((s) => {
-          const lower = s.toLowerCase();
-          return lower !== 'off' && lower !== 'none';
-        });
-        return nonOff.length > 0 ? nonOff : supported;
-      })();
-  const ranked = pool
-    .map((s, index) => ({ value: s, rank: effortRank(s), index }))
-    .filter((item) => item.rank >= 0)
-    .sort((a, b) => a.rank - b.rank || a.index - b.index);
-  if (ranked.length === 0) return undefined;
-  for (let i = ranked.length - 1; i >= 0; i -= 1) {
-    if (ranked[i]!.rank <= askedRank) return ranked[i]!.value;
-  }
-  return ranked[0]!.value;
-}
-
-function matchCatalogEntry(
-  requested: string,
-  models: readonly XAgentCatalogModelEntry[] | undefined,
-): XAgentCatalogModelEntry | undefined {
-  if (!models || models.length === 0) return undefined;
-  const q = requested.trim().toLowerCase();
-  const exact = models.find((m) => m.id.toLowerCase() === q);
-  if (exact) return exact;
-  const aliasOrLabel = models.find((m) => m.alias?.toLowerCase() === q || m.label?.toLowerCase() === q);
-  if (aliasOrLabel) return aliasOrLabel;
-  // Suffix match after '/' or ':' (e.g. "sonnet" or "gpt-5.4" matching provider-prefixed id)
-  return models.find((m) => {
-    const idLower = m.id.toLowerCase();
-    return idLower.endsWith(`/${q}`) || idLower.endsWith(`:${q}`);
-  });
-}
+export { clampEffortToSupported };
 
 export function resolveXAgentTarget(input: XAgentResolveInput): XAgentResolveResult {
   let access: XAgentAccess = 'shared';
@@ -150,28 +106,41 @@ export function resolveXAgentTarget(input: XAgentResolveInput): XAgentResolveRes
   let matchedEntry: XAgentCatalogModelEntry | undefined;
   if (input.requestedModel !== undefined && input.requestedModel.trim() !== '') {
     const requested = input.requestedModel.trim();
-    matchedEntry = matchCatalogEntry(requested, entry.models);
+    matchedEntry = matchCatalogModelEntry(requested, entry.models);
     modelId = matchedEntry?.id ?? requested;
   } else {
     modelId = defaults?.modelId?.trim() || entry.defaultModelId;
-    if (modelId) matchedEntry = matchCatalogEntry(modelId, entry.models);
+    if (modelId) matchedEntry = matchCatalogModelEntry(modelId, entry.models);
   }
 
-  const reqEffort = input.requestedEffort?.trim();
-  const defEffort = defaults?.effort?.trim() || entry.defaultEffort?.trim();
-  const supportedEfforts = matchedEntry?.efforts;
-  let effort: string | undefined;
-  if (supportedEfforts && supportedEfforts.length > 0) {
-    if (reqEffort) {
-      effort = clampEffortToSupported(reqEffort, supportedEfforts);
-      if (!effort && defEffort) effort = clampEffortToSupported(defEffort, supportedEfforts);
-    } else if (defEffort) {
-      effort = clampEffortToSupported(defEffort, supportedEfforts);
-    }
-  } else {
-    effort = reqEffort || defEffort || undefined;
-  }
-  const agentPreset = input.requestedAgentPreset?.trim() || defaults?.agentPreset;
+  const lookupModel = (id: string): XAgentCatalogModelEntry | undefined =>
+    id === modelId ? matchedEntry : matchCatalogModelEntry(id, entry.models);
+  const matchedKnownEfforts = Array.isArray(matchedEntry?.efforts);
+
+  const resolved = resolveEngineTargetDefaults({
+    target: {
+      modelId,
+      effort: input.requestedEffort,
+      agentPreset: input.requestedAgentPreset,
+    },
+    engineDefaults: defaults,
+    catalogDefaultModelId: entry.defaultModelId,
+    effortsForModel: (id) => lookupModel(id)?.efforts,
+    catalogDefaultEffortForModel: (id) => {
+      const matched = lookupModel(id);
+      if (matched) {
+        return matched.defaultEffort ?? (matched.efforts?.length === 0 ? undefined : entry.defaultEffort);
+      }
+      return entry.defaultEffort;
+    },
+    catalogKnown: matchedKnownEfforts,
+    modelEffortsKnown: (id) => Array.isArray(lookupModel(id)?.efforts),
+    fallbackToMaxEffort: false,
+    unknownEffortPolicy:
+      matchedKnownEfforts && matchedEntry!.efforts!.length === 0
+        ? 'fallback'
+        : 'fallback-when-supported',
+  });
 
   // 子代理权限严格 <= 父会话权限（globalDefault 兜底给 'default' 防止 pi->其他 意外提权）
   const permissionMode = inheritPermissionMode(input.parentEngine, input.parentPermissionMode, engine, 'default');
@@ -179,9 +148,9 @@ export function resolveXAgentTarget(input: XAgentResolveInput): XAgentResolveRes
   return {
     ok: true,
     engine,
-    ...(modelId ? { modelId } : {}),
-    ...(effort ? { effort } : {}),
-    ...(agentPreset ? { agentPreset } : {}),
+    ...(resolved.effectiveModelId ? { modelId: resolved.effectiveModelId } : {}),
+    ...(resolved.effectiveEffort ? { effort: resolved.effectiveEffort } : {}),
+    ...(resolved.effectiveAgentPreset ? { agentPreset: resolved.effectiveAgentPreset } : {}),
     permissionMode,
     access,
   };

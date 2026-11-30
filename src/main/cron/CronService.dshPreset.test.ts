@@ -316,4 +316,73 @@ describe('CronService DSH 模式支持与生命周期透传', () => {
     expect(sessions.forkToEngine).not.toHaveBeenCalled();
     expect(svc.listRuns('t-same-dsh-preset')[0]!.items[0]!.error).toContain('模式创建后不可更改');
   });
+
+  it('同引擎 DSH 且会话未记录 agentPreset：兼容物化为 standard 的任务，仍拒绝非默认 minimal', async () => {
+    const meta: SessionMeta = {
+      id: 's-dsh-default',
+      title: '默认未记录 preset 的 DSH 会话',
+      engine: 'dsh',
+      cwd: '',
+      chatMode: 'chat',
+      modelId: 'deepseek/chat',
+      permissionMode: 'default',
+      planMode: false,
+      status: 'idle',
+      pinned: false,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const sessions = {
+      list: vi.fn(() => [meta]),
+      hasSession: vi.fn(() => true),
+      isArchived: vi.fn(() => false),
+      isSessionBusy: vi.fn(() => false),
+      setModel: vi.fn(async () => undefined),
+      forkToEngine: vi.fn(),
+      announceUser: vi.fn(),
+      prompt: vi.fn(async () => ({ delivered: true })),
+    };
+    const settings = {
+      get: vi.fn(() => ({
+        notifications: { taskComplete: false, error: false },
+        workspaces: [],
+      })),
+    };
+    const svc = new CronService(sessions as never, settings as never, { record: vi.fn(async () => undefined) } as never);
+    svc.save({
+      id: 't-dsh-std',
+      name: '标准模式任务',
+      cron: '0 9 * * *',
+      prompt: '执行',
+      engine: 'dsh',
+      sessionId: 's-dsh-default',
+      switchEngine: 'dsh',
+      modelId: 'deepseek/chat',
+      agentPreset: 'standard',
+      cwd: '',
+      enabled: true,
+      createdAt: 1,
+    });
+    svc.runNow('t-dsh-std');
+    await vi.waitFor(() => expect(svc.listRuns('t-dsh-std')[0]?.status).toBe('done'));
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
+
+    svc.save({
+      id: 't-dsh-min',
+      name: '极简模式任务',
+      cron: '0 9 * * *',
+      prompt: '执行',
+      engine: 'dsh',
+      sessionId: 's-dsh-default',
+      switchEngine: 'dsh',
+      modelId: 'deepseek/chat',
+      agentPreset: 'minimal',
+      cwd: '',
+      enabled: true,
+      createdAt: 2,
+    });
+    svc.runNow('t-dsh-min');
+    await vi.waitFor(() => expect(svc.listRuns('t-dsh-min')[0]?.items[0]?.status).toBe('error'));
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
+  });
 });

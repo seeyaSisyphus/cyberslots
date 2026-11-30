@@ -3,6 +3,7 @@
  * 适配为 XAgent 领域层窄端口（无 Electron UI 依赖，零引擎硬编码）。
  */
 
+import { matchCatalogModelEntry, resolveEngineTargetDefaults } from '@shared/engineTargetDefaults';
 import { DEFAULT_XAGENT_SETTINGS } from '@shared/xagent';
 import type { XAgentEngineSnapshot } from '@shared/xagentResolve';
 import type { EngineEvent, EngineId, SessionMeta, SessionStatus, UsageInfo } from '@shared/types';
@@ -46,7 +47,8 @@ export function createXAgentSessionPort(
         cwd: req.cwd,
         workspaceId: req.workspaceId,
         modelId: req.modelId,
-        effort: req.effort,
+        // XAgent 已通过 resolveXAgentTarget 完成引擎默认+模型能力解析：undefined 传 null，避免 sessions.create 二次回灌 engineDefaults.effort。
+        effort: req.effort ?? null,
         agentPreset: req.agentPreset,
         permissionMode: req.permissionMode,
         planMode: req.planMode,
@@ -215,14 +217,32 @@ export function createXAgentCatalogPort(
           id: m.value,
           label: m.label,
           efforts: m.efforts,
+          ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
         }));
-        const defaultModelId = defs?.[item.id]?.modelId?.trim() || models?.[0]?.id;
-        const defaultEffort = defs?.[item.id]?.effort?.trim() || undefined;
+        const fallbackModelId = seg?.defaultModelId || models?.[0]?.id;
+        const seedModelId = defs?.[item.id]?.modelId?.trim() || fallbackModelId || '';
+        const seedMatched = seedModelId ? matchCatalogModelEntry(seedModelId, models) : undefined;
+        const resolved = resolveEngineTargetDefaults({
+          engineDefaults: defs?.[item.id],
+          catalogDefaultModelId: fallbackModelId,
+          effortsForModel: (id) => matchCatalogModelEntry(id, models)?.efforts,
+          catalogDefaultEffortForModel: (id) => {
+            const matched = matchCatalogModelEntry(id, models);
+            if (matched) return matched.defaultEffort ?? (matched.efforts?.length === 0 ? undefined : seg?.defaultEffort);
+            return seg?.defaultEffort;
+          },
+          catalogKnown: Boolean(seedMatched && Array.isArray(seedMatched.efforts)),
+          modelEffortsKnown: (id) => {
+            const matched = matchCatalogModelEntry(id, models);
+            return Boolean(matched && Array.isArray(matched.efforts));
+          },
+          fallbackToMaxEffort: false,
+        });
         return {
           id: item.id,
           available: item.available,
-          ...(defaultModelId ? { defaultModelId } : {}),
-          ...(defaultEffort ? { defaultEffort } : {}),
+          ...(resolved.defaultModelId ? { defaultModelId: resolved.defaultModelId } : {}),
+          ...(resolved.defaultEffort ? { defaultEffort: resolved.defaultEffort } : {}),
           models,
         };
       });

@@ -90,12 +90,12 @@ describe('useEngineRoleSelection', () => {
     );
     expect(lockedToCodex.agentPreset).toBe('minimal');
 
-    // 模型切换：合法 effort 保留，无效 effort 取 maxEffort
+    // 模型切换：合法 effort 保留，无效 effort 回退目标模型默认档位
     const modelChanged = latest!.applyConcreteRoleChange('racerA', { engine: 'codex', modelId: 'gpt-5', effort: 'high' }, { modelId: 'gpt-5-mini' });
     expect(modelChanged.modelId).toBe('gpt-5-mini');
     expect(modelChanged.effort).toBe('medium');
 
-    // reconcileConcreteDrafts 补默认模型与非法档位
+    // reconcileConcreteDrafts 补默认模型与非法档位（codex 未配置 engineDefaults 时取目录/内建默认 medium）
     const reconciled = latest!.reconcileConcreteDrafts(
       {
         racerA: { engine: 'codex', modelId: '', effort: 'xhigh-invalid' },
@@ -103,10 +103,32 @@ describe('useEngineRoleSelection', () => {
       ['racerA'],
     );
     expect(reconciled.racerA.modelId).toBe('gpt-5');
-    expect(reconciled.racerA.effort).toBe('high');
+    expect(reconciled.racerA.effort).toBe('medium');
+
+    // 已配置 settings.engineDefaults 时优先直接加载其 modelId 与 effort
+    act(() => {
+      useChatStore.setState({
+        settings: { engineDefaults: { codex: { modelId: 'gpt-5-mini', effort: 'low' } } } as never,
+      });
+    });
+    const toCodexFromDefaults = latest!.applyConcreteRoleChange(
+      'racerA',
+      { engine: 'dsh', modelId: 'dsh-pro', effort: 'high' },
+      { engine: 'codex' },
+    );
+    expect(toCodexFromDefaults).toMatchObject({ engine: 'codex', modelId: 'gpt-5-mini', effort: 'low' });
+
+    const reconciledFromDefaults = latest!.reconcileConcreteDrafts(
+      { racerA: { engine: 'codex', modelId: '', effort: '' } },
+      ['racerA'],
+    );
+    expect(reconciledFromDefaults.racerA).toMatchObject({ engine: 'codex', modelId: 'gpt-5-mini', effort: 'low' });
+    act(() => {
+      useChatStore.setState({ settings: { engineDefaults: {} } as never });
+    });
   });
 
-  it('applyFollowDefaultRolePatch 在换引擎/换模型时清空 modelId/effort 并归一 agentPreset', () => {
+  it('applyFollowDefaultRolePatch 在换引擎/换模型时清空 modelId/effort，并在选回默认时归一为空串', () => {
     const step1 = applyFollowDefaultRolePatch(
       'builder',
       { engine: 'dsh', modelId: 'm1', effort: 'high', agentPreset: 'minimal' },
@@ -120,5 +142,21 @@ describe('useEngineRoleSelection', () => {
       { modelId: 'm2' },
     );
     expect(step2).toEqual({ engine: 'codex', modelId: 'm2', effort: '' });
+
+    const backToDefaultModel = applyFollowDefaultRolePatch(
+      'racerA',
+      { engine: 'codex', modelId: 'm2', effort: 'high' },
+      { modelId: 'm1' },
+      { defaultModelId: 'm1', defaultEffort: 'medium' },
+    );
+    expect(backToDefaultModel).toEqual({ engine: 'codex', modelId: '', effort: '' });
+
+    const backToDefaultEffort = applyFollowDefaultRolePatch(
+      'racerA',
+      { engine: 'codex', modelId: '', effort: 'low' },
+      { effort: 'medium' },
+      { defaultModelId: 'm1', defaultEffort: 'medium' },
+    );
+    expect(backToDefaultEffort).toEqual({ engine: 'codex', modelId: '', effort: '' });
   });
 });

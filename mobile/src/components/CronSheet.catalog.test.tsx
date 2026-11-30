@@ -212,16 +212,54 @@ describe('CronSheet 引擎目录四态', () => {
     await openSelect(modelBtn);
     const list = document.body.querySelector('[data-model-list]');
     expect(list, '模型选择器必须走共享 ModelList（契约 455）').toBeTruthy();
-    // 首个分组容器 = 无 provider 的「跟随默认」哨兵（无组头）；其余按 wire provider 分组。
+    // 模型选择器不再注入「跟随默认」哨兵，按 wire provider 分组展示具体模型。
     const groups = Array.from(list!.querySelectorAll('[data-model-group]'));
-    expect(groups.map((g) => g.getAttribute('data-provider'))).toEqual(['', 'wb', 'google-antigravity']);
-    expect(groups[1]!.textContent).toContain('WorkBuddy');
-    expect(groups[2]!.textContent).toContain('Antigravity');
+    expect(groups.map((g) => g.getAttribute('data-provider'))).toEqual(['wb', 'google-antigravity']);
+    expect(groups[0]!.textContent).toContain('WorkBuddy');
+    expect(groups[1]!.textContent).toContain('Antigravity');
     // 当前值（任务已存档 modelId）恰一行且打勾（契约 102）
     const currentRows = Array.from(list!.querySelectorAll('[data-model-option][data-current]'));
     expect(currentRows).toHaveLength(1);
     expect(currentRows[0]!.getAttribute('data-value')).toBe('workbuddy/global:deepseek-v4.1-flash');
     expect(list!.querySelectorAll('svg.lucide-check')).toHaveLength(1);
+  });
+
+  it('未配置 modelId/effort 时直接加载 settings.engineDefaults，且不显示「跟随默认」', async () => {
+    catalogResponse = async () => ({
+      omp: {
+        models: [
+          { value: 'workbuddy/global:deepseek-v4.1-flash', label: 'wb / DeepSeek V4.1 Flash', efforts: ['low', 'high', 'max'] },
+          { value: 'workbuddy/glm-5.3', label: 'wb / GLM 5.3', efforts: ['low', 'high'] },
+        ],
+        defaultModelId: 'workbuddy/global:deepseek-v4.1-flash',
+        defaultEffort: 'max',
+        defaultEfforts: ['off', 'auto'],
+      },
+    });
+    useRemoteStore.setState({
+      sessions: [session] as never,
+      settings: { engineDefaults: { omp: { modelId: 'workbuddy/glm-5.3', effort: 'high' } } } as never,
+      crons: [headlessTask({ modelId: '', effort: '' })] as never,
+      cronRuns: [] as never,
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    hosts.push(host);
+    const root = createRoot(host);
+    roots.push(root);
+    await act(async () => {
+      root.render(<CronSheet open={true} onClose={() => undefined} />);
+    });
+    await act(async () => {});
+    await openEditor(host);
+
+    const modelBtn = [...host.querySelectorAll('div')]
+      .find((d) => d.textContent?.trim() === '模型')
+      ?.parentElement?.querySelector('button') as HTMLButtonElement;
+    const effortBtn = effortTrigger(host)!;
+    expect(modelBtn.textContent).toContain('GLM 5.3');
+    expect(effortBtn.textContent).toContain('High');
+    expect(host.textContent).not.toContain('跟随默认');
   });
 
   it('claude：目录行按网关映射显示（旧实现两参调用丢掉映射名）', async () => {
@@ -279,6 +317,86 @@ describe('CronSheet 引擎目录四态', () => {
     expect(document.body.textContent).toContain('Off');
     expect(document.body.textContent).toContain('Auto');
     expect(document.body.textContent).toContain('Max');
+  });
+
+  it('就绪但模型明确无思考档位（efforts: []）→ UI 显示不支持且保存剥离陈旧 effort（前后端一致）', async () => {
+    catalogResponse = async () => ({
+      omp: {
+        models: [{ value: 'workbuddy/global:deepseek-v4.1-flash', label: 'wb / DeepSeek', efforts: [] }],
+        defaultEfforts: [],
+      },
+    });
+    const host = await mount(headlessTask({ effort: 'max' }));
+
+    expect(host.textContent).toContain('该模型不支持自定义思考深度');
+    expect(effortTrigger(host)).toBeNull();
+
+    vi.mocked(client.call).mockClear();
+    const saveBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存');
+    expect(saveBtn).toBeDefined();
+    expect((saveBtn as HTMLButtonElement).disabled).toBe(false);
+    await act(async () => {
+      saveBtn!.click();
+    });
+    await act(async () => {});
+    const saveCall = vi.mocked(client.call).mock.calls.find((c) => c[0] === 'cron.save');
+    expect(saveCall).toBeDefined();
+    expect((saveCall![1] as { task: RemoteCronTask }).task).toMatchObject({ id: 't-cat', effort: undefined });
+  });
+
+  it('DSH 降级段（models: [] 但 presets 存活）不误报不支持且保存保留原 effort', async () => {
+    catalogResponse = async () => ({
+      dsh: {
+        models: [],
+        defaultEfforts: [],
+        presets: [{ id: 'standard', isDefault: true }, { id: 'minimal' }],
+      },
+    });
+    const host = await mount(headlessTask({ engine: 'dsh', modelId: 'deepseek/chat', effort: 'high' }));
+
+    expect(host.textContent).not.toContain('该模型不支持自定义思考深度');
+    expect(host.textContent).toContain('模型目录加载失败');
+
+    vi.mocked(client.call).mockClear();
+    const saveBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存');
+    await act(async () => {
+      saveBtn!.click();
+    });
+    await act(async () => {});
+    const saveCall = vi.mocked(client.call).mock.calls.find((c) => c[0] === 'cron.save');
+    expect(saveCall).toBeDefined();
+    expect((saveCall![1] as { task: RemoteCronTask }).task).toMatchObject({
+      id: 't-cat',
+      modelId: 'deepseek/chat',
+      effort: 'high',
+    });
+  });
+
+  it('目录外/隐藏模型（空 defaultEfforts 引擎）不误报不支持且保存保留原 effort', async () => {
+    catalogResponse = async () => ({
+      kimi: {
+        models: [{ value: 'kimi/other', label: 'Kimi Other', efforts: ['low', 'high'] }],
+        defaultEfforts: [],
+      },
+    });
+    const host = await mount(headlessTask({ engine: 'kimi', modelId: 'kimi/hidden-old', effort: 'high' }));
+
+    expect(host.textContent).not.toContain('该模型不支持自定义思考深度');
+    expect(effortTrigger(host)?.textContent).toContain('High');
+
+    vi.mocked(client.call).mockClear();
+    const saveBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存');
+    await act(async () => {
+      saveBtn!.click();
+    });
+    await act(async () => {});
+    const saveCall = vi.mocked(client.call).mock.calls.find((c) => c[0] === 'cron.save');
+    expect(saveCall).toBeDefined();
+    expect((saveCall![1] as { task: RemoteCronTask }).task).toMatchObject({
+      id: 't-cat',
+      modelId: 'kimi/hidden-old',
+      effort: 'high',
+    });
   });
 
   it('失败：可见失败提示 + 重试，重试带 refresh 绕开桌面聚合缓存', async () => {

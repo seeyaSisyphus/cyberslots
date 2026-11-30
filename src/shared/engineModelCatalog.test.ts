@@ -12,7 +12,9 @@ import type { EngineConfigsSnapshot, KimiCatalogModel, KimiConfigModel } from '.
 import {
   claudeModelOptions,
   engineDefaultEfforts,
+  engineModelCatalogKnown,
   engineModelDefault,
+  engineModelDefaultEffort,
   engineModelEfforts,
   enumerateEngineModelOptions,
   modelDisplayLabel,
@@ -210,6 +212,107 @@ describe('engineModelDefault · 默认模型', () => {
     // 目录非空时 opencode 自己仍取首项（证明上面的空不是假通过）。
     expect(engineModelDefault('opencode', src)).toBe('prov/x');
     expect(engineModelDefault('antigravity' as never, src)).toBe('');
+  });
+
+  it('dsh 优先取 defaultSelection 对应 slug，不在目录时回退首项', () => {
+    const dshCatalog = {
+      models: [
+        { slug: 'p/first', provider: 'p', model: 'first', efforts: ['off', 'high'] },
+        { slug: 'deepseek-official/deepseek-chat', provider: 'deepseek-official', model: 'deepseek-chat', efforts: ['off', 'high', 'max'] },
+      ],
+      presets: [],
+      defaultSelection: { provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'high' },
+    };
+    expect(engineModelDefault('dsh', source({ dshCatalog }))).toBe('deepseek-official/deepseek-chat');
+    expect(engineModelDefault('dsh', source({
+      dshCatalog: { ...dshCatalog, defaultSelection: { provider: 'missing', model: 'x' } },
+    }))).toBe('p/first');
+  });
+});
+
+describe('engineModelDefaultEffort · 默认思考档位', () => {
+  it('覆盖 codex / claude / omp / opencode / dsh / antigravity 各引擎策略', () => {
+    const src = source({
+      snap: {
+        codex: {
+          reasoningEffort: 'xhigh',
+          catalogModels: [
+            { slug: 'gpt-5.4', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium' },
+            { slug: 'o3', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+          ],
+        },
+        kimi: { providers: [] },
+      } as unknown as EngineConfigsSnapshot,
+      ompCatalog: {
+        models: [
+          { slug: 'p/nr', provider: 'p', modelID: 'nr', reasoning: false },
+          { slug: 'p/r', provider: 'p', modelID: 'r', reasoning: true, efforts: ['low', 'high'] },
+        ],
+      },
+      ocCatalog: {
+        models: [
+          { slug: 'prov/x', providerID: 'prov', providerName: 'Prov', modelID: 'x', efforts: ['low', 'high'], defaultEffort: 'high' },
+          { slug: 'prov/no', providerID: 'prov', providerName: 'Prov', modelID: 'no' },
+        ],
+        defaults: {},
+      },
+      dshCatalog: {
+        models: [
+          { slug: 'deepseek-official/deepseek-chat', provider: 'deepseek-official', model: 'deepseek-chat', efforts: ['off', 'high', 'max'], defaultEffort: 'max' },
+        ],
+        presets: [],
+        defaultSelection: { provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'high' },
+      },
+      antigravityModels: [
+        { slug: 'gemini-4-hydrogen', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'xhigh' },
+        { slug: 'gemini-plain', efforts: [] },
+      ],
+    });
+
+    expect(engineModelDefaultEffort('codex', 'gpt-5.4', src)).toBe('xhigh');
+    // codex reasoningEffort ('xhigh') 不在 o3 支持集内 → 回落 entry.defaultEffort ('high')
+    expect(engineModelDefaultEffort('codex', 'o3', src)).toBe('high');
+    expect(engineModelDefaultEffort('claude', 'default', src)).toBe('max');
+    expect(engineModelDefaultEffort('omp', 'p/nr', src)).toBeUndefined();
+    expect(engineModelDefaultEffort('omp', 'p/r', src)).toBe('high');
+    expect(engineModelDefaultEffort('opencode', 'prov/x', src)).toBe('high');
+    expect(engineModelDefaultEffort('opencode', 'prov/no', src)).toBeUndefined();
+    expect(engineModelDefaultEffort('dsh', 'deepseek-official/deepseek-chat', src)).toBe('high');
+    expect(engineModelDefaultEffort('antigravity', 'gemini-4-hydrogen-low', src)).toBe('xhigh');
+    expect(engineModelDefaultEffort('antigravity', 'gemini-plain', src)).toBeUndefined();
+  });
+});
+
+describe('engineModelCatalogKnown · 目录就绪判断', () => {
+  it('claude 静态已知，其余引擎随各源就绪状态精确切换', () => {
+    const empty = source();
+    expect(engineModelCatalogKnown('claude', empty)).toBe(true);
+    expect(engineModelCatalogKnown('codex', empty)).toBe(false);
+    expect(engineModelCatalogKnown('kimi', empty)).toBe(false);
+    expect(engineModelCatalogKnown('opencode', empty)).toBe(false);
+    expect(engineModelCatalogKnown('omp', empty)).toBe(false);
+    expect(engineModelCatalogKnown('dsh', empty)).toBe(false);
+    expect(engineModelCatalogKnown('pi', empty)).toBe(false);
+    expect(engineModelCatalogKnown('antigravity', empty)).toBe(false);
+
+    const populated = source({
+      snap: {
+        codex: { catalogModels: [{ slug: 'gpt-5' }] },
+        kimi: { providers: [{ id: 'p', models: [{ alias: 'k3', model: 'k3' }] }] },
+      } as unknown as EngineConfigsSnapshot,
+      ocCatalog: { models: [{ slug: 'p/m', providerID: 'p', providerName: 'P', modelID: 'm' }], defaults: {} },
+      ompCatalog: { models: [{ slug: 'p/m', provider: 'p', modelID: 'm' }] },
+      dshCatalog: { models: [{ slug: 'p/m', provider: 'p', model: 'm', efforts: [] }], presets: [] },
+      piModels: [{ slug: 'p/m', provider: 'p', displayName: 'M' }] as never,
+      antigravityModels: [{ slug: 'gemini', efforts: [] }],
+    });
+    expect(engineModelCatalogKnown('codex', populated)).toBe(true);
+    expect(engineModelCatalogKnown('kimi', populated)).toBe(true);
+    expect(engineModelCatalogKnown('opencode', populated)).toBe(true);
+    expect(engineModelCatalogKnown('omp', populated)).toBe(true);
+    expect(engineModelCatalogKnown('dsh', populated)).toBe(true);
+    expect(engineModelCatalogKnown('pi', populated)).toBe(true);
+    expect(engineModelCatalogKnown('antigravity', populated)).toBe(true);
   });
 });
 

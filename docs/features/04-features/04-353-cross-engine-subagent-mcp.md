@@ -584,5 +584,18 @@
 - `docs/agents/session.md` 契约 723（用户回合派发点同源复位与自动回传配额）
 - `docs/agents/session.md` 契约 733（排序时间戳只许在离散活动边界推进）
 - `docs/agents/ui.md` 契约 697（用户提问气泡下标记行单行不折行）
+- `docs/agents/engine.md` 契约 734（引擎默认模型 / 思考深度 / DSH 模式的解析单一真源与写回三语义）
+
+---
+
+## 引擎默认模型 / 思考深度 / DSH 模式直读（2026-11-30 追加）
+
+用户报「跨引擎子代理，模型和深度那里不要显示跟随引擎设置吧？我不是已经引擎设置里配置了默认值吗？加载那个」。**判据：功能设计遗漏** —— XAgent 配置面规划时只想到了「列目录里的模型 + 一个跟随即弈」的形态，未想到 `settings.engineDefaults` 已经是用户显式表达过的默认值，不该让用户为“使用默认”再多点一次；漏在了自己重写一套“目录首项 → 末档”的默认链。完整设计见 [04-364-engine-target-defaults.md](04-364-engine-target-defaults.md) 与契约 734。
+
+- **桌面 `XAgentPopover.tsx`**：改吃 `useEngineTargetResolver(open)` 的 `resolveTarget(activeEngineId, activeTarget, { fallbackToMaxEffort: false, unknownEffortPolicy: 'clear-when-no-efforts' })`。摘要行直接拼「模型 · 思考深度 · 模式」；展开区模型行、档位按钮（`aria-pressed` 跟有效档位）与模式下拉直接回显有效值，**模型列表与档位列表都不再有「跟随引擎默认」条目**；点回当前默认值时写 `undefined`（`normalizeLinkedOverride(..., 'undefined')`），继续跟随引擎设置。
+- **手机 `XAgentConfigSheet.tsx`**：改用 `engineTargetModel.ts` 的 `deriveEngineTargetModel`，模型 / 思考深度 / 模式三个 `SelectSheet` 同口径；打开态外部 `focusEngine` 变更同步切换激活引擎；底部胶囊改用 `xagentOverrideModelLabel` —— **只渲染用户显式覆盖的模型，未覆盖就只显示引擎名**，绝不把引擎默认冒充成用户覆盖（`useXAgentDraftController` 的胶囊语义不变）。
+- **运行期与后端同源**：`sessionPortImpl.createXAgentCatalogPort` 与 `xagentResolve.resolveXAgentTarget` 走同一内核（`fallbackToMaxEffort: false` + `'fallback-when-supported'`），模型级 `defaultEffort` 透传；目录内 `efforts: []` 的模型**不再被回灌** `engineDefaults.effort` 或同引擎其它模型的 `defaultEffort`；`SessionCreateRequest.effort = null` 阻断 `sessions.create` 的二次套用。
+- **契约 584 不变**：`formatXAgentDispatchEnvelope` 对未指定的 `model` / `effort` / `agent` 仍一律 `OMIT` —— 面板只改「显示什么、什么时候写覆盖」，信封协议零变动。
+- **验证与待实测** —— `XAgentUi.test.tsx`（摘要直显 / 档位 `aria-pressed` / 点回默认清覆盖 / 模型目录无哨兵 / 模式下拉无哨兵）与 `XAgentMobileUi.test.tsx`（三个 `SelectSheet` 无哨兵 / 选回默认清覆盖 / 空 `engineDefaults` 回落目录默认）、`xagentResolve.test.ts`、`sessionPortImpl.test.ts` 均在 37 文件 / 446 例终态套件内全绿，`npm run typecheck` 四段 exit 0，按契约 417 未跑全量。**待用户实测**：在设置→引擎给 Codex/DSH 配默认模型与档位 → 桌面、手机 XAgent 面板打开即显示该值且无「跟随引擎默认」；点选非默认值 → 输入框上方胶囊出现模型名；点回默认值 → 胶囊只剩引擎名。
 
 > [← 返回总览](../index.md)

@@ -99,6 +99,7 @@ export default function RaceTuneSheet({
   const reopenRace = useRemoteStore((s) => s.reopenRace);
   const setRacePreJudgeMode = useRemoteStore((s) => s.setRacePreJudgeMode);
   const showToast = useRemoteStore((s) => s.showToast);
+  const engineDefaults = useRemoteStore((s) => s.settings?.engineDefaults);
 
   const [drafts, setDrafts] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
   const [orig, setOrig] = useState<Partial<Record<TuneRole, RoleDraft>>>({});
@@ -192,13 +193,12 @@ export default function RaceTuneSheet({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, race.id, race.stage, focusRole, overall, initialReopenRounds]);
 
-  // 目录到达后把空模型/思考深度物化为实际值；orig 同步回填，避免「引擎默认」
-  // 被误判成用户改动（幻影 dirty）。
+  // 目录或引擎默认配置到达后把空模型/思考深度物化为具体快照；orig 同步回填，避免被误判成用户改动（幻影 dirty）。
   useEffect(() => {
-    if (!open || Object.keys(catalog).length === 0) return;
-    setDrafts((prev) => materializeRoleCatalogDefaults(prev, catalog));
-    setOrig((prev) => materializeRoleCatalogDefaults(prev, catalog));
-  }, [open, catalog]);
+    if (!open) return;
+    setDrafts((prev) => materializeRoleCatalogDefaults(prev, catalog, engineDefaults));
+    setOrig((prev) => materializeRoleCatalogDefaults(prev, catalog, engineDefaults));
+  }, [open, catalog, engineDefaults]);
 
   // 系统返回：自包含独立栈帧（契约 59；二级引擎/模型/思考档抽屉自持顶层栈帧）。
   useBackIntercept(open && !saving, onClose, { modal: 'race-tune-sheet' });
@@ -449,6 +449,7 @@ export default function RaceTuneSheet({
                 values={drafts}
                 engines={engines}
                 catalog={catalog}
+                engineDefaults={engineDefaults}
                 allowEmptyDefault={false}
                 showAgentPreset
                 builderPresetEditable={!(race.roleViews.builder?.presetLocked ?? race.roles.builder?.presetLocked ?? Boolean(race.sessions.builder))}

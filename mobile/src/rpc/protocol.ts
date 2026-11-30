@@ -427,6 +427,8 @@ export type RemoteEngineSettingsCatalog = Partial<
     string,
     {
       models: RemoteEngineModelOption[];
+      defaultModelId?: string;
+      defaultEffort?: string;
       defaultEfforts?: string[];
       modelLabels?: Record<string, string>;
       presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;

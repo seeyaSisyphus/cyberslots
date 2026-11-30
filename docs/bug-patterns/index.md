@@ -81,6 +81,7 @@
 | BP-REMOTE-005 | 推流暂停态清理晚于帧差早退 + 单拍失败即翻公共状态，恢复后卡遮罩/周期闪烁 | 2 | remote | 状态清理/恢复先于任何早退判等；失败连续 2 拍才翻 paused（锁屏立即）；基线样本只在真发帧时刷新 | ✅ 单测锚点（`ComputerService.test.ts` / `screenDiff.test.ts`） | 2026-11-27 |
 | BP-ENG-033 | 子代理通知按裸 `childId` 去重 + 回合窗口跨过后一轮，多轮回报只首轮生效 | 4 | engine | 去重键带轮次（时间戳+正文摘要 / `swarm:seq`）；窗口按 ACP 交付证据判同回合，下一轮发问前先冲刷未读尾段 | ✅ 单测锚点（`antigravitySubagentController` / `antigravityTranscriptWatch` / `AntigravityAdapter.continuation`） | 2026-11-28 |
 | BP-REMOTE-006 | ask/降级横幅消隐态只在渲染层，切回/重进/乐观克隆按旧任务表重算即复活或丢标 | 4 | remote | 主进程给权威 `askPendingCount` / `askReturnPending`，消隐用客户端纪元；拉取带 `expectedPushGen` + `cursorAdvanced`，落地通知微任务延后 | ✅ 契约 723 + 单测锚点（`xagentRemoteActions` / `BackgroundRail.xagent`） | 2026-11-28 |
+| BP-ENG-034 | 默认值回填无条件覆盖调用方显式入参，用户明确指定的档位/模型被静默换掉 | 2 | engine | 默认只在入参缺省时补（`!req.effort` 才回落）；写回以主进程回包为准，禁渲染层二次盖章 | ✅ 契约 734 + 单测锚点 | 2026-11-30 |
 
 ## 归档
 

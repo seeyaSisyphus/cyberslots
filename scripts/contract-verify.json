@@ -3920,6 +3920,25 @@
         "src/main/engine/session/sessionEventHandlers.ts",
         "src/renderer/src/store/desktopEventProjector.ts"
       ]
+    },
+    "734": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/engineTargetDefaults.test.ts",
+        "src/renderer/src/hooks/useEngineTargetResolver.test.tsx",
+        "src/shared-ui/hooks/useCronEditorController.test.tsx",
+        "mobile/src/components/race/raceRoleModel.test.ts",
+        "src/main/xagent/sessionPortImpl.test.ts"
+      ],
+      "owner": [
+        "src/shared/engineTargetDefaults.ts",
+        "src/shared/engineModelCatalog.ts",
+        "src/shared/xagentResolve.ts",
+        "src/main/xagent/sessionPortImpl.ts",
+        "src/renderer/src/hooks/useEngineTargetResolver.ts",
+        "src/shared-ui/hooks/useCronEditorController.ts",
+        "mobile/src/components/engineTargetModel.ts"
+      ]
     }
   }
 }

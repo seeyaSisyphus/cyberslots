@@ -11,7 +11,6 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { zh } from '../i18n/domains/race';
 import { useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import RaceSetup from './race/RaceSetup';
@@ -98,13 +97,14 @@ afterEach(() => {
 });
 
 describe('RaceSetup · Pi 冷目录到达', () => {
-  it('★ piModels 到达后补默认模型与最大思考档（不一直停在「引擎默认」）', async () => {
+  it('★ piModels 到达后补默认模型与默认思考档（不显示「引擎默认」哨兵）', async () => {
     const racerA = Array.from(document.querySelectorAll('span')).find((s) => s.textContent?.trim() === '选手 A')!;
     const row = racerA.closest('.grid') as HTMLElement;
     const comboboxes = Array.from(row.querySelectorAll('button[role="combobox"]')) as HTMLButtonElement[];
     // 引擎 / 模型 / 思考档
     expect(comboboxes.length).toBeGreaterThanOrEqual(3);
-    expect(comboboxes[1]!.textContent).toContain(zh.raceEngineDefault);
+    expect(comboboxes[1]!.textContent).toContain('—');
+    expect(comboboxes[1]!.textContent).not.toContain('引擎默认');
 
     await act(async () => {
       useChatStore.setState({ piModels: [PI_MODEL] as never });
@@ -113,5 +113,28 @@ describe('RaceSetup · Pi 冷目录到达', () => {
 
     expect(comboboxes[1]!.textContent).toContain('Faux Chat');
     expect(comboboxes[2]!.textContent).toContain('Max');
+  });
+
+  it('优先直接加载 settings.engineDefaults 中为 Pi 配置的默认模型与思考深度', async () => {
+    act(() => root.unmount());
+    container.innerHTML = '';
+    useChatStore.setState({
+      piModels: [PI_MODEL] as never,
+      settings: {
+        ...useChatStore.getState().settings,
+        engineDefaults: { pi: { modelId: PI_MODEL.slug, effort: 'low' } },
+      } as never,
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<RaceSetup />);
+    });
+    await flush();
+
+    const racerA = Array.from(document.querySelectorAll('span')).find((s) => s.textContent?.trim() === '选手 A')!;
+    const row = racerA.closest('.grid') as HTMLElement;
+    const comboboxes = Array.from(row.querySelectorAll('button[role="combobox"]')) as HTMLButtonElement[];
+    expect(comboboxes[1]!.textContent).toContain('Faux Chat');
+    expect(comboboxes[2]!.textContent).toContain('Low');
   });
 });

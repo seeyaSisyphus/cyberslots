@@ -28,6 +28,8 @@ const TARGET = 'codex';
 type Bridge = {
   sessionEngineSwitchPlan: ReturnType<typeof vi.fn>;
   sessionForkEngine: ReturnType<typeof vi.fn>;
+  sessionCreate: ReturnType<typeof vi.fn>;
+  sessionSetEffort: ReturnType<typeof vi.fn>;
   sessionAppendNote: ReturnType<typeof vi.fn>;
   sessionMessagesGet: ReturnType<typeof vi.fn>;
   cronList: ReturnType<typeof vi.fn>;
@@ -88,6 +90,8 @@ beforeEach(() => {
   bridge = {
     sessionEngineSwitchPlan: vi.fn(async () => plan('ok')),
     sessionForkEngine: vi.fn(async (id: string) => ({ ...meta(id), engine: TARGET })),
+    sessionCreate: vi.fn(async (req: { engine: string; effort?: string }) => ({ ...meta('created-1'), engine: req.engine, effort: req.effort })),
+    sessionSetEffort: vi.fn(async () => undefined),
     sessionAppendNote: vi.fn(async () => undefined),
     // fork 成功后 store 会 selectSession → hydrateSession / loadCron：这两个必须
     // 返回**数组**而非 undefined（代理默认值会让 for(let i=persisted.length…) 炸，
@@ -311,5 +315,47 @@ describe('confirmEngineSwitchKeepProse — 唯一有损档', () => {
     await useChatStore.getState().confirmEngineSwitchKeepProse();
 
     expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
+  });
+});
+
+describe('createSession & forkToEngine — 不重复覆盖显式/主进程返回的 effort', () => {
+  it('createSession 保留显式传入的 req.effort，仅在缺失时按 engineDefaults 补齐', async () => {
+    useChatStore.setState({
+      settings: {
+        language: 'zh',
+        workspaceAutoTrust: true,
+        workspaces: [],
+        engineDefaults: { codex: { effort: 'low' } },
+      } as never,
+    });
+
+    await useChatStore.getState().createSession({ engine: 'codex', cwd: '', effort: 'high' });
+    expect(bridge.sessionCreate).toHaveBeenCalledWith(expect.objectContaining({ engine: 'codex', effort: 'high' }));
+
+    await useChatStore.getState().createSession({ engine: 'codex', cwd: '' });
+    expect(bridge.sessionCreate).toHaveBeenLastCalledWith(expect.objectContaining({ engine: 'codex', effort: 'low' }));
+  });
+
+  it('forkToEngine 从返回的 meta.effort 同步 store.efforts，不额外调用 sessionSetEffort 覆盖或清零', async () => {
+    useChatStore.setState({
+      settings: {
+        language: 'zh',
+        workspaceAutoTrust: true,
+        workspaces: [],
+        engineDefaults: { codex: { effort: 'low' } },
+      } as never,
+      efforts: { [SID]: 'high' },
+    });
+
+    bridge.sessionForkEngine = vi.fn(async () => ({ ...meta('s-forked'), engine: 'codex' as const, effort: 'high' }));
+    await useChatStore.getState().forkToEngine(SID, 'codex', { effort: 'high' });
+    expect(useChatStore.getState().efforts['s-forked']).toBe('high');
+    expect(bridge.sessionSetEffort).not.toHaveBeenCalled();
+
+    // 原地 fork 后 meta.effort 为空 → 清理本地 efforts 槽位而不触发 IPC 覆盖
+    bridge.sessionForkEngine = vi.fn(async () => ({ ...meta(SID), engine: 'codex' as const, effort: undefined }));
+    await useChatStore.getState().forkToEngine(SID, 'codex');
+    expect(useChatStore.getState().efforts[SID]).toBeUndefined();
+    expect(bridge.sessionSetEffort).not.toHaveBeenCalled();
   });
 });

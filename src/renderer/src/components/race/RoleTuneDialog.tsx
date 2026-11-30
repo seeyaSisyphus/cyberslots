@@ -38,7 +38,6 @@ import { raceRoleKey, useT } from '../../i18n';
 import { useRaceStore } from '../../store/raceStore';
 import { showToast } from '../../store/toastStore';
 import { useChatStore } from '../../store/chatStore';
-import { needsPiCatalog } from '../../store/piCatalogLoader';
 import { useEngineOrder } from '../EngineIcon';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { useEngineRoleSelection } from '../../hooks/useEngineRoleSelection';
@@ -86,7 +85,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
     () => (drafts ? Object.values(drafts).map((d) => d?.engine) : []),
     [drafts],
   );
-  const { modelOptions, effortOptions, applyConcreteRoleChange } = useEngineRoleSelection({
+  const { modelOptions, resolveTarget, applyConcreteRoleChange } = useEngineRoleSelection({
     enabled: open,
     engines: watchedEngines,
   });
@@ -104,14 +103,6 @@ export default function RoleTuneDialog(): JSX.Element | null {
         focusRole ?? undefined,
       )
     : [];
-  const piModels = useChatStore((s) => s.piModels);
-  const loadPiCatalog = useChatStore((s) => s.loadPiCatalog);
-  // 调参草稿里有 Pi 角色且目录未就绪 → 懒拉一次（与 RaceSetup 同口径）。
-  useEffect(() => {
-    if (!open || !drafts || piModels.length > 0) return;
-    if (!Object.values(drafts).some((d) => d && needsPiCatalog(d.engine))) return;
-    void loadPiCatalog();
-  }, [open, drafts, piModels.length, loadPiCatalog]);
 
   // 打开时从当前赛马配置初始化草稿。
   useEffect(() => {
@@ -156,8 +147,6 @@ export default function RoleTuneDialog(): JSX.Element | null {
 
   if (!mounted || !race || !drafts) return null;
 
-  const patch = (role: TuneRole, p: Partial<RoleDraft>): void =>
-    setDrafts((prev) => (prev?.[role] ? { ...prev, [role]: { ...prev[role]!, ...p } } : prev));
   // 执行者会话一旦创建，preset 随会话固化：此后面板只读展示，且换引擎不得顺手改它
   // （否则 dsh→codex→dsh 的往返会把 minimal 静默重置成 standard）。
   const builderPresetEditable = !(race.roles.builder?.presetLocked || race.sessions.builder);
@@ -200,14 +189,16 @@ export default function RoleTuneDialog(): JSX.Element | null {
   if (overall) for (const r of tuneRoles) phaseMeta[r] = { phase: resolveTuneDialogRolePhase(race, r) };
 
   const onRowChange = (role: TuneRole, p: Partial<RaceRoleRowValue>): void => {
-    const cur = drafts[role];
-    if (!cur) return;
-    patch(
-      role,
-      applyConcreteRoleChange(role, cur, p, {
-        editablePreset: builderPresetEditable,
-        preserveLockedPreset: true,
-      }),
+    setDrafts((prev) =>
+      prev?.[role]
+        ? {
+            ...prev,
+            [role]: applyConcreteRoleChange(role, prev[role]!, p, {
+              editablePreset: builderPresetEditable,
+              preserveLockedPreset: true,
+            }),
+          }
+        : prev,
     );
   };
 
@@ -357,10 +348,9 @@ export default function RoleTuneDialog(): JSX.Element | null {
               roles={tuneRoles}
               values={drafts}
               modelOptions={modelOptions}
-              effortOptions={effortOptions}
+              resolveTarget={resolveTarget}
               engineOrder={engineOrder}
               availability={availability}
-              mode="concrete"
               builderPresetEditable={builderPresetEditable}
               meta={phaseMeta}
               rowDataAttr="data-tune-role"

@@ -33,7 +33,7 @@
   - **独立任务（未绑定会话）**：
     - **引擎选择**：支持选择 `codex` / `kimi` / `opencode` / `omp` / `claude` / `dsh` / `antigravity`；
     - **模型选择**：读取桌面向手机端投影的 `engine.settingsCatalog`，动态呈现该引擎已配置/可用的模型下拉；
-    - **思考深度（Effort）**：支持跟随引擎默认或精确指定档位；
+    - **思考深度（Effort）**：直接加载 `settings.engineDefaults[engine]`（缺省回落目录默认与可选最高档），表单不再提供「跟随默认」哨兵项（2026-11-30 收口，见 §4.364）；
     - **运行位置**：支持「无 / 关联工作区 / 自定义电脑目录」，集成 `FolderBrowser` 远程浏览选择桌面主机目录。
   - **对话绑定任务（绑定当前会话）**：
     - 自动继承会话所属引擎、模型、思考深度与工作目录；
@@ -116,7 +116,8 @@
 
 - **切换引擎动态展开模型与思考深度**：
   - 绑定会话模式下选择「统一切换到」指定引擎后，表单动态根据 `task.switchEngine` 解析对应引擎的模型目录（`catalog[effectiveEngine].models`）与思考深度选项；
-  - 2026-11-19 更新：切换引擎改为载入 `settings.engineDefaults[engine]` 中配置的默认 `modelId` / `effort`（未配置才回到空值跟随默认），不再一律清空；无头与绑定两种切换共用共享 `useCronEditorController`，引擎列表兜底切换也复用同一入口；
+  - 2026-11-19 更新：切换引擎改为载入 `settings.engineDefaults[engine]` 中配置的默认 `modelId` / `effort`，不再一律清空；无头与绑定两种切换共用共享 `useCronEditorController`，引擎列表兜底切换也复用同一入口；
+  - 2026-11-30 更新：解析与写回统一收口到 `@shared/engineTargetDefaults` —— 下拉 / `SelectSheet` 直接回显有效值且**不再有「跟随默认」项**，切引擎 / 切模型 / 切换模式往返 / 提交均物化为具体快照（绑定「跟随各对话」仍写 `undefined` 继承会话）；目录未就绪（`segPending`，契约 173）与「该模型确实无思考档」仍区分提示。详见 [04-364-engine-target-defaults.md](04-364-engine-target-defaults.md) 与契约 734；
   - 任务列表项状态同构展示：未切引擎显示「跟随各对话」，配置了 `switchEngine` 时准确展示目标引擎、模型与思考深度徽标。
 - **失败策略同行排版收口**：
   - 将「执行方式」和「失败策略」各自包裹为独立不可分割的 flex 项（`items-center gap-2`），窄屏折行时整项作为单元向下折行，彻底消除「失败策略」标签与其分段选择器被拆开跨行的断裂问题。

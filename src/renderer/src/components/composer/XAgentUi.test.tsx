@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EngineId, QueuedMessage, SessionMeta, UnifiedMessage } from '@shared/types';
 import { OutboxIpcTestDouble } from '../../../../../test/helpers/outboxIpcTestDouble';
 import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
+import { resetEngineConfigsSnapshotForTest, setEngineConfigsSnapshot } from '../../store/engineConfigsSnapshot';
 import { resetQueueDispatchForTest, useChatStore } from '../../store/chatStore';
 import { useToastStore } from '../../store/toastStore';
 import { resolveDesktopComposerClasses } from '../ComposerExpandShell';
@@ -45,6 +46,7 @@ async function cleanupDom(): Promise<void> {
 let dbl: OutboxIpcTestDouble | undefined;
 
 beforeEach(() => {
+  resetEngineConfigsSnapshotForTest();
   resetQueueDispatchForTest();
   useToastStore.getState().dismiss();
   dbl = new OutboxIpcTestDouble();
@@ -76,16 +78,25 @@ beforeEach(() => {
     } as never,
     queues: {},
     composerDrafts: {},
+    dshCatalog: null,
+    settings: undefined as never,
   });
 });
 
 afterEach(async () => {
+  resetEngineConfigsSnapshotForTest();
   await cleanupDom();
   dbl?.dispose();
   dbl = undefined;
 });
 
-function TriggerHarness() {
+function TriggerHarness({
+  initialActive = 'codex',
+  autoExpandParams = false,
+}: {
+  initialActive?: EngineId;
+  autoExpandParams?: boolean;
+} = {}) {
   const spec = useChatStore((s) => s.composerDrafts[SID]?.xagentDispatch);
   const setSpec = (next: ReturnType<typeof useXAgentDraftController>['spec']): void => {
     useChatStore.setState((s) => ({
@@ -100,7 +111,7 @@ function TriggerHarness() {
   const anchorRef = useRef<HTMLButtonElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(true);
-  const [active, setActive] = useState<EngineId | undefined>('codex');
+  const [active, setActive] = useState<EngineId | undefined>(initialActive);
   return (
     <XAgentTriggerSlot
       controller={controller}
@@ -110,6 +121,7 @@ function TriggerHarness() {
       onActiveEngine={setActive}
       anchorRef={anchorRef}
       buttonRef={buttonRef}
+      autoExpandParams={autoExpandParams}
     />
   );
 }
@@ -289,5 +301,140 @@ describe('Desktop XAgent UI components & store guards', () => {
     expect(narrow.menuActions).toContain('xagent');
     expect(collapsed.xagentCollapsedVisible).toBe(true);
     expect(collapsed.hasActiveCollapsed).toBe(true);
+  });
+
+  it('XAgentPopover loads engineDefaults directly without 跟随引擎默认 and keeps matching selections override-free', async () => {
+    const snap = {
+      codex: {
+        exists: true,
+        authMode: 'apikey' as const,
+        providers: [],
+        model: 'o3',
+        reasoningEffort: 'medium',
+        catalogModels: [
+          { slug: 'gpt-5.4', displayName: 'GPT-5.4', efforts: ['low', 'medium', 'high', 'xhigh'] },
+          { slug: 'o3', displayName: 'o3', efforts: ['medium', 'high'] },
+        ],
+      },
+      kimi: { providers: [] },
+    } as never;
+    const dshCat = {
+      models: [
+        { slug: 'deepseek/chat', provider: 'deepseek', model: 'chat', displayName: 'DeepSeek Chat', efforts: ['off', 'high', 'max'], defaultEffort: 'high' },
+      ],
+      presets: [{ id: 'standard', isDefault: true as const }, { id: 'minimal' }],
+      settled: true,
+    };
+    setEngineConfigsSnapshot(snap);
+    Object.assign(window.cyberslots, {
+      engineConfigsGet: vi.fn(async () => snap),
+      dshCatalog: vi.fn(async () => dshCat),
+    });
+    useChatStore.setState({
+      settings: {
+        language: 'zh',
+        engineDefaults: {
+          codex: { modelId: 'gpt-5.4', effort: 'high' },
+          dsh: { modelId: 'deepseek/chat', effort: 'max', agentPreset: 'minimal' },
+        },
+      } as never,
+      dshCatalog: dshCat,
+      composerDrafts: {
+        [SID]: {
+          text: '',
+          nonce: 1,
+          xagentDispatch: { version: 1, targets: [{ engine: 'codex' }, { engine: 'dsh' }] },
+        },
+      },
+    });
+
+    const el = document.createElement('div');
+    document.body.appendChild(el);
+    hosts.push(el);
+    const root = createRoot(el);
+    roots.push(root);
+
+    await act(async () => {
+      root.render(<TriggerHarness initialActive="codex" autoExpandParams />);
+    });
+    await act(async () => {});
+
+    expect(document.body.textContent).toContain('GPT-5.4 · High');
+    expect(document.body.textContent).not.toContain('跟随引擎默认');
+    expect(document.body.textContent).not.toContain('Follow engine default');
+
+    const highBtn = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === 'High');
+    expect(highBtn?.getAttribute('aria-pressed')).toBe('true');
+
+    // Clicking active default effort keeps it pressed and does not store redundant override
+    await act(async () => {
+      highBtn!.click();
+    });
+    expect(highBtn?.getAttribute('aria-pressed')).toBe('true');
+    expect(useChatStore.getState().composerDrafts[SID]?.xagentDispatch?.targets[0]).toEqual({ engine: 'codex' });
+
+    // Switching effort stores override; switching back to default clears override
+    const xhighBtn = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === 'Extra high');
+    await act(async () => {
+      xhighBtn!.click();
+    });
+    expect(useChatStore.getState().composerDrafts[SID]?.xagentDispatch?.targets[0]?.effort).toBe('xhigh');
+    await act(async () => {
+      highBtn!.click();
+    });
+    expect(useChatStore.getState().composerDrafts[SID]?.xagentDispatch?.targets[0]?.effort).toBeUndefined();
+
+    // Open model catalog view: no 跟随引擎默认, pick override then pick default back
+    const modelRowBtn = [...document.body.querySelectorAll('button')].find(
+      (b) => b.textContent?.includes('模型') && b.textContent?.includes('GPT-5.4'),
+    );
+    expect(modelRowBtn).toBeTruthy();
+    await act(async () => {
+      modelRowBtn!.click();
+    });
+    expect(document.body.textContent).not.toContain('跟随引擎默认');
+
+    const o3Btn = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === 'o3');
+    expect(o3Btn).toBeTruthy();
+    await act(async () => {
+      o3Btn!.click();
+    });
+    expect(useChatStore.getState().composerDrafts[SID]?.xagentDispatch?.targets[0]?.modelId).toBe('o3');
+
+    const modelRowAfter = [...document.body.querySelectorAll('button')].find(
+      (b) => b.textContent?.includes('模型') && b.textContent?.includes('o3'),
+    );
+    await act(async () => {
+      modelRowAfter!.click();
+    });
+    const gptBtn = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === 'GPT-5.4');
+    await act(async () => {
+      gptBtn!.click();
+    });
+    expect(useChatStore.getState().composerDrafts[SID]?.xagentDispatch?.targets[0]?.modelId).toBeUndefined();
+
+    // Switch to DSH tab: preset Select shows configured default without 跟随引擎默认
+    const dshPill = [...document.body.querySelectorAll('button')].find(
+      (b) => (b.textContent ?? '').trim() === 'DSH' && b.className.includes('rounded-full'),
+    );
+    await act(async () => {
+      dshPill!.click();
+    });
+    expect(document.body.textContent).toContain('DeepSeek Chat · Max · 极简模式');
+
+    const presetSelectBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="模式"]');
+    expect(presetSelectBtn?.textContent).toContain('极简模式');
+    await act(async () => {
+      presetSelectBtn!.click();
+    });
+    expect(document.body.textContent).not.toContain('跟随引擎默认');
+    const stdOption = [...document.body.querySelectorAll('[role="option"], button')].find(
+      (b) => (b.textContent ?? '').trim() === '标准模式',
+    ) as HTMLElement | undefined;
+    expect(stdOption).toBeTruthy();
+    await act(async () => {
+      stdOption!.click();
+    });
+    expect(useChatStore.getState().composerDrafts[SID]?.xagentDispatch?.targets[1]?.agentPreset).toBe('standard');
   });
 });

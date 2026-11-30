@@ -525,7 +525,7 @@ describe('engine.settingsCatalog — pi 冷启动探针 / 预算 / 重试与自�
     const rpc = await makeRpc();
     const catalog = (await rpc.handle('engine.settingsCatalog', {}, ctx)) as Record<
       string,
-      { models: Array<{ value: string; label: string; efforts: string[]; provider?: string }> }
+      { models: Array<{ value: string; label: string; efforts: string[]; defaultEffort?: string; provider?: string }> }
     >;
 
     expect(catalog.pi?.models).toEqual([
@@ -533,6 +533,7 @@ describe('engine.settingsCatalog — pi 冷启动探针 / 预算 / 重试与自�
         value: 'anthropic/claude-sonnet-4',
         label: 'anthropic / Claude Sonnet 4',
         efforts: ['off', 'low', 'high', 'max'],
+        defaultEffort: 'max',
         provider: 'anthropic',
       },
     ]);

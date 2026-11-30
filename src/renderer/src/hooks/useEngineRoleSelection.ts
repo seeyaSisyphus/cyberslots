@@ -4,20 +4,25 @@
  * 统一 `RaceSetup`、`RoleTuneDialog`、`SettingsRace` 与 `ScheduledView` 的：
  *  - `useEngineCatalogs` 目录聚合 + `piModels` 状态
  *  - 选中任意 Pi 角色且目录尚未拉取时的只读探针懒加载
- *  - `concrete` 语义（`RaceSetup` / `RoleTuneDialog`）：切换引擎取默认模型+最大思考档，并处理 `builder` DSH preset 可编辑/锁定分支
+ *  - `concrete` 语义（`RaceSetup` / `RoleTuneDialog`）：切换引擎取引擎设置默认 → 目录默认 → 最大档，并处理 `builder` DSH preset 可编辑/锁定分支
  *  - `followDefault` 语义（`SettingsRace`）：切换引擎/模型清为空串哨兵 + `sanitizeRaceRoleAgentPreset` 归一
  */
 
 import { useCallback, useEffect } from 'react';
 
-import { maxEffort } from '@shared/engineModelCatalog';
+import {
+  materializeTargetOverride,
+  normalizeLinkedOverride,
+  type EngineResolvedTargetFields,
+  type EngineTargetSelectionLike,
+} from '@shared/engineTargetDefaults';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { sanitizeRaceRoleAgentPreset } from '@shared/raceSettings';
 import type { EngineId, RaceRoleDefaultSetting } from '@shared/types';
 import type { RaceRoleRowValue } from '../components/race/RaceRoleRows';
 import { useChatStore } from '../store/chatStore';
 import { needsPiCatalog } from '../store/piCatalogLoader';
-import { useEngineCatalogs } from './useEngineCatalogs';
+import { useEngineTargetResolver } from './useEngineTargetResolver';
 
 export interface RoleSelectionDraft {
   engine: EngineId;
@@ -43,16 +48,21 @@ export function applyFollowDefaultRolePatch(
   role: string,
   cur: RaceRoleDefaultSetting,
   patch: Partial<RaceRoleRowValue>,
+  defaults?: { readonly defaultModelId?: string; readonly defaultEffort?: string },
 ): RaceRoleDefaultSetting {
-  let effectivePatch: Partial<RaceRoleDefaultSetting>;
+  const patchInput: Partial<RaceRoleRowValue> = { ...patch };
   if (patch.engine !== undefined) {
-    effectivePatch = { engine: patch.engine, modelId: '', effort: '' };
+    patchInput.modelId = '';
+    patchInput.effort = '';
   } else if (patch.modelId !== undefined) {
-    effectivePatch = { modelId: patch.modelId, effort: '' };
-  } else {
-    effectivePatch = patch;
+    patchInput.modelId =
+      defaults?.defaultModelId && patch.modelId === defaults.defaultModelId ? '' : patch.modelId;
+  } else if (patch.effort !== undefined) {
+    patchInput.effort =
+      defaults?.defaultEffort && patch.effort === defaults.defaultEffort ? '' : patch.effort;
   }
-  const next: RaceRoleDefaultSetting = { ...cur, ...effectivePatch };
+  const next = normalizeLinkedOverride(cur, patchInput, 'empty-string');
+  if (patch.engine !== undefined) next.engine = patch.engine;
   const normalizedPreset = sanitizeRaceRoleAgentPreset(role, next.engine, next.agentPreset);
   if (normalizedPreset) next.agentPreset = normalizedPreset;
   else delete next.agentPreset;
@@ -76,9 +86,15 @@ export function usePiCatalogLazyLoad(
 }
 
 export function useEngineRoleSelection({ enabled, engines }: UseEngineRoleSelectionOptions) {
-  const catalogs = useEngineCatalogs(enabled);
-  const { defaultModel, effortOptions } = catalogs;
+  const { catalogs, engineDefaults, resolveTarget } = useEngineTargetResolver(enabled);
+  const { effortOptions } = catalogs;
   const { piModels } = usePiCatalogLazyLoad(enabled, engines);
+
+  const resolveConcrete = useCallback(
+    (engine: EngineId, draft: EngineTargetSelectionLike): EngineResolvedTargetFields =>
+      resolveTarget(engine, draft, { unknownEffortPolicy: 'fallback' }),
+    [resolveTarget],
+  );
 
   const applyConcreteRoleChange = useCallback(
     <TDraft extends RoleSelectionDraft>(
@@ -90,8 +106,9 @@ export function useEngineRoleSelection({ enabled, engines }: UseEngineRoleSelect
       const { editablePreset = true, preserveLockedPreset = true } = options;
       if (patch.engine !== undefined) {
         const engine = patch.engine;
-        const modelId = defaultModel(engine);
-        const effort = maxEffort(effortOptions(engine, modelId));
+        const snap = materializeTargetOverride(resolveConcrete(engine, {}));
+        const modelId = snap.modelId ?? '';
+        const effort = snap.effort ?? '';
         let agentPreset = current.agentPreset;
         if (role === 'builder') {
           if (editablePreset) {
@@ -116,12 +133,19 @@ export function useEngineRoleSelection({ enabled, engines }: UseEngineRoleSelect
       }
       if (patch.modelId !== undefined) {
         const opts = effortOptions(current.engine, patch.modelId);
-        const effort = current.effort && opts.includes(current.effort) ? current.effort : maxEffort(opts);
-        return { ...current, modelId: patch.modelId, effort };
+        const keepEffort = current.effort && opts.includes(current.effort) ? current.effort : undefined;
+        const snap = materializeTargetOverride(
+          resolveConcrete(current.engine, { modelId: patch.modelId, effort: keepEffort }),
+        );
+        return normalizeLinkedOverride(
+          current,
+          { modelId: patch.modelId, effort: snap.effort ?? '' },
+          'empty-string',
+        );
       }
       return { ...current, ...patch };
     },
-    [defaultModel, effortOptions],
+    [resolveConcrete, effortOptions],
   );
 
   const reconcileConcreteDrafts = useCallback(
@@ -129,21 +153,27 @@ export function useEngineRoleSelection({ enabled, engines }: UseEngineRoleSelect
       drafts: Record<TRole, TDraft>,
       roleList: readonly TRole[],
     ): Record<TRole, TDraft> => {
+      let changed = false;
       const next = { ...drafts };
       for (const r of roleList) {
         const d = next[r];
-        const modelId = d.modelId || defaultModel(d.engine);
-        const opts = effortOptions(d.engine, modelId);
-        const effort = d.effort && opts.includes(d.effort) ? d.effort : maxEffort(opts);
-        next[r] = { ...d, modelId, effort };
+        const snap = materializeTargetOverride(resolveConcrete(d.engine, { modelId: d.modelId, effort: d.effort }));
+        const modelId = snap.modelId ?? '';
+        const effort = snap.effort ?? '';
+        if (modelId !== d.modelId || effort !== d.effort) {
+          next[r] = { ...d, modelId, effort };
+          changed = true;
+        }
       }
-      return next;
+      return changed ? next : drafts;
     },
-    [defaultModel, effortOptions],
+    [resolveConcrete],
   );
 
   return {
     ...catalogs,
+    engineDefaults,
+    resolveTarget,
     piModels,
     applyConcreteRoleChange,
     reconcileConcreteDrafts,

@@ -18,7 +18,15 @@ import type {
 import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
 import { engineAvailabilityFromSnapshot } from '@shared/engineAvailability';
 import { collectProviderNames, hiddenModelSlugs, modelProviderLabel } from '@shared/modelCatalog';
-import { CLAUDE_EFFORTS, CODEX_FALLBACK_EFFORTS, claudeModelOptions, engineDefaultEfforts } from '@shared/engineModelCatalog';
+import {
+  CLAUDE_EFFORTS,
+  CODEX_FALLBACK_EFFORTS,
+  claudeModelOptions,
+  engineDefaultEfforts,
+  engineModelDefault,
+  engineModelDefaultEffort,
+  type EngineModelSource,
+} from '@shared/engineModelCatalog';
 import type {
   EngineInfo,
   RemoteEngineModelOption,
@@ -165,7 +173,7 @@ export async function listAvailableEngines(
 type OcCatalogData = Awaited<ReturnType<OpencodeServerHost['getCatalog']>>;
 type OmpCatalogData = Awaited<ReturnType<typeof fetchOmpCatalogCached>>;
 type DshCatalogData = Awaited<ReturnType<DshCatalogService['get']>>;
-type AgyCatalogData = { models: ReadonlyArray<{ slug: string; displayName?: string; efforts?: string[] }>; error?: string };
+type AgyCatalogData = { models: ReadonlyArray<{ slug: string; displayName?: string; efforts?: string[]; defaultEffort?: string }>; error?: string };
 
 interface BuildContext {
   snap: EngineConfigsSnapshot;
@@ -350,10 +358,37 @@ async function buildCatalog(
     piCatalog,
   };
 
+  const modelSource: EngineModelSource = {
+    snap,
+    ocCatalog,
+    ompCatalog,
+    dshCatalog,
+    piModels: piCatalog?.models ?? [],
+    antigravityModels: (agyCatalog?.models ?? []).map((m) => ({
+      slug: m.slug,
+      displayName: m.displayName,
+      efforts: m.efforts ?? [],
+      ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
+    })),
+    settings,
+    lang: settings.language,
+  };
+
   const out: RemoteEngineSettingsCatalog = {};
   for (const engine of Object.keys(ENGINE_LABELS) as EngineId[]) {
     const entry = SEGMENT_BUILDERS.get(engine)?.(buildCtx);
-    if (entry) out[engine] = entry;
+    if (!entry) continue;
+    const defaultModelId = engineModelDefault(engine, modelSource) || undefined;
+    const defaultEffort = engineModelDefaultEffort(engine, defaultModelId ?? '', modelSource);
+    out[engine] = {
+      ...entry,
+      models: entry.models.map((m) => {
+        const mDef = engineModelDefaultEffort(engine, m.value, modelSource);
+        return mDef ? { ...m, defaultEffort: mDef } : m;
+      }),
+      ...(defaultModelId ? { defaultModelId } : {}),
+      ...(defaultEffort ? { defaultEffort } : {}),
+    };
   }
 
   const ocProviderNames = collectProviderNames(ocCatalog?.models ?? []);

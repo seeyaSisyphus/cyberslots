@@ -8,6 +8,7 @@ import { MobileSelect, type SelectOption } from './SelectSheet';
 import { Segmented } from './Segmented';
 import { SettingGroup, SettingRow, Toggle } from './SettingRow';
 import { haptics } from '../services/haptics';
+import { useRemoteStore } from '../store/remoteStore';
 import { useT, type MobileMsgKey } from '../i18n';
 import type {
   EngineInfo,
@@ -56,6 +57,7 @@ export function RaceSettingsPanel({
   commit,
 }: RaceSettingsPanelProps): JSX.Element {
   const t = useT();
+  const engineDefaults = useRemoteStore((s) => s.settings?.engineDefaults);
 
   if (!race) {
     return (
@@ -104,6 +106,7 @@ export function RaceSettingsPanel({
       values={race.roles}
       engines={engines}
       catalog={catalog}
+      engineDefaults={engineDefaults}
       allowEmptyDefault
       showAgentPreset
       rowDataAttr="data-race-role"

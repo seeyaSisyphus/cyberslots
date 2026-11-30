@@ -157,6 +157,42 @@ describe('瞬态操作反馈 → Toast（不落消息流）', () => {
     expect(useToastStore.getState().active?.message).toContain('gpt-5');
   });
 
+  it('setModel：连续 O → A → B，A 被让位/先返回而 B 失败 → 回滚到最后权威模型 O，不残留乐观值 A', async () => {
+    useChatStore.setState((s) => ({
+      sessions: s.sessions.map((m) => (m.id === SID ? { ...m, modelId: 'model-O' } : m)),
+      ui: {
+        ...s.ui,
+        [SID]: { ...s.ui[SID]!, models: { current: 'model-O', available: ['model-O', 'model-A', 'model-B'] } },
+      },
+    }));
+
+    let resolveA!: () => void;
+    let rejectB!: (err: Error) => void;
+    bridge.sessionSetModel = vi.fn((_sid: string, modelId: string) => {
+      if (modelId === 'model-A') {
+        return new Promise<void>((res) => {
+          resolveA = res;
+        });
+      }
+      return new Promise<void>((_res, rej) => {
+        rejectB = rej;
+      });
+    });
+
+    const pA = useChatStore.getState().setModel('model-A', SID);
+    const pB = useChatStore.getState().setModel('model-B', SID);
+    expect(useChatStore.getState().ui[SID]?.models.current).toBe('model-B');
+
+    resolveA();
+    await pA;
+    rejectB(new Error('model-B rejected'));
+    await pB;
+
+    expect(useChatStore.getState().ui[SID]?.models.current).toBe('model-O');
+    expect(useChatStore.getState().sessions.find((m) => m.id === SID)?.modelId).toBe('model-O');
+    expect(useToastStore.getState().active?.message).toContain('model-B');
+  });
+
   it('setMode / setPlanMode：失败 → Toast，不落库', async () => {
     bridge.sessionSetMode = vi.fn(async () => {
       throw new Error('mode rejected');

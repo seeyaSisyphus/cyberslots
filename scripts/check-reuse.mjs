@@ -167,8 +167,16 @@ const REPEAT_DENYLIST = [
   'enumerateEngineModelOptions',
   'engineModelEfforts',
   'engineModelDefault',
+  'engineModelDefaultEffort',
+  'engineModelCatalogKnown',
   'claudeModelOptions',
   'engineDefaultEfforts',
+  // 跨端目标默认/覆盖解析与物化（2026-11-30 收口到 @shared/engineTargetDefaults）。
+  'clampEffortToSupported',
+  'matchCatalogModelEntry',
+  'resolveEngineTargetDefaults',
+  'normalizeLinkedOverride',
+  'materializeTargetOverride',
   // 时间 / 相对时间
   'timeAgo',
   'timeAgoHuman',

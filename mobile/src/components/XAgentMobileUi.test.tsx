@@ -57,7 +57,16 @@ async function cleanupDom(): Promise<void> {
 
 beforeEach(() => {
   useI18nStore.setState({ locale: 'zh' });
-  useRemoteStore.setState({ queues: {}, sessions: [], drafts: {}, draftFiles: {}, draftSelections: {}, draftImages: {}, draftXAgent: {} });
+  useRemoteStore.setState({
+    queues: {},
+    sessions: [],
+    drafts: {},
+    draftFiles: {},
+    draftSelections: {},
+    draftImages: {},
+    draftXAgent: {},
+    settings: null,
+  });
   vi.spyOn(client, 'call').mockImplementation(async (method) => {
     if (method === 'engine.settingsCatalog') return CATALOG;
     return {};
@@ -476,5 +485,171 @@ describe('Mobile XAgent UI & Offline Queue', () => {
     });
     expect(callSpy.mock.calls.filter(([m]) => m === 'session.send')).toHaveLength(0);
     expect(useRemoteStore.getState().queues['s-hook']?.map((item) => item.id)).toEqual(['q-1', 'q-2']);
+  });
+
+  it('XAgentConfigSheet loads engineDefaults and catalog defaults without 跟随引擎默认', async () => {
+    const richCatalog: RemoteEngineSettingsCatalog = {
+      codex: {
+        models: [
+          { value: 'gpt-5.4', label: 'GPT-5.4 Display', efforts: ['high', 'xhigh'], defaultEffort: 'high' },
+          { value: 'o3', label: 'o3', efforts: ['medium', 'high'], defaultEffort: 'medium' },
+        ],
+        defaultModelId: 'o3',
+        defaultEffort: 'medium',
+        defaultEfforts: ['high'],
+      },
+      dsh: {
+        models: [{ value: 'deepseek-chat', label: 'DeepSeek V3', efforts: ['max'], defaultEffort: 'max' }],
+        defaultModelId: 'deepseek-chat',
+        defaultEffort: 'max',
+        defaultEfforts: ['max'],
+        presets: [{ id: 'standard', isDefault: true }, { id: 'minimal' }],
+      },
+    };
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'engine.settingsCatalog') return richCatalog;
+      return {};
+    });
+    useRemoteStore.setState({
+      settings: {
+        engineDefaults: {
+          codex: { modelId: 'gpt-5.4', effort: 'xhigh' },
+        },
+      } as never,
+    });
+
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const onChange = vi.fn();
+    const onClose = vi.fn();
+
+    await act(async () => {
+      root!.render(
+        <XAgentConfigSheet
+          open
+          onClose={onClose}
+          spec={{ version: 1, targets: [{ engine: 'codex' }] }}
+          onChange={onChange}
+          engines={ENGINES}
+          focusEngine="codex"
+        />,
+      );
+    });
+    await act(async () => {});
+
+    expect(document.body.textContent).toContain('GPT-5.4 Display');
+    expect(document.body.textContent).toContain('Extra high');
+    expect(document.body.textContent).not.toContain('跟随引擎默认');
+    expect(document.body.textContent).not.toContain('Follow engine default');
+
+    // Open Model SelectSheet: no 跟随引擎默认, pick override o3 (xhigh clamps to High)
+    const modelRow = [...document.body.querySelectorAll('button')].find(
+      (b) => b.textContent?.includes('模型') && b.textContent?.includes('GPT-5.4 Display'),
+    );
+    expect(modelRow).toBeTruthy();
+    await act(async () => {
+      modelRow!.click();
+    });
+    expect(document.body.textContent).not.toContain('跟随引擎默认');
+    const o3Opt = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === 'o3');
+    expect(o3Opt).toBeTruthy();
+    await act(async () => {
+      o3Opt!.click();
+    });
+    await act(async () => {});
+    expect(document.body.textContent).toContain('High');
+
+    // Open Thinking SelectSheet: no 跟随引擎默认, pick Medium override then pick High (clamped default) back
+    const effortRow = [...document.body.querySelectorAll('button')].find(
+      (b) => b.textContent?.includes('思考深度') && b.textContent?.includes('High'),
+    );
+    await act(async () => {
+      effortRow!.click();
+    });
+    expect(document.body.textContent).not.toContain('跟随引擎默认');
+    const medOpt = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === 'Medium');
+    await act(async () => {
+      medOpt!.click();
+    });
+    await act(async () => {});
+    expect(document.body.textContent).toContain('Medium');
+
+    // Switch back to default model GPT-5.4 Display -> clears modelId and effort overrides
+    const o3ModelRow = [...document.body.querySelectorAll('button')].find(
+      (b) => b.textContent?.includes('模型') && b.textContent?.includes('o3'),
+    );
+    await act(async () => {
+      o3ModelRow!.click();
+    });
+    const gptOpt = [...document.body.querySelectorAll('button')].find(
+      (b) => (b.textContent ?? '').trim() === 'GPT-5.4 Display',
+    );
+    await act(async () => {
+      gptOpt!.click();
+    });
+    await act(async () => {});
+
+    const applyBtn = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('应用 (1)'));
+    await act(async () => {
+      applyBtn!.click();
+    });
+    expect(onChange).toHaveBeenCalledWith({ version: 1, targets: [{ engine: 'codex' }] });
+
+    // Empty engineDefaults on DSH falls back to catalog defaultModelId / defaultEffort / isDefault preset
+    onChange.mockClear();
+    await act(async () => {
+      root!.render(
+        <XAgentConfigSheet
+          open={false}
+          onClose={onClose}
+          spec={{ version: 1, targets: [{ engine: 'dsh' }] }}
+          onChange={onChange}
+          engines={ENGINES}
+          focusEngine="dsh"
+        />,
+      );
+    });
+    await act(async () => {
+      root!.render(
+        <XAgentConfigSheet
+          open
+          onClose={onClose}
+          spec={{ version: 1, targets: [{ engine: 'dsh' }] }}
+          onChange={onChange}
+          engines={ENGINES}
+          focusEngine="dsh"
+        />,
+      );
+    });
+    await act(async () => {});
+
+    expect(document.body.textContent).toContain('DeepSeek V3');
+    expect(document.body.textContent).toContain('Max');
+    expect(document.body.textContent).toContain('标准模式');
+    expect(document.body.textContent).not.toContain('跟随引擎默认');
+
+    const presetRow = [...document.body.querySelectorAll('button')].find(
+      (b) => b.textContent?.includes('模式') && b.textContent?.includes('标准模式'),
+    );
+    await act(async () => {
+      presetRow!.click();
+    });
+    expect(document.body.textContent).not.toContain('跟随引擎默认');
+    const minimalOpt = [...document.body.querySelectorAll('button')].find(
+      (b) => (b.textContent ?? '').trim() === '极简模式',
+    );
+    await act(async () => {
+      minimalOpt!.click();
+    });
+    await act(async () => {});
+    const applyDsh = [...document.body.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('应用 (1)'));
+    await act(async () => {
+      applyDsh!.click();
+    });
+    expect(onChange).toHaveBeenCalledWith({
+      version: 1,
+      targets: [{ engine: 'dsh', agentPreset: 'minimal' }],
+    });
   });
 });

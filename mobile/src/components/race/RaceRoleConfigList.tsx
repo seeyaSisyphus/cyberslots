@@ -34,6 +34,7 @@ import {
   buildRoleModelSwitchPatch,
   deriveRaceRoleFieldState,
   type DerivedRaceRoleFieldState,
+  type RaceEngineDefaultsMap,
   type RaceRoleValue,
 } from './raceRoleModel';
 
@@ -63,7 +64,9 @@ export interface RaceRoleConfigListProps {
   values: Partial<Record<RemoteRaceRole, RaceRoleValue>>;
   engines: readonly EngineInfo[];
   catalog: RemoteEngineSettingsCatalog;
-  /** true = 设置默认面（允许空串「跟随默认」）；false = 发令 / 赛中调参面（物化具体值）。 */
+  /** 全局 `settings.engineDefaults`（用于直接回显引擎设置中配置的默认模型与思考深度）。 */
+  engineDefaults?: RaceEngineDefaultsMap;
+  /** true = 设置默认面（保留联动语义，显示引擎/目录默认值）；false = 发令 / 赛中调参面（物化具体值）。 */
   allowEmptyDefault?: boolean;
   /** 是否渲染 DSH 会话模式附翼（设置页 / 发令页 / 赛中调整都传 true）。 */
   showAgentPreset?: boolean;
@@ -94,6 +97,7 @@ export function RaceRoleConfigList({
   values,
   engines,
   catalog,
+  engineDefaults,
   allowEmptyDefault = false,
   showAgentPreset = false,
   builderPresetEditable = true,
@@ -130,12 +134,10 @@ export function RaceRoleConfigList({
       value: valueOf(role),
       engines,
       catalog,
+      engineDefaults,
       locale,
-      allowEmptyDefault,
       showAgentPreset,
       builderPresetEditable,
-      followModelLabel: t('raceFollowEngineDefault'),
-      followEffortLabel: t('raceEffortDefaultMax'),
     });
 
   // 锁存最后一次打开的 picker 上下文，保证 Sheet 240ms 离场动画期间标题与列表不闪空。
@@ -159,6 +161,7 @@ export function RaceRoleConfigList({
       allowEmptyDefault,
       showAgentPreset,
       prevPreset: activeValue.agentPreset,
+      engineDefaults,
     });
     // 执行者会话已建（锁定档）时，换引擎不得顺手改写已固化的模式 ——
     // 否则 dsh→codex→dsh 的往返会把草稿里的 minimal 静默重置成 standard。
@@ -168,17 +171,25 @@ export function RaceRoleConfigList({
 
   const handleModelPick = (nextModelId: string): void => {
     if (!activeRole || !activeValue) return;
-    if (nextModelId === (activeValue.modelId ?? '')) return;
+    if (nextModelId === (activeState?.effectiveModelId ?? '')) return;
     onChangeRole(
       activeRole,
-      buildRoleModelSwitchPatch(activeValue.engine, nextModelId, catalog, { allowEmptyDefault }),
+      buildRoleModelSwitchPatch(activeValue.engine, nextModelId, catalog, {
+        allowEmptyDefault,
+        engineDefaults,
+        prevEffort: activeValue.effort,
+      }),
     );
   };
 
   const handleEffortPick = (nextEffort: string): void => {
     if (!activeRole || !activeValue) return;
-    if (nextEffort === (activeValue.effort ?? '')) return;
-    onChangeRole(activeRole, { effort: nextEffort });
+    if (nextEffort === (activeState?.effectiveEffort ?? '')) return;
+    const storedEffort =
+      allowEmptyDefault && activeState?.defaultEffort && nextEffort === activeState.defaultEffort
+        ? ''
+        : nextEffort;
+    onChangeRole(activeRole, { effort: storedEffort });
   };
 
   // 三面（设置默认 / 发令 / 赛中调整）共用同一套外观：一体化内嵌分组卡（契约 53）。
@@ -195,16 +206,9 @@ export function RaceRoleConfigList({
           const state = stateOf(role);
           const roleName = t(RACE_ROLE_LABEL_KEYS[role]);
           const meta = roleMeta?.[role];
-          const modelDisplay =
-            state.modelShortText || (allowEmptyDefault ? t('raceFollowEngineDefault') : t('raceFireModelEmpty'));
-          const modelMuted = !state.modelShortText && !allowEmptyDefault;
-          const effortDisplay = state.effortText
-            ? state.effortText
-            : allowEmptyDefault
-              ? t('raceEffortDefaultMax')
-              : state.efforts.length > 0
-                ? t('raceFireEffortDefault')
-                : '—';
+          const modelDisplay = state.modelShortText || t('raceFireModelEmpty');
+          const modelMuted = !state.modelShortText;
+          const effortDisplay = state.effortText || '—';
           const rowProps = { [rowDataAttr]: role };
 
           return (
@@ -362,7 +366,7 @@ export function RaceRoleConfigList({
         open={picker?.field === 'model'}
         onClose={() => setPicker(null)}
         title={activeRoleLabel ? `${activeRoleLabel} · ${t('model')}` : t('model')}
-        value={activeValue?.modelId ?? ''}
+        value={activeState?.effectiveModelId ?? ''}
         options={activeState?.models ?? []}
         emptyText={t('raceFireModelEmpty')}
         listStyle="model"
@@ -374,7 +378,7 @@ export function RaceRoleConfigList({
         open={picker?.field === 'effort'}
         onClose={() => setPicker(null)}
         title={activeRoleLabel ? `${activeRoleLabel} · ${t('thinking')}` : t('thinking')}
-        value={activeValue?.effort ?? ''}
+        value={activeState?.effectiveEffort ?? ''}
         options={activeState?.efforts ?? []}
         searchable={false}
         emptyText={t('raceFireEffortUnsupported')}

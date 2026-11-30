@@ -7,7 +7,7 @@
  * the main process, save errors surface inline.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarClock, CalendarOff, Check, File, FolderOpen, ListChecks, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
 
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
@@ -31,8 +31,10 @@ import { CronBoundTargetsTree } from './cron/CronSessionTreeRows';
 import { RunDetailModal } from './cron/RunDetailModal';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
 import { modelDisplayLabel } from '@shared/engineModelCatalog';
+import { clampEffortToSupported, type EngineTargetSelectionLike } from '@shared/engineTargetDefaults';
 import { useAttachmentDraftPipeline } from '../hooks/useAttachmentDraftPipeline';
-import { useEngineRoleSelection, usePiCatalogLazyLoad } from '../hooks/useEngineRoleSelection';
+import { usePiCatalogLazyLoad } from '../hooks/useEngineRoleSelection';
+import { useEngineTargetResolver } from '../hooks/useEngineTargetResolver';
 import { withCurrent } from '@shared/modelCatalog';
 import { dshPresetLabel } from '@shared/dshPresets';
 import { useCronEditorController } from '@shared-ui/hooks/useCronEditorController';
@@ -348,9 +350,13 @@ function TaskRow({
   const archivedBound = targets.length > 0 && targets.every((id) => sessions.find((m) => m.id === id)?.archived);
   const modelLabel = useChatStore((s) =>
     task.modelId
-      ? modelDisplayLabel(task.engine, task.modelId, {
+      ? modelDisplayLabel(task.switchEngine ?? task.engine, task.modelId, {
           codexCatalog: s.codexCatalog,
           ompCatalog: s.ompCatalog,
+          opencodeCatalog: s.opencodeCatalog,
+          dshCatalog: s.dshCatalog,
+          piModels: s.piModels,
+          antigravityModels: s.antigravityModels,
           kimiModels: s.kimiModels,
           // 已绑定单会话的任务：借用该会话的 KAP 目录投影（未绑定/已失绑则
           // 缺席，回落 config 别名表，同 MessageItem 的降级链）。
@@ -560,14 +566,21 @@ function TaskForm({
   const availability = useChatStore((s) => s.engineAvailability);
   const sessions = useChatStore((s) => s.sessions);
   const dshDefaultPreset = useChatStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset);
-  const engineDefaults = useChatStore((s) => s.settings?.engineDefaults);
   const engines = useEngineOrder();
-  // 赛马配置同款目录数据源：引擎→模型→思考档位（懒加载 opencode/omp 目录）。
-  const role = useEngineRoleSelection({ enabled: true, engines: [] });
+  // 统一桌面端目录与默认/覆盖解析门面（与赛马、XAgent 共用）。
+  const { catalogs, engineDefaults, resolveTarget } = useEngineTargetResolver(true);
   const kimiModels = useChatStore((s) => s.kimiModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   // dsh 模式清单（与赛马面板同源；目录未到为空数组 = 不渲染模式行）。
-  const dshPresets = role.dshCatalog?.presets ?? [];
+  const dshPresets = useMemo(() => catalogs.dshCatalog?.presets ?? [], [catalogs.dshCatalog]);
+  const resolveCronDefaults = useCallback(
+    (engine: EngineId | (string & {}), target?: EngineTargetSelectionLike) =>
+      resolveTarget(engine as EngineId, target, {
+        dshPresets: engineSupportsAgentPreset(engine) ? dshPresets : undefined,
+        unknownEffortPolicy: 'clear-when-no-efforts',
+      }),
+    [resolveTarget, dshPresets],
+  );
 
   // 执行目标：无头运行（每次新建无头会话）/ 绑定对话（单目标=会话内任务，
   // 多目标=批量任务）。并发窗口、引擎模式、调度类型、dsh 模式与载荷剥离由共享控制器管理。
@@ -607,6 +620,7 @@ function TaskForm({
     dshPresets,
     dshDefaultPreset,
     engineDefaults,
+    resolveEngineDefaults: resolveCronDefaults,
     workspaces,
     archivedLookup: (id) => !!sessions.find((m) => m.id === id)?.archived,
     cronParallelConcurrency: cronConc,
@@ -638,22 +652,42 @@ function TaskForm({
   // 目标引擎：无头模式为 task.engine，绑定模式切换引擎时为 task.switchEngine。
   const piWatch = useMemo(() => (targetEngine ? [targetEngine] : []), [targetEngine]);
   const { piModels } = usePiCatalogLazyLoad(true, piWatch);
+  const settings = useChatStore((s) => s.settings);
 
-  // 模型选项（首项「跟随默认」空值哨兵；持久化但已从目录消失的 modelId 由共享
-  // `withCurrent` 补一条可读幽灵行 —— 展示名走 `modelDisplayLabel`，不再裸 slug）。
+  // 直接从「引擎设置默认值 → 目录默认 → 显式覆盖」解析有效模型与思考深度，不再显示「引擎默认 / 跟随默认」。
+  const rawModelOptions = useMemo(
+    () => (targetEngine ? catalogs.modelOptions(targetEngine) : []),
+    [targetEngine, catalogs],
+  );
+  const resolved = useMemo(
+    () =>
+      targetEngine
+        ? resolveCronDefaults(targetEngine, {
+            modelId: task.modelId,
+            effort: task.effort,
+            agentPreset: task.agentPreset,
+          })
+        : null,
+    [targetEngine, task.modelId, task.effort, task.agentPreset, resolveCronDefaults],
+  );
+
+  const effectiveModelId = resolved?.effectiveModelId ?? '';
+  const effortOptions = resolved?.efforts ?? [];
+  const effectiveEffort = resolved?.effectiveEffort;
+
+  // 模型选项（持久化但已从目录消失的 modelId 由共享 `withCurrent` 补一条可读幽灵行）。
   const modelItems = useMemo(() => {
-    const follow = { value: '', label: t('cronModelDefault') };
-    if (!targetEngine) return [follow];
+    if (!targetEngine) return [];
     return withCurrent(
-      [follow, ...role.modelOptions(targetEngine)],
-      task.modelId,
+      [...rawModelOptions],
+      effectiveModelId,
       (value) => ({
         value,
         label: modelDisplayLabel(targetEngine, value, {
-          codexCatalog: role.snap?.codex.catalogModels ?? [],
-          ompCatalog: role.ompCatalog,
-          opencodeCatalog: role.ocCatalog,
-          dshCatalog: role.dshCatalog,
+          codexCatalog: catalogs.snap?.codex.catalogModels ?? [],
+          ompCatalog: catalogs.ompCatalog,
+          opencodeCatalog: catalogs.ocCatalog,
+          dshCatalog: catalogs.dshCatalog,
           piModels,
           kimiModels,
           claudeLabels,
@@ -661,31 +695,79 @@ function TaskForm({
         }),
       }),
     );
-  }, [role, targetEngine, task.modelId, piModels, kimiModels, claudeLabels, lang, t]);
-
-  // 当前生效模型（未显选 = 该引擎默认模型），据此解析思考档。
-  const activeModel = task.modelId || (targetEngine ? role.defaultModel(targetEngine) : '');
-  const effortOptions = useMemo(
-    () => (targetEngine ? role.effortOptions(targetEngine, activeModel) : []),
-    // role 的闭包在 snap/目录变化后引用会更新 — 以其数据源为依赖（含 Pi 探针目录）。
-    [role.snap, role.ocCatalog, role.ompCatalog, piModels, targetEngine, activeModel],
-  );
+  }, [targetEngine, rawModelOptions, effectiveModelId, catalogs.snap, catalogs.ompCatalog, catalogs.ocCatalog, catalogs.dshCatalog, piModels, kimiModels, claudeLabels, lang]);
 
   const pickModel = (id: string): void => {
-    // 换模型后若已选的思考档不在新模型支持列表，重置为跟随默认。
+    // 换模型后若已选的思考档不在新模型支持列表，清空以回落引擎/模型默认。
     if (!targetEngine) return;
-    applyModelSelection(id, role.effortOptions(targetEngine, id || role.defaultModel(targetEngine)));
+    applyModelSelection(id, catalogs.effortOptions(targetEngine, id));
   };
 
-  // 思考深度滑块：最左一档 = 跟随默认（effort=undefined），其余映射到档位列表。
+  // 思考深度滑块：直接映射到档位列表（无「跟随默认」哨兵）；若存在保留的幽灵档位则并入滑块，确保视觉与提交一致。
+  const displayEffortOptions = useMemo(() => {
+    if (effortOptions.length === 0) return [];
+    if (effectiveEffort && !effortOptions.includes(effectiveEffort)) {
+      return [...effortOptions, effectiveEffort];
+    }
+    return effortOptions;
+  }, [effortOptions, effectiveEffort]);
+
   const effortIdx = useMemo(() => {
-    if (!task.effort) return 0;
-    const i = effortOptions.indexOf(task.effort);
-    return i >= 0 ? i + 1 : effortOptions.length;
-  }, [task.effort, effortOptions]);
+    if (displayEffortOptions.length === 0) return 0;
+    const exact = effectiveEffort ? displayEffortOptions.indexOf(effectiveEffort) : -1;
+    if (exact >= 0) return exact;
+    const matched = effectiveEffort
+      ? displayEffortOptions.indexOf(clampEffortToSupported(effectiveEffort, displayEffortOptions) ?? effectiveEffort)
+      : -1;
+    if (matched >= 0) return matched;
+    const defIdx = resolved?.defaultEffort ? displayEffortOptions.indexOf(resolved.defaultEffort) : -1;
+    return defIdx >= 0 ? defIdx : displayEffortOptions.length - 1;
+  }, [effectiveEffort, displayEffortOptions, resolved?.defaultEffort]);
+
+  const effectiveModelLabel = modelItems.find((m) => m.value === effectiveModelId)?.label ?? effectiveModelId;
+
+  const renderModelAndEffortFields = (extraClass = ''): JSX.Element => (
+    <div className={`flex flex-wrap items-center gap-x-5 gap-y-2 ${extraClass}`}>
+      <label className="flex min-w-64 flex-1 items-center gap-2 text-[12px] text-ink-faint">
+        <span className="shrink-0">{t('cronFieldModel')}</span>
+        <Select
+          value={effectiveModelId}
+          onChange={(v) => pickModel(v)}
+          items={modelItems.length > 0 ? modelItems : [{ value: '', label: '—', disabled: true }]}
+          disabled={modelItems.length === 0}
+          searchPlaceholder={t('ocSearchModel')}
+          emptyText={t('ocNoMatch')}
+          className="w-full min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui text-ink outline-none focus:border-accent"
+        />
+      </label>
+      <div className="flex min-w-64 flex-1 items-center gap-3">
+        <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFieldEffort')}</span>
+        {displayEffortOptions.length ? (
+          <div className="min-w-0 flex-1">
+            <EffortSlider
+              index={effortIdx}
+              count={displayEffortOptions.length}
+              value={effectiveEffort}
+              onSelect={(i) => onChange({ ...task, effort: displayEffortOptions[i] })}
+            />
+            {displayEffortOptions.length > 1 && (
+              <div className="mt-0.5 flex justify-between text-[10px] leading-none text-ink-faint">
+                {displayEffortOptions.map((ef) => (
+                  <span key={ef}>{effortLabel(ef)}</span>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : effectiveEffort ? (
+          <span className="py-1 text-[11.5px] text-ink-soft">{effortLabel(effectiveEffort)}</span>
+        ) : (
+          <span className="py-1 text-[11.5px] text-ink-faint">{t('cronEffortUnsupported')}</span>
+        )}
+      </div>
+    </div>
+  );
 
   const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
-  const settings = useChatStore((s) => s.settings);
 
   const pickFolder = async (): Promise<void> => {
     const mode = settings?.folderPickerMode ?? 'builtin';
@@ -805,41 +887,7 @@ function TaskForm({
                     {t('cronHandoverAutoHint')}
                   </div>
                 )}
-                {task.switchEngine && (
-                  <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1">
-                    <label className="flex min-w-64 flex-1 items-center gap-2 text-[12px] text-ink-faint">
-                      <span className="shrink-0">{t('cronFieldModel')}</span>
-                      <Select
-                        value={task.modelId ?? ''}
-                        onChange={(v) => pickModel(v)}
-                        items={modelItems}
-                        searchPlaceholder={t('ocSearchModel')}
-                        emptyText={t('ocNoMatch')}
-                        className="w-full min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui text-ink outline-none focus:border-accent"
-                      />
-                    </label>
-                    <div className="flex min-w-64 flex-1 items-center gap-3">
-                      <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFieldEffort')}</span>
-                      {effortOptions.length ? (
-                        <div className="min-w-0 flex-1">
-                          <EffortSlider
-                            index={effortIdx}
-                            count={effortOptions.length + 1}
-                            onSelect={(i) => onChange({ ...task, effort: i === 0 ? undefined : effortOptions[i - 1] })}
-                          />
-                          <div className="mt-0.5 flex justify-between text-[10px] leading-none text-ink-faint">
-                            <span>{t('cronEffortDefault')}</span>
-                            {effortOptions.map((ef) => (
-                              <span key={ef}>{effortLabel(ef)}</span>
-                            ))}
-                          </div>
-                        </div>
-                      ) : (
-                        <span className="py-1 text-[11.5px] text-ink-faint">{t('cronEffortUnsupported')}</span>
-                      )}
-                    </div>
-                  </div>
-                )}
+                {task.switchEngine && renderModelAndEffortFields('pt-1')}
               </>
             )}
 
@@ -931,39 +979,7 @@ function TaskForm({
       </Field>
 
       {/* 模型 → 思考深度（一行排开：滑块与模型选择器纵向居中） */}
-      <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-        <label className="flex min-w-64 flex-1 items-center gap-2 text-[12px] text-ink-faint">
-          <span className="shrink-0">{t('cronFieldModel')}</span>
-          <Select
-            value={task.modelId ?? ''}
-            onChange={(v) => pickModel(v)}
-            items={modelItems}
-            searchPlaceholder={t('ocSearchModel')}
-            emptyText={t('ocNoMatch')}
-            className="w-full min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui text-ink outline-none focus:border-accent"
-          />
-        </label>
-        <div className="flex min-w-64 flex-1 items-center gap-3">
-          <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFieldEffort')}</span>
-          {effortOptions.length ? (
-            <div className="min-w-0 flex-1">
-              <EffortSlider
-                index={effortIdx}
-                count={effortOptions.length + 1}
-                onSelect={(i) => onChange({ ...task, effort: i === 0 ? undefined : effortOptions[i - 1] })}
-              />
-              <div className="mt-0.5 flex justify-between text-[10px] leading-none text-ink-faint">
-                <span>{t('cronEffortDefault')}</span>
-                {effortOptions.map((ef) => (
-                  <span key={ef}>{effortLabel(ef)}</span>
-                ))}
-              </div>
-            </div>
-          ) : (
-            <span className="py-1 text-[11.5px] text-ink-faint">{t('cronEffortUnsupported')}</span>
-          )}
-        </div>
-      </div>
+      {renderModelAndEffortFields()}
         </>
       )}
 
@@ -1147,12 +1163,16 @@ function TaskForm({
             <>
               <EngineIcon engine={task.engine} size={12} className="self-center" />
               {ENGINE_LABELS[task.engine]}
-              <span>·</span>
-              {task.modelId ? task.modelId : t('cronModelDefault')}
-              {task.effort ? (
+              {effectiveModelLabel ? (
                 <>
                   <span>·</span>
-                  {effortLabel(task.effort)}
+                  {effectiveModelLabel}
+                </>
+              ) : null}
+              {effectiveEffort ? (
+                <>
+                  <span>·</span>
+                  {effortLabel(effectiveEffort)}
                 </>
               ) : null}
             </>

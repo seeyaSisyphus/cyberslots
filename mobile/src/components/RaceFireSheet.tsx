@@ -310,11 +310,11 @@ export default function RaceFireSheet({
     setDefaultsApplied(true);
   }, [open, raceDefaults, defaultsApplied]);
 
-  // 目录到达后把空模型/思考深度物化为实际值（不再显示「引擎默认」）。
+  // 目录或引擎默认配置到达后把空模型/思考深度物化为具体快照。
   useEffect(() => {
-    if (!open || Object.keys(catalog).length === 0) return;
-    setRoles((prev) => materializeRoleCatalogDefaults(prev, catalog));
-  }, [open, catalog]);
+    if (!open) return;
+    setRoles((prev) => materializeRoleCatalogDefaults(prev, catalog, settings?.engineDefaults));
+  }, [open, catalog, settings?.engineDefaults]);
 
   // 系统返回：自包含 LIFO 栈帧（契约 59；子弹层 SelectSheet / EnginePickerSheet 自带独立栈帧）。
   useBackIntercept(open, onClose, { modal: 'race-fire-sheet' });
@@ -674,6 +674,7 @@ export default function RaceFireSheet({
               values={roles}
               engines={engines}
               catalog={catalog}
+              engineDefaults={settings?.engineDefaults}
               allowEmptyDefault={false}
               showAgentPreset
               active={open}
@@ -727,6 +728,7 @@ export default function RaceFireSheet({
                   values={roles}
                   engines={engines}
                   catalog={catalog}
+                  engineDefaults={settings?.engineDefaults}
                   allowEmptyDefault={false}
                   showAgentPreset
                   active={open}

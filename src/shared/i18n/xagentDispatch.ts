@@ -1,6 +1,5 @@
 export const xagentDispatchZh = {
   xagentTitle: '跨引擎子代理',
-  xagentFollowDefault: '跟随引擎默认',
   xagentModelEffortDefault: '模型与思考深度 · 默认',
   xagentClear: '清除',
   xagentApply: '应用',
@@ -17,7 +16,6 @@ export type XAgentDispatchI18nKey = keyof typeof xagentDispatchZh;
 
 export const xagentDispatchEn: Record<XAgentDispatchI18nKey, string> = {
   xagentTitle: 'Cross-engine subagents',
-  xagentFollowDefault: 'Follow engine default',
   xagentModelEffortDefault: 'Model & effort · Default',
   xagentClear: 'Clear',
   xagentApply: 'Apply',

@@ -119,17 +119,20 @@ describe('ScheduledView · Pi 冷目录到达', () => {
     });
     const menu = document.body.querySelector<HTMLElement>('[role="listbox"]');
     expect(menu).toBeTruthy();
-    // 组头只对非空 group 渲染；哨兵行（跟随默认）不分组。
+    // 组头只对非空 group 渲染；无「跟随默认」哨兵行。
     expect(
       [...menu!.querySelectorAll('[data-model-group-header]')].map((g) => g.getAttribute('data-model-group-header')),
     ).toEqual(['anthropic']);
     expect(
       [...menu!.querySelectorAll('[data-model-option]')].map((o) => o.getAttribute('data-value')),
-    ).toEqual(['', PI_MODEL.slug]);
+    ).toEqual([PI_MODEL.slug]);
   });
 
-  it('★ piModels 到达后 effort 值域立即刷新（不一直停在「不支持思考档」）', async () => {
-    expect(document.body.textContent).toContain(zh.cronEffortUnsupported);
+  it('★ piModels 到达后 effort 值域立即刷新（冷目录期先保留已存档，不误报「不支持思考档」）', async () => {
+    // 目录未就绪时保留已存的 Low，不误报不支持思考档，且尚无滑块可选档位
+    expect(document.body.textContent).toContain('Low');
+    expect(document.body.textContent).not.toContain('High');
+    expect(document.body.textContent).not.toContain(zh.cronEffortUnsupported);
 
     await act(async () => {
       useChatStore.setState({ piModels: [PI_MODEL] as never });
@@ -140,5 +143,39 @@ describe('ScheduledView · Pi 冷目录到达', () => {
     expect(text).not.toContain(zh.cronEffortUnsupported);
     expect(text).toContain('High');
     expect(text).toContain('Max');
+  });
+
+  it('★ 未显式指定 modelId/effort 的定时任务直接加载 settings.engineDefaults，且不显示「引擎默认 / 跟随默认」', async () => {
+    await act(async () => {
+      useChatStore.setState({
+        piModels: [PI_MODEL] as never,
+        settings: {
+          language: 'zh',
+          engineOrder: ['pi'],
+          engineDefaults: { pi: { modelId: PI_MODEL.slug, effort: 'high' } },
+          workspaces: [],
+          cronParallelConcurrency: 5,
+        } as never,
+      });
+      root.render(<ScheduledView />);
+    });
+    await flush();
+
+    // 通过编辑未设 modelId/effort 的新/空白任务触发回显
+    act(() => root.unmount());
+    useChatStore.setState({
+      cronEditTask: { ...TASK, modelId: undefined, effort: undefined },
+    });
+    root = createRoot(container);
+    await act(async () => {
+      root.render(<ScheduledView />);
+    });
+    await flush();
+
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('Faux Chat');
+    expect(text).toContain('High');
+    expect(text).not.toContain('引擎默认');
+    expect(text).not.toContain('跟随默认');
   });
 });

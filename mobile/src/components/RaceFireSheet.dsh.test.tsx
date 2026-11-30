@@ -131,8 +131,8 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     expect(text).toContain('执行者');
     expect(text).toContain('DSH');
     expect(text).toContain('DeepSeek R1');
-    // 主行依然保留思考深度 max，且不被模式冲掉
-    expect(text).toContain('max');
+    // 主行依然保留思考深度 Max，且不被模式冲掉
+    expect(text).toContain('Max');
     // 附属行展示模式和标准模式
     expect(text).toContain('模式');
     expect(text).toContain('标准模式');
@@ -142,7 +142,7 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     // 1. 点击思考深度按钮，验证能弹出思考深度并切换
     const builderCard = getBuilderCard();
     const mainButtons = Array.from(builderCard.querySelectorAll('button'));
-    const maxBtn = mainButtons.find((b) => b.textContent?.trim() === 'max');
+    const maxBtn = mainButtons.find((b) => b.textContent?.trim() === 'Max');
     expect(maxBtn).toBeDefined();
     click(maxBtn!);
 
@@ -152,10 +152,10 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
 
     // 弹出了思考深度选项（排除 host 内部的按钮）
     const effortOptions = Array.from(document.body.querySelectorAll('button')).filter((b) =>
-      !host.contains(b) && (b.textContent?.trim() === 'high' || b.textContent?.trim() === 'low'),
+      !host.contains(b) && (b.textContent?.trim() === 'High' || b.textContent?.trim() === 'Low'),
     );
     expect(effortOptions.length).toBeGreaterThan(0);
-    const highOption = effortOptions.find((b) => b.textContent?.trim() === 'high');
+    const highOption = effortOptions.find((b) => b.textContent?.trim() === 'High');
     expect(highOption).toBeDefined();
     click(highOption!);
 
@@ -163,8 +163,8 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
       await new Promise((r) => setTimeout(r, 20));
     });
 
-    // 主行思考深度更新为 high
-    expect(host.textContent).toContain('high');
+    // 主行思考深度更新为 High
+    expect(host.textContent).toContain('High');
 
     // 2. 验证内联 Segmented 分段滑动胶囊：无需二级弹层，直接在卡内点击「极简模式」切换
     const minimalBtn = Array.from(getBuilderCard().querySelectorAll('button')).find(

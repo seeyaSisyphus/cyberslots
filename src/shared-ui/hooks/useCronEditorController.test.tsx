@@ -5,11 +5,13 @@ import { act, useEffect, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { resolveEngineTargetDefaults } from '@shared/engineTargetDefaults';
 import {
   clampCronConcurrency,
   deriveCronTargetMode,
   resolveDshPresetForEngine,
   useCronEditorController,
+  type CronDefaultsResolver,
   type CronTaskLike,
 } from './useCronEditorController';
 
@@ -23,6 +25,7 @@ function Harness({
   ],
   dshDefaultPreset = 'deep',
   engineDefaults,
+  resolveEngineDefaults,
   workspaces = [{ id: 'w1' }],
   archivedLookup = (id: string) => id === 'arch1',
   cronParallelConcurrency = 5,
@@ -33,6 +36,7 @@ function Harness({
   dshPresets?: readonly { id: string; isDefault?: boolean }[];
   dshDefaultPreset?: string;
   engineDefaults?: Readonly<Partial<Record<string, { modelId?: string; effort?: string }>>>;
+  resolveEngineDefaults?: CronDefaultsResolver;
   workspaces?: readonly { id: string }[];
   archivedLookup?: (id: string) => boolean;
   cronParallelConcurrency?: number;
@@ -46,6 +50,7 @@ function Harness({
     dshPresets,
     dshDefaultPreset,
     engineDefaults,
+    resolveEngineDefaults,
     workspaces,
     archivedLookup,
     cronParallelConcurrency,
@@ -236,8 +241,150 @@ describe('useCronEditorController', () => {
     expect(api.buildSubmitPayload().effort).toBe('medium');
 
     await act(async () => { api.switchBoundEngine('kimi'); });
-    expect(getTask().modelId).toBe('');
+    expect(getTask().modelId).toBeUndefined();
     expect(getTask().effort).toBeUndefined();
+  });
+
+  it('materializes concrete snapshots via resolveEngineDefaults for headless/switch and preserves undefined on follow', async () => {
+    const engineDefs: Record<string, { modelId?: string; effort?: string }> = {
+      codex: { modelId: 'gpt-cfg', effort: 'medium' },
+    };
+    const resolver: CronDefaultsResolver = (engine, target) =>
+      resolveEngineTargetDefaults({
+        target,
+        engineDefaults: engineDefs[engine],
+        catalogDefaultModelId: engine === 'kimi' ? 'kimi-k2' : 'gpt-cat',
+        effortsForModel: (id) => {
+          if (id === 'm-narrow') return ['low', 'medium'];
+          if (id === 'm-no-effort') return [];
+          if (id === 'm-auto') return ['off', 'auto'];
+          return ['low', 'medium', 'high'];
+        },
+        catalogDefaultEffortForModel: (id) => {
+          if (id === 'm-narrow') return 'low';
+          if (id === 'm-no-effort') return undefined;
+          return 'high';
+        },
+        catalogKnown: true,
+        unknownEffortPolicy: 'clear-when-no-efforts',
+      });
+
+    let api!: Api;
+    let getTask!: () => CronTaskLike;
+    await act(async () => {
+      root.render(
+        <Harness
+          key="snapshot-materialization"
+          initialTask={{
+            id: 'snap1',
+            name: 'Snap',
+            prompt: 'go',
+            cron: '0 9 * * *',
+            crons: ['0 9 * * *'],
+            engine: 'codex',
+          }}
+          engineDefaults={engineDefs}
+          resolveEngineDefaults={resolver}
+          onReady={(a, gt) => {
+            api = a;
+            getTask = gt;
+          }}
+        />,
+      );
+    });
+
+    // Submitting untouched headless task materializes resolved engineDefaults
+    const initialHeadless = api.buildSubmitPayload();
+    expect(initialHeadless.modelId).toBe('gpt-cfg');
+    expect(initialHeadless.effort).toBe('medium');
+
+    // Switching to engine without configured engineDefaults materializes catalog default
+    await act(async () => { api.switchHeadlessEngine('kimi'); });
+    expect(getTask().modelId).toBe('kimi-k2');
+    expect(getTask().effort).toBe('high');
+
+    // Switching to narrower model not supporting previous 'high' falls back to new model default ('low');
+    // switching to known non-reasoning model ('m-no-effort') clears stale effort
+    await act(async () => { api.applyModelSelection('m-narrow', ['low', 'medium']); });
+    expect(getTask().effort).toBe('low');
+    await act(async () => { api.applyModelSelection('m-no-effort', []); });
+    expect(getTask().effort).toBeUndefined();
+    await act(async () => { api.applyModelSelection('gpt-cat', ['low', 'medium', 'high']); });
+    expect(getTask().effort).toBe('high');
+
+    // Bound-follow strips modelId/effort/agentPreset to inherit target session settings
+    await act(async () => {
+      api.setBindMode('bound');
+      api.setTargets(['s1']);
+      api.setEngineMode('follow');
+    });
+    const followPayload = api.buildSubmitPayload();
+    expect(followPayload.modelId).toBeUndefined();
+    expect(followPayload.effort).toBeUndefined();
+    expect(followPayload.switchEngine).toBeUndefined();
+
+    // Bound-switch materializes concrete target engine snapshot
+    await act(async () => {
+      api.setEngineMode('switch');
+      api.switchBoundEngine('codex');
+    });
+    const switchPayload = api.buildSubmitPayload();
+    expect(switchPayload.modelId).toBe('gpt-cfg');
+    expect(switchPayload.effort).toBe('medium');
+
+    // Re-entering follow -> switch re-materializes switchEngine without needing re-pick
+    await act(async () => { api.setEngineMode('follow'); });
+    await act(async () => { api.setEngineMode('switch'); });
+    expect(getTask().switchEngine).toBe('codex');
+    expect(getTask().modelId).toBe('gpt-cfg');
+    expect(getTask().effort).toBe('medium');
+
+    // Cross-mode roundtrip: switchEngine=kimi -> follow -> headless(codex) -> bound(switch)
+    // clears old switchEngine so codex model can never pair with kimi switchEngine
+    let roundtripApi!: Api;
+    let roundtripTask!: () => CronTaskLike;
+    await act(async () => {
+      root.render(
+        <Harness
+          key="cross-mode-roundtrip"
+          initialTask={{
+            id: 'rt1',
+            name: 'Roundtrip',
+            prompt: 'go',
+            cron: '0 9 * * *',
+            crons: ['0 9 * * *'],
+            sessionIds: ['s1'],
+            engine: 'codex',
+            switchEngine: 'kimi',
+            modelId: 'kimi-k2',
+            effort: 'high',
+          }}
+          engineDefaults={engineDefs}
+          resolveEngineDefaults={resolver}
+          onReady={(a, gt) => {
+            roundtripApi = a;
+            roundtripTask = gt;
+          }}
+        />,
+      );
+    });
+    await act(async () => { roundtripApi.setEngineMode('follow'); });
+    await act(async () => { roundtripApi.setBindMode('headless'); });
+    expect(roundtripTask().switchEngine).toBeUndefined();
+    expect(roundtripTask().modelId).toBe('gpt-cfg');
+    expect(roundtripTask().effort).toBe('medium');
+    await act(async () => { roundtripApi.switchHeadlessEngine('codex'); });
+    await act(async () => { roundtripApi.setBindMode('bound'); });
+    await act(async () => { roundtripApi.setEngineMode('switch'); });
+    expect(roundtripTask().switchEngine).toBeUndefined();
+    expect(roundtripApi.switchInvalid).toBe(true);
+    // Re-selecting kimi after roundtrip re-materializes kimi snapshot without stale codex model/effort
+    await act(async () => { roundtripApi.switchBoundEngine('kimi'); });
+    expect(roundtripApi.switchInvalid).toBe(false);
+    const rtPayload = roundtripApi.buildSubmitPayload();
+    expect(rtPayload.switchEngine).toBe('kimi');
+    expect(rtPayload.modelId).toBe('kimi-k2');
+    expect(rtPayload.effort).toBe('high');
   });
 
   it('initializes from bound/once/manual tasks and clears incompatible effort', async () => {

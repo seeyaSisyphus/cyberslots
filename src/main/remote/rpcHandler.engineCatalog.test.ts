@@ -44,7 +44,17 @@ import { RpcHandler, invalidateEngineSettingsCatalog, type RpcCtx } from './rpcH
 const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
 
 /** opencode 目录桩（默认空）：管理面用例按需改写。 */
-let ocModels: Array<{ slug: string; providerID: string; providerName: string; modelID: string; displayName?: string; contextWindow?: number }> = [];
+let ocModels: Array<{
+  slug: string;
+  providerID: string;
+  providerName: string;
+  modelID: string;
+  displayName?: string;
+  contextWindow?: number;
+  efforts?: string[];
+  defaultEffort?: string;
+}> = [];
+let ocDefaults: Record<string, string> = {};
 
 /** omp 目录桩（默认空）：omp 与 omp 共用的那一段，用例按需改写。 */
 let ompModels: Array<{ slug: string; provider: string; providerName?: string; modelID: string; displayName?: string; contextWindow?: number }> = [];
@@ -53,6 +63,7 @@ let ompModels: Array<{ slug: string; provider: string; providerName?: string; mo
  *  这正是「目录桩改了却看不到变化」的假红来源。 */
 beforeEach(() => {
   ocModels = [];
+  ocDefaults = {};
   ompModels = [];
   invalidateEngineSettingsCatalog();
 });
@@ -63,7 +74,7 @@ function makeRpc(extra: Partial<AppSettings> = {}): RpcHandler {
   return new RpcHandler({
     settings: { get: () => ({ language: 'zh', remote: { enabled: false }, ...extra }) as unknown as AppSettings } as never,
     sessions: { list: () => [] } as never,
-    opencodeHost: { getCatalog: async () => ({ models: ocModels, defaults: {} }) } as never,
+    opencodeHost: { getCatalog: async () => ({ models: ocModels, defaults: ocDefaults }) } as never,
     notifications: {} as never,
     cron: {} as never,
     registry: {} as never,
@@ -84,6 +95,24 @@ describe('engine.settingsCatalog — claude 别名映射投影', () => {
     // label 由 `claudeModelLabel` 正名（网关映射 → 实际模型名），value 仍是别名槽位
     // （CLI `--model` 的下发真值）。契约 171：已配置别名统一展示为「自定义名（别名短名）」。
     expect(catalog.claude?.models.find((m) => m.value === 'opus')?.label).toBe('k3-256k（Opus）');
+  });
+
+  it('投影各引擎 defaultModelId、defaultEffort 与模型级 defaultEffort', async () => {
+    ocModels = [
+      { slug: 'prov/x', providerID: 'prov', providerName: 'Prov', modelID: 'x', displayName: 'Model X', efforts: ['low', 'high'], defaultEffort: 'low' },
+      { slug: 'prov/y', providerID: 'prov', providerName: 'Prov', modelID: 'y', displayName: 'Model Y', efforts: ['medium', 'high'], defaultEffort: 'high' },
+    ];
+    ocDefaults = { prov: 'y' };
+    const catalog = (await makeRpc().handle('engine.settingsCatalog', {}, ctx)) as RemoteEngineSettingsCatalog;
+
+    expect(catalog.claude?.defaultModelId).toBe('default');
+    expect(catalog.claude?.defaultEffort).toBe('max');
+    expect(catalog.claude?.models.find((m) => m.value === 'opus')?.defaultEffort).toBe('max');
+
+    expect(catalog.opencode?.defaultModelId).toBe('prov/y');
+    expect(catalog.opencode?.defaultEffort).toBe('high');
+    expect(catalog.opencode?.models.find((m) => m.value === 'prov/x')?.defaultEffort).toBe('low');
+    expect(catalog.opencode?.models.find((m) => m.value === 'prov/y')?.defaultEffort).toBe('high');
   });
 });
 

@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { isCallerEngineSupportedForXAgent, resolveXAgentTarget, type XAgentEngineSnapshot } from './xagentResolve';
+import {
+  isCallerEngineSupportedForXAgent,
+  resolveXAgentTarget,
+  type XAgentEngineSnapshot,
+} from './xagentResolve';
 import { sanitizeXAgentSettings } from './xagent';
 
 const catalog: XAgentEngineSnapshot[] = [
@@ -181,5 +185,62 @@ describe('xagentResolve & settings', () => {
         engineDefaults: { kimi: { modelId: '  ', effort: 'high' } },
       }),
     ).toMatchObject({ ok: true, modelId: 'kimi/k3.1-pro', effort: 'high' });
+
+    // 4. Per-model defaultEffort overrides engine defaultEffort when requested/engineDefaults are unset
+    const perModelCatalog: XAgentEngineSnapshot[] = [
+      {
+        id: 'codex',
+        available: true,
+        defaultModelId: 'gpt-5',
+        defaultEffort: 'high',
+        models: [
+          { id: 'gpt-5', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' },
+          { id: 'o3', efforts: ['low', 'high'] },
+        ],
+      },
+    ];
+    expect(
+      resolveXAgentTarget({
+        parentEngine: 'claude',
+        parentPermissionMode: 'default',
+        requestedEngine: 'codex',
+        catalog: perModelCatalog,
+      }),
+    ).toMatchObject({ ok: true, modelId: 'gpt-5', effort: 'medium' });
+
+    // 5. Known non-reasoning model (efforts: []) never inherits engineDefaults.effort or entry.defaultEffort, and clears invalid requestedEffort
+    const noThinkNoReq = resolveXAgentTarget({
+      parentEngine: 'antigravity',
+      parentPermissionMode: 'yolo',
+      requestedEngine: 'kimi',
+      requestedModel: 'kimi/k3',
+      catalog: richCatalog,
+      engineDefaults: { kimi: { modelId: 'kimi/k3.1-pro', effort: 'high' } },
+    });
+    expect(noThinkNoReq).toMatchObject({ ok: true, engine: 'kimi', modelId: 'kimi/k3' });
+    expect(noThinkNoReq.ok && noThinkNoReq.effort).toBeUndefined();
+
+    const noThinkWithReq = resolveXAgentTarget({
+      parentEngine: 'antigravity',
+      parentPermissionMode: 'yolo',
+      requestedEngine: 'kimi',
+      requestedModel: 'kimi/k3',
+      requestedEffort: 'high',
+      catalog: richCatalog,
+    });
+    expect(noThinkWithReq).toMatchObject({ ok: true, engine: 'kimi', modelId: 'kimi/k3' });
+    expect(noThinkWithReq.ok && noThinkWithReq.effort).toBeUndefined();
+
+    // 6. Unlisted custom model keeps explicit requestedEffort when capabilities are unknown
+    expect(
+      resolveXAgentTarget({
+        parentEngine: 'antigravity',
+        parentPermissionMode: 'yolo',
+        requestedEngine: 'kimi',
+        requestedModel: 'kimi/custom-unlisted',
+        requestedEffort: 'high',
+        catalog: richCatalog,
+      }),
+    ).toMatchObject({ ok: true, engine: 'kimi', modelId: 'kimi/custom-unlisted', effort: 'high' });
   });
 });

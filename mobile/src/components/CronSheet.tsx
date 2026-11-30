@@ -4,7 +4,7 @@
  * - sessionId + initialCreate=false → 只列该对话绑定任务（不提供「全部任务」跳转）；
  * - sessionId + initialCreate=true  → 直接新建并预绑定该对话。
  */
-import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
 import { CalendarClock, CalendarOff, Image as ImageIcon, ListChecks, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
 import { effortLabel, timeAgo } from '@shared/format';
 import { attachmentKindFor, attachmentMimeForFile, MOBILE_DOCUMENT_BASE64_MAX, MOBILE_DOCUMENT_COUNT_DEFAULT, MOBILE_DOCUMENT_SINGLE_MAX_BYTES } from '@shared/mobileAttachmentPolicy';
@@ -27,8 +27,9 @@ import { MobileSelect } from './SelectSheet';
 import { ConfirmDialog } from './ConfirmDialog';
 import { Segmented } from './Segmented';
 import { useBackIntercept } from '../hooks/useBackIntercept';
-import { modelDisplayLabel, modelOptionsFromWire } from '@shared/modelCatalog';
+import type { EngineTargetSelectionLike } from '@shared/engineTargetDefaults';
 import { computeRunningCronReconcileDiff, taskTargetIds } from '@shared/cronTargets';
+import { deriveEngineTargetModel } from './engineTargetModel';
 import { CronBuilder } from './cron/CronBuilder';
 import { OncePicker, defaultOnceAt } from './cron/OncePicker';
 import { SessionPickerSheet } from './cron/SessionPickerSheet';
@@ -728,8 +729,21 @@ function TaskForm({
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
   const showToast = useRemoteStore((s) => s.showToast);
   const t = useT();
+  const locale = useI18nStore((s) => s.locale);
   const cronConc = useRemoteStore((s) => s.settings?.cronParallelConcurrency ?? 5);
-  const dshPresets = catalog?.dsh?.presets ?? [];
+  const dshPresets = useMemo(() => catalog?.dsh?.presets ?? [], [catalog?.dsh?.presets]);
+  const resolveCronDefaults = useCallback(
+    (engine: string, target?: EngineTargetSelectionLike) =>
+      deriveEngineTargetModel({
+        engine,
+        target,
+        catalog,
+        engineDefaults: settings?.engineDefaults,
+        locale,
+        unknownEffortPolicy: 'clear-when-no-efforts',
+      }).resolved,
+    [catalog, settings?.engineDefaults, locale],
+  );
   const {
     bindMode,
     setBindMode,
@@ -766,6 +780,7 @@ function TaskForm({
     dshPresets,
     dshDefaultPreset: settings?.engineDefaults?.dsh?.agentPreset,
     engineDefaults: settings?.engineDefaults,
+    resolveEngineDefaults: resolveCronDefaults,
     workspaces,
     archivedLookup: (id) => archivedSessions.some((a) => a.id === id),
     cronParallelConcurrency: cronConc,
@@ -919,40 +934,29 @@ function TaskForm({
 
   // 模型/思考深度目录：绑定模式选「统一切换到」时跟随 switchEngine，无头任务跟随 engine。
   // （绑定模式「跟随各对话」不配置引擎/模型/思考深度，沿用各会话自身状态）。
-  const seg = effectiveEngine ? catalog[effectiveEngine] : undefined;
+  const targetModel = useMemo(
+    () =>
+      effectiveEngine
+        ? deriveEngineTargetModel({
+            engine: effectiveEngine,
+            target: { modelId: task.modelId, effort: task.effort, agentPreset: task.agentPreset },
+            catalog,
+            engineDefaults: settings?.engineDefaults,
+            locale,
+            effortLabel,
+            unknownEffortPolicy: 'clear-when-no-efforts',
+          })
+        : null,
+    [effectiveEngine, task.modelId, task.effort, task.agentPreset, catalog, settings?.engineDefaults, locale],
+  );
   // 段是否可用：桌面按「段不可得 → 不下发该键」的载荷契约投影，故 undefined 即
   // 「这次没拿到」（在途/失败/该引擎段被预算放弃），与「目录确实为空」是两回事。
-  const segReady = !!seg;
-  const engineModels = seg?.models ?? [];
-  // 别名槽位映射是 wire 上 **claude 段独有** 的字段（协议：`modelLabels` 仅 claude 投影）。
-  // 用它判定「需要按网关映射改写行标签」—— 不在本文件重写 `engine === 'claude'` /
-  // `engine !== 'kimi'` 这类引擎分派（契约 311 引擎字面量棘轮只减不增）。
-  const claudeLabels = seg?.modelLabels;
-  const locale = useI18nStore.getState().locale;
-  const modelOptions = useMemo(() => {
-    // 展示名解析走共享件：claude 的 modelId 是别名槽位 → 必须走网关映射
-    // （`k3-256k（Sonnet）`），否则选完仍不知实际跑的是哪个模型（wire label 只有槽位友好名）。
-    const claudeLabelOf = (value: string): string =>
-      modelDisplayLabel(value, { claudeAliases: claudeLabels, lang: locale });
-    return modelOptionsFromWire(
-      // claude 的行标签由本处按别名映射改写；其余引擎保留 wire 预拼长名，
-      // 由 `modelOptionsFromWire` 按 provider/providerLabel 剥成短名 + 组头。
-      engineModels.map((m) => (claudeLabels ? { ...m, label: claudeLabelOf(m.value) } : m)),
-      // 当前值兜底（目录刷新后已存档的 modelId 可能不在目录里）：共享 `withCurrent`
-      // 补一条可读行，避免选择器回显「跟随默认」。
-      { current: task.modelId, labelFor: claudeLabels ? claudeLabelOf : undefined },
-    );
-  }, [engineModels, claudeLabels, task.modelId, locale]);
-  const activeModel = task.modelId || engineModels[0]?.value || '';
-  const effortOptions = useMemo(() => {
-    const entry = engineModels.find((m) => m.value === activeModel);
-    if (entry) return entry.efforts;
-    // 未选模型（跟随引擎默认）或所选模型不在目录里 → 用引擎级兜底档位。
-    // 服务端 defaultEfforts 就是为这一档准备的（codex/omp/claude 有；kimi/opencode/dsh
-    // 无声明则为空 = 控件禁用），与 SettingsPage 的取法逐字同构；缺这层兜底时
-    // 「默认模型保持跟随」就永远改不了思考深度。
-    return seg?.defaultEfforts ?? [];
-  }, [engineModels, activeModel, seg]);
+  const segReady = targetModel?.catalogKnown ?? false;
+  const resolved = targetModel?.resolved;
+  const effectiveModelId = resolved?.effectiveModelId ?? '';
+  const effortOptions = resolved?.efforts ?? [];
+  const effectiveEffort = resolved?.effectiveEffort;
+  const modelOptions = targetModel?.models ?? [];
 
   // 目录态通知（在途 / 失败 / 段缺失三态）—— 只在「段不可用」时出现，占位替代
   // 「该模型不支持自定义思考深度」：那句在没拿到目录时是**对用户撒谎**。
@@ -986,8 +990,48 @@ function TaskForm({
   const loadingOption = { value: '', label: t('loading'), disabled: true };
 
   const pickModel = (id: string): void => {
-    const opts = engineModels.find((m) => m.value === id)?.efforts ?? [];
+    const seg = effectiveEngine ? catalog[effectiveEngine] : undefined;
+    const opts = seg?.models?.find((m) => m.value === id)?.efforts ?? seg?.defaultEfforts ?? [];
     applyModelSelection(id, opts);
+  };
+
+  const renderModelSelect = (): JSX.Element => (
+    <MobileSelect
+      title={t('cronFieldModel')}
+      value={segPending ? '' : effectiveModelId}
+      disabled={segPending || modelOptions.length === 0}
+      options={segPending ? [loadingOption] : modelOptions}
+      onChange={(val) => pickModel(val)}
+      placeholder={segPending ? t('loading') : '—'}
+      className="w-full"
+      listStyle="model"
+    />
+  );
+
+  const renderEffortControl = (): JSX.Element | null => {
+    if (effortOptions.length > 0 || (segReady && (targetModel?.efforts.length ?? 0) > 0)) {
+      return (
+        <MobileSelect
+          title={t('cronFieldEffort')}
+          value={segPending ? '' : effectiveEffort ?? ''}
+          disabled={segPending}
+          options={segPending ? [loadingOption] : (targetModel?.efforts ?? [])}
+          onChange={(val) => onChange({ ...task, effort: val || undefined })}
+          placeholder={segPending ? t('loading') : '—'}
+          className="w-full"
+        />
+      );
+    }
+    if (segReady && !catalogLoading && !catalogFailed) {
+      /* 只有「目录已就绪、段也在、且确实没有可用/保留档位」才敢说「不支持」——
+         目录在途/失败/段降级缺模型时那句话是对用户撒谎。 */
+      return (
+        <div className="rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
+          {t('cronEffortNotSupported')}
+        </div>
+      );
+    }
+    return catalogNotice;
   };
 
   // 绑定对话模式至少 1 个目标；「统一切换到」必填 switchEngine（禁保存 + 原因提示）。
@@ -1134,49 +1178,11 @@ function TaskForm({
                   <div className="mt-2 space-y-2 rounded-xl bg-bg-panel/50 p-2.5">
                     <div>
                       <div className="mb-1 text-[11px]" style={{ color: 'var(--ink-faint)' }}>{t('cronFieldModel')}</div>
-                      <MobileSelect
-                        title={t('cronFieldModel')}
-                        value={segPending ? '' : task.modelId ?? ''}
-                        disabled={segPending}
-                        options={[
-                          ...(segPending ? [loadingOption] : []),
-                          { value: '', label: t('cronModelDefault') },
-                          ...modelOptions,
-                        ]}
-                        onChange={(val) => pickModel(val)}
-                        placeholder={t('cronModelDefault')}
-                        className="w-full"
-                        listStyle="model"
-                      />
+                      {renderModelSelect()}
                     </div>
                     <div>
                       <div className="mb-1 text-[11px]" style={{ color: 'var(--ink-faint)' }}>{t('cronFieldEffort')}</div>
-                      {effortOptions.length ? (
-                        <MobileSelect
-                          title={t('cronFieldEffort')}
-                          value={segPending ? '' : task.effort ?? ''}
-                          disabled={segPending}
-                          options={[
-                            ...(segPending ? [loadingOption] : []),
-                            { value: '', label: t('cronModelDefault') },
-                            ...(task.effort && !effortOptions.includes(task.effort)
-                              ? [{ value: task.effort, label: effortLabel(task.effort) }]
-                              : []),
-                            ...effortOptions.map((ef) => ({ value: ef, label: effortLabel(ef) })),
-                          ]}
-                          onChange={(val) => onChange({ ...task, effort: val || undefined })}
-                          placeholder={t('cronModelDefault')}
-                          className="w-full"
-                        />
-                      ) : segReady && !catalogLoading && !catalogFailed ? (
-                        /* 只有「目录已就绪、段也在、且确实没有档位」才敢说「不支持」——
-                           目录在途/失败/段缺失时那句话是对用户撒谎。 */
-                        <div className="rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
-                          {t('cronEffortNotSupported')}
-                        </div>
-                      ) : (
-                        catalogNotice
-                      )}
+                      {renderEffortControl()}
                     </div>
                   </div>
                 )}
@@ -1245,48 +1251,11 @@ function TaskForm({
           </Field>
 
           <Field label={t('cronFieldModel')}>
-            <MobileSelect
-              title={t('cronFieldModel')}
-              value={segPending ? '' : task.modelId ?? ''}
-              disabled={segPending}
-              options={[
-                ...(segPending ? [loadingOption] : []),
-                { value: '', label: t('cronModelDefault') },
-                ...modelOptions,
-              ]}
-              onChange={(val) => pickModel(val)}
-              placeholder={t('cronModelDefault')}
-              className="w-full"
-              listStyle="model"
-            />
+            {renderModelSelect()}
           </Field>
 
           <Field label={t('cronFieldEffort')}>
-            {effortOptions.length ? (
-              <MobileSelect
-                title={t('cronFieldEffort')}
-                value={segPending ? '' : task.effort ?? ''}
-                disabled={segPending}
-                options={[
-                  ...(segPending ? [loadingOption] : []),
-                  { value: '', label: t('cronModelDefault') },
-                  ...(task.effort && !effortOptions.includes(task.effort)
-                    ? [{ value: task.effort, label: effortLabel(task.effort) }]
-                    : []),
-                  ...effortOptions.map((ef) => ({ value: ef, label: effortLabel(ef) })),
-                ]}
-                onChange={(val) => onChange({ ...task, effort: val || undefined })}
-                placeholder={t('cronModelDefault')}
-                className="w-full"
-              />
-            ) : segReady && !catalogLoading && !catalogFailed ? (
-              /* 只有「目录已就绪、段也在、且确实没有档位」才敢说「不支持」 */
-              <div className="rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
-                {t('cronEffortNotSupported')}
-              </div>
-            ) : (
-              catalogNotice
-            )}
+            {renderEffortControl()}
           </Field>
 
           <Field label={t('runLocationLabel')}>

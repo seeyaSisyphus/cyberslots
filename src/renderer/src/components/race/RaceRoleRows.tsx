@@ -8,10 +8,7 @@
  * 只能靠文字纪律兜。移动端早已用 `RaceRoleConfigList` 收口；本组件是桌面端的对应物。
  *
  * 只负责「行」：数据（草稿 / 脏值 / 保存）与容器（弹窗外壳 / 分组卡）仍归调用方。
- * 三面差异以显式档位表达，不各自复制 JSX：
- * - `mode`：
- *   · `concrete`     —— 发令 / 调参：值已物化，模型目录为空才给「引擎默认」哨兵；
- *   · `followDefault` —— 设置默认：空串 = 跟随引擎默认模型 / 最大思考档。
+ * 三面统一通过 `resolveTarget` 直接回显「引擎设置默认 → 目录默认 → 显式覆盖」，不再渲染哨兵项：
  * - `builderPresetEditable`：执行者会话未创建时可切 standard/minimal；已创建（preset
  *   已随会话固化）或非 Builder 角色则转只读锁形（`RaceRoleConfig.agentPreset`：
  *   发令后不可改）。
@@ -24,6 +21,7 @@ import type { EngineId, PartialEngineMap } from '@shared/types';
 import type { ModelOption } from '@shared/modelCatalog';
 import { withCurrent } from '@shared/modelCatalog';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
+import type { EngineResolvedTargetFields, EngineTargetSelectionLike } from '@shared/engineTargetDefaults';
 import { effortLabel } from '@shared/format';
 import type { RaceRole, TuneRolePhase } from '@shared/race';
 import { raceRoleKey, useT, type MsgKey } from '../../i18n';
@@ -46,8 +44,6 @@ export interface RaceRoleRowValue {
   /** dsh agent preset（仅 builder 可编辑；发令后不可改）。 */
   agentPreset?: string;
 }
-
-export type RaceRoleRowsMode = 'concrete' | 'followDefault';
 
 export interface RaceRoleRowMeta {
   /** 整场总控档的环节归属徽标（当前环节 / 待执行 / 已过，契约 350）。 */
@@ -80,12 +76,11 @@ export interface RaceRoleRowsProps {
   values: Partial<Record<RaceRole, RaceRoleRowValue>>;
   /** 模型目录（`useEngineCatalogs().modelOptions`）。 */
   modelOptions: (engine: EngineId) => readonly ModelOption[];
-  /** 思考档目录（`useEngineCatalogs().effortOptions`）。 */
-  effortOptions: (engine: EngineId, modelId: string) => readonly string[];
+  /** 目标引擎默认/覆盖解析器（来自 `useEngineTargetResolver` / `createDesktopTargetResolver`）。 */
+  resolveTarget: (engine: EngineId, target?: EngineTargetSelectionLike) => EngineResolvedTargetFields;
   engineOrder: readonly EngineId[];
   /** 引擎可用性（未安装置灰）。 */
   availability?: PartialEngineMap<boolean> | null;
-  mode?: RaceRoleRowsMode;
   /**
    * Builder 的 DSH 模式是否还可改。agent preset 是**创建角色会话时的参数**
    * （主进程 `createRaceRole` 逐字段透传），会话一旦建好再改也不会生效；
@@ -104,10 +99,9 @@ export function RaceRoleRows({
   roles,
   values,
   modelOptions,
-  effortOptions,
+  resolveTarget,
   engineOrder,
   availability,
-  mode = 'concrete',
   builderPresetEditable = true,
   meta,
   rowDataAttr = 'data-race-role',
@@ -115,7 +109,6 @@ export function RaceRoleRows({
   onChange,
 }: RaceRoleRowsProps): JSX.Element {
   const t = useT();
-  const followDefault = mode === 'followDefault';
 
   return (
     <>
@@ -123,20 +116,14 @@ export function RaceRoleRows({
         const d = values[role];
         if (!d) return null;
         const mOpts = modelOptions(d.engine);
-        const effOpts = effortOptions(d.engine, d.modelId);
-        // 模型兜底：设置档恒给「跟随默认」首项；发令/调参只在目录为空时给
-        // 「引擎默认」哨兵。当前值不在目录里时由共享 `withCurrent` 补一项，
-        // 排在哨兵之后，避免丢选。
+        const resolved = resolveTarget(d.engine, d);
+        const effectiveModelId = resolved.effectiveModelId;
+        const effOpts = resolved.efforts;
+        const effectiveEffort = resolved.effectiveEffort ?? '';
+        // 直接以引擎设置默认 / 目录默认回显具体模型，不显示「跟随引擎默认」或「引擎默认」哨兵。
         const modelItems = withCurrent(
-          [
-            ...(followDefault
-              ? [{ value: '', label: t('raceFollowEngineDefault') }]
-              : mOpts.length === 0
-                ? [{ value: '', label: t('raceEngineDefault') }]
-                : []),
-            ...mOpts,
-          ],
-          d.modelId,
+          [...mOpts],
+          effectiveModelId,
           (value) => ({ value, label: value }),
         );
         // DSH 模式附翼：仅 dsh 引擎出现；Builder 在会话创建前可切，创建后转只读锁形；
@@ -180,29 +167,32 @@ export function RaceRoleRows({
                 ))}
               </Select>
               <Select
-                value={d.modelId}
+                value={effectiveModelId}
                 onChange={(v) => onChange(role, { modelId: v })}
-                items={modelItems}
+                items={modelItems.length > 0 ? modelItems : [{ value: '', label: '—', disabled: true }]}
+                disabled={modelItems.length === 0}
                 searchPlaceholder={t('ocSearchModel')}
                 emptyText={t('ocNoMatch')}
-                className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
+                className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60"
               />
-              {effOpts.length === 0 && !followDefault ? (
+              {effOpts.length === 0 && !effectiveEffort ? (
                 <Select
                   disabled
                   value=""
                   className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-faint opacity-60 outline-none"
                 >
-                  <option value="">{t('raceEffortDefault')}</option>
+                  <option value="">—</option>
                 </Select>
               ) : (
                 <Select
-                  value={d.effort ?? ''}
+                  value={effectiveEffort}
                   onChange={(v) => onChange(role, { effort: v })}
                   disabled={effOpts.length === 0}
                   className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60"
                 >
-                  {followDefault && <option value="">{t('raceEffortDefaultMax')}</option>}
+                  {effectiveEffort && !effOpts.includes(effectiveEffort) && (
+                    <option value={effectiveEffort}>{effortLabel(effectiveEffort)}</option>
+                  )}
                   {effOpts.map((ef) => (
                     <option key={ef} value={ef}>
                       {effortLabel(ef)}

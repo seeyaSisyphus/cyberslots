@@ -936,7 +936,6 @@ export interface MobileOnlyTranslations {
   cronHandoverLedgerLegacy: string;
   cronFieldModel: string;
   cronFieldEffort: string;
-  cronModelDefault: string;
   cronEffortNotSupported: string;
   cronInheritHint: string;
   cronExecMode: string;
@@ -1203,8 +1202,6 @@ export interface MobileOnlyTranslations {
     raceEnableCDefault: string;
     raceEnableCHint: string;
     raceRoleDefaults: string;
-    raceFollowEngineDefault: string;
-    raceEffortDefaultMax: string;
     racePaneHint: string;
     racePreJudgeDefaultMode: string;
     racePreJudgeDefaultModeHint: string;

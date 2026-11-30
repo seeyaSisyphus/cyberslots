@@ -19,6 +19,7 @@ import {
   chatRuntimeFlags,
   cleanupSessionRuntime,
   flushDeferredEvictSessionHistories,
+  hasInFlightModelSwitch,
 } from './chatStoreRuntime';
 import type { ChatGetFn, ChatSetFn, ChatState, ChatSubscribeFn } from './chatStoreTypes';
 import { notifyNewCompatAudit, seedCompatAuditBaseline } from './compatAlertBridge';
@@ -314,16 +315,28 @@ export function createChatCatalogInitActions(
         }
         set((s) => {
           let ui = s.ui;
+          let copied = false;
+          const ensureUiCopy = (): void => {
+            if (!copied) {
+              ui = { ...ui };
+              copied = true;
+            }
+          };
           if (removedIds.length > 0) {
-            let copied = false;
             for (const id of removedIds) {
               if (id in ui) {
-                if (!copied) {
-                  ui = { ...ui };
-                  copied = true;
-                }
+                ensureUiCopy();
                 delete ui[id];
               }
+            }
+          }
+          // 权威会话列表广播时校准 ui.models.current，避免无在途 setModel 时选择器仍停留在旧乐观值。
+          for (const m of next) {
+            const curUi = ui[m.id];
+            if (!curUi || !m.modelId || hasInFlightModelSwitch(m.id)) continue;
+            if (curUi.models.current !== m.modelId) {
+              ensureUiCopy();
+              ui[m.id] = { ...curUi, models: { ...curUi.models, current: m.modelId } };
             }
           }
           return {

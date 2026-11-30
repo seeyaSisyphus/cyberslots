@@ -335,6 +335,54 @@ describe('RoleTuneDialog 保存链路', () => {
     const cfg = (update.mock.calls[0] as unknown as [string, string, { agentPreset?: string }])[2];
     expect(cfg.agentPreset).toBe('minimal');
   });
+
+  it('未锁定态换引擎往返（dsh 极简 → codex → dsh）清除旧 agentPreset 并重置为 standard', async () => {
+    useChatStore.setState({
+      settings: { language: 'zh', engineOrder: ['codex', 'dsh', 'kimi', 'claude'] } as never,
+      engineAvailability: { codex: true, dsh: true, kimi: true, claude: true } as never,
+    });
+    const update = vi.fn(async () => undefined);
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      raceUpdateRole: update,
+      raceGet: async () => null,
+    };
+    const c = await mount(
+      race('building', {
+        roles: { ...ROLES, builder: { engine: 'dsh', modelId: 'm', agentPreset: 'minimal' } },
+        sessions: {},
+      } as Partial<RaceGroup>),
+    );
+    const builderRow = (): HTMLElement => c.querySelector('[data-tune-role="builder"]') as HTMLElement;
+    const engineCombo = (): HTMLButtonElement =>
+      builderRow().querySelectorAll<HTMLButtonElement>('button[role="combobox"]')[0]!;
+    const pickEngine = async (value: string): Promise<void> => {
+      await act(async () => {
+        engineCombo().click();
+      });
+      const opt = Array.from(document.querySelectorAll('[role="option"]')).find(
+        (el) => el.getAttribute('data-value') === value,
+      );
+      expect(opt, value).toBeDefined();
+      await act(async () => {
+        (opt as HTMLElement).click();
+      });
+    };
+    await pickEngine('codex');
+    await pickEngine('dsh');
+
+    const save = Array.from(document.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('保存配置'),
+    );
+    expect(save).toBeDefined();
+    await act(async () => {
+      save!.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+
+    expect(update).toHaveBeenCalledTimes(1);
+    const cfg = (update.mock.calls[0] as unknown as [string, string, { agentPreset?: string }])[2];
+    expect(cfg.agentPreset).toBe('standard');
+  });
 });
 
 describe('RoleTuneDialog 头行徽标与标题水平对齐', () => {

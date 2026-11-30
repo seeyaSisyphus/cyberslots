@@ -27,7 +27,10 @@ const CATALOG = {
     defaultEfforts: ['low', 'medium', 'high', 'xhigh'],
   },
   kimi: {
-    models: [{ value: 'kimi-b', label: 'Kimi B', efforts: ['medium', 'high'] }],
+    models: [
+      { value: 'kimi-a', label: 'Kimi A', efforts: ['medium', 'high'] },
+      { value: 'kimi-b', label: 'Kimi B', efforts: ['medium', 'high'] },
+    ],
     defaultEfforts: [],
   },
   opencode: {
@@ -257,9 +260,16 @@ describe('SettingsPage 赛马默认设置', () => {
     expect(sections[1]?.contains(preJudgeRoleRow)).toBe(true);
   });
 
-  it('单角色编辑只发最小 patch，切引擎/模型清空旧值且不影响其他角色', async () => {
+  it('单角色编辑只发最小 patch，不展示「跟随引擎默认 / 默认（最大档）」，选回默认自动归一且直接加载 engineDefaults', async () => {
     const before = raceDefaults();
+    useRemoteStore.setState({
+      settings: baseSettings({
+        engineDefaults: { codex: { modelId: 'gpt-new', effort: 'low' } },
+      }),
+    });
     await openRace();
+    expect(host.textContent).not.toContain('跟随引擎默认');
+    expect(host.textContent).not.toContain('默认（最大档）');
 
     await click(roleTriggers('racerA')[0]);
     await click(sheetButtons('选手 A · 引擎', 'Kimi Code')[0]);
@@ -268,6 +278,8 @@ describe('SettingsPage 赛马默认设置', () => {
     });
     let race = useRemoteStore.getState().settings?.race;
     expect(race?.roles.racerA).toEqual({ engine: 'kimi', modelId: '', effort: '' });
+    expect(roleRow('racerA').textContent).toContain('Kimi A');
+    expect(roleRow('racerA').textContent).toContain('High');
     expect(race?.roles.racerB).toEqual(before.roles.racerB);
     expect(race?.roles.judge).toEqual(before.roles.judge);
 
@@ -278,11 +290,11 @@ describe('SettingsPage 赛马默认设置', () => {
     });
 
     await click(roleTriggers('racerA')[2]);
-    await click(sheetButtons('选手 A · 思考深度', 'high')[0]);
-    expect(updateSettings).toHaveBeenLastCalledWith({ race: { roles: { racerA: { effort: 'high' } } } });
+    await click(sheetButtons('选手 A · 思考深度', 'Medium')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({ race: { roles: { racerA: { effort: 'medium' } } } });
 
     await click(roleTriggers('racerA')[1]);
-    await click(sheetButtons('选手 A · 模型', '跟随引擎默认')[0]);
+    await click(sheetButtons('选手 A · 模型', 'Kimi A')[0]);
     expect(updateSettings).toHaveBeenLastCalledWith({
       race: { roles: { racerA: { modelId: '', effort: '' } } },
     });
@@ -294,8 +306,8 @@ describe('SettingsPage 赛马默认设置', () => {
     }
   });
 
-  it('★ 模型列表按 wire provider 分组、短名去前缀、当前值在哨兵之后（与对话内列表同构）', async () => {
-    // 当前模型不在目录里（引擎改版/被隐藏）→ 必须仍可见且排在「跟随引擎默认」之后。
+  it('★ 模型列表按 wire provider 分组、短名去前缀、目录外当前值置顶保留（与对话内列表同构）', async () => {
+    // 当前模型不在目录里（引擎改版/被隐藏）→ 必须仍可见且不插入空哨兵。
     const race = raceDefaults();
     race.roles.racerA = { engine: 'omp', modelId: 'wb/gone', effort: '' };
     useRemoteStore.setState({ settings: baseSettings({ race }) });
@@ -308,7 +320,7 @@ describe('SettingsPage 赛马默认设置', () => {
     // ② 行是短名（预拼的 `wb / ` 前缀已剥），不再重复 provider
     expect(text).toContain('One');
     expect(text).not.toContain('wb / One');
-    // ③ 哨兵恒首位，目录外的当前值紧随其后
+    // ③ 目录外的当前值直接位于首位，无空哨兵
     const heading = Array.from(document.body.querySelectorAll('h3')).find(
       (item) => (item.textContent ?? '').trim() === '选手 A · 模型',
     );
@@ -316,8 +328,8 @@ describe('SettingsPage 赛马默认设置', () => {
     const labels = Array.from(card?.querySelectorAll('[data-model-option]') ?? []).map(
       (el) => el.getAttribute('data-model-option'),
     );
-    expect(labels[0]).toBe('');
-    expect(labels[1]).toBe('wb/gone');
+    expect(labels[0]).toBe('wb/gone');
+    expect(labels).not.toContain('');
     expect(labels).toContain('wb/one');
   });
 
@@ -381,5 +393,21 @@ describe('SettingsPage 赛马默认设置', () => {
       race: { roles: { builder: { engine: 'codex', modelId: '', effort: '', agentPreset: '' } } },
     });
     expect(useRemoteStore.getState().settings?.race?.roles.builder?.agentPreset).toBeUndefined();
+  });
+
+  it('角色未覆盖 modelId/effort 时直接显示 settings.engineDefaults 配置的默认值', async () => {
+    const race = raceDefaults();
+    race.roles.racerA = { engine: 'codex', modelId: '', effort: '' };
+    useRemoteStore.setState({
+      settings: baseSettings({
+        race,
+        engineDefaults: { codex: { modelId: 'gpt-new', effort: 'low' } },
+      }),
+    });
+    await openRace();
+    expect(roleRow('racerA').textContent).toContain('GPT New');
+    expect(roleRow('racerA').textContent).toContain('Low');
+    expect(host.textContent).not.toContain('跟随引擎默认');
+    expect(host.textContent).not.toContain('默认（最大档）');
   });
 });

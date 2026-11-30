@@ -172,7 +172,7 @@ export interface TurnRetryViewState {
   message: string;
 }
 
-/** 赛马单角色默认（设置页配置，发起面板预填）：空串代表跟随默认模型/最大思考档。 */
+/** 赛马单角色默认（设置页配置，发起面板预填）：空串表示跟随引擎设置默认 → 目录默认 → 可选最高档。 */
 export interface RaceRoleDefaultSetting {
   engine: EngineId;
   modelId: string;

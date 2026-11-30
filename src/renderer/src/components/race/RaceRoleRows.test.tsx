@@ -4,8 +4,8 @@
  *
  * 为什么需要它：桌面此前三面各写一份行（发令 / 调整角色 / 设置默认），列宽与
  * DSH 附翼形态各自漂移；收口成一件后，「哪些差异是档位、哪些是 bug」只由本组件
- * 决定。本组锁住三档差异，防止后续有人把某个档位又散回调用方：
- * 1. `mode`：设置档给「跟随引擎默认」首项；发令/调参档只在目录为空时给「引擎默认」；
+ * 决定。本组锁住核心差异，防止后续有人把逻辑散回调用方：
+ * 1. 默认与覆盖解析：通过共享 `resolveTarget` 直接加载 `settings.engineDefaults` → 目录默认；
  * 2. 附翼档位：引擎支持 preset 时，Builder 在会话创建前可切、创建后转只读锁形；
  *    非 Builder 恒为静态锁；引擎不支持 preset（非 dsh）则整行附翼不出现；
  * 3. `meta.phase`：总控档的环节归属徽标（`data-tune-phase`）由行渲染。
@@ -16,6 +16,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { useChatStore } from '../../store/chatStore';
+import { createDesktopTargetResolver } from '../../hooks/useEngineTargetResolver';
 import { RaceRoleRows, type RaceRoleRowsProps } from './RaceRoleRows';
 
 const roots: Root[] = [];
@@ -31,6 +32,12 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
+const emptyResolver = createDesktopTargetResolver({
+  modelOptions: () => [],
+  defaultModel: () => '',
+  effortOptions: () => [],
+});
+
 function render(props: Partial<RaceRoleRowsProps> = {}): HTMLDivElement {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -42,7 +49,7 @@ function render(props: Partial<RaceRoleRowsProps> = {}): HTMLDivElement {
         roles={['builder']}
         values={{ builder: { engine: 'codex', modelId: '', effort: '' } }}
         modelOptions={() => []}
-        effortOptions={() => []}
+        resolveTarget={emptyResolver}
         engineOrder={['codex', 'dsh']}
         onChange={() => {}}
         {...props}
@@ -55,18 +62,33 @@ function render(props: Partial<RaceRoleRowsProps> = {}): HTMLDivElement {
 /** 触发钮/文本里是否出现某段文案。 */
 const hasText = (c: HTMLElement, text: string): boolean => (c.textContent ?? '').includes(text);
 
-describe('RaceRoleRows · 模型兜底档位', () => {
-  it('设置档（followDefault）恒给「跟随引擎默认」首项，空模型即显示它', () => {
-    const c = render({ mode: 'followDefault', modelOptions: () => [{ value: 'm1', label: 'M1' }] });
-    expect(hasText(c, '跟随引擎默认')).toBe(true);
+describe('RaceRoleRows · 模型与思考深度默认加载', () => {
+  it('设置档与发令档均直接回显引擎设置/目录默认，不出现「跟随引擎默认」或「默认（最大档）」', () => {
+    const modelOptions = () => [{ value: 'm1', label: 'M1' }, { value: 'm2', label: 'M2' }];
+    const c = render({
+      modelOptions,
+      resolveTarget: createDesktopTargetResolver(
+        {
+          modelOptions,
+          defaultModel: () => 'm1',
+          effortOptions: () => ['low', 'medium', 'high'],
+          defaultEffort: () => 'high',
+        },
+        { codex: { modelId: 'm2', effort: 'low' } },
+      ),
+    });
+    expect(hasText(c, 'M2')).toBe(true);
+    expect(hasText(c, 'Low')).toBe(true);
+    expect(hasText(c, '跟随引擎默认')).toBe(false);
+    expect(hasText(c, '默认（最大档）')).toBe(false);
+    expect(hasText(c, '引擎默认')).toBe(false);
   });
 
-  it('发令/调参档（concrete）目录非空时不给兜底哨兵，目录为空才给「引擎默认」', () => {
-    const withCatalog = render({ modelOptions: () => [{ value: 'm1', label: 'M1' }] });
-    expect(hasText(withCatalog, '引擎默认')).toBe(false);
-
-    const emptyCatalog = render({ modelOptions: () => [] });
-    expect(hasText(emptyCatalog, '引擎默认')).toBe(true);
+  it('目录为空时不渲染「引擎默认」哨兵，展示占位横杠', () => {
+    const emptyCatalog = render({ modelOptions: () => [], resolveTarget: emptyResolver });
+    expect(hasText(emptyCatalog, '引擎默认')).toBe(false);
+    expect(hasText(emptyCatalog, '跟随引擎默认')).toBe(false);
+    expect(hasText(emptyCatalog, '—')).toBe(true);
   });
 });
 

@@ -17,8 +17,11 @@ import {
 } from './chatStoreHelpers';
 import {
   beginHydrateRequest,
+  beginModelSwitch,
   evictSessionHistories,
   finishHydrateRequest,
+  finishModelSwitchError,
+  finishModelSwitchSuccess,
   isLatestHydrateRequest,
   touchHistory,
 } from './chatStoreRuntime';
@@ -177,6 +180,9 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
           const draft = s.drafts[id];
           const draftAttachments = s.draftAttachments[id];
           const draftSegments = s.draftSegments[id];
+          const nextEfforts = { ...s.efforts };
+          if (meta.effort) nextEfforts[meta.id] = meta.effort;
+          else delete nextEfforts[meta.id];
           return {
             sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
             ui: inPlace
@@ -188,11 +194,9 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
               inPlace || draftAttachments === undefined
                 ? s.draftAttachments
                 : { ...s.draftAttachments, [meta.id]: draftAttachments },
+            efforts: nextEfforts,
           };
         });
-        const engineDef = get().settings?.engineDefaults?.[engine];
-        if (engineDef?.effort) get().setSessionEffort(meta.id, engineDef.effort);
-        else if (get().efforts[meta.id] || meta.effort) get().setSessionEffort(meta.id, null);
         get().selectSession(meta.id);
         if (!inPlace) void get().loadCron();
       } catch (err) {
@@ -236,30 +240,35 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
       const { activeSessionId } = get();
       const sessionId = targetSessionId ?? activeSessionId;
       if (!sessionId) return;
-      const prevModel = get().ui[sessionId]?.models.current ?? '';
-      const prevMetaModel = get().sessions.find((m) => m.id === sessionId)?.modelId;
-      if (modelId !== prevModel) {
+      const curUiModel = get().ui[sessionId]?.models.current ?? '';
+      const curMetaModel = get().sessions.find((m) => m.id === sessionId)?.modelId;
+      const seq = beginModelSwitch(sessionId, curUiModel, curMetaModel);
+      if (modelId !== curUiModel) {
         mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: modelId } }));
       }
-      if (modelId !== prevMetaModel) {
+      if (modelId !== curMetaModel) {
         set((s) => ({
           sessions: s.sessions.map((m) => (m.id === sessionId ? { ...m, modelId } : m)),
         }));
       }
       try {
         await window.cyberslots.sessionSetModel(sessionId, modelId);
-        syncUsageContextWindow(get, set, sessionId, modelId);
+        if (finishModelSwitchSuccess(sessionId, seq, modelId)) {
+          syncUsageContextWindow(get, set, sessionId, modelId);
+        }
       } catch (err) {
+        const res = finishModelSwitchError(sessionId, seq);
+        if (!res.shouldRollback) return;
         const st = get();
         const uiCur = st.ui[sessionId]?.models.current;
         const metaCur = st.sessions.find((m) => m.id === sessionId)?.modelId;
         if (uiCur === modelId) {
-          mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: prevModel } }));
+          mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: res.uiModel } }));
         }
         if (metaCur === modelId) {
           set((s) => ({
             sessions: s.sessions.map((m) =>
-              m.id === sessionId ? { ...m, modelId: prevMetaModel ?? '' } : m,
+              m.id === sessionId ? { ...m, modelId: res.metaModel ?? '' } : m,
             ),
           }));
         }

@@ -2,7 +2,7 @@
  * RaceSetup — 发起赛马的配置对话框：任务描述 + 5 个角色（选手A/B、裁判、
  * Builder、审计）各自独立配置引擎/模型/思考档。发令后立即创建并开跑。
  *
- * 模型为下拉选择并预选各引擎默认值、思考深度默认最大档 —— 目录数据源
+ * 模型与思考深度优先加载 `settings.engineDefaults`，缺失时回退目录默认 —— 目录数据源
  * 见共用 hook `useEngineCatalogs`（与重试调参弹窗 RoleTuneDialog 共用）。
  * 工作目录取当前激活会话的 cwd（work 模式）；纯聊天会话则各角色走草稿目录。
  */
@@ -61,7 +61,7 @@ interface RoleDraft {
   agentPreset?: string;
 }
 
-/** modelId/effort 先留空，目录快照到达后由补默认 effect 填入默认模型 + 最大思考档。 */
+/** modelId/effort 先留空，目录或引擎设置到达后由 reconcileConcreteDrafts 补齐。 */
 const DEFAULT_ROLES: Record<RaceRole, RoleDraft> = {
   racerA: { engine: 'codex', modelId: '', effort: '' },
   racerB: { engine: 'kimi', modelId: '', effort: '' },
@@ -93,12 +93,8 @@ export default function RaceSetup(): JSX.Element | null {
   const [includeC, setIncludeC] = useState(false);
   const watchedEngines = useMemo(() => Object.values(roles).map((r) => r.engine), [roles]);
   const {
-    snap,
-    ocCatalog,
-    dshCatalog,
-    piModels,
     modelOptions,
-    effortOptions,
+    resolveTarget,
     applyConcreteRoleChange,
     reconcileConcreteDrafts,
   } = useEngineRoleSelection({ enabled: open, engines: watchedEngines });
@@ -151,7 +147,7 @@ export default function RaceSetup(): JSX.Element | null {
   }, [preJudgeMode]);
 
   // 打开时从「设置 → 赛马」预填各角色默认（空模型/空档位由下方
-  // 补默认 effect 接管 → 引擎默认模型 + 最大思考档），C 开关也跟设置。
+  // 补默认 effect 接管 → 引擎设置默认 → 目录默认 → 可选最高档），C 开关也跟设置。
   useEffect(() => {
     if (!open) return;
     const nextIncludeC = cloneSource ? cloneSource.includeC : (raceDefaults?.enableRacerC ?? false);
@@ -196,12 +192,11 @@ export default function RaceSetup(): JSX.Element | null {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, cloneSource]);
 
-  // 目录到达后补默认：只填「尚未选择」的模型；思考档无效/为空时取最大档。
+  // 目录或引擎默认配置到达后补默认：按「引擎设置默认 → 目录默认」物化。
   useEffect(() => {
     if (!open) return;
     setRoles((prev) => reconcileConcreteDrafts(prev, [...RACE_ROLES, 'preJudge'] as RaceRole[]));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, snap, ocCatalog, dshCatalog, piModels]);
+  }, [open, reconcileConcreteDrafts]);
 
   useEscClose(open, closeSetup);
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
@@ -365,10 +360,9 @@ export default function RaceSetup(): JSX.Element | null {
             roles={visibleRoles}
             values={roles}
             modelOptions={modelOptions}
-            effortOptions={effortOptions}
+            resolveTarget={resolveTarget}
             engineOrder={engineOrder}
             availability={availability}
-            mode="concrete"
             onChange={onRowChange}
           />
         </div>
@@ -500,10 +494,9 @@ export default function RaceSetup(): JSX.Element | null {
                 roles={['preJudge']}
                 values={roles}
                 modelOptions={modelOptions}
-                effortOptions={effortOptions}
+                resolveTarget={resolveTarget}
                 engineOrder={engineOrder}
                 availability={availability}
-                mode="concrete"
                 onChange={onRowChange}
               />
             </div>

@@ -2,11 +2,13 @@ import { useCallback, useEffect, useMemo, useState, type RefObject } from 'react
 
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { dshPresetLabel } from '@shared/dshPresets';
+import { effortLabel } from '@shared/format';
 import { withCurrent } from '@shared/modelCatalog';
 import { MAX_XAGENT_DISPATCH_TARGETS } from '@shared/xagentDispatch';
+import { normalizeLinkedOverride } from '@shared/engineTargetDefaults';
 import { engineLabel, type EngineId } from '@shared/types';
 import type { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
-import { useEngineCatalogs } from '../../hooks/useEngineCatalogs';
+import { useEngineTargetResolver } from '../../hooks/useEngineTargetResolver';
 import { usePiCatalogLazyLoad } from '../../hooks/useEngineRoleSelection';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useMenuAnimation } from '../../hooks/useMenuAnimation';
@@ -48,8 +50,8 @@ export function XAgentPopover({
   const activeTarget = concrete.find((target) => target.engine === activeEngine) ?? concrete[0];
   const { menuOpen, leaving } = useMenuAnimation(open);
   const dismiss = useCallback(() => onOpenChange(false), [onOpenChange]);
-  const catalogs = useEngineCatalogs(open);
-  const { defaultModel, effortOptions, modelOptions } = catalogs;
+  const { catalogs, resolveTarget } = useEngineTargetResolver(open);
+  const { modelOptions } = catalogs;
   usePiCatalogLazyLoad(open, concrete.map((target) => target.engine));
   const [view, setView] = useState<'root' | 'models'>('root');
   const [paramsOpen, setParamsOpen] = useState(false);
@@ -73,28 +75,38 @@ export function XAgentPopover({
   }, [autoExpandParams, open]);
 
   const activeEngineId = activeTarget?.engine;
+  const dshPresets = catalogs.dshCatalog?.presets ?? [];
+  const resolved = activeEngineId
+    ? resolveTarget(activeEngineId, activeTarget, {
+        dshPresets: engineSupportsAgentPreset(activeEngineId) ? dshPresets : undefined,
+        fallbackToMaxEffort: false,
+        unknownEffortPolicy: 'clear-when-no-efforts',
+      })
+    : undefined;
   const modelChoices = useMemo(() => {
     if (!activeEngineId) return [];
     return [...withCurrent(
-      [{ value: '', label: t('xagentFollowDefault') }, ...modelOptions(activeEngineId)],
-      activeTarget?.modelId,
+      modelOptions(activeEngineId),
+      resolved?.effectiveModelId || undefined,
       (value) => ({ value, label: value }),
     )];
-  }, [activeEngineId, activeTarget?.modelId, modelOptions, t]);
-  const efforts = activeEngineId ? effortOptions(activeEngineId, activeTarget?.modelId || defaultModel(activeEngineId)) : [];
-  const dshPresets = catalogs.dshCatalog?.presets ?? [];
-  const activeModelLabel = activeTarget?.modelId
-    ? (modelChoices.find((m) => m.value === activeTarget.modelId)?.label ?? activeTarget.modelId)
+  }, [activeEngineId, modelOptions, resolved?.effectiveModelId]);
+  const efforts = resolved?.efforts ?? [];
+  const effortLabelOf = (effort: string): string =>
+    EFFORT_LABEL_KEYS[effort] ? t(EFFORT_LABEL_KEYS[effort]!) : effortLabel(effort);
+  const activeModelLabel = resolved?.effectiveModelId
+    ? (modelChoices.find((m) => m.value === resolved.effectiveModelId)?.label ?? resolved.effectiveModelId)
     : '';
-  const activePresetLabel = activeTarget?.agentPreset
+  const activePresetLabel = resolved?.effectiveAgentPreset
     ? dshPresetLabel(
-        dshPresets.find((p) => p.id === activeTarget.agentPreset) ?? { id: activeTarget.agentPreset, label: activeTarget.agentPreset },
+        dshPresets.find((p) => p.id === resolved.effectiveAgentPreset) ?? {
+          id: resolved.effectiveAgentPreset,
+          label: resolved.effectiveAgentPreset,
+        },
         lang,
       )
     : '';
-  const activeEffortLabel = activeTarget?.effort
-    ? EFFORT_LABEL_KEYS[activeTarget.effort] ? t(EFFORT_LABEL_KEYS[activeTarget.effort]!) : activeTarget.effort
-    : '';
+  const activeEffortLabel = resolved?.effectiveEffort ? effortLabelOf(resolved.effectiveEffort) : '';
   const paramSummary = [activeModelLabel, activeEffortLabel, activePresetLabel]
     .filter((value): value is string => Boolean(value))
     .join(' · ');
@@ -117,11 +129,20 @@ export function XAgentPopover({
           <ModelCatalogView
             choices={modelChoices}
             modelQuery={modelQuery}
-            activeId={activeTarget.modelId ?? ''}
+            activeId={resolved?.effectiveModelId ?? ''}
             onBack={() => setView('root')}
             onQueryChange={setModelQuery}
             onPick={(modelId) => {
-              controller.updateTarget(activeEngineId, { modelId: modelId || undefined, effort: undefined });
+              if (modelId !== resolved?.effectiveModelId) {
+                controller.updateTarget(
+                  activeEngineId,
+                  normalizeLinkedOverride(
+                    {},
+                    { modelId: modelId && modelId !== resolved?.defaultModelId ? modelId : undefined },
+                    'undefined',
+                  ),
+                );
+              }
               setView('root');
             }}
             title={ENGINE_LABELS[activeEngineId] ?? activeEngineId}
@@ -192,7 +213,7 @@ export function XAgentPopover({
                         className="flex w-full items-center justify-between gap-2 rounded-xl px-2 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover"
                       >
                         <span>{t('model')}</span>
-                        <span className="min-w-0 truncate text-ink">{activeModelLabel || t('xagentFollowDefault')}</span>
+                        <span className="min-w-0 truncate text-ink">{activeModelLabel || '—'}</span>
                       </button>
                       {efforts.length > 0 ? (
                         <div className="px-1">
@@ -202,11 +223,15 @@ export function XAgentPopover({
                               <button
                                 key={effort}
                                 type="button"
-                                aria-pressed={activeTarget.effort === effort}
-                                onClick={() => controller.updateTarget(activeEngineId, { effort: activeTarget.effort === effort ? undefined : effort })}
-                                className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${activeTarget.effort === effort ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover/60 hover:text-ink-soft'}`}
+                                aria-pressed={resolved?.effectiveEffort === effort}
+                                onClick={() =>
+                                  controller.updateTarget(activeEngineId, {
+                                    effort: effort === resolved?.defaultEffort ? undefined : effort,
+                                  })
+                                }
+                                className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${resolved?.effectiveEffort === effort ? 'bg-bg-hover text-ink' : 'text-ink-faint hover:bg-bg-hover/60 hover:text-ink-soft'}`}
                               >
-                                {EFFORT_LABEL_KEYS[effort] ? t(EFFORT_LABEL_KEYS[effort]!) : effort}
+                                {effortLabelOf(effort)}
                               </button>
                             ))}
                           </div>
@@ -216,12 +241,15 @@ export function XAgentPopover({
                         <div className="flex items-center justify-between gap-2 px-2 py-1.5 text-[11.5px] text-ink-soft">
                           <span className="shrink-0">{t('agentPreset')}</span>
                           <Select
-                            value={activeTarget.agentPreset ?? ''}
-                            onChange={(agentPreset) => controller.updateTarget(activeEngineId, { agentPreset: agentPreset || undefined })}
+                            value={resolved?.effectiveAgentPreset ?? ''}
+                            onChange={(agentPreset) =>
+                              controller.updateTarget(activeEngineId, {
+                                agentPreset: agentPreset && agentPreset !== resolved?.defaultAgentPreset ? agentPreset : undefined,
+                              })
+                            }
                             aria-label={t('agentPreset')}
                             className="min-w-0 max-w-[176px] flex-1"
                           >
-                            <option value="">{t('xagentFollowDefault')}</option>
                             {dshPresets.map((preset) => <option key={preset.id} value={preset.id}>{dshPresetLabel(preset, lang)}</option>)}
                           </Select>
                         </div>

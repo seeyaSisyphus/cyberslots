@@ -5,14 +5,15 @@ import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
 import { dshPresetLabel } from '@shared/dshPresets';
 import { effortLabel } from '@shared/format';
 import { engineLabel, type EngineId as SharedEngineId } from '@shared/types';
+import { normalizeLinkedOverride } from '@shared/engineTargetDefaults';
 import { MAX_XAGENT_DISPATCH_TARGETS, sanitizeXAgentDispatch, type XAgentDispatchSpec } from '@shared/xagentDispatch';
 import { useXAgentDraftController } from '@shared-ui/hooks/useXAgentDraftController';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useI18nStore, useT } from '../i18n';
-import { client } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
 import type { EngineInfo } from '../rpc/protocol';
 import { haptics } from '../services/haptics';
-import { deriveEngineTargetModel, xagentModelLabel } from './engineTargetModel';
+import { deriveEngineTargetModel, xagentOverrideModelLabel } from './engineTargetModel';
 import { useEngineSettingsCatalog } from '../hooks/useEngineSettingsCatalog';
 import { EnginePicker } from './EnginePicker';
 import { SelectSheet } from './SelectSheet';
@@ -49,6 +50,11 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
   }, [open]);
 
   useEffect(() => {
+    if (!open || !focusEngine) return;
+    setActiveEngine((prev) => (draft?.targets.some((target) => target.engine === focusEngine) ? focusEngine : prev));
+  }, [open, focusEngine, draft]);
+
+  useEffect(() => {
     if (!open || engines.length > 0) return;
     let cancelled = false;
     void client.call<EngineInfo[]>('engine.listAvailable', {}, 30_000)
@@ -63,11 +69,12 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
 
   const hadSpec = Boolean(sanitizeXAgentDispatch(spec));
   const effectiveEngines = engines.length > 0 ? engines : fallbackEngines;
+  const engineDefaults = useRemoteStore((state) => state.settings?.engineDefaults);
   const controller = useXAgentDraftController({
     spec: draft,
     onChange: setDraft,
     engineLabel: (engine) => engineLabel(engine, { short: true }),
-    modelLabel: (target) => xagentModelLabel(target, catalog, locale, t('xagentFollowDefault'), t('xagentFollowDefault')),
+    modelLabel: (target) => xagentOverrideModelLabel(target, catalog, locale),
     effortLabel,
   });
   const concrete = useMemo(() => controller.spec?.targets ?? [], [controller.spec]);
@@ -78,29 +85,39 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
   }, [activeEngine, concrete]);
 
   const activeCatalog = activeTarget?.engine;
-  const targetModel = useMemo(() => deriveEngineTargetModel({
-    engine: activeCatalog ?? '',
-    modelId: activeTarget?.modelId,
-    effort: activeTarget?.effort,
-    catalog,
-    locale,
-    allowEmptyDefault: true,
-    showAgentPreset: true,
-    followModelLabel: t('xagentFollowDefault'),
-    followEffortLabel: t('xagentFollowDefault'),
-    effortLabel,
-  }), [activeCatalog, activeTarget?.modelId, activeTarget?.effort, catalog, locale, t]);
-  const presetOptions = activeCatalog && engineSupportsAgentPreset(activeCatalog)
-    ? (catalog[activeCatalog]?.presets ?? [])
-    : [];
-  const activePresetLabel = activeTarget?.agentPreset
+  const presetOptions = useMemo(
+    () => (activeCatalog && engineSupportsAgentPreset(activeCatalog) ? (catalog[activeCatalog]?.presets ?? []) : []),
+    [activeCatalog, catalog],
+  );
+  const targetModel = useMemo(
+    () =>
+      activeCatalog
+        ? deriveEngineTargetModel({
+            engine: activeCatalog,
+            target: activeTarget,
+            catalog,
+            engineDefaults,
+            locale,
+            showAgentPreset: true,
+            effortLabel,
+            fallbackToMaxEffort: false,
+            unknownEffortPolicy: 'clear-when-no-efforts',
+          })
+        : undefined,
+    [activeCatalog, activeTarget, catalog, engineDefaults, locale],
+  );
+  const resolved = targetModel?.resolved;
+  const activePresetLabel = resolved?.effectiveAgentPreset
     ? dshPresetLabel(
-        presetOptions.find((preset) => preset.id === activeTarget.agentPreset) ?? { id: activeTarget.agentPreset, label: activeTarget.agentPreset },
+        presetOptions.find((preset) => preset.id === resolved.effectiveAgentPreset) ?? {
+          id: resolved.effectiveAgentPreset,
+          label: resolved.effectiveAgentPreset,
+        },
         locale,
       )
     : '';
-  const activeEffortLabel = activeTarget?.effort
-    ? targetModel.efforts.find((option) => option.value === activeTarget.effort)?.label ?? effortLabel(activeTarget.effort)
+  const activeEffortLabel = resolved?.effectiveEffort
+    ? targetModel?.efforts.find((option) => option.value === resolved.effectiveEffort)?.label ?? effortLabel(resolved.effectiveEffort)
     : '';
   const activeEngineId = activeTarget?.engine;
 
@@ -160,7 +177,7 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
                   className="flex min-h-[44px] w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left text-[13px] active:bg-bg-hover"
                 >
                   <span className="text-ink-soft">{t('model')}</span>
-                  <span className="min-w-0 truncate text-ink">{targetModel.modelShortText || t('xagentFollowDefault')}</span>
+                  <span className="min-w-0 truncate text-ink">{targetModel?.modelShortText || '—'}</span>
                 </button>
                 <button
                   type="button"
@@ -168,11 +185,11 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
                     haptics.impact('light');
                     setSelector('effort');
                   }}
-                  disabled={targetModel.effortDisabled}
+                  disabled={!targetModel || targetModel.effortDisabled}
                   className="flex min-h-[44px] w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left text-[13px] active:bg-bg-hover disabled:opacity-45"
                 >
                   <span className="text-ink-soft">{t('thinking')}</span>
-                  <span className="text-ink-soft">{activeEffortLabel || t('xagentFollowDefault')}</span>
+                  <span className="text-ink-soft">{activeEffortLabel || '—'}</span>
                 </button>
                 {engineSupportsAgentPreset(activeEngineId) && presetOptions.length > 0 ? (
                   <button
@@ -184,7 +201,7 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
                     className="flex min-h-[44px] w-full items-center justify-between gap-3 px-3.5 py-2.5 text-left text-[13px] active:bg-bg-hover"
                   >
                     <span className="text-ink-soft">{t('agentPreset')}</span>
-                    <span className="text-ink-soft">{activePresetLabel || t('xagentFollowDefault')}</span>
+                    <span className="text-ink-soft">{activePresetLabel || '—'}</span>
                   </button>
                 ) : null}
               </div>
@@ -223,10 +240,18 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
         open={open && selector === 'model' && !!activeEngineId}
         onClose={() => setSelector(null)}
         title={t('model')}
-        value={activeTarget?.modelId ?? ''}
-        options={targetModel.models}
+        value={resolved?.effectiveModelId ?? ''}
+        options={targetModel?.models ?? []}
         onChange={(modelId) => {
-          if (activeEngineId) controller.updateTarget(activeEngineId, { modelId: modelId || undefined, effort: undefined });
+          if (!activeEngineId || modelId === resolved?.effectiveModelId) return;
+          controller.updateTarget(
+            activeEngineId,
+            normalizeLinkedOverride(
+              {},
+              { modelId: modelId && modelId !== resolved?.defaultModelId ? modelId : undefined },
+              'undefined',
+            ),
+          );
         }}
         searchPlaceholder={t('modelSearchPlaceholder')}
         dismissable={false}
@@ -236,10 +261,13 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
         open={open && selector === 'effort' && !!activeEngineId}
         onClose={() => setSelector(null)}
         title={t('thinking')}
-        value={activeTarget?.effort ?? ''}
-        options={targetModel.efforts}
+        value={resolved?.effectiveEffort ?? ''}
+        options={targetModel?.efforts ?? []}
         onChange={(nextEffort) => {
-          if (activeEngineId) controller.updateTarget(activeEngineId, { effort: nextEffort || undefined });
+          if (!activeEngineId) return;
+          controller.updateTarget(activeEngineId, {
+            effort: nextEffort && nextEffort !== resolved?.defaultEffort ? nextEffort : undefined,
+          });
         }}
         searchable={false}
         dismissable={false}
@@ -248,13 +276,13 @@ export function XAgentConfigSheet({ open, onClose, spec, onChange, engines, focu
         open={open && selector === 'preset' && !!activeEngineId}
         onClose={() => setSelector(null)}
         title={t('agentPreset')}
-        value={activeTarget?.agentPreset ?? ''}
-        options={[
-          { value: '', label: t('xagentFollowDefault') },
-          ...presetOptions.map((preset) => ({ value: preset.id, label: dshPresetLabel(preset, locale) })),
-        ]}
+        value={resolved?.effectiveAgentPreset ?? ''}
+        options={presetOptions.map((preset) => ({ value: preset.id, label: dshPresetLabel(preset, locale) }))}
         onChange={(agentPreset) => {
-          if (activeEngineId) controller.updateTarget(activeEngineId, { agentPreset: agentPreset || undefined });
+          if (!activeEngineId) return;
+          controller.updateTarget(activeEngineId, {
+            agentPreset: agentPreset && agentPreset !== resolved?.defaultAgentPreset ? agentPreset : undefined,
+          });
         }}
         searchable={false}
         dismissable={false}

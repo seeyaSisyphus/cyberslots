@@ -33,6 +33,7 @@ export const cancelWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
 export function resetQueueDispatchForTest(): void {
   resetOutboxBridgeForTest();
   resetDesktopEnvelopeCursorsForTest();
+  modelSwitchTracks.clear();
   if (evictDebounceTimer !== undefined) {
     clearTimeout(evictDebounceTimer);
     evictDebounceTimer = undefined;
@@ -112,6 +113,71 @@ export const pinnedHistories = new Set<string>();
 
 /** 会话级思考深度落盘串行链（快速连点/快捷键循环时保证最终选择最后落盘）。 */
 const effortWriteChains = new Map<string, Promise<void>>();
+
+/** 会话级切模型请求代次与最后权威模型（防止 O→A→B 连续切换时 B 失败错误回滚到未生效的乐观模型 A）。 */
+interface ModelSwitchTrack {
+  seq: number;
+  inFlight: number;
+  confirmedUiModel: string;
+  confirmedMetaModel: string | undefined;
+}
+const modelSwitchTracks = new Map<string, ModelSwitchTrack>();
+
+/** 登记一次切模型请求；同会话已有在途请求时保留并发前最后权威模型，不被前序乐观值覆盖。 */
+export function beginModelSwitch(
+  sessionId: string,
+  curUiModel: string,
+  curMetaModel: string | undefined,
+): number {
+  const existing = modelSwitchTracks.get(sessionId);
+  if (existing && existing.inFlight > 0) {
+    existing.seq += 1;
+    existing.inFlight += 1;
+    return existing.seq;
+  }
+  const seq = (existing?.seq ?? 0) + 1;
+  modelSwitchTracks.set(sessionId, {
+    seq,
+    inFlight: 1,
+    confirmedUiModel: curUiModel,
+    confirmedMetaModel: curMetaModel,
+  });
+  return seq;
+}
+
+/** 结束一次成功的切模型请求；仅当为该会话最新代次时返回 true 并推进权威模型。 */
+export function finishModelSwitchSuccess(sessionId: string, seq: number, modelId: string): boolean {
+  const track = modelSwitchTracks.get(sessionId);
+  if (!track) return false;
+  track.inFlight = Math.max(0, track.inFlight - 1);
+  const isLatest = track.seq === seq;
+  if (isLatest) {
+    track.confirmedUiModel = modelId;
+    track.confirmedMetaModel = modelId;
+  }
+  if (track.inFlight === 0) modelSwitchTracks.delete(sessionId);
+  return isLatest;
+}
+
+/** 结束一次失败的切模型请求；仅最新代次需要回滚，且回滚目标恒为并发爆发前最后权威模型。 */
+export function finishModelSwitchError(
+  sessionId: string,
+  seq: number,
+): { shouldRollback: boolean; uiModel: string; metaModel: string | undefined } {
+  const track = modelSwitchTracks.get(sessionId);
+  if (!track) return { shouldRollback: false, uiModel: '', metaModel: undefined };
+  track.inFlight = Math.max(0, track.inFlight - 1);
+  const isLatest = track.seq === seq;
+  const uiModel = track.confirmedUiModel;
+  const metaModel = track.confirmedMetaModel;
+  if (track.inFlight === 0) modelSwitchTracks.delete(sessionId);
+  return { shouldRollback: isLatest, uiModel, metaModel };
+}
+
+/** 该会话是否仍有本地在途的 setModel 请求。 */
+export function hasInFlightModelSwitch(sessionId: string): boolean {
+  return (modelSwitchTracks.get(sessionId)?.inFlight ?? 0) > 0;
+}
 
 /** 变更面板点击的解析序号：异步多根解析返回时只允许最新一次点击落地。 */
 export const changePreviewSeq = new Map<string, number>();
@@ -428,6 +494,7 @@ export function cleanupSessionRuntime(sessionId: string): void {
   clearSwarmRefreshSeq(sessionId);
   hydrateSeq.delete(sessionId);
   inFlightHydrate.delete(sessionId);
+  modelSwitchTracks.delete(sessionId);
   if (deferredEvict?.blockedBySessionId === sessionId) {
     flushDeferredEvictSessionHistories();
   }

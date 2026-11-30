@@ -9,12 +9,15 @@
  * 列表只显示静态别名」的竞态）。
  */
 
-import { useEffect } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 
 import type { DshCatalog, EngineConfigsSnapshot, EngineId, OmpCatalog, OpencodeCatalog } from '@shared/types';
 import {
+  engineModelCatalogKnown,
   engineModelDefault,
+  engineModelDefaultEffort,
   engineModelEfforts,
+  engineModelKnown,
   enumerateEngineModelOptions,
   type EngineModelSource,
   type ModelOption,
@@ -32,8 +35,13 @@ export interface EngineCatalogs {
   dshCatalog: DshCatalog | null;
   modelOptions(engine: EngineId): ModelOption[];
   defaultModel(engine: EngineId): string;
+  defaultEffort(engine: EngineId, modelId: string): string | undefined;
   /** 该引擎+模型支持的思考档位（无声明 → 空数组 = 控件禁用）。 */
   effortOptions(engine: EngineId, modelId: string): string[];
+  /** 引擎对应的底层模型目录是否已就绪。 */
+  catalogKnown(engine: EngineId): boolean;
+  /** 指定引擎+模型是否命中当前已加载目录（区分目录内明确无档位与目录外幽灵模型）。 */
+  modelKnown(engine: EngineId, modelId: string): boolean;
 }
 
 /** 引擎目录数据源 hook。`active` = 是否触发一次懒刷新与目录拉取（面板打开时传 true）。 */
@@ -52,10 +60,25 @@ export function useEngineCatalogs(active: boolean): EngineCatalogs {
   const settings = useChatStore((s) => s.settings);
   const lang = settings?.language ?? 'zh';
 
-  const source: EngineModelSource = { snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, settings, lang };
-  const modelOptions = (engine: EngineId): ModelOption[] => enumerateEngineModelOptions(engine, source);
-  const defaultModel = (engine: EngineId): string => engineModelDefault(engine, source);
-  const effortOptions = (engine: EngineId, modelId: string): string[] => engineModelEfforts(engine, modelId, source);
+  const source: EngineModelSource = useMemo(
+    () => ({ snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, settings, lang }),
+    [snap, ocCatalog, ompCatalog, dshCatalog, piModels, antigravityModels, settings, lang],
+  );
+  const modelOptions = useCallback((engine: EngineId): ModelOption[] => enumerateEngineModelOptions(engine, source), [source]);
+  const defaultModel = useCallback((engine: EngineId): string => engineModelDefault(engine, source), [source]);
+  const defaultEffort = useCallback(
+    (engine: EngineId, modelId: string): string | undefined => engineModelDefaultEffort(engine, modelId, source),
+    [source],
+  );
+  const effortOptions = useCallback(
+    (engine: EngineId, modelId: string): string[] => engineModelEfforts(engine, modelId, source),
+    [source],
+  );
+  const catalogKnown = useCallback((engine: EngineId): boolean => engineModelCatalogKnown(engine, source), [source]);
+  const modelKnown = useCallback(
+    (engine: EngineId, modelId: string): boolean => engineModelKnown(engine, modelId, source),
+    [source],
+  );
 
   useEffect(() => {
     if (!active) return;
@@ -71,7 +94,10 @@ export function useEngineCatalogs(active: boolean): EngineCatalogs {
     void loadAntigravityCatalog();
   }, [active, loadOpencodeCatalog, loadOmpCatalog, loadDshCatalog, loadAntigravityCatalog, refreshEngineConfigsTracked]);
 
-  return { snap, ocCatalog, ompCatalog, dshCatalog, modelOptions, defaultModel, effortOptions };
+  return useMemo(
+    () => ({ snap, ocCatalog, ompCatalog, dshCatalog, modelOptions, defaultModel, defaultEffort, effortOptions, catalogKnown, modelKnown }),
+    [snap, ocCatalog, ompCatalog, dshCatalog, modelOptions, defaultModel, defaultEffort, effortOptions, catalogKnown, modelKnown],
+  );
 }
 
 /** 「引擎 · 模型」展示位（赛马角色行/产物芯片/泳道头部/审计卡）的统一取数：
@@ -81,5 +107,8 @@ export function useEngineCatalogs(active: boolean): EngineCatalogs {
 export function useEngineModelLabel(): (engine: EngineId | undefined, modelId: string | undefined) => string {
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
-  return (engine, modelId) => engineRoleModelLabel(engine, modelId, claudeLabels, lang, { short: true });
+  return useCallback(
+    (engine, modelId) => engineRoleModelLabel(engine, modelId, claudeLabels, lang, { short: true }),
+    [claudeLabels, lang],
+  );
 }

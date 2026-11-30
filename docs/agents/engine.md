@@ -6,7 +6,7 @@
 
 ## 契约
 
-29. **子代理任务卡动效赋能与极简紧凑状态机（强制）**：子代理卡片（`TaskCard`）双端严禁堆叠 `Delegating`、`Done` 或免审批（`autoApproved`）等冗余标签；执行态统一通过左侧 Bot 圆片挂载微型金色引力星轨 + 3 颗错峰脉冲星芒公转绕转（`engine-orbit-ring` + `brand-sparkle`），将 50~60px 横向空间全量释放给任务标题防截断；完成态静默收敛为纤细边框与静态中性浅底图标（去 Done，仅异常显式标红 Failed/标灰 Canceled），展开首位呈现性能指标与结论摘要。
+29. **子代理任务卡动效赋能与极简紧凑状态机（强制）**：子代理卡（`TaskCard`）双端严禁堆叠 `Delegating` 或免审批冗余标；执行态由左圆片挂载金色星轨与脉冲星芒（`engine-orbit-ring`+`brand-sparkle`）让位标题；真完成态左圆片转浅绿底绿图标（`bg-ok/10 text-ok`）并右显绿色对号 `已完成`/`Done`（`bgFallbackSettled`/`detached`/回执/proposed 绝不亮绿标，异常显 `Failed`/灰 `Canceled`），展开首位呈指标与摘要。
 
 62. **引擎会话级状态跨端投影规范（强制）**：桌面端 Composer 级引擎状态面（如 GoalBar 的 goal 状态）在手机端的可见性必须经 `SessionRuntimeView`（或专用 RPC 推送）投影同语义数据——引擎事件喂值、complete/clear 置 null、生命周期（展示/互斥/收起）双端同语义，严禁只做桌面渲染层本地态导致手机端状态面整体缺失（2026-09-06 GoalStatusPill 补齐前即此病：goal 只能在手机端发出、发出后无任何在途感知）。
 
@@ -296,3 +296,5 @@
 691. **引擎升级默认放行与一键回退契约（强制）**：认证清单只是开发者回归基线，**不得**作为用户侧升级的默认闸门 —— `IPC.engineCliUpdate` 缺省 `allowUncertified: true`，弹窗按 `assessUpgradeCompatibility` 六档只做非阻塞提示（`below-tested` 严禁说成「高于最近实测」），运行版本严格高于实测基线时 `shouldEnableFlightRecorder` 自动开内存环形缓冲护航。一键回退唯一入口 `runEngineCliRollback` 必须由主进程按 `targetVersion` 重新解析计划（`skipLatestCheck`，不信任渲染层命令 / 包名 / 备份路径），目标必须命中重算后的 `rollbackTargets`（previous 优先于 tested、去重且严格低于当前版本）；原生 `.bak` 只许同目录、命名 `<target>.<ver>.bak(\.\d+)?` 的非软链普通文件（备份用独立副本而非硬链接，恢复走临时副本 + 原子 rename），回退失败绝不套娃二次回滚，进入 `running` 时立刻清掉陈旧 `queued` 项防 30s sweep 反向回放。回归锚点：`src/main/engine/cliUpdateRollback.test.ts`、`src/main/engine/cliUpdateHistory.test.ts`、`src/main/engine/runtimeWire/flightRecorder.test.ts`、`src/renderer/src/components/EngineCliVersionSection.test.tsx`。
 
 722. **子代理完成通知按轮次去重与复醒换波次键契约（强制）**：同一条完成通知跨通道只许结算一次，去重键必须带轮次 —— 原生子代理「`childId` + 协议头 `timestamp` + 正文摘要」，Swarm 唤醒 `scope#swarm:<seq>`，失败带 `timestamp`；裸 `childId` 只回答「是否已归属」，禁作永久键。历史已结清成员被**成功**的 `send_message` 复醒时递增波次、以 `${childId}#wave:<N>` 重登后台账本并重开 `in_progress`；转录窗口扫描禁止跨过终结 `PLANNER_RESPONSE(toolCalls: [])` 去读下一回合。锚点：`antigravitySubagentController.test.ts` / `antigravitySubagentLifecycle.test.ts` / `antigravityTranscriptWatch.test.ts`。
+
+734. **引擎模型 / 思考深度 / DSH 模式默认值解析单一真源与写回三语义契约（强制）**：凡「选某引擎模型 / 思考深度 / DSH 模式」的界面与运行期入口（XAgent、定时任务、赛马设置·发令·调参、会话新建与切引擎）一律经 `@shared/engineTargetDefaults` 的 `resolveEngineTargetDefaults` 解析（显式覆盖 → `settings.engineDefaults` → 目录默认 → 可选末档），严禁各面板自写默认链，严禁再列「跟随引擎默认 / 跟随默认 / 默认（最大档）」哨兵项。能力判据必须区分「命中目录且 `efforts: []`」与「目录未加载 / 目录外 / 已隐藏」（`modelEffortsKnown` / `engineModelKnown`）：前者可清陈旧档位，后者保留已存档位。写回三语义各有唯一出口：XAgent 归 `undefined`（省略即继承）、赛马设置面归 `''`（merge 清除语义）、定时任务与赛马发令/调参物化具体快照（`materializeTargetOverride`）；定时任务不得存空值指望运行期再读设置，忙碌会话换模必须随队列延到出队前（失败 fail-closed），禁止在在途回合中直接 `setModel`。锚点：`engineTargetDefaults.test.ts` / `useEngineTargetResolver.test.tsx` / `useCronEditorController.test.tsx` / `raceRoleModel.test.ts`。

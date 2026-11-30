@@ -16,7 +16,18 @@ import { validateCronExpr } from '@shared/cronFmt';
 import { taskTargetIds } from '@shared/cronTargets';
 import { resolveEffectiveDshPreset } from '@shared/dshPresets';
 import { engineSupportsAgentPreset } from '@shared/engineCapabilities';
+import {
+  materializeTargetOverride,
+  type EngineResolvedTargetFields,
+  type EngineTargetSelectionLike,
+  type MaterializedTargetOverride,
+} from '@shared/engineTargetDefaults';
 import type { EngineId } from '@shared/types';
+
+export type CronDefaultsResolver = (
+  engine: EngineId | (string & {}),
+  target?: EngineTargetSelectionLike,
+) => EngineResolvedTargetFields;
 
 export type CronBindMode = 'headless' | 'bound';
 export type CronEngineMode = 'follow' | 'switch';
@@ -53,6 +64,8 @@ export interface UseCronEditorControllerOptions<TTask extends CronTaskLike> {
   readonly dshPresets: readonly { readonly id: string; readonly isDefault?: boolean }[];
   readonly dshDefaultPreset?: string;
   readonly engineDefaults?: Readonly<Partial<Record<string, { readonly modelId?: string; readonly effort?: string }>>>;
+  /** 可选：统一解析默认模型/思考档位/DSH 预设，使切引擎、切模型与提交时物化完整快照。 */
+  readonly resolveEngineDefaults?: CronDefaultsResolver;
   readonly workspaces: readonly { readonly id: string }[];
   readonly archivedLookup: (sessionId: string) => boolean;
   readonly cronParallelConcurrency: number;
@@ -95,20 +108,18 @@ export function useCronEditorController<TTask extends CronTaskLike>({
   dshPresets,
   dshDefaultPreset,
   engineDefaults,
+  resolveEngineDefaults,
   workspaces,
   archivedLookup,
   cronParallelConcurrency,
   saveParallelConcurrency,
   defaultOnceAt,
 }: UseCronEditorControllerOptions<TTask>) {
-  const [bindMode, setBindMode] = useState<CronBindMode>(() =>
+  const [bindMode, setBindModeState] = useState<CronBindMode>(() =>
     task.sessionId || task.sessionIds?.length ? 'bound' : 'headless',
   );
   const bound = bindMode === 'bound';
   const targets = useMemo(() => taskTargetIds(task), [task.sessionId, task.sessionIds]);
-  const setTargets = (ids: string[]): void => {
-    onChange({ ...task, sessionId: undefined, sessionIds: ids });
-  };
   const [pickerOpen, setPickerOpen] = useState(false);
 
   const [concDraft, setConcDraft] = useState(() => String(cronParallelConcurrency));
@@ -121,13 +132,10 @@ export function useCronEditorController<TTask extends CronTaskLike>({
     if (next !== cronParallelConcurrency) saveParallelConcurrency(next);
   };
 
-  const [engineMode, setEngineMode] = useState<CronEngineMode>(() =>
+  const [engineMode, setEngineModeState] = useState<CronEngineMode>(() =>
     task.switchEngine ? 'switch' : 'follow',
   );
   const handoverMode: CronHandoverMode = task.handover === 'full-or-fail' ? 'fail' : 'auto';
-  const setHandover = (m: string): void => {
-    onChange({ ...task, handover: m === 'fail' ? 'full-or-fail' : undefined });
-  };
 
   const anyTargetArchived = targets.some((id) => archivedLookup(id));
 
@@ -140,14 +148,26 @@ export function useCronEditorController<TTask extends CronTaskLike>({
 
   const taskRef = useRef(task);
   taskRef.current = task;
+  const commitTask = (next: TTask): void => {
+    taskRef.current = next;
+    onChange(next);
+  };
+
+  const setTargets = (ids: string[]): void => {
+    commitTask({ ...taskRef.current, sessionId: undefined, sessionIds: ids });
+  };
+  const setHandover = (m: string): void => {
+    commitTask({ ...taskRef.current, handover: m === 'fail' ? 'full-or-fail' : undefined });
+  };
 
   const switchKind = (k: CronScheduleKind): void => {
     setKind(k);
-    if (k === 'once' && task.onceAt == null) {
-      onChange({ ...task, onceAt: defaultOnceAt(), onceAfter: task.onceAfter ?? 'disable' });
+    const cur = taskRef.current;
+    if (k === 'once' && cur.onceAt == null) {
+      commitTask({ ...cur, onceAt: defaultOnceAt(), onceAfter: cur.onceAfter ?? 'disable' });
     }
-    if (k === 'repeat' && !crons.some((c) => c.trim())) {
-      onChange({ ...task, crons: ['0 9 * * *'], cron: '0 9 * * *' });
+    if (k === 'repeat' && !(cur.crons?.length ? cur.crons : [cur.cron]).some((c) => c.trim())) {
+      commitTask({ ...taskRef.current, crons: ['0 9 * * *'], cron: '0 9 * * *' });
     }
   };
 
@@ -162,45 +182,127 @@ export function useCronEditorController<TTask extends CronTaskLike>({
 
   const effectiveDshPreset = dshPresetFor(targetEngine, task.agentPreset);
 
+  const snapshotFor = (
+    engine: EngineId | (string & {}) | undefined,
+    target?: EngineTargetSelectionLike,
+  ): MaterializedTargetOverride => {
+    if (!engine) return { modelId: undefined, effort: undefined, agentPreset: undefined };
+    if (resolveEngineDefaults) {
+      const snap = materializeTargetOverride(resolveEngineDefaults(engine, target));
+      return {
+        modelId: snap.modelId,
+        effort: snap.effort,
+        agentPreset: dshPresetFor(engine, snap.agentPreset ?? target?.agentPreset),
+      };
+    }
+    const defaults = engineDefaults?.[engine];
+    const modelId = target?.modelId?.trim() || defaults?.modelId?.trim() || undefined;
+    const effort = target?.effort?.trim() || defaults?.effort?.trim() || undefined;
+    return {
+      modelId,
+      effort,
+      agentPreset: dshPresetFor(engine, target?.agentPreset),
+    };
+  };
+
+  const setBindMode = (nextMode: CronBindMode): void => {
+    if (nextMode === bindMode) return;
+    setBindModeState(nextMode);
+    const cur = taskRef.current;
+    if (nextMode === 'headless') {
+      // 切回无头模式时清理旧 switchEngine，避免再切回 bound/switch 时把无头引擎模型带到旧 switchEngine。
+      const snap = snapshotFor(cur.engine);
+      commitTask({
+        ...cur,
+        switchEngine: undefined,
+        agentPreset: snap.agentPreset,
+        modelId: snap.modelId,
+        effort: snap.effort,
+      });
+    } else if (engineMode === 'switch' && cur.switchEngine) {
+      const snap = snapshotFor(cur.switchEngine);
+      commitTask({
+        ...cur,
+        agentPreset: snap.agentPreset,
+        modelId: snap.modelId,
+        effort: snap.effort,
+      });
+    }
+  };
+
+  const setEngineMode = (nextMode: CronEngineMode): void => {
+    if (nextMode === engineMode) return;
+    setEngineModeState(nextMode);
+    const cur = taskRef.current;
+    if (nextMode === 'switch' && cur.switchEngine) {
+      const snap = snapshotFor(cur.switchEngine);
+      commitTask({
+        ...cur,
+        agentPreset: snap.agentPreset,
+        modelId: snap.modelId,
+        effort: snap.effort,
+      });
+    }
+  };
+
   const switchHeadlessEngine = (engine: TTask['engine']): void => {
-    if (engine === task.engine) return;
-    const defaults = engine ? engineDefaults?.[engine] : undefined;
-    onChange({
-      ...task,
+    const cur = taskRef.current;
+    if (engine === cur.engine && !cur.switchEngine) return;
+    const snap = snapshotFor(engine);
+    commitTask({
+      ...cur,
       engine,
-      agentPreset: dshPresetFor(engine, task.agentPreset),
-      modelId: defaults?.modelId || '',
-      effort: defaults?.effort || undefined,
+      switchEngine: undefined,
+      agentPreset: snap.agentPreset,
+      modelId: snap.modelId,
+      effort: snap.effort,
     });
   };
 
   const switchBoundEngine = (engine: TTask['switchEngine']): void => {
-    const defaults = engine ? engineDefaults?.[engine] : undefined;
-    onChange({
-      ...task,
+    const cur = taskRef.current;
+    const snap = snapshotFor(engine);
+    commitTask({
+      ...cur,
       switchEngine: engine,
-      agentPreset: dshPresetFor(engine, task.agentPreset),
-      modelId: defaults?.modelId || '',
-      effort: defaults?.effort || undefined,
+      agentPreset: snap.agentPreset,
+      modelId: snap.modelId,
+      effort: snap.effort,
     });
   };
 
   const applyModelSelection = (id: string, nextEffortOptions: readonly string[]): void => {
+    const cur = taskRef.current;
+    if (targetEngine && resolveEngineDefaults) {
+      const trimmedId = id.trim();
+      const keptEffort =
+        trimmedId && cur.effort && (!nextEffortOptions.length || nextEffortOptions.includes(cur.effort))
+          ? cur.effort
+          : undefined;
+      const snap = snapshotFor(targetEngine, {
+        modelId: trimmedId || undefined,
+        effort: keptEffort,
+        agentPreset: cur.agentPreset,
+      });
+      commitTask({ ...cur, modelId: snap.modelId, effort: snap.effort });
+      return;
+    }
     const clearEffort =
-      task.effort && nextEffortOptions.length && !nextEffortOptions.includes(task.effort);
-    onChange(
+      cur.effort && nextEffortOptions.length && !nextEffortOptions.includes(cur.effort);
+    commitTask(
       clearEffort
-        ? { ...task, modelId: id || undefined, effort: undefined }
-        : { ...task, modelId: id || undefined },
+        ? { ...cur, modelId: id || undefined, effort: undefined }
+        : { ...cur, modelId: id || undefined },
     );
   };
 
   const targetMode = deriveCronTargetMode(task, workspaces);
   const selectTarget = (val: string): void => {
+    const cur = taskRef.current;
     if (val === '__custom__') {
-      onChange({ ...task, workspaceId: undefined, cwd: task.cwd || '' });
+      commitTask({ ...cur, workspaceId: undefined, cwd: cur.cwd || '' });
     } else {
-      onChange({ ...task, workspaceId: val || undefined, cwd: '' });
+      commitTask({ ...cur, workspaceId: val || undefined, cwd: '' });
     }
   };
 
@@ -265,26 +367,30 @@ export function useCronEditorController<TTask extends CronTaskLike>({
             };
 
     if (bound) {
+      const snap = engineMode === 'switch' ? snapshotFor(cur.switchEngine, cur) : undefined;
       return {
         ...scheduled,
         sessionId: undefined,
         sessionIds: targets,
         switchEngine: engineMode === 'switch' ? cur.switchEngine : undefined,
-        agentPreset: dshPresetFor(engineMode === 'switch' ? cur.switchEngine : undefined, cur.agentPreset),
-        modelId: engineMode === 'switch' ? cur.modelId || undefined : undefined,
-        effort: engineMode === 'switch' ? cur.effort || undefined : undefined,
+        agentPreset: snap?.agentPreset,
+        modelId: snap?.modelId,
+        effort: snap?.effort,
         handover: engineMode === 'switch' && cur.switchEngine ? handoverValue : undefined,
         serial: cur.serial ? true : undefined,
         stopOnError: cur.serial && cur.stopOnError ? true : undefined,
       };
     }
 
+    const snap = snapshotFor(cur.engine, cur);
     return {
       ...scheduled,
       sessionId: undefined,
       sessionIds: undefined,
       switchEngine: undefined,
-      agentPreset: dshPresetFor(cur.engine, cur.agentPreset),
+      agentPreset: snap.agentPreset,
+      modelId: snap.modelId,
+      effort: snap.effort,
       handover: undefined,
       serial: undefined,
       stopOnError: undefined,
@@ -312,6 +418,7 @@ export function useCronEditorController<TTask extends CronTaskLike>({
     targetEngine,
     dshPresetFor,
     effectiveDshPreset,
+    snapshotFor,
     switchHeadlessEngine,
     switchBoundEngine,
     applyModelSelection,

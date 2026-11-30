@@ -2,11 +2,11 @@
  * SettingsRace — 桌面设置页「赛马」分类配置面板（各角色默认 + AI 初审，顺序对齐发起赛马）。
  *
  * 与手机端 `RaceSettingsPanel` 读写同一份 `AppSettings.race`（契约 488）：
- * - 发起面板打开时以此预填；空模型/空档位代表跟随引擎默认模型 / 最大思考档；
+ * - 发起面板打开时以此预填；空模型/空档位表示跟随「引擎设置默认 → 模型目录默认 → 最高档」；
  * - 执行者（Builder）支持预设 DSH 模式（standard / minimal），只读角色配 DSH 时展示只读标准模式锁形附翼（契约 261）。
  */
 
-import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 
 import {
   DEFAULT_MAX_REPAIR_ROUNDS,
@@ -50,7 +50,13 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
     () => [race.roles.preJudge?.engine, ...RACE_ROLES.map((r) => race.roles[r]?.engine)],
     [race.roles],
   );
-  const { modelOptions, effortOptions } = useEngineRoleSelection({ enabled: true, engines: watchedEngines });
+  const { modelOptions, resolveTarget } = useEngineRoleSelection({ enabled: true, engines: watchedEngines });
+  // 与发令物化对齐：目录内明确无思考档的模型清除陈旧 effort，有档位或目录外模型保留原值。
+  const resolveRaceSettingsTarget = useCallback<typeof resolveTarget>(
+    (engine, target, options) =>
+      resolveTarget(engine, target, { unknownEffortPolicy: 'clear-when-no-efforts', ...options }),
+    [resolveTarget],
+  );
 
   const preJudgeTabRefs = useRef<Partial<Record<RacePreJudgeMode, HTMLButtonElement | null>>>({});
   const [preJudgePill, setPreJudgePill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
@@ -67,15 +73,20 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
     acc[role] = race.roles[role] ?? { engine: defaultFallbackEngine, modelId: '', effort: '' };
     return acc;
   }, {});
-  /** 设置面：空模型/空档位 = 跟随引擎默认，故换引擎/模型时清空这两项。 */
+  /** 设置面：选回当前引擎默认模型/思考深度时归一为空串（随引擎设置联动），显式覆盖则按实值保存。 */
   const onRowChange = (role: RaceRole, p: Partial<RaceRoleRowValue>): void => {
     const cur: RaceRoleDefaultSetting = race.roles[role] ?? { engine: defaultFallbackEngine, modelId: '', effort: '' };
+    const nextEngine = p.engine ?? cur.engine;
+    const resolved = resolveRaceSettingsTarget(nextEngine, { modelId: p.modelId !== undefined ? p.modelId : cur.modelId });
     commit({
       race: {
         ...race,
         roles: {
           ...race.roles,
-          [role]: applyFollowDefaultRolePatch(role, cur, p),
+          [role]: applyFollowDefaultRolePatch(role, cur, p, {
+            defaultModelId: resolved.defaultModelId,
+            defaultEffort: resolved.defaultEffort,
+          }),
         },
       },
     });
@@ -86,10 +97,9 @@ export function RacePane({ settings, commit }: RacePaneProps): JSX.Element {
       roles={roles}
       values={values}
       modelOptions={modelOptions}
-      effortOptions={effortOptions}
+      resolveTarget={resolveRaceSettingsTarget}
       engineOrder={engineOrder}
       availability={raceAvailability}
-      mode="followDefault"
       onChange={onRowChange}
     />
   );
