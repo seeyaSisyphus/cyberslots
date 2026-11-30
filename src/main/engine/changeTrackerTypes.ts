@@ -51,9 +51,19 @@ export interface SessionState {
   /** 回合落账时该文件的 blob hash（afterHash）；用于 list() 判定「回合外又被改」
    *  （externalModified）。key 与 touched 同为规范化绝对路径。 */
   lastWriteHash: Map<string, string>;
+  /** 已知无影子基线的受保护文件（规范化绝对路径，如基线前已被 .gitignore 忽略的 E2 文件）：
+   *  即使后续取消忽略或加否定规则，回退轨（revert / undoRevert / race）也绝不允许将其当作新建删除或按空基线合并。 */
+  protectedUntracked: Set<string>;
+  /** 已证实由本会话新建的文件（规范化绝对路径，仅凭写前磁盘确无此文件 / 新建 patch 回执 / 显式创建语义登记）：
+   *  用于区分「新建时恰好在 .gitignore 中、后取消忽略」的明确新文件与「基线存在性不可知」的预存文件。 */
+  confirmedCreated: Set<string>;
+  /** `confirmedCreated` 对应的文件身份签名（防两次巡检之间「外部删盘+同名重建」ABA 误删外部文件）。 */
+  confirmedCreatedMeta: Map<string, CreatedFileIdentity>;
   /** 反悔快照（undoRevert/revert 动手前的全 tree hash + 本次实际还原文档清单，
-   *  单槽覆盖）——误确认恢复用；files 供变更面板「撤销回退」入口（undoLastRevert）。 */
-  lastUndoSafety?: { hash: string; ts: number; files?: string[] };
+   *  单槽覆盖）——误确认恢复用；files 供变更面板「撤销回退」入口（undoLastRevert）；
+   *  confirmedCreated 记录本次被回退删盘的新建文件，供 undoLastRevert 恢复新建豁免；
+   *  deletedFiles 记录本次被回退删盘的全部文件，供 undoLastRevert 拒绝覆盖回退后外部新建文件。 */
+  lastUndoSafety?: { hash: string; ts: number; files?: string[]; confirmedCreated?: string[]; deletedFiles?: string[] };
   /** 最近/当前回合是否出现过可能写工作区文件的工具。 */
   fallbackEligible?: boolean;
   /** 存在尚未 turn.ended 却因会话关闭被丢弃的脏在途回合（跨重启持久化，fail-closed）。 */
@@ -101,6 +111,8 @@ export interface TurnRecord {
   eventFiles?: string[];
   ts: number;
   stats?: Record<string, TurnFileStat>;
+  toolKeys?: string[];
+  verifiedCreatedFiles?: string[];
 }
 
 /** 审计口径候选。 */
@@ -116,12 +128,12 @@ export interface AcceptedChange {
   adds: number;
   dels: number;
   ts: number;
+  /** 影子 git 无基线（嵌套仓/目录外/被 .gitignore 排除的强跟文件）：保留 accepted 留痕但绝不伪装成有影子 diff。 */
+  tracked?: false;
 }
 
-/** 进行中回合的内存态（不落盘）：开始前快照 + 本回合编辑事件直报的文件。 */
-export interface PendingTurn {
-  hash: string;
-  ts: number;
+/** 回合内归因缓冲（`PendingTurn` 与 `onTurnStart` 快照等待窗 `InFlightTurnStart` 共用，确保无损折叠与失败回收同构）。 */
+export interface TurnAttributionBuffer {
   files: Set<string>;
   allowUnattributed: boolean;
   toolPaths?: Map<string, Set<string>>;
@@ -130,27 +142,61 @@ export interface PendingTurn {
   shellNamed?: Set<string>;
   shellNamedByTool?: Map<string, Set<string>>;
   successOwners?: Map<string, Set<string>>;
+  completedEditOwners?: Map<string, Set<string>>;
+  opaqueWriterKeys?: Set<string>;
   newTouched?: Set<string>;
+  confirmedNewFiles?: Set<string>;
+  confirmedCreatedOwners?: Map<string, Set<string>>;
+  /** 写前 !existsSync 登记的新建工具集合（一次性补采 confirmedCreatedMeta 凭证，消费即删）。 */
+  pendingCreateStampOwners?: Map<string, Set<string>>;
+  /** 写前 in_progress 已通过 matchesFileIdentity 复核的工具集合（一次性刷新 confirmedCreatedMeta 凭证，消费即删）。 */
+  reconfirmedCreatedOwners?: Map<string, Set<string>>;
+  /** 写前 in_progress 通过身份复核时缓存的 UTF-8 原文，用于终态时即时校验 replace/patch 回执（防终态前 ABA）。 */
+  reconfirmedCreatedPreText?: Map<string, string>;
   anySuccessfulMutation?: boolean;
   receipts?: Map<string, EditReceipt[]>;
   receiptless?: Set<string>;
   receiptDropped?: Set<string>;
+  /** 同路径曾有多个写者并发处于未终态（落盘顺序不可确定，含回执时禁止按登记序回放洗白）。 */
+  concurrentEditPaths?: Set<string>;
   opaqueWrites?: boolean;
+}
+
+/** 进行中回合的内存态（不落盘）：开始前快照 + 本回合编辑事件直报的文件。 */
+export interface PendingTurn extends TurnAttributionBuffer {
+  hash: string;
+  ts: number;
   closed?: boolean;
   seq?: number;
+  intentId?: number;
   windows?: Map<string, FileToolWindow>;
 }
 
-/** `onTurnStart` 异步 awaitRebind/snapshot 窗口内暂存的回合写信号，快照完成后折叠进 `PendingTurn`。 */
-export interface InFlightTurnStart {
+export interface CreatedFileIdentity {
+  dev: number;
+  ino: number;
+  birthtimeMs: number;
+  ctimeMs: number;
+  mtimeMs: number;
+  size: number;
+  contentHash: string;
+}
+
+/** `onTurnStart` / `rebindRoot` 异步快照等待窗内暂存的回合写信号与工具归因，快照完成后无损折叠进 `PendingTurn`。 */
+export interface InFlightTurnStart extends TurnAttributionBuffer {
   readonly id: symbol;
-  allowUnattributed: boolean;
+  readonly intentId?: number;
+  readonly root: string;
+  readonly createdAt: number;
   opaqueWrites: boolean;
   anySuccessfulMutation: boolean;
   hasMutation: boolean;
+  closed?: boolean;
   readonly mutationTools: Set<string>;
   readonly shellNamed: Set<string>;
   readonly files: Set<string>;
+  windows?: Map<string, FileToolWindow>;
+  promise?: Promise<void>;
 }
 
 export interface FileToolWindow {
@@ -164,6 +210,8 @@ export interface WriteIntent {
   start: number;
   end: number | null;
   owner?: PendingTurn;
+  /** 尚未安装成 PendingTurn 的在途启动/换根归属；安装 PendingTurn 时原子迁移到 `owner`。 */
+  inFlightOwner?: InFlightTurnStart;
 }
 
 export type DiffEntry = { adds: number; dels: number; status: FileStatus };
@@ -182,7 +230,11 @@ export interface IndexedTurn {
   turn: TurnRecord;
 }
 
-export type ScopedMerge = { kind: 'noop' } | { kind: 'write'; content: string } | { kind: 'delete' } | { kind: 'conflict' };
+export type ScopedMerge =
+  | { kind: 'noop' }
+  | { kind: 'write'; content: string; expectedIdentity?: CreatedFileIdentity | null }
+  | { kind: 'delete'; expectedIdentity?: CreatedFileIdentity | null }
+  | { kind: 'conflict' };
 
 export const MAX_MARKS = 100;
 export const MAX_TURNS = 200;

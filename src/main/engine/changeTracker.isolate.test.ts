@@ -227,6 +227,9 @@ describe('ChangeTracker.inspectForIsolate', () => {
       suspectTurns: [],
       evidence: new Map(),
       lastWriteHash: new Map(),
+      protectedUntracked: new Set(),
+      confirmedCreated: new Set(),
+      confirmedCreatedMeta: new Map(),
       linked: new Map(),
       nextTurnSeq: 2,
     });
@@ -240,6 +243,9 @@ describe('ChangeTracker.inspectForIsolate', () => {
       suspectTurns: [],
       evidence: new Map(),
       lastWriteHash: new Map(),
+      protectedUntracked: new Set(),
+      confirmedCreated: new Set(),
+      confirmedCreatedMeta: new Map(),
       linked: new Map([
         [childSid, root],
         [corruptChildSid, root],
@@ -343,6 +349,9 @@ describe('ChangeTracker.inspectForIsolate', () => {
       suspectTurns: [],
       evidence: new Map(),
       lastWriteHash: new Map(),
+      protectedUntracked: new Set(),
+      confirmedCreated: new Set(),
+      confirmedCreatedMeta: new Map(),
       linked: new Map([[childA, root]]),
       nextTurnSeq: 2,
     });
@@ -365,6 +374,9 @@ describe('ChangeTracker.inspectForIsolate', () => {
       suspectTurns: [],
       evidence: new Map(),
       lastWriteHash: new Map(),
+      protectedUntracked: new Set(),
+      confirmedCreated: new Set(),
+      confirmedCreatedMeta: new Map(),
       linked: new Map([
         [childB, childBRefusedRoot],
         [sid, root], // 环回防死循环
@@ -381,6 +393,9 @@ describe('ChangeTracker.inspectForIsolate', () => {
       suspectTurns: [],
       evidence: new Map(),
       lastWriteHash: new Map(),
+      protectedUntracked: new Set(),
+      confirmedCreated: new Set(),
+      confirmedCreatedMeta: new Map(),
       linked: new Map(),
       nextTurnSeq: 2,
     });

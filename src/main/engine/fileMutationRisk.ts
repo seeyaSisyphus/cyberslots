@@ -87,6 +87,8 @@ export interface EditReceipt {
   patch?: string;
   /** `*** Begin Patch` 等无 `\ No newline at end of file` 语法的格式允许末尾换行弹性匹配。 */
   allowNoTrailingNewline?: boolean;
+  /** 仅由明确新建文件的补丁语法置 true（`*** Add File:` 或 unified diff 旧侧 `/dev/null`）；普通整文件 Write 不可置 true。 */
+  created?: true;
 }
 
 /** 明确是「整文件写入」的工具名（小写比较）。 */
@@ -287,6 +289,7 @@ function parseBeginPatchReceipts(patchText: string, toolCallId: string): EditRec
         kind: 'full',
         newText: body.length > 0 ? `${body.map((l) => l.slice(1)).join('\n')}\n` : '',
         allowNoTrailingNewline: true,
+        created: true,
       });
     } else if (op === 'Update') {
       const patch = body.join('\n').trim();
@@ -323,10 +326,11 @@ function parseUnifiedDiffReceipts(patchText: string, toolCallId: string, fallbac
     while (i < lines.length && !/^(?:diff --git |--- )/.test(lines[i]!)) {
       body.push(lines[i++]!);
     }
+    const isNewFile = oldRaw === '/dev/null';
     const path = /^(?:\/dev\/null|a\/)/.test(oldRaw) && newRaw.startsWith('b/') ? newRaw.slice(2) : newRaw;
     const patch = body.join('\n').trim();
     if (newRaw !== '/dev/null' && path && patch.includes('@@')) {
-      out.push({ path, toolCallId, kind: 'patch', newText: '', patch });
+      out.push({ path, toolCallId, kind: 'patch', newText: '', patch, ...(isNewFile ? { created: true } : {}) });
     }
   }
   return out;
@@ -814,11 +818,17 @@ function globRegExp(pattern: string): RegExp {
   return new RegExp(`^${source}$`);
 }
 
-/** 具名文件、目录后代及受限 glob 的统一匹配；`.` 代表整棵工作树。 */
-export function shellPathMatches(named: ReadonlySet<string>, rel: string): boolean {
-  const normalizedRel = rel.replace(/\\/g, '/').replace(/^\.\//, '');
+const FLAVOR_SEP_NORMALIZER: Record<string, (p: string) => string> = {
+  '\\': (p) => p.replace(/\\/g, '/'),
+  '/': (p) => p,
+};
+
+/** 具名文件、目录后代及受限 glob 的统一匹配；`.` 代表整棵工作树。仅在 Windows 路径语义下折叠反斜杠。 */
+export function shellPathMatches(named: ReadonlySet<string>, rel: string, root = ''): boolean {
+  const foldSep = FLAVOR_SEP_NORMALIZER[pathOpsForPaths(root).sep]!;
+  const normalizedRel = foldSep(rel).replace(/^\.\//, '');
   for (const raw of named) {
-    const pattern = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    const pattern = foldSep(raw).replace(/^\.\//, '').replace(/\/+$/, '');
     if (!pattern || pattern === '.') return true;
     if (pattern.includes('*')) {
       if (globRegExp(pattern).test(normalizedRel)) return true;
@@ -901,7 +911,7 @@ export function shellNamedPaths(command: string): string[] {
 export interface ToolAttributionSink {
   noteFileCapable(sessionId: string, toolCallId: string | undefined, status: ToolUpsertEvent['status'], kind: 'shell'): void;
   noteShellPaths(sessionId: string, paths: readonly string[], root: string, opts?: { toolCallId?: string }): void;
-  noteOpaqueWrite(sessionId: string): void;
+  noteOpaqueWrite(sessionId: string, toolCallId?: string): void;
   noteEdit(
     sessionId: string,
     rawPath: string,
@@ -960,7 +970,7 @@ export function trackToolUpsertAttribution(
     const editPaths = mutationPathsForEvent(event);
     const terminalBad = event.status === 'failed' || event.status === 'canceled';
     if (!terminalBad && ((kind === 'task' && !isReadOnlySubagent(event)) || editPaths?.length === 0)) {
-      sink.noteOpaqueWrite(sessionId);
+      sink.noteOpaqueWrite(sessionId, event.toolCallId);
     }
     if (editPaths) {
       const receipts = editReceiptsFor(event);
@@ -994,9 +1004,11 @@ export function successfulSubagentEdits(parentEvent: ToolUpsertEvent): ToolUpser
 function shellEvidencePaths(root: string, rawPath: string, candidates?: readonly string[]): string[] {
   const ops = pathOpsForPaths(root, rawPath);
   const abs = ops.resolve(root, rawPath);
-  const scope = relativePathOr(root, abs).split(/[\\/]/).join('/');
+  const scope = FLAVOR_SEP_NORMALIZER[ops.sep]!(relativePathOr(root, abs));
   const named = new Set([scope]);
-  return (candidates ?? [scope]).filter((rel) => shellPathMatches(named, rel)).map((rel) => ops.join(root, rel));
+  return (candidates ?? [scope])
+    .filter((rel) => shellPathMatches(named, rel, root))
+    .map((rel) => ops.join(root, rel));
 }
 
 export function applyEvidence(

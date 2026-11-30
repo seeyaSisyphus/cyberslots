@@ -258,7 +258,7 @@ describe('gitState 签名与 summarizeChanges 分组聚合（双端共享真源�
     expect(resolveVisibleChanges([uncomm], dismissedCommitted)).toEqual([uncomm]);
   });
 
-  it('summarizeChanges：部分提交只计未提交行数，全部已提交清零待办角标，tracked:false 不计行数', () => {
+  it('summarizeChanges：三态分组（uncommitted / committed / ignored），ignored 独立出列且不计入待办角标与不阻断全已提交态', () => {
     const partial = summarizeChanges([
       entry('a.ts', 10, 2, true, 'staged'),
       entry('b.ts', 5, 1, true, 'partial'),
@@ -267,28 +267,58 @@ describe('gitState 签名与 summarizeChanges 分组聚合（双端共享真源�
       entry('e.ts', 50, 20, true, 'committed'),
       entry('f.ts', 4, 1, true, 'committed', 'accepted'),
     ]);
-    expect(partial.uncommittedCount).toBe(4);
+    expect(partial.uncommittedCount).toBe(3);
     expect(partial.committedCount).toBe(2);
+    expect(partial.ignoredCount).toBe(1);
+    expect(partial.hasIgnored).toBe(true);
     expect(partial.partialCommitted).toBe(true);
     expect(partial.allCommitted).toBe(false);
-    // 待办角标排除 accepted 与 committed：仅 a, b, d = 3
-    expect(partial.pendingCount).toBe(3);
+    expect(partial.allIgnored).toBe(false);
+    // 待办角标排除 accepted、committed 与 ignored：仅 a, b = 2
+    expect(partial.pendingCount).toBe(2);
     // acceptedOnlyCount 只计未提交的 accepted：仅 c = 1
     expect(partial.acceptedOnlyCount).toBe(1);
-    // 部分提交主汇总只计未提交 tracked（a+b+c = +18/−3，排除 d=tracked:false 与 e/f=committed）
+    // 部分提交主汇总只计未提交 tracked（a+b+c = +18/−3，排除 d=ignored 与 e/f=committed）
     expect(partial.activeAdds).toBe(18);
     expect(partial.activeDels).toBe(3);
+    expect(partial.hasActiveTracked).toBe(true);
     expect(partial.totalAdds).toBe(72);
     expect(partial.totalDels).toBe(24);
 
-    const all = summarizeChanges([
+    // 全部已提交 + 1 个已忽略（方案 2A：已忽略不阻断全部已提交态，待办角标清零，行数只计已提交）
+    const committedWithIgnored = summarizeChanges([
       entry('e.ts', 50, 20, true, 'committed'),
       entry('f.ts', 4, 1, true, 'committed'),
+      entry('.env.local', 0, 0, false, 'ignored'),
+      entry('secret.txt', 8, 2, true, 'ignored'),
     ]);
-    expect(all.allCommitted).toBe(true);
-    expect(all.partialCommitted).toBe(false);
-    expect(all.pendingCount).toBe(0);
-    expect(all.activeAdds).toBe(54);
-    expect(all.activeDels).toBe(21);
+    expect(committedWithIgnored.allCommitted).toBe(true);
+    expect(committedWithIgnored.allIgnored).toBe(false);
+    expect(committedWithIgnored.partialCommitted).toBe(false);
+    expect(committedWithIgnored.hasIgnored).toBe(true);
+    expect(committedWithIgnored.committedCount).toBe(2);
+    expect(committedWithIgnored.ignoredCount).toBe(2);
+    expect(committedWithIgnored.pendingCount).toBe(0);
+    expect(committedWithIgnored.activeAdds).toBe(54);
+    expect(committedWithIgnored.activeDels).toBe(21);
+    expect(committedWithIgnored.hasActiveTracked).toBe(true);
+
+    // 仅存在已忽略文件（全忽略态）：allIgnored=true, allCommitted=false, pendingCount=0
+    const allIgnoredUntracked = summarizeChanges([entry('.env.local', 0, 0, false, 'ignored')]);
+    expect(allIgnoredUntracked.allIgnored).toBe(true);
+    expect(allIgnoredUntracked.allCommitted).toBe(false);
+    expect(allIgnoredUntracked.partialCommitted).toBe(false);
+    expect(allIgnoredUntracked.pendingCount).toBe(0);
+    expect(allIgnoredUntracked.ignoredCount).toBe(1);
+    expect(allIgnoredUntracked.hasActiveTracked).toBe(false);
+    expect(allIgnoredUntracked.activeAdds).toBe(0);
+    expect(allIgnoredUntracked.activeDels).toBe(0);
+
+    // 仅存在有基线（场景③）的已忽略文件：hasActiveTracked=true 且暴露真实行数
+    const allIgnoredTracked = summarizeChanges([entry('secret.txt', 6, 2, true, 'ignored')]);
+    expect(allIgnoredTracked.allIgnored).toBe(true);
+    expect(allIgnoredTracked.hasActiveTracked).toBe(true);
+    expect(allIgnoredTracked.activeAdds).toBe(6);
+    expect(allIgnoredTracked.activeDels).toBe(2);
   });
 });

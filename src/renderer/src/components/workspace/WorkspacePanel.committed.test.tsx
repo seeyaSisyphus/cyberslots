@@ -75,12 +75,17 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await act(async () => root.unmount());
   host.remove();
   vi.restoreAllMocks();
 });
 
-async function renderPanel(changes: SessionChangeEntry[]): Promise<void> {
+async function renderPanel(
+  changes: SessionChangeEntry[],
+  treeWidth = 520,
+  opts?: { loading?: boolean; nonce?: number; settledSeq?: number; onRefresh?: () => void },
+): Promise<void> {
   await act(async () => {
     root.render(
       <WorkspacePanel
@@ -88,11 +93,12 @@ async function renderPanel(changes: SessionChangeEntry[]): Promise<void> {
         roots={[ROOT]}
         activeRoot={ROOT}
         tab="changes"
-        treeWidth={520}
+        treeWidth={treeWidth}
         changes={changes}
-        changesLoading={false}
-        changesNonce={0}
-        onRefreshChanges={() => undefined}
+        changesLoading={opts?.loading ?? false}
+        changesNonce={opts?.nonce ?? 0}
+        changesSettledSeq={opts?.settledSeq}
+        onRefreshChanges={opts?.onRefresh ?? (() => undefined)}
       />,
     );
   });
@@ -208,5 +214,294 @@ describe('WorkspacePanel 文件变更 Tab 提交态展示与交互', () => {
     expect(revertAllBtn.textContent).toBe(translate('wsRevertAll'));
     expect(useToastStore.getState().active?.kind).toBe('warn');
     expect(useToastStore.getState().active?.message).toBe('无法确认文件 Git 提交状态，已中止回退以保护已提交内容');
+  });
+
+  it('已忽略分组（1A/2A/3A）：并存时默认折叠、不计入批量操作、点击 untracked 忽略行直达文件预览，点击 tracked 忽略行展示 DiffView 提示条', async () => {
+    const requestFilePreview = vi.fn(async () => ({ ok: true as const, path: `${ROOT}/.env.local` }));
+    useChatStore.setState({
+      requestFilePreview: requestFilePreview as unknown as ReturnType<typeof useChatStore.getState>['requestFilePreview'],
+    });
+    const changes: SessionChangeEntry[] = [
+      mkEntry('done.ts', { adds: 10, dels: 2, gitState: 'committed' }),
+      mkEntry('.env.local', { adds: 0, dels: 0, tracked: false, gitState: 'ignored' }),
+      mkEntry('secret.txt', { adds: 3, dels: 1, gitState: 'ignored' }),
+    ];
+    await renderPanel(changes);
+
+    // 已提交 + 已忽略：保持全已提交态并隐藏批量操作按钮
+    expect(host.textContent).toContain('1 个变更已全部提交');
+    expect(host.textContent).toContain('2 已忽略');
+    expect(host.textContent).not.toContain(translate('wsAcceptAll'));
+    expect(host.textContent).not.toContain(translate('wsRevertAll'));
+
+    // 「已忽略 (2)」默认折叠（3A）
+    const ignoredToggle = Array.from(host.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('已忽略 (2)'),
+    )!;
+    expect(ignoredToggle).not.toBeUndefined();
+    expect(ignoredToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(host.textContent).not.toContain('.env.local');
+
+    // 展开后点击 untracked .env.local → 打开文件预览
+    await act(async () => ignoredToggle.click());
+    expect(ignoredToggle.getAttribute('aria-expanded')).toBe('true');
+    const envBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('.env.local'))!;
+    await act(async () => envBtn.click());
+    expect(requestFilePreview).toHaveBeenCalledWith(SID, `${ROOT}/.env.local`, undefined);
+
+    // 点击 tracked secret.txt（场景③）→ 打开 DiffView 并展示已忽略提示条且保留单文件回退按钮
+    const secretBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('secret.txt'))!;
+    await act(async () => secretBtn.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const diffAside = host.querySelector('aside')!;
+    expect(diffAside.textContent).toContain(translate('changesIgnoredChip'));
+    expect(diffAside.textContent).toContain(translate('changesIgnoredTip'));
+    expect(diffAside.querySelector('.lucide-rotate-ccw')).not.toBeNull();
+  });
+
+  it('全忽略态：头部展示「N 个已忽略文件变更」，无批量按钮与假 +0/−0，直接平铺列表', async () => {
+    const changes: SessionChangeEntry[] = [
+      mkEntry('.env.local', { adds: 0, dels: 0, tracked: false, gitState: 'ignored' }),
+    ];
+    await renderPanel(changes);
+
+    expect(host.textContent).toContain('1 个已忽略文件变更');
+    expect(host.textContent).not.toContain(translate('wsAcceptAll'));
+    expect(host.textContent).not.toContain(translate('wsRevertAll'));
+    expect(host.textContent).not.toContain('已忽略 (1)');
+    expect(host.textContent).not.toContain('+0');
+    expect(host.textContent).toContain('.env.local');
+  });
+
+  it('P1-3 强跟无基线文件（tracked:false, gitState:uncommitted）：不渲染伪 +0/−0、无回退钮、保留接受钮，点击直达文件预览而非伪 Diff', async () => {
+    const requestFilePreview = vi.fn(async () => ({ ok: true as const, path: `${ROOT}/.env.example` }));
+    useChatStore.setState({
+      requestFilePreview: requestFilePreview as unknown as ReturnType<typeof useChatStore.getState>['requestFilePreview'],
+    });
+    const changes: SessionChangeEntry[] = [
+      mkEntry('.env.example', { adds: 0, dels: 0, tracked: false, gitState: 'uncommitted' }),
+    ];
+    await renderPanel(changes);
+
+    expect(host.textContent).toContain('.env.example');
+    expect(host.textContent).not.toContain('+0');
+    expect(host.querySelector('.lucide-rotate-ccw')).toBeNull();
+    expect(host.querySelector('.lucide-check')).not.toBeNull();
+
+    const fileBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('.env.example'))!;
+    expect(fileBtn).not.toBeUndefined();
+    await act(async () => fileBtn.click());
+    expect(requestFilePreview).toHaveBeenCalledWith(SID, `${ROOT}/.env.example`, undefined);
+    // 只有列表本体一个 aside，未打开 DiffView 侧栏，也未调用 sessionChangesDiff
+    expect(host.querySelectorAll('aside')).toHaveLength(1);
+    expect((window as unknown as { cyberslots: { sessionChangesDiff: ReturnType<typeof vi.fn> } }).cyberslots.sessionChangesDiff).not.toHaveBeenCalled();
+  });
+
+  it('P1-2 桌面硬闸：外部编辑卡点击 tracked:false 文件与 Diff 打开后在途翻转为 tracked:false 均绝不挂载 DiffView 并自动切文件预览', async () => {
+    const requestFilePreview = vi.fn(async () => ({ ok: true as const, path: `${ROOT}/.env.example` }));
+    useChatStore.setState({
+      requestFilePreview: requestFilePreview as unknown as ReturnType<typeof useChatStore.getState>['requestFilePreview'],
+    });
+    const diffMock = (window as unknown as { cyberslots: { sessionChangesDiff: ReturnType<typeof vi.fn> } }).cyberslots
+      .sessionChangesDiff;
+
+    // 1. 外部编辑卡通过 pendingChangePreview 指向 tracked:false 文件 → 绝不挂载 DiffView，直达文件预览
+    const untrackedChanges: SessionChangeEntry[] = [
+      mkEntry('.env.example', { adds: 0, dels: 0, tracked: false, gitState: 'uncommitted' }),
+    ];
+    useChatStore.setState({
+      pendingChangePreview: { [SID]: { path: `${ROOT}/.env.example`, nonce: 1 } },
+    });
+    await renderPanel(untrackedChanges);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(requestFilePreview).toHaveBeenCalledWith(SID, `${ROOT}/.env.example`, undefined);
+    expect(diffMock).not.toHaveBeenCalled();
+    expect(host.querySelectorAll('aside')).toHaveLength(1);
+
+    // 2. 先以 tracked:true 打开 DiffView，随后在途刷新清单将该文件翻转为 tracked:false → 立即卸载 DiffView 并切文件预览
+    requestFilePreview.mockClear();
+    diffMock.mockClear();
+    await renderPanel([mkEntry('flip.ts', { adds: 4, dels: 1, gitState: 'uncommitted' })]);
+    const flipBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('flip.ts'))!;
+    await act(async () => flipBtn.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(diffMock).toHaveBeenCalledTimes(1);
+    expect(host.querySelectorAll('aside')).toHaveLength(2);
+
+    // 在途翻转为 tracked:false
+    await renderPanel([mkEntry('flip.ts', { adds: 0, dels: 0, tracked: false, gitState: 'uncommitted' })]);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(host.querySelectorAll('aside')).toHaveLength(1);
+    expect(requestFilePreview).toHaveBeenCalledWith(SID, `${ROOT}/flip.ts`, undefined);
+  });
+
+  it('P1-4 桌面外部编辑卡门禁：changesLoading=false 且 matched=undefined 时绝不短暂挂载 DiffView，待刷新就绪后再按结果裁决', async () => {
+    const requestFilePreview = vi.fn(async () => ({ ok: true as const, path: `${ROOT}/.env.local` }));
+    useChatStore.setState({
+      requestFilePreview: requestFilePreview as unknown as ReturnType<typeof useChatStore.getState>['requestFilePreview'],
+    });
+    const diffMock = (window as unknown as { cyberslots: { sessionChangesDiff: ReturnType<typeof vi.fn> } }).cyberslots
+      .sessionChangesDiff;
+    const onRefresh = vi.fn();
+
+    // 1. 清单已就绪（loading=false）但尚未包含 .env.local：点编辑卡后必须延后挂载，零 sessionChangesDiff
+    const initialChanges: SessionChangeEntry[] = [];
+    useChatStore.setState({
+      pendingChangePreview: { [SID]: { path: `${ROOT}/.env.local`, nonce: 1 } },
+    });
+    await renderPanel(initialChanges, 520, { loading: false, nonce: 0, settledSeq: 1, onRefresh });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    expect(diffMock).not.toHaveBeenCalled();
+    expect(requestFilePreview).not.toHaveBeenCalled();
+    expect(host.querySelectorAll('aside')).toHaveLength(1);
+
+    // 刷新就绪（settledSeq=2）且返回 tracked:false → 直接切文件预览，全程零 sessionChangesDiff
+    await renderPanel(
+      [mkEntry('.env.local', { adds: 0, dels: 0, tracked: false, gitState: 'ignored' })],
+      520,
+      { loading: false, nonce: 1, settledSeq: 2, onRefresh },
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(diffMock).not.toHaveBeenCalled();
+    expect(requestFilePreview).toHaveBeenCalledWith(SID, `${ROOT}/.env.local`, undefined);
+    expect(host.querySelectorAll('aside')).toHaveLength(1);
+
+    // 2. 刷新就绪后仍缺失（ghost.env 不在变更清单内）→ 切文件预览，不挂载伪 DiffView
+    requestFilePreview.mockClear();
+    useChatStore.setState({
+      pendingChangePreview: { [SID]: { path: `${ROOT}/ghost.env`, nonce: 2 } },
+    });
+    await renderPanel([], 520, { loading: false, nonce: 1, settledSeq: 2, onRefresh });
+    expect(diffMock).not.toHaveBeenCalled();
+    expect(requestFilePreview).not.toHaveBeenCalled();
+    await renderPanel([], 520, { loading: false, nonce: 2, settledSeq: 3, onRefresh });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(diffMock).not.toHaveBeenCalled();
+    expect(requestFilePreview).toHaveBeenCalledWith(SID, `${ROOT}/ghost.env`, undefined);
+
+    // 3. 刷新就绪后命中真实 tracked 文件 real.ts → 延后阶段零调用，就绪后正常挂载 DiffView
+    requestFilePreview.mockClear();
+    useChatStore.setState({
+      pendingChangePreview: { [SID]: { path: `${ROOT}/real.ts`, nonce: 3 } },
+    });
+    await renderPanel([], 520, { loading: false, nonce: 2, settledSeq: 3, onRefresh });
+    expect(diffMock).not.toHaveBeenCalled();
+    await renderPanel(
+      [mkEntry('real.ts', { adds: 3, dels: 1, gitState: 'uncommitted' })],
+      520,
+      { loading: false, nonce: 3, settledSeq: 4, onRefresh },
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(diffMock).toHaveBeenCalledTimes(1);
+    expect(host.querySelectorAll('aside')).toHaveLength(2);
+    expect(requestFilePreview).not.toHaveBeenCalled();
+  });
+
+  it('窄栏与 Diff 展开态：顶栏锁定单行省略不换行、精简副文案并保留 Tip 完整摘要', async () => {
+    const changes: SessionChangeEntry[] = [
+      mkEntry('staged.ts', { adds: 5, dels: 1, gitState: 'staged' }),
+      mkEntry('partial.ts', { adds: 3, dels: 2, gitState: 'partial' }),
+      mkEntry('done.ts', { adds: 40, dels: 10, gitState: 'committed' }),
+      mkEntry('local.env', { adds: 1, dels: 0, gitState: 'ignored' }),
+    ];
+    await renderPanel(changes, 520);
+
+    // 宽态下展示完整多段汇总
+    const header = host.querySelector('[data-changes-header]')!;
+    const summaryEl = header.querySelector('[data-changes-summary]')!;
+    expect(summaryEl.textContent).toContain('2 个待提交');
+    expect(summaryEl.textContent).toContain('1 已提交');
+    expect(summaryEl.textContent).toContain('1 已忽略');
+
+    // 点开 diff（detailOpen=true，右栏收窄到 ~240px）：切紧凑文案且单行截断，不被撑成两行
+    const rowBtn = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes('staged.ts'))!;
+    await act(async () => rowBtn.click());
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const compactHeader = host.querySelector('[data-changes-header]')!;
+    const compactSummary = compactHeader.querySelector('[data-changes-summary]')!;
+    expect(compactHeader.className).toContain('min-h-[39px]');
+    expect(compactHeader.className).toContain('min-w-0');
+    expect(compactSummary.className).toContain('min-w-0');
+    expect(compactSummary.className).toContain('truncate');
+    expect(compactSummary.textContent).toBe('2 个待提交');
+    expect(compactSummary.textContent).not.toContain('1 已提交');
+    expect(compactHeader.textContent).toContain('+8');
+    expect(compactHeader.textContent).toContain('\u22123');
+
+    // 悬停摘要弹出 Tip 展示被精简的完整汇总
+    vi.useFakeTimers();
+    await act(async () => {
+      compactSummary.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      vi.advanceTimersByTime(450);
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]');
+    expect(tooltip?.textContent).toContain('2 个待提交');
+    expect(tooltip?.textContent).toContain('1 已提交');
+    expect(tooltip?.textContent).toContain('1 已忽略');
+    vi.useRealTimers();
+  });
+
+  it('未开 Diff 但面板拖窄时（< 400px）：全已提交/常规态切短文案，批量按钮图标化并支持二次确认', async () => {
+    const revertSpy = vi.fn(async () => ({ reverted: ['a.ts'], conflicts: [] }));
+    (window as unknown as { cyberslots: Record<string, unknown> }).cyberslots.sessionChangesRevert = revertSpy;
+
+    // 1. 全部已提交窄态：展示「2 已提交」而非长句「2 个变更已全部提交」
+    await renderPanel(
+      [
+        mkEntry('a.ts', { adds: 4, dels: 1, gitState: 'committed' }),
+        mkEntry('b.ts', { adds: 2, dels: 0, gitState: 'committed' }),
+      ],
+      240,
+    );
+    expect(host.querySelector('[data-changes-summary]')?.textContent).toBe('2 已提交');
+
+    // 2. 待提交窄态：标题用「2 个变更」，全部接受/回退切图标钮并保留二段确认
+    await renderPanel(
+      [
+        mkEntry('a.ts', { adds: 4, dels: 1, gitState: 'uncommitted' }),
+        mkEntry('b.ts', { adds: 2, dels: 0, gitState: 'uncommitted' }),
+      ],
+      240,
+    );
+    expect(host.querySelector('[data-changes-summary]')?.textContent).toBe(
+      translate('wsChangesCompactCount', { n: 2 }),
+    );
+    const acceptIconBtn = host.querySelector(`button[aria-label="${translate('wsAcceptAll')}"]`) as HTMLButtonElement;
+    const revertIconBtn = host.querySelector(`button[aria-label="${translate('wsRevertAll')}"]`) as HTMLButtonElement;
+    expect(acceptIconBtn).not.toBeNull();
+    expect(revertIconBtn).not.toBeNull();
+    expect(acceptIconBtn.textContent).toBe('');
+    expect(revertIconBtn.textContent).toBe('');
+
+    await act(async () => revertIconBtn.click());
+    const confirmIconBtn = host.querySelector(
+      `button[aria-label="${translate('wsConfirmRevertAll')}"]`,
+    ) as HTMLButtonElement;
+    expect(confirmIconBtn).not.toBeNull();
+    await act(async () => {
+      confirmIconBtn.click();
+      await Promise.resolve();
+    });
+    expect(revertSpy).toHaveBeenCalledWith(SID, undefined, false);
   });
 });

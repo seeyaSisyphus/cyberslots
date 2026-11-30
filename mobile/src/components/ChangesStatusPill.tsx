@@ -62,12 +62,15 @@ export function ChangesStatusPill({
   if (!visible) return null;
 
   const summary = summarizeChanges(visible);
-  const { activeAdds: adds, activeDels: dels, allCommitted, partialCommitted } = summary;
-  const title = allCommitted
-    ? t('wsChangesAllCommitted', { n: summary.committedCount })
-    : partialCommitted
-      ? t('wsChangesPendingCount', { n: summary.uncommittedCount })
-      : t('wsChangesCount', { n: visible.length });
+  const { activeAdds: adds, activeDels: dels, allCommitted, allIgnored, partialCommitted, hasIgnored, hasActiveTracked } = summary;
+  const title = allIgnored
+    ? t('wsChangesAllIgnored', { n: summary.ignoredCount })
+    : allCommitted
+      ? t('wsChangesAllCommitted', { n: summary.committedCount })
+      : partialCommitted
+        ? t('wsChangesPendingCount', { n: summary.uncommittedCount })
+        : t('wsChangesCount', { n: summary.uncommittedCount });
+  const showBadge = partialCommitted || (!allIgnored && hasIgnored);
 
   return (
     <SwipeRail
@@ -79,19 +82,24 @@ export function ChangesStatusPill({
       style={{ background: 'transparent' }}
     >
       <RailHeaderRow
-        icon={<FileDiff size={12} style={{ color: allCommitted ? 'var(--ok)' : 'var(--ink-soft)' }} />}
+        icon={<FileDiff size={12} style={{ color: allCommitted ? 'var(--ok)' : allIgnored ? 'var(--ink-faint)' : 'var(--ink-soft)' }} />}
         title={title}
         badge={
-          partialCommitted ? (
-            <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--ok)' }}>
-              · {t('wsChangesCommittedCount', { n: summary.committedCount })}
+          showBadge ? (
+            <span className="flex shrink-0 items-center gap-1.5 text-[10.5px]">
+              {partialCommitted && (
+                <span style={{ color: 'var(--ok)' }}>· {t('wsChangesCommittedCount', { n: summary.committedCount })}</span>
+              )}
+              {!allIgnored && hasIgnored && (
+                <span style={{ color: 'var(--ink-faint)' }}>· {t('wsChangesIgnoredCount', { n: summary.ignoredCount })}</span>
+              )}
             </span>
           ) : undefined
         }
         trailing={
-          (adds > 0 || dels > 0) && (
+          hasActiveTracked && (adds > 0 || dels > 0) && (
             <div
-              className={`flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums ${allCommitted ? 'opacity-60' : ''}`}
+              className={`flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums ${allCommitted || allIgnored ? 'opacity-60' : ''}`}
             >
               {adds > 0 && <span style={{ color: 'var(--ok)' }}>+{adds}</span>}
               {dels > 0 && <span style={{ color: 'var(--err)' }}>−{dels}</span>}

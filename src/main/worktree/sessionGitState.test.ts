@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -444,5 +444,162 @@ describe('sessionGitState — classifySessionChangeGitStates & readBaselineGitHe
       { baselineGitHead: baselineHead, baselineGitRoot: repo, fresh: true },
     );
     expect(res.checkFailed).toBe(true);
+  });
+
+  it('0 commit 空仓中 git add -f 强跟文件覆写预置 ignored 为 staged/uncommitted，未强跟忽略文件保持 ignored', async () => {
+    const unborn = makeTempDir('cs-gitstate-unborn-force-');
+    initRepo(unborn);
+    writeFileSync(join(unborn, '.gitignore'), '.env.local\n.env.example\nwas-ignored.txt\n');
+    const envLocal = join(unborn, '.env.local');
+    const envExample = join(unborn, '.env.example');
+    const wasIgnored = join(unborn, 'was-ignored.txt');
+    const plain = join(unborn, 'plain.ts');
+    writeFileSync(envLocal, 'SECRET=1\n');
+    writeFileSync(envExample, 'EXAMPLE=1\n');
+    writeFileSync(wasIgnored, 'w1\n');
+    writeFileSync(plain, 'export const a = 1;\n');
+
+    // 仅强跟 .env.example 到暂存区（A ）
+    git(unborn, ['add', '-f', '.env.example']);
+
+    const stagedRes = await classifySessionChangeGitStatesDetailed(
+      [
+        { path: envLocal, status: 'modified', tracked: false, gitState: 'ignored' },
+        { path: envExample, status: 'modified', tracked: false, gitState: 'ignored' },
+        { path: plain, status: 'added' },
+      ],
+      [unborn],
+      { baselineGitHead: '', baselineGitRoot: unborn, fresh: true },
+    );
+    expect(stagedRes.checkFailed).toBe(false);
+    expect(stagedRes.states.get(envExample)).toBe('staged');
+    expect(stagedRes.states.get(envLocal)).toBe('ignored');
+    expect(stagedRes.states.get(plain)).toBeUndefined();
+
+    // 工作区再次改写 .env.example（AM）并从 .gitignore 移除 was-ignored.txt（变成普通 ??）
+    writeFileSync(envExample, 'EXAMPLE=2\n');
+    writeFileSync(join(unborn, '.gitignore'), '.env.local\n.env.example\n');
+    const dirtyRes = await classifySessionChangeGitStatesDetailed(
+      [
+        { path: envExample, status: 'modified', tracked: false, gitState: 'ignored' },
+        { path: wasIgnored, status: 'modified', tracked: false, gitState: 'ignored' },
+      ],
+      [unborn],
+      { baselineGitHead: '', baselineGitRoot: unborn, fresh: true },
+    );
+    expect(dirtyRes.checkFailed).toBe(false);
+    expect(dirtyRes.states.get(envExample)).toBe('uncommitted');
+    expect(dirtyRes.states.get(wasIgnored)).toBe('uncommitted');
+  });
+
+  it.skipIf(process.platform === 'win32')('P0-2：POSIX 同仓下字面文件 a\\b 与子目录文件 a/b 各自独立分类不串键', async () => {
+    const repo = makeTempDir('cs-gitstate-posix-bs-');
+    initRepo(repo);
+    mkdirSync(join(repo, 'a'), { recursive: true });
+    const literalBs = join(repo, 'a\\b');
+    const nestedSlash = join(repo, 'a', 'b');
+    writeFileSync(literalBs, 'bs-v0\n');
+    writeFileSync(nestedSlash, 'slash-v0\n');
+    git(repo, ['add', '-A']);
+    git(repo, ['commit', '-m', 'init']);
+    const baseline = await readBaselineGitHead(repo);
+
+    // 仅提交 a\b 的改动，保留 a/b 未提交
+    writeFileSync(literalBs, 'bs-v1\n');
+    writeFileSync(nestedSlash, 'slash-v1\n');
+    git(repo, ['add', 'a\\b']);
+    git(repo, ['commit', '-m', 'commit literal backslash file only']);
+
+    const states = await classifySessionChangeGitStates(
+      [
+        { path: literalBs, status: 'modified' },
+        { path: nestedSlash, status: 'modified' },
+      ],
+      [repo],
+      { baselineGitHead: baseline, baselineGitRoot: repo, fresh: true },
+    );
+    expect(states.get(literalBs)).toBe('committed');
+    expect(states.get(nestedSlash)).toBe('uncommitted');
+  });
+
+  it.skipIf(process.platform === 'win32')('P2 竞态注入：0 commit 空仓在 status 采样窗口内发生首个 commit（unborn→sha）自动重试收敛，最终复核漂移则 fail-closed', async () => {
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+    const repo = makeTempDir('cs-gitstate-unborn-race-');
+    initRepo(repo);
+    const f = join(repo, 'first.ts');
+    writeFileSync(f, 'v1\n');
+    git(repo, ['add', 'first.ts']);
+
+    const wrapperDir = makeTempDir('cs-gitstate-gitwrap-');
+    const marker = join(wrapperDir, 'committed-once');
+    const fakeGit = join(wrapperDir, 'git');
+    // 第一次 status --porcelain 返回后立即注入首个真实 commit，制造 unborn -> sha 漂移
+    writeFileSync(
+      fakeGit,
+      `#!/bin/sh
+"${realGit}" "$@"
+rc=$?
+case " $* " in
+  *" status --porcelain "*)
+    if [ ! -f "${marker}" ]; then
+      touch "${marker}"
+      "${realGit}" -C "${repo}" commit -q -m "concurrent first commit" >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+exit $rc
+`,
+    );
+    chmodSync(fakeGit, 0o755);
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${wrapperDir}:${prevPath ?? ''}`;
+    try {
+      // 场景 1：attempt 0 漂移（unborn -> sha），attempt 1 稳定在 sha → 收敛并准确标为 committed
+      const res = await classifySessionChangeGitStatesDetailed(
+        [{ path: f, status: 'added' }],
+        [repo],
+        { baselineGitHead: '', baselineGitRoot: repo, fresh: true },
+      );
+      expect(res.checkFailed).toBe(false);
+      expect(res.states.get(f)).toBe('committed');
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+    }
+
+    // 场景 2：在 fresh 最终复核前持续漂移（每次 status 都触发新 commit）→ 必报 checkFailed=true（fail-closed）
+    const repo2 = makeTempDir('cs-gitstate-unborn-fail-');
+    initRepo(repo2);
+    const f2 = join(repo2, 'second.ts');
+    writeFileSync(f2, 'v1\n');
+    git(repo2, ['add', 'second.ts']);
+    const fakeGit2 = join(wrapperDir, 'git');
+    writeFileSync(
+      fakeGit2,
+      `#!/bin/sh
+"${realGit}" "$@"
+rc=$?
+case " $* " in
+  *" status --porcelain "*)
+    "${realGit}" -C "${repo2}" commit --allow-empty -q -m "drift" >/dev/null 2>&1 || true
+    ;;
+esac
+exit $rc
+`,
+    );
+    chmodSync(fakeGit2, 0o755);
+    process.env.PATH = `${wrapperDir}:${prevPath ?? ''}`;
+    try {
+      const res2 = await classifySessionChangeGitStatesDetailed(
+        [{ path: f2, status: 'added' }],
+        [repo2],
+        { baselineGitHead: '', baselineGitRoot: repo2, fresh: true },
+      );
+      expect(res2.checkFailed).toBe(true);
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+    }
   });
 });

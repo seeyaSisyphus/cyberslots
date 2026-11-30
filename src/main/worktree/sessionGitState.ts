@@ -26,6 +26,8 @@ export interface SessionChangeGitInput {
   readonly path: string;
   readonly status?: 'modified' | 'added' | 'deleted' | 'accepted';
   readonly tracked?: boolean;
+  /** 变更台账预置状态（如影子 git E2 忽略条目带 'ignored'，允许进入真实 Git 复核真实状态）。 */
+  readonly gitState?: ChangeGitState;
   /** 条目自身归属会话的基线 HEAD（同仓挂接子会话如赛马 Builder 与宿主基线不同时按条目独立对齐）。 */
   readonly baselineGitHead?: string;
 }
@@ -68,7 +70,10 @@ function chunkPathspecs(paths: readonly string[]): string[][] {
 }
 
 function normalizeRepoRelKey(rel: string, caseInsensitive: boolean): string {
-  const clean = rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  // POSIX 下反斜杠是合法文件名字符，不可折叠为目录分隔符，否则 `a\b` 与 `a/b` 会发生键冲突。
+  const clean = (process.platform === 'win32' ? rel.replace(/\\/g, '/') : rel)
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
   return caseInsensitive ? clean.toLowerCase() : clean;
 }
 
@@ -634,7 +639,9 @@ const classifyInflight = new Map<string, Promise<ClassifySessionChangesDetailedR
 
 /**
  * 批量只读分类会话变更条目的真实 Git 提交态（带探测失败标记）：
- * - 非 Git 仓库 / 0 commit 空仓 / 嵌套子仓 / `tracked === false`：对应路径不写入 Map（省略 gitState）；
+ * - 非 Git 仓库 / 嵌套子仓 / 未带预置 `gitState: 'ignored'` 的 `tracked === false`：对应路径不写入 Map（省略 gitState）；
+ * - 带预置 `gitState: 'ignored'` 的 `tracked === false`（方案 1A 影子忽略条目）：放行进入真实 Git 复核，以真实状态（如 `git add -f` 的 `staged`/`uncommitted` 或 `committed`）覆写；
+ * - 0 commit 空仓（unborn HEAD）：仍读 porcelain 并分类 `staged` / `uncommitted`（含覆写预置 `ignored`）与 `ignored`，绝不标 `committed` / `partial`，普通未跟踪文件保持省略 `gitState`；
  * - 探测异常/超时/并发 HEAD 漂移：置 `checkFailed = true`（安全闸据此 fail-closed）；
  * - `committed`：相对稳定 HEAD 干净、未被 .gitignore 忽略，且（已知基线 HEAD 时）`baselineGitHead..HEAD` 确有该路径提交；
  * - `partial`：仍在 porcelain 脏集里，且基线 HEAD → 当前 HEAD 之间该路径已产生提交（`git add -p` 或提交后再改）；
@@ -647,7 +654,7 @@ export async function classifySessionChangeGitStatesDetailed(
   roots: readonly string[],
   opts?: ClassifySessionChangesOptions,
 ): Promise<ClassifySessionChangesDetailedResult> {
-  const trackable = entries.filter((e) => e.tracked !== false);
+  const trackable = entries.filter((e) => e.tracked !== false || e.gitState === 'ignored');
   if (trackable.length === 0 || roots.length === 0) {
     return { states: new Map(), checkFailed: false };
   }
@@ -669,7 +676,7 @@ export async function classifySessionChangeGitStatesDetailed(
     opts?.baselineGitRoot ? workspacePathKey(opts.baselineGitRoot) : '~',
     multiHeadSig,
     trackable
-      .map((e) => `${e.path}\u0001${e.status ?? ''}\u0001${e.baselineGitHead ?? '~'}`)
+      .map((e) => `${e.path}\u0001${e.status ?? ''}\u0001${e.gitState ?? ''}\u0001${e.baselineGitHead ?? '~'}`)
       .sort()
       .join('\u0000'),
   ].join('\u0002');
@@ -833,8 +840,9 @@ async function runClassifySessionChangeGitStates(
               ?.entry.baselineGitHead;
 
       // 原子一致性采样（HEAD_before → git status → HEAD_after）：
-      // 若 status 期间发生 commit/reset 导致 HEAD 移动，自动重试一次；连续漂移则 fail-closed。
-      let headSha = '';
+      // 若 status 期间发生 commit/reset 导致 HEAD 移动（含 unborn → 首个 commit），自动重试一次；连续漂移则 fail-closed。
+      // 0 commit 空仓（headSha === null）同样读取 porcelain，以真实分类 `git add -f` 的 staged/uncommitted 与 ignored。
+      let headSha: string | null = null;
       let repoStatusOut = '';
       let stable = false;
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -843,7 +851,6 @@ async function runClassifySessionChangeGitStates(
           checkFailed = true;
           return;
         }
-        if (headBefore.kind === 'unborn') return; // 真实 0 commit 空仓，不标提交态
 
         try {
           repoStatusOut = await gitReadExact(
@@ -861,8 +868,12 @@ async function runClassifySessionChangeGitStates(
           checkFailed = true;
           return;
         }
-        if (headAfter.kind === 'unborn') return;
-        if (headBefore.sha === headAfter.sha) {
+        if (headBefore.kind === 'unborn' && headAfter.kind === 'unborn') {
+          headSha = null;
+          stable = true;
+          break;
+        }
+        if (headBefore.kind === 'sha' && headAfter.kind === 'sha' && headBefore.sha === headAfter.sha) {
           headSha = headAfter.sha;
           stable = true;
           break;
@@ -876,49 +887,61 @@ async function runClassifySessionChangeGitStates(
       const repoDirty = indexPorcelainDirty(repoStatusOut, caseInsensitive);
 
       // 按条目有效基线 HEAD 分组查询（常规单会话仅 1 组；同仓挂接子会话如赛马 Builder 与宿主基线不同时各自精准对比）。
-      const relsByBaseline = new Map<string | undefined, string[]>();
-      const seenRelByBaseline = new Map<string | undefined, Set<string>>();
       const effectiveBaselineOf = (entry: SessionChangeGitInput): string | undefined =>
         entry.baselineGitHead !== undefined ? entry.baselineGitHead : repoBaselineHead;
-      for (const item of resolvedEntries) {
-        const bh = effectiveBaselineOf(item.entry);
-        let relList = relsByBaseline.get(bh);
-        let seenSet = seenRelByBaseline.get(bh);
-        if (!relList || !seenSet) {
-          relList = [];
-          seenSet = new Set();
-          relsByBaseline.set(bh, relList);
-          seenRelByBaseline.set(bh, seenSet);
-        }
-        for (const r of item.rels) {
-          const k = normalizeRepoRelKey(r, caseInsensitive);
-          if (!seenSet.has(k)) {
-            seenSet.add(k);
-            relList.push(r);
+      const committedByBaseline = new Map<string | undefined, Set<string> | null>();
+      if (headSha !== null) {
+        const relsByBaseline = new Map<string | undefined, string[]>();
+        const seenRelByBaseline = new Map<string | undefined, Set<string>>();
+        for (const item of resolvedEntries) {
+          const bh = effectiveBaselineOf(item.entry);
+          let relList = relsByBaseline.get(bh);
+          let seenSet = seenRelByBaseline.get(bh);
+          if (!relList || !seenSet) {
+            relList = [];
+            seenSet = new Set();
+            relsByBaseline.set(bh, relList);
+            seenRelByBaseline.set(bh, seenSet);
+          }
+          for (const r of item.rels) {
+            const k = normalizeRepoRelKey(r, caseInsensitive);
+            if (!seenSet.has(k)) {
+              seenSet.add(k);
+              relList.push(r);
+            }
           }
         }
-      }
 
-      const committedByBaseline = new Map<string | undefined, Set<string> | null>();
-      for (const [bh, relList] of relsByBaseline) {
-        const committedRes = await readCommittedPathsSinceBaseline(
-          canonicalTop,
-          bh,
-          headSha,
-          relList,
-          caseInsensitive,
-        );
-        if (committedRes.kind === 'error') {
-          checkFailed = true;
-          return;
+        for (const [bh, relList] of relsByBaseline) {
+          const committedRes = await readCommittedPathsSinceBaseline(
+            canonicalTop,
+            bh,
+            headSha,
+            relList,
+            caseInsensitive,
+          );
+          if (committedRes.kind === 'error') {
+            checkFailed = true;
+            return;
+          }
+          committedByBaseline.set(bh, committedRes.kind === 'paths' ? committedRes.paths : null);
         }
-        committedByBaseline.set(bh, committedRes.kind === 'paths' ? committedRes.paths : null);
       }
 
       const classifyDirtyItem = (
         item: { entry: SessionChangeGitInput; rels: string[] },
         codes: readonly string[],
       ): void => {
+        if (headSha === null) {
+          // 0 commit 空仓：按真实 porcelain 分类 staged / uncommitted（含 git add -f 覆写预置 ignored）；
+          // 普通未跟踪文件（全 ?? 且无预置 ignored）维持省略 gitState。
+          if (codes.every(isIndexOnlyStaged)) {
+            result.set(item.entry.path, 'staged');
+          } else if (codes.some((xy) => xy !== '??') || item.entry.gitState === 'ignored') {
+            result.set(item.entry.path, 'uncommitted');
+          }
+          return;
+        }
         const committedSinceBaseline = committedByBaseline.get(effectiveBaselineOf(item.entry)) ?? null;
         const hasPriorCommit =
           committedSinceBaseline !== null &&
@@ -1005,6 +1028,10 @@ async function runClassifySessionChangeGitStates(
             classifyDirtyItem(item, ['??']);
             continue;
           }
+          if (headSha === null) {
+            // 0 commit 空仓无 HEAD，干净或不存在于磁盘的路径绝不标 committed。
+            continue;
+          }
           const committedSinceBaseline = committedByBaseline.get(effectiveBaselineOf(item.entry)) ?? null;
           if (committedSinceBaseline !== null) {
             // 已知会话基线 HEAD：所有状态均须确认 baselineGitHead..HEAD 确有提交，
@@ -1024,11 +1051,15 @@ async function runClassifySessionChangeGitStates(
         }
       }
 
-      // 安全闸现查（fresh: true）无条件做最终 HEAD 复核（包含全部为脏态的早路径），
+      // 安全闸现查（fresh: true）无条件做最终 HEAD 复核（包含全部为脏态的早路径与 0 commit 空仓），
       // 封闭 `git status` 到分类结束整个窗口内的并发提交交错。
       if (opts?.fresh) {
-        const headFinal = await probeRepoHead(canonicalTop, repoBaselineHead);
-        if (headFinal.kind !== 'sha' || headFinal.sha !== headSha) {
+        const headFinal = await probeRepoHead(canonicalTop, knownHeadForProbe);
+        const matched =
+          headSha === null
+            ? headFinal.kind === 'unborn'
+            : headFinal.kind === 'sha' && headFinal.sha === headSha;
+        if (!matched) {
           checkFailed = true;
           return;
         }

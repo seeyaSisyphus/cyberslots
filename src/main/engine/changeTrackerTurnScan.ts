@@ -1,7 +1,20 @@
+import { existsSync, statSync } from 'node:fs';
 import { extname, join } from 'node:path';
 
 import { log } from '../log/logger';
-import { blobHashCandidates, countOccurrences, isEdgeWhitespaceOnlyPatch } from './changeTrackerSemantic';
+import { reclaimAbsentConfirmedCreated, reclaimPathConfirmedCreated } from './changeTrackerAttribution';
+import {
+  blobHashCandidates,
+  captureFileIdentity,
+  collectTurnToolKeys,
+  countOccurrences,
+  evaluateTurnReceiptChainForAbs,
+  isEdgeWhitespaceOnlyPatch,
+  matchesFileBlobHash,
+  matchesFileIdentity,
+  normRel,
+  ownerKeyOfToolId,
+} from './changeTrackerSemantic';
 import {
   MAX_FMT_TEXT_READS,
   MAX_RECEIPT_BASE_READS,
@@ -13,25 +26,29 @@ import {
   type PendingTurn,
   type SessionState,
   type TurnFileStat,
+  type TurnRecord,
   type WriteIntent,
 } from './changeTrackerTypes';
 import { shellPathMatches, applyPatchReceipt, type EditReceipt } from './fileMutationRisk';
-import { gitBlobHashHex, type ShadowGit, type ShadowOpContext } from './shadowGit';
+import { gitBlobHashHex, isHeavyShadowExcludedRel, type ShadowGit, type ShadowOpContext } from './shadowGit';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
 
 export interface TurnScanHost {
   shadow: ShadowGit;
   closedPendings: Map<string, PendingTurn[]>;
+  scanningPendings?: Map<string, PendingTurn[]>;
   pendingTurns: Map<string, PendingTurn>;
   fileToolWindows: Map<string, Map<string, FileToolWindow>>;
   awaitRebind(sessionId: string): Promise<void>;
+  awaitClosedTurnStart?(sessionId: string): Promise<{ allowOpenFallback: boolean }>;
   ensureLoaded(sessionId: string): void;
   ensureCanonicalPaths(sessionId: string, root: string): void;
   state(sessionId: string): SessionState;
   collectFileToolWindows(sessionId: string): Array<{ start: number; end: number }>;
   takeWriteIntents(sessionId: string, pending?: PendingTurn): Array<[string, WriteIntent]>;
   releaseWriteIntents(entries: Array<[string, WriteIntent]>): void;
-  isRepoBookkeepingFile(rel: string): boolean;
+  isRepoBookkeepingFile(rel: string, root?: string): boolean;
+  activeConfirmedNewFiles?(sessionId: string, excludePending?: PendingTurn): ReadonlySet<string> | undefined;
   changedInFileToolWindow(root: string, rel: string, windows: Array<{ start: number; end: number }>): { mtimeMs: number; ctimeMs: number } | null;
   windowOfOther(sessionId: string, root: string, times: { mtimeMs: number; ctimeMs: number }): boolean;
   claimedByOther(sessionId: string, root: string, rel: string, sinceTs: number): boolean;
@@ -75,14 +92,15 @@ async function verifyReceiptChain(
   }
   if (pending.receiptless?.has(rel)) return { verdict: 'unknown', reason: 'no-receipt' };
   if (pending.receiptDropped?.has(rel)) return { verdict: 'unknown', reason: 'receipt-dropped' };
+  if (pending.concurrentEditPaths?.has(rel)) return { verdict: 'unknown', reason: 'concurrent-owners' };
   const all = pending.receipts?.get(rel);
   if (!all || all.length === 0) return { verdict: 'unknown', reason: 'no-receipt' };
   const times = host.changedInFileToolWindow(root, rel, fileToolWindows);
-  if (times && !shellPathMatches(pending.shellNamed ?? new Set<string>(), rel)) {
+  if (times && !shellPathMatches(pending.shellNamed ?? new Set<string>(), rel, root)) {
     return { verdict: 'unknown', reason: 'shell-window-overlap' };
   }
   const healthy = (list: EditReceipt[]): EditReceipt[] =>
-    list.filter((r) => (pending.toolStatus?.get(r.toolCallId) ?? 'success') !== 'failed');
+    list.filter((r) => (pending.toolStatus?.get(ownerKeyOfToolId(r.toolCallId)) ?? 'success') !== 'failed');
   const receipts = healthy(all);
   if (receipts.length !== all.length || receipts.length === 0) {
     return { verdict: 'unknown', reason: 'failed-tool' };
@@ -279,18 +297,97 @@ async function collectTurnStats(
   return { stats, mismatch, verify };
 }
 
+/** 回合末复核某路径在 pending 中的完整回执链（无视 owner 是否已全部消费、含被忽略路径与多 owner 场景）：
+ *  只要存在丢弃/乱序/并发重叠/半残未全覆盖/失败回执，或完整链无法确定性匹配现盘，一律返回 true（fail-closed 拒绝保留 confirmedCreated）。 */
+function hasRejectedPendingReceipts(
+  pending: PendingTurn | undefined,
+  abs: string,
+  root: string,
+): boolean {
+  if (!pending) return false;
+  return evaluateTurnReceiptChainForAbs(pending, abs, normRel(root, abs)).verdict === 'reject';
+}
+
+/** 回合末对未收到终态帧的写前新建路径补采签名：存在回执或曾丢弃回执时必须确定性命中 match，否则 fail-closed 撤销并固化 protectedUntracked。 */
+function stampUnstampedCreateAtTurnEnd(
+  s: SessionState,
+  pending: PendingTurn,
+  abs: string,
+  root: string,
+): boolean {
+  if (hasRejectedPendingReceipts(pending, abs, root)) {
+    reclaimPathConfirmedCreated(s, abs);
+    s.protectedUntracked.add(abs);
+    return true;
+  }
+  const id = captureFileIdentity(abs, root);
+  if (id) {
+    s.confirmedCreatedMeta.set(abs, id);
+    return true;
+  }
+  reclaimPathConfirmedCreated(s, abs);
+  s.protectedUntracked.add(abs);
+  return true;
+}
+
+export function applySettledOpaqueWrite(
+  s: SessionState,
+  root: string,
+  turn: TurnRecord,
+  toolCallId?: string,
+): boolean {
+  let dirty = false;
+  if (toolCallId !== undefined) {
+    const key = ownerKeyOfToolId(toolCallId);
+    if (!turn.toolKeys?.includes(key)) {
+      turn.toolKeys = [...(turn.toolKeys ?? []), key];
+      dirty = true;
+    }
+  }
+  for (const st of Object.values(turn.stats ?? {})) {
+    if (!st.verified) continue;
+    st.verified = false;
+    dirty = true;
+  }
+  for (const rel of turn.verifiedCreatedFiles ?? []) {
+    const abs = join(root, rel);
+    const reclaimed = reclaimPathConfirmedCreated(s, abs);
+    if (reclaimed || !s.protectedUntracked.has(abs)) {
+      s.protectedUntracked.add(abs);
+      dirty = true;
+    }
+  }
+  return dirty;
+}
+
 /** 回合结束：拍结束快照，对本回合「开始→结束」之间改过且属于本会话的文件落归因账。 */
 export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root: string): Promise<void> {
   await host.awaitRebind(sessionId);
+  const startDisposition = (await host.awaitClosedTurnStart?.(sessionId)) ?? { allowOpenFallback: true };
   host.ensureLoaded(sessionId);
   host.ensureCanonicalPaths(sessionId, root);
   const s = host.state(sessionId);
   let dirty = false;
   let attributed: Set<string> | null = null;
+  const verifiedCreatedAbs = new Set<string>();
   const closedQueue = host.closedPendings.get(sessionId);
   const queued = closedQueue?.shift();
   if (closedQueue && closedQueue.length === 0) host.closedPendings.delete(sessionId);
-  const pending = queued ?? host.pendingTurns.get(sessionId);
+  const pending = queued ?? (startDisposition.allowOpenFallback ? host.pendingTurns.get(sessionId) : undefined);
+  const scanningActive = pending ? host.scanningPendings : undefined;
+  if (pending && scanningActive) {
+    const active = scanningActive.get(sessionId);
+    if (active) active.push(pending);
+    else scanningActive.set(sessionId, [pending]);
+  }
+  const unregisterScanning = (): void => {
+    if (!pending || !scanningActive) return;
+    const active = scanningActive.get(sessionId);
+    if (!active) return;
+    const idx = active.indexOf(pending);
+    if (idx >= 0) active.splice(idx, 1);
+    if (active.length === 0) scanningActive.delete(sessionId);
+  };
   const allowUnattributed = pending ? pending.allowUnattributed : false;
   const fileToolWindows = pending?.windows
     ? [...pending.windows.values()].map((w) => ({ start: w.start, end: w.end ?? Date.now() }))
@@ -298,10 +395,44 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
   if (!queued) host.fileToolWindows.delete(sessionId);
   const settledIntents = host.takeWriteIntents(sessionId, pending);
   const settleTurn = (): void => {
+    unregisterScanning();
     host.releaseWriteIntents(settledIntents);
-    if (host.pendingTurns.get(sessionId) === pending) host.pendingTurns.delete(sessionId);
+    if (pending && host.pendingTurns.get(sessionId) === pending) host.pendingTurns.delete(sessionId);
+  };
+  let turnStats: Record<string, TurnFileStat> | undefined;
+  let retrySafe = true;
+  let retryDeferred = false;
+  const deferTurnForRetry = (): void => {
+    retryDeferred = true;
+    unregisterScanning();
+    const now = Date.now();
+    for (const win of pending?.windows?.values() ?? []) if (win.end === null) win.end = now;
+    for (const [, intent] of settledIntents) if (intent.end === null) intent.end = now;
+    if (queued && pending) {
+      const queue = host.closedPendings.get(sessionId) ?? [];
+      if (!queue.includes(pending)) queue.unshift(pending);
+      host.closedPendings.set(sessionId, queue);
+    }
+  };
+  const revokeOpaqueVerified = (): void => {
+    if (!pending?.opaqueWrites) return;
+    for (const abs of verifiedCreatedAbs) {
+      reclaimPathConfirmedCreated(s, abs);
+      s.protectedUntracked.add(abs);
+      dirty = true;
+    }
+    verifiedCreatedAbs.clear();
+    if (turnStats) {
+      for (const st of Object.values(turnStats)) {
+        if (st.verified) {
+          st.verified = false;
+          dirty = true;
+        }
+      }
+    }
   };
   const scanCtx: ShadowOpContext = { sessionId, caller: 'scanTurnEnd' };
+  try {
   if (pending) {
     const after = await host.shadow.snapshot(root, scanCtx);
     if (after) {
@@ -324,7 +455,7 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
             candidate.push(rel);
             continue;
           }
-          if (host.isRepoBookkeepingFile(rel)) continue;
+          if (host.isRepoBookkeepingFile(rel, root)) continue;
           if (!allowUnattributed) continue;
           const times = host.changedInFileToolWindow(root, rel, fileToolWindows);
           if (!times) continue;
@@ -342,7 +473,7 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
           if (pending.files.has(rel)) {
             mine.push(rel);
             tiers.set(rel, 'E2');
-          } else if (!host.ledgeredByOther(sessionId, root, rel) && shellPathMatches(shellNamed, rel)) {
+          } else if (!host.ledgeredByOther(sessionId, root, rel) && shellPathMatches(shellNamed, rel, root)) {
             mine.push(rel);
             tiers.set(rel, 'E3');
           } else {
@@ -377,18 +508,39 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
               ...(Object.keys(verify.unknownByReason).length > 0 ? { unknownByReason: verify.unknownByReason } : {}),
             });
           }
+          const mismatchInBaseline =
+            mismatch.size > 0 && s.baselineHash && typeof host.shadow.pathsInTree === 'function'
+              ? await host.shadow.pathsInTree(root, s.baselineHash, [...mismatch])
+              : null;
+          retrySafe = false;
           for (const rel of mismatch) {
+            const abs = join(root, rel);
             pending.files.delete(rel);
             pending.successOwners?.delete(rel);
             pending.receipts?.delete(rel);
             pending.receiptless?.delete(rel);
-            if (s.accepted.delete(join(root, rel))) {
+            pending.concurrentEditPaths?.delete(rel);
+            pending.confirmedNewFiles?.delete(abs);
+            pending.confirmedCreatedOwners?.delete(abs);
+            pending.pendingCreateStampOwners?.delete(abs);
+            pending.reconfirmedCreatedOwners?.delete(abs);
+            pending.reconfirmedCreatedPreText?.delete(abs);
+            const wasConfirmed = reclaimPathConfirmedCreated(s, abs);
+            const missingFromBaseline =
+              !mismatchInBaseline || !mismatchInBaseline.ok || !mismatchInBaseline.present.has(rel);
+            // 回执校验失配且无基线（或曾标 confirmedCreated）：无论是否因 shell 窗口降级保留为 E3，
+            // 一律撤销新建豁免与待补采凭证并固化 protectedUntracked，防止补采或显式普通/force revert 误删外部替换文件。
+            if (wasConfirmed || missingFromBaseline) {
+              s.protectedUntracked.add(abs);
+              dirty = true;
+            }
+            if (s.accepted.delete(abs)) {
               host.markLedgerDirty();
               dirty = true;
             }
             const times = host.changedInFileToolWindow(root, rel, fileToolWindows);
             const keepAsE3 =
-              shellPathMatches(pending.shellNamed ?? new Set<string>(), rel) === true &&
+              shellPathMatches(pending.shellNamed ?? new Set<string>(), rel, root) === true &&
               times !== null &&
               !host.windowOfOther(sessionId, root, times) &&
               !host.claimedByOther(sessionId, root, rel, pending.ts) &&
@@ -405,7 +557,6 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
               if (idx >= 0) mine.splice(idx, 1);
               delete stats[rel];
               suspects.push(rel);
-              const abs = join(root, rel);
               if (pending.newTouched?.delete(abs)) {
                 s.touched.delete(abs);
                 s.evidence.delete(abs);
@@ -415,8 +566,13 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
           }
           const settled = mine.filter((rel) => tiers.get(rel) !== 'E2' || pending.files.has(rel));
           if (settled.length > 0) {
+            if (pending.opaqueWrites) {
+              for (const st of Object.values(stats)) if (st.verified) st.verified = false;
+            }
+            turnStats = stats;
             const eventFiles = settled.filter((rel) => pending.files.has(rel));
-            s.turns.push({
+            const toolKeys = [...collectTurnToolKeys(pending)];
+            const turnRecord: TurnRecord = {
               before: pending.hash,
               after,
               files: settled,
@@ -424,7 +580,9 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
               ts: Date.now(),
               ...(pending.seq !== undefined ? { turnSeq: pending.seq } : {}),
               stats,
-            });
+              ...(toolKeys.length > 0 ? { toolKeys } : {}),
+            };
+            s.turns.push(turnRecord);
             if (s.turns.length > MAX_TURNS) s.turns.splice(0, s.turns.length - MAX_TURNS);
             for (const rel of settled) {
               const abs = join(root, rel);
@@ -437,12 +595,76 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
               } else {
                 s.lastWriteHash.delete(abs);
               }
+              if (s.confirmedCreated.has(abs)) {
+                const prevMeta = s.confirmedCreatedMeta.get(abs);
+                const hasUnstampedCreate = (pending.pendingCreateStampOwners?.get(abs)?.size ?? 0) > 0;
+                if (prevMeta) {
+                  if (matchesFileIdentity(abs, prevMeta, root) && !hasRejectedPendingReceipts(pending, abs, root)) {
+                    // 磁盘实例与上次落盘签名完全一致且无未兑现失配回执，保持有效。
+                  } else if (!pending.opaqueWrites && st?.verified === true && matchesFileBlobHash(abs, st.afterHash)) {
+                    // 回执链密码学校验通过且现盘字节等于 afterHash，安全更新签名。
+                    const id = captureFileIdentity(abs, root);
+                    if (id) {
+                      s.confirmedCreatedMeta.set(abs, id);
+                      verifiedCreatedAbs.add(abs);
+                    } else {
+                      reclaimPathConfirmedCreated(s, abs);
+                      s.protectedUntracked.add(abs);
+                    }
+                  } else {
+                    // 回合内落盘完成至 scanTurnEnd 之间（或跨回合）已被外部删建/替换（ABA）：
+                    // 绝不盲目重采洗白，立即撤销新建豁免并固化 protectedUntracked。
+                    reclaimPathConfirmedCreated(s, abs);
+                    s.protectedUntracked.add(abs);
+                  }
+                } else if (!pending.opaqueWrites && st?.verified === true && matchesFileBlobHash(abs, st.afterHash)) {
+                  const id = captureFileIdentity(abs, root);
+                  if (id) {
+                    s.confirmedCreatedMeta.set(abs, id);
+                    verifiedCreatedAbs.add(abs);
+                  } else {
+                    reclaimPathConfirmedCreated(s, abs);
+                    s.protectedUntracked.add(abs);
+                  }
+                } else if (hasUnstampedCreate) {
+                  // 仅限本回合写前 !existsSync 且未收到任何 completed/terminal 帧的新建路径首次补采（有回执必严检）。
+                  stampUnstampedCreateAtTurnEnd(s, pending, abs, root);
+                } else {
+                  // 旧台账缺少签名或本回合无新建补采凭证：fail-closed 撤销并固化保护。
+                  reclaimPathConfirmedCreated(s, abs);
+                  s.protectedUntracked.add(abs);
+                }
+              }
+            }
+            if (verifiedCreatedAbs.size > 0) {
+              turnRecord.verifiedCreatedFiles = [...verifiedCreatedAbs].map((abs) => normRel(root, abs));
             }
             host.markLedgerDirty();
             dirty = true;
             for (const rel of settled) attributed.add(rel);
+            // 防「同回合取消忽略 / 添加否定规则」导致预存被忽略文件首次进入影子快照却被误判为新建：
+            // 只要本回合改过任意 .gitignore，即用基线树规则复核本回合新出现的文件并写入持久化保护集。
+            if (
+              changed.some((r) => r === '.gitignore' || r.endsWith('/.gitignore')) &&
+              typeof host.shadow.checkIgnoredAtTree === 'function'
+            ) {
+              const newlyVisible = settled.filter((rel) => stats[rel]?.status === 'added');
+              if (newlyVisible.length > 0) {
+                const refTree = s.baselineHash ?? pending.hash;
+                const priorIgnore = await host.shadow.checkIgnoredAtTree(root, refTree, newlyVisible);
+                for (const rel of newlyVisible) {
+                  const abs = join(root, rel);
+                  // 仅对「无法证实由本会话新建」的新显露条目写入 protectedUntracked；已证实新建且未进保护集者放行。
+                  if (priorIgnore.states.get(rel) !== 'not-ignored' && !s.confirmedCreated.has(abs)) {
+                    s.protectedUntracked.add(abs);
+                    dirty = true;
+                  }
+                }
+              }
+            }
           }
         }
+        retrySafe = false;
         const auditOnly = suspects.filter((rel) => host.ledgeredByOther(sessionId, root, rel));
         if (auditOnly.length > 0) {
           s.auditTurns.push({ files: auditOnly, ts: Date.now() });
@@ -464,8 +686,12 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
     }
   }
   if (!s.baselineHash) {
+    revokeOpaqueVerified();
     settleTurn();
-    if (dirty) host.persist(sessionId);
+    if (dirty) {
+      host.persist(sessionId);
+      dirty = false;
+    }
     return;
   }
   const { ok: statOk, changes: stat } = await host.shadow.diffStatChecked(root, s.baselineHash, undefined, scanCtx);
@@ -489,18 +715,91 @@ export async function runTurnEndScan(host: TurnScanHost, sessionId: string, root
     }
   }
   if (statOk) {
+    const pruneCandidates: Array<{ abs: string; rel: string }> = [];
+    const e2IgnoredCheckRels: string[] = [];
     for (const abs of [...s.touched.keys()]) {
       const rel = host.relOf(root, abs);
       if (stat.has(rel)) continue;
       if (s.accepted.has(abs)) continue;
       if (host.turnsFor(root, rel).length > 0) continue;
       if (host.isGitInvisible(root, abs)) continue;
+      pruneCandidates.push({ abs, rel });
+      if (s.evidence.get(abs) === 'E2' && !isHeavyShadowExcludedRel(rel, root)) {
+        try {
+          if (statSync(abs).isFile()) e2IgnoredCheckRels.push(rel);
+        } catch {
+          /* 文件不存在或不可读时照常剪枝 */
+        }
+      }
+    }
+    const ignoredCheck =
+      e2IgnoredCheckRels.length > 0 && typeof host.shadow.checkIgnored === 'function'
+        ? await host.shadow.checkIgnored(root, e2IgnoredCheckRels)
+        : null;
+    for (const { abs, rel } of pruneCandidates) {
+      // 方案 1A：AI 编辑工具（E2 证据）显式改写的 .gitignore 文件（非重目录且磁盘现存），
+      // 影子 git 按契约 427 不拍基线，但保留 E2 记录供清单「已忽略」分组只读展示；
+      // 确认命中忽略时固化进 protectedUntracked，探测失败（unknown）则 fail-closed 不剪枝。
+      const ignoreState = ignoredCheck?.states.get(rel);
+      if (ignoreState === 'ignored') {
+        if (!s.confirmedCreated.has(abs) && !s.protectedUntracked.has(abs)) {
+          s.protectedUntracked.add(abs);
+          dirty = true;
+        }
+        continue;
+      }
+      if (ignoreState === 'unknown') continue;
       s.touched.delete(abs);
       s.evidence.delete(abs);
       s.lastWriteHash.delete(abs);
+      reclaimPathConfirmedCreated(s, abs);
       dirty = true;
     }
   }
+  const activeNewFiles = host.activeConfirmedNewFiles?.(sessionId, pending);
+  revokeOpaqueVerified();
+  // 巡检仍留在 confirmedCreated 中的路径（含仍处于 .gitignore 未进 settled 的文件）：
+  // 已有签名者必须与现盘匹配（失配 = ABA，立即撤销并固化 protectedUntracked）；
+  // 无签名者只允许本回合未收到终态帧的写前新建首次补采，旧台账无签名一律 fail-closed 撤销。
+  for (const abs of [...s.confirmedCreated]) {
+    if (activeNewFiles?.has(abs) || !existsSync(abs)) continue;
+    const prevMeta = s.confirmedCreatedMeta.get(abs);
+    if (prevMeta) {
+      if (
+        !matchesFileIdentity(abs, prevMeta, root) ||
+        (!verifiedCreatedAbs.has(abs) && hasRejectedPendingReceipts(pending, abs, root))
+      ) {
+        reclaimPathConfirmedCreated(s, abs);
+        s.protectedUntracked.add(abs);
+        dirty = true;
+      }
+    } else if (pending && (pending.pendingCreateStampOwners?.get(abs)?.size ?? 0) > 0) {
+      if (stampUnstampedCreateAtTurnEnd(s, pending, abs, root)) dirty = true;
+    } else {
+      reclaimPathConfirmedCreated(s, abs);
+      s.protectedUntracked.add(abs);
+      dirty = true;
+    }
+  }
+  if (reclaimAbsentConfirmedCreated(s, activeNewFiles)) {
+    dirty = true;
+  }
   settleTurn();
-  if (dirty) host.persist(sessionId);
+  if (dirty) {
+    host.persist(sessionId);
+    dirty = false;
+  }
+  } catch (err) {
+    if (retrySafe && !turnStats && !dirty) deferTurnForRetry();
+    throw err;
+  } finally {
+    if (!retryDeferred) settleTurn();
+    if (dirty) {
+      try {
+        host.persist(sessionId);
+      } catch {
+        /* 异常路径尽力落盘已变更台账，不掩盖原始异常 */
+      }
+    }
+  }
 }

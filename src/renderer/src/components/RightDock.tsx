@@ -156,7 +156,7 @@ function RightDock({
   // 本实例与 Composer 变更栏的 useChangedFiles 同步重取；同时经 props
   // 透传给 DiffView/FilePreview 作磁盘重读信号。
   const changesNonce = useChatStore((s) => s.changesRefreshTick[sessionId] ?? 0);
-  const { entries: changes, loading: changesLoading } = useChangedFiles(sessionId);
+  const { entries: changes, loading: changesLoading, settledSeq: changesSettledSeq } = useChangedFiles(sessionId);
   // tab 徽标只统计待处理文件（既未接受也未提交）；已接受/已提交文件保留在面板内展示，不再增加待办角标。
   const pendingChanges = summarizeChanges(changes).pendingCount;
   // 验收闭环引导标记（§5.6：批注批次转待验收时 changes tab 出计数，不强制自动切 tab）。
@@ -461,6 +461,7 @@ function RightDock({
             changes={changes}
             changesLoading={changesLoading}
             changesNonce={changesNonce}
+            changesSettledSeq={changesSettledSeq}
             onRefreshChanges={() => useChatStore.getState().refreshSessionChanges(sessionId)}
             onAddTerminal={onAddTerminal}
           />

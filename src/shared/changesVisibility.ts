@@ -41,25 +41,35 @@ export function changesSignature(entries: readonly ChangeEntryLike[]): string {
 }
 
 export interface ChangesSummary<T extends ChangeEntryLike & { status?: string }> {
-  /** 尚未干净提交的文件（含 uncommitted / staged / partial / ignored 及无 git 态文件）。 */
+  /** 尚未干净提交且未被忽略的文件（含 uncommitted / staged / partial 及无 git 态文件）。 */
   uncommitted: T[];
   /** 已干净提交到真实 Git HEAD 的文件。 */
   committed: T[];
-  /** 未提交文件数。 */
+  /** 被 .gitignore 忽略的文件（不计入待办角标、不阻断全部已提交态、不参与批量接受/回退）。 */
+  ignored: T[];
+  /** 未提交（待办）文件数。 */
   uncommittedCount: number;
   /** 已提交文件数。 */
   committedCount: number;
-  /** 非空且全部文件均已提交。 */
+  /** 已忽略文件数。 */
+  ignoredCount: number;
+  /** 是否存在已忽略文件。 */
+  hasIgnored: boolean;
+  /** 至少有 1 个已提交文件，且不存在未提交文件（允许并存已忽略文件）。 */
   allCommitted: boolean;
+  /** 非空且全部文件均为已忽略文件（无未提交、无已提交）。 */
+  allIgnored: boolean;
   /** 同时存在未提交与已提交文件（部分已提交）。 */
   partialCommitted: boolean;
-  /** 待办角标计数：既未接受也未提交的文件数（RightDock / 手机 Tab 统一真源）。 */
+  /** 待办角标计数：既未接受、也未提交、也未忽略的文件数（RightDock / 手机 Tab 统一真源）。 */
   pendingCount: number;
-  /** 仅已接受但尚未提交的文件数。 */
+  /** 仅已接受但尚未提交且未忽略的文件数。 */
   acceptedOnlyCount: number;
-  /** 当前应展示在主汇总位的行数（部分提交时仅计未提交 tracked 文件；全未提交或全已提交计全部 tracked 文件）。 */
+  /** 当前应展示在主汇总位的行数（有待提交时仅计未提交 tracked 文件；全已提交计已提交 tracked 文件；全已忽略计已忽略 tracked 文件）。 */
   activeAdds: number;
   activeDels: number;
+  /** 主汇总对应分组中是否存在至少一个 tracked 文件（全为 tracked:false 时隐藏 +0/−0）。 */
+  hasActiveTracked: boolean;
   /** 全部 tracked 文件累计行数。 */
   totalAdds: number;
   totalDels: number;
@@ -75,15 +85,24 @@ export function summarizeChanges<T extends ChangeEntryLike & { status?: string }
 ): ChangesSummary<T> {
   const uncommitted: T[] = [];
   const committed: T[] = [];
+  const ignored: T[] = [];
   let pendingCount = 0;
   let acceptedOnlyCount = 0;
   let uncommittedAdds = 0;
   let uncommittedDels = 0;
+  let uncommittedTracked = false;
+  let committedAdds = 0;
+  let committedDels = 0;
+  let committedTracked = false;
+  let ignoredAdds = 0;
+  let ignoredDels = 0;
+  let ignoredTracked = false;
   let totalAdds = 0;
   let totalDels = 0;
 
   for (const e of entries) {
     const isCommitted = e.gitState === 'committed';
+    const isIgnored = e.gitState === 'ignored';
     const isTracked = e.tracked !== false;
     const a = isTracked ? e.adds || 0 : 0;
     const d = isTracked ? e.dels || 0 : 0;
@@ -91,28 +110,49 @@ export function summarizeChanges<T extends ChangeEntryLike & { status?: string }
     totalDels += d;
     if (isCommitted) {
       committed.push(e);
+      committedAdds += a;
+      committedDels += d;
+      if (isTracked) committedTracked = true;
+    } else if (isIgnored) {
+      ignored.push(e);
+      ignoredAdds += a;
+      ignoredDels += d;
+      if (isTracked) ignoredTracked = true;
     } else {
       uncommitted.push(e);
       uncommittedAdds += a;
       uncommittedDels += d;
+      if (isTracked) uncommittedTracked = true;
       if (e.status === 'accepted') acceptedOnlyCount += 1;
       else pendingCount += 1;
     }
   }
 
-  const allCommitted = entries.length > 0 && committed.length === entries.length;
+  const allCommitted = committed.length > 0 && uncommitted.length === 0;
+  const allIgnored = entries.length > 0 && uncommitted.length === 0 && committed.length === 0 && ignored.length === entries.length;
   const partialCommitted = uncommitted.length > 0 && committed.length > 0;
+  const activeAdds =
+    uncommitted.length > 0 ? uncommittedAdds : committed.length > 0 ? committedAdds : ignoredAdds;
+  const activeDels =
+    uncommitted.length > 0 ? uncommittedDels : committed.length > 0 ? committedDels : ignoredDels;
+  const hasActiveTracked =
+    uncommitted.length > 0 ? uncommittedTracked : committed.length > 0 ? committedTracked : ignoredTracked;
   return {
     uncommitted,
     committed,
+    ignored,
     uncommittedCount: uncommitted.length,
     committedCount: committed.length,
+    ignoredCount: ignored.length,
+    hasIgnored: ignored.length > 0,
     allCommitted,
+    allIgnored,
     partialCommitted,
     pendingCount,
     acceptedOnlyCount,
-    activeAdds: partialCommitted ? uncommittedAdds : totalAdds,
-    activeDels: partialCommitted ? uncommittedDels : totalDels,
+    activeAdds,
+    activeDels,
+    hasActiveTracked,
     totalAdds,
     totalDels,
   };

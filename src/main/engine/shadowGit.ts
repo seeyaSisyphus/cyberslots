@@ -15,10 +15,10 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statfsSync, symlinkSync, writeFileSync } from 'node:fs';
 import { lstat, readdir, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, parse, relative, resolve, win32 } from 'node:path';
 import { promisify } from 'node:util';
 import { app } from 'electron';
 
@@ -26,6 +26,7 @@ import type { ShadowGitSettings, ShadowRefusal } from '@shared/types';
 import { cutText } from '@shared/text';
 import { log } from '../log/logger';
 import { dirSize } from '../fs/dirSize';
+import { pathOpsForPaths } from '../util/pathFlavor';
 import { withTracing, shadowEventBus, generateTraceId } from './shadowGitObserver';
 import { prepareShadowIndexLock, recoverFailedShadowIndexLock } from './shadowGitLock';
 
@@ -71,8 +72,140 @@ export type ShowCheckedResult =
 /** numstat 内部形态：binary 供 EOL 过滤判据使用（对外投影时只暴露增删数）。 */
 type NumstatEntry = { adds: number; dels: number; binary: boolean };
 
+/** `checkIgnored` / `checkIgnoredAtTree` 的三态结果：严格区分「命中忽略」「确认未忽略」与「探测失败/不可判定（fail-closed）」。 */
+export type IgnoreCheckState = 'ignored' | 'not-ignored' | 'unknown';
+
+export interface CheckIgnoredResult {
+  /** 探测是否正常完成（exit 0 或真实 exit 1 且无异常/超时/信号）。 */
+  ok: boolean;
+  /** 明确命中忽略规则的路径集合（保留调用方入参形态）。 */
+  ignored: Set<string>;
+  /** 每个入参 rel 对应的三态结果（非法路径或失败一律为 'unknown'）。 */
+  states: Map<string, IgnoreCheckState>;
+}
+
+/** `pathsInTree()` 的批量存在性探测结果（区分「树中确无」与「树/命令异常」）。 */
+export interface PathsInTreeResult {
+  ok: boolean;
+  present: Set<string>;
+}
+
 /** 影子仓库忽略：用户真实 .git 与常见重目录，避免首次 add 卷入海量文件。 */
 const SHADOW_EXCLUDE = ['.git/', 'node_modules/', '.venv/', 'venv/', 'dist/', 'out/', 'build/', 'target/', '.next/'];
+const SHADOW_EXCLUDE_SEGMENTS = new Set(SHADOW_EXCLUDE.map((x) => x.replace(/\/+$/, '').toLowerCase()));
+/** 影子仓库受控空全局排除文件名：通过 `-c core.excludesFile=<此空文件>` 彻底隔离宿主用户级全局 ignore，
+ *  保证影子快照与历史树忽略复核（checkIgnoredAtTree）100% 封闭且可历史重放。 */
+const SHADOW_EMPTY_EXCLUDES_NAME = 'empty-excludes';
+
+function isWinPathFlavor(root?: string): boolean {
+  return root ? pathOpsForPaths(root) === win32 : process.platform === 'win32';
+}
+
+function shadowRelOf(root: string, abs: string): string {
+  const rel = relative(root, abs);
+  return isWinPathFlavor(root) ? rel.split('\\').join('/') : rel;
+}
+
+function normalizeShadowRel(raw: string, root?: string): string {
+  const s = isWinPathFlavor(root) ? raw.replace(/\\/g, '/') : raw;
+  return s.replace(/^\.\//, '');
+}
+
+function isValidShadowRel(clean: string): boolean {
+  return !isAbsolute(clean) && !/^(?:$|\.$|[A-Za-z]:\/)|(?:^|\/)\.\.(?:\/|$)|\0/.test(clean);
+}
+
+type LsTreeEntry = { mode: string; type: string; sha: string; path: string };
+
+function parseLsTreeEntries(stdout: string): LsTreeEntry[] {
+  const out: LsTreeEntry[] = [];
+  for (const rec of stdout.split('\0')) {
+    const m = /^(\d{6}) (\w+) ([0-9a-f]+)\t([\s\S]+)$/.exec(rec);
+    if (m) out.push({ mode: m[1]!, type: m[2]!, sha: m[3]!, path: m[4]! });
+  }
+  return out;
+}
+
+function makeUnknownIgnoreResult(rels: readonly string[]): CheckIgnoredResult {
+  return { ok: false, ignored: new Set(), states: new Map(rels.map((r) => [r, 'unknown'])) };
+}
+
+function groupShadowRels(
+  rels: readonly string[],
+  root: string,
+  strictInvalid: boolean,
+): { ok: boolean; valid: string[]; rawByClean: Map<string, string[]> } {
+  const valid: string[] = [];
+  const rawByClean = new Map<string, string[]>();
+  for (const raw of rels) {
+    const clean = normalizeShadowRel(raw, root);
+    if (!isValidShadowRel(clean)) {
+      if (strictInvalid) return { ok: false, valid, rawByClean };
+      continue;
+    }
+    const list = rawByClean.get(clean);
+    if (list) list.push(raw);
+    else {
+      rawByClean.set(clean, [raw]);
+      valid.push(clean);
+    }
+  }
+  return { ok: true, valid, rawByClean };
+}
+
+/** 校验 `root` 下 `rel` 的全部已存在父目录段均不是符号链接（防父目录 symlink 逃逸覆写/误删工作区外文件）。 */
+function hasSafeShadowParentChain(root: string, rel: string): boolean {
+  if (!isValidShadowRel(rel)) return false;
+  const segs = rel.split('/');
+  let cur = root;
+  for (let i = 0; i < segs.length - 1; i += 1) {
+    cur = join(cur, segs[i]!);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException)?.code === 'ENOENT';
+    }
+  }
+  return true;
+}
+
+function writeRevertedBlobSync(
+  root: string,
+  rel: string,
+  abs: string,
+  data: Buffer,
+  mode: string,
+  exclusiveIfAbsent: boolean,
+): void {
+  if (!hasSafeShadowParentChain(root, rel)) throw new Error('unsafe parent symlink');
+  let exists = true;
+  let prevMode = 0;
+  try {
+    const st = lstatSync(abs);
+    if (mode === '120000' || st.isSymbolicLink()) rmSync(abs, { force: true });
+    else prevMode = st.mode & 0o777;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    exists = false;
+  }
+  mkdirSync(dirname(abs), { recursive: true });
+  if (mode === '120000') {
+    symlinkSync(data.toString('utf8'), abs);
+    return;
+  }
+  writeFileSync(abs, data, { flag: !exists && exclusiveIfAbsent ? 'wx' : 'w' });
+  if (process.platform !== 'win32' && (mode === '100755' || (prevMode & 0o111) !== 0)) {
+    chmodSync(abs, mode === '100755' ? 0o755 : prevMode & ~0o111);
+  }
+}
+
+/** 路径是否命中影子重目录排除清单（.git / node_modules / dist 等）：命中即彻底不进变更清单。 */
+export function isHeavyShadowExcludedRel(rel: string, root?: string): boolean {
+  return normalizeShadowRel(rel, root)
+    .split('/')
+    .some((seg) => SHADOW_EXCLUDE_SEGMENTS.has(seg.toLowerCase()));
+}
 
 /** 被打断的 pack 进程留下的 tmp_pack_* 残骸，超过该龄期即视为垃圾可删。 */
 const TMP_PACK_STALE_MS = 24 * 60 * 60 * 1000;
@@ -233,25 +366,63 @@ export class ShadowGit {
     return add;
   }
 
-  /** 继承的 GIT_* 重定向变量会把影子 index/对象库静默指到别处（宿主若在
-   *  git hook / IDE 内启动本进程尤其常见）：显式删除这 7 个「改写到哪」的
-   *  变量，影子仓库的坐标只由 --git-dir/--work-tree 决定。PATH/HOME/
-   *  GIT_CONFIG_* 不动 —— 本轮只收口重定向面，避免跨平台行为漂移。
-   *  单一真源：所有 git 调用（含 showBytes 的 buffer 通道）共用这份清理表。 */
+  /** 继承的 GIT_* 重定向、pathspec 与配置注入变量会污染影子 index/对象库/忽略规则：
+   *  显式按大小写无关删除这些变量，影子仓库的坐标只由 --git-dir/--work-tree 决定，
+   *  且不被外部 GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM / GIT_CONFIG_PARAMETERS / GIT_CONFIG_COUNT 覆写。
+   *  单一真源：所有 git 调用（git / gitWithInput / gitBuffer / merge3 / runCheckIgnore）共用这份净化结果。 */
   private gitEnv(): NodeJS.ProcessEnv {
     const env: NodeJS.ProcessEnv = { ...process.env };
-    delete env.GIT_DIR;
-    delete env.GIT_WORK_TREE;
-    delete env.GIT_INDEX_FILE;
-    delete env.GIT_OBJECT_DIRECTORY;
-    delete env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
-    delete env.GIT_CEILING_DIRECTORIES;
-    delete env.GIT_TEMPLATE_DIR;
+    const stripExact = new Set([
+      'GIT_DIR',
+      'GIT_WORK_TREE',
+      'GIT_INDEX_FILE',
+      'GIT_OBJECT_DIRECTORY',
+      'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+      'GIT_CEILING_DIRECTORIES',
+      'GIT_TEMPLATE_DIR',
+      // 继承的 pathspec 环境变量会导致 `git check-ignore` 直接以 128 拒绝执行或改变 pathspec 语义。
+      'GIT_LITERAL_PATHSPECS',
+      'GIT_GLOB_PATHSPECS',
+      'GIT_NOGLOB_PATHSPECS',
+      'GIT_ICASE_PATHSPECS',
+      // 继承的配置环境变量会覆盖影子仓 core.excludesFile 或注入外部配置，破坏历史规则隔离。
+      'GIT_CONFIG',
+      'GIT_CONFIG_GLOBAL',
+      'GIT_CONFIG_SYSTEM',
+      'GIT_CONFIG_PARAMETERS',
+      'GIT_CONFIG_COUNT',
+    ]);
+    for (const key of Object.keys(env)) {
+      const upper = key.toUpperCase();
+      if (stripExact.has(upper) || /^GIT_CONFIG_(?:KEY|VALUE)_\d+$/.test(upper)) {
+        delete env[key];
+      }
+    }
     return env;
+  }
+
+  private emptyExcludesPath(gitdir: string): string {
+    return join(gitdir, 'info', SHADOW_EMPTY_EXCLUDES_NAME);
+  }
+
+  private ensureEmptyExcludesFile(gitdir: string): string {
+    const file = this.emptyExcludesPath(gitdir);
+    if (!existsSync(file)) {
+      try {
+        mkdirSync(join(gitdir, 'info'), { recursive: true });
+        writeFileSync(file, '', 'utf8');
+      } catch {
+        /* ignore */
+      }
+    }
+    return file;
   }
 
   /** 影子仓库的固定坐标 + 机器可读参数（单一真源，text/buffer 通道共用）。 */
   private gitArgv(gitdir: string, root: string, args: string[]): string[] {
+    const emptyExcl = existsSync(join(gitdir, 'HEAD'))
+      ? this.ensureEmptyExcludesFile(gitdir)
+      : this.emptyExcludesPath(gitdir);
     return [
       // 路径输出一律机器可读：调用方另加 -z 走 NUL 记录（不经过 C-style
       // 引号）；quotePath=false 是双保险（-z 下 git 本就不再引号）。
@@ -261,6 +432,10 @@ export class ShadowGit {
       'core.ignoreStat=false',
       '-c',
       'core.splitIndex=false',
+      // 显式固定空 core.excludesFile：隔离用户默认 ~/.gitconfig / ~/.config/git/ignore，
+      // 配合 gitEnv() 删除全部 GIT_CONFIG_*，避免不可历史重放的外部忽略源导致基线缺失或误删预存文件。
+      '-c',
+      `core.excludesFile=${emptyExcl}`,
       // 所有 rel/`.` 都是**字面** pathspec：默认 glob 语义下 `[x].txt`
       // 会同时命中 `x.txt`，scoped diff 会把未 touched 的文件带进本会话。
       '--literal-pathspecs',
@@ -432,9 +607,14 @@ export class ShadowGit {
         // info/exclude 幂等补写（HEAD 已存在时也写）：规模闸门的 git 可见集
         // 依赖 `ls-files --exclude-standard`，旧版本建的影子库可能缺这个文件
         // 或内容已过期；只在 init 分支写会让老库把 node_modules 等重目录算进去。
+        // 刻意不拷贝用户真实 `.git/info/exclude` 并通过 empty-excludes 隔离用户级全局 core.excludesFile，
+        // 保持影子仓库与用户 `.git` 及不可历史重放的外部全局忽略源完全隔离；
+        // 仅被真实 `.git/info/exclude` 或全局 core.excludesFile 排除的文件保留影子基线与 Diff/安全回退能力，
+        // 同时由真实 Git 分类器（sessionGitState）按 `!!` 归入「已忽略」分组。
         try {
           mkdirSync(join(gitdir, 'info'), { recursive: true });
           writeFileSync(join(gitdir, 'info', 'exclude'), SHADOW_EXCLUDE.join('\n') + '\n', 'utf8');
+          writeFileSync(this.emptyExcludesPath(gitdir), '', 'utf8');
         } catch {
           /* ignore */
         }
@@ -895,7 +1075,7 @@ export class ShadowGit {
    * - `error`：ensure 失败、快照 tree 悬空/损坏、blob 丢失或 git 异常（调用方**不得**视为「当时不存在」）。
    */
   async showChecked(root: string, hash: string, abs: string, ctx?: ShadowOpContext): Promise<ShowCheckedResult> {
-    const rel = relative(root, abs).split('\\').join('/');
+    const rel = shadowRelOf(root, abs);
     if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
       return { status: 'error', content: null, error: 'invalid path outside root' };
     }
@@ -954,7 +1134,7 @@ export class ShadowGit {
    *  与 show() 的差别只在解码：回执校验要按 git blob 协议精确计算 hash，
    *  非法 UTF-8 一旦被 `toString('utf8')` 替换成 U+FFFD 就再也无法往返。 */
   async showBytes(root: string, hash: string, abs: string): Promise<Buffer | null> {
-    const rel = relative(root, abs).split('\\').join('/');
+    const rel = shadowRelOf(root, abs);
     return this.lock(root, async () => {
       const gitdir = await this.ensure(root);
       if (!gitdir) return null;
@@ -1476,6 +1656,7 @@ export class ShadowGit {
       writeFileSync(oth, other, 'utf8');
       try {
         const { stdout } = await execFileAsync('git', ['merge-file', '-p', cur, bse, oth], {
+          env: this.gitEnv(),
           windowsHide: true,
           maxBuffer: 64 * 1024 * 1024,
           timeout: MERGE_TIMEOUT_MS,
@@ -1505,59 +1686,283 @@ export class ShadowGit {
    *  或命令异常）。调用方必须按它决定是否记「已回退」—— 旧签名返回 void，
    *  调用方无条件 `done = true`，于是 no-op 也被计进 `reverted` 并把文件从台账
    *  摘掉：**没回退却报成功**（2026-09-29 审核 A5/B5 独立指出，与本轮事故同型）。 */
-  async revertFile(root: string, hash: string, abs: string, ctx?: ShadowOpContext): Promise<boolean> {
-    const rel = relative(root, abs).split('\\').join('/');
+  async revertFile(
+    root: string,
+    hash: string,
+    abs: string,
+    ctx?: ShadowOpContext,
+    guard?: {
+      /** 即将删除 abs 前同步复核（返回 false = 拒绝删盘并返回 false，防异步 TOCTOU 误删外部替换/新建文件）。 */
+      canDelete?: () => boolean;
+      /** 即将覆盖写入 abs 前同步复核（防异步 TOCTOU 覆盖外部新建或改写的文件）。 */
+      canOverwrite?: () => boolean;
+    },
+  ): Promise<boolean> {
+    const rel = shadowRelOf(root, abs);
     const startedAt = Date.now();
     const traceId = generateTraceId();
     return this.lock(root, async () => {
-      const gitdir = await this.ensure(root);
-      if (!gitdir) {
-        this.emitDiff(root, traceId, 'revert', hash, [rel], startedAt, false, 0, 'shadow git unavailable for root', ctx);
+      const fail = (error: string): false => {
+        this.emitDiff(root, traceId, 'revert', hash, [rel], startedAt, false, 0, error, ctx);
         return false;
-      }
+      };
+      const gitErr = (stderr: string, fallback: string): string => cutText(stderr.trim() || fallback, 300);
+      const errMsg = (err: unknown, fallback: string): string => cutText(err instanceof Error ? err.message : fallback, 300);
+      const gitdir = await this.ensure(root);
+      if (!gitdir) return fail('shadow git unavailable for root');
       // 快照本体是否还在：不在 = 无从回退，绝不当作「不在快照 = 删除」。
       const known = await this.git(gitdir, root, ['cat-file', '-e', `${hash}^{tree}`]);
       if (known.code !== 0) {
-        const error = cutText(known.stderr.trim() || 'snapshot object missing (dangling hash)', 300);
         log.warn('changes', 'revert skipped: snapshot object missing (dangling hash)', { root, hash, rel });
-        this.emitDiff(root, traceId, 'revert', hash, [rel], startedAt, false, 0, error, ctx);
-        return false;
+        return fail(gitErr(known.stderr, 'snapshot object missing (dangling hash)'));
       }
-      const co = await this.git(gitdir, root, ['checkout', hash, '--', rel]);
-      if (co.code === 0) {
-        this.emitDiff(root, traceId, 'revert', hash, [rel], startedAt, true, 1, undefined, ctx);
-        return true;
-      }
-      // checkout 失败：文件在快照里存在则保守不动，否则=新建 → 删除。
-      // 只有 ls-tree **成功**且确认为空，才敢判「不在快照」；命令自身失败
-      // （128）时保守不动 —— 宁可回退不彻底，也不许删用户文件。
-      const ls = await this.git(gitdir, root, ['ls-tree', hash, '--', rel]);
+      // 先只读解析快照条目与 blob 字节，全部异步结束后再同步复核 guard 并写/删盘（空目标走 wx 独占创建），
+      // 彻底消除 git checkout 异步子进程窗口内的覆盖/删盘 TOCTOU 竞态。
+      const ls = await this.git(gitdir, root, ['ls-tree', '-z', hash, '--', rel]);
       if (ls.code !== 0) {
-        const error = cutText(ls.stderr.trim() || `ls-tree exited ${ls.code}`, 300);
         log.warn('changes', 'revert skipped: ls-tree failed, keeping file as-is', { root, hash, rel, code: ls.code });
-        this.emitDiff(root, traceId, 'revert', hash, [rel], startedAt, false, 0, error, ctx);
-        return false;
+        return fail(gitErr(ls.stderr, `ls-tree exited ${ls.code}`));
       }
-      if (ls.stdout.trim()) {
-        const error = cutText(co.stderr.trim() || 'checkout failed despite file present in snapshot', 300);
-        log.warn('changes', 'revert failed despite file in snapshot', { root, hash: hash.slice(0, 8), rel, error });
-        this.emitDiff(root, traceId, 'revert', hash, [rel], startedAt, false, 0, error, ctx);
-        return false; // 快照里有此文件但 checkout 失败 → 保守不动
+      const entries = parseLsTreeEntries(ls.stdout);
+      const entry = entries.find((e) => e.path === rel);
+      const supported = entry?.type === 'blob' && ['100644', '100755', '120000'].includes(entry.mode);
+      if (entries.length > 0 && !supported) {
+        log.warn('changes', 'revert skipped: unsupported tree entry', { root, hash: hash.slice(0, 8), rel });
+        return fail('revert skipped: unsupported tree entry');
       }
       try {
+        if (entry) {
+          const blob = await this.gitBuffer(gitdir, root, ['cat-file', 'blob', entry.sha]);
+          if (blob.code !== 0) {
+            const error = gitErr(blob.stderr, `cat-file blob exited ${blob.code}`);
+            log.warn('changes', 'revert failed: snapshot blob unreadable', { root, hash: hash.slice(0, 8), rel, error });
+            return fail(error);
+          }
+          if (guard?.canOverwrite?.() === false) {
+            log.warn('changes', 'revert overwrite aborted by guard', { root, hash: hash.slice(0, 8), rel });
+            return fail('revert overwrite aborted by guard');
+          }
+          writeRevertedBlobSync(root, rel, abs, blob.stdout, entry.mode, Boolean(guard?.canOverwrite));
+          this.emitDiff(root, traceId, 'revert', hash, [rel], startedAt, true, 1, undefined, ctx);
+          return true;
+        }
+        if (!hasSafeShadowParentChain(root, rel)) {
+          log.warn('changes', 'revert delete aborted: unsafe parent symlink', { root, hash: hash.slice(0, 8), rel });
+          return fail('revert delete aborted: unsafe parent symlink');
+        }
         if (existsSync(abs)) {
+          if (guard?.canDelete?.() === false) {
+            log.warn('changes', 'revert delete aborted by guard (identity mismatch or TOCTOU)', { root, hash: hash.slice(0, 8), rel });
+            return fail('revert delete aborted by guard (identity mismatch or TOCTOU)');
+          }
           rmSync(abs, { force: true });
           this.emitDiff(root, traceId, 'revert', hash, [rel], startedAt, true, 1, undefined, ctx);
           return true;
         }
       } catch (err) {
-        const error = err instanceof Error ? cutText(err.message, 300) : 'rmSync failed';
-        log.warn('changes', 'revert delete failed', { root, rel, error });
-        this.emitDiff(root, traceId, 'revert', hash, [rel], startedAt, false, 0, error, ctx);
-        return false;
+        const error = errMsg(err, 'revert fs operation failed');
+        log.warn('changes', 'revert fs operation failed', { root, hash: hash.slice(0, 8), rel, error });
+        return fail(error);
       }
       this.emitDiff(root, traceId, 'revert', hash, [rel], startedAt, true, 0, undefined, ctx);
       return false; // 本就不存在 → 无可回退
+    });
+  }
+
+  private existingGitdir(root: string): string | null {
+    if (this.refusals.has(root)) return null;
+    const gitdir = this.gitdirFor(root);
+    return existsSync(join(gitdir, 'HEAD')) ? gitdir : null;
+  }
+
+  /** 批量探测相对路径在指定快照树 `treeHash` 中是否存在（只读；异常返回 ok=false，绝不伪装成缺失）。 */
+  async pathsInTree(root: string, treeHash: string, rels: readonly string[]): Promise<PathsInTreeResult> {
+    const present = new Set<string>();
+    if (rels.length === 0) return { ok: true, present };
+    const grouped = groupShadowRels(rels, root, true);
+    if (!grouped.ok) return { ok: false, present };
+    const { valid, rawByClean } = grouped;
+    return this.lock(root, async () => {
+      const gitdir = this.existingGitdir(root);
+      if (!gitdir) return { ok: false, present };
+      const known = await this.git(gitdir, root, ['cat-file', '-e', `${treeHash}^{tree}`]);
+      if (known.code !== 0) return { ok: false, present };
+      for (let i = 0; i < valid.length; i += 100) {
+        const chunk = valid.slice(i, i + 100);
+        const ls = await this.git(gitdir, root, ['ls-tree', '-r', '-z', '--name-only', treeHash, '--', ...chunk]);
+        if (ls.code !== 0) return { ok: false, present };
+        for (const token of ls.stdout.split('\0').filter(Boolean)) {
+          for (const orig of rawByClean.get(token) ?? [token]) present.add(orig);
+        }
+      }
+      return { ok: true, present };
+    });
+  }
+
+  /** 执行 `git check-ignore --no-index -z --stdin` 并返回严格三态结果（exit 0 / 真实 exit 1 / 失败 unknown）。 */
+  private async runCheckIgnore(
+    gitdir: string,
+    workTree: string,
+    rels: readonly string[],
+    rootForFlavor: string,
+    timeoutMs = 15_000,
+  ): Promise<CheckIgnoredResult> {
+    const ignored = new Set<string>();
+    const states = new Map<string, IgnoreCheckState>(rels.map((raw) => [raw, 'unknown']));
+    const { valid, rawByClean } = groupShadowRels(rels, rootForFlavor, false);
+    if (valid.length === 0) return { ok: false, ignored, states };
+    const emptyExcl = this.ensureEmptyExcludesFile(gitdir);
+    const env: NodeJS.ProcessEnv = { ...this.gitEnv(), GIT_OPTIONAL_LOCKS: '0' };
+    const argv = [
+      '-c',
+      'core.quotePath=false',
+      '-c',
+      `core.excludesFile=${emptyExcl}`,
+      '--git-dir',
+      gitdir,
+      '--work-tree',
+      workTree,
+      'check-ignore',
+      '--no-index',
+      '-z',
+      '--stdin',
+    ];
+    const res = await new Promise<{
+      ok: boolean;
+      matched: boolean;
+      stdout: string;
+      stderr: string;
+      code: number | string | undefined;
+      timedOut: boolean;
+    }>((resolvePromise) => {
+      const child = execFile(
+        'git',
+        argv,
+        {
+          cwd: workTree,
+          env,
+          windowsHide: true,
+          maxBuffer: 16 * 1024 * 1024,
+          timeout: timeoutMs,
+        },
+        (err, stdout, stderr) => {
+          const outText = String(stdout ?? '');
+          const errText = String(stderr ?? '');
+          if (!err) {
+            resolvePromise({ ok: true, matched: true, stdout: outText, stderr: errText, code: 0, timedOut: false });
+            return;
+          }
+          const e = err as { code?: unknown; killed?: unknown; signal?: unknown };
+          const timedOut = isTimeoutKill(err);
+          const isCleanNoMatch =
+            e.code === 1 &&
+            e.killed !== true &&
+            !e.signal &&
+            errText.trim().length === 0;
+          resolvePromise({
+            ok: isCleanNoMatch,
+            matched: false,
+            stdout: outText,
+            stderr: errText,
+            code: ['number', 'string'].includes(typeof e.code) ? (e.code as number | string) : undefined,
+            timedOut,
+          });
+        },
+      );
+      child.stdin?.on('error', () => {
+        /* git 早退关闭管道时吞掉 EPIPE，结果以 execFile 回调为准 */
+      });
+      child.stdin?.end(`${valid.join('\0')}\0`);
+    });
+    if (!res.ok) {
+      log.warn('changes', 'shadow check-ignore failed (fail-closed unknown)', {
+        root: rootForFlavor,
+        code: res.code,
+        timedOut: res.timedOut,
+        stderr: cutText(res.stderr.trim(), 240),
+      });
+      return { ok: false, ignored, states };
+    }
+    const matchedTokens = new Set<string>(res.matched ? res.stdout.split('\0').filter(Boolean) : []);
+    for (const [clean, originals] of rawByClean) {
+      const isHit = matchedTokens.has(clean);
+      for (const orig of originals) {
+        states.set(orig, isHit ? 'ignored' : 'not-ignored');
+        if (isHit) ignored.add(orig);
+      }
+    }
+    return { ok: true, ignored, states };
+  }
+
+  /** 只读查询相对路径在当前工作区 `.gitignore` / exclude 下是否被忽略（三态，失败 fail-closed 为 unknown）。
+   *  `git check-ignore` 拒绝 `--literal-pathspecs`，故构造不含该参数的 argv，使用 `--no-index`
+   *  避免受影子 index 残留影响，并通过 NUL 分隔 stdin 批量传递字面路径，全程 `GIT_OPTIONAL_LOCKS=0`。 */
+  async checkIgnored(
+    root: string,
+    rels: readonly string[],
+    opts?: { timeoutMs?: number },
+  ): Promise<CheckIgnoredResult> {
+    if (rels.length === 0) return { ok: true, ignored: new Set(), states: new Map() };
+    return this.lock(root, async () => {
+      const gitdir = this.existingGitdir(root);
+      if (!gitdir) return makeUnknownIgnoreResult(rels);
+      return this.runCheckIgnore(gitdir, root, rels, root, opts?.timeoutMs);
+    });
+  }
+
+  /** 按历史快照树 `treeHash` 时刻的 `.gitignore` 规则只读求值相对路径是否被忽略（三态，失败 fail-closed）。
+   *  用于在「基线时被忽略、会话中被取消忽略或加否定规则」的迁移场景下，防止回退将基线前预存文件误当作新建删除。 */
+  async checkIgnoredAtTree(
+    root: string,
+    treeHash: string,
+    rels: readonly string[],
+    opts?: { timeoutMs?: number },
+  ): Promise<CheckIgnoredResult> {
+    if (rels.length === 0) return { ok: true, ignored: new Set(), states: new Map() };
+    const ignoreCandidateSet = new Set<string>(['.gitignore']);
+    for (const clean of groupShadowRels(rels, root, false).valid) {
+      const parts = clean.split('/');
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        ignoreCandidateSet.add(`${parts.slice(0, i + 1).join('/')}/.gitignore`);
+      }
+    }
+    const ignoreCandidates = [...ignoreCandidateSet];
+    return this.lock(root, async () => {
+      const gitdir = this.existingGitdir(root);
+      if (!gitdir) return makeUnknownIgnoreResult(rels);
+      const known = await this.git(gitdir, root, ['cat-file', '-e', `${treeHash}^{tree}`]);
+      if (known.code !== 0) return makeUnknownIgnoreResult(rels);
+      const blobs: Array<{ rel: string; sha: string }> = [];
+      for (let i = 0; i < ignoreCandidates.length; i += 100) {
+        const chunk = ignoreCandidates.slice(i, i + 100);
+        const ls = await this.git(gitdir, root, ['ls-tree', '-r', '-z', treeHash, '--', ...chunk]);
+        if (ls.code !== 0) return makeUnknownIgnoreResult(rels);
+        for (const entry of parseLsTreeEntries(ls.stdout)) {
+          if (entry.type === 'blob' && ['100644', '100755'].includes(entry.mode)) {
+            blobs.push({ rel: entry.path, sha: entry.sha });
+          }
+        }
+      }
+      const tmpWorkTree = mkdtempSync(join(tmpdir(), 'cs-shadow-ign-'));
+      try {
+        for (const blob of blobs) {
+          const content = await this.gitBuffer(gitdir, root, ['cat-file', 'blob', blob.sha]);
+          if (content.code !== 0) return makeUnknownIgnoreResult(rels);
+          const dest = join(tmpWorkTree, ...blob.rel.split('/'));
+          mkdirSync(dirname(dest), { recursive: true });
+          writeFileSync(dest, content.stdout);
+        }
+        return await this.runCheckIgnore(gitdir, tmpWorkTree, rels, root, opts?.timeoutMs);
+      } catch (err) {
+        log.warn('changes', 'shadow checkIgnoredAtTree failed (fail-closed unknown)', { root, treeHash: treeHash.slice(0, 8) }, err);
+        return makeUnknownIgnoreResult(rels);
+      } finally {
+        try {
+          rmSync(tmpWorkTree, { recursive: true, force: true });
+        } catch {
+          /* ignore */
+        }
+      }
     });
   }
 

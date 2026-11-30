@@ -34,6 +34,7 @@ export interface AbsorbableAcceptedChange {
   adds: number;
   dels: number;
   ts: number;
+  tracked?: false;
 }
 
 export interface AbsorbableChangeState<
@@ -52,6 +53,9 @@ export interface AbsorbableChangeState<
   suspectTurns: TAudit[];
   evidence: Map<string, TEvi>;
   lastWriteHash: Map<string, string>;
+  protectedUntracked?: Set<string>;
+  confirmedCreated?: Set<string>;
+  confirmedCreatedMeta?: Map<string, unknown>;
   lastUndoSafety?: unknown;
   fallbackEligible?: boolean;
   unverifiedClosedTurn?: boolean;
@@ -94,6 +98,8 @@ export function absorbSessionChangeState<
     src.auditTurns.length > 0 ||
     src.suspectTurns.length > 0 ||
     src.lastWriteHash.size > 0 ||
+    (src.protectedUntracked?.size ?? 0) > 0 ||
+    (src.confirmedCreated?.size ?? 0) > 0 ||
     src.fallbackEligible === true ||
     src.unverifiedClosedTurn === true;
   const hadLink = host.linked.delete(sourceSessionId);
@@ -170,6 +176,32 @@ export function absorbSessionChangeState<
     }
   }
 
+  if (src.protectedUntracked && src.protectedUntracked.size > 0) {
+    host.protectedUntracked ??= new Set();
+    for (const rawAbs of src.protectedUntracked) {
+      const abs = normalizePath ? normalizePath(rawAbs) : rawAbs;
+      host.protectedUntracked.add(abs);
+      host.confirmedCreated?.delete(abs);
+      host.confirmedCreatedMeta?.delete(abs);
+    }
+  }
+  if (src.confirmedCreated && src.confirmedCreated.size > 0) {
+    host.confirmedCreated ??= new Set();
+    for (const rawAbs of src.confirmedCreated) {
+      const abs = normalizePath ? normalizePath(rawAbs) : rawAbs;
+      if (!host.protectedUntracked?.has(abs)) host.confirmedCreated.add(abs);
+    }
+  }
+  if (src.confirmedCreatedMeta && src.confirmedCreatedMeta.size > 0) {
+    host.confirmedCreatedMeta ??= new Map();
+    for (const [rawAbs, meta] of src.confirmedCreatedMeta) {
+      const abs = normalizePath ? normalizePath(rawAbs) : rawAbs;
+      if (!host.protectedUntracked?.has(abs) && host.confirmedCreated?.has(abs)) {
+        host.confirmedCreatedMeta.set(abs, meta);
+      }
+    }
+  }
+
   if (src.fallbackEligible === true && host.fallbackEligible === undefined) {
     host.fallbackEligible = true;
   }
@@ -187,6 +219,9 @@ export function absorbSessionChangeState<
   src.suspectTurns = [];
   src.evidence.clear();
   src.lastWriteHash.clear();
+  src.protectedUntracked?.clear();
+  src.confirmedCreated?.clear();
+  src.confirmedCreatedMeta?.clear();
   src.lastUndoSafety = undefined;
   src.fallbackEligible = undefined;
   src.unverifiedClosedTurn = undefined;

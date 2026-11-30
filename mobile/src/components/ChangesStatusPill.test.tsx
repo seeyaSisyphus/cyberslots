@@ -283,4 +283,22 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
     expect(host.textContent).toContain('2 个变更已全部提交');
     expect(host.querySelector('.lucide-file-diff')).not.toBeNull();
   });
+
+  it('已忽略场景（2A）：全部已提交 + 已忽略保持绿态并附「已忽略」徽标；全忽略态展示中性文案且不输出假统计', () => {
+    const committedWithIgnored: RemoteSessionChangeEntry[] = [
+      { ...entry('D:/demo/b.ts', 12, 3), gitState: 'committed' },
+      { ...entry('D:/demo/.env.local', 0, 0, false), gitState: 'ignored' },
+    ];
+    renderPill({ sessionId: 's1', entries: committedWithIgnored, onOpen: () => undefined });
+    expect(host.textContent).toContain('1 个变更已全部提交');
+    expect(host.textContent).toContain('1 已忽略');
+    expect(host.textContent).toContain('+12');
+
+    const onlyIgnored: RemoteSessionChangeEntry[] = [
+      { ...entry('D:/demo/.env.local', 0, 0, false), gitState: 'ignored' },
+    ];
+    renderPill({ sessionId: 's1', entries: onlyIgnored, onOpen: () => undefined });
+    expect(host.textContent).toContain('1 个已忽略文件变更');
+    expect(host.textContent).not.toContain('+0');
+  });
 });

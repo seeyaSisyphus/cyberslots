@@ -153,6 +153,11 @@ export function ChangeDiffView({
           {translate('changesPartialTip')}
         </div>
       )}
+      {gitState === 'ignored' && (
+        <div className="shrink-0 bg-bg-panel/80 px-4 py-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
+          {translate('changesIgnoredTip')}
+        </div>
+      )}
       {data?.truncated && (
         <div className="shrink-0 bg-warn/10 px-4 py-1.5 text-[11px] text-warn">
           {translate('diffTooLarge')}

@@ -4,11 +4,12 @@ import { basename } from 'node:path';
 import { log } from '../log/logger';
 import { retainCorruptCopy, reportPersistError, writeFileAtomicSync } from '../util/atomicFile';
 import { generateTraceId, shadowEventBus } from './shadowGitObserver';
-import { normalizeTurnStats } from './changeTrackerSemantic';
+import { normalizeCreatedFileIdentity, normalizeTurnStats } from './changeTrackerSemantic';
 import {
   positiveSeq,
   type AcceptedChange,
   type AuditTurnRecord,
+  type CreatedFileIdentity,
   type EvidenceLevel,
   type PromptMark,
   type SessionState,
@@ -67,8 +68,36 @@ export function ensureSessionCanonicalPaths(host: LedgerCodecHost, sessionId: st
     for (const [abs, hash] of s.lastWriteHash) next.set(migrate(abs), hash);
     s.lastWriteHash = next;
   }
-  if (s.lastUndoSafety?.files) {
-    s.lastUndoSafety = { ...s.lastUndoSafety, files: s.lastUndoSafety.files.map(migrate) };
+  if (s.protectedUntracked.size > 0) {
+    const next = new Set<string>();
+    for (const abs of s.protectedUntracked) next.add(migrate(abs));
+    s.protectedUntracked = next;
+  }
+  if (s.confirmedCreated.size > 0) {
+    const next = new Set<string>();
+    for (const abs of s.confirmedCreated) {
+      const key = migrate(abs);
+      if (!s.protectedUntracked.has(key)) next.add(key);
+    }
+    s.confirmedCreated = next;
+  }
+  if (s.confirmedCreatedMeta.size > 0) {
+    const next = new Map<string, CreatedFileIdentity>();
+    for (const [abs, meta] of s.confirmedCreatedMeta) {
+      const key = migrate(abs);
+      if (s.confirmedCreated.has(key) && !s.protectedUntracked.has(key)) next.set(key, meta);
+    }
+    s.confirmedCreatedMeta = next;
+  }
+  if (s.lastUndoSafety?.files || s.lastUndoSafety?.confirmedCreated || s.lastUndoSafety?.deletedFiles) {
+    s.lastUndoSafety = {
+      ...s.lastUndoSafety,
+      ...(s.lastUndoSafety.files ? { files: s.lastUndoSafety.files.map(migrate) } : {}),
+      ...(s.lastUndoSafety.confirmedCreated
+        ? { confirmedCreated: s.lastUndoSafety.confirmedCreated.map(migrate) }
+        : {}),
+      ...(s.lastUndoSafety.deletedFiles ? { deletedFiles: s.lastUndoSafety.deletedFiles.map(migrate) } : {}),
+    };
   }
   if (dirty) {
     host.markLedgerDirty();
@@ -94,6 +123,9 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
       suspectTurns?: unknown;
       evidence?: unknown;
       lastWriteHash?: unknown;
+      protectedUntracked?: unknown;
+      confirmedCreated?: unknown;
+      confirmedCreatedMeta?: unknown;
       lastUndoSafety?: unknown;
       fallbackEligible?: unknown;
       unverifiedClosedTurn?: unknown;
@@ -125,12 +157,16 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
               if (typeof r.before !== 'string' || typeof r.after !== 'string' || typeof r.ts !== 'number') return false;
               if (!Array.isArray(r.files) || !r.files.every((x) => typeof x === 'string')) return false;
               if (r.eventFiles !== undefined && (!Array.isArray(r.eventFiles) || !r.eventFiles.every((x) => typeof x === 'string'))) return false;
+              if (r.toolKeys !== undefined && (!Array.isArray(r.toolKeys) || !r.toolKeys.every((x) => typeof x === 'string'))) return false;
+              if (r.verifiedCreatedFiles !== undefined && (!Array.isArray(r.verifiedCreatedFiles) || !r.verifiedCreatedFiles.every((x) => typeof x === 'string'))) return false;
               return true;
             })
             .map((t): TurnRecord => {
               const stats = normalizeTurnStats((t as { stats?: unknown }).stats);
               const out: TurnRecord = { before: t.before, after: t.after, files: t.files, ts: t.ts };
               if (t.eventFiles) out.eventFiles = t.eventFiles;
+              if (t.toolKeys) out.toolKeys = [...t.toolKeys];
+              if (t.verifiedCreatedFiles) out.verifiedCreatedFiles = [...t.verifiedCreatedFiles];
               const seq = positiveSeq((t as { turnSeq?: unknown }).turnSeq);
               if (seq !== undefined) out.turnSeq = seq;
               if (stats) out.stats = stats;
@@ -167,6 +203,26 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
           if (typeof value === 'string' && value) lastWriteHash.set(p, value);
         }
       }
+      const protectedUntracked = new Set<string>();
+      if (Array.isArray(raw.protectedUntracked)) {
+        for (const p of raw.protectedUntracked) {
+          if (typeof p === 'string' && p) protectedUntracked.add(p);
+        }
+      }
+      const confirmedCreated = new Set<string>();
+      if (Array.isArray(raw.confirmedCreated)) {
+        for (const p of raw.confirmedCreated) {
+          if (typeof p === 'string' && p && !protectedUntracked.has(p)) confirmedCreated.add(p);
+        }
+      }
+      const confirmedCreatedMeta = new Map<string, CreatedFileIdentity>();
+      if (raw.confirmedCreatedMeta && typeof raw.confirmedCreatedMeta === 'object' && !Array.isArray(raw.confirmedCreatedMeta)) {
+        for (const [p, value] of Object.entries(raw.confirmedCreatedMeta as Record<string, unknown>)) {
+          if (!confirmedCreated.has(p) || protectedUntracked.has(p)) continue;
+          const meta = normalizeCreatedFileIdentity(value);
+          if (meta) confirmedCreatedMeta.set(p, meta);
+        }
+      }
       const accepted = new Map<string, AcceptedChange>();
       if (raw.accepted && typeof raw.accepted === 'object' && !Array.isArray(raw.accepted)) {
         for (const [path, value] of Object.entries(raw.accepted as Record<string, unknown>)) {
@@ -180,7 +236,15 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
             typeof a.adds === 'number' &&
             typeof a.dels === 'number'
           ) {
-            accepted.set(path, a as AcceptedChange);
+            accepted.set(path, {
+              path: a.path,
+              name: a.name,
+              status: a.status,
+              adds: a.adds,
+              dels: a.dels,
+              ts: typeof a.ts === 'number' ? a.ts : 0,
+              ...(a.tracked === false ? { tracked: false } : {}),
+            });
           }
         }
       }
@@ -192,7 +256,13 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
           if (typeof ts === 'number') touched.set(p, ts);
         }
       }
-      const rawSafety = raw.lastUndoSafety as Partial<{ hash: unknown; ts: unknown; files: unknown }> | null;
+      const rawSafety = raw.lastUndoSafety as Partial<{
+        hash: unknown;
+        ts: unknown;
+        files: unknown;
+        confirmedCreated: unknown;
+        deletedFiles: unknown;
+      }> | null;
       const lastUndoSafety =
         rawSafety && typeof rawSafety === 'object' && typeof rawSafety.hash === 'string' && typeof rawSafety.ts === 'number'
           ? {
@@ -200,6 +270,14 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
               ts: rawSafety.ts,
               ...(Array.isArray(rawSafety.files) && rawSafety.files.every((x) => typeof x === 'string')
                 ? { files: rawSafety.files as string[] }
+                : {}),
+              ...(Array.isArray(rawSafety.confirmedCreated) &&
+              rawSafety.confirmedCreated.every((x) => typeof x === 'string')
+                ? { confirmedCreated: rawSafety.confirmedCreated as string[] }
+                : {}),
+              ...(Array.isArray(rawSafety.deletedFiles) &&
+              rawSafety.deletedFiles.every((x) => typeof x === 'string')
+                ? { deletedFiles: rawSafety.deletedFiles as string[] }
                 : {}),
             }
           : undefined;
@@ -226,6 +304,9 @@ export function loadSessionLedger(host: LedgerCodecHost, sessionId: string): voi
         suspectTurns,
         evidence,
         lastWriteHash,
+        protectedUntracked,
+        confirmedCreated,
+        confirmedCreatedMeta,
         lastUndoSafety,
         fallbackEligible: typeof raw.fallbackEligible === 'boolean' ? raw.fallbackEligible : undefined,
         unverifiedClosedTurn: raw.unverifiedClosedTurn === true ? true : undefined,
@@ -276,6 +357,8 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
         s.turns.length === 0 &&
         s.auditTurns.length === 0 &&
         s.suspectTurns.length === 0 &&
+        s.protectedUntracked.size === 0 &&
+        s.confirmedCreated.size === 0 &&
         s.linked.size === 0 &&
         s.fallbackEligible !== true &&
         s.unverifiedClosedTurn !== true)
@@ -297,6 +380,11 @@ export function persistSessionLedger(host: LedgerCodecHost, sessionId: string): 
         suspectTurns: s.suspectTurns,
         evidence: Object.fromEntries(s.evidence),
         lastWriteHash: Object.fromEntries(s.lastWriteHash),
+        ...(s.protectedUntracked.size > 0 ? { protectedUntracked: [...s.protectedUntracked] } : {}),
+        ...(s.confirmedCreated.size > 0 ? { confirmedCreated: [...s.confirmedCreated] } : {}),
+        ...(s.confirmedCreatedMeta.size > 0
+          ? { confirmedCreatedMeta: Object.fromEntries(s.confirmedCreatedMeta) }
+          : {}),
         lastUndoSafety: s.lastUndoSafety,
         fallbackEligible: s.fallbackEligible,
         ...(s.unverifiedClosedTurn ? { unverifiedClosedTurn: true } : {}),

@@ -443,35 +443,62 @@ export function WorkspaceFilesSheet({
   };
 
   // -------------------------------------------------------------- 变更清单
-  const [changes, setChanges] = useState<RemoteSessionChangeEntry[]>(
-    () => externalChanges ?? changesCache.get(sessionId) ?? [],
-  );
-  const [changesLoading, setChangesLoading] = useState(
-    () => externalChanges === undefined && !changesCache.has(sessionId),
-  );
-  const [changesError, setChangesError] = useState('');
+  const [changesState, setChangesState] = useState<{
+    sessionId: string;
+    entries: RemoteSessionChangeEntry[];
+    loading: boolean;
+  }>(() => ({
+    sessionId,
+    entries: externalChanges ?? changesCache.get(sessionId) ?? [],
+    loading: externalChanges === undefined && !changesCache.has(sessionId),
+  }));
+  const [changesErrorState, setChangesErrorState] = useState<{
+    sessionId: string;
+    msg: string;
+    forExternal: RemoteSessionChangeEntry[] | undefined;
+  } | null>(null);
   const [changesTick, setChangesTick] = useState(0);
   const [committedOpen, setCommittedOpen] = useState(true);
+  // 方案 3A：「已忽略」分组与待提交/已提交并存时默认折叠。
+  const [ignoredOpen, setIgnoredOpen] = useState(false);
   const changesSeqRef = useRef(0);
+  const externalChangesRef = useRef(externalChanges);
+  externalChangesRef.current = externalChanges;
   const onRequestRefreshRef = useRef(onRequestRefreshChanges);
   onRequestRefreshRef.current = onRequestRefreshChanges;
   const managedByParent = Boolean(onRequestRefreshChanges);
-  const changesSummary = useMemo(() => summarizeChanges(changes), [changes]);
+  // 父页传入 externalChanges 或切换 sessionId 时同帧派生有效数据/加载/错误态，
+  // 彻底消除 useEffect 同步前的 1 帧滞后（不闪旧 loading/error/空态，也不多发伪 diff RPC）。
+  const ownChanges =
+    changesState.sessionId === sessionId ? changesState.entries : (changesCache.get(sessionId) ?? []);
+  const ownChangesLoading =
+    changesState.sessionId === sessionId ? changesState.loading : !changesCache.has(sessionId);
+  const effectiveChanges = externalChanges ?? ownChanges;
+  const effectiveChangesLoading = externalChanges !== undefined ? false : ownChangesLoading;
+  const effectiveChangesError =
+    changesErrorState &&
+    changesErrorState.sessionId === sessionId &&
+    changesErrorState.forExternal === externalChanges
+      ? changesErrorState.msg
+      : '';
+  const changesSummary = useMemo(() => summarizeChanges(effectiveChanges), [effectiveChanges]);
   const statCh = useMemo(
     () =>
       changeStatCh([
-        ...changes.filter((c) => c.tracked !== false),
+        ...effectiveChanges.filter((c) => c.tracked !== false),
         { adds: changesSummary.activeAdds, dels: changesSummary.activeDels },
       ]),
-    [changes, changesSummary.activeAdds, changesSummary.activeDels],
+    [effectiveChanges, changesSummary.activeAdds, changesSummary.activeDels],
   );
-  const detailGitState: ChangeGitState | undefined = useMemo(() => {
+  const activeDiffEntry = useMemo(() => {
     if (detail?.kind !== 'diff') return undefined;
-    return changes.find((c) => normKey(c.path) === normKey(detail.path))?.gitState;
-  }, [changes, detail]);
+    return effectiveChanges.find((c) => normKey(c.path) === normKey(detail.path));
+  }, [effectiveChanges, detail]);
+  const activeDiffUntracked = activeDiffEntry?.tracked === false;
+  const detailGitState: ChangeGitState | undefined = activeDiffEntry?.gitState;
   const diffRefreshKey = useMemo(
-    () => `${refreshKey}|${changesRefreshTick ?? 0}|${changesSignature(changes)}`,
-    [refreshKey, changesRefreshTick, changes],
+    () => `${refreshKey}|${changesRefreshTick ?? 0}|${changesSignature(effectiveChanges)}`,
+    [refreshKey, changesRefreshTick, effectiveChanges],
   );
 
   // 与父页共享最新变更清单（父页仅在属于当前 sessionId 且首拉落地后才传 externalChanges，杜绝跨会话缓存污染）。
@@ -479,17 +506,19 @@ export function WorkspaceFilesSheet({
     if (externalChanges === undefined) return;
     changesSeqRef.current += 1;
     changesCache.set(sessionId, externalChanges);
-    setChanges(externalChanges);
-    setChangesLoading(false);
-    setChangesError('');
+    setChangesState({ sessionId, entries: externalChanges, loading: false });
+    setChangesErrorState(null);
   }, [sessionId, externalChanges]);
 
   // 组件复用时（路由 key 未强制重挂）按会话复位清单缓存视图。
   useEffect(() => {
     if (externalChanges !== undefined) return;
-    setChanges(changesCache.get(sessionId) ?? []);
-    setChangesLoading(!changesCache.has(sessionId));
-    setChangesError('');
+    setChangesState({
+      sessionId,
+      entries: changesCache.get(sessionId) ?? [],
+      loading: !changesCache.has(sessionId),
+    });
+    setChangesErrorState(null);
   }, [sessionId, externalChanges]);
 
   const fetchSheetChanges = useCallback(async (): Promise<void> => {
@@ -501,13 +530,21 @@ export function WorkspaceFilesSheet({
         const res = await parentRefresh();
         if (seq !== changesSeqRef.current) return;
         applied = Array.isArray(res) ? true : res.applied;
-        if (applied) setChangesError('');
+        if (applied) setChangesErrorState(null);
       } catch (err) {
         if (seq !== changesSeqRef.current) return;
-        setChangesError(rpcErrorMessage(err, translate('readChangesFailed')));
+        setChangesErrorState({
+          sessionId,
+          msg: rpcErrorMessage(err, translate('readChangesFailed')),
+          forExternal: externalChangesRef.current,
+        });
       } finally {
         // 若被父页更新请求顶替（applied=false），保持 loading 等待新请求经 externalChanges 落地，避免闪出空态。
-        if (seq === changesSeqRef.current && applied) setChangesLoading(false);
+        if (seq === changesSeqRef.current && applied) {
+          setChangesState((prev) =>
+            prev.sessionId === sessionId ? { ...prev, loading: false } : prev,
+          );
+        }
       }
       return;
     }
@@ -515,13 +552,21 @@ export function WorkspaceFilesSheet({
       const entries = await client.call<RemoteSessionChangeEntry[]>('session.changesList', { sessionId }, 30_000);
       if (seq !== changesSeqRef.current) return;
       changesCache.set(sessionId, entries);
-      setChanges(entries);
-      setChangesError('');
+      setChangesState({ sessionId, entries, loading: false });
+      setChangesErrorState(null);
     } catch (err) {
       if (seq !== changesSeqRef.current) return;
-      setChangesError(rpcErrorMessage(err, translate('readChangesFailed')));
+      setChangesErrorState({
+        sessionId,
+        msg: rpcErrorMessage(err, translate('readChangesFailed')),
+        forExternal: externalChangesRef.current,
+      });
     } finally {
-      if (seq === changesSeqRef.current) setChangesLoading(false);
+      if (seq === changesSeqRef.current) {
+        setChangesState((prev) =>
+          prev.sessionId === sessionId ? { ...prev, loading: false } : prev,
+        );
+      }
     }
   }, [sessionId]);
 
@@ -535,13 +580,21 @@ export function WorkspaceFilesSheet({
       // 有父页单源刷新时：仅在刚打开/切进变更 Tab 或切换会话时触发一次父页现查，
       // 不受 refreshKey 变动重复发 RPC；卸载或退出变更 Tab 时递增序号屏蔽在飞回包。
       if (prev.sessionId === sessionId && prev.active) return;
-      if (externalChanges === undefined && !changesCache.has(sessionId)) setChangesLoading(true);
+      if (externalChanges === undefined && !changesCache.has(sessionId)) {
+        setChangesState((s) =>
+          s.sessionId === sessionId ? { ...s, loading: true } : { sessionId, entries: [], loading: true },
+        );
+      }
       void fetchSheetChanges();
       return () => {
         changesSeqRef.current += 1;
       };
     }
-    if (!changesCache.has(sessionId)) setChangesLoading(true);
+    if (!changesCache.has(sessionId)) {
+      setChangesState((s) =>
+        s.sessionId === sessionId ? { ...s, loading: true } : { sessionId, entries: [], loading: true },
+      );
+    }
     void fetchSheetChanges();
     const timers = CHANGES_SETTLE_DELAYS_MS.map((delay) => setTimeout(() => void fetchSheetChanges(), delay));
     return () => {
@@ -560,11 +613,16 @@ export function WorkspaceFilesSheet({
     void fetchSheetChanges();
   }, [open, tab, sessionId, changesTick, fetchSheetChanges]);
 
-  // 打开中的 diff 对应文件若从变更清单消失（含最后一条变更被 AI 自回退/清空），自动关闭详情防误导。
+  // 打开中的 diff 对应文件若在途翻转为无影子基线（tracked:false），立即切到现盘文件预览防伪全文 diff；
+  // 若从变更清单彻底消失（含最后一条变更被 AI 自回退/清空），自动关闭详情防误导。
   useEffect(() => {
-    if (detail?.kind !== 'diff' || changesLoading) return;
-    if (!changes.some((c) => normKey(c.path) === normKey(detail.path))) setDetail(null);
-  }, [changes, changesLoading, detail]);
+    if (detail?.kind !== 'diff') return;
+    if (activeDiffUntracked) {
+      openDetailFile(detail.path);
+      return;
+    }
+    if (!effectiveChangesLoading && !activeDiffEntry) setDetail(null);
+  }, [activeDiffEntry, activeDiffUntracked, effectiveChangesLoading, detail, openDetailFile]);
 
   const doRefresh = (): void => {
     if (tab === 'files') void refreshTree();
@@ -613,7 +671,7 @@ export function WorkspaceFilesSheet({
             </button>
           </div>
           <div className="min-h-0 flex-1">
-            {detail.kind === 'file' ? (
+            {detail.kind === 'file' || activeDiffUntracked ? (
               <FilePreviewView
                 sessionId={sessionId}
                 path={detail.path}
@@ -742,18 +800,18 @@ export function WorkspaceFilesSheet({
             </div>
           ) : (
             <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4">
-              {changesLoading && changes.length === 0 ? (
+              {effectiveChangesLoading && effectiveChanges.length === 0 ? (
                 <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
                   <BrandSpinner size={13} color="var(--accent)" /> {translate('readingChanges')}
                 </div>
-              ) : changesError ? (
+              ) : effectiveChangesError ? (
                 <div className="py-8 text-center">
-                  <div className="mb-3 text-[12px]" style={{ color: 'var(--ink-faint)' }}>{changesError}</div>
+                  <div className="mb-3 text-[12px]" style={{ color: 'var(--ink-faint)' }}>{effectiveChangesError}</div>
                   <button onClick={doRefresh} className="rounded-lg px-3 py-1.5 text-[12px]" style={{ border: '1px solid var(--line)' }}>
                     {translate('retry')}
                   </button>
                 </div>
-              ) : changes.length === 0 ? (
+              ) : effectiveChanges.length === 0 ? (
                 <div className="py-8 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>
                   {translate('noAiChanges')}
                 </div>
@@ -764,23 +822,36 @@ export function WorkspaceFilesSheet({
                   if (gs === 'ignored') return translate('changesIgnoredChip');
                   return null;
                 };
-                const renderChangeCard = (c: RemoteSessionChangeEntry, committedCard: boolean): JSX.Element => {
+                const renderChangeCard = (
+                  c: RemoteSessionChangeEntry,
+                  mode: 'uncommitted' | 'committed' | 'ignored',
+                ): JSX.Element => {
+                  const committedCard = mode === 'committed';
+                  const ignoredCard = mode === 'ignored';
+                  const mutedCard = committedCard || ignoredCard;
+                  const untracked = c.tracked === false;
                   const st = CHANGE_STATUS[c.status] ?? CHANGE_STATUS.modified;
-                  const chip = committedCard ? null : gitChipLabel(c.gitState);
+                  const chip = mutedCard ? null : gitChipLabel(c.gitState);
                   return (
                     <button
                       key={c.path}
-                      onClick={() => setDetail({ kind: 'diff', path: c.path })}
+                      onClick={() => {
+                        haptics.impact('light');
+                        // 无影子基线文件（方案 1A .gitignore E2 文件 / git add -f 强跟文件 / 嵌套仓等）：
+                        // 与桌面同构直接打开现盘文件预览，绝不打开伪全文 diff。
+                        if (untracked) openDetailFile(c.path);
+                        else setDetail({ kind: 'diff', path: c.path });
+                      }}
                       className={`flex w-full items-center gap-2.5 rounded-2xl bg-bg-panel p-3 text-left transition active:scale-[0.98] active:bg-bg-hover ${
-                        committedCard ? 'opacity-75' : ''
+                        mutedCard ? 'opacity-75' : ''
                       }`}
                     >
-                      <FileIcon name={c.name} size={13} className="shrink-0" />
+                      <FileIcon name={c.name} size={13} className={`shrink-0 ${ignoredCard ? 'text-ink-faint' : ''}`} />
                       <span className="min-w-0 flex-1">
                         <span className="flex items-center gap-1.5">
                           <span
                             className="min-w-0 truncate text-[12.5px] font-medium"
-                            style={{ color: committedCard ? 'var(--ink-soft)' : 'var(--ink)' }}
+                            style={{ color: ignoredCard ? 'var(--ink-faint)' : committedCard ? 'var(--ink-soft)' : 'var(--ink)' }}
                           >
                             {c.name}
                           </span>
@@ -797,15 +868,19 @@ export function WorkspaceFilesSheet({
                           {relPath(c.path, roots)}
                         </span>
                       </span>
-                      {c.tracked === false && (
+                      {untracked && !ignoredCard && (
                         <span className="shrink-0 text-[9px]" style={{ color: 'var(--warn)' }}>
                           {translate('noBaseline')}
                         </span>
                       )}
-                      <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />
+                      {!untracked && <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />}
                       {committedCard ? (
                         <span className="flex w-4 shrink-0 items-center justify-center" style={{ color: 'var(--ok)' }}>
                           <GitCommitHorizontal size={13} />
+                        </span>
+                      ) : ignoredCard ? (
+                        <span className="w-4 shrink-0 text-center font-mono text-[11px] leading-none" style={{ color: 'var(--ink-faint)' }}>
+                          {untracked ? '·' : st.label}
                         </span>
                       ) : (
                         <span className="w-4 shrink-0 text-center font-mono text-[11px] font-bold leading-none" style={{ color: st.color }}>
@@ -816,15 +891,61 @@ export function WorkspaceFilesSheet({
                   );
                 };
 
+                const ignoredSection = changesSummary.hasIgnored ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        haptics.impact('light');
+                        setIgnoredOpen((v) => !v);
+                      }}
+                      aria-expanded={ignoredOpen}
+                      className="mt-2 flex min-h-[36px] w-full items-center gap-1.5 rounded-xl px-1 py-2 text-left text-[11.5px] font-medium active:bg-bg-hover/50"
+                      style={{ color: 'var(--ink-faint)' }}
+                    >
+                      <ChevronRight
+                        size={12}
+                        className={`shrink-0 transition-transform duration-200 ${ignoredOpen ? 'rotate-90' : ''}`}
+                      />
+                      <span>{translate('wsChangesIgnoredSection', { n: changesSummary.ignoredCount })}</span>
+                    </button>
+                    {ignoredOpen && (
+                      <div className="space-y-1.5">
+                        {changesSummary.ignored.map((c) => renderChangeCard(c, 'ignored'))}
+                      </div>
+                    )}
+                  </>
+                ) : null;
+
+                if (changesSummary.allIgnored) {
+                  return (
+                    <div>
+                      <div className="mb-2 flex items-center gap-1.5 px-1 text-[11.5px] font-medium" style={{ color: 'var(--ink-faint)' }}>
+                        <span>{translate('wsChangesAllIgnored', { n: changesSummary.ignoredCount })}</span>
+                        {changesSummary.hasActiveTracked && (
+                          <span className="ml-auto opacity-60">
+                            <DiffStat adds={changesSummary.activeAdds} dels={changesSummary.activeDels} ch={statCh} />
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-1.5">
+                        {changesSummary.ignored.map((c) => renderChangeCard(c, 'ignored'))}
+                      </div>
+                    </div>
+                  );
+                }
+
                 if (changesSummary.partialCommitted) {
                   return (
                     <div>
                       <div className="flex items-center justify-between gap-2 px-1 pb-1.5 text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>
                         <span>{translate('wsChangesPendingSection', { n: changesSummary.uncommittedCount })}</span>
-                        <DiffStat adds={changesSummary.activeAdds} dels={changesSummary.activeDels} ch={statCh} />
+                        {changesSummary.hasActiveTracked && (
+                          <DiffStat adds={changesSummary.activeAdds} dels={changesSummary.activeDels} ch={statCh} />
+                        )}
                       </div>
                       <div className="space-y-1.5">
-                        {changesSummary.uncommitted.map((c) => renderChangeCard(c, false))}
+                        {changesSummary.uncommitted.map((c) => renderChangeCard(c, 'uncommitted'))}
                       </div>
                       <button
                         type="button"
@@ -844,9 +965,10 @@ export function WorkspaceFilesSheet({
                       </button>
                       {committedOpen && (
                         <div className="space-y-1.5">
-                          {changesSummary.committed.map((c) => renderChangeCard(c, true))}
+                          {changesSummary.committed.map((c) => renderChangeCard(c, 'committed'))}
                         </div>
                       )}
+                      {ignoredSection}
                     </div>
                   );
                 }
@@ -857,20 +979,31 @@ export function WorkspaceFilesSheet({
                       <div className="mb-2 flex items-center gap-1.5 px-1 text-[11.5px] font-medium" style={{ color: 'var(--ok)' }}>
                         <GitCommitHorizontal size={13} className="shrink-0" />
                         <span>{translate('wsChangesAllCommitted', { n: changesSummary.committedCount })}</span>
-                        <span className="ml-auto opacity-60">
-                          <DiffStat adds={changesSummary.activeAdds} dels={changesSummary.activeDels} ch={statCh} />
-                        </span>
+                        {changesSummary.hasIgnored && (
+                          <span className="font-normal" style={{ color: 'var(--ink-faint)' }}>
+                            · {translate('wsChangesIgnoredCount', { n: changesSummary.ignoredCount })}
+                          </span>
+                        )}
+                        {changesSummary.hasActiveTracked && (
+                          <span className="ml-auto opacity-60">
+                            <DiffStat adds={changesSummary.activeAdds} dels={changesSummary.activeDels} ch={statCh} />
+                          </span>
+                        )}
                       </div>
                       <div className="space-y-1.5">
-                        {changesSummary.committed.map((c) => renderChangeCard(c, true))}
+                        {changesSummary.committed.map((c) => renderChangeCard(c, 'committed'))}
                       </div>
+                      {ignoredSection}
                     </div>
                   );
                 }
 
                 return (
-                  <div className="space-y-1.5">
-                    {changes.map((c) => renderChangeCard(c, false))}
+                  <div>
+                    <div className="space-y-1.5">
+                      {changesSummary.uncommitted.map((c) => renderChangeCard(c, 'uncommitted'))}
+                    </div>
+                    {ignoredSection}
                   </div>
                 );
               })()}

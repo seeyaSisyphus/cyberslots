@@ -371,4 +371,94 @@ describe('变更面板中性标注 chip', () => {
       await cleanup(allView.host, allView.root);
     }
   });
+
+  it('ChangesBar 已忽略分组（1A/2A/3A）：并存时默认折叠、不阻断全已提交态、点击 untracked 忽略行触发文件预览；全忽略时平铺无统计', async () => {
+    stubCyberslotsBridge();
+    const sessionId = 'test-session-changesbar-ignored';
+    const requestFilePreview = vi.fn(async () => ({ ok: true as const, path: '/tmp/test/.env.local' }));
+    useChatStore.setState({
+      sessions: [
+        {
+          id: sessionId,
+          title: 'test',
+          cwd: '/tmp/test',
+          chatMode: 'work',
+          engine: 'opencode',
+          status: 'idle',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        } as unknown as SessionMeta,
+      ],
+      requestFilePreview: requestFilePreview as unknown as ReturnType<typeof useChatStore.getState>['requestFilePreview'],
+    });
+
+    // 1. 已提交 + 已忽略：保持全已提交绿态 + 「· 1 已忽略」徽标；展开后「已忽略 (1)」默认折叠，点击行调用文件预览
+    const mixedEntries: SessionChangeEntry[] = [
+      entry({ path: '/tmp/test/b.ts', name: 'b.ts', adds: 12, dels: 3, gitState: 'committed' }),
+      entry({ path: '/tmp/test/.env.local', name: '.env.local', adds: 0, dels: 0, tracked: false, gitState: 'ignored' }),
+    ];
+    const mixedView = await renderInto(
+      <ChangesBar sessionId={sessionId} entries={mixedEntries} dismissKey="mixed-ignored-key" />,
+    );
+    try {
+      const header = mixedView.host.querySelector('[data-rail-header]')!;
+      expect(header.textContent).toContain('1 个变更已全部提交');
+      expect(header.textContent).toContain('1 已忽略');
+      await act(async () => (header.querySelector('button') as HTMLButtonElement).click());
+
+      const toggles = Array.from(mixedView.host.querySelectorAll('[data-rail-subgroup-toggle]')) as HTMLButtonElement[];
+      expect(toggles).toHaveLength(1);
+      expect(toggles[0]!.textContent).toContain('已忽略 (1)');
+      expect(toggles[0]!.getAttribute('aria-expanded')).toBe('false');
+
+      await act(async () => toggles[0]!.click());
+      expect(toggles[0]!.getAttribute('aria-expanded')).toBe('true');
+      const envBtn = Array.from(mixedView.host.querySelectorAll('li button')).find((b) =>
+        b.textContent?.includes('.env.local'),
+      ) as HTMLButtonElement;
+      expect(envBtn).not.toBeNull();
+      await act(async () => envBtn.click());
+      expect(requestFilePreview).toHaveBeenCalledWith(sessionId, '/tmp/test/.env.local', undefined);
+    } finally {
+      await cleanup(mixedView.host, mixedView.root);
+    }
+
+    // 2. 仅有已忽略文件（全忽略态）：标题「1 个已忽略文件变更」、无假 +0/−0、无多余折叠头
+    const onlyIgnored: SessionChangeEntry[] = [
+      entry({ path: '/tmp/test/.env.local', name: '.env.local', adds: 0, dels: 0, tracked: false, gitState: 'ignored' }),
+    ];
+    const onlyView = await renderInto(
+      <ChangesBar sessionId={sessionId} entries={onlyIgnored} dismissKey="only-ignored-key" />,
+    );
+    try {
+      const header = onlyView.host.querySelector('[data-rail-header]')!;
+      expect(header.textContent).toContain('1 个已忽略文件变更');
+      expect(header.textContent).not.toContain('+0');
+      expect(onlyView.host.querySelector('[data-rail-subgroup-toggle]')).toBeNull();
+    } finally {
+      await cleanup(onlyView.host, onlyView.root);
+    }
+
+    // 3. P1-3 强跟无基线文件（tracked:false, gitState:'uncommitted'）：无伪 +0/−0，点击同样直达文件预览
+    requestFilePreview.mockClear();
+    const forceTracked: SessionChangeEntry[] = [
+      entry({ path: '/tmp/test/.env.example', name: '.env.example', adds: 0, dels: 0, tracked: false, gitState: 'uncommitted' }),
+    ];
+    const forceView = await renderInto(
+      <ChangesBar sessionId={sessionId} entries={forceTracked} dismissKey="force-tracked-key" />,
+    );
+    try {
+      const header = forceView.host.querySelector('[data-rail-header]')!;
+      expect(header.textContent).not.toContain('+0');
+      await act(async () => (header.querySelector('button') as HTMLButtonElement).click());
+      const btn = Array.from(forceView.host.querySelectorAll('li button')).find((b) =>
+        b.textContent?.includes('.env.example'),
+      ) as HTMLButtonElement;
+      expect(btn).not.toBeUndefined();
+      await act(async () => btn.click());
+      expect(requestFilePreview).toHaveBeenCalledWith(sessionId, '/tmp/test/.env.example', undefined);
+    } finally {
+      await cleanup(forceView.host, forceView.root);
+    }
+  });
 });

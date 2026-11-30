@@ -181,3 +181,57 @@
 #### 4. 行为口诀
 
 **「分栏顶栏只许一行 —— 宽度不够先降噪（只留主计数、全文交给 Tip），再退按钮（文字换图标）；宁可省略也别按字折行，右栏一折就把左栏的分隔线拽错层」**
+
+### 七、`.gitignore` 三态分流（2026-12-01 追加）
+
+#### 1. 用户诉求与判据
+
+用户问「文件变更 rail 和 tab 里，gitignore 的怎么处理？设计下」，拍板：**1A** 只收 AI 编辑工具明确写入的忽略文件（`node_modules` / `dist` 等重目录与 shell 产物照旧 100% 屏蔽）；**2A** 「已忽略」拆成独立第三态 —— 不计 Tab 待办角标、不阻断「已全部提交」、批量接受/回退一律跳过；**3A** 「已忽略」分组默认折叠（整会话只剩忽略文件时平铺直列）；**双端同构**。
+
+**判据：功能设计遗漏**（不是纯代码 bug）—— 影子 git 为防 `dist/` / `node_modules/` 撑爆内部仓库天然尊重 `.gitignore`，于是同一条忽略规则下的三种语义被「影子 git 看不见」一句话吞掉：
+
+- ⓐ **AI 用写文件工具改了本地配置**（`.env.local` / `.dev/*`）：证据在台账里，清单里完全不出现 —— 用户既不知道被改过，也没法回退；
+- ⓑ **会话中 `git rm --cached` 转忽略的文件**：永远进不了 `git HEAD`，却仍占「待提交」计数与 Tab 角标 —— 主代码全提交了也进不了完成态；
+- ⓒ **「已忽略」与「已提交」混在同一口待办口径里**：批量「全部回退 / 全部接受」会把本地配置一起带走。
+
+#### 2. 影子侧：只放行 AI 亲手写过的忽略文件（`src/main/engine/shadowGit.ts` / `changeTrackerTurnScan.ts` / `changeTrackerList.ts`）
+
+- 新增 `isHeavyShadowExcludedRel(root, rel)`：复用 `SHADOW_EXCLUDE` 判据，`.git` / `node_modules` / `dist` / `build` / `.venv` / `.next` 等重目录**永不进清单**（避免构建产物污染）。
+- 新增三态 `checkIgnored` / `checkIgnoredAtTree`（`IgnoreCheckState = 'ignored' | 'not-ignored' | 'unknown'`）：`git check-ignore --no-index -z --stdin`，**只有真实 `exit 1` 才算未忽略**；`128`（路径非法 / 命令失败）、超时、`maxBuffer`、子进程异常一律 `unknown`（fail-closed）。`checkIgnoredAtTree` 把基线树内各级 `.gitignore` 还原到临时 work-tree 再查，保证「历史规则可重放」（不受当前工作树 / index 污染）。
+- **影子 git 环境唯一净化**（`ShadowGit.gitEnv()`）：删除继承的 `GIT_CONFIG` / `GIT_CONFIG_GLOBAL` / `GIT_CONFIG_SYSTEM` / `GIT_CONFIG_PARAMETERS` / `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` 与 `GIT_LITERAL_PATHSPECS` 等 pathspec 环境，并显式 `-c core.excludesFile=<影子仓自建的受控空文件>` —— 用户级 `~/.config/git/ignore` 与 `core.excludesFile` **不得**渗透（否则不可历史重放的排除源会让预存文件脱离基线、后续「取消忽略」时被当新建删掉）；`git` / `gitWithInput` / `gitBuffer` / `merge3` / `runCheckIgnore` 共用同一份结果，仅被真实 `.git/info/exclude` 排除的预存文件保留影子基线（可见、可安全回退）。
+- **收录判据**：回合末剪枝（`scanTurnEnd`）与清单读取（`listMerged`）只保留「持有 E2 编辑证据 + 非重目录 + 磁盘现存 + 命中忽略」的条目，产出 `{ tracked: false, gitState: 'ignored' }`；探测 `unknown` 时**不剪枝**、也绝不让条目静默蒸发（shell 产物不因此复活）。统一按平台语义处理相对路径（POSIX 反斜杠是合法文件名字符，不得折成分隔符）。
+
+#### 3. 真实 Git 复核与持久化保护集（`src/main/worktree/sessionGitState.ts` / `changeTrackerTypes` / `changeTrackerLedgerCodec` / `changeTrackerAbsorb`）
+
+- 带 `gitState: 'ignored'` 的 `tracked: false` 条目**照常进分类器**：真被忽略确认 `ignored`；被 `git add -f` 强跟（或 `!` 否定规则放行）的自动覆写为 `uncommitted` / `staged`（0 commit 空仓同样读 porcelain，不再整段早退；普通未跟踪文件仍省略 `gitState`）。
+- 新增持久化字段：`protectedUntracked`（命中忽略 / 无法确认原存性的 E2 路径，删除与覆盖的**硬拒集**）与 `confirmedCreated` + `confirmedCreatedMeta`（已证实由本会话新建 + 现盘身份签名），随路径规范化迁移、跨重启落盘、XAgent 吸纳（`absorbSessionChangeState`）保留；旧台账缺字段按「无证明」处理（fail-closed）。
+
+#### 4. 安全闸与回退边界（`sessionLifecycleOpsCoordinator` / `changeTrackerUndo.ts`）
+
+- 批量 `changesRevert` / `changesAccept` 同时剔除 `committed` 与 `ignored`（Tooltip 按「跳过谁」分档：只跳过已提交 / 只跳过忽略 / 两者都跳过）；单文件回退只对**有影子基线**的条目开放，无基线的忽略文件即使 `force=true` 也安全跳过（`revertFile` 的「基线不存在 = 新建」分支会误删原有本地配置 / 密钥）；非 Git 目录沿用台账预置的 `ignored` 判定，不在安全闸里被「空集」放过。
+- 回退 / 撤销回退（`undoRevert` / `undoLastRevert`）/ 赛马回退（`runRevertSessionsToBaseline`）统一走 `findProtectedBaselineMissing`：目标不在目标快照中且受保护 / 无法确认原存性 → `conflicts` + `blocked/skipped['git-invisible']` 拒动，**绝不**按「基线缺失 = 新建」删盘或空基线覆盖。
+
+#### 5. 共享口径与双端展示（`@shared/changesVisibility` / `@shared/i18n/changes`）
+
+- `summarizeChanges` 拆出独立 `ignored` 分组：`ignoredCount` / `hasIgnored` / `allIgnored` / `hasActiveTracked`；`pendingCount`（Tab 角标）与 `activeAdds` / `activeDels` **排除忽略文件**；`allCommitted = committedCount > 0 && uncommittedCount === 0`（允许并存已忽略文件）；`allIgnored` = 非空且全为忽略文件。
+- i18n 新增 `wsChangesIgnoredCount` / `wsChangesAllIgnored` / `wsChangesIgnoredSection` / `wsIgnoredPreviewTip` 与两档「跳过已忽略」批量标题（中英对等）。
+- **桌面**（`ChangesBar` / `railRow.tsx` / `WorkspacePanel` / `RightDock` / `DiffView`）：头行 `N 个待提交 · M 已提交 · · I 已忽略`（全忽略时中性头 `I 个已忽略文件变更`，不输出假 `+0/−0`）；展开后待提交 → `▸ 已提交 (M)`（默认折叠）→ `▸ 已忽略 (I)`（默认折叠）；`tracked: false` 行点击直达**文件预览**（不进 Diff），有影子基线的忽略行只保留单文件回退、无「接受」绿钮；`DiffView` 头部挂「已忽略」徽标 + 提示条。
+- **手机**（`ChangesStatusPill` / `WorkspaceFilesSheet` / `ChangeDiffView`）：同构三分组、`已忽略 (I)` 默认折叠（`haptics.impact('light')` + 36px 热区、无生硬分隔线）、全忽略态平铺直列；`tracked: false` 卡片直达 `FilePreviewView`；在途刷新翻转为 `tracked: false` 时当帧改渲染文件预览（`effectiveChanges` 派生，不挂 `ChangeDiffView`）。
+- **反向硬闸**：外部编辑卡（`pendingChangePreview`）与任何入口/在途刷新，只要条目无影子基线（`tracked: false`）或本次刷新尚未落定（`settledSeq`），一律不挂 `DiffView` / `ChangeDiffView` —— 杜绝 `before: null` 的伪全文 diff 与假增删统计。
+
+#### 6. 审核闭环加固（纯代码缺陷，模式库登记 `BP-WORKTREE-004/005/006/007`）
+
+该功能本身之外，多轮对抗审核把「删除 / 覆盖他人文件」的候选路径逐条堵死（**这些是纯代码缺陷，不计入功能列表**）：
+
+- **ABA 身份与 TOCTOU**：`confirmedCreatedMeta` 记录现盘身份签名（`dev/ino/ctime/size/hash`），每次豁免删除前重新比对；外部「删了再同名重建」→ 撤销豁免并写 `protectedUntracked`。写 / 删盘前零异步间隙重校验（`revertFileGuarded`、`merge3` 写回用 `{ flag: 'wx' }` 独占创建、删盘前 `hasSafeParentChain` 防父目录 symlink 逃逸），`undoLastRevert` 入口一次性采集全部文件初始态（多文件异步窗口内被外部改动的文件不被当预期值覆盖），零恢复保留安全快照、部分恢复收敛到未恢复子集可重试。
+- **回执链证据**：新建归属只认「写盘前登记的回执 + 完整覆盖 + 确定性 match」；多 owner 回执按首次登记顺序合并（乱序 / 半残 / 丢弃 / 失败 / 迟到终态一律 fail-closed 撤销豁免并固化 `protectedUntracked`）；匿名写者与真实 `toolCallId` 分属不同命名空间（`anon` 哨兵 vs `tool:<id>`），空串 / 全空白 ID 统一入 `tool:` 命名空间并可按路径回收。
+- **回合路由与归属**：`scanningPendings` 覆盖扫描中回合（迟到 `noteEdit(completed, directReceipt)` 仍能路由回原回合）、`closedInFlightStarts` 覆盖「终态早于快照」；迟到 `noteOpaqueWrite` 带 `toolCallId` 时回溯到闭合 / 扫描中 / 已结算回合撤销 `verified` 与对应文件的新建豁免；`writeIntents` 键加回合 `intentId` 防跨回合同 owner 复用、空扫描只保留仍属在途/待扫/扫描中回合的意图；扫描异常 `deferTurnForRetry` 把回合退回队首（窗口收敛为有界、保留归属可重试）。
+
+#### 7. 验证与待实测
+
+- 定向 `npx vitest run` **14 文件 / 291 例全绿**：`src/main/engine/changeTracker.attributionRaces.test.ts`（38 例：ABA / TOCTOU / 回执链乱序与半残 / 多 owner / 写意图跨回合 / 扫描异常重试）、`src/main/engine/shadowGit.test.ts`（`check-ignore` 三态、`GIT_CONFIG_*` 与 pathspec 环境注入、全局 `core.excludesFile`、POSIX 反斜杠、超时 / `maxBuffer` / spawn 异常、`100644` / `100755` 权限还原）、`src/main/engine/session/sessionLifecycleOpsCoordinator.changes.test.ts`（真实 Git + 影子 git 端到端：取消忽略后拒删、0 commit 强跟、嵌套 `.gitignore`、全局 ignore、XAgent absorb / 赛马 link）、`src/shared/changesVisibility.test.ts`、`src/main/worktree/sessionGitState.test.ts`、双端 rail / Tab / DiffView 组件用例；本会话改动面 `tsc --noEmit`（`tsconfig.node.json` + `test/tsconfig.json`）0 报错（整仓另被并行会话在途 `cliUpdate*.ts` 阻断，不属本对话）、`arch-budget-guard` / `hooks-guard` / `ui-guard` / `check-reuse` / `contract-verify` 等静态守卫全绿、改动文件 `oxlint --deny unused-vars --deny no-floating-promises` 0/0。按契约 417 **未跑全量**。
+- **待用户实测**：① 让 AI 编辑 `.env.local` + 普通代码 → rail 头 `1 个文件变更 · 1 已忽略`、Tab 角标只计 1、`已忽略 (1)` 默认折叠、点该行直达文件预览、「全部回退」不碰它；② 提交普通代码 → 头行 `1 个变更已全部提交 · 1 已忽略`、角标消失、批量按钮隐藏；③ 只改 `.env.local` → 中性 `1 个已忽略文件变更`（无 `+0/−0`）；④ 已存在且在 `.gitignore` 中的 `keep.env`：AI 改它并同回合取消忽略 / 加 `!keep.env`，再执行单文件 / 批量 / `force` 回退与「回退到此提问」→ 期望该文件被阻断或跳过，磁盘原文件既不被删也不被清空；⑤ 手机端同四项 + 展开「已忽略」有轻触反馈。
+
+#### 8. 行为口诀
+
+**「影子 git 只收 AI 亲手动过的忽略文件；能提交的才算待办 —— 忽略文件只进预览，回退永远绕着它走」**

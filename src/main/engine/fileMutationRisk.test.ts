@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  applyEvidence,
   applyPatchReceipt,
   attributionWindowKind,
   commandMayWrite,
@@ -357,12 +358,28 @@ PY`;
     expect(shellPathMatches(new Set(['src/**/*.test.ts']), 'src/a.ts')).toBe(false);
   });
 
-  it('shellPathMatches：目录后代与点号整树，精确路径不误吞 sibling', () => {
+  it('shellPathMatches：目录后代与点号整树，精确路径不误吞 sibling；POSIX 下字面 a\\b 与目录 a/b 绝不串键', () => {
     expect(shellPathMatches(new Set(['src/legacy']), 'src/legacy/a.ts')).toBe(true);
     expect(shellPathMatches(new Set(['src/legacy']), 'src/legacy-two/a.ts')).toBe(false);
     expect(shellPathMatches(new Set(['src/a.ts']), 'src/a.ts')).toBe(true);
     expect(shellPathMatches(new Set(['src/a.ts']), 'src/b.ts')).toBe(false);
     expect(shellPathMatches(new Set(['.']), 'any/path.ts')).toBe(true);
+
+    // P0-2：POSIX 根下反斜杠是合法文件名字符，a\b 与 a/b 绝不互相命中；Windows 根仍折叠分隔符。
+    if (process.platform !== 'win32') {
+      expect(shellPathMatches(new Set(['a\\b']), 'a\\b', '/repo')).toBe(true);
+      expect(shellPathMatches(new Set(['a\\b']), 'a/b', '/repo')).toBe(false);
+      expect(shellPathMatches(new Set(['a/b']), 'a\\b', '/repo')).toBe(false);
+      expect(shellPathMatches(new Set(['a\\*.txt']), 'a\\x.txt', '/repo')).toBe(true);
+      expect(shellPathMatches(new Set(['a\\*.txt']), 'a/x.txt', '/repo')).toBe(false);
+
+      const state = { touched: new Map<string, number>(), evidence: new Map<string, string>() };
+      const res = applyEvidence(state, '/repo', 'a\\b', ['a\\b', 'a/b']);
+      expect(res.matched).toEqual(['/repo/a\\b']);
+      expect(state.touched.has('/repo/a\\b')).toBe(true);
+      expect(state.touched.has('/repo/a/b')).toBe(false);
+    }
+    expect(shellPathMatches(new Set(['a\\b']), 'a/b', 'C:\\repo')).toBe(true);
   });
 
   it('没有路径形态的 token 时返回空数组（不臆造路径）', () => {
@@ -658,9 +675,11 @@ describe('applyPatchReceipt & editReceiptsFor (apply_patch / unified diff / repl
       }),
     );
     expect(receipts).toHaveLength(3);
-    expect(receipts[0]).toMatchObject({ path: 'src/new.ts', kind: 'full', newText: 'export const created = 1;\n' });
+    expect(receipts[0]).toMatchObject({ path: 'src/new.ts', kind: 'full', newText: 'export const created = 1;\n', created: true });
     expect(receipts[1]).toMatchObject({ path: 'src/mod.ts', kind: 'patch', allowNoTrailingNewline: true });
+    expect(receipts[1]?.created).toBeUndefined();
     expect(receipts[2]).toMatchObject({ path: 'src/old.ts', kind: 'full', newText: '' });
+    expect(receipts[2]?.created).toBeUndefined();
 
     // 截断 JSON 不报错也不伪造回执
     expect(
@@ -692,6 +711,42 @@ describe('applyPatchReceipt & editReceiptsFor (apply_patch / unified diff / repl
         }),
       ),
     ).toMatchObject({ kind: 'patch', path: 'src/u.ts', patch: expect.stringContaining('@@ -1,2 +1,2 @@') });
+    expect(
+      editReceiptFor(
+        toolEvent({
+          toolKind: 'edit',
+          toolName: 'Edit',
+          content: { patch: unified },
+        }),
+      )?.created,
+    ).toBeUndefined();
+
+    // P1-1：unified diff 旧侧 /dev/null 必须保留 created:true；普通 Write content.diff 不得置 created:true
+    const unifiedNew = [
+      '--- /dev/null',
+      '+++ b/src/brand-new.ts',
+      '@@ -0,0 +1,2 @@',
+      '+export const fresh = 1;',
+      '+export {};',
+    ].join('\n');
+    expect(
+      editReceiptFor(
+        toolEvent({
+          toolKind: 'edit',
+          toolName: 'Edit',
+          content: { patch: unifiedNew },
+        }),
+      ),
+    ).toMatchObject({ kind: 'patch', path: 'src/brand-new.ts', created: true });
+    expect(
+      editReceiptFor(
+        toolEvent({
+          toolKind: 'write',
+          toolName: 'Write',
+          content: { diff: { path: 'src/write.ts', newText: 'x\n' } },
+        }),
+      )?.created,
+    ).toBeUndefined();
 
     // MultiEdit 无结构化 patch 必须继续返回 undefined
     expect(

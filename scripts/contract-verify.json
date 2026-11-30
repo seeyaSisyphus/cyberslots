@@ -3949,6 +3949,45 @@
         "src/renderer/src/components/EngineCliVersionSection.tsx",
         "src/renderer/src/components/SettingsEngineCards.tsx"
       ]
+    },
+    "736": {
+      "kind": "invariant",
+      "verify": [
+        "scripts/engine-wire-diff.test.ts"
+      ],
+      "owner": [
+        "scripts/engine-candidate-eval.mjs",
+        "scripts/engine-wire-diff.mjs"
+      ]
+    },
+    "737": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/changesVisibility.test.ts",
+        "src/main/engine/session/sessionLifecycleOpsCoordinator.changes.test.ts",
+        "src/renderer/src/components/workspace/WorkspacePanel.committed.test.tsx",
+        "mobile/src/components/workspace/WorkspaceFilesSheet.committed.test.tsx"
+      ],
+      "owner": [
+        "src/shared/changesVisibility.ts",
+        "src/main/engine/changeTrackerList.ts",
+        "src/main/engine/changeTrackerTurnScan.ts",
+        "src/renderer/src/components/workspace/WorkspacePanel.tsx",
+        "mobile/src/components/workspace/WorkspaceFilesSheet.tsx"
+      ]
+    },
+    "738": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/changeTracker.attributionRaces.test.ts",
+        "src/main/engine/shadowGit.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/changeTrackerAttribution.ts",
+        "src/main/engine/changeTrackerTurnScan.ts",
+        "src/main/engine/changeTrackerUndo.ts",
+        "src/main/engine/shadowGit.ts"
+      ]
     }
   }
 }

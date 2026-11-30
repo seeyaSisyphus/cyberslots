@@ -46,6 +46,8 @@ function triggerExternalRefresh(sessionId: string): void {
 export interface ChangedFilesResult {
   entries: SessionChangeEntry[];
   loading: boolean;
+  /** 单调递增的刷新就绪代次：每次清单请求落地（成功或失败）均 +1，供外部编辑卡打开门禁判断本次刷新是否已返回。 */
+  settledSeq: number;
 }
 
 export function useChangedFiles(sessionId: string): ChangedFilesResult {
@@ -69,6 +71,7 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
   // 初始值优先用缓存，避免面板切换 / 重挂载闪空。
   const [entries, setEntries] = useState<SessionChangeEntry[]>(() => changesCache.get(sessionId) ?? []);
   const [loading, setLoading] = useState(() => !changesCache.has(sessionId));
+  const [settledSeq, setSettledSeq] = useState(0);
   // 回合结束（status 变化）也要重取：shell 命令改动由主进程在 turn.ended
   // 后异步 git 扫尾登记，大仓库可能超过 900ms，故延迟两拍兜底。
   const status = useChatStore((s) => s.sessions.find((x) => x.id === sessionId)?.status);
@@ -137,11 +140,13 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
             changesCache.set(sessionId, e);
             setEntries(e);
             setLoading(false);
+            setSettledSeq((n) => n + 1);
           }
         })
         .catch(() => {
           if (alive && aliveRef.current && activeSessionRef.current === sessionId && seq === reqSeqRef.current) {
             setLoading(false);
+            setSettledSeq((n) => n + 1);
           }
         });
     };
@@ -175,11 +180,13 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
           changesCache.set(sessionId, e);
           setEntries(e);
           setLoading(false);
+          setSettledSeq((n) => n + 1);
         }
       })
       .catch(() => {
         if (alive && aliveRef.current && activeSessionRef.current === sessionId && seq === reqSeqRef.current) {
           setLoading(false);
+          setSettledSeq((n) => n + 1);
         }
       });
     return () => {
@@ -205,7 +212,7 @@ export function useChangedFiles(sessionId: string): ChangedFilesResult {
     };
   }, [hasEntries, sessionId]);
 
-  return { entries, loading };
+  return { entries, loading, settledSeq };
 }
 
 /** 编辑类工具判定复用 @shared/changesVisibility 的 isEditTool（消除双份

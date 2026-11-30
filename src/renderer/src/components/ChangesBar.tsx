@@ -14,6 +14,7 @@ import { FileDiff, GitCommitHorizontal, Info } from 'lucide-react';
 import type { SessionChangeEntry } from '@shared/ipc';
 import { summarizeChanges } from '@shared/changesVisibility';
 import { useChatStore } from '../store/chatStore';
+import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useT } from '../i18n';
 import { changeStatCh, DiffStat } from './changeStats';
 import { FileLabel } from './changedFilePath';
@@ -39,14 +40,21 @@ const CHANGE_CHIP_CLASS =
  * 解释文本以 sr-only 附在 chip 内进入行按钮可访问名；无字段返回 null。
  * 刻意不渲染 verified —— 内容校验结论不做主列表徽标。
  */
-export function ChangeEntryChips({ entry }: { entry: SessionChangeEntry }): JSX.Element | null {
+export function ChangeEntryChips({
+  entry,
+  hideIgnoredChip = false,
+}: {
+  entry: SessionChangeEntry;
+  /** 已置身于「已忽略」独立分组或全忽略视图内时省略重复的「已忽略」微标。 */
+  hideIgnoredChip?: boolean;
+}): JSX.Element | null {
   const t = useT();
   const chips: { label: string; hint: string }[] = [];
   if (entry.gitState === 'staged') {
     chips.push({ label: t('changesStagedChip'), hint: t('changesStagedTip') });
   } else if (entry.gitState === 'partial') {
     chips.push({ label: t('changesPartialChip'), hint: t('changesPartialTip') });
-  } else if (entry.gitState === 'ignored') {
+  } else if (entry.gitState === 'ignored' && !hideIgnoredChip) {
     chips.push({ label: t('changesIgnoredChip'), hint: t('changesIgnoredTip') });
   }
   if (entry.externalModified === true) {
@@ -104,6 +112,8 @@ export default function ChangesBar({
   const [open, setOpen] = useState(false);
   // 部分提交时，输入框上方紧凑展开区里「已提交」子组默认折叠，优先露出待提交项。
   const [committedOpen, setCommittedOpen] = useState(false);
+  // 方案 3A：已忽略分组与待提交/已提交并存时默认折叠。
+  const [ignoredOpen, setIgnoredOpen] = useState(false);
   // 行内目录前缀以会话 cwd 为基准（影子 git 跟踪根 = cwd）。
   const cwd = useChatStore((s) => s.sessions.find((x) => x.id === sessionId)?.cwd ?? '');
   const summary = summarizeChanges(entries);
@@ -111,19 +121,26 @@ export default function ChangesBar({
   // 统计列宽：合计 + 全部 tracked 行一起取最长「+N」「−N」（tracked:false 行无统计，不参与）。
   const statCh = changeStatCh([...tracked, { adds: summary.activeAdds, dels: summary.activeDels }]);
 
-  const title = summary.allCommitted
-    ? t('wsChangesAllCommitted', { n: summary.committedCount })
-    : summary.partialCommitted
-      ? t('wsChangesPendingCount', { n: summary.uncommittedCount })
-      : t('wsChangesCount', { n: entries.length });
+  const title = summary.allIgnored
+    ? t('wsChangesAllIgnored', { n: summary.ignoredCount })
+    : summary.allCommitted
+      ? t('wsChangesAllCommitted', { n: summary.committedCount })
+      : summary.partialCommitted
+        ? t('wsChangesPendingCount', { n: summary.uncommittedCount })
+        : t('wsChangesCount', { n: summary.uncommittedCount });
 
-  const renderEntryRow = (e: SessionChangeEntry, committedRow: boolean): JSX.Element => {
+  const renderEntryRow = (e: SessionChangeEntry, mode: 'uncommitted' | 'committed' | 'ignored'): JSX.Element => {
+    const committedRow = mode === 'committed';
+    const ignoredRow = mode === 'ignored';
+    const mutedRow = committedRow || ignoredRow;
     const untracked = e.tracked === false;
     const tips = committedRow
       ? [e.path, t('wsCommittedTip'), ...changeEntryTips(e, t)]
-      : [e.path, ...changeEntryTips(e, t)];
+      : untracked && ignoredRow
+        ? [e.path, t('wsIgnoredPreviewTip')]
+        : [e.path, ...changeEntryTips(e, t)];
     return (
-      <RailRow as="li" key={e.path} className={`text-ui ${committedRow ? 'opacity-70 transition-opacity hover:opacity-100' : ''}`}>
+      <RailRow as="li" key={e.path} className={`text-ui ${mutedRow ? 'opacity-70 transition-opacity hover:opacity-100' : ''}`}>
         {committedRow ? (
           <RailLeadIcon tone="text-ok">
             <GitCommitHorizontal size={11} />
@@ -132,17 +149,32 @@ export default function ChangesBar({
           <RailLeadSpacer />
         )}
         {untracked ? (
-          // 影子 git 不可见（嵌套仓库/目录外）：无行数、不提供 diff 跳转。
+          // 无影子基线文件（方案 1A .gitignore E2 文件 / git add -f 强跟文件 / 嵌套仓等）：
+          // 无伪行数统计、不打开伪 diff，与移动端同构点击直达文件预览看现盘内容。
           <>
-            <span className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <FileLabel path={e.path} name={e.name} root={cwd} faint />
-              <ChangeEntryChips entry={e} />
-              <Tip content={t('wsUntrackedFileTitle')}>
-                <span className="shrink-0 self-center text-ink-faint">
-                  <Info size={12} />
-                </span>
-              </Tip>
-            </span>
+            <Tip
+              content={
+                ignoredRow
+                  ? tips.join(' · ')
+                  : [...tips, t('wsUntrackedFileTitle')].join(' · ')
+              }
+            >
+              <button
+                onClick={() => void requestFilePreviewWithFeedback(sessionId, e.path)}
+                className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left"
+              >
+                <FileLabel path={e.path} name={e.name} root={cwd} faint tip={false} />
+                <ChangeEntryChips entry={e} hideIgnoredChip={ignoredRow} />
+                {!mutedRow && e.status === 'accepted' && (
+                  <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
+                )}
+                {!ignoredRow && (
+                  <span className="shrink-0 self-center text-ink-faint">
+                    <Info size={12} />
+                  </span>
+                )}
+              </button>
+            </Tip>
           </>
         ) : (
           <>
@@ -151,9 +183,9 @@ export default function ChangesBar({
                 onClick={() => useChatStore.getState().requestChangePreview(sessionId, e.path)}
                 className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5 text-left"
               >
-                <FileLabel path={e.path} name={e.name} root={cwd} faint={committedRow} tip={false} />
-                <ChangeEntryChips entry={e} />
-                {!committedRow && e.status === 'accepted' && (
+                <FileLabel path={e.path} name={e.name} root={cwd} faint={mutedRow} tip={false} />
+                <ChangeEntryChips entry={e} hideIgnoredChip={ignoredRow} />
+                {!mutedRow && e.status === 'accepted' && (
                   <span className="shrink-0 self-center rounded bg-ok/10 px-1 text-[10px] text-ok">{t('wsAcceptedFile')}</span>
                 )}
               </button>
@@ -167,25 +199,32 @@ export default function ChangesBar({
     );
   };
 
+  const showBadge = summary.partialCommitted || (!summary.allIgnored && summary.hasIgnored);
+
   return (
     <div className="border-b border-line bg-bg-panel/60">
       {/* 行条网格唯一真源：<RailHeaderRow> 左右对称 12px，标题内联箭头 + 悬停滑出隐藏钮，
           统计列常态与展开文件行同落 R-12。 */}
       <RailHeaderRow
         icon={<FileDiff size={13} strokeWidth={2} />}
-        iconTone={summary.allCommitted ? 'text-ok' : 'text-ink-soft'}
+        iconTone={summary.allCommitted ? 'text-ok' : summary.allIgnored ? 'text-ink-faint' : 'text-ink-soft'}
         title={title}
         badge={
-          summary.partialCommitted ? (
-            <span className="shrink-0 text-[11px] text-ok">
-              · {t('wsChangesCommittedCount', { n: summary.committedCount })}
+          showBadge ? (
+            <span className="flex shrink-0 items-center gap-1.5 text-[11px]">
+              {summary.partialCommitted && (
+                <span className="text-ok">· {t('wsChangesCommittedCount', { n: summary.committedCount })}</span>
+              )}
+              {!summary.allIgnored && summary.hasIgnored && (
+                <span className="text-ink-faint">· {t('wsChangesIgnoredCount', { n: summary.ignoredCount })}</span>
+              )}
             </span>
           ) : undefined
         }
         onClick={() => setOpen(!open)}
         expanded={open}
         metrics={
-          summary.allCommitted ? (
+          !summary.hasActiveTracked ? undefined : summary.allCommitted || summary.allIgnored ? (
             <span className="opacity-60">
               <DiffStat adds={summary.activeAdds} dels={summary.activeDels} ch={statCh} />
             </span>
@@ -202,29 +241,48 @@ export default function ChangesBar({
         {/* 清单行与主行同一网格（<RailRow as="li">）：无图标行用 <RailLeadSpacer> 占位，
             文件名仍起于 36px；统计列落 RailMetrics，与主行合计同一条 R-56 垂线。 */}
         <div className="no-scrollbar max-h-44 overflow-y-auto pb-2 pt-0.5">
-          {summary.partialCommitted ? (
+          {summary.allIgnored ? (
+            <ul className="space-y-1">
+              {summary.ignored.map((e) => renderEntryRow(e, 'ignored'))}
+            </ul>
+          ) : (
             <>
               <ul className="space-y-1">
-                {summary.uncommitted.map((e) => renderEntryRow(e, false))}
+                {(summary.uncommittedCount > 0 ? summary.uncommitted : summary.committed).map((e) =>
+                  renderEntryRow(e, summary.uncommittedCount > 0 ? 'uncommitted' : 'committed'),
+                )}
               </ul>
-              <RailSubgroupToggle
-                label={t('wsChangesCommittedSection', { n: summary.committedCount })}
-                expanded={committedOpen}
-                onClick={() => setCommittedOpen((v) => !v)}
-                tone="text-ok/85"
-              />
-              <CollapsibleGroup expanded={committedOpen}>
-                <ul className="space-y-1 pt-0.5">
-                  {summary.committed.map((e) => renderEntryRow(e, true))}
-                </ul>
-              </CollapsibleGroup>
-            </>
-          ) : (
-            <ul className="space-y-1">
-              {(summary.allCommitted ? summary.committed : entries).map((e) =>
-                renderEntryRow(e, summary.allCommitted),
+              {summary.partialCommitted && (
+                <>
+                  <RailSubgroupToggle
+                    label={t('wsChangesCommittedSection', { n: summary.committedCount })}
+                    expanded={committedOpen}
+                    onClick={() => setCommittedOpen((v) => !v)}
+                    tone="text-ok/85"
+                  />
+                  <CollapsibleGroup expanded={committedOpen}>
+                    <ul className="space-y-1 pt-0.5">
+                      {summary.committed.map((e) => renderEntryRow(e, 'committed'))}
+                    </ul>
+                  </CollapsibleGroup>
+                </>
               )}
-            </ul>
+              {summary.hasIgnored && (
+                <>
+                  <RailSubgroupToggle
+                    label={t('wsChangesIgnoredSection', { n: summary.ignoredCount })}
+                    expanded={ignoredOpen}
+                    onClick={() => setIgnoredOpen((v) => !v)}
+                    tone="text-ink-faint"
+                  />
+                  <CollapsibleGroup expanded={ignoredOpen}>
+                    <ul className="space-y-1 pt-0.5">
+                      {summary.ignored.map((e) => renderEntryRow(e, 'ignored'))}
+                    </ul>
+                  </CollapsibleGroup>
+                </>
+              )}
+            </>
           )}
         </div>
       </CollapsibleGroup>

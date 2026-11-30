@@ -26,6 +26,7 @@ export interface UntrackedAcceptedRecord {
   adds: number;
   dels: number;
   ts: number;
+  tracked: false;
 }
 
 /** Transient shadow-git refusals (`scan-timeout`, `snapshot-failed`) must still allow baseline verification/healing once recovered. */
@@ -128,13 +129,13 @@ export async function loadAcceptDiffStat(
   return { diffAvailable: res.ok, stat: res.changes };
 }
 
-/** Build an accepted record when `!st` is caused by git-invisibility or unavailable diff rather than reverting back to baseline. */
+/** Build an accepted record when `!st` is caused by shadow-untracked visibility (git-invisible / .gitignore-excluded / protected) or unavailable diff rather than reverting back to baseline. */
 export function buildUntrackedAcceptedEntry(
   abs: string,
-  gitInvisible: boolean,
+  shadowUntracked: boolean,
   diffAvailable: boolean,
 ): UntrackedAcceptedRecord | null {
-  if (!gitInvisible && diffAvailable) return null;
+  if (!shadowUntracked && diffAvailable) return null;
   return {
     path: abs,
     name: basename(abs),
@@ -142,5 +143,6 @@ export function buildUntrackedAcceptedEntry(
     adds: 0,
     dels: 0,
     ts: Date.now(),
+    tracked: false,
   };
 }
