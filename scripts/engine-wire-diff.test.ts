@@ -18,6 +18,7 @@ import {
   runSelftest,
   summarize,
 } from './engine-wire-diff.mjs';
+import { diffOptionsFor } from './engine-candidate-eval.mjs';
 
 const dirs: string[] = [];
 
@@ -105,6 +106,48 @@ describe('engine-wire-diff 结构差异', () => {
     // 不配噪声表时必须报出来（否则「事件消失」这条真信号被吞掉）。
     const strict = buildReport(base, changed);
     expect(strict.summary.structural).toBeGreaterThan(0);
+  });
+
+  it('kimi 模型可选 description：存在性翻转不计入结构，类型退化照常阻断', () => {
+    const withDescription = frame({
+      type: 'item.ended',
+      item: {
+        type: 'tool_call',
+        input: { command: 'ls /nope', description: 'list missing dir' },
+        display: { kind: 'command', description: 'list missing dir' },
+      },
+    });
+    const withoutDescription = frame({
+      type: 'item.ended',
+      item: {
+        type: 'tool_call',
+        input: { command: 'ls /nope' },
+        display: { kind: 'command' },
+      },
+    });
+    const options = diffOptionsFor('kimi');
+    // 同一版本连录两遍，模型是否写 description 会翻转：配了 kimi 豁免后不算结构差异。
+    expect(
+      buildReport(wire(dir(), [withDescription]), wire(dir(), [withoutDescription]), options).summary
+        .structural,
+    ).toBe(0);
+    // 不配豁免时必须报出来（否则「字段消失」这条真信号被吞掉）。
+    expect(
+      buildReport(wire(dir(), [withDescription]), wire(dir(), [withoutDescription])).summary
+        .structural,
+    ).toBeGreaterThan(0);
+    // 存在性豁免不能让类型退化一起过关：string → object 仍计入结构。
+    const degraded = frame({
+      type: 'item.ended',
+      item: {
+        type: 'tool_call',
+        input: { command: 'ls /nope', description: { text: 'list missing dir' } },
+        display: { kind: 'command', description: 'list missing dir' },
+      },
+    });
+    expect(
+      buildReport(wire(dir(), [withDescription]), wire(dir(), [degraded]), options).summary.structural,
+    ).toBeGreaterThan(0);
   });
 
   it('字段搬家：一侧删除、另一侧新增同叶子名时标注 movedFrom', () => {

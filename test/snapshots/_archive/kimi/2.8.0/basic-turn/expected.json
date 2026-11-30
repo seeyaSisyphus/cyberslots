@@ -1,0 +1,137 @@
+{
+  "eventTypes": [
+    "session.status",
+    "models.update",
+    "modes.update",
+    "swarm.update",
+    "tower.update",
+    "tower.members",
+    "commands.update",
+    "turn.started",
+    "plan.update",
+    "usage.update",
+    "text.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "text": "<text:length=7>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 1,
+        "cachedInputTokens": 1408,
+        "contextMax": 1048576,
+        "contextUsed": 19701,
+        "inputTokens": 19697,
+        "outputTokens": 4,
+        "totalTokens": 19701
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=7>",
+      "turnId": 1
+    },
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=7>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "wire": {
+    "http": {
+      "GET /api/v1/sessions/<sessionId>": 1,
+      "GET /api/v1/sessions/<sessionId>/skills": 1,
+      "POST /api/v1/sessions": 1,
+      "POST /api/v1/sessions/<sessionId>/profile": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts": 1
+    },
+    "recorded": {
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 1,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 3,
+        "context": 3,
+        "goal": 1,
+        "item.delta": 2,
+        "item.ended": 3,
+        "item.started": 1,
+        "session": 3,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 1,
+        "turns": 1
+      }
+    },
+    "replayed": {
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 1,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 3,
+        "context": 3,
+        "goal": 1,
+        "item.ended": 3,
+        "item.started": 1,
+        "session": 3,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 1,
+        "turns": 1
+      }
+    }
+  }
+}

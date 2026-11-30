@@ -117,6 +117,22 @@ const ANTIGRAVITY_NOISE_PATHS = Object.freeze([
   /^\$\.params\.(?:update|toolCall)\.(?:args|rawInput)(?:\.questions\[\])?\.(?:IsDaemon|Overwrite|Model|NotificationTimeoutSeconds|is_multi_select)$/,
 ]);
 
+/**
+ * kimi（KAP）Bash 工具入参里的 `description` 是**模型**写的人写标题，给不给由模型自己决定：
+ * 2026-11-30 用 2.8.1 对 `shell-error` 连录两轮、每轮 3 遍 —— 第一轮 run1 省略、run2/run3 都带；
+ * 第二轮反过来 run1 带、run2/run3 省略，同一版本内结构方差恒为 4（`item.input` / `item.display` /
+ * `set.input` / `set.display`）。2.8.0 `approval` 的同一批路径（含 `request.tool_input_display`）
+ * 此前也已按「模型可选省略」记入认证台账 anomalies。
+ *
+ * 适配器对缺失有明确回落：`kapCommon.ts` 取不到 description 时用 commandLabel 当卡片标题，
+ * 因此用 `optionalLeafPaths` 而不是 `noisePaths` —— 只豁免「一侧缺席、另一侧是单个 string」的
+ * 存在性翻转，`string → object` 的类型退化仍照常阻断。
+ */
+const KIMI_OPTIONAL_LEAF_PATHS = Object.freeze([
+  /^\$\.(?:item|set)\.(?:input|display)\.description$/,
+  /^\$\.request\.tool_input_display\.description$/,
+]);
+
 /** 构造引擎统一的 wire 结构对比选项（忽略瞬时 http 传输与模型行为可选噪声）。 */
 export function diffOptionsFor(engine) {
   return {
@@ -130,7 +146,12 @@ export function diffOptionsFor(engine) {
           : engine === 'antigravity'
             ? ANTIGRAVITY_NOISE_PATHS
             : [],
-    optionalLeafPaths: engine === 'pi' ? PI_OPTIONAL_LEAF_PATHS : [],
+    optionalLeafPaths:
+      engine === 'pi'
+        ? PI_OPTIONAL_LEAF_PATHS
+        : engine === 'kimi'
+          ? KIMI_OPTIONAL_LEAF_PATHS
+          : [],
   };
 }
 

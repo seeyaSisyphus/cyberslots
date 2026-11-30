@@ -37,7 +37,7 @@ import type { EngineId } from './types';
  */
 export const ENGINE_CERTIFIED_VERSIONS: Partial<Record<EngineId, readonly string[]>> = {
   dsh: ['0.2.2-rc.5'],
-  kimi: [],
+  kimi: ['2.8.1'],
   omp: [],
   claude: ['2.1.331'],
   codex: [],
@@ -60,7 +60,6 @@ export const ENGINE_PROBATION_VERSIONS: Partial<Record<EngineId, readonly string
   opencode: ['2.4.1'],
   pi: ['1.7.0'],
   codex: ['0.172.0'],
-  kimi: ['2.8.0'],
   omp: ['19.3.0'],
 };
 

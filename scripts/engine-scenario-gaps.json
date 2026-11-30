@@ -234,6 +234,10 @@
     {
       "engine": "omp",
       "reason": "14 个核心场景（含 question-choice-free-text）已在 omp 19.3.0 真机录制（观察期晋级）；早期能力探针场景（capability-probe / question-free-text / todowrite）保留 18.22.0 录制，回放按各夹具 engineVersion 切片。"
+    },
+    {
+      "engine": "kimi",
+      "reason": "14 个正式场景已在 kimi 2.8.1 真机录制并晋级（2.8.0→2.8.1 协议产物 diff 为 0，上游仅动态工具卸载与 Gemini 取消/用量三处模型侧修复）；能力探针场景（capability-probe / question-free-text / steer-ack）保留 2.8.0 录制（属 extra 辅助证据，不进认证场景集）。回放按各夹具 engineVersion 切片。"
     }
   ],
   "notRecordable": [

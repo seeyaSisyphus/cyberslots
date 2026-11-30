@@ -94,7 +94,7 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=53>",
+      "text": "<text:length=74>",
       "turnId": 1,
       "type": "thinking.delta"
     },
@@ -112,10 +112,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 21120,
         "contextMax": 1048576,
-        "contextUsed": 19967,
-        "inputTokens": 39724,
-        "outputTokens": 154,
-        "totalTokens": 39878
+        "contextUsed": 19989,
+        "inputTokens": 39744,
+        "outputTokens": 175,
+        "totalTokens": 39919
       }
     },
     {
@@ -201,7 +201,7 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=53>",
+      "text": "<text:length=74>",
       "turnId": 1
     },
     {
@@ -257,7 +257,7 @@
         "context": 4,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 119,
+        "item.delta": 140,
         "item.ended": 5,
         "item.started": 3,
         "item.updated": 3,

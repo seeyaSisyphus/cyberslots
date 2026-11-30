@@ -11,14 +11,14 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "thinking.delta",
     "permission.request",
     "permission.resolved",
     "background.status",
     "background.task.upsert",
     "text.delta",
     "turn.ended",
-    "background.task.settled"
+    "background.task.settled",
+    "thinking.delta"
   ],
   "events": [
     {
@@ -42,11 +42,6 @@
       "toolName": "Bash",
       "turnId": 1,
       "type": "tool.upsert"
-    },
-    {
-      "text": "<text:length=134>",
-      "turnId": 1,
-      "type": "thinking.delta"
     },
     {
       "status": "awaiting",
@@ -78,7 +73,7 @@
     },
     {
       "status": "completed",
-      "text": "<text:length=395>",
+      "text": "<text:length=391>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1,
@@ -98,10 +93,10 @@
         "apiCalls": 2,
         "cachedInputTokens": 21120,
         "contextMax": 1048576,
-        "contextUsed": 19973,
-        "inputTokens": 39708,
-        "outputTokens": 124,
-        "totalTokens": 39832
+        "contextUsed": 19941,
+        "inputTokens": 39676,
+        "outputTokens": 92,
+        "totalTokens": 39768
       }
     },
     {
@@ -113,12 +108,12 @@
       "type": "session.status"
     },
     {
-      "text": "<text:length=678>",
+      "text": "<text:length=774>",
       "turnId": 2,
       "type": "thinking.delta"
     },
     {
-      "text": "<text:length=53>",
+      "text": "<text:length=10>",
       "turnId": 2,
       "type": "text.delta"
     },
@@ -129,12 +124,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 1,
-        "cachedInputTokens": 19968,
+        "cachedInputTokens": 19840,
         "contextMax": 1048576,
-        "contextUsed": 20368,
-        "inputTokens": 20202,
-        "outputTokens": 166,
-        "totalTokens": 20368
+        "contextUsed": 20341,
+        "inputTokens": 20163,
+        "outputTokens": 178,
+        "totalTokens": 20341
       }
     },
     {
@@ -146,7 +141,7 @@
     {
       "kind": "tool_call",
       "status": "completed",
-      "text": "<text:length=395>",
+      "text": "<text:length=391>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1
@@ -177,7 +172,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=53>",
+      "text": "<text:length=10>",
       "turnId": 2
     },
     {
@@ -189,17 +184,11 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=395>",
+      "detail": "<text:length=391>",
       "kind": "tool_call",
       "status": "completed",
       "toolKind": "execute",
       "toolName": "Bash",
-      "turnId": 1
-    },
-    {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=134>",
       "turnId": 1
     },
     {
@@ -216,13 +205,13 @@
     {
       "kind": "thinking",
       "streaming": false,
-      "text": "<text:length=678>",
+      "text": "<text:length=774>",
       "turnId": 2
     },
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=53>",
+      "text": "<text:length=10>",
       "turnId": 2
     },
     {
@@ -243,7 +232,7 @@
       "items": {
         "assistant_message": 4,
         "notification": 1,
-        "reasoning": 5,
+        "reasoning": 4,
         "tool_call": 2,
         "user_message": 1
       },
@@ -252,9 +241,9 @@
         "context": 6,
         "goal": 1,
         "interaction": 3,
-        "item.delta": 232,
+        "item.delta": 213,
         "item.ended": 8,
-        "item.started": 5,
+        "item.started": 4,
         "item.updated": 5,
         "session": 8,
         "task": 4,
@@ -270,7 +259,7 @@
       "items": {
         "assistant_message": 4,
         "notification": 1,
-        "reasoning": 5,
+        "reasoning": 4,
         "tool_call": 2,
         "user_message": 1
       },
@@ -280,7 +269,7 @@
         "goal": 1,
         "interaction": 3,
         "item.ended": 8,
-        "item.started": 5,
+        "item.started": 4,
         "item.updated": 5,
         "session": 8,
         "task": 4,

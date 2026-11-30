@@ -1,0 +1,259 @@
+{
+  "eventTypes": [
+    "session.status",
+    "models.update",
+    "modes.update",
+    "swarm.update",
+    "tower.update",
+    "tower.members",
+    "commands.update",
+    "turn.started",
+    "plan.update",
+    "usage.update",
+    "tool.upsert",
+    "thinking.delta",
+    "permission.request",
+    "permission.resolved",
+    "text.delta",
+    "turn.ended"
+  ],
+  "events": [
+    {
+      "status": "starting",
+      "type": "session.status"
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    },
+    {
+      "turnId": 1,
+      "type": "turn.started"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "in_progress",
+      "toolName": "AskUserQuestion",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=256>",
+      "turnId": 1,
+      "type": "thinking.delta"
+    },
+    {
+      "status": "in_progress",
+      "toolName": "AskUserQuestion",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "isQuestion": true,
+      "multiSelect": false,
+      "optionIds": [
+        "opt_0_0",
+        "opt_0_1",
+        "opt_0_2",
+        "skip"
+      ],
+      "type": "permission.request"
+    },
+    {
+      "status": "awaiting",
+      "type": "session.status"
+    },
+    {
+      "optionId": "opt_0_0",
+      "type": "permission.resolved"
+    },
+    {
+      "status": "running",
+      "type": "session.status"
+    },
+    {
+      "status": "completed",
+      "text": "<text:length=88>",
+      "toolName": "AskUserQuestion",
+      "turnId": 1,
+      "type": "tool.upsert"
+    },
+    {
+      "text": "<text:length=16>",
+      "turnId": 1,
+      "type": "text.delta"
+    },
+    {
+      "backgroundPending": false,
+      "stopReason": "end_turn",
+      "turnId": 1,
+      "type": "turn.ended",
+      "usage": {
+        "apiCalls": 2,
+        "cachedInputTokens": 21120,
+        "contextMax": 1048576,
+        "contextUsed": 19948,
+        "inputTokens": 39670,
+        "outputTokens": 189,
+        "totalTokens": 39859
+      }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
+    }
+  ],
+  "messages": [
+    {
+      "kind": "tool_call",
+      "status": "completed",
+      "text": "<text:length=88>",
+      "toolKind": "other",
+      "toolName": "AskUserQuestion",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "opt_0_0",
+      "kind": "ask_user",
+      "multiSelect": false,
+      "optionIds": [
+        "opt_0_0",
+        "opt_0_1",
+        "opt_0_2",
+        "skip"
+      ],
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=16>",
+      "turnId": 1
+    },
+    {
+      "engine": "kimi",
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "remoteMessages": [
+    {
+      "detail": "<text:length=88>",
+      "kind": "tool_call",
+      "status": "completed",
+      "toolKind": "other",
+      "toolName": "AskUserQuestion",
+      "turnId": 1
+    },
+    {
+      "kind": "thinking",
+      "streaming": false,
+      "text": "<text:length=256>",
+      "turnId": 1
+    },
+    {
+      "answeredOptionId": "opt_0_0",
+      "kind": "ask_user",
+      "multiSelect": false,
+      "optionIds": [
+        "opt_0_0",
+        "opt_0_1",
+        "opt_0_2",
+        "skip"
+      ],
+      "turnId": 1
+    },
+    {
+      "kind": "text",
+      "streaming": false,
+      "text": "<text:length=16>",
+      "turnId": 1
+    },
+    {
+      "kind": "turn_end",
+      "stopReason": "end_turn",
+      "turnId": 1
+    }
+  ],
+  "rest": [
+    {
+      "body": {
+        "answers": {
+          "q_0": {
+            "kind": "single",
+            "option_id": "opt_0_0"
+          }
+        },
+        "kind": "question",
+        "method": "click"
+      },
+      "method": "POST",
+      "path": "/api/v1/sessions/<sessionId>/interactions/<interactionId>"
+    }
+  ],
+  "wire": {
+    "http": {
+      "GET /api/v1/sessions/<sessionId>": 1,
+      "GET /api/v1/sessions/<sessionId>/skills": 1,
+      "POST /api/v1/sessions": 1,
+      "POST /api/v1/sessions/<sessionId>/interactions/<interactionId>": 1,
+      "POST /api/v1/sessions/<sessionId>/profile": 1,
+      "POST /api/v1/sessions/<sessionId>/prompts": 1
+    },
+    "recorded": {
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 3,
+        "tool_call": 2,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 3,
+        "context": 4,
+        "goal": 1,
+        "interaction": 3,
+        "item.delta": 154,
+        "item.ended": 5,
+        "item.started": 3,
+        "item.updated": 3,
+        "session": 5,
+        "task": 3,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 2,
+        "turns": 1
+      }
+    },
+    "replayed": {
+      "items": {
+        "assistant_message": 2,
+        "reasoning": 3,
+        "tool_call": 2,
+        "user_message": 1
+      },
+      "wsIn": {
+        "agent": 3,
+        "context": 4,
+        "goal": 1,
+        "interaction": 3,
+        "item.ended": 5,
+        "item.started": 3,
+        "item.updated": 3,
+        "session": 5,
+        "task": 3,
+        "task.list": 1,
+        "todo": 1,
+        "turn.ended": 1,
+        "turn.started": 1,
+        "turn.updated": 2,
+        "turns": 1
+      }
+    }
+  }
+}

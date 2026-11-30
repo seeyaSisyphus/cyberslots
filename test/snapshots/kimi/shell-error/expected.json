@@ -11,7 +11,6 @@
     "plan.update",
     "usage.update",
     "tool.upsert",
-    "thinking.delta",
     "text.delta",
     "turn.ended"
   ],
@@ -39,11 +38,6 @@
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=557>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
       "status": "in_progress",
       "toolKind": "execute",
       "toolName": "Bash",
@@ -52,19 +46,14 @@
     },
     {
       "status": "failed",
-      "text": "<text:length=90>",
+      "text": "<text:length=106>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1,
       "type": "tool.upsert"
     },
     {
-      "text": "<text:length=163>",
-      "turnId": 1,
-      "type": "thinking.delta"
-    },
-    {
-      "text": "<text:length=314>",
+      "text": "<text:length=357>",
       "turnId": 1,
       "type": "text.delta"
     },
@@ -75,12 +64,12 @@
       "type": "turn.ended",
       "usage": {
         "apiCalls": 2,
-        "cachedInputTokens": 21248,
+        "cachedInputTokens": 21120,
         "contextMax": 1048576,
-        "contextUsed": 20142,
-        "inputTokens": 39750,
-        "outputTokens": 337,
-        "totalTokens": 40087
+        "contextUsed": 19972,
+        "inputTokens": 39622,
+        "outputTokens": 167,
+        "totalTokens": 39789
       }
     },
     {
@@ -92,7 +81,7 @@
     {
       "kind": "tool_call",
       "status": "failed",
-      "text": "<text:length=90>",
+      "text": "<text:length=106>",
       "toolKind": "execute",
       "toolName": "Bash",
       "turnId": 1
@@ -100,7 +89,7 @@
     {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=314>",
+      "text": "<text:length=357>",
       "turnId": 1
     },
     {
@@ -112,7 +101,7 @@
   ],
   "remoteMessages": [
     {
-      "detail": "<text:length=90>",
+      "detail": "<text:length=106>",
       "kind": "tool_call",
       "status": "failed",
       "toolKind": "execute",
@@ -120,15 +109,9 @@
       "turnId": 1
     },
     {
-      "kind": "thinking",
-      "streaming": false,
-      "text": "<text:length=557><text:length=163>",
-      "turnId": 1
-    },
-    {
       "kind": "text",
       "streaming": false,
-      "text": "<text:length=314>",
+      "text": "<text:length=357>",
       "turnId": 1
     },
     {
@@ -148,7 +131,7 @@
     "recorded": {
       "items": {
         "assistant_message": 2,
-        "reasoning": 4,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
@@ -156,9 +139,9 @@
         "agent": 3,
         "context": 4,
         "goal": 1,
-        "item.delta": 293,
+        "item.delta": 125,
         "item.ended": 5,
-        "item.started": 4,
+        "item.started": 2,
         "item.updated": 3,
         "session": 3,
         "task": 4,
@@ -173,7 +156,7 @@
     "replayed": {
       "items": {
         "assistant_message": 2,
-        "reasoning": 4,
+        "reasoning": 2,
         "tool_call": 2,
         "user_message": 1
       },
@@ -182,7 +165,7 @@
         "context": 4,
         "goal": 1,
         "item.ended": 5,
-        "item.started": 4,
+        "item.started": 2,
         "item.updated": 3,
         "session": 3,
         "task": 4,
