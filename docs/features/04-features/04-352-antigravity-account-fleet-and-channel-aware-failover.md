@@ -75,10 +75,10 @@
 
 ### 7.2 切号候选项单一真源（`src/shared/antigravity.ts`）
 
-- **Pro 判定与模型 key 归一化**：`antigravityModelRequiresPro(modelId)` 按通道（`argon` / `thirdParty`）或型号（`hydrogen` / `orchestrator`）判定；`antigravityModelKey` 忽略 vendor 前缀与外挂思考档后缀（`-low/-medium/-high/-xhigh`），但保留 `gpt-oss-120b-medium` 这类**基名自带档位**的型号，供账号池「不可用模型登记」与会话切号共用同一口径。
+- **Pro 判定与模型 key 归一化**：`antigravityModelRequiresPro(modelId)` 按通道（`argon` / `thirdParty`）或型号（`neon` / `carbon` / `orchestrator`；**2026-12-01 起 `hydrogen` 降为基础模型、不再判 Pro，见 §22**）判定；`antigravityModelKey` 忽略 vendor 前缀与外挂思考档后缀（`-low/-medium/-high/-xhigh`），但保留 `gpt-oss-120b-medium` 这类**基名自带档位**的型号，供账号池「不可用模型登记」与会话切号共用同一口径。
 - **通道权限判定**：`antigravityQuotaHasProChannels` / `antigravityQuotaLacksProChannels`（已有额度桶但完全没有 Pro 通道 = 已坐实免费号）、`antigravityQuotaLacksModelAccess(quota, modelId)`（缺该模型所属具体通道或 Pro 通道）；额度未拉取 / 桶为空一律视为「未知」，不当成无权。
 - **候选代价**：`antigravityQuotaCandidatePenalty` —— Pro 模型对没有 Pro 通道的账号 +10、未知 +5，同档再按 `antigravityQuotaExtraHigherChannels` 排；普通模型沿用「优先消耗纯 Gemini 号」。自动切号与手动菜单共用该排序口径。
-- **菜单选项派生**：`antigravitySessionSwitchOptions(pool, currentSlot, modelId)` 只对多账号平台返回非空；每组排序为「可选（Pro → 未知 → 免费）→ 当前槽 → 不可用槽」，同组按槽位升序；`disabledReason` 优先级 `current` → `unverified` → `restricted` → `auth-required`（含槽 2+ 未配置凭据）→ `pro-missing`（当前模型要 Pro 且该槽已坐实免费）→ `channel-missing`（缺目标模型具体通道）。
+- **菜单选项派生**：`antigravitySessionSwitchOptions(pool, currentSlot, modelId)` 只对多账号平台返回非空；每组排序为「可选（Pro → 未知 → 免费）→ 当前槽 → 不可用槽」，同组按槽位升序；`disabledReason` 优先级 `current` → `unverified` → `restricted` → `auth-required`（含槽 2+ 未配置凭据）→ `pro-missing`（当前模型要 Pro 且该槽已坐实免费）→ `channel-missing`（缺目标模型具体通道）→ `model-unsupported`（**2026-12-01 起新增**：有 Pro 权限但真实目录 / `/usage` 清单不含该模型，见 §22）。
 
 ### 7.3 手动切号链路（主进程 / IPC / RPC）
 
@@ -128,7 +128,7 @@
 ### 7.10 待用户实测
 
 1. **单对话手动切号**：桌面 / 手机 `+` 菜单 →「切换账号」选另一账号 → 本对话后续提问由新账号续跑且出现「已切换为账号 N」系统提示；其它对话与新建对话的默认账号保持不变。
-2. **缺 Pro 禁选**：用一个已坐实免费版的账号 + `hydrogen` / `claude` 等 Pro 模型打开菜单 → 该账号显示「当前模型需要 Pro 会员」且不可选；仅缺具体通道时显示「当前账号缺少该模型通道权限」。
+2. **缺 Pro 禁选**：用一个已坐实免费版的账号 + `neon` / `claude` 等 Pro 模型打开菜单 → 该账号显示「当前模型需要 Pro 会员」且不可选；仅缺具体通道时显示「当前账号缺少该模型通道权限」（`hydrogen` 自 2026-12-01 起为基础模型，不再触发该拦截；「有 Pro 权限但清单不含该模型」改为「当前账号不支持该模型」，见 §22）。
 3. **掉级自动换号**：开启设置里的自动切号，Pro 账号掉级后用 Pro 模型提问 → 首包前自动切到可用 Pro 账号并提示（全部无 Pro 时明确提示换模型或换账号），用户消息不重复发送。
 4. **失效槽位迁移**：移除或退出当前对话绑定的账号后重启应用 / 直接提问 → 会话自动迁到可用账号并带本地上下文继续，被删槽目录不被重建。
 
@@ -202,7 +202,7 @@
 - **浮层与滚动**：容器 `w-[340px] max-w-[calc(100vw-32px)]`（原 `w-72`）；列表区 `max-h-64 space-y-0.5 overflow-y-auto overscroll-contain scroll-quiet px-1`，行内边距 `py-2`。
 - **首行身份**：`formatAccountId()` **只**去掉 `@gmail.com` 后缀（大小写不敏感；非 gmail 域邮箱如 `a@example.com` 完整保留），账号 ID 以 `truncate text-[11px] text-ink-faint` 紧贴槽位号同行；右端仍是「✓ 当前使用」或切换中的 `BrandSpinner`。
 - **次行额度**：仅对可用账号渲染，按通道出芯片 —— 通道色点（`thirdParty` 琥珀 / `gemini` 蓝，2026-11-25 起 Argon 并入 Gemini，见 §17）+ 共享短名 `q.label` + 百分比；百分比走共享真源 `antigravityQuotaTone` 三档着色（`>30%` 绿 / `11–30%` 黄 / `≤10%` 红），容器 `flex-wrap` + `tabular-nums`，折行而非省略；数值取该通道各窗口最小值 `min(5h, 7d)`，与后端「任一窗口归零即通道耗尽」的木桶判定同口径（契约 566）。
-- **优先级**：`disabledReason`（需要 Pro 会员 / 缺通道 / 受限 / 未登录 / 未验证）优先占次行文案位，额度行让位；`quotaSummary` 为空（尚未拉到 `/usage`）时次行不渲染，不展示残留缓存。
+- **优先级**：`disabledReason`（需要 Pro 会员 / 缺通道 / 不支持该模型（§22） / 受限 / 未登录 / 未验证）优先占次行文案位，额度行让位；`quotaSummary` 为空（尚未拉到 `/usage`）时次行不渲染，不展示残留缓存。
 - **徽标**：桌面行不再渲染 Pro/免费徽标（`antigravitySessionSwitchTierPro/Free` 仅手机端继续使用）。
 
 ### 9.3 边界
@@ -512,7 +512,7 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 
 **改法（共享真源 → 主进程）**
 
-- **共享层（`src/shared/antigravity.ts`）** —— `AntigravityQuotaChannel` 收敛为 `'gemini' | 'thirdParty'`，`ANTIGRAVITY_QUOTA_CHANNELS = ['thirdParty','gemini']`；`antigravityChannelForModel` 让 Gemini 家族（`gemini-*` / `gemma-*` / `flash` / `argon` / `hydrogen` / `neon` / `orchestrator`）全归 `gemini`、`claude` / `sonnet` / `opus` / `haiku` / `gpt-oss` / `gpt*` 归 `thirdParty`；`antigravityRequiredQuotaWindows` 恒为 `['5h','weekly']`（旧口径下 `argon` 只查 `weekly`）。删除 `ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL`、`AntigravityAccountQuotaView.argonInGemini`、`antigravityQuotaMergesArgonIntoGemini`、`antigravityEffectiveQuotaChannel`、`antigravityAccountModelChannels`；`antigravityQuotaHasProChannels` 收敛为「有 `thirdParty` 桶」（免费号只有 `Gemini Models` 组，不可能是 Pro），`antigravityModelRequiresPro` 仍按模型名认 `argon` / `hydrogen` / `orchestrator`（Pro 门槛不受影响），`antigravityQuotaExtraHigherChannels` 收敛为「目标 `gemini` 且账号另有 `thirdParty` → 1」。
+- **共享层（`src/shared/antigravity.ts`）** —— `AntigravityQuotaChannel` 收敛为 `'gemini' | 'thirdParty'`，`ANTIGRAVITY_QUOTA_CHANNELS = ['thirdParty','gemini']`；`antigravityChannelForModel` 让 Gemini 家族（`gemini-*` / `gemma-*` / `flash` / `argon` / `hydrogen` / `neon` / `orchestrator`）全归 `gemini`、`claude` / `sonnet` / `opus` / `haiku` / `gpt-oss` / `gpt*` 归 `thirdParty`；`antigravityRequiredQuotaWindows` 恒为 `['5h','weekly']`（旧口径下 `argon` 只查 `weekly`）。删除 `ANTIGRAVITY_GEMINI_MERGED_ARGON_LABEL`、`AntigravityAccountQuotaView.argonInGemini`、`antigravityQuotaMergesArgonIntoGemini`、`antigravityEffectiveQuotaChannel`、`antigravityAccountModelChannels`；`antigravityQuotaHasProChannels` 收敛为「有 `thirdParty` 桶」（免费号只有 `Gemini Models` 组，不可能是 Pro），`antigravityModelRequiresPro` 当时仍按模型名认 `argon` / `hydrogen` / `orchestrator`（**2026-12-01 起改判：`hydrogen` 不再算 Pro、`neon` / `carbon` 纳入，见 §22**），`antigravityQuotaExtraHigherChannels` 收敛为「目标 `gemini` 且账号另有 `thirdParty` → 1」。
 - **额度解析（`src/main/providers/antigravity/antigravityQuota.ts`）** —— `channelForGroup` 只认 `claude|gpt` → `thirdParty`、`gemini` → `gemini`，旧版响应里残留的独立 `Gemini 4 Argon` 组返回 `undefined` 直接忽略（若同时写入会与主池 `weekly` 抢同一窗口）；`antigravityQuotaStatus` / `antigravityQuotaResetAt` 直接按目标通道查找必填窗口，不再经有效通道映射。
 - **账号池（`src/main/providers/antigravity/accountPool.ts`）** —— 删除 `effectiveAccountChannel` 折叠：`setCooldown` / `slotCooldownFor` / `channelCooldownFor` / `candidateCacheFreshAvailable` / `pickPreTurnFailover` / `findFailover` 的通道健康与租约全部按两条通道键操作，`persistQuota` 不再写 `argonInGemini`。
 - **通道健康（`accountChannelHealth.ts`）** —— `ALL_CHANNELS` 改由 `ANTIGRAVITY_QUOTA_CHANNELS` 派生；`recentHealthyAt` 删掉「`argon` 读 `gemini` 健康点」的跨通道合并（合并池退役后不存在该映射）。
@@ -639,3 +639,59 @@ agy 1.5.12 的模型目录新增 `gemini-pro-orchestrator-g1-pro`（展示名 `O
 **待用户实测** —— ① 手机 `+` →「切换账号」抽屉：所有带上游重置时间的 `5小时` / `7天` 行（含 `100%`、`87%`、`66%`）右侧都出现 `恢复 XhYm`，列不错位；② 同一抽屉在回合进行中：当前账号高亮，其余可用账号保持正常对比度（不发虚）但点击仍不可切，右侧单槽刷新可用，真正不兼容的槽仍发虚；③ 桌面 `+` 菜单：「切换账号」右侧胶囊显示 `#N · XX%/YY%`，悬停见 `5小时 XX% · 7天 YY%`，展开后逐窗口明细同样带恢复时间。
 
 **行为口诀**：**「恢复时间每个窗口都报 —— 见黄才报是猜的；不能切不等于不能用（只看不动就别发灰）；入口够宽就把 5h/7d 一起摆出来」**。
+
+## 22. 2026-12-01 追加：手动切号的模型权限改按「真实目录 + `/usage` 清单」裁决（`hydrogen` 降为基础模型 · 新增 `model-unsupported`）
+
+**用户诉求**：附双端 `+` →「切换账号」截图问「这个对话的模型 hydrogen 在那几个账号有的啊，怎么提示需要 pro 会员」，随后确认「都处理好」。
+
+### 22.1 判据：功能设计遗漏（非纯代码 bug）
+
+手动切号与「该槽能否跑当前模型」的裁决自 §7 落地起只按「`/usage` 里有没有 `thirdParty`（Claude / GPT）桶」二分（`antigravityQuotaHasProChannels`），而 `antigravityModelRequiresPro` 又按模型名字面把 `hydrogen` 判为 Pro 模型。§19 给**后台自动调度**换成「官方 `tier` + 逐槽真实目录 + `/usage` 分组清单」三源驱动时，明确保留了双端切号菜单与手动切号的旧判定（当时口径是「只改后台调度」）—— 上游把 `hydrogen` 下放成全档位基础模型后，这条按名字的假判 + 按桶的二分在**手动路径**上就出现空档。
+
+2026-12-01 上午上游进一步收窄一部分账号的计费面（本机日志同一秒打出 `usage model signature changed; invalidating cached catalog` 与 `account Pro channels disappeared; thirdParty channel unavailable`）：这些槽 `/usage` 的 `Gemini Models` 组明确列出 `Gemini 4 Hydrogen`、ACP `_meta.antigravity.tier` 仍是 `g1-pro-tier`，只有 `thirdParty` 桶整个消失。旧口径只看「没有 3P 桶 = 免费号」，于是它们被统一标成 `pro-missing`（「当前模型需要 Pro 会员」）并禁选 —— 而这些号其实能跑 Hydrogen，属「模型权限只按『有没有 3P 桶』规划、没把每槽真实模型目录与 `/usage` 分组清单当裁决依据」的功能设计遗漏。
+
+### 22.2 共享裁决真源（`src/shared/antigravity.ts` / `src/main/providers/antigravity/antigravityQuota.ts`）
+
+- **清单匹配上移**：`antigravityUsageModelsInclude` 由主进程移入共享层（`antigravityQuota.ts` re-export 保持既有导入不变），新增可选 `modelDisplayName` —— 词元集合可来自 slug 或展示名，于是 `gemini-pro-orchestrator` 能靠 `Orchestrator (Carbon)` 命中（slug 不含 `carbon`）。
+- **Pro 判定改判**：`antigravityModelRequiresPro` 不再把 `hydrogen` / `flash` 当 Pro（上游已全档位开放），高阶 Gemini 补上 `neon` / `carbon`（`argon` / `orchestrator` / 任何 `thirdParty` 模型照旧判 Pro）。
+- **五级裁决**：新增 `antigravityAccountModelBlockReason(input)`，返回 `undefined` / `'pro-missing'` / `'channel-missing'` / `'model-unsupported'`：
+  1. 实时额度缺目标通道 → 缺 `thirdParty` 报 `pro-missing`、缺 `gemini` 报 `channel-missing`；
+  2. 该槽已探到 ACP 目录时**以目录为准**：不含该模型再按「要不要 Pro」分岔（`proDenied()`：要 Pro 且已坐实无 Pro / `tier=free` → `pro-missing`，否则 `model-unsupported`），含该模型但本进程记过不可用 → `model-unsupported`；
+  3. 无目录时先查 `unavailableModels` 与 `proDowngraded` 账本；
+  4. 无目录且有 `/usage` 同通道模型清单 → 零硬编码词元匹配，命中即放行，未命中走 `proDenied()`；
+  5. 二者皆无时，只有「要 Pro 且实时额度 / `tier` 已坐实无 Pro」才拦，基础模型一律放行。
+- **调用面**：`buildSessionAccountOption` 改走该裁决并新增 `disabledReason: 'model-unsupported'`；`antigravitySessionSwitchOptions` / `antigravitySessionInspectOptions` 第 4 个参数支持 `{ now, modelDisplayName }`（继续传 `number` 仍兼容），并同步登记 `ANTIGRAVITY_DISABLED_REASON_I18N`。
+
+### 22.3 主进程投影与同一口径（`accountPool.ts` / `accountFailover.ts` / `antigravityCatalog.ts`）
+
+- **快照透传**：`AntigravityAccountView` 新增 `tier` / `catalogModels`（按 `antigravityModelKey` 归一去重）/ `usageModels` / `unavailableModels`。`snapshot()` 只为「未登出 / 未受限 / 未鉴权阻塞」的槽投影，且 `usageModels` 只在有实时 `quota` 时带出 —— 24h 参考读数照旧不参与任何门禁。
+- **后端预检同源**：`isSlotModelUnavailable` 由「已知失败 ∪ 缓存额度缺通道」改为委托 `antigravityAccountModelBlockReason`，并经新增的 `findAntigravityCatalogDisplayName(cliPath, modelId)`（同一 CLI 下任意槽目录）补展示名 —— 手动切号的 RPC 预检与双端列表不再两套规则。
+- **容灾对齐**：`AccountFailoverHost` 新增可选 `modelDisplayName` 端口，接入 `slotRankKey` / `fastSwitchCandidateReason` / `verifyFailoverSource` 三处清单比对；`verifyFailoverSource` 修掉 `proDowngraded` 抢先误判 —— 目录或 `/usage` 已确认支持、或模型本身不是高阶（`hydrogen` / `flash`）时不再记 `source-model-unavailable`（否则掉 Pro 的槽跑基础模型会被判「源槽模型不可用」并误报全池不支持）。
+
+### 22.4 双端表现（`AntigravityAccountMenu.tsx` / `MobileAntigravitySessionSwitch.tsx` + i18n）
+
+- 桌面子菜单从 `chatStore.antigravityModels` 取当前模型 `displayName`，手机从 `runtimeBySession[sessionId].models.labels` 取，一并传给 `antigravitySessionInspectOptions`。
+- 新增 `antigravitySessionSwitchModelUnsupported`（`当前账号不支持该模型` / `Account does not support this model`），与既有 `antigravitySessionSwitchProMissing` / `antigravitySessionSwitchChannelMissing` 并列。
+- 可见结果：仅含 Hydrogen 的账号在 Hydrogen 会话里正常可选并显示 Gemini `5h` / `7d` 额度；换成 `gemini-4-neon` / `claude-opus-5-5` 时它们重新禁选并报「需要 Pro 会员」；有 `thirdParty` 桶但清单不含该模型的 Trial Pro 号报「当前账号不支持该模型」。
+
+### 22.5 边界与非目标
+
+- 不改自动选号的能力面排序（§19 的 `rankKey` 与 Free 垫底闸门原样），只让 `modelDisplayName` 参与既有清单比对。
+- 不新增任何模型名白 / 黑名单，也不新增探测进程：`tier` / 目录 / `/usage` 清单全部搭既有班车；展示名只在已缓存目录里查。
+- 24h 参考读数、单账号平台只读入口、排序（恒按槽位升序）、「看/刷与切号解耦」等既有口径全部不变。
+
+### 22.6 验证
+
+- 定向 `npx vitest run` **18 文件 / 360 例全绿**（12 文件 297 例 + 6 文件 63 例）：`src/shared/antigravity.test.ts`、`src/main/providers/antigravity/{antigravityQuota,accountPool,accountCapabilityRank}.test.ts`、`src/main/engine/antigravity/{antigravityCatalog,antigravityRecovery}.test.ts`、`src/main/engine/SessionManager.antigravity.test.ts`、`src/main/race/RaceManager.antigravityFailover.test.ts`、`test/xagentAntigravityFailover.test.ts`、`src/renderer/src/components/{Composer.addMenuAccount.test.tsx,UsageQuota.antigravity.test.tsx,AntigravityAccountsCard.test.tsx}`、`mobile/src/pages/session/SessionComposerFooter.antigravitySwitch.test.tsx`、`mobile/src/components/{UsageStatsTab.antigravity.test.tsx,settings/AntigravityAccounts.test.tsx}`、`src/main/remote/rpcHandler.antigravitySwitch.test.ts`、`test/{i18nParity,i18nEnglishPurity}.test.ts`。
+- 新增锚点：`hydrogen` 判非 Pro 而 `neon` / `carbon` 判 Pro、仅含 Hydrogen 的槽在 Hydrogen 会话放行 / 在 Neon 与 Claude 会话按 `pro-missing`、有 3P 桶但缺该模型的槽报 `model-unsupported`、`Orchestrator (Carbon)` 经展示名匹配放行、快照透传四个新字段、掉 Pro 槽跑基础模型不再被判 `source-model-unavailable`、双端列表与后端预检同结论。
+- `npm run typecheck` 四段（node / web + 全链静态门禁 / mobile / tests）exit 0；改动文件 `oxlint` 0 warning / 0 error；`verify:artifacts` / `scope:check` 通过。同批 `test/conformance/capability.anchors.test.ts > omp.steer` 红项属并行会话在途（`omp` 适配器不在本对话改动面）。按契约 417 **未跑全量**。
+
+### 22.7 待用户实测
+
+1. **Hydrogen 会话**：`+` →「切换账号」里原先提示「当前模型需要 Pro 会员」的那几个账号不再被禁，正常显示 Gemini `5小时` / `7天` 额度，点选后可切入并继续对话。
+2. **高阶模型对照**：把模型换成 `gemini-4-neon` 或 `claude-opus-5-5` 再开同一列表 —— 只有 Hydrogen（无 3P 桶）的号报「需要 Pro 会员」，有 Claude 桶但清单不含该模型的号报「当前账号不支持该模型」。
+3. **自动切号**：掉 Pro 的槽跑 `hydrogen` 跑到额度耗尽触发自动切号时，不再误报「所有 Antigravity 账号均不支持该模型」。
+
+### 22.8 行为口诀
+
+**「先看这个号真实能跑什么（ACP 目录 + `/usage` 清单），再问要不要 Pro —— 氢和 flash 已全档位开放，别按名字猜；『要 Pro』和『这个号没这个模型』是两句话」**。

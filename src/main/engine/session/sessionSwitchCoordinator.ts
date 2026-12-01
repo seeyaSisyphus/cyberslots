@@ -135,6 +135,14 @@ export interface SwitchHost {
 }
 
 /** 分叉、切引擎预检与原生/文本历史交接、种子生成/升级与 cwd rehome 协调器。 */
+/** 判定序列化后的种子是否包含实质历史正文（排除仅有空 `<history>\n\n</history>` 信封的情况）。 */
+function hasHistorySeedBody(seed: string): boolean {
+  const open = seed.indexOf('<history>');
+  const close = open >= 0 ? seed.lastIndexOf('</history>') : -1;
+  if (open < 0 || close < open) return seed.trim().length > 0;
+  return seed.slice(open + '<history>'.length, close).trim().length > 0;
+}
+
 export class SessionSwitchCoordinator {
   constructor(private readonly host: SwitchHost) {}
 
@@ -709,6 +717,7 @@ export class SessionSwitchCoordinator {
       ? this.host.getMessages(sessionId)
       : (await resolveCompactedHistory(s.meta, this.host.getMessages(sessionId), (sid) => this.host.sessions.get(sid)?.meta)).messages;
     const scoped = opts?.replayOriginal ? dropTailUser(effective) : effective;
+    if (scoped.length === 0) return { wrote: false, budget };
     const seedHistory = (await prepareHandoverDocuments(scoped, new Set())).messages;
     const enrichedHistory = await enrichAntigravityUnfinishedSubagentProgress(
       seedHistory,
@@ -717,6 +726,7 @@ export class SessionSwitchCoordinator {
     );
     const stats = serializeHandoverHistory(enrichedHistory, budget);
     const seed = stats.text;
+    if (!hasHistorySeedBody(seed)) return { wrote: false, stats, budget };
     const existing = opts?.replayOriginal !== undefined ? undefined : s.meta.contextSeed;
     const raceHandover = !!s.meta.raceHandoverReceipt;
     if (existing && s.meta.contextSeedIsHandover) return { wrote: false, stats, budget };

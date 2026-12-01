@@ -18,6 +18,8 @@ import { FileTypeIcon } from './fileBrandLogos';
 import { SkillProposalCard } from './SkillProposalCard';
 import { Collapsible, Ic, ShellCard, ToolLine, type ToolCallMsg } from './activityLeaves';
 import { resolveEditCardBody, useMessageBody } from './useToolBody';
+import { useDeferredBodyAutoFetch } from './deferredBodyAutoFetch';
+import { useFoldDefaults } from './streamContext';
 
 /** 代码评审结论卡（桌面 ReviewCard 同构）：卡头条数/level/验证计数，逐条
  *  `file:line` + verdict/outcome + 摘要，点行展开失败场景。移动端无 hover，
@@ -311,7 +313,10 @@ export function ToolStandaloneView({
  *  - 失败显 Failed，整行卡头点击展开卡内 patch/diff/detail。 */
 export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开（内部 max-h-72 内滚不变）。
+  const fold = useFoldDefaults();
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? fold.cardOpen;
   const active = isToolCallActive(msg);
   const proposed = msg.status === 'proposed';
   const rawTarget = (msg.locations?.[0] ?? msg.diff?.path ?? msg.title.replace(EDIT_VERB_PREFIX_RE, '')).trim();
@@ -321,9 +326,15 @@ export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const fallbackSettled = msg.bgFallbackSettled === true;
   const hasDetail = bodyHasDetail || fallbackSettled;
   const counts = useMemo(() => (active ? null : editChangeCounts(msg)), [active, msg]);
+  // 详细过程档的「默认展开」遇到按需下发的大正文时必须自己取回来（否则弹出的是一块
+  // 空白的卡内区域，而点一下在当前语义里是「收起」）。经节流闸：进入可视区才排队 +
+  // 全局并发上限，长历史不打请求尖峰；取回开始即锁存。
+  const bodyDeferred = msg.detailDeferred === true || msg.patchDeferred === true || msg.diffDeferred === true;
+  const autoFetchRef = useDeferredBodyAutoFetch(open && bodyDeferred && !hasLoadedBody && !fallbackSettled, ensure);
 
   return (
     <div
+      ref={autoFetchRef}
       className={`overflow-hidden rounded-lg border transition ${
         active
           ? 'border-accent/25 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
@@ -337,11 +348,11 @@ export function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           if (!hasDetail) return;
           haptics.impact('light');
           if (open || hasLoadedBody || (fallbackSettled && !msg.detailDeferred && !msg.patchDeferred && !msg.diffDeferred)) {
-            setOpen(!open);
+            setUserOpen(!open);
             return;
           }
           void ensure().then((ok) => {
-            if (ok || fallbackSettled) setOpen(true);
+            if (ok || fallbackSettled) setUserOpen(true);
           });
         }}
         className={`flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[12px] leading-[16px] ${

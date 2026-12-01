@@ -10,9 +10,12 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { UnifiedMessage } from '@shared/types';
+import type { SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
+import { foldDefaults } from '@shared/transcriptFold';
 
 import MessageList from './MessageList';
+import { StreamFoldContext } from './stream/StreamFoldContext';
+import { SubagentTranscriptBody } from './SubagentTranscript';
 
 const mockChat = vi.hoisted(() => ({
   // 默认 idle：这些用例钉的是**完成态**摘要/折叠呈现，不能让「流尾驻留」把
@@ -21,6 +24,14 @@ const mockChat = vi.hoisted(() => ({
   sending: {},
   dispatching: {},
   settings: {},
+  // TurnStats（过程块展开后会真渲染）读取的目录快照：缺省给空表而不是 Proxy 的 {}。
+  codexCatalog: [] as unknown[],
+  ompCatalog: null,
+  dshCatalog: null,
+  opencodeCatalog: null,
+  kimiModels: [] as unknown[],
+  claudeModelLabels: null,
+  efforts: {} as Record<string, string | undefined>,
   undoing: {},
   ui: {} as Record<
     string,
@@ -1039,5 +1050,304 @@ describe('ActivityWindow 4 态头部与选项 A 计时收敛', () => {
     });
     expect(container.textContent).toContain('1 step · 5s');
     expect(container.textContent).not.toContain('10s');
+  });
+});
+
+/** 「详细过程（CLI 风格）」：只改各层默认值，用户点过即听用户的。 */
+describe('verbose transcript（CLI 风格）· 桌面默认展开', () => {
+  interface MutableChat {
+    sessions: Array<{ id: string; status: string; engine?: string }>;
+    settings: unknown;
+    foldProfileOverride: Record<string, string>;
+  }
+  const chat = mockChat as unknown as MutableChat;
+
+  /** 档位来源：desktop 设置（verboseTranscript）或 Ctrl+O 会话覆盖（foldProfileOverride）。 */
+  const setProfile = (on: boolean, override?: 'standard' | 'verbose'): void => {
+    chat.settings = on ? { verboseTranscript: { codex: true } } : {};
+    chat.sessions[0]!.engine = 'codex';
+    chat.foldProfileOverride = override ? { s1: override } : {};
+  };
+
+  const shellTool = (id: string, turnId: number, createdAt: number): UnifiedMessage =>
+    ({
+      kind: 'tool_call',
+      id,
+      turnId,
+      toolCallId: id,
+      title: 'npm test',
+      toolKind: 'execute',
+      toolName: 'Bash',
+      status: 'completed',
+      createdAt,
+      content: { command: 'npm test -- auth', text: '12 passed', exitCode: 0 },
+    }) as UnifiedMessage;
+
+  afterEach(() => {
+    chat.settings = {};
+    chat.foldProfileOverride = {};
+    delete chat.sessions[0]!.engine;
+  });
+
+  it('已收口回合：Worked for / 思考正文 / 工具摘要 / 命令卡默认展开；各行点一下仍可收起', async () => {
+    setProfile(true);
+    const msgs: UnifiedMessage[] = [
+      user('u1', 1),
+      thinking('th1', 1, false, 'THINK PREVIEW LINE\nTHINK BODY DETAIL', 1100),
+      shellTool('sh1', 1, 1200),
+      turnEnd('e1', 1, 3000),
+    ];
+    const { container } = await mount(<MessageList sessionId="s1" messages={msgs} />);
+
+    // 标准档要三条点击才能看到这三样；详细档一次性铺开（像 CLI）。
+    expect(container.textContent).toContain('Worked for');
+    expect(container.textContent).toContain('THINK BODY DETAIL');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(1);
+    // 详细档思考正文限高 20 行（桌面）：`1lh` 由正文元素自身解析，不写死 px。
+    const body = container.querySelector('[data-thinking-body] > div') as HTMLDivElement;
+    expect(body.style.maxHeight).toMatch(/^calc\(20\s*\*?\s*1?lh\)$/);
+    expect(container.textContent).toContain('Ran 1 command');
+    expect(container.textContent).toContain('npm test -- auth');
+    expect(container.textContent).toContain('12 passed');
+
+    // 用户手动收起思考：正文立即消失（默认值不再生效）。
+    clickButtonWithText(container, 'Thought for 1s');
+    // Collapsible 关闭后仍保留 DOM 约 240ms（过渡期），推进计时器等它卸载。
+    await act(async () => {
+      vi.advanceTimersByTime(400);
+    });
+    // 正文不再挂载（终态思考不显示单行预览，只能靠 data-thinking-body 与正文断言）。
+    expect(container.textContent).not.toContain('THINK BODY DETAIL');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
+    expect(container.textContent).toContain('12 passed');
+
+    // 用户手动收起命令卡：Command / Output 收起（同样等 Collapsible 过渡期结束）。
+    clickButtonWithText(container, 'npm test');
+    await act(async () => {
+      vi.advanceTimersByTime(400);
+    });
+    expect(container.textContent).not.toContain('12 passed');
+  });
+
+  it('长会话懒挂载：详细档默认展开的 Worked for 先放占位，接近可视区才挂明细；手动展开/标准档立即挂载', async () => {
+    const observers: Array<{ cb: IntersectionObserverCallback; el?: Element; off: boolean }> = [];
+    class FakeIO {
+      private rec: { cb: IntersectionObserverCallback; el?: Element; off: boolean };
+      constructor(cb: IntersectionObserverCallback) {
+        this.rec = { cb, off: false };
+        observers.push(this.rec);
+      }
+      observe(el: Element): void {
+        this.rec.el = el;
+      }
+      disconnect(): void {
+        this.rec.off = true;
+      }
+      unobserve(): void {}
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', FakeIO);
+    try {
+      setProfile(true);
+      const msgs: UnifiedMessage[] = [
+        user('u1', 1),
+        thinking('th1', 1, false, 'THINK PREVIEW LINE\nTHINK BODY DETAIL', 1100),
+        shellTool('sh1', 1, 1200),
+        turnEnd('e1', 1, 3000),
+      ];
+      const { container } = await mount(<MessageList sessionId="s1" messages={msgs} />);
+      // 远离可视区：只挂占位，明细（思考正文 / 命令卡）未挂载。
+      expect(container.textContent).toContain('Worked for');
+      expect(container.querySelector('[data-worked-placeholder]')).toBeTruthy();
+      expect(container.textContent).not.toContain('12 passed');
+      const live = observers.filter((o) => !o.off && o.el?.hasAttribute('data-worked-placeholder'));
+      expect(live).toHaveLength(1);
+
+      // 进入可视区 ± 边距：挂载真实明细，占位消失，观察器断开（锁存）。
+      await act(async () => {
+        live[0]!.cb([{ isIntersecting: true, target: live[0]!.el! } as IntersectionObserverEntry], {} as IntersectionObserver);
+      });
+      expect(container.querySelector('[data-worked-placeholder]')).toBeNull();
+      expect(container.textContent).toContain('THINK BODY DETAIL');
+      expect(container.textContent).toContain('12 passed');
+      expect(live[0]!.off).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('长会话懒挂载：用户手动收起再展开 → 立即挂载（不等可视区）；标准档点开同样立即挂载', async () => {
+    class SilentIO {
+      observe(): void {}
+      disconnect(): void {}
+      unobserve(): void {}
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+    vi.stubGlobal('IntersectionObserver', SilentIO);
+    try {
+      const msgs: UnifiedMessage[] = [user('u1', 1), shellTool('sh1', 1, 1200), turnEnd('e1', 1, 3000)];
+      setProfile(true);
+      const verbose = await mount(<MessageList sessionId="s1" messages={msgs} />);
+      expect(verbose.container.querySelector('[data-worked-placeholder]')).toBeTruthy();
+      clickButtonWithText(verbose.container, 'Worked for'); // 收起
+      await act(async () => {
+        vi.advanceTimersByTime(400);
+      });
+      clickButtonWithText(verbose.container, 'Worked for'); // 用户显式展开
+      expect(verbose.container.querySelector('[data-worked-placeholder]')).toBeNull();
+      expect(verbose.container.textContent).toContain('Ran 1 command');
+
+      setProfile(false);
+      const standard = await mount(<MessageList sessionId="s1" messages={msgs} />);
+      clickButtonWithText(standard.container, 'Worked for');
+      expect(standard.container.querySelector('[data-worked-placeholder]')).toBeNull();
+      expect(standard.container.textContent).toContain('Ran 1 command');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('活动窗详细档全量逐行（超过标准 3 行），不封顶也不挂顶部渐隐；标准档仍是 3 行定高', async () => {
+    mockChat.sessions[0]!.status = 'running';
+    try {
+      const msgs: UnifiedMessage[] = [
+        user('u1', 1),
+        ...Array.from({ length: 5 }, (_, i) => readTool(`t${i}`, 1, 'completed', 1000 + i)),
+      ];
+
+      setProfile(false);
+      const standard = await mount(<MessageList sessionId="s1" messages={msgs} />);
+      const stdViewport = standard.container.querySelector('div[class*="transition-[height]"]') as HTMLDivElement;
+      expect(stdViewport).toBeTruthy();
+      expect(stdViewport.style.height).toBe('60px');
+      expect(
+        stdViewport.style.maskImage ||
+          (stdViewport.style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage,
+      ).toBeTruthy();
+
+      setProfile(true);
+      const verbose = await mount(<MessageList sessionId="s1" messages={msgs} />);
+      const viewport = verbose.container.querySelector('div[class*="transition-[height]"]') as HTMLDivElement;
+      expect(viewport).toBeTruthy();
+      // 5 行全部挂载（标准档这里只有 3 行）。
+      expect(viewport.querySelectorAll('[data-msg-id]')).toHaveLength(5);
+      expect(viewport.style.height).toBe('');
+      expect(
+        viewport.style.maskImage ||
+          (viewport.style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage,
+      ).toBeFalsy();
+      // 顶栏四态 / 扫描线照旧（契约 560 的顶栏部分不变）。
+      expect(verbose.container.querySelector('[data-activity-mode]')).toBeTruthy();
+    } finally {
+      mockChat.sessions[0]!.status = 'idle';
+    }
+  });
+
+  it('完成封口时不渲染 DampedCollapse（不播 220ms 收拢动画），摘要按默认落定展开', async () => {
+    mockChat.sessions[0]!.status = 'running';
+    try {
+      const running: UnifiedMessage[] = [user('u1', 1), readTool('t1', 1, 'completed', 1000), readTool('t2', 1, 'in_progress', 1200)];
+      setProfile(true);
+      const { container, root } = await mount(<MessageList sessionId="s1" messages={running} />);
+      expect(container.querySelector('[data-activity-mode]')).toBeTruthy();
+
+      const settled: UnifiedMessage[] = [
+        user('u1', 1),
+        readTool('t1', 1, 'completed', 1000),
+        readTool('t2', 1, 'completed', 1200),
+        { kind: 'text', id: 'tx', turnId: 1, text: '结论', createdAt: 3000 } as UnifiedMessage,
+      ];
+      await act(async () => {
+        root.render(<MessageList sessionId="s1" messages={settled} />);
+      });
+      expect(container.textContent).toContain('Read 2 files');
+      expect(container.querySelector('[data-damped-collapse]')).toBeNull();
+    } finally {
+      mockChat.sessions[0]!.status = 'idle';
+    }
+  });
+
+  it('标准档完成封口仍播阻尼收拢（同用例的对照组，证明断言不是恒空）', async () => {
+    mockChat.sessions[0]!.status = 'running';
+    try {
+      const running: UnifiedMessage[] = [user('u1', 1), readTool('t1', 1, 'completed', 1000), readTool('t2', 1, 'in_progress', 1200)];
+      setProfile(false);
+      const { container, root } = await mount(<MessageList sessionId="s1" messages={running} />);
+      const settled: UnifiedMessage[] = [
+        user('u1', 1),
+        readTool('t1', 1, 'completed', 1000),
+        readTool('t2', 1, 'completed', 1200),
+        { kind: 'text', id: 'tx', turnId: 1, text: '结论', createdAt: 3000 } as UnifiedMessage,
+      ];
+      await act(async () => {
+        root.render(<MessageList sessionId="s1" messages={settled} />);
+      });
+      expect(container.querySelector('[data-damped-collapse]')).toBeTruthy();
+    } finally {
+      mockChat.sessions[0]!.status = 'idle';
+    }
+  });
+
+  it('Ctrl+O 档位切换：没点过的节点跟随新默认值，用户点过的节点不被覆盖', async () => {
+    mockChat.sessions[0]!.status = 'running';
+    try {
+      // running 回合不折进 Worked for：组内思考的组件实例在档位切换间保持挂载，
+      // 「用户覆盖 vs 默认值」的差异才可观测。
+      const msgs: UnifiedMessage[] = [
+        user('u1', 1),
+        thinking('th1', 1, false, 'FIRST PREVIEW\nFIRST BODY DETAIL', 1100),
+        thinking('th2', 1, false, 'SECOND PREVIEW\nSECOND BODY DETAIL', 1200),
+        readTool('t1', 1, 'in_progress', 1300),
+      ];
+      setProfile(true);
+      const { container, root } = await mount(<MessageList sessionId="s1" messages={msgs} />);
+      expect(container.textContent).toContain('FIRST BODY DETAIL');
+      expect(container.textContent).toContain('SECOND BODY DETAIL');
+
+      // 用户手动收起第一条思考。
+      clickButtonWithText(container, 'Thought for 1s');
+      await act(async () => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(container.textContent).not.toContain('FIRST BODY DETAIL');
+      expect(container.textContent).toContain('SECOND BODY DETAIL');
+
+      // Ctrl+O → 标准：两条都按标准档折叠。
+      chat.foldProfileOverride = { s1: 'standard' };
+      await act(async () => {
+        root.render(<MessageList sessionId="s1" messages={[...msgs]} />);
+      });
+      expect(container.textContent).not.toContain('FIRST BODY DETAIL');
+      expect(container.textContent).not.toContain('SECOND BODY DETAIL');
+
+      // Ctrl+O → 详细：用户点过的那条仍收起，没点过的跟随新默认重新展开。
+      chat.foldProfileOverride = {};
+      await act(async () => {
+        root.render(<MessageList sessionId="s1" messages={[...msgs]} />);
+      });
+      expect(container.textContent).not.toContain('FIRST BODY DETAIL');
+      expect(container.textContent).toContain('SECOND BODY DETAIL');
+    } finally {
+      mockChat.sessions[0]!.status = 'idle';
+    }
+  });
+
+  it('子代理转录固定标准档：外层是详细档 Provider 时，转录内思考仍默认折叠（契约 670）', async () => {
+    const entries: SubagentTranscriptEntry[] = [
+      { seq: 1, ts: 1000, kind: 'think', text: 'SUB THINK PREVIEW\nSUB THINK BODY DETAIL' },
+      { seq: 2, ts: 1100, kind: 'text', text: 'sub answer' },
+    ];
+    const { container } = await mount(
+      <StreamFoldContext.Provider value={foldDefaults('verbose', 'desktop')}>
+        <SubagentTranscriptBody entries={entries} closed={false} />
+      </StreamFoldContext.Provider>,
+    );
+    expect(container.textContent).toContain('sub answer');
+    expect(container.querySelectorAll('[data-thinking-body]')).toHaveLength(0);
+    expect(container.textContent).not.toContain('SUB THINK BODY DETAIL');
   });
 });

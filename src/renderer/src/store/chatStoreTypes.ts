@@ -11,6 +11,7 @@ import type {
 } from '@shared/ipc';
 import type { SettingsWritePatch } from '@shared/remote';
 import type { XAgentDispatchSpec } from '@shared/xagentDispatch';
+import type { FoldProfile } from '@shared/transcriptFold';
 import type {
   AppSettings,
   BrowserPanelState,
@@ -297,7 +298,8 @@ export interface ChatState {
   setWsCollapsed: (collapsed: boolean) => void;
   setProjCollapsed: (collapsed: boolean) => void;
   /** 网页调试模式：收窄对话区、扩大右侧 dock（收起侧栏 + 面板宽度拉满，纯内存）。
-   *  面板宽度的记忆/恢复在 RightDock 侧（宽度状态局部于组件 + localStorage）。 */
+   *  普通模式面板宽度按会话在 rightDockLayoutStore（localStorage）隔离持久化，
+   *  退出放大模式自动回落当前会话的持久化宽度或全局 settings.panelDefaultWidth。 */
   dockFocus: boolean;
   /** 进入网页调试模式前的侧栏折叠态（退出时按此恢复；null = 不在该模式）。 */
   dockFocusSidebar: boolean | null;
@@ -363,6 +365,10 @@ export interface ChatState {
   /** 全局搜索命中后的高亮标记：sessionId + messageId + 搜索关键词。
    *  ChatView 据此滚动到目标消息并高亮匹配文本；消费后清空。 */
   searchHighlight: { sessionId: string; messageId?: string; query: string; nonce: number } | null;
+  /** 会话 → 「详细过程（CLI 风格）」临时档位覆盖（Ctrl/Cmd+O 切换）。
+   *  **纯内存**，不落盘（重启回到跟随设置）；键的存在即「本会话被临时改过」。
+   *  值等于设置里的档位时该键会被删除（回到跟随设置），见 `toggleFoldProfile`。 */
+  foldProfileOverride: Record<string, FoldProfile | undefined>;
   /** 侧栏搜索面板开关（Ctrl+F 快捷键驱动）。
    *
    *  【单一写入者契约】任何 UI 入口都不得直接 setState({ sidebarSearchOpen }) ——
@@ -547,6 +553,10 @@ export interface ChatState {
   /** 会话级思考深度：更新内存并持久化到 sessions.json（null = 清除，
    *  回落到引擎默认解析链）。新建默认/用户 picker/快捷键循环均走这里。 */
   setSessionEffort(sessionId: string, effort: string | null): void;
+  /** Ctrl/Cmd+O：切换当前会话的「标准 / 详细过程（仅本会话，临时）」。
+   *  先解析当前生效档位再写反档；若写回后与设置档位一致则删除覆盖键。
+   *  返回切换后的档位（调用方用于 toast）。 */
+  toggleFoldProfile(sessionId: string): FoldProfile;
   hydrateSession(id: string, opts?: { force?: boolean }): void;
   /** 组件持有历史引用期间置 pin（MissionControl 卡片等只读面板），
    *  LRU 淘汰不得把这些会话卸下 —— 否则已挂载卡片看到 hydrated 回退 false

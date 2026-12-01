@@ -1389,3 +1389,153 @@ describe('S31-S32：日志语义与远程/队列同路径；I12 事实不落盘'
     expect(JSON.stringify(sent), '广播（含 ops）不得携带事实块').not.toContain(FACTS_HEADER);
   });
 });
+
+// ------------------------------------------------------------------ S33-S36 原生斜杠后置 seed 交接
+
+describe('S33-S36：切号/转 worktree 后首条原生斜杠任务命令（如 Antigravity /swarm）携带 contextSeed', () => {
+  it('S33 antigravity 多根 + pending contextSeed + /swarm 实施：行首保持 /、后置附带 seed、成功后消费 seed 与回执', async () => {
+    const sm = makeSM();
+    const a = mkDir('s33-a');
+    const b = mkDir('s33-b');
+    const { adapter, calls } = fakeAdapter();
+    const seed = '以下是本会话此前的对话与执行历史：\n<history>PLAN_ARTIFACT_MARKER</history>';
+    const live = injectSession(
+      sm,
+      metaOf('s33', {
+        engine: 'antigravity',
+        cwd: a,
+        workspaceRoots: [a, b],
+        contextSeed: seed,
+        branchSeedTokens: 256,
+      }),
+      adapter,
+    );
+    sessionManagerSeam(sm).handoverReceipts.set('s33', {
+      mode: 'full',
+      turns: 2,
+      droppedTurns: 0,
+      truncated: false,
+      seedChars: seed.length,
+      native: false,
+    });
+    sessionManagerSeam(sm).onEngineEvent('s33', {
+      type: 'commands.update',
+      commands: [
+        { name: 'swarm', description: 'Run a swarm' },
+        { name: 'compact', description: 'Compact conversation' },
+      ],
+    });
+
+    await expect(sm.prompt('s33', '/swarm 实施', undefined, undefined, 'u-s33')).resolves.toEqual({ delivered: true });
+
+    expect(calls.prompt).toEqual([`/swarm 实施\n\n${seed}`]);
+    expect(calls.prompt[0]!.startsWith('/swarm 实施'), '行首必须保留 /swarm，不得加事实块或「用户消息：」前缀').toBe(true);
+    expect(calls.prompt[0]).not.toContain(FACTS_HEADER);
+    expect(live.meta.contextSeed, 'seed 已随 /swarm 同轮投递并消费').toBeUndefined();
+    expect(sm.handoverReceipt('s33'), 'seed 消费后交接回执应清').toBeUndefined();
+
+    // 用户消息落库仍为原文，不得混入 contextSeed。
+    const savedUser = sm.getMessages('s33').find((m) => m.kind === 'user') as Extract<UnifiedMessage, { kind: 'user' }>;
+    expect(savedUser.text).toBe('/swarm 实施');
+
+    // 日志可观测：chars 含完整 seed（不再是 9 字符裸命令）。
+    const dispatched = logState.info.filter((e) => e.msg === 'prompt dispatched' && e.data?.sessionId === 's33');
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]!.data!.chars).toBe(`/swarm 实施\n\n${seed}`.length);
+  });
+
+  it('S34 antigravity pending contextSeed + /swarm 实施回合报错（turn.ended error）：seed 必须保留供重试', async () => {
+    const sm = makeSM();
+    const a = mkDir('s34-a');
+    const calls: string[] = [];
+    const adapter = makeFakeEngineAdapter({
+      prompt: async (text: string) => {
+        calls.push(text);
+        sessionManagerSeam(sm).onEngineEvent('s34', {
+          type: 'turn.ended',
+          turnId: 1,
+          stopReason: 'error',
+        });
+      },
+      start: async () => ({ engineSessionId: 'engine-s34' }),
+      snapshotInFlightUsage: () => null,
+    });
+    const seed = 'SEED-preserve-on-error';
+    const live = injectSession(
+      sm,
+      metaOf('s34', { engine: 'antigravity', cwd: a, workspaceRoots: [a], contextSeed: seed }),
+      adapter,
+    );
+    sessionManagerSeam(sm).onEngineEvent('s34', {
+      type: 'commands.update',
+      commands: [{ name: 'swarm', description: 'Run a swarm' }],
+    });
+
+    await expect(sm.prompt('s34', '/swarm 实施')).resolves.toEqual({ delivered: true });
+
+    expect(calls).toEqual([`/swarm 实施\n\n${seed}`]);
+    expect(live.meta.contextSeed, '回合以 error 结束时 contextSeed 必须保留').toBe(seed);
+  });
+
+  it('S35 antigravity pending contextSeed + /compact：控制命令原文透传，seed / 回执 / branchSeedTokens 全保留', async () => {
+    const sm = makeSM();
+    const a = mkDir('s35-a');
+    const { adapter, calls } = fakeAdapter();
+    const seed = 'SEED-keep-on-compact';
+    const live = injectSession(
+      sm,
+      metaOf('s35', { engine: 'antigravity', cwd: a, workspaceRoots: [a], contextSeed: seed, branchSeedTokens: 321 }),
+      adapter,
+    );
+    sessionManagerSeam(sm).handoverReceipts.set('s35', {
+      mode: 'full',
+      turns: 1,
+      droppedTurns: 0,
+      truncated: false,
+      seedChars: seed.length,
+      native: false,
+    });
+    sessionManagerSeam(sm).onEngineEvent('s35', {
+      type: 'commands.update',
+      commands: [{ name: 'compact', description: 'Compact conversation' }],
+    });
+
+    await expect(sm.prompt('s35', '/compact')).resolves.toEqual({ delivered: true });
+
+    expect(calls.prompt).toEqual(['/compact']);
+    expect(live.meta.contextSeed).toBe(seed);
+    expect(sm.handoverReceipt('s35')).toBeDefined();
+    sessionManagerSeam(sm).onEngineEvent('s35', { type: 'usage.update', used: 500, size: 200_000 });
+    expect(live.meta.branchSeedTokens).toBe(321);
+  });
+
+  it('S36 pi pending contextSeed + 推送 /skill:probe-skill（无参）附带空格后置 seed；非 /skill: 扩展命令保留 seed', async () => {
+    const sm = makeSM();
+    const a = mkDir('s36-a');
+    writeProbeSkill(a);
+    const { adapter, calls } = fakeAdapter();
+    const seed = 'SEED-pi-skill';
+    const live = injectSession(
+      sm,
+      metaOf('s36', { engine: 'pi', cwd: a, workspaceRoots: [a], contextSeed: seed }),
+      adapter,
+    );
+    sessionManagerSeam(sm).onEngineEvent('s36', {
+      type: 'commands.update',
+      commands: [
+        { name: `skill:${PROBE_SKILL_NAME}`, description: 'Probe skill' },
+        { name: 'my-ext', description: 'Extension command' },
+      ],
+    });
+
+    // 先发非 /skill: 扩展命令 → 不消费 seed。
+    await expect(sm.prompt('s36', '/my-ext hi')).resolves.toEqual({ delivered: true });
+    expect(calls.prompt).toEqual(['/my-ext hi']);
+    expect(live.meta.contextSeed).toBe(seed);
+
+    // 再发无参 /skill:probe-skill → 命令名后补 ASCII 空格并后置附带 seed，本轮消费。
+    await expect(sm.prompt('s36', `/skill:${PROBE_SKILL_NAME}`)).resolves.toEqual({ delivered: true });
+    expect(calls.prompt).toEqual(['/my-ext hi', `/skill:${PROBE_SKILL_NAME} \n\n${seed}`]);
+    expect(live.meta.contextSeed).toBeUndefined();
+  });
+});

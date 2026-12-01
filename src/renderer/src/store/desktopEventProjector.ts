@@ -41,6 +41,7 @@ import {
   triggerFoldResyncIfNeeded,
 } from './pendingMessages';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
+import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
 import { useWebAcceptStore } from './webAcceptStore';
 import type { ChatGetFn, ChatSetFn, SessionUiState } from './chatStoreTypes';
 
@@ -522,7 +523,13 @@ function flushGapRecovery(cursorKey: string): void {
           return;
         }
         if (!get().sessions.some((m) => m.id === sessionId)) return;
-        set((s) => ({ sessions: mergeSessionListTitles(s.sessions, list) }));
+        let reconciledIds: string[] | null = null;
+        set((s) => {
+          const next = mergeSessionListTitles(s.sessions, list);
+          reconciledIds = next.map((m) => m.id);
+          return { sessions: next };
+        });
+        if (reconciledIds) reconcileRightDockSessionWidths(reconciledIds);
         const fresh = list.find((m) => m.id === sessionId);
         if (fresh) {
           host.mutateUi(set, sessionId, (ui) => ({

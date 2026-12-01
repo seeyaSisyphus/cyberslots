@@ -41,6 +41,8 @@ export type SubagentModelCatalogKind = 'claude' | 'opencode' | 'codex' | 'omp';
 
 export type SubagentModelSyntaxKind = 'kimi-alias' | 'claude-slot-or-slug' | 'default';
 
+export type NativeSlashTrailingSeedMode = 'non-control' | 'skill-prefix';
+
 export interface SlashEnginePolicy {
   readonly hideAllScanned?: boolean;
   readonly hideUnnamedSkills?: boolean;
@@ -51,6 +53,12 @@ export interface SlashEnginePolicy {
   readonly topLevelFlatMdSkills?: boolean;
   readonly allowedHiddenSkillDir?: string;
   readonly commandSeparator: ':' | '/';
+  /** 原生斜杠透传（`nativeSlash && !route`）遇待投递 `contextSeed` 时是否允许将 seed
+   *  追加到斜杠命令之后（保持 `/` 在行首，避免切号/转 worktree/跨引擎后首条任务指令失忆）：
+   *  - `'non-control'`：除会话控制/维护命令（`/compact`、`/clear` 等）外均追加 `\n\n${seed}`；
+   *  - `'skill-prefix'`：仅 `/skill:<name>` 后置追加并在缺空格时补 ASCII 空格；
+   *  - 缺省：保留 seed 到下一条非斜杠消息。 */
+  readonly nativeSlashTrailingSeed?: NativeSlashTrailingSeedMode;
 }
 
 export type EngineModelCatalogSource =

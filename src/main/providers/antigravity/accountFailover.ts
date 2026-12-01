@@ -1,5 +1,6 @@
 import {
   antigravityModelKey,
+  antigravityModelRequiresPro,
   antigravityQuotaHasProChannels,
   antigravityQuotaLacksChannel,
   type AntigravityAccountQuotaView,
@@ -78,6 +79,7 @@ export interface AccountFailoverHost {
   isSlotProDowngraded(slot: AntigravityAccountSlotId): boolean;
   usageGroupModelCounts(slot: AntigravityAccountSlotId): Partial<Record<KnownQuotaChannel, number>> | undefined;
   usageGroupModels(slot: AntigravityAccountSlotId): Partial<Record<KnownQuotaChannel, readonly string[]>> | undefined;
+  modelDisplayName?(modelId: string): string | undefined;
   isChannelSuspected(slot: AntigravityAccountSlotId, channel: KnownQuotaChannel): boolean;
   noteQuotaSuspect(slot: AntigravityAccountSlotId, modelId: string): void;
   preferredSlotFor(channel: KnownQuotaChannel): AntigravityAccountSlotId | undefined;
@@ -115,7 +117,7 @@ function slotRankKey(
     modelConfirmed =
       antigravityCatalogSupportsModel(key, modelId) === 'yes' ||
       (modelKey !== '' && host.hasRecentHealthyModel(slot, channel, modelKey)) ||
-      antigravityUsageModelsInclude(host.usageGroupModels(slot), channel, modelId);
+      antigravityUsageModelsInclude(host.usageGroupModels(slot), channel, modelId, host.modelDisplayName?.(modelId));
   }
   return computeAntigravitySlotRankKey({
     channel,
@@ -340,10 +342,20 @@ async function verifyFailoverSource(
     antigravityCatalogKeyForSlot(host.cliPath(), current),
     modelId,
   );
+  const sourceUsageModels = host.usageGroupModels(current);
+  const sourceHasUsageList = channel !== 'unknown' && Boolean(sourceUsageModels?.[channel]?.length);
+  const sourceConfirmed =
+    sourceCatalogSupport === 'yes' ||
+    (sourceHasUsageList &&
+      antigravityUsageModelsInclude(sourceUsageModels, channel, modelId, host.modelDisplayName?.(modelId)));
+  const downgradedLostModel =
+    host.isSlotProDowngraded(current) &&
+    !sourceConfirmed &&
+    (sourceHasUsageList || antigravityModelRequiresPro(modelId));
   if (
     sourceCatalogSupport === 'no' ||
     host.isModelKnownUnavailable(current, modelId) ||
-    (host.isSlotProDowngraded(current) && sourceCatalogSupport !== 'yes')
+    downgradedLostModel
   ) {
     log.info('engine.antigravity', 'failover source lost model access; treating as model-unavailable', {
       slot: current,
@@ -410,7 +422,7 @@ function fastSwitchCandidateReason(
     catalogSupport === 'yes' ||
     (modelKey !== '' && host.hasRecentHealthyModel(slot, channel, modelKey)) ||
     (hasUsageModelList
-      ? antigravityUsageModelsInclude(usageModels, channel, modelId)
+      ? antigravityUsageModelsInclude(usageModels, channel, modelId, host.modelDisplayName?.(modelId))
       : !provenFree && antigravityQuotaHasProChannels(knownQuota));
   if (!modelHealthy) return undefined;
   if (knownQuota) {

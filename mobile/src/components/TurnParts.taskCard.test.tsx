@@ -1104,18 +1104,17 @@ describe('子代理任务卡 · 动效承载与极简状态机（契约 29）', 
     }
   });
 
-  it('★ 完成态：星轨静默收敛、圆片转浅绿底绿图标（bg-ok/10 text-ok）且右上角显绿色对号「已完成 / Done」', async () => {
+  it('★ 完成态：星轨静默收敛、圆片转淡鼠尾草绿（subagent-done-avatar）且右上角显淡绿对号「已完成 / Done」', async () => {
     useI18nStore.setState({ locale: 'en' });
     const el = await render({ ...BASE, status: 'completed' });
     expect(el.querySelector('.engine-orbit-ring'), '完成态不得残留星轨').toBeNull();
     const circle = iconCircle(el);
     expect(circle, '圆片必须在（几何不塌）').toBeTruthy();
-    expect(circle!.className, '完成态 = 浅绿底').toContain('bg-ok/10');
-    expect(circle!.className, '完成态 = 绿图标').toContain('text-ok');
+    expect(circle!.className, '完成态 = 淡绿圆片').toContain('subagent-done-avatar');
     expect(circle!.className, '完成态不得标红').not.toContain('bg-err/10');
     const badge = el.querySelector('[data-badge="subagent-terminal"]');
     expect(badge?.getAttribute('data-badge-kind')).toBe('done');
-    expect(badge?.className).toContain('text-ok');
+    expect(badge?.className).toContain('subagent-done-text');
     expect(badge?.querySelector('.lucide-circle-check')).toBeTruthy();
     expect(badge?.textContent).toContain('Done');
 
@@ -1132,7 +1131,7 @@ describe('子代理任务卡 · 动效承载与极简状态机（契约 29）', 
   it('★ 诚实性边界：bgFallbackSettled / detached / receipt / proposed 绝不亮绿标', async () => {
     const fallback = await render({ ...BASE, status: 'completed', task: { bgFallbackSettled: true } });
     expect(iconCircle(fallback)!.className).toContain('bg-bg-hover');
-    expect(iconCircle(fallback)!.className).not.toContain('bg-ok/10');
+    expect(iconCircle(fallback)!.className).not.toContain('subagent-done-avatar');
     expect(fallback.querySelector('[data-badge="subagent-terminal"]')?.getAttribute('data-badge-kind')).toBe('unknown');
     expect(fallback.textContent).not.toContain('Done');
 
@@ -1147,7 +1146,7 @@ describe('子代理任务卡 · 动效承载与极简状态机（契约 29）', 
       root = createRoot(host);
       const edge = await render({ ...BASE, status, task: taskExtra });
       expect(iconCircle(edge)!.className).toContain('bg-bg-hover');
-      expect(iconCircle(edge)!.className).not.toContain('bg-ok/10');
+      expect(iconCircle(edge)!.className).not.toContain('subagent-done-avatar');
       expect(edge.querySelector('[data-badge="subagent-terminal"]')).toBeNull();
       expect(edge.textContent).not.toContain('Done');
     }

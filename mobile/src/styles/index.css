@@ -20,6 +20,7 @@
   --accent: #b48324;
   --accent-soft: #fdf8ee;
   --ok: #16a34a;
+  --subagent-done: #629c7a;
   --warn: #d97706;
   --err: #dc2626;
   --info: #2563eb;
@@ -46,6 +47,7 @@
   --accent: #d4a853;
   --accent-soft: #352e20;
   --ok: #66a06b;
+  --subagent-done: #638a66;
   --warn: #cea54b;
   --err: #d14d41;
   --info: #5a9bdd;
@@ -2068,6 +2070,16 @@ html[data-kb-takeover='1'] .keyboard-inset-out {
   flex: 0 0 auto;
   min-height: 52px;
   max-height: 82px;
+}
+
+/* 已完成 subagent 柔绿视觉：低饱和鼠尾草绿 + 8% 微淡圆片底色，克制优雅不抢眼 */
+.subagent-done-avatar {
+  background-color: color-mix(in srgb, var(--subagent-done) 8%, transparent);
+  color: var(--subagent-done);
+}
+
+.subagent-done-text {
+  color: var(--subagent-done);
 }
 
 /* ============ 契约 270：.truncate 轴向解耦（单一真源，勿下沉进 @layer） ============

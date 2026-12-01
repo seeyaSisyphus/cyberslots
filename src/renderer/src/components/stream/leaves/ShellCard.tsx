@@ -21,11 +21,15 @@ import { AgentOrbitRing } from '../../AgentOrbitRing';
 import { Tip } from '../../Tip';
 import { BrandSpinner } from '../../brand';
 import { Collapsible } from './Collapsible';
+import { useFoldDefaults } from '../StreamFoldContext';
 
 export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
   const t = useT();
   const { isCopied, copy } = useCopyFeedback();
-  const [open, setOpen] = useState(false);
+  const fold = useFoldDefaults();
+  // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开。用户点过即听用户。
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? fold.cardOpen;
   const fallbackSettled = msg.content?.bgFallbackSettled === true;
   const statusActive = msg.status === 'in_progress' || msg.status === 'pending';
   const active = isToolCallActive(msg);
@@ -96,7 +100,7 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
     >
       {bgState.isBgCard ? (
         <button
-          onClick={() => expandable && setOpen(!open)}
+          onClick={() => expandable && setUserOpen(!open)}
           className={`flex w-full items-center gap-2.5 px-3 py-2 text-left ${
             expandable ? 'hover:bg-bg-hover' : 'cursor-default'
           }`}
@@ -156,7 +160,7 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
         </button>
       ) : (
         <button
-          onClick={() => expandable && setOpen(!open)}
+          onClick={() => expandable && setUserOpen(!open)}
           className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${
             expandable ? 'hover:bg-bg-hover' : 'cursor-default'
           }`}

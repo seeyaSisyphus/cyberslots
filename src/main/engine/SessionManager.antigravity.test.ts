@@ -586,7 +586,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     const otherId = 'agy-other-session';
     const sessionMeta: SessionMeta = {
       ...fakeMeta(id),
-      modelId: 'gemini-4-hydrogen',
+      modelId: 'gemini-4-neon',
       antigravityAccountSlot: 1,
       engineSessionId: 'conv-old-1',
       engineSessionCwd: '/repo/a',
@@ -640,7 +640,7 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
     await expect(manager.switchAntigravityAccount(id, 3)).rejects.toThrow(/仅 Antigravity|only supported/);
     sessionMeta.engine = 'antigravity';
 
-    // 3. 受限账号 / 缺 Pro 账号拒绝（当前模型 gemini-4-hydrogen）
+    // 3. 受限账号 / 缺 Pro 账号拒绝（当前高阶模型 gemini-4-neon）；切回基础模型 gemini-4-hydrogen 时允许切往纯 Gemini 槽 4
     pool.markRestricted(2);
     await expect(manager.switchAntigravityAccount(id, 2)).rejects.toThrow(/不可用|unavailable/);
     antigravityPoolViews(pool).set(4, {
@@ -650,6 +650,10 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       quota: { queriedAt: Date.now(), windows: [{ channel: 'gemini', window: '5h', remainingFraction: 1 }] },
     });
     await expect(manager.switchAntigravityAccount(id, 4)).rejects.toThrow(/Pro/);
+    sessionMeta.modelId = 'gemini-4-hydrogen';
+    const switchedToNon3p = await manager.switchAntigravityAccount(id, 4);
+    expect(switchedToNon3p.antigravityAccountSlot).toBe(4);
+    sessionMeta.modelId = 'gemini-4-neon';
 
     writeFileSync(
       join(state.dir, 'antigravity', 'accounts', 'slot-3', 'home', '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),

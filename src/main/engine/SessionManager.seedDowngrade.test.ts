@@ -132,6 +132,41 @@ describe('S4 补种换 keep-prose 档 + 披露真账', () => {
     expect((await it.seedHistoryFor('s1')).wrote).toBe(true);
     expect((await it.seedHistoryFor('s1')).wrote).toBe(false);
   });
+
+  it('★ 空会话切号 / 首轮失败 replayOriginal 剥除尾条 user 后无历史：不写空 <history> 信封', async () => {
+    const sm = makeSM();
+    const it = inject(sm, metaOf('empty', { engine: 'antigravity', contextWindow: 1_000_000 }), []);
+    const rEmpty = await it.seedHistoryFor('empty', { replayOriginal: false });
+    expect(rEmpty.wrote).toBe(false);
+    expect(it.sessions.get('empty')!.meta.contextSeed).toBeUndefined();
+
+    // 首轮仅有一条 user + thinking + turn_end 且 replayOriginal=true → dropTailUser 后为空，不得写空信封。
+    const firstTurnOnly: UnifiedMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '首条提问', createdAt: 1 },
+      { kind: 'thinking', id: 'th1', turnId: 1, text: '思考中', streaming: false, createdAt: 2 },
+      { kind: 'turn_end', id: 'te1', turnId: 1, stopReason: 'error', createdAt: 3 },
+    ];
+    inject(sm, metaOf('turn1-fail', { engine: 'antigravity', contextWindow: 1_000_000 }), firstTurnOnly);
+    const rTurn1 = await it.seedHistoryFor('turn1-fail', { replayOriginal: true });
+    expect(rTurn1.wrote).toBe(false);
+    expect(it.sessions.get('turn1-fail')!.meta.contextSeed).toBeUndefined();
+
+    // 仅含 thinking / turn_end（无任何可渲染正文）→ 同样不得写空 <history> 信封。
+    const nonRenderable: UnifiedMessage[] = [
+      { kind: 'thinking', id: 'th2', turnId: 1, text: '内部思考', streaming: false, createdAt: 1 },
+      { kind: 'turn_end', id: 'te2', turnId: 1, stopReason: 'end_turn', createdAt: 2 },
+    ];
+    inject(sm, metaOf('non-renderable', { engine: 'antigravity', contextWindow: 1_000_000 }), nonRenderable);
+    const rNonRenderable = await it.seedHistoryFor('non-renderable');
+    expect(rNonRenderable.wrote).toBe(false);
+    expect(it.sessions.get('non-renderable')!.meta.contextSeed).toBeUndefined();
+
+    // 空历史但已有未消费 contextSeed → 原样保留，不得在前面拼空信封。
+    inject(sm, metaOf('has-seed', { engine: 'antigravity', contextWindow: 1_000_000, contextSeed: 'EXISTING_SEED' }), []);
+    const rKeep = await it.seedHistoryFor('has-seed');
+    expect(rKeep.wrote).toBe(false);
+    expect(it.sessions.get('has-seed')!.meta.contextSeed).toBe('EXISTING_SEED');
+  });
 });
 
 describe('S6 种子存活：失败回合不销毁种子', () => {

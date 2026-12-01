@@ -28,6 +28,7 @@ import {
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { clearOverflowDismissIfResolved, syncUsageContextWindow } from './modelContextWindow';
 import { confirmPendingMessages } from './pendingMessages';
+import { copyRightDockSessionWidth } from './rightDockLayoutStore';
 import { showToast } from './toastStore';
 import { useTrustStore } from './trustStore';
 
@@ -197,6 +198,7 @@ export function createChatSessionActions(set: ChatSetFn, get: ChatGetFn): ChatSe
             efforts: nextEfforts,
           };
         });
+        if (!inPlace) copyRightDockSessionWidth(id, meta.id);
         get().selectSession(meta.id);
         if (!inPlace) void get().loadCron();
       } catch (err) {

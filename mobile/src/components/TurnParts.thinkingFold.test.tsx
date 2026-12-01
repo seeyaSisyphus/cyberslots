@@ -11,10 +11,12 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { ToolGroupItemOf } from '@shared/turnFold';
+import { foldDefaults } from '@shared/transcriptFold';
 import type { RemoteMessage } from '../rpc/protocol';
 
 type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 import { ActivityGroup } from './ActivityGroup';
+import { StreamFoldContext } from './streamContext';
 
 const roots: Root[] = [];
 
@@ -522,5 +524,98 @@ describe('mobile ActivityGroup 4 态头部与选项 A 计时收敛', () => {
     });
     expect(container.textContent).toContain('1 step · 5s');
     expect(container.textContent).not.toContain('10s');
+  });
+});
+
+/** 「详细过程（CLI 风格）」· 手机端：同一份 FoldDefaults 经 Provider 注入。 */
+describe('verbose transcript（CLI 风格）· 手机端默认展开', () => {
+  const verbose = foldDefaults('verbose', 'mobile');
+  const withVerbose = (ui: JSX.Element): JSX.Element => (
+    <StreamFoldContext.Provider value={verbose}>{ui}</StreamFoldContext.Provider>
+  );
+
+  const shellTool = (id: string, createdAt: number): ReadTool =>
+    ({
+      kind: 'tool_call',
+      id,
+      turnId: 1,
+      toolCallId: id,
+      title: 'npm test',
+      toolKind: 'execute',
+      toolName: 'bash',
+      status: 'completed',
+      createdAt,
+      command: 'npm test -- auth',
+      detail: '12 passed',
+      exitCode: 0,
+    }) as ReadTool;
+
+  it('思考正文 / 组摘要 / 命令卡默认展开；点一下各自仍可收起', async () => {
+    const entries = [
+      thinking('th1', false, 'THINK PREVIEW\nTHINK BODY DETAIL', 1000),
+      shellTool('sh1', 1200),
+    ];
+    const { container } = await mount(withVerbose(<ActivityGroup group={group(entries)} />));
+
+    expect(container.textContent).toContain('THINK BODY DETAIL');
+    expect(container.textContent).toContain('Ran 1 command');
+    expect(container.textContent).toContain('npm test -- auth');
+    expect(container.textContent).toContain('12 passed');
+    // 详细档思考正文限高 10 行（手机），流式/终态同一口径。
+    const body = container.querySelector('[data-thinking-body] > div') as HTMLDivElement | null;
+    expect(body?.style.maxHeight).toMatch(/^calc\(10\s*\*?\s*1?lh\)$/);
+
+    clickButtonWithText(container, 'Thought for 1s');
+    await act(async () => {
+      vi.advanceTimersByTime(400);
+    });
+    expect(container.textContent).not.toContain('THINK BODY DETAIL');
+
+    clickButtonWithText(container, 'npm test');
+    await act(async () => {
+      vi.advanceTimersByTime(400);
+    });
+    expect(container.textContent).not.toContain('12 passed');
+  });
+
+  it('活动窗详细档全量逐行（超过标准 3 行），不封顶也不挂顶部渐隐', async () => {
+    const entries = Array.from({ length: 5 }, (_, i) => readTool(`t${i}`, 'completed', 1000 + i));
+
+    const standard = await mount(<ActivityGroup group={group(entries)} holdOpen />);
+    const stdViewport = standard.container.querySelector('div[class*="transition-[height]"]') as HTMLDivElement;
+    expect(stdViewport.style.height).toBe('60px');
+    expect(
+      stdViewport.style.maskImage ||
+        (stdViewport.style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage,
+    ).toBeTruthy();
+
+    const { container } = await mount(withVerbose(<ActivityGroup group={group(entries)} holdOpen />));
+    const viewport = container.querySelector('div[class*="transition-[height]"]') as HTMLDivElement;
+    expect(viewport.querySelectorAll('[data-msg-id]')).toHaveLength(5);
+    expect(viewport.style.height).toBe('');
+    expect(
+      viewport.style.maskImage ||
+        (viewport.style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage,
+    ).toBeFalsy();
+    // 顶栏四态照旧（契约 560 的顶栏部分不变）。
+    expect(container.querySelector('[data-activity-mode]')).toBeTruthy();
+  });
+
+  it('完成封口不播阻尼收拢（不渲染 DampedCollapse），标准档仍播（对照组）', async () => {
+    const active = [readTool('t1', 'in_progress', 1000)];
+    const settled = [readTool('t1', 'completed', 1000), readTool('t2', 'completed', 1200)];
+
+    const std = await mount(<ActivityGroup group={group(active)} holdOpen />);
+    await act(async () => {
+      std.root.render(<ActivityGroup group={group(settled)} />);
+    });
+    expect(std.container.querySelector('[data-damped-collapse]')).toBeTruthy();
+
+    const verboseMount = await mount(withVerbose(<ActivityGroup group={group(active)} holdOpen />));
+    await act(async () => {
+      verboseMount.root.render(withVerbose(<ActivityGroup group={group(settled)} />));
+    });
+    expect(verboseMount.container.querySelector('[data-damped-collapse]')).toBeNull();
+    expect(verboseMount.container.textContent).toContain('Read 2 files');
   });
 });

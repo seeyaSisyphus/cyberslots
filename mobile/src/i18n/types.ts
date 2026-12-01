@@ -589,6 +589,10 @@ export interface MobileOnlyTranslations {
   workspaceAutoTrustHint: string;
   codeCollapseThreshold: string;
   codeCollapseThresholdHint: string;
+  verboseTranscriptTitle: string;
+  verboseTranscriptHint: string;
+  verboseTranscriptAllEngines: string;
+  verboseTranscriptMasterCount: string;
   htmlPreviewEnabled: string;
   htmlPreviewEnabledHint: string;
   htmlPreviewExternalResources: string;
@@ -1727,6 +1731,7 @@ export interface MobileOnlyTranslations {
   antigravitySessionSwitchFailed: string;
   antigravitySessionSwitchProMissing: string;
   antigravitySessionSwitchChannelMissing: string;
+  antigravitySessionSwitchModelUnsupported: string;
   antigravitySessionSwitchTierPro: string;
   antigravitySessionSwitchTierFree: string;
   antigravitySessionSwitchNoAccounts: string;

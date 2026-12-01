@@ -30,6 +30,7 @@ import { useWebNotifyStore } from './webNotifyStore';
 import { useWebPasswordStore } from './webPasswordStore';
 import { useWebPermissionStore } from './webPermissionStore';
 import { initXAgentSubscriptions } from './xagentStore';
+import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
 
 /** 选择器展开触发的懒刷新节流 — 展开重读的意图是「改完 catalog 无需重启
  *  即可看到新模型」，60s 节流足够新，又不至于每次展开都卡主进程。 */
@@ -257,6 +258,7 @@ export function createChatCatalogInitActions(
         efforts: restoredEfforts,
         queues: { ...restoredQueues, ...s.queues },
       }));
+      reconcileRightDockSessionWidths(sessions.map((m) => m.id));
       // 启动首拉待合流汇总表：侧栏分支图标默认高亮的数据源（后续靠回合收尾/
       // 合流面板动作/筛选开关事件驱动增量刷新，无轮询）。
       void get().refreshWorktreePending();
@@ -306,6 +308,7 @@ export function createChatCatalogInitActions(
         if (sessionMetasEqual(prevSessions, next)) return;
         // 远端删除或主进程自动回收（如临时 XAgent/赛马子会话）时同步回收模块级游标与孤儿 ui。
         const nextIds = new Set(next.map((m) => m.id));
+        reconcileRightDockSessionWidths(nextIds);
         const removedIds: string[] = [];
         for (const m of prevSessions) {
           if (!nextIds.has(m.id)) {
