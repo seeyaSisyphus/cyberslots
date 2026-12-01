@@ -8,8 +8,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
-import type { SessionMeta } from '@shared/types';
+import type { SessionChangeDiff } from '@shared/ipc';
+import type { DiffComment, SessionMeta } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
+import DiffView from './DiffView';
 import FilePreview from './FilePreview';
 import { DiffOverview } from './FilePreviewPanels';
 
@@ -68,6 +70,7 @@ function stubCyberslots(over: Record<string, unknown> = {}): void {
       fsExists: vi.fn().mockResolvedValue(true),
       fsWatch: vi.fn().mockResolvedValue(undefined),
       onFsFileChanged: vi.fn().mockReturnValue(() => {}),
+      sessionChangesDiff: vi.fn(async (_sid: string, p: string): Promise<SessionChangeDiff> => ({ path: p, before: 'old line\n', after: 'new line\n' })),
       openIn: vi.fn(),
       openersDetect: vi.fn().mockResolvedValue({}),
       ...over,
@@ -90,6 +93,16 @@ async function settle(): Promise<void> {
   await act(async () => {
     await Promise.resolve();
     await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+async function setHeaderWidth(container: HTMLElement, selector: string, width: number): Promise<void> {
+  const header = container.querySelector<HTMLElement>(selector);
+  expect(header).toBeTruthy();
+  Object.defineProperty(header!, 'clientWidth', { configurable: true, get: () => width });
+  await act(async () => {
+    window.dispatchEvent(new Event('resize'));
     await Promise.resolve();
   });
 }
@@ -280,8 +293,8 @@ describe('FilePreview 窄宽顶栏防重叠', () => {
     for (const btn of headerButtons) {
       expect(btn.className).toContain('shrink-0');
     }
-    const openInWrapper = header!.querySelector<HTMLElement>('.relative');
-    expect(openInWrapper?.className).toContain('shrink-0');
+    const openInButton = header!.querySelector<HTMLButtonElement>('button[data-action="open-in"]');
+    expect(openInButton?.className).toContain('shrink-0');
   });
 
   it('无目录前缀的根路径长文件名同样挂载 max-w-full + truncate', async () => {
@@ -295,5 +308,138 @@ describe('FilePreview 窄宽顶栏防重叠', () => {
     );
     expect(nameSpan?.className).toContain('max-w-full');
     expect(nameSpan?.className).toContain('truncate');
+  });
+});
+
+
+describe('FilePreview / DiffView 窄宽顶栏收纳与浮层逃逸', () => {
+  it('FilePreview 顶栏 220px 时次级操作收入 ··· 菜单，菜单 portal 到 body 且支持 Esc 关闭', async () => {
+    const onShowList = vi.fn();
+    const { container } = await mount(
+      <FilePreview path={PATH} root={ROOT} sessionId={SID} showListToggle onShowList={onShowList} onClose={vi.fn()} />,
+    );
+    await settle();
+
+    await setHeaderWidth(container, '[data-file-preview-header]', 220);
+    const showList = container.querySelector<HTMLButtonElement>('button[data-action="show-list"]');
+    expect(showList).toBeTruthy();
+    await act(async () => showList!.click());
+    expect(onShowList).toHaveBeenCalledTimes(1);
+
+    const more = container.querySelector<HTMLButtonElement>('button[data-action="more-menu"]');
+    expect(more).toBeTruthy();
+    expect(container.querySelector('button[data-action="add-to-chat"]')).toBeNull();
+
+    await act(async () => more!.click());
+    const menu = document.body.querySelector<HTMLElement>('[data-menu="file-preview-more"]');
+    expect(menu).toBeTruthy();
+    expect(container.contains(menu)).toBe(false);
+    expect(menu!.querySelector('[data-action="more-edit"]')).toBeTruthy();
+    expect(menu!.querySelector('[data-action="more-add-to-chat"]')).toBeTruthy();
+    expect(menu!.querySelector('[data-action="more-open-in-vscode"]')).toBeTruthy();
+
+    // 编辑入口可从 ··· 菜单执行；编辑态下保存为禁用态，自动换行与退出编辑可执行。
+    await act(async () => menu!.querySelector<HTMLButtonElement>('[data-action="more-edit"]')!.click());
+    await settle();
+    await act(async () => more!.click());
+    const editMenu = document.body.querySelector<HTMLElement>('[data-menu="file-preview-more"]')!;
+    expect(editMenu.querySelector('[data-action="more-word-wrap"]')).toBeTruthy();
+    expect(editMenu.querySelector<HTMLButtonElement>('[data-action="more-save"]')?.disabled).toBe(true);
+    expect(editMenu.querySelector('[data-action="more-exit-edit"]')).toBeTruthy();
+    await act(async () => editMenu.querySelector<HTMLButtonElement>('[data-action="more-add-to-chat"]')!.click());
+    expect(useChatStore.getState().pendingComposerFiles[SID]).toHaveLength(1);
+
+    // 外部打开菜单项走 OPEN_TARGETS 统一真源。
+    await act(async () => more!.click());
+    const externalMenu = document.body.querySelector<HTMLElement>('[data-menu="file-preview-more"]')!;
+    await act(async () => externalMenu.querySelector<HTMLButtonElement>('[data-action="more-open-in-vscode"]')!.click());
+    expect((window as unknown as { cyberslots: { openIn: ReturnType<typeof vi.fn> } }).cyberslots.openIn).toHaveBeenCalledWith('vscode', PATH);
+
+    // Esc 关闭：触发按钮立即回到 collapsed，离场动画结束后菜单卸载。
+    await act(async () => more!.click());
+    expect(document.body.querySelector('[data-menu="file-preview-more"]')).toBeTruthy();
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(more!.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 220));
+    });
+    expect(document.body.querySelector('[data-menu="file-preview-more"]')).toBeNull();
+  });
+
+  it('OpenInMenu 使用 PopoverSurface portal 到 document.body，并可用 Esc 关闭', async () => {
+    const { container } = await mount(<FilePreview path={PATH} root={ROOT} sessionId={SID} onClose={vi.fn()} />);
+    await settle();
+
+    const trigger = container.querySelector<HTMLButtonElement>('button[data-action="open-in"]');
+    expect(trigger).toBeTruthy();
+    await act(async () => trigger!.click());
+    const menu = document.body.querySelector<HTMLElement>('[data-menu="file-preview-open-in"]');
+    expect(menu).toBeTruthy();
+    expect(container.contains(menu)).toBe(false);
+    expect(menu!.closest('[data-airspace-popover]')?.className).toContain('fixed');
+    expect(menu!.closest('.relative')).toBeNull();
+
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(trigger!.getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('DiffView 顶栏 220px 时布局、批注、发送/清除、完整文件与回退收入 ··· 菜单', async () => {
+    const onRevert = vi.fn();
+    const comments: DiffComment[] = [
+      { id: 'u1', path: PATH, line: 1, body: 'unsent', createdAt: 1 },
+      { id: 's1', path: PATH, line: 2, body: 'sent', createdAt: 2, sentAt: 3 },
+    ];
+    let resolveSend!: (outcome: 'sent') => void;
+    useChatStore.setState({
+      diffComments: { [SID]: comments },
+      deliverOrQueuePrompt: vi.fn(() => new Promise<'sent'>((resolve) => { resolveSend = resolve; })) as never,
+    });
+    const { container } = await mount(
+      <DiffView
+        sessionId={SID}
+        path={PATH}
+        nonce={1}
+        root={ROOT}
+        canRevert
+        onClose={vi.fn()}
+        onRevert={onRevert}
+      />,
+    );
+    await settle();
+    await setHeaderWidth(container, '[data-diff-header]', 220);
+
+    const more = container.querySelector<HTMLButtonElement>('button[data-action="diff-more-menu"]');
+    expect(more).toBeTruthy();
+    expect(container.querySelector('[data-diff-layout="inline"]')).toBeNull();
+    await act(async () => more!.click());
+    const menu = document.body.querySelector<HTMLElement>('[data-menu="diff-more"]');
+    expect(menu).toBeTruthy();
+    expect(container.contains(menu)).toBe(false);
+    expect(menu!.querySelectorAll('[data-diff-layout]')).toHaveLength(3);
+    expect(menu!.querySelector('[data-action="diff-more-comment-file"]')).toBeTruthy();
+    expect(menu!.querySelector('[data-action="diff-more-clear-sent"]')).toBeTruthy();
+    expect(menu!.querySelector('[data-action="diff-more-full-file"]')).toBeTruthy();
+    expect(menu!.querySelector('[data-action="diff-more-revert"]')).toBeTruthy();
+
+    // 发送在途：菜单保留并置 disabled。
+    await act(async () => menu!.querySelector<HTMLButtonElement>('[data-action="diff-more-send-comments"]')!.click());
+    await act(async () => more!.click());
+    const inFlightMenu = document.body.querySelector<HTMLElement>('[data-menu="diff-more"]')!;
+    expect(inFlightMenu.querySelector<HTMLButtonElement>('[data-action="diff-more-send-comments"]')?.disabled).toBe(true);
+
+    // 布局切换可从菜单执行，并落既有 localStorage 偏好。
+    await act(async () => inFlightMenu.querySelector<HTMLButtonElement>('[data-action="diff-more-layout-side"]')!.click());
+    await settle();
+    expect(localStorage.getItem('cs.diffLayout')).toBe('side');
+    expect(container.querySelectorAll('[data-diff-pane]')).toHaveLength(2);
+    await act(async () => {
+      resolveSend('sent');
+      await Promise.resolve();
+      await Promise.resolve();
+    });
   });
 });

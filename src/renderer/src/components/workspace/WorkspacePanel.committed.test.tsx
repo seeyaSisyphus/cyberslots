@@ -49,6 +49,12 @@ beforeEach(() => {
     sessionChangesAccept: vi.fn(async () => undefined),
     sessionChangesRevert: vi.fn(async () => ({ reverted: [], conflicts: [] })),
     sessionChangesUndoRevert: vi.fn(async () => []),
+    fsRead: vi.fn(async (p: string) => ({ path: p, text: 'const a = 1;\n', truncated: false, ext: 'ts' })),
+    fsTree: vi.fn(async () => [{ name: 'a.ts', path: `${ROOT}/a.ts`, dir: false }]),
+    fsExists: vi.fn(async () => true),
+    fsWatch: vi.fn(async () => undefined),
+    gitBaseContent: vi.fn(async () => ({ base: 'const a = 0;\n', status: 'M' })),
+    onFsFileChanged: vi.fn(() => () => {}),
   };
   useChatStore.setState({
     sessions: [
@@ -84,7 +90,7 @@ afterEach(async () => {
 async function renderPanel(
   changes: SessionChangeEntry[],
   treeWidth = 520,
-  opts?: { loading?: boolean; nonce?: number; settledSeq?: number; onRefresh?: () => void },
+  opts?: { loading?: boolean; nonce?: number; settledSeq?: number; onRefresh?: () => void; tab?: 'files' | 'changes' },
 ): Promise<void> {
   await act(async () => {
     root.render(
@@ -92,7 +98,7 @@ async function renderPanel(
         sessionId={SID}
         roots={[ROOT]}
         activeRoot={ROOT}
-        tab="changes"
+        tab={opts?.tab ?? 'changes'}
         treeWidth={treeWidth}
         changes={changes}
         changesLoading={opts?.loading ?? false}
@@ -503,5 +509,107 @@ describe('WorkspacePanel 文件变更 Tab 提交态展示与交互', () => {
       await Promise.resolve();
     });
     expect(revertSpy).toHaveBeenCalledWith(SID, undefined, false);
+  });
+});
+
+
+describe('WorkspacePanel 窄态单栏切换与状态保活', () => {
+  it('files < 384px：单栏隐藏分割线，列表 width:0 且保持挂载；切列表/点文件/拖宽恢复双栏且不写宽度设置', async () => {
+    const path = `${ROOT}/a.ts`;
+    useChatStore.setState({
+      settings: { language: 'zh', panelDefaultWidth: 777, treeMiniWidth: 240 } as never,
+      workspaceViews: { [SID]: { file: { path } } },
+    });
+    const settingsBefore = JSON.stringify(useChatStore.getState().settings);
+    const dockWidthsBefore = localStorage.getItem('cs.rightPanelWidths.v1');
+
+    await renderPanel([], 383, { tab: 'files' });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const preview = host.querySelector<HTMLElement>('[data-workspace-pane="preview"]')!;
+    const list = host.querySelector<HTMLElement>('[data-workspace-pane="list"]')!;
+    expect(preview.dataset.paneMode).toBe('single');
+    expect(list.dataset.paneMode).toBe('single');
+    expect(host.querySelector('[data-workspace-divider]')).toBeNull();
+    expect(list.style.width).toBe('0px');
+    expect(list.className).toContain('overflow-clip');
+    expect(list.classList.contains('hidden')).toBe(false);
+    expect(list.getAttribute('aria-hidden')).toBe('true');
+    expect(preview.style.width).toBe('383px');
+    expect(preview.className).toContain('overflow-clip');
+
+    // 预览顶栏 → 文件树：列表恢复全宽，预览 width:0 但组件仍挂载（草稿/展开态不丢）。
+    const showList = preview.querySelector<HTMLButtonElement>('button[data-action="show-list"]')!;
+    expect(showList).toBeTruthy();
+    await act(async () => showList.click());
+    expect(list.style.width).toBe('383px');
+    expect(preview.style.width).toBe('0px');
+    expect(preview.getAttribute('aria-hidden')).toBe('true');
+    expect(list.getAttribute('aria-hidden')).toBeNull();
+
+    // 列表顶栏回切钮 → 预览。
+    const back = list.querySelector<HTMLButtonElement>(`button[aria-label="${translate('wsBackToPreview')}"]`)!;
+    expect(back).toBeTruthy();
+    await act(async () => back.click());
+    expect(preview.style.width).toBe('383px');
+    expect(list.style.width).toBe('0px');
+
+    // 再次切到列表后点击文件行（即使打开同一文件）也必须回到预览。
+    await act(async () => preview.querySelector<HTMLButtonElement>('button[data-action="show-list"]')!.click());
+    const fileRow = Array.from(list.querySelectorAll<HTMLButtonElement>('button')).find((b) => b.textContent?.includes('a.ts'))!;
+    expect(fileRow).toBeTruthy();
+    await act(async () => fileRow.click());
+    expect(preview.style.width).toBe('383px');
+    expect(list.style.width).toBe('0px');
+
+    // 跨过阈值拉宽：自动恢复双栏与分割线，详情和列表均可见。
+    await renderPanel([], 500, { tab: 'files' });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const widePreview = host.querySelector<HTMLElement>('[data-workspace-pane="preview"]')!;
+    const wideList = host.querySelector<HTMLElement>('[data-workspace-pane="list"]')!;
+    expect(widePreview.dataset.paneMode).toBe('split');
+    expect(wideList.dataset.paneMode).toBe('split');
+    expect(host.querySelector('[data-workspace-divider]')).toBeTruthy();
+    expect(parseFloat(wideList.style.width)).toBeGreaterThan(0);
+    expect(parseFloat(widePreview.style.width)).toBeGreaterThan(0);
+    expect(wideList.getAttribute('aria-hidden')).toBeNull();
+
+    expect(JSON.stringify(useChatStore.getState().settings)).toBe(settingsBefore);
+    expect(localStorage.getItem('cs.rightPanelWidths.v1')).toBe(dockWidthsBefore);
+  });
+
+  it('changes < 404px：DiffView 单栏切换与列表保活同构生效', async () => {
+    const path = `${ROOT}/a.ts`;
+    useChatStore.setState({
+      workspaceViews: { [SID]: { diff: { path, external: false } } },
+    });
+    await renderPanel([mkEntry('a.ts')], 403);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const diff = host.querySelector<HTMLElement>('[data-workspace-pane="diff"]')!;
+    const list = host.querySelector<HTMLElement>('[data-workspace-pane="list"]')!;
+    expect(diff.dataset.paneMode).toBe('single');
+    expect(diff.style.width).toBe('403px');
+    expect(list.style.width).toBe('0px');
+    expect(list.className).toContain('overflow-clip');
+    expect(host.querySelector('[data-workspace-divider]')).toBeNull();
+
+    await act(async () => diff.querySelector<HTMLButtonElement>('button[data-action="diff-show-list"]')!.click());
+    expect(list.style.width).toBe('403px');
+    expect(diff.style.width).toBe('0px');
+    const back = list.querySelector<HTMLButtonElement>(`button[aria-label="${translate('wsBackToDiff')}"]`)!;
+    expect(back).toBeTruthy();
+    await act(async () => back.click());
+    expect(diff.style.width).toBe('403px');
+    expect(list.style.width).toBe('0px');
   });
 });

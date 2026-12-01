@@ -20,19 +20,23 @@
  */
 
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
-import { AlignJustify, ChevronRight, Columns2, FileCode, MessageSquarePlus, RotateCcw, Rows2, Send, Trash2, X } from 'lucide-react';
+import { AlignJustify, ArrowLeft, ChevronRight, Columns2, FileCode, MessageSquarePlus, MoreHorizontal, RotateCcw, Rows2, Send, Trash2, X } from 'lucide-react';
 
 import type { SessionChangeDiff } from '@shared/ipc';
 import type { ChangeGitState } from '@shared/changesVisibility';
 import type { DiffComment } from '@shared/types';
 import { buildDiffCommentsPrompt, unsentDiffComments } from '@shared/diffComments';
-import { BrandHero } from '../brand';
+import { BrandHero, BrandSpinner } from '../brand';
 import { FileLabel } from '../changedFilePath';
 import { useChatStore } from '../../store/chatStore';
 import { requestFilePreviewWithFeedback } from '../../linkActions';
 import { useT } from '../../i18n';
 import { alignRows, buildRows, foldRows, type AlignedRow, type Row } from '@shared/diffRows';
 import { Tip } from '../Tip';
+import PopoverSurface from '../PopoverSurface';
+import { useEscClose } from '../../hooks/useEscClose';
+import { useMenuAnimation } from '../../hooks/useMenuAnimation';
+import { useCompactHeader } from './panelPaneWidths';
 
 
 /** zustand selector 返回稳定空数组，避免每次渲染新引用触发订阅风暴。 */
@@ -66,6 +70,8 @@ export default function DiffView({
   gitState,
   root,
   showRootName,
+  showListToggle = false,
+  onShowList,
   onClose,
   onRevert,
 }: {
@@ -80,10 +86,14 @@ export default function DiffView({
   root: string;
   /** 多根 workspace：目录前缀补 root 名。 */
   showRootName?: boolean;
+  /** 窄态单栏模式下展示「显示变更列表」入口。 */
+  showListToggle?: boolean;
+  onShowList?: () => void;
   onClose: () => void;
   onRevert: () => void;
 }): JSX.Element {
   const t = useT();
+  const { ref: headerRef, compact } = useCompactHeader<HTMLDivElement>();
   const [data, setData] = useState<SessionChangeDiff | null>(null);
   // 展开的 gap 段（按段下标记）；数据重取后重置回折叠态。
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
@@ -333,114 +343,162 @@ export default function DiffView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-w-0 shrink-0 items-center gap-2 border-b border-line px-3 py-2">
+      <div ref={headerRef} data-diff-header="" className="flex min-w-0 shrink-0 items-center gap-2 overflow-clip border-b border-line px-3 py-2">
+        {showListToggle && onShowList && (
+          <Tip content={t('wsShowChangesList')}>
+            <button
+              type="button"
+              data-action="diff-show-list"
+              aria-label={t('wsShowChangesList')}
+              onClick={onShowList}
+              className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+            >
+              <ArrowLeft size={13} />
+            </button>
+          </Tip>
+        )}
         {/* 截断只发生在弱化目录前缀，文件名不足时再省略（与 ChangesList 同组件同口径） */}
         <span className="min-w-0 flex-1 text-ui font-medium">
           <FileLabel path={path} name={name} root={root} showRootName={showRootName} />
         </span>
-        {gitState === 'committed' && (
-          <Tip content={t('wsCommittedTip')}>
-            <span className="shrink-0 rounded bg-ok/10 px-1.5 py-0.5 text-[10px] font-medium text-ok">
-              {t('wsCommittedFile')}
-            </span>
-          </Tip>
+        {compact ? (
+          <>
+            <DiffMoreMenu
+              gitState={gitState}
+              adds={adds}
+              dels={dels}
+              layout={layout}
+              canRevert={canRevert}
+              hasAfterFile={data !== null && data.after !== null}
+              unsentCount={unsent.length}
+              sentCount={sentCount}
+              sendingComments={sendingComments}
+              onChooseLayout={chooseLayout}
+              onAddFileComment={() => { setCommentLine(0); setCommentDraft(''); }}
+              onSendComments={() => void sendComments()}
+              onClearSent={() => useChatStore.getState().clearSentDiffComments(sessionId, path)}
+              onOpenFullFile={() => void requestFilePreviewWithFeedback(sessionId, path)}
+              onRevert={onRevert}
+            />
+            <Tip content={t('close')}>
+              <button
+                type="button"
+                data-action="diff-close"
+                aria-label={t('close')}
+                onClick={onClose}
+                className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+              >
+                <X size={14} />
+              </button>
+            </Tip>
+          </>
+        ) : (
+          <>
+            {gitState === 'committed' && (
+              <Tip content={t('wsCommittedTip')}>
+                <span className="shrink-0 rounded bg-ok/10 px-1.5 py-0.5 text-[10px] font-medium text-ok">
+                  {t('wsCommittedFile')}
+                </span>
+              </Tip>
+            )}
+            {gitState === 'partial' && (
+              <Tip content={t('changesPartialTip')}>
+                <span className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px] text-ink-faint">
+                  {t('changesPartialChip')}
+                </span>
+              </Tip>
+            )}
+            {gitState === 'staged' && (
+              <Tip content={t('changesStagedTip')}>
+                <span className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px] text-ink-faint">
+                  {t('changesStagedChip')}
+                </span>
+              </Tip>
+            )}
+            {gitState === 'ignored' && (
+              <Tip content={t('changesIgnoredTip')}>
+                <span className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px] text-ink-faint">
+                  {t('changesIgnoredChip')}
+                </span>
+              </Tip>
+            )}
+            <span className="shrink-0 font-mono text-[11px] text-ok">+{adds}</span>
+            <span className="shrink-0 font-mono text-[11px] text-err">−{dels}</span>
+            {/* 布局切换（对标 VS Code diff 的 Inline / Side by Side）：选择跨会话记忆 */}
+            <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-line p-0.5">
+              <Tip content={t('diffLayoutInline')}>
+                <button data-diff-layout="inline" aria-pressed={layout === 'inline'} onClick={() => chooseLayout('inline')} className={layoutButtonClass('inline')}>
+                  <AlignJustify size={12} />
+                </button>
+              </Tip>
+              <Tip content={t('diffLayoutSide')}>
+                <button data-diff-layout="side" aria-pressed={layout === 'side'} onClick={() => chooseLayout('side')} className={layoutButtonClass('side')}>
+                  <Columns2 size={12} />
+                </button>
+              </Tip>
+              <Tip content={t('diffLayoutStack')}>
+                <button data-diff-layout="stack" aria-pressed={layout === 'stack'} onClick={() => chooseLayout('stack')} className={layoutButtonClass('stack')}>
+                  <Rows2 size={12} />
+                </button>
+              </Tip>
+            </div>
+            {/* 文件级批注（line=0）：对整份改动写总评 */}
+            <Tip content={t('diffCommentAddFile')}>
+              <button
+                onClick={() => { setCommentLine(0); setCommentDraft(''); }}
+                className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+              >
+                <MessageSquarePlus size={13} />
+              </button>
+            </Tip>
+            {unsent.length > 0 && (
+              <Tip content={t('diffCommentsSend')}>
+                <button
+                  onClick={() => void sendComments()}
+                  disabled={sendingComments}
+                  className="flex shrink-0 items-center gap-1 rounded-md bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-accent/25 disabled:opacity-40"
+                >
+                  <Send size={11} />
+                  {unsent.length}
+                </button>
+              </Tip>
+            )}
+            {sentCount > 0 && (
+              <Tip content={t('diffCommentsClearSent')}>
+                <button
+                  onClick={() => useChatStore.getState().clearSentDiffComments(sessionId, path)}
+                  className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+                >
+                  <Trash2 size={12} />
+                </button>
+              </Tip>
+            )}
+            {/* 查看完整文件：切文件 tab 预览（deleted 文件磁盘上不存在，无此入口） */}
+            {data !== null && data.after !== null && (
+              <Tip content={t('diffOpenFullFile')}>
+                <button
+                  onClick={() => void requestFilePreviewWithFeedback(sessionId, path)}
+                  className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
+                >
+                  <FileCode size={13} />
+                </button>
+              </Tip>
+            )}
+            {canRevert && (
+              <Tip content={t('wsRevertFileTitle')}>
+                <button
+                  onClick={onRevert}
+                  className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-err"
+                >
+                  <RotateCcw size={13} />
+                </button>
+              </Tip>
+            )}
+            <Tip content={t('close')}><button data-action="diff-close" onClick={onClose} className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink">
+              <X size={14} />
+            </button></Tip>
+          </>
         )}
-        {gitState === 'partial' && (
-          <Tip content={t('changesPartialTip')}>
-            <span className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px] text-ink-faint">
-              {t('changesPartialChip')}
-            </span>
-          </Tip>
-        )}
-        {gitState === 'staged' && (
-          <Tip content={t('changesStagedTip')}>
-            <span className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px] text-ink-faint">
-              {t('changesStagedChip')}
-            </span>
-          </Tip>
-        )}
-        {gitState === 'ignored' && (
-          <Tip content={t('changesIgnoredTip')}>
-            <span className="shrink-0 rounded border border-line/60 bg-bg-input/40 px-1.5 py-0.5 text-[10px] text-ink-faint">
-              {t('changesIgnoredChip')}
-            </span>
-          </Tip>
-        )}
-        <span className="shrink-0 font-mono text-[11px] text-ok">+{adds}</span>
-        <span className="shrink-0 font-mono text-[11px] text-err">−{dels}</span>
-        {/* 布局切换（对标 VS Code diff 的 Inline / Side by Side）：选择跨会话记忆 */}
-        <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-line p-0.5">
-          <Tip content={t('diffLayoutInline')}>
-            <button data-diff-layout="inline" aria-pressed={layout === 'inline'} onClick={() => chooseLayout('inline')} className={layoutButtonClass('inline')}>
-              <AlignJustify size={12} />
-            </button>
-          </Tip>
-          <Tip content={t('diffLayoutSide')}>
-            <button data-diff-layout="side" aria-pressed={layout === 'side'} onClick={() => chooseLayout('side')} className={layoutButtonClass('side')}>
-              <Columns2 size={12} />
-            </button>
-          </Tip>
-          <Tip content={t('diffLayoutStack')}>
-            <button data-diff-layout="stack" aria-pressed={layout === 'stack'} onClick={() => chooseLayout('stack')} className={layoutButtonClass('stack')}>
-              <Rows2 size={12} />
-            </button>
-          </Tip>
-        </div>
-        {/* 文件级批注（line=0）：对整份改动写总评 */}
-        <Tip content={t('diffCommentAddFile')}>
-          <button
-            onClick={() => { setCommentLine(0); setCommentDraft(''); }}
-            className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
-          >
-            <MessageSquarePlus size={13} />
-          </button>
-        </Tip>
-        {unsent.length > 0 && (
-          <Tip content={t('diffCommentsSend')}>
-            <button
-              onClick={() => void sendComments()}
-              disabled={sendingComments}
-              className="flex shrink-0 items-center gap-1 rounded-md bg-accent/15 px-1.5 py-0.5 text-[11px] font-medium text-accent transition hover:bg-accent/25 disabled:opacity-40"
-            >
-              <Send size={11} />
-              {unsent.length}
-            </button>
-          </Tip>
-        )}
-        {sentCount > 0 && (
-          <Tip content={t('diffCommentsClearSent')}>
-            <button
-              onClick={() => useChatStore.getState().clearSentDiffComments(sessionId, path)}
-              className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
-            >
-              <Trash2 size={12} />
-            </button>
-          </Tip>
-        )}
-        {/* 查看完整文件：切文件 tab 预览（deleted 文件磁盘上不存在，无此入口） */}
-        {data !== null && data.after !== null && (
-          <Tip content={t('diffOpenFullFile')}>
-            <button
-              onClick={() => void requestFilePreviewWithFeedback(sessionId, path)}
-              className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
-            >
-              <FileCode size={13} />
-            </button>
-          </Tip>
-        )}
-        {canRevert && (
-          <Tip content={t('wsRevertFileTitle')}>
-            <button
-              onClick={onRevert}
-              className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-err"
-            >
-              <RotateCcw size={13} />
-            </button>
-          </Tip>
-        )}
-        <Tip content={t('close')}><button onClick={onClose} className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink">
-          <X size={14} />
-        </button></Tip>
       </div>
       {gitState === 'partial' && (
         <div className="shrink-0 border-b border-line/60 bg-bg-panel/60 px-3 py-1.5 text-[11px] text-ink-soft">
@@ -517,6 +575,169 @@ export default function DiffView({
         </div>
       )}
     </div>
+  );
+}
+
+function DiffMoreMenu({
+  gitState,
+  adds,
+  dels,
+  layout,
+  canRevert,
+  hasAfterFile,
+  unsentCount,
+  sentCount,
+  sendingComments,
+  onChooseLayout,
+  onAddFileComment,
+  onSendComments,
+  onClearSent,
+  onOpenFullFile,
+  onRevert,
+}: {
+  gitState?: ChangeGitState;
+  adds: number;
+  dels: number;
+  layout: DiffLayout;
+  canRevert: boolean;
+  hasAfterFile: boolean;
+  unsentCount: number;
+  sentCount: number;
+  sendingComments: boolean;
+  onChooseLayout: (layout: DiffLayout) => void;
+  onAddFileComment: () => void;
+  onSendComments: () => void;
+  onClearSent: () => void;
+  onOpenFullFile: () => void;
+  onRevert: () => void;
+}): JSX.Element {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const { menuOpen, leaving } = useMenuAnimation(open);
+  useEscClose(open, () => setOpen(false));
+  const close = (): void => setOpen(false);
+  const run = (fn: () => void) => () => {
+    close();
+    fn();
+  };
+  const item = (
+    action: string,
+    label: string,
+    icon: JSX.Element,
+    onClick: () => void,
+    disabled = false,
+  ): JSX.Element => (
+    <button
+      type="button"
+      role="menuitem"
+      data-action={action}
+      disabled={disabled}
+      onClick={onClick}
+      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-ink transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40"
+    >
+      <span className="flex w-4 shrink-0 items-center justify-center text-ink-soft">{icon}</span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+    </button>
+  );
+
+  return (
+    <>
+      <Tip content={t('moreActions')}>
+        <button
+          ref={triggerRef}
+          type="button"
+          data-action="diff-more-menu"
+          aria-label={t('moreActions')}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className={`shrink-0 rounded-md p-1 transition hover:bg-bg-active hover:text-ink ${open ? 'text-ink' : 'text-ink-faint'}`}
+        >
+          <MoreHorizontal size={14} />
+        </button>
+      </Tip>
+      <PopoverSurface
+        open={menuOpen}
+        leaving={leaving}
+        anchorRef={triggerRef}
+        align="bottom-end"
+        gap={4}
+        fitViewport
+        z="z-20"
+        backdropZ="z-10"
+        onDismiss={close}
+        source="diffMore"
+        className="max-h-[min(70vh,var(--popover-avail-h,70vh))] w-max min-w-44 max-w-[min(18rem,calc(100vw-16px))] overflow-y-auto overscroll-contain scroll-quiet rounded-[14px] border border-line/70 bg-bg-input p-1.5 shadow-xl"
+      >
+        <div data-menu="diff-more" role="menu" aria-label={t('moreActions')}>
+          {gitState && (
+            <div className="px-2 py-1 text-[11px] text-ink-faint">
+              {gitState === 'committed'
+                ? t('wsCommittedFile')
+                : gitState === 'partial'
+                  ? t('changesPartialChip')
+                  : gitState === 'staged'
+                    ? t('changesStagedChip')
+                    : t('changesIgnoredChip')}
+            </div>
+          )}
+          <div className="flex items-center gap-2 px-2 py-1 font-mono text-[11px]">
+            <span className="text-ok">+{adds}</span>
+            <span className="text-err">−{dels}</span>
+          </div>
+          <div className="my-1 border-t border-line/50" />
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={layout === 'inline'}
+            data-action="diff-more-layout-inline"
+            data-diff-layout="inline"
+            onClick={run(() => onChooseLayout('inline'))}
+            className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition hover:bg-bg-hover ${layout === 'inline' ? 'bg-bg-active text-ink' : 'text-ink-soft'}`}
+          >
+            <AlignJustify size={12} />
+            <span>{t('diffLayoutInline')}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={layout === 'side'}
+            data-action="diff-more-layout-side"
+            data-diff-layout="side"
+            onClick={run(() => onChooseLayout('side'))}
+            className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition hover:bg-bg-hover ${layout === 'side' ? 'bg-bg-active text-ink' : 'text-ink-soft'}`}
+          >
+            <Columns2 size={12} />
+            <span>{t('diffLayoutSide')}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={layout === 'stack'}
+            data-action="diff-more-layout-stack"
+            data-diff-layout="stack"
+            onClick={run(() => onChooseLayout('stack'))}
+            className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] transition hover:bg-bg-hover ${layout === 'stack' ? 'bg-bg-active text-ink' : 'text-ink-soft'}`}
+          >
+            <Rows2 size={12} />
+            <span>{t('diffLayoutStack')}</span>
+          </button>
+          <div className="my-1 border-t border-line/50" />
+          {item('diff-more-comment-file', t('diffCommentAddFile'), <MessageSquarePlus size={13} />, run(onAddFileComment))}
+          {unsentCount > 0 && item(
+            'diff-more-send-comments',
+            t('diffCommentsSend'),
+            sendingComments ? <BrandSpinner size={13} color="var(--accent)" /> : <Send size={12} />,
+            run(onSendComments),
+            sendingComments,
+          )}
+          {sentCount > 0 && item('diff-more-clear-sent', t('diffCommentsClearSent'), <Trash2 size={12} />, run(onClearSent))}
+          {hasAfterFile && item('diff-more-full-file', t('diffOpenFullFile'), <FileCode size={13} />, run(onOpenFullFile))}
+          {canRevert && item('diff-more-revert', t('wsRevertFileTitle'), <RotateCcw size={13} />, run(onRevert))}
+        </div>
+      </PopoverSurface>
+    </>
   );
 }
 

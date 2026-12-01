@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, ChevronDown, ChevronRight, ClipboardCopy, ClipboardPaste, Copy, File as LucideFile, FilePlus, Folder, FolderOpen, FolderPlus, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
+import { AlertCircle, ArrowLeft, ChevronDown, ChevronRight, ClipboardCopy, ClipboardPaste, Copy, File as LucideFile, FilePlus, Folder, FolderOpen, FolderPlus, FolderSearch, MessageSquarePlus, Pencil, RefreshCw, Scissors, Search, Terminal, Trash2, X } from 'lucide-react';
 
 import FileIcon from './fileIcons';
 
@@ -35,6 +35,9 @@ interface Props {
   sessionId: string;
   /** 终端目录候选 — 用于「通过终端打开」（打开新终端 tab）。 */
   onAddTerminal?: (cwd: string) => void;
+  /** 窄态单栏显示列表时，提供一键返回原预览的入口。 */
+  showPreviewToggle?: boolean;
+  onBackToPreview?: () => void;
 }
 
 /** 绝对路径归属的 workspace 根（Windows 不区分大小写）；找不到退回 primary。
@@ -70,7 +73,7 @@ const GIT_COLORS: Record<string, string> = {
   R: 'text-info',
 };
 
-export default function FileTree({ roots, activeRoot, activePath = null, onOpenFile, sessionId, onAddTerminal }: Props): JSX.Element {
+export default function FileTree({ roots, activeRoot, activePath = null, onOpenFile, sessionId, onAddTerminal, showPreviewToggle = false, onBackToPreview }: Props): JSX.Element {
   const t = useT();
   const [children, setChildren] = useState<Record<string, FsNode[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -683,13 +686,25 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
       }}
       onDrop={onDrop}
     >
-      <div className="flex items-center justify-between px-2 py-1.5">
+      <div className="flex min-w-0 items-center justify-between gap-1 px-2 py-1.5">
         <Tip content={multi ? roots.join('\n') : primary}>
-          <span className="truncate font-mono text-[11px] text-ink-faint">
+          <span className="block min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint">
             {multi ? t('treeProjectCount', { n: roots.length }) : pathBaseName(primary)}
           </span>
         </Tip>
         <div className="flex shrink-0 items-center gap-0.5">
+          {showPreviewToggle && onBackToPreview && (
+            <Tip content={t('wsBackToPreview')}>
+              <button
+                type="button"
+                aria-label={t('wsBackToPreview')}
+                onClick={onBackToPreview}
+                className="flex h-6 w-6 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              >
+                <ArrowLeft size={14} />
+              </button>
+            </Tip>
+          )}
           <Tip content={t('treeNewFile')}>
             <button
               onClick={() => beginCreate(getTargetDir(), 'file')}
@@ -718,15 +733,15 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
         </div>
       </div>
       {/* 搜索过滤 — 顶部固定，不随树滚动 */}
-      <div className="flex items-center gap-1 px-2 pb-1">
-        <div className="relative flex flex-1 items-center">
+      <div className="flex min-w-0 items-center gap-1 px-2 pb-1">
+        <div className="relative flex min-w-0 flex-1 items-center">
           <Search size={12} className="pointer-events-none absolute left-2 text-ink-faint" />
           <input
             type="text"
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder={t('treeSearch')}
-            className="h-7 w-full rounded-md border border-line bg-bg-input pl-7 pr-7 text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
+            className="h-7 w-full min-w-0 rounded-md border border-line bg-bg-input pl-7 pr-7 text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
           />
           {filter && (
             <Tip content={t('treeSearchClear')}>

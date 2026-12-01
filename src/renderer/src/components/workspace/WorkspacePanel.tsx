@@ -15,7 +15,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { Check, ChevronRight, GitCommitHorizontal, Info, RotateCcw, X } from 'lucide-react';
+import { ArrowLeft, Check, ChevronRight, GitCommitHorizontal, Info, RotateCcw, X } from 'lucide-react';
 
 import type { DiffComment } from '@shared/types';
 import type { SessionChangeEntry } from '@shared/ipc';
@@ -31,39 +31,26 @@ import FileTree, { ownerRoot } from './FileTree';
 import FilePreview from './FilePreview';
 import DiffView from './DiffView';
 import { BrandHero } from '../brand';
+import {
+  CHANGES_MINI_MAX,
+  CHANGES_MINI_MIN,
+  CHANGES_MINI_DEF,
+  PANE_DIVIDER_W,
+  TREE_MINI_DEF,
+  TREE_MINI_MAX,
+  TREE_MINI_MIN,
+  derivePaneLayout,
+} from './panelPaneWidths';
 import { FileLabel } from '../changedFilePath';
 import { ChangeEntryChips, changeEntryTips } from '../ChangesBar';
 import { Tip } from '../Tip';
 import { changeStatCh, DiffStat } from '../changeStats';
 
-/** 预览打开时文件树的最小可见宽度（px）——与变更清单下限同口径：
- *  再窄扣除 padding/箭头/图标后文件名不可读。 */
-const TREE_MINI_MIN = 180;
-/** 预览打开时文件树的最大可接受宽度（px）。 */
-const TREE_MINI_MAX = 320;
-/** 预览打开时文件树宽度的兜底默认（px）——正常恒从 settings.treeMiniWidth 取。 */
-const TREE_MINI_DEF = 240;
-
-/** diff 打开时变更清单的最小宽度（px）——文件名 + 状态 + 统计不能挤在一起。 */
-const CHANGES_MINI_MIN = 180;
-/** diff 打开时变更清单的最大可接受宽度（px）。 */
-const CHANGES_MINI_MAX = 360;
-/** diff 打开时变更清单宽度的默认值（px）。 */
-const CHANGES_MINI_DEF = 240;
-const CHANGES_MINI_LS_KEY = 'cs.changesWidthPreview';
-
-/** 详情与左侧栏之间拖拽把手的实际宽度（w-1 = 4px）。 */
-const PANE_DIVIDER_W = 4;
-
-/** 文件预览面板的期望最小宽度（px）。 */
-const PREVIEW_MIN = 280;
-/** diff 对照面板的期望最小宽度（px）。 */
-const DIFF_MIN = 220;
-/** 变更列表头切换到紧凑摘要与图标化批量按钮的宽度阈值（px）：
- *  低于此值时多段长汇总或「全部接受/全部回退」文字钮会把单行顶栏挤折行。 */
-const CHANGES_HEADER_COMPACT_W = 400;
-
 const clampPane = (v: number, min: number, max: number): number => Math.max(min, Math.min(max, v));
+
+const CHANGES_MINI_LS_KEY = 'cs.changesWidthPreview';
+/** 变更列表头切换到紧凑摘要与图标化批量按钮的宽度阈值（px）。 */
+const CHANGES_HEADER_COMPACT_W = 400;
 
 
 const readChangesMiniWidth = (): number => {
@@ -153,17 +140,25 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   const paneMin = tab === 'files' ? TREE_MINI_MIN : CHANGES_MINI_MIN;
   const paneMax = tab === 'files' ? TREE_MINI_MAX : CHANGES_MINI_MAX;
   const panePreviewWidth = tab === 'files' ? treePreviewWidth : changesPreviewWidth;
-  const previewTargetMin = tab === 'files' ? PREVIEW_MIN : DIFF_MIN;
 
-  // 当预览/diff 打开时：左侧栏收窄为当前 tab 的偏好宽度，详情填满当前面板的剩余空间；
-  // 总宽严格等于 treeWidth（= panelWidth），不向外撑宽 dock。
-  // 面板过窄时优先保住左侧栏最小宽度，详情压缩占用余量。
-  const effectiveTreeWidth = hasPreview
-    ? Math.max(paneMin, Math.min(panePreviewWidth, Math.max(0, treeWidth - previewTargetMin - PANE_DIVIDER_W)))
-    : treeWidth;
-  const effectivePreviewWidth = hasPreview
-    ? Math.max(0, treeWidth - effectiveTreeWidth - PANE_DIVIDER_W)
-    : 0;
+  // 窄态单栏仅在当前 WorkspacePanel 内生效，绝不写回 settings / rightDockLayoutStore。
+  // 列表页与详情页始终挂载，用 width: 0 + overflow-clip 保活目录、搜索词、滚动位置与草稿。
+  const [narrowShowList, setNarrowShowList] = useState(false);
+  const paneLayout = derivePaneLayout({
+    tab,
+    panelWidth: treeWidth,
+    hasPreview,
+    preferPaneWidth: panePreviewWidth,
+    showListInSingle: narrowShowList,
+  });
+  const mode = paneLayout.mode;
+  const effectiveTreeWidth = paneLayout.listWidth;
+  const effectivePreviewWidth = paneLayout.previewWidth;
+
+  // 双栏或无详情时列表必须可见；恢复到宽屏/关闭详情后自动回到详情优先态。
+  useEffect(() => {
+    if (!hasPreview || mode === 'split') setNarrowShowList(false);
+  }, [hasPreview, mode]);
 
   // AI 正文文件 chip 点击信号：打开该文件预览并消费清除（ChatView 只负责
   // 开 files tab 不清除 — 保证点击时 dock 未挂载也能在挂载后落地）。
@@ -313,17 +308,38 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
       });
   };
 
+  const previewPaneHidden = mode === 'single' && narrowShowList;
+  const listPaneHidden = mode === 'single' && !narrowShowList;
+
   return (
     <>
       {/* 详情面板：files tab → 文件预览；changes tab → diff 对照。
           两个视图在打开后都保持挂载，只随 tab 切换 hidden/显示，因此各自的
-          编辑草稿、折叠、滚动状态都不会因为切换 files↔changes 而丢失。 */}
+          编辑草稿、折叠、滚动状态都不会因为切换 files↔changes 而丢失。
+          窄态让位用 width: 0 + overflow-clip，绝不用 display:none/卸载。 */}
       {openFile && (
         <aside
-          className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 sheet-in flex-col border-r border-line bg-bg`}
-          style={tab === 'files' ? { width: effectivePreviewWidth } : undefined}
+          data-workspace-pane="preview"
+          data-pane-mode={mode}
+          aria-hidden={tab !== 'files' || previewPaneHidden || undefined}
+          className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 overflow-clip sheet-in flex-col border-r border-line bg-bg${previewPaneHidden ? ' pointer-events-none' : ''}`}
+          style={tab === 'files' ? { width: previewPaneHidden ? 0 : effectivePreviewWidth } : undefined}
         >
-          <FilePreview key={`${sessionId}:${openFile.path}`} path={openFile.path} root={ownerRoot(openFile.path, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}|${fsProbeNonce}`} initialLine={openFile.line} initialLineNonce={openFile.lineNonce} hidden={hidden || tab !== 'files'} readOnly={!isPathInsideAnyRoot(openFile.path, roots)} onClose={() => setWorkspaceView(sessionId, { file: null })} />
+          <FilePreview
+            key={`${sessionId}:${openFile.path}`}
+            path={openFile.path}
+            root={ownerRoot(openFile.path, roots)}
+            showRootName={roots.length > 1}
+            sessionId={sessionId}
+            reloadKey={`${previewReloadKey}|${changesNonce}|${fsProbeNonce}`}
+            initialLine={openFile.line}
+            initialLineNonce={openFile.lineNonce}
+            hidden={hidden || tab !== 'files' || previewPaneHidden}
+            readOnly={!isPathInsideAnyRoot(openFile.path, roots)}
+            showListToggle={mode === 'single'}
+            onShowList={() => setNarrowShowList(true)}
+            onClose={() => setWorkspaceView(sessionId, { file: null })}
+          />
         </aside>
       )}
       {openDiff && !openDiffUntracked && !openDiffDeferred && (() => {
@@ -331,8 +347,11 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
         const openDiffAccepted = openDiffEntry ? openDiffEntry.status === 'accepted' : Boolean(openDiff.accepted);
         return (
           <aside
-            className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 sheet-in flex-col border-r border-line bg-bg`}
-            style={tab === 'changes' ? { width: effectivePreviewWidth } : undefined}
+            data-workspace-pane="diff"
+            data-pane-mode={mode}
+            aria-hidden={tab !== 'changes' || previewPaneHidden || undefined}
+            className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 overflow-clip sheet-in flex-col border-r border-line bg-bg${previewPaneHidden ? ' pointer-events-none' : ''}`}
+            style={tab === 'changes' ? { width: previewPaneHidden ? 0 : effectivePreviewWidth } : undefined}
           >
             <DiffView
               sessionId={sessionId}
@@ -342,16 +361,19 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
               gitState={openDiffEntry?.gitState}
               root={ownerRoot(openDiff.path, roots)}
               showRootName={roots.length > 1}
+              showListToggle={mode === 'single'}
+              onShowList={() => setNarrowShowList(true)}
               onClose={() => setWorkspaceView(sessionId, { diff: null })}
               onRevert={() => doRevert(openDiff.path, false, () => setWorkspaceView(sessionId, { diff: null }))}
             />
           </aside>
         );
       })()}
-      {hasPreview && (
+      {hasPreview && mode === 'split' && (
         <>
           {/* 预览与树/变更清单之间的拖拽把手 — 调整当前 tab 的左侧栏收窄宽度 */}
           <div
+            data-workspace-divider=""
             onPointerDown={(e) => {
               treeDrag.current = { startX: e.clientX, startW: panePreviewWidth };
               (e.target as HTMLElement).setPointerCapture(e.pointerId);
@@ -378,14 +400,29 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
           这里不设 width transition：详情挂载瞬间若左栏仍在过渡，总宽会短暂超过
           panelWidth，把中间对话区挤动一下再弹回（用户可见跳变）。 */}
       <aside
-        className="flex min-h-0 min-w-0 shrink-0 flex-col bg-bg"
-        style={{ width: effectiveTreeWidth }}
+        data-workspace-pane="list"
+        data-pane-mode={mode}
+        aria-hidden={listPaneHidden || undefined}
+        className={`flex min-h-0 min-w-0 shrink-0 flex-col overflow-clip bg-bg${listPaneHidden ? ' pointer-events-none' : ''}`}
+        style={{ width: listPaneHidden ? 0 : effectiveTreeWidth }}
       >
         {/* 文件↔变更切换：keyed wrapper 保证每次切换重播 panel-in 滑入动画
             （FileTree/ChangesList 本就随三元切换卸载重挂，动画不引入额外状态损失） */}
         <div key={tab} className="panel-in flex h-full min-h-0 flex-col">
           {tab === 'files' ? (
-            <FileTree roots={roots} activeRoot={activeRoot ?? roots[0] ?? ''} activePath={activePath} onOpenFile={(p) => { setWorkspaceView(sessionId, { file: { path: p } }); }} sessionId={sessionId} onAddTerminal={onAddTerminal} />
+            <FileTree
+              roots={roots}
+              activeRoot={activeRoot ?? roots[0] ?? ''}
+              activePath={activePath}
+              onOpenFile={(p) => {
+                setNarrowShowList(false);
+                setWorkspaceView(sessionId, { file: { path: p } });
+              }}
+              sessionId={sessionId}
+              onAddTerminal={onAddTerminal}
+              showPreviewToggle={hasPreview && mode === 'single' && narrowShowList}
+              onBackToPreview={() => setNarrowShowList(false)}
+            />
           ) : (
             <ChangesList
               changes={changes}
@@ -396,12 +433,15 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
               onRevert={(path) => doRevert(path)}
               onDismissConflicts={() => setRevertConflicts([])}
               onOpen={(p, accepted) => {
+                setNarrowShowList(false);
                 setWorkspaceView(sessionId, { diff: { path: p, external: false, accepted } });
               }}
               onRefresh={onRefreshChanges}
               detailOpen={hasPreview}
               panelWidth={effectiveTreeWidth}
               readOnly={archived}
+              showPreviewToggle={hasPreview && mode === 'single' && narrowShowList}
+              onBackToPreview={() => setNarrowShowList(false)}
             />
           )}
         </div>
@@ -523,6 +563,8 @@ function ChangesList({
   detailOpen = false,
   panelWidth = 520,
   readOnly = false,
+  showPreviewToggle = false,
+  onBackToPreview,
 }: {
   changes: SessionChangeEntry[];
   loading: boolean;
@@ -542,6 +584,9 @@ function ChangesList({
   panelWidth?: number;
   /** 已归档会话：保留查看与接受，隐藏一切回退/撤销回退操作。 */
   readOnly?: boolean;
+  /** 窄态单栏显示变更列表时，提供一键返回原 diff 的入口。 */
+  showPreviewToggle?: boolean;
+  onBackToPreview?: () => void;
 }): JSX.Element {
   const t = useT();
   // 全部回退是不可逆写盘，用两次点击确认（3s 自动撤销）。
@@ -814,8 +859,20 @@ function ChangesList({
     <div className="flex h-full flex-col">
       <div
         data-changes-header=""
-        className="flex min-h-[39px] min-w-0 shrink-0 items-center gap-2 border-b border-line px-3 py-2 text-ui"
+        className="flex min-h-[39px] min-w-0 shrink-0 items-center gap-2 overflow-clip border-b border-line px-3 py-2 text-ui"
       >
+        {showPreviewToggle && onBackToPreview && (
+          <Tip content={t('wsBackToDiff')}>
+            <button
+              type="button"
+              aria-label={t('wsBackToDiff')}
+              onClick={onBackToPreview}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <ArrowLeft size={14} />
+            </button>
+          </Tip>
+        )}
         {headerSummary.showCommitIcon ? (
           <span className={`flex min-w-0 items-center gap-1.5 font-medium ${headerSummary.toneClass}`}>
             <GitCommitHorizontal size={13} className="shrink-0" />

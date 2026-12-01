@@ -13,7 +13,7 @@ import { closeSearchPanel, openSearchPanel, searchPanelOpen } from '@codemirror/
 import { Compartment, RangeSet, StateEffect, StateField } from '@codemirror/state';
 import { computeStickyChain, vsFindSearch } from './cmFindPanel';
 import { EditorView, GutterMarker, ViewPlugin, highlightTrailingWhitespace, keymap, lineNumberMarkers, type DecorationSet, type ViewUpdate } from '@codemirror/view';
-import { Code2, Eye, ExternalLink, MessageSquarePlus, Pencil, Save, WrapText, X } from 'lucide-react';
+import { ArrowLeft, Code2, Eye, ExternalLink, MessageSquarePlus, MoreHorizontal, Pencil, Save, WrapText, X } from 'lucide-react';
 
 import type { GitBaseContent } from '@shared/ipc';
 import { useChatStore, pathKeyEq, type FilePreviewViewState } from '../../store/chatStore';
@@ -21,6 +21,7 @@ import { BrandSpinner } from '../brand';
 import { FileLabel } from '../changedFilePath';
 import { useT } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
+import { useMenuAnimation } from '../../hooks/useMenuAnimation';
 import { copyText } from '../../lib/clipboard';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { anyOverlayOpen } from '../../shortcuts';
@@ -31,6 +32,8 @@ import {
   isBuiltinBrowserDocumentPath,
 } from '@shared/localLinks';
 import { Tip } from '../Tip';
+import PopoverSurface from '../PopoverSurface';
+import { useCompactHeader } from './panelPaneWidths';
 // 「用外部程序打开」图标与目标清单真源（与 rail / 侧栏菜单共用同一份，
 // 此前这里用 lucide 单色线稿、Git Bash 用通用 Git 红标，与另一处菜单两副样子）。
 import { OPEN_TARGETS } from '../openTargetIcons';
@@ -133,13 +136,17 @@ interface Props {
   hidden?: boolean;
   /** 工作区外只读文档（如引擎产物目录下的计划/报告）：隐藏编辑入口、禁写盘与 git 基准查询。 */
   readOnly?: boolean;
+  /** 窄态单栏模式下展示「显示文件树」入口。 */
+  showListToggle?: boolean;
+  onShowList?: () => void;
   onClose: () => void;
 }
 
 type Mode = 'preview' | 'source' | 'edit';
 
-export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, initialLine, initialLineNonce, hidden = false, readOnly = false, onClose }: Props): JSX.Element {
+export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, initialLine, initialLineNonce, hidden = false, readOnly = false, showListToggle = false, onShowList, onClose }: Props): JSX.Element {
   const t = useT();
+  const { ref: headerRef, compact } = useCompactHeader<HTMLDivElement>();
   const [text, setText] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [truncated, setTruncated] = useState(false);
@@ -1101,80 +1108,127 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     });
   }, [mode]);
 
+  const closePreview = (): void => {
+    if (dirty) setUnsavedAsk('close');
+    else {
+      clearPersistedView();
+      onClose();
+    }
+  };
+
   return (
     <div data-file-preview-ready={!hidden && !imageUrl && !binary ? '' : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="flex min-w-0 items-center gap-1 px-3 pb-1 pt-2">
+      <div ref={headerRef} data-file-preview-header="" className="flex min-w-0 shrink-0 items-center gap-1 overflow-clip px-3 pb-1 pt-2">
+        {showListToggle && onShowList && (
+          <Tip content={t('wsShowFileTree')}>
+            <button
+              type="button"
+              data-action="show-list"
+              aria-label={t('wsShowFileTree')}
+              onClick={onShowList}
+              className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <ArrowLeft size={13} />
+            </button>
+          </Tip>
+        )}
         {/* 截断只发生在弱化目录前缀，文件名不足时再省略（与 ChangesList 同组件同口径）。
             orphan（磁盘已删）→ 划线 + 降透明（VS Code strikethrough 同款语义）。 */}
         <span className={`min-w-0 flex-1 font-mono text-[12.5px] text-ink${deleted ? ' line-through opacity-60' : ''}`}>
           <FileLabel path={path} name={fileName} root={root} showRootName={showRootName} />
         </span>
-        {gitBase?.status && (
-          <span className={`shrink-0 rounded px-1.5 py-[1px] font-mono text-[10px] font-bold ${GIT_BADGE_CLS[gitBase.status] ?? 'text-ink-faint'}`}>
-            {gitBase.status}
-          </span>
-        )}
-        {canPreview && mode !== 'edit' && !imageUrl && !binary && (
-          <IconBtn
-            title={mode === 'preview' ? t('fpViewSource') : t('fpPreview')}
-            onClick={() => {
-              setFindOpen(false);
-              setMode(mode === 'preview' ? 'source' : 'preview');
-            }}
-          >
-            {mode === 'preview' ? <Code2 size={13} /> : <Eye size={13} />}
-          </IconBtn>
-        )}
-        {!readOnly && !imageUrl && !binary &&
-          (mode !== 'edit' ? (
-            <IconBtn data-action="edit" title={t('fpEdit')} onClick={() => void enterEdit()}>
-              {loadingFull ? <BrandSpinner size={13} color="var(--accent)" /> : <Pencil size={13} />}
+        {compact ? (
+          <>
+            <FilePreviewMoreMenu
+              path={path}
+              sessionId={sessionId}
+              mode={mode}
+              canPreview={canPreview}
+              imageUrl={imageUrl}
+              binary={binary}
+              readOnly={readOnly}
+              archived={archived}
+              deleted={deleted}
+              loadingFull={loadingFull}
+              saving={saving}
+              dirty={dirty}
+              wrap={wrap}
+              gitStatus={gitBase?.status}
+              onToggleSource={() => {
+                setFindOpen(false);
+                setMode(mode === 'preview' ? 'source' : 'preview');
+              }}
+              onEnterEdit={() => void enterEdit()}
+              onToggleWrap={toggleWrap}
+              onSave={() => void save()}
+              onExitEdit={exitEdit}
+              onAddToChat={addFileToChat}
+            />
+            <IconBtn data-action="close" title={t('close')} onClick={closePreview}>
+              <X size={13} />
             </IconBtn>
-          ) : (
-            <>
-              <IconBtn title={t('fpWordWrap')} onClick={toggleWrap} accent={wrap}>
-                <WrapText size={13} />
-              </IconBtn>
+          </>
+        ) : (
+          <>
+            {gitBase?.status && (
+              <span className={`shrink-0 rounded px-1.5 py-[1px] font-mono text-[10px] font-bold ${GIT_BADGE_CLS[gitBase.status] ?? 'text-ink-faint'}`}>
+                {gitBase.status}
+              </span>
+            )}
+            {canPreview && mode !== 'edit' && !imageUrl && !binary && (
               <IconBtn
-                title={saving ? t('fpSaving') : dirty ? t('fpSave') : t('fpNoChanges')}
-                onClick={() => void save()}
-                disabled={saving || !dirty}
-                accent={dirty && !saving}
+                title={mode === 'preview' ? t('fpViewSource') : t('fpPreview')}
+                onClick={() => {
+                  setFindOpen(false);
+                  setMode(mode === 'preview' ? 'source' : 'preview');
+                }}
               >
-                {saving ? <BrandSpinner size={13} color="var(--accent)" /> : <Save size={13} />}
+                {mode === 'preview' ? <Code2 size={13} /> : <Eye size={13} />}
               </IconBtn>
-              <IconBtn title={t('fpExitEdit')} onClick={exitEdit}>
-                <Eye size={13} />
-              </IconBtn>
-            </>
-          ))}
-        <IconBtn
-          data-action="add-to-chat"
-          title={archived ? t('archivedActionDisabled') : t('addToChat')}
-          disabled={archived || deleted}
-          onClick={addFileToChat}
-        >
-          <MessageSquarePlus size={13} />
-        </IconBtn>
-        <OpenInMenu path={path} sessionId={sessionId} />
-        <IconBtn
-          title={t('close')}
-          onClick={() => {
-            if (dirty) setUnsavedAsk('close');
-            else {
-              clearPersistedView();
-              onClose();
-            }
-          }}
-        >
-          <X size={13} />
-        </IconBtn>
+            )}
+            {!readOnly && !imageUrl && !binary &&
+              (mode !== 'edit' ? (
+                <IconBtn data-action="edit" title={t('fpEdit')} onClick={() => void enterEdit()}>
+                  {loadingFull ? <BrandSpinner size={13} color="var(--accent)" /> : <Pencil size={13} />}
+                </IconBtn>
+              ) : (
+                <>
+                  <IconBtn title={t('fpWordWrap')} onClick={toggleWrap} accent={wrap}>
+                    <WrapText size={13} />
+                  </IconBtn>
+                  <IconBtn
+                    title={saving ? t('fpSaving') : dirty ? t('fpSave') : t('fpNoChanges')}
+                    onClick={() => void save()}
+                    disabled={saving || !dirty}
+                    accent={dirty && !saving}
+                  >
+                    {saving ? <BrandSpinner size={13} color="var(--accent)" /> : <Save size={13} />}
+                  </IconBtn>
+                  <IconBtn title={t('fpExitEdit')} onClick={exitEdit}>
+                    <Eye size={13} />
+                  </IconBtn>
+                </>
+              ))}
+            <IconBtn
+              data-action="add-to-chat"
+              title={archived ? t('archivedActionDisabled') : t('addToChat')}
+              disabled={archived || deleted}
+              onClick={addFileToChat}
+            >
+              <MessageSquarePlus size={13} />
+            </IconBtn>
+            <OpenInMenu path={path} sessionId={sessionId} />
+            <IconBtn data-action="close" title={t('close')} onClick={closePreview}>
+              <X size={13} />
+            </IconBtn>
+          </>
+        )}
       </div>
 
       {truncated && <div className="bg-warn/10 px-2 py-1 text-[11px] text-warn">{t('fpTooLarge')}</div>}
       {error && <div className="bg-err/10 px-2 py-1 text-[11px] text-err">{error}</div>}
       {conflict !== null && (
-        <div className="flex items-center gap-2 bg-warn/10 px-2 py-1.5 text-[11px] text-warn">
+        <div className="flex flex-wrap items-center gap-2 bg-warn/10 px-2 py-1.5 text-[11px] text-warn">
           <span className="min-w-0 flex-1">{t('fpConflict')}</span>
           <button
             onClick={() => {
@@ -1193,7 +1247,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       )}
 
       {deleted && (
-        <div className="flex items-center gap-2 bg-err/10 px-2 py-1.5 text-[11px] text-err">
+        <div className="flex flex-wrap items-center gap-2 bg-err/10 px-2 py-1.5 text-[11px] text-err">
           <span className="min-w-0 flex-1">{dirty ? t('fpDeletedDirty') : t('fpDeletedClean')}</span>
           {dirty ? (
             <>
@@ -1426,54 +1480,261 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   );
 }
 
+function FilePreviewMoreMenu({
+  path,
+  sessionId,
+  mode,
+  canPreview,
+  imageUrl,
+  binary,
+  readOnly,
+  archived,
+  deleted,
+  loadingFull,
+  saving,
+  dirty,
+  wrap,
+  gitStatus,
+  onToggleSource,
+  onEnterEdit,
+  onToggleWrap,
+  onSave,
+  onExitEdit,
+  onAddToChat,
+}: {
+  path: string;
+  sessionId: string;
+  mode: Mode;
+  canPreview: boolean;
+  imageUrl: string | null;
+  binary: boolean;
+  readOnly: boolean;
+  archived: boolean;
+  deleted: boolean;
+  loadingFull: boolean;
+  saving: boolean;
+  dirty: boolean;
+  wrap: boolean;
+  gitStatus?: string;
+  onToggleSource: () => void;
+  onEnterEdit: () => void;
+  onToggleWrap: () => void;
+  onSave: () => void;
+  onExitEdit: () => void;
+  onAddToChat: () => void;
+}): JSX.Element {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const { menuOpen, leaving } = useMenuAnimation(open);
+  useEscClose(open, () => setOpen(false));
+  const close = (): void => setOpen(false);
+  const run = (fn: () => void) => () => {
+    close();
+    fn();
+  };
+
+  const builtinOk = isBuiltinBrowserDocumentPath(path);
+  const browserOk = isBrowserDocumentPath(path);
+  const openBrowser = (): void => {
+    close();
+    if (builtinOk) void useChatStore.getState().webOpenInPanel(sessionId, fileUrlFromPath(path));
+    else void window.cyberslots.openIn('browser', path);
+  };
+
+  const item = (
+    action: string,
+    label: string,
+    icon: JSX.Element,
+    onClick: () => void,
+    disabled = false,
+    hint?: string,
+  ): JSX.Element => (
+    <button
+      key={action}
+      type="button"
+      role="menuitem"
+      data-action={action}
+      disabled={disabled}
+      onClick={onClick}
+      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-ink transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40"
+    >
+      <span className="flex w-4 shrink-0 items-center justify-center text-ink-soft">{icon}</span>
+      <span className="min-w-0 flex-1 truncate">{label}</span>
+      {hint && <span className="shrink-0 font-mono text-[10px] text-ink-faint">{hint}</span>}
+    </button>
+  );
+
+  return (
+    <>
+      <Tip content={t('moreActions')}>
+        <button
+          ref={triggerRef}
+          type="button"
+          data-action="more-menu"
+          aria-label={t('moreActions')}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className={`shrink-0 rounded-md p-1 transition hover:bg-bg-hover hover:text-ink ${open ? 'text-ink' : 'text-ink-faint'}`}
+        >
+          <MoreHorizontal size={14} />
+        </button>
+      </Tip>
+      <PopoverSurface
+        open={menuOpen}
+        leaving={leaving}
+        anchorRef={triggerRef}
+        align="bottom-end"
+        gap={4}
+        fitViewport
+        z="z-20"
+        backdropZ="z-10"
+        onDismiss={close}
+        source="filePreviewMore"
+        className="max-h-[min(70vh,var(--popover-avail-h,70vh))] w-max min-w-44 max-w-[min(18rem,calc(100vw-16px))] overflow-y-auto overscroll-contain scroll-quiet rounded-[14px] border border-line/70 bg-bg-input p-1.5 shadow-xl"
+      >
+        <div data-menu="file-preview-more" role="menu" aria-label={t('moreActions')}>
+          {gitStatus && (
+            <div className="flex items-center justify-between gap-3 px-2 py-1 text-[11px] text-ink-faint">
+              <span>Git</span>
+              <span className="rounded bg-bg-hover px-1.5 py-0.5 font-mono text-[10px] font-bold text-ink-soft">{gitStatus}</span>
+            </div>
+          )}
+          {canPreview && mode !== 'edit' && !imageUrl && !binary && item(
+            'more-toggle-source',
+            mode === 'preview' ? t('fpViewSource') : t('fpPreview'),
+            mode === 'preview' ? <Code2 size={13} /> : <Eye size={13} />,
+            run(onToggleSource),
+          )}
+          {!readOnly && !imageUrl && !binary && mode !== 'edit' && item(
+            'more-edit',
+            t('fpEdit'),
+            loadingFull ? <BrandSpinner size={13} color="var(--accent)" /> : <Pencil size={13} />,
+            run(onEnterEdit),
+          )}
+          {!readOnly && !imageUrl && !binary && mode === 'edit' && (
+            <>
+              {item('more-word-wrap', t('fpWordWrap'), <WrapText size={13} />, run(onToggleWrap), false, wrap ? 'Alt+Z' : undefined)}
+              {item(
+                'more-save',
+                saving ? t('fpSaving') : dirty ? t('fpSave') : t('fpNoChanges'),
+                saving ? <BrandSpinner size={13} color="var(--accent)" /> : <Save size={13} />,
+                run(onSave),
+                saving || !dirty,
+              )}
+              {item('more-exit-edit', t('fpExitEdit'), <Eye size={13} />, run(onExitEdit))}
+            </>
+          )}
+          <div className="my-1 border-t border-line/50" />
+          {item(
+            'more-add-to-chat',
+            archived ? t('archivedActionDisabled') : t('addToChat'),
+            <MessageSquarePlus size={13} />,
+            run(onAddToChat),
+            archived || deleted,
+          )}
+          <div className="my-1 border-t border-line/50" />
+          <div className="px-2 py-1 text-[10px] uppercase tracking-wide text-ink-faint">{t('railOpenIn')}</div>
+          {browserOk && item(
+            builtinOk ? 'more-open-in-panel' : 'more-open-in-browser',
+            builtinOk ? t('railOpenInBuiltin') : t('railOpenInSystem'),
+            <ExternalLink size={14} />,
+            openBrowser,
+          )}
+          {OPEN_TARGETS.map((tg) => item(
+            `more-open-in-${tg.id}`,
+            tg.labelKey ? t(tg.labelKey) : tg.label,
+            <tg.icon size={15} />,
+            () => {
+              close();
+              void window.cyberslots.openIn(tg.id, path);
+            },
+          ))}
+        </div>
+      </PopoverSurface>
+    </>
+  );
+}
+
 function OpenInMenu({ path, sessionId }: { path: string; sessionId: string }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const { menuOpen, leaving } = useMenuAnimation(open);
+  useEscClose(open, () => setOpen(false));
+  const close = (): void => setOpen(false);
   // 浏览器入口与聊天链接同一道闸（见 @shared/localLinks）：只有浏览器能渲染的类型才
   // 出现在菜单里 —— md / txt / 代码等在浏览器里只会显示原始文本，预览面板才是归宿；
   // PDF 内置浏览器不渲染（WCV 未启用 Chromium PDF 阅读器），只给系统浏览器。
   const builtinOk = isBuiltinBrowserDocumentPath(path);
   const browserOk = isBrowserDocumentPath(path);
   const openBrowser = (): void => {
-    setOpen(false);
+    close();
     if (builtinOk) void useChatStore.getState().webOpenInPanel(sessionId, fileUrlFromPath(path));
     else void window.cyberslots.openIn('browser', path);
   };
   return (
-    <div className="relative shrink-0">
-      <IconBtn title={t('railOpenIn')} onClick={() => setOpen(!open)}>
-        <ExternalLink size={13} />
-      </IconBtn>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
-          <div className="absolute right-0 top-7 z-20 min-w-36 rounded-lg border border-line bg-bg-input py-1 shadow-lg">
-            {browserOk && (
-              <button
-                onClick={openBrowser}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
-              >
-                <ExternalLink size={16} className="text-ink-softer" />
-                {builtinOk ? t('railOpenInBuiltin') : t('railOpenInSystem')}
-              </button>
-            )}
-            {OPEN_TARGETS.map((tg) => (
-              <button
-                key={tg.id}
-                onClick={() => {
-                  setOpen(false);
-                  void window.cyberslots.openIn(tg.id, path);
-                }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
-              >
-                <tg.icon size={16} />
-                {tg.labelKey ? t(tg.labelKey) : tg.label}
-              </button>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
+    <>
+      <Tip content={t('railOpenIn')}>
+        <button
+          ref={triggerRef}
+          type="button"
+          data-action="open-in"
+          aria-label={t('railOpenIn')}
+          aria-haspopup="menu"
+          aria-expanded={open}
+          onClick={() => setOpen((v) => !v)}
+          className={`shrink-0 rounded-md p-1 transition hover:bg-bg-hover hover:text-ink ${open ? 'text-ink' : 'text-ink-faint'}`}
+        >
+          <ExternalLink size={13} />
+        </button>
+      </Tip>
+      <PopoverSurface
+        open={menuOpen}
+        leaving={leaving}
+        anchorRef={triggerRef}
+        align="bottom-end"
+        gap={4}
+        fitViewport
+        z="z-20"
+        backdropZ="z-10"
+        onDismiss={close}
+        source="filePreviewOpenIn"
+        className="min-w-36 max-h-[min(70vh,var(--popover-avail-h,70vh))] overflow-y-auto overscroll-contain scroll-quiet rounded-lg border border-line bg-bg-input py-1 shadow-lg"
+      >
+        <div data-menu="file-preview-open-in" role="menu" aria-label={t('railOpenIn')}>
+          {browserOk && (
+            <button
+              type="button"
+              role="menuitem"
+              data-action="open-in-browser"
+              onClick={openBrowser}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+            >
+              <ExternalLink size={16} className="text-ink-softer" />
+              {builtinOk ? t('railOpenInBuiltin') : t('railOpenInSystem')}
+            </button>
+          )}
+          {OPEN_TARGETS.map((tg) => (
+            <button
+              key={tg.id}
+              type="button"
+              role="menuitem"
+              data-action={`open-in-${tg.id}`}
+              onClick={() => {
+                close();
+                void window.cyberslots.openIn(tg.id, path);
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+            >
+              <tg.icon size={16} />
+              {tg.labelKey ? t(tg.labelKey) : tg.label}
+            </button>
+          ))}
+        </div>
+      </PopoverSurface>
+    </>
   );
 }
 
