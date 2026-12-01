@@ -32,12 +32,16 @@ export interface ApprovalBrokerCfg {
   send: (envelope: EngineEventEnvelope) => void;
   /** 「本会话允许」授权记忆（服务侧持有与清空；本模块只写不读）。 */
   grants: GrantMemory;
+  /** 挂起审批集合变动通知（入队 / 应答 / 超时 / 回收），供面板状态即时投影。 */
+  onPendingChange?: () => void;
 }
 
 export interface ApprovalRequest {
   sessionId: string;
   /** 已构建好的 permission.request 信封（requestId 由服务侧生成并带域前缀）。 */
   envelope: EngineEventEnvelope;
+  /** 人类可读摘要（供多会话活动投影只读消费；缺省回退信封 title）。 */
+  summary?: string;
   /** 「本会话允许」应答时写入记忆的键（grantKey 产出；undefined = 不可归键不记忆）。 */
   memKey?: string;
   /** 「本会话允许全部」应答时写入的域级键（writeAllGrantKey 产出；undefined = 不提供该档）。 */
@@ -49,8 +53,17 @@ export interface ApprovalRequest {
 /** 「本会话允许全部」的选项 id：一次应答写入域级键（覆盖该域全部工具）。 */
 export const ALLOW_SESSION_ALL_OPTION_ID = 'allow_session_all';
 
+export interface PendingApprovalSnapshot {
+  requestId: string;
+  sessionId: string;
+  summary: string;
+  requestedAt: number;
+}
+
 interface PendingApproval {
   sessionId: string;
+  summary: string;
+  requestedAt: number;
   resolve: (approved: boolean) => void;
   timer: NodeJS.Timeout;
   memKey?: string;
@@ -63,6 +76,16 @@ export class ApprovalBroker {
 
   constructor(private readonly cfg: ApprovalBrokerCfg) {}
 
+  /** 通知待审队列快照变化（如控制面板实时投影）；绝不允许回调抛错破坏审批结算路径。 */
+  private notifyPendingChange(): void {
+    if (!this.cfg.onPendingChange) return;
+    try {
+      this.cfg.onPendingChange();
+    } catch (err) {
+      log.warn(this.cfg.scope, 'approval pending callback failed', undefined, err);
+    }
+  }
+
   /** 发送审批卡并挂起等待：应答/超时/会话回收/关停任一收尾路径都会 resolve。
    *  信封不是 permission.request（调用方误用）时 fail-closed：不发送、直接拒绝。 */
   request(o: ApprovalRequest): Promise<boolean> {
@@ -74,16 +97,21 @@ export class ApprovalBroker {
       return Promise.resolve(false);
     }
     const requestId = ev.requestId;
+    const summary = o.summary ?? ev.browserAction?.summary ?? ev.title;
+    const requestedAt = Date.now();
     this.cfg.send(o.envelope);
-    return new Promise<boolean>((resolve) => {
+    const p = new Promise<boolean>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
         this.emitResolved(o.sessionId, requestId, undefined);
         log.warn(this.cfg.scope, 'approval timed out', { requestId, sessionId: o.sessionId });
         resolve(false);
+        this.notifyPendingChange();
       }, this.cfg.timeoutMs);
       this.pending.set(requestId, {
         sessionId: o.sessionId,
+        summary,
+        requestedAt,
         resolve,
         timer,
         memKey: o.memKey,
@@ -91,6 +119,8 @@ export class ApprovalBroker {
         grantOnAllow: o.grantOnAllow,
       });
     });
+    this.notifyPendingChange();
+    return p;
   }
 
   /** SessionManager 应答路由的落点：'allow'/'allow_session'/'allow_session_all' 判
@@ -126,6 +156,7 @@ export class ApprovalBroker {
         optionId === 'allow_session' ||
         optionId === ALLOW_SESSION_ALL_OPTION_ID,
     );
+    this.notifyPendingChange();
     return true;
   }
 
@@ -142,6 +173,7 @@ export class ApprovalBroker {
     }
     if (rejected > 0) {
       log.info(this.cfg.scope, 'approval rejected: session released', { sessionId, rejected });
+      this.notifyPendingChange();
     }
     return rejected;
   }
@@ -157,11 +189,26 @@ export class ApprovalBroker {
     this.pending.clear();
     if (count > 0) {
       log.info(this.cfg.scope, 'approval rejected: service stopped', { count });
+      this.notifyPendingChange();
     }
   }
 
   get pendingCount(): number {
     return this.pending.size;
+  }
+
+  /** 只读快照：供控制面板按会话投影当前等待确认的审批条目，严禁暴露内部回调或定时器。 */
+  pendingSnapshot(): ReadonlyArray<PendingApprovalSnapshot> {
+    const out: PendingApprovalSnapshot[] = [];
+    for (const [requestId, p] of this.pending) {
+      out.push({
+        requestId,
+        sessionId: p.sessionId,
+        summary: p.summary,
+        requestedAt: p.requestedAt,
+      });
+    }
+    return out;
   }
 
   /** 解锁审批卡（超时/回收/关停路径；用户应答路径渲染层已做乐观锁定，此事件兜底）。 */

@@ -174,4 +174,31 @@ describe('BuiltinBrowserHost · ensure/stop 代次', () => {
     expect(detachArg).toBeNull();
     expect(typeof attachArg).toBe('function');
   });
+
+  it('ensure 装上的目标监听同时驱动 notifyTargetsChanged 与 targetsChangedHook，且 hook 抛错隔离、stop 后失效', async () => {
+    const webBrowser = fakeWebBrowser([]);
+    const host = new BuiltinBrowserHost(webBrowser as never);
+    const hook = vi.fn();
+    host.setTargetsChangedHook(hook);
+
+    await host.ensure();
+    const listener = webBrowser.setAgentTargetsListener.mock.calls[0]?.[0] as (() => void) | undefined;
+    expect(typeof listener).toBe('function');
+
+    listener?.();
+    expect(bridgeAt(0).notifyTargetsChanged).toHaveBeenCalledTimes(1);
+    expect(hook).toHaveBeenCalledTimes(1);
+
+    // hook 抛错不得阻断监听或冒泡崩溃
+    hook.mockImplementationOnce(() => {
+      throw new Error('hook failed');
+    });
+    expect(() => listener?.()).not.toThrow();
+    expect(bridgeAt(0).notifyTargetsChanged).toHaveBeenCalledTimes(2);
+
+    // stop() 清空 hook：再次触发旧 listener 不再回调 hook
+    host.stop();
+    listener?.();
+    expect(hook).toHaveBeenCalledTimes(2);
+  });
 });

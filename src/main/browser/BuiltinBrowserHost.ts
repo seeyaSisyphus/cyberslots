@@ -43,6 +43,7 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   private bridge: BuiltinCdpBridge | undefined;
   private ensuring: Promise<number> | undefined;
   private tracing: BuiltinTracingCoordinator | undefined;
+  private targetsChangedHook: (() => void) | null = null;
   /** 宿主代次：`stop()` 自增。在途 `ensure()` 在 await 后复读它 —— 不符则关掉刚建好的
    *  桥并抛错，绝不写 `this.bridge`。否则「stop 期间在途 start」会把桥又挂回来：
    *  agent 侧看到 `running=true`，但目标监听已被摘除、工具调用永久超时（I10 宿主侧）。 */
@@ -56,6 +57,10 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
 
   get running(): boolean {
     return this.bridge !== undefined;
+  }
+
+  setTargetsChangedHook(fn: (() => void) | null): void {
+    this.targetsChangedHook = fn;
   }
 
   setExitHook(_fn: () => void): void {
@@ -77,7 +82,14 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
           await bridge.stop().catch(() => undefined);
           throw new Error('内置浏览器宿主已停止（启动期间收到 stop）');
         }
-        webBrowser.setAgentTargetsListener(() => bridge.notifyTargetsChanged());
+        webBrowser.setAgentTargetsListener(() => {
+          bridge.notifyTargetsChanged();
+          try {
+            this.targetsChangedHook?.();
+          } catch (err) {
+            log.warn('browser', 'builtin targetsChangedHook failed', undefined, err);
+          }
+        });
         this.bridge = bridge;
         log.info('browser', 'builtin cdp bridge ready', { port });
         return port;
@@ -98,6 +110,7 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     this.ensuring = undefined;
     const bridge = this.bridge;
     this.bridge = undefined;
+    this.targetsChangedHook = null;
     this.webBrowser?.setAgentTargetsListener(null);
     if (bridge) void bridge.stop();
   }

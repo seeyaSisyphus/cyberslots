@@ -45,10 +45,27 @@ describe('ActingLedger', () => {
     expect(onEdge).toHaveBeenCalledTimes(4);
   });
 
-  it('clear 后 active=false', () => {
-    const ledger = new ActingLedger(vi.fn());
-    ledger.begin('s1');
+  it('clear 后 active=false 且单调代次阻止旧僵尸 end 误扣新回合，重复 end 不扣负 total', () => {
+    const onEdge = vi.fn();
+    const onChange = vi.fn();
+    const ledger = new ActingLedger(onEdge, onChange);
+
+    const beforeStop = ledger.begin('s1');
+    expect(onChange).toHaveBeenCalledWith({ key: 's1', active: true, globalEdge: true });
     ledger.clear();
     expect(ledger.active).toBe(false);
+
+    // clear 后重开同会话：旧代次迟到 end 或重复 end 绝不扣到新回合计数。
+    const afterRestart = ledger.begin('s1');
+    expect(afterRestart).not.toBe(beforeStop);
+    ledger.end('s1', beforeStop);
+    expect(ledger.active).toBe(true);
+    expect(ledger.activeByKey.get('s1')).toBe(1);
+
+    ledger.end('s1', afterRestart);
+    ledger.end('s1', afterRestart);
+    expect(ledger.active).toBe(false);
+    expect(ledger.activeByKey.size).toBe(0);
+    expect(onEdge).toHaveBeenCalledTimes(3);
   });
 });
