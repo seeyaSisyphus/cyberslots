@@ -273,7 +273,7 @@ export class RaceManager implements RaceSessionHost {
       if (missing.length) throw new Error(L('部分所选历史已变化，请重新打开赛马面板选择。', 'Some selected history changed; reopen the race panel and select again.'));
       // 逐轮选择优先于压缩：被折叠的选中轮次按原文带入，不能用全量摘要替代
       // 用户未选内容，也不能吞掉该轮的编辑文本与图片。文本通道随后仍按窗口预算裁剪。
-      snapshot = buildRaceContextSnapshot(rawMessages, recipe, id);
+      snapshot = buildRaceContextSnapshot(rawMessages, recipe, id, Date.now(), mainLang());
       if (!snapshot) throw new Error(L('所选历史无法构建快照，请重新选择。', 'Selected history cannot form a snapshot; select again.'));
     }
     if (snapshot) {
@@ -560,9 +560,40 @@ export class RaceManager implements RaceSessionHost {
   }
 
   async prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string, commandId?: string): Promise<void> {
-    // 安全门预检：角色会话停在审批/提问或仍在跑时，禁止再注入下一阶段
+    // 立即打断续跑（interrupt）或快速连发场景下，turn.ended 到达与上一回合 adapter.prompt()
+    // 退出 finally（发 idle + dispatchingEnd）之间存在真实异步缝隙；先等中止静默与收尾，
+    // 避免误撞 AUTOMATED_PROMPT_BLOCKED 或提前 announceUser 留空气泡。
+    const trackedAttempt = Boolean(commandId && this.orchestrator.roleRunner.isCommandActive(sessionId, commandId));
+    const preSignal =
+      trackedAttempt && commandId
+        ? this.orchestrator.roleRunner.beginPreDispatchWait(sessionId, commandId)
+        : undefined;
+    try {
+      if (this.sessions.waitTurnQuiescence) {
+        await this.sessions.waitTurnQuiescence(sessionId, preSignal);
+      }
+    } finally {
+      if (trackedAttempt && commandId) {
+        this.orchestrator.roleRunner.endPreDispatchWait(sessionId, commandId);
+      }
+    }
+    if (
+      preSignal?.aborted ||
+      (trackedAttempt && commandId && !this.orchestrator.roleRunner.isCommandActive(sessionId, commandId))
+    ) {
+      throw new RaceNotDeliveredError(
+        L(
+          '回合投递被中止（未送达引擎），可重试当前阶段',
+          'Turn dispatch was aborted before reaching the engine — retry the current stage',
+        ),
+        'aborted',
+      );
+    }
+    // 安全门预检：角色会话停在审批/提问、仍在跑或已有并发派发在途时，禁止再注入下一阶段
     // prompt —— 先回显后拒绝会把未送达指令留成气泡。
-    const blocked = this.sessions.automatedPromptBlockingStatus(sessionId);
+    const blocked =
+      this.sessions.automatedPromptBlockingStatus(sessionId) ??
+      (this.sessions.isDispatching?.(sessionId) ? 'running' : null);
     if (blocked) throw automatedPromptBlockedError(blocked, sessionId);
     // 编排器直发的 prompt 在会话历史里回显为用户气泡（全文回显；超长由
     // 渲染层消息折叠统一收纳），否则重启后打开角色会话只见独白。

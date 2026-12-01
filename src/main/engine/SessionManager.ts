@@ -1435,6 +1435,11 @@ export class SessionManager implements SessionPort {
     return this.promptCoordinator.automatedPromptBlockingStatus(sessionId);
   }
 
+  /** 等待中止静默与已结束上一回合的 adapter.prompt 收尾（含 dispatchingEnd）。 */
+  waitTurnQuiescence(sessionId: string, signal?: AbortSignal): Promise<void> {
+    return this.promptCoordinator.waitTurnQuiescence(sessionId, signal);
+  }
+
   pendingAccountRecovery(sessionId: string) {
     return this.agyRecovery.pendingOutcome(sessionId);
   }

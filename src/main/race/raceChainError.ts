@@ -35,6 +35,7 @@ export type RaceControlErrorKind =
 export interface RaceControlErrorMeta {
   quotaExhausted?: boolean;
   stopReason?: string;
+  notDelivered?: boolean;
   cause?: unknown;
 }
 

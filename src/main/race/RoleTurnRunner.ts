@@ -136,10 +136,12 @@ interface ActiveAttempt {
   updatedAt: number;
   foregroundIdle: boolean;
   settled: boolean;
+  cancelRequested: boolean;
+  preDispatchAbort?: AbortController;
   closeWindow: () => void;
   offTurnEnded: () => void;
   supersede: (reason?: RaceControlError) => void;
-  cancelUserStop: () => void;
+  cancelUserStop: (notDelivered?: boolean) => void;
 }
 
 interface RetryWaitHandle {
@@ -451,6 +453,11 @@ export class RoleTurnRunner {
         active.settled = true;
         active.state = state;
         active.updatedAt = this.nowMs();
+        if (active.preDispatchAbort) {
+          const ctrl = active.preDispatchAbort;
+          active.preDispatchAbort = undefined;
+          ctrl.abort();
+        }
         this.clearCompleting(key, causal.attemptId);
         detachAttempt();
         off();
@@ -466,6 +473,7 @@ export class RoleTurnRunner {
         updatedAt: now,
         foregroundIdle: false,
         settled: false,
+        cancelRequested: false,
         closeWindow,
         offTurnEnded: () => off(),
         supersede: (reason) => {
@@ -478,7 +486,7 @@ export class RoleTurnRunner {
               ),
           );
         },
-        cancelUserStop: () => {
+        cancelUserStop: (notDelivered = false) => {
           finishFailed(
             'cancelled',
             new RaceControlError(
@@ -487,7 +495,7 @@ export class RoleTurnRunner {
                 '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）',
                 'Role turn stopped manually — retry the current stage (optionally adjust the role config first)',
               ),
-              { stopReason: 'cancelled' },
+              { stopReason: 'cancelled', ...(notDelivered ? { notDelivered: true } : {}) },
             ),
           );
         },
@@ -521,11 +529,17 @@ export class RoleTurnRunner {
 
           active.settled = true;
           active.updatedAt = this.nowMs();
+          if (active.preDispatchAbort) {
+            const ctrl = active.preDispatchAbort;
+            active.preDispatchAbort = undefined;
+            ctrl.abort();
+          }
           detachAttempt();
           off();
           const normalCompletion =
             !this.host.isTerminal(causal.raceId) &&
             stopReason !== 'cancelled' &&
+            !active.cancelRequested &&
             stopReason !== 'error' &&
             stopReason !== 'interrupted';
           if (normalCompletion) {
@@ -545,7 +559,7 @@ export class RoleTurnRunner {
             return;
           }
 
-          if (stopReason === 'cancelled') {
+          if (stopReason === 'cancelled' || active.cancelRequested) {
             this.clearCompleting(key, causal.attemptId);
             active.state = 'cancelled';
             reject(
@@ -555,7 +569,7 @@ export class RoleTurnRunner {
                   '已手动停止该角色回合，可重试当前阶段（可先调整角色配置）',
                   'Role turn stopped manually — retry the current stage (optionally adjust the role config first)',
                 ),
-                { stopReason, quotaExhausted },
+                { stopReason: 'cancelled', quotaExhausted },
               ),
             );
             return;
@@ -671,6 +685,16 @@ export class RoleTurnRunner {
         active.cancelUserStop();
         return { stopped: true, hadActiveAttempt: true };
       }
+      if (active && !active.settled && active.preDispatchAbort) {
+        // 尚在派发前静默等待（未调用 sessions.prompt）：直接中止等待并按未送达 user-abort 结算，
+        // 绝不向已收尾/空闲适配器补发空转 cancel（防止污染 ClaudeAdapter.cancelRequested）。
+        active.cancelRequested = true;
+        active.cancelUserStop(true);
+        return { stopped: true, hadActiveAttempt: true };
+      }
+      if (active && !active.settled) {
+        active.cancelRequested = true;
+      }
       this.host.cancelTurn(sessionId);
       return { stopped: true, hadActiveAttempt: Boolean(active) };
     }
@@ -679,11 +703,13 @@ export class RoleTurnRunner {
     // 先摘除 onTurnEnded 监听再叫停：防同步 cancelTurn 在回调里抢先落成 user-abort，
     // 同时保持 cancelTurn → closeRoleWindow / closeTurnWindow → onRetireSession 严格顺序。
     const cancelHost = opts?.cancelHost ?? true;
+    const waitingPreDispatch = Boolean(active && !active.settled && active.preDispatchAbort);
     const shouldCallCancel =
       Boolean(sessionId) &&
       cancelHost &&
       !idleBgDrain &&
       !idleSettling &&
+      !waitingPreDispatch &&
       (opts?.cancelIfIdle !== false || Boolean(active) || Boolean(this.host.isSessionBusy?.(sessionId!)));
 
     if (active && !active.settled) {
@@ -822,6 +848,45 @@ export class RoleTurnRunner {
   hasPendingTurnForSession(raceId: string, role: RaceRole, sessionId: string): boolean {
     const active = this.attempts.get(roleSlotKey(raceId, role));
     return Boolean(active && !active.settled && active.causal.sessionId === sessionId);
+  }
+
+  isCommandActive(sessionId: string, commandId: string): boolean {
+    const key = this.sessionToKey.get(sessionId);
+    if (!key) return false;
+    const active = this.attempts.get(key);
+    return Boolean(
+      active &&
+        !active.settled &&
+        !active.cancelRequested &&
+        active.causal.sessionId === sessionId &&
+        active.causal.commandId === commandId,
+    );
+  }
+
+  beginPreDispatchWait(sessionId: string, commandId: string): AbortSignal | undefined {
+    const key = this.sessionToKey.get(sessionId);
+    if (!key) return undefined;
+    const active = this.attempts.get(key);
+    if (
+      !active ||
+      active.settled ||
+      active.cancelRequested ||
+      active.causal.sessionId !== sessionId ||
+      active.causal.commandId !== commandId
+    ) {
+      return undefined;
+    }
+    const ctrl = new AbortController();
+    active.preDispatchAbort = ctrl;
+    return ctrl.signal;
+  }
+
+  endPreDispatchWait(sessionId: string, commandId: string): void {
+    const key = this.sessionToKey.get(sessionId);
+    if (!key) return;
+    const active = this.attempts.get(key);
+    if (!active || active.causal.sessionId !== sessionId || active.causal.commandId !== commandId) return;
+    active.preDispatchAbort = undefined;
   }
 
   /** 该角色回合是否仍在编排器/结算器持有期内（派发中 / 运行中 / 等审批 / 后台 drain / 静默防抖窗 / 重试退避 / 同步收尾衔接）。 */

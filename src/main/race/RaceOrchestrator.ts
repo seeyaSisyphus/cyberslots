@@ -950,7 +950,7 @@ export class RaceOrchestrator {
         return;
       }
       const defaultErr = g.roles.racerC ? L('三规划未完成', 'Triple planning incomplete') : L('双规划未完成', 'Dual planning incomplete');
-      throw new Error(failures.join('；') || defaultErr);
+      throw new Error(failures.join(L('；', '; ')) || defaultErr);
     }
     await this.runRebuttal(g);
   }
@@ -978,7 +978,7 @@ export class RaceOrchestrator {
         await this.runJudging(g);
         return;
       }
-      throw new Error(failures.join('；') || L('交叉反驳未完成', 'Cross-rebuttal incomplete'));
+      throw new Error(failures.join(L('；', '; ')) || L('交叉反驳未完成', 'Cross-rebuttal incomplete'));
     }
     await this.runJudging(g);
   }
@@ -1091,16 +1091,25 @@ export class RaceOrchestrator {
     return RACER_ROLES.filter((r) => !!g.roles[r] && !g.eliminated?.includes(r));
   }
 
+  private static readonly RACER_META: Record<
+    RacerRole,
+    { plan: 'planA' | 'planB' | 'planC'; rebut: 'rebuttalA' | 'rebuttalB' | 'rebuttalC'; letter: string }
+  > = {
+    racerA: { plan: 'planA', rebut: 'rebuttalA', letter: 'A' },
+    racerB: { plan: 'planB', rebut: 'rebuttalB', letter: 'B' },
+    racerC: { plan: 'planC', rebut: 'rebuttalC', letter: 'C' },
+  };
+
   private planKeyOf(r: RacerRole): 'planA' | 'planB' | 'planC' {
-    return r === 'racerA' ? 'planA' : r === 'racerB' ? 'planB' : 'planC';
+    return RaceOrchestrator.RACER_META[r].plan;
   }
 
   private rebutKeyOf(r: RacerRole): 'rebuttalA' | 'rebuttalB' | 'rebuttalC' {
-    return r === 'racerA' ? 'rebuttalA' : r === 'racerB' ? 'rebuttalB' : 'rebuttalC';
+    return RaceOrchestrator.RACER_META[r].rebut;
   }
 
   private racerLetter(r: RacerRole): string {
-    return r === 'racerA' ? 'A' : r === 'racerB' ? 'B' : 'C';
+    return RaceOrchestrator.RACER_META[r].letter;
   }
 
   private racerLabel(r: RacerRole): string {
@@ -1237,56 +1246,67 @@ export class RaceOrchestrator {
     let lastOut = '';
     for (;;) {
       let interruptedForTakeover = false;
+      let takeoverPreservedInitial = false;
+      let undeliveredQueued: RacePendingSteer[] | undefined;
       try {
         lastOut = await this.runTurnWithRetry(g, role, sessionId, promptText, cfg, retryPrompt, attachments, echoId);
       } catch (err) {
-        if (isFirst && err instanceof Error && err.message.includes(AUTOMATED_PROMPT_BLOCKED)) {
-          params.onFirstDispatchBlocked?.();
-        }
-        if (
-          activeQueued?.length &&
-          (isNotDeliveredError(err) || (err instanceof Error && err.message.includes(AUTOMATED_PROMPT_BLOCKED)))
-        ) {
-          for (const item of activeQueued) {
-            this.commitTransition(
-              g,
-              {
-                type: 'runtime.steerAccepted',
-                role,
-                item: {
-                  ...item,
-                  status: 'returned',
-                  returnReason: 'halted',
-                  elapsedMs: Math.max(0, this.nowMs() - item.createdAt),
-                },
-              },
-              { persist: false },
-            );
-          }
-        }
-        if (
+        const notDelivered =
+          isNotDeliveredError(err) ||
+          (err instanceof RaceControlError && err.meta?.notDelivered === true) ||
+          (err instanceof Error && err.message.includes(AUTOMATED_PROMPT_BLOCKED));
+        const canInterruptTakeover =
           !this.stale(g, myGen) &&
-          err instanceof RaceControlError &&
-          err.kind === 'user-abort' &&
-          this.consumeInterruptTakeover(g.id, role, sessionId)
-        ) {
+          ((err instanceof RaceControlError && err.kind === 'user-abort') ||
+            (isNotDeliveredError(err) && err.reason === 'aborted')) &&
+          this.consumeInterruptTakeover(g.id, role, sessionId);
+        if (canInterruptTakeover) {
           interruptedForTakeover = true;
+          if (notDelivered) {
+            if (isFirst) takeoverPreservedInitial = true;
+            if (activeQueued?.length) undeliveredQueued = activeQueued;
+          }
         } else {
           this.consumeInterruptTakeover(g.id, role, sessionId);
+          if (isFirst && notDelivered) {
+            params.onFirstDispatchBlocked?.();
+          }
+          if (activeQueued?.length && notDelivered) {
+            for (const item of activeQueued) {
+              this.commitTransition(
+                g,
+                {
+                  type: 'runtime.steerAccepted',
+                  role,
+                  item: {
+                    ...item,
+                    status: 'returned',
+                    returnReason: 'halted',
+                    elapsedMs: Math.max(0, this.nowMs() - item.createdAt),
+                  },
+                },
+                { persist: false },
+              );
+            }
+          }
           if (isSupersededError(err) && !this.stale(g, myGen) && g.stage === stage && g.sessions[role] !== sessionId) {
             throw roleSessionLostError(role);
           }
           throw err;
         }
       }
-      isFirst = false;
-      echoId = undefined;
+      if (!takeoverPreservedInitial) {
+        isFirst = false;
+        echoId = undefined;
+      }
       activeQueued = undefined;
       if (this.stale(g, myGen)) return lastOut;
       const hadInterrupt = interruptedForTakeover || this.consumeInterruptTakeover(g.id, role, sessionId);
-      const queued = this.dequeueAfterTurnSteers(g, role, sessionId);
+      const dequeued = this.dequeueAfterTurnSteers(g, role, sessionId);
+      const queued = undeliveredQueued?.length ? [...undeliveredQueued, ...dequeued] : dequeued;
       if (queued.length === 0) {
         if (interruptedForTakeover) {
+          if (takeoverPreservedInitial) params.onFirstDispatchBlocked?.();
           throw new RaceControlError(
             'user-abort',
             L(
@@ -1299,7 +1319,11 @@ export class RaceOrchestrator {
       }
       activeQueued = queued;
       const followText = followUpTurnPrompt(role, stage, queued, { interrupted: hadInterrupt });
-      promptText = role === 'auditor' ? withGuard(followText, this.needsGuard('auditor', cfg)) : followText;
+      promptText = takeoverPreservedInitial
+        ? `${params.initialPrompt}\n\n${followText}`
+        : role === 'auditor'
+          ? withGuard(followText, this.needsGuard('auditor', cfg))
+          : followText;
       const mergedAtts = queued.flatMap((q) => q.attachments ?? []);
       attachments = mergedAtts.length ? mergedAtts : undefined;
     }

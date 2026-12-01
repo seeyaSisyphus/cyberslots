@@ -92,7 +92,13 @@ export interface PromptHost {
     Partial<
       Pick<
         TurnOrdering,
-        'beginCancel' | 'beginBoundaryDispatch' | 'endBoundaryDispatch' | 'isBoundaryDispatchCancelled' | 'lastTurnEndWasAborting'
+        | 'beginCancel'
+        | 'beginAdapterPrompt'
+        | 'hasUnwindingAdapterPrompt'
+        | 'beginBoundaryDispatch'
+        | 'endBoundaryDispatch'
+        | 'isBoundaryDispatchCancelled'
+        | 'lastTurnEndWasAborting'
       >
     >;
   readonly dispatchingCount: Map<string, number>;
@@ -186,6 +192,10 @@ export class SessionPromptCoordinator {
 
   isDispatching(sessionId: string): boolean {
     return (this.host.dispatchingCount.get(sessionId) ?? 0) > 0;
+  }
+
+  waitTurnQuiescence(sessionId: string, signal?: AbortSignal): Promise<void> {
+    return this.host.turnOrdering.waitCancelQuiescence(sessionId, signal);
   }
 
   worktreeOpBlocking(sessionId: string): boolean {
@@ -481,6 +491,7 @@ export class SessionPromptCoordinator {
     this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId, kind: 'prompt' });
     this.dispatchingBegin(sessionId);
     let dispatched = false;
+    let releaseAdapterPrompt: (() => void) | undefined;
     let notifyDispatchAck: (() => void) | undefined;
     let persisted = false;
     let phase: 'runtime' | 'marking' | 'appended' = 'runtime';
@@ -495,6 +506,7 @@ export class SessionPromptCoordinator {
     };
     const markDispatched = (): void => {
       dispatched = true;
+      releaseAdapterPrompt = this.host.turnOrdering.beginAdapterPrompt?.(sessionId);
       this.host.userStopPending.delete(sessionId);
       this.host.userStopPendingOpenTurn?.delete(sessionId);
       if (origin === 'user') this.host.onUserTurnDispatched?.(sessionId);
@@ -619,8 +631,12 @@ export class SessionPromptCoordinator {
         });
         result = { delivered: false, reason: 'aborted', persisted, ...(persisted ? { rolledBack } : {}), phase };
       } finally {
-        this.untrackPendingDispatchAbort(sessionId, ctrl);
-        this.dispatchingEnd(sessionId);
+        try {
+          this.untrackPendingDispatchAbort(sessionId, ctrl);
+          this.dispatchingEnd(sessionId);
+        } finally {
+          releaseAdapterPrompt?.();
+        }
       }
       return result;
     };
@@ -701,7 +717,7 @@ export class SessionPromptCoordinator {
         ),
       );
     }
-    await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId));
+    await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId, signal));
     throwIfAborted(signal);
     this.guardAutomatedPrompt(s, origin, skipAccountRecoveryWait);
     const unattendedAuto = origin === 'cron';
@@ -1092,7 +1108,9 @@ export class SessionPromptCoordinator {
       }
       const hasOpenTurn =
         activeTurnAtStart || s.meta.status === 'running' || s.meta.status === 'awaiting' || this.host.turnOpen.has(sessionId);
-      if (hasOpenTurn || !pendingAborted) {
+      const unwindingEndedTurn =
+        !hasOpenTurn && !pendingAborted && this.host.turnOrdering.hasUnwindingAdapterPrompt?.(sessionId) === true;
+      if (hasOpenTurn || (!pendingAborted && !unwindingEndedTurn)) {
         this.host.userStopPending.add(sessionId);
         if (hasOpenTurn) this.host.userStopPendingOpenTurn?.add(sessionId);
         else this.host.userStopPendingOpenTurn?.delete(sessionId);
@@ -1103,6 +1121,8 @@ export class SessionPromptCoordinator {
         if (cancelTurnId > 0 && this.host.turnOpen.has(sessionId)) {
           this.host.turnOrdering.armCancelQuiescence(s.meta.id, cancelTurnId);
         }
+      } else if (unwindingEndedTurn) {
+        log.info('session', 'turn cancel skipped for already-ended unwinding prompt', { sessionId });
       } else {
         log.info('session', 'turn cancel consumed by pending dispatch', { sessionId });
       }
@@ -1246,7 +1266,7 @@ export class SessionPromptCoordinator {
   ): Promise<boolean> {
     throwIfAborted(signal);
     const s = this.host.require(sessionId);
-    await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId));
+    await this.abortable(signal, this.host.turnOrdering.waitCancelQuiescence(sessionId, signal));
     throwIfAborted(signal);
     if (this.host.userStopPending.has(sessionId) || this.host.isCancelling?.(sessionId) === true) {
       return false;
@@ -1532,7 +1552,11 @@ export class SessionPromptCoordinator {
         rest = this.withoutForcedExtractedDocuments(attachments, plan.forcedExtractExtensions);
       }
       if (rest?.length) {
-        text = [text, ...rest.map((p) => (inlineImageMime(p) ? `[图片] ${p}` : `[附件] ${p}`))].filter(Boolean).join('\n');
+        const imgTag = L('[图片]', '[Image]');
+        const attTag = L('[附件]', '[Attachment]');
+        text = [text, ...rest.map((p) => (inlineImageMime(p) ? `${imgTag} ${p}` : `${attTag} ${p}`))]
+          .filter(Boolean)
+          .join('\n');
       }
       throwIfAborted(signal);
       markDispatched();

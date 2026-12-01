@@ -4147,6 +4147,35 @@
         "src/main/infra/mcpServerScript.ts",
         "src/main/xagent/agentsMcpProvider.ts"
       ]
+    },
+    "751": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/workspace/panelPaneWidths.test.ts",
+        "src/renderer/src/components/workspace/WorkspacePanel.committed.test.tsx",
+        "src/renderer/src/components/workspace/FilePreview.toolbarAndDiffOverview.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/components/workspace/panelPaneWidths.ts",
+        "src/renderer/src/components/workspace/WorkspacePanel.tsx",
+        "src/renderer/src/components/workspace/FilePreview.tsx",
+        "src/renderer/src/components/workspace/DiffView.tsx",
+        "src/renderer/src/components/workspace/FileTree.tsx"
+      ]
+    },
+    "752": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/turnOrdering.test.ts",
+        "src/main/race/RaceManager.interruptTakeover.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/turnOrdering.ts",
+        "src/main/engine/session/sessionPromptCoordinator.ts",
+        "src/main/race/RaceManager.ts",
+        "src/main/race/RoleTurnRunner.ts",
+        "src/main/race/RaceOrchestrator.ts"
+      ]
     }
   }
 }

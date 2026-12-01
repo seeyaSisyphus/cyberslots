@@ -49,6 +49,7 @@ export interface SessionQueryPort {
   hasSession(sessionId: string): boolean;
   isArchived(sessionId: string): boolean;
   isSessionBusy(sessionId: string): boolean;
+  isDispatching?(sessionId: string): boolean;
   isUserStopped?(sessionId: string): boolean;
   getMessages(sessionId: string): UnifiedMessage[];
   transcript(sessionId: string): string;
@@ -61,6 +62,7 @@ export interface SessionQueryPort {
   turnSettlementProfileFor(sessionId: string, engineVersion?: string): TurnSettlementKernelProfile | undefined;
   handoverReceipt(sessionId: string): EngineHandoverReceipt | undefined;
   automatedPromptBlockingStatus(sessionId: string): 'running' | 'awaiting' | null;
+  waitTurnQuiescence?(sessionId: string, signal?: AbortSignal): Promise<void>;
   commandIdForTurn(sessionId: string, turnId: number, producerEpoch?: number): string | undefined;
   pendingAccountRecovery(sessionId: string): Promise<AntigravityRecoveryOutcome> | undefined;
   remoteRuntimeSnapshot?(sessionId: string): RemoteRuntimeSnapshotView | undefined;
