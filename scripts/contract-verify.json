@@ -4107,6 +4107,20 @@
         "src/renderer/src/components/control/BrowserActivityPanel.tsx",
         "src/renderer/src/components/ControlStatusBadges.tsx"
       ]
+    },
+    "748": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/turnFold.test.ts",
+        "src/main/engine/omp/ompTurnLifecycle.test.ts",
+        "src/main/engine/omp/OmpAdapter.test.ts"
+      ],
+      "owner": [
+        "src/shared/turnFold.ts",
+        "src/shared/messageFold.ts",
+        "src/main/engine/omp/ompTurnLifecycle.ts",
+        "src/main/remote/settingsProjection.ts"
+      ]
     }
   }
 }

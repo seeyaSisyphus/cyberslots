@@ -13,12 +13,13 @@
   - 原「复制回答」按钮行为保持不变：仍复制该回合**所有** `text` 段（含折叠区内的中间陈述与 planDoc 之外的所有正文），i18n 文案与点击反馈均不变——新旧两按钮语义对齐 VS Code / GitHub Copilot 的「Copy response / Copy final answer」双入口。
 
 - **实现**：
-  - **结论提取纯函数** `src/renderer/src/components/turnConclusion.ts`：
+  - **结论提取纯函数**（2026-12-01 起真源下沉到 `src/shared/turnFold.ts`，桌面原 `src/renderer/src/components/turnConclusion.ts` 改为同名纯 re-export 兼容既有引用，契约 202）：
     - `buildTurnConclusions(messages): Map<turn_end id, conclusionText>`：一次性扫描消息列表、构建代键 → 找出每个代最后一个过程块下标 → 收尾文本段拼接，按 `turn_end` 消息 id 出表；
     - `getTurnConclusion(messages, turnEnd)`：单条 turn_end 对应结论查询；
     - 过程块 = `kind === thinking` 或 `kind === tool_call` 且 `toolName` 不含 `todo`（与 `MessageList.foldFinishedTurns` 同口径，todo 工具不渲染所以不作为分界）；
     - 可见结论 = `kind === text` 且非 `planDoc` 且 `text.trim()` 非空；
-    - 代键 = `turnId#generation`（`nextGeneration` 在每个 `turn_end` 之后 +1）。
+    - 代键 = `turnId#generation`（`nextGen` 按 `turnId` 记账，每个 `turn_end` 之后 +1）；
+    - **交付正文集合与折叠同源**（`analyzeTurnDeliveries` 的 `deliveryTextIds`）：除常规 trailing text 外，还包含「引擎原生 `stop` 已交付、随后被 `todo_reminder` 续跑」且中间无任何工具 / 交互 / 错误 / 系统 / planDoc 阻断的前置正文（见下方 2026-12-01 小节）。
   - **`MessageList`**：`useMemo(() => buildTurnConclusions(messages), [messages])` 一次性算出整轮结论，按 `turn_end.id` 传给对应 `MessageItem`：渲染层按 `it.msg.kind === turn_end ? (turnConclusions.get(it.msg.id) ?? 空串) : undefined` 传 `conclusionText`。汇总在父组件算、避免每个统计行各自重复扫描全表（O(n) → 摊销 O(1)）。
   - **`MessageItem`**：新增 `conclusionText?: string` 入参 → 透传到 `TurnStats`。`TurnStats` 接收 `conclusionText: string`，新增 `conclusionCopied` 状态与 `copyConclusion()` 处理函数（空结论早退），渲染时在「复制回答」按钮右侧按条件渲染第二个按钮（`conclusionText` 非空才挂 `<Tip>` 包裹的按钮，复用 §4.43 主题化 Tooltip）；`copyAnswer` 行为完全保持不变。
   - **i18n**：`src/renderer/src/i18n.ts` 中文 `copyConclusion: 只复制最终结论` / 英文 `copyConclusion: Copy final answer only`（与 `copyAnswer` 同款 `copied` 复用）。
@@ -39,6 +40,16 @@
 - **边界**：
   - 同回合多个 trailing 文本段以 `\n\n` 拼接（与 `copyAnswer` 同格式），若用户在外部应用粘贴希望单段，可走原「复制回答」按钮后再编辑；或后续改为更精细的段落分隔规则。
   - 旧历史消息（无 `turn_end`）在持久化里仍带 `turn_end` 结构，纯由 `kind === turn_end` 触发，不受本改动影响。
+
+## 2026-12-01 更新：交付正文单一真源与手机端同源收口
+
+- **背景**：OMP 会话出现「完整方案被折进 `Worked for`、只复制最终结论只拿到末段补充」；同一回合内引擎原生 `stop` 已交付完整方案，随后被 `todo_reminder` 续跑补了一段。桌面端 `turnConclusion` 与折叠层各自算下标，手机端 `TurnStats` 又直接取 `turnTexts.at(-1)` —— 三处判据不一致（属功能设计遗漏 + 双端行为不一致收口，详见 [04-03-conversation.md](04-03-conversation.md) 顶部条目与契约 748）。
+- **收口**：
+  - `buildTurnConclusions` / `getTurnConclusion` 下沉 `@shared/turnFold`，与折叠共用 `analyzeTurnDeliveries` 产出的 `deliveryTextIds`；桌面 `turnConclusion.ts` 只保留 re-export，删除旧实现（契约 202）。
+  - 桌面 `MessageList` 仍按 `[messages]` `useMemo` 一次算表，经 `conclusionText` 传给统计行；
+  - 手机端 `StreamRenderContext` 新增可选 `turnConclusions`（`SessionPage` / `SideChatOverlay` 按 `[messages]` 注入），`TurnStats` 新增可选 `conclusionText`，`StreamItems` 将 `turnConclusions.get(turn_end.id)` 透传；不传时仍回退 `turnTexts` 末段（兼容旧调用与既有单测）。
+  - 结论文本与折叠后的可见正文严格一致：命中纯净续跑后缀时，`完整方案 + 补充` 两段以 `\n\n` 拼接；缺 `continuedAfterStop` 字段的历史消息 100% 沿用旧位置算法。
+- **验证**：任务分支终态定向 12 文件 / 495 例全绿（含 `turnConclusion.test.ts`、`TurnParts.turnStats.test.tsx`、`OmpAdapter.test.ts` 端到端双端结论）；契约 203 自检（禁用续跑支路 → 6 例转红后恢复）；`npm run typecheck` 四段 exit 0；按契约 417 **未跑全量**。**待用户实测**：双端点「只复制最终结论」，剪贴板应同时包含完整方案与后续补充。
 
 ## 相关
 - §4.3 对话流——「复制回答」按钮（`MessageItem.tsx` 的 `TurnStats` 复制按钮）即本模块功能的前置与同款实现，新按钮与它平级并列；
