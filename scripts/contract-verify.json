@@ -4012,6 +4012,19 @@
       "owner": [
         "src/renderer/src/components/ChipInput.tsx"
       ]
+    },
+    "741": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/platform/processTree.test.ts",
+        "src/main/orphanSweep.test.ts"
+      ],
+      "owner": [
+        "src/main/platform/processIdentity.ts",
+        "src/main/platform/processTree.ts",
+        "src/main/platform/parentWatchdog.ts",
+        "src/main/orphanSweep.ts"
+      ]
     }
   }
 }

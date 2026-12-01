@@ -1,4 +1,4 @@
-本章 333 个功能模块（编号至 4.363）已按模块拆分为独立文件：
+本章 335 个功能模块（编号至 4.365）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -348,3 +348,4 @@
 | 4.362 Pi 引擎模型展示管理（模型隐藏）双端接入（`piHiddenModels` 第四栏 · 增量 delta 写入与权威值合并 · 主进程选择面过滤 + 管理面全量 `visibility.rows` · 桌面 `PiModelVisibility` 复用 `ModelVisibility` · 手机抽屉 `HIDDEN_MODELS_DELTA_PATCH` 表驱动编译期兜底） | [04-362-pi-model-visibility.md](04-362-pi-model-visibility.md) |
 | 4.363 双端行条（TopRails）规格单一真源与共享 i18n 基座（`TOP_RAIL_SPECS` 图标/文案登记 · 移动端 `RailHeaderRow` 具名插槽 15 行条迁移 · `useRailDismiss` / `useAsyncRailDismiss` 210ms 离场状态机 · `backgroundRailView` / `worktreeMergeRail` 共享投影 · 英文界面零中文覆盖主进程/中继/宠物气泡/popup · 门禁 AST 化与 `--selftest` 反例，契约 206/640） | [04-363-dual-platform-rails-shared-i18n.md](04-363-dual-platform-rails-shared-i18n.md) |
 | 4.364 引擎默认模型 / 思考深度全端统一加载（`@shared/engineTargetDefaults` 单一真源解析 · 双端目录门面 `useEngineTargetResolver` / `deriveEngineTargetModel` · 移除「跟随引擎默认 / 默认（最大档）」哨兵 · 写回三语义「省略 / 空串 / 快照」· 定时任务快照物化与忙碌换模延至出队，契约 734） | [04-364-engine-target-defaults.md](04-364-engine-target-defaults.md) |
+| 4.365 macOS 桌面端首版支持（`PACK_TARGETS` 扩 darwin + Mach-O 架构校验 · GUI 登录 PATH 水合与 `waitForDarwinLoginShellEnv` 门闩 · open-file/命令行/右键统一外部目录投递队列与序号 ACK · Finder 快速操作完整 bundle + 备份回滚 · LaunchAgent 三态自启与旧登录项迁移 · `darwin-managed-children.json` 归属台账 + 身份复核孤儿清扫 · Computer Use JXA 侧车与后台能力矩阵 · 红绿灯安全区、全选路由与退出编排） | [04-365-macos-desktop-support.md](04-365-macos-desktop-support.md) |
