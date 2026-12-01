@@ -1398,7 +1398,7 @@ export function formatAntigravityAccountEmail(email: string | undefined): string
   return stripped || trimmed;
 }
 
-/** 格式化 Antigravity 账号展示标识（如 `#3 (user@gmail.com)`，无邮箱时为 `#3`）。 */
+/** 格式化 Antigravity 账号展示标识（如 `#3 (user@example.com)`，无邮箱时为 `#3`）。 */
 export function formatAntigravityAccountLabel(
   slot: AntigravityAccountSlotId,
   email?: string,

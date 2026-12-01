@@ -2246,6 +2246,6 @@ describe('Scheme A：24h staleQuota 投影、refreshingSlots 粒度、切号不�
   it('formatAntigravityAccountLabel 统一格式化槽位号与可选账号邮箱', () => {
     expect(formatAntigravityAccountLabel(1)).toBe('#1');
     expect(formatAntigravityAccountLabel(9, '   ')).toBe('#9');
-    expect(formatAntigravityAccountLabel(3, ' user@gmail.com ')).toBe('#3 (user@gmail.com)');
+    expect(formatAntigravityAccountLabel(3, ' user@example.com ')).toBe('#3 (user@example.com)');
   });
 });

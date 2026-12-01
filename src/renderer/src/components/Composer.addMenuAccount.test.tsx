@@ -44,7 +44,7 @@ const multiPool: AntigravityAccountPoolSnapshot = {
       isolated: true,
       configured: true,
       status: 'ready',
-      email: 'pro.member@gmail.com',
+      email: 'pro.member@example.com',
       quota: {
         queriedAt: FRESH_AT,
         windows: [
@@ -390,7 +390,7 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
           isolated: true,
           configured: true,
           status: 'ready',
-          email: 'bob@example.com',
+          email: 'member@example.com',
           usageModels: { gemini: ['Gemini 4 Hydrogen'] },
           quota: {
             queriedAt: FRESH_AT,

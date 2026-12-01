@@ -1,8 +1,13 @@
 import WebSocket from 'ws';
 
-const HOST_SECRET = '000000000000000000000000000000000000000000000000';
+const HOST_SECRET = process.env.RELAY_HOST_SECRET ?? '';
 const HOST_ID = '4d36b8e8-1111-2222-3333-abcdef123456';
 const RELAY_URL = 'wss://203.0.113.10.sslip.io/ws';
+
+if (!HOST_SECRET) {
+  console.error('缺少 RELAY_HOST_SECRET：先 export RELAY_HOST_SECRET=<你的 Host Secret> 再运行');
+  process.exit(1);
+}
 
 console.log(`Testing End-to-End Relay Handshake via ${RELAY_URL} ...`);
 

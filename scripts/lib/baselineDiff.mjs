@@ -27,6 +27,7 @@ const SCHEMAS = {
   'scripts/engine-literals-baseline.json': 'counts-map',
   'scripts/engine-onboarding-baseline.json': 'onboarding-coverage',
   'scripts/oxlint-baseline.json': 'violations-counted',
+  'scripts/repo-pii-baseline.json': 'pii-entries',
   'scripts/rpc-wire-baseline.json': 'rpc-wire',
   'scripts/tracked-artifacts-baseline.json': 'violations-list',
 };
@@ -58,6 +59,7 @@ function debtInNewBaseline(schema, obj) {
   if (schema === 'capability-scenario') return Number(obj.totalGaps ?? 0) > 0;
   if (schema === 'rpc-wire') return Number(obj.unresolvedCalls ?? 0) > 0 || Number(obj.staleTimeoutKeys ?? 0) > 0;
   if (schema === 'fixture-base') return false;
+  if (schema === 'pii-entries') return Object.keys(obj.entries ?? {}).length > 0;
   if (schema === 'lifecycle-bypass') return Object.keys(obj.files ?? {}).length > 0;
   if (schema === 'counts-map') return Object.values(obj.counts ?? {}).some((v) => Number(v) > 0);
   const lists = ['violations', 'entries', 'unbound', 'weakLegacy', 'cycles', 'identities'];
@@ -161,6 +163,14 @@ export function detectBaselineRegression(relPath, beforeObj, afterObj) {
       p.push(...diffMap(beforeObj.files, afterObj.files, '旁路基线文件', numericKeys));
       break;
     }
+    case 'pii-entries':
+      for (const k of Object.keys(afterObj.entries ?? {})) {
+        if (!(k in (beforeObj.entries ?? {}))) p.push(`新增 PII 基线键：${k}`);
+      }
+      for (const [k, v] of entries(beforeObj.entries)) {
+        if (Number(afterObj.entries?.[k] ?? 0) > Number(v)) p.push(`PII 基线计数上升：${k}`);
+      }
+      break;
     case 'counts-map':
       for (const k of Object.keys(afterObj.counts ?? {})) if (!(k in (beforeObj.counts ?? {}))) p.push(`新增引擎字面量计数键：${k}`);
       for (const [k, v] of entries(beforeObj.counts)) if (Number(afterObj.counts?.[k] ?? 0) > Number(v)) p.push(`字面量「${k}」计数上升`);

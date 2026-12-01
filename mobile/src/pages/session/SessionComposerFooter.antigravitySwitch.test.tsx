@@ -368,7 +368,7 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
           isolated: true,
           configured: true,
           status: 'ready',
-          email: 'bob@example.com',
+          email: 'member@example.com',
           usageModels: { gemini: ['Gemini 4 Hydrogen'] },
           quota: {
             queriedAt: FRESH_AT,
@@ -414,7 +414,7 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     await flushMicrotasks();
 
     const bodyButtons = Array.from(document.body.querySelectorAll('button'));
-    const slot13 = bodyButtons.find((b) => (b.textContent ?? '').includes('bob'));
+    const slot13 = bodyButtons.find((b) => (b.textContent ?? '').includes('member@example.com'));
     expect(slot13?.disabled).toBe(false);
     expect(slot13?.textContent).not.toContain('当前模型需要 Pro 会员');
     expect(slot13?.textContent).toContain('51%');
@@ -435,7 +435,7 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     await flushMicrotasks();
 
     const neonButtons = Array.from(document.body.querySelectorAll('button'));
-    const slot13Neon = neonButtons.find((b) => (b.textContent ?? '').includes('bob'));
+    const slot13Neon = neonButtons.find((b) => (b.textContent ?? '').includes('member@example.com'));
     const slot15Neon = neonButtons.find((b) => (b.textContent ?? '').includes('trial15@example.com'));
     expect(slot13Neon?.disabled).toBe(true);
     expect(slot13Neon?.textContent).toContain('当前模型需要 Pro 会员');

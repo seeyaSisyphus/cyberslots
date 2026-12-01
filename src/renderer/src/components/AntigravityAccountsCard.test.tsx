@@ -743,7 +743,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
             isolated: true,
             configured: true,
             status: 'error',
-            email: 'alice@example.com',
+            email: 'account@example.com',
             error: '额度接口超时',
             staleQuota: {
               queriedAt: staleAt,
@@ -758,7 +758,7 @@ describe('AntigravityAccountsCard · 登录与账号操作', () => {
 
     const row = container.querySelector<HTMLElement>('[data-antigravity-slot="6"]')!;
     expect(row.querySelector('[data-antigravity-slot-badge="6"]')?.textContent).toBe('#6');
-    expect(row.textContent).toContain('alice@example.com');
+    expect(row.textContent).toContain('account@example.com');
     expect(row.textContent).toContain('额度接口超时');
     expect(row.querySelector('[data-account-stale]')?.textContent).toBe('参考 · 4h');
   });

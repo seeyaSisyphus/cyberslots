@@ -4,13 +4,14 @@
  *
  * 为什么需要它：`engine-fixture-privacy-guard` 只管 `test/snapshots/**` 的五类形态，
  * 对 dash 编码的家目录 slug（`-home-<user>-…`）完全无感；2026-12-01 排查发现 13 个
- * 录制夹具里带着 `-home-user-…`，而旧门禁仍报 0 违规。本门禁把**整个受控文件集**
+ * 录制夹具里带着 `-home-<user>-…`，而旧门禁仍报 0 违规。本门禁把**整个受控文件集**
  * 纳入判定，覆盖：
  *   · 家目录绝对路径：`/home/<user>` / `/Users/<user>` / `C:\Users\<user>`；
  *   · dash 编码家目录：`-home-<user>-…` / `-Users-<user>-…`（claude/codex 临时目录 slug）；
  *   · 个人邮箱域：gmail / qq / 163 / 126 / outlook / hotmail / yahoo / icloud / proton 等；
  *   · 公网端点：URL 或 `IP:port` / `<ip>.sslip.io` 形式出现的非保留 IPv4；
- *   · 凭证形态：sk- / gh[pou]_ / github_pat_ / AKIA / xox?- / AIza / PEM / JWT；
+ *   · 凭证形态：sk- / gh[pou]_ / github_pat_ / AKIA / xox?- / AIza / PEM（含正文）/ JWT；
+ *   · 赋值型长 hex 密钥：`HOST_SECRET = '<40+ hex>'`；
  *   · 手机号：`1[3-9]xxxxxxxxx`（公共占位值 13800138000 放行）。
  *
  * 为什么用基线：当前树存在历史存量（测试夹具里的假邮箱、上游路径等）。零基线会让
@@ -46,6 +47,9 @@ const PLACEHOLDER_USERS = new Set([
   'other-ide', 'o',
 ]);
 
+/** 标准假人名（alice/bob 等 RFC 2606 式的测试惯例）：本地名即占位符，不算个人信息。 */
+const PLACEHOLDER_EMAIL_LOCALS = new Set(['alice', 'bob', 'user', 'test', 'demo', 'example', 'someone', 'member']);
+
 /** 公共测试占位手机号（测试夹具通用假号，不是任何人的真实号码）。 */
 const PLACEHOLDER_PHONES = new Set(['13800138000']);
 
@@ -62,8 +66,23 @@ const HOME_RE = /(?:\/home\/|\/Users\/|[A-Za-z]:[\\/]{1,2}Users[\\/]{1,2})([A-Za
 const HOME_SLUG_RE = /(?<![A-Za-z0-9])-(?:home|Users)-([A-Za-z0-9._]+)-(?=[A-Za-z0-9._-]+)/gu;
 const PERSONAL_EMAIL_RE =
   /[A-Za-z0-9._%+-]+@(?:gmail|googlemail|qq|163|126|outlook|hotmail|live|yahoo|icloud|proton|protonmail|foxmail|sina|sohu)\.(?:com|cn|me|net)\b/giu;
-const CREDENTIAL_RE =
-  /(?:\bsk-ant-[A-Za-z0-9_-]{8,}|\bsk-[A-Za-z0-9_-]{20,}|\bgh[pou]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}|\bAKIA[0-9A-Z]{16}|\bxox[baprs]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{30,}|-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})/gu;
+const CREDENTIAL_RE = new RegExp(
+  [
+    String.raw`\bsk-ant-[A-Za-z0-9_-]{20,}`,
+    String.raw`\bsk-[A-Za-z0-9_-]{32,}`,
+    String.raw`\bgh[pou]_[A-Za-z0-9]{30,}`,
+    String.raw`\bgithub_pat_[A-Za-z0-9_]{40,}`,
+    String.raw`\bAKIA[0-9A-Z]{16}\b`,
+    String.raw`\bxox[baprs]-[A-Za-z0-9-]{30,}`,
+    String.raw`\bAIza[0-9A-Za-z_-]{35,}`,
+    String.raw`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{0,400}?[A-Za-z0-9+/]{64,}`,
+    String.raw`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{32,}`,
+  ].join('|'),
+  'gu',
+);
+/** 赋值语句里的长 hex（`HOST_SECRET = '<56 hex>'`）；裸哈希不在此列。 */
+const SECRET_ASSIGN_RE =
+  /(?:secret|token|password|passwd|api[_-]?key|apikey|auth)[^\n]{0,20}[=:]\s*['"]([0-9a-fA-F]{40,128})['"]/giu;
 const PHONE_RE = /\b1[3-9]\d{9}\b/gu;
 const IPV4 = String.raw`\d{1,3}(?:\.\d{1,3}){3}`;
 const ENDPOINT_RES = [
@@ -79,6 +98,7 @@ export const RULE_NAMES = Object.freeze([
   'personal-email',
   'public-endpoint',
   'credential',
+  'secret-literal',
   'phone',
 ]);
 
@@ -123,6 +143,8 @@ export function scanText(text) {
     push('home-slug', match[0], match.index ?? 0);
   }
   for (const match of text.matchAll(PERSONAL_EMAIL_RE)) {
+    const local = match[0].slice(0, match[0].lastIndexOf('@')).toLowerCase().split('+')[0];
+    if (PLACEHOLDER_EMAIL_LOCALS.has(local)) continue;
     push('personal-email', match[0], match.index ?? 0);
   }
   for (const pattern of ENDPOINT_RES) {
@@ -133,13 +155,18 @@ export function scanText(text) {
     }
   }
   for (const match of text.matchAll(CREDENTIAL_RE)) {
+    // 公共示例值（AWS 文档的 AKIA…EXAMPLE、测试用 Dummy）不是泄漏。
+    if (/EXAMPLE|DUMMY|FAKE|PLACEHOLDER/i.test(match[0])) continue;
     push('credential', match[0], match.index ?? 0);
+  }
+  for (const match of text.matchAll(SECRET_ASSIGN_RE)) {
+    push('secret-literal', match[1], match.index ?? 0);
   }
   for (const match of text.matchAll(PHONE_RE)) {
     if (PLACEHOLDER_PHONES.has(match[0])) continue;
     push('phone', match[0], match.index ?? 0);
   }
-  // 同一个值可能被多条端点规则同时命中（`wss://1.2.3.4:9190` 既是 URL 又是 IP:port）：
+  // 同一个值可能被多条端点规则同时命中（`wss://<ip>:<port>` 既是 URL 又是 IP:port）：
   // 按「规则 + 位置 + 值」去重，避免重复计数把基线撑大、把报告刷屏。
   const seen = new Set();
   return findings
@@ -336,27 +363,31 @@ function selftest() {
     ].join('\n');
     check('干净样本不误报（占位用户名/私网/回环/示例邮箱/文件名 slug/公共假号）', rulesOf(clean).length === 0, JSON.stringify(rulesOf(clean)));
 
+    // 反例里的“敏感值”全部运行时拼出来：门禁自身也在扫描面内，字面量会把自己扫红。
     const cases = [
-      ['home-path', '{"cwd":"/home/user/ai-agent/cyberslots"}'],
-      ['home-path', '{"cwd":"C:\\\\Users\\\\user\\\\work"}'],
-      ['home-slug', '"<tmp>/claude-1000/-home-user-ai-agent-cyberslots-node-modules--wire"'],
-      ['personal-email', '{"email":"alice@example.com"}'],
-      ['public-endpoint', '{"relay":"wss://203.0.113.9:9190/ws"}'],
-      ['public-endpoint', '{"relay":"https://203.0.113.9.sslip.io"}'],
-      ['credential', '{"key":"sk-abcdefghijklmnopqrstuvwxyz012345"}'],
-      ['credential', '-----BEGIN RSA PRIVATE KEY-----'],
-      ['phone', '{"tel":"13912345678"}'],
+      ['home-path', `{"cwd":"/home/${'ac' + 'me'}/ai-agent/cyberslots"}`],
+      ['home-path', '{"cwd":"C:\\\\Users\\\\' + 'ac' + 'me' + '\\\\work"}'],
+      ['home-slug', `"<tmp>/claude-1000/-home-${'demo' + 'acct'}-ai-agent-cyberslots-node-modules--wire"`],
+      ['personal-email', `{"email":"${'person' + '8472'}@gmail.com"}`],
+      ['public-endpoint', `{"relay":"wss://${'203.0.' + '113.9'}:9190/ws"}`],
+      ['public-endpoint', `{"relay":"https://${'203.0.' + '113.9'}.sslip.io"}`],
+      ['credential', `{"key":"sk-${'a'.repeat(40)}"}`],
+      ['credential', `-----BEGIN RSA PRIVATE KEY-----\n${'MIIEow'.repeat(20)}\n-----END RSA PRIVATE KEY-----`],
+      ['secret-literal', `const HOST_SECRET = '${'34c6'.repeat(14)}';`],
+      ['phone', `{"tel":"139${'12345678'}"}`],
     ];
     for (const [rule, content] of cases) {
       const found = rulesOf(`${content}\n`);
       check(`${rule} 必须命中（${content.slice(0, 28)}）`, found.includes(rule), JSON.stringify(found));
     }
-    const masked = scanText('{"cwd":"/home/user/x"}')[0];
-    check('报告掩码不回显原文', masked !== undefined && !mask(masked.value).includes('user'), mask(masked?.value ?? ''));
+    const sampleUser = 'demo' + 'acct';
+    const masked = scanText(`{"cwd":"/home/${sampleUser}/x"}`)[0];
+    check('报告掩码不回显原文', masked !== undefined && !mask(masked.value).includes(sampleUser), mask(masked?.value ?? ''));
+    const sampleRelay = `{"relay":"wss://${'203.0.' + '113.9'}:9190"}`;
     check(
       '同一端点不重复计数（URL 与 IP:port 两条规则只报一次）',
-      scanText('{"relay":"wss://203.0.113.9:9190"}').filter((f) => f.rule === 'public-endpoint').length === 1,
-      JSON.stringify(scanText('{"relay":"wss://203.0.113.9:9190"}')),
+      scanText(sampleRelay).filter((f) => f.rule === 'public-endpoint').length === 1,
+      JSON.stringify(scanText(sampleRelay)),
     );
 
     const current = new Map([

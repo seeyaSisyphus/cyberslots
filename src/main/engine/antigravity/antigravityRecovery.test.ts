@@ -895,8 +895,8 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
 
   it('自动切号与限流熔断公告统一以 #N (email) 展示账号 ID，缺邮箱时仅展示 #N', async () => {
     const emails: Record<number, string> = {
-      9: 'nine@gmail.com',
-      3: 'three@gmail.com',
+      9: 'nine@example.com',
+      3: 'three@example.com',
     };
     const slotEmail = vi.fn((slot: number) => emails[slot]);
 
@@ -910,8 +910,8 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     quotaCase.recovery.observe('s-q', quotaEnded);
     await quotaCase.recovery.pending('s-q');
     const quotaMsg = String(vi.mocked(quotaCase.host.announce).mock.calls[0]?.[1] ?? '');
-    expect(quotaMsg).toContain('#9 (nine@gmail.com)');
-    expect(quotaMsg).toContain('#3 (three@gmail.com)');
+    expect(quotaMsg).toContain('#9 (nine@example.com)');
+    expect(quotaMsg).toContain('#3 (three@example.com)');
     expect(quotaMsg).not.toContain('账号 9');
 
     // 2) 回合内模型不可用自动切号
@@ -930,8 +930,8 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     modelCase.recovery.observe('s-m', { type: 'turn.ended', turnId: 1, stopReason: 'error' });
     await modelCase.recovery.pending('s-m');
     const modelMsg = String(vi.mocked(modelCase.host.announce).mock.calls[0]?.[1] ?? '');
-    expect(modelMsg).toContain('#9 (nine@gmail.com)');
-    expect(modelMsg).toContain('#3 (three@gmail.com)');
+    expect(modelMsg).toContain('#9 (nine@example.com)');
+    expect(modelMsg).toContain('#3 (three@example.com)');
 
     // 3) 首包前模型不可用预检切号 & Pre-Turn 冷却预切
     const preModel = harness(
@@ -940,8 +940,8 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     );
     await expect(preModel.recovery.recoverModelUnavailableBeforeTurn('s-pm')).resolves.toBe(true);
     const preModelMsg = String(vi.mocked(preModel.host.announce).mock.calls[0]?.[1] ?? '');
-    expect(preModelMsg).toContain('#9 (nine@gmail.com)');
-    expect(preModelMsg).toContain('#3 (three@gmail.com)');
+    expect(preModelMsg).toContain('#9 (nine@example.com)');
+    expect(preModelMsg).toContain('#3 (three@example.com)');
 
     const preCool = harness(undefined, {
       session: vi.fn(() => ({ slot: 9, modelId: 'gemini-3-flash' })),
@@ -950,8 +950,8 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     });
     await expect(preCool.recovery.recoverCooledSlotBeforeTurn('s-pc', { replayOriginal: false, skipSeed: false })).resolves.toBe(true);
     const preCoolMsg = String(vi.mocked(preCool.host.announce).mock.calls[0]?.[1] ?? '');
-    expect(preCoolMsg).toContain('#9 (nine@gmail.com)');
-    expect(preCoolMsg).toContain('#3 (three@gmail.com)');
+    expect(preCoolMsg).toContain('#9 (nine@example.com)');
+    expect(preCoolMsg).toContain('#3 (three@example.com)');
 
     // 4) 账号受限熔断与无邮箱回落
     const restricted = harness(undefined, {
@@ -962,7 +962,7 @@ describe('AntigravityRecovery · Signal (b) 观测打点与 Pre-Turn 静默交�
     restricted.recovery.observe('s-r', { ...quotaError, code: 'antigravity-account-restricted', quotaExhausted: false });
     restricted.recovery.observe('s-r', quotaEnded);
     await restricted.recovery.pending('s-r');
-    expect(String(vi.mocked(restricted.host.announce).mock.calls[0]?.[1] ?? '')).toContain('#9 (nine@gmail.com)');
+    expect(String(vi.mocked(restricted.host.announce).mock.calls[0]?.[1] ?? '')).toContain('#9 (nine@example.com)');
 
     const noEmail = harness(
       { kind: 'switch', slot: 4 },
