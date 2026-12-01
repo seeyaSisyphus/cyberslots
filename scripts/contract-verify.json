@@ -4040,6 +4040,19 @@
         "src/shared/engines/pi.manifest.ts",
         "src/main/engine/session/sessionSwitchCoordinator.ts"
       ]
+    },
+    "743": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/webTabRestoreStore.test.ts",
+        "src/main/webbrowser/webTabRestore.integration.test.ts",
+        "src/main/webbrowser/webTabLifecycle.test.ts"
+      ],
+      "owner": [
+        "src/main/webbrowser/webTabRestoreStore.ts",
+        "src/main/webbrowser/WebBrowserService.ts",
+        "src/main/webbrowser/webTabLifecycle.ts"
+      ]
     }
   }
 }

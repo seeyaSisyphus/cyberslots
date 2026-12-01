@@ -176,6 +176,7 @@ export function sanitizeBrowserSettings(raw: unknown, defaults: WebBrowserSettin
             height: Math.round(s.popupBounds.height),
           }
         : null,
+    restoreTabs: typeof s.restoreTabs === 'boolean' ? s.restoreTabs : (defaults.restoreTabs ?? true),
   };
 }
 

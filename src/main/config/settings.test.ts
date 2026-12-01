@@ -146,6 +146,19 @@ describe('browser.pageNotifications 消毒', () => {
   });
 });
 
+describe('browser.restoreTabs 消毒', () => {
+  it('新装与老配置缺字段 → 默认 true（默认恢复上次页签）', () => {
+    expect(storeWith(undefined).get().browser.restoreTabs).toBe(true);
+    expect(storeWith({ browser: { tabLimit: 5 } }).get().browser.restoreTabs).toBe(true);
+  });
+
+  it('显式 false 保留；非法值回落默认 true', () => {
+    expect(storeWith({ browser: { restoreTabs: false } }).get().browser.restoreTabs).toBe(false);
+    expect(storeWith({ browser: { restoreTabs: 'no' } }).get().browser.restoreTabs).toBe(true);
+    expect(storeWith({ browser: { restoreTabs: 0 } }).get().browser.restoreTabs).toBe(true);
+  });
+});
+
 describe('subagentRoles 消毒与默认', () => {
   it('新装默认空表（零配置零入口）', () => {
     expect(storeWith(undefined).get().subagentRoles).toEqual({});

@@ -135,6 +135,7 @@ const DEFAULTS: AppSettings = {
       openExternal: 'ask',
     },
     popupBounds: null,
+    restoreTabs: true,
   },
   fsGuard: [],
   shadowGit: {
