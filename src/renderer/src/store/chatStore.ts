@@ -29,6 +29,7 @@ import { isSwarmSnapshot } from '@shared/swarmRail';
 import { liveProjectKeys, pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
+import { resolveFoldProfile, type FoldProfile } from '@shared/transcriptFold';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './dismissMap';
 import { appendPendingMessage } from './pendingMessages';
 import { buildRaceResultReport } from '@shared/raceResultReport';
@@ -255,6 +256,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   pendingChangePreview: {},
   pendingComposerFiles: {},
   searchHighlight: null,
+  foldProfileOverride: {},
   /** 侧栏搜索面板开关（Ctrl+F 快捷键驱动）。 */
   sidebarSearchOpen: false,
   externalProjectTarget: null,
@@ -514,6 +516,26 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 内存值或会话 meta 任一与目标不一致都落盘 —— 只有一侧已对齐时也要
     // 显式覆盖，避免刷新后回落到旧档。
     if (prev !== next || prevMetaEffort !== next) persistSessionEffort(sessionId, next);
+  },
+
+  /** Ctrl/Cmd+O：本会话「标准 / 详细过程」临时切换（**纯内存**，不落盘）。
+   *  写入规则：切换结果与设置里的档位一致时删除覆盖键（回到跟随设置），
+   *  避免残留一个与设置同值的「假覆盖」。 */
+  toggleFoldProfile(sessionId) {
+    const s = get();
+    const engine = s.sessions.find((m) => m.id === sessionId)?.engine;
+    const current = resolveFoldProfile(s.settings?.verboseTranscript, engine, s.foldProfileOverride[sessionId]);
+    const next: FoldProfile = current === 'verbose' ? 'standard' : 'verbose';
+    const fromSettings = resolveFoldProfile(s.settings?.verboseTranscript, engine);
+    const overrides = { ...s.foldProfileOverride };
+    if (next === fromSettings) delete overrides[sessionId];
+    else overrides[sessionId] = next;
+    set({ foldProfileOverride: overrides });
+    showToast({
+      message: translate(next === 'verbose' ? 'verboseTranscriptToastOn' : 'verboseTranscriptToastOff'),
+      kind: 'info',
+    });
+    return next;
   },
 
   raiseSettingEffectNotice(engine, item) {

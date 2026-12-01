@@ -589,6 +589,10 @@ export interface MobileOnlyTranslations {
   workspaceAutoTrustHint: string;
   codeCollapseThreshold: string;
   codeCollapseThresholdHint: string;
+  verboseTranscriptTitle: string;
+  verboseTranscriptHint: string;
+  verboseTranscriptAllEngines: string;
+  verboseTranscriptMasterCount: string;
   htmlPreviewEnabled: string;
   htmlPreviewEnabledHint: string;
   htmlPreviewExternalResources: string;

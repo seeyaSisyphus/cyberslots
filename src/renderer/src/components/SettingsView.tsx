@@ -34,6 +34,7 @@ import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { XAgentSection } from './SettingsXAgent';
 import { SettingsComposer } from './SettingsComposer';
+import { VerboseTranscriptCard } from './SettingsVerboseTranscript';
 import { WorktreeManager } from './WorktreeManager';
 import { SubagentRolesCard, KimiSubagentCard } from './SettingsSubagents';
 import { subagentCapability, type SubagentCapabilityLevel } from '@shared/subagentCapabilities';
@@ -101,6 +102,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'language', 'themeMode', 'closeBehavior', 'settingsOpenAtLogin', 'settingsContextMenu', 'settingsZoom',
     'settingsPanelWidth', 'settingsTreeMiniWidth', 'sendKey', 'engineTurnTimeout',
     'errorRetry', 'codeCollapseThreshold', 'htmlPreviewEnabled', 'htmlPreviewExternalResources',
+    'verboseTranscriptTitle', 'verboseTranscriptAllEngines', 'verboseTranscriptMasterCount', 'verboseTranscriptHint',
     'langZh', 'langEn', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
     'closeToTray', 'closeQuit', 'sendEnter', 'sendCtrlEnter',
     'settingsZoomReset', 'settingsWidthReset', 'errorRetryAttempts', 'errorRetryMaxDelay',
@@ -1130,6 +1132,8 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
         </SettingRow>
       </SettingGroup>
 
+      <VerboseTranscriptCard settings={settings} commit={commit} />
+
       <Section title={t('composerFeatureSettingsTitle')} hint={t('composerFeatureSettingsHint')}>
         <SettingsComposer settings={settings} commit={commit} />
       </Section>
@@ -1880,6 +1884,7 @@ const SHORTCUT_GROUPS: Array<{ titleKey: MsgKey; items: Array<{ keys: string[]; 
       { keys: ['Ctrl+E', 'Ctrl+Shift+E'], key: 'shortcutCycleEffort' },
       { keys: ['Ctrl+S'], key: 'shortcutNewSidechat' },
       { keys: ['Ctrl+K'], key: 'shortcutCancelTurn' },
+      { keys: ['Ctrl+O'], key: 'shortcutToggleVerboseTranscript' },
       { keys: ['Enter', 'Ctrl+Enter'], key: 'shortcutSend' },
     ],
   },
@@ -1925,6 +1930,7 @@ const MAC_CMD_SHORTCUTS = new Set([
   'Ctrl+Shift+F',
   'Ctrl+L',
   'Ctrl+K',
+  'Ctrl+O',
 ]);
 
 const MAC_CMD_BY_ACTION: Partial<Record<MsgKey, string>> = {

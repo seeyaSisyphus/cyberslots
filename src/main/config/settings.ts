@@ -21,6 +21,7 @@ import { sanitizePersistedRaceRoles } from '@shared/raceSettings';
 import { mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { DEFAULT_XAGENT_SETTINGS, sanitizeXAgentSettings } from '@shared/xagent';
 import { mergeComposerLayout, sanitizeComposerLayout } from '@shared/composerLayout';
+import { sanitizeVerboseTranscriptMap } from '@shared/transcriptFold';
 import type { SettingsWritePatch } from '@shared/remote';
 import { log } from '../log/logger';
 import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
@@ -321,6 +322,11 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     }
   }
 
+  // 详细过程（CLI 风格）：按引擎布尔表，双端分设。两张表都过同一份消毒
+  // （键必须是当前在册引擎、值必须是 boolean），全部非法时省略字段 = 不落盘。
+  const verboseTranscript = sanitizeVerboseTranscriptMap(s.verboseTranscript);
+  const mobileVerboseTranscript = sanitizeVerboseTranscriptMap(s.mobileVerboseTranscript);
+
   return {
     themeMode: s.themeMode ?? (s.theme === 'dark' ? 'dark' : DEFAULTS.themeMode),
     language: s.language ?? DEFAULTS.language,
@@ -460,6 +466,8 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     remote: sanitizeRemoteSettings(s.remote),
     openAtLogin: typeof s.openAtLogin === 'boolean' ? s.openAtLogin : undefined,
     engineDefaults: sanitizeEngineDefaults(s.engineDefaults, ENGINE_IDS),
+    ...(verboseTranscript ? { verboseTranscript } : {}),
+    ...(mobileVerboseTranscript ? { mobileVerboseTranscript } : {}),
     stt: s.stt ? sanitizeSTTSettings(s.stt) : DEFAULTS.stt,
       ...(sanitizeKimiSubagentModel(s.kimiSubagentModel) ? { kimiSubagentModel: sanitizeKimiSubagentModel(s.kimiSubagentModel) } : {}),
 
@@ -755,6 +763,18 @@ export class SettingsStore {
       { ...(this.get().stt ?? defaultSTTSettings()), ...patch.stt },
       this.get().stt?.vertex,
     );
+    // 详细过程（CLI 风格）：IPC/RPC 载荷同是信任边界，与 migrate 共用同一份消毒。
+    // 全部非法时**删键**（不写空对象）：空表会让「全部引擎显式关」与「未配置」不可分辨。
+    if (patch.verboseTranscript !== undefined) {
+      const next = sanitizeVerboseTranscriptMap(patch.verboseTranscript);
+      if (next) clean.verboseTranscript = next;
+      else delete clean.verboseTranscript;
+    }
+    if (patch.mobileVerboseTranscript !== undefined) {
+      const next = sanitizeVerboseTranscriptMap(patch.mobileVerboseTranscript);
+      if (next) clean.mobileVerboseTranscript = next;
+      else delete clean.mobileVerboseTranscript;
+    }
     // engineDefaults 是「每引擎一条」映射：按引擎维度合并（未提供的引擎保留原值，
     //  '' / null / 纯空白 = 清除该字段），避免部分表写入洗掉其它引擎的默认值。
     if (patch.engineDefaults !== undefined) {

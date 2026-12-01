@@ -22,6 +22,7 @@ import { GitFork, CircleAlert, Image as ImageIcon, Mic, Paperclip, Square, Trash
 import type { RemoteMessage, SidechatOpenResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, learnPageBytes, loadRuntime, loadTailWindow, useRemoteStore, type DraftDocument, type LocalImage } from '../store/remoteStore';
+import { foldDefaults, resolveFoldProfile } from '@shared/transcriptFold';
 import { getRuntimePushGen } from '../store/remoteRuntimePush';
 import { DocumentDraftRow, HiddenAttachmentInput, ImageDraftRow } from './AttachmentDraftRow';
 import { Lightbox } from './Lightbox';
@@ -979,8 +980,10 @@ export default function SideChatOverlay({
       bgActive,
       userPreviews,
       renderToolCall: renderToolStandalone,
+      // 折叠默认值：分支会话自己的引擎 × 手机端独立开关。
+      fold: foldDefaults(resolveFoldProfile(settings?.mobileVerboseTranscript, branch?.engine), 'mobile'),
     }),
-    [branch?.engine, branch?.modelId, turnTexts, turnMetrics, turnCosts, toast, handleCopy, openApprovalFor, busy, awaiting, bgActive, userPreviews],
+    [branch?.engine, branch?.modelId, turnTexts, turnMetrics, turnCosts, toast, handleCopy, openApprovalFor, busy, awaiting, bgActive, userPreviews, settings?.mobileVerboseTranscript],
   );
   // 键盘避让：整屏浮层根节点按系统输入法占高让出底部空间（resizes-content 生效时恒 0，零介入），
   // 让列尾 shrink-0 的 composer 抬到键盘上方；不依赖内核是否自动平移可视视口。

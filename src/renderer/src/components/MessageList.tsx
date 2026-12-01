@@ -21,12 +21,14 @@ import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@share
 import { toolGroupSummary } from '@shared/turnFold';
 import { summarizeTurnMetrics, type TurnMetrics } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
+import { useLatchedNearViewport } from '../hooks/useLatchedNearViewport';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, SnapshotRun, ThinkingBlock, ToolLine } from './MessageItem';
 import ExecTranscriptModalHost from './ExecTranscriptModalHost';
 import { ActivityGroupSummary } from './stream/ActivityGroupSummary';
 import { ActivityPreview, ActivityWindow } from './stream/ActivityWindow';
 import { ToolImages } from './stream/leaves/ToolImages';
 import { ToolRow } from './stream/ToolRow';
+import { StreamFoldContext, useFoldDefaults } from './stream/StreamFoldContext';
 import { WorkedRow } from './stream/WorkedRow';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
@@ -39,6 +41,7 @@ import {
 } from '@shared/turnFold';
 import { buildRenderItems, renderItemEqual, renderItemIds } from '@shared/streamItems';
 import { isToolCallActive } from '@shared/toolCallActivity';
+import { foldDefaults, resolveFoldProfile } from '@shared/transcriptFold';
 import {
   activityCategoryOf,
   activityLeadKind,
@@ -206,9 +209,19 @@ function MessageList({
     prevTurnMetricsRef.current = stabilized;
     return stabilized;
   }, [messages]);
+  // 「详细过程（CLI 风格）」折叠默认值：按**本会话当前引擎** × 桌面设置 ×
+  // Ctrl+O 会话临时覆盖解析（真源 @shared/transcriptFold），useMemo 稳定引用后
+  // 包住整棵列表 —— 五层折叠全部读 Context，切换设置/快捷键后未点过的节点立即跟随。
+  const sessionEngine = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.engine);
+  const verboseTranscript = useChatStore((s) => s.settings?.verboseTranscript);
+  const foldOverride = useChatStore((s) => s.foldProfileOverride[sessionId]);
+  const fold = useMemo(
+    () => foldDefaults(resolveFoldProfile(verboseTranscript, sessionEngine, foldOverride), 'desktop'),
+    [verboseTranscript, sessionEngine, foldOverride],
+  );
   // Working… 准入判据（可见进行态 ⊕ 流尾未收尾回合）已收口到共享真源，随渲染现算。
   return (
-    <>
+    <StreamFoldContext.Provider value={fold}>
       {items.map((it) =>
         it.type === 'msg' ? (
           <div key={it.msg.id} data-msg-id={it.msg.id}>
@@ -265,7 +278,7 @@ function MessageList({
       {/* 子代理执行过程大窗宿主：挂在**折叠之上**（本层正是折叠的决策者），故卡片被折进
           `Worked for` 后大窗照旧存活 —— 修「subagent 完成后弹窗被自动关掉」。 */}
       <ExecTranscriptModalHost sessionId={sessionId} messages={messages} />
-    </>
+    </StreamFoldContext.Provider>
   );
 }
 
@@ -275,6 +288,11 @@ function MessageList({
  * 非尾部消息对象引用不变，内部 MessageItemMemo 仍可继续命中。
  */
 export default memo(MessageList);
+
+/** 懒挂载占位的估算高度（每项 / 上限）：只影响挂载前的滚动条比例，挂载后由真实内容
+ *  接管；上方占位挂载时的高度差由 Chromium 滚动锚定（桌面滚动区未禁 overflow-anchor）补偿。 */
+const WORKED_PLACEHOLDER_ITEM_PX = 64;
+const WORKED_PLACEHOLDER_MAX_PX = 3000;
 
 /** 已结束回合的过程总折叠行：一行 “Worked for Xm Xs”，点开还原现有
  *  分组明细（Thought / Read / Ran 等分组摘要两级折叠都保留）。样式对齐 ToolSummary。 */
@@ -299,21 +317,38 @@ function WorkedFor({
   highlightId?: string;
   highlightNonce?: number;
 }): JSX.Element {
-  const [open, setOpen] = useState(false);
+  // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开，用户点过的永远听用户的
+  // （搜索定位/高亮命中仍会把节点设为展开，逻辑不变，契约 725）。
+  const { workedOpen } = useFoldDefaults();
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? workedOpen;
   const containsHighlight = highlightId != null && items.some((it) => renderItemIds(it).includes(highlightId));
   useEffect(() => {
-    if (containsHighlight) setOpen(true);
+    if (containsHighlight) setUserOpen(true);
   }, [containsHighlight, highlightNonce]);
+  // 长会话性能：仅「详细过程档的默认展开」（用户没点过、不含搜索命中）走懒挂载 ——
+  // 先放定高占位，接近可视区才挂真实明细，挂上即锁存不再卸载。用户手动展开、
+  // 搜索定位、标准档均立即挂载，行为不变。
+  const deferBody = userOpen === null && workedOpen && !containsHighlight;
+  const [nearRef, near] = useLatchedNearViewport(deferBody);
+  const showBody = !deferBody || near;
   return (
     <WorkedRow
       durationMs={durationMs}
       stageCount={stageCount}
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={setUserOpen}
       contentClassName="mt-2 flex flex-col gap-3"
       collapsible={(o, body) => <Collapsible open={o}>{body}</Collapsible>}
     >
-      {items.map((it) =>
+      {!showBody ? (
+        <div
+          ref={nearRef}
+          aria-hidden
+          data-worked-placeholder=""
+          style={{ height: Math.min(items.length * WORKED_PLACEHOLDER_ITEM_PX, WORKED_PLACEHOLDER_MAX_PX) }}
+        />
+      ) : items.map((it) =>
         it.type === 'worked' ? (
           // 终态任务链的外层 Worked for：展开后原样复现阶段内的内层
           // Worked for（每个阶段自己仍可独立展开），不新造阶段组件。
@@ -418,11 +453,15 @@ function ToolGroup({
   // 视图的展开状态都提升到 ToolGroup 级，边界切换不再吞掉用户展开。
   // 用 Record 保存每条 thinking 的用户显式开合（默认态之外），天然支持
   // 多条思考同时展开 —— 点开历史思考不会挤掉正在流式自动展开的思考。
-  const [summaryOpen, setSummaryOpen] = useState(false);
+  // 折叠默认值（详细过程档：摘要默认展开、完成时不播收拢动画）。
+  const { toolSummaryOpen, settleCollapse } = useFoldDefaults();
+  // 「默认值 + 用户覆盖」：null = 没点过（跟随档位），true/false = 用户显式选择。
+  const [summaryUserOpen, setSummaryUserOpen] = useState<boolean | null>(null);
+  const summaryOpen = summaryUserOpen ?? toolSummaryOpen;
   const containsHighlight = highlightId != null && entries.some((e) => e.id === highlightId);
   useEffect(() => {
     if (containsHighlight && !windowOpen) {
-      setSummaryOpen(true);
+      setSummaryUserOpen(true);
       setCollapsing(false);
     }
   }, [containsHighlight, windowOpen, highlightNonce]);
@@ -442,11 +481,16 @@ function ToolGroup({
     const wasOpen = prevWindowOpen.current;
     prevWindowOpen.current = windowOpen;
     if (!wasOpen || windowOpen) return;
-    // 手动阅读现场（摘要已展开 / 任一思考已展开 / 命中定位高亮）：直接落定，不播自动收拢。
-    if (summaryOpen || containsHighlight || Object.values(thinkOverrides).some(Boolean)) {
-      setSummaryOpen(true);
+    // 手动阅读现场（任一思考被手动展开 / 命中定位高亮）：直接落定，不播自动收拢。
+    if (containsHighlight || Object.values(thinkOverrides).some(Boolean)) {
+      setSummaryUserOpen(true);
       return;
     }
+    // 用户此前已展开摘要：保持（不写覆盖、不播动画）。
+    if (summaryUserOpen === true) return;
+    // 详细过程档：不播 220ms 阻尼收拢，摘要按默认值落定展开（不出现 DampedCollapse）；
+    // 已显式收起过的摘要仍听用户的（`summaryUserOpen === false` 落到这里也只是不播动画）。
+    if (!settleCollapse) return;
     setCollapsing(true);
   }, [windowOpen]); // 只在开合翻转时判定；手动/命中状态取翻转当帧快照
   useEffect(() => {
@@ -532,7 +576,7 @@ function ToolGroup({
         failed={counts.failed}
         rows={rows}
         open={summaryOpen}
-        onOpenChange={setSummaryOpen}
+        onOpenChange={setSummaryUserOpen}
         thinkOverrides={thinkOverrides}
         onThinkOverride={setThinkOverride}
         highlightId={highlightId}
@@ -618,6 +662,8 @@ function CollapsedRow({
   highlightId?: string;
   highlightNonce?: number;
 }): JSX.Element {
+  // 思考块默认展开（详细过程档）；用户显式开合记录在 thinkOverrides，优先于默认值。
+  const fold = useFoldDefaults();
   return (
     <div
       data-snapshot-group={row.repeat > 1 ? '' : undefined}
@@ -632,7 +678,7 @@ function CollapsedRow({
             streaming={first.streaming}
             createdAt={first.createdAt}
             durationMs={first.durationMs}
-            expanded={thinkOverrides[first.id] === true}
+            expanded={thinkOverrides[first.id] ?? fold.thinkingOpen}
             onExpandedChange={(next) => onThinkOverride(first.id, next)}
           />
         )}
@@ -657,6 +703,7 @@ function DampedCollapse({ children }: { children: ReactNode }): JSX.Element {
   }, []);
   return (
     <div
+      data-damped-collapse=""
       className="grid overflow-hidden"
       style={{
         gridTemplateRows: open ? '1fr' : '0fr',

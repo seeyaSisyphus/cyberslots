@@ -26,7 +26,13 @@ import { ThinkingBlock } from './activityLeaves';
 import { ToolStandaloneView } from './ToolLeafCards';
 import { PermissionWaitRow, QuestionRecordCard, TurnStats, WorkedForRow } from './TurnStats';
 import { type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
-import { renderItemEqual, renderItemKey, type StreamRenderContext } from './streamContext';
+import {
+  STANDARD_FOLD_DEFAULTS_MOBILE,
+  StreamFoldContext,
+  renderItemEqual,
+  renderItemKey,
+  type StreamRenderContext,
+} from './streamContext';
 
 // 纯管线逻辑与 StreamRenderContext 已收口在 ./streamContext（避免 SubagentTranscript → StreamPane
 // → StreamItems → TurnParts → SubagentTranscript 依赖环）；这里保留同名导出维持公开面（契约 202）。
@@ -34,8 +40,19 @@ export { buildRenderItems, renderItemEqual, renderItemKey, streamItemEqual, stre
 
 const noopToast = (): void => undefined;
 
-/** 流项渲染：工具组 / 思考 / 独立工具 / 审批提问 / 其余消息气泡与统计行。 */
+/** 流项渲染：工具组 / 思考 / 独立工具 / 审批提问 / 其余消息气泡与统计行。
+ *
+ *  外层再包一层折叠默认值 Provider（`ctx.fold`）：思考块 / 命令卡 / 编辑卡等深层叶子
+ *  直接 `useFoldDefaults()`，不必逐层透传；子代理转录不注入 `fold` → 固定标准档（契约 670）。 */
 export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderContext }): JSX.Element | null {
+  return (
+    <StreamFoldContext.Provider value={ctx.fold ?? STANDARD_FOLD_DEFAULTS_MOBILE}>
+      {renderStreamItem(it, ctx)}
+    </StreamFoldContext.Provider>
+  );
+}
+
+function renderStreamItem(it: StreamItem, ctx: StreamRenderContext): JSX.Element | null {
   if (it.type === 'tools') {
     return (
       <ActivityGroup
@@ -99,12 +116,14 @@ export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderC
 export const RenderItemNode = memo(function RenderItemNode({ it, ctx }: { it: RenderItem; ctx: StreamRenderContext }): JSX.Element {
   if (it.type === 'worked') {
     return (
-      <WorkedForRow
-        durationMs={it.durationMs}
-        stageCount={it.stageCount}
-        items={it.items}
-        renderItem={(child) => <RenderItemNode key={renderItemKey(child)} it={child} ctx={ctx} />}
-      />
+      <StreamFoldContext.Provider value={ctx.fold ?? STANDARD_FOLD_DEFAULTS_MOBILE}>
+        <WorkedForRow
+          durationMs={it.durationMs}
+          stageCount={it.stageCount}
+          items={it.items}
+          renderItem={(child) => <RenderItemNode key={renderItemKey(child)} it={child} ctx={ctx} />}
+        />
+      </StreamFoldContext.Provider>
     );
   }
   return <StreamItemNode it={it} ctx={ctx} />;

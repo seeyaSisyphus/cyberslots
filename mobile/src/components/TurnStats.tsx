@@ -15,6 +15,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { RowIconSlot } from './RowIconSlot';
 import { ShowEarlierButton, useTailWindow } from './TailWindow';
 import { Collapsible, Ic } from './activityLeaves';
+import { useFoldDefaults } from './streamContext';
 
 type RenderItem = RenderItemOf<RemoteMessage>;
 
@@ -146,7 +147,10 @@ function workedChildKey(it: RenderItem): string {
 export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { durationMs?: number; stageCount?: number; items: RenderItem[]; renderItem: (it: RenderItem) => JSX.Element }): JSX.Element {
   const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getJumpTarget, () => null);
   const targetIndex = findWorkedTargetIndex(items, jumpTarget?.messageId);
-  const [open, setOpen] = useState(() => targetIndex >= 0);
+  // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开。定位/搜索命中仍强制展开（契约 725）。
+  const { workedOpen } = useFoldDefaults();
+  const [userOpen, setUserOpen] = useState<boolean | null>(() => (targetIndex >= 0 ? true : null));
+  const open = userOpen ?? workedOpen;
   // 内层窗口避免展开时一次挂载全部历史；状态必须留在 Collapsible 外。
   const { start, showEarlier, revealIndex } = useTailWindow(
     items.length,
@@ -158,7 +162,7 @@ export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { du
     if (!jumpTarget || targetIndex < 0) return;
     if (lastJumpNonceRef.current !== jumpTarget.nonce) {
       lastJumpNonceRef.current = jumpTarget.nonce;
-      setOpen(true);
+      setUserOpen(true);
     }
     if (targetIndex < start) revealIndex(targetIndex);
   }, [jumpTarget, targetIndex, start, revealIndex]);
@@ -167,7 +171,7 @@ export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { du
       <button
         onClick={() => {
           haptics.impact('light');
-          setOpen(!open);
+          setUserOpen(!open);
         }}
         className="flex items-center gap-2 py-0.5 text-left text-[13px]"
         style={{ color: 'var(--ink-faint)' }}

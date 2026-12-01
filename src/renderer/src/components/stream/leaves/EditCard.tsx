@@ -19,6 +19,7 @@ import { FileTypeIcon } from '../../FileTypeIcon';
 import { Tip } from '../../Tip';
 import { changesCache } from '../../workspace/useChangedFiles';
 import { Collapsible } from './Collapsible';
+import { useFoldDefaults } from '../StreamFoldContext';
 
 /** 文件编辑卡片 — 矩形框：编辑中卡面扫光 + 右侧 "Generating"；
  *  完成后展示 +N −N 行数变更与 A/M/D 徽章，点击展开卡内 diff / patch。
@@ -31,7 +32,10 @@ import { Collapsible } from './Collapsible';
  */
 export function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();
-  const [open, setOpen] = useState(false);
+  const fold = useFoldDefaults();
+  // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开（内部 max-h-72 内滚不变）。
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? fold.cardOpen;
   const active = isToolCallActive(msg);
   const proposed = msg.status === 'proposed';
   const c = msg.content;
@@ -83,7 +87,7 @@ export function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { ki
       >
         <button
           onClick={() => {
-            if (hasDetail) setOpen(!open);
+            if (hasDetail) setUserOpen(!open);
             else if (canOpenPanel) useChatStore.getState().requestChangePreview(sessionId, panelPath!);
           }}
           className={`flex w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left text-[12px] leading-[16px] ${clickable ? 'hover:bg-bg-hover' : 'cursor-default'}`}

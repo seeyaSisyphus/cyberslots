@@ -33,6 +33,7 @@ import { RowIconSlot } from '../RowIconSlot';
 import { BrandSpinner } from '../brand';
 import { useT } from '../../i18n';
 import { ThinkingRevealWindow } from '../ThinkingRevealWindow';
+import { useFoldDefaults } from './StreamFoldContext';
 
 /** 活动窗工具行用到的主对话扩展字段（UnifiedMessage 工具卡上可选存在）。 */
 type WindowTool = ToolCallView & {
@@ -175,12 +176,18 @@ export function ActivityPreview<T extends StreamMsg>({
   // 首行微摘要，不再自动展开再自动收起（那是活动窗 ±126px 风箱式抽动的根因）。
   // 只有用户点击才展开（thinkOverrides），且流式结束不自动合拢用户展开的正文；
   // 多条手动展开可同时存在。展开状态由宿主持有，避免窗口开合卸载丢失。
-  const isThinkOpen = (id: string): boolean => thinkOverrides[id] === true;
+  //
+  // 「详细过程（CLI 风格）」只改**默认值**（`userOpen ?? defaults`）：标准档仍 3 行
+  // 封顶（契约 560）；详细档 `activityWindowRows = Infinity` → 全量逐行、去遮罩去定高，
+  // 顶栏四态 / 扫描线 / 走表照旧。
+  const fold = useFoldDefaults();
+  const isThinkOpen = (id: string): boolean => thinkOverrides[id] ?? fold.thinkingOpen;
   const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
-  // 视窗行数封顶 3 行；底部行严格 = 最新条目。展开的思考行若在窗口内，
-  // 解除定高让正文落地；**窗口本身不回挂更早的行**。
-  const windowRows = Math.min(rows.length, 3);
-  const visibleTail = rows.slice(-windowRows);
+  // 视窗行数封顶（标准 3 行）；底部行严格 = 最新条目。展开的思考行若在窗口内，
+  // 解除定高让正文落地；**标准档窗口本身不回挂更早的行**。
+  const fullWindow = !Number.isFinite(fold.activityWindowRows);
+  const windowRows = fullWindow ? rows.length : Math.min(rows.length, fold.activityWindowRows);
+  const visibleTail = fullWindow ? rows : rows.slice(-windowRows);
   const visibleIds = new Set(visibleTail.flatMap((row) => row.entries.map((e) => e.id)));
   const expandedInWindow = visibleTail.some((row) => {
     const head = row.entries[0] as unknown as EntryLike;
@@ -210,9 +217,10 @@ export function ActivityPreview<T extends StreamMsg>({
           // N=3 后定高不再增长。窗口内思考展开（手风琴）期间解除定高让正文落地。
           // 顶部渐隐遮罩仅在折叠态 + 有「被裁掉」的更早行时启用，提示用户
           // 上方还有历史（见 ToolSummary 展开入口）。
-          height: expandedInWindow ? undefined : visibleTail.length * 20,
-          WebkitMaskImage: !expandedInWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
-          maskImage: !expandedInWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          // 详细档不封顶：高度自适应、无顶部渐隐（没有「被裁掉」的更早行）。
+          height: expandedInWindow || fullWindow ? undefined : visibleTail.length * 20,
+          WebkitMaskImage: !expandedInWindow && !fullWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          maskImage: !expandedInWindow && !fullWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
         }}
       >
         <div className={`flex flex-col ${expandedInWindow ? '' : 'min-h-full justify-end'}`}>
@@ -233,7 +241,13 @@ export function ActivityPreview<T extends StreamMsg>({
                 />
                 {/* 展开的思考正文（阐述推理——真内容，区别于工具行）内联在该行正下方。 */}
                 {think && isThinkOpen(think.id) && (
-                  <ThinkingRevealWindow text={think.text ?? ''} streaming={think.streaming === true} tone="ink-faint" textClassName="text-[12.5px]" />
+                  <ThinkingRevealWindow
+                    text={think.text ?? ''}
+                    streaming={think.streaming === true}
+                    tone="ink-faint"
+                    textClassName="text-[12.5px]"
+                    maxLines={fold.thinkingMaxLines}
+                  />
                 )}
               </div>
             );
@@ -242,7 +256,14 @@ export function ActivityPreview<T extends StreamMsg>({
       </div>
       {/* 兜底：被展开的思考行已滚出当前视窗时，正文仍渲染到视窗下方。 */}
       {revealed.map((r) => (
-        <ThinkingRevealWindow key={r.id} text={r.text ?? ''} streaming={r.streaming === true} tone="ink-faint" textClassName="text-[12.5px]" />
+        <ThinkingRevealWindow
+          key={r.id}
+          text={r.text ?? ''}
+          streaming={r.streaming === true}
+          tone="ink-faint"
+          textClassName="text-[12.5px]"
+          maxLines={fold.thinkingMaxLines}
+        />
       ))}
       {/* 带图工具缩略图：组仍在活动态 → 图片就地可见；组收口后由摘要/行级折叠接管。 */}
       {renderImages &&

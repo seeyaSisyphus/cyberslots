@@ -28,6 +28,7 @@ import {
   shouldRenderSubagentResult,
   SUBAGENT_TRANSCRIPT_WINDOW,
 } from '@shared/subagentTranscript';
+import { STANDARD_FOLD_DEFAULTS_DESKTOP } from '@shared/transcriptFold';
 import { BrandSpinner } from './brand';
 import ColumnOverlay from './ColumnOverlay';
 import MdLink from './MdLink';
@@ -40,6 +41,7 @@ import { EditCard } from './stream/leaves/EditCard';
 import { MdCode } from './stream/leaves/MdCode';
 import { ShellCard } from './stream/leaves/ShellCard';
 import { SnapshotRun } from './stream/leaves/SnapshotRun';
+import { StreamFoldContext } from './stream/StreamFoldContext';
 import { ThinkingBlock } from './stream/leaves/ThinkingBlock';
 import { ToolLine } from './stream/leaves/ToolLine';
 import { UserBubble } from './stream/leaves/UserBubble';
@@ -72,7 +74,13 @@ const TRANSCRIPT_LEAVES: TranscriptLeaves = { Collapsible, EditCard, ShellCard, 
  *  公开名与 props 逐字保留；本体在 `./stream/TranscriptPane`，这里只把宿主叶子
  *  绑定后传入（设计 R-06：跨层依赖一律 props 注入，不把 MessageItem 带回内核）。 */
 export function SubagentTranscriptBody(props: TranscriptPaneProps): JSX.Element | null {
-  return <TranscriptPane {...props} leaves={TRANSCRIPT_LEAVES} />;
+  // 子代理转录固定标准折叠档：卡内与大窗都挂在 MessageList 之下，必须显式重置，
+  // 否则会继承主对话的「详细过程」默认值（契约 670：转录侧不跟随主对话策略）。
+  return (
+    <StreamFoldContext.Provider value={STANDARD_FOLD_DEFAULTS_DESKTOP}>
+      <TranscriptPane {...props} leaves={TRANSCRIPT_LEAVES} />
+    </StreamFoldContext.Provider>
+  );
 }
 
 /** 子代理卡的分段块（任务书 / 结果摘要共用）：标签 + markdown 正文 + 左缘强调条 ——

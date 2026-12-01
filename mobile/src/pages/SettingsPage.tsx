@@ -61,6 +61,7 @@ import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 // 黑名单增量的合并真源：与主进程 `sanitizeRemotePublicPatch` 用的是**同一份**实现 ——
 // 本地乐观投影与服务端必须同口径，否则界面当场与权威值分叉。
 import { mergeComposerLayout, type ComposerLayout } from '@shared/composerLayout';
+import { setAllVerbose, verboseMasterState } from '@shared/transcriptFold';
 import { mergeHiddenModelsDelta, type HiddenModelsDelta } from '@shared/remote';
 import type { EngineId, EngineInfo, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import { useHaptic, haptics } from '../hooks/useHaptic';
@@ -479,6 +480,84 @@ function KimiSubagentSection({ models }: { models: readonly WireModelOption[] })
   );
 }
 
+/** 「详细过程（CLI 风格）」· 手机端独立开关（总开关 + 逐引擎；整行可点）。
+ *
+ *  字段 `mobileVerboseTranscript` 由桌面投影**恒下发**：`undefined` = 桌面版本旧、
+ *  不支持该功能（整卡不渲染，见调用点）；`{}` = 支持且当前全关。
+ *  折叠判据真源在 `@shared/transcriptFold`（与桌面同一份）。 */
+function VerboseTranscriptSection({
+  map,
+  engines,
+  commit,
+}: {
+  map: Partial<Record<string, boolean>>;
+  engines: SharedEngineId[];
+  commit: (patch: PublicSettingsPatch) => void;
+}): JSX.Element {
+  const t = useT();
+  const master = verboseMasterState(map, engines);
+  const applyAll = (on: boolean): void => {
+    commit({ mobileVerboseTranscript: setAllVerbose(engines, on) });
+  };
+  const applyEngine = (engine: SharedEngineId, on: boolean): void => {
+    commit({ mobileVerboseTranscript: { ...map, [engine]: on } });
+  };
+  /** 整行可点（触屏热区）：内层控件热区自行 stopPropagation，避免一次点击拨两次。 */
+  const hitArea = (activate: () => void, key: string, row: ReactNode): JSX.Element => (
+    <div
+      key={key}
+      role="button"
+      tabIndex={0}
+      onClick={activate}
+      onKeyDown={(e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        activate();
+      }}
+      className="transition active:bg-bg-hover/60"
+    >
+      {row}
+    </div>
+  );
+  const control = (engine: SharedEngineId | undefined, checked: boolean, onChange: (v: boolean) => void, aria: string): JSX.Element => (
+    <span
+      className="flex items-center gap-2"
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => e.stopPropagation()}
+    >
+      {engine && <EngineIcon engine={engine} size={14} />}
+      <Toggle checked={checked} onChange={onChange} ariaLabel={aria} />
+    </span>
+  );
+
+  return (
+    <Section title={t('verboseTranscriptTitle')}>
+      <p className="mb-2 px-1 text-[11.5px] leading-5 text-ink-faint">{t('verboseTranscriptHint')}</p>
+      <SettingGroup>
+        {hitArea(
+          () => applyAll(!master.all),
+          '__all__',
+          <SettingRow
+            label={t('verboseTranscriptAllEngines')}
+            subtitle={t('verboseTranscriptMasterCount', { on: master.on, total: master.total })}
+          >
+            {control(undefined, master.all, applyAll, t('verboseTranscriptAllEngines'))}
+          </SettingRow>,
+        )}
+        {engines.map((engine) =>
+          hitArea(
+            () => applyEngine(engine, map[engine] !== true),
+            engine,
+            <SettingRow label={engineDisplayLabel(engine)}>
+              {control(engine, map[engine] === true, (on) => applyEngine(engine, on), engineDisplayLabel(engine))}
+            </SettingRow>,
+          ),
+        )}
+      </SettingGroup>
+    </Section>
+  );
+}
+
 function NumberField({
   value,
   onCommit,
@@ -862,6 +941,14 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                 )}
               </SettingGroup>
             </Section>
+
+            {settings.mobileVerboseTranscript !== undefined && (
+              <VerboseTranscriptSection
+                map={settings.mobileVerboseTranscript}
+                engines={engineOrder}
+                commit={commit}
+              />
+            )}
 
             <ComposerLayoutSettings settings={settings} commit={commit} />
 

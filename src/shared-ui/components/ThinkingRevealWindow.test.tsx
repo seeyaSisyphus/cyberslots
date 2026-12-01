@@ -169,6 +169,29 @@ describe('shared-ui ThinkingRevealWindow DOM 契约', () => {
     await unmount(mounted);
   });
 
+  it('maxLines（详细过程档）：按 calc(N × 1lh) 限高、不叠加 max-h-72/120px，流式仍自动贴底', async () => {
+    for (const streaming of [false, true]) {
+      const mounted = await mount(<ThinkingRevealWindow text="BODY" streaming={streaming} maxLines={20} />);
+      const { body } = parts(mounted);
+      // jsdom 的 cssstyle 会把 `calc(20 * 1lh)` 归一成 `calc(20lh)`；两种形态都接受。
+      expect(body.style.maxHeight).toMatch(/^calc\(20\s*\*?\s*1?lh\)$/);
+      // 标准档的 px 限高必须让位（max-h-72 = 288px 会把 20 行提前截断）。
+      expect(body.classList).not.toContain('max-h-72');
+      expect(body.classList).not.toContain('max-h-[120px]');
+      expect(body.classList).toContain('overflow-y-auto');
+      expect(body.classList).toContain('leading-6');
+      await unmount(mounted);
+    }
+  });
+
+  it('maxLines 缺省（标准档）：不写 style.maxHeight，类名与改造前逐字一致', async () => {
+    const mounted = await mount(<ThinkingRevealWindow text="BODY" streaming={false} />);
+    const { body } = parts(mounted);
+    expect(body.style.maxHeight).toBe('');
+    expect(body.classList).toContain('max-h-72');
+    await unmount(mounted);
+  });
+
   it('textClassName 缺省：基础类名不夹带空类名 token', async () => {
     const mounted = await mount(<ThinkingRevealWindow text="BODY" streaming={false} />);
     const { body } = parts(mounted);

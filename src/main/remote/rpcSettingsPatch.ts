@@ -9,6 +9,7 @@ import { sanitizeXAgentPublicPatch } from './xagentRpc';
 import { sanitizeDeviceThresholds } from '@shared/deviceMetrics';
 import type { SettingsWritePatch } from '@shared/remote';
 import { sanitizeComposerLayoutPatch } from '@shared/composerLayout';
+import { sanitizeVerboseTranscriptMap } from '@shared/transcriptFold';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { mergeRaceSettingsPatch } from '@shared/raceSettings';
 import { sanitizeKimiSubagentModel } from '../config/settings';
@@ -147,6 +148,15 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): S
     if (typeof p.codeCollapseThreshold === 'number' && Number.isFinite(p.codeCollapseThreshold)) {
       patch.codeCollapseThreshold = Math.max(0, Math.min(200, Math.round(p.codeCollapseThreshold)));
     }
+  }
+  if (p.mobileVerboseTranscript !== undefined) {
+    // 详细过程（CLI 风格）· 手机端独立开关：只接受普通对象，键必须是当前在册引擎、
+    // 值必须是 boolean；非法项逐条丢弃，全部非法时不写盘（不落空对象）。
+    // 消毒真源与桌面设置落盘共用 `@shared/transcriptFold.sanitizeVerboseTranscriptMap`。
+    // **桌面字段 `verboseTranscript` 永不放行**：它是桌面显示偏好，手机端无权改写
+    // （白名单里没有它 → 随载荷静默丢弃）。
+    const cleaned = sanitizeVerboseTranscriptMap(p.mobileVerboseTranscript);
+    if (cleaned) patch.mobileVerboseTranscript = cleaned;
   }
   if (p.workspaceAutoTrust !== undefined) {
     if (typeof p.workspaceAutoTrust === 'boolean') patch.workspaceAutoTrust = p.workspaceAutoTrust;

@@ -4080,6 +4080,20 @@
         "src/main/engine/kimi/KimiKapAdapter.ts",
         "src/main/engine/kimi/kapEventStream.ts"
       ]
+    },
+    "746": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/transcriptFold.test.ts",
+        "src/renderer/src/components/MessageList.thinkingFold.test.tsx",
+        "mobile/src/components/TurnParts.thinkingFold.test.tsx"
+      ],
+      "owner": [
+        "src/shared/transcriptFold.ts",
+        "src/renderer/src/components/stream/StreamFoldContext.tsx",
+        "mobile/src/components/streamContext.ts",
+        "src/renderer/src/components/SubagentTranscript.tsx"
+      ]
     }
   }
 }

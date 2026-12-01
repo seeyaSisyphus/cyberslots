@@ -556,3 +556,77 @@ describe('快捷键数字审批应答 · planWorktreeIsolate 在途锁定', () =
     }
   });
 });
+
+describe('快捷键 Ctrl/Cmd+O · 详细过程（CLI 风格）临时切换', () => {
+  const TOGGLE_SID = 's-verbose';
+
+  it('Ctrl+O 切换当前活动会话；输入框内也生效并 preventDefault（不插入字符）', () => {
+    const prev = useChatStore.getState();
+    const toggleSpy = vi.fn(() => 'verbose' as const);
+    useChatStore.setState({
+      sessions: [meta(TOGGLE_SID)],
+      activeSessionId: TOGGLE_SID,
+      settingsOpen: false,
+      usageOpen: false,
+      cronOpen: false,
+      archivedOpen: false,
+      sidebarSearchOpen: false,
+      toggleFoldProfile: toggleSpy as never,
+    });
+    const input = document.createElement('textarea');
+    document.body.appendChild(input);
+    const uninstall = installGlobalShortcuts();
+    try {
+      const ev = new KeyboardEvent('keydown', { key: 'o', ctrlKey: true, bubbles: true, cancelable: true });
+      input.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(true);
+      expect(toggleSpy).toHaveBeenCalledWith(TOGGLE_SID);
+    } finally {
+      uninstall();
+      input.remove();
+      useChatStore.setState(prev);
+    }
+  });
+
+  it('终端 / CodeMirror / store 级覆盖层打开时不生效', () => {
+    const prev = useChatStore.getState();
+    const toggleSpy = vi.fn(() => 'verbose' as const);
+    useChatStore.setState({
+      sessions: [meta(TOGGLE_SID)],
+      activeSessionId: TOGGLE_SID,
+      settingsOpen: false,
+      usageOpen: false,
+      cronOpen: false,
+      archivedOpen: false,
+      sidebarSearchOpen: false,
+      toggleFoldProfile: toggleSpy as never,
+    });
+    const terminal = document.createElement('div');
+    terminal.className = 'xterm';
+    document.body.appendChild(terminal);
+    const cm = document.createElement('div');
+    cm.className = 'cm-editor';
+    document.body.appendChild(cm);
+    const uninstall = installGlobalShortcuts();
+    try {
+      for (const host of [terminal, cm]) {
+        const ev = new KeyboardEvent('keydown', { key: 'o', ctrlKey: true, bubbles: true, cancelable: true });
+        host.dispatchEvent(ev);
+        expect(ev.defaultPrevented).toBe(false);
+      }
+      expect(toggleSpy).not.toHaveBeenCalled();
+
+      // store 级覆盖层（设置页等弹窗）打开时让位。
+      useChatStore.setState({ settingsOpen: true });
+      const overlayEv = new KeyboardEvent('keydown', { key: 'o', ctrlKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(overlayEv);
+      expect(overlayEv.defaultPrevented).toBe(false);
+      expect(toggleSpy).not.toHaveBeenCalled();
+    } finally {
+      uninstall();
+      terminal.remove();
+      cm.remove();
+      useChatStore.setState(prev);
+    }
+  });
+});

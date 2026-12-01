@@ -77,6 +77,23 @@ function legacySettings(extra: Record<string, unknown> = {}): AppSettings {
   } as unknown as AppSettings;
 }
 
+describe('toPublicSettings — 详细过程（CLI 风格）手机端开关投影', () => {
+  it('旧桌面缺字段也恒下发 {}（手机端据此区分「支持但关」与「桌面太旧」）', () => {
+    const pub = toPublicSettings(legacySettings());
+    expect(pub.mobileVerboseTranscript).toEqual({});
+    expect(Object.prototype.hasOwnProperty.call(pub, 'mobileVerboseTranscript')).toBe(true);
+  });
+
+  it('按引擎表原样投影；桌面的 verboseTranscript 永不外发', () => {
+    const pub = toPublicSettings(
+      legacySettings({ verboseTranscript: { codex: true }, mobileVerboseTranscript: { kimi: true, claude: false } }),
+    );
+    expect(pub.mobileVerboseTranscript).toEqual({ kimi: true, claude: false });
+    expect(Object.prototype.hasOwnProperty.call(pub, 'verboseTranscript')).toBe(false);
+    expect(JSON.stringify(pub)).not.toContain('verboseTranscript\":{');
+  });
+});
+
 describe('toPublicSettings — Composer 布局投影', () => {
   it('新宿主无偏好也恒下发 {}（与旧宿主缺键可区分）', () => {
     const pub = toPublicSettings(legacySettings());
