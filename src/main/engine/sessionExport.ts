@@ -10,6 +10,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { DialogDirKey, rememberDirFrom, withRememberedDir } from '../dialogDir';
+import { mainLang } from '../i18n';
 import { serializeSelections } from '@shared/selectionChips';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 
@@ -95,7 +96,7 @@ export function buildSessionMarkdown(
         const body = m.text.trim()
           ? m.text
           : m.selections?.length
-            ? serializeSelections(m.selections).trim()
+            ? serializeSelections(m.selections, mainLang()).trim()
             : '(attachments only)';
         lines.push(body);
         const att = attachmentsBlock(m.attachments);
@@ -219,7 +220,7 @@ export function buildSessionPlainText(
         const body = m.text.trim()
           ? m.text
           : m.selections?.length
-            ? serializeSelections(m.selections).trim()
+            ? serializeSelections(m.selections, mainLang()).trim()
             : '';
         if (body) lines.push(body);
         if (m.attachments?.length) lines.push(`Attachments: ${m.attachments.join(', ')}`);
