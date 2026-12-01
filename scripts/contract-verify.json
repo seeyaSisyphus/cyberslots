@@ -4066,6 +4066,20 @@
         "src/renderer/src/components/rightDockWidth.ts",
         "src/shared/panelWidth.ts"
       ]
+    },
+    "745": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/ir/ir.test.ts",
+        "src/main/engine/turnInvariantLedger.test.ts",
+        "src/main/engine/kimi/KimiKapAdapter.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/turnLifecycleKernel.ts",
+        "src/main/engine/turnInvariantLedger.ts",
+        "src/main/engine/kimi/KimiKapAdapter.ts",
+        "src/main/engine/kimi/kapEventStream.ts"
+      ]
     }
   }
 }
