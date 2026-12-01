@@ -1,5 +1,28 @@
 # 4.12 引擎层
 
+## 原生斜杠任务指令的交接种子附着：切号 / 转 worktree 后首条 `/swarm`、`/plan` 不再跳过一次 `contextSeed` · 按引擎声明后置携带 · 控制命令仍豁免 · 空历史不再写空信封（2026-12-01，功能设计遗漏补齐 + 一处纯代码 bug）
+
+**背景与现场**：用户附手机端截图问「查这个对话日志，是有方案后转 worktree，然后切换 agy 账号，为何感觉没有上下文感觉不到方案？」。会话 `366c1a4e-…`（worktree 分支 `cs/1201-gkn8`）日志为证：`16:29:06` 手动从 agy #1 切到 #10 时 `seedHistoryFor` 已正确把整段对话序列化成 **57,600 字符** `contextSeed`；`16:29:30` 首条 `/swarm 实施` 的 `prompt dispatched` 只有 **`chars: 9`**，Slot #10 的 `transcript.jsonl` 首帧 `<USER_REQUEST>` 只有裸命令、没有任何 `<history>`；直到 `16:34:09` 用户发了一条普通消息（`chars: 61495`）种子才被吐出去。模型翻遍仓库与自己的 brain 目录都找不到那份「权威方案」，于是反问要方案。
+
+**判据：功能设计遗漏（非纯代码 bug）** —— `planPromptDispatch` 的 `nativeSlash && !route` 分支自落地起就是「原文透传、seed 保留到下一条」。这条规则的初衷是**保护控制命令**（`/compact`、`/clear` 必须让 `/` 留在行首，任何前缀都会让引擎不再当命令），但实现把「`/` 必须留行首」错推成了「seed 必须推迟」，**没有区分命令语义**：`/swarm 实施`、`/plan …`、`/goal …`、`/doc-and-commit` 恰恰是「承接上文任务」的指令，最需要首轮就带历史；也**没有按引擎实测形态分叉**：agy 1.5.20 的 ACP 解析只看正文**首行**（`/cmd args` 后接 `\n\n<history>` 仍是 `[Slash Command]`），Pi 的 `/skill:<name>` 按首个空格切技能名，而 Claude / Kimi / omp 的斜杠通道会把后续文本当命令参数吞掉 —— 不能一概而论。属「切号 / 转 worktree / 跨引擎 / fork / undo 这些交接出口只规划了普通文本，漏了首条指令是斜杠命令」的遗漏。
+
+**改法（声明式策略 + 单一决策点 + 单一补种入口）** ——
+
+- **声明层**（`src/shared/engines/manifest.ts` / `index.ts`）：`SlashEnginePolicy` 新增 `nativeSlashTrailingSeed?: 'non-control' | 'skill-prefix'`，`NativeSlashTrailingSeedMode` 一并从 `@shared/engines` 导出；缺省 = 既有行为（原文透传、seed 保留到下一条）。
+- **逐引擎登记**（`antigravity.manifest.ts` / `pi.manifest.ts`）：`antigravity` 声明 `'non-control'`（真实 `agy 1.5.20` 实测支持后置 `<history>`）；`pi` 声明 `'skill-prefix'`（只对 `/skill:<name>` 生效）；`claude` / `kimi` / `omp` 保持缺省 —— 它们的斜杠通道会把尾随文本当命令参数。
+- **决策层**（`src/main/slash/slashService.ts`）：抽出共享 `NATIVE_SLASH_CMD_RE`（`isNativeSlashText` 与附着判定同一命令形状判据）；新增 `NATIVE_SLASH_CONTROL_COMMANDS`（`compact` / `autocompact` / `clear` / `model` / `help` / `status` / `usage` / `reload*` / `resume` / `rename` / `fork` …）与 `attachTrailingSeedToNativeSlash`；`planPromptDispatch` 命中 `nativeSlash && !route` 且有待投递 seed 时按声明产出**原文置顶 + `\n\n${seed}`**（`seedAttached: true`、`/` 仍在行首、不加事实块与「用户消息：」前缀）；`skill-prefix` 模式在命令名后缺空格时先补一个 ASCII 空格（`/skill:eli5` → `/skill:eli5 \n\n<seed>`）。控制命令与未声明引擎仍返回 `seedAttached: false`，seed / `handoverReceipt` / `branchSeedTokens` 全部保留。
+- **覆盖面**：`planPromptDispatch` 是所有交接出口的唯一汇聚点，一处改动即覆盖手动切号、转 worktree / 迁移、跨引擎切换、fork、undo 重发、resume 降级重播与 `contextLost` 补种。
+- **空历史护栏（纯代码 bug）**（`src/main/engine/session/sessionSwitchCoordinator.ts`）：`seedHistoryFor` 此前对 0 消息会话也会序列化出 `<history>\n\n</history>` 信封。新增 `scoped.length === 0` 短路与 `hasHistorySeedBody(seed)` 校验（`<history>` 与 `</history>` 之间必须有非空正文），覆盖「0 条消息」「首轮失败 `replayOriginal: true` 剥掉尾条 user 后为空」「仅 `thinking` + `turn_end`」三种形态；已有未消费 `contextSeed` 原样保留。
+- **测试**（`src/main/slash/slashService.workspaceFacts.test.ts` / `src/main/engine/SessionManager.workspaceFacts.test.ts` / `src/main/engine/SessionManager.seedDowngrade.test.ts`）：新增 Antigravity 非控制斜杠（有参 / 无参 / 首尾空白 / 多行 / 非 ASCII）与控制命令豁免、Pi `/skill:<name>` 空格边界与非技能命令豁免、`claude` / `kimi` / `omp` 对照；集成 S33–S36（同轮消费 seed 且日志 `chars` 可观测 / 回合 `error` 保留 seed / `/compact` 全保留 / Pi `/skill:` 补空格与扩展命令不消费）与 4 组空历史回归。
+
+**关键文件**：`src/shared/engines/manifest.ts`、`src/shared/engines/index.ts`、`src/shared/engines/antigravity.manifest.ts`、`src/shared/engines/pi.manifest.ts`、`src/main/slash/slashService.ts`、`src/main/engine/session/sessionSwitchCoordinator.ts`、`src/main/slash/slashService.workspaceFacts.test.ts`、`src/main/engine/SessionManager.workspaceFacts.test.ts`、`src/main/engine/SessionManager.seedDowngrade.test.ts`。
+
+**验证**：**真引擎探针**——直接向真实 `agy 1.5.20`（`agy acp`）喂入 `planPromptDispatch` 的实际产出，`transcript.jsonl` 首帧对 `/swarm 实施\n\n<history>…</history>` 与 `/doc-and-commit\n\n<history>…</history>` 均带 `[Slash Command]` 标记 + 对应技能路径（`native_swarm/SKILL.md` / `doc-and-commit/SKILL.md`）+ 完整 `<history>`；`/plan`、`/goal`、`/eli5`、裸 `/swarm` 同样成立，而 `用户消息：/eli5 …` 前缀会丢掉 `[Slash Command]`（证明不能靠前缀携带）。**定向测试** `npx vitest run` **7 文件 / 196 例全绿**（`slashService.workspaceFacts` 30、`SessionManager.workspaceFacts` 49、`SessionManager.seedDowngrade` 19、`slashService.route` 31、`test/engineParity` 32、`SessionManager.antigravity` 27、`SessionManager.antigravityHardening` 8），`test/packGate.smoke` 3 例通过。**终态检查**：`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0；涉改 9 文件 `oxlint` 0 warning / 0 error；`check-engine-literals`（0 处上涨）/ `arch-budget-guard`（新增越界 0）/ `contract-verify` 通过。按契约 417 **未跑全量**。
+
+**待用户实测**：① 在已有方案的 Antigravity 会话切号（或派生 worktree）后**第一句直接发** `/swarm 实施`：日志 `prompt dispatched` 的 `chars` 应含完整 `contextSeed`（不再是 9），模型首轮直接按方案开工、不再反问要方案；② 同一场景先发 `/compact`：种子、`handoverReceipt` 与 `branchSeedTokens` 应全部保留，不被消费；③ 0 消息空会话切号后发第一条消息：发送正文应等于用户原文，不再被无谓的 `用户消息：…` 包装。
+
+**行为口诀**：**「行首留 `/` 是为了引擎认得命令，不是为了把上下文推到下一轮 —— 任务型斜杠必须随身带种子，控制命令才留给下一条」**；**「没有历史正文就不写种子：空信封比没有种子更糟」**。
+
 ## 引擎 CLI 升级的「真实活动」超时与在途状态恢复：npm 安装按日志增长判停滞（2 分钟）· 总上限 45 分钟 · 进度与终态随快照下发，设置页重挂载不再只剩「Updating」（2026-12-01，功能设计遗漏补齐）
 
 **背景与现场**：用户报「opencode 引擎升级，我点击后回到对话再回到设置，就只有 Updating 这个信息了，现在好像卡住了」。截图里 opencode 行显示 `2.4.1 → 2.4.3` + 「Updating」，兼容性诊断卡也显示升级中；主日志时间线为 `22:37:30` 开始 → `22:42:33` `engine CLI upgrade timed out` → `22:42:41` 自动回滚到 `2.4.1`；版本始终停在 `2.4.1`。

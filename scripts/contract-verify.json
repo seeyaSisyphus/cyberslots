@@ -4025,6 +4025,21 @@
         "src/main/platform/parentWatchdog.ts",
         "src/main/orphanSweep.ts"
       ]
+    },
+    "742": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/slash/slashService.workspaceFacts.test.ts",
+        "src/main/engine/SessionManager.workspaceFacts.test.ts",
+        "src/main/engine/SessionManager.seedDowngrade.test.ts"
+      ],
+      "owner": [
+        "src/main/slash/slashService.ts",
+        "src/shared/engines/manifest.ts",
+        "src/shared/engines/antigravity.manifest.ts",
+        "src/shared/engines/pi.manifest.ts",
+        "src/main/engine/session/sessionSwitchCoordinator.ts"
+      ]
     }
   }
 }
