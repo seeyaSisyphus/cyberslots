@@ -1,10 +1,12 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 
+import { darwinManagedNodeBinDirs } from '../platform/loginShellPath';
 import { pathEntriesFor } from '../platform/processEnv';
 import { pathKeyOf } from '../util/pathFlavor';
 
-let cachedNode: string | null | undefined;
+const SYSTEM_NODE_CACHE_TTL_MS = 15_000;
+let cachedNode: { value: string | null; at: number } | undefined;
 
 /** 候选探测的可注入面：平台 / 环境 / 自身可执行文件 / 文件存在性。
  *  公开入口 `resolveSystemNode` 用宿主默认值；测试据此覆盖 Windows/POSIX 分支
@@ -14,6 +16,7 @@ export interface SystemNodeLookupOptions {
   env?: NodeJS.ProcessEnv;
   execPath?: string;
   fileExists?: (path: string) => boolean;
+  readDir?: (path: string) => string[];
 }
 
 /**
@@ -35,10 +38,15 @@ export function resolveSystemNode(customEnvVar?: string): string | undefined {
     if (fromEnv && existsSync(fromEnv)) return fromEnv;
   }
 
-  if (cachedNode === undefined) {
-    cachedNode = findSystemNode();
+  const now = Date.now();
+  if (cachedNode && now - cachedNode.at < SYSTEM_NODE_CACHE_TTL_MS) {
+    if (cachedNode.value === null || existsSync(cachedNode.value)) {
+      return cachedNode.value ?? undefined;
+    }
   }
-  return cachedNode ?? undefined;
+  const found = findSystemNode();
+  cachedNode = { value: found, at: now };
+  return found ?? undefined;
 }
 
 /** 仅供单元测试重置缓存。 */
@@ -68,6 +76,37 @@ export function findSystemNode(options: SystemNodeLookupOptions = {}): string | 
     const candidate = ops.join(dir, exe);
     // 排除指向 Electron 自身（例如在某些特殊环境下 Electron.exe 伪装或链接为 node）
     if (usable(candidate)) return candidate;
+  }
+
+  if (platform === 'darwin') {
+    const home = env.HOME?.trim();
+    const readDir =
+      options.readDir ??
+      ((p: string) => {
+        try {
+          return readdirSync(p);
+        } catch {
+          return [];
+        }
+      });
+    const darwinCandidates = [
+      '/opt/homebrew/bin/node',
+      '/opt/homebrew/opt/node@22/bin/node',
+      '/opt/homebrew/opt/node@20/bin/node',
+      '/usr/local/bin/node',
+      '/opt/local/bin/node',
+      ...(home
+        ? [
+            ops.join(home, '.volta', 'bin', 'node'),
+            ops.join(home, '.local', 'share', 'mise', 'shims', 'node'),
+            ops.join(home, '.asdf', 'shims', 'node'),
+            ...darwinManagedNodeBinDirs(home, env, readDir).map((dir) => ops.join(dir, exe)),
+          ]
+        : []),
+    ];
+    for (const candidate of darwinCandidates) {
+      if (usable(candidate)) return candidate;
+    }
   }
 
   if (platform === 'win32') {

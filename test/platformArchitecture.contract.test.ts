@@ -277,7 +277,7 @@ describe('三处接线同源：package / 调度器 / CI', () => {
     expect(platform, 'CI 缺少 platform job').not.toBe('');
     expect(platform).toContain('strategy:');
     expect(platform).toContain('matrix:');
-    expect(platform).toContain('os: [windows-latest, ubuntu-latest]');
+    expect(platform).toContain('os: [windows-latest, ubuntu-latest, macos-latest]');
     expect(platform).toContain('runs-on: ${{ matrix.os }}');
     // 安装口与三条 Windows lane 同一份 Node/npm 参数。
     expect(platform).toContain('node-version: ${{ env.NODE_VERSION }}');
@@ -319,6 +319,8 @@ describe('平台中立叶子不 import electron', () => {
     'src/main/config/pathRebase.ts',
     'src/main/platform/processTree.ts',
     'src/main/platform/shellProfile.ts',
+    'src/main/platform/loginShellPath.ts',
+    'src/main/platform/darwinAutostart.ts',
     'src/main/platform/npmExecutable.ts',
     'src/main/platform/cliExecutable.ts',
     'src/main/platform/xdgDesktopEntry.ts',
@@ -346,6 +348,10 @@ describe('开机自启动只有一个门面，不在宿主里重写平台分支'
     'createWindowsAutostartBackend',
     'createLinuxAutostartBackend',
     'createDarwinAutostartBackend',
+    'createDarwinLaunchAgentBackend',
+    'darwinAutostartEnabled',
+    'setDarwinAutostartEnabled',
+    'healDarwinAutostart',
   ];
 
   it('windowState / ipc / index 只 import 并调用门面', () => {

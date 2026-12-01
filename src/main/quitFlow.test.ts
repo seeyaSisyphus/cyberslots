@@ -69,7 +69,10 @@ describe('mainWindowCloseAction', () => {
     [{ platform: 'win32', closeBehavior: 'tray' }, 'hide-to-tray'],
     [{ platform: 'win32', closeBehavior: 'quit' }, 'request-quit'],
     [{ platform: 'linux', closeBehavior: 'quit' }, 'request-quit'],
-    [{ platform: 'darwin', closeBehavior: 'tray' }, 'request-quit'],
+    [{ platform: 'darwin', closeBehavior: 'tray' }, 'hide-window'],
+    [{ platform: 'darwin', closeBehavior: 'quit' }, 'hide-window'],
+    [{ platform: 'darwin', quitting: true, closeBehavior: 'tray' }, 'allow'],
+    [{ platform: 'darwin', osSessionEnding: true, closeBehavior: 'tray' }, 'allow'],
   ])('maps %j to %s', (patch, expected) => {
     expect(mainWindowCloseAction({ ...base, ...patch })).toBe(expected);
   });

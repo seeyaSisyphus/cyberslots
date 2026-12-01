@@ -514,4 +514,45 @@ describe('快捷键数字审批应答 · planWorktreeIsolate 在途锁定', () =
       useRaceStore.setState(prevRace);
     }
   });
+
+  it('macOS 下 Cmd+L 聚焦输入框；可编辑区内的 Ctrl+K Emacs 键不被当成取消回答吞掉', () => {
+    const prevCyberslots = window.cyberslots;
+    const prevChat = useChatStore.getState();
+    const cancelSpy = vi.fn();
+    const focusSpy = vi.fn();
+    const unregisterComposer = registerComposerHandler({ focus: focusSpy, insertText: vi.fn() });
+    window.cyberslots = { ...(prevCyberslots ?? {}), platform: 'darwin' } as typeof window.cyberslots;
+    useChatStore.setState({
+      sessions: [meta('s-mac', { status: 'running' })],
+      activeSessionId: 's-mac',
+      cancel: cancelSpy as never,
+      cancelling: {},
+      sending: {},
+      settingsOpen: false,
+      usageOpen: false,
+      cronOpen: false,
+      archivedOpen: false,
+      sidebarSearchOpen: false,
+    });
+    const input = document.createElement('textarea');
+    document.body.appendChild(input);
+    const uninstall = installGlobalShortcuts();
+    try {
+      const emacsCtrlK = new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true });
+      input.dispatchEvent(emacsCtrlK);
+      expect(emacsCtrlK.defaultPrevented).toBe(false);
+      expect(cancelSpy).not.toHaveBeenCalled();
+
+      const cmdL = new KeyboardEvent('keydown', { key: 'l', metaKey: true, bubbles: true, cancelable: true });
+      window.dispatchEvent(cmdL);
+      expect(cmdL.defaultPrevented).toBe(true);
+      expect(focusSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      uninstall();
+      unregisterComposer();
+      input.remove();
+      window.cyberslots = prevCyberslots;
+      useChatStore.setState(prevChat);
+    }
+  });
 });

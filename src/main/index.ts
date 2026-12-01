@@ -5,7 +5,7 @@
 
 import { app, BrowserWindow, dialog, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
-import { copyFileSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -95,12 +95,17 @@ import {
   type ExternalFolderSource,
 } from './externalFolderGate';
 import { executableDir, pickExternalFolder, resolveSecondInstanceFolder } from './externalFolderTarget';
-import { TITLEBAR_HEIGHT, WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesNativeWindowControls } from './windowTheme';
+import { TITLEBAR_HEIGHT, WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesWcoOverlay } from './windowTheme';
+import { installAppMenu } from './appMenu';
+import { clearSystemNodeCache } from './engine/systemNode';
+import { invalidateAntigravityCliPresence } from './engine/antigravity/resolveAntigravity';
+import { applyDarwinStaticPathFallback, hydrateDarwinLoginShellEnv } from './platform/loginShellPath';
 import {
   applyZoom,
   attachWindowBoundsPersistence,
   attachZoomShortcuts,
   boundsForBrowserWindow,
+  clampZoom,
   resolveInitialWindowBounds,
   setZoomAppliedHook,
 } from './windowState';
@@ -124,6 +129,8 @@ if (isDev) {
 // HTML 预览自定义协议必须在 app ready 前注册 scheme 权限（Electron 硬约束：
 // ready 后再调 registerSchemesAsPrivileged 无效）。协议本体在 ready 后安装。
 registerPreviewScheme();
+// macOS GUI 冷启动 PATH 极简（/usr/bin:/bin:...）：先同步补齐静态工具链目录，再在 ready 后用交互登录 shell 完整水合。
+applyDarwinStaticPathFallback();
 // 数据目录解析（自定义指针 → 默认）：dev 与打包版统一默认 %APPDATA%\CyberSlots。
 // 目标目录不存在会自动创建。必须在 app ready 之前设置（否则 userData
 // 已被锁定到默认 userData）。
@@ -199,6 +206,14 @@ function relaunchApp(): void {
   else app.quit();
 }
 
+function syncMainZoomCss(win: BrowserWindow | undefined, store: SettingsStore | undefined): void {
+  if (!win || win.isDestroyed() || !store) return;
+  const z = clampZoom(store.get().zoomFactor);
+  void win.webContents
+    .executeJavaScript(`document.documentElement.style.setProperty('--cs-zoom', '${z}')`)
+    .catch(() => undefined);
+}
+
 function createWindow(appSettings: AppSettings): void {
   const appearance: WindowAppearance = { mode: resolveMode(appSettings.themeMode) };
   const chrome = chromeFor(appearance);
@@ -220,9 +235,10 @@ function createWindow(appSettings: AppSettings): void {
     // Linux 不用 WCO（Electron 三键为固定单色形态，无法呈现主题红绿灯）——
     // 关掉叠加层，改由渲染层自绘 macOS 风三键（契约 144）。
     titleBarStyle: 'hidden',
-    ...(usesNativeWindowControls()
+    ...(usesWcoOverlay()
       ? { titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: TITLEBAR_HEIGHT } }
       : {}),
+    ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 14, y: 12 } } : {}),
     webPreferences: {
       preload: join(import.meta.dirname, '../preload/index.cjs'),
       // 首帧主题：把建窗时已解析的明暗传下去，preload 在页面脚本执行前
@@ -258,7 +274,10 @@ function createWindow(appSettings: AppSettings): void {
     const win = mainWindow;
     const store = settingsStore;
     applyZoom(win, store);
-    win.webContents.on('did-finish-load', () => applyZoom(win, store));
+    win.webContents.on('did-finish-load', () => {
+      applyZoom(win, store);
+      syncMainZoomCss(win, store);
+    });
     // 窗口重开/重载后回放子代理配置的待生效状态：主进程内存态不主动推，
     // 设置页的状态行会凭空消失，落地时的「已生效」反馈也会丢。
     win.webContents.on('did-finish-load', () => sessions?.pushSubagentApplyStatus());
@@ -275,15 +294,26 @@ function createWindow(appSettings: AppSettings): void {
       platform: process.platform,
       closeBehavior: settingsStore?.get().closeBehavior ?? 'tray',
     });
-    if (action === 'hide-to-tray') {
+    if (action === 'hide-to-tray' || action === 'hide-window') {
       event.preventDefault();
       mainWindow?.hide();
-      log.info('app.window', 'window close intercepted, hide to tray');
+      log.info('app.window', 'window close intercepted, hidden', { action });
     } else if (action === 'request-quit') {
       event.preventDefault();
       app.quit();
     }
   });
+  if (process.platform === 'darwin') {
+    const syncFullscreen = (fullscreen: boolean): void => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      void mainWindow.webContents
+        .executeJavaScript(`document.documentElement.classList.toggle('is-fullscreen', ${fullscreen ? 'true' : 'false'})`)
+        .catch(() => undefined);
+    };
+    mainWindow.on('enter-full-screen', () => syncFullscreen(true));
+    mainWindow.on('leave-full-screen', () => syncFullscreen(false));
+    mainWindow.webContents.on('did-finish-load', () => syncFullscreen(Boolean(mainWindow?.isFullScreen())));
+  }
   if (process.platform === 'win32') {
     // Windows 的 session-end 是确定的注销/关机信号；query-session-end 可被其他程序撤销，不能据此跳过确认。
     mainWindow.on('session-end', () => {
@@ -329,9 +359,10 @@ function createWindow(appSettings: AppSettings): void {
   }
 }
 
-/** 系统托盘（Windows 专属）：缩到托盘后的恢复/退出入口，菜单随会话元数据刷新。 */
+/** 系统托盘 / Dock 恢复主窗：若窗或应用处于隐藏态，一并拉回并聚焦。 */
 function showMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (process.platform === 'darwin') app.show();
   if (!mainWindow.isVisible()) mainWindow.show();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.focus();
@@ -496,7 +527,7 @@ function refreshTrayMenu(): void {
 }
 
 function ensureTray(): void {
-  if (process.platform !== 'win32' || tray) return;
+  if ((process.platform !== 'win32' && process.platform !== 'darwin') || tray) return;
   try {
     const icon = nativeImage.createFromPath(appIconPath()).resize({ width: 16, height: 16 });
     tray = new Tray(icon);
@@ -537,6 +568,37 @@ function cleanupStaleLockFiles(): void {
       log.warn('app.startup', 'failed to remove lock file', { name }, e);
     }
   }
+}
+
+let earlyOpenFileFolder: string | null = null;
+let appStarted = false;
+
+if (process.platform === 'darwin') {
+  // 必须在 app ready / 单实例锁之前挂监听，否则冷启动 Finder 拖拽传入的 open-file 可能先于 startApp() 触发并丢失。
+  app.on('open-file', (event, targetPath) => {
+    event.preventDefault();
+    try {
+      if (!statSync(targetPath).isDirectory()) {
+        log.info('app.startup', 'open-file ignored non-directory path', { targetPath });
+        return;
+      }
+    } catch {
+      log.info('app.startup', 'open-file ignored missing path', { targetPath });
+      return;
+    }
+    if (!appStarted) {
+      earlyOpenFileFolder = targetPath;
+      return;
+    }
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) {
+      pendingExternalFolder = targetPath;
+      log.info('app.startup', 'external folder queued via open-file', { folder: targetPath });
+      return;
+    }
+    showMainWindow();
+    sendExternalFolderToRenderer(targetPath, { bootId: `open-file-${Date.now()}`, sweptDescendant: false });
+    log.info('app.startup', 'external folder received via open-file', { folder: targetPath });
+  });
 }
 
 // 启动时清一遍孤儿引擎进程（~0.5s）：dev 热重启强杀旧主进程、生产环境
@@ -613,7 +675,8 @@ if (isDev) {
 }
 
 function startApp(): void {
-  pendingExternalFolder = SELF_LAUNCH_FOLDER;
+  appStarted = true;
+  pendingExternalFolder = SELF_LAUNCH_FOLDER ?? earlyOpenFileFolder;
   if (pendingExternalFolder) {
     log.info('app.startup', 'external folder detected on cold launch', { folder: pendingExternalFolder });
   }
@@ -661,6 +724,18 @@ function startApp(): void {
 
   void app.whenReady().then(async () => {
     initLogger();
+    // 异步水合登录 shell PATH（不阻塞 createWindow 首屏渲染；静态目录已在 ready 前同步注入）。
+    void hydrateDarwinLoginShellEnv()
+      .then((loginEnv) => {
+        if (loginEnv.applied) {
+          clearSystemNodeCache();
+          invalidateAntigravityCliPresence();
+          log.info('app.startup', 'darwin login shell PATH hydrated', { keys: loginEnv.extractedKeys });
+        }
+      })
+      .catch((err) => {
+        log.warn('app.startup', 'darwin login shell PATH hydrate failed', undefined, err);
+      });
     // 数据目录来源诊断行（解析发生在 ready 前，此处 logger 已就绪再输出）。
     logDataDirResolution();
     // 主进程最后一道网：未捕获异常/未处理 rejection 全量落日志（不退出，
@@ -806,7 +881,10 @@ function startApp(): void {
     // 而 zoom 变化**不发任何事件**（实测 zoom-changed / resize 均不触发），
     // 故必须由缩放写入方主动通知重算。挂在这里（而非各调用点）是因为写入路径有三条：
     // 设置页 appZoomSet、settings.set 的 zoomFactor 补丁、Ctrl +/-/0 快捷键。
-    setZoomAppliedHook(() => webBrowser?.refitPopups());
+    setZoomAppliedHook(() => {
+      syncMainZoomCss(mainWindow, settings);
+      webBrowser?.refitPopups();
+    });
     // mTLS 客户端证书（§7.3）：只处理内置浏览器 partition 的请求；
     // 唯一匹配证书自动选择，多证书不做猜测（Chromium 会继续走无证书流程）。
     app.on('select-client-certificate', (event, wc, url, list, callback) => {
@@ -1197,6 +1275,38 @@ function startApp(): void {
       onError: (phase, error) => log.warn('app.shutdown', `quit ${phase} failed`, undefined, error),
     });
     ensureTray();
+    const withMainWindow = (fn: (win: BrowserWindow) => void): void => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        if (settingsStore) createWindow(settingsStore.get());
+        else return;
+      }
+      const win = mainWindow;
+      if (!win || win.isDestroyed()) return;
+      showMainWindow();
+      if (win.webContents.isLoading()) {
+        win.webContents.once('did-finish-load', () => {
+          if (!win.isDestroyed()) fn(win);
+        });
+      } else {
+        fn(win);
+      }
+    };
+    try {
+      installAppMenu({
+        isDev,
+        lang: settings.get().language,
+        onOpenSettings: () =>
+          withMainWindow((win) => {
+            void win.webContents
+              .executeJavaScript("window.dispatchEvent(new CustomEvent('cyberslots:open-settings'))")
+              .catch(() => undefined);
+          }),
+        onNewChat: () => withMainWindow((win) => win.webContents.send(IPC.appNewChat)),
+        onRestart: relaunchApp,
+      });
+    } catch (err) {
+      log.error('app.menu', 'install app menu failed', undefined, err);
+    }
     // 等渲染层 did-finish-load 再启动 remote：target/preload 均就绪，
     // 远端 send 的 user.echo 不会落在加载窗口。
     mainWindow?.webContents.once('did-finish-load', () => {
@@ -1246,12 +1356,16 @@ function startApp(): void {
     log.info('app.startup', 'app ready', { isDev, singleInstance: !isDev });
 
     app.on('activate', () => {
-      if (BrowserWindow.getAllWindows().length === 0) createWindow(settings.get());
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        showMainWindow();
+      } else if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow(settings.get());
+      }
     });
   });
 
   app.on('window-all-closed', () => {
-    app.quit();
+    if (process.platform !== 'darwin') app.quit();
   });
 
   // Anti-orphan: every engine child dies with the app. 时序由可测试的 QuitFlow 统一管理。
@@ -1303,11 +1417,13 @@ function startApp(): void {
     requestQuit: () => app.quit(),
     restoreWindow: () => {
       log.info('app.shutdown', 'quit cancelled');
-      // 正常关窗路径已在 close 阶段拦住；这里只兜底其它销毁来源。
+      // 正常关窗路径已在 close 阶段拦住或隐藏；取消退出时若窗口已毁则重建，否则显式拉回并显示。
       if (!mainWindow || mainWindow.isDestroyed()) {
         if (settingsStore) createWindow(settingsStore.get());
         else log.error('app.shutdown', 'quit cancelled without settings to restore the main window');
+        return;
       }
+      showMainWindow();
     },
     warn: (message) => log.warn('app.shutdown', message),
     error: (message, error) => log.error('app.shutdown', message, undefined, error),

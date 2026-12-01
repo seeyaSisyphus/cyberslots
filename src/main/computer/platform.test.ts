@@ -3,9 +3,10 @@ import { describe, expect, it } from 'vitest';
 import { computerUseSessionSupported, hasX11Display, isWaylandSession } from './platform';
 
 describe('computerUseSessionSupported — computer use 平台能力单一真源', () => {
-  it('win32 恒可用；macOS 等其它平台不可用', () => {
+  it('win32 与 darwin 可用；其它未知平台不可用', () => {
     expect(computerUseSessionSupported({}, 'win32')).toBe(true);
-    expect(computerUseSessionSupported({}, 'darwin')).toBe(false);
+    expect(computerUseSessionSupported({}, 'darwin')).toBe(true);
+    expect(computerUseSessionSupported({}, 'freebsd' as NodeJS.Platform)).toBe(false);
   });
 
   it('linux 仅 X11 会话可用：Wayland 硬拒、DISPLAY 缺失硬拒（与 planLinuxSidecar 预检同口径）', () => {

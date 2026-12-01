@@ -35,6 +35,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { requiredElectronRuntimeFilesFor } from './pack-target.mjs';
+
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const QUIET = process.argv.includes('--quiet');
 const ELECTRON_DIR = join(ROOT, 'node_modules', 'electron');
@@ -48,6 +50,10 @@ const DEFAULT_MIRROR = 'https://npmmirror.com/mirrors/electron/';
  */
 function effectivePlatform() {
   return process.env.ELECTRON_INSTALL_PLATFORM || process.env.npm_config_platform || process.platform;
+}
+
+function effectiveArch() {
+  return process.env.ELECTRON_INSTALL_ARCH || process.env.npm_config_arch || process.arch;
 }
 
 function platformPath() {
@@ -81,20 +87,10 @@ function readOrNull(file) {
  * 为什么必须查（2026-10-02 事故的同一失败模式）：`dist.mjs` 以本脚本的 isReady()
  * 结果决定是否走 `--config.electronDist=<本地 dist>` 这条快路径。若这里只验
  * exe 存在，一个「exe 在、paks 缺」的半截运行时会被判为就绪，electron-builder
- * 随后就会拿这份残缺源去 emptyDir + copyDir，把残缺原样打进 win-unpacked。
- * 而 Chromium 缺 resources.pak / chrome_100_percent.pak / snapshot_blob.bin 时
- * 是「能起但降级」（resource_bundle.cc 报错、locale 缺失、V8 快照回退），
- * 不会立刻炸 —— 属于最难查的一类。
- *
- * 只取**跨平台恒存在**的几项（不含 locales/*.pak 与 LICENSES：前者平台相关，
- * 后者 builder 会改名/删除，都不是就绪判据）。
+ * 随后就会拿这份残缺源去 emptyDir + copyDir，把残缺原样打进产物。
+ * 而 Chromium 缺核心资源包 / V8 快照时是「能起但降级」或启动崩 —— 清单由 `pack-target.mjs`
+ * 按平台/架构统一给出（macOS 为 `v8_context_snapshot.<arch>.bin`，无 `snapshot_blob.bin`）。
  */
-const REQUIRED_RUNTIME_RESOURCES = [
-  'resources.pak',
-  'chrome_100_percent.pak',
-  'snapshot_blob.bin',
-  'icudtl.dat',
-];
 
 /**
  * 与 electron 包 install.js 的 isInstalled() 同口径：三样都对才算装好
@@ -109,23 +105,53 @@ const REQUIRED_RUNTIME_RESOURCES = [
  * 写入都可能引入；不 trim 会因一个 '\n' 判成未就绪，进而在每次 dev/build/dist
  * 都白下 115MB（幂等性失效，且极难定位）。
  */
+function isDarwinPlatform(plat = effectivePlatform()) {
+  return plat === 'darwin' || plat === 'mas';
+}
+
+/**
+ * Chromium 运行时资源所在目录：
+ *   - Windows / Linux：平铺在 dist 根；
+ *   - macOS（darwin / mas）：位于 `Electron.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/`。
+ * 不分流会让 macOS 的 isReady() 恒为 false，导致每次 dev / dist 都重新下载后失败退出。
+ */
+function runtimeResourcesRoot(plat = effectivePlatform()) {
+  if (isDarwinPlatform(plat)) {
+    return join(distRoot(), 'Electron.app', 'Contents', 'Frameworks', 'Electron Framework.framework', 'Versions', 'A', 'Resources');
+  }
+  return distRoot();
+}
+
+export function requiredRuntimeResourcesFor(plat = effectivePlatform(), arch = effectiveArch()) {
+  // macOS 不含 snapshot_blob.bin；v8_context_snapshot.<arch>.bin 与 pack-target 共用同一真源。
+  return requiredElectronRuntimeFilesFor(plat, arch).filter((f) => f !== 'v8_context_snapshot.bin');
+}
+
 function isReady() {
+  const plat = effectivePlatform();
+  const arch = effectiveArch();
   const pkgVersion = JSON.parse(readFileSync(join(ELECTRON_DIR, 'package.json'), 'utf8')).version;
   const distVersion = readOrNull(join(distRoot(), 'version'));
   if (!distVersion || distVersion.trim().replace(/^v/, '') !== pkgVersion) return false;
   if ((readOrNull(join(ELECTRON_DIR, 'path.txt')) ?? '').trim() !== platformPath()) return false;
   if (!existsSync(join(distRoot(), platformPath()))) return false;
-  return REQUIRED_RUNTIME_RESOURCES.every((f) => existsSync(join(distRoot(), f)));
+  if (isDarwinPlatform(plat) && !existsSync(join(distRoot(), 'Electron.app', 'Contents', 'Info.plist'))) {
+    return false;
+  }
+  const resRoot = runtimeResourcesRoot(plat);
+  return requiredRuntimeResourcesFor(plat, arch).every((f) => existsSync(join(resRoot, f)));
 }
 
-if (!existsSync(join(ELECTRON_DIR, 'install.js'))) {
-  // electron 未安装（如仅装生产依赖的场景）：不是本脚本的职责，静默放行。
-  process.exit(0);
-}
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (!existsSync(join(ELECTRON_DIR, 'install.js'))) {
+    // electron 未安装（如仅装生产依赖的场景）：不是本脚本的职责，静默放行。
+    process.exit(0);
+  }
 
-if (isReady()) {
-  if (!QUIET) console.log('[ensure-electron] Electron 运行时已就绪，跳过下载');
-  process.exit(0);
+  if (isReady()) {
+    if (!QUIET) console.log('[ensure-electron] Electron 运行时已就绪，跳过下载');
+    process.exit(0);
+  }
 }
 
 console.log('[ensure-electron] 未检测到 Electron 运行时（Electron 42+ 已取消 postinstall），开始按需下载…');

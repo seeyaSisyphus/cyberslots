@@ -15,16 +15,12 @@ import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import type { XAgentTaskPublicView } from '@shared/xagent';
 
-// 首帧主题注入：主进程建窗时已解析出实际外观（light/white/dark），经
-// additionalArguments 传到这里。必须在页面脚本执行前同步设置
-// <html data-mode>，否则首帧会按 index.css 的 :root 浅色兜底绘制，
-// 深色/白色用户会看到「先米后深 / 先米后白」的启动闪烁。
+// 首帧主题与平台标识注入：必须在页面脚本执行前同步设置 <html data-mode> /
+// <html data-platform>，否则深色/白色主题闪烁且 macOS 无法在首帧预留红绿灯安全区。
 const csThemeArg = process.argv.find((a) => a.startsWith('--cs-theme='));
 const csTheme = csThemeArg?.slice('--cs-theme='.length);
-if (csTheme === 'dark' || csTheme === 'light' || csTheme === 'white') {
-  // preload tsconfig 不含 DOM lib，这里用最小结构类型访问 document，
-  // 避免为整段 preload 引入浏览器全局类型。
-  interface ThemeDocument {
+{
+  interface PreloadRootDocument {
     documentElement: { dataset: Record<string, string> } | null | undefined;
     addEventListener(
       type: 'DOMContentLoaded',
@@ -32,22 +28,22 @@ if (csTheme === 'dark' || csTheme === 'light' || csTheme === 'white') {
       options?: { once?: boolean },
     ): void;
   }
-  const themeDoc = (globalThis as unknown as { document?: ThemeDocument }).document;
-  const applyTheme = (): void => {
-    const el = themeDoc?.documentElement;
-    if (el) {
+  const rootDoc = (globalThis as unknown as { document?: PreloadRootDocument }).document;
+  const applyInitialAttrs = (): void => {
+    const el = rootDoc?.documentElement;
+    if (!el) return;
+    el.dataset.platform = process.platform;
+    if (csTheme === 'dark' || csTheme === 'light' || csTheme === 'white') {
       el.dataset.mode = csTheme;
       // 内置浏览器弹出窗（popup.html）用 data-theme 做自绘 chrome 条配色；
       // 主窗无此选择器，多写一个属性无副作用。
       el.dataset.theme = csTheme;
     }
   };
-  // preload 启动时 documentElement 通常已就绪；万一未就绪则挂在
-  // DOMContentLoaded（仍在任何页面脚本之前），不影响首帧正确性。
-  if (themeDoc?.documentElement) {
-    applyTheme();
-  } else if (themeDoc) {
-    themeDoc.addEventListener('DOMContentLoaded', applyTheme, { once: true });
+  if (rootDoc?.documentElement) {
+    applyInitialAttrs();
+  } else if (rootDoc) {
+    rootDoc.addEventListener('DOMContentLoaded', applyInitialAttrs, { once: true });
   }
 }
 

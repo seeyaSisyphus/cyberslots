@@ -33,6 +33,7 @@ import {
   type ContextMenuBackend,
 } from './contextMenu/core';
 import { createWin32Backend } from './contextMenu/backend-win32';
+import { createDarwinFinderBackend } from './contextMenu/backends/darwin';
 import {
   __resetLinuxBackendRegistration,
   registerLinuxContextMenuBackends,
@@ -45,7 +46,7 @@ const SCOPE = 'platform.contextMenu';
 /** 后端装配是否已完成（进程内幂等）。 */
 let assembled = false;
 
-/** macOS 等无集成面平台的固定状态（`supported: false`，UI 显示「本平台不支持」）。 */
+/** 无集成面平台的固定状态（`supported: false`，UI 显示「本平台不支持」）。 */
 function unsupportedStatus(currentPath: string): ContextMenuStatus {
   return {
     supported: false,
@@ -59,17 +60,22 @@ function unsupportedStatus(currentPath: string): ContextMenuStatus {
 /**
  * 装配当前平台的后端（幂等）。
  *
- * win32：只装注册表后端；linux：装全部文件管理器后端（顺序即探测优先级）；
+ * win32：注册表后端；darwin：Finder Quick Action；linux：文件管理器后端；
  * 其它平台：不装任何后端 → 门面统一回 `supported: false`。
  */
 export function assembleContextMenuBackends(env?: ContextMenuEnv): void {
   if (assembled) return;
   assembled = true;
-  if (process.platform === 'win32') {
+  const platform = env?.platform ?? (env?.isLinux ? 'linux' : process.platform);
+  if (platform === 'win32') {
     registerContextMenuBackend(createWin32Backend());
     return;
   }
-  if (process.platform === 'linux') {
+  if (platform === 'darwin') {
+    registerContextMenuBackend(createDarwinFinderBackend(env ?? currentContextMenuEnv()));
+    return;
+  }
+  if (platform === 'linux') {
     registerLinuxContextMenuBackends(env ?? currentContextMenuEnv());
   }
 }

@@ -5,7 +5,7 @@
  * 「该启动哪个可执行文件、带哪些参数」：
  *  - Windows：`powershell.exe`，固定 `-NoLogo -NoProfile`（不读用户 profile，
  *    避免自定义启动脚本拖慢/污染面板终端）；
- *  - POSIX：合法的 `$SHELL`（存在性探针）优先，否则 `/bin/bash`。
+ *  - POSIX：合法的 `$SHELL`（存在性探针）优先，否则 macOS 回退 `/bin/zsh`、其余 POSIX 回退 `/bin/bash`。
  *
  * 平台与文件探针可注入，测试无需改 `process.platform` 或真的安装 zsh。
  */
@@ -39,8 +39,13 @@ export function resolveShellProfile(overrides: Partial<ShellProfilePorts> = {}):
   }
 
   const shell = ports.env.SHELL;
+  if (shell && ports.fileExists(shell)) {
+    return { command: shell, args: [] };
+  }
+  const fallback =
+    ports.platform === 'darwin' && ports.fileExists('/bin/zsh') ? '/bin/zsh' : '/bin/bash';
   return {
-    command: shell && ports.fileExists(shell) ? shell : '/bin/bash',
+    command: fallback,
     args: [],
   };
 }

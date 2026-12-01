@@ -61,7 +61,7 @@ export function resolveLaunchCommand(env: LaunchPlanEnv): LaunchCommand | null {
     if (!target) return null;
     return { execPath: target.execPath, args: [...target.args], kind: target.kind };
   }
-  if (env.platform === 'win32') {
+  if (env.platform === 'win32' || env.platform === 'darwin') {
     return {
       execPath: env.execPath,
       args: env.isPackaged ? [] : [env.appPath],

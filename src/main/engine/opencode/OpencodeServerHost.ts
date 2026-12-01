@@ -254,6 +254,7 @@ export class OpencodeServerHost {
     const sourceContent = this.contentForSpawn(depth);
     const child = spawn(spec.command, spec.args, {
       cwd: app.getPath('userData'),
+      detached: process.platform === 'darwin',
       shell: spec.shell ?? false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -777,7 +778,7 @@ export class OpencodeServerHost {
    * 交换 —— 先收看门狗会让 serve 失去最后的监护人）。幂等。
    */
   private disposeChild(child: ChildProcess, reason: string): void {
-    killEngineTree(child);
+    killEngineTree(child, { group: process.platform === 'darwin' });
     // 旧 child 的看门狗已随换代收尾；这里再 EOF 会误关新 child 的监护人。
     if (this.child !== child) return;
     this.child = undefined;
@@ -788,7 +789,7 @@ export class OpencodeServerHost {
   stop(): void {
     const child = this.child;
     // 先停自有 server，再放走看门狗（顺序不可交换，见 disposeChild）。
-    if (child) killEngineTree(child);
+    if (child) killEngineTree(child, { group: process.platform === 'darwin' });
     this.child = undefined;
     this.baseUrl = '';
 

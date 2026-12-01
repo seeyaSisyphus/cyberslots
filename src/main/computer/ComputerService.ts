@@ -39,7 +39,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { app, desktopCapturer, nativeImage, screen, type NativeImage, type WebContents } from 'electron';
+import { app, desktopCapturer, nativeImage, screen, systemPreferences, type NativeImage, type WebContents } from 'electron';
 import type { McpServerStdio } from '@agentclientprotocol/sdk';
 
 import { IPC } from '@shared/ipc';
@@ -68,7 +68,6 @@ import { ComputerHost } from './ComputerHost';
 import { diffPercent, hasVisualChange, isBlankSample, sampleBitmap } from './screenDiff';
 import {
   BUDGET,
-  COMPUTER_TOOLS,
   GrantMemory,
   OWNER_IDLE_TTL_MS,
   checkImagePoint,
@@ -115,16 +114,25 @@ const BROWSER_LAUNCH_BASENAMES = new Set([
   'vivaldi',
   'chromium',
   'opera',
-  // Linux 发行版包名变体（Debian/Ubuntu/Fedora 常见命名）。
+  'arc',
+  // Linux / macOS 发行版与 .app 包名变体。
   'google-chrome',
   'google-chrome-stable',
+  'google chrome',
+  'google chrome beta',
+  'google chrome canary',
   'chromium-browser',
   'brave-browser',
+  'brave browser',
   'microsoft-edge',
   'microsoft-edge-stable',
+  'microsoft edge',
 ]);
 /** 轮询等待（实现下沉 util/async，全仓唯一；测试仍可用假定时器接管避免真等）。 */
 const cdpSleep = sleep;
+
+/** 需要 macOS 辅助功能（Accessibility）权限的工具集（screenshot/list_windows/wait/wait_for_window/launch 不需要）。 */
+const AX_REQUIRED_TOOLS = new Set(['tree', 'activate', 'click', 'double_click', 'right_click', 'type', 'scroll', 'hotkey']);
 
 /** MCP 工具调用结果（MCP content 数组形状，脚本侧原样透传）。 */
 interface ToolResult {
@@ -167,6 +175,7 @@ export class ComputerService {
   private error: string | undefined;
   private ensureInFlight: Promise<ComputerPanelState> | undefined;
   private lifecycleGen = 0;
+  private darwinAxPrompted = false;
 
   private screenshot: string | undefined;
   /** 最近一次截图写入时间（审批卡复用判定）。 */
@@ -646,9 +655,10 @@ export class ComputerService {
    * 文字经侧车剪贴板粘贴路径（中文 IME 安全），内容不落日志只记长度。
    */
   async remoteInput(sessionId: string, action: RemoteInputAction): Promise<void> {
-    if (process.platform !== 'win32' && process.platform !== 'linux') {
-      throw new Error(`computer use 目前支持 Windows 与 Linux（X11 会话），当前平台 ${process.platform} 不支持。`);
+    if (process.platform !== 'win32' && process.platform !== 'linux' && process.platform !== 'darwin') {
+      throw new Error(`computer use 目前支持 Windows、macOS 与 Linux（X11 会话），当前平台 ${process.platform} 不支持。`);
     }
+    this.assertDarwinAccessibility();
     if (!this.settings.get().computerUse) throw new Error('computer use 未开启');
     if (this.isLocked()) throw new Error('locked');
     await this.ensure();
@@ -694,8 +704,8 @@ export class ComputerService {
 
   /** 懒启动：侧车编译/拉起 + loopback HTTP 出口 + MCP 脚本物化（幂等）。 */
   async ensure(): Promise<ComputerPanelState> {
-    if (process.platform !== 'win32' && process.platform !== 'linux') {
-      throw new Error(`computer use 目前支持 Windows 与 Linux（X11 会话），当前平台 ${process.platform} 不支持。`);
+    if (process.platform !== 'win32' && process.platform !== 'linux' && process.platform !== 'darwin') {
+      throw new Error(`computer use 目前支持 Windows、macOS 与 Linux（X11 会话），当前平台 ${process.platform} 不支持。`);
     }
     if (!this.settings.get().computerUse) {
       throw new Error('computer use 未开启（settings.computerUse=false）。请在设置中打开后重试。');
@@ -738,6 +748,7 @@ export class ComputerService {
   async stop(): Promise<void> {
     this.lifecycleGen += 1;
     this.ensureInFlight = undefined;
+    this.darwinAxPrompted = false;
     this.error = undefined;
     this.status = 'off';
     this.broker.rejectAll();
@@ -824,6 +835,9 @@ export class ComputerService {
         error = gate.reason;
         return textResult(gate.reason, true);
       }
+      if (AX_REQUIRED_TOOLS.has(def.name)) {
+        this.assertDarwinAccessibility();
+      }
       actingGeneration = this.beginActing(sessionId);
       if (gate.decision === 'approve') {
         // 会话独占：占用属于其它会话且未过期 → 连闸口都过不了（不占位、不弹
@@ -897,6 +911,12 @@ export class ComputerService {
         // 坐标映射供后续 handle 坐标动作换算。无 handle = 主屏全屏（现状）。
         const handle = typeof args.handle === 'number' ? args.handle : undefined;
         if (handle !== undefined) {
+          if (process.platform === 'darwin' && !this.hasDarwinScreenRecordingPermission()) {
+            return textResult(
+              'macOS 缺少屏幕录制权限：请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 CyberSlots，并重新启动应用后重试。',
+              true,
+            );
+          }
           const win = (await this.host.call('capture_window', { handle }, WINDOW_CAPTURE_TIMEOUT_MS)) as
             | { image?: string; handle?: number; w?: number; h?: number; imgW?: number; imgH?: number; blank?: boolean }
             | undefined;
@@ -1321,6 +1341,11 @@ export class ComputerService {
   /** 主屏缩略图唯一出口：优先 desktopCapturer 等比缩到 ≤maxDim，空源或异常时
    *  经运行中的侧车 capture_screen（Windows GDI CopyFromScreen / X11 import）兜底。 */
   private async capturePrimaryThumbnail(maxDim: number = BUDGET.screenshotMaxDim): Promise<NativeImage> {
+    if (process.platform === 'darwin' && !this.hasDarwinScreenRecordingPermission()) {
+      throw new Error(
+        'macOS 缺少屏幕录制权限：请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 CyberSlots，并重新启动应用后重试。',
+      );
+    }
     const primary = screen.getPrimaryDisplay();
     const { width, height } = primary.size;
     // HiDPI 屏按物理像素请求缩略图并按 maxDim 等比封顶（不改坐标空间，仅提升画面文字清晰度）。
@@ -1378,7 +1403,41 @@ export class ComputerService {
         log.warn('computer', 'sidecar capture_screen fallback failed', { maxDim }, fallbackErr);
       }
     }
+    if (process.platform === 'darwin' && !this.hasDarwinScreenRecordingPermission()) {
+      throw new Error(
+        'macOS 缺少屏幕录制权限：请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 CyberSlots，并重新启动应用后重试。',
+      );
+    }
     throw new Error('未获取到屏幕截图源');
+  }
+
+  private assertDarwinAccessibility(): void {
+    if (process.platform !== 'darwin') return;
+    try {
+      const check = systemPreferences?.isTrustedAccessibilityClient;
+      if (typeof check === 'function') {
+        const shouldPrompt = !this.darwinAxPrompted;
+        if (check(shouldPrompt) === false) {
+          this.darwinAxPrompted = true;
+          throw new Error(
+            'macOS 未授予辅助功能（Accessibility）权限：请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 CyberSlots 后重试。',
+          );
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Accessibility')) throw err;
+    }
+  }
+
+  private hasDarwinScreenRecordingPermission(): boolean {
+    try {
+      const getMedia = systemPreferences?.getMediaAccessStatus;
+      if (typeof getMedia !== 'function') return true;
+      const status = getMedia('screen');
+      return !status || status === 'granted';
+    } catch {
+      return true;
+    }
   }
 
   /** 屏幕截图唯一出口：主屏缩略图 → JPEG q75；超预算先降质量重编、仍超再缩尺寸
@@ -1549,7 +1608,8 @@ function appendText(result: ToolResult, line: string): void {
  *  兼容带/不带 .exe、全路径/裸名形态）。 */
 function isBrowserLaunch(input?: string): boolean {
   if (!input) return false;
-  const stem = (input.split(/[\\/]/).pop() ?? '').replace(/\.exe$/i, '').toLowerCase();
+  const trimmed = input.trim().replace(/[\\/]+$/, '');
+  const stem = (trimmed.split(/[\\/]/).pop() ?? '').replace(/\.(?:exe|app)$/i, '').toLowerCase();
   return BROWSER_LAUNCH_BASENAMES.has(stem);
 }
 

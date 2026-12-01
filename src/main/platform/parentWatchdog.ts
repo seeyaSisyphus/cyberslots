@@ -12,10 +12,10 @@
  * `detached: true` 启动，是为了脱离父进程组，避免与 server 同组同死。
  *
  * 本文件由 `engine/dsh/dshParentWatchdog` 原样下沉；新增能力全部是**可选**的：
- *  - `serverIdentity` 非空时，Linux 在杀 server 前读 `/proc/<pid>/stat` 的
- *    starttime 复核身份，不匹配或读不到 → 不杀、直接收尾（防 PID 复用误杀）；
- *    3s 后的 SIGKILL 升级也先复核 `alive` + 身份。非 Linux 刻意不校验
- *    （无等价低开销原语；5s 窗口内 PID 复用概率极低）。
+ *  - `serverIdentity` 非空时，Linux（`/proc/<pid>/stat` starttime）与 macOS
+ *    （`ps -p <pid> -o lstart=`）在杀 server 前复核身份，不匹配或读不到 → 不杀、
+ *    直接收尾（防 PID 复用误杀）；3s 后的 SIGKILL 升级也先复核 `alive` + 身份。
+ *    Windows 上不校验。
  *  - 不传 `serverIdentity`（dsh 现状）→ 脚本行为与旧实现完全一致，包括
  *    「3s 后无条件整组 SIGKILL」（组长已退出时组内孙进程仍需补刀）。
  */
@@ -24,7 +24,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 
 /** 看门狗脚本正文。导出仅为单测可锚定关键分支。 */
 export const PARENT_WATCHDOG_SCRIPT = String.raw`
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 const ownerPid = Number(process.argv[1]);
 const serverPid = Number(process.argv[2]);
@@ -52,13 +52,29 @@ const startIdentityOf = (stat) => {
   const ticks = close < 0 ? undefined : stat.slice(close + 2).split(' ')[19];
   return ticks ? 'linux:' + ticks : undefined;
 };
-// 可选身份复核：只有 Linux 读得到 /proc/<pid>/stat 的 starttime；其它平台
-// 刻意不校验（无等价原语），保持与不传 serverIdentity 时一致的旧行为。
+const darwinStartIdentityOf = (pid) => {
+  try {
+    const out = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim().replace(/\s+/g, ' ');
+    return out ? 'ps:' + out : undefined;
+  } catch {
+    return undefined;
+  }
+};
 const identityMatches = () => {
-  if (!serverIdentity || process.platform !== 'linux') return true;
-  const stat = statOf(serverPid);
-  if (stat === undefined) return false;
-  return startIdentityOf(stat) === serverIdentity;
+  if (!serverIdentity) return true;
+  if (process.platform === 'linux') {
+    const stat = statOf(serverPid);
+    if (stat === undefined) return false;
+    return startIdentityOf(stat) === serverIdentity;
+  }
+  if (process.platform === 'darwin' && serverIdentity.startsWith('ps:')) {
+    return darwinStartIdentityOf(serverPid) === serverIdentity;
+  }
+  return true;
 };
 const finish = () => process.exit(0);
 const killServer = () => {
@@ -125,7 +141,7 @@ export interface ParentWatchdogOptions {
   serverIdentity?: string;
 }
 
-/** 拉起看门狗；`serverIdentity` 只在 Linux 上生效（见文件头）。 */
+/** 拉起看门狗；`serverIdentity` 在 Linux 与 macOS 上生效（见文件头）。 */
 export function spawnParentWatchdog(
   serverPid: number,
   ownerPid = process.pid,

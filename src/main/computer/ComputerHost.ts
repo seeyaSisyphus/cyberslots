@@ -38,13 +38,15 @@ const execFileAsync = promisify(execFile);
 const SCOPE = 'computer.host';
 const SOURCE_FILE = 'DesktopSidecar.cs';
 const LINUX_SOURCE_FILE = 'DesktopSidecar.py';
+const DARWIN_SOURCE_FILE = 'DesktopSidecar.js';
 const TREE_TIMEOUT_MS = 5_000;
 const ACTION_TIMEOUT_MS = 3_000;
-/** Linux X11 档超时：系统高负载时 X 往返会被拖过 Windows 档（实测 Android Studio 冷启动
- *  索引期 click/double_click 在 3s 档假红，侧车并未楔死、下一拍即恢复）；Windows UIA
- *  走 COM 无此现象。只放宽判定阈值，看门狗（连续 3 次超时树杀）语义不变。 */
+/** Linux X11 / macOS AX 档超时：系统高负载时 X / AX 往返会被拖过 Windows 档。
+ *  只放宽判定阈值，看门狗（连续 3 次超时树杀）语义不变。 */
 const LINUX_TREE_TIMEOUT_MS = 15_000;
 const LINUX_ACTION_TIMEOUT_MS = 10_000;
+const DARWIN_TREE_TIMEOUT_MS = 15_000;
+const DARWIN_ACTION_TIMEOUT_MS = 10_000;
 /** launch 可能要等目标进程创建窗口，单独放宽（实测慢盘/冷启动可超 3s）。 */
 const LAUNCH_TIMEOUT_MS = 15_000;
 const READY_TIMEOUT_MS = 30_000; // 含首次 csc 编译时间
@@ -248,7 +250,7 @@ export class ComputerHost {
 
   // ------------------------------------------------------------ 编译
 
-  /** 平台分流：win32 走 csc 编译链路；linux 走 python3 直跑（零编译）。 */
+  /** 平台分流：win32 走 csc 编译链路；linux 走 python3 直跑；darwin 走 JXA osascript。 */
   private async sidecarPlan(): Promise<SidecarPlan> {
     if (process.platform === 'win32') {
       return { command: await this.ensureCompiled(), args: [] };
@@ -256,7 +258,10 @@ export class ComputerHost {
     if (process.platform === 'linux') {
       return planLinuxSidecar(process.env, probeLinuxDeps(), this.sourceDir());
     }
-    throw new Error(`computer use 目前支持 Windows 与 Linux（X11 会话），当前平台 ${process.platform} 不支持，无法启动桌面侧车。`);
+    if (process.platform === 'darwin') {
+      return planDarwinSidecar(this.sourceDir());
+    }
+    throw new Error(`computer use 目前支持 Windows、macOS 与 Linux（X11 会话），当前平台 ${process.platform} 不支持，无法启动桌面侧车。`);
   }
 
   private runDir(): string {
@@ -395,11 +400,29 @@ export function planLinuxSidecar(
   return { command: 'python3', args: [script] };
 }
 
+/** macOS 侧车启动计划（纯函数）：检查系统 osascript 与随包 DesktopSidecar.js。 */
+export function planDarwinSidecar(
+  sourceDir: string,
+  opts: { osascriptPath?: string; fileExists?: (path: string) => boolean } = {},
+): SidecarPlan {
+  const osascriptPath = opts.osascriptPath ?? '/usr/bin/osascript';
+  const fileExists = opts.fileExists ?? existsSync;
+  if (!fileExists(osascriptPath)) {
+    throw new Error(`未找到 macOS osascript 解释器（${osascriptPath}），无法启动桌面侧车。`);
+  }
+  const script = join(sourceDir, DARWIN_SOURCE_FILE);
+  if (!fileExists(script)) {
+    throw new Error(`桌面侧车脚本缺失：${script}`);
+  }
+  return { command: osascriptPath, args: ['-l', 'JavaScript', script] };
+}
+
 /** 各侧车方法的默认请求超时（平台分档纯函数，单测直打）：launch 平台无关；
- *  linux 下动作/get_tree 走放宽档（见 LINUX_*_TIMEOUT_MS 注释的实测依据）。 */
+ *  linux / darwin 下动作与 get_tree 走放宽档。 */
 export function defaultRequestTimeoutMs(method: string, platform: NodeJS.Platform = process.platform): number {
   if (method === 'launch') return LAUNCH_TIMEOUT_MS;
   if (platform === 'linux') return method === 'get_tree' ? LINUX_TREE_TIMEOUT_MS : LINUX_ACTION_TIMEOUT_MS;
+  if (platform === 'darwin') return method === 'get_tree' ? DARWIN_TREE_TIMEOUT_MS : DARWIN_ACTION_TIMEOUT_MS;
   return method === 'get_tree' ? TREE_TIMEOUT_MS : ACTION_TIMEOUT_MS;
 }
 

@@ -38,6 +38,17 @@ describe('rebasePath', () => {
     expect(rebasePath(OLD, OLD, NEW)).toBe(NEW);
   });
 
+  it('POSIX/macOS 路径使用正斜杠拼接，保留大小写敏感并拦截兄弟目录', () => {
+    const macOld = '/Users/alice/Library/Application Support/CyberSlots';
+    const macNew = '/Volumes/Work/CyberSlotsData';
+    expect(rebasePath(`${macOld}/pasted/a.png`, macOld, macNew)).toBe(`${macNew}/pasted/a.png`);
+    expect(rebasePath(`${macOld}/scratch/s1`, macOld, macNew)).toBe(`${macNew}/scratch/s1`);
+    expect(rebasePath(`${macOld}2/pasted/a.png`, macOld, macNew)).toBe(`${macOld}2/pasted/a.png`);
+    expect(rebasePath('/Users/Alice/Library/Application Support/CyberSlots/pasted/a.png', macOld, macNew)).toBe(
+      '/Users/Alice/Library/Application Support/CyberSlots/pasted/a.png',
+    );
+  });
+
   it('空输入原样', () => {
     expect(rebasePath('', OLD, NEW)).toBe('');
     expect(rebasePath('x', '', NEW)).toBe('x');
@@ -183,5 +194,16 @@ describe('rebaseOutbox', () => {
   it('非对象输入原样返回', () => {
     expect(rebaseOutbox(null, OLD, NEW).changed).toBe(false);
     expect(rebaseOutbox('x', OLD, NEW).outbox).toBe('x');
+  });
+});
+
+describe('POSIX 含反斜杠兄弟路径防护', () => {
+  it('POSIX 路径里允许含反斜杠文件名，不得被当成 Windows 分隔符误匹配/改写', () => {
+    expect(rebasePath('/Users/alice/data\\foo/bar.png', '/Users/alice/data', '/Volumes/New')).toBe(
+      '/Users/alice/data\\foo/bar.png',
+    );
+    expect(rebasePath('/Users/alice/data/sub\\file.png', '/Users/alice/data', '/Volumes/New')).toBe(
+      '/Volumes/New/sub\\file.png',
+    );
   });
 });

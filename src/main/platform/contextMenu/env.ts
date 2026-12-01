@@ -20,6 +20,8 @@ const SCOPE = 'platform.contextMenu';
 
 /** 后端运行环境（注入以便测试）。 */
 export interface ContextMenuEnv {
+  /** 目标平台标记（省略时由 env.isLinux 推导或取 process.platform）。 */
+  platform?: NodeJS.Platform;
   /** Linux 平台标记（非 Linux 时后端一律判不支持）。 */
   isLinux: boolean;
   /** 用户主目录（`$HOME`；拿不到则无法定位用户级配置目录）。 */
@@ -58,6 +60,7 @@ function resolveAppPath(): string {
 export function currentContextMenuEnv(env: NodeJS.ProcessEnv = process.env): ContextMenuEnv {
   const home = env.HOME?.trim();
   return {
+    platform: process.platform,
     isLinux: process.platform === 'linux',
     home: home && home.length > 0 ? home : undefined,
     desktopEnv: env.XDG_CURRENT_DESKTOP,
@@ -71,7 +74,7 @@ export function currentContextMenuEnv(env: NodeJS.ProcessEnv = process.env): Con
 /** 统一入口：解析当前进程的启动命令（拿不到返回 null，调用方据此报「不支持」）。 */
 export function launchCommandFor(env: ContextMenuEnv): LaunchCommand | null {
   return resolveLaunchCommand({
-    platform: env.isLinux ? 'linux' : process.platform,
+    platform: env.platform ?? (env.isLinux ? 'linux' : process.platform),
     appImage: env.appImage,
     execPath: env.execPath,
     appPath: env.appPath,

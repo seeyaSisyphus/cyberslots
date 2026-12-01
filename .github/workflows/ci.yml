@@ -150,7 +150,7 @@ jobs:
       # 一个 OS 失败不取消另一个：两边的失败信息都要拿到手。
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
 
     steps:
       - name: Checkout

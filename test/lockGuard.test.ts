@@ -476,11 +476,24 @@ describe('lock-guard：打包目标目录占用判据', () => {
     it('★ 探测面按平台分表：Linux 不得拿 Windows 清单（否则探测面静默缩水）', () => {
       const win = probeNestedFiles('win32');
       const linux = probeNestedFiles('linux');
+      const mac = probeNestedFiles('darwin');
       expect(win).toContain('resources/computer-sidecar/DesktopSidecar.cs');
       expect(win.some((f) => f.includes('node-pty-win32-x64/conpty.node'))).toBe(true);
       expect(linux).toContain('resources/computer-sidecar/DesktopSidecar.py');
       expect(linux.some((f) => f.includes('node-pty-linux-x64/pty.node'))).toBe(true);
       expect(linux.some((f) => f.includes('win32-x64'))).toBe(false);
+      expect(mac).toContain('CyberSlots.app/Contents/Resources/computer-sidecar/DesktopSidecar.js');
+      expect(mac.some((f) => f.includes('node-pty-darwin-arm64/pty.node'))).toBe(true);
+      expect(mac.some((f) => f.includes('win32-x64') || f.includes('linux-x64'))).toBe(false);
+      expect(mac).toContain('CyberSlots.app/Contents/Resources/app.asar');
+      expect(mac).toContain('CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/en.lproj');
+      expect(mac).toContain('CyberSlots.app/Contents/Resources/relay-server/relay.js');
+      const macX64 = probeNestedFiles('darwin', 'x64');
+      expect(macX64.some((f) => f.includes('node-pty-darwin-x64/pty.node'))).toBe(true);
+      expect(macX64.some((f) => f.includes('node-pty-darwin-x64/spawn-helper'))).toBe(true);
+      expect(macX64.some((f) => f.includes('darwin-arm64'))).toBe(false);
+      expect(appOutDirFrom(resolve('/repo'), { platform: 'darwin', arch: 'x64' })).toBe(resolve('/repo', 'dist', 'mac'));
+      expect(appOutDirFrom(resolve('/repo'), { platform: 'darwin', arch: 'arm64' })).toBe(resolve('/repo', 'dist', 'mac-arm64'));
       // 平台无关的共同面：漏一条就是探测面缩水（asar 实体 / locales / 中继）
       for (const list of [win, linux]) {
         expect(list).toContain('resources/app.asar');

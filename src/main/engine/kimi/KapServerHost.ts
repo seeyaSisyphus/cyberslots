@@ -471,6 +471,7 @@ export class KapServerHost {
     const spec = resolveKimiCli(['web', '--no-open', '--log-level', 'error']);
     const child = spawn(spec.command, spec.args, {
       cwd: home,
+      detached: process.platform === 'darwin',
       shell: spec.shell ?? false,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -814,7 +815,7 @@ export class KapServerHost {
    * 幂等：同一个 child 重复调用只是再发一次树杀 + 重复 EOF（无副作用）。
    */
   private disposeChild(child: ChildProcess, reason: string): void {
-    killEngineTree(child);
+    killEngineTree(child, { group: process.platform === 'darwin' });
     // 只有它仍是当前 child 时才动当前看门狗；旧 child 的看门狗已随换代收尾，
     // 这里再 EOF 会误关新 child 的监护人（W5-A2-07）。
     if (this.child === child) this.reset(reason);
@@ -849,7 +850,7 @@ export class KapServerHost {
     const external = this.external;
     // 顺序：先停自有 server（外来实例是用户的 — 只断开引用，绝不杀），再 reset
     // 放走看门狗。反过来会先让看门狗失去目标后又自己退出，留下没人管的 server。
-    if (child && !external) killEngineTree(child);
+    if (child && !external) killEngineTree(child, { group: process.platform === 'darwin' });
     this.reset();
   }
 }

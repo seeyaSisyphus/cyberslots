@@ -177,9 +177,14 @@ export function registerSystemIpc({
     pet?.setTheme(appearance.mode);
   });
 
-  // 任务栏角标（Windows overlay icon）— renderer 用 canvas 画好角标图推过来，
-  // null = 清除。非 Windows 平台 setOverlayIcon 是 no-op，无需分支。
+  // 任务栏/Dock 角标：Windows 用 overlay icon，macOS 用 app.dock.setBadge，null = 清除。
   handle(IPC.badgeSet, (e, dataUrl: string | null, description: string) => {
+    if (process.platform === 'darwin') {
+      const rawCount = /^\s*(\d+)/.exec(description)?.[1];
+      const n = rawCount ? Number(rawCount) : NaN;
+      const badge = dataUrl ? (Number.isFinite(n) ? (n > 99 ? '99+' : String(n)) : '•') : '';
+      app.dock?.setBadge(badge);
+    }
     const win = BrowserWindow.fromWebContents(e.sender);
     if (!win) return;
     win.setOverlayIcon(dataUrl ? nativeImage.createFromDataURL(dataUrl) : null, description);

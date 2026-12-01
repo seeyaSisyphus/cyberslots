@@ -32,8 +32,14 @@ describe('resolveShellProfile', () => {
     expect(profile).toEqual({ command: '/bin/bash', args: [] });
   });
 
-  it('POSIX：$SHELL 缺失/空串 → /bin/bash', () => {
+  it('POSIX：$SHELL 缺失/空串 → darwin 优先 /bin/zsh，linux 回退 /bin/bash', () => {
     expect(resolveShellProfile({ platform: 'darwin', env: {}, fileExists: () => true })).toEqual({
+      command: '/bin/zsh',
+      args: [],
+    });
+    expect(
+      resolveShellProfile({ platform: 'darwin', env: {}, fileExists: (p) => p === '/bin/bash' }),
+    ).toEqual({
       command: '/bin/bash',
       args: [],
     });

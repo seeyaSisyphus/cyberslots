@@ -1,4 +1,5 @@
 import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { posix, win32 } from 'node:path';
 
 import { isWindowsPath } from '../util/pathFlavor';
@@ -92,11 +93,17 @@ export function resolveExplicitCliTarget(
   explicitEntry: string | undefined,
   opts: CliResolveOptions = {},
 ): ExplicitCliTarget | undefined {
-  const explicit = explicitEntry ? stripSurroundingQuotes(explicitEntry) : '';
+  let explicit = explicitEntry ? stripSurroundingQuotes(explicitEntry) : '';
   if (!explicit) return undefined;
+  const platform = opts.platform ?? process.platform;
+  if (platform !== 'win32' && (explicit === '~' || explicit.startsWith('~/'))) {
+    const home = opts.env?.HOME?.trim() || homedir();
+    if (home) {
+      explicit = explicit === '~' ? home : posix.join(home, explicit.slice(2));
+    }
+  }
   const fileSystem = opts.fileSystem ?? nodeFileSystem;
   if (isRegularFile(explicit, fileSystem)) return { kind: 'file', path: explicit };
-  const platform = opts.platform ?? process.platform;
   if (platform === 'win32' && /[\\/]/.test(explicit) && !/\.(?:exe|com|cmd|bat|ps1|js|mjs|cjs)$/i.test(explicit)) {
     for (const extension of ['.exe', '.com', '.cmd', '.bat', '.ps1']) {
       const candidate = `${explicit}${extension}`;

@@ -7,14 +7,17 @@ import { fileURLToPath } from 'node:url';
 
 import { describe, expect, it } from 'vitest';
 
-import { DistUsageError, formatDoneLine, parseDistArgs } from '../scripts/dist.mjs';
+import { DistUsageError, formatDoneLine, parseDistArgs, verifyArtifactAt } from '../scripts/dist.mjs';
 import {
   DEFAULT_PACK_TARGET,
   PACK_TARGETS,
   PACK_TARGET_PLATFORMS,
   appOutDirNameFor,
   hasUnpackedEntry,
+  nativeUnpackedEntriesFor,
   packTargetFor,
+  requiredElectronRuntimeFilesFor,
+  resolveEffectiveArchs,
   resolvePackTarget,
   resolveProfile,
   unpackedEntryCandidates,
@@ -60,16 +63,28 @@ describe('pack-target：打包目标单一真源', () => {
     expect(target.builderFlag).toBe('--linux');
   });
 
-  it('appOutDirNameFor 按平台换算；未知非空平台 fail closed 且点名平台', () => {
+  it('--mac 切到 macOS 产物（配置 / appOutDir / builder 参数一并切换）', () => {
+    for (const flag of ['--mac', '--macos', '--darwin', '-m']) {
+      const target = resolvePackTarget([flag, '--dir']);
+      expect(target.platform).toBe('darwin');
+      expect(target.configFile).toBe('electron-builder-mac.yml');
+      expect(target.appOutDirName).toBe('mac-arm64');
+      expect(target.builderFlag).toBe('--mac');
+    }
+  });
+
+  it('appOutDirNameFor 按平台（与 mac arch）换算；未知非空平台 fail closed 且点名平台', () => {
     expect(appOutDirNameFor('win32')).toBe('win-unpacked');
     expect(appOutDirNameFor('linux')).toBe('linux-unpacked');
+    expect(appOutDirNameFor('darwin', 'arm64')).toBe('mac-arm64');
+    expect(appOutDirNameFor('darwin', 'x64')).toBe('mac');
     // 无参 / 空值兼容既有调用（默认 Windows）；未知非空平台必须抛错，不得静默回落。
     expect(packTargetFor().platform).toBe('win32');
     expect(packTargetFor(undefined).platform).toBe('win32');
     expect(packTargetFor(null).platform).toBe('win32');
     expect(packTargetFor('').platform).toBe('win32');
     expect(() => appOutDirNameFor('plan9')).toThrow(/plan9/u);
-    expect(() => packTargetFor('darwin')).toThrow(/未知打包平台：darwin/u);
+    expect(() => packTargetFor('freebsd')).toThrow(/未知打包平台：freebsd/u);
     expect(() => packTargetFor('plan9')).toThrow(/未知打包平台：plan9/u);
   });
 
@@ -77,19 +92,37 @@ describe('pack-target：打包目标单一真源', () => {
     expect(() => resolvePackTarget(['--linux', '--win'])).toThrow(/平台旗标冲突/u);
     expect(() => resolvePackTarget(['--win', '--linux'])).toThrow(/平台旗标冲突/u);
     expect(() => resolvePackTarget(['--linux', '--win', '--dir'])).toThrow(/--linux \+ --win/u);
+    expect(() => resolvePackTarget(['--mac', '--linux'])).toThrow(/平台旗标冲突/u);
+    expect(() => resolvePackTarget(['--mac', '--win'])).toThrow(/平台旗标冲突/u);
   });
 
-  it('★ 未登记目标不得回落 Windows：--mac / --macos / --darwin 点名抛错', () => {
-    for (const flag of ['--mac', '--macos', '--darwin', '-m']) {
-      expect(() => resolvePackTarget([flag]), flag).toThrow(/未登记的打包目标/u);
-      expect(() => resolvePackTarget([flag]), flag).toThrow(flag);
-      // 即使带了合法控制参数也不得被当成 Windows 打包（扩展点未接入 = fail closed）
-      expect(() => resolvePackTarget([flag, '--dir']), flag).toThrow(/未登记的打包目标/u);
-    }
-    expect(() => resolvePackTarget(['--mac', '--linux'])).toThrow(/平台旗标冲突/u);
-    // 短旗标与 long form 同源：`-l` 必须真的切 Linux（不得当成普通参数忽略）
+  it('★ 短旗标与 long form 同源；--mac 与 Windows NSIS 专属旗标冲突', () => {
     expect(resolvePackTarget(['-l', '--dir'])).toBe(PACK_TARGETS.linux);
     expect(resolvePackTarget(['-w', '--dir'])).toBe(PACK_TARGETS.win32);
+    expect(resolvePackTarget(['-m', '--dir'])).toBe(PACK_TARGETS.darwin);
+    expect(resolvePackTarget(['--mac', '--target=dmg'])).toBe(PACK_TARGETS.darwin);
+    expect(resolvePackTarget(['--mac', '--target=zip'])).toBe(PACK_TARGETS.darwin);
+    for (const flag of ['--installer', '--portable', '--target=nsis']) {
+      expect(() => resolvePackTarget(['--mac', flag]), flag).toThrow(/冲突/u);
+    }
+    expect(() => resolvePackTarget(['--mac', '--arm64', '--x64'])).toThrow(/不能同时指定/u);
+    expect(() => resolvePackTarget(['--linux', '--arm64'])).toThrow(/仅支持 --mac/u);
+    expect(() => resolvePackTarget(['--win', '--x64'])).toThrow(/仅支持 --mac/u);
+    expect(() => resolvePackTarget(['--target=dmg'])).toThrow(/仅支持 --mac/u);
+    expect(() => resolvePackTarget(['--linux', '--target=dmg'])).toThrow(/仅支持 --mac/u);
+  });
+
+  it('resolveEffectiveArchs 与 requiredElectronRuntimeFilesFor 按平台与架构分流', () => {
+    expect(resolveEffectiveArchs(PACK_TARGETS.darwin, ['--mac', '--dir'], 'arm64')).toEqual(['arm64']);
+    expect(resolveEffectiveArchs(PACK_TARGETS.darwin, ['--mac', '--dir'], 'x64')).toEqual(['x64']);
+    expect(resolveEffectiveArchs(PACK_TARGETS.darwin, ['--mac'])).toEqual(['arm64', 'x64']);
+    expect(resolveEffectiveArchs(PACK_TARGETS.linux, ['--linux'])).toEqual([undefined]);
+
+    expect(requiredElectronRuntimeFilesFor('darwin', 'arm64')).toContain('v8_context_snapshot.arm64.bin');
+    expect(requiredElectronRuntimeFilesFor('darwin', 'arm64')).not.toContain('snapshot_blob.bin');
+    expect(requiredElectronRuntimeFilesFor('darwin', 'x64')).toContain('v8_context_snapshot.x86_64.bin');
+    expect(requiredElectronRuntimeFilesFor('win32')).toContain('snapshot_blob.bin');
+    expect(nativeUnpackedEntriesFor(PACK_TARGETS.darwin, 'x64').some((f) => f.includes('darwin-x64/pty.node'))).toBe(true);
   });
 
   it('★ --linux 与 Windows 专属目标旗标混用 → 前置抛错（Linux 配置只有 AppImage/tar.gz）', () => {
@@ -135,13 +168,11 @@ describe('pack-target：打包目标单一真源', () => {
   it.skipIf(HOST_PACK_PLATFORM === null)(
     '★ 原生依赖实体路径与已验证的良好产物一致（宿主不在 PACK_TARGET_PLATFORMS 时显式跳过）',
     () => {
-      // 打包承诺只覆盖 Windows / Linux；darwin 等宿主没有登记的产物口径 —— 显式 skip，
-      // 而不是拿某个平台的目录名硬探（那会红成假缺陷），也不假装 macOS 已支持。
       const target = packTargetFor(HOST_PACK_PLATFORM);
-      const outDir = join(ROOT, 'dist', target.appOutDirName);
-      if (!existsSync(join(outDir, 'resources', 'app.asar'))) return; // 无产物：本机没打过这个平台的包
-      expect(existsSync(join(outDir, target.executableName)), `产物缺主程序 ${target.executableName}`).toBe(true);
-      for (const entry of target.nativeUnpackedEntries) {
+      const outDir = join(ROOT, 'dist', appOutDirNameFor(target.platform));
+      if (!existsSync(join(outDir, target.resourcesRelative, 'app.asar'))) return; // 无产物：本机没打过这个平台的包
+      expect(existsSync(join(outDir, target.executableRelative ?? target.executableName)), `产物缺主程序 ${target.executableName}`).toBe(true);
+      for (const entry of nativeUnpackedEntriesFor(target)) {
         expect(
           hasUnpackedEntry(outDir, entry),
           `产物缺 asarUnpack 实体 ${entry}（候选：${unpackedEntryCandidates(entry).join(' / ')}）`,
@@ -224,14 +255,17 @@ describe('pack-target：入口接线（不得回到裸 electron-builder）', () 
     expect(script).toMatch(/--profile=desktop-only/u);
   });
 
-  it('★ dist.mjs 的占用闸口两处都带目标平台，builder 也按平台取配置', () => {
+  it('★ dist.mjs 的占用闸口两处都带目标平台与架构，builder 也按平台取配置', () => {
     const src = readFileSync(join(ROOT, 'scripts', 'dist.mjs'), 'utf8');
     expect(src).toMatch(/resolvePackTarget\(/u);
     const gateCalls = src.match(/assertOutputDirFree\(ROOT[^)]*\)/gu) ?? [];
     // 两道：排在耗时前置检查之前的「早失败」+ 紧邻破坏性步骤的「兜住等待期启动」
     expect(gateCalls.length, '占用闸口应有两道').toBe(2);
-    for (const call of gateCalls) expect(call, `闸口未带目标平台：${call}`).toMatch(/TARGET/u);
-    expect(src).toMatch(/appOutDirFrom\(ROOT, TARGET\)/u); // 完整性校验 / 数据目录指针同源
+    for (const call of gateCalls) {
+      expect(call, `闸口未带目标平台：${call}`).toMatch(/TARGET/u);
+      expect(call, `闸口未带架构：${call}`).toMatch(/arch/u);
+    }
+    expect(src).toMatch(/appOutDirFrom\(ROOT,\s*\{\s*\.\.\.TARGET,\s*arch\s*\}\)/u);
     expect(src).toMatch(/configArgs\(\)/u); // 非默认平台必须显式 --config
   });
 });
@@ -274,14 +308,16 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
     'relay-server/mobile',
   ];
 
-  it('★ 两份平台配置都继承公共 base，且 Windows 专有项不泄漏到 Linux', async () => {
+  it('★ 三份平台配置都继承公共 base，且 Windows 专有项不泄漏到 Linux / macOS', async () => {
     const win = await getConfig(ROOT, 'electron-builder.yml', null);
     const linux = await getConfig(ROOT, 'electron-builder-linux.yml', null);
+    const mac = await getConfig(ROOT, 'electron-builder-mac.yml', null);
 
     expect(win.extends).toBe('electron-builder-base.yml');
     expect(linux.extends).toBe('electron-builder-base.yml');
+    expect(mac.extends).toBe('electron-builder-base.yml');
 
-    for (const config of [win, linux]) {
+    for (const config of [win, linux, mac]) {
       expect(config.appId).toBe('com.cyberslots.desktop');
       expect(config.productName).toBe('CyberSlots');
       expect(config.directories?.output).toBe('dist');
@@ -310,6 +346,80 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
     expect(linux.afterPack).toBeUndefined();
     expect(linux.win).toBeUndefined();
     expect(extraTargets(linux)).not.toContain('icon.ico');
+
+    // macOS 专有：executableName + dmg/zip + arm64/x64 + hardenedRuntime + entitlements + icon + 截屏 TCC；不得继承 Windows 的 afterPack / .ico。
+    expect(mac.executableName).toBe('CyberSlots');
+    expect(mac.afterPack).toBeUndefined();
+    expect(mac.win).toBeUndefined();
+    expect(extraTargets(mac)).not.toContain('icon.ico');
+    const macCfg = mac as EffectiveConfig & {
+      mac?: {
+        target?: unknown;
+        icon?: string;
+        hardenedRuntime?: boolean;
+        entitlements?: string;
+        entitlementsInherit?: string;
+        extendInfo?: Record<string, unknown>;
+      };
+    };
+    expect(macCfg.mac?.target).toEqual([
+      { target: 'dmg', arch: ['arm64', 'x64'] },
+      { target: 'zip', arch: ['arm64', 'x64'] },
+    ]);
+    expect(macCfg.mac?.hardenedRuntime).toBe(true);
+    expect(macCfg.mac?.icon).toBe('resources/icon.icns');
+    expect(macCfg.mac?.entitlements).toBe('resources/mac/entitlements.mac.plist');
+    expect(macCfg.mac?.entitlementsInherit).toBe('resources/mac/entitlements.mac.plist');
+    expect(typeof macCfg.mac?.extendInfo?.NSScreenCaptureUsageDescription).toBe('string');
+    expect((macCfg.mac?.extendInfo?.NSScreenCaptureUsageDescription as string).length).toBeGreaterThan(10);
+
+    // 关键 macOS 构建资产必须真实存在且未被 .gitignore 忽略。
+    for (const rel of [
+      'resources/mac/entitlements.mac.plist',
+      'resources/icon.icns',
+      'resources/computer-sidecar/DesktopSidecar.js',
+    ]) {
+      expect(existsSync(join(ROOT, rel)), `缺少 macOS 关键构建资产 ${rel}`).toBe(true);
+      const ignored = spawnSync('git', ['check-ignore', '-q', rel], { cwd: ROOT });
+      expect(ignored.status, `关键资产不得被 .gitignore 忽略：${rel}`).toBe(1);
+    }
+  });
+
+  it('★ verifyArtifactAt 对合成 macOS 产物布局（framework 快照与 .lproj）校验可过也可红', () => {
+    const outDir = mkdtempSync(join(tmpdir(), 'pack-mac-verify-'));
+    try {
+      const files = [
+        'CyberSlots.app/Contents/MacOS/CyberSlots',
+        'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/icudtl.dat',
+        'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/resources.pak',
+        'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/chrome_100_percent.pak',
+        'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/v8_context_snapshot.arm64.bin',
+        'CyberSlots.app/Contents/Resources/app.asar',
+        'CyberSlots.app/Contents/Resources/computer-sidecar/DesktopSidecar.js',
+        'CyberSlots.app/Contents/Resources/relay-server/relay.js',
+        'CyberSlots.app/Contents/Resources/icon.png',
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/package.json',
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty-darwin-arm64/pty.node',
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty-darwin-arm64/spawn-helper',
+      ];
+      for (const rel of files) {
+        mkdirSync(dirname(join(outDir, rel)), { recursive: true });
+        writeFileSync(join(outDir, rel), 'x');
+      }
+      mkdirSync(
+        join(outDir, 'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/en.lproj'),
+        { recursive: true },
+      );
+
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'arm64')).not.toThrow();
+      // 缺少 x64 原生二进制与 x86_64 快照时，按 x64 校验必须红（防跨架构假绿）。
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'x64')).toThrow(/产物不完整/u);
+      // 删掉关键 sidecar 资产也必须红。
+      rmSync(join(outDir, 'CyberSlots.app/Contents/Resources/computer-sidecar/DesktopSidecar.js'));
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'arm64')).toThrow(/DesktopSidecar\.js/u);
+    } finally {
+      rmSync(outDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -327,6 +437,14 @@ describe('dist.mjs：未知参数 fail-closed、--check 探测模式与告警 do
     const checkLinux = parseDistArgs(['--linux', '--dir', '--check'], {});
     expect(checkLinux.check).toBe(true);
     expect(checkLinux.target).toBe(PACK_TARGETS.linux);
+
+    const checkMac = parseDistArgs(['--mac', '--dir', '--check'], {});
+    expect(checkMac.check).toBe(true);
+    expect(checkMac.target).toBe(PACK_TARGETS.darwin);
+
+    const macDmg = parseDistArgs(['--mac', '--target=dmg', '--arm64'], {});
+    expect(macDmg.releaseEntry).toBe(true);
+    expect(macDmg.target).toBe(PACK_TARGETS.darwin);
 
     const desktop = parseDistArgs(['--dir', '--profile=desktop-only'], {});
     expect(desktop.profile).toBe('desktop-only');
@@ -352,7 +470,11 @@ describe('dist.mjs：未知参数 fail-closed、--check 探测模式与告警 do
       ['--dir', '--installer'],
       ['--dir', '--portable'],
       ['--check', '--skip-lock-gate'],
-      ['--mac', '--dir'],
+      ['--mac', '--installer'],
+      ['--mac', '--portable'],
+      ['--mac', '--arm64', '--x64'],
+      ['--linux', '--arm64'],
+      ['--mac', '--dir', '--target=dmg'],
       ['--linux', '--installer'],
     ]) {
       expect(() => parseDistArgs(bad, {}), bad.join(' ')).toThrow(DistUsageError);

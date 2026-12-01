@@ -1,0 +1,433 @@
+/**
+ * contextMenu/backends/darwin.ts —— macOS Finder 快速操作（Quick Action / Services）后端。
+ *
+ * 落点：`~/Library/Services/Open with CyberSlots.workflow/`（Automator Services bundle）。
+ * 通过 `NSSendFileTypes = ["public.folder", "public.directory"]` 与 `NSRequiredContext = com.apple.finder`
+ * 限定仅在 Finder 目录右键菜单「快速操作 / 服务」中展示，不污染桌面其它上下文。
+ */
+
+import { execFile as nodeExecFile } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { log } from '../../../log/logger';
+import { writeFileAtomicSync } from '../../../util/atomicFile';
+import { defaultContextMenuLabel, devUserConfigWriteAllowed } from '../core';
+import type { ContextMenuBackend, ContextMenuBackendStatus, ContextMenuResult } from '../core';
+import { launchCommandFor, type ContextMenuEnv } from '../env';
+import { escapeXmlText } from './thunar';
+
+const SCOPE = 'platform.contextMenu.darwin';
+
+export const DARWIN_WORKFLOW_NAME = 'Open with CyberSlots.workflow';
+export const DARWIN_WORKFLOW_OWNERSHIP = 'com.cyberslots.desktop.finder-open';
+export const DARWIN_BUNDLE_ID = 'com.cyberslots.desktop';
+export const DARWIN_WORKFLOW_MARKER = `<!-- ${DARWIN_WORKFLOW_OWNERSHIP} -->`;
+
+const DEFAULT_SHELL_UUID = 'E4F5A6B7-8C9D-4E0F-A1B2-C3D4E5F60718';
+const DEFAULT_ACTION_UUID = 'A1B2C3D4-E5F6-4789-90AB-CDEF01234567';
+
+export interface DarwinFinderPorts {
+  refreshServices?: () => Promise<void>;
+}
+
+function escapeXml(value: string): string {
+  return escapeXmlText(value).replace(/'/g, '&apos;');
+}
+
+function unescapeXml(value: string): string {
+  return value
+    .replace(/&apos;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&gt;/g, '>')
+    .replace(/&lt;/g, '<')
+    .replace(/&amp;/g, '&');
+}
+
+function shellSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/** Extract enclosing `.app` bundle directory from `.../Foo.app/Contents/MacOS/Foo` when packaged. */
+export function resolveDarwinAppBundle(execPath: string): string | null {
+  const match = /^(.*\/[^/]+\.app)\/Contents\/MacOS\/[^/]+$/.exec(execPath);
+  return match?.[1] ?? null;
+}
+
+/** Resolve workflow bundle directory under `~/Library/Services/`. */
+export function darwinWorkflowDir(env: ContextMenuEnv): string | null {
+  return env.home ? join(env.home, 'Library', 'Services', DARWIN_WORKFLOW_NAME) : null;
+}
+
+/** Build `Contents/Info.plist` declaring Finder directory Quick Action + ownership metadata. */
+export function buildDarwinServiceInfoPlist(options: {
+  menuText: string;
+  launchPath: string;
+}): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>CyberSlotsManagedBy</key>
+\t<string>${escapeXml(DARWIN_WORKFLOW_OWNERSHIP)}</string>
+\t<key>CyberSlotsLaunchPath</key>
+\t<string>${escapeXml(options.launchPath)}</string>
+\t<key>NSServices</key>
+\t<array>
+\t\t<dict>
+\t\t\t<key>NSMenuItem</key>
+\t\t\t<dict>
+\t\t\t\t<key>default</key>
+\t\t\t\t<string>${escapeXml(options.menuText)}</string>
+\t\t\t</dict>
+\t\t\t<key>NSMessage</key>
+\t\t\t<string>runWorkflowAsService</string>
+\t\t\t<key>NSRequiredContext</key>
+\t\t\t<dict>
+\t\t\t\t<key>NSApplicationIdentifier</key>
+\t\t\t\t<string>com.apple.finder</string>
+\t\t\t</dict>
+\t\t\t<key>NSSendFileTypes</key>
+\t\t\t<array>
+\t\t\t\t<string>public.folder</string>
+\t\t\t\t<string>public.directory</string>
+\t\t\t</array>
+\t\t</dict>
+\t</array>
+</dict>
+</plist>
+`;
+}
+
+/** Build Automator shell command invoked for selected Finder directories (`$@`). */
+export function buildDarwinQuickActionCommand(command: {
+  execPath: string;
+  args: readonly string[];
+}): string {
+  const bundle = command.args.length === 0 ? resolveDarwinAppBundle(command.execPath) : null;
+  if (bundle) {
+    return [
+      'for f in "$@"; do',
+      `  /usr/bin/open -a ${shellSingleQuote(bundle)} "$f" || /usr/bin/open -b ${shellSingleQuote(DARWIN_BUNDLE_ID)} "$f"`,
+      'done',
+    ].join('\n');
+  }
+  const argv = [command.execPath, ...command.args].map(shellSingleQuote).join(' ');
+  return `for f in "$@"; do\n  ${argv} "$f" >/dev/null 2>&1 &\ndone`;
+}
+
+/** Build `Contents/document.wflow` Automator RunShellScript service workflow. */
+export function buildDarwinDocumentWflow(shellCommand: string): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+${DARWIN_WORKFLOW_MARKER}
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+\t<key>AMApplicationBuild</key>
+\t<string>523</string>
+\t<key>AMApplicationVersion</key>
+\t<string>2.10</string>
+\t<key>AMDocumentVersion</key>
+\t<string>2</string>
+\t<key>actions</key>
+\t<array>
+\t\t<dict>
+\t\t\t<key>action</key>
+\t\t\t<dict>
+\t\t\t\t<key>AMAccepts</key>
+\t\t\t\t<dict>
+\t\t\t\t\t<key>Container</key>
+\t\t\t\t\t<string>List</string>
+\t\t\t\t\t<key>Optional</key>
+\t\t\t\t\t<true/>
+\t\t\t\t\t<key>Types</key>
+\t\t\t\t\t<array>
+\t\t\t\t\t\t<string>com.apple.cocoa.string</string>
+\t\t\t\t\t</array>
+\t\t\t\t</dict>
+\t\t\t\t<key>AMActionVersion</key>
+\t\t\t\t<string>2.0.3</string>
+\t\t\t\t<key>AMProvides</key>
+\t\t\t\t<dict>
+\t\t\t\t\t<key>Container</key>
+\t\t\t\t\t<string>List</string>
+\t\t\t\t\t<key>Types</key>
+\t\t\t\t\t<array>
+\t\t\t\t\t\t<string>com.apple.cocoa.string</string>
+\t\t\t\t\t</array>
+\t\t\t\t</dict>
+\t\t\t\t<key>ActionBundlePath</key>
+\t\t\t\t<string>/System/Library/Automator/Run Shell Script.action</string>
+\t\t\t\t<key>ActionName</key>
+\t\t\t\t<string>Run Shell Script</string>
+\t\t\t\t<key>ActionParameters</key>
+\t\t\t\t<dict>
+\t\t\t\t\t<key>COMMAND_STRING</key>
+\t\t\t\t\t<string>${escapeXml(shellCommand)}</string>
+\t\t\t\t\t<key>CheckedForUserDefaultShell</key>
+\t\t\t\t\t<true/>
+\t\t\t\t\t<key>inputMethod</key>
+\t\t\t\t\t<integer>1</integer>
+\t\t\t\t\t<key>shell</key>
+\t\t\t\t\t<string>/bin/sh</string>
+\t\t\t\t\t<key>source</key>
+\t\t\t\t\t<string></string>
+\t\t\t\t</dict>
+\t\t\t\t<key>BundleIdentifier</key>
+\t\t\t\t<string>com.apple.RunShellScript</string>
+\t\t\t\t<key>UUID</key>
+\t\t\t\t<string>${DEFAULT_ACTION_UUID}</string>
+\t\t\t</dict>
+\t\t</dict>
+\t</array>
+\t<key>connectors</key>
+\t<dict/>
+\t<key>workflowMetaData</key>
+\t<dict>
+\t\t<key>applicationBundleID</key>
+\t\t<string>com.apple.finder</string>
+\t\t<key>applicationBundleIDsByPath</key>
+\t\t<dict>
+\t\t\t<key>/System/Library/CoreServices/Finder.app</key>
+\t\t\t<string>com.apple.finder</string>
+\t\t</dict>
+\t\t<key>serviceApplicationBundleID</key>
+\t\t<string>com.apple.finder</string>
+\t\t<key>serviceApplicationPath</key>
+\t\t<string>/System/Library/CoreServices/Finder.app</string>
+\t\t<key>serviceInputTypeIdentifier</key>
+\t\t<string>com.apple.Automator.fileSystemObject.folder</string>
+\t\t<key>serviceOutputTypeIdentifier</key>
+\t\t<string>com.apple.Automator.nothing</string>
+\t\t<key>serviceProcessesInput</key>
+\t\t<integer>0</integer>
+\t\t<key>workflowTypeIdentifier</key>
+\t\t<string>com.apple.Automator.servicesMenu</string>
+\t\t<key>UUID</key>
+\t\t<string>${DEFAULT_SHELL_UUID}</string>
+\t</dict>
+</dict>
+</plist>
+`;
+}
+
+function readPlistStringKey(xml: string, key: string): string | undefined {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = new RegExp(`<key>${escapedKey}</key>\\s*<string>([\\s\\S]*?)</string>`).exec(xml);
+  return match?.[1] !== undefined ? unescapeXml(match[1]) : undefined;
+}
+
+function readText(file: string): string | null {
+  try {
+    return readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+async function defaultRefreshServices(): Promise<void> {
+  await new Promise<void>((resolve) => {
+    nodeExecFile(
+      '/System/Library/CoreServices/pbs',
+      ['-update'],
+      { timeout: 3000, shell: false },
+      () => resolve(),
+    );
+  });
+}
+
+function isDarwinEnv(env: ContextMenuEnv): boolean {
+  if (env.platform) return env.platform === 'darwin';
+  return !env.isLinux && process.platform === 'darwin';
+}
+
+/** Create the macOS Finder Quick Action context menu backend. */
+export function createDarwinFinderBackend(
+  env: ContextMenuEnv,
+  ports: DarwinFinderPorts = {},
+): ContextMenuBackend {
+  const refresh = ports.refreshServices ?? defaultRefreshServices;
+  const supported = (): boolean => isDarwinEnv(env) && env.home !== undefined;
+  const writable = (): boolean => supported() && (env.isPackaged || devUserConfigWriteAllowed());
+
+  return {
+    id: 'darwin-finder',
+    scope: SCOPE,
+    supported,
+    displayName: (lang) =>
+      lang === 'en' ? 'Finder Quick Action' : '访达快速操作（Finder Services）',
+
+    async probeStatus(preferredEnabled): Promise<ContextMenuBackendStatus> {
+      const command = launchCommandFor(env);
+      const workflowDir = darwinWorkflowDir(env);
+      if (!supported() || !command || !workflowDir) {
+        return { supported: false, enabled: false, pathMismatch: false };
+      }
+      const readOnly = !writable();
+      if (!existsSync(workflowDir)) {
+        return {
+          supported: true,
+          enabled: false,
+          pathMismatch: false,
+          ...(readOnly ? { readOnly: true } : {}),
+        };
+      }
+
+      const infoPath = join(workflowDir, 'Contents', 'Info.plist');
+      const wflowPath = join(workflowDir, 'Contents', 'document.wflow');
+      const infoXml = readText(infoPath);
+      const wflowXml = readText(wflowPath);
+      if (infoXml === null && wflowXml === null) {
+        // Half-created empty directory left by an interrupted write: treat as disabled/recoverable, not wedged.
+        return {
+          supported: true,
+          enabled: false,
+          pathMismatch: false,
+          ...(readOnly ? { readOnly: true } : {}),
+        };
+      }
+      if (infoXml === null || wflowXml === null) {
+        log.warn(SCOPE, 'workflow bundle unreadable; state unknown', { workflowDir });
+        return {
+          supported: true,
+          enabled: preferredEnabled,
+          pathMismatch: false,
+          queryFailed: true,
+          ...(readOnly ? { readOnly: true } : {}),
+        };
+      }
+
+      const owned =
+        readPlistStringKey(infoXml, 'CyberSlotsManagedBy') === DARWIN_WORKFLOW_OWNERSHIP ||
+        wflowXml.includes(DARWIN_WORKFLOW_MARKER);
+      if (!owned) {
+        log.warn(SCOPE, 'existing workflow bundle lacks CyberSlots marker', { workflowDir });
+        return {
+          supported: true,
+          enabled: preferredEnabled,
+          pathMismatch: false,
+          queryFailed: true,
+          ...(readOnly ? { readOnly: true } : {}),
+        };
+      }
+
+      const registeredPath = readPlistStringKey(infoXml, 'CyberSlotsLaunchPath');
+      const commandStr = buildDarwinQuickActionCommand(command);
+      const expectedWflow = buildDarwinDocumentWflow(commandStr);
+      const pathMismatch = registeredPath !== command.execPath || wflowXml !== expectedWflow;
+      return {
+        supported: true,
+        enabled: true,
+        pathMismatch,
+        ...(registeredPath ? { registeredPath } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
+      };
+    },
+
+    async enable(lang): Promise<ContextMenuResult> {
+      const command = launchCommandFor(env);
+      const workflowDir = darwinWorkflowDir(env);
+      if (!supported() || !command || !workflowDir) {
+        return { success: false, error: 'Finder Quick Action not supported in current environment' };
+      }
+      if (!writable()) {
+        return {
+          success: false,
+          error:
+            lang === 'en'
+              ? 'Finder Quick Action registration requires packaged app build'
+              : '开发模式不写入访达服务目录，打包后可用',
+        };
+      }
+
+      const contentsDir = join(workflowDir, 'Contents');
+      const infoPath = join(contentsDir, 'Info.plist');
+      const wflowPath = join(contentsDir, 'document.wflow');
+      let hasHalfRemnant = false;
+      if (existsSync(workflowDir)) {
+        const existingInfo = readText(infoPath);
+        const existingWflow = readText(wflowPath);
+        if (existingInfo === null && existingWflow === null) {
+          hasHalfRemnant = true;
+        } else {
+          const owned =
+            readPlistStringKey(existingInfo ?? '', 'CyberSlotsManagedBy') === DARWIN_WORKFLOW_OWNERSHIP ||
+            (existingWflow ?? '').includes(DARWIN_WORKFLOW_MARKER);
+          if (!owned) {
+            return {
+              success: false,
+              error: `Existing workflow at ${workflowDir} is not managed by CyberSlots`,
+            };
+          }
+        }
+      }
+
+      const stagingDir = `${workflowDir}.tmp-${process.pid}-${Date.now()}`;
+      try {
+        const stagingContents = join(stagingDir, 'Contents');
+        mkdirSync(stagingContents, { recursive: true });
+        const menuText = defaultContextMenuLabel(lang);
+        const infoXml = buildDarwinServiceInfoPlist({
+          menuText,
+          launchPath: command.execPath,
+        });
+        const wflowXml = buildDarwinDocumentWflow(buildDarwinQuickActionCommand(command));
+        writeFileAtomicSync(join(stagingContents, 'Info.plist'), infoXml);
+        writeFileAtomicSync(join(stagingContents, 'document.wflow'), wflowXml);
+        if (existsSync(workflowDir) || hasHalfRemnant) {
+          rmSync(workflowDir, { recursive: true, force: true });
+        }
+        renameSync(stagingDir, workflowDir);
+        await refresh();
+        return { success: true };
+      } catch (err) {
+        try {
+          rmSync(stagingDir, { recursive: true, force: true });
+        } catch {
+          /* ignore cleanup error */
+        }
+        const error = err instanceof Error ? err.message : String(err);
+        log.error(SCOPE, 'failed to write Finder Quick Action workflow', { workflowDir }, err);
+        return { success: false, error };
+      }
+    },
+
+    async disable(): Promise<ContextMenuResult> {
+      const workflowDir = darwinWorkflowDir(env);
+      if (!supported() || !workflowDir) {
+        return { success: false, error: 'Finder Quick Action not supported in current environment' };
+      }
+      if (!writable()) {
+        return {
+          success: false,
+          error: 'Finder Quick Action disable skipped in read-only dev mode',
+        };
+      }
+      if (!existsSync(workflowDir)) {
+        return { success: true };
+      }
+
+      const infoXml = readText(join(workflowDir, 'Contents', 'Info.plist')) ?? '';
+      const wflowXml = readText(join(workflowDir, 'Contents', 'document.wflow')) ?? '';
+      const owned =
+        readPlistStringKey(infoXml, 'CyberSlotsManagedBy') === DARWIN_WORKFLOW_OWNERSHIP ||
+        wflowXml.includes(DARWIN_WORKFLOW_MARKER);
+      if (!owned) {
+        return {
+          success: false,
+          error: `Refusing to remove unmanaged workflow bundle at ${workflowDir}`,
+        };
+      }
+
+      try {
+        rmSync(workflowDir, { recursive: true, force: true });
+        await refresh();
+        return { success: true };
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        log.error(SCOPE, 'failed to remove Finder Quick Action workflow', { workflowDir }, err);
+        return { success: false, error };
+      }
+    },
+  };
+}

@@ -29,7 +29,7 @@ vi.mock('../log/logger', () => ({
   logDir: () => 'C:/tmp/cyberslots-diag-test/logs',
 }));
 
-import { createDiagnosisTrigger } from './diagnostics';
+import { createDiagnosisTrigger, parseDarwinPsRows, parseDarwinPsTimeTo100ns } from './diagnostics';
 
 const SAMPLE_WINDOW_MS = 1200;
 
@@ -154,5 +154,40 @@ describe('createDiagnosisTrigger', () => {
     answerWithAlternatingFrames();
     await fire(trigger);
     expect(execFile.mock.calls.length).toBeGreaterThan(afterFail);
+  });
+
+  it('darwin ps 解析时间格式并支持 captureDiagnosis 枚举采集', async () => {
+    expect(parseDarwinPsTimeTo100ns('0:01.50')).toBe(15_000_000);
+    expect(parseDarwinPsTimeTo100ns('01:02:03')).toBe(3723 * 10_000_000);
+    expect(parseDarwinPsTimeTo100ns('1-00:00:01')).toBe(86_401 * 10_000_000);
+
+    const samplePs = (sec: string) =>
+      [
+        `  ${process.pid}     1  204800 ${sec} /Applications/CyberSlots.app/Contents/MacOS/CyberSlots`,
+        `  ${process.pid + 1} ${process.pid} 102400 ${sec} /opt/homebrew/bin/node`,
+        `  9999     1  512000 ${sec} /usr/bin/other`,
+      ].join('\n');
+    expect(parseDarwinPsRows(samplePs('0:01.00'))).toEqual([
+      { pid: process.pid, ppid: 1, name: 'CyberSlots', workingSetBytes: 204800 * 1024, cpuTime100ns: 10_000_000 },
+      { pid: process.pid + 1, ppid: process.pid, name: 'node', workingSetBytes: 102400 * 1024, cpuTime100ns: 10_000_000 },
+      { pid: 9999, ppid: 1, name: 'other', workingSetBytes: 512000 * 1024, cpuTime100ns: 10_000_000 },
+    ]);
+
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    let call = 0;
+    execFile.mockImplementation((...args: unknown[]) => {
+      call += 1;
+      cbOf(args)?.(null, { stdout: call % 2 === 1 ? samplePs('0:00.00') : samplePs('0:01.00'), stderr: '' });
+    });
+
+    const trigger = createDiagnosisTrigger();
+    await fire(trigger);
+    expect(execFile).toHaveBeenCalledTimes(2);
+    expect(execFile.mock.calls[0]![0]).toBe('/bin/ps');
+    expect(logWarn).toHaveBeenCalledWith(
+      'system.diag',
+      'high load diagnosis captured',
+      expect.objectContaining({ verdict: expect.any(String) }),
+    );
   });
 });

@@ -43,6 +43,12 @@ export const PACK_TARGETS = {
     builderFlag: '--win',
     appOutDirName: 'win-unpacked',
     executableName: 'CyberSlots.exe',
+    executableRelative: 'CyberSlots.exe',
+    resourcesRelative: 'resources',
+    frameworkResourcesRelative: '',
+    localesRelative: 'locales',
+    localeEntrySuffix: '.pak',
+    localeProbeFile: 'locales/en-US.pak',
     nativeUnpackedEntries: [
       'resources/app.asar.unpacked/node_modules/@lydell/node-pty/package.json',
       'resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-win32-x64/conpty.node',
@@ -56,11 +62,53 @@ export const PACK_TARGETS = {
     builderFlag: '--linux',
     appOutDirName: 'linux-unpacked',
     executableName: 'cyberslots',
+    executableRelative: 'cyberslots',
+    resourcesRelative: 'resources',
+    frameworkResourcesRelative: '',
+    localesRelative: 'locales',
+    localeEntrySuffix: '.pak',
+    localeProbeFile: 'locales/en-US.pak',
     nativeUnpackedEntries: [
       'resources/app.asar.unpacked/node_modules/@lydell/node-pty/package.json',
       'resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-linux-x64/pty.node',
     ],
     sidecarSourceFile: 'resources/computer-sidecar/DesktopSidecar.py',
+  },
+  darwin: {
+    platform: 'darwin',
+    label: 'macOS',
+    configFile: 'electron-builder-mac.yml',
+    builderFlag: '--mac',
+    appOutDirName: 'mac-arm64',
+    executableName: 'CyberSlots',
+    executableRelative: 'CyberSlots.app/Contents/MacOS/CyberSlots',
+    resourcesRelative: 'CyberSlots.app/Contents/Resources',
+    frameworkResourcesRelative:
+      'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources',
+    // macOS locale 目录位于 Electron Framework Resources 内（electronMac createMacApp 不会搬到 Contents/Resources）。
+    localesRelative:
+      'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources',
+    localeEntrySuffix: '.lproj',
+    localeProbeFile:
+      'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/en.lproj',
+    nativeUnpackedEntries: [
+      'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/package.json',
+      'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-darwin-arm64/pty.node',
+      'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-darwin-arm64/spawn-helper',
+    ],
+    nativeUnpackedEntriesByArch: {
+      arm64: [
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/package.json',
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-darwin-arm64/pty.node',
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-darwin-arm64/spawn-helper',
+      ],
+      x64: [
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/package.json',
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-darwin-x64/pty.node',
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/node_modules/@lydell/node-pty-darwin-x64/spawn-helper',
+      ],
+    },
+    sidecarSourceFile: 'CyberSlots.app/Contents/Resources/computer-sidecar/DesktopSidecar.js',
   },
 };
 
@@ -86,9 +134,72 @@ export function packTargetFor(platform) {
   return target;
 }
 
-/** 平台 id → appOutDir 目录名（electron-builder 口径）。 */
-export function appOutDirNameFor(platform) {
-  return packTargetFor(platform).appOutDirName;
+/** 平台 id（+ 可选 arch）→ appOutDir 目录名（electron-builder 口径：macOS x64 为 `mac`，arm64 为 `mac-arm64`）。 */
+export function appOutDirNameFor(platform, arch) {
+  const target = packTargetFor(platform);
+  if (target.platform === 'darwin') {
+    const effectiveArch = arch ?? (process.platform === 'darwin' ? process.arch : 'arm64');
+    return effectiveArch === 'x64' ? 'mac' : `mac-${effectiveArch}`;
+  }
+  return target.appOutDirName;
+}
+
+/**
+ * 取目标平台在指定 arch 下的 asarUnpack 实体清单。
+ * @param {any} target
+ * @param {string} [arch]
+ * @returns {readonly string[]}
+ */
+export function nativeUnpackedEntriesFor(target, arch) {
+  if (target.nativeUnpackedEntriesByArch) {
+    const effectiveArch = arch ?? (process.platform === 'darwin' ? process.arch : 'arm64');
+    return target.nativeUnpackedEntriesByArch[effectiveArch] ?? target.nativeUnpackedEntries;
+  }
+  return target.nativeUnpackedEntries;
+}
+
+/**
+ * 打包所需检查的 Electron 框架核心资源文件清单（唯一真源，ensure-electron 与 dist 共用）。
+ *
+ * macOS 的 V8 上下文快照按架构命名（`v8_context_snapshot.arm64.bin` / `v8_context_snapshot.x86_64.bin`），
+ * **不存在** Windows/Linux 的 `snapshot_blob.bin` 与无后缀 `v8_context_snapshot.bin`。
+ */
+export function requiredElectronRuntimeFilesFor(platform = DEFAULT_PACK_TARGET.platform, arch = process.arch) {
+  const target = packTargetFor(platform === 'mas' ? 'darwin' : platform);
+  const base = ['icudtl.dat', 'resources.pak', 'chrome_100_percent.pak'];
+  if (target.platform === 'darwin') {
+    const snapArch = arch === 'x64' ? 'x86_64' : arch === 'arm64' ? 'arm64' : 'arm64';
+    return [...base, `v8_context_snapshot.${snapArch}.bin`];
+  }
+  return [...base, 'snapshot_blob.bin', 'v8_context_snapshot.bin'];
+}
+
+/** 解析本次命令实际覆盖到的目标架构列表（非 darwin 固定 `[undefined]`；darwin `--dir` 默认宿主架构，发布态默认 `['arm64', 'x64']`）。 */
+export function resolveEffectiveArchs(target, argv = [], hostArch = process.arch) {
+  const hasX64 = argv.includes('--x64');
+  const hasArm64 = argv.includes('--arm64');
+  if (hasX64 && hasArm64) {
+    throw new Error('架构旗标冲突：--arm64 与 --x64 不能同时指定');
+  }
+  if (target.platform !== 'darwin') {
+    if (hasX64 || hasArm64) {
+      throw new Error(`${hasX64 ? '--x64' : '--arm64'} 当前仅支持 --mac（目标平台：${target.platform}）`);
+    }
+    return [undefined];
+  }
+  if (hasX64) return ['x64'];
+  if (hasArm64) return ['arm64'];
+  if (argv.includes('--dir')) return [hostArch === 'x64' ? 'x64' : 'arm64'];
+  return ['arm64', 'x64'];
+}
+
+/** 平台额外关键资源文件清单（用于完整性校验：侧车源码 / 中继入口 / 图标）。 */
+export function requiredExtraResourcesFor(target) {
+  return [
+    target.sidecarSourceFile,
+    `${target.resourcesRelative}/relay-server/relay.js`,
+    `${target.resourcesRelative}/icon.png`,
+  ];
 }
 
 /** 平台旗标 → 平台 id（builder 的 long / short form：`--mac` / `-m`、`--win` / `-w`、`--linux` / `-l`）。 */
@@ -98,9 +209,9 @@ const PLATFORM_FLAGS = Object.freeze({
   '-w': 'win32',
   '--linux': 'linux',
   '-l': 'linux',
-  '--mac': 'mac',
-  '--macos': 'mac',
-  '-m': 'mac',
+  '--mac': 'darwin',
+  '--macos': 'darwin',
+  '-m': 'darwin',
   '--darwin': 'darwin',
 });
 
@@ -116,18 +227,12 @@ export const VALID_PROFILES = Object.freeze(['full', 'desktop-only']);
  * 目标名去 Linux 配置里找，结果要么报错要么产出与配置不符的包。故前置抛错，不猜意图。
  */
 const WINDOWS_TARGET_FLAGS = Object.freeze(['--installer', '--portable', '--target=nsis', '--target=zip']);
+const MAC_DISALLOWED_TARGET_FLAGS = Object.freeze(['--installer', '--portable', '--target=nsis']);
+const MAC_ONLY_TARGET_FLAGS = Object.freeze(['--target=dmg']);
 
 /**
- * argv → 打包目标。`--linux` 选中 Linux 产物（配置 / appOutDir / builder 参数一并切换），
+ * argv → 打包目标。`--linux` / `--mac` 选中对应平台产物（配置 / appOutDir / builder 参数一并切换），
  * 不带平台参数 = 现状（Windows），故既有 `pack:dir` / `dist` 行为逐字不变。
- *
- * fail closed（契约 340）：平台/目标参数只接受**已登记**的组合 ——
- *   · 多个平台旗标同时出现（`--linux --win`）→ 抛错，一次只能打一个平台；
- *   · `--mac` / `--darwin` 等未登记平台 → 抛错并点名（扩展点存在，但不得静默按 Windows 打）；
- *   · `--linux` 与 Windows 专属目标旗标混用 → 抛错（见 WINDOWS_TARGET_FLAGS）。
- * 静默回落的后果不是「打错包」这么轻：占用闸口与完整性校验都会按错误平台探目录，
- * 产物在**错误的目录**里被判「不存在 → 通过」，正是本模块要消灭的那类假绿。
- * 普通控制参数（`--dir` / `--full-test` / `--publish` 等）不受影响。
  */
 export function resolvePackTarget(argv = []) {
   const platformFlags = argv.filter((arg) => Object.hasOwn(PLATFORM_FLAGS, arg));
@@ -138,17 +243,29 @@ export function resolvePackTarget(argv = []) {
   const platform = platforms[0];
   if (platform !== undefined && !Object.hasOwn(PACK_TARGETS, platform)) {
     throw new Error(
-      `未登记的打包目标：${platformFlags[0]}（已登记：${PACK_TARGET_PLATFORMS.join(' / ')}；` +
-        'macOS 仅保留扩展点，接入前不得按 Windows 或 Linux 打包）',
+      `未登记的打包目标：${platformFlags[0]}（已登记：${PACK_TARGET_PLATFORMS.join(' / ')}）`,
     );
   }
+  const effectivePlatform = platform ?? DEFAULT_PACK_TARGET.platform;
   const windowsTargets = argv.filter((arg) => WINDOWS_TARGET_FLAGS.includes(arg));
-  if (platform === 'linux' && windowsTargets.length > 0) {
+  if (effectivePlatform === 'linux' && windowsTargets.length > 0) {
     throw new Error(
       `--linux 与 ${windowsTargets.join(' / ')} 冲突：Linux 产物由 ${PACK_TARGETS.linux.configFile} 的 AppImage / deb / tar.gz 目标决定`,
     );
   }
-  return platform === undefined ? DEFAULT_PACK_TARGET : PACK_TARGETS[platform];
+  const macDisallowed = argv.filter((arg) => MAC_DISALLOWED_TARGET_FLAGS.includes(arg));
+  if (effectivePlatform === 'darwin' && macDisallowed.length > 0) {
+    throw new Error(
+      `--mac 与 ${macDisallowed.join(' / ')} 冲突：macOS 产物由 ${PACK_TARGETS.darwin.configFile} 的 dmg / zip 目标决定（免安装包请用 --target=zip）`,
+    );
+  }
+  const macTargets = argv.filter((arg) => MAC_ONLY_TARGET_FLAGS.includes(arg));
+  if (effectivePlatform !== 'darwin' && macTargets.length > 0) {
+    throw new Error(`${macTargets.join(' / ')} 仅支持 --mac（当前目标平台：${effectivePlatform}）`);
+  }
+  const resolved = platform === undefined ? DEFAULT_PACK_TARGET : PACK_TARGETS[platform];
+  resolveEffectiveArchs(resolved, argv);
+  return resolved;
 }
 
 /**
@@ -166,8 +283,6 @@ export function resolveProfile(argv = []) {
 
 // ------------------------------------------------------- asarUnpack 实体落位
 
-/** 产物内 asarUnpack 实体的根前缀（与两份 electron-builder 配置的 `asarUnpack` 通配一致）。 */
-const UNPACKED_NODE_MODULES = 'resources/app.asar.unpacked/node_modules/';
 /** `@lydell/node-pty` 的平台二进制包前缀（`@lydell/node-pty-linux-x64` 等）。 */
 const PTY_PLATFORM_PREFIX = '@lydell/node-pty-';
 
@@ -187,11 +302,15 @@ const PTY_PLATFORM_PREFIX = '@lydell/node-pty-';
  */
 export function unpackedEntryCandidates(entry) {
   const marker = 'node_modules/';
-  const tail = entry.slice(entry.lastIndexOf(marker) + marker.length);
+  const firstIdx = entry.indexOf(marker);
+  const lastIdx = entry.lastIndexOf(marker);
+  if (firstIdx < 0 || lastIdx < 0) return [entry];
+  const rootPrefix = entry.slice(0, firstIdx + marker.length);
+  const tail = entry.slice(lastIdx + marker.length);
   if (!tail.startsWith(PTY_PLATFORM_PREFIX)) return [entry];
   const alternatives = [
-    `${UNPACKED_NODE_MODULES}${tail}`,
-    `${UNPACKED_NODE_MODULES}@lydell/node-pty/node_modules/${tail}`,
+    `${rootPrefix}${tail}`,
+    `${rootPrefix}@lydell/node-pty/node_modules/${tail}`,
   ].filter((candidate) => candidate !== entry);
   return [entry, ...alternatives];
 }

@@ -7,6 +7,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve, sep, extname, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -756,10 +757,14 @@ export async function openIn(target: OpenTarget, path: string): Promise<void> {
       await openEditor(target, path);
       return;
     case 'wt': {
+      const dir = await asDirectory(path);
+      if (process.platform === 'darwin') {
+        await execFileAsync('/usr/bin/open', ['-a', 'Terminal', dir]);
+        return;
+      }
       // Windows Terminal：-d 要求目录（文件预览传的是文件，先转父目录）；
       // 且必须先探测——spawnDetached 带 shell:true，命令缺失不会抛错
       // （cmd 静默退出），不能靠 try/catch 兑底；缺失退回经典 PowerShell。
-      const dir = await asDirectory(path);
       if (await hasCommand('wt')) await spawnDetached(['wt', '-d', `"${dir}"`]);
       else await spawnDetached(['start', 'powershell', '-NoExit'], dir);
       return;
@@ -865,6 +870,24 @@ const OPENER_NAMES: Partial<Record<OpenTarget, string>> = {
 /** Windows 上各编辑器可执行文件的常见安装路径（首个存在者即用）。
  *  注意 Antigravity 安装目录名为 "Antigravity IDE"（带空格）。 */
 function editorCandidates(target: OpenTarget): string[] {
+  if (process.platform === 'darwin') {
+    const appNames =
+      target === 'vscode'
+        ? ['Visual Studio Code.app', 'Visual Studio Code - Insiders.app']
+        : target === 'cursor'
+          ? ['Cursor.app']
+          : target === 'antigravity'
+            ? ['Antigravity.app', 'Antigravity IDE.app']
+            : [];
+    const bases = ['/Applications', join(homedir(), 'Applications')];
+    const out: string[] = [];
+    for (const base of bases) {
+      for (const appName of appNames) {
+        out.push(join(base, appName));
+      }
+    }
+    return out;
+  }
   if (process.platform !== 'win32') return [];
   const { LOCALAPPDATA: LA, PROGRAMFILES: PF } = process.env;
   const PF86 = process.env['PROGRAMFILES(X86)'];
@@ -904,13 +927,22 @@ function gitBashCandidates(): string[] {
 async function launchExe(exe: string, args: string[], cwd?: string): Promise<boolean> {
   if (!existsSync(exe)) return false;
   const { spawn } = await import('node:child_process');
+  if (process.platform === 'darwin' && exe.endsWith('.app')) {
+    spawn('/usr/bin/open', ['-a', exe, ...args], { cwd, detached: true, stdio: 'ignore' }).unref();
+    return true;
+  }
   spawn(exe, args, { cwd, detached: true, stdio: 'ignore', windowsHide: false }).unref();
   return true;
 }
 
-/** 用 PATH 上的命令启动（.cmd 需 shell:true；path 手动加引号防空格被拆）。 */
+/** 用 PATH 上的命令启动（Windows .cmd 需 shell:true；POSIX 直接 argv 启动免 shell 注入）。 */
 async function launchOnPath(cmd: string, path: string): Promise<boolean> {
   if (!(await hasCommand(cmd))) return false;
+  if (process.platform !== 'win32') {
+    const { spawn } = await import('node:child_process');
+    spawn(cmd, [path], { detached: true, stdio: 'ignore', shell: false }).unref();
+    return true;
+  }
   await spawnDetached([cmd, `"${path}"`]);
   return true;
 }

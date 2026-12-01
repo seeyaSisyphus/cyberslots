@@ -9,8 +9,9 @@
  * 会用），绝不误伤用户终端里的交互式 CLI 或另一个真实实例的子进程。
  */
 
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 
+import { cutText } from '@shared/text';
 import { log } from './log/logger';
 
 /**
@@ -87,8 +88,138 @@ export function parseSweepOutcome(res: SweepSpawnOutcome): OrphanSweepResult {
   return { ran: true, killed: n };
 }
 
+export const DARWIN_ORPHAN_PATTERNS = [
+  /kimi-code.*main\.mjs.*\bacp\b/,
+  /codex.*app-server/,
+  /ai-server.*-server\.js/,
+  /opencode.*serve\s+--hostname\s+127\.0\.0\.1/,
+  /claude-code.*cli\.js.*--input-format\s+stream-json/,
+  /(?:Google Chrome|Chromium|Brave Browser|Microsoft Edge).*--remote-debugging-port=.*--user-data-dir=.*browser-profile\b/,
+  /browser-mcp.*server\.mjs/,
+  /computer-mcp.*server\.mjs/,
+  /computer-sidecar.*DesktopSidecar\.js/,
+];
+
+export interface DarwinPsRow {
+  pid: number;
+  ppid: number;
+  uid: number;
+  cmd: string;
+}
+
+/** Parse `ps -axo pid=,ppid=,uid=,command=` output for macOS orphan detection. */
+export function parseDarwinPsOrphanRows(stdout: string): DarwinPsRow[] {
+  const rows: DarwinPsRow[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/.exec(rawLine);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const ppid = Number(match[2]);
+    const uid = Number(match[3]);
+    const cmd = (match[4] ?? '').trim();
+    if (!Number.isInteger(pid) || pid <= 1 || !Number.isInteger(ppid) || !Number.isInteger(uid) || !cmd) {
+      continue;
+    }
+    rows.push({ pid, ppid, uid, cmd });
+  }
+  return rows;
+}
+
+/** Select macOS orphan processes belonging to the current uid whose parent is no longer alive. */
+export function selectDarwinOrphanRows(
+  rows: readonly DarwinPsRow[],
+  selfPid: number,
+  selfUid: number | undefined,
+): DarwinPsRow[] {
+  const alivePids = new Set(rows.map((r) => r.pid));
+  const out: DarwinPsRow[] = [];
+  for (const row of rows) {
+    if (row.pid === selfPid || row.ppid === selfPid) continue;
+    if (selfUid !== undefined && row.uid !== selfUid) continue;
+    const parentAlive = row.ppid > 1 && alivePids.has(row.ppid);
+    if (parentAlive) continue;
+    if (DARWIN_ORPHAN_PATTERNS.some((re) => re.test(row.cmd))) {
+      out.push(row);
+    }
+  }
+  return out;
+}
+
+function sleepSyncMs(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as { code?: string }).code !== 'ESRCH';
+  }
+}
+
+function sweepDarwinOrphans(): OrphanSweepResult {
+  let stdout = '';
+  try {
+    stdout = execFileSync('/bin/ps', ['-axo', 'pid=,ppid=,uid=,command='], {
+      encoding: 'utf8',
+      timeout: 5_000,
+      maxBuffer: 8 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (err) {
+    log.warn('app.startup', 'darwin orphan sweep ps failed', undefined, err);
+    return { ran: false, killed: 0 };
+  }
+  const rows = parseDarwinPsOrphanRows(stdout);
+  const victims = selectDarwinOrphanRows(rows, process.pid, process.getuid?.());
+  if (victims.length === 0) {
+    // Keep ran: false when nothing matched so lock failure retains its single relaunch fallback
+    // if an unmatched zombie Chromium instance or stale lock holds SingletonLock.
+    return { ran: false, killed: 0 };
+  }
+  const signaled: DarwinPsRow[] = [];
+  for (const v of victims) {
+    const detail = `${v.pid}:${cutText(v.cmd, 80)}`;
+    try {
+      process.kill(v.pid, 'SIGTERM');
+      signaled.push(v);
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code !== 'ESRCH') {
+        log.warn('app.startup', 'orphan engine kill failed', { detail }, err);
+      }
+    }
+  }
+  if (signaled.length > 0) sleepSyncMs(200);
+  const survivors: DarwinPsRow[] = [];
+  for (const v of signaled) {
+    if (!isPidAlive(v.pid)) continue;
+    try {
+      process.kill(v.pid, 'SIGKILL');
+      survivors.push(v);
+    } catch {
+      /* exited between check and SIGKILL */
+    }
+  }
+  if (survivors.length > 0) sleepSyncMs(50);
+
+  let killed = 0;
+  for (const v of signaled) {
+    const detail = `${v.pid}:${cutText(v.cmd, 80)}`;
+    if (!isPidAlive(v.pid)) {
+      killed += 1;
+      log.info('app.startup', 'orphan engine killed', { detail });
+    } else {
+      log.warn('app.startup', 'orphan engine survived SIGKILL', { detail });
+    }
+  }
+  return { ran: killed > 0, killed };
+}
+
 /** 清孤儿引擎进程（详见文件头）。被杀进程信息（PID + 命令行摘要）记 app.startup 日志。 */
 export function sweepOrphanEngines(): OrphanSweepResult {
+  if (process.platform === 'darwin') return sweepDarwinOrphans();
   if (process.platform !== 'win32') return { ran: false, killed: 0 };
   const res = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', PS_SCRIPT], {
     windowsHide: true,

@@ -18,7 +18,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { parseSweepOutcome, PS_SCRIPT } from './orphanSweep';
+import { parseDarwinPsOrphanRows, parseSweepOutcome, PS_SCRIPT, selectDarwinOrphanRows } from './orphanSweep';
 
 describe('PS_SCRIPT — 关键写法必须被锚住（删掉就静默回归）', () => {
   /**
@@ -107,5 +107,23 @@ describe('parseSweepOutcome — 正常形态', () => {
 
   it('CRLF 与首尾空白不影响解析', () => {
     expect(parseSweepOutcome({ stdout: '  3  \r\n', status: 0 })).toEqual({ ran: true, killed: 3 });
+  });
+});
+
+describe('darwin orphan ps 解析与挑选', () => {
+  it('按 parent 是否存活过滤，不误伤活实例或交互式 CLI，且覆盖 Brave/Chromium 与迁移目录', () => {
+    const sample = [
+      '  100   1 501 /Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
+      '  201 100 501 /usr/local/bin/node /app/codex/app-server',
+      '  202   1 501 /usr/local/bin/node /Users/u/.npm/kimi-code/main.mjs --acp',
+      '  203 999 501 /Applications/Brave Browser.app/Contents/MacOS/Brave Browser --remote-debugging-port=9222 --user-data-dir=/Volumes/Work/cs-data/browser-profile',
+      '  204   1 501 /Applications/Chromium.app/Contents/MacOS/Chromium --remote-debugging-port=9223 --user-data-dir=/Users/u/Library/Application Support/CyberSlots/browser-profile',
+      '  205   1 501 /usr/local/bin/node /Users/u/.npm/kimi-code/main.mjs',
+      '  206   1 502 /usr/local/bin/node /app/codex/app-server',
+    ].join('\n');
+
+    const rows = parseDarwinPsOrphanRows(sample);
+    const victims = selectDarwinOrphanRows(rows, 100, 501);
+    expect(victims.map((v) => v.pid)).toEqual([202, 203, 204]);
   });
 });

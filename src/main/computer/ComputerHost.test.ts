@@ -22,7 +22,7 @@ vi.mock('../log/logger', () => ({
 }));
 
 import { log } from '../log/logger';
-import { ComputerHost, defaultRequestTimeoutMs, planLinuxSidecar } from './ComputerHost';
+import { ComputerHost, defaultRequestTimeoutMs, planDarwinSidecar, planLinuxSidecar } from './ComputerHost';
 
 const X11 = { XDG_SESSION_TYPE: 'x11', DISPLAY: ':0' } as const;
 const DEPS_OK = { python3: true, xdotool: true } as const;
@@ -77,6 +77,25 @@ describe('defaultRequestTimeoutMs', () => {
 
   it('缺省 platform 取当前进程平台', () => {
     expect(defaultRequestTimeoutMs('click')).toBe(defaultRequestTimeoutMs('click', process.platform));
+  });
+
+  it('macOS 档放宽：动作 10s / get_tree 15s', () => {
+    expect(defaultRequestTimeoutMs('click', 'darwin')).toBe(10_000);
+    expect(defaultRequestTimeoutMs('get_tree', 'darwin')).toBe(15_000);
+    expect(defaultRequestTimeoutMs('launch', 'darwin')).toBe(15_000);
+  });
+});
+
+describe('planDarwinSidecar', () => {
+  it('osascript 与 DesktopSidecar.js 齐备 → 返回 osascript -l JavaScript 计划', () => {
+    const plan = planDarwinSidecar(REAL_DIR, { fileExists: () => true });
+    expect(plan.command).toBe('/usr/bin/osascript');
+    expect(plan.args).toEqual(['-l', 'JavaScript', join(REAL_DIR, 'DesktopSidecar.js')]);
+  });
+
+  it('缺少 osascript 或脚本缺失时抛可读错误', () => {
+    expect(() => planDarwinSidecar(REAL_DIR, { fileExists: (p) => !p.includes('osascript') })).toThrow(/osascript/);
+    expect(() => planDarwinSidecar(REAL_DIR, { fileExists: (p) => !p.includes('DesktopSidecar.js') })).toThrow(/DesktopSidecar\.js/);
   });
 });
 

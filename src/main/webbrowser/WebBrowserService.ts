@@ -29,7 +29,7 @@ import type { ResolvedMode } from '../../shared/types';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { L } from '../i18n';
-import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesNativeWindowControls } from '../windowTheme';
+import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesWcoOverlay } from '../windowTheme';
 import { normalizeAddressBarInput, normalizeNavUrl } from './urlClassify';
 import {
   FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlockedFileNavigation,
@@ -43,6 +43,17 @@ import { cssPxToDip } from '../windowPlacement';
 // 本地日志允许保留非敏感 query 以免导航可观测性退化，故不用 stripUrlSensitive。
 import { redactUrlForTool } from '../util/urlRedact';
 import { freezeEvidenceOnCrash } from './recordEvidence';
+
+const popupCssZoom = new WeakMap<BrowserWindow, number>();
+
+function syncPopupChromeVars(popup: BrowserWindow, zoom: number): void {
+  if (popup.isDestroyed()) return;
+  if (popupCssZoom.get(popup) === zoom) return;
+  popupCssZoom.set(popup, zoom);
+  void popup.webContents
+    .executeJavaScript(`document.documentElement.style.setProperty('--cs-zoom', '${zoom}')`)
+    .catch(() => undefined);
+}
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
 import { addBookmark, listBookmarks as bookmarkList, removeBookmark } from './bookmarks';
 import { importChromeData, listChromeHistory, listChromeProfiles } from './chromeImport';
@@ -1115,6 +1126,7 @@ export class WebBrowserService {
   private popupChromeDip(popup: BrowserWindow): number {
     let zoom = 1;
     try { zoom = popup.webContents.getZoomFactor() || 1; } catch { /* 窗口销毁竞态：按 1 算 */ }
+    if (process.platform === 'darwin') syncPopupChromeVars(popup, zoom);
     return Math.round(POPUP_CHROME_TOTAL_H * zoom);
   }
 
@@ -1194,10 +1206,12 @@ export class WebBrowserService {
       // 与主窗一致：隐藏系统标题栏，右上角原生窗口控制按钮区背景全透明交给页面
       // （顶部 36px 自绘页签条已按 env(titlebar-area-x/width) 双侧让位并自绘同色底）。
       // Linux 不用 WCO（三键由渲染层自绘，见 usesNativeWindowControls，契约 144）。
+      // macOS 走原生红绿灯，也不用 WCO titleBarOverlay（usesWcoOverlay 仅 win32 返回 true）。
       titleBarStyle: 'hidden',
-      ...(usesNativeWindowControls()
+      ...(usesWcoOverlay()
         ? { titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: POPUP_TABSTRIP_H } }
         : {}),
+      ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 14, y: 11 } } : {}),
       title: this.popupTitle(g, tab),
       show: false,
       webPreferences: {
@@ -1271,6 +1285,23 @@ export class WebBrowserService {
       if (!popup.isMaximized()) popup.maximize();
     };
     popup.webContents.once('did-finish-load', attachAndShow);
+    if (process.platform === 'darwin') {
+      const syncPopupFullscreen = (fullscreen: boolean): void => {
+        if (popup.isDestroyed()) return;
+        void popup.webContents
+          .executeJavaScript(`document.documentElement.classList.toggle('is-fullscreen', ${fullscreen ? 'true' : 'false'})`)
+          .catch(() => undefined);
+      };
+      popup.webContents.on('did-finish-load', () => {
+        popupCssZoom.delete(popup);
+        let z = 1;
+        try { z = popup.webContents.getZoomFactor() || 1; } catch { /* ignore */ }
+        syncPopupChromeVars(popup, z);
+        syncPopupFullscreen(popup.isFullScreen());
+      });
+      popup.on('enter-full-screen', () => syncPopupFullscreen(true));
+      popup.on('leave-full-screen', () => syncPopupFullscreen(false));
+    }
     setTimeout(attachAndShow, 800);
     popup.on('resize', () => { scheduleFit(); this.savePopupBounds(popup); });
     popup.on('maximize', scheduleFit);

@@ -90,11 +90,11 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     name: 'tree',
     tier: 'read',
     description:
-      'Enumerate visible window UIA elements: id|windowTitle|controlType|name|x,y,w,h|metadata (desktop px). Prefer tree+id for standard apps; Electron apps expose no tree internals (use screenshot+coords).',
+      'Enumerate visible accessibility elements (UIA/AT-SPI/AX): id|windowTitle|controlType|name|x,y,w,h|metadata (desktop px). Prefer tree+id; Electron exposes no tree (use screenshot+coords).',
     inputSchema: {
       type: 'object',
       properties: {
-        includeShell: { type: 'boolean', description: 'Include taskbar/start-menu (XAML) elements.' },
+        includeShell: { type: 'boolean', description: 'Include taskbar/Dock shell elements.' },
       },
     },
   },
@@ -120,27 +120,26 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
   {
     name: 'click',
     tier: 'write',
-    description:
-      'Left-click element by id (preferred, UIA Invoke) or coords after activate. Returns [verify] pixel-diff verdict.',
+    description: 'Left-click element by id (preferred, Invoke/AXPress) or coords after activate. Returns [verify] pixel-diff.',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
     name: 'double_click',
     tier: 'write',
-    description: 'Double-click element by id or coords after activate. Returns [verify] pixel-diff verdict.',
+    description: 'Double-click element by id or coords after activate. Returns [verify] pixel-diff.',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
     name: 'right_click',
     tier: 'write',
-    description: 'Right-click element by id or coords after activate. Returns [verify] pixel-diff verdict.',
+    description: 'Right-click element by id or coords after activate. Returns [verify] pixel-diff.',
     inputSchema: { type: 'object', properties: TARGET_PROPS },
   },
   {
     name: 'type',
     tier: 'write',
     description:
-      'Type text into element by id (preferred), at coords, or current focus after activate. Returns [verify] pixel-diff verdict.',
+      'Type text into element by id (preferred), at coords, or current focus after activate. Returns [verify] pixel-diff.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -169,11 +168,11 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     name: 'hotkey',
     tier: 'write',
     description:
-      "Send key combo (e.g. 'win+r', 'ctrl+shift+esc'; modifiers ctrl/^, alt/%, shift/+, win/#; legacy SendKeys like '^c', '%{F4}' also supported).",
+      "Send key combo ('ctrl+c', 'cmd+space', 'win+r'; ctrl/^, alt/%, shift/+, cmd/win/#; Win SendKeys '^c', '%{F4}').",
     inputSchema: {
       type: 'object',
       properties: {
-        keys: { type: 'string', description: "Key sequence (e.g. 'ctrl+s', '^s')." },
+        keys: { type: 'string', description: "Key combo ('ctrl+s', 'cmd+a', '^s')." },
       },
       required: ['keys'],
     },
@@ -204,12 +203,12 @@ export const COMPUTER_TOOLS: ComputerToolDef[] = [
     name: 'launch',
     tier: 'write',
     description:
-      'Launch app by path or name (prefer over Start menu). Pass cdp:true on Electron apps to attach browser tools.',
+      'Launch app by path or name (prefer over Start menu / Spotlight). Pass cdp:true on Electron apps to attach browser tools.',
     inputSchema: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'Executable full path.' },
-        name: { type: 'string', description: 'App name (e.g. "notepad").' },
+        path: { type: 'string', description: 'Executable or .app bundle path.' },
+        name: { type: 'string', description: 'App name (e.g. "notepad", "Safari").' },
         args: { type: 'array', items: { type: 'string' }, description: 'CLI arguments.' },
         cdp: { type: 'boolean', description: 'Electron only: launch with CDP debug port.' },
       },
@@ -273,7 +272,7 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
         ...t,
         description:
           t.description +
-          ' Background mode: pass handle to capture that window via PrintWindow (not minimized) and use handle + image pixel coords.',
+          ' Background: pass handle to capture that window (not minimized) and use handle + image coords.',
         inputSchema: {
           ...t.inputSchema,
           properties: { ...schemaProps(t.inputSchema), ...HANDLE_PROP },
@@ -285,14 +284,14 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
       return {
         ...t,
         description:
-          'Background mode: prefer element id (UIA). Coords require handle + screenshot(handle) image pixels. Electron/Chromium often ignore posted input (use launch cdp:true or foreground).',
+          'Background: prefer element id (UIA/AX). Coords need handle + screenshot(handle) pixels; Electron may ignore posted input.',
         inputSchema: { type: 'object', properties: { ...TARGET_PROPS, ...HANDLE_PROP } },
       };
     case 'type':
       return {
         ...t,
         description:
-          'Background mode: prefer element id (UIA). Coords require handle + screenshot(handle) pixels; posted chars append only. Electron/Chromium often ignore posted input.',
+          'Background: prefer element id (UIA/AX). Coords need handle + screenshot(handle) pixels; appends only; Electron may ignore.',
         inputSchema: {
           ...t.inputSchema,
           properties: {
@@ -306,8 +305,7 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
     case 'scroll':
       return {
         ...t,
-        description:
-          'Scroll mouse wheel (delta in multiples of 120; +up). Background mode: handle + screenshot(handle) coords required.',
+        description: 'Scroll wheel (120/notch; +up). Background: handle + screenshot(handle) coords required.',
         inputSchema: {
           ...t.inputSchema,
           properties: { ...schemaProps(t.inputSchema), ...HANDLE_PROP },
@@ -317,22 +315,24 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
       return {
         ...t,
         description:
-          "Send key combo to window handle or element id (friendly syntax like 'ctrl+s'/'win+r' or {WIN}; legacy ^s rejected).",
+          "Send key combo to handle or id ('ctrl+s', 'win+r', {WIN}; legacy ^s rejected).",
         inputSchema: {
           ...t.inputSchema,
           properties: {
             ...schemaProps(t.inputSchema),
-            keys: { type: 'string', description: "Friendly combo (e.g. 'ctrl+s', 'win+r') or {WIN}." },
+            keys: { type: 'string', description: "Friendly combo ('ctrl+s', 'win+r') or {WIN}." },
             ...HANDLE_PROP,
             id: { type: 'number', description: 'Element id from tree (targets its window).' },
           },
         },
       };
+    case 'launch':
+      return t;
     case 'activate':
       return {
         ...t,
         description:
-          'Foreground: focus window. Background: restore minimized window via SW_SHOWNOACTIVATE — never steals focus.',
+          'Foreground: focus window. Background: restore minimized without focus (Win SW_SHOWNOACTIVATE / macOS AXMinimized) — never steals focus.',
       };
     default:
       return t;

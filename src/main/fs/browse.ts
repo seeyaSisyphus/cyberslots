@@ -44,10 +44,49 @@ function byName(a: RemoteFsEntry, b: RemoteFsEntry): number {
   return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
 }
 
-/** 根层列表：Windows 枚举盘符（stat 探测 A:\–Z:\，不可达盘自然淘汰）；posix 只有 /。 */
+const VOLUME_PROBE_TIMEOUT_MS = 400;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.catch(() => fallback),
+    new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+      timer.unref?.();
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+/** 根层列表：Windows 枚举盘符（stat 探测 A:\–Z:\，不可达盘自然淘汰）；macOS 附加 /Volumes 挂载卷；其它 POSIX 只有 /。 */
 export async function listRoots(): Promise<FsListing> {
   if (process.platform !== 'win32') {
-    return { path: '', dirs: [{ name: '/', path: path.sep }] };
+    const dirs: Array<RemoteFsEntry & { mtime?: number }> = [{ name: '/', path: path.sep }];
+    if (process.platform === 'darwin') {
+      const rootReal = await withTimeout(fsp.realpath(path.sep), VOLUME_PROBE_TIMEOUT_MS, path.sep);
+      const entries = await withTimeout(
+        fsp.readdir('/Volumes', { withFileTypes: true }),
+        VOLUME_PROBE_TIMEOUT_MS,
+        [],
+      );
+      const probed = await Promise.all(
+        entries
+          .filter((entry) => !entry.name.startsWith('.'))
+          .map(async (entry): Promise<(RemoteFsEntry & { mtime?: number }) | undefined> => {
+            const full = path.posix.join('/Volumes', entry.name);
+            const st = await withTimeout(fsp.stat(full), VOLUME_PROBE_TIMEOUT_MS, null);
+            if (!st || !st.isDirectory()) return undefined;
+            const real = await withTimeout(fsp.realpath(full), VOLUME_PROBE_TIMEOUT_MS, full);
+            if (real === rootReal) return undefined;
+            return { name: entry.name, path: full, mtime: Math.round(st.mtimeMs) };
+          }),
+      );
+      const volDirs = probed.filter((v): v is RemoteFsEntry & { mtime?: number } => v !== undefined);
+      volDirs.sort(byName);
+      dirs.push(...volDirs);
+    }
+    return { path: '', dirs };
   }
 
   const probes = await Promise.all(

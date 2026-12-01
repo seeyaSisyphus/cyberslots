@@ -50,6 +50,17 @@ function homeCandidates(opts: CliResolveOptions): string[] {
   const ops = platform === 'win32' ? win32 : posix;
   const home = (platform === 'win32' ? pickEnv(env, 'USERPROFILE') || pickEnv(env, 'HOME') : env.HOME) || homedir();
   const out = binaryNames(platform).map((name) => ops.join(home, '.local', 'bin', name));
+  if (platform === 'darwin') {
+    out.push(
+      '/opt/homebrew/bin/agy',
+      '/usr/local/bin/agy',
+      ops.join(home, '.antigravity', 'bin', 'agy'),
+      ops.join(home, 'Applications', 'Antigravity.app', 'Contents', 'Resources', 'app', 'bin', 'agy'),
+      '/Applications/Antigravity.app/Contents/Resources/app/bin/agy',
+      ops.join(home, 'Applications', 'Antigravity IDE.app', 'Contents', 'Resources', 'app', 'bin', 'agy'),
+      '/Applications/Antigravity IDE.app/Contents/Resources/app/bin/agy',
+    );
+  }
   if (platform === 'win32') {
     out.push(ops.join(pickEnv(env, 'APPDATA') ?? ops.join(home, 'AppData', 'Roaming'), 'npm', 'agy.cmd'));
   }

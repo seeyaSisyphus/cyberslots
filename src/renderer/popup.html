@@ -99,6 +99,15 @@
       overflow: hidden;
     }
 
+    html[data-platform="darwin"] #tabs {
+      padding-left: calc(76px / var(--cs-zoom, 1));
+      padding-right: 10px;
+    }
+    html[data-platform="darwin"].is-fullscreen #tabs,
+    html[data-platform="darwin"]:fullscreen #tabs {
+      padding-left: 8px;
+    }
+
     /* ---------- 窗口控制三键（Linux 自绘红绿灯，契约 144） ----------
        Linux 无 WCO（Electron 三键为固定单色形态，无法呈现主题红绿灯），由 main.ts
        在页签条最左自绘；win32/darwin 由原生 WCO 承担，不渲染本块。失焦转灰、

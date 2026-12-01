@@ -22,7 +22,7 @@
  */
 
 import { createHash, type Hash } from 'node:crypto';
-import { chmodSync, copyFileSync, createReadStream, createWriteStream, existsSync, linkSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, constants as fsConstants, copyFileSync, createReadStream, createWriteStream, existsSync, linkSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import { once } from 'node:events';
 import { basename, dirname, join } from 'node:path';
 
@@ -674,6 +674,23 @@ export async function moveFileWithRetry(from: string, to: string, attempts = 12)
     } catch (err) {
       lastErr = err;
       const code = (err as NodeJS.ErrnoException).code ?? '';
+      if (code === 'EXDEV') {
+        const staged = join(dirname(to), `.${basename(to)}.exdev-${process.pid}-${Date.now()}.tmp`);
+        try {
+          try {
+            copyFileSync(from, staged, fsConstants.COPYFILE_FICLONE);
+          } catch {
+            copyFileSync(from, staged);
+          }
+          renameSync(staged, to);
+          removeQuietly(from);
+          return;
+        } catch (exdevErr) {
+          removeQuietly(staged);
+          lastErr = exdevErr;
+          break;
+        }
+      }
       // 只重试「句柄被短暂占用」；ENOENT/EXDEV 之类重试也不会变好。
       if (!retryable.test(code) || i === attempts - 1) break;
       // Windows 上杀毒/索引器会短暂持有刚写盘的 exe：退避重试（最长约 16s，
@@ -682,6 +699,32 @@ export async function moveFileWithRetry(from: string, to: string, attempts = 12)
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
+
+function createBackupCloneOrLink(targetPath: string, backupPath: string): void {
+  if (process.platform === 'darwin') {
+    try {
+      // COPYFILE_FICLONE_FORCE performs O(1) zero-copy clone on APFS and immediately throws
+      // ENOTSUP on non-APFS volumes so we fall back to O(1) hard link instead of blocking on a full copy.
+      copyFileSync(targetPath, backupPath, fsConstants.COPYFILE_FICLONE_FORCE);
+      return;
+    } catch {
+      /* fall back to hard link / plain copy */
+    }
+  }
+  try {
+    linkSync(targetPath, backupPath);
+  } catch (linkErr) {
+    try {
+      copyFileSync(targetPath, backupPath);
+    } catch (copyErr) {
+      throw new Error(
+        `failed to back up the current binary (${backupPath}): ${
+          copyErr instanceof Error ? copyErr.message : String(copyErr)
+        } (hard link failed: ${linkErr instanceof Error ? linkErr.message : String(linkErr)})`,
+      );
+    }
+  }
 }
 
 /**
@@ -696,22 +739,7 @@ export async function installDownloadedBinary(opts: InstallBinaryOptions): Promi
   // **绝不覆盖**既有备份 —— 那是用户/上一次升级的回滚依据。
   const backupPath = existsSync(opts.backupPath) ? `${opts.backupPath}.${Date.now()}` : opts.backupPath;
   if (hadTarget) {
-    // 备份用硬链接（同卷、瞬时、不额外占 214MB），失败再退回复制。
-    // **不能先 rename 走旧文件**：rename(target→backup) 与 rename(part→target) 之间
-    // 崩溃/断电会留下「没有 omp.exe」的状态，更新器也救不回来。
-    try {
-      linkSync(targetPath, backupPath);
-    } catch (linkErr) {
-      try {
-        copyFileSync(targetPath, backupPath);
-      } catch (copyErr) {
-        throw new Error(
-          `failed to back up the current binary (${backupPath}): ${
-            copyErr instanceof Error ? copyErr.message : String(copyErr)
-          } (hard link failed: ${linkErr instanceof Error ? linkErr.message : String(linkErr)})`,
-        );
-      }
-    }
+    createBackupCloneOrLink(targetPath, backupPath);
   }
   // 关键状态：rename 是否真的把新文件换到了 target 上。
   // 没有它就无法区分「替换失败（part 仍是新文件）」与「替换成功但自检失败」，

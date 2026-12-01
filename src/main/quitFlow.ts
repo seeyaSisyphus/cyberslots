@@ -9,12 +9,13 @@ export interface MainWindowCloseFacts {
   closeBehavior: 'tray' | 'quit';
 }
 
-export type MainWindowCloseAction = 'allow' | 'hide-to-tray' | 'request-quit';
+export type MainWindowCloseAction = 'allow' | 'hide-to-tray' | 'hide-window' | 'request-quit';
 
-/** 直接退出先经过确认，不能先销毁窗口文档再靠重建恢复现场。 */
+/** 直接退出先经过确认，不能先销毁窗口文档再靠重建恢复现场；macOS 点红灯关窗仅隐藏窗口保留 Dock 实例。 */
 export function mainWindowCloseAction(facts: MainWindowCloseFacts): MainWindowCloseAction {
   if (facts.quitting || facts.osSessionEnding) return 'allow';
   if (facts.platform === 'win32' && facts.closeBehavior === 'tray') return 'hide-to-tray';
+  if (facts.platform === 'darwin') return 'hide-window';
   return 'request-quit';
 }
 

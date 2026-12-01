@@ -66,8 +66,13 @@ export function usesNativeWindowControls(platform: NodeJS.Platform = process.pla
   return platform === 'win32' || platform === 'darwin';
 }
 
+/** 是否启用 Electron WCO titleBarOverlay API（仅 win32；macOS 走系统原生红绿灯，不用 WCO 叠加层）。 */
+export function usesWcoOverlay(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === 'win32';
+}
+
 /** 挂自绘三键所需的状态推送（仅 Linux）：聚焦 / 最大化变化 → 该窗口渲染层。
- *  win32/darwin 由原生 WCO 承担，不挂（既有行为零变化）。初值由渲染层经
+ *  win32/darwin 由原生三键承担，不挂（既有行为零变化）。初值由渲染层经
  *  `IPC.windowChromeState` 主动查询，这里只负责变化推送。 */
 export function attachWindowChromeState(win: BrowserWindow, platform: NodeJS.Platform = process.platform): void {
   if (usesNativeWindowControls(platform)) return;
@@ -82,11 +87,16 @@ export function attachWindowChromeState(win: BrowserWindow, platform: NodeJS.Pla
   win.on('unmaximize', push);
 }
 
-export function applyWindowTheme(win: BrowserWindow, appearance: WindowAppearance, overlayHeight = TITLEBAR_HEIGHT): void {
+export function applyWindowTheme(
+  win: BrowserWindow,
+  appearance: WindowAppearance,
+  overlayHeight = TITLEBAR_HEIGHT,
+  platform: NodeJS.Platform = process.platform,
+): void {
   const colors = chromeFor(appearance);
   win.setBackgroundColor(colors.bg);
-  // Linux：无 WCO 叠加层（三键由渲染层自绘），不调用 setTitleBarOverlay。
-  if (!usesNativeWindowControls()) return;
+  // 只有 Windows 使用 titleBarOverlay（macOS 为原生红绿灯，Linux 为渲染层自绘）。
+  if (!usesWcoOverlay(platform)) return;
   try {
     win.setTitleBarOverlay({ color: WCO_OVERLAY_COLOR, symbolColor: colors.symbol, height: overlayHeight });
   } catch {

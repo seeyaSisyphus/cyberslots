@@ -17,6 +17,9 @@ import { describe, expect, it, vi } from 'vitest';
 
 const screenMockState = vi.hoisted(() => ({
   enabled: false,
+  axTrusted: true,
+  axTrustCalls: [] as boolean[],
+  screenPermission: 'granted',
   getSources: vi.fn(async () => [] as Array<{ display_id: string; thumbnail: { isEmpty: () => boolean; toJPEG: (q: number) => Buffer; getSize: () => { width: number; height: number } } }>),
   createFromBuffer: vi.fn((): { isEmpty: () => boolean; toJPEG: () => Buffer; getSize: () => { width: number; height: number } } => ({
     isEmpty: () => true,
@@ -34,6 +37,13 @@ vi.mock('electron', () => ({
       if (!screenMockState.enabled) throw new Error('screen mock disabled');
       return { id: 1, size: { width: 1920, height: 1080 }, bounds: { x: 0, y: 0, width: 1920, height: 1080 } };
     },
+  },
+  systemPreferences: {
+    isTrustedAccessibilityClient: (prompt: boolean) => {
+      screenMockState.axTrustCalls.push(prompt);
+      return screenMockState.axTrusted;
+    },
+    getMediaAccessStatus: () => screenMockState.screenPermission,
   },
 }));
 
@@ -1384,5 +1394,73 @@ describe('生命周期并发与启停竞态（ensure / stop / onHostGone）', ()
     expect(warn).not.toHaveBeenCalled();
     expect(svc.getState().status).toBe('off');
     expect(svc.getState().error).toBeUndefined();
+  });
+});
+
+describe('darwin TCC 权限预检与降级', () => {
+  it('Accessibility 未授权时仅阻断 AX/键鼠操作且仅首次弹窗提示，screenshot/list_windows 与 ensure 不被误伤', async () => {
+    const origPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    screenMockState.axTrusted = false;
+    screenMockState.axTrustCalls = [];
+    screenMockState.screenPermission = 'granted';
+    screenMockState.enabled = true;
+    const { svc } = harness({ computerUseMode: 'foreground' });
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+    try {
+      await expect(svc.ensure()).resolves.toMatchObject({ status: 'running' });
+
+      const lw = await svc.execute('s1', 'list_windows', {});
+      expect(lw.isError).toBeUndefined();
+      expect(screenMockState.axTrustCalls).toEqual([]);
+
+      const treeRes = await svc.execute('s1', 'tree', {});
+      expect(treeRes.isError).toBe(true);
+      expect((treeRes.content[0] as { text: string }).text).toContain('Accessibility');
+
+      const clickRes = await svc.execute('s1', 'click', { x: 10, y: 20 });
+      expect(clickRes.isError).toBe(true);
+      expect((clickRes.content[0] as { text: string }).text).toContain('Accessibility');
+      expect(screenMockState.axTrustCalls).toEqual([true, false]);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+      screenMockState.axTrusted = true;
+      screenMockState.axTrustCalls = [];
+      screenMockState.enabled = false;
+      await svc.stop();
+    }
+  });
+
+  it('Screen Recording 未授权时直接在截图预检报错，不回退返回仅有壁纸的侧车帧', async () => {
+    const origPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    screenMockState.axTrusted = true;
+    screenMockState.screenPermission = 'denied';
+    screenMockState.enabled = true;
+    screenMockState.getSources.mockClear();
+
+    const { svc } = harness({ computerUseMode: 'background' });
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+    const proto = ComputerService.prototype as unknown as { run: (s: unknown, a: unknown, i: unknown) => Promise<unknown> };
+    (svc as unknown as { run: unknown }).run = proto.run.bind(svc);
+    const hostCall = vi.fn(async () => ({ image: 'fakeWallpaper', blank: false }));
+    (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    try {
+      const primaryShot = await svc.execute('s1', 'screenshot', {});
+      expect(primaryShot.isError).toBe(true);
+      expect((primaryShot.content[0] as { text: string }).text).toContain('屏幕录制权限');
+      expect(screenMockState.getSources).not.toHaveBeenCalled();
+      expect(hostCall).not.toHaveBeenCalled();
+
+      const winShot = await svc.execute('s1', 'screenshot', { handle: 5 });
+      expect(winShot.isError).toBe(true);
+      expect((winShot.content[0] as { text: string }).text).toContain('屏幕录制权限');
+      expect(hostCall).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+      screenMockState.screenPermission = 'granted';
+      screenMockState.enabled = false;
+      await svc.stop();
+    }
   });
 });

@@ -4,9 +4,9 @@
  * 只走真实公开入口 `setDataDir`：打包态下它会尝试同步兜底指引，临时目录被
  * 拒绝时兜底文件不落盘。不能为了测试导出 private isTempDir。
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -87,5 +87,19 @@ describe('dataDir 临时目录判定', () => {
     expect(upper).not.toBe(tmpdir());
     setDataDir(upper);
     expect(fallbackDataDir()).toBe(upper);
+  });
+
+  it('darwin 打包态把 data-path.json 写进 appData/CyberSlots，绝不写入 .app 内 execDir', () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    process.execPath = join(state.execDir, 'CyberSlots.app', 'Contents', 'MacOS', 'CyberSlots');
+    try {
+      const target = join(state.base, 'custom-mac-data');
+      setDataDir(target);
+      expect(fallbackDataDir()).toBe(target);
+      expect(existsSync(join(dirname(process.execPath), 'data-path.json'))).toBe(false);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
   });
 });

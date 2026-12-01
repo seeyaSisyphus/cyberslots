@@ -71,9 +71,11 @@
     "phase0": "node scripts/phase0-verify.mjs",
     "pack:dir": "node scripts/dist.mjs --dir",
     "pack:dir:linux": "node scripts/dist.mjs --linux --dir",
+    "pack:dir:mac": "node scripts/dist.mjs --mac --dir",
     "pack:dir:desktop": "node scripts/dist.mjs --dir --profile=desktop-only",
     "dist": "node scripts/dist.mjs",
     "dist:win": "node scripts/dist.mjs",
+    "dist:mac": "node scripts/dist.mjs --mac",
     "dist:installer": "node scripts/dist.mjs --installer",
     "dist:portable": "node scripts/dist.mjs --portable",
     "engine:fixture:privacy": "node scripts/engine-fixture-privacy-guard.mjs"

@@ -700,8 +700,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       if (target?.closest?.('.cm-editor') || target?.closest?.('input, textarea, [contenteditable="true"]') || target?.closest?.('.xterm')) return;
       if (e.defaultPrevented) return;
 
+      const isMac = window.cyberslots?.platform === 'darwin';
+      const primaryMod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
       const key = e.key.toLowerCase();
-      if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && key === 'f') {
+      if (primaryMod && !e.shiftKey && !e.altKey && key === 'f') {
         if (mode !== 'edit' && (text === null || binary || imageUrl)) return;
         e.preventDefault();
         if (mode === 'edit') {
@@ -721,7 +723,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       }
       // Ctrl+A：全选【文件内容】，不再让浏览器默认把整个页面（侧栏/文件树/头部）都选上。
       // 覆盖层（设置/定时任务等）打开时不抢键，让覆盖层保持原生全选。
-      if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && key === 'a') {
+      if (primaryMod && !e.shiftKey && !e.altKey && key === 'a') {
         if (text === null || binary || imageUrl || anyOverlayOpen()) return;
         e.preventDefault();
         selectAllContent();

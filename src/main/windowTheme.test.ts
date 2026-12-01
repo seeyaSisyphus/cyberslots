@@ -14,7 +14,7 @@ import type { BrowserWindow } from 'electron';
 import { describe, expect, it, vi } from 'vitest';
 
 import { IPC } from '@shared/ipc';
-import { attachWindowChromeState, usesNativeWindowControls } from './windowTheme';
+import { applyWindowTheme, attachWindowChromeState, usesNativeWindowControls, usesWcoOverlay } from './windowTheme';
 
 // windowTheme 顶层 import { app, nativeTheme } from 'electron'；本用例只用纯函数，
 // 给最小替身满足模块加载（不在模块级调用它们）。
@@ -45,9 +45,12 @@ function fakeWindow(opts: { focused: boolean; maximized: boolean }): FakeWin {
 }
 
 describe('窗口控制平台分流（契约 144）', () => {
-  it('win32/darwin 走原生 WCO（Linux 专属的自绘路径不介入）', () => {
+  it('win32/darwin 走原生控件；仅 win32 启用 WCO overlay', () => {
     expect(usesNativeWindowControls('win32')).toBe(true);
     expect(usesNativeWindowControls('darwin')).toBe(true);
+    expect(usesWcoOverlay('win32')).toBe(true);
+    expect(usesWcoOverlay('darwin')).toBe(false);
+    expect(usesWcoOverlay('linux')).toBe(false);
   });
 
   it('linux 不走原生 WCO —— 三键由渲染层自绘', () => {
@@ -73,5 +76,21 @@ describe('窗口控制平台分流（契约 144）', () => {
     attachWindowChromeState(f.win, 'win32');
     expect(Object.keys(f.handlers)).toEqual([]);
     expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it('applyWindowTheme：仅 win32 调 setTitleBarOverlay，darwin 与 linux 只设背景色', () => {
+    const makeWin = () => ({
+      setBackgroundColor: vi.fn(),
+      setTitleBarOverlay: vi.fn(),
+    });
+    const darwinWin = makeWin();
+    applyWindowTheme(darwinWin as unknown as BrowserWindow, { mode: 'dark' }, 40, 'darwin');
+    expect(darwinWin.setBackgroundColor).toHaveBeenCalledTimes(1);
+    expect(darwinWin.setTitleBarOverlay).not.toHaveBeenCalled();
+
+    const win32Win = makeWin();
+    applyWindowTheme(win32Win as unknown as BrowserWindow, { mode: 'dark' }, 36, 'win32');
+    expect(win32Win.setBackgroundColor).toHaveBeenCalledTimes(1);
+    expect(win32Win.setTitleBarOverlay).toHaveBeenCalledWith(expect.objectContaining({ height: 36 }));
   });
 });

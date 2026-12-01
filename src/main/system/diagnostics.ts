@@ -12,8 +12,8 @@
  * 用 `spawnSync` 会把主进程事件循环冻住 2~3 秒（IPC 全停、UI 卡死），既伤体验又
  * 污染正在测量的现场。
  *
- * 平台：仅 Windows（`Get-CimInstance Win32_Process` 提供父子关系；其余平台
- * 静默不产报告，不做半吊子替代）。
+ * 平台：Windows（`Get-CimInstance Win32_Process`）与 macOS（`ps -axo`）提供父子关系；
+ * 其余平台静默不产报告，不做半吊子替代。
  */
 
 import { execFile } from 'node:child_process';
@@ -21,6 +21,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
+import { cutText } from '@shared/text';
 import { log } from '../log/logger';
 import { logDir } from '../log/logger';
 import {
@@ -62,8 +63,79 @@ Get-CimInstance Win32_Process |
   ConvertTo-Json -Depth 2 -Compress
 `;
 
+/** Convert BSD/macOS `ps -o time=` (`[D-]HH:MM:SS[.cc]` or `MM:SS.cc`) to 100ns ticks matching Win32_Process CPU units. */
+export function parseDarwinPsTimeTo100ns(token: string): number | undefined {
+  let raw = token.trim();
+  if (!raw) return undefined;
+  let days = 0;
+  const dash = raw.indexOf('-');
+  if (dash > 0) {
+    days = Number(raw.slice(0, dash));
+    if (!Number.isInteger(days) || days < 0) return undefined;
+    raw = raw.slice(dash + 1);
+  }
+  const parts = raw.split(':');
+  if (parts.length < 2 || parts.length > 3) return undefined;
+  let hours = 0;
+  let minutes = 0;
+  let seconds = 0;
+  if (parts.length === 3) {
+    hours = Number(parts[0]);
+    minutes = Number(parts[1]);
+    seconds = Number(parts[2]);
+  } else {
+    minutes = Number(parts[0]);
+    seconds = Number(parts[1]);
+  }
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes) || !Number.isFinite(seconds)) return undefined;
+  if (hours < 0 || minutes < 0 || seconds < 0) return undefined;
+  const totalSec = days * 86_400 + hours * 3600 + minutes * 60 + seconds;
+  return Math.round(totalSec * 10_000_000);
+}
+
+/** Parse `ps -axo pid=,ppid=,rss=,time=,comm=` output (zero CLI args) into RawProcRow[]. */
+export function parseDarwinPsRows(stdout: string): RawProcRow[] {
+  const out: RawProcRow[] = [];
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(rawLine);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const ppid = Number(match[2]);
+    const rssKb = Number(match[3]);
+    const cpuTime100ns = parseDarwinPsTimeTo100ns(match[4] ?? '');
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid) || !Number.isFinite(rssKb) || cpuTime100ns === undefined) {
+      continue;
+    }
+    const rawComm = (match[5] ?? '').trim();
+    const slash = rawComm.lastIndexOf('/');
+    const shortName = slash >= 0 ? rawComm.slice(slash + 1) : rawComm;
+    out.push({
+      pid,
+      ppid,
+      name: cutText(shortName || rawComm, 120),
+      workingSetBytes: rssKb * 1024,
+      cpuTime100ns,
+    });
+  }
+  return out;
+}
+
 /** 跑一次进程枚举；失败/超时一律返回 null（调用方静默降级）。 */
 async function snapshotProcesses(): Promise<RawProcRow[] | null> {
+  if (process.platform === 'darwin') {
+    try {
+      const { stdout } = await execFileAsync(
+        '/bin/ps',
+        ['-axo', 'pid=,ppid=,rss=,time=,comm='],
+        { encoding: 'utf8', timeout: ENUM_TIMEOUT_MS, maxBuffer: MAX_BUFFER },
+      );
+      const rows = parseDarwinPsRows(stdout);
+      return rows.length > 0 ? rows : null;
+    } catch (err) {
+      log.warn(SCOPE, 'darwin process snapshot failed', undefined, err);
+      return null;
+    }
+  }
   if (process.platform !== 'win32') return null;
   try {
     const { stdout } = await execFileAsync(
@@ -102,7 +174,7 @@ export async function captureDiagnosis(input: {
   memoryPercent: number;
   thresholdPercent: number;
 }): Promise<DiagnosisReport | null> {
-  if (process.platform !== 'win32') return null;
+  if (process.platform !== 'win32' && process.platform !== 'darwin') return null;
 
   const before = await snapshotProcesses();
   if (!before) return null;

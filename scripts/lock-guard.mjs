@@ -56,42 +56,44 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { isDirectExecution } from './module-main.mjs';
-import { DEFAULT_PACK_TARGET, PACK_TARGETS, appOutDirNameFor, packTargetFor, resolvePackTarget, unpackedEntryCandidates } from './pack-target.mjs';
+import {
+  DEFAULT_PACK_TARGET,
+  PACK_TARGETS,
+  appOutDirNameFor,
+  nativeUnpackedEntriesFor,
+  packTargetFor,
+  resolvePackTarget,
+  unpackedEntryCandidates,
+} from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const LOCK_PROBE_SUFFIX = '.cs-lockprobe';
 
-/**
- * rename 探测的**嵌套**代表文件（顶层文件由 probeTargets 动态枚举，不需要登记）。
- * 取「emptyDir 会删、且最可能被占用」的每一类各一个代表：asar 实体、asarUnpack 的原生
- * 依赖（主进程急切 import）、locales、extraResources（中继 / 侧车）。
- *
- * 按平台分表（`PACK_TARGETS` 单一真源）：Windows 与 Linux 的原生依赖包名（`conpty.node` /
- * `pty.node`）与侧车源码后缀（`.cs` / `.py`）都不同 —— 拿 Windows 清单去探 Linux 产物，探测面
- * 会**静默缩水**成「asar + locales 两条」，正是本文件要防的那类假绿。
- */
+/** 构造目标平台（+ 可选架构）的嵌套代表文件清单。 */
+function buildProbeNestedFiles(target, arch) {
+  const nativeEntries = nativeUnpackedEntriesFor(target, arch);
+  return [
+    `${target.resourcesRelative}/app.asar`,
+    // 每个 asarUnpack 实体按**全部落位候选**登记（hoisted / 嵌在 node-pty 下）：
+    // 安装把平台二进制放在哪边不可预知，只存声明位会让探测面在另一种落位下静默缩水。
+    ...nativeEntries.flatMap((entry) => unpackedEntryCandidates(entry)),
+    target.localeProbeFile,
+    `${target.resourcesRelative}/relay-server/relay.js`,
+    target.sidecarSourceFile,
+  ];
+}
+
 export const PROBE_NESTED_FILES_BY_PLATFORM = Object.fromEntries(
-  Object.values(PACK_TARGETS).map((target) => [
-    target.platform,
-    [
-      'resources/app.asar',
-      // 每个 asarUnpack 实体按**全部落位候选**登记（hoisted / 嵌在 node-pty 下）：
-      // 安装把平台二进制放在哪边不可预知，只存声明位会让探测面在另一种落位下静默缩水。
-      ...target.nativeUnpackedEntries.flatMap((entry) => unpackedEntryCandidates(entry)),
-      'locales/en-US.pak',
-      'resources/relay-server/relay.js',
-      target.sidecarSourceFile,
-    ],
-  ]),
+  Object.values(PACK_TARGETS).map((target) => [target.platform, buildProbeNestedFiles(target)]),
 );
 
 /**
  * 目标平台的嵌套代表文件清单（`packTargetFor` 严格判定：未知平台抛错）。
- * 曾经这里静默回落 Windows 表 —— 那等于「拿 Windows 探测面探未知平台产物」，探测面
- * 会缩水或全 miss，闸口照样报通过（假绿）；未知平台必须和 packTargetFor 一样 fail closed。
+ * 支持按 `arch` 展开 `darwin` arm64/x64 原生依赖（避免 `--x64` 构建时探错 arm64 条目而缩水）。
  */
-export function probeNestedFiles(platform = DEFAULT_PACK_TARGET.platform) {
-  return PROBE_NESTED_FILES_BY_PLATFORM[packTargetFor(platform).platform];
+export function probeNestedFiles(platform = DEFAULT_PACK_TARGET.platform, arch) {
+  const target = packTargetFor(platform);
+  return arch ? buildProbeNestedFiles(target, arch) : PROBE_NESTED_FILES_BY_PLATFORM[target.platform];
 }
 
 /** 路径比较口径：统一分隔符、去尾斜杠、小写（Windows 路径大小写不敏感）。 */
@@ -179,11 +181,14 @@ function extendsTargetOf(yml) {
  * 未知平台由 `packTargetFor` 抛错（不再回落 Windows 口径 —— 那会静默探错目录）。
  * `output` 沿配置的 `extends` 链解析（见 outputDirFromConfig），与 builder 实际落盘面同源。
  * @param {string} root
- * @param {{ platform?: string, configFile?: string, readFile?: (path: string, encoding: string) => string }} [options]
+ * @param {{ platform?: string, configFile?: string, arch?: string, readFile?: (path: string, encoding: string) => string }} [options]
  */
-export function appOutDirFrom(root, { platform = DEFAULT_PACK_TARGET.platform, configFile, readFile = readFileSync } = {}) {
+export function appOutDirFrom(
+  root,
+  { platform = DEFAULT_PACK_TARGET.platform, configFile, arch, readFile = readFileSync } = {},
+) {
   const config = configFile ?? packTargetFor(platform).configFile;
-  return resolve(root, outputDirFromConfig(root, { configFile: config, readFile }), appOutDirNameFor(platform));
+  return resolve(root, outputDirFromConfig(root, { configFile: config, readFile }), appOutDirNameFor(platform, arch));
 }
 
 /**
@@ -317,7 +322,25 @@ export function collectProcesses({
     note.push(`/proc 枚举不可用（${proc.error}），回落 ps 的 argv[0] 口径`);
   }
 
-  // 其他非 Windows（macOS 等）兜底：只做 best-effort（按 argv[0] 判）。
+  // macOS：无 /proc，改用 `ps -axo pid=,comm=` 拿完整可执行路径（不会在含空格的 `.app` 路径处截断）。
+  if (platform === 'darwin') {
+    const r = run('ps', ['-axo', 'pid=,comm='], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env });
+    if (r.error || r.status !== 0) {
+      return { processes: [], error: `ps 不可用（${r.error ? r.error.message : `exit=${r.status ?? 'null'}`}）`, note };
+    }
+    const processes = String(r.stdout ?? '')
+      .split('\n')
+      .map((line) => {
+        const m = /^\s*(\d+)\s+(.*\S)\s*$/u.exec(line);
+        if (!m) return null;
+        const fullPath = m[2].trim();
+        return fullPath ? { pid: Number(m[1]), name: basename(fullPath), path: fullPath } : null;
+      })
+      .filter(Boolean);
+    return { processes, error: canaryError(processes, execPath, note), note };
+  }
+
+  // 其他非 Windows 兜底：只做 best-effort（按 argv[0] 判）。
   const r = run('ps', ['-eo', 'pid=,args='], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, env });
   if (r.error || r.status !== 0) {
     return { processes: [], error: `ps 不可用（${r.error ? r.error.message : `exit=${r.status ?? 'null'}`}）`, note };
@@ -352,7 +375,7 @@ function canaryError(processes, execPath, note) {
  * 探测面：顶层全部文件（动态枚举，覆盖可执行文件 / dll·so / pak / data-path.json）+ 目标平台的
  * 嵌套代表文件。顶层是动态的，所以换平台不会漏掉主程序；嵌套面按平台取（见 probeNestedFiles）。
  */
-export function probeTargets(outDir, platform = DEFAULT_PACK_TARGET.platform) {
+export function probeTargets(outDir, platform = DEFAULT_PACK_TARGET.platform, arch) {
   let names = [];
   try {
     names = readdirSync(outDir, { withFileTypes: true })
@@ -361,7 +384,7 @@ export function probeTargets(outDir, platform = DEFAULT_PACK_TARGET.platform) {
   } catch {
     /* 目录不可读：交给调用方按「不存在」处理 */
   }
-  return [...healProbeResidue(outDir, names), ...probeNestedFiles(platform)];
+  return [...healProbeResidue(outDir, names), ...probeNestedFiles(platform, arch)];
 }
 
 /**
@@ -449,8 +472,11 @@ export function probeRenameLocks(outDir, files = probeTargets(outDir)) {
  *   configFile?: string,
  * }} [options]
  */
-export function inspectOutputDirOccupancy(root, { collect = collectProcesses, platform = DEFAULT_PACK_TARGET.platform, configFile } = {}) {
-  const outDir = appOutDirFrom(root, { platform, configFile });
+export function inspectOutputDirOccupancy(
+  root,
+  { collect = collectProcesses, platform = DEFAULT_PACK_TARGET.platform, configFile, arch } = {},
+) {
+  const outDir = appOutDirFrom(root, { platform, configFile, arch });
   if (!existsSync(outDir)) {
     return { outDir, platform, exists: false, occupants: [], locked: [], probed: 0, missing: 0, scan: { count: 0, error: null, note: [] } };
   }
@@ -459,7 +485,7 @@ export function inspectOutputDirOccupancy(root, { collect = collectProcesses, pl
   // 主判据已经证实被占用时**不再做改名探测**：阻断理由已充分，没必要；更重要的是别在应用
   // 正在运行时去动它的文件 —— 探针会瞬时改名 `icudtl.dat` 这类「可改名」文件，恰逢新进程
   // 启动就可能读不到（窗口极小，但这是可以零成本避开的）。
-  const probe = occupants.length > 0 ? { locked: [], probed: 0, missing: 0 } : probeRenameLocks(outDir, probeTargets(outDir, platform));
+  const probe = occupants.length > 0 ? { locked: [], probed: 0, missing: 0 } : probeRenameLocks(outDir, probeTargets(outDir, platform, arch));
   return {
     outDir,
     platform,
@@ -530,8 +556,11 @@ export function formatOccupancyMessage(report, verdict) {
  *   log?: (...data: any[]) => void,
  * }} [options]
  */
-export function assertOutputDirFree(root, { collect, blockOnScanError, platform = DEFAULT_PACK_TARGET.platform, configFile, log = console.log } = {}) {
-  const report = inspectOutputDirOccupancy(root, { collect, platform, configFile });
+export function assertOutputDirFree(
+  root,
+  { collect, blockOnScanError, platform = DEFAULT_PACK_TARGET.platform, configFile, arch, log = console.log } = {},
+) {
+  const report = inspectOutputDirOccupancy(root, { collect, platform, configFile, arch });
   const target = packTargetFor(platform);
   log(`[lock-guard] 目标：${target.label} 产物 ${report.outDir}（配置 ${target.configFile}）`);
   if (!report.exists) {
@@ -747,8 +776,11 @@ function runSelftest() {
   try {
     writeFileSync(join(platRoot, 'electron-builder.yml'), 'directories:\n  output: distWin\n');
     writeFileSync(join(platRoot, 'electron-builder-linux.yml'), 'directories:\n  output: distLinux\n');
+    writeFileSync(join(platRoot, 'electron-builder-mac.yml'), 'directories:\n  output: distMac\n');
     const winDir = appOutDirFrom(platRoot);
     const linuxDir = appOutDirFrom(platRoot, { platform: 'linux' });
+    const macArmDir = appOutDirFrom(platRoot, { platform: 'darwin', arch: 'arm64' });
+    const macX64Dir = appOutDirFrom(platRoot, { platform: 'darwin', arch: 'x64' });
     failures.push(!caseLog(winDir.endsWith(join('distWin', 'win-unpacked')), 'Windows 口径：electron-builder.yml + win-unpacked', winDir));
     failures.push(
       !caseLog(
@@ -757,8 +789,16 @@ function runSelftest() {
         linuxDir,
       ),
     );
+    failures.push(
+      !caseLog(
+        macArmDir.endsWith(join('distMac', 'mac-arm64')) && macX64Dir.endsWith(join('distMac', 'mac')),
+        '★ macOS 口径：electron-builder-mac.yml + mac-arm64 / mac（按 arch 分流）',
+        `${macArmDir} | ${macX64Dir}`,
+      ),
+    );
     const winProbe = probeNestedFiles('win32');
     const linuxProbe = probeNestedFiles('linux');
+    const macX64Probe = probeNestedFiles('darwin', 'x64');
     failures.push(
       !caseLog(
         linuxProbe.includes('resources/computer-sidecar/DesktopSidecar.py') &&
@@ -766,6 +806,16 @@ function runSelftest() {
           !linuxProbe.some((f) => f.includes('win32-x64')),
         'Linux 探测面登记 Linux 侧车与原生依赖（不含 win32 专有项）',
         `${linuxProbe.length} 项`,
+      ),
+    );
+    failures.push(
+      !caseLog(
+        macX64Probe.includes('CyberSlots.app/Contents/Resources/computer-sidecar/DesktopSidecar.js') &&
+          macX64Probe.includes('CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/en.lproj') &&
+          macX64Probe.some((f) => f.includes('node-pty-darwin-x64/pty.node')) &&
+          macX64Probe.some((f) => f.includes('node-pty-darwin-x64/spawn-helper')),
+        'macOS x64 探测面包含 framework .lproj 与 darwin-x64 原生依赖',
+        `${macX64Probe.length} 项`,
       ),
     );
     failures.push(

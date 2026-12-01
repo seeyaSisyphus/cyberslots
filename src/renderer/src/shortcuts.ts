@@ -196,10 +196,21 @@ export const anyOverlayOpen = (): boolean => {
 
 // ------------------------------------------------------------ 主安装
 
+const isMacPlatform = (): boolean =>
+  typeof window !== 'undefined' && window.cyberslots?.platform === 'darwin';
+
+const isPrimaryMod = (e: KeyboardEvent): boolean =>
+  isMacPlatform() ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+
 /** 安装全局快捷键，返回卸载函数（App 根挂载一次）。 */
 export function installGlobalShortcuts(): () => void {
   const onKey = (e: KeyboardEvent): void => {
     const target = e.target as HTMLElement | null;
+
+    // macOS 可编辑区保护 Cocoa 系统 Emacs 键绑定（Ctrl+K 删至行尾 / Ctrl+A/E/F/B/N/P 等）。
+    if (isMacPlatform() && e.ctrlKey && !e.metaKey && !e.altKey && isEditableTarget(target)) {
+      return;
+    }
 
     // Alt 系：会话导航。输入框里也可用（不打断打字流），终端/编辑器让位。
     if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
@@ -220,8 +231,8 @@ export function installGlobalShortcuts(): () => void {
       return;
     }
 
-    // Ctrl+L：显式聚焦输入框（浏览器地址栏惯例）。
-    if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'l') {
+    // Ctrl/Cmd+L：显式聚焦输入框（浏览器地址栏惯例）。
+    if (isPrimaryMod(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'l') {
       if (inTerminal(target) || inCodeMirror(target)) return;
       if (!useChatStore.getState().activeSessionId) return;
       e.preventDefault();
@@ -229,8 +240,8 @@ export function installGlobalShortcuts(): () => void {
       return;
     }
 
-    // Ctrl+K：中止当前回答（仅运行/等待中生效；终端里 Ctrl+K 是 kill-line，让位）。
-    if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'k') {
+    // Ctrl/Cmd+K：中止当前回答（仅运行/等待中生效；终端里让位给 shell/终端）。
+    if (isPrimaryMod(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
       if (inTerminal(target)) return;
       if (anyOverlayOpen() || useRaceStore.getState().activeRaceId) return;
       const s = useChatStore.getState();
@@ -244,8 +255,8 @@ export function installGlobalShortcuts(): () => void {
       return;
     }
 
-    // Ctrl+Shift+A：内置浏览器批注开关（当前会话「网页」tab 打开且页面支持时）。
-    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'a') {
+    // Ctrl/Cmd+Shift+A：内置浏览器批注开关（当前会话「网页」tab 打开且页面支持时）。
+    if (isPrimaryMod(e) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a') {
       const s = useChatStore.getState();
       const id = s.activeSessionId;
       if (!id) return;
@@ -257,8 +268,8 @@ export function installGlobalShortcuts(): () => void {
       return;
     }
 
-    // Ctrl+Shift+F：打开工作区全局搜索 tab 并聚焦输入框（work 会话）。
-    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.key.toLowerCase() === 'f') {
+    // Ctrl/Cmd+Shift+F：打开工作区全局搜索 tab 并聚焦输入框（work 会话）。
+    if (isPrimaryMod(e) && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
       const s = useChatStore.getState();
       const id = s.activeSessionId;
       if (!id) return;

@@ -28,11 +28,11 @@ import { isPathWithin } from '../util/pathFlavor';
 import { rebaseCronTasks, rebaseMessages, rebaseOutbox, rebaseRaces, rebaseSessionMetas } from './pathRebase';
 import { repairMigratedWorktrees } from '../worktree/WorktreeService';
 
-/** 指针文件绝对路径（随运行形态切换，保证 dev/打包各自独立）。 */
+/** 指针文件绝对路径（随运行形态切换；macOS 打包态写入 ~/Library/Application Support/CyberSlots，绝不修改密封的 .app 包）。 */
 function pointerFile(): string {
-  return app.isPackaged
-    ? join(dirname(process.execPath), 'data-path.json')
-    : join(app.getAppPath(), '.data-path.json');
+  if (!app.isPackaged) return join(app.getAppPath(), '.data-path.json');
+  if (process.platform === 'darwin') return fallbackPointerFile();
+  return join(dirname(process.execPath), 'data-path.json');
 }
 
 /** 默认目录里的兜底指引文件（仅打包版启用：exe 旁指针缺失/非法时才读它，
@@ -115,6 +115,7 @@ function readPointer(): string | undefined {
 function writeFallbackPointer(value: string): void {
   if (!app.isPackaged) return;
   const f = fallbackPointerFile();
+  if (f === pointerFile()) return;
   try {
     if (value) {
       // 全局兜底锚点不接受临时目录：兜底跨 exe 位置存活，是「换文件夹后找回
@@ -141,9 +142,12 @@ function writeFallbackPointer(value: string): void {
  *  避免兜底反过来覆盖更早的权威值。 */
 function syncFallbackPointer(): void {
   if (!app.isPackaged) return;
-  const beside = readPointerFile(pointerFile());
+  const f = fallbackPointerFile();
+  const pf = pointerFile();
+  if (f === pf) return;
+  const beside = readPointerFile(pf);
   if (!beside) return;
-  if (readPointerFile(fallbackPointerFile()) === beside) return;
+  if (readPointerFile(f) === beside) return;
   writeFallbackPointer(beside);
 }
 

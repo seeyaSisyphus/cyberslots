@@ -1,0 +1,35 @@
+# macOS 打包配置（macOS 迁移新增，Windows 见 electron-builder.yml，Linux 见 electron-builder-linux.yml）
+# 用法：node scripts/dist.mjs --mac（发布态，走完整打包闸口）
+#       node scripts/dist.mjs --mac --dir（仅 mac-arm64 / mac 解包目录，开发自测）
+# 公共 appId/productName/files/asarUnpack/extraResources/npmRebuild 继承 electron-builder-base.yml；
+# Windows 专有的 afterPack（exe 图标写入）不在公共配置里，macOS 包天然不会继承它。
+extends: electron-builder-base.yml
+executableName: CyberSlots
+mac:
+  target:
+    - target: dmg
+      arch: [arm64, x64]
+    - target: zip
+      arch: [arm64, x64]
+  category: public.app-category.developer-tools
+  icon: resources/icon.icns
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: resources/mac/entitlements.mac.plist
+  entitlementsInherit: resources/mac/entitlements.mac.plist
+  artifactName: ${productName}-${version}-mac-${arch}.${ext}
+  extendInfo:
+    NSHighResolutionCapable: true
+    LSMinimumSystemVersion: "13.0"
+    NSCameraUsageDescription: "CyberSlots requests camera access when a page inside the built-in browser asks for camera permission."
+    NSMicrophoneUsageDescription: "CyberSlots requests microphone access for voice input or pages inside the built-in browser."
+    NSScreenCaptureUsageDescription: "CyberSlots requests screen recording access when Computer Use captures desktop or window screenshots."
+    CFBundleDocumentTypes:
+      - CFBundleTypeName: Folder
+        CFBundleTypeRole: Viewer
+        LSHandlerRank: Alternate
+        LSItemContentTypes:
+          - public.folder
+          - public.directory
+dmg:
+  artifactName: ${productName}-${version}-mac-${arch}.${ext}

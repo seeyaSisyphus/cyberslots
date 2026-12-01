@@ -106,7 +106,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'folderPickerMode', 'folderPickerBuiltin', 'folderPickerNative',
     'folderPickerStart', 'folderPickerStartHome', 'folderPickerStartRoots',
     'deviceAlertTitle', 'deviceAlertThreshold', 'deviceAlertDuration', 'deviceAlertHint',
-    'settingsOpenAtLoginHint', 'settingsContextMenuHintWindows', 'settingsContextMenuHintLinux',
+    'settingsOpenAtLoginHint', 'settingsContextMenuHintWindows', 'settingsContextMenuHintLinux', 'settingsContextMenuHintDarwin',
     'folderPickerModeHint', 'folderPickerStartHint', 'engineTurnTimeoutHint',
     'errorRetryHint', 'codeCollapseThresholdHint', 'htmlPreviewEnabledHint', 'htmlPreviewExternalResourcesHint',
     'settingsPanelWidthHint', 'settingsTreeMiniWidthHint', 'settingsZoomHint',
@@ -132,7 +132,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   race: [
     'raceRoleDefaults', 'raceEnableCDefault', 'raceEnableCHint', 'racePreJudgeLabel',
     'racePreJudgeDefaultMode', 'racePreJudgeDefaultModeHint', 'raceDesignateStrategyLabel',
-    'raceFollowEngineDefault', 'raceEffortDefaultMax', 'racePaneHint',
+    'racePaneHint',
   ],
   notifications: [
     'notifyTaskComplete', 'notifyQuestion', 'notifyError',
@@ -818,9 +818,11 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
     ? undefined
     : contextMenu.platform === 'win32'
       ? t('settingsContextMenuHintWindows')
-      : contextMenu.platform
-        ? t('settingsContextMenuHintLinux')
-        : undefined;
+      : contextMenu.platform === 'darwin'
+        ? t('settingsContextMenuHintDarwin')
+        : contextMenu.platform
+          ? t('settingsContextMenuHintLinux')
+          : undefined;
   const contextMenuStatus =
     contextMenu && (!contextMenu.supported || contextMenu.readOnly || contextMenu.pathMismatch || contextMenu.queryFailed || contextMenu.backendLabel) ? (
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-faint">
@@ -1909,8 +1911,34 @@ const SHORTCUT_GROUPS: Array<{ titleKey: MsgKey; items: Array<{ keys: string[]; 
   },
 ];
 
+const MAC_CMD_SHORTCUTS = new Set([
+  'Ctrl+V',
+  'Ctrl+D',
+  'Ctrl+N',
+  'Ctrl+,',
+  'Ctrl+F',
+  'Ctrl+Shift+F',
+  'Ctrl+L',
+  'Ctrl+K',
+]);
+
+const MAC_CMD_BY_ACTION: Partial<Record<MsgKey, string>> = {
+  shortcutToggleSidebar: 'Cmd+Shift+B',
+  shortcutSaveFile: 'Cmd+S',
+  shortcutSelectAllFile: 'Cmd+A',
+};
+
+function formatShortcutLabel(keyLabel: string, isMac: boolean, actionKey: MsgKey): string {
+  if (!isMac) return keyLabel;
+  const override = MAC_CMD_BY_ACTION[actionKey];
+  if (override) return override;
+  if (!MAC_CMD_SHORTCUTS.has(keyLabel)) return keyLabel;
+  return keyLabel.replace(/^Ctrl\+/, 'Cmd+');
+}
+
 function ShortcutsPane(): JSX.Element {
   const t = useT();
+  const isMac = window.cyberslots.platform === 'darwin';
   return (
     <div className="space-y-6">
       {SHORTCUT_GROUPS.map((g) => (
@@ -1928,7 +1956,7 @@ function ShortcutsPane(): JSX.Element {
                       key={k}
                       className="rounded-md border border-line bg-bg px-1.5 py-0.5 font-mono text-[10.5px] text-ink-soft"
                     >
-                      {k}
+                      {formatShortcutLabel(k, isMac, it.key)}
                     </kbd>
                   ))}
                 </span>

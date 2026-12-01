@@ -31,29 +31,31 @@ function winLike(p: string): boolean {
  *  路径前缀，并用 `findPrefixEnd` 保留命中后的原分隔符/大小写文本；`pathKeyOf`
  *  会 `resolve`（折叠 `.`/`..`、补 cwd）并统一正斜杠，改写结果就不再是原前缀的
  *  字面替换。故本模块只复用 flavor 判定，不复用目录身份键。 */
-function pathKey(p: string): string {
-  const key = p.split('/').join('\\');
-  return winLike(p) ? key.toLowerCase() : key;
+function pathKey(p: string, windowsSemantics = winLike(p)): string {
+  return windowsSemantics ? p.split('/').join('\\').toLowerCase() : p;
 }
 
 /** 前缀命中时替换目录段，保留余下部分原分隔符形态；非命中原样返回。 */
 export function rebasePath(p: string, oldRoot: string, newRoot: string): string {
   if (!p || !oldRoot || !newRoot) return p;
-  const oldKey = pathKey(oldRoot);
-  if (pathKey(p) !== oldKey && !pathKey(p).startsWith(oldKey + '\\')) return p;
-  if (pathKey(p) === oldKey) return newRoot;
+  const winMode = winLike(oldRoot) || winLike(p);
+  const sepCheck = winMode ? '\\' : '/';
+  const oldKey = pathKey(oldRoot, winMode).replace(winMode ? /[\\/]+$/ : /\/+$/, '');
+  const pKey = pathKey(p, winMode);
+  if (pKey !== oldKey && !pKey.startsWith(oldKey + sepCheck)) return p;
+  if (pKey === oldKey) return newRoot;
   // 余下部分从原路径截取（含前缀后的分隔符，保留原分隔符形态）。
-  const end = findPrefixEnd(p, oldRoot);
+  const end = findPrefixEnd(p, oldRoot, winMode);
   const rest = p.slice(end);
   const root = newRoot.replace(/[\\/]+$/, '');
-  // 前缀后紧跟分隔符（end 已跳过分隔符）→ 补回一个；rest 以分隔符开头（异常形态）直接拼。
-  const sep = rest.startsWith('\\') || rest.startsWith('/') ? '' : '\\';
+  // 前缀后紧跟分隔符（end 已跳过分隔符）→ 按目标根形态补回分隔符；rest 以分隔符开头直接拼。
+  const sep = rest.startsWith('\\') || rest.startsWith('/') ? '' : winLike(newRoot) ? '\\' : '/';
   return root + sep + rest;
 }
 
 /** 在原路径上定位「oldRoot 前缀结束」的下标（含尾分隔符）。
- *  逐字符按比较键语义扫描，兼容大小写与正反斜杠混用。 */
-function findPrefixEnd(p: string, oldRoot: string): number {
+ *  仅在 Windows 语义下将 `/` 与 `\\` 互认并忽略大小写；POSIX 文件名允许 `\\`，仅识别 `/`。 */
+function findPrefixEnd(p: string, oldRoot: string, winMode: boolean): number {
   let i = 0;
   let j = 0;
   while (i < p.length && j < oldRoot.length) {
@@ -61,15 +63,13 @@ function findPrefixEnd(p: string, oldRoot: string): number {
     const b = oldRoot[j]!;
     const same =
       a === b ||
-      (a === '\\' && b === '/') ||
-      (a === '/' && b === '\\') ||
-      (winLike(p) && a.toLowerCase() === b.toLowerCase());
+      (winMode && ((a === '\\' && b === '/') || (a === '/' && b === '\\') || a.toLowerCase() === b.toLowerCase()));
     if (!same) break;
     i += 1;
     j += 1;
   }
-  // 跳过紧接着的路径分隔符（前缀后的 \ 或 /）。
-  while (i < p.length && (p[i] === '\\' || p[i] === '/')) i += 1;
+  // 跳过紧接着的路径分隔符（Windows 识别 \ 或 /；POSIX 仅识别 /）。
+  while (i < p.length && (p[i] === '/' || (winMode && p[i] === '\\'))) i += 1;
   return i;
 }
 

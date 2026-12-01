@@ -75,17 +75,25 @@ export const PLATFORM_TEST_FILES = [
   'src/main/config/dataDir.pathIdentity.test.ts',
   'src/main/config/pathRebase.test.ts',
   'src/main/trust/trustService.pathIdentity.test.ts',
-  // 进程树 / shell / 终端 / 系统 Node / 杀树
+  // 进程树 / shell / 终端 / 系统 Node / 杀树 / 登录壳 PATH
   'src/main/platform/processTree.test.ts',
   'src/main/platform/shellProfile.test.ts',
+  'src/main/platform/loginShellPath.test.ts',
   'src/main/engine/systemNode.test.ts',
   'src/main/engine/killTree.test.ts',
   'src/main/terminal/TerminalService.test.ts',
-  // 开机自启：门面 / Linux XDG / Windows 后端走真实 IPC
+  // 开机自启：门面 / Linux XDG / macOS LaunchAgent / Windows 后端走真实 IPC
   'src/main/platform/autostart.test.ts',
   'src/main/platform/linuxAutostart.test.ts',
+  'src/main/platform/darwinAutostart.test.ts',
   'src/main/platform/xdgDesktopEntry.test.ts',
   'src/main/platform/autostart.ipc.test.ts',
+  // 桌面原生菜单 / 关窗退出流 / 窗口控制安全区 / Finder 快速操作
+  'src/main/platform/contextMenuDarwin.test.ts',
+  'src/main/appMenu.test.ts',
+  'src/main/quitFlow.test.ts',
+  'src/main/windowTheme.test.ts',
+  'src/renderer/src/styles/wcoSafeArea.test.ts',
   // 清单与接线自身的结构契约（防止没人守 platform lane 的接线）
   'test/platformArchitecture.contract.test.ts',
 ];

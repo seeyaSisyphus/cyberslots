@@ -246,6 +246,16 @@ body > [data-layer-root]:has([data-layer-scope]) {
   padding-right: max(16px, calc(100% - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100%) + 8px));
 }
 
+html[data-platform='darwin'] .titlebar-inset {
+  padding-left: max(16px, calc(84px / var(--cs-zoom, 1)), calc(env(titlebar-area-x, 0px) + 8px));
+  padding-right: 16px;
+}
+
+html[data-platform='darwin'].is-fullscreen .titlebar-inset,
+html[data-platform='darwin']:fullscreen .titlebar-inset {
+  padding-left: 16px;
+}
+
 body {
   /* 现代无衬线屏显字体（系统 Noto Sans CJK SC 优先 + 内置 Noto Sans SC 回退）搭配灰阶抗锯齿（antialiased），
      彻底根除 ClearType 在暗色模式与透明层上的彩色毛刺与阶梯折角；

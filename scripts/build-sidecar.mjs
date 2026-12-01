@@ -24,6 +24,11 @@ const SRC = join(SRC_DIR, 'DesktopSidecar.cs');
 const EXE = join(SRC_DIR, 'sidecar.exe');
 const STAMP = join(SRC_DIR, 'sidecar.dist.json');
 
+if (process.platform !== 'win32') {
+  console.log(`[sidecar] ${process.platform}: no prebuild step (script sidecar runs directly without compilation)`);
+  process.exit(0);
+}
+
 function locateCsc() {
   const windir = process.env.WINDIR || 'C:\\Windows';
   const candidates = [

@@ -12,6 +12,7 @@ import { describe, expect, it, vi } from 'vitest';
 
 import {
   KILL_TREE_GRACE_MS,
+  collectDarwinDescendantPids,
   killProcessTree,
   type ProcessTreePorts,
   type KillTreeTarget,
@@ -169,5 +170,47 @@ describe('killProcessTree', () => {
     const { ports, timers } = makePorts({ graceMs: 25 });
     killProcessTree(new FakeChild(904), {}, ports);
     expect(timers[0]!.ms).toBe(25);
+  });
+
+  it('darwin 非 group 模式按 BFS 枚举后代并随父进程升级 SIGTERM → SIGKILL', () => {
+    const psOut = ['  100 1', '  101 100', '  102 101', '  200 1'].join('\n');
+    expect(collectDarwinDescendantPids(100, psOut)).toEqual([101, 102]);
+
+    const { ports, signal, timers } = makePorts({
+      platform: 'darwin',
+      descendantPids: (pid) => collectDarwinDescendantPids(pid, psOut),
+    });
+    const child = new FakeChild(100);
+    killProcessTree(child, {}, ports);
+    expect(child.kill).toHaveBeenCalledWith();
+    expect(signal).toHaveBeenCalledWith(101, 'SIGTERM');
+    expect(signal).toHaveBeenCalledWith(102, 'SIGTERM');
+
+    timers[0]!.handler();
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    expect(signal).toHaveBeenCalledWith(101, 'SIGKILL');
+    expect(signal).toHaveBeenCalledWith(102, 'SIGKILL');
+  });
+
+  it('darwin 直接子进程在宽限内退出时，后代进程与进程组仍必须收到 SIGKILL 升级', () => {
+    const { ports: groupPorts, signal: groupSignal, timers: groupTimers } = makePorts({ platform: 'darwin' });
+    const groupChild = new FakeChild(500);
+    killProcessTree(groupChild, { group: true }, groupPorts);
+    groupChild.exitCode = 0;
+    groupTimers[0]!.handler();
+    expect(groupSignal).toHaveBeenCalledWith(-500, 'SIGKILL');
+    expect(groupChild.kill).not.toHaveBeenCalled();
+
+    const { ports: treePorts, signal: treeSignal, timers: treeTimers } = makePorts({
+      platform: 'darwin',
+      descendantPids: () => [501, 502],
+    });
+    const treeChild = new FakeChild(500);
+    killProcessTree(treeChild, {}, treePorts);
+    treeChild.exitCode = 0;
+    treeTimers[0]!.handler();
+    expect(treeChild.kill).toHaveBeenCalledTimes(1);
+    expect(treeSignal).toHaveBeenCalledWith(501, 'SIGKILL');
+    expect(treeSignal).toHaveBeenCalledWith(502, 'SIGKILL');
   });
 });

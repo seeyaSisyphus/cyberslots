@@ -8,16 +8,21 @@
  *   • 错误码映射正确性
  */
 
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, promises as fsp, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { browseDirectory, FsBrowseError, listDirs, listRoots, listStart } from './browse';
 
 describe('fsBrowse', () => {
-  it('listRoots: POSIX 系统返回根目录', async () => {
-    if (process.platform !== 'win32') {
+  it('listRoots: POSIX 系统返回根目录（macOS 额外包含 /Volumes 外接卷）', async () => {
+    if (process.platform === 'darwin') {
+      const result = await listRoots();
+      expect(result).toHaveProperty('path', '');
+      expect(result.dirs.length).toBeGreaterThanOrEqual(1);
+      expect(result.dirs[0]).toMatchObject({ name: '/', path: '/' });
+    } else if (process.platform !== 'win32') {
       const result = await listRoots();
       expect(result).toHaveProperty('path', '');
       expect(result.dirs).toHaveLength(1);
@@ -141,5 +146,44 @@ describe('fsBrowse', () => {
     expect(rootsOut.parent).toBeUndefined();
     const viaBrowse = await browseDirectory(undefined, 'roots');
     expect(viaBrowse.path).toBe('');
+  });
+
+  it('listRoots (darwin): /Volumes 卡死挂载点按超时降级，跳过系统根卷并保留可达卷', async () => {
+    const origPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    const readdirSpy = vi.spyOn(fsp, 'readdir').mockImplementation((async (p: unknown) => {
+      if (p === '/Volumes') {
+        return [
+          { name: '.DS_Store' },
+          { name: 'Macintosh HD' },
+          { name: 'StalledSMB' },
+          { name: 'FastSSD' },
+        ] as unknown as Awaited<ReturnType<typeof fsp.readdir>>;
+      }
+      return [];
+    }) as unknown as typeof fsp.readdir);
+    const statSpy = vi.spyOn(fsp, 'stat').mockImplementation((async (p: unknown) => {
+      if (p === '/Volumes/StalledSMB') {
+        return await new Promise<never>(() => {});
+      }
+      return { isDirectory: () => true, mtimeMs: 1234.6 } as Awaited<ReturnType<typeof fsp.stat>>;
+    }) as typeof fsp.stat);
+    const realpathSpy = vi.spyOn(fsp, 'realpath').mockImplementation((async (p: unknown) => {
+      if (p === '/' || p === '/Volumes/Macintosh HD') return '/';
+      return String(p);
+    }) as typeof fsp.realpath);
+
+    try {
+      const result = await listRoots();
+      expect(result.dirs).toEqual([
+        { name: '/', path: '/' },
+        { name: 'FastSSD', path: '/Volumes/FastSSD', mtime: 1235 },
+      ]);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+      readdirSpy.mockRestore();
+      statSpy.mockRestore();
+      realpathSpy.mockRestore();
+    }
   });
 });

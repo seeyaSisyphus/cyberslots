@@ -147,6 +147,36 @@ describe('findSystemNode 平台候选（可注入，不改 process.platform）',
     ).toBeNull();
   });
 
+  it('darwin：PATH 为空时回退 Homebrew / /usr/local/bin 标准候选并排除自身', () => {
+    expect(
+      findSystemNode({
+        platform: 'darwin',
+        env: { PATH: '', HOME: '/Users/alice' },
+        execPath: '/Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
+        fileExists: (p) => p === '/opt/homebrew/bin/node',
+      }),
+    ).toBe('/opt/homebrew/bin/node');
+
+    expect(
+      findSystemNode({
+        platform: 'darwin',
+        env: { PATH: '', HOME: '/Users/alice' },
+        execPath: '/opt/homebrew/bin/node',
+        fileExists: (p) => p === '/opt/homebrew/bin/node' || p === '/usr/local/bin/node',
+      }),
+    ).toBe('/usr/local/bin/node');
+
+    expect(
+      findSystemNode({
+        platform: 'darwin',
+        env: { PATH: '', HOME: '/Users/alice' },
+        execPath: '/Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
+        readDir: (p) => (p === '/Users/alice/.nvm/versions/node' ? ['v20.10.0', 'v22.14.0'] : []),
+        fileExists: (p) => p === '/Users/alice/.nvm/versions/node/v22.14.0/bin/node',
+      }),
+    ).toBe('/Users/alice/.nvm/versions/node/v22.14.0/bin/node');
+  });
+
   it('空 PATH / 全部候选不存在 → null', () => {
     expect(
       findSystemNode({

@@ -15,12 +15,14 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import vm from 'node:vm';
 
 import { describe, expect, it } from 'vitest';
 
 const REPO_ROOT = join(__dirname, '..', '..', '..');
 const PY_SIDECAR = join(REPO_ROOT, 'resources', 'computer-sidecar', 'DesktopSidecar.py');
 const CS_SIDECAR = join(REPO_ROOT, 'resources', 'computer-sidecar', 'DesktopSidecar.cs');
+const JXA_SIDECAR = join(REPO_ROOT, 'resources', 'computer-sidecar', 'DesktopSidecar.js');
 
 interface PyRunOutput<T = unknown> {
   calls: string[][];
@@ -241,5 +243,52 @@ for k in invalid_inputs:
     } finally {
       rmSync(cacheDir, { recursive: true, force: true });
     }
+  });
+
+  it('DesktopSidecar.js (macOS JXA) 语法合法、包含完整 13 方法且 MAC_VK 与 XKEYS 键名集对齐', () => {
+    const jxaSource = readFileSync(JXA_SIDECAR, 'utf8');
+    const strippedShebang = jxaSource.startsWith('#!') ? jxaSource.slice(jxaSource.indexOf('\n') + 1) : jxaSource;
+    expect(() => new vm.Script(strippedShebang, { filename: 'DesktopSidecar.js' })).not.toThrow();
+
+    const pyKeys = new Set(Object.keys(loadPyXkeys()));
+    const vkBlockMatch = /var MAC_VK = \{([\s\S]*?)\n\};/.exec(jxaSource);
+    expect(vkBlockMatch).not.toBeNull();
+    const macKeys = new Set<string>();
+    const vkKeyRe = /(?:^|,)\s*(?:'((?:\\.|[^'])+)'|"((?:\\.|[^"])+)"|([a-z0-9_]+))\s*:/gm;
+    let m: RegExpExecArray | null;
+    while ((m = vkKeyRe.exec(vkBlockMatch![1]!)) !== null) {
+      const k = (m[1] ?? m[2] ?? m[3] ?? '').replace(/\\(.)/g, '$1');
+      if (k) macKeys.add(k);
+    }
+    const missingInMac = [...pyKeys].filter((k) => !macKeys.has(k));
+    expect(missingInMac).toEqual([]);
+
+    for (const method of [
+      'capture_screen',
+      'capture_window',
+      'get_tree',
+      'click',
+      'double_click',
+      'right_click',
+      'type',
+      'scroll',
+      'hotkey',
+      'list_windows',
+      'activate',
+      'launch',
+      'get_screen_size',
+    ]) {
+      expect(jxaSource).toContain(`'${method}'`);
+    }
+
+    // 结构守卫：axWindowBbox 使用 axUnpackPair（NSMutableData + DataView/CFCopyDescription），禁用坏 Ref(pt)；
+    // axActionNames 用 deepUnwrap；capture_window 使用 finalizeCapturedJpeg（按真实像素而非逻辑尺寸缩图）。
+    expect(jxaSource).toContain('function axUnpackPair(');
+    expect(jxaSource).toContain('CFCopyDescription');
+    expect(jxaSource).not.toMatch(/Ref\s*\(\s*(?:pt|sz)\s*\)/);
+    expect(jxaSource).toContain('ObjC.deepUnwrap');
+    expect(jxaSource).toContain('function finalizeCapturedJpeg(');
+    expect(jxaSource).toContain('function setAxTimeout(');
+    expect(jxaSource).toContain('delta === 0');
   });
 });

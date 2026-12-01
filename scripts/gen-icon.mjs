@@ -10,8 +10,7 @@ import { writeFileSync } from 'node:fs';
 
 const SIZE = 256;
 const s = SIZE / 24;
-// AA sample width for whichever size is being rendered.
-let aa = 1 / s;
+const defaultAa = 1 / s;
 const clamp01 = (v) => Math.min(Math.max(v, 0), 1);
 const lerp = (a, b, t) => a + (b - a) * t;
 const mix = (c1, c2, t) => [lerp(c1[0], c2[0], t), lerp(c1[1], c2[1], t), lerp(c1[2], c2[2], t)];
@@ -74,7 +73,7 @@ function sparkleDist(x, y) {
 // 奢侈品包装内 keyline 框
 const keylineDist = (x, y) => Math.abs(sdRoundRect(x, y, 12, 12, 9.95, 9.95, 4.5)) - 0.13;
 
-function shade(x, y) {
+function shade(x, y, aa = defaultAa) {
   // 深咖底：顶部中心顶光，四角 vignette
   const lit = clamp01(Math.hypot(x - 12, y - 7) / 17);
   let c = mix([0x2b, 0x21, 0x18], [0x15, 0x0f, 0x0b], lit);
@@ -116,12 +115,12 @@ for (let py = 0; py < SIZE; py++) {
   for (let px = 0; px < SIZE; px++) {
     const x = (px + 0.5) / s;
     const y = (py + 0.5) / s;
-    const c = shade(x, y);
+    const c = shade(x, y, defaultAa);
     const i = (py * SIZE + px) * 4;
     rgba[i] = Math.round(clamp01(c[0] / 255) * 255);
     rgba[i + 1] = Math.round(clamp01(c[1] / 255) * 255);
     rgba[i + 2] = Math.round(clamp01(c[2] / 255) * 255);
-    rgba[i + 3] = Math.round(clamp01(0.5 - tileDist(x, y) / aa) * 255);
+    rgba[i + 3] = Math.round(clamp01(0.5 - tileDist(x, y) / defaultAa) * 255);
   }
 }
 const ihdr = Buffer.alloc(13);
@@ -148,18 +147,18 @@ const ICO_SIZES = [16, 24, 32, 48, 64, 128, 256];
 
 function renderAt(size) {
   const sg = size / 24;
-  aa = 1 / sg;
+  const pixelAa = 1 / sg;
   const out = Buffer.alloc(size * size * 4);
   for (let py = 0; py < size; py++) {
     for (let px = 0; px < size; px++) {
       const x = (px + 0.5) / sg;
       const y = (py + 0.5) / sg;
-      const c = shade(x, y);
+      const c = shade(x, y, pixelAa);
       const i = (py * size + px) * 4;
       out[i] = Math.round(clamp01(c[0] / 255) * 255);
       out[i + 1] = Math.round(clamp01(c[1] / 255) * 255);
       out[i + 2] = Math.round(clamp01(c[2] / 255) * 255);
-      out[i + 3] = Math.round(clamp01(0.5 - tileDist(x, y) / aa) * 255);
+      out[i + 3] = Math.round(clamp01(0.5 - tileDist(x, y) / pixelAa) * 255);
     }
   }
   return out;
@@ -209,3 +208,35 @@ function encodeIco(sizes) {
 
 writeFileSync(new URL('../resources/icon.ico', import.meta.url), encodeIco(ICO_SIZES));
 console.log('written resources/icon.ico (' + ICO_SIZES.join('/') + ')');
+
+// ---- ICNS assembly (Apple Icon Image format, PNG-encoded chunks for macOS Retina) ----
+// Standard OSType chunk tags for PNG-based ICNS icons (macOS 10.7+ / Retina):
+//   icp4 = 16x16, icp5 = 32x32, icp6 = 64x64,
+//   ic07 = 128x128, ic08 = 256x256, ic09 = 512x512, ic10 = 1024x1024 (512@2x)
+const ICNS_ENTRIES = [
+  ['icp4', 16],
+  ['icp5', 32],
+  ['icp6', 64],
+  ['ic07', 128],
+  ['ic08', 256],
+  ['ic09', 512],
+  ['ic10', 1024],
+];
+
+function encodeIcns(entries) {
+  const chunks = entries.map(([type, size]) => {
+    const png = encodePng(size, renderAt(size));
+    const head = Buffer.alloc(8);
+    head.write(type, 0, 4, 'ascii');
+    head.writeUInt32BE(png.length + 8, 4);
+    return Buffer.concat([head, png]);
+  });
+  const totalLen = 8 + chunks.reduce((sum, buf) => sum + buf.length, 0);
+  const header = Buffer.alloc(8);
+  header.write('icns', 0, 4, 'ascii');
+  header.writeUInt32BE(totalLen, 4);
+  return Buffer.concat([header, ...chunks]);
+}
+
+writeFileSync(new URL('../resources/icon.icns', import.meta.url), encodeIcns(ICNS_ENTRIES));
+console.log('written resources/icon.icns (' + ICNS_ENTRIES.map(([, sz]) => sz).join('/') + ')');

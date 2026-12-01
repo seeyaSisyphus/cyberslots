@@ -355,7 +355,7 @@ describe('生产装配与兼容入口', () => {
   it('按平台选择后端；未知平台没有后端', () => {
     expect(autostart.__autostartBackendForTest('win32')?.id).toBe('windows-login-item');
     expect(autostart.__autostartBackendForTest('linux')?.id).toBe('linux-xdg');
-    expect(autostart.__autostartBackendForTest('darwin')?.id).toBe('darwin-login-item');
+    expect(autostart.__autostartBackendForTest('darwin')?.id).toBe('darwin-launch-agent');
     expect(autostart.__autostartBackendForTest('aix')).toBeNull();
   });
 

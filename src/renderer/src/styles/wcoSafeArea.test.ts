@@ -113,4 +113,16 @@ describe('WCO 三键双侧安全区让位契约（契约 144）', () => {
     expect(BADGE, '徽标按钮右内边距（px-2）变了，徽标外层 mr-3 需同步').toContain('px-2');
     expect(CONTROL_BADGES, '控制状态胶囊右内边距（px-2）变了，徽标外层 mr-3 需同步').toContain('px-2');
   });
+
+  it('macOS 保留左侧原生红绿灯安全区（主窗 84px / 弹窗 76px，按 --cs-zoom 反缩放，全屏与重载同步收起）', () => {
+    expect(declOf("html[data-platform='darwin'] .titlebar-inset", 'padding-left')).toContain('84px');
+    expect(declOf("html[data-platform='darwin'] .titlebar-inset", 'padding-left')).toContain('var(--cs-zoom');
+    expect(declOf("html[data-platform='darwin'].is-fullscreen .titlebar-inset", 'padding-left')).toBe('16px');
+    expect(declOf("html[data-platform='darwin']:fullscreen .titlebar-inset", 'padding-left')).toBe('16px');
+    expect(POPUP_HTML).toContain('html[data-platform="darwin"] #tabs');
+    expect(POPUP_HTML).toContain('calc(76px / var(--cs-zoom, 1))');
+    expect(POPUP_HTML).toContain('html[data-platform="darwin"].is-fullscreen #tabs');
+    const PRELOAD = readFileSync(resolve(__dirname, '../../../preload/index.ts'), 'utf8');
+    expect(PRELOAD).toContain('el.dataset.platform = process.platform');
+  });
 });

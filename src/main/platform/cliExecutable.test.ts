@@ -536,6 +536,31 @@ describe('unwrapPackageShim / resolveCliEntry', () => {
     });
     expect(resolveExplicitCliTarget('   ', opts)).toBeUndefined();
   });
+
+  it('resolveExplicitCliTarget 在 macOS/POSIX 展开 ~ 与 ~/ 前缀', () => {
+    const fileSystem = virtualFileSystem({ '/Users/alice/bin/claude': {} }, 'darwin');
+    expect(
+      resolveExplicitCliTarget('~/bin/claude', {
+        platform: 'darwin',
+        env: { HOME: '/Users/alice' },
+        fileSystem,
+      }),
+    ).toEqual({
+      kind: 'file',
+      path: '/Users/alice/bin/claude',
+    });
+    expect(
+      resolveExplicitCliTarget('~/bin/missing-cli', {
+        platform: 'darwin',
+        env: { HOME: '/Users/alice' },
+        fileSystem,
+      }),
+    ).toEqual({
+      kind: 'missing',
+      path: '/Users/alice/bin/missing-cli',
+      bare: false,
+    });
+  });
 });
 
 describe('当前 OS 真实 spawn 参数保真', () => {

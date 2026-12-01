@@ -62,7 +62,12 @@ import {
   DEFAULT_PACK_TARGET,
   PLATFORM_FLAG_LIST,
   VALID_PROFILES,
+  appOutDirNameFor,
   hasUnpackedEntry,
+  nativeUnpackedEntriesFor,
+  requiredElectronRuntimeFilesFor,
+  requiredExtraResourcesFor,
+  resolveEffectiveArchs,
   resolvePackTarget,
   resolveProfile,
 } from './pack-target.mjs';
@@ -156,11 +161,13 @@ function run(label, bin, args) {
  * Windows 版（electron.exe），就直接用本地目录打包，省去 115MB zip 下载。
  * Linux/macOS 上交叉打 Windows 包时没有 electron.exe，仍走镜像下载。
  */
-const TARGET_VALUE_FLAGS = new Set(['--target=nsis', '--target=zip']);
+const TARGET_VALUE_FLAGS = new Set(['--target=nsis', '--target=zip', '--target=dmg']);
+const ARCH_FLAGS = new Set(['--arm64', '--x64']);
 const BUILD_MODE_FLAGS = new Set(['--dir', '--installer', '--portable', ...TARGET_VALUE_FLAGS]);
 const KNOWN_FLAGS = new Set([
   ...PLATFORM_FLAG_LIST,
   ...BUILD_MODE_FLAGS,
+  ...ARCH_FLAGS,
   '--skip-checks',
   '--skip-lock-gate',
   '--full-test',
@@ -176,10 +183,12 @@ export const DIST_USAGE = [
   '  node scripts/dist.mjs [选项]',
   '',
   '选项：',
-  '  --dir                         仅生成免安装目录（win-unpacked / linux-unpacked）',
+  '  --dir                         仅生成免安装目录（win-unpacked / linux-unpacked / mac-arm64|mac）',
   '  --installer | --target=nsis   仅生成 Windows NSIS 安装包',
-  '  --portable  | --target=zip    仅生成 Windows 免安装 zip',
-  '  --win | --linux               指定目标平台（默认 Windows）',
+  '  --portable  | --target=zip    仅生成免安装 zip（仅 Windows；macOS 请用 --target=zip）',
+  '  --target=dmg                  仅生成 macOS DMG 镜像（需配合 --mac）',
+  '  --arm64 | --x64               指定 macOS 目标架构（互斥，仅支持 --mac）',
+  '  --win | --linux | --mac       指定目标平台（默认 Windows）',
   '  --profile <full|desktop-only> 构建剖面（支持 --profile=<值>，默认 full）',
   '  --check                       只执行输出目录占用探测，不触发检查与打包',
   '  --full-test                   在 --dir 模式下也跑全量测试',
@@ -264,10 +273,12 @@ export function parseDistArgs(argv = [], env = process.env) {
     throw new DistUsageError(`--dir 与 ${releaseTargets.join(' / ')} 冲突：一次只能选目录打包或安装包/便携版`);
   }
 
-  // 平台合法性（未登记平台 / 平台旗标冲突 / --linux 与 Windows 目标冲突）统一走 pack-target 单一真源。
+  // 平台合法性（未登记平台 / 平台旗标冲突 / --linux 与 Windows 目标冲突 / arch 冲突）统一走 pack-target 单一真源。
   let target;
+  let archs;
   try {
     target = resolvePackTarget(targetArgs);
+    archs = resolveEffectiveArchs(target, targetArgs);
   } catch (err) {
     throw new DistUsageError(err instanceof Error ? err.message : String(err));
   }
@@ -281,6 +292,7 @@ export function parseDistArgs(argv = [], env = process.env) {
     fullTest,
     profile: resolveProfile(argv),
     target,
+    archs,
     targetArgs,
     releaseEntry: !dir,
   };
@@ -526,8 +538,9 @@ function configArgs() {
 function builderArgs() {
   const argv = process.argv.slice(2);
   const platformFlag = TARGET.builderFlag;
+  const archFlags = argv.filter((arg) => ARCH_FLAGS.has(arg));
   if (argv.includes('--dir')) {
-    return [platformFlag, '--dir'];
+    return [platformFlag, '--dir', ...archFlags];
   }
   const targets = [];
   if (argv.includes('--installer') || argv.includes('--target=nsis')) {
@@ -536,16 +549,19 @@ function builderArgs() {
   if (argv.includes('--portable') || argv.includes('--target=zip')) {
     targets.push('zip');
   }
+  if (argv.includes('--target=dmg')) {
+    targets.push('dmg');
+  }
   // 指定了单/双目标就按指定目标打；不带目标参数时走该平台配置里的 target
-  // （Windows：nsis + zip；Linux：AppImage + deb + tar.gz）。
+  // （Windows：nsis + zip；Linux：AppImage + deb + tar.gz；macOS：dmg + zip）。
   //
   // ⚠ 目标必须**紧跟平台旗标**（`--win zip`），不能写成 `--win --publish never zip`：
   // electron-builder 的 `-w/--win` 是「接受目标列表」的选项，写在它后面的裸位置参数
   // 不被认领 → 直接打印 help 并以 1 退出（2026-10-27 实测：`npm run dist:portable`
   // 与 `dist:installer` 两个入口因此全废，只有不带目标的 `npm run dist` 能过）。
   return targets.length > 0
-    ? [platformFlag, ...targets, '--publish', 'never']
-    : [platformFlag, '--publish', 'never'];
+    ? [platformFlag, ...targets, ...archFlags, '--publish', 'never']
+    : [platformFlag, ...archFlags, '--publish', 'never'];
 }
 
 /**
@@ -628,70 +644,79 @@ function ensureMobileDist() {
  * （`PACK_TARGETS` 单一真源）：平台面写死会在另一个平台上判出「缺 CyberSlots.exe」这类
  * **假红**，白阻断一次已经成功的打包。
  */
-const REQUIRED_RUNTIME_FILES = [
-  'icudtl.dat',
-  'resources.pak',
-  'chrome_100_percent.pak',
-  'snapshot_blob.bin',
-  'v8_context_snapshot.bin',
-  'resources/app.asar',
-];
+export function requiredRuntimeFilesFor(target, arch) {
+  const fw = target.frameworkResourcesRelative;
+  const fwFiles = requiredElectronRuntimeFilesFor(target.platform, arch).map((f) => (fw ? `${fw}/${f}` : f));
+  return [
+    ...fwFiles,
+    `${target.resourcesRelative}/app.asar`,
+    ...requiredExtraResourcesFor(target),
+  ];
+}
 
-/**
- * asarUnpack 产物必须真实落盘（见两份配置的 asarUnpack 通配项）。
- *
- * 为什么单列一条：`out/main/index.js` 顶层 `import * as pty from "@lydell/node-pty"`
- * 是**急切**导入，主进程加载期就要解析它。而 asar 头里这些条目被标成 unpacked，
- * 解析走的是 `resources/app.asar.unpacked/...` 实体路径 —— 目录缺失时 Electron 抛
- * `ENOENT ... app.asar.unpacked/node_modules/@lydell/node-pty/package.json`，
- * 主进程在 app ready 之前就死，只弹一个「A JavaScript error occurred in the main
- * process」模态框（无窗口、无托盘、无中继）。
- *
- * 2026-10-02 实测坐实：`dist/win-unpacked` 被中断的打包掏空后，缺的正是这个目录；
- * 精确复刻该目录状态启动 → 必弹 Error 框；补回该目录 → 正常启动。
- * 而当时的 verifyArtifact 判据里**没有它**，故拦不住。
- *
- * 路径取 `TARGET.nativeUnpackedEntries`（与占用探测面共用同一份，防两处各写一份漂移）：
- * Linux 产物里是 `@lydell/node-pty-linux-x64/pty.node`（本机 dist/linux-unpacked 实测）。
- *
- * 命中判定走 `hasUnpackedEntry`（候选落位而非单一路径）：npm 把平台二进制装成 hoisted 还是
- * 嵌在 `@lydell/node-pty/node_modules/` 下由安装决定，产物只是照搬。**两处都缺**才判缺失 ——
- * 那才是「pty.node 真没进包」的致命形态；按单一路径卡会把合法产物误判成残骸并阻断发版。
- */
-function verifyArtifact() {
-  const outDir = appOutDirFrom(ROOT, TARGET);
-  const rerun = TARGET.platform === DEFAULT_PACK_TARGET.platform ? 'npm run pack:dir' : 'npm run pack:dir:linux';
-  // 打包刚跑完就必须有产物目录 —— 不存在说明 builder 没产出目标平台的解包目录（配置选错 /
-  // 目标被吞掉 / 目录被清理），**不是**「无需校验」。曾经这里直接 return，缺产物一律绿：
-  // 打包失败也报 done，下游把空产物当成功产物发出去。
+function rerunHintFor(target, arch) {
+  if (target.platform === 'darwin') return arch === 'x64' ? 'npm run pack:dir:mac -- --x64' : 'npm run pack:dir:mac';
+  if (target.platform === 'linux') return 'npm run pack:dir:linux';
+  return 'npm run pack:dir';
+}
+
+export function verifyArtifactAt(outDir, target, arch) {
+  const rerun = rerunHintFor(target, arch);
   if (!existsSync(outDir)) {
     throw new Error(
-      `产物目录不存在：${outDir}（${TARGET.label}，配置 ${TARGET.configFile}）——打包没有产出目标平台的解包目录，` +
-        `不能按成功处理。请检查 ${TARGET.configFile} 与其 extends 的父配置里的 directories.output、` +
-        `builder 是否真的带上了 ${TARGET.builderFlag}，然后重跑 ${rerun}`,
+      `产物目录不存在：${outDir}（${target.label}，配置 ${target.configFile}）——打包没有产出目标平台的解包目录，` +
+        `不能按成功处理。请检查 ${target.configFile} 与其 extends 的父配置里的 directories.output、` +
+        `builder 是否真的带上了 ${target.builderFlag}，然后重跑 ${rerun}`,
     );
   }
-  const missing = [TARGET.executableName, ...REQUIRED_RUNTIME_FILES].filter((f) => !existsSync(join(outDir, f)));
-  // 必须动态读取 TARGET.nativeUnpackedEntries（不得在模块顶层缓存默认值，否则 --linux 会错验 Windows 二进制）。
-  missing.push(...TARGET.nativeUnpackedEntries.filter((f) => !hasUnpackedEntry(outDir, f)));
-  // locales 非空：半拷贝时它常是空目录（好产物 55 个 .pak）。
+  const missing = [target.executableRelative ?? target.executableName, ...requiredRuntimeFilesFor(target, arch)].filter(
+    (f) => !existsSync(join(outDir, f)),
+  );
+  // 必须动态读取目标平台（与架构）的 nativeUnpackedEntries，避免跨平台/跨架构误验。
+  missing.push(...nativeUnpackedEntriesFor(target, arch).filter((f) => !hasUnpackedEntry(outDir, f)));
+  // locales 非空：Windows/Linux 是 locales/*.pak，macOS 是 Electron Framework Resources/*.lproj。
+  const localesDir = join(outDir, target.localesRelative ?? 'locales');
+  const localeSuffix = target.localeEntrySuffix ?? '.pak';
   let localeCount = 0;
   try {
-    localeCount = readdirSync(join(outDir, 'locales')).length;
+    localeCount = readdirSync(localesDir).filter((name) => name.endsWith(localeSuffix)).length;
   } catch {
     /* 目录不存在按 0 处理 */
   }
   if (missing.length === 0 && localeCount > 0) {
-    console.log(`[dist] 产物完整性校验通过（${TARGET.label}：locales ${localeCount} 项）`);
+    const archNote = arch ? `/${arch}` : '';
+    console.log(`[dist] 产物完整性校验通过（${target.label}${archNote}：locales ${localeCount} 项）`);
     return;
   }
   const detail = [
     missing.length ? `缺 ${missing.join(', ')}` : '',
-    localeCount === 0 ? 'locales/ 为空' : '',
+    localeCount === 0 ? `${target.localesRelative ?? 'locales'}/ 无 ${localeSuffix}` : '',
   ]
     .filter(Boolean)
     .join('；');
   throw new Error(`产物不完整（${outDir}：${detail}）——多半是上一次打包被中断留下的半拷贝目录。请重跑 ${rerun}`);
+}
+
+function assertDarwinSourceNativePty(archs) {
+  if (process.platform !== 'darwin' || TARGET.platform !== 'darwin') return;
+  for (const arch of archs) {
+    const pkgDir = `@lydell/node-pty-darwin-${arch}`;
+    const hoisted = resolve(ROOT, 'node_modules', pkgDir, 'pty.node');
+    const nested = resolve(ROOT, 'node_modules', '@lydell/node-pty/node_modules', pkgDir, 'pty.node');
+    if (!existsSync(hoisted) && !existsSync(nested)) {
+      throw new Error(
+        `macOS ${arch} 构建缺少源生原生包 ${pkgDir}/pty.node（electron-builder 配置了 npmRebuild: false，交叉架构不会自动下载）。` +
+          `请在独立 CI job 或本地安装对应平台包后重试（例：npm ci --os=darwin --cpu=${arch}），或指定单架构 --${process.arch === 'x64' ? 'x64' : 'arm64'}。`,
+      );
+    }
+  }
+}
+
+function verifyArtifact(archs) {
+  for (const arch of archs) {
+    const outDir = appOutDirFrom(ROOT, { platform: TARGET.platform, configFile: TARGET.configFile, arch });
+    verifyArtifactAt(outDir, TARGET, arch);
+  }
 }
 
 async function main() {
@@ -718,10 +743,13 @@ async function main() {
   FULL_TEST = parsed.fullTest;
   RELEASE_ENTRY = parsed.releaseEntry;
 
+  const effectiveArchs = parsed.archs;
+  const outDirLabels = effectiveArchs.map((arch) => appOutDirNameFor(TARGET.platform, arch)).join(', ');
+
   /** pack:dir 告警档失败段：前置检查后打印一次，产物完成后再打印一次（防被构建日志冲掉）。 */
   let advisoryFailures = [];
   try {
-    console.log(`\n[dist] 目标平台：${TARGET.label}（配置 ${TARGET.configFile}，产物目录 ${TARGET.appOutDirName}）`);
+    console.log(`\n[dist] 目标平台：${TARGET.label}（配置 ${TARGET.configFile}，产物目录 ${outDirLabels}）`);
     // 占用闸口第一道：排在**所有耗时前置检查之前** —— 本仓常态就是「应用正从产物目录运行」，
     // 而探测只要毫秒级；放最后等于让用户先等几分钟（typecheck + 构建 + 移动端构建）才被告知
     // 「请先关掉程序」。
@@ -731,10 +759,11 @@ async function main() {
           '占用状态下打包可能留下「被掏空但没重建」的残骸',
       );
     } else {
-      assertOutputDirFree(ROOT, TARGET);
+      for (const arch of effectiveArchs) assertOutputDirFree(ROOT, { ...TARGET, arch });
     }
     if (parsed.check) {
-      console.log(`[dist] 占用探测通过（${TARGET.label}，目录 ${appOutDirFrom(ROOT, TARGET)}）`);
+      const checkDirs = effectiveArchs.map((arch) => appOutDirFrom(ROOT, { ...TARGET, arch })).join(', ');
+      console.log(`[dist] 占用探测通过（${TARGET.label}，目录 ${checkDirs}）`);
       return;
     }
     if (SKIP_CHECKS) {
@@ -780,14 +809,17 @@ async function main() {
     // 破坏性步骤（electron-builder 会先 emptyDir 掏空 appOutDir）之前的**最后一道**前置闸口：
     // 上面几步耗时几分钟，用户完全可能在这期间把应用启动起来 —— 故再探一次（探测毫秒级，重复
     // 调用无副作用），绝不带着占用开一次会掏空产物的打包。
-    if (!SKIP_LOCK_GATE) assertOutputDirFree(ROOT, TARGET);
+    if (!SKIP_LOCK_GATE) {
+      for (const arch of effectiveArchs) assertOutputDirFree(ROOT, { ...TARGET, arch });
+    }
+    assertDarwinSourceNativePty(effectiveArchs);
     await run('electron-builder', ELECTRON_BUILDER_BIN, [...configArgs(), ...electronDistArgs(), ...builderArgs()]);
     // electron-builder 已清空并重建 appOutDir：把 exe 旁数据目录权威指针补回来
     // （产物 zip/安装包在上一步已生成，不会带上本机专属指针）。仅 Windows 有这枚指针。
     restoreDataPathPointer();
     // 最后一道：确认产物不是被中断留下的半拷贝目录（缺运行时文件时阻断，别让它
     // 冒充成功产物流出去）。
-    verifyArtifact();
+    verifyArtifact(effectiveArchs);
     console.log(formatDoneLine(advisoryFailures));
     reportAdvisoryFailures(advisoryFailures);
   } catch (error) {

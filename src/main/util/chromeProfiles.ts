@@ -59,6 +59,30 @@ export function browserSpecs(): BrowserSpec[] {
         kind: 'chrome',
       },
       {
+        label: 'Chrome Beta',
+        exe: '/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta',
+        profileDir: join(home, 'Library', 'Application Support', 'Google', 'Chrome Beta'),
+        kind: 'chrome',
+      },
+      {
+        label: 'Chrome Canary',
+        exe: '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
+        profileDir: join(home, 'Library', 'Application Support', 'Google', 'Chrome Canary'),
+        kind: 'chrome',
+      },
+      {
+        label: 'Chromium',
+        exe: '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        profileDir: join(home, 'Library', 'Application Support', 'Chromium'),
+        kind: 'chromium',
+      },
+      {
+        label: 'Brave',
+        exe: '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+        profileDir: join(home, 'Library', 'Application Support', 'BraveSoftware', 'Brave-Browser'),
+        kind: 'chromium',
+      },
+      {
         label: 'Edge',
         exe: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
         profileDir: join(home, 'Library', 'Application Support', 'Microsoft Edge'),

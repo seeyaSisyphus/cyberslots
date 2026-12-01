@@ -108,4 +108,21 @@ describe('npmNodeModulesRoots 平台/env 注入', () => {
     const roots = npmNodeModulesRoots({ platform: 'linux', env: { Path: '/opt/NODEJS' } });
     expect(roots.map(pathKeyOf)).not.toContain(pathKeyOf('/opt/NODEJS/node_modules'));
   });
+
+  it('注入 darwin：包含 Homebrew / MacPorts / Bun / NPM_CONFIG_PREFIX global roots', () => {
+    const roots = npmNodeModulesRoots({
+      platform: 'darwin',
+      env: {
+        PATH: '/opt/homebrew/bin:/usr/bin',
+        HOME: '/Users/alice',
+        NPM_CONFIG_PREFIX: '/Users/alice/.npm-custom',
+      },
+    });
+    const keys = roots.map(pathKeyOf);
+    expect(keys).toContain(pathKeyOf('/opt/homebrew/lib/node_modules'));
+    expect(keys).toContain(pathKeyOf('/opt/local/lib/node_modules'));
+    expect(keys).toContain(pathKeyOf('/Users/alice/.npm-custom/lib/node_modules'));
+    expect(keys).toContain(pathKeyOf('/Users/alice/.bun/install/global/node_modules'));
+    expect(keys).toContain(pathKeyOf('/Users/alice/.npm-global/lib/node_modules'));
+  });
 });

@@ -191,12 +191,13 @@ export default function App(): JSX.Element {
   }, []);
 
 
-  // 全局快捷键（会话/看板/新建会话页均生效）：Ctrl+D 打开总控台、Ctrl+N
-  // 新建会话、Ctrl+` 折叠/展开侧栏、Ctrl+, 打开设置。跳过终端焦点 ——
-  // 终端里 Ctrl+D 是 shell EOF、Ctrl+N 是下一条历史命令，必须透传给 xterm。
+  // 全局快捷键（会话/看板/新建会话页均生效）：Win/Linux Ctrl+ / macOS Cmd+。
+  // 跳过终端焦点 —— 终端里 Ctrl+D/N 必须透传给 xterm；macOS 也保留原生菜单 Settings 事件入口。
   useEffect(() => {
+    const isMac = window.cyberslots.platform === 'darwin';
     const onKey = (e: KeyboardEvent): void => {
-      if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
+      const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (!mod || e.altKey) return;
       // 键盘 auto-repeat 一律丢弃：本处理器里的 Ctrl+F 是**取反**语义，长按会以 OS
       // 重复率（~30/s）反复翻转，松手落点取决于重复次数的奇偶 —— 用户看到的就是
       // 「我明明按了一下关掉，它自己又弹出来了」（2026-09-25 用户实测反馈）。
@@ -204,6 +205,13 @@ export default function App(): JSX.Element {
       const el = e.target as HTMLElement | null;
       if (el?.closest?.('.xterm')) return;
       const key = e.key.toLowerCase();
+      // macOS 用 Cmd+Shift+B 折叠/展开侧栏，避开系统 Cmd+` 同应用切窗热键（弹窗↔主窗）。
+      if (isMac && e.shiftKey && key === 'b') {
+        e.preventDefault();
+        useChatStore.getState().toggleSidebar();
+        return;
+      }
+      if (e.shiftKey) return;
       // 文件编辑器 CodeMirror 有自己的 Ctrl+F 搜索面板，不拦截。
       if (key === 'f' && el?.closest?.('.cm-editor')) return;
       // 文件预览（含编辑/预览态，文本已就绪）同样让路：FilePreview 自带
@@ -218,7 +226,7 @@ export default function App(): JSX.Element {
       } else if (key === 'n') {
         e.preventDefault();
         useChatStore.getState().openNewSession();
-      } else if (key === '`') {
+      } else if (!isMac && key === '`') {
         e.preventDefault();
         useChatStore.getState().toggleSidebar();
       } else if (key === ',') {
@@ -230,8 +238,15 @@ export default function App(): JSX.Element {
         useChatStore.getState().setSearchPanelOpen(open, 'hotkey');
       }
     };
+    const onOpenSettings = (): void => {
+      useChatStore.getState().openSettings();
+    };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('cyberslots:open-settings', onOpenSettings);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('cyberslots:open-settings', onOpenSettings);
+    };
   }, []);
 
   // 赛马切片独立初始化（订阅 race:event + 拉取持久化赛马列表）。

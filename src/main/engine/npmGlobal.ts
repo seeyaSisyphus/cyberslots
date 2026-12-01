@@ -85,8 +85,63 @@ export function npmNodeModulesRoots(options: NpmGlobalRootsOptions = {}): string
 
   // 3) Common POSIX roots.
   if (platform !== 'win32') {
+    if (platform === 'darwin') {
+      push('/opt/homebrew/lib/node_modules');
+      push('/opt/local/lib/node_modules');
+      if (env.HOME) {
+        const darwinPnpmGlobal = ops.join(env.HOME, 'Library', 'pnpm', 'global');
+        try {
+          for (const name of readdirSync(darwinPnpmGlobal)) {
+            push(ops.join(darwinPnpmGlobal, name, 'node_modules'));
+          }
+        } catch {
+          /* pnpm not installed */
+        }
+      }
+      const fnmBases = [
+        env.FNM_DIR ? ops.join(env.FNM_DIR, 'node-versions') : undefined,
+        env.HOME ? ops.join(env.HOME, 'Library', 'Application Support', 'fnm', 'node-versions') : undefined,
+        env.HOME ? ops.join(env.HOME, '.local', 'share', 'fnm', 'node-versions') : undefined,
+      ].filter((v): v is string => Boolean(v));
+      for (const fnmBase of fnmBases) {
+        try {
+          for (const ver of readdirSync(fnmBase)) {
+            push(ops.join(fnmBase, ver, 'installation', 'lib', 'node_modules'));
+          }
+        } catch {
+          /* fnm not installed */
+        }
+      }
+      const nvmNodes = env.NVM_DIR
+        ? ops.join(env.NVM_DIR, 'versions', 'node')
+        : env.HOME
+          ? ops.join(env.HOME, '.nvm', 'versions', 'node')
+          : undefined;
+      if (nvmNodes) {
+        try {
+          for (const ver of readdirSync(nvmNodes)) {
+            push(ops.join(nvmNodes, ver, 'lib', 'node_modules'));
+          }
+        } catch {
+          /* nvm not installed */
+        }
+      }
+    }
     push('/usr/local/lib/node_modules');
     push('/usr/lib/node_modules');
+    push(env.NPM_CONFIG_PREFIX ? ops.join(env.NPM_CONFIG_PREFIX, 'lib', 'node_modules') : undefined);
+    const bunRoot = env.BUN_INSTALL || (env.HOME ? ops.join(env.HOME, '.bun') : undefined);
+    push(bunRoot ? ops.join(bunRoot, 'install', 'global', 'node_modules') : undefined);
+    if (env.PNPM_HOME) {
+      const pnpmHomeGlobal = ops.join(env.PNPM_HOME, 'global');
+      try {
+        for (const name of readdirSync(pnpmHomeGlobal)) {
+          push(ops.join(pnpmHomeGlobal, name, 'node_modules'));
+        }
+      } catch {
+        /* pnpm not installed */
+      }
+    }
     push(env.HOME ? ops.join(env.HOME, '.npm-global', 'lib', 'node_modules') : undefined);
     // PATH entries like <prefix>/bin → common npm layout <prefix>/lib/node_modules.
     for (const entry of entries) {

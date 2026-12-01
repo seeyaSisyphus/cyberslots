@@ -9,6 +9,7 @@
  */
 
 import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 import * as pty from '@lydell/node-pty';
 import type { IPty } from '@lydell/node-pty';
@@ -66,7 +67,10 @@ export class TerminalService {
       name: 'xterm-256color',
       cols: 80,
       rows: 24,
-      cwd: cwd && existsSync(cwd) ? cwd : process.env.USERPROFILE || process.cwd(),
+      cwd:
+        cwd && existsSync(cwd)
+          ? cwd
+          : process.env.USERPROFILE || (existsSync(homedir()) ? homedir() : process.cwd()),
         env: process.env as Record<string, string>,
       });
     } catch (err) {

@@ -5,9 +5,9 @@
  *   ┌────────────────────── 本文件（门面 + 生产装配） ──────────────────────┐
  *   │  ① 按 `process.platform` 选一个后端；② 未打包/未知平台 → supported:false；│
  *   │  ③ 把结果投影成 `LoginItemStatus`（IPC 形状与历史 `windowState` 完全一致）。│
- *   └───────────────┬───────────────────────────┬──────────────────────────┘
- *       autostart/backends.ts              autostart/linux.ts
- *       （Windows 品牌登录项 / macOS 薄后端）  （XDG，复用 linuxAutostart 真源）
+ *   └───────────────┬──────────────────────┬──────────────────────┬────────┘
+ *       autostart/backends.ts      autostart/linux.ts     autostart/darwin.ts
+ *       （Windows 品牌登录项）     （XDG autostart）     （LaunchAgent plist）
  *
  * 历史：Windows 登录项（契约 166）、Linux XDG 分支（契约 392）与 Darwin 的
  * Electron `openAtLogin` 原先混在 `windowState.ts` 里；现已拆到后端，`windowState`
@@ -20,16 +20,23 @@ import { log } from '../log/logger';
 import type { AutostartBackend, LoginItemStatus } from './autostart/core';
 import { createAutostartFacade } from './autostart/core';
 import {
-  createDarwinAutostartBackend,
+  BRANDED_LOGIN_ITEM_NAME,
+  LEGACY_LOGIN_ITEM_NAMES,
   createWindowsAutostartBackend,
   type LoginItemHost,
 } from './autostart/backends';
+import { createDarwinLaunchAgentBackend, type DarwinAutostartBackendPorts } from './autostart/darwin';
 import { createLinuxAutostartBackend, type LinuxAutostartPorts } from './autostart/linux';
+import {
+  darwinAutostartEnabled,
+  healDarwinAutostart,
+  setDarwinAutostartEnabled,
+} from './darwinAutostart';
 import { healLinuxAutostart, linuxAutostartEnabled, setLinuxAutostartEnabled } from './linuxAutostart';
 
 export type { LoginItemStatus } from './autostart/core';
 
-/** Electron `app` 的登录项适配层（只在 Windows/macOS 后端实际调用时才碰系统）。 */
+/** Electron `app` 的登录项适配层（只在 Windows 后端或 macOS 清旧登录项时触及）。 */
 const loginItemHost: LoginItemHost = {
   isPackaged: () => app.isPackaged,
   getLoginItemSettings: () => app.getLoginItemSettings(),
@@ -44,6 +51,25 @@ const linuxPorts: LinuxAutostartPorts = {
   heal: healLinuxAutostart,
 };
 
+/** macOS 端口接 LaunchAgent 真源；关闭自启时顺手清掉旧版 SMAppService/LoginItem。 */
+const darwinPorts: DarwinAutostartBackendPorts = {
+  isPackaged: () => app.isPackaged,
+  readEnabled: () => darwinAutostartEnabled(),
+  setEnabled: (enabled) => setDarwinAutostartEnabled(enabled),
+  heal: () => {
+    healDarwinAutostart();
+  },
+  clearLegacyLoginItems: () => {
+    for (const name of [BRANDED_LOGIN_ITEM_NAME, ...LEGACY_LOGIN_ITEM_NAMES]) {
+      try {
+        loginItemHost.setLoginItemSettings({ openAtLogin: false, name });
+      } catch {
+        // Ignore legacy login item cleanup errors when running without SMAppService entitlement.
+      }
+    }
+  },
+};
+
 /** 生产装配：只认 win32 / linux / darwin；未知平台返回 null（门面回 supported:false）。 */
 function backendForPlatform(platform: string): AutostartBackend | null {
   switch (platform) {
@@ -52,7 +78,7 @@ function backendForPlatform(platform: string): AutostartBackend | null {
     case 'linux':
       return createLinuxAutostartBackend(linuxPorts);
     case 'darwin':
-      return createDarwinAutostartBackend(loginItemHost);
+      return createDarwinLaunchAgentBackend(darwinPorts);
     default:
       return null;
   }
@@ -81,7 +107,8 @@ export function setLoginItemEnabled(enabled: boolean): LoginItemStatus {
  * 启动期幂等自愈（`index.ts` 只调用这一个入口）：
  *  - Windows：AUMID 值名兜底 → 品牌值名迁移（已停用的不复活）；
  *  - Linux：AppImage 升级/挪目录后 Exec 漂移重写（条目不存/已停用不触碰）；
- *  - macOS / 未知平台 / 开发模式：无操作。
+ *  - macOS：LaunchAgent `.app` 挪目录/升级后 ProgramArguments 漂移重写（已停用不复活）；
+ *  - 未知平台 / 开发模式：无操作。
  */
 export function healAutostart(): void {
   facade.healAutostart();
