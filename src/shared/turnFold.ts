@@ -871,6 +871,9 @@ export function hasInFlightTurn<T extends StreamMsg>(messages: T[]): boolean {
     // 会话公告与透明 plan（空条目 / sessionLevel / turnId<=0）可以在 turn_end 前后到达，
     // 均不落对话流、不开启新回合。
     if (m.kind === 'system' || isTransparentPlanMsg(m)) continue;
+    // 已作答/已结清的审批卡在 buildStream 里整行不渲染，且外部审批（browser/computer）
+    // 固定带 turnId: 0，不得拖累后续已封口回合误判仍在途。
+    if (m.kind === 'permission' && m.answeredOptionId !== undefined) continue;
     // 已收口的 compact 纯记录卡在多引擎下走 `!showStats`（不产出 turn_end）或借用前一回合号，
     // 一旦退出活跃态即视为已收口，不得让后续已封口回合被倒扫误判为仍在途。
     if (m.kind === 'tool_call' && toolPresentationOf(m) === 'compact' && !isToolCallActive(m)) continue;

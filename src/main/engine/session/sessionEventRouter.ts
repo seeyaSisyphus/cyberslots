@@ -377,6 +377,38 @@ export class SessionEventRouter {
     return `${sessionId}\u0000${messageId}`;
   }
 
+  private foldMessageSafely(
+    sessionId: string,
+    event: EngineEvent,
+    errorMsg: string,
+  ): { ops?: MessageOp[]; failed: boolean } {
+    if (!this.host.sessions.has(sessionId)) return { failed: false };
+    try {
+      return {
+        ops: this.host.messageStore.fold(sessionId, event, this.foldCtxFor(sessionId, event)),
+        failed: false,
+      };
+    } catch (err) {
+      this.runtimeFolds.delete(sessionId);
+      log.error('session', errorMsg, { sessionId, type: event.type }, err);
+      return { failed: true };
+    }
+  }
+
+  private foldRuntimeSafely(
+    sessionId: string,
+    event: EngineEvent,
+    errorMsg: string,
+  ): { runtimePatch?: RuntimeFoldWirePatch; failed: boolean } {
+    try {
+      return { runtimePatch: this.nextRuntimePatch(sessionId, event), failed: false };
+    } catch (err) {
+      this.runtimeFolds.delete(sessionId);
+      log.error('session', errorMsg, { sessionId, type: event.type }, err);
+      return { failed: true };
+    }
+  }
+
   forward(sessionId: string, event: EngineEvent): EngineEventEnvelope {
     if (event.type === 'steer.cancelled') {
       const marker = this.host.steerCancelInFlight.get(this.steerCancelKey(sessionId, event.messageId));
@@ -388,16 +420,9 @@ export class SessionEventRouter {
     if (isSwarmSnapshotTriggerEvent(event)) {
       void this.host.refreshSwarmSnapshot?.(sessionId).catch(() => undefined);
     }
-    let ops: MessageOp[] | undefined;
-    let foldFailed = false;
-    if (this.host.sessions.has(sessionId)) {
-      try {
-        ops = this.host.messageStore.fold(sessionId, event, this.foldCtxFor(sessionId, event));
-      } catch (err) {
-        foldFailed = true;
-        log.error('session', 'message fold failed', { sessionId, type: event.type }, err);
-      }
-    }
+    const msgFold = this.foldMessageSafely(sessionId, event, 'message fold failed');
+    const ops = msgFold.ops;
+    let foldFailed = msgFold.failed;
     if (event.type === 'turn.started') {
       const ownership = this.host.turnOrdering.completeTurnStart(sessionId, event, ops, !!this.host.sessions.get(sessionId)?.starting);
       const epoch = this.host.sessions.get(sessionId)?.adapterEpoch ?? 0;
@@ -417,13 +442,9 @@ export class SessionEventRouter {
     const stamp = this.sequencer.next(sessionId, 'session');
     let runtimePatch: RuntimeFoldWirePatch | undefined;
     if (!foldFailed) {
-      try {
-        runtimePatch = this.nextRuntimePatch(sessionId, event);
-      } catch (err) {
-        foldFailed = true;
-        this.runtimeFolds.delete(sessionId);
-        log.error('session', 'runtime fold failed', { sessionId, type: event.type }, err);
-      }
+      const rtFold = this.foldRuntimeSafely(sessionId, event, 'runtime fold failed');
+      foldFailed = rtFold.failed;
+      runtimePatch = rtFold.runtimePatch;
     }
     const envelope: EngineEventEnvelope = {
       sessionId,
@@ -470,26 +491,43 @@ export class SessionEventRouter {
     }
   }
 
-  /** 外发旁路入口（BrowserService / ComputerService 工具审批等）：统一盖 monotonic 序并走旁路 tap。 */
+  /** 外发旁路入口（BrowserService / ComputerService 工具审批等）：补通知/消息折叠与序戳并走旁路 tap。 */
   emitExternalEnvelope(raw: EngineEventEnvelope): EngineEventEnvelope {
+    // Flush buffered session-lane events first so Desktop receives prior anchors (e.g. tool_call)
+    // before this tool-approval envelope's message ops depend on their afterId.
+    this.flushBatchNow();
     const lane: EngineEventLane = raw.lane ?? 'tool-approval';
-    const stamp = this.sequencer.next(raw.sessionId, lane);
-    let runtimePatch = raw.runtimePatch;
-    let resync = raw.resync;
-    if (!runtimePatch) {
-      try {
-        runtimePatch = this.nextRuntimePatch(raw.sessionId, raw.event);
-      } catch (err) {
-        resync = true;
-        this.runtimeFolds.delete(raw.sessionId);
-        log.error('session', 'external runtime fold failed', { sessionId: raw.sessionId, type: raw.event.type }, err);
+    const live = this.host.sessions.get(raw.sessionId);
+    const { ops: rawOps, runtimePatch: rawRuntimePatch, digest: rawDigest, resync: rawResync, ...rest } = raw;
+    let resync = Boolean(rawResync);
+    if (resync) this.runtimeFolds.delete(raw.sessionId);
+    let ops = rawOps;
+    if (!resync && live) {
+      // Notify before folding so requestId dedupe compares only against prior messages.
+      this.maybeNotify(live.meta, raw.event);
+      if (ops === undefined) {
+        const msgFold = this.foldMessageSafely(raw.sessionId, raw.event, 'external message fold failed');
+        if (msgFold.failed) resync = true;
+        else ops = msgFold.ops;
+      }
+      if (!resync && ops?.length && !this.host.turnOpen.has(raw.sessionId)) {
+        this.host.messageStore.flush(raw.sessionId);
       }
     }
+    const stamp = this.sequencer.next(raw.sessionId, lane);
+    let runtimePatch = rawRuntimePatch;
+    if (!resync && live && !runtimePatch) {
+      const rtFold = this.foldRuntimeSafely(raw.sessionId, raw.event, 'external runtime fold failed');
+      if (rtFold.failed) resync = true;
+      else runtimePatch = rtFold.runtimePatch;
+    }
     const envelope: EngineEventEnvelope = {
-      ...raw,
+      ...rest,
       ...stamp,
       ...(resync ? { resync: true } : {}),
-      ...(runtimePatch ? { runtimePatch } : {}),
+      ...(!resync && ops?.length ? { ops } : {}),
+      ...(!resync && runtimePatch ? { runtimePatch } : {}),
+      ...(!resync && rawDigest ? { digest: rawDigest } : {}),
     };
     this.domainEvents.emitEnvelopeBatch([envelope]);
     const target = this.host.getTarget();

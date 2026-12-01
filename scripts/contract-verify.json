@@ -4121,6 +4121,32 @@
         "src/main/engine/omp/ompTurnLifecycle.ts",
         "src/main/remote/settingsProjection.ts"
       ]
+    },
+    "749": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/sessionEventRouter.errorIsolation.test.ts",
+        "src/renderer/src/store/desktopEventProjector.test.ts",
+        "src/shared/turnFold.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionEventRouter.ts",
+        "src/main/engine/messageStore.ts",
+        "src/main/computer/ComputerService.ts",
+        "src/main/browser/BrowserService.ts"
+      ]
+    },
+    "750": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/pi/piMcp.test.ts",
+        "src/main/infra/mcpServerScript.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/pi/piMcp.ts",
+        "src/main/infra/mcpServerScript.ts",
+        "src/main/xagent/agentsMcpProvider.ts"
+      ]
     }
   }
 }

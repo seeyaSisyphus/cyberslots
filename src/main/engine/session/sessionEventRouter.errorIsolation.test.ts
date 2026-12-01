@@ -6,7 +6,9 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 
-import type { EngineEventEnvelope, SessionMeta, TowerSnapshot } from '@shared/types';
+import { foldMessages } from '@shared/messageFold';
+import { applyOpsTolerant, diffMessages } from '@shared/messageOps';
+import type { EngineEventEnvelope, SessionMeta, TowerSnapshot, UnifiedMessage } from '@shared/types';
 import { SessionEventRouter, type EventRouterHost } from './sessionEventRouter';
 import type { LiveSession } from './sessionTypes';
 
@@ -51,11 +53,16 @@ function emptyTower(): TowerSnapshot {
 
 function makeRouterHarness(opts: {
   fold?: EventRouterHost['messageStore']['fold'];
+  flush?: EventRouterHost['messageStore']['flush'];
   tap?: (batch: EngineEventEnvelope[]) => void;
+  notify?: EventRouterHost['notify'];
+  getMessages?: EventRouterHost['getMessages'];
+  questionNotify?: boolean;
 }) {
   let batchQueue: EngineEventEnvelope[] = [];
   let batchTimer: ReturnType<typeof setTimeout> | null = null;
   const sentPayloads: EngineEventEnvelope[][] = [];
+  const rawSent: Array<EngineEventEnvelope | EngineEventEnvelope[]> = [];
 
   const host: EventRouterHost = {
     sessions: new Map([
@@ -65,14 +72,14 @@ function makeRouterHarness(opts: {
     settings: {
       get: () => ({
         errorRetry: { enabled: false, maxAttempts: 0, initialDelayMs: 0, maxDelayMs: 0, jitterRatio: 0 },
-        notifications: { taskComplete: false, question: false, error: false },
+        notifications: { taskComplete: false, question: opts.questionNotify ?? false, error: false },
         language: 'zh',
       }),
     },
     messageStore: {
       fold: opts.fold ?? (() => []),
       append: () => undefined,
-      flush: () => undefined,
+      flush: opts.flush ?? (() => undefined),
       snapshot: async () => undefined,
       digestOf: () => '1:m1:2',
     },
@@ -125,9 +132,10 @@ function makeRouterHarness(opts: {
       isDestroyed: () => false,
       send: (_channel, payload) => {
         sentPayloads.push(payload as EngineEventEnvelope[]);
+        rawSent.push(payload as EngineEventEnvelope | EngineEventEnvelope[]);
       },
     }),
-    notify: () => undefined,
+    notify: opts.notify ?? (() => undefined),
     uniqueWorktreeEntries: () => [],
     getBatchQueue: () => batchQueue,
     setBatchQueue: (q) => {
@@ -154,7 +162,7 @@ function makeRouterHarness(opts: {
     sweepIdleAdapters: () => undefined,
     flushEngineSubagentApply: () => undefined,
     deliverSessionSystemNote: () => undefined,
-    getMessages: () => [],
+    getMessages: opts.getMessages ?? (() => []),
     seedHistoryFor: async () => undefined,
     noteRuntimeSnap: () => undefined,
     syncContextWindowForModel: () => undefined,
@@ -179,7 +187,7 @@ function makeRouterHarness(opts: {
   if (opts.tap) {
     router.domainEvents.onEnvelopeBatch((batch) => opts.tap?.([...batch]));
   }
-  return { router, sentPayloads };
+  return { router, sentPayloads, rawSent };
 }
 
 describe('SessionEventRouter error isolation', () => {
@@ -252,5 +260,213 @@ describe('SessionEventRouter error isolation', () => {
     expect(batch[0]!.runtimePatch).toBeUndefined();
     expect(batch[1]!.sessionId).toBe('s2');
     expect(batch[1]!.runtimePatch?.usage).toEqual({ used: 100, size: 2000 });
+  });
+
+  it('emitExternalEnvelope 先排空 session 批次、通知并折叠 ops，且 permission.resolved 原位结清', () => {
+    let storeMsgs: UnifiedMessage[] = [];
+    let viewMsgs: UnifiedMessage[] = [];
+    const tapped: EngineEventEnvelope[] = [];
+    const notify = vi.fn(() => {
+      // notify MUST observe prior messages only (before permission card folds in)
+      expect(storeMsgs.some((m) => m.kind === 'permission')).toBe(false);
+    });
+    const flush = vi.fn();
+
+    const { router, rawSent } = makeRouterHarness({
+      questionNotify: true,
+      notify,
+      flush,
+      getMessages: () => storeMsgs,
+      tap: (batch) => tapped.push(...batch),
+      fold: (_sid, ev, ctx) => {
+        const next = foldMessages(storeMsgs, ev, ctx);
+        const ops = diffMessages(storeMsgs, next);
+        storeMsgs = next;
+        return ops;
+      },
+    });
+
+    // Queue a session-lane tool_call without flushing it yet.
+    router.forward('s1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'call-click',
+      title: 'computer click',
+      status: 'in_progress',
+    });
+    expect(rawSent).toHaveLength(0);
+
+    // Emit external permission.request (e.g. ComputerService / BrowserService) immediately.
+    const reqEnv = router.emitExternalEnvelope({
+      sessionId: 's1',
+      ts: 2000,
+      lane: 'tool-approval',
+      event: {
+        type: 'permission.request',
+        turnId: 0,
+        requestId: 'computer:req-1',
+        isQuestion: false,
+        origin: 'computer',
+        title: 'Computer click',
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    });
+
+    expect(notify).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 's1', kind: 'question', requestId: 'computer:req-1' }));
+    expect(reqEnv.ops?.length).toBeGreaterThan(0);
+
+    // Causal order: queued session batch flushed BEFORE single external envelope.
+    expect(rawSent).toHaveLength(2);
+    expect(Array.isArray(rawSent[0])).toBe(true);
+    expect(Array.isArray(rawSent[1])).toBe(false);
+
+    // Desktop view applying flushed session batch then tool-approval ops never hits a missing anchor.
+    const onMissing = vi.fn();
+    for (const item of rawSent) {
+      const envs = Array.isArray(item) ? item : [item];
+      for (const env of envs) {
+        if (env.ops?.length) viewMsgs = applyOpsTolerant(viewMsgs, env.ops, onMissing);
+      }
+    }
+    expect(onMissing).not.toHaveBeenCalled();
+    const pendingPerm = viewMsgs.find((m) => m.kind === 'permission' && m.requestId === 'computer:req-1');
+    expect(pendingPerm).toMatchObject({
+      kind: 'permission',
+      origin: 'computer',
+    });
+    expect(pendingPerm?.kind === 'permission' ? pendingPerm.answeredOptionId : 'wrong').toBeUndefined();
+
+    // Replaying duplicate requestId must NOT notify again.
+    const dupEnv = router.emitExternalEnvelope({
+      sessionId: 's1',
+      ts: 2050,
+      lane: 'tool-approval',
+      event: {
+        type: 'permission.request',
+        turnId: 0,
+        requestId: 'computer:req-1',
+        isQuestion: false,
+        origin: 'computer',
+        title: 'Computer click',
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    });
+    expect(notify).toHaveBeenCalledTimes(1);
+    if (dupEnv.ops?.length) viewMsgs = applyOpsTolerant(viewMsgs, dupEnv.ops, onMissing);
+
+    // Resolving emits patch ops that settle both store and Desktop view, plus notifies DomainEventBus.
+    const resEnv = router.emitExternalEnvelope({
+      sessionId: 's1',
+      ts: 3000,
+      lane: 'tool-approval',
+      event: {
+        type: 'permission.resolved',
+        requestId: 'computer:req-1',
+        optionId: 'allow',
+      },
+    });
+    expect(resEnv.ops?.length).toBeGreaterThan(0);
+    viewMsgs = applyOpsTolerant(viewMsgs, resEnv.ops ?? [], onMissing);
+    expect(onMissing).not.toHaveBeenCalled();
+    expect(viewMsgs.find((m) => m.kind === 'permission' && m.requestId === 'computer:req-1')).toMatchObject({
+      answeredOptionId: 'allow',
+    });
+    expect(tapped.some((e) => e.event.type === 'permission.resolved' && e.event.requestId === 'computer:req-1')).toBe(true);
+    // Out-of-turn external approval/replay/resolution flushes messageStore immediately when ops are produced.
+    expect(flush).toHaveBeenCalledTimes(3);
+    expect(flush).toHaveBeenCalledWith('s1');
+  });
+
+  it('emitExternalEnvelope 折叠或运行时归约抛错时遵循契约 583 发 resync: true 且省略 ops/runtimePatch/digest，并清理陈旧状态与跳过非 live 会话', () => {
+    const fold = vi
+      .fn<EventRouterHost['messageStore']['fold']>()
+      .mockImplementation((_sid, ev) => {
+        if (ev.type === 'permission.request') throw new Error('external fold boom');
+        if (ev.type === 'background.tasks') return [{ op: 'appendText', id: 'm-ok', text: 'partial' }];
+        return [];
+      });
+    const notify = vi.fn();
+    const { router, rawSent } = makeRouterHarness({ fold, notify, questionNotify: true });
+
+    // Seed runtimeFolds on s1 so we can verify incoming raw.resync=true also clears it.
+    router.forward('s1', { type: 'usage.update', used: 50, size: 1000 });
+    router.flushBatchNow();
+
+    // 1) Message fold throws: resync: true strips pre-populated runtimePatch & digest.
+    const foldErrEnv = router.emitExternalEnvelope({
+      sessionId: 's1',
+      ts: 1000,
+      lane: 'tool-approval',
+      runtimePatch: { usage: { used: 9, size: 99 } },
+      digest: 'stale-digest-1',
+      event: {
+        type: 'permission.request',
+        turnId: 0,
+        requestId: 'computer:req-err-1',
+        isQuestion: false,
+        origin: 'computer',
+        title: 'Click',
+        options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+      },
+    });
+
+    expect(foldErrEnv.resync).toBe(true);
+    expect(foldErrEnv.ops).toBeUndefined();
+    expect(foldErrEnv.runtimePatch).toBeUndefined();
+    expect(foldErrEnv.digest).toBeUndefined();
+
+    // 2) Runtime fold failure after message fold succeeded forces resync: true and strips ops/runtimePatch/digest.
+    const badRuntimeEv: Parameters<SessionEventRouter['forward']>[1] = JSON.parse(
+      '{"type":"background.tasks","snapshot":null}',
+    );
+    const rtErrEnv = router.emitExternalEnvelope({
+      sessionId: 's1',
+      ts: 1100,
+      lane: 'tool-approval',
+      digest: 'stale-digest-2',
+      event: badRuntimeEv,
+    });
+    expect(rtErrEnv.resync).toBe(true);
+    expect(rtErrEnv.ops).toBeUndefined();
+    expect(rtErrEnv.runtimePatch).toBeUndefined();
+    expect(rtErrEnv.digest).toBeUndefined();
+
+    // 3) Pre-set raw.resync=true strips ops/runtimePatch/digest and clears runtimeFolds so identical usage re-emits.
+    const preResyncEnv = router.emitExternalEnvelope({
+      sessionId: 's1',
+      ts: 1150,
+      lane: 'tool-approval',
+      resync: true,
+      ops: [{ op: 'appendText', id: 'm-stale', text: 'stale' }],
+      runtimePatch: { usage: { used: 7, size: 70 } },
+      digest: 'stale-digest-3',
+      event: { type: 'usage.update', used: 50, size: 1000 },
+    });
+    expect(preResyncEnv.resync).toBe(true);
+    expect(preResyncEnv.ops).toBeUndefined();
+    expect(preResyncEnv.runtimePatch).toBeUndefined();
+    expect(preResyncEnv.digest).toBeUndefined();
+
+    const afterClearEnv = router.emitExternalEnvelope({
+      sessionId: 's1',
+      ts: 1200,
+      lane: 'tool-approval',
+      event: { type: 'usage.update', used: 50, size: 1000 },
+    });
+    expect(afterClearEnv.runtimePatch?.usage).toEqual({ used: 50, size: 1000 });
+
+    // 4) Non-live session skips notify, message fold, and runtime fold cleanly.
+    const notifyBefore = notify.mock.calls.length;
+    const missingEnv = router.emitExternalEnvelope({
+      sessionId: 'missing-session',
+      ts: 1250,
+      lane: 'tool-approval',
+      event: { type: 'usage.update', used: 88, size: 999 },
+    });
+    expect(notify).toHaveBeenCalledTimes(notifyBefore);
+    expect(missingEnv.ops).toBeUndefined();
+    expect(missingEnv.runtimePatch).toBeUndefined();
+    expect(rawSent).toHaveLength(6);
   });
 });

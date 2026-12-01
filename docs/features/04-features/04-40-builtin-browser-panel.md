@@ -638,3 +638,9 @@ SGVsbG8gd29ybGQ…
 **验证与待实测**：定向 `npx vitest run` 两批 **12 文件 / 233 例 + 4 文件 / 63 例全绿**（新增 `webTabRestoreStore.test.ts` 9 例、`webTabRestore.integration.test.ts` 2 例，`webTabLifecycle.test.ts` 扩至 4 例，`settings.test.ts` 补 `restoreTabs` 消毒 2 例；其余为 `webContextMenu` / `popupOverlay` / `captureDebugger` / `webPopupBringToFront` / `webAgentBridgeHost` / `webLru` / `BrowserServiceBuiltin` / `WebBrowserPanel.airspace` / `WebBrowserPanel.popupFocus` / `ChatView.webRail` / `i18nParity` / `i18nEnglishPurity`）；收尾复跑 6 文件 / 112 例全绿。`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0，改动文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。**待用户实测**：① 某个工作区会话开 2 个页签（含带 `?query` 的地址）后退出重启 → 该会话 Globe 高亮，打开面板页签仍在、当前页自动加载、其余带雪花休眠标记，点一下才加载；② 另一会话也开过网页，重启后不点它直接再重启 → 第二次仍在；③ 关闭内置浏览器 / 关掉最后一个页签 / 归档会话 / 关闭设置开关后重启 → 对应会话不再恢复。
 
 **行为口诀**：**「落盘的是页签集合，不是页面内存 —— 重启只还原休眠占位（`frozen` + 零 view），点开面板、切页签或导航时才建视图；LRU 只数活组，退出先 flush 再销毁」**。
+
+## 外发审批卡进桌面消息流 · 引擎侧 MCP 超时不再抢跑（功能设计遗漏补齐，2026-12-01 · 契约 749 / 750）
+
+- **背景**：browser use 的写动作审批与外发链路与 computer use 完全同构（`BrowserService` → `ApprovalBroker` → `SessionEventRouter.emitExternalEnvelope`）。排查「computer use 不可用」时确认：这条外发旁路只盖序戳与 `runtimePatch`，未做 `maybeNotify` 与 `messageStore.fold`，而桌面 `PermissionSheet` 只读 `ui[sessionId].messages` —— 因此 **browser 审批卡同样从未在桌面显示过**，也没有系统通知，用户只能等 120s 超时。
+- **改法**：`emitExternalEnvelope` 入口先 `flushBatchNow()` 排空 `'session'` 车道（`'tool-approval'` 的 `ops` 依赖前序锚点 `afterId`），再「先 `maybeNotify`（折叠前，`requestId` 去重只比对历史卡）后 `messageStore.fold` 产出 `ops`」；折叠 / 运行时归约失败按契约 583 置 `resync: true` 并省略 `ops` / `runtimePatch` / `digest`；非活跃回合产出 `ops` 后同步 `flush`。Pi 侧内置 MCP（含 `cyberslots-browser`）显式下发 `timeout` 覆盖 Pi 默认 60s（契约 750），避免引擎先于宿主审批失败。
+- **待用户实测**：内置浏览器写动作（`navigate_page` / `click` / `fill` / `screenshot` 之外的敏感项）与 `mock_route` 凭据级规则 → 桌面即时出审批卡并可正常应答；60s 后才应答不再出现 `MCP request timed out`。详见 [04-32-computer-use.md](04-32-computer-use.md) 同日小节与 [index.md](../index.md) 同日条目。

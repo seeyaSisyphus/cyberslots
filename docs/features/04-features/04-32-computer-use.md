@@ -294,3 +294,20 @@
 - 定向 `npx vitest run src/main/computer/DesktopSidecar.test.ts src/main/computer/ComputerHost.test.ts src/main/computer/ComputerService.test.ts src/main/computer/policy.test.ts src/main/browser/builtinCdpBridge.test.ts src/main/browser/BrowserServiceBuiltin.test.ts test/xagentLogEvents.skillSync.test.ts` → **7 文件 / 173 例全绿**；按契约 417 **未跑全量**。
 - `node scripts/arch-budget-guard.mjs` OK；`oxlint` 定向 0 error；`npm run typecheck`（node / web / mobile / tests 四段 + 全链静态门禁）exit 0。
 - **待用户实测**：① 同一坐标连点 / 连续滚轮不再卡 4s，`hotkey Page_Down` / `ctrl+-` / `ctrl+=` 生效（Windows 端需 `csc` 重新编译侧车）；② 正常退出后当天日志不再出现停机瞬间的 `sidecar exited` 两条 warn；③ 内置浏览器跨文档重定向不再刷 `browser.host cdp command failed`。
+
+## 2026-12-01 「computer use 不可用」根治：外发审批卡进消息流 · MCP 客户端超时预算对齐（功能设计遗漏补齐，契约 749 / 750）
+
+**背景与判据**：用户报「这个对话说 computer use 不可用」并附截图。对应 `pi` 会话（`permissionMode: default`）日志显示侧车完全健康 —— `list_windows`（read）206ms、`screenshot`（read）48ms 均成功；但三次写动作（`activate` / `click` / `click`）都在打出 `approval requested` 后走完 60s（Pi 侧 `MCP request timed out after 60000ms`）与 120s（`ApprovalBroker` `approval timed out`）双超时，且该会话消息快照里没有任何一张对应审批卡。两处证据指向同一结论：**桌面端从未收到这张卡**，问题不在侧车、不在权限档。属两处功能设计遗漏：
+
+- **① 外发审批旁路只规划了「盖序戳 + 走 tap」**：`ComputerService` / `BrowserService` 的审批经 `ApprovalBroker` → `SessionEventRouter.emitExternalEnvelope` 下发；该旁路自落地起只补 monotonic 序与 `runtimePatch`，**没有**像引擎事件那样 `maybeNotify` 与 `messageStore.fold` 产出 `ops`。而桌面 `PermissionSheet` 只从 `ui[sessionId].messages` 取待批卡、通知中心只认 `notify` —— 于是 browser / computer 审批在桌面**永不显示**，也无系统通知，用户只能盲等超时。
+- **② MCP 注入只规划「server 清单」，没规划引擎侧客户端调用超时预算**：宿主预算为「审批 120s + 工具 30s + 余量」（`MCP_SCRIPT_TIMEOUT_MS = 180_000`），而 Pi 的 `@earendil-works/pi-mcp` 单次调用默认 60s 即 abort。用户只要 60s 内没点允许，引擎侧先失败、宿主审批卡还挂着自己的 120s，表现成「工具永远报超时」。
+
+**改法**：
+
+- **外发信封与引擎事件同口径（`src/main/engine/session/sessionEventRouter.ts`）** —— `emitExternalEnvelope` 入口先 `flushBatchNow()` 排空 `'session'` 车道（`'tool-approval'` 车道的 `ops` 依赖前序锚点 `afterId`，不排空会命中桌面 missing-anchor 兜底重水合）；随后**先** `maybeNotify`（必须在折叠之前，`requestId` 去重只比对历史卡，重放不重复弹通知）**再**经与 `forward` 共用的 `foldMessageSafely` 写进权威消息库并产出 `ops` 下发。`foldMessageSafely` / `foldRuntimeSafely` 抽成一处错误隔离：任一失败按契约 583 置 `resync: true` + 清 `runtimeFolds` + 省略 `ops` / `runtimePatch` / `digest`；非 live 会话一律不折叠、不补写运行时状态；非活跃回合产出 `ops` 后同步 `messageStore.flush`（与 `injectSessionHostEvent` 同口径，硬崩不丢这 250ms 窗口）。
+- **Pi 内置 MCP 超时按 server 分档（`src/main/engine/pi/piMcp.ts`）** —— `piMcpConfigFromAcp` 的 stdio / http 配置显式写 `timeout`（Pi 该字段单位为**秒**）：`PI_ACP_MCP_TIMEOUT_SECONDS = ceil(MCP_SCRIPT_TIMEOUT_MS / 1000) + 15 = 195`（先让宿主自己收口，而不是引擎先掐断）；`cyberslots-agents` 单独用 `PI_AGENTS_MCP_TIMEOUT_SECONDS = 3660 + 15 = 3675`，对齐 `AgentsMcpProvider` 的 `3_660_000ms` 脚本预算（默认 `waitTimeoutSec = 600`、上限 3600），长阻塞 `agent_wait` 因此不会被短工具超时提前截断。用户自建注册表条目**保持 Pi 默认**（不替用户改语义）。
+- **流尾判据与呈现同口径（`src/shared/turnFold.ts`）** —— 外发审批固定 `turnId: 0`，`buildStream` 会把**已作答**审批整行过滤，但 `hasInFlightTurn` 原未同口径跳过它：审批落库后回合已 `turn_end` 仍长期判定「仍有在途回合」，双端流尾挂虚假 `Working…`。现补「已作答 `permission` 视为透明项」分支（纯代码 bug，已登记 BP-ENG-035）。
+
+**不改的边界**：120s 审批硬超时、auto/yolo 直通、plan 期间照旧审批、锁屏硬拒、`ApprovalBroker` 的 pending 生命周期与手机端 `approval.list` 对账全部原样；本轮只补「审批卡在桌面端可见」与「引擎侧超时不抢在宿主之前」。
+
+**验证与待实测**：`npm run typecheck` 四段（node / web tsc 本体 / mobile / tests）exit 0（`typecheck:web` 链上 `baseline-ratchet` 因他会话新增 `scripts/repo-pii-baseline.json` 未登记而失败，其余守卫全通过）；涉改 6 文件 `oxlint` 0/0；定向 `npx vitest run` **30 文件 / 822 例全绿**（`sessionEventRouter.errorIsolation.test.ts` 覆盖因果排空顺序、通知前置去重、`ops` 落库与 `permission.resolved` 原位结清、契约 583 的 `resync` 剥离；`piMcp.test.ts` 校验分档 `timeout`；`turnFold.test.ts` 覆盖已作答审批不造虚假在途）；按契约 417 **未跑全量**。**待用户实测**：`pi` 会话保持 `default` 档触发 `activate` / `click` → 桌面底部即时出卡（窗口失焦且开启 question 通知时同弹通知）→ 等 70–90s 再点「允许」不应再出现 60s 超时，工具正常完成并收卡；回合收尾后流尾无残留 `Working…`。

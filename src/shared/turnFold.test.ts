@@ -3174,6 +3174,33 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
       expect(hasInFlightTurn([user(1), doneTool(1), turnEnd(1, 'end_turn'), compactCard(2, 'completed')])).toBe(false);
       expect(hasInFlightTurn([user(1), doneTool(1), turnEnd(1, 'end_turn'), compactCard(2, 'in_progress')])).toBe(true);
     });
+
+    it('已作答的外部审批卡（turnId: 0）不拖累已封口回合误判仍在途；未答审批仍算在途', () => {
+      // 可失败性自检（契约 203）：删掉 hasInFlightTurn 的已答 permission 跳过分支，
+      // 下列含 permission(turnId: 0, answeredOptionId) 的已收尾断言会当场变红（hasInFlightTurn 误报 true）。
+      const extPerm = (answeredOptionId?: string) => ({
+        kind: 'permission' as const,
+        id: 'perm-ext-1',
+        turnId: 0,
+        requestId: 'computer:req-1',
+        title: '[Desktop] Click',
+        ...(answeredOptionId !== undefined ? { answeredOptionId } : {}),
+        createdAt: 2,
+      });
+
+      const closedAfterApproval = [user(1), doneTool(1), extPerm('allow'), turnEnd(1, 'end_turn')];
+      expect(hasInFlightTurn(closedAfterApproval)).toBe(false);
+      expect(shouldShowWorkingTail(closedAfterApproval)).toBe(false);
+
+      const resolvedAfterTurnEnd = [user(1), doneTool(1), turnEnd(1, 'end_turn'), extPerm('allow')];
+      expect(hasInFlightTurn(resolvedAfterTurnEnd)).toBe(false);
+      expect(shouldShowWorkingTail(resolvedAfterTurnEnd)).toBe(false);
+
+      // 同一回合未封口时（无论审批已答或未答）仍判定为在途。
+      expect(hasInFlightTurn([user(1), doneTool(1), extPerm('allow')])).toBe(true);
+      expect(hasInFlightTurn([user(1), doneTool(1), extPerm(undefined)])).toBe(true);
+      expect(shouldShowWorkingTail([user(1), doneTool(1), extPerm(undefined)])).toBe(false);
+    });
   });
 
   // ── 活动组流尾驻留（holdOpen）：工具间隙保持展开、永久后继单次封口。

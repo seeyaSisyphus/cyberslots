@@ -18,15 +18,23 @@ import { pathToFileURL } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { BUILTIN_MCP_SERVER_NAMES } from '@shared/extensionRegistry';
+import { MCP_SCRIPT_TIMEOUT_MS } from '../../infra/mcpServerScript';
 import { PI_MCP_ENV, PI_MCP_GLOBAL_KEY, writePiMcpExtension } from './resolvePi';
-import { mergePiMcpServers, piMcpConfigFromAcp, piMcpServersFromRegistry } from './piMcp';
+import {
+  mergePiMcpServers,
+  PI_ACP_MCP_TIMEOUT_SECONDS,
+  PI_AGENTS_MCP_TIMEOUT_SECONDS,
+  piMcpConfigFromAcp,
+  piMcpServersFromRegistry,
+} from './piMcp';
 import type { McpServerEntry } from '@shared/types';
 
 describe('piMcp · 配置投影', () => {
-  it('ACP stdio → Pi 配置（env 名值对转对象，exposure=direct）', () => {
+  it('ACP stdio → Pi 配置（env 名值对转对象，exposure=direct，timeout 区分 browser/computer 180s 与 agents 3660s 预算）', () => {
     expect(
       piMcpConfigFromAcp({
-        name: 'cyberslots-browser',
+        name: BUILTIN_MCP_SERVER_NAMES.browser,
         command: 'node',
         args: ['server.js'],
         env: [{ name: 'CYBERSLOTS_MCP_TOKEN', value: 'secret-token' }],
@@ -36,13 +44,30 @@ describe('piMcp · 配置投影', () => {
       args: ['server.js'],
       env: { CYBERSLOTS_MCP_TOKEN: 'secret-token' },
       exposure: 'direct',
+      timeout: PI_ACP_MCP_TIMEOUT_SECONDS,
     });
+    expect(PI_ACP_MCP_TIMEOUT_SECONDS).toBeGreaterThan(Math.ceil(MCP_SCRIPT_TIMEOUT_MS / 1000));
+
+    expect(
+      piMcpConfigFromAcp({
+        name: BUILTIN_MCP_SERVER_NAMES.agents,
+        command: 'node',
+        args: ['agents.js'],
+        env: [],
+      }),
+    ).toEqual({
+      command: 'node',
+      args: ['agents.js'],
+      exposure: 'direct',
+      timeout: PI_AGENTS_MCP_TIMEOUT_SECONDS,
+    });
+    expect(PI_AGENTS_MCP_TIMEOUT_SECONDS).toBeGreaterThan(3_660);
   });
 
-  it('ACP http → Pi 配置（headers 转对象）；SSE 明确跳过（Pi 不支持旧 SSE）', () => {
+  it('ACP http → Pi 配置（headers 转对象，带 timeout）；SSE 明确跳过（Pi 不支持旧 SSE）', () => {
     expect(
       piMcpConfigFromAcp({ type: 'http', name: 'docs', url: 'https://x/mcp', headers: [{ name: 'Authorization', value: 'Bearer t' }] }),
-    ).toEqual({ url: 'https://x/mcp', headers: { Authorization: 'Bearer t' }, exposure: 'direct' });
+    ).toEqual({ url: 'https://x/mcp', headers: { Authorization: 'Bearer t' }, exposure: 'direct', timeout: PI_ACP_MCP_TIMEOUT_SECONDS });
     expect(piMcpConfigFromAcp({ type: 'sse', name: 'old', url: 'https://x/sse', headers: [] })).toBeUndefined();
   });
 
