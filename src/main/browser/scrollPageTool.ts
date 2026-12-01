@@ -5,8 +5,9 @@
 import type { Frame, Page } from "playwright-core";
 
 import { pathBaseName } from "@shared/remote";
-import { cutText, truncate } from "@shared/text";
+import { cutText } from "@shared/text";
 
+import { L, truncateMain } from "../i18n";
 import { BUDGET } from "./budget";
 import { writePayloadFile, type PayloadWriter } from "./payloadSpill";
 import { textResult, type PageToolResult } from "./toolResult";
@@ -241,7 +242,13 @@ export async function runScrollPageTool(
       page.evaluate(buildSelectorScrollScript(selector, dx, dy)),
     )) as ScrollProbeResult | null;
     if (!probe?.ok) {
-      return textResult(`未找到内层滚动容器：${selector}${h.outcomeSuffix()}`, true);
+      return textResult(
+        L(
+          `未找到内层滚动容器：${selector}${h.outcomeSuffix()}`,
+          `Inner scroll container not found: ${selector}${h.outcomeSuffix()}`,
+        ),
+        true,
+      );
     }
     const base = JSON.stringify({ target: "inner-container", ...probe }) + h.outcomeSuffix();
     return textResult(await h.maybeAppendSnapshot(base, args));
@@ -272,7 +279,11 @@ export async function runScrollPageTool(
   });
 
   if (!result) {
-    const base = `已滚动 ${String(args.direction ?? "down")} ${amount}px` + h.outcomeSuffix();
+    const base =
+      L(
+        `已滚动 ${String(args.direction ?? "down")} ${amount}px`,
+        `Scrolled ${String(args.direction ?? "down")} ${amount}px`,
+      ) + h.outcomeSuffix();
     return textResult(await h.maybeAppendSnapshot(base, args));
   }
   const base = JSON.stringify(result) + h.outcomeSuffix();
@@ -316,11 +327,11 @@ export function formatEvalResultText(
   writer: PayloadWriter = writePayloadFile,
 ): string {
   if (isDomProbe || text.length <= BUDGET.evalResultMaxChars) {
-    return truncate(text, BUDGET.evalResultMaxChars) + outcomeSuffix;
+    return truncateMain(text, BUDGET.evalResultMaxChars) + outcomeSuffix;
   }
   const filePath = writer(sessionId, "evaluate_script", text);
   if (!filePath) {
-    return truncate(text, BUDGET.evalResultMaxChars) + outcomeSuffix;
+    return truncateMain(text, BUDGET.evalResultMaxChars) + outcomeSuffix;
   }
   const preview = cutText(text, Math.min(2_000, BUDGET.evalResultMaxChars - 600));
   const cleanNote = outcomeSuffix.replace(/^[；;\s]+/, "");
@@ -332,6 +343,9 @@ export function formatEvalResultText(
     artifactId: pathBaseName(filePath),
     preview,
     ...(cleanNote ? { outcomeNote: cleanNote } : {}),
-    hint: "evaluate_script 返回值超出内联预算，完整内容已写入 filePath，请用文件读取工具按偏移读取",
+    hint: L(
+      "evaluate_script 返回值超出内联预算，完整内容已写入 filePath，请用文件读取工具按偏移读取",
+      "evaluate_script return value exceeded inline budget; full content was written to filePath — inspect it with file reading tools",
+    ),
   });
 }

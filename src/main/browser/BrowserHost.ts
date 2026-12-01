@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { app } from 'electron';
 
 import type { BrowserUseMode } from '@shared/types';
+import { L } from '../i18n';
 import { killEngineTree } from '../engine/killTree';
 import { log } from '../log/logger';
 import { findFreePort, waitForDevtools } from './browserHostUtils';
@@ -25,7 +26,11 @@ import type { BrowserHostLike } from './hostTypes';
 
 const READY_TIMEOUT_MS = 30_000;
 /** 启动期间收到 stop 的拒绝文案（ensure 调用方据此识别「已作废」而非真失败）。 */
-const STOPPED_DURING_START = '受管浏览器宿主已停止（启动期间收到 stop）';
+const stoppedDuringStart = (): string =>
+  L(
+    '受管浏览器宿主已停止（启动期间收到 stop）',
+    'Managed browser host stopped (stop called during startup)',
+  );
 /** 受管页固定视口（兼作截图降分辨率手段，见 policy.BUDGET）。 */
 const WINDOW_SIZE = '--window-size=1280,800';
 
@@ -74,7 +79,7 @@ export class BrowserHost implements BrowserHostLike {
     if (gen !== this.lifecycle) {
       // stop() 在取端口期间发生：返回后不得再 spawn（否则就是 stop 杀不到的孤儿）。
       log.info('browser.host', 'chrome start abandoned before spawn', { port });
-      throw new Error(STOPPED_DURING_START);
+      throw new Error(stoppedDuringStart());
     }
     const profileDir = join(app.getPath('userData'), 'browser-profile');
     const args = [
@@ -139,7 +144,7 @@ export class BrowserHost implements BrowserHostLike {
       if (this.child === child) this.child = undefined;
       killEngineTree(child);
       log.info('browser.host', 'chrome start abandoned after spawn', { port, pid: child.pid });
-      throw new Error(STOPPED_DURING_START);
+      throw new Error(stoppedDuringStart());
     }
     this.debugPort = port;
     log.info('browser.host', 'devtools ready', { port });

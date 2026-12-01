@@ -139,7 +139,10 @@ export async function sttGetVertexToken(host: RpcDeviceHost): Promise<{
     });
     throw new RemoteError(
       -32603,
-      'stt_vertex_token_failed: 未完整配置 Vertex AI 服务账号（需 projectId / clientEmail / privateKey，可从 GCP 控制台导出的 Service Account JSON 导入）',
+      L(
+        'stt_vertex_token_failed: 未完整配置 Vertex AI 服务账号（需 projectId / clientEmail / privateKey，可从 GCP 控制台导出的 Service Account JSON 导入）',
+        'stt_vertex_token_failed: Vertex AI service account is not fully configured (requires projectId, clientEmail, and privateKey from a GCP Service Account JSON)',
+      ),
     );
   }
   try {
@@ -386,7 +389,13 @@ export function sttGetTencentSignedUrl(host: RpcDeviceHost): unknown {
       hasSecretKey: !!creds?.secretKey,
       hasAppId: !!creds?.appId?.trim(),
     });
-    throw new RemoteError(-32603, 'stt_tencent_url_failed: 未完整配置腾讯云 ASR SecretId / SecretKey / APPID（均为必填，APPID 在腾讯云控制台「账号信息」页获取）');
+    throw new RemoteError(
+      -32603,
+      L(
+        'stt_tencent_url_failed: 未完整配置腾讯云 ASR SecretId / SecretKey / APPID（均为必填，APPID 在腾讯云控制台「账号信息」页获取）',
+        'stt_tencent_url_failed: Tencent Cloud ASR SecretId, SecretKey, and APPID are all required (find APPID under Account Info in the Tencent Cloud Console)',
+      ),
+    );
   }
   try {
     const voiceId = generateTencentVoiceId();

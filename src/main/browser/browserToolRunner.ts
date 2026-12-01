@@ -5,8 +5,9 @@
 
 import type { CDPSession, Page } from "playwright-core";
 
+import { L, mainLang } from "../i18n";
 import { withTimeout } from "../util/async";
-import { INSPECT_ORIGIN_CHANGED_TEXT } from "./approvalText";
+import { inspectOriginChangedText } from "./approvalText";
 import {
   actionConfirmationText,
   actionOutcomeSuffix,
@@ -73,17 +74,24 @@ import { runVisualCompareTool, type VisualCompareHost } from "./visualCompareToo
 import type { ExecutionContext, SessionGate } from "./sessionGate";
 import { searchSnapshot } from "./snapshot";
 import { clampChars, clampWaitMs, originKeyOfUrl } from "./snapshotWire";
-import { textResult, type PageToolResult } from "./toolResult";
+import { staleSessionResult, staleSessionText, textResult, type PageToolResult } from "./toolResult";
 
 export const TOOL_TIMEOUT_MS = 30_000;
 
 /** 审批后页面身份失配的统一文案。 */
 export function approvalPageChangedText(tool: string): string {
-  if (tool === "mock_route") return "审批后页面已变化，未注册 Mock 规则；请重新核对后再试";
+  if (tool === "mock_route")
+    return L(
+      "审批后页面已变化，未注册 Mock 规则；请重新核对后再试",
+      "Page changed after approval; mock route was not registered. Please re-verify and retry",
+    );
   if (toolDef(tool)?.tier === "inspect") {
-    return INSPECT_ORIGIN_CHANGED_TEXT;
+    return inspectOriginChangedText();
   }
-  return "敏感审批后页面已变化，未执行写入；请重新核对后再试";
+  return L(
+    "敏感审批后页面已变化，未执行写入；请重新核对后再试",
+    "Page changed after sensitive approval; write was not executed. Please re-verify and retry",
+  );
 }
 
 export interface InlineDialogOptions {
@@ -339,7 +347,7 @@ async function runBrowserToolBodyDispatch(
   const stale = (): boolean =>
     signal?.aborted === true ||
     (sessionEpoch !== undefined && h.sessionGate.epochOf(sessionId) !== sessionEpoch);
-  if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
+  if (stale()) return staleSessionResult();
   h.sessionGate.assertWriteAllowed(sessionId);
 
   const guard = h.pageGuard(sessionId, sessionEpoch, signal, execution);
@@ -356,7 +364,7 @@ async function runBrowserToolBodyDispatch(
   const ref = h.refFor(sessionId);
   const inspectGuardError = (targetPage: Page | undefined): string | undefined => {
     if (stale() || h.pages.get(sessionId) !== ref) {
-      return "会话已回收或回合已结束，动作未执行";
+      return staleSessionText();
     }
     if (!targetPage || targetPage.isClosed()) {
       return approvalPageChangedText(def.name);
@@ -461,7 +469,7 @@ async function runBrowserToolBodyDispatch(
     );
   }
   const page = await h.sessionPage(sessionId, ref, { toolName: def.name, args });
-  if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
+  if (stale()) return staleSessionResult();
   if (
     expectedPage &&
     (page !== expectedPage ||
@@ -499,7 +507,10 @@ async function runBrowserToolBodyDispatch(
 
   if (ref.pendingDialog && ref.pendingDialog.page === page && isDialogBlockedTool(def.name)) {
     return textResult(
-      `当前页面有未处理的 JavaScript 对话框（dialog:${ref.pendingDialog.type}），页面已暂停；请先调用 handle_dialog({ action: "accept" | "dismiss" }) 处理`,
+      L(
+        `当前页面有未处理的 JavaScript 对话框（dialog:${ref.pendingDialog.type}），页面已暂停；请先调用 handle_dialog({ action: "accept" | "dismiss" }) 处理`,
+        `Page is paused by an unhandled JavaScript dialog (dialog:${ref.pendingDialog.type}); call handle_dialog({ action: "accept" | "dismiss" }) first`,
+      ),
       true,
     );
   }
@@ -522,7 +533,10 @@ async function runBrowserToolBodyDispatch(
       const html = typeof args.html === "string" && args.html.trim() ? args.html : undefined;
       if ((!html && !isAllowedNavUrl(url)) || (url && !isAllowedNavUrl(url)))
         return textResult(
-          "仅允许 http(s)、about:blank 或 data:text/html 导航（file:/javascript: 等被禁止）",
+          L(
+            "仅允许 http(s)、about:blank 或 data:text/html 导航（file:/javascript: 等被禁止）",
+            "Only http(s), about:blank, or data:text/html URLs are allowed (file:/javascript: etc. are blocked)",
+          ),
           true,
         );
       const waitUntil = parseNavWaitUntil(args.waitUntil);
@@ -576,7 +590,7 @@ async function runBrowserToolBodyDispatch(
       }
       return textResult(
         actionConfirmationText(
-          `已导航到 ${page.url()}（${ref.pageTitle ?? ""}）`,
+          L(`已导航到 ${page.url()}（${ref.pageTitle ?? ""}）`, `Navigated to ${page.url()} (${ref.pageTitle ?? ""})`),
           outcomeSuffix(scope, { skipNav: true }),
           BUDGET.confirmMaxChars,
         ),
@@ -594,8 +608,8 @@ async function runBrowserToolBodyDispatch(
       try {
         const text = await extractContentInFrames(page, selector);
         if (typeof text !== "string")
-          return textResult("extract_content：未找到目标内容", true);
-        if (!text) return textResult("extract_content：目标区域没有可见文本");
+          return textResult(L("extract_content：未找到目标内容", "extract_content: target content not found"), true);
+        if (!text) return textResult(L("extract_content：目标区域没有可见文本", "extract_content: no visible text in target area"));
         const spilled = h.payloadSpill.spillPayloadResult(
           sessionId,
           "extract_content",
@@ -603,19 +617,22 @@ async function runBrowserToolBodyDispatch(
           Math.min(maxChars, BUDGET.payloadHeadMaxChars),
         );
         if (spilled) return textResult(spilled);
-        return textResult(truncate(text, maxChars));
+        return textResult(truncate(text, maxChars, mainLang()));
       } catch (err) {
         return textResult(
-          `extract_content 失败：${err instanceof Error ? err.message : String(err)}`,
+          L(
+            `extract_content 失败：${err instanceof Error ? err.message : String(err)}`,
+            `extract_content failed: ${err instanceof Error ? err.message : String(err)}`,
+          ),
           true,
         );
       }
     }
     case "find": {
       const query = String(args.query ?? "");
-      if (!query) return textResult("find 需要 query 参数", true);
+      if (!query) return textResult(L("find 需要 query 参数", "find requires query parameter"), true);
       if (!ref.lastSnapshotText)
-        return textResult("尚无快照可搜索：请先调用 snapshot", true);
+        return textResult(L("尚无快照可搜索：请先调用 snapshot", "No snapshot available to search; call snapshot first"), true);
       let found;
       try {
         found = searchSnapshot(ref.lastSnapshotText, query, {
@@ -624,12 +641,15 @@ async function runBrowserToolBodyDispatch(
         });
       } catch (err) {
         return textResult(
-          `正则非法：${err instanceof Error ? err.message : String(err)}`,
+          L(
+            `正则非法：${err instanceof Error ? err.message : String(err)}`,
+            `Invalid regex: ${err instanceof Error ? err.message : String(err)}`,
+          ),
           true,
         );
       }
       if (!found.matches)
-        return textResult("最近快照中无匹配行（可先重新 snapshot 再试）");
+        return textResult(L("最近快照中无匹配行（可先重新 snapshot 再试）", "No matching lines in the latest snapshot (try taking a fresh snapshot)"));
       return textResult(found.text);
     }
     case "click": {
@@ -638,7 +658,7 @@ async function runBrowserToolBodyDispatch(
       const dblClick = args.dblClick === true;
       const force = args.force === true;
       if (uid === undefined && !selector)
-        return textResult("click 需要 uid 或 selector 参数", true);
+        return textResult(L("click 需要 uid 或 selector 参数", "click requires uid or selector parameter"), true);
       const scope = h.beginActionScope(sessionId, ref, page, "click", isIncludeSnapshotRequested(args.includeSnapshot));
       const uidErr =
         uid !== undefined
@@ -653,7 +673,7 @@ async function runBrowserToolBodyDispatch(
         );
       }
       if (uidErr && !scope.outcome.dialogOpen) return textResult(`${uidErr}${outcomeSuffix(scope)}`, true);
-      const verb = dblClick ? "已双击" : "已点击";
+      const verb = dblClick ? L("已双击", "Double-clicked") : L("已点击", "Clicked");
       const base = (uid !== undefined ? `${verb} uid=${uid}` : `${verb} ${selector}`) + outcomeSuffix(scope);
       return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
     }
@@ -662,9 +682,9 @@ async function runBrowserToolBodyDispatch(
       const selector = String(args.selector ?? "");
       const value = String(args.value ?? "");
       if (uid === undefined && !selector)
-        return textResult("fill 需要 uid 或 selector 参数", true);
+        return textResult(L("fill 需要 uid 或 selector 参数", "fill requires uid or selector parameter"), true);
       const sensitiveBlocked = await sensitiveWriteBlocked(page, def.name, args, sensitiveApproved);
-      if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
+      if (stale()) return staleSessionResult();
       if (sensitiveBlocked) throw new SensitiveWriteApprovalRequired(page, page.url());
       await annotateRecordingAndRemote(h, sessionId, ref, page, "fill", args, "committed");
       const scope = h.beginActionScope(sessionId, ref, page, "fill", isIncludeSnapshotRequested(args.includeSnapshot));
@@ -675,16 +695,20 @@ async function runBrowserToolBodyDispatch(
               fillInFrames(page, selector, value, (p, s, v) => h.fillBySelector(p, s, v)),
             );
       if (uidErr) return textResult(`${uidErr}${outcomeSuffix(scope)}`, true);
-      const base = `已输入 ${uid !== undefined ? `uid=${uid}` : selector}（${value.length} 字符）`;
+      const target = uid !== undefined ? `uid=${uid}` : selector;
+      const base = L(
+        `已输入 ${target}（${value.length} 字符）`,
+        `Filled ${target} (${value.length} chars)`,
+      );
       return textResult(
         await h.maybeAppendSnapshot(ref, scope.activePage, base + outcomeSuffix(scope), args),
       );
     }
     case "fill_form": {
       const fields = Array.isArray(args.fields) ? (args.fields as Array<Record<string, unknown>>) : [];
-      if (!fields.length) return textResult("fill_form 需要非空 fields 数组", true);
+      if (!fields.length) return textResult(L("fill_form 需要非空 fields 数组", "fill_form requires a non-empty fields array"), true);
       const sensitiveBlocked = await sensitiveWriteBlocked(page, def.name, args, sensitiveApproved);
-      if (stale()) return textResult("会话已回收或回合已结束，动作未执行", true);
+      if (stale()) return staleSessionResult();
       if (sensitiveBlocked) throw new SensitiveWriteApprovalRequired(page, page.url());
       const scope = h.beginActionScope(sessionId, ref, page, "fillForm", isIncludeSnapshotRequested(args.includeSnapshot));
       const { filled, failures, unattempted } = await h.scoped(sessionId, ref, scope, execution, async () => {
@@ -715,7 +739,7 @@ async function runBrowserToolBodyDispatch(
               continue;
             }
           } else {
-            failed.push("字段缺少 uid/selector");
+            failed.push(L("字段缺少 uid/selector", "Field missing uid/selector"));
             continue;
           }
           done++;
@@ -723,16 +747,24 @@ async function runBrowserToolBodyDispatch(
         return { filled: done, failures: failed, unattempted: fields.length - attempted };
       });
       const base =
-        `已批量填写 ${filled}/${fields.length} 个字段` +
-        `（成功 ${filled} 个，失败 ${failures.length} 个，未尝试 ${unattempted} 个）` +
+        L(
+          `已批量填写 ${filled}/${fields.length} 个字段` +
+            `（成功 ${filled} 个，失败 ${failures.length} 个，未尝试 ${unattempted} 个）`,
+          `Filled ${filled}/${fields.length} fields (${filled} succeeded, ${failures.length} failed, ${unattempted} skipped)`,
+        ) +
         (scope.batchInterrupted
           ? scope.interrupted
-            ? `（被导航中止，剩余 ${unattempted} 个未填）`
+            ? L(`（被导航中止，剩余 ${unattempted} 个未填）`, ` (interrupted by navigation, ${unattempted} remaining)`)
             : scope.outcome.dialogTypes.length > 0
-              ? `（被弹窗中止，剩余 ${unattempted} 个未填）`
-              : `（被中断中止，剩余 ${unattempted} 个未填）`
+              ? L(`（被弹窗中止，剩余 ${unattempted} 个未填）`, ` (interrupted by dialog, ${unattempted} remaining)`)
+              : L(`（被中断中止，剩余 ${unattempted} 个未填）`, ` (aborted, ${unattempted} remaining)`)
           : "") +
-        (failures.length ? `；首个失败：${truncate(failures[0] ?? "", 120)}` : "") +
+        (failures.length
+          ? L(
+              `；首个失败：${truncate(failures[0] ?? "", 120, mainLang())}`,
+              `; first failure: ${truncate(failures[0] ?? "", 120, mainLang())}`,
+            )
+          : "") +
         outcomeSuffix(scope);
       return textResult(
         await h.maybeAppendSnapshot(ref, scope.activePage, base, args),
@@ -754,7 +786,7 @@ async function runBrowserToolBodyDispatch(
     case "go_back":
     case "go_forward": {
       const isBack = def.name === "go_back";
-      const label = isBack ? "后退" : "前进";
+      const label = isBack ? L("后退", "Back") : L("前进", "Forward");
       const scope = h.beginActionScope(
         sessionId,
         ref,
@@ -776,7 +808,10 @@ async function runBrowserToolBodyDispatch(
         );
       } catch (err) {
         return textResult(
-          `${label}失败（可能没有历史）：${err instanceof Error ? err.message : String(err)}${outcomeSuffix(scope)}`,
+          L(
+            `${label}失败（可能没有历史）：${err instanceof Error ? err.message : String(err)}${outcomeSuffix(scope)}`,
+            `${label} failed (history may be empty): ${err instanceof Error ? err.message : String(err)}${outcomeSuffix(scope)}`,
+          ),
           true,
         );
       }
@@ -784,7 +819,10 @@ async function runBrowserToolBodyDispatch(
       await h.refreshPageInfo(ref, page);
       return textResult(
         actionConfirmationText(
-          `已${label}到 ${page.url()}（${ref.pageTitle ?? ""}）`,
+          L(
+            `已${label}到 ${page.url()}（${ref.pageTitle ?? ""}）`,
+            `Navigated ${isBack ? "back" : "forward"} to ${page.url()} (${ref.pageTitle ?? ""})`,
+          ),
           outcomeSuffix(scope, { skipNav: true }),
           BUDGET.confirmMaxChars,
         ),
@@ -833,7 +871,7 @@ async function runBrowserToolBodyDispatch(
       }
       return textResult(
         actionConfirmationText(
-          `已刷新 ${page.url()}（${ref.pageTitle ?? ""}）`,
+          L(`已刷新 ${page.url()}（${ref.pageTitle ?? ""}）`, `Reloaded ${page.url()} (${ref.pageTitle ?? ""})`),
           outcomeSuffix(scope, { skipNav: true }),
           BUDGET.confirmMaxChars,
         ),
@@ -888,7 +926,10 @@ async function runBrowserToolBodyDispatch(
             height,
             innerWidth: probed!.innerWidth,
             innerHeight: probed!.innerHeight ?? 0,
-            error: "set_viewport 下发后页面 innerWidth 仍为 0（可能正在跨进程导航或宿主未挂载）",
+            error: L(
+              "set_viewport 下发后页面 innerWidth 仍为 0（可能正在跨进程导航或宿主未挂载）",
+              "Page innerWidth remained 0 after set_viewport (may be mid cross-process navigation or host unmounted)",
+            ),
           }),
           true,
         );
@@ -963,8 +1004,11 @@ async function runBrowserToolBodyDispatch(
                     visible: false,
                     innerWidth: 0,
                     innerHeight: waited.innerHeight,
-                    selector: truncate(args.selector, BUDGET.confirmMaxChars),
-                    warning: "元素已附着，但页面视口为 0，不能据此断言可见；已按 attached 降级等待。请检查虚拟视口或 show_page 后再做视觉结论。",
+                    selector: truncate(args.selector, BUDGET.confirmMaxChars, mainLang()),
+                    warning: L(
+                      "元素已附着，但页面视口为 0，不能据此断言可见；已按 attached 降级等待。请检查虚拟视口或 show_page 后再做视觉结论。",
+                      "Element is attached, but page viewport is 0 so visibility cannot be asserted; fell back to state='attached'. Check virtual viewport or show_page before drawing visual conclusions.",
+                    ),
                   }),
                   true,
                 );
@@ -976,8 +1020,11 @@ async function runBrowserToolBodyDispatch(
                   attached: waited.attached,
                   innerWidth: 0,
                   innerHeight: waited.innerHeight,
-                  selector: truncate(args.selector, BUDGET.confirmMaxChars),
-                  hint: "当前页面视口宽度为 0（innerWidth=0），元素可见性受影响；请先调用 set_viewport/show_page 或传入 wait_for({ state: 'attached' })",
+                  selector: truncate(args.selector, BUDGET.confirmMaxChars, mainLang()),
+                  hint: L(
+                    "当前页面视口宽度为 0（innerWidth=0），元素可见性受影响；请先调用 set_viewport/show_page 或传入 wait_for({ state: 'attached' })",
+                    "Current page viewport width is 0 (innerWidth=0), affecting visibility checks; call set_viewport/show_page first or pass wait_for({ state: 'attached' })",
+                  ),
                 }),
                 true,
               );
@@ -986,15 +1033,18 @@ async function runBrowserToolBodyDispatch(
           }
           const label =
             state === "attached"
-              ? "已附着 DOM"
+              ? L("已附着 DOM", "attached to DOM")
               : state === "hidden"
-                ? "已隐藏"
+                ? L("已隐藏", "hidden")
                 : state === "detached"
-                  ? "已移出 DOM"
+                  ? L("已移出 DOM", "detached from DOM")
                   : state === "stable"
-                    ? "已稳定可见"
-                    : "可见";
-          return textResult(`已等到选择器${label}：${truncate(args.selector, BUDGET.confirmMaxChars)}`);
+                    ? L("已稳定可见", "visible and stable")
+                    : L("可见", "visible");
+          const sel = truncate(args.selector, BUDGET.confirmMaxChars, mainLang());
+          return textResult(
+            L(`已等到选择器${label}：${sel}`, `Selector is now ${label}: ${sel}`),
+          );
         }
         const text = String(args.text ?? "");
         const expectAbsent = state === "hidden" || state === "detached";
@@ -1007,12 +1057,15 @@ async function runBrowserToolBodyDispatch(
         );
         return textResult(
           expectAbsent
-            ? `已等到页面文本消失（${text.length} 字符）`
-            : `已等到页面出现文本（${text.length} 字符）`,
+            ? L(`已等到页面文本消失（${text.length} 字符）`, `Text disappeared from page (${text.length} chars)`)
+            : L(`已等到页面出现文本（${text.length} 字符）`, `Text appeared on page (${text.length} chars)`),
         );
       } catch (err) {
         return textResult(
-          `等待超时/失败：${err instanceof Error ? err.message : String(err)}`,
+          L(
+            `等待超时/失败：${err instanceof Error ? err.message : String(err)}`,
+            `Wait timed out or failed: ${err instanceof Error ? err.message : String(err)}`,
+          ),
           true,
         );
       }
@@ -1028,18 +1081,31 @@ async function runBrowserToolBodyDispatch(
         const offsetY = typeof args.offsetY === "number" ? args.offsetY : undefined;
         const err = await h.scoped(sessionId, ref, scope, execution, async (): Promise<string | undefined> => {
           const pt = await resolveSelectorPointInFrames(page, selector, offsetX, offsetY);
-          if (!pt) return `未找到选择器元素或元素无坐标：${selector}`;
-          if ("error" in pt) return `${selector}：${pt.error}`;
+          if (!pt)
+            return L(
+              `未找到选择器元素或元素无坐标：${selector}`,
+              `Element not found or has no bounding box: ${selector}`,
+            );
+          if ("error" in pt) return `${selector}: ${pt.error}`;
           await clickPoint(pt.x, pt.y);
           return undefined;
         });
         if (err && !scope.outcome.dialogOpen) return textResult(err + outcomeSuffix(scope), true);
-        const base = `${dblClick ? "已双击" : "已点击"}元素 ${truncate(selector, 80)} 锚点` + outcomeSuffix(scope);
+        const selShort = truncate(selector, 80, mainLang());
+        const base =
+          L(
+            `${dblClick ? "已双击" : "已点击"}元素 ${selShort} 锚点`,
+            `${dblClick ? "Double-clicked" : "Clicked"} element ${selShort} anchor`,
+          ) + outcomeSuffix(scope);
         return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
       }
       const point = h.pointerCoords(ref, args);
       await h.scoped(sessionId, ref, scope, execution, () => clickPoint(point.x, point.y));
-      const base = `${dblClick ? "已双击" : "已点击"}坐标 (${args.x},${args.y})` + outcomeSuffix(scope);
+      const base =
+        L(
+          `${dblClick ? "已双击" : "已点击"}坐标 (${args.x},${args.y})`,
+          `${dblClick ? "Double-clicked" : "Clicked"} coordinates (${args.x},${args.y})`,
+        ) + outcomeSuffix(scope);
       return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
     }
     case "hover": {
@@ -1051,12 +1117,20 @@ async function runBrowserToolBodyDispatch(
       const err = await h.scoped(sessionId, ref, scope, execution, async (): Promise<string | undefined> => {
         if (uid !== undefined) {
           const rect = await h.rectByUid(ref, page, uid);
-          if (!rect) return `uid=${uid} 元素已失效，请重新调用 snapshot`;
+          if (!rect)
+            return L(
+              `uid=${uid} 元素已失效，请重新调用 snapshot`,
+              `Element uid=${uid} is stale; call snapshot again`,
+            );
           await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height / 2);
         } else if (selector && (offsetX !== undefined || offsetY !== undefined)) {
           const pt = await resolveSelectorPointInFrames(page, selector, offsetX, offsetY);
-          if (!pt) return `未找到选择器元素或元素无坐标：${selector}`;
-          if ("error" in pt) return `${selector}：${pt.error}`;
+          if (!pt)
+            return L(
+              `未找到选择器元素或元素无坐标：${selector}`,
+              `Element not found or has no bounding box: ${selector}`,
+            );
+          if ("error" in pt) return `${selector}: ${pt.error}`;
           await page.mouse.move(pt.x, pt.y);
         } else if (selector) {
           await hoverInFrames(page, selector, {
@@ -1070,7 +1144,7 @@ async function runBrowserToolBodyDispatch(
         return undefined;
       });
       if (err) return textResult(err, true);
-      return textResult("已悬停" + outcomeSuffix(scope));
+      return textResult(L("已悬停", "Hovered") + outcomeSuffix(scope));
     }
     case "upload_file":
       return runUploadFileTool(inputHost, sessionId, ref, page, args, uploadRealPath, execution);
@@ -1108,10 +1182,10 @@ async function runBrowserToolBodyDispatch(
       );
     case "press_key": {
       const keys = String(args.keys ?? "");
-      if (!keys) return textResult("press_key 需要 keys 参数", true);
+      if (!keys) return textResult(L("press_key 需要 keys 参数", "press_key requires keys parameter"), true);
       const scope = h.beginActionScope(sessionId, ref, page, "pressKey", isIncludeSnapshotRequested(args.includeSnapshot));
       await h.scoped(sessionId, ref, scope, execution, () => page.keyboard.press(keys));
-      return textResult(truncate(`已按键 ${keys}` + outcomeSuffix(scope), BUDGET.confirmMaxChars));
+      return textResult(truncate(L(`已按键 ${keys}`, `Pressed key ${keys}`) + outcomeSuffix(scope), BUDGET.confirmMaxChars, mainLang()));
     }
     case "scroll_to_text": {
       const text = String(args.text ?? "");
@@ -1121,13 +1195,28 @@ async function runBrowserToolBodyDispatch(
           page.getByText(text, { exact: false }).first().scrollIntoViewIfNeeded({ timeout: 10_000 }),
         );
       } catch (err) {
-        return textResult(`未找到文本：${err instanceof Error ? err.message : String(err)}`, true);
+        return textResult(
+          L(
+            `未找到文本：${err instanceof Error ? err.message : String(err)}`,
+            `Text not found: ${err instanceof Error ? err.message : String(err)}`,
+          ),
+          true,
+        );
       }
-      const base = `已滚动到文本（${text.length} 字符）` + outcomeSuffix(scope);
+      const base =
+        L(`已滚动到文本（${text.length} 字符）`, `Scrolled to text (${text.length} chars)`) +
+        outcomeSuffix(scope);
       return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
     }
     case "visual_compare": {
-      if (!h.visualCodec || !h.admitSavePath) return textResult("visual_compare 图像编解码或路径准入不可用", true);
+      if (!h.visualCodec || !h.admitSavePath)
+        return textResult(
+          L(
+            "visual_compare 图像编解码或路径准入不可用",
+            "visual_compare image codec or path admission is unavailable",
+          ),
+          true,
+        );
       await hideRecordingAndRemoteOverlays(h, sessionId, ref);
       return runVisualCompareTool(
         {
@@ -1163,7 +1252,10 @@ async function runBrowserToolBodyDispatch(
     }
     case "evaluate_script": {
       const script = args.mode === "dom-probe" ? buildDomProbeScript(args) : String(args.script ?? "");
-      const timeoutText = `脚本执行超时（${TOOL_TIMEOUT_MS / 1000}s 未返回；脚本内可能有永不 resolve 的 await/轮询）`;
+      const timeoutText = L(
+        `脚本执行超时（${TOOL_TIMEOUT_MS / 1000}s 未返回；脚本内可能有永不 resolve 的 await/轮询）`,
+        `Script evaluation timed out (did not settle within ${TOOL_TIMEOUT_MS / 1000}s; there may be a pending await/timer)`,
+      );
       const scope = h.beginActionScope(
         sessionId,
         ref,
@@ -1228,7 +1320,13 @@ async function runBrowserToolBodyDispatch(
       }
       if (navTriggered && (destroyedErr !== undefined || value === undefined)) {
         if (scope.outcome.pageClosed || scope.activePage.isClosed()) {
-          return textResult("动作结果未知：页面已关闭/崩溃，请重新核对页面状态后再试", true);
+          return textResult(
+            L(
+              "动作结果未知：页面已关闭/崩溃，请重新核对页面状态后再试",
+              "Action outcome unknown: page closed/crashed; re-check page state and retry",
+            ),
+            true,
+          );
         }
         await h.refreshPageInfo(ref, scope.activePage);
         const title = await scope.activePage.title().catch(() => "");
@@ -1240,14 +1338,17 @@ async function runBrowserToolBodyDispatch(
               navigated: true,
               url: scope.activePage.url(),
               title,
-              message: `脚本触发页面导航到 ${scope.activePage.url()}`,
+              message: L(
+                `脚本触发页面导航到 ${scope.activePage.url()}`,
+                `Script navigated page to ${scope.activePage.url()}`,
+              ),
             }),
             args,
           ),
         );
       }
       if (scope.outcome.dialogOpen && value === undefined && !navTriggered && !destroyedErr) {
-        return textResult("已执行脚本" + outcomeSuffix(scope));
+        return textResult(L("已执行脚本", "Executed script") + outcomeSuffix(scope));
       }
       const normalized = args.mode === "dom-probe" ? redactDomProbeResult(value) : value;
       const text = typeof normalized === "string" ? normalized : JSON.stringify(normalized ?? null);
@@ -1374,7 +1475,7 @@ async function runBrowserToolBodyDispatch(
         },
       );
     default:
-      return textResult(`未实现的工具：${def.name}`, true);
+      return textResult(L(`未实现的工具：${def.name}`, `Unimplemented tool: ${def.name}`), true);
   }
 }
 

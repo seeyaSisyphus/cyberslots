@@ -20,6 +20,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { setMainLang } from '../i18n';
+
 import {
   buildSkillExpansionText,
   isNativeSlashText,
@@ -457,5 +459,27 @@ describe('markManaged 路径身份', () => {
     }
     const items = await listAllGlobalSkills(managedRoot);
     expect(items.find((i) => i.name === 'managedProbe')?.managed).toBe(true);
+  });
+});
+
+
+describe('slashService skill instructions (English localization)', () => {
+  it('renders buildSkillExpansionText and skillReadInstruction in English when mainLang is en', () => {
+    setMainLang('en');
+    try {
+      const expanded = buildSkillExpansionText('/tmp/my-skill/SKILL.md', 'Do work', 'arg-1');
+      expect(expanded).toContain('Follow the instructions in skill file /tmp/my-skill/SKILL.md strictly');
+      expect(expanded).toContain('resolve relative paths relative to /tmp/my-skill');
+      expect(expanded).toContain('Task input: arg-1');
+
+      const expandedNoArgs = buildSkillExpansionText('/tmp/my-skill/SKILL.md', 'Do work', '');
+      expect(expandedNoArgs).toContain('(No additional input; follow the skill default workflow.)');
+
+      const readOnly = skillReadInstruction('/tmp/my-skill/SKILL.md', '');
+      expect(readOnly).toContain('Read the skill file /tmp/my-skill/SKILL.md and follow its instructions strictly.');
+      expect(readOnly).toContain('(No additional input; follow the skill default workflow.)');
+    } finally {
+      setMainLang('zh');
+    }
   });
 });

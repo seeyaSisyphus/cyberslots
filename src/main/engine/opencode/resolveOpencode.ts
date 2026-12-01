@@ -10,6 +10,7 @@
  * opencode-ai）→ PATH 真实入口 / 安全 shim 解包。
  */
 
+import { L } from '../../i18n';
 import { createCliVersionProbe, parseCliSemverToken } from '../cliVersionProbe';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -237,9 +238,9 @@ function probeVersionAsync(): Promise<string | undefined> {
 export function rejectNonV2(version: string | undefined): string | undefined {
   if (version === undefined) return undefined;
   if (isOpencodeV2(version)) return undefined;
-  return (
-    `opencode CLI 版本过低（${version}）：本程序已迁移到 opencode v2 协议，` +
-    `v1 不受支持。请升级：npm i -g @opencode/cli`
+  return L(
+    `opencode CLI 版本过低（${version}）：本程序已迁移到 opencode v2 协议，v1 不受支持。请升级：npm i -g @opencode/cli`,
+    `opencode CLI version is too old (${version}): migrated to opencode v2 protocol; v1 is unsupported. Upgrade via: npm i -g @opencode/cli`,
   );
 }
 

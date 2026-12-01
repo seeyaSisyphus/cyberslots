@@ -41,6 +41,7 @@ import { app } from "electron";
 
 import { cutText } from "@shared/text";
 
+import { L } from "../i18n";
 import { log } from "../log/logger";
 import { isPathWithin } from "../util/pathFlavor";
 import { BUDGET } from "./budget";
@@ -78,14 +79,18 @@ function ensureSafePayloadDir(dir: string): string {
     try {
       const st = lstatSync(d);
       if (st.isSymbolicLink() || !st.isDirectory()) {
-        throw new Error("payload 目录存在符号链接或非目录，拒绝写入");
+        throw new Error(
+          L("payload 目录存在符号链接或非目录，拒绝写入", "Payload directory is a symlink or non-directory; write rejected"),
+        );
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
       mkdirSync(d, { mode: 0o700 });
       const created = lstatSync(d);
       if (created.isSymbolicLink() || !created.isDirectory()) {
-        throw new Error("payload 目录存在符号链接或非目录，拒绝写入");
+        throw new Error(
+          L("payload 目录存在符号链接或非目录，拒绝写入", "Payload directory is a symlink or non-directory; write rejected"),
+        );
       }
     }
     try {
@@ -97,7 +102,7 @@ function ensureSafePayloadDir(dir: string): string {
   const realParent = realpathSync(parent);
   const realDir = realpathSync(dir);
   if (!isPathWithin(realDir, realParent)) {
-    throw new Error("payload 目录越界，拒绝写入");
+    throw new Error(L("payload 目录越界，拒绝写入", "Payload directory escapes allowed root; write rejected"));
   }
   return realDir;
 }
@@ -126,7 +131,7 @@ export function writePayloadFile(
         `${safeTool}-${stamp}-${randomBytes(16).toString("hex")}.txt`,
       );
       if (!isPathWithin(candidate, safeDir)) {
-        throw new Error("payload 文件路径越界，拒绝写入");
+        throw new Error(L("payload 文件路径越界，拒绝写入", "Payload file path escapes allowed directory; write rejected"));
       }
       try {
         const cur = lstatSync(candidate);
@@ -228,9 +233,11 @@ export function createPayloadSpiller(
       const file = write(sessionId, tool, text);
       if (!file) return undefined;
       const head = cutText(text, headMaxChars);
-      return (
+      return L(
         `${head}\n\n[已落盘] 完整内容共 ${text.length} 字符（本结果只含开头 ${head.length} 字符摘录），已写入文件：\n${file}\n` +
-        `请用文件读取工具按行/偏移分页查看该文件；不要重复调用本工具取全量。`
+          `请用文件读取工具按行/偏移分页查看该文件；不要重复调用本工具取全量。`,
+        `${head}\n\n[spilled] Full content (${text.length} chars; excerpt contains first ${head.length} chars) written to:\n${file}\n` +
+          `Use file-reading tools with line/offset pagination to inspect it; do not re-call this tool for the full payload.`,
       );
     },
   };

@@ -7,6 +7,7 @@
 import type { CDPSession, Page } from "playwright-core";
 import { isPlainRecord } from "@shared/jsonNarrow";
 import { WEB_AGENT_DEFAULT_VIEWPORT } from "@shared/webBrowser";
+import { L } from "../i18n";
 import type { PageRef } from "./pageRef";
 import type { BrowserToolDef } from "./policy";
 import { textResult, type PageToolResult } from "./toolResult";
@@ -222,7 +223,7 @@ const RESETTABLE_KEYS = new Set([
 
 function validateViewportArg(vp: unknown): string | undefined {
   if (vp === undefined || vp === null) return undefined;
-  if (!isPlainRecord(vp)) return "viewport 需为对象或 null";
+  if (!isPlainRecord(vp)) return L("viewport 需为对象或 null", "viewport must be an object or null");
   if (
     typeof vp.width !== "number" ||
     !Number.isInteger(vp.width) ||
@@ -233,7 +234,7 @@ function validateViewportArg(vp: unknown): string | undefined {
     vp.height < 1 ||
     vp.height > 4096
   ) {
-    return "viewport width/height 需为 1-4096 的整数";
+    return L("viewport width/height 需为 1-4096 的整数", "viewport width/height must be integers between 1 and 4096");
   }
   if (
     vp.deviceScaleFactor !== undefined &&
@@ -242,19 +243,19 @@ function validateViewportArg(vp: unknown): string | undefined {
       vp.deviceScaleFactor < 0.25 ||
       vp.deviceScaleFactor > 4)
   ) {
-    return "deviceScaleFactor 需在 0.25-4 之间";
+    return L("deviceScaleFactor 需在 0.25-4 之间", "deviceScaleFactor must be between 0.25 and 4");
   }
-  if (vp.mobile !== undefined && typeof vp.mobile !== "boolean") return "mobile 需为布尔值";
-  if (vp.hasTouch !== undefined && typeof vp.hasTouch !== "boolean") return "hasTouch 需为布尔值";
+  if (vp.mobile !== undefined && typeof vp.mobile !== "boolean") return L("mobile 需为布尔值", "mobile must be a boolean");
+  if (vp.hasTouch !== undefined && typeof vp.hasTouch !== "boolean") return L("hasTouch 需为布尔值", "hasTouch must be a boolean");
   if (vp.isLandscape !== undefined && typeof vp.isLandscape !== "boolean") {
-    return "isLandscape 需为布尔值";
+    return L("isLandscape 需为布尔值", "isLandscape must be a boolean");
   }
   return undefined;
 }
 
 function validateGeoAndHeaders(args: Record<string, unknown>): string | undefined {
   if (args.geolocation !== undefined && args.geolocation !== null) {
-    if (!isPlainRecord(args.geolocation)) return "geolocation 需为对象或 null";
+    if (!isPlainRecord(args.geolocation)) return L("geolocation 需为对象或 null", "geolocation must be an object or null");
     const { latitude, longitude, accuracy } = args.geolocation;
     if (
       typeof latitude !== "number" ||
@@ -262,7 +263,7 @@ function validateGeoAndHeaders(args: Record<string, unknown>): string | undefine
       latitude < -90 ||
       latitude > 90
     ) {
-      return "geolocation.latitude 需在 -90 到 90 之间";
+      return L("geolocation.latitude 需在 -90 到 90 之间", "geolocation.latitude must be between -90 and 90");
     }
     if (
       typeof longitude !== "number" ||
@@ -270,26 +271,30 @@ function validateGeoAndHeaders(args: Record<string, unknown>): string | undefine
       longitude < -180 ||
       longitude > 180
     ) {
-      return "geolocation.longitude 需在 -180 到 180 之间";
+      return L("geolocation.longitude 需在 -180 到 180 之间", "geolocation.longitude must be between -180 and 180");
     }
     if (
       accuracy !== undefined &&
       (typeof accuracy !== "number" || !Number.isFinite(accuracy) || accuracy < 0)
     ) {
-      return "geolocation.accuracy 需为非负有限数字";
+      return L("geolocation.accuracy 需为非负有限数字", "geolocation.accuracy must be a non-negative finite number");
     }
   }
   if (args.userAgent !== undefined && args.userAgent !== null) {
-    if (typeof args.userAgent !== "string") return "userAgent 需为字符串或 null";
+    if (typeof args.userAgent !== "string") return L("userAgent 需为字符串或 null", "userAgent must be a string or null");
     if (/[\r\n]/.test(args.userAgent) || args.userAgent.length > 1024) {
-      return "userAgent 不允许换行或超过 1024 字符";
+      return L("userAgent 不允许换行或超过 1024 字符", "userAgent must not contain newlines or exceed 1024 characters");
     }
   }
   if (args.extraHttpHeaders !== undefined && args.extraHttpHeaders !== null) {
-    if (!isPlainRecord(args.extraHttpHeaders)) return "extraHttpHeaders 需为键值对象或 null";
+    if (!isPlainRecord(args.extraHttpHeaders))
+      return L("extraHttpHeaders 需为键值对象或 null", "extraHttpHeaders must be a key-value object or null");
     for (const [k, v] of Object.entries(args.extraHttpHeaders)) {
       if (!k || /[\r\n:]/.test(k) || typeof v !== "string" || /[\r\n]/.test(v)) {
-        return "extraHttpHeaders 键名与值必须为合法单行字符串";
+        return L(
+          "extraHttpHeaders 键名与值必须为合法单行字符串",
+          "extraHttpHeaders keys and values must be valid single-line strings",
+        );
       }
     }
   }
@@ -298,28 +303,34 @@ function validateGeoAndHeaders(args: Record<string, unknown>): string | undefine
 
 export function validateEmulateArgs(args: Record<string, unknown>): string | undefined {
   const hasAny = EMULATE_KEYS.some((k) => args[k] !== undefined);
-  if (!hasAny) return "emulate 至少需要提供一个仿真参数";
+  if (!hasAny) return L("emulate 至少需要提供一个仿真参数", "emulate requires at least one parameter");
 
   if (args.colorScheme !== undefined && !COLOR_SCHEMES.has(String(args.colorScheme))) {
-    return "colorScheme 需为 dark/light/auto";
+    return L("colorScheme 需为 dark/light/auto", "colorScheme must be dark/light/auto");
   }
   if (args.forcedColors !== undefined && !FORCED_COLORS.has(String(args.forcedColors))) {
-    return "forcedColors 需为 active/none/auto";
+    return L("forcedColors 需为 active/none/auto", "forcedColors must be active/none/auto");
   }
   if (args.prefersContrast !== undefined && !CONTRAST_MODES.has(String(args.prefersContrast))) {
-    return "prefersContrast 需为 more/less/custom/no-preference/auto";
+    return L(
+      "prefersContrast 需为 more/less/custom/no-preference/auto",
+      "prefersContrast must be more/less/custom/no-preference/auto",
+    );
   }
   if (
     args.prefersReducedMotion !== undefined &&
     !REDUCED_MOTION_MODES.has(String(args.prefersReducedMotion))
   ) {
-    return "prefersReducedMotion 需为 reduce/no-preference/auto";
+    return L("prefersReducedMotion 需为 reduce/no-preference/auto", "prefersReducedMotion must be reduce/no-preference/auto");
   }
   if (
     args.networkConditions !== undefined &&
     normalizeNetworkPreset(args.networkConditions) === undefined
   ) {
-    return "networkConditions 不受支持（支持 No emulation/Offline/Slow 3G/Fast 3G/Slow 4G/Fast 4G/none）";
+    return L(
+      "networkConditions 不受支持（支持 No emulation/Offline/Slow 3G/Fast 3G/Slow 4G/Fast 4G/none）",
+      "Unsupported networkConditions (expected No emulation/Offline/Slow 3G/Fast 3G/Slow 4G/Fast 4G/none)",
+    );
   }
   if (
     args.cpuThrottlingRate !== undefined &&
@@ -328,16 +339,16 @@ export function validateEmulateArgs(args: Record<string, unknown>): string | und
       args.cpuThrottlingRate < 1 ||
       args.cpuThrottlingRate > 20)
   ) {
-    return "cpuThrottlingRate 需在 1-20 之间";
+    return L("cpuThrottlingRate 需在 1-20 之间", "cpuThrottlingRate must be between 1 and 20");
   }
   if (args.hasTouch !== undefined && typeof args.hasTouch !== "boolean") {
-    return "hasTouch 需为布尔值";
+    return L("hasTouch 需为布尔值", "hasTouch must be a boolean");
   }
   if (args.isLandscape !== undefined && typeof args.isLandscape !== "boolean") {
-    return "isLandscape 需为布尔值";
+    return L("isLandscape 需为布尔值", "isLandscape must be a boolean");
   }
   if (args.emulateFocus !== undefined && typeof args.emulateFocus !== "boolean") {
-    return "emulateFocus 需为布尔值";
+    return L("emulateFocus 需为布尔值", "emulateFocus must be a boolean");
   }
   const vpErr = validateViewportArg(args.viewport);
   if (vpErr) return vpErr;
@@ -347,26 +358,29 @@ export function validateEmulateArgs(args: Record<string, unknown>): string | und
       args.viewport.hasTouch !== undefined &&
       args.hasTouch !== args.viewport.hasTouch
     ) {
-      return "top-level hasTouch 与 viewport.hasTouch 冲突";
+      return L("top-level hasTouch 与 viewport.hasTouch 冲突", "top-level hasTouch conflicts with viewport.hasTouch");
     }
     if (
       args.isLandscape !== undefined &&
       args.viewport.isLandscape !== undefined &&
       args.isLandscape !== args.viewport.isLandscape
     ) {
-      return "top-level isLandscape 与 viewport.isLandscape 冲突";
+      return L(
+        "top-level isLandscape 与 viewport.isLandscape 冲突",
+        "top-level isLandscape conflicts with viewport.isLandscape",
+      );
     }
-  }
-  if (args.emulateFocus !== undefined && typeof args.emulateFocus !== "boolean") {
-    return "emulateFocus 需为布尔值";
   }
   if (args.reset !== undefined) {
     if (!Array.isArray(args.reset) || args.reset.length === 0) {
-      return "reset 需为非空数组";
+      return L("reset 需为非空数组", "reset must be a non-empty array");
     }
     for (const key of args.reset) {
       if (typeof key !== "string" || !RESETTABLE_KEYS.has(key)) {
-        return "reset 仅支持 geolocation/userAgent/extraHttpHeaders/viewport/all";
+        return L(
+          "reset 仅支持 geolocation/userAgent/extraHttpHeaders/viewport/all",
+          "reset only supports geolocation/userAgent/extraHttpHeaders/viewport/all",
+        );
       }
     }
   }
@@ -654,14 +668,11 @@ export async function runEmulateTool(
       }
     }
     if (applied.length === 0) {
-      return textResult("当前页视口尺寸未知，无法单独应用 isLandscape", true);
+      return textResult(
+        L("当前页视口尺寸未知，无法单独应用 isLandscape", "Current page viewport size is unknown; cannot apply isLandscape alone"),
+        true,
+      );
     }
-  }
-
-  if (typeof args.emulateFocus === "boolean") {
-    await cdp.send("Emulation.setFocusEmulationEnabled", { enabled: args.emulateFocus });
-    state.emulateFocus = args.emulateFocus;
-    applied.push(`emulateFocus=${args.emulateFocus}`);
   }
 
   if (typeof args.emulateFocus === "boolean") {
@@ -675,5 +686,7 @@ export async function runEmulateTool(
     applied.push("emulateFocus=false");
   }
 
-  return textResult(`已应用仿真设置：${applied.join("、")}`);
+  return textResult(
+    L(`已应用仿真设置：${applied.join("、")}`, `Applied emulation settings: ${applied.join(", ")}`),
+  );
 }

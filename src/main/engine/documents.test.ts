@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { setMainLang } from '../i18n';
 
 vi.mock('../log/logger', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
@@ -242,4 +243,31 @@ describe('documents 文本提取', () => {
     expect(res.truncated).toBe(true);
     expect(res.text).toHaveLength(MAX_DOCUMENT_CHARS);
   }, 60_000);
+});
+
+
+describe('documents (English localization)', () => {
+  it('formats unsupported document errors in English when mainLang is en', async () => {
+    setMainLang('en');
+    try {
+      const legacyPath = join(work, 'legacy-en.doc');
+      const unknownPath = join(work, 'unknown-en.xyz');
+      writeFileSync(legacyPath, 'legacy');
+      writeFileSync(unknownPath, 'unknown');
+
+      const legacy = await extractDocumentText(legacyPath);
+      expect(legacy).toEqual({
+        ok: false,
+        error: 'Legacy binary Office formats are not supported for local automatic extraction',
+      });
+
+      const unknown = await extractDocumentText(unknownPath);
+      expect(unknown).toEqual({
+        ok: false,
+        error: 'Unsupported document type: .xyz',
+      });
+    } finally {
+      setMainLang('zh');
+    }
+  });
 });

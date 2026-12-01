@@ -10,6 +10,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { L } from "../i18n";
 import type { TraceEventRaw } from "./performanceTool";
 
 export interface ContentTracingDriver {
@@ -60,8 +61,14 @@ export class BuiltinTracingCoordinator {
     if (this.activeSessionId !== undefined) {
       throw new Error(
         this.activeSessionId === sessionId
-          ? "TRACE_ALREADY_ACTIVE: 当前会话已在进行性能 Trace"
-          : "TRACE_BUSY: 宿主 contentTracing 正在被另一会话占用，请稍后再试",
+          ? L(
+              "TRACE_ALREADY_ACTIVE: 当前会话已在进行性能 Trace",
+              "TRACE_ALREADY_ACTIVE: Current session already has an active performance trace",
+            )
+          : L(
+              "TRACE_BUSY: 宿主 contentTracing 正在被另一会话占用，请稍后再试",
+              "TRACE_BUSY: Host contentTracing is currently in use by another session; retry shortly",
+            ),
       );
     }
     this.activeSessionId = sessionId;
@@ -84,7 +91,12 @@ export class BuiltinTracingCoordinator {
     opts?: { maxEvents?: number; keepRawJson?: boolean },
   ): Promise<BuiltinTraceOutput> {
     if (this.activeSessionId !== sessionId) {
-      throw new Error("TRACE_NOT_OWNER: 当前会话未持有宿主性能 Trace");
+      throw new Error(
+        L(
+          "TRACE_NOT_OWNER: 当前会话未持有宿主性能 Trace",
+          "TRACE_NOT_OWNER: Current session does not own an active host performance trace",
+        ),
+      );
     }
     const targetFile = this.tempPath;
     let outputFile = targetFile;

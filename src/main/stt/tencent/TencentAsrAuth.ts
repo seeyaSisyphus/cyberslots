@@ -9,6 +9,7 @@
 
 import { createHmac, randomBytes } from 'node:crypto';
 import type { TencentASRCredentials } from '@shared/stt';
+import { L } from '../../i18n';
 
 export const TENCENT_ASR_HOST = 'asr.cloud.tencent.com';
 export const TENCENT_ASR_DEFAULT_ENGINE = '16k_zh_large';
@@ -25,7 +26,7 @@ export function createTencentAsrSignature(
   appId?: string,
 ): string {
   if (!secretKey.trim()) {
-    throw new Error('缺少腾讯云 SecretKey');
+    throw new Error(L('缺少腾讯云 SecretKey', 'Missing Tencent Cloud SecretKey'));
   }
 
   // 1. 过滤掉 undefined/null/空字符串，并排除 signature 本身
@@ -60,10 +61,10 @@ export function buildTencentAsrWsUrl(
   voiceId: string,
 ): string {
   if (!creds.secretId.trim()) {
-    throw new Error('缺少腾讯云 SecretId');
+    throw new Error(L('缺少腾讯云 SecretId', 'Missing Tencent Cloud SecretId'));
   }
   if (!creds.secretKey.trim()) {
-    throw new Error('缺少腾讯云 SecretKey');
+    throw new Error(L('缺少腾讯云 SecretKey', 'Missing Tencent Cloud SecretKey'));
   }
 
   const timestamp = Math.floor(Date.now() / 1000);
@@ -72,7 +73,12 @@ export function buildTencentAsrWsUrl(
 
   const appId = creds.appId?.trim();
   if (!appId) {
-    throw new Error('缺少腾讯云 APPID（实时语音识别必填，请在腾讯云控制台「账号信息」页获取）');
+    throw new Error(
+      L(
+        '缺少腾讯云 APPID（实时语音识别必填，请在腾讯云控制台「账号信息」页获取）',
+        'Missing Tencent Cloud APPID (required for real-time ASR; copy it from Tencent Cloud Console -> Account Info)',
+      ),
+    );
   }
   const engineModelType = creds.engineModelType?.trim() || TENCENT_ASR_DEFAULT_ENGINE;
 

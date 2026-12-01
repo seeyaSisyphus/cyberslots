@@ -581,7 +581,8 @@ function QuestionCard({
               disabled={submitting || planWt.busy}
               onClick={async () => {
                 if (submitting || planWt.busy) return;
-                const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(annotations) });
+                const lang = useChatStore.getState().settings?.language === 'en' ? 'en' : 'zh';
+                const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(annotations, lang) });
                 setSubmitting(true);
                 try {
                   const ok = await onNote(prompt);

@@ -15,6 +15,7 @@
 import { translate } from '../../i18n';
 import { client } from '../../store/remoteStore';
 import { AudioCapture } from './AudioCapture';
+import { safeDispatch as safeSttDispatch, sttL, waitRpcReady } from './sttShared';
 
 export interface STTClientCallbacks {
   onReady?: () => void;
@@ -31,25 +32,6 @@ export interface STTClientCallbacks {
 const SIGN_RPC_TIMEOUT_MS = 15_000;
 const CONNECT_TIMEOUT_MS = 10_000;
 
-/** 等待与桌面的 RPC 连接就绪（手机回前台/网络切换后可能正在重连，瞬时 call 会被 'not connected' 拒绝）。 */
-async function waitRpcReady(timeoutMs = 8_000): Promise<void> {
-  if (client.state === 'ready' && client.isConnected()) return;
-  client.ensureForegroundConnection();
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      off();
-      reject(new Error('与桌面的连接尚未恢复，请稍后再试'));
-    }, timeoutMs);
-    const off = client.onState((s) => {
-      if (s === 'ready' && client.isConnected()) {
-        clearTimeout(timer);
-        off();
-        resolve();
-      }
-    });
-  });
-}
-
 /** 把预签名 URL 脱敏为可打印摘要：保留 host/path 与非敏感参数，signature 只留长度。 */
 function summarizeWsUrl(wsUrl: string): Record<string, unknown> {
   try {
@@ -64,14 +46,7 @@ function summarizeWsUrl(wsUrl: string): Record<string, unknown> {
   }
 }
 
-/** 安全派发组件回调：上层（触觉/UI/React）异常绝不能破坏协议推进与收尾结算。 */
-function safeDispatch(fn: (() => void) | undefined): void {
-  try {
-    fn?.();
-  } catch (err) {
-    console.warn('[stt] 组件回调异常（已忽略，协议流程继续）', err);
-  }
-}
+const safeDispatch = (fn: (() => void) | undefined): void => safeSttDispatch('stt', fn);
 
 export class STTClient {
   private capture: AudioCapture = new AudioCapture();
@@ -126,7 +101,12 @@ export class STTClient {
         error: (err as Error).message,
       });
       if (gen === this.generation) this.isRunning = false;
-      throw new Error(`无法获取腾讯云语音识别签名: ${(err as Error).message}`);
+      throw new Error(
+        sttL(
+          `无法获取腾讯云语音识别签名: ${(err as Error).message}`,
+          `Failed to get Tencent Cloud ASR signature: ${(err as Error).message}`,
+        ),
+      );
     }
     this.voiceId = signRes.voiceId;
     console.info('[stt] ✓ 签名获取成功', {
@@ -220,7 +200,14 @@ export class STTClient {
       };
 
       this.connectTimer = window.setTimeout(() => {
-        fail(new Error('连接腾讯云语音识别服务超时（10s 内未收到服务端确认），请检查手机网络'));
+        fail(
+          new Error(
+            sttL(
+              '连接腾讯云语音识别服务超时（10s 内未收到服务端确认），请检查手机网络',
+              'Timed out connecting to Tencent Cloud ASR (no server acknowledgment within 10s); please check your mobile network',
+            ),
+          ),
+        );
       }, CONNECT_TIMEOUT_MS);
 
       try {
@@ -315,9 +302,19 @@ export class STTClient {
             eventType: event.type,
           });
           if (!settled) {
-            fail(new Error(lastServerError ?? '腾讯云语音识别连接失败（WebSocket 握手被拒），请检查 SecretId/SecretKey/APPID 配置与手机网络'));
+            fail(
+              new Error(
+                lastServerError ??
+                  sttL(
+                    '腾讯云语音识别连接失败（WebSocket 握手被拒），请检查 SecretId/SecretKey/APPID 配置与手机网络',
+                    'Tencent Cloud ASR connection failed (WebSocket handshake rejected); check SecretId/SecretKey/APPID and your mobile network',
+                  ),
+              ),
+            );
           } else if (this.ws === ws && this.isConnected) {
-            callbacks.onError?.(new Error(lastServerError ?? '腾讯云语音识别连接发生异常'));
+            callbacks.onError?.(
+              new Error(lastServerError ?? sttL('腾讯云语音识别连接发生异常', 'Tencent Cloud ASR connection error')),
+            );
           }
         };
 
@@ -331,19 +328,29 @@ export class STTClient {
             lastServerError,
           });
           if (!settled) {
-            fail(new Error(
-              lastServerError
-                ?? `腾讯云连接在确认前被关闭 (code=${event.code}, reason=${event.reason || '未知'})——常见于签名/参数被服务端拒绝或网络中间设备拦截 WS 帧`,
-            ));
+            fail(
+              new Error(
+                lastServerError ??
+                  sttL(
+                    `腾讯云连接在确认前被关闭 (code=${event.code}, reason=${event.reason || '未知'})——常见于签名/参数被服务端拒绝或网络中间设备拦截 WS 帧`,
+                    `Tencent Cloud connection closed before confirmation (code=${event.code}, reason=${event.reason || 'unknown'}) — often due to rejected signature/params or network interception of WS frames`,
+                  ),
+              ),
+            );
             return;
           }
           if (this.ws !== ws) return;
           if (this.isRunning && event.code !== 1000) {
-            callbacks.onError?.(new Error(
-              lastServerError
-                ? `${lastServerError}（连接已关闭 code=${event.code}）`
-                : `腾讯云连接意外断开 (code=${event.code})——若反复出现请检查手机网络是否拦截长连接（云加速/代理/锁屏断网）`,
-            ));
+            callbacks.onError?.(
+              new Error(
+                lastServerError
+                  ? sttL(`${lastServerError}（连接已关闭 code=${event.code}）`, `${lastServerError} (connection closed, code=${event.code})`)
+                  : sttL(
+                      `腾讯云连接意外断开 (code=${event.code})——若反复出现请检查手机网络是否拦截长连接（云加速/代理/锁屏断网）`,
+                      `Tencent Cloud connection dropped unexpectedly (code=${event.code}) — if this persists, check whether your mobile network/proxy/screen-lock is interrupting long-lived connections`,
+                    ),
+              ),
+            );
           }
           this.cleanup();
         };

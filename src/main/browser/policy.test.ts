@@ -5,6 +5,8 @@
 
 import { describe, expect, it } from 'vitest';
 
+import { setMainLang } from '../i18n';
+
 import {
   BROWSER_TOOLS,
   BUDGET,
@@ -975,5 +977,40 @@ describe("可视化测试新原语与参数", () => {
         matrix: [{ width: 390, height: 844 }, { width: 1280, height: 800 }],
       }),
     ).toContain("2 项");
+  });
+});
+
+
+describe('browser policy & approvalGate (English localization)', () => {
+  it('returns English approval reasons when mainLang is en', () => {
+    setMainLang('en');
+    try {
+      const visual = decideGate(toolDef('visual_compare')!, { baselinePath: 'base.png' }, [], 'default');
+      expect(visual).toEqual({
+        decision: 'approve',
+        reason: 'Reading a local baseline image from the workspace or downloads directory for pixel comparison requires user approval (auto-approved in auto/yolo modes)',
+      });
+
+      const heap = decideGate(toolDef('memory_snapshot')!, { mode: 'heap' }, [], 'yolo');
+      expect(heap).toEqual({
+        decision: 'approve',
+        reason: 'Full V8 heap snapshot export (.heapsnapshot, containing all objects in page memory) requires per-call user approval',
+      });
+
+      const nav = decideGate(toolDef('navigate_page')!, { url: 'https://blocked.example.com/path' }, [], 'default');
+      expect(nav).toEqual({
+        decision: 'approve',
+        reason: 'Navigation target blocked.example.com is not in the domain allowlist',
+      });
+
+      expect(validateArgs(toolDef('snapshot')!, { target: 0 })).toBe('snapshot target must be a positive integer uid');
+      expect(validateArgs(toolDef('snapshot')!, { depth: -1 })).toContain('non-negative integer');
+      expect(validateArgs(toolDef('snapshot')!, { boxes: 'yes' })).toBe('snapshot boxes must be a boolean');
+      expect(validateArgs(toolDef('evaluate_script')!, { mode: 'dom-probe', allowNavigation: 'yes' })).toBe(
+        'evaluate_script allowNavigation must be a boolean',
+      );
+    } finally {
+      setMainLang('zh');
+    }
   });
 });

@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import { cleanGeneratedTitle } from './titleGen';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanGeneratedTitle, generateTitle } from './titleGen';
+import { setMainLang } from './i18n';
+import type { DirectUsageRecorder } from './usage/directUsage';
 
 describe('cleanGeneratedTitle', () => {
   it('正常名词短语原样保留并截断到 24 字符', () => {
@@ -60,5 +62,51 @@ describe('cleanGeneratedTitle', () => {
     expect(cleanGeneratedTitle('可以的，通过样式设计')).toBeNull();
     expect(cleanGeneratedTitle('好的，马上为您处理')).toBeNull();
     expect(cleanGeneratedTitle('Yes, you can do this')).toBeNull();
+    expect(cleanGeneratedTitle('No problem, here is the fix')).toBeNull();
+    expect(cleanGeneratedTitle('I can help with that')).toBeNull();
+  });
+
+  it('英文非 CJK 标题放宽至 48 字符并在词边界截断', () => {
+    expect(cleanGeneratedTitle('Fix session timeout handling')).toBe('Fix session timeout handling');
+    expect(cleanGeneratedTitle('Investigate intermittent WebSocket reconnection failures in daemon')).toBe(
+      'Investigate intermittent WebSocket reconnection',
+    );
+    const midWord = cleanGeneratedTitle('Investigate intermittent WebSocket timeout failures in daemon');
+    expect(midWord).not.toBeNull();
+    expect(midWord!.length).toBeLessThanOrEqual(48);
+    expect(midWord).toBe('Investigate intermittent WebSocket timeout');
+  });
+});
+
+describe('generateTitle language selection', () => {
+  afterEach(() => {
+    setMainLang('zh');
+  });
+
+  const dummyUsage = { record: vi.fn(async () => undefined) } as unknown as DirectUsageRecorder;
+
+  it('uses pure English system prompt when mainLang is en', async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: 'Fix login timeout handling' } }] }),
+    }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    setMainLang('en');
+
+    try {
+      const title = await generateTitle(
+        { mode: 'ai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-test', model: 'gpt-4o-mini' },
+        'Why does session login time out after 30s?',
+        dummyUsage,
+      );
+      expect(title).toBe('Fix login timeout handling');
+      const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+      const body = JSON.parse(String(init.body));
+      expect(body.messages[0].content).toContain('session title generator');
+      expect(body.messages[0].content).not.toMatch(/[\u4e00-\u9fff]/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

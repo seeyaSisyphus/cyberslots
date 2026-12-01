@@ -39,7 +39,7 @@ vi.mock('../log/logger', () => ({
 import { log } from '../log/logger';
 import { bodyFailureText } from '../webbrowser/netBodyFetch';
 import { BrowserService } from './BrowserService';
-import { NETWORK_BODY_UNAVAILABLE_TEXT } from './dataTools';
+import { networkBodyUnavailableText } from './dataTools';
 // 共享 Page 替身（契约 204）：原手抄 fakeStatePage/fakeWritePage 与内联写动作页已收敛。
 import { FakePage } from './__fixtures__/fakePage';
 // 共享 Route 替身（契约 204）：删除本文件手抄的 routeForMock，锁住真实 Playwright
@@ -937,7 +937,7 @@ describe('get_network includeBody 批量取体（S4：委托宿主 agentNetworkB
     const r = await run(svc, { includeBody: true });
     expect(r.isError).toBeUndefined();
     const parsed = JSON.parse(resultText(r)) as { entries: Array<{ bodyUnavailable?: string }> };
-    expect(parsed.entries[0]!.bodyUnavailable).toBe(NETWORK_BODY_UNAVAILABLE_TEXT);
+    expect(parsed.entries[0]!.bodyUnavailable).toBe(networkBodyUnavailableText());
     expect(lastNetworkLog()?.failures).toBeUndefined();
   });
 

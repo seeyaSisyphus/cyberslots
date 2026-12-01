@@ -6,11 +6,25 @@
  * **不含**「用户拒绝」，避免把连接故障误报成用户决定。
  */
 
-export const APPROVAL_DISCONNECTED_TEXT =
-  "浏览器连接已断开，审批未作答（可重试）";
-export const APPROVAL_DENIED_TEXT = "用户拒绝或审批超时";
-export const INSPECT_ORIGIN_CHANGED_TEXT =
-  "审批后页面或源站已变化，未读取数据；请重新核对后再试";
+import { L } from "../i18n";
+
+export function approvalDisconnectedText(): string {
+  return L(
+    "浏览器连接已断开，审批未作答（可重试）",
+    "Browser disconnected before approval was answered (retryable)",
+  );
+}
+
+export function approvalDeniedText(): string {
+  return L("用户拒绝或审批超时", "User denied or approval timed out");
+}
+
+export function inspectOriginChangedText(): string {
+  return L(
+    "审批后页面或源站已变化，未读取数据；请重新核对后再试",
+    "Page or origin changed after approval; data was not read. Please re-verify and try again",
+  );
+}
 
 export interface ApprovalDenial {
   error: string;
@@ -25,12 +39,19 @@ export function approvalDenial(
 ): ApprovalDenial {
   if (connected) {
     return {
-      error: APPROVAL_DENIED_TEXT,
-      text: hint ? `动作被拒绝：${summary}（${hint}）` : `动作被拒绝：${summary}`,
+      error: approvalDeniedText(),
+      text: L(
+        hint ? `动作被拒绝：${summary}（${hint}）` : `动作被拒绝：${summary}`,
+        hint ? `Action denied: ${summary} (${hint})` : `Action denied: ${summary}`,
+      ),
     };
   }
+  const disconnected = approvalDisconnectedText();
   return {
-    error: APPROVAL_DISCONNECTED_TEXT,
-    text: `动作被拒绝：${summary}（${APPROVAL_DISCONNECTED_TEXT}）`,
+    error: disconnected,
+    text: L(
+      `动作被拒绝：${summary}（${disconnected}）`,
+      `Action denied: ${summary} (${disconnected})`,
+    ),
   };
 }

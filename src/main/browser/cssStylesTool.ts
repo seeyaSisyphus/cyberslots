@@ -8,6 +8,7 @@
 
 import type { CDPSession, Page } from "playwright-core";
 
+import { L } from "../i18n";
 import { redactUrlForTool } from "../util/urlRedact";
 import type { PageRef } from "./pageRef";
 import type { BrowserToolDef } from "./policy";
@@ -45,7 +46,7 @@ export const GET_CSS_STYLES_TOOL_DEF: BrowserToolDef = {
 
 export function validateCssStylesArgs(args: Record<string, unknown>): string | undefined {
   if (typeof args.uid !== "number" || !Number.isInteger(args.uid) || args.uid < 1) {
-    return "get_css_styles 需要有效的正整数 uid 参数";
+    return L("get_css_styles 需要有效的正整数 uid 参数", "get_css_styles requires a valid positive integer uid");
   }
   if (
     args.pageSize !== undefined &&
@@ -54,13 +55,13 @@ export function validateCssStylesArgs(args: Record<string, unknown>): string | u
       args.pageSize < 1 ||
       args.pageSize > MAX_CSS_PAGE_SIZE)
   ) {
-    return `pageSize 需为 1-${MAX_CSS_PAGE_SIZE} 的整数`;
+    return L(`pageSize 需为 1-${MAX_CSS_PAGE_SIZE} 的整数`, `pageSize must be an integer between 1 and ${MAX_CSS_PAGE_SIZE}`);
   }
   if (
     args.pageIdx !== undefined &&
     (typeof args.pageIdx !== "number" || !Number.isInteger(args.pageIdx) || args.pageIdx < 0)
   ) {
-    return "pageIdx 需为非负整数";
+    return L("pageIdx 需为非负整数", "pageIdx must be a non-negative integer");
   }
   return undefined;
 }
@@ -694,13 +695,19 @@ export async function runGetCssStylesTool(
   const key = ref.uidRegistry.resolve(uid);
   if (!key) {
     return textResult(
-      `uid=${uid} 已失效或不在最近一次 snapshot 中，请先重新调用 snapshot`,
+      L(
+        `uid=${uid} 已失效或不在最近一次 snapshot 中，请先重新调用 snapshot`,
+        `uid=${uid} is stale or not in the latest snapshot; call snapshot again`,
+      ),
       true,
     );
   }
   const backendNodeId = Number(key.slice(key.lastIndexOf("_") + 1));
   if (!Number.isInteger(backendNodeId) || backendNodeId <= 0) {
-    return textResult(`uid=${uid} 对应的 backendNodeId 无效`, true);
+    return textResult(
+      L(`uid=${uid} 对应的 backendNodeId 无效`, `Invalid backendNodeId for uid=${uid}`),
+      true,
+    );
   }
 
   const pageSize =
@@ -731,7 +738,10 @@ export async function runGetCssStylesTool(
     }
     if (!nodeId || nodeId <= 0) {
       return textResult(
-        `uid=${uid} 对应的 DOM 节点已从当前文档移除，请重新 snapshot`,
+        L(
+          `uid=${uid} 对应的 DOM 节点已从当前文档移除，请重新 snapshot`,
+          `DOM node for uid=${uid} was removed from the document; call snapshot again`,
+        ),
         true,
       );
     }
@@ -760,14 +770,17 @@ export async function runGetCssStylesTool(
     });
 
     if (lines.length === 0) {
-      return textResult(`uid=${uid} 未返回任何匹配或计算样式`);
+      return textResult(L(`uid=${uid} 未返回任何匹配或计算样式`, `No matched or computed styles returned for uid=${uid}`));
     }
 
     const totalPages = Math.max(1, Math.ceil(lines.length / pageSize));
     const start = pageIdx * pageSize;
     if (start >= lines.length) {
       return textResult(
-        `get_css_styles(uid=${uid}) pageIdx=${pageIdx} 超出范围（共 ${totalPages} 页，${lines.length} 行）`,
+        L(
+          `get_css_styles(uid=${uid}) pageIdx=${pageIdx} 超出范围（共 ${totalPages} 页，${lines.length} 行）`,
+          `get_css_styles(uid=${uid}) pageIdx=${pageIdx} is out of range (${totalPages} pages total, ${lines.length} lines)`,
+        ),
       );
     }
     const end = Math.min(lines.length, start + pageSize);

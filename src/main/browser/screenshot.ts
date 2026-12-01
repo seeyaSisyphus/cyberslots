@@ -15,6 +15,7 @@ import {
 } from "../util/captureSurfacePolicy";
 import type { PageRef } from "./pageRef";
 import { BUDGET } from "./budget";
+import { L } from "../i18n";
 
 interface ImageSize {
   width: number;
@@ -119,7 +120,12 @@ export class BrowserScreenshot {
     const wasCurrent = this.host.isCurrent(ref, page);
     let res = await this.captureImage(ref, page, opts);
     if ((res.pageUrl ?? page.url()) !== initialUrl || page.url() !== initialUrl) {
-      throw new Error("SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像");
+      throw new Error(
+        L(
+          "SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像",
+          "SCREENSHOT_DOCUMENT_CHANGED: Page URL changed during capture; discarded unaligned image",
+        ),
+      );
     }
     if (res.base64.length <= BUDGET.screenshotDataUrlMaxChars) {
       return res.base64;
@@ -132,11 +138,21 @@ export class BrowserScreenshot {
         if (wasCurrent && !this.host.isCurrent(ref, page)) return undefined;
         if (!wasCurrent && ref.page !== undefined && !ref.appPages.has(page)) return undefined;
         if (page.url() !== initialUrl) {
-          throw new Error("SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像");
+          throw new Error(
+            L(
+              "SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像",
+              "SCREENSHOT_DOCUMENT_CHANGED: Page URL changed during capture; discarded unaligned image",
+            ),
+          );
         }
         res = await this.captureImage(ref, page, { ...opts, format: "jpeg", quality });
         if ((res.pageUrl ?? page.url()) !== initialUrl || page.url() !== initialUrl) {
-          throw new Error("SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像");
+          throw new Error(
+            L(
+              "SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像",
+              "SCREENSHOT_DOCUMENT_CHANGED: Page URL changed during capture; discarded unaligned image",
+            ),
+          );
         }
         if (res.base64.length <= BUDGET.screenshotDataUrlMaxChars) {
           log.info("browser", "screenshot compressed with lower jpeg quality to fit budget", {
@@ -225,13 +241,25 @@ export class BrowserScreenshot {
       }
     }
     if (!buf && (ref.origin === "builtin" || !this.preferOffscreen) && !forceCdp) await tryCdp();
-    if (!buf || buf.byteLength === 0) throw bestErr ?? new Error("CAPTURE_EMPTY: 截图失败或返回空帧");
+    if (!buf || buf.byteLength === 0) {
+      throw bestErr ?? new Error(L("CAPTURE_EMPTY: 截图失败或返回空帧", "CAPTURE_EMPTY: Screenshot capture failed or returned an empty frame"));
+    }
     if (page.url() !== initialUrl) {
-      throw new Error("SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像");
+      throw new Error(
+        L(
+          "SCREENSHOT_DOCUMENT_CHANGED: 截图期间页面 URL 已变化，已丢弃无法与目标文档对齐的图像",
+          "SCREENSHOT_DOCUMENT_CHANGED: Page URL changed during capture; discarded unaligned image",
+        ),
+      );
     }
     const size = this.host.readImageSize(buf);
     if (size.width < 2 || size.height < 2) {
-      throw new Error(`CAPTURE_EMPTY: 截图尺寸无效（${size.width}×${size.height}）`);
+      throw new Error(
+        L(
+          `CAPTURE_EMPTY: 截图尺寸无效（${size.width}×${size.height}）`,
+          `CAPTURE_EMPTY: Invalid screenshot dimensions (${size.width}x${size.height})`,
+        ),
+      );
     }
     const base64 = buf.toString("base64");
     if (this.host.isCurrent(ref, page)) {

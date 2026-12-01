@@ -31,6 +31,7 @@ import type {
   NetworkRequestTiming,
 } from "./dataTools";
 import { BUDGET, cutText, redactPostDataLike } from "./policy";
+import { L } from "../i18n";
 
 const NET_BODY_TIMEOUT_MS = 2_000;
 const PW_TEXT_MIME_RE = /(json|text|html|xml|javascript|ecmascript|css|csv|graphql|yaml|x-www-form-urlencoded)/i;
@@ -43,21 +44,39 @@ function bodyFailureText(failure: NetBodyFailure): string {
   const clip = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 120);
   switch (failure.code) {
     case "entry-evicted":
-      return "条目已滑出采集缓冲或页面已导航；需要正文请重新触发该请求";
+      return L(
+        "条目已滑出采集缓冲或页面已导航；需要正文请重新触发该请求",
+        "Entry evicted from capture buffer or page navigated; re-trigger the request if body is needed",
+      );
     case "still-loading":
-      return "请求仍在加载（未收到 loadingFinished）；稍后重试";
+      return L(
+        "请求仍在加载（未收到 loadingFinished）；稍后重试",
+        "Request is still loading (loadingFinished not received); retry later",
+      );
     case "type-unsupported":
-      return "该请求类型不提供正文";
+      return L("该请求类型不提供正文", "Response body is not available for this request type");
     case "binary":
-      return `二进制响应（mime ${failure.detail ?? "unknown"}），正文不回传`;
+      return L(
+        `二进制响应（mime ${failure.detail ?? "unknown"}），正文不回传`,
+        `Binary response (mime ${failure.detail ?? "unknown"}); body omitted`,
+      );
     case "timeout":
-      return `取正文超时（${NET_BODY_TIMEOUT_MS / 1000}s），已跳过该条`;
+      return L(
+        `取正文超时（${NET_BODY_TIMEOUT_MS / 1000}s），已跳过该条`,
+        `Fetching body timed out (${NET_BODY_TIMEOUT_MS / 1000}s); entry skipped`,
+      );
     case "cdp-error":
-      return `CDP 错误：${clip(maskSensitiveInlineText(redactTextUrls(failure.detail ?? "unknown", "error")))}`;
+      return L(
+        `CDP 错误：${clip(maskSensitiveInlineText(redactTextUrls(failure.detail ?? "unknown", "error")))}`,
+        `CDP error: ${clip(maskSensitiveInlineText(redactTextUrls(failure.detail ?? "unknown", "error")))}`,
+      );
     case "request-failed":
-      return `请求失败：${clip(maskSensitiveInlineText(redactTextUrls(failure.detail ?? "unknown", "error")))}`;
+      return L(
+        `请求失败：${clip(maskSensitiveInlineText(redactTextUrls(failure.detail ?? "unknown", "error")))}`,
+        `Request failed: ${clip(maskSensitiveInlineText(redactTextUrls(failure.detail ?? "unknown", "error")))}`,
+      );
     default:
-      return "正文不可用";
+      return L("正文不可用", "Response body unavailable");
   }
 }
 
@@ -746,10 +765,28 @@ export class PwDebugCollector implements PwDebugCollectorLike {
         out.set(
           id,
           entry.bodyTruncated
-            ? { code: "body-dropped", unavailable: "WebSocket 数据帧因正文预算已丢弃" }
+            ? {
+                code: "body-dropped",
+                unavailable: L(
+                  "WebSocket 数据帧因正文预算已丢弃",
+                  "WebSocket frames dropped due to body budget",
+                ),
+              }
             : b.wsClosed.has(id)
-              ? { code: "body-dropped", unavailable: "WebSocket 连接已关闭且未收发数据帧" }
-              : { code: "still-loading", unavailable: "WebSocket 连接尚未收发数据帧" },
+              ? {
+                  code: "body-dropped",
+                  unavailable: L(
+                    "WebSocket 连接已关闭且未收发数据帧",
+                    "WebSocket closed with no data frames exchanged",
+                  ),
+                }
+              : {
+                  code: "still-loading",
+                  unavailable: L(
+                    "WebSocket 连接尚未收发数据帧",
+                    "WebSocket connection has not exchanged data frames yet",
+                  ),
+                },
         );
         continue;
       }
@@ -765,7 +802,13 @@ export class PwDebugCollector implements PwDebugCollectorLike {
       const res = b.responses.get(id);
       if (!res) {
         if (b.finishedNet.has(id)) {
-          out.set(id, { code: "body-dropped", unavailable: "请求已完成但未收到可用响应正文" });
+          out.set(id, {
+            code: "body-dropped",
+            unavailable: L(
+              "请求已完成但未收到可用响应正文",
+              "Request finished but no usable response body was received",
+            ),
+          });
         } else {
           out.set(id, { code: "still-loading", unavailable: bodyFailureText({ code: "still-loading" }) });
         }
@@ -785,12 +828,24 @@ export class PwDebugCollector implements PwDebugCollectorLike {
         if (idx >= viaCdp.length) return;
         const { id, res, mime } = viaCdp[idx]!;
         if (circuitOpen) {
-          out.set(id, { code: "circuit-open", unavailable: "本次取正文已熔断，降低 limit 后重试" });
+          out.set(id, {
+            code: "circuit-open",
+            unavailable: L(
+              "本次取正文已熔断，降低 limit 后重试",
+              "Body fetch circuit-broken; lower limit and retry",
+            ),
+          });
           continue;
         }
         const remaining = deadlineAt - Date.now();
         if (remaining <= 0) {
-          out.set(id, { code: "budget", unavailable: "本次取正文总预算用尽，降低 limit 后重试" });
+          out.set(id, {
+            code: "budget",
+            unavailable: L(
+              "本次取正文总预算用尽，降低 limit 后重试",
+              "Total body fetch time budget exhausted; lower limit and retry",
+            ),
+          });
           continue;
         }
         try {
@@ -800,7 +855,10 @@ export class PwDebugCollector implements PwDebugCollectorLike {
             () => new Error("pw response.body timed out"),
           );
           if (!buf) {
-            out.set(id, { code: "body-dropped", unavailable: "响应正文为空" });
+            out.set(id, {
+              code: "body-dropped",
+              unavailable: L("响应正文为空", "Response body is empty"),
+            });
             continue;
           }
           const str = buf.toString("utf8");

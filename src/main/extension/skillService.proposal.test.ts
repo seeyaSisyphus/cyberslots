@@ -25,6 +25,7 @@ import type { SkillProposalItem } from '@shared/skillProposal';
 import { rebuildSkillMd } from '@shared/skillProposal';
 
 import type { SettingsStore } from '../config/settings';
+import { setMainLang } from '../i18n';
 import { getSharedSkillService, SkillService } from './skillService';
 import { managedSkillsRoot } from './skillStore';
 
@@ -793,5 +794,70 @@ describe('proposalStatus — 主进程权威状态', () => {
     expect(a).toBe(b);
     const other = new FakeSettings();
     expect(getSharedSkillService(other as unknown as SettingsStore)).not.toBe(a);
+  });
+
+  describe('SkillService proposal localization (mainLang=en)', () => {
+    afterEach(() => {
+      setMainLang('zh');
+    });
+
+    it('冲突、缺失目录与缺失 SKILL.md 在 en 下返回英文错误信息', async () => {
+      setMainLang('en');
+      expect((await save(makeProposal())).ok).toBe(true);
+
+      // 1) 同名 new 冲突
+      const dupSave = await save(makeProposal({ skillMd: '# Different\n\nBody.\n' }));
+      expect(dupSave.ok).toBe(false);
+      if (!dupSave.ok) {
+        expect(dupSave.error).toBe(
+          'A skill named "review-loop" already exists and v1 does not overwrite; please resolve it in Settings',
+        );
+      }
+
+      // 2) 托管目录缺 SKILL.md：status 与 save 分别命中无/有重装提示的英文分支
+      rmSync(join(managedDir('review-loop'), 'SKILL.md'));
+      const imp = makeProposal({ kind: 'improvement', target: 'review-loop', description: 'v2', skillMd: '# v2\n' });
+      const [missingMdStatus] = await service.proposalStatusBatch([
+        { sessionId: 's', messageId: 'm-missing-md', index: 0, proposal: imp, cwd: dir, engine: 'claude' },
+      ]);
+      expect(missingMdStatus).toMatchObject({
+        state: 'conflict',
+        code: 'target-missing',
+        message: 'Managed skill "review-loop" is missing a readable SKILL.md; please reinstall it in Settings',
+      });
+      const missingMdSave = await save(imp, ['claude'], { messageId: 'm-missing-md' });
+      expect(missingMdSave.ok).toBe(false);
+      if (!missingMdSave.ok) {
+        expect(missingMdSave.error).toBe(
+          'Managed skill "review-loop" is missing a readable SKILL.md; please reinstall it in Settings',
+        );
+      }
+
+      // 3) 托管目录整个缺失
+      rmSync(managedDir('review-loop'), { recursive: true, force: true });
+      const [missingDirStatus] = await service.proposalStatusBatch([
+        { sessionId: 's', messageId: 'm-missing-dir', index: 0, proposal: imp, cwd: dir, engine: 'claude' },
+      ]);
+      expect(missingDirStatus).toMatchObject({
+        state: 'conflict',
+        code: 'target-missing',
+        message: 'Directory for managed skill "review-loop" is missing; please reinstall it in Settings',
+      });
+
+      // 4) 同名孤儿目录内容不同：状态 conflict-name，保存拒绝
+      const orphan = 'orphan-conflict-en';
+      mkdirSync(managedDir(orphan), { recursive: true });
+      writeFileSync(join(managedDir(orphan), 'SKILL.md'), '---\nname: orphan-conflict-en\ndescription: old\n---\n\nold\n');
+      const [orphanStatus] = await service.proposalStatusBatch([
+        { sessionId: 's', messageId: 'm-orphan-en', index: 0, proposal: makeProposal({ name: orphan }), cwd: dir, engine: 'claude' },
+      ]);
+      expect(orphanStatus).toMatchObject({
+        state: 'conflict',
+        code: 'conflict-name',
+        message: 'Directory "orphan-conflict-en" already exists with different content; please resolve it in Settings',
+      });
+      const orphanSave = await save(makeProposal({ name: orphan }), ['claude'], { messageId: 'm-orphan-en' });
+      expect(orphanSave.ok).toBe(false);
+    });
   });
 });

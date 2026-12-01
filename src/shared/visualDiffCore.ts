@@ -53,6 +53,7 @@ export interface VisualCompareOptions {
   clipOffset?: { x: number; y: number };
   scaleX?: number;
   scaleY?: number;
+  lang?: "zh" | "en";
 }
 
 export interface VisualComparisonCore {
@@ -431,10 +432,18 @@ export function compareVisualBitmaps(
   const height = baseline.height;
   const totalPixels = width * height;
   if (!Number.isSafeInteger(totalPixels) || totalPixels <= 0 || totalPixels > VISUAL_COMPARE_MAX_PIXELS) {
-    throw new Error(`IMAGE_TOO_LARGE: 图片像素 ${totalPixels} 超出 ${VISUAL_COMPARE_MAX_PIXELS} 上限`);
+    throw new Error(
+      opts.lang === "en"
+        ? `IMAGE_TOO_LARGE: Image pixels (${totalPixels}) exceed ${VISUAL_COMPARE_MAX_PIXELS} limit`
+        : `IMAGE_TOO_LARGE: 图片像素 ${totalPixels} 超出 ${VISUAL_COMPARE_MAX_PIXELS} 上限`,
+    );
   }
   if (baseline.bitmap.length < totalPixels * 4 || current.bitmap.length < totalPixels * 4) {
-    throw new Error("IMAGE_DECODE_FAILED: 位图长度与图片尺寸不一致");
+    throw new Error(
+      opts.lang === "en"
+        ? "IMAGE_DECODE_FAILED: Bitmap length does not match image dimensions"
+        : "IMAGE_DECODE_FAILED: 位图长度与图片尺寸不一致",
+    );
   }
 
   const { maskMap, maskedPixels } = buildMaskSet(width, height, opts.mask);

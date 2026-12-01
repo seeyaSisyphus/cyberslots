@@ -4176,6 +4176,30 @@
         "src/main/race/RoleTurnRunner.ts",
         "src/main/race/RaceOrchestrator.ts"
       ]
+    },
+    "753": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/i18n.test.ts",
+        "src/main/race/racePrompts.test.ts",
+        "src/main/titleGen.test.ts",
+        "src/main/scriptExplain.test.ts",
+        "src/shared/raceResultReport.test.ts"
+      ],
+      "owner": [
+        "src/main/i18n.ts",
+        "src/main/titleGen.ts",
+        "src/main/scriptExplain.ts",
+        "src/main/race/racePrompts.ts",
+        "src/main/engine/historySeed.ts",
+        "src/main/browser/toolResult.ts",
+        "src/main/browser/argValidation.ts",
+        "src/shared/raceResultReport.ts",
+        "src/shared/raceContext.ts",
+        "src/shared/selectionChips.ts",
+        "src/shared/planAnnotation.ts",
+        "src/shared/subagentPresets.ts"
+      ]
     }
   }
 }

@@ -5,7 +5,14 @@ import { ENGINE_LABELS, type CodexCatalogModel, type EngineConfigsSnapshot, type
 import { engineSubagentModelCatalog, type SubagentModelCatalogKind } from '@shared/engines';
 import { engineSharesOmpRuntimeCatalog } from '@shared/engineModelCatalog';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
-import { BUILTIN_SUBAGENT_ROLES, builtinAgentSwitchKey, engineBuiltinAgents, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
+import {
+  BUILTIN_SUBAGENT_ROLES,
+  builtinAgentSwitchKey,
+  engineBuiltinAgents,
+  localizedBuiltinRoleDescription,
+  mergedSubagentRoles,
+  restoreClaudeSubagentPresets,
+} from '@shared/subagentPresets';
 import { hiddenModelSlugs, modelProviderLabel, withCurrent, type ModelOption } from '@shared/modelCatalog';
 import { useChatStore } from '../store/chatStore';
 import { useEscClose } from '../hooks/useEscClose';
@@ -13,7 +20,7 @@ import { Tip } from './Tip';
 import { SettingInfoTip } from './SettingRow';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
-import { useT, subagentInheritLabel } from '../i18n';
+import { useLang, useT, subagentInheritLabel } from '../i18n';
 import { enumerateEngineModelOptions, modelDisplayLabel } from '@shared/engineModelCatalog';
 import { Select } from './Select';
 import { EngineBuiltinAgentsBlock } from './EngineBuiltinAgentsBlock';
@@ -91,6 +98,7 @@ function subagentModelItem(engine: EngineId, value: string, ctx: SubagentLabelCt
 /** 设置页「子代理角色」管理卡。当前仅 claude 实现逐角色下发。 */
 export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element | null {
   const t = useT();
+  const lang = useLang();
   const settings = useChatStore((s) => s.settings);
   const saveSettings = useChatStore((s) => s.saveSettings);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels) ?? {};
@@ -168,7 +176,7 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
             <button onClick={() => { setIsNew(true); setEditing(emptyRole()); }} className="flex items-center gap-1 rounded-lg px-2 py-1 text-ui text-accent transition hover:bg-bg-hover">
               <Plus size={13} /> {t('subagentRoleAdd')}
             </button>
-            <button onClick={() => patch(restoreClaudeSubagentPresets(roles))} className="flex items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
+            <button onClick={() => patch(restoreClaudeSubagentPresets(roles, lang))} className="flex items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
               <RotateCcw size={13} /> {t('subagentRoleRestore')}
             </button>
           </div>
@@ -244,7 +252,7 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
             <button onClick={() => { setIsNew(true); setEditing(emptyRole()); }} className="flex items-center gap-1 rounded-lg px-2 py-1 text-ui text-accent transition hover:bg-bg-hover">
               <Plus size={13} /> {t('subagentRoleAdd')}
             </button>
-            <button onClick={() => patch(restoreClaudeSubagentPresets(roles))} className="flex items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
+            <button onClick={() => patch(restoreClaudeSubagentPresets(roles, lang))} className="flex items-center gap-1 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink">
               <RotateCcw size={13} /> {t('subagentRoleRestore')}
             </button>
           </div>
@@ -432,7 +440,9 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
                 <span className="truncate text-ui font-medium text-ink">{r.displayName}</span>
                 <span className="font-mono text-[10px] text-ink-faint">{r.slug}</span>
               </div>
-              <div className="truncate text-[10px] text-ink-faint">{r.description}</div>
+              <div className="truncate text-[10px] text-ink-faint">
+                {localizedBuiltinRoleDescription(engine, r.slug, r.description, lang)}
+              </div>
             </div>
             <Select
               value={r.model}

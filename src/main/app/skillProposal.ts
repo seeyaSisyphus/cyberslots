@@ -24,6 +24,7 @@ import type { SettingsStore } from '../config/settings';
 import { normalizeExpectedHash, skillProposalStatuses } from '../extension/skillProposalStatus';
 import { getSharedSkillService, type SkillService } from '../extension/skillService';
 import { listSlashItems } from '../slash/slashService';
+import { L } from '../i18n';
 import { log } from '../log/logger';
 import { AppCodedError } from './appResult';
 import type { DomainEventBus } from './domainEventBus';
@@ -74,15 +75,15 @@ export class SkillProposalAppService {
 
   async save(req: SkillProposalSaveRequest, opts?: SkillProposalOptions): Promise<SkillProposalSaveResult> {
     if (!req || typeof req.sessionId !== 'string' || !req.sessionId || typeof req.messageId !== 'string' || !req.messageId) {
-      return { ok: false, code: 'invalid-request', error: '缺少 sessionId / messageId' };
+      return { ok: false, code: 'invalid-request', error: L('缺少 sessionId / messageId', 'Missing sessionId / messageId') };
     }
     if (!Number.isInteger(req.index) || req.index < 0) {
-      return { ok: false, code: 'invalid-request', error: '提案下标非法' };
+      return { ok: false, code: 'invalid-request', error: L('提案下标非法', 'Invalid proposal index') };
     }
 
     const meta = this.findMeta(req.sessionId);
     if (opts?.enforceRemoteVisible && (!meta || meta.archived || meta.derivedKind === 'xagent')) {
-      return { ok: false, code: 'message-not-found', error: '会话不存在或已归档' };
+      return { ok: false, code: 'message-not-found', error: L('会话不存在或已归档', 'Session does not exist or is archived') };
     }
     if (meta?.raceId) {
       return { ok: false, code: 'invalid-request', error: 'Race role sessions are read-only' };
@@ -94,36 +95,36 @@ export class SkillProposalAppService {
         messageId: req.messageId,
         index: req.index,
       });
-      return { ok: false, code: 'manager-off', error: 'skill 管理器已关闭，无法保存技能提案' };
+      return { ok: false, code: 'manager-off', error: L('skill 管理器已关闭，无法保存技能提案', 'Skill manager is disabled; cannot save skill proposal') };
     }
 
     let messages: UnifiedMessage[];
     try {
       messages = this.deps.sessions.getMessages(req.sessionId);
     } catch {
-      return { ok: false, code: 'message-not-found', error: '会话不存在或消息库不可读' };
+      return { ok: false, code: 'message-not-found', error: L('会话不存在或消息库不可读', 'Session does not exist or message store is unreadable') };
     }
 
     const msg = messages.find((m) => m.id === req.messageId);
-    if (!msg) return { ok: false, code: 'message-not-found', error: '找不到该技能提案消息' };
+    if (!msg) return { ok: false, code: 'message-not-found', error: L('找不到该技能提案消息', 'Skill proposal message not found') };
     if (msg.kind !== 'tool_call' || msg.toolKind !== 'skill_proposal') {
-      return { ok: false, code: 'not-proposal', error: '该消息不是技能提案' };
+      return { ok: false, code: 'not-proposal', error: L('该消息不是技能提案', 'This message is not a skill proposal') };
     }
     if (msg.status !== 'completed') {
-      return { ok: false, code: 'not-completed', error: '提案尚未完成或已失败，不能保存' };
+      return { ok: false, code: 'not-completed', error: L('提案尚未完成或已失败，不能保存', 'Proposal has not completed or has failed and cannot be saved') };
     }
     if (isErrorToolResultText(msg.content?.text)) {
-      return { ok: false, code: 'error-result', error: '工具结果为错误，不能保存' };
+      return { ok: false, code: 'error-result', error: L('工具结果为错误，不能保存', 'Tool result is an error and cannot be saved') };
     }
 
     const items = msg.content?.skillProposals?.items ?? [];
     if (req.index >= items.length) {
-      return { ok: false, code: 'index-out-of-range', error: '提案下标越界' };
+      return { ok: false, code: 'index-out-of-range', error: L('提案下标越界', 'Proposal index out of range') };
     }
 
     const proposal = validateProposal(items[req.index]);
     if (!proposal) {
-      return { ok: false, code: 'invalid-proposal', error: '提案内容不合法，无法保存' };
+      return { ok: false, code: 'invalid-proposal', error: L('提案内容不合法，无法保存', 'Invalid proposal content; cannot save') };
     }
 
     const rawTargets = Array.isArray(req.targets) ? req.targets : [];
@@ -163,12 +164,12 @@ export class SkillProposalAppService {
 
   async status(req: SkillProposalStatusRequest, opts?: SkillProposalOptions): Promise<SkillProposalStatusResult> {
     if (!req || typeof req.sessionId !== 'string' || !req.sessionId || typeof req.messageId !== 'string' || !req.messageId) {
-      return { ok: false, code: 'invalid-request', error: '缺少 sessionId / messageId' };
+      return { ok: false, code: 'invalid-request', error: L('缺少 sessionId / messageId', 'Missing sessionId / messageId') };
     }
 
     const meta = this.findMeta(req.sessionId);
     if (opts?.enforceRemoteVisible && (!meta || meta.archived || meta.derivedKind === 'xagent')) {
-      return { ok: false, code: 'message-not-found', error: '会话不存在或已归档' };
+      return { ok: false, code: 'message-not-found', error: L('会话不存在或已归档', 'Session does not exist or is archived') };
     }
     if (meta?.raceId) {
       return { ok: false, code: 'invalid-request', error: 'Race role sessions are read-only' };
@@ -178,7 +179,7 @@ export class SkillProposalAppService {
     try {
       messages = this.deps.sessions.getMessages(req.sessionId);
     } catch {
-      return { ok: false, code: 'message-not-found', error: '会话不存在或消息库不可读' };
+      return { ok: false, code: 'message-not-found', error: L('会话不存在或消息库不可读', 'Session does not exist or message store is unreadable') };
     }
 
     const service = this.resolveSkillService() as SkillService;

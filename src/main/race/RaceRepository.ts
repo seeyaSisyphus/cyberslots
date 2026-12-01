@@ -22,6 +22,7 @@ import { raceTerminalPatch, toPersistedRaceGroup } from '@shared/raceReducer';
 import { raceWaitingForUser, type RaceGroup } from '@shared/race';
 import { ENGINE_LABELS, LEGACY_ENGINE_ID_OMP_RPC } from '@shared/types';
 import type { EngineId } from '@shared/types';
+import { L } from '../i18n';
 import { log } from '../log/logger';
 import { SCHEMA_VERSION } from '../config/schemaVersion';
 import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
@@ -45,11 +46,23 @@ export function parseRacesFile(raw: unknown): ParsedRacesFile {
     const env = raw as { schemaVersion?: unknown; races?: unknown };
     const version = typeof env.schemaVersion === 'number' && Number.isInteger(env.schemaVersion) ? env.schemaVersion : 0;
     if (version > RACES_FILE_VERSION) {
-      return { ok: false, reason: `races.json 版本 v${version} 高于本程序支持的 v${RACES_FILE_VERSION}（是否用旧版打开了新版数据？）` };
+      return {
+        ok: false,
+        reason: L(
+          `races.json 版本 v${version} 高于本程序支持的 v${RACES_FILE_VERSION}（是否用旧版打开了新版数据？）`,
+          `races.json version v${version} is newer than supported v${RACES_FILE_VERSION} (opened newer data with an older build?)`,
+        ),
+      };
     }
     if (Array.isArray(env.races)) return { ok: true, races: env.races as RaceGroup[], version };
   }
-  return { ok: false, reason: 'races.json 形态非法（既不是数组也不是 {schemaVersion, races} 信封）' };
+  return {
+    ok: false,
+    reason: L(
+      'races.json 形态非法（既不是数组也不是 {schemaVersion, races} 信封）',
+      'Invalid races.json shape (neither an array nor a {schemaVersion, races} envelope)',
+    ),
+  };
 }
 
 export function serializeRaces(races: RaceGroup[]): RacesFile {

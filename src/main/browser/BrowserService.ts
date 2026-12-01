@@ -149,7 +149,7 @@ import {
   type PageExecutionGuard,
   type PageToolHost,
 } from "./pageTools";
-import { textResult, type PageToolResult } from "./toolResult";
+import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import {
   clearMockRoutes,
   rebindMockStateOnPageChange,
@@ -292,7 +292,7 @@ export class BrowserService {
     manifestJson: () => this.manifestJson(),
     onCall: (sessionId, name, args) => this.execute(sessionId, name, args),
     serverName: MCP_SERVER.name,
-    serverScript: MCP_SERVER.script,
+    serverScript: () => MCP_SERVER.script,
     // mock_route 单步响应体最高支持 1MiB（含 base64/batch 封装）：loopback 放宽至 4MiB 以对齐 schema 承诺。
     maxBodyBytes: Math.max(MCP_CALL_BODY_MAX, 4 * 1024 * 1024),
   });
@@ -482,7 +482,7 @@ export class BrowserService {
         .filter((r) => r.origin === "builtin" && r.ownsPage && r.owner === sessionId);
       if (agents.length > 0 && ref) markAgentTabClosed(ref);
       for (const rec of agents) {
-        this.ledger.markStale(rec.id, "回合结束，agent 标签页已回收");
+        this.ledger.markStale(rec.id, L("回合结束，agent 标签页已回收", "Turn ended; agent tab recycled"));
       }
       this.host.closeAgentTabs(sessionId);
     }
@@ -590,7 +590,7 @@ export class BrowserService {
     return this.sessionGate.withLock("$host", async () => {
       const mode = this.settings.get().browserUse.mode ?? "managed";
       if ((this.host.mode ?? "managed") === mode) return;
-      await this.scheduleTeardown("宿主模式已切换");
+      await this.scheduleTeardown(L("宿主模式已切换", "Host mode switched"));
       this.host.setTargetsChangedHook?.(null);
       this.host.stop();
       this.host = createBrowserHost(this.settings, this.webBrowser);
@@ -615,7 +615,10 @@ export class BrowserService {
     if (stale()) return this.getState();
     if (!this.settings.get().browserUse.enabled)
       throw new Error(
-        "browser use 未开启（settings.browserUse=false）。请在设置中打开后重试。",
+        L(
+          "browser use 未开启（settings.browserUse=false）。请在设置中打开后重试。",
+          "browser use is disabled (settings.browserUse=false). Enable it in Settings and retry.",
+        ),
       );
     if (this.status === "running" && this.host.running && this.pwBrowser?.isConnected())
       return this.getState();
@@ -672,7 +675,12 @@ export class BrowserService {
   ): void {
     if (epoch === this.connEpoch && host === this.host && life === this.lifecycle)
       return;
-    const err = new Error("浏览器连接建立已被新一轮生命周期取代");
+    const err = new Error(
+      L(
+        "浏览器连接建立已被新一轮生命周期取代",
+        "Browser connection setup was superseded by a newer lifecycle",
+      ),
+    );
     err.name = "AbortError";
     throw err;
   }
@@ -682,7 +690,7 @@ export class BrowserService {
     if (sourceHost !== undefined && sourceHost !== this.host) return;
     if (!this.pwBrowser && this.status !== "running") return; // stop 后幂等
     log.warn("browser", "managed chrome exited; reset to off", {});
-    void this.scheduleTeardown("浏览器已关闭").catch(() => undefined);
+    void this.scheduleTeardown(L("浏览器已关闭", "Browser closed")).catch(() => undefined);
   }
 
   /** 断连清场单飞：先断引用，同步段落清场 + off，再异步收推流/关连接。 */
@@ -801,7 +809,7 @@ export class BrowserService {
     }
     await Promise.all([...this.pages.values()].map((ref) => this.dropPageCdp(ref)));
     this.pages.clear();
-    this.ledger.clearWhere(() => true, "服务已停止");
+    this.ledger.clearWhere(() => true, L("服务已停止", "Service stopped"));
     this.ledger.clearDormantBuiltin();
     this.focusSessionId = undefined;
     // 在途执行段随浏览器关闭自然失败收尾；未终态写屏障仍由 SessionGate 保留。
@@ -866,7 +874,7 @@ export class BrowserService {
       );
     for (const rec of owned) {
       const page = rec.page as Page;
-      this.ledger.markStale(rec.id, "会话已回收");
+      this.ledger.markStale(rec.id, L("会话已回收", "Session recycled"));
       if (!page.isClosed()) await page.close().catch(() => undefined);
       this.ledger.release(page);
     }
@@ -875,7 +883,7 @@ export class BrowserService {
     for (const rec of this.ledger.liveRecords()) {
       if (rec.owner !== sessionId) continue;
       if (rec.origin === "browser")
-        this.ledger.markStale(rec.id, "会话已回收");
+        this.ledger.markStale(rec.id, L("会话已回收", "Session recycled"));
       this.ledger.release(rec.page);
     }
     this.ledger.clearDormantBuiltin(sessionId);
@@ -924,11 +932,11 @@ export class BrowserService {
     browser?.on("disconnected", () => {
       if (browser !== this.pwBrowser) return;
       log.warn("browser", "cdp disconnected; reset to off", {});
-      void this.scheduleTeardown("浏览器连接已断开").catch(() => undefined);
+      void this.scheduleTeardown(L("浏览器连接已断开", "Browser disconnected")).catch(() => undefined);
     });
     this.pwBrowser = browser;
     this.connectedPort = port;
-    this.clearManagedBuckets("浏览器连接已换代"); // 旧标签页全灭，app 桶不受影响
+    this.clearManagedBuckets(L("浏览器连接已换代", "Browser connection replaced")); // 旧标签页全灭，app 桶不受影响
   }
 
   private closeIsolatedContexts(ref: PageRef): Promise<void> {
@@ -946,7 +954,12 @@ export class BrowserService {
   ): Promise<{ context: BrowserContext; key: string; ephemeral: boolean }> {
     const browser = this.pwBrowser;
     if (!browser || typeof browser.newContext !== "function") {
-      throw new Error("当前宿主不支持 isolatedContext（Browser.newContext 不可用）");
+      throw new Error(
+        L(
+          "当前宿主不支持 isolatedContext（Browser.newContext 不可用）",
+          "Current host does not support isolatedContext (Browser.newContext unavailable)",
+        ),
+      );
     }
     const ephemeral = isolatedSpec === true;
     const key = ephemeral
@@ -984,7 +997,7 @@ export class BrowserService {
    *  preserveAlive=true（仅单活动页关闭时）保留仍存活且归属本会话的后台托管页监听。 */
   private resetRef(
     ref: PageRef,
-    reason = "页面已关闭或连接已换代",
+    reason = L("页面已关闭或连接已换代", "Page closed or connection replaced"),
     preserveAlive = false,
   ): void {
     resetMockState(ref);
@@ -1160,7 +1173,12 @@ export class BrowserService {
   ): Promise<Page> {
     if (ref.page && !ref.page.isClosed()) {
       if (this.sessionGate.isPageBlocked(ref.page))
-        throw new Error("页面上一动作仍在收口，请待其真实终态后重试");
+        throw new Error(
+          L(
+            "页面上一动作仍在收口，请待其真实终态后重试",
+            "Previous action on this page is still settling; wait for it to finish and retry",
+          ),
+        );
     }
     if (isBuiltinHost(this.host)) {
       return this.builtinSessionPage(sessionId, ref, builtinBackground, intent);
@@ -1194,9 +1212,9 @@ export class BrowserService {
           owner: sessionId,
         });
         if (rec.owner !== undefined && rec.owner !== sessionId)
-          throw new Error("页面已被其他会话认领，拒绝绑定");
+          throw new Error(L("页面已被其他会话认领，拒绝绑定", "Page already claimed by another session; binding rejected"));
         if (rec.owner === undefined && !this.ledger.claim(rec.id, sessionId))
-          throw new Error("页面已被其他会话认领，拒绝绑定");
+          throw new Error(L("页面已被其他会话认领，拒绝绑定", "Page already claimed by another session; binding rejected"));
         // await 后代次失效：安全丢弃迟到页。
         if (!this.sessionCurrent(sessionId, ref, epoch)) {
           await this.discardLatePage(sessionId, page, life !== this.lifecycle);
@@ -1232,7 +1250,7 @@ export class BrowserService {
 
   /** 会话已回收/回合已结束的统一错误（AbortError：execute 侧按中断口径收尾）。 */
   private staleSessionError(): Error {
-    const err = new Error("会话已回收或回合已结束，动作未执行");
+    const err = new Error(staleSessionText());
     err.name = "AbortError";
     return err;
   }
@@ -1248,7 +1266,7 @@ export class BrowserService {
     const ref = this.pages.get(sessionId);
     // 桶仍在且仍指向该页：新回合可能已经接管，旧守卫不得清桶或关页。
     if (!force && ref && ref.page === page) return;
-    if (ref && ref.page === page) this.resetRef(ref, "会话已回收");
+    if (ref && ref.page === page) this.resetRef(ref, L("会话已回收", "Session recycled"));
     else if (rec) this.ledger.release(page);
     if (!page.isClosed()) await page.close().catch(() => undefined);
   }
@@ -1446,7 +1464,7 @@ export class BrowserService {
         // 时由 resolvePage/list 的 host 探测 markStale。
         this.ledger.release(page);
       } else {
-        this.ledger.markStale(rec.id, "页面已关闭");
+        this.ledger.markStale(rec.id, L("页面已关闭", "Page closed"));
         this.ledger.release(page);
       }
     }
@@ -1515,9 +1533,9 @@ export class BrowserService {
   }
 
   private context(): BrowserContext {
-    if (!this.pwBrowser) throw new Error("CDP 未连接");
+    if (!this.pwBrowser) throw new Error(L("CDP 未连接", "CDP is not connected"));
     const ctx = this.pwBrowser.contexts()[0];
-    if (!ctx) throw new Error("受管 Chrome 无可用上下文");
+    if (!ctx) throw new Error(L("受管 Chrome 无可用上下文", "Managed Chrome has no available context"));
     return ctx;
   }
 
@@ -1572,7 +1590,9 @@ export class BrowserService {
   /** 桶清场：只清非 app（app 走独立连接）；焦点桶被清时焦点让位。
    *  删桶前对每个非 app ref 调 resetRef：在途 execute 持有的孤儿 ref 不得保留
    *  页面/uid/快照/DOM 缓存（迟到回调只写孤儿 ref）。 */
-  private clearManagedBuckets(reason = "浏览器连接已断开或已换代"): void {
+  private clearManagedBuckets(
+    reason = L("浏览器连接已断开或已换代", "Browser disconnected or connection replaced"),
+  ): void {
     for (const [sid, ref] of this.pages) {
       if (ref.origin === "app") continue;
       this.activityTracker.clearInFlight(sid);
@@ -1836,10 +1856,16 @@ export class BrowserService {
         decodeImage: (buffer) => {
           const image = nativeImage.createFromBuffer(buffer);
           const { width, height } = image.getSize();
-          if (width <= 0 || height <= 0) throw new Error("IMAGE_DECODE_FAILED: 无法解码图片");
+          if (width <= 0 || height <= 0)
+            throw new Error(L("IMAGE_DECODE_FAILED: 无法解码图片", "IMAGE_DECODE_FAILED: Failed to decode image"));
           const pixels = width * height;
           if (!Number.isSafeInteger(pixels) || pixels > VISUAL_COMPARE_MAX_PIXELS) {
-            throw new Error(`IMAGE_TOO_LARGE: 图片像素 ${pixels} 超出 ${VISUAL_COMPARE_MAX_PIXELS} 上限`);
+            throw new Error(
+              L(
+                `IMAGE_TOO_LARGE: 图片像素 ${pixels} 超出 ${VISUAL_COMPARE_MAX_PIXELS} 上限`,
+                `IMAGE_TOO_LARGE: Image pixels (${pixels}) exceed limit (${VISUAL_COMPARE_MAX_PIXELS})`,
+              ),
+            );
           }
           return { width, height, bitmap: image.toBitmap() };
         },
@@ -2208,9 +2234,9 @@ export class BrowserService {
     // 桶身份守卫：会话已回收/已换代（pages 里的桶不再是这个 ref）时绝不写桶，
     // 否则迟到绑定会把页面挂到已释放会话上（迟到 newPage 的主要漏口）。
     if (this.pages.get(sessionId) !== ref)
-      throw new Error("会话页面桶已回收，拒绝绑定");
+      throw new Error(L("会话页面桶已回收，拒绝绑定", "Session page bucket recycled; binding rejected"));
     if (this.sessionGate.isPageBlocked(page))
-      throw new Error("页面上一动作仍在收口，暂不可认领");
+      throw new Error(L("页面上一动作仍在收口，暂不可认领", "Previous action on this page is still settling; cannot claim yet"));
     // 先同步认领/复核归属，再写 ref/watch：任何 await 之后其他会话可能已认领
     // 同一 Page（TOCTOU）。ledger 已归他人时绝不把 ref.page 指过去。
     const rec = this.ledger.bind(page, {
@@ -2220,9 +2246,9 @@ export class BrowserService {
       openerId,
     });
     if (rec.owner !== undefined && rec.owner !== sessionId)
-      throw new Error("页面已被其他会话认领，拒绝绑定");
+      throw new Error(L("页面已被其他会话认领，拒绝绑定", "Page already claimed by another session; binding rejected"));
     if (rec.owner === undefined && !this.ledger.claim(rec.id, sessionId))
-      throw new Error("页面已被其他会话认领，拒绝绑定");
+      throw new Error(L("页面已被其他会话认领，拒绝绑定", "Page already claimed by another session; binding rejected"));
     this.watchPage(sessionId, ref, page);
     if (ref.page !== page) {
       void rebindMockStateOnPageChange(ref, page);

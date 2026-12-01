@@ -19,6 +19,7 @@
 
 import type { UnifiedMessage } from '@shared/types';
 
+import { L } from '../../i18n';
 import { toolResultBody } from './nativeShared';
 
 /** 子代理卡在 IR 里的形态（各 codec 内部的同名别名都指它）。 */
@@ -38,6 +39,18 @@ export const SUBAGENT_PROMPT_TRUNCATED = '（任务书已截断）';
  *  结果写给模型，模型会以为「活儿干完了」（假排队，用户明确禁止）。无结果正文时
  *  用这句如实标注，**不得当成结果**。 */
 export const SUBAGENT_RECEIPT_NO_RESULT = '（派发回执：结果未回传）';
+
+export function subagentPromptMissingLabel(): string {
+  return L(SUBAGENT_PROMPT_MISSING, '(task prompt missing)');
+}
+
+export function subagentPromptTruncatedLabel(): string {
+  return L(SUBAGENT_PROMPT_TRUNCATED, '(task prompt truncated)');
+}
+
+export function subagentReceiptNoResultLabel(): string {
+  return L(SUBAGENT_RECEIPT_NO_RESULT, '(dispatch receipt: result not returned)');
+}
 
 /**
  * 这张 IR 卡是不是**子代理卡**（跨引擎判据 —— 每个 codec 都必须认同一批卡）。
@@ -74,9 +87,9 @@ export function isSubagentCard(m: SubagentCardMsg): boolean {
  */
 export function subagentGoalText(m: SubagentCardMsg): string {
   const captured = m.content?.taskPrompt?.trim();
-  if (!captured) return SUBAGENT_PROMPT_MISSING;
+  if (!captured) return subagentPromptMissingLabel();
   return m.content?.taskPromptTruncated === true
-    ? `${captured}\n\n${SUBAGENT_PROMPT_TRUNCATED}`
+    ? `${captured}\n\n${subagentPromptTruncatedLabel()}`
     : captured;
 }
 
@@ -110,8 +123,9 @@ export function subagentResultText(
 ): string {
   const body = subagentResultBody(m);
   const done = m.status === 'completed' || m.status === 'failed';
+  const receiptMark = subagentReceiptNoResultLabel();
   if (m.content?.receipt === true) {
-    return body ? `${SUBAGENT_RECEIPT_NO_RESULT}\n\n${body}` : SUBAGENT_RECEIPT_NO_RESULT;
+    return body ? `${receiptMark}\n\n${body}` : receiptMark;
   }
   if (body) return done ? body : `${marks.unfinished}\n\n${body}`;
   return done ? marks.empty : marks.unfinished;

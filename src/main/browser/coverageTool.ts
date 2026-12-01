@@ -14,10 +14,11 @@ import type { CDPSession, Page } from "playwright-core";
 
 import { cutText } from "@shared/text";
 import { maskSensitiveInlineText } from "@shared/sensitiveText";
+import { L } from "../i18n";
 import { withTimeout } from "../util/async";
 import { redactUrlForTool } from "../util/urlRedact";
 import { settleDomQuiet } from "./domQuiet";
-import { INSPECT_ORIGIN_CHANGED_TEXT } from "./approvalText";
+import { inspectOriginChangedText } from "./approvalText";
 import { invalidatePageCaches } from "./pageRuntime";
 import type { BrowserToolDef } from "./policy";
 import type { PageRef } from "./pageRef";
@@ -130,21 +131,21 @@ export const CODE_COVERAGE_TOOL_DEF: BrowserToolDef = {
 
 export function validateCoverageArgs(args: Record<string, unknown>): string | undefined {
   if (args.action !== undefined && args.action !== "snapshot" && args.action !== "start" && args.action !== "stop") {
-    return "code_coverage 的 action 仅支持 snapshot/start/stop";
+    return L("code_coverage 的 action 仅支持 snapshot/start/stop", "code_coverage action only supports snapshot/start/stop");
   }
   for (const k of ["js", "css", "reload", "callCount"] as const) {
     if (args[k] !== undefined && typeof args[k] !== "boolean") {
-      return `code_coverage 的 ${k} 需要布尔值`;
+      return L(`code_coverage 的 ${k} 需要布尔值`, `code_coverage ${k} must be a boolean`);
     }
   }
   if (
     args.limit !== undefined &&
     (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 100)
   ) {
-    return "code_coverage 的 limit 需为 1-100 的整数";
+    return L("code_coverage 的 limit 需为 1-100 的整数", "code_coverage limit must be an integer between 1 and 100");
   }
   if (args.js === false && args.css === false) {
-    return "code_coverage 的 js 与 css 不能同时为 false";
+    return L("code_coverage 的 js 与 css 不能同时为 false", "code_coverage js and css cannot both be false");
   }
   return undefined;
 }
@@ -154,8 +155,8 @@ export function summarizeCoverageArgs(args: Record<string, unknown>): string {
   const targets = [args.js !== false ? "JS" : undefined, args.css !== false ? "CSS" : undefined]
     .filter(Boolean)
     .join("+");
-  const reload = args.reload === true ? "，含 reload" : "";
-  return `采集代码覆盖率（${action} ${targets}${reload}）`;
+  const reload = args.reload === true ? L("，含 reload", ", with reload") : "";
+  return L(`采集代码覆盖率（${action} ${targets}${reload}）`, `Collect code coverage (${action} ${targets}${reload})`);
 }
 
 function buildUtf16ToUtf8Map(src: string, sortedPts: readonly number[]): { map: Map<number, number>; totalUtf8: number } {
@@ -424,7 +425,7 @@ function sendCdpBudget<T = unknown>(
   return withTimeout(
     cdp.send(method as never, params as never) as Promise<T>,
     timeoutMs,
-    `code_coverage CDP 命令超时：${method}`,
+    L(`code_coverage CDP 命令超时：${method}`, `code_coverage CDP command timed out: ${method}`),
   );
 }
 
@@ -451,7 +452,7 @@ function assertCoverageContext(
   signal?: AbortSignal,
 ): void {
   if (signal?.aborted) {
-    throw new CoverageGuardError("代码覆盖率采集已因中止而取消");
+    throw new CoverageGuardError(L("代码覆盖率采集已因中止而取消", "Code coverage collection canceled due to abort"));
   }
   const ctxErr = guardOpts?.assertContext?.();
   if (ctxErr) {
@@ -459,7 +460,7 @@ function assertCoverageContext(
   }
   const expected = guardOpts?.expectedOrigin ?? expectedOrigin;
   if (expected !== undefined && originKeyOfUrl(page.url()) !== expected) {
-    throw new CoverageGuardError(INSPECT_ORIGIN_CHANGED_TEXT);
+    throw new CoverageGuardError(inspectOriginChangedText());
   }
 }
 
@@ -496,10 +497,19 @@ async function beginCoverageSession(
 ): Promise<CodeCoverageSession> {
   assertCoverageContext(page, undefined, guardOpts, signal);
   const initialOrigin = guardOpts?.expectedOrigin ?? originKeyOfUrl(page.url());
-  const cdp = await withTimeout(host.cdpSession(ref, page), timeout, "获取 CDP 会话超时");
+  const cdp = await withTimeout(
+    host.cdpSession(ref, page),
+    timeout,
+    L("获取 CDP 会话超时", "Timed out acquiring CDP session"),
+  );
   assertCoverageContext(page, initialOrigin, guardOpts, signal);
   if (ref.coverage) {
-    throw new CoverageGuardError("当前会话已有代码覆盖率采集进行中，请先调用 code_coverage({ action: 'stop' })");
+    throw new CoverageGuardError(
+      L(
+        "当前会话已有代码覆盖率采集进行中，请先调用 code_coverage({ action: 'stop' })",
+        "Code coverage collection is already active for this session; call code_coverage({ action: 'stop' }) first",
+      ),
+    );
   }
   const scripts = new Map<string, { url: string; length?: number }>();
   const stylesheets = new Map<string, { url: string; length?: number }>();
@@ -561,7 +571,12 @@ async function beginCoverageSession(
 
   const checkAlive = (): void => {
     if (session.disposed || signal?.aborted || ref.coverage !== session) {
-      const err = new Error("代码覆盖率采集已因中止、换页或会话回收而取消");
+      const err = new Error(
+        L(
+          "代码覆盖率采集已因中止、换页或会话回收而取消",
+          "Code coverage collection canceled due to abort, navigation, or session recycle",
+        ),
+      );
       err.name = "AbortError";
       throw err;
     }
@@ -643,7 +658,12 @@ async function finalizeCoverageSession(
 
   const checkFinalizeAlive = (): void => {
     if (session.disposed || ref.coverage !== session) {
-      throw new CoverageGuardError("代码覆盖率采集已因中止、换页或会话回收而取消");
+      throw new CoverageGuardError(
+        L(
+          "代码覆盖率采集已因中止、换页或会话回收而取消",
+          "Code coverage collection canceled due to abort, navigation, or session recycle",
+        ),
+      );
     }
     assertCoverageContext(session.page, session.expectedOrigin, guardOpts, signal);
   };
@@ -822,10 +842,22 @@ export async function runCodeCoverageTool(
     if (action === "stop") {
       const active = ref.coverage;
       if (!active) {
-        return textResult("当前会话没有进行中的代码覆盖率采集，请先调用 code_coverage({ action: 'start' })", true);
+        return textResult(
+          L(
+            "当前会话没有进行中的代码覆盖率采集，请先调用 code_coverage({ action: 'start' })",
+            "No active code coverage session in progress; call code_coverage({ action: 'start' }) first",
+          ),
+          true,
+        );
       }
       if (active.stopping) {
-        return textResult("当前会话代码覆盖率采集正在停止，请稍后再试", true);
+        return textResult(
+          L(
+            "当前会话代码覆盖率采集正在停止，请稍后再试",
+            "Code coverage session is currently stopping; please retry shortly",
+          ),
+          true,
+        );
       }
       try {
         assertCoverageContext(page, active.expectedOrigin, guardOpts, signal);
@@ -839,7 +871,13 @@ export async function runCodeCoverageTool(
     }
 
     if (ref.coverage) {
-      return textResult("当前会话已有代码覆盖率采集进行中，请先调用 code_coverage({ action: 'stop' })", true);
+      return textResult(
+        L(
+          "当前会话已有代码覆盖率采集进行中，请先调用 code_coverage({ action: 'stop' })",
+          "Code coverage collection is already active for this session; call code_coverage({ action: 'stop' }) first",
+        ),
+        true,
+      );
     }
 
     const session = await beginCoverageSession(host, ref, page, { js, css, callCount, reload }, timeout, signal, guardOpts);

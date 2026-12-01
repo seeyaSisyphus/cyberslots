@@ -3,9 +3,10 @@
  * 挤掉真实条目）、最终方案完整性门槛（防「状态声明/占位符」交付），以及
  * 摘录分发（taskWithSeed 双模式导语 + 裁判的【约束与不做的事】承载）。
  */
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { serializeContextSeed, type RaceSeedItem } from '@shared/raceSeed';
+import { setMainLang } from '../i18n';
 
 import {
   auditPrompt,
@@ -14,11 +15,17 @@ import {
   followUpTurnPrompt,
   judgeFusePrompt,
   judgePlanFixPrompt,
+  judgeRevisePrompt,
   parseAuditVerdict,
   parsePreJudgeRecommendation,
+  planPrompt,
+  preJudgePrompt,
+  READONLY_GUARD_EN,
+  rebuttalPrompt,
   repairPrompt,
   taskWithRaceContext,
   taskWithSeed,
+  withGuard,
 } from './racePrompts';
 
 const seedItem = (text: string, extra: Partial<RaceSeedItem> = {}): RaceSeedItem => ({
@@ -603,5 +610,104 @@ describe('parsePreJudgeRecommendation', () => {
   it('未出现任何策略关键词或空文本时返回 null', () => {
     expect(parsePreJudgeRecommendation('')).toBeNull();
     expect(parsePreJudgeRecommendation('## 推荐策略\nadoptD\n')).toBeNull();
+  });
+});
+
+describe('racePrompts 英文模式（mainLang=en）全链路纯英文输出与解析', () => {
+  afterEach(() => {
+    setMainLang('zh');
+  });
+
+  it('规划、反驳、裁判融合/修订/纠错、执行与审计修复提示词在 en 模式下无中文字符', () => {
+    setMainLang('en');
+    const cjk = /[\u4e00-\u9fff]/;
+
+    const guardedPlan = withGuard(planPrompt('Implement retry logic'), true);
+    expect(guardedPlan).toContain(READONLY_GUARD_EN);
+    expect(guardedPlan).toContain('[Task]');
+    expect(guardedPlan).not.toMatch(cjk);
+
+    const seed = serializeContextSeed(
+      [seedItem('Keep API backwards compatible')],
+      'en',
+      'user-only',
+    );
+    const withUserSeed = taskWithSeed('Implement feature', seed);
+    expect(withUserSeed).toContain('[Originating Conversation Excerpt');
+    expect(withUserSeed).not.toMatch(cjk);
+
+    const convSeed = serializeContextSeed(
+      [seedItem('Investigate auth', { assistantText: 'Checked auth.ts' })],
+      'en',
+      'conversation',
+    );
+    expect(taskWithSeed('Implement feature', convSeed)).toContain('Reuse verified research facts');
+    expect(taskWithSeed('Implement feature', convSeed)).not.toMatch(cjk);
+    expect(taskWithSeed('Implement feature', undefined, true)).toContain('isolated history session');
+    expect(taskWithSeed('Implement feature', undefined, true)).not.toMatch(cjk);
+
+    const rebut = rebuttalPrompt('My plan', [{ label: 'B', plan: 'B plan' }]);
+    expect(rebut).toContain('## ⚔ Rebuttal');
+    expect(rebut).toContain('[Racer B\'s Plan]');
+    expect(rebut).not.toMatch(cjk);
+
+    const judge = judgeFusePrompt(
+      'Implement retry logic',
+      [
+        { label: 'A', plan: 'Plan A', rebuttal: 'Rebut A' },
+        { label: 'B', plan: 'Plan B', rebuttal: 'Rebut B' },
+      ],
+      'preferA',
+      'Minimize diff',
+      ['C'],
+    );
+    expect(judge).toContain('[Constraints & Non-Goals]');
+    expect(judge).toContain('[User Comment');
+    expect(judge).not.toMatch(cjk);
+
+    const revise = judgeRevisePrompt('Old Plan', 'Tighten error handling');
+    expect(revise).toContain('User Annotation');
+    expect(revise).not.toMatch(cjk);
+
+    const probs = finalPlanProblems('');
+    expect(probs[0]).toBe('Final Plan is empty');
+    expect(finalPlanProblems(READONLY_GUARD_EN).some((p) => p.includes('read-only planning directives'))).toBe(true);
+    expect(probs.join('\n')).not.toMatch(cjk);
+
+    const fix = judgePlanFixPrompt('Done', probs);
+    expect(fix).toContain('not auditable');
+    expect(fix).not.toMatch(cjk);
+
+    const build = builderPrompt('1. Do X', { reason: 'failed', changesDigest: 'M a.ts', userNotes: ['Add test'] });
+    expect(build).toContain('[Final Plan]');
+    expect(build).toContain('[Additional User Instructions');
+    expect(build).not.toMatch(cjk);
+
+    const audit = auditPrompt('1. Do X', '', { userNotes: ['Verify logs'] });
+    expect(audit).toContain('### Must-Fix Issues');
+    expect(audit).toContain('(no file changes)');
+    expect(audit).not.toMatch(cjk);
+
+    const repair = repairPrompt(['Missing unit test'], { finalPlan: '1. Do X', auditBody: 'Audit FAIL', cleanRedo: true });
+    expect(repair).toContain('REPAIR_DECISION: ACCEPT_ALL');
+    expect(repair).not.toMatch(cjk);
+
+    const follow = followUpTurnPrompt('auditor', 'auditing', [{ text: '', attachmentCount: 2 }], { interrupted: true });
+    expect(follow).toContain('(see 2 attached file(s))');
+    expect(follow).toContain('### Must-Fix Issues');
+    expect(follow).not.toMatch(cjk);
+
+    const pre = preJudgePrompt('Implement retry logic', [{ label: 'A', plan: 'Plan A', rebuttal: 'R A' }]);
+    expect(pre).toContain('## One-Line Summary');
+    expect(pre).not.toMatch(cjk);
+  });
+
+  it('parsePreJudgeRecommendation 支持英文 ## One-Line Summary 标题', () => {
+    const enRec = '## Recommended Strategy\nadoptA\n\n## One-Line Summary\nPlan A cleanly isolates retries\n\n## Rationale\n1. Safer';
+    expect(parsePreJudgeRecommendation(enRec, ['racerA', 'racerB'])).toEqual({
+      strategy: 'adoptA',
+      summary: 'Plan A cleanly isolates retries',
+      detail: enRec,
+    });
   });
 });

@@ -25,6 +25,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { parseEngineSwitchDivider, parseSystemNoteView } from '@shared/engineSwitch';
 import { errorCardView } from '@shared/errorDetail';
 import { buildAnnotationList, clampedQuote, retryWhileBusy } from '@shared/planAnnotation';
+import { parseRaceResultDeliveryBadges } from '@shared/raceResultReport';
 import { usePlanAnnotation } from './usePlanAnnotation';
 import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -407,7 +408,8 @@ function PlanDocCard({
       ? [...annotations, { id: '__draft__', selectedText: '', comment: pendingText }]
       : annotations;
     if (all.length === 0) return;
-    const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(all) });
+    const locale = useI18nStore.getState().locale;
+    const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(all, locale) });
     setSending(true);
     try {
       await retryWhileBusy(
@@ -418,7 +420,7 @@ function PlanDocCard({
       setFootInput('');
       showToast(t('planReviewSent'));
     } catch (err) {
-      const restored = pendingText || buildAnnotationList(all);
+      const restored = pendingText || buildAnnotationList(all, locale);
       useRemoteStore.getState().setDraft(sessionId, restored);
       setFootInput(restored);
       showToast(err instanceof RpcError && err.code === 4009 ? t('planReviewBusy') : t('planReviewFailed'));
@@ -607,12 +609,17 @@ function PlanDocCard({
   );
 }
 
-/** 解析消息文本是否为赛马结果汇报（兼容离线/未带 raceResult 字段的历史消息）。 */
+/** 解析消息文本是否为赛马结果汇报（兼容中/英文旧格式与离线/未带 raceResult 字段的历史消息）。 */
 function isRaceResultText(text: string): boolean {
-  return (
+  const isZh =
     text.includes('【最终方案') &&
-    (text.startsWith('以下是刚完成的方案赛马结果') || text.includes('【任务】') || text.includes('【执行结果】'))
-  );
+    (text.startsWith('以下是刚完成的方案赛马结果') || text.includes('【任务】') || text.includes('【执行结果】'));
+  const isEn =
+    text.includes('[Final Plan') &&
+    (text.startsWith('The following is the result of a just-completed plan race') ||
+      text.includes('[Task]') ||
+      text.includes('[Execution Result]'));
+  return isZh || isEn;
 }
 
 function parseRaceResultText(text: string): {
@@ -621,28 +628,29 @@ function parseRaceResultText(text: string): {
   version: number;
   auditPassed: boolean;
   overridden: boolean;
+  delivered: boolean;
+  reopened: boolean;
 } {
-  const vMatch = text.match(/【最终方案\s*v?(\d+)】/i);
-  const version = vMatch ? parseInt(vMatch[1] ?? '1', 10) : 1;
+  const vMatch = text.match(/【最终方案\s*v?(\d+)】|\[Final Plan\s*v?(\d+)\]/i);
+  const version = vMatch ? parseInt(vMatch[1] ?? vMatch[2] ?? '1', 10) : 1;
 
   let prompt = '';
-  const taskMatch = text.match(/【任务】\s*([\s\S]*?)(?=【最终方案|$)/);
+  const taskMatch = text.match(/(?:【任务】|\[Task\])\s*([\s\S]*?)(?=【最终方案|\[Final Plan|$)/i);
   if (taskMatch && taskMatch[1]) {
     prompt = taskMatch[1].trim();
   }
 
   let finalPlan = '';
-  const planMatch = text.match(/【最终方案\s*v?\d*】\s*([\s\S]*?)(?=【执行结果】|$)/);
+  const planMatch = text.match(/(?:【最终方案\s*v?\d*】|\[Final Plan\s*v?\d*\])\s*([\s\S]*?)(?=【执行结果】|\[Execution Result\]|$)/i);
   if (planMatch && planMatch[1]) {
     finalPlan = planMatch[1].trim();
   } else {
     finalPlan = text;
   }
 
-  const auditPassed = text.includes('审计通过');
-  const overridden = text.includes('人工放行') || text.includes('审计未通过');
+  const { auditPassed, overridden, delivered, reopened } = parseRaceResultDeliveryBadges(text);
 
-  return { prompt, finalPlan, version, auditPassed, overridden };
+  return { prompt, finalPlan, version, auditPassed, overridden, delivered, reopened };
 }
 
 /** 赛马结果里程碑卡片 — 移动端与桌面端同构（克制轻柔的提问同系底衬，替代展开数百行方案的大卡片）。 */
@@ -659,8 +667,8 @@ function RaceResultDivider({
   const version = result?.version ?? parsed?.version ?? 1;
   const auditPassed = result ? result.auditPassed : (parsed?.auditPassed ?? true);
   const overridden = result ? (!!result.overridden || (result.delivered && !result.auditPassed)) : (parsed?.overridden ?? false);
-  const delivered = result ? result.delivered : true;
-  const reopened = Boolean(result?.reopened && !delivered);
+  const delivered = result ? result.delivered : (parsed?.delivered ?? true);
+  const reopened = Boolean(result ? (result.reopened && !delivered) : parsed?.reopened);
   // legacy 文本解析拿不到 raceId（正文里没有可靠标记），回看按钮只在结构化
   // result 携带 raceId 时出现 —— parsed 永远提供不了，不再引用它的死字段。
   const effectiveRaceId = result?.raceId;

@@ -300,6 +300,7 @@ function SubagentRolesSection({
   modelLabels?: Record<string, string>;
 }): JSX.Element | null {
   const t = useT();
+  const [locale] = useLocale();
   const settings = useRemoteStore((s) => s.settings);
   const [restoring, setRestoring] = useState(false);
   const restoringRef = useRef(false);
@@ -317,7 +318,7 @@ function SubagentRolesSection({
     setRestoring(true);
     try {
       // 不走乐观 commit：只有服务端确认后的 settings 才展示角色；失败沿用 store 的提示与对账。
-      await current.updateSettings({ subagentRoles: { claude: restoreClaudeSubagentPresets([]) } });
+      await current.updateSettings({ subagentRoles: { claude: restoreClaudeSubagentPresets([], locale) } });
     } finally {
       restoringRef.current = false;
       setRestoring(false);

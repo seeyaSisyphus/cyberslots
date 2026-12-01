@@ -4,6 +4,7 @@ import { Check, ChevronLeft, ChevronRight, Copy, FileCode2, Folder, Terminal, Wr
 import type { AnnotationSelection, ChatSelection, CodeSelection, RaceArtifactSelection, TerminalSelection } from '@shared/types';
 import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, MAX_SELECTION_CHARS, selectionRangeLabel, serializeAnnotationSelection } from '../selections';
  import { useT } from '../i18n';
+import { useI18nLang } from '../i18nLang';
 import { useEscClose } from '../hooks/useEscClose';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { MODAL_DURATION, useOverlayTransition } from '../hooks/useOverlayTransition';
@@ -35,6 +36,7 @@ export default function SelectionViewerModal({
   initialIndex = 0,
 }: SelectionViewerModalProps): JSX.Element | null {
   const t = useT();
+  const lang = useI18nLang();
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
   useEscClose(open, onClose);
 
@@ -133,7 +135,7 @@ export default function SelectionViewerModal({
       : '';
 
   /** 复制内容：批注复制与发送同款的结构化块，代码/终端复制快照原文。 */
-  const copyText = ann ? serializeAnnotationSelection(ann) : selText;
+  const copyText = ann ? serializeAnnotationSelection(ann, lang) : selText;
   /** 发送时将被截断（快照超注入上限）→ 底栏警示，与 SelectionChip 截断徽标同口径。 */
   const willTruncate = (isTerm || isCode) && selText.length > MAX_SELECTION_CHARS;
 

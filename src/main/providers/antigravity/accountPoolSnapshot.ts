@@ -8,12 +8,67 @@ import type {
   AntigravityAccountView,
 } from '@shared/antigravity';
 
+import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { antigravityDiagnostic as diagnostic } from '../../engine/antigravity/antigravityProtocol';
 import { antigravityCliMissing, antigravityCliMissingMessage } from '../../engine/antigravity/resolveAntigravity';
 import type { AntigravityLoginProcess } from './accountLogin';
 import { classifyAntigravityAccountError } from './antigravityQuota';
 import { quotaIsCurrent, type PoolState } from './accountPoolStore';
+
+export type SharedCredentialAction = 'add' | 'remove' | 'select' | 'query' | 'login' | 'start';
+
+const SHARED_CREDENTIAL_TEXT: Record<SharedCredentialAction, () => string> = {
+  add: () => L(
+    '当前 agy 使用系统共享凭据，不支持新增独立账号槽位',
+    'agy currently uses shared system credentials; adding isolated account slots is not supported',
+  ),
+  remove: () => L(
+    '当前 agy 使用系统共享凭据，不支持移除备用槽',
+    'agy currently uses shared system credentials; removing backup slots is not supported',
+  ),
+  select: () => L(
+    '当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止选择',
+    'agy currently uses shared system credentials; backup slot is not a verified isolated account',
+  ),
+  query: () => L(
+    '当前 agy 使用系统共享凭据，此槽不是已验证的独立账号',
+    'agy currently uses shared system credentials; this slot is not a verified isolated account',
+  ),
+  login: () => L(
+    '当前 agy 使用系统共享凭据，备用槽登录会覆盖默认账号，已阻止以避免串号',
+    'agy currently uses shared system credentials; logging into a backup slot would overwrite the default account, blocked to prevent cross-account contamination',
+  ),
+  start: () => L(
+    '当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止启动以避免串号',
+    'agy currently uses shared system credentials and the backup slot is not a verified isolated account; startup was blocked to prevent cross-account contamination',
+  ),
+};
+
+/** 账号池已关闭时的统一错误文案。 */
+export function poolClosedText(): string {
+  return L('账号池已关闭', 'Account pool is closed');
+}
+
+/** 构造“账号池已关闭”错误实例。 */
+export function poolClosedError(): Error {
+  return new Error(poolClosedText());
+}
+
+/** 构造查询被更新请求取代时的错误视图。 */
+export function supersededView(slot: AntigravityAccountSlotId): AntigravityAccountView {
+  return {
+    slot,
+    isolated: slot !== 1,
+    status: 'error',
+    error: L('额度查询已被更新请求取代', 'Quota query superseded by a newer request'),
+  };
+}
+
+/** 当前使用系统共享凭据时按动作返回统一的拒绝文案。 */
+export function sharedCredentialSlotText(kind: SharedCredentialAction): string {
+  return SHARED_CREDENTIAL_TEXT[kind]();
+}
 
 export function computeAccountStatus(input: {
   slot: AntigravityAccountSlotId;

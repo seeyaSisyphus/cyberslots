@@ -1059,7 +1059,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     const typedText = text;
     // 选区引用序列化后注在正文最前（上下文在前、提问在后；
     // 引擎前缀/机器人指令仍保持最前）。
-    text = serializeSelections(selections) + text;
+    text = serializeSelections(selections, get().settings?.language === 'en' ? 'en' : 'zh') + text;
     // enginePrefix（如 sidechat 只读指令）不入气泡，仅随请求下发。
     const sessionMeta = get().sessions.find((m) => m.id === sessionId);
     // 已归档会话只读：渲染层兜底拦截用户来源发送（不插乐观气泡，直接抛错），

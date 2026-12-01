@@ -16,6 +16,7 @@ import { maskSensitiveInlineText } from '@shared/sensitiveText';
 import { withDeadline } from '../util/async';
 import { redactTextUrls } from '../util/urlRedact';
 import { NET_BODY_BUDGET, NET_LOG_CAP } from './netBuffer';
+import { L } from '../i18n';
 
 /** 并发取体上限。 */
 export const NET_BODY_CONCURRENCY = 4;
@@ -274,7 +275,7 @@ export async function runNetBodyFetch<T extends NetBodyCandidate>(
       const remaining = budgetMs - elapsed;
       const budgetBound = remaining < perItemMs;
       const timeoutMs = Math.min(perItemMs, remaining);
-      const deadline = new Error(`取正文超时（${timeoutMs}ms）`);
+      const deadline = new Error(L(`取正文超时（${timeoutMs}ms）`, `Fetching body timed out (${timeoutMs}ms)`));
       try {
         const res = await withDeadline(fetchOne(task.entry), timeoutMs, () => deadline);
         if (res?.failure) {
@@ -287,7 +288,7 @@ export async function runNetBodyFetch<T extends NetBodyCandidate>(
           continue;
         }
         if (!res || typeof res.body !== 'string') {
-          fail(task.index, { code: 'cdp-error', detail: 'CDP 未返回正文' });
+          fail(task.index, { code: 'cdp-error', detail: L('CDP 未返回正文', 'CDP returned no body') });
           continue;
         }
         const out = outcomes[task.index];
@@ -324,31 +325,58 @@ export async function runNetBodyFetch<T extends NetBodyCandidate>(
 export function bodyFailureText(failure: NetBodyFailure): string {
   switch (failure.code) {
     case 'entry-evicted':
-      return `条目已滑出采集缓冲（上限 ${NET_LOG_CAP}）或页面已导航；需要正文请重新触发该请求`;
+      return L(
+        `条目已滑出采集缓冲（上限 ${NET_LOG_CAP}）或页面已导航；需要正文请重新触发该请求`,
+        `Entry evicted from capture buffer (cap ${NET_LOG_CAP}) or page navigated; re-trigger the request if body is needed`,
+      );
     case 'body-dropped':
-      return `该条正文因 ${NET_BODY_BUDGET / (1024 * 1024)}MB 预算被丢弃（条目仍在）；减少读取条数或重新触发`;
+      return L(
+        `该条正文因 ${NET_BODY_BUDGET / (1024 * 1024)}MB 预算被丢弃（条目仍在）；减少读取条数或重新触发`,
+        `Body dropped due to ${NET_BODY_BUDGET / (1024 * 1024)}MB budget (entry kept); fetch fewer items or re-trigger`,
+      );
     case 'still-loading':
-      return '请求仍在加载（未收到 loadingFinished）；稍后重试';
+      return L(
+        '请求仍在加载（未收到 loadingFinished）；稍后重试',
+        'Request is still loading (loadingFinished not received); retry later',
+      );
     case 'binary':
-      return `二进制响应（mime ${failure.detail ?? 'unknown'}），正文不回传`;
+      return L(
+        `二进制响应（mime ${failure.detail ?? 'unknown'}），正文不回传`,
+        `Binary response (mime ${failure.detail ?? 'unknown'}); body omitted`,
+      );
     case 'type-unsupported':
-      return '该请求类型不提供正文';
+      return L('该请求类型不提供正文', 'Response body is not available for this request type');
     case 'session-gone':
-      return '子 target 会话已分离，正文不可再取';
+      return L('子 target 会话已分离，正文不可再取', 'Child target session detached; body no longer available');
     case 'session-unsupported':
-      return '该子 target 未启用 Network 域';
+      return L('该子 target 未启用 Network 域', 'Network domain not enabled on child target');
     case 'capture-not-ready':
-      return '采集未就绪（页面可能尚未加载完成）；稍后重试';
+      return L(
+        '采集未就绪（页面可能尚未加载完成）；稍后重试',
+        'Capture not ready yet (page may still be loading); retry later',
+      );
     case 'timeout':
-      return `取正文超时（${NET_BODY_TIMEOUT_MS / 1000}s），已跳过该条`;
+      return L(
+        `取正文超时（${NET_BODY_TIMEOUT_MS / 1000}s），已跳过该条`,
+        `Fetching body timed out (${NET_BODY_TIMEOUT_MS / 1000}s); entry skipped`,
+      );
     case 'budget':
     case 'circuit-open':
-      return '本次取正文总预算用尽（或已熔断），降低 limit 后重试';
+      return L(
+        '本次取正文总预算用尽（或已熔断），降低 limit 后重试',
+        'Total body fetch time budget exhausted (or circuit-broken); lower limit and retry',
+      );
     case 'cdp-error':
-      return `CDP 错误：${clipDetail(maskSensitiveInlineText(redactTextUrls(failure.detail ?? 'unknown', 'error')))}`;
+      return L(
+        `CDP 错误：${clipDetail(maskSensitiveInlineText(redactTextUrls(failure.detail ?? 'unknown', 'error')))}`,
+        `CDP error: ${clipDetail(maskSensitiveInlineText(redactTextUrls(failure.detail ?? 'unknown', 'error')))}`,
+      );
     case 'request-failed':
-      return `请求失败：${clipDetail(maskSensitiveInlineText(redactTextUrls(failure.detail ?? 'unknown', 'error')))}`;
+      return L(
+        `请求失败：${clipDetail(maskSensitiveInlineText(redactTextUrls(failure.detail ?? 'unknown', 'error')))}`,
+        `Request failed: ${clipDetail(maskSensitiveInlineText(redactTextUrls(failure.detail ?? 'unknown', 'error')))}`,
+      );
     default:
-      return '正文不可用';
+      return L('正文不可用', 'Response body unavailable');
   }
 }

@@ -445,7 +445,8 @@ export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedM
 
   const copyQuestion = (): void => {
     const images = (msg.attachments ?? []).filter((p) => ATTACHMENT_IMAGE_RE.test(p));
-    const plainFallback = msg.text || (msg.selections?.length ? serializeSelections(msg.selections).trim() : '');
+    const lang = useChatStore.getState().settings?.language === 'en' ? 'en' : 'zh';
+    const plainFallback = msg.text || (msg.selections?.length ? serializeSelections(msg.selections, lang).trim() : '');
     if (!plainFallback && !images.length) return;
     void (async () => {
       // 剪贴板一次写入多表示：text/plain = 序列化正文（外部应用兼容）；

@@ -25,7 +25,7 @@ import {
 } from '@shared/engineSwitch';
 import { inheritPermissionMode, normalizePermissionMode } from '@shared/permissionModes';
 import type { RaceContextSnapshot, RaceSessionHandover } from '@shared/raceContext';
-import { L } from '../../i18n';
+import { L, mainLang } from '../../i18n';
 import { log } from '../../log/logger';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
 import { resolveAntigravitySlotModelFallback } from '../engineCatalogFacade';
@@ -1030,42 +1030,28 @@ export class SessionSwitchCoordinator {
     }
     this.host.persistMetas();
 
+    const lang = mainLang();
     const actualChars = handoverTokens;
     const capImages = nativeCodec?.capability.images ?? false;
     const nativeSummary = native ? formatNativeStatsSummary(capImages, native.stats) : undefined;
     const handoverMode: EngineSwitchDividerMode = native ? 'native' : pendingInject ? 'pending-inject' : handover.mode;
-    const titleZh = formatEngineSwitchTitle(ENGINE_LABELS[src.meta.engine], ENGINE_LABELS[engine], handoverMode, 'zh');
-    const titleEn = formatEngineSwitchTitle(ENGINE_LABELS[src.meta.engine], ENGINE_LABELS[engine], handoverMode, 'en');
-    const detailZh = formatEngineSwitchDetail({
-      mode: handoverMode,
-      lang: 'zh',
-      turns: native ? native.stats.turns : seedCarriedTurns,
-      droppedTurns: seed?.droppedTurns ?? 0,
-      chars: actualChars,
-      keptToolOutputs: keptOut,
-      droppedToolOutputs: droppedOut,
-      keptSubagents: keptSub,
-      truncated: seed?.truncated ?? false,
-      nativeDetail: nativeSummary?.zh ?? '',
-    });
-    const detailEn = formatEngineSwitchDetail({
-      mode: handoverMode,
-      lang: 'en',
-      turns: native ? native.stats.turns : seedCarriedTurns,
-      droppedTurns: seed?.droppedTurns ?? 0,
-      chars: actualChars,
-      keptToolOutputs: keptOut,
-      droppedToolOutputs: droppedOut,
-      keptSubagents: keptSub,
-      truncated: seed?.truncated ?? false,
-      nativeDetail: nativeSummary?.en ?? '',
-    });
     const divider: UnifiedMessage = {
       kind: 'system',
       id: randomUUID(),
       turnId: -1,
-      text: L(titleZh, titleEn),
-      detail: L(detailZh, detailEn),
+      text: formatEngineSwitchTitle(ENGINE_LABELS[src.meta.engine], ENGINE_LABELS[engine], handoverMode, lang),
+      detail: formatEngineSwitchDetail({
+        mode: handoverMode,
+        lang,
+        turns: native ? native.stats.turns : seedCarriedTurns,
+        droppedTurns: seed?.droppedTurns ?? 0,
+        chars: actualChars,
+        keptToolOutputs: keptOut,
+        droppedToolOutputs: droppedOut,
+        keptSubagents: keptSub,
+        truncated: seed?.truncated ?? false,
+        nativeDetail: nativeSummary?.[lang] ?? '',
+      }),
       createdAt: Date.now(),
     };
     await this.host.saveMessages(id, [...history, divider]);

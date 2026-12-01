@@ -812,7 +812,8 @@ export class ClaudeAdapter
     }
     let body = text;
     if (pathRefs.length) {
-      const notes = pathRefs.map((path) => `[附件] ${path}`).join('\n');
+      const tag = L('[附件]', '[Attachment]');
+      const notes = pathRefs.map((path) => `${tag} ${path}`).join('\n');
       body = body.trim() ? `${body}\n${notes}` : notes;
     }
     if (body.trim() || images.length === 0) blocks.push({ type: 'text', text: body });

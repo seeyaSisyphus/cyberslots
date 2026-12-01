@@ -1841,7 +1841,10 @@ export class DshAdapter
       else pathNotes.push(path);
     }
     let full = text;
-    if (pathNotes.length) full += (full ? '\n' : '') + pathNotes.map((p) => '[附件] ' + p).join('\n');
+    if (pathNotes.length) {
+      const tag = L('[附件]', '[Attachment]');
+      full += (full ? '\n' : '') + pathNotes.map((p) => `${tag} ${p}`).join('\n');
+    }
     if (full.trim() || parts.length === 0) parts.unshift({ type: 'text', text: full });
     return parts;
   }

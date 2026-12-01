@@ -13,9 +13,11 @@
 import type { Page } from "playwright-core";
 
 import { cutText } from "@shared/text";
+import { L } from "../i18n";
 import { countCurrentDocumentErrors } from "../util/documentEvidence";
 import { redactUrlForTool } from "../util/urlRedact";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
+import { firstValidationError, optionalBooleanArg, optionalIntRangeArg } from "./argValidation";
 import type { PageRef } from "./pageRef";
 import type { PayloadSpiller } from "./payloadSpill";
 import type { BrowserToolDef } from "./policy";
@@ -170,24 +172,21 @@ export function validateAuditArgs(args: Record<string, unknown>): string | undef
       args.categories.length === 0 ||
       args.categories.some((c) => !ALL_CATEGORIES.includes(String(c) as AuditCategory))
     ) {
-      return `audit_page 的 categories 需为非空子集：${ALL_CATEGORIES.join("/")}`;
+      return L(
+        `audit_page 的 categories 需为非空子集：${ALL_CATEGORIES.join("/")}`,
+        `audit_page categories must be a non-empty subset of: ${ALL_CATEGORIES.join("/")}`,
+      );
     }
   }
-  if (
-    args.maxNodes !== undefined &&
-    (typeof args.maxNodes !== "number" || !Number.isInteger(args.maxNodes) || args.maxNodes < 1 || args.maxNodes > 20)
-  ) {
-    return "audit_page 的 maxNodes 需为 1-20 的整数";
-  }
-  if (args.includePasses !== undefined && typeof args.includePasses !== "boolean") {
-    return "audit_page 的 includePasses 需要布尔值";
-  }
-  return undefined;
+  return firstValidationError(
+    optionalIntRangeArg("audit_page", "maxNodes", args.maxNodes, 1, 20),
+    optionalBooleanArg("audit_page", "includePasses", args.includePasses),
+  );
 }
 
 export function summarizeAuditArgs(args: Record<string, unknown>): string {
   const cats = Array.isArray(args.categories) ? args.categories.join(",") : "all";
-  return `审计页面质量（${cats}）`;
+  return L(`审计页面质量（${cats}）`, `Audit page quality (${cats})`);
 }
 
 export interface RgbaColor {
@@ -623,16 +622,16 @@ export function evaluateAuditFacts(
   if (cats.has("accessibility")) {
     const violations: AuditRuleViolation[] = [];
     const passes: string[] = [];
-    evalRule("accessibility", "html-has-lang", "serious", "<html> 缺少有效 lang 属性", facts.lang.trim() ? [] : ["html"], violations, passes);
-    evalRule("accessibility", "document-title", "serious", "文档缺少非空 <title>", facts.title.trim() ? [] : ["head > title"], violations, passes);
-    evalRule("accessibility", "image-alt", "critical", "图片缺少 alt 属性", facts.imgsWithoutAlt, violations, passes, "imgsWithoutAlt");
-    evalRule("accessibility", "label", "critical", "可见表单控件缺少可访问名称（label/aria-label）", facts.inputsWithoutLabel, violations, passes, "inputsWithoutLabel");
-    evalRule("accessibility", "interactive-name", "serious", "按钮或链接缺少可访问文本/标签", facts.emptyInteractive, violations, passes, "emptyInteractive");
-    evalRule("accessibility", "heading-order", "moderate", "标题层级存在跳跃（如 h1 直跳 h3）", facts.headingIssues, violations, passes, "headingIssues");
-    evalRule("accessibility", "duplicate-id", "serious", "页面存在重复 id 属性", facts.duplicateIds, violations, passes, "duplicateIds");
-    evalRule("accessibility", "tabindex", "minor", "使用了正整数 tabindex（破坏自然焦点顺序）", facts.positiveTabindex, violations, passes, "positiveTabindex");
-    evalRule("accessibility", "clickable-div", "moderate", "div/span 绑定 onclick 但缺少 ARIA role", facts.clickableDivsWithoutRole, violations, passes, "clickableDivsWithoutRole");
-    evalRule("accessibility", "meta-viewport", "critical", "viewport meta 禁用或限制了用户缩放", facts.viewportZoomBlocked ? ["meta[name='viewport']"] : [], violations, passes);
+    evalRule("accessibility", "html-has-lang", "serious", L("<html> 缺少有效 lang 属性", "<html> is missing a valid lang attribute"), facts.lang.trim() ? [] : ["html"], violations, passes);
+    evalRule("accessibility", "document-title", "serious", L("文档缺少非空 <title>", "Document is missing a non-empty <title>"), facts.title.trim() ? [] : ["head > title"], violations, passes);
+    evalRule("accessibility", "image-alt", "critical", L("图片缺少 alt 属性", "Images are missing alt attributes"), facts.imgsWithoutAlt, violations, passes, "imgsWithoutAlt");
+    evalRule("accessibility", "label", "critical", L("可见表单控件缺少可访问名称（label/aria-label）", "Visible form controls lack accessible labels (label/aria-label)"), facts.inputsWithoutLabel, violations, passes, "inputsWithoutLabel");
+    evalRule("accessibility", "interactive-name", "serious", L("按钮或链接缺少可访问文本/标签", "Buttons or links lack accessible text/labels"), facts.emptyInteractive, violations, passes, "emptyInteractive");
+    evalRule("accessibility", "heading-order", "moderate", L("标题层级存在跳跃（如 h1 直跳 h3）", "Heading levels are skipped (e.g., h1 directly to h3)"), facts.headingIssues, violations, passes, "headingIssues");
+    evalRule("accessibility", "duplicate-id", "serious", L("页面存在重复 id 属性", "Page has duplicate id attributes"), facts.duplicateIds, violations, passes, "duplicateIds");
+    evalRule("accessibility", "tabindex", "minor", L("使用了正整数 tabindex（破坏自然焦点顺序）", "Positive integer tabindex used (disrupts natural focus order)"), facts.positiveTabindex, violations, passes, "positiveTabindex");
+    evalRule("accessibility", "clickable-div", "moderate", L("div/span 绑定 onclick 但缺少 ARIA role", "div/span with onclick lacks an ARIA role"), facts.clickableDivsWithoutRole, violations, passes, "clickableDivsWithoutRole");
+    evalRule("accessibility", "meta-viewport", "critical", L("viewport meta 禁用或限制了用户缩放", "viewport meta disables or restricts user zooming"), facts.viewportZoomBlocked ? ["meta[name='viewport']"] : [], violations, passes);
     categoriesOut.accessibility = makeCategoryReport(violations, passes, includePasses);
   }
 
@@ -676,7 +675,10 @@ export function evaluateAuditFacts(
         ruleId: "color-contrast",
         category: "contrast",
         impact: "serious",
-        title: "文本与背景色 WCAG 2.1 AA 对比度不足（普通文本需 >=4.5:1，大字 >=3.0:1）",
+        title: L(
+          "文本与背景色 WCAG 2.1 AA 对比度不足（普通文本需 >=4.5:1，大字 >=3.0:1）",
+          "Insufficient WCAG 2.1 AA color contrast (>=4.5:1 for normal text, >=3.0:1 for large text)",
+        ),
         count: lowNodes.length,
         nodes: lowNodes.slice(0, maxNodes),
       });
@@ -693,25 +695,25 @@ export function evaluateAuditFacts(
     const passes: string[] = [];
     const isLocal = facts.hostname === "localhost" || facts.hostname === "127.0.0.1" || facts.hostname === "[::1]";
     const nonHttps = facts.protocol === "http:" && !isLocal ? [redactUrlForTool(facts.url)] : [];
-    evalRule("best-practices", "is-on-https", "serious", "非本地站点未使用 HTTPS", nonHttps, violations, passes);
+    evalRule("best-practices", "is-on-https", "serious", L("非本地站点未使用 HTTPS", "Non-local site is not served over HTTPS"), nonHttps, violations, passes);
     evalRule(
       "best-practices",
       "mixed-content",
       "serious",
-      "HTTPS 页面加载了不安全的 HTTP 子资源",
+      L("HTTPS 页面加载了不安全的 HTTP 子资源", "HTTPS page loads insecure HTTP subresources"),
       facts.mixedContentUrls.map((u) => redactUrlForTool(u)),
       violations,
       passes,
       "mixedContentUrls",
     );
-    evalRule("best-practices", "deprecated-tags", "minor", "使用了已废弃的 HTML 标签（marquee/blink/font/center）", facts.deprecatedTags, violations, passes, "deprecatedTags");
-    evalRule("best-practices", "unsafe-blank-links", "minor", "target=_blank 外链缺少 rel=noopener/noreferrer", facts.unsafeBlankLinks, violations, passes, "unsafeBlankLinks");
-    evalRule("best-practices", "oversized-images", "moderate", "图片原始分辨率显著大于实际渲染尺寸（>2x）", facts.oversizedImages, violations, passes, "oversizedImages");
+    evalRule("best-practices", "deprecated-tags", "minor", L("使用了已废弃的 HTML 标签（marquee/blink/font/center）", "Deprecated HTML elements used (marquee/blink/font/center)"), facts.deprecatedTags, violations, passes, "deprecatedTags");
+    evalRule("best-practices", "unsafe-blank-links", "minor", L("target=_blank 外链缺少 rel=noopener/noreferrer", "External target=_blank links lack rel=noopener/noreferrer"), facts.unsafeBlankLinks, violations, passes, "unsafeBlankLinks");
+    evalRule("best-practices", "oversized-images", "moderate", L("图片原始分辨率显著大于实际渲染尺寸（>2x）", "Image natural resolution significantly exceeds rendered size (>2x)"), facts.oversizedImages, violations, passes, "oversizedImages");
     evalRule(
       "best-practices",
       "errors-in-console",
       "serious",
-      "运行时存在未解决的 console 或 4xx/5xx 网络错误",
+      L("运行时存在未解决的 console 或 4xx/5xx 网络错误", "Unresolved console or 4xx/5xx network errors present at runtime"),
       runtimeErrors.consoleErrors + runtimeErrors.networkErrors > 0
         ? [`consoleErrors=${runtimeErrors.consoleErrors}`, `networkErrors=${runtimeErrors.networkErrors}`]
         : [],
@@ -724,21 +726,21 @@ export function evaluateAuditFacts(
   if (cats.has("seo")) {
     const violations: AuditRuleViolation[] = [];
     const passes: string[] = [];
-    evalRule("seo", "meta-description", "moderate", "缺少 <meta name='description'> 描述", facts.metaDescription ? [] : ["head"], violations, passes);
-    evalRule("seo", "viewport", "moderate", "缺少 <meta name='viewport'> 移动适配声明", facts.hasViewportMeta ? [] : ["head"], violations, passes);
-    evalRule("seo", "h1-heading", "minor", "页面缺少或存在多个 <h1> 主标题", facts.h1Count === 1 ? [] : [`h1Count=${facts.h1Count}`], violations, passes);
-    evalRule("seo", "is-crawlable", "serious", "页面通过 robots meta 禁止搜索引擎索引 (noindex)", facts.robotsNoindex ? ["meta[name='robots']"] : [], violations, passes);
-    evalRule("seo", "canonical", "minor", "缺少 <link rel='canonical'> 规范地址", facts.canonicalHref ? [] : ["head"], violations, passes);
+    evalRule("seo", "meta-description", "moderate", L("缺少 <meta name='description'> 描述", "Missing <meta name='description'>"), facts.metaDescription ? [] : ["head"], violations, passes);
+    evalRule("seo", "viewport", "moderate", L("缺少 <meta name='viewport'> 移动适配声明", "Missing <meta name='viewport'>"), facts.hasViewportMeta ? [] : ["head"], violations, passes);
+    evalRule("seo", "h1-heading", "minor", L("页面缺少或存在多个 <h1> 主标题", "Page is missing <h1> or has multiple <h1> headings"), facts.h1Count === 1 ? [] : [`h1Count=${facts.h1Count}`], violations, passes);
+    evalRule("seo", "is-crawlable", "serious", L("页面通过 robots meta 禁止搜索引擎索引 (noindex)", "Page blocks search indexing via robots meta (noindex)"), facts.robotsNoindex ? ["meta[name='robots']"] : [], violations, passes);
+    evalRule("seo", "canonical", "minor", L("缺少 <link rel='canonical'> 规范地址", "Missing <link rel='canonical'>"), facts.canonicalHref ? [] : ["head"], violations, passes);
     categoriesOut.seo = makeCategoryReport(violations, passes, includePasses);
   }
 
   if (cats.has("performance")) {
     const violations: AuditRuleViolation[] = [];
     const passes: string[] = [];
-    evalRule("performance", "dom-size", "moderate", "DOM 节点过多（>1500）", facts.domNodes > 1500 ? [`domNodes=${facts.domNodes}`] : [], violations, passes);
-    evalRule("performance", "dom-depth", "minor", "DOM 嵌套过深（>32 层）", facts.domMaxDepth > 32 ? [`domMaxDepth=${facts.domMaxDepth}`] : [], violations, passes);
-    evalRule("performance", "ttfb", "moderate", "TTFB 首字节耗时偏高（>800ms）", facts.ttfbMs !== undefined && facts.ttfbMs > 800 ? [`ttfbMs=${facts.ttfbMs}`] : [], violations, passes);
-    evalRule("performance", "fcp", "serious", "FCP 首次内容绘制偏慢（>1800ms）", facts.fcpMs !== undefined && facts.fcpMs > 1800 ? [`fcpMs=${facts.fcpMs}`] : [], violations, passes);
+    evalRule("performance", "dom-size", "moderate", L("DOM 节点过多（>1500）", "Excessive DOM nodes (>1500)"), facts.domNodes > 1500 ? [`domNodes=${facts.domNodes}`] : [], violations, passes);
+    evalRule("performance", "dom-depth", "minor", L("DOM 嵌套过深（>32 层）", "Excessive DOM depth (>32 levels)"), facts.domMaxDepth > 32 ? [`domMaxDepth=${facts.domMaxDepth}`] : [], violations, passes);
+    evalRule("performance", "ttfb", "moderate", L("TTFB 首字节耗时偏高（>800ms）", "High TTFB latency (>800ms)"), facts.ttfbMs !== undefined && facts.ttfbMs > 800 ? [`ttfbMs=${facts.ttfbMs}`] : [], violations, passes);
+    evalRule("performance", "fcp", "serious", L("FCP 首次内容绘制偏慢（>1800ms）", "Slow First Contentful Paint (>1800ms)"), facts.fcpMs !== undefined && facts.fcpMs > 1800 ? [`fcpMs=${facts.fcpMs}`] : [], violations, passes);
     categoriesOut.performance = makeCategoryReport(violations, passes, includePasses);
   }
 
@@ -781,10 +783,16 @@ export async function runAuditPageTool(
   try {
     facts = (await page.evaluate(COLLECT_AUDIT_SCRIPT)) as RawPageAuditFacts | null;
   } catch (err) {
-    return textResult(`audit_page 执行失败：${err instanceof Error ? err.message : String(err)}`, true);
+    return textResult(
+      L(
+        `audit_page 执行失败：${err instanceof Error ? err.message : String(err)}`,
+        `audit_page failed: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+      true,
+    );
   }
   if (!facts || typeof facts !== "object") {
-    return textResult("audit_page 未采集到页面 DOM 数据", true);
+    return textResult(L("audit_page 未采集到页面 DOM 数据", "audit_page did not collect any page DOM data"), true);
   }
 
   let consoleErrors = 0;

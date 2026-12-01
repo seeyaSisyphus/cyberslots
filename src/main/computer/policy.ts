@@ -18,6 +18,7 @@
  */
 
 import type { ComputerToolTier, ComputerUseMode } from '@shared/types';
+import { L, mainLang } from '../i18n';
 import { GrantMemory, GRANT_MEMORY_MAX, decideGate, grantKey, isAutoApproveMode } from '../infra/approvalGate';
 import { truncate } from '@shared/text';
 
@@ -239,8 +240,12 @@ export function checkImagePoint(
   if (typeof x !== 'number' || typeof y !== 'number') return undefined;
   if (x >= 0 && y >= 0 && x < img.w && y < img.h) return undefined;
   return truncate(
-    `坐标 (${x},${y}) 超出${kind}范围 ${img.w}x${img.h}（有效 0–${img.w - 1}，0–${img.h - 1}）；请核对后重试或重新截图`,
+    L(
+      `坐标 (${x},${y}) 超出${kind}范围 ${img.w}x${img.h}（有效 0–${img.w - 1}，0–${img.h - 1}）；请核对后重试或重新截图`,
+      `Coordinates (${x},${y}) are outside ${kind} bounds ${img.w}x${img.h} (valid 0–${img.w - 1}, 0–${img.h - 1}); verify and retry or take a fresh screenshot`,
+    ),
     BUDGET.confirmMaxChars,
+    mainLang(),
   );
 }
 
@@ -378,7 +383,10 @@ export function decideOwner(
   const minutes = Math.ceil(remainingMs / 60_000);
   return {
     decision: 'deny',
-    reason: `电脑控制正被会话 ${owner.sessionId.slice(0, 8)} 占用，约 ${minutes} 分钟后释放`,
+    reason: L(
+      `电脑控制正被会话 ${owner.sessionId.slice(0, 8)} 占用，约 ${minutes} 分钟后释放`,
+      `Desktop control is currently held by session ${owner.sessionId.slice(0, 8)} and will be released in ~${minutes} min`,
+    ),
   };
 }
 
@@ -405,32 +413,39 @@ export function writeAllGrantKey(sessionId: string): string {
 function targetOf(args: Record<string, unknown>): string {
   if (typeof args.id === 'number') return `#${args.id}`;
   if (typeof args.x === 'number' && typeof args.y === 'number') return `(${args.x},${args.y})`;
-  return '(无目标)';
+  return L('(无目标)', '(no target)');
 }
 
 /** 动作的人类可读摘要 —— 输入文本只给长度，绝不携带内容。 */
 export function summarizeArgs(tool: string, args: Record<string, unknown>): string {
+  const noTarget = L('(无目标)', '(no target)');
   switch (tool) {
     case 'screenshot':
-      return '截屏（jpeg q75 ≤1568px）';
+      return L('截屏（jpeg q75 ≤1568px）', 'Screenshot (jpeg q75 ≤1568px)');
     case 'tree':
-      return '枚举桌面控件树（UIA）';
+      return L('枚举桌面控件树（UIA）', 'Inspect desktop UI tree (UIA)');
     case 'click':
-      return `点击 ${targetOf(args)}`;
+      return L(`点击 ${targetOf(args)}`, `Click ${targetOf(args)}`);
     case 'double_click':
-      return `双击 ${targetOf(args)}`;
+      return L(`双击 ${targetOf(args)}`, `Double-click ${targetOf(args)}`);
     case 'right_click':
-      return `右键点击 ${targetOf(args)}`;
+      return L(`右键点击 ${targetOf(args)}`, `Right-click ${targetOf(args)}`);
     case 'type': {
       const len = typeof args.text === 'string' ? args.text.length : 0;
-      return `输入 ${targetOf(args)}（${len} 字符）`;
+      return L(`输入 ${targetOf(args)}（${len} 字符）`, `Type into ${targetOf(args)} (${len} chars)`);
     }
     case 'scroll':
-      return `滚动 (${typeof args.x === 'number' ? args.x : '?'},${typeof args.y === 'number' ? args.y : '?'}) delta ${typeof args.delta === 'number' ? args.delta : '?'}`;
+      return L(
+        `滚动 (${typeof args.x === 'number' ? args.x : '?'},${typeof args.y === 'number' ? args.y : '?'}) delta ${typeof args.delta === 'number' ? args.delta : '?'}`,
+        `Scroll at (${typeof args.x === 'number' ? args.x : '?'},${typeof args.y === 'number' ? args.y : '?'}) delta ${typeof args.delta === 'number' ? args.delta : '?'}`,
+      );
     case 'hotkey':
-      return `快捷键 ${typeof args.keys === 'string' ? args.keys : '(无按键)'}`;
+      return L(
+        `快捷键 ${typeof args.keys === 'string' ? args.keys : '(无按键)'}`,
+        `Hotkey ${typeof args.keys === 'string' ? args.keys : '(none)'}`,
+      );
     case 'list_windows':
-      return '枚举顶层窗口列表';
+      return L('枚举顶层窗口列表', 'List top-level windows');
     case 'activate': {
       const target =
         typeof args.handle === 'number'
@@ -438,30 +453,29 @@ export function summarizeArgs(tool: string, args: Record<string, unknown>): stri
           : typeof args.pid === 'number'
             ? `pid ${args.pid}`
             : typeof args.title === 'string' && args.title
-              ? `标题 ${truncate(args.title, 60)}`
-              : '(无目标)';
-      return `激活窗口 ${target}`;
+              ? L(`标题 ${truncate(args.title, 60, mainLang())}`, `title ${truncate(args.title, 60, mainLang())}`)
+              : noTarget;
+      return L(`激活窗口 ${target}`, `Activate window ${target}`);
     }
     case 'wait':
-      return `等待 ${typeof args.seconds === 'number' ? args.seconds : 1}s`;
+      return L(`等待 ${typeof args.seconds === 'number' ? args.seconds : 1}s`, `Wait ${typeof args.seconds === 'number' ? args.seconds : 1}s`);
     case 'wait_for_window': {
       const target =
         typeof args.title === 'string' && args.title
-          ? `标题 ${truncate(args.title, 60)}`
+          ? L(`标题 ${truncate(args.title, 60, mainLang())}`, `title ${truncate(args.title, 60, mainLang())}`)
           : typeof args.pid === 'number'
             ? `pid ${args.pid}`
-            : '(无目标)';
-      return `等待窗口 ${target}`;
+            : noTarget;
+      return L(`等待窗口 ${target}`, `Wait for window ${target}`);
     }
     case 'launch': {
       const target =
-
         typeof args.path === 'string' && args.path.trim()
           ? args.path
           : typeof args.name === 'string' && args.name.trim()
             ? args.name
-            : '(无目标)';
-      return `启动应用 ${truncate(target, 120)}`;
+            : noTarget;
+      return L(`启动应用 ${truncate(target, 120, mainLang())}`, `Launch app ${truncate(target, 120, mainLang())}`);
     }
     default:
       return tool;

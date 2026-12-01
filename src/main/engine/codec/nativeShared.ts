@@ -11,6 +11,7 @@
 import { CANCELLED_INTERACTION_OPTION_ID } from '@shared/interactionPolicy';
 import { serializeSelections } from '@shared/selectionChips';
 import type { UnifiedMessage } from '@shared/types';
+import { L, mainLang } from '../../i18n';
 
 /** 工具调用消息（IR）。 */
 type ToolCallMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
@@ -25,9 +26,11 @@ type UserMsg = Extract<UnifiedMessage, { kind: 'user' }>;
 export function userMessageTextWithSelections(m: Pick<UserMsg, 'text' | 'selections'>): string {
   const raw = m.text ?? '';
   if (!m.selections?.length) return raw;
-  const envelope = serializeSelections(m.selections);
+  const lang = mainLang();
+  const envelope = serializeSelections(m.selections, lang);
   if (!envelope) return raw;
-  if (raw.startsWith(envelope)) return raw;
+  const altEnvelope = serializeSelections(m.selections, lang === 'en' ? 'zh' : 'en');
+  if (raw.startsWith(envelope) || (altEnvelope && raw.startsWith(altEnvelope))) return raw;
   return raw.trim() ? `${envelope}${raw}` : envelope.trimEnd();
 }
 
@@ -50,7 +53,49 @@ export function toolResultBody(m: ToolCallMsg): string {
  *  故 codec 侧以本函数为唯一真源（改口径只改这里）。
  *  id 缺省 → 未回答；`__cancelled__` → 未回答（已取消）；命中 → 选项名；未命中 → 原 id。 */
 export function answeredLabel(options: { optionId: string; name: string }[], id?: string): string {
-  if (!id) return '未回答';
-  if (id === CANCELLED_INTERACTION_OPTION_ID) return '未回答（已取消）';
+  if (!id) return L('未回答', 'Unanswered');
+  if (id === CANCELLED_INTERACTION_OPTION_ID) return L('未回答（已取消）', 'Unanswered (cancelled)');
   return options.find((o) => o.optionId === id)?.name ?? id;
+}
+
+export function unfinishedMark(): string {
+  return L('（未完成/被中断）', '(incomplete/interrupted)');
+}
+
+export function noOutputMark(): string {
+  return L('（无输出）', '(no output)');
+}
+
+export function appendPlainAttachments(baseText: string, plain: readonly string[]): string {
+  if (!plain.length) return baseText;
+  const line = L(`（附件: ${plain.join(', ')}）`, `(Attachment: ${plain.join(', ')})`);
+  return `${baseText}\n${line}`;
+}
+
+export function formatPlanNote(
+  entries: ReadonlyArray<{ status: 'pending' | 'in_progress' | 'completed'; content: string }>,
+): string {
+  const box = { pending: '[ ]', in_progress: '[~]', completed: '[x]' } as const;
+  return `${L('【计划】\n', '[Plan]\n')}${entries.map((e) => `  ${box[e.status]} ${e.content}`).join('\n')}`;
+}
+
+export function formatPermissionNote(m: {
+  title: string;
+  options: { optionId: string; name: string }[];
+  answeredOptionId?: string;
+}): string {
+  return `${L('【权限】', '[Permission] ')}${m.title} → ${answeredLabel(m.options, m.answeredOptionId)}`;
+}
+
+export function formatAskUserNote(m: {
+  question: string;
+  answeredNote?: string;
+  options: { optionId: string; name: string }[];
+  answeredOptionId?: string;
+}): string {
+  return `${L('【AI 提问】', '[AI Question] ')}${m.question}${L(' → 用户回答: ', ' -> User answer: ')}${m.answeredNote ?? answeredLabel(m.options, m.answeredOptionId)}`;
+}
+
+export function formatErrorNote(message: string): string {
+  return `${L('【错误】', '[Error] ')}${message}`;
 }

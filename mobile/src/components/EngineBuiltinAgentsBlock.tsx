@@ -2,7 +2,7 @@ import { memo } from 'react';
 
 import { EngineBuiltinAgentsBlock as SharedEngineBuiltinAgentsBlock } from '@shared-ui/components/EngineBuiltinAgentsBlock';
 
-import { useT } from '../i18n';
+import { useLocale, useT } from '../i18n';
 import type { EngineId, PublicSettingsPatch } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
 import { SettingGroup } from './SettingRow';
@@ -17,6 +17,7 @@ export const EngineBuiltinAgentsBlock = memo(function EngineBuiltinAgentsBlock({
   modelLabels?: Record<string, string>;
 }): JSX.Element {
   const t = useT();
+  const [locale] = useLocale();
   const settings = useRemoteStore((s) => s.settings);
   const ev = useRemoteStore((s) => s.subagentApplyEvidence?.[engine]);
   const switches = settings?.builtinAgentSwitches ?? [];
@@ -26,6 +27,7 @@ export const EngineBuiltinAgentsBlock = memo(function EngineBuiltinAgentsBlock({
   return (
     <SharedEngineBuiltinAgentsBlock
       engine={engine}
+      lang={locale}
       switches={switches}
       takeovers={takeovers}
       storedRoles={storedRoles}

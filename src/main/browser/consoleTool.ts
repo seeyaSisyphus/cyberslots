@@ -1,13 +1,14 @@
 import type { Page } from "playwright-core";
 
+import { L } from "../i18n";
 import { log } from "../log/logger";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
-import { INSPECT_ORIGIN_CHANGED_TEXT } from "./approvalText";
+import { inspectOriginChangedText } from "./approvalText";
 import { formatConsoleResult, formatErrorEntriesResult } from "./dataTools";
 import { resolveConsoleSourceMaps } from "./diagnosticsTool";
 import type { PageRef } from "./pageRef";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
-import { textResult, type PageToolResult } from "./toolResult";
+import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import type { PayloadSpiller } from "./payloadSpill";
 import { BUDGET } from "./policy";
 import { clampInt, hostOf, inspectOriginChanged, originKeyOfUrl, safePageUrl } from "./snapshotWire";
@@ -34,7 +35,7 @@ export async function runConsoleTool(
   opts?: ConsoleToolOptions,
 ): Promise<PageToolResult> {
   const ctxErr = (): string | undefined => {
-    if (opts?.signal?.aborted) return "会话已回收或回合已结束，动作未执行";
+    if (opts?.signal?.aborted) return staleSessionText();
     return opts?.assertContext?.();
   };
   const preErr = ctxErr();
@@ -46,7 +47,7 @@ export async function runConsoleTool(
   const tabErr = ctxErr();
   if (tabErr) return textResult(tabErr, true);
   const pwDebug = !wb ? host.pwDebug : undefined;
-  if ((!wb || !tabId) && !pwDebug) return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
+  if ((!wb || !tabId) && !pwDebug) return textResult(L("数据采集工具仅在 builtin 浏览器模式可用", "Data collection tools are only available in built-in browser mode"), true);
   const limit = clampInt(args.limit, BUDGET.devtoolsMaxLimit, BUDGET.devtoolsDefaultLimit);
   const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
   const level = typeof args.level === "string" && args.level.trim() ? args.level.trim() : undefined;
@@ -55,9 +56,9 @@ export async function runConsoleTool(
     : await pwDebug!.consoleSnapshot(page).catch(() => null);
   const snapErr = ctxErr();
   if (snapErr) return textResult(snapErr, true);
-  if (!snap) return textResult("目标标签页采集缓冲不可用", true);
+  if (!snap) return textResult(L("目标标签页采集缓冲不可用", "Target tab capture buffer is unavailable"), true);
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
-    return textResult(INSPECT_ORIGIN_CHANGED_TEXT, true);
+    return textResult(inspectOriginChangedText(), true);
   }
   let targetSnap = snap;
   if (args.resolveSourceMaps === true) {
@@ -75,7 +76,7 @@ export async function runConsoleTool(
     const postErr = ctxErr();
     if (postErr) return textResult(postErr, true);
     if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
-      return textResult(INSPECT_ORIGIN_CHANGED_TEXT, true);
+      return textResult(inspectOriginChangedText(), true);
     }
     targetSnap = { ...snap, console: resolved };
   }
@@ -112,7 +113,7 @@ export async function runConsoleErrorsTool(
   opts?: ConsoleToolOptions,
 ): Promise<PageToolResult> {
   const ctxErr = (): string | undefined => {
-    if (opts?.signal?.aborted) return "会话已回收或回合已结束，动作未执行";
+    if (opts?.signal?.aborted) return staleSessionText();
     return opts?.assertContext?.();
   };
   const preErr = ctxErr();
@@ -124,15 +125,15 @@ export async function runConsoleErrorsTool(
   const tabErr = ctxErr();
   if (tabErr) return textResult(tabErr, true);
   const pwDebug = !wb ? host.pwDebug : undefined;
-  if ((!wb || !tabId) && !pwDebug) return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
+  if ((!wb || !tabId) && !pwDebug) return textResult(L("数据采集工具仅在 builtin 浏览器模式可用", "Data collection tools are only available in built-in browser mode"), true);
   const snap = wb && tabId
     ? await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null)
     : await pwDebug!.consoleSnapshot(page).catch(() => null);
   const snapErr = ctxErr();
   if (snapErr) return textResult(snapErr, true);
-  if (!snap) return textResult("目标标签页采集缓冲不可用", true);
+  if (!snap) return textResult(L("目标标签页采集缓冲不可用", "Target tab capture buffer is unavailable"), true);
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
-    return textResult(INSPECT_ORIGIN_CHANGED_TEXT, true);
+    return textResult(inspectOriginChangedText(), true);
   }
   const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
   const source = snap.consoleErrorEntries?.length ? snap.consoleErrorEntries : snap.consoleErrors;
@@ -161,14 +162,14 @@ export async function runClearConsoleTool(
   const wb = host.builtinWebBrowser();
   const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
   const pwDebug = !wb ? host.pwDebug : undefined;
-  if ((!wb || !tabId) && !pwDebug) return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
+  if ((!wb || !tabId) && !pwDebug) return textResult(L("数据采集工具仅在 builtin 浏览器模式可用", "Data collection tools are only available in built-in browser mode"), true);
   const rawTarget = typeof args.target === "string" ? args.target : "all";
   const target: "console" | "network" | "all" =
     rawTarget === "console" || rawTarget === "network" ? rawTarget : "all";
   const ok = wb && tabId
     ? (wb.agentClearDebug?.(sessionId, tabId, target) ?? false)
     : (pwDebug?.clear(page, target) ?? false);
-  if (!ok) return textResult("目标标签页采集缓冲不可用", true);
+  if (!ok) return textResult(L("目标标签页采集缓冲不可用", "Target tab capture buffer is unavailable"), true);
   if (target === "network" || target === "all") ref.mockHits = undefined;
   return textResult(JSON.stringify({ cleared: true, target, ts: Date.now() }));
 }

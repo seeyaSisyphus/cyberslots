@@ -53,8 +53,16 @@ export interface McpToolHintFlags {
 export function mcpInjectedToolHint(tools: McpToolHintFlags): string {
   const parts: string[] = [];
   const names: string[] = [];
-  if (tools.browser) names.push(`browser use（${BUILTIN_MCP_SERVER_NAMES.browser}）`);
-  if (tools.computer) names.push(`computer use（${BUILTIN_MCP_SERVER_NAMES.computer}）`);
+  if (tools.browser) {
+    names.push(
+      L(`browser use（${BUILTIN_MCP_SERVER_NAMES.browser}）`, `browser use (${BUILTIN_MCP_SERVER_NAMES.browser})`),
+    );
+  }
+  if (tools.computer) {
+    names.push(
+      L(`computer use（${BUILTIN_MCP_SERVER_NAMES.computer}）`, `computer use (${BUILTIN_MCP_SERVER_NAMES.computer})`),
+    );
+  }
   if (names.length > 0) {
     const list = names.join(' / ');
     // 工具名锚点（codex/claude 统一 mcp__<server>__<tool> 命名）+ 反探测声明：

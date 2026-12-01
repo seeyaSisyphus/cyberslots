@@ -50,12 +50,22 @@ import { join } from 'node:path';
 import type { UnifiedMessage } from '@shared/types';
 
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages } from './inlineImages';
-import { answeredLabel, toolResultBody, userMessageTextWithSelections } from './nativeShared';
+import {
+  appendPlainAttachments,
+  formatAskUserNote,
+  formatErrorNote,
+  formatPermissionNote,
+  formatPlanNote,
+  noOutputMark,
+  toolResultBody,
+  unfinishedMark,
+  userMessageTextWithSelections,
+} from './nativeShared';
 // 子代理卡判据：**唯一实现在 `./subagentCard`**（原先 claude / codex 各持一份逐字相同的
 // 副本，注释里写着「两处必须逐字同源」—— 本轮把子代理接进 omp/opencode/dsh 后复用点
 // 变五处，故抽成共享件，五处一律从那里导入）。判据本身的论证（三条各命中什么、第三条
 // 为何不可省）随实现一起搬进了 `subagentCard.ts`。本轮**只**换导入，其余逻辑未动。
-import { isSubagentCard, subagentResultText } from './subagentCard';
+import { isSubagentCard, subagentGoalText, subagentResultText } from './subagentCard';
 import type { NativeCodec, NativeCodecContext, NativeCodecStats } from './types';
 
 /** 内联图片的**夹取策略**（张数上限 / 单张字节上限 / 读盘兜底）是 claude 与
@@ -68,17 +78,6 @@ export { DEFAULT_MAX_IMAGES, DEFAULT_MAX_IMAGE_BYTES };
  *  知道。此字段仅是历史标签（CLI 会用**它自己的**模型名写后续行），故取一个合法
  *  claude 模型名占位，不伪造真实上游模型名。 */
 const MODEL_PLACEHOLDER = 'claude-sonnet-4-5';
-
-/** 未完成工具的 tool_result 正文标记（中文与文本种子同口径：种子里的标记
- *  恒为中文，不随界面语言变 —— 见 historySeed 的【用户】/【计划】）。 */
-const UNFINISHED_MARK = '（未完成/被中断）';
-
-/** 子代理任务书**缺失** / **已截断**的如实标注（写进 Task 的 `input.prompt` 正文里）。
- *  绝不伪造一本不存在的任务书：引擎没下发就写明没下发，采集侧截断过就写明截断过
- *  （IR 侧的 `taskPromptMissing` / `taskPromptTruncated` 是显式布尔，不靠省略号反推，
- *  见 @shared/types 的 ToolCallContent 与 @shared/subagentTranscript）。 */
-const SUBAGENT_PROMPT_MISSING = '（任务书缺失）';
-const SUBAGENT_PROMPT_TRUNCATED = '（任务书已截断）';
 
 export interface ClaudeCodecOpts {
   /** 新会话的**引擎侧** id（= 目标 `engineSessionId`，也是文件名 `<sid>.jsonl`）。 */
@@ -228,12 +227,7 @@ function nativeToolCall(m: ToolCallMsg): { name: string; input: Record<string, u
  * 用户在需求里也明确不要（且那部分在 IR 里本就是截断的）。
  */
 function nativeSubagentCall(m: ToolCallMsg): { name: string; input: Record<string, unknown> } {
-  const captured = m.content?.taskPrompt?.trim();
-  const prompt = captured
-    ? m.content?.taskPromptTruncated === true
-      ? `${captured}\n\n${SUBAGENT_PROMPT_TRUNCATED}`
-      : captured
-    : SUBAGENT_PROMPT_MISSING;
+  const prompt = subagentGoalText(m);
   const description = m.title?.trim();
   const agentType = m.content?.subagent?.agentType?.trim();
   return {
@@ -332,10 +326,8 @@ export function encodeClaudeTranscript(
     }));
     stats.images += inlined.length;
     stats.imagesSkipped += skippedImages;
-    const extras: string[] = [];
-    if (plain.length) extras.push(`附件: ${plain.join(', ')}`);
     const baseText = userMessageTextWithSelections(m);
-    const text = extras.length ? `${baseText}\n（${extras.join('；')}）` : baseText;
+    const text = appendPlainAttachments(baseText, plain);
     return { text, images };
   };
 
@@ -385,15 +377,17 @@ export function encodeClaudeTranscript(
         // 侧口径，codec 不重复施加第二刀）。
         const done = m.status === 'completed' || m.status === 'failed';
         const body = toolResultBody(m);
+        const unfinished = unfinishedMark();
+        const empty = noOutputMark();
         // 子代理卡的结果口径走共享件（含「派发回执 ≠ 结果」守卫，五引擎同源）；其余
         // 工具卡仍按「完成给正文 / 未完成加标记」的通用口径。
         const content = subagent
-          ? subagentResultText(m, { unfinished: UNFINISHED_MARK, empty: '（无输出）' })
+          ? subagentResultText(m, { unfinished, empty })
           : done
-            ? body || '（无输出）'
+            ? body || empty
             : body
-              ? `${UNFINISHED_MARK}\n\n${body}` // 未完成但有部分输出：标记 + 已落下的原文
-              : UNFINISHED_MARK;
+              ? `${unfinished}\n\n${body}` // 未完成但有部分输出：标记 + 已落下的原文
+              : unfinished;
         emit('user', {
           message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: m.toolCallId, content }] },
           toolUseResult: { stdout: content, stderr: '', interrupted: !done, isImage: false },
@@ -403,31 +397,25 @@ export function encodeClaudeTranscript(
       }
       case 'plan': {
         if (m.id !== lastPlanId) break; // 中间态计划快照：被取代，跳过
-        const box = { pending: '[ ]', in_progress: '[~]', completed: '[x]' } as const;
-        // 框形与文本种子同口径（该 formatter 同样是 historySeed 私有未导出；
-        // 两处必须说同一件事，见 ./nativeShared 的 answeredLabel 注释）。
-        const text = `【计划】\n${m.entries.map((e) => `  ${box[e.status]} ${e.content}`).join('\n')}`;
-        emit('user', { isMeta: true, message: userTextMsg(text) });
+        emit('user', { isMeta: true, message: userTextMsg(formatPlanNote(m.entries)) });
         break;
       }
       case 'permission': {
         emit('user', {
           isMeta: true,
-          message: userTextMsg(`【权限】${m.title} → ${answeredLabel(m.options, m.answeredOptionId)}`),
+          message: userTextMsg(formatPermissionNote(m)),
         });
         break;
       }
       case 'ask_user': {
         emit('user', {
           isMeta: true,
-          message: userTextMsg(
-            `【AI 提问】${m.question} → 用户回答: ${m.answeredNote ?? answeredLabel(m.options, m.answeredOptionId)}`,
-          ),
+          message: userTextMsg(formatAskUserNote(m)),
         });
         break;
       }
       case 'error': {
-        emit('user', { isMeta: true, message: userTextMsg(`【错误】${m.message}`) });
+        emit('user', { isMeta: true, message: userTextMsg(formatErrorNote(m.message)) });
         break;
       }
       case 'thinking': {

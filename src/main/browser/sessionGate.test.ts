@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { setMainLang } from '../i18n';
 import { SessionGate, type ExecutionContext } from './sessionGate';
 
 describe('SessionGate 真实工作锁尾', () => {
@@ -115,5 +116,29 @@ describe('SessionGate ExecutionContext 与清理', () => {
     releases.get('s2')!();
     await expect(first).resolves.toBe('s1');
     await expect(second).resolves.toBe('s2');
+  });
+
+  afterEach(() => {
+    setMainLang('zh');
+  });
+
+  it('mainLang=en 时 abortError 与 assertWriteAllowed 报错返回英文文案', async () => {
+    setMainLang('en');
+    const gate = new SessionGate();
+    const ctl = new AbortController();
+    ctl.abort();
+
+    await expect(gate.withLock('s1', async () => 'ok', ctl.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+      message: 'Action was aborted (turn ended, session recycled, or connection closed)',
+    });
+
+    const page = {} as never;
+    const finishBarrier = gate.trackPageBarrier('s1', page);
+    gate.abort('s1');
+    expect(() => gate.assertWriteAllowed('s1')).toThrow(
+      'Previous browser action is still settling; wait for it to finish and retry',
+    );
+    finishBarrier();
   });
 });

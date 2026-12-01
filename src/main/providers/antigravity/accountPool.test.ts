@@ -4,6 +4,8 @@ import { join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import { setMainLang } from '../../i18n';
+
 import {
   antigravityAccountPoolToOmpQuota,
   antigravityUsageAccountErrors,
@@ -4070,5 +4072,78 @@ process.stdout.write(JSON.stringify({ event: 'result', result: { status: 'SUCCES
       ],
     });
     expect(overPicked).toBe(2);
+  });
+});
+
+describe('AntigravityAccountPool (English localization)', () => {
+  afterEach(() => {
+    setMainLang('zh');
+  });
+
+  it('pool closed / shared credentials / removeSlot / timeout / resolveSessionAccount emit English messages when mainLang=en', async () => {
+    setMainLang('en');
+    const root = makeRoot();
+    const sharedPool = new AntigravityAccountPool({
+      rootDir: root,
+      cliPath: '/nonexistent/agy',
+      isolatedCredentialsSupported: false,
+    });
+    pools.push(sharedPool);
+
+    expect(() => sharedPool.addSlot()).toThrow(
+      'agy currently uses shared system credentials; adding isolated account slots is not supported',
+    );
+    await expect(sharedPool.removeSlot(2)).rejects.toThrow(
+      'agy currently uses shared system credentials; removing backup slots is not supported',
+    );
+    expect(() => sharedPool.setActiveSlot(2)).toThrow(
+      'agy currently uses shared system credentials; backup slot is not a verified isolated account',
+    );
+    await expect(sharedPool.login(2)).rejects.toThrow(
+      'blocked to prevent cross-account contamination',
+    );
+    await expect(sharedPool.queryAccount(2)).resolves.toMatchObject({
+      status: 'unverified',
+      error: 'agy currently uses shared system credentials; this slot is not a verified isolated account',
+    });
+
+    const isolatedPool = new AntigravityAccountPool({
+      rootDir: makeRoot(),
+      cliPath: '/nonexistent/agy',
+      isolatedCredentialsSupported: true,
+    });
+    pools.push(isolatedPool);
+
+    await expect(isolatedPool.removeSlot(1)).rejects.toThrow('Default account slot 1 cannot be removed');
+    await expect(isolatedPool.logout(1)).rejects.toThrow(
+      'Default profile is managed by agy directly; in-app logout is not supported',
+    );
+    const sessionRoot = makeRoot();
+    seedState(sessionRoot, {
+      version: 1,
+      activeSlot: 1,
+      slots: [1, 2],
+      accounts: { 1: { restrictedAt: Date.now() } },
+    });
+    await disposeAntigravityAccountPool();
+    try {
+      expect(() =>
+        resolveAntigravitySessionAccount({
+          rootDir: sessionRoot,
+          cliPath: '/nonexistent/agy',
+          slot: 2,
+          modelId: 'gemini-4-hydrogen',
+        }),
+      ).toThrow('Antigravity account slot 2 is unavailable or was removed, and no other usable accounts are available');
+    } finally {
+      await disposeAntigravityAccountPool();
+    }
+
+    await isolatedPool.dispose();
+    expect(() => isolatedPool.addSlot()).toThrow('Account pool is closed');
+    await expect(isolatedPool.queryAccount(1)).resolves.toMatchObject({
+      status: 'error',
+      error: 'Account pool is closed',
+    });
   });
 });

@@ -655,7 +655,10 @@ export class OpencodeAdapter
     }
     const { files, pathNotes } = this.buildAttachments(attachments);
     let full = text;
-    if (pathNotes.length) full += (full ? '\n' : '') + pathNotes.map((p) => '[附件] ' + p).join('\n');
+    if (pathNotes.length) {
+      const tag = L('[附件]', '[Attachment]');
+      full += (full ? '\n' : '') + pathNotes.map((p) => `${tag} ${p}`).join('\n');
+    }
 
     // v2 的 prompt body：`{text, files?, agents?, skills?, …}`（必填 text）。
     // 模型与 agent 是**会话级**（v2 把二者从 prompt body 移出），故发送前同步。
@@ -707,7 +710,10 @@ export class OpencodeAdapter
       const text = isSkill ? buildSkillExpansionText(path, raw, args) : substituteArgs(raw, args);
       const { files, pathNotes } = this.buildAttachments(attachments);
       let full = text;
-      if (pathNotes.length) full += (full ? '\n' : '') + pathNotes.map((p) => '[附件] ' + p).join('\n');
+      if (pathNotes.length) {
+        const tag = L('[附件]', '[Attachment]');
+        full += (full ? '\n' : '') + pathNotes.map((p) => `${tag} ${p}`).join('\n');
+      }
       const body: Json = { text: full };
       if (files.length) body.files = files;
       await this.syncSessionSelection(effort);
@@ -718,7 +724,10 @@ export class OpencodeAdapter
     const { files, pathNotes } = this.buildAttachments(attachments);
     const body: Json = { name, text: args };
     if (files.length) body.files = files;
-    if (pathNotes.length) body.text = (args ? args + '\n' : '') + pathNotes.map((p) => '[附件] ' + p).join('\n');
+    if (pathNotes.length) {
+      const tag = L('[附件]', '[Attachment]');
+      body.text = (args ? args + '\n' : '') + pathNotes.map((p) => `${tag} ${p}`).join('\n');
+    }
     await this.runTurn(ocV2SessionRoute(this.sessionID, 'command'), body);
   }
 

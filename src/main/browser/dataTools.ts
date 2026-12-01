@@ -15,6 +15,7 @@
  */
 
 import type { WebConsoleEntry, WebNetworkEntry } from "@shared/webBrowser";
+import { L, truncateMain } from "../i18n";
 import { isPreviousDocument } from "../util/documentEvidence";
 import type { MockRequestHit } from "./mockRouteSpec";
 
@@ -27,7 +28,6 @@ import {
   redactTextUrls,
   redactUrlForTool,
   stripUrlSensitive,
-  truncate,
 } from "./policy";
 
 /** 整形结果：`text` = 交给 agent 的 JSON 正文（可能再进落盘），`count` = 日志摘要用条目数。 */
@@ -36,9 +36,13 @@ export interface DataToolOutput {
   count: number;
 }
 
-/** includeBody 现取不到正文时的既有兜底文案（S4 换成分类码文案时同出口）。 */
-export const NETWORK_BODY_UNAVAILABLE_TEXT =
-  "request 已滑出 network 缓冲窗口或已被 Chromium 缓存淘汰，无法现取 body";
+/** includeBody 现取不到正文时的兜底文案（S4 换成分类码文案时同出口）。 */
+export function networkBodyUnavailableText(): string {
+  return L(
+    "request 已滑出 network 缓冲窗口或已被 Chromium 缓存淘汰，无法现取 body",
+    "Request rolled out of the network buffer or was evicted from Chromium cache; body unavailable",
+  );
+}
 
 /** `agentDebugSnapshot` 中 console 部分的最小结构（多余字段忽略）。 */
 export interface ConsoleBufferSnapshot {
@@ -239,7 +243,12 @@ export function formatErrorEntriesResult(
         ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
         ...(previousDocumentOmittedCount > 0
           ? {
-              evidenceWarnings: [`已隐藏 ${previousDocumentOmittedCount} 条上一文档错误；includePreviousDocument=true 可回看历史证据。`],
+              evidenceWarnings: [
+                L(
+                  `已隐藏 ${previousDocumentOmittedCount} 条上一文档错误；includePreviousDocument=true 可回看历史证据。`,
+                  `Hid ${previousDocumentOmittedCount} error(s) from previous document; pass includePreviousDocument=true to inspect prior evidence.`,
+                ),
+              ],
               previousDocumentOmittedCount,
             }
           : {}),
@@ -314,7 +323,12 @@ export function formatConsoleResult(
         ...(snap.navigationId !== undefined ? { navigationId: snap.navigationId } : {}),
         ...(previousDocumentOmittedCount > 0
           ? {
-              evidenceWarnings: [`已隐藏 ${previousDocumentOmittedCount} 条上一文档日志；includePreviousDocument=true 可回看历史证据。`],
+              evidenceWarnings: [
+                L(
+                  `已隐藏 ${previousDocumentOmittedCount} 条上一文档日志；includePreviousDocument=true 可回看历史证据。`,
+                  `Hid ${previousDocumentOmittedCount} log entry/entries from previous document; pass includePreviousDocument=true to inspect prior evidence.`,
+                ),
+              ],
               previousDocumentOmittedCount,
             }
           : {}),
@@ -437,7 +451,7 @@ export function formatNetworkResult(
         // 脱敏必须**先于**截断：否则密钥/URL query 可能落在截断点之后被原样漏出；
         // bodyTruncated 仍按原文真实长度（脱敏会缩短正文，不能用脱敏后的长度判）。
         const redacted = redactTextUrls(maskSensitiveInlineText(text), "full");
-        entry.body = truncate(redacted, BUDGET.networkBodyMaxChars);
+        entry.body = truncateMain(redacted, BUDGET.networkBodyMaxChars);
         entry.bodyTruncated =
           text.length > BUDGET.networkBodyMaxChars ||
           e.bodyTruncated === true ||
@@ -460,7 +474,7 @@ export function formatNetworkResult(
         }
       } else {
         entry.bodyUnavailable = redactErrorEntry(
-          (outcome && "unavailable" in outcome && outcome.unavailable) || NETWORK_BODY_UNAVAILABLE_TEXT,
+          (outcome && "unavailable" in outcome && outcome.unavailable) || networkBodyUnavailableText(),
         );
       }
     }
@@ -469,16 +483,28 @@ export function formatNetworkResult(
   const maxTs = sliced.reduce((acc, e) => (e.ts > acc ? e.ts : acc), 0);
   const evidenceWarnings: string[] = [];
   if (previousDocumentOmittedCount > 0) {
-    evidenceWarnings.push(`已隐藏 ${previousDocumentOmittedCount} 条上一文档请求；includePreviousDocument=true 可回看跳转前证据。`);
+    evidenceWarnings.push(
+      L(
+        `已隐藏 ${previousDocumentOmittedCount} 条上一文档请求；includePreviousDocument=true 可回看跳转前证据。`,
+        `Hid ${previousDocumentOmittedCount} request(s) from previous document; pass includePreviousDocument=true to inspect pre-navigation evidence.`,
+      ),
+    );
   }
   if (meta?.crossOriginFilteredCount) {
+    const hostsNote = meta.crossOriginFilteredHosts?.length ? ` (hosts: ${meta.crossOriginFilteredHosts.join(", ")})` : "";
     evidenceWarnings.push(
-      `有 ${meta.crossOriginFilteredCount} 条请求确实发生，但被当前源站授权范围过滤${meta.crossOriginFilteredHosts?.length ? `（hosts: ${meta.crossOriginFilteredHosts.join(", ")}）` : ""}；不能据此断言“未发请求”。`,
+      L(
+        `有 ${meta.crossOriginFilteredCount} 条请求确实发生，但被当前源站授权范围过滤${meta.crossOriginFilteredHosts?.length ? `（hosts: ${meta.crossOriginFilteredHosts.join(", ")}）` : ""}；不能据此断言“未发请求”。`,
+        `${meta.crossOriginFilteredCount} request(s) occurred but were filtered out by current origin permissions${hostsNote}; do not treat their absence as “no requests sent”.`,
+      ),
     );
   }
   if (meta?.inactivePageMockCount) {
     evidenceWarnings.push(
-      `当前会话有 ${meta.inactivePageMockCount} 条 Mock 规则仅绑定在其他标签页（当前页无生效 Mock）；跨标签页拦截请在 mock_route 传入 scope:"session"。`,
+      L(
+        `当前会话有 ${meta.inactivePageMockCount} 条 Mock 规则仅绑定在其他标签页（当前页无生效 Mock）；跨标签页拦截请在 mock_route 传入 scope:"session"。`,
+        `${meta.inactivePageMockCount} mock rule(s) in this session are bound only to other tab(s) (no active mocks on this page); pass scope:"session" to mock_route for cross-tab interception.`,
+      ),
     );
   }
   return {

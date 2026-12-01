@@ -1121,14 +1121,14 @@ export function formatToolUpsert(event: Extract<EngineEvent, { type: 'tool.upser
   }
   const name = event.toolName || event.toolKind;
   if (name) {
-    if (name === 'bash') return '正在执行终端命令…';
-    if (name === 'edit' || name === 'write') return '正在编辑文件…';
-    if (name === 'read') return '正在读取代码文件…';
-    if (name.includes('browser')) return '正在操作浏览器…';
-    if (name.includes('computer')) return '正在操作桌面界面…';
-    return `正在调用工具: ${name}`;
+    if (name === 'bash') return L('正在执行终端命令…', 'Running terminal command...');
+    if (name === 'edit' || name === 'write') return L('正在编辑文件…', 'Editing file...');
+    if (name === 'read') return L('正在读取代码文件…', 'Reading code file...');
+    if (name.includes('browser')) return L('正在操作浏览器…', 'Using browser...');
+    if (name.includes('computer')) return L('正在操作桌面界面…', 'Using desktop control...');
+    return L(`正在调用工具: ${name}`, `Calling tool: ${name}`);
   }
-  return '正在执行工具调度…';
+  return L('正在执行工具调度…', 'Running tool...');
 }
 
 export function materializeTurnText(

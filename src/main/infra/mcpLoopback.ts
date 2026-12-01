@@ -64,8 +64,8 @@ export interface McpLoopbackCfg {
   ) => Promise<McpToolResult>;
   /** MCP server 名（取自 @shared/extensionRegistry 的 BUILTIN_MCP_SERVER_NAMES）。 */
   serverName: string;
-  /** 预生成的 stdio 脚本（infra/mcpServerScript 工厂产物）。 */
-  serverScript: string;
+  /** 预生成的 stdio 脚本或按当前语言现算的工厂（infra/mcpServerScript 工厂产物）。 */
+  serverScript: string | (() => string);
   /** /call 请求体上限（两域当前同为 MCP_CALL_BODY_MAX；字段留作按域覆盖的单一旋钮）。 */
   maxBodyBytes: number;
 }
@@ -246,13 +246,14 @@ export class McpLoopback {
   scriptPath(): string {
     this.ensureDir();
     const file = join(this.cfg.dir, 'server.mjs');
+    const script = typeof this.cfg.serverScript === 'function' ? this.cfg.serverScript() : this.cfg.serverScript;
     let stale = true;
     try {
-      stale = readFileSync(file, 'utf8') !== this.cfg.serverScript;
+      stale = readFileSync(file, 'utf8') !== script;
     } catch {
       /* 不存在 → 直接写 */
     }
-    if (stale) writeFileSync(file, this.cfg.serverScript, 'utf8');
+    if (stale) writeFileSync(file, script, 'utf8');
     return file;
   }
 

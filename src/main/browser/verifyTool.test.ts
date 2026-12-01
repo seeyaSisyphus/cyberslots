@@ -1,6 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { JSDOM } from "jsdom";
 import type { CDPSession, Page } from "playwright-core";
+
+import { setMainLang } from "../i18n";
 
 import type { BrowserActionRecord } from "@shared/types";
 import { UidRegistry } from "./snapshot";
@@ -411,5 +413,98 @@ describe("sourceAttribution 与 recentVerifyFailureContext", () => {
     expect(filtered).toHaveLength(6);
     expect(filtered.every((item) => item.summary.startsWith("act-"))).toBe(true);
     expect(filtered[0]?.error).toBe("failed click");
+  });
+});
+
+describe("verifyTool (English localization)", () => {
+  afterEach(() => {
+    setMainLang("zh");
+  });
+
+  it("validateVerifyPageArgs returns English validation errors when mainLang is en", () => {
+    setMainLang("en");
+    expect(validateVerifyPageArgs({})).toBe("verify_page requires a non-empty checks array");
+    expect(validateVerifyPageArgs({ checks: [{ kind: "invalid" }] })).toBe("verify_page checks[0].kind is invalid");
+    expect(validateVerifyPageArgs({ checks: [{ kind: "count_equals", selector: ".item", count: -1 }] })).toBe(
+      "verify_page checks[0] (count_equals) count must be a non-negative integer",
+    );
+    expect(validateVerifyPageArgs({ checks: [{ kind: "console_clean" }], matrix: [] })).toBe(
+      "verify_page matrix must be a non-empty array",
+    );
+  });
+
+  it("runVerifyPageTool localizes console_clean, network_clean, Not executed fallback, and FORBIDDEN_USER_TAB_MATRIX", async () => {
+    setMainLang("en");
+    const { page } = makeDomBackedPage(`<div>Ready</div>`);
+    const ref = makeRef(page, "agent");
+    const evalMock = vi.fn(async (arg: unknown) => {
+      if (typeof arg === "string" || typeof arg === "function") {
+        const res = await page.evaluate(arg as never);
+        return res;
+      }
+      return [];
+    });
+    const fakeEvalPage = {
+      url: () => "https://example.com/",
+      evaluate: evalMock,
+    } as unknown as Page;
+
+    // Force selector DOM evaluation to return an empty array so outcomes fall back to "Not executed".
+    evalMock.mockResolvedValueOnce([]);
+    const host: VerifyToolHost = {
+      cdpSession: vi.fn(async () => ({ send: vi.fn(async () => ({})) } as unknown as CDPSession)),
+      builtinWebBrowser: () => undefined,
+      builtinTabIdForPage: async () => "tab-1",
+      setPageViewport: vi.fn(async () => undefined),
+      pwDebug: {
+        consoleSnapshot: async () => ({
+          navigationId: 1,
+          consoleErrors: 2,
+          consoleErrorEntries: [
+            { timestamp: 1, level: "error", text: "Err 1", navigationId: 1 },
+            { timestamp: 2, level: "error", text: "Err 2", navigationId: 1 },
+          ],
+          consoleMessages: [],
+        }),
+        networkSnapshot: async () => ({
+          navigationId: 1,
+          netErrors: 3,
+          netErrorEntries: [
+            { timestamp: 1, url: "https://example.com/1", status: 500, navigationId: 1 },
+            { timestamp: 2, url: "https://example.com/2", status: 404, navigationId: 1 },
+            { timestamp: 3, url: "https://example.com/3", errorText: "net::ERR_FAILED", navigationId: 1 },
+          ],
+          requests: [],
+        }),
+      } as unknown as VerifyToolHost["pwDebug"],
+    };
+
+    const res = await runVerifyPageTool(host, "s1", ref, fakeEvalPage, {
+      timeoutMs: 0,
+      checks: [
+        { kind: "console_clean" },
+        { kind: "network_clean" },
+        { kind: "element_visible", selector: "#missing" },
+      ],
+    });
+    expect(res.isError).toBeUndefined();
+    const payload = JSON.parse(res.content[0]?.type === "text" ? res.content[0].text : "{}") as {
+      passed: boolean;
+      results: Array<{ kind: string; passed: boolean; reason?: string }>;
+    };
+    expect(payload.passed).toBe(false);
+    expect(payload.results[0]?.reason).toBe("Current document has 2 console error(s)");
+    expect(payload.results[1]?.reason).toBe("Current document has 3 4xx/5xx/failed network request(s)");
+    expect(payload.results[2]?.reason).toBe("No DOM result collected");
+
+    const userRef = makeRef(page, "user");
+    const matrixRes = await runVerifyPageTool(host, "s1", userRef, page, {
+      checks: [{ kind: "text_present", text: "Ready" }],
+      matrix: [{ width: 390, height: 844 }],
+    });
+    expect(matrixRes.isError).toBe(true);
+    const matrixText = matrixRes.content[0]?.type === "text" ? matrixRes.content[0].text : "";
+    expect(matrixText).toContain("FORBIDDEN_USER_TAB_MATRIX");
+    expect(matrixText).toContain("is forbidden on user tabs (owner=user)");
   });
 });

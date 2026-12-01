@@ -19,6 +19,7 @@
  */
 
 import { BUILTIN_MCP_SERVER_NAMES } from '@shared/extensionRegistry';
+import { L } from '../i18n';
 
 /** tools/call 转发超时（主进程最坏路径 = 审批 120s + 工具 30s；留 30s 余量，
  *  防引擎侧无限挂起）。 */
@@ -46,15 +47,29 @@ export const MCP_SERVER_CONFIGS = {
   browser: {
     name: BUILTIN_MCP_SERVER_NAMES.browser,
     statusUri: 'cyberslots://browser/status',
-    statusName: 'CyberSlots browser use 状态',
-    notReadyText: 'CyberSlots 受管浏览器未就绪（endpoint.json 缺失），请稍后重试',
+    get statusName() {
+      return L('CyberSlots browser use 状态', 'CyberSlots browser use status');
+    },
+    get notReadyText() {
+      return L(
+        'CyberSlots 受管浏览器未就绪（endpoint.json 缺失），请稍后重试',
+        'CyberSlots managed browser is not ready (endpoint.json missing); please retry shortly',
+      );
+    },
     timeoutTextPrefix: 'CyberSlots browser tool call timed out: ',
   },
   computer: {
     name: BUILTIN_MCP_SERVER_NAMES.computer,
     statusUri: 'cyberslots://computer/status',
-    statusName: 'CyberSlots computer use 状态',
-    notReadyText: 'CyberSlots 受管桌面未就绪（endpoint.json 缺失），请稍后重试',
+    get statusName() {
+      return L('CyberSlots computer use 状态', 'CyberSlots computer use status');
+    },
+    get notReadyText() {
+      return L(
+        'CyberSlots 受管桌面未就绪（endpoint.json 缺失），请稍后重试',
+        'CyberSlots managed desktop is not ready (endpoint.json missing); please retry shortly',
+      );
+    },
     timeoutTextPrefix: 'CyberSlots computer tool call timed out: ',
   },
 } as const satisfies Record<'browser' | 'computer', McpServerScriptConfig>;
@@ -67,7 +82,10 @@ function lit(value: string): string {
 
 /** 生成完整脚本源码（脚本体内不做任何模板插值，差异值一律经 lit 转义注入）。 */
 export function buildMcpServerScript(cfg: McpServerScriptConfig): string {
-  const onlineText = `${cfg.name} MCP server 在线；工具清单见 tools/list。`;
+  const onlineText = L(
+    `${cfg.name} MCP server 在线；工具清单见 tools/list。`,
+    `${cfg.name} MCP server online; see tools/list for available tools.`,
+  );
   return `// CyberSlots builtin MCP server (generated, do not edit).
 // stdio JSON-RPC (newline-delimited) → forward tools/call to main process HTTP.
 import fs from 'node:fs';
@@ -203,10 +221,14 @@ rl.on('line', async (line) => {
  *  不再各持配置字面量 —— 模板与文案都只在本模块演进。 */
 export const BROWSER_MCP = {
   name: MCP_SERVER_CONFIGS.browser.name,
-  script: buildMcpServerScript(MCP_SERVER_CONFIGS.browser),
+  get script(): string {
+    return buildMcpServerScript(MCP_SERVER_CONFIGS.browser);
+  },
 } as const;
 
 export const COMPUTER_MCP = {
   name: MCP_SERVER_CONFIGS.computer.name,
-  script: buildMcpServerScript(MCP_SERVER_CONFIGS.computer),
+  get script(): string {
+    return buildMcpServerScript(MCP_SERVER_CONFIGS.computer);
+  },
 } as const;

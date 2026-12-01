@@ -20,6 +20,7 @@
 
 import { readFileSync, statSync } from 'node:fs';
 import { basename, extname } from 'node:path';
+import { L } from '../i18n';
 import { log } from '../log/logger';
 
 /** 解析库全部按需加载：SessionManager 启动路径静态 import 本模块，但 PDF.js /
@@ -83,7 +84,7 @@ function loadPdfjs(): Promise<PdfjsApi> {
       : typeof nested === 'function'
         ? nested
         : undefined;
-    if (!getDocument) throw new Error('pdfjs-dist legacy build 未导出 getDocument');
+    if (!getDocument) throw new Error(L('pdfjs-dist legacy build 未导出 getDocument', 'pdfjs-dist legacy build does not export getDocument'));
     return { getDocument } as PdfjsApi;
   });
   return pdfjsPromise;
@@ -97,7 +98,7 @@ function loadMammoth(): Promise<MammothApi> {
 function loadReadExcel(): Promise<ReadExcelApi> {
   readExcelPromise ??= import('read-excel-file/node').then((mod) => {
     const api = (mod as { default?: unknown }).default;
-    if (typeof api !== 'function') throw new Error('read-excel-file/node 未导出 default');
+    if (typeof api !== 'function') throw new Error(L('read-excel-file/node 未导出 default', 'read-excel-file/node does not export default'));
     return api as ReadExcelApi;
   });
   return readExcelPromise;
@@ -143,7 +144,10 @@ function checkSize(path: string): string | undefined {
     const size = statSync(path).size;
     if (size <= MAX_DOCUMENT_BYTES) return undefined;
     const mb = (size / 1024 / 1024).toFixed(1);
-    return `文件超过 ${MAX_DOCUMENT_BYTES / 1024 / 1024}MB 上限（实际 ${mb}MB），跳过自动提取`;
+    return L(
+      `文件超过 ${MAX_DOCUMENT_BYTES / 1024 / 1024}MB 上限（实际 ${mb}MB），跳过自动提取`,
+      `File exceeds the ${MAX_DOCUMENT_BYTES / 1024 / 1024}MB limit (${mb}MB actual); skipped automatic extraction`,
+    );
   } catch (err) {
     return err instanceof Error ? err.message : String(err);
   }
@@ -232,8 +236,22 @@ export async function extractDocumentText(
     else if (ext === '.docx') raw = await extractDocxText(path);
     else if (ext === '.xlsx') raw = await extractExcelText(path);
     else if (ext === '.doc' || ext === '.xls') {
-      return { ok: false, error: '旧版二进制 Office 格式暂不支持本地自动提取' };
-    } else return { ok: false, error: `不支持的文档类型：${ext || '(无扩展名)'}` };
+      return {
+        ok: false,
+        error: L(
+          '旧版二进制 Office 格式暂不支持本地自动提取',
+          'Legacy binary Office formats are not supported for local automatic extraction',
+        ),
+      };
+    } else {
+      return {
+        ok: false,
+        error: L(
+          `不支持的文档类型：${ext || '(无扩展名)'}`,
+          `Unsupported document type: ${ext || '(no extension)'}`,
+        ),
+      };
+    }
     const capped = capText(raw, maxChars);
     log.info('documents', 'document text extracted', {
       name,
@@ -317,15 +335,27 @@ export async function enrichTextWithDocuments(
     if (result.ok) {
       parsed += 1;
       const body = result.truncated
-        ? `${result.text}\n\n[提示：${name} 提取文本过长，以上仅内联前 ${docMax} 字符；如需完整内容请用文件读取工具分页读取原文件。]`
+        ? `${result.text}\n\n${L(
+            `[提示：${name} 提取文本过长，以上仅内联前 ${docMax} 字符；如需完整内容请用文件读取工具分页读取原文件。]`,
+            `[Note: Extracted text for ${name} was truncated to the first ${docMax} chars above; use a file-reading tool to paginate through the original file if you need the full content.]`,
+          )}`
         : result.text
           ? result.text
-          : `（未提取到文本内容，可能是扫描版/纯图片 PDF；请尝试用文件读取工具或视觉能力处理：${path}）`;
-      const pathNote = includePathExtensions?.has(ext) ? `，路径：${path}` : '';
-      section = `【附件 ${index}（${name}${pathNote}，已自动提取文本）】\n${body}`;
+          : L(
+              `（未提取到文本内容，可能是扫描版/纯图片 PDF；请尝试用文件读取工具或视觉能力处理：${path}）`,
+              `(No text content extracted; this may be a scanned/image-only PDF — try reading or viewing the file directly: ${path})`,
+            );
+      const pathNote = includePathExtensions?.has(ext) ? L(`，路径：${path}`, `, path: ${path}`) : '';
+      section = L(
+        `【附件 ${index}（${name}${pathNote}，已自动提取文本）】\n${body}`,
+        `[Attachment ${index} (${name}${pathNote}, auto-extracted text)]\n${body}`,
+      );
     } else {
       failed += 1;
-      section = `【附件 ${index}（${name}，自动提取失败）】${result.error}。请尝试用文件读取工具读取：${path}`;
+      section = L(
+        `【附件 ${index}（${name}，自动提取失败）】${result.error}。请尝试用文件读取工具读取：${path}`,
+        `[Attachment ${index} (${name}, auto-extraction failed)] ${result.error}. Try reading it with a file tool: ${path}`,
+      );
     }
     sections.push(section);
     documentChars += section.length;
@@ -333,7 +363,10 @@ export async function enrichTextWithDocuments(
   if (skipped > 0) {
     // 点名**具体路径**：摘要消费方（summary user）没有 attachments 字段可回查，
     // 只报个数会让模型拿到一句「还有几份」却无从读取（契约 465）。
-    const note = `【另有 ${skipped} 份文档因本次文档预算用尽未提取正文：${skippedPaths.join('、')}】`;
+    const note = L(
+      `【另有 ${skipped} 份文档因本次文档预算用尽未提取正文：${skippedPaths.join('、')}】`,
+      `[${skipped} additional document(s) were skipped because the document character budget was reached: ${skippedPaths.join(', ')}]`,
+    );
     sections.push(note);
     documentChars += note.length;
   }

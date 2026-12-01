@@ -5,7 +5,7 @@
 
 import type { CDPSession, Frame, Page } from "playwright-core";
 
-import { truncate } from "@shared/text";
+import { L, truncateMain } from "../i18n";
 import { log } from "../log/logger";
 import { withTimeout } from "../util/async";
 import { computeSnapshotDiff, isIncludeSnapshotRequested } from "./actionDeltaHeader";
@@ -162,7 +162,10 @@ export async function buildBrowserSnapshot(
       cdp.send("Page.getFrameTree"),
     ]),
     SNAPSHOT_COLLECT_TIMEOUT_MS,
-    "快照 CDP 采集超时（AX 树/FrameTree 10s 未返回）",
+    L(
+      "快照 CDP 采集超时（AX 树/FrameTree 10s 未返回）",
+      "Snapshot CDP collection timed out (AX tree / FrameTree did not return within 10s)",
+    ),
   )) as [{ nodes: AxNodeWire[] }, { frameTree: FrameTreeWire }];
 
   const loaderByFrame = collectFrameLoaders(frameRes.frameTree);
@@ -230,7 +233,10 @@ export async function buildBrowserSnapshot(
         pierce: true,
       }),
       SNAPSHOT_COLLECT_TIMEOUT_MS,
-      "快照 CDP 采集超时（DOM.getDocument 10s 未返回）",
+      L(
+        "快照 CDP 采集超时（DOM.getDocument 10s 未返回）",
+        "Snapshot CDP collection timed out (DOM.getDocument did not return within 10s)",
+      ),
     )) as { root: DomNodeWire };
     domInfo = new Map<number, DomInfoEntry>();
     collectDomInfo(
@@ -360,16 +366,18 @@ export async function snapshotResilientImpl(
   try {
     return await buildSnap(ref, page, args);
   } catch (err) {
-    const msg = truncate(err instanceof Error ? err.message : String(err), 120);
+    const msg = truncateMain(err instanceof Error ? err.message : String(err), 120);
     log.warn("browser", "snapshot 采集失败，走降级链", {
       sessionId,
       stale: ref.lastSnapshotText !== undefined,
       error: msg,
     });
     if (ref.lastSnapshotText)
-      return (
+      return L(
         `# page_info: 快照采集失败（${msg}）；以下为最近一次成功快照，可能已过期（stale），` +
-        `uid 回指可能失效（操作失败时请稍后重试 snapshot）：\n${ref.lastSnapshotText}`
+          `uid 回指可能失效（操作失败时请稍后重试 snapshot）：\n${ref.lastSnapshotText}`,
+        `# page_info: Snapshot collection failed (${msg}); returning the last successful snapshot (may be stale, ` +
+          `so uid references could fail — retry snapshot later if an action fails):\n${ref.lastSnapshotText}`,
       );
     try {
       const st = (await withTimeout(
@@ -377,19 +385,34 @@ export async function snapshotResilientImpl(
           `(() => ({ url: location.href, title: document.title, readyState: document.readyState }))()`,
         ),
         BUILTIN_CDP_PROBE_TIMEOUT_MS,
-        "降级探针超时",
+        L("降级探针超时", "Fallback page probe timed out"),
       )) as { url?: unknown; title?: unknown; readyState?: unknown };
+      const u = typeof st?.url === "string" ? st.url : page.url();
+      const t = typeof st?.title === "string" ? st.title : "";
+      const rs = typeof st?.readyState === "string" ? st.readyState : "unknown";
       return (
-        `# page_info: 快照不可用（采集失败：${msg}），这是降级状态 —— 仅页面结构信息，无 uid 树：\n` +
-        `# url: ${typeof st?.url === "string" ? st.url : page.url()}\n` +
-        `# title: ${typeof st?.title === "string" ? st.title : ""}\n` +
-        `# readyState: ${typeof st?.readyState === "string" ? st.readyState : "unknown"}\n` +
-        `请稍后重试 snapshot，或用 take_screenshot 查看页面。`
+        L(
+          `# page_info: 快照不可用（采集失败：${msg}），这是降级状态 —— 仅页面结构信息，无 uid 树：\n`,
+          `# page_info: Snapshot unavailable (collection failed: ${msg}); degraded state — page metadata only, no uid tree:\n`,
+        ) +
+        `# url: ${u}\n` +
+        `# title: ${t}\n` +
+        `# readyState: ${rs}\n` +
+        L(
+          "请稍后重试 snapshot，或用 take_screenshot 查看页面。",
+          "Please retry snapshot later, or call take_screenshot to inspect the page.",
+        )
       );
     } catch {
       return (
-        `# page_info: 快照不可用（采集失败：${msg}），页面状态探针亦失败（页面可能已关闭或正在导航）。` +
-        `请稍后重试 snapshot；持续失败可 navigate_page 重载页面。`
+        L(
+          `# page_info: 快照不可用（采集失败：${msg}），页面状态探针亦失败（页面可能已关闭或正在导航）。`,
+          `# page_info: Snapshot unavailable (collection failed: ${msg}); page state probe also failed (page may be closed or navigating). `,
+        ) +
+        L(
+          "请稍后重试 snapshot；持续失败可 navigate_page 重载页面。",
+          "Retry snapshot shortly, or call navigate_page to reload if failures persist.",
+        )
       );
     }
   }
@@ -463,7 +486,10 @@ export async function resolveUidObjectId(
   const key = ref.uidRegistry.resolve(uid);
   if (!key)
     throw new Error(
-      `uid=${uid} 不存在（尚未 snapshot 或已清理），请先调用 snapshot`,
+      L(
+        `uid=${uid} 不存在（尚未 snapshot 或已清理），请先调用 snapshot`,
+        `uid=${uid} does not exist (not yet snapshotted or already cleared); call snapshot first`,
+      ),
     );
   const { backendNodeId } = parseUidKey(key);
   const { object } = await cdp.send("DOM.resolveNode", { backendNodeId });
@@ -502,13 +528,22 @@ export async function resolveSelectorPoint(
   offsetX?: number,
   offsetY?: number,
 ): Promise<{ x: number; y: number; width: number; height: number } | { error: string } | undefined> {
+  const errMsgs = {
+    notFound: L("未找到选择器元素", "Element not found for selector"),
+    hidden: L("目标元素不可见（display:none / visibility:hidden）", "Target element is hidden (display:none / visibility:hidden)"),
+    zeroSize: L("目标元素几何尺寸为 0（未渲染或已被折叠）", "Target element has zero size (not rendered or collapsed)"),
+    oxOutOfRange: L("offsetX 超出元素宽度范围", "offsetX is outside element width bounds"),
+    oyOutOfRange: L("offsetY 超出元素高度范围", "offsetY is outside element height bounds"),
+    nonFinite: L("目标坐标非有限数值", "Target coordinates are non-finite numbers"),
+    outsideViewport: L("目标点击坐标超出当前视口边界", "Target click coordinates are outside the current viewport"),
+  };
   const res = (await page.evaluate(
-    `(([sel, ox, oy]) => {
+    `(([sel, ox, oy, msgs]) => {
       const el = document.querySelector(sel);
-      if (!el) return { error: '未找到选择器元素' };
+      if (!el) return { error: msgs.notFound };
       const cs = getComputedStyle(el);
       if (cs.display === 'none' || cs.visibility === 'hidden') {
-        return { error: '目标元素不可见（display:none / visibility:hidden）' };
+        return { error: msgs.hidden };
       }
       try {
         el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
@@ -517,25 +552,25 @@ export async function resolveSelectorPoint(
       }
       const r = el.getBoundingClientRect();
       if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
-        return { error: '目标元素几何尺寸为 0（未渲染或已被折叠）' };
+        return { error: msgs.zeroSize };
       }
       if (typeof ox === 'number' && (!Number.isFinite(ox) || ox < 0 || ox > r.width)) {
-        return { error: 'offsetX 超出元素宽度范围' };
+        return { error: msgs.oxOutOfRange };
       }
       if (typeof oy === 'number' && (!Number.isFinite(oy) || oy < 0 || oy > r.height)) {
-        return { error: 'offsetY 超出元素高度范围' };
+        return { error: msgs.oyOutOfRange };
       }
       const x = typeof ox === 'number' ? r.left + ox : r.left + r.width / 2;
       const y = typeof oy === 'number' ? r.top + oy : r.top + r.height / 2;
       if (!Number.isFinite(x) || !Number.isFinite(y)) {
-        return { error: '目标坐标非有限数值' };
+        return { error: msgs.nonFinite };
       }
       if (window.innerWidth > 0 && window.innerHeight > 0 && (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight)) {
-        return { error: '目标点击坐标超出当前视口边界' };
+        return { error: msgs.outsideViewport };
       }
       return { x, y, width: r.width, height: r.height };
     })`,
-    [selector, offsetX ?? null, offsetY ?? null],
+    [selector, offsetX ?? null, offsetY ?? null, errMsgs],
   )) as { x?: number; y?: number; width?: number; height?: number; error?: string } | null;
   if (!res) return undefined;
   if (typeof res.error === "string") return { error: res.error };
@@ -744,7 +779,10 @@ export async function clickBrowserUid(
     })) as { result?: { value?: typeof probe } };
     probe = res?.result?.value;
   } catch {
-    return `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`;
+    return L(
+      `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`,
+      `Element uid=${uid} is stale (page changed or snapshot expired); call snapshot again for updated uids`,
+    );
   } finally {
     if (objectId)
       await cdp
@@ -755,18 +793,33 @@ export async function clickBrowserUid(
   if (!probe) return undefined;
   if (probe.ok === false) {
     if (probe.reason === "occluded") {
-      return `uid=${uid} 被其他元素遮挡（命中 <${probe.blocker ?? "unknown"}>），无法直接点击；如确认需强行点击可传 force: true`;
+      return L(
+        `uid=${uid} 被其他元素遮挡（命中 <${probe.blocker ?? "unknown"}>），无法直接点击；如确认需强行点击可传 force: true`,
+        `Element uid=${uid} is occluded by <${probe.blocker ?? "unknown"}>; pass force: true to click anyway`,
+      );
     }
     if (probe.reason === "hidden" || probe.reason === "zero-size") {
-      return `uid=${uid} 当前不可见或尺寸为 0（${probe.reason}），无法点击；如确认需强制触发可传 force: true`;
+      return L(
+        `uid=${uid} 当前不可见或尺寸为 0（${probe.reason}），无法点击；如确认需强制触发可传 force: true`,
+        `Element uid=${uid} is hidden or zero-sized (${probe.reason}); pass force: true to trigger anyway`,
+      );
     }
     if (probe.reason === "zero-viewport") {
-      return `uid=${uid} 所在页面视口宽高为 0，无法执行命中点击；请先 show_page / set_viewport，或传 force: true`;
+      return L(
+        `uid=${uid} 所在页面视口宽高为 0，无法执行命中点击；请先 show_page / set_viewport，或传 force: true`,
+        `Element uid=${uid} is in a zero-sized viewport and cannot be hit-tested; call show_page / set_viewport first, or pass force: true`,
+      );
     }
     if (probe.reason === "outside-viewport") {
-      return `uid=${uid} 滚动后仍未落入可点击视口区域（${probe.reason}），无法点击；如确认需强制点击可传 force: true`;
+      return L(
+        `uid=${uid} 滚动后仍未落入可点击视口区域（${probe.reason}），无法点击；如确认需强制点击可传 force: true`,
+        `Element uid=${uid} remained outside the clickable viewport after scrolling (${probe.reason}); pass force: true to click anyway`,
+      );
     }
-    return `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`;
+    return L(
+      `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`,
+      `Element uid=${uid} is stale (page changed or snapshot expired); call snapshot again for updated uids`,
+    );
   }
   if (probe.mode === "mouse" && typeof probe.x === "number" && typeof probe.y === "number") {
     const pt = await addCrossOriginFrameOffsetIfNeeded(cdp, ref, uid, probe.x, probe.y, probe.needsCdp);
@@ -774,6 +827,19 @@ export async function clickBrowserUid(
     else await page.mouse.click(pt.x, pt.y);
   }
   return undefined;
+}
+
+const FILL_FAILURE_REASON_TEXT: Record<string, () => string> = {
+  "no-matching-option": () =>
+    L("没有匹配的 option 值或文本", "no matching option value or text"),
+  "file-input": () =>
+    L("file 类型输入框请改用 upload_file 工具", "file input requires upload_file tool"),
+};
+
+function fillFailureReasonText(reason: string | undefined): string {
+  const mapped = reason ? FILL_FAILURE_REASON_TEXT[reason] : undefined;
+  if (mapped) return mapped();
+  return reason || L("不支持的控件", "unsupported control");
 }
 
 /** 通过 uid 向控件填值（原生 setter + input/change 事件）；失效或控件不支持时返回引导文案。 */
@@ -829,7 +895,7 @@ export async function fillBrowserUid(
                 || opts.find((o) => !o.disabled && ((o.label || o.textContent || '') === v || (o.label || o.textContent || '').trim() === v))
                 || opts.find((o) => !o.disabled && (o.label || o.textContent || '').trim() === String(v).trim());
               if (!matched) {
-                return { ok: false, reason: 'no matching option value or text' };
+                return { ok: false, reason: 'no-matching-option' };
               }
               el.value = matched.value;
             } else {
@@ -847,18 +913,25 @@ export async function fillBrowserUid(
             return { ok: true, checked: el.checked };
           }
           if (tag === 'input' && type === 'file') {
-            return { ok: false, reason: 'file input requires upload_file tool' };
+            return { ok: false, reason: 'file-input' };
           }
           setTextLike();
           return { ok: true };
         }`,
     })) as { result?: { value?: { ok?: boolean; reason?: string } } };
     if (res.result?.value?.ok === false) {
-      return `uid=${uid} 填值失败：${res.result.value.reason ?? "不支持的控件"}`;
+      const reasonText = fillFailureReasonText(res.result.value.reason);
+      return L(
+        `uid=${uid} 填值失败：${reasonText}`,
+        `Failed to fill uid=${uid}: ${reasonText}`,
+      );
     }
     return undefined;
   } catch {
-    return `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`;
+    return L(
+      `uid=${uid} 元素已失效（页面已变化或快照过期），请重新调用 snapshot 获取最新 uid`,
+      `Element uid=${uid} is stale (page changed or snapshot expired); call snapshot again for updated uids`,
+    );
   } finally {
     if (objectId)
       await cdp
@@ -930,7 +1003,7 @@ export async function fillBrowserSelector(
                   (o.label || o.textContent || "").trim() === v.trim(),
               );
             if (!matched) {
-              return { ok: false, reason: "no matching option value or text" };
+              return { ok: false, reason: "no-matching-option" };
             }
             el.value = matched.value;
           } else {
@@ -950,7 +1023,7 @@ export async function fillBrowserSelector(
         if (tag === "input" && type === "file") {
           return {
             ok: false,
-            reason: "file input requires upload_file tool",
+            reason: "file-input",
           };
         }
         setTextLike();
@@ -958,11 +1031,12 @@ export async function fillBrowserSelector(
       },
       value,
     );
-    if (outcome && outcome.ok === false)
-      return `${selector}：${String(outcome.reason ?? "不支持的控件")}`;
+    if (outcome && outcome.ok === false) {
+      return `${selector}: ${fillFailureReasonText(outcome.reason ? String(outcome.reason) : undefined)}`;
+    }
     return undefined;
   } catch (err) {
-    return `${selector}：${err instanceof Error ? err.message : String(err)}`;
+    return `${selector}: ${err instanceof Error ? err.message : String(err)}`;
   }
 }
 
@@ -976,7 +1050,7 @@ export async function maybeAppendBrowserSnapshot(
 ): Promise<string> {
   if (!isIncludeSnapshotRequested(args.includeSnapshot)) return base;
   if (ref.pendingDialog?.page === page) {
-    return `${base}\n\n（页面正等待对话框处理，跳过快照）`;
+    return `${base}\n\n${L("（页面正等待对话框处理，跳过快照）", "(Page is awaiting dialog handling; snapshot skipped)")}`;
   }
   const prev = ref.snapPage === page ? ref.lastSnapshotText : undefined;
   try {

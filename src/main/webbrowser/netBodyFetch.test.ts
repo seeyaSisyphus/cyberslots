@@ -15,6 +15,8 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { setMainLang } from '../i18n';
+
 import {
   NET_BODY_BUDGET_MS,
   NET_BODY_CONCURRENCY,
@@ -363,5 +365,22 @@ describe('bodyFailureText · 可行动文案', () => {
       expect(text).toContain('https://a.example/x');
       expect(text).toContain('Bearer ');
     }
+  });
+
+  afterEach(() => {
+    setMainLang('zh');
+  });
+
+  it('mainLang=en 时各失败码返回英文可行动文案', () => {
+    setMainLang('en');
+    expect(bodyFailureText({ code: 'timeout' })).toBe('Fetching body timed out (2s); entry skipped');
+    expect(bodyFailureText({ code: 'cdp-error', detail: 'bad frame' })).toBe('CDP error: bad frame');
+    expect(bodyFailureText({ code: 'request-failed', detail: 'net::ERR_ABORTED' })).toBe(
+      'Request failed: net::ERR_ABORTED',
+    );
+    expect(bodyFailureText({ code: 'binary', detail: 'image/png' })).toBe(
+      'Binary response (mime image/png); body omitted',
+    );
+    expect(bodyFailureText({ code: 'unknown' as never })).toBe('Response body unavailable');
   });
 });

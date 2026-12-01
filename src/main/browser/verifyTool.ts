@@ -12,6 +12,15 @@ import { cutText } from "@shared/text";
 import { countCurrentDocumentErrors } from "../util/documentEvidence";
 import { redactUrlForTool } from "../util/urlRedact";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
+import {
+  firstValidationError,
+  optionalBooleanArg,
+  optionalFiniteRangeArg,
+  optionalIntRangeArg,
+  optionalNonEmptyStringArg,
+  optionalStringArg,
+  requireIntRangeArg,
+} from "./argValidation";
 import { BUDGET } from "./budget";
 import { probePageEnvironment } from "./pageEnvironment";
 import type { PageRef } from "./pageRef";
@@ -19,6 +28,7 @@ import type { PayloadSpiller } from "./payloadSpill";
 import type { BrowserToolDef } from "./policy";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
 import { textResult, type PageToolResult } from "./toolResult";
+import { L } from "../i18n";
 
 export type VerifyCheckKind =
   | "element_visible"
@@ -219,141 +229,126 @@ function hasTarget(item: Record<string, unknown>): boolean {
 }
 
 function validateCheckItem(raw: unknown, index: number): string | undefined {
-  if (!isPlainRecord(raw)) return `verify_page checks[${index}] 需为对象`;
+  if (!isPlainRecord(raw)) return L(`verify_page checks[${index}] 需为对象`, `verify_page checks[${index}] must be an object`);
   const unknown = Object.keys(raw).find((k) => !CHECK_ITEM_KEYS.has(k));
-  if (unknown) return `verify_page checks[${index}] 不支持字段：${unknown}`;
+  if (unknown) return L(`verify_page checks[${index}] 不支持字段：${unknown}`, `verify_page checks[${index}] unsupported field: ${unknown}`);
 
   if (typeof raw.kind !== "string" || !VALID_KINDS.has(raw.kind)) {
-    return `verify_page checks[${index}].kind 非法`;
+    return L(`verify_page checks[${index}].kind 非法`, `verify_page checks[${index}].kind is invalid`);
   }
   const kind = raw.kind as VerifyCheckKind;
-  if (raw.uid !== undefined && (typeof raw.uid !== "number" || !Number.isInteger(raw.uid) || raw.uid < 1)) {
-    return `verify_page checks[${index}].uid 需为正整数`;
-  }
-  if (raw.selector !== undefined && (typeof raw.selector !== "string" || !raw.selector.trim())) {
-    return `verify_page checks[${index}].selector 需为非空字符串`;
-  }
-  if (raw.selector !== undefined && raw.uid !== undefined) {
-    return `verify_page checks[${index}] 的 selector 与 uid 不能同时指定`;
-  }
-  if (raw.message !== undefined && typeof raw.message !== "string") {
-    return `verify_page checks[${index}].message 需为字符串`;
-  }
-
-  switch (kind) {
-    case "element_visible":
-    case "element_hidden":
-    case "box_in_viewport":
-      if (!hasTarget(raw)) return `verify_page checks[${index}] (${kind}) 需要 selector 或 uid`;
-      break;
-    case "text_present":
-    case "text_absent":
-      if (typeof raw.text !== "string" || raw.text.length === 0) {
-        return `verify_page checks[${index}] (${kind}) 需要非空 text`;
+  return firstValidationError(
+    raw.uid !== undefined && (typeof raw.uid !== "number" || !Number.isInteger(raw.uid) || raw.uid < 1)
+      ? L(`verify_page checks[${index}].uid 需为正整数`, `verify_page checks[${index}].uid must be a positive integer`)
+      : undefined,
+    optionalNonEmptyStringArg(`verify_page checks[${index}]`, "selector", raw.selector),
+    raw.selector !== undefined && raw.uid !== undefined
+      ? L(`verify_page checks[${index}] 的 selector 与 uid 不能同时指定`, `verify_page checks[${index}] cannot specify both selector and uid`)
+      : undefined,
+    optionalStringArg(`verify_page checks[${index}]`, "message", raw.message),
+    (() => {
+      switch (kind) {
+        case "element_visible":
+        case "element_hidden":
+        case "box_in_viewport":
+          return !hasTarget(raw)
+            ? L(`verify_page checks[${index}] (${kind}) 需要 selector 或 uid`, `verify_page checks[${index}] (${kind}) requires selector or uid`)
+            : undefined;
+        case "text_present":
+        case "text_absent":
+          return typeof raw.text !== "string" || raw.text.length === 0
+            ? L(`verify_page checks[${index}] (${kind}) 需要非空 text`, `verify_page checks[${index}] (${kind}) requires non-empty text`)
+            : undefined;
+        case "url_matches":
+          return typeof raw.pattern !== "string" || !raw.pattern.trim()
+            ? L(`verify_page checks[${index}] (url_matches) 需要非空 pattern`, `verify_page checks[${index}] (url_matches) requires non-empty pattern`)
+            : undefined;
+        case "value_equals":
+          if (!hasTarget(raw)) return L(`verify_page checks[${index}] (value_equals) 需要 selector 或 uid`, `verify_page checks[${index}] (value_equals) requires selector or uid`);
+          if (typeof raw.value !== "string" && typeof raw.value !== "boolean") {
+            return L(`verify_page checks[${index}] (value_equals) 需要字符串或布尔 value`, `verify_page checks[${index}] (value_equals) requires string or boolean value`);
+          }
+          return undefined;
+        case "attribute_equals":
+          if (!hasTarget(raw)) return L(`verify_page checks[${index}] (attribute_equals) 需要 selector 或 uid`, `verify_page checks[${index}] (attribute_equals) requires selector or uid`);
+          if (typeof raw.attribute !== "string" || !raw.attribute.trim()) {
+            return L(`verify_page checks[${index}] (attribute_equals) 需要非空 attribute`, `verify_page checks[${index}] (attribute_equals) requires non-empty attribute`);
+          }
+          if (raw.value !== undefined && typeof raw.value !== "string" && typeof raw.value !== "boolean" && raw.value !== null) {
+            return L(
+              `verify_page checks[${index}] (attribute_equals) 的 value 需为 string | boolean | null`,
+              `verify_page checks[${index}] (attribute_equals) value must be string | boolean | null`,
+            );
+          }
+          return undefined;
+        case "count_equals":
+          if (typeof raw.selector !== "string" || !raw.selector.trim()) {
+            return L(`verify_page checks[${index}] (count_equals) 需要非空 selector`, `verify_page checks[${index}] (count_equals) requires non-empty selector`);
+          }
+          return requireIntRangeArg(`verify_page checks[${index}] (count_equals)`, "count", raw.count, 0);
+        case "css_equals":
+          if (!hasTarget(raw)) return L(`verify_page checks[${index}] (css_equals) 需要 selector 或 uid`, `verify_page checks[${index}] (css_equals) requires selector or uid`);
+          if (typeof raw.property !== "string" || !raw.property.trim()) {
+            return L(`verify_page checks[${index}] (css_equals) 需要非空 property`, `verify_page checks[${index}] (css_equals) requires non-empty property`);
+          }
+          if (typeof raw.value !== "string") {
+            return L(`verify_page checks[${index}] (css_equals) 需要字符串 value`, `verify_page checks[${index}] (css_equals) requires string value`);
+          }
+          return undefined;
+        case "no_horizontal_overflow":
+          return raw.tolerancePx !== undefined && (typeof raw.tolerancePx !== "number" || !Number.isFinite(raw.tolerancePx) || raw.tolerancePx < 0)
+            ? L(`verify_page checks[${index}].tolerancePx 需为非负数字`, `verify_page checks[${index}].tolerancePx must be a non-negative number`)
+            : undefined;
+        case "console_clean":
+        case "network_clean":
+          return undefined;
       }
-      break;
-    case "url_matches":
-      if (typeof raw.pattern !== "string" || !raw.pattern.trim()) {
-        return `verify_page checks[${index}] (url_matches) 需要非空 pattern`;
-      }
-      break;
-    case "value_equals":
-      if (!hasTarget(raw)) return `verify_page checks[${index}] (value_equals) 需要 selector 或 uid`;
-      if (typeof raw.value !== "string" && typeof raw.value !== "boolean") {
-        return `verify_page checks[${index}] (value_equals) 需要字符串或布尔 value`;
-      }
-      break;
-    case "attribute_equals":
-      if (!hasTarget(raw)) return `verify_page checks[${index}] (attribute_equals) 需要 selector 或 uid`;
-      if (typeof raw.attribute !== "string" || !raw.attribute.trim()) {
-        return `verify_page checks[${index}] (attribute_equals) 需要非空 attribute`;
-      }
-      if (raw.value !== undefined && typeof raw.value !== "string" && typeof raw.value !== "boolean" && raw.value !== null) {
-        return `verify_page checks[${index}] (attribute_equals) 的 value 需为 string | boolean | null`;
-      }
-      break;
-    case "count_equals":
-      if (typeof raw.selector !== "string" || !raw.selector.trim()) {
-        return `verify_page checks[${index}] (count_equals) 需要非空 selector`;
-      }
-      if (typeof raw.count !== "number" || !Number.isInteger(raw.count) || raw.count < 0) {
-        return `verify_page checks[${index}] (count_equals) 的 count 需为非负整数`;
-      }
-      break;
-    case "css_equals":
-      if (!hasTarget(raw)) return `verify_page checks[${index}] (css_equals) 需要 selector 或 uid`;
-      if (typeof raw.property !== "string" || !raw.property.trim()) {
-        return `verify_page checks[${index}] (css_equals) 需要非空 property`;
-      }
-      if (typeof raw.value !== "string") {
-        return `verify_page checks[${index}] (css_equals) 需要字符串 value`;
-      }
-      break;
-    case "no_horizontal_overflow":
-      if (raw.tolerancePx !== undefined && (typeof raw.tolerancePx !== "number" || !Number.isFinite(raw.tolerancePx) || raw.tolerancePx < 0)) {
-        return `verify_page checks[${index}].tolerancePx 需为非负数字`;
-      }
-      break;
-    case "console_clean":
-    case "network_clean":
-      break;
-  }
-  return undefined;
+    })(),
+  );
 }
 
 export function validateVerifyPageArgs(args: Record<string, unknown>): string | undefined {
   const unknown = Object.keys(args).find((k) => !TOP_ARG_KEYS.has(k));
-  if (unknown) return `verify_page 不支持参数：${unknown}`;
+  if (unknown) return L(`verify_page 不支持参数：${unknown}`, `verify_page unsupported parameter: ${unknown}`);
 
   if (!Array.isArray(args.checks) || args.checks.length === 0) {
-    return "verify_page 需要非空 checks 数组";
+    return L("verify_page 需要非空 checks 数组", "verify_page requires a non-empty checks array");
   }
   if (args.checks.length > MAX_CHECKS) {
-    return `verify_page checks 最多支持 ${MAX_CHECKS} 项`;
+    return L(`verify_page checks 最多支持 ${MAX_CHECKS} 项`, `verify_page checks supports at most ${MAX_CHECKS} items`);
   }
   for (let i = 0; i < args.checks.length; i++) {
     const err = validateCheckItem(args.checks[i], i);
     if (err) return err;
   }
 
-  if (args.timeoutMs !== undefined) {
-    if (typeof args.timeoutMs !== "number" || !Number.isInteger(args.timeoutMs) || args.timeoutMs < 0 || args.timeoutMs > MAX_TIMEOUT_MS) {
-      return `verify_page timeoutMs 需为 0-${MAX_TIMEOUT_MS} 的整数`;
-    }
-  }
-  if (args.pollMs !== undefined) {
-    if (typeof args.pollMs !== "number" || !Number.isInteger(args.pollMs) || args.pollMs < MIN_POLL_MS || args.pollMs > MAX_POLL_MS) {
-      return `verify_page pollMs 需为 ${MIN_POLL_MS}-${MAX_POLL_MS} 的整数`;
-    }
-  }
+  const timingErr = firstValidationError(
+    optionalIntRangeArg("verify_page", "timeoutMs", args.timeoutMs, 0, MAX_TIMEOUT_MS),
+    optionalIntRangeArg("verify_page", "pollMs", args.pollMs, MIN_POLL_MS, MAX_POLL_MS),
+  );
+  if (timingErr) return timingErr;
 
   if (args.matrix !== undefined) {
     if (!Array.isArray(args.matrix) || args.matrix.length === 0) {
-      return "verify_page matrix 需为非空数组";
+      return L("verify_page matrix 需为非空数组", "verify_page matrix must be a non-empty array");
     }
     if (args.matrix.length > MAX_MATRIX_VIEWPORTS) {
-      return `verify_page matrix 最多支持 ${MAX_MATRIX_VIEWPORTS} 个视口`;
+      return L(`verify_page matrix 最多支持 ${MAX_MATRIX_VIEWPORTS} 个视口`, `verify_page matrix supports at most ${MAX_MATRIX_VIEWPORTS} viewports`);
     }
     for (let i = 0; i < args.matrix.length; i++) {
       const vp = args.matrix[i];
-      if (!isPlainRecord(vp)) return `verify_page matrix[${i}] 需为对象`;
+      if (!isPlainRecord(vp)) return L(`verify_page matrix[${i}] 需为对象`, `verify_page matrix[${i}] must be an object`);
       const unk = Object.keys(vp).find((k) => !MATRIX_ITEM_KEYS.has(k));
-      if (unk) return `verify_page matrix[${i}] 不支持字段：${unk}`;
-      if (typeof vp.width !== "number" || !Number.isInteger(vp.width) || vp.width < 200 || vp.width > 4096) {
-        return `verify_page matrix[${i}].width 需为 200-4096 整数`;
-      }
-      if (typeof vp.height !== "number" || !Number.isInteger(vp.height) || vp.height < 200 || vp.height > 4096) {
-        return `verify_page matrix[${i}].height 需为 200-4096 整数`;
-      }
-      if (vp.deviceScaleFactor !== undefined && (typeof vp.deviceScaleFactor !== "number" || !Number.isFinite(vp.deviceScaleFactor) || vp.deviceScaleFactor < 0.5 || vp.deviceScaleFactor > 4)) {
-        return `verify_page matrix[${i}].deviceScaleFactor 需为 0.5-4`;
-      }
-      if (vp.mobile !== undefined && typeof vp.mobile !== "boolean") {
-        return `verify_page matrix[${i}].mobile 需为布尔值`;
-      }
-      if (vp.name !== undefined && typeof vp.name !== "string") {
-        return `verify_page matrix[${i}].name 需为字符串`;
-      }
+      if (unk) return L(`verify_page matrix[${i}] 不支持字段：${unk}`, `verify_page matrix[${i}] unsupported field: ${unk}`);
+      const vpPrefix = `verify_page matrix[${i}]`;
+      const vpErr = firstValidationError(
+        requireIntRangeArg(vpPrefix, "width", vp.width, 200, 4096),
+        requireIntRangeArg(vpPrefix, "height", vp.height, 200, 4096),
+        optionalFiniteRangeArg(vpPrefix, "deviceScaleFactor", vp.deviceScaleFactor, 0.5, 4),
+        optionalBooleanArg(vpPrefix, "mobile", vp.mobile),
+        optionalStringArg(vpPrefix, "name", vp.name),
+      );
+      if (vpErr) return vpErr;
     }
   }
   return undefined;
@@ -363,8 +358,11 @@ export function summarizeVerifyPageArgs(args: Record<string, unknown>): string {
   const checks = Array.isArray(args.checks) ? args.checks : [];
   const kinds = [...new Set(checks.map((c) => (isPlainRecord(c) && typeof c.kind === "string" ? c.kind : "")).filter(Boolean))];
   const matrixLen = Array.isArray(args.matrix) ? args.matrix.length : 0;
-  const suffix = matrixLen > 0 ? `，matrix=${matrixLen}` : "";
-  return `断言验证（${checks.length} 项：${kinds.slice(0, 4).join(", ")}${kinds.length > 4 ? "…" : ""}${suffix}）`;
+  const suffix = matrixLen > 0 ? L(`，matrix=${matrixLen}`, `, matrix=${matrixLen}`) : "";
+  return L(
+    `断言验证（${checks.length} 项：${kinds.slice(0, 4).join(", ")}${kinds.length > 4 ? "…" : ""}${suffix}）`,
+    `Verify page (${checks.length} check(s): ${kinds.slice(0, 4).join(", ")}${kinds.length > 4 ? "..." : ""}${suffix})`,
+  );
 }
 
 function matchUrlPattern(rawUrl: string, pattern: string): boolean {
@@ -440,11 +438,17 @@ async function evaluateUidCheck(
     if (spec.kind === "element_hidden" || spec.kind === "text_absent") {
       return { passed: true, actual: "not_present" };
     }
-    return { passed: false, reason: `uid=${uid} 不在最近一次 snapshot 中` };
+    return {
+      passed: false,
+      reason: L(`uid=${uid} 不在最近一次 snapshot 中`, `uid=${uid} is not in the latest snapshot`),
+    };
   }
   const backendNodeId = Number(key.slice(key.lastIndexOf("_") + 1));
   if (!Number.isInteger(backendNodeId) || backendNodeId <= 0) {
-    return { passed: false, reason: `uid=${uid} 节点编号无效` };
+    return {
+      passed: false,
+      reason: L(`uid=${uid} 节点编号无效`, `uid=${uid} has an invalid backend node id`),
+    };
   }
   const resolved = (await cdp.send("DOM.resolveNode", { backendNodeId }).catch(() => ({}))) as {
     object?: { objectId?: string };
@@ -454,19 +458,28 @@ async function evaluateUidCheck(
     if (spec.kind === "element_hidden" || spec.kind === "text_absent") {
       return { passed: true, actual: "detached" };
     }
-    return { passed: false, reason: `uid=${uid} 对应元素已脱离文档` };
+    return {
+      passed: false,
+      reason: L(`uid=${uid} 对应元素已脱离文档`, `Element for uid=${uid} is detached from the document`),
+    };
   }
+
+  const uidMsgs = {
+    detached: L("元素已脱离文档", "Element detached from document"),
+    unsupportedKind: L("uid 不支持断言类型：", "Unsupported assertion kind for uid: "),
+  };
 
   try {
     const res = (await cdp.send("Runtime.callFunctionOn", {
       objectId,
-      arguments: [{ value: spec }],
-      functionDeclaration: `function (spec) {
+      arguments: [{ value: spec }, { value: uidMsgs }],
+      functionDeclaration: `function (spec, msgs) {
+        msgs = msgs || {};
         var node = this;
         var el = node && node.nodeType === 3 ? node.parentElement : (node && node.nodeType === 1 ? node : null);
         if (!el || el.isConnected === false) {
           if (spec.kind === "element_hidden" || spec.kind === "text_absent") return { passed: true, actual: "detached" };
-          return { passed: false, reason: "元素已脱离文档" };
+          return { passed: false, reason: msgs.detached || "Element detached" };
         }
         var win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
         var st = win.getComputedStyle ? win.getComputedStyle(el) : null;
@@ -504,11 +517,14 @@ async function evaluateUidCheck(
           var trimmed = propVal ? propVal.trim() : "";
           return { passed: trimmed === String(spec.value || "").trim(), expected: spec.value, actual: trimmed };
         }
-        return { passed: false, reason: "uid 不支持断言类型：" + String(spec.kind) };
+        return { passed: false, reason: (msgs.unsupportedKind || "Unsupported assertion kind: ") + String(spec.kind) };
       }`,
       returnByValue: true,
     })) as { result?: { value?: DomCheckEvalResult } };
-    return res.result?.value ?? { passed: false, reason: `uid=${uid} 断言求值失败` };
+    return res.result?.value ?? {
+      passed: false,
+      reason: L(`uid=${uid} 断言求值失败`, `Failed to evaluate assertion for uid=${uid}`),
+    };
   } finally {
     await cdp.send("Runtime.releaseObject", { objectId }).catch(() => undefined);
   }
@@ -520,9 +536,14 @@ async function evaluateSelectorCheckBatch(
 ): Promise<Map<number, DomCheckEvalResult>> {
   const out = new Map<number, DomCheckEvalResult>();
   if (items.length === 0) return out;
+  const batchMsgs = {
+    selNotFound: L("未找到选择器「{sel}」", 'Selector not found: "{sel}"'),
+    unknownKind: L("未知断言类型：", "Unknown assertion kind: "),
+  };
   try {
     const raw = (await page.evaluate(
-      `((batch) => {
+      `(({ batch, msgs }) => {
+      msgs = msgs || {};
       const findAllDeep = (root, query, limit = 200) => {
         const hits = [];
         const seen = new Set();
@@ -589,7 +610,7 @@ async function evaluateSelectorCheckBatch(
               const first = findAllDeep(document, spec.selector, 1)[0];
               if (!first) {
                 if (spec.kind === "text_absent") return { index, passed: true, actual: "selector_not_found" };
-                return { index, passed: false, reason: "未找到选择器「" + spec.selector + "」" };
+                return { index, passed: false, reason: (msgs.selNotFound || "Selector not found: {sel}").replace("{sel}", spec.selector) };
               }
               textContent = first.innerText ?? first.textContent ?? "";
             } else {
@@ -604,7 +625,7 @@ async function evaluateSelectorCheckBatch(
           const el = spec.selector ? findAllDeep(document, spec.selector, 1)[0] : undefined;
           if (!el) {
             if (spec.kind === "element_hidden") return { index, passed: true, actual: "not_found" };
-            return { index, passed: false, reason: "未找到选择器「" + (spec.selector ?? "") + "」" };
+            return { index, passed: false, reason: (msgs.selNotFound || "Selector not found: {sel}").replace("{sel}", spec.selector ?? "") };
           }
 
           if (spec.kind === "element_visible") {
@@ -650,13 +671,13 @@ async function evaluateSelectorCheckBatch(
               actual: propVal,
             };
           }
-          return { index, passed: false, reason: "未知断言类型：" + spec.kind };
+          return { index, passed: false, reason: (msgs.unknownKind || "Unknown assertion kind: ") + spec.kind };
         } catch (err) {
           return { index, passed: false, reason: err instanceof Error ? err.message : String(err) };
         }
       });
     })`,
-      items,
+      { batch: items, msgs: batchMsgs },
     )) as Array<DomCheckEvalResult & { index: number }>;
 
     if (Array.isArray(raw)) {
@@ -717,7 +738,14 @@ async function runSingleAssertionPass(
         passed: count === 0,
         expected: 0,
         actual: count,
-        ...(count > 0 ? { reason: `当前文档存在 ${count} 条 console 错误` } : {}),
+        ...(count > 0
+          ? {
+              reason: L(
+                `当前文档存在 ${count} 条 console 错误`,
+                `Current document has ${count} console error(s)`,
+              ),
+            }
+          : {}),
         ...(spec.message ? { message: spec.message } : {}),
       };
     } else if (spec.kind === "network_clean") {
@@ -728,7 +756,14 @@ async function runSingleAssertionPass(
         passed: count === 0,
         expected: 0,
         actual: count,
-        ...(count > 0 ? { reason: `当前文档存在 ${count} 条 4xx/5xx/失败网络请求` } : {}),
+        ...(count > 0
+          ? {
+              reason: L(
+                `当前文档存在 ${count} 条 4xx/5xx/失败网络请求`,
+                `Current document has ${count} 4xx/5xx/failed network request(s)`,
+              ),
+            }
+          : {}),
         ...(spec.message ? { message: spec.message } : {}),
       };
     } else if (typeof spec.uid === "number") {
@@ -761,7 +796,7 @@ async function runSingleAssertionPass(
   }
 
   for (const { index, spec } of domSelectorItems) {
-    const res = selMap.get(index) ?? { passed: false, reason: "未采集到 DOM 结果" };
+    const res = selMap.get(index) ?? { passed: false, reason: L("未采集到 DOM 结果", "No DOM result collected") };
     outcomes[index] = {
       index,
       kind: spec.kind,
@@ -774,7 +809,9 @@ async function runSingleAssertionPass(
     };
   }
 
-  return outcomes.map((item, idx) => item ?? { index: idx, kind: checks[idx]!.kind, passed: false, reason: "未执行" });
+  return outcomes.map((item, idx) =>
+    item ?? { index: idx, kind: checks[idx]!.kind, passed: false, reason: L("未执行", "Not executed") },
+  );
 }
 
 async function runWithPolling(
@@ -859,7 +896,10 @@ export async function runVerifyPageTool(
 
   if (matrix && matrix.length > 0 && isUserInteractiveTab(host, ref, page)) {
     return textResult(
-      "FORBIDDEN_USER_TAB_MATRIX: verify_page matrix 会修改页面视口尺寸，严禁直接在用户标签页（owner=user）上执行；请先通过 new_page(isolatedContext=...) 或 agent 标签页执行响应式验证",
+      L(
+        "FORBIDDEN_USER_TAB_MATRIX: verify_page matrix 会修改页面视口尺寸，严禁直接在用户标签页（owner=user）上执行；请先通过 new_page(isolatedContext=...) 或 agent 标签页执行响应式验证",
+        "FORBIDDEN_USER_TAB_MATRIX: verify_page matrix changes the page viewport size and is forbidden on user tabs (owner=user); run responsive verification via new_page(isolatedContext=...) or an agent tab first",
+      ),
       true,
     );
   }

@@ -11,7 +11,7 @@ import { log } from '../../log/logger';
 import { asCancelableEngineRetry } from '../EngineAdapter';
 import { DEFAULT_RETRY_KERNEL_PROFILE, isStopReasonRetryable } from '../ir';
 import { RetryChain, type RetryCancelReason, type RetryRecord } from '../lifecycle/retryChain';
-import { classifyTurnError, TURN_RETRY_TEXT } from '../turnRetry';
+import { classifyTurnError, turnRetryText } from '../turnRetry';
 import { maybeNotify } from './sessionNotifier';
 import type { EventRouterHost } from './sessionRouterTypes';
 import type { LiveSession, TurnErrorEntry } from './sessionTypes';
@@ -256,7 +256,7 @@ export class SessionRetryRouter {
     const marker = retry.retryId;
     this.host.retryPromptMarkers.set(sessionId, marker);
     try {
-      const retryText = retry.retryText?.trim() || TURN_RETRY_TEXT;
+      const retryText = retry.retryText?.trim() || turnRetryText();
       await this.host.prompt(
         sessionId,
         retryText,

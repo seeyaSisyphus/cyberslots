@@ -48,7 +48,7 @@ import type { CodeViewerSelection } from './CodeViewer';
 import { CodeEditor } from './CodeEditor';
 import { useEnterLeave } from '../../hooks/useEnterLeave';
 import { useForeground } from '../../hooks/useForeground';
-import { useT } from '../../i18n';
+import { useI18nStore, useT } from '../../i18n';
 import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { fileRefSnippet, selectionSnippet } from './draftQuote';
 import { previewLineDiff } from './sourcePreview';
@@ -303,13 +303,16 @@ export function FilePreviewView({
   const addSelection = (sel: CodeViewerSelection): void => {
     // CodeViewer 的行号是 number | null（行号识别失败的兜底），这里收窄成可选。
     onAddToDraft?.(
-      selectionSnippet({
-        path,
-        ext: data?.ext,
-        text: sel.text,
-        startLine: sel.startLine ?? undefined,
-        endLine: sel.endLine ?? undefined,
-      }),
+      selectionSnippet(
+        {
+          path,
+          ext: data?.ext,
+          text: sel.text,
+          startLine: sel.startLine ?? undefined,
+          endLine: sel.endLine ?? undefined,
+        },
+        useI18nStore.getState().locale,
+      ),
     );
   };
 

@@ -17,6 +17,7 @@ import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 
 import { cutText } from '@shared/text';
+import { L } from '../i18n';
 
 /** 单个工件内联上限（字符）：防巨型文件把下游提示词撑爆。 */
 const MAX_ARTIFACT_CHARS = 32_000;
@@ -71,9 +72,9 @@ export function inlineOmpLocalArtifacts(
         const cut = cutText(content, MAX_ARTIFACT_CHARS);
         const body =
           cut.length < content.length
-            ? `${cut}\n…（工件过长，已截断至 ${cut.length} 字符）`
+            ? `${cut}\n${L(`…（工件过长，已截断至 ${cut.length} 字符）`, `… (artifact too long, truncated to ${cut.length} chars)`)}`
             : content;
-        out += `\n\n【引擎工件全文 · local://${name}】\n${body}`;
+        out += `\n\n${L(`【引擎工件全文 · local://${name}】`, `[Full Engine Artifact · local://${name}]`)}\n${body}`;
         resolved.push(name);
       } catch {
         /* 读失败按未解析处理 */

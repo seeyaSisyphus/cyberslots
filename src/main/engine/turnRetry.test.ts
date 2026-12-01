@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { classifyTurnError, retryDelayMs } from './turnRetry';
+import { setMainLang } from '../i18n';
+import { TURN_RETRY_TEXT, classifyTurnError, retryDelayMs, turnRetryText } from './turnRetry';
 
 describe('classifyTurnError', () => {
   it('retries the opencode console endpoint outage signature', () => {
@@ -207,5 +208,22 @@ describe('turnRetry 显式瞬时声明（⑤.2）', () => {
   it('transient 缺省时文本嗅探照旧（provider 侧黑名单外仍重试一次）', () => {
     expect(classifyTurnError('provider', 'unexpected upstream state').retryable).toBe(true);
     expect(classifyTurnError('client', 'unexpected local state').retryable).toBe(false);
+  });
+});
+
+
+describe('turnRetryText (zh/en)', () => {
+  it('preserves default Chinese retry cue and returns English cue for en', () => {
+    expect(TURN_RETRY_TEXT).toBe('继续');
+    expect(turnRetryText('zh')).toBe('继续');
+    const en = turnRetryText('en');
+    expect(en).not.toMatch(/[\u4e00-\u9fff]/);
+    expect(en.length).toBeGreaterThan(0);
+    setMainLang('en');
+    try {
+      expect(turnRetryText()).toBe(en);
+    } finally {
+      setMainLang('zh');
+    }
   });
 });

@@ -8,6 +8,7 @@
 
 import type { CDPSession, Page } from "playwright-core";
 
+import { L } from "../i18n";
 import { sleep, withTimeout } from "../util/async";
 
 export type NavWaitUntil = "commit" | "domcontentloaded" | "load" | "networkidle";
@@ -57,14 +58,14 @@ export async function applyStaticHtmlHarness(
   const tree = (await withTimeout(
     cdp.send("Page.getFrameTree"),
     NAV_PROBE_TIMEOUT_MS * 3,
-    "读取主帧失败",
+    L("读取主帧失败", "Failed to read main frame"),
   )) as { frameTree?: { frame?: { id?: string } } };
   const frameId = tree?.frameTree?.frame?.id;
-  if (!frameId) throw new Error("无法获取主帧 ID，无法注入静态 HTML");
+  if (!frameId) throw new Error(L("无法获取主帧 ID，无法注入静态 HTML", "Unable to determine main frame ID to inject static HTML"));
   await withTimeout(
     cdp.send("Page.setDocumentContent", { frameId, html }),
     timeoutMs,
-    "注入静态 HTML 超时",
+    L("注入静态 HTML 超时", "Timed out injecting static HTML"),
   );
 }
 
@@ -204,7 +205,7 @@ export async function probeNavigatedDocument(
           ` ageMs: nav ? Math.round(performance.now() - nav.startTime) : null }; })()`,
       ),
       NAV_PROBE_TIMEOUT_MS,
-      "导航就绪探针超时",
+      L("导航就绪探针超时", "Navigation readiness probe timed out"),
     )) as { href?: unknown; rs?: unknown; ageMs?: unknown } | undefined;
     if (!st || typeof st.href !== "string" || typeof st.rs !== "string")
       return false;

@@ -13,6 +13,7 @@ import { stringify } from 'smol-toml';
 
 import type { McpServer } from '@agentclientprotocol/sdk';
 import type { McpEngineId, McpServerEntry } from '@shared/types';
+import { L } from '../i18n';
 
 /** codex `-c` 覆盖参数总字符数硬上限：给 spawn 覆盖参数与基础命令行留余量后的
  *  保守预算（Windows 命令行上限 32767）。超出即抛 McpProjectionError，绝不静默截断。 */
@@ -135,7 +136,10 @@ export function registryCodexArgs(entries: McpServerEntry[]): {
     if (t.type === 'sse') {
       skipped.push({
         name: entry.name,
-        reason: 'codex config.toml 的 mcp_servers 无 sse transport，该条目跳过（其余 transport 照常投影）',
+        reason: L(
+          'codex config.toml 的 mcp_servers 无 sse transport，该条目跳过（其余 transport 照常投影）',
+          'codex config.toml mcp_servers does not support sse transport; entry skipped (other transports are still projected)',
+        ),
       });
       continue;
     }
@@ -154,7 +158,10 @@ export function registryCodexArgs(entries: McpServerEntry[]): {
   const total = args.reduce((sum, a) => sum + a.length, 0);
   if (total > CODEX_ARGS_BUDGET) {
     throw new McpProjectionError(
-      `codex MCP 覆盖参数超长：${projected} 个条目投影后共 ${total} 字符，超过预算 ${CODEX_ARGS_BUDGET}`,
+      L(
+        `codex MCP 覆盖参数超长：${projected} 个条目投影后共 ${total} 字符，超过预算 ${CODEX_ARGS_BUDGET}`,
+        `codex MCP override args too long: ${projected} entries projected to ${total} chars, exceeding budget ${CODEX_ARGS_BUDGET}`,
+      ),
     );
   }
   return { args, skipped };

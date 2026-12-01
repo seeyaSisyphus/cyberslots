@@ -8,7 +8,7 @@
 
 import { memo, type ReactNode } from 'react';
 
-import { builtinAgentSwitchKey, engineBuiltinAgents } from '@shared/subagentPresets';
+import { builtinAgentSwitchKey, engineBuiltinAgents, localizedEngineBuiltinAgentDescription } from '@shared/subagentPresets';
 import type { EngineId, SubagentRole } from '@shared/types';
 
 export interface EngineBuiltinAgentsLabels {
@@ -32,6 +32,7 @@ export interface EngineBuiltinAgentsBlockProps {
   readonly onToggleSwitch: (key: string, on: boolean) => void;
   readonly onToggleTakeover: (key: string, on: boolean) => void;
   readonly labels: EngineBuiltinAgentsLabels;
+  readonly lang?: 'zh' | 'en';
   readonly compact?: boolean;
   readonly evidence?: { readonly text: string; readonly ack: boolean } | null;
   readonly renderDescription?: (description: string) => ReactNode;
@@ -47,6 +48,7 @@ export const EngineBuiltinAgentsBlock = memo(function EngineBuiltinAgentsBlock({
   onToggleSwitch,
   onToggleTakeover,
   labels,
+  lang = 'zh',
   compact = false,
   evidence = null,
   renderDescription,
@@ -143,11 +145,12 @@ export const EngineBuiltinAgentsBlock = memo(function EngineBuiltinAgentsBlock({
             )
           ) : null;
 
+          const description = localizedEngineBuiltinAgentDescription(engine, a.id, a.description, lang);
           const descNode = renderDescription ? (
-            renderDescription(a.description)
+            renderDescription(description)
           ) : (
             <div className="truncate text-[10.5px] leading-4 text-ink-faint">
-              {a.description}
+              {description}
             </div>
           );
 

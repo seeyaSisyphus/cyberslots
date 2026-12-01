@@ -3,6 +3,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import type { Page, Route } from "playwright-core";
 
 import { log } from "../log/logger";
+import { L } from "../i18n";
 import { sleep, withTimeout } from "../util/async";
 import { hostOf } from "./snapshotWire";
 import { textResult, type PageToolResult } from "./toolResult";
@@ -33,7 +34,7 @@ function errorText(error: unknown): string {
 export function mockToolErrorText(result: PageToolResult): string | undefined {
   if (!result.isError) return undefined;
   const first = result.content[0];
-  return first?.type === "text" ? first.text : "执行失败";
+  return first?.type === "text" ? first.text : L("执行失败", "Execution failed");
 }
 
 /** 可早退的 mock 工具（不建页、不 ensure、不弹审批）：`list_mocks` / 空清除 / 未命中规则。 */
@@ -46,13 +47,21 @@ export function earlyMockToolResult(
   const known = ref?.mockRoutes ?? [];
   if (tool === "clear_mocks") {
     if (args.ruleId && !known.some((entry) => entry.id === args.ruleId)) {
-      return textResult(`未找到 Mock 规则：${String(args.ruleId)}`, true);
+      return textResult(
+        L(`未找到 Mock 规则：${String(args.ruleId)}`, `Mock rule not found: ${String(args.ruleId)}`),
+        true,
+      );
     }
-    if (!args.ruleId && known.length === 0) return textResult("已清除 0 个 Mock 规则");
+    if (!args.ruleId && known.length === 0) {
+      return textResult(L("已清除 0 个 Mock 规则", "Cleared 0 mock rules"));
+    }
     return undefined;
   }
   if (tool === "set_mock_enabled" && !known.some((entry) => entry.id === args.ruleId)) {
-    return textResult(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, true);
+    return textResult(
+      L(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, `Mock rule not found: ${String(args.ruleId ?? "")}`),
+      true,
+    );
   }
   return undefined;
 }
@@ -564,22 +573,37 @@ export function createMockBodyPathReader(
   return (rawPath: string) => {
     const verdict = admitPath(rawPath);
     if (!verdict.ok) {
-      return { ok: false, error: `读取 Mock 本地文件被拒绝（${verdict.reason}）：仅允许会话工作区、下载或浏览器载荷目录内的普通文件` };
+      return {
+        ok: false,
+        error: L(
+          `读取 Mock 本地文件被拒绝（${verdict.reason}）：仅允许会话工作区、下载或浏览器载荷目录内的普通文件`,
+          `Mock local file read denied (${verdict.reason}): only regular files inside the session workspace, downloads, or browser payloads dir are allowed`,
+        ),
+      };
     }
     try {
       const st = lstatSync(verdict.realPath);
       if (st.isSymbolicLink() || !st.isFile()) {
-        return { ok: false, error: "读取 Mock 本地文件失败：目标不是普通文件" };
+        return {
+          ok: false,
+          error: L("读取 Mock 本地文件失败：目标不是普通文件", "Failed to read mock local file: target is not a regular file"),
+        };
       }
       if (st.size > MOCK_ROUTE_LIMITS.bodyMaxBytes) {
         return {
           ok: false,
-          error: `读取 Mock 本地文件失败：文件大小（${st.size} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
+          error: L(
+            `读取 Mock 本地文件失败：文件大小（${st.size} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
+            `Failed to read mock local file: size (${st.size} bytes) exceeds limit ${MOCK_ROUTE_LIMITS.bodyMaxBytes} bytes`,
+          ),
         };
       }
       return { ok: true, buffer: readFileSync(verdict.realPath) };
     } catch (err) {
-      return { ok: false, error: `读取 Mock 本地文件失败：${errorText(err)}` };
+      return {
+        ok: false,
+        error: L(`读取 Mock 本地文件失败：${errorText(err)}`, `Failed to read mock local file: ${errorText(err)}`),
+      };
     }
   };
 }
@@ -593,14 +617,19 @@ export async function runMockTool(
   isCurrent: () => boolean,
   readBodyPath?: MockBodyPathReader,
 ): Promise<PageToolResult> {
-  if (!isMockToolName(tool)) return textResult(`未实现的工具：${tool}`, true);
+  if (!isMockToolName(tool)) return textResult(L(`未实现的工具：${tool}`, `Unimplemented tool: ${tool}`), true);
   if (tool === "mock_route" && args.batch !== undefined) {
     return runMockBatchTool(sessionId, ref, page, args, isCurrent, readBodyPath);
   }
   if (tool === "list_mocks") return listMockRoutes(ref);
   if (tool === "set_mock_enabled") {
     const entry = ref.mockRoutes?.find((item) => item.id === args.ruleId && (item.scope === "session" || !item.page.isClosed()));
-    if (!entry) return textResult(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, true);
+    if (!entry) {
+      return textResult(
+        L(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, `Mock rule not found: ${String(args.ruleId ?? "")}`),
+        true,
+      );
+    }
     if (typeof args.enabled === "boolean") entry.enabled = args.enabled;
     const releasedPending = args.releasePending === true ? releasePendingHolds(entry, args.enabled !== false) : 0;
     if (!entry.enabled) {
@@ -625,32 +654,58 @@ export async function runMockTool(
       ...(typeof args.ruleId === "string" ? { ruleId: args.ruleId } : {}),
     });
     log.info("browser", "mock routes cleared", { sessionId, ...result });
-    if (result.cleared === 0) return textResult(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, true);
-    const skipped = result.skippedClosed > 0 ? `，${result.skippedClosed} 个页面已关闭` : "";
-    const released = (result.releasedPendingToNetwork ?? 0) > 0 ? `，${result.releasedPendingToNetwork} 个挂起请求已放回真实网络` : "";
-    if (result.failed > 0) {
+    if (result.cleared === 0) {
       return textResult(
-        `已清除 ${result.cleared} 个 Mock 规则，${result.failed} 个页面路由反注册失败（规则已失效，可重试）${skipped}${released}`,
+        L(`未找到 Mock 规则：${String(args.ruleId ?? "")}`, `Mock rule not found: ${String(args.ruleId ?? "")}`),
         true,
       );
     }
-    return textResult(`已清除 ${result.cleared} 个 Mock 规则${skipped}${released}`);
+    const skipped = result.skippedClosed > 0
+      ? L(`，${result.skippedClosed} 个页面已关闭`, `, ${result.skippedClosed} page(s) closed`)
+      : "";
+    const released = (result.releasedPendingToNetwork ?? 0) > 0
+      ? L(
+          `，${result.releasedPendingToNetwork} 个挂起请求已放回真实网络`,
+          `, ${result.releasedPendingToNetwork} pending request(s) released to real network`,
+        )
+      : "";
+    if (result.failed > 0) {
+      return textResult(
+        L(
+          `已清除 ${result.cleared} 个 Mock 规则，${result.failed} 个页面路由反注册失败（规则已失效，可重试）${skipped}${released}`,
+          `Cleared ${result.cleared} mock rule(s); ${result.failed} page route unregistrations failed (rules disabled, retryable)${skipped}${released}`,
+        ),
+        true,
+      );
+    }
+    return textResult(
+      L(
+        `已清除 ${result.cleared} 个 Mock 规则${skipped}${released}`,
+        `Cleared ${result.cleared} mock rule(s)${skipped}${released}`,
+      ),
+    );
   }
 
   const parsed = parseMockRouteArgs(args);
   if (!parsed.ok) return textResult(parsed.error, true);
-  if (!page) return textResult("mock_route 需要活动页面", true);
+  if (!page) return textResult(L("mock_route 需要活动页面", "mock_route requires an active page"), true);
   const { urlPattern, matcher, config, scope, waitForHit, timeoutMs } = parsed.value;
   for (const step of config.steps) {
     if (!step.bodyPath) continue;
     if (!readBodyPath) {
-      return textResult("当前宿主未配置本地 Mock 文件读取准入，无法使用 bodyPath", true);
+      return textResult(
+        L("当前宿主未配置本地 Mock 文件读取准入，无法使用 bodyPath", "Local mock file admission is not configured on this host; bodyPath is unavailable"),
+        true,
+      );
     }
     const loaded = readBodyPath(step.bodyPath);
     if (!loaded.ok) return textResult(loaded.error, true);
     if (loaded.buffer.byteLength > MOCK_ROUTE_LIMITS.bodyMaxBytes) {
       return textResult(
-        `bodyPath 文件大小（${loaded.buffer.byteLength} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
+        L(
+          `bodyPath 文件大小（${loaded.buffer.byteLength} 字节）超过上限 ${MOCK_ROUTE_LIMITS.bodyMaxBytes} 字节`,
+          `bodyPath file size (${loaded.buffer.byteLength} bytes) exceeds limit ${MOCK_ROUTE_LIMITS.bodyMaxBytes} bytes`,
+        ),
         true,
       );
     }
@@ -664,13 +719,22 @@ export async function runMockTool(
   const previous = previousIndex >= 0 ? bucket[previousIndex] : undefined;
   if (!previous && bucket.length >= MOCK_ROUTE_LIMITS.maxPerSession) {
     if (bucket.length === 0) ref.mockRoutes = undefined;
-    return textResult(`每个会话最多注册 ${MOCK_ROUTE_LIMITS.maxPerSession} 个 Mock 路由`, true);
+    return textResult(
+      L(
+        `每个会话最多注册 ${MOCK_ROUTE_LIMITS.maxPerSession} 个 Mock 路由`,
+        `At most ${MOCK_ROUTE_LIMITS.maxPerSession} mock routes per session`,
+      ),
+      true,
+    );
   }
   const bodyBytes = mockConfigBodyBytes(config);
   const retainedBodyBytes = mockEntriesBodyBytes(bucket.filter((entry) => entry !== previous));
   if (retainedBodyBytes + bodyBytes > MOCK_ROUTE_LIMITS.sessionBodyMaxBytes) {
     return textResult(
-      `Mock 正文总量超过 ${MOCK_ROUTE_LIMITS.sessionBodyMaxBytes} 字节：当前 ${retainedBodyBytes}，新增 ${bodyBytes}；请先 clear_mocks 或减小响应体`,
+      L(
+        `Mock 正文总量超过 ${MOCK_ROUTE_LIMITS.sessionBodyMaxBytes} 字节：当前 ${retainedBodyBytes}，新增 ${bodyBytes}；请先 clear_mocks 或减小响应体`,
+        `Total mock body bytes exceed ${MOCK_ROUTE_LIMITS.sessionBodyMaxBytes}: current ${retainedBodyBytes}, added ${bodyBytes}; run clear_mocks or reduce response size`,
+      ),
       true,
     );
   }
@@ -684,12 +748,21 @@ export async function runMockTool(
   const runtime = await installRuntime(ref, page);
   if (!runtime) {
     if (bucket.length === 0 && ref.mockRoutes === bucket) ref.mockRoutes = undefined;
-    return textResult("注册 Mock 路由失败：页面已关闭或路由注册被拒绝；原规则未改动", true);
+    return textResult(
+      L(
+        "注册 Mock 路由失败：页面已关闭或路由注册被拒绝；原规则未改动",
+        "Failed to register mock route: page closed or registration rejected; existing rules unchanged",
+      ),
+      true,
+    );
   }
   if (ref.page !== page || page.isClosed() || !isCurrent()) {
     await dropRuntimeIfUnused(ref, page);
     if (bucket.length === 0 && ref.mockRoutes === bucket) ref.mockRoutes = undefined;
-    return textResult("会话或页面已变化，新 Mock 路由未保留", true);
+    return textResult(
+      L("会话或页面已变化，新 Mock 路由未保留", "Session or page changed; new mock route not kept"),
+      true,
+    );
   }
 
   // installRuntime 最多等 5s：期间 resetMockState/clearMockRoutes 可能已把桶清空或替换。
@@ -766,11 +839,16 @@ export async function runMockTool(
       ...(cancelledReason ? { cancelledReason } : {}),
       ...(scope === "page"
         ? {
-            scopeNote:
+            scopeNote: L(
               "默认 scope='page' 仅对当前标签页生效（新建或切换标签页后自动失效）；跨标签页拦截请传 scope:'session'",
+              "Default scope='page' applies only to the current tab (resets on new/switched tab); pass scope:'session' for cross-tab mocking",
+            ),
           }
         : {}),
-      message: `已注册 Mock 规则 ${entry.id}：${formatMockPattern(urlPattern)}（steps: ${config.steps.length}，scope: ${scope}）`,
+      message: L(
+        `已注册 Mock 规则 ${entry.id}：${formatMockPattern(urlPattern)}（steps: ${config.steps.length}，scope: ${scope}）`,
+        `Registered mock rule ${entry.id}: ${formatMockPattern(urlPattern)} (steps: ${config.steps.length}, scope: ${scope})`,
+      ),
     }),
   );
 }
@@ -786,19 +864,19 @@ async function runMockBatchTool(
 ): Promise<PageToolResult> {
   const invalid = validateMockRouteArgs(args);
   if (invalid) return textResult(invalid, true);
-  if (!page) return textResult("mock_route 需要活动页面", true);
+  if (!page) return textResult(L("mock_route 需要活动页面", "mock_route requires an active page"), true);
   const batch = args.batch as Record<string, unknown>[];
   const results: Array<Record<string, unknown>> = [];
   let completed = 0;
   let failure: string | undefined;
   for (let index = 0; index < batch.length; index++) {
     if (!isCurrent()) {
-      failure = "会话或页面已变化，剩余 Mock 规则未注册";
+      failure = L("会话或页面已变化，剩余 Mock 规则未注册", "Session or page changed; remaining mock rules were not registered");
       break;
     }
     const result = await runMockTool(sessionId, ref, page, "mock_route", batch[index]!, isCurrent, readBodyPath);
     const first = result.content.find((item) => item.type === "text");
-    const text = first?.type === "text" ? first.text : "执行失败";
+    const text = first?.type === "text" ? first.text : L("执行失败", "Execution failed");
     let payload: Record<string, unknown>;
     try {
       const parsed = JSON.parse(text) as unknown;
@@ -810,7 +888,7 @@ async function runMockBatchTool(
     }
     results.push({ index, ok: !result.isError, ...payload });
     if (result.isError) {
-      failure = `batch[${index}] 注册失败：${text}`;
+      failure = L(`batch[${index}] 注册失败：${text}`, `batch[${index}] registration failed: ${text}`);
       break;
     }
     completed++;
@@ -838,6 +916,6 @@ async function runMockBatchTool(
     unattempted: 0,
     ruleIds: registeredRuleIds,
     results,
-    message: `已批量注册 ${completed} 个 Mock 规则`,
+    message: L(`已批量注册 ${completed} 个 Mock 规则`, `Batch registered ${completed} mock rule(s)`),
   }, null, 2));
 }

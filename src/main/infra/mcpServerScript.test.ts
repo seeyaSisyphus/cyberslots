@@ -22,6 +22,7 @@ import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { BUILTIN_MCP_SERVER_NAMES } from '@shared/extensionRegistry';
+import { setMainLang } from '../i18n';
 import {
   BROWSER_MCP,
   COMPUTER_MCP,
@@ -433,5 +434,20 @@ describe('MCP server 脚本（stdio → HTTP 转发）', () => {
         await new Promise((r) => largeStub.close(() => r(undefined)));
       }
     }, 60_000);
+  });
+});
+
+
+describe('mcpServerScript (English localization)', () => {
+  it('embeds English status and not-ready text when mainLang is en', () => {
+    setMainLang('en');
+    try {
+      const browserScript = buildMcpServerScript(MCP_SERVER_CONFIGS.browser);
+      expect(browserScript).toContain('"CyberSlots browser use status"');
+      expect(browserScript).toContain('"CyberSlots managed browser is not ready (endpoint.json missing); please retry shortly"');
+      expect(browserScript).toContain('"cyberslots-browser MCP server online; see tools/list for available tools."');
+    } finally {
+      setMainLang('zh');
+    }
   });
 });

@@ -187,7 +187,8 @@ export default function PlanDocPanel({
     if (all.length === 0) return;
     reviewingRef.current = true;
     setReviewing(true);
-    const list = buildAnnotationList(all);
+    const lang = useChatStore.getState().settings?.language === 'en' ? 'en' : 'zh';
+    const list = buildAnnotationList(all, lang);
     const prompt = t('planReviewPrompt', { annotations: list });
     const store = useChatStore.getState();
     const engine = store.sessions.find((m) => m.id === sessionId)?.engine;

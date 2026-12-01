@@ -6,6 +6,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { setMainLang } from '../../i18n';
 import { generateKeyPairSync } from 'node:crypto';
 
 vi.mock('electron', () => ({ net: {} }));
@@ -217,5 +218,39 @@ describe('getVertexAccessToken', () => {
     );
 
     await expect(getVertexAccessToken(creds)).rejects.toThrow('缺少 access_token');
+  });
+});
+
+
+describe('VertexAuth & parseVertexServiceAccountJson (English localization)', () => {
+  it('returns English validation errors when lang is en and English OAuth2 error when mainLang is en', async () => {
+    expect(() => parseVertexServiceAccountJson('{not json', 'en')).toThrow('Invalid JSON format');
+    expect(() => parseVertexServiceAccountJson(JSON.stringify({ private_key: TEST_KEY, client_email: 'a@b.c' }), 'en')).toThrow(
+      'Service Account JSON is missing project_id',
+    );
+    expect(() => parseVertexServiceAccountJson(JSON.stringify({ project_id: 'p', private_key: TEST_KEY }), 'en')).toThrow(
+      'Service Account JSON is missing client_email',
+    );
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({ ok: true, json: async () => ({ expires_in: 3600 }) })),
+    );
+    clearVertexTokenCache();
+    setMainLang('en');
+    try {
+      await expect(
+        getVertexAccessToken({
+          projectId: 'test-project-en',
+          location: 'global',
+          clientEmail: 'svc@proj.iam.gserviceaccount.com',
+          privateKey: TEST_KEY,
+        }),
+      ).rejects.toThrow('Google OAuth2 response is missing access_token');
+    } finally {
+      setMainLang('zh');
+      vi.unstubAllGlobals();
+      clearVertexTokenCache();
+    }
   });
 });

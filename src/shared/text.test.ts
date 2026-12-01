@@ -22,6 +22,10 @@ describe('truncate：代理对边界回退', () => {
     expect(truncate(EMOJI, 4)).toBe('ab😀…[已截断 2 字符]');
   });
 
+  it('lang="en" → English truncation marker', () => {
+    expect(truncate(EMOJI, 3, 'en')).toBe('ab…[truncated 4 chars]');
+  });
+
   it('未超限原样返回', () => {
     expect(truncate(EMOJI, 6)).toBe(EMOJI);
   });

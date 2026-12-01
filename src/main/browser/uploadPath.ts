@@ -22,6 +22,7 @@ import { isAbsolute } from "node:path";
 
 import type { FsGuardRule } from "@shared/types";
 
+import { L } from "../i18n";
 import { isPathWithin } from "../util/pathFlavor";
 import { assertFsEditAllowed, realpathResolved } from "../fs/guard";
 
@@ -144,16 +145,34 @@ export function admitUploadPath(
 export function uploadDeniedText(reason: UploadDenyReason): string {
   switch (reason) {
     case "no-root":
-      return "上传被拒绝：当前会话没有可用的授权目录（会话工作区或应用下载目录）。";
+      return L(
+        "上传被拒绝：当前会话没有可用的授权目录（会话工作区或应用下载目录）。",
+        "Upload rejected: no authorized directory is available for this session (workspace or downloads directory).",
+      );
     case "not-absolute":
-      return "上传被拒绝：path 必须是绝对路径。";
+      return L(
+        "上传被拒绝：path 必须是绝对路径。",
+        "Upload rejected: path must be an absolute path.",
+      );
     case "outside":
-      return "上传被拒绝：该路径不在允许范围内（只允许会话工作区或应用下载目录内的文件）。";
+      return L(
+        "上传被拒绝：该路径不在允许范围内（只允许会话工作区或应用下载目录内的文件）。",
+        "Upload rejected: path is outside allowed directories (only files inside the session workspace or downloads directory are allowed).",
+      );
     case "not-file":
-      return "上传被拒绝：只允许普通文件（不接受目录或符号链接）。";
+      return L(
+        "上传被拒绝：只允许普通文件（不接受目录或符号链接）。",
+        "Upload rejected: only regular files are allowed (directories and symbolic links are rejected).",
+      );
     case "stat-failed":
-      return "上传被拒绝：无法读取该文件（不存在或不可访问）。";
+      return L(
+        "上传被拒绝：无法读取该文件（不存在或不可访问）。",
+        "Upload rejected: unable to read the file (does not exist or is inaccessible).",
+      );
     case "guard-denied":
-      return "上传被拒绝：该路径被用户的受保护目录规则禁止访问。";
+      return L(
+        "上传被拒绝：该路径被用户的受保护目录规则禁止访问。",
+        "Upload rejected: path is blocked by user protected-directory rules.",
+      );
   }
 }

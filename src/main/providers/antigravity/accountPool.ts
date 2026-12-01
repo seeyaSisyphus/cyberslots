@@ -18,6 +18,7 @@ import {
   type AntigravityQuotaModelChannel,
 } from '@shared/antigravity';
 
+import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { detectTransientAuthNetworkError, type EmailLogCacheEntry } from './accountCliLog';
@@ -108,6 +109,12 @@ import {
   type DisagreedCooldownPin,
   type PoolState,
 } from './accountPoolStore';
+import {
+  poolClosedError,
+  poolClosedText,
+  sharedCredentialSlotText,
+  supersededView,
+} from './accountPoolSnapshot';
 
 export { ANTIGRAVITY_QUOTA_CACHE_TTL_MS, ANTIGRAVITY_QUOTA_STALE_MAX_MS };
 
@@ -485,7 +492,10 @@ export class AntigravityAccountPool {
       slot,
       isolated: slot !== 1,
       status: 'auth-required',
-      error: 'agy 需要重新登录（后台额度查询已暂停；完成登录或点刷新可立即重试）',
+      error: L(
+        'agy 需要重新登录（后台额度查询已暂停；完成登录或点刷新可立即重试）',
+        'agy needs to sign in again (background quota polling paused; sign in or click Refresh to retry)',
+      ),
       ...(prevQuota && quotaIsCurrent(prevQuota, this.now()) ? { quota: prevQuota } : {}),
     });
     this.emitPoolUpdated();
@@ -908,8 +918,10 @@ export class AntigravityAccountPool {
   }
 
   addSlot(): AntigravityAccountPoolSnapshot {
-    if (this.disposed) throw new Error('账号池已关闭');
-    if (!this.credentialIsolated(2)) throw new Error('当前 agy 使用系统共享凭据，不支持新增独立账号槽位');
+    if (this.disposed) throw poolClosedError();
+    if (!this.credentialIsolated(2)) {
+      throw new Error(sharedCredentialSlotText('add'));
+    }
     const max = Math.max(0, ...this.managedSlots);
     let next = max + 1;
     if (next > ANTIGRAVITY_MAX_SLOT_ID) {
@@ -921,7 +933,7 @@ export class AntigravityAccountPool {
           break;
         }
       }
-      if (gap === undefined) throw new Error('账号槽位数量已达上限');
+      if (gap === undefined) throw new Error(L('账号槽位数量已达上限', 'Maximum number of account slots reached'));
       next = gap;
     }
     this.setManagedSlots([...this.managedSlots, next]);
@@ -933,9 +945,11 @@ export class AntigravityAccountPool {
   }
 
   async removeSlot(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot> {
-    if (this.disposed) throw new Error('账号池已关闭');
-    if (slot === 1) throw new Error('默认账号槽 1 不支持移除');
-    if (!this.credentialIsolated(slot)) throw new Error('当前 agy 使用系统共享凭据，不支持移除备用槽');
+    if (this.disposed) throw poolClosedError();
+    if (slot === 1) throw new Error(L('默认账号槽 1 不支持移除', 'Default account slot 1 cannot be removed'));
+    if (!this.credentialIsolated(slot)) {
+      throw new Error(sharedCredentialSlotText('remove'));
+    }
     if (!this.managedSlots.includes(slot)) return this.snapshot();
     return this.withRetiringSlot(slot, async () => {
       await this.cancelLogin(slot);
@@ -975,10 +989,19 @@ export class AntigravityAccountPool {
 
   setActiveSlot(slot: AntigravityAccountSlotId): AntigravityAccountPoolSnapshot {
     if (!this.credentialIsolated(slot)) {
-      throw new Error('当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止选择');
+      throw new Error(sharedCredentialSlotText('select'));
     }
-    if (!this.hasStoredCredentials(slot)) throw new Error('该账号槽尚未登录，请先完成登录再选择');
-    if (this.restricted(slot)) throw new Error('该账号已受限（403 / ToS），请确认账号恢复并重新登录后再选择');
+    if (!this.hasStoredCredentials(slot)) {
+      throw new Error(L('该账号槽尚未登录，请先完成登录再选择', 'This account slot is not signed in yet; sign in first'));
+    }
+    if (this.restricted(slot)) {
+      throw new Error(
+        L(
+          '该账号已受限（403 / ToS），请确认账号恢复并重新登录后再选择',
+          'This account is restricted (403 / ToS); verify account status and sign in again before selecting',
+        ),
+      );
+    }
     this.ensureSlot(slot);
     this.state.activeSlot = slot;
     this.markSlotDirty(slot);
@@ -1040,14 +1063,14 @@ export class AntigravityAccountPool {
   }
 
   async queryAccount(slot: AntigravityAccountSlotId, force = false): Promise<AntigravityAccountView> {
-    if (this.disposed) return { slot, isolated: slot !== 1, status: 'error', error: '账号池已关闭' };
+    if (this.disposed) return { slot, isolated: slot !== 1, status: 'error', error: poolClosedText() };
     if (this.loggedOut.has(slot)) return { slot, isolated: true, status: 'auth-required' };
     if (!this.credentialIsolated(slot)) {
       const view: AntigravityAccountView = {
         slot,
         isolated: true,
         status: 'unverified',
-        error: '当前 agy 使用系统共享凭据，此槽不是已验证的独立账号',
+        error: sharedCredentialSlotText('query'),
       };
       this.views.set(slot, view);
       return view;
@@ -1081,7 +1104,10 @@ export class AntigravityAccountPool {
           slot,
           isolated: slot !== 1,
           status: 'auth-required',
-          error: 'agy 需要重新登录（后台额度查询已暂停；完成登录或点刷新可立即重试）',
+          error: L(
+            'agy 需要重新登录（后台额度查询已暂停；完成登录或点刷新可立即重试）',
+            'agy needs to sign in again (background quota polling paused; sign in or click Refresh to retry)',
+          ),
           ...(cachedQuota && quotaIsCurrent(cachedQuota, this.now()) ? { quota: cachedQuota } : {}),
         };
         this.views.set(slot, blocked);
@@ -1109,10 +1135,10 @@ export class AntigravityAccountPool {
     entry.promise = (async (): Promise<AntigravityAccountView> => {
       if (fresh && pending) await this.cancelSlotUsage(slot);
       if (this.disposed || generation !== this.generation) {
-        return { slot, isolated: slot !== 1, status: 'error', error: '账号池已关闭' };
+        return { slot, isolated: slot !== 1, status: 'error', error: poolClosedText() };
       }
       if ((this.queryVersions.get(slot) ?? 0) !== version) {
-        return { slot, isolated: slot !== 1, status: 'error', error: '额度查询已被更新请求取代' };
+        return supersededView(slot);
       }
       return await this.fetchAccount(slot, version);
     })().finally(() => {
@@ -1137,7 +1163,9 @@ export class AntigravityAccountPool {
       const fetched = this.options.queryUsage
         ? { quota: await this.options.queryUsage(this.account(slot), this.options.cliPath) }
         : await this.fetchUsage(slot);
-      if (!current()) return { slot, isolated: slot !== 1, status: 'error', error: '额度查询已被更新请求取代' };
+      if (!current()) {
+        return supersededView(slot);
+      }
       const { quota, groupMeta } = fetched;
       if (groupMeta) {
         const prevSig = this.usageMeta.get(slot)?.signature;
@@ -1193,7 +1221,9 @@ export class AntigravityAccountPool {
       if (!this.probeActiveSlots.has(slot)) this.emitPoolUpdated();
       return view;
     } catch (error) {
-      if (!current()) return { slot, isolated: slot !== 1, status: 'error', error: '额度查询已被更新请求取代' };
+      if (!current()) {
+        return supersededView(slot);
+      }
       const kind = error instanceof AntigravityUsageError
         ? error.kind
         : classifyAntigravityAccountError(diagnostic(error));
@@ -1245,7 +1275,7 @@ export class AntigravityAccountPool {
   private async fetchUsage(
     slot: AntigravityAccountSlotId,
   ): Promise<{ quota: AntigravityAccountQuotaView; groupMeta?: AntigravityUsageGroupMeta }> {
-    if (this.disposed) throw new Error('账号池已关闭');
+    if (this.disposed) throw poolClosedError();
     mkdirSync(this.options.rootDir, { recursive: true, mode: 0o700 });
     const account = this.account(slot);
     const probeStartedAtMs = Date.now();
@@ -1259,7 +1289,7 @@ export class AntigravityAccountPool {
     this.usageChildren.set(slot, controller);
     const result = await withDeadline(controller.result, 20_000, () => {
       void controller.cancel();
-      return new Error('agy /usage 查询超时');
+      return new Error(L('agy /usage 查询超时', 'agy /usage query timed out'));
     });
     try {
       const quota = parseAntigravityUsage(result, this.now());
@@ -1274,7 +1304,13 @@ export class AntigravityAccountPool {
             slot,
             detail: networkDetail,
           });
-          throw new AntigravityUsageError('unavailable', `刷新登录态网络超时（凭据可能仍有效），请稍后刷新重试：${networkDetail}`);
+          throw new AntigravityUsageError(
+            'unavailable',
+            L(
+              `刷新登录态网络超时（凭据可能仍有效），请稍后刷新重试：${networkDetail}`,
+              `Network timeout refreshing sign-in state (credentials may still be valid); retry shortly: ${networkDetail}`,
+            ),
+          );
         }
       }
       throw error;
@@ -1501,7 +1537,7 @@ export class AntigravityAccountPool {
         this.allPendingSlots = [];
         this.allForcedSlots.clear();
         for (const child of this.usageChildren.values()) void child.cancel();
-        return new Error('账号额度查询整体超时');
+        return new Error(L('账号额度查询整体超时', 'Account quota query timed out'));
       });
     } catch (error) {
       log.warn('engine.antigravity', 'account quota query deadline', { error: diagnostic(error) });
@@ -1606,9 +1642,9 @@ export class AntigravityAccountPool {
   }
 
   async login(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot> {
-    if (this.disposed) throw new Error('账号池已关闭');
+    if (this.disposed) throw poolClosedError();
     if (!this.credentialIsolated(slot)) {
-      throw new Error('当前 agy 使用系统共享凭据，备用槽登录会覆盖默认账号，已阻止以避免串号');
+      throw new Error(sharedCredentialSlotText('login'));
     }
     const pending = this.loginInFlight.get(slot);
     if (pending) return pending;
@@ -1634,8 +1670,8 @@ export class AntigravityAccountPool {
     this.bumpCredVersion(slot);
     await this.cancelSlotUsage(slot);
     this.channelHealth.clearSlot(slot);
-    if (this.disposed) throw new Error('账号池已关闭');
-    if (generation !== this.generation) throw new Error('账号池已重置，请重新发起登录');
+    if (this.disposed) throw poolClosedError();
+    if (generation !== this.generation) throw new Error(L('账号池已重置，请重新发起登录', 'Account pool was reset; please start login again'));
     this.ensureSlot(slot);
     const account = this.account(slot);
     // 换号登录时旧账号的额度缓存必须作废，避免新号首屏闪出上一号的数据；
@@ -1719,7 +1755,7 @@ export class AntigravityAccountPool {
 
   async submitLogin(slot: AntigravityAccountSlotId, input: string): Promise<AntigravityAccountPoolSnapshot> {
     const process = this.logins.get(slot);
-    if (!process) throw new Error('请先从账号槽位发起登录');
+    if (!process) throw new Error(L('请先从账号槽位发起登录', 'Please initiate login from an account slot first'));
     await process.submit(input);
     return this.snapshot();
   }
@@ -1737,8 +1773,8 @@ export class AntigravityAccountPool {
   }
 
   async logout(slot: AntigravityAccountSlotId): Promise<AntigravityAccountPoolSnapshot> {
-    if (slot === 1) throw new Error('默认配置由 agy 自行管理，不提供应用内退出');
-    if (!this.credentialIsolated(slot)) throw new Error('当前平台未验证独立凭据，不能执行退出');
+    if (slot === 1) throw new Error(L('默认配置由 agy 自行管理，不提供应用内退出', 'Default profile is managed by agy directly; in-app logout is not supported'));
+    if (!this.credentialIsolated(slot)) throw new Error(L('当前平台未验证独立凭据，不能执行退出', 'Isolated credentials are not verified on this platform; logout is disabled'));
     return this.withRetiringSlot(slot, async () => {
       await this.cancelLogin(slot);
       this.bumpCredVersion(slot);
@@ -1878,7 +1914,7 @@ export function resolveAntigravitySessionAccount(options: {
   const pool = antigravityAccountPool({ rootDir: options.rootDir, cliPath: options.cliPath });
   const requested = options.slot;
   if (requested !== undefined && requested > 1 && !pool.credentialIsolated(requested)) {
-    throw new Error('当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止启动以避免串号');
+    throw new Error(sharedCredentialSlotText('start'));
   }
   let chosen: AntigravityAccountSlotId | undefined;
   if (requested !== undefined) {
@@ -1887,7 +1923,7 @@ export function resolveAntigravitySessionAccount(options: {
     } else {
       chosen = pool.pickUsableSlot({ excludeSlot: requested, modelId: options.modelId });
       if (chosen === undefined) {
-        throw new Error(`Antigravity 账号槽 ${requested} 不可用或已被移除，且没有其他可用账号`);
+        throw new Error(L(`Antigravity 账号槽 ${requested} 不可用或已被移除，且没有其他可用账号`, `Antigravity account slot ${requested} is unavailable or was removed, and no other usable accounts are available`));
       }
     }
   } else {
@@ -1896,7 +1932,7 @@ export function resolveAntigravitySessionAccount(options: {
   }
   const account = pool.account(chosen);
   if (!account.credentialIsolated) {
-    throw new Error('当前 agy 使用系统共享凭据，备用槽不是已验证的独立账号，已阻止启动以避免串号');
+    throw new Error(sharedCredentialSlotText('start'));
   }
   return { account, quota: DEFAULT_ANTIGRAVITY_QUOTA_CLASSIFIER };
 }

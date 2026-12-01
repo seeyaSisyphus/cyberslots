@@ -3,7 +3,7 @@ import { memo } from 'react';
 import { EngineBuiltinAgentsBlock as SharedEngineBuiltinAgentsBlock } from '@shared-ui/components/EngineBuiltinAgentsBlock';
 import type { EngineId } from '@shared/types';
 
-import { useT } from '../i18n';
+import { useLang, useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { Tip } from './Tip';
 
@@ -13,6 +13,7 @@ export const EngineBuiltinAgentsBlock = memo(function EngineBuiltinAgentsBlock({
   engine: EngineId;
 }): JSX.Element {
   const t = useT();
+  const lang = useLang();
   const settings = useChatStore((s) => s.settings);
   const saveSettings = useChatStore((s) => s.saveSettings);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels) ?? {};
@@ -23,6 +24,7 @@ export const EngineBuiltinAgentsBlock = memo(function EngineBuiltinAgentsBlock({
   return (
     <SharedEngineBuiltinAgentsBlock
       engine={engine}
+      lang={lang}
       switches={switches}
       takeovers={takeovers}
       storedRoles={storedRoles}

@@ -18,19 +18,37 @@ import { L } from '../../i18n';
 import { log } from '../../log/logger';
 
 export function authorizationCodeFromInput(input: unknown): string {
-  if (typeof input !== 'string') throw new Error('请输入完整的 localhost 跳转地址或授权码');
+  if (typeof input !== 'string') {
+    throw new Error(
+      L('请输入完整的 localhost 跳转地址或授权码', 'Please enter the full localhost redirect URL or authorization code'),
+    );
+  }
   const text = input.trim();
-  if (!text || text.length > 8192 || /[\r\n\0]/.test(text)) throw new Error('请输入完整的 localhost 跳转地址或授权码');
+  if (!text || text.length > 8192 || /[\r\n\0]/.test(text)) {
+    throw new Error(
+      L('请输入完整的 localhost 跳转地址或授权码', 'Please enter the full localhost redirect URL or authorization code'),
+    );
+  }
   if (!/^https?:\/\//i.test(text)) return text;
   let url: URL;
   try {
     url = new URL(text);
   } catch {
-    throw new Error('回调地址格式不正确，请完整复制浏览器地址栏内容');
+    throw new Error(
+      L('回调地址格式不正确，请完整复制浏览器地址栏内容', 'Invalid callback URL format; copy the full address bar URL'),
+    );
   }
-  if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw new Error('只接受 localhost 回调地址，不要粘贴其他网页地址');
+  if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
+    throw new Error(
+      L('只接受 localhost 回调地址，不要粘贴其他网页地址', 'Only localhost callback URLs are accepted; do not paste other URLs'),
+    );
+  }
   const code = url.searchParams.get('code');
-  if (!code) throw new Error('这个回调地址没有 code 参数，请复制完整地址');
+  if (!code) {
+    throw new Error(
+      L('这个回调地址没有 code 参数，请复制完整地址', 'Callback URL is missing the code parameter; copy the full URL'),
+    );
+  }
   return code;
 }
 
@@ -129,7 +147,12 @@ export function startAntigravityLogin(options: {
   readyTimer.unref?.();
   let loginProcess: AntigravityLoginProcess | undefined;
   const overallTimer = setTimeout(() => {
-    void loginProcess?.cancel().then(() => update({ status: 'error', error: '登录超时（10 分钟），请重试' }));
+    void loginProcess?.cancel().then(() =>
+      update({
+        status: 'error',
+        error: L('登录超时（10 分钟），请重试', 'Sign-in timed out (10 minutes); please retry'),
+      }),
+    );
   }, 10 * 60_000);
   overallTimer.unref?.();
   const update = (patch: Partial<AntigravityLoginView>): void => {
@@ -178,14 +201,24 @@ export function startAntigravityLogin(options: {
   child.once('error', (error) => finish(error));
   child.once('close', (code) => {
     if (code === 0) finish();
-    else finish(new Error(code === null ? '登录进程已结束，请重试' : stderr.trim() || `agy 登录失败（退出码 ${code}）`));
+    else {
+      finish(
+        new Error(
+          code === null
+            ? L('登录进程已结束，请重试', 'Sign-in process exited; please retry')
+            : stderr.trim() || L(`agy 登录失败（退出码 ${code}）`, `agy sign-in failed (exit code ${code})`),
+        ),
+      );
+    }
   });
   loginProcess = {
     state,
     ready: ready.promise,
     async submit(input) {
       log.info('engine.antigravity', 'login authorization input received', { slot: options.account.slot, len: input.length });
-      if (finished || cancelled) throw new Error('登录已结束，请重新开始');
+      if (finished || cancelled) {
+        throw new Error(L('登录已结束，请重新开始', 'Sign-in has ended; please start over'));
+      }
       const code = authorizationCodeFromInput(input);
       update({ status: 'finishing', error: undefined });
       await new Promise<void>((resolve, reject) => child.stdin.write(`${code}\n`, 'utf8', (error) => error ? reject(error) : resolve()));

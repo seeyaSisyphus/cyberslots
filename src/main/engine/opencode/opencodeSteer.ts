@@ -7,6 +7,7 @@
  */
 
 import type { SteerCancelResult } from '@shared/types';
+import { L } from '../../i18n';
 import type { CanonicalFrameSink } from '../ir';
 import { SteerKernelController, type SteerCancelTicket, type SteerKernelProfile } from '../ir';
 import { compatAudit } from '../compatAudit';
@@ -83,7 +84,10 @@ export class OpencodeSteerController {
     }
     const { files, pathNotes } = this.host.buildAttachments(attachments);
     let full = text;
-    if (pathNotes.length) full += (full ? '\n' : '') + pathNotes.map((p) => '[附件] ' + p).join('\n');
+    if (pathNotes.length) {
+      const tag = L('[附件]', '[Attachment]');
+      full += (full ? '\n' : '') + pathNotes.map((p) => `${tag} ${p}`).join('\n');
+    }
     const body: Json = { text: full, delivery: 'steer' };
     if (files.length) body.files = files;
     if (engineId) body.id = engineId;

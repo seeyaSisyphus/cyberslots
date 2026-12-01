@@ -19,6 +19,7 @@ import { browserProfileRoots } from '../util/chromeProfiles';
 import { log } from '../log/logger';
 import { importChromeBookmarks, listBookmarks } from './bookmarks';
 import { listChromeHistory, mergeChromeHistory } from './chromeHistoryStore';
+import { L } from '../i18n';
 
 // sql.js asm 构建：纯 JS，无 wasm 文件，Electron main / vitest 均可直接加载。
 import initSqlJs from 'sql.js/dist/sql-asm.js';
@@ -200,11 +201,20 @@ async function importHistoryFor(profile: WebChromeProfile): Promise<number> {
   const file = join(profile.profileDir, 'History');
   const size = statSync(file).size;
   if (size > MAX_HISTORY_DB_BYTES) {
-    throw new Error(`History 文件过大（${Math.round(size / 1024 / 1024)}MB），暂不支持导入`);
+    throw new Error(
+      L(
+        `History 文件过大（${Math.round(size / 1024 / 1024)}MB），暂不支持导入`,
+        `History file too large (${Math.round(size / 1024 / 1024)}MB); import not supported`,
+      ),
+    );
   }
   const SQL = await loadSql();
   const entries = parseChromeHistoryWith(SQL, new Uint8Array(readFileSync(file)));
-  if (!entries.length) throw new Error('History 中没有可导入的 http(s) 访问记录');
+  if (!entries.length) {
+    throw new Error(
+      L('History 中没有可导入的 http(s) 访问记录', 'No importable http(s) history entries found'),
+    );
+  }
   return mergeChromeHistory(entries);
 }
 
@@ -212,7 +222,18 @@ async function importHistoryFor(profile: WebChromeProfile): Promise<number> {
 export async function importChromeData(req: WebChromeImportRequest): Promise<WebChromeImportResult> {
   const profile = findProfile(req.profileId);
   if (!profile) {
-    return { ok: false, profileName: '', historyImported: 0, bookmarksImported: 0, errors: ['找不到所选 Chrome/Edge profile（可能已被删除）'] };
+    return {
+      ok: false,
+      profileName: '',
+      historyImported: 0,
+      bookmarksImported: 0,
+      errors: [
+        L(
+          '找不到所选 Chrome/Edge profile（可能已被删除）',
+          'Selected Chrome/Edge profile not found (may have been deleted)',
+        ),
+      ],
+    };
   }
   const errors: string[] = [];
   let historyImported = 0;
@@ -220,16 +241,26 @@ export async function importChromeData(req: WebChromeImportRequest): Promise<Web
   for (const kind of req.kinds) {
     try {
       if (kind === 'history') {
-        if (!profile.hasHistory) throw new Error('该 profile 没有 History 文件');
+        if (!profile.hasHistory) {
+          throw new Error(L('该 profile 没有 History 文件', 'This profile has no History file'));
+        }
         historyImported = await importHistoryFor(profile);
       } else if (kind === 'bookmarks') {
-        if (!profile.hasBookmarks) throw new Error('该 profile 没有 Bookmarks 文件');
+        if (!profile.hasBookmarks) {
+          throw new Error(L('该 profile 没有 Bookmarks 文件', 'This profile has no Bookmarks file'));
+        }
         const items = parseChromeBookmarks(readFileSync(join(profile.profileDir, 'Bookmarks'), 'utf8'));
-        if (!items.length) throw new Error('Bookmarks 中没有可导入的 http(s) 书签');
+        if (!items.length) {
+          throw new Error(
+            L('Bookmarks 中没有可导入的 http(s) 书签', 'No importable http(s) bookmarks found'),
+          );
+        }
         bookmarksImported = importChromeBookmarks(items);
       }
     } catch (err) {
-      errors.push(`${kind === 'history' ? '历史' : '书签'}：${err instanceof Error ? err.message : String(err)}`);
+      errors.push(
+        `${kind === 'history' ? L('历史', 'History') : L('书签', 'Bookmarks')}${L('：', ': ')}${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   }
   log.info('web.chromeImport', 'import finished', {

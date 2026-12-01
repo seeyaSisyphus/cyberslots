@@ -9,6 +9,7 @@
 
 import { existsSync, statSync } from 'node:fs';
 
+import { L } from '../i18n';
 import { browserProfileRoots, browserSpecs, type BrowserSpec } from '../util/chromeProfiles';
 
 export { browserProfileRoots };
@@ -24,7 +25,10 @@ export function resolveChromePath(): string {
     if (existsSync(p)) return p;
   }
   throw new Error(
-    '未找到系统 Chrome/Edge。请安装 Chrome，或设置环境变量 CS_CHROME_PATH 指向浏览器可执行文件后重启应用。',
+    L(
+      '未找到系统 Chrome/Edge。请安装 Chrome，或设置环境变量 CS_CHROME_PATH 指向浏览器可执行文件后重启应用。',
+      'System Chrome/Edge not found. Install Chrome or set CS_CHROME_PATH to the browser executable and restart the app.',
+    ),
   );
 }
 

@@ -5,6 +5,7 @@
 
 import type { CDPSession, Page } from "playwright-core";
 
+import { L } from "../i18n";
 import { withTimeout } from "../util/async";
 import type { PageLedger } from "./pageIdentity";
 import type { PageRef } from "./pageRef";
@@ -69,7 +70,7 @@ function trackedNonActive(
 }
 
 function staleError(): Error {
-  return new Error("页面已切换、关闭或会话已回收，CDP 结果已丢弃");
+  return new Error(L("页面已切换、关闭或会话已回收，CDP 结果已丢弃", "Page switched, closed, or session recycled; CDP result discarded"));
 }
 
 /** 清理页面级快照 / UID / DOM / 截图缓存（主文档导航、reload 或换页时共用）。 */

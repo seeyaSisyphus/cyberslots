@@ -26,6 +26,7 @@
 
 import type { WebNetworkEntry } from '../../shared/webBrowser';
 import { withDeadline } from '../util/async';
+import { L } from '../i18n';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { WEB_NOTIFY_LAYER_SRC } from './webNotifyLayer';
 
@@ -328,7 +329,7 @@ export async function ensureCaptureInit(
         try {
           driver.invalidate(pendingEpoch, pending);
         } catch { /* best-effort：作废失败也要让本等待者重读状态（不能把定时器回调抛炸） */ }
-        return new Error('debugger 初始化超时');
+        return new Error(L('debugger 初始化超时', 'Debugger initialization timed out'));
       });
     } catch (err) {
       // 超时（本代已由赢家作废）或旧代被作废：重读状态（新代可能已在跑/已就绪）。
@@ -337,7 +338,7 @@ export async function ensureCaptureInit(
       throw err;
     }
   }
-  if (!driver.isReady()) throw new Error('debugger 初始化失败');
+  if (!driver.isReady()) throw new Error(L('debugger 初始化失败', 'Debugger initialization failed'));
 }
 
 /**

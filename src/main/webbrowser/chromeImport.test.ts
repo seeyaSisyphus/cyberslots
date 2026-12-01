@@ -12,8 +12,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import initSqlJs from 'sql.js/dist/sql-asm.js';
+
+import { setMainLang } from '../i18n';
 
 let dataDir = '';
 
@@ -28,7 +30,7 @@ vi.mock('../util/chromeProfiles', () => ({ browserProfileRoots: vi.fn() }));
 
 import { addBookmark, importChromeBookmarks, listBookmarks, removeBookmark, resetBookmarksCache } from './bookmarks';
 import { listChromeHistory, mergeChromeHistory, removeChromeHistory, resetChromeHistoryCache } from './chromeHistoryStore';
-import { chromeProfileNames, listChromeProfiles, parseChromeBookmarks, parseChromeHistoryWith, stripForSuggestions } from './chromeImport';
+import { chromeProfileNames, importChromeData, listChromeProfiles, parseChromeBookmarks, parseChromeHistoryWith, stripForSuggestions } from './chromeImport';
 import { browserProfileRoots } from '../util/chromeProfiles';
 
 beforeEach(() => {
@@ -167,5 +169,34 @@ describe('chromeHistoryStore / bookmarks store', () => {
 
     expect(removeBookmark(b.id)).toHaveLength(1);
     expect(readFileSync(join(dataDir, 'web-bookmarks.json'), 'utf8')).toContain('https://a.example/x?a=1');
+  });
+
+  describe('importChromeData (English localization)', () => {
+    afterEach(() => {
+      setMainLang('zh');
+    });
+
+    it('mainLang=en 时 profile 缺失、缺文件与无合法书签均返回英文错误', async () => {
+      setMainLang('en');
+      const mockedRoots = vi.mocked(browserProfileRoots);
+      mockedRoots.mockReturnValue([]);
+
+      const missing = await importChromeData({ profileId: 'nonexistent', kinds: ['history'] });
+      expect(missing.ok).toBe(false);
+      expect(missing.errors).toEqual(['Selected Chrome/Edge profile not found (may have been deleted)']);
+
+      const root = join(dataDir, 'chrome-root');
+      const def = join(root, 'Default');
+      mkdirSync(def, { recursive: true });
+      writeFileSync(join(def, 'Bookmarks'), JSON.stringify({ roots: {} }));
+      mockedRoots.mockReturnValue([{ kind: 'chrome', label: 'Chrome', profileDir: root } as never]);
+
+      const partial = await importChromeData({ profileId: 'chrome-Default', kinds: ['history', 'bookmarks'] });
+      expect(partial.ok).toBe(false);
+      expect(partial.errors).toEqual([
+        'History: This profile has no History file',
+        'Bookmarks: No importable http(s) bookmarks found',
+      ]);
+    });
   });
 });

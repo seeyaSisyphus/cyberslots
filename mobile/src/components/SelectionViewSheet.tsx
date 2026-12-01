@@ -19,7 +19,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { MdShell } from './MdBody';
 import { RaceHorse } from './RaceHorse';
 import { useBackIntercept } from '../hooks/useBackIntercept';
-import { useT } from '../i18n';
+import { useI18nStore, useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { isAnnotationSelection, isRaceArtifactSelection, isTerminalSelection, MAX_SELECTION_CHARS, selectionRangeLabel, serializeAnnotationSelection } from '@shared/selectionChips';
@@ -43,6 +43,7 @@ export function SelectionViewSheet({
   target: SelectionViewTarget | null;
 }): JSX.Element {
   const t = useT();
+  const locale = useI18nStore((s) => s.locale);
   useBackIntercept(open, onClose, { modal: 'selection-view' });
 
   const [sel, setSel] = useState<RemoteChatSelection | null>(null);
@@ -101,7 +102,7 @@ export function SelectionViewSheet({
   const startLine = isTerm ? 1 : sel && !isAnn && 'startLine' in sel ? sel.startLine : 1;
   const gutterDigits = Math.max(2, String(startLine + Math.max(0, lines.length - 1)).length);
   const willTruncate = !isAnn && selText.length > MAX_SELECTION_CHARS;
-  const copyText = sel && isAnnotationSelection(sel) ? serializeAnnotationSelection(sel) : selText;
+  const copyText = sel && isAnnotationSelection(sel) ? serializeAnnotationSelection(sel, locale) : selText;
 
   const doCopy = (): void => {
     if (!copyText) return;

@@ -33,12 +33,9 @@ const REPORT_HEAD_ZH = '以下是刚完成的方案赛马结果，请阅读了�
 const REPORT_HEAD_EN =
   'The following is the result of a just-completed plan race. Please read and understand it; I will ask questions about the plan next.';
 
-/**
- * 交付段起始标签。**中英双语下都是这一串中文硬编码**（历史如此，勿"顺手国际化"：
- * 改它会同时让所有已落盘的历史卡无法被 {@link rewriteRaceResultReportDelivery}
- * 定位，静默退化成"改不动"）。
- */
-const DELIVERY_MARK = '【执行结果】';
+/** 交付段起始标签（中英各自独立，rewrite 同时兼容历史遗留标签）。 */
+const DELIVERY_MARK_ZH = '【执行结果】';
+const DELIVERY_MARK_EN = '[Execution Result] ';
 
 /** 从正文自识别语言（首行固定语判定）；非本模块产出的文本返回 undefined。 */
 export function detectRaceResultReportLang(text: string): RaceResultReportLang | undefined {
@@ -86,30 +83,62 @@ export function isRaceResultOverridden(r: Pick<RaceResultReportInput, 'delivered
 
 /** 完整汇报文本（发给引擎 = 落库正文，同一份）。 */
 export function buildRaceResultReport(r: RaceResultReportInput, lang: RaceResultReportLang): string {
+  const isEn = lang === 'en';
   return [
-    lang === 'zh' ? REPORT_HEAD_ZH : REPORT_HEAD_EN,
+    isEn ? REPORT_HEAD_EN : REPORT_HEAD_ZH,
     '',
-    `【任务】\n${r.prompt}`,
+    `${isEn ? '[Task]' : '【任务】'}\n${r.prompt}`,
     '',
-    `【最终方案 v${r.version}】\n${r.finalPlan}`,
+    `${isEn ? `[Final Plan v${r.version}]` : `【最终方案 v${r.version}】`}\n${r.finalPlan}`,
     '',
-    `${DELIVERY_MARK}${raceResultDeliveryLine(r, lang)}`,
+    `${isEn ? DELIVERY_MARK_EN : DELIVERY_MARK_ZH}${raceResultDeliveryLine(r, lang)}`,
     ...(isRaceResultOverridden(r)
       ? [
-          lang === 'zh'
-            ? '注意：审计未通过，交付为人工放行，不代表问题已解决或代码已实施。'
-            : 'Note: audit failed; delivered via manual override. This does not mean the issue is fixed or the code was implemented.',
+          isEn
+            ? 'Note: audit failed; delivered via manual override. This does not mean the issue is fixed or the code was implemented.'
+            : '注意：审计未通过，交付为人工放行，不代表问题已解决或代码已实施。',
         ]
       : []),
   ].join('\n');
 }
 
+/** 从正文尾部定位最后一个交付段标签位置（【执行结果】或 [Execution Result] ）。 */
+function findLastDeliveryMarker(text: string): { idx: number; mark: string } | undefined {
+  const idxZh = text.lastIndexOf(DELIVERY_MARK_ZH);
+  const idxEn = text.lastIndexOf(DELIVERY_MARK_EN);
+  const idx = Math.max(idxZh, idxEn);
+  if (idx < 0) return undefined;
+  return { idx, mark: idxEn > idxZh ? DELIVERY_MARK_EN : DELIVERY_MARK_ZH };
+}
+
+/** 从正文尾部的交付段解析审计通过/人工放行/交付状态徽标；仅扫描最后一个交付标签之后（避免 [Final Plan] 正文误匹配）。 */
+export function parseRaceResultDeliveryBadges(text: string): {
+  auditPassed: boolean;
+  overridden: boolean;
+  delivered: boolean;
+  reopened: boolean;
+} {
+  const found = findLastDeliveryMarker(text);
+  const tail = found ? text.slice(found.idx) : text;
+  const auditPassed = tail.includes('审计通过') || tail.includes('Audit passed');
+  const reopened = tail.includes('继续修复中') || tail.includes('Resumed repairing');
+  const notDelivered =
+    reopened || tail.includes('未交付') || tail.includes('Not delivered');
+  const delivered = !notDelivered;
+  const overridden =
+    tail.includes('人工放行') ||
+    tail.includes('manual override') ||
+    (delivered && (tail.includes('审计未通过') || tail.includes('Audit failed')));
+  return { auditPassed, overridden, delivered, reopened };
+}
+
 /**
- * 只重写正文尾部的**交付段**（从 `【执行结果】` 到文末，含可选的「注意：…」行），
+ * 只重写正文尾部的**交付段**（从交付标签到文末，含可选的「注意：…」/ `Note:` 行），
  * 其余部分（任务书、最终方案、以及模型自己写的任何内容）**逐字节保留**。
  *
- * 定位用 `lastIndexOf`：交付段恒在最后，而最终方案正文里完全可能自己出现
- * `【执行结果】` 字样（模型自由发挥），取最后一个才是真的那一段。
+ * 定位用 `lastIndexOf`（取 `【执行结果】` 与 `[Execution Result] ` 二者更靠后者）：
+ * 交付段恒在最后，而最终方案正文里完全可能自己出现标签字样（模型自由发挥），
+ * 取最后一个才是真的那一段；同时保留卡片原本写入的标签形式，兼容历史卡。
  *
  * 语言：**优先从正文自识别**（首行固定语），识别不出才用 `fallbackLang` ——
  * 加载期收敛时正文是历史上某个时刻按当时语言写下的，用「当前设置语言」重写会
@@ -123,8 +152,9 @@ export function rewriteRaceResultReportDelivery(
   r: RaceResultReportInput,
   fallbackLang: RaceResultReportLang = 'zh',
 ): string {
-  const idx = text.lastIndexOf(DELIVERY_MARK);
-  if (idx < 0) return text;
+  const found = findLastDeliveryMarker(text);
+  if (!found) return text;
+  const { idx, mark } = found;
   const lang = detectRaceResultReportLang(text) ?? fallbackLang;
   const note = isRaceResultOverridden(r)
     ? [
@@ -134,5 +164,5 @@ export function rewriteRaceResultReportDelivery(
           : 'Note: audit failed; delivered via manual override. This does not mean the issue is fixed or the code was implemented.',
       ].join('\n')
     : '';
-  return `${text.slice(0, idx)}${DELIVERY_MARK}${raceResultDeliveryLine(r, lang)}${note}`;
+  return `${text.slice(0, idx)}${mark}${raceResultDeliveryLine(r, lang)}${note}`;
 }

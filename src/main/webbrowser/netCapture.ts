@@ -23,6 +23,7 @@
 
 import { maskSensitiveInlineText } from '@shared/sensitiveText';
 import { cutTail } from '../../shared/text';
+import { L } from '../i18n';
 import type { WebNetworkEntry } from '../../shared/webBrowser';
 import { withDeadline } from '../util/async';
 import { eventNavigationId, type DocumentScoped } from '../util/documentEvidence';
@@ -525,7 +526,7 @@ export async function onAttachedToTarget(tab: NetCaptureTab, params: Record<stri
     withDeadline(
       Promise.resolve().then(() => dbg.sendCommand(method, {}, sid)),
       SUBTARGET_ENABLE_TIMEOUT_MS,
-      () => new Error(`${method} 超时`),
+      () => new Error(L(`${method} 超时`, `${method} timed out`)),
     );
   try {
     if (isWorker) {
@@ -551,7 +552,7 @@ export async function onAttachedToTarget(tab: NetCaptureTab, params: Record<stri
       await withDeadline(
         dbg.sendCommand('Runtime.runIfWaitingForDebugger', {}, sid),
         SUBTARGET_ENABLE_TIMEOUT_MS,
-        () => new Error('runIfWaitingForDebugger 超时'),
+        () => new Error(L('runIfWaitingForDebugger 超时', 'runIfWaitingForDebugger timed out')),
       );
     } catch { /* 未暂停：no-op */ }
   }
@@ -952,12 +953,18 @@ export async function collectNetworkBodies(
       } else if (!isFinished(tab, e.id, hopOf(tab, e.id))) {
         out.set(id, {
           code: 'still-loading',
-          unavailable: lowerType === 'websocket' ? 'WebSocket 连接尚未收发数据帧' : 'EventSource 流尚未收到消息',
+          unavailable:
+            lowerType === 'websocket'
+              ? L('WebSocket 连接尚未收发数据帧', 'WebSocket connection has not exchanged data frames yet')
+              : L('EventSource 流尚未收到消息', 'EventSource stream has not received any messages yet'),
         });
       } else {
         out.set(id, {
           code: 'body-dropped',
-          unavailable: lowerType === 'websocket' ? 'WebSocket 连接已关闭且未收发数据帧' : 'EventSource 连接已关闭且未收到消息',
+          unavailable:
+            lowerType === 'websocket'
+              ? L('WebSocket 连接已关闭且未收发数据帧', 'WebSocket closed with no data frames exchanged')
+              : L('EventSource 连接已关闭且未收到消息', 'EventSource closed with no messages received'),
         });
       }
       continue;

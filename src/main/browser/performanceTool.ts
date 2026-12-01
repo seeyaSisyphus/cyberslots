@@ -21,6 +21,7 @@ import { withTimeout } from "../util/async";
 import { settleDomQuiet } from "./domQuiet";
 import type { BrowserToolDef } from "./policy";
 import { textResult, type PageToolResult } from "./toolResult";
+import { L } from "../i18n";
 import type { PageRef } from "./pageRef";
 import type {
   PerfCriticalChain,
@@ -299,18 +300,27 @@ const LIVE_VITALS_PROBE_EXPR = `(() => {
 export function validatePerfStartArgs(args: Record<string, unknown>): string | undefined {
   for (const key of ["reload", "autoStop", "ignoreCache"] as const) {
     if (args[key] !== undefined && typeof args[key] !== "boolean") {
-      return `performance_start_trace 的 ${key} 需要布尔值`;
+      return L(
+        `performance_start_trace 的 ${key} 需要布尔值`,
+        `performance_start_trace ${key} must be a boolean`,
+      );
     }
   }
   if (
     args.waitMs !== undefined &&
     (typeof args.waitMs !== "number" || !Number.isInteger(args.waitMs) || args.waitMs < 0 || args.waitMs > 15000)
   ) {
-    return "performance_start_trace 的 waitMs 需为 0-15000 的整数";
+    return L(
+      "performance_start_trace 的 waitMs 需为 0-15000 的整数",
+      "performance_start_trace waitMs must be an integer between 0 and 15000",
+    );
   }
   if (args.categories !== undefined) {
     if (!Array.isArray(args.categories) || args.categories.some((c) => typeof c !== "string" || !c.trim())) {
-      return "performance_start_trace 的 categories 需为非空字符串数组";
+      return L(
+        "performance_start_trace 的 categories 需为非空字符串数组",
+        "performance_start_trace categories must be a non-empty string array",
+      );
     }
   }
   return undefined;
@@ -321,10 +331,16 @@ export function validatePerfStopArgs(args: Record<string, unknown>): string | un
     args.filePath !== undefined &&
     (typeof args.filePath !== "string" || !args.filePath.trim() || args.filePath.includes("\0"))
   ) {
-    return "performance_stop_trace 的 filePath 需为非空合法路径";
+    return L(
+      "performance_stop_trace 的 filePath 需为非空合法路径",
+      "performance_stop_trace filePath must be a valid non-empty path",
+    );
   }
   if (args.saveRawTrace !== undefined && typeof args.saveRawTrace !== "boolean") {
-    return "performance_stop_trace 的 saveRawTrace 需要布尔值";
+    return L(
+      "performance_stop_trace 的 saveRawTrace 需要布尔值",
+      "performance_stop_trace saveRawTrace must be a boolean",
+    );
   }
   return undefined;
 }
@@ -332,13 +348,19 @@ export function validatePerfStopArgs(args: Record<string, unknown>): string | un
 export function validatePerfAnalyzeArgs(args: Record<string, unknown>): string | undefined {
   const sections = ["all", "cwv", "lcp-breakdown", "long-tasks", "layout-shifts", "breakdown", "network", "critical-chain", "insights"];
   if (args.section !== undefined && !sections.includes(String(args.section))) {
-    return `performance_analyze_insight 的 section 仅支持 ${sections.join("/")}`;
+    return L(
+      `performance_analyze_insight 的 section 仅支持 ${sections.join("/")}`,
+      `performance_analyze_insight section only supports ${sections.join("/")}`,
+    );
   }
   if (
     args.limit !== undefined &&
     (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 50)
   ) {
-    return "performance_analyze_insight 的 limit 需为 1-50 的整数";
+    return L(
+      "performance_analyze_insight 的 limit 需为 1-50 的整数",
+      "performance_analyze_insight limit must be an integer between 1 and 50",
+    );
   }
   return undefined;
 }
@@ -346,21 +368,27 @@ export function validatePerfAnalyzeArgs(args: Record<string, unknown>): string |
 export function summarizePerfArgs(toolName: string, args: Record<string, unknown>): string {
   if (toolName === "performance_start_trace") {
     const bits = [args.reload === true ? "reload" : undefined, args.autoStop === true ? "autoStop" : undefined].filter(Boolean);
-    return bits.length ? `启动性能 Trace（${bits.join(", ")}）` : "启动性能 Trace";
+    return bits.length
+      ? L(`启动性能 Trace（${bits.join(", ")}）`, `Start performance trace (${bits.join(", ")})`)
+      : L("启动性能 Trace", "Start performance trace");
   }
   if (toolName === "performance_stop_trace") {
     return typeof args.filePath === "string" && args.filePath.trim()
-      ? `停止性能 Trace 并保存（file=${pathBaseName(args.filePath.trim())}）`
-      : "停止性能 Trace 并分析 CWV";
+      ? L(
+          `停止性能 Trace 并保存（file=${pathBaseName(args.filePath.trim())}）`,
+          `Stop performance trace & save (file=${pathBaseName(args.filePath.trim())})`,
+        )
+      : L("停止性能 Trace 并分析 CWV", "Stop performance trace & analyze CWV");
   }
-  return `查看性能 Trace 洞察（${typeof args.section === "string" ? args.section : "all"}）`;
+  const section = typeof args.section === "string" ? args.section : "all";
+  return L(`查看性能 Trace 洞察（${section}）`, `Analyze performance trace insights (${section})`);
 }
 
 function assertTargetNotSymlink(targetPath: string): void {
   try {
     const st = lstatSync(targetPath);
     if (st.isSymbolicLink() || !st.isFile()) {
-      throw new Error("目标路径存在符号链接或非普通文件，拒绝覆盖");
+      throw new Error(L("目标路径存在符号链接或非普通文件，拒绝覆盖", "Target path is a symlink or non-regular file; refusing to overwrite"));
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
@@ -440,13 +468,19 @@ async function stopActiveTraceAndAnalyze(
   if (active.builtinStop) {
     active.endSent = true;
     const live = !page.isClosed?.() && !active.disposed
-      ? await withTimeout(page.evaluate(LIVE_VITALS_PROBE_EXPR), PERF_LIVE_PROBE_TIMEOUT_MS, "实时探针超时")
+      ? await withTimeout(
+          page.evaluate(LIVE_VITALS_PROBE_EXPR),
+          PERF_LIVE_PROBE_TIMEOUT_MS,
+          L("实时探针超时", "Live vitals probe timed out"),
+        )
           .then((res) => (res ?? {}) as LivePerfVitals)
           .catch(() => ({} as LivePerfVitals))
       : {};
     const out = await active.builtinStop({ maxEvents: MAX_TRACE_EVENTS });
     if (active.disposed) return null;
-    const warning = out.truncated ? `宿主 Trace 事件达到 ${MAX_TRACE_EVENTS} 上限，已截断` : undefined;
+    const warning = out.truncated
+      ? L(`宿主 Trace 事件达到 ${MAX_TRACE_EVENTS} 上限，已截断`, `Host trace events hit ${MAX_TRACE_EVENTS} limit; truncated`)
+      : undefined;
     const report = analyzeTraceEvents(out.events, live, page.url(), Date.now() - active.startedAt, {
       truncated: out.truncated,
       warning,
@@ -476,13 +510,17 @@ async function stopActiveTraceAndAnalyze(
     cdp.once?.("Tracing.tracingComplete", onComplete);
     let endOk = true;
     active.endSent = true;
-    await withTimeout(cdp.send("Tracing.end"), TRACE_COMPLETE_TIMEOUT_MS, "Tracing.end 超时").catch(() => {
+    await withTimeout(cdp.send("Tracing.end"), TRACE_COMPLETE_TIMEOUT_MS, L("Tracing.end 超时", "Tracing.end timed out")).catch(() => {
       endOk = false;
     });
     // 在读取可能耗时的 IO 流前先冻结实时页面探针快照，保证停止边界一致
     const livePromise = !page.isClosed?.() && !active.disposed
       ? raceTraceAbort(
-          withTimeout(page.evaluate(LIVE_VITALS_PROBE_EXPR), PERF_LIVE_PROBE_TIMEOUT_MS, "实时探针超时"),
+          withTimeout(
+            page.evaluate(LIVE_VITALS_PROBE_EXPR),
+            PERF_LIVE_PROBE_TIMEOUT_MS,
+            L("实时探针超时", "Live vitals probe timed out"),
+          ),
           active,
         )
           .then((res) => (res ?? {}) as LivePerfVitals)
@@ -525,7 +563,7 @@ async function stopActiveTraceAndAnalyze(
       await withTimeout(
         cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptId }),
         PERF_IO_CLOSE_TIMEOUT_MS,
-        "removeScriptToEvaluateOnNewDocument 超时",
+        L("removeScriptToEvaluateOnNewDocument 超时", "removeScriptToEvaluateOnNewDocument timed out"),
       ).catch(() => undefined);
     }
   }
@@ -535,7 +573,7 @@ async function stopActiveTraceAndAnalyze(
   let events = active.events;
   let truncated = events.length >= MAX_TRACE_EVENTS;
   let warning: string | undefined = truncated
-    ? `实时收集事件达到 ${MAX_TRACE_EVENTS} 上限，已截断`
+    ? L(`实时收集事件达到 ${MAX_TRACE_EVENTS} 上限，已截断`, `Live collected events hit ${MAX_TRACE_EVENTS} limit; truncated`)
     : undefined;
 
   if (streamHandle) {
@@ -610,7 +648,13 @@ export async function runPerformanceStartTrace(
   timeout: number,
 ): Promise<PageToolResult> {
   if (ref.perfTrace) {
-    return textResult("当前会话已有性能 Trace 进行中，请先调用 performance_stop_trace", true);
+    return textResult(
+      L(
+        "当前会话已有性能 Trace 进行中，请先调用 performance_stop_trace",
+        "A performance trace is already active in this session; call performance_stop_trace first",
+      ),
+      true,
+    );
   }
   const cdp = await host.cdpSession(ref, page);
   const categories =
@@ -702,12 +746,18 @@ export async function runPerformanceStartTrace(
       await page.reload({ waitUntil: "domcontentloaded", timeout });
       if (active.disposed || page.isClosed?.()) {
         if (ref.perfTrace === active) ref.perfTrace = undefined;
-        return textResult("性能 Trace 已因页面关闭或会话切换而中止", true);
+        return textResult(
+          L("性能 Trace 已因页面关闭或会话切换而中止", "Performance trace aborted due to page closure or session switch"),
+          true,
+        );
       }
       await settleDomQuiet(page);
       if (active.disposed || page.isClosed?.()) {
         if (ref.perfTrace === active) ref.perfTrace = undefined;
-        return textResult("性能 Trace 已因页面关闭或会话切换而中止", true);
+        return textResult(
+          L("性能 Trace 已因页面关闭或会话切换而中止", "Performance trace aborted due to page closure or session switch"),
+          true,
+        );
       }
       await host.refreshPageInfo(ref, page);
     }
@@ -716,14 +766,20 @@ export async function runPerformanceStartTrace(
       if (waitMs > 0) await waitAbortableMs(waitMs, active);
       if (active.disposed || ref.perfTrace !== active || page.isClosed?.()) {
         if (ref.perfTrace === active) ref.perfTrace = undefined;
-        return textResult("性能 Trace 已因页面关闭或会话切换而中止", true);
+        return textResult(
+          L("性能 Trace 已因页面关闭或会话切换而中止", "Performance trace aborted due to page closure or session switch"),
+          true,
+        );
       }
       active.stopping = true;
       tracingActive = false;
       try {
         const report = await stopActiveTraceAndAnalyze(sessionId, ref, active, {});
         if (!report) {
-          return textResult("性能 Trace 已因页面关闭或会话切换而中止", true);
+          return textResult(
+            L("性能 Trace 已因页面关闭或会话切换而中止", "Performance trace aborted due to page closure or session switch"),
+            true,
+          );
         }
         const outText = JSON.stringify({ ok: true, autoStopped: true, ...report }, null, 2);
         return textResult(spillPerfText("performance_start_trace", outText, host.spill));
@@ -745,7 +801,7 @@ export async function runPerformanceStartTrace(
     cdp.off?.("Tracing.dataCollected", onCollected);
     if (tracingActive && !active?.disposed && !active?.endSent) {
       if (active) active.endSent = true;
-      await withTimeout(cdp.send("Tracing.end"), PERF_IO_CLOSE_TIMEOUT_MS, "Tracing.end 超时").catch(() => undefined);
+      await withTimeout(cdp.send("Tracing.end"), PERF_IO_CLOSE_TIMEOUT_MS, L("Tracing.end 超时", "Tracing.end timed out")).catch(() => undefined);
     }
     const scriptId = active?.initScriptId ?? initScriptId;
     if (scriptId && !active?.disposed) {
@@ -753,10 +809,16 @@ export async function runPerformanceStartTrace(
       await withTimeout(
         cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptId }),
         PERF_IO_CLOSE_TIMEOUT_MS,
-        "removeScriptToEvaluateOnNewDocument 超时",
+        L("removeScriptToEvaluateOnNewDocument 超时", "removeScriptToEvaluateOnNewDocument timed out"),
       ).catch(() => undefined);
     }
-    return textResult(`启动性能 Trace 失败：${err instanceof Error ? err.message : String(err)}`, true);
+    return textResult(
+      L(
+        `启动性能 Trace 失败：${err instanceof Error ? err.message : String(err)}`,
+        `Failed to start performance trace: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+      true,
+    );
   } finally {
     if (cacheChanged) {
       await cdp.send("Network.setCacheDisabled", { cacheDisabled: false }).catch(() => undefined);
@@ -774,10 +836,22 @@ export async function runPerformanceStopTrace(
 ): Promise<PageToolResult> {
   const active = ref.perfTrace;
   if (!active) {
-    return textResult("当前没有进行中的性能 Trace，请先调用 performance_start_trace", true);
+    return textResult(
+      L(
+        "当前没有进行中的性能 Trace，请先调用 performance_start_trace",
+        "No performance trace is running; call performance_start_trace first",
+      ),
+      true,
+    );
   }
   if (active.stopping) {
-    return textResult("当前性能 Trace 正在停止，请稍后再试", true);
+    return textResult(
+      L(
+        "当前性能 Trace 正在停止，请稍后再试",
+        "Performance trace is currently stopping; please retry shortly",
+      ),
+      true,
+    );
   }
   active.stopping = true;
   active.abortWait?.();
@@ -788,7 +862,10 @@ export async function runPerformanceStopTrace(
       defaultSaveDir,
     });
     if (!report) {
-      return textResult("性能 Trace 已因页面关闭或会话切换而中止", true);
+      return textResult(
+        L("性能 Trace 已因页面关闭或会话切换而中止", "Performance trace aborted due to page closure or session switch"),
+        true,
+      );
     }
     const outText = JSON.stringify({ ok: true, ...report }, null, 2);
     return textResult(spillPerfText("performance_stop_trace", outText, spillResult));
@@ -804,7 +881,13 @@ export function runPerformanceAnalyzeInsight(
 ): PageToolResult {
   const report = ref.lastPerfReport;
   if (!report) {
-    return textResult("当前会话尚无已完成的性能 Trace 报告，请先调用 performance_start_trace / performance_stop_trace", true);
+    return textResult(
+      L(
+        "当前会话尚无已完成的性能 Trace 报告，请先调用 performance_start_trace / performance_stop_trace",
+        "No completed performance trace report in this session yet; call performance_start_trace / performance_stop_trace first",
+      ),
+      true,
+    );
   }
   const section = typeof args.section === "string" ? args.section : "all";
   const limit = typeof args.limit === "number" ? args.limit : 15;
@@ -862,7 +945,7 @@ export async function disposePerfTrace(ref: PageRef): Promise<void> {
     if (active.builtinCancel) {
       await active.builtinCancel().catch(() => undefined);
     } else {
-      await withTimeout(active.cdp.send("Tracing.end"), PERF_IO_CLOSE_TIMEOUT_MS, "Tracing.end 超时").catch(
+      await withTimeout(active.cdp.send("Tracing.end"), PERF_IO_CLOSE_TIMEOUT_MS, L("Tracing.end 超时", "Tracing.end timed out")).catch(
         () => undefined,
       );
     }
@@ -873,7 +956,7 @@ export async function disposePerfTrace(ref: PageRef): Promise<void> {
     await withTimeout(
       active.cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptId }),
       PERF_IO_CLOSE_TIMEOUT_MS,
-      "removeScriptToEvaluateOnNewDocument 超时",
+      L("removeScriptToEvaluateOnNewDocument 超时", "removeScriptToEvaluateOnNewDocument timed out"),
     ).catch(() => undefined);
   }
 }

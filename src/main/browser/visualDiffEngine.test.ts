@@ -158,3 +158,21 @@ describe("visualDiffEngine", () => {
     ).toThrow("IMAGE_DECODE_FAILED");
   });
 });
+
+
+describe("visualDiffEngine (English localization)", () => {
+  it("formats decode mismatch errors in English without CJK when opts.lang is en", () => {
+    try {
+      compareVisualImages(
+        { width: 2, height: 2, bitmap: Buffer.alloc(4) },
+        { width: 2, height: 2, bitmap: Buffer.alloc(16) },
+        { lang: "en" },
+      );
+      throw new Error("expected error");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).toContain("IMAGE_DECODE_FAILED");
+      expect(msg).not.toMatch(/[\u4e00-\u9fff]/);
+    }
+  });
+});

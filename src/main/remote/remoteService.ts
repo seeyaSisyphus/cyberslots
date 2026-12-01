@@ -79,6 +79,7 @@ import { getDeviceMonitor } from '../system/deviceMonitor';
 
 export { projectRemoteBackgroundTasks };
 import { log } from '../log/logger';
+import { L } from '../i18n';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
 import { ingestIsolatedBatch } from './sessionOrderingProjection';
 import { DeviceRegistry, RemoteError, tokenFingerprint } from './deviceRegistry';
@@ -1793,7 +1794,9 @@ export class RemoteService {
   private async dispatchApprovalPush(card: PendingApproval): Promise<void> {
     const body = card.body ? `${card.title} — ${card.body}`.slice(0, 180) : card.title;
     const payload: WebPushPayload = {
-      title: card.isQuestion ? 'CyberSlots 需要你的回答' : 'CyberSlots 需要审批',
+      title: card.isQuestion
+        ? L('CyberSlots 需要你的回答', 'CyberSlots needs your response')
+        : L('CyberSlots 需要审批', 'CyberSlots requires approval'),
       body,
       url: `#session/${card.sessionId}`,
       tag: `approval:${card.requestId}`,

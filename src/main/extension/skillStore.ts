@@ -16,6 +16,7 @@ import { basename, dirname, join, relative, sep } from 'node:path';
 
 import { isValidSkillName } from '@shared/extensionRegistry';
 import { splitSkillFrontmatter } from '@shared/skillProposal';
+import { L } from '../i18n';
 
 /** copy 投影写进目标目录的自证标记文件名（内容 hash 与拷贝均排除）。 */
 export const ORIGIN_MARKER = '.cyberslots-origin.json';
@@ -171,12 +172,12 @@ export async function installFromDir(
   opts?: { name?: string },
 ): Promise<{ name: string; description: string; contentHash: string; dir: string }> {
   if (!(await findSkillMd(srcDir))) {
-    throw new Error(`源目录缺少 SKILL.md，不是有效 skill：${srcDir}`);
+    throw new Error(L(`源目录缺少 SKILL.md，不是有效 skill：${srcDir}`, `Source directory is missing SKILL.md and is not a valid skill: ${srcDir}`));
   }
   const meta = await readSkillMeta(srcDir);
   const name = opts?.name ?? meta.name ?? basename(srcDir);
   if (!isValidSkillName(name)) {
-    throw new Error(`非法 skill 名（须为安全目录名）：${name}`);
+    throw new Error(L(`非法 skill 名（须为安全目录名）：${name}`, `Invalid skill name (must be a safe directory name): ${name}`));
   }
   const dir = join(managedSkillsRoot(userDataDir), name);
   // lstat 成败判定存在性（比 existsSync 少一次符号链接跟随歧义）。
@@ -184,7 +185,7 @@ export async function installFromDir(
     () => true,
     () => false,
   );
-  if (occupied) throw new Error(`skill 已存在：${name}`);
+  if (occupied) throw new Error(L(`skill 已存在：${name}`, `Skill already exists: ${name}`));
   await copyDirFiltered(srcDir, dir);
   const contentHash = await computeContentHash(dir);
   return { name, description: meta.description, contentHash, dir };
@@ -241,7 +242,7 @@ export async function installSkillFromContent(
   skillMd: string,
 ): Promise<{ name: string; contentHash: string; dir: string }> {
   if (!isValidSkillName(name)) {
-    throw new Error(`非法 skill 名（须为安全目录名）：${name}`);
+    throw new Error(L(`非法 skill 名（须为安全目录名）：${name}`, `Invalid skill name (must be a safe directory name): ${name}`));
   }
   const root = managedSkillsRoot(userDataDir);
   await fs.mkdir(root, { recursive: true });
@@ -251,7 +252,7 @@ export async function installSkillFromContent(
     () => true,
     () => false,
   );
-  if (occupied) throw new Error(`skill 已存在：${name}`);
+  if (occupied) throw new Error(L(`skill 已存在：${name}`, `Skill already exists: ${name}`));
   const staging = join(root, `${STAGING_PREFIX}${randomUUID()}`);
   await fs.mkdir(staging, { recursive: true });
   try {
@@ -275,7 +276,7 @@ export async function installSkillFromContent(
  */
 export async function replaceSkillMdAtomic(dir: string, skillMd: string): Promise<void> {
   const file = await findSkillMd(dir);
-  if (!file) throw new Error(`托管目录缺少 SKILL.md：${dir}`);
+  if (!file) throw new Error(L(`托管目录缺少 SKILL.md：${dir}`, `Managed directory is missing SKILL.md: ${dir}`));
   const staging = join(dirname(dir), `${STAGING_PREFIX}${randomUUID()}`);
   await fs.mkdir(staging, { recursive: true });
   const tmp = join(staging, 'SKILL.md');
@@ -289,19 +290,19 @@ export async function replaceSkillMdAtomic(dir: string, skillMd: string): Promis
 
 /** 删除托管目录（幂等：不存在也成功）。name 校验防路径穿越。 */
 export async function removeManagedDir(userDataDir: string, name: string): Promise<void> {
-  if (!isValidSkillName(name)) throw new Error(`非法 skill 名：${name}`);
+  if (!isValidSkillName(name)) throw new Error(L(`非法 skill 名：${name}`, `Invalid skill name: ${name}`));
   await fs.rm(join(managedSkillsRoot(userDataDir), name), { recursive: true, force: true });
 }
 
 /** 重命名托管目录：newName 校验、目标已存在抛错（消息含 newName）。 */
 export async function renameManagedDir(userDataDir: string, oldName: string, newName: string): Promise<void> {
-  if (!isValidSkillName(newName)) throw new Error(`非法 skill 名：${newName}`);
+  if (!isValidSkillName(newName)) throw new Error(L(`非法 skill 名：${newName}`, `Invalid skill name: ${newName}`));
   const root = managedSkillsRoot(userDataDir);
   const dest = join(root, newName);
   const occupied = await fs.lstat(dest).then(
     () => true,
     () => false,
   );
-  if (occupied) throw new Error(`skill 已存在：${newName}`);
+  if (occupied) throw new Error(L(`skill 已存在：${newName}`, `Skill already exists: ${newName}`));
   await fs.rename(join(root, oldName), dest);
 }

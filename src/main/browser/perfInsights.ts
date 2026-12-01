@@ -5,6 +5,7 @@
 
 import { cutText } from "@shared/text";
 import { redactUrlForTool } from "../util/urlRedact";
+import { L } from "../i18n";
 
 export interface PerfNavigationPhaseTiming {
   redirectMs?: number;
@@ -323,7 +324,10 @@ export function computeLcpBreakdown(
       lcpMs: r1(lcpMs),
       ttfbMs,
       status: "resource-timing-unavailable",
-      note: "未能在 ResourceTiming 中匹配到 LCP 资源，无法拆分 Load Delay / Load Duration / Render Delay",
+      note: L(
+        "未能在 ResourceTiming 中匹配到 LCP 资源，无法拆分 Load Delay / Load Duration / Render Delay",
+        "Failed to match LCP resource in ResourceTiming; cannot split Load Delay / Load Duration / Render Delay",
+      ),
     };
   }
 
@@ -339,7 +343,10 @@ export function computeLcpBreakdown(
         lcpMs: r1(lcpMs),
         ttfbMs,
         status: "ambiguous-resource",
-        note: "同一 LCP 资源 URL 存在多条不同时序的请求记录，无法唯一归因阶段耗时",
+        note: L(
+          "同一 LCP 资源 URL 存在多条不同时序的请求记录，无法唯一归因阶段耗时",
+          "Multiple timing records exist for the same LCP resource URL; cannot uniquely attribute phase durations",
+        ),
       };
     }
   }
@@ -511,31 +518,49 @@ export function buildPerfInsights(report: {
       out.push({
         id: "lcp-poor",
         severity: "critical",
-        title: "LCP 过慢（> 4000ms）",
+        title: L("LCP 过慢（> 4000ms）", "LCP too slow (> 4000ms)"),
         metric: `LCP=${cwv.lcpMs}ms${cwv.lcpElement ? ` (${cwv.lcpElement})` : ""}`,
-        recommendation: "优化首屏主资源加载链路，预加载 LCP 图片或内联关键 CSS、消除阻塞渲染的 JS。",
+        recommendation: L(
+          "优化首屏主资源加载链路，预加载 LCP 图片或内联关键 CSS、消除阻塞渲染的 JS。",
+          "Optimize the above-the-fold loading critical path: preload the LCP image, inline critical CSS, and remove render-blocking JS.",
+        ),
       });
     } else if (cwv.lcpMs > 2500) {
       out.push({
         id: "lcp-needs-improvement",
         severity: "warning",
-        title: "LCP 待优化（> 2500ms）",
+        title: L("LCP 待优化（> 2500ms）", "LCP needs improvement (> 2500ms)"),
         metric: `LCP=${cwv.lcpMs}ms`,
-        recommendation: "检查 LCP 资源服务端响应与阻塞渲染资源优先级。",
+        recommendation: L(
+          "检查 LCP 资源服务端响应与阻塞渲染资源优先级。",
+          "Check server response time for the LCP resource and prioritize against render-blocking assets.",
+        ),
       });
     }
   }
   if (lcpBreakdown && lcpBreakdown.dominantPhase && lcpBreakdown.lcpMs > 1200) {
     const recMap: Record<NonNullable<PerfLcpBreakdown["dominantPhase"]>, string> = {
-      ttfb: "主文档 TTFB 占 LCP 主导耗时，优先排查后端响应、CDN 缓存与重定向。",
-      "resource-load-delay": "LCP 资源发现太晚（Load Delay 主导），避免 CSS 背景图或懒加载，添加 <link rel='preload' fetchpriority='high'>。",
-      "resource-load-duration": "LCP 资源下载偏慢（Load Duration 主导），优先压缩图片（AVIF/WebP）与合理设置尺寸。",
-      "element-render-delay": "LCP 资源就绪后渲染被延迟（Render Delay 主导），排查阻塞渲染脚本/样式与客户端水合长任务。",
+      ttfb: L(
+        "主文档 TTFB 占 LCP 主导耗时，优先排查后端响应、CDN 缓存与重定向。",
+        "Document TTFB dominates LCP; investigate backend latency, CDN caching, and redirects.",
+      ),
+      "resource-load-delay": L(
+        "LCP 资源发现太晚（Load Delay 主导），避免 CSS 背景图或懒加载，添加 <link rel='preload' fetchpriority='high'>。",
+        "LCP resource discovered too late (Load Delay dominant); avoid CSS background images or lazy loading, and add <link rel='preload' fetchpriority='high'>.",
+      ),
+      "resource-load-duration": L(
+        "LCP 资源下载偏慢（Load Duration 主导），优先压缩图片（AVIF/WebP）与合理设置尺寸。",
+        "LCP resource download is slow (Load Duration dominant); compress images (AVIF/WebP) and serve appropriately sized assets.",
+      ),
+      "element-render-delay": L(
+        "LCP 资源就绪后渲染被延迟（Render Delay 主导），排查阻塞渲染脚本/样式与客户端水合长任务。",
+        "Rendering delayed after LCP resource loaded (Render Delay dominant); inspect render-blocking scripts/CSS and client hydration long tasks.",
+      ),
     };
     out.push({
       id: "lcp-breakdown",
       severity: lcpBreakdown.lcpMs > 2500 ? "warning" : "info",
-      title: `LCP 主导阶段为 ${lcpBreakdown.dominantPhase}`,
+      title: L(`LCP 主导阶段为 ${lcpBreakdown.dominantPhase}`, `Dominant LCP phase: ${lcpBreakdown.dominantPhase}`),
       metric:
         `TTFB=${lcpBreakdown.ttfbMs}ms` +
         (lcpBreakdown.resourceLoadDelayMs !== undefined ? `, loadDelay=${lcpBreakdown.resourceLoadDelayMs}ms` : "") +
@@ -549,9 +574,15 @@ export function buildPerfInsights(report: {
     out.push({
       id: "render-blocking-resources",
       severity: criticalChain.totalBlockingDurationMs > 600 ? "warning" : "info",
-      title: `存在 ${criticalChain.blockingResources.length} 个阻塞渲染关键资源`,
+      title: L(
+        `存在 ${criticalChain.blockingResources.length} 个阻塞渲染关键资源`,
+        `${criticalChain.blockingResources.length} render-blocking critical resource(s)`,
+      ),
       metric: `totalBlocking=${criticalChain.totalBlockingDurationMs}ms, longestChain=${criticalChain.longestBlockingChainMs}ms (top: ${top.url})`,
-      recommendation: "内联首屏关键 CSS、非关键样式改 media/异步加载，阻塞脚本加 defer/async。",
+      recommendation: L(
+        "内联首屏关键 CSS、非关键样式改 media/异步加载，阻塞脚本加 defer/async。",
+        "Inline critical above-the-fold CSS, load non-critical styles asynchronously or with media queries, and add defer/async to blocking scripts.",
+      ),
     });
   }
   if (typeof cwv.fcpMs === "number") {
@@ -559,17 +590,23 @@ export function buildPerfInsights(report: {
       out.push({
         id: "fcp-poor",
         severity: "critical",
-        title: "FCP 过慢（> 3000ms）",
+        title: L("FCP 过慢（> 3000ms）", "FCP too slow (> 3000ms)"),
         metric: `FCP=${cwv.fcpMs}ms`,
-        recommendation: "减少首屏渲染阻塞脚本与外链样式数量，内联关键首屏 CSS。",
+        recommendation: L(
+          "减少首屏渲染阻塞脚本与外链样式数量，内联关键首屏 CSS。",
+          "Reduce render-blocking scripts and external stylesheets; inline critical CSS.",
+        ),
       });
     } else if (cwv.fcpMs > 1800) {
       out.push({
         id: "fcp-needs-improvement",
         severity: "warning",
-        title: "FCP 待优化（> 1800ms）",
+        title: L("FCP 待优化（> 1800ms）", "FCP needs improvement (> 1800ms)"),
         metric: `FCP=${cwv.fcpMs}ms`,
-        recommendation: "优化阻塞关键渲染路径与字体加载策略（font-display: swap）。",
+        recommendation: L(
+          "优化阻塞关键渲染路径与字体加载策略（font-display: swap）。",
+          "Optimize the critical rendering path and font loading strategy (font-display: swap).",
+        ),
       });
     }
   }
@@ -577,17 +614,23 @@ export function buildPerfInsights(report: {
     out.push({
       id: "cls-poor",
       severity: "critical",
-      title: "累积布局偏移 CLS 严重（> 0.25）",
+      title: L("累积布局偏移 CLS 严重（> 0.25）", "Poor CLS (> 0.25)"),
       metric: `CLS=${cwv.cls}`,
-      recommendation: "为图片、广告位与异步组件显式预留 width/height 或 aspect-ratio，避免首屏上方动态插节点。",
+      recommendation: L(
+        "为图片、广告位与异步组件显式预留 width/height 或 aspect-ratio，避免首屏上方动态插节点。",
+        "Reserve explicit width/height or aspect-ratio for images, ads, and async components; avoid inserting content above existing content.",
+      ),
     });
   } else if (cwv.cls > 0.1) {
     out.push({
       id: "cls-needs-improvement",
       severity: "warning",
-      title: "累积布局偏移 CLS 偏高（> 0.1）",
+      title: L("累积布局偏移 CLS 偏高（> 0.1）", "CLS needs improvement (> 0.1)"),
       metric: `CLS=${cwv.cls}`,
-      recommendation: "检查字体替换（font-display）与异步渲染占位稳定性。",
+      recommendation: L(
+        "检查字体替换（font-display）与异步渲染占位稳定性。",
+        "Check webfont fallback shifts (font-display) and async placeholder dimensions.",
+      ),
     });
   }
   if (typeof cwv.inpMs === "number") {
@@ -595,17 +638,23 @@ export function buildPerfInsights(report: {
       out.push({
         id: "inp-poor",
         severity: "critical",
-        title: "交互响应延迟 INP 严重（> 500ms）",
+        title: L("交互响应延迟 INP 严重（> 500ms）", "Poor INP (> 500ms)"),
         metric: `INP=${cwv.inpMs}ms`,
-        recommendation: "拆分交互回调中的同步重计算与强制重排，延后非关键 UI 更新。",
+        recommendation: L(
+          "拆分交互回调中的同步重计算与强制重排，延后非关键 UI 更新。",
+          "Break up heavy synchronous handlers and forced reflows during interactions; defer non-critical UI updates.",
+        ),
       });
     } else if (cwv.inpMs > 200) {
       out.push({
         id: "inp-needs-improvement",
         severity: "warning",
-        title: "交互响应延迟 INP 偏高（> 200ms）",
+        title: L("交互响应延迟 INP 偏高（> 200ms）", "INP needs improvement (> 200ms)"),
         metric: `INP=${cwv.inpMs}ms`,
-        recommendation: "降低输入事件处理函数执行耗时，必要时让出主线程。",
+        recommendation: L(
+          "降低输入事件处理函数执行耗时，必要时让出主线程。",
+          "Reduce input event handler work and yield to the main thread when necessary.",
+        ),
       });
     }
   }
@@ -613,35 +662,47 @@ export function buildPerfInsights(report: {
     out.push({
       id: "tbt-poor",
       severity: "critical",
-      title: "主线程阻塞时间 TBT 过高（> 600ms）",
+      title: L("主线程阻塞时间 TBT 过高（> 600ms）", "High main-thread blocking TBT (> 600ms)"),
       metric: `TBT=${cwv.tbtMs}ms (${longTasks.length} long tasks)`,
-      recommendation: "拆分超过 50ms 的同步 JS 长任务、减少水合/重计算脚本体积。",
+      recommendation: L(
+        "拆分超过 50ms 的同步 JS 长任务、减少水合/重计算脚本体积。",
+        "Split synchronous JS long tasks (> 50ms) and reduce hydration or heavy computation bundle size.",
+      ),
     });
   } else if (cwv.tbtMs > 200) {
     out.push({
       id: "tbt-needs-improvement",
       severity: "warning",
-      title: "主线程存在阻塞长任务（TBT > 200ms）",
+      title: L("主线程存在阻塞长任务（TBT > 200ms）", "Main-thread blocking long tasks (TBT > 200ms)"),
       metric: `TBT=${cwv.tbtMs}ms`,
-      recommendation: "考虑按路由代码分割或延后非关键初始化脚本。",
+      recommendation: L(
+        "考虑按路由代码分割或延后非关键初始化脚本。",
+        "Consider route-based code splitting or deferring non-critical initialization scripts.",
+      ),
     });
   }
   if (typeof cwv.ttfbMs === "number" && cwv.ttfbMs > 800) {
     out.push({
       id: "ttfb-high",
       severity: "warning",
-      title: "首字节响应时间 TTFB 偏长（> 800ms）",
+      title: L("首字节响应时间 TTFB 偏长（> 800ms）", "High TTFB (> 800ms)"),
       metric: `TTFB=${cwv.ttfbMs}ms`,
-      recommendation: "排查服务端渲染耗时、重定向链或缓存命中策略。",
+      recommendation: L(
+        "排查服务端渲染耗时、重定向链或缓存命中策略。",
+        "Investigate server rendering latency, redirect chains, or cache hit policies.",
+      ),
     });
   }
   if (mainThreadBreakdown.totalMainThreadMs > 0 && mainThreadBreakdown.gcMs / mainThreadBreakdown.totalMainThreadMs > 0.15) {
     out.push({
       id: "gc-pressure",
       severity: "warning",
-      title: "V8 垃圾回收耗时占比较高（> 15%）",
+      title: L("V8 垃圾回收耗时占比较高（> 15%）", "High V8 GC overhead (> 15%)"),
       metric: `GC=${mainThreadBreakdown.gcMs}ms / ${mainThreadBreakdown.totalMainThreadMs}ms`,
-      recommendation: "排查高频短生命周期对象分配或事件循环中的重复克隆。",
+      recommendation: L(
+        "排查高频短生命周期对象分配或事件循环中的重复克隆。",
+        "Investigate frequent short-lived allocations or repeated object cloning in hot loops.",
+      ),
     });
   }
   const slowReqs = networkSummary.slowestRequests.filter((r) => r.durationMs > 1000);
@@ -650,27 +711,42 @@ export function buildPerfInsights(report: {
     out.push({
       id: "slow-resources",
       severity: "warning",
-      title: "存在耗时超过 1000ms 的慢网络资源",
+      title: L("存在耗时超过 1000ms 的慢网络资源", "Slow network resource(s) > 1000ms"),
       metric: `${slowReqs.length} slow request(s), max=${topSlow.durationMs}ms (${topSlow.url})`,
-      recommendation: "优化慢请求接口响应、静态资源压缩或缓存与预加载策略。",
+      recommendation: L(
+        "优化慢请求接口响应、静态资源压缩或缓存与预加载策略。",
+        "Optimize slow API endpoints, static asset compression, or caching and preload strategies.",
+      ),
     });
   }
   if (report.truncated) {
     out.push({
       id: "trace-truncated",
       severity: "warning",
-      title: "Trace 采样数据已截断，分析结果仅涵盖前缀窗口",
+      title: L(
+        "Trace 采样数据已截断，分析结果仅涵盖前缀窗口",
+        "Trace data truncated; analysis covers only the prefix window",
+      ),
       metric: report.warning ?? `eventCount=${report.eventCount}`,
-      recommendation: "可减少 trace categories 或缩短录制窗口后复测以获取完整时间线。",
+      recommendation: L(
+        "可减少 trace categories 或缩短录制窗口后复测以获取完整时间线。",
+        "Reduce trace categories or shorten the recording window for a complete timeline.",
+      ),
     });
   }
   if (out.length === 0) {
     out.push({
       id: "perf-healthy",
       severity: "info",
-      title: "核心 Web Vitals 与主线程指标处于良好区间",
+      title: L(
+        "核心 Web Vitals 与主线程指标处于良好区间",
+        "Core Web Vitals and main-thread metrics look healthy",
+      ),
       metric: `TBT=${cwv.tbtMs}ms, CLS=${cwv.cls}`,
-      recommendation: "可继续关注真实用户长尾交互耗时。",
+      recommendation: L(
+        "可继续关注真实用户长尾交互耗时。",
+        "Continue monitoring tail-latency real-user interactions.",
+      ),
     });
   }
   return out;

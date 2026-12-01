@@ -1,8 +1,9 @@
 import type { Page } from "playwright-core";
 
+import { L } from "../i18n";
 import { log } from "../log/logger";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
-import { INSPECT_ORIGIN_CHANGED_TEXT } from "./approvalText";
+import { inspectOriginChangedText } from "./approvalText";
 import {
   countNetworkBodyFailures,
   filterNetworkEntries,
@@ -12,7 +13,7 @@ import {
 } from "./dataTools";
 import type { PageRef } from "./pageRef";
 import type { PwDebugCollectorLike } from "./pwDebugCollector";
-import { textResult, type PageToolResult } from "./toolResult";
+import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import type { PayloadSpiller } from "./payloadSpill";
 import { BUDGET, hostMatchesWhitelist } from "./policy";
 import { clampInt, hostOf, inspectOriginChanged, originKeyOfUrl, safePageUrl } from "./snapshotWire";
@@ -62,7 +63,7 @@ export async function runNetworkTool(
   opts?: NetworkToolOptions,
 ): Promise<PageToolResult> {
   const ctxErr = (): string | undefined => {
-    if (opts?.signal?.aborted) return "会话已回收或回合已结束，动作未执行";
+    if (opts?.signal?.aborted) return staleSessionText();
     return opts?.assertContext?.();
   };
   const preErr = ctxErr();
@@ -74,7 +75,7 @@ export async function runNetworkTool(
   const tabErr = ctxErr();
   if (tabErr) return textResult(tabErr, true);
   const pwDebug = !wb ? host.pwDebug : undefined;
-  if ((!wb || !tabId) && !pwDebug) return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
+  if ((!wb || !tabId) && !pwDebug) return textResult(L("数据采集工具仅在 builtin 浏览器模式可用", "Data collection tools are only available in built-in browser mode"), true);
   const limit = clampInt(args.limit, 1000, BUDGET.devtoolsDefaultLimit);
   const includeBody = args.includeBody === true;
   const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
@@ -99,10 +100,10 @@ export async function runNetworkTool(
     : await pwDebug!.networkSnapshot(page).catch(() => null);
   const snapErr = ctxErr();
   if (snapErr) return textResult(snapErr, true);
-  if (!snap) return textResult("目标标签页采集缓冲不可用", true);
+  if (!snap) return textResult(L("目标标签页采集缓冲不可用", "Target tab capture buffer is unavailable"), true);
   if (filter) filter.currentNavigationId = snap.navigationId;
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
-    return textResult(INSPECT_ORIGIN_CHANGED_TEXT, true);
+    return textResult(inspectOriginChangedText(), true);
   }
   let maxSnapTs = 0;
   for (const entry of snap.network) if (entry.ts > maxSnapTs) maxSnapTs = entry.ts;
@@ -135,7 +136,7 @@ export async function runNetworkTool(
   const postErr = ctxErr();
   if (postErr) return textResult(postErr, true);
   if (inspectOriginChanged(page, snap.url, pageOriginBefore, opts?.expectedOrigin)) {
-    return textResult(INSPECT_ORIGIN_CHANGED_TEXT, true);
+    return textResult(inspectOriginChangedText(), true);
   }
   const activeOnCurrent = (ref.mockRoutes ?? []).some(
     (m) => m.active !== false && m.enabled && (m.scope === "session" || m.page === page),
@@ -190,11 +191,11 @@ export async function runNetworkErrorsTool(
   const wb = host.builtinWebBrowser();
   const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
   const pwDebug = !wb ? host.pwDebug : undefined;
-  if ((!wb || !tabId) && !pwDebug) return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
+  if ((!wb || !tabId) && !pwDebug) return textResult(L("数据采集工具仅在 builtin 浏览器模式可用", "Data collection tools are only available in built-in browser mode"), true);
   const snap = wb && tabId
     ? await wb.agentDebugSnapshot(sessionId, tabId).catch(() => null)
     : await pwDebug!.networkSnapshot(page).catch(() => null);
-  if (!snap) return textResult("目标标签页采集缓冲不可用", true);
+  if (!snap) return textResult(L("目标标签页采集缓冲不可用", "Target tab capture buffer is unavailable"), true);
   const since = typeof args.since === "number" && Number.isFinite(args.since) ? args.since : undefined;
   const methodExclude = Array.isArray(args.methodExclude)
     ? (args.methodExclude as unknown[]).filter((m): m is string => typeof m === "string" && !!m.trim())

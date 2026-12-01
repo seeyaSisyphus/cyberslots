@@ -17,6 +17,7 @@ import {
   TEXT_SINCE_TOOL_CAP,
   TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS,
   TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
+  TEXT_TOOL_TRANSCRIPT_RETRY_TEXT_EN,
 } from '../ompShared/textToolTranscriptGuard';
 import { ompMessageHasToolCall, OmpToolPlaceholderFilter } from '../ompShared/toolPlaceholder';
 
@@ -848,7 +849,7 @@ export class OmpTurnLifecycle {
                 ),
             code: 'omp-text-tool-transcript',
             transient: true,
-            retryText: TEXT_TOOL_TRANSCRIPT_RETRY_TEXT,
+            retryText: L(TEXT_TOOL_TRANSCRIPT_RETRY_TEXT, TEXT_TOOL_TRANSCRIPT_RETRY_TEXT_EN),
             retryDisplayText: L('自动重试：纠正伪工具转录', 'Auto-retry: correcting pseudo tool transcript'),
             retryMaxAttempts: TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS,
           };

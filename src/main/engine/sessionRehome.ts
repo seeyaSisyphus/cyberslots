@@ -17,7 +17,7 @@ import type { WorktreeMergeFinalizeEntry } from '@shared/ipc';
 import type { AppSettings, EngineEvent, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 
-import { L } from '../i18n';
+import { L, mainLang } from '../i18n';
 import { log } from '../log/logger';
 import { codecFor, NativeInjectFailure, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
 import { compatAudit } from './compatAudit';
@@ -29,7 +29,8 @@ import type { MessageStore } from './messageStore';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
 import { joinSeed } from './workspaceFacts';
 
-const HISTORY_SEED_CLOSER = '请基于以上上下文回答用户接下来的消息。';
+const HISTORY_SEED_CLOSER_ZH = '请基于以上上下文回答用户接下来的消息。';
+const HISTORY_SEED_CLOSER_EN = "Please answer the user's next message based on the above context.";
 
 export type RehomeHandoverOutcome =
   | {
@@ -67,9 +68,11 @@ export function isSeedTrimmed(stats: Pick<SeedStats, 'droppedTurns' | 'droppedTo
 /** 剥掉已存在于 contextSeed 头部的上一份历史重播种子，仅保留尾部的工作区/目录变更注记。 */
 export function stripPriorHistorySeed(seed: string | undefined): string | undefined {
   if (!seed || !seed.includes('<history>')) return seed;
-  const idx = seed.lastIndexOf(HISTORY_SEED_CLOSER);
-  if (idx < 0) return seed;
-  const rest = seed.slice(idx + HISTORY_SEED_CLOSER.length).trim();
+  const idxZh = seed.lastIndexOf(HISTORY_SEED_CLOSER_ZH);
+  const idxEn = seed.lastIndexOf(HISTORY_SEED_CLOSER_EN);
+  if (idxZh < 0 && idxEn < 0) return seed;
+  const end = idxEn > idxZh ? idxEn + HISTORY_SEED_CLOSER_EN.length : idxZh + HISTORY_SEED_CLOSER_ZH.length;
+  const rest = seed.slice(end).trim();
   return rest.length > 0 ? rest : undefined;
 }
 
@@ -648,21 +651,15 @@ export async function runPendingNativeHandover(host: PendingInjectHost, s: CwdRe
         }));
       }
     } else {
-      const doneDetailZh = formatEngineSwitchDetail({
+      const lang = mainLang();
+      const doneDetail = formatEngineSwitchDetail({
         mode: 'pending-inject',
-        lang: 'zh',
+        lang,
         turns: stats.turns,
-        nativeDetail: nativeSummary.zh,
+        nativeDetail: nativeSummary[lang],
         completed: true,
       });
-      const doneDetailEn = formatEngineSwitchDetail({
-        mode: 'pending-inject',
-        lang: 'en',
-        turns: stats.turns,
-        nativeDetail: nativeSummary.en,
-        completed: true,
-      });
-      const patched = host.patchDividerDetail(sessionId, L(doneDetailZh, doneDetailEn));
+      const patched = host.patchDividerDetail(sessionId, doneDetail);
       if (!patched) {
         await host.appendSystemNote(sessionId, {
           kind: 'system',

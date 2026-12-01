@@ -93,6 +93,7 @@ import {
 // isAutoApproveMode → main/infra/approvalGate，truncate → @shared/text），
 // 本文件保留同名 re-export，既有导入点（BrowserService 的 20 处调用）零改动。
 import { BUDGET } from "./budget";
+import { L } from "../i18n";
 
 export { BUDGET, GrantMemory, GRANT_MEMORY_MAX, cutText, isAutoApproveMode, truncate };
 // URL 策略在 main/util/urlRedact；行内敏感值掩码在 @shared/sensitiveText。
@@ -136,10 +137,22 @@ const DELEGATED_SUMMARIZERS: Readonly<
   reload: summarizeReloadArgs,
   new_page: summarizeNewPageArgs,
   mock_route: summarizeMockRouteArgs,
-  get_css_styles: (a) => `获取样式 ${summarizeCssStylesArgs(a)}`,
-  emulate: (a) => `仿真设置 ${summarizeEmulateArgs(a)}`,
-  drag: (a) => `拖拽 ${summarizeDragArgs(a)}`,
-  handle_dialog: (a) => `处理对话框 ${summarizeHandleDialogArgs(a)}`,
+  get_css_styles: (a) => {
+    const s = summarizeCssStylesArgs(a);
+    return L(`获取样式 ${s}`, `Get styles ${s}`);
+  },
+  emulate: (a) => {
+    const s = summarizeEmulateArgs(a);
+    return L(`仿真设置 ${s}`, `Emulate ${s}`);
+  },
+  drag: (a) => {
+    const s = summarizeDragArgs(a);
+    return L(`拖拽 ${s}`, `Drag ${s}`);
+  },
+  handle_dialog: (a) => {
+    const s = summarizeHandleDialogArgs(a);
+    return L(`处理对话框 ${s}`, `Handle dialog ${s}`);
+  },
   screencast_start: (a) => summarizeScreencastArgs("screencast_start", a),
   screencast_stop: (a) => summarizeScreencastArgs("screencast_stop", a),
   performance_start_trace: (a) => summarizePerfArgs("performance_start_trace", a),
@@ -147,18 +160,21 @@ const DELEGATED_SUMMARIZERS: Readonly<
   performance_analyze_insight: (a) => summarizePerfArgs("performance_analyze_insight", a),
   audit_page: (a) => summarizeAuditArgs(a),
   verify_page: (a) => summarizeVerifyPageArgs(a),
-  get_issues: () => "读取 CDP Audits 问题",
+  get_issues: () => L("读取 CDP Audits 问题", "Read CDP Audits issues"),
   memory_snapshot: (a) => summarizeMemoryArgs(a),
   code_coverage: (a) => summarizeCoverageArgs(a),
   get_storage: (a) => summarizeStorageArgs(a),
   take_screenshot: (a) => {
     const extra = summarizeTakeScreenshotArgs(a);
-    return extra ? `截图（${extra}）` : "截图（jpeg 压缩）";
+    return extra
+      ? L(`截图（${extra}）`, `Screenshot (${extra})`)
+      : L("截图（jpeg 压缩）", "Screenshot (jpeg compressed)");
   },
   visual_compare: (a) => {
-    const baseline = typeof a.baselinePath === "string" ? pathBaseName(a.baselinePath) : "(无基线)";
-    const diff = typeof a.filePath === "string" && a.filePath.trim() ? `，diff=${pathBaseName(a.filePath)}` : "";
-    return `视觉基线比较（${baseline}${diff}）`;
+    const baseline = typeof a.baselinePath === "string" ? pathBaseName(a.baselinePath) : L("(无基线)", "(no baseline)");
+    const diff = typeof a.filePath === "string" && a.filePath.trim() ? `, diff=${pathBaseName(a.filePath)}` : "";
+    const diffZh = typeof a.filePath === "string" && a.filePath.trim() ? `，diff=${pathBaseName(a.filePath)}` : "";
+    return L(`视觉基线比较（${baseline}${diffZh}）`, `Visual compare (${baseline}${diff})`);
   },
 };
 
@@ -269,6 +285,9 @@ export function approvalSummary(
 ): string {
   if (tool !== "upload_file") return summarizeArgs(tool, args);
   const rawPath = typeof args.path === "string" ? args.path : "";
-  const name = rawPath ? pathBaseName(rawPath) : "(无路径)";
-  return `上传文件 ${name}（${rawPath.length} 字符路径）→ ${formatTarget(args)}`;
+  const name = rawPath ? pathBaseName(rawPath) : L("(无路径)", "(no path)");
+  return L(
+    `上传文件 ${name}（${rawPath.length} 字符路径）→ ${formatTarget(args)}`,
+    `Upload file ${name} (${rawPath.length}-char path) -> ${formatTarget(args)}`,
+  );
 }

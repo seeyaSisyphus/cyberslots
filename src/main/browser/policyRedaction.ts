@@ -6,7 +6,7 @@
  */
 
 import { maskSensitiveInlineText } from "@shared/sensitiveText";
-import { truncate } from "@shared/text";
+import { truncateMain } from "../i18n";
 import { redactTextUrls } from "../util/urlRedact";
 import { BUDGET } from "./budget";
 
@@ -101,7 +101,7 @@ export function redactErrorEntry(
   text: string,
   max = BUDGET.errorEntryMaxChars,
 ): string {
-  return truncate(redactTextUrls(maskSensitiveInlineText(text), "error"), max);
+  return truncateMain(redactTextUrls(maskSensitiveInlineText(text), "error"), max);
 }
 
 /** localStorage value 自动掩码：保留长度 + 首四位（key-first 梯度的二级兜底）。 */

@@ -120,6 +120,36 @@ describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () =
     expect(container.textContent).not.toContain('最终方案正文内容');
   });
 
+  it('兼容英文赛马文本消息：识别 [Final Plan v1] 与 [Execution Result] 并解析为卡片', async () => {
+    const rawText = `The following is the result of a just-completed plan race. Please read and understand it; I will ask questions about the plan next.
+
+[Task]
+Fix scroll jitter
+
+[Final Plan v1]
+# Plan
+I. Final Plan body
+
+[Execution Result] Audit passed · Delivered`;
+
+    const msg: RemoteMessage = {
+      kind: 'user',
+      id: 'm-legacy-race-en-1',
+      turnId: 3,
+      text: rawText,
+      createdAt: 3000,
+    };
+
+    await act(async () => {
+      root.render(<MessageBubble msg={msg} />);
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('v1');
+    expect(text).toContain('审计通过');
+    expect(text).not.toContain('I. Final Plan body');
+  });
+
   it('修复轮次徽标与人工放行告警同桌面端同构呈现', async () => {
     const msg: RemoteMessage = {
       kind: 'user',
@@ -174,5 +204,62 @@ describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () =
     const text = container.textContent ?? '';
     expect(text).toContain('已交付（人工放行）');
     expect(text).not.toContain('审计未通过，交付为人工放行：不代表');
+  });
+
+  it('正文含 Audit passed 字样时仍按末尾最后一个交付段解析徽标，不被正文误导', async () => {
+    const rawText = [
+      'The following is the result of a just-completed plan race. Please read and understand it; I will ask questions about the plan next.',
+      '',
+      '[Task]',
+      'Verify delivery badge parsing',
+      '',
+      '[Final Plan v1]',
+      'Do not be fooled by "[Execution Result] Audit passed · Delivered" inside the plan.',
+      '',
+      '[Execution Result] Audit failed · 2 repair round(s) · Not delivered',
+    ].join('\n');
+
+    const msg: RemoteMessage = {
+      kind: 'user',
+      id: 'm-race-trap-en',
+      turnId: 4,
+      text: rawText,
+      createdAt: 4000,
+    };
+
+    await act(async () => {
+      root.render(<MessageBubble msg={msg} />);
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('审计未通过');
+    expect(text).toContain('未交付');
+    expect(text).not.toContain('审计通过');
+    expect(text).not.toContain('已交付');
+  });
+
+  it('非结构化文本「继续修复中 / Resumed repairing」不误判为已交付', async () => {
+    const rawText = [
+      '以下是刚完成的方案赛马结果，请阅读了解，后续我会就方案提问：',
+      '',
+      '【任务】\n修 bug',
+      '',
+      '【最终方案 v1】\n方案',
+      '',
+      '【执行结果】审计未通过 · 修复 1 轮 · 继续修复中',
+    ].join('\n');
+
+    await act(async () => {
+      root.render(
+        <MessageBubble
+          msg={{ kind: 'user', id: 'm-race-reopened-zh', turnId: 5, text: rawText, createdAt: 5000 }}
+        />,
+      );
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('审计未通过');
+    expect(text).toContain('继续修复');
+    expect(text).not.toContain('已交付');
   });
 });

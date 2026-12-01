@@ -100,20 +100,32 @@ export function buildRaceContextRecipe(items: readonly RaceSeedItem[], enabled: 
   };
 }
 
-function raceResultMessage(m: Extract<UnifiedMessage, { kind: 'user' }>, editedText?: string): UnifiedMessage[] {
+function raceResultMessage(
+  m: Extract<UnifiedMessage, { kind: 'user' }>,
+  editedText?: string,
+  lang: 'zh' | 'en' = 'zh',
+): UnifiedMessage[] {
   const race = m.raceResult;
   if (!race) return [];
   const prompt = (editedText ?? race.prompt).trim() || m.text;
-  const status = !race.delivered
-    ? '未交付，仅作历史见'
-    : race.overridden || race.auditPassed === false
-      ? '审计未通过 · 人工放行，仅作历史见'
-      : '已交付';
+  const status = lang === 'en'
+    ? (!race.delivered
+      ? 'Not delivered, historical reference only'
+      : race.overridden || race.auditPassed === false
+        ? 'Audit failed · manually approved, historical reference only'
+        : 'Delivered')
+    : (!race.delivered
+      ? '未交付，仅作历史见'
+      : race.overridden || race.auditPassed === false
+        ? '审计未通过 · 人工放行，仅作历史见'
+        : '已交付');
   return [{
     kind: 'text',
     id: `${m.id}:race-context`,
     turnId: m.turnId,
-    text: `【历史赛马方案 v${race.version} · ${status}】\n任务：${prompt}\n\n${race.finalPlan}`,
+    text: lang === 'en'
+      ? `[Historical Race Plan v${race.version} · ${status}]\nTask: ${prompt}\n\n${race.finalPlan}`
+      : `【历史赛马方案 v${race.version} · ${status}】\n任务：${prompt}\n\n${race.finalPlan}`,
     streaming: false,
     createdAt: m.createdAt + 1,
   }];
@@ -125,6 +137,7 @@ export function buildRaceContextSnapshot(
   recipe: RaceContextRecipe,
   raceId: string,
   createdAt = Date.now(),
+  lang: 'zh' | 'en' = 'zh',
 ): RaceContextSnapshot | null {
   if (recipe.mode !== 'conversation' || !hostMessages.length) return null;
   const included = new Set(recipe.includedIds);
@@ -143,7 +156,7 @@ export function buildRaceContextSnapshot(
         continue;
       }
       messages.push({ ...userMessage, text });
-      if (!stripped.has(m.id)) messages.push(...raceResultMessage(m, recipe.editedTexts?.[m.id]));
+      if (!stripped.has(m.id)) messages.push(...raceResultMessage(m, recipe.editedTexts?.[m.id], lang));
       continue;
     }
     if (!currentId || stripped.has(currentId)) continue;

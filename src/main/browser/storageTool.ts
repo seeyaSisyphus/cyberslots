@@ -1,15 +1,17 @@
 import type { CDPSession, Page } from "playwright-core";
 
 import { cutText } from "@shared/text";
+import { L } from "../i18n";
 import { log } from "../log/logger";
 import { withTimeout } from "../util/async";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
+import { inspectOriginChangedText } from "./approvalText";
 import { formatStorageResult, type StorageBufferSnapshot } from "./dataTools";
 import type { PayloadSpiller } from "./payloadSpill";
 import { BUDGET } from "./budget";
 import type { PageRef } from "./pageRef";
 import { originKeyOfUrl } from "./snapshotWire";
-import { textResult, type PageToolResult } from "./toolResult";
+import { staleSessionResult, textResult, type PageToolResult } from "./toolResult";
 import { parseStorageType, storageLabel, type BrowserStorageType } from "./storageArgs";
 
 export type { BrowserStorageType };
@@ -36,7 +38,7 @@ function sendStorageCdp<T = unknown>(
   return withTimeout(
     cdp.send(method as never, params as never) as Promise<T>,
     timeoutMs,
-    `get_storage CDP 命令超时：${method}`,
+    L(`get_storage CDP 命令超时：${method}`, `get_storage CDP command timed out: ${method}`),
   );
 }
 
@@ -577,7 +579,7 @@ async function readIndexedDbViaCdp(
       }
       const meta = dbRes?.databaseWithObjectStores;
       if (!meta) {
-        errors.push(`${dbName}: 未返回数据库元数据`);
+        errors.push(L(`${dbName}: 未返回数据库元数据`, `${dbName}: no database metadata returned`));
         continue;
       }
       const stores = (meta.objectStores ?? []).map((st) => ({
@@ -703,24 +705,39 @@ export async function runStorageTool(
   const label = storageLabel(storageType);
   const initialOrigin = originKeyOfUrl(page.url());
   if (opts?.expectedOrigin !== undefined && initialOrigin !== opts.expectedOrigin) {
-    return textResult("审批后页面或源站已变化，未读取数据；请重新核对后再试", true);
+    return textResult(inspectOriginChangedText(), true);
   }
   const wb = host.builtinWebBrowser();
   const tabId = wb ? await host.builtinTabIdForPage(sessionId, ref, page) : undefined;
   if (opts?.signal?.aborted) {
-    return textResult("会话已回收或回合已结束，动作未执行", true);
+    return staleSessionResult();
   }
   if (originKeyOfUrl(page.url()) !== initialOrigin) {
-    return textResult("页面源站在读取期间已变化，已中止读取；请重新核对后再试", true);
+    return textResult(
+      L(
+        "页面源站在读取期间已变化，已中止读取；请重新核对后再试",
+        "Page origin changed while reading; aborted. Please re-verify and try again",
+      ),
+      true,
+    );
   }
   const hasPwCdp = typeof host.getPageCdp === "function";
 
   if (storageType === "indexeddb") {
     if (!hasPwCdp) {
-      return textResult("IndexedDB 读取需要可用的页面 CDP 会话", true);
+      return textResult(
+        L("IndexedDB 读取需要可用的页面 CDP 会话", "IndexedDB inspection requires an active page CDP session"),
+        true,
+      );
     }
   } else if ((!wb || !tabId) && !hasPwCdp) {
-    return textResult("数据采集工具仅在 builtin 浏览器模式可用", true);
+    return textResult(
+      L(
+        "数据采集工具仅在 builtin 浏览器模式可用",
+        "Data collection tools are only available in built-in browser mode",
+      ),
+      true,
+    );
   }
 
   const values = args.values === true;
@@ -753,10 +770,16 @@ export async function runStorageTool(
         : await readPlaywrightStorage(host, ref, page, storageType, values, keys, prefix, opts?.signal);
 
   if (opts?.signal?.aborted) {
-    return textResult("会话已回收或回合已结束，动作未执行", true);
+    return staleSessionResult();
   }
   if (originKeyOfUrl(page.url()) !== initialOrigin) {
-    return textResult("页面源站在读取期间已变化，未回传数据；请重新核对后再试", true);
+    return textResult(
+      L(
+        "页面源站在读取期间已变化，未回传数据；请重新核对后再试",
+        "Page origin changed while reading; data not returned. Please re-verify and try again",
+      ),
+      true,
+    );
   }
   if (
     wb &&
@@ -765,13 +788,25 @@ export async function runStorageTool(
     /^https?:/.test(page.url()) &&
     originKeyOfUrl(snap.origin) !== initialOrigin
   ) {
-    return textResult("目标标签页源站与当前页面不一致，未回传数据；请重新核对后再试", true);
+    return textResult(
+      L(
+        "目标标签页源站与当前页面不一致，未回传数据；请重新核对后再试",
+        "Target tab origin differs from current page; data not returned. Please re-verify and try again",
+      ),
+      true,
+    );
   }
   if (!snap) {
     return textResult(
       storageType === "local"
-        ? "localStorage 不可用（非 http(s) 页或 CDP DOMStorage 域失败）"
-        : `${label} 不可用（非 http(s) 页或 CDP 读取失败）`,
+        ? L(
+            "localStorage 不可用（非 http(s) 页或 CDP DOMStorage 域失败）",
+            "localStorage is unavailable (non-http(s) page or CDP DOMStorage error)",
+          )
+        : L(
+            `${label} 不可用（非 http(s) 页或 CDP 读取失败）`,
+            `${label} is unavailable (non-http(s) page or CDP read failed)`,
+          ),
       true,
     );
   }

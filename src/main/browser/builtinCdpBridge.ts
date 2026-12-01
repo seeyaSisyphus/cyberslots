@@ -33,6 +33,7 @@
  */
 
 import { createServer, type Server } from 'node:http';
+import { L } from '../i18n';
 import type { Socket } from 'node:net';
 
 import { WebSocket, WebSocketServer } from 'ws';
@@ -1087,17 +1088,17 @@ function captureErrorCode(err: unknown): string | undefined {
 
 function parseCaptureClip(raw: unknown): { x: number; y: number; width: number; height: number; scale?: number } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new Error('INVALID_CLIP: clip 必须为对象');
+    throw new Error(L('INVALID_CLIP: clip 必须为对象', 'INVALID_CLIP: clip must be an object'));
   }
   const r = raw as Record<string, unknown>;
   if (typeof r.x !== 'number' || typeof r.y !== 'number' || typeof r.width !== 'number' || typeof r.height !== 'number') {
-    throw new Error('INVALID_CLIP: clip 缺少数值坐标或宽高');
+    throw new Error(L('INVALID_CLIP: clip 缺少数值坐标或宽高', 'INVALID_CLIP: clip is missing numeric coordinates or width/height'));
   }
   if (!Number.isFinite(r.x) || !Number.isFinite(r.y) || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
-    throw new Error('INVALID_CLIP: clip 坐标须有限且宽高大于 0');
+    throw new Error(L('INVALID_CLIP: clip 坐标须有限且宽高大于 0', 'INVALID_CLIP: clip coordinates must be finite with positive width/height'));
   }
   if (r.scale !== undefined && (typeof r.scale !== 'number' || !Number.isFinite(r.scale) || r.scale <= 0)) {
-    throw new Error('INVALID_CLIP: clip.scale 必须为正数');
+    throw new Error(L('INVALID_CLIP: clip.scale 必须为正数', 'INVALID_CLIP: clip.scale must be positive'));
   }
   return {
     x: r.x,

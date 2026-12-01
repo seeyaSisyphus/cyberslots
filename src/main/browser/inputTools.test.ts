@@ -1,5 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CDPSession, Dialog, Page } from "playwright-core";
+
+import { setMainLang } from "../i18n";
 
 import { createActionScope, type ActionScopeTimings } from "./actionScope";
 import { FakeDialog, FakePage } from "./__fixtures__/fakePage";
@@ -351,8 +353,33 @@ describe("browserDomTools — click hit-test / dblClick / force & select option 
     expect(await fillBrowserSelector(page as unknown as Page, "select", "China")).toBeUndefined();
     expect(selectEl.value).toBe("cn");
 
-    const miss = await fillBrowserSelector(page as unknown as Page, "select", "NonExistent");
-    expect(miss).toContain("no matching option");
+    setMainLang("zh");
+    const missZh = await fillBrowserSelector(page as unknown as Page, "select", "NonExistent");
+    expect(missZh).toBe("select: 没有匹配的 option 值或文本");
+
+    setMainLang("en");
+    const missEn = await fillBrowserSelector(page as unknown as Page, "select", "NonExistent");
+    expect(missEn).toBe("select: no matching option value or text");
+
+    const fileEl = {
+      tagName: "INPUT",
+      getAttribute: (name: string) => (name === "type" ? "file" : null),
+      focus: vi.fn(),
+      dispatchEvent: vi.fn(() => true),
+    };
+    (page as unknown as { $eval: Page["$eval"] }).$eval = (async (
+      _sel: string,
+      fn: (el: unknown, v: string) => unknown,
+      v: string,
+    ) => fn(fileEl, v)) as Page["$eval"];
+    setMainLang("zh");
+    expect(await fillBrowserSelector(page as unknown as Page, "input[type=file]", "a.txt")).toBe(
+      "input[type=file]: file 类型输入框请改用 upload_file 工具",
+    );
+    setMainLang("en");
+    expect(await fillBrowserSelector(page as unknown as Page, "input[type=file]", "a.txt")).toBe(
+      "input[type=file]: file input requires upload_file tool",
+    );
 
     const ref = makeRef();
     const uid = ref.uidRegistry.getOrAssign("f1_88");
@@ -364,5 +391,25 @@ describe("browserDomTools — click hit-test / dblClick / force & select option 
       }),
     } as unknown as CDPSession;
     expect(await fillBrowserUid({ getPageCdp: async () => cdp }, ref, page as unknown as Page, uid, "China")).toBeUndefined();
+
+    const failCdp = {
+      send: vi.fn(async (method: string) => {
+        if (method === "DOM.resolveNode") return { object: { objectId: "obj-88" } };
+        if (method === "Runtime.callFunctionOn") return { result: { value: { ok: false, reason: "no-matching-option" } } };
+        return {};
+      }),
+    } as unknown as CDPSession;
+    setMainLang("zh");
+    expect(await fillBrowserUid({ getPageCdp: async () => failCdp }, ref, page as unknown as Page, uid, "bad")).toBe(
+      `uid=${uid} 填值失败：没有匹配的 option 值或文本`,
+    );
+    setMainLang("en");
+    expect(await fillBrowserUid({ getPageCdp: async () => failCdp }, ref, page as unknown as Page, uid, "bad")).toBe(
+      `Failed to fill uid=${uid}: no matching option value or text`,
+    );
+  });
+
+  afterEach(() => {
+    setMainLang("zh");
   });
 });

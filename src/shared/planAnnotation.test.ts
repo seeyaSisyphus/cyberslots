@@ -235,3 +235,18 @@ describe('buildAnnotationList — 批注清单 prompt 组装', () => {
     expect(buildAnnotationList([])).toBe('');
   });
 });
+
+
+describe('buildAnnotationList (English localization)', () => {
+  it('uses English quotes when lang is en', () => {
+    expect(
+      buildAnnotationList(
+        [
+          { id: 'a', selectedText: 'original snippet', comment: 'change this' },
+          { id: 'b', selectedText: '', comment: 'simplify overall' },
+        ],
+        'en',
+      ),
+    ).toBe('1. "original snippet" — change this\n2. simplify overall');
+  });
+});

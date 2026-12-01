@@ -22,6 +22,7 @@
 
 import { statSync } from 'node:fs';
 
+import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { inlineImageMime, type InlineImage } from '../attachments';
 import { ENGINE_INLINE_MAX_SIDE, readInlineImageCapped } from '../imageCap';
@@ -96,7 +97,7 @@ export function partitionOmpAttachments(
   for (const entry of entries) {
     const img = picked.get(entry.index);
     if (img) images.push({ type: 'image', data: img.data, mimeType: img.mediaType });
-    else notes.push(`[附件] ${entry.path}`);
+    else notes.push(`${L('[附件]', '[Attachment]')} ${entry.path}`);
   }
   if (notes.length) {
     log.debug('engine.omp', 'attachments degraded to path notes', { count: notes.length, images: images.length });

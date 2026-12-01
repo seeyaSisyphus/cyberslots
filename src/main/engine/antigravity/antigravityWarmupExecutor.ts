@@ -17,6 +17,7 @@ import {
 } from '@shared/antigravity';
 import { isWarmupModelCompatibleWithChannel } from '@shared/antigravityWarmup';
 
+import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
 import { detectTransientAuthNetworkError } from '../../providers/antigravity/accountCliLog';
@@ -225,7 +226,10 @@ function classifyWarmupError(
       );
       if (networkDetail) {
         authRequired = false;
-        message = `刷新登录态网络超时（凭据可能仍有效），请稍后重试：${networkDetail}`;
+        message = L(
+          `刷新登录态网络超时（凭据可能仍有效），请稍后重试：${networkDetail}`,
+          `Network timeout refreshing sign-in state (credentials may still be valid); please retry shortly: ${networkDetail}`,
+        );
       }
     }
   }

@@ -15,6 +15,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { BrowserUseMode } from '@shared/types';
+import { L } from '../i18n';
 import { killEngineTree } from '../engine/killTree';
 import { log } from '../log/logger';
 import { sleep } from '../util/async';
@@ -24,7 +25,11 @@ import type { BrowserHostLike } from './hostTypes';
 
 const READY_TIMEOUT_MS = 30_000;
 /** 启动期间收到 stop 的拒绝文案（ensure 调用方据此识别「已作废」而非真失败）。 */
-const STOPPED_DURING_START = '日常浏览器宿主已停止（启动期间收到 stop）';
+const stoppedDuringStart = (): string =>
+  L(
+    '日常浏览器宿主已停止（启动期间收到 stop）',
+    'Everyday browser host stopped (stop called during startup)',
+  );
 
 export class EverydayBrowserHost implements BrowserHostLike {
   readonly mode: BrowserUseMode = 'everyday';
@@ -58,7 +63,7 @@ export class EverydayBrowserHost implements BrowserHostLike {
       const port = this.debugPort;
       return isCdpReady(port).then((alive) => {
         // stop() 在探活期间发生：不得回写 0（会踩掉新一代刚拿到的端口）。
-        if (gen !== this.lifecycle) throw new Error(STOPPED_DURING_START);
+        if (gen !== this.lifecycle) throw new Error(stoppedDuringStart());
         if (alive) return port;
         log.warn('browser.host', 'everyday cdp endpoint stale, re-ensuring', { port });
         this.debugPort = 0;
@@ -77,7 +82,7 @@ export class EverydayBrowserHost implements BrowserHostLike {
   private async start(): Promise<number> {
     const gen = this.lifecycle;
     const attached = await this.attachRunning(gen);
-    if (gen !== this.lifecycle) throw new Error(STOPPED_DURING_START);
+    if (gen !== this.lifecycle) throw new Error(stoppedDuringStart());
     if (attached !== undefined) return attached;
     return this.launch(this.pickLaunchTarget(), gen);
   }
@@ -85,12 +90,12 @@ export class EverydayBrowserHost implements BrowserHostLike {
   /** 逐候选读 DevToolsActivePort（Chrome/Edge 双装都会探测），端口活着即附加。 */
   private async attachRunning(gen: number): Promise<number | undefined> {
     for (const target of everydayBrowserTargets()) {
-      if (gen !== this.lifecycle) throw new Error(STOPPED_DURING_START);
+      if (gen !== this.lifecycle) throw new Error(stoppedDuringStart());
       const port = readDevToolsPort(target.profileDir);
       if (port === undefined) continue;
       if (await isCdpReady(port)) {
         // stop() 在探活期间发生：不得写 debugPort / 不得留这条新连接。
-        if (gen !== this.lifecycle) throw new Error(STOPPED_DURING_START);
+        if (gen !== this.lifecycle) throw new Error(stoppedDuringStart());
         this.debugPort = port;
         log.info('browser.host', 'everyday chrome attached', {
           label: target.label,
@@ -113,7 +118,10 @@ export class EverydayBrowserHost implements BrowserHostLike {
     const targets = everydayBrowserTargets();
     if (!targets.length) {
       throw new Error(
-        '未找到可用的日常浏览器。请安装 Chrome/Edge 后重试，或改用「受管浏览器」模式（独立 profile）。',
+        L(
+          '未找到可用的日常浏览器。请安装 Chrome/Edge 后重试，或改用「受管浏览器」模式（独立 profile）。',
+          'No supported everyday browser found. Install Chrome/Edge and retry, or switch to Managed Browser mode (isolated profile).',
+        ),
       );
     }
     return targets.reduce((best, t) => (profileMtimeMs(t.profileDir) > profileMtimeMs(best.profileDir) ? t : best));
@@ -124,7 +132,7 @@ export class EverydayBrowserHost implements BrowserHostLike {
     if (gen !== this.lifecycle) {
       // stop() 在取端口期间发生：返回后不得再 spawn。
       log.info('browser.host', 'everyday start abandoned before spawn', { port });
-      throw new Error(STOPPED_DURING_START);
+      throw new Error(stoppedDuringStart());
     }
     const args = [
       `--remote-debugging-port=${port}`,
@@ -183,7 +191,7 @@ export class EverydayBrowserHost implements BrowserHostLike {
           if (gen !== this.lifecycle) {
             if (this.child === child) this.child = undefined;
             log.info('browser.host', 'everyday start abandoned after spawn', { port, pid: child.pid });
-            throw new Error(STOPPED_DURING_START);
+            throw new Error(stoppedDuringStart());
           }
           this.debugPort = port;
           log.info('browser.host', 'everyday devtools ready', { port });
@@ -192,7 +200,7 @@ export class EverydayBrowserHost implements BrowserHostLike {
         if (gen !== this.lifecycle) {
           if (this.child === child) this.child = undefined;
           log.info('browser.host', 'everyday start abandoned while waiting', { port, pid: child.pid });
-          throw new Error(STOPPED_DURING_START);
+          throw new Error(stoppedDuringStart());
         }
         if (child.exitCode !== null || child.signalCode !== null) {
           if (this.child === child) this.child = undefined;
@@ -201,7 +209,12 @@ export class EverydayBrowserHost implements BrowserHostLike {
         if (Date.now() > deadline) {
           killEngineTree(child);
           if (this.child === child) this.child = undefined;
-          throw new Error(`日常浏览器调试端口 ${port} ${READY_TIMEOUT_MS}ms 内未就绪`);
+          throw new Error(
+            L(
+              `日常浏览器调试端口 ${port} ${READY_TIMEOUT_MS}ms 内未就绪`,
+              `Everyday browser debugging port ${port} was not ready within ${READY_TIMEOUT_MS}ms`,
+            ),
+          );
         }
         await sleep(250);
       }
@@ -237,12 +250,16 @@ function readDevToolsPort(profileDir: string): number | undefined {
 
 /** 启动失败（通常是单实例锁）的可操作提示。 */
 function launchHint(target: BrowserSpec, stderrTail: string): string {
-  const base =
+  const base = L(
     `无法启动日常浏览器（${target.label}）：${target.profileDir} 可能已被正在运行的浏览器占用。` +
-    '请二选一：① 关闭该浏览器的所有窗口（含托盘/后台进程）后重试；' +
-    '② 浏览器保持运行，在 chrome://inspect/#remote-debugging 打开「允许远程调试」（Chrome 144+）后重试。';
+      '请二选一：① 关闭该浏览器的所有窗口（含托盘/后台进程）后重试；' +
+      '② 浏览器保持运行，在 chrome://inspect/#remote-debugging 打开「允许远程调试」（Chrome 144+）后重试。',
+    `Unable to launch everyday browser (${target.label}): ${target.profileDir} may already be in use by a running browser. ` +
+      'Choose one: (1) close all windows/background processes of that browser and retry; or ' +
+      '(2) keep it running, enable "Allow remote debugging" at chrome://inspect/#remote-debugging (Chrome 144+), and retry.',
+  );
   const tail = stderrTail.trim().slice(-300);
-  return tail ? `${base} 浏览器 stderr 尾部：${tail}` : base;
+  return tail ? L(`${base} 浏览器 stderr 尾部：${tail}`, `${base} Browser stderr tail: ${tail}`) : base;
 }
 
 /** sleep 已下沉 util/async（browser ×3 / computer / remote 共用唯一实现）。 */

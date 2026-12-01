@@ -7,6 +7,7 @@ import {
   type AntigravityCatalogModelView,
 } from '@shared/antigravity';
 
+import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { sleep } from '../../util/async';
 import { withDeadline } from '../../util/async';
@@ -335,7 +336,10 @@ export function warmAntigravityCatalog(options: AntigravityCatalogProbeOptions =
     } catch (error) {
       const auth = isAntigravityAuthRequired(error);
       const message = auth
-        ? 'Antigravity CLI 未登录：请先运行 agy acp --login 完成官方登录'
+        ? L(
+            'Antigravity CLI 未登录：请先运行 agy acp --login 完成官方登录',
+            'Antigravity CLI is not signed in: run `agy acp --login` first to complete sign-in',
+          )
         : error instanceof Error ? error.message : String(error);
       if (generations.get(cliIdentity) === currentGeneration) failedAt.set(cliIdentity, Date.now());
       compatAudit.record('antigravity', 'protocol-mismatch', auth ? 'catalog auth required' : 'catalog probe failed', message);

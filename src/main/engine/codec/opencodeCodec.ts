@@ -48,10 +48,17 @@ import {
   type NativeCodecStats,
 } from './types';
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages, type InlineImageData } from './inlineImages';
-import { answeredLabel, toolResultBody, userMessageTextWithSelections } from './nativeShared';
-
-/** 未完成/失败工具的 output 前置标记（与 claudeCodec / codexCodec / ompCodec **同口径**）。 */
-const UNFINISHED_MARK = '（未完成/被中断）';
+import {
+  appendPlainAttachments,
+  formatAskUserNote,
+  formatErrorNote,
+  formatPermissionNote,
+  formatPlanNote,
+  noOutputMark,
+  toolResultBody,
+  unfinishedMark,
+  userMessageTextWithSelections,
+} from './nativeShared';
 
 /** 历史回合的 `agent` 标签：真实值与探针合成值都是 `build`。 */
 const OC_AGENT = 'build';
@@ -340,7 +347,7 @@ export function encodeOpencodeImport(
         stats.imagesSkipped += skippedImages;
         documentsInlined += nativeDocs.length;
         const baseText = userMessageTextWithSelections(m);
-        const text = plain.length ? `${baseText}\n（附件: ${plain.join(', ')}）` : baseText;
+        const text = appendPlainAttachments(baseText, plain);
         // 纯图/纯文档消息（无正文但附件在）**照样发**；全部为空才跳过（不产生幽灵消息）。
         if (!text.trim() && !images.length && !nativeDocs.length) break;
         emitUser(text, images, nativeDocs);
@@ -373,13 +380,15 @@ export function encodeOpencodeImport(
         if (!tool) break; // toolKind:'think' → 整条跳过
         const done = m.status === 'completed' || m.status === 'failed';
         const body = toolResultBody(m);
+        const unfinished = unfinishedMark();
+        const empty = noOutputMark();
         const output = subagent
-          ? subagentResultText(m, { unfinished: UNFINISHED_MARK, empty: '（无输出）' })
+          ? subagentResultText(m, { unfinished, empty })
           : done
-            ? body || '（无输出）'
+            ? body || empty
             : body
-              ? `${UNFINISHED_MARK}\n\n${body}`
-              : UNFINISHED_MARK;
+              ? `${unfinished}\n\n${body}`
+              : unfinished;
         if (m.status !== 'completed') toolErrorsAsCompleted++;
         const ran = at();
         emitAssistant([
@@ -402,20 +411,19 @@ export function encodeOpencodeImport(
       }
       case 'plan': {
         if (m.id !== lastPlanId) break; // 中间态计划快照：被取代，跳过
-        const box = { pending: '[ ]', in_progress: '[~]', completed: '[x]' } as const;
-        note(`【计划】\n${m.entries.map((e) => `  ${box[e.status]} ${e.content}`).join('\n')}`);
+        note(formatPlanNote(m.entries));
         break;
       }
       case 'permission': {
-        note(`【权限】${m.title} → ${answeredLabel(m.options, m.answeredOptionId)}`);
+        note(formatPermissionNote(m));
         break;
       }
       case 'ask_user': {
-        note(`【AI 提问】${m.question} → 用户回答: ${m.answeredNote ?? answeredLabel(m.options, m.answeredOptionId)}`);
+        note(formatAskUserNote(m));
         break;
       }
       case 'error': {
-        note(`【错误】${m.message}`);
+        note(formatErrorNote(m.message));
         break;
       }
       case 'turn_end': {

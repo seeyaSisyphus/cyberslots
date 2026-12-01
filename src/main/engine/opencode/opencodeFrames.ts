@@ -17,6 +17,7 @@ import { numOrZero as num } from '@shared/jsonNarrow';
 import { isBuiltinMcpTool } from '@shared/mcpToolName';
 import type { ToolCallContent } from '@shared/types';
 
+import { L } from '../../i18n';
 import { TODO_TOOL } from './opencodeProtocol';
 
 type Json = Record<string, unknown>;
@@ -48,7 +49,13 @@ export function toolResultText(d: Json): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
   return (content as Json[])
-    .map((c) => (c.type === 'text' ? String(c.text ?? '') : c.type === 'file' ? `[文件] ${String(c.uri ?? c.name ?? '')}` : ''))
+    .map((c) =>
+      c.type === 'text'
+        ? String(c.text ?? '')
+        : c.type === 'file'
+          ? `${L('[文件]', '[File]')} ${String(c.uri ?? c.name ?? '')}`
+          : '',
+    )
     .filter(Boolean)
     .join('\n');
 }

@@ -144,9 +144,15 @@ export function clampedQuote(s: string, max = 80): string {
 export const annotationCache = new Map<string, PlanAnnotation[]>();
 
 /** 批注清单 → prompt 列表文本（锚定的带「」引文，自由附言直接上行）。 */
-export function buildAnnotationList(annotations: PlanAnnotation[]): string {
+export function buildAnnotationList(annotations: PlanAnnotation[], lang: 'zh' | 'en' = 'zh'): string {
   return annotations
-    .map((a, i) => (a.selectedText ? `${i + 1}. 「${a.selectedText}」— ${a.comment}` : `${i + 1}. ${a.comment}`))
+    .map((a, i) =>
+      a.selectedText
+        ? lang === 'en'
+          ? `${i + 1}. "${a.selectedText}" — ${a.comment}`
+          : `${i + 1}. 「${a.selectedText}」— ${a.comment}`
+        : `${i + 1}. ${a.comment}`,
+    )
     .join('\n');
 }
 

@@ -298,7 +298,7 @@ export function buildPromptInput(text: string, attachments?: string[]): CodexJso
     if (/\.(png|jpe?g|gif|webp)$/i.test(path) && isReadableFile(path)) {
       input.push({ type: 'localImage', path });
     } else {
-      input.push({ type: 'text', text: `[附件] ${path}` });
+      input.push({ type: 'text', text: `${L('[附件]', '[Attachment]')} ${path}` });
     }
   }
   return input;

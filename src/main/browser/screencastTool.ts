@@ -26,6 +26,7 @@ import type { BrowserToolDef } from "./policy";
 import type { CapturedImageResult, ScreenshotCaptureOptions } from "./screenshot";
 import { textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
 import type { PageRef } from "./pageRef";
+import { L } from "../i18n";
 
 export type RecordingFormat = "html" | "mjpeg" | "mp4" | "webm" | "frames" | "png";
 
@@ -165,18 +166,18 @@ export function inferRecordingFormat(filePath: string | undefined, explicitForma
 
 export function validateScreencastStartArgs(args: Record<string, unknown>): string | undefined {
   if (args.format !== undefined && !isRecordingFormat(args.format)) {
-    return "screencast_start 的 format 需为 html/mjpeg/mp4/webm/frames/png";
+    return L("screencast_start 的 format 需为 html/mjpeg/mp4/webm/frames/png", "screencast_start format must be html/mjpeg/mp4/webm/frames/png");
   }
   if (
     args.filePath !== undefined &&
     (typeof args.filePath !== "string" || !args.filePath.trim() || args.filePath.includes("\0"))
   ) {
-    return "screencast_start 的 filePath 需为非空合法路径";
+    return L("screencast_start 的 filePath 需为非空合法路径", "screencast_start filePath must be a valid non-empty path");
   }
   const intRange = (val: unknown, name: string, min: number, max: number): string | undefined => {
     if (val === undefined) return undefined;
     if (typeof val !== "number" || !Number.isInteger(val) || val < min || val > max) {
-      return `screencast_start 的 ${name} 需为 ${min}-${max} 的整数`;
+      return L(`screencast_start 的 ${name} 需为 ${min}-${max} 的整数`, `screencast_start ${name} must be an integer between ${min} and ${max}`);
     }
     return undefined;
   };
@@ -186,20 +187,20 @@ export function validateScreencastStartArgs(args: Record<string, unknown>): stri
     intRange(args.quality, "quality", 10, 100) ??
     intRange(args.intervalMs, "intervalMs", 50, 5000) ??
     (args.showOverlay !== undefined && typeof args.showOverlay !== "boolean"
-      ? "screencast_start 的 showOverlay 需要布尔值"
+      ? L("screencast_start 的 showOverlay 需要布尔值", "screencast_start showOverlay must be a boolean")
       : undefined)
   );
 }
 
 export function validateScreencastStopArgs(args: Record<string, unknown>): string | undefined {
   if (args.format !== undefined && !isRecordingFormat(args.format)) {
-    return "screencast_stop 的 format 需为 html/mjpeg/mp4/webm/frames/png";
+    return L("screencast_stop 的 format 需为 html/mjpeg/mp4/webm/frames/png", "screencast_stop format must be html/mjpeg/mp4/webm/frames/png");
   }
   if (
     args.filePath !== undefined &&
     (typeof args.filePath !== "string" || !args.filePath.trim() || args.filePath.includes("\0"))
   ) {
-    return "screencast_stop 的 filePath 需为非空合法路径";
+    return L("screencast_stop 的 filePath 需为非空合法路径", "screencast_stop filePath must be a valid non-empty path");
   }
   return undefined;
 }
@@ -207,11 +208,19 @@ export function validateScreencastStopArgs(args: Record<string, unknown>): strin
 export function summarizeScreencastArgs(toolName: string, args: Record<string, unknown>): string {
   const fmt = typeof args.format === "string" ? args.format : undefined;
   const path = typeof args.filePath === "string" && args.filePath.trim() ? args.filePath.trim() : undefined;
-  const extra = [fmt, path ? `file=${pathBaseName(path)}` : undefined, fmt === "frames" ? undefined : "+首末帧"].filter(Boolean).join(" ");
+  const extra = [
+    fmt,
+    path ? `file=${pathBaseName(path)}` : undefined,
+    fmt === "frames" ? undefined : L("+首末帧", "+first/last frames"),
+  ].filter(Boolean).join(" ");
   if (toolName === "screencast_start") {
-    return extra ? `开始录制页面视频（${extra}）` : "开始录制页面视频";
+    return extra
+      ? L(`开始录制页面视频（${extra}）`, `Start page screencast (${extra})`)
+      : L("开始录制页面视频", "Start page screencast");
   }
-  return extra ? `停止录制并导出视频（${extra}）` : "停止录制并导出视频";
+  return extra
+    ? L(`停止录制并导出视频（${extra}）`, `Stop screencast & export (${extra})`)
+    : L("停止录制并导出视频", "Stop screencast & export");
 }
 
 function uniqueSampleFramePath(candidate: string): string {
@@ -222,7 +231,7 @@ function uniqueSampleFramePath(candidate: string): string {
     const next = `${stem}-${index}${extension}`;
     if (!existsSync(next)) return next;
   }
-  throw new Error(`样本帧路径均已占用：${basename(candidate)}`);
+  throw new Error(L(`样本帧路径均已占用：${basename(candidate)}`, `Sample frame paths all occupied: ${basename(candidate)}`));
 }
 
 function decimateFrames(frames: AgentRecordingFrame[]): { kept: AgentRecordingFrame[]; bytes: number; dropped: number } {
@@ -422,7 +431,7 @@ function encodeWithFfmpeg(
         /* ignore */
       }
       cleanupTmp();
-      reject(new Error("录制已中止"));
+      reject(new Error(L("录制已中止", "Recording aborted")));
     };
     session.abortEncode = finishAbort;
     const timer = setTimeout(() => {
@@ -460,7 +469,7 @@ function encodeWithFfmpeg(
       session.abortEncode = undefined;
       if (session.disposed) {
         cleanupTmp();
-        reject(new Error("录制已中止"));
+        reject(new Error(L("录制已中止", "Recording aborted")));
         return;
       }
       if (code === 0) {
@@ -468,7 +477,7 @@ function encodeWithFfmpeg(
           const lst = lstatSync(targetPath);
           if (lst.isSymbolicLink() || !lst.isFile()) {
             cleanupTmp();
-            reject(new Error("目标路径不是普通文件"));
+            reject(new Error(L("目标路径不是普通文件", "Target path is not a regular file")));
             return;
           }
         } catch (err) {
@@ -512,7 +521,13 @@ export async function runScreencastStart(
   approvedSavePath?: string,
 ): Promise<PageToolResult> {
   if (ref.recording) {
-    return textResult("当前会话已有录制进行中，请先调用 screencast_stop 导出或结束当前录制", true);
+    return textResult(
+      L(
+        "当前会话已有录制进行中，请先调用 screencast_stop 导出或结束当前录制",
+        "A recording is already in progress in this session; call screencast_stop first",
+      ),
+      true,
+    );
   }
   const profile: ScreencastProfile = {
     maxWidth: typeof args.maxWidth === "number" ? args.maxWidth : 1280,
@@ -575,12 +590,24 @@ export async function runScreencastStart(
   } catch (err) {
     if (ref.recording === session) ref.recording = undefined;
     await cast.stop().catch(() => undefined);
-    return textResult(`启动录制失败：${err instanceof Error ? err.message : String(err)}`, true);
+    return textResult(
+      L(
+        `启动录制失败：${err instanceof Error ? err.message : String(err)}`,
+        `Failed to start screencast: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+      true,
+    );
   }
   if (session.disposed || ref.recording !== session) {
     if (ref.recording === session) ref.recording = undefined;
     await cast.stop().catch(() => undefined);
-    return textResult("录制启动期间会话已关闭或切换，动作已中止", true);
+    return textResult(
+      L(
+        "录制启动期间会话已关闭或切换，动作已中止",
+        "Session closed or switched while starting screencast; action aborted",
+      ),
+      true,
+    );
   }
 
   return textResult(
@@ -590,6 +617,13 @@ export async function runScreencastStart(
       format,
       profile,
     }),
+  );
+}
+
+function abortedScreencastResult(): PageToolResult {
+  return textResult(
+    L("录制导出已因会话回收或页签关闭而中止", "Screencast export aborted due to session cleanup or tab closure"),
+    true,
   );
 }
 
@@ -603,17 +637,21 @@ export async function runScreencastStop(
 ): Promise<PageToolResult> {
   const session = ref.recording;
   if (!session) {
-    return textResult("当前没有进行中的录制，请先调用 screencast_start", true);
+    return textResult(
+      L("当前没有进行中的录制，请先调用 screencast_start", "No active recording; call screencast_start first"),
+      true,
+    );
   }
   if (session.stopping) {
-    return textResult("当前录制正在停止与导出，请稍后再试", true);
+    return textResult(
+      L("当前录制正在停止与导出，请稍后再试", "Screencast is currently stopping and exporting; retry shortly"),
+      true,
+    );
   }
   session.stopping = true;
   try {
     await session.cast.stop().catch(() => undefined);
-    if (session.disposed) {
-      return textResult("录制导出已因会话回收或页签关闭而中止", true);
-    }
+    if (session.disposed) return abortedScreencastResult();
 
     const chosenPath = approvedSavePath ?? session.defaultFilePath;
     let format: RecordingFormat = isRecordingFormat(args.format)
@@ -648,9 +686,7 @@ export async function runScreencastStop(
             }
           ).screenshot?.(wantPng ? { type: "png" } : { type: "jpeg", quality: session.profile.quality });
         }
-        if (session.disposed) {
-          return textResult("录制导出已因会话回收或页签关闭而中止", true);
-        }
+        if (session.disposed) return abortedScreencastResult();
         if (buf && buf.byteLength > 0) {
           const size = pngOrJpegSize(buf);
           session.frames.push({
@@ -666,11 +702,12 @@ export async function runScreencastStop(
         /* 兜底单帧失败则继续判空 */
       }
     }
-    if (session.disposed) {
-      return textResult("录制导出已因会话回收或页签关闭而中止", true);
-    }
+    if (session.disposed) return abortedScreencastResult();
     if (session.frames.length === 0) {
-      return textResult("录制结束，但未捕获到任何画面帧", true);
+      return textResult(
+        L("录制结束，但未捕获到任何画面帧", "Recording finished, but no frames were captured"),
+        true,
+      );
     }
 
     const admitOrFallback = (
@@ -687,7 +724,12 @@ export async function runScreencastStop(
     let outPath = chosenPath ?? defaultOutputPath(sessionId, format, defaultSaveDir);
     if (chosenPath) {
       const check = admitOrFallback(outPath, format === "frames", true, format === "frames");
-      if (!check.ok) return textResult(`保存录制文件被拒绝（${check.reason}）`, true);
+      if (!check.ok) {
+        return textResult(
+          L(`保存录制文件被拒绝（${check.reason}）`, `Saving screencast rejected (${check.reason})`),
+          true,
+        );
+      }
       outPath = check.path;
     }
     let fallbackReason: string | undefined;
@@ -700,16 +742,23 @@ export async function runScreencastStop(
       try {
         await encodeWithFfmpeg(session, session.frames, format, outPath, fps);
       } catch (err) {
-        if (session.disposed) {
-          return textResult("录制导出已因会话回收或页签关闭而中止", true);
-        }
-        fallbackReason = `ffmpeg 编码不可用（${err instanceof Error ? err.message : String(err)}），已自动降级为独立 HTML 回放器`;
+        if (session.disposed) return abortedScreencastResult();
+        fallbackReason = L(
+          `ffmpeg 编码不可用（${err instanceof Error ? err.message : String(err)}），已自动降级为独立 HTML 回放器`,
+          `ffmpeg encoding unavailable (${err instanceof Error ? err.message : String(err)}); fell back to standalone HTML replay`,
+        );
         format = "html";
         const htmlCandidate = /\.(mp4|webm)$/i.test(outPath) ? outPath.replace(/\.(mp4|webm)$/i, ".html") : `${outPath}.html`;
         if (chosenPath) {
           const htmlCheck = admitOrFallback(htmlCandidate, false, true);
           if (!htmlCheck.ok) {
-            return textResult(`ffmpeg 编码失败且降级 HTML 保存被拒绝（${htmlCheck.reason}）`, true);
+            return textResult(
+              L(
+                `ffmpeg 编码失败且降级 HTML 保存被拒绝（${htmlCheck.reason}）`,
+                `ffmpeg encoding failed and fallback HTML save was denied (${htmlCheck.reason})`,
+              ),
+              true,
+            );
           }
           outPath = htmlCheck.path;
         } else {
@@ -718,9 +767,7 @@ export async function runScreencastStop(
       }
     }
 
-    if (session.disposed) {
-      return textResult("录制导出已因会话回收或页签关闭而中止", true);
-    }
+    if (session.disposed) return abortedScreencastResult();
 
     let writtenFramePaths: string[] | undefined;
     let exportedManifestPath: string | undefined;
@@ -752,9 +799,7 @@ export async function runScreencastStop(
           /* 若实时 PNG 补抓失败，保留已有末帧字节 */
         }
       }
-      if (session.disposed) {
-        return textResult("录制导出已因会话回收或页签关闭而中止", true);
-      }
+      if (session.disposed) return abortedScreencastResult();
       pngSizeOverride = pngOrJpegSize(pngBuf);
       writeAtomicBinary(outPath, pngBuf);
     } else if (format === "frames") {
@@ -774,7 +819,12 @@ export async function runScreencastStop(
         let framePath = join(outPath, name);
         if (chosenPath) {
           const v = admitOrFallback(framePath, false, true);
-          if (!v.ok) return textResult(`保存帧文件被拒绝（${v.reason}）`, true);
+          if (!v.ok) {
+            return textResult(
+              L(`保存帧文件被拒绝（${v.reason}）`, `Saving frame file rejected (${v.reason})`),
+              true,
+            );
+          }
           framePath = v.path;
         }
         writeAtomicBinary(framePath, f.data);
@@ -791,7 +841,12 @@ export async function runScreencastStop(
       let manifestPath = join(outPath, "manifest.json");
       if (chosenPath) {
         const mv = admitOrFallback(manifestPath, false, true);
-        if (!mv.ok) return textResult(`保存录制清单被拒绝（${mv.reason}）`, true);
+        if (!mv.ok) {
+          return textResult(
+            L(`保存录制清单被拒绝（${mv.reason}）`, `Saving screencast manifest rejected (${mv.reason})`),
+            true,
+          );
+        }
         manifestPath = mv.path;
       }
       exportedManifestPath = manifestPath;
@@ -837,14 +892,23 @@ export async function runScreencastStop(
           let target = uniqueSampleFramePath(candidate);
           if (chosenPath) {
             const checked = admitOrFallback(target, false, true);
-            if (!checked.ok) return sidecarFailure(`保存样本帧被拒绝（${checked.reason}）`);
+            if (!checked.ok) {
+              return sidecarFailure(
+                L(`保存样本帧被拒绝（${checked.reason}）`, `Saving sample frame rejected (${checked.reason})`),
+              );
+            }
             target = checked.path;
           }
           writeAtomicBinary(target, frame.data);
           if (index === 0) firstFramePath = target;
           else lastFramePath = target;
         } catch (err) {
-          return sidecarFailure(`保存样本帧失败：${err instanceof Error ? err.message : String(err)}`);
+          return sidecarFailure(
+            L(
+              `保存样本帧失败：${err instanceof Error ? err.message : String(err)}`,
+              `Failed to save sample frame: ${err instanceof Error ? err.message : String(err)}`,
+            ),
+          );
         }
       }
     }

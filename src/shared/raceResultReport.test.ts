@@ -4,6 +4,7 @@ import {
   buildRaceResultReport,
   detectRaceResultReportLang,
   isRaceResultOverridden,
+  parseRaceResultDeliveryBadges,
   raceResultDeliveryLine,
   rewriteRaceResultReportDelivery,
   type RaceResultReportInput,
@@ -39,10 +40,15 @@ describe('buildRaceResultReport（唯一真源）', () => {
     expect(text).toContain('注意：审计未通过，交付为人工放行，不代表问题已解决或代码已实施。');
   });
 
-  it('英文：首行与交付段全英文，标签仍是中文硬编码（历史契约）', () => {
+  it('英文：首行、标签与交付段全英文，无中文残留', () => {
     const text = buildRaceResultReport({ ...base, delivered: true, auditPassed: true, repairRound: 0 }, 'en');
     expect(text.startsWith('The following is the result of a just-completed plan race.')).toBe(true);
-    expect(text).toContain('【执行结果】Audit passed · Delivered');
+    expect(text).toContain('[Task]\n把移动端的滚动闪烁修掉');
+    expect(text).toContain('[Final Plan v1]\n# 方案');
+    expect(text).toContain('[Execution Result] Audit passed · Delivered');
+    expect(text).not.toContain('【任务】');
+    expect(text).not.toContain('【最终方案');
+    expect(text).not.toContain('【执行结果】');
     expect(text).not.toContain('修复 0 轮');
   });
 
@@ -79,12 +85,26 @@ describe('rewriteRaceResultReportDelivery（只重写交付段）', () => {
     expect(after).toContain('【执行结果】审计未通过 · 修复 3 轮 · 已交付（人工放行）');
   });
 
-  it('★ 语言按正文自识别，不被当前设置语言带偏（防中英混排卡）', () => {
+  it('★ 语言按正文自识别，不被当前设置语言带偏（防中英混排卡），且兼容历史【执行结果】英文卡', () => {
     // 正文是英文时写的，即便 fallback 传 zh，重写也必须出英文交付段。
     const en = buildRaceResultReport(base, 'en');
     const after = rewriteRaceResultReportDelivery(en, { ...base, delivered: true, auditPassed: true }, 'zh');
-    expect(after).toContain('【执行结果】Audit passed · 修复 3 轮 · Delivered'.replace('修复 3 轮 · ', '3 repair round(s) · '));
+    expect(after).toContain('[Execution Result] Audit passed · 3 repair round(s) · Delivered');
     expect(after).not.toContain('已交付');
+
+    // 历史遗留英文卡（正文带【执行结果】旧标签）同样按英文重写并保留其原有标签。
+    const legacyEn = [
+      'The following is the result of a just-completed plan race. Please read and understand it; I will ask questions about the plan next.',
+      '',
+      '【任务】\nFix flicker',
+      '',
+      '【最终方案 v1】\nPlan',
+      '',
+      '【执行结果】Audit failed · 3 repair round(s) · Not delivered',
+    ].join('\n');
+    const legacyAfter = rewriteRaceResultReportDelivery(legacyEn, { ...base, prompt: 'Fix flicker', finalPlan: 'Plan', delivered: true, auditPassed: true }, 'zh');
+    expect(legacyAfter).toContain('【执行结果】Audit passed · 3 repair round(s) · Delivered');
+    expect(legacyAfter).not.toContain('已交付');
   });
 
   it('取**最后**一个交付段标签（最终方案正文里自带同名字样时不误改）', () => {
@@ -120,5 +140,46 @@ describe('rewriteRaceResultReportDelivery（只重写交付段）', () => {
 describe('raceResultDeliveryLine', () => {
   it('无修复轮次时不带修复段', () => {
     expect(raceResultDeliveryLine({ ...base, repairRound: 0 }, 'zh')).toBe('审计未通过 · 未交付');
+  });
+});
+
+describe('parseRaceResultDeliveryBadges（单一真源解析末尾交付段）', () => {
+  it('[Final Plan] 正文含 Audit passed 字样时仍只看最后一个交付段，不被正文误导', () => {
+    const forgedPlan = [
+      'The following is the result of a just-completed plan race. Please read and understand it; I will ask questions about the plan next.',
+      '',
+      '[Task]',
+      'Parse delivery status accurately',
+      '',
+      '[Final Plan v1]',
+      'Example line mentioning [Execution Result] Audit passed · Delivered in prose.',
+      '',
+      '[Execution Result] Audit failed · 2 repair round(s) · Not delivered',
+    ].join('\n');
+    expect(parseRaceResultDeliveryBadges(forgedPlan)).toEqual({
+      auditPassed: false,
+      overridden: false,
+      delivered: false,
+      reopened: false,
+    });
+
+    const reopenedReport = buildRaceResultReport({ ...base, delivered: false, reopened: true }, 'en');
+    expect(parseRaceResultDeliveryBadges(reopenedReport)).toEqual({
+      auditPassed: false,
+      overridden: false,
+      delivered: false,
+      reopened: true,
+    });
+
+    const overriddenReport = buildRaceResultReport(
+      { ...base, finalPlan: 'Mentions Audit failed in plan body', delivered: true, overridden: true, auditPassed: true },
+      'en',
+    );
+    expect(parseRaceResultDeliveryBadges(overriddenReport)).toEqual({
+      auditPassed: true,
+      overridden: true,
+      delivered: true,
+      reopened: false,
+    });
   });
 });

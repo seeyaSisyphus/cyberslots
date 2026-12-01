@@ -14,6 +14,7 @@ import type { VertexCredentials } from '@shared/stt';
 import { normalizePrivateKeyPem } from '@shared/stt';
 import { net } from 'electron';
 import { log } from '../../log/logger';
+import { L } from '../../i18n';
 
 // 解析与归一化是平台无关纯逻辑，单一实现放在 @shared/stt（桌面渲染层也要用）。
 // 此处 re-export 保持既有调用点（rpcHandler / settings / 测试）不变。
@@ -85,7 +86,7 @@ export function createVertexJwtAssertion(
     return `${unsignedToken}.${base64UrlEncode(signature)}`;
   } catch (err) {
     log.error(SCOPE, 'RSA-SHA256 JWT 签名失败，请检查 private_key 是否正确', {}, err);
-    throw new Error(`私钥签名失败: ${(err as Error).message}`);
+    throw new Error(L(`私钥签名失败: ${(err as Error).message}`, `Private key signing failed: ${(err as Error).message}`));
   }
 }
 
@@ -129,21 +130,41 @@ export async function getVertexAccessToken(
   } catch (err) {
     clearTimeout(timeout);
     if (err instanceof Error && err.name === 'AbortError') {
-      throw new Error('Google OAuth2 Token 请求超时，请检查网络连接');
+      throw new Error(
+        L(
+          'Google OAuth2 Token 请求超时，请检查网络连接',
+          'Google OAuth2 token request timed out; check your network connection',
+        ),
+      );
     }
-    throw new Error(`Google OAuth2 Token 请求失败: ${(err as Error).message}`);
+    throw new Error(
+      L(
+        `Google OAuth2 Token 请求失败: ${(err as Error).message}`,
+        `Google OAuth2 token request failed: ${(err as Error).message}`,
+      ),
+    );
   }
   clearTimeout(timeout);
 
   if (!res.ok) {
     const errText = await res.text();
     log.error(SCOPE, 'Google OAuth2 Token 交换失败', { status: res.status, errText });
-    throw new Error(`Google OAuth2 Token 交换失败 (${res.status}): ${errText}`);
+    throw new Error(
+      L(
+        `Google OAuth2 Token 交换失败 (${res.status}): ${errText}`,
+        `Google OAuth2 token exchange failed (${res.status}): ${errText}`,
+      ),
+    );
   }
 
   const data = (await res.json()) as { access_token?: string; expires_in?: number };
   if (!data.access_token) {
-    throw new Error('Google OAuth2 返回数据中缺少 access_token');
+    throw new Error(
+      L(
+        'Google OAuth2 返回数据中缺少 access_token',
+        'Google OAuth2 response is missing access_token',
+      ),
+    );
   }
 
   const expiresInMs = (data.expires_in ?? 3600) * 1000;

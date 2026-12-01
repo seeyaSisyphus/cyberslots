@@ -1,4 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { setMainLang } from "../i18n";
 
 import { WebAgentBridgeHost, type WebAgentBridgeEnv } from "./webAgentBridgeHost";
 import { WebBrowserService } from "./WebBrowserService";
@@ -369,5 +371,31 @@ describe("WebAgentBridgeHost 目标页截图证据", () => {
     );
     expect(mainSubs).toEqual([]);
     expect(h.tab.consoleErrorEntries?.some((e) => e.text.includes("[SW]") && e.text.includes("Uncaught Boom"))).toBe(true);
+  });
+
+  describe("WebAgentBridgeHost (English localization)", () => {
+    afterEach(() => {
+      setMainLang("zh");
+    });
+
+    it("mainLang=en 时截图空帧、超限与 WebP 裁剪回退抛出英文错误", async () => {
+      setMainLang("en");
+      const h = harness("agent");
+      // 1) WebP + 尺寸不匹配时触发本地裁剪不支持错误
+      await expect(
+        h.host.agentCaptureJpeg(7, { format: "webp", clip: { x: 0, y: 0, width: 100, height: 100 } }),
+      ).rejects.toThrow(
+        "INVALID_CLIP: Host did not return a clipped image, and WebP local crop fallback is unsupported",
+      );
+
+      // 2) 前台可见页无 debugger → 抛出 CAPTURE_EMPTY
+      const failHost = harness("agent");
+      failHost.g.activeTabId = failHost.tab.id;
+      (failHost.tab.view as unknown as { getBounds: () => unknown }).getBounds = () => ({ x: 0, y: 0, width: 800, height: 600 });
+      (failHost.host as unknown as { env: { ensureDebugger: () => Promise<null> } }).env.ensureDebugger = async () => null;
+      await expect(failHost.host.agentCaptureJpeg(7, { quality: 60 })).rejects.toThrow(
+        "CAPTURE_EMPTY: Screenshot capture failed or returned an empty frame",
+      );
+    });
   });
 });

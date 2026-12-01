@@ -29,6 +29,7 @@ import { promisify } from 'node:util';
 import { app } from 'electron';
 
 import { killEngineTree } from '../engine/killTree';
+import { L } from '../i18n';
 import { log } from '../log/logger';
 import {
   getManagedChildrenRegistryPath,
@@ -37,7 +38,7 @@ import {
   unregisterDarwinManagedChild,
 } from '../platform/processOwnership';
 import { writeJsonAtomicSync } from '../util/atomicFile';
-import { hasX11Display, isWaylandSession } from './platform';
+import { assertSupportedComputerPlatform, hasX11Display, isWaylandSession } from './platform';
 
 const execFileAsync = promisify(execFile);
 
@@ -122,7 +123,7 @@ export class ComputerHost {
   private async start(): Promise<void> {
     const gen = ++this.lifecycleGen;
     const plan = await this.sidecarPlan();
-    if (gen !== this.lifecycleGen) throw new Error('桌面侧车启动已取消');
+    if (gen !== this.lifecycleGen) throw new Error(L('桌面侧车启动已取消', 'Desktop sidecar startup was canceled'));
     const child = spawn(plan.command, plan.args, {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -165,7 +166,14 @@ export class ComputerHost {
       this.ready = false;
       this.crashed = true;
       log.warn(SCOPE, 'sidecar exited', { code, pid: child.pid });
-      this.rejectAll(new Error(`桌面侧车已退出（code=${code ?? '?'}）${stderrTail ? `：${stderrTail.slice(-300)}` : ''}`));
+      this.rejectAll(
+        new Error(
+          L(
+            `桌面侧车已退出（code=${code ?? '?'}）${stderrTail ? `：${stderrTail.slice(-300)}` : ''}`,
+            `Desktop sidecar exited (code=${code ?? '?'})${stderrTail ? `: ${stderrTail.slice(-300)}` : ''}`,
+          ),
+        ),
+      );
       this.exitHook?.();
     });
     child.once('error', (err) => {
@@ -194,7 +202,7 @@ export class ComputerHost {
     }
     if (gen !== this.lifecycleGen || this.child !== child) {
       killEngineTree(child);
-      throw new Error('桌面侧车启动已取消');
+      throw new Error(L('桌面侧车启动已取消', 'Desktop sidecar startup was canceled'));
     }
     this.ready = true;
     log.info(SCOPE, 'sidecar ready', { pid: child.pid });
@@ -203,14 +211,14 @@ export class ComputerHost {
   /** 向侧车发请求（默认超时按方法+平台分档，见 defaultRequestTimeoutMs；可由调用方覆盖）。 */
   call(method: string, params: Record<string, unknown>, timeoutMs?: number): Promise<unknown> {
     const child = this.child;
-    if (!child || this.crashed) return Promise.reject(new Error('桌面侧车未运行'));
+    if (!child || this.crashed) return Promise.reject(new Error(L('桌面侧车未运行', 'Desktop sidecar is not running')));
     const id = ++this.seq;
     const timeout = timeoutMs ?? defaultRequestTimeoutMs(method);
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         this.consecutiveTimeouts += 1;
-        reject(new Error(`侧车请求超时：${method}（${timeout}ms）`));
+        reject(new Error(L(`侧车请求超时：${method}（${timeout}ms）`, `Sidecar request timed out: ${method} (${timeout}ms)`)));
         // 看门狗：连续超时 = STA 线程楔死（进程活着但永不响应）——树杀让 exit
         // 事件收尾（rejectAll 其余挂起 + exitHook → 下次 ensure 自动重拉）。
         if (this.consecutiveTimeouts >= WATCHDOG_TIMEOUT_LIMIT && this.child === child && !this.crashed) {
@@ -245,7 +253,7 @@ export class ComputerHost {
     this.child = undefined;
     this.ready = false;
     this.crashed = false;
-    this.rejectAll(new Error('桌面侧车已停止'));
+    this.rejectAll(new Error(L('桌面侧车已停止', 'Desktop sidecar has stopped')));
     if (child) {
       log.info(SCOPE, 'stopping sidecar', { pid: child.pid });
       if (child.pid && (child.exitCode !== null || child.signalCode !== null)) {
@@ -310,7 +318,8 @@ export class ComputerHost {
     if (process.platform === 'darwin') {
       return planDarwinSidecar(this.sourceDir());
     }
-    throw new Error(`computer use 目前支持 Windows、macOS 与 Linux（X11 会话），当前平台 ${process.platform} 不支持，无法启动桌面侧车。`);
+    assertSupportedComputerPlatform('sidecar');
+    throw new Error('unreachable');
   }
 
   private runDir(): string {
@@ -329,7 +338,7 @@ export class ComputerHost {
   /** exe 存在且源码指纹未变则跳过编译，否则定位 csc.exe 编译。 */
   private async ensureCompiled(): Promise<string> {
     const src = join(this.sourceDir(), SOURCE_FILE);
-    if (!existsSync(src)) throw new Error(`桌面侧车源码缺失：${src}`);
+    if (!existsSync(src)) throw new Error(L(`桌面侧车源码缺失：${src}`, `Desktop sidecar source missing: ${src}`));
     const exe = join(this.runDir(), 'sidecar.exe');
     const stampFile = join(this.runDir(), 'sidecar.json');
     const s = statSync(src);
@@ -391,7 +400,7 @@ export class ComputerHost {
       const e = err as { stdout?: string; stderr?: string; message?: string };
       const detail = `${e.stdout ?? ''}${e.stderr ?? ''}`.trim() || e.message || String(err);
       log.error(SCOPE, 'sidecar compile failed', { csc }, err);
-      throw new Error(`桌面侧车编译失败：${detail.slice(0, 500)}`);
+      throw new Error(L(`桌面侧车编译失败：${detail.slice(0, 500)}`, `Failed to compile desktop sidecar: ${detail.slice(0, 500)}`));
     }
     writeJsonAtomicSync(stampFile, current);
     log.info(SCOPE, 'sidecar compiled', { exe });
@@ -414,7 +423,12 @@ function locateCsc(): string {
   for (const c of candidates) {
     if (existsSync(c)) return c;
   }
-  throw new Error('未找到 .NET Framework 4.x 编译器（csc.exe）—— computer use 依赖系统自带 .NET Framework，请确认 Windows 功能已启用。');
+  throw new Error(
+    L(
+      '未找到 .NET Framework 4.x 编译器（csc.exe）—— computer use 依赖系统自带 .NET Framework，请确认 Windows 功能已启用。',
+      '.NET Framework 4.x compiler (csc.exe) not found — computer use requires built-in .NET Framework; please ensure the Windows feature is enabled.',
+    ),
+  );
 }
 
 /**
@@ -430,21 +444,24 @@ export function planLinuxSidecar(
 ): SidecarPlan {
   if (isWaylandSession(env)) {
     throw new Error(
-      '当前为 Wayland 会话：Wayland 禁止全局键鼠注入与屏幕抓取，computer use 暂仅支持 X11 会话（可在登录界面选择 X11 会话后重试）。',
+      L(
+        '当前为 Wayland 会话：Wayland 禁止全局键鼠注入与屏幕抓取，computer use 暂仅支持 X11 会话（可在登录界面选择 X11 会话后重试）。',
+        'Current session is Wayland: Wayland blocks global input injection and screen capture. computer use currently only supports X11 sessions (switch to an X11 session at login and retry).',
+      ),
     );
   }
   if (!hasX11Display(env)) {
-    throw new Error('未检测到图形会话（DISPLAY 为空）—— computer use 需要 X11 桌面环境。');
+    throw new Error(L('未检测到图形会话（DISPLAY 为空）—— computer use 需要 X11 桌面环境。', 'No graphical session detected (DISPLAY is empty) — computer use requires an X11 desktop environment.'));
   }
   if (!deps.python3) {
-    throw new Error('缺少依赖 python3—— Linux 桌面侧车为 Python 脚本，请先安装（sudo apt install python3）。');
+    throw new Error(L('缺少依赖 python3—— Linux 桌面侧车为 Python 脚本，请先安装（sudo apt install python3）。', 'Missing dependency python3 — Linux desktop sidecar requires Python (install via `sudo apt install python3`).'));
   }
   if (!deps.xdotool) {
-    throw new Error('缺少依赖 xdotool—— Linux 桌面侧车的键鼠注入与窗口管理依赖它（sudo apt install xdotool）。');
+    throw new Error(L('缺少依赖 xdotool—— Linux 桌面侧车的键鼠注入与窗口管理依赖它（sudo apt install xdotool）。', 'Missing dependency xdotool — Linux desktop sidecar uses it for input injection and window management (install via `sudo apt install xdotool`).'));
   }
   const script = join(sourceDir, LINUX_SOURCE_FILE);
   if (!existsSync(script)) {
-    throw new Error(`桌面侧车脚本缺失：${script}`);
+    throw new Error(L(`桌面侧车脚本缺失：${script}`, `Desktop sidecar script missing: ${script}`));
   }
   return { command: 'python3', args: [script] };
 }
@@ -457,11 +474,11 @@ export function planDarwinSidecar(
   const osascriptPath = opts.osascriptPath ?? '/usr/bin/osascript';
   const fileExists = opts.fileExists ?? existsSync;
   if (!fileExists(osascriptPath)) {
-    throw new Error(`未找到 macOS osascript 解释器（${osascriptPath}），无法启动桌面侧车。`);
+    throw new Error(L(`未找到 macOS osascript 解释器（${osascriptPath}），无法启动桌面侧车。`, `macOS osascript interpreter not found (${osascriptPath}); cannot start desktop sidecar.`));
   }
   const script = join(sourceDir, DARWIN_SOURCE_FILE);
   if (!fileExists(script)) {
-    throw new Error(`桌面侧车脚本缺失：${script}`);
+    throw new Error(L(`桌面侧车脚本缺失：${script}`, `Desktop sidecar script missing: ${script}`));
   }
   return { command: osascriptPath, args: ['-l', 'JavaScript', script] };
 }

@@ -4,6 +4,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { setMainLang } from '../i18n';
 import { type UnifiedMessage } from '@shared/types';
 import { SEED_MAX_CHARS, SEED_OLD_TEXT_CAP, SEED_REPLAY_MAX_CHARS, SEED_TIGHT_RATIO, dropTailUser, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistoryFitted, serializeHistory, serializeHistoryWithStats , seedFittedDiagnostics, seedLadderDiagnostics, textSeedFits } from './historySeed';
 
@@ -584,3 +585,25 @@ describe('dropTailUser（原文安全重放）', () => {
   });
 });
 
+
+
+describe('historySeed (English localization)', () => {
+  it('serializes envelope and role headers in English when mainLang is en', () => {
+    setMainLang('en');
+    try {
+      const text = serializeHistory([
+        userMsg(['/tmp/shot.png'], 'inspect this'),
+        { kind: 'text', id: 'a1', turnId: -1, text: 'done', streaming: false, createdAt: Date.now() },
+      ]);
+      expect(text).toContain('The following is the prior conversation and execution history of this session');
+      expect(text).toContain('[User] inspect this');
+      expect(text).toContain('(Attachment: /tmp/shot.png)');
+      expect(text).toContain('[Assistant] done');
+      expect(text).toContain('All tool calls and file changes in this history have already been executed');
+      expect(text).not.toContain('【用户】');
+      expect(text).not.toContain('【助手】');
+    } finally {
+      setMainLang('zh');
+    }
+  });
+});

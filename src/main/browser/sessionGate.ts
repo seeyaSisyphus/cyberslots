@@ -7,8 +7,10 @@
 
 import type { Page } from "playwright-core";
 
+import { L } from "../i18n";
 import type { ActionScope, ActionScopeOutcome } from "./actionScope";
 import type { BuiltinTargetIdentity } from "./builtinTargetPlan";
+import { actionAbortedError } from "./toolResult";
 
 /** 单次 execute 的实例身份；outcome 与真实动作 settle 均不进入会话级暂存。 */
 export interface ActionPhase {
@@ -151,9 +153,7 @@ export class SessionGate {
   }
 
   abortError(): Error {
-    const err = new Error("动作已被中断（回合结束/会话回收/连接断开）");
-    err.name = "AbortError";
-    return err;
+    return actionAbortedError();
   }
 
   /** 登记一个真实动作；abort 只标记屏障，actionSettled 才摘除它。 */
@@ -214,7 +214,12 @@ export class SessionGate {
         barrier.aborted &&
         !barrier.settled
       ) {
-        throw new Error("上一浏览器动作仍在收口，请待其真实终态后重试");
+        throw new Error(
+          L(
+            "上一浏览器动作仍在收口，请待其真实终态后重试",
+            "Previous browser action is still settling; wait for it to finish and retry",
+          ),
+        );
       }
     }
   }

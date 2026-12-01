@@ -16,7 +16,9 @@
 import type { Dialog, Frame, Page } from "playwright-core";
 
 import { cutText, truncate } from "@shared/text";
+import { L, mainLang } from "../i18n";
 import { redactUrlForTool } from "../util/urlRedact";
+import { actionAbortedError } from "./toolResult";
 
 export type ActionKind =
   | "click"
@@ -161,11 +163,7 @@ function withCap(promise: Promise<unknown>, ms: number): Promise<void> {
   });
 }
 
-function abortError(): Error {
-  const err = new Error("动作已被中断（回合结束/会话回收/连接断开）");
-  err.name = "AbortError";
-  return err;
-}
+const abortError = actionAbortedError;
 
 export function createActionScope(
   page: Page,
@@ -543,9 +541,12 @@ export function livePageOf(page: Page | undefined): Page | undefined {
 export function actionAbortWarning(
   source: ActionAbortSource | undefined,
 ): string {
-  if (source === "turnEnded") return "；回合已结束，动作等待已中断";
-  if (source === "sessionReleased") return "；会话已回收，动作等待已中断";
-  if (source === "disconnected") return "；浏览器连接已断开，动作等待已中断";
+  if (source === "turnEnded")
+    return L("；回合已结束，动作等待已中断", "; turn ended, action wait interrupted");
+  if (source === "sessionReleased")
+    return L("；会话已回收，动作等待已中断", "; session recycled, action wait interrupted");
+  if (source === "disconnected")
+    return L("；浏览器连接已断开，动作等待已中断", "; browser disconnected, action wait interrupted");
   return "";
 }
 
@@ -557,26 +558,40 @@ export function actionOutcomeSuffix(
   opts?: { skipNav?: boolean },
 ): string {
   let out = "";
-  if (!opts?.skipNav && outcome.navigated && outcome.navUrl)
-    out += `；已导航到 ${cutText(redactUrlForTool(outcome.navUrl), 200)}`;
+  if (!opts?.skipNav && outcome.navigated && outcome.navUrl) {
+    const url = cutText(redactUrlForTool(outcome.navUrl), 200);
+    out += L(`；已导航到 ${url}`, `; navigated to ${url}`);
+  }
   if (outcome.popups.length > 0) {
     const first = outcome.popups[0];
     const id = first ? pageIdOf(first) : undefined;
-    out += `；检测到新标签页并已切换${id ? `（pageId=${id}）` : ""}（${cutText(redactUrlForTool(first?.url() ?? ""), 80)}）`;
+    const popupUrl = cutText(redactUrlForTool(first?.url() ?? ""), 80);
+    out += L(
+      `；检测到新标签页并已切换${id ? `（pageId=${id}）` : ""}（${popupUrl}）`,
+      `; new tab detected and focused${id ? ` (pageId=${id})` : ""} (${popupUrl})`,
+    );
     if (outcome.popups.length > 1)
-      out += `；另有 ${outcome.popups.length - 1} 个弹窗未切换`;
+      out += L(
+        `；另有 ${outcome.popups.length - 1} 个弹窗未切换`,
+        `; ${outcome.popups.length - 1} more popup(s) left open`,
+      );
   }
   if (outcome.dialogTypes.length > 0) {
     const types = [...new Set(outcome.dialogTypes)].map((t) => `dialog:${t}`);
+    const typeList = types.join(",");
     out += outcome.dialogOpen
-      ? `；弹出对话框 ${types.join(",")}（页面已暂停等待处理，请调用 handle_dialog）`
-      : `；已关闭对话框 ${types.join(",")}`;
+      ? L(
+          `；弹出对话框 ${typeList}（页面已暂停等待处理，请调用 handle_dialog）`,
+          `; dialog opened ${typeList} (page paused awaiting handle_dialog)`,
+        )
+      : L(`；已关闭对话框 ${typeList}`, `; dialog dismissed ${typeList}`);
   }
   if (outcome.pageClosed)
     out += builtinHost
-      ? "；内置浏览器页面已关闭/崩溃（结果未知）"
-      : "；页面已关闭/崩溃（结果未知）";
-  if (outcome.timedOut) out += "；动作后等待超时（已返回当前状态）";
+      ? L("；内置浏览器页面已关闭/崩溃（结果未知）", "; built-in browser page closed/crashed (outcome unknown)")
+      : L("；页面已关闭/崩溃（结果未知）", "; page closed/crashed (outcome unknown)");
+  if (outcome.timedOut)
+    out += L("；动作后等待超时（已返回当前状态）", "; post-action wait timed out (returning current state)");
   out += actionAbortWarning(outcome.abortSource);
   return out;
 }
@@ -587,9 +602,10 @@ export function actionConfirmationText(
   suffix: string,
   maxChars: number,
 ): string {
-  if (!suffix) return truncate(base, maxChars);
-  if (suffix.length >= maxChars) return truncate(suffix, maxChars);
-  return `${truncate(base, maxChars - suffix.length)}${suffix}`;
+  const lang = mainLang();
+  if (!suffix) return truncate(base, maxChars, lang);
+  if (suffix.length >= maxChars) return truncate(suffix, maxChars, lang);
+  return `${truncate(base, maxChars - suffix.length, lang)}${suffix}`;
 }
 
 export interface ActionFailureReceipt {
@@ -615,7 +631,10 @@ export function actionFailureReceipt(input: {
   const scope =
     err && typeof err === "object" ? failed.get(err as object) : undefined;
   if (uploadPathChars !== undefined) {
-    const redacted = `上传失败：文件不可读或已被移动（${uploadPathChars} 字符路径）`;
+    const redacted = L(
+      `上传失败：文件不可读或已被移动（${uploadPathChars} 字符路径）`,
+      `Upload failed: file is unreadable or was moved (${uploadPathChars}-char path)`,
+    );
     return {
       text: `${redacted}${scope ? suffix(scope) : ""}`,
       error: redacted,
@@ -627,9 +646,12 @@ export function actionFailureReceipt(input: {
   // 手关/渲染进程崩溃。保留「结果未知」错误，要求调用方重新核对，绝不宣称已重建。
   if (scope?.outcome.pageClosed) {
     const reason = builtinHost
-      ? "内置浏览器页面已关闭/崩溃"
-      : "页面已关闭/崩溃";
-    const text = `动作结果未知：${reason}，请重新核对页面状态后再试${suffix(scope)}（原始错误：${error}）`;
+      ? L("内置浏览器页面已关闭/崩溃", "Built-in browser page closed/crashed")
+      : L("页面已关闭/崩溃", "Page closed/crashed");
+    const text = L(
+      `动作结果未知：${reason}，请重新核对页面状态后再试${suffix(scope)}（原始错误：${error}）`,
+      `Action outcome unknown: ${reason}; re-check page state and retry${suffix(scope)} (original error: ${error})`,
+    );
     return {
       text,
       error: text,
@@ -638,7 +660,10 @@ export function actionFailureReceipt(input: {
     };
   }
   return {
-    text: `执行失败：${error}${scope ? suffix(scope) : ""}`,
+    text: L(
+      `执行失败：${error}${scope ? suffix(scope) : ""}`,
+      `Execution failed: ${error}${scope ? suffix(scope) : ""}`,
+    ),
     error,
     isError: true,
     ok: false,

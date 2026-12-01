@@ -121,4 +121,25 @@ describe('raceContext · 配方与冻结快照', () => {
     expect(sliceInheritedHistory([1, 2], 9)).toEqual([]);
     expect(sliceInheritedHistory([1, 2])).toEqual([1, 2]);
   });
+
+  it('历史赛马卡在 lang=en 下输出纯英文标题与状态描述', () => {
+    const delivered = user('u-en-1', 'report', 1) as Extract<UnifiedMessage, { kind: 'user' }>;
+    delivered.raceResult = { raceId: 'old', prompt: 'Fix auth timeout', finalPlan: 'PLAN BODY', version: 2, delivered: true, auditPassed: true, repairRound: 0 };
+    const snapDelivered = buildRaceContextSnapshot([delivered], { version: 1, mode: 'conversation', includedIds: [delivered.id] }, 'r', 1, 'en')!;
+    expect(snapDelivered.messages[1]).toMatchObject({
+      kind: 'text',
+      text: expect.stringContaining('[Historical Race Plan v2 · Delivered]\nTask: Fix auth timeout'),
+    });
+    if (snapDelivered.messages[1]?.kind === 'text') {
+      expect(snapDelivered.messages[1].text).not.toMatch(/[\u4e00-\u9fff]/);
+    }
+
+    const overridden = user('u-en-2', 'report', 2) as Extract<UnifiedMessage, { kind: 'user' }>;
+    overridden.raceResult = { raceId: 'old2', prompt: 'Fix crash', finalPlan: 'PLAN 2', version: 3, delivered: true, overridden: true, auditPassed: false, repairRound: 1 };
+    const snapOver = buildRaceContextSnapshot([overridden], { version: 1, mode: 'conversation', includedIds: [overridden.id] }, 'r', 2, 'en')!;
+    expect(snapOver.messages[1]).toMatchObject({
+      kind: 'text',
+      text: expect.stringContaining('Audit failed · manually approved, historical reference only'),
+    });
+  });
 });

@@ -29,7 +29,7 @@ export interface SelectionQuoteInput {
 
 /** 选区引用块：`<selection path lines>` + 代码围栏；超出上限截到最后一个
  *  完整行并附 read 工具读取提示（与桌面 truncateSelections 同策略）。 */
-export function selectionSnippet(sel: SelectionQuoteInput): string {
+export function selectionSnippet(sel: SelectionQuoteInput, lang: 'zh' | 'en' = 'zh'): string {
   const raw = sel.text.replace(/\r\n/g, '\n').replace(/\s+$/, '');
   const totalLines = raw ? raw.split('\n').length : 0;
   let code = raw;
@@ -38,9 +38,13 @@ export function selectionSnippet(sel: SelectionQuoteInput): string {
     const cut = raw.slice(0, MAX_SNIPPET_CHARS);
     const lastNl = cut.lastIndexOf('\n');
     code = cut.slice(0, lastNl > 0 ? lastNl : MAX_SNIPPET_CHARS);
-    note = `\n… (已截断：仅显示前 ${code.split('\n').length} / ${totalLines} 行；剩余内容请用 read 工具按路径+行号读取)`;
+    const shown = code.split('\n').length;
+    note =
+      lang === 'en'
+        ? `\n… (truncated: showing first ${shown} / ${totalLines} lines; use read tool with path + line range for remaining lines)`
+        : `\n… (已截断：仅显示前 ${shown} / ${totalLines} 行；剩余内容请用 read 工具按路径+行号读取)`;
   }
   const lines = sel.startLine != null && sel.endLine != null ? ` lines="${sel.startLine}-${sel.endLine}"` : '';
-  const lang = sel.ext || 'text';
-  return `<selection path="${sel.path}"${lines}>\n\`\`\`${lang}\n${code}\n\`\`\`${note}\n</selection>`;
+  const codeLang = sel.ext || 'text';
+  return `<selection path="${sel.path}"${lines}>\n\`\`\`${codeLang}\n${code}\n\`\`\`${note}\n</selection>`;
 }

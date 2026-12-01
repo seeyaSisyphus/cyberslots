@@ -8,6 +8,8 @@
  * （与渲染层 translate() 同语义）。
  */
 
+import { truncate } from '@shared/text';
+
 let currentLang: 'zh' | 'en' = 'zh';
 
 export function setMainLang(lang: string | undefined): void {
@@ -21,4 +23,9 @@ export function mainLang(): 'zh' | 'en' {
 /** 按当前界面语言取 zh/en 文案。 */
 export function L(zh: string, en: string): string {
   return currentLang === 'en' ? en : zh;
+}
+
+/** 按当前主进程界面语言截断文本并附双语截断标注。 */
+export function truncateMain(text: string, max: number): string {
+  return truncate(text, max, currentLang);
 }

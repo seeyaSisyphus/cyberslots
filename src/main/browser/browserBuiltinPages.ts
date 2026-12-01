@@ -9,6 +9,7 @@
 import type { BrowserContext, CDPSession, Page } from "playwright-core";
 
 import { WEB_AGENT_DEFAULT_VIEWPORT } from "@shared/webBrowser";
+import { L } from "../i18n";
 import { log } from "../log/logger";
 import { sleep, withTimeout } from "../util/async";
 import { BUILTIN_CDP_PROBE_TIMEOUT_MS } from "./browserDomTools";
@@ -84,7 +85,7 @@ export function builtinSessionPageImpl(
     const epoch = h.sessionGate.epochOf(sessionId);
     ref.creating = (async () => {
       const host = h.host;
-      if (!isBuiltinHost(host)) throw new Error("宿主非内置浏览器模式");
+      if (!isBuiltinHost(host)) throw new Error(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"));
       const live = ref.page && !ref.page.isClosed() ? ref.page : undefined;
       const boundMeta = live ? ref.builtinPageMeta.get(live) : undefined;
       const targets = host.agentListTabs(sessionId);
@@ -108,7 +109,12 @@ export function builtinSessionPageImpl(
       });
 
       if (plan.kind === "none") {
-        throw new Error("内置浏览器面板未展开，且该会话没有后台页面可观测");
+        throw new Error(
+          L(
+            "内置浏览器面板未展开，且该会话没有后台页面可观测",
+            "Built-in browser panel is collapsed and no background page is observable for this session",
+          ),
+        );
       }
 
       const root = h.getSessionRoot(sessionId);
@@ -135,8 +141,14 @@ export function builtinSessionPageImpl(
             if (backgroundMode === "reuse" || plan.target.owner === "user") {
               throw new Error(
                 plan.target.owner === "agent"
-                  ? "内置浏览器后台页面接入超时（CDP 桥未暴露该目标）"
-                  : "内置浏览器标签页接入超时（CDP 桥未暴露该目标）",
+                  ? L(
+                      "内置浏览器后台页面接入超时（CDP 桥未暴露该目标）",
+                      "Timed out attaching to built-in browser background page (target not exposed by CDP bridge)",
+                    )
+                  : L(
+                      "内置浏览器标签页接入超时（CDP 桥未暴露该目标）",
+                      "Timed out attaching to built-in browser tab (target not exposed by CDP bridge)",
+                    ),
               );
             }
           } else {
@@ -159,18 +171,29 @@ export function builtinSessionPageImpl(
           sessionId,
           root,
           h.builtinTabEnsureTimeoutMs,
-          "内置浏览器后台标签页创建超时（agentNewTab 未在预算内返回）",
+          L(
+            "内置浏览器后台标签页创建超时（agentNewTab 未在预算内返回）",
+            "Timed out creating built-in browser background tab (agentNewTab did not return in time)",
+          ),
         );
         if (!created) {
           throw new Error(
-            "内置浏览器后台标签页创建失败（标签页数量已达上限或页面初始化失败）",
+            L(
+              "内置浏览器后台标签页创建失败（标签页数量已达上限或页面初始化失败）",
+              "Failed to create built-in browser background tab (tab limit reached or page initialization failed)",
+            ),
           );
         }
         createdTabId = created.tabId;
         page = await h.syncBuiltinPage(sessionId, ref, created.targetId);
         if (!page) {
           await host.agentCloseTab(sessionId, created.tabId);
-          throw new Error("内置浏览器后台标签页接入超时（CDP 桥未暴露该目标）");
+          throw new Error(
+            L(
+              "内置浏览器后台标签页接入超时（CDP 桥未暴露该目标）",
+              "Timed out attaching to built-in browser background tab (target not exposed by CDP bridge)",
+            ),
+          );
         }
         if (ref.page !== page) h.setBuiltinActionPage(sessionId, ref, page);
         applyBuiltinBackgroundViewportImpl(h, sessionId, ref, page);
@@ -201,16 +224,24 @@ async function ensureBuiltinVisiblePageImpl(
   root: string,
 ): Promise<Page> {
   const host = h.host;
-  if (!isBuiltinHost(host)) throw new Error("宿主非内置浏览器模式");
+  if (!isBuiltinHost(host)) throw new Error(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"));
   const ensured = await withTimeout(
     host.ensureAgentTab(sessionId, root),
     h.builtinTabEnsureTimeoutMs,
-    "内置浏览器标签页接入超时（ensureAgentTab 未在预算内返回）",
+    L(
+      "内置浏览器标签页接入超时（ensureAgentTab 未在预算内返回）",
+      "Timed out attaching to built-in browser tab (ensureAgentTab did not return in time)",
+    ),
   );
-  if (!ensured) throw new Error("内置浏览器没有可用标签页（建组失败）");
+  if (!ensured) throw new Error(L("内置浏览器没有可用标签页（建组失败）", "No built-in browser tab available (failed to create tab group)"));
   const page = await h.syncBuiltinPage(sessionId, ref, ensured.targetId);
   if (page) return page;
-  throw new Error("内置浏览器标签页接入超时（CDP 桥未暴露该目标）");
+  throw new Error(
+    L(
+      "内置浏览器标签页接入超时（CDP 桥未暴露该目标）",
+      "Timed out attaching to built-in browser tab (target not exposed by CDP bridge)",
+    ),
+  );
 }
 
 /** 后台 agent 页判定：内置模式下动作页是 agent tab 且当前不在可视活动位。 */
@@ -323,7 +354,12 @@ export async function setPageViewportImpl(
     if (cdpOk) applied = true;
   }
   if (!applied) {
-    throw new Error("设置视口失败（页面可能正处于导航或 CDP 未就绪）");
+    throw new Error(
+      L(
+        "设置视口失败（页面可能正处于导航或 CDP 未就绪）",
+        "Failed to set viewport (page may be navigating or CDP not ready)",
+      ),
+    );
   }
 }
 
@@ -539,12 +575,12 @@ async function findBuiltinPageImpl(
       cdp = await withTimeout(
         h.context().newCDPSession(p),
         BUILTIN_CDP_PROBE_TIMEOUT_MS,
-        "CDP attach 超时（候选页面未在预算内就绪）",
+        L("CDP attach 超时（候选页面未在预算内就绪）", "Timed out attaching CDP (candidate page not ready in time)"),
       );
       const info = (await withTimeout(
         cdp.send("Target.getTargetInfo"),
         BUILTIN_CDP_PROBE_TIMEOUT_MS,
-        "Target.getTargetInfo 超时（候选页面未在预算内就绪）",
+        L("Target.getTargetInfo 超时（候选页面未在预算内就绪）", "Target.getTargetInfo timed out (candidate page not ready in time)"),
       )) as { targetInfo?: { targetId?: string } };
       const discoveredId = info.targetInfo?.targetId;
       if (discoveredId) h.targetCache.bind(discoveredId, p);
@@ -560,7 +596,7 @@ async function findBuiltinPageImpl(
         await withTimeout(
           cdp.detach(),
           BUILTIN_CDP_DETACH_TIMEOUT_MS,
-          "CDP detach 超时",
+          L("CDP detach 超时", "Timed out detaching CDP"),
         ).catch(() => undefined);
       }
     }
@@ -575,7 +611,7 @@ async function isPageOperationalImpl(page: Page): Promise<boolean> {
       (await withTimeout(
         page.evaluate("true"),
         BUILTIN_CDP_PROBE_TIMEOUT_MS,
-        "页面可用性探测超时",
+        L("页面可用性探测超时", "Page readiness probe timed out"),
       )) === true
     );
   } catch {

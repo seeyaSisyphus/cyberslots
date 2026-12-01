@@ -16,6 +16,7 @@ import type { McpImportResult } from '@shared/ipc';
 import type { McpServerEntry, McpTransport } from '@shared/types';
 import { validateMcpEntry } from '@shared/extensionRegistry';
 import { codexHomeDir } from '../config/engineConfigs';
+import { L } from '../i18n';
 import { log } from '../log/logger';
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -72,7 +73,7 @@ function toEntry(name: string, spec: unknown, engine: ImportSourceEngine): McpSe
 export function importEngineMcpConfig(engine: ImportSourceEngine): McpImportResult {
   const spec = MCP_IMPORT_SPECS[engine];
   const file = spec.file();
-  if (!existsSync(file)) return { entries: [], skipped: 0, error: `未找到配置文件：${file}` };
+  if (!existsSync(file)) return { entries: [], skipped: 0, error: L(`未找到配置文件：${file}`, `Config file not found: ${file}`) };
   try {
     const raw = readFileSync(file, 'utf8');
     const table: unknown = spec.extractTable(raw);
@@ -89,6 +90,6 @@ export function importEngineMcpConfig(engine: ImportSourceEngine): McpImportResu
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     log.warn('extension.mcp', 'engine config mcp import parse failed', { engine, detail: msg });
-    return { entries: [], skipped: 0, error: `配置解析失败：${msg}` };
+    return { entries: [], skipped: 0, error: L(`配置解析失败：${msg}`, `Failed to parse config: ${msg}`) };
   }
 }

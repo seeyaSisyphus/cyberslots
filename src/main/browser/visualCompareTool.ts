@@ -14,6 +14,7 @@ import {
   validateTakeScreenshotArgs,
 } from "./screenshotTool";
 import { textResult, writeAtomicBinary, type PageToolResult } from "./toolResult";
+import { L, mainLang } from "../i18n";
 import {
   compareVisualImages,
   VISUAL_COMPARE_MAX_IMAGE_BYTES,
@@ -66,23 +67,25 @@ interface MaskArgItem {
 
 function validateMaskItem(raw: unknown, index: number): string | undefined {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-    return `visual_compare 的 mask[${index}] 需为对象`;
+    return L(`visual_compare 的 mask[${index}] 需为对象`, `visual_compare mask[${index}] must be an object`);
   }
   const obj = raw as Record<string, unknown>;
   const unknown = Object.keys(obj).find((key) => !MASK_ITEM_KEYS.has(key));
-  if (unknown) return `visual_compare 的 mask[${index}] 不支持字段：${unknown}`;
+  if (unknown) {
+    return L(`visual_compare 的 mask[${index}] 不支持字段：${unknown}`, `visual_compare mask[${index}] unsupported field: ${unknown}`);
+  }
 
   let kinds = 0;
   if (obj.uid !== undefined) {
     kinds++;
     if (typeof obj.uid !== "number" || !Number.isInteger(obj.uid) || obj.uid < 1) {
-      return `visual_compare 的 mask[${index}].uid 需为正整数`;
+      return L(`visual_compare 的 mask[${index}].uid 需为正整数`, `visual_compare mask[${index}].uid must be a positive integer`);
     }
   }
   if (obj.selector !== undefined) {
     kinds++;
     if (typeof obj.selector !== "string" || !obj.selector.trim()) {
-      return `visual_compare 的 mask[${index}].selector 需为非空字符串`;
+      return L(`visual_compare 的 mask[${index}].selector 需为非空字符串`, `visual_compare mask[${index}].selector must be a non-empty string`);
     }
   }
   if (obj.clip !== undefined) {
@@ -91,48 +94,51 @@ function validateMaskItem(raw: unknown, index: number): string | undefined {
     if (clipErr) return `mask[${index}]: ${clipErr}`;
   }
   if (kinds !== 1) {
-    return `visual_compare 的 mask[${index}] 需且仅需指定 uid / selector / clip 之一`;
+    return L(
+      `visual_compare 的 mask[${index}] 需且仅需指定 uid / selector / clip 之一`,
+      `visual_compare mask[${index}] must specify exactly one of uid, selector, or clip`,
+    );
   }
   return undefined;
 }
 
 export function validateVisualCompareArgs(args: Record<string, unknown>): string | undefined {
   const unknown = Object.keys(args).find((key) => !VISUAL_COMPARE_ARG_KEYS.has(key));
-  if (unknown) return `visual_compare 不支持参数：${unknown}`;
+  if (unknown) return L(`visual_compare 不支持参数：${unknown}`, `visual_compare unsupported parameter: ${unknown}`);
   if (typeof args.baselinePath !== "string" || !args.baselinePath.trim()) {
-    return "visual_compare 需要非空 baselinePath";
+    return L("visual_compare 需要非空 baselinePath", "visual_compare requires non-empty baselinePath");
   }
   if (typeof args.filePath === "string" && args.filePath.trim() && !args.filePath.toLowerCase().endsWith(".png")) {
-    return "visual_compare 的 diff filePath 必须使用 .png 后缀";
+    return L("visual_compare 的 diff filePath 必须使用 .png 后缀", "visual_compare diff filePath must end with .png");
   }
   for (const key of ["threshold", "maxDiffRatio"] as const) {
     const value = args[key];
     if (value !== undefined && (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1)) {
-      return `visual_compare 的 ${key} 需为 0-1 之间的数字`;
+      return L(`visual_compare 的 ${key} 需为 0-1 之间的数字`, `visual_compare ${key} must be a number between 0 and 1`);
     }
   }
   if (args.selector !== undefined && (typeof args.selector !== "string" || !args.selector.trim())) {
-    return "visual_compare 的 selector 需为非空字符串";
+    return L("visual_compare 的 selector 需为非空字符串", "visual_compare selector must be a non-empty string");
   }
   if (args.selector !== undefined && args.uid !== undefined) {
-    return "selector 与 uid 不能同时使用";
+    return L("selector 与 uid 不能同时使用", "selector and uid cannot be used together");
   }
   if (args.selector !== undefined && args.fullPage === true) {
-    return "selector 与 fullPage 不能同时使用";
+    return L("selector 与 fullPage 不能同时使用", "selector and fullPage cannot be used together");
   }
   if (args.selector !== undefined && args.clip !== undefined) {
-    return "selector 与 clip 不能同时使用";
+    return L("selector 与 clip 不能同时使用", "selector and clip cannot be used together");
   }
   if (args.ignoreAntialiasing !== undefined && typeof args.ignoreAntialiasing !== "boolean") {
-    return "ignoreAntialiasing 需为布尔值";
+    return L("ignoreAntialiasing 需为布尔值", "ignoreAntialiasing must be a boolean");
   }
   if (args.stabilize !== undefined && typeof args.stabilize !== "boolean") {
-    return "stabilize 需为布尔值";
+    return L("stabilize 需为布尔值", "stabilize must be a boolean");
   }
   if (args.mask !== undefined) {
-    if (!Array.isArray(args.mask)) return "visual_compare 的 mask 需为数组";
+    if (!Array.isArray(args.mask)) return L("visual_compare 的 mask 需为数组", "visual_compare mask must be an array");
     if (args.mask.length > MAX_MASK_ITEMS) {
-      return `visual_compare 的 mask 最多支持 ${MAX_MASK_ITEMS} 项`;
+      return L(`visual_compare 的 mask 最多支持 ${MAX_MASK_ITEMS} 项`, `visual_compare mask supports at most ${MAX_MASK_ITEMS} items`);
     }
     for (let i = 0; i < args.mask.length; i++) {
       const err = validateMaskItem(args.mask[i], i);
@@ -147,7 +153,10 @@ export function validateVisualCompareArgs(args: Record<string, unknown>): string
     const scale = typeof clip.scale === "number" ? clip.scale : 1;
     const pixels = Number(clip.width) * Number(clip.height) * scale * scale;
     if (Number.isFinite(pixels) && pixels > VISUAL_COMPARE_MAX_PIXELS) {
-      return `visual_compare 的 clip 像素 ${pixels} 超出 ${VISUAL_COMPARE_MAX_PIXELS} 上限`;
+      return L(
+        `visual_compare 的 clip 像素 ${pixels} 超出 ${VISUAL_COMPARE_MAX_PIXELS} 上限`,
+        `visual_compare clip pixels (${pixels}) exceed limit ${VISUAL_COMPARE_MAX_PIXELS}`,
+      );
     }
   }
   return undefined;
@@ -163,9 +172,14 @@ export interface VisualCompareHost {
 }
 
 function validateBitmapBuffer(buffer: Buffer, label: string): void {
-  if (buffer.byteLength === 0) throw new Error(`${label}_EMPTY: 图片为空`);
+  if (buffer.byteLength === 0) throw new Error(L(`${label}_EMPTY: 图片为空`, `${label}_EMPTY: Image is empty`));
   if (buffer.byteLength > VISUAL_COMPARE_MAX_IMAGE_BYTES) {
-    throw new Error(`${label}_TOO_LARGE: 图片超过 ${VISUAL_COMPARE_MAX_IMAGE_BYTES} 字节上限`);
+    throw new Error(
+      L(
+        `${label}_TOO_LARGE: 图片超过 ${VISUAL_COMPARE_MAX_IMAGE_BYTES} 字节上限`,
+        `${label}_TOO_LARGE: Image exceeds ${VISUAL_COMPARE_MAX_IMAGE_BYTES} byte limit`,
+      ),
+    );
   }
 }
 
@@ -246,13 +260,25 @@ async function resolveCssMaskRects(
     if (typeof item.uid === "number") {
       if (!cdp) {
         if (!h.cdpSession) {
-          return { ok: false, error: `visual_compare mask[${i}] 需要 cdpSession 以解析 uid` };
+          return {
+            ok: false,
+            error: L(
+              `visual_compare mask[${i}] 需要 cdpSession 以解析 uid`,
+              `visual_compare mask[${i}] requires cdpSession to resolve uid`,
+            ),
+          };
         }
         cdp = await h.cdpSession(ref, page);
       }
       const probe = await resolveUidElementClip(cdp, ref, item.uid, { scrollIntoView: false });
       if (!probe.ok || !probe.clip) {
-        return { ok: false, error: `mask[${i}] (uid=${item.uid}) 解析失败：${probe.reason ?? "元素不可见"}` };
+        return {
+          ok: false,
+          error: L(
+            `mask[${i}] (uid=${item.uid}) 解析失败：${probe.reason ?? "元素不可见"}`,
+            `mask[${i}] (uid=${item.uid}) resolution failed: ${probe.reason ?? "element not visible"}`,
+          ),
+        };
       }
       const mx = needDocCoords
         ? (probe.beyondViewport ? probe.clip.x : probe.clip.x + scrollX)
@@ -269,7 +295,10 @@ async function resolveCssMaskRects(
       if (!probe.ok || !probe.clip) {
         return {
           ok: false,
-          error: `mask[${i}] (selector=${item.selector}) 解析失败：${probe.reason ?? "元素不可见"}`,
+          error: L(
+            `mask[${i}] (selector=${item.selector}) 解析失败：${probe.reason ?? "元素不可见"}`,
+            `mask[${i}] (selector=${item.selector}) resolution failed: ${probe.reason ?? "element not visible"}`,
+          ),
         };
       }
       const mx = needDocCoords
@@ -305,16 +334,36 @@ export async function runVisualCompareTool(
 ): Promise<PageToolResult> {
   const baselinePath = String(args.baselinePath ?? "").trim();
   const verdict = h.admitReadPath(sessionId, baselinePath);
-  if (!verdict.ok) return textResult(`读取基线图片被拒绝（${verdict.reason}）`, true);
+  if (!verdict.ok) {
+    return textResult(
+      L(`读取基线图片被拒绝（${verdict.reason}）`, `Baseline image read denied (${verdict.reason})`),
+      true,
+    );
+  }
   if (approvedDiffPath && resolve(verdict.realPath) === resolve(approvedDiffPath)) {
-    return textResult("visual_compare 的 filePath 不得与 baselinePath 相同，避免差异图覆盖基线", true);
+    return textResult(
+      L(
+        "visual_compare 的 filePath 不得与 baselinePath 相同，避免差异图覆盖基线",
+        "visual_compare filePath must differ from baselinePath to avoid overwriting the baseline",
+      ),
+      true,
+    );
   }
   let baselineBuffer: Buffer;
   try {
     const stats = statSync(verdict.realPath);
-    if (!stats.isFile()) throw new Error("BASELINE_IMAGE_DECODE_FAILED: 基线不是普通文件");
+    if (!stats.isFile()) {
+      throw new Error(
+        L("BASELINE_IMAGE_DECODE_FAILED: 基线不是普通文件", "BASELINE_IMAGE_DECODE_FAILED: Baseline is not a regular file"),
+      );
+    }
     if (stats.size > VISUAL_COMPARE_MAX_IMAGE_BYTES) {
-      throw new Error(`BASELINE_IMAGE_TOO_LARGE: 图片超过 ${VISUAL_COMPARE_MAX_IMAGE_BYTES} 字节上限`);
+      throw new Error(
+        L(
+          `BASELINE_IMAGE_TOO_LARGE: 图片超过 ${VISUAL_COMPARE_MAX_IMAGE_BYTES} 字节上限`,
+          `BASELINE_IMAGE_TOO_LARGE: Image exceeds ${VISUAL_COMPARE_MAX_IMAGE_BYTES} byte limit`,
+        ),
+      );
     }
     baselineBuffer = readFileSync(verdict.realPath);
     validateBitmapBuffer(baselineBuffer, "BASELINE_IMAGE");
@@ -334,7 +383,13 @@ export async function runVisualCompareTool(
 
   if (typeof args.uid === "number") {
     if (!h.cdpSession) {
-      return textResult("visual_compare 使用 uid 参数需要宿主提供 cdpSession", true);
+      return textResult(
+        L(
+          "visual_compare 使用 uid 参数需要宿主提供 cdpSession",
+          "visual_compare with uid requires host to provide cdpSession",
+        ),
+        true,
+      );
     }
     const cdp = await h.cdpSession(ref, page);
     const probe = await resolveUidElementClip(cdp, ref, args.uid);
@@ -342,7 +397,10 @@ export async function runVisualCompareTool(
       return textResult(
         JSON.stringify({
           errorCode: "INVALID_CLIP",
-          error: `元素比对失败（uid=${args.uid}）：${probe.reason ?? "元素不可见或已卸载"}`,
+          error: L(
+            `元素比对失败（uid=${args.uid}）：${probe.reason ?? "元素不可见或已卸载"}`,
+            `Element compare failed (uid=${args.uid}): ${probe.reason ?? "element not visible or detached"}`,
+          ),
         }),
         true,
       );
@@ -357,7 +415,10 @@ export async function runVisualCompareTool(
       return textResult(
         JSON.stringify({
           errorCode: "INVALID_CLIP",
-          error: `元素比对失败（selector=${args.selector.trim()}）：${probe.reason ?? "元素不可见或不存在"}`,
+          error: L(
+            `元素比对失败（selector=${args.selector.trim()}）：${probe.reason ?? "元素不可见或不存在"}`,
+            `Element compare failed (selector=${args.selector.trim()}): ${probe.reason ?? "element not visible or not found"}`,
+          ),
         }),
         true,
       );
@@ -451,6 +512,7 @@ export async function runVisualCompareTool(
       ...(targetClip ? { clipOffset: { x: targetClip.clip.x, y: targetClip.clip.y } } : {}),
       scaleX,
       scaleY,
+      lang: mainLang(),
     });
   } catch (err) {
     return textResult(err instanceof Error ? err.message : String(err), true);
@@ -490,20 +552,43 @@ export async function runVisualCompareTool(
     envProbeTiming: "after",
     ...(env ? { env } : {}),
     ...(env?.zeroViewport || (env?.readyState && env.readyState !== "complete")
-      ? { evidenceWarnings: ["页面视口为 0 或尚未完成加载，当前视觉差异不能直接归因为产品缺陷"] }
+      ? {
+          evidenceWarnings: [
+            L(
+              "页面视口为 0 或尚未完成加载，当前视觉差异不能直接归因为产品缺陷",
+              "Page viewport is 0 or document load is incomplete; visual differences cannot be attributed to a UI defect yet",
+            ),
+          ],
+        }
       : {}),
     ...(diffPath ? { diffPath } : {}),
     ...(approvedDiffPath && comparison.matched
-      ? { diffPathSkipped: "matched：本次未生成差异图，既有文件未改动" }
+      ? {
+          diffPathSkipped: L(
+            "matched：本次未生成差异图，既有文件未改动",
+            "matched: no diff image generated; existing file unchanged",
+          ),
+        }
       : {}),
     ...(comparison.diff && !diffPath && !diffBase64 && !comparison.matched
-      ? { diffOmitted: "diff 图片超过内联预算，请传 filePath 保存差异图" }
+      ? {
+          diffOmitted: L(
+            "diff 图片超过内联预算，请传 filePath 保存差异图",
+            "Diff image exceeded inline budget; pass filePath to save it to disk",
+          ),
+        }
       : {}),
     interpretation: comparison.matched
-      ? "当前页面与基线在阈值内一致"
+      ? L("当前页面与基线在阈值内一致", "Current page matches baseline within threshold")
       : comparison.status === "dimension-mismatch"
-        ? "基线与当前图尺寸不同，未做拉伸或伪造像素对齐"
-        : "存在视觉差异；红色像素为差异位置，可结合 diffRegions 定位到对应 UI 元素",
+        ? L(
+            "基线与当前图尺寸不同，未做拉伸或伪造像素对齐",
+            "Baseline and current images have different dimensions; no stretching or synthetic alignment performed",
+          )
+        : L(
+            "存在视觉差异；红色像素为差异位置，可结合 diffRegions 定位到对应 UI 元素",
+            "Visual differences detected; red pixels highlight diffs—use diffRegions to locate matching UI elements",
+          ),
   };
   const text = JSON.stringify(payload, null, 2);
   if (diffBase64) {

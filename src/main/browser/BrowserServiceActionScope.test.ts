@@ -11,7 +11,9 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { setMainLang } from '../i18n';
 
 vi.mock('electron', () => ({
   app: { getPath: () => mkdtempSync(join(tmpdir(), 'cyberslots-browser-scope-test-')) },
@@ -746,5 +748,33 @@ describe('BrowserService 动作作用域接线', () => {
     });
     expect(deniedShot.isError).toBe(true);
     expect(resultText(deniedShot)).toContain('拒绝保存截图');
+  });
+
+  afterEach(() => {
+    setMainLang('zh');
+  });
+
+  it('mainLang=en 时 sessionPage 等待期间 turnEnded 返回英文 staleSessionText', async () => {
+    setMainLang('en');
+    const { svc, anySvc } = harness();
+    const page = new FakePage('a', { url: 'https://a.example/' });
+    let resolvePage!: (value: FakePage) => void;
+    const pageGate = new Promise<FakePage>((resolve) => {
+      resolvePage = resolve;
+    });
+    const sessionPage = vi.fn(() => pageGate);
+    anySvc.sessionPage = sessionPage;
+    const click = vi.fn(async () => undefined);
+    page.mouse.click = click;
+
+    const pending = svc.execute('s1', 'click_at', { x: 10, y: 20, space: 'css' });
+    await vi.waitFor(() => expect(sessionPage).toHaveBeenCalledTimes(1));
+    svc.turnEnded('s1');
+    resolvePage(page);
+    const res = await pending;
+
+    expect(res.isError).toBe(true);
+    expect(resultText(res)).toBe('Execution failed: Action was aborted (turn ended, session recycled, or connection closed)');
+    expect(click).not.toHaveBeenCalled();
   });
 });

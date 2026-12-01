@@ -768,7 +768,7 @@ export function trackTurnTextEvent(host: TurnTextTrackerHost, sessionId: string,
     if (!hasTurnTextContent(host, sessionId)) {
       const thinkSnip = formatLiveTextSnippet(event.text);
       if (thinkSnip) {
-        const snip = `思考中: ${thinkSnip}`;
+        const snip = `${L('思考中: ', 'Thinking: ')}${thinkSnip}`;
         host.liveSnippets.set(sessionId, snip);
         host.emitLiveSnippet(sessionId, snip);
       }

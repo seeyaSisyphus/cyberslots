@@ -44,6 +44,7 @@ import { rebuildSkillMd, validateProposal, type SkillProposalItem } from '@share
 
 import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
+import { L } from '../i18n';
 import { log } from '../log/logger';
 import { listAllGlobalSkills, listSlashItems } from '../slash/slashService';
 import { isSamePath } from '../util/pathFlavor';
@@ -67,6 +68,51 @@ import { defaultSkillTargetDir, project, projectionDrifted, unproject } from './
 
 function msgOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function missingSkillMdText(kind: 'managed' | 'dir', name: string, withReinstallHint: boolean): string {
+  if (kind === 'dir') {
+    return L(
+      `目录「${name}」已存在但缺少可读的 SKILL.md`,
+      `Directory "${name}" already exists but is missing a readable SKILL.md`,
+    );
+  }
+  return withReinstallHint
+    ? L(
+        `托管技能「${name}」缺少可读的 SKILL.md，请先在设置页重装`,
+        `Managed skill "${name}" is missing a readable SKILL.md; please reinstall it in Settings`,
+      )
+    : L(
+        `托管技能「${name}」缺少可读的 SKILL.md`,
+        `Managed skill "${name}" is missing a readable SKILL.md`,
+      );
+}
+
+function missingManagedDirText(name: string): string {
+  return L(
+    `托管技能「${name}」的目录缺失，请先在设置页重装`,
+    `Directory for managed skill "${name}" is missing; please reinstall it in Settings`,
+  );
+}
+
+function skillConflictText(kind: 'managedNew' | 'managedDiff' | 'dirDiff', name: string): string {
+  switch (kind) {
+    case 'managedNew':
+      return L(
+        `已存在同名技能「${name}」，v1 不覆盖；请在设置页处理`,
+        `A skill named "${name}" already exists and v1 does not overwrite; please resolve it in Settings`,
+      );
+    case 'managedDiff':
+      return L(
+        `同名技能「${name}」已存在且内容不同；请在设置页处理`,
+        `A skill named "${name}" already exists with different content; please resolve it in Settings`,
+      );
+    case 'dirDiff':
+      return L(
+        `同名目录「${name}」已存在且内容不同；请在设置页处理`,
+        `Directory "${name}" already exists with different content; please resolve it in Settings`,
+      );
+  }
 }
 
 /** 一次请求内复用的技能扫描结果（批量状态查询只扫一次）。 */
@@ -181,7 +227,7 @@ export class SkillService {
 
   private mustFind(id: string): ManagedSkillEntry {
     const entry = this.entries().find((e) => e.id === id);
-    if (!entry) throw new Error(`托管 skill 不存在：${id}`);
+    if (!entry) throw new Error(L(`托管 skill 不存在：${id}`, `Managed skill does not exist: ${id}`));
     return entry;
   }
 
@@ -196,7 +242,7 @@ export class SkillService {
   /** flag 门：关闭时拒绝一切写操作（只读查询放行）。 */
   private ensureOn(): void {
     if (!this.settings.get().skillManager) {
-      throw new Error('skill 管理器已关闭（settings.skillManager=false）');
+      throw new Error(L('skill 管理器已关闭（settings.skillManager=false）', 'Skill manager is disabled (settings.skillManager=false)'));
     }
   }
 
@@ -267,9 +313,9 @@ export class SkillService {
       const nextName = patch.name?.trim() || entry.name;
       const nextDesc = patch.description ?? entry.description;
       if (nextName !== entry.name) {
-        if (!isValidSkillName(nextName)) throw new Error(`非法名称：${nextName}`);
+        if (!isValidSkillName(nextName)) throw new Error(L(`非法名称：${nextName}`, `Invalid name: ${nextName}`));
         if (this.entries().some((e) => e.id !== id && e.name === nextName)) {
-          throw new Error(`名称已存在：${nextName}`);
+          throw new Error(L(`名称已存在：${nextName}`, `Name already exists: ${nextName}`));
         }
       }
       if (nextName === entry.name && nextDesc === entry.description) return { ok: true };
@@ -481,12 +527,20 @@ export class SkillService {
     try {
       if (!this.settings.get().skillManager) {
         log.warn('extension', 'skill proposal save rejected: manager off', logBase);
-        return { ok: false, code: 'manager-off', error: 'skill 管理器已关闭，无法保存技能提案' };
+        return {
+          ok: false,
+          code: 'manager-off',
+          error: L('skill 管理器已关闭，无法保存技能提案', 'Skill manager is disabled; cannot save skill proposal'),
+        };
       }
       const proposal = validateProposal(input.proposal);
       if (!proposal) {
         log.warn('extension', 'skill proposal save rejected: invalid proposal', logBase);
-        return { ok: false, code: 'invalid-proposal', error: '提案内容不合法，无法保存' };
+        return {
+          ok: false,
+          code: 'invalid-proposal',
+          error: L('提案内容不合法，无法保存', 'Invalid proposal content; cannot save'),
+        };
       }
       const targets = normalizeSaveTargets(input.targets);
       const result =
@@ -534,7 +588,7 @@ export class SkillService {
         return {
           ok: false,
           code: 'not-managed',
-          error: `托管技能「${existing.name}」缺少可读的 SKILL.md，请先在设置页重装`,
+          error: missingSkillMdText('managed', existing.name, true),
         };
       }
       if (currentHash === hashSkillMdText(canonical)) {
@@ -552,7 +606,7 @@ export class SkillService {
       return {
         ok: false,
         code: 'conflict-name',
-        error: `已存在同名技能「${proposal.name}」，v1 不覆盖；请在设置页处理`,
+        error: skillConflictText('managedNew', proposal.name),
       };
     }
     let installed: { name: string; contentHash: string; dir: string };
@@ -560,7 +614,7 @@ export class SkillService {
       installed = await installSkillFromContent(app.getPath('userData'), proposal.name, canonical);
     } catch (err) {
       const message = msgOf(err);
-      if (/已存在/.test(message)) {
+      if (/(已存在|already exists)/i.test(message)) {
         // 目录在但注册表没有条目 = 上次 install 成功后登记前崩溃留下的孤儿。
         // 若目录里的 SKILL.md 与本次 canonical 完全一致，直接补登记（adopt），
         // 否则维持 v1 的同名冲突拒绝（绝不覆盖用户内容）。
@@ -591,7 +645,11 @@ export class SkillService {
             return this.finishProposalOutcome(adopted, outcomes, true);
           }
         }
-        return { ok: false, code: 'conflict-name', error: `已存在同名技能「${proposal.name}」` };
+        return {
+          ok: false,
+          code: 'conflict-name',
+          error: L(`已存在同名技能「${proposal.name}」`, `A skill named "${proposal.name}" already exists`),
+        };
       }
       throw err;
     }
@@ -599,7 +657,7 @@ export class SkillService {
     // 而设置页（只扫注册表）看不到它，用户没有恢复入口。
     if (!installed.contentHash) {
       await removeManagedDir(app.getPath('userData'), proposal.name).catch(() => {});
-      throw new Error('技能目录内容 hash 计算失败');
+      throw new Error(L('技能目录内容 hash 计算失败', 'Failed to compute content hash for skill directory'));
     }
     const entry: ManagedSkillEntry = {
       id: randomUUID(),
@@ -649,7 +707,10 @@ export class SkillService {
       return {
         ok: false,
         code: 'stale-target',
-        error: '目标技能在确认后已被修改，请重新检查后再覆盖',
+        error: L(
+          '目标技能在确认后已被修改，请重新检查后再覆盖',
+          'Target skill was modified after confirmation; please re-check before overwriting',
+        ),
       };
     }
     const receiptKey = skillProposalReceiptKey(input.sessionId, input.messageId, input.index);
@@ -700,7 +761,13 @@ export class SkillService {
   ): Promise<ImprovementResolution> {
     const targetName = proposal.target ?? '';
     if (!targetName) {
-      return { error: { code: 'invalid-proposal', reason: 'invalid-proposal', message: '改进提案缺少 target' } };
+      return {
+        error: {
+          code: 'invalid-proposal',
+          reason: 'invalid-proposal',
+          message: L('改进提案缺少 target', 'Improvement proposal is missing target'),
+        },
+      };
     }
     const entry = this.entries().find((e) => e.name.toLowerCase() === targetName.toLowerCase());
     if (entry) {
@@ -710,7 +777,7 @@ export class SkillService {
           error: {
             code: 'not-managed',
             reason: 'target-missing',
-            message: `托管技能「${targetName}」的目录缺失，请先在设置页重装`,
+            message: missingManagedDirText(targetName),
           },
         };
       }
@@ -721,14 +788,20 @@ export class SkillService {
           error: {
             code: 'not-managed',
             reason: 'target-missing',
-            message: `托管技能「${targetName}」缺少可读的 SKILL.md，请先在设置页重装`,
+            message: missingSkillMdText('managed', targetName, true),
           },
         };
       }
       return { kind: 'managed', entry, dir, name: entry.name, canonical, currentHash };
     }
     if (scan && 'error' in scan) {
-      return { error: { code: 'io-error', reason: 'scan-error', message: `技能目录扫描失败：${scan.error}` } };
+      return {
+        error: {
+          code: 'io-error',
+          reason: 'scan-error',
+          message: L(`技能目录扫描失败：${scan.error}`, `Failed to scan skill directory: ${scan.error}`),
+        },
+      };
     }
     const items = scan ? scan.items : await this.scanSkills(input);
     const lower = targetName.toLowerCase();
@@ -738,7 +811,10 @@ export class SkillService {
         error: {
           code: 'not-managed',
           reason: 'not-found',
-          message: `当前会话看不到技能「${targetName}」；请确认它存在于项目或全局技能目录`,
+          message: L(
+            `当前会话看不到技能「${targetName}」；请确认它存在于项目或全局技能目录`,
+            `Skill "${targetName}" is not visible in the current session; verify it exists in the project or global skills directory`,
+          ),
         },
       };
     }
@@ -747,7 +823,10 @@ export class SkillService {
         error: {
           code: 'not-managed',
           reason: 'managed-projection',
-          message: `技能「${targetName}」是托管投影，但注册表条目未匹配；请在设置页处理`,
+          message: L(
+            `技能「${targetName}」是托管投影，但注册表条目未匹配；请在设置页处理`,
+            `Skill "${targetName}" is a managed projection without a matching registry entry; please resolve it in Settings`,
+          ),
         },
       };
     }
@@ -756,7 +835,10 @@ export class SkillService {
         error: {
           code: 'not-managed',
           reason: 'managed-projection',
-          message: `技能「${targetName}」是 CyberSlots 的投影副本，不能就地改进；请在设置页处理`,
+          message: L(
+            `技能「${targetName}」是 CyberSlots 的投影副本，不能就地改进；请在设置页处理`,
+            `Skill "${targetName}" is a CyberSlots projected copy and cannot be improved in place; please manage it in Settings`,
+          ),
         },
       };
     }
@@ -766,7 +848,10 @@ export class SkillService {
         error: {
           code: 'not-writable',
           reason: 'not-writable',
-          message: `技能「${targetName}」的来源不是 Markdown 文件，无法就地改进`,
+          message: L(
+            `技能「${targetName}」的来源不是 Markdown 文件，无法就地改进`,
+            `Skill "${targetName}" source is not a Markdown file and cannot be improved in place`,
+          ),
         },
       };
     }
@@ -774,17 +859,36 @@ export class SkillService {
     try {
       stat = await lstat(file);
     } catch (err) {
-      return { error: { code: 'not-writable', reason: 'not-writable', message: `技能文件不可读：${msgOf(err)}` } };
+      return {
+        error: {
+          code: 'not-writable',
+          reason: 'not-writable',
+          message: L(`技能文件不可读：${msgOf(err)}`, `Skill file is unreadable: ${msgOf(err)}`),
+        },
+      };
     }
     // lstat：符号链接的 isFile() 为 false，和目录/设备等非普通文件一并拒绝。
     if (!stat.isFile()) {
-      return { error: { code: 'not-writable', reason: 'not-writable', message: '技能文件不是常规文件（可能是符号链接），拒绝覆盖' } };
+      return {
+        error: {
+          code: 'not-writable',
+          reason: 'not-writable',
+          message: L(
+            '技能文件不是常规文件（可能是符号链接），拒绝覆盖',
+            'Skill file is not a regular file (may be a symlink); overwrite rejected',
+          ),
+        },
+      };
     }
     const canonical = rebuildSkillMd(item.name, proposal.description, proposal.skillMd);
     const currentHash = await hashFile(file);
     if (!currentHash) {
       return {
-        error: { code: 'not-writable', reason: 'not-writable', message: `技能文件不可读：${file}` },
+        error: {
+          code: 'not-writable',
+          reason: 'not-writable',
+          message: L(`技能文件不可读：${file}`, `Skill file is unreadable: ${file}`),
+        },
       };
     }
     return { kind: 'discovered', item, file, name: item.name, mode: stat.mode, canonical, currentHash };
@@ -794,7 +898,12 @@ export class SkillService {
   async proposalStatus(input: SkillProposalStatusInput, scan?: SkillScan): Promise<SkillProposalItemStatus> {
     const proposal = validateProposal(input.proposal);
     if (!proposal) {
-      return { index: input.index, state: 'unsupported', reason: 'invalid-proposal', message: '提案内容不合法' };
+      return {
+        index: input.index,
+        state: 'unsupported',
+        reason: 'invalid-proposal',
+        message: L('提案内容不合法', 'Invalid proposal content'),
+      };
     }
     const receipt = this.receipts().get(skillProposalReceiptKey(input.sessionId, input.messageId, input.index));
     if (proposal.kind === 'new') return this.newProposalStatus(proposal, input.index, receipt);
@@ -897,7 +1006,7 @@ export class SkillService {
             index,
             state: 'conflict',
             code: 'target-missing',
-            message: `目录「${proposal.name}」已存在但缺少可读的 SKILL.md`,
+            message: missingSkillMdText('dir', proposal.name, false),
             target: orphanTarget,
           };
         }
@@ -910,7 +1019,7 @@ export class SkillService {
           index,
           state: 'conflict',
           code: 'conflict-name',
-          message: `同名目录「${proposal.name}」已存在且内容不同；请在设置页处理`,
+          message: skillConflictText('dirDiff', proposal.name),
           target: orphanTarget,
         };
       }
@@ -923,7 +1032,7 @@ export class SkillService {
         index,
         state: 'conflict',
         code: 'target-missing',
-        message: `托管技能「${entry.name}」的目录缺失，请先在设置页重装`,
+        message: missingManagedDirText(entry.name),
         target,
       };
     }
@@ -933,7 +1042,7 @@ export class SkillService {
         index,
         state: 'conflict',
         code: 'target-missing',
-        message: `托管技能「${entry.name}」缺少可读的 SKILL.md`,
+        message: missingSkillMdText('managed', entry.name, false),
         target,
       };
     }
@@ -945,7 +1054,7 @@ export class SkillService {
       index,
       state: 'conflict',
       code: 'conflict-name',
-      message: `同名技能「${entry.name}」已存在且内容不同；请在设置页处理`,
+      message: skillConflictText('managedDiff', entry.name),
       target,
     };
   }
@@ -1016,12 +1125,19 @@ export class SkillService {
     const code: 'projection-partial' | 'projection-conflict' | 'projection-error' =
       projected > 0 ? 'projection-partial' : hasError ? 'projection-error' : 'projection-conflict';
     const detail = failures
-      .map((o) => (o.status === 'conflict' ? `${o.target}: 目标目录被占用（${o.path}）` : `${o.target}: ${o.error}`))
+      .map((o) =>
+        o.status === 'conflict'
+          ? L(`${o.target}: 目标目录被占用（${o.path}）`, `${o.target}: target directory is occupied (${o.path})`)
+          : `${o.target}: ${o.error}`,
+      )
       .join('; ');
     return {
       ok: false,
       code,
-      error: projected > 0 ? `部分目标投影失败：${detail}` : `投影失败：${detail}`,
+      error:
+        projected > 0
+          ? L(`部分目标投影失败：${detail}`, `Projection failed for some targets: ${detail}`)
+          : L(`投影失败：${detail}`, `Projection failed: ${detail}`),
       targets: outcomes,
     };
   }

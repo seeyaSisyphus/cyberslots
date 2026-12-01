@@ -8,6 +8,7 @@ import type { Page } from "playwright-core";
 import type { BrowserActionPreview, EngineId } from "@shared/types";
 
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
+import { L } from "../i18n";
 import type { PageRef } from "./pageRef";
 import { BUDGET } from "./budget";
 import { redactUrlForTool } from "../util/urlRedact";
@@ -212,7 +213,9 @@ export async function buildActionPreview(
   }
 
   const engine = host.sessionInfo?.(sessionId)?.engine;
-  const hostLabel = host.builtinWebBrowser() ? "内置浏览器目标页" : "目标页";
+  const hostLabel = host.builtinWebBrowser()
+    ? L("内置浏览器目标页", "Built-in browser target page")
+    : L("目标页", "Target page");
   const storageKind =
     args.storageType === "session"
       ? "sessionStorage"
@@ -226,21 +229,50 @@ export async function buildActionPreview(
       def.tier === "inspect"
         ? def.name === "memory_snapshot"
           ? args.mode === "heap"
-            ? "目标页完整 V8 堆快照文件（.heapsnapshot，仅写盘路径回执，不回传原始堆数据；恒逐次审批）"
-            : "目标页内存指标 / GC 差值 / V8 分配采样摘要"
+            ? L(
+                "目标页完整 V8 堆快照文件（.heapsnapshot，仅写盘路径回执，不回传原始堆数据；恒逐次审批）",
+                "Full V8 heap snapshot file (.heapsnapshot) for target page (only returns saved path, not raw heap data; per-call approval required)",
+              )
+            : L(
+                "目标页内存指标 / GC 差值 / V8 分配采样摘要",
+                "Target page memory metrics / GC diff / V8 allocation sampling summary",
+              )
           : def.name === "code_coverage"
-            ? `目标页 JS/CSS 代码覆盖率统计与脱敏资源 URL 清单${args.reload === true ? "（将 reload 页面）" : ""}`
+            ? L(
+                `目标页 JS/CSS 代码覆盖率统计与脱敏资源 URL 清单${args.reload === true ? "（将 reload 页面）" : ""}`,
+                `Target page JS/CSS code coverage stats and redacted asset URLs${args.reload === true ? " (will reload page)" : ""}`,
+              )
             : def.name === "get_storage"
               ? args.values === true
-                ? `${hostLabel} ${storageKind} 键值（逐次审批放行后按有界摘要/原文返回，不自动打码）`
-                : `${hostLabel} ${storageKind} 键清单与长度（不回传键值）`
+                ? L(
+                    `${hostLabel} ${storageKind} 键值（逐次审批放行后按有界摘要/原文返回，不自动打码）`,
+                    `${hostLabel} ${storageKind} keys and values (returned bounded/raw after per-call approval; not redacted)`,
+                  )
+                : L(
+                    `${hostLabel} ${storageKind} 键清单与长度（不回传键值）`,
+                    `${hostLabel} ${storageKind} key list and lengths (values not returned)`,
+                  )
               : def.name === "get_network" || def.name === "get_network_errors"
                 ? args.includeBody === true
-                  ? `${hostLabel} network 请求与响应正文摘要（URL/头/正文经脱敏）`
-                  : `${hostLabel} network 请求元数据摘要（不回传响应正文）`
-                : `${hostLabel} console 日志缓冲摘要（URL 与行内敏感信息经脱敏）`
-        : "当前页面截图与动作结果（回执文本/截图）",
-    endpoint: engine ? `${engine} 引擎的模型端点` : "当前会话引擎的模型端点",
+                  ? L(
+                      `${hostLabel} network 请求与响应正文摘要（URL/头/正文经脱敏）`,
+                      `${hostLabel} network requests and response bodies summary (URLs/headers/bodies redacted)`,
+                    )
+                  : L(
+                      `${hostLabel} network 请求元数据摘要（不回传响应正文）`,
+                      `${hostLabel} network request metadata summary (response bodies not returned)`,
+                    )
+                : L(
+                    `${hostLabel} console 日志缓冲摘要（URL 与行内敏感信息经脱敏）`,
+                    `${hostLabel} console log buffer summary (URLs and inline secrets redacted)`,
+                  )
+        : L(
+            "当前页面截图与动作结果（回执文本/截图）",
+            "Current page screenshot and action result (receipt text/screenshot)",
+          ),
+    endpoint: engine
+      ? L(`${engine} 引擎的模型端点`, `Model endpoint of ${engine} engine`)
+      : L("当前会话引擎的模型端点", "Model endpoint of current session engine"),
   };
   return preview;
 }

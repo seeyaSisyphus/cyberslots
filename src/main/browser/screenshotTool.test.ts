@@ -6,6 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CDPSession, Page } from "playwright-core";
 import type { FsGuardRule } from "@shared/types";
 
+import { setMainLang } from "../i18n";
+
 import type { PageRef } from "./pageRef";
 import {
   admitSavePath,
@@ -311,5 +313,59 @@ describe("screenshotTool — execution", () => {
     const oversize = await runTakeScreenshotTool(oversizeHost, ref, page, {});
     expect(oversize.isError).toBe(true);
     expect(oversize.content[0]?.type === "text" ? oversize.content[0].text : "").toContain("SCREENSHOT_TOO_LARGE");
+  });
+
+  it("mainLang=en 时 NO_SURFACE 与 SCREENSHOT_TOO_LARGE 返回英文提示（含超预算与空白 capture 两分支）", async () => {
+    setMainLang("en");
+    try {
+      const ref = makeRef();
+      const page = {
+        url: () => "https://example.com/",
+        evaluate: async () => ({ pageVisible: true, readyState: "complete", innerWidth: 1280, innerHeight: 800, devicePixelRatio: 1 }),
+      } as unknown as Page;
+      const baseHost: TakeScreenshotHost = {
+        cdpSession: async () => ({ send: vi.fn(async () => ({})) } as unknown as CDPSession),
+        captureJpeg: vi.fn(async () => "a".repeat(50)),
+        captureImage: vi.fn(async () => ({
+          buffer: Buffer.from("jpeg"),
+          base64: "a".repeat(50),
+          format: "jpeg" as const,
+          mimeType: "image/jpeg",
+        })),
+        isCurrent: () => true,
+        maxInlineChars: 10,
+      };
+
+      const noSurf = await runTakeScreenshotTool(
+        { ...baseHost, captureJpeg: vi.fn(async () => { throw new Error("NO_SURFACE: empty"); }) },
+        ref,
+        page,
+        {},
+      );
+      expect(noSurf.isError).toBe(true);
+      const noSurfJson = JSON.parse(noSurf.content[0]?.type === "text" ? noSurf.content[0].text : "{}") as { errorCode: string; hint: string };
+      expect(noSurfJson.errorCode).toBe("NO_SURFACE");
+      expect(noSurfJson.hint).toContain("Background page rendering surface is unavailable");
+
+      const emptyCap = await runTakeScreenshotTool(
+        { ...baseHost, captureJpeg: vi.fn(async () => undefined) },
+        ref,
+        page,
+        {},
+      );
+      expect(emptyCap.isError).toBe(true);
+      const emptyJson = JSON.parse(emptyCap.content[0]?.type === "text" ? emptyCap.content[0].text : "{}") as { errorCode: string; error: string; hint: string };
+      expect(emptyJson.errorCode).toBe("SCREENSHOT_TOO_LARGE");
+      expect(emptyJson.error).toBe("Screenshot exceeded budget limit and was discarded");
+      expect(emptyJson.hint).toContain("Pass clip to capture a smaller region");
+
+      const overBudget = await runTakeScreenshotTool(baseHost, ref, page, {});
+      expect(overBudget.isError).toBe(true);
+      const overJson = JSON.parse(overBudget.content[0]?.type === "text" ? overBudget.content[0].text : "{}") as { errorCode: string; error: string; hint: string };
+      expect(overJson.error).toBe("Screenshot exceeded budget limit (50 chars > 10) and was discarded");
+      expect(overJson.hint).toContain("Pass filePath to save to workspace/downloads");
+    } finally {
+      setMainLang("zh");
+    }
   });
 });

@@ -9,12 +9,15 @@
 import type { ScriptExplanation, TitleGenSettings } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
 import { log } from './log/logger';
+import { mainLang } from './i18n';
+
+type MainLang = 'zh' | 'en';
 
 const TIMEOUT_MS = 15_000;
 /** 截取脚本前 4000 字符，防超长脚本撑爆 context 与 Token。 */
 const MAX_SCRIPT_LEN = 4_000;
 
-const SYSTEM_PROMPT =
+const SYSTEM_PROMPT_ZH =
   '你是一个脚本安全审计助手。你的任务是通俗解释给出的脚本或命令的核心用途与潜在系统风险。\n' +
   '必须仅输出合法 JSON 字符串，不要包含 markdown 标记或任何解释文字：\n' +
   '{\n' +
@@ -27,6 +30,20 @@ const SYSTEM_PROMPT =
   '- medium：常规工作区文件写入或覆写、安装依赖包、修改项目配置；\n' +
   '- low：只读查询、状态检查、读取日志、常规测试或编译。\n' +
   '若无突出风险，risks 可为空数组。';
+
+const SYSTEM_PROMPT_EN =
+  'You are a script security audit assistant. Your task is to explain in plain English the core purpose and potential system risks of the given script or command.\n' +
+  'Output ONLY a valid JSON object string, with no markdown fences or extra explanatory text:\n' +
+  '{\n' +
+  '  "summary": "One plain-English sentence explaining what the script intends to do (max 25 words)",\n' +
+  '  "riskLevel": "low" or "medium" or "high",\n' +
+  '  "risks": ["Risk or notable operation detail 1", "Detail 2"]\n' +
+  '}\n' +
+  'Risk level criteria:\n' +
+  '- high: recursive/forced file deletion, terminating processes, modifying system config/registry, downloading and executing unknown remote scripts, privilege escalation;\n' +
+  '- medium: normal workspace file writes/overwrites, installing dependencies, modifying project config;\n' +
+  '- low: read-only queries, status checks, reading logs, normal tests or builds.\n' +
+  'If there are no notable risks, risks may be an empty array.';
 
 /**
  * 启发式安全关键词快速兜底判定。
@@ -94,7 +111,7 @@ function parseExplanationResponse(raw: string, fallbackScript: string): ScriptEx
 
 export async function explainScript(
   cfg: TitleGenSettings,
-  params: { script: string; title?: string },
+  params: { script: string; title?: string; lang?: MainLang },
   directUsage: DirectUsageRecorder,
 ): Promise<ScriptExplanation | null> {
   const baseUrl = cfg.baseUrl.trim().replace(/\/+$/, '');
@@ -107,9 +124,14 @@ export async function explainScript(
   }
 
   const truncatedScript = script.slice(0, MAX_SCRIPT_LEN);
+  const lang: MainLang = params.lang ?? mainLang();
   const userContent = params.title
-    ? `操作上下文：${params.title}\n\n待执行脚本/命令：\n\`\`\`\n${truncatedScript}\n\`\`\``
-    : `待执行脚本/命令：\n\`\`\`\n${truncatedScript}\n\`\`\``;
+    ? (lang === 'en'
+      ? `Operation context: ${params.title}\n\nScript/command to run:\n\`\`\`\n${truncatedScript}\n\`\`\``
+      : `操作上下文：${params.title}\n\n待执行脚本/命令：\n\`\`\`\n${truncatedScript}\n\`\`\``)
+    : (lang === 'en'
+      ? `Script/command to run:\n\`\`\`\n${truncatedScript}\n\`\`\``
+      : `待执行脚本/命令：\n\`\`\`\n${truncatedScript}\n\`\`\``);
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
@@ -127,7 +149,7 @@ export async function explainScript(
         temperature: 0.1,
         max_tokens: 512,
         messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
+          { role: 'system', content: lang === 'en' ? SYSTEM_PROMPT_EN : SYSTEM_PROMPT_ZH },
           { role: 'user', content: userContent },
         ],
       }),

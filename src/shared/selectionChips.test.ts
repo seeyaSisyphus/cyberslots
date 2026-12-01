@@ -777,3 +777,41 @@ describe('isSelectionTruncated / isSameChatSelection / isChatSelection 与 Selec
     expect(formatSelectionQueuePreview('顺便看看边距', [refs[0]!])).toBe('🔖 批注：改按钮颜色 · 顺便看看边距');
   });
 });
+
+
+describe('selectionChips (English localization)', () => {
+  it('serializes selection envelopes and remote refs in English when lang is en', () => {
+    const out = serializeSelections([codeSel], 'en');
+    expect(out).toContain('The user referenced the following code selection(s)');
+    const longCode = { ...codeSel, text: Array.from({ length: 400 }, (_, i) => `line-${i}`).join('\n') };
+    expect(serializeSelections([longCode], 'en')).toContain('use read tool with path + line range for remaining lines');
+
+    const refs = toRemoteSelectionRefs([termSel, annSel], 'en');
+    expect(refs?.[0]?.rangeLabel).toContain('lines');
+    expect(refs?.[0]?.marker).toContain('lines');
+    expect(refs?.[1]?.name).toContain('Page annotation:');
+  });
+
+  it('serializeSelections / serializeAnnotationSelection 透传 lang 给录制选区，且 stripSelectionEnvelope 双语可剥离', () => {
+    const recSel: AnnotationSelection = {
+      id: 'ann-rec-1',
+      kind: 'annotation',
+      instruction: 'Recorded workflow',
+      url: 'https://chat.example/1',
+      recording: [recStep()],
+    };
+    const zhOut = serializeSelections([recSel], 'zh');
+    expect(zhOut).toContain('以下步骤由用户在浏览器中实际演示采集');
+    expect(stripSelectionEnvelope(`${zhOut}请按此操作`, [recSel])).toBe('请按此操作');
+
+    const enOut = serializeSelections([recSel], 'en');
+    expect(enOut).toContain('Steps below were captured from a real user demonstration');
+    expect(enOut).not.toContain('以下步骤由用户在浏览器中实际演示采集');
+    expect(stripSelectionEnvelope(`${enOut}Follow this flow`, [recSel])).toBe('Follow this flow');
+
+    const legacyEnBody =
+      'The user attached browser page annotation(s) (with screenshots and element locators):\n\n' +
+      '<browser-recording>\nBrowser recording (1 actions)\nSteps below were captured...\n</browser-recording>\nNext step';
+    expect(stripSelectionEnvelope(legacyEnBody, [recSel])).toBe('Next step');
+  });
+});

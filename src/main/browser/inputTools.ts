@@ -4,6 +4,7 @@
 
 import type { CDPSession, Dialog, Page } from "playwright-core";
 
+import { L } from "../i18n";
 import type { ActionKind, ActionScope } from "./actionScope";
 import { isIncludeSnapshotRequested } from "./actionDeltaHeader";
 import { INCLUDE_SNAPSHOT_PROP } from "./policyCoreSchemas";
@@ -95,10 +96,12 @@ export const HANDLE_DIALOG_TOOL_DEF: BrowserToolDef = {
 export function validateDragArgs(args: Record<string, unknown>): string | undefined {
   const hasFromUid = typeof args.from_uid === "number";
   const hasFromSel = typeof args.from_selector === "string" && args.from_selector.length > 0;
-  if (!hasFromUid && !hasFromSel) return "drag 需要 from_uid 或 from_selector 参数";
-  if (hasFromUid && hasFromSel) return "drag 的 from_uid 与 from_selector 请勿同时传入";
+  if (!hasFromUid && !hasFromSel)
+    return L("drag 需要 from_uid 或 from_selector 参数", "drag requires from_uid or from_selector");
+  if (hasFromUid && hasFromSel)
+    return L("drag 的 from_uid 与 from_selector 请勿同时传入", "Do not pass both from_uid and from_selector to drag");
   if (hasFromUid && (!Number.isInteger(args.from_uid) || (args.from_uid as number) < 1)) {
-    return "drag 的 from_uid 需为正整数";
+    return L("drag 的 from_uid 需为正整数", "drag from_uid must be a positive integer");
   }
 
   const hasToUid = typeof args.to_uid === "number";
@@ -106,12 +109,15 @@ export function validateDragArgs(args: Record<string, unknown>): string | undefi
   const hasToX = typeof args.toX === "number" && Number.isFinite(args.toX);
   const hasToY = typeof args.toY === "number" && Number.isFinite(args.toY);
   const hasToCoords = args.toX !== undefined || args.toY !== undefined;
-  if (hasToCoords && (!hasToX || !hasToY)) return "drag 的 toX 与 toY 需成对传入有限数字";
+  if (hasToCoords && (!hasToX || !hasToY))
+    return L("drag 的 toX 与 toY 需成对传入有限数字", "drag toX and toY must be provided together as finite numbers");
   const targetCount = Number(hasToUid) + Number(hasToSel) + Number(hasToCoords);
-  if (targetCount === 0) return "drag 需要 to_uid、to_selector 或 toX/toY 参数";
-  if (targetCount > 1) return "drag 的落点目标（to_uid / to_selector / toX,toY）请只传一种";
+  if (targetCount === 0)
+    return L("drag 需要 to_uid、to_selector 或 toX/toY 参数", "drag requires to_uid, to_selector, or toX/toY");
+  if (targetCount > 1)
+    return L("drag 的落点目标（to_uid / to_selector / toX,toY）请只传一种", "Specify only one drop target (to_uid, to_selector, or toX/toY)");
   if (hasToUid && (!Number.isInteger(args.to_uid) || (args.to_uid as number) < 1)) {
-    return "drag 的 to_uid 需为正整数";
+    return L("drag 的 to_uid 需为正整数", "drag to_uid must be a positive integer");
   }
   if (
     args.steps !== undefined &&
@@ -120,10 +126,10 @@ export function validateDragArgs(args: Record<string, unknown>): string | undefi
       args.steps < 1 ||
       args.steps > 50)
   ) {
-    return "drag 的 steps 需为 1-50 的整数";
+    return L("drag 的 steps 需为 1-50 的整数", "drag steps must be an integer between 1 and 50");
   }
   if (args.space !== undefined && args.space !== "css" && args.space !== "shot") {
-    return "drag 的 space 需为 css 或 shot";
+    return L("drag 的 space 需为 css 或 shot", "drag space must be 'css' or 'shot'");
   }
   return undefined;
 }
@@ -144,10 +150,10 @@ export function summarizeDragArgs(args: Record<string, unknown>): string {
 
 export function validateHandleDialogArgs(args: Record<string, unknown>): string | undefined {
   if (args.action !== "accept" && args.action !== "dismiss") {
-    return "handle_dialog 需要 action='accept' 或 'dismiss'";
+    return L("handle_dialog 需要 action='accept' 或 'dismiss'", "handle_dialog requires action='accept' or 'dismiss'");
   }
   if (args.promptText !== undefined && typeof args.promptText !== "string") {
-    return "handle_dialog 的 promptText 需为字符串";
+    return L("handle_dialog 的 promptText 需为字符串", "handle_dialog promptText must be a string");
   }
   return undefined;
 }
@@ -161,13 +167,14 @@ export function summarizeHandleDialogArgs(args: Record<string, unknown>): string
 export function validateUploadFileArgs(args: Record<string, unknown>): string | undefined {
   const hasUid = typeof args.uid === "number";
   const hasSel = typeof args.selector === "string" && args.selector.length > 0;
-  if (!hasUid && !hasSel) return "upload_file 需要 uid 或 selector 参数";
-  if (hasUid && hasSel) return "upload_file 的 uid 与 selector 请勿同时传入";
+  if (!hasUid && !hasSel) return L("upload_file 需要 uid 或 selector 参数", "upload_file requires uid or selector");
+  if (hasUid && hasSel)
+    return L("upload_file 的 uid 与 selector 请勿同时传入", "Do not pass both uid and selector to upload_file");
   if (hasUid && (!Number.isInteger(args.uid) || (args.uid as number) < 1)) {
-    return "upload_file 的 uid 需为正整数";
+    return L("upload_file 的 uid 需为正整数", "upload_file uid must be a positive integer");
   }
   if (typeof args.path !== "string" || !args.path) {
-    return "upload_file 需要 path 参数";
+    return L("upload_file 需要 path 参数", "upload_file requires path");
   }
   return undefined;
 }
@@ -222,13 +229,27 @@ async function resolveDragAnchor(
 ): Promise<{ ok: true; x: number; y: number } | { ok: false; error: string }> {
   if (typeof opts.uid === "number") {
     const rect = await h.rectByUid(ref, page, opts.uid);
-    if (!rect) return { ok: false, error: `${roleLabel} uid=${opts.uid} 元素已失效，请重新 snapshot` };
+    if (!rect)
+      return {
+        ok: false,
+        error: L(
+          `${roleLabel} uid=${opts.uid} 元素已失效，请重新 snapshot`,
+          `${roleLabel}: element uid=${opts.uid} is stale; call snapshot again`,
+        ),
+      };
     return { ok: true, x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
   }
   if (opts.selector) {
     const pt = await resolveSelectorPointInFrames(page, opts.selector);
-    if (!pt) return { ok: false, error: `${roleLabel} 未找到选择器元素或元素无坐标：${opts.selector}` };
-    if ("error" in pt) return { ok: false, error: `${opts.selector}：${pt.error}` };
+    if (!pt)
+      return {
+        ok: false,
+        error: L(
+          `${roleLabel} 未找到选择器元素或元素无坐标：${opts.selector}`,
+          `${roleLabel}: element not found or has no bounding box: ${opts.selector}`,
+        ),
+      };
+    if ("error" in pt) return { ok: false, error: `${opts.selector}: ${pt.error}` };
     return { ok: true, x: pt.x, y: pt.y };
   }
   if (typeof opts.x === "number" && typeof opts.y === "number") {
@@ -239,7 +260,10 @@ async function resolveDragAnchor(
     });
     return { ok: true, x: pt.x, y: pt.y };
   }
-  return { ok: false, error: `${roleLabel} 缺少有效坐标或元素目标` };
+  return {
+    ok: false,
+    error: L(`${roleLabel} 缺少有效坐标或元素目标`, `${roleLabel}: missing valid coordinates or target element`),
+  };
 }
 
 export async function runDragTool(
@@ -261,7 +285,7 @@ export async function runDragTool(
         uid: typeof args.from_uid === "number" ? args.from_uid : undefined,
         selector: typeof args.from_selector === "string" ? args.from_selector : undefined,
       },
-      "拖拽起点",
+      L("拖拽起点", "Drag source"),
     );
     if (!src.ok) return src.error;
 
@@ -276,7 +300,7 @@ export async function runDragTool(
         y: typeof args.toY === "number" ? args.toY : undefined,
         space: args.space,
       },
-      "拖拽落点",
+      L("拖拽落点", "Drag destination"),
     );
     if (!dst.ok) return dst.error;
 
@@ -292,7 +316,7 @@ export async function runDragTool(
   if (err && !scope.interrupted && !scope.outcome.dialogOpen) {
     return textResult(err, true);
   }
-  const base = `已拖拽 ${summarizeDragArgs(args)}` + h.outcomeSuffix(scope);
+  const base = L(`已拖拽 ${summarizeDragArgs(args)}`, `Dragged ${summarizeDragArgs(args)}`) + h.outcomeSuffix(scope);
   return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
 }
 
@@ -304,7 +328,13 @@ export async function runHandleDialogTool(
 ): Promise<PageToolResult> {
   const pending = ref.pendingDialog;
   if (!pending) {
-    return textResult("当前页面没有待处理的 JavaScript 对话框（alert/confirm/prompt/beforeunload）", true);
+    return textResult(
+      L(
+        "当前页面没有待处理的 JavaScript 对话框（alert/confirm/prompt/beforeunload）",
+        "No pending JavaScript dialog (alert/confirm/prompt/beforeunload) on current page",
+      ),
+      true,
+    );
   }
   const action = args.action as "accept" | "dismiss";
   const promptText = typeof args.promptText === "string" ? args.promptText : undefined;
@@ -317,7 +347,10 @@ export async function runHandleDialogTool(
     }
   } catch (err) {
     return textResult(
-      `处理对话框失败（dialog:${pending.type}）：${err instanceof Error ? err.message : String(err)}`,
+      L(
+        `处理对话框失败（dialog:${pending.type}）：${err instanceof Error ? err.message : String(err)}`,
+        `Failed to handle dialog (dialog:${pending.type}): ${err instanceof Error ? err.message : String(err)}`,
+      ),
       true,
     );
   }
@@ -326,9 +359,15 @@ export async function runHandleDialogTool(
   if (targetPage && !targetPage.isClosed()) {
     await h.refreshPageInfo?.(ref, targetPage);
   }
-  const actionLabel = action === "accept" ? "已确认（accept）" : "已取消（dismiss）";
-  const promptNote = action === "accept" && promptText !== undefined ? `（已输入 ${promptText.length} 字符）` : "";
-  const base = `${actionLabel}对话框 dialog:${pending.type}${promptNote}`;
+  const actionLabel = action === "accept" ? L("已确认（accept）", "Accepted") : L("已取消（dismiss）", "Dismissed");
+  const promptNote =
+    action === "accept" && promptText !== undefined
+      ? L(`（已输入 ${promptText.length} 字符）`, ` (entered ${promptText.length} chars)`)
+      : "";
+  const base = L(
+    `${actionLabel}对话框 dialog:${pending.type}${promptNote}`,
+    `${actionLabel} dialog:${pending.type}${promptNote}`,
+  );
   if (targetPage && !targetPage.isClosed()) {
     return textResult(await h.maybeAppendSnapshot(ref, targetPage, base, args));
   }
@@ -349,7 +388,11 @@ export async function runUploadFileTool(
   uploadRealPath: string | undefined,
   execution: ExecutionContext,
 ): Promise<PageToolResult> {
-  if (!uploadRealPath) return textResult("上传执行缺少准入路径（内部错误）", true);
+  if (!uploadRealPath)
+    return textResult(
+      L("上传执行缺少准入路径（内部错误）", "Missing admitted upload path (internal error)"),
+      true,
+    );
   const file = uploadRealPath;
   const uid = typeof args.uid === "number" ? args.uid : undefined;
   const selector = typeof args.selector === "string" ? args.selector : undefined;
@@ -360,17 +403,25 @@ export async function runUploadFileTool(
     try {
       if (uid !== undefined) {
         const key = ref.uidRegistry.resolve(uid);
-        if (!key) return `uid=${uid} 元素已失效，请重新调用 snapshot`;
+        if (!key)
+          return L(
+            `uid=${uid} 元素已失效，请重新调用 snapshot`,
+            `Element uid=${uid} is stale; call snapshot again`,
+          );
         const backendNodeId = Number(key.slice(key.lastIndexOf("_") + 1));
         if (!Number.isInteger(backendNodeId) || backendNodeId <= 0) {
-          return `uid=${uid} 对应节点编号无效`;
+          return L(`uid=${uid} 对应节点编号无效`, `Invalid backend node id for uid=${uid}`);
         }
         const cdp = await h.cdpSession(ref, page);
         const { object } = (await cdp
           .send("DOM.resolveNode", { backendNodeId })
           .catch(() => ({}))) as { object?: { objectId?: string } };
         const objectId = object?.objectId;
-        if (!objectId) return `uid=${uid} 元素已从当前文档移除，请重新 snapshot`;
+        if (!objectId)
+          return L(
+            `uid=${uid} 元素已从当前文档移除，请重新 snapshot`,
+            `Element uid=${uid} detached from current document; call snapshot again`,
+          );
         let isFileInput = false;
         try {
           const check = (await cdp.send("Runtime.callFunctionOn", {
@@ -411,6 +462,10 @@ export async function runUploadFileTool(
   if (errMsg && !scope.interrupted && !scope.outcome.dialogOpen) {
     return textResult(errMsg, true);
   }
-  const base = `已上传文件（${file.length} 字符路径）到 ${targetDesc}` + h.outcomeSuffix(scope);
+  const base =
+    L(
+      `已上传文件（${file.length} 字符路径）到 ${targetDesc}`,
+      `Uploaded file (${file.length}-char path) to ${targetDesc}`,
+    ) + h.outcomeSuffix(scope);
   return textResult(await h.maybeAppendSnapshot(ref, scope.activePage, base, args));
 }

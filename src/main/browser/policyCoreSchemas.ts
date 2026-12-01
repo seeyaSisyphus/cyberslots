@@ -1,8 +1,4 @@
-/**
- * browser use 核心内置工具静态 Schema、参数校验与摘要（从 policy.ts 拆出的纯叶子，契约 448/452）。
- *
- * 保持零 Electron / Playwright 依赖，供 policy.ts 与 schemaProfiles.ts 共用。
- */
+/** 核心内置工具的静态 Schema 与审计面摘要（参数校验统一收口在 policyValidation.ts）。 */
 
 import type { BrowserToolTier } from "@shared/types";
 import { truncate } from "@shared/text";
@@ -14,6 +10,7 @@ import {
   MOCK_ROUTE_LIMITS,
 } from "./mockRouteSpec";
 import { NAV_WAIT_UNTIL_PROP, STATIC_HTML_PROP } from "./navArgs";
+import { L, mainLang } from "../i18n";
 
 export interface BrowserToolDef {
   /** MCP 工具名（chrome-devtools-mcp 风格）。 */
@@ -744,241 +741,11 @@ export const CORE_INLINE_TOOL_DEFS: BrowserToolDef[] = [
   },
 ];
 
-/** 核心内置工具的参数预校验。 */
-export function validateCoreToolArgs(
-  def: BrowserToolDef,
-  args: Record<string, unknown>,
-): string | undefined {
-  switch (def.name) {
-    case "find": {
-      const query = typeof args.query === "string" ? args.query : "";
-      if (!query) return "find 需要 query 参数";
-      return undefined;
-    }
-    case "extract_content":
-      return undefined;
-    case "click": {
-      const hasUid = typeof args.uid === "number";
-      const hasSelector =
-        typeof args.selector === "string" && args.selector.length > 0;
-      if (!hasUid && !hasSelector) return "click 需要 uid 或 selector 参数";
-      return undefined;
-    }
-    case "fill": {
-      const hasUid = typeof args.uid === "number";
-      const hasSelector =
-        typeof args.selector === "string" && args.selector.length > 0;
-      if (!hasUid && !hasSelector) return "fill 需要 uid 或 selector 参数";
-      return undefined;
-    }
-    case "fill_form": {
-      const fields = Array.isArray(args.fields) ? args.fields : [];
-      if (!fields.length) return "fill_form 需要非空 fields 数组";
-      return undefined;
-    }
-    case "select_page":
-    case "show_page":
-    case "close_page": {
-      const pageId = args.pageId;
-      if (typeof pageId !== "string" || !pageId.trim()) {
-        return (
-          def.name +
-          " 需要 pageId 参数（先 list_pages 获取；index 已移除）"
-        );
-      }
-      return undefined;
-    }
-    case "set_viewport": {
-      if (
-        typeof args.width !== "number" || !Number.isFinite(args.width) || args.width < 1 || args.width > 4096 ||
-        typeof args.height !== "number" || !Number.isFinite(args.height) || args.height < 1 || args.height > 4096
-      ) {
-        return "set_viewport 需要有效 width/height（1-4096）";
-      }
-      if (
-        args.deviceScaleFactor !== undefined &&
-        (typeof args.deviceScaleFactor !== "number" || !Number.isFinite(args.deviceScaleFactor) || args.deviceScaleFactor < 0.25 || args.deviceScaleFactor > 4)
-      ) {
-        return "set_viewport 的 deviceScaleFactor 需在 0.25-4 之间";
-      }
-      if (args.mobile !== undefined && typeof args.mobile !== "boolean") {
-        return "set_viewport 的 mobile 需要布尔值";
-      }
-      return undefined;
-    }
-    case "wait_for": {
-      const hasText = typeof args.text === "string" && args.text.length > 0;
-      const hasSelector =
-        typeof args.selector === "string" && args.selector.length > 0;
-      if (!hasText && !hasSelector)
-        return "wait_for 需要 text 或 selector 参数";
-      if (
-        args.state !== undefined &&
-        !["attached", "visible", "hidden", "detached", "stable"].includes(String(args.state))
-      ) {
-        return "wait_for 的 state 仅支持 attached/visible/hidden/detached/stable";
-      }
-      return undefined;
-    }
-    case "snapshot": {
-      if (args.boxes !== undefined && typeof args.boxes !== "boolean") {
-        return "snapshot 的 boxes 需要布尔值";
-      }
-      if (args.interestingOnly !== undefined && typeof args.interestingOnly !== "boolean") {
-        return "snapshot 的 interestingOnly 需要布尔值";
-      }
-      if (args.depth !== undefined && (typeof args.depth !== "number" || !Number.isInteger(args.depth) || args.depth < 0)) {
-        return "snapshot 的 depth 需要非负整数";
-      }
-      if (args.target !== undefined && (typeof args.target !== "number" || !Number.isInteger(args.target) || args.target < 1)) {
-        return "snapshot 的 target 需要正整数 uid";
-      }
-      return undefined;
-    }
-    case "click_at": {
-      const hasSelector = typeof args.selector === "string" && args.selector.trim().length > 0;
-      const hasCoord =
-        typeof args.x === "number" && Number.isFinite(args.x) &&
-        typeof args.y === "number" && Number.isFinite(args.y);
-      if ((args.offsetX !== undefined || args.offsetY !== undefined) && !hasSelector) {
-        return "click_at 的 offsetX/offsetY 需要配合 selector 使用";
-      }
-      if (args.offsetX !== undefined && (typeof args.offsetX !== "number" || !Number.isFinite(args.offsetX))) {
-        return "click_at 的 offsetX 需要有限数值";
-      }
-      if (args.offsetY !== undefined && (typeof args.offsetY !== "number" || !Number.isFinite(args.offsetY))) {
-        return "click_at 的 offsetY 需要有限数值";
-      }
-      if (!hasSelector && !hasCoord) {
-        return "click_at 需要有效的 x/y 坐标或 selector 参数";
-      }
-      return undefined;
-    }
-    case "clear_console": {
-      if (args.target !== undefined && !["console", "network", "all"].includes(String(args.target))) {
-        return "clear_console 的 target 仅支持 console/network/all";
-      }
-      return undefined;
-    }
-    case "hover": {
-      const hasUid = typeof args.uid === "number";
-      const hasSelector =
-        typeof args.selector === "string" && args.selector.length > 0;
-      const hasCoord = typeof args.x === "number" && Number.isFinite(args.x) && typeof args.y === "number" && Number.isFinite(args.y);
-      if ((args.offsetX !== undefined || args.offsetY !== undefined) && !hasSelector) {
-        return "hover 的 offsetX/offsetY 需要配合 selector 使用";
-      }
-      if (!hasUid && !hasSelector && !hasCoord)
-        return "hover 需要 uid、selector 或 x/y 之一";
-      return undefined;
-    }
-    case "get_console_errors":
-    case "get_network_errors": {
-      if (args.includePreviousDocument !== undefined && typeof args.includePreviousDocument !== "boolean") {
-        return `${def.name} 的 includePreviousDocument 需要布尔值`;
-      }
-      return undefined;
-    }
-    case "get_console":
-    case "get_network": {
-      if (
-        args.limit !== undefined &&
-        (typeof args.limit !== "number" ||
-          !Number.isInteger(args.limit) ||
-          args.limit < 1)
-      ) {
-        return def.name + " 的 limit 需要正整数";
-      }
-      if (
-        def.name === "get_console" &&
-        args.resolveSourceMaps !== undefined &&
-        typeof args.resolveSourceMaps !== "boolean"
-      ) {
-        return "get_console 的 resolveSourceMaps 需要布尔值";
-      }
-      if (
-        def.name === "get_network" &&
-        args.includeBody !== undefined &&
-        typeof args.includeBody !== "boolean"
-      ) {
-        return "get_network 的 includeBody 需要布尔值";
-      }
-      if (args.includePreviousDocument !== undefined && typeof args.includePreviousDocument !== "boolean") {
-        return `${def.name} 的 includePreviousDocument 需要布尔值`;
-      }
-      if (def.name === "get_network" && args.resourceTypes !== undefined) {
-        if (
-          !Array.isArray(args.resourceTypes) ||
-          args.resourceTypes.length === 0 ||
-          args.resourceTypes.some((t) => typeof t !== "string" || !t.trim())
-        ) {
-          return "get_network 的 resourceTypes 需要非空字符串数组";
-        }
-      }
-      return undefined;
-    }
-    case "evaluate_script": {
-      if (args.mode !== undefined && args.mode !== "dom-probe") return "evaluate_script 的 mode 仅支持 dom-probe";
-      if (args.mode === undefined && (typeof args.script !== "string" || !args.script.trim())) return "evaluate_script 需要 script，或 mode='dom-probe'";
-      if (args.mode === "dom-probe" && typeof args.script === "string" && args.script.trim()) return "mode='dom-probe' 不能与自定义 script 同时提供";
-      if (args.mode === "dom-probe" && args.args !== undefined) return "mode='dom-probe' 不支持 args 参数";
-      if (args.allowNavigation !== undefined && typeof args.allowNavigation !== "boolean") {
-        return "evaluate_script 的 allowNavigation 需要布尔值";
-      }
-      if (args.args !== undefined) {
-        if (!Array.isArray(args.args)) {
-          return "evaluate_script 的 args 需要数组";
-        }
-        for (const item of args.args) {
-          const validPrimitive =
-            item === null ||
-            typeof item === "string" ||
-            typeof item === "boolean" ||
-            (typeof item === "number" && Number.isFinite(item));
-          const validUidObj =
-            typeof item === "object" &&
-            item !== null &&
-            !Array.isArray(item) &&
-            Object.keys(item).length === 1 &&
-            typeof (item as { uid?: unknown }).uid === "number" &&
-            Number.isInteger((item as { uid: number }).uid) &&
-            (item as { uid: number }).uid >= 1;
-          if (!validPrimitive && !validUidObj) {
-            return "evaluate_script 的 args 元素仅允许原始值（string/number/boolean/null）或 { uid: 正整数 }";
-          }
-        }
-      }
-      return undefined;
-    }
-    case "scroll_page": {
-      if (args.direction !== undefined && !["up", "down", "left", "right"].includes(String(args.direction))) {
-        return "scroll_page 的 direction 仅支持 up/down/left/right";
-      }
-      if (args.amount !== undefined && (typeof args.amount !== "number" || !Number.isFinite(args.amount) || args.amount <= 0 || args.amount > 100_000)) {
-        return "scroll_page 的 amount 需为 0-100000 之间的正数";
-      }
-      if (args.selector !== undefined && (typeof args.selector !== "string" || !args.selector.trim())) {
-        return "scroll_page 的 selector 需为非空字符串";
-      }
-      return undefined;
-    }
-    case "press_key":
-    case "scroll_to_text": {
-      const key = def.name === "press_key" ? "keys" : "text";
-      if (typeof args[key] !== "string" || !String(args[key]).length)
-        return def.name + " 需要 " + key + " 参数";
-      return undefined;
-    }
-    default:
-      return undefined;
-  }
-}
-
 /** 动作目标摘要：uid 或 selector（uid 优先，与执行语义一致）。 */
 export function formatTarget(args: Record<string, unknown>): string {
   if (typeof args.uid === "number") return `uid=${args.uid}`;
   if (typeof args.selector === "string" && args.selector) return args.selector;
-  return "(无目标)";
+  return L("(无目标)", "(no target)");
 }
 
 /** 核心内置工具的审计面摘要。 */
@@ -993,23 +760,33 @@ export function summarizeCoreToolArgs(
       if (typeof args.depth === "number") bits.push(`depth=${args.depth}`);
       if (typeof args.target === "number")
         bits.push(`target=uid${args.target}`);
-      if (args.interestingOnly === false) bits.push("全量");
+      if (args.interestingOnly === false) bits.push(L("全量", "full"));
       if (args.boxes === true) bits.push("boxes");
-      return `快照${bits.length ? `（${bits.join(" ")}）` : ""}`;
+      const joined = bits.join(" ");
+      return L(
+        `快照${bits.length ? `（${joined}）` : ""}`,
+        `Snapshot${bits.length ? ` (${joined})` : ""}`,
+      );
     }
     case "find": {
       const len = typeof args.query === "string" ? args.query.length : 0;
-      return `查找${args.regex === true ? "正则" : "文本"}（${len} 字符）`;
+      return L(
+        `查找${args.regex === true ? "正则" : "文本"}（${len} 字符）`,
+        `Find ${args.regex === true ? "regex" : "text"} (${len} chars)`,
+      );
     }
     case "extract_content":
       return typeof args.selector === "string" && args.selector
-        ? `抽取正文（selector ${truncate(args.selector, 120)}）`
-        : "抽取页面正文";
+        ? L(
+            `抽取正文（selector ${truncate(args.selector, 120, mainLang())}）`,
+            `Extract content (selector ${truncate(args.selector, 120, mainLang())})`,
+          )
+        : L("抽取页面正文", "Extract page content");
     case "click":
-      return `点击 ${target}`;
+      return L(`点击 ${target}`, `Click ${target}`);
     case "fill": {
       const len = typeof args.value === "string" ? args.value.length : 0;
-      return `输入 ${target}（${len} 字符）`;
+      return L(`输入 ${target}（${len} 字符）`, `Fill ${target} (${len} chars)`);
     }
     case "fill_form": {
       const fields = Array.isArray(args.fields) ? args.fields : [];
@@ -1017,85 +794,126 @@ export function summarizeCoreToolArgs(
         .slice(0, 3)
         .map((f) => formatTarget((f ?? {}) as Record<string, unknown>))
         .join(", ");
-      const more = fields.length > 3 ? ` 等` : "";
-      return `批量填写 ${fields.length} 个字段（${targets}${more}）`;
+      const more = fields.length > 3 ? L(" 等", ", ...") : "";
+      return L(
+        `批量填写 ${fields.length} 个字段（${targets}${more}）`,
+        `Fill form (${fields.length} fields: ${targets}${more})`,
+      );
     }
-    case "scroll_page":
+    case "scroll_page": {
+      const dir = String(args.direction ?? "down");
+      const amt = typeof args.amount === "number" ? args.amount : 600;
       return typeof args.selector === "string" && args.selector.trim()
-        ? `滚动内层容器 ${truncate(args.selector, 80)} ${String(args.direction ?? "down")} ${typeof args.amount === "number" ? args.amount : 600}px`
-        : `滚动 ${String(args.direction ?? "down")} ${typeof args.amount === "number" ? args.amount : 600}px`;
+        ? L(
+            `滚动内层容器 ${truncate(args.selector, 80, mainLang())} ${dir} ${amt}px`,
+            `Scroll container ${truncate(args.selector, 80, mainLang())} ${dir} ${amt}px`,
+          )
+        : L(`滚动 ${dir} ${amt}px`, `Scroll ${dir} ${amt}px`);
+    }
     case "go_back":
-      return "后退";
+      return L("后退", "Go back");
     case "go_forward":
-      return "前进";
-    case "show_page":
-      return `置前台标签页 pageId=${typeof args.pageId === "string" ? args.pageId : "(无效)"}`;
+      return L("前进", "Go forward");
+    case "show_page": {
+      const pid = typeof args.pageId === "string" ? args.pageId : L("(无效)", "(invalid)");
+      return L(`置前台标签页 pageId=${pid}`, `Focus tab pageId=${pid}`);
+    }
     case "set_viewport":
-      return `设置视口 ${typeof args.width === "number" ? args.width : "?"}x${typeof args.height === "number" ? args.height : "?"}${args.mobile === true ? " (mobile)" : ""}`;
-    case "close_page":
-      return `关闭标签页 pageId=${typeof args.pageId === "string" ? args.pageId : "(无效)"}`;
+      return L(
+        `设置视口 ${typeof args.width === "number" ? args.width : "?"}x${typeof args.height === "number" ? args.height : "?"}${args.mobile === true ? " (mobile)" : ""}`,
+        `Set viewport ${typeof args.width === "number" ? args.width : "?"}x${typeof args.height === "number" ? args.height : "?"}${args.mobile === true ? " (mobile)" : ""}`,
+      );
+    case "close_page": {
+      const pid = typeof args.pageId === "string" ? args.pageId : L("(无效)", "(invalid)");
+      return L(`关闭标签页 pageId=${pid}`, `Close tab pageId=${pid}`);
+    }
     case "wait_for": {
       const waitTarget =
         typeof args.selector === "string" && args.selector
           ? args.selector
           : typeof args.text === "string"
-            ? `文本（${args.text.length} 字符）`
-            : "(无目标)";
+            ? L(`文本（${args.text.length} 字符）`, `text (${args.text.length} chars)`)
+            : L("(无目标)", "(no target)");
       const st = typeof args.state === "string" ? args.state : "visible";
-      return `等待 ${waitTarget} (${st})`;
+      return L(`等待 ${waitTarget} (${st})`, `Wait for ${waitTarget} (${st})`);
     }
     case "click_at":
       return typeof args.selector === "string" && args.selector
-        ? `元素坐标点击 ${args.selector}`
-        : `坐标点击 (${typeof args.x === "number" ? args.x : "?"},${typeof args.y === "number" ? args.y : "?"})`;
+        ? L(`元素坐标点击 ${args.selector}`, `Click at element ${args.selector}`)
+        : L(
+            `坐标点击 (${typeof args.x === "number" ? args.x : "?"},${typeof args.y === "number" ? args.y : "?"})`,
+            `Click at (${typeof args.x === "number" ? args.x : "?"},${typeof args.y === "number" ? args.y : "?"})`,
+          );
     case "hover":
-      return `悬停 ${target}`;
-    case "press_key":
-      return `按键 ${typeof args.keys === "string" ? args.keys : "(无按键)"}`;
+      return L(`悬停 ${target}`, `Hover ${target}`);
+    case "press_key": {
+      const k = typeof args.keys === "string" ? args.keys : L("(无按键)", "(no key)");
+      return L(`按键 ${k}`, `Press key ${k}`);
+    }
     case "upload_file": {
       const len = typeof args.path === "string" ? args.path.length : 0;
-      return `上传文件（${len} 字符路径）→ ${formatTarget(args)}`;
+      return L(
+        `上传文件（${len} 字符路径）→ ${formatTarget(args)}`,
+        `Upload file (${len}-char path) -> ${formatTarget(args)}`,
+      );
     }
     case "scroll_to_text": {
       const len = typeof args.text === "string" ? args.text.length : 0;
-      return `滚动到文本（${len} 字符）`;
+      return L(`滚动到文本（${len} 字符）`, `Scroll to text (${len} chars)`);
     }
     case "evaluate_script": {
       const len = typeof args.script === "string" ? args.script.length : 0;
-      return `执行脚本（${len} 字符）`;
+      return L(`执行脚本（${len} 字符）`, `Evaluate script (${len} chars)`);
     }
     case "get_console_errors":
-      return "读取 console 错误摘要";
+      return L("读取 console 错误摘要", "Read console error summary");
     case "get_network_errors":
-      return "读取网络错误摘要";
+      return L("读取网络错误摘要", "Read network error summary");
     case "clear_console":
-      return `清空调试缓冲（${typeof args.target === "string" ? args.target : "all"}）`;
+      return L(
+        `清空调试缓冲（${typeof args.target === "string" ? args.target : "all"}）`,
+        `Clear debug buffer (${typeof args.target === "string" ? args.target : "all"})`,
+      );
     case "get_console": {
       const limit =
         typeof args.limit === "number"
           ? args.limit
           : BUDGET.devtoolsDefaultLimit;
-      return `读取 console 缓冲（最近 ${limit} 条）`;
+      return L(
+        `读取 console 缓冲（最近 ${limit} 条）`,
+        `Read console buffer (last ${limit})`,
+      );
     }
     case "get_network": {
       const limit =
         typeof args.limit === "number"
           ? args.limit
           : BUDGET.devtoolsDefaultLimit;
-      return `读取 network 缓冲（最近 ${limit} 条${args.includeBody === true ? "，含 body" : ""}）`;
+      return L(
+        `读取 network 缓冲（最近 ${limit} 条${args.includeBody === true ? "，含 body" : ""}）`,
+        `Read network buffer (last ${limit}${args.includeBody === true ? ", with body" : ""})`,
+      );
     }
     case "list_mocks":
-      return "列出 Mock 路由";
-    case "set_mock_enabled":
+      return L("列出 Mock 路由", "List mock routes");
+    case "set_mock_enabled": {
+      const id = String(args.ruleId ?? L("(无效)", "(invalid)"));
       return args.releasePending === true && args.enabled === undefined
-        ? `放行挂起的 Mock 响应 ${String(args.ruleId ?? "(无效)")}`
-        : `${args.enabled === true ? "启用" : "暂停"} Mock 规则 ${String(args.ruleId ?? "(无效)")}`;
+        ? L(`放行挂起的 Mock 响应 ${id}`, `Release pending mock responses ${id}`)
+        : args.enabled === true
+          ? L(`启用 Mock 规则 ${id}`, `Enable mock rule ${id}`)
+          : L(`暂停 Mock 规则 ${id}`, `Pause mock rule ${id}`);
+    }
     case "clear_mocks":
-      return args.ruleId ? `删除 Mock 规则 ${String(args.ruleId)}` : "清除全部 Mock 路由";
+      return args.ruleId
+        ? L(`删除 Mock 规则 ${String(args.ruleId)}`, `Remove mock rule ${String(args.ruleId)}`)
+        : L("清除全部 Mock 路由", "Clear all mock routes");
     case "list_pages":
-      return "列出标签页";
-    case "select_page":
-      return `切换标签页 pageId=${typeof args.pageId === "string" ? args.pageId : "(无效)"}`;
+      return L("列出标签页", "List tabs");
+    case "select_page": {
+      const pid = typeof args.pageId === "string" ? args.pageId : L("(无效)", "(invalid)");
+      return L(`切换标签页 pageId=${pid}`, `Select tab pageId=${pid}`);
+    }
     default:
       return undefined;
   }

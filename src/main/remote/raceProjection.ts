@@ -8,7 +8,8 @@
 
 import type { RaceGroup } from '@shared/race';
 import type { RaceViewEnvelopeHead } from '@shared/raceViewModel';
-import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
+import { buildSeedItems, serializeContextSeed, type SeedLang } from '@shared/raceSeed';
+import { mainLang } from '../i18n';
 import { viewModelToRemoteRaceGroup } from '@shared/raceSnapshotSync';
 import type { RemoteRaceGroup } from '@shared/remote';
 import type { UnifiedMessage } from '@shared/types';
@@ -28,9 +29,9 @@ export function clearRaceProjectionCacheForTest(): void {
 
 export { raceRoleMessages, viewModelToRemoteRaceGroup };
 
-export function buildRaceContextSeed(messages: readonly UnifiedMessage[]): string {
+export function buildRaceContextSeed(messages: readonly UnifiedMessage[], lang: SeedLang = mainLang()): string {
   if (!messages.length) return '';
-  return serializeContextSeed(buildSeedItems(messages, ''), 'zh');
+  return serializeContextSeed(buildSeedItems(messages, ''), lang);
 }
 
 export function toRemoteRaceGroup(

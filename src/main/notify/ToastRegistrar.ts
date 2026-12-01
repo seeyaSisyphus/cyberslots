@@ -18,6 +18,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { L } from '../i18n';
 
 import { app } from 'electron';
 
@@ -113,7 +114,9 @@ function sourceDir(): string {
 /** exe 存在且源码指纹未变则跳过编译，否则定位 csc.exe 编译。 */
 async function ensureCompiled(): Promise<string> {
   const src = join(sourceDir(), SOURCE_FILE);
-  if (!existsSync(src)) throw new Error(`toast 侧车源码缺失：${src}`);
+  if (!existsSync(src)) {
+    throw new Error(L(`toast 侧车源码缺失：${src}`, `Toast sidecar source missing: ${src}`));
+  }
   const exe = join(runDir(), 'toast-registrar.exe');
   const stampFile = join(runDir(), 'toast-registrar.json');
   const s = statSync(src);
@@ -138,7 +141,12 @@ async function ensureCompiled(): Promise<string> {
     const e = err as { stdout?: string; stderr?: string; message?: string };
     const detail = `${e.stdout ?? ''}${e.stderr ?? ''}`.trim() || e.message || String(err);
     log.error(SCOPE, 'toast sidecar compile failed', { csc }, err);
-    throw new Error(`toast 侧车编译失败：${detail.slice(0, 500)}`);
+    throw new Error(
+      L(
+        `toast 侧车编译失败：${detail.slice(0, 500)}`,
+        `Toast sidecar compilation failed: ${detail.slice(0, 500)}`,
+      ),
+    );
   }
   writeJsonAtomicSync(stampFile, current);
   log.info(SCOPE, 'toast sidecar compiled', { exe });
@@ -155,5 +163,10 @@ function locateCsc(): string {
   for (const c of candidates) {
     if (existsSync(c)) return c;
   }
-  throw new Error('未找到 .NET Framework 4.x 编译器（csc.exe）—— toast 侧车依赖系统自带 .NET Framework，请确认 Windows 功能已启用。');
+  throw new Error(
+    L(
+      '未找到 .NET Framework 4.x 编译器（csc.exe）—— toast 侧车依赖系统自带 .NET Framework，请确认 Windows 功能已启用。',
+      '.NET Framework 4.x compiler (csc.exe) not found — toast sidecar requires built-in .NET Framework; ensure it is enabled in Windows Features.',
+    ),
+  );
 }

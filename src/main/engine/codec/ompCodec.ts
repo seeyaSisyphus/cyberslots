@@ -81,7 +81,17 @@ import { isAbsolutePath, relativePath } from '../../util/pathFlavor';
 import { ompSessionStorage } from '../ompShared/ompHome';
 import { collectNativeImages, publishContentAddressedFile, type NativeImagePayload } from './imagePayload';
 import { DEFAULT_MAX_IMAGE_BYTES } from './inlineImages';
-import { answeredLabel, toolResultBody, userMessageTextWithSelections } from './nativeShared';
+import {
+  appendPlainAttachments,
+  formatAskUserNote,
+  formatErrorNote,
+  formatPermissionNote,
+  formatPlanNote,
+  noOutputMark,
+  toolResultBody,
+  unfinishedMark,
+  userMessageTextWithSelections,
+} from './nativeShared';
 // 子代理卡的**判据与随行文案**（跨引擎单一真源）：判据五处共用一份（见该文件头），
 // 目标/结果的如实拼装（缺失/截断/回执标注）也走同一实现 —— 五个引擎对同一张卡
 // 必须说同一句话。
@@ -93,10 +103,6 @@ import {
   type SubagentTally,
 } from './subagentCard';
 import type { NativeCodec, NativeCodecContext, NativeCodecStats } from './types';
-
-/** 未完成工具的 toolResult 正文标记（与 claudeCodec / codexCodec 的
- *  UNFINISHED_MARK **同口径**：三个引擎对同一件事必须说同一句话）。 */
-const UNFINISHED_MARK = '（未完成/被中断）';
 
 /**
  * 图片张数上限 = **5**（**不是**共享的 8）：omp 按 provider 钳制单请求图片数
@@ -498,11 +504,9 @@ export function encodeOmpTranscript(
     });
     stats.images += images.length;
     stats.imagesSkipped += skippedImages;
-    const extras: string[] = [];
-    if (plain.length) extras.push(`附件: ${plain.join(', ')}`);
     const baseText = userMessageTextWithSelections(m);
     return {
-      text: extras.length ? `${baseText}\n（${extras.join('；')}）` : baseText,
+      text: appendPlainAttachments(baseText, plain),
       images: images.map(imageBlock),
     };
   };
@@ -546,15 +550,17 @@ export function encodeOmpTranscript(
         stats.toolCalls++;
         const done = m.status === 'completed' || m.status === 'failed';
         const body = toolResultBody(m);
+        const unfinished = unfinishedMark();
+        const empty = noOutputMark();
         const text = subagent
           ? // 子代理卡：共享口径（结果全文 + 未完成标记 + 「派发回执 ≠ 结果」标注），
             // 三个新接入引擎说同一句话。
-            subagentResultText(m, { unfinished: UNFINISHED_MARK, empty: '（无输出）' })
+            subagentResultText(m, { unfinished, empty })
           : done
-            ? body || '（无输出）'
+            ? body || empty
             : body
-              ? `${UNFINISHED_MARK}\n\n${body}` // 未完成但有部分输出：标记 + 已落下的原文
-              : UNFINISHED_MARK;
+              ? `${unfinished}\n\n${body}` // 未完成但有部分输出：标记 + 已落下的原文
+              : unfinished;
         // 工具结果必须**紧随**其 toolCall 之后（探针实测的配对范式）；`details` 是
         // 工具专属的附加信息袋，我们没有原始值 → 空对象（**不伪造**耗时/超时数字）。
         // toolResult 的图片位置（探针 --synth-toolresult 实证可行）本档**不用**：
@@ -573,20 +579,19 @@ export function encodeOmpTranscript(
       }
       case 'plan': {
         if (m.id !== lastPlanId) break; // 中间态计划快照：被取代，跳过
-        const box = { pending: '[ ]', in_progress: '[~]', completed: '[x]' } as const;
-        noteLine(`【计划】\n${m.entries.map((e) => `  ${box[e.status]} ${e.content}`).join('\n')}`);
+        noteLine(formatPlanNote(m.entries));
         break;
       }
       case 'permission': {
-        noteLine(`【权限】${m.title} → ${answeredLabel(m.options, m.answeredOptionId)}`);
+        noteLine(formatPermissionNote(m));
         break;
       }
       case 'ask_user': {
-        noteLine(`【AI 提问】${m.question} → 用户回答: ${m.answeredNote ?? answeredLabel(m.options, m.answeredOptionId)}`);
+        noteLine(formatAskUserNote(m));
         break;
       }
       case 'error': {
-        noteLine(`【错误】${m.message}`);
+        noteLine(formatErrorNote(m.message));
         break;
       }
       case 'thinking': {

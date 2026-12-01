@@ -1,5 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { CDPSession, Page } from "playwright-core";
+
+import { setMainLang } from "../i18n";
 
 import {
   EMULATE_TOOL_DEF,
@@ -261,18 +263,32 @@ describe("emulateTool — execution", () => {
     expect(ref.emulation?.viewport).toBeUndefined();
   });
 
-  it("emulateFocus 发送 Emulation.setFocusEmulationEnabled 并记录到 state", async () => {
+  afterEach(() => {
+    setMainLang("zh");
+  });
+
+  it("emulateFocus 发送单次 Emulation.setFocusEmulationEnabled、正确维护 state 并双语回执", async () => {
     const ref = makeRef();
     const { host, page, cdpCalls } = harness();
-    expect(validateEmulateArgs({ emulateFocus: "yes" })).toContain("布尔");
+    expect(validateEmulateArgs({ emulateFocus: "yes" })).toBe("emulateFocus 需为布尔值");
     expect(validateEmulateArgs({ emulateFocus: true })).toBeUndefined();
     expect(summarizeEmulateArgs({ emulateFocus: true })).toContain("focus=true");
 
-    await runEmulateTool(host, "s1", ref, page, { emulateFocus: true });
-    expect(cdpCalls).toContainEqual({
-      method: "Emulation.setFocusEmulationEnabled",
-      params: { enabled: true },
-    });
+    const resOn = await runEmulateTool(host, "s1", ref, page, { emulateFocus: true });
+    expect(cdpCalls.filter((c) => c.method === "Emulation.setFocusEmulationEnabled")).toEqual([
+      { method: "Emulation.setFocusEmulationEnabled", params: { enabled: true } },
+    ]);
+    expect(resOn.content[0]).toEqual({ type: "text", text: "已应用仿真设置：emulateFocus=true" });
     expect(ref.emulation?.emulateFocus).toBe(true);
+
+    setMainLang("en");
+    expect(validateEmulateArgs({ emulateFocus: "yes" })).toBe("emulateFocus must be a boolean");
+    cdpCalls.length = 0;
+    const resOff = await runEmulateTool(host, "s1", ref, page, { emulateFocus: false });
+    expect(cdpCalls.filter((c) => c.method === "Emulation.setFocusEmulationEnabled")).toEqual([
+      { method: "Emulation.setFocusEmulationEnabled", params: { enabled: false } },
+    ]);
+    expect(resOff.content[0]).toEqual({ type: "text", text: "Applied emulation settings: emulateFocus=false" });
+    expect(ref.emulation?.emulateFocus).toBeUndefined();
   });
 });

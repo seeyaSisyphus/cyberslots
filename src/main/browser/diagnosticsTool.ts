@@ -14,19 +14,24 @@ import type { CDPSession, Page } from "playwright-core";
 
 import { pathBaseName } from "@shared/remote";
 import { cutText } from "@shared/text";
+import { L } from "../i18n";
 import { redactUrlForTool, stripUrlSensitive } from "../util/urlRedact";
 import { sleep, withTimeout } from "../util/async";
 import type { WebConsoleEntry } from "@shared/webBrowser";
 import type { BrowserToolDef } from "./policy";
 import type { PageRef } from "./pageRef";
-import { textResult, type PageToolResult } from "./toolResult";
+import { staleSessionText, textResult, type PageToolResult } from "./toolResult";
 
 const MAX_HEAP_FILE_BYTES = 512 * 1024 * 1024;
 const MAX_HEAP_BUFFERED_BYTES = 8 * 1024 * 1024;
 const HEAP_STREAM_OP_TIMEOUT_MS = 10_000;
 const SOURCEMAP_EVAL_TIMEOUT_MS = 12_000;
 
-function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal, msg = "会话已回收或回合已结束，动作未执行"): Promise<T> {
+function raceAbort<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+  msg = staleSessionText(),
+): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) return Promise.reject(new Error(msg));
   return new Promise<T>((resolve, reject) => {
@@ -110,13 +115,13 @@ export function validateGetIssuesArgs(args: Record<string, unknown>): string | u
     args.limit !== undefined &&
     (typeof args.limit !== "number" || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > 200)
   ) {
-    return "get_issues 的 limit 需为 1-200 的整数";
+    return L("get_issues 的 limit 需为 1-200 的整数", "get_issues limit must be an integer between 1 and 200");
   }
   if (args.code !== undefined && typeof args.code !== "string") {
-    return "get_issues 的 code 需要字符串";
+    return L("get_issues 的 code 需要字符串", "get_issues code must be a string");
   }
   if (args.clear !== undefined && typeof args.clear !== "boolean") {
-    return "get_issues 的 clear 需要布尔值";
+    return L("get_issues 的 clear 需要布尔值", "get_issues clear must be a boolean");
   }
   return undefined;
 }
@@ -129,22 +134,25 @@ export function validateMemorySnapshotArgs(args: Record<string, unknown>): strin
     args.mode !== "sampling" &&
     args.mode !== "heap"
   ) {
-    return "memory_snapshot 的 mode 仅支持 metrics/gc/sampling/heap";
+    return L(
+      "memory_snapshot 的 mode 仅支持 metrics/gc/sampling/heap",
+      "memory_snapshot mode only supports metrics/gc/sampling/heap",
+    );
   }
   if (
     args.durationMs !== undefined &&
     (typeof args.durationMs !== "number" || !Number.isInteger(args.durationMs) || args.durationMs < 0 || args.durationMs > 5000)
   ) {
-    return "memory_snapshot 的 durationMs 需为 0-5000 的整数";
+    return L("memory_snapshot 的 durationMs 需为 0-5000 的整数", "memory_snapshot durationMs must be an integer between 0 and 5000");
   }
   if (args.mode !== "heap" && args.filePath !== undefined) {
-    return "memory_snapshot 仅 mode='heap' 支持指定 filePath";
+    return L("memory_snapshot 仅 mode='heap' 支持指定 filePath", "memory_snapshot only supports filePath when mode='heap'");
   }
   if (
     args.filePath !== undefined &&
     (typeof args.filePath !== "string" || !args.filePath.trim() || args.filePath.includes("\0"))
   ) {
-    return "memory_snapshot 的 filePath 需为非空合法路径";
+    return L("memory_snapshot 的 filePath 需为非空合法路径", "memory_snapshot filePath must be a non-empty valid path");
   }
   return undefined;
 }
@@ -153,10 +161,10 @@ export function summarizeMemoryArgs(args: Record<string, unknown>): string {
   const mode = typeof args.mode === "string" ? args.mode : "metrics";
   if (mode === "heap") {
     return typeof args.filePath === "string" && args.filePath.trim()
-      ? `导出 V8 堆快照（file=${pathBaseName(args.filePath.trim())}）`
-      : "导出 V8 堆快照（heap）";
+      ? L(`导出 V8 堆快照（file=${pathBaseName(args.filePath.trim())}）`, `Export V8 heap snapshot (file=${pathBaseName(args.filePath.trim())})`)
+      : L("导出 V8 堆快照（heap）", "Export V8 heap snapshot (heap)");
   }
-  return `检查页面内存与 DOM 指标（${mode}）`;
+  return L(`检查页面内存与 DOM 指标（${mode}）`, `Inspect page memory & DOM metrics (${mode})`);
 }
 
 // ------------------------------------------------------------ Audits Issues
@@ -258,7 +266,10 @@ export async function runGetIssuesTool(
     // Audits.enable 刚激活时给事件循环微小窗口接收初始重放 issues
     await sleep(20);
     if (ref.cdpIssues !== state) {
-      return textResult("页面已切换或关闭，Audits 收集已重置", true);
+      return textResult(
+        L("页面已切换或关闭，Audits 收集已重置", "Page switched or closed; Audits issue collection reset"),
+        true,
+      );
     }
   }
 
@@ -406,7 +417,7 @@ export async function runMemorySnapshotTool(
   opts?: MemorySnapshotOptions,
 ): Promise<PageToolResult> {
   const ctxErr = (): string | undefined => {
-    if (opts?.signal?.aborted) return "会话已回收或回合已结束，动作未执行";
+    if (opts?.signal?.aborted) return staleSessionText();
     return opts?.assertContext?.();
   };
   const preErr = ctxErr();
@@ -497,7 +508,7 @@ export async function runMemorySnapshotTool(
     } catch (err) {
       await cdp.send("HeapProfiler.stopSampling").catch(() => undefined);
       if (opts?.signal?.aborted || ctxErr()) {
-        return textResult(ctxErr() ?? "会话已回收或回合已结束，动作未执行", true);
+        return textResult(ctxErr() ?? staleSessionText(), true);
       }
       throw err;
     }
@@ -517,7 +528,7 @@ export async function runMemorySnapshotTool(
     try {
       const lst = lstatSync(targetPath);
       if (lst.isSymbolicLink() || !lst.isFile()) {
-        throw new Error("目标路径不是普通文件");
+        throw new Error(L("目标路径不是普通文件", "Target path is not a regular file"));
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
@@ -557,14 +568,17 @@ export async function runMemorySnapshotTool(
   const onChunk = (ev: unknown): void => {
     if (streamErr || stream.destroyed || stream.closed) return;
     if (opts?.signal?.aborted) {
-      streamErr = new Error("会话已回收或回合已结束，动作未执行");
+      streamErr = new Error(staleSessionText());
       return;
     }
     const chunk = (ev as { chunk?: string })?.chunk;
     if (typeof chunk === "string" && chunk.length > 0) {
       const chunkBytes = Buffer.byteLength(chunk, "utf8");
       if (bytes + chunkBytes > MAX_HEAP_FILE_BYTES) {
-        streamErr = new Error(`堆快照超出 ${Math.round(MAX_HEAP_FILE_BYTES / (1024 * 1024))}MB 大小上限`);
+        const limitMb = Math.round(MAX_HEAP_FILE_BYTES / (1024 * 1024));
+        streamErr = new Error(
+          L(`堆快照超出 ${limitMb}MB 大小上限`, `Heap snapshot exceeded the ${limitMb}MB size limit`),
+        );
         stream.destroy(streamErr);
         return;
       }
@@ -573,7 +587,12 @@ export async function runMemorySnapshotTool(
       if (drainWait) queuedBytes += chunkBytes;
       const writableLen = (stream as unknown as { writableLength?: number }).writableLength ?? 0;
       if (Math.max(writableLen, queuedBytes) > MAX_HEAP_BUFFERED_BYTES) {
-        streamErr = new Error("堆快照写入背压缓冲区超限，已中止以防内存堆积");
+        streamErr = new Error(
+          L(
+            "堆快照写入背压缓冲区超限，已中止以防内存堆积",
+            "Heap snapshot write backpressure buffer limit exceeded; aborted to prevent memory buildup",
+          ),
+        );
         stream.destroy(streamErr);
         return;
       }
@@ -610,12 +629,20 @@ export async function runMemorySnapshotTool(
     if (midErr) throw new Error(midErr);
     if (drainWait) {
       await raceAbort(
-        withTimeout(drainWait, HEAP_STREAM_OP_TIMEOUT_MS, "堆快照写入流 drain 超时"),
+        withTimeout(
+          drainWait,
+          HEAP_STREAM_OP_TIMEOUT_MS,
+          L("堆快照写入流 drain 超时", "Heap snapshot write stream drain timed out"),
+        ),
         opts?.signal,
       );
     }
     if (streamErr || stream.errored || stream.destroyed || stream.closed) {
-      throw streamErr ?? stream.errored ?? new Error("堆快照写入流发生错误或已提前关闭");
+      throw (
+        streamErr ??
+        stream.errored ??
+        new Error(L("堆快照写入流发生错误或已提前关闭", "Heap snapshot write stream errored or closed prematurely"))
+      );
     }
     await raceAbort(
       withTimeout(
@@ -629,7 +656,7 @@ export async function runMemorySnapshotTool(
           });
         }),
         HEAP_STREAM_OP_TIMEOUT_MS,
-        "堆快照写入流收口超时",
+        L("堆快照写入流收口超时", "Heap snapshot write stream finalization timed out"),
       ),
       opts?.signal,
     );
@@ -671,7 +698,13 @@ export async function runMemorySnapshotTool(
     } catch {
       /* noop */
     }
-    return textResult(`堆快照导出失败：${err instanceof Error ? err.message : String(err)}`, true);
+    return textResult(
+      L(
+        `堆快照导出失败：${err instanceof Error ? err.message : String(err)}`,
+        `Heap snapshot export failed: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+      true,
+    );
   } finally {
     cdp.off?.("HeapProfiler.addHeapSnapshotChunk", onChunk);
   }

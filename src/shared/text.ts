@@ -28,10 +28,13 @@ function cutEnd(text: string, end: number): number {
   return unit >= 0xd800 && unit <= 0xdbff ? end - 1 : end;
 }
 
-export function truncate(text: string, max: number): string {
+export function truncate(text: string, max: number, lang: 'zh' | 'en' = 'zh'): string {
   if (text.length <= max) return text;
   const end = cutEnd(text, max);
-  return `${text.slice(0, end)}…[已截断 ${text.length - end} 字符]`;
+  const removed = text.length - end;
+  return lang === 'en'
+    ? `${text.slice(0, end)}…[truncated ${removed} chars]`
+    : `${text.slice(0, end)}…[已截断 ${removed} 字符]`;
 }
 
 /**

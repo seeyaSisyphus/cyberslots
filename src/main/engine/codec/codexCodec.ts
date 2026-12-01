@@ -42,24 +42,23 @@ import type { UnifiedMessage } from '@shared/types';
 import { codexHomeDir } from '../codex/codexHome';
 import { newestNpmPackage } from '../npmGlobal';
 import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages } from './inlineImages';
-import { answeredLabel, toolResultBody, userMessageTextWithSelections } from './nativeShared';
+import {
+  appendPlainAttachments,
+  formatAskUserNote,
+  formatErrorNote,
+  formatPermissionNote,
+  formatPlanNote,
+  noOutputMark,
+  toolResultBody,
+  unfinishedMark,
+  userMessageTextWithSelections,
+} from './nativeShared';
 // 子代理卡判据：**唯一实现在 `./subagentCard`**（原先 codex / claude 各持一份逐字相同的
 // 副本 ——「两处必须逐字同源」靠人工抄写，本轮复用点变五处后抽成共享件；判据的三条命中
 // 点与「第三条不可省」的论证随实现一起搬了过去）。本轮**只**换导入，其余逻辑未动。
-import { isSubagentCard, subagentResultText } from './subagentCard';
+import { isSubagentCard, subagentGoalText, subagentResultText } from './subagentCard';
 import { newToolCallId } from './toolCallId';
 import type { NativeCodec, NativeCodecContext, NativeCodecStats } from './types';
-
-/** 未完成工具的 `function_call_output.output` 标记（与 claudeCodec 的
- *  UNFINISHED_MARK **同口径**：两个引擎对同一件事必须说同一句话）。 */
-const UNFINISHED_MARK = '（未完成/被中断）';
-
-/** 子代理任务书**缺失** / **已截断**的如实标注（写进 `spawn_agent` 的 `message` 参数
- *  正文里）—— 与 claudeCodec 的两个常量**同文同口径**：绝不伪造一本不存在的任务书。
- *  IR 侧的显式布尔见 @shared/types 的 ToolCallContent（`taskPromptMissing` /
- *  `taskPromptTruncated`）。 */
-const SUBAGENT_PROMPT_MISSING = '（任务书缺失）';
-const SUBAGENT_PROMPT_TRUNCATED = '（任务书已截断）';
 
 /** `session_meta.base_instructions.text`：探针实测定为一段通用 codex 系统提示
  *  （最小集 2 行 / 861B 里它就占大半）。**刻意短**：真实 rollout 里这是 CLI 自己
@@ -150,12 +149,7 @@ function nativeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>, cwd: 
 function nativeSubagentCall(
   m: Extract<UnifiedMessage, { kind: 'tool_call' }>,
 ): { name: string; args: Record<string, unknown> } {
-  const captured = m.content?.taskPrompt?.trim();
-  const message = captured
-    ? m.content?.taskPromptTruncated === true
-      ? `${captured}\n\n${SUBAGENT_PROMPT_TRUNCATED}`
-      : captured
-    : SUBAGENT_PROMPT_MISSING;
+  const message = subagentGoalText(m);
   // task_name：真实样本里是引擎自起的短名（`cron_map` 这类）。IR 没有那个名字，
   // 取 IR 标题的单行化短截（claude 的 Task 标题就是 description）—— 它是**名字槽**，
   // 不是内容；标题与角色都缺时给一个中性名 `subagent`（真样本恒带该参数，
@@ -399,10 +393,8 @@ export function encodeCodexRollout(
     });
     stats.images += images.length;
     stats.imagesSkipped += skippedImages;
-    const extras: string[] = [];
-    if (plain.length) extras.push(`附件: ${plain.join(', ')}`);
     const baseText = userMessageTextWithSelections(m);
-    const text = extras.length ? `${baseText}\n（${extras.join('；')}）` : baseText;
+    const text = appendPlainAttachments(baseText, plain);
     const content: unknown[] = [];
     if (text.trim()) content.push({ type: 'input_text', text });
     // 图片块形状**实测**（132 次真实出现）：`{type:'input_image', image_url,
@@ -473,15 +465,17 @@ export function encodeCodexRollout(
         stats.toolCalls++;
         const done = m.status === 'completed' || m.status === 'failed';
         const body = toolResultBody(m);
+        const unfinished = unfinishedMark();
+        const empty = noOutputMark();
         // 子代理卡的结果口径走共享件（含「派发回执 ≠ 结果」守卫，五引擎同源）；其余
         // 工具卡仍按「完成给正文 / 未完成加标记」的通用口径。
         const output = subagent
-          ? subagentResultText(m, { unfinished: UNFINISHED_MARK, empty: '（无输出）' })
+          ? subagentResultText(m, { unfinished, empty })
           : done
-            ? body || '（无输出）'
+            ? body || empty
             : body
-              ? `${UNFINISHED_MARK}\n\n${body}` // 未完成但有部分输出：标记 + 已落下的原文
-              : UNFINISHED_MARK;
+              ? `${unfinished}\n\n${body}` // 未完成但有部分输出：标记 + 已落下的原文
+              : unfinished;
         // function_call_output 形状实测：`{type, id:'fco_<uuid>', call_id, output}`
         // —— output 是**纯字符串**，全文不截断（本档的核心增益）。子代理卡的结果也
         // 从这条配对走（真实 rollout 的 spawn 回执只是**受理 ack**，见 nativeSubagentCall）
@@ -491,20 +485,19 @@ export function encodeCodexRollout(
       }
       case 'plan': {
         if (m.id !== lastPlanId) break; // 中间态计划快照：被取代，跳过
-        const box = { pending: '[ ]', in_progress: '[~]', completed: '[x]' } as const;
-        noteLine(`【计划】\n${m.entries.map((e) => `  ${box[e.status]} ${e.content}`).join('\n')}`);
+        noteLine(formatPlanNote(m.entries));
         break;
       }
       case 'permission': {
-        noteLine(`【权限】${m.title} → ${answeredLabel(m.options, m.answeredOptionId)}`);
+        noteLine(formatPermissionNote(m));
         break;
       }
       case 'ask_user': {
-        noteLine(`【AI 提问】${m.question} → 用户回答: ${m.answeredNote ?? answeredLabel(m.options, m.answeredOptionId)}`);
+        noteLine(formatAskUserNote(m));
         break;
       }
       case 'error': {
-        noteLine(`【错误】${m.message}`);
+        noteLine(formatErrorNote(m.message));
         break;
       }
       case 'thinking': {

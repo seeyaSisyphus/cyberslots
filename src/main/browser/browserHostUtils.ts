@@ -4,6 +4,7 @@
  * 受管/日常两种宿主共用，避免各自复制一份生命周期样板。
  */
 
+import { L } from '../i18n';
 import { sleep } from '../util/async';
 
 /** CDP 就绪探测默认超时（受管/日常宿主共用）。 */
@@ -45,7 +46,13 @@ export async function waitForDevtools(port: number, timeoutMs = READY_TIMEOUT_MS
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     if (await isCdpReady(port)) return;
-    if (Date.now() > deadline) throw new Error(`Chrome devtools 端口 ${port} ${timeoutMs}ms 内未就绪`);
+    if (Date.now() > deadline)
+      throw new Error(
+        L(
+          `Chrome devtools 端口 ${port} ${timeoutMs}ms 内未就绪`,
+          `Chrome devtools port ${port} was not ready within ${timeoutMs}ms`,
+        ),
+      );
     await sleep(250);
   }
 }

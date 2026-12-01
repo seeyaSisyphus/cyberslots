@@ -6,7 +6,7 @@
 
 import type { RaceAdoptStrategy, RaceGroup, RacePreJudgeRecommendation, RaceRepairDecision, RaceRole } from '@shared/race';
 import { isConversationSeed } from '@shared/raceSeed';
-import { L } from '../i18n';
+import { L, mainLang } from '../i18n';
 
 /**
  * Read-only guard for engines without a usable read-only sandbox
@@ -16,21 +16,34 @@ import { L } from '../i18n';
 export const READONLY_GUARD =
   '【只读约束】本轮只做分析与规划，严禁修改、创建或删除任何文件（包括把方案/报告写成 .md 等文档），也不要执行有副作用的命令。完整内容必须直接作为回复正文输出，不得以「见某文件」代替。';
 
+export const READONLY_GUARD_EN =
+  '[Read-Only Constraint] This round is for analysis and planning only. Do not modify, create, or delete any files (including writing the plan/report to .md documents), and do not run commands with side effects. Output the full content directly as your reply body; do not substitute paths such as "see file X".';
+
 /** Prepend the read-only guard for kimi read-only roles. */
 export function withGuard(text: string, needsGuard: boolean): string {
-  return needsGuard ? `${READONLY_GUARD}\n\n${text}` : text;
+  return needsGuard ? `${L(READONLY_GUARD, READONLY_GUARD_EN)}\n\n${text}` : text;
 }
 
 /** 摘录导语：user-only = 防锚定（助手方案不进，摘录只帮我理解需求）。 */
-const SEED_INTRO_USER_ONLY = '【发起对话背景摘录 · 仅供理解需求背景，非任务本身】';
+const SEED_INTRO_USER_ONLY = () =>
+  L(
+    '【发起对话背景摘录 · 仅供理解需求背景，非任务本身】',
+    '[Originating Conversation Excerpt · For requirement background only; not the task itself]',
+  );
 
 /** 摘录导语：conversation = 含助手分析与文件定位，要求复用事实但独立设计。 */
-const SEED_INTRO_CONVERSATION =
-  '【发起对话背景摘录 · 复用已核实的调研事实，独立设计竞争方案（严禁盲从前序助手的方案倾向）】';
+const SEED_INTRO_CONVERSATION = () =>
+  L(
+    '【发起对话背景摘录 · 复用已核实的调研事实，独立设计竞争方案（严禁盲从前序助手的方案倾向）】',
+    '[Originating Conversation Excerpt · Reuse verified research facts and design a competing plan independently (do NOT blindly follow the prior assistant\'s plan direction)]',
+  );
 
 /** 原生/文本历史已预置到独立会话时的任务导语：只带规则，不重复附历史正文。 */
-const SEED_INTRO_INHERITED =
-  '【前序对话已通过独立历史会话注入：复用其中已核实的代码路径、调研事实与用户约束；前序助手方案仅供见，必须独立设计，严禁承接其立场。】';
+const SEED_INTRO_INHERITED = () =>
+  L(
+    '【前序对话已通过独立历史会话注入：复用其中已核实的代码路径、调研事实与用户约束；前序助手方案仅供见，必须独立设计，严禁承接其立场。】',
+    '[Prior conversation injected via an isolated history session: reuse verified code paths, research facts, and user constraints; treat prior assistant proposals as reference only, design independently, and do NOT inherit their stance.]',
+  );
 
 /**
  * 任务书 + 用户摘录（选手规划回合 / 裁判 / AI 初审共用）。
@@ -46,8 +59,8 @@ const SEED_INTRO_INHERITED =
  * 判据走 `isConversationSeed` 单一真源，任务书恒在前、摘录恒在后。
  */
 export function taskWithSeed(prompt: string, seed?: string, inheritedHistory = false): string {
-  if (!seed) return inheritedHistory ? `${prompt}\n\n${SEED_INTRO_INHERITED}` : prompt;
-  const intro = isConversationSeed(seed) ? SEED_INTRO_CONVERSATION : SEED_INTRO_USER_ONLY;
+  if (!seed) return inheritedHistory ? `${prompt}\n\n${SEED_INTRO_INHERITED()}` : prompt;
+  const intro = isConversationSeed(seed) ? SEED_INTRO_CONVERSATION() : SEED_INTRO_USER_ONLY();
   return `${prompt}\n\n${intro}\n${seed}`;
 }
 
@@ -59,13 +72,22 @@ export function taskWithRaceContext(g: Pick<RaceGroup, 'prompt' | 'contextSeed' 
 
 /** ① Planning: each racer plans the task independently (blind, parallel). */
 export function planPrompt(task: string): string {
+  const isEn = mainLang() === 'en';
   return [
-    '你正在参加一场"方案赛马"：请针对下面的任务，独立产出一份**简洁、可执行的实施方案**。',
-    '要求：关键步骤分点列出，并给出可验证的验收标准；标注风险与回滚考量；改动范围列到模块/文件级即可，不要写代码，只给方案。',
-    '方案立场：给出单一明确主张，不罗列互斥备选；任务模糊处按最合理假设作答并注明假设，不要反问等澄清。',
-    '交卷方式：完整方案直接作为回复正文输出；不要写入任何文件，也不要只给文件路径或「见报告」式的摘要。',
+    isEn
+      ? 'You are competing in a "Plan Race": independently produce a **concise, actionable implementation plan** for the task below.'
+      : '你正在参加一场"方案赛马"：请针对下面的任务，独立产出一份**简洁、可执行的实施方案**。',
+    isEn
+      ? 'Requirements: list key steps as bullet points and include verifiable acceptance criteria; note risks and rollback considerations; scope changes to the module/file level — do NOT write code, only provide the plan.'
+      : '要求：关键步骤分点列出，并给出可验证的验收标准；标注风险与回滚考量；改动范围列到模块/文件级即可，不要写代码，只给方案。',
+    isEn
+      ? 'Take a single clear stance: propose one definitive approach rather than listing mutually exclusive alternatives; if requirements are ambiguous, state the most reasonable assumptions and proceed without asking for clarification.'
+      : '方案立场：给出单一明确主张，不罗列互斥备选；任务模糊处按最合理假设作答并注明假设，不要反问等澄清。',
+    isEn
+      ? 'Delivery: output the full plan directly as your reply body; do NOT write any file, and do NOT give only a file path or a "see report" summary.'
+      : '交卷方式：完整方案直接作为回复正文输出；不要写入任何文件，也不要只给文件路径或「见报告」式的摘要。',
     '',
-    '【任务】',
+    isEn ? '[Task]' : '【任务】',
     task,
   ].join('\n');
 }
@@ -76,26 +98,43 @@ export function planPrompt(task: string): string {
  * 辩护（守·自己方案的争议点，预防性）。
  */
 export function rebuttalPrompt(ownPlan: string, opponents: Array<{ label: string; plan: string }>): string {
-  const oppBlocks = opponents.map((o) => `【选手 ${o.label} 的方案】\n${o.plan}`).join('\n\n');
+  const isEn = mainLang() === 'en';
+  const oppBlocks = opponents
+    .map((o) => `${isEn ? `[Racer ${o.label}'s Plan]` : `【选手 ${o.label} 的方案】`}\n${o.plan}`)
+    .join('\n\n');
   return [
-    `这是其余 ${opponents.length} 位对手针对同一任务给出的方案。请做三件事，**不要修改你自己的方案正文**：`,
+    isEn
+      ? `Below are the plans from the other ${opponents.length} opponent(s) for the same task. Complete three sections below, and **do NOT edit your own plan body**:`
+      : `这是其余 ${opponents.length} 位对手针对同一任务给出的方案。请做三件事，**不要修改你自己的方案正文**：`,
     '',
-    '## ⚔ 反驳（只谈对手方案的内容）',
-    '逐个指出各对手方案的具体缺陷、风险或遗漏，按选手分节。',
+    isEn ? "## ⚔ Rebuttal (address only opponents' plans)" : '## ⚔ 反驳（只谈对手方案的内容）',
+    isEn
+      ? "Point out concrete flaws, risks, or omissions in each opponent's plan, grouped by racer."
+      : '逐个指出各对手方案的具体缺陷、风险或遗漏，按选手分节。',
     '',
-    '## 🤝 吸纳（对手方案中确实比你更优的点）',
-    '如有，明确承认，并说明「若最终按你的方案实施，你会如何吸纳该点」；',
-    '只列真正重要、能实质提升方案的点，不要为了显得全面而堆砌，避免把方案越吸越复杂（过度设计）；',
-    '没有就写“无”——不许为了显得客观而硬凑。',
+    isEn ? "## 🤝 Adopt (parts of opponents' plans genuinely better than yours)" : '## 🤝 吸纳（对手方案中确实比你更优的点）',
+    isEn
+      ? 'If any exist, explicitly acknowledge them and explain "if your plan is chosen, how you will incorporate that point";'
+      : '如有，明确承认，并说明「若最终按你的方案实施，你会如何吸纳该点」；',
+    isEn
+      ? 'List only truly important points that materially improve the plan — do NOT pad to appear thorough or over-engineer the design;'
+      : '只列真正重要、能实质提升方案的点，不要为了显得全面而堆砌，避免把方案越吸越复杂（过度设计）；',
+    isEn
+      ? 'If none, write "None" — never force items just to sound objective.'
+      : '没有就写“无”——不许为了显得客观而硬凑。',
     '',
-    '## 🛡 辩护（只谈你自己方案中的设计点）',
-    '预判对手可能对你方案的质疑，对容易被误读或看似激进的设计做出澄清与理由说明。',
+    isEn ? '## 🛡 Defense (defend design choices in your own plan only)' : '## 🛡 辩护（只谈你自己方案中的设计点）',
+    isEn
+      ? 'Anticipate likely challenges to your plan and clarify any design choices that could be misread or seem aggressive.'
+      : '预判对手可能对你方案的质疑，对容易被误读或看似激进的设计做出澄清与理由说明。',
     '',
-    '语言精炼，分条陈述；完整内容直接作为回复正文输出，不要写入任何文件。',
+    isEn
+      ? 'Keep language concise and bulleted; output the full content directly as your reply body and do NOT write to any file.'
+      : '语言精炼，分条陈述；完整内容直接作为回复正文输出，不要写入任何文件。',
     '',
     oppBlocks,
     '',
-    `【你自己的方案（供见，勿改）】\n${ownPlan}`,
+    `${isEn ? '[Your Own Plan (for reference only — do NOT modify)]' : '【你自己的方案（供见，勿改）】'}\n${ownPlan}`,
   ].join('\n');
 }
 
@@ -107,15 +146,33 @@ export function rebuttalPrompt(ownPlan: string, opponents: Array<{ label: string
 function adoptDirective(strategy: string): string {
   const norm = strategy === 'aOverB' ? 'preferA' : strategy === 'bOverA' ? 'preferB' : strategy;
   const who = norm.endsWith('A') ? 'A' : norm.endsWith('B') ? 'B' : 'C';
-  return norm.startsWith('adopt')
-    ? `用户已决定【采纳选手 ${who} 的方案】：请以 ${who} 方案为最终方案，仅做必要的整理与完善（吸收其辩护中的澄清），不引入其他选手的方案结构。`
-    : `用户已决定【以选手 ${who} 为准，结合其余】：请以 ${who} 方案为主体框架，融入其他选手方案中经得起反驳的优点。`;
+  if (norm.startsWith('adopt')) {
+    return L(
+      `用户已决定【采纳选手 ${who} 的方案】：请以 ${who} 方案为最终方案，仅做必要的整理与完善（吸收其辩护中的澄清），不引入其他选手的方案结构。`,
+      `The user has decided: [Adopt Racer ${who}'s Plan]. Use ${who}'s plan as the final plan, making only necessary cleanup and refinements (incorporating clarifications from their defense), without introducing other racers' plan structures.`,
+    );
+  }
+  return L(
+    `用户已决定【以选手 ${who} 为准，结合其余】：请以 ${who} 方案为主体框架，融入其他选手方案中经得起反驳的优点。`,
+    `The user has decided: [Prefer Racer ${who}, combining others]. Use ${who}'s plan as the primary framework while incorporating merits from other racers' plans that withstood rebuttal.`,
+  );
 }
 
 export interface JudgeRacerInput {
   label: string;
   plan: string;
   rebuttal: string;
+}
+
+/** 拼装裁判与 AI 初审共用的各选手方案与反驳分节。 */
+function formatJudgeRacerSections(racers: JudgeRacerInput[], isEn: boolean): string {
+  return racers
+    .map((r) =>
+      isEn
+        ? `[Racer ${r.label} Plan]\n${r.plan}\n[Racer ${r.label} Rebuttal / Adopt / Defense]\n${r.rebuttal}`
+        : `【选手 ${r.label} 方案】\n${r.plan}\n【选手 ${r.label} 的反驳/吸纳/辩护】\n${r.rebuttal}`,
+    )
+    .join('\n\n');
 }
 
 export function judgeFusePrompt(
@@ -125,38 +182,71 @@ export function judgeFusePrompt(
   comment?: string,
   eliminated?: string[],
 ): string {
-  const sections = racers
-    .map((r) => `【选手 ${r.label} 方案】\n${r.plan}\n【选手 ${r.label} 的反驳/吸纳/辩护】\n${r.rebuttal}`)
-    .join('\n\n');
+  const isEn = mainLang() === 'en';
+  const sections = formatJudgeRacerSections(racers, isEn);
   return [
-    '你是这场方案赛马的裁判。用户已阅过各方方案与反驳/吸纳/辩护并做出采纳决策，你的职责是**严格按用户的决策产出一份最终方案**。',
+    isEn
+      ? "You are the judge of this Plan Race. The user has reviewed all plans and rebuttals/adoptions/defenses and made an adoption decision. Your job is to **produce ONE final plan strictly following the user's decision**."
+      : '你是这场方案赛马的裁判。用户已阅过各方方案与反驳/吸纳/辩护并做出采纳决策，你的职责是**严格按用户的决策产出一份最终方案**。',
     adoptDirective(strategy),
-    '各选手「吸纳」节中互相认可的共识点视为高置信度设计，在符合用户决策的前提下优先纳入。',
-    '**你不是又一位选手**：除融合所必需的粘合设计外，禁止引入任何选手方案与吸纳声明之外的新设计；所有裁判自己补充的设计必须在溯源表中显式标注。',
+    isEn
+      ? 'Mutual consensus points endorsed in racers\' "Adopt" sections carry high confidence and should be prioritized when compatible with the user\'s decision.'
+      : '各选手「吸纳」节中互相认可的共识点视为高置信度设计，在符合用户决策的前提下优先纳入。',
+    isEn
+      ? "**You are NOT another racer**: except for glue work strictly required to fuse ideas, do NOT introduce new designs outside the racers' plans and adoption statements; any judge-supplied glue must be explicitly tagged in the provenance table."
+      : '**你不是又一位选手**：除融合所必需的粘合设计外，禁止引入任何选手方案与吸纳声明之外的新设计；所有裁判自己补充的设计必须在溯源表中显式标注。',
     ...(eliminated?.length
-      ? [`（选手 ${eliminated.join('、')} 已被用户剔除：其方案不在输入中，其余选手反驳中针对其的内容请忽略，不作为融合输入）`]
+      ? [
+          isEn
+            ? `(Racer ${eliminated.join(', ')} eliminated by user: their plan is omitted, and any rebuttal points targeting them should be ignored.)`
+            : `（选手 ${eliminated.join('、')} 已被用户剔除：其方案不在输入中，其余选手反驳中针对其的内容请忽略，不作为融合输入）`,
+        ]
       : []),
-    ...(comment ? ['', `【用户评语（出方案时必须遵从的指导意见）】\n${comment}`] : []),
+    ...(comment
+      ? ['', `${isEn ? '[User Comment (guidance you must follow when producing the plan)]' : '【用户评语（出方案时必须遵从的指导意见）】'}\n${comment}`]
+      : []),
     '',
-    '请输出三个部分（标题固定）：',
-    '一、最终方案：分点、可执行，作为后续实施依据；正文保持干净，不要混入来源标注；',
-    '   · 必须包含【约束与不做的事】小节（标题固定，无约束时写「无」）：逐条列出从【任务】、',
-    '     【发起对话背景摘录】与各选手方案中识别到的、实施时必须遵守的约束，含「不要动 X」',
-    '     这类否定式要求。执行者只看到本方案，这一节是他唯一的约束来源 —— 遗漏无人可补。',
-    '   · 这一节只收用户/项目对实施本身的约束。「本轮只读、只做规划、不要写文件、直接回复」等选手或裁判的',
-    '     内部流程指令严禁写入最终方案，不得交由执行者继承；它们不是用户需求，也不是后续实施约束。',
-    '输出纪律：最终方案正文必须是一份完整、可执行的方案，包含目标、分点实施步骤与验收标准；',
-    '禁止只写「已完成」「已通过 xd://propose 审批」「待办清零」之类的状态声明，禁止以「见某文件」或外部审批代替方案正文；',
-    '即使你把方案写入了文件或发起了审批，仍必须把完整方案正文原样贴回「一、最终方案」。',
-    '你运行在本平台施加的只读规划模式中：不要尝试实施（写文件/edit 一律会被拒绝，反复尝试只会浪费回合）；',
-    '引擎私有工件（local:// 等虚拟路径）与审批单对下游执行者（另一个引擎进程）完全不可见，方案只能通过本回复正文交付。',
-    '二、设计溯源（表格）：| 设计点 | 来源 | 说明 |',
-    '   · 粒度为主要设计点（章节/步骤级），每个主要设计点都必须入表，不许遗漏；',
-    `   · 来源只能是：选手 X ／ 共识（多位选手一致或互相吸纳）／ 裁判补充；`,
-    '   · 「裁判补充」仅限融合所必需的粘合设计，必须在说明列解释为什么缺它不行；',
-    '三、取舍说明：对照用户决策，说明舍弃了哪些点及原因。',
+    ...(isEn
+      ? [
+          'Output three sections with fixed headings:',
+          'I. Final Plan: bulleted and actionable, serving as the specification for downstream execution; keep the body clean without inline provenance tags;',
+          '   · Must include a [Constraints & Non-Goals] subsection (fixed heading; write "None" if there are none): list every constraint found in [Task],',
+          '     [Originating Conversation Excerpt], and racers\' plans, including negative requirements like "do not touch X".',
+          '     The builder only sees this final plan — this subsection is their sole source of constraints; omitted constraints cannot be recovered.',
+          '   · Only include real user/project constraints for implementation. Internal planning-phase process directives from racers/judge ("this round is read-only",',
+          '     "analysis and planning only", "do not write files", "reply directly") must NEVER be written into the final plan or inherited by the builder.',
+          'Output discipline: the Final Plan body must be a complete, actionable plan containing Goal, Implementation Steps, and Acceptance Criteria;',
+          'Never write status-only statements like "Done", "Approved via xd://propose", or "Todos cleared", and never substitute "see file X" or external approvals for the plan body;',
+          'Even if you wrote a file or opened an approval, you MUST still paste the complete plan body verbatim under "I. Final Plan".',
+          'You run inside a platform-enforced read-only planning mode: do NOT attempt to implement changes (file writes/edits will be rejected and waste turns);',
+          'Engine-private artifacts (virtual paths such as local://) and approvals are completely invisible to the downstream builder (a separate engine process); the plan can only be delivered via this reply body.',
+          'II. Design Provenance (Table): | Design Point | Source | Notes |',
+          '   · Granularity at major design points (section/step level); every major point must appear in the table;',
+          '   · Source must be one of: Racer X / Consensus (agreed or mutually adopted) / Judge Addition;',
+          '   · "Judge Addition" is strictly limited to essential fusion glue, and the Notes column must explain why it cannot be omitted;',
+          'III. Trade-offs: summarize what points were dropped relative to the user\'s decision and why.',
+        ]
+      : [
+          '请输出三个部分（标题固定）：',
+          '一、最终方案：分点、可执行，作为后续实施依据；正文保持干净，不要混入来源标注；',
+          '   · 必须包含【约束与不做的事】小节（标题固定，无约束时写「无」）：逐条列出从【任务】、',
+          '     【发起对话背景摘录】与各选手方案中识别到的、实施时必须遵守的约束，含「不要动 X」',
+          '     这类否定式要求。执行者只看到本方案，这一节是他唯一的约束来源 —— 遗漏无人可补。',
+          '   · 这一节只收用户/项目对实施本身的约束。「本轮只读、只做规划、不要写文件、直接回复」等选手或裁判的',
+          '     内部流程指令严禁写入最终方案，不得交由执行者继承；它们不是用户需求，也不是后续实施约束。',
+          '输出纪律：最终方案正文必须是一份完整、可执行的方案，包含目标、分点实施步骤与验收标准；',
+          '禁止只写「已完成」「已通过 xd://propose 审批」「待办清零」之类的状态声明，禁止以「见某文件」或外部审批代替方案正文；',
+          '即使你把方案写入了文件或发起了审批，仍必须把完整方案正文原样贴回「一、最终方案」。',
+          '你运行在本平台施加的只读规划模式中：不要尝试实施（写文件/edit 一律会被拒绝，反复尝试只会浪费回合）；',
+          '引擎私有工件（local:// 等虚拟路径）与审批单对下游执行者（另一个引擎进程）完全不可见，方案只能通过本回复正文交付。',
+          '二、设计溯源（表格）：| 设计点 | 来源 | 说明 |',
+          '   · 粒度为主要设计点（章节/步骤级），每个主要设计点都必须入表，不许遗漏；',
+          '   · 来源只能是：选手 X ／ 共识（多位选手一致或互相吸纳）／ 裁判补充；',
+          '   · 「裁判补充」仅限融合所必需的粘合设计，必须在说明列解释为什么缺它不行；',
+          '三、取舍说明：对照用户决策，说明舍弃了哪些点及原因。',
+        ]),
     '',
-    `【任务】\n${task}`,
+    `${isEn ? '[Task]' : '【任务】'}\n${task}`,
     '',
     sections,
   ].join('\n');
@@ -165,32 +255,50 @@ export function judgeFusePrompt(
 /** ③b Judge revision: revise the current final plan per user annotation.
  *  修订后溯源表必须同步维护；因批注产生的改动来源标「用户批注」。 */
 export function judgeRevisePrompt(currentPlan: string, annotation: string): string {
+  const isEn = mainLang() === 'en';
   return [
-    '用户对你上一版最终方案提出了批注。请据此**修订最终方案**，保留仍然有效的部分，只改动批注涉及处，并简要说明改了什么。',
-    '输出仍保持三段式（一、最终方案 / 二、设计溯源 / 三、取舍说明）：溯源表同步更新，',
-    '因本次批注新增或改动的设计点，来源标为「用户批注」；未变动的设计点保留原来源。',
-    '修订后的最终方案正文仍需完整、可审计（含目标、分点步骤与验收标准），禁止只写状态声明或指向外部文件。',
+    isEn
+      ? 'The user submitted annotations on your previous Final Plan. **Revise the final plan** accordingly: keep parts that still apply, update only what the annotations address, and briefly summarize what changed.'
+      : '用户对你上一版最终方案提出了批注。请据此**修订最终方案**，保留仍然有效的部分，只改动批注涉及处，并简要说明改了什么。',
+    isEn
+      ? 'Maintain the three-section output format (I. Final Plan / II. Design Provenance / III. Trade-offs): update the provenance table as well,'
+      : '输出仍保持三段式（一、最终方案 / 二、设计溯源 / 三、取舍说明）：溯源表同步更新，',
+    isEn
+      ? 'marking new or modified points introduced by this feedback as "User Annotation" and preserving existing sources for unchanged points.'
+      : '因本次批注新增或改动的设计点，来源标为「用户批注」；未变动的设计点保留原来源。',
+    isEn
+      ? 'The revised Final Plan body must remain complete and auditable (with Goal, itemized Implementation Steps, and Acceptance Criteria); never emit only status declarations or external file pointers.'
+      : '修订后的最终方案正文仍需完整、可审计（含目标、分点步骤与验收标准），禁止只写状态声明或指向外部文件。',
     '',
-    `【用户批注】\n${annotation}`,
+    `${isEn ? '[User Annotation]' : '【用户批注】'}\n${annotation}`,
     '',
-    `【当前最终方案】\n${currentPlan}`,
+    `${isEn ? '[Current Final Plan]' : '【当前最终方案】'}\n${currentPlan}`,
   ].join('\n');
 }
 
 /** 裁判产出的方案不可审计时，自动重出一次的纠正提示词。 */
 export function judgePlanFixPrompt(plan: string, problems: string[]): string {
+  const isEn = mainLang() === 'en';
   return [
-    '你上一版产出的最终方案不可审计，原因如下：',
+    isEn
+      ? 'Your previous Final Plan is not auditable for the following reasons:'
+      : '你上一版产出的最终方案不可审计，原因如下：',
     ...problems.map((p, i) => `${i + 1}. ${p}`),
     '',
-    '请重新产出完整的最终方案正文（仍按三段式：一、最终方案 / 二、设计溯源 / 三、取舍说明），必须包含：',
-    '- 目标与任务范围；',
-    '- 分点、可执行的实施步骤（标注涉及文件/模块）；',
-    '- 验收标准或验证方法；',
-    '- 风险与回滚考量。',
-    '禁止只写状态声明（如「已完成」「已通过审批」「待办清零」），禁止以文件路径（包括 local:// 等引擎私有虚拟路径）或外部审批代替正文。',
+    isEn
+      ? 'Please regenerate the complete Final Plan body (keeping the 3-section structure: I. Final Plan / II. Design Provenance / III. Trade-offs), ensuring it includes:'
+      : '请重新产出完整的最终方案正文（仍按三段式：一、最终方案 / 二、设计溯源 / 三、取舍说明），必须包含：',
+    isEn ? '- Goal and task scope;' : '- 目标与任务范围；',
+    isEn
+      ? '- Bulleted, actionable implementation steps (naming involved files/modules);'
+      : '- 分点、可执行的实施步骤（标注涉及文件/模块）；',
+    isEn ? '- Acceptance criteria or verification methods;' : '- 验收标准或验证方法；',
+    isEn ? '- Risks and rollback considerations.' : '- 风险与回滚考量。',
+    isEn
+      ? 'Never write status-only statements ("Done", "Approved", "Todos cleared"), and never substitute file paths (including engine-private virtual paths like local://) or external approvals for the plan body.'
+      : '禁止只写状态声明（如「已完成」「已通过审批」「待办清零」），禁止以文件路径（包括 local:// 等引擎私有虚拟路径）或外部审批代替正文。',
     '',
-    `【你上一版的最终方案（仅供你回顾，不得把占位内容照抄回来）】\n${plan}`,
+    `${isEn ? '[Your Previous Final Plan (for reference only — do not copy placeholder text back)]' : '【你上一版的最终方案（仅供你回顾，不得把占位内容照抄回来）】'}\n${plan}`,
   ].join('\n');
 }
 
@@ -211,15 +319,60 @@ export interface BuilderHandoffContext {
   userNotes?: readonly string[];
 }
 
+const HANDOFF_REASON_OPENING: Record<
+  'mid-turn' | 'failed' | 'stopped',
+  { zh: (stageLabel: string) => string; en: (stageLabel: string) => string }
+> = {
+  failed: {
+    zh: (s) => `你正在接手本场赛马的${s}（你是新切换的执行者，前任执行者异常失败退出，工作区可能留有部分改动；你没有前任执行者的对话上下文）。`,
+    en: (s) => `You are taking over the ${s} of this race (you are the replacement builder; the previous builder exited with an error and the workspace may contain partial changes; you do not have the prior builder's conversation context).`,
+  },
+  stopped: {
+    zh: (s) => `你正在接手本场赛马的${s}（你是新切换的执行者，前任执行者已被用户手动停止，工作区可能留有部分改动；你没有前任执行者的对话上下文）。`,
+    en: (s) => `You are taking over the ${s} of this race (you are the replacement builder; the previous builder was stopped by the user and the workspace may contain partial changes; you do not have the prior builder's conversation context).`,
+  },
+  'mid-turn': {
+    zh: (s) => `你正在中途接手本场赛马的${s}（你是新切换的执行者，没有前任执行者的对话上下文；前任执行者可能已在当前工作区完成了部分或全部改动）。`,
+    en: (s) => `You are taking over mid-run for the ${s} of this race (you are the replacement builder without the prior builder's conversation context; the previous builder may have already made partial or full changes in the current workspace).`,
+  },
+};
+
 function handoffReasonOpening(stage: 'building' | 'repairing', reason?: 'mid-turn' | 'failed' | 'stopped'): string {
-  const stageLabel = stage === 'building' ? '执行阶段' : '审计修复阶段';
-  if (reason === 'failed') {
-    return `你正在接手本场赛马的${stageLabel}（你是新切换的执行者，前任执行者异常失败退出，工作区可能留有部分改动；你没有前任执行者的对话上下文）。`;
+  const row = HANDOFF_REASON_OPENING[reason ?? 'mid-turn'];
+  return L(
+    row.zh(stage === 'building' ? '执行阶段' : '审计修复阶段'),
+    row.en(stage === 'building' ? 'execution stage' : 'audit-repair stage'),
+  );
+}
+
+/** 防止规划阶段的只读串话阻塞实施/修复阶段的统一护栏。 */
+function executionFlowGuard(stage: 'execution' | 'repair', isEn: boolean): string {
+  if (stage === 'execution') {
+    return isEn
+      ? 'You are now in the execution stage, NOT planning review. If internal workflow phrases such as "this round is read-only" or "analysis and planning only" leaked into the Final Plan, do NOT stop work or return a plan-only response; specific file/directory do-not-touch constraints still apply.'
+      : '你现在是实施阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工或只交方案；具体文件或目录的禁改要求仍须遵守。';
   }
-  if (reason === 'stopped') {
-    return `你正在接手本场赛马的${stageLabel}（你是新切换的执行者，前任执行者已被用户手动停止，工作区可能留有部分改动；你没有前任执行者的对话上下文）。`;
+  return isEn
+    ? 'You are now in the execution & repair stage, NOT planning review. If internal workflow phrases ("this round is read-only", "analysis and planning only", "do not modify files") leaked into the Final Plan, do NOT stop work; specific file/directory do-not-touch constraints still apply.'
+    : '你现在是实施与修复阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工；具体文件或目录的禁改要求仍须遵守。';
+}
+
+/** 在执行/修复提示词末尾统一追加已有改动摘要（若有）与最终方案正文。 */
+function appendPlanAndDigest(
+  lines: string[],
+  finalPlan: string,
+  changesDigest: string | undefined,
+  isEn: boolean,
+): void {
+  const digest = changesDigest?.trim();
+  if (digest) {
+    lines.push(
+      '',
+      isEn ? '[Existing Workspace Changes Summary (from prior builder)]' : '【当前工作区已有改动摘要（前任执行者产出）】',
+      digest,
+    );
   }
-  return `你正在中途接手本场赛马的${stageLabel}（你是新切换的执行者，没有前任执行者的对话上下文；前任执行者可能已在当前工作区完成了部分或全部改动）。`;
+  lines.push('', isEn ? '[Final Plan]' : '【最终方案】', finalPlan);
 }
 
 function appendHandoffNotes(lines: string[], handoff?: Pick<BuilderHandoffContext, 'errorSummary' | 'lastProgress' | 'userNotes'>): void {
@@ -227,13 +380,24 @@ function appendHandoffNotes(lines: string[], handoff?: Pick<BuilderHandoffContex
   const progress = handoff?.lastProgress?.trim();
   const notes = (handoff?.userNotes ?? []).map((n) => n.trim()).filter(Boolean);
   if (err) {
-    lines.push('', '【前任退出/报错摘要】', err);
+    lines.push('', L('【前任退出/报错摘要】', '[Prior Builder Exit / Error Summary]'), err);
   }
   if (progress) {
-    lines.push('', '【前任最近进展自述（仅供参考，请以当前工作区实际代码为准）】', progress);
+    lines.push(
+      '',
+      L(
+        '【前任最近进展自述（仅供参考，请以当前工作区实际代码为准）】',
+        '[Prior Builder Last Progress Note (reference only — verify against actual workspace code)]',
+      ),
+      progress,
+    );
   }
   if (notes.length) {
-    lines.push('', '【用户中途补充指令（必须一并遵守）】', ...notes.map((n, i) => `${i + 1}. ${n}`));
+    lines.push(
+      '',
+      L('【用户中途补充指令（必须一并遵守）】', '[Additional User Instructions (must also be followed)]'),
+      ...notes.map((n, i) => `${i + 1}. ${n}`),
+    );
   }
 }
 
@@ -241,25 +405,34 @@ function appendHandoffNotes(lines: string[], handoff?: Pick<BuilderHandoffContex
  *  若执行阶段中途/失败/中止后换了新执行者，传入 `handoff` 附带接手纪律、
  *  已有改动摘要、前任退场简报与用户补充约束，避免新会话盲目推倒重做。 */
 export function builderPrompt(finalPlan: string, handoff?: BuilderHandoffContext): string {
+  const isEn = mainLang() === 'en';
+  const baseLines = [
+    isEn
+      ? 'Strictly implement the **Final Plan** below in the current workspace. Complete every item and keep changes focused and reversible.'
+      : '请严格按照下面这份**最终方案**在当前工作区实施改动。逐项完成，保持改动聚焦、可回滚。',
+    executionFlowGuard('execution', isEn),
+    isEn
+      ? 'After finishing, self-check against every acceptance criterion in the plan: fix anything unmet, and report any items that cannot be verified automatically (e.g., requiring manual confirmation).'
+      : '完成后对照方案中的验收标准逐项自检：未满足的继续修复；确无法自动验证的（如需人工确认），在汇报中说明。',
+  ];
+
   if (!handoff) {
-    return [
-      '请严格按照下面这份**最终方案**在当前工作区实施改动。逐项完成，保持改动聚焦、可回滚。',
-      '你现在是实施阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工或只交方案；具体文件或目录的禁改要求仍须遵守。',
-      '完成后对照方案中的验收标准逐项自检：未满足的继续修复；确无法自动验证的（如需人工确认），在汇报中说明。',
-      '',
-      '【最终方案】',
-      finalPlan,
-    ].join('\n');
+    const lines = [...baseLines];
+    appendPlanAndDigest(lines, finalPlan, undefined, isEn);
+    return lines.join('\n');
   }
   if (handoff.cleanRedo) {
     const lines = [
-      '你正在接手本场赛马的执行阶段（前任执行者产生的代码改动已被干净回退至基线；你没有前任执行者的对话上下文，请基于干净基线重新严格实施）。',
-      '请严格按照下面这份**最终方案**在当前工作区从基线完整实施改动。逐项完成，保持改动聚焦、可回滚。',
-      '你现在是实施阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工或只交方案；具体文件或目录的禁改要求仍须遵守。',
-      '完成后对照方案中的验收标准逐项自检：未满足的继续修复；确无法自动验证的（如需人工确认），在汇报中说明。',
+      isEn
+        ? 'You are taking over the execution stage of this race (changes from the prior builder have been cleanly reverted to baseline; you have no prior conversation context, so implement strictly from the clean baseline).'
+        : '你正在接手本场赛马的执行阶段（前任执行者产生的代码改动已被干净回退至基线；你没有前任执行者的对话上下文，请基于干净基线重新严格实施）。',
+      isEn
+        ? 'Strictly implement the **Final Plan** below in the current workspace from the clean baseline. Complete every item and keep changes focused and reversible.'
+        : '请严格按照下面这份**最终方案**在当前工作区从基线完整实施改动。逐项完成，保持改动聚焦、可回滚。',
+      ...baseLines.slice(1),
     ];
     appendHandoffNotes(lines, { userNotes: handoff.userNotes });
-    lines.push('', '【最终方案】', finalPlan);
+    appendPlanAndDigest(lines, finalPlan, undefined, isEn);
     return lines.join('\n');
   }
   const hasDirtyHandoff = Boolean(
@@ -270,28 +443,23 @@ export function builderPrompt(finalPlan: string, handoff?: BuilderHandoffContext
       handoff.lastProgress?.trim(),
   );
   if (!hasDirtyHandoff) {
-    const lines = [
-      '请严格按照下面这份**最终方案**在当前工作区实施改动。逐项完成，保持改动聚焦、可回滚。',
-      '你现在是实施阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工或只交方案；具体文件或目录的禁改要求仍须遵守。',
-      '完成后对照方案中的验收标准逐项自检：未满足的继续修复；确无法自动验证的（如需人工确认），在汇报中说明。',
-    ];
+    const lines = [...baseLines];
     appendHandoffNotes(lines, { userNotes: handoff.userNotes });
-    lines.push('', '【最终方案】', finalPlan);
+    appendPlanAndDigest(lines, finalPlan, undefined, isEn);
     return lines.join('\n');
   }
   const lines = [
     handoffReasonOpening('building', handoff.reason),
-    '请先核对下方的【最终方案】、【当前工作区已有改动摘要】（如有）与实际代码现状，继续完成剩余实施并修正不完整或有偏差之处。',
-    '接手纪律：保留前任已正确落实的改动，不要无故推倒重做，也不要盲信前任半成品；保持改动聚焦、可回滚。',
-    '你现在是实施阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工或只交方案；具体文件或目录的禁改要求仍须遵守。',
-    '完成后对照方案中的验收标准逐项自检：未满足的继续修复；确无法自动验证的（如需人工确认），在汇报中说明。',
+    isEn
+      ? 'Review the [Final Plan], [Existing Workspace Changes Summary] (if any), and current code state below, then finish the remaining work and fix anything incomplete or off-spec.'
+      : '请先核对下方的【最终方案】、【当前工作区已有改动摘要】（如有）与实际代码现状，继续完成剩余实施并修正不完整或有偏差之处。',
+    isEn
+      ? 'Handoff discipline: preserve correct changes already made by the prior builder — do not redo from scratch needlessly, yet do not blindly trust unfinished work; keep changes focused and reversible.'
+      : '接手纪律：保留前任已正确落实的改动，不要无故推倒重做，也不要盲信前任半成品；保持改动聚焦、可回滚。',
+    ...baseLines.slice(1),
   ];
   appendHandoffNotes(lines, handoff);
-  const digest = handoff.changesDigest?.trim();
-  if (digest) {
-    lines.push('', '【当前工作区已有改动摘要（前任执行者产出）】', digest);
-  }
-  lines.push('', '【最终方案】', finalPlan);
+  appendPlanAndDigest(lines, finalPlan, handoff.changesDigest, isEn);
   return lines.join('\n');
 }
 
@@ -305,23 +473,40 @@ export function auditPrompt(
   diffDigest: string,
   opts?: { userNotes?: readonly string[] },
 ): string {
+  const isEn = mainLang() === 'en';
   const userNotes = (opts?.userNotes ?? []).map((n) => n.trim()).filter(Boolean);
   return [
-    '你是独立审计员。请对照【最终方案】审查下面的【改动摘要】，判断实现是否正确、完整、无越权写入与明显风险。',
-    '你审计的是执行者的实施结果，不是方案文本质量。最终方案若混入「本轮只读、只做规划、不要写文件」等规划阶段内部流程串话，不得用它解释零交付；【改动摘要】为无文件改动时不得判 PASS，必须列出未实施问题。',
-    '重点核对方案中的验收标准：能从改动摘要验证的必须真正满足，未满足不得判 PASS；无法从摘要验证的（如运行效果、需人工确认项），依据实现方式与方案描述判断其合理性。',
+    isEn
+      ? 'You are an independent auditor. Review the [Diff Digest] below against the [Final Plan] to determine whether the implementation is correct, complete, free of unauthorized edits, and free of clear risks.'
+      : '你是独立审计员。请对照【最终方案】审查下面的【改动摘要】，判断实现是否正确、完整、无越权写入与明显风险。',
+    isEn
+      ? 'You are auditing the builder\'s implementation results, not the plan prose. If internal planning workflow phrases ("this round is read-only", "analysis and planning only", etc.) leaked into the Final Plan, never use them to excuse zero changes; if [Diff Digest] shows no file changes, you MUST NOT output PASS and must list the unimplemented items.'
+      : '你审计的是执行者的实施结果，不是方案文本质量。最终方案若混入「本轮只读、只做规划、不要写文件」等规划阶段内部流程串话，不得用它解释零交付；【改动摘要】为无文件改动时不得判 PASS，必须列出未实施问题。',
+    isEn
+      ? 'Verify acceptance criteria carefully: criteria verifiable from the diff must truly be satisfied or FAIL; criteria not directly verifiable from the diff (runtime behavior, manual checks) should be assessed by design soundness and plan compliance.'
+      : '重点核对方案中的验收标准：能从改动摘要验证的必须真正满足，未满足不得判 PASS；无法从摘要验证的（如运行效果、需人工确认项），依据实现方式与方案描述判断其合理性。',
     '',
-    '在回复的**最后一行**，必须输出且只输出以下两种裁决之一（供程序解析）：',
-    '`VERDICT: PASS` 或 `VERDICT: FAIL`',
-    '若为 FAIL，请在裁决行之前使用「### 必须修复的问题」小节，逐条列出必须修复的问题（已通过项与非阻塞建议请单独分节书写，不要混入该小节）。',
-    '即使无法完成全部核查（时间/上下文不足、只查到一半），也必须在收尾时输出裁决行 —— 拿不准就判 FAIL，并在「必须修复的问题」小节逐条写出你已确认的问题与未查完的部分。**不含裁决行的回复会被系统判为「未交卷」并整体重审，不会进入修复流程**，等于白跑一回合。',
+    isEn
+      ? 'On the **very last line** of your reply, output ONLY one of the following verdicts (for machine parsing):'
+      : '在回复的**最后一行**，必须输出且只输出以下两种裁决之一（供程序解析）：',
+    isEn ? '`VERDICT: PASS` or `VERDICT: FAIL`' : '`VERDICT: PASS` 或 `VERDICT: FAIL`',
+    isEn
+      ? 'If FAIL, include a `### Must-Fix Issues` section immediately before the verdict line, listing each required fix item by item (put passed checks and non-blocking suggestions in separate sections so they do not mix).'
+      : '若为 FAIL，请在裁决行之前使用「### 必须修复的问题」小节，逐条列出必须修复的问题（已通过项与非阻塞建议请单独分节书写，不要混入该小节）。',
+    isEn
+      ? 'Even if you cannot finish checking everything (time/context limits), you MUST still end with a verdict line — if unsure, output FAIL and list both confirmed issues and unchecked items under "Must-Fix Issues". **Replies without a verdict line are treated as unsubmitted and trigger a full re-audit rather than entering repair**, wasting the turn.'
+      : '即使无法完成全部核查（时间/上下文不足、只查到一半），也必须在收尾时输出裁决行 —— 拿不准就判 FAIL，并在「必须修复的问题」小节逐条写出你已确认的问题与未查完的部分。**不含裁决行的回复会被系统判为「未交卷」并整体重审，不会进入修复流程**，等于白跑一回合。',
     ...(userNotes.length
-      ? ['', '【用户补充审计关注点（请一并重点核查）】', ...userNotes.map((n, i) => `${i + 1}. ${n}`)]
+      ? [
+          '',
+          isEn ? '[Additional Audit Focus Points from User (verify carefully)]' : '【用户补充审计关注点（请一并重点核查）】',
+          ...userNotes.map((n, i) => `${i + 1}. ${n}`),
+        ]
       : []),
     '',
-    `【最终方案】\n${finalPlan}`,
+    `${isEn ? '[Final Plan]' : '【最终方案】'}\n${finalPlan}`,
     '',
-    `【改动摘要】\n${diffDigest.trim() ? diffDigest : '（无文件改动）'}`,
+    `${isEn ? '[Diff Digest]' : '【改动摘要】'}\n${diffDigest.trim() ? diffDigest : isEn ? '(no file changes)' : '（无文件改动）'}`,
   ].join('\n');
 }
 
@@ -346,52 +531,105 @@ export interface RepairPromptContext {
  *  （及可选的前任改动摘要），让新执行者带着完整方案与工作区上下文接手，
  *  严禁只发审计问题条目让空白会话盲修。 */
 export function repairPrompt(issues: string[], context?: RepairPromptContext): string {
+  const isEn = mainLang() === 'en';
   const finalPlan = context?.finalPlan?.trim();
   const cleanRedo = Boolean(context?.cleanRedo);
   const changesDigest = cleanRedo ? undefined : context?.changesDigest?.trim();
   const auditBody = context?.auditBody?.trim();
+  const flowGuard = executionFlowGuard('repair', isEn);
+
   const lines: string[] = cleanRedo
     ? [
-        '审计未通过；前任执行者产生的代码改动已被干净回退至基线（你没有前任执行者的对话上下文，当前工作区已回到干净基线）。',
+        isEn
+          ? 'Audit failed; changes from the prior builder have been cleanly reverted to baseline (you have no prior conversation context, and the workspace is back at a clean baseline).'
+          : '审计未通过；前任执行者产生的代码改动已被干净回退至基线（你没有前任执行者的对话上下文，当前工作区已回到干净基线）。',
         finalPlan
-          ? '请先对照下方的【最终方案】、下列审计问题与基线代码，从干净基线重新严格实施并一并落实/表态所有审计问题：同意就落实修正，不同意就说明技术理由。'
-          : '请对照下列审计问题与当前基线代码逐条表态：同意就落实修正，不同意就说明技术理由。',
-        '你现在是实施与修复阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工；具体文件或目录的禁改要求仍须遵守。',
+          ? isEn
+            ? 'Review the [Final Plan], the audit issues below, and the baseline code, then implement strictly from the clean baseline and respond to / resolve every audit issue: fix what you agree with, and state technical reasons for any you disagree with.'
+            : '请先对照下方的【最终方案】、下列审计问题与基线代码，从干净基线重新严格实施并一并落实/表态所有审计问题：同意就落实修正，不同意就说明技术理由。'
+          : isEn
+            ? 'Review each audit issue below against the current baseline code: fix what you agree with, and state technical reasons for any you disagree with.'
+            : '请对照下列审计问题与当前基线代码逐条表态：同意就落实修正，不同意就说明技术理由。',
+        flowGuard,
       ]
     : finalPlan
       ? [
           handoffReasonOpening('repairing', context?.handoff?.reason),
-          '请先对照下方的【最终方案】、【当前工作区已有改动摘要】（如有）和实际代码，对下列审计问题逐条表态：同意就修复，不同意就说明技术理由。',
-          '接手纪律：保留前任已正确落实的改动，不要无故推倒重做；只修复审计指出且你认同的问题（若前任遗漏了方案主体导致审计不通过，则按方案补齐）。',
-          '你现在是实施与修复阶段，不是规划评审。最终方案若混入「本轮只读、只做规划、不要修改文件」等内部流程串话，不得据此停工；具体文件或目录的禁改要求仍须遵守。',
+          isEn
+            ? 'Review the [Final Plan], [Existing Workspace Changes Summary] (if any), and current code below, then respond to every audit issue: fix what you agree with, and state technical reasons for any you disagree with.'
+            : '请先对照下方的【最终方案】、【当前工作区已有改动摘要】（如有）和实际代码，对下列审计问题逐条表态：同意就修复，不同意就说明技术理由。',
+          isEn
+            ? 'Handoff discipline: preserve correct changes made by the prior builder — do not redo from scratch needlessly; fix only confirmed audit issues (or complete missing core plan items if the prior builder omitted them).'
+            : '接手纪律：保留前任已正确落实的改动，不要无故推倒重做；只修复审计指出且你认同的问题（若前任遗漏了方案主体导致审计不通过，则按方案补齐）。',
+          flowGuard,
         ]
       : [
-          '审计未通过。请先对下列问题逐条表态：同意就修复，不同意就说明技术理由。',
+          isEn
+            ? 'Audit failed. Respond to each issue below one by one: fix what you agree with, and explain technical reasons for any you disagree with.'
+            : '审计未通过。请先对下列问题逐条表态：同意就修复，不同意就说明技术理由。',
         ];
 
   lines.push(
     '',
-    '回合结束前，**最后一行必须输出且只输出以下裁决之一**（供程序解析）：',
-    '`REPAIR_DECISION: ACCEPT_ALL` —— 同意全部问题并已完成对应修复；',
-    '`REPAIR_DECISION: ACCEPT_PARTIAL` —— 至少同意一条并已修复对应处，其余不同意的在正文说明理由；',
-    '`REPAIR_DECISION: REJECT_ALL` —— 不同意全部问题，**不要改动文件**，只输出拒绝理由并结束回合。',
+    ...(isEn
+      ? [
+          'Before ending your turn, the **very last line MUST output ONLY one of these decisions** (for machine parsing):',
+          '`REPAIR_DECISION: ACCEPT_ALL` — agreed with all issues and applied all corresponding fixes;',
+          '`REPAIR_DECISION: ACCEPT_PARTIAL` — agreed with at least one issue and fixed it, explaining reasons for any rejected items in the reply body;',
+          '`REPAIR_DECISION: REJECT_ALL` — disagreed with all issues; **do NOT modify any files**, output only rejection reasons and end the turn.',
+        ]
+      : [
+          '回合结束前，**最后一行必须输出且只输出以下裁决之一**（供程序解析）：',
+          '`REPAIR_DECISION: ACCEPT_ALL` —— 同意全部问题并已完成对应修复；',
+          '`REPAIR_DECISION: ACCEPT_PARTIAL` —— 至少同意一条并已修复对应处，其余不同意的在正文说明理由；',
+          '`REPAIR_DECISION: REJECT_ALL` —— 不同意全部问题，**不要改动文件**，只输出拒绝理由并结束回合。',
+        ]),
     '',
-    ...(finalPlan ? ['【待修复的审计问题】'] : []),
+    ...(finalPlan ? [isEn ? '[Audit Issues to Fix]' : '【待修复的审计问题】'] : []),
     ...issues.map((s, i) => `${i + 1}. ${s}`),
   );
 
   appendHandoffNotes(lines, cleanRedo ? { userNotes: context?.handoff?.userNotes } : context?.handoff);
   if (auditBody) {
-    lines.push('', '【完整审计报告（供核对上下文与细节，仅针对上述待修复问题表态与修复）】', auditBody);
+    lines.push(
+      '',
+      isEn
+        ? '[Full Audit Report (for context & details — respond to and fix only the listed issues above)]'
+        : '【完整审计报告（供核对上下文与细节，仅针对上述待修复问题表态与修复）】',
+      auditBody,
+    );
   }
   if (finalPlan) {
-    if (changesDigest) {
-      lines.push('', '【当前工作区已有改动摘要（前任执行者产出）】', changesDigest);
-    }
-    lines.push('', '【最终方案】', finalPlan);
+    appendPlanAndDigest(lines, finalPlan, changesDigest, isEn);
   }
   return lines.join('\n');
 }
+
+const FOLLOW_UP_OPENING: Record<
+  'builder' | 'auditor',
+  Record<'interrupted' | 'afterTurn', { zh: string; en: string }>
+> = {
+  auditor: {
+    interrupted: {
+      zh: '刚才已按用户要求暂停当前审计步骤。请结合以下用户的最新关注点，继续完成对当前改动的核查并给出完整审计结论：',
+      en: "The current audit step was paused at the user's request. Continue checking the current changes with the user's latest focus points below and provide a complete audit conclusion:",
+    },
+    afterTurn: {
+      zh: '上一轮审计已收笔，用户追加了以下补充关注点。请继续核查并输出最终完整的审计结论：',
+      en: 'The previous audit turn finished, and the user added the follow-up focus points below. Continue auditing and output a complete final audit conclusion:',
+    },
+  },
+  builder: {
+    interrupted: {
+      zh: '刚才已按用户要求暂停当前执行步骤。请从当前工作区进度出发，优先结合以下用户的最新指令继续完成（保留已完成的正确改动，勿无故推倒重做）：',
+      en: "The current execution step was paused at the user's request. Resume from the current workspace progress and follow the user's latest instructions below (preserve completed correct changes; do not redo needlessly):",
+    },
+    afterTurn: {
+      zh: '上一轮执行已收笔，用户在提交审计前追加了以下补充指令。请在当前改动基础上继续落实完成后汇报：',
+      en: 'The previous execution turn finished, and the user added the instructions below before submitting for audit. Continue implementing on top of the current changes and report when done:',
+    },
+  },
+};
 
 /** ⑦ 编排器托管的同会话追加 / 打断续跑提示词（全 8 引擎统一通道）。 */
 export function followUpTurnPrompt(
@@ -400,20 +638,16 @@ export function followUpTurnPrompt(
   items: readonly { text: string; attachmentCount?: number }[],
   opts?: { interrupted?: boolean },
 ): string {
-  const interrupted = Boolean(opts?.interrupted);
-  const opening =
-    role === 'auditor'
-      ? interrupted
-        ? '刚才已按用户要求暂停当前审计步骤。请结合以下用户的最新关注点，继续完成对当前改动的核查并给出完整审计结论：'
-        : '上一轮审计已收笔，用户追加了以下补充关注点。请继续核查并输出最终完整的审计结论：'
-      : interrupted
-        ? '刚才已按用户要求暂停当前执行步骤。请从当前工作区进度出发，优先结合以下用户的最新指令继续完成（保留已完成的正确改动，勿无故推倒重做）：'
-        : '上一轮执行已收笔，用户在提交审计前追加了以下补充指令。请在当前改动基础上继续落实完成后汇报：';
+  const isEn = mainLang() === 'en';
+  const mode = opts?.interrupted ? 'interrupted' : 'afterTurn';
+  const opening = FOLLOW_UP_OPENING[role][mode][isEn ? 'en' : 'zh'];
 
   const normalized = items.map((it) => {
     const t = it.text.trim();
     if (t) return t;
-    return it.attachmentCount ? `（见附带的 ${it.attachmentCount} 个附件）` : '（见附带附件）';
+    return isEn
+      ? (it.attachmentCount ? `(see ${it.attachmentCount} attached file(s))` : '(see attachments)')
+      : (it.attachmentCount ? `（见附带的 ${it.attachmentCount} 个附件）` : '（见附带附件）');
   });
   const body =
     normalized.length === 1 ? [normalized[0]!] : normalized.map((line, i) => `${i + 1}. ${line}`);
@@ -422,12 +656,16 @@ export function followUpTurnPrompt(
   if (stage === 'repairing') {
     lines.push(
       '',
-      '完成后请仍在回复的**最后一行**输出最终裁决：`REPAIR_DECISION: ACCEPT_ALL`、`REPAIR_DECISION: ACCEPT_PARTIAL` 或 `REPAIR_DECISION: REJECT_ALL`。',
+      isEn
+        ? 'When finished, still output the final decision on the **very last line** of your reply: `REPAIR_DECISION: ACCEPT_ALL`, `REPAIR_DECISION: ACCEPT_PARTIAL`, or `REPAIR_DECISION: REJECT_ALL`.'
+        : '完成后请仍在回复的**最后一行**输出最终裁决：`REPAIR_DECISION: ACCEPT_ALL`、`REPAIR_DECISION: ACCEPT_PARTIAL` 或 `REPAIR_DECISION: REJECT_ALL`。',
     );
   } else if (stage === 'auditing') {
     lines.push(
       '',
-      '完成后请仍在回复的**最后一行**输出最终裁决：`VERDICT: PASS` 或 `VERDICT: FAIL`（若为 FAIL，请在裁决行之前完整列出「### 必须修复的问题」小节，包含仍未解决的问题）。',
+      isEn
+        ? 'When finished, still output the final verdict on the **very last line** of your reply: `VERDICT: PASS` or `VERDICT: FAIL` (if FAIL, list all remaining unresolved items under `### Must-Fix Issues` before the verdict line).'
+        : '完成后请仍在回复的**最后一行**输出最终裁决：`VERDICT: PASS` 或 `VERDICT: FAIL`（若为 FAIL，请在裁决行之前完整列出「### 必须修复的问题」小节，包含仍未解决的问题）。',
     );
   }
   return lines.join('\n');
@@ -680,25 +918,50 @@ export function finalPlanProblems(plan: string | undefined): string[] {
   const text = (plan ?? '').trim();
   const problems: string[] = [];
   if (!text) {
-    problems.push('最终方案为空');
+    problems.push(L('最终方案为空', 'Final Plan is empty'));
     return problems;
   }
   if (text.length < 200) {
-    problems.push(`最终方案过短（${text.length} 字），疑似状态声明或占位符，不包含可实施内容`);
+    problems.push(
+      L(
+        `最终方案过短（${text.length} 字），疑似状态声明或占位符，不包含可实施内容`,
+        `Final Plan is too short (${text.length} chars) — likely a status statement or placeholder lacking actionable content`,
+      ),
+    );
   }
   const statusOnly = /^\s*(?:已完成|已交付|已通过|计划已通过|完成|done|delivered|completed|approved)[^#\n]{0,160}\s*$/i.test(text);
   const hasStructure = /(?:^|\n)\s*(?:#{1,6}\s|[-*•]\s|\d+[.)、]\s)|步骤|实施|验收|目标|方案|Step|Approach|Implement|Verification|Acceptance|Goal|Plan/i.test(text);
   if (statusOnly && !hasStructure) {
-    problems.push('最终方案只是一句完成状态声明（如「已完成/已交付/待办清零」），不含目标、步骤与验收标准');
+    problems.push(
+      L(
+        '最终方案只是一句完成状态声明（如「已完成/已交付/待办清零」），不含目标、步骤与验收标准',
+        'Final Plan is only a completion status declaration (e.g., "Done/Delivered/Approved"), missing goals, steps, and acceptance criteria',
+      ),
+    );
   } else if (!hasStructure) {
-    problems.push('最终方案缺少可执行结构：需要目标、分点实施步骤与验收标准（或 Markdown 章节/列表）');
+    problems.push(
+      L(
+        '最终方案缺少可执行结构：需要目标、分点实施步骤与验收标准（或 Markdown 章节/列表）',
+        'Final Plan lacks actionable structure: requires goals, itemized implementation steps, and acceptance criteria (or Markdown sections/lists)',
+      ),
+    );
   }
   if (READ_ONLY_PLAN_RE.test(text)) {
-    problems.push('最终方案混入规划阶段的整轮只读约束，与后续实施阶段冲突；必须移除该内部流程指令，不得交给执行者');
+    problems.push(
+      L(
+        '最终方案混入规划阶段的整轮只读约束，与后续实施阶段冲突；必须移除该内部流程指令，不得交给执行者',
+        'Final Plan leaked round-wide read-only planning directives that conflict with the execution stage; remove internal workflow directives before handing off to the builder',
+      ),
+    );
   }
   const vref = VIRTUAL_REF_RE.exec(text);
   if (vref) {
-    problems.push(`最终方案引用了引擎私有虚拟路径（${vref[0]}）：下游执行者是另一个引擎进程，读不到该工件/审批；必须把完整方案正文原样贴回，不得以虚拟路径代替`);
+    problems.push(
+      L(
+        `最终方案引用了引擎私有虚拟路径（${vref[0]}）：下游执行者是另一个引擎进程，读不到该工件/审批；必须把完整方案正文原样贴回，不得以虚拟路径代替`,
+        `Final Plan references an engine-private virtual path (${vref[0]}): the downstream builder runs in a separate engine process and cannot read it; paste the full plan text instead of a virtual path`,
+      ),
+    );
   }
   return problems;
 }
@@ -732,35 +995,62 @@ export function preJudgePrompt(
   racers: JudgeRacerInput[],
   eliminated?: string[],
 ): string {
-  const sections = racers
-    .map((r) => `【选手 ${r.label} 方案】\n${r.plan}\n【选手 ${r.label} 的反驳/吸纳/辩护】\n${r.rebuttal}`)
-    .join('\n\n');
+  const isEn = mainLang() === 'en';
+  const sections = formatJudgeRacerSections(racers, isEn);
   return [
-    '你是这场方案赛马的"初审评审员"。请阅读各方方案与反驳/吸纳/辩护，给出你推荐的采纳策略及理由。',
+    isEn
+      ? "You are the Pre-Judge Reviewer for this Plan Race. Read each racer's plan and rebuttal/adopt/defense, then recommend an adoption strategy and rationale."
+      : '你是这场方案赛马的"初审评审员"。请阅读各方方案与反驳/吸纳/辩护，给出你推荐的采纳策略及理由。',
     '',
-    '可选策略：',
-    '- adoptA / adoptB / adoptC：采纳某一方方案（仅做必要整理，不引入其他选手结构）',
-    '- preferA / preferB / preferC：以某方为主体框架，融合其余选手优点',
-    '',
-    '请在回复中严格按以下结构输出 markdown（标题固定，供程序解析）：',
-    '',
-    '## 推荐策略',
-    '（仅一行：adoptX 或 preferX，X 为 A/B/C）',
-    '',
-    '## 一句话结论',
-    '（≤60 字，概括推荐理由的核心）',
-    '',
-    '## 推荐理由',
-    '（分点列出 2-4 条关键理由，说明为什么推荐该策略）',
-    '',
-    '## 各选手点评',
-    '（按选手分节，每节 2-3 句点评其方案的优劣）',
+    ...(isEn
+      ? [
+          'Available strategies:',
+          '- adoptA / adoptB / adoptC: adopt one racer\'s plan (minor cleanup only, without importing structures from other racers)',
+          '- preferA / preferB / preferC: use one racer as the primary framework while blending in strengths from the others',
+          '',
+          'Output markdown in your reply using strictly the following headings (fixed for programmatic parsing):',
+          '',
+          '## Recommended Strategy',
+          '(single line only: adoptX or preferX where X is A/B/C)',
+          '',
+          '## One-Line Summary',
+          '(<= 12 words summarizing the core rationale)',
+          '',
+          '## Rationale',
+          '(2-4 bullet points explaining why you recommend this strategy)',
+          '',
+          '## Racer Reviews',
+          '(one subsection per racer, 2-3 sentences evaluating strengths and weaknesses)',
+        ]
+      : [
+          '可选策略：',
+          '- adoptA / adoptB / adoptC：采纳某一方方案（仅做必要整理，不引入其他选手结构）',
+          '- preferA / preferB / preferC：以某方为主体框架，融合其余选手优点',
+          '',
+          '请在回复中严格按以下结构输出 markdown（标题固定，供程序解析）：',
+          '',
+          '## 推荐策略',
+          '（仅一行：adoptX 或 preferX，X 为 A/B/C）',
+          '',
+          '## 一句话结论',
+          '（≤60 字，概括推荐理由的核心）',
+          '',
+          '## 推荐理由',
+          '（分点列出 2-4 条关键理由，说明为什么推荐该策略）',
+          '',
+          '## 各选手点评',
+          '（按选手分节，每节 2-3 句点评其方案的优劣）',
+        ]),
     '',
     ...(eliminated?.length
-      ? [`（选手 ${eliminated.join('、')} 已被剔除：其方案不在输入中，不作为评审对象）`]
+      ? [
+          isEn
+            ? `(Racer ${eliminated.join(', ')} eliminated: their plan is omitted from the input and should not be reviewed)`
+            : `（选手 ${eliminated.join('、')} 已被剔除：其方案不在输入中，不作为评审对象）`,
+        ]
       : []),
     '',
-    `【任务】\n${task}`,
+    `${isEn ? '[Task]' : '【任务】'}\n${task}`,
     '',
     sections,
   ].join('\n');
@@ -770,7 +1060,7 @@ export function preJudgePrompt(
  * 解析 AI 初审的 markdown 输出为结构化推荐结果。纯函数，可独立单测。
  *  - strategy：从全文查找 adoptX / preferX（不限于"## 推荐策略"节，容错）
  *  - activeRacers：若提供，推荐字母必须在活跃未剔除选手集合内；否则视为幻觉/已剔除选手推荐并返回 null
- *  - summary：从"## 一句话结论"节提取首行
+ *  - summary：从"## 一句话结论" / "## One-Line Summary"节提取首行
  *  - detail：原始 markdown 全文（弹窗展示用）
  *  解析失败（找不到合法策略）返回 null，由调用方降级为纯人工。
  */
@@ -789,8 +1079,8 @@ export function parsePreJudgeRecommendation(
   }
   const strategy = `${m[1]!.toLowerCase()}${letter}` as RaceAdoptStrategy;
 
-  // 提取"## 一句话结论"节的首行
-  const summaryMatch = /##\s*一句话结论\s*\n+([^\n]+)/i.exec(text);
+  // 提取"## 一句话结论" 或 "## One-Line Summary" 节的首行
+  const summaryMatch = /##\s*(?:一句话结论|One[- ]Line\s+Summary|Summary)\s*\n+([^\n]+)/i.exec(text);
   const summary = summaryMatch?.[1]?.trim() ?? '';
 
   return {

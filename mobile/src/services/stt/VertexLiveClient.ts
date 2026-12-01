@@ -19,6 +19,7 @@
 
 import { client } from '../../store/remoteStore';
 import { AudioCapture } from './AudioCapture';
+import { safeDispatch as safeSttDispatch, sttL, waitRpcReady } from './sttShared';
 import {
   buildVertexLiveUrl,
   buildVertexModelPath,
@@ -53,33 +54,7 @@ interface VertexTokenResult {
   model?: string;
 }
 
-/** 等待与桌面的 RPC 连接就绪（手机回前台/网络切换后可能正在重连）。 */
-async function waitRpcReady(timeoutMs = 8_000): Promise<void> {
-  if (client.state === 'ready' && client.isConnected()) return;
-  client.ensureForegroundConnection();
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      off();
-      reject(new Error('与桌面的连接尚未恢复，请稍后再试'));
-    }, timeoutMs);
-    const off = client.onState((s) => {
-      if (s === 'ready' && client.isConnected()) {
-        clearTimeout(timer);
-        off();
-        resolve();
-      }
-    });
-  });
-}
-
-/** 安全派发组件回调：上层（触觉/UI/React）异常绝不能破坏协议推进与收尾结算。 */
-function safeDispatch(fn: (() => void) | undefined): void {
-  try {
-    fn?.();
-  } catch (err) {
-    console.warn('[stt-vertex] 组件回调异常（已忽略，协议流程继续）', err);
-  }
-}
+const safeDispatch = (fn: (() => void) | undefined): void => safeSttDispatch('stt-vertex', fn);
 
 /** 组装 BidiGenerateContent setup 报文（字段为 snake_case，与 Vertex 原生协议一致）。 */
 export function buildVertexSetupMessage(
@@ -197,11 +172,21 @@ export class VertexLiveClient {
         error: (err as Error).message,
       });
       if (gen === this.generation) this.isRunning = false;
-      throw new Error(`无法获取 Vertex 访问令牌: ${(err as Error).message}`);
+      throw new Error(
+        sttL(
+          `无法获取 Vertex 访问令牌: ${(err as Error).message}`,
+          `Failed to get Vertex access token: ${(err as Error).message}`,
+        ),
+      );
     }
     if (!tokenRes?.accessToken) {
       if (gen === this.generation) this.isRunning = false;
-      throw new Error('桌面返回的 Vertex 令牌为空，请检查服务账号配置');
+      throw new Error(
+        sttL(
+          '桌面返回的 Vertex 令牌为空，请检查服务账号配置',
+          'Desktop returned an empty Vertex token; please check your service account configuration',
+        ),
+      );
     }
     this.location = tokenRes.location || 'global';
     this.modelPath = buildVertexModelPath(tokenRes.projectId, this.location, tokenRes.model);
@@ -292,7 +277,10 @@ export class VertexLiveClient {
       this.setupTimer = window.setTimeout(() => {
         fail(
           new Error(
-            `连接 Vertex 语音识别服务超时（${SETUP_TIMEOUT_MS / 1000}s 内未收到 setupComplete）——请检查手机 VPN 是否正常、以及 Google 服务是否可达`,
+            sttL(
+              `连接 Vertex 语音识别服务超时（${SETUP_TIMEOUT_MS / 1000}s 内未收到 setupComplete）——请检查手机 VPN 是否正常、以及 Google 服务是否可达`,
+              `Timed out connecting to Vertex speech recognition (no setupComplete within ${SETUP_TIMEOUT_MS / 1000}s) — please check your mobile VPN and reachability to Google services`,
+            ),
           ),
         );
       }, SETUP_TIMEOUT_MS);
@@ -310,7 +298,7 @@ export class VertexLiveClient {
           try {
             ws.send(JSON.stringify(setupMsg));
           } catch (err) {
-            fail(new Error(`发送 setup 报文失败: ${(err as Error).message}`));
+            fail(new Error(sttL(`发送 setup 报文失败: ${(err as Error).message}`, `Failed to send setup message: ${(err as Error).message}`)));
           }
         };
 
@@ -369,11 +357,14 @@ export class VertexLiveClient {
             fail(
               new Error(
                 lastServerError ??
-                  'Vertex 语音识别连接失败（WebSocket 握手被拒）——请检查服务账号配置、项目是否已启用 Vertex AI API，以及手机 VPN',
+                  sttL(
+                    'Vertex 语音识别连接失败（WebSocket 握手被拒）——请检查服务账号配置、项目是否已启用 Vertex AI API，以及手机 VPN',
+                    'Vertex speech recognition connection failed (WebSocket handshake rejected) — check service account configuration, Vertex AI API enablement, and your mobile VPN',
+                  ),
               ),
             );
           } else if (this.ws === ws && this.isSetupComplete) {
-            safeDispatch(() => callbacks.onError?.(new Error(lastServerError ?? 'Vertex 语音识别连接发生异常')));
+            safeDispatch(() => callbacks.onError?.(new Error(lastServerError ?? sttL('Vertex 语音识别连接发生异常', 'Vertex speech recognition connection error'))));
           }
         };
 
@@ -388,7 +379,10 @@ export class VertexLiveClient {
             fail(
               new Error(
                 lastServerError ??
-                  `Vertex 连接在 setup 前被关闭 (code=${event.code}, reason=${event.reason || '未知'})——常见于令牌无效或网络中间设备拦截 WS 帧`,
+                  sttL(
+                    `Vertex 连接在 setup 前被关闭 (code=${event.code}, reason=${event.reason || '未知'})——常见于令牌无效或网络中间设备拦截 WS 帧`,
+                    `Vertex connection closed before setup completed (code=${event.code}, reason=${event.reason || 'unknown'}) — often due to an invalid token or network interception of WS frames`,
+                  ),
               ),
             );
             return;
@@ -400,8 +394,11 @@ export class VertexLiveClient {
               callbacks.onError?.(
                 new Error(
                   lastServerError
-                    ? `${lastServerError}（连接已关闭 code=${event.code}）`
-                    : `Vertex 连接意外断开 (code=${event.code})——请检查手机 VPN 与网络稳定性`,
+                    ? sttL(`${lastServerError}（连接已关闭 code=${event.code}）`, `${lastServerError} (connection closed, code=${event.code})`)
+                    : sttL(
+                        `Vertex 连接意外断开 (code=${event.code})——请检查手机 VPN 与网络稳定性`,
+                        `Vertex connection dropped unexpectedly (code=${event.code}) — please check your mobile VPN and network stability`,
+                      ),
                 ),
               ),
             );

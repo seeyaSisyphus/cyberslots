@@ -116,7 +116,7 @@ export class KapAttachmentAssembler {
           this.failUpload(err);
         }
       }
-      notes.push(`[附件] ${path}`);
+      notes.push(`${this.host.l('[附件]', '[Attachment]')} ${path}`);
     }
     const fullText = notes.length ? `${bodyText}\n\n${notes.join('\n')}` : bodyText;
     // KAP content 有 min(1) 校验：无附件时即使正文为空也保留 text 块。

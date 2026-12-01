@@ -18,7 +18,7 @@
 
 import type { CDPSession, ElementHandle, Frame, Page } from "playwright-core";
 
-import { truncate } from "@shared/text";
+import { L, truncateMain } from "../i18n";
 import { sleep, withTimeout } from "../util/async";
 import { fillBrowserSelector, resolveSelectorPoint, resolveUidObjectId } from "./browserDomTools";
 import { BUDGET } from "./budget";
@@ -67,7 +67,7 @@ export function splitFrameSelector(selector: string): string[] {
     if (bracketDepth === 0 && parenDepth === 0 && ch === ">" && selector[i + 1] === ">") {
       const sepLen = selector[i + 2] === ">" ? 3 : 2;
       const seg = selector.slice(start, i).trim();
-      if (!seg) throw new Error("iframe 选择器链存在空片段");
+      if (!seg) throw new Error(L("iframe 选择器链存在空片段", "iframe selector chain contains an empty segment"));
       parts.push(seg);
       i += sepLen - 1;
       start = i + 1;
@@ -76,7 +76,7 @@ export function splitFrameSelector(selector: string): string[] {
 
   const tail = selector.slice(start).trim();
   if (parts.length > 0 && !tail) {
-    throw new Error("iframe 选择器链缺少目标叶子选择器");
+    throw new Error(L("iframe 选择器链缺少目标叶子选择器", "iframe selector chain is missing target leaf selector"));
   }
   if (parts.length === 0) return [selector.trim()];
   parts.push(tail);
@@ -121,7 +121,7 @@ export async function resolveChainFrame(page: Page, chain: readonly string[]): P
     }
     if (!next) next = matchFrameFallback(current, allFrames, frameSel) ?? null;
     if (!next) {
-      throw new Error(`未找到匹配的 iframe：${frameSel}`);
+      throw new Error(L(`未找到匹配的 iframe：${frameSel}`, `Matching iframe not found: ${frameSel}`));
     }
     current = next;
   }
@@ -346,14 +346,21 @@ export async function resolveSelectorPointInFrames(
   const { frame, leafSelector } = await probeFrameForSelector(page, selector);
   if (!frame) return resolveSelectorPoint(page, leafSelector, offsetX, offsetY);
 
+  const errMsgs = {
+    notFound: L("未找到选择器元素", "Element not found for selector"),
+    hidden: L("目标元素不可见（display:none / visibility:hidden）", "Target element is hidden (display:none / visibility:hidden)"),
+    zeroSize: L("目标元素几何尺寸为 0（未渲染或已被折叠）", "Target element has zero size (not rendered or collapsed)"),
+    oxOutOfRange: L("offsetX 超出元素宽度范围", "offsetX is outside element width bounds"),
+    oyOutOfRange: L("offsetY 超出元素高度范围", "offsetY is outside element height bounds"),
+  };
   // 先在子帧内执行相同的可见性、scrollIntoView 与 offset 边界校验
   const local = (await frame.evaluate(
-    `(([sel, ox, oy]) => {
+    `(([sel, ox, oy, msgs]) => {
       const el = document.querySelector(sel);
-      if (!el) return { error: '未找到选择器元素' };
+      if (!el) return { error: msgs.notFound };
       const cs = getComputedStyle(el);
       if (cs.display === 'none' || cs.visibility === 'hidden') {
-        return { error: '目标元素不可见（display:none / visibility:hidden）' };
+        return { error: msgs.hidden };
       }
       try {
         el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
@@ -362,19 +369,19 @@ export async function resolveSelectorPointInFrames(
       }
       const r = el.getBoundingClientRect();
       if (!r || !Number.isFinite(r.width) || !Number.isFinite(r.height) || r.width <= 0 || r.height <= 0) {
-        return { error: '目标元素几何尺寸为 0（未渲染或已被折叠）' };
+        return { error: msgs.zeroSize };
       }
       if (typeof ox === 'number' && (!Number.isFinite(ox) || ox < 0 || ox > r.width)) {
-        return { error: 'offsetX 超出元素宽度范围' };
+        return { error: msgs.oxOutOfRange };
       }
       if (typeof oy === 'number' && (!Number.isFinite(oy) || oy < 0 || oy > r.height)) {
-        return { error: 'offsetY 超出元素高度范围' };
+        return { error: msgs.oyOutOfRange };
       }
       const relX = typeof ox === 'number' ? ox : r.width / 2;
       const relY = typeof oy === 'number' ? oy : r.height / 2;
       return { localX: r.left + relX, localY: r.top + relY, relX, relY, width: r.width, height: r.height };
     })`,
-    [leafSelector, offsetX ?? null, offsetY ?? null],
+    [leafSelector, offsetX ?? null, offsetY ?? null, errMsgs],
   )) as {
     localX?: number;
     localY?: number;
@@ -423,7 +430,12 @@ export async function resolveSelectorPointInFrames(
     vp.innerHeight > 0 &&
     (absX < 0 || absY < 0 || absX > vp.innerWidth || absY > vp.innerHeight)
   ) {
-    return { error: "目标点击坐标超出当前视口边界" };
+    return {
+      error: L(
+        "目标点击坐标超出当前视口边界",
+        "Target click coordinates are outside the current viewport",
+      ),
+    };
   }
   return { x: absX, y: absY, width: local.width ?? 0, height: local.height ?? 0 };
 }
@@ -443,18 +455,23 @@ async function runStableCheck(
   leafSelector: string,
   timeoutMs: number,
 ): Promise<{ stable: boolean; reason?: string }> {
+  const msgs = {
+    detached: L("目标元素在稳定检查期间从 DOM 移除", "Target element detached from DOM during stability check"),
+    zeroSize: L("目标元素在稳定检查期间尺寸变为 0", "Target element became zero-sized during stability check"),
+    unstable: L("元素位置/尺寸在预算时间内持续变化，未稳定", "Element position/size kept changing until timeout"),
+  };
   const settled = (await target
     .evaluate(
-      `async ([sel, ms]) => {
+      `async ([sel, ms, m]) => {
         const deadline = Date.now() + Math.min(ms, 2000);
         let prev = '';
         let streak = 0;
         while (Date.now() < deadline) {
           const el = document.querySelector(sel);
-          if (!el) return { stable: false, reason: '目标元素在稳定检查期间从 DOM 移除' };
+          if (!el) return { stable: false, reason: m.detached };
           const r = el.getBoundingClientRect();
           if (!r || r.width <= 0 || r.height <= 0) {
-            return { stable: false, reason: '目标元素在稳定检查期间尺寸变为 0' };
+            return { stable: false, reason: m.zeroSize };
           }
           const cur = [r.x, r.y, r.width, r.height].map((n) => Math.round(n * 10) / 10).join(',');
           if (prev && cur === prev) {
@@ -466,11 +483,14 @@ async function runStableCheck(
           }
           await new Promise((r) => setTimeout(r, 50));
         }
-        return { stable: false, reason: '元素位置/尺寸在预算时间内持续变化，未稳定' };
+        return { stable: false, reason: m.unstable };
       }`,
-      [leafSelector, timeoutMs],
+      [leafSelector, timeoutMs, msgs],
     )
-    .catch(() => ({ stable: false, reason: "元素稳定性检查脚本执行失败" }))) as
+    .catch(() => ({
+      stable: false,
+      reason: L("元素稳定性检查脚本执行失败", "Element stability check script failed"),
+    }))) as
     | { stable?: boolean; reason?: string }
     | null
     | undefined;
@@ -492,7 +512,9 @@ async function waitForChainReady(page: Page, chain: readonly string[], timeoutMs
       await sleep(Math.min(50, Math.max(10, deadline - Date.now())));
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error(`等待 iframe 超时：${chain.join(" >> ")}`);
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error(L(`等待 iframe 超时：${chain.join(" >> ")}`, `Timed out waiting for iframe: ${chain.join(" >> ")}`));
 }
 
 async function resolveTargetFrameDuringWait(
@@ -572,7 +594,10 @@ export async function waitForSelectorInFrames(
       if (!s.stable) {
         return {
           ok: false,
-          reason: `等待元素稳定失败：${s.reason ?? "未收敛"}`,
+          reason: L(
+            `等待元素稳定失败：${s.reason ?? "未收敛"}`,
+            `Failed waiting for element stability: ${s.reason ?? "did not settle"}`,
+          ),
           isErrorText: true,
         };
       }
@@ -589,7 +614,10 @@ export async function waitForSelectorInFrames(
     if (!s.stable) {
       return {
         ok: false,
-        reason: `等待元素稳定失败：${s.reason ?? "未收敛"}`,
+        reason: L(
+          `等待元素稳定失败：${s.reason ?? "未收敛"}`,
+          `Failed waiting for element stability: ${s.reason ?? "did not settle"}`,
+        ),
         isErrorText: true,
       };
     }
@@ -602,11 +630,12 @@ function cleanScriptSource(script: string): string {
 }
 
 function formatCdpException(exceptionDetails: unknown): string {
-  if (!exceptionDetails || typeof exceptionDetails !== "object") return "脚本执行异常";
+  if (!exceptionDetails || typeof exceptionDetails !== "object")
+    return L("脚本执行异常", "Script execution error");
   const d = exceptionDetails as { text?: string; exception?: { description?: string; value?: unknown } };
   if (d.exception?.description) return d.exception.description;
   if (d.exception?.value !== undefined) return String(d.exception.value);
-  return d.text || "脚本执行异常";
+  return d.text || L("脚本执行异常", "Script execution error");
 }
 
 function isUidArg(item: unknown): item is { uid: number } {
@@ -640,7 +669,12 @@ export async function evaluateWithArgs(
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (msg === "no objectId") {
-            throw new Error(`uid=${item.uid} 元素已从当前文档移除，请重新调用 snapshot`);
+            throw new Error(
+              L(
+                `uid=${item.uid} 元素已从当前文档移除，请重新调用 snapshot`,
+                `Element uid=${item.uid} was detached from the document; call snapshot again`,
+              ),
+            );
           }
           throw err;
         }
@@ -756,5 +790,5 @@ export async function withNavEnhancements<T>(
 }
 
 export function formatWaitTimeoutSelector(selector: string): string {
-  return truncate(selector, BUDGET.confirmMaxChars);
+  return truncateMain(selector, BUDGET.confirmMaxChars);
 }

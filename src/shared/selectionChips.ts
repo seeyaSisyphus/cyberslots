@@ -428,10 +428,13 @@ export function buildRecordingSelectionText(
 
 /** 浏览器批注序列化：请求/定位/组件上下文结构化注入，截图附件走 attachments 通道。
  *  桌面发送序列化与快照查看复制、手机端批注查看共用同一格式；对旧持久化极简形态保持逐字节兼容。 */
-export function serializeAnnotationSelection(sel: AnnotationSelection): string {
+export function serializeAnnotationSelection(
+  sel: AnnotationSelection,
+  lang: 'zh' | 'en' = 'zh',
+): string {
   // 录制引用：整份步骤序列（含动作/定位/最终值）才是载荷本体，
   // 复用批注格式会只剩一句标题、步骤全丢。
-  if (sel.recording?.length) return buildRecordingSelectionText(sel.recording, false, sel.evidence);
+  if (sel.recording?.length) return buildRecordingSelectionText(sel.recording, lang === 'zh', sel.evidence);
   const lines = ['<browser-annotation>', `Request: ${sel.instruction}`];
   if (sel.ownership === 'external' && !sel.windowTitle) {
     lines.push('Ownership: external (reference only — do NOT modify this site)');
@@ -482,33 +485,46 @@ export function serializeAnnotationSelection(sel: AnnotationSelection): string {
 }
 
 /** 超长快照截到最后一个不超上限的完整行（文件/终端选区共用）。 */
-function truncateSelection(text: string, totalLines: number, readHint: string): { code: string; note: string } {
+function truncateSelection(
+  text: string,
+  totalLines: number,
+  readHint: string,
+  lang: 'zh' | 'en' = 'zh',
+): { code: string; note: string } {
   if (text.length <= MAX_SELECTION_CHARS) return { code: text, note: '' };
   const cut = cutText(text, MAX_SELECTION_CHARS);
   const lastNl = cut.lastIndexOf('\n');
   const code = cut.slice(0, lastNl > 0 ? lastNl : MAX_SELECTION_CHARS);
   const shown = code.split('\n').length;
-  return { code, note: `\n… (已截断：仅显示前 ${shown} / ${totalLines} 行；${readHint})` };
+  return {
+    code,
+    note:
+      lang === 'en'
+        ? `\n… (truncated: showing first ${shown} / ${totalLines} lines; ${readHint})`
+        : `\n… (已截断：仅显示前 ${shown} / ${totalLines} 行；${readHint})`,
+  };
 }
 
 /** 终端选区序列化：cwd 给出处，快照按纯文本 code block 注入。 */
-function serializeTerminalSelection(sel: TerminalSelection): string {
+function serializeTerminalSelection(sel: TerminalSelection, lang: 'zh' | 'en' = 'zh'): string {
   const totalLines = selectionLineCount(sel);
   const { code, note } = truncateSelection(
     sel.text.replace(/\r\n/g, '\n').replace(/\s+$/, ''),
     totalLines,
-    '如需完整输出，请在终端重新执行命令',
+    lang === 'en' ? 're-run the command in the terminal for full output' : '如需完整输出，请在终端重新执行命令',
+    lang,
   );
   return `<terminal cwd="${sel.cwd}">\n\`\`\`text\n${code}\n\`\`\`${note}\n</terminal>`;
 }
 
 /** 赛马环节产物序列化：快照按 markdown code block 注入。 */
-function serializeRaceArtifactSelection(sel: RaceArtifactSelection): string {
+function serializeRaceArtifactSelection(sel: RaceArtifactSelection, lang: 'zh' | 'en' = 'zh'): string {
   const totalLines = selectionLineCount(sel);
   const { code, note } = truncateSelection(
     sel.text.replace(/\r\n/g, '\n').replace(/\s+$/, ''),
     totalLines,
-    '如需完整内容可查阅赛马回放',
+    lang === 'en' ? 'check race replay for full content' : '如需完整内容可查阅赛马回放',
+    lang,
   );
   return `<race-artifact raceId="${sel.raceId}" kind="${sel.artifactKind}" title="${sel.title}">\n\`\`\`markdown\n${code}\n\`\`\`${note}\n</race-artifact>`;
 }
@@ -519,15 +535,36 @@ export function formatRaceArtifactSnippet(title: string, text: string): string {
 }
 
 /** 选区引用块的字面量形态（剥离判据的**单一真源**：与下方序列化逐字节同构）。 */
-const ENVELOPE_INTRO_CODE =
-  '用户引用了以下代码选区（来自文件预览，内容为添加时的快照；如需选区外的更多上下文，可用 read 工具按 path 与行号读取该文件）：\n\n';
-const ENVELOPE_INTRO_TERMINAL =
-  '用户引用了以下内容（来自文件预览或内嵌终端，为添加时的快照；如需选区外的更多上下文，可用 read 工具读取文件，或直接在终端重新执行命令获取完整输出）：\n\n';
-const ENVELOPE_INTRO_ANNOTATION = '用户附加了浏览器页面批注（含截图附件与定位信息）：\n\n';
-const ENVELOPE_INTRO_RACE_ARTIFACT = '用户引用了以下赛马环节产物快照（来自赛马任务）：\n\n';
-/** 混合来源（代码/终端/批注/赛马产物同发）时的通用导语。 */
-const ENVELOPE_INTRO_MIXED =
-  '用户引用了以下来自多个来源的内容（代码选区/终端快照/页面批注/赛马环节产物，均为添加时的快照；如需更多上下文，可用 read 工具按 path 与行号读取文件）：\n\n';
+const ENVELOPE_INTROS: Record<
+  'zh' | 'en',
+  {
+    code: string;
+    terminal: string;
+    annotation: string;
+    raceArtifact: string;
+    mixed: string;
+  }
+> = {
+  zh: {
+    code: '用户引用了以下代码选区（来自文件预览，内容为添加时的快照；如需选区外的更多上下文，可用 read 工具按 path 与行号读取该文件）：\n\n',
+    terminal:
+      '用户引用了以下内容（来自文件预览或内嵌终端，为添加时的快照；如需选区外的更多上下文，可用 read 工具读取文件，或直接在终端重新执行命令获取完整输出）：\n\n',
+    annotation: '用户附加了浏览器页面批注（含截图附件与定位信息）：\n\n',
+    raceArtifact: '用户引用了以下赛马环节产物快照（来自赛马任务）：\n\n',
+    mixed:
+      '用户引用了以下来自多个来源的内容（代码选区/终端快照/页面批注/赛马环节产物，均为添加时的快照；如需更多上下文，可用 read 工具按 path 与行号读取文件）：\n\n',
+  },
+  en: {
+    code: 'The user referenced the following code selection(s) (snapshot taken from file preview when attached; use the read tool with path and line range for surrounding context):\n\n',
+    terminal:
+      'The user referenced the following content (snapshot from file preview or integrated terminal; use the read tool for file context or re-run the command in the terminal for full output):\n\n',
+    annotation: 'The user attached browser page annotation(s) (with screenshots and element locators):\n\n',
+    raceArtifact: 'The user referenced the following plan race artifact snapshot(s):\n\n',
+    mixed:
+      'The user referenced the following items from multiple sources (code selections / terminal snapshots / browser annotations / race artifacts — all captured when attached; use the read tool with path and line range for more context):\n\n',
+  },
+};
+
 /**
  * 把选区引用序列化为 prompt 前置块（上下文在前、提问在后）。
  *
@@ -535,20 +572,21 @@ const ENVELOPE_INTRO_MIXED =
  * 种子重建、气泡正文的引擎信封剥离）共用同一实现 —— 信封字面量一旦分叉，
  * 剥离判据就会静默失配（用户气泡里冒出一整段 `用户引用了…` 的机器文本）。
  */
-export function serializeSelections(sels?: ChatSelection[]): string {
+export function serializeSelections(sels?: ChatSelection[], lang: 'zh' | 'en' = 'zh'): string {
   if (!sels?.length) return '';
   const blocks = sels.map((s) => {
-    if (isTerminalSelection(s)) return serializeTerminalSelection(s);
-    if (isAnnotationSelection(s)) return serializeAnnotationSelection(s);
-    if (isRaceArtifactSelection(s)) return serializeRaceArtifactSelection(s);
-    const lang = s.ext || 'text';
+    if (isTerminalSelection(s)) return serializeTerminalSelection(s, lang);
+    if (isAnnotationSelection(s)) return serializeAnnotationSelection(s, lang);
+    if (isRaceArtifactSelection(s)) return serializeRaceArtifactSelection(s, lang);
+    const extLang = s.ext || 'text';
     const totalLines = s.endLine - s.startLine + 1;
     const { code, note } = truncateSelection(
       s.text.replace(/\r\n/g, '\n').replace(/\s+$/, ''),
       totalLines,
-      '剩余内容请用 read 工具按路径+行号读取',
+      lang === 'en' ? 'use read tool with path + line range for remaining lines' : '剩余内容请用 read 工具按路径+行号读取',
+      lang,
     );
-    return `<selection path="${s.path}" lines="${s.startLine}-${s.endLine}">\n\`\`\`${lang}\n${code}\n\`\`\`${note}\n</selection>`;
+    return `<selection path="${s.path}" lines="${s.startLine}-${s.endLine}">\n\`\`\`${extLang}\n${code}\n\`\`\`${note}\n</selection>`;
   });
   // 单一类别用对应导语；混合来源用通用混合导语（剥离靠本函数逐字节重算，
   // 导语选择只依赖 selections 本身，保持确定性）。
@@ -556,15 +594,16 @@ export function serializeSelections(sels?: ChatSelection[]): string {
   const hasRace = sels.some(isRaceArtifactSelection);
   const hasTerminal = sels.some(isTerminalSelection);
   const hasAnnotation = sels.some(isAnnotationSelection);
+  const table = ENVELOPE_INTROS[lang];
   const intro = [hasCode, hasRace, hasTerminal, hasAnnotation].filter(Boolean).length > 1
-    ? ENVELOPE_INTRO_MIXED
+    ? table.mixed
     : hasRace
-      ? ENVELOPE_INTRO_RACE_ARTIFACT
+      ? table.raceArtifact
       : hasTerminal
-        ? ENVELOPE_INTRO_TERMINAL
+        ? table.terminal
         : hasAnnotation
-          ? ENVELOPE_INTRO_ANNOTATION
-          : ENVELOPE_INTRO_CODE;
+          ? table.annotation
+          : table.code;
   return `${intro}${blocks.join('\n\n')}\n\n`;
 }
 
@@ -870,9 +909,11 @@ export function formatSelectionQueuePreview(text: string, refs?: readonly Remote
  */
 export function stripSelectionEnvelope(text: string, selections?: ChatSelection[]): string {
   if (!selections?.length) return text;
-  const envelope = serializeSelections(selections);
-  if (!envelope || !text.startsWith(envelope)) return stripLegacyRecordingEnvelope(text, selections);
-  return text.slice(envelope.length);
+  for (const lang of ['zh', 'en'] as const) {
+    const envelope = serializeSelections(selections, lang);
+    if (envelope && text.startsWith(envelope)) return text.slice(envelope.length);
+  }
+  return stripLegacyRecordingEnvelope(text, selections);
 }
 
 /**
@@ -886,7 +927,12 @@ export function stripSelectionEnvelope(text: string, selections?: ChatSelection[
  */
 function stripLegacyRecordingEnvelope(text: string, selections: ChatSelection[]): string {
   const hasRecording = selections.some((s) => isAnnotationSelection(s) && s.recording?.length);
-  if (!hasRecording || !text.startsWith(ENVELOPE_INTRO_ANNOTATION)) return text;
+  if (
+    !hasRecording ||
+    (!text.startsWith(ENVELOPE_INTROS.zh.annotation) && !text.startsWith(ENVELOPE_INTROS.en.annotation))
+  ) {
+    return text;
+  }
   const end = text.indexOf('</browser-recording>');
   if (end < 0) return text;
   return text.slice(end + '</browser-recording>'.length).replace(/^\s+/, '');

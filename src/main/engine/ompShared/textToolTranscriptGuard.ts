@@ -95,6 +95,9 @@ export const TEXT_SINCE_TOOL_CAP = 256 * 1024;
 export const TEXT_TOOL_TRANSCRIPT_RETRY_TEXT =
   '继续。注意：你上一条回复把工具调用写成了文本，并没有真正执行；请改用真实工具调用重新执行未完成的工作，不要输出伪工具调用转录。';
 
+export const TEXT_TOOL_TRANSCRIPT_RETRY_TEXT_EN =
+  'Continue. Note: your previous reply wrote tool calls as plain text instead of executing them; use real tool calls to complete the remaining work and do not output fake tool-call transcripts.';
+
 /** 该形态自动重试只允许 1 次：伪转录已进入会话上下文，反复重试只会重复烧 token。 */
 export const TEXT_TOOL_TRANSCRIPT_RETRY_MAX_ATTEMPTS = 1;
 

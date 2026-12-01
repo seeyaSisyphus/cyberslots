@@ -168,7 +168,8 @@ export function ApprovalCard({
     const pendingText = footInput.trim();
     const all: PlanAnnotation[] = pendingText ? [...annotations, { id: '__draft__', selectedText: '', comment: pendingText }] : annotations;
     if (all.length === 0) return;
-    const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(all) });
+    const locale = useI18nStore.getState().locale;
+    const prompt = t('planReviewPrompt', { annotations: buildAnnotationList(all, locale) });
     const rejectOpt = card.options.find((o) => isRejectKind(o.kind));
     const engine = host?.engine;
     // 一次投递即完成的引擎：批注随「拒绝」原文进模型（note 通道），不做二次发送。
@@ -237,7 +238,7 @@ export function ApprovalCard({
     } catch (err) {
       // 不静默：批注原文落回会话草稿（卡片可能已随应答卸载，故写全局草稿而非组件
       // 局部 state），用户回输入框可直接重发；并如实告知失败原因。
-      const restored = pendingText || buildAnnotationList(all);
+      const restored = pendingText || buildAnnotationList(all, locale);
       useRemoteStore.getState().setDraft(card.sessionId, restored);
       setFootInput(restored);
       showToast(

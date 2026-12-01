@@ -19,6 +19,7 @@
 
 import type { BrowserUseMode } from '@shared/types';
 
+import { L } from '../i18n';
 import { log } from '../log/logger';
 import type { AgentCaptureOptions, AgentViewportOptions } from '../webbrowser/webAgentBridgeHost';
 import type { WebBrowserService } from '../webbrowser/WebBrowserService';
@@ -74,13 +75,19 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
       const gen = this.lifecycle;
       const ensuring = (async () => {
         const webBrowser = this.webBrowser;
-        if (!webBrowser) throw new Error('内置浏览器宿主未接线（WebBrowserService 缺失），无法使用 builtin 模式');
+        if (!webBrowser)
+          throw new Error(
+            L(
+              '内置浏览器宿主未接线（WebBrowserService 缺失），无法使用 builtin 模式',
+              'Built-in browser host is not wired (WebBrowserService missing); builtin mode is unavailable',
+            ),
+          );
         const bridge = new BuiltinCdpBridge(new WebBridgeBackend(webBrowser));
         const port = await bridge.start();
         if (gen !== this.lifecycle) {
           // stop() 在 await 期间发生：桥不能留、监听不能装、this.bridge 不能写。
           await bridge.stop().catch(() => undefined);
-          throw new Error('内置浏览器宿主已停止（启动期间收到 stop）');
+          throw new Error(L('内置浏览器宿主已停止（启动期间收到 stop）', 'Built-in browser host stopped (stop called during startup)'));
         }
         webBrowser.setAgentTargetsListener(() => {
           bridge.notifyTargetsChanged();
@@ -205,7 +212,13 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   ): Promise<void> {
     if (!this.tracing) {
       const driver = driverOverride ?? this.tracingDriver ?? (await resolveElectronContentTracing());
-      if (!driver) throw new Error('TRACE_UNAVAILABLE: Electron contentTracing 不可用');
+      if (!driver)
+        throw new Error(
+          L(
+            'TRACE_UNAVAILABLE: Electron contentTracing 不可用',
+            'TRACE_UNAVAILABLE: Electron contentTracing is unavailable',
+          ),
+        );
       this.tracing = new BuiltinTracingCoordinator(driver);
     }
     await this.tracing.start(sessionId, categories);
@@ -215,7 +228,13 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     sessionId: string,
     opts?: { maxEvents?: number; keepRawJson?: boolean },
   ): Promise<BuiltinTraceOutput> {
-    if (!this.tracing) throw new Error('TRACE_NOT_OWNER: 当前会话未持有宿主性能 Trace');
+    if (!this.tracing)
+      throw new Error(
+        L(
+          'TRACE_NOT_OWNER: 当前会话未持有宿主性能 Trace',
+          'TRACE_NOT_OWNER: Current session does not own an active host performance trace',
+        ),
+      );
     return this.tracing.stop(sessionId, opts);
   }
 

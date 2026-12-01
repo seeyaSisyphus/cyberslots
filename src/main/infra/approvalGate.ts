@@ -10,6 +10,8 @@
 
 import type { BrowserToolTier, ComputerToolTier, PermissionMode } from '@shared/types';
 
+import { L } from '../i18n';
+
 /** 审批记忆容量上限（超出 FIFO 淘汰，防膨胀）。 */
 export const GRANT_MEMORY_MAX = 500;
 
@@ -105,10 +107,16 @@ export function decideGate(def: ComputerGateToolLike, locked: boolean): Computer
   if (locked) {
     return {
       decision: 'deny',
-      reason: '当前 Windows 会话处于锁屏状态，桌面写动作不可用（SendInput/UIA 在锁屏安全桌面下会被系统丢弃），已直接拒绝',
+      reason: L(
+        '当前 Windows 会话处于锁屏状态，桌面写动作不可用（SendInput/UIA 在锁屏安全桌面下会被系统丢弃），已直接拒绝',
+        'Current Windows session is locked; desktop write actions are unavailable (SendInput/UIA events are dropped on the lock screen) and were rejected',
+      ),
     };
   }
-  return { decision: 'approve', reason: '桌面写动作必须经用户审批' };
+  return {
+    decision: 'approve',
+    reason: L('桌面写动作必须经用户审批', 'Desktop write actions require user approval'),
+  };
 }
 
 /** 构造浏览器工具出口闸口函数（复用 approvalGate 免审批档与白名单口径，注入 browser 专属谓词）。 */
@@ -127,7 +135,10 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
       if (autoMode) return { decision: 'allow' };
       return {
         decision: 'approve',
-        reason: '读取工作区/下载目录中的本地基线图片并进行像素比较需要用户审批（auto/yolo 按权限档直通）',
+        reason: L(
+          '读取工作区/下载目录中的本地基线图片并进行像素比较需要用户审批（auto/yolo 按权限档直通）',
+          'Reading a local baseline image from the workspace or downloads directory for pixel comparison requires user approval (auto-approved in auto/yolo modes)',
+        ),
       };
     }
     if (def.tier === 'read' && !((def.name === 'take_screenshot' || def.name === 'visual_compare') && typeof args.filePath === 'string')) {
@@ -135,15 +146,19 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
     }
 
     if (def.tier === 'inspect') {
+      const storageName = def.name === 'get_storage' ? hooks.storageLabel(hooks.parseStorageType(args.storageType)) : '';
       if (hooks.requiresPerCallApproval(def, args) || (def.name === 'get_network' && args.includeBody === true)) {
         return {
           decision: 'approve',
           reason:
             def.name === 'get_storage'
-              ? `${hooks.storageLabel(hooks.parseStorageType(args.storageType))} 值读取必须经用户逐次审批`
+              ? L(`${storageName} 值读取必须经用户逐次审批`, `Reading ${storageName} values requires per-call user approval`)
               : def.name === 'memory_snapshot'
-                ? '完整 V8 堆快照导出（.heapsnapshot，含页面内存全部对象）必须经用户逐次审批'
-                : 'network 响应正文读取必须经用户逐次审批',
+                ? L(
+                    '完整 V8 堆快照导出（.heapsnapshot，含页面内存全部对象）必须经用户逐次审批',
+                    'Full V8 heap snapshot export (.heapsnapshot, containing all objects in page memory) requires per-call user approval',
+                  )
+                : L('network 响应正文读取必须经用户逐次审批', 'Reading network response bodies requires per-call user approval'),
         };
       }
       if (autoMode) return { decision: 'allow' };
@@ -151,12 +166,15 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
         decision: 'approve',
         reason:
           def.name === 'code_coverage'
-            ? `页面 JS/CSS 代码覆盖率采集${args.reload === true ? '（含 reload 页面）' : ''}需要用户审批`
+            ? L(
+                `页面 JS/CSS 代码覆盖率采集${args.reload === true ? '（含 reload 页面）' : ''}需要用户审批`,
+                `Collecting page JS/CSS code coverage${args.reload === true ? ' (including page reload)' : ''} requires user approval`,
+              )
             : def.name === 'memory_snapshot'
-              ? '页面内存指标/采样采集需要用户审批'
+              ? L('页面内存指标/采样采集需要用户审批', 'Collecting page memory metrics/sampling requires user approval')
               : def.name === 'get_storage'
-                ? `读取 ${hooks.storageLabel(hooks.parseStorageType(args.storageType))} 键清单需要用户审批`
-                : '数据读取（console/network 摘要）需要用户审批',
+                ? L(`读取 ${storageName} 键清单需要用户审批`, `Reading ${storageName} key list requires user approval`)
+                : L('数据读取（console/network 摘要）需要用户审批', 'Reading data (console/network summary) requires user approval'),
       };
     }
 
@@ -172,18 +190,26 @@ export function createBrowserDecideGate<TDef extends BrowserGateToolLike>(
       if (autoMode) return { decision: 'allow' };
       return {
         decision: 'approve',
-        reason: host ? `导航目标 ${host} 不在域名白名单内` : `导航地址非法：${url}`,
+        reason: host
+          ? L(`导航目标 ${host} 不在域名白名单内`, `Navigation target ${host} is not in the domain allowlist`)
+          : L(`导航地址非法：${url}`, `Invalid navigation URL: ${url}`),
       };
     }
 
     if (hooks.requiresPerCallApproval(def, args, mode, planMode)) {
       return {
         decision: 'approve',
-        reason: def.name === 'mock_route' ? hooks.mockRouteGateReason(args) : '写动作必须经用户审批',
+        reason:
+          def.name === 'mock_route'
+            ? hooks.mockRouteGateReason(args)
+            : L('写动作必须经用户审批', 'Write actions require user approval'),
       };
     }
     if (autoMode) return { decision: 'allow' };
-    return { decision: 'approve', reason: '写动作必须经用户审批' };
+    return {
+      decision: 'approve',
+      reason: L('写动作必须经用户审批', 'Write actions require user approval'),
+    };
   };
 }
 

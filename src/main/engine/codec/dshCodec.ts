@@ -148,10 +148,21 @@ import { join } from 'node:path';
 import type { UnifiedMessage } from '@shared/types';
 
 import { isAbsolutePath, isSamePath } from '../../util/pathFlavor';
+import { L } from '../../i18n';
 import { dshHome, dshNativeHandoverAvailable, dshNativeHandoverRefusal, peekDshVersion, MIN_DSH_VERSION_FOR_NATIVE_HANDOVER } from '../dsh/resolveDsh';
 import { collectNativeImages, parseRasterImage, publishContentAddressedFile, type NativeImagePayload } from './imagePayload';
 import { DEFAULT_MAX_IMAGES } from './inlineImages';
-import { answeredLabel, toolResultBody, userMessageTextWithSelections } from './nativeShared';
+import {
+  appendPlainAttachments,
+  formatAskUserNote,
+  formatErrorNote,
+  formatPermissionNote,
+  formatPlanNote,
+  noOutputMark,
+  toolResultBody,
+  unfinishedMark,
+  userMessageTextWithSelections,
+} from './nativeShared';
 // 子代理卡的**判据与随行文案**（跨引擎单一真源，见该文件头）。dsh 的落位是**降级
 // 形态**（无子代理工具 → 注记 + 命令文本 + 配对回执），见 dshSubagentCommand 与
 // dshSubagentNoteText 的注释；判据与目标/结果的标注口径仍与其余四个引擎共用一份。
@@ -165,10 +176,6 @@ import {
 import { newToolCallId } from './toolCallId';
 import type { NativeCodec, NativeCodecContext, NativeCodecStats } from './types';
 import { ensureZstdReady, zstdBackend, zstdBackendNote, zstdCompressFrame, zstdDecompressFrame } from './zstdFrames';
-
-/** 未完成工具的 toolResult 正文标记（与 claudeCodec / codexCodec / ompCodec 的
- *  UNFINISHED_MARK **同口径**：四个引擎对同一件事必须说同一句话）。 */
-const UNFINISHED_MARK = '（未完成/被中断）';
 
 /** 单条消息的图片张数上限：沿用共享默认（8）。
  *  依据：dsh 侧的硬上限是「单条消息 20 张」（源码 `DEFAULT_MAX_IMAGES_PER_MESSAGE`），
@@ -573,10 +580,13 @@ export function dshSubagentCommand(m: SubagentCardMsg, shell: string): string {
 function dshSubagentNoteText(m: SubagentCardMsg): string {
   const firstLine = (m.title ?? '').split(/\r?\n/, 1)[0]?.trim() ?? '';
   return [
-    `【子代理】${firstLine || '（无标题）'}`,
-    '（本引擎无子代理工具：本次派发降级为命令文本，该命令未被真实执行）',
-    `目标：\n${subagentGoalText(m)}`,
-    '结果：见紧随其后的命令回执',
+    `${L('【子代理】', '[Subagent] ')}${firstLine || L('（无标题）', '(untitled)')}`,
+    L(
+      '（本引擎无子代理工具：本次派发降级为命令文本，该命令未被真实执行）',
+      '(This engine has no subagent tool: this dispatch was downgraded to command text and was NOT actually executed)',
+    ),
+    `${L('目标：', 'Goal:')}\n${subagentGoalText(m)}`,
+    L('结果：见紧随其后的命令回执', 'Result: see the command output immediately following'),
   ].join('\n');
 }
 
@@ -1005,7 +1015,7 @@ export function encodeDshSessionLog(
     stats.imagesSkipped += skippedImages;
     const baseText = userMessageTextWithSelections(m);
     return {
-      text: plain.length ? `${baseText}\n（附件: ${plain.join(', ')}）` : baseText,
+      text: appendPlainAttachments(baseText, plain),
       images: images.map(imageAttachment),
     };
   };
@@ -1146,15 +1156,17 @@ export function encodeDshSessionLog(
         //    message.content 恰好一个 tool-result 块、其 toolCallId === source.callId。
         const done = m.status === 'completed' || m.status === 'failed';
         const body = toolResultBody(m);
+        const unfinished = unfinishedMark();
+        const empty = noOutputMark();
         // 子代理卡走共享口径（结果全文 + 未完成标记 + 「派发回执 ≠ 结果」标注）
         // —— 结果**只落这一处**（注记里只指路，不复制正文，见 dshSubagentNoteText）。
         const text = subagent
-          ? subagentResultText(m, { unfinished: UNFINISHED_MARK, empty: '（无输出）' })
+          ? subagentResultText(m, { unfinished, empty })
           : done
-            ? body || '（无输出）'
+            ? body || empty
             : body
-              ? `${UNFINISHED_MARK}\n\n${body}` // 未完成但有部分输出：标记 + 已落下的原文
-              : UNFINISHED_MARK;
+              ? `${unfinished}\n\n${body}` // 未完成但有部分输出：标记 + 已落下的原文
+              : unfinished;
         emit(
           'tool/result',
           {
@@ -1180,20 +1192,19 @@ export function encodeDshSessionLog(
       }
       case 'plan': {
         if (m.id !== lastPlanId) break; // 中间态计划快照：被取代，跳过
-        const box = { pending: '[ ]', in_progress: '[~]', completed: '[x]' } as const;
-        note(`【计划】\n${m.entries.map((e) => `  ${box[e.status]} ${e.content}`).join('\n')}`);
+        note(formatPlanNote(m.entries));
         break;
       }
       case 'permission': {
-        note(`【权限】${m.title} → ${answeredLabel(m.options, m.answeredOptionId)}`);
+        note(formatPermissionNote(m));
         break;
       }
       case 'ask_user': {
-        note(`【AI 提问】${m.question} → 用户回答: ${m.answeredNote ?? answeredLabel(m.options, m.answeredOptionId)}`);
+        note(formatAskUserNote(m));
         break;
       }
       case 'error': {
-        note(`【错误】${m.message}`);
+        note(formatErrorNote(m.message));
         break;
       }
       case 'thinking': {

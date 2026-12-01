@@ -37,13 +37,97 @@ export const CLAUDE_SUBAGENT_PRESETS: SubagentRole[] = [
   },
 ];
 
+const CLAUDE_SUBAGENT_PRESETS_EN: SubagentRole[] = [
+  {
+    slug: 'explorer',
+    displayName: 'Deep Explorer',
+    icon: '🔍',
+    description: 'Fast read-only exploration of specific codebase questions with file paths and line-number evidence',
+    prompt:
+      'You are the codebase explorer. Use ONLY read-only tools (Read/Grep/Glob) to answer specific questions about the codebase.\nOutput requirements: be concise, cite exact file paths and line numbers for every finding, and explicitly note any uncertainty.',
+    tools: ['Read', 'Grep', 'Glob'],
+    model: 'inherit',
+  },
+  {
+    slug: 'reviewer',
+    displayName: 'Code Reviewer',
+    icon: '👁',
+    description: 'Review specified diffs or modules for correctness and regression risks, producing a prioritized issue list',
+    prompt:
+      'You are the code reviewer. Audit the given diff or module for correctness and regression risks.\nOutput requirements: classify issues by severity (Blocker / Major / Minor / Suggestion), cite files and line numbers for each, and do NOT modify code.',
+    model: 'inherit',
+  },
+  {
+    slug: 'planner',
+    displayName: 'Solution Planner',
+    icon: '📐',
+    description: 'Produce a complete, decision-ready step-by-step implementation plan noting key files',
+    prompt:
+      'You are the solution planner. Produce a complete, actionable step-by-step implementation plan for the task.\nOutput requirements: three sections (Current State -> Approach -> Step Checklist), naming key files and verification steps; do NOT modify code.',
+    model: 'inherit',
+  },
+];
+
+export function claudeSubagentPresets(lang: 'zh' | 'en' = 'zh'): SubagentRole[] {
+  const src = lang === 'en' ? CLAUDE_SUBAGENT_PRESETS_EN : CLAUDE_SUBAGENT_PRESETS;
+  return src.map((r) => ({ ...r, ...(r.tools ? { tools: [...r.tools] } : {}) }));
+}
+
 export const CLAUDE_SUBAGENT_PRESET_SLUGS = new Set(CLAUDE_SUBAGENT_PRESETS.map((r) => r.slug));
 
 /** 同名覆盖预置、保留用户自建角色。 */
-export function restoreClaudeSubagentPresets(existing: SubagentRole[]): SubagentRole[] {
+export function restoreClaudeSubagentPresets(existing: SubagentRole[], lang: 'zh' | 'en' = 'zh'): SubagentRole[] {
   const bySlug = new Map(existing.map((r) => [r.slug, r]));
-  for (const preset of CLAUDE_SUBAGENT_PRESETS) bySlug.set(preset.slug, { ...preset });
+  for (const preset of claudeSubagentPresets(lang)) bySlug.set(preset.slug, preset);
   return [...bySlug.values()];
+}
+
+const BUILTIN_SUBAGENT_ROLE_DESC_EN: Record<string, Record<string, string>> = {
+  codex: {
+    default: 'Codex built-in default subagent.',
+    explorer: 'Codex built-in read-only codebase explorer.',
+    worker: 'Codex built-in execution worker.',
+  },
+  omp: {
+    scout: 'omp built-in fast reconnaissance agent.',
+    sonic: 'omp built-in high-speed agent.',
+    task: 'omp built-in task execution agent.',
+    reviewer: 'omp built-in code review agent.',
+    'security-reviewer': 'omp built-in security review agent.',
+  },
+  opencode: {
+    general: 'opencode built-in general-purpose subagent.',
+    explore: 'opencode built-in codebase explorer.',
+  },
+};
+
+const ENGINE_BUILTIN_AGENT_DESC_EN: Record<string, Record<string, string>> = {
+  claude: {
+    Explore: 'CLI compiled built-in read-only search agent (broad codebase lookup, no code review).',
+    Plan: 'CLI compiled built-in architecture & implementation planning agent.',
+  },
+};
+
+/** 内置子代理角色描述的界面语言翻译（仅内置 slug 命中英文映射，自定义角色原样返回）。 */
+export function localizedBuiltinRoleDescription(
+  engine: string | undefined,
+  slug: string,
+  fallback: string,
+  lang: 'zh' | 'en' = 'zh',
+): string {
+  if (lang !== 'en' || !engine) return fallback;
+  return BUILTIN_SUBAGENT_ROLE_DESC_EN[engine]?.[slug] ?? fallback;
+}
+
+/** 引擎编译期内置代理描述的界面语言翻译。 */
+export function localizedEngineBuiltinAgentDescription(
+  engine: string | undefined,
+  id: string,
+  fallback: string,
+  lang: 'zh' | 'en' = 'zh',
+): string {
+  if (lang !== 'en' || !engine) return fallback;
+  return ENGINE_BUILTIN_AGENT_DESC_EN[engine]?.[id] ?? fallback;
 }
 
 /** 引擎内置子代理角色清单（派生自 manifest：codex / opencode / omp）。 */

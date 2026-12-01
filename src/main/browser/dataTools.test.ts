@@ -13,7 +13,7 @@ import { describe, expect, it } from 'vitest';
 import type { WebConsoleEntry, WebNetworkEntry } from '@shared/webBrowser';
 
 import {
-  NETWORK_BODY_UNAVAILABLE_TEXT,
+  networkBodyUnavailableText,
   formatConsoleResult,
   formatErrorEntriesResult,
   formatNetworkResult,
@@ -351,7 +351,7 @@ describe('formatNetworkResult：includeBody 正文', () => {
       entries: Array<{ bodyUnavailable?: string }>;
     }).entries;
     expect(entries[0]!.bodyUnavailable).toBe('请求仍在加载（未收到 loadingFinished）');
-    expect(entries[1]!.bodyUnavailable).toBe(NETWORK_BODY_UNAVAILABLE_TEXT);
+    expect(entries[1]!.bodyUnavailable).toBe(networkBodyUnavailableText());
   });
 });
 

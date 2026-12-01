@@ -232,7 +232,8 @@ export class DshCommandsPlugins {
       }
     }
     const line = `/${bare}${args ? ` ${args}` : ''}`;
-    const full = pathNotes.length ? [line, ...pathNotes.map((p) => `[附件] ${p}`)].join('\n') : line;
+    const tag = L('[附件]', '[Attachment]');
+    const full = pathNotes.length ? [line, ...pathNotes.map((p) => `${tag} ${p}`)].join('\n') : line;
     await this.runSlashCommand(full, `/${bare}`, { attachments: submitted, receipt: true });
   }
 

@@ -13,6 +13,7 @@ import type { CDPSession, Page } from "playwright-core";
 import { cutText } from "@shared/text";
 import { withTimeout } from "../util/async";
 import { redactUrlForTool } from "../util/urlRedact";
+import { L } from "../i18n";
 import {
   buildPerfInsights,
   computeCriticalChain,
@@ -623,7 +624,7 @@ export async function readTraceStream(
               { data?: string; eof?: boolean; base64Encoded?: boolean } | undefined
             >,
             chunkTimeout,
-            "Trace IO.read 超时",
+            L("Trace IO.read 超时", "Trace IO.read timed out"),
           ),
           active,
         ));
@@ -650,18 +651,32 @@ export async function readTraceStream(
     await withTimeout(
       cdp.send("IO.close", { handle: streamHandle }),
       PERF_IO_CLOSE_TIMEOUT_MS,
-      "Trace IO.close 超时",
+      L("Trace IO.close 超时", "Trace IO.close timed out"),
     ).catch(() => undefined);
   }
 
   if (active?.disposed) {
-    return { events: [], truncated: true, warning: "Trace 读取已因页面或会话中止而中断" };
+    return {
+      events: [],
+      truncated: true,
+      warning: L(
+        "Trace 读取已因页面或会话中止而中断",
+        "Trace reading aborted due to page or session closure",
+      ),
+    };
   }
 
   const joined = parts.join("");
   if (!joined.trim()) {
     return hitTimeout
-      ? { events: [], truncated: true, warning: "Trace 流读取超时，已回退实时事件/探针数据" }
+      ? {
+          events: [],
+          truncated: true,
+          warning: L(
+            "Trace 流读取超时，已回退实时事件/探针数据",
+            "Trace stream read timed out; fell back to live events/probe data",
+          ),
+        }
       : { events: [], truncated: false };
   }
 
@@ -671,8 +686,14 @@ export async function readTraceStream(
       events: salvaged,
       truncated: true,
       warning: hitByteLimit
-        ? `Trace 流超过 ${Math.round(MAX_TRACE_STREAM_CHARS / (1024 * 1024))}MB 上限，已从前缀恢复 ${salvaged.length} 条完整事件`
-        : `Trace 流读取超时，已从已收前缀恢复 ${salvaged.length} 条完整事件`,
+        ? L(
+            `Trace 流超过 ${Math.round(MAX_TRACE_STREAM_CHARS / (1024 * 1024))}MB 上限，已从前缀恢复 ${salvaged.length} 条完整事件`,
+            `Trace stream exceeded ${Math.round(MAX_TRACE_STREAM_CHARS / (1024 * 1024))}MB limit; salvaged ${salvaged.length} complete events from prefix`,
+          )
+        : L(
+            `Trace 流读取超时，已从已收前缀恢复 ${salvaged.length} 条完整事件`,
+            `Trace stream read timed out; salvaged ${salvaged.length} complete events from received prefix`,
+          ),
     };
   }
 
@@ -683,7 +704,10 @@ export async function readTraceStream(
       return {
         events: arr.slice(0, MAX_TRACE_EVENTS),
         truncated: true,
-        warning: `Trace 事件数（${arr.length}）超过 ${MAX_TRACE_EVENTS} 上限，已截断保留前 ${MAX_TRACE_EVENTS} 条`,
+        warning: L(
+          `Trace 事件数（${arr.length}）超过 ${MAX_TRACE_EVENTS} 上限，已截断保留前 ${MAX_TRACE_EVENTS} 条`,
+          `Trace event count (${arr.length}) exceeded ${MAX_TRACE_EVENTS} limit; truncated to first ${MAX_TRACE_EVENTS} events`,
+        ),
       };
     }
     return { events: arr, truncated: false };
@@ -694,8 +718,14 @@ export async function readTraceStream(
       truncated: true,
       warning:
         salvaged.length > 0
-          ? `Trace JSON 解析异常，已从前缀恢复 ${salvaged.length} 条完整事件`
-          : "Trace JSON 解析失败，已回退实时事件/探针数据",
+          ? L(
+              `Trace JSON 解析异常，已从前缀恢复 ${salvaged.length} 条完整事件`,
+              `Trace JSON parse error; salvaged ${salvaged.length} complete events from prefix`,
+            )
+          : L(
+              "Trace JSON 解析失败，已回退实时事件/探针数据",
+              "Trace JSON parse failed; fell back to live events/probe data",
+            ),
     };
   }
 }

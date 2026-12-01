@@ -1204,7 +1204,7 @@ export class SessionLifecycleOpsCoordinator {
     const body = entries
       .map(
         (c) =>
-          `${c.status === 'accepted' ? '✓' : c.status === 'added' ? 'A' : c.status === 'deleted' ? 'D' : 'M'} ${c.path} (+${c.adds}/-${c.dels})${c.status === 'accepted' ? ' [已接受]' : ''}`,
+          `${c.status === 'accepted' ? '✓' : c.status === 'added' ? 'A' : c.status === 'deleted' ? 'D' : 'M'} ${c.path} (+${c.adds}/-${c.dels})${c.status === 'accepted' ? L(' [已接受]', ' [accepted]') : ''}`,
       )
       .join('\n');
     if (!widened) return body;

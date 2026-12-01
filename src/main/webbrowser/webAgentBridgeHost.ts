@@ -12,6 +12,7 @@ import { WEB_AGENT_DEFAULT_VIEWPORT, type WebConsoleEntry, type WebNetworkEntry,
 import { log } from '../log/logger';
 import { withTimeout } from '../util/async';
 import { isStructuredCaptureError, planBuiltinWcvCapture } from '../util/captureSurfacePolicy';
+import { L } from '../i18n';
 import { captureFlagsOf, agentNetworkEntries, isTargetExposed, type CaptureFlags } from './captureDebugger';
 import { netEntryId } from './netEntryId';
 import type { NetBodyFetchOptions } from './netBodyFetch';
@@ -76,7 +77,14 @@ function encodeCaptureWithClip(
   const image = nativeImage.createFromBuffer(Buffer.from(data, 'base64'));
   const size = image.getSize();
   if (Math.abs(size.width - expectedWidth) <= 1 && Math.abs(size.height - expectedHeight) <= 1) return data;
-  if (format === 'webp') throw new Error('INVALID_CLIP: 当前宿主未按 clip 返回图像，WebP 不支持本地裁剪回退');
+  if (format === 'webp') {
+    throw new Error(
+      L(
+        'INVALID_CLIP: 当前宿主未按 clip 返回图像，WebP 不支持本地裁剪回退',
+        'INVALID_CLIP: Host did not return a clipped image, and WebP local crop fallback is unsupported',
+      ),
+    );
+  }
   const rect = {
     x: Math.round(clip.x * scale),
     y: Math.round(clip.y * scale),
@@ -84,7 +92,12 @@ function encodeCaptureWithClip(
     height: expectedHeight,
   };
   if (rect.x < 0 || rect.y < 0 || rect.x + rect.width > size.width || rect.y + rect.height > size.height) {
-    throw new Error(`INVALID_CLIP: 返回帧 ${size.width}×${size.height} 无法覆盖请求裁剪区域`);
+    throw new Error(
+      L(
+        `INVALID_CLIP: 返回帧 ${size.width}×${size.height} 无法覆盖请求裁剪区域`,
+        `INVALID_CLIP: Captured frame (${size.width}x${size.height}) does not cover requested clip rect`,
+      ),
+    );
   }
   const cropped = image.crop(rect);
   return (format === 'png' ? cropped.toPNG() : cropped.toJPEG(quality)).toString('base64');
@@ -450,7 +463,14 @@ export class WebAgentBridgeHost {
     targetSessionId?: string,
   ): Promise<unknown> {
     const hit = this.findTabByWc(webContentsId);
-    if (!hit) throw new Error('目标标签页不存在或已切换（活动 tab 已变更）');
+    if (!hit) {
+      throw new Error(
+        L(
+          '目标标签页不存在或已切换（活动 tab 已变更）',
+          'Target tab no longer exists or active tab changed',
+        ),
+      );
+    }
     const dbg = await this.env.ensureDebugger(hit.g, hit.tab);
     this.env.markAgentInput(hit.tab, method);
     const res = await (targetSessionId
@@ -504,7 +524,14 @@ export class WebAgentBridgeHost {
   async agentCaptureJpeg(webContentsId: number, qualityOrOpts: number | AgentCaptureOptions): Promise<string> {
     const hit = this.findTabByWc(webContentsId);
     const view = hit?.tab.view;
-    if (!hit || !view || view.webContents.isDestroyed()) throw new Error('NO_SURFACE: 目标标签页不存在或已销毁');
+    if (!hit || !view || view.webContents.isDestroyed()) {
+      throw new Error(
+        L(
+          'NO_SURFACE: 目标标签页不存在或已销毁',
+          'NO_SURFACE: Target tab does not exist or has been destroyed',
+        ),
+      );
+    }
     const opts: AgentCaptureOptions = typeof qualityOrOpts === 'number' ? { quality: qualityOrOpts } : qualityOrOpts;
     const format = opts.format === 'png' || opts.format === 'webp' ? opts.format : 'jpeg';
     const q = Math.max(0, Math.min(100, Math.round(opts.quality ?? (format === 'webp' ? 80 : 50))));
@@ -519,10 +546,20 @@ export class WebAgentBridgeHost {
         clip.height <= 0 ||
         (clip.scale !== undefined && (!Number.isFinite(clip.scale) || clip.scale <= 0)))
     ) {
-      throw new Error('INVALID_CLIP: clip 坐标与缩放必须合法且宽高大于 0');
+      throw new Error(
+        L(
+          'INVALID_CLIP: clip 坐标与缩放必须合法且宽高大于 0',
+          'INVALID_CLIP: clip coordinates and scale must be valid with width and height > 0',
+        ),
+      );
     }
     if (clip && clip.width * clip.height * (clip.scale ?? 1) ** 2 > MAX_CAPTURE_PIXELS) {
-      throw new Error(`INVALID_CLIP: clip 像素超过 ${MAX_CAPTURE_PIXELS} 上限`);
+      throw new Error(
+        L(
+          `INVALID_CLIP: clip 像素超过 ${MAX_CAPTURE_PIXELS} 上限`,
+          `INVALID_CLIP: clip pixels exceed ${MAX_CAPTURE_PIXELS} limit`,
+        ),
+      );
     }
     let lastCdpError: unknown;
     const b = view.getBounds();
@@ -597,10 +634,13 @@ export class WebAgentBridgeHost {
     if (!tabVisible || b.width <= 0 || b.height <= 0) {
       const code = !hit.tab.agentViewport ? 'ZERO_VIEWPORT' : 'NO_SURFACE';
       throw new Error(
-        `${code}: 内置浏览器后台页暂不可捕获（面板未展开/窗口最小化/锁屏）；可展开面板、解锁桌面或调用 show_page / set_viewport 后重试`,
+        L(
+          `${code}: 内置浏览器后台页暂不可捕获（面板未展开/窗口最小化/锁屏）；可展开面板、解锁桌面或调用 show_page / set_viewport 后重试`,
+          `${code}: Built-in browser background tab cannot be captured right now (panel collapsed/window minimized/screen locked); open the panel, unlock the screen, or call show_page / set_viewport and retry`,
+        ),
       );
     }
-    throw new Error('CAPTURE_EMPTY: 截图失败或返回空帧');
+    throw new Error(L('CAPTURE_EMPTY: 截图失败或返回空帧', 'CAPTURE_EMPTY: Screenshot capture failed or returned an empty frame'));
   }
 
   async agentNewTab(

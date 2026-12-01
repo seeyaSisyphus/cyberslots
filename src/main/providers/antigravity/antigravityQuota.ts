@@ -13,6 +13,7 @@ import {
 import type { AntigravityHeadlessResult } from '../../engine/antigravity/antigravityHeadless';
 import { isRecord, num, str } from '../../engine/antigravity/antigravityProtocol';
 import type { AntigravityQuotaClassifier } from './ports';
+import { L } from '../../i18n';
 
 export type AntigravityQuotaChannel = AntigravityQuotaModelChannel;
 export type AntigravityQuotaWindow = AntigravityQuotaWindowId;
@@ -143,7 +144,10 @@ export function parseAntigravityUsage(result: AntigravityHeadlessResult, queried
   const errorText = result.error ?? result.response ?? result.status;
   if (result.status !== 'SUCCESS') throw new AntigravityUsageError(classifyAntigravityAccountError(errorText), errorText);
   if (result.command?.name !== 'usage' || !isRecord(result.command.data) || !Array.isArray(result.command.data.groups)) {
-    throw new AntigravityUsageError('protocol', 'agy /usage 未返回结构化额度数据');
+    throw new AntigravityUsageError(
+      'protocol',
+      L('agy /usage 未返回结构化额度数据', 'agy /usage did not return structured quota data'),
+    );
   }
   const windows: AntigravityQuotaWindowView[] = [];
   for (const group of result.command.data.groups) {
@@ -156,7 +160,13 @@ export function parseAntigravityUsage(result: AntigravityHeadlessResult, queried
       const fraction = num(bucket.remaining_fraction);
       if (!window) continue;
       if (fraction === undefined || fraction < 0 || fraction > 1) {
-        throw new AntigravityUsageError('protocol', `agy /usage 的 ${channel} 额度桶格式不完整`);
+        throw new AntigravityUsageError(
+          'protocol',
+          L(
+            `agy /usage 的 ${channel} 额度桶格式不完整`,
+            `agy /usage ${channel} quota bucket format is incomplete`,
+          ),
+        );
       }
       const reset = str(bucket.reset_time) ? Date.parse(str(bucket.reset_time)!) : Number.NaN;
       windows.push({
@@ -167,7 +177,12 @@ export function parseAntigravityUsage(result: AntigravityHeadlessResult, queried
       });
     }
   }
-  if (!windows.length) throw new AntigravityUsageError('protocol', 'agy /usage 未返回任何已知额度通道');
+  if (!windows.length) {
+    throw new AntigravityUsageError(
+      'protocol',
+      L('agy /usage 未返回任何已知额度通道', 'agy /usage did not return any known quota channels'),
+    );
+  }
   return { windows, queriedAt };
 }
 

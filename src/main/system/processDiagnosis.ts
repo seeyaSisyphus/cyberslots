@@ -14,6 +14,8 @@
  * 采集（PowerShell 枚举 / 两次采样）在 diagnostics.ts。
  */
 
+import { L } from '../i18n';
+
 /** 单条进程采样行（已从 Win32_Process 归一为数字/短名）。 */
 export interface RawProcRow {
   pid: number;
@@ -242,16 +244,25 @@ export function buildDiagnosisReport(input: {
   let reason: string;
   if (cpuShare >= MIN_SHARE || memShare >= MIN_SHARE) {
     verdict = 'app-dominated';
-    reason =
+    reason = L(
       `本程序侧占整机遇用资源的 ${(cpuShare * 100).toFixed(0)}% CPU / ` +
-      `${(memShare * 100).toFixed(0)}% 内存（≥50% 判为本程序为主因）。`;
+        `${(memShare * 100).toFixed(0)}% 内存（≥50% 判为本程序为主因）。`,
+      `This app accounts for ${(cpuShare * 100).toFixed(0)}% CPU / ` +
+        `${(memShare * 100).toFixed(0)}% memory of system usage (≥50% indicates app-dominated load).`,
+    );
   } else if (cpuShare < MIN_SHARE && memShare < MIN_SHARE && (app.count > 0 || external.count > 0)) {
     verdict = 'external-dominated';
-    reason =
+    reason = L(
       `本程序侧仅占 ${(cpuShare * 100).toFixed(0)}% CPU / ${(memShare * 100).toFixed(0)}% 内存，` +
-      `压力主要来自本程序之外（共 ${external.count} 个进程）。`;
+        `压力主要来自本程序之外（共 ${external.count} 个进程）。`,
+      `This app accounts for only ${(cpuShare * 100).toFixed(0)}% CPU / ${(memShare * 100).toFixed(0)}% memory; ` +
+        `load is primarily external (${external.count} processes).`,
+    );
   } else {
-    reason = '两侧样本都不显著（可能刚越过阈值或读数正在回落），本次不做归因。';
+    reason = L(
+      '两侧样本都不显著（可能刚越过阈值或读数正在回落），本次不做归因。',
+      'Samples on both sides are inconclusive (the threshold may have just been crossed or usage is subsiding); no attribution made.',
+    );
   }
 
   return {
@@ -286,11 +297,19 @@ export function summarizeDiagnosis(report: DiagnosisReport, topN = 5): string {
     .map((p) => `${p.name}#${p.pid} ${p.cpuPercent}%/${gb(p.memoryBytes)}G`)
     .join(', ');
   return [
-    `判据：${report.reason}`,
-    `本程序侧 ${report.app.count} 进程 · CPU ${report.app.cpuPercent}% · 内存 ${gb(report.app.memoryBytes)}GB` +
-      (top ? ` ［${top}］` : ''),
-    `其余程序 ${report.external.count} 进程 · CPU ${report.external.cpuPercent}% · 内存 ${gb(report.external.memoryBytes)}GB` +
-      (topExt ? ` ［${topExt}］` : ''),
+    L(`判据：${report.reason}`, `Rationale: ${report.reason}`),
+    L(
+      `本程序侧 ${report.app.count} 进程 · CPU ${report.app.cpuPercent}% · 内存 ${gb(report.app.memoryBytes)}GB` +
+        (top ? ` ［${top}］` : ''),
+      `App ${report.app.count} processes · CPU ${report.app.cpuPercent}% · Memory ${gb(report.app.memoryBytes)}GB` +
+        (top ? ` [${top}]` : ''),
+    ),
+    L(
+      `其余程序 ${report.external.count} 进程 · CPU ${report.external.cpuPercent}% · 内存 ${gb(report.external.memoryBytes)}GB` +
+        (topExt ? ` ［${topExt}］` : ''),
+      `Other processes ${report.external.count} · CPU ${report.external.cpuPercent}% · Memory ${gb(report.external.memoryBytes)}GB` +
+        (topExt ? ` [${topExt}]` : ''),
+    ),
   ].join('\n');
 }
 

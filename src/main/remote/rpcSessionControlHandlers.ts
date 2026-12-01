@@ -12,6 +12,7 @@ import {
   isAskFreeTextUnsupportedError,
 } from '../engine/askFreeTextError';
 import { log } from '../log/logger';
+import { mainLang } from '../i18n';
 import { trustService } from '../trust/trustService';
 import { RemoteError } from './deviceRegistry';
 import { sessionAttachmentLimits } from './attachmentStore';
@@ -122,7 +123,7 @@ export async function sessionSteerQueued(host: RpcSessionControlHost, params: Re
     ...(await ingestAttachments(host.deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...ingestFileAttachments(host.deps, meta, params.fileAttachments),
   ];
-  const engineText = (selections.length ? serializeSelections(selections) : '') + text;
+  const engineText = (selections.length ? serializeSelections(selections, mainLang()) : '') + text;
   const steered = await wrapAppRpc(() => host.apps.sessionDispatch.steer({
     sessionId: meta.id,
     text: engineText,

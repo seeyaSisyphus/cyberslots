@@ -20,6 +20,7 @@ import { fetchOmpCatalogCached } from '../engine/ompShared/resolveOmp';
 import { getPiCatalog } from '../engine/pi/piCatalog';
 import { piCatalogSnapshotFromProbe, warmPiCatalog } from '../engine/pi/piCatalogProbe';
 import { log } from '../log/logger';
+import { mainLang } from '../i18n';
 import { UntrustedWorkspaceError } from '../trust/trustService';
 import { hydrateAntigravityAccountCatalog } from './antigravityAccounts';
 import { sessionAttachmentLimits } from './attachmentStore';
@@ -144,7 +145,7 @@ export async function remoteSessionSend(
     }
   }
   const effort = deps.service.promptEffort(meta);
-  const engineText = (selections.length ? serializeSelections(selections) : '') + text;
+  const engineText = (selections.length ? serializeSelections(selections, mainLang()) : '') + text;
   const messageId = randomUUID();
   const delivery = await wrapAppRpc(() =>
     host.apps.sessionDispatch.prompt({
@@ -197,7 +198,7 @@ async function remoteSessionGoalSet(
     ...(await ingestAttachments(deps, meta.id, params.attachments, sessionAttachmentLimits(meta.engine))),
     ...goalFileRefPaths,
   ];
-  const engineObjective = (goalSelections.length ? serializeSelections(goalSelections) : '') + objective;
+  const engineObjective = (goalSelections.length ? serializeSelections(goalSelections, mainLang()) : '') + objective;
   const promise = (async (): Promise<{ accepted: true; messageId: string }> => {
     const messageId = randomUUID();
     try {

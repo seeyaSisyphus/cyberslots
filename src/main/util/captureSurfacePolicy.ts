@@ -5,6 +5,8 @@
  * 边界：纯零依赖叶子，严禁引入 Electron / Playwright 运行时依赖（守卫见 scripts/check-deps.mjs D8）。
  */
 
+import { L } from "../i18n";
+
 export type CaptureOrigin = "builtin" | "browser" | "app" | undefined;
 export type CaptureSurfaceLabel = "page" | "offscreen" | "unknown";
 export type CaptureProvenance = "cdp-surface" | "cdp-offscreen" | "playwright-page";
@@ -35,8 +37,10 @@ export function planBuiltinWcvCapture({
     return {
       ok: false,
       code: "NO_SURFACE",
-      message:
+      message: L(
         "NO_SURFACE: 隐藏/0×0 内置浏览器页签禁止 fromSurface=false（Windows Electron 下会误抓宿主窗口而非目标网页）；请省略 fromSurface 或传 fromSurface=true",
+        "NO_SURFACE: fromSurface=false is forbidden on hidden/0x0 built-in browser tabs (on Windows Electron it captures the host window instead of the target page); omit fromSurface or pass fromSurface=true",
+      ),
     };
   }
   if (tabVisible && requestedFromSurface === false) {

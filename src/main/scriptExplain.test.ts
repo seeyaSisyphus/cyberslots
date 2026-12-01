@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { explainScript } from './scriptExplain';
+import { setMainLang } from './i18n';
 import type { DirectUsageRecorder } from './usage/directUsage';
 
 describe('explainScript 脚本意图与风险解读', () => {
@@ -74,6 +75,41 @@ describe('explainScript 脚本意图与风险解读', () => {
       );
       expect(res).toBeNull();
     } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  afterEach(() => {
+    setMainLang('zh');
+  });
+
+  it('英文模式下使用纯英文 system prompt 与用户上下文提示', async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        choices: [{ message: { content: '{"summary":"Clean temporary build directory","riskLevel":"low","risks":[]}' } }],
+      }),
+    }));
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    setMainLang('en');
+
+    try {
+      const res = await explainScript(
+        { mode: 'ai', baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-xxx', model: 'gpt-4o-mini' },
+        { script: 'rm -rf ./dist', title: 'Clean dist' },
+        dummyUsage,
+      );
+      expect(res?.summary).toBe('Clean temporary build directory');
+      const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+      const body = JSON.parse(String(init.body));
+      expect(body.messages[0].content).toContain('script security audit assistant');
+      expect(body.messages[0].content).not.toMatch(/[\u4e00-\u9fff]/);
+      expect(body.messages[1].content).toContain('Operation context: Clean dist');
+      expect(body.messages[1].content).toContain('Script/command to run:');
+      expect(body.messages[1].content).not.toMatch(/[\u4e00-\u9fff]/);
+    } finally {
+      setMainLang('zh');
       globalThis.fetch = originalFetch;
     }
   });

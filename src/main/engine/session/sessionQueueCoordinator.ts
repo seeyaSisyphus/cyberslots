@@ -8,7 +8,7 @@ import { isXAgentDispatchUnavailableError, XAGENT_DISPATCH_UNAVAILABLE, XAgentDi
 
 import type { SteerCancelResult } from '../EngineAdapter';
 import type { PromptOrigin } from '../automatedPromptGuard';
-import { L } from '../../i18n';
+import { L, mainLang } from '../../i18n';
 import { log } from '../../log/logger';
 import type { OutboxStore } from '../../outbox/OutboxStore';
 import type { OutboxEnqueueInput, OutboxMoveDirection } from '../../outbox/types';
@@ -337,12 +337,12 @@ export class SessionQueueCoordinator {
       this.userStopLatch.delete(sessionId);
       try {
         if (item.goal) {
-          const engineGoal = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
+          const engineGoal = (item.selections?.length ? serializeSelections(item.selections, mainLang()) : '') + item.text;
           const goalExtras = item.selections?.length ? { selections: item.selections, displayText: item.text } : undefined;
           await this.host.setGoal(sessionId, engineGoal, item.attachments, item.id, item.commandId, undefined, goalExtras);
         } else {
           const origin: PromptOrigin = promptOriginForQueuedMessage(item);
-          const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
+          const engineText = (item.selections?.length ? serializeSelections(item.selections, mainLang()) : '') + item.text;
           if (item.modelId && this.host.setModel && s.meta.modelId !== item.modelId) {
             await this.host.setModel(sessionId, item.modelId);
           }
@@ -406,7 +406,7 @@ export class SessionQueueCoordinator {
     let ok = false;
     try {
       // Busy steer injects into the active turn and cannot rewrite turn model/effort; those apply only on idle/dequeue dispatch.
-      const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
+      const engineText = (item.selections?.length ? serializeSelections(item.selections, mainLang()) : '') + item.text;
       ok = await this.host.steer(
         sessionId,
         engineText,
@@ -929,14 +929,14 @@ export class SessionQueueCoordinator {
     let advanceQueueAfterDrop = false;
     try {
       if (item.goal) {
-        const engineGoal = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
+        const engineGoal = (item.selections?.length ? serializeSelections(item.selections, mainLang()) : '') + item.text;
         const goalExtras = item.selections?.length ? { selections: item.selections, displayText: item.text } : undefined;
         await this.host.setGoal(sessionId, engineGoal, item.attachments, item.id, item.commandId, confirmAccepted, goalExtras);
         confirmAccepted();
         return;
       }
       const origin: PromptOrigin = promptOriginForQueuedMessage(item);
-      const engineText = (item.selections?.length ? serializeSelections(item.selections) : '') + item.text;
+      const engineText = (item.selections?.length ? serializeSelections(item.selections, mainLang()) : '') + item.text;
       if (item.modelId && this.host.setModel && this.host.sessions.get(sessionId)?.meta.modelId !== item.modelId) {
         try {
           await this.host.setModel(sessionId, item.modelId);

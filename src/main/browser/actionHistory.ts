@@ -2,8 +2,9 @@
 
 import type { BrowserActionRecord, BrowserToolTier } from "@shared/types";
 
+import { truncateMain } from "../i18n";
 import { log } from "../log/logger";
-import { truncate, type BrowserToolDef } from "./policy";
+import type { BrowserToolDef } from "./policy";
 
 const ACTION_HISTORY_MAX = 100;
 
@@ -47,7 +48,7 @@ export class BrowserActionHistory {
       summary,
       durationMs,
       ok,
-      ...(error ? { error: truncate(error, 200) } : {}),
+      ...(error ? { error: truncateMain(error, 200) } : {}),
     });
     this.pushState();
   }

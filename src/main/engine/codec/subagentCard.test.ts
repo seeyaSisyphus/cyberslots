@@ -22,6 +22,8 @@
 
 import { describe, expect, it } from 'vitest';
 
+import { setMainLang } from '../../i18n';
+
 import type { UnifiedMessage } from '@shared/types';
 
 import {
@@ -307,5 +309,26 @@ describe('tallySubagentCard：如实计数（进 stats.extra）', () => {
     const t = empty();
     tallySubagentCard(t, card({ content: { taskPromptMissing: true, taskPromptTruncated: true } }));
     expect(t).toEqual({ cards: 1, promptMissing: 1, promptTruncated: 1 });
+  });
+});
+
+
+describe('subagentCard (English localization)', () => {
+  it('returns English placeholders and receipt markers when mainLang is en', () => {
+    setMainLang('en');
+    try {
+      expect(subagentGoalText(card({ content: {} }))).toBe('(task prompt missing)');
+      expect(subagentGoalText(card({ content: { taskPrompt: 'inspect logs', taskPromptTruncated: true } }))).toBe(
+        'inspect logs\n\n(task prompt truncated)',
+      );
+      expect(
+        subagentResultText(card({ status: 'in_progress', content: { receipt: true, text: 'dispatched' } }), {
+          unfinished: '(incomplete/interrupted)',
+          empty: '(no output)',
+        }),
+      ).toBe('(dispatch receipt: result not returned)\n\ndispatched');
+    } finally {
+      setMainLang('zh');
+    }
   });
 });

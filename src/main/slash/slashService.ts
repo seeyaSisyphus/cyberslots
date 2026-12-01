@@ -57,6 +57,7 @@ import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
 import { writeJsonAtomicSync } from '../util/atomicFile';
 import { isSamePath } from '../util/pathFlavor';
 import { isPathWithinIdentity } from '../util/pathIdentity';
+import { L } from '../i18n';
 
 /** 不再下钻的资源目录名（skill 包内的附属目录，不是子 skill）。 */
 const SKIP_DESCEND = new Set(['references', 'scripts', 'assets', 'node_modules']);
@@ -543,11 +544,16 @@ export function isNativeSlashText(
  *  正是「模型读不到 / 找不到」，故折叠必须内联全文（含 `dirname` 相对路径基准）。 */
 export function buildSkillExpansionText(path: string, raw: string, args: string): string {
   return [
-    `请严格按以下技能文件 ${path} 的说明执行任务（其中的相对路径以 ${dirname(path)} 为基准解析）：`,
+    L(
+      `请严格按以下技能文件 ${path} 的说明执行任务（其中的相对路径以 ${dirname(path)} 为基准解析）：`,
+      `Follow the instructions in skill file ${path} strictly (resolve relative paths relative to ${dirname(path)}):`,
+    ),
     '',
     raw,
     '',
-    args ? `任务输入：${args}` : '（无附加输入，按技能默认流程执行。）',
+    args
+      ? L(`任务输入：${args}`, `Task input: ${args}`)
+      : L('（无附加输入，按技能默认流程执行。）', '(No additional input; follow the skill default workflow.)'),
   ].join('\n');
 }
 
@@ -555,8 +561,13 @@ export function buildSkillExpansionText(path: string, raw: string, args: string)
  *  文案逐字复刻旧内联实现 —— 单根无 seed 的既有行为不得变化。 */
 export function skillReadInstruction(path: string, args: string): string {
   return [
-    `请读取技能文件 ${path}，严格按其中的说明执行任务。`,
-    args ? `任务输入：${args}` : '（无附加输入，按技能默认流程执行。）',
+    L(
+      `请读取技能文件 ${path}，严格按其中的说明执行任务。`,
+      `Read the skill file ${path} and follow its instructions strictly.`,
+    ),
+    args
+      ? L(`任务输入：${args}`, `Task input: ${args}`)
+      : L('（无附加输入，按技能默认流程执行。）', '(No additional input; follow the skill default workflow.)'),
   ].join('\n');
 }
 
@@ -613,12 +624,13 @@ export function planPromptDispatch(input: {
     return { seedAttached: false, engineText: text, route: null, expanded: false };
   }
   if (route) return { seedAttached: false, engineText: text, route, expanded: false };
+  const userLabel = L('用户消息：', 'User message: ');
   return {
     seedAttached: !!seed,
     engineText: seed
       ? SEED_USER_FIRST_ENGINES.has(input.engine)
-        ? `用户消息：${text}\n\n${seed}`
-        : `${seed}\n\n用户消息：${text}`
+        ? `${userLabel}${text}\n\n${seed}`
+        : `${seed}\n\n${userLabel}${text}`
       : text,
     route: null,
     expanded: false,

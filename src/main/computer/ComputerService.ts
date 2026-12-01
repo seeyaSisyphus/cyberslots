@@ -56,7 +56,7 @@ import type {
 } from '@shared/types';
 
 import type { SettingsStore } from '../config/settings';
-import { L } from '../i18n';
+import { L, truncateMain } from '../i18n';
 import { log } from '../log/logger';
 import { sleep } from '../util/async';
 import { findFreePort } from '../util/net';
@@ -65,6 +65,7 @@ import { ALLOW_SESSION_ALL_OPTION_ID, ApprovalBroker, ApprovalEnvelopeRouter } f
 import { MCP_CALL_BODY_MAX, McpLoopback } from '../infra/mcpLoopback';
 import { COMPUTER_MCP as MCP_SERVER } from '../infra/mcpServerScript';
 import { ComputerHost } from './ComputerHost';
+import { assertSupportedComputerPlatform } from './platform';
 import { diffPercent, hasVisualChange, isBlankSample, sampleBitmap } from './screenDiff';
 import {
   BUDGET,
@@ -78,7 +79,6 @@ import {
   summarizeArgs,
   toolDef,
   toolsForMode,
-  truncate,
   writeAllGrantKey,
   type ComputerToolDef,
 } from './policy';
@@ -226,7 +226,7 @@ export class ComputerService {
     manifestJson: () => this.manifestJson(),
     onCall: (sessionId, name, args) => this.execute(sessionId, name, args),
     serverName: MCP_SERVER.name,
-    serverScript: MCP_SERVER.script,
+    serverScript: () => MCP_SERVER.script,
     // computer 工具参数远小于 64KB：沿用 64KB 的 /call 上限。
     maxBodyBytes: MCP_CALL_BODY_MAX,
   });
@@ -292,7 +292,7 @@ export class ComputerService {
   private onHostGone(): void {
     if (this.status === 'off') return;
     log.warn('computer', 'desktop sidecar exited; will auto-relaunch on next call', {});
-    this.releaseOwner('侧车退出');
+    this.releaseOwner(L('侧车退出', 'Sidecar exited'));
     this.acting.clear();
     this.lastVerifySample = undefined;
     this.lastWinShot = undefined;
@@ -304,7 +304,7 @@ export class ComputerService {
     }
     this.shotDedup.clear();
     if (this.status === 'running') this.status = 'error';
-    this.error = '桌面侧车已退出，下一次调用将自动重启';
+    this.error = L('桌面侧车已退出，下一次调用将自动重启', 'Desktop sidecar exited; it will automatically restart on the next call');
     this.pushState();
   }
 
@@ -354,7 +354,7 @@ export class ComputerService {
   private effectiveOwner(): { sessionId: string; lastActionAt: number } | undefined {
     if (!this.ownerSessionId) return undefined;
     if (Date.now() - this.ownerLastActionAt >= OWNER_IDLE_TTL_MS) {
-      this.releaseOwner('空闲超时自动释放');
+      this.releaseOwner(L('空闲超时自动释放', 'Released automatically after idle timeout'));
       return undefined;
     }
     return { sessionId: this.ownerSessionId, lastActionAt: this.ownerLastActionAt };
@@ -384,13 +384,31 @@ export class ComputerService {
     if (target.id !== undefined) return { params: { id: target.id, bg: true } };
     const handle = target.handle;
     if (handle === undefined)
-      return { params: {}, error: '后台模式：坐标动作需要元素 id 或窗口 handle（先 tree 或 screenshot(handle) 取图）' };
+      return {
+        params: {},
+        error: L(
+          '后台模式：坐标动作需要元素 id 或窗口 handle（先 tree 或 screenshot(handle) 取图）',
+          'Background mode: coordinate actions require an element id or window handle (call tree or screenshot(handle) first)',
+        ),
+      };
     if (this.lastWinShot?.handle !== handle)
-      return { params: {}, error: '后台模式：使用 handle 坐标前需先对该窗口 screenshot(handle) 取图' };
+      return {
+        params: {},
+        error: L(
+          '后台模式：使用 handle 坐标前需先对该窗口 screenshot(handle) 取图',
+          'Background mode: take a screenshot(handle) of this window before using handle coordinates',
+        ),
+      };
     if (typeof args.x !== 'number' || typeof args.y !== 'number')
-      return { params: {}, error: 'handle 动作需要 x/y（取自该窗口截图）' };
+      return {
+        params: {},
+        error: L(
+          'handle 动作需要 x/y（取自该窗口截图）',
+          'Action with handle requires x/y (from that window screenshot)',
+        ),
+      };
     const s = this.lastWinShot;
-    const oob = checkImagePoint(args, { w: s.imgW, h: s.imgH }, '窗口截图');
+    const oob = checkImagePoint(args, { w: s.imgW, h: s.imgH }, L('窗口截图', 'window screenshot'));
     if (oob) return { params: {}, error: oob };
     return {
       params: {
@@ -451,7 +469,7 @@ export class ComputerService {
     if (!sessionId) return;
     this.turnEnded(sessionId);
     this.broker.rejectSession(sessionId);
-    if (this.ownerSessionId === sessionId) this.releaseOwner('会话关闭');
+    if (this.ownerSessionId === sessionId) this.releaseOwner(L('会话关闭', 'Session closed'));
     this.grants.deleteSession(sessionId);
     for (const k of this.shotDedup.keys()) {
       if (k.startsWith(`${sessionId}|`)) this.shotDedup.delete(k);
@@ -472,7 +490,7 @@ export class ComputerService {
    * 其它会话也不必等空闲 TTL。不触碰「本会话允许」记忆；幂等。
    */
   releaseOwnerForSession(sessionId: string): void {
-    if (sessionId && this.ownerSessionId === sessionId) this.releaseOwner('回合结束');
+    if (sessionId && this.ownerSessionId === sessionId) this.releaseOwner(L('回合结束', 'Turn ended'));
   }
 
   private pushState(): void {
@@ -697,11 +715,9 @@ export class ComputerService {
    * 文字经侧车剪贴板粘贴路径（中文 IME 安全），内容不落日志只记长度。
    */
   async remoteInput(sessionId: string, action: RemoteInputAction): Promise<void> {
-    if (process.platform !== 'win32' && process.platform !== 'linux' && process.platform !== 'darwin') {
-      throw new Error(`computer use 目前支持 Windows、macOS 与 Linux（X11 会话），当前平台 ${process.platform} 不支持。`);
-    }
+    assertSupportedComputerPlatform();
     this.assertDarwinAccessibility();
-    if (!this.settings.get().computerUse) throw new Error('computer use 未开启');
+    if (!this.settings.get().computerUse) throw new Error(L('computer use 未开启', 'computer use is disabled'));
     if (this.isLocked()) throw new Error('locked');
     await this.ensure();
     const ownership = decideOwner(this.effectiveOwner(), sessionId, Date.now());
@@ -712,7 +728,7 @@ export class ComputerService {
 
     const runTask = this.remoteInputQueue.then(async () => {
       if (this.lifecycleGen !== enqueuedGen || !this.settings.get().computerUse || this.status !== 'running' || !this.host.running) {
-        throw new Error('桌面控制已停止或重新启动，请重试');
+        throw new Error(L('桌面控制已停止或重新启动，请重试', 'Desktop control has stopped or restarted; please retry'));
       }
       if (this.isLocked()) throw new Error('locked');
       const recheck = decideOwner(this.effectiveOwner(), sessionId, Date.now());
@@ -767,11 +783,14 @@ export class ComputerService {
 
   /** 懒启动：侧车编译/拉起 + loopback HTTP 出口 + MCP 脚本物化（幂等）。 */
   async ensure(): Promise<ComputerPanelState> {
-    if (process.platform !== 'win32' && process.platform !== 'linux' && process.platform !== 'darwin') {
-      throw new Error(`computer use 目前支持 Windows、macOS 与 Linux（X11 会话），当前平台 ${process.platform} 不支持。`);
-    }
+    assertSupportedComputerPlatform();
     if (!this.settings.get().computerUse) {
-      throw new Error('computer use 未开启（settings.computerUse=false）。请在设置中打开后重试。');
+      throw new Error(
+        L(
+          'computer use 未开启（settings.computerUse=false）。请在设置中打开后重试。',
+          'computer use is disabled (settings.computerUse=false). Enable it in Settings and try again.',
+        ),
+      );
     }
     if (this.status === 'running' && this.host.running) return this.getState();
     if (this.ensureInFlight) return this.ensureInFlight;
@@ -823,7 +842,7 @@ export class ComputerService {
     this.status = 'off';
     this.broker.rejectAll();
     this.grants.clear();
-    this.releaseOwner('服务停止');
+    this.releaseOwner(L('服务停止', 'Service stopped'));
     if (this.streamTimer) {
       clearInterval(this.streamTimer);
       this.streamTimer = undefined;
@@ -892,8 +911,8 @@ export class ComputerService {
    */
   async execute(sessionId: string, name: string, args: Record<string, unknown>): Promise<ToolResult> {
     const def = toolDef(name);
-    if (!def) return textResult(`未知工具：${name}`, true);
-    if (!this.settings.get().computerUse) return textResult('computer use 未开启', true);
+    if (!def) return textResult(L(`未知工具：${name}`, `Unknown tool: ${name}`), true);
+    if (!this.settings.get().computerUse) return textResult(L('computer use 未开启', 'computer use is disabled'), true);
 
     const startedAt = Date.now();
     const summary = summarizeArgs(name, args);
@@ -906,7 +925,7 @@ export class ComputerService {
       if (this.status === 'running' && !this.host.running) this.onHostGone();
       if (this.status !== 'running') await this.ensure();
       if (this.status !== 'running') {
-        error = `受管桌面未就绪：${this.error ?? this.status}`;
+        error = L(`受管桌面未就绪：${this.error ?? this.status}`, `Managed desktop is not ready: ${this.error ?? this.status}`);
         return textResult(error, true);
       }
 
@@ -950,12 +969,12 @@ export class ComputerService {
         } else {
           const approved = await this.requestApproval(sessionId, def, args, summary, gate.reason, memKey, allKey);
           if (!approved) {
-            error = '用户拒绝或审批超时';
-            return textResult(`动作被拒绝：${summary}`, true);
+            error = L('用户拒绝或审批超时', 'User denied or approval timed out');
+            return textResult(L(`动作被拒绝：${summary}`, `Action denied: ${summary}`), true);
           }
           // 审批最长等 120s，期间用户可能锁屏 —— 执行前再查一次。
           if (this.isLocked()) {
-            error = '审批通过后会话已进入锁屏状态，写动作未执行';
+            error = L('审批通过后会话已进入锁屏状态，写动作未执行', 'Session was locked after approval; write action was skipped');
             return textResult(error, true);
           }
           // 审批等待期间占用可能被其它会话取走 —— 与锁屏复查同位再查一次。
@@ -972,7 +991,7 @@ export class ComputerService {
       if (def.tier === 'write') this.invalidateTreeCache();
       const result = await this.run(def, args, sessionId);
       ok = !result.isError;
-      if (!ok) error = result.content[0]?.type === 'text' ? result.content[0].text : '执行失败';
+      if (!ok) error = result.content[0]?.type === 'text' ? result.content[0].text : L('执行失败', 'Execution failed');
       // 写后自动验证：成功的写动作与上一帧比对屏幕像素变化（首帧/无法比对时不追加）。
       if (ok && def.tier === 'write') {
         const verify = await this.verifyScreenChange();
@@ -981,7 +1000,7 @@ export class ComputerService {
       return result;
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
-      return textResult(`执行失败：${error}`, true);
+      return textResult(L(`执行失败：${error}`, `Execution failed: ${error}`), true);
     } finally {
       if (actingGeneration !== undefined) this.endActing(sessionId, actingGeneration);
       this.recordAction(def, summary, Date.now() - startedAt, ok, error, sessionId);
@@ -998,7 +1017,10 @@ export class ComputerService {
         if (handle !== undefined) {
           if (process.platform === 'darwin' && !this.hasDarwinScreenRecordingPermission()) {
             return textResult(
-              'macOS 缺少屏幕录制权限：请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 CyberSlots，并重新启动应用后重试。',
+              L(
+                'macOS 缺少屏幕录制权限：请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 CyberSlots，并重新启动应用后重试。',
+                'macOS Screen Recording permission is missing: enable CyberSlots in "System Settings -> Privacy & Security -> Screen Recording", restart the app, and try again.',
+              ),
               true,
             );
           }
@@ -1006,11 +1028,17 @@ export class ComputerService {
             | { image?: string; handle?: number; w?: number; h?: number; imgW?: number; imgH?: number; blank?: boolean }
             | undefined;
           if (!win?.image || !win.w || !win.h || !win.imgW || !win.imgH) {
-            return textResult('窗口截图失败（handle 无效 / 窗口已最小化 / 目标不支持）', true);
+            return textResult(
+              L(
+                '窗口截图失败（handle 无效 / 窗口已最小化 / 目标不支持）',
+                'Window screenshot failed (invalid handle, window minimized, or unsupported target)',
+              ),
+              true,
+            );
           }
           if (win.image.length > BUDGET.screenshotDataUrlMaxChars) {
             log.warn('computer', 'window screenshot exceeds budget, dropped', { handle, chars: win.image.length });
-            return textResult('窗口截图超出预算上限，已丢弃', true);
+            return textResult(L('窗口截图超出预算上限，已丢弃', 'Window screenshot exceeded the size budget and was discarded'), true);
           }
           this.screenshot = `data:image/jpeg;base64,${win.image}`;
           this.screenshotAt = Date.now();
@@ -1023,20 +1051,33 @@ export class ComputerService {
             const dup = this.dedupShot(sessionId, `win:${handle}:${win.imgW}x${win.imgH}`, win.image);
             if (dup !== undefined) {
               return textResult(
-                `[screenshot] 窗口截图（handle=${handle}）与上一帧逐字节相同，图片省略（连续第 ${dup} 次省图，` +
-                  `连省 ${SHOT_DEDUP_MAX_STREAK} 次后强制回图）；JPEG 有损压缩，画面细微变化可能不被体现。`,
+                L(
+                  `[screenshot] 窗口截图（handle=${handle}）与上一帧逐字节相同，图片省略（连续第 ${dup} 次省图，` +
+                    `连省 ${SHOT_DEDUP_MAX_STREAK} 次后强制回图）；JPEG 有损压缩，画面细微变化可能不被体现。`,
+                  `[screenshot] Window screenshot (handle=${handle}) is byte-identical to the previous frame; image omitted (${dup} consecutive omission(s), ` +
+                    `image will be re-sent after ${SHOT_DEDUP_MAX_STREAK}); minor visual changes may not reflect under lossy JPEG compression.`,
+                ),
               );
             }
           }
           // blank = 侧车判定近纯色空图（GPU 直出/被遮挡时 PrintWindow「成功」返回灰图，
           // 实测 Firefox 被遮挡即如此）——必须明示模型不要据废图操作。
           const blankWarn = win.blank
-            ? '⚠ 本图近乎纯色：目标窗口内容未真实绘制（被遮挡/GPU 直出时抓不到），不要据本图判断页面内容或坐标；可 activate 恢复后用主屏截图（不带 handle）。'
-            : '（遮挡不影响，最小化不可）。';
-          const note =
+            ? L(
+                '⚠ 本图近乎纯色：目标窗口内容未真实绘制（被遮挡/GPU 直出时抓不到），不要据本图判断页面内容或坐标；可 activate 恢复后用主屏截图（不带 handle）。',
+                ' WARNING: This image is nearly a solid color because the target window did not render into PrintWindow (occluded/GPU surface); do not rely on it for content or coordinates. Consider activate followed by a primary-display screenshot() without handle.',
+              )
+            : L('（遮挡不影响，最小化不可）。', ' (occlusion does not affect capture, minimized windows cannot be captured).');
+          const note = L(
             `[screenshot] 已捕获窗口 handle=${handle}${blankWarn}` +
-            `本图 ${win.imgW}x${win.imgH}（窗口 ${win.w}x${win.h}，坐标有效 0–${win.imgW - 1}，0–${win.imgH - 1}，越界报错）。` +
-            '后台坐标动作：传 handle=' + handle + ' + 本图像素坐标 x/y。';
+              `本图 ${win.imgW}x${win.imgH}（窗口 ${win.w}x${win.h}，坐标有效 0–${win.imgW - 1}，0–${win.imgH - 1}，越界报错）。` +
+              '后台坐标动作：传 handle=' +
+              handle +
+              ' + 本图像素坐标 x/y。',
+            `[screenshot] Captured window handle=${handle}${blankWarn} ` +
+              `Image ${win.imgW}x${win.imgH} (window ${win.w}x${win.h}; valid coordinates 0–${win.imgW - 1}, 0–${win.imgH - 1}; out-of-range throws an error). ` +
+              `For background coordinate actions: pass handle=${handle} with image pixel coordinates x/y.`,
+          );
           return {
             content: [
               { type: 'image', data: win.image, mimeType: 'image/jpeg' },
@@ -1046,20 +1087,34 @@ export class ComputerService {
         }
         // 锁屏下 desktopCapturer 抓的是 Winlogon 安全桌面 → 必返空帧报错；read 闸口
         // 放行后在此收口（handle 窗口截图走侧车 PrintWindow，不经 desktopCapturer 不受影响）。
-        if (this.isLocked()) return textResult('当前 Windows 会话处于锁屏状态，无法截取屏幕（锁屏画面不出主机，解锁后重试）', true);
+        if (this.isLocked())
+          return textResult(
+            L(
+              '当前 Windows 会话处于锁屏状态，无法截取屏幕（锁屏画面不出主机，解锁后重试）',
+              'Current Windows session is locked; cannot capture the screen (unlock and try again)',
+            ),
+            true,
+          );
         const data = await this.captureScreenJpeg({ sessionId });
-        if (!data) return textResult('截图超出预算上限，已丢弃', true);
+        if (!data) return textResult(L('截图超出预算上限，已丢弃', 'Screenshot exceeded the size budget and was discarded'), true);
         const dup = this.dedupShot(sessionId, 'screen', data);
         if (dup !== undefined) {
           return textResult(
-            `[screenshot] 主屏截图与上一帧逐字节相同，图片省略（连续第 ${dup} 次省图，` +
-              `连省 ${SHOT_DEDUP_MAX_STREAK} 次后强制回图）；JPEG 有损压缩，画面细微变化可能不被体现。`,
+            L(
+              `[screenshot] 主屏截图与上一帧逐字节相同，图片省略（连续第 ${dup} 次省图，` +
+                `连省 ${SHOT_DEDUP_MAX_STREAK} 次后强制回图）；JPEG 有损压缩，画面细微变化可能不被体现。`,
+              `[screenshot] Primary screen screenshot is byte-identical to the previous frame; image omitted (${dup} consecutive omission(s), ` +
+                `image will be re-sent after ${SHOT_DEDUP_MAX_STREAK}); minor visual changes may not reflect under lossy JPEG compression.`,
+            ),
           );
         }
         const sc = this.lastShotScaleBySession.get(sessionId);
         const note = sc
-          ? `[screenshot] 主屏 ${sc.screenW}x${sc.screenH} → 已缩放为 ${sc.shotW}x${sc.shotH}（shot 坐标有效 0–${sc.shotW - 1}，0–${sc.shotH - 1}，越界报错）。后续 click/type/scroll 若使用本图像素坐标请传 space:"shot"（自动换算回真实桌面）；tree 元素坐标是桌面物理像素，直接传即可。`
-          : '[screenshot] 已捕获主屏截图';
+          ? L(
+              `[screenshot] 主屏 ${sc.screenW}x${sc.screenH} → 已缩放为 ${sc.shotW}x${sc.shotH}（shot 坐标有效 0–${sc.shotW - 1}，0–${sc.shotH - 1}，越界报错）。后续 click/type/scroll 若使用本图像素坐标请传 space:"shot"（自动换算回真实桌面）；tree 元素坐标是桌面物理像素，直接传即可。`,
+              `[screenshot] Primary display ${sc.screenW}x${sc.screenH} -> scaled to ${sc.shotW}x${sc.shotH} (shot coords valid 0–${sc.shotW - 1}, 0–${sc.shotH - 1}; out-of-range throws an error). Pass space:"shot" in subsequent click/type/scroll calls to use this image's coordinates (auto-scaled to physical screen); tree element coordinates are already physical pixels.`,
+            )
+          : L('[screenshot] 已捕获主屏截图', '[screenshot] Primary screen screenshot captured');
         return {
           content: [
             { type: 'image', data, mimeType: 'image/jpeg' },
@@ -1079,7 +1134,7 @@ export class ComputerService {
           return textResult(this.lastTreeText);
         }
         const tree = (await this.host.call('get_tree', includeShell ? { includeShell: true } : {})) as string;
-        this.lastTreeText = truncate(tree ?? '', BUDGET.treeMaxChars);
+        this.lastTreeText = truncateMain(tree ?? '', BUDGET.treeMaxChars);
         this.lastTreeIncludeShell = includeShell;
         this.lastTreeAt = now;
         return textResult(this.lastTreeText);
@@ -1102,28 +1157,29 @@ export class ComputerService {
             `${w.handle ?? '?'}|${w.pid ?? '?'}|${w.title ?? ''}|${w.x ?? '?'},${w.y ?? '?'},${w.w ?? '?'},${w.h ?? '?'}|${w.minimized === true ? 'minimized' : ''}`,
         );
         const header = 'handle|pid|title|x,y,w,h|minimized';
-        return textResult(truncate([header, ...lines].join('\n'), BUDGET.treeMaxChars));
+        return textResult(truncateMain([header, ...lines].join('\n'), BUDGET.treeMaxChars));
       }
       case 'activate': {
         const params: Record<string, unknown> = {};
         if (typeof args.handle === 'number') params.handle = args.handle;
         else if (typeof args.pid === 'number') params.pid = args.pid;
         else if (typeof args.title === 'string' && args.title.trim()) params.title = args.title.trim();
-        else return textResult('activate 需要 handle/pid/title 之一', true);
+        else return textResult(L('activate 需要 handle/pid/title 之一', 'activate requires one of handle, pid, or title'), true);
         if (this.isBg()) params.bg = true;
         const result = (await this.host.call('activate', params)) as
           | { ok?: boolean; mode?: string; window?: { title?: string } }
           | undefined;
-        if (!result?.ok) return textResult('activate 失败：未找到目标窗口或无法置前', true);
+        if (!result?.ok) return textResult(L('activate 失败：未找到目标窗口或无法置前', 'activate failed: target window not found or could not focus'), true);
+        const untitled = L('(无标题)', '(untitled)');
         if (this.isBg()) {
-          const title = result.window?.title || '(无标题)';
+          const title = result.window?.title || untitled;
           const msg =
             result.mode === 'restored'
-              ? `已恢复窗口（后台模式：不抢占焦点）：${title}`
-              : `窗口未最小化，后台模式不改变焦点与层级：${title}`;
-          return textResult(truncate(msg, BUDGET.confirmMaxChars));
+              ? L(`已恢复窗口（后台模式：不抢占焦点）：${title}`, `Restored window (background mode, without stealing focus): ${title}`)
+              : L(`窗口未最小化，后台模式不改变焦点与层级：${title}`, `Window is not minimized; background mode keeps focus and z-order unchanged: ${title}`);
+          return textResult(truncateMain(msg, BUDGET.confirmMaxChars));
         }
-        return textResult(truncate(`已激活窗口：${result.window?.title || '(无标题)'}`, BUDGET.confirmMaxChars));
+        return textResult(truncateMain(L(`已激活窗口：${result.window?.title || untitled}`, `Activated window: ${result.window?.title || untitled}`), BUDGET.confirmMaxChars));
       }
       case 'click':
       case 'double_click':
@@ -1132,8 +1188,7 @@ export class ComputerService {
         if (this.isBg()) {
           const routed = this.routeBgTarget(args, target);
           if (routed.error) return textResult(routed.error, true);
-          const receipt = await this.host.call(def.name, routed.params);
-          return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+          return receiptResult(await this.host.call(def.name, routed.params));
         }
         if (!target.id) {
           const oob = this.shotSpaceError(args, sessionId);
@@ -1142,17 +1197,15 @@ export class ComputerService {
           target.x = p.x;
           target.y = p.y;
         }
-        const receipt = await this.host.call(def.name, target);
-        return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+        return receiptResult(await this.host.call(def.name, target));
       }
       case 'type': {
-        if (typeof args.text !== 'string') return textResult('type 需要 text 参数', true);
+        if (typeof args.text !== 'string') return textResult(L('type 需要 text 参数', 'type requires text parameter'), true);
         const target = clickParams(args);
         if (this.isBg()) {
           const routed = this.routeBgTarget(args, target);
           if (routed.error) return textResult(routed.error, true);
-          const receipt = await this.host.call('type', { ...routed.params, text: args.text });
-          return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+          return receiptResult(await this.host.call('type', { ...routed.params, text: args.text }));
         }
         if (!target.id) {
           // 无目标 type（模型省略 id/x,y）= 「输入到当前焦点」（如 Ctrl+L 进地址栏
@@ -1160,8 +1213,7 @@ export class ComputerService {
           // 会点中屏幕左上角什么都输不进（实测事故）。前台模式 handle 本就不参与
           // 坐标换算（bg 概念），仅有 handle 没有 x/y 同样走 focused。
           if (typeof args.x !== 'number' && typeof args.y !== 'number') {
-            const receipt = await this.host.call('type', { focused: true, text: args.text });
-            return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+            return receiptResult(await this.host.call('type', { focused: true, text: args.text }));
           }
           const oob = this.shotSpaceError(args, sessionId);
           if (oob) return textResult(oob, true);
@@ -1169,49 +1221,44 @@ export class ComputerService {
           target.x = p.x;
           target.y = p.y;
         }
-        const receipt = await this.host.call('type', { ...target, text: args.text });
-        return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+        return receiptResult(await this.host.call('type', { ...target, text: args.text }));
       }
       case 'scroll': {
         if (this.isBg()) {
           const target = clickParams(args);
           const routed = this.routeBgTarget(args, target);
           if (routed.error) return textResult(routed.error, true);
-          const receipt = await this.host.call('scroll', { ...routed.params, delta: num(args.delta, 0) });
-          return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+          return receiptResult(await this.host.call('scroll', { ...routed.params, delta: num(args.delta, 0) }));
         }
         const oob = this.shotSpaceError(args, sessionId);
         if (oob) return textResult(oob, true);
         const p = this.pointerCoords(args, sessionId);
-        const receipt = await this.host.call('scroll', { x: p.x, y: p.y, delta: num(args.delta, 0) });
-        return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+        return receiptResult(await this.host.call('scroll', { x: p.x, y: p.y, delta: num(args.delta, 0) }));
       }
       case 'hotkey': {
         const keys = String(args.keys ?? '');
-        if (!keys) return textResult('hotkey 需要 keys 参数', true);
+        if (!keys) return textResult(L('hotkey 需要 keys 参数', 'hotkey requires keys parameter'), true);
         if (this.isBg()) {
           const handle = typeof args.handle === 'number' ? args.handle : undefined;
           const id = typeof args.id === 'number' ? args.id : undefined;
           if (handle === undefined && id === undefined)
-            return textResult('后台模式：hotkey 需要目标窗口（handle 或元素 id）', true);
+            return textResult(L('后台模式：hotkey 需要目标窗口（handle 或元素 id）', 'Background mode: hotkey requires a target window (handle or element id)'), true);
           const params: Record<string, unknown> = { keys, bg: true };
           if (handle !== undefined) params.handle = handle;
           if (id !== undefined) params.id = id;
-          const receipt = await this.host.call('hotkey', params);
-          return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+          return receiptResult(await this.host.call('hotkey', params));
         }
-        const receipt = await this.host.call('hotkey', { keys });
-        return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
+        return receiptResult(await this.host.call('hotkey', { keys }));
       }
       case 'wait': {
         const seconds = typeof args.seconds === 'number' && Number.isFinite(args.seconds) ? args.seconds : 1;
         await cdpSleep(Math.max(0, Math.min(Math.round(seconds * 1000), 15_000)));
-        return textResult(`已等待 ${seconds}s`);
+        return textResult(L(`已等待 ${seconds}s`, `Waited ${seconds}s`));
       }
       case 'wait_for_window': {
         const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim().toLowerCase() : '';
         const pid = typeof args.pid === 'number' ? args.pid : undefined;
-        if (!title && pid === undefined) return textResult('wait_for_window 需要 title 或 pid 参数', true);
+        if (!title && pid === undefined) return textResult(L('wait_for_window 需要 title 或 pid 参数', 'wait_for_window requires title or pid parameter'), true);
         const timeoutMs = clampTimeoutMs(args.timeoutMs);
         const deadline = Date.now() + timeoutMs;
         for (;;) {
@@ -1221,9 +1268,12 @@ export class ComputerService {
           const matched = (result?.windows ?? []).find(
             (w) => (pid !== undefined && w.pid === pid) || (title !== '' && (w.title ?? '').toLowerCase().includes(title)),
           );
-          if (matched) return textResult(`已等到窗口：${truncate(matched.title ?? '', BUDGET.confirmMaxChars)}`);
+          if (matched)
+            return textResult(
+              L(`已等到窗口：${truncateMain(matched.title ?? '', BUDGET.confirmMaxChars)}`, `Window appeared: ${truncateMain(matched.title ?? '', BUDGET.confirmMaxChars)}`),
+            );
           if (Date.now() >= deadline) {
-            return textResult(`等待窗口超时（${timeoutMs}ms）`, true);
+            return textResult(L(`等待窗口超时（${timeoutMs}ms）`, `Timed out waiting for window (${timeoutMs}ms)`), true);
           }
           await cdpSleep(250);
         }
@@ -1232,7 +1282,7 @@ export class ComputerService {
         return this.runLaunch(args, sessionId);
 
       default:
-        return textResult(`未实现的工具：${def.name}`, true);
+        return textResult(L(`未实现的工具：${def.name}`, `Unimplemented tool: ${def.name}`), true);
     }
   }
 
@@ -1246,7 +1296,7 @@ export class ComputerService {
   private async runLaunch(args: Record<string, unknown>, sessionId: string): Promise<ToolResult> {
     const path = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined;
     const name = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : undefined;
-    if (!path && !name) return textResult('launch 需要 path 或 name 参数（二选一）', true);
+    if (!path && !name) return textResult(L('launch 需要 path 或 name 参数（二选一）', 'launch requires path or name parameter'), true);
     const extraArgs = Array.isArray(args.args) ? args.args.filter((a): a is string => typeof a === 'string') : [];
     const cdp = args.cdp === true;
 
@@ -1273,8 +1323,13 @@ export class ComputerService {
       | undefined;
     const resolvedPath = typeof receipt === 'object' && receipt && typeof receipt.resolvedPath === 'string' ? receipt.resolvedPath : undefined;
     const pid = typeof receipt === 'object' && receipt && typeof receipt.pid === 'number' ? receipt.pid : 0;
-    let text = truncate(
-      resolvedPath ? `已启动：${resolvedPath}${pid ? `（pid ${pid}）` : ''}` : String(receipt ?? 'ok'),
+    let text = truncateMain(
+      resolvedPath
+        ? L(
+            `已启动：${resolvedPath}${pid ? `（pid ${pid}）` : ''}`,
+            `Launched: ${resolvedPath}${pid ? ` (pid ${pid})` : ''}`,
+          )
+        : String(receipt ?? 'ok'),
       BUDGET.confirmMaxChars,
     );
 
@@ -1308,16 +1363,26 @@ export class ComputerService {
           res = await attempt();
         }
         if (res.ok) {
-          text += '\nCDP 接管成功：已注入 browser 工具集（list_pages 可见）';
+          text += L(
+            '\nCDP 接管成功：已注入 browser 工具集（list_pages 可见）',
+            '\nCDP attached successfully: browser toolset injected (check list_pages)',
+          );
         } else if (pidGone) {
           log.warn('computer', 'CDP 接管失败：进程已退出（疑似单实例锁）', { port, pid, waitedMs });
-          text += `\nCDP 接管失败：进程已退出（pid ${pid}），疑似单实例锁——命令行被已在运行的同类程序接收后新进程退出。请关闭已在运行的实例后重试；浏览器目标也可在 args 里显式指定独立的 --user-data-dir。`;
+          text += L(
+            `\nCDP 接管失败：进程已退出（pid ${pid}），疑似单实例锁——命令行被已在运行的同类程序接收后新进程退出。请关闭已在运行的实例后重试；浏览器目标也可在 args 里显式指定独立的 --user-data-dir。`,
+            `\nCDP attach failed: process exited (pid ${pid}), likely due to single-instance lock (command line handed off to an already-running instance). Close the running instance and retry, or pass a separate --user-data-dir in args for browsers.`,
+          );
         } else {
-          log.warn('computer', 'CDP 接管轮询预算耗尽，降级处理', { port, pid, waitedMs, error: truncate(res.error, 120) });
-          text += `\nCDP 接管失败：等待 ${(waitedMs / 1000).toFixed(1)}s 后 CDP 未就绪（${truncate(res.error, 120)}；程序已启动，可用 UIA/坐标继续操作）`;
+          const shortErr = truncateMain(res.error, 120);
+          log.warn('computer', 'CDP 接管轮询预算耗尽，降级处理', { port, pid, waitedMs, error: shortErr });
+          text += L(
+            `\nCDP 接管失败：等待 ${(waitedMs / 1000).toFixed(1)}s 后 CDP 未就绪（${shortErr}；程序已启动，可用 UIA/坐标继续操作）`,
+            `\nCDP attach failed: CDP not ready after ${(waitedMs / 1000).toFixed(1)}s (${shortErr}; app is launched and can be controlled via UIA/coordinates)`,
+          );
         }
       } else {
-        text += '\n（cdp 接管未接线，程序已正常启动）';
+        text += L('\n（cdp 接管未接线，程序已正常启动）', '\n(CDP attach is not wired; app launched normally)');
       }
     }
     return textResult(text);
@@ -1424,8 +1489,10 @@ export class ComputerService {
 
     const engine = this.sessionInfo?.(sessionId)?.engine;
     preview.outbound = {
-      captures: '屏幕截图与动作结果（回执文本/截图）',
-      endpoint: engine ? `${engine} 引擎的模型端点` : '当前会话引擎的模型端点',
+      captures: L('屏幕截图与动作结果（回执文本/截图）', 'Screenshots and action results (receipt text / screenshots)'),
+      endpoint: engine
+        ? L(`${engine} 引擎的模型端点`, `${engine} engine model endpoint`)
+        : L('当前会话引擎的模型端点', 'Current session engine model endpoint'),
     };
     return preview;
   }
@@ -1435,7 +1502,10 @@ export class ComputerService {
   private async capturePrimaryThumbnail(maxDim: number = BUDGET.screenshotMaxDim): Promise<NativeImage> {
     if (process.platform === 'darwin' && !this.hasDarwinScreenRecordingPermission()) {
       throw new Error(
-        'macOS 缺少屏幕录制权限：请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 CyberSlots，并重新启动应用后重试。',
+        L(
+          'macOS 缺少屏幕录制权限：请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 CyberSlots，并重新启动应用后重试。',
+          'macOS Screen Recording permission is missing: enable CyberSlots in "System Settings -> Privacy & Security -> Screen Recording", restart the app, and try again.',
+        ),
       );
     }
     const primary = screen.getPrimaryDisplay();
@@ -1497,10 +1567,13 @@ export class ComputerService {
     }
     if (process.platform === 'darwin' && !this.hasDarwinScreenRecordingPermission()) {
       throw new Error(
-        'macOS 缺少屏幕录制权限：请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 CyberSlots，并重新启动应用后重试。',
+        L(
+          'macOS 缺少屏幕录制权限：请在「系统设置 → 隐私与安全性 → 屏幕录制」中允许 CyberSlots，并重新启动应用后重试。',
+          'macOS Screen Recording permission is missing: enable CyberSlots in "System Settings -> Privacy & Security -> Screen Recording", restart the app, and try again.',
+        ),
       );
     }
-    throw new Error('未获取到屏幕截图源');
+    throw new Error(L('未获取到屏幕截图源', 'Failed to obtain a screen capture source'));
   }
 
   private assertDarwinAccessibility(): void {
@@ -1512,7 +1585,10 @@ export class ComputerService {
         if (check(shouldPrompt) === false) {
           this.darwinAxPrompted = true;
           throw new Error(
-            'macOS 未授予辅助功能（Accessibility）权限：请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 CyberSlots 后重试。',
+            L(
+              'macOS 未授予辅助功能（Accessibility）权限：请在「系统设置 → 隐私与安全性 → 辅助功能」勾选 CyberSlots 后重试。',
+              'macOS Accessibility permission is not granted: enable CyberSlots in "System Settings -> Privacy & Security -> Accessibility" and retry.',
+            ),
           );
         }
       }
@@ -1524,19 +1600,25 @@ export class ComputerService {
   private darwinBgUnsupportedReason(def: ComputerToolDef, args: Record<string, unknown>): string | undefined {
     if (process.platform !== 'darwin' || !this.isBg()) return undefined;
     if (def.name === 'scroll') {
-      return '后台模式：macOS 不支持后台滚轮投递，请改用前台模式';
+      return L('后台模式：macOS 不支持后台滚轮投递，请改用前台模式', 'Background mode: macOS does not support background scroll dispatch; switch to foreground mode');
     }
     if (def.name === 'hotkey') {
-      return '后台模式：macOS 不支持后台键击投递，请改用前台模式';
+      return L('后台模式：macOS 不支持后台键击投递，请改用前台模式', 'Background mode: macOS does not support background keystroke dispatch; switch to foreground mode');
     }
     if (def.name === 'double_click' || def.name === 'right_click') {
-      return '后台模式：macOS 仅支持单击与文本插入的 tree 元素 id 动作，不支持双击或右键，请改用前台模式';
+      return L(
+        '后台模式：macOS 仅支持单击与文本插入的 tree 元素 id 动作，不支持双击或右键，请改用前台模式',
+        'Background mode: macOS only supports single click and text insertion by tree element id; double-click and right-click require foreground mode',
+      );
     }
     if (
       (def.name === 'click' || def.name === 'double_click' || def.name === 'right_click' || def.name === 'type') &&
       typeof args.id !== 'number'
     ) {
-      return '后台模式：macOS 不支持 handle 坐标投递（仅支持 tree 元素 id），请先调用 tree 获取元素 id 或改用前台模式';
+      return L(
+        '后台模式：macOS 不支持 handle 坐标投递（仅支持 tree 元素 id），请先调用 tree 获取元素 id 或改用前台模式',
+        'Background mode: macOS does not support handle coordinate dispatch (only tree element id); call tree for an element id or switch to foreground mode',
+      );
     }
     return undefined;
   }
@@ -1612,7 +1694,7 @@ export class ComputerService {
     if (args.space !== 'shot') return { x, y };
     const sc = this.activeShotScale(sessionId);
     if (!sc) {
-      throw new Error('使用 space:"shot" 坐标前请先调用 screenshot() 获取主屏截图');
+      throw new Error(L('使用 space:"shot" 坐标前请先调用 screenshot() 获取主屏截图', 'Call screenshot() first to capture the primary display before using space:"shot" coordinates'));
     }
     return { x: (x * sc.screenW) / sc.shotW, y: (y * sc.screenH) / sc.shotH };
   }
@@ -1622,9 +1704,12 @@ export class ComputerService {
     if (args.space !== 'shot') return undefined;
     const sc = this.activeShotScale(sessionId);
     if (!sc) {
-      return '使用 space:"shot" 坐标前请先调用 screenshot() 获取主屏截图（当前无有效截图坐标系）';
+      return L(
+        '使用 space:"shot" 坐标前请先调用 screenshot() 获取主屏截图（当前无有效截图坐标系）',
+        'Call screenshot() first before using space:"shot" coordinates (no active screenshot coordinate system)',
+      );
     }
-    return checkImagePoint(args, { w: sc.shotW, h: sc.shotH }, '截图');
+    return checkImagePoint(args, { w: sc.shotW, h: sc.shotH }, L('截图', 'screenshot'));
   }
 
   /** 写后验证取帧：主屏缩略图 → toBitmap 原始像素 → 固定网格亮度采样。 */
@@ -1677,8 +1762,10 @@ export class ComputerService {
           this.lastVerifySample = sample;
           if (!prev || prev.length !== sample.length) return '';
           const pct = diffPercent(prev, sample);
-          const line = `[verify] 窗口像素变化 ${pct.toFixed(1)}%`;
-          return pct < 2 ? `${line}（几乎无变化，动作可能未生效，建议 screenshot 确认）` : line;
+          const line = L(`[verify] 窗口像素变化 ${pct.toFixed(1)}%`, `[verify] Window pixel change ${pct.toFixed(1)}%`);
+          return pct < 2
+            ? L(`${line}（几乎无变化，动作可能未生效，建议 screenshot 确认）`, `${line} (nearly unchanged; action may not have taken effect, consider screenshot to confirm)`)
+            : line;
         }
       }
       const sample = await this.captureScreenSample();
@@ -1687,8 +1774,10 @@ export class ComputerService {
       this.lastVerifySample = sample;
       if (!prev || prev.length !== sample.length) return '';
       const pct = diffPercent(prev, sample);
-      const line = `[verify] 屏幕像素变化 ${pct.toFixed(1)}%`;
-      return pct < 2 ? `${line}（几乎无变化，动作可能未生效，建议 screenshot 确认）` : line;
+      const line = L(`[verify] 屏幕像素变化 ${pct.toFixed(1)}%`, `[verify] Screen pixel change ${pct.toFixed(1)}%`);
+      return pct < 2
+        ? L(`${line}（几乎无变化，动作可能未生效，建议 screenshot 确认）`, `${line} (nearly unchanged; action may not have taken effect, consider screenshot to confirm)`)
+        : line;
     } catch {
       return '';
     }
@@ -1718,7 +1807,7 @@ export class ComputerService {
       summary,
       durationMs,
       ok,
-      ...(error ? { error: truncate(error, 200) } : {}),
+      ...(error ? { error: truncateMain(error, 200) } : {}),
     });
     this.pushState();
   }
@@ -1728,6 +1817,10 @@ export class ComputerService {
 
 function textResult(text: string, isError = false): ToolResult {
   return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) };
+}
+
+function receiptResult(receipt: unknown): ToolResult {
+  return textResult(truncateMain(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
 }
 
 /** 往工具结果文本末尾追加一行（首个 text 内容项；无则新建）。 */

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineId } from './types';
-import { BUILTIN_ROLE_INHERIT_PATTERN, BUILTIN_SUBAGENT_ROLES, builtinAgentEnvOverrides, builtinAgentSwitchEngines, builtinAgentSwitchKey, engineBuiltinAgent, engineBuiltinAgents, engineHasBuiltinAgentSwitches, mergedSubagentRoles, subagentRoleBadge } from './subagentPresets';
+import { BUILTIN_ROLE_INHERIT_PATTERN, BUILTIN_SUBAGENT_ROLES, builtinAgentEnvOverrides, builtinAgentSwitchEngines, builtinAgentSwitchKey, claudeSubagentPresets, engineBuiltinAgent, engineBuiltinAgents, engineHasBuiltinAgentSwitches, localizedBuiltinRoleDescription, localizedEngineBuiltinAgentDescription, mergedSubagentRoles, subagentRoleBadge } from './subagentPresets';
 
 describe('subagentRoleBadge — 任务卡类别徽标', () => {
   it('命中内置角色表取 emoji 与显示名（大小写不敏感）', () => {
@@ -127,5 +127,21 @@ describe('内置代理开关 → 涉及引擎（两条写入路径共用判定�
     // 未登记开关的引擎 / 伪造键 / 非法项都不算（否则会白刷一遍无关引擎）。
     expect(builtinAgentSwitchEngines(['codex:explorer', 'nope', 42 as unknown as string])).toEqual([]);
     expect(builtinAgentSwitchEngines(undefined, undefined)).toEqual([]);
+  });
+});
+
+
+describe('subagentPresets (English localization)', () => {
+  it('returns English presets and built-in role descriptions when lang is en', () => {
+    const enPresets = claudeSubagentPresets('en');
+    expect(enPresets.length).toBeGreaterThan(0);
+    for (const preset of enPresets) {
+      expect(preset.displayName + preset.description + preset.prompt).not.toMatch(/[\u4e00-\u9fff]/);
+    }
+    expect(localizedBuiltinRoleDescription('codex', 'default', 'fallback', 'en')).toBe('Codex built-in default subagent.');
+    expect(localizedBuiltinRoleDescription('codex', 'custom', 'fallback', 'en')).toBe('fallback');
+    expect(localizedEngineBuiltinAgentDescription('claude', 'Explore', 'fallback', 'en')).toBe(
+      'CLI compiled built-in read-only search agent (broad codebase lookup, no code review).',
+    );
   });
 });

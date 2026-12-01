@@ -8,6 +8,8 @@
  * by SessionManager to retry the *turn boundary* with `继续`.
  */
 
+import { mainLang } from '../i18n';
+
 export interface RetryDecision {
   retryable: boolean;
   reason: 'provider-transient' | 'network-transient' | 'engine-transient' | 'not-retryable';
@@ -153,7 +155,11 @@ export function retryDelayMs(
   return Math.max(1_000, Math.round(jittered));
 }
 
-/** The retry prompt is intentionally fixed to `继续`: engine-side session
+/** The retry prompt is intentionally fixed to `继续` / `Continue`: engine-side session
  *  history is durable, so this resumes from the failed step without re-running
  *  completed tool work. */
 export const TURN_RETRY_TEXT = '继续';
+
+export function turnRetryText(lang: 'zh' | 'en' = mainLang()): string {
+  return lang === 'en' ? 'Continue' : TURN_RETRY_TEXT;
+}

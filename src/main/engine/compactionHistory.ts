@@ -25,6 +25,7 @@ import { isCompactionFailureText, isCompactionNotice } from '@shared/compaction'
 import { isContextOverflow } from '@shared/contextWindowNotice';
 import { engineManifest, engineSupportsOverflowCompact } from '@shared/engines';
 import type { EngineId, EngineSwitchPlan, SessionMeta, UnifiedMessage } from '@shared/types';
+import { L } from '../i18n';
 import { log } from '../log/logger';
 import {
   SUMMARY_CLOSE_TAG,
@@ -150,11 +151,13 @@ function pullChainedSummaries(messages: ReadonlyArray<UnifiedMessage>): {
     }
     const cleaned = rest.trim();
     if (cleaned === m.text.trim()) return m;
-    return { ...m, text: cleaned || '（此前压缩摘要正文见下）' };
+    return { ...m, text: cleaned || L('（此前压缩摘要正文见下）', '(Prior compaction summary follows below)') };
   });
   return {
     messages: out,
-    section: bodies.length ? `此前压缩摘要（随交接继承，原文保留）：\n${bodies.join('\n\n')}` : '',
+    section: bodies.length
+      ? `${L('此前压缩摘要（随交接继承，原文保留）：', 'Prior compaction summaries (inherited verbatim across handover):')}\n${bodies.join('\n\n')}`
+      : '',
   };
 }
 
@@ -314,9 +317,12 @@ export function resolveCompactedHistorySync(
   // 一轮的 PDF 会随该轮被省略而再次丢失（缺陷 2026-10-30 的核心形态）。
   const documentAppendix = options?.preCompactionDocuments;
   const editedFiles = collectEditedFiles(preHistory);
-  const intro = '以下是本会话此前多轮对话的上下文压缩摘要（压缩前的原始工具输出与逐轮细节已由原会话压缩归并，请结合此摘要及后续增量对话继续工作）：';
+  const intro = L(
+    '以下是本会话此前多轮对话的上下文压缩摘要（压缩前的原始工具输出与逐轮细节已由原会话压缩归并，请结合此摘要及后续增量对话继续工作）：',
+    'Below is the compacted context summary from earlier turns of this session (raw tool outputs and earlier turn details were compacted by the prior session; continue working using this summary together with subsequent turns):',
+  );
   const editedSection = editedFiles.length
-    ? `此前已改动的文件（磁盘上即当前状态）：\n${editedFiles.slice(0, 40).join('\n')}`
+    ? `${L('此前已改动的文件（磁盘上即当前状态）：', 'Previously modified files (current state on disk):')}\n${editedFiles.slice(0, 40).join('\n')}`
     : '';
   // **整条摘要消息**（intro / 改动清单 / 标签 / 正文 / 文档附录 / 继承摘要）都要压在
   // 40k 地板内，否则 fork / 重播种子自己的 fitter 会把它整轮省略或硬截断。这里把
@@ -369,7 +375,10 @@ export function resolveCompactedHistorySync(
           kind: 'text',
           id: `compact-ack-${anchor.id}`,
           turnId: baseTurnId,
-          text: '已了解此前上下文压缩摘要，继续接续后续工作。',
+          text: L(
+            '已了解此前上下文压缩摘要，继续接续后续工作。',
+            'Understood the prior compaction summary; continuing with subsequent work.',
+          ),
           streaming: false,
           createdAt: baseTs + 1,
         },

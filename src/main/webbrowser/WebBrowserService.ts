@@ -1757,7 +1757,7 @@ export class WebBrowserService {
     });
     await ensureCaptureInit(tab, driver);
     const dbg = tab.dbg;
-    if (!driver.isReady() || !dbg) throw new Error('debugger 未就绪');
+    if (!driver.isReady() || !dbg) throw new Error(L('debugger 未就绪', 'Debugger is not ready'));
     return dbg;
   }
 

@@ -13,7 +13,9 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { setMainLang } from '../i18n';
 
 const screenMockState = vi.hoisted(() => ({
   enabled: false,
@@ -1592,5 +1594,60 @@ describe('darwin TCC 权限预检与降级', () => {
     await Promise.allSettled([p1, stopP]);
     await expect(p2).rejects.toThrow(/停止或重新启动/u);
     expect(calls).toEqual(['click']);
+  });
+
+  describe('ComputerService (English localization)', () => {
+    afterEach(() => {
+      setMainLang('zh');
+    });
+
+    it('mainLang=en 时 tree/receipt 截断、activate 回执与 stop 作废远程输入均返回英文', async () => {
+      setMainLang('en');
+      const { svc } = harness({ computerUseMode: 'foreground' });
+      let releaseFirst!: () => void;
+      const firstGate = new Promise<void>((r) => {
+        releaseFirst = r;
+      });
+      const hostCall = vi.fn(async (method: string) => {
+        if (method === 'get_tree') return 'x'.repeat(40_050);
+        if (method === 'activate') return { ok: true, window: { title: 'Notepad' } };
+        if (method === 'click') {
+          await firstGate;
+          return 'ok';
+        }
+        return 'r'.repeat(250);
+      });
+      realRun(svc, hostCall);
+
+      try {
+        const treeRes = await svc.execute('s-en', 'tree', {});
+        expect(treeRes.isError).toBeUndefined();
+        expect((treeRes.content[0] as { text: string }).text).toContain('…[truncated 50 chars]');
+
+        const actRes = await svc.execute('s-en', 'activate', { handle: 1 });
+        expect((actRes.content[0] as { text: string }).text).toBe('Activated window: Notepad');
+
+        const typeRes = await svc.execute('s-en', 'type', { id: 1, text: 'hello' });
+        expect((typeRes.content[0] as { text: string }).text).toContain('…[truncated 50 chars]');
+
+        await expect(svc.remoteInput('s-en-other', { kind: 'click', x: 1, y: 2 })).rejects.toThrow(
+          'Desktop control is currently held by session s-en',
+        );
+
+        const p1 = svc.remoteInput('s-en', { kind: 'click', x: 1, y: 2 });
+        const p2 = svc.remoteInput('s-en', { kind: 'rightClick', x: 3, y: 4 });
+        const p2Err = p2.catch((err: unknown) => err);
+        await vi.waitFor(() => expect(hostCall).toHaveBeenCalledWith('click', expect.anything()));
+        const stopP = svc.stop();
+        (svc as unknown as { status: string }).status = 'running';
+        releaseFirst();
+        await Promise.allSettled([p1, stopP]);
+        await expect(p2Err).resolves.toMatchObject({
+          message: 'Desktop control has stopped or restarted; please retry',
+        });
+      } finally {
+        await svc.stop();
+      }
+    });
   });
 });

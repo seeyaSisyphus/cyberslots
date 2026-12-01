@@ -15,6 +15,7 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { L } from "../i18n";
 
 /** MCP 工具调用结果（MCP content 数组形状，脚本侧原样透传）。 */
 export interface PageToolResult {
@@ -32,6 +33,31 @@ export function textResult(text: string, isError = false): PageToolResult {
   };
 }
 
+/** 会话已回收或回合已结束时的统一提示文案（唯一真源）。 */
+export function staleSessionText(): string {
+  return L(
+    "会话已回收或回合已结束，动作未执行",
+    "Session recycled or turn ended; action not executed",
+  );
+}
+
+/** 会话已回收或回合已结束时的统一工具错误回执。 */
+export function staleSessionResult(): PageToolResult {
+  return textResult(staleSessionText(), true);
+}
+
+/** 动作等待被中断时的统一 AbortError 工厂。 */
+export function actionAbortedError(): Error {
+  const err = new Error(
+    L(
+      "动作已被中断（回合结束/会话回收/连接断开）",
+      "Action was aborted (turn ended, session recycled, or connection closed)",
+    ),
+  );
+  err.name = "AbortError";
+  return err;
+}
+
 /** 原子写二进制/UTF-8 文件（写临时文件 + rename；目标若为符号链接或非常规文件直接拒写）。 */
 export function writeAtomicBinary(targetPath: string, data: Buffer): void {
   mkdirSync(dirname(targetPath), { recursive: true });
@@ -39,7 +65,7 @@ export function writeAtomicBinary(targetPath: string, data: Buffer): void {
     try {
       const lst = lstatSync(targetPath);
       if (lst.isSymbolicLink() || !lst.isFile()) {
-        throw new Error("目标路径不是普通文件");
+        throw new Error(L("目标路径不是普通文件", "Target path is not a regular file"));
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;

@@ -26,7 +26,8 @@ import { markAgentTabClosed } from "./builtinTargetPlan";
 import { agentNewTabWithCleanup, isBuiltinHost, type BrowserHostLike } from "./hostTypes";
 import { dismissPendingDialog } from "./inputTools";
 import type { PageRef } from "./pageRef";
-import { textResult, type PageToolResult } from "./toolResult";
+import { staleSessionResult as staleResult, textResult, type PageToolResult } from "./toolResult";
+import { L, mainLang } from "../i18n";
 
 /**
  * 可选执行守卫（BrowserService 注入会话代次 + 桶身份 + abort 判据；缺省 =
@@ -49,10 +50,6 @@ const NO_GUARD: PageExecutionGuard = {
   alive: () => true,
   discard: () => undefined,
 };
-
-function staleResult(): PageToolResult {
-  return textResult("会话已回收或回合已结束，动作未执行", true);
-}
 
 /** BrowserService 私有能力的结构注入面（只列页面工具真正用到的成员）。 */
 export interface PageToolHost {
@@ -125,7 +122,10 @@ function countActivePageScopedMocks(ref: PageRef): number {
 
 function pageScopedMockDropSuffix(dropped: number): string {
   return dropped > 0
-    ? `（提示：原标签页 ${dropped} 条 scope="page" Mock 规则在新页不生效；跨标签页拦截请传 scope:"session"）`
+    ? L(
+        `（提示：原标签页 ${dropped} 条 scope="page" Mock 规则在新页不生效；跨标签页拦截请传 scope:"session"）`,
+        ` (Note: ${dropped} scope="page" mock rule(s) from the previous tab do not apply here; pass scope:"session" for cross-tab mocking)`,
+      )
     : "";
 }
 
@@ -167,16 +167,25 @@ async function cleanupIsolatedPage(ref: PageRef, page: Page): Promise<void> {
 
 /** 页面不可用统一文案（不存在 / 他人页同一出口，不泄漏对方 sessionId，I7）。 */
 function pageUnavailableText(pageId: string): string {
-  return `pageId=${pageId} 不可用（不存在或不属于本会话），请重新 list_pages`;
+  return L(
+    `pageId=${pageId} 不可用（不存在或不属于本会话），请重新 list_pages`,
+    `pageId=${pageId} is unavailable (does not exist or does not belong to this session); call list_pages again`,
+  );
 }
 
 /** 本会话已失效页文案（stale 原因来自账本；跨会话 stale 在 resolvePage 已归入不可用）。 */
 function pageStaleText(pageId: string, reason: string): string {
-  return `pageId=${pageId} 已失效（${reason}），请重新 list_pages`;
+  return L(
+    `pageId=${pageId} 已失效（${reason}），请重新 list_pages`,
+    `pageId=${pageId} is stale (${reason}); call list_pages again`,
+  );
 }
 
 function pageBusyText(pageId: string): string {
-  return `pageId=${pageId} 的上一动作仍未终态，暂不可认领或切换`;
+  return L(
+    `pageId=${pageId} 的上一动作仍未终态，暂不可认领或切换`,
+    `Previous action on pageId=${pageId} is still in flight; cannot claim or switch yet`,
+  );
 }
 
 /** list_pages 前置分流：不调用 sessionPage/newPage，也不 mount/sync builtin 目标。 */
@@ -203,7 +212,7 @@ async function runBuiltinSinglePage(
   ref: PageRef | undefined,
 ): Promise<PageToolResult> {
   if (!isBuiltinHost(host.host))
-    return textResult("宿主非内置浏览器模式", true);
+    return textResult(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"), true);
   const bound =
     ref?.page &&
     !ref.page.isClosed() &&
@@ -304,7 +313,7 @@ async function runBuiltinListPages(
   sessionId: string,
 ): Promise<PageToolResult> {
   if (!isBuiltinHost(host.host))
-    return textResult("宿主非内置浏览器模式", true);
+    return textResult(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"), true);
   const current = host.pages.get(sessionId)?.page;
   const byTab = new Map<
     string,
@@ -356,8 +365,14 @@ async function runBuiltinListPages(
           ...(!isVisible
           ? {
               interactionNote: t.active
-                ? "当前活动标签页（内置浏览器面板未展开或窗口最小化）：visible=false；布局与截图自动走后台虚拟视口（fromSurface=true，surface=page），无需展开面板即可捕获真实页面图像。"
-                : "后台 agent 页：visible=false（非用户当前活动页）；布局与截图自动走后台虚拟视口（fromSurface=true，surface=page），document.visibilityState 需以 env 实测为准。",
+                ? L(
+                    "当前活动标签页（内置浏览器面板未展开或窗口最小化）：visible=false；布局与截图自动走后台虚拟视口（fromSurface=true，surface=page），无需展开面板即可捕获真实页面图像。",
+                    "Current active tab (built-in browser panel collapsed or window minimized): visible=false; layout and screenshots automatically use the background virtual viewport (fromSurface=true, surface=page) without needing to open the panel.",
+                  )
+                : L(
+                    "后台 agent 页：visible=false（非用户当前活动页）；布局与截图自动走后台虚拟视口（fromSurface=true，surface=page），document.visibilityState 需以 env 实测为准。",
+                    "Background agent tab: visible=false (not the user's active tab); layout and screenshots automatically use the background virtual viewport (fromSurface=true, surface=page). Check document.visibilityState via env evaluation if needed.",
+                  ),
             }
           : {}),
       };
@@ -378,7 +393,10 @@ export async function runSelectPage(
 ): Promise<PageToolResult> {
   if (isBuiltinHost(host.host) && !host.settings.get().browserUse.agentTabs)
     return textResult(
-      "内置浏览器单页模式不支持 select_page：工具固定操作本会话后台页",
+      L(
+        "内置浏览器单页模式不支持 select_page：工具固定操作本会话后台页",
+        "select_page is not supported in built-in single-tab mode: tools always target this session's background tab",
+      ),
       true,
     );
   const pageId = String(args.pageId ?? "");
@@ -403,8 +421,12 @@ export async function runSelectPage(
     if (!guard.alive(ref)) return staleResult();
     return textResult(
       truncate(
-        `已切换动作目标到内置浏览器标签页 pageId=${rec.id}（${title}）`,
+        L(
+          `已切换动作目标到内置浏览器标签页 pageId=${rec.id}（${title}）`,
+          `Switched target to built-in browser tab pageId=${rec.id} (${title})`,
+        ),
         BUDGET.confirmMaxChars,
+        mainLang(),
       ) + mockNote,
     );
   }
@@ -448,8 +470,12 @@ export async function runSelectPage(
   if (drift2) return textResult(drift2, true);
   return textResult(
     truncate(
-      `已切换到标签页 pageId=${rec.id}（${title}）`,
+      L(
+        `已切换到标签页 pageId=${rec.id}（${title}）`,
+        `Switched to tab pageId=${rec.id} (${title})`,
+      ),
       BUDGET.confirmMaxChars,
+      mainLang(),
     ) + mockNote,
   );
 }
@@ -474,13 +500,16 @@ export async function runNewPage(
   const waitUntil: NavWaitUntil = explicitWaitUntil ?? "domcontentloaded";
   const skipSettle = explicitWaitUntil === "commit" || explicitWaitUntil === "domcontentloaded";
   if (url && html)
-    return textResult("new_page 的 url 与 html 参数不能同时提供", true);
+    return textResult(L("new_page 的 url 与 html 参数不能同时提供", "new_page url and html cannot both be provided"), true);
   if (url && !isAllowedNavUrl(url))
-    return textResult("new_page 的 url 仅允许 http(s)、about:blank 或 data:text/html", true);
+    return textResult(L("new_page 的 url 仅允许 http(s)、about:blank 或 data:text/html", "new_page url only allows http(s), about:blank, or data:text/html"), true);
   if (isBuiltinHost(host.host)) {
     if (!host.settings.get().browserUse.agentTabs) {
       return textResult(
-        "内置浏览器单页模式不支持 new_page：agent 复用本会话后台页（可在设置开启多页签能力）",
+        L(
+          "内置浏览器单页模式不支持 new_page：agent 复用本会话后台页（可在设置开启多页签能力）",
+          "new_page is not supported in built-in single-tab mode: the agent reuses this session's background tab (enable multi-tab in settings)",
+        ),
         true,
       );
     }
@@ -500,7 +529,10 @@ export async function runNewPage(
   }
   if (ref.origin === "app") {
     return textResult(
-      "桌面应用接管会话不支持 new_page；请在目标应用中新建窗口后由 list_pages 查看",
+      L(
+        "桌面应用接管会话不支持 new_page；请在目标应用中新建窗口后由 list_pages 查看",
+        "new_page is not supported in desktop app takeover sessions; open a new window in the target app and inspect via list_pages",
+      ),
       true,
     );
   }
@@ -517,7 +549,10 @@ export async function runNewPage(
   let np: Page;
   if (isolatedSpec !== undefined) {
     if (!host.createIsolatedContext) {
-      return textResult("当前宿主不支持 isolatedContext（Browser.newContext 不可用）", true);
+      return textResult(
+        L("当前宿主不支持 isolatedContext（Browser.newContext 不可用）", "isolatedContext is not supported by the current host (Browser.newContext unavailable)"),
+        true,
+      );
     }
     isoInfo = await host.createIsolatedContext(sessionId, ref, isolatedSpec);
     if (!guard.alive(ref)) return staleResult();
@@ -606,8 +641,12 @@ export async function runNewPage(
   if (!guard.alive(ref)) return staleResult();
   return textResult(
     truncate(
-      `已新建标签页 pageId=${rec.id}（${np.url()}）`,
+      L(
+        `已新建标签页 pageId=${rec.id}（${np.url()}）`,
+        `Created tab pageId=${rec.id} (${np.url()})`,
+      ),
       BUDGET.confirmMaxChars,
+      mainLang(),
     ) + mockNote,
   );
 }
@@ -627,7 +666,7 @@ async function runBuiltinNewPage(
   guard: PageExecutionGuard,
 ): Promise<PageToolResult> {
   if (!isBuiltinHost(host.host))
-    return textResult("宿主非内置浏览器模式", true);
+    return textResult(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"), true);
   const droppedMocks = ref.page ? countActivePageScopedMocks(ref) : 0;
   const mockNote = pageScopedMockDropSuffix(droppedMocks);
   const root = host.sessionInfo?.(sessionId)?.root ?? "";
@@ -637,12 +676,15 @@ async function runBuiltinNewPage(
     sessionId,
     root,
     tabEnsureTimeoutMs,
-    "内置浏览器 agent tab 创建超时",
+    L("内置浏览器 agent tab 创建超时", "Built-in browser agent tab creation timed out"),
     isolatedSpec !== undefined ? { isolatedContext: isolatedSpec } : undefined,
   );
   if (!created)
     return textResult(
-      "内置浏览器 agent tab 创建失败（tab 上限或视图不可用）",
+      L(
+        "内置浏览器 agent tab 创建失败（tab 上限或视图不可用）",
+        "Failed to create built-in browser agent tab (tab limit reached or view unavailable)",
+      ),
       true,
     );
   const closeCreated = async (): Promise<void> => {
@@ -660,7 +702,13 @@ async function runBuiltinNewPage(
   }
   if (!page) {
     await closeCreated();
-    return textResult("内置浏览器 agent tab 已创建但 CDP 桥未暴露目标", true);
+    return textResult(
+      L(
+        "内置浏览器 agent tab 已创建但 CDP 桥未暴露目标",
+        "Built-in browser agent tab created, but CDP bridge did not expose the target",
+      ),
+      true,
+    );
   }
   host.setBuiltinActionPage(sessionId, ref, page);
   await host.syncSessionMocksToPage?.(ref, page);
@@ -749,12 +797,19 @@ async function runBuiltinNewPage(
   const pageId = host.ledger.idOf(page) ?? "";
   const fgNote =
     args.foreground === true && fgActivated && !fgVisible
-      ? "（已切换为活动标签页，但内置浏览器面板未展开，当前 visible=false，截图将走后台虚拟视口）"
+      ? L(
+          "（已切换为活动标签页，但内置浏览器面板未展开，当前 visible=false，截图将走后台虚拟视口）",
+          " (Switched to active tab, but built-in browser panel is collapsed so visible=false; screenshots will use the background virtual viewport)",
+        )
       : "";
   return textResult(
     truncate(
-      `已新建${args.foreground === true && fgActivated ? "前台" : "后台"} agent 标签页 pageId=${pageId}（${page.url()}）`,
+      L(
+        `已新建${args.foreground === true && fgActivated ? "前台" : "后台"} agent 标签页 pageId=${pageId}（${page.url()}）`,
+        `Created ${args.foreground === true && fgActivated ? "foreground" : "background"} agent tab pageId=${pageId} (${page.url()})`,
+      ),
       BUDGET.confirmMaxChars,
+      mainLang(),
     ) +
       fgNote +
       mockNote,
@@ -770,7 +825,10 @@ export async function runShowPage(
 ): Promise<PageToolResult> {
   if (isBuiltinHost(host.host) && !host.settings.get().browserUse.agentTabs)
     return textResult(
-      "内置浏览器单页模式不支持 show_page：工具固定操作本会话活动页",
+      L(
+        "内置浏览器单页模式不支持 show_page：工具固定操作本会话活动页",
+        "show_page is not supported in built-in single-tab mode: tools always target this session's active tab",
+      ),
       true,
     );
   const pageId = String(args.pageId ?? "");
@@ -799,7 +857,10 @@ export async function runShowPage(
       url: page.url(),
       ...(activated?.ok && !isVisible
         ? {
-            note: "已切换为当前活动页签，但内置浏览器面板当前未展开（visible=false）；take_screenshot 将自动走后台虚拟视口（fromSurface=true，surface=page）采集目标页面图像。",
+            note: L(
+              "已切换为当前活动页签，但内置浏览器面板当前未展开（visible=false）；take_screenshot 将自动走后台虚拟视口（fromSurface=true，surface=page）采集目标页面图像。",
+              "Switched to the active tab, but the built-in browser panel is collapsed (visible=false); take_screenshot will automatically use the background virtual viewport (fromSurface=true, surface=page).",
+            ),
           }
         : {}),
     };
@@ -838,7 +899,10 @@ export async function runClosePage(
 ): Promise<PageToolResult> {
   if (isBuiltinHost(host.host) && !host.settings.get().browserUse.agentTabs)
     return textResult(
-      "内置浏览器单页模式不支持 close_page：后台页由回合结束统一回收",
+      L(
+        "内置浏览器单页模式不支持 close_page：后台页由回合结束统一回收",
+        "close_page is not supported in built-in single-tab mode: the background tab is recycled at turn end",
+      ),
       true,
     );
   const pageId = String(args.pageId ?? "");
@@ -847,7 +911,7 @@ export async function runClosePage(
   const staleReason = host.ledger.staleReason(pageId);
   const knownRec = host.ledger.get(pageId);
   if (
-    staleReason === "回合结束，agent 标签页已回收" &&
+    (staleReason === "回合结束，agent 标签页已回收" || staleReason === "Turn ended; agent tab recycled") &&
     (knownRec?.owner === sessionId ||
       (!knownRec && host.ledger.ownerOfId(pageId) === sessionId))
   ) {
@@ -857,7 +921,10 @@ export async function runClosePage(
         closed: true,
         alreadyClosed: true,
         reason: staleReason,
-        message: `标签页 pageId=${pageId} 已在上一回合结束时自动回收，无需重复关闭`,
+        message: L(
+          `标签页 pageId=${pageId} 已在上一回合结束时自动回收，无需重复关闭`,
+          `Tab pageId=${pageId} was already recycled at the end of the previous turn; no need to close again`,
+        ),
       }),
     );
   }
@@ -868,11 +935,17 @@ export async function runClosePage(
   if (rec.origin === "builtin")
     return closeBuiltinPage(host, sessionId, ref, rec, page, guard);
   if (sessionBrowserPages(host, sessionId).length <= 1) {
-    return textResult("本会话最后一页不能关闭（可先 new_page 再关闭）", true);
+    return textResult(
+      L("本会话最后一页不能关闭（可先 new_page 再关闭）", "Cannot close the last page of this session (call new_page first)"),
+      true,
+    );
   }
   if (host.host.mode === "everyday" && !rec.ownsPage) {
     return textResult(
-      "日常模式只允许关闭本会话新建的标签页；用户原有标签页受保护",
+      L(
+        "日常模式只允许关闭本会话新建的标签页；用户原有标签页受保护",
+        "Everyday mode only allows closing tabs created by this session; existing user tabs are protected",
+      ),
       true,
     );
   }
@@ -882,7 +955,10 @@ export async function runClosePage(
   const drift = revalidateOwnedPage(host, sessionId, rec.id, page);
   if (drift) return textResult(drift, true);
   if (sessionBrowserPages(host, sessionId).length <= 1) {
-    return textResult("本会话最后一页不能关闭（可先 new_page 再关闭）", true);
+    return textResult(
+      L("本会话最后一页不能关闭（可先 new_page 再关闭）", "Cannot close the last page of this session (call new_page first)"),
+      true,
+    );
   }
   if (!guard.alive(ref)) return staleResult();
   try {
@@ -909,11 +985,14 @@ export async function runClosePage(
     }
   } catch (err) {
     return textResult(
-      `关闭标签页失败：${err instanceof Error ? err.message : String(err)}`,
+      L(
+        `关闭标签页失败：${err instanceof Error ? err.message : String(err)}`,
+        `Failed to close tab: ${err instanceof Error ? err.message : String(err)}`,
+      ),
       true,
     );
   }
-  host.ledger.markStale(rec.id, "页面已关闭");
+  host.ledger.markStale(rec.id, L("页面已关闭", "Page closed"));
   host.ledger.release(page);
   await cleanupIsolatedPage(ref, page);
   if (ref.page === page) {
@@ -931,8 +1010,9 @@ export async function runClosePage(
   }
   return textResult(
     truncate(
-      `已关闭标签页 pageId=${rec.id}（${title}）`,
+      L(`已关闭标签页 pageId=${rec.id}（${title}）`, `Closed tab pageId=${rec.id} (${title})`),
       BUDGET.confirmMaxChars,
+      mainLang(),
     ),
   );
 }
@@ -946,7 +1026,7 @@ async function closeBuiltinPage(
   guard: PageExecutionGuard,
 ): Promise<PageToolResult> {
   if (!isBuiltinHost(host.host) || !rec.builtin)
-    return textResult("宿主非内置浏览器模式", true);
+    return textResult(L("宿主非内置浏览器模式", "Host is not in built-in browser mode"), true);
   const target = host.host
     .agentListTabs(sessionId)
     .find(
@@ -954,22 +1034,28 @@ async function closeBuiltinPage(
         t.epoch === rec.builtin!.epoch && t.tabId === rec.builtin!.tabId,
     );
   if (!target) {
-    host.ledger.markStale(rec.id, "标签页已关闭或用户已切换");
-    return textResult(
-      pageStaleText(rec.id, "标签页已关闭或用户已切换"),
-      true,
-    );
+    const reason = L("标签页已关闭或用户已切换", "Tab closed or user switched");
+    host.ledger.markStale(rec.id, reason);
+    return textResult(pageStaleText(rec.id, reason), true);
   }
   if (target.owner !== "agent") {
     return textResult(
-      "close_page 仅允许关闭 agent 标签页；用户手动打开的标签页不能由 agent 关闭",
+      L(
+        "close_page 仅允许关闭 agent 标签页；用户手动打开的标签页不能由 agent 关闭",
+        "close_page can only close agent tabs; user-opened tabs cannot be closed by the agent",
+      ),
       true,
     );
   }
   if (!guard.alive(ref)) return staleResult();
   await dismissPendingDialog(ref, page);
   const ok = await host.host.agentCloseTab(sessionId, target.tabId);
-  if (!ok) return textResult(`关闭 agent 标签页失败：${target.tabId}`, true);
+  if (!ok) {
+    return textResult(
+      L(`关闭 agent 标签页失败：${target.tabId}`, `Failed to close agent tab: ${target.tabId}`),
+      true,
+    );
+  }
   ref.appPages.delete(page);
   ref.builtinPageMeta.delete(page);
   if (ref.page === page) {
@@ -989,12 +1075,16 @@ async function closeBuiltinPage(
     // 关 tab 可能联动剩余页（opener 关系等）：活动页仍在则做有上限静默。
     await host.settleDomQuiet(ref.page);
   }
-  host.ledger.markStale(rec.id, "标签页已关闭");
+  host.ledger.markStale(rec.id, L("标签页已关闭", "Tab closed"));
   host.ledger.release(page);
   return textResult(
     truncate(
-      `已关闭 agent 标签页 pageId=${rec.id}（${target.title || target.url}）`,
+      L(
+        `已关闭 agent 标签页 pageId=${rec.id}（${target.title || target.url}）`,
+        `Closed agent tab pageId=${rec.id} (${target.title || target.url})`,
+      ),
       BUDGET.confirmMaxChars,
+      mainLang(),
     ),
   );
 }
@@ -1023,7 +1113,7 @@ function revalidateOwnedPage(
     return pageUnavailableText(pageId);
   const stale = host.ledger.staleReason(pageId);
   if (stale) return pageStaleText(pageId, stale);
-  if (page.isClosed()) return pageStaleText(pageId, "页面已关闭");
+  if (page.isClosed()) return pageStaleText(pageId, L("页面已关闭", "Page closed"));
   return undefined;
 }
 
@@ -1041,7 +1131,12 @@ export async function resolvePage(
 ): Promise<{ rec: PageRecord; page: Page } | { error: string }> {
   // app 接管会话不支持切换/关闭（无论传入的 pageId 指向哪类页）。
   if (ref.origin === "app")
-    return { error: "桌面应用接管会话不支持切换/关闭页面" };
+    return {
+      error: L(
+        "桌面应用接管会话不支持切换/关闭页面",
+        "Desktop app takeover sessions do not support switching/closing pages",
+      ),
+    };
   let rec = host.ledger.get(pageId);
   // builtin 休眠 id：Page 已随跨进程导航销毁，但 tab 还在 → 先按 (epoch,tabId)
   // 重解析并复用 pageId；归属他人的休眠 id 绝不转让。
@@ -1059,7 +1154,12 @@ export async function resolvePage(
           )
       : undefined;
     if (!target)
-      return { error: pageStaleText(pageId, "标签页已关闭或用户已切换") };
+      return {
+        error: pageStaleText(
+          pageId,
+          L("标签页已关闭或用户已切换", "Tab closed or user switched"),
+        ),
+      };
     if (target.frozen && op === "select" && isBuiltinHost(host.host)) {
       host.host.agentActivateTab?.(sessionId, target.tabId);
       target =
@@ -1073,7 +1173,12 @@ export async function resolvePage(
       target.targetId,
     );
     if (!rebound)
-      return { error: `pageId=${pageId} 尚未就绪（CDP 桥未暴露目标）` };
+      return {
+        error: L(
+          `pageId=${pageId} 尚未就绪（CDP 桥未暴露目标）`,
+          `pageId=${pageId} is not ready yet (target not exposed by CDP bridge)`,
+        ),
+      };
     rec = host.ledger.get(pageId);
     if (!rec || rec.owner !== sessionId)
       return { error: pageUnavailableText(pageId) };
@@ -1083,7 +1188,12 @@ export async function resolvePage(
   const stale = host.ledger.staleReason(pageId);
   if (stale) return { error: pageStaleText(pageId, stale) };
   if (rec.origin === "app")
-    return { error: "桌面应用接管会话不支持切换/关闭页面" };
+    return {
+      error: L(
+        "桌面应用接管会话不支持切换/关闭页面",
+        "Desktop app takeover sessions do not support switching/closing pages",
+      ),
+    };
   if (host.pageActionPending(rec.page as Page))
     return { error: pageBusyText(pageId) };
   if (op === "close" && rec.owner !== sessionId)
@@ -1104,8 +1214,9 @@ export async function resolvePage(
           )
       : undefined;
     if (!target) {
-      host.ledger.markStale(pageId, "标签页已关闭或用户已切换");
-      return { error: pageStaleText(pageId, "标签页已关闭或用户已切换") };
+      const reason = L("标签页已关闭或用户已切换", "Tab closed or user switched");
+      host.ledger.markStale(pageId, reason);
+      return { error: pageStaleText(pageId, reason) };
     }
     if (target.frozen && op === "select" && isBuiltinHost(host.host)) {
       host.host.agentActivateTab?.(sessionId, target.tabId);
@@ -1121,7 +1232,12 @@ export async function resolvePage(
         target.targetId,
       );
       if (!rebound)
-        return { error: `pageId=${pageId} 尚未就绪（CDP 桥未暴露目标）` };
+        return {
+          error: L(
+            `pageId=${pageId} 尚未就绪（CDP 桥未暴露目标）`,
+            `pageId=${pageId} is not ready yet (target not exposed by CDP bridge)`,
+          ),
+        };
       const latest = host.ledger.get(pageId);
       if (!latest || latest.owner !== sessionId || latest.page !== rebound)
         return { error: pageUnavailableText(pageId) };
@@ -1129,8 +1245,9 @@ export async function resolvePage(
     }
   }
   if (page.isClosed()) {
-    host.ledger.markStale(pageId, "页面已关闭");
-    return { error: pageStaleText(pageId, "页面已关闭") };
+    const reason = L("页面已关闭", "Page closed");
+    host.ledger.markStale(pageId, reason);
+    return { error: pageStaleText(pageId, reason) };
   }
   if (host.pageActionPending(page)) return { error: pageBusyText(pageId) };
   return { rec, page };

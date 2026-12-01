@@ -21,6 +21,7 @@ import type { PairedDevicePublic, RemotePushDeviceView, WebPushConfig, WebPushPa
 import { log } from '../log/logger';
 import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 import { decryptSecret, encryptSecret, isSecretStorageAvailable } from './secretStore';
+import { L } from '../i18n';
 
 const SCOPE = 'remote.push';
 const VAPID_SUBJECT = 'mailto:cyberslots-push@example.com';
@@ -188,7 +189,7 @@ export class WebPushService {
       const d = devices.get(s.deviceId);
       return {
         deviceId: s.deviceId,
-        deviceName: d?.deviceName ?? '未知设备',
+        deviceName: d?.deviceName ?? L('未知设备', 'Unknown device'),
         endpointHost: endpointHost(s.endpoint),
         createdAt: s.createdAt,
         updatedAt: s.updatedAt,

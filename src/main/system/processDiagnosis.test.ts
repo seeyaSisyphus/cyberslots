@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { setMainLang } from '../i18n';
 import {
   attributeByTree,
   buildDiagnosisReport,
@@ -274,5 +275,33 @@ describe('detectAppRoot', () => {
     // 若将来改成别的策略，这条会红，提示重新审视。
     const rows = [row(201, 200, 'CyberSlots.exe')]; // 200 不在采样里
     expect(detectAppRoot(rows)?.pid).toBe(201);
+  });
+});
+
+
+describe('processDiagnosis (English localization)', () => {
+  it('formats verdict rationale and diagnosis summary in English when mainLang is en', () => {
+    setMainLang('en');
+    try {
+      const appReport = buildDiagnosisReport({
+        rootPid: 100,
+        cores: 4,
+        totalMemoryBytes: 16 * 1024 ** 3,
+        cpuPercent: 80,
+        memoryPercent: 50,
+        thresholdPercent: 80,
+        appUsage: [{ pid: 100, ppid: 1, name: 'CyberSlots.exe', cpuPercent: 60, memoryBytes: 2 * 1024 ** 3 }],
+        externalUsage: [{ pid: 200, ppid: 1, name: 'chrome.exe', cpuPercent: 10, memoryBytes: 1 * 1024 ** 3 }],
+        at: 1_700_000_000_000,
+      });
+      expect(appReport.verdict).toBe('app-dominated');
+      expect(appReport.reason).toContain('This app accounts for');
+      const summary = summarizeDiagnosis(appReport);
+      expect(summary).toContain('Rationale:');
+      expect(summary).toContain('App 1 processes');
+      expect(summary).toContain('Other processes 1');
+    } finally {
+      setMainLang('zh');
+    }
   });
 });

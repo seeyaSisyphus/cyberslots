@@ -18,6 +18,7 @@ import { readFileSync } from 'node:fs';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { setMainLang } from '../i18n';
 import type { WebNetworkEntry } from '@shared/webBrowser';
 
 import {
@@ -1121,5 +1122,24 @@ describe('agent 快照 network 投影', () => {
     expect(first).not.toBe(netLog[0]);
     // 真 tab 缓冲原样保留正文：agentNetworkBodies 仍从这里取体。
     expect(netLog[0]!.body).toHaveLength(32);
+  });
+});
+
+describe('captureDebugger (English localization)', () => {
+  afterEach(() => {
+    setMainLang('zh');
+  });
+
+  it('mainLang=en 时 ensureCaptureInit 初始化失败抛出英文错误', async () => {
+    setMainLang('en');
+    const slot = { captureEpoch: 0, initPromise: null };
+    const driver = {
+      isReady: () => false,
+      start: vi.fn(async () => undefined),
+      invalidate: vi.fn(),
+    };
+    await expect(ensureCaptureInit(slot, driver, { maxGenerations: 1 })).rejects.toThrow(
+      'Debugger initialization failed',
+    );
   });
 });

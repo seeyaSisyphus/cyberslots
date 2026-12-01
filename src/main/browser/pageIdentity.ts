@@ -14,6 +14,7 @@
  */
 
 import { randomBytes } from "node:crypto";
+import { L } from "../i18n";
 
 export type PageOrigin = "browser" | "app" | "builtin";
 
@@ -283,7 +284,7 @@ export class PageLedger {
   /** list 时清理「已关但 close 事件未投递」的页（修 C13）。 */
   sweepClosed(isClosed: (p: object) => boolean): void {
     for (const rec of [...this.byPage.values()]) {
-      if (isClosed(rec.page)) this.markStale(rec.id, "页面已关闭");
+      if (isClosed(rec.page)) this.markStale(rec.id, L("页面已关闭", "Page closed"));
     }
   }
 

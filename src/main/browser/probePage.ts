@@ -11,6 +11,7 @@
 
 import type { Page } from "playwright-core";
 
+import { L } from "../i18n";
 import { livePageOf } from "./actionScope";
 import {
   isAgentTabClosed,
@@ -327,7 +328,12 @@ export class SensitiveWriteApprovalRequired extends Error {
     readonly page: Page,
     readonly url: string,
   ) {
-    super("敏感字段（password/支付）必须逐次审批：本次未获敏感审批，已拒绝写入");
+    super(
+      L(
+        "敏感字段（password/支付）必须逐次审批：本次未获敏感审批，已拒绝写入",
+        "Sensitive fields (password/payment) require per-call approval: write rejected without sensitive approval",
+      ),
+    );
   }
 }
 
@@ -345,7 +351,10 @@ export async function sensitiveWriteBlocked(
   if (sensitiveApproved) return undefined;
   for (const selector of sensitiveSelectorsOf(tool, args)) {
     if (await probeSensitiveSelector(page, selector))
-      return "敏感字段（password/支付）必须逐次审批：本次未获敏感审批，已拒绝写入";
+      return L(
+        "敏感字段（password/支付）必须逐次审批：本次未获敏感审批，已拒绝写入",
+        "Sensitive fields (password/payment) require per-call approval: write rejected without sensitive approval",
+      );
   }
   return undefined;
 }

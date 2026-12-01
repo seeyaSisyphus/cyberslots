@@ -6,6 +6,8 @@ import { join } from "node:path";
 import type { CDPSession, Page } from "playwright-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { setMainLang } from "../i18n";
+
 vi.mock("electron", () => ({
   app: { getPath: () => join(tmpdir(), "cyberslots-diag-test") },
 }));
@@ -488,5 +490,57 @@ describe("SourceMap v3 Base64-VLQ 解码与 Console 堆栈还原", () => {
     expect(smOut[0]?.mappedSource).toBeUndefined();
     expect(smOut[1]?.mappedSource).toBeUndefined();
     expect(canceled).toBe(true);
+  });
+
+  it("mainLang=en 时 sampling 中止、heap 背压超限返回英文提示", async () => {
+    setMainLang("en");
+    try {
+      const ctl = new AbortController();
+      ctl.abort();
+      const page = { url: () => "https://diag.example/" } as unknown as Page;
+      const abortedSampling = await runMemorySnapshotTool(
+        async () => ({ send: vi.fn(async () => ({})) } as unknown as CDPSession),
+        "s1",
+        makeRef(),
+        page,
+        { mode: "sampling", durationMs: 10 },
+        undefined,
+        undefined,
+        { signal: ctl.signal },
+      );
+      expect(abortedSampling.isError).toBe(true);
+      expect((abortedSampling.content[0] as { text: string }).text).toBe(
+        "Session recycled or turn ended; action not executed",
+      );
+
+      const dir = mkdtempSync(join(tmpdir(), "cs-heap-en-"));
+      try {
+        const bpCdp = new EventEmitter() as EventEmitter & { send: ReturnType<typeof vi.fn> };
+        bpCdp.send = vi.fn(async (m: string) => {
+          if (m === "HeapProfiler.takeHeapSnapshot") {
+            bpCdp.emit("HeapProfiler.addHeapSnapshotChunk", { chunk: "a".repeat(128 * 1024) });
+            bpCdp.emit("HeapProfiler.addHeapSnapshotChunk", { chunk: "b".repeat(9 * 1024 * 1024) });
+          }
+          return {};
+        });
+        const bpRes = await runMemorySnapshotTool(
+          async () => bpCdp as unknown as CDPSession,
+          "s1",
+          makeRef(),
+          page,
+          { mode: "heap" },
+          undefined,
+          join(dir, "heaps"),
+        );
+        expect(bpRes.isError).toBe(true);
+        expect((bpRes.content[0] as { text: string }).text).toContain(
+          "Heap snapshot write backpressure buffer limit exceeded; aborted to prevent memory buildup",
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    } finally {
+      setMainLang("zh");
+    }
   });
 });

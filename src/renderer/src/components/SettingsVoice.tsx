@@ -9,7 +9,7 @@ import { Eye, EyeOff, Mic, ShieldCheck } from 'lucide-react';
 import type { AppSettings } from '@shared/types';
 import type { STTSettings } from '@shared/stt';
 import { defaultSTTSettings, parseVertexServiceAccountJson } from '@shared/stt';
-import { useT } from '../i18n';
+import { useLang, useT } from '../i18n';
 import { Section, Toggle } from './SettingsPrimitives';
 import { SettingGroup, SettingInfoTip, SettingRow } from './SettingRow';
 import { Select } from './Select';
@@ -26,6 +26,7 @@ const SELECT_CLS = 'w-full rounded-lg border border-line bg-bg-input px-2 py-1.5
 
 export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Element {
   const t = useT();
+  const lang = useLang();
   const stt = settings.stt ?? defaultSTTSettings();
   const patchStt = (patch: Partial<STTSettings>): void => {
     commit({ stt: { ...stt, ...patch } });
@@ -132,7 +133,7 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
                   // 就地校验并给出反馈：否则粘贴截断/损坏的 JSON 时界面毫无反应，
                   // 用户只能自己猜为什么没生效（凭据本身不会丢，但无从排查）。
                   try {
-                    parseVertexServiceAccountJson(raw);
+                    parseVertexServiceAccountJson(raw, lang);
                     setSaJsonError('');
                   } catch (err) {
                     setSaJsonError((err as Error).message);

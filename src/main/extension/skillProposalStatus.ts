@@ -14,6 +14,7 @@ import type {
 import { isErrorToolResultText } from '@shared/skillProposal';
 import type { EngineId, UnifiedMessage } from '@shared/types';
 
+import { L } from '../i18n';
 import { log } from '../log/logger';
 import type { SkillProposalStatusInput, SkillService } from './skillService';
 
@@ -59,21 +60,21 @@ export async function skillProposalStatuses(
   indexesRaw: unknown,
 ): Promise<SkillProposalStatusResult> {
   const msg = ctx.msg;
-  if (!msg) return { ok: false, code: 'message-not-found', error: '找不到该技能提案消息' };
+  if (!msg) return { ok: false, code: 'message-not-found', error: L('找不到该技能提案消息', 'Skill proposal message not found') };
   if (msg.kind !== 'tool_call' || msg.toolKind !== 'skill_proposal') {
-    return { ok: false, code: 'not-proposal', error: '该消息不是技能提案' };
+    return { ok: false, code: 'not-proposal', error: L('该消息不是技能提案', 'This message is not a skill proposal') };
   }
   const items = msg.content?.skillProposals?.items ?? [];
   const indexes = normalizeStatusIndexes(indexesRaw, items.length);
-  if (!indexes) return { ok: false, code: 'index-out-of-range', error: '提案下标越界' };
+  if (!indexes) return { ok: false, code: 'index-out-of-range', error: L('提案下标越界', 'Proposal index out of range') };
   if (msg.status !== 'completed') {
-    return { ok: true, items: unsupportedStatuses(indexes, 'not-completed', '提案尚未完成') };
+    return { ok: true, items: unsupportedStatuses(indexes, 'not-completed', L('提案尚未完成', 'Proposal is not completed yet')) };
   }
   if (isErrorToolResultText(msg.content?.text)) {
-    return { ok: true, items: unsupportedStatuses(indexes, 'tool-failed', '提案工具执行失败') };
+    return { ok: true, items: unsupportedStatuses(indexes, 'tool-failed', L('提案工具执行失败', 'Proposal tool execution failed')) };
   }
   if (!ctx.skillManager) {
-    return { ok: true, items: unsupportedStatuses(indexes, 'manager-off', '技能管理器已关闭，请先在设置页开启') };
+    return { ok: true, items: unsupportedStatuses(indexes, 'manager-off', L('技能管理器已关闭，请先在设置页开启', 'Skill manager is disabled; please enable it in Settings first')) };
   }
   const inputs: SkillProposalStatusInput[] = indexes.map((index) => ({
     sessionId: ctx.sessionId,

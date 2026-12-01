@@ -4,7 +4,7 @@ import type { EngineEvent } from '@shared/types';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { withDeadline } from '../../util/async';
-import { TURN_RETRY_TEXT } from '../turnRetry';
+import { turnRetryText } from '../turnRetry';
 import { parseAntigravityQuotaResetMs } from '../../providers/antigravity/antigravityQuota';
 import type {
   AntigravityActiveSessionHint,
@@ -179,7 +179,7 @@ export class AntigravityRecovery {
           const prev = this.lastContext.get(sessionId);
           const effort = prev?.effort ?? current.effort;
           this.attempts.set(sessionId, {
-            text: TURN_RETRY_TEXT,
+            text: turnRetryText(),
             ...(effort !== undefined ? { effort } : {}),
             ...(prev?.unattendedAuto ? { unattendedAuto: true } : {}),
             ...(attempt?.commandId ? { commandId: attempt.commandId } : {}),
@@ -205,7 +205,7 @@ export class AntigravityRecovery {
           const prev = this.lastContext.get(sessionId);
           const effort = prev?.effort ?? current.effort;
           attempt = {
-            text: TURN_RETRY_TEXT,
+            text: turnRetryText(),
             ...(effort !== undefined ? { effort } : {}),
             ...(prev?.unattendedAuto ? { unattendedAuto: true } : {}),
             toolSeen: true,
@@ -677,7 +677,7 @@ export class AntigravityRecovery {
       } else if (attempt.commandId !== undefined) {
         await this.host.resume(
           sessionId,
-          attempt.toolSeen ? TURN_RETRY_TEXT : attempt.text,
+          attempt.toolSeen ? turnRetryText() : attempt.text,
           attempt.toolSeen ? undefined : attempt.attachments,
           attempt.effort,
           attempt.commandId,
@@ -685,7 +685,7 @@ export class AntigravityRecovery {
       } else {
         await this.host.resume(
           sessionId,
-          attempt.toolSeen ? TURN_RETRY_TEXT : attempt.text,
+          attempt.toolSeen ? turnRetryText() : attempt.text,
           attempt.toolSeen ? undefined : attempt.attachments,
           attempt.effort,
         );

@@ -185,7 +185,10 @@ export function normalizePrivateKeyPem(raw: string): string {
  * 输入是用户从 GCP 控制台导出的整个 JSON 文件内容；`JSON.parse` 天然把字面 `\n`
  * 反转义为真换行，这里再归一化一次兜底。
  */
-export function parseVertexServiceAccountJson(jsonStr: string): {
+export function parseVertexServiceAccountJson(
+  jsonStr: string,
+  lang: 'zh' | 'en' = 'zh',
+): {
   projectId: string;
   clientEmail: string;
   privateKey: string;
@@ -194,11 +197,11 @@ export function parseVertexServiceAccountJson(jsonStr: string): {
   try {
     parsed = JSON.parse(jsonStr);
   } catch {
-    throw new Error('无效的 JSON 格式');
+    throw new Error(lang === 'en' ? 'Invalid JSON format' : '无效的 JSON 格式');
   }
 
   if (typeof parsed !== 'object' || parsed === null) {
-    throw new Error('Service Account 证书必须是 JSON 对象');
+    throw new Error(lang === 'en' ? 'Service Account credentials must be a JSON object' : 'Service Account 证书必须是 JSON 对象');
   }
 
   const projectId = typeof parsed.project_id === 'string' ? parsed.project_id.trim() : '';
@@ -207,10 +210,14 @@ export function parseVertexServiceAccountJson(jsonStr: string): {
     typeof parsed.private_key === 'string' ? parsed.private_key : '',
   );
 
-  if (!projectId) throw new Error('Service Account JSON 缺少 project_id 字段');
-  if (!clientEmail) throw new Error('Service Account JSON 缺少 client_email 字段');
+  if (!projectId) {
+    throw new Error(lang === 'en' ? 'Service Account JSON is missing project_id' : 'Service Account JSON 缺少 project_id 字段');
+  }
+  if (!clientEmail) {
+    throw new Error(lang === 'en' ? 'Service Account JSON is missing client_email' : 'Service Account JSON 缺少 client_email 字段');
+  }
   if (!privateKey || !privateKey.includes('PRIVATE KEY')) {
-    throw new Error('Service Account JSON 缺少有效的 private_key 字段');
+    throw new Error(lang === 'en' ? 'Service Account JSON is missing a valid private_key' : 'Service Account JSON 缺少有效的 private_key 字段');
   }
 
   return { projectId, clientEmail, privateKey };

@@ -20,6 +20,7 @@
 import { estimateSeedTokens } from '@shared/seedTokens';
 import { engineManifest } from '@shared/engines';
 import { type EngineId, type PermissionOptionView, type UnifiedMessage } from '@shared/types';
+import { L } from '../i18n';
 // 子代理/任务卡的判据（五引擎单一真源）—— 「结果永远保留」档要按它挑出不参与回填的卡。
 // 单向依赖：本模块只认 IR，subagentCard 也只 import @shared/types（无环，见其文件头）。
 import { isSubagentCard } from './codec/subagentCard';
@@ -127,7 +128,9 @@ export interface SeedStats {
 }
 
 function clip(s: string, max: number): string {
-  return s.length > max ? `${s.slice(0, max)}…（截断 ${s.length - max} 字）` : s;
+  return s.length > max
+    ? `${s.slice(0, max)}${L(`…（截断 ${s.length - max} 字）`, `… (truncated ${s.length - max} chars)`)}`
+    : s;
 }
 
 // estimateSeedTokens 已提取至 `@shared/seedTokens` 并由本模块原样重导出。
@@ -158,37 +161,50 @@ function seedLine(
   switch (m.kind) {
     case 'user': {
       const extras: string[] = [];
-      if (m.attachments?.length) extras.push(`附件: ${m.attachments.join(', ')}`);
+      if (m.attachments?.length) extras.push(`${L('附件: ', 'Attachment: ')}${m.attachments.join(', ')}`);
       if (m.selections?.length)
         extras.push(
-          `引用: ${m.selections
+          `${L('引用: ', 'Refs: ')}${m.selections
             .map((s) =>
               'termId' in s
-                ? `${s.cwd}（终端 ${s.text.split('\n').length} 行）`
+                ? `${s.cwd}${L(`（终端 ${s.text.split('\n').length} 行）`, ` (terminal ${s.text.split('\n').length} lines)`)}`
                 : 'path' in s
                   ? `${s.path}#L${s.startLine}-${s.endLine}`
                   : s.kind === 'race_artifact'
-                    ? `赛马产物: ${s.title}`
-                    : `${s.url}（网页批注${s.selector ? ` ${s.selector}` : ''}${s.instruction ? `：${s.instruction}` : ''}）`,
+                    ? `${L('赛马产物: ', 'Race artifact: ')}${s.title}`
+                    : `${s.url}${L(`（网页批注${s.selector ? ` ${s.selector}` : ''}${s.instruction ? `：${s.instruction}` : ''}）`, ` (web annotation${s.selector ? ` ${s.selector}` : ''}${s.instruction ? `: ${s.instruction}` : ''})`)}`,
             )
             .join(', ')}`,
         );
-      return `【用户】${clip(m.text, uncapped ? UNCAPPED : full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP)}${extras.length ? `\n（${extras.join('；')}）` : ''}`;
+      const userPrefix = L('【用户】', '[User] ');
+      const extrasBlock = extras.length
+        ? L(`\n（${extras.join('；')}）`, `\n(${extras.join('; ')})`)
+        : '';
+      return `${userPrefix}${clip(m.text, uncapped ? UNCAPPED : full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP)}${extrasBlock}`;
     }
     case 'text':
-      return `【助手】${clip(m.text, uncapped ? UNCAPPED : full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP)}`;
+      return `${L('【助手】', '[Assistant] ')}${clip(m.text, uncapped ? UNCAPPED : full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP)}`;
     case 'tool_call': {
       if (m.toolKind === 'think' || m.toolKind === 'compact') return null; // 思考/压缩状态卡对续接无工具调用语义
       const marks: string[] = [];
       if (m.locations?.length) marks.push(`@ ${m.locations.join(', ')}`);
-      if (m.content?.changeKind) marks.push({ add: '新增文件', modify: '修改文件', delete: '删除文件' }[m.content.changeKind]);
+      if (m.content?.changeKind) {
+        marks.push(
+          {
+            add: L('新增文件', 'add file'),
+            modify: L('修改文件', 'modify file'),
+            delete: L('删除文件', 'delete file'),
+          }[m.content.changeKind],
+        );
+      }
       if (m.content?.additions !== undefined || m.content?.deletions !== undefined)
         marks.push(`+${m.content?.additions ?? 0}/-${m.content?.deletions ?? 0}`);
-      if (m.content?.matches !== undefined) marks.push(`${m.content.matches} 处命中`);
+      if (m.content?.matches !== undefined) marks.push(L(`${m.content.matches} 处命中`, `${m.content.matches} match(es)`));
       if (m.content?.exitCode !== undefined && m.content.exitCode !== 0) marks.push(`exit ${m.content.exitCode}`);
-      if (m.status === 'failed') marks.push('失败');
-      else if (m.status === 'canceled') marks.push('被中断');
-      let line = `· [${m.toolName ?? m.toolKind}] ${m.title}${marks.length ? `（${marks.join('，')}）` : ''}`;
+      if (m.status === 'failed') marks.push(L('失败', 'failed'));
+      else if (m.status === 'canceled') marks.push(L('被中断', 'interrupted'));
+      const marksBlock = marks.length ? L(`（${marks.join('，')}）`, ` (${marks.join(', ')})`) : '';
+      let line = `· [${m.toolName ?? m.toolKind}] ${m.title}${marksBlock}`;
       if (keepOutput) {
         // 补丁优于输出预览（编辑类工具的 patch 信息密度更高）；命令卡在结果到达前
         // 只有 command（如 dsh 的参数文本），补它作兜底，别让种子丢这一段。
@@ -199,7 +215,7 @@ function seedLine(
           // codec 五引擎的守卫同口径（见 codec/subagentCard 的 subagentResultText）：
           // 先如实标注，回执原文附在后面仅供取证。
           const ack = out?.trim();
-          line += `\n  ↳ （派发回执：结果未回传）${ack ? ` ${clip(ack.replace(/\s+/g, ' '), SEED_OLD_TEXT_CAP)}` : ''}`;
+          line += `\n  ↳ ${L('（派发回执：结果未回传）', '(dispatch receipt: result not returned)')}${ack ? ` ${clip(ack.replace(/\s+/g, ' '), SEED_OLD_TEXT_CAP)}` : ''}`;
         } else if (out?.trim()) {
           line += `\n  ↳ ${clip(out.trim(), uncapped ? UNCAPPED : SEED_TOOL_OUT_CAP).replace(/\n/g, '\n    ')}`;
         }
@@ -216,16 +232,16 @@ function seedLine(
     case 'plan': {
       if (m.id !== lastPlanId) return null; // 中间态计划被后续快照取代
       const box = { pending: '[ ]', in_progress: '[~]', completed: '[x]' } as const;
-      return `【计划】\n${m.entries.map((e) => `  ${box[e.status]} ${e.content}`).join('\n')}`;
+      return `${L('【计划】\n', '[Plan]\n')}${m.entries.map((e) => `  ${box[e.status]} ${e.content}`).join('\n')}`;
     }
     case 'permission':
-      return `【权限】${m.title} → ${optionName(m.options, m.answeredOptionId)}`;
+      return `${L('【权限】', '[Permission] ')}${m.title} → ${optionName(m.options, m.answeredOptionId)}`;
     case 'ask_user':
-      return `【AI 提问】${clip(m.question, uncapped ? UNCAPPED : SEED_OLD_TEXT_CAP)} → 用户回答: ${m.answeredNote ?? optionName(m.options, m.answeredOptionId)}`;
+      return `${L('【AI 提问】', '[AI Question] ')}${clip(m.question, uncapped ? UNCAPPED : SEED_OLD_TEXT_CAP)}${L(' → 用户回答: ', ' -> User answer: ')}${m.answeredNote ?? optionName(m.options, m.answeredOptionId)}`;
     case 'error':
-      return `【错误】${clip(m.message, uncapped ? UNCAPPED : 300)}`;
+      return `${L('【错误】', '[Error] ')}${clip(m.message, uncapped ? UNCAPPED : 300)}`;
     case 'system':
-      return `【系统】${clip(m.text, uncapped ? UNCAPPED : 300)}`;
+      return `${L('【系统】', '[System] ')}${clip(m.text, uncapped ? UNCAPPED : 300)}`;
     default:
       return null; // thinking / turn_end
   }
@@ -335,13 +351,17 @@ export function serializeHistoryWithStats(
   // 被省略轮次的提问摘要 —— **模板只有这一处**：assemble 拼真串、阶梯模型量长度
   // 都用它，免得「模型算的长度」与「真拼出来的串」各写一份而悄悄漂移。
   const Q_SEP = ' / ';
-  const Q_NONE = '（无提问记录）';
+  const Q_NONE = L('（无提问记录）', '(no questions recorded)');
   /** 每轮被省略时进摘要的那一问（clipped）；无 user 消息的轮次不进摘要。 */
   const questions: (string | null)[] = turns.map((t) => {
     const u = t.find((m) => m.kind === 'user');
     return u ? clip(u.text.replace(/\s+/g, ' '), 60) : null;
   });
-  const omissionLine = (n: number, joined: string): string => `…（最早 ${n} 轮已省略，其间用户问过：${joined}）`;
+  const omissionLine = (n: number, joined: string): string =>
+    L(
+      `…（最早 ${n} 轮已省略，其间用户问过：${joined}）`,
+      `... (${n} earliest turn(s) omitted; user requests during them: ${joined})`,
+    );
   const omissionJoined = (n: number): string =>
     questions.slice(0, n).filter((q): q is string => !!q).join(Q_SEP) || Q_NONE;
 
@@ -416,16 +436,28 @@ export function serializeHistoryWithStats(
   // 都在预算之外多带 ~141 字（超窗种子恰好卡在可用窗口边界时，吃掉的正是给系统提示
   // 留的预留）。overview 参与拼接但不随省略变化，故一次性算好。
   const overview = edited.size
-    ? `本会话此前已改动的文件（磁盘上即当前状态）：\n${[...edited].slice(0, 40).join('\n')}\n\n`
+    ? `${L('本会话此前已改动的文件（磁盘上即当前状态）：', 'Files modified earlier in this session (current state on disk):')}\n${[...edited].slice(0, 40).join('\n')}\n\n`
     : '';
+  const historyOpenText = L(
+    '以下是本会话此前的对话与执行历史（可能由另一个 AI 引擎执行），请接续上下文继续工作：',
+    'The following is the prior conversation and execution history of this session (possibly executed by another AI engine). Continue working with this context:',
+  );
+  const historyNoteText = L(
+    '历史中的工具调用与文件改动都已真实执行完毕，请勿重复执行；磁盘文件以当前实际内容为准。',
+    'All tool calls and file changes in this history have already been executed; do NOT re-run them. The current files on disk are the source of truth.',
+  );
+  const historyCloseText = L(
+    '请基于以上上下文回答用户接下来的消息。',
+    "Please answer the user's next message based on the above context.",
+  );
   const overhead =
     [
-      '以下是本会话此前的对话与执行历史（可能由另一个 AI 引擎执行），请接续上下文继续工作：',
+      historyOpenText,
       '<history>',
       '',
       '</history>',
-      '历史中的工具调用与文件改动都已真实执行完毕，请勿重复执行；磁盘文件以当前实际内容为准。',
-      '请基于以上上下文回答用户接下来的消息。',
+      historyNoteText,
+      historyCloseText,
     ].join('\n').length + overview.length;
   const fitBudget = budget - overhead; // 正文自己的可用额度（budget 为 Infinity 时仍是 Infinity）
 
@@ -465,19 +497,19 @@ export function serializeHistoryWithStats(
     // 「整轮省略」，这条是轮内截断，回执若只报轮数会漏掉这段损失。
     // keep = 正文还能留多少：夹到 0 起，**不写 `slice(-keep)`**（keep=0 时 slice(-0)
     // 等于 slice(0)，会把整段正文原样留下 —— 预算极小时反而最长的那个陷阱）。
-    const marker = '…（更早内容已截断）\n';
+    const marker = L('…（更早内容已截断）\n', '... (earlier content truncated)\n');
     const keep = Math.max(0, fitBudget - marker.length);
     transcript = keep > 0 ? `${marker}${transcript.slice(-keep)}` : marker.trimEnd();
     truncated = true;
   }
 
   const text = [
-    '以下是本会话此前的对话与执行历史（可能由另一个 AI 引擎执行），请接续上下文继续工作：',
+    historyOpenText,
     '<history>',
     overview + transcript,
     '</history>',
-    '历史中的工具调用与文件改动都已真实执行完毕，请勿重复执行；磁盘文件以当前实际内容为准。',
-    '请基于以上上下文回答用户接下来的消息。',
+    historyNoteText,
+    historyCloseText,
   ].join('\n');
 
   // turns/droppedTurns 是**历史口径**（含被省略的轮次），供回执与台账披露；

@@ -59,7 +59,7 @@ export function createChatQueueActions(set: ChatSetFn, get: ChatGetFn): ChatQueu
         // 选区随信封下发（与 steerQueued 同口径）：注入不丢「这段代码/这条批注」。
         ok = await window.cyberslots.sessionSteer(
           sessionId,
-          (selections?.length ? serializeSelections(selections) : '') + text,
+          (selections?.length ? serializeSelections(selections, get().settings?.language === 'en' ? 'en' : 'zh') : '') + text,
           attachments,
           crypto.randomUUID(),
           // 回显/落库用显示文本（用户真正打的那段）：信封只随请求下发。

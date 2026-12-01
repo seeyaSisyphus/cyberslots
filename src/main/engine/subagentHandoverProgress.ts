@@ -10,6 +10,7 @@ import type {
   UnifiedMessage,
 } from '@shared/types';
 
+import { L } from '../i18n';
 import { log } from '../log/logger';
 import { readAntigravitySubagentTranscriptForSession } from './antigravity/antigravitySubagentTranscript';
 import { isSubagentCard, type SubagentCardMsg } from './codec/subagentCard';
@@ -26,7 +27,7 @@ const MAX_ENTRIES_PER_MULTI_CHILD = 80;
 function clipInline(text: string, max: number): string {
   const normalized = text.trim();
   if (normalized.length <= max) return normalized;
-  return `${normalized.slice(0, max)}…（截断 ${normalized.length - max} 字）`;
+  return `${normalized.slice(0, max)}${L(`…（截断 ${normalized.length - max} 字）`, `… (truncated ${normalized.length - max} chars)`)}`;
 }
 
 /** 该工具卡是否是尚未拿到正常终态结果的子代理卡（失败/中断/进行中/仅派发回执）。 */
@@ -65,7 +66,7 @@ function summarizeTranscriptEntries(
       const paired = entry.toolCallId ? resultByCallId.get(entry.toolCallId) : undefined;
       const ok = entry.ok ?? paired?.ok;
       const output = entry.output ?? paired?.output;
-      const statusTag = ok === false ? '（失败）' : entry.streaming ? '（执行中）' : '';
+      const statusTag = ok === false ? L('（失败）', ' (failed)') : entry.streaming ? L('（执行中）', ' (running)') : '';
       let line = `- [${label}] ${clipInline(target || label, 160)}${statusTag}`;
       if (ok === false && output?.trim()) {
         line += ` → ${clipInline(output.replace(/\s+/g, ' '), SUBAGENT_HANDOVER_STEP_OUT_MAX_CHARS)}`;
@@ -74,15 +75,15 @@ function summarizeTranscriptEntries(
       continue;
     }
     if (entry.kind === 'user' && entry.text?.trim()) {
-      lines.push(`- [后续指令] ${clipInline(entry.text.replace(/\s+/g, ' '), SUBAGENT_HANDOVER_TEXT_MAX_CHARS)}`);
+      lines.push(`- ${L('[后续指令]', '[Follow-up]')} ${clipInline(entry.text.replace(/\s+/g, ' '), SUBAGENT_HANDOVER_TEXT_MAX_CHARS)}`);
       continue;
     }
     if (entry.kind === 'text' && entry.text?.trim()) {
-      lines.push(`- [阶段输出] ${clipInline(entry.text.replace(/\s+/g, ' '), SUBAGENT_HANDOVER_TEXT_MAX_CHARS)}`);
+      lines.push(`- ${L('[阶段输出]', '[Stage output]')} ${clipInline(entry.text.replace(/\s+/g, ' '), SUBAGENT_HANDOVER_TEXT_MAX_CHARS)}`);
       continue;
     }
     if (entry.kind === 'notice' && entry.text?.trim()) {
-      lines.push(`- [提示] ${clipInline(entry.text.replace(/\s+/g, ' '), SUBAGENT_HANDOVER_STEP_OUT_MAX_CHARS)}`);
+      lines.push(`- ${L('[提示]', '[Notice]')} ${clipInline(entry.text.replace(/\s+/g, ' '), SUBAGENT_HANDOVER_STEP_OUT_MAX_CHARS)}`);
     }
   }
   if (lines.length === 0) return undefined;
@@ -105,7 +106,12 @@ function summarizeTranscriptEntries(
   kept.reverse();
   const omitted = lines.length - kept.length;
   if (omitted > 0) {
-    kept.unshift(`- …（此前已执行 ${omitted} 步，以下为中断前最新进展）`);
+    kept.unshift(
+      L(
+        `- …（此前已执行 ${omitted} 步，以下为中断前最新进展）`,
+        `- ... (${omitted} earlier step(s) executed; latest pre-interruption progress below)`,
+      ),
+    );
   }
   return kept.join('\n');
 }
@@ -150,9 +156,14 @@ function summarizeUnfinishedWorkflow(m: SubagentCardMsg, maxChars: number): stri
   kept.reverse();
   const omitted = lines.length - kept.length;
   if (omitted > 0) {
-    kept.unshift(`- …（此前已省略 ${omitted} 项阶段成员）`);
+    kept.unshift(
+      L(
+        `- …（此前已省略 ${omitted} 项阶段成员）`,
+        `- ... (${omitted} earlier phase member(s) omitted)`,
+      ),
+    );
   }
-  return `  ↳ 子工作流中断前进度：\n${kept.map((l) => `    ${l}`).join('\n')}`;
+  return `${L('  ↳ 子工作流中断前进度：', '  ↳ Sub-workflow pre-interruption progress:')}\n${kept.map((l) => `    ${l}`).join('\n')}`;
 }
 
 /**
@@ -201,18 +212,20 @@ export function formatUnfinishedSubagentProgress(
   const sections: string[] = [];
   const goal = m.content?.taskPrompt?.trim();
   if (goal) {
-    sections.push(`  ↳ 子代理目标：${clipInline(goal.replace(/\s+/g, ' '), goalMaxChars)}`);
+    sections.push(`${L('  ↳ 子代理目标：', '  ↳ Subagent goal: ')}${clipInline(goal.replace(/\s+/g, ' '), goalMaxChars)}`);
   }
   const transcript = m.content?.progress?.transcript;
   const transcriptSummary = transcript?.length ? summarizeTranscriptEntries(transcript, maxChars) : undefined;
   if (transcriptSummary) {
     sections.push(
-      `  ↳ 子代理中断前进度：\n${transcriptSummary.split('\n').map((l) => `    ${l}`).join('\n')}`,
+      `${L('  ↳ 子代理中断前进度：', '  ↳ Subagent pre-interruption progress:')}\n${transcriptSummary.split('\n').map((l) => `    ${l}`).join('\n')}`,
     );
   } else {
     const progressLine = m.content?.progress?.line?.trim();
     if (progressLine) {
-      sections.push(`  ↳ 子代理最近进度：${clipInline(progressLine.replace(/\s+/g, ' '), SUBAGENT_HANDOVER_STEP_OUT_MAX_CHARS)}`);
+      sections.push(
+        `${L('  ↳ 子代理最近进度：', '  ↳ Subagent latest progress: ')}${clipInline(progressLine.replace(/\s+/g, ' '), SUBAGENT_HANDOVER_STEP_OUT_MAX_CHARS)}`,
+      );
     }
   }
   return sections.length > 0 ? sections.join('\n') : undefined;

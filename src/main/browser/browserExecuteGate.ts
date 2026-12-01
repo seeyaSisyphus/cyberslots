@@ -13,6 +13,7 @@ import type {
 } from "@shared/types";
 
 import type { SettingsStore } from "../config/settings";
+import { L } from "../i18n";
 import { log } from "../log/logger";
 import { actionFailureReceipt, actionOutcomeSuffix, type ActionScope } from "./actionScope";
 import { approvalPageChangedText } from "./browserToolRunner";
@@ -44,7 +45,7 @@ import {
 import { originKeyOfUrl } from "./snapshotWire";
 import { appendEnvironmentToErrorResult } from "./pageEnvironment";
 import type { ExecutionContext, SessionGate } from "./sessionGate";
-import { textResult, type PageToolResult } from "./toolResult";
+import { staleSessionResult, staleSessionText, textResult, type PageToolResult } from "./toolResult";
 import { inferRecordingFormat } from "./screencastTool";
 import { admitSavePath, saveDeniedText } from "./screenshotTool";
 import { admitUploadPath, uploadDeniedText } from "./uploadPath";
@@ -145,12 +146,12 @@ export async function executeBrowserToolImpl(
   args: Record<string, unknown>,
 ): Promise<PageToolResult> {
   const def = toolDef(name);
-  if (!def) return textResult(`未知工具：${name}`, true);
+  if (!def) return textResult(L(`未知工具：${name}`, `Unknown tool: ${name}`), true);
   if (!h.settings.get().browserUse.enabled)
-    return textResult("browser use 未开启", true);
+    return textResult(L("browser use 未开启", "browser use is disabled"), true);
   const browserUse = h.settings.get().browserUse;
   if (def.tier === "inspect" && browserUse.devtoolsReadPolicy === "off")
-    return textResult(`未知工具：${name}`, true);
+    return textResult(L(`未知工具：${name}`, `Unknown tool: ${name}`), true);
 
   const argError = validateArgs(def, args);
   if (argError) return textResult(argError, true);
@@ -167,7 +168,7 @@ export async function executeBrowserToolImpl(
         reason: verdict.reason,
         pathChars: String(args.path).length,
       });
-      h.recordAction(def, `上传被拒绝（${verdict.reason}）`, 0, false, undefined, sessionId);
+      h.recordAction(def, L(`上传被拒绝（${verdict.reason}）`, `Upload denied (${verdict.reason})`), 0, false, undefined, sessionId);
       return textResult(uploadDeniedText(verdict.reason), true);
     }
     uploadRealPath = verdict.realPath;
@@ -189,7 +190,7 @@ export async function executeBrowserToolImpl(
         reason: verdict.reason,
         pathChars: args.filePath.length,
       });
-      h.recordAction(def, `保存文件被拒绝（${verdict.reason}）`, 0, false, undefined, sessionId);
+      h.recordAction(def, L(`保存文件被拒绝（${verdict.reason}）`, `Save path denied (${verdict.reason})`), 0, false, undefined, sessionId);
       return textResult(saveDeniedText(verdict.reason), true);
     }
     uploadRealPath = verdict.realPath;
@@ -231,7 +232,7 @@ export async function executeBrowserToolImpl(
     if (h.getStatus() !== "running" && def.name !== "set_mock_enabled" && def.name !== "clear_mocks")
       await h.ensure();
     if (h.getStatus() !== "running" && def.name !== "set_mock_enabled" && def.name !== "clear_mocks") {
-      error = `受管浏览器未就绪：${h.getError() ?? h.getStatus()}`;
+      error = L(`受管浏览器未就绪：${h.getError() ?? h.getStatus()}`, `Managed browser is not ready: ${h.getError() ?? h.getStatus()}`);
       return textResult(error, true);
     }
     inFlightToken = h.beginInFlightAction?.(sessionId, def.name, summary);
@@ -331,7 +332,10 @@ export async function executeBrowserToolImpl(
           const denied = h.deniedByApproval(
             summary,
             networkBody
-              ? "读取网络响应体受权限闸保护；可改用 includeBody=false 读取请求头/状态码，或在内置浏览器设置中将该域名加入 devtoolsWhitelist / 手动批准审批卡"
+              ? L(
+                  "读取网络响应体受权限闸保护；可改用 includeBody=false 读取请求头/状态码，或在内置浏览器设置中将该域名加入 devtoolsWhitelist / 手动批准审批卡",
+                  "Reading network response bodies is guarded by permission policy; use includeBody=false for headers/status codes, add the domain to devtoolsWhitelist in Built-in Browser settings, or approve the prompt",
+                )
               : undefined,
           );
           error = denied.error;
@@ -347,7 +351,7 @@ export async function executeBrowserToolImpl(
           sessionId,
           def,
           args,
-          "敏感字段（password/支付）必须逐次审批",
+          L("敏感字段（password/支付）必须逐次审批", "Sensitive fields (password/payment) require per-call approval"),
           grantKey(sessionId, def, args),
         );
         if (!approved) {
@@ -392,7 +396,7 @@ export async function executeBrowserToolImpl(
               abortCtl.signal.aborted ||
               h.sessionGate.epochOf(sessionId) !== sessionEpoch
             )
-              return textResult("会话已回收或回合已结束，动作未执行", true);
+              return staleSessionResult();
             if (retryTarget && !(await retryPageCurrent(retryTarget.page)))
               return textResult(approvalPageChangedText(def.name), true);
             if (def.tier === "inspect" && inspectSnap) {
@@ -488,7 +492,7 @@ export async function executeBrowserToolImpl(
         );
         const actionOutcome = execution.outcome;
         if (!result.isError && actionOutcome?.pageClosed) {
-          error = "动作结果未知：页面已关闭/崩溃，请重新核对页面状态后再试";
+          error = L("动作结果未知：页面已关闭/崩溃，请重新核对页面状态后再试", "Action outcome unknown: page closed or crashed; re-check page state and retry");
           return textResult(error, true);
         }
         ok = !result.isError;
@@ -496,7 +500,7 @@ export async function executeBrowserToolImpl(
           error =
             result.content[0]?.type === "text"
               ? result.content[0].text
-              : "执行失败";
+              : L("执行失败", "Execution failed");
         return result;
       } catch (err) {
         if (
@@ -510,18 +514,18 @@ export async function executeBrowserToolImpl(
           abortCtl.signal.aborted ||
           h.sessionGate.epochOf(sessionId) !== sessionEpoch
         ) {
-          error = "会话已回收或回合已结束，动作未执行";
+          error = staleSessionText();
           return textResult(error, true);
         }
         if (!(await retryPageCurrent(err.page))) {
-          error = "敏感审批前页面已变化，未执行写入；请重新核对后再试";
+          error = L("敏感审批前页面已变化，未执行写入；请重新核对后再试", "Page changed before sensitive approval; write skipped. Please re-verify and retry");
           return textResult(error, true);
         }
         const approved = await h.requestApproval(
           sessionId,
           def,
           args,
-          "敏感字段（password/支付）必须逐次审批",
+          L("敏感字段（password/支付）必须逐次审批", "Sensitive fields (password/payment) require per-call approval"),
           grantKey(sessionId, def, args),
         );
         if (!approved) {
@@ -533,8 +537,8 @@ export async function executeBrowserToolImpl(
           error =
             abortCtl.signal.aborted ||
             h.sessionGate.epochOf(sessionId) !== sessionEpoch
-              ? "会话已回收或回合已结束，动作未执行"
-              : "敏感审批后页面已变化，未执行写入；请重新核对后再试";
+              ? staleSessionText()
+              : L("敏感审批后页面已变化，未执行写入；请重新核对后再试", "Page changed after sensitive approval; write skipped. Please re-verify and retry");
           return textResult(error, true);
         }
         sensitiveApproved = true;

@@ -2,6 +2,15 @@
  * navArgs —— 导航与新建/刷新标签页的参数校验与审计摘要（纯零依赖叶子，供 policy.ts 委托）。
  */
 
+import {
+  firstValidationError,
+  optionalBooleanArg,
+  optionalEnumArg,
+  optionalFiniteRangeArg,
+  optionalNonEmptyStringArg,
+} from "./argValidation";
+import { L } from "../i18n";
+
 const MAX_STATIC_HTML_CHARS = 512 * 1024;
 const VALID_WAIT_UNTIL = new Set(["commit", "domcontentloaded", "load", "networkidle"]);
 
@@ -27,20 +36,19 @@ export function isAllowedPolicyNavUrl(url: string): boolean {
 }
 
 function validateWaitUntil(toolName: string, raw: unknown): string | undefined {
-  if (raw === undefined) return undefined;
-  if (typeof raw !== "string" || !VALID_WAIT_UNTIL.has(raw)) {
-    return `${toolName} 的 waitUntil 仅支持 commit/domcontentloaded/load/networkidle`;
-  }
-  return undefined;
+  return optionalEnumArg(toolName, "waitUntil", raw, VALID_WAIT_UNTIL);
 }
 
 function validateStaticHtml(toolName: string, raw: unknown): string | undefined {
   if (raw === undefined) return undefined;
   if (typeof raw !== "string" || !raw.trim()) {
-    return `${toolName} 的 html 需要非空字符串`;
+    return L(`${toolName} 的 html 需要非空字符串`, `${toolName} html must be a non-empty string`);
   }
   if (raw.length > MAX_STATIC_HTML_CHARS) {
-    return `${toolName} 的 html 长度不能超过 ${MAX_STATIC_HTML_CHARS} 字符`;
+    return L(
+      `${toolName} 的 html 长度不能超过 ${MAX_STATIC_HTML_CHARS} 字符`,
+      `${toolName} html must not exceed ${MAX_STATIC_HTML_CHARS} characters`,
+    );
   }
   return undefined;
 }
@@ -48,11 +56,11 @@ function validateStaticHtml(toolName: string, raw: unknown): string | undefined 
 function formatNavTargetSummary(url: unknown, html: unknown): string {
   const htmlLen = typeof html === "string" && html.trim() ? html.length : 0;
   if (typeof url === "string" && url) {
-    if (/^data:/i.test(url)) return `data:text/html（${url.length} 字符）`;
-    return htmlLen > 0 ? `${url} + 静态 HTML（${htmlLen} 字符）` : url;
+    if (/^data:/i.test(url)) return L(`data:text/html（${url.length} 字符）`, `data:text/html (${url.length} chars)`);
+    return htmlLen > 0 ? L(`${url} + 静态 HTML（${htmlLen} 字符）`, `${url} + static HTML (${htmlLen} chars)`) : url;
   }
-  if (htmlLen > 0) return `静态 HTML（${htmlLen} 字符）`;
-  return "(无效 URL)";
+  if (htmlLen > 0) return L(`静态 HTML（${htmlLen} 字符）`, `static HTML (${htmlLen} chars)`);
+  return L("(无效 URL)", "(invalid URL)");
 }
 
 export function validateNavigatePageArgs(args: Record<string, unknown>): string | undefined {
@@ -60,40 +68,42 @@ export function validateNavigatePageArgs(args: Record<string, unknown>): string 
   const htmlErr = validateStaticHtml("navigate_page", args.html);
   if (htmlErr) return htmlErr;
   const hasHtml = typeof args.html === "string" && args.html.trim().length > 0;
-  if (!url && !hasHtml) return "navigate_page 需要 url 或 html 参数";
+  if (!url && !hasHtml)
+    return L("navigate_page 需要 url 或 html 参数", "navigate_page requires url or html parameter");
   if (url && !isAllowedPolicyNavUrl(url)) {
-    return "仅允许 http(s)、about:blank 或 data:text/html 导航（file:/javascript: 等被禁止）";
+    return L(
+      "仅允许 http(s)、about:blank 或 data:text/html 导航（file:/javascript: 等被禁止）",
+      "Only http(s), about:blank, or data:text/html navigation is allowed (file:/javascript: etc. are forbidden)",
+    );
   }
-  const waitErr = validateWaitUntil("navigate_page", args.waitUntil);
-  if (waitErr) return waitErr;
-  if (args.ignoreCache !== undefined && typeof args.ignoreCache !== "boolean") {
-    return "navigate_page 的 ignoreCache 需要布尔值";
-  }
-  if (args.initScript !== undefined && (typeof args.initScript !== "string" || !args.initScript.trim())) {
-    return "navigate_page 的 initScript 需要非空字符串";
-  }
-  return undefined;
+  return firstValidationError(
+    validateWaitUntil("navigate_page", args.waitUntil),
+    optionalBooleanArg("navigate_page", "ignoreCache", args.ignoreCache),
+    optionalNonEmptyStringArg("navigate_page", "initScript", args.initScript),
+  );
 }
 
 export function validateReloadArgs(args: Record<string, unknown>): string | undefined {
-  if (args.ignoreCache !== undefined && typeof args.ignoreCache !== "boolean") {
-    return "reload 的 ignoreCache 需要布尔值";
-  }
-  if (args.initScript !== undefined && (typeof args.initScript !== "string" || !args.initScript.trim())) {
-    return "reload 的 initScript 需要非空字符串";
-  }
-  return validateWaitUntil("reload", args.waitUntil);
+  return firstValidationError(
+    optionalBooleanArg("reload", "ignoreCache", args.ignoreCache),
+    optionalNonEmptyStringArg("reload", "initScript", args.initScript),
+    validateWaitUntil("reload", args.waitUntil),
+  );
 }
 
 export function validateNewPageArgs(args: Record<string, unknown>): string | undefined {
   const url = typeof args.url === "string" ? args.url : "";
   if (url && !isAllowedPolicyNavUrl(url)) {
-    return "new_page 的 url 仅允许 http(s)、about:blank 或 data:text/html";
+    return L(
+      "new_page 的 url 仅允许 http(s)、about:blank 或 data:text/html",
+      "new_page url only allows http(s), about:blank, or data:text/html",
+    );
   }
-  const htmlErr = validateStaticHtml("new_page", args.html);
-  if (htmlErr) return htmlErr;
-  const waitErr = validateWaitUntil("new_page", args.waitUntil);
-  if (waitErr) return waitErr;
+  const err = firstValidationError(
+    validateStaticHtml("new_page", args.html),
+    validateWaitUntil("new_page", args.waitUntil),
+  );
+  if (err) return err;
   if (
     (args.width !== undefined || args.height !== undefined) &&
     (typeof args.width !== "number" ||
@@ -107,48 +117,46 @@ export function validateNewPageArgs(args: Record<string, unknown>): string | und
       args.height < 1 ||
       args.height > 4096)
   ) {
-    return "new_page 的 width/height 必须同时为 1-4096 整数";
+    return L("new_page 的 width/height 必须同时为 1-4096 整数", "new_page width/height must both be integers between 1 and 4096");
   }
-  if (
-    args.deviceScaleFactor !== undefined &&
-    (typeof args.deviceScaleFactor !== "number" ||
-      !Number.isFinite(args.deviceScaleFactor) ||
-      args.deviceScaleFactor < 0.25 ||
-      args.deviceScaleFactor > 4)
-  ) {
-    return "new_page 的 deviceScaleFactor 需在 0.25-4 之间";
-  }
-  if (args.mobile !== undefined && typeof args.mobile !== "boolean") {
-    return "new_page 的 mobile 需要布尔值";
-  }
-  if (args.foreground !== undefined && typeof args.foreground !== "boolean") {
-    return "new_page 的 foreground 需要布尔值";
-  }
+  const optErr = firstValidationError(
+    optionalFiniteRangeArg("new_page", "deviceScaleFactor", args.deviceScaleFactor, 0.25, 4),
+    optionalBooleanArg("new_page", "mobile", args.mobile),
+    optionalBooleanArg("new_page", "foreground", args.foreground),
+  );
+  if (optErr) return optErr;
   if (
     args.isolatedContext !== undefined &&
     typeof args.isolatedContext !== "boolean" &&
     (typeof args.isolatedContext !== "string" || !args.isolatedContext.trim())
   ) {
-    return "new_page 的 isolatedContext 需要布尔值或非空上下文名称字符串";
+    return L(
+      "new_page 的 isolatedContext 需要布尔值或非空上下文名称字符串",
+      "new_page isolatedContext must be a boolean or non-empty context name string",
+    );
   }
   return undefined;
 }
 
 export function summarizeNavigatePageArgs(args: Record<string, unknown>): string {
   const wait = typeof args.waitUntil === "string" ? ` (${args.waitUntil})` : "";
-  return `导航 → ${formatNavTargetSummary(args.url, args.html)}${wait}`;
+  const target = formatNavTargetSummary(args.url, args.html);
+  return L(`导航 → ${target}${wait}`, `Navigate -> ${target}${wait}`);
 }
 
 export function summarizeReloadArgs(args: Record<string, unknown>): string {
-  return typeof args.waitUntil === "string" ? `刷新页面 (${args.waitUntil})` : "刷新页面";
+  return typeof args.waitUntil === "string"
+    ? L(`刷新页面 (${args.waitUntil})`, `Reload page (${args.waitUntil})`)
+    : L("刷新页面", "Reload page");
 }
 
 export function summarizeNewPageArgs(args: Record<string, unknown>): string {
-  const fg = args.foreground === true ? "前台" : "";
+  const fg = args.foreground === true ? L("前台", "foreground ") : "";
   const hasUrl = typeof args.url === "string" && args.url.length > 0;
   const hasHtml = typeof args.html === "string" && args.html.trim().length > 0;
   if (hasUrl || hasHtml) {
-    return `新建${fg}标签页并导航 ${formatNavTargetSummary(args.url, args.html)}`;
+    const target = formatNavTargetSummary(args.url, args.html);
+    return L(`新建${fg}标签页并导航 ${target}`, `Open ${fg}tab and navigate to ${target}`);
   }
-  return `新建${fg}标签页`;
+  return L(`新建${fg}标签页`, `Open ${fg}tab`);
 }

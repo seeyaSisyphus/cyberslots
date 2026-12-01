@@ -23,7 +23,18 @@ export type { FileLevelForkResult, NativeCompactionExtract };
 export const SUMMARY_OPEN_TAG = '<compaction_summary>';
 export const SUMMARY_CLOSE_TAG = '</compaction_summary>';
 const MAX_CODEX_SCAN_FILES = 512;
-const DSH_NOTE_PREFIXES = ['【计划】', '【权限】', '【AI 提问】', '【错误】', '【子代理】'];
+const DSH_NOTE_PREFIXES = [
+  '【计划】',
+  '【权限】',
+  '【AI 提问】',
+  '【错误】',
+  '【子代理】',
+  '[Plan]',
+  '[Permission]',
+  '[AI Question]',
+  '[Error]',
+  '[Subagent]',
+];
 
 /** 从跨引擎交接生成的首条用户消息中提取内嵌 `<compaction_summary>` 正文（多跳交接透传）。 */
 export function extractEmbeddedCompactionSummary(text: string): string | undefined {

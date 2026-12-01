@@ -7,6 +7,7 @@ import { chromium, type Browser, type Page } from "playwright-core";
 
 import type { ActingLedger } from "../actingLedger";
 import type { SettingsStore } from "../config/settings";
+import { L } from "../i18n";
 import type { ApprovalBroker } from "../infra/approvalBroker";
 import { log } from "../log/logger";
 import { sleep } from "../util/async";
@@ -51,12 +52,14 @@ export async function attachCdpAppImpl(
   h: BrowserCdpAppHost,
   req: AttachCdpRequest,
 ): Promise<AttachCdpResult> {
-  if (!req.sessionId) return { ok: false, error: "缺少 sessionId" };
+  if (!req.sessionId) return { ok: false, error: L("缺少 sessionId", "Missing sessionId") };
   if (!h.settings.get().browserUse.enabled) {
     return {
       ok: false,
-      error:
+      error: L(
         "browser use 未开启（settings.browserUse=false）：CDP 接管依赖 browser 工具集，请在设置中打开后重试",
+        "browser use is disabled (settings.browserUse=false): CDP attach requires browser tools; enable it in Settings and retry",
+      ),
     };
   }
   const life = h.getLifecycle();
@@ -64,7 +67,7 @@ export async function attachCdpAppImpl(
   const existing = h.cdpApps.get(req.port);
   if (existing && existing.browser.isConnected()) {
     if (existing.sessionId !== req.sessionId)
-      return { ok: false, error: "该 CDP 端口已由其他会话接管" };
+      return { ok: false, error: L("该 CDP 端口已由其他会话接管", "This CDP port is already attached to another session") };
     return { ok: true };
   }
   if (existing) {
@@ -74,7 +77,7 @@ export async function attachCdpAppImpl(
   const inflight = h.attachingCdp.get(req.port);
   if (inflight && inflight.life === life) {
     if (inflight.sessionId !== req.sessionId)
-      return { ok: false, error: "该 CDP 端口正在由其他会话接管" };
+      return { ok: false, error: L("该 CDP 端口正在由其他会话接管", "Another session is currently attaching to this CDP port") };
     return inflight.task;
   }
   const task: Promise<AttachCdpResult> = doAttachCdpAppImpl(
@@ -112,7 +115,10 @@ async function doAttachCdpAppImpl(
     });
     return {
       ok: false,
-      error: "CDP 接管已取消（会话已回收或服务已停止）",
+      error: L(
+        "CDP 接管已取消（会话已回收或服务已停止）",
+        "CDP attach was canceled (session recycled or service stopped)",
+      ),
     };
   };
   let appBrowser: Browser;
@@ -126,7 +132,10 @@ async function doAttachCdpAppImpl(
     });
     return {
       ok: false,
-      error: `CDP 连接失败（127.0.0.1:${req.port}）：${err instanceof Error ? err.message : String(err)}`,
+      error: L(
+        `CDP 连接失败（127.0.0.1:${req.port}）：${err instanceof Error ? err.message : String(err)}`,
+        `CDP connection failed (127.0.0.1:${req.port}): ${err instanceof Error ? err.message : String(err)}`,
+      ),
     };
   }
   let disconnected = false;
@@ -153,7 +162,7 @@ async function doAttachCdpAppImpl(
       label: req.label,
       sessionId: req.sessionId,
     });
-    return { ok: false, error: "未找到可接管页面" };
+    return { ok: false, error: L("未找到可接管页面", "No attachable page found") };
   }
 
   const pendingRef = h.pages.get(req.sessionId);
@@ -177,7 +186,7 @@ async function doAttachCdpAppImpl(
   if (!connected()) return cancelled(appBrowser, "commit");
   if (!bucketPages.length) {
     await appBrowser.close().catch(() => undefined);
-    return { ok: false, error: "未找到可接管页面" };
+    return { ok: false, error: L("未找到可接管页面", "No attachable page found") };
   }
   const committedMain = bucketPages[0]!;
 
@@ -336,7 +345,7 @@ export function onCdpAppGoneImpl(
   h.acting.reset(appRef.sessionId);
   h.ledger.clearWhere(
     (r) => r.origin === "app" && r.owner === appRef.sessionId,
-    "桌面应用连接已断开",
+    L("桌面应用连接已断开", "Desktop application connection lost"),
   );
   const ref = h.pages.get(appRef.sessionId);
   if (ref && ref.origin === "app") h.resetRef(ref);
