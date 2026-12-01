@@ -9,10 +9,9 @@
 #   · 单测里有一批真 git / 真文件系统子进程用例，本仓开发与发布口径都在 Windows。
 #   与 release.yml 同 runner，避免「CI 绿、发版红」两套口径。
 #
-# 跨平台定向 lane（platform）在 windows-latest 与 ubuntu-latest 上跑**同一份**
+# 跨平台定向 lane（platform）在 windows-latest / ubuntu-latest / macos-latest 上跑**同一份**
 # scripts/test-platform.mjs 清单、同一个 commit SHA：它证明平台叶子与消费者回归在
-# 两个 OS 上都不漂移，但**不代表** Linux 全量套件 / 打包已通过 —— Linux 全量不在
-# 本工作流范围内，别把它读成「Linux 已支持」。
+# 三个 OS 上都不漂移，但**不代表** Linux 全量套件已通过 —— 全量集成门禁仍在 Windows runner。
 #
 # ⚠️ 灰度策略（observational，2 周）：**不在 job 上写 `continue-on-error: true`**。
 #   原因是 job 级 continue-on-error 会让该 job 在 `needs.<job>.result` 里报成 `success`，
@@ -51,7 +50,7 @@ env:
 jobs:
 
   # 三条 Windows lane 各自调用 `scripts/run-gates.mjs` 的**同名聚合**；第四条
-  # platform lane 直接调用 `platform` 聚合（两 OS 矩阵）。
+  # platform lane 直接调用 `platform` 聚合（三 OS 矩阵）。
   # 本地 `npm run check:ci:static` 跑的就是同一条聚合 —— 门禁声明只有一份
   # （scripts/run-gates.mjs 的 AGGREGATES），CI 与本地不可能口径分叉。
   # 单条门禁要单独调试时仍可直接运行（如 `node scripts/lint-guard.mjs`）。
@@ -139,7 +138,7 @@ jobs:
         run: npm run check:ci:coverage
 
   # ---------------------------------------------------------------- Lane 4
-  # 跨平台定向：两个 runner 跑同一份 platform 清单（同一 SHA、同一 Node/npm 参数）。
+  # 跨平台定向：三个 runner 跑同一份 platform 清单（同一 SHA、同一 Node/npm 参数）。
   # 清单唯一真源是 scripts/test-platform.mjs；调度器只编排，判据是清单里的真实测试。
   # 这不是 Linux 全量：清单外的用例仍只由 Windows 的 test/coverage lane 覆盖。
   platform:

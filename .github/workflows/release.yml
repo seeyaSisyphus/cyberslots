@@ -208,7 +208,12 @@ jobs:
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG 已存在（发布或草稿）→ 沿用，制品用 --clobber 覆盖"
+            is_draft=$(gh release view "$TAG" --json isDraft -q .isDraft)
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::Release $TAG 已公开（isDraft=$is_draft），禁止直接重跑覆盖公开资产以免局部失败破坏现网制品；请先删除/撤回该 Release 或使用新 tag。"
+              exit 1
+            fi
+            echo "草稿 Release $TAG 已存在 → 沿用草稿区，制品用 --clobber 更新"
             exit 0
           fi
           # tag 推送时 tag 一定在远端 → --verify-tag；手动运行时再探一次（远端有就
@@ -255,6 +260,10 @@ jobs:
 
       - name: Install deps (LAN relay)
         run: npm ci --prefix resources/relay-server --omit=dev ${{ env.NPM_CI_FLAGS }}
+
+      - name: Tracked artifact hygiene check
+        if: needs.meta.outputs.skip_checks != '1'
+        run: npm run verify:artifacts
 
       - name: Typecheck (node + web + mobile + tests, 含静态守卫)
         if: needs.meta.outputs.skip_checks != '1'
@@ -650,6 +659,29 @@ jobs:
             fi
             ls -lh "$f"
           done
+          unzip -t "$zip" >/dev/null
+          hdiutil verify "$dmg"
+          verify_dir=$(mktemp -d)
+          dmg_mount="$verify_dir/dmg"
+          mkdir -p "$dmg_mount"
+          cleanup_verify() {
+            hdiutil detach "$dmg_mount" -quiet || true
+            rm -rf "$verify_dir"
+          }
+          trap cleanup_verify EXIT
+          ditto -xk "$zip" "$verify_dir/zip"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$dmg_mount"
+          for app_dir in "$verify_dir/zip/CyberSlots.app" "$dmg_mount/CyberSlots.app"; do
+            if [ ! -d "$app_dir" ]; then
+              echo "::error::归档内缺少 CyberSlots.app：$app_dir"
+              exit 1
+            fi
+            if [ "${MAC_SIGNED:-false}" = "true" ]; then
+              codesign --verify --deep --strict --verbose=2 "$app_dir"
+              xcrun stapler validate "$app_dir"
+            fi
+          done
+          hdiutil detach "$dmg_mount" -quiet
           if [ "${MAC_SIGNED:-false}" = "true" ]; then
             app_dir="dist/mac-arm64/CyberSlots.app"
             if [ "$ARCH" = "x64" ]; then
@@ -677,7 +709,7 @@ jobs:
             base=$(basename "$f")
             case "$base" in builder-*) continue ;; esac
             case "$base" in
-              *.dmg|*.zip|*.yml|*.blockmap) assets+=("$f") ;;
+              *.dmg|*.zip) assets+=("$f") ;;
             esac
           done
           if [ "${#assets[@]}" -eq 0 ]; then

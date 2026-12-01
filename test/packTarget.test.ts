@@ -16,11 +16,13 @@ import {
   hasUnpackedEntry,
   nativeUnpackedEntriesFor,
   packTargetFor,
+  requiredDarwinFrameworkBinariesFor,
   requiredElectronRuntimeFilesFor,
   resolveEffectiveArchs,
   resolvePackTarget,
   resolveProfile,
   unpackedEntryCandidates,
+  validateBinaryFile,
 } from '../scripts/pack-target.mjs';
 
 /**
@@ -201,14 +203,17 @@ describe('pack-target：打包目标单一真源', () => {
     try {
       // ① 三处都没有 → 缺（契约 340 要拦的真形态：pty.node 真没进包）
       expect(hasUnpackedEntry(root, entry)).toBe(false);
-      // ② 只有 hoisted → 命中
+      // 0 字节残缺文件同样判假（防半拷贝空文件假绿）
       mkdirSync(join(root, dirname(hoisted)), { recursive: true });
       writeFileSync(join(root, hoisted), '');
+      expect(hasUnpackedEntry(root, entry)).toBe(false);
+      // ② 只有 hoisted 且非空 → 命中
+      writeFileSync(join(root, hoisted), 'non-empty-binary');
       expect(hasUnpackedEntry(root, entry)).toBe(true);
       // ③ 删掉 hoisted、只留 nested → 仍命中
       rmSync(join(root, hoisted), { force: true });
       mkdirSync(join(root, dirname(nested)), { recursive: true });
-      writeFileSync(join(root, nested), '');
+      writeFileSync(join(root, nested), 'non-empty-binary');
       expect(hasUnpackedEntry(root, entry)).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -385,11 +390,42 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
     }
   });
 
-  it('★ verifyArtifactAt 对合成 macOS 产物布局（framework 快照与 .lproj）校验可过也可红', () => {
+  it('★ verifyArtifactAt 对合成 macOS 产物布局（framework/helper/Mach-O 架构与 .lproj）校验可过也可红', () => {
+    function makeMachOHeader(arch: 'arm64' | 'x64'): Buffer {
+      const buf = Buffer.alloc(32, 0);
+      buf.writeUInt32LE(0xfeedfacf, 0);
+      buf.writeUInt32LE(arch === 'arm64' ? 0x0100000c : 0x01000007, 4);
+      return buf;
+    }
+    function makeFatMachOHeader(archs: Array<'arm64' | 'x64'>, truncateSlice = false): Buffer {
+      const headerSize = 8 + archs.length * 20;
+      const slices = archs.map((arch) => makeMachOHeader(arch));
+      const totalSize = headerSize + archs.length * 32 - (truncateSlice ? 16 : 0);
+      const buf = Buffer.alloc(totalSize, 0);
+      buf.writeUInt32BE(0xcafebabe, 0);
+      buf.writeUInt32BE(archs.length, 4);
+      archs.forEach((arch, idx) => {
+        const off = headerSize + idx * 32;
+        buf.writeUInt32BE(arch === 'arm64' ? 0x0100000c : 0x01000007, 8 + idx * 20);
+        buf.writeUInt32BE(off, 8 + idx * 20 + 8);
+        buf.writeUInt32BE(32, 8 + idx * 20 + 12);
+        if (!truncateSlice || off + 32 <= totalSize) {
+          slices[idx]!.copy(buf, off);
+        }
+      });
+      return buf;
+    }
+
     const outDir = mkdtempSync(join(tmpdir(), 'pack-mac-verify-'));
     try {
-      const files = [
+      const binaryFiles = [
         'CyberSlots.app/Contents/MacOS/CyberSlots',
+        ...requiredDarwinFrameworkBinariesFor('CyberSlots', 'darwin'),
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty-darwin-arm64/pty.node',
+        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty-darwin-arm64/spawn-helper',
+      ];
+      const dataFiles = [
+        'CyberSlots.app/Contents/Info.plist',
         'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/icudtl.dat',
         'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/resources.pak',
         'CyberSlots.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/chrome_100_percent.pak',
@@ -399,10 +435,12 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
         'CyberSlots.app/Contents/Resources/relay-server/relay.js',
         'CyberSlots.app/Contents/Resources/icon.png',
         'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty/package.json',
-        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty-darwin-arm64/pty.node',
-        'CyberSlots.app/Contents/Resources/app.asar.unpacked/node_modules/@lydell/node-pty-darwin-arm64/spawn-helper',
       ];
-      for (const rel of files) {
+      for (const rel of binaryFiles) {
+        mkdirSync(dirname(join(outDir, rel)), { recursive: true });
+        writeFileSync(join(outDir, rel), makeMachOHeader('arm64'));
+      }
+      for (const rel of dataFiles) {
         mkdirSync(dirname(join(outDir, rel)), { recursive: true });
         writeFileSync(join(outDir, rel), 'x');
       }
@@ -412,8 +450,46 @@ describe('pack-target：electron-builder 真实解析后的有效配置', () => 
       );
 
       expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'arm64')).not.toThrow();
+
       // 缺少 x64 原生二进制与 x86_64 快照时，按 x64 校验必须红（防跨架构假绿）。
       expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'x64')).toThrow(/产物不完整/u);
+
+      // 1 字节假桩 / 非 Mach-O 二进制在 requireMachO 下必须红。
+      const stubPath = join(outDir, 'CyberSlots.app/Contents/MacOS/CyberSlots');
+      expect(validateBinaryFile(stubPath, 'arm64', { requireMachO: true }).ok).toBe(true);
+      writeFileSync(stubPath, 'x');
+      expect(validateBinaryFile(stubPath, 'arm64', { requireMachO: true })).toEqual({
+        ok: false,
+        reason: 'invalid Mach-O binary (expected arm64)',
+      });
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'arm64')).toThrow(/invalid Mach-O binary/u);
+
+      // 错误架构 Mach-O（x64 塞进 arm64 包）必须红；Fat Universal 二进制含 arm64+x64 切片则通过。
+      writeFileSync(stubPath, makeMachOHeader('x64'));
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'arm64')).toThrow(/Mach-O arch mismatch/u);
+      writeFileSync(stubPath, makeFatMachOHeader(['arm64', 'x64']));
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'arm64')).not.toThrow();
+
+      // FAT 头完整但 arm64 slice 被截断超出 EOF，以及 thin 宣称超出 EOF 的 load commands 都必须红。
+      writeFileSync(stubPath, makeFatMachOHeader(['arm64', 'x64'], true));
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'arm64')).toThrow(/invalid Mach-O binary/u);
+      const badLoadCmdThin = makeMachOHeader('arm64');
+      badLoadCmdThin.writeUInt32LE(4, 16);
+      badLoadCmdThin.writeUInt32LE(512, 20);
+      writeFileSync(stubPath, badLoadCmdThin);
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'arm64')).toThrow(/invalid Mach-O binary/u);
+
+      // 0 字节主程序与缺少 Helper 二进制都必须红。
+      writeFileSync(stubPath, '');
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'arm64')).toThrow(/empty file/u);
+      writeFileSync(stubPath, makeMachOHeader('arm64'));
+
+      const gpuHelper = join(outDir, requiredDarwinFrameworkBinariesFor('CyberSlots', 'darwin')[3]!);
+      rmSync(gpuHelper);
+      expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'arm64')).toThrow(/Helper \(GPU\)/u);
+      mkdirSync(dirname(gpuHelper), { recursive: true });
+      writeFileSync(gpuHelper, makeMachOHeader('arm64'));
+
       // 删掉关键 sidecar 资产也必须红。
       rmSync(join(outDir, 'CyberSlots.app/Contents/Resources/computer-sidecar/DesktopSidecar.js'));
       expect(() => verifyArtifactAt(outDir, PACK_TARGETS.darwin, 'arm64')).toThrow(/DesktopSidecar\.js/u);

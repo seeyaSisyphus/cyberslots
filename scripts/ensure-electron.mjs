@@ -35,7 +35,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { requiredElectronRuntimeFilesFor } from './pack-target.mjs';
+import { requiredDarwinFrameworkBinariesFor, requiredElectronRuntimeFilesFor, validateBinaryFile } from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const QUIET = process.argv.includes('--quiet');
@@ -130,16 +130,21 @@ export function requiredRuntimeResourcesFor(plat = effectivePlatform(), arch = e
 function isReady() {
   const plat = effectivePlatform();
   const arch = effectiveArch();
+  const darwin = isDarwinPlatform(plat);
+  const expectedArch = darwin ? arch : undefined;
   const pkgVersion = JSON.parse(readFileSync(join(ELECTRON_DIR, 'package.json'), 'utf8')).version;
   const distVersion = readOrNull(join(distRoot(), 'version'));
   if (!distVersion || distVersion.trim().replace(/^v/, '') !== pkgVersion) return false;
   if ((readOrNull(join(ELECTRON_DIR, 'path.txt')) ?? '').trim() !== platformPath()) return false;
-  if (!existsSync(join(distRoot(), platformPath()))) return false;
-  if (isDarwinPlatform(plat) && !existsSync(join(distRoot(), 'Electron.app', 'Contents', 'Info.plist'))) {
-    return false;
+  if (!validateBinaryFile(join(distRoot(), platformPath()), expectedArch, { requireMachO: darwin }).ok) return false;
+  if (darwin) {
+    if (!validateBinaryFile(join(distRoot(), 'Electron.app', 'Contents', 'Info.plist')).ok) return false;
+    for (const rel of requiredDarwinFrameworkBinariesFor('Electron', plat)) {
+      if (!validateBinaryFile(join(distRoot(), rel), expectedArch, { requireMachO: true }).ok) return false;
+    }
   }
   const resRoot = runtimeResourcesRoot(plat);
-  return requiredRuntimeResourcesFor(plat, arch).every((f) => existsSync(join(resRoot, f)));
+  return requiredRuntimeResourcesFor(plat, arch).every((f) => validateBinaryFile(join(resRoot, f)).ok);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

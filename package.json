@@ -78,7 +78,10 @@
     "dist:mac": "node scripts/dist.mjs --mac",
     "dist:installer": "node scripts/dist.mjs --installer",
     "dist:portable": "node scripts/dist.mjs --portable",
-    "engine:fixture:privacy": "node scripts/engine-fixture-privacy-guard.mjs"
+    "engine:fixture:privacy": "node scripts/engine-fixture-privacy-guard.mjs",
+    "privacy:guard": "node scripts/repo-pii-guard.mjs",
+    "privacy:selftest": "node scripts/repo-pii-guard.mjs --selftest",
+    "privacy:baseline": "node scripts/repo-pii-guard.mjs --update-baseline"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "0.23.0",

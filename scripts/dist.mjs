@@ -65,11 +65,13 @@ import {
   appOutDirNameFor,
   hasUnpackedEntry,
   nativeUnpackedEntriesFor,
+  requiredDarwinFrameworkBinariesFor,
   requiredElectronRuntimeFilesFor,
   requiredExtraResourcesFor,
   resolveEffectiveArchs,
   resolvePackTarget,
   resolveProfile,
+  validateBinaryFile,
 } from './pack-target.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -669,11 +671,38 @@ export function verifyArtifactAt(outDir, target, arch) {
         `builder 是否真的带上了 ${target.builderFlag}，然后重跑 ${rerun}`,
     );
   }
-  const missing = [target.executableRelative ?? target.executableName, ...requiredRuntimeFilesFor(target, arch)].filter(
-    (f) => !existsSync(join(outDir, f)),
-  );
+  const isDarwin = target.platform === 'darwin';
+  const expectedBinaryArch = isDarwin ? arch : undefined;
+  const binaryChecks = [
+    target.executableRelative ?? target.executableName,
+    ...requiredDarwinFrameworkBinariesFor('CyberSlots', target.platform),
+  ];
+  const missing = [];
+  for (const f of binaryChecks) {
+    const res = validateBinaryFile(join(outDir, f), expectedBinaryArch, { requireMachO: isDarwin });
+    if (!res.ok) missing.push(res.reason === 'missing' ? f : `${f} (${res.reason})`);
+  }
+  if (isDarwin) {
+    const plistRes = validateBinaryFile(join(outDir, 'CyberSlots.app/Contents/Info.plist'));
+    if (!plistRes.ok) {
+      missing.push(
+        plistRes.reason === 'missing'
+          ? 'CyberSlots.app/Contents/Info.plist'
+          : `CyberSlots.app/Contents/Info.plist (${plistRes.reason})`,
+      );
+    }
+  }
+  for (const f of requiredRuntimeFilesFor(target, arch)) {
+    const res = validateBinaryFile(join(outDir, f));
+    if (!res.ok) missing.push(res.reason === 'missing' ? f : `${f} (${res.reason})`);
+  }
   // 必须动态读取目标平台（与架构）的 nativeUnpackedEntries，避免跨平台/跨架构误验。
-  missing.push(...nativeUnpackedEntriesFor(target, arch).filter((f) => !hasUnpackedEntry(outDir, f)));
+  for (const f of nativeUnpackedEntriesFor(target, arch)) {
+    const requireMachO = isDarwin && !f.endsWith('.json');
+    if (!hasUnpackedEntry(outDir, f, expectedBinaryArch, { requireMachO })) {
+      missing.push(f);
+    }
+  }
   // locales 非空：Windows/Linux 是 locales/*.pak，macOS 是 Electron Framework Resources/*.lproj。
   const localesDir = join(outDir, target.localesRelative ?? 'locales');
   const localeSuffix = target.localeEntrySuffix ?? '.pak';
