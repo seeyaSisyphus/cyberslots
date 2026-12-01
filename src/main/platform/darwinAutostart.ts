@@ -131,7 +131,7 @@ export function parseLaunchAgentPlist(xml: string): ParsedLaunchAgent | null {
     label: labelMatch?.[1] !== undefined ? unescapePlistString(labelMatch[1]) : undefined,
     programArguments,
     disabled: disabledMatch?.[1]?.toLowerCase() === 'true',
-    runAtLoad: runAtLoadMatch?.[1] ? runAtLoadMatch[1].toLowerCase() === 'true' : true,
+    runAtLoad: Boolean(runAtLoadMatch?.[1] && runAtLoadMatch[1].toLowerCase() === 'true'),
   };
 }
 
@@ -166,29 +166,45 @@ function resolvePorts(overrides: Partial<DarwinAutostartPorts> = {}) {
   };
 }
 
-/** Query whether macOS LaunchAgent autostart is currently enabled. */
-export function darwinAutostartEnabled(overrides: Partial<DarwinAutostartPorts> = {}): boolean {
+/** Query whether the LaunchAgent plist file exists regardless of launchd disabled state. */
+export function hasDarwinAutostartPlist(overrides: Partial<DarwinAutostartPorts> = {}): boolean {
+  const ports = resolvePorts(overrides);
+  return ports.existsSync(darwinLaunchAgentPath(ports.homeDir));
+}
+
+export type DarwinAutostartState = 'enabled' | 'disabled' | 'unknown';
+
+/** Query tri-state macOS LaunchAgent autostart status without equating launchd failure with enabled. */
+export function darwinAutostartState(overrides: Partial<DarwinAutostartPorts> = {}): DarwinAutostartState {
   const ports = resolvePorts(overrides);
   const plistPath = darwinLaunchAgentPath(ports.homeDir);
-  if (!ports.existsSync(plistPath)) return false;
+  if (!ports.existsSync(plistPath)) return 'disabled';
 
   let text = '';
   try {
     text = ports.readFileSync(plistPath, 'utf8');
   } catch {
-    return false;
+    return 'unknown';
   }
   const parsed = parseLaunchAgentPlist(text);
-  if (!parsed || parsed.disabled || !parsed.runAtLoad) return false;
+  if (!parsed) return 'unknown';
+  if (parsed.disabled || !parsed.runAtLoad) return 'disabled';
 
   const domain = guiDomain(ports);
-  if (domain && (ports.platform === 'darwin' || overrides.execLaunchctl)) {
+  if (ports.platform === 'darwin' || overrides.execLaunchctl) {
+    if (!domain) return 'unknown';
     const res = ports.execLaunchctl(['print-disabled', domain]);
-    if (res.ok && isLaunchAgentDisabledOverride(res.stdout, ports.label)) {
-      return false;
+    if (!res.ok) return 'unknown';
+    if (isLaunchAgentDisabledOverride(res.stdout, ports.label)) {
+      return 'disabled';
     }
   }
-  return true;
+  return 'enabled';
+}
+
+/** Query whether macOS LaunchAgent autostart is currently enabled. */
+export function darwinAutostartEnabled(overrides: Partial<DarwinAutostartPorts> = {}): boolean {
+  return darwinAutostartState(overrides) === 'enabled';
 }
 
 /** Enable or disable macOS LaunchAgent autostart cleanly without killing the active app process. */
@@ -199,17 +215,66 @@ export function setDarwinAutostartEnabled(
   const ports = resolvePorts(overrides);
   const plistPath = darwinLaunchAgentPath(ports.homeDir);
   const domain = guiDomain(ports);
+  const activeDomain = ports.platform === 'darwin' || Boolean(overrides.execLaunchctl);
+
+  if (activeDomain && !domain) {
+    throw new Error(`launchctl ${enabled ? 'enable' : 'disable'} failed for ${ports.label}: GUI domain unavailable`);
+  }
+
+  let hadPrevious = false;
+  let previousContent: string | undefined;
+  if (ports.existsSync(plistPath)) {
+    hadPrevious = true;
+    try {
+      previousContent = ports.readFileSync(plistPath, 'utf8');
+    } catch {
+      previousContent = undefined;
+    }
+  }
+
+  if (hadPrevious && previousContent === undefined) {
+    throw new Error(`Cannot safely replace unreadable LaunchAgent plist: ${plistPath}`);
+  }
+
+  const rollbackPlist = (opError: unknown): never => {
+    let rbMsg = '';
+    try {
+      if (hadPrevious) {
+        if (previousContent !== undefined) {
+          ports.mkdirSync(dirname(plistPath), { recursive: true });
+          ports.writeFileAtomicSync(plistPath, previousContent);
+        } else {
+          rbMsg = 'previous plist was unreadable before mutation';
+        }
+      } else if (ports.existsSync(plistPath)) {
+        ports.rmSync(plistPath, { force: true });
+      }
+    } catch (rbErr) {
+      rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+    }
+    if (rbMsg) {
+      const baseMsg = opError instanceof Error ? opError.message : String(opError);
+      log.error('app.autostart', 'failed to rollback LaunchAgent plist after launchctl error', {
+        plistPath,
+        rollbackError: rbMsg,
+      });
+      throw new Error(`${baseMsg}; plist rollback failed (${plistPath}): ${rbMsg}`);
+    }
+    throw opError;
+  };
 
   if (enabled) {
     ports.mkdirSync(dirname(plistPath), { recursive: true });
     ports.writeFileAtomicSync(plistPath, buildLaunchAgentPlist(ports.execPath, ports.label));
-    if (domain && (ports.platform === 'darwin' || overrides.execLaunchctl)) {
+    if (activeDomain && domain) {
       const enableRes = ports.execLaunchctl(['enable', `${domain}/${ports.label}`]);
       if (!enableRes.ok) {
+        const stderr = enableRes.stderr || 'unknown launchctl error';
         log.warn('app.autostart', 'launchctl enable reported error', {
           label: ports.label,
-          stderr: enableRes.stderr,
+          stderr,
         });
+        rollbackPlist(new Error(`launchctl enable failed for ${ports.label}: ${stderr}`));
       }
       // Do NOT `bootout` + `bootstrap`: if this app was launched by launchd, `bootout`
       // terminates the current process, and `bootstrap` with RunAtLoad immediately spawns
@@ -223,42 +288,34 @@ export function setDarwinAutostartEnabled(
   if (ports.existsSync(plistPath)) {
     ports.rmSync(plistPath, { force: true });
   }
-  if (domain && (ports.platform === 'darwin' || overrides.execLaunchctl)) {
+  if (activeDomain && domain) {
     const disableRes = ports.execLaunchctl(['disable', `${domain}/${ports.label}`]);
     if (!disableRes.ok) {
+      const stderr = disableRes.stderr || 'unknown launchctl error';
       log.warn('app.autostart', 'launchctl disable reported error', {
         label: ports.label,
-        stderr: disableRes.stderr,
+        stderr,
       });
+      rollbackPlist(new Error(`launchctl disable failed for ${ports.label}: ${stderr}`));
     }
   }
 }
 
 /**
  * Self-heal existing LaunchAgent plist when the app bundle path moved/upgraded.
- * Never resurrects missing or disabled autostart entries.
+ * Never resurrects missing, disabled, or `unknown` (e.g. launchctl failure) autostart entries.
  */
 export function healDarwinAutostart(overrides: Partial<DarwinAutostartPorts> = {}): boolean {
   const ports = resolvePorts(overrides);
+  if (darwinAutostartState(overrides) !== 'enabled') return false;
   const plistPath = darwinLaunchAgentPath(ports.homeDir);
-  if (!ports.existsSync(plistPath)) return false;
-
-  let text = '';
+  let parsed: ParsedLaunchAgent | null = null;
   try {
-    text = ports.readFileSync(plistPath, 'utf8');
+    parsed = parseLaunchAgentPlist(ports.readFileSync(plistPath, 'utf8'));
   } catch {
     return false;
   }
-  const parsed = parseLaunchAgentPlist(text);
-  if (!parsed || parsed.disabled || !parsed.runAtLoad) return false;
-
-  const domain = guiDomain(ports);
-  if (domain && (ports.platform === 'darwin' || overrides.execLaunchctl)) {
-    const res = ports.execLaunchctl(['print-disabled', domain]);
-    if (res.ok && isLaunchAgentDisabledOverride(res.stdout, ports.label)) {
-      return false;
-    }
-  }
+  if (!parsed) return false;
 
   if (parsed.programArguments[0] === ports.execPath) return false;
   ports.writeFileAtomicSync(plistPath, buildLaunchAgentPlist(ports.execPath, ports.label));

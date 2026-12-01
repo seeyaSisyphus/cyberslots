@@ -51,44 +51,50 @@ export function browserSpecs(): BrowserSpec[] {
       });
     }
   } else if (process.platform === 'darwin') {
-    specs.push(
-      {
-        label: 'Chrome',
-        exe: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-        profileDir: join(home, 'Library', 'Application Support', 'Google', 'Chrome'),
-        kind: 'chrome',
-      },
+    const appRoots = home ? ['/Applications', join(home, 'Applications')] : ['/Applications'];
+    const darwinBrowsers: Array<{
+      label: string;
+      app: string;
+      bin: string;
+      profile: string[];
+      kind: BrowserSpec['kind'];
+    }> = [
+      { label: 'Chrome', app: 'Google Chrome.app', bin: 'Google Chrome', profile: ['Google', 'Chrome'], kind: 'chrome' },
       {
         label: 'Chrome Beta',
-        exe: '/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta',
-        profileDir: join(home, 'Library', 'Application Support', 'Google', 'Chrome Beta'),
+        app: 'Google Chrome Beta.app',
+        bin: 'Google Chrome Beta',
+        profile: ['Google', 'Chrome Beta'],
         kind: 'chrome',
       },
       {
         label: 'Chrome Canary',
-        exe: '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
-        profileDir: join(home, 'Library', 'Application Support', 'Google', 'Chrome Canary'),
+        app: 'Google Chrome Canary.app',
+        bin: 'Google Chrome Canary',
+        profile: ['Google', 'Chrome Canary'],
         kind: 'chrome',
       },
-      {
-        label: 'Chromium',
-        exe: '/Applications/Chromium.app/Contents/MacOS/Chromium',
-        profileDir: join(home, 'Library', 'Application Support', 'Chromium'),
-        kind: 'chromium',
-      },
+      { label: 'Chromium', app: 'Chromium.app', bin: 'Chromium', profile: ['Chromium'], kind: 'chromium' },
       {
         label: 'Brave',
-        exe: '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
-        profileDir: join(home, 'Library', 'Application Support', 'BraveSoftware', 'Brave-Browser'),
+        app: 'Brave Browser.app',
+        bin: 'Brave Browser',
+        profile: ['BraveSoftware', 'Brave-Browser'],
         kind: 'chromium',
       },
-      {
-        label: 'Edge',
-        exe: '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-        profileDir: join(home, 'Library', 'Application Support', 'Microsoft Edge'),
-        kind: 'edge',
-      },
-    );
+      { label: 'Edge', app: 'Microsoft Edge.app', bin: 'Microsoft Edge', profile: ['Microsoft Edge'], kind: 'edge' },
+    ];
+    for (const browser of darwinBrowsers) {
+      const profileDir = join(home, 'Library', 'Application Support', ...browser.profile);
+      for (const root of appRoots) {
+        specs.push({
+          label: browser.label,
+          exe: join(root, browser.app, 'Contents', 'MacOS', browser.bin),
+          profileDir,
+          kind: browser.kind,
+        });
+      }
+    }
   } else {
     specs.push(
       { label: 'Chrome', exe: '/usr/bin/google-chrome', profileDir: join(home, '.config', 'google-chrome'), kind: 'chrome' },

@@ -3,7 +3,7 @@
  * Window management, single-instance lock, engine lifecycle & cleanup.
  */
 
-import { app, BrowserWindow, dialog, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, powerMonitor, shell, Tray, webContents } from 'electron';
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
 import { copyFileSync, existsSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -11,7 +11,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import { logDataDirResolution, processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
-import { kimiHomeDir } from './config/engineConfigs';
+import { invalidateEngineConfigVersionCache, kimiHomeDir } from './config/engineConfigs';
 import { migrateDataDirSchemas, VERSIONED_FILES } from './config/schemaVersion';
 
 import { SettingsStore } from './config/settings';
@@ -44,6 +44,7 @@ import { DirectUsageRecorder } from './usage/directUsage';
 import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter, notificationCenter } from './notify/NotificationCenter';
 import { ensureContextMenuRegistration } from './platform/contextMenu';
+import { initManagedChildrenRegistry } from './platform/processOwnership';
 import { setPersistErrorNotifier } from './util/atomicFile';
 import { attachRemoteProjectionSubscriber, initRemoteSafely, registerRemoteIpc, seedRemoteInitialQueues } from './remote';
 import { createApplicationServices } from './composition/application';
@@ -74,7 +75,7 @@ import { getDeviceMonitor } from './system/deviceMonitor';
 import { createDiagnosisTrigger } from './system/diagnostics';
 import { deviceMonitorConfigFromUser } from '@shared/deviceMetrics';
 import { handleIpc } from './util/ipcHandle';
-import { registerIpc } from './ipc';
+import { invalidateEngineConfigsSnapshot, registerIpc } from './ipc';
 import { XAgentTaskStore } from './xagent/XAgentTaskStore';
 import { XAgentService } from './xagent/XAgentService';
 import { AgentsMcpProvider } from './xagent/agentsMcpProvider';
@@ -83,23 +84,22 @@ import { engineTurnSettleQuietMs } from '@shared/engineCapabilities';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
 import {
-  decideExternalFolderDelivery,
   decideLockFailureAction,
   EXTERNAL_FOLDER_FALLBACK_WINDOW_MS,
   externalFolderLockPayload,
-  initialDeliveryState,
   isSweptArgv,
   readExternalFolderSource,
   readExternalFolderTarget,
-  type DeliveryState,
   type ExternalFolderSource,
 } from './externalFolderGate';
+import { ExternalFolderDeliveryQueue } from './externalFolderDelivery';
 import { executableDir, pickExternalFolder, resolveSecondInstanceFolder } from './externalFolderTarget';
 import { TITLEBAR_HEIGHT, WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesWcoOverlay } from './windowTheme';
-import { installAppMenu } from './appMenu';
+import { installAppMenu, routeSelectAll } from './appMenu';
 import { clearSystemNodeCache } from './engine/systemNode';
+import { invalidateAllCliVersionProbes } from './engine/cliVersionProbe';
 import { invalidateAntigravityCliPresence } from './engine/antigravity/resolveAntigravity';
-import { applyDarwinStaticPathFallback, hydrateDarwinLoginShellEnv } from './platform/loginShellPath';
+import { applyDarwinStaticPathFallback, hydrateDarwinLoginShellEnv, setDarwinLoginShellEnvReady } from './platform/loginShellPath';
 import {
   applyZoom,
   attachWindowBoundsPersistence,
@@ -134,7 +134,8 @@ applyDarwinStaticPathFallback();
 // 数据目录解析（自定义指针 → 默认）：dev 与打包版统一默认 %APPDATA%\CyberSlots。
 // 目标目录不存在会自动创建。必须在 app ready 之前设置（否则 userData
 // 已被锁定到默认 userData）。
-resolveUserDataDir();
+const resolvedUserDataDir = resolveUserDataDir();
+initManagedChildrenRegistry(resolvedUserDataDir);
 // 持久化版本迁移：必须**先于**任何存储读取 —— 否则存储读到的是未迁移的旧结构，
 // 正是「旧数据被按新语义静默解读」这类无异常错误的成因（见 config/schemaVersion.ts）。
 // 失败不阻断启动：单文件坏了记日志跳过，交各存储既有的「留证 + 回退默认」流程。
@@ -199,6 +200,28 @@ let quitting = false;
 let osSessionEnding = false;
 let quitConfirmation: QuitConfirmation | undefined;
 let quitFlow: QuitFlow | undefined;
+let quitCopy: ReturnType<typeof buildQuitDialogCopy> | undefined;
+
+function buildQuitDialogCopy() {
+  return {
+    title: L('赛博老虎机', 'CyberSlots'),
+    message: L('退出 CyberSlots？', 'Quit CyberSlots?'),
+    active: L(
+      '有任务尚未结束（当前回合、子代理、后台任务、赛马、引擎升级或排队消息）。退出会中断正在执行的工作。',
+      'Work is still in progress (a running turn, subagent, background task, race, engine update, or queued message). Quitting will interrupt it.',
+    ),
+    scheduled: L(
+      '应用关闭期间，已启用的定时任务不会运行。',
+      'Enabled scheduled tasks will not run while the application is closed.',
+    ),
+    both: L(
+      '有任务尚未结束；应用关闭期间，已启用的定时任务也不会运行。退出会中断正在执行的工作。',
+      'Work is still in progress, and enabled scheduled tasks will not run while the application is closed. Quitting will interrupt the running work.',
+    ),
+    quit: L('退出', 'Quit'),
+    cancel: L('取消', 'Cancel'),
+  };
+}
 
 function relaunchApp(): void {
   app.relaunch();
@@ -241,9 +264,10 @@ function createWindow(appSettings: AppSettings): void {
     ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 14, y: 12 } } : {}),
     webPreferences: {
       preload: join(import.meta.dirname, '../preload/index.cjs'),
-      // 首帧主题：把建窗时已解析的明暗传下去，preload 在页面脚本执行前
-      // 同步挂 <html data-mode>，避免首帧按 :root 浅色兜底绘制后二次切换。
-      additionalArguments: [`--cs-theme=${appearance.mode}`],
+      // 首帧主题与缩放：把建窗时已解析的明暗与 zoom 传下去，preload 在页面脚本执行前
+      // 同步挂 <html data-mode> 与 `--cs-zoom`，避免首帧浅色闪烁与 macOS 红绿灯安全区跳变。
+      zoomFactor: clampZoom(appSettings.zoomFactor),
+      additionalArguments: [`--cs-theme=${appearance.mode}`, `--cs-zoom=${clampZoom(appSettings.zoomFactor)}`],
       sandbox: false,
       contextIsolation: true,
       nodeIntegration: false,
@@ -277,6 +301,9 @@ function createWindow(appSettings: AppSettings): void {
     win.webContents.on('did-finish-load', () => {
       applyZoom(win, store);
       syncMainZoomCss(win, store);
+      if (externalFolderDelivery.size > 0 || pendingShowExternalFolder) {
+        queueMicrotask(() => replayPendingExternalFolders());
+      }
     });
     // 窗口重开/重载后回放子代理配置的待生效状态：主进程内存态不主动推，
     // 设置页的状态行会凭空消失，落地时的「已生效」反馈也会丢。
@@ -407,7 +434,19 @@ const SELF_APP_PATHS: readonly string[] = [safeAppPath(), executableDir(process.
  */
 const SELF_LAUNCH_FOLDER: string | null = extractFolderFromArgv(process.argv);
 
-let pendingExternalFolder: string | null = null;
+const externalFolderDelivery = new ExternalFolderDeliveryQueue((folder, reason, elapsedMs) => {
+  log.info('app.startup', 'duplicate external folder event suppressed', {
+    folder,
+    reason,
+    elapsedMs,
+    fallbackWindowMs: EXTERNAL_FOLDER_FALLBACK_WINDOW_MS,
+  });
+});
+let pendingShowExternalFolder = false;
+
+function enqueueExternalFolder(folder: string, source: ExternalFolderSource | null): void {
+  externalFolderDelivery.enqueue(folder, source);
+}
 
 /**
  * 本进程的身份标记。`bootId` 每次进程启动唯一：同一次启动内 requestSingleInstanceLock
@@ -418,7 +457,7 @@ let pendingExternalFolder: string | null = null;
  */
 const BOOT_ID = `${process.pid}-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
 /** 本进程是否为单实例自愈链 relaunch 的产物（argv 带 --cs-swept）。 */
-const IS_SWEPT_DESCENDANT = process.argv.includes('--cs-swept');
+const IS_SWEPT_DESCENDANT = isSweptArgv(process.argv);
 const SELF_SOURCE: ExternalFolderSource = { bootId: BOOT_ID, sweptDescendant: IS_SWEPT_DESCENDANT };
 /**
  * 冷启动**自身** argv 携带的外部文件夹来源。刻意不带 swept 标记：能走到
@@ -436,32 +475,87 @@ const SELF_COLD_LAUNCH_SOURCE: ExternalFolderSource = { bootId: BOOT_ID, sweptDe
  * 击穿，重复投递 openExternalFolder 会把用户已创建并进入的新会话硬拉回新建会话页
  * （activeSessionId 被重置为 null）。窗口聚焦（showMainWindow）不去重。
  */
-let deliveryState: DeliveryState = initialDeliveryState();
-
-function sendExternalFolderToRenderer(folder: string, source: ExternalFolderSource | null = null): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  const now = Date.now();
-  const decision = decideExternalFolderDelivery(deliveryState, { folder, source }, now);
-  if (!decision.deliver) {
-    log.info('app.startup', 'duplicate external folder event suppressed', {
-      folder,
-      reason: decision.reason,
-      // 首事件即被抑制（如 swept 回声先到）时 at 仍为 0，差值会是从纪元起的巨值；
-      // 此时省略该字段，避免日志误导排查。
-      elapsedMs: deliveryState.at > 0 ? now - deliveryState.at : undefined,
-      fallbackWindowMs: EXTERNAL_FOLDER_FALLBACK_WINDOW_MS,
-    });
-    return;
+function flushPendingExternalFolders(): void {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) return;
+  if (pendingShowExternalFolder) {
+    pendingShowExternalFolder = false;
+    showMainWindow();
   }
-  deliveryState = decision.state;
-  mainWindow.webContents.send(IPC.appOpenExternalFolder, folder);
+  externalFolderDelivery.flush((delivery) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.appOpenExternalFolder, delivery);
+  });
 }
+
+function replayPendingExternalFolders(): void {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) return;
+  if (pendingShowExternalFolder) {
+    pendingShowExternalFolder = false;
+    showMainWindow();
+  }
+  externalFolderDelivery.replayPending((delivery) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.appOpenExternalFolder, delivery);
+  });
+}
+
+function queueOrSendExternalFolder(folder: string, source: ExternalFolderSource | null = null): void {
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.isLoading()) pendingShowExternalFolder = true;
+  enqueueExternalFolder(folder, source);
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) return;
+  showMainWindow();
+  flushPendingExternalFolders();
+}
+
+ipcMain.on(IPC.appOpenExternalFolderAck, (event, id: unknown) => {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return;
+  if (typeof id === 'number') externalFolderDelivery.ack(id);
+});
+ipcMain.on(IPC.appSelectAllFallback, (event) => {
+  if (!event.sender.isDestroyed()) event.sender.selectAll();
+});
 
 
 function focusSession(sessionId: string): void {
   showMainWindow();
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(IPC.sessionActivate, sessionId);
+  }
+}
+
+function applyAppMenu(lang: string): void {
+  const withMainWindow = (fn: (win: BrowserWindow) => void): void => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      if (settingsStore) createWindow(settingsStore.get());
+      else return;
+    }
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) return;
+    showMainWindow();
+    if (win.webContents.isLoading()) {
+      win.webContents.once('did-finish-load', () => {
+        if (!win.isDestroyed()) fn(win);
+      });
+    } else {
+      fn(win);
+    }
+  };
+  try {
+    installAppMenu({
+      isDev,
+      lang,
+      onOpenSettings: () =>
+        withMainWindow((win) => {
+          void win.webContents
+            .executeJavaScript("window.dispatchEvent(new CustomEvent('cyberslots:open-settings'))")
+            .catch(() => undefined);
+        }),
+      onNewChat: () => withMainWindow((win) => win.webContents.send(IPC.appNewChat)),
+      onRestart: relaunchApp,
+      onSelectAll: () => {
+        routeSelectAll(webContents.getFocusedWebContents(), mainWindow?.webContents);
+      },
+    });
+  } catch (err) {
+    log.error('app.menu', 'install app menu failed', undefined, err);
   }
 }
 
@@ -472,12 +566,52 @@ function trayNewChat(): void {
   }
 }
 
+function listTrayRunningSessions(): ReturnType<SessionManager['list']> {
+  const all = sessions?.list() ?? [];
+  return all.filter(
+    (m) =>
+      m.derivedKind !== 'xagent' &&
+      (m.status === 'running' ||
+        m.status === 'starting' ||
+        m.status === 'awaiting' ||
+        isBackgroundRunning(m.status, sessions?.backgroundCountsFor(m.id), false, sessions?.backgroundTasksSnapshot(m.id)?.tasks)),
+  );
+}
+
 function stopRunningSessions(): void {
-  const running = (sessions?.list() ?? []).filter((m) => m.status === 'running' || m.status === 'starting' || m.status === 'awaiting');
+  const running = listTrayRunningSessions();
+  const ops: Array<Promise<unknown>> = [];
   for (const meta of running) {
-    void sessions?.cancel(meta.id);
+    const turnActive = meta.status === 'running' || meta.status === 'starting' || meta.status === 'awaiting';
+    if (turnActive && sessions) {
+      ops.push(sessions.cancel(meta.id).catch((err) => log.warn('app.tray', 'session cancel failed', { sessionId: meta.id }, err)));
+    }
+    const bgTaskIds = (sessions?.backgroundTasksSnapshot(meta.id)?.tasks ?? [])
+      .filter((t) => t.status === 'pending' || t.status === 'running' || t.status === 'waiting')
+      .map((t) => t.id);
+    if (bgTaskIds.length > 0 && sessions) {
+      ops.push(
+        sessions.cancelSubagents(meta.id, bgTaskIds).then(
+          async (res) => {
+            if (res.failed > 0) {
+              log.warn('app.tray', 'background subagent cancel reported failures', { sessionId: meta.id, failed: res.failed });
+              if (!turnActive) await sessions?.cancel(meta.id);
+            }
+          },
+          async (err) => {
+            log.warn('app.tray', 'background subagent cancel rejected, falling back to session cancel', { sessionId: meta.id }, err);
+            if (!turnActive) await sessions?.cancel(meta.id);
+          },
+        ),
+      );
+    } else if (!turnActive && sessions) {
+      ops.push(sessions.cancel(meta.id).catch((err) => log.warn('app.tray', 'session cancel failed', { sessionId: meta.id }, err)));
+    }
   }
   refreshTrayMenu();
+  if (ops.length > 0) {
+    void Promise.allSettled(ops).finally(() => refreshTrayMenu());
+  }
 }
 
 /** 托盘菜单 = 显示窗口 / 新建会话 / 最近会话 / 运行中任务 / 重启 / 退出。 */
@@ -490,14 +624,7 @@ function refreshTrayMenu(): void {
     .filter((m) => !m.archived && !m.sidechat && !m.raceId && m.derivedKind !== 'xagent')
     .sort((a, b) => t(b) - t(a))
     .slice(0, 5);
-  const running = all.filter(
-    (m) =>
-      m.derivedKind !== 'xagent' &&
-      (m.status === 'running' ||
-        m.status === 'starting' ||
-        m.status === 'awaiting' ||
-        isBackgroundRunning(m.status, sessions?.backgroundCountsFor(m.id), false, sessions?.backgroundTasksSnapshot(m.id)?.tasks)),
-  );
+  const running = listTrayRunningSessions();
   const recentItems: Electron.MenuItemConstructorOptions[] = recent.length
     ? [
         { type: 'separator' },
@@ -570,7 +697,7 @@ function cleanupStaleLockFiles(): void {
   }
 }
 
-let earlyOpenFileFolder: string | null = null;
+const earlyOpenFileFolders: string[] = [];
 let appStarted = false;
 
 if (process.platform === 'darwin') {
@@ -587,17 +714,12 @@ if (process.platform === 'darwin') {
       return;
     }
     if (!appStarted) {
-      earlyOpenFileFolder = targetPath;
+      earlyOpenFileFolders.push(targetPath);
       return;
     }
-    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoading()) {
-      pendingExternalFolder = targetPath;
-      log.info('app.startup', 'external folder queued via open-file', { folder: targetPath });
-      return;
-    }
-    showMainWindow();
-    sendExternalFolderToRenderer(targetPath, { bootId: `open-file-${Date.now()}`, sweptDescendant: false });
-    log.info('app.startup', 'external folder received via open-file', { folder: targetPath });
+    const source: ExternalFolderSource = { bootId: `open-file-${Date.now()}`, sweptDescendant: false };
+    queueOrSendExternalFolder(targetPath, source);
+    log.info('app.startup', 'external folder queued or delivered via open-file', { folder: targetPath });
   });
 }
 
@@ -676,66 +798,67 @@ if (isDev) {
 
 function startApp(): void {
   appStarted = true;
-  pendingExternalFolder = SELF_LAUNCH_FOLDER ?? earlyOpenFileFolder;
-  if (pendingExternalFolder) {
-    log.info('app.startup', 'external folder detected on cold launch', { folder: pendingExternalFolder });
+  if (SELF_LAUNCH_FOLDER) {
+    enqueueExternalFolder(SELF_LAUNCH_FOLDER, SELF_COLD_LAUNCH_SOURCE);
+    log.info('app.startup', 'external folder detected on cold launch', { folder: SELF_LAUNCH_FOLDER });
+  }
+  for (const folder of earlyOpenFileFolders.splice(0)) {
+    enqueueExternalFolder(folder, { bootId: `open-file-${Date.now()}`, sweptDescendant: false });
+    log.info('app.startup', 'external folder detected from early open-file', { folder });
   }
 
   app.on('second-instance', (_event, argv, workingDirectory, additionalData) => {
-    // 缩到托盘后主窗已隐藏：二次启动统一走 showMainWindow 唤回并抢前台。
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      showMainWindow();
-      // 目标目录**优先取广播方解析出的结果**（additionalData 不会被 Chromium 追加/重排，
-      // 且判据在产生 argv 的那个进程里跑过 —— 2026-10-14 实测：开发态命令行广播给打包版
-      // 首实例时，首实例自行解析 argv 会把开发态 appPath 当成目标目录）。
-      // 三态判据本体在 `resolveSecondInstanceFolder`（纯函数、可单测）：字段缺失才回退
-      // 本地解析，广播方明确的 `null` 不投递；载荷字符串还要过「存在且是绝对目录」校验
-      // （广播与处理之间目录可能已被删，或广播方是异常启动器发来相对/文件路径）。
-      const resolved = resolveSecondInstanceFolder({
-        payloadFolder: readExternalFolderTarget(additionalData),
-        argv,
-        selfPaths: SELF_APP_PATHS,
-        cwd: workingDirectory || process.cwd(),
+    const windowAlive = Boolean(mainWindow && !mainWindow.isDestroyed());
+    // 缩到托盘后主窗已隐藏：二次启动统一走 showMainWindow 唤回并抢前台；窗口尚未创建时先排队等 createWindow() 投递。
+    if (windowAlive) showMainWindow();
+    const resolved = resolveSecondInstanceFolder({
+      payloadFolder: readExternalFolderTarget(additionalData),
+      argv,
+      selfPaths: SELF_APP_PATHS,
+      cwd: workingDirectory || process.cwd(),
+    });
+    const folder = resolved.folder;
+    if (folder) {
+      const fromData = readExternalFolderSource(additionalData);
+      const source: ExternalFolderSource | null =
+        fromData ?? (isSweptArgv(argv) ? { bootId: 'unknown-swept', sweptDescendant: true } : null);
+      log.info('app.startup', 'external folder received via second-instance', {
+        folder,
+        targetFrom: resolved.targetFrom,
+        source: source ? (source.sweptDescendant ? 'swept-descendant' : 'instance') : 'unknown',
       });
-      const folder = resolved.folder;
-      if (folder) {
-        // 来源优先取 additionalData（argv 会被 Chromium 追加/重排，additionalData
-        // 不会）；拿不到时退回 argv 里的 --cs-swept 兜底 —— 首实例可能是未升级的
-        // 老版本，但 swept 后代必然由本程序 relaunch 追加该 flag。
-        const fromData = readExternalFolderSource(additionalData);
-        const source: ExternalFolderSource | null =
-          fromData ?? (isSweptArgv(argv) ? { bootId: 'unknown-swept', sweptDescendant: true } : null);
-        log.info('app.startup', 'external folder received via second-instance', {
-          folder,
-          targetFrom: resolved.targetFrom,
-          source: source ? (source.sweptDescendant ? 'swept-descendant' : 'instance') : 'unknown',
-        });
-        sendExternalFolderToRenderer(folder, source);
-      } else {
-        // 无目标（广播方明确报告没有 / 载荷校验不通过 / argv 也解析不出）：留痕但不投递。
-        // 旧实现在「载荷为 null」时仍会退回 argv 解析，可能选中 appPath —— 正是本轮故障。
-        log.info('app.startup', 'second-instance carried no usable external folder', {
-          targetFrom: resolved.targetFrom,
-          hadPayloadField: readExternalFolderTarget(additionalData) !== undefined,
-        });
-      }
+      queueOrSendExternalFolder(folder, source);
+    } else {
+      log.info('app.startup', 'second-instance carried no usable external folder', {
+        targetFrom: resolved.targetFrom,
+        hadPayloadField: readExternalFolderTarget(additionalData) !== undefined,
+      });
     }
   });
 
   void app.whenReady().then(async () => {
     initLogger();
     // 异步水合登录 shell PATH（不阻塞 createWindow 首屏渲染；静态目录已在 ready 前同步注入）。
-    void hydrateDarwinLoginShellEnv()
+    const loginEnvReady = hydrateDarwinLoginShellEnv()
       .then((loginEnv) => {
         if (loginEnv.applied) {
           clearSystemNodeCache();
           invalidateAntigravityCliPresence();
+          invalidateEngineConfigVersionCache();
+          invalidateAllCliVersionProbes();
+          invalidateEngineConfigsSnapshot();
           log.info('app.startup', 'darwin login shell PATH hydrated', { keys: loginEnv.extractedKeys });
         }
+        for (const win of BrowserWindow.getAllWindows()) {
+          if (!win.isDestroyed()) win.webContents.send(IPC.darwinLoginEnvReady, { applied: loginEnv.applied });
+        }
+        return loginEnv;
       })
       .catch((err) => {
         log.warn('app.startup', 'darwin login shell PATH hydrate failed', undefined, err);
+        return { applied: false, extractedKeys: [] as string[] };
       });
+    setDarwinLoginShellEnvReady(loginEnvReady);
     // 数据目录来源诊断行（解析发生在 ready 前，此处 logger 已就绪再输出）。
     logDataDirResolution();
     // 主进程最后一道网：未捕获异常/未处理 rejection 全量落日志（不退出，
@@ -813,9 +936,14 @@ function startApp(): void {
     dshCatalog.onUpdated((catalog) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.dshCatalogUpdated, catalog);
     });
-    // 启动期引擎能力检测（只发现不拉起）：KAP 通道可用性入缓存 +
-    // 日志；server spawn 留到首个 kimi KAP 会话按需进行。
-    void kapHost.detectAtStartup().catch(() => undefined);
+    // 启动期引擎能力检测（只发现不拉起）：等待 login shell PATH 水合后再探测，
+    // 避免冷启动 PATH 尚未含 Homebrew/nvm 时把 KAP 误缓存为未安装；水合应用后同步重拉 dsh 目录快照。
+    void loginEnvReady.then((loginEnv) => {
+      void kapHost?.detectAtStartup().catch(() => undefined);
+      if (loginEnv.applied) {
+        void dshCatalog.get(true).catch(() => undefined);
+      }
+    });
     terminal = new TerminalService();
     // 直连 API 用量台账（标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
@@ -1119,7 +1247,18 @@ function startApp(): void {
       settings,
       sessions,
     });
-    settings.onChanged((next, before) => domainBus.emit({ type: 'settings.changed', next, before }));
+    settings.onChanged((next, before) => {
+      if (next.language !== before.language) {
+        setMainLang(next.language);
+        if (quitCopy) Object.assign(quitCopy, buildQuitDialogCopy());
+        applyAppMenu(next.language);
+        refreshTrayMenu();
+      }
+      if (next.language !== before.language || next.themeMode !== before.themeMode) {
+        webBrowser?.syncPopupChromeSettings();
+      }
+      domainBus.emit({ type: 'settings.changed', next, before });
+    });
     seedRemoteInitialQueues(remote, settings, sessions.outboxSnapshot());
     antigravityWarmup.onStatusChange((status) => {
       domainBus.emit({ type: 'antigravity.warmupUpdated', status });
@@ -1224,25 +1363,9 @@ function startApp(): void {
       if (process.platform === 'darwin') app.focus({ steal: true });
       else if (process.platform === 'win32') app.focus();
     };
+    quitCopy = buildQuitDialogCopy();
     quitConfirmation = new QuitConfirmation({
-      copy: {
-        title: L('赛博老虎机', 'CyberSlots'),
-        message: L('退出 CyberSlots？', 'Quit CyberSlots?'),
-        active: L(
-          '有任务尚未结束（当前回合、子代理、后台任务、赛马、引擎升级或排队消息）。退出会中断正在执行的工作。',
-          'Work is still in progress (a running turn, subagent, background task, race, engine update, or queued message). Quitting will interrupt it.',
-        ),
-        scheduled: L(
-          '应用关闭期间，已启用的定时任务不会运行。',
-          'Enabled scheduled tasks will not run while the application is closed.',
-        ),
-        both: L(
-          '有任务尚未结束；应用关闭期间，已启用的定时任务也不会运行。退出会中断正在执行的工作。',
-          'Work is still in progress, and enabled scheduled tasks will not run while the application is closed. Quitting will interrupt the running work.',
-        ),
-        quit: L('退出', 'Quit'),
-        cancel: L('取消', 'Cancel'),
-      },
+      copy: quitCopy,
       inspect: () => {
         const manager = sessions;
         const snapshot = inspectQuitWork({
@@ -1275,38 +1398,7 @@ function startApp(): void {
       onError: (phase, error) => log.warn('app.shutdown', `quit ${phase} failed`, undefined, error),
     });
     ensureTray();
-    const withMainWindow = (fn: (win: BrowserWindow) => void): void => {
-      if (!mainWindow || mainWindow.isDestroyed()) {
-        if (settingsStore) createWindow(settingsStore.get());
-        else return;
-      }
-      const win = mainWindow;
-      if (!win || win.isDestroyed()) return;
-      showMainWindow();
-      if (win.webContents.isLoading()) {
-        win.webContents.once('did-finish-load', () => {
-          if (!win.isDestroyed()) fn(win);
-        });
-      } else {
-        fn(win);
-      }
-    };
-    try {
-      installAppMenu({
-        isDev,
-        lang: settings.get().language,
-        onOpenSettings: () =>
-          withMainWindow((win) => {
-            void win.webContents
-              .executeJavaScript("window.dispatchEvent(new CustomEvent('cyberslots:open-settings'))")
-              .catch(() => undefined);
-          }),
-        onNewChat: () => withMainWindow((win) => win.webContents.send(IPC.appNewChat)),
-        onRestart: relaunchApp,
-      });
-    } catch (err) {
-      log.error('app.menu', 'install app menu failed', undefined, err);
-    }
+    applyAppMenu(settings.get().language);
     // 等渲染层 did-finish-load 再启动 remote：target/preload 均就绪，
     // 远端 send 的 user.echo 不会落在加载窗口。
     mainWindow?.webContents.once('did-finish-load', () => {
@@ -1315,15 +1407,6 @@ function startApp(): void {
       } catch (err) {
         // 远程启动失败不阻断渲染层加载与后续窗口逻辑（监听器本身已在加载后触发）。
         log.error('remote.init', 'remote start failed', undefined, err);
-      }
-    });
-    mainWindow?.webContents.once('did-finish-load', () => {
-      if (pendingExternalFolder && mainWindow && !mainWindow.isDestroyed()) {
-        const target = pendingExternalFolder;
-        pendingExternalFolder = null;
-        setTimeout(() => {
-          sendExternalFolderToRenderer(target, SELF_COLD_LAUNCH_SOURCE);
-        }, 120);
       }
     });
     // shadow-git 启动维护（延迟 20s 避开启动竞争）：只清陈旧 tmp 垃圾，
@@ -1417,13 +1500,14 @@ function startApp(): void {
     requestQuit: () => app.quit(),
     restoreWindow: () => {
       log.info('app.shutdown', 'quit cancelled');
-      // 正常关窗路径已在 close 阶段拦住或隐藏；取消退出时若窗口已毁则重建，否则显式拉回并显示。
+      // 窗口已毁则重建；若在退出确认前已处于隐藏态（macOS 红灯 hide-window / Windows 缩到托盘），
+      // 取消退出时保持隐藏，不强行弹出打扰用户。
       if (!mainWindow || mainWindow.isDestroyed()) {
         if (settingsStore) createWindow(settingsStore.get());
         else log.error('app.shutdown', 'quit cancelled without settings to restore the main window');
         return;
       }
-      showMainWindow();
+      if (mainWindow.isVisible()) showMainWindow();
     },
     warn: (message) => log.warn('app.shutdown', message),
     error: (message, error) => log.error('app.shutdown', message, undefined, error),

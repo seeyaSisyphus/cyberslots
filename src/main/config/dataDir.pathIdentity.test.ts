@@ -4,7 +4,7 @@
  * 只走真实公开入口 `setDataDir`：打包态下它会尝试同步兜底指引，临时目录被
  * 拒绝时兜底文件不落盘。不能为了测试导出 private isTempDir。
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -19,12 +19,25 @@ vi.mock('electron', () => ({
     getAppPath: () => state.base,
     setPath: vi.fn(),
   },
+  shell: {
+    trashItem: vi.fn(async (target: string) => {
+      rmSync(target, { recursive: true, force: true });
+    }),
+  },
 }));
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { setDataDir } from './dataDir';
+import {
+  defaultDataDir,
+  inspectDataDir,
+  migrateDataDir,
+  processPendingOldDataDir,
+  readPointerWithSource,
+  scheduleOldDataDirRemoval,
+  setDataDir,
+} from './dataDir';
 
 const originalExecPath = process.execPath;
 
@@ -62,31 +75,82 @@ afterAll(() => {
 });
 
 describe('dataDir 临时目录判定', () => {
-  it('tmpdir 自身与子目录都不写兜底指引', () => {
-    setDataDir(tmpdir());
-    expect(fallbackDataDir()).toBeUndefined();
+  it('双指针平台（Win/Linux）：tmpdir 自身与子目录都不写兜底指引，非临时目录正常写', () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: savedPlatform === 'win32' ? 'win32' : 'linux', configurable: true });
+    try {
+      setDataDir(tmpdir());
+      expect(fallbackDataDir()).toBeUndefined();
 
-    setDataDir(join(tmpdir(), 'cs-data-sub'));
-    expect(fallbackDataDir()).toBeUndefined();
+      setDataDir(join(tmpdir(), 'cs-data-sub'));
+      expect(fallbackDataDir()).toBeUndefined();
+
+      const target = join(state.base, 'real-data');
+      setDataDir(target);
+      expect(fallbackDataDir()).toBe(target);
+
+      const sibling = `${tmpdir()}-sibling`;
+      setDataDir(sibling);
+      expect(fallbackDataDir()).toBe(sibling);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
   });
 
-  it('不同根（非 tmpdir）照常写兜底指引', () => {
-    const target = join(state.base, 'real-data');
-    setDataDir(target);
-    expect(fallbackDataDir()).toBe(target);
+  it('Win/Linux 双指针允许 exe 旁临时目录指针，过滤仅限 macOS 单一全局指针', () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: savedPlatform === 'win32' ? 'win32' : 'linux', configurable: true });
+    try {
+      const target = join(tmpdir(), 'cs-beside-temp');
+      setDataDir(target);
+      expect(readPointerWithSource()).toEqual({ dir: target, source: 'beside' });
+      expect(fallbackDataDir()).toBeUndefined();
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
   });
 
-  it('tmpdir 的兄弟前缀目录不是临时目录（带分隔符边界）', () => {
-    const sibling = `${tmpdir()}-sibling`;
-    setDataDir(sibling);
-    expect(fallbackDataDir()).toBe(sibling);
+  it('darwin 打包态拒绝把主指针设为 tmpdir 或其子目录，避免污染全局锚点', () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    process.execPath = join(state.execDir, 'CyberSlots.app', 'Contents', 'MacOS', 'CyberSlots');
+    try {
+      expect(() => setDataDir(tmpdir())).toThrow(/临时目录/u);
+      expect(() => setDataDir(join(tmpdir(), 'cs-mac-sub'))).toThrow(/临时目录/u);
+      expect(fallbackDataDir()).toBeUndefined();
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
   });
 
   it.skipIf(process.platform === 'win32')('POSIX：大小写不同的路径不是 tmpdir（不无条件小写）', () => {
-    const upper = tmpdir().toUpperCase();
-    expect(upper).not.toBe(tmpdir());
-    setDataDir(upper);
-    expect(fallbackDataDir()).toBe(upper);
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+    try {
+      const upper = tmpdir().toUpperCase();
+      expect(upper).not.toBe(tmpdir());
+      setDataDir(upper);
+      expect(fallbackDataDir()).toBe(upper);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
+  });
+
+  it('darwin 启动时忽略旧版本遗留的临时目录指针及其符号链接别名', () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    process.execPath = join(state.execDir, 'CyberSlots.app', 'Contents', 'MacOS', 'CyberSlots');
+    try {
+      mkdirSync(dirname(fallbackFile()), { recursive: true });
+      writeFileSync(fallbackFile(), JSON.stringify({ dataDir: tmpdir() }), 'utf8');
+      expect(readPointerWithSource()).toEqual({ source: 'default' });
+      const alias = join(state.base, 'tmp-alias');
+      symlinkSync(tmpdir(), alias, 'dir');
+      writeFileSync(fallbackFile(), JSON.stringify({ dataDir: join(alias, 'stale-data') }), 'utf8');
+      expect(readPointerWithSource()).toEqual({ source: 'default' });
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
   });
 
   it('darwin 打包态把 data-path.json 写进 appData/CyberSlots，绝不写入 .app 内 execDir', () => {
@@ -100,6 +164,61 @@ describe('dataDir 临时目录判定', () => {
       expect(existsSync(join(dirname(process.execPath), 'data-path.json'))).toBe(false);
     } finally {
       Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
+  });
+
+  it('darwin 打包态删掉原默认目录后仍原位写回 data-path.json，下次启动不回退空默认目录', async () => {
+    const savedPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    process.execPath = join(state.execDir, 'CyberSlots.app', 'Contents', 'MacOS', 'CyberSlots');
+    try {
+      const defDir = defaultDataDir();
+      mkdirSync(defDir, { recursive: true });
+      writeFileSync(join(defDir, 'settings.json'), '{}', 'utf8');
+      const target = join(state.base, 'migrated-mac-data');
+      mkdirSync(target, { recursive: true });
+      setDataDir(target);
+
+      // 当回收站清理某项失败时，必须保留 pending-remove.json 供下次启动重试，且主指针不受影响。
+      const { shell } = await import('electron');
+      vi.mocked(shell.trashItem).mockRejectedValueOnce(new Error('EACCES mock trash failure'));
+      scheduleOldDataDirRemoval(defDir);
+      await processPendingOldDataDir();
+      expect(existsSync(join(target, 'pending-remove.json'))).toBe(true);
+      expect(fallbackDataDir()).toBe(target);
+
+      // 重试成功：仅清掉默认目录内的其它旧数据，data-path.json 始终留在原位且清掉待删标记。
+      await processPendingOldDataDir();
+      expect(existsSync(join(defDir, 'settings.json'))).toBe(false);
+      expect(existsSync(join(target, 'pending-remove.json'))).toBe(false);
+      expect(fallbackDataDir()).toBe(target);
+      expect(readPointerWithSource()).toEqual({ dir: target, source: 'beside' });
+    } finally {
+      Object.defineProperty(process, 'platform', { value: savedPlatform, configurable: true });
+    }
+  });
+
+  it('符号链接别名与其尚未落盘的子目录会被识别为当前/嵌套目录并被迁移拒绝', async () => {
+    const linkToCurrent = join(state.base, 'alias-current');
+    symlinkSync(state.userData, linkToCurrent, process.platform === 'win32' ? 'junction' : 'dir');
+    const nestedViaLink = join(linkToCurrent, 'not-yet-created', 'sub');
+
+    expect((await inspectDataDir(linkToCurrent)).isCurrent).toBe(true);
+    await expect(migrateDataDir(linkToCurrent)).rejects.toThrow(/当前数据目录/u);
+    await expect(migrateDataDir(nestedViaLink)).rejects.toThrow(/位于当前数据目录内部/u);
+
+    // 将 userData 挪进外层目录，通过外层符号链接反向包含当前目录也必须被拒绝
+    const realOuter = join(state.base, 'real-outer');
+    const innerUserData = join(realOuter, 'inner-user-data');
+    mkdirSync(innerUserData, { recursive: true });
+    const prevUserData = state.userData;
+    state.userData = innerUserData;
+    const linkOuter = join(state.base, 'alias-outer');
+    symlinkSync(realOuter, linkOuter, process.platform === 'win32' ? 'junction' : 'dir');
+    try {
+      await expect(migrateDataDir(linkOuter)).rejects.toThrow(/不能包含当前数据目录/u);
+    } finally {
+      state.userData = prevUserData;
     }
   });
 });

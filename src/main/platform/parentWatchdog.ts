@@ -16,11 +16,12 @@
  *    （`ps -p <pid> -o lstart=`）在杀 server 前复核身份，不匹配或读不到 → 不杀、
  *    直接收尾（防 PID 复用误杀）；3s 后的 SIGKILL 升级也先复核 `alive` + 身份。
  *    Windows 上不校验。
- *  - 不传 `serverIdentity`（dsh 现状）→ 脚本行为与旧实现完全一致，包括
- *    「3s 后无条件整组 SIGKILL」（组长已退出时组内孙进程仍需补刀）。
+ *  - 不传 `serverIdentity`（dsh 现状）→ Linux 保留旧行为；macOS 不做无身份组杀。
+ *    传入身份时还会按周期快照 detached 组成员，根进程先死也只清理身份可复核的成员。
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
+import { readDarwinProcessIdentitySync } from './processIdentity';
 
 /** 看门狗脚本正文。导出仅为单测可锚定关键分支。 */
 export const PARENT_WATCHDOG_SCRIPT = String.raw`
@@ -54,16 +55,40 @@ const startIdentityOf = (stat) => {
 };
 const darwinStartIdentityOf = (pid) => {
   try {
-    const out = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], {
+    const out = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart=,stat='], {
       encoding: 'utf8',
       timeout: 2000,
       stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, LC_ALL: 'C' },
     }).trim().replace(/\s+/g, ' ');
-    return out ? 'ps:' + out : undefined;
+    if (/\s+Z\S*$/i.test(out)) return 'zombie:' + pid;
+    const created = out.replace(/\s+\S+$/, '');
+    return created ? 'ps:' + created : undefined;
   } catch {
     return undefined;
   }
 };
+let darwinGroupIdentities = new Map();
+const refreshDarwinGroup = () => {
+  if (process.platform !== 'darwin' || !serverIdentity) return;
+  if (alive(serverPid) && !identityMatches()) return;
+  try {
+    const out = execFileSync('/bin/ps', ['-axo', 'pid=,pgid=,lstart=,stat='], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+      env: { ...process.env, LC_ALL: 'C' },
+    });
+    for (const line of out.split(/\r?\n/)) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(.+?)\s+(\S+)\s*$/.exec(line.trim());
+      if (!m || Number(m[2]) !== serverPid || m[4].startsWith('Z')) continue;
+      darwinGroupIdentities.set(Number(m[1]), 'ps:' + m[3].trim().replace(/\s+/g, ' '));
+    }
+  } catch {
+    // 保留上一次已核验的快照；读不到的新成员不得靠猜测补入。
+  }
+};
+if (serverIdentity) darwinGroupIdentities.set(serverPid, serverIdentity);
 const identityMatches = () => {
   if (!serverIdentity) return true;
   if (process.platform === 'linux') {
@@ -71,18 +96,31 @@ const identityMatches = () => {
     if (stat === undefined) return false;
     return startIdentityOf(stat) === serverIdentity;
   }
-  if (process.platform === 'darwin' && serverIdentity.startsWith('ps:')) {
-    return darwinStartIdentityOf(serverPid) === serverIdentity;
+  if (process.platform === 'darwin') {
+    if (!serverIdentity.startsWith('ps:')) return false;
+    const current = darwinStartIdentityOf(serverPid);
+    return current !== undefined && current === serverIdentity;
   }
-  return true;
+  if (process.platform === 'win32') return true;
+  return false;
 };
+refreshDarwinGroup();
 const finish = () => process.exit(0);
+const signalDarwinGroup = (name) => {
+  for (const [pid, expected] of darwinGroupIdentities) {
+    const current = darwinStartIdentityOf(pid);
+    if (current === expected) {
+      try { process.kill(pid, name); } catch { }
+    }
+  }
+};
 const killServer = () => {
-  if (!alive(serverPid)) {
+  const rootAlive = alive(serverPid);
+  if (!rootAlive && process.platform !== 'darwin') {
     finish();
     return;
   }
-  if (!identityMatches()) {
+  if (rootAlive && !identityMatches()) {
     finish();
     return;
   }
@@ -98,7 +136,19 @@ const killServer = () => {
     killer.once('exit', finish);
     return;
   }
-  // 组信号只在 server 自身是组长时有效，ESRCH 回退单杀。
+  if (process.platform === 'darwin') {
+    if (!serverIdentity) {
+      finish();
+      return;
+    }
+    refreshDarwinGroup();
+    signalDarwinGroup('SIGTERM');
+    setTimeout(() => {
+      signalDarwinGroup('SIGKILL');
+      finish();
+    }, 3000);
+    return;
+  }
   const signal = (name) => {
     try {
       process.kill(-serverPid, name);
@@ -109,11 +159,8 @@ const killServer = () => {
   signal('SIGTERM');
   setTimeout(() => {
     if (serverIdentity) {
-      // 有身份令牌：进程已退出或 pid 已被复用则不补刀（防误杀）。
       if (alive(serverPid) && identityMatches()) signal('SIGKILL');
     } else {
-      // 无身份令牌 = 旧行为：组长可能已退出，但组内忽略 SIGTERM 的孙进程仍需
-      // 整组补刀；kill(-pid) 对已死组长的组仍然有效（组 id 独立存在）。
       try { process.kill(-serverPid, 'SIGKILL'); } catch { try { process.kill(serverPid, 'SIGKILL'); } catch { } }
     }
     finish();
@@ -126,6 +173,7 @@ const retire = () => {
   killServer();
 };
 const watch = setInterval(() => {
+  if (alive(serverPid)) refreshDarwinGroup();
   if (!alive(ownerPid) || !alive(serverPid)) retire();
 }, 5000);
 process.stdin.resume();
@@ -154,8 +202,8 @@ export function spawnParentWatchdog(
     String(ownerPid),
     String(serverPid),
   ];
-  // 只有显式传了身份才追加 argv[3]：不传时 spawn 参数与旧实现逐字一致。
-  if (opts.serverIdentity) args.push(opts.serverIdentity);
+  const serverIdentity = opts.serverIdentity ?? (process.platform === 'darwin' ? readDarwinProcessIdentitySync(serverPid) : undefined);
+  if (serverIdentity) args.push(serverIdentity);
   return spawn(process.execPath, args, {
     detached: process.platform !== 'win32',
     windowsHide: true,

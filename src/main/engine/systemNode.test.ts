@@ -1,9 +1,23 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { clearSystemNodeCache, findSystemNode, resolveSystemNode } from './systemNode';
+
+function writeFakeNodeBinary(filePath: string, exitCode = 0, stdout = '22.14.0'): void {
+  if (process.platform === 'win32') {
+    if (exitCode === 0) {
+      copyFileSync(process.execPath, filePath);
+    } else {
+      writeFileSync(filePath, '');
+    }
+    return;
+  }
+  const echoLine = stdout ? `printf '%s\\n' '${stdout}'\n` : '';
+  writeFileSync(filePath, `#!/bin/sh\n${echoLine}exit ${exitCode}\n`, 'utf8');
+  chmodSync(filePath, 0o755);
+}
 
 describe('resolveSystemNode', () => {
   let tmpFile: string;
@@ -11,7 +25,7 @@ describe('resolveSystemNode', () => {
   beforeEach(() => {
     clearSystemNodeCache();
     tmpFile = join(tmpdir(), `test-mock-node-${Date.now()}.exe`);
-    writeFileSync(tmpFile, '');
+    writeFakeNodeBinary(tmpFile);
   });
 
   afterEach(() => {
@@ -28,6 +42,19 @@ describe('resolveSystemNode', () => {
     process.env.TEST_CUSTOM_NODE = tmpFile;
     const resolved = resolveSystemNode('TEST_CUSTOM_NODE');
     expect(resolved).toBe(tmpFile);
+  });
+
+  it('显式环境变量使用独立缓存键，不被默认 Node 结果覆盖', () => {
+    process.env.TEST_CUSTOM_NODE = tmpFile;
+    resolveSystemNode();
+    expect(resolveSystemNode('TEST_CUSTOM_NODE')).toBe(tmpFile);
+  });
+
+  it('真实 Node 的 process.versions.node（无 v 前缀）可通过探针', () => {
+    expect(findSystemNode({
+      env: { PATH: dirname(process.execPath) },
+      execPath: '/app/electron-not-system-node',
+    })).toBe(process.execPath);
   });
 
   it('显式环境变量指向不存在文件时不采纳，回退正常探测', () => {
@@ -47,8 +74,8 @@ describe('resolveSystemNode', () => {
     const dirA = mkdtempSync(join(tmpdir(), 'cs-node-a-'));
     const dirB = mkdtempSync(join(tmpdir(), 'cs-node-b-'));
     const exe = process.platform === 'win32' ? 'node.exe' : 'node';
-    writeFileSync(join(dirA, exe), '');
-    writeFileSync(join(dirB, exe), '');
+    writeFakeNodeBinary(join(dirA, exe));
+    writeFakeNodeBinary(join(dirB, exe));
     const savedPath = process.env.PATH;
     try {
       process.env.PATH = dirA;
@@ -186,5 +213,87 @@ describe('findSystemNode 平台候选（可注入，不改 process.platform）',
         fileExists: () => false,
       }),
     ).toBeNull();
+  });
+
+  it.skipIf(process.platform === 'win32')('POSIX：拒绝同名目录、无执行权限文件、断链、非 Node 输出与失效 --version shim，且探针数量有界', () => {
+    const root = mkdtempSync(join(tmpdir(), 'cs-node-exec-'));
+    const dirBin = join(root, 'bin-dir');
+    const nonExecBin = join(root, 'non-exec');
+    const brokenLinkBin = join(root, 'broken-link');
+    const brokenShimBin = join(root, 'broken-shim');
+    const decoyBin = join(root, 'decoy');
+    const goodBin = join(root, 'good');
+    const extraBins = Array.from({ length: 6 }, (_, i) => join(root, `extra-${i}`));
+    try {
+      mkdirSync(join(dirBin, 'node'), { recursive: true });
+
+      mkdirSync(nonExecBin, { recursive: true });
+      writeFileSync(join(nonExecBin, 'node'), '#!/bin/sh\necho v22.0.0\nexit 0\n', 'utf8');
+      chmodSync(join(nonExecBin, 'node'), 0o644);
+
+      mkdirSync(brokenLinkBin, { recursive: true });
+      symlinkSync(join(root, 'missing-target'), join(brokenLinkBin, 'node'));
+
+      mkdirSync(brokenShimBin, { recursive: true });
+      writeFakeNodeBinary(join(brokenShimBin, 'node'), 1);
+
+      mkdirSync(decoyBin, { recursive: true });
+      writeFakeNodeBinary(join(decoyBin, 'node'), 0, 'not-a-node-binary');
+
+      mkdirSync(goodBin, { recursive: true });
+      writeFakeNodeBinary(join(goodBin, 'node'), 0);
+
+      for (const dir of extraBins) {
+        mkdirSync(dir, { recursive: true });
+        writeFakeNodeBinary(join(dir, 'node'), 1);
+      }
+
+      expect(
+        findSystemNode({
+          platform: 'linux',
+          env: { PATH: `${dirBin}:${nonExecBin}:${brokenLinkBin}:${brokenShimBin}:${decoyBin}:${goodBin}` },
+          execPath: '/app/electron',
+        }),
+      ).toBe(join(goodBin, 'node'));
+
+      let calls = 0;
+      expect(
+        findSystemNode({
+          platform: 'linux',
+          env: { PATH: extraBins.join(':') },
+          execPath: '/app/electron',
+          probeVersion: () => {
+            calls += 1;
+            return false;
+          },
+        }),
+      ).toBeNull();
+      expect(calls).toBeLessThanOrEqual(4);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('POSIX：自动候选排除 Electron 软链，显式逃生门仍允许同一运行时', () => {
+    const root = mkdtempSync(join(tmpdir(), 'cs-node-self-link-'));
+    try {
+      const linked = join(root, 'node');
+      symlinkSync(process.execPath, linked);
+      expect(findSystemNode({
+        platform: 'linux',
+        env: { PATH: root },
+        execPath: process.execPath,
+        probeVersion: () => true,
+      })).toBeNull();
+      expect(findSystemNode({
+        platform: 'linux',
+        env: { PATH: root, TEST_CUSTOM_NODE: linked },
+        execPath: process.execPath,
+        customEnvVar: 'TEST_CUSTOM_NODE',
+        probeVersion: () => true,
+      })).toBe(linked);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

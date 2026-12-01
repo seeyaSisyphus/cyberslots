@@ -15,7 +15,7 @@
  * 子进程即组长），存量清扫一律传 `{ group: false }` —— 绝不组杀。
  */
 
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { promisify } from 'node:util';
 
@@ -25,6 +25,25 @@ const execFileAsync = promisify(execFile);
 export const TERMINATE_GRACE_MS = 3_000;
 /** 等待进程退出的上限；超时视为未能安全终止（抛错，调用方自行降级）。 */
 export const TERMINATE_TIMEOUT_MS = 10_000;
+
+/** 同步读取 macOS `lstart` 身份，供启动清扫等不能 await 的平台调用点复用。 */
+export function readDarwinProcessIdentitySync(pid: number, timeoutMs = 2_000): string | undefined {
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  try {
+    const out = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart=,stat='], {
+      encoding: 'utf8',
+      timeout: Math.max(1, Math.min(2_000, timeoutMs)),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, LC_ALL: 'C' },
+    });
+    const normalized = out.trim().replace(/\s+/g, ' ');
+    if (/\s+Z\S*$/i.test(normalized)) return `zombie:${pid}`;
+    const created = normalized.replace(/\s+\S+$/, '');
+    return created ? `ps:${created}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface TerminateOptions {
   /**
@@ -52,7 +71,9 @@ export async function identity(pid: number): Promise<string | undefined> {
     if (process.platform === 'linux') {
       const stat = await readFile(`/proc/${pid}/stat`, 'utf8');
       const close = stat.lastIndexOf(')');
-      const startTicks = close < 0 ? undefined : stat.slice(close + 2).split(' ')[19];
+      const fields = close < 0 ? [] : stat.slice(close + 2).split(' ');
+      if (fields[0]?.startsWith('Z')) return `zombie:${pid}`;
+      const startTicks = fields[19];
       return startTicks ? `linux:${startTicks}` : undefined;
     }
     if (process.platform === 'win32') {
@@ -65,11 +86,15 @@ export async function identity(pid: number): Promise<string | undefined> {
       const created = stdout.trim();
       return created ? `win32:${created}` : undefined;
     }
-    const { stdout } = await execFileAsync('ps', ['-p', String(pid), '-o', 'lstart='], {
+    const psBin = process.platform === 'darwin' ? '/bin/ps' : 'ps';
+    const { stdout } = await execFileAsync(psBin, ['-p', String(pid), '-o', 'lstart=,stat='], {
       encoding: 'utf8',
       timeout: 5_000,
+      env: { ...process.env, LC_ALL: 'C' },
     });
-    const created = stdout.trim().replace(/\s+/g, ' ');
+    const normalized = stdout.trim().replace(/\s+/g, ' ');
+    if (/\s+Z\S*$/i.test(normalized)) return `zombie:${pid}`;
+    const created = normalized.replace(/\s+\S+$/, '');
     return created ? `ps:${created}` : undefined;
   } catch {
     return undefined;
@@ -79,8 +104,8 @@ export async function identity(pid: number): Promise<string | undefined> {
 /**
  * 等待进程退出；宽限期到点仍存活且身份未漂移则 SIGKILL。
  *
- * 身份漂移（PID 被复用）或身份读不到 → 立即返回，不升级 —— 宁可漏杀，
- * 绝不把新进程当成旧目标。超时（进程杀不掉）抛错。
+ * 身份漂移（PID 被复用）→ 立即返回；身份读不到 → 不升级，继续等待直至超时抛错，
+ * 绝不把「暂时无法证明」误报成「已经安全退出」。
  */
 export async function waitExit(
   pid: number,
@@ -93,7 +118,11 @@ export async function waitExit(
   while (Date.now() < deadline) {
     if (!alive(pid)) return;
     const current = await identity(pid);
-    if (current !== undefined && current !== expectedIdentity) return;
+    if (current === undefined) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      continue;
+    }
+    if (current !== expectedIdentity) return;
     if (process.platform !== 'win32' && Date.now() >= killAfter) {
       if (group) {
         try {

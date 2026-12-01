@@ -4,7 +4,13 @@ vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { judgeHolder, parseDarwinPortHolderDetails, type PortHolder } from './lanRelayReclaim';
+import {
+  judgeHolder,
+  killPosixTargets,
+  parseDarwinPortHolderDetails,
+  verifyDarwinRelayEnv,
+  type PortHolder,
+} from './lanRelayReclaim';
 
 const RELAY_CMD = 'D:\\app\\CyberSlots.exe D:\\app\\resources\\relay-server\\relay.js';
 
@@ -88,5 +94,89 @@ describe('parseDarwinPortHolderDetails', () => {
       '',
     )!;
     expect(judgeHolder(orphan)).toBe('orphan');
+
+    const unverified = parseDarwinPortHolderDetails(
+      '  702  999 /Applications/OtherApp/relay-server/relay.js',
+      '  702  999 /Applications/OtherApp/relay-server/relay.js',
+      702,
+      '',
+      false,
+    )!;
+    expect(judgeHolder(unverified)).toBe('foreign');
+  });
+
+  it('verifyDarwinRelayEnv 要求 ELECTRON_RUN_AS_NODE=1 + 目标 RELAY_PORT + RELAY_PARENT_PID', () => {
+    expect(
+      verifyDarwinRelayEnv(
+        '/Applications/CyberSlots.app/... relay.js ELECTRON_RUN_AS_NODE=1 RELAY_PORT=9190 RELAY_PARENT_PID=420',
+        9190,
+      ),
+    ).toBe(true);
+    expect(verifyDarwinRelayEnv('RELAY_PORT=9190 RELAY_PARENT_PID=420', 9190)).toBe(false);
+    expect(verifyDarwinRelayEnv('ELECTRON_RUN_AS_NODE=1 RELAY_PORT=9999 RELAY_PARENT_PID=420', 9190)).toBe(false);
+    expect(verifyDarwinRelayEnv('', 9190)).toBe(false);
+  });
+
+  it('killPosixTargets 在 tree ps 失败或 SIGKILL 后仍存活时报错（拒绝假绿）', async () => {
+    await expect(
+      killPosixTargets(600, true, {
+        listProcessPairs: async () => {
+          throw new Error('ps unavailable');
+        },
+      }),
+    ).rejects.toThrow(/ps unavailable/);
+
+    await expect(
+      killPosixTargets(600, true, {
+        listProcessPairs: async () => '',
+      }),
+    ).rejects.toThrow(/no processes/);
+
+    const alive = new Set([600, 700]);
+    const sent: Array<{ pid: number; sig: string }> = [];
+    await expect(
+      killPosixTargets(600, true, {
+        listProcessPairs: async () => '  600    1\n  700  600\n',
+        readIdentity: async (p) => `ps:id-${p}`,
+        killSignal: (p, sig) => {
+          sent.push({ pid: p, sig });
+          if (p === 700 && sig === 'SIGKILL') alive.delete(700);
+        },
+        isAlive: (p) => alive.has(p),
+        delay: async () => {},
+      }),
+    ).rejects.toThrow(/survived SIGKILL.*600/);
+    expect(sent).toContainEqual({ pid: 700, sig: 'SIGTERM' });
+    expect(sent).toContainEqual({ pid: 700, sig: 'SIGKILL' });
+  });
+
+  it('killPosixTargets 在锚定身份不匹配或升级前身份不可读时禁止 SIGKILL 且抛错', async () => {
+    const sentMismatch: Array<{ pid: number; sig: string }> = [];
+    await expect(
+      killPosixTargets(600, false, {
+        expectedIdentity: 'ps:old-600',
+        readIdentity: async () => 'ps:new-600',
+        killSignal: (pid, sig) => sentMismatch.push({ pid, sig }),
+        isAlive: () => true,
+        delay: async () => {},
+      }),
+    ).rejects.toThrow(/identity mismatch/);
+    expect(sentMismatch).toEqual([]);
+
+    let reads = 0;
+    const sentUnverified: Array<{ pid: number; sig: string }> = [];
+    await expect(
+      killPosixTargets(601, false, {
+        expectedIdentity: 'ps:id-601',
+        readIdentity: async () => {
+          reads += 1;
+          return reads === 1 ? 'ps:id-601' : undefined;
+        },
+        killSignal: (pid, sig) => sentUnverified.push({ pid, sig }),
+        isAlive: () => true,
+        delay: async () => {},
+      }),
+    ).rejects.toThrow(/could not verify identity/);
+    expect(sentUnverified).toEqual([{ pid: 601, sig: 'SIGTERM' }]);
   });
 });

@@ -10,9 +10,9 @@ import { popupTipLines, setPopupTip, unmountPopupTips } from './popupTip';
 const query = new URLSearchParams(location.search);
 const sessionId = query.get('sessionId') ?? '';
 const sessionTitle = query.get('sessionTitle') ?? '';
-const lang = query.get('lang') === 'en' ? 'en' : 'zh';
+let lang: 'zh' | 'en' = query.get('lang') === 'en' ? 'en' : 'zh';
 const themeQuery = query.get('theme');
-const theme = themeQuery === 'light' || themeQuery === 'white' ? themeQuery : 'dark';
+let theme = themeQuery === 'light' || themeQuery === 'white' ? themeQuery : 'dark';
 // 内置小字典（不进渲染层 i18n.ts）：chrome 页与主窗渲染层生命周期独立
 const I18N = {
   zh: {
@@ -143,6 +143,18 @@ const I18N = {
   },
 } as const;
 const t = I18N[lang];
+
+window.cyberslots.onWebTheme((next) => {
+  theme = next;
+  document.documentElement.dataset.theme = theme;
+});
+window.cyberslots.onWebChromeLocale((next) => {
+  if (next === lang) return;
+  const url = new URL(location.href);
+  url.searchParams.set('lang', next);
+  url.searchParams.set('theme', theme);
+  location.replace(url.toString());
+});
 
 document.documentElement.dataset.theme = theme;
 document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
@@ -535,10 +547,6 @@ window.cyberslots.onWebDownloadEvent((evt) => {
   }
   for (const id of evt.removed ?? []) dlActive.delete(id);
   if (lastState) applyDownloadState(lastState);
-});
-// 主题同步：主窗切换明暗模式时，已打开的弹出窗 chrome 条实时跟随。
-window.cyberslots.onWebTheme((mode) => {
-  document.documentElement.dataset.theme = mode;
 });
 // 首帧：推送可能先于页面加载完成，主动拉一次当前态
 void window.cyberslots.webGetState(sessionId).then(applyState);

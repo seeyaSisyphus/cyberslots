@@ -9,6 +9,19 @@
  */
 
 import { Menu, type MenuItemConstructorOptions } from 'electron';
+import { IPC } from '@shared/ipc';
+
+interface SelectAllTarget {
+  isDestroyed(): boolean;
+  send(channel: string): void;
+  selectAll(): void;
+}
+
+export function routeSelectAll(focused: SelectAllTarget | null | undefined, main: SelectAllTarget | undefined): void {
+  if (!focused || focused.isDestroyed()) return;
+  if (focused === main) focused.send(IPC.appSelectAll);
+  else focused.selectAll();
+}
 
 export interface AppMenuOptions {
   platform: NodeJS.Platform;
@@ -17,6 +30,7 @@ export interface AppMenuOptions {
   onOpenSettings: () => void;
   onNewChat: () => void;
   onRestart: () => void;
+  onSelectAll: () => void;
 }
 
 /** Build the Electron application menu template (`null` on non-darwin desktop platforms). */
@@ -84,7 +98,11 @@ export function buildAppMenuTemplate(options: AppMenuOptions): MenuItemConstruct
         { role: 'paste', label: en ? 'Paste' : '粘贴' },
         { role: 'pasteAndMatchStyle', label: en ? 'Paste and Match Style' : '粘贴并匹配样式' },
         { role: 'delete', label: en ? 'Delete' : '删除' },
-        { role: 'selectAll', label: en ? 'Select All' : '全选' },
+        {
+          label: en ? 'Select All' : '全选',
+          accelerator: 'CommandOrControl+A',
+          click: () => options.onSelectAll(),
+        },
       ],
     },
     {

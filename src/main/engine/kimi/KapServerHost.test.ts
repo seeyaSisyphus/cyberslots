@@ -932,4 +932,16 @@ describe('KapServerHost 父死看门狗与自采纳守卫', () => {
     expect(wd.stdin!.end).toHaveBeenCalledTimes(1);
     expect(host.running).toBe(false);
   });
+
+  it('T7 stop() 取消在途启动：迟到 ready/health 不得复活 info', async () => {
+    state.spawn.mockImplementation(() => fakeChild(58669, 'tok-cancel', 5150, { autoReady: false }));
+    const host = new KapServerHost();
+    const starting = host.ensure();
+    await vi.waitFor(() => expect(state.spawn).toHaveBeenCalledTimes(1));
+    host.stop();
+    const child = state.spawn.mock.results[0]!.value as FakeChild;
+    child.stdout.emit('data', 'Kimi server: http://127.0.0.1:58669/#token=tok-cancel\n');
+    await expect(starting).rejects.toThrow(/start cancelled/);
+    expect(host.running).toBe(false);
+  });
 });

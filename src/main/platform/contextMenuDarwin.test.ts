@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -81,6 +81,11 @@ describe('contextMenu/backends/darwin', () => {
 
     const infoXml = readFileSync(join(dir, 'Contents', 'Info.plist'), 'utf8');
     const wflowXml = readFileSync(join(dir, 'Contents', 'document.wflow'), 'utf8');
+    expect(infoXml).toContain('<key>CFBundleIdentifier</key>');
+    expect(infoXml).toContain('<string>com.cyberslots.desktop.finder-open</string>');
+    expect(infoXml).toContain('<key>CFBundlePackageType</key>');
+    expect(infoXml).toContain('<string>BNDL</string>');
+    expect(infoXml).toContain('<key>CFBundleShortVersionString</key>');
     expect(infoXml).toContain('<string>Open with CyberSlots</string>');
     expect(infoXml).toContain('<string>public.folder</string>');
     expect(infoXml).toContain('<string>com.apple.finder</string>');
@@ -109,6 +114,22 @@ describe('contextMenu/backends/darwin', () => {
     expect(await backend.disable()).toEqual({ success: true });
     expect(existsSync(dir)).toBe(false);
     expect(refreshServices).toHaveBeenCalledTimes(2);
+  });
+
+  it('detects same-version icon drift and restores the current icns bytes', async () => {
+    const env = darwinEnv();
+    const iconSourcePath = join(homeDir, 'current.icns');
+    writeFileSync(iconSourcePath, Buffer.from([0x69, 0x63, 0x6e, 0x73, 1, 2, 3]));
+    const backend = createDarwinFinderBackend(env, { refreshServices: async () => {}, iconSourcePath });
+    const dir = darwinWorkflowDir(env)!;
+    const bundledIcon = join(dir, 'Contents', 'Resources', 'icon.icns');
+    expect(await backend.enable('zh')).toEqual({ success: true });
+    expect((await backend.probeStatus(true, 'zh')).pathMismatch).toBe(false);
+
+    writeFileSync(bundledIcon, Buffer.from([0x69, 0x63, 0x6e, 0x73, 9, 9, 9]));
+    expect((await backend.probeStatus(true, 'zh')).pathMismatch).toBe(true);
+    expect(await backend.enable('zh')).toEqual({ success: true });
+    expect(readFileSync(bundledIcon).equals(readFileSync(iconSourcePath))).toBe(true);
   });
 
   it('refuses to overwrite or delete unmanaged workflow bundle without CyberSlots marker', async () => {
@@ -157,5 +178,77 @@ describe('contextMenu/backends/darwin', () => {
     expect(await backend.enable('zh')).toEqual({ success: true });
     expect(existsSync(join(dir, 'Contents', 'Info.plist'))).toBe(true);
     expect(existsSync(join(dir, 'Contents', 'document.wflow'))).toBe(true);
+  });
+
+  it('refuses non-empty workflow without Info.plist/document.wflow instead of wiping foreign files', async () => {
+    const env = darwinEnv();
+    const dir = darwinWorkflowDir(env)!;
+    mkdirSync(join(dir, 'Contents', 'Resources'), { recursive: true });
+    writeFileSync(join(dir, 'Contents', 'Resources', 'custom.scpt'), 'user-script', 'utf8');
+
+    const backend = createDarwinFinderBackend(env, { refreshServices: async () => {} });
+    const status = await backend.probeStatus(true, 'zh');
+    expect(status.queryFailed).toBe(true);
+
+    const res = await backend.enable('zh');
+    expect(res.success).toBe(false);
+    expect(readFileSync(join(dir, 'Contents', 'Resources', 'custom.scpt'), 'utf8')).toBe('user-script');
+  });
+
+  it('embeds bundle version and icon.icns into workflow Resources when available', async () => {
+    const appRes = join(homeDir, 'CyberSlots.app', 'Contents', 'Resources');
+    mkdirSync(join(homeDir, 'CyberSlots.app', 'Contents', 'MacOS'), { recursive: true });
+    mkdirSync(appRes, { recursive: true });
+    writeFileSync(
+      join(homeDir, 'CyberSlots.app', 'Contents', 'Info.plist'),
+      '<plist><dict><key>CFBundleShortVersionString</key><string>2.4.6</string></dict></plist>',
+      'utf8',
+    );
+    writeFileSync(join(appRes, 'icon.icns'), 'icns-bytes', 'utf8');
+
+    const env = darwinEnv({
+      execPath: join(homeDir, 'CyberSlots.app', 'Contents', 'MacOS', 'CyberSlots'),
+    });
+    const backend = createDarwinFinderBackend(env, { refreshServices: async () => {} });
+    expect(await backend.enable('en')).toEqual({ success: true });
+
+    const dir = darwinWorkflowDir(env)!;
+    const infoXml = readFileSync(join(dir, 'Contents', 'Info.plist'), 'utf8');
+    expect(infoXml).toContain('<key>CFBundleIconFile</key>');
+    expect(infoXml).toContain('<string>icon</string>');
+    expect(infoXml).toContain('<string>2.4.6</string>');
+    expect(readFileSync(join(dir, 'Contents', 'Resources', 'icon.icns'), 'utf8')).toBe('icns-bytes');
+
+    // 旧版仅含基础键（缺 CFBundleIdentifier / 缺 icon.icns）或菜单语言变化时，probeStatus 必须触发 pathMismatch 以便升级。
+    writeFileSync(
+      join(dir, 'Contents', 'Info.plist'),
+      infoXml.replace('<string>2.4.6</string>', '<string>1.0.0</string>'),
+      'utf8',
+    );
+    expect((await backend.probeStatus(true, 'en')).pathMismatch).toBe(true);
+    expect((await backend.probeStatus(true, 'zh')).pathMismatch).toBe(true);
+  });
+
+  it('surfaces backup path and rollback error when both staging swap and restore fail', async () => {
+    const env = darwinEnv();
+    const backend = createDarwinFinderBackend(env, { refreshServices: async () => {} });
+    expect(await backend.enable('en')).toEqual({ success: true });
+
+    let swaps = 0;
+    const failingBackend = createDarwinFinderBackend(env, {
+      refreshServices: async () => {},
+      renameSync: (from, to) => {
+        swaps += 1;
+        if (swaps === 1) {
+          renameSync(from, to);
+          return;
+        }
+        throw new Error(`simulated rename failure #${swaps}`);
+      },
+    });
+    const res = await failingBackend.enable('zh');
+    expect(res.success).toBe(false);
+    expect(res.error).toContain('rollback failed');
+    expect(res.error).toContain('.bak-');
   });
 });

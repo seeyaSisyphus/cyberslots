@@ -13,6 +13,7 @@ function fixture(overrides: {
   hasSessions?: boolean;
   isDev?: boolean;
   osSessionEnding?: boolean;
+  cleanupTimeoutMs?: number;
 } = {}) {
   const confirm = vi.fn(() => overrides.confirmation === null ? undefined : overrides.confirmation ?? Promise.resolve(true));
   const cleanup = vi.fn();
@@ -39,6 +40,7 @@ function fixture(overrides: {
     restoreWindow,
     warn,
     error,
+    ...(overrides.cleanupTimeoutMs !== undefined ? { cleanupTimeoutMs: overrides.cleanupTimeoutMs } : {}),
   };
   return {
     flow: new QuitFlow(hooks),
@@ -175,6 +177,59 @@ describe('QuitFlow', () => {
     expect(f.warn).toHaveBeenCalledWith('quit confirmation unavailable; proceeding without task inspection');
     expect(f.cleanup).toHaveBeenCalledOnce();
     expect(event.prevented).toBe(1);
+  });
+
+  it('keeps blocking re-entrant beforeQuit while async awaited cleanup is still in flight', async () => {
+    let releaseCleanup!: () => void;
+    const awaitedGate = new Promise<void>((r) => {
+      releaseCleanup = r;
+    });
+    const f = fixture({ osSessionEnding: true });
+    f.awaited.mockImplementation(() => awaitedGate);
+
+    const first = quitEvent();
+    f.flow.beforeQuit(first);
+    expect(first.prevented).toBe(1);
+    expect(f.cleanup).toHaveBeenCalledOnce();
+    expect(f.requestQuit).not.toHaveBeenCalled();
+
+    // 异步清理尚未完成期间再次触发 Cmd+Q，仍必须被 preventDefault 且不能重复 cleanup。
+    const reentrant = quitEvent();
+    f.flow.beforeQuit(reentrant);
+    expect(reentrant.prevented).toBe(1);
+    expect(f.cleanup).toHaveBeenCalledOnce();
+    expect(f.requestQuit).not.toHaveBeenCalled();
+
+    releaseCleanup();
+    await vi.waitFor(() => expect(f.requestQuit).toHaveBeenCalledTimes(1));
+
+    const finalEvent = quitEvent();
+    f.flow.beforeQuit(finalEvent);
+    expect(finalEvent.prevented).toBe(0);
+  });
+
+  it('finalizes quit after the cleanup wall-clock deadline even if disposal never settles', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture({ osSessionEnding: true, cleanupTimeoutMs: 25 });
+      f.awaited.mockImplementation(() => new Promise<void>(() => undefined));
+      const first = quitEvent();
+      f.flow.beforeQuit(first);
+      const reentrant = quitEvent();
+      f.flow.beforeQuit(reentrant);
+      expect(first.prevented).toBe(1);
+      expect(reentrant.prevented).toBe(1);
+      expect(f.requestQuit).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(26);
+      expect(f.requestQuit).toHaveBeenCalledTimes(1);
+      expect(f.warn).toHaveBeenCalledWith(expect.stringContaining('25ms'));
+      const finalEvent = quitEvent();
+      f.flow.beforeQuit(finalEvent);
+      expect(finalEvent.prevented).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps the application open and restores the window when confirmation rejects', async () => {

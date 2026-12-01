@@ -24,10 +24,12 @@ vi.mock('electron', () => ({
 vi.mock('../log/logger', () => ({
   log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
+vi.mock('../util/chromeProfiles', () => ({ browserProfileRoots: vi.fn() }));
 
 import { addBookmark, importChromeBookmarks, listBookmarks, removeBookmark, resetBookmarksCache } from './bookmarks';
 import { listChromeHistory, mergeChromeHistory, removeChromeHistory, resetChromeHistoryCache } from './chromeHistoryStore';
-import { chromeProfileNames, parseChromeBookmarks, parseChromeHistoryWith, stripForSuggestions } from './chromeImport';
+import { chromeProfileNames, listChromeProfiles, parseChromeBookmarks, parseChromeHistoryWith, stripForSuggestions } from './chromeImport';
+import { browserProfileRoots } from '../util/chromeProfiles';
 
 beforeEach(() => {
   dataDir = mkdtempSync(join(tmpdir(), 'cyberslots-chrome-import-test-'));
@@ -54,6 +56,26 @@ function historyDb(SQL: TestSql, rows: Array<{ url: string; title: string; visit
   db.close();
   return out;
 }
+
+describe('chromeImport profile 身份', () => {
+  it('Chrome Stable/Beta/Canary 同名 Default 不再共用导入 ID，稳定版保留旧 ID', () => {
+    const specs = [
+      { label: 'Chrome', kind: 'chrome', profileDir: join(dataDir, 'chrome'), exe: '' },
+      { label: 'Chrome Beta', kind: 'chrome', profileDir: join(dataDir, 'beta'), exe: '' },
+      { label: 'Chrome Canary', kind: 'chrome', profileDir: join(dataDir, 'canary'), exe: '' },
+    ];
+    for (const spec of specs) mkdirSync(join(spec.profileDir, 'Default'), { recursive: true });
+    for (const spec of specs) writeFileSync(join(spec.profileDir, 'Default', 'Bookmarks'), '{"roots":{}}', 'utf8');
+    vi.mocked(browserProfileRoots).mockReturnValue(specs as never);
+    const profiles = listChromeProfiles();
+    expect(profiles.map((p) => p.id)).toEqual([
+      'chrome-Default',
+      'chrome-chrome-beta-Default',
+      'chrome-chrome-canary-Default',
+    ]);
+    expect(new Set(profiles.map((p) => p.id)).size).toBe(3);
+  });
+});
 
 describe('chromeImport 解析', () => {
   it('stripForSuggestions：只留 http(s) 且剥离 query/hash', () => {

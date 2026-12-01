@@ -1105,5 +1105,18 @@ describe('OpencodeServerHost 父死看门狗', () => {
     expect(wd.stdin!.end).toHaveBeenCalledTimes(1);
     expect(host.running).toBe(false);
   });
+
+  it('T6 stop() 取消在途启动：迟到 ready/health 不得复活 server 或 baseUrl', async () => {
+    state.spawn.mockImplementation(() => fakeChild(41295, 4242, { autoReady: false }));
+    const host = new OpencodeServerHost();
+    const starting = host.ensure();
+    await vi.waitFor(() => expect(state.spawn).toHaveBeenCalledTimes(1));
+    host.stop();
+    const child = state.spawn.mock.results[0]!.value as FakeChild;
+    child.stdout.emit('data', 'opencode server listening on http://127.0.0.1:41295\n');
+    await expect(starting).rejects.toThrow(/start cancelled/);
+    expect(host.running).toBe(false);
+    expect(host.url).toBe('');
+  });
 });
 

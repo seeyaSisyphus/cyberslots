@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -9,7 +9,11 @@ import {
   canonicalPathKey,
   canonicalPathOf,
   isPathWithinIdentity,
+  isPathWithinPhysical,
   pathIdentityKey,
+  pathVolumeCaseInsensitive,
+  physicalPathKey,
+  samePhysicalPath,
   stripExtendedPathPrefix,
 } from './pathIdentity';
 
@@ -79,15 +83,45 @@ describe('pathIdentity realpath', () => {
     expect(pathKeyOf(canonicalPathOf('Z:/No/Such'))).toBe('z:/no/such');
   });
 
-  it('POSIX 大小写不同的真实目录是不同身份（Windows 宿主除外）', () => {
+  it('POSIX 词法键保留大小写，物理身份按卷策略处理大小写别名', () => {
     if (winHost) return;
     const base = tempDir('cs-path-case-');
     const upper = join(base, 'Work');
     const lower = join(base, 'work');
     mkdirSync(upper);
-    mkdirSync(lower);
-    expect(canonicalPathKey(upper)).toContain('/Work');
-    expect(canonicalPathKey(lower)).toContain('/work');
-    expect(canonicalPathKey(upper)).not.toBe(canonicalPathKey(lower));
+    let lowerCreated = false;
+    try {
+      mkdirSync(lower);
+      lowerCreated = true;
+    } catch {
+      // 默认大小写不敏感 APFS：lower 与 upper 已是同一目录。
+    }
+    if (lowerCreated) {
+      expect(canonicalPathKey(upper)).toContain('/Work');
+      expect(canonicalPathKey(lower)).toContain('/work');
+      expect(canonicalPathKey(upper)).not.toBe(canonicalPathKey(lower));
+    } else {
+      expect(samePhysicalPath(upper, lower)).toBe(true);
+    }
+    expect(physicalPathKey(upper, { caseInsensitive: true })).toBe(physicalPathKey(lower, { caseInsensitive: true }));
+    expect(physicalPathKey(upper, { caseInsensitive: false })).not.toBe(physicalPathKey(lower, { caseInsensitive: false }));
+  });
+
+  it.skipIf(process.platform !== 'darwin')('macOS 卷属性只读探测不创建探针文件，大小写别名按实际卷判定', () => {
+    const base = tempDir('cs-case-volume-');
+    const alias = join(dirname(base), basename(base).toUpperCase());
+    const insensitive = pathVolumeCaseInsensitive(base);
+    expect(samePhysicalPath(base, alias)).toBe(insensitive);
+    expect(readdirSync(base).filter((name) => name.startsWith('.cs-case-probe-'))).toEqual([]);
+  });
+
+  it('大小写不敏感卷与 NFC/NFD 归一保留目录边界', () => {
+    const oldRoot = '/Users/alice/Library/Application Support/CyberSlots';
+    const caseAlias = '/Users/Alice/Library/Application Support/cyberslots/pasted/a.png';
+    expect(isPathWithinPhysical(caseAlias, oldRoot, { caseInsensitive: true })).toBe(true);
+    expect(isPathWithinPhysical(`${oldRoot}2/a.png`, oldRoot, { caseInsensitive: true })).toBe(false);
+    expect(physicalPathKey('/tmp/Cafe\u0301', { caseInsensitive: true })).toBe(
+      physicalPathKey('/tmp/café', { caseInsensitive: true }),
+    );
   });
 });

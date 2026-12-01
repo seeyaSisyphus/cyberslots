@@ -109,7 +109,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'folderPickerMode', 'folderPickerBuiltin', 'folderPickerNative',
     'folderPickerStart', 'folderPickerStartHome', 'folderPickerStartRoots',
     'deviceAlertTitle', 'deviceAlertThreshold', 'deviceAlertDuration', 'deviceAlertHint',
-    'settingsOpenAtLoginHint', 'settingsContextMenuHintWindows', 'settingsContextMenuHintLinux', 'settingsContextMenuHintDarwin',
+    'settingsOpenAtLoginHint', 'settingsOpenAtLoginQueryFailed', 'settingsContextMenuHintWindows', 'settingsContextMenuHintLinux', 'settingsContextMenuHintDarwin',
     'folderPickerModeHint', 'folderPickerStartHint', 'engineTurnTimeoutHint',
     'errorRetryHint', 'codeCollapseThresholdHint', 'htmlPreviewEnabledHint', 'htmlPreviewExternalResourcesHint',
     'settingsPanelWidthHint', 'settingsTreeMiniWidthHint', 'settingsZoomHint',
@@ -696,7 +696,7 @@ export default function SettingsView(): JSX.Element | null {
 
 function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
-  const [loginItem, setLoginItem] = useState<{ supported: boolean; enabled: boolean } | null>(null);
+  const [loginItem, setLoginItem] = useState<{ supported: boolean; enabled: boolean; queryFailed?: boolean } | null>(null);
   const [loginItemBusy, setLoginItemBusy] = useState(false);
   useEffect(() => {
     let alive = true;
@@ -932,9 +932,13 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
             />
           </SettingRow>
         )}
-        <SettingRow label={t('settingsOpenAtLogin')} hint={t('settingsOpenAtLoginHint')}>
+        <SettingRow
+          label={t('settingsOpenAtLogin')}
+          hint={t('settingsOpenAtLoginHint')}
+          status={loginItem?.queryFailed ? <span className="text-[11px] text-warn">{t('settingsOpenAtLoginQueryFailed')}</span> : undefined}
+        >
           <Toggle
-            checked={settings.openAtLogin === true && loginItem?.enabled === true}
+            checked={settings.openAtLogin === true && (loginItem?.queryFailed === true || loginItem?.enabled === true)}
             disabled={!loginItem?.supported || loginItemBusy}
             onChange={(v) => {
               setLoginItemBusy(true);
@@ -942,7 +946,15 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
                 .appLoginItemSet(v)
                 .then((r) => {
                   setLoginItem(r);
-                  if (r.enabled !== (settings.openAtLogin === true)) commit({ openAtLogin: r.enabled });
+                  if (!r.queryFailed && r.enabled !== (settings.openAtLogin === true)) commit({ openAtLogin: r.enabled });
+                })
+                .catch(async () => {
+                  try {
+                    const current = await window.cyberslots.appLoginItemGet();
+                    setLoginItem({ ...current, queryFailed: true });
+                  } catch {
+                    setLoginItem((current) => current ? { ...current, queryFailed: true } : current);
+                  }
                 })
                 .finally(() => setLoginItemBusy(false));
             }}

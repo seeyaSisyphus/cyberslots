@@ -227,6 +227,10 @@ export const IPC = {
   appContextMenuSet: 'app:context-menu-set',
   /** 外部（如系统右键菜单/命令行）打开文件夹路径通知（主 → 渲染）。 */
   appOpenExternalFolder: 'app:open-external-folder',
+  appOpenExternalFolderAck: 'app:open-external-folder-ack',
+  darwinLoginEnvReady: 'app:darwin-login-env-ready',
+  appSelectAll: 'app:select-all',
+  appSelectAllFallback: 'app:select-all-fallback',
   /** 全局界面缩放（Ctrl/Cmd +/-/0）。 */
   appZoomGet: 'app:zoom-get',
   appZoomSet: 'app:zoom-set',
@@ -486,6 +490,7 @@ export const IPC = {
   webPasswordBlacklistRemove: 'web:password-blacklist-remove',
   webEvent: 'web:event',
   webTheme: 'web:theme',
+  webChromeLocale: 'web:chrome-locale',
   webAnnotation: 'web:annotation',
   webAnnotationsSync: 'web:annotations-sync',
   webRecordingEvent: 'web:recording-event',
@@ -1021,6 +1026,8 @@ export interface LoginItemStatus {
   enabled: boolean;
   isPackaged: boolean;
   platform: string;
+  /** 系统状态读取失败；enabled 只作偏好回退，不能解释为确定关闭。 */
+  queryFailed?: boolean;
 }
 
 /** 主进程 process.platform 的投影 —— 渲染层平台分流的唯一真源。
@@ -1835,6 +1842,11 @@ export interface AppRuntimeInfo {
   arch: string;
 }
 
+export interface ExternalFolderDelivery {
+  id: number;
+  folder: string;
+}
+
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
   /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
@@ -2045,7 +2057,10 @@ export interface CyberSlotsApi {
   /** 设置/切换 Windows 资源管理器右键菜单；返回最新状态。 */
   appContextMenuSet(enabled: boolean): Promise<ContextMenuStatus>;
   /** 订阅外部通过右键菜单或命令行打开项目文件夹事件；返回退订函数。 */
-  onAppOpenExternalFolder(listener: (folderPath: string) => void): () => void;
+  onAppOpenExternalFolder(listener: (delivery: ExternalFolderDelivery) => void): () => void;
+  /** macOS 登录 shell 环境水合完成（用于刷新首轮 CLI 探测快照）。 */
+  onDarwinLoginEnvReady(listener: (result: { applied: boolean }) => void): () => void;
+  onWebChromeLocale(listener: (lang: 'zh' | 'en') => void): () => void;
   /** 当前全局缩放（0.75–1.5，1 = 100%）。 */
   appZoomGet(): Promise<number>;
   /** 设置全局缩放并广播到所有窗口。 */

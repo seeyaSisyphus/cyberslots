@@ -16,7 +16,7 @@
 import { app, shell } from 'electron';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { cp, lstat, readdir, readlink, stat, statfs, symlink, unlink, writeFile } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { tmpdir } from 'node:os';
 
 import type { DataDirInspect, DataDirMigrateProgress, DataDirMigrateResult } from '@shared/ipc';
@@ -25,8 +25,34 @@ import { L } from '../i18n';
 import { log } from '../log/logger';
 import { writeFileAtomicSync, writeJsonAtomicSync } from '../util/atomicFile';
 import { isPathWithin } from '../util/pathFlavor';
+import {
+  canonicalPathOrAncestorOf,
+  isPathWithinPhysical,
+  pathIdentityKey,
+  pathVolumeCaseInsensitive,
+  samePhysicalPath,
+} from '../util/pathIdentity';
 import { rebaseCronTasks, rebaseMessages, rebaseOutbox, rebaseRaces, rebaseSessionMetas } from './pathRebase';
 import { repairMigratedWorktrees } from '../worktree/WorktreeService';
+
+function isSamePathIdentity(a: string, b: string): boolean {
+  return samePhysicalPath(a, b);
+}
+
+function assertMigrationTargetsDistinct(target: string, current: string): void {
+  const canonTarget = canonicalPathOrAncestorOf(target);
+  const canonCurrent = canonicalPathOrAncestorOf(current);
+  if (pathIdentityKey(canonTarget) === pathIdentityKey(canonCurrent)) {
+    throw new Error(L(`迁移目标就是当前数据目录: ${target}`, `Migration target is the current data directory: ${target}`));
+  }
+  // 嵌套拒绝：current↔target 互为祖先或物理别名会让 cp 自我递归/覆盖源。
+  if (isPathWithinPhysical(canonTarget, canonCurrent)) {
+    throw new Error(L('迁移目标不能位于当前数据目录内部', 'Migration target must not be inside the current data directory'));
+  }
+  if (isPathWithinPhysical(canonCurrent, canonTarget)) {
+    throw new Error(L('迁移目标不能包含当前数据目录', 'Migration target must not contain the current data directory'));
+  }
+}
 
 /** 指针文件绝对路径（随运行形态切换；macOS 打包态写入 ~/Library/Application Support/CyberSlots，绝不修改密封的 .app 包）。 */
 function pointerFile(): string {
@@ -70,7 +96,7 @@ export type DataDirSource = 'beside' | 'fallback' | 'default';
  *  判定走 `util/pathFlavor.isPathWithin`（child, root）：tmpdir 自身与其子目录
  *  都算临时；Windows 形态大小写不敏感，POSIX 保留大小写。 */
 function isTempDir(p: string): boolean {
-  return isPathWithin(p, tmpdir());
+  return process.platform === 'darwin' ? isPathWithinPhysical(p, tmpdir()) : isPathWithin(p, tmpdir());
 }
 
 /** 显式隔离运行的目标目录（优先级最高，绕过全部指针）：
@@ -96,13 +122,20 @@ function isolationOverride(): { dir: string; source: 'env' | 'cli' } | undefined
  *  穿透读默认目录里的兜底指引；再无 → 默认目录。 */
 export function readPointerWithSource(): { dir?: string; source: DataDirSource } {
   const beside = readPointerFile(pointerFile());
-  if (beside !== undefined) return { dir: beside, source: 'beside' };
+  if (beside !== undefined && (!isSamePathIdentity(pointerFile(), fallbackPointerFile()) || !isTempDir(beside))) {
+    return { dir: beside, source: 'beside' };
+  }
+  if (beside !== undefined) log.warn('app.startup', 'temp dir pointer ignored as stale global anchor', { dir: beside });
   // exe 旁文件不存在才查兜底；存在但值为空串 = 用户显式置空（非缺失），
   // 视为「无指针」但不穿透兜底（防止老迁移残留的兜底劫持显式默认配置）。
   if (existsSync(pointerFile())) return { source: 'default' };
   if (!app.isPackaged) return { source: 'default' };
   const fb = readPointerFile(fallbackPointerFile());
   if (fb === undefined) return { source: 'default' };
+  if (isTempDir(fb)) {
+    log.warn('app.startup', 'temp dir fallback pointer ignored as stale global anchor', { dir: fb });
+    return { source: 'default' };
+  }
   return { dir: fb, source: 'fallback' };
 }
 
@@ -227,6 +260,13 @@ export function setDataDir(path: string): DataDirResult {
     log.error('settings', 'data dir rejected', { path: pending }, err);
     throw err;
   }
+  if (pending && isSamePathIdentity(f, fallbackPointerFile()) && isTempDir(pending)) {
+    const err = new Error(
+      L('数据目录指针不能指向系统临时目录', 'Data directory pointer cannot target the system temp directory'),
+    );
+    log.warn('app.startup', 'temp dir refused as global macOS data pointer', { dir: pending, file: f });
+    throw err;
+  }
   try {
     if (pending) {
       mkdirSync(dirname(f), { recursive: true });
@@ -240,7 +280,7 @@ export function setDataDir(path: string): DataDirResult {
   }
   writeFallbackPointer(pending);
   const current = app.getPath('userData');
-  return { current, pending, applied: pending === current };
+  return { current, pending, applied: isSamePathIdentity(pending || defaultDataDir(), current) };
 }
 
 // ------------------------------------------------------------- migration
@@ -317,7 +357,16 @@ export async function inspectDataDir(path: string): Promise<DataDirInspect> {
   const { freeBytes } = await checkDiskSpace(target);
   const insufficientSpace = freeBytes !== null && requiredBytes > 0 && freeBytes < requiredBytes;
 
-  return { target, isCurrent: target === current, nonEmpty, writable, writeError, freeBytes, requiredBytes, insufficientSpace };
+  return {
+    target,
+    isCurrent: isSamePathIdentity(target, current),
+    nonEmpty,
+    writable,
+    writeError,
+    freeBytes,
+    requiredBytes,
+    insufficientSpace,
+  };
 }
 
 /** 进度推送节流间隔（ms）——大目录复制期间 cp filter 逐条回调，
@@ -364,23 +413,13 @@ export async function migrateDataDir(
     throw new Error(L(`数据目录必须是绝对路径: ${path}`, `Data dir must be an absolute path: ${path}`));
   }
   const current = app.getPath('userData');
-  if (target === current) {
-    throw new Error(L(`迁移目标就是当前数据目录: ${target}`, `Migration target is the current data directory: ${target}`));
-  }
-  // 嵌套拒绝：current↔target 互为祖先会让 cp 自我递归/覆盖源。
-  const rel = relative(current, target);
-  if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
-    throw new Error(L('迁移目标不能位于当前数据目录内部', 'Migration target must not be inside the current data directory'));
-  }
-  const relBack = relative(target, current);
-  if (relBack && !relBack.startsWith('..') && !isAbsolute(relBack)) {
-    throw new Error(L('迁移目标不能包含当前数据目录', 'Migration target must not contain the current data directory'));
-  }
+  assertMigrationTargetsDistinct(target, current);
   // 前置检查 1：目标目录写权限
   const { writable, error: writeError } = await checkWritable(target);
   if (!writable) {
     throw new Error(`${L('目标目录不可写入或无权限', 'Target directory is not writable')}: ${writeError ?? target}`);
   }
+  assertMigrationTargetsDistinct(target, current);
 
   const entries = await readdir(current, { withFileTypes: true });
   // 预扫待复制条目字节数（跳过项不计）。GB 级目录秒级耗时，一次性成本。
@@ -502,7 +541,7 @@ export async function migrateDataDir(
     rebased,
     // 原目录 = 默认目录（打包版）时，兜底指引就落在里面：渲染层据此提示
     // 用户勿手动整删（程序删除路径会自动重建指引，手动删不会）。
-    beaconAtSource: app.isPackaged && normalize(current) === normalize(defaultDataDir()),
+    beaconAtSource: app.isPackaged && isSamePathIdentity(current, defaultDataDir()),
   };
   log.info('settings', 'data dir migrated', { target, entries: copied, skipped, durationMs: result.durationMs, rebased });
   return result;
@@ -511,6 +550,7 @@ export async function migrateDataDir(
 /** 对新目录下的持久化数据做路径前缀改写；返回改写文件数。
  *  单文件失败 warn 后继续；无文件/解析失败按 0 跳过。 */
 function rebaseTargetDir(target: string, oldRoot: string): number {
+  const rebaseOptions = { caseInsensitive: pathVolumeCaseInsensitive(oldRoot) };
   let count = 0;
   // rebase 函数统一返回 { changed, value } —— 调用方写回 value，规避按
   // 字段名猜测取值的脆弱写法。
@@ -531,7 +571,7 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
     for (const name of readdirSync(msgsDir)) {
       if (!name.endsWith('.json')) continue;
       rewrite(join(msgsDir, name), (p) => {
-        const r = rebaseMessages(p, oldRoot, target);
+        const r = rebaseMessages(p, oldRoot, target, rebaseOptions);
         return { changed: r.changed, value: r.msgs };
       });
     }
@@ -549,7 +589,7 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
           try {
             const op = JSON.parse(t) as { op?: string; msg?: unknown };
             if (op.op !== 'put' || !op.msg) return line;
-            const r = rebaseMessages([op.msg], oldRoot, target);
+            const r = rebaseMessages([op.msg], oldRoot, target, rebaseOptions);
             if (!r.changed) return line;
             changed = true;
             return JSON.stringify({ ...op, msg: r.msgs[0] });
@@ -569,19 +609,19 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
     /* 目录不存在 = 无消息，跳过 */
   }
   rewrite(join(target, 'sessions.json'), (p) => {
-    const r = rebaseSessionMetas(p, oldRoot, target);
+    const r = rebaseSessionMetas(p, oldRoot, target, rebaseOptions);
     return { changed: r.changed, value: r.metas };
   });
   rewrite(join(target, 'cron-tasks.json'), (p) => {
-    const r = rebaseCronTasks(p, oldRoot, target);
+    const r = rebaseCronTasks(p, oldRoot, target, rebaseOptions);
     return { changed: r.changed, value: r.tasks };
   });
   rewrite(join(target, 'races.json'), (p) => {
-    const r = rebaseRaces(p, oldRoot, target);
+    const r = rebaseRaces(p, oldRoot, target, rebaseOptions);
     return { changed: r.changed, value: r.groups };
   });
   rewrite(join(target, 'outbox.json'), (p) => {
-    const r = rebaseOutbox(p, oldRoot, target);
+    const r = rebaseOutbox(p, oldRoot, target, rebaseOptions);
     return { changed: r.changed, value: r.outbox };
   });
   if (count > 0) log.info('settings', 'data dir path rebase done', { target, files: count });
@@ -600,9 +640,8 @@ function pendingRemoveFile(): string {
  *  races.json 之一）。覆盖自定义→自定义迁移：旧 custom 目录不在白名单，
  *  但签名足以证明它确实是本程序的数据目录（防误删任意目录的底线不变）。 */
 function isKnownDataDir(p: string): boolean {
-  const n = normalize(p);
   const pointer = readPointer();
-  if (n === normalize(defaultDataDir()) || (pointer && n === normalize(pointer))) return true;
+  if (isSamePathIdentity(p, defaultDataDir()) || (pointer && isSamePathIdentity(p, pointer))) return true;
   try {
     const names = readdirSync(p);
     return ['settings.json', 'sessions.json', 'cron-tasks.json', 'races.json'].some((f) => names.includes(f));
@@ -620,7 +659,7 @@ export function scheduleOldDataDirRemoval(path: string): void {
   // 拒删「重启后将生效的目录」而非进程内当前目录——迁移完成但未重启时
   // 进程内 userData 仍是旧目录（sourceDir 恰好就是它），按当前判必误拒。
   const next = readPointer() ?? defaultDataDir();
-  if (normalize(p) === normalize(next)) {
+  if (isSamePathIdentity(p, next)) {
     throw new Error('refusing to delete the next data directory');
   }
   if (!isKnownDataDir(p)) throw new Error('path is not a known data directory of this app');
@@ -633,8 +672,8 @@ export function scheduleOldDataDirRemoval(path: string): void {
 /** 启动时执行待删标记（从新目录运行，旧目录已无句柄）：MIGRATE_SKIP 逐项
  *  摘锁（Chromium 锁文件删不掉的瞬态）后整目录进回收站。失败保留标记
  *  下次重试；标记非法（非本程序数据目录/内容损坏）直接清除。
- *  删除的是默认目录时重建兜底指引（它随目录进了回收站，而 exe 旁指针
- *  仍指向新目录——按 last-launched-wins 语义应保持）。 */
+ *  删除的是默认目录时重建兜底指引/macOS 主指针（它在默认目录内随目录进了回收站，
+ *  先捕获并按 last-launched-wins 语义原位写回）。 */
 export async function processPendingOldDataDir(): Promise<void> {
   const f = pendingRemoveFile();
   let p: string | undefined;
@@ -653,27 +692,81 @@ export async function processPendingOldDataDir(): Promise<void> {
     log.warn('settings', 'invalid pending-remove marker cleared', { file: f });
     return;
   }
-  const next = readPointer() ?? defaultDataDir();
-  if (normalize(p) === normalize(next) || !isKnownDataDir(p)) {
+  const preservedPointer = readPointer();
+  const next = preservedPointer ?? defaultDataDir();
+  if (isSamePathIdentity(p, next) || !isKnownDataDir(p)) {
     try {
       unlinkSync(f);
     } catch { /* 同上 */ }
     log.warn('settings', 'stale pending-remove marker cleared', { file: f, path: p });
     return;
   }
+  const deletingDefault = isSamePathIdentity(p, defaultDataDir());
+  const pf = pointerFile();
+  const fb = fallbackPointerFile();
+  const singleGlobalPointer = isSamePathIdentity(pf, fb);
+
   if (!existsSync(p)) {
+    if (deletingDefault && preservedPointer && singleGlobalPointer) {
+      try {
+        mkdirSync(dirname(pf), { recursive: true });
+        writeJsonAtomicSync(pf, { dataDir: preservedPointer });
+      } catch (err) {
+        log.warn('settings', 'failed to restore missing macOS data path pointer before clearing marker', { file: pf }, err);
+        return;
+      }
+    }
     try {
       unlinkSync(f);
     } catch { /* 同上 */ }
     log.info('settings', 'pending old data dir already gone', { path: p });
     return;
   }
-  // Chromium 锁文件（删不掉的瞬态）先摘除，剩余目录进回收站。
+
+  // Chromium 锁文件（删不掉的瞬态）先摘除，剩余目录进回收站（macOS 单指针模式下绝不提前删 data-path.json）。
   for (const name of MIGRATE_SKIP) {
+    if (singleGlobalPointer && deletingDefault && name === 'data-path.json') continue;
     try {
       rmSync(join(p, name), { recursive: true, force: true, maxRetries: 1 });
     } catch { /* 单项失败不阻断：trashItem 整目录兜底 */ }
   }
+
+  if (deletingDefault && preservedPointer && singleGlobalPointer) {
+    // macOS 打包态无 exe 旁指针，唯一指针即 defaultDataDir()/data-path.json：
+    // 绝不整体 trash defaultDataDir 导致主指针随根目录消失；只将同级旧条目逐个移入回收站，
+    // 确保主指针始终留在原位且可回读后才清待删标记（失败则保留标记下次重试）。
+    let entries: string[];
+    try {
+      entries = readdirSync(p);
+    } catch (err) {
+      log.warn('settings', 'list default data dir failed, will retry next launch', { path: p }, err);
+      return;
+    }
+    for (const entry of entries) {
+      if (entry === 'data-path.json') continue;
+      try {
+        await shell.trashItem(join(p, entry));
+      } catch (err) {
+        log.warn('settings', 'trash default data dir entry failed, will retry next launch', { path: join(p, entry) }, err);
+        return;
+      }
+    }
+    try {
+      if (readPointerFile(pf) !== preservedPointer) {
+        mkdirSync(dirname(pf), { recursive: true });
+        writeJsonAtomicSync(pf, { dataDir: preservedPointer });
+      }
+    } catch (err) {
+      log.warn('settings', 'failed to verify data path pointer after clearing default dir entries', { file: pf }, err);
+      return;
+    }
+    log.info('settings', 'old default data dir contents removed while preserving pointer', { path: p });
+    try {
+      unlinkSync(f);
+    } catch { /* 摘不掉也无害：下次启动会幂等重校 */ }
+    return;
+  }
+
   try {
     await shell.trashItem(p);
   } catch (err) {
@@ -681,8 +774,10 @@ export async function processPendingOldDataDir(): Promise<void> {
     return; // 保留标记，下次启动重试
   }
   log.info('settings', 'old data dir removed', { path: p });
+  if (deletingDefault && preservedPointer) {
+    writeFallbackPointer(preservedPointer);
+  }
   try {
     unlinkSync(f);
   } catch { /* 摘不掉也无害：目录已删，标记成孤儿下次启动清 */ }
-  if (normalize(p) === normalize(defaultDataDir())) writeFallbackPointer(readPointer() ?? '');
 }

@@ -1,6 +1,6 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../log/logger', () => ({
@@ -12,6 +12,7 @@ import {
   DARWIN_LAUNCH_AGENT_LABEL,
   buildLaunchAgentPlist,
   darwinAutostartEnabled,
+  darwinAutostartState,
   darwinLaunchAgentPath,
   healDarwinAutostart,
   isLaunchAgentDisabledOverride,
@@ -166,5 +167,104 @@ describe('darwinAutostart', () => {
     expect(clearLegacyLoginItems).toHaveBeenCalledTimes(2);
     backend.heal();
     expect(heal).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports unknown when launchctl print-disabled fails and never touches plist during heal; setEnabled throws on launchctl error', () => {
+    const oldExec = '/Users/alice/Downloads/CyberSlots.app/Contents/MacOS/CyberSlots';
+    const newExec = '/Applications/CyberSlots.app/Contents/MacOS/CyberSlots';
+    const plistPath = darwinLaunchAgentPath(homeDir);
+    mkdirSync(dirname(plistPath), { recursive: true });
+    writeFileSync(plistPath, buildLaunchAgentPlist(oldExec), 'utf8');
+
+    const failLaunchctl = vi.fn(() => ({ ok: false, stdout: '', stderr: 'Domain does not support specified action' }));
+    const ports = {
+      homeDir,
+      execPath: newExec,
+      uid: 501,
+      platform: 'darwin' as const,
+      execLaunchctl: failLaunchctl,
+    };
+
+    expect(darwinAutostartState(ports)).toBe('unknown');
+    expect(darwinAutostartEnabled(ports)).toBe(false);
+    expect(healDarwinAutostart(ports)).toBe(false);
+    expect(readFileSync(plistPath, 'utf8')).toContain(oldExec);
+
+    expect(() => setDarwinAutostartEnabled(true, ports)).toThrow(/launchctl enable failed/u);
+    expect(readFileSync(plistPath, 'utf8')).toContain(oldExec);
+
+    expect(() => setDarwinAutostartEnabled(false, ports)).toThrow(/launchctl disable failed/u);
+    expect(readFileSync(plistPath, 'utf8')).toContain(oldExec);
+
+    // 首次启用但无旧文件时，enable 失败必须删掉新写的 plist（不遗留）。
+    rmSync(plistPath, { force: true });
+    expect(() => setDarwinAutostartEnabled(true, ports)).toThrow(/launchctl enable failed/u);
+    expect(existsSync(plistPath)).toBe(false);
+
+    // 缺失 RunAtLoad 按 false 处理；损坏 XML 判 unknown，heal 不覆写损坏文件。
+    const withoutRunAtLoad = buildLaunchAgentPlist(oldExec).replace(/\t<key>RunAtLoad<\/key>\s*<true\/>\n?/u, '');
+    expect(parseLaunchAgentPlist(withoutRunAtLoad)?.runAtLoad).toBe(false);
+    mkdirSync(dirname(plistPath), { recursive: true });
+    writeFileSync(plistPath, '<plist><dict><broken', 'utf8');
+    expect(darwinAutostartState({ ...ports, execLaunchctl: () => ({ ok: true, stdout: '', stderr: '' }) })).toBe('unknown');
+    expect(healDarwinAutostart({ ...ports, execLaunchctl: () => ({ ok: true, stdout: '', stderr: '' }) })).toBe(false);
+    expect(readFileSync(plistPath, 'utf8')).toBe('<plist><dict><broken');
+  });
+
+  it('refuses to overwrite or delete a plist that cannot be backed up', () => {
+    const plistPath = darwinLaunchAgentPath(homeDir);
+    mkdirSync(dirname(plistPath), { recursive: true });
+    writeFileSync(plistPath, buildLaunchAgentPlist('/Applications/Old.app/Contents/MacOS/CyberSlots'), 'utf8');
+    const writeFileAtomicSync = vi.fn();
+    const rmSync = vi.fn();
+    const execLaunchctl = vi.fn(() => ({ ok: true, stdout: '', stderr: '' }));
+    const ports = {
+      homeDir,
+      execPath: '/Applications/New.app/Contents/MacOS/CyberSlots',
+      uid: 501,
+      platform: 'darwin' as const,
+      execLaunchctl,
+      readFileSync: () => { throw new Error('EACCES'); },
+      writeFileAtomicSync,
+      rmSync,
+    };
+    expect(() => setDarwinAutostartEnabled(true, ports)).toThrow(/unreadable LaunchAgent plist/u);
+    expect(() => setDarwinAutostartEnabled(false, ports)).toThrow(/unreadable LaunchAgent plist/u);
+    expect(writeFileAtomicSync).not.toHaveBeenCalled();
+    expect(rmSync).not.toHaveBeenCalled();
+    expect(execLaunchctl).not.toHaveBeenCalled();
+  });
+
+  it('migrates legacy Electron openAtLogin into LaunchAgent on heal and reflects legacy status when plist absent', () => {
+    let hasPlist = false;
+    let enabled = false;
+    let legacyOpenAtLogin = true;
+    const setEnabled = vi.fn((val: boolean) => {
+      enabled = val;
+      hasPlist = val;
+    });
+    const heal = vi.fn();
+    const clearLegacyLoginItems = vi.fn(() => {
+      legacyOpenAtLogin = false;
+    });
+
+    const backend = createDarwinLaunchAgentBackend({
+      isPackaged: () => true,
+      readEnabled: () => enabled,
+      readState: () => (hasPlist ? 'enabled' : 'disabled'),
+      hasPlist: () => hasPlist,
+      readLegacyOpenAtLogin: () => legacyOpenAtLogin,
+      setEnabled,
+      heal,
+      clearLegacyLoginItems,
+    });
+
+    expect(backend.readEnabled()).toBe(true);
+    backend.heal();
+    expect(setEnabled).toHaveBeenCalledWith(true);
+    expect(clearLegacyLoginItems).toHaveBeenCalledTimes(1);
+    expect(heal).not.toHaveBeenCalled();
+    expect(backend.readEnabled()).toBe(true);
+    expect(legacyOpenAtLogin).toBe(false);
   });
 });

@@ -16,9 +16,25 @@
  * 下面的用例把三种真实形态固化为锚点，防止判据再退回「只看 stdout 能否解析」。
  */
 
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 
-import { parseDarwinPsOrphanRows, parseSweepOutcome, PS_SCRIPT, selectDarwinOrphanRows } from './orphanSweep';
+import {
+  DARWIN_MANAGED_CHILDREN_FILE,
+  readManagedChildRecords,
+  updateManagedChildRecordsSync,
+  writeManagedChildRecordsSync,
+  type ManagedChildRecord,
+} from './platform/processOwnership';
+import {
+  parseDarwinPsOrphanRows,
+  parseSweepOutcome,
+  PS_SCRIPT,
+  selectDarwinOrphanRows,
+  sweepDarwinOrphans,
+} from './orphanSweep';
 
 describe('PS_SCRIPT — 关键写法必须被锚住（删掉就静默回归）', () => {
   /**
@@ -110,20 +126,254 @@ describe('parseSweepOutcome — 正常形态', () => {
   });
 });
 
-describe('darwin orphan ps 解析与挑选', () => {
-  it('按 parent 是否存活过滤，不误伤活实例或交互式 CLI，且覆盖 Brave/Chromium 与迁移目录', () => {
+describe('darwin orphan 归属核验与挑选（R1-H2）', () => {
+  it('未登记在归属台账中的进程（哪怕匹配正则）绝不被挑选击杀，仅计入 unverifiedCount', () => {
     const sample = [
       '  100   1 501 /Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
       '  201 100 501 /usr/local/bin/node /app/codex/app-server',
       '  202   1 501 /usr/local/bin/node /Users/u/.npm/kimi-code/main.mjs --acp',
       '  203 999 501 /Applications/Brave Browser.app/Contents/MacOS/Brave Browser --remote-debugging-port=9222 --user-data-dir=/Volumes/Work/cs-data/browser-profile',
-      '  204   1 501 /Applications/Chromium.app/Contents/MacOS/Chromium --remote-debugging-port=9223 --user-data-dir=/Users/u/Library/Application Support/CyberSlots/browser-profile',
       '  205   1 501 /usr/local/bin/node /Users/u/.npm/kimi-code/main.mjs',
       '  206   1 502 /usr/local/bin/node /app/codex/app-server',
     ].join('\n');
 
     const rows = parseDarwinPsOrphanRows(sample);
-    const victims = selectDarwinOrphanRows(rows, 100, 501);
-    expect(victims.map((v) => v.pid)).toEqual([202, 203, 204]);
+    const res = selectDarwinOrphanRows({
+      rows,
+      records: [],
+      selfPid: 100,
+      selfUid: 501,
+      readIdentity: () => 'ps:Mon Dec 1 09:00:00 2026',
+    });
+    expect(res.victims).toEqual([]);
+    expect(res.unverifiedCount).toBe(2);
+  });
+
+  it('已登记且 lstart 身份匹配 + 原父死亡/复用 → 选中并清扫；存活父进程/已复用子 PID → 放行', () => {
+    const sample = [
+      '  100   1 501 /Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
+      '  202   1 501 /usr/local/bin/kimi web --no-open',
+      '  203   1 501 /usr/bin/osascript DesktopSidecar.js',
+      '  300   1 501 /Applications/OtherApp.app/OtherApp',
+      '  204   1 501 /usr/local/bin/opencode serve --hostname 127.0.0.1',
+      '  400   1 501 /usr/bin/python3 unrelated-reused-pid',
+    ].join('\n');
+
+    const identities = new Map<number, string>([
+      [202, 'ps:kimi-start-1'],
+      [203, 'ps:sidecar-start-1'],
+      [300, 'ps:parent-live-id'],
+      [204, 'ps:opencode-reused-parent-test'],
+      [400, 'ps:pid400-reused-id'],
+    ]);
+
+    const records: ManagedChildRecord[] = [
+      // 父进程 90 已死 + 子进程身份匹配 → 必须选中击杀
+      {
+        pid: 202,
+        ppid: 90,
+        parentIdentity: 'ps:dead-parent-90',
+        childIdentity: 'ps:kimi-start-1',
+        pathHint: 'kimi',
+        kind: 'kap-server',
+        createdAt: 1,
+      },
+      // 原父 300 仍在存活且 parentIdentity 未变 → 不杀（另一个活着的 CyberSlots 实例）
+      {
+        pid: 203,
+        ppid: 300,
+        parentIdentity: 'ps:parent-live-id',
+        childIdentity: 'ps:sidecar-start-1',
+        pathHint: 'DesktopSidecar.js',
+        kind: 'computer-sidecar',
+        createdAt: 2,
+      },
+      // 原父 400 的 PID 已被无关进程复用（identity 改变）→ 视同原父已死，选中击杀 204
+      {
+        pid: 204,
+        ppid: 400,
+        parentIdentity: 'ps:dead-parent-400',
+        childIdentity: 'ps:opencode-reused-parent-test',
+        pathHint: 'opencode',
+        kind: 'opencode-serve',
+        createdAt: 3,
+      },
+      // 子 PID 999 已消失 / PID 400 子身份变化 → 从台账淘汰、不误杀
+      {
+        pid: 400,
+        ppid: 90,
+        parentIdentity: 'ps:dead-parent-90',
+        childIdentity: 'ps:old-sidecar-id',
+        pathHint: 'DesktopSidecar.js',
+        kind: 'computer-sidecar',
+        createdAt: 4,
+      },
+      {
+        pid: 999,
+        ppid: 90,
+        parentIdentity: 'ps:dead-parent-90',
+        childIdentity: 'ps:gone',
+        pathHint: 'kimi',
+        kind: 'kap-server',
+        createdAt: 5,
+      },
+    ];
+
+    const rows = parseDarwinPsOrphanRows(sample);
+    const res = selectDarwinOrphanRows({
+      rows,
+      records,
+      selfPid: 100,
+      selfUid: 501,
+      readIdentity: (pid) => identities.get(pid),
+    });
+    expect(res.victims.map((v) => v.pid)).toEqual([202, 204]);
+    expect(res.remainingRecords.map((r) => r.pid)).toEqual([202, 203, 204]);
+  });
+
+  it('sweepDarwinOrphans 仅向已核验孤儿发信号、清理已杀记录并放过未核验进程', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-orphan-reg-'));
+    const registryFile = join(dir, DARWIN_MANAGED_CHILDREN_FILE);
+    try {
+      writeManagedChildRecordsSync(
+        [
+          {
+            pid: 202,
+            ppid: 90,
+            parentIdentity: 'ps:dead-90',
+            childIdentity: 'ps:kimi-202',
+            pathHint: 'kimi',
+            kind: 'kap-server',
+            createdAt: 1,
+          },
+        ],
+        registryFile,
+      );
+      const alive = new Set([202, 505]);
+      const signals: Array<{ pid: number; sig: string }> = [];
+      const killFn = vi.fn((pid: number, sig: NodeJS.Signals) => {
+        signals.push({ pid, sig });
+        if (sig === 'SIGKILL') alive.delete(pid);
+      });
+
+      const outcome = sweepDarwinOrphans({
+        registryFile,
+        selfPid: 100,
+        selfUid: 501,
+        psStdout: [
+          '  100   1 501 /Applications/CyberSlots.app/Contents/MacOS/CyberSlots',
+          '  202   1 501 /usr/local/bin/kimi web --no-open',
+          '  505   1 501 /Users/other-ide/codex app-server',
+        ].join('\n'),
+        readIdentity: (pid) => (pid === 202 ? 'ps:kimi-202' : 'ps:other-505'),
+        isAliveFn: (pid) => alive.has(pid),
+        killFn,
+        sleepFn: () => {},
+      });
+
+      expect(outcome).toEqual({ ran: true, killed: 1 });
+      expect(signals).toEqual([
+        { pid: 202, sig: 'SIGTERM' },
+        { pid: 202, sig: 'SIGKILL' },
+      ]);
+      expect(readManagedChildRecords(registryFile)).toEqual([]);
+      expect(alive.has(505)).toBe(true);
+
+      // 首次身份匹配、但 SIGKILL 升级前身份突变为不可读（undefined）→ fail-closed 不发 SIGKILL 且保留台账。
+      writeManagedChildRecordsSync(
+        [
+          {
+            pid: 206,
+            ppid: 90,
+            parentIdentity: 'ps:dead-90',
+            childIdentity: 'ps:opencode-206',
+            pathHint: 'opencode',
+            kind: 'opencode-serve',
+            createdAt: 2,
+          },
+        ],
+        registryFile,
+      );
+      let idCalls = 0;
+      const guardedSignals: Array<{ pid: number; sig: string }> = [];
+      const guardedOutcome = sweepDarwinOrphans({
+        registryFile,
+        selfPid: 100,
+        selfUid: 501,
+        psStdout: '  206   1 501 /usr/local/bin/opencode serve\n',
+        readIdentity: (pid) => {
+          if (pid !== 206) return undefined;
+          idCalls += 1;
+          return idCalls === 1 ? 'ps:opencode-206' : undefined;
+        },
+        isAliveFn: () => true,
+        killFn: (pid, sig) => guardedSignals.push({ pid, sig }),
+        sleepFn: () => {},
+      });
+      expect(guardedOutcome).toEqual({ ran: false, killed: 0 });
+      expect(guardedSignals).toEqual([{ pid: 206, sig: 'SIGTERM' }]);
+      expect(readManagedChildRecords(registryFile).map((r) => r.pid)).toEqual([206]);
+
+      // 台账 JSON 损坏时：后续事务写入必须保留 .corrupt-* 留证副本而非静默覆盖。
+      writeFileSync(registryFile, '{broken json', 'utf8');
+      updateManagedChildRecordsSync((cur) => [...cur, {
+        pid: 207,
+        ppid: 90,
+        parentIdentity: 'ps:p-90',
+        childIdentity: 'ps:c-207',
+        pathHint: 'kimi',
+        kind: 'kap-server',
+        createdAt: 3,
+      }], registryFile);
+      expect(readdirSync(dir).some((name) => name.startsWith(`${DARWIN_MANAGED_CHILDREN_FILE}.corrupt-`))).toBe(true);
+      expect(readManagedChildRecords(registryFile).map((r) => r.pid)).toEqual([207]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('组内成员经注入采集并按 PID 去重，不直接依赖宿主 ps', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cs-orphan-group-'));
+    const registryFile = join(dir, DARWIN_MANAGED_CHILDREN_FILE);
+    try {
+      writeManagedChildRecordsSync([{
+        pid: 202,
+        ppid: 90,
+        parentIdentity: 'ps:dead-90',
+        childIdentity: 'ps:kimi-202',
+        pathHint: 'kimi',
+        kind: 'kap-server',
+        createdAt: 1,
+      }], registryFile);
+      const alive = new Set([202, 303]);
+      const signals: Array<{ pid: number; sig: string }> = [];
+      const outcome = sweepDarwinOrphans({
+        registryFile,
+        selfPid: 100,
+        selfUid: 501,
+        psStdout: [
+          '  202   1 501 /usr/local/bin/kimi web --no-open',
+          '  303 202 501 /usr/local/bin/helper',
+        ].join('\n'),
+        collectGroupPids: () => [202, 303, 303],
+        readIdentity: (pid) => (pid === 202 ? 'ps:kimi-202' : 'ps:helper-303'),
+        isAliveFn: (pid) => alive.has(pid),
+        killFn: (pid, sig) => {
+          signals.push({ pid, sig });
+          if (sig === 'SIGKILL') alive.delete(pid);
+        },
+        sleepFn: () => {},
+      });
+      expect(outcome).toEqual({ ran: true, killed: 2 });
+      expect(signals).toEqual([
+        { pid: 202, sig: 'SIGTERM' },
+        { pid: 303, sig: 'SIGTERM' },
+        { pid: 202, sig: 'SIGKILL' },
+        { pid: 303, sig: 'SIGKILL' },
+      ]);
+      expect(readManagedChildRecords(registryFile)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

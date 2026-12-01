@@ -145,8 +145,10 @@ export function listChromeProfiles(): WebChromeProfile[] {
       const hasHistory = existsSync(join(profileDir, 'History'));
       const hasBookmarks = existsSync(join(profileDir, 'Bookmarks'));
       if (!hasHistory && !hasBookmarks) continue;
+      const channel = spec.label.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+      const legacyId = (spec.kind === 'chrome' && spec.label === 'Chrome') || (spec.kind === 'edge' && spec.label === 'Edge');
       out.push({
-        id: `${spec.kind}-${dir}`,
+        id: legacyId ? `${spec.kind}-${dir}` : `${spec.kind}-${channel || 'channel'}-${dir}`,
         browser: spec.kind as WebChromeProfile['browser'],
         browserLabel: spec.label,
         profileName: names.get(dir) || humanizeProfile(dir),

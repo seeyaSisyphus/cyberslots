@@ -30,6 +30,12 @@ import { app } from 'electron';
 
 import { killEngineTree } from '../engine/killTree';
 import { log } from '../log/logger';
+import {
+  getManagedChildrenRegistryPath,
+  initManagedChildrenRegistry,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../platform/processOwnership';
 import { writeJsonAtomicSync } from '../util/atomicFile';
 import { hasX11Display, isWaylandSession } from './platform';
 
@@ -68,6 +74,7 @@ export interface LinuxDeps {
 
 interface PendingRequest {
   method: string;
+  owner: ChildProcess;
   resolve: (result: unknown) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
@@ -82,17 +89,18 @@ interface Fingerprint {
 export class ComputerHost {
   private child: ChildProcess | undefined;
   private starting: Promise<void> | undefined;
+  private lifecycleGen = 0;
+  private ready = false;
   private crashed = false;
   /** 连续请求超时计数（任一响应到达即清零）——看门狗判定输入。 */
   private consecutiveTimeouts = 0;
   private seq = 0;
   private readonly pending = new Map<number, PendingRequest>();
-  private stdoutBuf = '';
   /** 侧车意外退出/启动失败钩子（ComputerService 注入：状态归 error，下次调用自动重拉）。 */
   private exitHook: (() => void) | undefined;
 
   get running(): boolean {
-    return !!this.child && !this.crashed;
+    return !!this.child && this.ready && !this.crashed;
   }
 
   setExitHook(fn: () => void): void {
@@ -101,51 +109,73 @@ export class ComputerHost {
 
   /** 懒启动 + 并发去重（ensure 语义同 BrowserHost.ensure）。 */
   ensure(): Promise<void> {
-    if (this.running) return Promise.resolve();
     if (this.starting) return this.starting;
-    this.starting = this.start().finally(() => {
-      this.starting = undefined;
+    if (this.running) return Promise.resolve();
+    const start = this.start();
+    const tracked = start.finally(() => {
+      if (this.starting === tracked) this.starting = undefined;
     });
-    return this.starting;
+    this.starting = tracked;
+    return tracked;
   }
 
   private async start(): Promise<void> {
+    const gen = ++this.lifecycleGen;
     const plan = await this.sidecarPlan();
+    if (gen !== this.lifecycleGen) throw new Error('桌面侧车启动已取消');
     const child = spawn(plan.command, plan.args, {
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
     this.child = child;
+    this.ready = false;
     this.crashed = false;
     this.consecutiveTimeouts = 0;
+    if (child.pid && process.platform === 'darwin') {
+      if (!getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
+      registerDarwinManagedChild({ pid: child.pid, pathHint: DARWIN_SOURCE_FILE, kind: 'computer-sidecar' });
+    }
     log.info(SCOPE, 'sidecar spawned', { exe: plan.command, pid: child.pid });
 
     let stderrTail = '';
+    let childStdoutBuf = '';
     child.stderr!.setEncoding('utf8');
     child.stderr!.on('data', (d: string) => {
+      if (this.child !== child) return;
       stderrTail = (stderrTail + d).slice(-2000);
     });
     child.stdout!.setEncoding('utf8');
-    child.stdout!.on('data', (d: string) => this.onStdout(d));
+    child.stdout!.on('data', (d: string) => {
+      if (this.child !== child) return;
+      childStdoutBuf = this.onStdout(childStdoutBuf, d);
+    });
+    child.stdin!.on('error', (err) => {
+      if (this.child !== child) return;
+      log.warn(SCOPE, 'sidecar stdin failed', { pid: child.pid }, err);
+      this.rejectAll(err instanceof Error ? err : new Error(String(err)), child);
+    });
     child.once('exit', (code) => {
+      if (child.pid) unregisterDarwinManagedChild(child.pid);
       const owned = this.child === child;
       if (!owned) {
         log.debug(SCOPE, 'sidecar stopped', { code, pid: child.pid });
         return;
       }
       this.child = undefined;
+      this.ready = false;
       this.crashed = true;
       log.warn(SCOPE, 'sidecar exited', { code, pid: child.pid });
       this.rejectAll(new Error(`桌面侧车已退出（code=${code ?? '?'}）${stderrTail ? `：${stderrTail.slice(-300)}` : ''}`));
       this.exitHook?.();
     });
     child.once('error', (err) => {
+      if (child.pid) unregisterDarwinManagedChild(child.pid);
+      if (this.child !== child) return;
       log.error(SCOPE, 'sidecar spawn failed', { exe: plan.command }, err);
-      if (this.child === child) {
-        this.child = undefined;
-        this.crashed = true;
-      }
-      this.rejectAll(err);
+      this.child = undefined;
+      this.ready = false;
+      this.crashed = true;
+      this.rejectAll(err, child);
       this.exitHook?.();
     });
 
@@ -155,12 +185,18 @@ export class ComputerHost {
     } catch (err) {
       if (this.child === child) {
         this.child = undefined;
+        this.ready = false;
         this.crashed = true;
       }
       killEngineTree(child);
       log.error(SCOPE, 'sidecar not ready', { stderrTail: stderrTail.slice(-500) }, err);
       throw err;
     }
+    if (gen !== this.lifecycleGen || this.child !== child) {
+      killEngineTree(child);
+      throw new Error('桌面侧车启动已取消');
+    }
+    this.ready = true;
     log.info(SCOPE, 'sidecar ready', { pid: child.pid });
   }
 
@@ -177,46 +213,56 @@ export class ComputerHost {
         reject(new Error(`侧车请求超时：${method}（${timeout}ms）`));
         // 看门狗：连续超时 = STA 线程楔死（进程活着但永不响应）——树杀让 exit
         // 事件收尾（rejectAll 其余挂起 + exitHook → 下次 ensure 自动重拉）。
-        if (this.consecutiveTimeouts >= WATCHDOG_TIMEOUT_LIMIT && this.child && !this.crashed) {
+        if (this.consecutiveTimeouts >= WATCHDOG_TIMEOUT_LIMIT && this.child === child && !this.crashed) {
           log.warn(SCOPE, 'sidecar watchdog: consecutive timeouts, killing wedged sidecar', {
             timeouts: this.consecutiveTimeouts,
-            pid: this.child.pid,
+            pid: child.pid,
           });
           this.consecutiveTimeouts = 0;
-          killEngineTree(this.child);
+          killEngineTree(child);
         }
       }, timeout);
-      this.pending.set(id, { method, resolve, reject, timer });
-      try {
-        child.stdin!.write(JSON.stringify({ id, method, params }) + '\n');
-      } catch (err) {
+      this.pending.set(id, { method, owner: child, resolve, reject, timer });
+      const rejectWrite = (err: unknown): void => {
+        if (err === null || err === undefined || this.pending.get(id)?.owner !== child) return;
         clearTimeout(timer);
         this.pending.delete(id);
         reject(err instanceof Error ? err : new Error(String(err)));
+      };
+      try {
+        child.stdin!.write(JSON.stringify({ id, method, params }) + '\n', rejectWrite);
+      } catch (err) {
+        rejectWrite(err);
       }
     });
   }
 
-  /** 关停侧车（幂等，树杀）。 */
+  /** 关停侧车（幂等，树杀；已退出则同步摘除登记，否则交由 child.once('exit') 确认死亡后再摘除）。 */
   stop(): void {
+    this.lifecycleGen += 1;
+    this.starting = undefined;
     const child = this.child;
     this.child = undefined;
+    this.ready = false;
     this.crashed = false;
     this.rejectAll(new Error('桌面侧车已停止'));
     if (child) {
       log.info(SCOPE, 'stopping sidecar', { pid: child.pid });
+      if (child.pid && (child.exitCode !== null || child.signalCode !== null)) {
+        unregisterDarwinManagedChild(child.pid);
+      }
       killEngineTree(child);
     }
   }
 
   // ------------------------------------------------------------ stdio 协议
 
-  private onStdout(data: string): void {
-    this.stdoutBuf += data;
+  private onStdout(prevBuf: string, data: string): string {
+    let buf = prevBuf + data;
     let idx: number;
-    while ((idx = this.stdoutBuf.indexOf('\n')) >= 0) {
-      const line = this.stdoutBuf.slice(0, idx).trim();
-      this.stdoutBuf = this.stdoutBuf.slice(idx + 1);
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
       if (!line) continue;
       let msg: { id?: unknown; result?: unknown; error?: unknown };
       try {
@@ -238,14 +284,17 @@ export class ComputerHost {
         req.resolve(msg.result);
       }
     }
+    return buf;
   }
 
-  private rejectAll(err: Error): void {
-    for (const [, req] of this.pending) {
+  private rejectAll(err: Error, owner?: ChildProcess): void {
+    for (const [id, req] of this.pending) {
+      if (owner && req.owner !== owner) continue;
       clearTimeout(req.timer);
       req.reject(err);
+      this.pending.delete(id);
     }
-    this.pending.clear();
+    if (!owner) this.pending.clear();
   }
 
   // ------------------------------------------------------------ 编译

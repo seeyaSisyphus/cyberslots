@@ -31,6 +31,7 @@ import { useWebPasswordStore } from './webPasswordStore';
 import { useWebPermissionStore } from './webPermissionStore';
 import { initXAgentSubscriptions } from './xagentStore';
 import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
+import { pathKey, sessionProjectKey } from '../workspaceContext';
 
 /** 选择器展开触发的懒刷新节流 — 展开重读的意图是「改完 catalog 无需重启
  *  即可看到新模型」，60s 节流足够新，又不至于每次展开都卡主进程。 */
@@ -52,6 +53,7 @@ let webPasswordAskUnsubscribe: (() => void) | undefined;
 let webPermissionAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
+let loginEnvUnsubscribe: (() => void) | undefined;
 let metasUnsubscribe: (() => void) | undefined;
 let cronChangedUnsubscribe: (() => void) | undefined;
 let cronRunsChangedUnsubscribe: (() => void) | undefined;
@@ -259,6 +261,13 @@ export function createChatCatalogInitActions(
         queues: { ...restoredQueues, ...s.queues },
       }));
       reconcileRightDockSessionWidths(sessions.map((m) => m.id));
+      const externalTarget = get().externalProjectTarget;
+      if (externalTarget) {
+        const matched = sessions.find(
+          (meta) => !meta.archived && meta.chatMode === 'work' && pathKey(sessionProjectKey(meta)) === pathKey(externalTarget.cwd),
+        );
+        if (matched) get().requestSidebarReveal(matched.id);
+      }
       // 启动首拉待合流汇总表：侧栏分支图标默认高亮的数据源（后续靠回合收尾/
       // 合流面板动作/筛选开关事件驱动增量刷新，无轮询）。
       void get().refreshWorktreePending();
@@ -447,6 +456,15 @@ export function createChatCatalogInitActions(
             .catch(() => undefined);
         };
         refreshVersions(false);
+        loginEnvUnsubscribe?.();
+        loginEnvUnsubscribe = window.cyberslots.onDarwinLoginEnvReady((result) => {
+          if (!result.applied) return;
+          void get().refreshEngineConfigs(true).then(() => {
+            if (get().engineAvailability?.opencode) void get().loadOpencodeCatalog();
+            if (get().engineAvailability?.dsh) void get().loadDshCatalog();
+          }).catch(() => undefined);
+          refreshVersions(true);
+        });
         unsubscribeCliUpdateDoneCompat?.();
         if (typeof window.cyberslots.onEngineCliUpdateDone === 'function') {
           unsubscribeCliUpdateDoneCompat = window.cyberslots.onEngineCliUpdateDone(() => refreshVersions(true));

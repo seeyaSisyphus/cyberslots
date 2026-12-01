@@ -30,6 +30,7 @@ import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { L } from '../i18n';
 import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesWcoOverlay } from '../windowTheme';
+import { applyZoom, attachZoomShortcuts, clampZoom } from '../windowState';
 import { normalizeAddressBarInput, normalizeNavUrl } from './urlClassify';
 import {
   FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlockedFileNavigation,
@@ -1212,6 +1213,18 @@ export class WebBrowserService {
     }
   }
 
+  syncPopupChromeSettings(): void {
+    const mode = resolveMode(this.settings.get().themeMode);
+    const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
+    for (const group of this.groups.values()) {
+      const popup = group.popup;
+      if (!popup || popup.isDestroyed()) continue;
+      applyWindowTheme(popup, { mode }, POPUP_TABSTRIP_H);
+      popup.webContents.send(IPC.webTheme, mode);
+      popup.webContents.send(IPC.webChromeLocale, lang);
+    }
+  }
+
   private popOut(g: WebGroup, title?: string): void {
     const tab = this.activeTab(g);
     const view = tab.view;
@@ -1252,15 +1265,18 @@ export class WebBrowserService {
       webPreferences: {
         // 与主窗同款 preload / 隔离配置：chrome 页直接用 window.cyberslots.* 既有 API
         preload: join(import.meta.dirname, '../preload/index.cjs'),
-        // 首帧主题：preload 会在页面脚本前挂 <html data-theme>，避免 popup.html
-        // 默认深色占位在浅色/白色主题下闪一帧。
-        additionalArguments: [`--cs-theme=${mode}`],
+        // 首帧主题与缩放：preload 会在页面脚本前挂 <html data-theme> 与 `--cs-zoom`，
+        // 避免 popup.html 默认深色占位与 macOS 红绿灯安全区跳帧。
+        zoomFactor: clampZoom(this.settings.get().zoomFactor),
+        additionalArguments: [`--cs-theme=${mode}`, `--cs-zoom=${clampZoom(this.settings.get().zoomFactor)}`],
         sandbox: false,
         contextIsolation: true,
         nodeIntegration: false,
       },
     });
     try { popup.setIcon(appIconPath()); } catch { /* noop */ }
+    applyZoom(popup, this.settings);
+    attachZoomShortcuts(popup, this.settings);
     applyWindowTheme(popup, { mode }, POPUP_TABSTRIP_H);
     attachWindowChromeState(popup);
     // 标题钉住：popup.html 自带静态 <title>CyberSlots Browser</title>，chrome 页一提交
@@ -1320,6 +1336,14 @@ export class WebBrowserService {
       if (!popup.isMaximized()) popup.maximize();
     };
     popup.webContents.once('did-finish-load', attachAndShow);
+    popup.webContents.on('did-finish-load', () => {
+      applyZoom(popup, this.settings);
+      popupCssZoom.delete(popup);
+      let z = clampZoom(this.settings.get().zoomFactor);
+      try { z = popup.webContents.getZoomFactor() || z; } catch { /* ignore */ }
+      if (process.platform === 'darwin') syncPopupChromeVars(popup, z);
+      this.syncPopupChromeSettings();
+    });
     if (process.platform === 'darwin') {
       const syncPopupFullscreen = (fullscreen: boolean): void => {
         if (popup.isDestroyed()) return;
@@ -1328,10 +1352,6 @@ export class WebBrowserService {
           .catch(() => undefined);
       };
       popup.webContents.on('did-finish-load', () => {
-        popupCssZoom.delete(popup);
-        let z = 1;
-        try { z = popup.webContents.getZoomFactor() || 1; } catch { /* ignore */ }
-        syncPopupChromeVars(popup, z);
         syncPopupFullscreen(popup.isFullScreen());
       });
       popup.on('enter-full-screen', () => syncPopupFullscreen(true));

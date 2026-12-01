@@ -173,6 +173,19 @@ export type {
   WorkspacePanelView,
 };
 
+const EXTERNAL_PROJECT_TARGET_KEY = 'cs.externalProjectTarget';
+
+export function readExternalProjectTarget(): { cwd: string; name: string } | null {
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(EXTERNAL_PROJECT_TARGET_KEY) ?? 'null') as unknown;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const value = parsed as { cwd?: unknown; name?: unknown };
+    return typeof value.cwd === 'string' && typeof value.name === 'string' ? { cwd: value.cwd, name: value.name } : null;
+  } catch {
+    return null;
+  }
+}
+
 export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState>((set, get) => ({
   sessions: [],
   ui: {},
@@ -259,7 +272,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   foldProfileOverride: {},
   /** 侧栏搜索面板开关（Ctrl+F 快捷键驱动）。 */
   sidebarSearchOpen: false,
-  externalProjectTarget: null,
+  externalProjectTarget: readExternalProjectTarget(),
   codexCatalog: [],
   codexDefaultEffort: undefined,
   codexDefaultModel: undefined,
@@ -758,6 +771,12 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     set((s) => ({ sidebarReveal: { sessionId, nonce: (s.sidebarReveal?.nonce ?? 0) + 1 } }));
   },
   setExternalProjectTarget(target) {
+    try {
+      if (target) sessionStorage.setItem(EXTERNAL_PROJECT_TARGET_KEY, JSON.stringify(target));
+      else sessionStorage.removeItem(EXTERNAL_PROJECT_TARGET_KEY);
+    } catch {
+      // sessionStorage 不可用时仅保留内存态，不能影响目录打开。
+    }
     set({ externalProjectTarget: target });
   },
   setSearchPanelOpen(open, cause) {
@@ -815,10 +834,10 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 「右键打开目录/托盘新建会话后什么都没发生」，用户得手动退出设置页
     // （2026-09-15 用户实测反馈）。
     get().closeNavigationOverlays();
+    if (options?.project !== undefined) get().setExternalProjectTarget(options.project);
     set({
       activeSessionId: null,
       dashboardOpen: false,
-      ...(options?.project !== undefined ? { externalProjectTarget: options.project } : null),
     });
   },
   openExternalFolder(folderPath) {

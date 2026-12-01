@@ -8,12 +8,12 @@
  *   • 错误码映射正确性
  */
 
-import { mkdirSync, mkdtempSync, promises as fsp, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import * as path from 'node:path';
 
-import { describe, expect, it, vi } from 'vitest';
-import { browseDirectory, FsBrowseError, listDirs, listRoots, listStart } from './browse';
+import { describe, expect, it } from 'vitest';
+import { __resetStalledVolumeCacheForTest, browseDirectory, FsBrowseError, listDirs, listRoots, listStart } from './browse';
 
 describe('fsBrowse', () => {
   it('listRoots: POSIX 系统返回根目录（macOS 额外包含 /Volumes 外接卷）', async () => {
@@ -148,42 +148,77 @@ describe('fsBrowse', () => {
     expect(viaBrowse.path).toBe('');
   });
 
-  it('listRoots (darwin): /Volumes 卡死挂载点按超时降级，跳过系统根卷并保留可达卷', async () => {
+  it('listRoots (darwin): 并发受限、不占用 fsp.stat 线程池，超时挂载进入冷却且跳过 / 根卷', async () => {
     const origPlatform = process.platform;
     Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
-    const readdirSpy = vi.spyOn(fsp, 'readdir').mockImplementation((async (p: unknown) => {
-      if (p === '/Volumes') {
-        return [
-          { name: '.DS_Store' },
-          { name: 'Macintosh HD' },
-          { name: 'StalledSMB' },
-          { name: 'FastSSD' },
-        ] as unknown as Awaited<ReturnType<typeof fsp.readdir>>;
-      }
-      return [];
-    }) as unknown as typeof fsp.readdir);
-    const statSpy = vi.spyOn(fsp, 'stat').mockImplementation((async (p: unknown) => {
-      if (p === '/Volumes/StalledSMB') {
-        return await new Promise<never>(() => {});
-      }
-      return { isDirectory: () => true, mtimeMs: 1234.6 } as Awaited<ReturnType<typeof fsp.stat>>;
-    }) as typeof fsp.stat);
-    const realpathSpy = vi.spyOn(fsp, 'realpath').mockImplementation((async (p: unknown) => {
-      if (p === '/' || p === '/Volumes/Macintosh HD') return '/';
-      return String(p);
-    }) as typeof fsp.realpath);
+    __resetStalledVolumeCacheForTest();
+    let nowMs = 1_000_000;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const probedPaths: string[] = [];
+
+    const deps = {
+      now: () => nowMs,
+      readdirVolumes: async () => [
+        { name: '.DS_Store', isSymbolicLink: () => false },
+        { name: 'Macintosh HD', isSymbolicLink: () => true },
+        { name: 'StalledSMB', isSymbolicLink: () => false },
+        { name: 'FastSSD', isSymbolicLink: () => false },
+        { name: 'BackupUSB', isSymbolicLink: () => false },
+      ],
+      readlink: async (p: string) => (p === '/Volumes/Macintosh HD' ? '/' : p),
+      statVolume: async (p: string) => {
+        probedPaths.push(p);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (p === '/Volumes/StalledSMB') {
+            return await new Promise<never>(() => {});
+          }
+          await new Promise((r) => setTimeout(r, 15));
+          return { isDirectory: true, mtimeMs: p === '/Volumes/FastSSD' ? 1235 : 5000 };
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    };
 
     try {
-      const result = await listRoots();
+      const result = await listRoots(deps);
       expect(result.dirs).toEqual([
         { name: '/', path: '/' },
+        { name: 'BackupUSB', path: '/Volumes/BackupUSB', mtime: 5000 },
         { name: 'FastSSD', path: '/Volumes/FastSSD', mtime: 1235 },
       ]);
+      // 根卷符号链接与隐藏项绝不触发 statVolume；并发上限严格不超过 2
+      expect(probedPaths).not.toContain('/Volumes/Macintosh HD');
+      expect(maxInFlight).toBeLessThanOrEqual(2);
+
+      // 冷却期内二次调用不得再探已超时的 StalledSMB，冷却期过后可重探
+      probedPaths.length = 0;
+      await listRoots({
+        ...deps,
+        statVolume: async (p) => {
+          probedPaths.push(p);
+          return { isDirectory: true, mtimeMs: 9000 };
+        },
+      });
+      expect(probedPaths).not.toContain('/Volumes/StalledSMB');
+      expect(probedPaths).toEqual(['/Volumes/FastSSD', '/Volumes/BackupUSB']);
+
+      nowMs += 31_000;
+      probedPaths.length = 0;
+      await listRoots({
+        ...deps,
+        statVolume: async (p) => {
+          probedPaths.push(p);
+          return { isDirectory: true, mtimeMs: 9000 };
+        },
+      });
+      expect(probedPaths).toContain('/Volumes/StalledSMB');
     } finally {
       Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
-      readdirSpy.mockRestore();
-      statSpy.mockRestore();
-      realpathSpy.mockRestore();
+      __resetStalledVolumeCacheForTest();
     }
   });
 });

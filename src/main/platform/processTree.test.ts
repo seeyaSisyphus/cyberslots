@@ -56,6 +56,7 @@ function makePorts(overrides: Partial<ProcessTreePorts> = {}): {
       return { unref };
     },
     graceMs: KILL_TREE_GRACE_MS,
+    readIdentity: undefined,
     ...overrides,
   };
   return { ports, spawn, signal, timers, emitter };
@@ -179,6 +180,7 @@ describe('killProcessTree', () => {
     const { ports, signal, timers } = makePorts({
       platform: 'darwin',
       descendantPids: (pid) => collectDarwinDescendantPids(pid, psOut),
+      readIdentity: (pid) => `ps:${pid}`,
     });
     const child = new FakeChild(100);
     killProcessTree(child, {}, ports);
@@ -193,17 +195,24 @@ describe('killProcessTree', () => {
   });
 
   it('darwin 直接子进程在宽限内退出时，后代进程与进程组仍必须收到 SIGKILL 升级', () => {
-    const { ports: groupPorts, signal: groupSignal, timers: groupTimers } = makePorts({ platform: 'darwin' });
+    const { ports: groupPorts, signal: groupSignal, timers: groupTimers } = makePorts({
+      platform: 'darwin',
+      groupPids: () => [500, 501],
+      readIdentity: (pid) => `ps:${pid}`,
+    });
     const groupChild = new FakeChild(500);
     killProcessTree(groupChild, { group: true }, groupPorts);
+    expect(groupSignal).toHaveBeenCalledWith(501, 'SIGTERM');
     groupChild.exitCode = 0;
     groupTimers[0]!.handler();
-    expect(groupSignal).toHaveBeenCalledWith(-500, 'SIGKILL');
-    expect(groupChild.kill).not.toHaveBeenCalled();
+    expect(groupSignal).toHaveBeenCalledWith(501, 'SIGKILL');
+    expect(groupSignal).not.toHaveBeenCalledWith(-500, 'SIGKILL');
+    expect(groupChild.kill).not.toHaveBeenCalledWith('SIGKILL');
 
     const { ports: treePorts, signal: treeSignal, timers: treeTimers } = makePorts({
       platform: 'darwin',
       descendantPids: () => [501, 502],
+      readIdentity: (pid) => `ps:${pid}`,
     });
     const treeChild = new FakeChild(500);
     killProcessTree(treeChild, {}, treePorts);
@@ -212,5 +221,54 @@ describe('killProcessTree', () => {
     expect(treeChild.kill).toHaveBeenCalledTimes(1);
     expect(treeSignal).toHaveBeenCalledWith(501, 'SIGKILL');
     expect(treeSignal).toHaveBeenCalledWith(502, 'SIGKILL');
+  });
+
+  it('darwin 身份不可读的后代首轮与升级都 fail-closed，不用进程组盲杀替代', () => {
+    const { ports, signal, timers } = makePorts({
+      platform: 'darwin',
+      groupPids: () => [700, 701],
+      descendantPids: () => [701],
+      readIdentity: (pid) => (pid === 700 ? 'ps:root-700' : undefined),
+    });
+    const child = new FakeChild(700);
+    killProcessTree(child, { group: true }, ports);
+    expect(signal).not.toHaveBeenCalledWith(701, 'SIGTERM');
+    child.exitCode = 0;
+    timers[0]!.handler();
+    expect(signal).not.toHaveBeenCalledWith(701, 'SIGKILL');
+    expect(signal).not.toHaveBeenCalledWith(-700, 'SIGKILL');
+  });
+
+  it('darwin ps 枚举失败不误当无后代阻塞主清扫，且 SIGKILL 升级前复核身份防 PID 复用误杀', () => {
+    const { ports: failPorts } = makePorts({
+      platform: 'darwin',
+      descendantPids: () => {
+        throw new Error('ps unavailable');
+      },
+    });
+    const pChild = new FakeChild(600);
+    expect(() => killProcessTree(pChild, {}, failPorts)).not.toThrow();
+    expect(pChild.kill).toHaveBeenCalledWith();
+
+    let idReads = 0;
+    const { ports, signal, timers } = makePorts({
+      platform: 'darwin',
+      descendantPids: () => [601],
+      readIdentity: (pid) => {
+        if (pid === 600) return 'ps:root-600';
+        if (pid === 601) {
+          idReads += 1;
+          return idReads === 1 ? 'ps:child-601' : 'ps:reused-other';
+        }
+        return undefined;
+      },
+    });
+    const child = new FakeChild(600);
+    killProcessTree(child, {}, ports);
+    expect(signal).toHaveBeenCalledWith(601, 'SIGTERM');
+
+    timers[0]!.handler();
+    expect(child.kill).toHaveBeenCalledWith('SIGKILL');
+    expect(signal).not.toHaveBeenCalledWith(601, 'SIGKILL');
   });
 });

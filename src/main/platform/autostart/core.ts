@@ -26,6 +26,8 @@ export interface AutostartBackend {
   id: string;
   /** 读取系统真源（纯读，不写）。 */
   readEnabled(): boolean;
+  /** 可区分「确定关闭」与「读取失败」的后端提供三态。 */
+  readState?(): 'enabled' | 'disabled' | 'unknown';
   /** 写入开关（幂等；失败按后端能力选择抛出或如实回读）。 */
   setEnabled(enabled: boolean): void;
   /** 启动期幂等自愈（品牌迁移 / Exec 漂移重写）；无自愈面的后端为空实现。 */
@@ -54,7 +56,14 @@ function projectStatus(deps: AutostartDeps): LoginItemStatus {
   if (!isPackaged || !backend) {
     return { supported: false, enabled: false, isPackaged, platform };
   }
-  return { supported: true, enabled: backend.readEnabled(), isPackaged, platform };
+  const state = backend.readState?.();
+  return {
+    supported: true,
+    enabled: state ? state === 'enabled' : backend.readEnabled(),
+    isPackaged,
+    platform,
+    ...(state === 'unknown' ? { queryFailed: true } : {}),
+  };
 }
 
 /** 造一个门面；依赖用函数解析，测试可注入任意平台/打包态/后端。 */

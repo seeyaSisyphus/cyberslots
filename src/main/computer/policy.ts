@@ -65,16 +65,16 @@ const TARGET_PROPS: Record<string, unknown> = {
   id: { type: 'number', description: 'Element id from tree (preferred).' },
   x: {
     type: 'number',
-    description: 'X coord ("screen" desktop px by default, or 0..w-1 "shot" image px).',
+    description: 'X coord ("screen" desktop: Win 96-DPI/Linux px/macOS pt, or 0..w-1 "shot" px).',
   },
   y: {
     type: 'number',
-    description: 'Y coord ("screen" desktop px by default, or 0..h-1 "shot" image px).',
+    description: 'Y coord ("screen" desktop: Win 96-DPI/Linux px/macOS pt, or 0..h-1 "shot" px).',
   },
   space: {
     type: 'string',
     enum: ['shot', 'screen'],
-    description: "'screen' (default desktop px) or 'shot' (latest screenshot px).",
+    description: "'screen' (default desktop coord) or 'shot' (latest screenshot px).",
   },
 };
 
@@ -315,7 +315,7 @@ function bgVariant(t: ComputerToolDef): ComputerToolDef {
       return {
         ...t,
         description:
-          "Send key combo to handle or id ('ctrl+s', 'win+r', {WIN}; legacy ^s rejected).",
+          "Send key combo to handle or id ('ctrl+s', 'win+r', {WIN}; Win/Linux only, macOS uses foreground).",
         inputSchema: {
           ...t.inputSchema,
           properties: {

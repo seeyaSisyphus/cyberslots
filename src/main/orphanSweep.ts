@@ -13,6 +13,14 @@ import { execFileSync, spawnSync } from 'node:child_process';
 
 import { cutText } from '@shared/text';
 import { log } from './log/logger';
+import { collectDarwinProcessGroupPids } from './platform/processTree';
+import {
+  getManagedChildrenRegistryPath,
+  readDarwinProcessIdentitySync,
+  readManagedChildRecords,
+  updateManagedChildRecordsSync,
+  type ManagedChildRecord,
+} from './platform/processOwnership';
 
 /**
  * 清扫脚本。**导出仅为单测断言关键片段**（如 `2>$null` 这类「删掉就静默回归」
@@ -88,6 +96,12 @@ export function parseSweepOutcome(res: SweepSpawnOutcome): OrphanSweepResult {
   return { ran: true, killed: n };
 }
 
+/**
+ * darwin 孤儿命令行模式表：仅用于统计未在归属台账登记的可疑残留摘要（`unverifiedCount`）。
+ * 当前已接入 `darwin-managed-children.json` 归属登记的长期子进程为：
+ * `opencode-serve`（OpencodeServerHost）、`kap-server`（KapServerHost）、`computer-sidecar`（ComputerHost）；
+ * 其余模式进程未登记前按 fail-closed 仅记计数、绝不凭正则盲杀。
+ */
 export const DARWIN_ORPHAN_PATTERNS = [
   /kimi-code.*main\.mjs.*\bacp\b/,
   /codex.*app-server/,
@@ -125,24 +139,94 @@ export function parseDarwinPsOrphanRows(stdout: string): DarwinPsRow[] {
   return rows;
 }
 
-/** Select macOS orphan processes belonging to the current uid whose parent is no longer alive. */
-export function selectDarwinOrphanRows(
-  rows: readonly DarwinPsRow[],
-  selfPid: number,
-  selfUid: number | undefined,
-): DarwinPsRow[] {
-  const alivePids = new Set(rows.map((r) => r.pid));
-  const out: DarwinPsRow[] = [];
+export interface SelectDarwinOrphanInput {
+  rows: readonly DarwinPsRow[];
+  records: readonly ManagedChildRecord[];
+  selfPid: number;
+  selfUid: number | undefined;
+  readIdentity: (pid: number) => string | undefined;
+}
+
+export interface SelectDarwinOrphanResult {
+  victims: DarwinPsRow[];
+  remainingRecords: ManagedChildRecord[];
+  unverifiedCount: number;
+}
+
+/**
+ * macOS 孤儿筛选（R1-H2）：
+ * 仅对已持久化在 CyberSlots 归属台账（`darwin-managed-children.json`）中的进程、且通过
+ * 子进程 `lstart` 身份一致 + `pathHint` 命中 + 原父进程确认已死或 PID 已复用的条目判定为孤儿；
+ * 仅命中正则但不在归属台账中的进程一律 fail-closed（仅统计摘要计数，绝不发送信号）。
+ */
+export function selectDarwinOrphanRows(input: SelectDarwinOrphanInput): SelectDarwinOrphanResult {
+  const { rows, records, selfPid, selfUid, readIdentity } = input;
+  const byPid = new Map<number, DarwinPsRow>();
+  for (const row of rows) byPid.set(row.pid, row);
+
+  const victims: DarwinPsRow[] = [];
+  const victimPids = new Set<number>();
+  const remainingRecords: ManagedChildRecord[] = [];
+  const recordByPid = new Map<number, ManagedChildRecord>();
+
+  for (const rec of records) {
+    recordByPid.set(rec.pid, rec);
+    const row = byPid.get(rec.pid);
+    if (!row) {
+      // 进程已退出，清理陈旧台账
+      continue;
+    }
+    if (rec.pid === selfPid || row.ppid === selfPid) {
+      remainingRecords.push(rec);
+      continue;
+    }
+    if (selfUid !== undefined && row.uid !== selfUid) {
+      remainingRecords.push(rec);
+      continue;
+    }
+    const currentChildId = readIdentity(rec.pid);
+    if (!currentChildId) {
+      // 读取身份瞬时失败：fail-closed，保留记录等待下次核验
+      remainingRecords.push(rec);
+      continue;
+    }
+    if (currentChildId !== rec.childIdentity) {
+      // 子进程 PID 已被系统复用，摘除陈旧记录，绝不误杀
+      continue;
+    }
+    if (rec.pathHint && !row.cmd.includes(rec.pathHint)) {
+      continue;
+    }
+
+    const parentRowAlive = rec.ppid > 1 && byPid.has(rec.ppid);
+    if (parentRowAlive) {
+      const currentParentId = readIdentity(rec.ppid);
+      if (!currentParentId || currentParentId === rec.parentIdentity) {
+        // 原父进程仍在运行（或父身份暂时不可读 → 保守按存活处理）
+        remainingRecords.push(rec);
+        continue;
+      }
+      // 原父 PID 已被新进程复用：原父 CyberSlots 已死亡 → 确认为孤儿
+    }
+
+    victims.push(row);
+    victimPids.add(row.pid);
+    remainingRecords.push(rec);
+  }
+
+  let unverifiedCount = 0;
   for (const row of rows) {
+    if (recordByPid.has(row.pid) || victimPids.has(row.pid)) continue;
     if (row.pid === selfPid || row.ppid === selfPid) continue;
     if (selfUid !== undefined && row.uid !== selfUid) continue;
-    const parentAlive = row.ppid > 1 && alivePids.has(row.ppid);
+    const parentAlive = row.ppid > 1 && byPid.has(row.ppid);
     if (parentAlive) continue;
     if (DARWIN_ORPHAN_PATTERNS.some((re) => re.test(row.cmd))) {
-      out.push(row);
+      unverifiedCount += 1;
     }
   }
-  return out;
+
+  return { victims, remainingRecords, unverifiedCount };
 }
 
 function sleepSyncMs(ms: number): void {
@@ -158,31 +242,120 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function sweepDarwinOrphans(): OrphanSweepResult {
-  let stdout = '';
-  try {
-    stdout = execFileSync('/bin/ps', ['-axo', 'pid=,ppid=,uid=,command='], {
-      encoding: 'utf8',
-      timeout: 5_000,
-      maxBuffer: 8 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'pipe'],
+export interface DarwinSweepDeps {
+  registryFile?: string;
+  psStdout?: string;
+  readIdentity?: (pid: number) => string | undefined;
+  selfPid?: number;
+  selfUid?: number;
+  isAliveFn?: (pid: number) => boolean;
+  killFn?: (pid: number, signal: NodeJS.Signals) => void;
+  sleepFn?: (ms: number) => void;
+  budgetMs?: number;
+  collectGroupPids?: (pid: number, timeoutMs: number) => number[];
+}
+
+function pruneRegistryRecords(
+  registryFile: string,
+  staleRecords: readonly ManagedChildRecord[],
+  extraRemoveKeys?: ReadonlySet<string>,
+): void {
+  const staleKeys = new Set(staleRecords.map((r) => `${r.pid}:${r.childIdentity}`));
+  updateManagedChildRecordsSync((cur) => {
+    const next = cur.filter((r) => {
+      const key = `${r.pid}:${r.childIdentity}`;
+      return !staleKeys.has(key) && !extraRemoveKeys?.has(key);
     });
-  } catch (err) {
-    log.warn('app.startup', 'darwin orphan sweep ps failed', undefined, err);
+    return next.length !== cur.length ? next : null;
+  }, registryFile);
+}
+
+export function sweepDarwinOrphans(deps: DarwinSweepDeps = {}): OrphanSweepResult {
+  const deadline = Date.now() + (deps.budgetMs ?? 4_000);
+  const expired = (): boolean => Date.now() >= deadline;
+  const registryFile = deps.registryFile ?? getManagedChildrenRegistryPath();
+  let stdout = deps.psStdout;
+  if (stdout === undefined) {
+    try {
+      stdout = execFileSync('/bin/ps', ['-axo', 'pid=,ppid=,uid=,command='], {
+        encoding: 'utf8',
+        timeout: Math.max(1, Math.min(5_000, deps.budgetMs ?? 4_000)),
+        maxBuffer: 8 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      log.warn('app.startup', 'darwin orphan sweep ps failed', undefined, err);
+      return { ran: false, killed: 0 };
+    }
+  }
+
+  const readId = (pid: number): string | undefined => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return undefined;
+    return deps.readIdentity ? deps.readIdentity(pid) : readDarwinProcessIdentitySync(pid, remaining);
+  };
+  const selfPid = deps.selfPid ?? process.pid;
+  const selfUid = deps.selfUid ?? process.getuid?.();
+  const aliveCheck = deps.isAliveFn ?? isPidAlive;
+  const killFn = deps.killFn ?? ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig));
+  const sleepFn = deps.sleepFn ?? sleepSyncMs;
+
+  const rows = parseDarwinPsOrphanRows(stdout);
+  const records = readManagedChildRecords(registryFile);
+  const { victims, remainingRecords, unverifiedCount } = selectDarwinOrphanRows({
+    rows,
+    records,
+    selfPid,
+    selfUid,
+    readIdentity: readId,
+  });
+
+  if (expired()) {
+    log.warn('app.startup', 'darwin orphan sweep exceeded wall-clock budget before selection completed', { budgetMs: deps.budgetMs ?? 4_000 });
     return { ran: false, killed: 0 };
   }
-  const rows = parseDarwinPsOrphanRows(stdout);
-  const victims = selectDarwinOrphanRows(rows, process.pid, process.getuid?.());
+
+  if (unverifiedCount > 0) {
+    log.info('app.startup', 'darwin orphan sweep skipped unverified pattern matches', { unverifiedCount });
+  }
+
+  const staleRecords = records.filter((old) => !remainingRecords.some((keep) => keep.pid === old.pid && keep.childIdentity === old.childIdentity));
   if (victims.length === 0) {
+    if (staleRecords.length > 0 && registryFile) {
+      pruneRegistryRecords(registryFile, staleRecords);
+    }
     // Keep ran: false when nothing matched so lock failure retains its single relaunch fallback
     // if an unmatched zombie Chromium instance or stale lock holds SingletonLock.
     return { ran: false, killed: 0 };
   }
+
+  const recordIdentityByPid = new Map<number, string>(remainingRecords.map((r) => [r.pid, r.childIdentity]));
+  const victimsToSignal = [...victims];
+  for (const root of victims) {
+    let members: number[] = [];
+    try {
+      members = (deps.collectGroupPids
+        ? deps.collectGroupPids(root.pid, deadline - Date.now())
+        : collectDarwinProcessGroupPids(root.pid, undefined, deadline - Date.now())
+      ).filter((pid) => pid !== root.pid);
+    } catch {
+      continue;
+    }
+    for (const pid of members) {
+      const current = readId(pid);
+      if (!current || current.startsWith('zombie:')) continue;
+      const prior = rows.find((row) => row.pid === pid);
+      victimsToSignal.push(prior ?? { pid, ppid: root.pid, uid: root.uid, cmd: `managed child of ${root.pid}` });
+      recordIdentityByPid.set(pid, current);
+    }
+  }
+  const uniqueVictimsToSignal = [...new Map(victimsToSignal.map((v) => [v.pid, v])).values()];
   const signaled: DarwinPsRow[] = [];
-  for (const v of victims) {
+  for (const v of uniqueVictimsToSignal) {
+    if (expired()) break;
     const detail = `${v.pid}:${cutText(v.cmd, 80)}`;
     try {
-      process.kill(v.pid, 'SIGTERM');
+      killFn(v.pid, 'SIGTERM');
       signaled.push(v);
     } catch (err) {
       const code = (err as { code?: string }).code;
@@ -191,27 +364,58 @@ function sweepDarwinOrphans(): OrphanSweepResult {
       }
     }
   }
-  if (signaled.length > 0) sleepSyncMs(200);
+  if (signaled.length > 0) sleepFn(200);
   const survivors: DarwinPsRow[] = [];
+  const unreadableBeforeKillPids = new Set<number>();
   for (const v of signaled) {
-    if (!isPidAlive(v.pid)) continue;
+    if (!aliveCheck(v.pid)) continue;
+    const expectedId = recordIdentityByPid.get(v.pid);
+    const currentId = readId(v.pid);
+    if (!expectedId || !currentId) {
+      // fail-closed：升级前无法读出或比对目标身份时严禁盲发 SIGKILL，保留台账待下次核验
+      unreadableBeforeKillPids.add(v.pid);
+      log.warn('app.startup', 'darwin orphan sweep aborted SIGKILL: identity unavailable', { detail: `${v.pid}:${cutText(v.cmd, 80)}` });
+      continue;
+    }
+    if (currentId !== expectedId) {
+      // 200ms 窗口内 PID 发生复用，放弃 SIGKILL
+      continue;
+    }
     try {
-      process.kill(v.pid, 'SIGKILL');
+      killFn(v.pid, 'SIGKILL');
       survivors.push(v);
     } catch {
       /* exited between check and SIGKILL */
     }
   }
-  if (survivors.length > 0) sleepSyncMs(50);
+  if (survivors.length > 0) sleepFn(50);
 
   let killed = 0;
+  const deadVictimPids = new Set<number>();
   for (const v of signaled) {
+    if (unreadableBeforeKillPids.has(v.pid)) continue;
     const detail = `${v.pid}:${cutText(v.cmd, 80)}`;
-    if (!isPidAlive(v.pid)) {
+    const expectedId = recordIdentityByPid.get(v.pid);
+    const aliveNow = aliveCheck(v.pid);
+    const currentId = aliveNow ? readId(v.pid) : undefined;
+    const deadOrReused = !aliveNow || Boolean(expectedId && currentId && currentId !== expectedId);
+    if (deadOrReused) {
       killed += 1;
+      deadVictimPids.add(v.pid);
       log.info('app.startup', 'orphan engine killed', { detail });
     } else {
       log.warn('app.startup', 'orphan engine survived SIGKILL', { detail });
+    }
+  }
+
+  if (registryFile) {
+    const killedKeys = new Set<string>();
+    for (const pid of deadVictimPids) {
+      const expectedId = recordIdentityByPid.get(pid);
+      if (expectedId) killedKeys.add(`${pid}:${expectedId}`);
+    }
+    if (staleRecords.length > 0 || killedKeys.size > 0) {
+      pruneRegistryRecords(registryFile, staleRecords, killedKeys);
     }
   }
   return { ran: killed > 0, killed };

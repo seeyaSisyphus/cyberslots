@@ -11,7 +11,8 @@
  *  - 写入显式带 `name: 'CyberSlots'`，任务管理器「启动」页不暴露内部 bundle ID；
  *  - 启动期幂等迁移 AUMID 值名，继承既有启停状态（已禁用的不复活）。
  *
- * macOS 保留当前已有的 Electron `openAtLogin` 薄行为（不是本轮新增的完整支持）。
+ * macOS 兼容薄适配器 `createDarwinAutostartBackend`（仅用于旧版 Electron `openAtLogin` 语义单测；
+ * 生产装配见 `autostart.ts` 中的 `createDarwinLaunchAgentBackend` + LaunchAgent）。
  */
 
 import { log } from '../../log/logger';
@@ -107,7 +108,7 @@ export function createDarwinAutostartBackend(host: LoginItemHost): AutostartBack
     },
 
     heal: () => {
-      // 现有薄后端没有迁移面：本轮不新增 macOS 打包/桌面能力。
+      // 生产 macOS 自愈走 `autostart/darwin.ts`（LaunchAgent）；此兼容薄适配器保留只读接口供契约单测使用。
     },
   };
 }

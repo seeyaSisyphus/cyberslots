@@ -24,6 +24,7 @@ import { killEngineTree } from '../killTree';
 import { log } from '../../log/logger';
 import { spawnParentWatchdog } from '../../platform/parentWatchdog';
 import { alive, identity } from '../../platform/processIdentity';
+import { registerDarwinManagedChild, unregisterDarwinManagedChild } from '../../platform/processOwnership';
 import { newestNpmPackage } from '../npmGlobal';
 import { kimiSpawnEnv, resolveKimiCli } from './resolveKimi';
 import { kimiEffortDomain } from '@shared/kimiEfforts';
@@ -144,6 +145,7 @@ export class KapServerHost {
   private watchdog: ChildProcess | undefined;
   private generation = 0;
   private starting: Promise<KapServerInfo> | undefined;
+  private lifecycleGen = 0;
   private readonly stderrTail: string[] = [];
   /** kimi 统一子代理模型配置（全局作用域）。 */
   private secondaryModel: { key: string; payload: Record<string, unknown> } | undefined;
@@ -461,8 +463,13 @@ export class KapServerHost {
   }
 
   private async start(home: string): Promise<KapServerInfo> {
+    const startGen = this.lifecycleGen;
+    const assertCurrent = (): void => {
+      if (startGen !== this.lifecycleGen) throw new Error('kimi web start cancelled');
+    };
     // 1) 先发现：复用已在跑的实例（含用户自己起的）。
-    const adopted = await this.tryAdopt(home);
+    const adopted = await this.tryAdopt(home, startGen);
+    assertCurrent();
     if (adopted) return adopted;
 
     // 2) spawn `kimi web`：--no-open 免弹浏览器；--log-level error 让就绪
@@ -490,6 +497,9 @@ export class KapServerHost {
     this.external = false;
     this.externalPid = undefined;
     this.stderrTail.length = 0;
+    if (child.pid && process.platform === 'darwin') {
+      registerDarwinManagedChild({ pid: child.pid, pathHint: 'kimi', kind: 'kap-server' });
+    }
     log.info('host.kap', 'kimi web spawned', { command: spec.command, home, pid: child.pid });
     this.attachWatchdog(child);
 
@@ -502,6 +512,7 @@ export class KapServerHost {
       }
     });
     child.once('exit', (code) => {
+      if (child.pid) unregisterDarwinManagedChild(child.pid);
       log.warn('host.kap', 'kimi web exited', { code, external: this.external, stderrTail: this.stderrTail.slice(-6).join(' | ') });
       if (this.child === child) this.reset();
     });
@@ -556,7 +567,9 @@ export class KapServerHost {
     // server；child 保留使自采纳守卫继续生效），不在此 catch 内。
     let ready: KapServerInfo;
     try {
+      assertCurrent();
       await this.waitHealthy(origin);
+      assertCurrent();
       this.generation++;
       ready = { origin, token, gen: this.generation };
       this.info = ready;
@@ -564,6 +577,7 @@ export class KapServerHost {
       // 先回读现状（也是 hasResidualSecondary 的判据来源），再按形态自适应下发。
       await this.refreshLiveSecondary(ready);
       if (this.secondaryModel) await this.patchSecondaryModel(ready);
+      assertCurrent();
     } catch (err) {
       this.disposeChild(child, 'start-failed');
       throw err;
@@ -576,7 +590,7 @@ export class KapServerHost {
 
   /** 发现并验证一个已在跑的实例；成功则采纳（external，不归我们杀）。
    *  `adoptExternal:false` 时直接跳过 —— 录制器/隔离场景必须有自己的进程所有权。 */
-  private async tryAdopt(home: string): Promise<KapServerInfo | undefined> {
+  private async tryAdopt(home: string, startGen = this.lifecycleGen): Promise<KapServerInfo | undefined> {
     if (!this.adoptExternal) return undefined;
     const inst = scanLiveInstance(home);
     if (!inst) return undefined;
@@ -594,6 +608,7 @@ export class KapServerHost {
     } catch {
       return undefined;
     }
+    if (startGen !== this.lifecycleGen) return undefined;
     this.generation++;
     this.info = { origin, token, gen: this.generation };
     this.homeKey = home;
@@ -609,6 +624,7 @@ export class KapServerHost {
     // 外部实例也要回读：它可能带着残留的 [secondary_model]（用户此前自跑时设的），
     // 而本应用已改回「跟随引擎默认」—— 那种情况同样要如实上报（写不进 ≠ 无事发生）。
     await this.refreshLiveSecondary(this.info);
+    if (startGen !== this.lifecycleGen) return undefined;
     this.notifyOwnershipChange(); // 外部实例（配置写不进去）
     log.info('host.kap', 'adopted external kimi web', { origin });
     return this.info;
@@ -759,11 +775,24 @@ export class KapServerHost {
   private attachWatchdog(child: ChildProcess): void {
     const serverPid = child.pid;
     if (!serverPid) return;
-    void identity(serverPid)
+    const resolveWatchdogIdentity = async (): Promise<string | undefined> => {
+      const first = await identity(serverPid);
+      if (first) return first;
+      if (process.platform === 'darwin') {
+        await new Promise((r) => setTimeout(r, 40));
+        return identity(serverPid);
+      }
+      return undefined;
+    };
+    void resolveWatchdogIdentity()
       .then((id) => {
         // 期间已换代/失败清理：不要再为旧 child 起看门狗（否则它会把下一个
         // server 当成孤儿，或干脆看护一个已经死掉的目标）。
         if (this.child !== child || !child.pid) return;
+        if (!id && process.platform === 'darwin') {
+          log.warn('host.kap', 'parent watchdog skipped on darwin: server identity unavailable', { pid: serverPid });
+          return;
+        }
         let wd: ChildProcess;
         try {
           wd = spawnParentWatchdog(child.pid, process.pid, id ? { serverIdentity: id } : undefined);
@@ -815,6 +844,9 @@ export class KapServerHost {
    * 幂等：同一个 child 重复调用只是再发一次树杀 + 重复 EOF（无副作用）。
    */
   private disposeChild(child: ChildProcess, reason: string): void {
+    if (child.pid && (child.exitCode !== null || child.signalCode !== null)) {
+      unregisterDarwinManagedChild(child.pid);
+    }
     killEngineTree(child, { group: process.platform === 'darwin' });
     // 只有它仍是当前 child 时才动当前看门狗；旧 child 的看门狗已随换代收尾，
     // 这里再 EOF 会误关新 child 的监护人（W5-A2-07）。
@@ -841,6 +873,7 @@ export class KapServerHost {
     this.serverMetaForceInFlight = undefined;
 
     this.generation++;
+    this.lifecycleGen++;
     // 看门狗最后收尾（reset 也由 disposeChild 调用，那里已先派发 server 停止）。
     this.endWatchdog(reason);
   }
@@ -850,7 +883,12 @@ export class KapServerHost {
     const external = this.external;
     // 顺序：先停自有 server（外来实例是用户的 — 只断开引用，绝不杀），再 reset
     // 放走看门狗。反过来会先让看门狗失去目标后又自己退出，留下没人管的 server。
-    if (child && !external) killEngineTree(child, { group: process.platform === 'darwin' });
+    if (child && !external) {
+      if (child.pid && (child.exitCode !== null || child.signalCode !== null)) {
+        unregisterDarwinManagedChild(child.pid);
+      }
+      killEngineTree(child, { group: process.platform === 'darwin' });
+    }
     this.reset();
   }
 }

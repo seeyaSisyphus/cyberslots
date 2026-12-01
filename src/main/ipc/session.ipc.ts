@@ -11,15 +11,20 @@ import { exportSessionToMarkdown } from '../engine/sessionExport';
 import type { OutboxMoveDirection } from '../outbox';
 import { trustService } from '../trust/trustService';
 import { handleIpc as handle } from '../util/ipcHandle';
+import { waitForDarwinLoginShellEnv } from '../platform/loginShellPath';
 import type { IpcRegisterContext } from './types';
 
 export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegisterContext): void {
-  handle(IPC.sessionCreate, (_e, req: SessionCreateRequest) => sessions.create(req));
+  handle(IPC.sessionCreate, async (_e, req: SessionCreateRequest) => {
+    await waitForDarwinLoginShellEnv();
+    return sessions.create(req);
+  });
   handle(IPC.trustCheck, (_e, req: TrustCheckRequest) => trustService.isTrusted(req.engine, req.cwd));
   handle(IPC.trustConfirm, (_e, req: TrustConfirmRequest) => trustService.confirm(req.engine, req.cwd));
   handle(IPC.sessionList, () => sessions.list().filter((m) => m.derivedKind !== 'xagent'));
-  handle(IPC.sessionPrompt, (_e, req: SessionPromptRequest) =>
-    apps.sessionDispatch.prompt({
+  handle(IPC.sessionPrompt, async (_e, req: SessionPromptRequest) => {
+    await waitForDarwinLoginShellEnv();
+    return apps.sessionDispatch.prompt({
       sessionId: req.sessionId,
       text: req.text,
       attachments: req.attachments,
@@ -33,14 +38,17 @@ export function registerSessionIpc({ sessions, settings, apps, xagent }: IpcRegi
       xagentDispatch: req.xagentDispatch,
       ack: req.ack,
       commandId: req.commandId,
-    }),
-  );
+    });
+  });
   handle(IPC.sessionCancel, (_e, sessionId: string) => apps.sessionDispatch.cancel(sessionId));
   handle(IPC.sessionCancelSubagents, (_e, sessionId: string, subagentIds: string[]) =>
     apps.sessionDispatch.cancelSubagents(sessionId, subagentIds),
   );
   handle(IPC.sessionRetryCancel, (_e, sessionId: string) => apps.sessionDispatch.cancelAutoRetry(sessionId));
-  handle(IPC.sessionWarmUp, (_e, sessionId: string) => sessions.warmUp(sessionId));
+  handle(IPC.sessionWarmUp, async (_e, sessionId: string) => {
+    await waitForDarwinLoginShellEnv();
+    return sessions.warmUp(sessionId);
+  });
   handle(IPC.sessionSetModel, (_e, sessionId: string, modelId: string) =>
     sessions.setModel(sessionId, modelId),
   );

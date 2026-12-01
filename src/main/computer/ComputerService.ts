@@ -168,6 +168,26 @@ export interface ComputerStreamState {
 /** 审批卡外发知悉与免审批档判定所需的会话信息（由 SessionManager 侧注入解析器）。 */
 type SessionInfoResolver = (sessionId: string) => { engine: EngineId; permissionMode?: PermissionMode; planMode?: boolean } | undefined;
 
+interface ShotScale {
+  screenW: number;
+  screenH: number;
+  shotW: number;
+  shotH: number;
+  displayKey?: string;
+}
+
+/** 坐标空间尺寸唯一真源（流 frame 与 space:"shot" 共用）：Linux X11 xdotool 用物理像素，Win/macOS 用逻辑点/96DPI。 */
+export function pointerSpaceSize(primary: { size: { width: number; height: number }; scaleFactor?: number }): {
+  width: number;
+  height: number;
+} {
+  const coordScale = process.platform === 'linux' ? (primary.scaleFactor || 1) : 1;
+  return {
+    width: Math.round(primary.size.width * coordScale),
+    height: Math.round(primary.size.height * coordScale),
+  };
+}
+
 export class ComputerService {
   private readonly host = new ComputerHost();
   private target: WebContents | undefined;
@@ -178,10 +198,22 @@ export class ComputerService {
   private darwinAxPrompted = false;
 
   private screenshot: string | undefined;
-  /** 最近一次截图写入时间（审批卡复用判定）。 */
+  /** 最近一次 AI 工具截图写入时间（审批卡复用判定；预览与手动拉帧不写入）。 */
   private screenshotAt = 0;
-  /** 最近一次截图的坐标映射：真实主屏尺寸 → 发给模型的压缩图尺寸。 */
-  private lastShotScale: { screenW: number; screenH: number; shotW: number; shotH: number } | undefined;
+  private screenshotSessionId: string | undefined;
+  private screenshotTarget: { kind: 'screen' } | { kind: 'window'; handle: number } = { kind: 'screen' };
+  /** 各会话最近一次主屏截图的坐标映射：真实主屏坐标空间 → 发给模型的压缩图尺寸。 */
+  private readonly lastShotScaleBySession = new Map<string, ShotScale>();
+  /** 手动拉帧 (`captureNow`) 最近尺寸，不向任何 AI 会话开放 `space:"shot"` 映射。 */
+  private lastManualShotScale: ShotScale | undefined;
+  private displayListenerAttached = false;
+  private readonly onDisplayMetricsChanged = (): void => {
+    this.lastShotScaleBySession.clear();
+    this.lastManualShotScale = undefined;
+    this.lastWinShot = undefined;
+    this.lastVerifySample = undefined;
+  };
+  private remoteInputQueue: Promise<void> = Promise.resolve();
   private actions: ComputerActionRecord[] = [];
   private seq = 0;
   /** 进行中工具执行账本（跨会话并发 + 回合结束可强制作废僵尸执行）。 */
@@ -264,6 +296,12 @@ export class ComputerService {
     this.acting.clear();
     this.lastVerifySample = undefined;
     this.lastWinShot = undefined;
+    this.lastShotScaleBySession.clear();
+    this.lastManualShotScale = undefined;
+    if (this.displayListenerAttached && typeof screen?.off === 'function') {
+      screen.off('display-metrics-changed', this.onDisplayMetricsChanged);
+      this.displayListenerAttached = false;
+    }
     this.shotDedup.clear();
     if (this.status === 'running') this.status = 'error';
     this.error = '桌面侧车已退出，下一次调用将自动重启';
@@ -417,6 +455,12 @@ export class ComputerService {
     this.grants.deleteSession(sessionId);
     for (const k of this.shotDedup.keys()) {
       if (k.startsWith(`${sessionId}|`)) this.shotDedup.delete(k);
+    }
+    this.lastShotScaleBySession.delete(sessionId);
+    if (this.screenshotSessionId === sessionId) {
+      this.screenshot = undefined;
+      this.screenshotAt = 0;
+      this.screenshotSessionId = undefined;
     }
     this.mcp.forgetSession(sessionId);
     this.pushState();
@@ -608,17 +652,15 @@ export class ComputerService {
       if (nextSample) this.streamSample = nextSample;
       this.streamLastSentAt = now;
       const primary = screen.getPrimaryDisplay();
-      // 坐标空间按平台与侧车严格对齐：Windows 侧车未声明 dpiAware（使用 96-DPI 逻辑坐标 primary.size），
-      // Linux X11 xdotool 使用物理像素（primary.size * scaleFactor）。
-      const coordScale = process.platform === 'linux' ? (primary.scaleFactor || 1) : 1;
+      const pointerSize = pointerSpaceSize(primary);
       const jpeg = thumbnail.toJPEG(this.streamProfile.quality);
       const frame: ComputerStreamFrame = {
         data: '',
         jpeg,
         width: size.width,
         height: size.height,
-        screenWidth: Math.round(primary.size.width * coordScale),
-        screenHeight: Math.round(primary.size.height * coordScale),
+        screenWidth: pointerSize.width,
+        screenHeight: pointerSize.height,
       };
       for (const s of this.streamSubs) s.onFrame(frame);
     } catch (err) {
@@ -642,9 +684,9 @@ export class ComputerService {
   /** 手动高质量单帧（手机端下拉刷新兜底）：保留锁屏隐私红线，复用审批截图同一取帧路径。 */
   async captureNow(): Promise<{ data: string; width: number; height: number } | undefined> {
     if (this.isLocked()) return undefined;
-    const data = await this.captureScreenJpeg();
+    const data = await this.captureScreenJpeg({ recordManual: true });
     if (!data) return undefined;
-    const sc = this.lastShotScale;
+    const sc = this.lastManualShotScale;
     return { data, width: sc?.shotW ?? 0, height: sc?.shotH ?? 0 };
   }
 
@@ -662,42 +704,63 @@ export class ComputerService {
     if (!this.settings.get().computerUse) throw new Error('computer use 未开启');
     if (this.isLocked()) throw new Error('locked');
     await this.ensure();
-    this.acquireOwner(sessionId);
-    const gen = this.beginActing(sessionId);
-    const t0 = Date.now();
-    try {
-      switch (action.kind) {
-        case 'click':
-          await this.host.call('click', { x: Math.round(action.x), y: Math.round(action.y) });
-          break;
-        case 'rightClick':
-          await this.host.call('right_click', { x: Math.round(action.x), y: Math.round(action.y) });
-          break;
-        case 'wheel':
-          await this.host.call('scroll', { x: Math.round(action.x), y: Math.round(action.y), delta: Math.round(action.deltaY) });
-          break;
-        case 'key':
-          await this.host.call('hotkey', { keys: action.key });
-          break;
-        case 'text':
-          await this.host.call('type', { focused: true, text: action.text });
-          break;
-      }
-      this.invalidateTreeCache();
-      this.nudgeScreenStream();
-      log.info('computer', 'remote input injected', {
-        kind: action.kind,
-        sessionId,
-        durationMs: Date.now() - t0,
-        ok: true,
-        ...(action.kind === 'text' ? { textLength: action.text.length } : {}),
-      });
-    } catch (err) {
-      log.warn('computer', 'remote input failed', { kind: action.kind, sessionId, error: err instanceof Error ? err.message : String(err) });
-      throw err;
-    } finally {
-      this.endActing(sessionId, gen);
+    const ownership = decideOwner(this.effectiveOwner(), sessionId, Date.now());
+    if (ownership.decision === 'deny') {
+      throw new Error(ownership.reason);
     }
+    const enqueuedGen = this.lifecycleGen;
+
+    const runTask = this.remoteInputQueue.then(async () => {
+      if (this.lifecycleGen !== enqueuedGen || !this.settings.get().computerUse || this.status !== 'running' || !this.host.running) {
+        throw new Error('桌面控制已停止或重新启动，请重试');
+      }
+      if (this.isLocked()) throw new Error('locked');
+      const recheck = decideOwner(this.effectiveOwner(), sessionId, Date.now());
+      if (recheck.decision === 'deny') {
+        throw new Error(recheck.reason);
+      }
+      this.acquireOwner(sessionId);
+      const gen = this.beginActing(sessionId);
+      const t0 = Date.now();
+      try {
+        switch (action.kind) {
+          case 'click':
+            await this.host.call('click', { x: Math.round(action.x), y: Math.round(action.y) });
+            break;
+          case 'rightClick':
+            await this.host.call('right_click', { x: Math.round(action.x), y: Math.round(action.y) });
+            break;
+          case 'wheel':
+            await this.host.call('scroll', { x: Math.round(action.x), y: Math.round(action.y), delta: Math.round(action.deltaY) });
+            break;
+          case 'key':
+            await this.host.call('hotkey', { keys: action.key });
+            break;
+          case 'text':
+            await this.host.call('type', { focused: true, text: action.text });
+            break;
+        }
+        this.invalidateTreeCache();
+        this.nudgeScreenStream();
+        log.info('computer', 'remote input injected', {
+          kind: action.kind,
+          sessionId,
+          durationMs: Date.now() - t0,
+          ok: true,
+          ...(action.kind === 'text' ? { textLength: action.text.length } : {}),
+        });
+      } catch (err) {
+        log.warn('computer', 'remote input failed', { kind: action.kind, sessionId, error: err instanceof Error ? err.message : String(err) });
+        throw err;
+      } finally {
+        this.endActing(sessionId, gen);
+      }
+    });
+    this.remoteInputQueue = runTask.then(
+      () => undefined,
+      () => undefined,
+    );
+    await runTask;
   }
 
   // ------------------------------------------------------------ 生命周期
@@ -720,7 +783,10 @@ export class ComputerService {
       this.pushState();
       try {
         await this.host.ensure();
-        if (this.lifecycleGen !== gen) return this.getState();
+        if (this.lifecycleGen !== gen) {
+          this.host.stop();
+          return this.getState();
+        }
         await this.mcp.ensure();
         if (this.lifecycleGen !== gen) {
           await this.mcp.close();
@@ -728,6 +794,10 @@ export class ComputerService {
           return this.getState();
         }
         this.status = 'running';
+        if (!this.displayListenerAttached && typeof screen?.on === 'function') {
+          screen.on('display-metrics-changed', this.onDisplayMetricsChanged);
+          this.displayListenerAttached = true;
+        }
         log.info('computer', 'service ready', { httpPort: this.mcp.port });
       } catch (err) {
         if (this.lifecycleGen === gen) {
@@ -762,6 +832,16 @@ export class ComputerService {
     this.streamSample = undefined;
     this.lastVerifySample = undefined;
     this.lastWinShot = undefined;
+    this.screenshot = undefined;
+    this.screenshotAt = 0;
+    this.screenshotSessionId = undefined;
+    this.screenshotTarget = { kind: 'screen' };
+    this.lastShotScaleBySession.clear();
+    this.lastManualShotScale = undefined;
+    if (this.displayListenerAttached && typeof screen?.off === 'function') {
+      screen.off('display-metrics-changed', this.onDisplayMetricsChanged);
+      this.displayListenerAttached = false;
+    }
     this.shotDedup.clear();
     this.invalidateTreeCache();
     await this.mcp.close();
@@ -834,6 +914,11 @@ export class ComputerService {
       if (gate.decision === 'deny') {
         error = gate.reason;
         return textResult(gate.reason, true);
+      }
+      const darwinBgReason = this.darwinBgUnsupportedReason(def, args);
+      if (darwinBgReason) {
+        error = darwinBgReason;
+        return textResult(darwinBgReason, true);
       }
       if (AX_REQUIRED_TOOLS.has(def.name)) {
         this.assertDarwinAccessibility();
@@ -929,6 +1014,8 @@ export class ComputerService {
           }
           this.screenshot = `data:image/jpeg;base64,${win.image}`;
           this.screenshotAt = Date.now();
+          this.screenshotSessionId = sessionId;
+          this.screenshotTarget = { kind: 'window', handle };
           this.lastWinShot = { handle, winW: win.w, winH: win.h, imgW: win.imgW, imgH: win.imgH };
           // 字节去重（blank 灰图不判不存：纯色图压缩后本就极小，省不出字节）：
           // 与该会话该窗口上一帧逐字节相同 → 只回文本省图，连省封顶后强制回图。
@@ -960,9 +1047,8 @@ export class ComputerService {
         // 锁屏下 desktopCapturer 抓的是 Winlogon 安全桌面 → 必返空帧报错；read 闸口
         // 放行后在此收口（handle 窗口截图走侧车 PrintWindow，不经 desktopCapturer 不受影响）。
         if (this.isLocked()) return textResult('当前 Windows 会话处于锁屏状态，无法截取屏幕（锁屏画面不出主机，解锁后重试）', true);
-        const data = await this.captureScreenJpeg();
+        const data = await this.captureScreenJpeg({ sessionId });
         if (!data) return textResult('截图超出预算上限，已丢弃', true);
-        this.screenshot = `data:image/jpeg;base64,${data}`;
         const dup = this.dedupShot(sessionId, 'screen', data);
         if (dup !== undefined) {
           return textResult(
@@ -970,7 +1056,7 @@ export class ComputerService {
               `连省 ${SHOT_DEDUP_MAX_STREAK} 次后强制回图）；JPEG 有损压缩，画面细微变化可能不被体现。`,
           );
         }
-        const sc = this.lastShotScale;
+        const sc = this.lastShotScaleBySession.get(sessionId);
         const note = sc
           ? `[screenshot] 主屏 ${sc.screenW}x${sc.screenH} → 已缩放为 ${sc.shotW}x${sc.shotH}（shot 坐标有效 0–${sc.shotW - 1}，0–${sc.shotH - 1}，越界报错）。后续 click/type/scroll 若使用本图像素坐标请传 space:"shot"（自动换算回真实桌面）；tree 元素坐标是桌面物理像素，直接传即可。`
           : '[screenshot] 已捕获主屏截图';
@@ -1050,9 +1136,9 @@ export class ComputerService {
           return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
         }
         if (!target.id) {
-          const oob = this.shotSpaceError(args);
+          const oob = this.shotSpaceError(args, sessionId);
           if (oob) return textResult(oob, true);
-          const p = this.pointerCoords(args);
+          const p = this.pointerCoords(args, sessionId);
           target.x = p.x;
           target.y = p.y;
         }
@@ -1077,9 +1163,9 @@ export class ComputerService {
             const receipt = await this.host.call('type', { focused: true, text: args.text });
             return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
           }
-          const oob = this.shotSpaceError(args);
+          const oob = this.shotSpaceError(args, sessionId);
           if (oob) return textResult(oob, true);
-          const p = this.pointerCoords(args);
+          const p = this.pointerCoords(args, sessionId);
           target.x = p.x;
           target.y = p.y;
         }
@@ -1094,9 +1180,9 @@ export class ComputerService {
           const receipt = await this.host.call('scroll', { ...routed.params, delta: num(args.delta, 0) });
           return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
         }
-        const oob = this.shotSpaceError(args);
+        const oob = this.shotSpaceError(args, sessionId);
         if (oob) return textResult(oob, true);
-        const p = this.pointerCoords(args);
+        const p = this.pointerCoords(args, sessionId);
         const receipt = await this.host.call('scroll', { x: p.x, y: p.y, delta: num(args.delta, 0) });
         return textResult(truncate(String(receipt ?? 'ok'), BUDGET.confirmMaxChars));
       }
@@ -1320,7 +1406,13 @@ export class ComputerService {
 
     try {
       // 连续 write 的审批卡复用 1.5s 内的现成截屏，省一次全屏抓帧。
-      if (this.screenshot && this.screenshotAt > 0 && Date.now() - this.screenshotAt < PREVIEW_SCREENSHOT_REUSE_MS) {
+      if (
+        this.screenshot &&
+        this.screenshotSessionId === sessionId &&
+        this.screenshotTarget.kind === 'screen' &&
+        this.screenshotAt > 0 &&
+        Date.now() - this.screenshotAt < PREVIEW_SCREENSHOT_REUSE_MS
+      ) {
         preview.previewImage = this.screenshot;
       } else {
         const data = await this.captureScreenJpeg();
@@ -1429,20 +1521,40 @@ export class ComputerService {
     }
   }
 
+  private darwinBgUnsupportedReason(def: ComputerToolDef, args: Record<string, unknown>): string | undefined {
+    if (process.platform !== 'darwin' || !this.isBg()) return undefined;
+    if (def.name === 'scroll') {
+      return '后台模式：macOS 不支持后台滚轮投递，请改用前台模式';
+    }
+    if (def.name === 'hotkey') {
+      return '后台模式：macOS 不支持后台键击投递，请改用前台模式';
+    }
+    if (def.name === 'double_click' || def.name === 'right_click') {
+      return '后台模式：macOS 仅支持单击与文本插入的 tree 元素 id 动作，不支持双击或右键，请改用前台模式';
+    }
+    if (
+      (def.name === 'click' || def.name === 'double_click' || def.name === 'right_click' || def.name === 'type') &&
+      typeof args.id !== 'number'
+    ) {
+      return '后台模式：macOS 不支持 handle 坐标投递（仅支持 tree 元素 id），请先调用 tree 获取元素 id 或改用前台模式';
+    }
+    return undefined;
+  }
+
   private hasDarwinScreenRecordingPermission(): boolean {
     try {
       const getMedia = systemPreferences?.getMediaAccessStatus;
       if (typeof getMedia !== 'function') return true;
       const status = getMedia('screen');
-      return !status || status === 'granted';
+      return status !== 'denied' && status !== 'restricted';
     } catch {
       return true;
     }
   }
 
   /** 屏幕截图唯一出口：主屏缩略图 → JPEG q75；超预算先降质量重编、仍超再缩尺寸
-   *  重抓，全档仍超才丢弃（返回 undefined）。 */
-  private async captureScreenJpeg(): Promise<string | undefined> {
+   *  重抓，全档仍超才丢弃（返回 undefined）。按 sessionId 独立记账 shot 映射，禁止跨会话串用。 */
+  private async captureScreenJpeg(opts: { sessionId?: string; recordManual?: boolean } = {}): Promise<string | undefined> {
     let thumbnail = await this.capturePrimaryThumbnail();
     let b64 = thumbnail.toJPEG(BUDGET.screenshotQuality).toString('base64');
     if (b64.length > BUDGET.screenshotDataUrlMaxChars) {
@@ -1456,39 +1568,62 @@ export class ComputerService {
       log.warn('computer', 'screenshot exceeds budget after downgrade, dropped', { chars: b64.length });
       return undefined;
     }
-    this.screenshotAt = Date.now();
+    if (opts.sessionId) {
+      this.screenshot = `data:image/jpeg;base64,${b64}`;
+      this.screenshotAt = Date.now();
+      this.screenshotSessionId = opts.sessionId;
+      this.screenshotTarget = { kind: 'screen' };
+    }
     const primary = screen.getPrimaryDisplay();
+    const pointerSize = pointerSpaceSize(primary);
     const shot = thumbnail.getSize();
-    this.lastShotScale = {
-      screenW: primary.size.width,
-      screenH: primary.size.height,
+    const scale: ShotScale = {
+      screenW: pointerSize.width,
+      screenH: pointerSize.height,
       shotW: shot.width,
       shotH: shot.height,
+      displayKey: primaryDisplayKey(primary),
     };
+    if (opts.sessionId) {
+      this.lastShotScaleBySession.set(opts.sessionId, scale);
+    } else if (opts.recordManual) {
+      this.lastManualShotScale = scale;
+    }
     return b64;
   }
 
-  /** 点击/输入/滚动坐标归一：默认桌面物理像素（tree bbox 直接可用，tree-first
-   *  流程不再要求先截图建立坐标系）；space='shot' 且存在截图基准时把「最近截图
-   *  坐标」等比换算回真实桌面（基准不随占用释放清除，跨会话沿用）。后台模式
-   *  不走这里（routeBgTarget 按窗口图换算）。 */
-  private pointerCoords(args: Record<string, unknown>): { x: number; y: number } {
+  private activeShotScale(sessionId: string): ShotScale | undefined {
+    const sc = this.lastShotScaleBySession.get(sessionId);
+    if (!sc) return undefined;
+    if (sc.displayKey !== undefined && typeof screen?.getPrimaryDisplay === 'function') {
+      const primary = screen.getPrimaryDisplay();
+      if (primary && primaryDisplayKey(primary) !== sc.displayKey) {
+        this.lastShotScaleBySession.delete(sessionId);
+        return undefined;
+      }
+    }
+    return sc;
+  }
+
+  /** 点击/输入/滚动坐标归一：默认桌面坐标（tree bbox 直接可用）；space='shot' 必须本会话已有有效截图基准。 */
+  private pointerCoords(args: Record<string, unknown>, sessionId: string): { x: number; y: number } {
     const x = num(args.x, 0);
     const y = num(args.y, 0);
-    const sc = this.lastShotScale;
-    if (args.space !== 'shot' || !sc) return { x, y };
+    if (args.space !== 'shot') return { x, y };
+    const sc = this.activeShotScale(sessionId);
+    if (!sc) {
+      throw new Error('使用 space:"shot" 坐标前请先调用 screenshot() 获取主屏截图');
+    }
     return { x: (x * sc.screenW) / sc.shotW, y: (y * sc.screenH) / sc.shotH };
   }
 
-  /** shot 空间越界校验（仅 space:'shot' 且存在截图基准时；见同类
-   *  `_point` 的 0<=x<clientWidth）：模型给的截图像素坐标必须落在最近主屏截图
-   *  像素域内，越界直接报错而非静默走偏（否则 OS 把光标钳到屏幕边缘、侧车仍
-   *  回显请求坐标的假成功回执）。默认 screen 空间绝不校验：多屏左置负坐标、
-   *  副屏超主屏宽都是合法桌面坐标。无基准时跳过（无法换算的安全兜底）。 */
-  private shotSpaceError(args: Record<string, unknown>): string | undefined {
+  /** shot 空间越界与基准存在性校验：本会话缺少主屏截图基准或坐标超出 shotW x shotH 直接拒绝。 */
+  private shotSpaceError(args: Record<string, unknown>, sessionId: string): string | undefined {
     if (args.space !== 'shot') return undefined;
-    const sc = this.lastShotScale;
-    if (!sc) return undefined;
+    const sc = this.activeShotScale(sessionId);
+    if (!sc) {
+      return '使用 space:"shot" 坐标前请先调用 screenshot() 获取主屏截图（当前无有效截图坐标系）';
+    }
     return checkImagePoint(args, { w: sc.shotW, h: sc.shotH }, '截图');
   }
 
@@ -1634,6 +1769,11 @@ function clickParams(args: Record<string, unknown>): Record<string, unknown> {
 
 function num(v: unknown, dflt: number): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : dflt;
+}
+
+function primaryDisplayKey(display: Electron.Display): string {
+  const b = display.bounds ?? { x: 0, y: 0 };
+  return `${display.id}:${b.x},${b.y},${display.size.width}x${display.size.height}@${display.scaleFactor ?? 1}`;
 }
 
 /** wait_for_window 超时预算：500ms–20s。 */
