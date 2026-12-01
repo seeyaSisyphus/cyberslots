@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * test-platform.mjs — Windows/Linux 跨平台定向测试的**唯一清单**。
+ * test-platform.mjs — Windows / Linux / macOS 跨平台定向测试的**唯一清单**。
  *
  * 为什么单独一条入口：CI 的全量 lane 只在 windows-latest 跑（依赖树里是 win32 预编译原生包，
  * 且全量里有一批真 git / 墙钟用例；本地全量按受控入口 `npm run test:full` 执行），但本批把
- * 路径身份、进程树、开发启动器与桌面自启动拆成了平台叶子 + 消费者，这些语义必须**在两个 OS 上**验。
+ * 路径身份、进程树、开发启动器与桌面自启动拆成了平台叶子 + 消费者，这些语义必须**在三个 OS 上**验。
  * 清单只在这里写一次：新增平台叶子时改这里，CI 的 platform job 与本地 `npm run test:platform`
  * 读的是同一份，不存在「CI 跑 A、本地跑 B」。
  *
@@ -70,6 +70,7 @@ export const PLATFORM_TEST_FILES = [
   'src/main/engine/omp/subagentTranscript.test.ts',
   // 文件监听
   'src/main/fs/fileWatcher.test.ts',
+  'src/main/fs/browse.test.ts',
   // 定时任务 / 数据目录 / 路径重写
   'src/main/cron/CronService.pathIdentity.test.ts',
   'src/main/config/dataDir.pathIdentity.test.ts',
@@ -77,6 +78,13 @@ export const PLATFORM_TEST_FILES = [
   'src/main/trust/trustService.pathIdentity.test.ts',
   // 进程树 / shell / 终端 / 系统 Node / 杀树 / 登录壳 PATH
   'src/main/platform/processTree.test.ts',
+  'src/main/platform/processIdentity.test.ts',
+  'src/main/platform/processOwnership.test.ts',
+  'src/main/orphanSweep.test.ts',
+  'src/main/remote/lanRelayReclaim.test.ts',
+  'src/main/computer/ComputerHost.test.ts',
+  'src/main/computer/ComputerService.test.ts',
+  'src/main/webbrowser/chromeImport.test.ts',
   'src/main/platform/shellProfile.test.ts',
   'src/main/platform/loginShellPath.test.ts',
   'src/main/engine/systemNode.test.ts',

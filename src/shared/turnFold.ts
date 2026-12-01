@@ -63,6 +63,7 @@ export interface StreamMsg {
   text?: string;
   streaming?: boolean;
   planDoc?: boolean;
+  continuedAfterStop?: 'todo_reminder';
   sessionLevel?: boolean;
   entries?: Array<{ content: string; status: string; priority?: string }>;
   question?: string;
@@ -213,12 +214,20 @@ function trailingActivityGroup<T extends StreamMsg>(items: Array<StreamItemOf<T>
   return prev?.type === 'tools' ? prev : undefined;
 }
 
+/**
+ * 透明 plan 快照判定（不落对话流，也不构成在途或活动组封口信号）：
+ * 空条目、会话级同步（`sessionLevel: true`）或未绑号快照（`turnId <= 0`）。
+ */
+export function isTransparentPlanMsg(m: StreamMsg): boolean {
+  return m.kind === 'plan' && ((m.entries ?? []).length === 0 || m.sessionLevel === true || m.turnId <= 0);
+}
+
 export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamItemOf<T>> {
   const items: Array<StreamItemOf<T>> = [];
   for (const m of messages) {
-    // 空计划不渲染（避免空 wrapper 撑大 flex gap）；会话级待办（turnId=0）
+    // 空计划不渲染（避免空 wrapper 撑大 flex gap）；会话级待办（sessionLevel / turnId<=0）
     // 不属于任何回合，只喂 PlanWidget，不落对话流。
-    if (m.kind === 'plan' && ((m.entries ?? []).length === 0 || m.sessionLevel === true || m.turnId === 0)) continue;
+    if (isTransparentPlanMsg(m)) continue;
     // 已定稿的空 text 段跳过（流式中的保留——golden 锁定该形态；它不切断分组，
     // 见 trailingActivityGroup）。
     if (m.kind === 'text' && !m.streaming && !m.planDoc && !(m.text ?? '').trim()) continue;
@@ -284,33 +293,54 @@ function itemHead(it: StreamItemOf<AnyMsg>): AnyMsg {
   return it.type === 'msg' ? it.msg : it.entries[0]!;
 }
 
-/**
- * 回合级二次折叠（codex 桌面版 “Worked for Xm Xs” 同款）：只对「已有
- * turn_end 的回合」生效 — 把该回合的过程块（思考 / 工具组 / 独立工具 /
- * 夹在中间的陈述 text）归入一个 Worked for 折叠行；回合末尾的 trailing
- * text（最终结论）、To-dos / Plan 文档卡、error / system / turn_end / 用户
- * 气泡保持可见。进行中回合（无 turn_end）完全走现状渲染，折叠只在回合
- * 边界发生一次，不破坏活动窗/流式贴底体验。
- */
-export function foldFinishedTurns<T extends StreamMsg>(
-  items: Array<StreamItemOf<T>>,
-  messages: T[],
-  options: FoldFinishedTurnsOptions = {},
-): Array<RenderItemOf<T>> {
+interface TurnEndSummary {
+  id: string;
+  durationMs?: number;
+  createdAt: number;
+  stopReason?: string;
+  backgroundPending?: boolean;
+  backgroundKind?: 'compact' | 'goal-idle' | 'task';
+  userStopped?: boolean;
+}
+
+/** `stop → todo_reminder` 纯净续跑后缀的阻断项：出现任意工具卡/活动组/交互/错误/系统公告/user/planDoc
+ *  说明已进入真实后续执行或异常流，不得把阻断项之前的旧正文按「提醒前已完成交付」保留。 */
+function isReminderSuffixBlocker(it: StreamItemOf<AnyMsg>): boolean {
+  if (it.type === 'tools') return true;
+  const m = it.msg;
+  if (m.kind === 'tool_call') return true;
+  if (
+    m.kind === 'error' ||
+    m.kind === 'permission' ||
+    m.kind === 'ask_user' ||
+    m.kind === 'system' ||
+    m.kind === 'user'
+  ) {
+    return true;
+  }
+  return m.kind === 'text' && m.planDoc === true;
+}
+
+/** 统一分析各已结束回合的「代」边界与 Worked for 之外的最终交付正文 id 集合（单回合折叠、
+ *  外层任务链交付提取、双端「复制结论」共用此唯一真源）。 */
+function analyzeTurnDeliveries(
+  view: Array<StreamItemOf<AnyMsg>>,
+  messages: readonly StreamMsg[],
+): {
+  genOf: Map<string, number>;
+  turnEnds: Map<string, TurnEndSummary>;
+  baseGenKey: (it: StreamItemOf<AnyMsg>) => string;
+  itemGenKey: (it: StreamItemOf<AnyMsg>) => string;
+  lastProcessIdx: Map<string, number>;
+  lastTextIdx: Map<string, number>;
+  deliveryTextIds: Set<string>;
+} {
   // 回合「代」划分：同一 turnId 一旦被 turn_end 封闭，之后再出现的同号
   // 消息属于新一代（turn_end 后补到的 plan 快照除外，它仍归刚收尾的一代）——
   // 引擎切换/重启后 turnId 从 1 重计的存量数据会撞号（新数据已由主进程重映射
   // 保证全局唯一，这里兜底存量）；折叠以「代」为单位，进行中的代永不折叠。
   const genOf = new Map<string, number>(); // message.id → 代
-  const turnEnds = new Map<string, {
-    id: string;
-    durationMs?: number;
-    createdAt: number;
-    stopReason?: string;
-    backgroundPending?: boolean;
-    backgroundKind?: 'compact' | 'goal-idle' | 'task';
-    userStopped?: boolean;
-  }>(); // 代键 → turn_end
+  const turnEnds = new Map<string, TurnEndSummary>(); // 代键 → turn_end
   const nextGen = new Map<number, number>();
   for (const m of messages) {
     const gen = nextGen.get(m.turnId) ?? 0;
@@ -330,13 +360,23 @@ export function foldFinishedTurns<T extends StreamMsg>(
       nextGen.set(m.turnId, gen + 1);
     }
   }
-  if (turnEnds.size === 0) return applyTailHold(items, messages, options.turnActive);
 
-  const view = items as unknown as Array<StreamItemOf<AnyMsg>>;
   const baseGenKey = (it: StreamItemOf<AnyMsg>): string => {
     const head = itemHead(it);
     return `${head.turnId}#${genOf.get(head.id) ?? 0}`;
   };
+  if (turnEnds.size === 0) {
+    return {
+      genOf,
+      turnEnds,
+      baseGenKey,
+      itemGenKey: baseGenKey,
+      lastProcessIdx: new Map(),
+      lastTextIdx: new Map(),
+      deliveryTextIds: new Set(),
+    };
+  }
+
   const userSegmentOf = new Map<string, number>();
   const nextUserSegment = new Map<string, number>();
   const nonUserBeforeFirstUser = new Set<string>();
@@ -359,26 +399,87 @@ export function foldFinishedTurns<T extends StreamMsg>(
 
   // 各回合最后一个过程块的位置 — 之后的 text 是最终结论（pinned）。
   const lastProcessIdx = new Map<string, number>();
-  view.forEach((it, i) => {
-    if (isProcessItem(it)) lastProcessIdx.set(itemGenKey(it), i);
-  });
   // 各回合最后一个 text 段的位置 — 若该位置在最后一个过程块之后，则
   // 存在真正的 trailing text（最终结论）；否则整段 text 都是中间陈述。
   const lastTextIdx = new Map<string, number>();
+  const lastSegmentIdx = new Map<string, number>();
+  const turnEndIdxByBase = new Map<string, number>();
+  const prefixLastBlocker = new Array<number>(view.length);
+  let lastBlocker = -1;
+
   view.forEach((it, i) => {
+    const key = itemGenKey(it);
+    const baseKey = baseGenKey(it);
+    lastSegmentIdx.set(key, i);
+    if (isProcessItem(it)) lastProcessIdx.set(key, i);
     if (it.type === 'msg' && it.msg.kind === 'text' && !it.msg.planDoc) {
-      lastTextIdx.set(itemGenKey(it), i);
+      lastTextIdx.set(key, i);
     }
+    if (it.type === 'msg' && it.msg.kind === 'turn_end') {
+      turnEndIdxByBase.set(baseKey, i);
+    }
+    if (isReminderSuffixBlocker(it)) {
+      lastBlocker = i;
+    }
+    prefixLastBlocker[i] = lastBlocker;
   });
-  // 与 collapsed 同口径的真正 trailing text；外层任务链只把末回合这些正文
-  // 当交付，不能把同区间里的历史待办/公告也一并留在外面。
-  const trailingTextIds = new Set<string>();
+
+  // 与 collapsed 同口径的最终交付正文；外层任务链与复制结论按钮均消费此真源，
+  // 包括常规 trailing text 以及「stop → todo_reminder 纯净续跑后缀」之前的已完成交付。
+  const deliveryTextIds = new Set<string>();
   view.forEach((it, i) => {
     if (it.type !== 'msg' || it.msg.kind !== 'text' || it.msg.planDoc) return;
     const key = itemGenKey(it);
+    const baseKey = baseGenKey(it);
+    const end = turnEnds.get(baseKey);
     const processIdx = lastProcessIdx.get(key) ?? -1;
-    if (i > processIdx && (lastTextIdx.get(key) ?? -1) > processIdx) trailingTextIds.add(it.msg.id);
+    const tailTextIdx = lastTextIdx.get(key) ?? -1;
+    if (tailTextIdx > processIdx && i > processIdx) {
+      deliveryTextIds.add(it.msg.id);
+      return;
+    }
+    if (
+      it.msg.continuedAfterStop === 'todo_reminder' &&
+      end !== undefined &&
+      end.stopReason !== 'error' &&
+      end.stopReason !== 'aborted' &&
+      !isUserStoppedTurn(end.stopReason) &&
+      end.userStopped !== true
+    ) {
+      const segEnd = Math.min(lastSegmentIdx.get(key) ?? -1, turnEndIdxByBase.get(baseKey) ?? -1);
+      if (segEnd >= i && i > (prefixLastBlocker[segEnd] ?? -1)) {
+        deliveryTextIds.add(it.msg.id);
+      }
+    }
   });
+
+  return { genOf, turnEnds, baseGenKey, itemGenKey, lastProcessIdx, lastTextIdx, deliveryTextIds };
+}
+
+/**
+ * 回合级二次折叠（codex 桌面版 “Worked for Xm Xs” 同款）：只对「已有
+ * turn_end 的回合」生效 — 把该回合的过程块（思考 / 工具组 / 独立工具 /
+ * 夹在中间的陈述 text）归入一个 Worked for 折叠行；回合末尾的 trailing
+ * text（最终结论）、To-dos / Plan 文档卡、error / system / turn_end / 用户
+ * 气泡保持可见。进行中回合（无 turn_end）完全走现状渲染，折叠只在回合
+ * 边界发生一次，不破坏活动窗/流式贴底体验。
+ */
+export function foldFinishedTurns<T extends StreamMsg>(
+  items: Array<StreamItemOf<T>>,
+  messages: T[],
+  options: FoldFinishedTurnsOptions = {},
+): Array<RenderItemOf<T>> {
+  const view = items as unknown as Array<StreamItemOf<AnyMsg>>;
+  const {
+    genOf,
+    turnEnds,
+    baseGenKey,
+    itemGenKey,
+    lastProcessIdx,
+    lastTextIdx,
+    deliveryTextIds,
+  } = analyzeTurnDeliveries(view, messages);
+  if (turnEnds.size === 0) return applyTailHold(items, messages, options.turnActive);
 
   const collapsed = (it: StreamItemOf<AnyMsg>, i: number): boolean => {
     const key = itemGenKey(it);
@@ -403,12 +504,13 @@ export function foldFinishedTurns<T extends StreamMsg>(
       return false;
     }
     if (m.kind === 'thinking' || m.kind === 'tool_call') return true;
-    // 中间陈述 text（在末个过程块之前）收进折叠；trailing / planDoc 保持可见。
+    // 中间陈述 text（在末个过程块之前）收进折叠；trailing / 已完成待办提醒前置正文 / planDoc 保持可见。
     // 关键修正：仅当存在真正的 trailing text（最后一个 text 段位于最后一个
     // 过程块之后）时，中间的 text 才折叠。若整段只有一个 text 段（无论前面
     // 是否有工具调用），该 text 就是最终结论，必须保持可见——否则会出现
     // 「Worked for 下面只剩 token 统计、正文全被吞」的过度折叠。
     if (m.kind === 'text' && !m.planDoc) {
+      if (deliveryTextIds.has(m.id)) return false;
       const hasTrailing = (lastTextIdx.get(key) ?? -1) > (lastProcessIdx.get(key) ?? -1);
       return hasTrailing && i < (lastProcessIdx.get(key) ?? -1);
     }
@@ -602,10 +704,10 @@ export function foldFinishedTurns<T extends StreamMsg>(
           finalMeta.backgroundPending !== true;
     if (!finalSettled) return segment;
 
-    // 末回合真正的 trailing text 才是最终交付；同区间里的历史待办、阶段汇报和
-    // 后台公告仍属过程，不能仅因位于最后的 Worked for 之后就留在外面。
+    // 末回合真正的交付正文（含常规 trailing text 与待办提醒前已完成正文）才是最终交付；
+    // 同区间里的历史待办、阶段汇报和后台公告仍属过程，不能仅因位于最后的 Worked for 之后就留在外面。
     const hasTrailingText = segment.some(
-      (it) => it.type === 'msg' && renderItemGenKey(it) === finalKey && trailingTextIds.has(it.msg.id),
+      (it) => it.type === 'msg' && renderItemGenKey(it) === finalKey && deliveryTextIds.has(it.msg.id),
     );
     if (!hasTrailingText) return segment;
 
@@ -629,7 +731,7 @@ export function foldFinishedTurns<T extends StreamMsg>(
       const finalTurnItem = renderItemGenKey(it) === finalKey;
       const isDelivery =
         it.type === 'msg' &&
-        ((finalTurnItem && (trailingTextIds.has(it.msg.id) || it.msg.kind === 'turn_end')) ||
+        ((finalTurnItem && (deliveryTextIds.has(it.msg.id) || it.msg.kind === 'turn_end')) ||
           (i > finalEndIdx && it.msg.kind === 'system'));
       (isDelivery ? delivery : processTimeline).push(it);
     }
@@ -657,6 +759,46 @@ export function foldFinishedTurns<T extends StreamMsg>(
   }
   if (afterUser) withTaskRuns.push(...foldSegment(pending, false));
   return applyTailHold(withTaskRuns, messages, options.turnActive);
+}
+
+/**
+ * 为每个已结束回合提取「Worked for 折叠区之外的最终可见结论」（双端唯一真源）。
+ * 规则与 `foldFinishedTurns` 的 `deliveryTextIds` 完全同源：包括最后一个过程块之后的
+ * 常规 trailing text，以及命中 `continuedAfterStop === 'todo_reminder'` 纯净续跑保护的前置正文；
+ * 无独立结论时返回空字符串。结果按 `turn_end` 消息 id 建表。
+ */
+export function buildTurnConclusions<T extends StreamMsg>(messages: T[]): Map<string, string> {
+  const view = buildStream(messages) as unknown as Array<StreamItemOf<AnyMsg>>;
+  const { turnEnds, itemGenKey, deliveryTextIds } = analyzeTurnDeliveries(view, messages);
+  const conclusions = new Map<string, string>();
+  if (turnEnds.size === 0) return conclusions;
+
+  const textsByKey = new Map<string, string[]>();
+  for (const it of view) {
+    if (it.type !== 'msg' || it.msg.kind !== 'text' || it.msg.planDoc) continue;
+    if (!deliveryTextIds.has(it.msg.id)) continue;
+    const text = it.msg.text ?? '';
+    if (!text.trim()) continue;
+    const key = itemGenKey(it);
+    const bucket = textsByKey.get(key);
+    if (bucket) bucket.push(text);
+    else textsByKey.set(key, [text]);
+  }
+
+  for (const it of view) {
+    if (it.type !== 'msg' || it.msg.kind !== 'turn_end') continue;
+    const key = itemGenKey(it);
+    conclusions.set(it.msg.id, (textsByKey.get(key) ?? []).join('\n\n'));
+  }
+  return conclusions;
+}
+
+/** 单条 `turn_end` 对应的最终可见结论；无独立结论时返回空字符串。 */
+export function getTurnConclusion<T extends StreamMsg>(
+  messages: T[],
+  turnEnd: Pick<StreamMsg, 'id'>,
+): string {
+  return buildTurnConclusions(messages).get(turnEnd.id) ?? '';
 }
 
 /**
@@ -726,8 +868,15 @@ export function hasInFlightTurn<T extends StreamMsg>(messages: T[]): boolean {
   const closedTurns = new Set<number>();
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!;
-    // 会话公告可以在 turn_end 后到达，但它不开启新回合。
-    if (m.kind === 'system') continue;
+    // 会话公告与透明 plan（空条目 / sessionLevel / turnId<=0）可以在 turn_end 前后到达，
+    // 均不落对话流、不开启新回合。
+    if (m.kind === 'system' || isTransparentPlanMsg(m)) continue;
+    // 已作答/已结清的审批卡在 buildStream 里整行不渲染，且外部审批（browser/computer）
+    // 固定带 turnId: 0，不得拖累后续已封口回合误判仍在途。
+    if (m.kind === 'permission' && m.answeredOptionId !== undefined) continue;
+    // 已收口的 compact 纯记录卡在多引擎下走 `!showStats`（不产出 turn_end）或借用前一回合号，
+    // 一旦退出活跃态即视为已收口，不得让后续已封口回合被倒扫误判为仍在途。
+    if (m.kind === 'tool_call' && toolPresentationOf(m) === 'compact' && !isToolCallActive(m)) continue;
     if (m.kind === 'turn_end') {
       closedTurns.add(m.turnId);
       continue;
@@ -780,7 +929,7 @@ export function shouldShowWorkingTail<T extends StreamMsg>(
  *  - 尚未作答的 `permission`（批准后整行消失，不能先折叠再展开）；
  *  - 非 planDoc 的空白正文（流式首字未到仍是同一工具阶段）；
  *  - 已定稿空正文 / 裸围栏碎片 / 引擎内部记账文本 / todowrite·todoread；
- *  - 空计划、会话级计划与 turnId=0 的待办快照；
+ *  - 空计划、会话级计划与 turnId<=0 的待办快照；
  *  - thinking（`buildStream` 会把它并入紧邻的 tools 组）。
  *
  * 永久后继（任一到达即返回 false → 组封口）：有实际字符的正文（流式或定稿）、
@@ -807,8 +956,8 @@ export function hasTailOpenActivityGroup<T extends StreamMsg>(messages: T[]): bo
       return false;
     }
     if (m.kind === 'plan') {
-      // 与 buildStream 同规：空计划 / 会话级待办 / turnId=0 不落对话流。
-      if ((m.entries ?? []).length === 0 || m.sessionLevel === true || m.turnId === 0) continue;
+      // 与 buildStream 同规：空计划 / 会话级待办 / turnId<=0 不落对话流。
+      if (isTransparentPlanMsg(m)) continue;
       return false;
     }
     if (m.kind === 'tool_call') {

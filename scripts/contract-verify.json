@@ -4002,6 +4002,151 @@
         "src/main/ipc/engine.ipc.ts",
         "src/renderer/src/components/EngineCliVersionSection.tsx"
       ]
+    },
+    "740": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/components/ChipInput.copyCut.test.tsx",
+        "test/composerMultilineCopyPaste.chromium.test.ts"
+      ],
+      "owner": [
+        "src/renderer/src/components/ChipInput.tsx"
+      ]
+    },
+    "741": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/platform/processTree.test.ts",
+        "src/main/orphanSweep.test.ts"
+      ],
+      "owner": [
+        "src/main/platform/processIdentity.ts",
+        "src/main/platform/processTree.ts",
+        "src/main/platform/parentWatchdog.ts",
+        "src/main/orphanSweep.ts"
+      ]
+    },
+    "742": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/slash/slashService.workspaceFacts.test.ts",
+        "src/main/engine/SessionManager.workspaceFacts.test.ts",
+        "src/main/engine/SessionManager.seedDowngrade.test.ts"
+      ],
+      "owner": [
+        "src/main/slash/slashService.ts",
+        "src/shared/engines/manifest.ts",
+        "src/shared/engines/antigravity.manifest.ts",
+        "src/shared/engines/pi.manifest.ts",
+        "src/main/engine/session/sessionSwitchCoordinator.ts"
+      ]
+    },
+    "743": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/webbrowser/webTabRestoreStore.test.ts",
+        "src/main/webbrowser/webTabRestore.integration.test.ts",
+        "src/main/webbrowser/webTabLifecycle.test.ts"
+      ],
+      "owner": [
+        "src/main/webbrowser/webTabRestoreStore.ts",
+        "src/main/webbrowser/WebBrowserService.ts",
+        "src/main/webbrowser/webTabLifecycle.ts"
+      ]
+    },
+    "744": {
+      "kind": "invariant",
+      "verify": [
+        "src/renderer/src/store/rightDockLayoutStore.test.ts",
+        "src/renderer/src/components/RightDock.widthIsolation.test.tsx"
+      ],
+      "owner": [
+        "src/renderer/src/store/rightDockLayoutStore.ts",
+        "src/renderer/src/components/RightDock.tsx",
+        "src/renderer/src/components/rightDockWidth.ts",
+        "src/shared/panelWidth.ts"
+      ]
+    },
+    "745": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/ir/ir.test.ts",
+        "src/main/engine/turnInvariantLedger.test.ts",
+        "src/main/engine/kimi/KimiKapAdapter.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/ir/turnLifecycleKernel.ts",
+        "src/main/engine/turnInvariantLedger.ts",
+        "src/main/engine/kimi/KimiKapAdapter.ts",
+        "src/main/engine/kimi/kapEventStream.ts"
+      ]
+    },
+    "746": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/transcriptFold.test.ts",
+        "src/renderer/src/components/MessageList.thinkingFold.test.tsx",
+        "mobile/src/components/TurnParts.thinkingFold.test.tsx"
+      ],
+      "owner": [
+        "src/shared/transcriptFold.ts",
+        "src/renderer/src/components/stream/StreamFoldContext.tsx",
+        "mobile/src/components/streamContext.ts",
+        "src/renderer/src/components/SubagentTranscript.tsx"
+      ]
+    },
+    "747": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/browser/browserActivityProjection.test.ts",
+        "src/renderer/src/components/control/browserActivityModel.test.ts",
+        "src/renderer/src/components/ControlStatusBadges.test.tsx"
+      ],
+      "owner": [
+        "src/main/browser/browserActivityProjection.ts",
+        "src/renderer/src/components/control/BrowserActivityPanel.tsx",
+        "src/renderer/src/components/ControlStatusBadges.tsx"
+      ]
+    },
+    "748": {
+      "kind": "invariant",
+      "verify": [
+        "src/shared/turnFold.test.ts",
+        "src/main/engine/omp/ompTurnLifecycle.test.ts",
+        "src/main/engine/omp/OmpAdapter.test.ts"
+      ],
+      "owner": [
+        "src/shared/turnFold.ts",
+        "src/shared/messageFold.ts",
+        "src/main/engine/omp/ompTurnLifecycle.ts",
+        "src/main/remote/settingsProjection.ts"
+      ]
+    },
+    "749": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/session/sessionEventRouter.errorIsolation.test.ts",
+        "src/renderer/src/store/desktopEventProjector.test.ts",
+        "src/shared/turnFold.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/session/sessionEventRouter.ts",
+        "src/main/engine/messageStore.ts",
+        "src/main/computer/ComputerService.ts",
+        "src/main/browser/BrowserService.ts"
+      ]
+    },
+    "750": {
+      "kind": "invariant",
+      "verify": [
+        "src/main/engine/pi/piMcp.test.ts",
+        "src/main/infra/mcpServerScript.test.ts"
+      ],
+      "owner": [
+        "src/main/engine/pi/piMcp.ts",
+        "src/main/infra/mcpServerScript.ts",
+        "src/main/xagent/agentsMcpProvider.ts"
+      ]
     }
   }
 }

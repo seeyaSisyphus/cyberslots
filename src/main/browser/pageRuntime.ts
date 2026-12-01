@@ -16,6 +16,7 @@ export interface PageRuntimeHost {
   readonly ledger: PageLedger;
   readonly sessionGate: SessionGate;
   readonly focusSessionId: string | undefined;
+  notePageTitle?(page: Page, title: string): boolean | void;
   pushState(): void;
 }
 
@@ -44,6 +45,27 @@ function current(
     ref.page === page &&
     !page.isClosed() &&
     host.ledger.idOf(page) === expectedId;
+}
+
+function trackedNonActive(
+  host: PageRuntimeHost,
+  ref: PageRef,
+  page: Page,
+  session: PageSession | undefined,
+  expectedId: string | undefined,
+): boolean {
+  if (
+    !session ||
+    host.pages.get(session.id) !== ref ||
+    host.sessionGate.epochOf(session.id) !== session.epoch ||
+    page.isClosed() ||
+    !expectedId ||
+    host.ledger.idOf(page) !== expectedId
+  ) {
+    return false;
+  }
+  const rec = host.ledger.recordOf(page);
+  return Boolean(rec && rec.owner === session.id);
 }
 
 function staleError(): Error {
@@ -165,18 +187,29 @@ export async function getPageCdp(
   }
 }
 
-/** 完整刷新：title await 后仍属同一代才写回；陈旧结果静默丢弃。 */
+/** 完整刷新：title await 后仍属同一代才写回；非活动纳管页只缓存标题不改 ref.pageUrl。
+ *  返回值表示是否已因非活动纳管页标题变化触发过 pushState。 */
 export async function refreshPageInfo(
   host: PageRuntimeHost,
   ref: PageRef,
   page: Page,
-): Promise<void> {
+): Promise<boolean> {
   const session = sessionOf(host, ref);
   const expectedId = host.ledger.idOf(page);
   const title = await page.title().catch(() => "");
-  if (!current(host, ref, page, session, expectedId)) return;
-  ref.pageUrl = page.url();
-  ref.pageTitle = title;
+  if (current(host, ref, page, session, expectedId)) {
+    ref.pageUrl = page.url();
+    ref.pageTitle = title;
+    host.notePageTitle?.(page, title);
+    return false;
+  }
+  if (trackedNonActive(host, ref, page, session, expectedId)) {
+    if (host.notePageTitle?.(page, title) === true) {
+      host.pushState();
+      return true;
+    }
+  }
+  return false;
 }
 
 /** 快速路径只同步 URL，标题异步补；旧标题不得覆盖换页后的桶。 */
@@ -190,13 +223,17 @@ export function refreshPageInfoAsync(
   const session = { id: sessionId, epoch: host.sessionGate.epochOf(sessionId) };
   const expectedId = host.ledger.idOf(page);
   if (!current(host, ref, page, session, expectedId)) return;
-  ref.pageUrl = page.url();
+  const prevUrl = ref.pageUrl;
+  const nextUrl = page.url();
+  ref.pageUrl = nextUrl;
   void page
     .title()
     .then((title) => {
       if (!current(host, ref, page, session, expectedId)) return;
+      const changed = prevUrl !== nextUrl || ref.pageTitle !== title;
       ref.pageTitle = title;
-      if (host.focusSessionId === sessionId) host.pushState();
+      host.notePageTitle?.(page, title);
+      if (host.focusSessionId === sessionId || changed) host.pushState();
     })
     .catch(() => undefined);
 }

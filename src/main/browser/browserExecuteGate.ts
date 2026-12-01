@@ -80,6 +80,8 @@ export interface BrowserExecuteHost {
   ensure: () => Promise<BrowserPanelState>;
   beginActing: (sessionId: string) => number;
   endActing: (sessionId: string, generation: number) => void;
+  beginInFlightAction?: (sessionId: string, tool: string, summary: string) => number;
+  endInFlightAction?: (sessionId: string, token: number) => void;
   inspectContextHost: (sessionId: string) => Promise<string>;
   inspectContextSnapshot?: (
     sessionId: string,
@@ -111,6 +113,7 @@ export interface BrowserExecuteHost {
     ok: boolean,
     error: string | undefined,
     sessionId: string,
+    turnStale?: boolean,
   ) => void;
   run: (
     sessionId: string,
@@ -208,6 +211,7 @@ export async function executeBrowserToolImpl(
   let ok = false;
   let error: string | undefined;
   let actingGeneration: number | undefined;
+  let inFlightToken: number | undefined;
   try {
     if (isMockToolName(def.name) && def.name !== "mock_route") {
       const earlyMock = await h.sessionGate.withLock(
@@ -230,6 +234,7 @@ export async function executeBrowserToolImpl(
       error = `受管浏览器未就绪：${h.getError() ?? h.getStatus()}`;
       return textResult(error, true);
     }
+    inFlightToken = h.beginInFlightAction?.(sessionId, def.name, summary);
     actingGeneration = h.beginActing(sessionId);
     let sensitiveApproved = false;
 
@@ -565,8 +570,13 @@ export async function executeBrowserToolImpl(
     h.sessionGate.finishPhase(execution);
     h.sessionGate.untrackAbort(sessionId, abortCtl);
 
+    if (inFlightToken !== undefined)
+      h.endInFlightAction?.(sessionId, inFlightToken);
     if (actingGeneration !== undefined)
       h.endActing(sessionId, actingGeneration);
+    const turnStale =
+      abortCtl.signal.aborted ||
+      h.sessionGate.epochOf(sessionId) !== sessionEpoch;
     h.recordAction(
       def,
       summary,
@@ -574,6 +584,7 @@ export async function executeBrowserToolImpl(
       ok,
       error,
       sessionId,
+      turnStale,
     );
   }
 }

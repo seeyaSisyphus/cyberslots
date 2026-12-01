@@ -82,10 +82,13 @@
 | BP-ENG-033 | 子代理通知按裸 `childId` 去重 + 回合窗口跨过后一轮，多轮回报只首轮生效 | 4 | engine | 去重键带轮次（时间戳+正文摘要 / `swarm:seq`）；窗口按 ACP 交付证据判同回合，下一轮发问前先冲刷未读尾段 | ✅ 单测锚点（`antigravitySubagentController` / `antigravityTranscriptWatch` / `AntigravityAdapter.continuation`） | 2026-11-28 |
 | BP-REMOTE-006 | ask/降级横幅消隐态只在渲染层，切回/重进/乐观克隆按旧任务表重算即复活或丢标 | 4 | remote | 主进程给权威 `askPendingCount` / `askReturnPending`，消隐用客户端纪元；拉取带 `expectedPushGen` + `cursorAdvanced`，落地通知微任务延后 | ✅ 契约 723 + 单测锚点（`xagentRemoteActions` / `BackgroundRail.xagent`） | 2026-11-28 |
 | BP-ENG-034 | 默认值回填无条件覆盖调用方显式入参，用户明确指定的档位/模型被静默换掉 | 2 | engine | 默认只在入参缺省时补（`!req.effort` 才回落）；写回以主进程回包为准，禁渲染层二次盖章 | ✅ 契约 734 + 单测锚点 | 2026-11-30 |
+| BP-ENG-035 | 回合已收尾仍「执行中」：idle 守卫拿自增回合号当所有权被误判接管，流尾判据又漏透明项（plan / compact / 已作答审批） | 2 | engine | 幂等只认真实已发状态闩，收尾只看静默；流尾与呈现共用透明项谓词（含已作答 `permission`），禁用计数器判所有权 | ✅ 契约 745 / 749 + 单测锚点（`ir.test` / `KimiKapAdapter` / `turnInvariantLedger` / `turnFold.test`） | 2026-12-01 |
 | BP-WORKTREE-004 | 回退/撤销删除无「已证实 AI 新建」证明，外部同名重建文件被当新建删掉 | 3 | worktree | 建前登记 `confirmedCreated` + 现盘身份签名逐次复核，写删前零间距校验父链 symlink，不可判定即冲突拒动 | ✅ 契约 738 + 单测锚点（`changeTracker.attributionRaces.test.ts`） | 2026-12-01 |
 | BP-WORKTREE-005 | 新建归属回执链乱序/半残/迟到即被采信，外部替换文件被洗白成 AI 新建 | 3 | worktree | 回执按 owner 首次登记顺序合并、完整覆盖且确定性 match 才采签；闭合/扫描/已结算回合按 `toolCallId` 回溯撤销 | ✅ 契约 738 + 单测锚点（同上） | 2026-12-01 |
 | BP-WORKTREE-006 | 影子 git 继承宿主 `GIT_CONFIG_*` / pathspec 环境，非 0 退出折叠成未忽略，保护闸 fail-open | 2 | worktree | `gitEnv()` 单一净化 + `-c core.excludesFile=<受控空文件>`；`check-ignore` 三态，`unknown` 与「未忽略」禁同形 | ✅ 契约 737 + 单测锚点（`shadowGit.test.ts`） | 2026-12-01 |
 | BP-WORKTREE-007 | 同 ownerKey 跨回合写意图共用单槽，旧回合结算释放新回合窗口，跨会话写被错领 | 2 | worktree | writeIntent 键加回合 `intentId`，空扫描只保留他回合意图；扫描异常 defer 回队首不丢 pending | ✅ 单测锚点（`changeTracker.attributionRaces.test.ts`） | 2026-12-01 |
+| BP-UI-021 | 全选判定拿 `textContent` 比 `Selection.toString()`，多行 / 带胶囊时全选被判成部分选择、带图复制丢图 | 1 | ui | 全选只比**同一序列化函数**对输入框与选区克隆片段的输出（换行 / 胶囊 / nbsp 同口径）；禁跨 API 比文本 | ✅ 契约 740 + 单测 / 真实 Chromium 锚点 | 2026-12-01 |
+| BP-PROC-012 | 跨平台守卫只按宿主 OS 单测假绿，新增探测反把全平台打坏 | 10 | process | 守卫带能红反例与宿主无关断言；身份/环境读不到一律 fail-closed，探针只用真实输出 | ⚠️ 观察中 | 2026-12-01 |
 
 ## 归档
 

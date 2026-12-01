@@ -77,6 +77,23 @@ function legacySettings(extra: Record<string, unknown> = {}): AppSettings {
   } as unknown as AppSettings;
 }
 
+describe('toPublicSettings — 详细过程（CLI 风格）手机端开关投影', () => {
+  it('旧桌面缺字段也恒下发 {}（手机端据此区分「支持但关」与「桌面太旧」）', () => {
+    const pub = toPublicSettings(legacySettings());
+    expect(pub.mobileVerboseTranscript).toEqual({});
+    expect(Object.prototype.hasOwnProperty.call(pub, 'mobileVerboseTranscript')).toBe(true);
+  });
+
+  it('按引擎表原样投影；桌面的 verboseTranscript 永不外发', () => {
+    const pub = toPublicSettings(
+      legacySettings({ verboseTranscript: { codex: true }, mobileVerboseTranscript: { kimi: true, claude: false } }),
+    );
+    expect(pub.mobileVerboseTranscript).toEqual({ kimi: true, claude: false });
+    expect(Object.prototype.hasOwnProperty.call(pub, 'verboseTranscript')).toBe(false);
+    expect(JSON.stringify(pub)).not.toContain('verboseTranscript\":{');
+  });
+});
+
 describe('toPublicSettings — Composer 布局投影', () => {
   it('新宿主无偏好也恒下发 {}（与旧宿主缺键可区分）', () => {
     const pub = toPublicSettings(legacySettings());
@@ -1658,5 +1675,30 @@ describe('toRemoteMessages — 交互策略字段逐字段透传', () => {
       diff: { path: 'src/a.ts', oldText: 'old', newText: 'new' },
       changeKind: 'modify',
     });
+  });
+
+  it('toRemoteMessages 透传 text.continuedAfterStop，普通 text 不增加多余键', () => {
+    const continued: UnifiedMessage = {
+      kind: 'text',
+      id: 'txt-cont',
+      turnId: 1,
+      text: '完整方案',
+      streaming: false,
+      createdAt: 1,
+      continuedAfterStop: 'todo_reminder',
+    };
+    const plain: UnifiedMessage = {
+      kind: 'text',
+      id: 'txt-plain',
+      turnId: 1,
+      text: '普通正文',
+      streaming: false,
+      createdAt: 2,
+    };
+    const [r1, r2] = toRemoteMessages([continued, plain], 'zh');
+    expect(r1?.kind).toBe('text');
+    expect(r2?.kind).toBe('text');
+    if (r1?.kind === 'text') expect(r1.continuedAfterStop).toBe('todo_reminder');
+    if (r2?.kind === 'text') expect('continuedAfterStop' in r2).toBe(false);
   });
 });

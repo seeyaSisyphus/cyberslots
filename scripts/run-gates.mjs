@@ -366,6 +366,16 @@ const GATES = {
     cmd: process.execPath,
     args: ['scripts/engine-fixture-privacy-guard.mjs', '--selftest'],
   },
+  'repo-pii:guard': {
+    label: '全仓个人信息红线（家目录路径/dash slug/个人邮箱/公网端点/凭证/手机号；基线只减不增）',
+    cmd: process.execPath,
+    args: ['scripts/repo-pii-guard.mjs'],
+  },
+  'repo-pii:selftest': {
+    label: '全仓个人信息门禁自检（六类规则正反例 / 计数增长即红 / 基线棘轮只减不增）',
+    cmd: process.execPath,
+    args: ['scripts/repo-pii-guard.mjs', '--selftest'],
+  },
   'engine-fixture:guard': {
     label: 'G3 引擎夹具门禁（改适配器必须同批带夹具/测试；基线之后的提交才强制）',
     cmd: process.execPath,
@@ -745,6 +755,8 @@ const AGGREGATES = {
     'engine-fixture:selftest',
     'engine-fixture-privacy:guard',
     'engine-fixture-privacy:selftest',
+    'repo-pii:guard',
+    'repo-pii:selftest',
     'engine-lifecycle:guard',
     'engine-lifecycle:selftest',
     'engine-contract-binding:guard',

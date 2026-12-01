@@ -114,6 +114,10 @@
         "outputTokens": 253,
         "totalTokens": 55784
       }
+    },
+    {
+      "status": "idle",
+      "type": "session.status"
     }
   ],
   "messages": [

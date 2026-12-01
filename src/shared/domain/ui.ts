@@ -145,6 +145,66 @@ export interface PetBubblePayload {
   theme?: ResolvedMode;
 }
 
+/** 单会话浏览器活动状态（按优先级收敛：待确认 > 操作中 > 最近出错 > 空闲活页）。 */
+export type BrowserSessionActivityState = 'awaiting' | 'acting' | 'error' | 'idle';
+
+/** 单会话所持有的页签摘要（用于多页签展开详情与逐页查看）。 */
+export interface BrowserSessionTabSummary {
+  pageId: string;
+  title?: string;
+  url?: string;
+  /** 是否为该会话当前绑定的动作页（ref.page）。 */
+  active: boolean;
+  /** builtin 宿主下的页签归属（agent / user）。 */
+  tabOwner?: 'user' | 'agent';
+  /** 是否支持在内置浏览器中查看。 */
+  canReveal: boolean;
+}
+
+/** 渲染层「浏览器活动中心」单会话活动投影。 */
+export interface BrowserSessionActivity {
+  sessionId: string;
+  /** 会话首次进入浏览器服务的单调序号，供同优先级桶内防跳动稳定排序。 */
+  order: number;
+  state: BrowserSessionActivityState;
+  /** 当前绑定活页 ID（存在有效活页时填写，供 reveal 身份校验）。 */
+  pageId?: string;
+  pageTitle?: string;
+  pageUrl?: string;
+  /** 该会话关联的活跃与休眠页签数。 */
+  tabCount: number;
+  /** 该会话关联的活跃与休眠页签摘要列表（当前页置首）。 */
+  tabs: BrowserSessionTabSummary[];
+  /** 在途执行动作摘要（execute 期间更新）。 */
+  inFlight?: {
+    tool: string;
+    summary: string;
+    startedAt: number;
+  };
+  /** 挂起中的浏览器审批摘要（ApprovalBroker 只读快照）。 */
+  pendingApproval?: {
+    requestId: string;
+    summary: string;
+    requestedAt: number;
+  };
+  /** 最近一次已完成/失败的动作。 */
+  lastAction?: BrowserActionRecord;
+  /** 最近最多 5 条动作记录（最新在前）。 */
+  recentActions: BrowserActionRecord[];
+  /** 当前绑定活页是否支持内置浏览器查看。 */
+  canReveal: boolean;
+}
+
+/** 内置浏览器只读查看页面（browserRevealSessionPage）回执。 */
+export interface BrowserRevealResult {
+  ok: boolean;
+  /** dock = 已切至目标 tab，由渲染层展开主窗右侧网页面板；popup = 已激活并置前独立弹出窗。 */
+  mode?: 'dock' | 'popup';
+  tabId?: string;
+  pageId?: string;
+  reason?: 'stale' | 'unsupported' | 'unavailable';
+}
+
 /** 渲染层「浏览器」面板状态快照（browserGetState 返回 / browserEvent 全量推送）。 */
 export interface BrowserPanelState {
   /** 当前宿主模式（面板据此提示「日常浏览器」语义）。 */
@@ -163,6 +223,8 @@ export interface BrowserPanelState {
   /** 正在观测该画面流的手机设备数（>0 时面板展示「手机观测中」知悉徽标）。 */
   remoteObservers?: number;
   error?: string;
+  /** 按会话投影的浏览器活动列表（不含空桶；用于顶栏浏览器活动中心）。 */
+  sessions?: BrowserSessionActivity[];
 }
 
 /** Computer use 工具分级：read = 截图/桌面控件树（只读，按 PermissionMode 放行）；

@@ -210,16 +210,22 @@ writeFileSync(new URL('../resources/icon.ico', import.meta.url), encodeIco(ICO_S
 console.log('written resources/icon.ico (' + ICO_SIZES.join('/') + ')');
 
 // ---- ICNS assembly (Apple Icon Image format, PNG-encoded chunks for macOS Retina) ----
-// Standard OSType chunk tags for PNG-based ICNS icons (macOS 10.7+ / Retina):
-//   icp4 = 16x16, icp5 = 32x32, icp6 = 64x64,
-//   ic07 = 128x128, ic08 = 256x256, ic09 = 512x512, ic10 = 1024x1024 (512@2x)
+// Standard OSType chunk tags for PNG-based ICNS icons (Apple Icon Image format):
+//   icp4 = 16x16, icp5 = 32x32, icp6 = 48x48,
+//   ic11 = 32x32 (16@2x), ic12 = 64x64 (32@2x),
+//   ic07 = 128x128, ic08 = 256x256, ic13 = 256x256 (128@2x),
+//   ic09 = 512x512, ic14 = 512x512 (256@2x), ic10 = 1024x1024 (512@2x)
 const ICNS_ENTRIES = [
   ['icp4', 16],
   ['icp5', 32],
-  ['icp6', 64],
+  ['icp6', 48],
+  ['ic11', 32],
+  ['ic12', 64],
   ['ic07', 128],
   ['ic08', 256],
+  ['ic13', 256],
   ['ic09', 512],
+  ['ic14', 512],
   ['ic10', 1024],
 ];
 

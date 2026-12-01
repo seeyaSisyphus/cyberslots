@@ -221,6 +221,9 @@ export function AntigravityAccountSubmenu({
   const switchSessionAccount = useChatStore((s) => s.switchAntigravityAccount);
   const [pendingSlotRefresh, setPendingSlotRefresh] = useState<AntigravityAccountSlotId | undefined>(undefined);
   const currentModelId = useChatStore((s) => s.ui[sessionId]?.models.current) || meta?.modelId;
+  const currentModelDisplayName = useChatStore((s) =>
+    currentModelId ? s.antigravityModels.find((m) => m.slug === currentModelId)?.displayName : undefined,
+  );
   const busy = useChatStore((s) => {
     const m = s.sessions.find((item) => item.id === sessionId);
     return (
@@ -253,8 +256,13 @@ export function AntigravityAccountSubmenu({
 
   const supported = Boolean(meta && antigravityAccountPoolSupported(meta.engine));
   const options = useMemo(
-    () => (supported && meta ? antigravitySessionInspectOptions(pool, meta.antigravityAccountSlot, currentModelId) : []),
-    [supported, pool, meta, currentModelId],
+    () =>
+      supported && meta
+        ? antigravitySessionInspectOptions(pool, meta.antigravityAccountSlot, currentModelId, {
+            modelDisplayName: currentModelDisplayName,
+          })
+        : [],
+    [supported, pool, meta, currentModelId, currentModelDisplayName],
   );
 
   // 打开子菜单后仅首次定位：只改列表容器 scrollTop 把当前账号移入视窗中央（不用 scrollIntoView）。

@@ -30,6 +30,7 @@ import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { L } from '../i18n';
 import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, attachWindowChromeState, chromeFor, resolveMode, usesWcoOverlay } from '../windowTheme';
+import { applyZoom, attachZoomShortcuts, clampZoom } from '../windowState';
 import { normalizeAddressBarInput, normalizeNavUrl } from './urlClassify';
 import {
   FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlockedFileNavigation,
@@ -89,9 +90,11 @@ import {
   mountTabImpl,
   setTabFrozenImpl,
   tabCloseImpl,
+  thawTabForNavigationImpl,
   warmUpCaptureImpl,
   type WebTabLifecycleHost,
 } from './webTabLifecycle';
+import { buildRestoredGroup, WebTabRestoreStore } from './webTabRestoreStore';
 
 export class WebBrowserService {
   private win: BrowserWindow | null = null;
@@ -150,10 +153,26 @@ export class WebBrowserService {
     return () => this.bridge.notifyTargetsChanged();
   }
 
-  constructor(private settings: SettingsStore) {}
+  private readonly tabRestore: WebTabRestoreStore;
+  private restoringGroups = false;
+  private rendererNeedsSync = false;
+  private settingsUnsub?: () => void;
+
+  constructor(private settings: SettingsStore, tabRestoreDir?: string | null) {
+    this.tabRestore = new WebTabRestoreStore(tabRestoreDir);
+    this.settingsUnsub = this.settings.onChanged?.((next, before) => {
+      const prevOn = before.browser?.restoreTabs !== false;
+      const nextOn = next.browser?.restoreTabs !== false;
+      if (prevOn && !nextOn) this.tabRestore.clearAll();
+      else if (!prevOn && nextOn) this.tabRestore.flush(this.groups.values(), true);
+    });
+  }
 
   attach(win: BrowserWindow): void {
     this.win = win;
+    win.webContents?.on?.('dom-ready', () => {
+      this.rendererNeedsSync = true;
+    });
     const syncMainWinVisibility = (): void => {
       for (const g of this.groups.values()) {
         if (g.popped) continue;
@@ -376,6 +395,9 @@ export class WebBrowserService {
       this.syncPopupTitle(g);
     }
     this.agentTargetsNotify?.(); // agent CDP 桥：活动 tab 集/标题/URL 可能已变（桥侧 diff，廉价幂等）
+    if (!this.restoringGroups) {
+      this.tabRestore.noteGroup(g, this.cfg().restoreTabs !== false);
+    }
   }
 
   /**
@@ -855,6 +877,7 @@ export class WebBrowserService {
     if (existing) {
       // 程序化打开（聊天链接 / 终端 URL / 通知）：严格归一化，不享受地址栏的裸路径放宽。
       if (url) this.navigateExisting(existing, url);
+      else if (this.activeTab(existing).frozen) this.activateTab(sessionId, this.activeTab(existing).id);
       this.revealPoppedWindow(existing);
       this.pushState(existing);
       return;
@@ -877,7 +900,8 @@ export class WebBrowserService {
       return;
     }
     const tab = this.activeTab(g);
-    if (tab.dead || tab.frozen) return;
+    if (tab.dead) return;
+    if (tab.frozen) thawTabForNavigationImpl(this.tabLifecycleHost(), g, tab);
     this.loadTabUrl(g, tab, url, true);
     if (g.popped && (!g.popup || g.popup.isDestroyed() || g.popup.isMinimized() || !g.popup.isVisible() || !g.popup.isFocused())) {
       this.revealPoppedWindow(g);
@@ -887,7 +911,8 @@ export class WebBrowserService {
   /** 程序化 URL 导航（非地址栏）：严格只认显式协议。 */
   private navigateExisting(g: WebGroup, url: string): void {
     const tab = this.activeTab(g);
-    if (tab.dead || tab.frozen) return;
+    if (tab.dead) return;
+    if (tab.frozen) thawTabForNavigationImpl(this.tabLifecycleHost(), g, tab);
     this.loadTabUrl(g, tab, url);
   }
 
@@ -906,6 +931,7 @@ export class WebBrowserService {
     if (!g) return;
     const tab = this.activeTab(g);
     if (tab.dead) { this.recreateTab(g, tab); return; }
+    if (tab.frozen) { this.activateTab(sessionId, tab.id); return; }
     const wc = tab.view?.webContents;
     if (!wc) return;
     if (hard) void wc.session.clearCache().finally(() => wc.reloadIgnoringCache());
@@ -913,6 +939,7 @@ export class WebBrowserService {
   }
 
   close(sessionId: string): void {
+    this.tabRestore.removeGroup(sessionId);
     const g = this.groups.get(sessionId);
     if (!g) return;
     this.destroyGroup(g);
@@ -987,11 +1014,17 @@ export class WebBrowserService {
     g.lastKnownDockCssRect = g.dockCssRect;
     const r = cssPxToDip(rect, this.mainZoom());
     g.dockRect = r;
-    tab.view?.setBounds(r);
     g.visible = true;
+    const narrow = r.width < WEB_NARROW_VIEWPORT_PX;
+    if (tab.frozen) {
+      g.narrowViewport = narrow;
+      this.activateTab(sessionId, tab.id);
+      this.evictLru(sessionId);
+      return;
+    }
+    tab.view?.setBounds(r);
     this.maybeEmitAgentViewReady(g);
     log.debug('web.bounds', 'setBounds', { sessionId, ...r });
-    const narrow = r.width < WEB_NARROW_VIEWPORT_PX;
     if (narrow !== g.narrowViewport) { g.narrowViewport = narrow; this.pushState(g); }
     this.applyViewport(g);
   }
@@ -1013,7 +1046,10 @@ export class WebBrowserService {
 
   popToggle(sessionId: string, title?: string): void {
     const g = this.groups.get(sessionId);
-    if (!g || this.activeTab(g).dead) return;
+    if (!g) return;
+    const tab = this.activeTab(g);
+    if (tab.dead) return;
+    if (!g.popped && tab.frozen) this.activateTab(sessionId, tab.id);
     if (g.popped) this.popIn(g);
     else this.popOut(g, title);
   }
@@ -1177,6 +1213,18 @@ export class WebBrowserService {
     }
   }
 
+  syncPopupChromeSettings(): void {
+    const mode = resolveMode(this.settings.get().themeMode);
+    const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
+    for (const group of this.groups.values()) {
+      const popup = group.popup;
+      if (!popup || popup.isDestroyed()) continue;
+      applyWindowTheme(popup, { mode }, POPUP_TABSTRIP_H);
+      popup.webContents.send(IPC.webTheme, mode);
+      popup.webContents.send(IPC.webChromeLocale, lang);
+    }
+  }
+
   private popOut(g: WebGroup, title?: string): void {
     const tab = this.activeTab(g);
     const view = tab.view;
@@ -1217,15 +1265,18 @@ export class WebBrowserService {
       webPreferences: {
         // 与主窗同款 preload / 隔离配置：chrome 页直接用 window.cyberslots.* 既有 API
         preload: join(import.meta.dirname, '../preload/index.cjs'),
-        // 首帧主题：preload 会在页面脚本前挂 <html data-theme>，避免 popup.html
-        // 默认深色占位在浅色/白色主题下闪一帧。
-        additionalArguments: [`--cs-theme=${mode}`],
+        // 首帧主题与缩放：preload 会在页面脚本前挂 <html data-theme> 与 `--cs-zoom`，
+        // 避免 popup.html 默认深色占位与 macOS 红绿灯安全区跳帧。
+        zoomFactor: clampZoom(this.settings.get().zoomFactor),
+        additionalArguments: [`--cs-theme=${mode}`, `--cs-zoom=${clampZoom(this.settings.get().zoomFactor)}`],
         sandbox: false,
         contextIsolation: true,
         nodeIntegration: false,
       },
     });
     try { popup.setIcon(appIconPath()); } catch { /* noop */ }
+    applyZoom(popup, this.settings);
+    attachZoomShortcuts(popup, this.settings);
     applyWindowTheme(popup, { mode }, POPUP_TABSTRIP_H);
     attachWindowChromeState(popup);
     // 标题钉住：popup.html 自带静态 <title>CyberSlots Browser</title>，chrome 页一提交
@@ -1285,6 +1336,14 @@ export class WebBrowserService {
       if (!popup.isMaximized()) popup.maximize();
     };
     popup.webContents.once('did-finish-load', attachAndShow);
+    popup.webContents.on('did-finish-load', () => {
+      applyZoom(popup, this.settings);
+      popupCssZoom.delete(popup);
+      let z = clampZoom(this.settings.get().zoomFactor);
+      try { z = popup.webContents.getZoomFactor() || z; } catch { /* ignore */ }
+      if (process.platform === 'darwin') syncPopupChromeVars(popup, z);
+      this.syncPopupChromeSettings();
+    });
     if (process.platform === 'darwin') {
       const syncPopupFullscreen = (fullscreen: boolean): void => {
         if (popup.isDestroyed()) return;
@@ -1293,10 +1352,6 @@ export class WebBrowserService {
           .catch(() => undefined);
       };
       popup.webContents.on('did-finish-load', () => {
-        popupCssZoom.delete(popup);
-        let z = 1;
-        try { z = popup.webContents.getZoomFactor() || 1; } catch { /* ignore */ }
-        syncPopupChromeVars(popup, z);
         syncPopupFullscreen(popup.isFullScreen());
       });
       popup.on('enter-full-screen', () => syncPopupFullscreen(true));
@@ -1586,9 +1641,42 @@ export class WebBrowserService {
     for (const [id, g] of [...this.groups]) {
       const meta = map.get(id);
       if (!meta || meta.archived || meta.root !== g.root) {
+        this.tabRestore.removeGroup(id);
         this.destroyGroup(g);
         this.pushOff(id);
       }
+    }
+    const existing = new Set(this.groups.keys());
+    this.hydrateRestoredGroups(alive, existing);
+    if (this.rendererNeedsSync) {
+      this.rendererNeedsSync = false;
+      for (const [id, g] of this.groups) {
+        if (existing.has(id)) this.pushState(g);
+      }
+    }
+  }
+
+  private hydrateRestoredGroups(alive: WebSessionInfo[], existing: ReadonlySet<string>): void {
+    const list = this.tabRestore.pendingForSync(alive, this.cfg().restoreTabs !== false, this.tabLimit(), existing);
+    if (list.length === 0) return;
+    const rules = this.cfg().ownershipRules;
+    const defaultViewport = this.cfg().viewportDefault;
+    this.restoringGroups = true;
+    try {
+      for (const saved of list) {
+        const g = buildRestoredGroup({
+          saved,
+          partition: this.partitionFor(saved.sessionId, saved.root),
+          epoch: ++this.groupSeq,
+          defaultViewport,
+          ownershipRules: rules,
+        });
+        if (!g) continue;
+        this.groups.set(g.sessionId, g);
+        this.pushState(g);
+      }
+    } finally {
+      this.restoringGroups = false;
     }
   }
 
@@ -1820,6 +1908,9 @@ export class WebBrowserService {
   recapture(sessionId: string, req: WebRecaptureRequest): Promise<WebRecaptureResult> { return this.annotator.recapture(sessionId, req); }
 
   dispose(): void {
+    this.tabRestore.flush(this.groups.values(), this.cfg().restoreTabs !== false);
+    this.settingsUnsub?.();
+    this.settingsUnsub = undefined;
     this.passwords.dispose();
     this.bridge.clearAll();
     this.downloadHost.clearAll();

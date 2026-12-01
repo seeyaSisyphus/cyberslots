@@ -43,6 +43,13 @@ export interface ThinkingRevealWindowProps {
   className?: string;
   /** 正文附加类名（字号：`text-[13px]` / `text-[12.5px]`）。 */
   textClassName?: string;
+  /** 详细过程档的正文限高行数（桌面 20 / 手机 10）。
+   *
+   *  传了本 prop 时，流式与终态都改用 `calc(N × 1lh)` 限高（`1lh` 由浏览器按
+   *  **正文元素自身**的行盒解析 —— 正文自带 `leading-6`，故 N 行 != N × 12.5/13px），
+   *  超出在块内滚动、流式照旧自动贴底（契约 64 的 `1lh` 口径）。
+   *  不传时保持既有 `max-h-[120px]`（流式）/ `max-h-72`（终态），一个像素都不变。 */
+  maxLines?: number;
 }
 
 export function ThinkingRevealWindow({
@@ -51,6 +58,7 @@ export function ThinkingRevealWindow({
   tone = 'ink-soft',
   className = '',
   textClassName = '',
+  maxLines,
 }: ThinkingRevealWindowProps): JSX.Element {
   const ref = useRef<HTMLDivElement>(null);
   const [hasScrolledTop, setHasScrolledTop] = useState(false);
@@ -84,9 +92,16 @@ export function ThinkingRevealWindow({
         className={`no-scrollbar h-auto whitespace-pre-wrap leading-6 ${
           tone === 'ink-faint' ? 'text-ink-faint' : 'text-ink-soft'
         } [overflow-wrap:anywhere] ${
-          streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
+          maxLines != null
+            ? 'overflow-y-auto'
+            : streaming
+              ? 'max-h-[120px] overflow-y-auto'
+              : 'max-h-72 overflow-y-auto'
         } ${textClassName}`.trim()}
         style={{
+          // 详细档按行数限高：`1lh` 落在**正文元素自身**（自带 `leading-6`），
+          // 与契约 64 的 `calc(N × 1lh + 常量)` 口径同源，不写死 px。
+          ...(maxLines != null ? { maxHeight: `calc(${maxLines} * 1lh)` } : {}),
           WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
           maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
         }}

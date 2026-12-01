@@ -106,6 +106,8 @@ export class TurnLifecycleKernel {
   private readonly onLifecycleAnomaly: ((detail: string, frame?: CanonicalFrame) => void) | undefined;
   private readonly onEpochAdvanced: (() => void) | undefined;
   private lifecycleState: TurnLifecycleState;
+  /** 仅追踪经由 `canonical` 真实对外发射过的 `session.status`（决不从 `initialState` 或 `turn.ended` 推定）。 */
+  private emittedStatus: TurnLifecycleState | undefined = undefined;
   private nextTurnId = 0;
   private activeSettlement: PendingTurnSettlement | undefined;
   private readonly settlementsByTurn = new Map<number, PendingTurnSettlement>();
@@ -123,6 +125,12 @@ export class TurnLifecycleKernel {
     this.canonical = new CanonicalLifecycleKernel({
       emit: (event) => {
         this.shadow?.recordKernel(event);
+        if (event.type === 'session.status') {
+          this.emittedStatus = event.status;
+        } else if (event.type === 'turn.started' && this.emittedStatus === 'idle') {
+          // 新回合开跑时复位 idle 发射闩，确保未另发 `running` 帧的回合收尾仍可补发唯一 idle。
+          this.emittedStatus = undefined;
+        }
         options.emit(event);
       },
       ...(options.engine !== undefined ? { engine: options.engine } : {}),
@@ -170,11 +178,22 @@ export class TurnLifecycleKernel {
   shouldEmitIdleOnFinally(disposed: boolean, extraTurnActive = false): boolean {
     return (
       !disposed &&
+      !this.canonical.isDisposed() &&
       !extraTurnActive &&
       !this.canonical.hasOpenTurn() &&
       this.lifecycleState !== 'error' &&
-      this.lifecycleState !== 'closed'
+      this.lifecycleState !== 'closed' &&
+      this.emittedStatus !== 'idle' &&
+      this.emittedStatus !== 'error' &&
+      this.emittedStatus !== 'closed'
     );
+  }
+
+  /** 若会话已完全静默且尚未发射 `idle` / 终态，则发射唯一 `session.status('idle')`。 */
+  emitIdleIfQuiescent(disposed: boolean, extraTurnActive = false): boolean {
+    if (!this.shouldEmitIdleOnFinally(disposed, extraTurnActive)) return false;
+    this.setStatus('idle');
+    return true;
   }
 
   isDisposed(): boolean {
@@ -233,6 +252,11 @@ export class TurnLifecycleKernel {
     return [...this.slots.values()];
   }
 
+  /**
+   * 推进适配器代次并拒绝未决 settlement 合同。
+   * 注意：契约要求本方法严禁代发 `turn.ended`，且刻意保留 `canonical.openTurnIds`
+   * （见 `ir.test.ts` 与 `p3.epochStaleIsolation`）；在途回合须由宿主对账/收尾显式发出 `turn.ended` 闭合。
+   */
   advanceEpoch(): number {
     const prevKey = this.key();
     for (const [turnId, pending] of this.settlementsByTurn.entries()) {
@@ -376,7 +400,8 @@ export class TurnLifecycleKernel {
       if (
         (frame.kind === 'text.delta' ||
           frame.kind === 'thinking.delta' ||
-          frame.kind === 'thinking.promote') &&
+          frame.kind === 'thinking.promote' ||
+          frame.kind === 'text.continued') &&
         this.isSlotLocked(frameTurnId)
       ) {
         this.onLifecycleAnomaly?.(`late-frame-on-settled-slot:${frame.kind}:${frameTurnId}`, frame);

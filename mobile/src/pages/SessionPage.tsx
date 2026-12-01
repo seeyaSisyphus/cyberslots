@@ -54,6 +54,8 @@ import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { isSessionArchiveBlocked } from '@shared/sessionActivity';
 import { isSwarmSnapshot } from '@shared/swarmRail';
 import { hasActiveBackgroundWork } from '@shared/toolPresentation';
+import { buildTurnConclusions } from '@shared/turnFold';
+import { foldDefaults, resolveFoldProfile } from '@shared/transcriptFold';
 import { normalizeEngineId, planModeSupported, engineLabel, type EngineId } from '@shared/types';
 import { canSessionTriggerXAgent } from '@shared/xagentDispatch';
 import { canMobileSessionTriggerXAgent } from './session/xagentMobileCapability';
@@ -135,6 +137,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const runtimeBySession = useRemoteStore((s) => s.runtimeBySession);
   const dispatching = useRemoteStore((s) => s.dispatching);
   const messagesInvalidated = useRemoteStore((s) => s.messagesInvalidated[sessionId] ?? 0);
+  // 详细过程（CLI 风格）· 手机端独立开关（按引擎；undefined = 桌面版本旧、不支持）。
+  const mobileVerboseTranscript = useRemoteStore((s) => s.settings?.mobileVerboseTranscript);
   const showToast = useRemoteStore((s) => s.showToast);
   const settings = useRemoteStore((s) => s.settings);
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
@@ -1313,6 +1317,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   gapAnchorKeyRef.current = gapAnchorKey;
 
   const turnTexts = useTurnTexts(messages);
+  const turnConclusions = useMemo(() => buildTurnConclusions(messages), [messages]);
   const turnMetrics = useMemo(() => summarizeTurnMetrics(messages), [messages]);
   const turnCosts = useTurnCosts(sessionId, messages);
 
@@ -1352,6 +1357,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       sessionEngine: session?.engine,
       sessionModelId: session?.modelId,
       turnTexts,
+      turnConclusions,
       turnMetrics,
       turnCosts,
       onToast: showToast,
@@ -1372,11 +1378,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       bgActive,
       userPreviews,
       renderToolCall: renderToolStandalone,
+      // 折叠默认值：本会话当前引擎 × 手机端独立开关（桌面 verboseTranscript 不参与）。
+      fold: foldDefaults(resolveFoldProfile(mobileVerboseTranscript, session?.engine), 'mobile'),
     }),
     [
       session?.engine,
       session?.modelId,
       turnTexts,
+      turnConclusions,
       turnMetrics,
       turnCosts,
       showToast,
@@ -1397,6 +1406,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       awaiting,
       bgActive,
       userPreviews,
+      mobileVerboseTranscript,
     ],
   );
 

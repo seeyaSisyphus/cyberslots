@@ -10,6 +10,7 @@ const FRAME_MODES = new Set(['patch', 'snapshot']);
 const ERROR_SOURCES = new Set(['client', 'engine', 'provider']);
 const BG_CHANGES = new Set(['started', 'terminated', 'timeout', 'reset']);
 const STEER_CANCEL_REASONS = new Set(['user', 'engine']);
+const CONTINUED_REASONS = new Set(['todo_reminder']);
 
 function isFiniteNum(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v);
@@ -69,6 +70,11 @@ export function validateCanonicalFrame(frame: unknown): CanonicalValidationResul
     case 'thinking.promote':
       if (!isFiniteNum(f.turnId)) errors.push(`${f.kind} 缺少有限数值 turnId`);
       if (typeof f.text !== 'string') errors.push(`${f.kind}.text 必须是字符串`);
+      break;
+    case 'text.continued':
+      if (!isFiniteNum(f.turnId)) errors.push('text.continued 缺少有限数值 turnId');
+      if (!isNonEmptyStr(f.messageId)) errors.push('text.continued 缺少 messageId');
+      if (!CONTINUED_REASONS.has(f.reason)) errors.push(`text.continued.reason 非法: ${String(f.reason)}`);
       break;
     case 'tool.upsert':
       if (!isFiniteNum(f.turnId)) errors.push('tool.upsert 缺少有限数值 turnId');

@@ -47,7 +47,7 @@ export const ANTIGRAVITY_MANIFEST = {
   worktreeForkNativeCwdSafe: false,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,
-  slashPolicy: { commandSeparator: '/' },
+  slashPolicy: { commandSeparator: '/', nativeSlashTrailingSeed: 'non-control' },
   cliPlanReading: (snap) => ({ version: snap.antigravity.version, installed: snap.antigravity.installed }),
   availableInSnapshot: (snap) => snap.antigravity?.installed ?? false,
   onboarding: {

@@ -8,6 +8,7 @@ import { create, type StoreApi, type UseBoundStore } from 'zustand';
 
 import { useRaceStore } from './raceStore';
 import { registerChatRaceBridge } from './chatRaceBridge';
+import { copyRightDockSessionWidth, reconcileRightDockSessionWidths } from './rightDockLayoutStore';
 import { setI18nLang } from '../i18nLang';
 // 瞬态操作反馈统一出口（契约 306）：失败/回执这类**一次性 UI 反馈**绝不落消息流，
 // 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
@@ -28,6 +29,7 @@ import { isSwarmSnapshot } from '@shared/swarmRail';
 import { liveProjectKeys, pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
+import { resolveFoldProfile, type FoldProfile } from '@shared/transcriptFold';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap, readDismissMap } from './dismissMap';
 import { appendPendingMessage } from './pendingMessages';
 import { buildRaceResultReport } from '@shared/raceResultReport';
@@ -171,6 +173,19 @@ export type {
   WorkspacePanelView,
 };
 
+const EXTERNAL_PROJECT_TARGET_KEY = 'cs.externalProjectTarget';
+
+export function readExternalProjectTarget(): { cwd: string; name: string } | null {
+  try {
+    const parsed = JSON.parse(sessionStorage.getItem(EXTERNAL_PROJECT_TARGET_KEY) ?? 'null') as unknown;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const value = parsed as { cwd?: unknown; name?: unknown };
+    return typeof value.cwd === 'string' && typeof value.name === 'string' ? { cwd: value.cwd, name: value.name } : null;
+  } catch {
+    return null;
+  }
+}
+
 export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState>((set, get) => ({
   sessions: [],
   ui: {},
@@ -254,9 +269,10 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
   pendingChangePreview: {},
   pendingComposerFiles: {},
   searchHighlight: null,
+  foldProfileOverride: {},
   /** 侧栏搜索面板开关（Ctrl+F 快捷键驱动）。 */
   sidebarSearchOpen: false,
-  externalProjectTarget: null,
+  externalProjectTarget: readExternalProjectTarget(),
   codexCatalog: [],
   codexDefaultEffort: undefined,
   codexDefaultModel: undefined,
@@ -452,6 +468,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         // 桌面已有更新标题），整表替换会把新标题打回旧值。
         const next = mergeSessionListTitles(get().sessions, list);
         set((s) => ({ sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) }));
+        reconcileRightDockSessionWidths(next.map((m) => m.id));
         meta = next.find((m) => m.id === sessionId);
       } catch (err) {
         rlog.error('chat', 'notification activate: sessionList failed', { sessionId }, err);
@@ -514,6 +531,26 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     if (prev !== next || prevMetaEffort !== next) persistSessionEffort(sessionId, next);
   },
 
+  /** Ctrl/Cmd+O：本会话「标准 / 详细过程」临时切换（**纯内存**，不落盘）。
+   *  写入规则：切换结果与设置里的档位一致时删除覆盖键（回到跟随设置），
+   *  避免残留一个与设置同值的「假覆盖」。 */
+  toggleFoldProfile(sessionId) {
+    const s = get();
+    const engine = s.sessions.find((m) => m.id === sessionId)?.engine;
+    const current = resolveFoldProfile(s.settings?.verboseTranscript, engine, s.foldProfileOverride[sessionId]);
+    const next: FoldProfile = current === 'verbose' ? 'standard' : 'verbose';
+    const fromSettings = resolveFoldProfile(s.settings?.verboseTranscript, engine);
+    const overrides = { ...s.foldProfileOverride };
+    if (next === fromSettings) delete overrides[sessionId];
+    else overrides[sessionId] = next;
+    set({ foldProfileOverride: overrides });
+    showToast({
+      message: translate(next === 'verbose' ? 'verboseTranscriptToastOn' : 'verboseTranscriptToastOff'),
+      kind: 'info',
+    });
+    return next;
+  },
+
   raiseSettingEffectNotice(engine, item) {
     set((s) => ({ settingEffectNotice: { id: (s.settingEffectNotice?.id ?? 0) + 1, engine, item } }));
   },
@@ -567,6 +604,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
         ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
         efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
       }));
+      copyRightDockSessionWidth(id, meta.id);
       get().selectSession(meta.id);
       // 主进程已在 fork 产物上挂好「定时任务去向」rail（源会话无绑定任务则不挂）；
       // 这里补拉一次任务列表，保证候选计数/清单首帧就是最新。
@@ -582,6 +620,7 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
       ui: { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
       efforts: meta.effort ? { ...s.efforts, [meta.id]: meta.effort } : s.efforts,
     }));
+    if (meta.parentId) copyRightDockSessionWidth(meta.parentId, meta.id);
     if (opts?.switchTo !== false) {
       get().selectSession(meta.id);
       get().requestSidebarReveal(meta.id);
@@ -732,6 +771,12 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     set((s) => ({ sidebarReveal: { sessionId, nonce: (s.sidebarReveal?.nonce ?? 0) + 1 } }));
   },
   setExternalProjectTarget(target) {
+    try {
+      if (target) sessionStorage.setItem(EXTERNAL_PROJECT_TARGET_KEY, JSON.stringify(target));
+      else sessionStorage.removeItem(EXTERNAL_PROJECT_TARGET_KEY);
+    } catch {
+      // sessionStorage 不可用时仅保留内存态，不能影响目录打开。
+    }
     set({ externalProjectTarget: target });
   },
   setSearchPanelOpen(open, cause) {
@@ -789,10 +834,10 @@ export const useChatStore: UseBoundStore<StoreApi<ChatState>> = create<ChatState
     // 「右键打开目录/托盘新建会话后什么都没发生」，用户得手动退出设置页
     // （2026-09-15 用户实测反馈）。
     get().closeNavigationOverlays();
+    if (options?.project !== undefined) get().setExternalProjectTarget(options.project);
     set({
       activeSessionId: null,
       dashboardOpen: false,
-      ...(options?.project !== undefined ? { externalProjectTarget: options.project } : null),
     });
   },
   openExternalFolder(folderPath) {
@@ -1695,6 +1740,7 @@ useChatStore.subscribe((s, prev) => {
 registerChatRaceBridge({
   setSessions(sessions) {
     useChatStore.setState({ sessions });
+    reconcileRightDockSessionWidths(sessions.map((m) => m.id));
   },
   announceSystem,
   getWorkspaceAutoTrust() {

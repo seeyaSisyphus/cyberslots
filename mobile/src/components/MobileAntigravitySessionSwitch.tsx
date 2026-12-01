@@ -229,11 +229,17 @@ export function MobileAntigravitySessionSwitch({
   const visibleAccounts = useMemo(() => antigravityVisibleAccounts(pool), [pool]);
   const multiAccount = antigravityMultiAccountSupported(pool);
   const activeModelId = currentModelId ?? session.modelId;
+  const activeModelDisplayName = useRemoteStore((s) =>
+    activeModelId ? s.runtimeBySession?.[sessionId]?.models?.labels?.[activeModelId] : undefined,
+  );
   const activeChannel = activeModelId ? antigravityChannelForModel(activeModelId) : 'unknown';
   const currentSlot = antigravityResolvedSessionSlot(pool, session.antigravityAccountSlot);
   const switchOptions = useMemo(
-    () => antigravitySessionInspectOptions(pool, session.antigravityAccountSlot, activeModelId),
-    [pool, session.antigravityAccountSlot, activeModelId],
+    () =>
+      antigravitySessionInspectOptions(pool, session.antigravityAccountSlot, activeModelId, {
+        modelDisplayName: activeModelDisplayName,
+      }),
+    [pool, session.antigravityAccountSlot, activeModelId, activeModelDisplayName],
   );
   const badge = useMemo(
     () => antigravityAccountChannelBadge(pool, currentSlot, activeModelId),

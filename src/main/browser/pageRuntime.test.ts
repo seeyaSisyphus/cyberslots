@@ -119,6 +119,27 @@ describe("pageRuntime CDP freshness", () => {
     expect(ref.pageTitle).toBe("keep-title");
   });
 
+  it("非活动纳管页（appPages / popup）刷新只缓存标题并触发 pushState，不篡改当前活动页 ref.pageUrl/pageTitle", async () => {
+    const ref = makeRef();
+    const notePageTitle = vi.fn(() => true);
+    const host: PageRuntimeHost = { ...hostFor(ref), notePageTitle };
+    const activePage = boundPage(host, ref, "active");
+    ref.pageUrl = "https://active.example/";
+    ref.pageTitle = "Active";
+
+    const bgPage = new FakePage("bg", { url: "https://bg.example/", title: "BG Popup" }) as unknown as Page;
+    ref.appPages.add(bgPage);
+    host.ledger.bind(bgPage, { origin: "app", ownsPage: false, owner: "s1" });
+
+    await refreshPageInfo(host, ref, bgPage);
+
+    expect(ref.page).toBe(activePage);
+    expect(ref.pageUrl).toBe("https://active.example/");
+    expect(ref.pageTitle).toBe("Active");
+    expect(notePageTitle).toHaveBeenCalledWith(bgPage, "BG Popup");
+    expect(host.pushState).toHaveBeenCalledTimes(1);
+  });
+
   it("并发创建共享同一 newCDPSession，两个调用方都拿到同一会话", async () => {
     const ref = makeRef();
     const host = hostFor(ref);

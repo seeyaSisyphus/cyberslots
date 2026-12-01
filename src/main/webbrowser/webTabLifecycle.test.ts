@@ -3,7 +3,13 @@ import type { BrowserWindow, WebContentsView } from "electron";
 
 import type { WebGroup, WebTab } from "./webBrowserTypes";
 import { OFF } from "./webBrowserTypes";
-import { activateTabImpl, mountTabImpl, type WebTabLifecycleHost } from "./webTabLifecycle";
+import {
+  activateTabImpl,
+  evictLruImpl,
+  mountTabImpl,
+  thawTabForNavigationImpl,
+  type WebTabLifecycleHost,
+} from "./webTabLifecycle";
 
 function fakeView(wcId: number) {
   const setBounds = vi.fn();
@@ -206,5 +212,61 @@ describe("webTabLifecycle", () => {
 
     mountTabImpl(host, group, user.tab);
     expect(user.setBackgroundThrottling).toHaveBeenCalledWith(true);
+  });
+
+  it("thawTabForNavigationImpl 唤醒冻结页签并挂载视图但不触发旧 URL 加载", () => {
+    const frozenTab = fakeTab("user-1", "user", 1).tab;
+    frozenTab.frozen = true;
+    frozenTab.keepAlive = false;
+    frozenTab.view = null;
+    const rebuilt = fakeView(99).view;
+    const group = makeGroup([frozenTab], "user-1");
+    const { host } = makeHost(group);
+    (host.buildView as ReturnType<typeof vi.fn>).mockReturnValue(rebuilt);
+
+    thawTabForNavigationImpl(host, group, frozenTab);
+
+    expect(frozenTab.frozen).toBe(false);
+    expect(frozenTab.keepAlive).toBe(true);
+    expect(frozenTab.view).toBe(rebuilt);
+    expect(host.buildView).toHaveBeenCalledWith(group, frozenTab, true);
+    expect(host.loadTabUrl).not.toHaveBeenCalled();
+    expect(host.pushState).toHaveBeenCalledWith(group);
+  });
+
+  it("evictLruImpl 不计入也不淘汰全冻结占位组（零视图组不受 viewLruLimit 误杀）", () => {
+    const frozenTab = fakeTab("f-1", "user", 1).tab;
+    frozenTab.frozen = true;
+    frozenTab.keepAlive = false;
+    frozenTab.view = null;
+    const restoredGroup = makeGroup([frozenTab], "f-1");
+    restoredGroup.sessionId = "s-restored";
+
+    const liveOld = fakeTab("u-old", "user", 2).tab;
+    liveOld.keepAlive = false;
+    const liveGroupOld = makeGroup([liveOld], "u-old");
+    liveGroupOld.sessionId = "s-old";
+
+    const liveKeep = fakeTab("u-keep", "user", 3).tab;
+    liveKeep.keepAlive = true;
+    const liveGroupKeep = makeGroup([liveKeep], "u-keep");
+    liveGroupKeep.sessionId = "s-keep";
+
+    const { host } = makeHost(liveGroupKeep);
+    const baseCfg = host.cfg();
+    host.cfg = () => ({ ...baseCfg, viewLruLimit: 1 });
+    host.groups.clear();
+    host.groups.set("s-restored", restoredGroup);
+    host.groups.set("s-old", liveGroupOld);
+    host.groups.set("s-keep", liveGroupKeep);
+
+    evictLruImpl(host, "s-keep");
+
+    // 2 个存活组 > limit 1 → 淘汰可回收的存活组 s-old；全冻结的 s-restored 毫发无损
+    expect(host.groups.has("s-restored")).toBe(true);
+    expect(host.groups.has("s-old")).toBe(false);
+    expect(host.groups.has("s-keep")).toBe(true);
+    expect(host.pushOff).toHaveBeenCalledWith("s-old");
+    expect(host.pushOff).not.toHaveBeenCalledWith("s-restored");
   });
 });

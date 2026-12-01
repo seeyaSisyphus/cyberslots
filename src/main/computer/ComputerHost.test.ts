@@ -200,4 +200,132 @@ describe('ComputerHost sidecar exit lifecycle', () => {
       spy.mockRestore();
     }
   });
+
+  it('上次侧车残留的半行 stdout 碎片在重启后被清空，不污染新实例协议解析', async () => {
+    const PARTIAL_THEN_CRASH_OR_OK = `
+      const rl = require('readline').createInterface({ input: process.stdin });
+      let count = 0;
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        count++;
+        if (process.env.CS_EMIT_PARTIAL_AND_EXIT === '1') {
+          if (count === 1) {
+            process.stdout.write(JSON.stringify({ id: msg.id, result: { width: 100, height: 100 } }) + '\\n');
+            process.stdout.write('{"broken_partial_line":');
+            setTimeout(() => process.exit(1), 10);
+          }
+          return;
+        }
+        process.stdout.write(JSON.stringify({ id: msg.id, result: { width: 1920, height: 1080 } }) + '\\n');
+      });
+    `;
+    let round = 0;
+    const spy = vi
+      .spyOn(
+        ComputerHost.prototype as unknown as {
+          sidecarPlan: () => Promise<{ command: string; args: string[] }>;
+        },
+        'sidecarPlan',
+      )
+      .mockImplementation(async () => {
+        round += 1;
+        process.env.CS_EMIT_PARTIAL_AND_EXIT = round === 1 ? '1' : '0';
+        return { command: process.execPath, args: ['-e', PARTIAL_THEN_CRASH_OR_OK] };
+      });
+    const host = new ComputerHost();
+    try {
+      await host.ensure();
+      const firstChild = (host as unknown as { child: ChildProcess }).child;
+      await waitChildExit(firstChild);
+      expect(host.running).toBe(false);
+
+      await host.ensure();
+      const res = await host.call('get_screen_size', {});
+      expect(res).toEqual({ width: 1920, height: 1080 });
+    } finally {
+      delete process.env.CS_EMIT_PARTIAL_AND_EXIT;
+      host.stop();
+      spy.mockRestore();
+    }
+  });
+
+  it('旧侧车被 stop() 且新侧车启动后，旧实例迟到的半行 stdout 不得污染新实例缓冲', async () => {
+    const ECHO_SCRIPT = `
+      const rl = require('readline').createInterface({ input: process.stdin });
+      rl.on('line', (line) => {
+        const msg = JSON.parse(line);
+        const w = process.env.CS_ROUND === '1' ? 100 : 200;
+        process.stdout.write(JSON.stringify({ id: msg.id, result: { width: w, height: w } }) + '\\n');
+      });
+    `;
+    let round = 0;
+    const planSpy = vi
+      .spyOn(
+        ComputerHost.prototype as unknown as {
+          sidecarPlan: () => Promise<{ command: string; args: string[] }>;
+        },
+        'sidecarPlan',
+      )
+      .mockImplementation(async () => {
+        round += 1;
+        process.env.CS_ROUND = String(round);
+        return { command: process.execPath, args: ['-e', ECHO_SCRIPT] };
+      });
+
+    const host = new ComputerHost();
+    try {
+      await host.ensure();
+      const firstChild = (host as unknown as { child: ChildProcess }).child;
+      host.stop();
+      await host.ensure();
+      // stop 之后旧子进程在 stdio 关闭前吐出残留半行，不能污染新实例的独立缓冲
+      firstChild.stdout!.emit('data', '{"broken-stale-half-line');
+      const res = await host.call('click', { x: 1, y: 2 });
+      expect(res).toEqual({ width: 200, height: 200 });
+    } finally {
+      delete process.env.CS_ROUND;
+      host.stop();
+      planSpy.mockRestore();
+    }
+  });
+
+  it('stop() 会取消仍在 sidecarPlan 等待中的启动，不在停止后复活侧车', async () => {
+    let releasePlan!: (plan: { command: string; args: string[] }) => void;
+    const planSpy = vi
+      .spyOn(ComputerHost.prototype as unknown as { sidecarPlan: () => Promise<{ command: string; args: string[] }> }, 'sidecarPlan')
+      .mockImplementation(() => new Promise((resolve) => { releasePlan = resolve; }));
+    const host = new ComputerHost();
+    try {
+      const starting = host.ensure();
+      host.stop();
+      releasePlan({ command: process.execPath, args: ['-e', MOCK_SIDECAR_SCRIPT] });
+      await expect(starting).rejects.toThrow(/启动已取消/);
+      expect(host.running).toBe(false);
+      expect((host as unknown as { child?: ChildProcess }).child).toBeUndefined();
+      planSpy.mockResolvedValue({ command: process.execPath, args: ['-e', MOCK_SIDECAR_SCRIPT] });
+      const restarted = host.ensure();
+      expect(restarted).not.toBe(starting);
+      await restarted;
+      expect(host.running).toBe(true);
+    } finally {
+      host.stop();
+      planSpy.mockRestore();
+    }
+  });
+
+  it('stdin 异步写失败只拒绝当前请求，不逃逸成未捕获 EPIPE', async () => {
+    const spy = vi
+      .spyOn(ComputerHost.prototype as unknown as { sidecarPlan: () => Promise<{ command: string; args: string[] }> }, 'sidecarPlan')
+      .mockResolvedValue({ command: process.execPath, args: ['-e', MOCK_SIDECAR_SCRIPT] });
+    const host = new ComputerHost();
+    try {
+      await host.ensure();
+      const child = (host as unknown as { child: ChildProcess }).child;
+      child.stdin!.end();
+      await expect(host.call('click', { x: 1, y: 2 }, 1_000)).rejects.toThrow();
+    } finally {
+      host.stop();
+      spy.mockRestore();
+    }
+  });
 });

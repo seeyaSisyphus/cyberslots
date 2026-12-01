@@ -95,7 +95,7 @@ const VIEWPORT_OPTIONS: { id: WebViewportPreset; label: string }[] = [
   { id: 'ipad', label: 'iPad' },
 ];
 
-export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId: string; meta: SessionMeta; width: number }): JSX.Element {
+export default function WebBrowserPanel({ sessionId, meta, width, resizing = false }: { sessionId: string; meta: SessionMeta; width: number; resizing?: boolean }): JSX.Element {
   const t = useT();
   const view = useChatStore((s) => s.webViews[sessionId]);
   const anns = useChatStore((s) => s.webAnnotations[sessionId]) ?? [];
@@ -563,7 +563,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     // 不加 shrink-0：dockFocus/侧栏展开会让 DockReveal 轨道变窄，这里必须实际收缩；
     // 若保持固定宽度被 overflow-clip 裁掉左缘，boxRef.getBoundingClientRect() 仍是
     // 未裁剪宽，主进程会把原生 WCV 摆到对话区上方（网页/panel 看似 z-index 不同）。
-    <aside className="panel-in relative flex min-h-0 min-w-0 flex-col bg-bg-panel transition-[width] duration-200 ease-out" style={{ width }}>
+    <aside className={`panel-in relative flex min-h-0 min-w-0 flex-col bg-bg-panel ${resizing ? '' : 'transition-[width] duration-200 ease-out'}`} style={{ width }}>
       {/* 苹果风一体化顶栏（去层层硬横线，统一胶囊底槽与卡片层级） */}
       <header className="flex shrink-0 flex-col border-b border-line/50 bg-bg-panel/95">
         {/* tab 条（Safari 浮起卡片式标签页；弹出态不显示） */}

@@ -994,9 +994,9 @@ describe('前台坐标空间（tree-first：默认 screen，shot 需显式声明
     const hostCall = vi.fn(async () => 'ok');
     (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
     // 模拟「本会话截过图」：屏幕 1920x1080 缩放为 1568x882
-    (svc as unknown as { lastShotScale: unknown }).lastShotScale = {
+    (svc as unknown as { lastShotScaleBySession: Map<string, unknown> }).lastShotScaleBySession.set('s1', {
       screenW: 1920, screenH: 1080, shotW: 1568, shotH: 882,
-    };
+    });
     return { svc, hostCall };
   }
 
@@ -1014,12 +1014,20 @@ describe('前台坐标空间（tree-first：默认 screen，shot 需显式声明
     expect(hostCall).toHaveBeenCalledWith('click', { x: 960, y: 540 });
   });
 
-  it('space:"shot" 但本会话无截图 → 原样透传（无法换算的安全兜底）', async () => {
+  it('space:"shot" 但本会话无截图 → fail-closed 报错并要求先调用 screenshot（且不跨会话串用其它会话的截图映射）', async () => {
     const { svc, hostCall } = fgHarness();
-    (svc as unknown as { lastShotScale: unknown }).lastShotScale = undefined;
+    // s1 有截图映射，但 s2 从未截图：s2 使用 space:"shot" 必须被拒绝
+    const cross = await svc.execute('s2', 'click', { x: 500, y: 300, space: 'shot' });
+    expect(cross.isError).toBe(true);
+    expect((cross.content[0] as { text: string }).text).toContain('screenshot');
+    expect(hostCall).not.toHaveBeenCalled();
+
+    svc.releaseOwnerForSession('s2');
+    (svc as unknown as { lastShotScaleBySession: Map<string, unknown> }).lastShotScaleBySession.clear();
     const r = await svc.execute('s1', 'scroll', { x: 500, y: 300, delta: -120, space: 'shot' });
-    expect(r.isError).toBeUndefined();
-    expect(hostCall).toHaveBeenCalledWith('scroll', { x: 500, y: 300, delta: -120 });
+    expect(r.isError).toBe(true);
+    expect((r.content[0] as { text: string }).text).toContain('screenshot');
+    expect(hostCall).not.toHaveBeenCalled();
   });
 
   it('space:"shot" 越界（x=shotW 严格小于）→ isError 报有效范围且不调侧车；type 同语义', async () => {
@@ -1456,11 +1464,133 @@ describe('darwin TCC 权限预检与降级', () => {
       expect(winShot.isError).toBe(true);
       expect((winShot.content[0] as { text: string }).text).toContain('屏幕录制权限');
       expect(hostCall).not.toHaveBeenCalled();
+
+      // not-determined / unknown 放行首次截图尝试（不因尚未弹过系统授权误拦）
+      for (const perm of ['not-determined', 'unknown']) {
+        screenMockState.screenPermission = perm;
+        screenMockState.getSources.mockClear();
+        const attempt = await svc.execute('s1', 'screenshot', {});
+        expect((attempt.content[0] as { text: string }).text).not.toContain('屏幕录制权限');
+      }
     } finally {
       Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
       screenMockState.screenPermission = 'granted';
       screenMockState.enabled = false;
       await svc.stop();
     }
+  });
+
+  it('macOS 后台模式不支持的动作（scroll / hotkey / handle坐标 click）在审批前直接拒绝，不弹卡', async () => {
+    const origPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+    screenMockState.axTrusted = true;
+    screenMockState.enabled = true;
+    const { svc, send } = harness({ computerUseMode: 'background' });
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'default' })) as never);
+    const proto = ComputerService.prototype as unknown as { run: (s: unknown, a: unknown, i: unknown) => Promise<unknown> };
+    (svc as unknown as { run: unknown }).run = proto.run.bind(svc);
+    const hostCall = vi.fn(async () => 'ok');
+    (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    try {
+      await svc.ensure();
+      const sRes = await svc.execute('s1', 'scroll', { handle: 5, x: 10, y: 10, delta: -120 });
+      const hRes = await svc.execute('s1', 'hotkey', { handle: 5, keys: 'cmd+a' });
+      const cRes = await svc.execute('s1', 'click', { handle: 5, x: 10, y: 10 });
+      const dRes = await svc.execute('s1', 'double_click', { id: 7 });
+      const rRes = await svc.execute('s1', 'right_click', { id: 7 });
+      for (const res of [sRes, hRes, cRes, dRes, rRes]) {
+        expect(res.isError).toBe(true);
+        expect((res.content[0] as { text: string }).text).toContain('后台模式');
+      }
+      expect(requests(send)).toEqual([]);
+      expect(hostCall).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+      screenMockState.enabled = false;
+      await svc.stop();
+    }
+  });
+
+  it('remoteInput 尊重其它会话 write 独占并在同会话内串行化', async () => {
+    const { svc } = harness({ computerUseMode: 'foreground' });
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+    const hostCall = vi.fn<(method: string) => Promise<string>>(async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      return 'ok';
+    });
+    (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    try {
+      await svc.execute('owner-sess', 'click', { x: 10, y: 10 });
+      hostCall.mockClear();
+
+      await expect(svc.remoteInput('other-sess', { kind: 'click', x: 50, y: 50 })).rejects.toThrow(/owner-se/);
+      expect(hostCall).not.toHaveBeenCalled();
+
+      const order: string[] = [];
+      hostCall.mockImplementation(async (method: string) => {
+        order.push(`start:${method}`);
+        await new Promise((r) => setTimeout(r, 15));
+        order.push(`end:${method}`);
+        return 'ok';
+      });
+      await Promise.all([
+        svc.remoteInput('owner-sess', { kind: 'click', x: 10, y: 20 }),
+        svc.remoteInput('owner-sess', { kind: 'rightClick', x: 30, y: 40 }),
+      ]);
+      expect(order).toEqual(['start:click', 'end:click', 'start:right_click', 'end:right_click']);
+    } finally {
+      await svc.stop();
+    }
+  });
+
+  it('Linux HiDPI (scaleFactor=2) 统一按物理像素换算 space:"shot"，且与 Windows/macOS 语义区分', async () => {
+    const origPlatform = process.platform;
+    const { pointerSpaceSize } = await import('./ComputerService');
+    try {
+      Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+      expect(pointerSpaceSize({ size: { width: 1920, height: 1080 }, scaleFactor: 2 })).toEqual({
+        width: 3840,
+        height: 2160,
+      });
+
+      Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+      expect(pointerSpaceSize({ size: { width: 1920, height: 1080 }, scaleFactor: 2 })).toEqual({
+        width: 1920,
+        height: 1080,
+      });
+
+      Object.defineProperty(process, 'platform', { value: 'darwin', configurable: true });
+      expect(pointerSpaceSize({ size: { width: 1920, height: 1080 }, scaleFactor: 2 })).toEqual({
+        width: 1920,
+        height: 1080,
+      });
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+    }
+  });
+
+  it('stop() 会作废队列中尚未执行的远程输入（不延迟执行到新一轮启动后）', async () => {
+    const { svc } = harness({ computerUseMode: 'foreground' });
+    svc.bindSessionResolver((() => ({ engine: 'kimi', permissionMode: 'yolo' })) as never);
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    const calls: string[] = [];
+    const hostCall = vi.fn(async (method: string) => {
+      calls.push(method);
+      if (method === 'click') await firstGate;
+      return 'ok';
+    });
+    (svc as unknown as { host: { call: unknown } }).host.call = hostCall;
+    const p1 = svc.remoteInput('s-queue', { kind: 'click', x: 1, y: 2 });
+    const p2 = svc.remoteInput('s-queue', { kind: 'rightClick', x: 3, y: 4 });
+    await vi.waitFor(() => expect(calls).toEqual(['click']));
+    const stopP = svc.stop();
+    (svc as unknown as { status: string }).status = 'running';
+    releaseFirst();
+    await Promise.allSettled([p1, stopP]);
+    await expect(p2).rejects.toThrow(/停止或重新启动/u);
+    expect(calls).toEqual(['click']);
   });
 });

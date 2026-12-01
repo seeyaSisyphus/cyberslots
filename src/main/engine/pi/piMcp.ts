@@ -17,13 +17,26 @@
  */
 
 import type { McpServerEntry } from '@shared/types';
+import { BUILTIN_MCP_SERVER_NAMES } from '@shared/extensionRegistry';
 import type { McpServer } from '@agentclientprotocol/sdk';
 
+import { MCP_SCRIPT_TIMEOUT_MS } from '../../infra/mcpServerScript';
 import { log } from '../../log/logger';
 import type { PiMcpServerSpec } from './resolvePi';
 
 /** Pi `mcpServers` 条目里本程序用到的字段。 */
 type PiMcpConfig = Record<string, unknown>;
+
+/** Pi builtin ACP MCP call timeout (seconds); overrides Pi's 60s default so CyberSlots' 120s approval + 30s action budget (`MCP_SCRIPT_TIMEOUT_MS`) finishes cleanly first. */
+export const PI_ACP_MCP_TIMEOUT_SECONDS = Math.ceil(MCP_SCRIPT_TIMEOUT_MS / 1000) + 15;
+/** Pi `cyberslots-agents` MCP call timeout (seconds); matches `AgentsMcpProvider`'s 3_660_000ms budget (up to 3600s `waitTimeoutSec`). */
+export const PI_AGENTS_MCP_TIMEOUT_SECONDS = 3_660 + 15;
+
+function acpTimeoutSeconds(server: McpServer): number {
+  return server.name === BUILTIN_MCP_SERVER_NAMES.agents
+    ? PI_AGENTS_MCP_TIMEOUT_SECONDS
+    : PI_ACP_MCP_TIMEOUT_SECONDS;
+}
 
 function nameValuePairsToRecord(pairs: Array<{ name: string; value: string }> | undefined): Record<string, string> | undefined {
   if (!pairs?.length) return undefined;
@@ -41,7 +54,7 @@ export function piMcpConfigFromAcp(server: McpServer): PiMcpConfig | undefined {
   if ('type' in server && server.type === 'sse') return undefined;
   if ('type' in server && server.type === 'http') {
     const headers = nameValuePairsToRecord(server.headers);
-    return { url: server.url, ...(headers ? { headers } : {}), exposure: 'direct' };
+    return { url: server.url, ...(headers ? { headers } : {}), exposure: 'direct', timeout: acpTimeoutSeconds(server) };
   }
   if ('command' in server && server.command) {
     const env = nameValuePairsToRecord(server.env);
@@ -50,6 +63,7 @@ export function piMcpConfigFromAcp(server: McpServer): PiMcpConfig | undefined {
       ...(server.args?.length ? { args: server.args } : {}),
       ...(env ? { env } : {}),
       exposure: 'direct',
+      timeout: acpTimeoutSeconds(server),
     };
   }
   return undefined;

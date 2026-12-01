@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * 桌面开机自启门面 × 平台后端（Windows 品牌登录项 / Linux XDG / macOS 薄后端）。
+ * 桌面开机自启门面 × 平台后端（Windows 品牌登录项 / Linux XDG / macOS LaunchAgent + 兼容薄后端）。
  *
  * 这组用例钉住拆分后最容易「静默坏掉」的五件事：
  *  1. Windows 启用状态按品牌值名从 `launchItems` 对账，历史 AUMID 项只作迁移前兜底；
@@ -8,7 +8,7 @@
  *  3. 启动迁移继承既有启停状态 —— 任务管理器里已停用的**不复活**；
  *  4. 未打包 / 未知平台一律 `supported:false`，门面**不调后端写系统**；
  *  5. Linux 仍走既有 `linuxAutostart` 真源（只写临时 appData，不碰用户真实目录），
- *     macOS 保留现有 Electron `openAtLogin` 薄行为（本轮不新增 Mac 支持）。
+ *     macOS 生产走 `autostart/darwin.ts`（LaunchAgent，见 `darwinAutostart.test.ts`），下方保留旧版 `openAtLogin` 薄适配器契约。
  *
  * 契约 448 的门面 parity 也在这里：`windowState` 的旧导出必须与门面同一函数引用，
  * 且 `fn.length` 保持 0 / 1 / 0。
@@ -196,7 +196,7 @@ describe('Windows 后端：品牌值名与 launchItems 对账', () => {
   });
 });
 
-describe('macOS 薄后端：保留现有 Electron openAtLogin 行为', () => {
+describe('macOS 兼容薄后端：Electron openAtLogin 契约（生产已切 LaunchAgent）', () => {
   it('读取 openAtLogin', () => {
     const host = loginItemHost([]);
     host.getLoginItemSettings = () => ({ openAtLogin: true, launchItems: [] });
@@ -303,6 +303,29 @@ describe('门面内核：投影与不写入纪律', () => {
       platform: 'win32',
     });
     expect(b.writes).toEqual([true]);
+  });
+
+  it('三态后端读取失败时透出 queryFailed，不把 unknown 当确定关闭', () => {
+    const readEnabled = vi.fn(() => false);
+    const facade = createAutostartFacade(() => ({
+      platform: 'darwin',
+      isPackaged: true,
+      backend: {
+        id: 'darwin-test',
+        readEnabled,
+        readState: () => 'unknown' as const,
+        setEnabled: () => undefined,
+        heal: () => undefined,
+      },
+    }));
+    expect(facade.loginItemStatus()).toEqual({
+      supported: true,
+      enabled: false,
+      isPackaged: true,
+      platform: 'darwin',
+      queryFailed: true,
+    });
+    expect(readEnabled).not.toHaveBeenCalled();
   });
 
   it('未知平台（无后端）：supported:false，开关不写', () => {

@@ -37,7 +37,10 @@ import { SessionLifecycleOpsCoordinator, type LifecycleOpsHost } from './session
 import { SteerEchoTracker } from './steerEchoTracker';
 import { TurnClock } from './turnClock';
 import type { LiveSession } from './sessionTypes';
+import type { FacetedEngineAdapter } from '../EngineAdapter';
 import { MessageStore } from '../messageStore';
+import { TurnInvariantMonitor } from '../turnInvariantMonitor';
+import { evaluateLongSilenceInvariantsForSessions } from './sessionRuntimeFacadeHelpers';
 import { isSameWorkspacePath } from '../../workspace/workspacePaths';
 import type { WorktreeError } from '../../worktree/WorktreeService';
 
@@ -1893,5 +1896,73 @@ describe('契约 448 · session/*.ts 协调器纯 Mock Host 独立单测（零 e
     expect(turnText.get('s-big')).toBe('');
     expect(turnTextChunks.has('s-big')).toBe(false);
     expect(turnTextTail.has('s-big')).toBe(false);
+  });
+
+  it('19. evaluateLongSilenceInvariantsForSessions 跳过真实长回合(open turn)，对无 open turns 的卡死 running 会话触发静默取证', () => {
+    const stubAdapter: FacetedEngineAdapter = {
+      start: async () => ({ engineSessionId: 'eng-1' }),
+      prompt: async () => undefined,
+      cancel: async () => undefined,
+      setModel: async () => undefined,
+      setMode: async () => undefined,
+      setPlanMode: async () => undefined,
+      answerPermission: () => undefined,
+      dispose: async () => undefined,
+    };
+    const silentFindings: Array<{ sessionId: string; code: string }> = [];
+    const monitor = new TurnInvariantMonitor({
+      onSilentInvariant: (sessionId, _engine, violation) => {
+        silentFindings.push({ sessionId, code: violation.code });
+      },
+    });
+    const evalSpy = vi.spyOn(monitor, 'evaluateSilentFinalize');
+    try {
+      const now = 1_000_000;
+      const pastThreshold = now - 10 * 60_000 - 1;
+      const withinThreshold = now - 10 * 60_000 + 1;
+
+      // 1) 真实长回合：status=running 且存在未闭合 turn → 必须跳过
+      monitor.observe('s-real-long', 'kimi', { type: 'turn.started', turnId: 1 });
+      monitor.observe('s-real-long', 'kimi', { type: 'session.status', status: 'running' });
+
+      // 2) 卡死 running：回合已正常结束但漏发 idle，hasOpenTurns===false 且超 10 分钟 → 必须取证
+      monitor.observe('s-stuck-running', 'kimi', { type: 'turn.started', turnId: 1 });
+      monitor.observe('s-stuck-running', 'kimi', { type: 'session.status', status: 'running' });
+      monitor.observe('s-stuck-running', 'kimi', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+
+      // 3) 卡死但未满 10 分钟门槛 → 跳过
+      monitor.observe('s-fresh-stuck', 'kimi', { type: 'turn.started', turnId: 1 });
+      monitor.observe('s-fresh-stuck', 'kimi', { type: 'session.status', status: 'running' });
+      monitor.observe('s-fresh-stuck', 'kimi', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+
+      // 4) idle 但超 10 分钟（且上一回合未漏 idle）→ 正常评估但无违例
+      monitor.observe('s-idle-clean', 'kimi', { type: 'turn.started', turnId: 1 });
+      monitor.observe('s-idle-clean', 'kimi', { type: 'session.status', status: 'running' });
+      monitor.observe('s-idle-clean', 'kimi', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+      monitor.observe('s-idle-clean', 'kimi', { type: 'session.status', status: 'idle' });
+
+      // 5) awaiting 无开回合（跨回合等待）→ 跳过
+      monitor.observe('s-awaiting', 'kimi', { type: 'turn.started', turnId: 1 });
+      monitor.observe('s-awaiting', 'kimi', { type: 'session.status', status: 'awaiting' });
+      monitor.observe('s-awaiting', 'kimi', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+
+      const sessions = new Map<string, LiveSession>([
+        ['s-real-long', makeSession({ meta: { id: 's-real-long', status: 'running' }, adapter: stubAdapter, adapterLastUsedAt: pastThreshold })],
+        ['s-stuck-running', makeSession({ meta: { id: 's-stuck-running', status: 'running' }, adapter: stubAdapter, adapterLastUsedAt: pastThreshold })],
+        ['s-fresh-stuck', makeSession({ meta: { id: 's-fresh-stuck', status: 'running' }, adapter: stubAdapter, adapterLastUsedAt: withinThreshold })],
+        ['s-idle-clean', makeSession({ meta: { id: 's-idle-clean', status: 'idle' }, adapter: stubAdapter, adapterLastUsedAt: pastThreshold })],
+        ['s-awaiting', makeSession({ meta: { id: 's-awaiting', status: 'awaiting' }, adapter: stubAdapter, adapterLastUsedAt: pastThreshold })],
+        ['s-no-adapter', makeSession({ meta: { id: 's-no-adapter', status: 'running' }, adapter: undefined, adapterLastUsedAt: pastThreshold })],
+      ]);
+
+      evaluateLongSilenceInvariantsForSessions(sessions, monitor, now);
+
+      expect(evalSpy.mock.calls.map(([id]) => id)).toEqual(['s-stuck-running', 's-idle-clean']);
+      expect(silentFindings).toEqual([
+        { sessionId: 's-stuck-running', code: 'session.status.running-at-finalize' },
+      ]);
+    } finally {
+      monitor.dispose();
+    }
   });
 });

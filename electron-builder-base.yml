@@ -1,7 +1,7 @@
-# electron-builder 公共配置（Windows / Linux 共用）
+# electron-builder 公共配置（Windows / Linux / macOS 共用）
 # 平台配置通过 extends 继承本文件，公共项只在这里维护一份；平台文件只保留各自专有的
-# win/nsis（Windows）与 executableName/linux（Linux）段。解析逻辑与用法见 electron-builder
-# 的 `extends`（app-builder-lib/out/util/config/config.js: doMergeConfigs）。
+# win/nsis（Windows）、executableName/linux（Linux）与 executableName/mac/dmg（macOS）段。
+# 解析逻辑与用法见 electron-builder 的 `extends`（app-builder-lib/out/util/config/config.js: doMergeConfigs）。
 appId: com.cyberslots.desktop
 productName: CyberSlots
 directories:

@@ -326,6 +326,14 @@ export interface AppSettings {
   /** 每引擎新会话默认（模型/思考深度）。空字段 = 跟随引擎自身配置默认；
    *  只影响新建会话 —— 历史对话继续使用会话里已选过的配置。 */
   engineDefaults?: PartialEngineMap<EngineDefaults>;
+  /** 详细过程（CLI 风格）· 桌面：按引擎；true = 过程默认展开。缺省 = 标准折叠。
+   *  语义见 `@shared/transcriptFold`（折叠默认值唯一真源）；这是显示偏好，
+   *  历史会话也立即生效，故**不进** `engineDefaults`（那张卡只影响新会话）。 */
+  verboseTranscript?: PartialEngineMap<boolean>;
+  /** 详细过程（CLI 风格）· 手机端独立开关：按引擎。缺省 = 标准折叠。
+   *  手机端单独编辑，与桌面互不覆盖；`undefined`（旧宿主）与 `{}` 语义不同：
+   *  前者 = 桌面版本旧、不支持该功能，手机端据此隐藏整卡。 */
+  mobileVerboseTranscript?: PartialEngineMap<boolean>;
   /** 子代理角色表（每引擎自定义 Task/SpawnAgent/task 角色）。 */
   subagentRoles: PartialEngineMap<SubagentRole[]>;
   /** kimi KAP 统一子代理模型（全局作用域；model='inherit' = 未启用）。 */
@@ -409,7 +417,8 @@ export interface AppSettings {
   htmlPreviewExternalResources: boolean;
   /** 手机端整段加载延迟阈值（ms）：RTT <= 该值时进入会话一次性全量加载；默认 200，范围 50-2000。 */
   fullLoadRttMs?: number;
-  /** 右侧辅助面板默认宽度（px）：设置页与面板左缘拖拽把手共用此值。默认 800，范围 200–1140（渲染层再按窗口宽动态钳制）。 */
+  /** 右侧辅助面板全局默认宽度（px）：为未单独拖拽调宽的对话提供初始宽度
+   *  （对话内左缘拖拽仅持久化到该对话，双击把手恢复此默认）。默认 800，范围 200–1140（渲染层再按窗口宽动态钳制）。 */
   panelDefaultWidth: number;
   /** 双端 Composer 动作位置偏好（设备 × 引擎稀疏；缺省 = 各平台默认位置）。
    *  `mobileActiveShortcuts` 为移动端设置级开关，与位置档案同存。 */

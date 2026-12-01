@@ -12,6 +12,7 @@
  */
 
 import { execFileSync, spawn } from 'node:child_process';
+import { readDarwinProcessIdentitySync } from './processIdentity';
 
 /** SIGTERM 与 SIGKILL 之间的宽限期；杀树是异步派单，宽限到期再看是否还活着。 */
 export const KILL_TREE_GRACE_MS = 3_000;
@@ -45,7 +46,9 @@ export interface ProcessTreePorts {
   signal: (pid: number, signal: NodeJS.Signals) => void;
   setTimeout: (handler: () => void, ms: number) => KillTreeTimer;
   graceMs: number;
-  descendantPids?: (pid: number) => number[];
+  descendantPids?: (pid: number) => number[] | null;
+  groupPids?: (pid: number) => number[] | null;
+  readIdentity?: (pid: number) => string | undefined;
 }
 
 export interface KillTreeOptions {
@@ -53,20 +56,16 @@ export interface KillTreeOptions {
   group?: boolean;
 }
 
-/** Collect descendant PIDs on macOS using `ps -axo pid=,ppid=` (excludes root pid). */
+/** Collect descendant PIDs on macOS using `ps -axo pid=,ppid=`; throws when `ps` fails so callers never equate scan error with empty tree. */
 export function collectDarwinDescendantPids(rootPid: number, psOutput?: string): number[] {
   let stdout = psOutput;
   if (stdout === undefined) {
-    try {
-      const psBin = process.platform === 'darwin' ? '/bin/ps' : 'ps';
-      stdout = execFileSync(psBin, ['-axo', 'pid=,ppid='], {
-        encoding: 'utf8',
-        timeout: 1_000,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
-    } catch {
-      return [];
-    }
+    const psBin = process.platform === 'darwin' ? '/bin/ps' : 'ps';
+    stdout = execFileSync(psBin, ['-axo', 'pid=,ppid='], {
+      encoding: 'utf8',
+      timeout: 1_000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
   }
   const byParent = new Map<number, number[]>();
   for (const line of stdout.split(/\r?\n/)) {
@@ -94,6 +93,38 @@ export function collectDarwinDescendantPids(rootPid: number, psOutput?: string):
   return descendants;
 }
 
+export function collectDarwinProcessGroupPids(rootPid: number, psOutput?: string, timeoutMs = 1_000): number[] {
+  let stdout = psOutput;
+  if (stdout === undefined) {
+    stdout = execFileSync(process.platform === 'darwin' ? '/bin/ps' : 'ps', ['-axo', 'pid=,pgid='], {
+      encoding: 'utf8',
+      timeout: Math.max(1, Math.min(1_000, timeoutMs)),
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  }
+  const members: number[] = [];
+  for (const line of stdout.split(/\r?\n/)) {
+    const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    const pgid = Number(match[2]);
+    if (pgid === rootPid && Number.isInteger(pid) && pid > 1) members.push(pid);
+  }
+  return members;
+}
+
+function safeCollectDarwinDescendants(
+  fn: ((pid: number) => number[] | null) | undefined,
+  pid: number,
+): number[] | null {
+  if (!fn) return [];
+  try {
+    return fn(pid);
+  } catch {
+    return null;
+  }
+}
+
 function defaultPorts(): ProcessTreePorts {
   return {
     platform: process.platform,
@@ -104,6 +135,8 @@ function defaultPorts(): ProcessTreePorts {
     setTimeout: (handler, ms) => setTimeout(handler, ms),
     graceMs: KILL_TREE_GRACE_MS,
     descendantPids: process.platform === 'darwin' ? (pid) => collectDarwinDescendantPids(pid) : undefined,
+    groupPids: process.platform === 'darwin' ? (pid) => collectDarwinProcessGroupPids(pid) : undefined,
+    readIdentity: process.platform === 'darwin' ? readDarwinProcessIdentitySync : undefined,
   };
 }
 
@@ -164,6 +197,46 @@ export function killProcessTree(
     return;
   }
 
+  if (options.group && pid && ports.platform === 'darwin') {
+    const readId = ports.readIdentity;
+    const scanned = ports.groupPids ? safeCollectDarwinDescendants(ports.groupPids, pid) : [pid];
+    const members = [...new Set([pid, ...(scanned ?? [])])];
+    const identities = new Map<number, string>();
+    if (readId) {
+      for (const member of members) {
+        const id = readId(member);
+        if (id && !id.startsWith('zombie:')) identities.set(member, id);
+      }
+    }
+    if (directAlive) target.kill('SIGTERM');
+    for (const member of members) {
+      if (member !== pid && identities.has(member)) {
+        try { ports.signal(member, 'SIGTERM'); } catch { /* already exited */ }
+      }
+    }
+    scheduleEscalation(() => {
+      if (target.exitCode === null) target.kill('SIGKILL');
+      if (!readId) return;
+      for (const [member, expected] of identities) {
+        if (readId(member) !== expected) continue;
+        if (member === pid && target.exitCode === null) target.kill('SIGKILL');
+        else if (member !== pid) {
+          try { ports.signal(member, 'SIGKILL'); } catch { /* already exited */ }
+        }
+      }
+      const rootIdentity = identities.get(pid);
+      if (!rootIdentity || readId(pid) !== rootIdentity) return;
+      const rescanned = ports.groupPids ? safeCollectDarwinDescendants(ports.groupPids, pid) ?? [] : [];
+      for (const member of rescanned) {
+        if (identities.has(member)) continue;
+        const current = readId(member);
+        if (!current || current.startsWith('zombie:')) continue;
+        try { ports.signal(member, 'SIGKILL'); } catch { /* already exited */ }
+      }
+    }, ports);
+    return;
+  }
+
   if (options.group && pid) {
     // POSIX：调用方以 detached:true spawn，子进程是进程组 leader。杀整个组才能
     // 覆盖更新器再 spawn 的 npm/curl 孙进程（即使组长退出，组 ID 仍可用来清理残留组员）。
@@ -179,13 +252,50 @@ export function killProcessTree(
     return;
   }
 
-  const descendants = ports.platform === 'darwin' && pid ? (ports.descendantPids?.(pid) ?? []) : [];
+  const scanned =
+    ports.platform === 'darwin' && pid ? safeCollectDarwinDescendants(ports.descendantPids, pid) : [];
+  const descendants = scanned ?? [];
   if (!directAlive && descendants.length === 0) return;
 
+  const readId = ports.readIdentity;
+  const descendantIds = new Map<number, string | undefined>();
+  if (readId) {
+    for (const dPid of descendants) {
+      descendantIds.set(dPid, readId(dPid));
+    }
+  }
+
   if (directAlive) target.kill();
-  sendDescendantsSignal(descendants, 'SIGTERM', ports);
+  const initialDescendants = ports.platform === 'darwin' && readId
+    ? descendants.filter((dPid) => {
+        const id = descendantIds.get(dPid);
+        return id !== undefined && !id.startsWith('zombie:');
+      })
+    : descendants;
+  sendDescendantsSignal(initialDescendants, 'SIGTERM', ports);
   scheduleEscalation(() => {
-    if (target.exitCode === null) target.kill('SIGKILL');
-    sendDescendantsSignal(descendants, 'SIGKILL', ports);
+    const rootStillOurs = target.exitCode === null;
+    if (rootStillOurs) target.kill('SIGKILL');
+
+    const finalTargets: number[] = [];
+    for (const dPid of descendants) {
+      if (readId) {
+        const expected = descendantIds.get(dPid);
+        const current = readId(dPid);
+        if (!expected || current !== expected) continue;
+      }
+      finalTargets.push(dPid);
+    }
+    if (rootStillOurs && pid && ports.platform === 'darwin') {
+      const rescanned = safeCollectDarwinDescendants(ports.descendantPids, pid) ?? [];
+      for (const dPid of rescanned) {
+        if (!descendantIds.has(dPid)) {
+          // 宽限期内新衍生出的后代（父进程确认为同一目标且仍活着）：补杀清理。
+          const current = readId?.(dPid);
+          if (!readId || (current !== undefined && !current.startsWith('zombie:'))) finalTargets.push(dPid);
+        }
+      }
+    }
+    sendDescendantsSignal(finalTargets, 'SIGKILL', ports);
   }, ports);
 }

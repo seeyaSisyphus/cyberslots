@@ -504,6 +504,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           planDoc: raw.planDoc,
           planImplemented: raw.planImplemented,
           planExitRequestId: raw.planExitRequestId,
+          ...(raw.continuedAfterStop ? { continuedAfterStop: raw.continuedAfterStop } : {}),
         });
         break;
       case 'thinking':
@@ -960,6 +961,10 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     mobileTheme: s.remote?.mobileTheme ?? 'dark',
     mobileLanguage: s.remote?.mobileLanguage ?? 'zh',
     codeCollapseThreshold: s.codeCollapseThreshold ?? 20,
+    // 详细过程（CLI 风格）· 手机端独立开关：**恒下发**（缺省 `{}`）——手机端靠
+    // `undefined` 识别「桌面版本旧、不支持」，条件展开会让整卡永久隐藏。
+    // 桌面的 `verboseTranscript` 是桌面显示偏好，不投影。
+    mobileVerboseTranscript: s.mobileVerboseTranscript ?? {},
     htmlPreviewEnabled: s.htmlPreviewEnabled ?? true,
     htmlPreviewExternalResources: s.htmlPreviewExternalResources ?? false,
     errorRetry: { enabled: s.errorRetry.enabled, maxAttempts: s.errorRetry.maxAttempts },

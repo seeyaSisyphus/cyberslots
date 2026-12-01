@@ -25,6 +25,7 @@ import {
 import type { ChatGetFn, ChatSetFn, ChatState } from './chatStoreTypes';
 import { CTX_OVERFLOW_DISMISS_KEY, persistDismissMap } from './dismissMap';
 import { useRaceStore } from './raceStore';
+import { reconcileRightDockSessionWidths } from './rightDockLayoutStore';
 import { clearXAgentAskReturn } from './xagentStore';
 
 export type ChatManageActions = Pick<
@@ -383,10 +384,15 @@ export function createChatManageActions(set: ChatSetFn, get: ChatGetFn): ChatMan
       setTimeout(() => {
         void window.cyberslots
           .sessionList()
-          .then((sessions) => set((s) => {
-            const next = mergeSessionListTitles(s.sessions, sessions);
-            return { sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) };
-          }));
+          .then((sessions) => {
+            let reconciledIds: string[] | null = null;
+            set((s) => {
+              const next = mergeSessionListTitles(s.sessions, sessions);
+              reconciledIds = next.map((m) => m.id);
+              return { sessions: next, efforts: seedEffortsFromMetas(s.efforts, next) };
+            });
+            if (reconciledIds) reconcileRightDockSessionWidths(reconciledIds);
+          });
       }, 1200);
     },
 

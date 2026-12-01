@@ -18,6 +18,7 @@ import { thinkingPreview } from '@shared/thinkingPreview';
 import { RowIconSlot } from '../../RowIconSlot';
 import { ThinkingRevealWindow } from '../../ThinkingRevealWindow';
 import { Collapsible } from './Collapsible';
+import { useFoldDefaults } from '../StreamFoldContext';
 
 export function ThinkingBlock({
   text,
@@ -35,11 +36,13 @@ export function ThinkingBlock({
   expanded?: boolean;
   onExpandedChange?: (open: boolean) => void;
 }): JSX.Element {
+  const fold = useFoldDefaults();
   const controlled = expanded !== undefined;
-  // 默认一律折叠（含流式中）；用户点击展开/收起，展开后不随流式结束自动合拢
-  // （旧行为「结束复位 userOpen → 自动折叠」会打断用户正在阅读的正文）。
+  // 标准档默认折叠（含流式中）；详细过程档默认展开 —— 但**用户点过的节点永远听用户的**
+  // （`userOpen ?? defaults`），展开后也不随流式结束自动合拢（旧行为「结束复位 userOpen →
+  // 自动折叠」会打断用户正在阅读的正文）。
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  const open = controlled ? expanded : userOpen ?? false;
+  const open = controlled ? expanded : userOpen ?? fold.thinkingOpen;
   // 同行单行预览（双端单源）：折叠态才显示；展开后正文取代预览。
   const preview = useMemo(() => (open ? '' : thinkingPreview(text, streaming)), [open, text, streaming]);
 
@@ -82,7 +85,12 @@ export function ThinkingBlock({
       </button>
       <Collapsible open={open && !!text}>
         {/* 外层缩进/实色左边线、正文限高与顶部渐隐遮罩统一由共享件持有（跨端唯一实现）。 */}
-        <ThinkingRevealWindow text={text} streaming={streaming} textClassName="text-[13px]" />
+        <ThinkingRevealWindow
+          text={text}
+          streaming={streaming}
+          textClassName="text-[13px]"
+          maxLines={fold.thinkingMaxLines}
+        />
       </Collapsible>
     </div>
   );

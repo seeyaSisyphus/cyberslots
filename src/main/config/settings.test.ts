@@ -146,6 +146,19 @@ describe('browser.pageNotifications 消毒', () => {
   });
 });
 
+describe('browser.restoreTabs 消毒', () => {
+  it('新装与老配置缺字段 → 默认 true（默认恢复上次页签）', () => {
+    expect(storeWith(undefined).get().browser.restoreTabs).toBe(true);
+    expect(storeWith({ browser: { tabLimit: 5 } }).get().browser.restoreTabs).toBe(true);
+  });
+
+  it('显式 false 保留；非法值回落默认 true', () => {
+    expect(storeWith({ browser: { restoreTabs: false } }).get().browser.restoreTabs).toBe(false);
+    expect(storeWith({ browser: { restoreTabs: 'no' } }).get().browser.restoreTabs).toBe(true);
+    expect(storeWith({ browser: { restoreTabs: 0 } }).get().browser.restoreTabs).toBe(true);
+  });
+});
+
 describe('subagentRoles 消毒与默认', () => {
   it('新装默认空表（零配置零入口）', () => {
     expect(storeWith(undefined).get().subagentRoles).toEqual({});
@@ -740,5 +753,44 @@ describe('engineUpdateRegistry 消毒与持久化', () => {
     expect(new SettingsStore(dir).get().engineUpdateRegistry).toBe('https://registry.npmjs.org');
     expect(store.set({ engineUpdateRegistry: 'https://evil.example --arg' }).engineUpdateRegistry).toBe('');
     expect(new SettingsStore(dir).get().engineUpdateRegistry).toBe('');
+  });
+});
+
+describe('详细过程（CLI 风格）按引擎布尔表的迁移 / 消毒 / 落盘', () => {
+  it('新装缺省：两张表都不落字段（= 标准折叠）', () => {
+    const s = storeWith(undefined).get();
+    expect(s.verboseTranscript).toBeUndefined();
+    expect(s.mobileVerboseTranscript).toBeUndefined();
+  });
+
+  it('migrate 保留合法项、丢非法键/非布尔值（白名单重建后不得丢字段）', () => {
+    const store = storeWith({
+      verboseTranscript: { codex: true, claude: false, 'not-an-engine': true, kimi: 'yes' },
+      mobileVerboseTranscript: { opencode: true, omp: 1 },
+    });
+    expect(store.get().verboseTranscript).toEqual({ codex: true, claude: false });
+    expect(store.get().mobileVerboseTranscript).toEqual({ opencode: true });
+  });
+
+  it('set() 写入后新实例重读一致（跨重启持久化）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    new SettingsStore(dir).set({ verboseTranscript: { codex: true }, mobileVerboseTranscript: { kimi: true } });
+    const reread = new SettingsStore(dir).get();
+    expect(reread.verboseTranscript).toEqual({ codex: true });
+    expect(reread.mobileVerboseTranscript).toEqual({ kimi: true });
+  });
+
+  it('两张表互不覆盖（桌面写入不动手机端独立开关）', () => {
+    const store = storeWith({ verboseTranscript: { codex: true }, mobileVerboseTranscript: { codex: false } });
+    const next = store.set({ verboseTranscript: { claude: true } });
+    expect(next.verboseTranscript).toEqual({ claude: true });
+    expect(next.mobileVerboseTranscript).toEqual({ codex: false });
+  });
+
+  it('全部非法 = 不写盘（空表不得冒充「全部显式关」）', () => {
+    const store = storeWith({ verboseTranscript: { codex: true } });
+    const wire = { verboseTranscript: { 'not-an-engine': true } } as unknown as Parameters<SettingsStore['set']>[0];
+    expect(store.set(wire).verboseTranscript).toEqual({ codex: true });
   });
 });

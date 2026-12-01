@@ -15,6 +15,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { RowIconSlot } from './RowIconSlot';
 import { ShowEarlierButton, useTailWindow } from './TailWindow';
 import { Collapsible, Ic } from './activityLeaves';
+import { useFoldDefaults } from './streamContext';
 
 type RenderItem = RenderItemOf<RemoteMessage>;
 
@@ -146,7 +147,10 @@ function workedChildKey(it: RenderItem): string {
 export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { durationMs?: number; stageCount?: number; items: RenderItem[]; renderItem: (it: RenderItem) => JSX.Element }): JSX.Element {
   const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getJumpTarget, () => null);
   const targetIndex = findWorkedTargetIndex(items, jumpTarget?.messageId);
-  const [open, setOpen] = useState(() => targetIndex >= 0);
+  // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开。定位/搜索命中仍强制展开（契约 725）。
+  const { workedOpen } = useFoldDefaults();
+  const [userOpen, setUserOpen] = useState<boolean | null>(() => (targetIndex >= 0 ? true : null));
+  const open = userOpen ?? workedOpen;
   // 内层窗口避免展开时一次挂载全部历史；状态必须留在 Collapsible 外。
   const { start, showEarlier, revealIndex } = useTailWindow(
     items.length,
@@ -158,7 +162,7 @@ export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { du
     if (!jumpTarget || targetIndex < 0) return;
     if (lastJumpNonceRef.current !== jumpTarget.nonce) {
       lastJumpNonceRef.current = jumpTarget.nonce;
-      setOpen(true);
+      setUserOpen(true);
     }
     if (targetIndex < start) revealIndex(targetIndex);
   }, [jumpTarget, targetIndex, start, revealIndex]);
@@ -167,7 +171,7 @@ export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { du
       <button
         onClick={() => {
           haptics.impact('light');
-          setOpen(!open);
+          setUserOpen(!open);
         }}
         className="flex items-center gap-2 py-0.5 text-left text-[13px]"
         style={{ color: 'var(--ink-faint)' }}
@@ -215,6 +219,7 @@ export function WorkedForRow({ durationMs, stageCount, items, renderItem }: { du
 export function TurnStats({
   msg,
   turnTexts,
+  conclusionText,
   sessionEngine,
   sessionModelId,
   metrics,
@@ -223,6 +228,8 @@ export function TurnStats({
 }: {
   msg: Extract<RemoteMessage, { kind: 'turn_end' }>;
   turnTexts: string[];
+  /** 与桌面 TurnStats 同口径的最终可见结论（由 @shared/turnFold.buildTurnConclusions 产出）；缺省回落末段正文。 */
+  conclusionText?: string;
   sessionEngine?: string;
   sessionModelId?: string;
   /** 本回合过程指标（@shared/usageSummary.summarizeTurnMetrics 产出；缺省 = 不渲染新指标行）。 */
@@ -296,15 +303,15 @@ export function TurnStats({
       if (!ok) onToast(t('copyFailed'));
     });
   };
-  const conclusionText = turnTexts[turnTexts.length - 1] ?? '';
+  const conclusionTextValue = conclusionText !== undefined ? conclusionText : (turnTexts[turnTexts.length - 1] ?? '');
 
   return (
     <div ref={containerRef} className="-my-1 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
       {/* 移动端自适应：若单行放得下则整行展示；若放不下换行，则将 token 统计独立换至第二行 */}
       <div className={`flex ${wrapTokens ? 'flex-col items-start gap-y-1' : 'flex-wrap items-center gap-x-[2px] gap-y-0.5'}`}>
         <div ref={metaRef} className="flex items-center gap-x-[2px] shrink-0">
-          {!!conclusionText && (
-            <button onClick={() => copy(conclusionText, 'conclusion')} className="shrink-0 rounded p-1" style={{ color: isCopied('conclusion') ? 'var(--ok)' : undefined }} aria-label={t('copyConclusion')}>
+          {!!conclusionTextValue && (
+            <button onClick={() => copy(conclusionTextValue, 'conclusion')} className="shrink-0 rounded p-1" style={{ color: isCopied('conclusion') ? 'var(--ok)' : undefined }} aria-label={t('copyConclusion')}>
               <Ic name={isCopied('conclusion') ? 'check' : 'clipCheck'} size={11} />
             </button>
           )}

@@ -188,6 +188,10 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
             />
           </SettingRow>
 
+          <SettingRow label={t('webSetRestoreTabs')} hint={t('webSetRestoreTabsHint')}>
+            <Toggle checked={browser.restoreTabs ?? true} onChange={(v) => patch({ restoreTabs: v })} />
+          </SettingRow>
+
           <SettingRow
             label={t('webSecPermissions')}
             hint={t('webSecPermissionsHint')}

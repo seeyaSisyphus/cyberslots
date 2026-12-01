@@ -26,6 +26,8 @@ import { BrandSpinner } from './BrandSpinner';
 import { RowIconSlot } from './RowIconSlot';
 import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 import { hasBody, useMessageBody } from './useToolBody';
+import { useDeferredBodyAutoFetch } from './deferredBodyAutoFetch';
+import { useFoldDefaults } from './streamContext';
 
 export type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
 
@@ -219,10 +221,12 @@ export function ThinkingBlock({
   onExpandedChange?: (open: boolean) => void;
 }): JSX.Element {
   const { text, streaming, createdAt, durationMs } = msg;
+  const fold = useFoldDefaults();
   const controlled = expanded !== undefined;
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
-  // 默认一律折叠（含流式中）；用户点击展开/收起，展开后不随流式结束复位。
-  const open = controlled ? expanded : userOpen ?? false;
+  // 标准档默认折叠（含流式中）；详细过程档默认展开。用户点击即听用户的，
+  // 展开后不随流式结束复位。
+  const open = controlled ? expanded : userOpen ?? fold.thinkingOpen;
   // 同行单行预览（双端单源）：折叠态才显示；展开后正文取代预览。
   const preview = useMemo(() => (open ? '' : thinkingPreview(text ?? '', streaming === true)), [open, text, streaming]);
 
@@ -272,7 +276,12 @@ export function ThinkingBlock({
       </button>
       <Collapsible open={open && !!text}>
         {/* 外层缩进/实色左边线、正文限高与顶部渐隐遮罩统一由共享件持有（跨端唯一实现）。 */}
-        <ThinkingRevealWindow text={text} streaming={streaming} textClassName="text-[13px]" />
+        <ThinkingRevealWindow
+          text={text}
+          streaming={streaming}
+          textClassName="text-[13px]"
+          maxLines={fold.thinkingMaxLines}
+        />
       </Collapsible>
     </div>
   );
@@ -499,7 +508,10 @@ export function ToolLine({ msg, repeat, children }: { msg: ToolCallMsg; repeat?:
 export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const t = useT();
   const { isCopied, copy } = useCopyFeedback();
-  const [open, setOpen] = useState(false);
+  // 「默认值 + 用户覆盖」：标准档折叠；详细过程档默认展开（内部 max-h 内滚不变）。
+  const fold = useFoldDefaults();
+  const [userOpen, setUserOpen] = useState<boolean | null>(null);
+  const open = userOpen ?? fold.cardOpen;
   const fallbackSettled = msg.bgFallbackSettled === true;
   const statusActive = msg.status === 'in_progress' || msg.status === 'pending';
   const active = isToolCallActive(msg);
@@ -532,17 +544,22 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     const el = outRef.current;
     if (open && active && el) el.scrollTop = el.scrollHeight;
   }, [realOut, open, active]);
+  // 详细过程档把「展开」变成了默认态：大正文按需下发（defer）时，卡一展开就必须
+  // 自己把正文取回来，否则用户看到的是一个空的 Output，而要它出现还得先点一下
+  // （那一下在当前语义里是「收起」）。经节流闸：进入可视区才排队 + 全局并发上限，
+  // 长历史不打请求尖峰；取回开始即锁存，不重复请求。
+  const autoFetchRef = useDeferredBodyAutoFetch(open && deferredMissing, ensure);
   const onToggle = (): void => {
     if (!expandable) return;
     // 只看**未随帧的字段**是否还没到手，不看「卡里有没有内容」——
     // shell 卡的主导形态恰恰是「command 短（内联）+ 输出超阈值（deferred）」：
     // 若以 `cmd || out` 短路，这类卡会直接展开、只显示 Command 段，输出永远取不回。
     if (open || !deferredMissing) {
-      setOpen(!open);
+      setUserOpen(!open);
       return;
     }
     void ensure().then((ok) => {
-      if (ok || fallbackSettled) setOpen(true);
+      if (ok || fallbackSettled) setUserOpen(true);
     });
   };
   const statusNode = fallbackSettled ? (
@@ -587,6 +604,7 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   );
   return (
     <div
+      ref={autoFetchRef}
       className={`overflow-hidden rounded-xl border transition-all duration-200 ${
         active
           ? 'bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
@@ -794,6 +812,7 @@ export function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 
 /** 活动窗内的思考紧凑行（20px）：可点击展开推理正文手风琴。 */
 export function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { kind: 'thinking' }>; expanded: boolean; onToggle: () => void }): JSX.Element {
+  const fold = useFoldDefaults();
   const running = msg.streaming;
   const hasText = !!msg.text;
   const verb = running ? 'Thinking' : `Thought${msg.durationMs != null && msg.durationMs > 0 ? ` for ${fmtDurationShort(msg.durationMs)}` : ''}`;
@@ -835,7 +854,13 @@ export function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessa
         )}
       </button>
       {expanded && !!msg.text && (
-        <ThinkingRevealWindow text={msg.text} streaming={running} tone="ink-faint" textClassName="text-[12.5px]" />
+        <ThinkingRevealWindow
+          text={msg.text}
+          streaming={running}
+          tone="ink-faint"
+          textClassName="text-[12.5px]"
+          maxLines={fold.thinkingMaxLines}
+        />
       )}
     </>
   );

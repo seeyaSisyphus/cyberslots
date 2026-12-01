@@ -1,4 +1,5 @@
-import { existsSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { accessSync, constants, readdirSync, realpathSync, statSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 
 import { darwinManagedNodeBinDirs } from '../platform/loginShellPath';
@@ -6,9 +7,13 @@ import { pathEntriesFor } from '../platform/processEnv';
 import { pathKeyOf } from '../util/pathFlavor';
 
 const SYSTEM_NODE_CACHE_TTL_MS = 15_000;
-let cachedNode: { value: string | null; at: number } | undefined;
+const NODE_PROBE_TIMEOUT_MS = 800;
+const MAX_PROBE_COUNT = 4;
+const MAX_PROBE_BUDGET_MS = 2_500;
+const NODE_VERSION_RE = /^v?\d+\.\d+\.\d+(?:[-+.\w]*)?$/m;
+let cachedNode: { value: string | null; at: number; key: string } | undefined;
 
-/** 候选探测的可注入面：平台 / 环境 / 自身可执行文件 / 文件存在性。
+/** 候选探测的可注入面：平台 / 环境 / 自身可执行文件 / 文件存在性 / 版本探针。
  *  公开入口 `resolveSystemNode` 用宿主默认值；测试据此覆盖 Windows/POSIX 分支
  *  而不需要改 `process.platform` 或真的安装 Node。 */
 export interface SystemNodeLookupOptions {
@@ -17,6 +22,31 @@ export interface SystemNodeLookupOptions {
   execPath?: string;
   fileExists?: (path: string) => boolean;
   readDir?: (path: string) => string[];
+  probeVersion?: (path: string) => boolean;
+  customEnvVar?: string;
+}
+
+function defaultIsExecutableFile(candidate: string, platform: NodeJS.Platform): boolean {
+  try {
+    if (!statSync(candidate).isFile()) return false;
+    if (platform !== 'win32') {
+      accessSync(candidate, constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function defaultProbeNodeVersion(candidate: string, timeoutMs = NODE_PROBE_TIMEOUT_MS): boolean {
+  const proc = spawnSync(candidate, ['-p', 'process.versions.node'], {
+    encoding: 'utf8',
+    timeout: Math.max(1, Math.min(NODE_PROBE_TIMEOUT_MS, timeoutMs)),
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  });
+  return proc.status === 0 && NODE_VERSION_RE.test((proc.stdout ?? '').trim());
 }
 
 /**
@@ -32,20 +62,24 @@ export interface SystemNodeLookupOptions {
  * 或 dsh 源码树模式要求 Node ≥24.9，0.2.1-rc.2 起根 engines 收窄）在 Electron 内置的老版本 Node（如 Electron 33 的 Node 20.18）
  * 下会因缺少新原生 API 产生 SyntaxError/Crash 并瞬间断开 ACP 连接，必须由系统独立安装的现代 Node 运行。
  */
-export function resolveSystemNode(customEnvVar?: string): string | undefined {
-  if (customEnvVar) {
-    const fromEnv = process.env[customEnvVar]?.trim();
-    if (fromEnv && existsSync(fromEnv)) return fromEnv;
+function sameExecutable(a: string, b: string): boolean {
+  try {
+    return pathKeyOf(realpathSync.native(a)) === pathKeyOf(realpathSync.native(b));
+  } catch {
+    return pathKeyOf(a) === pathKeyOf(b);
   }
+}
 
+export function resolveSystemNode(customEnvVar?: string): string | undefined {
   const now = Date.now();
-  if (cachedNode && now - cachedNode.at < SYSTEM_NODE_CACHE_TTL_MS) {
-    if (cachedNode.value === null || existsSync(cachedNode.value)) {
+  const cacheKey = customEnvVar ?? '';
+  if (cachedNode?.key === cacheKey && now - cachedNode.at < SYSTEM_NODE_CACHE_TTL_MS) {
+    if (cachedNode.value === null || defaultIsExecutableFile(cachedNode.value, process.platform)) {
       return cachedNode.value ?? undefined;
     }
   }
-  const found = findSystemNode();
-  cachedNode = { value: found, at: now };
+  const found = findSystemNode({ customEnvVar });
+  cachedNode = { value: found, at: now, key: cacheKey };
   return found ?? undefined;
 }
 
@@ -57,20 +91,37 @@ export function clearSystemNodeCache(): void {
 /**
  * 按注入的平台/env 探测系统 Node 候选（纯查表，不做缓存）。
  *
- * 自身排除用 `pathKeyOf`（词法身份：Windows 形态大小写不敏感、POSIX 保留大小写），
- * 不再无条件 `.toLowerCase()` —— 后者在 POSIX 上会把 `/opt/Node` 与 `/opt/node`
- * 误判成同一个文件。这里也刻意不做 realpath：候选可能并不存在，realpath 会抛。
+ * 自身排除先比较 realpath，软链到 Electron 的候选也不能冒充独立 Node。
+ * 真实磁盘模式按「常规文件 + POSIX 可执行权限 + 总预算内 `process.versions.node` 探针」过滤坏链与空 shim。
  */
 export function findSystemNode(options: SystemNodeLookupOptions = {}): string | null {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const execPath = options.execPath ?? process.execPath;
-  const fileExists = options.fileExists ?? existsSync;
 
   const ops = platform === 'win32' ? win32 : posix;
   const exe = platform === 'win32' ? 'node.exe' : 'node';
-  const selfKey = pathKeyOf(execPath);
-  const usable = (candidate: string): boolean => fileExists(candidate) && pathKeyOf(candidate) !== selfKey;
+  const startedAt = Date.now();
+  let probesUsed = 0;
+  const usable = (candidate: string, allowExplicitSelf = false): boolean => {
+    if (!allowExplicitSelf && sameExecutable(candidate, execPath)) return false;
+    if (options.fileExists) {
+      if (!options.fileExists(candidate)) return false;
+      return options.probeVersion ? options.probeVersion(candidate) : true;
+    }
+    if (!defaultIsExecutableFile(candidate, platform)) return false;
+    if (probesUsed >= MAX_PROBE_COUNT || Date.now() - startedAt >= MAX_PROBE_BUDGET_MS) {
+      return false;
+    }
+    probesUsed += 1;
+    if (options.probeVersion) return options.probeVersion(candidate);
+    return defaultProbeNodeVersion(candidate, MAX_PROBE_BUDGET_MS - (Date.now() - startedAt));
+  };
+
+  if (options.customEnvVar) {
+    const fromEnv = env[options.customEnvVar]?.trim();
+    if (fromEnv && usable(fromEnv, true)) return fromEnv;
+  }
 
   for (const dir of pathEntriesFor(env, platform)) {
     const candidate = ops.join(dir, exe);

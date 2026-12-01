@@ -404,6 +404,17 @@
 - **验证与待实测** —— `scripts/engine-wire-diff.test.ts` **24 例全绿**（含新增 3 断言）；`test/snapshot/kimi.replay.test.ts` + `test/snapshot/productionComposition.smoke.test.ts` 通过；不变量族 7 文件 **235 例全绿**、`test/engineScenarioCoverage.test.ts` 8 例通过；`engine-upgrade` 聚合的 decoder / replay / smoke / doctor·recorder·wire-diff·protocol-diff selftest / lifecycle / fixture-privacy / contract-binding / parity / coverage-truth 全绿；`engine-capability-evidence --check --engine kimi` 与晋级前一致（`proven=1` / `unproven=1` `totalToolUseCount` / `deferred=1` `totalDurationMs`，`contradiction=0` / `sideChannelErrors=0`）。`typecheck` 当时被并行会话在途文件 `cliUpdateState.ts` / `cliUpdateRollback.ts` 的编译错误阻断（错误清单不含本对话文件）；`engine:compat:guard` / `engine-fixture:guard` / `engineCertification.snapshots` 红项分别为他会话测试文件新增断言、历史提交 `9abb31ee` 缺 dsh 夹具、codex / antigravity 在途台账错位，均非本对话改动。按契约 417 **未跑全量**。**待用户实测**：① 设置 › 引擎显示 `kimi 2.8.1` 且无「未认证」徽标；② 新建会话发一轮工具调用 + 一次审批（工作区外写入）+ 一次子代理，卡片/审批/子代理卡外观与终态正常；③ 设置 › 诊断无新增 kimi 协议告警。
 - **行为口诀** —— **「协议产物零差异的补丁版零适配；方差被模型可选入参吃满时，按引擎声明 `optionalLeafPaths` 只放过存在性翻转 —— 类型退化与消费字段照常阻断」**。
 
+## 2026-12-01 收口（子代理回合收尾 idle 守卫换代 —— `emitIdleIfTurnOwnsSession` → `emitIdleIfSessionQuiescent` · 终局活性不变量）
+
+> 用户报「Windows 上 head 最新代码 + 最新版 kimi 的会话，回合已正常 `end_turn` 收尾，`status` 却卡在 `running`」；审核确认属纯代码 bug（守卫令牌误用）+ 门禁功能设计遗漏，与上游协议版本无关。本小节取代上一节（2.8.0）里的 `emitIdleIfTurnOwnsSession(localTurn)` 守卫描述，以本处为准。
+
+- **现场** —— 会话 `54dc65dc…`（`kimi/k3.1-pro`、`yolo`）：`turn_end / end_turn` 已落库、`completedAt` 已写、`prompt turn completed ms=2874937`，但 `status` 仍 `running` 直到重启；期间输入框恒显「执行中…（可继续输入，发送即排队）」、新消息只进队列（`blockedBy: 'status'`）、点停止无效。横向对照：同机无子代理的 kimi 会话正常落 `idle`，唯一带原生子代理（`agent-0`）的会话就是这条。
+- **根因** —— 唯一 idle 出口用 `this.turnId === localTurn` 当「本回合是否仍拥有收尾权」，而 `this.turnId` 是 `turnSettlement.nextTurnId` 的只增高水位；主回合派 kimi 原生子代理时，`kapTurnBinding` 给非 main agent 的 transcript 分配 `nextTurnId + 1` 并回写主适配器计数器 → 主回合 `localTurn = 1`、收尾时 `this.turnId = 2` → 判「已被接管」，静默跳过唯一的 `session.status('idle')`。
+- **改法** —— `KimiKapAdapter.emitIdleIfSessionQuiescent()` 取代原守卫：`extraTurnActive = turnSettlement.isTurnActive() || active || bgTurns.size > 0 || compactTurn || 阻塞审批 / 提问`，命中时不补发，否则交内核 `TurnLifecycleKernel.emitIdleIfQuiescent`（幂等靠 `emittedStatus` 真实发射闩，只由 canonical 实际发出的 `session.status` 帧更新；`error` / `closed` 永不补 `idle`）；`prompt()` / `runSkill()` 的 finally、`bgTurn` / `compactTurn` 收尾全部走这一出口。看门狗 `onTurnWatchdogFire` / `onTurnWatchdogKill` 报错归因改 `this.active.localTurn`（不再挂到高水位编号上）；`KapEventStream` 在 `mainAgentId` 未就绪时 `fromMain` 收紧为「无 agentId 或 `KAP_MAIN_AGENT_ID`」（子代理 `turns.removed` 不再可能撞号结算主回合）。**不动**：`kapTurnBinding` 的编号分配（子代理 transcript 仍需独立编号做投影隔离）、`cancel()` 不加强制 idle 兜底（无活跃回合时本就无可中断对象）。
+- **验证与待实测** —— `ir.test.ts` 新增发射闩用例（`initialState:'idle'` 不预置、重复 finally 去重、`turn.started` 复位、契约 600 的 error/closed 边界），`KimiKapAdapter.test.ts` 新增「主回合 + 子代理 transcript 推进编号 → 必发 idle」「`runSkill` 同规」「v1 steer 续跑不重发第二条 idle」「WS 重连对账后落 idle」「阻塞审批不误发」，`kapEventStream.test.ts` 新增未登记非 main `turn.ended` 与 `finishCompactTurn` / `bgTurn` 静默收口；四文件 + 内核/台账/不变量相关共 10 文件 **620 例**全绿，`test/snapshot/kimi.replay.test.ts` 50 例全绿（`kimi/subagent` 恢复尾部 `idle`）。按契约 417 **未跑全量**。**待用户实测**：派一次原生子代理、等回合结束后看 `sessions.json` 应为 `idle` 且保留 `completedAt`，下一条消息直接派发；停止 / steer / 审批行为不变。
+
+> 行为口诀：**「idle 只许由『还活着的回合』放行，不许由『下一个编号』放行」**。
+
 ## ⏳ kimi 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，属上游行为/字段所限的降级或语义差异；**每次 kimi-code 升级时必须逐条复核**，上游变化即可摘除并改走新行为。

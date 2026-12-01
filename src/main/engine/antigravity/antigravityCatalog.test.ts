@@ -304,6 +304,14 @@ describe('antigravityCatalog', () => {
       rememberAntigravityCatalogTier(k1, { id: 'g1-ultra-tier', name: 'Google AI Ultra' });
       expect(getAntigravityCatalogTier(k1)).toEqual({ id: 'g1-ultra-tier', name: 'Google AI Ultra' });
 
+      rememberAntigravityCatalog(
+        [{ slug: 'gemini-pro-orchestrator', displayName: 'Orchestrator (Carbon)', efforts: [] }],
+        antigravityCatalogKeyForSlot(cliPath, 4),
+      );
+      const { findAntigravityCatalogDisplayName } = await import('./antigravityCatalog');
+      expect(findAntigravityCatalogDisplayName(cliPath, 'gemini-pro-orchestrator')).toBe('Orchestrator (Carbon)');
+      expect(findAntigravityCatalogDisplayName(cliPath, 'unknown-slug')).toBeUndefined();
+
       const persisted = JSON.parse(readFileSync(join(root, 'catalog-cache.json'), 'utf8')) as {
         entries: Record<string, { tier?: { id?: string; name?: string } }>;
         tiers?: Record<string, { id?: string; name?: string }>;

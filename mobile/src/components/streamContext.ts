@@ -1,5 +1,6 @@
 import { createContext, useContext, type JSX } from 'react';
 import type { RemoteMessage, RemoteSelectionRef, RemoteTurnUsageCost } from '../rpc/protocol';
+import { foldDefaults, type FoldDefaults } from '@shared/transcriptFold';
 import type { TurnMetrics } from '@shared/usageSummary';
 import { streamItemKey } from '@shared/streamItems';
 import type { RenderItemOf } from '@shared/turnFold';
@@ -19,8 +20,11 @@ export interface StreamRenderContext {
   /** turn_end 统计行信息卡用的会话引擎/模型（缺省仍渲染统计，只是没有引擎名）。 */
   sessionEngine?: string;
   sessionModelId?: string;
-  /** 各回合结论正文（TurnStats 复制结论用）；不传则统计行只给复制回答。 */
+  /** 各回合结论正文（TurnStats 复制回答用）；不传则统计行只给复制回答。 */
   turnTexts?: Map<number, string[]>;
+  /** 各回合最终可见结论（键 = turn_end 消息 id，@shared/turnFold.buildTurnConclusions 产出；
+   *  **身份必须稳定**，由调用方按 `[messages]` `useMemo` 缓存）。 */
+  turnConclusions?: Map<string, string>;
   /** 各回合过程指标（键 = turn_end 消息 id，@shared/usageSummary.summarizeTurnMetrics 产出）。
    *  **身份必须稳定**：本对象进 RenderItemNode 的 memo 比较器（p.ctx === n.ctx），
    *  每次渲染新建 Map 会让全列表 memo 静默失效（见 StreamItems 尾 memo 契约）。 */
@@ -61,6 +65,21 @@ export interface StreamRenderContext {
   /** 完整 tool_call 渲染槽位（由 SessionPage / SideChatOverlay / RaceLaneSheet 传入 TurnParts.renderToolStandalone，
    *  避免 StreamItems → TurnParts → SubagentTranscript → StreamPane → StreamItems 依赖环）。 */
   renderToolCall?: (msg: ToolCallMsg) => JSX.Element;
+  /** 「详细过程（CLI 风格）」折叠默认值（按泳道/会话当前引擎 × `mobileVerboseTranscript` 解析）。
+   *  缺省 = 标准档手机端（`SubagentTranscript` 不注入，固定标准档 —— 契约 670）。
+   *  **身份必须稳定**（同其它 ctx 字段）：渲染项 memo 比较 `p.ctx === n.ctx`。 */
+  fold?: FoldDefaults;
+}
+
+/** 折叠默认值的渲染通道：`StreamItemNode` 用 `ctx.fold` 作 Provider，
+ *  深层叶子（思考块 / 命令卡 / 编辑卡）无需逐层透传 props 即可消费。 */
+export const STANDARD_FOLD_DEFAULTS_MOBILE: FoldDefaults = foldDefaults('standard', 'mobile');
+
+export const StreamFoldContext = createContext<FoldDefaults>(STANDARD_FOLD_DEFAULTS_MOBILE);
+
+/** 读当前流内折叠默认值（外层无 Provider 时 = 标准档手机端）。 */
+export function useFoldDefaults(): FoldDefaults {
+  return useContext(StreamFoldContext);
 }
 
 /** 会话流上下文通道：使 MessageBubble / PlanDocCard 等叶子无需改动 StreamItems 中间层即可消费 Plan Worktree 等主会话回调。 */

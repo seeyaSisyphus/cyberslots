@@ -18,7 +18,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { agentMessageDetail, agentMessageView, buildStream, collapseSnapshotRuns, foldFinishedTurns, hasInFlightTurn, hasTailOpenActivityGroup, hasVisibleActivity, isUserStoppedTurn, parseAgentRoster, shouldShowWorkingTail, snapshotSignature, toolGroupSummary, toolLabel } from './turnFold';
+import { agentMessageDetail, agentMessageView, buildStream, buildTurnConclusions, collapseSnapshotRuns, foldFinishedTurns, getTurnConclusion, hasInFlightTurn, hasTailOpenActivityGroup, hasVisibleActivity, isTransparentPlanMsg, isUserStoppedTurn, parseAgentRoster, shouldShowWorkingTail, snapshotSignature, toolGroupSummary, toolLabel, type StreamMsg } from './turnFold';
 
 /** 录制 golden：键 = 语料名，值 = 规范化输出序列（录制自抽取前桌面实现）。 */
 const GOLDEN: Record<string, TurnFoldGolden> = {
@@ -3072,6 +3072,135 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
       expect(hasInFlightTurn(closedAfterUnbound)).toBe(false);
       expect(shouldShowWorkingTail(closedAfterUnbound)).toBe(false);
     });
+
+    it('透明 plan 快照（turnId<=0 / sessionLevel / 空 entries）前后置都不造虚假 Working…；无 turn_end 仍在途', () => {
+      // 可失败性自检（契约 203）：删掉 hasInFlightTurn 的 isTransparentPlanMsg 分支，
+      // 下列含前置或迟到 plan(turnId: 0) 的已收尾断言会当场变红（hasInFlightTurn 误报 true）。
+      const planEntries = [{ content: 'step 1', status: 'completed' }];
+      const planMsg = (
+        turnId: number,
+        over: { id?: string; sessionLevel?: boolean; entries?: typeof planEntries } = {},
+      ) => ({
+        kind: 'plan' as const,
+        id: over.id ?? `p-${turnId}`,
+        turnId,
+        entries: over.entries ?? planEntries,
+        ...(over.sessionLevel !== undefined ? { sessionLevel: over.sessionLevel } : {}),
+        createdAt: 4,
+      });
+
+      expect(isTransparentPlanMsg(planMsg(0))).toBe(true);
+      expect(isTransparentPlanMsg(planMsg(-1))).toBe(true);
+      expect(isTransparentPlanMsg(planMsg(1, { sessionLevel: true }))).toBe(true);
+      expect(isTransparentPlanMsg(planMsg(1, { entries: [] }))).toBe(true);
+      expect(isTransparentPlanMsg(planMsg(1))).toBe(false);
+      expect(isTransparentPlanMsg({ kind: 'text', id: 'pd', turnId: 1, text: '## 计划', planDoc: true })).toBe(false);
+
+      // 前置 plan(turnId: 0)：与已封口回合 turn_end(1) 编号不同，不得反推流尾仍在跑。
+      const leadingZeroPlan = [planMsg(0), user(1), doneTool(1), turnEnd(1, 'end_turn')];
+      expect(hasInFlightTurn(leadingZeroPlan)).toBe(false);
+      expect(shouldShowWorkingTail(leadingZeroPlan)).toBe(false);
+      expect(shouldShowWorkingTail(leadingZeroPlan, { turnActive: true })).toBe(false);
+
+      // 迟到透明 plan 落在 turn_end(1) 之后：同样不得污染已收尾态。
+      const lateZeroPlan = [user(1), doneTool(1), turnEnd(1, 'end_turn'), planMsg(0)];
+      expect(hasInFlightTurn(lateZeroPlan)).toBe(false);
+      expect(shouldShowWorkingTail(lateZeroPlan)).toBe(false);
+      expect(shouldShowWorkingTail(lateZeroPlan, { turnActive: true })).toBe(false);
+
+      // sessionLevel / 空 entries 变体同规。
+      const lateSessionPlan = [user(1), doneTool(1), turnEnd(1, 'end_turn'), planMsg(2, { sessionLevel: true })];
+      expect(hasInFlightTurn(lateSessionPlan)).toBe(false);
+      expect(shouldShowWorkingTail(lateSessionPlan)).toBe(false);
+      const leadingEmptyPlan = [planMsg(9, { entries: [] }), user(1), doneTool(1), turnEnd(1, 'end_turn')];
+      expect(hasInFlightTurn(leadingEmptyPlan)).toBe(false);
+      expect(shouldShowWorkingTail(leadingEmptyPlan)).toBe(false);
+
+      // 去掉 turn_end 后同一消息流真实在途：hasInFlightTurn 必须保持 true。
+      const inFlightWithLeadingPlan = [planMsg(0), user(1), doneTool(1)];
+      expect(hasInFlightTurn(inFlightWithLeadingPlan)).toBe(true);
+      expect(shouldShowWorkingTail(inFlightWithLeadingPlan)).toBe(true);
+      const inFlightWithTrailingPlan = [user(1), doneTool(1), planMsg(0)];
+      expect(hasInFlightTurn(inFlightWithTrailingPlan)).toBe(true);
+      expect(shouldShowWorkingTail(inFlightWithTrailingPlan)).toBe(true);
+      expect(hasTailOpenActivityGroup(inFlightWithTrailingPlan)).toBe(true);
+
+      // 正常 turnId > 0 的非空 plan 与 planDoc 行为保持不变。
+      const normalClosedPlan = [user(1), planMsg(1), turnEnd(1, 'end_turn')];
+      expect(hasInFlightTurn(normalClosedPlan)).toBe(false);
+      expect(shouldShowWorkingTail(normalClosedPlan)).toBe(false);
+      expect(buildStream(normalClosedPlan).some((it) => it.type === 'msg' && it.msg.kind === 'plan')).toBe(true);
+
+      const normalOpenPlanAfterEnd = [user(1), turnEnd(1, 'end_turn'), planMsg(2)];
+      expect(hasInFlightTurn(normalOpenPlanAfterEnd)).toBe(true);
+      expect(shouldShowWorkingTail(normalOpenPlanAfterEnd)).toBe(true);
+      expect(hasTailOpenActivityGroup([user(1), doneTool(1), planMsg(1)])).toBe(false);
+
+      const planDocOpen: StreamMsg[] = [user(1), { kind: 'text', id: 'pd1', turnId: 1, text: '## 计划', planDoc: true, createdAt: 2 }];
+      expect(hasInFlightTurn(planDocOpen)).toBe(true);
+      expect(shouldShowWorkingTail(planDocOpen)).toBe(true);
+      expect(buildStream(planDocOpen).some((it) => it.type === 'msg' && it.msg.planDoc === true)).toBe(true);
+
+      const planDocClosed = [...planDocOpen, turnEnd(1, 'end_turn')];
+      expect(hasInFlightTurn(planDocClosed)).toBe(false);
+      expect(shouldShowWorkingTail(planDocClosed)).toBe(false);
+      expect(
+        hasInFlightTurn([
+          user(1),
+          turnEnd(1, 'end_turn'),
+          { kind: 'text', id: 'pd2', turnId: 2, text: '## 下轮计划', planDoc: true, createdAt: 4 },
+        ]),
+      ).toBe(true);
+    });
+
+    it('已收口 compact 卡（无独立 turn_end）不拖累后续已封口回合误判在途；仍在跑的 compact 仍算在途', () => {
+      const compactCard = (turnId: number, status: 'completed' | 'failed' | 'in_progress') => ({
+        kind: 'tool_call' as const,
+        id: `cmp-${turnId}`,
+        turnId,
+        toolName: 'compact',
+        toolKind: 'compact',
+        status,
+        title: 'Compressed context',
+        createdAt: 4,
+      });
+
+      expect(
+        hasInFlightTurn([user(1), doneTool(1), turnEnd(1, 'end_turn'), compactCard(2, 'completed'), user(3), turnEnd(3, 'end_turn')]),
+      ).toBe(false);
+      expect(
+        hasInFlightTurn([user(1), doneTool(1), turnEnd(1, 'end_turn'), compactCard(1, 'failed'), user(2), turnEnd(2, 'end_turn')]),
+      ).toBe(false);
+      expect(hasInFlightTurn([user(1), doneTool(1), turnEnd(1, 'end_turn'), compactCard(2, 'completed')])).toBe(false);
+      expect(hasInFlightTurn([user(1), doneTool(1), turnEnd(1, 'end_turn'), compactCard(2, 'in_progress')])).toBe(true);
+    });
+
+    it('已作答的外部审批卡（turnId: 0）不拖累已封口回合误判仍在途；未答审批仍算在途', () => {
+      // 可失败性自检（契约 203）：删掉 hasInFlightTurn 的已答 permission 跳过分支，
+      // 下列含 permission(turnId: 0, answeredOptionId) 的已收尾断言会当场变红（hasInFlightTurn 误报 true）。
+      const extPerm = (answeredOptionId?: string) => ({
+        kind: 'permission' as const,
+        id: 'perm-ext-1',
+        turnId: 0,
+        requestId: 'computer:req-1',
+        title: '[Desktop] Click',
+        ...(answeredOptionId !== undefined ? { answeredOptionId } : {}),
+        createdAt: 2,
+      });
+
+      const closedAfterApproval = [user(1), doneTool(1), extPerm('allow'), turnEnd(1, 'end_turn')];
+      expect(hasInFlightTurn(closedAfterApproval)).toBe(false);
+      expect(shouldShowWorkingTail(closedAfterApproval)).toBe(false);
+
+      const resolvedAfterTurnEnd = [user(1), doneTool(1), turnEnd(1, 'end_turn'), extPerm('allow')];
+      expect(hasInFlightTurn(resolvedAfterTurnEnd)).toBe(false);
+      expect(shouldShowWorkingTail(resolvedAfterTurnEnd)).toBe(false);
+
+      // 同一回合未封口时（无论审批已答或未答）仍判定为在途。
+      expect(hasInFlightTurn([user(1), doneTool(1), extPerm('allow')])).toBe(true);
+      expect(hasInFlightTurn([user(1), doneTool(1), extPerm(undefined)])).toBe(true);
+      expect(shouldShowWorkingTail([user(1), doneTool(1), extPerm(undefined)])).toBe(false);
+    });
   });
 
   // ── 活动组流尾驻留（holdOpen）：工具间隙保持展开、永久后继单次封口。
@@ -4383,5 +4512,279 @@ describe('toolLabel 裸工具名去重与 JSON 参数目标抢救', () => {
         }),
       ),
     ).toEqual({ verb: 'Wrote', object: 'a.ts' });
+  });
+});
+
+describe('★ todo_reminder 续跑前已完成交付（continuedAfterStop）折叠与结论边界', () => {
+  let seq = 0;
+  const m = (id: string, kind: string, turnId: number, extra: Record<string, unknown> = {}) => ({
+    id,
+    kind,
+    turnId,
+    createdAt: ++seq,
+    ...extra,
+  });
+  const textMsg = (id: string, turnId: number, text: string, extra: Record<string, unknown> = {}) =>
+    m(id, 'text', turnId, { text, streaming: false, ...extra });
+  const thinkMsg = (id: string, turnId: number, text = '思考') =>
+    m(id, 'thinking', turnId, { text, streaming: false });
+  const toolMsg = (id: string, turnId: number, toolName: string, extra: Record<string, unknown> = {}) =>
+    m(id, 'tool_call', turnId, { title: toolName, toolKind: toolName === 'edit' ? 'edit' : 'execute', toolName, status: 'completed', ...extra });
+  const planMsg = (id: string, turnId: number) =>
+    m(id, 'plan', turnId, { entries: [{ content: '修订并复审', status: 'pending' }] });
+  const endMsg = (id: string, turnId: number, extra: Record<string, unknown> = {}) =>
+    m(id, 'turn_end', turnId, { stopReason: 'end_turn', durationMs: 1000, ...extra });
+
+  const visibleIds = (folded: ReturnType<typeof foldFinishedTurns>) =>
+    folded.map((it) => (it.type === 'worked' ? `worked:${it.key}` : it.type === 'tools' ? `tools:${it.id}` : `${it.msg.kind}:${it.msg.id}`));
+
+  it('① 本例还原：Bash → thinking → 完整方案(continuedAfterStop) → plan → thinking → todo → 补充 → turn_end', () => {
+    const msgs = [
+      m('u1', 'user', 1, { text: '给出方案' }),
+      toolMsg('bash1', 1, 'bash'),
+      thinkMsg('th1', 1, '主方案前思考'),
+      textMsg('planFull', 1, '7475字完整方案', { continuedAfterStop: 'todo_reminder' }),
+      planMsg('p1', 1),
+      thinkMsg('th2', 1, '清理待办思考'),
+      toolMsg('todo1', 1, 'todo'),
+      textMsg('supp', 1, '1270字补充说明'),
+      endMsg('e1', 1),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    expect(visibleIds(folded)).toEqual([
+      'user:u1',
+      'worked:1#0',
+      'text:planFull',
+      'plan:p1',
+      'text:supp',
+      'turn_end:e1',
+    ]);
+    const worked = folded.find((it) => it.type === 'worked');
+    expect(worked?.type).toBe('worked');
+    if (worked?.type === 'worked') {
+      expect(worked.items.map((it) => (it.type === 'tools' ? 'tools' : it.type === 'msg' ? it.msg.id : 'worked'))).toEqual([
+        'tools',
+        'th2',
+      ]);
+    }
+    const end = msgs.at(-1)!;
+    expect(getTurnConclusion(msgs as never, end)).toBe('7475字完整方案\n\n1270字补充说明');
+  });
+
+  it('② 提醒后无 todo 调用（纯思考 + 口头确认补充）与提醒后清理待办无补充正文均保留主方案', () => {
+    const noTodo = [
+      m('u1', 'user', 1, { text: 'q' }),
+      thinkMsg('th1', 1),
+      textMsg('full', 1, '主方案', { continuedAfterStop: 'todo_reminder' }),
+      planMsg('p1', 1),
+      thinkMsg('th2', 1),
+      textMsg('verbal', 1, '口头确认'),
+      endMsg('e1', 1),
+    ];
+    expect(visibleIds(foldFinishedTurns(buildStream(noTodo as never), noTodo as never))).toEqual([
+      'user:u1',
+      'worked:1#0',
+      'text:full',
+      'plan:p1',
+      'text:verbal',
+      'turn_end:e1',
+    ]);
+    expect(getTurnConclusion(noTodo as never, noTodo.at(-1)!)).toBe('主方案\n\n口头确认');
+
+    const noSupp = [
+      m('u1', 'user', 1, { text: 'q' }),
+      toolMsg('b1', 1, 'bash'),
+      textMsg('full', 1, '主方案', { continuedAfterStop: 'todo_reminder' }),
+      planMsg('p1', 1),
+      thinkMsg('th2', 1),
+      toolMsg('todo1', 1, 'todo'),
+      endMsg('e1', 1),
+    ];
+    expect(visibleIds(foldFinishedTurns(buildStream(noSupp as never), noSupp as never))).toEqual([
+      'user:u1',
+      'worked:1#0',
+      'text:full',
+      'plan:p1',
+      'turn_end:e1',
+    ]);
+    expect(getTurnConclusion(noSupp as never, noSupp.at(-1)!)).toBe('主方案');
+  });
+
+  it('③ 提醒后出现真实工具（bash/edit/read）：blocker 阻断前文豁免，仅保留新终稿', () => {
+    for (const realTool of ['bash', 'edit', 'read']) {
+      const msgs = [
+        m('u1', 'user', 1, { text: 'q' }),
+        textMsg('first', 1, '第一版方案', { continuedAfterStop: 'todo_reminder' }),
+        planMsg('p1', 1),
+        thinkMsg('th2', 1),
+        toolMsg('rt1', 1, realTool),
+        textMsg('final', 1, '新终稿'),
+        endMsg('e1', 1),
+      ];
+      expect(visibleIds(foldFinishedTurns(buildStream(msgs as never), msgs as never))).toEqual([
+        'user:u1',
+        'worked:1#0',
+        'plan:p1',
+        'text:final',
+        'turn_end:e1',
+      ]);
+      expect(getTurnConclusion(msgs as never, msgs.at(-1)!)).toBe('新终稿');
+    }
+  });
+
+  it('④ 连续两次提醒均只清待办全部保留；首次调真工具、二次只清待办则仅保二次前后', () => {
+    const twoClean = [
+      m('u1', 'user', 1, { text: 'q' }),
+      toolMsg('b1', 1, 'bash'),
+      textMsg('d1', 1, '交付一', { continuedAfterStop: 'todo_reminder' }),
+      planMsg('p1', 1),
+      thinkMsg('th1', 1),
+      toolMsg('todo1', 1, 'todo'),
+      textMsg('d2', 1, '交付二', { continuedAfterStop: 'todo_reminder' }),
+      thinkMsg('th2', 1),
+      toolMsg('todo2', 1, 'todo'),
+      textMsg('d3', 1, '交付三'),
+      endMsg('e1', 1),
+    ];
+    expect(visibleIds(foldFinishedTurns(buildStream(twoClean as never), twoClean as never))).toEqual([
+      'user:u1',
+      'worked:1#0',
+      'text:d1',
+      'plan:p1',
+      'text:d2',
+      'text:d3',
+      'turn_end:e1',
+    ]);
+    expect(getTurnConclusion(twoClean as never, twoClean.at(-1)!)).toBe('交付一\n\n交付二\n\n交付三');
+
+    const mixed = [
+      m('u1', 'user', 1, { text: 'q' }),
+      textMsg('d1', 1, '首版方案', { continuedAfterStop: 'todo_reminder' }),
+      toolMsg('realBash', 1, 'bash'),
+      textMsg('d2', 1, '补完工具后方案', { continuedAfterStop: 'todo_reminder' }),
+      thinkMsg('th2', 1),
+      toolMsg('todo2', 1, 'todo'),
+      textMsg('d3', 1, '末段补充'),
+      endMsg('e1', 1),
+    ];
+    expect(visibleIds(foldFinishedTurns(buildStream(mixed as never), mixed as never))).toEqual([
+      'user:u1',
+      'worked:1#0',
+      'text:d2',
+      'text:d3',
+      'turn_end:e1',
+    ]);
+    expect(getTurnConclusion(mixed as never, mixed.at(-1)!)).toBe('补完工具后方案\n\n末段补充');
+  });
+
+  it('⑤ 调 todo 前无标过程陈述照常折叠；末段补充前带 thinking 不阻断主方案', () => {
+    const msgs = [
+      m('u1', 'user', 1, { text: 'q' }),
+      toolMsg('b1', 1, 'bash'),
+      textMsg('full', 1, '主方案', { continuedAfterStop: 'todo_reminder' }),
+      planMsg('p1', 1),
+      thinkMsg('th1', 1),
+      textMsg('narration', 1, '我先清一下待办'), // stopReason=toolUse 无标过程陈述
+      toolMsg('todo1', 1, 'todo'),
+      thinkMsg('th2', 1),
+      textMsg('supp', 1, '补充说明'),
+      endMsg('e1', 1),
+    ];
+    expect(visibleIds(foldFinishedTurns(buildStream(msgs as never), msgs as never))).toEqual([
+      'user:u1',
+      'worked:1#0',
+      'text:full',
+      'plan:p1',
+      'text:supp',
+      'turn_end:e1',
+    ]);
+    expect(getTurnConclusion(msgs as never, msgs.at(-1)!)).toBe('主方案\n\n补充说明');
+  });
+
+  it('⑥ error / abort / ask_user / permission / planDoc / system 阻断豁免；缺字段旧消息回退旧算法', () => {
+    const cases: Array<[string, Record<string, unknown>, string]> = [
+      ['error 卡(turnId=-1)', m('err1', 'error', -1, { message: 'boom' }), '新终稿'],
+      ['未答 ask_user', m('ask1', 'ask_user', 1, { question: 'q?', options: [] }), '新终稿'],
+      ['未答 permission', m('perm1', 'permission', 1, { title: 'allow?', options: [] }), '新终稿'],
+      ['planDoc', textMsg('pd1', 1, 'Plan', { planDoc: true }), '新终稿'],
+      ['system 公告', m('sys1', 'system', -1, { text: 'notice' }), '新终稿'],
+    ];
+    for (const [label, blocker, expectedConc] of cases) {
+      const end = endMsg('e1', 1);
+      const msgs = [
+        m('u1', 'user', 1, { text: 'q' }),
+        textMsg('full', 1, '旧正文', { continuedAfterStop: 'todo_reminder' }),
+        thinkMsg('th1', 1),
+        blocker,
+        textMsg('final', 1, '新终稿'),
+        end,
+      ];
+      const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+      expect(visibleIds(folded), label).not.toContain('text:full');
+      expect(getTurnConclusion(msgs as never, end), label).toBe(expectedConc);
+    }
+
+    // turn_end(error / aborted / cancelled) 均不触发豁免
+    for (const badEnd of [{ stopReason: 'error' }, { stopReason: 'aborted' }, { stopReason: 'cancelled' }, { stopReason: 'end_turn', userStopped: true }]) {
+      const msgs = [
+        m('u1', 'user', 1, { text: 'q' }),
+        textMsg('full', 1, '旧正文', { continuedAfterStop: 'todo_reminder' }),
+        thinkMsg('th1', 1),
+        textMsg('final', 1, '尾段'),
+        endMsg('e1', 1, badEnd),
+      ];
+      expect(getTurnConclusion(msgs as never, msgs.at(-1)!)).toBe('尾段');
+    }
+
+    // 历史旧消息缺 continuedAfterStop → 严格回退旧算法（旧正文被折叠）
+    const legacy = [
+      m('u1', 'user', 1, { text: 'q' }),
+      toolMsg('b1', 1, 'bash'),
+      textMsg('full', 1, '历史方案'),
+      planMsg('p1', 1),
+      thinkMsg('th2', 1),
+      toolMsg('todo1', 1, 'todo'),
+      textMsg('supp', 1, '补充'),
+      endMsg('e1', 1),
+    ];
+    expect(visibleIds(foldFinishedTurns(buildStream(legacy as never), legacy as never))).toEqual([
+      'user:u1',
+      'worked:1#0',
+      'plan:p1',
+      'text:supp',
+      'turn_end:e1',
+    ]);
+    expect(getTurnConclusion(legacy as never, legacy.at(-1)!)).toBe('补充');
+  });
+
+  it('⑦ 多阶段任务链末回合命中 todo_reminder：外层 delivery 同时保留主方案与补充', () => {
+    const msgs = [
+      m('u1', 'user', 1, { text: '多阶段任务' }),
+      thinkMsg('h1', 1),
+      toolMsg('k1', 1, 'read'),
+      textMsg('t1', 1, '阶段 1 汇报'),
+      endMsg('e1', 1, { stopReason: 'background', backgroundKind: 'task', backgroundPending: true }),
+      // 阶段 2（末回合）：主方案 stop → todo_reminder → thinking + todo → 补充
+      toolMsg('k2', 2, 'bash'),
+      textMsg('full2', 2, '阶段 2 完整方案', { continuedAfterStop: 'todo_reminder' }),
+      planMsg('p2', 2),
+      thinkMsg('h2', 2, '清理待办'),
+      toolMsg('todo2', 2, 'todo'),
+      textMsg('supp2', 2, '阶段 2 补充说明'),
+      endMsg('e2', 2, { stopReason: 'background', backgroundKind: 'task', backgroundPending: false }),
+    ];
+    const folded = foldFinishedTurns(buildStream(msgs as never), msgs as never);
+    const outer = folded.find((it) => it.type === 'worked' && it.key === 'task-e2');
+    expect(outer?.type).toBe('worked');
+    expect(folded.slice(folded.indexOf(outer!) + 1).map((it) => (it.type === 'msg' ? it.msg.id : it.type))).toEqual([
+      'full2',
+      'supp2',
+      'e2',
+    ]);
+    if (outer?.type === 'worked') {
+      // plan 随过程折叠进外层 Worked for
+      expect(outer.items.some((it) => it.type === 'msg' && it.msg.id === 'p2')).toBe(true);
+    }
+    expect(buildTurnConclusions(msgs as never).get('e2')).toBe('阶段 2 完整方案\n\n阶段 2 补充说明');
   });
 });

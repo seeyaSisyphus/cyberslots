@@ -29,6 +29,8 @@ import { createDarwinLaunchAgentBackend, type DarwinAutostartBackendPorts } from
 import { createLinuxAutostartBackend, type LinuxAutostartPorts } from './autostart/linux';
 import {
   darwinAutostartEnabled,
+  darwinAutostartState,
+  hasDarwinAutostartPlist,
   healDarwinAutostart,
   setDarwinAutostartEnabled,
 } from './darwinAutostart';
@@ -51,15 +53,29 @@ const linuxPorts: LinuxAutostartPorts = {
   heal: healLinuxAutostart,
 };
 
-/** macOS 端口接 LaunchAgent 真源；关闭自启时顺手清掉旧版 SMAppService/LoginItem。 */
+/** macOS 端口接 LaunchAgent 真源；识别/迁移并清理旧版 SMAppService / Electron LoginItem。 */
 const darwinPorts: DarwinAutostartBackendPorts = {
   isPackaged: () => app.isPackaged,
   readEnabled: () => darwinAutostartEnabled(),
+  readState: () => darwinAutostartState(),
+  hasPlist: () => hasDarwinAutostartPlist(),
   setEnabled: (enabled) => setDarwinAutostartEnabled(enabled),
   heal: () => {
     healDarwinAutostart();
   },
+  readLegacyOpenAtLogin: () => {
+    try {
+      return loginItemHost.getLoginItemSettings().openAtLogin === true;
+    } catch {
+      return false;
+    }
+  },
   clearLegacyLoginItems: () => {
+    try {
+      app.setLoginItemSettings({ openAtLogin: false });
+    } catch {
+      // Ignore unnamed legacy login item cleanup errors.
+    }
     for (const name of [BRANDED_LOGIN_ITEM_NAME, ...LEGACY_LOGIN_ITEM_NAMES]) {
       try {
         loginItemHost.setLoginItemSettings({ openAtLogin: false, name });

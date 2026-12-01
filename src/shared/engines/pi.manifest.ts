@@ -46,7 +46,7 @@ export const PI_MANIFEST = {
   worktreeForkNativeCwdSafe: false,
   hydratesRemoteCatalog: true,
   hydratesThinkingFallback: true,
-  slashPolicy: { commandSeparator: '/' },
+  slashPolicy: { commandSeparator: '/', nativeSlashTrailingSeed: 'skill-prefix' },
   cliPlanReading: (snap) => ({ version: snap.pi.version, installed: snap.pi.installed }),
   availableInSnapshot: (snap) => snap.pi?.installed ?? false,
   onboarding: {

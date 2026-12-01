@@ -21,6 +21,7 @@
   - `Alt+↑ / Alt+↓`：按侧栏可见顺序循环切换会话；`Alt+1-9` 跳转第 N 个会话（对齐侧栏 `applyFilter` 排序/筛选口径）；输入框里也可用不打断打字流，终端/编辑器让位
   - `Ctrl+L`：显式聚焦输入框（浏览器地址栏惯例）
   - `Ctrl+K`：中止当前回答（仅 running / awaiting / sending 中生效，跳过终端 kill-line）
+  - `Ctrl/Cmd+O`：临时切换**当前会话**的「标准 / 详细过程（CLI 风格）」（2026-12-01 新增，契约 746，详见 [04-03-conversation.md](04-03-conversation.md)）——只存在内存（`chatStore.foldProfileOverride[sessionId]`），不落盘，重启回到跟随设置；档位与设置里一致时覆盖键被删除；输入框内**允许生效并 `preventDefault`**（不插入字符），终端 / CodeMirror 内让位（它们有自己的 `Ctrl+O` 语义），store 级覆盖层打开时不生效；切换后 toast 提示「已切换为详细过程 / 标准折叠（仅本会话，临时）」。设置页键表 `shortcutToggleVerboseTranscript`，mac 渲染为 `Cmd+O`
   - 裸数字键 `1-9`：有待审批时应答第 n 个选项（ask_user 先滤 reject 项）；无 pending 落去打字聚焦照常输入
   - 打字即聚焦：可打印字符（`a-z`/`0-9`）非 IME 组合 → 路由进输入框插入（内部先聚焦）
   - `Esc`：有覆盖层/赛马全屏让位（弹层自身 Esc 优先）→ 有待审批 `dismissPending`（snooze 稍后决定）→ 否则焦点乒乓（输入框 ⇄ 消息滚动区按实际焦点判定）

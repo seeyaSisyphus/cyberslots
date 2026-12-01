@@ -183,6 +183,26 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       return messages;
     }
 
+    case 'text.continued': {
+      let next: UnifiedMessage[] | undefined;
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i]!;
+        if (
+          m.kind !== 'text' ||
+          m.planDoc ||
+          m.turnId !== event.turnId ||
+          m.messageId !== event.messageId ||
+          !m.text.trim()
+        ) {
+          continue;
+        }
+        if (m.continuedAfterStop === event.reason && !m.streaming) continue;
+        next ??= messages.slice();
+        next[i] = { ...m, streaming: false, continuedAfterStop: event.reason };
+      }
+      return next ?? messages;
+    }
+
     case 'tool.upsert': {
       // 既有工具卡的就地刷新（状态/进度更新）不插入新块 —— 不得动尾部文本段的
       // streaming：kimi 在正文流式输出途中会对仍在跑的工具高频推 tool_call_update，

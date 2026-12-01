@@ -69,6 +69,7 @@ export type CanonicalFrame =
   | { kind: 'text.delta'; turnId: number; text: string; messageId?: string }
   | { kind: 'thinking.delta'; turnId: number; text: string; durationMs?: number; messageId?: string }
   | { kind: 'thinking.promote'; turnId: number; text: string; messageId?: string }
+  | { kind: 'text.continued'; turnId: number; messageId: string; reason: 'todo_reminder' }
   | CanonicalToolUpsertFrame
   | { kind: 'plan.update'; turnId: number; entries: PlanEntry[]; sessionLevel?: boolean }
   | { kind: 'plan.document'; turnId: number; text: string; questionRequestId?: string }
@@ -222,6 +223,7 @@ export const IR_FRAME_KINDS = [
   'text.delta',
   'thinking.delta',
   'thinking.promote',
+  'text.continued',
   'tool.upsert',
   'plan.update',
   'plan.document',

@@ -10,7 +10,8 @@
 import { describe, expect, it } from 'vitest';
 
 import { applyOps, applyOpsTolerant, diffMessages, messagesDigest, type MessageOp } from './messageOps';
-import type { UnifiedMessage } from './types';
+import { foldMessages } from './messageFold';
+import type { EngineEvent, UnifiedMessage } from './types';
 
 /** 最简消息构造（kind='text' 变体的必填字段全集）。 */
 function mk(id: string, text = 'x'): UnifiedMessage {
@@ -468,5 +469,29 @@ describe('patchTool 增量 op（500KB+ 子代理工具卡防写放大）', () =>
     const replayed = applyOps([base], JSON.parse(JSON.stringify(ops)) as MessageOp[]);
     expect(replayed).toEqual([next]);
     expect((replayed[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content?.progress?.transcript).toHaveLength(3);
+  });
+
+  it('text.continued + plan.update 增量往返恒等且不重排：长正文仅单次 put，planEntriesEqual 零额外 op', () => {
+    let seq = 0;
+    const ctx = { now: () => 1000 + seq, uuid: () => `id-${seq++}` };
+    const entries = [{ content: 'todo-1', status: 'pending' as const }];
+    const longBody = '主方案正文'.repeat(400);
+
+    let prev = foldMessages([], { type: 'plan.update', turnId: 1, entries } as EngineEvent, ctx);
+    prev = foldMessages(prev, { type: 'text.delta', turnId: 1, text: longBody, messageId: 'msg-324' } as EngineEvent, ctx);
+
+    const afterContinued = foldMessages(
+      prev,
+      { type: 'text.continued', turnId: 1, messageId: 'msg-324', reason: 'todo_reminder' } as EngineEvent,
+      ctx,
+    );
+    const ops1 = expectRoundtrip(prev, afterContinued);
+    expect(ops1).toHaveLength(1);
+    expect(ops1[0]!.op).toBe('put');
+    expect(afterContinued[1]).toMatchObject({ streaming: false, continuedAfterStop: 'todo_reminder' });
+
+    // 紧接相同待办的 plan.update：零 op、原引用返回
+    const afterPlan = foldMessages(afterContinued, { type: 'plan.update', turnId: 1, entries } as EngineEvent, ctx);
+    expect(diffMessages(afterContinued, afterPlan)).toEqual([]);
   });
 });

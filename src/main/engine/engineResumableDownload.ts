@@ -64,6 +64,8 @@ export interface DownloadOptions {
   stallTimeoutMs?: number;
   /** 内部：坏 206 已经重启过一次（防止无限递归）。 */
   _retried?: boolean;
+  /** 内部：416 已按新分片重试过一次。 */
+  _retried416?: boolean;
 }
 
 export interface DownloadResult {
@@ -426,11 +428,12 @@ async function seedHashWithPrefix(path: string, bytes: number): Promise<Hash> {
   return hash;
 }
 
-function removeQuietly(path: string): void {
+function removeQuietly(path: string): boolean {
   try {
     rmSync(path, { force: true });
+    return !existsSync(path);
   } catch {
-    /* 残留文件清不掉不该阻断主流程 */
+    return false;
   }
 }
 
@@ -520,15 +523,19 @@ export async function downloadWithResume(opts: DownloadOptions): Promise<Downloa
       }
       throw new Error('download redirected to an untrusted host');
     }
+    if (res.status === 416 && opts._retried416) {
+      throw new Error('download failed: HTTP 416 persisted after one full retry');
+    }
     if (res.status === 416 && have > 0) {
-      // 分片与服务端不一致（例如资产被重新发布）：清掉重来一次。
+      // 分片与服务端不一致（例如资产被重新发布）：确认清掉后只重来一次。
       try {
         await res.body?.cancel();
       } catch {
         /* 已关闭 */
       }
-      removeQuietly(partPath);
-      return downloadWithResume({ ...opts, signal });
+      if (opts._retried416) throw new Error('download failed: HTTP 416 persisted after one full retry');
+      if (!removeQuietly(partPath)) throw new Error('download failed: cannot remove stale partial file before retrying HTTP 416');
+      return downloadWithResume({ ...opts, signal, _retried416: true });
     }
     if (!res.ok || !res.body) {
       try {

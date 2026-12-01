@@ -77,7 +77,7 @@ function makeSession(over: Partial<SessionSummary> = {}): SessionSummary {
     title: 'mobile-agy',
     cwd: '/repo',
     chatMode: 'chat',
-    modelId: 'gemini-4-hydrogen',
+    modelId: 'gemini-4-neon',
     antigravityAccountSlot: 1,
     permissionMode: 'default',
     planMode: false,
@@ -341,6 +341,106 @@ describe('SessionComposerFooter · Antigravity 会话选项切号', () => {
     });
     await flushMicrotasks();
     expect(callMock).toHaveBeenCalledWith('antigravity.accountRefresh', { slot: 3 }, 60_000);
+  });
+
+  it('Hydrogen 会话对仅含 Hydrogen 的非 3P 账号放行展示额度并允许切入，Neon 对无该模型的 Trial Pro 提示不支持', async () => {
+    const hydrogenPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 7,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 7,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'paid7@example.com',
+          quota: {
+            queriedAt: FRESH_AT,
+            windows: [
+              { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+              { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            ],
+          },
+        },
+        {
+          slot: 13,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'member@example.com',
+          usageModels: { gemini: ['Gemini 4 Hydrogen'] },
+          quota: {
+            queriedAt: FRESH_AT,
+            windows: [
+              { channel: 'gemini', window: '5h', remainingFraction: 1 },
+              { channel: 'gemini', window: 'weekly', remainingFraction: 0.51 },
+            ],
+          },
+        },
+        {
+          slot: 15,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'trial15@example.com',
+          usageModels: {
+            gemini: ['Gemini 4 Hydrogen'],
+            thirdParty: ['Claude Opus 4.6'],
+          },
+          quota: {
+            queriedAt: FRESH_AT,
+            windows: [
+              { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+              { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            ],
+          },
+        },
+      ],
+    };
+    callMock.mockImplementation(async (method) => {
+      if (method === 'antigravity.accounts') return hydrogenPool;
+      return {};
+    });
+
+    const container = renderFooter(makeSession({ antigravityAccountSlot: 7, modelId: 'gemini-4-hydrogen' }));
+    await flushMicrotasks();
+    const triggerBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('#7'),
+    )!;
+    await act(async () => {
+      triggerBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    const bodyButtons = Array.from(document.body.querySelectorAll('button'));
+    const slot13 = bodyButtons.find((b) => (b.textContent ?? '').includes('member@example.com'));
+    expect(slot13?.disabled).toBe(false);
+    expect(slot13?.textContent).not.toContain('当前模型需要 Pro 会员');
+    expect(slot13?.textContent).toContain('51%');
+
+    // 重新挂载为 gemini-4-neon 会话：#13 禁选提示需 Pro 会员，#15 禁选提示不支持该模型
+    for (const r of roots.splice(0)) act(() => r.unmount());
+    document.body.innerHTML = '';
+    clearAntigravityPoolCache(client.call);
+
+    const neonContainer = renderFooter(makeSession({ antigravityAccountSlot: 7, modelId: 'gemini-4-neon' }));
+    await flushMicrotasks();
+    const neonTrigger = Array.from(neonContainer.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('#7'),
+    )!;
+    await act(async () => {
+      neonTrigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    const neonButtons = Array.from(document.body.querySelectorAll('button'));
+    const slot13Neon = neonButtons.find((b) => (b.textContent ?? '').includes('member@example.com'));
+    const slot15Neon = neonButtons.find((b) => (b.textContent ?? '').includes('trial15@example.com'));
+    expect(slot13Neon?.disabled).toBe(true);
+    expect(slot13Neon?.textContent).toContain('当前模型需要 Pro 会员');
+    expect(slot15Neon?.disabled).toBe(true);
+    expect(slot15Neon?.textContent).toContain('当前账号不支持该模型');
   });
 
   it('单账号模式隐藏切号文案但提供只读「当前账号」入口与单值木桶/低额度倒计时展示', async () => {

@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -375,13 +376,30 @@ describe('lock-guard：打包目标目录占用判据', () => {
   });
 
   describe('inspectOutputDirOccupancy / assertOutputDirFree（端到端，注入进程清单）', () => {
-    it('目录不存在 → exists=false（不抛、不误判占用）', () => {
+    it('目录不存在且无占用进程 → exists=false（不抛、不误判占用）', () => {
       const { root } = makeRepo();
       try {
         rmSync(join(root, 'dist'), { recursive: true, force: true });
         const r = inspectOutputDirOccupancy(root, { collect: withProcesses([]) });
         expect(r.exists).toBe(false);
+        expect(r.occupants).toEqual([]);
         expect(evaluateOccupancy(r).blocked).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('★ 目录不存在但仍有幽灵进程从旧目录路径运行 → 仍阻断（防止目录被掏空后放行）', () => {
+      const { root, outDir } = makeRepo();
+      try {
+        rmSync(join(root, 'dist'), { recursive: true, force: true });
+        const collect = withProcesses([proc(9876, join(outDir, 'CyberSlots.exe'), 'CyberSlots')]);
+        const r = inspectOutputDirOccupancy(root, { collect });
+        expect(r.exists).toBe(false);
+        expect(r.probed).toBe(0);
+        expect(r.occupants).toHaveLength(1);
+        expect(evaluateOccupancy(r).blocked).toBe(true);
+        expect(() => assertOutputDirFree(root, { collect, log: () => {} })).toThrow(/正从目标目录运行/u);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
@@ -506,6 +524,26 @@ describe('lock-guard：打包目标目录占用判据', () => {
       expect(() => appOutDirFrom(resolve('/repo'), { platform: 'plan9' })).toThrow(/未知打包平台：plan9/u);
     });
 
+    it('★ CLI --check --mac --x64 按 x64 探测 dist/mac 目录，默认 --check --mac 覆盖双架构', () => {
+      const rX64 = spawnSync(
+        process.execPath,
+        [join(ROOT, 'scripts', 'lock-guard.mjs'), '--check', '--mac', '--x64'],
+        { cwd: ROOT, encoding: 'utf8' },
+      );
+      expect(rX64.status).toBe(0);
+      expect(rX64.stdout).toContain(join('dist', 'mac'));
+      expect(rX64.stdout).not.toContain(join('dist', 'mac-arm64'));
+
+      const rBoth = spawnSync(
+        process.execPath,
+        [join(ROOT, 'scripts', 'lock-guard.mjs'), '--check', '--mac'],
+        { cwd: ROOT, encoding: 'utf8' },
+      );
+      expect(rBoth.status).toBe(0);
+      expect(rBoth.stdout).toContain(join('dist', 'mac-arm64'));
+      expect(rBoth.stdout).toContain(join('dist', 'mac'));
+    });
+
     it('★ Linux 占用必须阻断：进程正从 <output>/linux-unpacked 运行 → 抛错（此前探的是 win-unpacked → 假绿）', () => {
       const root = makeTwoPlatformRepo();
       try {
@@ -576,5 +614,29 @@ describe('lock-guard：打包目标目录占用判据', () => {
       expect(got.error).toContain('EPERM');
       expect(got.processes).toEqual([]);
     });
+  });
+
+  it('★ 目标目录不存在且扫描故障时，blockOnScanError=true 必须阻断而非早退放行', () => {
+    const root = mkdtempSync(join(tmpdir(), 'cs-lockguard-missing-scanerr-'));
+    try {
+      const logs: string[] = [];
+      const collect = () => ({ processes: [], error: 'PowerShell unavailable', note: [] });
+      expect(() =>
+        assertOutputDirFree(root, {
+          collect,
+          blockOnScanError: true,
+          log: (m: unknown) => logs.push(String(m)),
+        }),
+      ).toThrow(/PowerShell unavailable/u);
+      expect(() =>
+        assertOutputDirFree(root, {
+          collect,
+          blockOnScanError: false,
+          log: (m: unknown) => logs.push(String(m)),
+        }),
+      ).not.toThrow();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

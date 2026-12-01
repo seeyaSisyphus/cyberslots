@@ -3,7 +3,8 @@
  * 桌面端 `+` 菜单手动切号回归契约：
  * - 入口严格只在 `+` 菜单内，绝不渲染在主工具栏外侧；
  * - 仅多账号 Antigravity 对话可见（非 agy 或单账号模式均不出现）；
- * - Pro 模型（如 gemini-4-hydrogen）对已坐实无 Pro 通道的账号禁选并给原因；
+ * - Pro 模型（如 gemini-4-neon）对已坐实无 Pro 通道的账号禁选并给原因；
+ * - 基础模型（如 gemini-4-hydrogen）对仅含 Hydrogen 的非 3P 账号正常放行；
  * - 会话运行中（busy）展示提示并禁止切换，防止静默丢回合现场；
  * - 选择目标账号后调用 sessionSwitchAntigravityAccount(sessionId, slot) 并更新当前会话。
  */
@@ -43,7 +44,7 @@ const multiPool: AntigravityAccountPoolSnapshot = {
       isolated: true,
       configured: true,
       status: 'ready',
-      email: 'pro.member@gmail.com',
+      email: 'pro.member@example.com',
       quota: {
         queriedAt: FRESH_AT,
         windows: [
@@ -73,7 +74,7 @@ function makeSession(over: Partial<SessionMeta> = {}): SessionMeta {
     title: 'agy-chat',
     cwd: '',
     chatMode: 'chat',
-    modelId: 'gemini-4-hydrogen',
+    modelId: 'gemini-4-neon',
     antigravityAccountSlot: 1,
     permissionMode: 'default',
     planMode: false,
@@ -131,7 +132,7 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
       ui: {
         [SID]: {
           messages: [],
-          models: { current: 'gemini-4-hydrogen', available: ['gemini-4-hydrogen', 'old-model'] },
+          models: { current: 'gemini-4-neon', available: ['gemini-4-neon', 'gemini-4-hydrogen', 'old-model'] },
           modes: { current: 'default', available: ['default'], planMode: false },
           thinking: { current: 'high', available: ['low', 'high'] },
           commands: [],
@@ -362,6 +363,119 @@ describe('AddMenu · Antigravity 按对话手动切号', () => {
     expect(slot3Btn?.textContent).toContain('当前账号缺少该模型通道权限');
     expect(slot3Btn?.parentElement?.tagName).toBe('SPAN');
     expect(slot3Btn?.parentElement?.className).toContain('block w-full');
+  });
+
+  it('Hydrogen 会话放行仅含 Hydrogen 的非 3P 账号，高阶模型按 model-unsupported / pro-missing 精准提示', async () => {
+    const hydrogenPool: AntigravityAccountPoolSnapshot = {
+      activeSlot: 7,
+      queriedAt: FRESH_AT,
+      multiAccountSupported: true,
+      accounts: [
+        {
+          slot: 7,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'paid7@example.com',
+          quota: {
+            queriedAt: FRESH_AT,
+            windows: [
+              { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+              { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            ],
+          },
+        },
+        {
+          slot: 13,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'member@example.com',
+          usageModels: { gemini: ['Gemini 4 Hydrogen'] },
+          quota: {
+            queriedAt: FRESH_AT,
+            windows: [
+              { channel: 'gemini', window: '5h', remainingFraction: 1 },
+              { channel: 'gemini', window: 'weekly', remainingFraction: 0.51 },
+            ],
+          },
+        },
+        {
+          slot: 15,
+          isolated: true,
+          configured: true,
+          status: 'ready',
+          email: 'trial15@example.com',
+          usageModels: {
+            gemini: ['Gemini 4 Hydrogen'],
+            thirdParty: ['Claude Opus 4.6'],
+          },
+          quota: {
+            queriedAt: FRESH_AT,
+            windows: [
+              { channel: 'thirdParty', window: '5h', remainingFraction: 1 },
+              { channel: 'gemini', window: '5h', remainingFraction: 1 },
+            ],
+          },
+        },
+      ],
+    };
+    (window.cyberslots.antigravityAccountsGet as ReturnType<typeof vi.fn>).mockResolvedValue(hydrogenPool);
+    useChatStore.setState({
+      sessions: [makeSession({ antigravityAccountSlot: 7, modelId: 'gemini-4-hydrogen' })],
+      ui: {
+        [SID]: {
+          messages: [],
+          models: { current: 'gemini-4-hydrogen', available: ['gemini-4-hydrogen', 'gemini-4-neon'] },
+          modes: { current: 'default', available: ['default'], planMode: false },
+          thinking: undefined,
+          commands: [],
+          lastActivityAt: 0,
+        },
+      },
+    });
+    const container = mountMenu();
+    const plus = container.querySelector('button');
+    await act(async () => {
+      plus?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+    const menuTrigger = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('切换账号'),
+    );
+    await act(async () => {
+      menuTrigger?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await flushMicrotasks();
+
+    const slot13Btn = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('#13'),
+    );
+    expect(slot13Btn?.disabled).toBe(false);
+    expect(slot13Btn?.textContent).not.toContain('当前模型需要 Pro 会员');
+    expect(slot13Btn?.textContent).toContain('51%');
+
+    // 切到高阶模型 gemini-4-neon：#13 提示需 Pro 会员，有 3P 但无 Neon 的 #15 提示不支持该模型
+    act(() => {
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.map((item) => (item.id === SID ? { ...item, modelId: 'gemini-4-neon' } : item)),
+        ui: {
+          ...s.ui,
+          [SID]: { ...s.ui[SID]!, models: { current: 'gemini-4-neon', available: ['gemini-4-hydrogen', 'gemini-4-neon'] } },
+        },
+      }));
+    });
+    await flushMicrotasks();
+    const slot13Neon = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('#13'),
+    );
+    const slot15Neon = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('#15'),
+    );
+    expect(slot13Neon?.disabled).toBe(true);
+    expect(slot13Neon?.textContent).toContain('当前模型需要 Pro 会员');
+    expect(slot15Neon?.disabled).toBe(true);
+    expect(slot15Neon?.textContent).toContain('当前账号不支持该模型');
   });
 
   it('透传 prioritySlot、展示 stale 标记、支持单槽点击刷新并实时响应渐进推送', async () => {

@@ -53,8 +53,12 @@ vi.mock('./hostToolsBridge', () => ({
   },
 }));
 
-import type { EngineEvent, PermissionMode } from '@shared/types';
+import type { EngineEvent, PermissionMode, UnifiedMessage } from '@shared/types';
 import { parseCompaction } from '@shared/compaction';
+import { foldMessages } from '@shared/messageFold';
+import { buildRenderItems } from '@shared/streamItems';
+import { buildTurnConclusions } from '@shared/turnFold';
+import { toRemoteMessages } from '../../remote/settingsProjection';
 
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
@@ -1816,5 +1820,160 @@ describe('OmpAdapter 引导中遇主动停止与看门狗隔离', () => {
 
     emitFrame(promptResultOk(promptId));
     await p;
+  });
+
+  it('★ 真实 todowrite/wire 线序端到端回归：完整方案 stop → todo_reminder → todo → 补充说明，双端折叠与结论完整保留', async () => {
+    const { adapter, emitFrame, events, transport } = await makeAdapter();
+    const p = adapter.prompt('给出完整方案');
+    await flush();
+    const promptId = String(transport.requests.find((r) => r.type === 'prompt')!.id);
+
+    // 1) 前置真实工具调用（Bash）
+    emitFrame({ type: 'agent_start' });
+    emitFrame({ type: 'turn_start' });
+    emitFrame({ type: 'tool_execution_start', toolCallId: 'tc-bash', toolName: 'bash', args: { command: 'ls' } });
+    emitFrame({ type: 'tool_execution_end', toolCallId: 'tc-bash', toolName: 'bash', result: { content: [{ type: 'text', text: 'ok' }] }, isError: false });
+
+    // 2) 主方案：thinking(msg-324) + 完整方案正文(msg-324, stop) → turn_end
+    const fullPlan = '方案已按评审意见修订完毕。\n\n## 一、核心结论\n完整 7475 字方案主体';
+    emitFrame({ type: 'message_update', messageId: 'msg-324', assistantMessageEvent: { type: 'thinking_delta', delta: '主方案思考' } });
+    emitFrame({ type: 'message_update', messageId: 'msg-324', assistantMessageEvent: { type: 'text_delta', delta: fullPlan } });
+    emitFrame({
+      type: 'message_end',
+      messageId: 'msg-324',
+      message: {
+        role: 'assistant',
+        stopReason: 'stop',
+        content: [
+          { type: 'thinking', thinking: '主方案思考' },
+          { type: 'text', text: fullPlan },
+        ],
+      },
+    });
+    emitFrame({ type: 'turn_end', message: { role: 'assistant', stopReason: 'stop', duration: 200 } });
+
+    // 3) 引擎注入 todo_reminder + 非终态 agent_end → 同一回合内续跑清理 todo + 输出补充说明
+    const pendingTodos = [{ content: '按阻断/主要意见修订并复审', status: 'pending' }];
+    emitFrame({ type: 'todo_reminder', todos: pendingTodos, attempt: 1, maxAttempts: 3 });
+    emitFrame({ type: 'agent_end', isTerminal: false, yielded: false });
+    emitFrame({ type: 'agent_start' });
+    emitFrame({ type: 'turn_start' });
+
+    emitFrame({ type: 'message_update', messageId: 'msg-325', assistantMessageEvent: { type: 'thinking_delta', delta: '清理过期 todo' } });
+    emitFrame({
+      type: 'message_end',
+      messageId: 'msg-325',
+      message: {
+        role: 'assistant',
+        stopReason: 'toolUse',
+        content: [
+          { type: 'thinking', thinking: '清理过期 todo' },
+          { type: 'toolCall', id: 'tc-todo', name: 'todo', arguments: { op: 'done' } },
+        ],
+      },
+    });
+    emitFrame({ type: 'tool_execution_start', toolCallId: 'tc-todo', toolName: 'todo', args: { op: 'done' } });
+    emitFrame({ type: 'tool_execution_end', toolCallId: 'tc-todo', toolName: 'todo', result: { content: [{ type: 'text', text: 'Remaining items: none.' }] }, isError: false });
+
+    const supplement = '已完成。方案正文与评审留痕已在上一条回复交付，以下为补齐补充。';
+    emitFrame({ type: 'message_update', messageId: 'msg-327', assistantMessageEvent: { type: 'text_delta', delta: supplement } });
+    emitFrame({
+      type: 'message_end',
+      messageId: 'msg-327',
+      message: {
+        role: 'assistant',
+        stopReason: 'stop',
+        content: [{ type: 'text', text: supplement }],
+      },
+    });
+    emitFrame({ type: 'turn_end', message: { role: 'assistant', stopReason: 'stop', duration: 80 } });
+    emitFrame({ type: 'agent_end', isTerminal: true, yielded: true });
+    emitFrame(promptResultOk(promptId));
+    await p;
+
+    // text.continued 必须先于 plan.update 到达
+    const continuedIdx = events.findIndex((e) => e.type === 'text.continued');
+    const planIdx = events.findIndex((e) => e.type === 'plan.update');
+    expect(continuedIdx).toBeGreaterThanOrEqual(0);
+    expect(planIdx).toBeGreaterThan(continuedIdx);
+    expect(events[continuedIdx]).toEqual({
+      type: 'text.continued',
+      turnId: 1,
+      messageId: 'msg-324',
+      reason: 'todo_reminder',
+    });
+
+    // 真实折叠 + 远程投影 + 双端 buildRenderItems / buildTurnConclusions 校验
+    let seq = 0;
+    let messages: UnifiedMessage[] = [];
+    for (const ev of events) {
+      messages = foldMessages(messages, ev, { now: () => 1000 + seq, uuid: () => `u-${seq++}` });
+    }
+    const desktopItems = buildRenderItems(messages);
+    const desktopVisibleTexts = desktopItems.flatMap((it) =>
+      it.type === 'msg' && it.msg.kind === 'text' ? [it.msg.text] : [],
+    );
+    expect(desktopVisibleTexts).toEqual([fullPlan, supplement]);
+    const worked = desktopItems.find((it) => it.type === 'worked');
+    expect(worked?.type).toBe('worked');
+    if (worked?.type === 'worked') {
+      const innerKinds = worked.items.map((it) => (it.type === 'tools' ? 'tools' : it.type === 'msg' ? it.msg.kind : 'worked'));
+      expect(innerKinds).toContain('tools');
+      expect(innerKinds).toContain('thinking');
+      expect(innerKinds).not.toContain('text');
+    }
+
+    const remoteMsgs = toRemoteMessages(messages);
+    const mobileItems = buildRenderItems(remoteMsgs);
+    const mobileVisibleTexts = mobileItems.flatMap((it) =>
+      it.type === 'msg' && it.msg.kind === 'text' ? [it.msg.text] : [],
+    );
+    expect(mobileVisibleTexts).toEqual([fullPlan, supplement]);
+
+    const turnEnd = messages.find((m) => m.kind === 'turn_end')!;
+    expect(buildTurnConclusions(messages).get(turnEnd.id)).toBe(`${fullPlan}\n\n${supplement}`);
+    expect(buildTurnConclusions(remoteMsgs).get(turnEnd.id)).toBe(`${fullPlan}\n\n${supplement}`);
+
+    // 连续 Reminder 2/3（plan entries 不变）也会给第二段 stop 正文落标且双方均保留
+    const secondAdapter = await makeAdapter();
+    const p2 = secondAdapter.adapter.prompt('多次提醒');
+    await flush();
+    const pid2 = String(secondAdapter.transport.requests.find((r) => r.type === 'prompt')!.id);
+    secondAdapter.emitFrame({ type: 'agent_start' });
+    secondAdapter.emitFrame({ type: 'message_update', messageId: 'r1', assistantMessageEvent: { type: 'text_delta', delta: '交付一' } });
+    secondAdapter.emitFrame({ type: 'message_end', messageId: 'r1', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '交付一' }] } });
+    secondAdapter.emitFrame({ type: 'todo_reminder', todos: pendingTodos, attempt: 1, maxAttempts: 3 });
+    secondAdapter.emitFrame({ type: 'message_update', messageId: 'r2', assistantMessageEvent: { type: 'text_delta', delta: '交付二' } });
+    secondAdapter.emitFrame({ type: 'message_end', messageId: 'r2', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '交付二' }] } });
+    secondAdapter.emitFrame({ type: 'todo_reminder', todos: pendingTodos, attempt: 2, maxAttempts: 3 });
+    secondAdapter.emitFrame({ type: 'message_update', messageId: 'r3', assistantMessageEvent: { type: 'thinking_delta', delta: '最终收口思考' } });
+    secondAdapter.emitFrame({ type: 'message_update', messageId: 'r3', assistantMessageEvent: { type: 'text_delta', delta: '最终补充' } });
+    secondAdapter.emitFrame({
+      type: 'message_end',
+      messageId: 'r3',
+      message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'thinking', thinking: '最终收口思考' }, { type: 'text', text: '最终补充' }] },
+    });
+    secondAdapter.emitFrame(promptResultOk(pid2));
+    await p2;
+    expect(secondAdapter.events.filter((e) => e.type === 'text.continued')).toHaveLength(2);
+    let msgs2: UnifiedMessage[] = [];
+    for (const ev of secondAdapter.events) {
+      msgs2 = foldMessages(msgs2, ev, { now: () => 2000 + seq, uuid: () => `u2-${seq++}` });
+    }
+    expect(
+      buildRenderItems(msgs2).flatMap((it) => (it.type === 'msg' && it.msg.kind === 'text' ? [it.msg.text] : [])),
+    ).toEqual(['交付一', '交付二', '最终补充']);
+
+    // 正常回合（无 todo_reminder）：零 text.continued 事件
+    const cleanAdapter = await makeAdapter();
+    const p3 = cleanAdapter.adapter.prompt('普通问答');
+    await flush();
+    const pid3 = String(cleanAdapter.transport.requests.find((r) => r.type === 'prompt')!.id);
+    cleanAdapter.emitFrame({ type: 'agent_start' });
+    cleanAdapter.emitFrame({ type: 'message_update', messageId: 'c1', assistantMessageEvent: { type: 'text_delta', delta: '正常答复' } });
+    cleanAdapter.emitFrame({ type: 'message_end', messageId: 'c1', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '正常答复' }] } });
+    cleanAdapter.emitFrame(promptResultOk(pid3));
+    await p3;
+    expect(cleanAdapter.events.some((e) => e.type === 'text.continued')).toBe(false);
   });
 });

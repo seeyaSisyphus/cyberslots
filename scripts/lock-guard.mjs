@@ -62,6 +62,7 @@ import {
   appOutDirNameFor,
   nativeUnpackedEntriesFor,
   packTargetFor,
+  resolveEffectiveArchs,
   resolvePackTarget,
   unpackedEntryCandidates,
 } from './pack-target.mjs';
@@ -477,19 +478,19 @@ export function inspectOutputDirOccupancy(
   { collect = collectProcesses, platform = DEFAULT_PACK_TARGET.platform, configFile, arch } = {},
 ) {
   const outDir = appOutDirFrom(root, { platform, configFile, arch });
-  if (!existsSync(outDir)) {
-    return { outDir, platform, exists: false, occupants: [], locked: [], probed: 0, missing: 0, scan: { count: 0, error: null, note: [] } };
-  }
+  const dirExists = existsSync(outDir);
+  // 即使输出目录已被删（Linux/macOS 允许 unlink 运行中的二进制），仍必须扫描进程以拦住持锁幽灵实例；
+  // 只有基于文件改名的锁探测在目录不存在时跳过。
   const scan = collect();
   const occupants = decideOutputDirOccupancy({ outDir, processes: scan.processes });
-  // 主判据已经证实被占用时**不再做改名探测**：阻断理由已充分，没必要；更重要的是别在应用
-  // 正在运行时去动它的文件 —— 探针会瞬时改名 `icudtl.dat` 这类「可改名」文件，恰逢新进程
-  // 启动就可能读不到（窗口极小，但这是可以零成本避开的）。
-  const probe = occupants.length > 0 ? { locked: [], probed: 0, missing: 0 } : probeRenameLocks(outDir, probeTargets(outDir, platform, arch));
+  const probe =
+    !dirExists || occupants.length > 0
+      ? { locked: [], probed: 0, missing: 0 }
+      : probeRenameLocks(outDir, probeTargets(outDir, platform, arch));
   return {
     outDir,
     platform,
-    exists: true,
+    exists: dirExists,
     occupants,
     locked: probe.locked,
     probed: probe.probed,
@@ -563,8 +564,8 @@ export function assertOutputDirFree(
   const report = inspectOutputDirOccupancy(root, { collect, platform, configFile, arch });
   const target = packTargetFor(platform);
   log(`[lock-guard] 目标：${target.label} 产物 ${report.outDir}（配置 ${target.configFile}）`);
-  if (!report.exists) {
-    log(`[lock-guard] 目标目录不存在（${report.outDir}），跳过占用探测`);
+  if (!report.exists && report.occupants.length === 0 && !report.scan.error) {
+    log(`[lock-guard] 目标目录不存在（${report.outDir}），跳过文件锁探测（进程比对 ${report.scan.count} 条无占用）`);
     return report;
   }
   const verdict = evaluateOccupancy(report, { blockOnScanError });
@@ -920,7 +921,11 @@ if (isDirectExecution(import.meta.url, process.argv[1])) {
     runSelftest();
   } else if (process.argv.includes('--check')) {
     try {
-      assertOutputDirFree(ROOT, resolvePackTarget(process.argv.slice(2)));
+      const cliArgs = process.argv.slice(2);
+      const target = resolvePackTarget(cliArgs);
+      for (const arch of resolveEffectiveArchs(target, cliArgs)) {
+        assertOutputDirFree(ROOT, { platform: target.platform, configFile: target.configFile, arch });
+      }
       console.log('[lock-guard] 通过');
     } catch (err) {
       console.error(`\n[lock-guard] ${err instanceof Error ? err.message : String(err)}`);

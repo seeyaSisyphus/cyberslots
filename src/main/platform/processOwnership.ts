@@ -1,0 +1,331 @@
+/**
+ * processOwnership.ts — macOS 受管后台子进程归属登记台账（`userData/darwin-managed-children.json`）。
+ *
+ * 为什么需要登记台账（R1-H2）：
+ *   macOS 上其它 IDE（Cursor / VS Code / 终端）也会运行 `codex app-server`、`opencode serve`
+ *   或 `kimi acp`，且父进程退出后均会 re-parent 到 PID 1。仅靠命令行正则 + 无父进程判定，
+ *   会在 CyberSlots 启动孤儿清扫时误杀其它工具的合法子进程。
+ *   本模块在本程序实际 spawn 长期/孤儿敏感子进程时落盘记录 `{ pid, ppid, parentIdentity, childIdentity, pathHint, kind }`
+ *   （`identity` 取 `/bin/ps -p <pid> -o lstart=` 启动时间戳），退出时摘除。
+ *   启动期孤儿清扫严格以本台账 + `lstart` 身份比对 + 原父进程死亡/复用复核为唯一击杀依据，fail-closed。
+ */
+
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+import { log } from '../log/logger';
+import { writeJsonAtomicSync } from '../util/atomicFile';
+import { identity as readProcessIdentityAsync, readDarwinProcessIdentitySync } from './processIdentity';
+
+export { readDarwinProcessIdentitySync } from './processIdentity';
+
+export const DARWIN_MANAGED_CHILDREN_FILE = 'darwin-managed-children.json';
+
+export interface ManagedChildRecord {
+  pid: number;
+  ppid: number;
+  parentIdentity: string;
+  childIdentity: string;
+  pathHint: string;
+  kind: string;
+  createdAt: number;
+}
+
+export interface RegisterManagedChildInput {
+  pid: number;
+  ppid?: number;
+  pathHint: string;
+  kind: string;
+  parentIdentity?: string;
+  childIdentity?: string;
+  filePath?: string;
+}
+
+let registryDir: string | undefined;
+let cachedSelfIdentity: { pid: number; value: string } | undefined;
+let writeQueue: Promise<void> = Promise.resolve();
+const activeRegistrations = new Set<number>();
+const pendingUnregisters = new Set<number>();
+
+/** 由主进程启动期 `resolveUserDataDir()` 之后立即初始化一次；纯 Node 单测可不设并走显式 `filePath`。 */
+export function initManagedChildrenRegistry(userDataDir: string | undefined): void {
+  const trimmed = userDataDir?.trim();
+  registryDir = trimmed || undefined;
+}
+
+/** 获取当前登记台账文件路径（未初始化返回 undefined）。 */
+export function getManagedChildrenRegistryPath(): string | undefined {
+  return registryDir ? join(registryDir, DARWIN_MANAGED_CHILDREN_FILE) : undefined;
+}
+
+function resolveSelfIdentity(ppid: number): string | undefined {
+  if (cachedSelfIdentity?.pid === ppid) return cachedSelfIdentity.value;
+  const id = readDarwinProcessIdentitySync(ppid);
+  if (id) cachedSelfIdentity = { pid: ppid, value: id };
+  return id;
+}
+
+function isValidRecord(item: unknown): item is ManagedChildRecord {
+  if (!item || typeof item !== 'object') return false;
+  const r = item as Partial<ManagedChildRecord>;
+  return (
+    typeof r.pid === 'number' &&
+    Number.isInteger(r.pid) &&
+    r.pid > 1 &&
+    typeof r.ppid === 'number' &&
+    Number.isInteger(r.ppid) &&
+    r.ppid > 0 &&
+    typeof r.parentIdentity === 'string' &&
+    r.parentIdentity.length > 0 &&
+    typeof r.childIdentity === 'string' &&
+    r.childIdentity.length > 0 &&
+    typeof r.pathHint === 'string' &&
+    typeof r.kind === 'string' &&
+    typeof r.createdAt === 'number'
+  );
+}
+
+function readRecordsDetailed(filePath: string | undefined): {
+  corrupt: boolean;
+  records: ManagedChildRecord[];
+} {
+  if (!filePath || !existsSync(filePath)) return { corrupt: false, records: [] };
+  try {
+    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+    if (!Array.isArray(raw)) return { corrupt: true, records: [] };
+    return { corrupt: false, records: raw.filter(isValidRecord) };
+  } catch {
+    return { corrupt: true, records: [] };
+  }
+}
+
+function retainCorruptRegistryCopy(filePath: string): void {
+  if (!existsSync(filePath)) return;
+  const corruptCopy = `${filePath}.corrupt-${Date.now()}-${process.pid}`;
+  try {
+    renameSync(filePath, corruptCopy);
+    log.warn('platform.ownership', 'corrupt managed child registry preserved before reset', {
+      filePath,
+      corruptCopy,
+    });
+  } catch (err) {
+    log.warn('platform.ownership', 'failed to preserve corrupt managed child registry copy', { filePath }, err);
+  }
+}
+
+const LOCK_TIMEOUT_MS = 1_500;
+const LOCK_STALE_MS = 5_000;
+const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+function readLockOwner(ownerFile: string): { token?: string; pid?: number; identity?: string } | undefined {
+  try {
+    return JSON.parse(readFileSync(ownerFile, 'utf8')) as { token?: string; pid?: number; identity?: string };
+  } catch {
+    return undefined;
+  }
+}
+
+function lockOwnerGone(owner: { pid?: number; identity?: string } | undefined): boolean {
+  if (!owner?.pid || !Number.isInteger(owner.pid) || owner.pid <= 0) return false;
+  try {
+    process.kill(owner.pid, 0);
+    if (!owner.identity) return false;
+    const current = readDarwinProcessIdentitySync(owner.pid, 100);
+    return current !== undefined && current !== owner.identity;
+  } catch (err) {
+    return (err as { code?: string }).code === 'ESRCH';
+  }
+}
+
+function reclaimRegistryLock(lockDir: string, ownerFile: string): boolean {
+  const owner = readLockOwner(ownerFile);
+  let emptyStale = false;
+  if (!owner) {
+    try {
+      emptyStale = Date.now() - statSync(lockDir).mtimeMs > LOCK_STALE_MS;
+    } catch {
+      return false;
+    }
+  }
+  if (!emptyStale && !lockOwnerGone(owner)) return false;
+  const stalePath = `${lockDir}.stale-${process.pid}-${Date.now()}`;
+  try {
+    renameSync(lockDir, stalePath);
+  } catch {
+    return false;
+  }
+  const movedOwner = readLockOwner(join(stalePath, 'owner.json'));
+  if (movedOwner?.token === owner?.token || (!owner && !movedOwner)) {
+    try { rmSync(stalePath, { recursive: true, force: true }); } catch { /* next process can retry */ }
+    return true;
+  }
+  try { renameSync(stalePath, lockDir); } catch { /* preserve the moved directory for diagnosis */ }
+  return false;
+}
+
+function withRegistryLockSync<T>(filePath: string, fn: () => T): T {
+  const lockDir = `${filePath}.lock`;
+  const ownerFile = join(lockDir, 'owner.json');
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  mkdirSync(dirname(filePath), { recursive: true });
+  const deadline = Date.now() + LOCK_TIMEOUT_MS;
+  let acquired = false;
+  while (!acquired && Date.now() < deadline) {
+    let created = false;
+    try {
+      mkdirSync(lockDir);
+      created = true;
+      writeJsonAtomicSync(ownerFile, { token, pid: process.pid, identity: resolveSelfIdentity(process.pid) });
+      acquired = true;
+      break;
+    } catch (err) {
+      if (created && !acquired) {
+        try { rmSync(lockDir, { recursive: true, force: true }); } catch { /* preserve evidence only if cleanup itself fails */ }
+      }
+      const code = (err as { code?: string }).code;
+      if (code !== 'EEXIST') throw err;
+      if (reclaimRegistryLock(lockDir, ownerFile)) continue;
+      Atomics.wait(SLEEP_BUF, 0, 0, 10);
+    }
+  }
+  if (!acquired) throw new Error(`managed child registry lock acquisition timed out: ${lockDir}`);
+  try {
+    return fn();
+  } finally {
+    try {
+      if (readLockOwner(ownerFile)?.token === token) rmSync(lockDir, { recursive: true, force: true });
+    } catch {
+      /* the lock may have been reclaimed only after its owner died */
+    }
+  }
+}
+
+/** 从磁盘读取当前登记台账；文件缺失/损坏返回空数组（fail-closed：宁可漏清也不乱杀）。 */
+export function readManagedChildRecords(filePath = getManagedChildrenRegistryPath()): ManagedChildRecord[] {
+  return readRecordsDetailed(filePath).records;
+}
+
+/** 同步覆盖写回台账（仅受锁保护的同步调用方使用）。 */
+export function writeManagedChildRecordsSync(
+  records: readonly ManagedChildRecord[],
+  filePath = getManagedChildrenRegistryPath(),
+): void {
+  if (!filePath) return;
+  try {
+    withRegistryLockSync(filePath, () => {
+      try {
+        mkdirSync(dirname(filePath), { recursive: true });
+        writeJsonAtomicSync(filePath, records);
+      } catch (err) {
+        log.warn('platform.ownership', 'failed to persist managed child records', { filePath }, err);
+      }
+    });
+  } catch (err) {
+    log.warn('platform.ownership', 'managed child registry lock unavailable; write skipped', { filePath }, err);
+  }
+}
+
+/** 在跨进程目录锁保护下执行「读—改—写」事务，损坏文件先留证备份再重置，防并发写入丢更新。 */
+export function updateManagedChildRecordsSync(
+  updater: (records: ManagedChildRecord[]) => ManagedChildRecord[] | null | undefined,
+  filePath = getManagedChildrenRegistryPath(),
+): void {
+  if (!filePath) return;
+  try {
+    withRegistryLockSync(filePath, () => {
+      const { corrupt, records } = readRecordsDetailed(filePath);
+      if (corrupt) retainCorruptRegistryCopy(filePath);
+      const next = updater(records);
+      if (!next) return;
+      try {
+        mkdirSync(dirname(filePath), { recursive: true });
+        writeJsonAtomicSync(filePath, next);
+      } catch (err) {
+        log.warn('platform.ownership', 'failed to persist updated managed child records', { filePath }, err);
+      }
+    });
+  } catch (err) {
+    log.warn('platform.ownership', 'managed child registry lock unavailable; update skipped', { filePath }, err);
+  }
+}
+
+function enqueueWrite(task: () => Promise<void> | void): void {
+  writeQueue = writeQueue
+    .then(() => task())
+    .catch((err) => {
+      log.warn('platform.ownership', 'managed child registry write failed', undefined, err);
+    });
+}
+
+/** 异步登记一个已 spawn 的受管子进程（仅 darwin 生效，除非显式传 `filePath` 供单测使用）。 */
+export function registerDarwinManagedChild(input: RegisterManagedChildInput): void {
+  if (process.platform !== 'darwin' && !input.filePath) return;
+  if (!Number.isInteger(input.pid) || input.pid <= 1) return;
+  const targetFile = input.filePath ?? getManagedChildrenRegistryPath();
+  if (!targetFile) return;
+
+  const ppid = input.ppid ?? process.pid;
+  pendingUnregisters.delete(input.pid);
+  activeRegistrations.add(input.pid);
+
+  enqueueWrite(async () => {
+    try {
+      if (pendingUnregisters.has(input.pid)) return;
+      const parentIdentity = input.parentIdentity ?? resolveSelfIdentity(ppid);
+      if (!parentIdentity) return;
+      let childIdentity = input.childIdentity ?? (await readProcessIdentityAsync(input.pid));
+      if (!childIdentity && !input.childIdentity) {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        childIdentity = await readProcessIdentityAsync(input.pid);
+      }
+      if (!childIdentity) {
+        log.warn('platform.ownership', 'managed child registration failed: identity unavailable after retry', {
+          pid: input.pid,
+          kind: input.kind,
+        });
+        return;
+      }
+      if (pendingUnregisters.has(input.pid)) return;
+
+      updateManagedChildRecordsSync((prev) => {
+        const next = prev.filter((r) => r.pid !== input.pid);
+        next.push({
+          pid: input.pid,
+          ppid,
+          parentIdentity,
+          childIdentity,
+          pathHint: input.pathHint,
+          kind: input.kind,
+          createdAt: Date.now(),
+        });
+        return next;
+      }, targetFile);
+    } finally {
+      activeRegistrations.delete(input.pid);
+      pendingUnregisters.delete(input.pid);
+    }
+  });
+}
+
+/** 异步从台账摘除已退出的受管子进程。 */
+export function unregisterDarwinManagedChild(pid: number, filePath?: string): void {
+  if (process.platform !== 'darwin' && !filePath) return;
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  const targetFile = filePath ?? getManagedChildrenRegistryPath();
+  if (!targetFile) return;
+
+  if (activeRegistrations.has(pid)) {
+    pendingUnregisters.add(pid);
+  }
+  enqueueWrite(() => {
+    updateManagedChildRecordsSync((prev) => {
+      const next = prev.filter((r) => r.pid !== pid);
+      return next.length !== prev.length ? next : null;
+    }, targetFile);
+  });
+}
+
+/** 仅单测：等待队列中的异步登记/摘除落盘完成。 */
+export function flushManagedChildRegistryForTest(): Promise<void> {
+  return writeQueue;
+}

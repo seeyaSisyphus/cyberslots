@@ -290,5 +290,25 @@ for k in invalid_inputs:
     expect(jxaSource).toContain('function finalizeCapturedJpeg(');
     expect(jxaSource).toContain('function setAxTimeout(');
     expect(jxaSource).toContain('delta === 0');
+
+    // R2-H1 / M2 / M4 / M5 / L7 回归守卫：
+    //  - .app 包一律经 /usr/bin/open 启动，不直调 resolveAppExecutable 绑进 sidecar 进程树；
+    //  - matchAxWindow 失配返回 null，不回退 axWins[0] 错激活窗口；
+    //  - pasteText 优先 non-clipboard Unicode 键入（<=400 字符不覆写剪贴板）；
+    //  - runCommand 用临时文件缓冲区替代同步 NSTask 死锁管道读取；
+    expect(jxaSource).not.toContain('resolveAppExecutable');
+    expect(jxaSource).toContain("'/usr/bin/open'");
+    expect(jxaSource).not.toContain('axWins[0]');
+    expect(jxaSource).toContain('function postUnicodeText(');
+    expect(jxaSource).toContain('function makeCmdTempFile(');
+    expect(jxaSource).toContain('function forceKillPid(');
+    expect(jxaSource).toContain('function restorePasteboard(');
+    expect(jxaSource).toContain("axSetAttr(node, 'AXSelectedText'");
+    expect(jxaSource).not.toContain("axSetAttr(node, 'AXValue'");
+    expect(jxaSource).toContain('/usr/bin/nohup "$@"');
+    expect(jxaSource).toContain('目标窗口标题与几何位置存在多个匹配');
+    expect(jxaSource).toContain('NSUTF16LittleEndianStringEncoding');
+    expect(jxaSource).toContain('utf16.bytes');
+    expect(jxaSource).not.toContain('var utf16 = [];');
   });
 });

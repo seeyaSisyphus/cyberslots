@@ -366,4 +366,59 @@ describe('TurnStats · 移动端回合统计行与自适应换行', () => {
     expect(text).not.toContain('工具调用耗时');
     expect(text).not.toContain('预估费用');
   });
+
+  it('传入 conclusionText 时按共享结论真源显示/复制结论，传空串隐藏结论钮，未传回退末段正文', () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+
+    // 1) 传入多段合并结论（例如完整方案 + 补充说明）
+    act(() => {
+      root.render(
+        <TurnStats
+          msg={statsMsg('te-conc-1')}
+          turnTexts={['过程陈述', '完整方案', '补充说明']}
+          conclusionText={'完整方案\n\n补充说明'}
+          onToast={() => undefined}
+        />,
+      );
+    });
+    const copyConcBtn = host.querySelector('button[aria-label="只复制最终结论"]') as HTMLButtonElement | null;
+    expect(copyConcBtn).toBeTruthy();
+    act(() => {
+      copyConcBtn!.click();
+    });
+    expect(writeText).toHaveBeenCalledWith('完整方案\n\n补充说明');
+
+    // 2) 传入空串（无独立结论）→ 隐藏「只复制最终结论」按钮
+    act(() => {
+      root.render(
+        <TurnStats
+          msg={statsMsg('te-conc-2')}
+          turnTexts={['仅有过程陈述']}
+          conclusionText=""
+          onToast={() => undefined}
+        />,
+      );
+    });
+    expect(host.querySelector('button[aria-label="只复制最终结论"]')).toBeNull();
+    expect(host.querySelector('button[aria-label="复制回答"]')).toBeTruthy();
+
+    // 3) 不传 conclusionText → 向后兼容回退到 turnTexts 末段
+    writeText.mockClear();
+    act(() => {
+      root.render(
+        <TurnStats
+          msg={statsMsg('te-conc-3')}
+          turnTexts={['上一段', '最后一段']}
+          onToast={() => undefined}
+        />,
+      );
+    });
+    const fallbackBtn = host.querySelector('button[aria-label="只复制最终结论"]') as HTMLButtonElement | null;
+    expect(fallbackBtn).toBeTruthy();
+    act(() => {
+      fallbackBtn!.click();
+    });
+    expect(writeText).toHaveBeenCalledWith('最后一段');
+  });
 });

@@ -181,4 +181,154 @@ describe('OmpTurnLifecycle', () => {
     // Previous epoch turn.ended emitted only once (no duplicate on stale rejection).
     expect(events.filter((e) => e.type === 'turn.ended')).toHaveLength(1);
   });
+
+  it('stop 后紧跟 todo_reminder 发出精确 text.continued，重复提醒不重复发且支持 narration 提升与缺省 messageId 回落', () => {
+    const { tl, events } = setup();
+    tl.openTurn(true);
+    tl.onMessageFrame({
+      type: 'message_update',
+      messageId: 'm-stop',
+      assistantMessageEvent: { type: 'text_delta', delta: '完整方案' },
+    });
+    tl.onMessageEnd({
+      type: 'message_end',
+      messageId: 'm-stop',
+      message: {
+        role: 'assistant',
+        stopReason: 'stop',
+        content: [{ type: 'text', text: '完整方案' }],
+      },
+    });
+    // OMP 真实线序：turn_end 夹在 message_end(stop) 与 todo_reminder 之间，不得清空暂存。
+    tl.onTurnEnd({
+      type: 'turn_end',
+      message: { role: 'assistant', stopReason: 'stop', duration: 120 },
+    });
+    tl.onTodoReminder({
+      type: 'todo_reminder',
+      todos: [{ content: '收尾项', status: 'pending' }],
+    });
+    const continued = events.filter((e) => e.type === 'text.continued');
+    expect(continued).toEqual([
+      { type: 'text.continued', turnId: 1, messageId: 'm-stop', reason: 'todo_reminder' },
+    ]);
+
+    // 同一消息已消费，紧接第二条 todo_reminder 不重复补发。
+    tl.onTodoReminder({
+      type: 'todo_reminder',
+      todos: [{ content: '收尾项', status: 'pending' }],
+    });
+    expect(events.filter((e) => e.type === 'text.continued')).toHaveLength(1);
+
+    // narration:true 提升的正文且 message_end 缺省顶层 messageId → 回落 currentMessageId。
+    tl.onMessageFrame({
+      type: 'message_update',
+      messageId: 'm-narr',
+      assistantMessageEvent: { type: 'thinking_delta', delta: '直接交付的正文' },
+    });
+    tl.onMessageEnd({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        stopReason: 'stop',
+        content: [{ type: 'thinking', thinking: '直接交付的正文', narration: true }],
+      },
+    });
+    tl.onTodoReminder({
+      type: 'todo_reminder',
+      todos: [{ content: '另一待办', status: 'in_progress' }],
+    });
+    expect(events.filter((e) => e.type === 'text.continued')).toEqual([
+      { type: 'text.continued', turnId: 1, messageId: 'm-stop', reason: 'todo_reminder' },
+      { type: 'text.continued', turnId: 1, messageId: 'm-narr', reason: 'todo_reminder' },
+    ]);
+  });
+
+  it('toolUse / error / aborted / length / 空白 / 在途重试 / 后续工具或消息打断 / 空 todos / 无活跃回合均不发 text.continued', () => {
+    const reminder = { type: 'todo_reminder', todos: [{ content: 't', status: 'pending' }] };
+
+    // 1) 无活跃回合
+    {
+      const { tl, events } = setup();
+      tl.onMessageEnd({
+        type: 'message_end',
+        messageId: 'm0',
+        message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'body' }] },
+      });
+      tl.onTodoReminder(reminder);
+      expect(events.some((e) => e.type === 'text.continued')).toBe(false);
+    }
+
+    // 2) 非 stop 收尾 / errorStatus / 空白正文
+    for (const msg of [
+      { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'text', text: '先调工具' }] },
+      { role: 'assistant', stopReason: 'error', content: [{ type: 'text', text: 'err' }] },
+      { role: 'assistant', stopReason: 'stop', errorStatus: 500, content: [{ type: 'text', text: 'http err' }] },
+      { role: 'assistant', stopReason: 'aborted', content: [{ type: 'text', text: 'abort' }] },
+      { role: 'assistant', stopReason: 'length', content: [{ type: 'text', text: 'cut' }] },
+      { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '   \n  ' }] },
+      {
+        role: 'assistant',
+        stopReason: 'stop',
+        content: [{ type: 'text', text: 'text' }, { type: 'toolCall', id: 'tc1', name: 'bash', arguments: {} }],
+      },
+    ]) {
+      const { tl, events } = setup();
+      tl.openTurn(true);
+      tl.onMessageEnd({ type: 'message_end', messageId: 'm-neg', message: msg });
+      tl.onTodoReminder(reminder);
+      expect(events.some((e) => e.type === 'text.continued')).toBe(false);
+    }
+
+    // 3) 在途 auto_retry
+    {
+      const { tl, events } = setup();
+      tl.openTurn(true);
+      tl.onAutoRetryStart({ type: 'auto_retry_start', errorId: 7, attempt: 1, maxAttempts: 3, delayMs: 100 });
+      tl.onMessageEnd({
+        type: 'message_end',
+        messageId: 'm-retry',
+        message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'retry' }] },
+      });
+      tl.onTodoReminder(reminder);
+      expect(events.some((e) => e.type === 'text.continued')).toBe(false);
+    }
+
+    // 4) message_end(stop) 后遇新 message_update / onToolStart / role:'user' steer / 空 todos
+    const emitStop = (tl: OmpTurnLifecycle) => {
+      tl.openTurn(true);
+      tl.onMessageEnd({
+        type: 'message_end',
+        messageId: 'm-ok',
+        message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '完整方案' }] },
+      });
+    };
+    {
+      const { tl, events } = setup();
+      emitStop(tl);
+      tl.onMessageFrame({ type: 'message_update', messageId: 'm-next', assistantMessageEvent: { type: 'text_delta', delta: 'x' } });
+      tl.onTodoReminder(reminder);
+      expect(events.some((e) => e.type === 'text.continued')).toBe(false);
+    }
+    {
+      const { tl, events } = setup();
+      emitStop(tl);
+      tl.onToolStart({ type: 'tool_execution_start', toolCallId: 'tc-2', toolName: 'bash', args: { command: 'ls' } });
+      tl.onTodoReminder(reminder);
+      expect(events.some((e) => e.type === 'text.continued')).toBe(false);
+    }
+    {
+      const { tl, events } = setup();
+      emitStop(tl);
+      tl.onMessageEnd({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: 'steer' }] } });
+      tl.onTodoReminder(reminder);
+      expect(events.some((e) => e.type === 'text.continued')).toBe(false);
+    }
+    {
+      const { tl, events } = setup();
+      emitStop(tl);
+      tl.onTodoReminder({ type: 'todo_reminder', todos: [] });
+      expect(events.some((e) => e.type === 'text.continued')).toBe(false);
+    }
+  });
 });

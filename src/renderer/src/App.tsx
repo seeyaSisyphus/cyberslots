@@ -185,7 +185,7 @@ export default function App(): JSX.Element {
   }, []);
   // 系统右键「通过 CyberSlots 打开」/ 命令行外部文件夹传入：定位新建会话页并预选项目。
   useEffect(() => {
-    return window.cyberslots.onAppOpenExternalFolder((folder) => {
+    return window.cyberslots.onAppOpenExternalFolder(({ folder }) => {
       useChatStore.getState().openExternalFolder(folder);
     });
   }, []);
@@ -258,8 +258,9 @@ export default function App(): JSX.Element {
   // 主题属性挂 <html>（而非根 div）：portal 到 body 的弹层
   // （WorkspaceDialog 等）也能继承 CSS 变量；未加载完成前走 CSS :root 回退。
   useEffect(() => {
+    if (!themeMode) return;
     document.documentElement.dataset.mode = mode;
-  }, [mode]);
+  }, [themeMode, mode]);
 
   // 已解析外观推送主进程 → 原生标题栏/窗口底色同步（含 OS 明暗切换）；
   // 设置未加载完成前不推，避免默认值盖掉建窗时从配置文件读到的正确配色。

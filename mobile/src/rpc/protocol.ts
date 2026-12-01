@@ -468,6 +468,10 @@ export interface PublicSettings {
   mobileTheme?: 'dark' | 'light' | 'system';
   mobileLanguage?: 'zh' | 'en' | 'auto';
   codeCollapseThreshold?: number;
+  /** 详细过程（CLI 风格）· 手机端独立开关（按引擎布尔表）。
+   *  **恒下发**：`undefined` = 桌面版本旧、不支持（手机端整卡不渲染）；
+   *  `{}` = 支持且当前全关。桌面的 `verboseTranscript` 永不投影到手机端。 */
+  mobileVerboseTranscript?: Partial<Record<string, boolean>>;
   htmlPreviewEnabled?: boolean;
   htmlPreviewExternalResources?: boolean;
   fullLoadRttMs?: number;

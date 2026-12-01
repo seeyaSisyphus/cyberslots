@@ -26,6 +26,7 @@ import { RaceHorse } from './RaceHorse';
 import { BrandHero, BrandSpinner } from './brand';
 import { effortLabel } from '@shared/format';
 import { DEFAULT_DEVICE_MONITOR_CONFIG, DEVICE_THRESHOLD_MIN_PERCENT, DEVICE_THRESHOLD_MAX_PERCENT, DEVICE_DURATION_MIN_SEC, DEVICE_DURATION_MAX_SEC } from '@shared/deviceMetrics';
+import { PANEL_WIDTH_DEFAULT, PANEL_WIDTH_MAX, PANEL_WIDTH_MIN } from '@shared/panelWidth';
 import { useEngineCatalogs } from '../hooks/useEngineCatalogs';
 import { withCurrent } from '@shared/modelCatalog';
 import { useEscClose } from '../hooks/useEscClose';
@@ -33,6 +34,7 @@ import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { McpServersSection, SkillsSection } from './SettingsExtensions';
 import { XAgentSection } from './SettingsXAgent';
 import { SettingsComposer } from './SettingsComposer';
+import { VerboseTranscriptCard } from './SettingsVerboseTranscript';
 import { WorktreeManager } from './WorktreeManager';
 import { SubagentRolesCard, KimiSubagentCard } from './SettingsSubagents';
 import { subagentCapability, type SubagentCapabilityLevel } from '@shared/subagentCapabilities';
@@ -100,13 +102,14 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'language', 'themeMode', 'closeBehavior', 'settingsOpenAtLogin', 'settingsContextMenu', 'settingsZoom',
     'settingsPanelWidth', 'settingsTreeMiniWidth', 'sendKey', 'engineTurnTimeout',
     'errorRetry', 'codeCollapseThreshold', 'htmlPreviewEnabled', 'htmlPreviewExternalResources',
+    'verboseTranscriptTitle', 'verboseTranscriptAllEngines', 'verboseTranscriptMasterCount', 'verboseTranscriptHint',
     'langZh', 'langEn', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
     'closeToTray', 'closeQuit', 'sendEnter', 'sendCtrlEnter',
     'settingsZoomReset', 'settingsWidthReset', 'errorRetryAttempts', 'errorRetryMaxDelay',
     'folderPickerMode', 'folderPickerBuiltin', 'folderPickerNative',
     'folderPickerStart', 'folderPickerStartHome', 'folderPickerStartRoots',
     'deviceAlertTitle', 'deviceAlertThreshold', 'deviceAlertDuration', 'deviceAlertHint',
-    'settingsOpenAtLoginHint', 'settingsContextMenuHintWindows', 'settingsContextMenuHintLinux', 'settingsContextMenuHintDarwin',
+    'settingsOpenAtLoginHint', 'settingsOpenAtLoginQueryFailed', 'settingsContextMenuHintWindows', 'settingsContextMenuHintLinux', 'settingsContextMenuHintDarwin',
     'folderPickerModeHint', 'folderPickerStartHint', 'engineTurnTimeoutHint',
     'errorRetryHint', 'codeCollapseThresholdHint', 'htmlPreviewEnabledHint', 'htmlPreviewExternalResourcesHint',
     'settingsPanelWidthHint', 'settingsTreeMiniWidthHint', 'settingsZoomHint',
@@ -693,7 +696,7 @@ export default function SettingsView(): JSX.Element | null {
 
 function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
   const t = useT();
-  const [loginItem, setLoginItem] = useState<{ supported: boolean; enabled: boolean } | null>(null);
+  const [loginItem, setLoginItem] = useState<{ supported: boolean; enabled: boolean; queryFailed?: boolean } | null>(null);
   const [loginItemBusy, setLoginItemBusy] = useState(false);
   useEffect(() => {
     let alive = true;
@@ -792,14 +795,18 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
     setCollapseDraft(String(next));
     if (next !== collapseLines) commit({ codeCollapseThreshold: next });
   };
-  // 右侧面板宽度：设置页与面板左缘拖拽把手共用此值；非法/空输入回退默认 800。
-  const panelW = settings.panelDefaultWidth ?? 800;
+  // 右侧面板全局默认宽度：为未单独拖拽调宽的对话提供初始宽度（对话内左缘拖拽仅持久化到该对话，
+  // 双击把手恢复此默认）；非法/空输入回退 PANEL_WIDTH_DEFAULT（800）。
+  const panelW = settings.panelDefaultWidth ?? PANEL_WIDTH_DEFAULT;
   const [panelWDraft, setPanelWDraft] = useState(String(panelW));
   useEffect(() => setPanelWDraft(String(panelW)), [panelW]);
   const savePanelW = (): void => {
     const raw = panelWDraft.trim();
     const n = Math.round(Number(raw));
-    const next = raw !== '' && Number.isFinite(n) ? Math.max(200, Math.min(1140, n)) : 800;
+    const next =
+      raw !== '' && Number.isFinite(n)
+        ? Math.max(PANEL_WIDTH_MIN, Math.min(PANEL_WIDTH_MAX, n))
+        : PANEL_WIDTH_DEFAULT;
     setPanelWDraft(String(next));
     if (next !== panelW) commit({ panelDefaultWidth: next });
   };
@@ -925,9 +932,13 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
             />
           </SettingRow>
         )}
-        <SettingRow label={t('settingsOpenAtLogin')} hint={t('settingsOpenAtLoginHint')}>
+        <SettingRow
+          label={t('settingsOpenAtLogin')}
+          hint={t('settingsOpenAtLoginHint')}
+          status={loginItem?.queryFailed ? <span className="text-[11px] text-warn">{t('settingsOpenAtLoginQueryFailed')}</span> : undefined}
+        >
           <Toggle
-            checked={settings.openAtLogin === true && loginItem?.enabled === true}
+            checked={settings.openAtLogin === true && (loginItem?.queryFailed === true || loginItem?.enabled === true)}
             disabled={!loginItem?.supported || loginItemBusy}
             onChange={(v) => {
               setLoginItemBusy(true);
@@ -935,7 +946,15 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
                 .appLoginItemSet(v)
                 .then((r) => {
                   setLoginItem(r);
-                  if (r.enabled !== (settings.openAtLogin === true)) commit({ openAtLogin: r.enabled });
+                  if (!r.queryFailed && r.enabled !== (settings.openAtLogin === true)) commit({ openAtLogin: r.enabled });
+                })
+                .catch(async () => {
+                  try {
+                    const current = await window.cyberslots.appLoginItemGet();
+                    setLoginItem({ ...current, queryFailed: true });
+                  } catch {
+                    setLoginItem((current) => current ? { ...current, queryFailed: true } : current);
+                  }
                 })
                 .finally(() => setLoginItemBusy(false));
             }}
@@ -1101,7 +1120,7 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
             className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-ui outline-none"
           />
           <button
-            onClick={() => commit({ panelDefaultWidth: 800 })}
+            onClick={() => commit({ panelDefaultWidth: PANEL_WIDTH_DEFAULT })}
             className="rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
             {t('settingsWidthReset')}
@@ -1124,6 +1143,8 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           </button>
         </SettingRow>
       </SettingGroup>
+
+      <VerboseTranscriptCard settings={settings} commit={commit} />
 
       <Section title={t('composerFeatureSettingsTitle')} hint={t('composerFeatureSettingsHint')}>
         <SettingsComposer settings={settings} commit={commit} />
@@ -1875,6 +1896,7 @@ const SHORTCUT_GROUPS: Array<{ titleKey: MsgKey; items: Array<{ keys: string[]; 
       { keys: ['Ctrl+E', 'Ctrl+Shift+E'], key: 'shortcutCycleEffort' },
       { keys: ['Ctrl+S'], key: 'shortcutNewSidechat' },
       { keys: ['Ctrl+K'], key: 'shortcutCancelTurn' },
+      { keys: ['Ctrl+O'], key: 'shortcutToggleVerboseTranscript' },
       { keys: ['Enter', 'Ctrl+Enter'], key: 'shortcutSend' },
     ],
   },
@@ -1920,6 +1942,7 @@ const MAC_CMD_SHORTCUTS = new Set([
   'Ctrl+Shift+F',
   'Ctrl+L',
   'Ctrl+K',
+  'Ctrl+O',
 ]);
 
 const MAC_CMD_BY_ACTION: Partial<Record<MsgKey, string>> = {

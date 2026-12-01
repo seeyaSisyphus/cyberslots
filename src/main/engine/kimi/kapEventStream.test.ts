@@ -106,6 +106,16 @@ function createEventStreamHarness(pipeline?: EngineSessionPipeline) {
       lastGoalStatus = s;
     },
     isTerminated: () => false,
+    emitIdleIfSessionQuiescent: () => {
+      const extraTurnActive =
+        (pipeline?.settlement.isTurnActive() ?? false) ||
+        active !== undefined ||
+        bgTurns.length > 0 ||
+        compactTurn !== undefined;
+      if (kernel.shouldEmitIdleOnFinally(false, extraTurnActive)) {
+        kernel.setStatus('idle');
+      }
+    },
     holdTool: () => undefined,
     releaseTool: () => undefined,
     refreshStatus: () => {
@@ -322,5 +332,71 @@ describe('KapEventStream', () => {
     });
     expect(resolvedReason).toBe('failed');
     expect(skillActive.quotaExhausted).toBe(true);
+  });
+
+  it('未注册非 main agentId 的 turn.ended 在 mainAgentId===undefined 时判 fromMain===false 且不结算主 active', () => {
+    const events: EngineEvent[] = [];
+    const pipeline = new EngineSessionPipeline({
+      engine: 'kimi',
+      sessionId: 'kap-stream-test',
+      emit: (e) => events.push(e),
+      profile: DEFAULT_KIMI_FALLBACK_PROFILE,
+      toolCardOptions: { getCwd: () => '/repo', cleanTitle: 'always' },
+    });
+    const h = createEventStreamHarness(pipeline);
+    pipeline.settlement.submit({
+      kind: 'turn.settlement',
+      op: 'prompt-dispatched',
+      turnId: 1,
+      exactTurnId: true,
+      origin: 'user',
+    });
+    let resolvedReason: string | undefined;
+    const active: ActivePrompt = {
+      promptId: 'prompt-main',
+      localTurn: 1,
+      engineTurnId: 1,
+      resolve: (reason) => {
+        resolvedReason = reason;
+      },
+    };
+    h.setActive(active);
+    expect(h.stream.mainAgentId).toBeUndefined();
+
+    h.stream.onEvent('assistant.delta', { agentId: 'unregistered-sub', delta: 'child text' });
+    h.stream.onEvent('turn.ended', {
+      agentId: 'unregistered-sub',
+      turnId: 1,
+      localTurn: 1,
+      reason: 'completed',
+    });
+
+    expect(resolvedReason).toBeUndefined();
+    expect(events.some((e) => e.type === 'text.delta')).toBe(false);
+    expect(events.some((e) => e.type === 'turn.ended')).toBe(false);
+    expect(events.some((e) => e.type === 'session.status' && e.status === 'idle')).toBe(false);
+    expect(h.stream.mainAgentId).toBeUndefined();
+
+    // 只有主 agentId='main' 到达才结算主 active
+    h.stream.onEvent('turn.ended', {
+      agentId: 'main',
+      turnId: 1,
+      localTurn: 1,
+      reason: 'completed',
+    });
+    expect(resolvedReason).toBe('completed');
+    expect(events.filter((e) => e.type === 'turn.ended')).toHaveLength(1);
+  });
+
+  it('bgTurn 与 finishCompactTurn 经 host.emitIdleIfSessionQuiescent() 收敛，存在其他活跃回合时不抢发 idle', () => {
+    const h = createEventStreamHarness();
+    h.stream.onEvent('compaction.started', {});
+    h.stream.onEvent('turn.started', { agentId: 'main', turnId: 11 });
+    h.stream.onEvent('compaction.completed', { result: { tokensBefore: 1000, tokensAfter: 400 } });
+    // compactTurn 已结束但 bgTurn 11 仍在跑：不得抢发 idle
+    expect(h.events.some((e) => e.type === 'session.status' && e.status === 'idle')).toBe(false);
+
+    h.stream.onEvent('turn.ended', { agentId: 'main', turnId: 11, reason: 'completed' });
+    expect(h.events.filter((e) => e.type === 'session.status' && e.status === 'idle')).toHaveLength(1);
   });
 });

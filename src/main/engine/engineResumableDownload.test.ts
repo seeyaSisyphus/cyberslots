@@ -65,6 +65,11 @@ function startServer(): Promise<void> {
     server = createServer((req, res) => {
       requestCount++;
       const url = req.url ?? '/';
+      if (url === '/asset-416-always') {
+        res.statusCode = 416;
+        res.end();
+        return;
+      }
       if (url === '/asset-416') {
         // 第一次带 Range 回 416；不带 Range 回整包（模拟资产被重新发布）。
         if (req.headers.range) {
@@ -355,6 +360,14 @@ describe('downloadWithResume', () => {
     expect(readFileSync(part).equals(PAYLOAD)).toBe(true);
     // 第一次带 Range 被 416 拒绝，第二次无 Range 整包。
     expect(lastRange).toBeUndefined();
+  });
+
+  it('持续 416：只允许一次全量重试，不能递归重试到进程耗尽', async () => {
+    const part = join(dir, 'omp.part');
+    writeFileSync(part, PAYLOAD.subarray(0, 100));
+    const before = requestCount;
+    await expect(downloadWithResume({ asset: assetFor('/asset-416-always'), partPath: part })).rejects.toThrow(/416 persisted after one full retry/);
+    expect(requestCount - before).toBe(2);
   });
 
   it('分片比资产还大：删除并从头下载', async () => {

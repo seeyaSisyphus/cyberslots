@@ -168,15 +168,71 @@ describe('Antigravity planPromptDispatch · 当前用户消息优先', () => {
       planPromptDispatch({ engine: 'antigravity', seed: 'OLD_HISTORY', route: null, text: 'CURRENT_TASK', nativeSlash: false }),
     ).toEqual({ seedAttached: true, engineText: '用户消息：CURRENT_TASK\n\nOLD_HISTORY', route: null, expanded: false });
   });
+
+  it('原生任务/技能斜杠（/swarm、/plan、/goal、/doc-and-commit、/技能）：保持 / 在行首并后置携带 seed', () => {
+    for (const [text, expected] of [
+      ['/swarm 实施', '/swarm 实施\n\nOLD_HISTORY'],
+      ['/swarm', '/swarm\n\nOLD_HISTORY'],
+      ['  /swarm 实施  ', '/swarm 实施\n\nOLD_HISTORY'],
+      ['/plan 实施\n补充要求', '/plan 实施\n补充要求\n\nOLD_HISTORY'],
+      ['/goal 完成整改', '/goal 完成整改\n\nOLD_HISTORY'],
+      ['/doc-and-commit', '/doc-and-commit\n\nOLD_HISTORY'],
+      ['/技能 实施', '/技能 实施\n\nOLD_HISTORY'],
+    ] as const) {
+      const plan = planPromptDispatch({ engine: 'antigravity', seed: 'OLD_HISTORY', route: null, text, nativeSlash: true });
+      expect(plan, text).toEqual({ seedAttached: true, engineText: expected, route: null, expanded: false });
+      expect(plan.engineText.startsWith('/'), `行首必须保留 /：${text}`).toBe(true);
+    }
+  });
+
+  it('无 seed 时原生斜杠原文透传（不凭空加换行）', () => {
+    expect(
+      planPromptDispatch({ engine: 'antigravity', seed: undefined, route: null, text: '/swarm 实施', nativeSlash: true }),
+    ).toEqual({ seedAttached: false, engineText: '/swarm 实施', route: null, expanded: false });
+  });
+
+  it('会话控制/维护斜杠（/compact、/clear、/model 等）：严禁附着/消费 seed', () => {
+    for (const text of ['/compact', '/COMPACT 保留要点', '/clear', '/model', '/help', '/status']) {
+      expect(
+        planPromptDispatch({ engine: 'antigravity', seed: 'OLD_HISTORY', route: null, text, nativeSlash: true }),
+        text,
+      ).toEqual({ seedAttached: false, engineText: text, route: null, expanded: false });
+    }
+  });
+});
+
+describe('Pi planPromptDispatch · /skill:<name> 后置携带 seed（ASCII 空格边界）', () => {
+  it('/skill:<name> 有参/无参/换行后均保持 ASCII 空格分隔，供 Pi indexOf(" ") 拆技能名', () => {
+    expect(
+      planPromptDispatch({ engine: 'pi', seed: 'OLD_HISTORY', route: null, text: '/skill:eli5 解释 TCP', nativeSlash: true }),
+    ).toEqual({ seedAttached: true, engineText: '/skill:eli5 解释 TCP\n\nOLD_HISTORY', route: null, expanded: false });
+    expect(
+      planPromptDispatch({ engine: 'pi', seed: 'OLD_HISTORY', route: null, text: '/skill:eli5', nativeSlash: true }),
+    ).toEqual({ seedAttached: true, engineText: '/skill:eli5 \n\nOLD_HISTORY', route: null, expanded: false });
+    expect(
+      planPromptDispatch({ engine: 'pi', seed: 'OLD_HISTORY', route: null, text: '/skill:eli5\n补充', nativeSlash: true }),
+    ).toEqual({ seedAttached: true, engineText: '/skill:eli5 \n补充\n\nOLD_HISTORY', route: null, expanded: false });
+  });
+
+  it('Pi 非 /skill: 命令（扩展/模板/控制）与退化 /skill: 仍保留 seed', () => {
+    for (const text of ['/compact', '/my-ext hi', '/my-tpl hi', '/skill:']) {
+      expect(
+        planPromptDispatch({ engine: 'pi', seed: 'OLD_HISTORY', route: null, text, nativeSlash: true }),
+        text,
+      ).toEqual({ seedAttached: false, engineText: text, route: null, expanded: false });
+    }
+  });
 });
 
 describe('L6 planPromptDispatch · 非冻结原生斜杠原文透传', () => {
   it('seed 保留（seedAttached=false），engineText 逐字等于原文，无任何前缀', () => {
     for (const engine of ['claude', 'kimi', 'omp'] as const) {
-      expect(
-        planPromptDispatch({ engine, seed: 'SEED', route: null, text: '/compact', nativeSlash: true }),
-        engine,
-      ).toEqual({ seedAttached: false, engineText: '/compact', route: null, expanded: false });
+      for (const text of ['/compact', '/swarm 实施']) {
+        expect(
+          planPromptDispatch({ engine, seed: 'SEED', route: null, text, nativeSlash: true }),
+          `${engine}:${text}`,
+        ).toEqual({ seedAttached: false, engineText: text, route: null, expanded: false });
+      }
     }
   });
 });

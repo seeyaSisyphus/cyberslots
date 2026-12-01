@@ -3,6 +3,7 @@
 > 2026-08-16 补充成文：内置浏览器是右侧 dock 的 Browser tab，负责「用户验证页面 + 指哪改哪」的反馈闭环；本模块记录调试抽屉与页面批注（含按需元素 HTML 与操作录制）。
 
 - **多 tab 页面视图**：每个会话一组 `WebContentsView`（WebGroup），多 tab、活动 tab 挂载、后台/冻结 tab 保活或惰性重建；支持地址栏、前进/后退/刷新、标签页冻结/恢复、弹出独立窗口（popup）、视口档位（自适应 / 1280 / 1440 / iPhone / iPad）、URL 池与证书信任、密码管理器（V2）。
+- **页签跨重启恢复（2026-12-01）**：Chrome 式「继续浏览上次打开的网页」—— `userData/web-tabs.json` 只存用户页签快照（跳过 agent / 空白 / 隔离分区 / 文件闸门拦截项），重启后还原为**零视图休眠占位**（`frozen` + `view:null`），打开面板 / 切页 / 导航 / 刷新 / 弹出时才惰性建视图；`evictLruImpl` 只统计存活组，未唤醒占位组不被误杀；设置项 `restoreTabs` 默认开。详见末节与契约 743。
 - **调试抽屉（WebDebugDrawer）**：Console / Network / Storage 三 tab 全量快照 + 增量合并，F12 风格网络详情（Headers / Payload / Response / Stream），勾选 / 全选 / 过滤 / 仅失败，保留日志；所有外发报告过脱敏确认闸（`gateWebSend`）。
 - **网络采集与 F12 对齐（2026-09-21）**：首次导航预热闸门、ExtraInfo（Cookie/Sec-Fetch-*）、OOPIF/Worker 子 target 归并、缓冲与预检可读性 —— 详见 [04-260-builtin-browser-network-capture-parity.md](04-260-builtin-browser-network-capture-parity.md)。
 - **网络身份 UA 包装标记剥离与内外单一真源对齐（2026-09-22）**：剥离 `<AppName>/<ver>` 与 `Electron/<ver>` 封装标记，页面侧（`sessionFor`）与 agent 桥（`BuiltinBridgeBackend`）单一真源对齐，消除 DeepSeek 等外站反自动化/内嵌壳拦截风险，遵循「只剥不伪造」原则。详见下文 §网络身份 UA 包装标记剥离与内外单一真源对齐。
@@ -613,3 +614,33 @@ SGVsbG8gd29ybGQ…
 **验证与待实测**：`npx vitest run src/main/webbrowser/webPopupBringToFront.test.ts` **12 例全绿**（含新增唤回用例）；`WebDownloadDrawer.test.tsx` 11 例 + `downloadStore.test.ts` 13 例 + `chatStoreWebActions.test.ts` 5 例 = **29 例全绿**（含新增「清空保留在途」「失败重拉快照 + Toast」）；Tip 链 `popupTip` / `Tip` / `themeTokens` / `typography` / `wcoSafeArea` / `i18nEnglishPurity` **6 文件 53 例全绿**。末笔 `npm run typecheck`（node / web 含全链静态门禁 / mobile / tests）与 `npm run build` 通过。真实 Chromium 双探针：① 英文界面 420 / 360 / 320 三种宽度下「悬停 → 按下 → 延迟释放」点垃圾桶 → 终态消失、在途保留；② 直接加载构建后的 `out/renderer/popup.html`，**28 项检查全过**（零原生 `title`、13 个工具栏钮 + 会话胶囊 + 页签 / 关闭 / 新建 / Linux 三键各自只弹一棵内置 Tip、主题面板色 `rgb(28,27,24)`、Tip 可见期间改下载计数即时生效、原点击行为保留、顶栏仍 36 + 38px）。契约 203 反证：清空失败用例先红后绿；把 `popupTip` 换成不渲染 Tip 的退化实现 → 3 例按预期报红、恢复后绿；去掉 `aria-label` 同步 → 对应用例报红。按契约 417 **未跑全量**；`npm run scope:check` 被同工作树他会话在途的 6 个文件（`engine/session` / `xagent` / `desktopEventProjector`）阻断，与本次改动无关，未触碰。**待用户实测**（需重启应用让主进程改动生效）：① 弹出内置浏览器 → 最小化主窗 → 点弹出窗下载图标 → 主窗回到前台、右侧「网页」面板展开下载抽屉、网页仍保持弹出；② 抽屉里点垃圾桶 → 终态记录消失、在途下载保留；若清空失败会弹出带原因的红色 Toast 并按权威快照对账；③ 悬停弹出窗任一按钮 / 会话胶囊 / 页签 / 关闭 / 新建（Linux 另有窗口三键）→ 出现程序内置样式 Tip（不是系统白底提示），截断页签才弹、冻结 / AI 页签附状态行。
 
 **行为口诀**：**「抽屉与复核都住主窗 —— 弹出窗只转发不够，得先把主窗拽到最前；清空失败不许静默，先报原因再按权威快照对账；非 React 的 chrome 页也要用同一颗 Tip，别让原生 `title` 在弹出窗里另立一套」**。
+
+## 内置浏览器页签跨重启恢复（Chrome 式惰性唤醒，2026-12-01 · 契约 743）
+
+**背景与判据（功能设计遗漏，非纯代码 bug）**：用户问「如果程序重启，内置浏览器之前打开的页签就都没了？怎么处理好呢」，随后拍板「chrome 的机制挺好，你结合 cyberslots 现状实现一版」。内置浏览器的视图组与页签自始只按**进程内生命周期**规划 —— `WebBrowserService.groups` 是纯内存 Map，退出 `dispose()` 销毁全部 `WebContentsView` 并清表；跨重启持久化只覆盖登录态分区（`persist:browser-*`）、书签与 URL 池，页签集合本身没有任何落点。重启后再打开「网页」面板只剩空态，之前的页面要逐个从书签 / 历史重找。
+
+**落地实现**：
+
+- **持久化真源（新增 `src/main/webbrowser/webTabRestoreStore.ts`）**：`userData/web-tabs.json`（`writeJsonAtomicSync` 原子写 + `readJsonFile` 损坏留证）；`pushState` 驱动 `noteGroup` 防抖 800ms 落盘，`dispose()` **先 `flush` 再销毁视图**（顺序反了会把空表写回）。
+  - **收什么**：只存 `owner === 'user'` 且非隔离分区（`!ephemeralPartition && !partitionOverride`）的页签；空白 / `about:blank` / 被 `fileNavGuard` 拦截的本地文件一律跳过，`agent` 页签不落盘。
+  - **隐私与体积**：http(s) 保留 query/hash（还原单页路由），只剥 URL 内嵌 `username`/`password`；单组最多 20 条、全库按 `updatedAt` 保留 100 组；**URL 与标题绝不进日志**（只记组数 / 页签数）。
+- **零内存恢复（`buildRestoredGroup` / `createRestoredTab`）**：快照还原为 `frozen: true / keepAlive: false / view: null` 的占位组；`syncSessions` 按存活会话对账，只恢复「未归档、`root` 未变、本轮尚未驻留」的会话，删除 / 归档 / 换根条目同步剔除。**启动阶段零 `WebContentsView`**，但页签清单与右侧栏 Globe 高亮照常经 `pushState` 推给渲染层。
+- **惰性唤醒（Chrome「继续浏览上次打开的网页」语义）**：
+  - 打开面板（`setBounds` 收到非空矩形）→ `activateTab` + `evictLru`；
+  - 点页签 → `activateTab` 重建视图并加载该页 URL；
+  - 地址栏 / 聊天链接导航 → 新增 `thawTabForNavigationImpl`（`webTabLifecycle.ts`）：只为**即将进行的导航**建视图，不重载旧 URL；
+  - `reload` / `popToggle` 先唤醒再动作；`open('')`（通知等空 URL 入口）唤醒活动冻结页签；
+  - 主窗 `dom-ready`（HMR / reload）后置 `rendererNeedsSync`，下一次对账补推已有组状态，避免渲染层 `webViews` 停在空态。
+- **LRU 口径收口（`webTabLifecycle.ts`）**：`evictLruImpl` 只统计含非冻结页签的「存活组」，全冻结占位组既不计入 `liveCount`、也不会被 `viewLruLimit` 淘汰 —— 否则在别的会话开新页签时，会把尚未唤醒的恢复组整组销毁（表现为「恢复看似成功、一点就没了」）。
+- **清理出口**：`close()`、关闭最后一个页签、会话归档 / 删除 / `root` 变更、以及 `settings.browser.restoreTabs` 由开转关（`settings.onChanged` → `clearAll()`）都清除对应快照；由关转开时重新 `flush` 当前存活组。
+- **设置项**：`settings.browser.restoreTabs`（默认 `true`，`sanitizeBrowserSettings` 对非法值回落默认）+ 设置页「浏览器 → 通用 → 重启时恢复上次打开的页签」（`SettingsWebBrowser.tsx`，中英双语文案 `webSetRestoreTabs` / `webSetRestoreTabsHint`）。
+
+**验证与待实测**：定向 `npx vitest run` 两批 **12 文件 / 233 例 + 4 文件 / 63 例全绿**（新增 `webTabRestoreStore.test.ts` 9 例、`webTabRestore.integration.test.ts` 2 例，`webTabLifecycle.test.ts` 扩至 4 例，`settings.test.ts` 补 `restoreTabs` 消毒 2 例；其余为 `webContextMenu` / `popupOverlay` / `captureDebugger` / `webPopupBringToFront` / `webAgentBridgeHost` / `webLru` / `BrowserServiceBuiltin` / `WebBrowserPanel.airspace` / `WebBrowserPanel.popupFocus` / `ChatView.webRail` / `i18nParity` / `i18nEnglishPurity`）；收尾复跑 6 文件 / 112 例全绿。`npm run typecheck` 四段（node / web 含全链静态守卫 / mobile / tests）exit 0，改动文件 `oxlint` 0 warning / 0 error。按契约 417 **未跑全量**。**待用户实测**：① 某个工作区会话开 2 个页签（含带 `?query` 的地址）后退出重启 → 该会话 Globe 高亮，打开面板页签仍在、当前页自动加载、其余带雪花休眠标记，点一下才加载；② 另一会话也开过网页，重启后不点它直接再重启 → 第二次仍在；③ 关闭内置浏览器 / 关掉最后一个页签 / 归档会话 / 关闭设置开关后重启 → 对应会话不再恢复。
+
+**行为口诀**：**「落盘的是页签集合，不是页面内存 —— 重启只还原休眠占位（`frozen` + 零 view），点开面板、切页签或导航时才建视图；LRU 只数活组，退出先 flush 再销毁」**。
+
+## 外发审批卡进桌面消息流 · 引擎侧 MCP 超时不再抢跑（功能设计遗漏补齐，2026-12-01 · 契约 749 / 750）
+
+- **背景**：browser use 的写动作审批与外发链路与 computer use 完全同构（`BrowserService` → `ApprovalBroker` → `SessionEventRouter.emitExternalEnvelope`）。排查「computer use 不可用」时确认：这条外发旁路只盖序戳与 `runtimePatch`，未做 `maybeNotify` 与 `messageStore.fold`，而桌面 `PermissionSheet` 只读 `ui[sessionId].messages` —— 因此 **browser 审批卡同样从未在桌面显示过**，也没有系统通知，用户只能等 120s 超时。
+- **改法**：`emitExternalEnvelope` 入口先 `flushBatchNow()` 排空 `'session'` 车道（`'tool-approval'` 的 `ops` 依赖前序锚点 `afterId`），再「先 `maybeNotify`（折叠前，`requestId` 去重只比对历史卡）后 `messageStore.fold` 产出 `ops`」；折叠 / 运行时归约失败按契约 583 置 `resync: true` 并省略 `ops` / `runtimePatch` / `digest`；非活跃回合产出 `ops` 后同步 `flush`。Pi 侧内置 MCP（含 `cyberslots-browser`）显式下发 `timeout` 覆盖 Pi 默认 60s（契约 750），避免引擎先于宿主审批失败。
+- **待用户实测**：内置浏览器写动作（`navigate_page` / `click` / `fill` / `screenshot` 之外的敏感项）与 `mock_route` 凭据级规则 → 桌面即时出审批卡并可正常应答；60s 后才应答不再出现 `MCP request timed out`。详见 [04-32-computer-use.md](04-32-computer-use.md) 同日小节与 [index.md](../index.md) 同日条目。

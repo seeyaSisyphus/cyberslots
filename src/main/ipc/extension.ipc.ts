@@ -11,6 +11,7 @@ import { importEngineMcpConfig } from '../extension/mcpImport';
 import { testMcpServer } from '../extension/mcpTest';
 import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from '../preview/PreviewProtocol';
 import { handleIpc as handle } from '../util/ipcHandle';
+import { waitForDarwinLoginShellEnv } from '../platform/loginShellPath';
 import { nativePickFallback, type IpcRegisterContext } from './types';
 
 export function registerExtensionIpc({
@@ -89,6 +90,17 @@ export function registerExtensionIpc({
   handle(IPC.browserGetState, () => browser.getState());
   handle(IPC.browserEnsure, () => browser.ensure());
   handle(IPC.browserStop, () => browser.stop());
+  handle(IPC.browserRevealSessionPage, (_e, sessionId: string, pageId?: string) => {
+    if (
+      typeof sessionId !== 'string' ||
+      !sessionId.trim() ||
+      sessionId.length > 200 ||
+      (pageId !== undefined && (typeof pageId !== 'string' || pageId.length > 200))
+    ) {
+      return { ok: false as const, reason: 'unavailable' as const };
+    }
+    return browser.revealSessionPage(sessionId, pageId);
+  });
 
   // 受管桌面（computer use 工具服务）：状态查询 / 懒启动 / 停止；
   // 工具调用本体不走 IPC —— 引擎经 MCP → loopback HTTP 出口进 ComputerService。
@@ -98,7 +110,10 @@ export function registerExtensionIpc({
 
   // 面板内嵌终端：每会话一个管道式 shell（cwd = 会话目录）。
   // owner = 所属会话 id（手机端「只读查看桌面终端」按它分组投影）。
-  handle(IPC.terminalCreate, (_e, id: string, cwd: string, owner?: string) => terminal.create(id, cwd, owner));
+  handle(IPC.terminalCreate, async (_e, id: string, cwd: string, owner?: string) => {
+    await waitForDarwinLoginShellEnv();
+    return terminal.create(id, cwd, owner);
+  });
   handle(IPC.terminalInput, (_e, id: string, data: string) => terminal.input(id, data));
   handle(IPC.terminalResize, (_e, id: string, cols: number, rows: number) => terminal.resize(id, cols, rows));
   handle(IPC.terminalDispose, (_e, id: string) => terminal.dispose(id));

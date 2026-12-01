@@ -31,6 +31,12 @@ import { EngineStartError } from '../engineError';
 import { log } from '../../log/logger';
 import { spawnParentWatchdog } from '../../platform/parentWatchdog';
 import { identity } from '../../platform/processIdentity';
+import {
+  getManagedChildrenRegistryPath,
+  initManagedChildrenRegistry,
+  registerDarwinManagedChild,
+  unregisterDarwinManagedChild,
+} from '../../platform/processOwnership';
 import { findFreePort } from '../../util/net';
 import { resolveOpencodeCli, rejectNonV2, probeOpencodeVersion } from './resolveOpencode';
 import { opencodeFetchWithTimeout, opencodeFetchWithTimeoutBody } from './opencodeHttp';
@@ -80,6 +86,7 @@ export class OpencodeServerHost {
   /** server 代次 — 每次进程更替 +1；catalog 缓存与 SSE 订阅据此失效。 */
   private generation = 0;
   private starting: Promise<string> | undefined;
+  private lifecycleGen = 0;
   private catalogCache: { gen: number; catalog: OpencodeCatalog } | undefined;
   /** `settled:false` 的上次尝试时刻（gen + 时刻）——重拉节流用。 */
   private catalogRetry: { gen: number; at: number } | undefined;
@@ -198,6 +205,10 @@ export class OpencodeServerHost {
   }
 
   private async start(depth = 0): Promise<string> {
+    const startGen = this.lifecycleGen;
+    const assertCurrent = (): void => {
+      if (startGen !== this.lifecycleGen) throw new Error('opencode server start cancelled');
+    };
     if (depth === 0) {
       // 每次冷启动都重新判定 effective（用户改 opencode.json 后下次启动生效；
       // 绝不拿旧 effective 覆盖用户新配置 —— §2.2.2 判定时机）。
@@ -224,6 +235,7 @@ export class OpencodeServerHost {
     }
 
     const port = await findFreePort();
+    assertCurrent();
     this.password = randomBytes(16).toString('hex');
     // 显式传自选空闲端口 —— 不用 `--port 0`（其语义是「优先抢 4096」，
     // 会与用户自跑的 opencode 抢默认端口）。
@@ -286,6 +298,10 @@ export class OpencodeServerHost {
     });
     this.child = child;
     this.stderrTail.length = 0;
+    if (child.pid && process.platform === 'darwin') {
+      if (!getManagedChildrenRegistryPath()) initManagedChildrenRegistry(app.getPath('userData'));
+      registerDarwinManagedChild({ pid: child.pid, pathHint: 'opencode', kind: 'opencode-serve' });
+    }
     log.info('host.opencode', 'serve spawned', { command: spec.command, port, pid: child.pid });
     this.attachWatchdog(child);
 
@@ -298,6 +314,7 @@ export class OpencodeServerHost {
       }
     });
     child.once('exit', (code) => {
+      if (child.pid) unregisterDarwinManagedChild(child.pid);
       log.warn('host.opencode', 'serve exited', { code, stderrTail: this.stderrTail.slice(-6).join(' | ') });
       if (this.child === child) {
         this.child = undefined;
@@ -341,7 +358,9 @@ export class OpencodeServerHost {
 
     // `/api/info` 双确认（就绪行之后通常立即通过）。
     try {
+      assertCurrent();
       await this.waitHealthy(url);
+      assertCurrent();
     } catch (err) {
       // 健康检查失败 = 启动失败：server + 看门狗成对清掉，绝不留 `this.child`
       // 指向一个不可用进程（否则 running=true，下一次 ensure 直接返回坏地址）。
@@ -367,6 +386,12 @@ export class OpencodeServerHost {
         const restarted = await this.bootstrapTodo(depth === 0);
         if (restarted) return restarted;
       }
+    }
+    try {
+      assertCurrent();
+    } catch (err) {
+      this.disposeChild(child, 'start-cancelled');
+      throw err;
     }
     return url;
   }
@@ -728,9 +753,22 @@ export class OpencodeServerHost {
   private attachWatchdog(child: ChildProcess): void {
     const serverPid = child.pid;
     if (!serverPid) return;
-    void identity(serverPid)
+    const resolveWatchdogIdentity = async (): Promise<string | undefined> => {
+      const first = await identity(serverPid);
+      if (first) return first;
+      if (process.platform === 'darwin') {
+        await new Promise((r) => setTimeout(r, 40));
+        return identity(serverPid);
+      }
+      return undefined;
+    };
+    void resolveWatchdogIdentity()
       .then((id) => {
         if (this.child !== child || !child.pid) return; // 期间已换代/清理
+        if (!id && process.platform === 'darwin') {
+          log.warn('host.opencode', 'parent watchdog skipped on darwin: server identity unavailable', { pid: serverPid });
+          return;
+        }
         let wd: ChildProcess;
         try {
           wd = spawnParentWatchdog(child.pid, process.pid, id ? { serverIdentity: id } : undefined);
@@ -778,6 +816,9 @@ export class OpencodeServerHost {
    * 交换 —— 先收看门狗会让 serve 失去最后的监护人）。幂等。
    */
   private disposeChild(child: ChildProcess, reason: string): void {
+    if (child.pid && (child.exitCode !== null || child.signalCode !== null)) {
+      unregisterDarwinManagedChild(child.pid);
+    }
     killEngineTree(child, { group: process.platform === 'darwin' });
     // 旧 child 的看门狗已随换代收尾；这里再 EOF 会误关新 child 的监护人。
     if (this.child !== child) return;
@@ -787,13 +828,19 @@ export class OpencodeServerHost {
   }
 
   stop(): void {
+    this.lifecycleGen++;
     const child = this.child;
     // 先停自有 server，再放走看门狗（顺序不可交换，见 disposeChild）。
-    if (child) killEngineTree(child, { group: process.platform === 'darwin' });
+    if (child) {
+      if (child.pid && (child.exitCode !== null || child.signalCode !== null)) {
+        unregisterDarwinManagedChild(child.pid);
+      }
+      killEngineTree(child, { group: process.platform === 'darwin' });
+    }
     this.child = undefined;
     this.baseUrl = '';
-
     this.generation++;
+
     if (child) {
       // 主动停机也通知监听者（后续 child exit 事件因 child 已换不会重复
       // 广播）—— 正在等回合的 adapter 据此结束等待，避免队列永久卡死。

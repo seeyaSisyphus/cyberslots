@@ -17,7 +17,8 @@
 import { execFile } from 'node:child_process';
 
 import { log } from '../log/logger';
-import { identity as readProcessIdentity } from '../platform/processIdentity';
+import { alive as isProcessAlive, identity as readProcessIdentity } from '../platform/processIdentity';
+import { collectDarwinDescendantPids } from '../platform/processTree';
 import { sleep } from '../util/async';
 
 const SCOPE = 'remote.lanrelay';
@@ -34,6 +35,12 @@ export interface PortHolder {
   parentIsApp: boolean;
   /** 父进程的 renderer 子进程数；父进程已死/未知时为 -1。 */
   parentRenderers: number;
+  /** darwin 正向归属核验（ps -E 核对 ELECTRON_RUN_AS_NODE=1 / RELAY_PORT / RELAY_PARENT_PID + lsof 监听端口）；false 时视为 foreign。 */
+  managedVerified?: boolean;
+  /** 查询期锚定的目标进程启动身份，防止确认到信号之间 PID 复用误杀。 */
+  identity?: string;
+  /** 查询期锚定的父进程启动身份（zombie 模式用）。 */
+  ppidIdentity?: string;
 }
 
 export type HolderVerdict = 'orphan' | 'zombie' | 'healthy' | 'foreign';
@@ -41,6 +48,7 @@ export type ReclaimResult = 'killed' | HolderVerdict | 'none' | 'unsupported' | 
 
 /** 纯判定（可单测）：占位进程该如何处置。selfPid 用于排除「占用者是我们自己的子进程」。 */
 export function judgeHolder(h: PortHolder, selfPid?: number): HolderVerdict {
+  if (h.managedVerified === false) return 'foreign';
   if (!/relay-server[\\/]relay\.js/i.test(h.cmd)) return 'foreign';
   if (selfPid !== undefined && h.ppid === selfPid) return 'healthy';
   if (!h.parentAlive) return 'orphan';
@@ -71,8 +79,12 @@ export async function reclaimOrphanedRelay(port: number): Promise<ReclaimResult>
     return verdict;
   }
   if (verdict === 'orphan') {
+    if (process.platform === 'darwin' && !holder.identity) {
+      log.warn(SCOPE, 'orphaned relay kill aborted: holder identity unavailable', { port, pid: holder.pid });
+      return 'failed';
+    }
     try {
-      await killPid(holder.pid, false);
+      await killPid(holder.pid, false, holder.identity);
       log.info(SCOPE, 'orphaned lan relay reclaimed', { port, pid: holder.pid });
       return 'killed';
     } catch (err) {
@@ -80,7 +92,11 @@ export async function reclaimOrphanedRelay(port: number): Promise<ReclaimResult>
       return 'failed';
     }
   }
-  // zombie：复探确认仍是同一僵尸父进程再连树杀（主进程 + relay + gpu/utility/relauncher）。
+  if (process.platform === 'darwin' && !holder.ppidIdentity) {
+    log.warn(SCOPE, 'zombie tree kill aborted: parent identity unavailable', { port, zombiePid: holder.ppid });
+    return 'failed';
+  }
+  // zombie：复探确认仍是同一僵尸父进程（含启动身份）再连树杀（主进程 + relay + gpu/utility/relauncher）。
   await sleep(ZOMBIE_CONFIRM_DELAY_MS);
   let again: PortHolder | null;
   try {
@@ -89,12 +105,17 @@ export async function reclaimOrphanedRelay(port: number): Promise<ReclaimResult>
     log.warn(SCOPE, 'zombie re-probe failed', { port }, err);
     return 'failed';
   }
-  if (!again || again.ppid !== holder.ppid || judgeHolder(again, process.pid) !== 'zombie') {
+  if (
+    !again ||
+    again.ppid !== holder.ppid ||
+    judgeHolder(again, process.pid) !== 'zombie' ||
+    (process.platform === 'darwin' && (!again.ppidIdentity || again.ppidIdentity !== holder.ppidIdentity))
+  ) {
     log.info(SCOPE, 'zombie relay gone or recovered during confirm window', { port, pid: holder.pid });
     return again ? judgeHolder(again, process.pid) : 'none';
   }
   try {
-    await killPid(holder.ppid, true);
+    await killPid(holder.ppid, true, holder.ppidIdentity);
     log.info(SCOPE, 'zombie instance tree killed, lan relay reclaimed', { port, relayPid: holder.pid, zombiePid: holder.ppid });
     return 'killed';
   } catch (err) {
@@ -106,6 +127,18 @@ export async function reclaimOrphanedRelay(port: number): Promise<ReclaimResult>
 // ------------------------------------------------------------ internals
 
 /**
+ * 严格在内存中核对 macOS `ps -E -p <pid> -o command=` 的 CyberSlots 中继环境变量特征，
+ * 绝不落盘、绝不记录明文环境或命令行密钥。
+ */
+export function verifyDarwinRelayEnv(psEnvStdout: string, port: number): boolean {
+  if (!psEnvStdout.trim()) return false;
+  if (!/(?:^|\s)ELECTRON_RUN_AS_NODE=1(?:\s|$)/.test(psEnvStdout)) return false;
+  if (!new RegExp(`(?:^|\\s)RELAY_PORT=${port}(?:\\s|$)`).test(psEnvStdout)) return false;
+  const parentMatch = /(?:^|\s)RELAY_PARENT_PID=(\d+)(?:\s|$)/.exec(psEnvStdout);
+  return Boolean(parentMatch && Number(parentMatch[1]) > 1);
+}
+
+/**
  * Parse `ps -axo pid=,ppid=,command=` + exact parent executable path (`parentComm` from `ps -p <ppid> -o comm=`)
  * so paths containing spaces (e.g. `/Applications/My CyberSlots.app/...`) never truncate parent name checks.
  */
@@ -114,6 +147,7 @@ export function parseDarwinPortHolderDetails(
   allPsCommandStdout: string,
   holderPid: number,
   parentCommStdout = '',
+  managedVerified?: boolean,
 ): PortHolder | null {
   const holderMatch = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(holderStdout.trim());
   if (!holderMatch) return null;
@@ -152,7 +186,15 @@ export function parseDarwinPortHolderDetails(
   if (ppid > 1 && sawParentInPs) parentAlive = true;
   if (parentAlive) parentRenderers = rendererCount;
   const parentIsApp = /^(cyberslots|electron)$/i.test(parentName);
-  return { pid, ppid, cmd, parentAlive, parentIsApp, parentRenderers };
+  return {
+    pid,
+    ppid,
+    cmd,
+    parentAlive,
+    parentIsApp,
+    parentRenderers,
+    ...(managedVerified !== undefined ? { managedVerified } : {}),
+  };
 }
 
 /** Parse `ps -axo pid=,ppid=,comm=,args=` fallback helper kept for single-table unit tests. */
@@ -215,21 +257,30 @@ async function queryDarwinPortHolder(port: number): Promise<PortHolder | null> {
   const firstPid = Number(lsofOut.trim().split(/\s+/)[0]);
   if (!Number.isInteger(firstPid) || firstPid <= 0) return null;
 
-  const holderStdout = await execFileText(
-    '/bin/ps',
-    ['-p', String(firstPid), '-o', 'pid=,ppid=,command='],
-    PROBE_TIMEOUT_MS,
-  ).catch(() => '');
+  const [lsofConfirmOut, holderStdout, holderEnvStdout] = await Promise.all([
+    execFileText('/usr/sbin/lsof', ['-nP', '-p', String(firstPid), '-a', `-iTCP:${port}`, '-sTCP:LISTEN'], PROBE_TIMEOUT_MS, 64 * 1024).catch(() => ''),
+    execFileText('/bin/ps', ['-p', String(firstPid), '-o', 'pid=,ppid=,command='], PROBE_TIMEOUT_MS).catch(() => ''),
+    execFileText('/bin/ps', ['-E', '-ww', '-p', String(firstPid), '-o', 'command='], PROBE_TIMEOUT_MS).catch(() => ''),
+  ]);
   const holderMatch = /^\s*\d+\s+(\d+)\s+/.exec(holderStdout.trim());
   if (!holderMatch) return null;
   const ppid = Number(holderMatch[1]);
-  const [parentCommStdout, allPsOut] = await Promise.all([
+  const managedVerified = Boolean(lsofConfirmOut.trim()) && verifyDarwinRelayEnv(holderEnvStdout, port);
+  const [parentCommStdout, allPsOut, holderIdentity, ppidIdentity] = await Promise.all([
     ppid > 1
       ? execFileText('/bin/ps', ['-p', String(ppid), '-o', 'comm='], PROBE_TIMEOUT_MS).catch(() => '')
       : Promise.resolve(''),
     execFileText('/bin/ps', ['-axo', 'pid=,ppid=,command='], PROBE_TIMEOUT_MS, 4 * 1024 * 1024),
+    readProcessIdentity(firstPid).catch(() => undefined),
+    ppid > 1 ? readProcessIdentity(ppid).catch(() => undefined) : Promise.resolve(undefined),
   ]);
-  return parseDarwinPortHolderDetails(holderStdout, allPsOut, firstPid, parentCommStdout);
+  const parsed = parseDarwinPortHolderDetails(holderStdout, allPsOut, firstPid, parentCommStdout, managedVerified);
+  if (!parsed) return null;
+  return {
+    ...parsed,
+    ...(holderIdentity ? { identity: holderIdentity } : {}),
+    ...(ppidIdentity ? { ppidIdentity } : {}),
+  };
 }
 
 /** 查端口占位者及其父进程形态（Windows PowerShell / macOS lsof+ps）。导出供诊断/探针只读复用。 */
@@ -276,66 +327,102 @@ export function queryPortHolder(port: number): Promise<PortHolder | null> {
   });
 }
 
-async function killPid(pid: number, tree: boolean): Promise<void> {
-  if (process.platform !== 'win32') {
-    const psBin = process.platform === 'darwin' ? '/bin/ps' : 'ps';
-    const targets = [pid];
-    if (tree) {
-      await new Promise<void>((resolve) => {
-        execFile(psBin, ['-axo', 'pid=,ppid='], { encoding: 'utf8', timeout: 5_000 }, (_err, stdout) => {
-          const childrenMap = new Map<number, number[]>();
-          for (const line of (stdout ?? '').split(/\r?\n/)) {
-            const m = /^\s*(\d+)\s+(\d+)/.exec(line);
-            if (!m) continue;
-            const c = Number(m[1]);
-            const p = Number(m[2]);
-            const list = childrenMap.get(p) ?? [];
-            list.push(c);
-            childrenMap.set(p, list);
-          }
-          const queue = [pid];
-          const seen = new Set<number>([pid]);
-          while (queue.length > 0) {
-            const cur = queue.shift()!;
-            for (const child of childrenMap.get(cur) ?? []) {
-              if (seen.has(child)) continue;
-              seen.add(child);
-              targets.push(child);
-              queue.push(child);
-            }
-          }
-          resolve();
-        });
-      });
+export interface PosixKillDeps {
+  listProcessPairs?: () => Promise<string>;
+  readIdentity?: (pid: number) => Promise<string | undefined>;
+  killSignal?: (pid: number, signal: NodeJS.Signals) => void;
+  isAlive?: (pid: number) => boolean;
+  delay?: (ms: number) => Promise<void>;
+  expectedIdentity?: string;
+}
+
+/** 终止 POSIX 单进程或整棵树（严格校验 ps 枚举、启动身份连续性与 SIGKILL 后退出，防误杀与假绿）。 */
+export async function killPosixTargets(pid: number, tree: boolean, deps: PosixKillDeps = {}): Promise<void> {
+  const psBin = process.platform === 'darwin' ? '/bin/ps' : 'ps';
+  const listPairs =
+    deps.listProcessPairs ?? (() => execFileText(psBin, ['-axo', 'pid=,ppid='], 5_000));
+  const readId = deps.readIdentity ?? readProcessIdentity;
+  const sendSig = deps.killSignal ?? ((p: number, sig: NodeJS.Signals) => process.kill(p, sig));
+  const checkAlive = deps.isAlive ?? isProcessAlive;
+  const delay = deps.delay ?? sleep;
+
+  const targets = [pid];
+  if (tree) {
+    const stdout = await listPairs();
+    if (!stdout.trim()) throw new Error('ps returned no processes during tree kill');
+    targets.push(...collectDarwinDescendantPids(pid, stdout));
+  }
+
+  const recordedIdentities = new Map<number, string | undefined>();
+  await Promise.all(
+    targets.map(async (targetPid) => {
+      recordedIdentities.set(targetPid, await readId(targetPid).catch(() => undefined));
+    }),
+  );
+  if (deps.expectedIdentity !== undefined) {
+    const rootId = recordedIdentities.get(pid);
+    if (!rootId || rootId !== deps.expectedIdentity) {
+      throw new Error(`target process ${pid} identity mismatch or unavailable before signal`);
     }
-    const recordedIdentities = new Map<number, string | undefined>();
-    await Promise.all(
-      targets.map(async (targetPid) => {
-        recordedIdentities.set(targetPid, await readProcessIdentity(targetPid).catch(() => undefined));
-      }),
-    );
-    for (const targetPid of targets) {
+  }
+  const verifiedTargets = targets.filter((targetPid) => recordedIdentities.get(targetPid) !== undefined);
+  if (verifiedTargets.length === 0) {
+    throw new Error(`process identity unavailable for target(s): ${targets.join(', ')}`);
+  }
+  for (const targetPid of verifiedTargets) {
+    try {
+      sendSig(targetPid, 'SIGTERM');
+    } catch {
+      /* ignore ESRCH */
+    }
+  }
+  await delay(300);
+  const escalated: number[] = [];
+  const unverifiedAlive: number[] = [];
+  await Promise.all(
+    targets.map(async (targetPid) => {
+      if (!checkAlive(targetPid)) return;
+      const expected = recordedIdentities.get(targetPid);
+      if (!expected) {
+        unverifiedAlive.push(targetPid);
+        return;
+      }
+      const current = await readId(targetPid).catch(() => undefined);
+      if (!current) {
+        unverifiedAlive.push(targetPid);
+        return;
+      }
+      if (current !== expected) return;
+      escalated.push(targetPid);
       try {
-        process.kill(targetPid, 'SIGTERM');
+        sendSig(targetPid, 'SIGKILL');
       } catch {
         /* ignore ESRCH */
       }
+    }),
+  );
+  if (escalated.length > 0) {
+    await delay(50);
+    const survivors: number[] = [];
+    for (const targetPid of escalated) {
+      if (!checkAlive(targetPid)) continue;
+      const expected = recordedIdentities.get(targetPid);
+      const current = await readId(targetPid).catch(() => undefined);
+      if (expected !== undefined && current !== undefined && current !== expected) continue;
+      survivors.push(targetPid);
     }
-    await sleep(300);
-    await Promise.all(
-      targets.map(async (targetPid) => {
-        const expected = recordedIdentities.get(targetPid);
-        if (expected !== undefined) {
-          const current = await readProcessIdentity(targetPid).catch(() => undefined);
-          if (current !== expected) return;
-        }
-        try {
-          process.kill(targetPid, 'SIGKILL');
-        } catch {
-          /* ignore ESRCH */
-        }
-      }),
-    );
+    if (survivors.length > 0) {
+      throw new Error(`process(es) survived SIGKILL: ${survivors.join(', ')}`);
+    }
+  }
+  if (unverifiedAlive.length > 0) {
+    throw new Error(`target process(es) could not verify identity before SIGKILL: ${unverifiedAlive.join(', ')}`);
+  }
+}
+
+async function killPid(pid: number, tree: boolean, expectedIdentity?: string): Promise<void> {
+  if (process.platform !== 'win32') {
+    await killPosixTargets(pid, tree, expectedIdentity !== undefined ? { expectedIdentity } : {});
     return;
   }
   const args = tree ? ['/PID', String(pid), '/T', '/F'] : ['/PID', String(pid), '/F'];

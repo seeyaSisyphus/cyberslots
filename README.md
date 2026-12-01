@@ -1,121 +1,126 @@
 <div align="center">
-  <img src="resources/icon.png" alt="CyberSlots Logo" width="88" height="88" />
-  <h1>CyberSlots · 赛博老虎机</h1>
-  <p><strong>一款让与 AI Agent 的互动充满欢乐、极具吸引力的全能客户端</strong></p>
-  <p>多引擎深度打通 · 多模型赛马 · 手机完整远控 · 前端研发浏览器 · 电脑控制 · 影子 Git · IDE 级文件编辑</p>
+  <img src="resources/icon.png" alt="CyberSlots" width="80" height="80" />
+  <h1>CyberSlots</h1>
+  <p><strong>One desktop &amp; mobile workbench for all your AI coding agents — race models, dispatch cross-engine subagents, and ship from anywhere.</strong></p>
 
   <p>
-    <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Linux-4a5568?style=flat-square" alt="Platform" />
-    <img src="https://img.shields.io/badge/Mobile-PWA%20Full%20Client-d97706?style=flat-square" alt="Mobile PWA" />
-    <img src="https://img.shields.io/badge/Engines-Claude%20%7C%20Codex%20%7C%20Kimi%20%7C%20OpenCode%20%7C%20OMP%20%7C%20Pi%20%7C%20DSH%20%7C%20Antigravity-2563eb?style=flat-square" alt="Engines" />
-    <img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="License" />
+    <strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a>
   </p>
+
+  <p>
+    <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-4a5568?style=flat-square" alt="Platform" />
+    <img src="https://img.shields.io/badge/Mobile-PWA%20Full%20Client-d97706?style=flat-square" alt="Mobile PWA" />
+    <img src="https://img.shields.io/badge/Engines-8%20Local%20CLIs-2563eb?style=flat-square" alt="8 Local CLIs" />
+    <img src="https://img.shields.io/badge/License-MIT-16a34a?style=flat-square" alt="MIT License" />
+  </p>
+
+  <img src="docs/images/desktop-new-session.png" alt="CyberSlots 8-engine launcher and worktree isolation" width="100%" />
 </div>
 
 ---
 
-CyberSlots 把主流编程 Agent 装进同一个好看、好玩、顺手的工作台——既有拉霸开奖动效、桌面小机器人陪伴和死磕到 1 像素的交互手感，又配齐了多模型赛马、完整手机客户端、研发浏览器与影子 Git 等全套硬核工具。
+## Highlights
 
-## 核心亮点
+- **8 Engines, Direct Local CLI** — Supports **Claude Code, Codex, Kimi Code, opencode, Oh My Pi (omp), Pi, DeepSeek Harness (DSH), and Antigravity (agy)**. Zero proxies — reuses your local CLI configs and auth, switches engines mid-chat with automatic context handover, and unifies MCP / Skill projection and CLI updates.
+- **Cross-Engine Subagents (XAgent) & Native Orchestration** — Any engine can spawn any other engine as a subagent via built-in MCP (live task cards, permission forwarding, worktree isolation, auto-return). Deep native UI for **Claude Workflows & Agent Teams**, **Kimi Tower + Inbox**, and **Antigravity Swarm Live Board** & **multi-account auto-failover**.
+- **Multi-Model Race** — Pit 2–3 models (even across different engines) against each other: read-only blind planning → cross-critique → judge synthesis with design traceability → build → independent audit with automatic fix loops.
+- **Full Mobile PWA Client** — Scan a QR code to run the entire desktop workbench from your phone (auto-switching LAN direct + self-hostable relay): launch sessions, approve tools with AI risk explanation, run Races, review diffs, edit code, merge worktrees, use voice input, and remotely view/control your desktop or browser.
+- **Dev Browser & Cross-Platform Computer Use** — Built-in frontend browser with action recording, inline page annotation, background tabs, and DevTools / Playwright MCP tools (Console, Network, Storage, Core Web Vitals trace, WCAG/SEO audit, visual diff, route mocking). Computer Use on **Windows, macOS & Linux** uses accessibility-tree targeting + pixel-diff verification for faster, lower-token automation.
+- **Shadow Git & Worktree Isolation** — Out-of-repo Shadow Git snapshots every turn with zero `.git` pollution for one-click turn rollback (code, chat & prompt draft). Session-level Git Worktrees isolate parallel edits and merge cleanly back to your branch.
+- **IDE Workspace & Power Tools** — Built-in CodeMirror 6 editor, 3-mode Diff viewer, live HTML & auto-repaired Mermaid preview, **Mission Control**, Sidechat branching, queued prompts & live Steer, visual Cron automations, **SlotBot** desktop companion, and exact token / cache / `tok/s` / cost analytics (`$` / `¥`).
 
-### 1. 多引擎深度功能（直连本机 CLI，不套壳、不设中间代理）
+## Screenshots
 
-支持 **Claude Code、Codex、Kimi Code、OpenCode、Oh My Pi (omp)、Pi、DSH、Antigravity (agy)**，直接复用本机已有配置与登录态，把各家独有能力做成直观界面：
+### Desktop
 
-- **中途无缝换引擎**：同一对话随时切到另一家引擎接力，上下文与附件内容自动交接。
-- **动态 Workflow 与团队花名册**：Claude 多阶段编排自动聚合成阶段化 **Workflow 卡片**（展示并行子代理、隔离环境、缓存与耗时）；Agent Team 自动渲染为清晰成员名册。
-- **Kimi Tower 控制塔**：实时展开任务进度、成员状态、阻塞项与评审闸门，支持一键汇报、收尾，内置 **Tower 收件箱查看器**直接翻看代理间通信全文。
-- **Subagent 任务卡与后台任务栏**：每个子代理独立成卡，可查看派发任务书、实际运行模型并实时展开执行过程（支持按角色单独指定模型）；后台任务统一收进输入框上方状态条。
-- **Plan 行内批注**：专属方案卡支持划选任意段落写批注、打回重改，确认后一键开始实施。
-- **技能提案（Skill Proposals）**：Claude 提炼的可复用经验自动生成 `SKILL.md` 提案卡，卡内直接预览/看源码，确认后保存并一键同步给多引擎共用。
-- **统一扩展与多模态补齐**：MCP / Skill 一次配置按引擎勾选投射；内置 CLI 版本检测与一键升级；支持为纯文本模型自动转写图片（Vision Bridge）及本地解析 PDF / Word / Excel。
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/desktop-mission-control.png" alt="Mission Control" /><br />
+      <sub><strong>Mission Control</strong> — Parallel tasks across engines</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/desktop-workspace.png" alt="Chat and Sidechat Workspace" /><br />
+      <sub><strong>Workspace &amp; Sidechat</strong> — Live steps, questions &amp; branch chat</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/desktop-editor.png" alt="Built-in Code Editor" /><br />
+      <sub><strong>Code Editor</strong> — File tree &amp; CodeMirror 6 with Git gutter</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/desktop-changes.png" alt="Session Changes" /><br />
+      <sub><strong>Shadow Git Changes</strong> — Uncommitted, committed &amp; rollback</sub>
+    </td>
+  </tr>
+</table>
 
-### 2. 欢乐鲜活的交互与像素级视觉细节
+### Mobile PWA
 
-- **趣味互动反馈**：拉杆下压、三星依次点亮的拉霸动效；全界面同频闪烁的星芒与环绕公转星轨；执行中右键（手机长按）发送钮切换停止键的「翻币彩蛋」；手机端全场景分级触感震动。
-- **桌面萌宠 SlotBot**：主窗口最小化或失焦时弹出 3D 拉杆小老虎机机器人，悬停微晃并用打字机气泡实时播报当前动作，多任务时可展开抽屉一键跳回对应会话。
-- **耐看护眼与全自绘组件**：提供暖黄纸感、纯净白、深邃暗色与跟随系统四档外观，以及「标准 / 利落 / 舒缓 / 关闭」四档动效节奏；100% 自绘菜单与弹窗，内外圆角同心、1 像素基线对齐。
-- **超长对话不迷路**：右侧零占宽回合刻度条（TurnRail）+ 顶部钉住当前提问（QuestionPin）+ 智能贴底滚动（上翻阅读不强拽，滑回底部自动续跟）。
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <img src="docs/images/mobile-home.png" alt="Mobile Home" /><br />
+      <sub><strong>Live Sessions</strong></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/mobile-xagent.png" alt="Cross-Engine Subagents" /><br />
+      <sub><strong>Cross-Engine Subagents</strong></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/mobile-race.png" alt="Multi-Model Race" /><br />
+      <sub><strong>Multi-Model Race</strong></sub>
+    </td>
+    <td align="center" width="25%">
+      <img src="docs/images/mobile-usage.png" alt="Usage and Cost" /><br />
+      <sub><strong>Usage &amp; Cost</strong></sub>
+    </td>
+  </tr>
+</table>
 
-### 3. 多 Agent「赛马」：解决单一模型盲区，拉高一次性完成度
+<details>
+  <summary><strong>More screenshots</strong> (Swarm Live Board, Mobile Diff, Worktree Merge, Automations)</summary>
+  <br />
+  <table>
+    <tr>
+      <td align="center" width="33%">
+        <img src="docs/images/mobile-swarm.png" alt="Swarm Live Board" /><br />
+        <sub><strong>Swarm Live Board</strong></sub>
+      </td>
+      <td align="center" width="33%">
+        <img src="docs/images/mobile-diff.png" alt="Mobile Diff Viewer" /><br />
+        <sub><strong>Mobile Diff Viewer</strong></sub>
+      </td>
+      <td align="center" width="33%">
+        <img src="docs/images/mobile-worktree.png" alt="Worktree Merge" /><br />
+        <sub><strong>Worktree Merge</strong></sub>
+      </td>
+    </tr>
+  </table>
+  <p align="center">
+    <img src="docs/images/desktop-automations.png" alt="Visual Automations" width="60%" /><br />
+    <sub><strong>Visual Automations</strong> — Multi-chat scheduled &amp; manual workflows</sub>
+  </p>
+</details>
 
-重要任务让多个模型同台竞速，减少返工：
+## Quick Start
 
-1. **盲跑规划**：2～3 位选手（可跨引擎混搭）在只读模式下互不可见地独立出方案，不抄作业、不乱改文件。
-2. **交叉挑刺**：选手互读方案，按「挑毛病 / 吸纳亮点 / 自我辩护」三段式交锋，暴露隐患、凝聚共识。
-3. **裁判融合**：支持 **纯人工 / AI 初审建议 / 赛前指定主力 / 全自动** 四档模式，输出最终方案并强制附带**设计溯源表**（杜绝夹带私货），定稿前可批注微调。
-4. **施工与独立审计**：Builder 落地写代码，独立 Auditor 对照方案与真实改动验收，未通过自动打回修复（最多 3 轮闭环）；单选手报错可独立重试或剔除。
-
-### 4. 手机完整远程客户端：把整个桌面工作台搬上手机
-
-扫码即连的 PWA 应用（**局域网直连 + 云端中继自动切换**，锁屏回前台自动对账），不是只读查看器，而是全功能客户端：
-
-- **全流程操控**：新建会话、远程选电脑目录建工作区、切引擎/模型/思考档位、管理排队与中途引导（Steer）、主动压缩上下文。
-- **随时拍板**：审批工具权限（含 AI 风险解读）、回答提问单、批注 Plan、发起并指挥赛马、开关 Kimi Tower、保存技能提案、管理定时任务。
-- **在线编码与远程控电脑**：内置手机代码编辑器（语法高亮 + Git 修改标记）、Diff 对比与分支合流、顺滑远程终端（xterm）、流式语音输入（STT）、系统级推送（Web Push），以及**实时看电脑/浏览器屏幕并远程操控电脑**。
-
-### 5. 前端研发专属内置浏览器
-
-- **操作录制**：点下录制直接演示一遍页面操作，自动生成结构化步骤（敏感输入自动脱敏）发给 Agent 复现或写测试。
-- **直通 Network 与 Console**：授权后 Agent 直接读取控制台报错、接口请求/响应体与 `localStorage`（按域名分级授权，兼顾便捷与隐私）。
-- **DOM 拾取与画笔批注**：页面点选元素或截图圈画批注，连同选择器一键送入输入框。
-- **日常登录态复用 & 后台静默运行**：可复用已登录页面免重复扫码，也可在后台虚拟视口标签页静默执行，不抢鼠标和窗口焦点。
-
-### 6. Computer Use：高性能、低消耗、可靠的桌面控制
-
-- **控件树优先**：支持 **Windows** 与 **Linux (X11)**，优先读取系统无障碍控件树直接拿坐标，免去步步截大图，更快、更准、更省 Token；自绘界面自动回退压缩截图。
-- **像素比对自校验**：点击输入后自动比对画面像素变化，无变化才补截图确认，减少无效回合；配屏幕边缘运行光晕与进程看门狗自愈。
-
-### 7. 影子 Git + Worktree 隔离
-
-- **影子 Git 无感快照**：在项目目录外独立记录每轮文件变化，**零污染真实 `.git` 历史与暂存区**；支持**提问级一键回退**（聊天、代码、当时的提示词与附件草稿一并还原），带大目录自动熔断与定期压缩。
-- **会话级 Worktree 隔离**：一键在仓库外拉起独立检出目录，多会话并行改代码互不干扰，完成后预览变更并安全合流回主分支。
-
-### 8. IDE 级文件管理器与实时预览
-
-- **内置代码工作区**：支持多目录命名工作区、带语言品牌图标的文件树（新建/重命名/删除/外部打开）、**CodeMirror 6 在线编辑器**（Git Gutter + 并发冲突保护）、**单栏/左右/上下三视图 Diff 对比器**，以及 `@` 文件引用与代码框选投递。
-- **HTML 与 Mermaid 实时预览**：聊天生成的 HTML 直接在隔离沙箱内实时交互预览；Mermaid 流程图/时序图/甘特图即出即看，内置**多级语法自动修复**解决大模型常见符号报错，支持透明底全屏放大。
-
-### 9. 用量费用统计与日常效率工具
-
-- **算清每一笔账**：按单轮、会话、日期、模型、引擎拆解 Token（含缓存命中）与费用（含赛马汇总与明细），支持 **`¥` / `$` 切换**、错峰费率识别、剔除等待水分的真实 **`tok/s` 流速**、上下文水位环与套餐余量倒计时。
-- **高效并行管理**：**总控台（Mission Control）**一屏统管运行中/待办会话；**分支侧聊（Sidechat）**临时追问不污染主线；**发送队列与 Steer** 边跑边排或当场纠偏；支持**自动任务（Cron）**、**危险命令 AI 风险解读**、**全局全文秒搜**与**电脑高负载进程诊断**。
-
----
-
-## 快速开始
-
-**环境要求**：Node.js `>= 22.19`（或 `>= 24`），并至少安装一款支持的 CLI（`claude` / `codex` / `kimi` / `opencode` / `omp` / `pi` / `dsh` / `agy`，首次启动自动检测）。
+**Prerequisites**: Node.js `>= 22.19` (or `>= 24`) and at least one supported CLI installed locally (`claude` / `codex` / `kimi` / `opencode` / `omp` / `pi` / `dsh` / `agy`, auto-detected on launch).
 
 ```bash
-# 安装依赖并启动开发模式
+# Install dependencies and start in dev mode
 npm install
 npm run dev
 
-# 类型检查与工程门禁
-npm run typecheck
-
-# 打包安装包（Windows: NSIS / Portable；Linux: AppImage / deb / tar.gz）
-npm run dist
+# Build distributable packages
+npm run dist                    # Windows (NSIS installer + Portable zip)
+npm run dist:mac                # macOS (dmg + zip, arm64 & x64)
+node scripts/dist.mjs --linux   # Linux (AppImage + deb + tar.gz)
 ```
 
-> **手机连接**：桌面端打开「设置 → 远程连接」开启开关，手机浏览器扫码即连（同 Wi-Fi 自动局域网直连；跨网远程可按 `resources/relay-server/` 部署轻量中继）。
+> **Mobile Remote**: Open **Settings → Remote** on desktop and scan the QR code from your phone. Connects directly over LAN; for cross-network access, self-host the lightweight relay in [`resources/relay-server/`](resources/relay-server/).
 
-## 目录结构
+## License
 
-```text
-cyberslots/
-├── src/
-│   ├── main/          # 主进程：引擎适配、赛马、影子 Git、Worktree、内置浏览器、Computer Use、远程服务
-│   ├── preload/       # IPC 安全桥接
-│   ├── renderer/      # 桌面端 UI（React + Tailwind + Zustand + CodeMirror 6 + xterm）
-│   ├── shared/        # 跨端共用类型与核心纯逻辑
-│   └── shared-ui/     # 跨桌面与手机复用的纯表现组件
-├── mobile/            # 手机端完整 PWA 客户端
-├── resources/         # 图标、SlotBot 萌宠、桌面控制侧车与轻量中继服务
-└── scripts/           # 构建打包与工程质量门禁脚本
-```
-
-## 开源协议
-
-[MIT License](LICENSE)
+[MIT](LICENSE)

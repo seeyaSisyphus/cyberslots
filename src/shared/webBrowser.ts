@@ -95,6 +95,8 @@ export interface WebBrowserSettings {
   ntlmWhitelist: string;
   /** 弹出窗口位置记忆（V1b；null = 从未弹出过，用默认尺寸由系统摆放）。 */
   popupBounds: { x: number; y: number; width: number; height: number } | null;
+  /** 重启时恢复上次打开的用户页签（默认 true，类 Chrome「继续浏览上次打开的网页」）。 */
+  restoreTabs?: boolean;
 }
 
 export type WebTabOwner = 'user' | 'agent';

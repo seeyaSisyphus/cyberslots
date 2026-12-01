@@ -98,6 +98,7 @@ async function flushMicrotasks(): Promise<void> {
 describe('ControlStatusBadges & 右侧控制面板收口', () => {
   let browserEnsureSpy: ReturnType<typeof vi.fn>;
   let browserStopSpy: ReturnType<typeof vi.fn>;
+  let browserRevealSpy: ReturnType<typeof vi.fn>;
   let computerEnsureSpy: ReturnType<typeof vi.fn>;
   let computerStopSpy: ReturnType<typeof vi.fn>;
 
@@ -109,12 +110,14 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
 
     browserEnsureSpy = vi.fn(async () => ({ status: 'running', actions: [] }));
     browserStopSpy = vi.fn(async () => undefined);
+    browserRevealSpy = vi.fn(async () => ({ ok: true, mode: 'dock', tabId: 't1', pageId: 'p1' }));
     computerEnsureSpy = vi.fn(async () => ({ status: 'running', locked: false, actions: [] }));
     computerStopSpy = vi.fn(async () => undefined);
 
     const ipcStubs: Record<string, unknown> = {
       browserEnsure: browserEnsureSpy,
       browserStop: browserStopSpy,
+      browserRevealSessionPage: browserRevealSpy,
       computerEnsure: computerEnsureSpy,
       computerStop: computerStopSpy,
       sessionChangesList: vi.fn(async () => []),
@@ -152,6 +155,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
       browser: { status: 'off', actions: [], acting: false },
       computer: { status: 'off', locked: false, actions: [], acting: false },
       rightPanels: {},
+      sidechats: {},
       settingsOpen: false,
       settingsFocusEngine: null,
       settingsFocusCategory: null,
@@ -183,6 +187,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
       browser: { status: 'off', actions: [], acting: false },
       computer: { status: 'off', locked: false, actions: [], acting: false },
       rightPanels: {},
+      sidechats: {},
       settingsOpen: false,
       settingsFocusEngine: null,
       settingsFocusCategory: null,
@@ -278,95 +283,150 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     expect(document.body.querySelector('[data-testid="control-badge-panel-browser"]')).toBeNull();
   });
 
-  it('浏览器卡：无 url 不留尾随破折号；openBuiltinWeb 直达（不先点切换）退出总控台与赛马；everyday/managed 与错误 toast', async () => {
+  it('浏览器活动中心：入口保持纯图标简洁；多会话/多页签/折叠展开；reveal 区分 dock/popup/stale；二段确认停止与 toast', async () => {
     useChatStore.setState({
       activeSessionId: 's1',
       dashboardOpen: true,
+      sessions: [
+        makeSession('s1', '当前对话'),
+        makeSession('s2', '测试会话'),
+        makeSession('s3', '待批会话'),
+      ],
       browser: {
         status: 'running',
         mode: 'builtin',
         focusSessionId: 's2',
-        pageTitle: 'OnlyTitle',
         actions: [],
-        acting: false,
+        acting: true,
+        sessions: [
+          {
+            sessionId: 's2',
+            order: 1,
+            state: 'acting',
+            pageId: 'p-s2-a',
+            pageTitle: '报告管理',
+            pageUrl: 'https://publish.example.test/reports?tab=1',
+            tabCount: 2,
+            tabs: [
+              { pageId: 'p-s2-a', title: '报告管理', url: 'https://publish.example.test/reports?tab=1', active: true, tabOwner: 'agent', canReveal: true },
+              { pageId: 'p-s2-b', title: '配置详情', url: 'https://publish.example.test/settings', active: false, tabOwner: 'agent', canReveal: true },
+            ],
+            inFlight: { tool: 'click', summary: '点击 uid=7', startedAt: Date.now() },
+            recentActions: [{ id: 'a1', sessionId: 's2', tool: 'snapshot', tier: 'read', summary: '快照', at: Date.now() - 2000, ok: true }],
+            canReveal: true,
+          },
+          {
+            sessionId: 's3',
+            order: 2,
+            state: 'awaiting',
+            pageId: 'p-s3',
+            pageTitle: '接口数据',
+            pageUrl: 'https://api.example.test/',
+            tabCount: 1,
+            tabs: [{ pageId: 'p-s3', title: '接口数据', url: 'https://api.example.test/', active: true, tabOwner: 'agent', canReveal: true }],
+            pendingApproval: { requestId: 'browser:1', summary: '读取 network 缓冲（最近 100 条，含 body）', requestedAt: Date.now() },
+            recentActions: [],
+            canReveal: true,
+          },
+        ],
       } satisfies BrowserPanelState,
     });
     useRaceStore.setState({ activeRaceId: 'r1', raceViews: { s1: 'r-self', s2: 'r1' }, races: {} });
 
     const { host } = mountEl(<ControlStatusBadges />);
     const bBtn = host.querySelector<HTMLButtonElement>('[data-testid="control-badge-browser"]')!;
+    // 入口按钮本身保持极简：不显示「N 个对话 / 操作中」文字计数器，优先展示琥珀待确认图标
+    expect(bBtn.textContent?.trim()).toBe('');
+    expect(bBtn.querySelector('svg.lucide-app-window')).not.toBeNull();
+    expect(bBtn.querySelector('svg.lucide-circle-help')).not.toBeNull();
+    expect(bBtn.getAttribute('aria-label')).toContain('2 个对话');
+
     act(() => bBtn.click());
-
     const panel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-browser"]')!;
-    expect(panel.textContent).toContain('OnlyTitle');
-    expect(panel.textContent).not.toContain('OnlyTitle —');
+    expect(panel.className).toContain('w-96');
+    expect(panel.textContent).toContain('2 个对话');
+    expect(panel.textContent).toContain('待批会话');
     expect(panel.textContent).toContain('测试会话');
+    expect(panel.textContent).toContain('共 2 页');
+    expect(panel.textContent).toContain('等待批准：读取 network 缓冲');
 
-    // 1. 直接点「在内置浏览器查看」（未预先点击「切换到该会话」）：必须真切到 s2 + 关总控台 + 退赛马 + 开 web
-    const openWebBtn = Array.from(panel.querySelectorAll('button')).find((b) => b.textContent?.includes('在内置浏览器查看'))!;
-    act(() => openWebBtn.click());
+    // 1. 展开 s2 多页签明细并验证折叠态 aria-controls 不悬空、展开后指向真实 DOM，随后查看第 2 个页签（dock 模式）
+    const expandBtn = panel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-expand-s2"]')!;
+    expect(expandBtn.getAttribute('aria-expanded')).toBe('false');
+    expect(expandBtn.getAttribute('aria-controls')).toBeNull();
+    act(() => expandBtn.click());
+    expect(expandBtn.getAttribute('aria-expanded')).toBe('true');
+    const detailsId = expandBtn.getAttribute('aria-controls');
+    expect(detailsId).toBe('browser-activity-details-s2');
+    expect(panel.querySelector(`#${detailsId}`)).not.toBeNull();
+    expect(panel.textContent).toContain('关联页面（2）');
+    expect(panel.textContent).toContain('https://publish.example.test/reports?tab=1');
+    act(() => panel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-reveal-tab-p-s2-b"]')!.click());
+    await flushMicrotasks();
+    expect(browserRevealSpy).toHaveBeenCalledWith('s2', 'p-s2-b');
     expect(useChatStore.getState().activeSessionId).toBe('s2');
     expect(useChatStore.getState().dashboardOpen).toBe(false);
     expect(useRaceStore.getState().activeRaceId).toBeNull();
     expect(useChatStore.getState().rightPanels.s2).toEqual({ activeTab: 'web', open: true });
 
-    // 2. 同会话在赛马全屏下点「在内置浏览器查看」也能退出赛马并打开 web
+    // 2. popup 模式 reveal：已由主进程置前独立弹出窗，不切主窗会话也不打开 dock
+    browserRevealSpy.mockResolvedValueOnce({ ok: true, mode: 'popup', tabId: 'tab-3', pageId: 'p-s3' });
+    useChatStore.setState({ activeSessionId: 's1', rightPanels: {} });
+    act(() => bBtn.click());
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-testid="browser-activity-reveal-s3"]')!.click());
+    await flushMicrotasks();
+    expect(useChatStore.getState().activeSessionId).toBe('s1');
+    expect(useChatStore.getState().rightPanels.s3).toBeUndefined();
+
+    // 3. 页面已失效（stale）提示 Toast 且不打开面板
+    browserRevealSpy.mockResolvedValueOnce({ ok: false, reason: 'stale' });
+    act(() => bBtn.click());
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-testid="browser-activity-reveal-s3"]')!.click());
+    await flushMicrotasks();
+    expect(useToastStore.getState().active).toMatchObject({ message: '目标页面已关闭或换代', kind: 'warn' });
+
+    // 4. 点「去审批」切到会话（不打开 web 面板）
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-testid="browser-activity-open-s3"]')!.click());
+    await flushMicrotasks();
+    expect(useChatStore.getState().activeSessionId).toBe('s3');
+    expect(useChatStore.getState().rightPanels.s3).toBeUndefined();
+
+    // 5. everyday / managed 模式不提供内置浏览器查看按钮，且长说明收进底层提示按钮
     act(() => {
       useChatStore.setState({
         browser: {
           status: 'running',
-          mode: 'builtin',
-          focusSessionId: 's2',
-          pageTitle: 'SameSession',
-          pageUrl: 'https://example.com',
+          mode: 'managed',
           actions: [],
+          sessions: [
+            {
+              sessionId: 's2',
+              order: 1,
+              state: 'idle',
+              pageId: 'p-m',
+              pageTitle: 'Managed',
+              pageUrl: 'https://m.test/',
+              tabCount: 1,
+              tabs: [],
+              recentActions: [],
+              canReveal: false,
+            },
+          ],
         },
       });
-      useRaceStore.setState({ activeRaceId: 'r2', raceViews: { s2: 'r2' } });
     });
     act(() => bBtn.click());
-    const openWebSame = Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent?.includes('在内置浏览器查看'))!;
-    act(() => openWebSame.click());
-    expect(useRaceStore.getState().activeRaceId).toBeNull();
-    expect(useRaceStore.getState().raceViews.s2).toBeUndefined();
+    const managedPanel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-browser"]')!;
+    expect(managedPanel.textContent).toContain('受管浏览器');
+    expect(managedPanel.querySelector('[data-testid="browser-activity-reveal-s2"]')).toBeNull();
 
-    // 3. 跨会话「切换到该会话」退出总控台并切换会话
-    act(() => {
-      useChatStore.setState({ activeSessionId: 's1', dashboardOpen: true });
-    });
-    act(() => bBtn.click());
-    const jumpBtn = Array.from(document.body.querySelectorAll('button')).find((b) => b.textContent?.includes('切换到该会话'))!;
-    act(() => jumpBtn.click());
-    expect(useChatStore.getState().activeSessionId).toBe('s2');
-    expect(useChatStore.getState().dashboardOpen).toBe(false);
-
-    // 4. everyday / managed 模式展示无重复前缀
-    act(() => {
-      useChatStore.setState({
-        browser: { status: 'running', mode: 'everyday', actions: [] },
-      });
-    });
-    act(() => bBtn.click());
-    const everydayPanel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-browser"]')!;
-    expect(everydayPanel.textContent).toContain('日常浏览器');
-    expect(everydayPanel.textContent).toContain('复用你的登录态与标签页');
-    expect(everydayPanel.textContent).not.toContain('日常浏览器（复用');
-    act(() => bBtn.click());
-
-    act(() => {
-      useChatStore.setState({
-        browser: { status: 'running', mode: 'managed', actions: [] },
-      });
-    });
-    act(() => bBtn.click());
-    expect(document.body.querySelector('[data-testid="control-badge-panel-browser"]')?.textContent).toContain('受管浏览器');
-    act(() => bBtn.click());
-
-    // 5. stop 与 ensure 错误时透出 toast error
+    // 6. 停止服务必须经过原位二段确认，首击不直接调用 browserStop；错误时透出 toast
     browserStopSpy.mockRejectedValueOnce(new Error('stop crash'));
-    act(() => bBtn.click());
-    act(() => document.body.querySelector<HTMLButtonElement>('[data-testid="control-stop-browser"]')!.click());
+    act(() => managedPanel.querySelector<HTMLButtonElement>('[data-testid="control-stop-browser"]')!.click());
+    expect(browserStopSpy).not.toHaveBeenCalled();
+    act(() => document.body.querySelector<HTMLButtonElement>('[data-testid="control-stop-confirm-browser"]')!.click());
     await flushMicrotasks();
+    expect(browserStopSpy).toHaveBeenCalledTimes(1);
     expect(useToastStore.getState().active).toMatchObject({ message: 'stop crash', kind: 'error' });
 
     browserEnsureSpy.mockResolvedValueOnce({ status: 'error', error: 'cdp port busy', actions: [] });
@@ -377,6 +437,205 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     act(() => document.body.querySelector<HTMLButtonElement>('[data-testid="control-start-browser"]')!.click());
     await flushMicrotasks();
     expect(useToastStore.getState().active).toMatchObject({ message: 'cdp port busy', kind: 'error' });
+  });
+
+  it('多会话空闲自动折收与赛马子会话打开路由', async () => {
+    const manySessions = [
+      makeSession('s1', '当前'),
+      ...Array.from({ length: 7 }, (_, i) => makeSession(`idle-${i + 1}`, `空闲会话 ${i + 1}`)),
+      makeSession('racer-1', '选手甲', { raceId: 'race-99' }),
+    ];
+    useChatStore.setState({
+      activeSessionId: 's1',
+      sessions: manySessions,
+      browser: {
+        status: 'running',
+        mode: 'builtin',
+        actions: [],
+        sessions: [
+          {
+            sessionId: 'racer-1',
+            order: 1,
+            state: 'acting',
+            pageId: 'p-r1',
+            pageTitle: 'Race Target',
+            pageUrl: 'https://race.test/',
+            tabCount: 1,
+            tabs: [],
+            recentActions: [],
+            canReveal: true,
+          },
+          ...Array.from({ length: 7 }, (_, i) => ({
+            sessionId: `idle-${i + 1}`,
+            order: i + 2,
+            state: 'idle' as const,
+            pageId: `p-i-${i + 1}`,
+            pageTitle: `Page ${i + 1}`,
+            pageUrl: `https://idle-${i + 1}.test/`,
+            tabCount: 1,
+            tabs: [],
+            recentActions: [],
+            canReveal: true,
+          })),
+        ],
+      },
+    });
+    useRaceStore.setState({
+      activeRaceId: null,
+      raceViews: {},
+      races: {
+        'race-99': { id: 'race-99', parentSessionId: 's1' } as never,
+      },
+    });
+
+    const { host } = mountEl(<ControlStatusBadges />);
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="control-badge-browser"]')!.click());
+
+    const panel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-browser"]')!;
+    expect(panel.textContent).toContain('另有 7 个空闲对话');
+    expect(panel.textContent).not.toContain('空闲会话 7');
+
+    // 展开空闲组（验证 aria-expanded 与 aria-controls 随开合同步）
+    const idleToggle = panel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-idle-toggle"]')!;
+    expect(idleToggle.getAttribute('aria-expanded')).toBe('false');
+    expect(idleToggle.getAttribute('aria-controls')).toBeNull();
+    act(() => idleToggle.click());
+    expect(idleToggle.getAttribute('aria-expanded')).toBe('true');
+    expect(idleToggle.getAttribute('aria-controls')).toBe('browser-activity-idle-list');
+    expect(panel.querySelector('#browser-activity-idle-list')).not.toBeNull();
+    expect(panel.textContent).toContain('空闲会话 7');
+
+    // 赛马子会话不渲染无对应宿主网页的「查看页面」死入口
+    expect(panel.querySelector('[data-testid="browser-activity-reveal-racer-1"]')).toBeNull();
+
+    // 点击赛马选手会话的「打开对话」→ 自动切到宿主对话并打开赛马全屏
+    act(() => panel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-open-racer-1"]')!.click());
+    await flushMicrotasks();
+    expect(useChatStore.getState().activeSessionId).toBe('s1');
+    expect(useRaceStore.getState().activeRaceId).toBe('race-99');
+  });
+
+  it('空态 BrandHero、关闭/状态切换复位展开与停止确认、sidechat 与 ChatView 联动、孤儿失败 toast、unsupported/reject 及观测角标', async () => {
+    // 1. starting 空态应使用 BrandHero 面板占位
+    useChatStore.setState({
+      activeSessionId: 'p1',
+      sidechats: {},
+      sessions: [
+        makeSession('p1', '主对话'),
+        makeSession('s-norm', '普通对话'),
+        makeSession('side-1', '旁白分支', { sidechat: true, parentId: 'p1' }),
+        makeSession('side-orphan', '孤儿分支', { sidechat: true, parentId: 'missing' }),
+      ],
+      browser: { status: 'starting', mode: 'builtin', actions: [], remoteObservers: 3, sessions: [] },
+    });
+    const { host } = mountEl(
+      <>
+        <ControlStatusBadges />
+        <ChatView sessionId="p1" />
+      </>,
+    );
+    const bBtn = host.querySelector<HTMLButtonElement>('[data-testid="control-badge-browser"]')!;
+    expect(bBtn.textContent).toContain('3');
+    expect(bBtn.getAttribute('aria-label')).toContain('3');
+    act(() => bBtn.click());
+    const startPanel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-browser"]')!;
+    expect(startPanel.querySelector('svg g.brand-machine')).not.toBeNull();
+    act(() => bBtn.click());
+
+    // 2. sidechat 隐藏无效 reveal 按钮；会话出错态同步进 aria-label；unsupported / reject / 孤儿打开均弹 warn 且不误关
+    act(() => {
+      useChatStore.setState({
+        browser: {
+          status: 'running',
+          mode: 'builtin',
+          actions: [],
+          sessions: [
+            {
+              sessionId: 'side-1',
+              order: 1,
+              state: 'error',
+              pageId: 'p-side',
+              pageTitle: 'Side',
+              pageUrl: 'https://side.test/',
+              tabCount: 1,
+              tabs: [],
+              lastAction: { id: 'e1', sessionId: 'side-1', tool: 'click', tier: 'write', summary: '点击', error: '未命中', at: Date.now(), ok: false },
+              recentActions: [{ id: 'e1', sessionId: 'side-1', tool: 'click', tier: 'write', summary: '点击', error: '未命中', at: Date.now(), ok: false }],
+              canReveal: true,
+            },
+            {
+              sessionId: 's-norm',
+              order: 2,
+              state: 'idle',
+              pageId: 'p-norm',
+              pageTitle: 'Norm',
+              pageUrl: 'https://norm.test/',
+              tabCount: 1,
+              tabs: [],
+              recentActions: [],
+              canReveal: true,
+            },
+            {
+              sessionId: 'side-orphan',
+              order: 3,
+              state: 'idle',
+              pageId: 'p-orp',
+              pageTitle: 'Orphan',
+              pageUrl: 'https://orphan.test/',
+              tabCount: 1,
+              tabs: [],
+              recentActions: [],
+              canReveal: true,
+            },
+          ],
+        },
+      });
+    });
+    expect(bBtn.className).toContain('text-err');
+    expect(bBtn.getAttribute('aria-label')).toContain('1 出错');
+    act(() => bBtn.click());
+    const panel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-browser"]')!;
+    expect(panel.textContent).toContain('1 出错');
+    // sidechat / 孤儿分支不渲染「查看页面」死入口
+    expect(panel.querySelector('[data-testid="browser-activity-reveal-side-1"]')).toBeNull();
+    expect(panel.querySelector('[data-testid="browser-activity-reveal-side-orphan"]')).toBeNull();
+
+    act(() => panel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-expand-side-1"]')!.click());
+    expect(panel.querySelector('[data-testid="browser-activity-expand-side-1"]')?.getAttribute('aria-expanded')).toBe('true');
+
+    browserRevealSpy.mockResolvedValueOnce({ ok: false, reason: 'unsupported' });
+    act(() => panel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-reveal-s-norm"]')!.click());
+    await flushMicrotasks();
+    expect(useToastStore.getState().active).toMatchObject({ message: '暂时无法打开目标页面', kind: 'warn' });
+    expect(document.body.querySelector('[data-testid="control-badge-panel-browser"]')).not.toBeNull();
+
+    browserRevealSpy.mockRejectedValueOnce(new Error('ipc down'));
+    act(() => panel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-reveal-s-norm"]')!.click());
+    await flushMicrotasks();
+    expect(useToastStore.getState().active).toMatchObject({ message: '暂时无法打开目标页面', kind: 'warn' });
+
+    // 点击孤儿分支「打开对话」：fail-closed 提示并保留面板，不得静默关闭
+    act(() => panel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-open-side-orphan"]')!.click());
+    await flushMicrotasks();
+    expect(useToastStore.getState().active).toMatchObject({ message: '该对话已不可用或已关闭', kind: 'warn' });
+    expect(document.body.querySelector('[data-testid="control-badge-panel-browser"]')).not.toBeNull();
+
+    // 点停服一次进入 confirmStop，关闭后再快速打开：confirmStop 与 expandedIds 均必须已复位
+    act(() => panel.querySelector<HTMLButtonElement>('[data-testid="control-stop-browser"]')!.click());
+    expect(panel.querySelector('[data-testid="control-stop-confirm-browser"]')).not.toBeNull();
+    act(() => bBtn.click());
+    act(() => bBtn.click());
+    const reopened = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-browser"]')!;
+    expect(reopened.querySelector('[data-testid="control-stop-confirm-browser"]')).toBeNull();
+    expect(reopened.querySelector('[data-testid="browser-activity-expand-side-1"]')?.getAttribute('aria-expanded')).toBe('false');
+
+    // 点 sidechat 打开 → 补齐 sidechats.p1 映射、ChatView 保留 side:side-1 且真实渲染 SideChatPanel
+    act(() => reopened.querySelector<HTMLButtonElement>('[data-testid="browser-activity-open-side-1"]')!.click());
+    await flushMicrotasks();
+    expect(useChatStore.getState().activeSessionId).toBe('p1');
+    expect(useChatStore.getState().sidechats.p1).toContain('side-1');
+    expect(useChatStore.getState().rightPanels.p1).toEqual({ activeTab: 'side:side-1', open: true });
+    expect(host.querySelector('textarea[placeholder]')?.getAttribute('placeholder')).toContain('分支');
   });
 
   it('点击控制卡「设置」即使 SettingsView 已停留在通用页也能直达 tool-browser 子页', async () => {
@@ -392,8 +651,8 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     );
     await flushMicrotasks();
 
-    // 初始 SettingsView 处于 general（未消费任何 tool-browser）
-    expect(host.textContent).not.toContain('Browser use（受管 Chrome');
+    // 初始 SettingsView 处于 general（未挂载 tool-browser 专属白名单输入项）
+    expect(host.textContent).not.toContain('域名白名单');
 
     const bBtn = host.querySelector<HTMLButtonElement>('[data-testid="control-badge-browser"]')!;
     act(() => bBtn.click());
@@ -424,7 +683,33 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     expect(document.body.querySelector('[data-testid="control-badge-panel-computer"]')!.textContent).not.toContain('测试会话');
     act(() => cBtn.click());
 
-    // 2. 活跃占用 + 锁屏 + 手机观测 + stop
+    // 2. 活跃占用 + 锁屏 + 手机观测 + 未知占用者跳转失败保留面板 + stop
+    act(() => {
+      useChatStore.setState({
+        computer: {
+          status: 'running',
+          locked: true,
+          ownerSessionId: 'missing-owner',
+          ownerExpiresAt: now + 120_000,
+          actions: [],
+          remoteObservers: 2,
+        },
+      });
+    });
+    act(() => cBtn.click());
+    const missingPanel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-computer"]')!;
+    const missingJumpBtn = Array.from(missingPanel.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('切换到该会话'),
+    );
+    expect(missingJumpBtn).toBeDefined();
+    act(() => {
+      missingJumpBtn!.click();
+    });
+    await flushMicrotasks();
+    expect(useToastStore.getState().active).toMatchObject({ message: '该对话已不可用或已关闭', kind: 'warn' });
+    expect(document.body.querySelector('[data-testid="control-badge-panel-computer"]')).not.toBeNull();
+    act(() => cBtn.click());
+
     act(() => {
       useChatStore.setState({
         computer: {
@@ -437,13 +722,48 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
         },
       });
     });
+    expect(cBtn.getAttribute('aria-label')).toContain('手机观测中：2');
     act(() => cBtn.click());
     const panel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-computer"]')!;
     expect(panel.textContent).toContain('已锁屏');
     expect(panel.textContent).toContain('测试会话');
-    expect(panel.textContent).toContain('手机观测中 2');
+    expect(panel.textContent).toContain('手机观测中：2');
     act(() => panel.querySelector<HTMLButtonElement>('[data-testid="control-stop-computer"]')!.click());
     expect(computerStopSpy).toHaveBeenCalledTimes(1);
+
+    // 有效占用者跳转：异步解档期间禁用按钮防连击，完成后切过去并关闭 popover
+    let resolveUnarchive!: () => void;
+    const unarchiveSpy = vi.fn(
+      (sid: string, archived: boolean) =>
+        new Promise<void>((res) => {
+          resolveUnarchive = () => {
+            useChatStore.setState((s) => ({
+              sessions: s.sessions.map((m) => (m.id === sid ? { ...m, archived } : m)),
+            }));
+            res();
+          };
+        }),
+    );
+    act(() => {
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.map((m) => (m.id === 's2' ? { ...m, archived: true } : m)),
+        archiveSession: unarchiveSpy as never,
+      }));
+      cBtn.click();
+    });
+    const jumpPanel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-computer"]')!;
+    const jumpBtn = Array.from(jumpPanel.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('切换到该会话'),
+    );
+    expect(jumpBtn).toBeDefined();
+    act(() => jumpBtn!.click());
+    expect(jumpBtn!.disabled).toBe(true);
+    act(() => jumpBtn!.click());
+    expect(unarchiveSpy).toHaveBeenCalledTimes(1);
+    resolveUnarchive();
+    await flushMicrotasks();
+    expect(useChatStore.getState().activeSessionId).toBe('s2');
+    expect(cBtn.getAttribute('aria-expanded')).toBe('false');
 
     // 3. starting 态展示启动中且无启动/停止按钮
     act(() => {
@@ -466,6 +786,84 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     act(() => document.body.querySelector<HTMLButtonElement>('[data-testid="control-start-computer"]')!.click());
     await flushMicrotasks();
     expect(useToastStore.getState().active).toMatchObject({ message: 'sidecar timeout', kind: 'error' });
+  });
+
+  it('未进入渲染列表的 xagent 会话隐藏查看/打开死入口、在途 reveal 禁用整行操作，且顶栏观测与出错文案对齐', async () => {
+    let resolveReveal!: (res: { ok: true; mode: 'popup' }) => void;
+    browserRevealSpy.mockImplementationOnce(
+      () =>
+        new Promise<{ ok: true; mode: 'popup' }>((res) => {
+          resolveReveal = res;
+        }),
+    );
+
+    useChatStore.setState({
+      activeSessionId: 's1',
+      sessions: [
+        makeSession('s1', '主会话'),
+        makeSession('s2', '第二会话'),
+      ],
+      browser: {
+        status: 'running',
+        mode: 'builtin',
+        actions: [],
+        remoteObservers: 2,
+        sessions: [
+          {
+            // 按主进程 sessionList 契约，xagent 子会话不会出现在 useChatStore.sessions 中
+            sessionId: 'xa-hidden-1',
+            order: 1,
+            state: 'error',
+            pageId: 'p-xa',
+            pageUrl: 'https://xa.test/',
+            tabCount: 1,
+            tabs: [],
+            recentActions: [],
+            canReveal: true,
+          },
+          {
+            sessionId: 's2',
+            order: 2,
+            state: 'idle',
+            pageId: 'p-s2',
+            pageUrl: 'https://s2.test/',
+            tabCount: 1,
+            tabs: [],
+            recentActions: [],
+            canReveal: true,
+          },
+        ],
+      },
+    });
+
+    const { host } = mountEl(<ControlStatusBadges />);
+    const bBtn = host.querySelector<HTMLButtonElement>('[data-testid="control-badge-browser"]')!;
+    expect(bBtn.getAttribute('aria-label')).toContain('1 出错');
+    expect(bBtn.getAttribute('aria-label')).toContain('手机观测中：2');
+
+    act(() => bBtn.click());
+    const panel = document.body.querySelector<HTMLElement>('[data-testid="control-badge-panel-browser"]')!;
+    expect(panel.querySelector('[data-testid="browser-activity-reveal-xa-hidden-1"]')).toBeNull();
+    expect(panel.querySelector('[data-testid="browser-activity-open-xa-hidden-1"]')).toBeNull();
+    expect(Array.from(panel.querySelectorAll('button')).some((b) => b.textContent === 'xa-hidde')).toBe(false);
+
+    const revealBtn = panel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-reveal-s2"]')!;
+    const openBtn = panel.querySelector<HTMLButtonElement>('[data-testid="browser-activity-open-s2"]')!;
+    const titleBtn = Array.from(panel.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent === '第二会话',
+    );
+    expect(titleBtn).toBeDefined();
+    act(() => revealBtn.click());
+    expect(revealBtn.disabled).toBe(true);
+    expect(openBtn.disabled).toBe(true);
+    expect(titleBtn!.disabled).toBe(true);
+    act(() => openBtn.click());
+    act(() => titleBtn!.click());
+    expect(useChatStore.getState().activeSessionId).toBe('s1');
+
+    resolveReveal({ ok: true, mode: 'popup' });
+    await flushMicrotasks();
+    expect(bBtn.getAttribute('aria-expanded')).toBe('false');
   });
 
   it('RightDock 与真实 ChatView 不再渲染 browser/computer 标签和 Bot 控制按钮，legacy activeTab 自动回退', async () => {
@@ -694,9 +1092,7 @@ describe('ControlStatusBadges & 右侧控制面板收口', () => {
     expect(useToastStore.getState().active).toMatchObject({ message: 'spawn failed', kind: 'error' });
 
     const barsSrc = readFileSync(join(process.cwd(), 'src/renderer/src/components/composer/ComposerBars.tsx'), 'utf8');
-    const settingsComposerSrc = readFileSync(join(process.cwd(), 'src/renderer/src/components/SettingsComposer.tsx'), 'utf8');
-    expect(barsSrc).toContain('AppWindow');
+    expect(barsSrc).toContain('icon: AppWindow');
     expect(barsSrc).not.toContain('Globe');
-    expect(settingsComposerSrc).toContain('icon: AppWindow');
   });
 });

@@ -49,6 +49,21 @@ describe('rebasePath', () => {
     );
   });
 
+  it('大小写不敏感卷与 NFC/NFD 路径也改写，敏感卷不做错误折叠', () => {
+    const macOld = '/Users/alice/Library/Application Support/CyberSlots';
+    const macNew = '/Volumes/Work/CyberSlotsData';
+    const caseAlias = '/Users/Alice/Library/Application Support/cyberslots/pasted/a.png';
+    expect(rebasePath(caseAlias, macOld, macNew, { caseInsensitive: true })).toBe(`${macNew}/pasted/a.png`);
+    expect(rebasePath(caseAlias, macOld, macNew, { caseInsensitive: false })).toBe(caseAlias);
+    const decomposedOld = '/Users/alice/Cafe\u0301';
+    expect(rebasePath('/Users/alice/Café/pasted/a.png', decomposedOld, macNew, { caseInsensitive: true })).toBe(
+      `${macNew}/pasted/a.png`,
+    );
+    expect(rebasePath('/Users/alice/Cafe\u0301/pasted/a.png', '/Users/alice/Café', macNew, { caseInsensitive: true })).toBe(
+      `${macNew}/pasted/a.png`,
+    );
+  });
+
   it('空输入原样', () => {
     expect(rebasePath('', OLD, NEW)).toBe('');
     expect(rebasePath('x', '', NEW)).toBe('x');

@@ -145,6 +145,7 @@ const OWNERSHIP: Readonly<Record<string, Ownership>> = {
   // ---- 产品特性：本产品功能，无对应原始协议帧 ----
   'subagents.conflict': 'product',
   'swarm.update': 'product',
+  'text.continued': 'product',
   'thinking.promote': 'product',
   'tower.members': 'product',
   'tower.update': 'product',
@@ -186,7 +187,7 @@ describe('契约 487 · EngineEvent 三层归属登记', () => {
     const { engine, host, product } = unionKindsByLayer();
     expect(engine.length).toBe(30);
     expect(host.length).toBe(16);
-    expect(product.length).toBe(6);
+    expect(product.length).toBe(7);
 
     // 三个子联合互不相交，且每一层成员与 OWNERSHIP 登记一致
     for (const k of engine) expect(OWNERSHIP[k], `${k} 应登记为 engine`).toBe('engine');
@@ -202,8 +203,17 @@ describe('契约 487 · EngineEvent 三层归属登记', () => {
     expect(isEngineStreamEvent({ type: 'turn.started', turnId: 1 })).toBe(true);
     expect(isHostSessionEvent({ type: 'cron.enqueue', text: 'hi' })).toBe(true);
     expect(isProductFeatureEvent({ type: 'swarm.update', active: true })).toBe(true);
+    expect(
+      engineEventOwnershipOf({ type: 'text.continued', turnId: 1, messageId: 'm1', reason: 'todo_reminder' }),
+    ).toBe('product');
+    expect(
+      isProductFeatureEvent({ type: 'text.continued', turnId: 1, messageId: 'm1', reason: 'todo_reminder' }),
+    ).toBe(true);
     expect(isAdapterEngineEvent({ type: 'turn.started', turnId: 1 })).toBe(true);
     expect(isAdapterEngineEvent({ type: 'swarm.update', active: true })).toBe(true);
+    expect(
+      isAdapterEngineEvent({ type: 'text.continued', turnId: 1, messageId: 'm1', reason: 'todo_reminder' }),
+    ).toBe(true);
     expect(isAdapterEngineEvent({ type: 'cron.enqueue', text: 'hi' })).toBe(false);
   });
 

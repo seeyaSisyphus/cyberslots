@@ -92,6 +92,7 @@
     "conformance/p4.virtualEngineExtensibility.conformance.test.ts",
     "../scripts/engine-wire-recorder.test.ts",
     "../scripts/engine-compatibility-guard.test.ts",
+    "composerMultilineCopyPaste.chromium.test.ts",
     // 桌面宿主全局（window.cyberslots）：守卫会经 renderer 组件间接引用它。
     "../src/preload/index.d.ts",
     // 移动端构建期全局（__BUILD_AT__）与 vite/client 类型：同上，经 mobile 组件间接引用。

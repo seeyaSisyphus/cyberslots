@@ -8,12 +8,23 @@
  *   的僵尸执行」：turnEnded/releaseSession 调 reset 后，迟到 end 不会扣到新回合。
  * - reset 只清零该会话的计数；其他会话仍在执行时聚合 active 保持 true。
  */
+export interface ActingChangeEvent {
+  key: string;
+  active: boolean;
+  /** 本次变更是否已触发全局 0↔1 `onEdge`（避免宿主重复推送）。 */
+  globalEdge: boolean;
+}
+
 export class ActingLedger {
   private total = 0;
+  private nextGen = 1;
   private readonly byKey = new Map<string, number>();
   private readonly generation = new Map<string, number>();
 
-  constructor(private readonly onEdge: () => void) {}
+  constructor(
+    private readonly onEdge: () => void,
+    private readonly onChange?: (ev: ActingChangeEvent) => void,
+  ) {}
 
   get active(): boolean {
     return this.total > 0;
@@ -25,35 +36,48 @@ export class ActingLedger {
     return this.byKey;
   }
 
-  /** 执行开始；返回当前 generation 供 end 配对。 */
+  /** 执行开始；返回单调递增的 generation 供 end 配对（跨 clear 亦不碰撞）。 */
   begin(key: string): number {
-    if (!this.generation.has(key)) this.generation.set(key, 0);
-    this.byKey.set(key, (this.byKey.get(key) ?? 0) + 1);
-    if (this.total++ === 0) this.onEdge();
-    return this.generation.get(key) ?? 0;
+    let gen = this.generation.get(key);
+    if (gen === undefined) {
+      gen = this.nextGen++;
+      this.generation.set(key, gen);
+    }
+    const prevKey = this.byKey.get(key) ?? 0;
+    this.byKey.set(key, prevKey + 1);
+    const globalEdge = this.total++ === 0;
+    if (globalEdge) this.onEdge();
+    if (prevKey === 0) this.onChange?.({ key, active: true, globalEdge });
+    return gen;
   }
 
-  /** 执行结束；generation 不匹配 = 该执行已随回合结束被 reset，迟到结果不配平。 */
+  /** 执行结束；generation 不匹配或 key 无在途计数 = 迟到/重复 end，安全忽略。 */
   end(key: string, generation: number): void {
     if (this.generation.get(key) !== generation) return;
-    const n = (this.byKey.get(key) ?? 0) - 1;
+    const prevKey = this.byKey.get(key) ?? 0;
+    if (prevKey <= 0) return;
+    const n = prevKey - 1;
     if (n <= 0) this.byKey.delete(key);
     else this.byKey.set(key, n);
     this.total = Math.max(0, this.total - 1);
-    if (this.total === 0) this.onEdge();
+    const globalEdge = this.total === 0;
+    if (globalEdge) this.onEdge();
+    if (n <= 0) this.onChange?.({ key, active: false, globalEdge });
   }
 
   /** 该会话回合结束/会话回收：清掉可能悬挂的执行计数，并作废其迟到 end。 */
   reset(key: string): void {
     const n = this.byKey.get(key) ?? 0;
     if (!n) return;
-    this.generation.set(key, (this.generation.get(key) ?? 0) + 1);
+    this.generation.set(key, this.nextGen++);
     this.byKey.delete(key);
     this.total = Math.max(0, this.total - n);
-    if (this.total === 0) this.onEdge();
+    const globalEdge = this.total === 0;
+    if (globalEdge) this.onEdge();
+    this.onChange?.({ key, active: false, globalEdge });
   }
 
-  /** 服务 stop：全部清零（状态本身会走 off 推送）。 */
+  /** 服务 stop：全部清零（nextGen 单调不归零，保证 stop 后重开不与旧僵尸 end 撞代）。 */
   clear(): void {
     this.total = 0;
     this.byKey.clear();

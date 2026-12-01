@@ -27,6 +27,7 @@ export type {
   EngineModelCatalogSource,
   EngineOnboardingReading,
   EngineOnboardingSpec,
+  NativeSlashTrailingSeedMode,
   OnboardingEngineStatus,
   PlanReviewNoteStrategy,
   SlashEnginePolicy,

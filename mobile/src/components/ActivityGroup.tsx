@@ -41,6 +41,7 @@ import { ThinkingRevealWindow } from './ThinkingRevealWindow';
 import { ActivitySummaryDetails } from './ActivitySummaryDetails';
 import { ShowEarlierButton, useTailWindow } from './TailWindow';
 import { Collapsible, Ic, ShellCard, ThinkRow, ThinkingBlock, ToolLine, ToolRow } from './activityLeaves';
+import { useFoldDefaults } from './streamContext';
 
 type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
 type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
@@ -110,12 +111,15 @@ export function ActivityGroup({
   // 活动窗 ↔ 完成摘要按 windowOpen 条件渲染会卸载/重挂载子树：用户手动展开的
   // 思考正文会在迟到的 thinking 流式开始→结束的往返切换中丢失。把两个视图
   // 的展开状态提升到 ActivityGroup 级，边界切换不再吞掉用户选择。
-  const [summaryOpen, setSummaryOpen] = useState(false);
+  // 「详细过程（CLI 风格）」只改默认值（`userOpen ?? defaults`），用户点过即听用户的。
+  const { toolSummaryOpen, settleCollapse, thinkingOpen } = useFoldDefaults();
+  const [summaryUserOpen, setSummaryUserOpen] = useState<boolean | null>(null);
+  const summaryOpen = summaryUserOpen ?? toolSummaryOpen;
   const jumpTarget = useSyncExternalStore(subscribeJumpTarget, getJumpTarget, () => null);
   const containsJumpTarget = jumpTarget != null && group.entries.some((e) => e.id === jumpTarget.messageId);
   useLayoutEffect(() => {
     if (containsJumpTarget && !windowOpen) {
-      setSummaryOpen(true);
+      setSummaryUserOpen(true);
       setCollapsing(false);
     }
   }, [containsJumpTarget, windowOpen, jumpTarget?.nonce]);
@@ -134,16 +138,19 @@ export function ActivityGroup({
     const wasOpen = prevWindowOpen.current;
     prevWindowOpen.current = windowOpen;
     if (!wasOpen || windowOpen) return;
-    // 手动阅读现场（摘要已展开 / 组内当前存在已展开思考 / 正被定位）：直接落定，不播自动收拢。
+    // 手动阅读现场（组内当前存在用户展开的思考 / 正被定位）：直接落定，不播自动收拢。
     // 只检组内现存条目（避免临时合成思考 id 替换后残留键把摘要误展开）。
     if (
-      summaryOpen ||
       containsJumpTarget ||
       group.entries.some((e) => e.kind === 'thinking' && thinkOverrides[e.id] === true)
     ) {
-      setSummaryOpen(true);
+      setSummaryUserOpen(true);
       return;
     }
+    // 用户此前已展开摘要：保持（不写覆盖、不播动画）。
+    if (summaryUserOpen === true) return;
+    // 详细过程档：不播 220ms 收拢动画，摘要按默认值落定展开（不出现 DampedCollapse）。
+    if (!settleCollapse) return;
     setCollapsing(true);
   }, [windowOpen]); // 只在开合翻转时判定；手动/命中状态取翻转当帧快照
   useEffect(() => {
@@ -192,8 +199,8 @@ export function ActivityGroup({
               <div key={first.id} data-msg-id={first.id}>
                 <ThinkRow
                   msg={first}
-                  expanded={thinkOverrides[first.id] === true}
-                  onToggle={() => setThinkOverride(first.id, thinkOverrides[first.id] !== true)}
+                  expanded={thinkOverrides[first.id] ?? thinkingOpen}
+                  onToggle={() => setThinkOverride(first.id, !(thinkOverrides[first.id] ?? thinkingOpen))}
                 />
               </div>
             );
@@ -220,7 +227,7 @@ export function ActivityGroup({
               {e.kind === 'thinking' ? (
                 <ThinkingBlock
                   msg={e}
-                  expanded={thinkOverrides[e.id] === true}
+                  expanded={thinkOverrides[e.id] ?? thinkingOpen}
                   onExpandedChange={(next) => setThinkOverride(e.id, next)}
                 />
               ) : (
@@ -245,7 +252,7 @@ export function ActivityGroup({
         failed={counts.failed}
         rows={rows}
         open={summaryOpen}
-        onOpenChange={setSummaryOpen}
+        onOpenChange={setSummaryUserOpen}
         thinkOverrides={thinkOverrides}
         onThinkOverride={setThinkOverride}
         jumpTarget={jumpTarget}
@@ -344,14 +351,17 @@ function ActivityPreview({
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
-  // 手机端默认全部折叠；用户点击才展开。选择由 ActivityGroup 持有，
-  // 避免窗口开合卸载本组件时丢失。
-  const isThinkOpen = (id: string): boolean => thinkOverrides[id] === true;
+  // 标准档默认全部折叠；详细过程档默认展开（`userOpen ?? defaults`）。选择由
+  // ActivityGroup 持有，避免窗口开合卸载本组件时丢失。
+  const fold = useFoldDefaults();
+  const isThinkOpen = (id: string): boolean => thinkOverrides[id] ?? fold.thinkingOpen;
   const toggleThink = (id: string): void => onThinkOverride(id, !isThinkOpen(id));
-  // 与桌面 ActivityPreview 同构：视窗**固定**取最后 3 行，不因展开思考回挂更早的行。
-  // 手机端旧实现展开时回挂到 8 行，长工具链一展开就从 3 条变 6 条可见。
-  const windowRows = Math.min(rows.length, 3);
-  const visibleTail = rows.slice(-windowRows);
+  // 与桌面 ActivityPreview 同构：标准档视窗**固定**取最后 3 行，不因展开思考回挂更早的行
+  // （手机端旧实现展开时回挂到 8 行，长工具链一展开就从 3 条变 6 条可见）。
+  // 详细过程档 `activityWindowRows = Infinity` → 全量逐行、去遮罩去定高。
+  const fullWindow = !Number.isFinite(fold.activityWindowRows);
+  const windowRows = fullWindow ? rows.length : Math.min(rows.length, fold.activityWindowRows);
+  const visibleTail = fullWindow ? rows : rows.slice(-windowRows);
   const visibleIds = new Set(visibleTail.flatMap((row) => row.entries).map((e) => e.id));
   const expandedInWindow = visibleTail.some((row) => {
     const head = row.entries[0]!;
@@ -374,9 +384,10 @@ function ActivityPreview({
       <div
         className="overflow-hidden transition-[height] duration-150 ease-out"
         style={{
-          height: expandedInWindow ? undefined : visibleTail.length * 20,
-          WebkitMaskImage: !expandedInWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
-          maskImage: !expandedInWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          // 详细档不封顶：高度自适应、无顶部渐隐（没有「被裁掉」的更早行）。
+          height: expandedInWindow || fullWindow ? undefined : visibleTail.length * 20,
+          WebkitMaskImage: !expandedInWindow && !fullWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          maskImage: !expandedInWindow && !fullWindow && rows.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
         }}
       >
         <div className={`flex flex-col ${expandedInWindow ? '' : 'min-h-full justify-end'}`}>
@@ -415,7 +426,7 @@ function DampedCollapse({ children }: { children: ReactNode }): JSX.Element {
     return () => cancelAnimationFrame(raf);
   }, []);
   return (
-    <div className={`collapsible ${open ? 'open' : ''}`}>
+    <div data-damped-collapse="" className={`collapsible ${open ? 'open' : ''}`}>
       <div>{children}</div>
     </div>
   );
@@ -453,6 +464,7 @@ function ToolSummary({
 }): JSX.Element {
   // 组内条目同样可能上百上千（去截断后一组连续 read/search 会全并进一组）——
   // 展开组摘要时按**折叠行**窗口化（同一个 run 不可被窗口切成两行）。
+  const fold = useFoldDefaults();
   const targetIndex = jumpTarget
     ? rows.findIndex((r) => r.entries.some((e) => e.id === jumpTarget.messageId))
     : -1;
@@ -497,7 +509,7 @@ function ToolSummary({
                 {first.kind === 'thinking' ? (
                   <ThinkingBlock
                     msg={first}
-                    expanded={thinkOverrides[first.id] === true}
+                    expanded={thinkOverrides[first.id] ?? fold.thinkingOpen}
                     onExpandedChange={(next) => onThinkOverride(first.id, next)}
                   />
                 ) : row.repeat > 1 ? (

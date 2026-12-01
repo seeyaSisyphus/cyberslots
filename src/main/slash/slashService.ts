@@ -474,6 +474,44 @@ const POSIX_ROOT_DIR_NAMES = new Set([
   'opt', 'proc', 'root', 'run', 'sbin', 'srv', 'sys', 'tmp', 'usr', 'var',
 ]);
 
+const NATIVE_SLASH_CMD_RE = /^\/([\p{L}\p{N}_][\p{L}\p{N}_:.-]*)(?=\s|$)/u;
+
+/** 不承载上文任务的会话控制/维护斜杠命令：执行后不进入携带历史上下文的任务回合，
+ *  严禁附着/消费一次性 `contextSeed`（如 `/compact`、`/clear`、`/model`）。 */
+const NATIVE_SLASH_CONTROL_COMMANDS = new Set([
+  'compact', 'autocompact', 'clear', 'reset', 'new', 'help', 'status',
+  'model', 'cost', 'context', 'doctor', 'config', 'settings', 'permissions',
+  'mcp', 'memory', 'login', 'logout', 'exit', 'quit', 'vim', 'theme',
+  'export', 'usage', 'reload', 'reload-plugins', 'reload-skills', 'resume',
+  'rename', 'fork', 'branch', 'tree', 'undo', 'redo', 'share', 'hotkeys',
+  'effort', 'fast', 'focus', 'output-style', 'agents', 'list-agents',
+  'auto-mode-setup', 'update-config', 'fewer-permission-prompts',
+]);
+
+/** 原生斜杠透传遇待投递 `contextSeed` 时，按引擎 manifest 声明的后置策略附着 seed
+ *  （保持 `/` 在行首，避免切号/转 worktree/跨引擎后首条 `/swarm` 等任务指令失忆）。
+ *  返回 `null` 表示本条不附着、seed 保留到下一条非斜杠消息。 */
+function attachTrailingSeedToNativeSlash(engine: EngineId, text: string, seed: string): string | null {
+  const mode = (ENGINE_MANIFESTS[engine].slashPolicy as SlashEnginePolicy).nativeSlashTrailingSeed;
+  if (!mode) return null;
+  const trimmedStart = text.trimStart();
+  const m = NATIVE_SLASH_CMD_RE.exec(trimmedStart);
+  if (!m) return null;
+  const cmdName = m[1]!.toLowerCase();
+  const body = trimmedStart.trimEnd();
+  if (mode === 'non-control') {
+    if (NATIVE_SLASH_CONTROL_COMMANDS.has(cmdName)) return null;
+    return `${body}\n\n${seed}`;
+  }
+  // mode === 'skill-prefix'：仅 `/skill:<name>` 技能调用后置追加，且命令名后确保有 ASCII 空格
+  // （Pi `_expandSkillCommand` 按 `indexOf(' ')` 切分技能名，紧接 `\n` 会破坏名解析）。
+  if (!cmdName.startsWith('skill:') || cmdName.length <= 'skill:'.length) return null;
+  const token = m[0];
+  const rest = body.slice(token.length);
+  const normalized = rest.startsWith(' ') ? body : rest ? `${token} ${rest}` : `${token} `;
+  return `${normalized}\n\n${seed}`;
+}
+
 /** 本条文本是否「引擎自解析的斜杠命令」：必须是**命令形状**，不能只看 `startsWith('/')`。
  *  POSIX 绝对路径（`/home/...`、`/tmp/foo.md`、`/etc/hosts`）同样以 `/` 开头 —— 误判成
  *  命令会让这条消息既不带工作区事实也不带 seed，模型又不知道其它根（缺陷在路径消息上
@@ -491,7 +529,7 @@ export function isNativeSlashText(
   knownCommands?: readonly { name?: string }[],
 ): boolean {
   if (!parsesSlashTextNatively(engine)) return false;
-  const m = /^\/([\p{L}\p{N}_][\p{L}\p{N}_:.-]*)(?=\s|$)/u.exec(text.trimStart());
+  const m = NATIVE_SLASH_CMD_RE.exec(text.trimStart());
   if (!m) return false;
   const lower = m[1]!.toLowerCase();
   if (knownCommands?.some((c) => (c.name ?? '').replace(/^\//, '').trim().toLowerCase() === lower)) {
@@ -541,7 +579,8 @@ const SEED_USER_FIRST_ENGINES: ReadonlySet<EngineId> = new Set(['antigravity']);
 
 /**
  * 一次投递的「seed × 斜杠路由 × 原生斜杠」取舍（决策表单一直源）：
- * - 原生斜杠：原文透传，seed **保留**到下一条（`/` 必须留在行首）；
+ * - 原生斜杠：保持 `/` 在行首；若引擎声明 `nativeSlashTrailingSeed` 且命令非控制类，
+ *   则后置追加 seed（本条消费），否则原文透传、seed **保留**到下一条；
  * - text 路由：seed 折进同一载荷（本条消费）；
  * - command/skill 路由：保持 route、seed 保留（原生 args 不能承载上下文）；
  * - 普通文本：seed 前置（agy 当前用户消息前置）。
@@ -564,7 +603,15 @@ export function planPromptDispatch(input: {
       expanded: true,
     };
   }
-  if (nativeSlash && !route) return { seedAttached: false, engineText: text, route: null, expanded: false };
+  if (nativeSlash && !route) {
+    if (seed) {
+      const withTrailingSeed = attachTrailingSeedToNativeSlash(input.engine, text, seed);
+      if (withTrailingSeed !== null) {
+        return { seedAttached: true, engineText: withTrailingSeed, route: null, expanded: false };
+      }
+    }
+    return { seedAttached: false, engineText: text, route: null, expanded: false };
+  }
   if (route) return { seedAttached: false, engineText: text, route, expanded: false };
   return {
     seedAttached: !!seed,

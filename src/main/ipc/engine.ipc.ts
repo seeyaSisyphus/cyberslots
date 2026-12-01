@@ -35,6 +35,7 @@ import {
 } from '../engine/plugins';
 import { clearUpgradeMarker, readUpgradeMarker, reconcileUpgradeMarker } from '../engine/upgradeMarker';
 import { log } from '../log/logger';
+import { waitForDarwinLoginShellEnv } from '../platform/loginShellPath';
 import { holidayCalendar, holidayCalendarStatus, refreshHolidayCalendar } from '../usage/holidayCalendar';
 import { queryOmpQuota } from '../usage/ompQuota';
 import { effectivePricingTable, pricingRefreshStatus, refreshModelPricing, setHolidayCalendar } from '../usage/pricing';
@@ -144,7 +145,8 @@ export function registerEngineIpc({
   // CLI 配置只读快照 — key 从不跨进 renderer（只有 hasKey 标记）。
   // 短 TTL 结果缓存：选择器每次展开都会调这里；版本/auth 探测走异步 spawn，
   // 不会再因 spawnSync 卡住主进程。非显式场景复用缓存；设置页显式「刷新」传 force。
-  handle(IPC.engineConfigsGet, (_e, force?: boolean) => {
+  handle(IPC.engineConfigsGet, async (_e, force?: boolean) => {
+    await waitForDarwinLoginShellEnv();
     const s = settings.get();
     return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir, piCliPath: s.piCliPath, antigravityCliPath: s.antigravityCliPath });
   });
@@ -156,6 +158,7 @@ export function registerEngineIpc({
   // latest 走 engineCliUpdate 自己的 registry 缓存（10min TTL，force = 显式「检查更新」）。
   // 两条缓存的 TTL 差异是刻意的：版本读数要跟手，registry 查询是外网动作。
   handle(IPC.engineCliVersionsGet, async (_e, force?: boolean) => {
+    await waitForDarwinLoginShellEnv();
     const s = settings.get();
     // force = 显式「检查更新」/ 升级终态后的重拉：必须绕过 10s 快照与在途读取，
     // 否则会 join 到升级替换窗口里发起的旧读取，把瞬态「未安装」再端回来。

@@ -1567,3 +1567,47 @@ describe('★ thinking.promote —— 引擎把「写给用户的正文」当思
     expect(abortedMsg.durationMs).toBe(2000);
   });
 });
+
+describe('★ text.continued —— 已 stop 正文在 todo_reminder 续跑时原子落标', () => {
+  const continued = (turnId: number, messageId: string): EngineEvent =>
+    ({ type: 'text.continued', turnId, messageId, reason: 'todo_reminder' }) as EngineEvent;
+
+  it('命中同 turnId + 同 messageId 非 planDoc 非空正文：置 continuedAfterStop 并同步关掉 streaming', () => {
+    let msgs = fold([], { type: 'text.delta', turnId: 1, text: '完整方案', messageId: 'msg-324' }, ctx);
+    msgs = fold(
+      msgs,
+      { type: 'text.delta', turnId: 1, text: '计划卡正文', messageId: 'msg-324' },
+      ctx,
+    );
+    const withPlanDoc = [
+      msgs[0]!,
+      { ...msgs[1]!, id: 'plan-doc', planDoc: true } as UnifiedMessage,
+      { kind: 'text', id: 'blank', turnId: 1, text: '   ', streaming: true, messageId: 'msg-324', createdAt: NOW } as UnifiedMessage,
+      { kind: 'text', id: 'other-turn', turnId: 2, text: '其他回合', streaming: false, messageId: 'msg-324', createdAt: NOW } as UnifiedMessage,
+      { kind: 'text', id: 'other-msg', turnId: 1, text: '其他消息', streaming: false, messageId: 'msg-999', createdAt: NOW } as UnifiedMessage,
+    ];
+    const out = fold(withPlanDoc, continued(1, 'msg-324'), ctx);
+    expect(out[0]).toMatchObject({ kind: 'text', streaming: false, continuedAfterStop: 'todo_reminder' });
+    // planDoc / 空白 / 异 turnId / 异 messageId 保持原引用不动
+    expect(out[1]).toBe(withPlanDoc[1]);
+    expect(out[2]).toBe(withPlanDoc[2]);
+    expect(out[3]).toBe(withPlanDoc[3]);
+    expect(out[4]).toBe(withPlanDoc[4]);
+
+    // 幂等 + 未命中零拷贝（返回原数组引用）
+    expect(fold(out, continued(1, 'msg-324'), ctx)).toBe(out);
+    expect(fold(out, continued(1, 'missing-id'), ctx)).toBe(out);
+  });
+
+  it('先 text.continued 后 plan.update（含 entries 未变早退）仍保留落标，且 planEntriesEqual 时返回原数组引用', () => {
+    const entries = [{ content: 't1', status: 'pending' as const }];
+    let msgs = fold([], { type: 'plan.update', turnId: 1, entries }, ctx);
+    msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: '主方案', messageId: 'msg-324' }, ctx);
+    msgs = fold(msgs, continued(1, 'msg-324'), ctx);
+    expect(msgs[1]).toMatchObject({ kind: 'text', streaming: false, continuedAfterStop: 'todo_reminder' });
+
+    const afterPlan = fold(msgs, { type: 'plan.update', turnId: 1, entries }, ctx);
+    expect(afterPlan).toBe(msgs);
+    expect(afterPlan[1]).toMatchObject({ continuedAfterStop: 'todo_reminder' });
+  });
+});

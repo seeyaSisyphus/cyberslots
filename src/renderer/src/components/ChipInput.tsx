@@ -143,14 +143,25 @@ function serialize(root: Node, includeChipText = true, segments?: ChipSegment[])
 }
 
 /** 是否选中了整个输入框内容（Ctrl+A 语义）。图片缩略图在 editable 之外的
- *  独立卡片行，无法被文本选择覆盖，故用「选中文本 == 全文」判定「全选」，
- *  从而把图片一并纳入复制/剪切。nbsp 折叠成空格再比，忽略行首尾空白差异
- *  （比选区边界比较更稳，规避 Chrome 全选边界落在首/末文本节点的歧义）。 */
+ *  独立卡片行，无法被文本选择覆盖，故判定「全选」以把图片一并纳入复制/剪切。
+ *
+ *  不能直接比较 `el.textContent` 与 `sel.toString()`：
+ *  1. `<br>` 与 `<div>` 换行在 `sel.toString()` 中产生 `\n`，在 `textContent` 中缺失；
+ *  2. `.oc-file-chip` 带 `user-select: none`，真实 Chromium 的 `sel.toString()` 会跳过
+ *     胶囊文字，而 `range.cloneContents()` 会完整保留胶囊节点。
+ *
+ *  统一用 `serialize(root, true)` 对 `el` 与选区克隆片段按同一口径归一化（换行 + 胶囊
+ *  + nbsp 折叠成空格再 trim，容忍 Chromium 末尾哨兵 `<br>`/空 `<div>`）。 */
 export function isFullSelection(el: HTMLElement, sel: Selection): boolean {
-  if (sel.isCollapsed) return false;
-  const norm = (s: string): string => s.replace(/ /g, ' ').trim();
-  const full = norm(el.textContent ?? '');
-  return !!full && norm(sel.toString()) === full;
+  if (sel.isCollapsed || sel.rangeCount === 0) return false;
+  const range = sel.getRangeAt(0);
+  if (!el.contains(range.commonAncestorContainer)) return false;
+  const norm = (s: string): string => s.replace(/\u00A0/g, ' ').trim();
+  const full = norm(serialize(el, true));
+  if (!full) return false;
+  const holder = document.createElement('div');
+  holder.appendChild(range.cloneContents());
+  return norm(serialize(holder, true)) === full;
 }
 
 /** 按文件名派生品牌 logo（.vue/.tsx 等）注入胶囊首格，并挂 oc-logo 类关掉
@@ -723,6 +734,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       if (node.dataset.chip) {
         restoreChip(node);
         emitted = true;
+        lastChar = '\u00A0';
         return;
       }
       if (node.tagName === 'BR') {

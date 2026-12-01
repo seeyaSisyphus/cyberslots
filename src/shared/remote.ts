@@ -1302,7 +1302,7 @@ export interface RemoteRemoveQueuedResult {
  *  raceResult 以 RemoteRaceResult 精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
   | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; xagentDispatch?: XAgentDispatchSpec; imageCount?: number; documentCount?: number; documentNames?: string[]; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; webDebugCard?: WebDebugCard; raceResult?: RemoteRaceResult }
-  | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
+  | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string; continuedAfterStop?: 'todo_reminder' }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
       kind: 'tool_call';
@@ -2098,6 +2098,12 @@ export interface PublicSettings {
     fullLoadRttMs?: number;
   /** AI 回答中代码块自动折叠行数阈值（0 = 不折叠；默认 20）。 */
   codeCollapseThreshold?: number;
+  /** 详细过程（CLI 风格）· 手机端独立开关：按引擎（`true` = 过程默认展开）。
+   *
+   *  **恒下发**（缺省 `?? {}`）：手机端用 `undefined` 判定「桌面版本较旧、不支持」，
+   *  用 `{}` / 具体表判定「支持、当前关」。写成条件展开会让旧桌面 + 新手机端永久
+   *  隐藏整卡。桌面的 `verboseTranscript` 是桌面显示偏好，**永不**下发、也永不回写。 */
+  mobileVerboseTranscript?: PartialEngineMap<boolean>;
   /** HTML 实时预览总开关（桌面 SSOT 投影；缺省 true）。 */
   htmlPreviewEnabled?: boolean;
   /** 预览默认允许外部资源（https）与联网（缺省 false，只放行 https）。 */

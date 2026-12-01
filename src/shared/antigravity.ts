@@ -66,12 +66,18 @@ export function isAntigravityAccountSlot(value: unknown): value is AntigravityAc
   return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= ANTIGRAVITY_MAX_SLOT_ID;
 }
 
-/** 模型是否仅 Pro / 高阶订阅账号可用（`thirdParty` 或 `argon` / `hydrogen` / `orchestrator` 系列）。 */
+/** 模型是否默认属于 Pro / 高阶订阅通道（`thirdParty` 或 `argon` / `neon` / `carbon` / `orchestrator` 系列；
+ *  `hydrogen` / `flash` 等基础 Gemini 模型已全档位开放，不再按字面假定需要 Pro）。 */
 export function antigravityModelRequiresPro(modelId: string): boolean {
   const channel = antigravityChannelForModel(modelId);
   if (channel === 'thirdParty') return true;
   const id = modelId.trim().toLowerCase().split('/').at(-1) ?? '';
-  return id.includes('argon') || id.includes('hydrogen') || id.includes('orchestrator');
+  return (
+    id.includes('argon') ||
+    id.includes('neon') ||
+    id.includes('carbon') ||
+    id.includes('orchestrator')
+  );
 }
 
 const ANTIGRAVITY_EFFORT_SUFFIX = /^(.*)-(low|medium|high|xhigh)$/i;
@@ -84,6 +90,44 @@ export function antigravityModelKey(modelId: string): string {
   if (ANTIGRAVITY_CANONICAL_SUFFIX_MODELS.test(base)) return base;
   const match = ANTIGRAVITY_EFFORT_SUFFIX.exec(base);
   return match?.[1] ?? base;
+}
+
+function normalizedModelTokens(value: string): string[] {
+  return value
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function usageEntryMatchesTokens(entryTokens: readonly string[], targetSet: ReadonlySet<string>): boolean {
+  return entryTokens.length >= 2 && entryTokens.every((tok) => targetSet.has(tok));
+}
+
+/** 零硬编码：用词元比对判断 `/usage` 某通道的模型清单是否已明确列出目标模型（支持传 `modelDisplayName` 兜底如 `Orchestrator (Carbon)` ↔ `gemini-pro-orchestrator`）。 */
+export function antigravityUsageModelsInclude(
+  groupModels: Partial<Record<AntigravityQuotaChannel, readonly string[]>> | undefined,
+  channel: AntigravityQuotaModelChannel,
+  modelId: string | undefined,
+  modelDisplayName?: string,
+): boolean {
+  if (!groupModels || channel === 'unknown' || !modelId) return false;
+  const list = groupModels[channel];
+  if (!list || list.length === 0) return false;
+  const targetSets: Set<string>[] = [];
+  const idTokens = normalizedModelTokens(antigravityModelKey(modelId));
+  if (idTokens.length > 0) targetSets.push(new Set(idTokens));
+  if (modelDisplayName) {
+    const nameTokens = normalizedModelTokens(modelDisplayName);
+    if (nameTokens.length > 0) targetSets.push(new Set(nameTokens));
+  }
+  if (targetSets.length === 0) return false;
+  for (const entry of list) {
+    const entryTokens = normalizedModelTokens(entry);
+    if (targetSets.some((targetSet) => usageEntryMatchesTokens(entryTokens, targetSet))) return true;
+  }
+  return false;
 }
 
 /** 账号已有 `/usage` 额度桶但完全不含目标模型通道（如纯 Gemini 免费号没有 `thirdParty` 桶）。 */
@@ -213,6 +257,14 @@ export interface AntigravityAccountView {
   cooldownUntil?: number;
   cooldowns?: Partial<Record<AntigravityQuotaChannel, number>>;
   login?: AntigravityLoginView;
+  /** 官方 ACP `_meta.antigravity.tier`（已探过会话或目录时透传；供切号校验参考）。 */
+  tier?: AntigravityAccountTierInfo;
+  /** 该槽真实 ACP 目录已知支持的归一化模型 key（如 `gemini-4-hydrogen`）；缺失表示尚未探测目录。 */
+  catalogModels?: string[];
+  /** `/usage` 各通道 `description` 列出的去重模型名；结合实时额度判断单槽是否支持目标模型。 */
+  usageModels?: Partial<Record<AntigravityQuotaChannel, string[]>>;
+  /** 本进程已实测返回 model-unavailable 的归一化模型 key。 */
+  unavailableModels?: string[];
 }
 
 export interface AntigravityAccountPoolSnapshot {
@@ -1131,7 +1183,78 @@ export type AntigravitySessionSwitchDisabledReason =
   | 'auth-required'
   | 'unverified'
   | 'pro-missing'
-  | 'channel-missing';
+  | 'channel-missing'
+  | 'model-unsupported';
+
+export type AntigravityModelBlockReason = 'pro-missing' | 'channel-missing' | 'model-unsupported';
+
+export interface AntigravityAccountModelAccessInput {
+  modelId: string | undefined;
+  modelDisplayName?: string;
+  quota?: AntigravityAccountQuotaView;
+  tier?: AntigravityAccountTierInfo;
+  catalogModels?: readonly string[];
+  usageModels?: Partial<Record<AntigravityQuotaChannel, readonly string[]>>;
+  unavailableModels?: readonly string[];
+  proDowngraded?: boolean;
+}
+
+/**
+ * 判断单账号是否支持目标模型（双端切号列表与主进程手动校验共用真源）：
+ * 1. 先查实时额度通道（缺 `thirdParty` → `pro-missing`，缺 `gemini` → `channel-missing`）；
+ * 2. 有实测 ACP 目录时以目录为准；
+ * 3. 再查本进程已观察到的 `unavailableModels` 与 `proDowngraded`；
+ * 4. 无目录时有 `/usage` 同通道模型清单则做零硬编码词元匹配；
+ * 5. 二者皆无且实时额度或 tier 坐实无 Pro 时按默认门禁拦截（`hydrogen`/`flash` 不拦截）。
+ */
+export function antigravityAccountModelBlockReason(
+  input: AntigravityAccountModelAccessInput,
+): AntigravityModelBlockReason | undefined {
+  const modelId = input.modelId;
+  if (!modelId) return undefined;
+  const modelKey = antigravityModelKey(modelId);
+  const channel = antigravityChannelForModel(modelId);
+  const quota = input.quota && input.quota.windows.length > 0 ? input.quota : undefined;
+  const hasPro = quota ? antigravityQuotaHasProChannels(quota) : undefined;
+  const requiresPro = antigravityModelRequiresPro(modelId);
+  const tierIsFree = classifyAntigravityTier(input.tier) === 'free';
+  const proDenied = (): AntigravityModelBlockReason =>
+    requiresPro && (hasPro === false || tierIsFree) ? 'pro-missing' : 'model-unsupported';
+
+  if (quota && channel !== 'unknown' && antigravityQuotaLacksChannel(quota, channel)) {
+    return channel === 'thirdParty' ? 'pro-missing' : 'channel-missing';
+  }
+
+  if (input.catalogModels && input.catalogModels.length > 0 && modelKey) {
+    const supported = input.catalogModels.some((slug) => antigravityModelKey(slug) === modelKey);
+    if (!supported) return proDenied();
+    if (input.unavailableModels?.some((slug) => antigravityModelKey(slug) === modelKey)) {
+      return 'model-unsupported';
+    }
+    return undefined;
+  }
+
+  if (modelKey && input.unavailableModels?.some((slug) => antigravityModelKey(slug) === modelKey)) {
+    return proDenied();
+  }
+  if (input.proDowngraded && channel === 'thirdParty') {
+    return 'pro-missing';
+  }
+
+  const hasUsageChannelList =
+    quota !== undefined && channel !== 'unknown' && Boolean(input.usageModels?.[channel]?.length);
+  if (hasUsageChannelList) {
+    if (antigravityUsageModelsInclude(input.usageModels, channel, modelId, input.modelDisplayName)) {
+      return undefined;
+    }
+    return proDenied();
+  }
+
+  if (requiresPro && (hasPro === false || tierIsFree)) {
+    return 'pro-missing';
+  }
+  return undefined;
+}
 
 export interface AntigravitySessionSwitchOption {
   slot: AntigravityAccountSlotId;
@@ -1158,16 +1281,24 @@ function buildSessionAccountOption(
   account: AntigravityAccountView,
   resolvedCurrent: AntigravityAccountSlotId,
   modelId: string | undefined,
-  requiresPro: boolean,
+  modelDisplayName: string | undefined,
   now: number,
 ): AntigravitySessionSwitchOption {
   const current = account.slot === resolvedCurrent;
   const display = antigravityDisplayQuota(account, now);
   const quota = display && !display.stale ? display.quota : undefined;
   const hasPro = quota && quota.windows.length > 0 ? antigravityQuotaHasProChannels(quota) : undefined;
-  const proMissingForModel = requiresPro && hasPro === false;
-  const lacksAccess = antigravityQuotaLacksModelAccess(quota, modelId);
-  const channelMissingForModel = lacksAccess && !proMissingForModel;
+  const blockReason = antigravityAccountModelBlockReason({
+    modelId,
+    modelDisplayName,
+    quota,
+    tier: account.tier,
+    catalogModels: account.catalogModels,
+    usageModels: account.usageModels,
+    unavailableModels: account.unavailableModels,
+  });
+  const proMissingForModel = blockReason === 'pro-missing';
+  const channelMissingForModel = blockReason === 'channel-missing';
   let disabledReason: AntigravitySessionSwitchDisabledReason | undefined;
   if (current) disabledReason = 'current';
   else if (account.status === 'unverified') disabledReason = 'unverified';
@@ -1178,10 +1309,8 @@ function buildSessionAccountOption(
     (account.slot > 1 && account.configured === false)
   ) {
     disabledReason = 'auth-required';
-  } else if (proMissingForModel) {
-    disabledReason = 'pro-missing';
-  } else if (channelMissingForModel) {
-    disabledReason = 'channel-missing';
+  } else if (blockReason) {
+    disabledReason = blockReason;
   }
   return {
     slot: account.slot,
@@ -1199,23 +1328,36 @@ function buildSessionAccountOption(
   };
 }
 
+export interface AntigravitySessionSwitchOptionsArg {
+  now?: number;
+  modelDisplayName?: string;
+}
+
+function resolveSwitchOptionsArg(arg: number | AntigravitySessionSwitchOptionsArg | undefined): {
+  now: number;
+  modelDisplayName: string | undefined;
+} {
+  if (typeof arg === 'number') return { now: arg, modelDisplayName: undefined };
+  return { now: arg?.now ?? Date.now(), modelDisplayName: arg?.modelDisplayName };
+}
+
 /**
  * 派生单会话手动切号候选项（双端 `+` 菜单共用真源）。
  * - 非多账号平台只返回空列表（调用方据此隐藏切号入口）；
  * - 排序：始终按槽位号升序排列（与设置页一致，不因 30m 参考缓存、当前绑定或禁用状态重排导致列表跳位）；
- * - 若当前模型要求 Pro（`argon`/`thirdParty`/`hydrogen`/`orchestrator`）或具体通道，依据实时 `/usage` 禁选不兼容账号（过期参考读数不锁死切号）。
+ * - 依据实测 ACP 目录、`/usage` 分组模型清单与实时通道权限禁选不兼容账号（过期参考读数不锁死切号）。
  */
 export function antigravitySessionSwitchOptions(
   pool: AntigravityAccountPoolSnapshot | undefined,
   currentSlot: AntigravityAccountSlotId | undefined,
   modelId: string | undefined,
-  now = Date.now(),
+  nowOrOptions?: number | AntigravitySessionSwitchOptionsArg,
 ): AntigravitySessionSwitchOption[] {
   if (!antigravityMultiAccountSupported(pool) || !pool) return [];
   const resolvedCurrent = currentSlot ?? pool.activeSlot;
-  const requiresPro = Boolean(modelId && antigravityModelRequiresPro(modelId));
+  const { now, modelDisplayName } = resolveSwitchOptionsArg(nowOrOptions);
   const options = antigravityVisibleAccounts(pool).map((account) =>
-    buildSessionAccountOption(account, resolvedCurrent, modelId, requiresPro, now),
+    buildSessionAccountOption(account, resolvedCurrent, modelId, modelDisplayName, now),
   );
   return options.sort((a, b) => a.slot - b.slot);
 }
@@ -1235,12 +1377,14 @@ export const ANTIGRAVITY_DISABLED_REASON_I18N: Record<
   Exclude<AntigravitySessionSwitchDisabledReason, 'current'>,
   | 'antigravitySessionSwitchProMissing'
   | 'antigravitySessionSwitchChannelMissing'
+  | 'antigravitySessionSwitchModelUnsupported'
   | 'antigravityAccountRestricted'
   | 'antigravityAccountAuthRequired'
   | 'antigravityAccountUnverified'
 > = {
   'pro-missing': 'antigravitySessionSwitchProMissing',
   'channel-missing': 'antigravitySessionSwitchChannelMissing',
+  'model-unsupported': 'antigravitySessionSwitchModelUnsupported',
   restricted: 'antigravityAccountRestricted',
   'auth-required': 'antigravityAccountAuthRequired',
   unverified: 'antigravityAccountUnverified',
@@ -1254,7 +1398,7 @@ export function formatAntigravityAccountEmail(email: string | undefined): string
   return stripped || trimmed;
 }
 
-/** 格式化 Antigravity 账号展示标识（如 `#3 (user@gmail.com)`，无邮箱时为 `#3`）。 */
+/** 格式化 Antigravity 账号展示标识（如 `#3 (user@example.com)`，无邮箱时为 `#3`）。 */
 export function formatAntigravityAccountLabel(
   slot: AntigravityAccountSlotId,
   email?: string,
@@ -1373,14 +1517,14 @@ export function antigravitySessionInspectOptions(
   pool: AntigravityAccountPoolSnapshot | undefined,
   currentSlot: AntigravityAccountSlotId | undefined,
   modelId: string | undefined,
-  now = Date.now(),
+  nowOrOptions?: number | AntigravitySessionSwitchOptionsArg,
 ): AntigravitySessionSwitchOption[] {
   if (!pool || pool.cliMissing) return [];
   if (antigravityMultiAccountSupported(pool)) {
-    return antigravitySessionSwitchOptions(pool, currentSlot, modelId, now);
+    return antigravitySessionSwitchOptions(pool, currentSlot, modelId, nowOrOptions);
   }
   const primary = antigravityVisibleAccounts(pool)[0];
   if (!primary) return [];
-  const requiresPro = Boolean(modelId && antigravityModelRequiresPro(modelId));
-  return [buildSessionAccountOption(primary, primary.slot, modelId, requiresPro, now)];
+  const { now, modelDisplayName } = resolveSwitchOptionsArg(nowOrOptions);
+  return [buildSessionAccountOption(primary, primary.slot, modelId, modelDisplayName, now)];
 }

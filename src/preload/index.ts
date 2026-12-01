@@ -3,25 +3,86 @@
  * contextBridge. Only IPC passthrough; zero logic.
  */
 
-import { contextBridge, ipcRenderer, webUtils } from 'electron';
+import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 
-import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView, WindowChromeState } from '@shared/ipc';
+import type { CyberSlotsApi, DataDirMigrateProgress, ExternalFolderDelivery, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteStatusView, WindowChromeState } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineCliUpdateProgress, EngineCliUpdateResult, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, QueuedMessage, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
-import type { WebAnnotation, WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
+import type { WebAnnotation, WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebShortcutEvent, WebViewState, WebNotifyEvent } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { AntigravityAccountPoolSnapshot } from '@shared/antigravity';
 import type { AntigravityWarmupStatus } from '@shared/antigravityWarmup';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 import type { XAgentTaskPublicView } from '@shared/xagent';
 
-// 首帧主题与平台标识注入：必须在页面脚本执行前同步设置 <html data-mode> /
-// <html data-platform>，否则深色/白色主题闪烁且 macOS 无法在首帧预留红绿灯安全区。
+// 首帧主题、缩放与平台标识注入：必须在页面脚本执行前同步设置 <html data-mode> /
+// <html data-platform> / `--cs-zoom`，否则深色/白色主题闪烁且 macOS 无法在首帧按正确缩放预留红绿灯安全区。
 const csThemeArg = process.argv.find((a) => a.startsWith('--cs-theme='));
 const csTheme = csThemeArg?.slice('--cs-theme='.length);
+const csZoomArg = process.argv.find((a) => a.startsWith('--cs-zoom='));
+const csZoomRaw = Number(csZoomArg?.slice('--cs-zoom='.length));
+const navEntry = (
+  globalThis as unknown as {
+    performance?: { getEntriesByType?: (t: string) => ReadonlyArray<{ type?: string }> };
+  }
+).performance?.getEntriesByType?.('navigation')?.[0];
+const liveZoom =
+  navEntry?.type === 'reload' && typeof webFrame?.getZoomFactor === 'function'
+    ? webFrame.getZoomFactor()
+    : undefined;
+const effectiveZoomRaw = typeof liveZoom === 'number' && Number.isFinite(liveZoom) && liveZoom > 0 ? liveZoom : csZoomRaw;
+const csZoom = Number.isFinite(effectiveZoomRaw) && effectiveZoomRaw > 0 ? Math.max(0.5, Math.min(2, effectiveZoomRaw)) : undefined;
+
+const earlyExternalFolders: ExternalFolderDelivery[] = [];
+const deliveredExternalFolderIds = new Set<number>();
+const externalFolderListeners = new Set<(delivery: ExternalFolderDelivery) => void>();
+function deliverExternalFolder(delivery: ExternalFolderDelivery): void {
+  if (deliveredExternalFolderIds.has(delivery.id)) {
+    ipcRenderer.send(IPC.appOpenExternalFolderAck, delivery.id);
+    return;
+  }
+  if (externalFolderListeners.size === 0) {
+    if (!earlyExternalFolders.some((item) => item.id === delivery.id) && earlyExternalFolders.length < 64) {
+      earlyExternalFolders.push(delivery);
+    }
+    return;
+  }
+  deliveredExternalFolderIds.add(delivery.id);
+  try {
+    for (const listener of [...externalFolderListeners]) listener(delivery);
+  } finally {
+    ipcRenderer.send(IPC.appOpenExternalFolderAck, delivery.id);
+  }
+}
+ipcRenderer.on(IPC.appOpenExternalFolder, (_e: Electron.IpcRendererEvent, delivery: ExternalFolderDelivery) => {
+  deliverExternalFolder(delivery);
+});
+ipcRenderer.on(IPC.appSelectAll, () => {
+  const target = globalThis as unknown as {
+    dispatchEvent(event: unknown): boolean;
+    KeyboardEvent: new (type: string, init: Record<string, unknown>) => unknown;
+  };
+  const activeElement = (globalThis as unknown as { document?: { activeElement?: unknown } }).document?.activeElement;
+  const eventTarget = (activeElement ?? target) as typeof target;
+  const allowed = eventTarget.dispatchEvent(new target.KeyboardEvent('keydown', {
+    key: 'a',
+    code: 'KeyA',
+    metaKey: process.platform === 'darwin',
+    ctrlKey: process.platform !== 'darwin',
+    bubbles: true,
+    cancelable: true,
+  }));
+  if (allowed) ipcRenderer.send(IPC.appSelectAllFallback);
+});
 {
   interface PreloadRootDocument {
-    documentElement: { dataset: Record<string, string> } | null | undefined;
+    documentElement:
+      | {
+          dataset: Record<string, string>;
+          style?: { setProperty(name: string, value: string): void };
+        }
+      | null
+      | undefined;
     addEventListener(
       type: 'DOMContentLoaded',
       listener: () => void,
@@ -33,6 +94,9 @@ const csTheme = csThemeArg?.slice('--cs-theme='.length);
     const el = rootDoc?.documentElement;
     if (!el) return;
     el.dataset.platform = process.platform;
+    if (csZoom !== undefined) {
+      el.style?.setProperty('--cs-zoom', String(csZoom));
+    }
     if (csTheme === 'dark' || csTheme === 'light' || csTheme === 'white') {
       el.dataset.mode = csTheme;
       // 内置浏览器弹出窗（popup.html）用 data-theme 做自绘 chrome 条配色；
@@ -156,9 +220,22 @@ const api: CyberSlotsApi = {
   appContextMenuGet: () => ipcRenderer.invoke(IPC.appContextMenuGet) as Promise<ContextMenuStatus>,
   appContextMenuSet: (enabled) => ipcRenderer.invoke(IPC.appContextMenuSet, enabled) as Promise<ContextMenuStatus>,
   onAppOpenExternalFolder: (listener) => {
-    const wrapped = (_e: Electron.IpcRendererEvent, folderPath: string): void => listener(folderPath);
-    ipcRenderer.on(IPC.appOpenExternalFolder, wrapped);
-    return () => ipcRenderer.removeListener(IPC.appOpenExternalFolder, wrapped);
+    externalFolderListeners.add(listener);
+    const batch = earlyExternalFolders.splice(0);
+    for (const next of batch) deliverExternalFolder(next);
+    return () => {
+      externalFolderListeners.delete(listener);
+    };
+  },
+  onDarwinLoginEnvReady: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, result: { applied: boolean }): void => listener(result);
+    ipcRenderer.on(IPC.darwinLoginEnvReady, wrapped);
+    return () => ipcRenderer.removeListener(IPC.darwinLoginEnvReady, wrapped);
+  },
+  onWebChromeLocale: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, lang: 'zh' | 'en'): void => listener(lang);
+    ipcRenderer.on(IPC.webChromeLocale, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webChromeLocale, wrapped);
   },
   appZoomGet: () => ipcRenderer.invoke(IPC.appZoomGet),
   appZoomSet: (factor) => ipcRenderer.invoke(IPC.appZoomSet, factor),
@@ -373,6 +450,7 @@ const api: CyberSlotsApi = {
   browserGetState: () => ipcRenderer.invoke(IPC.browserGetState),
   browserEnsure: () => ipcRenderer.invoke(IPC.browserEnsure),
   browserStop: () => ipcRenderer.invoke(IPC.browserStop),
+  browserRevealSessionPage: (sessionId, pageId) => ipcRenderer.invoke(IPC.browserRevealSessionPage, sessionId, pageId),
   onBrowserEvent: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, state: BrowserPanelState): void => listener(state);
     ipcRenderer.on(IPC.browserEvent, wrapped);

@@ -130,6 +130,11 @@ export class TurnInvariantMonitor {
     this.ledger.observe(sessionId, event, engine);
   }
 
+  /** 只读查询会话当前是否仍有未闭合回合（不建新状态，不改变 LRU 顺序）。 */
+  hasOpenTurns(sessionId: string): boolean {
+    return this.ledger.hasOpenTurns(sessionId);
+  }
+
   /** 登记已被引擎受理的 steer（与 `steer.confirmed` 同一 messageId）。 */
   noteSteerAccepted(sessionId: string, messageId: string, input: Omit<SteerAcceptInput, 'messageId'> = {}): void {
     this.ledger.noteSteerAccepted(sessionId, messageId, input);

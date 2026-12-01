@@ -151,6 +151,19 @@ export function activateTabImpl(h: WebTabLifecycleHost, sessionId: string, tabId
   log.info('web.tab', 'tab activated', { sessionId, tabId: tab.id });
 }
 
+/** 为即将进行的导航唤醒冻结 tab（不加载旧 URL，由调用方紧接着 loadTabUrl）。 */
+export function thawTabForNavigationImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): void {
+  if (!tab.frozen || tab.dead) return;
+  tab.frozen = false;
+  tab.keepAlive = true;
+  tab.status = 'ready';
+  tab.lastActiveAt = Date.now();
+  tab.view = h.buildView(g, tab, true);
+  if (tab.id === g.activeTabId) mountTabImpl(h, g, tab);
+  enforceTabLruImpl(h, g);
+  h.pushState(g);
+}
+
 /** 切到相邻 tab（冻结/关闭活动 tab 前用）：优先右侧，其次左侧。 */
 function activateNeighborImpl(h: WebTabLifecycleHost, g: WebGroup, tab: WebTab): void {
   const i = g.tabs.findIndex((t) => t.id === tab.id);
@@ -318,21 +331,25 @@ export function destroyGroupImpl(h: WebTabLifecycleHost, g: WebGroup): void {
   h.groups.delete(g.sessionId);
 }
 
-/** LRU：常驻组数超限销毁最久未用的（含保活 tab 的组受保护）。 */
+/** LRU：常驻组数超限销毁最久未用的（全冻结占位组零视图不计入存活，含保活 tab 的组受保护）。 */
 export function evictLruImpl(h: WebTabLifecycleHost, keepSessionId: string): void {
   const limit = h.cfg().viewLruLimit || 3;
-  let overLimitLogged = false;
-  for (const [id, g] of [...h.groups]) {
-    if (h.groups.size <= limit) break;
-    if (id === keepSessionId) continue;
-    if (!shouldEvictGroup(g.tabs)) continue;
-    destroyGroupImpl(h, g);
-    h.pushOff(id);
+  let liveCount = 0;
+  const candidates: WebGroup[] = [];
+  for (const [id, g] of h.groups) {
+    if (!g.tabs.some((t) => !t.frozen)) continue;
+    liveCount++;
+    if (id !== keepSessionId && shouldEvictGroup(g.tabs)) candidates.push(g);
   }
-  if (h.groups.size > limit && !overLimitLogged) {
-    overLimitLogged = true;
+  for (const g of candidates) {
+    if (liveCount <= limit) break;
+    destroyGroupImpl(h, g);
+    h.pushOff(g.sessionId);
+    liveCount--;
+  }
+  if (liveCount > limit) {
     log.warn('web.lru', 'groups over limit (all remaining protected by keep-alive)', {
-      size: h.groups.size, limit,
+      size: liveCount, limit,
     });
   }
 }

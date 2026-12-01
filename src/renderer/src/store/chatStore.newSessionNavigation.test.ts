@@ -11,7 +11,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
 
-import { useChatStore } from './chatStore';
+import { readExternalProjectTarget, useChatStore } from './chatStore';
 import { useRaceStore } from './raceStore';
 
 const workMeta = (id: string, cwd: string): SessionMeta => ({
@@ -30,6 +30,7 @@ const workMeta = (id: string, cwd: string): SessionMeta => ({
 });
 
 beforeEach(() => {
+  sessionStorage.clear();
   // selectSession 会触碰主进程（标已读/拉历史/预热），导航链路只关心 store 状态。
   (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
     sessionMarkRead: async () => undefined,
@@ -86,6 +87,13 @@ describe('openExternalFolder：右键「通过 CyberSlots 打开」落回新建�
     expect(s.activeSessionId).toBeNull();
     expect(s.dashboardOpen).toBe(false);
     expect(s.externalProjectTarget).toEqual({ cwd: 'D:\\repo\\external-app\\', name: 'external-app' });
+  });
+
+  it('已投递目标在 reload 后可从 sessionStorage 恢复，显式新建/取消才清除', () => {
+    useChatStore.getState().openExternalFolder('D:\\repo\\external-app\\');
+    expect(readExternalProjectTarget()).toEqual({ cwd: 'D:\\repo\\external-app\\', name: 'external-app' });
+    useChatStore.getState().setExternalProjectTarget(null);
+    expect(readExternalProjectTarget()).toBeNull();
   });
 
   it('命中同项目已有工作会话时仍定位侧栏', () => {

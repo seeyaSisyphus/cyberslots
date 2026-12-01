@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "note": "全仓个人信息红线基线（只减不增）。键 = 规则|文件|sha256(规则+值) 前12位；只存哈希，不存原文。更新：node scripts/repo-pii-guard.mjs --update-baseline",
+  "entries": {}
+}

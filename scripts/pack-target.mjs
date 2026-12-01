@@ -22,7 +22,7 @@
  * 两种落位都算命中，**都缺才判红**；包名 / 文件名本身仍逐字对齐。
  */
 
-import { existsSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
 /**
@@ -174,6 +174,22 @@ export function requiredElectronRuntimeFilesFor(platform = DEFAULT_PACK_TARGET.p
   return [...base, 'snapshot_blob.bin', 'v8_context_snapshot.bin'];
 }
 
+/**
+ * macOS Bundle 内核心二进制清单（Electron Framework 本体 + 主 Helper 族，用于打包与运行时防残缺假绿）。
+ * 非 darwin 返回空数组。
+ */
+export function requiredDarwinFrameworkBinariesFor(appName = 'CyberSlots', platform = DEFAULT_PACK_TARGET.platform) {
+  if (platform !== 'darwin' && platform !== 'mas') return [];
+  const bundle = `${appName}.app/Contents/Frameworks`;
+  return [
+    `${bundle}/Electron Framework.framework/Versions/A/Electron Framework`,
+    `${bundle}/${appName} Helper.app/Contents/MacOS/${appName} Helper`,
+    `${bundle}/${appName} Helper (Renderer).app/Contents/MacOS/${appName} Helper (Renderer)`,
+    `${bundle}/${appName} Helper (GPU).app/Contents/MacOS/${appName} Helper (GPU)`,
+    `${bundle}/${appName} Helper (Plugin).app/Contents/MacOS/${appName} Helper (Plugin)`,
+  ];
+}
+
 /** 解析本次命令实际覆盖到的目标架构列表（非 darwin 固定 `[undefined]`；darwin `--dir` 默认宿主架构，发布态默认 `['arm64', 'x64']`）。 */
 export function resolveEffectiveArchs(target, argv = [], hostArch = process.arch) {
   const hasX64 = argv.includes('--x64');
@@ -315,7 +331,122 @@ export function unpackedEntryCandidates(entry) {
   return [entry, ...alternatives];
 }
 
-/** 产物目录里是否真有该 asarUnpack 实体（任一合法落位命中即算在）。 */
-export function hasUnpackedEntry(outDir, entry) {
-  return unpackedEntryCandidates(entry).some((candidate) => existsSync(join(outDir, candidate)));
+const MACHO_MAGIC_64 = 0xfeedfacf;
+const MACHO_FAT_MAGIC = 0xcafebabe;
+const MACHO_FAT_MAGIC_64 = 0xcafebabf;
+const MACHO_CPU_TYPES = Object.freeze({
+  arm64: 0x0100000c,
+  x64: 0x01000007,
+});
+
+function isValidThinMachOSlice(fd, sliceOffset, sliceSize, wantMagic, wantCpu) {
+  if (sliceSize < 32) return false;
+  const hdr = Buffer.allocUnsafe(32);
+  if (readSync(fd, hdr, 0, 32, sliceOffset) < 32) return false;
+  const magicLE = hdr.readUInt32LE(0);
+  if (magicLE === MACHO_MAGIC_64 && (wantMagic === undefined || wantMagic === magicLE)) {
+    const cpu = hdr.readUInt32LE(4);
+    const ncmds = hdr.readUInt32LE(16);
+    const sizeofcmds = hdr.readUInt32LE(20);
+    if (wantCpu !== undefined && cpu !== wantCpu) return false;
+    return ncmds * 8 <= sizeofcmds && 32 + sizeofcmds <= sliceSize ? cpu : false;
+  }
+  const magicBE = hdr.readUInt32BE(0);
+  if (magicBE === MACHO_MAGIC_64 && (wantMagic === undefined || wantMagic === magicBE)) {
+    const cpu = hdr.readUInt32BE(4);
+    const ncmds = hdr.readUInt32BE(16);
+    const sizeofcmds = hdr.readUInt32BE(20);
+    if (wantCpu !== undefined && cpu !== wantCpu) return false;
+    return ncmds * 8 <= sizeofcmds && 32 + sizeofcmds <= sliceSize ? cpu : false;
+  }
+  return false;
+}
+
+function readMachOCpuTypes(filePath, fileSize) {
+  if (fileSize < 32) return null;
+  const maxBytes = Math.min(fileSize, 4096);
+  const buf = Buffer.allocUnsafe(maxBytes);
+  const fd = openSync(filePath, 'r');
+  try {
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    if (bytesRead < 32) return null;
+    const magicLE = buf.readUInt32LE(0);
+    if (magicLE === MACHO_MAGIC_64) {
+      const cpu = isValidThinMachOSlice(fd, 0, fileSize, magicLE);
+      return cpu === false ? null : [cpu];
+    }
+    const magicBE = buf.readUInt32BE(0);
+    if (magicBE === MACHO_MAGIC_64) {
+      const cpu = isValidThinMachOSlice(fd, 0, fileSize, magicBE);
+      return cpu === false ? null : [cpu];
+    }
+    if (magicBE === MACHO_FAT_MAGIC || magicBE === MACHO_FAT_MAGIC_64) {
+      const nfat = buf.readUInt32BE(4);
+      const isFat64 = magicBE === MACHO_FAT_MAGIC_64;
+      const stride = isFat64 ? 32 : 20;
+      const headerEnd = 8 + nfat * stride;
+      if (nfat >= 1 && nfat <= 16 && bytesRead >= headerEnd) {
+        const cpus = [];
+        for (let i = 0; i < nfat; i += 1) {
+          const entryOff = 8 + i * stride;
+          const archCpu = buf.readUInt32BE(entryOff);
+          const sliceOffset = isFat64 ? Number(buf.readBigUInt64BE(entryOff + 8)) : buf.readUInt32BE(entryOff + 8);
+          const sliceSize = isFat64 ? Number(buf.readBigUInt64BE(entryOff + 16)) : buf.readUInt32BE(entryOff + 12);
+          if (
+            !Number.isSafeInteger(sliceOffset) ||
+            !Number.isSafeInteger(sliceSize) ||
+            sliceOffset < headerEnd ||
+            sliceSize < 32 ||
+            sliceOffset + sliceSize > fileSize
+          ) {
+            return null;
+          }
+          if (isValidThinMachOSlice(fd, sliceOffset, sliceSize, undefined, archCpu) === false) {
+            return null;
+          }
+          cpus.push(archCpu);
+        }
+        return cpus;
+      }
+    }
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * 校验目标路径存在、为非空常规文件（含合法软链目标），且在提供 `expectedArch` 时，
+ * 若为 Mach-O / Fat 二进制（或开启 `requireMachO` 强制校验二进制头），确认其 CPU 架构片包含目标架构（防交叉包误塞宿主或假桩二进制）。
+ */
+export function validateBinaryFile(filePath, expectedArch, options = {}) {
+  const { requireMachO = false } = options;
+  if (!existsSync(filePath)) return { ok: false, reason: 'missing' };
+  let st;
+  try {
+    st = statSync(filePath);
+  } catch {
+    return { ok: false, reason: 'stat failed' };
+  }
+  if (!st.isFile()) return { ok: false, reason: 'not a regular file' };
+  if (st.size === 0) return { ok: false, reason: 'empty file (0 bytes)' };
+  if (expectedArch && Object.hasOwn(MACHO_CPU_TYPES, expectedArch)) {
+    const wantCpu = MACHO_CPU_TYPES[expectedArch];
+    const cpus = readMachOCpuTypes(filePath, st.size);
+    if (!cpus) {
+      if (requireMachO) {
+        return { ok: false, reason: `invalid Mach-O binary (expected ${expectedArch})` };
+      }
+    } else if (!cpus.includes(wantCpu)) {
+      return { ok: false, reason: `Mach-O arch mismatch (expected ${expectedArch})` };
+    }
+  }
+  return { ok: true };
+}
+
+/** 产物目录里是否真有该 asarUnpack 实体（任一合法落位命中即算在，且非空/架构匹配）。 */
+export function hasUnpackedEntry(outDir, entry, expectedArch, options) {
+  return unpackedEntryCandidates(entry).some(
+    (candidate) => validateBinaryFile(join(outDir, candidate), expectedArch, options).ok,
+  );
 }

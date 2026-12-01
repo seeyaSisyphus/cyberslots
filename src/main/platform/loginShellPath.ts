@@ -337,6 +337,16 @@ export function resolveLoginShellCommand(
  * Hydrate `env` on macOS from the user's interactive login shell (`$SHELL -ilc`) with a hard timeout.
  * Falls back silently to static PATH entries when the probe fails or times out.
  */
+let sharedLoginEnvReady: Promise<unknown> | undefined;
+
+export function setDarwinLoginShellEnvReady(ready: Promise<unknown>): void {
+  sharedLoginEnvReady = ready;
+}
+
+export async function waitForDarwinLoginShellEnv(): Promise<void> {
+  await sharedLoginEnvReady;
+}
+
 export async function hydrateDarwinLoginShellEnv(
   overrides: Partial<DarwinPathPorts> & { timeoutMs?: number } = {},
 ): Promise<{ applied: boolean; path: string; extractedKeys: string[] }> {

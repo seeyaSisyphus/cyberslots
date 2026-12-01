@@ -24,6 +24,7 @@ import type { RemoteMessage, RemoteRaceLaneSubscribeResult, RemoteWorkflowAgentT
 import { rpcErrorMessage } from '../rpc/errors';
 import { useI18nStore, useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
+import { foldDefaults, resolveFoldProfile } from '@shared/transcriptFold';
 import {
   acquireLaneSub,
   isLaneSubActive,
@@ -148,6 +149,8 @@ export default function RaceLaneSheet({
   const cfg = shownRole ? race?.roles[shownRole] : undefined;
   const sessionId = shownRole ? race?.sessions[shownRole] : undefined;
   const messagesInvalidated = useRemoteStore((s) => (sessionId ? s.messagesInvalidated[sessionId] ?? 0 : 0));
+  // 详细过程（CLI 风格）· 手机端独立开关：泳道按**角色自己的引擎**解析。
+  const mobileVerboseTranscript = useRemoteStore((s) => s.settings?.mobileVerboseTranscript);
   const anchoredRound = anchorMessageId
     ? race?.repairHistory?.find((h) => h.builderMessageId === anchorMessageId)
     : undefined;
@@ -824,8 +827,9 @@ export default function RaceLaneSheet({
       busy: state === 'running',
       awaiting,
       renderToolCall: renderToolStandalone,
+      fold: foldDefaults(resolveFoldProfile(mobileVerboseTranscript, cfg?.engine), 'mobile'),
     }),
-    [cfg?.engine, cfg?.modelId, showToast, state, awaiting, t],
+    [cfg?.engine, cfg?.modelId, showToast, state, awaiting, t, mobileVerboseTranscript],
   );
 
   const terminalState = !reviewStage && race?.stage === 'done' ? view?.terminalRoleState : undefined;

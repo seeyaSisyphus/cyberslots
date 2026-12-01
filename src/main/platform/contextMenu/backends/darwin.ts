@@ -7,7 +7,7 @@
  */
 
 import { execFile as nodeExecFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { log } from '../../../log/logger';
@@ -29,6 +29,9 @@ const DEFAULT_ACTION_UUID = 'A1B2C3D4-E5F6-4789-90AB-CDEF01234567';
 
 export interface DarwinFinderPorts {
   refreshServices?: () => Promise<void>;
+  iconSourcePath?: string;
+  bundleVersion?: string;
+  renameSync?: typeof renameSync;
 }
 
 function escapeXml(value: string): string {
@@ -59,15 +62,29 @@ export function darwinWorkflowDir(env: ContextMenuEnv): string | null {
   return env.home ? join(env.home, 'Library', 'Services', DARWIN_WORKFLOW_NAME) : null;
 }
 
-/** Build `Contents/Info.plist` declaring Finder directory Quick Action + ownership metadata. */
+/** Build `Contents/Info.plist` declaring Finder directory Quick Action + standard CFBundle + ownership metadata. */
 export function buildDarwinServiceInfoPlist(options: {
   menuText: string;
   launchPath: string;
+  bundleVersion?: string;
+  hasIcon?: boolean;
 }): string {
+  const version = options.bundleVersion ?? '1.0.0';
+  const iconEntry = options.hasIcon ? '\n\t<key>CFBundleIconFile</key>\n\t<string>icon</string>' : '';
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+\t<key>CFBundleIdentifier</key>
+\t<string>${escapeXml(DARWIN_WORKFLOW_OWNERSHIP)}</string>
+\t<key>CFBundleName</key>
+\t<string>Open with CyberSlots</string>
+\t<key>CFBundlePackageType</key>
+\t<string>BNDL</string>
+\t<key>CFBundleShortVersionString</key>
+\t<string>${escapeXml(version)}</string>
+\t<key>CFBundleVersion</key>
+\t<string>${escapeXml(version)}</string>${iconEntry}
 \t<key>CyberSlotsManagedBy</key>
 \t<string>${escapeXml(DARWIN_WORKFLOW_OWNERSHIP)}</string>
 \t<key>CyberSlotsLaunchPath</key>
@@ -225,6 +242,43 @@ function readText(file: string): string | null {
   }
 }
 
+/** Strictly verify that an incomplete `workflowDir` contains only an empty skeleton (no user files or side payloads). */
+function isEmptyHalfRemnant(workflowDir: string): boolean {
+  try {
+    const rootStat = lstatSync(workflowDir);
+    if (!rootStat.isDirectory()) return false;
+    const entries = readdirSync(workflowDir);
+    if (entries.length === 0) return true;
+    if (entries.length !== 1 || entries[0] !== 'Contents') return false;
+    const contentsDir = join(workflowDir, 'Contents');
+    const contentsStat = lstatSync(contentsDir);
+    if (!contentsStat.isDirectory()) return false;
+    return readdirSync(contentsDir).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+function resolveWorkflowIconAndVersion(
+  execPath: string,
+  ports: DarwinFinderPorts,
+): { iconSourcePath: string | null; bundleVersion: string } {
+  const bundle = resolveDarwinAppBundle(execPath);
+  let iconSourcePath: string | null = null;
+  if (ports.iconSourcePath && existsSync(ports.iconSourcePath)) {
+    iconSourcePath = ports.iconSourcePath;
+  } else if (bundle) {
+    const candidate = join(bundle, 'Contents', 'Resources', 'icon.icns');
+    if (existsSync(candidate)) iconSourcePath = candidate;
+  }
+  let bundleVersion = ports.bundleVersion;
+  if (!bundleVersion && bundle) {
+    const appInfo = readText(join(bundle, 'Contents', 'Info.plist'));
+    bundleVersion = appInfo ? readPlistStringKey(appInfo, 'CFBundleShortVersionString') : undefined;
+  }
+  return { iconSourcePath, bundleVersion: bundleVersion || '1.0.0' };
+}
+
 async function defaultRefreshServices(): Promise<void> {
   await new Promise<void>((resolve) => {
     nodeExecFile(
@@ -247,6 +301,7 @@ export function createDarwinFinderBackend(
   ports: DarwinFinderPorts = {},
 ): ContextMenuBackend {
   const refresh = ports.refreshServices ?? defaultRefreshServices;
+  const renameDir = ports.renameSync ?? renameSync;
   const supported = (): boolean => isDarwinEnv(env) && env.home !== undefined;
   const writable = (): boolean => supported() && (env.isPackaged || devUserConfigWriteAllowed());
 
@@ -257,7 +312,7 @@ export function createDarwinFinderBackend(
     displayName: (lang) =>
       lang === 'en' ? 'Finder Quick Action' : '访达快速操作（Finder Services）',
 
-    async probeStatus(preferredEnabled): Promise<ContextMenuBackendStatus> {
+    async probeStatus(preferredEnabled, lang = 'zh'): Promise<ContextMenuBackendStatus> {
       const command = launchCommandFor(env);
       const workflowDir = darwinWorkflowDir(env);
       if (!supported() || !command || !workflowDir) {
@@ -277,8 +332,8 @@ export function createDarwinFinderBackend(
       const wflowPath = join(workflowDir, 'Contents', 'document.wflow');
       const infoXml = readText(infoPath);
       const wflowXml = readText(wflowPath);
-      if (infoXml === null && wflowXml === null) {
-        // Half-created empty directory left by an interrupted write: treat as disabled/recoverable, not wedged.
+      if (infoXml === null && wflowXml === null && isEmptyHalfRemnant(workflowDir)) {
+        // Truly empty skeleton left by an interrupted write: treat as disabled/recoverable, not wedged.
         return {
           supported: true,
           enabled: false,
@@ -314,7 +369,26 @@ export function createDarwinFinderBackend(
       const registeredPath = readPlistStringKey(infoXml, 'CyberSlotsLaunchPath');
       const commandStr = buildDarwinQuickActionCommand(command);
       const expectedWflow = buildDarwinDocumentWflow(commandStr);
-      const pathMismatch = registeredPath !== command.execPath || wflowXml !== expectedWflow;
+      const { iconSourcePath, bundleVersion } = resolveWorkflowIconAndVersion(command.execPath, ports);
+      const hasIcon = Boolean(iconSourcePath);
+      const expectedInfo = buildDarwinServiceInfoPlist({
+        menuText: defaultContextMenuLabel(lang),
+        launchPath: command.execPath,
+        bundleVersion,
+        hasIcon,
+      });
+      const bundledIcon = join(workflowDir, 'Contents', 'Resources', 'icon.icns');
+      const iconMissing = hasIcon && !existsSync(bundledIcon);
+      let iconMismatch = false;
+      if (hasIcon && iconSourcePath && !iconMissing) {
+        try {
+          iconMismatch = !readFileSync(iconSourcePath).equals(readFileSync(bundledIcon));
+        } catch {
+          iconMismatch = true;
+        }
+      }
+      const pathMismatch =
+        registeredPath !== command.execPath || wflowXml !== expectedWflow || infoXml !== expectedInfo || iconMissing || iconMismatch;
       return {
         supported: true,
         enabled: true,
@@ -347,12 +421,14 @@ export function createDarwinFinderBackend(
       if (existsSync(workflowDir)) {
         const existingInfo = readText(infoPath);
         const existingWflow = readText(wflowPath);
-        if (existingInfo === null && existingWflow === null) {
+        if (existingInfo === null && existingWflow === null && isEmptyHalfRemnant(workflowDir)) {
           hasHalfRemnant = true;
         } else {
           const owned =
-            readPlistStringKey(existingInfo ?? '', 'CyberSlotsManagedBy') === DARWIN_WORKFLOW_OWNERSHIP ||
-            (existingWflow ?? '').includes(DARWIN_WORKFLOW_MARKER);
+            existingInfo !== null &&
+            existingWflow !== null &&
+            (readPlistStringKey(existingInfo, 'CyberSlotsManagedBy') === DARWIN_WORKFLOW_OWNERSHIP ||
+              existingWflow.includes(DARWIN_WORKFLOW_MARKER));
           if (!owned) {
             return {
               success: false,
@@ -363,30 +439,66 @@ export function createDarwinFinderBackend(
       }
 
       const stagingDir = `${workflowDir}.tmp-${process.pid}-${Date.now()}`;
+      let backupDir: string | null = null;
       try {
         const stagingContents = join(stagingDir, 'Contents');
         mkdirSync(stagingContents, { recursive: true });
+        const { iconSourcePath, bundleVersion } = resolveWorkflowIconAndVersion(command.execPath, ports);
+        let hasIcon = false;
+        if (iconSourcePath) {
+          try {
+            const resourcesDir = join(stagingContents, 'Resources');
+            mkdirSync(resourcesDir, { recursive: true });
+            copyFileSync(iconSourcePath, join(resourcesDir, 'icon.icns'));
+            hasIcon = true;
+          } catch (iconErr) {
+            log.warn(SCOPE, 'failed to copy workflow icon, continuing without icon', { iconSourcePath }, iconErr);
+          }
+        }
         const menuText = defaultContextMenuLabel(lang);
         const infoXml = buildDarwinServiceInfoPlist({
           menuText,
           launchPath: command.execPath,
+          bundleVersion,
+          hasIcon,
         });
         const wflowXml = buildDarwinDocumentWflow(buildDarwinQuickActionCommand(command));
         writeFileAtomicSync(join(stagingContents, 'Info.plist'), infoXml);
         writeFileAtomicSync(join(stagingContents, 'document.wflow'), wflowXml);
         if (existsSync(workflowDir) || hasHalfRemnant) {
-          rmSync(workflowDir, { recursive: true, force: true });
+          backupDir = `${workflowDir}.bak-${process.pid}-${Date.now()}`;
+          renameDir(workflowDir, backupDir);
         }
-        renameSync(stagingDir, workflowDir);
+        renameDir(stagingDir, workflowDir);
+        if (backupDir) {
+          try {
+            rmSync(backupDir, { recursive: true, force: true });
+          } catch {
+            /* ignore cleanup error after swap */
+          }
+          backupDir = null;
+        }
         await refresh();
         return { success: true };
       } catch (err) {
+        let rollbackErrorMsg = '';
+        if (backupDir && existsSync(backupDir) && !existsSync(workflowDir)) {
+          try {
+            renameDir(backupDir, workflowDir);
+          } catch (rbErr) {
+            rollbackErrorMsg = rbErr instanceof Error ? rbErr.message : String(rbErr);
+            log.error(SCOPE, 'failed to restore Finder Quick Action backup after write error', { workflowDir, backupDir }, rbErr);
+          }
+        }
         try {
           rmSync(stagingDir, { recursive: true, force: true });
         } catch {
           /* ignore cleanup error */
         }
-        const error = err instanceof Error ? err.message : String(err);
+        const baseError = err instanceof Error ? err.message : String(err);
+        const error = rollbackErrorMsg
+          ? `${baseError}; rollback failed (backup preserved at ${backupDir}): ${rollbackErrorMsg}`
+          : baseError;
         log.error(SCOPE, 'failed to write Finder Quick Action workflow', { workflowDir }, err);
         return { success: false, error };
       }

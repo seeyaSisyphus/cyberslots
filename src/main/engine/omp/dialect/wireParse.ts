@@ -390,6 +390,26 @@ export function extractOmpNarrationTexts(message: Record<string, unknown>): stri
   return texts;
 }
 
+export function ompMessageHasDeliverableText(message: Record<string, unknown>): boolean {
+  const content = message.content;
+  if (!Array.isArray(content)) return false;
+  for (const block of content) {
+    if (!isRecord(block)) continue;
+    if (block.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0) {
+      return true;
+    }
+    if (
+      block.type === 'thinking' &&
+      block.narration === true &&
+      typeof block.thinking === 'string' &&
+      block.thinking.trim().length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function extractOmpDetailsJobs(envelope: unknown): {
   jobs: Array<{ id: string; jobId?: string; type?: string; status?: string }>;
   cancelled: Array<{ id: string; status?: string }>;

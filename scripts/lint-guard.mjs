@@ -30,8 +30,8 @@ const ROOT = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const BASELINE_FILE = path.join(ROOT, 'scripts', 'oxlint-baseline.json');
 const OXLINT_BIN = path.join(ROOT, 'node_modules', 'oxlint', 'bin', 'oxlint');
 
-/** 扫描面：产品代码 + 测试 + 脚本。构建产物由 .oxlintrc.json 的 ignorePatterns 排除。 */
-const TARGETS = ['src', 'mobile/src', 'test', 'scripts'];
+/** 扫描面：产品代码 + 测试 + 脚本 + JS 桌面侧车。构建产物由 .oxlintrc.json 的 ignorePatterns 排除。 */
+const TARGETS = ['src', 'mobile/src', 'test', 'scripts', 'resources/computer-sidecar'];
 
 // ------------------------------------------------------------------ oxlint
 

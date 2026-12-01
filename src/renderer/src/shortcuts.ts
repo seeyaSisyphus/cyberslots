@@ -240,6 +240,21 @@ export function installGlobalShortcuts(): () => void {
       return;
     }
 
+    // Ctrl/Cmd+O：临时切换当前会话「标准 / 详细过程（CLI 风格）」——只存内存，
+    // 不落盘（对齐 Claude Code CLI 的 ctrl+o 详细转录习惯）。
+    // 输入框内**允许生效**（用户在输入框里按也应当切换，故 preventDefault，不插入字符）；
+    // 终端（.xterm）与 CodeMirror 内让位（它们有自己的 Ctrl+O 语义）；
+    // store 级覆盖层（设置/赛马配置等弹窗）打开时不生效，沿用既有 predicate。
+    if (isPrimaryMod(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'o') {
+      if (inTerminal(target) || inCodeMirror(target)) return;
+      if (anyOverlayOpen()) return;
+      const sid = useChatStore.getState().activeSessionId;
+      if (!sid) return;
+      e.preventDefault();
+      useChatStore.getState().toggleFoldProfile(sid);
+      return;
+    }
+
     // Ctrl/Cmd+K：中止当前回答（仅运行/等待中生效；终端里让位给 shell/终端）。
     if (isPrimaryMod(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
       if (inTerminal(target)) return;

@@ -6,6 +6,7 @@
  * 安全边界：仅主进程本地 IPC 与已配对设备可达；日志只记动作耗时/成败，不记路径。
  */
 
+import { execFile } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
@@ -45,6 +46,61 @@ function byName(a: RemoteFsEntry, b: RemoteFsEntry): number {
 }
 
 const VOLUME_PROBE_TIMEOUT_MS = 400;
+const VOLUME_PROBE_CONCURRENCY = 2;
+const STALLED_VOLUME_COOLDOWN_MS = 30_000;
+
+/** 近期超时失联的 /Volumes 挂载点冷却表：避免每次打开目录选择器都反复拉起阻塞探测。 */
+const stalledVolumeCache = new Map<string, number>();
+
+export interface DarwinVolumeProbeResult {
+  isDirectory: boolean;
+  mtimeMs?: number;
+  timedOut?: boolean;
+}
+
+export interface DarwinVolumeProbeDeps {
+  readdirVolumes?: () => Promise<Array<{ name: string; isSymbolicLink?: () => boolean }>>;
+  readlink?: (fullPath: string) => Promise<string>;
+  statVolume?: (fullPath: string) => Promise<DarwinVolumeProbeResult>;
+  now?: () => number;
+}
+
+/** 仅单测清理 /Volumes 失联挂载点冷却缓存。 */
+export function __resetStalledVolumeCacheForTest(): void {
+  stalledVolumeCache.clear();
+}
+
+/**
+ * 在独立子进程里调用 `/usr/bin/stat -L`，避免失联的 SMB/NFS 挂载把主进程 Node/Electron
+ * 的 libuv 线程池（默认 4 个工作线程）全部堵死。
+ */
+export function probeDarwinVolumeSubprocess(fullPath: string): Promise<DarwinVolumeProbeResult> {
+  return new Promise((resolve) => {
+    execFile(
+      '/usr/bin/stat',
+      ['-L', '-f', '%HT|%m', fullPath],
+      { timeout: VOLUME_PROBE_TIMEOUT_MS, killSignal: 'SIGKILL', encoding: 'utf8', windowsHide: true },
+      (err, stdout) => {
+        if (err) {
+          const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string | null };
+          const timedOut = e.killed === true || e.signal === 'SIGKILL' || e.code === 'ETIMEDOUT';
+          resolve({ isDirectory: false, timedOut });
+          return;
+        }
+        const [kind, rawSec] = (stdout ?? '').trim().split('|');
+        if (kind !== 'Directory') {
+          resolve({ isDirectory: false });
+          return;
+        }
+        const sec = Number(rawSec);
+        resolve({
+          isDirectory: true,
+          mtimeMs: Number.isFinite(sec) ? sec * 1000 : undefined,
+        });
+      },
+    );
+  });
+}
 
 function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -59,29 +115,67 @@ function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T
   });
 }
 
-/** 根层列表：Windows 枚举盘符（stat 探测 A:\–Z:\，不可达盘自然淘汰）；macOS 附加 /Volumes 挂载卷；其它 POSIX 只有 /。 */
-export async function listRoots(): Promise<FsListing> {
+async function mapBounded<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(limit, items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const index = cursor;
+        cursor += 1;
+        results[index] = await fn(items[index]!);
+      }
+    }),
+  );
+  return results;
+}
+
+/** 根层列表：Windows 枚举盘符（stat 探测 A:\–Z:\，不可达盘自然淘汰）；macOS 附加 /Volumes 挂载卷（隔离探测防堵 libuv）；其它 POSIX 只有 /。 */
+export async function listRoots(deps?: DarwinVolumeProbeDeps): Promise<FsListing> {
   if (process.platform !== 'win32') {
     const dirs: Array<RemoteFsEntry & { mtime?: number }> = [{ name: '/', path: path.sep }];
     if (process.platform === 'darwin') {
-      const rootReal = await withTimeout(fsp.realpath(path.sep), VOLUME_PROBE_TIMEOUT_MS, path.sep);
-      const entries = await withTimeout(
-        fsp.readdir('/Volumes', { withFileTypes: true }),
-        VOLUME_PROBE_TIMEOUT_MS,
-        [],
-      );
-      const probed = await Promise.all(
-        entries
-          .filter((entry) => !entry.name.startsWith('.'))
-          .map(async (entry): Promise<(RemoteFsEntry & { mtime?: number }) | undefined> => {
-            const full = path.posix.join('/Volumes', entry.name);
-            const st = await withTimeout(fsp.stat(full), VOLUME_PROBE_TIMEOUT_MS, null);
-            if (!st || !st.isDirectory()) return undefined;
-            const real = await withTimeout(fsp.realpath(full), VOLUME_PROBE_TIMEOUT_MS, full);
-            if (real === rootReal) return undefined;
-            return { name: entry.name, path: full, mtime: Math.round(st.mtimeMs) };
-          }),
-      );
+      const now = deps?.now ?? Date.now;
+      const readdirVolumes =
+        deps?.readdirVolumes ?? (() => fsp.readdir('/Volumes', { withFileTypes: true }));
+      const readLinkFn = deps?.readlink ?? ((p: string) => fsp.readlink(p));
+      const statVolume = deps?.statVolume ?? probeDarwinVolumeSubprocess;
+
+      const entries = await withTimeout(readdirVolumes(), VOLUME_PROBE_TIMEOUT_MS, []);
+      const visible = entries.filter((entry) => !entry.name.startsWith('.'));
+      const probed = await mapBounded(visible, VOLUME_PROBE_CONCURRENCY, async (entry) => {
+        const full = path.posix.join('/Volumes', entry.name);
+        const stalledUntil = stalledVolumeCache.get(full);
+        if (stalledUntil !== undefined && now() < stalledUntil) {
+          return undefined;
+        }
+        // 系统根卷在 /Volumes 下是一个指向 `/` 的本地符号链接；先读 readlink 跳过，避免跨挂载 stat。
+        if (entry.isSymbolicLink === undefined || entry.isSymbolicLink()) {
+          try {
+            const target = await withTimeout(readLinkFn(full), VOLUME_PROBE_TIMEOUT_MS, '');
+            if (target === '/' || target === path.sep) return undefined;
+          } catch {
+            /* 非符号链接或不可读，继续走子进程探测 */
+          }
+        }
+        const result = await withTimeout<DarwinVolumeProbeResult>(
+          statVolume(full),
+          VOLUME_PROBE_TIMEOUT_MS + 50,
+          { isDirectory: false, timedOut: true },
+        );
+        if (result.timedOut) {
+          stalledVolumeCache.set(full, now() + STALLED_VOLUME_COOLDOWN_MS);
+          return undefined;
+        }
+        stalledVolumeCache.delete(full);
+        if (!result.isDirectory) return undefined;
+        return {
+          name: entry.name,
+          path: full,
+          ...(result.mtimeMs !== undefined ? { mtime: Math.round(result.mtimeMs) } : {}),
+        };
+      });
       const volDirs = probed.filter((v): v is RemoteFsEntry & { mtime?: number } => v !== undefined);
       volDirs.sort(byName);
       dirs.push(...volDirs);

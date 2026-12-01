@@ -173,7 +173,7 @@ function requireAccessibility() {
   var trusted = false;
   try {
     trusted = Boolean($.AXIsProcessTrusted());
-  } catch (err) {
+  } catch {
     trusted = false;
   }
   if (!trusted) {
@@ -188,7 +188,56 @@ function setAxTimeout(element, seconds) {
     if (typeof $.AXUIElementSetMessagingTimeout === 'function') {
       $.AXUIElementSetMessagingTimeout(element, seconds);
     }
-  } catch (err) {
+  } catch {
+    /* ignore */
+  }
+}
+
+function makeCmdTempFile(tag) {
+  var uuid = ObjC.unwrap($.NSUUID.UUID.UUIDString);
+  return ObjC.unwrap($.NSTemporaryDirectory()) + '/cyberslots-cmd-' + tag + '-' + uuid + '.tmp';
+}
+
+function safeCloseHandle(handle) {
+  if (!handle) return;
+  try {
+    handle.closeFile;
+  } catch {
+    /* ignore */
+  }
+}
+
+function safeRemovePath(fm, path) {
+  try {
+    fm.removeItemAtPathError($(path), null);
+  } catch {
+    /* ignore */
+  }
+}
+
+function forceKillPid(pid) {
+  if (!pid || pid <= 0) return;
+  try {
+    if (typeof $.kill !== 'function') {
+      ObjC.bindFunction('kill', ['int', ['int', 'int']]);
+    }
+    if (typeof $.kill === 'function') {
+      $.kill(pid, 9);
+      return;
+    }
+  } catch {
+    /* fallback to /bin/kill below */
+  }
+  try {
+    var k = $.NSTask.alloc.init;
+    k.launchPath = $('/bin/kill');
+    k.arguments = $(['-9', String(pid)]);
+    k.standardInput = $.NSFileHandle.fileHandleWithNullDevice;
+    k.standardOutput = $.NSFileHandle.fileHandleWithNullDevice;
+    k.standardError = $.NSFileHandle.fileHandleWithNullDevice;
+    k.launch;
+    k.waitUntilExit;
+  } catch {
     /* ignore */
   }
 }
@@ -197,51 +246,91 @@ function runCommand(launchPath, args, stdinStr, timeoutSec) {
   var task = $.NSTask.alloc.init;
   task.launchPath = $(launchPath);
   task.arguments = $(args || []);
-  var outPipe = $.NSPipe.pipe;
-  var errPipe = $.NSPipe.pipe;
-  task.standardOutput = outPipe;
-  task.standardError = errPipe;
+  var fm = $.NSFileManager.defaultManager;
+  var outPath = makeCmdTempFile('out');
+  var errPath = makeCmdTempFile('err');
+  fm.createFileAtPathContentsAttributes($(outPath), $.NSData.data, null);
+  fm.createFileAtPathContentsAttributes($(errPath), $.NSData.data, null);
+  var outHandle = $.NSFileHandle.fileHandleForWritingAtPath($(outPath));
+  var errHandle = $.NSFileHandle.fileHandleForWritingAtPath($(errPath));
+  if (!outHandle || !errHandle) {
+    safeCloseHandle(outHandle);
+    safeCloseHandle(errHandle);
+    safeRemovePath(fm, outPath);
+    safeRemovePath(fm, errPath);
+    throw new ToolError('无法创建子进程输出缓冲区');
+  }
+  task.standardOutput = outHandle;
+  task.standardError = errHandle;
+
+  var inPipe = null;
   if (typeof stdinStr === 'string') {
-    var inPipe = $.NSPipe.pipe;
+    inPipe = $.NSPipe.pipe;
     task.standardInput = inPipe;
-    task.launch;
-    var inData = $(stdinStr).dataUsingEncoding($.NSUTF8StringEncoding);
-    inPipe.fileHandleForWriting.writeData(inData);
-    inPipe.fileHandleForWriting.closeFile;
   } else {
-    task.launch;
+    task.standardInput = $.NSFileHandle.fileHandleWithNullDevice;
   }
-  var limit = typeof timeoutSec === 'number' && timeoutSec > 0 ? timeoutSec : 10;
-  var deadline = nowSec() + limit;
-  var timedOut = false;
-  while (task.isRunning) {
-    if (nowSec() >= deadline) {
-      timedOut = true;
+
+  try {
+    task.launch;
+    if (inPipe) {
+      var inWriter = inPipe.fileHandleForWriting;
       try {
-        task.terminate;
-      } catch (err) {
-        /* ignore */
+        var inData = $(stdinStr).dataUsingEncoding($.NSUTF8StringEncoding);
+        inWriter.writeData(inData);
+      } finally {
+        safeCloseHandle(inWriter);
       }
-      break;
     }
-    sleepSec(0.015);
+    var limit = typeof timeoutSec === 'number' && timeoutSec > 0 ? timeoutSec : 10;
+    var deadline = nowSec() + limit;
+    var timedOut = false;
+    while (task.isRunning) {
+      if (nowSec() >= deadline) {
+        timedOut = true;
+        try {
+          task.terminate;
+        } catch {
+          /* ignore */
+        }
+        var termWaitDeadline = nowSec() + 0.5;
+        while (task.isRunning && nowSec() < termWaitDeadline) {
+          sleepSec(0.01);
+        }
+        if (task.isRunning) {
+          forceKillPid(Number(task.processIdentifier));
+          var killWaitDeadline = nowSec() + 0.5;
+          while (task.isRunning && nowSec() < killWaitDeadline) {
+            sleepSec(0.01);
+          }
+        }
+        break;
+      }
+      sleepSec(0.015);
+    }
+    if (!task.isRunning) {
+      task.waitUntilExit;
+    }
+    safeCloseHandle(outHandle);
+    safeCloseHandle(errHandle);
+    var outData = $.NSData.dataWithContentsOfFile($(outPath));
+    var errData = $.NSData.dataWithContentsOfFile($(errPath));
+    var stdout = outData ? ObjC.unwrap($.NSString.alloc.initWithDataEncoding(outData, $.NSUTF8StringEncoding)) || '' : '';
+    var stderr = errData ? ObjC.unwrap($.NSString.alloc.initWithDataEncoding(errData, $.NSUTF8StringEncoding)) || '' : '';
+    if (timedOut) {
+      stderr = (stderr ? stderr + '\n' : '') + 'command timed out after ' + limit + 's';
+    }
+    return {
+      status: timedOut ? -1 : Number(task.terminationStatus),
+      stdout: stdout,
+      stderr: stderr,
+    };
+  } finally {
+    safeCloseHandle(outHandle);
+    safeCloseHandle(errHandle);
+    safeRemovePath(fm, outPath);
+    safeRemovePath(fm, errPath);
   }
-  if (!timedOut) task.waitUntilExit;
-  var stdout = '';
-  var stderr = '';
-  if (!timedOut) {
-    var outData = outPipe.fileHandleForReading.readDataToEndOfFile;
-    var errData = errPipe.fileHandleForReading.readDataToEndOfFile;
-    stdout = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(outData, $.NSUTF8StringEncoding)) || '';
-    stderr = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(errData, $.NSUTF8StringEncoding)) || '';
-  } else {
-    stderr = 'command timed out after ' + limit + 's';
-  }
-  return {
-    status: timedOut ? -1 : Number(task.terminationStatus),
-    stdout: stdout,
-    stderr: stderr,
-  };
 }
 
 // ------------------------------------------------------------ AX Helpers
@@ -252,7 +341,7 @@ function axCopyAttr(element, attrName) {
     var code = $.AXUIElementCopyAttributeValue(element, $(attrName), out);
     if (code !== 0) return null;
     return out[0];
-  } catch (err) {
+  } catch {
     return null;
   }
 }
@@ -281,7 +370,7 @@ function axCopyArray(element, attrName) {
       out.push($.CFArrayGetValueAtIndex(val, i));
     }
     return out;
-  } catch (err) {
+  } catch {
     var arr = ObjC.unwrap(val);
     return Array.isArray(arr) ? arr : [];
   }
@@ -330,7 +419,7 @@ function axUnpackPair(axVal, valueType, keyA, keyB) {
         if (isFinite(a) && isFinite(b)) return [a, b];
       }
     }
-  } catch (err) {
+  } catch {
     /* fallback below via CFCopyDescription */
   }
   try {
@@ -340,7 +429,7 @@ function axUnpackPair(axVal, valueType, keyA, keyB) {
       var mB = new RegExp(keyB + ':([-+]?\\d+(?:\\.\\d+)?)').exec(desc);
       if (mA && mB) return [Number(mA[1]), Number(mB[1])];
     }
-  } catch (err2) {
+  } catch {
     /* ignore */
   }
   return null;
@@ -360,7 +449,7 @@ function axWindowBbox(element) {
       w: Math.round(sz[0]),
       h: Math.round(sz[1]),
     };
-  } catch (err) {
+  } catch {
     return { x: 0, y: 0, w: 0, h: 0 };
   }
 }
@@ -369,7 +458,7 @@ function axSetAttr(element, attrName, value) {
   try {
     var code = $.AXUIElementSetAttributeValue(element, $(attrName), value);
     return code === 0;
-  } catch (err) {
+  } catch {
     return false;
   }
 }
@@ -378,7 +467,7 @@ function axPerformAction(element, actionName) {
   try {
     var code = $.AXUIElementPerformAction(element, $(actionName));
     return code === 0;
-  } catch (err) {
+  } catch {
     return false;
   }
 }
@@ -393,7 +482,7 @@ function axActionNames(element) {
     return raw.map(function (item) {
       return String(ObjC.unwrap(item) || item);
     });
-  } catch (err) {
+  } catch {
     return [];
   }
 }
@@ -435,7 +524,7 @@ function listWindows() {
   var trusted = false;
   try {
     trusted = Boolean($.AXIsProcessTrusted());
-  } catch (err) {
+  } catch {
     trusted = false;
   }
 
@@ -482,7 +571,7 @@ function listWindows() {
               minimized: axCopyBool(axWins[j], 'AXMinimized', false),
             });
           }
-        } catch (err) {
+        } catch {
           /* ignore */
         }
       }
@@ -541,18 +630,34 @@ function findWindow(params) {
 
 function matchAxWindow(appEl, winInfo) {
   var axWins = axCopyArray(appEl, 'AXWindows');
+  var bboxHits = [];
   for (var i = 0; i < axWins.length; i++) {
-    var box = axWindowBbox(axWins[i]);
+    var cand = axWins[i];
+    var box = axWindowBbox(cand);
     if (
       Math.abs(box.x - winInfo.x) <= 4 &&
       Math.abs(box.y - winInfo.y) <= 4 &&
       Math.abs(box.w - winInfo.w) <= 4 &&
       Math.abs(box.h - winInfo.h) <= 4
     ) {
-      return axWins[i];
+      bboxHits.push(cand);
     }
   }
-  return axWins.length > 0 ? axWins[0] : null;
+  if (winInfo.title) {
+    var titleHits = [];
+    for (var j = 0; j < bboxHits.length; j++) {
+      if (axCopyStr(bboxHits[j], 'AXTitle') === winInfo.title) titleHits.push(bboxHits[j]);
+    }
+    if (titleHits.length === 1) return titleHits[0];
+    if (titleHits.length > 1) throw new ToolError('activate：目标窗口标题与几何位置存在多个匹配，拒绝猜测窗口');
+    return null;
+  }
+  if (bboxHits.length === 1) {
+    var hitTitle = axCopyStr(bboxHits[0], 'AXTitle');
+    if (!hitTitle) return bboxHits[0];
+  }
+  if (bboxHits.length > 1) throw new ToolError('activate：目标窗口几何位置存在多个匹配，请重新枚举窗口句柄');
+  return null;
 }
 
 function activate(params) {
@@ -567,11 +672,17 @@ function activate(params) {
       var appElBg = $.AXUIElementCreateApplication(winInfo.pid);
       setAxTimeout(appElBg, 1.5);
       var axWinBg = matchAxWindow(appElBg, winInfo);
-      if (axWinBg) {
-        axSetAttr(axWinBg, 'AXMinimized', $.kCFBooleanFalse);
-        sleepSec(0.06);
-        mode = 'restored';
+      if (!axWinBg) {
+        throw new ToolError('activate 后台恢复最小化窗口失败：未匹配到目标 AX 窗口');
       }
+      if (!axSetAttr(axWinBg, 'AXMinimized', $.kCFBooleanFalse)) {
+        throw new ToolError('activate 后台取消最小化失败（AXMinimized 拒绝写入）');
+      }
+      sleepSec(0.06);
+      if (axCopyBool(axWinBg, 'AXMinimized', false)) {
+        throw new ToolError('activate 后台恢复最小化窗口失败（AXMinimized 仍为 true）');
+      }
+      mode = 'restored';
     }
     return {
       ok: true,
@@ -593,16 +704,30 @@ function activate(params) {
   var appEl = $.AXUIElementCreateApplication(winInfo.pid);
   setAxTimeout(appEl, 1.5);
   var axWin = matchAxWindow(appEl, winInfo);
-  if (axWin && winInfo.minimized) {
-    axSetAttr(axWin, 'AXMinimized', $.kCFBooleanFalse);
+  if (winInfo.minimized) {
+    if (!axWin) {
+      throw new ToolError('activate 恢复最小化窗口失败：未匹配到目标 AX 窗口');
+    }
+    if (!axSetAttr(axWin, 'AXMinimized', $.kCFBooleanFalse)) {
+      throw new ToolError('activate 恢复最小化窗口失败（AXMinimized 拒绝写入）');
+    }
     sleepSec(0.06);
+    if (axCopyBool(axWin, 'AXMinimized', false)) {
+      throw new ToolError('activate 恢复最小化窗口失败（AXMinimized 仍为 true）');
+    }
   }
-  if (app) {
-    app.activateWithOptions($.NSApplicationActivateIgnoringOtherApps);
-  }
+  var appActivated = app ? Boolean(app.activateWithOptions($.NSApplicationActivateIgnoringOtherApps)) : false;
+  var raised = false;
+  var mainSet = false;
   if (axWin) {
-    axPerformAction(axWin, 'AXRaise');
-    axSetAttr(axWin, 'AXMain', $.kCFBooleanTrue);
+    raised = axPerformAction(axWin, 'AXRaise');
+    mainSet = axSetAttr(axWin, 'AXMain', $.kCFBooleanTrue);
+  }
+  if (!axWin && !appActivated) {
+    throw new ToolError('activate 失败：未匹配到目标 AX 窗口且应用激活未生效');
+  }
+  if (axWin && !appActivated && !raised && !mainSet) {
+    throw new ToolError('activate 失败：AXRaise / AXMain 与应用置前均未生效');
   }
   sleepSec(0.05);
 
@@ -616,7 +741,7 @@ function activate(params) {
       y: winInfo.y,
       w: winInfo.w,
       h: winInfo.h,
-      minimized: false,
+      minimized: axWin ? axCopyBool(axWin, 'AXMinimized', false) : false,
     },
   };
 }
@@ -843,12 +968,12 @@ function clonePasteboardItems(pb) {
   var out = [];
   try {
     var items = pb.pasteboardItems;
-    if (!items) return out;
+    if (!items) return { ok: true, items: out };
     var count = Number(items.count);
     for (var i = 0; i < count; i++) {
       var srcItem = items.objectAtIndex(i);
       var types = srcItem.types;
-      if (!types) continue;
+      if (!types) return { ok: false, items: out };
       var dstItem = $.NSPasteboardItem.alloc.init;
       var tCount = Number(types.count);
       var copied = false;
@@ -860,64 +985,106 @@ function clonePasteboardItems(pb) {
           copied = true;
         }
       }
+      if (tCount > 0 && !copied) return { ok: false, items: out };
       if (copied) out.push(dstItem);
     }
-  } catch (err) {
+    return { ok: true, items: out };
+  } catch {
+    return { ok: false, items: out };
+  }
+}
+
+function restorePasteboard(pb, savedItems, prevStr) {
+  try {
+    pb.clearContents;
+    if (savedItems.length > 0) {
+      pb.writeObjects($(savedItems));
+      return;
+    }
+    if (prevStr !== undefined && prevStr !== null) {
+      pb.setStringForType(prevStr, $.NSPasteboardTypeString);
+    }
+  } catch {
     /* ignore */
   }
-  return out;
+}
+
+function postUnicodeText(text) {
+  try {
+  var src = $.CGEventSourceCreate($.kCGEventSourceStateHIDSystemState);
+  var tokens = text.split(/(\r\n|\r|\n|\t)/);
+  for (var t = 0; t < tokens.length; t++) {
+    var seg = tokens[t];
+    if (!seg) continue;
+    if (seg === '\r\n' || seg === '\r' || seg === '\n') {
+      postKeyCode(MAC_VK.enter, 0);
+      continue;
+    }
+    if (seg === '\t') {
+      postKeyCode(MAC_VK.tab, 0);
+      continue;
+    }
+    var offset = 0;
+    while (offset < seg.length) {
+      var end = Math.min(seg.length, offset + 20);
+      if (end < seg.length) {
+        var lastCode = seg.charCodeAt(end - 1);
+        if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+          end -= 1;
+        }
+      }
+      if (end <= offset) end = Math.min(seg.length, offset + 2);
+      var slice = seg.slice(offset, end);
+      offset = end;
+      var evt = $.CGEventCreateKeyboardEvent(src, 0, true);
+      var up = $.CGEventCreateKeyboardEvent(src, 0, false);
+      if (!evt || !up) return false;
+      var utf16 = $(slice).dataUsingEncoding($.NSUTF16LittleEndianStringEncoding);
+      if (!utf16) return false;
+      $.CGEventKeyboardSetUnicodeString(evt, slice.length, utf16.bytes);
+      $.CGEventKeyboardSetUnicodeString(up, slice.length, utf16.bytes);
+      $.CGEventPost($.kCGHIDEventTap, evt);
+      $.CGEventPost($.kCGHIDEventTap, up);
+      sleepSec(0.01);
+    }
+  }
+  return true;
+  } catch {
+  return false;
+  }
 }
 
 function pasteText(text) {
+  if (text.length <= 400 && postUnicodeText(text)) {
+    return 'Unicode 键入';
+  }
   var pb = $.NSPasteboard.generalPasteboard;
   var prevStr = pb.stringForType($.NSPasteboardTypeString);
-  var savedItems = clonePasteboardItems(pb);
+  var cloned = clonePasteboardItems(pb);
+  if (!cloned.ok) {
+    if (!postUnicodeText(text)) {
+      throw new ToolError('剪贴板备份不完整且创建 CGEvent Unicode 键盘事件失败');
+    }
+    return 'Unicode 键入（剪贴板备份保护）';
+  }
+  var savedItems = cloned.items;
   pb.clearContents;
   var okSet = pb.setStringForType($(text), $.NSPasteboardTypeString);
   var afterWriteCount = pb.changeCount;
   if (okSet) {
     try {
       postKeyCode(MAC_VK.v, MOD_FLAGS.cmd);
-      sleepSec(0.12);
+      sleepSec(0.25);
     } finally {
       if (Number(pb.changeCount) === Number(afterWriteCount)) {
-        pb.clearContents;
-        if (savedItems.length > 0) {
-          pb.writeObjects($(savedItems));
-        } else if (prevStr !== undefined && prevStr !== null) {
-          pb.setStringForType(prevStr, $.NSPasteboardTypeString);
-        }
+        restorePasteboard(pb, savedItems, prevStr);
       }
     }
     return '剪贴板粘贴';
   }
-  if (savedItems.length > 0) {
-    pb.clearContents;
-    pb.writeObjects($(savedItems));
-  }
-
-  // Fallback: Unicode CGEvent chunks when pasteboard is unavailable
-  var src = $.CGEventSourceCreate($.kCGEventSourceStateHIDSystemState);
-  var offset = 0;
-  while (offset < text.length) {
-    var end = Math.min(text.length, offset + 20);
-    if (end < text.length) {
-      var lastCode = text.charCodeAt(end - 1);
-      if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-        end -= 1;
-      }
-    }
-    if (end <= offset) end = Math.min(text.length, offset + 2);
-    var slice = text.slice(offset, end);
-    offset = end;
-    var evt = $.CGEventCreateKeyboardEvent(src, 0, true);
-    var utf16 = [];
-    for (var i = 0; i < slice.length; i++) utf16.push(slice.charCodeAt(i));
-    $.CGEventKeyboardSetUnicodeString(evt, utf16.length, utf16);
-    $.CGEventPost($.kCGHIDEventTap, evt);
-    var up = $.CGEventCreateKeyboardEvent(src, 0, false);
-    $.CGEventPost($.kCGHIDEventTap, up);
-    sleepSec(0.01);
+  restorePasteboard(pb, savedItems, prevStr);
+  if (!postUnicodeText(text)) {
+    throw new ToolError('创建 CGEvent Unicode 键盘事件失败');
   }
   return 'Unicode 键入（剪贴板回退）';
 }
@@ -934,11 +1101,11 @@ function typeText(params) {
   if (params.id !== undefined && params.id !== null) {
     var eid = parseInt(params.id, 10);
     var node = resolveElement(eid);
-    if (axSetAttr(node, 'AXValue', $(text))) {
-      return (bg ? 'bg ' : '') + 'value set id=' + eid + '（' + n + ' 字符）';
+    if (axSetAttr(node, 'AXSelectedText', $(text))) {
+      return (bg ? 'bg ' : '') + 'text inserted id=' + eid + '（' + n + ' 字符）';
     }
     if (bg) {
-      throw new ToolError('后台模式：元素不支持 AXValue 写入（macOS 后台逐键投递不支持），请用前台模式');
+      throw new ToolError('后台模式：元素不支持 AXSelectedText 插入（macOS 不允许用 AXValue 整值覆盖代替输入），请用前台模式');
     }
     if (!axSetAttr(node, 'AXFocused', $.kCFBooleanTrue)) {
       var box = axWindowBbox(node);
@@ -1254,16 +1421,6 @@ function captureScreen(params) {
   }
 }
 
-function resolveAppExecutable(bundlePath) {
-  var plistPath = bundlePath + '/Contents/Info.plist';
-  var dict = $.NSDictionary.dictionaryWithContentsOfFile($(plistPath));
-  if (!dict) return null;
-  var exeName = nsStringFromDict(dict, 'CFBundleExecutable');
-  if (!exeName) return null;
-  var candidate = bundlePath + '/Contents/MacOS/' + exeName;
-  return $.NSFileManager.defaultManager.isExecutableFileAtPath($(candidate)) ? candidate : null;
-}
-
 var APP_ALIASES = {
   chrome: 'google chrome',
   edge: 'microsoft edge',
@@ -1303,12 +1460,17 @@ function findBundleByName(name) {
 
 function spawnDetachedTask(execPath, args) {
   var task = $.NSTask.alloc.init;
-  task.launchPath = $(execPath);
-  task.arguments = $(args || []);
+  task.launchPath = $('/bin/sh');
+  task.arguments = $(['-c', '/usr/bin/nohup "$@" >/dev/null 2>&1 </dev/null &', 'cyberslots-launch', execPath].concat(args || []));
+  task.standardInput = $.NSFileHandle.fileHandleWithNullDevice;
   task.standardOutput = $.NSFileHandle.fileHandleWithNullDevice;
   task.standardError = $.NSFileHandle.fileHandleWithNullDevice;
   task.launch;
-  return Number(task.processIdentifier);
+  task.waitUntilExit;
+  if (Number(task.terminationStatus) !== 0) {
+    throw new ToolError('launch 独立进程启动失败：/bin/sh exited ' + Number(task.terminationStatus));
+  }
+  return undefined;
 }
 
 function launch(params) {
@@ -1336,13 +1498,6 @@ function launch(params) {
 
   if (/\.app\/?$/i.test(target)) {
     var cleanBundle = target.replace(/\/+$/, '');
-    if (args.length > 0) {
-      var bundleExe = resolveAppExecutable(cleanBundle);
-      if (bundleExe) {
-        var directPid = spawnDetachedTask(bundleExe, args);
-        return { ok: true, resolvedPath: cleanBundle, pid: directPid };
-      }
-    }
     var openArgs = args.length > 0 ? ['-n', '-a', cleanBundle, '--args'].concat(args) : ['-a', cleanBundle];
     var openRes = runCommand('/usr/bin/open', openArgs);
     if (openRes.status !== 0) {
@@ -1352,7 +1507,7 @@ function launch(params) {
   }
 
   var pid = spawnDetachedTask(target, args);
-  return { ok: true, resolvedPath: target, pid: pid };
+  return { ok: true, resolvedPath: target, ...(typeof pid === 'number' ? { pid: pid } : {}) };
 }
 
 // ------------------------------------------------------------ Protocol Loop
